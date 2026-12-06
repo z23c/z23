@@ -106,6 +106,31 @@ static bool fb_method_not_found(const struct json_value *body, char *message,
     return true;
 }
 
+static bool fb_request_too_large(const struct json_value *body)
+{
+    static const char reason[] = "JSON-RPC request too large";
+    const struct json_value *err = json_get(body, "error");
+    const struct json_value *obj =
+        (err && err->type == JSON_OBJ) ? err : body;
+    const struct json_value *code = json_get(obj, "code");
+    const char *message = json_get_str(json_get(obj, "message"));
+    return code && code->type == JSON_INT &&
+           json_get_int(code) == RPC_INTERNAL_ERROR && message &&
+           strncmp(message, reason, sizeof(reason) - 1) == 0;
+}
+
+static void fb_request_too_large_reply(struct zcl_command_reply *reply)
+{
+    char message[256];
+    (void)snprintf(message, sizeof(message),
+        "the serialized board request exceeds the %u-byte JSON-RPC client "
+        "buffer. Reduce the inline content or wiki body and retry with "
+        "smaller parameters. No request was sent.",
+        (unsigned)ZCL_RPC_CLIENT_BODY_CAP);
+    fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "REQUEST_TOO_LARGE", "dispatch", false, message, "fleet.board");
+}
+
 /* The node answered but its running image has no fleet_board RPC — a
  * generation-skew node, not an unreachable one. Name the cause, carry the
  * node's own -32601 message as evidence, and point at redeploying THAT
@@ -129,10 +154,8 @@ static void fb_rpc_unsupported(struct zcl_command_reply *reply,
         "redeployed/upgraded to a build with the fleet_board RPC");
 }
 
-/* The board handler was never reached: no `ok` field came back, only a
- * transport-shaped error. Split out of fb_call so that call stays under the
- * complexity cap — this one decision (which of the two distinct refusals
- * applies) lives in exactly one place. */
+/* Transport-shaped errors never reached the board handler. Keep their typed
+ * classification separate from board refusals in fb_handle_no_answer. */
 /* The menu leaf for a board RPC op. fleet.board.wait sends inbox_wait. */
 static const char *fb_menu_leaf(const char *op)
 {
@@ -385,6 +408,10 @@ static void fb_handle_no_answer(struct zcl_command_reply *reply,
                                 const struct json_value *body, const char *op)
 {
     char node_message[320];
+    if (fb_request_too_large(body)) {
+        fb_request_too_large_reply(reply);
+        return;
+    }
     if (fb_deadline_expired(body)) {
         fb_budget_exhausted(reply);
         return;
@@ -586,10 +613,9 @@ static bool fb_call_bounded(struct zcl_command_reply *reply, struct json_value *
 
     /* A JSON-RPC transport error and a board refusal are different failures
      * and must not be collapsed: the first means the node did not run the
-     * call, the second means it ran it and said no. The board handler always
-     * answers with an `ok` field, so an error body WITHOUT one never reached
-     * the board — no node, wrong datadir, or no auth cookie — and the caller
-     * needs endpoint and authentication diagnosis before any startup. */
+     * call, the second means it ran it and said no. An error body without an
+     * `ok` field needs its typed transport classification, not a generic
+     * endpoint diagnosis. */
     const char *op = json_get_str(json_get(in, "op"));
     return fb_body_accepted(reply, body, op ? op : "");
 }

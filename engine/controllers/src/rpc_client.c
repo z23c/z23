@@ -774,10 +774,11 @@ static char *rpc_finish_reply(char *buf, size_t len, size_t cap,
  * node_rpc_call_*_until. A relative `total_ms` is clamped here to the same
  * sane floor/ceiling either way so no caller can accidentally request an
  * unbounded wait. */
-static char *node_rpc_call_http_impl(const char *method,
-                                     const char *params_json,
-                                     struct rpc_budget budget,
-                                     const char *datadir, int rpc_port)
+static char *node_rpc_call_http_with_body(const char *method,
+                                          const char *params_json,
+                                          struct rpc_budget budget,
+                                          const char *datadir, int rpc_port,
+                                          char *body)
 {
     budget.connect_ms = rpc_clamp_ms(budget.connect_ms, 1, 60000);
     budget.total_ms = rpc_clamp_ms(budget.total_ms, 1, 600000);
@@ -796,8 +797,7 @@ static char *node_rpc_call_http_impl(const char *method,
         return rpc_deadline_expired_body("during the cookie read");
     }
 
-    char body[8192];
-    int blen = rpc_compose_request_body(body, sizeof(body), method,
+    int blen = rpc_compose_request_body(body, ZCL_RPC_CLIENT_BODY_CAP, method,
                                         params_json);
     if (blen < 0) {
         memset(cookie, 0, sizeof(cookie));
@@ -886,6 +886,20 @@ static char *node_rpc_call_http_impl(const char *method,
     if (!rpc_receive_reply(sock, deadline_ms, &buf, &len, &cap, &timed_out))
         return NULL;
     return rpc_finish_reply(buf, len, cap, timed_out);
+}
+
+static char *node_rpc_call_http_impl(const char *method,
+                                     const char *params_json,
+                                     struct rpc_budget budget,
+                                     const char *datadir, int rpc_port)
+{
+    char *body = zcl_malloc(ZCL_RPC_CLIENT_BODY_CAP, "rpc request body");
+    if (!body)
+        return rpc_transport_error("could not allocate JSON-RPC request body");
+    char *result = node_rpc_call_http_with_body(method, params_json, budget,
+                                                datadir, rpc_port, body);
+    free(body);
+    return result;
 }
 
 /* The default out-of-process HTTP backend, using the env-configurable

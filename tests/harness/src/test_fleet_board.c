@@ -3829,6 +3829,44 @@ static int test_fleet_board_peer_lacks_ready_op(void)
     return failures;
 }
 
+static int test_fleet_board_request_too_large(void)
+{
+    int failures = 0;
+    struct json_value input;
+    json_init(&input);
+    node_rpc_client_set_test_hook(fb_skew_rpc);
+    TEST("fleet board: request size refusal is not node unavailable") {
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "kind", "note"));
+        ASSERT(json_push_kv_str(&input, "text", "size refusal witness"));
+        struct zcl_command_request request = {.input = &input};
+        static const char *const bodies[] = {
+            "{\"error\":{\"code\":-32603,\"message\":"
+                "\"JSON-RPC request too large\"}}",
+            "{\"code\":-32603,\"message\":\"JSON-RPC request too large\"}",
+        };
+        fb_skew_calls = 0;
+        for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+            fb_skew_body = bodies[i];
+            struct zcl_command_reply reply;
+            zcl_command_reply_init(&reply, "zcl.fleet_board_post.v1");
+            zcl_native_handle_fleet_board_post(&request, &reply);
+            ASSERT_STR_EQ(reply.error.code, "REQUEST_TOO_LARGE");
+            ASSERT(strcmp(reply.error.code, "NODE_UNAVAILABLE") != 0);
+            ASSERT(!reply.error.retryable);
+            ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(reply.error.message, "No request was sent") != NULL);
+            ASSERT_EQ(fb_skew_calls, (int)i + 1);
+            zcl_command_reply_free(&reply);
+        }
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    fb_skew_body = NULL;
+    json_free(&input);
+    return failures;
+}
+
 static int test_fleet_board_native_busy(void)
 {
     int failures = 0;
@@ -21481,6 +21519,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_list_selector_types();
     failures += test_fleet_board_slug_bound();
     failures += test_fleet_board_peer_lacks_ready_op();
+    failures += test_fleet_board_request_too_large();
     failures += test_fleet_board_post_input_atomic();
     failures += test_fleet_board_native_busy();
     failures += test_fleet_board_native_status_filters();

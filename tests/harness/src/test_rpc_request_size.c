@@ -1,10 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * Request-size guards for the loopback JSON-RPC client. The client composes
- * its POST body in a fixed stack buffer with snprintf; a request whose
- * composed length exceeds that buffer must be refused before connecting —
- * never sent with the would-have-written length, which would read past the
- * buffer and publish a Content-Length the truncated body cannot satisfy.
+ * its POST body in a bounded heap buffer with snprintf; a request whose
+ * composed length does not fit must be refused before connecting, never sent
+ * with the would-have-written length, which would read past the buffer and
+ * publish a Content-Length the truncated body cannot satisfy.
  * These scenarios prove the guard at the wire with a real loopback listener
  * in a forked child, so no live node is involved.
  *
@@ -31,7 +31,7 @@
 #include <fcntl.h>
 
 #define RR_REQUEST_CAP (256u * 1024u)
-#define RR_BODY_CAP 8192u
+#define RR_BODY_CAP ZCL_RPC_CLIENT_BODY_CAP
 #define RR_ACCEPT_MS 2000
 #define RR_RECV_IDLE_S 2
 
@@ -117,15 +117,21 @@ static bool rr_request_matches(const char *buf, size_t len,
         "{\"jsonrpc\":\"1.0\",\"id\":\"cli\",\"method\":\"%s\",\"params\":%s}",
         "{\"jsonrpc\":\"1.0\",\"id\":\"z\",\"method\":\"%s\",\"params\":%s}",
     };
-    char expected[65536];
+    char *expected = zcl_malloc(RR_BODY_CAP, "rr expected request body");
+    if (!expected)
+        return false;
+    bool matches = false;
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
-        int n = snprintf(expected, sizeof(expected), formats[i], method, params);
-        if (n >= 0 && (size_t)n < sizeof(expected) &&
+        int n = snprintf(expected, RR_BODY_CAP, formats[i], method, params);
+        if (n >= 0 && (size_t)n < RR_BODY_CAP &&
             len - hdr_at - 4 == (size_t)n &&
-            memcmp(buf + hdr_at + 4, expected, (size_t)n) == 0)
-            return true;
+            memcmp(buf + hdr_at + 4, expected, (size_t)n) == 0) {
+            matches = true;
+            break;
+        }
     }
-    return false;
+    free(expected);
+    return matches;
 }
 
 /* Child-side: serve exactly one connection. Exits 0 when a complete,
@@ -571,7 +577,7 @@ int check_rpc_node_client_rejects_oversized_request(void)
     }
     failures += rr_datadir_bounds();
     failures += rr_large_error(dir);
-    const size_t sizes[] = {RR_BODY_CAP, 9000};
+    const size_t sizes[] = {RR_BODY_CAP, RR_BODY_CAP + 808};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         printf("rpc_node_client_rejects_body_%zu... ", sizes[i]);
         char *params = rr_params_for_body_size(sizes[i]);
@@ -596,6 +602,19 @@ int check_rpc_node_client_rejects_oversized_request(void)
     return failures;
 }
 
+static int rr_medium_request(const char *dir)
+{
+    char *params = rr_params_for_body_size(16384);
+    int verdict = 3;
+    char *resp = params ? rr_call_with_listener(dir, "rrmethod", params,
+        rr_reply_body, &verdict, false) : NULL;
+    bool ok = resp && strstr(resp, "pong") != NULL && verdict == 0;
+    printf("rpc_node_client_sends_16KiB_request... %s\n", ok ? "OK" : "FAIL");
+    free(resp);
+    free(params);
+    return ok ? 0 : 1;
+}
+
 int check_rpc_node_client_sends_max_sized_request(void)
 {
     int failures = 0;
@@ -614,9 +633,9 @@ int check_rpc_node_client_sends_max_sized_request(void)
         if (ok)
             resp = rr_call_with_listener(dir, "rrmethod", params, rr_reply_body,
                                          &verdict, false);
-        /* The largest fitting body (8191 bytes) must round-trip intact:
-         * the listener checked every byte against the expected body, and the
-         * client parsed the result out of the reply. */
+        /* The largest fitting body must round-trip intact: the listener
+         * checked every byte against the expected body, and the client parsed
+         * the result out of the reply. */
         ok = ok && resp && strstr(resp, "pong") != NULL && verdict == 0;
         if (ok) {
             printf("OK\n");
@@ -626,6 +645,7 @@ int check_rpc_node_client_sends_max_sized_request(void)
         }
         free(resp);
         free(params);
+        failures += rr_medium_request(dir);
         failures += rr_absolute_boundaries(dir);
         test_rm_rf(dir);
     }
