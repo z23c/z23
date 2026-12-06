@@ -97,6 +97,7 @@ static int si_feed(struct si_acc *a, const regex_t *stg, const regex_t *ord,
                    const regex_t *nam, const char *line)
 {
     char stage[32], order[16], name[SI_NAME];
+    if (!strstr(line, ".stage")) return 0;
     if (!si_cap(stg, line, stage, sizeof stage) || !stage[0]) return 0;
     if (!si_cap(ord, line, order, sizeof order) || !order[0]
         || !si_cap(nam, line, name, sizeof name) || !name[0])
@@ -266,8 +267,20 @@ static const char k_clock_script[] =
     "build/bin/z23-lint check-no-raw-clock-outside-platform";
 
 struct clock_acc { regex_t *re; char *buf; size_t cap, used;
+                   const char *const *terms;
                    int (*keep)(const char *, const char *); int raw;
                    const char *disk_root; int files; };
+
+static const char *const clock_terms[] = {
+    "clock" "_gettime", "get" "timeofday", "time", "get" "random", NULL };
+
+/* Each regex alternative requires one of its scan's literal terms. */
+static int has_term(const char *line, const char *const *terms)
+{
+    for (; *terms; terms++)
+        if (strstr(line, *terms)) return 1;
+    return 0;
+}
 
 static int clock_comp(regex_t *re)
 {
@@ -311,7 +324,7 @@ static int scan_clock(const char *path, void *ctx)
     int lineno = 0, rc = 0;
     while ((n = getline(&line, &cap, f)) >= 0) {
         lineno++;
-        if (regexec(a->re, line, 0, NULL, 0) != 0) continue;
+        if (!has_term(line, a->terms) || regexec(a->re, line, 0, NULL, 0) != 0) continue;
         a->raw++;
         if (n > 0 && line[n - 1] == '\n') line[n - 1] = '\0';
         if (a->keep && !a->keep(path, line)) continue;
@@ -322,7 +335,6 @@ static int scan_clock(const char *path, void *ctx)
     }
     return fin(f, line, disk, rc);
 }
-
 
 static int clock_summary(int v, const char *mode)
 {
@@ -521,7 +533,8 @@ int check_no_raw_clock_outside_platform_run(int argc, char **argv)
     char matches[CLK_MATCH];
     matches[0] = '\0';
     struct clock_acc a = {
-        .re = &re, .buf = matches, .cap = sizeof matches, .used = 0, .keep = clock_keep
+        .re = &re, .buf = matches, .cap = sizeof matches, .terms = clock_terms,
+        .keep = clock_keep
     };
     int narrow = clock_narrow_ok(&ch);
     rc = narrow ? clock_selected(".", &ch, roots, nroots, &a)
@@ -558,7 +571,7 @@ static int clock_st_selected(const char *root, regex_t *re, const char *path,
         return 2;
     struct clock_acc a = {
         .re = re, .buf = matches, .cap = sizeof matches, .keep = clock_keep,
-        .disk_root = root
+        .disk_root = root, .terms = clock_terms
     };
     char *paths[] = { (char *)path };
     struct lint_changed ch = { paths, 1, 1 };
@@ -654,6 +667,8 @@ static int so_keep(const char *path, const char *text)
         && *t != '*' && !(t[0] == '/' && (t[1] == '/' || t[1] == '*'));
 }
 
+static const char *const so_terms[] = { "sys" "tem", "po" "pen", "exec" "lp", NULL };
+
 static int so_comp(regex_t *re)
 {
     return compile_pat(re, REG_EXTENDED, "(^|[^[:alnum:]_])sys" "tem[[:space:]]*\\(|",
@@ -678,7 +693,8 @@ int check_no_shellouts_run(int argc, char **argv)
     int rc = so_comp(&re), v = 0;
     if (rc) return rc;
     char matches[CLK_MATCH] = {0};
-    struct clock_acc a = { .re = &re, .buf = matches, .cap = sizeof matches, .keep = so_keep };
+    struct clock_acc a = { .re = &re, .buf = matches, .cap = sizeof matches,
+                           .terms = so_terms, .keep = so_keep };
     static const char *const roots[] = { "core", "engine", "contexts", "cognition", "platform" };
     rc = clock_walk(roots, sizeof roots / sizeof roots[0], &a);
     if (rc == 0) rc = gate_count_and_report(matches, &v);
@@ -724,13 +740,13 @@ static int cc_comp(regex_t *leaf, regex_t *empty)
 
 static int cc_feed(struct cc_acc *a, const char *path, const char *line, int lineno)
 {
-    for (const char *p = line; ; ) {
+    for (const char *p = line; (p = strstr(p, "ZCL_COMMAND_")) != NULL; ) {
         regmatch_t m;
         if (regexec(a->leaf, p, 1, &m, 0) != 0) break;
         a->n_leaf++;
         p += m.rm_eo > 0 ? (size_t)m.rm_eo : 1;
     }
-    if (regexec(a->empty, line, 0, NULL, 0) != 0) return 0;
+    if (!strchr(line, '"') || regexec(a->empty, line, 0, NULL, 0) != 0) return 0;
     int k = snprintf(a->buf + a->used, a->cap - a->used, "%s:%d:%s\n", path, lineno, line);
     if (ovf(k, a->cap - a->used)) return 2;
     a->used += (size_t)k;
@@ -857,6 +873,9 @@ static int wf_keep(const char *path, const char *text)
         && (!*t || !wf_allowed(path));
 }
 
+static const char *const wf_terms[] = {
+    "chain_segment_seal" "_range", "chain_segment_manifest" "_rebuild", NULL };
+
 static int wf_comp(regex_t *re)
 {
     return compile_pat(re, REG_EXTENDED,
@@ -903,7 +922,8 @@ int check_no_writer_below_sealed_frontier_run(int argc, char **argv)
     rc = wf_comp(&re);
     if (rc) return rc;
     char matches[CLK_MATCH] = {0};
-    struct clock_acc a = { .re = &re, .buf = matches, .cap = sizeof matches, .keep = wf_keep };
+    struct clock_acc a = { .re = &re, .buf = matches, .cap = sizeof matches,
+                           .terms = wf_terms, .keep = wf_keep };
     static const char *const roots[] = { "core", "engine", "contexts", "cognition", "platform" };
     int n_roots = 0;
     for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
@@ -946,7 +966,6 @@ int check_no_writer_below_sealed_frontier_selftest(void)
     regfree(&re);
     return st_ok(bad, "check_no_writer_below_sealed_frontier selftest: OK\n");
 }
-
 
 static int ps_hit_line(const char *s)
 {
@@ -1123,7 +1142,8 @@ static int hs_feed(struct hs_st *s, const char *line)
         return hs_feed_else(s);
     if (k == 4)
         return hs_feed_endif(s);
-    if (regexec(s->re, line, 0, NULL, 0) != 0 || s->dev_active >= 1) return 0;
+    if (s->dev_active >= 1 || !strstr(line, "dl") || regexec(s->re, line, 0, NULL, 0) != 0)
+        return 0;
     int n = snprintf(s->buf + *s->used, s->cap - *s->used, "%s:%d: %s\n",
                      s->path, s->lineno, line);
     if (ovf(n, s->cap - *s->used)) return 2;
@@ -1198,7 +1218,7 @@ static int scan_hs_out(const char *path, void *ctx)
         const char *coded_line = cstrip_line(&cs, line, (size_t)n, coded,
                                              sizeof coded)
                                       ? coded : line;
-        if (regexec(a->re, coded_line, 0, NULL, 0) != 0) continue;
+        if (!strstr(coded_line, "dl") || regexec(a->re, coded_line, 0, NULL, 0) != 0) continue;
         int k = snprintf(a->buf + a->used, a->cap - a->used, "%s:%d:%s\n",
                          path, lineno, line);
         if (ovf(k, a->cap - a->used)) { rc = 2; break; }
