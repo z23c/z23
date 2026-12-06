@@ -66,9 +66,12 @@ bool node_db_prepare_readonly_query(struct node_db *ndb, const char *sql,
 
 /* Preserve the real SQLite rc on a failed BEGIN/COMMIT/ROLLBACK. Callers use
  * it to distinguish retryable BUSY/LOCKED from terminal errors. */
-static bool node_db_tx_op(struct node_db *ndb, const char *sql,
-                          bool set_tx_open)
+static bool node_db_tx_op(struct node_db *ndb, const char *sql)
 {
+    if (!ndb || !ndb->open || !ndb->db)
+        LOG_FAIL("db", "Cannot execute %s on a closed database", sql);
+    sqlite3_mutex *conn = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(conn);
     bool ok = node_db_exec(ndb, sql);
     int rc = SQLITE_OK;
     if (!ok) {
@@ -76,7 +79,8 @@ static bool node_db_tx_op(struct node_db *ndb, const char *sql,
         node_db_get_status(ndb, &st);
         rc = st.last_sqlite_rc;
     }
-    node_db_note_tx_state(ndb, set_tx_open && ok, sql, rc);
+    node_db_note_tx_state(ndb, !sqlite3_get_autocommit(ndb->db), sql, rc);
+    sqlite3_mutex_leave(conn);
     return ok;
 }
 
@@ -97,11 +101,13 @@ static bool node_db_tx_op(struct node_db *ndb, const char *sql,
  * owner, and no other BEGIN can interleave a claim with this restore. */
 static bool node_db_begin_owned(struct node_db *ndb, const char *sql)
 {
+    if (!ndb || !ndb->open || !ndb->db)
+        LOG_FAIL("db", "Cannot begin a transaction on a closed database");
     struct node_db_tx_owner prev;
-    sqlite3_mutex *conn = ndb->db ? sqlite3_db_mutex(ndb->db) : NULL;
+    sqlite3_mutex *conn = sqlite3_db_mutex(ndb->db);
     sqlite3_mutex_enter(conn);
     node_db_tx_owner_claim(ndb, &prev);
-    bool ok = node_db_tx_op(ndb, sql, true);
+    bool ok = node_db_tx_op(ndb, sql);
     if (ok)
         node_db_tx_owner_claim(ndb, NULL);
     else
@@ -145,7 +151,7 @@ static int node_db_reset_abandoned_write_vms(struct node_db *ndb)
 
 bool node_db_commit(struct node_db *ndb)
 {
-    if (node_db_tx_op(ndb, "COMMIT", false)) {
+    if (node_db_tx_op(ndb, "COMMIT")) {
         /* Durable. If this closed the outermost transaction, the queued
          * after_commit hooks fire here and nowhere earlier. */
         ar_after_commit_note_commit(true);
@@ -168,7 +174,7 @@ bool node_db_commit(struct node_db *ndb)
 
 bool node_db_rollback(struct node_db *ndb)
 {
-    bool ok = node_db_tx_op(ndb, "ROLLBACK", false);
+    bool ok = node_db_tx_op(ndb, "ROLLBACK");
     /* Discard the queue whether or not the ROLLBACK statement itself
      * succeeded. Not firing a hook is recoverable; announcing a row that was
      * rolled back is not. */
@@ -195,8 +201,10 @@ bool node_db_sync_flush(struct node_db *ndb)
     if (!ndb || !ndb->open) return false;
     if (ndb->sync_in_batch) {
         bool ok = node_db_commit(ndb);
-        ndb->sync_in_batch = false;
-        ndb->sync_pending_blocks = 0;
+        if (ok || sqlite3_get_autocommit(ndb->db)) {
+            ndb->sync_in_batch = false;
+            ndb->sync_pending_blocks = 0;
+        }
         return ok;
     }
     return true;

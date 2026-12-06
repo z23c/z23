@@ -122,10 +122,12 @@ void db_progress_remove(sqlite3 *db, db_progress_fn fn, void *arg)
         return;
     pthread_mutex_lock(&g_edit_mutex);
     bool removed = false;
+    pthread_t self = pthread_self();
     pthread_mutex_lock(&g_table_mutex);
     for (size_t i = 0; i < DB_PROGRESS_MAX_CLIENTS && !removed; i++) {
         struct db_progress_client *c = &g_clients[i];
-        if (c->db != db || c->fn != fn || c->arg != arg)
+        if (c->db != db || c->fn != fn || c->arg != arg ||
+            !pthread_equal(c->owner, self))
             continue;
         c->db = NULL;
         removed = true;

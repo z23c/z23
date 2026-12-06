@@ -30,7 +30,12 @@
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
 
-DEFINE_MODEL_CALLBACKS(sapling_note)
+static struct ar_callbacks sapling_note_callbacks;
+
+struct ar_callbacks *db_sapling_note_callbacks(void)
+{
+    return &sapling_note_callbacks;
+}
 
 static bool sapling_note_source_valid(const char *source)
 {
@@ -63,8 +68,11 @@ bool db_sapling_note_validate(const struct db_sapling_note *n,
     validates_max(errors, n, memo_len, 512);
     validates_non_negative(errors, n, block_height);
     validates_string_present(errors, n->source, "source");
-    validates_custom(errors, sapling_note_source_valid(n->source), "source",
+    validates_custom(errors, memchr(n->source, 0, sizeof(n->source)) &&
+                     sapling_note_source_valid(n->source), "source",
                      "must be local or view");
+    validates_custom(errors, memchr(n->address, 0, sizeof(n->address)),
+                     "address", "must be NUL-terminated");
     if (n->is_spent) {
         static const uint8_t z[32] = {0};
         if (memcmp(n->spent_txid, z, 32) == 0)
@@ -208,22 +216,52 @@ void db_sapling_replay_delivery_clear(struct sapling_replay_delivery *delivery)
     memset(delivery, 0, sizeof(*delivery));
 }
 
-static bool sapling_note_save_impl(struct node_db *ndb, const struct db_sapling_note *n,
+static bool sapling_note_bind_identity(sqlite3_stmt *s, const struct db_sapling_note *n)
+{
+    return n->memo_len <= sizeof(n->memo) &&
+           AR_BIND_BLOB(s, 1, n->txid, 32) == SQLITE_OK &&
+           AR_BIND_INT(s, 2, (int)n->output_index) == SQLITE_OK &&
+           AR_BIND_INT(s, 3, n->value) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 4, n->rcm, 32) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 5, n->memo_len ? n->memo : NULL, n->memo_len) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 6, n->ivk, 32) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 7, n->diversifier, 11) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 8, n->pk_d, 32) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 9, n->cm, 32) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 10, n->nullifier, 32) == SQLITE_OK;
+}
+
+static bool sapling_note_bind_state(sqlite3_stmt *s, const struct db_sapling_note *n)
+{
+    const char *end = memchr(n->address, 0, sizeof(n->address));
+    if (!end || !memchr(n->source, 0, sizeof(n->source))) return false;
+    int height_rc = n->block_height > 0 ? AR_BIND_INT(s, 11, n->block_height)
+                                       : AR_BIND_NULL(s, 11);
+    int address_len = (int)(end - n->address);
+    return height_rc == SQLITE_OK &&
+           AR_BIND_BLOB(s, 12, n->is_spent ? n->spent_txid : NULL, 32) == SQLITE_OK &&
+           sqlite3_bind_text(s, 13, address_len ? n->address : NULL,
+                             address_len, SQLITE_STATIC) == SQLITE_OK &&
+           AR_BIND_TEXT(s, 14, n->source) == SQLITE_OK;
+}
+
+static bool sapling_note_save_impl(struct node_db *ndb, const struct db_sapling_note *input,
                                     bool defer_projection, struct sapling_replay_delivery *delivery)
 {
-    if (!ndb->open) return false;
-    struct db_sapling_note *mut = (struct db_sapling_note *)n;
-    sapling_note_default_source(mut);
+    if (!ndb || !ndb->open || !input) return false;
+    struct db_sapling_note row = *input;
+    struct db_sapling_note *n = &row;
+    sapling_note_default_source(n);
     struct ar_callbacks *cbs = db_sapling_note_callbacks();
     AR_BEGIN_SAVE(cbs, "sapling_note", n, db_sapling_note_validate);
 
     /* Derive bech32 z-address if not already set */
-    if (!mut->address[0]) {
+    if (!n->address[0]) {
         const struct chain_params *cp = chain_params_get();
         if (cp)
-            sapling_encode_payment_address(mut->diversifier, mut->pk_d,
+            sapling_encode_payment_address(n->diversifier, n->pk_d,
                 cp->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS],
-                mut->address, sizeof(mut->address));
+                n->address, sizeof(n->address));
     }
 
     sqlite3_stmt *s = NULL;
@@ -232,33 +270,8 @@ static bool sapling_note_save_impl(struct node_db *ndb, const struct db_sapling_
         "(txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,cm,"
         "nullifier,block_height,spent_txid,address,source)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-    AR_BIND_BLOB(s, 1, n->txid, 32);
-    AR_BIND_INT(s, 2, (int)n->output_index);
-    AR_BIND_INT(s, 3, n->value);
-    AR_BIND_BLOB(s, 4, n->rcm, 32);
-    if (n->memo_len > 0)
-        AR_BIND_BLOB(s, 5, n->memo, (int)n->memo_len);
-    else
-        AR_BIND_NULL(s, 5);
-    AR_BIND_BLOB(s, 6, n->ivk, 32);
-    AR_BIND_BLOB(s, 7, n->diversifier, 11);
-    AR_BIND_BLOB(s, 8, n->pk_d, 32);
-    AR_BIND_BLOB(s, 9, n->cm, 32);
-    AR_BIND_BLOB(s, 10, n->nullifier, 32);
-    if (n->block_height > 0)
-        AR_BIND_INT(s, 11, n->block_height);
-    else
-        AR_BIND_NULL(s, 11);
-    if (n->is_spent)
-        AR_BIND_BLOB(s, 12, n->spent_txid, 32);
-    else
-        AR_BIND_NULL(s, 12);
-    if (n->address[0])
-        AR_BIND_TEXT(s, 13, n->address);
-    else
-        AR_BIND_NULL(s, 13);
-    AR_BIND_TEXT(s, 14, n->source);
-    bool ok = AR_STEP_DONE(s);
+    bool bound = sapling_note_bind_identity(s, n) && sapling_note_bind_state(s, n);
+    bool ok = bound && AR_STEP_DONE(s);
     AR_FINALIZE(s);
     if (ok && defer_projection) {
         if (delivery) {
@@ -377,11 +390,14 @@ enum db_mark_spent_result db_sapling_note_mark_spent(
 
     if (!ndb || !ndb->open || !nullifier || !spent_by)
         return DB_MARK_SPENT_ERROR;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_PREPARE_RET(ndb, s,
         "UPDATE wallet_sapling_notes SET spent_txid=?"
-        " WHERE nullifier=?");
-    AR_BIND_BLOB(s, 1, spent_by, 32);
-    AR_BIND_BLOB(s, 2, nullifier, 32);
+        " WHERE nullifier=?", DB_MARK_SPENT_ERROR);
+    if (AR_BIND_BLOB(s, 1, spent_by, 32) != SQLITE_OK ||
+        AR_BIND_BLOB(s, 2, nullifier, 32) != SQLITE_OK) {
+        AR_FINALIZE(s);
+        return DB_MARK_SPENT_ERROR;
+    }
     {
         bool ok = false;
         AR_FINALIZE_STEP_DONE(s, ok);
@@ -407,12 +423,15 @@ enum db_mark_spent_result db_sapling_note_reserve_spend(
 
     if (!ndb || !ndb->open || !nullifier || !spent_by)
         return DB_MARK_SPENT_ERROR;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_PREPARE_RET(ndb, s,
         "UPDATE wallet_sapling_notes SET spent_txid=?"
-        " WHERE nullifier=? AND (spent_txid IS NULL OR spent_txid=?)");
-    AR_BIND_BLOB(s, 1, spent_by, 32);
-    AR_BIND_BLOB(s, 2, nullifier, 32);
-    AR_BIND_BLOB(s, 3, spent_by, 32);
+        " WHERE nullifier=? AND (spent_txid IS NULL OR spent_txid=?)", DB_MARK_SPENT_ERROR);
+    if (AR_BIND_BLOB(s, 1, spent_by, 32) != SQLITE_OK ||
+        AR_BIND_BLOB(s, 2, nullifier, 32) != SQLITE_OK ||
+        AR_BIND_BLOB(s, 3, spent_by, 32) != SQLITE_OK) {
+        AR_FINALIZE(s);
+        return DB_MARK_SPENT_ERROR;
+    }
     {
         bool ok = false;
         AR_FINALIZE_STEP_DONE(s, ok);
@@ -438,6 +457,21 @@ bool db_sapling_note_release_reservation(struct node_db *ndb,
     return ok;
 }
 
+static enum db_sapling_note_reservation_state sapling_reservation_read(
+    sqlite3_stmt *s, const uint8_t spending_txid[32])
+{
+    int type = sqlite3_column_type(s, 0);
+    if (type == SQLITE_NULL) return DB_NOTE_RESERVATION_AVAILABLE;
+    if (type != SQLITE_BLOB) {
+        LOG_ERROR("sapling_note", "reservation probe: non-BLOB spent identity");
+        return DB_NOTE_RESERVATION_CONFLICT;
+    }
+    const uint8_t *spent = sqlite3_column_blob(s, 0);
+    int spent_len = sqlite3_column_bytes(s, 0);
+    return spent && spent_len == 32 && memcmp(spent, spending_txid, 32) == 0
+        ? DB_NOTE_RESERVATION_SAME_TX : DB_NOTE_RESERVATION_CONFLICT;
+}
+
 enum db_sapling_note_reservation_state db_sapling_note_reservation_probe(
                                 struct node_db *ndb,
                                 const uint8_t nullifier[32],
@@ -456,32 +490,19 @@ enum db_sapling_note_reservation_state db_sapling_note_reservation_probe(
         if (s) sqlite3_finalize(s);
         return DB_NOTE_RESERVATION_ERROR;
     }
-    sqlite3_bind_blob(s, 1, nullifier, 32, SQLITE_TRANSIENT);
-    int rc = AR_STEP_ROW_READONLY(s);
+    int rc = sqlite3_bind_blob(s, 1, nullifier, 32, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = AR_STEP_ROW_READONLY(s);
     enum db_sapling_note_reservation_state state =
         DB_NOTE_RESERVATION_ERROR;
     if (rc == SQLITE_DONE) {
         state = DB_NOTE_RESERVATION_MISSING;
     } else if (rc == SQLITE_ROW) {
-        if (sqlite3_column_type(s, 0) == SQLITE_NULL) {
-            state = DB_NOTE_RESERVATION_AVAILABLE;
-        } else if (sqlite3_column_type(s, 0) != SQLITE_BLOB) {
-            LOG_ERROR("sapling_note", "reservation probe: non-BLOB spent identity");
-            state = DB_NOTE_RESERVATION_CONFLICT;
-        } else {
-            const uint8_t *spent = sqlite3_column_blob(s, 0);
-            int spent_len = sqlite3_column_bytes(s, 0);
-            state = spent && spent_len == 32 &&
-                    memcmp(spent, spending_txid, 32) == 0
-                ? DB_NOTE_RESERVATION_SAME_TX
-                : DB_NOTE_RESERVATION_CONFLICT;
-        }
+        state = sapling_reservation_read(s, spending_txid);
     } else {
-        LOG_ERROR("sapling_note", "reservation probe step failed: %s",
+        LOG_ERROR("sapling_note", "reservation probe query failed: %s",
                   sqlite3_errmsg(ndb->db));
     }
-    sqlite3_finalize(s);
-    return state;
+    return sqlite3_finalize(s) == SQLITE_OK ? state : DB_NOTE_RESERVATION_ERROR;
 }
 
 bool db_sapling_note_mark_spent_bool_compat(struct node_db *ndb,
@@ -626,6 +647,24 @@ int db_sapling_note_count_all(struct node_db *ndb)
     AR_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_sapling_notes");
 }
 
+static bool sapling_summary_read(sqlite3_stmt *s, struct db_sapling_witness_summary *out)
+{
+    int counts[4];
+    for (int col = 0; col < 4; col++) {
+        int64_t count = AR_COL_INT(s, col);
+        if (sqlite3_column_type(s, col) != SQLITE_INTEGER ||
+            count < 0 || count > INT_MAX)
+            return false;
+        counts[col] = (int)count;
+    }
+    if ((int64_t)counts[1] + counts[2] + counts[3] != counts[0]) return false;
+    out->local_unspent_notes = counts[0];
+    out->ready_notes = counts[1];
+    out->missing_notes = counts[2];
+    out->stale_notes = counts[3];
+    return true;
+}
+
 bool db_sapling_note_witness_summary(
     struct node_db *ndb, int tip_height,
     struct db_sapling_witness_summary *out)
@@ -652,22 +691,14 @@ bool db_sapling_note_witness_summary(
             " WHERE spent_txid IS NULL AND source=?",
             -1, &s, NULL) != SQLITE_OK || !s)
         return false;
-    AR_BIND_INT(s, 1, tip_height);
-    AR_BIND_INT(s, 2, tip_height);
-    AR_BIND_TEXT(s, 3, DB_SAPLING_NOTE_SOURCE_LOCAL);
-    if (!AR_STEP_ROW(s)) {
-        AR_FINALIZE(s);
-        return false;
-    }
-    out->local_unspent_notes = (int)AR_COL_INT(s, 0);
-    out->ready_notes = (int)AR_COL_INT(s, 1);
-    out->missing_notes = (int)AR_COL_INT(s, 2);
-    out->stale_notes = (int)AR_COL_INT(s, 3);
-    AR_FINALIZE(s);
-    return out->local_unspent_notes >= 0 && out->ready_notes >= 0 &&
-           out->missing_notes >= 0 && out->stale_notes >= 0 &&
-           out->ready_notes + out->missing_notes + out->stale_notes ==
-               out->local_unspent_notes;
+    bool bound = AR_BIND_INT(s, 1, tip_height) == SQLITE_OK &&
+                 AR_BIND_INT(s, 2, tip_height) == SQLITE_OK &&
+                 AR_BIND_TEXT(s, 3, DB_SAPLING_NOTE_SOURCE_LOCAL) == SQLITE_OK;
+    struct db_sapling_witness_summary summary = { .tip_height = tip_height };
+    bool ok = bound && AR_STEP_ROW(s) && sapling_summary_read(s, &summary);
+    if (sqlite3_finalize(s) != SQLITE_OK || !ok) return false;
+    *out = summary;
+    return true;
 }
 
 int db_sapling_note_count_unspent_view_for_address(struct node_db *ndb,
@@ -865,18 +896,18 @@ bool db_sapling_note_save_witness(struct node_db *ndb,
                                    const uint8_t *witness_blob, size_t blob_len,
                                    int height)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !txid || blob_len > INT_MAX) return false;
     sqlite3_stmt *s = NULL;
     sqlite3_prepare_v2(ndb->db,
         "UPDATE wallet_sapling_notes SET witness_data=?,witness_height=?"
         " WHERE txid=? AND output_index=?",
         -1, &s, NULL);
     if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
-    AR_BIND_BLOB(s, 1, witness_blob, (int)blob_len);
-    AR_BIND_INT(s, 2, height);
-    AR_BIND_BLOB(s, 3, txid, 32);
-    AR_BIND_INT(s, 4, (int)output_index);
-    bool ok = AR_STEP_DONE(s);
+    bool bound = AR_BIND_BLOB(s, 1, witness_blob, blob_len) == SQLITE_OK &&
+                 AR_BIND_INT(s, 2, height) == SQLITE_OK &&
+                 AR_BIND_BLOB(s, 3, txid, 32) == SQLITE_OK &&
+                 AR_BIND_INT(s, 4, (int)output_index) == SQLITE_OK;
+    bool ok = bound && AR_STEP_DONE(s);
     AR_FINALIZE(s);
     return ok;
 }
@@ -1026,7 +1057,7 @@ bool db_sapling_note_save_witness_and_nullifier(
     const uint8_t nullifier[32])
 {
     if (!ndb || !ndb->open || !txid || !witness_blob || blob_len == 0 ||
-        !nullifier)
+        blob_len > INT_MAX || !nullifier)
         return false;
     struct db_sapling_note note;
     sqlite3_stmt *read = NULL;
@@ -1050,11 +1081,22 @@ bool db_sapling_note_save_witness_and_nullifier(
         "UPDATE wallet_sapling_notes SET witness_data=?,witness_height=?,"
         " nullifier=? WHERE txid=? AND output_index=?",
         cbs, "sapling_note", &note, db_sapling_note_validate,
-        AR_BIND_BLOB(s, 1, witness_blob, (int)blob_len);
-        AR_BIND_INT(s, 2, height);
-        AR_BIND_BLOB(s, 3, note.nullifier, 32);
-        AR_BIND_BLOB(s, 4, note.txid, 32);
-        AR_BIND_INT(s, 5, (int)note.output_index));
+        if (AR_BIND_BLOB(s, 1, witness_blob, blob_len) != SQLITE_OK ||
+            AR_BIND_INT(s, 2, height) != SQLITE_OK ||
+            AR_BIND_BLOB(s, 3, note.nullifier, 32) != SQLITE_OK ||
+            AR_BIND_BLOB(s, 4, note.txid, 32) != SQLITE_OK ||
+            AR_BIND_INT(s, 5, (int)note.output_index) != SQLITE_OK) {
+            AR_FINALIZE(s);
+            return false;
+        });
+}
+
+static bool sapling_witness_columns_valid(sqlite3_stmt *s, const void *data,
+                                          int len)
+{
+    return data && len > 0 && len <= 8192 &&
+           sqlite3_column_type(s, 0) == SQLITE_BLOB &&
+           sqlite3_column_type(s, 1) == SQLITE_INTEGER;
 }
 
 int db_sapling_note_load_witness_checked(struct node_db *ndb,
@@ -1062,7 +1104,8 @@ int db_sapling_note_load_witness_checked(struct node_db *ndb,
                                    uint8_t **witness_blob_out, size_t *blob_len_out,
                                    int *height_out)
 {
-    if (!ndb || !ndb->open) return -1;
+    if (!ndb || !ndb->open || !txid || !witness_blob_out || !blob_len_out)
+        return -1;
     sqlite3_stmt *s = NULL;
     int prepared = sqlite3_prepare_v2(ndb->db,
         "SELECT witness_data,witness_height FROM wallet_sapling_notes"
@@ -1071,7 +1114,6 @@ int db_sapling_note_load_witness_checked(struct node_db *ndb,
     if (prepared != SQLITE_OK) {
         sqlite3_finalize(s);
         LOG_ERR("sapling_note", "witness prepare failed: %s", sqlite3_errmsg(ndb->db));
-        return -1;
     }
     AR_BIND_BLOB(s, 1, txid, 32);
     AR_BIND_INT(s, 2, (int)output_index);
@@ -1084,9 +1126,7 @@ int db_sapling_note_load_witness_checked(struct node_db *ndb,
 
     int wlen = AR_COL_BYTES(s, 0);
     const void *wdata = sqlite3_column_blob(s, 0);
-    if (!wdata || wlen <= 0 || wlen > 8192 ||
-        sqlite3_column_type(s, 0) != SQLITE_BLOB ||
-        sqlite3_column_type(s, 1) != SQLITE_INTEGER) {
+    if (!sapling_witness_columns_valid(s, wdata, wlen)) {
         AR_FINALIZE(s);
         return -1;
     }
@@ -1152,9 +1192,9 @@ bool db_sapling_note_delete_for_tx(struct node_db *ndb,
         }
         uint32_t output_index = (uint32_t)AR_COL_INT(s, 0);
         AR_FINALIZE(s);
-        if (!db_sapling_note_delete(ndb, txid, output_index))
-            LOG_FAIL("sapling_note",
-                     "delete_for_tx: deleting one note row failed");
+        if (!db_sapling_note_delete(ndb, txid, output_index) ||
+            sqlite3_changes(ndb->db) == 0)
+            LOG_FAIL("sapling_note", "delete for transaction made no progress");
     }
 }
 
@@ -1251,15 +1291,14 @@ bool db_sapling_note_replace_all(struct node_db *ndb,
     if (count > 0 && !rows)
         return false;
 
-    ok = node_db_begin(ndb);
-    ok = ok && db_sapling_note_delete_all(ndb);
+    if (!node_db_begin(ndb)) return false;
+    ok = db_sapling_note_delete_all(ndb);
     for (i = 0; ok && i < count; i++)
         ok = db_sapling_note_save(ndb, &rows[i]);
-    if (!ok) {
-        node_db_rollback(ndb);
-        return false;
-    }
-    return node_db_commit(ndb);
+    if (ok && node_db_commit(ndb)) return true;
+    if (!sqlite3_get_autocommit(ndb->db)) node_db_rollback(ndb);
+    else ar_after_commit_note_rollback();
+    return false;
 }
 
 static bool db_sapling_note_delete_view_rows(struct node_db *ndb)
@@ -1284,19 +1323,18 @@ bool db_sapling_note_replace_view_rows(struct node_db *ndb,
     if (count > 0 && !rows)
         return false;
 
-    ok = node_db_begin(ndb);
-    ok = ok && db_sapling_note_delete_view_rows(ndb);
+    if (!node_db_begin(ndb)) return false;
+    ok = db_sapling_note_delete_view_rows(ndb);
     for (i = 0; ok && i < count; i++) {
         struct db_sapling_note row = rows[i];
         snprintf(row.source, sizeof(row.source), "%s",
                  DB_SAPLING_NOTE_SOURCE_VIEW);
         ok = db_sapling_note_save(ndb, &row);
     }
-    if (!ok) {
-        node_db_rollback(ndb);
-        return false;
-    }
-    return node_db_commit(ndb);
+    if (ok && node_db_commit(ndb)) return true;
+    if (!sqlite3_get_autocommit(ndb->db)) node_db_rollback(ndb);
+    else ar_after_commit_note_rollback();
+    return false;
 }
 
 void db_sapling_note_free(struct db_sapling_note *n)

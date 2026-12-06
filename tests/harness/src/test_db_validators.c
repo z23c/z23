@@ -7,13 +7,16 @@
  * duplicate replacement, unknown-table pass-through, NULL handling,
  * EV_MODEL_VALIDATION_FAILED emission.
  *
- * These tests DO NOT touch SQLite — the validator registry is a pure
- * in-memory surface and can run without a live database.
+ * SQLite model regressions use isolated in-memory or temporary databases.
  */
 
 #include "test/test_core.h"
 #include "models/database_validators.h"
 #include "models/database.h"
+#include "models/database_internal.h"
+#include "models/database_owner_lease.h"
+#include "models/database_progress.h"
+#include "platform/environment_compat.h"
 #include "models/block.h"
 #include "models/contact.h"
 #include "models/file_service.h"
@@ -32,6 +35,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <limits.h>
 
 /* ── Fixture helpers ────────────────────────────────────────── *
  *
@@ -681,6 +685,406 @@ static int test_event_emission(void)
 
 /* ── Entry point ────────────────────────────────────────── */
 
+static bool mutate_sapling_save(void *record, void *ctx)
+{
+    struct db_sapling_note *note = record;
+    note->value = *(const int64_t *)ctx;
+    return true;
+}
+
+static int test_sapling_save_input(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    struct ar_callbacks *callbacks = db_sapling_note_callbacks();
+    struct ar_callbacks saved = *callbacks;
+    int64_t value = 42;
+    TEST("sapling save preserves const input and runs callbacks on the saved row") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct db_sapling_note row = valid_sapling_note();
+        row.source[0] = 0;
+        const struct db_sapling_note input = row;
+        ar_callbacks_set_ctx(callbacks, &value);
+        ASSERT(ar_register_before_save(callbacks, mutate_sapling_save));
+        ASSERT(db_sapling_note_save(&db, &input));
+        ASSERT_EQ(input.source[0], 0);
+        ASSERT_EQ(input.address[0], 0);
+        ASSERT_EQ(input.value, row.value);
+        ASSERT_EQ(db_sapling_note_balance(&db), value);
+        PASS();
+    }
+_test_next:
+    *callbacks = saved;
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int test_sapling_save_bounds(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("sapling save rejects unterminated fields and failed memo binds") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct db_sapling_note row = valid_sapling_note();
+        memset(row.address, 'a', sizeof(row.address));
+        ASSERT(!db_sapling_note_save(&db, &row));
+        row = valid_sapling_note();
+        memset(row.source, 'a', sizeof(row.source));
+        ASSERT(!db_sapling_note_save(&db, &row));
+        row = valid_sapling_note();
+        row.memo_len = sizeof(row.memo);
+        sqlite3_limit(db.db, SQLITE_LIMIT_LENGTH, 500);
+        ASSERT(!db_sapling_note_save(&db, &row));
+        ASSERT_EQ(db_sapling_note_count_all(&db), 0);
+        PASS();
+    }
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int test_sapling_reservation_sql_errors(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("sapling reservations distinguish SQLite failures from successful writes") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        const uint8_t key[32] = {1};
+        int limit = sqlite3_limit(db.db, SQLITE_LIMIT_LENGTH, 31);
+        int probe = db_sapling_note_reservation_probe(&db, key, key);
+        int mark = db_sapling_note_mark_spent(&db, key, key);
+        int reserve = db_sapling_note_reserve_spend(&db, key, key);
+        sqlite3_limit(db.db, SQLITE_LIMIT_LENGTH, limit);
+        ASSERT_EQ(probe, (int)DB_NOTE_RESERVATION_ERROR);
+        ASSERT_EQ(mark, (int)DB_MARK_SPENT_ERROR);
+        ASSERT_EQ(reserve, (int)DB_MARK_SPENT_ERROR);
+        ASSERT(node_db_exec(&db, "DROP TABLE wallet_sapling_notes"));
+        ASSERT_EQ(db_sapling_note_mark_spent(&db, key, key), DB_MARK_SPENT_ERROR);
+        ASSERT_EQ(db_sapling_note_reserve_spend(&db, key, key), DB_MARK_SPENT_ERROR);
+        PASS();
+    }
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int deny_commit(void *arg, int action, const char *a, const char *b,
+                        const char *schema, const char *trigger)
+{
+    (void)arg;
+    (void)b;
+    (void)schema;
+    (void)trigger;
+    return action == SQLITE_TRANSACTION && strcmp(a, "COMMIT") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int test_sapling_replacement_transactions(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("sapling replacement preserves caller transactions and rolls back its own failed commits") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        ASSERT(node_db_begin(&db));
+        struct db_sapling_note row = valid_sapling_note();
+        ASSERT(db_sapling_note_save(&db, &row));
+        ASSERT(!db_sapling_note_replace_all(&db, NULL, 0));
+        ASSERT(!db_sapling_note_replace_view_rows(&db, NULL, 0));
+        struct node_db_status status;
+        node_db_get_status(&db, &status);
+        ASSERT(status.tx_open);
+        ASSERT(node_db_commit(&db));
+        ASSERT_EQ(sqlite3_set_authorizer(db.db, deny_commit, NULL), SQLITE_OK);
+        ASSERT(!db_sapling_note_replace_all(&db, NULL, 0));
+        ASSERT(!db_sapling_note_replace_view_rows(&db, &row, 1));
+        ASSERT(sqlite3_get_autocommit(db.db));
+        ASSERT_EQ(db_sapling_note_count_all(&db), 1);
+        PASS();
+    }
+_test_next:
+    if (db.open) {
+        sqlite3_set_authorizer(db.db, NULL, NULL);
+        if (!sqlite3_get_autocommit(db.db)) node_db_rollback(&db);
+        node_db_close(&db);
+    }
+    return failures;
+}
+
+static void sql_summary_count(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+    (void)argc;
+    (void)argv;
+    sqlite3_result_int64(ctx, *(const int64_t *)sqlite3_user_data(ctx));
+}
+
+static int test_sapling_summary_count_bounds(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    int64_t count = INT64_C(4294967297);
+    int64_t subtotal = INT_MAX;
+    TEST("sapling summary rejects narrowed counts and overflowing subtotal sums") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct db_sapling_note row = valid_sapling_note();
+        ASSERT(db_sapling_note_save(&db, &row));
+        ASSERT_EQ(sqlite3_create_function(db.db, "count", 0, SQLITE_UTF8,
+                   &count, sql_summary_count, NULL, NULL), SQLITE_OK);
+        struct db_sapling_witness_summary summary;
+        ASSERT(!db_sapling_note_witness_summary(&db, 100, &summary));
+        ASSERT_EQ(summary.local_unspent_notes, 0);
+        count = INT_MAX - 2;
+        ASSERT_EQ(sqlite3_create_function(db.db, "sum", 1, SQLITE_UTF8,
+                   &subtotal, sql_summary_count, NULL, NULL), SQLITE_OK);
+        ASSERT(!db_sapling_note_witness_summary(&db, 100, &summary));
+        PASS();
+    }
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int test_sapling_witness_bounds(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("sapling witness APIs reject oversized buffers and missing outputs") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct db_sapling_note row = valid_sapling_note();
+        const uint8_t witness[] = {1};
+        const size_t too_large = (size_t)INT_MAX + 1;
+        ASSERT(db_sapling_note_save(&db, &row));
+        ASSERT(db_sapling_note_save_witness(&db, row.txid, 0, witness, 1, 100));
+        ASSERT(!db_sapling_note_save_witness(&db, row.txid, 0, witness, too_large, 100));
+        ASSERT(!db_sapling_note_save_witness_and_nullifier(
+            &db, row.txid, 0, witness, too_large, 100, row.nullifier));
+        size_t size = 0;
+        uint8_t *bytes = NULL;
+        ASSERT_EQ(db_sapling_note_load_witness_checked(&db, row.txid, 0, NULL, &size, NULL), -1);
+        ASSERT_EQ(db_sapling_note_load_witness_checked(&db, row.txid, 0, &bytes, NULL, NULL), -1);
+        PASS();
+    }
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int test_sapling_delete_no_progress(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("sapling delete_for_tx returns when a trigger ignores the deletion") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct db_sapling_note row = valid_sapling_note();
+        ASSERT(db_sapling_note_save(&db, &row));
+        ASSERT(node_db_exec(&db, "CREATE TRIGGER ignore_note_delete BEFORE DELETE "
+            "ON wallet_sapling_notes BEGIN SELECT RAISE(IGNORE); END"));
+        ASSERT(!db_sapling_note_delete_for_tx(&db, row.txid));
+        PASS();
+    }
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int test_db_sync_flush_retry(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    sqlite3 *reader = NULL;
+    char dir[256] = {0}, path[512];
+    TEST("a busy sync commit keeps the batch open for retry") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "db_flush"));
+        snprintf(path, sizeof(path), "%s/node.db", dir);
+        ASSERT_EQ(sqlite3_open(path, &db.db), SQLITE_OK);
+        zcl_mutex_init(&db.state_mutex);
+        db.state_mutex_init = true;
+        db.open = true;
+        ASSERT(node_db_exec(&db, "PRAGMA journal_mode=DELETE; CREATE TABLE batch(value)"));
+        sqlite3_busy_timeout(db.db, 0);
+        ASSERT_EQ(sqlite3_open(path, &reader), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(reader, "BEGIN; SELECT value FROM batch",
+                              NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(node_db_begin(&db));
+        ASSERT(node_db_exec(&db, "INSERT INTO batch VALUES(1)"));
+        db.sync_in_batch = true;
+        db.sync_pending_blocks = 1;
+        ASSERT(!node_db_sync_flush(&db));
+        struct node_db_status status;
+        node_db_get_status(&db, &status);
+        ASSERT(status.tx_open);
+        ASSERT_EQ(status.last_sqlite_rc, SQLITE_BUSY);
+        ASSERT(db.sync_in_batch);
+        ASSERT_EQ(db.sync_pending_blocks, 1);
+        ASSERT_EQ(sqlite3_exec(reader, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(node_db_sync_flush(&db));
+        ASSERT(sqlite3_get_autocommit(db.db));
+        PASS();
+    }
+_test_next:
+    sqlite3_close(reader);
+    if (db.open) {
+        if (!sqlite3_get_autocommit(db.db)) node_db_rollback(&db);
+        zcl_mutex_destroy(&db.state_mutex);
+    }
+    sqlite3_close(db.db);
+    if (dir[0]) test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int test_db_backup_wal_size(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    const char *flag = "ZCL_DB_BACKUP_BEFORE_MIGRATE";
+    const char *prior = getenv(flag);
+    char *saved = prior ? strdup(prior) : NULL;
+    char dir[256] = {0};
+    TEST("migration backup admission includes uncheckpointed WAL pages") {
+        ASSERT(!prior || saved);
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "backup_wal"));
+        snprintf(db.path, sizeof(db.path), "%s/node.db", dir);
+        ASSERT_EQ(sqlite3_open(db.path, &db.db), SQLITE_OK);
+        db.open = true;
+        ASSERT(node_db_exec(&db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+            "CREATE TABLE source(body BLOB); PRAGMA wal_checkpoint(TRUNCATE);"
+            "INSERT INTO source VALUES(zeroblob(65536))"));
+        struct node_db_file_stat st;
+        ASSERT_EQ(node_db_stat_path(db.path, &st), 0);
+        ASSERT_EQ(platform_environment_set(flag, "1", 1), 0);
+        node_db_backup_set_free_bytes_override_for_test(st.size + 64 * INT64_C(1024) * 1024);
+        ASSERT(!node_db_backup_before_breaking_migration(&db, 99));
+        PASS();
+    }
+_test_next:
+    node_db_backup_set_free_bytes_override_for_test(-1);
+#if defined(_WIN32)
+    (void)platform_environment_set(flag, saved ? saved : "", 1);
+#else
+    if (saved) (void)platform_environment_set(flag, saved, 1);
+    else if (!prior) (void)unsetenv(flag);
+#endif
+    free(saved);
+    sqlite3_close(db.db);
+    if (dir[0]) test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int count_progress(void *ctx)
+{
+    (*(int *)ctx)++;
+    return 0;
+}
+
+struct progress_peer {
+    sqlite3 *db;
+    int *hits;
+    bool ok;
+};
+
+static void *progress_add_then_remove(void *opaque)
+{
+    struct progress_peer *peer = opaque;
+    if (!db_progress_add(peer->db, 1, count_progress, peer->hits))
+        return NULL;
+    db_progress_remove(peer->db, count_progress, peer->hits);
+    peer->ok = sqlite3_exec(peer->db, "SELECT 1", NULL, NULL, NULL) == SQLITE_OK;
+    db_progress_remove(peer->db, count_progress, peer->hits);
+    return NULL;
+}
+
+static int test_db_progress_thread_remove(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    int hits = 0;
+    TEST("progress removal selects the calling thread's own registration") {
+        ASSERT_EQ(sqlite3_open_v2(":memory:", &db,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                  NULL), SQLITE_OK);
+        ASSERT(db_progress_add(db, 1, count_progress, &hits));
+        struct progress_peer peer = { .db = db, .hits = &hits };
+        pthread_t thread;
+        ASSERT_EQ(pthread_create(&thread, NULL, progress_add_then_remove, &peer), 0);
+        ASSERT_EQ(pthread_join(thread, NULL), 0);
+        ASSERT(peer.ok);
+        ASSERT_EQ(hits, 0);
+        ASSERT_EQ(sqlite3_exec(db, "SELECT 1", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(hits > 0);
+        PASS();
+    }
+_test_next:
+    db_progress_remove(db, count_progress, &hits);
+    sqlite3_close(db);
+    return failures;
+}
+
+static int test_db_owner_repeated_acquire(void)
+{
+    int failures = 0;
+    struct node_db db = { .lifetime_owner_lease_slot = -1 };
+    char dir[256] = {0};
+    TEST("one database handle acquires one owner lease reference") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "db_lease"));
+        snprintf(db.path, sizeof(db.path), "%s/node.db", dir);
+        sqlite3 *file = NULL;
+        int rc = sqlite3_open(db.path, &file);
+        sqlite3_close(file);
+        ASSERT_EQ(rc, SQLITE_OK);
+        ASSERT(node_db_owner_lease_acquire(&db, false));
+        ASSERT(node_db_owner_lease_acquire(&db, false));
+        node_db_owner_lease_release(&db);
+        ASSERT_EQ(node_db_owner_lease_probe(db.path), NODE_DB_OWNER_LEASE_UNOWNED);
+        PASS();
+    }
+_test_next:
+    node_db_owner_lease_release(&db);
+    if (dir[0]) test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static bool validator_full_error(const void *row, char *error, size_t cap)
+{
+    (void)row;
+    memset(error, 'x', cap);
+    return false;
+}
+
+static void *register_then_remove_validator(void *unused)
+{
+    (void)unused;
+    for (int pass = 0; pass < 1000; pass++) {
+        db_register_validator("volatile_validator", validator_full_error);
+        db_register_validator("volatile_validator", NULL);
+    }
+    return NULL;
+}
+
+static int test_registry_error_bounds_and_concurrency(void)
+{
+    int failures = 0;
+    TEST("validator errors are bounded and unrelated registry edits preserve dispatch") {
+        char err[AR_ERROR_MAX + 1];
+        int row = 0;
+        db_register_validator("bounded_error", validator_full_error);
+        ASSERT(!db_run_validators_for("bounded_error", &row, err, sizeof(err)));
+        ASSERT_EQ(strlen(err), (size_t)AR_ERROR_MAX - 1);
+        db_register_validator("stable_validator", stub_pass);
+        pthread_t thread;
+        ASSERT_EQ(pthread_create(&thread, NULL, register_then_remove_validator, NULL), 0);
+        bool ok = true;
+        for (int pass = 0; pass < 1000; pass++)
+            ok &= db_validator_has("stable_validator") &&
+                  db_run_validators_for("stable_validator", &row, NULL, 0);
+        ASSERT_EQ(pthread_join(thread, NULL), 0);
+        ASSERT(ok);
+        PASS();
+    }
+_test_next:
+    db_register_validator("bounded_error", NULL);
+    db_register_validator("stable_validator", NULL);
+    return failures;
+}
+
 int test_db_validators(void);
 
 int test_db_validators(void)
@@ -716,6 +1120,18 @@ int test_db_validators(void)
     failures += test_wallet_tx_validator();
     failures += test_wallet_utxo_validator();
     failures += test_sapling_note_validator();
+    failures += test_sapling_save_input();
+    failures += test_sapling_save_bounds();
+    failures += test_sapling_reservation_sql_errors();
+    failures += test_sapling_replacement_transactions();
+    failures += test_sapling_summary_count_bounds();
+    failures += test_sapling_witness_bounds();
+    failures += test_sapling_delete_no_progress();
+    failures += test_db_sync_flush_retry();
+    failures += test_db_backup_wal_size();
+    failures += test_db_progress_thread_remove();
+    failures += test_db_owner_repeated_acquire();
+    failures += test_registry_error_bounds_and_concurrency();
     failures += test_zslp_balance_validator();
     failures += test_zslp_token_validator();
     failures += test_database_validator();

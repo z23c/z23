@@ -42,7 +42,8 @@ static bool zcl_sapling_address_decodes(const char *addr, size_t len)
         cp ? cp->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS] : NULL;
     size_t hrp_len = hrp ? strlen(hrp) : 0;
     if (hrp_len > 0 && len > hrp_len &&
-        strncmp(addr, hrp, hrp_len) == 0 && addr[hrp_len] == '1') {
+        strncmp(addr, hrp, hrp_len) == 0 && addr[hrp_len] == '1' &&
+        !strchr(addr + hrp_len + 1, '1')) {
         uint8_t d[ZC_DIVERSIFIER_SIZE];
         uint8_t pk_d[32];
         return sapling_decode_payment_address(addr, d, pk_d);

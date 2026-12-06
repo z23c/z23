@@ -22,7 +22,9 @@
 #include "models/database_internal.h"
 #include "models/query_builder.h"
 #include "platform/disk_space.h"
+#include <errno.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,19 +37,30 @@
  * than trying to model page-level overhead exactly. */
 #define NODE_DB_BACKUP_FREE_SPACE_MARGIN_BYTES ((uint64_t)64 * 1024 * 1024)
 
-static int64_t g_free_bytes_override_for_test = -1;
+static _Atomic int64_t g_free_bytes_override_for_test = -1;
 
 void node_db_backup_set_free_bytes_override_for_test(int64_t bytes)
 {
     g_free_bytes_override_for_test = bytes;
 }
 
-static bool backup_has_room(uint64_t available_bytes, uint64_t db_size_bytes)
+static bool backup_source_size(const struct node_db *ndb, uint64_t *out)
 {
-    uint64_t margin = NODE_DB_BACKUP_FREE_SPACE_MARGIN_BYTES;
-    if (db_size_bytes > UINT64_MAX - margin)
-        return false; // raw-return-ok:overflow-guard-treat-as-no-room
-    return available_bytes >= db_size_bytes + margin;
+    char wal_path[sizeof(ndb->path) + sizeof("-wal")];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", ndb->path);
+    if (n < 0 || (size_t)n >= sizeof(wal_path)) return false;
+
+    /* The main file may lag the snapshot. Each page that extends it
+     * occupies at least one page in the WAL. Count the whole WAL to
+     * allow for growth without checkpointing the source. */
+    struct node_db_file_stat wal = {0};
+    if (node_db_stat_path(wal_path, &wal) != 0 && errno != ENOENT) return false;
+    struct node_db_file_stat main;
+    if (node_db_stat_path(ndb->path, &main) != 0 || main.size < 0 ||
+        wal.size < 0 || (uint64_t)main.size > UINT64_MAX - (uint64_t)wal.size)
+        return false;
+    *out = (uint64_t)main.size + (uint64_t)wal.size;
+    return true;
 }
 
 /* Refuses (LOG_FAIL -> false) unless at least a database-size-plus-margin
@@ -58,29 +71,31 @@ static bool backup_has_room(uint64_t available_bytes, uint64_t db_size_bytes)
 static bool backup_check_space(struct node_db *ndb, int old_schema_version,
                                 uint64_t *out_db_size)
 {
-    struct node_db_file_stat st;
-    if (node_db_stat_path(ndb->path, &st) != 0 || st.size < 0)
-        LOG_FAIL("db", "migrate: backup: Cannot read database file details for %s before upgrading from version %d. Check that the file exists and is accessible, then retry.",
+    uint64_t db_size;
+    if (!backup_source_size(ndb, &db_size))
+        LOG_FAIL("db", "migrate: backup: Cannot read database and WAL file sizes for %s before upgrading from version %d.",
                  ndb->path, old_schema_version);
-    uint64_t db_size = (uint64_t)st.size;
+    if (db_size > UINT64_MAX - NODE_DB_BACKUP_FREE_SPACE_MARGIN_BYTES)
+        LOG_FAIL("db", "migrate: backup: snapshot size plus margin overflows for %s", ndb->path);
 
     uint64_t available = 0;
-    if (g_free_bytes_override_for_test >= 0) {
-        available = (uint64_t)g_free_bytes_override_for_test;
+    int64_t override = atomic_load(&g_free_bytes_override_for_test);
+    if (override >= 0) {
+        available = (uint64_t)override;
     } else if (!platform_disk_space_available(ndb->path, &available)) {
         LOG_FAIL("db", "migrate: backup: Cannot check free disk space for %s. Check that the drive is available and accessible, then retry.",
                  ndb->path);
     }
 
-    if (!backup_has_room(available, db_size))
+    uint64_t needed = db_size + NODE_DB_BACKUP_FREE_SPACE_MARGIN_BYTES;
+    if (available < needed)
         LOG_FAIL("db",
             "migrate: refusing to apply the breaking schema step above "
             "v%d — pre-migration backup needs %llu bytes free beside %s "
-            "(database size + margin) but only %llu are available; free "
+            "(database size + WAL size + margin) but only %llu are available; free "
             "space, or drop -db-backup-before-migrate to proceed unbacked",
             old_schema_version,
-            (unsigned long long)(db_size +
-                NODE_DB_BACKUP_FREE_SPACE_MARGIN_BYTES),
+            (unsigned long long)needed,
             ndb->path, (unsigned long long)available);
 
     *out_db_size = db_size;
@@ -153,7 +168,7 @@ bool node_db_backup_before_breaking_migration(struct node_db *ndb,
      * int-returning callers and would come back through this bool-returning
      * function as a truthy `true`, silently inverting every refusal into a
      * permit. LOG_FAIL logs the same way and returns `false`. */
-    if (!ndb || !ndb->open)
+    if (!ndb || !ndb->open || !ndb->db)
         LOG_FAIL("db", "migrate: backup requested against a closed handle");
 
     const char *flag = getenv("ZCL_DB_BACKUP_BEFORE_MIGRATE");
@@ -181,7 +196,7 @@ bool node_db_backup_before_breaking_migration(struct node_db *ndb,
         return false; // raw-return-ok:backup_copy_to_tmp_and_rename-already-logged-via-log_warn
 
     LOG_WARN("db", "migrate: wrote pre-migration backup %s (schema v%d, "
-             "%llu bytes) before applying a breaking schema step",
+             "%llu source bytes including WAL) before applying a breaking schema step",
              bak_path, old_schema_version, (unsigned long long)db_size);
     return true;
 }

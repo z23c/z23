@@ -45,6 +45,7 @@
 #include "models/shop_fulfill.h"
 #include "event/event.h"
 
+#include <pthread.h>
 #include <string.h>
 
 /* ── Registry state ──────────────────────────────────────────── */
@@ -56,9 +57,11 @@ struct db_validator_entry {
 
 static struct db_validator_entry g_validators[DB_VALIDATOR_MAX];
 static int g_validator_count = 0;
+static pthread_mutex_t g_validator_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── Registry primitives ─────────────────────────────────────── */
 
+/* Caller holds g_validator_mutex. */
 static int find_slot(const char *table)
 {
     if (!table) return -1;
@@ -69,13 +72,9 @@ static int find_slot(const char *table)
     return -1;
 }
 
-void db_register_validator(const char *table, db_validator_fn fn)
+static void register_locked(const char *table, size_t table_len,
+                            db_validator_fn fn)
 {
-    if (!table || !table[0]) return;
-    /* A truncated key would register a different table and allow duplicate
-     * entries on repeated registration of the original name. */
-    size_t table_len = strlen(table);
-    if (table_len >= sizeof(g_validators[0].table)) return;
     int idx = find_slot(table);
     if (fn == NULL) {
         /* Unregister */
@@ -95,13 +94,32 @@ void db_register_validator(const char *table, db_validator_fn fn)
     g_validator_count++;
 }
 
+void db_register_validator(const char *table, db_validator_fn fn)
+{
+    if (!table || !table[0]) return;
+    size_t table_len = strlen(table);
+    if (table_len >= sizeof(g_validators[0].table)) return;
+    pthread_mutex_lock(&g_validator_mutex);
+    register_locked(table, table_len, fn);
+    pthread_mutex_unlock(&g_validator_mutex);
+}
+
+static db_validator_fn lookup_validator(const char *table)
+{
+    pthread_mutex_lock(&g_validator_mutex);
+    int idx = find_slot(table);
+    db_validator_fn fn = idx < 0 ? NULL : g_validators[idx].fn;
+    pthread_mutex_unlock(&g_validator_mutex);
+    return fn;
+}
+
 bool db_run_validators_for(const char *table, const void *row,
                            char *err_out, size_t err_cap)
 {
     if (err_out && err_cap > 0) err_out[0] = '\0';
     if (!table || !table[0]) return true;
-    int idx = find_slot(table);
-    if (idx < 0) return true;  /* no validator = pass */
+    db_validator_fn fn = lookup_validator(table);
+    if (!fn) return true;  /* no validator = pass */
     if (!row) {
         if (err_out && err_cap > 0)
             snprintf(err_out, err_cap, "row is null");
@@ -111,7 +129,8 @@ bool db_run_validators_for(const char *table, const void *row,
     }
     char local_err[AR_ERROR_MAX];
     local_err[0] = '\0';
-    bool ok = g_validators[idx].fn(row, local_err, sizeof(local_err));
+    bool ok = fn(row, local_err, sizeof(local_err));
+    local_err[sizeof(local_err) - 1] = '\0';
     if (!ok) {
         if (err_out && err_cap > 0)
             snprintf(err_out, err_cap, "%s", local_err);
@@ -124,23 +143,33 @@ bool db_run_validators_for(const char *table, const void *row,
 
 int db_validator_count(void)
 {
-    return g_validator_count;
+    pthread_mutex_lock(&g_validator_mutex);
+    int count = g_validator_count;
+    pthread_mutex_unlock(&g_validator_mutex);
+    return count;
 }
 
 const char *db_validator_table_at(int index)
 {
-    if (index < 0 || index >= g_validator_count) return NULL;
-    return g_validators[index].table;
+    static thread_local char names[DB_VALIDATOR_MAX][sizeof(g_validators[0].table)];
+    if (index < 0 || index >= DB_VALIDATOR_MAX) return NULL;
+    pthread_mutex_lock(&g_validator_mutex);
+    char *name = index < g_validator_count ? names[index] : NULL;
+    if (name) memcpy(name, g_validators[index].table, sizeof(names[0]));
+    pthread_mutex_unlock(&g_validator_mutex);
+    return name;
 }
 
 bool db_validator_has(const char *table)
 {
-    return find_slot(table) >= 0;
+    return lookup_validator(table) != NULL;
 }
 
 void db_validator_reset(void)
 {
+    pthread_mutex_lock(&g_validator_mutex);
     g_validator_count = 0;
+    pthread_mutex_unlock(&g_validator_mutex);
 }
 
 /* ── Shared error formatter ──────────────────────────────────── */

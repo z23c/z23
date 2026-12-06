@@ -393,6 +393,17 @@ int test_shared_validators_zcl_address(void)
         PASS();
     }
 
+    TEST("Sapling validation rejects a different HRP containing the expected prefix") {
+        const uint8_t diversifier[ZC_DIVERSIFIER_SIZE] = {1};
+        const uint8_t pk_d[32] = {2};
+        char address[128];
+        ASSERT(sapling_encode_payment_address(diversifier, pk_d, "zs1other",
+                                              address, sizeof(address)));
+        ASSERT(!zcl_validate_sapling_address(address));
+        ASSERT(!zcl_validate_zcl_address(address));
+        PASS();
+    }
+
 _test_next:;
     if (failures == 0)
         printf("test_shared_validators_zcl_address: all passed\n");

@@ -157,7 +157,7 @@ static int owner_lease_open(const char *path, bool writable, bool create)
 #endif
 
 struct node_db_owner_lease {
-    char path[1024];
+    char path[NODE_DB_OWNER_PATH_MAX];
     int fd;
     unsigned refs;
     pid_t pid;
@@ -300,7 +300,8 @@ static bool owner_lease_resolve_paths(struct node_db *ndb,
  * reference to a live lease this process already holds for identity and
  * returns its slot, and otherwise leaves the first free slot in
  * *free_slot. Returns the re-referenced slot, or -1 when none matched. */
-static int owner_lease_registry_scan(const char *identity, int *free_slot)
+static int owner_lease_registry_scan(const char *identity, int current_slot,
+                                     int *free_slot)
 {
     *free_slot = -1;
     for (int i = 0; i < NODE_DB_OWNER_LEASES; i++) {
@@ -312,7 +313,7 @@ static int owner_lease_registry_scan(const char *identity, int *free_slot)
         }
         if (lease->refs > 0 && lease->pid == getpid() &&
             strcmp(lease->path, identity) == 0) {
-            lease->refs++;
+            if (i != current_slot) lease->refs++;
             return i;
         }
         if (lease->refs == 0 && *free_slot < 0) *free_slot = i;
@@ -336,7 +337,9 @@ bool node_db_owner_lease_acquire(struct node_db *ndb, bool create_if_missing)
 #endif
     pthread_mutex_lock(&g_owner_lease_mutex);
     int free_slot = -1;
-    int reused = owner_lease_registry_scan(identity, &free_slot);
+    int reused = owner_lease_registry_scan(identity,
+                                          ndb->lifetime_owner_lease_slot,
+                                          &free_slot);
     if (reused >= 0) {
         ndb->lifetime_owner_lease_slot = reused;
         pthread_mutex_unlock(&g_owner_lease_mutex);
