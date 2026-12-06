@@ -16,7 +16,11 @@
 #include <string.h>
 #include <limits.h>
 
-DEFINE_MODEL_CALLBACKS(shop_fulfill)
+struct ar_callbacks *db_shop_fulfill_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static const uint8_t fulfill_magic[8] = {'Z','S','H','P','F','L','\r','\n'};
 
@@ -263,6 +267,10 @@ bool db_shop_fulfill_save(struct node_db *ndb,
 
 static bool row_to_shop_fulfill(sqlite3_stmt *s, struct shop_fulfill *out)
 {
+    if (sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_type(s, 1) != SQLITE_BLOB ||
+        sqlite3_column_bytes(s, 0) != 32)
+        LOG_FAIL("shop", "shop_fulfills id or wire storage is malformed");
     memset(out, 0, sizeof(*out));
     AR_READ_BLOB(s, 0, out->fulfill_id, 32);
     const void *wire = sqlite3_column_blob(s, 1);

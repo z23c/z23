@@ -272,6 +272,40 @@ static int shop_want_codec(void)
         long_lived.issued_unix + SHOP_WANT_MAX_LIFETIME_SECS + 1;
     SW_CHECK("a lifetime past the cap is refused",
              shop_want_validate(&long_lived) == SHOP_WANT_ERR_LIFETIME);
+    struct shop_want_v1 oversized = want;
+    oversized.criteria_len = SHOP_WANT_CRITERIA_MAX + 1;
+    SW_CHECK("body root rejects an oversized criteria length before copying",
+             shop_want_body_root(&oversized, root_a) == SHOP_WANT_ERR_CRITERIA);
+    return failures;
+}
+
+static int shop_want_model_boundaries(void)
+{
+    int failures = 0;
+    struct shop_want row = {
+        .want_id = {1},
+        .want = {
+            .buyer_pubkey = {1},
+            .nonce = 1,
+            .amount_zatoshi = INT64_MAX,
+            .criteria_len = 1,
+            .criteria = {'a'},
+            .issued_unix = 1,
+            .expires_unix = 2,
+        },
+        .posted_unix = 1,
+    };
+    struct ar_errors errors;
+    SW_CHECK("SQLite signed amount boundary is representable",
+             db_shop_want_validate(&row, &errors));
+    row.want.amount_zatoshi++;
+    SW_CHECK("amount above SQLite signed range is refused",
+             !db_shop_want_validate(&row, &errors));
+    row.want.amount_zatoshi = 1;
+    row.want.issued_unix = INT64_MIN;
+    row.want.expires_unix = INT64_MAX;
+    SW_CHECK("invalid extreme timestamps are refused without subtraction",
+             !db_shop_want_validate(&row, &errors));
     return failures;
 }
 
@@ -1010,6 +1044,11 @@ static int shop_want_board_total_honesty(void)
         SW_CHECK("open-board interrupted count returns -1",
                  db_shop_want_count(&ndb, SW_NOW, false) == -1);
         sqlite3_progress_handler(ndb.db, 0, NULL, NULL);
+        SW_CHECK("want fixture can store a byte-identical wire as TEXT",
+                 node_db_exec(&ndb, "UPDATE shop_wants SET wire=CAST(wire AS TEXT)"));
+        struct shop_want malformed;
+        SW_CHECK("TEXT wires are refused on the want board",
+                 db_shop_want_list(&ndb, SW_NOW, false, &malformed, 1) == 0);
         node_db_close(&ndb);
     }
     test_rm_rf(dir);
@@ -1120,6 +1159,7 @@ int test_shop_want(void)
 {
     int failures = 0;
     failures += shop_want_codec();
+    failures += shop_want_model_boundaries();
     failures += shop_want_post_plan();
     failures += shop_want_post_commit();
     failures += shop_want_post_no_db();

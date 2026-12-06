@@ -657,6 +657,62 @@ static int purchase_test_pending_download_checks(
     return failures;
 }
 
+static int purchase_test_malformed_download(struct purchase_test_run *run)
+{
+    int failures = 0;
+    struct market_download_record row;
+    bool found = db_market_download_find(&run->ndb, run->plan.plan_id, &row);
+    PURCHASE_CHECK("original download is readable", found);
+    if (found) {
+        memset(row.private_staging, 'x', sizeof(row.private_staging));
+        memcpy(row.private_staging, "//server", sizeof("//server") - 1);
+        struct ar_errors errors;
+        PURCHASE_CHECK("unterminated download staging path is refused",
+            !db_market_download_validate(&row, &errors));
+    }
+    static const char *const mutations[] = {
+        "UPDATE market_downloads SET private_destination="
+            "private_destination||char(0)||'tail'",
+        "UPDATE market_downloads SET private_staging="
+            "private_staging||printf('%04096d',1)",
+        "UPDATE market_downloads SET chunks_received=0.5",
+        "UPDATE market_downloads SET num_chunks=num_chunks+4294967296",
+        "UPDATE market_downloads SET root_hash=CAST(root_hash AS TEXT)",
+    };
+    PURCHASE_CHECK("download corruption savepoint opens",
+        node_db_exec(&run->ndb, "SAVEPOINT malformed_download;"
+                               "PRAGMA ignore_check_constraints=ON;"));
+    for (size_t i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
+        PURCHASE_CHECK("malformed download fixture mutation succeeds",
+            node_db_exec(&run->ndb, mutations[i]));
+        PURCHASE_CHECK("malformed download row is refused",
+            !db_market_download_find(&run->ndb, run->plan.plan_id, &row));
+        PURCHASE_CHECK("download fixture is restored",
+            node_db_exec(&run->ndb, "ROLLBACK TO malformed_download"));
+    }
+    PURCHASE_CHECK("download corruption savepoint closes",
+        node_db_exec(&run->ndb, "RELEASE malformed_download;"
+                               "PRAGMA ignore_check_constraints=OFF;"));
+    return failures;
+}
+
+static int purchase_test_malformed_download_chunk(struct purchase_test_run *run)
+{
+    int failures = 0;
+    struct market_download_chunk_record row;
+    PURCHASE_CHECK("original download chunk is readable",
+        db_market_download_chunk_find(&run->ndb, run->plan.plan_id, 0, &row));
+    PURCHASE_CHECK("fractional chunk-size fixture is written",
+        node_db_exec(&run->ndb, "SAVEPOINT malformed_download_chunk;"
+            "UPDATE market_download_chunks SET size_bytes=size_bytes-0.5;"));
+    PURCHASE_CHECK("fractional persisted chunk size is refused",
+        !db_market_download_chunk_find(&run->ndb, run->plan.plan_id, 0, &row));
+    PURCHASE_CHECK("download chunk fixture is restored",
+        node_db_exec(&run->ndb, "ROLLBACK TO malformed_download_chunk;"
+                               "RELEASE malformed_download_chunk;"));
+    return failures;
+}
+
 static bool purchase_test_budget_progress_exact(
     struct purchase_test_run *run, const struct zcl_result *budget_limited,
     const struct market_download_record *bounded_progress, bool bounded_found,
@@ -1209,7 +1265,9 @@ int file_market_purchase_tests(void)
     failures += purchase_test_commit_replay_check(&run);
     failures += purchase_test_restart_claim_checks(&run);
     failures += purchase_test_pending_download_checks(&run);
+    failures += purchase_test_malformed_download(&run);
     failures += purchase_test_budget_checks(&run);
+    failures += purchase_test_malformed_download_chunk(&run);
     failures += purchase_test_publish_checks(&run);
     failures += purchase_test_replay_retrieve_check(&run);
     failures += purchase_test_state_conflict_refusals(&run);

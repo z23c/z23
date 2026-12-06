@@ -587,6 +587,61 @@ static bool content_interleave_refused(bool saved,
         strstr(interleaved->message, "STALE_PLAN") != NULL;
 }
 
+static int content_model_malformed_rows(struct node_db *ndb, const uint8_t id[32])
+{
+    int failures = 0;
+    struct market_content_public_record single;
+    int total;
+    CONTENT_CHECK("snapshot refuses limits outside the result count range",
+        db_market_content_list_snapshot(ndb, &single, SIZE_MAX, &total) == -1 &&
+        total == -1);
+    static const char *const mutations[] = {
+        "UPDATE market_contents SET private_path=private_path||char(0)||'tail'",
+        "UPDATE market_contents SET private_path=private_path||printf('%04096d',1)",
+        "UPDATE market_contents SET size_bytes=size_bytes+0.5",
+        "UPDATE market_contents SET num_chunks=num_chunks+4294967296",
+        "UPDATE market_contents SET root_hash=CAST(root_hash AS TEXT)",
+    };
+    CONTENT_CHECK("registry corruption savepoint opens",
+        node_db_exec(ndb, "SAVEPOINT malformed_content;"
+                          "PRAGMA ignore_check_constraints=ON;"));
+    for (size_t i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
+        struct market_content_chunk_record chunk;
+        uint8_t identity[32];
+        CONTENT_CHECK("malformed registry fixture mutation succeeds",
+            node_db_exec(ndb, mutations[i]));
+        CONTENT_CHECK("malformed registry row cannot resolve a local chunk",
+            !db_market_content_find_chunk(ndb, id, 0, &chunk));
+        CONTENT_CHECK("malformed registry row has no registration identity",
+            db_market_content_registration_identity(ndb, id, identity) ==
+                MARKET_CONTENT_STATE_ERROR);
+        CONTENT_CHECK("registry fixture is restored",
+            node_db_exec(ndb, "ROLLBACK TO malformed_content"));
+    }
+    CONTENT_CHECK("registry corruption savepoint closes",
+        node_db_exec(ndb, "RELEASE malformed_content;"
+                          "PRAGMA ignore_check_constraints=OFF;"));
+    return failures;
+}
+
+static int content_model_unterminated_path(const uint8_t id[32],
+                                           const uint8_t chunk_hash[32])
+{
+    int failures = 0;
+    struct market_content_record row = {
+        .size_bytes = 1, .num_chunks = 1, .chunk_hashes = chunk_hash,
+        .chunk_hashes_len = 32, .registered_at = 1,
+    };
+    memcpy(row.offer_id, id, sizeof(row.offer_id));
+    sha3_256(chunk_hash, 32, row.root_hash);
+    memset(row.private_path, 'x', sizeof(row.private_path));
+    memcpy(row.private_path, "//server", sizeof("//server") - 1);
+    struct ar_errors errors;
+    CONTENT_CHECK("unterminated content path is refused",
+        !db_market_content_validate(&row, &errors));
+    return failures;
+}
+
 int file_market_content_tests(void)
 {
     int failures = 0;
@@ -670,6 +725,8 @@ int file_market_content_tests(void)
         content_verified_chunk_bytes(load_ok, &loaded, payload,
                                      sizeof(payload), chunk_sha3));
     free(loaded.data);
+    failures += content_model_malformed_rows(&ndb, offer.offer_id);
+    failures += content_model_unterminated_path(offer.offer_id, chunk_sha3);
 
 #if !defined(_WIN32)
     result = file_market_content_register(

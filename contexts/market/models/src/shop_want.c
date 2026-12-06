@@ -30,7 +30,11 @@
 #include <string.h>
 #include <limits.h>
 
-DEFINE_MODEL_CALLBACKS(shop_want)
+struct ar_callbacks *db_shop_want_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static const uint8_t want_magic[8] = {'Z','S','H','P','W','T','\r','\n'};
 
@@ -179,6 +183,8 @@ enum shop_want_error shop_want_body_root(const struct shop_want_v1 *want,
 {
     if (!want || !out)
         return SHOP_WANT_ERR_NULL;
+    if (!criteria_valid(want))
+        return SHOP_WANT_ERR_CRITERIA;
     uint8_t body[SHOP_WANT_BODY_MAX_BYTES];
     size_t body_len = want_body(want, body);
     static const char domain[] = SHOP_WANT_DOMAIN;
@@ -254,17 +260,18 @@ bool db_shop_want_validate(const struct shop_want *row,
                      "buyer_pubkey", "can't be all zero");
     validates_custom(errors, row->want.nonce != 0,
                      "nonce", "can't be zero");
-    validates_positive(errors, row, want.amount_zatoshi);
+    validates_range(errors, row, want.amount_zatoshi, 1, INT64_MAX);
     validates_custom(errors,
                      row->want.criteria_len >= 1 &&
                          row->want.criteria_len <= SHOP_WANT_CRITERIA_MAX,
                      "criteria_len", "must describe your request in 1 to 1024 bytes; shorten the description if needed");
-    validates_custom(errors,
-                     row->want.issued_unix > 0 &&
-                         row->want.expires_unix > row->want.issued_unix,
+    bool ordered = row->want.issued_unix > 0 &&
+        row->want.expires_unix > row->want.issued_unix;
+    validates_custom(errors, ordered,
                      "expires_unix", "must be later than the request's creation time; choose a later expiry time");
     validates_custom(errors,
-                     row->want.expires_unix - row->want.issued_unix <=
+                     !ordered ||
+                         row->want.expires_unix - row->want.issued_unix <=
                          SHOP_WANT_MAX_LIFETIME_SECS,
                      "expires_unix", "must be within 30 days of creation; choose an earlier expiry time");
     validates_custom(errors,
@@ -326,6 +333,10 @@ bool db_shop_want_save(struct node_db *ndb, const struct shop_want *row)
  * signed fields) plus the local-only columns. */
 static bool row_to_shop_want(sqlite3_stmt *s, struct shop_want *out)
 {
+    if (sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_type(s, 1) != SQLITE_BLOB ||
+        sqlite3_column_bytes(s, 0) != 32)
+        LOG_FAIL("shop", "shop_wants id or wire storage is malformed");
     memset(out, 0, sizeof(*out));
     AR_READ_BLOB(s, 0, out->want_id, 32);
 

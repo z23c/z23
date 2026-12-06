@@ -602,6 +602,31 @@ static bool sf_reply_committed(const struct zcl_command_reply *reply)
            reply->error.mutated;
 }
 
+static int sf_reject_text_wire(const char *dir, const char *fulfill_hex)
+{
+    int failures = 0;
+    char path[600];
+    (void)snprintf(path, sizeof(path), "%s/node.db", dir);
+    struct node_db ndb = {0};
+    uint8_t id[32];
+    bool opened = zcl_hex_decode_lower(fulfill_hex, id, sizeof(id)) &&
+        node_db_open_runtime(&ndb, path, "test.shop.fulfill.wire");
+    SF_CHECK("fulfillment wire fixture opens", opened);
+    if (opened) {
+        struct shop_fulfill row;
+        SF_CHECK("original BLOB fulfillment wire is readable",
+                 db_shop_fulfill_find(&ndb, id, &row));
+        SF_CHECK("fixture stores byte-identical fulfillment wire as TEXT",
+                 node_db_exec(&ndb, "PRAGMA ignore_check_constraints=ON;"
+                     "UPDATE shop_fulfills SET wire=CAST(wire AS TEXT);"
+                     "PRAGMA ignore_check_constraints=OFF;"));
+        SF_CHECK("TEXT fulfillment wire is refused",
+                 !db_shop_fulfill_find(&ndb, id, &row));
+        node_db_close(&ndb);
+    }
+    return failures;
+}
+
 static int sf_flow(void)
 {
     int failures = 0;
@@ -795,6 +820,7 @@ static int sf_flow(void)
     zcl_command_reply_free(&reply);
     json_free(&input);
 
+    failures += sf_reject_text_wire(dir, fulfill_id);
     test_rm_rf(dir);
     return failures;
 }

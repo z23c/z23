@@ -9,10 +9,15 @@
 #include "util/log_macros.h"
 
 #include <sqlite3.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
-DEFINE_MODEL_CALLBACKS(market_payment_claim)
+struct ar_callbacks *db_market_payment_claim_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static bool market_payment_status_valid(const char *status)
 {
@@ -38,16 +43,19 @@ bool db_market_payment_claim_validate(
                                             &record->offer) ==
             FILE_PAYMENT_AUTH_OK,
         "claim_wire", "could not be verified against the seller's signed offer. Check that the payment is for this offer.");
-    validates_custom(errors, market_payment_status_valid(record->status),
+    bool status_valid = memchr(record->status, '\0', sizeof(record->status)) &&
+        market_payment_status_valid(record->status);
+    validates_custom(errors, status_valid,
                      "status", "is invalid");
-    validates_string_present(errors, record->status_reason,
-                             "status_reason");
+    validates_custom(errors, record->status_reason[0] &&
+        memchr(record->status_reason, '\0', sizeof(record->status_reason)),
+        "status_reason", "must be nonempty and terminated");
     validates_range(errors, record, output_index, -1, INT32_MAX);
     validates_non_negative(errors, record, block_height);
     validates_non_negative(errors, record, confirmations);
     validates_positive(errors, record, observed_at);
     validates_non_negative(errors, record, reconciled_at);
-    if (strcmp(record->status, "CONFIRMED") == 0) {
+    if (status_valid && strcmp(record->status, "CONFIRMED") == 0) {
         validates_custom(errors,
             record->output_index >= 0 && record->block_height > 0 &&
             record->confirmations >= (int)FILE_MARKET_PAYMENT_MIN_CONFIRMATIONS,
@@ -107,9 +115,50 @@ bool db_market_payment_claim_save(
         AR_BIND_INT(s, 16, record->reconciled_at));
 }
 
+static bool market_payment_read_text(sqlite3_stmt *s, int col,
+                                     char *out, size_t cap)
+{
+    if (sqlite3_column_type(s, col) != SQLITE_TEXT)
+        return false;
+    const unsigned char *value = sqlite3_column_text(s, col);
+    int bytes = sqlite3_column_bytes(s, col);
+    if (!value || (size_t)bytes >= cap || memchr(value, '\0', (size_t)bytes))
+        return false;
+    memcpy(out, value, (size_t)bytes + 1);
+    return true;
+}
+
+static bool market_payment_read_int(sqlite3_stmt *s, int col, int min, int *out)
+{
+    if (sqlite3_column_type(s, col) != SQLITE_INTEGER)
+        return false;
+    int64_t value = AR_COL_INT(s, col);
+    if (value < min || value > INT_MAX)
+        return false;
+    *out = (int)value;
+    return true;
+}
+
+static bool market_payment_claim_read_metadata(
+    sqlite3_stmt *s, struct market_payment_claim_record *out)
+{
+    return market_payment_read_text(s, 2, out->status, sizeof(out->status)) &&
+        market_payment_status_valid(out->status) &&
+        market_payment_read_text(s, 3, out->status_reason,
+                                 sizeof(out->status_reason)) &&
+        market_payment_read_int(s, 4, -1, &out->output_index) &&
+        market_payment_read_int(s, 5, 0, &out->block_height) &&
+        market_payment_read_int(s, 6, 0, &out->confirmations) &&
+        sqlite3_column_type(s, 7) == SQLITE_INTEGER &&
+        sqlite3_column_type(s, 8) == SQLITE_INTEGER;
+}
+
 static bool market_payment_claim_read_row(
     sqlite3_stmt *s, struct market_payment_claim_record *out)
 {
+    if (sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_type(s, 1) != SQLITE_BLOB)
+        LOG_FAIL("market", "payment claim row wire storage is malformed");
     const uint8_t *claim_wire = sqlite3_column_blob(s, 0);
     const uint8_t *offer_wire = sqlite3_column_blob(s, 1);
     int claim_len = sqlite3_column_bytes(s, 0);
@@ -126,11 +175,8 @@ static bool market_payment_claim_read_row(
         file_offer_auth_decode(offer_wire, (size_t)offer_len,
                                &out->offer) != FILE_OFFER_AUTH_OK)
         LOG_FAIL("market", "payment claim row canonical decode failed");
-    AR_READ_STR(s, 2, out->status, sizeof(out->status));
-    AR_READ_STR(s, 3, out->status_reason, sizeof(out->status_reason));
-    out->output_index = (int)AR_COL_INT(s, 4);
-    out->block_height = (int)AR_COL_INT(s, 5);
-    out->confirmations = (int)AR_COL_INT(s, 6);
+    if (!market_payment_claim_read_metadata(s, out))
+        LOG_FAIL("market", "payment claim row metadata is malformed");
     out->observed_at = AR_COL_INT(s, 7);
     out->reconciled_at = AR_COL_INT(s, 8);
     return true;
@@ -217,7 +263,7 @@ static bool market_payment_authority_inputs_valid(
         seller_address[0] && memo && tip_height >= 0 && tip_hash && out;
 }
 
-/* Counts canonical blocks at the observed tip; -1 when prepare fails so the
+/* Counts canonical blocks at the observed tip; -1 on failure so the
  * caller can log the SQLite error itself. */
 static int market_payment_authority_tip_match_count(
     struct node_db *ndb, const uint8_t tip_hash[32], int tip_height)
@@ -228,17 +274,17 @@ static int market_payment_authority_tip_match_count(
             "WHERE hash=? AND height=? AND status>=3",
             -1, &s, NULL) != SQLITE_OK || !s)
         return -1;
-    AR_BIND_BLOB(s, 1, tip_hash, 32);
-    AR_BIND_INT(s, 2, tip_height);
-    int tip_matches = 0;
-    if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
-        tip_matches = sqlite3_column_int(s, 0);
+    int tip_matches = -1;
+    if (AR_BIND_BLOB(s, 1, tip_hash, 32) == SQLITE_OK &&
+        AR_BIND_INT(s, 2, tip_height) == SQLITE_OK &&
+        AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
+        (void)market_payment_read_int(s, 0, 0, &tip_matches);
     sqlite3_finalize(s);
     return tip_matches;
 }
 
 /* Counts exact locally-decrypted seller notes and records the receipt
- * placement when any match; -1 when prepare fails. */
+ * placement when any match; -1 on a query or decoding failure. */
 static int market_payment_authority_exact_note_count(
     struct node_db *ndb, const struct file_payment *payment,
     const char *seller_address,
@@ -257,18 +303,20 @@ static int market_payment_authority_exact_note_count(
             "AND n.memo=? AND n.source='local'",
             -1, &s, NULL) != SQLITE_OK || !s)
         return -1;
-    AR_BIND_BLOB(s, 1, payment->txid, 32);
-    AR_BIND_TEXT(s, 2, seller_address);
-    AR_BIND_INT(s, 3, payment->amount_zat);
-    AR_BIND_BLOB(s, 4, memo, FILE_MARKET_PAYMENT_MEMO_BYTES);
-    int exact_count = 0;
-    if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW) {
-        exact_count = sqlite3_column_int(s, 0);
-        if (exact_count > 0) {
-            out->output_index = sqlite3_column_int(s, 1);
-            out->block_height = sqlite3_column_int(s, 2);
+    int exact_count = -1;
+    if (AR_BIND_BLOB(s, 1, payment->txid, 32) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 2, seller_address) == SQLITE_OK &&
+        AR_BIND_INT(s, 3, payment->amount_zat) == SQLITE_OK &&
+        AR_BIND_BLOB(s, 4, memo, FILE_MARKET_PAYMENT_MEMO_BYTES) == SQLITE_OK &&
+        AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
+        (void)market_payment_read_int(s, 0, 0, &exact_count);
+    if (exact_count > 0) {
+        if (market_payment_read_int(s, 1, 0, &out->output_index) &&
+            market_payment_read_int(s, 2, 0, &out->block_height) &&
+            sqlite3_column_type(s, 3) == SQLITE_INTEGER)
             out->block_time = sqlite3_column_int64(s, 3);
-        }
+        else
+            exact_count = -1;
     }
     sqlite3_finalize(s);
     return exact_count;
@@ -310,7 +358,7 @@ enum market_payment_authority_state db_market_payment_observe_authority(
         memset(out, 0, sizeof(*out));
     if (!market_payment_authority_inputs_valid(
             ndb, payment, seller_address, memo, tip_height, tip_hash, out)) {
-        LOG_ERR("market", "payment authority observation has invalid inputs");
+        LOG_ERROR("market", "payment authority observation has invalid inputs");
         return MARKET_PAYMENT_AUTHORITY_UNKNOWN;
     }
 
@@ -320,8 +368,8 @@ enum market_payment_authority_state db_market_payment_observe_authority(
     int tip_matches = market_payment_authority_tip_match_count(
         ndb, tip_hash, tip_height);
     if (tip_matches < 0) {
-        LOG_ERR("market", "payment authority tip query prepare failed: %s",
-                sqlite3_errmsg(ndb->db));
+        LOG_ERROR("market", "payment authority tip query failed: %s",
+                  sqlite3_errmsg(ndb->db));
         return MARKET_PAYMENT_AUTHORITY_UNKNOWN;
     }
     if (tip_matches != 1)
@@ -334,8 +382,8 @@ enum market_payment_authority_state db_market_payment_observe_authority(
     int exact_count = market_payment_authority_exact_note_count(
         ndb, payment, seller_address, memo, out);
     if (exact_count < 0) {
-        LOG_ERR("market", "payment authority exact-note query failed: %s",
-                sqlite3_errmsg(ndb->db));
+        LOG_ERROR("market", "payment authority exact-note query failed: %s",
+                  sqlite3_errmsg(ndb->db));
         return MARKET_PAYMENT_AUTHORITY_UNKNOWN;
     }
     if (exact_count == 1)
@@ -351,15 +399,18 @@ enum market_payment_authority_state db_market_payment_observe_authority(
             "ON b.hash=t.block_hash AND b.height=t.block_height "
             "AND b.status>=3 WHERE t.txid=?",
             -1, &s, NULL) != SQLITE_OK || !s) {
-        LOG_ERR("market", "payment authority tx query failed: %s",
-                sqlite3_errmsg(ndb->db));
+        LOG_ERROR("market", "payment authority tx query failed: %s",
+                  sqlite3_errmsg(ndb->db));
         return MARKET_PAYMENT_AUTHORITY_UNKNOWN;
     }
-    AR_BIND_BLOB(s, 1, payment->txid, 32);
-    int canonical_tx = 0;
-    if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
-        canonical_tx = sqlite3_column_int(s, 0);
+    int canonical_tx = -1;
+    if (AR_BIND_BLOB(s, 1, payment->txid, 32) == SQLITE_OK &&
+        AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
+        (void)market_payment_read_int(s, 0, 0, &canonical_tx);
     sqlite3_finalize(s);
+    if (canonical_tx < 0)
+        LOG_RETURN(MARKET_PAYMENT_AUTHORITY_UNKNOWN, "market",
+                   "payment authority tx query failed");
     out->state = market_payment_authority_classify_canonical_tx(canonical_tx);
     return out->state;
 }

@@ -14,8 +14,16 @@
 #include <sqlite3.h>
 #include <string.h>
 
-DEFINE_MODEL_CALLBACKS(market_download)
-DEFINE_MODEL_CALLBACKS(market_download_chunk)
+struct ar_callbacks *db_market_download_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
+struct ar_callbacks *db_market_download_chunk_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 /* ── Column mapping ───────────────────────────────────────────────────────
  * SQL column list, read index and bind position all come from the field
@@ -71,15 +79,13 @@ bool db_market_download_validate(const struct market_download_record *record,
                      "offer_id", "can't be all zero");
     validates_custom(errors, zcl_bytes_any_set(record->root_hash, 32),
                      "root_hash", "can't be all zero");
-    validates_custom(errors, platform_path_is_absolute(
-        record->private_destination) &&
-        strnlen(record->private_destination, MARKET_DOWNLOAD_PATH_MAX) <
-            MARKET_DOWNLOAD_PATH_MAX,
+    validates_custom(errors, memchr(record->private_destination, '\0',
+                                    sizeof(record->private_destination)) &&
+        platform_path_is_absolute(record->private_destination),
         "private_destination", "must be a bounded absolute path");
-    validates_custom(errors, platform_path_is_absolute(
-        record->private_staging) &&
-        strnlen(record->private_staging, MARKET_DOWNLOAD_PATH_MAX) <
-            MARKET_DOWNLOAD_PATH_MAX,
+    validates_custom(errors, memchr(record->private_staging, '\0',
+                                    sizeof(record->private_staging)) &&
+        platform_path_is_absolute(record->private_staging),
         "private_staging", "must be a bounded absolute path");
     validates_positive(errors, record, size_bytes);
     validates_custom(errors,
@@ -147,6 +153,50 @@ bool db_market_download_save(struct node_db *ndb,
         market_download_bind(s, record));
 }
 
+static bool market_download_read_blob(sqlite3_stmt *s, int col)
+{
+    return sqlite3_column_type(s, col) == SQLITE_BLOB &&
+        sqlite3_column_blob(s, col) && sqlite3_column_bytes(s, col) == 32;
+}
+
+static bool market_download_read_path(sqlite3_stmt *s, int col)
+{
+    if (sqlite3_column_type(s, col) != SQLITE_TEXT)
+        return false;
+    const char *text = AR_COL_TEXT(s, col);
+    int bytes = sqlite3_column_bytes(s, col);
+    return text && bytes > 0 && bytes < (int)MARKET_DOWNLOAD_PATH_MAX &&
+        !memchr(text, '\0', (size_t)bytes) && platform_path_is_absolute(text);
+}
+
+static bool market_download_read_range(sqlite3_stmt *s, int col, int64_t max)
+{
+    if (sqlite3_column_type(s, col) != SQLITE_INTEGER)
+        return false;
+    int64_t value = AR_COL_INT(s, col);
+    return value >= 0 && value <= max;
+}
+
+static bool market_download_read_paths_and_ids(sqlite3_stmt *s)
+{
+    return market_download_read_blob(s, MD_IX_plan_id) &&
+        market_download_read_blob(s, MD_IX_offer_id) &&
+        market_download_read_blob(s, MD_IX_root_hash) &&
+        market_download_read_path(s, MD_IX_private_destination) &&
+        market_download_read_path(s, MD_IX_private_staging);
+}
+
+static bool market_download_read_progress(sqlite3_stmt *s)
+{
+    return market_download_read_range(s, MD_IX_size_bytes, INT64_MAX) &&
+        market_download_read_range(s, MD_IX_num_chunks, MARKET_DOWNLOAD_MAX_CHUNKS) &&
+        market_download_read_range(s, MD_IX_chunks_received, MARKET_DOWNLOAD_MAX_CHUNKS) &&
+        market_download_read_range(s, MD_IX_bytes_received, INT64_MAX) &&
+        market_download_read_range(s, MD_IX_state, MARKET_DOWNLOAD_FAILED) &&
+        market_download_read_range(s, MD_IX_created_at, INT64_MAX) &&
+        market_download_read_range(s, MD_IX_updated_at, INT64_MAX);
+}
+
 bool db_market_download_find(struct node_db *ndb,
                              const uint8_t plan_id[32],
                              struct market_download_record *out)
@@ -158,14 +208,23 @@ bool db_market_download_find(struct node_db *ndb,
         "SELECT " MARKET_DOWNLOAD_COLUMNS " FROM market_downloads "
         "WHERE plan_id=?",
         AR_BIND_BLOB(s, 1, plan_id, 32),
-        if (sqlite3_column_bytes(s, MD_IX_plan_id) != 32 ||
-            sqlite3_column_bytes(s, MD_IX_offer_id) != 32 ||
-            sqlite3_column_bytes(s, MD_IX_root_hash) != 32) {
+        if (!market_download_read_paths_and_ids(s) ||
+            !market_download_read_progress(s)) {
             memset(out, 0, sizeof(*out));
             AR_FINALIZE(s);
             return false;
         }
         market_download_read_row(out, s));
+}
+
+static bool market_download_chunk_row_valid(sqlite3_stmt *s)
+{
+    return market_download_read_blob(s, MDC_IX_plan_id) &&
+        market_download_read_blob(s, MDC_IX_chunk_sha3) &&
+        market_download_read_range(s, MDC_IX_chunk_index,
+                                   MARKET_DOWNLOAD_MAX_CHUNKS - 1u) &&
+        market_download_read_range(s, MDC_IX_size_bytes, FILE_MARKET_CHUNK_SIZE) &&
+        market_download_read_range(s, MDC_IX_created_at, INT64_MAX);
 }
 
 bool db_market_download_chunk_find(
@@ -180,8 +239,7 @@ bool db_market_download_chunk_find(
         "WHERE plan_id=? AND chunk_index=?",
         AR_BIND_BLOB(s, 1, plan_id, 32);
         AR_BIND_INT(s, 2, chunk_index),
-        if (sqlite3_column_bytes(s, MDC_IX_plan_id) != 32 ||
-            sqlite3_column_bytes(s, MDC_IX_chunk_sha3) != 32) {
+        if (!market_download_chunk_row_valid(s)) {
             memset(out, 0, sizeof(*out));
             AR_FINALIZE(s);
             return false;

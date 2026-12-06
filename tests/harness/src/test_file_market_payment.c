@@ -9,7 +9,11 @@
 #include "crypto/ed25519.h"
 #include "models/file_offer.h"
 #include "models/file_service.h"
+#include "models/market_content.h"
+#include "models/market_download.h"
 #include "models/market_payment_claim.h"
+#include "models/shop_fulfill.h"
+#include "models/shop_want.h"
 #include "models/wallet_tx.h"
 #include "net/file_market.h"
 #include "platform/time_compat.h"
@@ -21,7 +25,9 @@
 #include "wallet/wallet.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +40,50 @@
     if (condition) printf("OK\n");                                  \
     else { printf("FAIL\n"); failures++; }                          \
 } while (0)
+
+struct market_callback_probe {
+    atomic_bool *start;
+    struct ar_callbacks *registries[6];
+};
+
+static void *payment_test_get_registries(void *arg)
+{
+    struct market_callback_probe *probe = arg;
+    while (!atomic_load(probe->start)) {
+    }
+    probe->registries[0] = db_shop_want_callbacks();
+    probe->registries[1] = db_shop_fulfill_callbacks();
+    probe->registries[2] = db_market_payment_claim_callbacks();
+    probe->registries[3] = db_market_content_callbacks();
+    probe->registries[4] = db_market_download_callbacks();
+    probe->registries[5] = db_market_download_chunk_callbacks();
+    return NULL;
+}
+
+static int payment_test_callback_registries(void)
+{
+    int failures = 0;
+    atomic_bool start = false;
+    struct market_callback_probe worker = {.start = &start};
+    struct market_callback_probe caller = {.start = &start};
+    pthread_t thread;
+    bool started = pthread_create(&thread, NULL, payment_test_get_registries,
+                                  &worker) == 0;
+    PAYMENT_CHECK("parallel callback probe starts", started);
+    if (!started)
+        return failures;
+    atomic_store(&start, true);
+    payment_test_get_registries(&caller);
+    PAYMENT_CHECK("parallel callback probe joins", pthread_join(thread, NULL) == 0);
+    for (size_t i = 0; i < sizeof(caller.registries) / sizeof(caller.registries[0]); i++) {
+        PAYMENT_CHECK("parallel lookups return the same model registry",
+                      caller.registries[i] == worker.registries[i]);
+        for (size_t j = 0; j < i; j++)
+            PAYMENT_CHECK("different models have separate registries",
+                          caller.registries[i] != caller.registries[j]);
+    }
+    return failures;
+}
 
 static bool payment_test_offer(struct file_offer *offer, int64_t now_unix)
 {
@@ -467,6 +517,91 @@ static int payment_test_check_stale_unknown(struct node_db *ndb,
     return failures;
 }
 
+static int payment_test_malformed_claim(struct node_db *ndb,
+                                        const uint8_t claim_id[32])
+{
+    int failures = 0;
+    struct market_payment_claim_record record;
+    bool found = db_market_payment_claim_find(ndb, claim_id, &record);
+    PAYMENT_CHECK("valid claim fixture is readable", found);
+    if (!found)
+        return failures;
+    struct ar_errors errors;
+    memset(record.status_reason, 'x', sizeof(record.status_reason));
+    PAYMENT_CHECK("unterminated claim reason is refused",
+                  !db_market_payment_claim_validate(&record, &errors));
+    memset(record.status, 'x', sizeof(record.status));
+    record.status_reason[0] = 'x';
+    record.status_reason[1] = '\0';
+    PAYMENT_CHECK("unterminated claim status is refused",
+                  !db_market_payment_claim_validate(&record, &errors));
+    static const char *const mutations[] = {
+        "UPDATE market_payment_claims SET output_index=4294967296",
+        "UPDATE market_payment_claims SET block_height=100.5",
+        "UPDATE market_payment_claims SET confirmations=4294967298",
+        "UPDATE market_payment_claims SET status_reason='ok'||char(0)||'tail'",
+        "UPDATE market_payment_claims SET status_reason=printf('%0500d',1)",
+        "UPDATE market_payment_claims SET claim_wire=CAST(claim_wire AS TEXT)",
+    };
+    PAYMENT_CHECK("claim corruption savepoint opens",
+                  node_db_exec(ndb, "SAVEPOINT malformed_claim;"
+                                    "PRAGMA ignore_check_constraints=ON;"));
+    for (size_t i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
+        PAYMENT_CHECK("malformed claim fixture mutation succeeds",
+                      node_db_exec(ndb, mutations[i]));
+        PAYMENT_CHECK("malformed persisted claim is refused",
+                      !db_market_payment_claim_find(ndb, claim_id, &record));
+        PAYMENT_CHECK("claim fixture is restored",
+                      node_db_exec(ndb, "ROLLBACK TO malformed_claim"));
+    }
+    PAYMENT_CHECK("claim corruption savepoint closes",
+                  node_db_exec(ndb, "RELEASE malformed_claim;"
+                                    "PRAGMA ignore_check_constraints=OFF;"));
+    return failures;
+}
+
+static int payment_test_authority_bind_failure(
+    struct node_db *ndb, const struct file_payment *payment,
+    const struct file_offer *offer, const uint8_t tip_hash[32])
+{
+    int failures = 0;
+    uint8_t memo[FILE_MARKET_PAYMENT_MEMO_BYTES];
+    char address[256];
+    const struct chain_params *params = chain_params_get();
+    bool ready = sapling_encode_payment_address(
+        offer->z_addr, offer->z_addr + 11,
+        params->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS], address, sizeof(address)) &&
+        file_payment_memo_encode(payment, memo) == FILE_PAYMENT_AUTH_OK;
+    PAYMENT_CHECK("exact-note address and memo encode", ready);
+    if (!ready)
+        return failures;
+    struct market_payment_authority_observation observed;
+    PAYMENT_CHECK("exact-note query confirms at the normal SQLite limit",
+        db_market_payment_observe_authority(ndb, payment, address, memo,
+            101, tip_hash, &observed) == MARKET_PAYMENT_AUTHORITY_CONFIRMED);
+    PAYMENT_CHECK("invalid authority input returns the UNKNOWN enum",
+        db_market_payment_observe_authority(ndb, payment, NULL, memo,
+            101, tip_hash, &observed) == MARKET_PAYMENT_AUTHORITY_UNKNOWN);
+    int old_limit = sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH,
+                                  FILE_MARKET_PAYMENT_MEMO_BYTES - 1);
+    enum market_payment_authority_state state = db_market_payment_observe_authority(
+        ndb, payment, address, memo, 101, tip_hash, &observed);
+    sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, old_limit);
+    PAYMENT_CHECK("exact-note bind failure leaves canonical claim UNKNOWN",
+                  state == MARKET_PAYMENT_AUTHORITY_UNKNOWN);
+    PAYMENT_CHECK("fixture injects an exact-note SQLite step error",
+        node_db_exec(ndb, "CREATE TEMP VIEW wallet_sapling_notes AS "
+            "SELECT txid,block_height,address,value,memo,source,"
+            "abs(-9223372036854775808) AS output_index "
+            "FROM main.wallet_sapling_notes"));
+    PAYMENT_CHECK("exact-note step failure leaves canonical claim UNKNOWN",
+        db_market_payment_observe_authority(ndb, payment, address, memo,
+            101, tip_hash, &observed) == MARKET_PAYMENT_AUTHORITY_UNKNOWN);
+    PAYMENT_CHECK("exact-note query fixture is restored",
+        node_db_exec(ndb, "DROP VIEW temp.wallet_sapling_notes"));
+    return failures;
+}
+
 static int payment_test_check_canonical_confirm(
     struct node_db *ndb, struct main_state *main_state,
     const struct file_payment *payment, const struct file_offer *offer,
@@ -505,6 +640,8 @@ static int payment_test_check_canonical_confirm(
         payment->buyer_pubkey, 0, now_unix + 3, &authorization);
     PAYMENT_CHECK("confirmed range does not authorize another chunk",
                   result.ok && !authorization.authorized);
+    failures += payment_test_malformed_claim(ndb, payment->claim_id);
+    failures += payment_test_authority_bind_failure(ndb, payment, offer, tip_hash);
     return failures;
 }
 
@@ -807,6 +944,7 @@ static int payment_test_missing_service_args(struct node_db *ndb,
 int file_market_payment_tests(void)
 {
     int failures = 0;
+    failures += payment_test_callback_registries();
     int64_t now_unix = (int64_t)platform_time_wall_time_t();
     struct file_offer offer;
     struct file_payment payment;
