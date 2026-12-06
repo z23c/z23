@@ -3,14 +3,20 @@
 
 #include "test/test_core.h"
 
+#include "../../../engine/composition/src/boot_mesh_drop_internal.h"
 #include "base/hex.h"
+#include "config/boot_internal.h"
 #include "crypto/curve25519.h"
 #include "crypto/ed25519.h"
+#include "crypto/sha3.h"
+#include "models/mesh_pairing.h"
 #include "platform/directory_transaction.h"
+#include "platform/time_compat.h"
 #include "session/mesh_private_object_crypto.h"
 #include "session/mesh_private_object_root.h"
 #include "services/mesh_private_object_receiver.h"
 
+#include <stdio.h>
 #include <string.h>
 
 struct receiver_fixture {
@@ -651,10 +657,208 @@ static int receiver_transfer_failure(enum receiver_failure failure)
     return failures;
 }
 
+struct receiver_grant_case {
+    struct node_db ndb;
+    struct db_service db;
+    struct boot_svc_ctx svc;
+    struct mesh_stream stream;
+    struct mesh_drop_session session;
+    struct mesh_drop_open open;
+    struct db_mesh_pairing pairing;
+    struct mesh_private_object_receiver *receiver;
+};
+
+static void receiver_grant_case_close(struct receiver_grant_case *c)
+{
+    mesh_private_object_receiver_free(c->receiver);
+    c->receiver = NULL;
+    db_service_stop(&c->db);
+    zcl_cond_destroy(&c->db.queue_cond);
+    zcl_mutex_destroy(&c->db.queue_mutex);
+    if (c->ndb.open) node_db_close(&c->ndb);
+}
+
+static bool receiver_drop_grant_offer(struct receiver_grant_case *c,
+                                      const struct receiver_fixture *fixture)
+{
+    c->open.offer = fixture->offer;
+    memset(c->open.offer.grant_id, 0, 32);
+    memset(c->open.sha256, 0xa7, 32);
+    snprintf(c->open.name, sizeof(c->open.name), "hello.txt");
+    uint8_t owner_master[32];
+    memcpy(owner_master, c->open.offer.source_master_pubkey, 32);
+    memcpy(c->open.offer.target_master_pubkey, owner_master, 32);
+    sha3_256(c->open.offer.target_noise_static, 32,
+             c->open.offer.network_genesis);
+    c->open.offer.pairing_revocation_generation = 0;
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (now < 120) return false;
+    c->open.offer.issued_unix = (uint64_t)now - 1u;
+    c->open.offer.expires_unix = (uint64_t)now + 59u;
+    memcpy(c->pairing.network_genesis, c->open.offer.network_genesis, 32);
+    memcpy(c->pairing.peer_master_pubkey, owner_master, 32);
+    memcpy(c->pairing.peer_noise_pubkey, c->open.offer.source_noise_static, 32);
+    c->pairing.auth_mode = MESH_PAIR_AUTH_OWNER_KEY;
+    c->pairing.capability_mask = MESH_PAIRING_CAP_STATUS_READ |
+        MESH_PAIRING_CAP_PRIVATE_OBJECT;
+    c->pairing.delegation_sequence = 1;
+    c->pairing.paired_at = now - 120;
+    c->pairing.expires_at = now + 120;
+    uint8_t wire[MESH_DROP_OPEN_MAX_BYTES];
+    size_t wire_len = 0;
+    return mesh_pairing_id_derive(
+               c->pairing.network_genesis, owner_master,
+               c->pairing.peer_noise_pubkey, c->pairing.pairing_id) &&
+        zcl_hex_decode_lower(c->pairing.pairing_id,
+                             c->open.offer.pairing_id, 32) &&
+        mesh_drop_open_finalize(&c->open, fixture->online_seed, wire,
+                                sizeof(wire), &wire_len);
+}
+
+static bool receiver_grant_case_open(struct receiver_grant_case *c,
+    const char *dir, const char *name, const struct receiver_fixture *fixture)
+{
+    memset(c, 0, sizeof(*c));
+    db_service_init(&c->db);
+    if (!receiver_drop_grant_offer(c, fixture)) return false;
+    char path[600];
+    int wrote = snprintf(path, sizeof(path), "%s/%s.db", dir, name);
+    bool ok = wrote > 0 && (size_t)wrote < sizeof(path) &&
+        node_db_open(&c->ndb, path) && db_service_attach(&c->db, &c->ndb) &&
+        db_service_start_test_worker(&c->db) &&
+        db_mesh_pairing_insert(&c->ndb, &c->pairing) &&
+        mesh_private_object_receiver_create(
+            dir, fixture->target_secret, &c->receiver).ok;
+    if (!ok) {
+        receiver_grant_case_close(c);
+        return false;
+    }
+    c->svc.runtime.db_service = &c->db;
+    c->svc.datadir = dir;
+    c->stream.id = 1;
+    memcpy(c->stream.peer_static, c->open.offer.source_noise_static, 32);
+    memcpy(c->stream.transcript_hash, c->open.offer.transcript_hash, 32);
+    c->stream.connection_generation = c->open.offer.connection_generation;
+    c->session.open = c->open;
+    memcpy(c->session.target_master, c->open.offer.target_master_pubkey, 32);
+    memcpy(c->session.target_noise, c->open.offer.target_noise_static, 32);
+    memcpy(c->session.target_secret, fixture->target_secret, 32);
+    c->session.receiver = c->receiver;
+    return true;
+}
+
+/* raw-sql-ok:test-fixture -- read-only row count proves grant atomicity. */
+static bool receiver_drop_grant_count(struct node_db *ndb, int64_t *count)
+{
+    sqlite3_stmt *st = NULL;
+    *count = -1;
+    if (sqlite3_prepare_v2(ndb->db,
+            "SELECT count(*) FROM mesh_capability_grants", -1,
+            &st, NULL) != SQLITE_OK)
+        return false;
+    bool ok = sqlite3_stmt_readonly(st) && sqlite3_step(st) == SQLITE_ROW;
+    if (ok) *count = sqlite3_column_int64(st, 0);
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static int receiver_drop_grant_admission(void)
+{
+    int failures = 0;
+    TEST_CASE("drop grant admission persists only authorized offers") {
+        char dir[512];
+        test_make_tmpdir(dir, sizeof(dir), "mesh_private_receiver", "grant");
+        struct receiver_fixture fixture;
+        ASSERT(receiver_fixture_make(&fixture, 12));
+        struct receiver_grant_case c;
+        ASSERT(receiver_grant_case_open(&c, dir, "valid", &fixture));
+        int64_t count = -1;
+        ASSERT(receiver_drop_grant_count(&c.ndb, &count));
+        ASSERT_EQ(count, 0);
+        ASSERT(boot_mesh_drop_test_grant_admit(
+            &c.svc, &c.stream, &c.session));
+        ASSERT_EQ(c.session.admission.reason,
+                  MESH_PRIVATE_OBJECT_ADMISSION_NEW);
+        ASSERT(receiver_drop_grant_count(&c.ndb, &count));
+        ASSERT_EQ(count, 1);
+        c.stream.id++;
+        c.session.grant_saved = false;
+        ASSERT(boot_mesh_drop_test_grant_admit(
+            &c.svc, &c.stream, &c.session));
+        ASSERT_EQ(c.session.admission.reason,
+                  MESH_PRIVATE_OBJECT_ADMISSION_RESUME);
+        ASSERT(receiver_drop_grant_count(&c.ndb, &count));
+        ASSERT_EQ(count, 1);
+        receiver_grant_case_close(&c);
+
+        ASSERT(receiver_grant_case_open(&c, dir, "rejected", &fixture));
+        c.open.offer.signature[0] ^= 1u;
+        c.session.open = c.open;
+        ASSERT(!boot_mesh_drop_test_grant_admit(
+            &c.svc, &c.stream, &c.session));
+        ASSERT(receiver_drop_grant_count(&c.ndb, &count));
+        ASSERT_EQ(count, 0);
+        receiver_grant_case_close(&c);
+        test_rm_rf_recursive(dir);
+    } TEST_END
+    return failures;
+}
+
+static int receiver_drop_protocol(void)
+{
+    int failures = 0;
+    TEST_CASE("drop offer binds digest, safe name, size, grant, and signature") {
+        struct receiver_fixture fixture;
+        ASSERT(receiver_fixture_make(&fixture, 11));
+        struct mesh_drop_open open = {0};
+        open.offer = fixture.offer;
+        memset(open.offer.grant_id, 0, 32);
+        memset(open.sha256, 0xa7, 32);
+        snprintf(open.name, sizeof(open.name), "hello.txt");
+        uint8_t wire[MESH_DROP_OPEN_MAX_BYTES];
+        size_t wire_len = 0;
+        ASSERT(mesh_drop_open_finalize(&open, fixture.online_seed, wire,
+                                       sizeof(wire), &wire_len));
+        struct mesh_drop_open decoded;
+        ASSERT(mesh_drop_open_decode(&decoded, wire, wire_len));
+        ASSERT_STR_EQ(decoded.name, "hello.txt");
+        ASSERT(memcmp(decoded.sha256, open.sha256, 32) == 0);
+        ASSERT(memcmp(decoded.offer.ciphertext_root,
+                      fixture.offer.ciphertext_root, 32) == 0);
+        struct db_mesh_capability_grant grant;
+        ASSERT(mesh_drop_grant_from_open(&decoded, &grant));
+        uint8_t grant_id[32];
+        ASSERT(zcl_hex_decode_lower(grant.grant_id, grant_id, 32));
+        ASSERT(memcmp(grant_id, decoded.offer.grant_id, 32) == 0);
+
+        uint8_t corrupted[MESH_DROP_OPEN_MAX_BYTES];
+        memcpy(corrupted, wire, wire_len);
+        corrupted[10] ^= 1u;
+        ASSERT(!mesh_drop_open_decode(&decoded, corrupted, wire_len));
+        struct mesh_drop_open invalid = open;
+        snprintf(invalid.name, sizeof(invalid.name), "../evil");
+        ASSERT(!mesh_drop_name_valid(invalid.name));
+        ASSERT(!mesh_drop_open_finalize(&invalid, fixture.online_seed, wire,
+                                        sizeof(wire), &wire_len));
+        snprintf(invalid.name, sizeof(invalid.name), "CON");
+        ASSERT(!mesh_drop_name_valid(invalid.name));
+        ASSERT(!mesh_drop_name_valid("CON.txt"));
+        ASSERT(!mesh_drop_name_valid("nul.bin"));
+        ASSERT(!mesh_drop_name_valid("COM1.log"));
+        ASSERT(mesh_drop_name_valid("console.txt"));
+        ASSERT(mesh_drop_name_valid("COM10.txt"));
+        invalid = open;
+        invalid.offer.object_size_bytes = MESH_DROP_MAX_OBJECT_BYTES + 1u;
+        ASSERT(!mesh_drop_open_finalize(&invalid, fixture.online_seed, wire,
+                                        sizeof(wire), &wire_len));
+    } TEST_END
+    return failures;
+}
+
 int test_mesh_private_object_receiver(void)
 {
     return receiver_order_and_disconnect() + receiver_capacity_and_cancel() +
-           receiver_cancel_before_chunk() +
+           receiver_cancel_before_chunk() + receiver_drop_protocol() +
+           receiver_drop_grant_admission() +
            receiver_transfer_failure(RECEIVER_WRONG_CIPHERTEXT_ROOT) +
            receiver_transfer_failure(RECEIVER_WRONG_PLAINTEXT_ROOT) +
            receiver_transfer_failure(RECEIVER_OVERSIZED_CHUNK) +

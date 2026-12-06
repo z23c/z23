@@ -70,8 +70,10 @@ static bool mesh_status_rpc(const struct json_value *input, const char *method,
     }
     zcl_native_bridge_ensure_rpc();
     bool joins = strcmp(method, "mesh_pairing_join") == 0;
+    bool drop_send = strcmp(method, "mesh_drop_send") == 0;
     char *raw = joins ? node_rpc_call_deadline(method, params, 2000, 35000)
-                      : node_rpc_call(method, params);
+        : drop_send ? node_rpc_call_deadline(method, params, 2000, 70000)
+                    : node_rpc_call(method, params);
     if (joins)
         memory_cleanse(params, strlen(params));
     free(params);
@@ -448,6 +450,18 @@ void zcl_native_handle_ops_mesh_pair_join(
     mesh_pair_bridge(request, request->input, "mesh_pairing_join", true, reply);
 }
 
+void zcl_native_handle_ops_mesh_drop_send(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    mesh_pair_bridge(request, request->input, "mesh_drop_send", true, reply);
+}
+
+void zcl_native_handle_ops_mesh_drop_inbox(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    mesh_pair_bridge(request, request->input, "mesh_drop_inbox", false, reply);
+}
+
 void zcl_native_handle_ops_mesh_pair_plan(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -487,6 +501,9 @@ static void mesh_pair_fill_commit_input(struct json_value *commit_input,
         input ? json_get(input, "terminal") : NULL;
     if (terminal && terminal->type == JSON_BOOL && json_get_bool(terminal))
         json_push_kv_bool(commit_input, "terminal", true);
+    const struct json_value *drop = input ? json_get(input, "drop") : NULL;
+    if (drop && drop->type == JSON_BOOL && json_get_bool(drop))
+        json_push_kv_bool(commit_input, "drop", true);
 }
 
 void zcl_native_handle_ops_mesh_pair_commit(

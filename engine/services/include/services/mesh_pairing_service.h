@@ -171,6 +171,13 @@ enum mesh_pairing_reason mesh_pairing_service_authorize_terminal(
     const struct vcs_zcode_dht_delegation *live_delegation,
     const uint8_t session_noise_static[32], int64_t now);
 
+/* Authorize verified private-object receipt with the same live authority. */
+enum mesh_pairing_reason mesh_pairing_service_authorize_private_object(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const char *pairing_id,
+    const struct vcs_zcode_dht_delegation *live_delegation,
+    const uint8_t session_noise_static[32], int64_t now);
+
 /* Prove that an active local pairing, exact Noise peer, and current delegated
  * identity converge on this node's active chain. This grants no operation;
  * the caller must separately require one exact local capability. */

@@ -105,7 +105,7 @@ QB_COLUMN(op_return_index, tag_text)
 QB_COLUMN(op_return_index, payload_len)
 QB_COLUMN(op_return_index, payload_sha3)
 
-/* catalog_digest_history — schema v91, database_migrate_features_v67_up.c */
+/* catalog_digest_history — schema v91, database_migrate_features_v79_up.c */
 QB_TABLE(catalog_digest_history)
 QB_COLUMN(catalog_digest_history, catalog)
 QB_COLUMN(catalog_digest_history, height)
@@ -183,7 +183,7 @@ QB_COLUMN(peer_chain_observations, first_seen)
 QB_COLUMN(peer_chain_observations, last_seen)
 QB_COLUMN(peer_chain_observations, observed_at)
 
-/* fleet_board_posts — schema v84, database_migrate_features_v67_up.c */
+/* fleet_board_posts — schema v84, database_migrate_features_v79_up.c */
 QB_TABLE(fleet_board_posts)
 QB_COLUMN(fleet_board_posts, id)
 QB_COLUMN(fleet_board_posts, seq)
@@ -209,7 +209,7 @@ QB_COLUMN(fleet_board_posts, room)
 QB_COLUMN(fleet_board_posts, arrival)
 QB_COLUMN(fleet_board_posts, pq_signature)
 QB_COLUMN(fleet_board_posts, stored_bytes)
-/* fleet_board_deliveries — schema v93, database_migrate_features_v67_up.c */
+/* fleet_board_deliveries — schema v93, database_migrate_features_v79_up.c */
 QB_TABLE(fleet_board_deliveries)
 QB_COLUMN(fleet_board_deliveries, post_id)
 QB_COLUMN(fleet_board_deliveries, peer)

@@ -38,10 +38,12 @@ static bool admission_pairing_matches(
     const struct vcs_zcode_dht_delegation *delegation)
 {
     uint8_t pairing_id[32];
-    return zcl_hex_decode_lower(pairing->pairing_id, pairing_id, 32) &&
+    bool authority = pairing->auth_mode == MESH_PAIR_AUTH_OWNER_KEY
+        ? !delegation
+        : delegation && delegation->doc.seq >= pairing->delegation_sequence;
+    return authority && zcl_hex_decode_lower(pairing->pairing_id, pairing_id, 32) &&
            memcmp(pairing_id, offer->pairing_id, 32) == 0 &&
-           memcmp(pairing->network_genesis, offer->network_genesis, 32) == 0 &&
-           delegation->doc.seq >= pairing->delegation_sequence;
+           memcmp(pairing->network_genesis, offer->network_genesis, 32) == 0;
 }
 
 static bool admission_quota_exceeded(
@@ -83,8 +85,9 @@ static bool admission_context_missing(
     const uint8_t local_master_pubkey[32],
     const uint8_t local_noise_static[32], uint64_t now_unix)
 {
+    (void)source_delegation;
     return !ndb || !ndb->open || !network_genesis || !offer || !session ||
-           !source_delegation || !local_master_pubkey || !local_noise_static ||
+           !local_master_pubkey || !local_noise_static ||
            now_unix == 0 || now_unix > (uint64_t)INT64_MAX;
 }
 
@@ -106,7 +109,7 @@ static enum mesh_private_object_admission_reason admission_identity_refusal(
     if (memcmp(offer->transcript_hash, session->transcript_hash, 32) != 0 ||
         offer->connection_generation != session->connection_generation)
         return MESH_PRIVATE_OBJECT_ADMISSION_SESSION_MISMATCH;
-    if (!admission_delegation_matches(offer, delegation))
+    if (delegation && !admission_delegation_matches(offer, delegation))
         return MESH_PRIVATE_OBJECT_ADMISSION_DELEGATION_INVALID;
     return MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT;
 }
@@ -132,10 +135,12 @@ static enum mesh_private_object_admission_reason admission_pairing_refusal(
     if (now_unix < (uint64_t)pairing->paired_at ||
         pairing->revocation_generation != offer->pairing_revocation_generation)
         return MESH_PRIVATE_OBJECT_ADMISSION_PAIRING_INVALID;
+    bool owner = pairing->auth_mode == MESH_PAIR_AUTH_OWNER_KEY;
     enum mesh_pairing_reason delegated =
-        mesh_pairing_service_authorize_delegation(
-            ndb, network_genesis, pairing_id, delegation,
-            offer->source_noise_static, (int64_t)now_unix);
+        mesh_pairing_service_authorize_private_object(
+            ndb, owner ? NULL : network_genesis, pairing_id,
+            owner ? NULL : delegation, offer->source_noise_static,
+            (int64_t)now_unix);
     if (delegated == MESH_PAIRING_ALREADY_REVOKED)
         return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
     if (delegated == MESH_PAIRING_EXPIRED)
@@ -242,6 +247,43 @@ static enum mesh_private_object_admission_reason admission_claim_reason(
         current_pairing.revoked_at != 0)
         return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
     return MESH_PRIVATE_OBJECT_ADMISSION_CLAIM_REFUSED;
+}
+
+struct zcl_result mesh_private_object_authorize_offer(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const struct mesh_private_object_offer_v1 *offer,
+    const struct noise_transport_snapshot *session,
+    const struct vcs_zcode_dht_delegation *source_delegation,
+    const uint8_t local_master_pubkey[32],
+    const uint8_t local_noise_static[32], uint64_t now_unix,
+    bool *allowed_out)
+{
+    if (!allowed_out)
+        return ZCL_ERR(-1, "private-object authorization requires output");
+    *allowed_out = false;
+    if (admission_context_missing(ndb, network_genesis, offer, session,
+                                  source_delegation, local_master_pubkey,
+                                  local_noise_static, now_unix))
+        return ZCL_ERR(-1, "private-object authorization context unavailable");
+    enum mesh_private_object_admission_reason refusal =
+        admission_identity_refusal(offer, session, source_delegation);
+    if (refusal != MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT)
+        return ZCL_OK;
+    char pairing_id[MESH_PAIRING_ID_HEX + 1];
+    zcl_hex_encode(offer->pairing_id, 32, pairing_id);
+    struct db_mesh_pairing pairing;
+    refusal = admission_pairing_refusal(ndb, network_genesis, offer,
+                                        source_delegation, pairing_id,
+                                        now_unix, &pairing);
+    if (refusal != MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT)
+        return ZCL_OK;
+    if (memcmp(offer->target_master_pubkey, local_master_pubkey, 32) != 0 ||
+        memcmp(offer->target_noise_static, local_noise_static, 32) != 0)
+        return ZCL_OK;
+    if (now_unix < offer->issued_unix || now_unix >= offer->expires_unix)
+        return ZCL_OK;
+    *allowed_out = true;
+    return ZCL_OK;
 }
 
 struct zcl_result mesh_private_object_admit_offer(

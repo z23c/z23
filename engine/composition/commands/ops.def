@@ -664,6 +664,43 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_ops_mesh_terminal)
+ZCL_COMMAND_BRANCH("ops.mesh.drop", "ops.mesh", "Private drops",
+                   ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.drop.send", "ops.mesh.drop", "drop.send",
+    "Send a private file to a paired machine",
+    "Reads one local regular file without following its final symlink, seals it "
+    "for the selected paired peer, and waits for an exact SHA-256 receipt. The "
+    "peer must be connected over Noise and both sides need private-object "
+    "permission. The receiver publishes only fully authenticated plaintext into "
+    "its private inbox. Files are limited to 16 MiB; names use ASCII letters, "
+    "digits, dot, underscore, or dash.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,drop,send,file,private,noise,pairing",
+    "zcl.mesh.drop.send.input.v1", "zcl.mesh.drop.receipt.v1",
+    "path,to", "path,to", "z23 drop send ./report.txt --to=<64hex>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_mesh_drop_send)
+ZCL_COMMAND_READY_READ(
+    "ops.mesh.drop.inbox", "ops.mesh.drop", "drop.inbox",
+    "List verified private files",
+    "Lists the local private inbox with each display name, exact SHA-256, byte "
+    "size, receipt time, and local path. Results are bounded to 64 files; no "
+    "unverified staged content is listed.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,drop,inbox,file,private,verified,sha256",
+    "zcl.command.empty_input.v1", "zcl.mesh.drop.inbox.v1", "", "",
+    "z23 drop inbox",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_drop_inbox)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.machines", "ops.mesh", "machines",
     "List paired machines and check their connections",
@@ -733,10 +770,11 @@ ZCL_COMMAND_READY_COMMAND(
     "Invite another machine",
     "Creates a single-use, status-read invite for this node's Noise identity. "
     "Share the token privately. The endpoint defaults to the node's onion. "
-    "--allow=tunnel opts in to tunnel requests from the redeemer; ports still require an allow rule.",
-    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise",
+    "--allow=tunnel opts in to tunnel requests from the redeemer; ports still require an allow rule. "
+    "--drop also opts both machines into verified private-object receipt.",
+    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise,drop,file",
     "zcl.ops_mesh_pair_invite.input.v1", "zcl.mesh.pairing.invite.v1",
-    "endpoint,allow", "", "z23 pair invite [--endpoint=127.0.0.1:8033] [--allow=tunnel]",
+    "endpoint,allow,drop", "", "z23 pair invite [--endpoint=127.0.0.1:8033] [--allow=tunnel] [--drop]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -789,8 +827,9 @@ ZCL_COMMAND_READY_COMMAND(
     "The ceremony gate. --fingerprint is MANDATORY: the out-of-band compared "
     "peer Noise fingerprint (ops mesh pair plan here, ops mesh identity on "
     "the other machine). Re-derives the live session and held delegation at "
-    "commit time, then records a durable pairing with status-read-only "
-    "capability expiring in --days days (default 7, maximum 30). The pairing "
+    "commit time, then records a durable pairing with status-read capability "
+    "expiring in --days days (default 7, maximum 30). --drop also opts into "
+    "verified private-object receipt. The pairing "
     "authority rechecks genesis, active ZID projection, finality-delayed "
     "beacon, delegation signature, and fingerprint binding; every refusal is "
     "a named code and writes nothing. Re-running is safe: the existing "
@@ -798,9 +837,9 @@ ZCL_COMMAND_READY_COMMAND(
     "extended (never shortened); another scope or delegation sequence is "
     "IDENTITY_COLLISION and a revoked id stays revoked. Never dials.",
     ZCL_COMMAND_RESULT_BUDGET,
-    "mesh,pair,commit,noise,fingerprint,ceremony,status-read",
+    "mesh,pair,commit,noise,fingerprint,ceremony,status-read,drop,file",
     "zcl.ops_mesh_pair_commit.input.v1", "zcl.mesh.pairing.commit.v1",
-    "peer,fingerprint,days,terminal", "peer",
+    "peer,fingerprint,days,terminal,drop", "peer",
     "z23 ops mesh pair commit --peer=<selector> --fingerprint=<64hex> [--days=7]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,

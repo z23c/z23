@@ -707,8 +707,11 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
     }
     struct boot_svc_ctx *svc = g_stream_svc;
     struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
-    if (!peer)
+    if (!peer) {
+        LOG_ERROR("net.mesh_stream", "send: bound peer missing stream=%llu",
+                  (unsigned long long)st->id);
         return false;
+    }
     bool ok = stream_send_data(svc->msg_processor, peer, st->id, payload,
                                payload_len);
     p2p_node_release(peer);

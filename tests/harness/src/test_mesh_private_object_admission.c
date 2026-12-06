@@ -140,7 +140,8 @@ static bool admission_fixture_pairing_insert(
     memcpy(f->pairing.peer_master_pubkey,
            f->delegation.doc.master_pubkey, 32);
     memcpy(f->pairing.peer_noise_pubkey, m->source_noise, 32);
-    f->pairing.capability_mask = MESH_PAIRING_CAP_STATUS_READ;
+    f->pairing.capability_mask = MESH_PAIRING_CAP_STATUS_READ |
+        MESH_PAIRING_CAP_PRIVATE_OBJECT;
     f->pairing.delegation_sequence = 7;
     f->pairing.paired_at = 2000;
     f->pairing.expires_at = 4000;

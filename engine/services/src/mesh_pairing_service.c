@@ -175,14 +175,14 @@ static bool mesh_pairing_session_bound(
                                     delegation->noise_static_pubkey, 32);
 }
 
-/* Status-read is the always-granted base capability; terminal-exec may
- * ride alongside it (the operator opted in at commit time), never alone
- * and never with a bit outside the known set. */
+/* Status-read is the base capability; privileged operations are explicit
+ * commit-time additions and can never appear without it. */
 static bool mesh_pairing_capability_mask_known(uint64_t capability_mask)
 {
-    return capability_mask == MESH_PAIRING_CAP_STATUS_READ ||
-           capability_mask ==
-               (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC);
+    uint64_t optional = MESH_PAIRING_CAP_TERMINAL_EXEC |
+        MESH_PAIRING_CAP_PRIVATE_OBJECT;
+    return (capability_mask & MESH_PAIRING_CAP_STATUS_READ) != 0 &&
+        (capability_mask & ~(MESH_PAIRING_CAP_STATUS_READ | optional)) == 0;
 }
 
 static bool mesh_pairing_accept_window_valid(int64_t now, int64_t expires_at)
@@ -615,15 +615,29 @@ static bool mesh_pairing_reauthorized(
                                        required_capability);
 }
 
+static bool mesh_pairing_owner_invite_inputs_valid(
+    struct node_db *ndb, const uint8_t owner_pubkey[32], uint64_t capability_mask,
+    int64_t ttl, int64_t now, const uint8_t out_secret_32[32],
+    const uint8_t out_invite_hash_32[32])
+{
+    /* Owner opt-ins are tunnel (16) and drop (32), granted independently;
+     * 0 keeps the historical "base grant only" default. */
+    bool capability_ok = capability_mask == 0 ||
+        mesh_pairing_owner_mask_valid(capability_mask);
+    return ndb && owner_pubkey && out_secret_32 && out_invite_hash_32 &&
+        out_secret_32 != out_invite_hash_32 && ttl > 0 && ttl <= 3600 &&
+        now > 0 && now <= INT64_MAX - ttl && capability_ok;
+}
+
 bool mesh_pairing_owner_invite_create(
     struct node_db *ndb, const uint8_t owner_pubkey[32],
     uint64_t capability_mask, int64_t ttl_s, int64_t now,
     uint8_t out_secret_32[32], uint8_t out_invite_hash_32[32])
 {
     int64_t ttl = ttl_s == 0 ? 900 : ttl_s;
-    if (!ndb || !owner_pubkey || !out_secret_32 ||
-        !out_invite_hash_32 || out_secret_32 == out_invite_hash_32 ||
-        ttl <= 0 || ttl > 3600 || now <= 0 || now > INT64_MAX - ttl)
+    if (!mesh_pairing_owner_invite_inputs_valid(
+            ndb, owner_pubkey, capability_mask, ttl, now, out_secret_32,
+            out_invite_hash_32))
         return false;
     if (capability_mask != 0 && !mesh_pairing_owner_mask_valid(capability_mask))
         return false;
@@ -683,7 +697,8 @@ static enum mesh_pairing_reason mesh_pairing_authorize_owner(
     const uint8_t session_noise_static[32],
     uint64_t required_capability, int64_t now)
 {
-    if (required_capability != MESH_PAIRING_CAP_STATUS_READ)
+    if (required_capability != MESH_PAIRING_CAP_STATUS_READ &&
+        required_capability != MESH_PAIRING_CAP_PRIVATE_OBJECT)
         return MESH_PAIRING_CAPABILITY_UNAVAILABLE;
     if (now < before->paired_at)
         return MESH_PAIRING_WINDOW_INVALID;
@@ -758,6 +773,17 @@ enum mesh_pairing_reason mesh_pairing_service_authorize_terminal(
     return mesh_pairing_authorize(
         ndb, network_genesis, pairing_id, live_delegation,
         session_noise_static, MESH_PAIRING_CAP_TERMINAL_EXEC, now);
+}
+
+enum mesh_pairing_reason mesh_pairing_service_authorize_private_object(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const char *pairing_id,
+    const struct vcs_zcode_dht_delegation *live_delegation,
+    const uint8_t session_noise_static[32], int64_t now)
+{
+    return mesh_pairing_authorize(
+        ndb, network_genesis, pairing_id, live_delegation,
+        session_noise_static, MESH_PAIRING_CAP_PRIVATE_OBJECT, now);
 }
 
 enum mesh_pairing_reason mesh_pairing_service_authorize_delegation(

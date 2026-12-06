@@ -71,6 +71,7 @@ ops.recovery.rebuild       exempt: refold reset, gated by copy-prove doctrine
 ops.mesh.pair.commit       exempt: node.db pairing AR write via mesh_pairing_service, no artifact install
 ops.mesh.pair.invite       exempt: records an expiring single-use node.db invite through the pairing service
 ops.mesh.pair.join         exempt: redeems a Noise-bound invite and records status-read pairing authority in node.db
+ops.mesh.drop.send         exempt: sends a verified private file to a paired peer; no artifact install or running-binary change
 
 # ZCL app-feature writes (engine/composition/commands/app_features.def). None of them
 # installs a privileged datadir artifact, so every row stays `exempt` — the

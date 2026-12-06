@@ -20,11 +20,23 @@
  * capability-gated host-exec grant; it is deliberately not implemented and
  * stays outside the known set, so no accept path can record it. */
 #define MESH_PAIRING_CAP_GUEST_CHAN (UINT64_C(8))
+/* Slice 2A (z23 tunnel): owner opt-in for TCP port forwarding over the
+ * paired Noise stream. */
 #define MESH_PAIRING_CAP_TUNNEL UINT64_C(16)
+/* Slice 2C (z23 drop): owner opt-in for verified private-object receipt
+ * into the paired machine's private inbox. Its own bit, so a tunnel grant
+ * never admits a drop and a drop grant never admits forwarding. */
+#define MESH_PAIRING_CAP_PRIVATE_OBJECT (UINT64_C(32))
+/* Owner-key rows store STATUS_READ plus any subset of the owner opt-ins,
+ * so valid owner masks are 1, 17, 33 and 49; node.db CHECK constraints
+ * agree numerically. */
 #define MESH_PAIRING_CAP_OWNER_KNOWN \
-    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL)
+    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL | \
+     MESH_PAIRING_CAP_PRIVATE_OBJECT)
 #define MESH_PAIRING_CAP_KNOWN \
-    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | MESH_PAIRING_CAP_GUEST_CHAN | MESH_PAIRING_CAP_TUNNEL)
+    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | \
+     MESH_PAIRING_CAP_GUEST_CHAN | MESH_PAIRING_CAP_TUNNEL | \
+     MESH_PAIRING_CAP_PRIVATE_OBJECT)
 
 enum mesh_pairing_auth_mode {
     MESH_PAIR_AUTH_ZID_CHAIN = 0,

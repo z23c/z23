@@ -457,7 +457,7 @@ static void mesh_pair_connected_endpoint(
 
 enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
     const char *selector, const uint8_t expected_fingerprint[32],
-    int64_t days, bool days_given, bool grant_terminal,
+    int64_t days, bool days_given, bool grant_terminal, bool grant_drop,
     struct db_mesh_pairing *out,
     enum mesh_pairing_reason *service_reason_out)
 {
@@ -489,12 +489,12 @@ enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
         LOG_ERROR("net.mesh_pairing", "commit: wall clock unavailable");
         return MESH_PAIR_COMMIT_UNAVAILABLE;
     }
-    /* Status-read is the base grant; terminal-exec joins only on explicit
-     * operator opt-in at this commit. The record is insert-only, so this is
-     * the one moment the mask can ever carry the terminal bit. */
+    /* Privileged capabilities join only on explicit operator opt-in. */
     uint64_t capability_mask = MESH_PAIRING_CAP_STATUS_READ;
     if (grant_terminal)
         capability_mask |= MESH_PAIRING_CAP_TERMINAL_EXEC;
+    if (grant_drop)
+        capability_mask |= MESH_PAIRING_CAP_PRIVATE_OBJECT;
     /* This node's own compiled genesis, via the same accessor the DHT
      * service authenticates delegations with — never a node.db row, which
      * locally-mining nodes do not persist for height 0. */

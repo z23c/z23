@@ -1375,6 +1375,103 @@ _test_next:
     return failures;
 }
 
+/* raw-sql-ok:test-fixture -- reads one stored owner opt-in column so the
+ * least-privilege split can be pinned at the exact stored bits. */
+static bool mesh_owner_optins(struct node_db *ndb, const char *pairing_id,
+                              int64_t *optins)
+{
+    sqlite3_stmt *st = NULL;
+    static const char sql[] =
+        "SELECT owner_capabilities FROM mesh_pairings WHERE pairing_id=?";
+    if (sqlite3_prepare_v2(ndb->db, sql, -1, &st, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(st, 1, pairing_id, -1, SQLITE_STATIC);
+    bool ok = sqlite3_step(st) == SQLITE_ROW &&
+              sqlite3_column_type(st, 0) == SQLITE_INTEGER;
+    if (ok)
+        *optins = sqlite3_column_int64(st, 0);
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static int test_mesh_owner_capability_separation(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    uint8_t owner[32] = {1}, local[32] = {2}, tunnel_peer[32] = {3};
+    uint8_t drop_peer[32] = {4}, both_peer[32] = {5};
+    uint8_t secret[32], hash[32];
+    int64_t optins = -1;
+    struct db_mesh_pairing row;
+
+    TEST("mesh owner: tunnel and drop grants stay least-privilege") {
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        /* An owner invite can never smuggle a non-owner bit. */
+        ASSERT(!mesh_pairing_owner_invite_create(
+            &ndb, owner, MESH_PAIRING_CAP_STATUS_READ |
+                MESH_PAIRING_CAP_GUEST_CHAN, 0, 1000, secret, hash));
+        /* A tunnel-only grant carries no private-object authority. */
+        ASSERT(mesh_pairing_owner_invite_create(
+            &ndb, owner, MESH_PAIRING_CAP_STATUS_READ |
+                MESH_PAIRING_CAP_TUNNEL, 0, 1000, secret, hash));
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local,
+                                                tunnel_peer, NULL, 1001, &row));
+        ASSERT_EQ(row.capability_mask,
+                  MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL);
+        ASSERT(mesh_pairing_allows(&row, MESH_PAIRING_CAP_TUNNEL, 1002));
+        ASSERT(!mesh_pairing_allows(&row, MESH_PAIRING_CAP_PRIVATE_OBJECT, 1002));
+        ASSERT_EQ(mesh_pairing_service_authorize_private_object(
+                      &ndb, NULL, row.pairing_id, NULL, tunnel_peer, 1002),
+                  MESH_PAIRING_CAPABILITY_UNAVAILABLE);
+        ASSERT(!db_mesh_pairing_noise_allows(&ndb, row.peer_noise_pubkey, 1002,
+                                             MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        ASSERT(mesh_owner_optins(&ndb, row.pairing_id, &optins));
+        ASSERT_EQ(optins, (int64_t)MESH_PAIRING_CAP_TUNNEL);
+        /* A drop-only grant carries no tunnel authority. */
+        ASSERT(mesh_pairing_owner_invite_create(
+            &ndb, owner, MESH_PAIRING_CAP_STATUS_READ |
+                MESH_PAIRING_CAP_PRIVATE_OBJECT, 0, 1000, secret, hash));
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local,
+                                                drop_peer, NULL, 1001, &row));
+        ASSERT_EQ(row.capability_mask,
+                  MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_PRIVATE_OBJECT);
+        ASSERT(mesh_pairing_allows(&row, MESH_PAIRING_CAP_PRIVATE_OBJECT, 1002));
+        ASSERT(!mesh_pairing_allows(&row, MESH_PAIRING_CAP_TUNNEL, 1002));
+        ASSERT_EQ(mesh_pairing_service_authorize_private_object(
+                      &ndb, NULL, row.pairing_id, NULL, drop_peer, 1002),
+                  MESH_PAIRING_OK);
+        ASSERT(!db_mesh_pairing_noise_allows(&ndb, row.peer_noise_pubkey, 1002,
+                                             MESH_PAIRING_CAP_TUNNEL));
+        ASSERT(mesh_owner_optins(&ndb, row.pairing_id, &optins));
+        ASSERT_EQ(optins, (int64_t)MESH_PAIRING_CAP_PRIVATE_OBJECT);
+        /* Both opt-ins grant both capabilities, nothing wider. */
+        ASSERT(mesh_pairing_owner_invite_create(
+            &ndb, owner, MESH_PAIRING_CAP_OWNER_KNOWN, 0, 1000, secret, hash));
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local,
+                                                both_peer, NULL, 1001, &row));
+        ASSERT_EQ(row.capability_mask, MESH_PAIRING_CAP_OWNER_KNOWN);
+        ASSERT(mesh_pairing_allows(&row, MESH_PAIRING_CAP_TUNNEL, 1002));
+        ASSERT(mesh_pairing_allows(&row, MESH_PAIRING_CAP_PRIVATE_OBJECT, 1002));
+        ASSERT(db_mesh_pairing_noise_allows(&ndb, row.peer_noise_pubkey, 1002,
+                                            MESH_PAIRING_CAP_TUNNEL));
+        ASSERT(db_mesh_pairing_noise_allows(&ndb, row.peer_noise_pubkey, 1002,
+                                            MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        ASSERT(mesh_owner_optins(&ndb, row.pairing_id, &optins));
+        ASSERT_EQ(optins, (int64_t)(MESH_PAIRING_CAP_TUNNEL |
+                                    MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        /* The owner-mask CHECK accepts all four owner grants and still
+         * refuses non-owner bits; restore the split storage after. */
+        ASSERT(node_db_exec(&ndb, "UPDATE mesh_pairings SET capability_mask=49"));
+        ASSERT(!node_db_exec(&ndb, "UPDATE mesh_pairings SET capability_mask=9"));
+        ASSERT(sqlite3_extended_errcode(ndb.db) == SQLITE_CONSTRAINT_CHECK);
+        ASSERT(node_db_exec(&ndb, "UPDATE mesh_pairings SET capability_mask=1"));
+        PASS();
+    }
+_test_next:
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
 static int test_mesh_owner_migration(void)
 {
     int failures = 0;
@@ -1400,12 +1497,12 @@ static int test_mesh_owner_migration(void)
                                   "ALTER TABLE mesh_pairings DROP COLUMN owner_capabilities;"
                                   "ALTER TABLE mesh_pairings DROP COLUMN auth_mode;"
                                   "DROP TABLE mesh_pair_invites;"
-                                  "DELETE FROM schema_migrations WHERE version IN ('095','096')"));
+                                  "DELETE FROM schema_migrations WHERE version IN ('095','096','097')"));
         int32_t old_version = 94;
         ASSERT(node_db_state_set(&ndb, "schema_version", &old_version, sizeof(old_version)));
         node_db_close(&ndb);
         ASSERT(node_db_open(&ndb, path));
-        ASSERT_EQ(node_db_schema_version(&ndb), 96);
+        ASSERT_EQ(node_db_schema_version(&ndb), 97);
         ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
         ASSERT_EQ(restored.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
         ASSERT_STR_EQ(restored.peer_endpoint, "");
@@ -1456,6 +1553,7 @@ int test_mesh_pairing(void)
     failures += mesh_invite_loopback_check();
     failures += test_mesh_owner_authority();
     failures += test_mesh_owner_invite_refusals();
+    failures += test_mesh_owner_capability_separation();
     failures += test_mesh_owner_migration();
     failures += test_mesh_pairing_enrollment_refusals();
     failures += test_mesh_pairing_expired_enrollment();

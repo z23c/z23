@@ -19,8 +19,8 @@ ZCL_FACT("fleet.board", "board_table_schema",
          "engine/models/include/models/def/fleet_board_post_fields.def",
          "ZCL_MODEL_BLOB(id,          post.id,          32)")
 ZCL_FACT("fleet.board", "board_migration_create_table",
-         "The fleet_board_posts table is created in migration v67_up with a CHECK on kind 1..7.",
-         "engine/models/src/database_migrate_features_v67_up.c",
+         "The fleet_board_posts table is created in migration v79_up with a CHECK on kind 1..7.",
+         "engine/models/src/database_migrate_features_v79_up.c",
          "CREATE TABLE IF NOT EXISTS fleet_board_posts(")
 ZCL_FACT("fleet.board", "board_chain_domain",
          "The local hash chain uses a distinct domain string zcl.fleet_board_chain.v1, NUL-separated from the post domain.",

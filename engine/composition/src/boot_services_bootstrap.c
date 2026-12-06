@@ -42,6 +42,7 @@
 #include "config/boot_zcode_dht.h"
 #include "config/boot_mesh_pairing.h"
 #include "config/boot_mesh_status.h"
+#include "config/boot_mesh_drop.h"
 #include "config/boot_mesh_terminal.h"
 #include "config/boot_fleet_board.h"
 #include "config/mesh_tunnel.h"
@@ -413,6 +414,7 @@ static void boot_register_node_rpcs(struct boot_svc_ctx *svc, const struct app_c
     boot_zcode_dht_register_rpc(svc->rpc_table);
     boot_mesh_status_register_rpc(svc->rpc_table, boot_node_db(svc), boot_db_service(svc));
     boot_mesh_terminal_register_rpc(svc->rpc_table);
+    boot_mesh_drop_register_rpc(svc->rpc_table);
     mesh_tunnel_register_rpc(svc->rpc_table);
     boot_mesh_pairing_register_rpc(svc->rpc_table);
     boot_mesh_machines_register_rpc(svc->rpc_table);

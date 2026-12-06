@@ -10,6 +10,7 @@
 #include "session/mesh_private_object_proto.h"
 #include "vcs/zcode_dht_delegation.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum mesh_private_object_admission_reason {
@@ -41,9 +42,22 @@ struct mesh_private_object_admission {
     uint64_t grant_revocation_generation;
 };
 
+/* Check only signature, Noise session, target keys, offer window, and pairing
+ * authority. This performs no grant lookup, claim, or database write. */
+struct zcl_result mesh_private_object_authorize_offer(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const struct mesh_private_object_offer_v1 *offer,
+    const struct noise_transport_snapshot *session,
+    const struct vcs_zcode_dht_delegation *source_delegation,
+    const uint8_t local_master_pubkey[32],
+    const uint8_t local_noise_static[32], uint64_t now_unix,
+    bool *allowed_out);
+
 /* Validate one already decoded signed offer against the authenticated Noise
- * session, active source delegation, target-local identities, pairing, and
- * exact durable grant. NEW/RESUME atomically claims the grant for the derived
+ * session, target-local identities, private-object pairing capability, and
+ * exact durable grant. Chain rows also need active source delegation; owner
+ * rows pass NULL and bind the agreed owner master and session Noise static.
+ * NEW/RESUME atomically claims the grant for the derived
  * transfer id. Expected policy refusals return ZCL_OK with a non-success
  * reason and zero binding fields. Infrastructure failure returns a non-ok
  * zcl_result. Use trusted, nondecreasing receiver Unix time for now_unix.

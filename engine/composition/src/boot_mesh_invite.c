@@ -125,9 +125,22 @@ static bool invite_refuse(struct json_value *out, const char *code,
     return true;
 }
 
+/* One honest text per owner grant: the base status-read plus exactly the
+ * opt-ins the operator chose, tunnel and drop independently. */
+static const char *invite_capability_text(uint64_t capability)
+{
+    bool tunnel = (capability & MESH_PAIRING_CAP_TUNNEL) != 0;
+    bool drop = (capability & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0;
+    if (tunnel && drop) return "status_read+tunnel+private_object";
+    if (tunnel) return "status_read+tunnel";
+    if (drop) return "status_read+private_object";
+    return "status_read";
+}
+
 static void invite_render(struct json_value *out, const char *endpoint,
                           const uint8_t host[32], const uint8_t secret[32],
-                          const uint8_t hash[32], int64_t expires)
+                          const uint8_t hash[32], int64_t expires,
+                          uint64_t capability)
 {
     char token[TOKEN_SIZE] = INVITE_PREFIX;
     char *fields = token + INVITE_PREFIX_LEN;
@@ -146,7 +159,8 @@ static void invite_render(struct json_value *out, const char *endpoint,
     json_push_kv_str(out, "host_noise_pubkey", host_hex);
     json_push_kv_str(out, "host_endpoint", endpoint);
     json_push_kv_int(out, "expires_at", expires);
-    json_push_kv_str(out, "capability", "status_read");
+    json_push_kv_int(out, "capability_mask", (int64_t)capability);
+    json_push_kv_str(out, "capability", invite_capability_text(capability));
     json_push_kv_str(out, "next", next);
     memory_cleanse(next, sizeof(next));
     memory_cleanse(token, sizeof(token));
@@ -177,6 +191,28 @@ static bool issuer_endpoint(const struct json_value *value,
     return endpoint_parse(text, &endpoint, canonical);
 }
 
+/* Parse the invite's optional capability opt-ins: "allow":"tunnel" (Slice 2A)
+ * and "drop":true (Slice 2C). The base grant is always status-read; each
+ * opt-in adds its bit. Returns false after writing the refusal. */
+static bool invite_capability_mask(const struct json_value *in,
+                                   struct json_value *out, uint64_t *mask_out)
+{
+    const struct json_value *allow = in ? json_get(in, "allow") : NULL;
+    const char *name = allow ? json_get_str(allow) : NULL;
+    if (allow && (!name || strcmp(name, "tunnel") != 0))
+        return invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
+    const struct json_value *drop_value = in ? json_get(in, "drop") : NULL;
+    if (drop_value && drop_value->type != JSON_BOOL)
+        return invite_refuse(out, "INVALID_DROP", "drop must be a boolean.");
+    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
+    if (allow)
+        mask |= MESH_PAIRING_CAP_TUNNEL;
+    if (drop_value && json_get_bool(drop_value))
+        mask |= MESH_PAIRING_CAP_PRIVATE_OBJECT;
+    *mask_out = mask;
+    return true;
+}
+
 static bool invite_issue(struct boot_svc_ctx *svc, const struct json_value *params,
                          struct json_value *out)
 {
@@ -189,21 +225,16 @@ static bool invite_issue(struct boot_svc_ctx *svc, const struct json_value *para
     if (!issuer_endpoint(in ? json_get(in, "endpoint") : NULL, endpoint))
         return invite_refuse(out, "ENDPOINT_REQUIRED",
                              "Supply a reachable numeric or onion endpoint with a port.");
-    const struct json_value *allow = in ? json_get(in, "allow") : NULL;
-    const char *name = allow ? json_get_str(allow) : NULL;
-    if (allow && (!name || strcmp(name, "tunnel") != 0))
-        return invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
-    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
-    if (allow)
-        mask |= MESH_PAIRING_CAP_TUNNEL;
+    uint64_t mask;
+    if (!invite_capability_mask(in, out, &mask))
+        return false;
     int64_t now = (int64_t)platform_time_wall_time_t();
     uint8_t secret[32], hash[32];
     bool issued = mesh_pairing_owner_invite_create(ndb, nm->identity_pub,
         mask, INVITE_TTL, now, secret, hash);
-    if (issued) {
-        invite_render(out, endpoint, nm->identity_pub, secret, hash, now + INVITE_TTL);
-        json_push_kv_int(out, "capability_mask", (int64_t)mask);
-    }
+    if (issued)
+        invite_render(out, endpoint, nm->identity_pub, secret, hash,
+                      now + INVITE_TTL, mask);
     memory_cleanse(secret, sizeof(secret));
     return issued || invite_refuse(out, "INVITE_UNAVAILABLE", "Could not save a pairing invite.");
 }
@@ -414,7 +445,8 @@ static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
     json_push_kv_str(out, "pairing_id", row.pairing_id);
     json_push_kv_int(out, "expires_at", row.expires_at);
     json_push_kv_int(out, "capability_mask", (int64_t)row.capability_mask);
-    json_push_kv_str(out, "capability", "status_read");
+    json_push_kv_str(out, "capability",
+                     invite_capability_text(row.capability_mask));
     json_push_kv_str(out, "peer_endpoint", row.peer_endpoint);
     json_push_kv_int(out, "remote_capability_mask", reply[REPLY_CAP]);
     return true;

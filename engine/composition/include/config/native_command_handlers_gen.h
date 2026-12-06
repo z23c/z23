@@ -270,6 +270,8 @@ void zcl_native_handle_rom_fetch_bundle(const struct zcl_command_request *, stru
 void zcl_native_handle_ops_mesh_identity(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_status(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_terminal(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_mesh_drop_send(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_mesh_drop_inbox(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_machines(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_roster(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_pair_invite(const struct zcl_command_request *, struct zcl_command_reply *);

@@ -35,20 +35,29 @@ static bool input_days(const struct json_value *in, int64_t *days_out,
     return false; /* a days value that is not an integer is a bad argument */
 }
 
-/* "terminal":true opts the commit into the confined terminal-exec grant.
- * Absent or false keeps the status-read-only default; any other type is a
- * bad argument, never silently ignored. */
-static bool input_terminal(const struct json_value *in, bool *terminal_out)
+/* Optional capability flags default to false and reject every non-boolean. */
+static bool input_capability(const struct json_value *in, const char *key,
+                             bool *enabled_out)
 {
-    *terminal_out = false;
-    const struct json_value *value = in ? json_get(in, "terminal") : NULL;
+    *enabled_out = false;
+    const struct json_value *value = in ? json_get(in, key) : NULL;
     if (!value)
         return true;
     if (value->type == JSON_BOOL) {
-        *terminal_out = json_get_bool(value);
+        *enabled_out = json_get_bool(value);
         return true;
     }
     return false;
+}
+
+static const char *pairing_capability_text(uint64_t mask)
+{
+    bool terminal = (mask & MESH_PAIRING_CAP_TERMINAL_EXEC) != 0;
+    bool drop = (mask & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0;
+    if (terminal && drop) return "status_read+terminal_exec+private_object";
+    if (terminal) return "status_read+terminal_exec";
+    if (drop) return "status_read+private_object";
+    return "status_read";
 }
 
 /* Redacted owner view of a durable record, identical in shape to the
@@ -65,9 +74,7 @@ static void pairing_view_json(struct json_value *value,
                      view->peer_noise_fingerprint);
     json_push_kv_int(value, "capability_mask", (int64_t)view->capability_mask);
     json_push_kv_str(value, "capability",
-                     (view->capability_mask & MESH_PAIRING_CAP_TERMINAL_EXEC)
-                         ? "status_read+terminal_exec"
-                         : "status_read");
+                     pairing_capability_text(view->capability_mask));
     json_push_kv_int(value, "delegation_sequence",
                      (int64_t)view->delegation_sequence);
     json_push_kv_int(value, "paired_at", view->paired_at);
@@ -236,11 +243,10 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
         json_set_str(result,
                      "mesh_pairing_commit {\"peer\":\"<selector>\","
                      "\"fingerprint\":\"<64 lowercase hex>\",\"days\":7,"
-                     "\"terminal\":true} — "
+                     "\"terminal\":true,\"drop\":true} - "
                      "fingerprint is the mandatory out-of-band compared "
-                     "value; days defaults to 7 (max 30); terminal opts the "
-                     "record into the confined terminal-exec grant "
-                     "(default status-read only, never widened after commit)");
+                     "value; days defaults to 7 (max 30); terminal and drop "
+                     "are explicit capability opt-ins, never widened later");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
@@ -270,16 +276,21 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
                   "days must be in [1, 30]; nothing was written");
         return true;
     }
-    bool terminal = false;
-    if (!input_terminal(in, &terminal)) {
+    bool terminal = false, drop = false;
+    if (!input_capability(in, "terminal", &terminal)) {
         boot_rpc_error(result, "INVALID_TERMINAL",
                   "terminal must be a boolean; nothing was written");
+        return true;
+    }
+    if (!input_capability(in, "drop", &drop)) {
+        boot_rpc_error(result, "INVALID_DROP",
+                  "drop must be a boolean; nothing was written");
         return true;
     }
     struct db_mesh_pairing row;
     enum mesh_pairing_reason service_reason = MESH_PAIRING_OK;
     enum boot_mesh_pairing_commit_result committed = boot_mesh_pairing_commit(
-        selector, fingerprint, days, days_given, terminal, &row,
+        selector, fingerprint, days, days_given, terminal, drop, &row,
         &service_reason);
     if (committed != MESH_PAIR_COMMIT_OK) {
         if (committed == MESH_PAIR_COMMIT_SERVICE_REFUSED) {

@@ -191,6 +191,11 @@ int node_db_migrate_features_v49_up(struct node_db *ndb, int *version,
                                     int *floor);
 int node_db_migrate_features_v67_up(struct node_db *ndb, int *version,
                                     int *floor);
+/* Continuation of node_db_migrate_features_v67_up() for schema v79+ (same
+ * E1 file-size split — database_migrate_features_v79_up.c). Same contract;
+ * called only by node_db_migrate_features_v67_up() at the v79 handoff. */
+int node_db_migrate_features_v79_up(struct node_db *ndb, int *version,
+                                    int *floor);
 
 /* SQLite page-cache size in KiB for the memory budget read at call time
  * (measured RAM, capped by cgroup limits). Lanes with 4 GiB or less get

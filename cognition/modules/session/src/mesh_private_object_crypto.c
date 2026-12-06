@@ -139,6 +139,15 @@ static void chunk_nonce(uint8_t out[CHACHA20_NONCE_SIZE], uint32_t index)
     zcl_write_u64_le(out + 4, index);
 }
 
+enum mesh_private_object_chunk_error mesh_private_object_ephemeral_public_v1(
+    const uint8_t source_ephemeral_secret[32], uint8_t public_out[32])
+{
+    if (!source_ephemeral_secret || !public_out)
+        return MESH_PRIVATE_OBJECT_CHUNK_NULL;
+    return curve25519_scalarmult_base(public_out, source_ephemeral_secret)
+        ? MESH_PRIVATE_OBJECT_CHUNK_OK : MESH_PRIVATE_OBJECT_CHUNK_DH;
+}
+
 enum mesh_private_object_chunk_error mesh_private_object_chunk_seal_v1(
     const struct mesh_private_object_offer_v1 *offer,
     const uint8_t source_ephemeral_secret[32], uint32_t chunk_index,
@@ -161,7 +170,9 @@ enum mesh_private_object_chunk_error mesh_private_object_chunk_seal_v1(
     if (plaintext_len != expected_plain || sealed_cap < expected_sealed)
         return MESH_PRIVATE_OBJECT_CHUNK_SIZE;
     uint8_t public_key[32];
-    if (!curve25519_scalarmult_base(public_key, source_ephemeral_secret) ||
+    if (mesh_private_object_ephemeral_public_v1(
+            source_ephemeral_secret, public_key) !=
+            MESH_PRIVATE_OBJECT_CHUNK_OK ||
         memcmp(public_key, offer->ephemeral_x25519_pubkey, 32) != 0) {
         memory_cleanse(public_key, sizeof(public_key));
         return MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH;

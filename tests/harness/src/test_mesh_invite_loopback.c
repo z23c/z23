@@ -3,14 +3,21 @@
 #include "test/test_core.h"
 
 #include "base/cleanse.h"
+#include "base/hex.h"
 #include "config/boot_internal.h"
 #include "../../../engine/composition/src/boot_mesh_invite_private.h"
+#include "config/boot_mesh_drop.h"
 #include "config/boot_mesh_status.h"
+#include "config/mesh_stream.h"
+#include "crypto/sha256.h"
 #include "json/json.h"
 #include "models/mesh_pairing.h"
 #include "models/zid_identity.h"
+#include "net/msgprocessor.h"
 #include "net/noise_transport.h"
+#include "net/protocol.h"
 #include "net/v2_identity.h"
+#include "net/version.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
 #include "services/p2p_node_noise.h"
@@ -25,13 +32,14 @@ struct invite_machine {
     struct connman conn;
     struct msg_processor mp;
     struct boot_svc_ctx svc;
+    char datadir[256];
     bool conn_open;
 };
 
 static bool machine_open(struct invite_machine *m, const char *name)
 {
-    char dir[256], error[160];
-    test_make_tmpdir(dir, sizeof(dir), "mesh_invite_loopback", name);
+    char error[160];
+    test_make_tmpdir(m->datadir, sizeof(m->datadir), "mesh_invite_loopback", name);
     db_service_init(&m->db);
     struct node_signals signals = {0};
     const struct chain_params *params = chain_params_get();
@@ -41,8 +49,8 @@ static bool machine_open(struct invite_machine *m, const char *name)
         !db_service_start_test_worker(&m->db))
         return false;
     struct net_manager *nm = &m->conn.manager;
-    if (!v2_identity_load_or_create(dir, nm->identity_priv, nm->identity_pub,
-                                    error, sizeof(error)))
+    if (!v2_identity_load_or_create(m->datadir, nm->identity_priv,
+                                    nm->identity_pub, error, sizeof(error)))
         return false;
     nm->noise_enabled = true;
     m->mp.params = params;
@@ -50,6 +58,7 @@ static bool machine_open(struct invite_machine *m, const char *name)
     m->svc.msg_processor = &m->mp;
     m->svc.connman = &m->conn;
     m->svc.runtime.db_service = &m->db;
+    m->svc.datadir = m->datadir;
     return true;
 }
 
@@ -101,7 +110,24 @@ static struct p2p_node *accept_machine(struct invite_machine *issuer,
     }
     peer->transport = noise_transport_begin(false, nm->identity_priv,
                                             nm->message_start, NULL, NULL);
-    return peer;
+    zcl_mutex_lock(&nm->cs_nodes);
+    size_t capacity = nm->nodes_cap ? nm->nodes_cap * 2u : 4u;
+    if (nm->num_nodes < nm->nodes_cap) capacity = nm->nodes_cap;
+    if (nm->num_nodes == nm->nodes_cap) {
+        struct p2p_node **grown = realloc(nm->nodes,
+            capacity * sizeof(*nm->nodes));
+        if (grown) {
+            nm->nodes = grown;
+            nm->nodes_cap = capacity;
+        }
+    }
+    if (nm->num_nodes < nm->nodes_cap) {
+        nm->nodes[nm->num_nodes++] = peer;
+        peer = NULL;
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+    if (peer) p2p_node_free(peer);
+    return peer ? NULL : nm->nodes[nm->num_nodes - 1u];
 }
 
 static struct p2p_node *outbound_peer(struct invite_machine *joiner)
@@ -111,6 +137,22 @@ static struct p2p_node *outbound_peer(struct invite_machine *joiner)
     struct p2p_node *peer = nm->num_nodes ? nm->nodes[nm->num_nodes - 1] : NULL;
     zcl_mutex_unlock(&nm->cs_nodes);
     return peer;
+}
+
+static bool drop_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
+                             const uint8_t *payload, size_t payload_len, void *ctx)
+{
+    struct invite_machine *m = ctx;
+    return boot_mesh_status_frame(mp, node, payload, payload_len, &m->svc) ||
+        mesh_stream_frame(mp, node, payload, payload_len, &m->svc);
+}
+
+static void drop_swarm_tick(struct msg_processor *mp, struct p2p_node *node,
+                            void *ctx)
+{
+    (void)mp;
+    (void)node;
+    (void)ctx;
 }
 
 /* Keep the actual loopback TCP and Noise driver. The fixture stands in for
@@ -130,13 +172,19 @@ static bool pump_machine(struct invite_machine *m, struct p2p_node *peer)
                                  &wire, &wire_len, &plain, &plain_len);
     if (ok && wire_len)
         p2p_node_queue_raw(peer, wire, wire_len);
-    if (ok && peer->transport->state == NOISE_ESTABLISHED)
+    if (ok && peer->transport->state == NOISE_ESTABLISHED) {
+        peer->version = PROTOCOL_VERSION;
+        peer->services |= NODE_ZCL23;
         atomic_store(&peer->state, PEER_HANDSHAKE_COMPLETE);
+    }
     zcl_mutex_unlock(&peer->cs_recv);
-    if (ok && plain_len)
-        ok = plain_len > MSG_HEADER_SIZE &&
-             boot_mesh_status_frame(&m->mp, peer, plain + MSG_HEADER_SIZE,
-                                    plain_len - MSG_HEADER_SIZE, &m->svc);
+    if (ok && plain_len) {
+        msg_processor_set_zcode_swarm(&m->mp, drop_swarm_frame,
+                                      drop_swarm_tick, m);
+        ok = p2p_node_receive_bytes(peer, (const char *)plain, plain_len,
+                                    m->mp.params->pchMessageStart) &&
+            msg_process_messages(&m->mp, peer);
+    }
     if (plain)
         memory_cleanse(plain, plain_len);
     free(wire);
@@ -195,17 +243,157 @@ static bool mil_run_join(struct invite_machine *issuer, struct invite_machine *j
     return ok && call.ok;
 }
 
+#define DROP_TEST_BYTES (2u * 65520u + 17u)
+static uint8_t drop_payload[DROP_TEST_BYTES];
+static uint8_t drop_expected_sha[32];
+
+struct drop_call {
+    struct invite_machine *joiner;
+    char to[65];
+    char path[320];
+    struct mesh_drop_result result;
+    _Atomic bool done;
+    bool ok;
+};
+
+static void *drop_send_thread(void *opaque)
+{
+    struct drop_call *call = opaque;
+    enum mesh_drop_result_code code = boot_mesh_drop_send(
+        call->to, call->path, &call->result);
+    call->ok = code == MESH_DROP_RESULT_OK;
+    atomic_store(&call->done, true);
+    return NULL;
+}
+
+static bool drop_file_write(const char *path)
+{
+    FILE *file = fopen(path, "wb");
+    bool ok = file && fwrite(drop_payload, 1, sizeof(drop_payload), file) ==
+        sizeof(drop_payload);
+    if (file && fclose(file) != 0) ok = false;
+    return ok;
+}
+
+static bool drop_file_matches(const char *path)
+{
+    uint8_t *readback = calloc(1, sizeof(drop_payload));
+    FILE *file = fopen(path, "rb");
+    bool ok = readback && file && fread(readback, 1, sizeof(drop_payload), file) ==
+        sizeof(drop_payload) && fgetc(file) == EOF &&
+        memcmp(readback, drop_payload, sizeof(drop_payload)) == 0;
+    if (file && fclose(file) != 0) ok = false;
+    free(readback);
+    return ok;
+}
+
+static bool drop_inbox_fields(const struct json_value *inbox,
+                              const char **path_out)
+{
+    const struct json_value *item = json_at(json_get(inbox, "items"), 0);
+    const char *path = item ? json_get_str(json_get(item, "path")) : NULL;
+    const char *name = item ? json_get_str(json_get(item, "name")) : NULL;
+    const char *actual_sha = item ? json_get_str(json_get(item, "sha256")) : NULL;
+    char sha[65];
+    zcl_hex_encode(drop_expected_sha, 32, sha);
+    *path_out = path;
+    return json_get_bool(json_get(inbox, "ok")) &&
+        json_get_int(json_get(inbox, "total")) == 1 &&
+        json_get_int(json_get(inbox, "returned")) == 1 && item && name &&
+        actual_sha && strcmp(name, "source.bin") == 0 &&
+        strcmp(actual_sha, sha) == 0 &&
+        json_get_int(json_get(item, "size")) == (int64_t)sizeof(drop_payload) &&
+        path != NULL;
+}
+
+static bool drop_inbox_matches(struct invite_machine *machine)
+{
+    struct json_value inbox;
+    json_init(&inbox);
+    if (!boot_mesh_drop_test_bind(&machine->svc) ||
+        !boot_mesh_drop_inbox_json(&inbox)) return false;
+    const char *path = NULL;
+    bool ok = drop_inbox_fields(&inbox, &path) && drop_file_matches(path);
+    json_free(&inbox);
+    return ok;
+}
+
+static bool drop_wait_open(void)
+{
+    for (unsigned i = 0; i < 10000; i++) {
+        if (mesh_stream_test_live_count(MESH_DROP_SERVICE_NAME) != 0)
+            return true;
+        platform_sleep_ms(1); /* real-clock: stream reservation uses kernel thread scheduling; the bounded loop is only a wedge guard */
+    }
+    return false;
+}
+
+static bool drop_pump_all(struct invite_machine *machine)
+{
+    struct net_manager *nm = &machine->conn.manager;
+    struct p2p_node *nodes[32];
+    size_t count = 0;
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i < nm->num_nodes && count < 32; i++) {
+        struct p2p_node *peer = nm->nodes[i];
+        if (peer && peer->transport && peer->socket != ZCL_INVALID_SOCKET)
+            nodes[count++] = peer;
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+    if (nm->num_nodes > 32) return false;
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        socket_send_data(nodes[i]);
+        ok = pump_machine(machine, nodes[i]) && ok;
+    }
+    return ok;
+}
+
+static bool drop_run(struct invite_machine *issuer, struct invite_machine *joiner,
+                     struct p2p_node *inbound, struct drop_call *call)
+{
+    (void)inbound;
+    struct net_manager *nm = &joiner->conn.manager;
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i + 1 < nm->num_nodes; i++)
+        atomic_store(&nm->nodes[i]->state, PEER_CONNECTED);
+    zcl_mutex_unlock(&nm->cs_nodes);
+    if (!boot_mesh_drop_test_bind(&joiner->svc)) return false;
+    call->joiner = joiner;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, drop_send_thread, call) != 0)
+        return false;
+    bool ok = drop_wait_open();
+    while (ok && !atomic_load(&call->done)) {
+        ok = boot_mesh_drop_test_bind(&issuer->svc) && drop_pump_all(issuer);
+        boot_mesh_drop_test_tick(joiner->conn.manager.identity_pub);
+        if (ok)
+            ok = boot_mesh_drop_test_bind(&joiner->svc) && drop_pump_all(joiner);
+        boot_mesh_drop_test_tick(issuer->conn.manager.identity_pub);
+        platform_sleep_ms(1); /* real-clock: pump live TCP and Noise threads; the RPC deadline is the wedge guard */
+    }
+    pthread_join(thread, NULL);
+    if (!call->ok)
+        fprintf(stderr, "drop_run refused code=%d text=%s\n",
+                call->result.code, call->result.refusal);
+    return ok && call->ok && call->result.delivered;
+}
+
 static bool owner_row(struct invite_machine *machine,
-                      const struct invite_machine *remote)
+                      const struct invite_machine *remote,
+                      uint64_t expected_mask)
 {
     struct db_mesh_pairing row[2];
     int64_t now = (int64_t)platform_time_wall_time_t();
+    bool expect_drop = (expected_mask & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0;
     return db_zid_identity_count(&machine->ndb) == 0 &&
            db_mesh_pairing_list_after_checked(&machine->ndb, row, 2, 0) == 1 &&
            row[0].auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
-           row[0].capability_mask == MESH_PAIRING_CAP_STATUS_READ &&
+           row[0].capability_mask == expected_mask &&
            memcmp(row[0].peer_noise_pubkey, remote->conn.manager.identity_pub, 32) == 0 &&
-           mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now);
+           mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now) &&
+           mesh_pairing_allows(row, MESH_PAIRING_CAP_PRIVATE_OBJECT, now) == expect_drop &&
+           !mesh_pairing_allows(row, MESH_PAIRING_CAP_TUNNEL, now);
 }
 
 static bool retry_noise(struct invite_machine *issuer, struct invite_machine *joiner,
@@ -237,7 +425,14 @@ static bool redial_restarted_listener(struct invite_machine *issuer,
         return false;
     struct net_manager *nm = &joiner->conn.manager;
     close_socket(listener);
-    p2p_node_free(*inbound);
+    /* The drop fixtures register accepted nodes in the issuer's manager so
+     * drop_pump_all can reach them; the redial teardown must clear that
+     * list the same way it clears the joiner's, or the issuer keeps a
+     * dangling entry and a stale-EOF row that fails every later pump. */
+    struct net_manager *issuer_nm = &issuer->conn.manager;
+    for (size_t i = 0; i < issuer_nm->num_nodes; i++)
+        p2p_node_free(issuer_nm->nodes[i]);
+    issuer_nm->num_nodes = 0;
     *inbound = NULL;
     for (size_t i = 0; i < nm->num_nodes; i++)
         p2p_node_free(nm->nodes[i]);
@@ -277,7 +472,14 @@ int mesh_invite_loopback_check(void)
         ASSERT(machine_open(joiner, "joiner"));
         char endpoint[64];
         ASSERT(listen_loopback(&listener, endpoint, 0));
-        one_param(&params, "endpoint", endpoint);
+        struct json_value invite_input;
+        json_init(&invite_input);
+        json_set_object(&invite_input);
+        json_push_kv_str(&invite_input, "endpoint", endpoint);
+        json_push_kv_bool(&invite_input, "drop", true);
+        json_set_array(&params);
+        json_push_back(&params, &invite_input);
+        json_free(&invite_input);
         ASSERT(boot_mesh_invite_test_rpc(&issuer->svc, false, &params, &issued));
         ASSERT(json_get_bool(json_get(&issued, "ok")));
         const char *token = json_get_str(json_get(&issued, "invite_token"));
@@ -294,23 +496,70 @@ int mesh_invite_loopback_check(void)
         struct db_mesh_pairing row;
         ASSERT_EQ(db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0), 0);
         ASSERT_EQ(db_mesh_pairing_list_after_checked(&joiner->ndb, &row, 1, 0), 0);
-        p2p_node_free(inbound);
         inbound = NULL;
 
         ASSERT(mil_run_join(issuer, joiner, listener, &inbound, token, &reply));
         ASSERT(json_get_bool(json_get(&reply, "ok")));
-        ASSERT(owner_row(issuer, joiner));
-        ASSERT(owner_row(joiner, issuer));
+        ASSERT_EQ(json_get_int(json_get(&reply, "capability_mask")),
+                  (int64_t)MESH_PAIRING_CAP_STATUS_READ);
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "capability")), "status_read");
+        ASSERT_EQ(json_get_int(json_get(&reply, "remote_capability_mask")),
+                  (int64_t)(MESH_PAIRING_CAP_STATUS_READ |
+                            MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        ASSERT(owner_row(issuer, joiner,
+                         MESH_PAIRING_CAP_STATUS_READ |
+                             MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        ASSERT(owner_row(joiner, issuer, MESH_PAIRING_CAP_STATUS_READ));
         ASSERT(mil_run_join(issuer, joiner, listener, &inbound, token, &reply));
         ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "REDEMPTION_REFUSED");
-        ASSERT(owner_row(issuer, joiner));
-        ASSERT(owner_row(joiner, issuer));
+        ASSERT(owner_row(issuer, joiner,
+                         MESH_PAIRING_CAP_STATUS_READ |
+                             MESH_PAIRING_CAP_PRIVATE_OBJECT));
+        ASSERT(owner_row(joiner, issuer, MESH_PAIRING_CAP_STATUS_READ));
         ASSERT_EQ(db_mesh_pairing_list_after_checked(&joiner->ndb, &row, 1, 0), 1);
         ASSERT_STR_EQ(row.peer_endpoint, endpoint);
         ASSERT(redial_restarted_listener(issuer, joiner, &listener, &inbound));
+
+        for (size_t i = 0; i < sizeof(drop_payload); i++)
+            drop_payload[i] = (uint8_t)(i * 37u + 11u);
+        struct sha256_ctx sha;
+        sha256_init(&sha);
+        sha256_write(&sha, drop_payload, sizeof(drop_payload));
+        sha256_finalize(&sha, drop_expected_sha);
+        struct drop_call delivered = {0};
+        ASSERT_EQ(db_mesh_pairing_list_after_checked(&joiner->ndb, &row, 1, 0), 1);
+        snprintf(delivered.to, sizeof(delivered.to), "%s", row.pairing_id);
+        snprintf(delivered.path, sizeof(delivered.path), "%s/source.bin",
+                 joiner->datadir);
+        ASSERT(drop_file_write(delivered.path));
+        ASSERT(drop_run(issuer, joiner, inbound, &delivered));
+        char expected_hex[65];
+        zcl_hex_encode(drop_expected_sha, 32, expected_hex);
+        ASSERT_STR_EQ(delivered.result.sha256, expected_hex);
+        ASSERT_EQ(delivered.result.size, sizeof(drop_payload));
+        ASSERT(boot_mesh_drop_test_bind(&issuer->svc));
+        ASSERT(drop_inbox_matches(issuer));
+        mesh_stream_test_reset();
+
+        struct mesh_drop_result unknown;
+        ASSERT(boot_mesh_drop_test_bind(&joiner->svc));
+        ASSERT_EQ(boot_mesh_drop_send("@00", delivered.path, &unknown),
+                  MESH_DROP_RESULT_NOT_PAIRED);
+        ASSERT_EQ(db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0), 1);
+        ASSERT(db_mesh_pairing_revoke(&issuer->ndb, row.pairing_id,
+            (int64_t)platform_time_wall_time_t()));
+        struct drop_call refused = {0};
+        snprintf(refused.to, sizeof(refused.to), "%s", delivered.to);
+        snprintf(refused.path, sizeof(refused.path), "%s", delivered.path);
+        ASSERT(!drop_run(issuer, joiner, inbound, &refused));
+        ASSERT(boot_mesh_drop_test_bind(&issuer->svc));
+        ASSERT(drop_inbox_matches(issuer));
     }
     _test_next:
-    p2p_node_free(inbound);
+    boot_mesh_drop_test_bind(NULL);
+    boot_mesh_drop_shutdown();
+    mesh_stream_test_reset();
+    inbound = NULL;
     close_socket(&listener);
     if (issuer && issuer->conn_open)
         machine_close(issuer);

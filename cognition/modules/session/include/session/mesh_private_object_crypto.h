@@ -56,6 +56,15 @@ enum mesh_private_object_chunk_error mesh_private_object_chunk_shape_hash_v1(
     const struct mesh_private_object_offer_v1 *offer, uint32_t chunk_index,
     uint32_t *plaintext_bytes, uint32_t *sealed_bytes);
 
+/* Derive the sender's ephemeral public key through the existing v1 key path. */
+enum mesh_private_object_chunk_error mesh_private_object_ephemeral_public_v1(
+    const uint8_t source_ephemeral_secret[32], uint8_t public_out[32]);
+
+/* Bind the ephemeral public key into an offer through the existing v1 path. */
+enum mesh_private_object_chunk_error mesh_private_object_ephemeral_offer_v1(
+    struct mesh_private_object_offer_v1 *offer,
+    const uint8_t source_ephemeral_secret[32]);
+
 /* The sender's ephemeral secret and receiver's persistent Noise static secret
  * are accepted only at these narrow boundaries and cleansed from temporaries.
  * Caller buffers may alias neither input nor each other. */

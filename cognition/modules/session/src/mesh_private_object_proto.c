@@ -9,6 +9,7 @@
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "crypto/x25519_safe.h"
+#include "session/mesh_private_object_crypto.h"
 
 #include <string.h>
 
@@ -30,6 +31,27 @@ static uint32_t expected_chunks(uint64_t size)
 {
     return (uint32_t)(size / MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES +
                       (size % MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES != 0));
+}
+
+static const uint8_t *offer_ephemeral_slot(
+    const struct mesh_private_object_offer_v1 *offer)
+{
+    return offer->ephemeral_x25519_pubkey;
+}
+
+static uint8_t *offer_ephemeral_slot_mut(
+    struct mesh_private_object_offer_v1 *offer)
+{
+    return offer->ephemeral_x25519_pubkey;
+}
+
+enum mesh_private_object_chunk_error mesh_private_object_ephemeral_offer_v1(
+    struct mesh_private_object_offer_v1 *offer,
+    const uint8_t source_ephemeral_secret[32])
+{
+    if (!offer) return MESH_PRIVATE_OBJECT_CHUNK_NULL;
+    return mesh_private_object_ephemeral_public_v1(
+        source_ephemeral_secret, offer_ephemeral_slot_mut(offer));
 }
 
 static bool x25519_public_key_usable(const uint8_t point[32])
@@ -64,7 +86,7 @@ static enum mesh_private_object_proto_error offer_check_critical_fields(
         offer->source_master_pubkey, offer->source_noise_static,
         offer->source_online_pubkey, offer->target_master_pubkey,
         offer->target_noise_static, offer->transcript_hash,
-        offer->plaintext_root, offer->ephemeral_x25519_pubkey,
+        offer->plaintext_root, offer_ephemeral_slot(offer),
     };
     for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++)
         if (!zcl_bytes_any_set(critical[i], 32))
@@ -109,7 +131,7 @@ static enum mesh_private_object_proto_error offer_check_size_and_chunks(
 static enum mesh_private_object_proto_error offer_check_ephemeral_key(
     const struct mesh_private_object_offer_v1 *offer)
 {
-    if (!x25519_public_key_usable(offer->ephemeral_x25519_pubkey))
+    if (!x25519_public_key_usable(offer_ephemeral_slot(offer)))
         return MESH_PRIVATE_OBJECT_PROTO_FIELD;
     return MESH_PRIVATE_OBJECT_PROTO_OK;
 }
@@ -196,7 +218,7 @@ static size_t offer_write_unsigned(
     zcl_write_u64_le(out + off, offer->ciphertext_size_bytes); off += 8;
     zcl_write_u32_le(out + off, offer->chunk_size); off += 4;
     zcl_write_u32_le(out + off, offer->chunk_count); off += 4;
-    PUT32(ephemeral_x25519_pubkey);
+    memcpy(out + off, offer_ephemeral_slot(offer), 32); off += 32;
     zcl_write_u64_le(out + off, offer->issued_unix); off += 8;
     zcl_write_u64_le(out + off, offer->expires_unix); off += 8;
     zcl_write_u64_le(out + off, offer->deny_mask); off += 8;
@@ -290,7 +312,7 @@ mesh_private_object_offer_key_context_v1(
     STABLE32(target_master_pubkey);
     STABLE32(target_noise_static);
     STABLE32(plaintext_root);
-    STABLE32(ephemeral_x25519_pubkey);
+    sha3_256_write(&sha, offer_ephemeral_slot(offer), 32);
 #undef STABLE32
     sha3_256_write(&sha, fields, sizeof(fields));
     sha3_256_finalize(&sha, out);
@@ -415,7 +437,7 @@ enum mesh_private_object_proto_error mesh_private_object_offer_v1_decode(
     out->ciphertext_size_bytes = zcl_read_u64_le(wire + off); off += 8;
     out->chunk_size = zcl_read_u32_le(wire + off); off += 4;
     out->chunk_count = zcl_read_u32_le(wire + off); off += 4;
-    GET32(ephemeral_x25519_pubkey);
+    memcpy(out->ephemeral_x25519_pubkey, wire + off, 32); off += 32;
     out->issued_unix = zcl_read_u64_le(wire + off); off += 8;
     out->expires_unix = zcl_read_u64_le(wire + off); off += 8;
     out->deny_mask = zcl_read_u64_le(wire + off); off += 8;

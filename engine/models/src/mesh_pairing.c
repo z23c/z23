@@ -196,7 +196,9 @@ static bool mesh_pairing_read_options(sqlite3_stmt *st, struct db_mesh_pairing *
     int64_t options = AR_COL_INT(st, 12);
     if (row->auth_mode != MESH_PAIR_AUTH_OWNER_KEY)
         return options == 0;
-    if ((options != 0 && options != (int64_t)MESH_PAIRING_CAP_TUNNEL) ||
+    if (options < 0 ||
+        (options & ~(int64_t)(MESH_PAIRING_CAP_TUNNEL |
+                              MESH_PAIRING_CAP_PRIVATE_OBJECT)) != 0 ||
         row->capability_mask != MESH_PAIRING_CAP_STATUS_READ)
         return false;
     row->capability_mask |= (uint64_t)options;
@@ -498,8 +500,9 @@ static bool mesh_pair_invite_validate(const struct db_mesh_pair_invite *invite,
     ar_errors_clear(errors);
     validates_custom(errors, zcl_bytes_any_set(invite->owner_pubkey, 32),
                      "owner_pubkey", "must be a non-zero public key");
-    validates_custom(errors, mesh_pairing_owner_mask_valid(invite->capability_mask),
-                     "capability_mask", "invalid owner grant");
+    validates_custom(errors,
+                      mesh_pairing_owner_mask_valid(invite->capability_mask),
+                      "capability_mask", "contains an unavailable owner capability");
     validates_custom(errors, invite->created_at > 0 &&
                      invite->expires_at > invite->created_at,
                      "expires_at", "must be after creation");
@@ -558,7 +561,9 @@ static bool mesh_pair_invite_read_grant(sqlite3_stmt *st, struct db_mesh_pairing
         sqlite3_column_type(st, 2) != SQLITE_INTEGER)
         return false;
     int64_t options = AR_COL_INT(st, 2);
-    if (options != 0 && options != (int64_t)MESH_PAIRING_CAP_TUNNEL)
+    if (options < 0 ||
+        (options & ~(int64_t)(MESH_PAIRING_CAP_TUNNEL |
+                              MESH_PAIRING_CAP_PRIVATE_OBJECT)) != 0)
         return false;
     AR_READ_BLOB(st, 0, row->peer_master_pubkey, 32);
     row->capability_mask = MESH_PAIRING_CAP_STATUS_READ | (uint64_t)options;
