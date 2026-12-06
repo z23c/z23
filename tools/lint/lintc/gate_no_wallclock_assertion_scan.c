@@ -225,6 +225,17 @@ static int wca_strip(int *inblk, const char *s, size_t n, struct wca_buf *out)
 {
     size_t i = 0;
     while (i < n) {
+        if (!*inblk) {
+            size_t run = strcspn(s + i, "/\"'");
+            if (run > n - i)
+                run = n - i;
+            if (run) {
+                if (wca_buf_put(out, s + i, run))
+                    return 1;
+                i += run;
+                continue;
+            }
+        }
         char c = s[i];
         char c2 = i + 1 < n ? s[i + 1] : '\0';
         size_t adv = wca_block_step(inblk, c, c2);
@@ -618,15 +629,19 @@ static int wca_join(int i, size_t idx, struct wca_buf *buf)
     return 0;
 }
 
+static int wca_assertion_candidate(const char *s)
+{
+    return strchr(s, '(') && (strstr(s, "ASSERT") || strstr(s, "EXPECT")
+                             || strstr(s, "REQUIRE") || strstr(s, "CHECK"));
+}
+
 static int wca_find_assertions(struct wca_hit *hit)
 {
     struct wca_buf buf = { 0 };
     int rc = 0;
     for (int i = 0; rc == 0 && i < w->nlines; i++) {
         const char *s = w->line[i];
-        if (!strchr(s, '(') || !(strstr(s, "ASSERT") || strstr(s, "EXPECT")
-                                 || strstr(s, "REQUIRE")
-                                 || strstr(s, "CHECK")))
+        if (!wca_assertion_candidate(s))
             continue;
         w->cur = i;
         w->curfn[0] = '\0';
@@ -742,12 +757,64 @@ static int wca_index_arrays(void)
     return 0;
 }
 
+/* A line break can supply the space before '('. Interval analysis can also
+ * turn member arrows into spaces before applying the time-of-NULL regex. */
+static int wca_time_candidate(const char *line)
+{
+    const char *p = line;
+    while ((p = strstr(p, "time")) != NULL) {
+        p += sizeof "time" - 1;
+        do {
+            p += strspn(p, " \t");
+            if (p[0] != '-' || p[1] != '>')
+                break;
+            p += 2;
+        } while (1);
+        if (*p == '(' || *p == '\0')
+            return 1;
+    }
+    return 0;
+}
+
+static int wca_clock_seed(const char *line)
+{
+    if (wca_time_candidate(line))
+        return 1;
+    for (size_t k = 0; k < sizeof k_wca_readers / sizeof k_wca_readers[0]; k++)
+        if (strstr(line, k_wca_readers[k]))
+            return 1;
+    return 0;
+}
+
+/* With no seed, the fixpoint cannot produce a clock-derived name. Check
+ * stripped lines: removing comments can join a reader name, while joining
+ * assertion lines inserts spaces and cannot form a new name. */
+static int wca_needs_analysis(void)
+{
+    int clock = 0, assertion = 0;
+    for (int i = 0; i < w->nlines; i++) {
+        const char *line = w->text.p + w->off[i];
+        /* Keep the parser's overlong function-name failure even in files
+         * without assertions. Header joining separates identifier runs. */
+        size_t end = i + 1 < w->nlines ? w->off[i + 1] : w->text.n;
+        if (end - w->off[i] > WCA_FN)
+            return 1;
+        clock = clock || wca_clock_seed(line);
+        assertion = assertion || wca_assertion_candidate(line);
+        if (clock && assertion)
+            return 1;
+    }
+    return 0;
+}
+
 int wca_scan_file(const char *path, struct wca_hit *hit)
 {
     hit->count = 0;
     hit->first_line = 0;
     wca_file_reset();
     int rc = wca_load(path);
+    if (rc == 0 && !wca_needs_analysis())
+        return 0;
     if (rc == 0)
         rc = wca_index_arrays();
     if (rc == 0)
