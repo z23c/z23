@@ -2430,6 +2430,8 @@ static void run_full_suite_late_and_specs(int *failures)
     { extern int test_code_closure(void); *failures += test_code_closure(); }
     { extern int test_code_merkle_proof(void);
       *failures += test_code_merkle_proof(); }
+    { extern int test_dev_proof_doc_fastpath(void);
+      *failures += test_dev_proof_doc_fastpath(); }
     { extern int test_core_seal(void); *failures += test_core_seal(); }
     { extern int test_core_seal_interop(void); *failures += test_core_seal_interop(); }
     { extern int test_code_emitter(void); *failures += test_code_emitter(); }
