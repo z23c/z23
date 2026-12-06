@@ -198,6 +198,8 @@ static bool rpc_name_resolve(const struct json_value *params, bool help,
     json_push_kv_bool(result, "resolved", true);
     json_push_kv_str(result, "resolved_type", znam_type_name(res.matched_type));
     json_push_kv_str(result, "resolved_value", res.value);
+    json_push_kv_int(result, "resolution_height", res.resolved_height);
+    json_push_kv_int(result, "confirmations", res.confirmations);
     return true;
 }
 

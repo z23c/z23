@@ -20,6 +20,7 @@
 #include "models/database.h"
 #include "models/zmsg.h"
 #include "net/zmsg.h"
+#include "net/netbase.h"
 #include "chain/chainparams.h"
 #include <limits.h>
 
@@ -115,13 +116,20 @@ static bool msg_send_size_fixture(const struct rpc_command *cmd, bool named,
     struct znam_entry entry = {0};
     snprintf(entry.name, sizeof(entry.name), "sizeprobe");
     snprintf(entry.owner_address, sizeof(entry.owner_address), "owner");
-    snprintf(entry.target_value, sizeof(entry.target_value), "recipient");
-    entry.target_type = ZNAM_TYPE_CONTENT;
+    snprintf(entry.target_value, sizeof(entry.target_value),
+             "kfs4ogq3dtwseahgzz2grizug2wiwey2jhxmmnjeuqh64rs7fkl666qd.onion");
+    entry.target_type = ZNAM_TYPE_ONION;
     memset(entry.reg_txid, 0x63, sizeof(entry.reg_txid));
-    bool ok = node_db_open(&ndb, ":memory:") && db_znam_save(&ndb, &entry);
+    memset(entry.last_update_txid, 0x63, sizeof(entry.last_update_txid));
+    entry.reg_height = 1;
+    entry.expiry_height = 100;
+    bool ok = node_db_open(&ndb, ":memory:") && db_znam_save(&ndb, &entry) &&
+              api_test_save_model_block(&ndb, 1, 0x63);
     bool network = api_test_init_connman_peer(&cm, &addr, &peer, 0);
     cm.params = chain_params_get();
-    ok &= network && cm.params != NULL;
+    cm.manager.default_port = 8033;
+    ok &= network && cm.params != NULL && peer &&
+          lookup_onion(entry.target_value, &peer->addr.svc, 8033);
     rpc_msg_set_state(&ndb, &cm);
     if (ok) {
         peer->id = 7;
@@ -224,70 +232,191 @@ static bool inbox_counts(const struct json_value *root, int *shown,
     return true;
 }
 
-static bool named_message_queued(struct node_db *ndb,
-                                  const struct json_value *result, int before)
+static bool named_message_sent(struct node_db *ndb,
+                               const struct json_value *result, int before)
 {
+    const char *onion =
+        "kfs4ogq3dtwseahgzz2grizug2wiwey2jhxmmnjeuqh64rs7fkl666qd.onion";
     const char *status = json_get_str(json_get(result, "status"));
+    const char *resolved_name = json_get_str(json_get(result, "resolved_name"));
+    const char *resolved_to = json_get_str(json_get(result, "resolved_to"));
+    char recipient[256];
+    snprintf(recipient, sizeof(recipient), "alice (%s)", onion);
     struct zmsg_message row = {0};
-    return status && strcmp(status, "queued") == 0 &&
+    return status && strcmp(status, "sent") == 0 &&
+           resolved_name && strcmp(resolved_name, "alice") == 0 &&
+           resolved_to && strcmp(resolved_to, onion) == 0 &&
+           json_get_int(json_get(result, "resolution_height")) == 1 &&
+           json_get_int(json_get(result, "confirmations")) == 1 &&
            zmsg_store_count() == before + 1 && db_zmsg_count(ndb, false) == 1 &&
            db_zmsg_list(ndb, &row, 1, false) == 1 &&
            strcmp(row.body, "hello") == 0 &&
-           strcmp(row.recipient, "alice (fixture-target)") == 0;
+           strcmp(row.recipient, recipient) == 0;
+}
+
+struct named_delivery_fixture {
+    struct node_db ndb;
+    struct connman cm;
+    struct net_address addr;
+    struct p2p_node *peer;
+    struct znam_entry entry;
+    struct json_value params, arg, result;
+    struct rpc_table table;
+    const struct rpc_command *cmd;
+};
+
+static bool named_delivery_open(struct named_delivery_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    rpc_table_init(&f->table);
+    register_msg_rpc_commands(&f->table);
+    f->cmd = rpc_table_find(&f->table, "msg_send_named");
+    snprintf(f->entry.name, sizeof(f->entry.name), "alice");
+    snprintf(f->entry.owner_address, sizeof(f->entry.owner_address), "fixture-owner");
+    f->entry.target_type = ZNAM_TYPE_ONION;
+    snprintf(f->entry.target_value, sizeof(f->entry.target_value),
+             "kfs4ogq3dtwseahgzz2grizug2wiwey2jhxmmnjeuqh64rs7fkl666qd.onion");
+    memset(f->entry.reg_txid, 0x43, sizeof(f->entry.reg_txid));
+    memset(f->entry.last_update_txid, 0x43, sizeof(f->entry.last_update_txid));
+    f->entry.reg_height = 1;
+    f->entry.expiry_height = 100;
+    bool ready = node_db_open(&f->ndb, ":memory:") &&
+                 db_znam_save(&f->ndb, &f->entry) &&
+                 api_test_save_model_block(&f->ndb, 1, 0x43);
+    ready &= api_test_init_connman_peer(&f->cm, &f->addr, &f->peer, 0) &&
+             f->peer && lookup_onion(f->entry.target_value, &f->peer->addr.svc, 8033);
+    f->cm.params = chain_params_get();
+    f->cm.manager.default_port = 8033;
+    return ready && f->cm.params && f->cmd;
+}
+
+static bool named_delivery_args(struct named_delivery_fixture *f)
+{
+    json_set_array(&f->params);
+    json_set_str(&f->arg, "@alice.zcl");
+    bool ok = json_push_back(&f->params, &f->arg);
+    json_set_str(&f->arg, "hello");
+    return ok && json_push_back(&f->params, &f->arg);
+}
+
+static bool named_delivery_query_result(struct named_delivery_fixture *f,
+                                        bool called, int before, size_t sent)
+{
+    const char *error = json_get_str(&f->result);
+    return !called && f->result.type == JSON_STR && error &&
+           strstr(error, "Message sent but local message save failed") &&
+           f->peer->send_size > sent && zmsg_store_count() == before &&
+           db_zmsg_count(&f->ndb, false) == 0;
+}
+
+static void named_delivery_close(struct named_delivery_fixture *f)
+{
+    json_free(&f->result);
+    json_free(&f->arg);
+    json_free(&f->params);
+    rpc_msg_set_state(NULL, NULL);
+    rpc_net_set_connman(NULL);
+    net_manager_free(&f->cm.manager);
+    node_db_close(&f->ndb);
 }
 
 static bool named_message_save_test(bool query_only)
 {
-    struct node_db ndb = {0};
-    struct znam_entry entry = {0};
-    struct json_value params = {0}, arg = {0}, result = {0};
-    struct rpc_table table;
-    rpc_table_init(&table);
-    register_msg_rpc_commands(&table);
-    const struct rpc_command *cmd = rpc_table_find(&table, "msg_send_named");
-    snprintf(entry.name, sizeof(entry.name), "alice");
-    snprintf(entry.owner_address, sizeof(entry.owner_address), "fixture-owner");
-    entry.target_type = ZNAM_TYPE_CONTENT;
-    snprintf(entry.target_value, sizeof(entry.target_value), "fixture-target");
-    memset(entry.reg_txid, 0x43, sizeof(entry.reg_txid));
-    entry.reg_height = 1;
-    bool ready = node_db_open(&ndb, ":memory:") && db_znam_save(&ndb, &entry);
-    json_set_array(&params);
-    json_set_str(&arg, "alice");
-    ready = ready && json_push_back(&params, &arg);
-    json_set_str(&arg, "hello");
-    ready = ready && json_push_back(&params, &arg);
+    struct named_delivery_fixture f;
+    bool ready = named_delivery_open(&f) && named_delivery_args(&f);
     if (ready && query_only)
-        ready = sqlite3_exec(ndb.db, "PRAGMA query_only=ON", NULL, NULL,
+        ready = sqlite3_exec(f.ndb.db, "PRAGMA query_only=ON", NULL, NULL,
                              NULL) == SQLITE_OK;
     int before = zmsg_store_count();
-    rpc_msg_set_state(&ndb, NULL);
-    bool called = ready && cmd && cmd->actor(&params, false, &result);
-    bool ok = false;
-    if (query_only) {
-        const char *error = json_get_str(&result);
-        ok = ready && cmd && !called;
-        ok &= result.type == JSON_STR && error &&
-              strstr(error, "Local message save failed");
-        ok &= zmsg_store_count() == before;
-        ok &= db_zmsg_count(&ndb, false) == 0;
-    } else {
-        ok = called && named_message_queued(&ndb, &result, before);
-    }
-    json_free(&result);
-    json_free(&arg);
-    json_free(&params);
-    rpc_msg_set_state(NULL, NULL);
-    node_db_close(&ndb);
+    size_t sent = f.peer ? f.peer->send_size : 0;
+    rpc_msg_set_state(&f.ndb, &f.cm);
+    bool called = ready && f.cmd && f.cmd->actor(&f.params, false, &f.result);
+    bool ok = ready && f.cmd && f.peer;
+    if (query_only)
+        ok = ok && named_delivery_query_result(&f, called, before, sent);
+    else
+        ok = ok && called && f.peer->send_size > sent &&
+             named_message_sent(&f.ndb, &f.result, before);
+    named_delivery_close(&f);
     return ok;
 }
 
 static int named_message_save_report(bool query_only)
 {
     printf("api: named message %s... ", query_only ?
-           "refuses failed local save" : "queues one durable local copy");
+           "reports sent message whose local save failed" :
+           "sends and stores one durable local copy");
     bool ok = named_message_save_test(query_only);
     printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static bool named_seed(struct node_db *ndb, const char *name, uint8_t type,
+                       const char *value, int32_t expiry)
+{
+    struct znam_entry entry = {0};
+    snprintf(entry.name, sizeof(entry.name), "%s", name);
+    snprintf(entry.owner_address, sizeof(entry.owner_address), "owner");
+    entry.target_type = type;
+    snprintf(entry.target_value, sizeof(entry.target_value), "%s", value);
+    memset(entry.reg_txid, 0x44, sizeof(entry.reg_txid));
+    memset(entry.last_update_txid, 0x44, sizeof(entry.last_update_txid));
+    entry.reg_height = 1;
+    entry.expiry_height = expiry;
+    return db_znam_save(ndb, &entry);
+}
+
+static bool named_rpc_refusal(const struct rpc_command *cmd,
+                              struct node_db *ndb, const char *name,
+                              const char *expected, int cached)
+{
+    struct json_value params = {0}, arg = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&arg, name);
+    bool ok = json_push_back(&params, &arg);
+    json_set_str(&arg, "must not send");
+    ok &= json_push_back(&params, &arg);
+    bool called = ok && cmd->actor(&params, false, &result);
+    const char *error = json_get_str(&result);
+    ok &= !called && result.type == JSON_STR && error &&
+          strncmp(error, expected, strlen(expected)) == 0;
+    ok &= zmsg_store_count() == cached && db_zmsg_count(ndb, false) == 0;
+    json_free(&result);
+    json_free(&arg);
+    json_free(&params);
+    return ok;
+}
+
+static int named_message_fail_closed_report(void)
+{
+    struct node_db ndb = {0};
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_msg_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "msg_send_named");
+    const char *onion =
+        "kfs4ogq3dtwseahgzz2grizug2wiwey2jhxmmnjeuqh64rs7fkl666qd.onion";
+    const char *other =
+        "motlbjlm5gwxnvjn52d2kz4xijsuli5qm2h263zbqqxhcvtnrejqqead.onion";
+    bool ok = node_db_open(&ndb, ":memory:") &&
+              api_test_save_model_block(&ndb, 100, 0x44) && cmd;
+    ok &= named_seed(&ndb, "expired", ZNAM_TYPE_ZADDR, "zs1Expired", 100);
+    ok &= named_seed(&ndb, "revoked", ZNAM_TYPE_ONION, onion, 101);
+    ok &= named_seed(&ndb, "ambiguous", ZNAM_TYPE_ONION, onion, 101);
+    ok &= db_znam_addr_save(&ndb, "ambiguous", ZNAM_TYPE_ONION, other);
+    ok &= sqlite3_exec(ndb.db,
+        "UPDATE znam_names SET target_type=0,target_value='' "
+        "WHERE name='revoked'", NULL, NULL, NULL) == SQLITE_OK;
+    rpc_msg_set_state(&ndb, NULL);
+    int cached = zmsg_store_count();
+    ok &= named_rpc_refusal(cmd, &ndb, "missing", "NAME_ABSENT", cached);
+    ok &= named_rpc_refusal(cmd, &ndb, "expired", "NAME_EXPIRED", cached);
+    ok &= named_rpc_refusal(cmd, &ndb, "revoked", "NAME_REVOKED", cached);
+    ok &= named_rpc_refusal(cmd, &ndb, "ambiguous", "NAME_AMBIGUOUS", cached);
+    rpc_msg_set_state(NULL, NULL);
+    node_db_close(&ndb);
+    printf("api: named messaging rejects unsafe names without storing... %s\n",
+           ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -749,6 +878,7 @@ int api_msg_routes_focused_tests(void)
 
     failures += named_message_save_report(true);
     failures += named_message_save_report(false);
+    failures += named_message_fail_closed_report();
     failures += message_read_report(true);
     failures += message_read_report(false);
 

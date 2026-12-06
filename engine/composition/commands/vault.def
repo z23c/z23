@@ -110,14 +110,12 @@ ZCL_COMMAND_READY_COMMAND(
     "vault.send", "vault", "",
     "Spend transparent ZCL by dispatching to the wallet's own send",
     "A pass-through of core.wallet.transaction.send, whose plan/commit contract "
-    "is reproduced verbatim: without confirm, that command's non-mutating plan "
-    "(recipient, amount) plus its commit next-action, additionally annotated "
-    "with the vault's advisory transparent-class preflight (spendable and "
-    "encumbered zatoshi at call time, or an explicit unknown when the read "
-    "model is unavailable); with confirm:true, that command's broadcast txid "
-    "and nothing added. `routed_to` names the owning leaf. The vault builds no "
-    "transaction — the bytes are sendtoaddress's, reached through the very "
-    "handler the owning leaf binds.", 0,
+    "is preserved: address also accepts name, @name, name.zcl, or @name.zcl. "
+    "A handle resolves fail-closed at the active tip and only its exact valid "
+    "transparent address reaches the wallet. Without confirm, the plan carries "
+    "the resolved-address commit input, ZNAM proof height metadata, and the "
+    "advisory transparent-class preflight. With confirm:true, the wallet's "
+    "broadcast txid is returned. The vault builds no transaction.", 0,
     "vault,send,pay,transparent,broadcast,route",
     "zcl.vault_send.input.v1", "zcl.wallet_send.v1",
     "wallet_scope,address,amount,idempotency_key,confirm", "",
@@ -134,15 +132,13 @@ ZCL_COMMAND_READY_COMMAND(
     "vault.send-shielded", "vault", "",
     "Spend shielded ZCL by dispatching to the wallet's own shielded send",
     "A pass-through of core.wallet.shielded.send, whose plan/commit contract is "
-    "reproduced verbatim: without confirm, that command's non-mutating plan "
-    "(wallet scope, from, to, exact amount, optional memo) plus its exact "
-    "commit input, additionally annotated "
-    "with the vault's advisory shielded-class preflight, or an explicit unknown "
-    "when the read model is unavailable; with confirm:true, that command's "
-    "synchronous z_sendmany transaction id and nothing added. `routed_to` names the "
-    "owning leaf. Sending still requires Sapling parameters loaded and a "
-    "passing prover self-test — that precondition belongs to the owning path "
-    "and its failure is surfaced unmodified.", 0,
+    "preserved: to also accepts name, @name, name.zcl, or @name.zcl. A handle "
+    "resolves fail-closed at the active tip and only its exact valid Sapling "
+    "address reaches the wallet. Without confirm, the plan carries the "
+    "resolved-address commit input, ZNAM proof height metadata, and the "
+    "advisory shielded-class preflight. With confirm:true, the wallet's "
+    "synchronous z_sendmany transaction id is returned. Sending still "
+    "requires Sapling parameters loaded and a passing prover self-test.", 0,
     "vault,send,shielded,sapling,z_sendmany,route",
     "zcl.vault_send_shielded.input.v1", "zcl.shielded_send.v1",
     "wallet_scope,from,to,amount,fee_zat,memo,memo_hex,idempotency_key,plan_token,confirm", "",

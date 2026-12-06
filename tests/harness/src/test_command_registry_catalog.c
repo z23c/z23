@@ -7835,10 +7835,17 @@ static int test_app_features_leaves(void)
         ASSERT_EQ(market_offer->confirmation, ZCL_COMMAND_CONFIRM_PLAN_COMMIT);
         ASSERT(market_offer->handler == zcl_native_handle_market_offer);
 
+        const struct zcl_command_spec *named_message =
+            find_spec(reg, "app.messaging.send-named");
+        ASSERT(named_message != NULL);
+        ASSERT_EQ(named_message->availability, ZCL_COMMAND_READY);
+        ASSERT(named_message->handler == zcl_native_handle_message_send_named);
+        ASSERT_EQ(named_message->confirmation, ZCL_COMMAND_CONFIRM_PLAN_COMMIT);
+
         /* Still-closed surface: PLANNED, no handler, honest reason, blocks
          * with exit 3 rather than reporting work the node never performs. */
         const char *writes[] = {
-            "app.messaging.send-named", "app.market.buy",
+            "app.market.buy",
         };
         char out[ZCL_COMMAND_RESULT_BUDGET + 1];
         for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {

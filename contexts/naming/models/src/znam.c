@@ -316,19 +316,48 @@ static bool row_to_znam(sqlite3_stmt *s, void *record)
         read_znam_blob(s, 6, out->last_update_txid, 32, "znam_names", "last_update_txid");
 }
 
+static bool znam_row_is_tombstone(sqlite3_stmt *s)
+{
+    return sqlite3_column_type(s, 2) == SQLITE_INTEGER &&
+           sqlite3_column_int64(s, 2) == 0 &&
+           sqlite3_column_type(s, 3) == SQLITE_TEXT &&
+           sqlite3_column_bytes(s, 3) == 0;
+}
+
+enum db_znam_read_result db_znam_find_read(struct node_db *ndb,
+                                           const char *name,
+                                           struct znam_entry *out)
+{
+    if (!ndb || !ndb->open || !name || !out)
+        return DB_ZNAM_READ_ERROR;
+
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(ndb->db,
+            "SELECT name,owner_address,target_type,target_value,"
+            "reg_txid,reg_height,last_update_txid,expiry_height"
+            " FROM znam_names WHERE name=?", -1, &s, NULL) != SQLITE_OK || !s)
+        return DB_ZNAM_READ_ERROR;
+    if (AR_BIND_TEXT(s, 1, name) != SQLITE_OK) {
+        AR_FINALIZE(s);
+        return DB_ZNAM_READ_ERROR;
+    }
+
+    int rc = AR_STEP_ROW_READONLY(s);
+    enum db_znam_read_result result = DB_ZNAM_READ_ERROR;
+    if (rc == SQLITE_DONE)
+        result = DB_ZNAM_READ_MISSING;
+    else if (rc == SQLITE_ROW && znam_row_is_tombstone(s))
+        result = DB_ZNAM_READ_REVOKED;
+    else if (rc == SQLITE_ROW)
+        result = row_to_znam(s, out) ? DB_ZNAM_READ_OK : DB_ZNAM_READ_CORRUPT;
+    AR_FINALIZE(s);
+    return result;
+}
+
 bool db_znam_find(struct node_db *ndb, const char *name,
                   struct znam_entry *out)
 {
-    if (!ndb || !ndb->open) return false;
-    if (!name || !out) return false;
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
-        "SELECT name,owner_address,target_type,target_value,"
-        "reg_txid,reg_height,last_update_txid,expiry_height"
-        " FROM znam_names WHERE name=?",
-        AR_BIND_TEXT(s, 1, name),
-        if (!row_to_znam(s, out)) { AR_FINALIZE(s); return false; });
+    return db_znam_find_read(ndb, name, out) == DB_ZNAM_READ_OK;
 }
 
 int db_znam_find_by_reg_txid(struct node_db *ndb, const uint8_t reg_txid[32],
@@ -638,21 +667,59 @@ bool db_znam_text_save(struct node_db *ndb, const char *name,
     AR_FINISH_SAVE(cbs, &rec, ok);
 }
 
+static int znam_record_bind(sqlite3_stmt *s, const char *name,
+                            const char *key, int coin_type)
+{
+    int rc = AR_BIND_TEXT(s, 1, name);
+    if (rc == SQLITE_OK)
+        rc = coin_type < 0 ? AR_BIND_TEXT(s, 2, key)
+                           : AR_BIND_INT(s, 2, coin_type);
+    return rc;
+}
+
+static enum db_znam_read_result znam_record_step(sqlite3_stmt *s,
+                                                 char *value_out, size_t max)
+{
+    int rc = AR_STEP_ROW_READONLY(s);
+    if (rc == SQLITE_DONE) return DB_ZNAM_READ_MISSING;
+    if (rc != SQLITE_ROW) return DB_ZNAM_READ_ERROR;
+    return znam_copy_text(s, 0, value_out, max)
+        ? DB_ZNAM_READ_OK : DB_ZNAM_READ_CORRUPT;
+}
+
+static enum db_znam_read_result znam_record_read(
+    struct node_db *ndb, const char *sql, const char *name, const char *key,
+    int coin_type, char *value_out, size_t max)
+{
+    if (!ndb || !ndb->open || !name || !value_out || max == 0 ||
+        (coin_type < 0 && !key))
+        return DB_ZNAM_READ_ERROR;
+
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK || !s)
+        return DB_ZNAM_READ_ERROR;
+    if (znam_record_bind(s, name, key, coin_type) != SQLITE_OK) {
+        AR_FINALIZE(s);
+        return DB_ZNAM_READ_ERROR;
+    }
+    enum db_znam_read_result result = znam_record_step(s, value_out, max);
+    AR_FINALIZE(s);
+    return result;
+}
+
+enum db_znam_read_result db_znam_text_read(struct node_db *ndb,
+                                           const char *name, const char *key,
+                                           char *value_out, size_t max)
+{
+    return znam_record_read(ndb,
+        "SELECT value FROM znam_text_records WHERE name=? AND key=?",
+        name, key, -1, value_out, max);
+}
+
 bool db_znam_text_get(struct node_db *ndb, const char *name,
                       const char *key, char *value_out, size_t max)
 {
-    if (!ndb || !ndb->open) return false;
-    if (!name || !key || !value_out || max == 0) return false;
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
-        "SELECT value FROM znam_text_records WHERE name=? AND key=?",
-        AR_BIND_TEXT(s, 1, name);
-        AR_BIND_TEXT(s, 2, key),
-        if (!znam_copy_text(s, 0, value_out, max)) {
-            AR_FINALIZE(s);
-            return false;
-        });
+    return db_znam_text_read(ndb, name, key, value_out, max) == DB_ZNAM_READ_OK;
 }
 
 static bool row_to_znam_text(sqlite3_stmt *s, void *record)
@@ -732,21 +799,20 @@ bool db_znam_addr_save(struct node_db *ndb, const char *name,
     AR_FINISH_SAVE(cbs, &rec, ok);
 }
 
+enum db_znam_read_result db_znam_addr_read(struct node_db *ndb,
+                                           const char *name, uint8_t coin_type,
+                                           char *addr_out, size_t max)
+{
+    return znam_record_read(ndb,
+        "SELECT address FROM znam_addr_records WHERE name=? AND coin_type=?",
+        name, NULL, (int)coin_type, addr_out, max);
+}
+
 bool db_znam_addr_get(struct node_db *ndb, const char *name,
                       uint8_t coin_type, char *addr_out, size_t max)
 {
-    if (!ndb || !ndb->open) return false;
-    if (!name || !addr_out || max == 0) return false;
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
-        "SELECT address FROM znam_addr_records WHERE name=? AND coin_type=?",
-        AR_BIND_TEXT(s, 1, name);
-        AR_BIND_INT(s, 2, coin_type),
-        if (!znam_copy_text(s, 0, addr_out, max)) {
-            AR_FINALIZE(s);
-            return false;
-        });
+    return db_znam_addr_read(ndb, name, coin_type, addr_out, max) ==
+           DB_ZNAM_READ_OK;
 }
 
 static bool row_to_znam_addr(sqlite3_stmt *s, void *record)

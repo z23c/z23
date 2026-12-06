@@ -17,8 +17,10 @@
 #include "sapling/params_init.h"     /* sapling_params_loaded (diagnostics) */
 #include "sapling/sapling_prover.h"  /* prover readiness = can we send on-chain */
 #include "chain/chainparams.h"
-#include "models/znam.h"
+#include "controllers/name_resolver.h"
+#include "models/shared_validators.h"
 #include "models/zmsg.h"
+#include "net/netbase.h"
 #include "encoding/utilstrencodings.h"
 #include "json/json.h"
 #include "rpc/server.h"
@@ -93,7 +95,7 @@ static void msg_to_json(const struct zmsg_message *msg, struct json_value *obj)
 
 static bool msg_onchain_recipient_valid(const char *to_addr)
 {
-    return to_addr && strncmp(to_addr, "zs1", 3) == 0;
+    return zcl_validate_sapling_address(to_addr);
 }
 
 static bool msg_onchain_body_len_valid(size_t blen)
@@ -287,26 +289,59 @@ static bool msg_p2p_transmit(struct p2p_node *target,
     return ok;
 }
 
+static bool msg_p2p_deliver(struct p2p_node *target, const char *recipient,
+                            const char *body, struct json_value *result)
+{
+    struct zmsg_message msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.direction = ZMSG_OUTBOUND;
+    msg.channel = ZMSG_CHANNEL_P2P;
+    msg.timestamp = (int64_t)platform_time_wall_time_t();
+    snprintf(msg.sender, sizeof(msg.sender), "self");
+    snprintf(msg.recipient, sizeof(msg.recipient), "%s", recipient);
+    snprintf(msg.body, sizeof(msg.body), "%s", body);
+    zmsg_compute_id(&msg, msg.msg_id);
+
+    if (!msg_p2p_transmit(target, &msg)) {
+        json_set_str(result, "Message serialization or P2P send failed");
+        LOG_FAIL("zmsg", "msg_send: P2P transmission failed");
+    }
+    if (g_msg_ndb && !db_zmsg_save(g_msg_ndb, &msg)) {
+        json_set_str(result, "Message sent but local message save failed");
+        LOG_ERROR("zmsg", "msg_send: durable save failed after P2P send");
+        return false;
+    }
+    zmsg_store_add(&msg);
+
+    json_set_object(result);
+    char hex[65];
+    HexStr(msg.msg_id, 32, false, hex, sizeof(hex));
+    json_push_kv_str(result, "msg_id", hex);
+    json_push_kv_int(result, "peer_id", target->id);
+    json_push_kv_str(result, "channel", "p2p");
+    json_push_kv_str(result, "status", "sent");
+    LOG_INFO("zmsg", "event=message_sent msg_id=%s peer_id=%lld "
+             "body_bytes=%zu",
+             hex, (long long)target->id, strlen(msg.body));
+    return true;
+}
+
 static bool msg_send_p2p(const struct json_value *params,
                          struct json_value *result)
 {
     int64_t peer_id = json_get_int(json_at(params, 0));
     const char *body = json_get_str(json_at(params, 1));
-
     if (msg_text_empty(body)) {
         json_set_str(result, "Empty message");
         return false;
     }
-    if (!msg_body_fits(body, result)) {
+    if (!msg_body_fits(body, result))
         LOG_FAIL("zmsg", "msg_send: oversized message body refused");
-    }
-
     if (!g_msg_connman || !g_msg_connman->params) {
         json_set_str(result, "Network not available");
         return false;
     }
 
-    /* Find the peer */
     struct p2p_node *target = NULL;
     zcl_mutex_lock(&g_msg_connman->manager.cs_nodes);
     for (size_t i = 0; i < g_msg_connman->manager.num_nodes; i++) {
@@ -316,52 +351,49 @@ static bool msg_send_p2p(const struct json_value *params,
             break;
         }
     }
-
     if (!target) {
         zcl_mutex_unlock(&g_msg_connman->manager.cs_nodes);
         json_set_str(result, "Peer not found or disconnected");
         return false;
     }
 
-    /* Build the message */
-    struct zmsg_message msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.direction = ZMSG_OUTBOUND;
-    msg.channel = ZMSG_CHANNEL_P2P;
-    msg.timestamp = (int64_t)platform_time_wall_time_t();
-    snprintf(msg.sender, sizeof(msg.sender), "self");
-    snprintf(msg.recipient, sizeof(msg.recipient), "peer:%lld",
-             (long long)peer_id);
-    snprintf(msg.body, sizeof(msg.body), "%s", body);
-
-    /* Compute msg_id */
-    zmsg_compute_id(&msg, msg.msg_id);
-
-    /* Serialize and send */
-    bool sent = msg_p2p_transmit(target, &msg);
+    char recipient[64];
+    snprintf(recipient, sizeof(recipient), "peer:%lld", (long long)peer_id);
+    bool ok = msg_p2p_deliver(target, recipient, body, result);
     zcl_mutex_unlock(&g_msg_connman->manager.cs_nodes);
-    if (!sent) {
-        json_set_str(result, "Message serialization or P2P send failed");
-        LOG_FAIL("zmsg", "msg_send: P2P transmission failed");
+    return ok;
+}
+
+static bool msg_send_onion(const char *onion, const char *recipient,
+                           const char *body, struct json_value *result)
+{
+    if (!g_msg_connman || !g_msg_connman->params) {
+        json_set_str(result, "Network not available; message not sent");
+        return false;
+    }
+    struct net_service service;
+    if (!lookup_onion(onion, &service, g_msg_connman->manager.default_port)) {
+        json_set_str(result, "Resolved onion endpoint is invalid; message not sent");
+        return false;
     }
 
-    /* Store locally */
-    zmsg_store_add(&msg);
-    if (g_msg_ndb)
-        db_zmsg_save(g_msg_ndb, &msg);
-
-    /* Return result */
-    json_set_object(result);
-    char hex[65];
-    HexStr(msg.msg_id, 32, false, hex, sizeof(hex));
-    json_push_kv_str(result, "msg_id", hex);
-    json_push_kv_int(result, "peer_id", peer_id);
-    json_push_kv_str(result, "status", "sent");
-
-    LOG_INFO("zmsg", "event=message_sent msg_id=%s peer_id=%lld "
-             "body_bytes=%zu",
-             hex, (long long)peer_id, strlen(msg.body));
-    return true;
+    struct p2p_node *target = NULL;
+    zcl_mutex_lock(&g_msg_connman->manager.cs_nodes);
+    for (size_t i = 0; i < g_msg_connman->manager.num_nodes; i++) {
+        struct p2p_node *node = g_msg_connman->manager.nodes[i];
+        if (!node->disconnect && net_service_eq(&node->addr.svc, &service)) {
+            target = node;
+            break;
+        }
+    }
+    if (!target) {
+        zcl_mutex_unlock(&g_msg_connman->manager.cs_nodes);
+        json_set_str(result, "Resolved onion peer is not connected; message not sent");
+        return false;
+    }
+    bool ok = msg_p2p_deliver(target, recipient, body, result);
+    zcl_mutex_unlock(&g_msg_connman->manager.cs_nodes);
+    return ok;
 }
 
 static bool rpc_msg_send(const struct json_value *params, bool help,
@@ -564,78 +596,93 @@ static const char *msg_named_target_type(int target_type)
     return "unknown";
 }
 
+static bool msg_named_error(enum name_resolve_status status,
+                            struct json_value *result)
+{
+    char error[320];
+    snprintf(error, sizeof(error), "%s: %s",
+             name_resolve_status_code(status),
+             name_resolve_status_message(status));
+    json_set_str(result, error);
+    return false;
+}
+
+static void msg_named_metadata(struct json_value *result,
+                               const struct name_resolution *resolved)
+{
+    char reg_txid[65], update_txid[65];
+    HexStr(resolved->entry.reg_txid, 32, false, reg_txid, sizeof(reg_txid));
+    HexStr(resolved->entry.last_update_txid, 32, false,
+           update_txid, sizeof(update_txid));
+    json_push_kv_bool(result, "resolved", true);
+    json_push_kv_str(result, "resolved_name", resolved->entry.name);
+    json_push_kv_str(result, "resolved_to", resolved->value);
+    json_push_kv_str(result, "target_type",
+                     msg_named_target_type(resolved->matched_type));
+    json_push_kv_int(result, "resolution_height", resolved->resolved_height);
+    json_push_kv_int(result, "confirmations", resolved->confirmations);
+    json_push_kv_int(result, "registration_height", resolved->entry.reg_height);
+    json_push_kv_int(result, "expiry_height", resolved->entry.expiry_height);
+    json_push_kv_str(result, "registration_txid", reg_txid);
+    json_push_kv_str(result, "last_update_txid", update_txid);
+}
+
+static bool msg_named_dispatch(const struct name_resolution *resolved,
+                               const char *body, const char *from_address,
+                               const char *reply_to, const char *recipient,
+                               struct json_value *result)
+{
+    if (resolved->matched_type == ZNAM_TYPE_ZADDR)
+        return msg_send_onchain(resolved->value, body, from_address,
+                                reply_to, result);
+    if (resolved->matched_type == ZNAM_TYPE_ONION)
+        return msg_send_onion(resolved->value, recipient, body, result);
+    json_set_str(result,
+        "NAME_NO_SUCH_TARGET: named messaging requires a z-address or onion target");
+    return false;
+}
+
 static bool rpc_msg_send_named(const struct json_value *params, bool help,
                                struct json_value *result)
 {
     if (help || !params || json_size(params) < 2) {
         json_set_str(result,
-            "msg_send_named \"name\" \"message\"\n"
-            "\nSend a message using a ZCL Name. Resolves the name first.\n"
-            "\nArguments:\n"
-            "1. name    (string) ZCL Name to resolve (e.g. \"alice\")\n"
-            "2. message (string) Message text\n"
-            "\nThe name is resolved to find the recipient's address/onion.\n"
-            "The message is stored locally with the resolved identity.\n");
+            "msg_send_named \"name\" \"message\" [from_address] [reply_to]\n"
+            "\nResolve and send through the name's exact active target.\n"
+            "Onion targets send only to that connected peer. Z-address targets\n"
+            "send a shielded memo and require from_address. No queue is invented.\n");
         return true;
     }
 
     const char *name = json_get_str(json_at(params, 0));
     const char *body = json_get_str(json_at(params, 1));
-
+    const char *from_address = json_size(params) >= 3
+        ? json_get_str(json_at(params, 2)) : NULL;
+    const char *reply_to = json_size(params) >= 4
+        ? json_get_str(json_at(params, 3)) : NULL;
     if (msg_text_empty(name) || msg_text_empty(body)) {
         json_set_str(result, "name and message required");
         return false;
     }
-    if (!msg_body_fits(body, result)) {
+    if (!msg_body_fits(body, result))
         LOG_FAIL("zmsg", "msg_send_named: oversized message body refused");
-    }
 
-    /* Resolve the ZCL Name */
-    struct znam_entry entry;
-    if (!g_msg_ndb || !db_znam_find(g_msg_ndb, name, &entry)) {
-        json_set_str(result, "Name not found");
-        return false;
-    }
+    struct name_resolution resolved;
+    enum name_resolve_status status = name_resolve(g_msg_ndb, name, 0, &resolved);
+    if (status != NAME_RESOLVE_OK)
+        return msg_named_error(status, result);
 
-    /* Build and store the message */
-    struct zmsg_message msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.direction = ZMSG_OUTBOUND;
-    msg.channel = ZMSG_CHANNEL_P2P;
-    msg.timestamp = (int64_t)platform_time_wall_time_t();
-    snprintf(msg.sender, sizeof(msg.sender), "self");
-    int recipient_len = snprintf(msg.recipient, sizeof(msg.recipient),
-                                 "%s (%s)", name, entry.target_value);
-    if (recipient_len < 0 ||
-        (size_t)recipient_len >= sizeof(msg.recipient)) {
+    char recipient[sizeof(((struct zmsg_message *)0)->recipient)];
+    int len = snprintf(recipient, sizeof(recipient), "%s (%s)",
+                       resolved.entry.name, resolved.value);
+    if (len < 0 || (size_t)len >= sizeof(recipient)) {
         json_set_str(result, "Resolved recipient identity is too long");
         return false;
     }
-    snprintf(msg.body, sizeof(msg.body), "%s", body);
-    zmsg_compute_id(&msg, msg.msg_id);
-
-    if (!db_zmsg_save(g_msg_ndb, &msg)) {
-        LOG_ERROR("zmsg", "msg_send_named: local message save failed");
-        json_set_str(result, "Local message save failed; message not queued");
+    if (!msg_named_dispatch(&resolved, body, from_address, reply_to,
+                            recipient, result))
         return false;
-    }
-    zmsg_store_add(&msg);
-
-    json_set_object(result);
-    char hex[65];
-    HexStr(msg.msg_id, 32, false, hex, sizeof(hex));
-    json_push_kv_str(result, "msg_id", hex);
-    json_push_kv_str(result, "resolved_name", name);
-    json_push_kv_str(result, "resolved_to", entry.target_value);
-
-    const char *type = msg_named_target_type(entry.target_type);
-    json_push_kv_str(result, "target_type", type);
-    json_push_kv_str(result, "status", "queued");
-    json_push_kv_str(result, "note",
-        "Message stored. Delivery will occur when peer is connected.");
-
-    printf("zmsg: message to '%s' -> %s (%s)\n",
-           name, entry.target_value, type);
+    msg_named_metadata(result, &resolved);
     return true;
 }
 

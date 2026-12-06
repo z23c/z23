@@ -742,6 +742,23 @@ void zcl_native_handle_message_send(
     reply->error.mutated = true;
 }
 
+void zcl_native_handle_message_send_named(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    static const struct awn_leaf leaf = {
+        .action = "message-send-named", .method = "msg_send_named",
+        .plan_commit = true, .require_true = "resolved",
+        .args = {
+            { "name", AWN_STR, true },
+            { "message", AWN_STR, true },
+            { "from_address", AWN_STR, false },
+            { "reply_to", AWN_STR, false },
+            { NULL, AWN_STR, false },
+        },
+    };
+    awn_run(request, reply, &leaf);
+}
+
 void zcl_native_handle_message_read(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {

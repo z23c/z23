@@ -66,6 +66,11 @@ static bool open_site_db(sqlite3 **db_out, struct node_db *ndb_out)
         "CREATE TABLE znam_addr_records("
         "name TEXT, coin_type INTEGER, address TEXT,"
         "PRIMARY KEY(name,coin_type))", NULL, NULL, NULL);
+    sqlite3_exec(db,
+        "CREATE TABLE blocks(height INTEGER,status INTEGER,time INTEGER)",
+        NULL, NULL, NULL);
+    sqlite3_exec(db, "INSERT INTO blocks VALUES(100,3,0)",
+                 NULL, NULL, NULL);
     *db_out = db;
     memset(ndb_out, 0, sizeof(*ndb_out));
     ndb_out->db = db;
@@ -334,6 +339,110 @@ static int t_error_taxonomy(void)
     return failures;
 }
 
+static int t_active_resolution_targets(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct node_db ndb;
+    struct name_resolution res;
+    if (!open_site_db(&db, &ndb)) return 1;
+    TS_CHECK("seed exact messaging target",
+             seed_name(&ndb, "msg-target", ZNAM_TYPE_ZADDR,
+                       "zs1ExactMessagingTarget"));
+    TS_CHECK("seed exact payment target",
+             seed_name(&ndb, "pay-target", ZNAM_TYPE_TADDR,
+                       "t1ExactPaymentTarget"));
+    TS_CHECK("canonical messaging handle resolves",
+             name_resolve_at(&ndb, "@msg-target.zcl", 0, 100, &res) ==
+                 NAME_RESOLVE_OK);
+    TS_CHECK("messaging target is exact",
+             strcmp(res.value, "zs1ExactMessagingTarget") == 0);
+    TS_CHECK("messaging proof height is exact",
+             res.resolved_height == 100 && res.confirmations == 1);
+    TS_CHECK("canonical payment handle resolves",
+             name_resolve_at(&ndb, "pay-target.zcl", ZNAM_TYPE_TADDR,
+                             100, &res) == NAME_RESOLVE_OK);
+    TS_CHECK("payment target is exact",
+             strcmp(res.value, "t1ExactPaymentTarget") == 0);
+    TS_CHECK("payment target type and height are exact",
+             res.matched_type == ZNAM_TYPE_TADDR &&
+             res.resolved_height == 100 && res.confirmations == 1);
+    sqlite3_close(db);
+    return failures;
+}
+
+static int t_resolution_refusal_statuses(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct node_db ndb;
+    struct name_resolution res;
+    if (!open_site_db(&db, &ndb)) return 1;
+    TS_CHECK("seed expired name",
+             seed_name(&ndb, "expired", ZNAM_TYPE_ZADDR, "zs1Expired"));
+    TS_CHECK("seed revoked name",
+             seed_name(&ndb, "revoked", ZNAM_TYPE_ZADDR, "zs1Revoked"));
+    TS_CHECK("seed legacy name",
+             seed_name(&ndb, "legacy", ZNAM_TYPE_ZADDR, "zs1Legacy"));
+    TS_CHECK("write revoked tombstone",
+             sqlite3_exec(db,
+                 "UPDATE znam_names SET target_type=0,target_value='' "
+                 "WHERE name='revoked'", NULL, NULL, NULL) == SQLITE_OK);
+    TS_CHECK("write legacy lease",
+             sqlite3_exec(db,
+                 "UPDATE znam_names SET expiry_height=0 WHERE name='legacy'",
+                 NULL, NULL, NULL) == SQLITE_OK);
+    static const struct {
+        const char *handle;
+        int64_t height;
+        enum name_resolve_status status;
+    } cases[] = {
+        { "@expired.zcl", 210340, NAME_RESOLVE_EXPIRED },
+        { "expired", 99, NAME_RESOLVE_UNCONFIRMED },
+        { "legacy", 100, NAME_RESOLVE_UNCONFIRMED },
+        { "missing", 100, NAME_RESOLVE_ABSENT },
+        { "revoked", 100, NAME_RESOLVE_REVOKED },
+        { "@BadName.zcl", 100, NAME_RESOLVE_MALFORMED },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        enum name_resolve_status got = name_resolve_at(
+            &ndb, cases[i].handle, 0, cases[i].height, &res);
+        TS_CHECK("typed resolution refusal", got == cases[i].status);
+        TS_CHECK("refusal returns no target",
+                 res.matched_type == 0 && res.value[0] == '\0');
+    }
+    sqlite3_close(db);
+    return failures;
+}
+
+static int t_resolution_ambiguity_and_tamper(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct node_db ndb;
+    struct name_resolution res;
+    if (!open_site_db(&db, &ndb)) return 1;
+    TS_CHECK("seed conflicting primary",
+             seed_name(&ndb, "ambiguous", ZNAM_TYPE_TADDR, "t1Primary"));
+    TS_CHECK("seed conflicting secondary",
+             db_znam_addr_save(&ndb, "ambiguous", ZNAM_TYPE_TADDR,
+                               "t1Secondary"));
+    TS_CHECK("conflicting targets are ambiguous",
+             name_resolve_at(&ndb, "ambiguous", ZNAM_TYPE_TADDR, 100, &res) ==
+                 NAME_RESOLVE_AMBIGUOUS);
+    TS_CHECK("ambiguity returns no target",
+             res.matched_type == 0 && res.value[0] == '\0');
+    TS_CHECK("tamper registration proof",
+             sqlite3_exec(db,
+                 "UPDATE znam_names SET reg_txid=zeroblob(32) "
+                 "WHERE name='ambiguous'", NULL, NULL, NULL) == SQLITE_OK);
+    TS_CHECK("tampered proof is rejected",
+             name_resolve_at(&ndb, "ambiguous", 0, 100, &res) ==
+                 NAME_RESOLVE_REGISTRY_CORRUPT);
+    sqlite3_close(db);
+    return failures;
+}
+
 /* ── name_resolve RPC taxonomy ──────────────────────────────────── */
 static int t_resolve_rpc_taxonomy(void)
 {
@@ -395,6 +504,9 @@ static int t_resolve_rpc_taxonomy(void)
         TS_CHECK("resolve rpc resolved flag",
                  json_get_bool(json_get(&result, "resolved")));
         TS_CHECK("resolve rpc value", val && strcmp(val, "t1Rpc") == 0);
+        TS_CHECK("resolve rpc proof height",
+                 json_get_int(json_get(&result, "resolution_height")) == 100 &&
+                 json_get_int(json_get(&result, "confirmations")) == 1);
         TS_CHECK("resolve rpc carries history",
                  json_get(&result, "history") != NULL);
         json_free(&params);
@@ -440,6 +552,9 @@ static int t_history_presentation(void)
     c.reg_height = 500;
     c.expiry_height = 610340;
     TS_CHECK("save moved", db_znam_save(&ndb, &c));
+    TS_CHECK("confirm moved at its registration height",
+             sqlite3_exec(db, "INSERT INTO blocks VALUES(500,3,0)",
+                          NULL, NULL, NULL) == SQLITE_OK);
     name_history_load(&ndb, &c, &h);
     TS_CHECK("moved is changed", h.changed);
     TS_CHECK("moved height unknown, not guessed", h.last_change_height == -1);
@@ -1218,6 +1333,9 @@ int test_znam_site(void)
     failures += t_index_card_truncation_stays_in_bounds();
     failures += t_name_records_rpc();
     failures += t_error_taxonomy();
+    failures += t_active_resolution_targets();
+    failures += t_resolution_refusal_statuses();
+    failures += t_resolution_ambiguity_and_tamper();
     failures += t_resolve_rpc_taxonomy();
     failures += t_history_presentation();
     failures += t_gateway_off_by_default();

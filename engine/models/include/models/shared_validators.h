@@ -31,6 +31,9 @@ extern "C" {
  * use zslp_service_validate_recipient_addr() in engine/services/. */
 bool zcl_validate_zcl_address(const char *addr);
 
+/* True only for a Sapling payment address on the active network. */
+bool zcl_validate_sapling_address(const char *addr);
+
 #ifdef __cplusplus
 }
 #endif

@@ -192,6 +192,7 @@ void zcl_native_handle_token_mint(const struct zcl_command_request *, struct zcl
 void zcl_native_handle_token_burn(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_message_send(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_message_send_named(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_message_read(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);

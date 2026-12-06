@@ -1,15 +1,15 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * ZCL Names resolution + the error taxonomy. See
- * controllers/name_resolver.h for the contract and why the three failure
- * modes must stay distinguishable.
+ * ZCL Names resolution and its fail-closed error taxonomy.
  *
- * Read-only: db_znam_find / db_znam_addr_get / db_znam_text_get /
- * db_tx_find_native_or_reversed. No writes, no chain scan, no allocation. */
+ * Read-only: typed ZNAM record reads, the connected tip, and tx history.
+ * No writes, chain scan, or allocation. */
 
 #include "controllers/name_resolver.h"
 #include "controllers/name_controller.h"   /* znam_type_name */
 #include "models/tx_index.h"
+#include "models/block.h"
+#include "validation/main_state.h"
 #include "json/json.h"
 #include "encoding/utilstrencodings.h"
 #include "util/log_macros.h"
@@ -48,6 +48,11 @@ uint8_t znam_type_from_name(const char *s)
 
 const char *name_resolve_status_code(enum name_resolve_status s)
 {
+    if (s == NAME_RESOLVE_UNCONFIRMED) return "NAME_UNCONFIRMED";
+    if (s == NAME_RESOLVE_EXPIRED) return "NAME_EXPIRED";
+    if (s == NAME_RESOLVE_REVOKED) return "NAME_REVOKED";
+    if (s == NAME_RESOLVE_AMBIGUOUS) return "NAME_AMBIGUOUS";
+    if (s == NAME_RESOLVE_REGISTRY_CORRUPT) return "NAME_REGISTRY_CORRUPT";
     switch (s) {
     case NAME_RESOLVE_OK:                    return "NAME_OK";
     case NAME_RESOLVE_MALFORMED:             return "NAME_MALFORMED";
@@ -61,6 +66,16 @@ const char *name_resolve_status_code(enum name_resolve_status s)
 
 const char *name_resolve_status_message(enum name_resolve_status s)
 {
+    if (s == NAME_RESOLVE_UNCONFIRMED)
+        return "The name lacks a confirmed registration and lease at the active tip.";
+    if (s == NAME_RESOLVE_EXPIRED)
+        return "The name registration expired at or before the active tip.";
+    if (s == NAME_RESOLVE_REVOKED)
+        return "The name resolution is revoked and cannot be used.";
+    if (s == NAME_RESOLVE_AMBIGUOUS)
+        return "The name has conflicting records for the requested target type.";
+    if (s == NAME_RESOLVE_REGISTRY_CORRUPT)
+        return "The name registry contains an invalid record; resolution is refused.";
     switch (s) {
     case NAME_RESOLVE_OK:
         return "Resolved.";
@@ -90,6 +105,10 @@ const char *name_resolve_status_message(enum name_resolve_status s)
 
 const char *name_resolve_status_http(enum name_resolve_status s)
 {
+    if (s == NAME_RESOLVE_UNCONFIRMED) return "409 Conflict";
+    if (s == NAME_RESOLVE_EXPIRED || s == NAME_RESOLVE_REVOKED) return "410 Gone";
+    if (s == NAME_RESOLVE_AMBIGUOUS) return "409 Conflict";
+    if (s == NAME_RESOLVE_REGISTRY_CORRUPT) return "503 Service Unavailable";
     switch (s) {
     case NAME_RESOLVE_OK:                    return "200 OK";
     case NAME_RESOLVE_MALFORMED:             return "400 Bad Request";
@@ -103,60 +122,137 @@ const char *name_resolve_status_http(enum name_resolve_status s)
 
 /* ── Resolution ─────────────────────────────────────────────────── */
 
+static bool name_handle_normalize(const char *handle,
+                                  char name[ZNAM_NAME_MAX + 1])
+{
+    if (!handle) return false;
+    size_t len = strnlen(handle, ZNAM_NAME_MAX + 6);
+    if (len >= ZNAM_NAME_MAX + 6) return false;
+    const char *start = handle;
+    if (len > 0 && start[0] == '@') {
+        start++;
+        len--;
+    }
+    if (len >= 4 && memcmp(start + len - 4, ".zcl", 4) == 0)
+        len -= 4;
+    if (len == 0 || len > ZNAM_NAME_MAX) return false;
+    memcpy(name, start, len);
+    name[len] = '\0';
+    return znam_validate_name(name);
+}
+
+static int64_t name_resolve_current_height(struct node_db *ndb)
+{
+    if (ndb && ndb->open) {
+        int height = db_block_max_height(ndb);
+        if (height >= 0) return height;
+    }
+    struct name_controller_ctx ctx;
+    name_controller_get_ctx(&ctx);
+    if (ctx.main_state) {
+        const struct block_index *tip = active_chain_tip(&ctx.main_state->chain_active);
+        if (tip) return tip->nHeight;
+    }
+    return -1; // raw-return-ok:no connected tip makes resolution fail closed
+}
+
+static enum name_resolve_status name_resolution_proof(
+    struct name_resolution *r, int64_t tip_height)
+{
+    static const uint8_t zero[32] = {0};
+    const struct znam_entry *e = &r->entry;
+    if (memcmp(e->reg_txid, zero, 32) == 0 ||
+        memcmp(e->last_update_txid, zero, 32) == 0 ||
+        e->reg_height < 0 || (e->expiry_height != 0 &&
+                              e->expiry_height < e->reg_height))
+        return NAME_RESOLVE_REGISTRY_CORRUPT;
+    if (tip_height < 0 || e->expiry_height == 0 ||
+        e->reg_height > tip_height)
+        return NAME_RESOLVE_UNCONFIRMED;
+    r->resolved_height = tip_height;
+    if (tip_height >= e->expiry_height)
+        return NAME_RESOLVE_EXPIRED;
+    r->confirmations = tip_height - e->reg_height + 1;
+    return NAME_RESOLVE_OK;
+}
+
+static enum name_resolve_status name_record_error(enum db_znam_read_result rc)
+{
+    if (rc == DB_ZNAM_READ_CORRUPT) return NAME_RESOLVE_REGISTRY_CORRUPT;
+    return NAME_RESOLVE_REGISTRY_UNAVAILABLE;
+}
+
+static enum name_resolve_status name_resolve_target(
+    struct node_db *ndb, const char *name, struct name_resolution *r)
+{
+    uint8_t want = r->requested_type ? r->requested_type : r->entry.target_type;
+    char addr[ZNAM_VALUE_MAX + 1] = {0};
+    char text[ZNAM_VALUE_MAX + 1] = {0};
+    enum db_znam_read_result ar = db_znam_addr_read(
+        ndb, name, want, addr, sizeof(addr));
+    enum db_znam_read_result tr = want == ZNAM_TYPE_ONION
+        ? db_znam_text_read(ndb, name, "onion", text, sizeof(text))
+        : DB_ZNAM_READ_MISSING;
+    if (ar == DB_ZNAM_READ_ERROR || ar == DB_ZNAM_READ_CORRUPT)
+        return name_record_error(ar);
+    if (tr == DB_ZNAM_READ_ERROR || tr == DB_ZNAM_READ_CORRUPT)
+        return name_record_error(tr);
+
+    const char *primary = r->entry.target_type == want
+        ? r->entry.target_value : "";
+    const char *values[] = {primary, addr, text};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        if (!values[i][0]) continue;
+        if (r->value[0] && strcmp(r->value, values[i]) != 0)
+            return NAME_RESOLVE_AMBIGUOUS;
+        snprintf(r->value, sizeof(r->value), "%s", values[i]);
+    }
+    if (!r->value[0]) return NAME_RESOLVE_NO_SUCH_TARGET;
+    r->matched_type = want;
+    return NAME_RESOLVE_OK;
+}
+
+enum name_resolve_status name_resolve_at(struct node_db *ndb, const char *name,
+                                         uint8_t want_type, int64_t tip_height,
+                                         struct name_resolution *out)
+{
+    struct name_resolution scratch;
+    struct name_resolution *r = out ? out : &scratch;
+    char canonical[ZNAM_NAME_MAX + 1];
+    memset(r, 0, sizeof(*r));
+    r->requested_type = want_type;
+
+    if (!name_handle_normalize(name, canonical))
+        return NAME_RESOLVE_MALFORMED;
+    if (want_type > ZNAM_TYPE_CONTENT)
+        return NAME_RESOLVE_TYPE_UNKNOWN;
+    if (!ndb || !ndb->open)
+        return NAME_RESOLVE_REGISTRY_UNAVAILABLE;
+
+    enum db_znam_read_result found = db_znam_find_read(ndb, canonical, &r->entry);
+    if (found == DB_ZNAM_READ_MISSING) return NAME_RESOLVE_ABSENT;
+    if (found == DB_ZNAM_READ_REVOKED) return NAME_RESOLVE_REVOKED;
+    if (found == DB_ZNAM_READ_ERROR || found == DB_ZNAM_READ_CORRUPT)
+        return name_record_error(found);
+    r->have_entry = true;
+
+    enum name_resolve_status proof = name_resolution_proof(r, tip_height);
+    if (proof != NAME_RESOLVE_OK) return proof;
+    enum name_resolve_status target = name_resolve_target(ndb, canonical, r);
+    if (target != NAME_RESOLVE_OK) {
+        r->matched_type = 0;
+        r->value[0] = '\0';
+        r->confirmations = 0;
+    }
+    return target;
+}
+
 enum name_resolve_status name_resolve(struct node_db *ndb, const char *name,
                                       uint8_t want_type,
                                       struct name_resolution *out)
 {
-    struct name_resolution scratch;
-    struct name_resolution *r = out ? out : &scratch;
-
-    memset(r, 0, sizeof(*r));
-    r->requested_type = want_type;
-
-    /* 1. Syntax first — a malformed label is answered without touching the
-     *    registry at all, which is exactly why it is a distinct verdict. */
-    if (!name || !znam_validate_name(name))
-        return NAME_RESOLVE_MALFORMED;
-
-    /* 2. The registry has to be there before "absent" can mean anything. */
-    if (!ndb) {
-        LOG_WARN("name", "resolve '%s': registry not wired", name);
-        return NAME_RESOLVE_REGISTRY_UNAVAILABLE;
-    }
-
-    if (!db_znam_find(ndb, name, &r->entry))
-        return NAME_RESOLVE_ABSENT;
-    r->have_entry = true;
-
-    /* 3. No constraint — the primary target is the answer. */
-    if (want_type == 0) {
-        r->matched_type = r->entry.target_type;
-        snprintf(r->value, sizeof(r->value), "%s", r->entry.target_value);
-        return NAME_RESOLVE_OK;
-    }
-
-    /* 4. Constrained: primary target, then the typed address records,
-     *    then — for onion only — the "onion" text record the site
-     *    controller has always honoured. */
-    if (r->entry.target_type == want_type && r->entry.target_value[0]) {
-        r->matched_type = want_type;
-        snprintf(r->value, sizeof(r->value), "%s", r->entry.target_value);
-        return NAME_RESOLVE_OK;
-    }
-    if (db_znam_addr_get(ndb, name, want_type, r->value, sizeof(r->value)) &&
-        r->value[0]) {
-        r->matched_type = want_type;
-        return NAME_RESOLVE_OK;
-    }
-    if (want_type == ZNAM_TYPE_ONION &&
-        db_znam_text_get(ndb, name, "onion", r->value, sizeof(r->value)) &&
-        r->value[0]) {
-        r->matched_type = ZNAM_TYPE_ONION;
-        return NAME_RESOLVE_OK;
-    }
-
-    r->value[0] = '\0';
-    return NAME_RESOLVE_NO_SUCH_TARGET;
+    return name_resolve_at(ndb, name, want_type,
+                           name_resolve_current_height(ndb), out);
 }
 
 /* ── Site routing ───────────────────────────────────────────────── */
@@ -273,13 +369,10 @@ bool name_resolve_error_json(struct node_db *ndb, const char *name,
     json_push_kv_str(result, "error_code", name_resolve_status_code(st));
     json_push_kv_str(result, "error", name_resolve_status_message(st));
     json_push_kv_str(result, "http_status", name_resolve_status_http(st));
-    json_push_kv_bool(result, "registered",
-                      st == NAME_RESOLVE_NO_SUCH_TARGET);
+    json_push_kv_bool(result, "registered", out && out->have_entry);
     if (type_str && type_str[0])
         json_push_kv_str(result, "requested_type", type_str);
-    /* The name exists but lacks the asked-for record: name its owner and
-     * the target it DOES carry, so the caller can act rather than guess. */
-    if (st == NAME_RESOLVE_NO_SUCH_TARGET && out && out->have_entry) {
+    if (out && out->have_entry) {
         json_push_kv_str(result, "owner", out->entry.owner_address);
         json_push_kv_str(result, "available_type",
                          znam_type_name(out->entry.target_type));

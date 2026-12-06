@@ -37,6 +37,8 @@
 #include "json/json.h"
 #include "controllers/rpc_client.h"
 #include "controllers/rpc_params.h"
+#include "encoding/utilstrencodings.h"
+#include "models/znam.h"
 #include "services/agent_spend_policy.h"
 #include "services/legacy_balance_observer.h"
 #include "base/log_macros.h"
@@ -329,6 +331,32 @@ static const struct json_value *vault_envelope_state(
 /* ── THE READ SEAM (see the header block) ───────────────────────────────────
  * The ONLY place this file reads holdings. Integration with the read model is
  * this function body and nothing else. */
+static bool vault_rpc_read(const char *method, const char *params,
+                           struct json_value *out, char *why, size_t why_cap)
+{
+    if (!method || !out || !why || why_cap == 0) {
+        LOG_FAIL(VAULT_TAG, "RPC read called without an output buffer");
+        return false;
+    }
+    zcl_native_bridge_ensure_rpc();
+    char *raw = node_rpc_call(method, params);
+    if (!raw) {
+        (void)snprintf(why, why_cap, "the target node did not answer %s", method);
+        return false;
+    }
+
+    json_init(out);
+    bool parsed = json_read(out, raw, strlen(raw));
+    free(raw);
+    if (!parsed || out->type != JSON_OBJ) {
+        json_free(out);
+        (void)snprintf(why, why_cap,
+                       "the target node returned an invalid %s response", method);
+        return false;
+    }
+    return true;
+}
+
 static bool vault_read_seam(const char *class_filter, struct json_value *out,
                             char *why, size_t why_cap)
 {
@@ -338,25 +366,9 @@ static bool vault_read_seam(const char *class_filter, struct json_value *out,
     }
     (void)class_filter;
 
-    zcl_native_bridge_ensure_rpc();
-    char *raw = node_rpc_call("dumpstate", "[\"vault\"]");
-    if (!raw) {
-        (void)snprintf(why, why_cap,
-                       "the target node did not return its vault projection");
-        return false;
-    }
-
     struct json_value envelope;
-    json_init(&envelope);
-    bool parsed = json_read(&envelope, raw, strlen(raw));
-    free(raw);
-    if (!parsed || envelope.type != JSON_OBJ) {
-        json_free(&envelope);
-        (void)snprintf(why, why_cap,
-                       "the target node returned an invalid vault projection");
+    if (!vault_rpc_read("dumpstate", "[\"vault\"]", &envelope, why, why_cap))
         return false;
-    }
-
     const struct json_value *state = vault_envelope_state(&envelope);
     if (!state) {
         json_free(&envelope);
@@ -920,12 +932,9 @@ void zcl_native_handle_vault_routes(const struct zcl_command_request *request,
 
 /* ── the custody routing ──────────────────────────────────────────────────── */
 
-/* Copy exactly the named keys from `src` into `dst`, in the order given. No
- * key is invented, no value is transformed, no key outside the list is
- * forwarded. This is the whole of what the vault does to a custody input
- * before handing it to the path that owns the spend — which is why a vault
- * send and a direct send with the same inputs reach the owning handler with
- * the same object, and therefore produce the same transaction. */
+/* Copy exactly the named keys in order. The recipient wrapper below may
+ * replace a ZNAM handle with its validated address before dispatch; every
+ * other value reaches the owning handler verbatim. */
 static void vault_forward_keys(const struct json_value *src,
                                struct json_value *dst,
                                const char *const *keys, size_t nkeys)
@@ -941,6 +950,230 @@ static void vault_forward_keys(const struct json_value *src,
         (void)json_push_kv(dst, keys[i], &copy);
         json_free(&copy);
     }
+}
+
+struct vault_name_target {
+    bool used;
+    char name[ZNAM_NAME_MAX + 1];
+    char value[ZNAM_VALUE_MAX + 1];
+    char reg_txid[65];
+    char update_txid[65];
+    int64_t reg_height;
+    int64_t expiry_height;
+    int64_t resolved_height;
+    int64_t confirmations;
+};
+
+static bool vault_strings_params(const char *first, const char *second,
+                                 char *out, size_t cap)
+{
+    struct json_value params, item;
+    json_init(&params);
+    json_init(&item);
+    json_set_array(&params);
+    json_set_str(&item, first);
+    bool ok = json_push_back(&params, &item);
+    if (second) {
+        json_set_str(&item, second);
+        ok = ok && json_push_back(&params, &item);
+    }
+    size_t written = ok ? json_write(&params, out, cap) : 0;
+    json_free(&item);
+    json_free(&params);
+    return written > 0 && written < cap;
+}
+
+static bool vault_name_handle(const char *value)
+{
+    if (!value || !value[0]) return false;
+    if (value[0] == '@') return true;
+    size_t len = strlen(value);
+    if (len >= 4 && memcmp(value + len - 4, ".zcl", 4) == 0)
+        return true;
+    return znam_validate_name(value);
+}
+
+static bool vault_name_text_proof(const struct json_value *body,
+                                  const char *type)
+{
+    const char *name = json_get_str(json_get(body, "name"));
+    const char *actual = json_get_str(json_get(body, "resolved_type"));
+    const char *value = json_get_str(json_get(body, "resolved_value"));
+    const char *reg = json_get_str(json_get(body, "reg_txid"));
+    const char *update = json_get_str(json_get(body, "last_update_txid"));
+    if (!name || !actual || !value || !reg || !update)
+        return false;
+    return strcmp(actual, type) == 0 &&
+           strnlen(value, ZNAM_VALUE_MAX + 1) <= ZNAM_VALUE_MAX &&
+           zcl_is_hex_string(reg, 64) && zcl_is_hex_string(update, 64) &&
+           znam_validate_name(name);
+}
+
+static bool vault_name_height_proof(const struct json_value *body,
+                                    int64_t *height_out)
+{
+    const struct json_value *height = json_get(body, "resolution_height");
+    const struct json_value *confirmations = json_get(body, "confirmations");
+    const struct json_value *reg_height = json_get(body, "reg_height");
+    const struct json_value *expiry = json_get(body, "expiry_height");
+    if (!height || !confirmations || !reg_height || !expiry)
+        return false;
+    if (height->type != JSON_INT || confirmations->type != JSON_INT ||
+        reg_height->type != JSON_INT || expiry->type != JSON_INT)
+        return false;
+    int64_t h = json_get_int(height);
+    if (h < 0 || json_get_int(confirmations) < 1 ||
+        json_get_int(reg_height) < 0 || json_get_int(reg_height) > h ||
+        json_get_int(expiry) <= h)
+        return false;
+    *height_out = h;
+    return true;
+}
+
+static bool vault_name_proof(const struct json_value *body, const char *type,
+                             struct vault_name_target *out)
+{
+    int64_t height = 0;
+    if (!vault_name_text_proof(body, type) ||
+        !vault_name_height_proof(body, &height))
+        return false;
+
+    memset(out, 0, sizeof(*out));
+    out->used = true;
+    snprintf(out->name, sizeof(out->name), "%s",
+             json_get_str(json_get(body, "name")));
+    snprintf(out->value, sizeof(out->value), "%s",
+             json_get_str(json_get(body, "resolved_value")));
+    snprintf(out->reg_txid, sizeof(out->reg_txid), "%s",
+             json_get_str(json_get(body, "reg_txid")));
+    snprintf(out->update_txid, sizeof(out->update_txid), "%s",
+             json_get_str(json_get(body, "last_update_txid")));
+    out->reg_height = json_get_int(json_get(body, "reg_height"));
+    out->expiry_height = json_get_int(json_get(body, "expiry_height"));
+    out->resolved_height = height;
+    out->confirmations = json_get_int(json_get(body, "confirmations"));
+    return true;
+}
+
+static bool vault_name_target_valid(const char *type, const char *value)
+{
+    char params[ZNAM_VALUE_MAX + 32];
+    if (!vault_strings_params(value, NULL, params, sizeof(params)))
+        return false;
+    struct json_value body;
+    char why[192];
+    if (!vault_rpc_read("validateaddress", params, &body, why, sizeof(why)))
+        return false;
+    const char *actual = json_get_str(json_get(&body, "type"));
+    bool valid = json_get_bool(json_get(&body, "isvalid"));
+    bool type_ok = strcmp(type, "zaddr") == 0
+        ? actual && strcmp(actual, "sapling") == 0
+        : !actual || strcmp(actual, "sapling") != 0;
+    json_free(&body);
+    return valid && type_ok;
+}
+
+static bool vault_name_error(struct zcl_command_reply *reply,
+                             const struct json_value *body, const char *handle)
+{
+    const char *code = json_get_str(json_get(body, "error_code"));
+    const char *message = json_get_str(json_get(body, "error"));
+    vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+               code ? code : "ZNAM_RESOLUTION_FAILED", "resolve", false,
+               message ? message : "the node refused the name resolution", handle);
+    return false;
+}
+
+static bool vault_resolve_name(const char *handle, const char *type,
+                               struct vault_name_target *out,
+                               struct zcl_command_reply *reply)
+{
+    char params[ZNAM_NAME_MAX + 64];
+    if (!vault_strings_params(handle, type, params, sizeof(params))) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                   "ZNAM_PARAMS_FAILED", "resolve", false,
+                   "could not encode the name resolution request", handle);
+        return false;
+    }
+    struct json_value body;
+    char why[192];
+    if (!vault_rpc_read("name_resolve", params, &body, why, sizeof(why))) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_TRANSIENT,
+                   "ZNAM_RESOLUTION_UNAVAILABLE", "resolve", true,
+                   "the name resolver could not be reached", why);
+        return false;
+    }
+    if (!json_get_bool(json_get(&body, "resolved"))) {
+        bool refused = vault_name_error(reply, &body, handle);
+        json_free(&body);
+        return refused;
+    }
+    const char *expected = strcmp(type, "zaddr") == 0 ? "z-address" : "t-address";
+    if (!vault_name_proof(&body, expected, out)) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+                   "ZNAM_PROOF_INVALID", "resolve", false,
+                   "the resolver returned incomplete or inconsistent proof metadata",
+                   handle);
+        json_free(&body);
+        return false;
+    }
+    if (!vault_name_target_valid(type, out->value)) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+                   "ZNAM_TARGET_INVALID", "resolve", false,
+                   "the resolved target is not a valid address for this network and type",
+                   handle);
+        json_free(&body);
+        return false;
+    }
+    json_free(&body);
+    return true;
+}
+
+static bool vault_forward_recipient(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply,
+    const char *const *keys, size_t nkeys, const char *recipient_key,
+    const char *type, struct json_value *forwarded,
+    struct vault_name_target *resolved)
+{
+    memset(resolved, 0, sizeof(*resolved));
+    vault_forward_keys(request->input, forwarded, keys, nkeys);
+    const char *recipient = vault_str(request, recipient_key);
+    if (!vault_name_handle(recipient)) return true;
+    if (!vault_resolve_name(recipient, type, resolved, reply)) return false;
+
+    struct json_value *field = json_get_mut(forwarded, recipient_key);
+    if (!field) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                   "ZNAM_RECIPIENT_MISSING", "resolve", false,
+                   "the resolved recipient field is missing", recipient);
+        return false;
+    }
+    json_set_str(field, resolved->value);
+    if (field->type != JSON_STR || !json_get_str(field)) {
+        vault_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                   "ZNAM_RECIPIENT_COPY_FAILED", "resolve", false,
+                   "could not copy the resolved recipient", recipient);
+        return false;
+    }
+    return true;
+}
+
+static void vault_attach_name_resolution(struct zcl_command_reply *reply,
+                                         const struct vault_name_target *target)
+{
+    struct json_value proof;
+    json_init(&proof);
+    json_set_object(&proof);
+    (void)json_push_kv_str(&proof, "name", target->name);
+    (void)json_push_kv_str(&proof, "resolved_to", target->value);
+    (void)json_push_kv_str(&proof, "registration_txid", target->reg_txid);
+    (void)json_push_kv_str(&proof, "last_update_txid", target->update_txid);
+    (void)json_push_kv_int(&proof, "registration_height", target->reg_height);
+    (void)json_push_kv_int(&proof, "expiry_height", target->expiry_height);
+    (void)json_push_kv_int(&proof, "resolution_height", target->resolved_height);
+    (void)json_push_kv_int(&proof, "confirmations", target->confirmations);
+    (void)json_push_kv(&reply->data, "znam_resolution", &proof);
+    json_free(&proof);
 }
 
 /* Refuse a route that is missing, not executable, escalating or not granted. */
@@ -1154,14 +1387,21 @@ void zcl_native_handle_vault_send(const struct zcl_command_request *request,
     static const char *const keys[] = { "address", "amount", "wallet_scope",
                                         "idempotency_key", "confirm" };
     struct json_value forwarded;
+    struct vault_name_target resolved;
     json_init(&forwarded);
-    vault_forward_keys(request->input, &forwarded,
-                       keys, sizeof(keys) / sizeof(keys[0]));
+    if (!vault_forward_recipient(request, reply, keys,
+                                 sizeof(keys) / sizeof(keys[0]),
+                                 "address", "taddr", &forwarded, &resolved)) {
+        json_free(&forwarded);
+        return;
+    }
     bool ran = vault_dispatch(request, "core.wallet.transaction.send",
                               &forwarded, reply);
     json_free(&forwarded);
-    if (ran && !json_get_bool_or(request->input, "confirm", false))
+    if (ran && !json_get_bool_or(request->input, "confirm", false)) {
+        if (resolved.used) vault_attach_name_resolution(reply, &resolved);
         vault_attach_preflight(reply, "transparent");
+    }
 }
 
 void zcl_native_handle_vault_send_shielded(
@@ -1173,14 +1413,21 @@ void zcl_native_handle_vault_send_shielded(
                                         "memo", "memo_hex", "wallet_scope",
                                         "idempotency_key", "fee_zat", "plan_token", "confirm" };
     struct json_value forwarded;
+    struct vault_name_target resolved;
     json_init(&forwarded);
-    vault_forward_keys(request->input, &forwarded,
-                       keys, sizeof(keys) / sizeof(keys[0]));
+    if (!vault_forward_recipient(request, reply, keys,
+                                 sizeof(keys) / sizeof(keys[0]),
+                                 "to", "zaddr", &forwarded, &resolved)) {
+        json_free(&forwarded);
+        return;
+    }
     bool ran = vault_dispatch(request, "core.wallet.shielded.send", &forwarded,
                               reply);
     json_free(&forwarded);
-    if (ran && !json_get_bool_or(request->input, "confirm", false))
+    if (ran && !json_get_bool_or(request->input, "confirm", false)) {
+        if (resolved.used) vault_attach_name_resolution(reply, &resolved);
         vault_attach_preflight(reply, "shielded");
+    }
 }
 
 void zcl_native_handle_vault_send_token(

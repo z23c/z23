@@ -85,34 +85,93 @@ static bool vd_legacy_balance_rpc(const char *body_json,
     return *out_resp != NULL;
 }
 
-static char *vd_rpc_hook(const char *method, const char *params_json)
+#define VD_ZADDR \
+    "zs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpq6d8g"
+
+static const char *g_vd_name_case;
+static int g_vd_name_calls;
+
+static char *vd_name_error(const char *code)
 {
-    if (strcmp(method, "dumpstate") == 0 && params_json &&
-        strstr(params_json, "\"vault\"") != NULL) {
-        struct json_value envelope, state;
-        json_init(&envelope);
-        json_set_object(&envelope);
-        json_init(&state);
-        if (!vault_read_dump_state_json(&state, NULL)) {
-            json_free(&state);
-            json_free(&envelope);
-            return strdup("{\"code\":-32603,\"message\":\"vault\"}");
-        }
-        (void)json_push_kv_str(&envelope, "subsystem", "vault");
-        (void)json_push_kv(&envelope, "state", &state);
-        json_free(&state);
-        char *out = malloc(16384);
-        if (!out || json_write(&envelope, out, 16384) == 0) {
-            free(out);
-            out = NULL;
-        }
-        json_free(&envelope);
-        return out;
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"resolved\":false,\"error_code\":\"%s\",\"error\":\"refused\"}",
+             code);
+    return strdup(body);
+}
+
+static char *vd_name_rpc(const char *params_json)
+{
+    g_vd_name_calls++;
+    if (!params_json || !strstr(params_json, "@alice.zcl") ||
+        !strstr(params_json, "zaddr"))
+        return vd_name_error("NAME_MALFORMED");
+    if (g_vd_name_case && strcmp(g_vd_name_case, "EXPIRED") == 0)
+        return vd_name_error("NAME_EXPIRED");
+    if (g_vd_name_case && strcmp(g_vd_name_case, "UNKNOWN") == 0)
+        return vd_name_error("NAME_ABSENT");
+
+    bool tampered = g_vd_name_case && strcmp(g_vd_name_case, "TAMPER") == 0;
+    struct json_value body;
+    json_init(&body);
+    json_set_object(&body);
+    (void)json_push_kv_str(&body, "name", "alice");
+    (void)json_push_kv_bool(&body, "resolved", true);
+    (void)json_push_kv_str(&body, "resolved_type", "z-address");
+    (void)json_push_kv_str(&body, "resolved_value", tampered ? "zs1tampered" : VD_ZADDR);
+    (void)json_push_kv_str(&body, "reg_txid",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    (void)json_push_kv_str(&body, "last_update_txid",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    (void)json_push_kv_int(&body, "resolution_height", 100);
+    (void)json_push_kv_int(&body, "confirmations", 1);
+    (void)json_push_kv_int(&body, "reg_height", 100);
+    (void)json_push_kv_int(&body, "expiry_height", 200);
+    char *out = malloc(4096);
+    if (!out || json_write(&body, out, 4096) == 0) {
+        free(out);
+        out = NULL;
     }
-    if (strcmp(method, "getwalletinfo") == 0)
-        return strdup("{\"paytxfee\":\"0.00000100\"}");
-    if (strcmp(method, "agentsession") != 0 || !g_vd_rpc_ready)
+    json_free(&body);
+    return out;
+}
+
+static char *vd_validate_address_rpc(void)
+{
+    bool valid = !g_vd_name_case || strcmp(g_vd_name_case, "TAMPER") != 0;
+    return strdup(valid
+        ? "{\"isvalid\":true,\"type\":\"sapling\"}"
+        : "{\"isvalid\":false}");
+}
+
+static char *vd_dumpstate_rpc(const char *params_json)
+{
+    if (!params_json || !strstr(params_json, "\"vault\""))
         return strdup("null");
+    struct json_value envelope, state;
+    json_init(&envelope);
+    json_set_object(&envelope);
+    json_init(&state);
+    if (!vault_read_dump_state_json(&state, NULL)) {
+        json_free(&state);
+        json_free(&envelope);
+        return strdup("{\"code\":-32603,\"message\":\"vault\"}");
+    }
+    (void)json_push_kv_str(&envelope, "subsystem", "vault");
+    (void)json_push_kv(&envelope, "state", &state);
+    json_free(&state);
+    char *out = malloc(16384);
+    if (!out || json_write(&envelope, out, 16384) == 0) {
+        free(out);
+        out = NULL;
+    }
+    json_free(&envelope);
+    return out;
+}
+
+static char *vd_agent_rpc(const char *params_json)
+{
+    if (!g_vd_rpc_ready) return strdup("null");
     struct json_value params;
     if (!json_read(&params, params_json, strlen(params_json))) {
         json_free(&params);
@@ -132,6 +191,21 @@ static char *vd_rpc_hook(const char *method, const char *params_json)
         (void)snprintf(out, 8192, "{\"code\":-32603,\"message\":\"rpc\"}");
     json_free(&result);
     return out;
+}
+
+static char *vd_rpc_hook(const char *method, const char *params_json)
+{
+    if (strcmp(method, "name_resolve") == 0)
+        return vd_name_rpc(params_json);
+    if (strcmp(method, "validateaddress") == 0)
+        return vd_validate_address_rpc();
+    if (strcmp(method, "dumpstate") == 0)
+        return vd_dumpstate_rpc(params_json);
+    if (strcmp(method, "getwalletinfo") == 0)
+        return strdup("{\"paytxfee\":\"0.00000100\"}");
+    if (strcmp(method, "agentsession") == 0)
+        return vd_agent_rpc(params_json);
+    return strdup("null");
 }
 
 static struct zcl_command_context vd_ctx(
@@ -235,8 +309,9 @@ static struct json_value vd_shielded_input(void)
     json_init(&from);
     json_init(&to);
     json_init(&amt);
-    json_set_str(&from, "zs1vdtestfrom000000000000000000000000000000000");
-    json_set_str(&to, "zs1vdtestto00000000000000000000000000000000000");
+    json_set_str(&from,
+        "zs1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zx3shhc");
+    json_set_str(&to, VD_ZADDR);
     json_set_real(&amt, 1.0);
     json_push_kv(&input, "from", &from);
     json_push_kv(&input, "to", &to);
@@ -566,6 +641,80 @@ static int vd_case_shielded_plan_route(
     return failures;
 }
 
+static struct json_value vd_named_shielded_input(void)
+{
+    struct json_value input = vd_shielded_input();
+    json_set_str(json_get_mut(&input, "to"), "@alice.zcl");
+    return input;
+}
+
+static int vd_case_named_shielded_preview(
+    const struct zcl_command_spec *send_shielded,
+    const struct zcl_command_context *owner)
+{
+    int failures = 0;
+    g_vd_name_case = NULL;
+    g_vd_name_calls = 0;
+    node_rpc_client_set_test_hook(vd_rpc_hook);
+    struct json_value input = vd_named_shielded_input();
+    struct zcl_command_reply reply;
+    vd_run_send_shielded(send_shielded, owner, &input, &reply);
+    const struct json_value *proof = json_get(&reply.data, "znam_resolution");
+    VD_CHECK("named shielded preview includes proof", proof != NULL);
+    const char *resolved_to = proof
+        ? json_get_str(json_get(proof, "resolved_to")) : NULL;
+    VD_CHECK("named shielded preview target is exact",
+             resolved_to && strcmp(resolved_to, VD_ZADDR) == 0);
+    VD_CHECK("named shielded preview height is exact",
+             proof && json_get_int(json_get(proof, "resolution_height")) == 100 &&
+             json_get_int(json_get(proof, "confirmations")) == 1);
+    const char *commit_input = json_get_str(json_get(&reply.data, "commit_input"));
+    struct json_value commit;
+    json_init(&commit);
+    bool parsed = commit_input &&
+        json_read(&commit, commit_input, strlen(commit_input));
+    const char *to = parsed ? json_get_str(json_get(&commit, "to")) : NULL;
+    VD_CHECK("named shielded commit binds exact address",
+             to && strcmp(to, VD_ZADDR) == 0);
+    VD_CHECK("named shielded resolution called once", g_vd_name_calls == 1);
+    json_free(&commit);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
+static int vd_case_named_shielded_refusals(
+    const struct zcl_command_spec *send_shielded,
+    const struct zcl_command_context *owner)
+{
+    int failures = 0;
+    static const struct { const char *fixture; const char *code; } cases[] = {
+        { "EXPIRED", "NAME_EXPIRED" },
+        { "UNKNOWN", "NAME_ABSENT" },
+        { "TAMPER", "ZNAM_TARGET_INVALID" },
+    };
+    node_rpc_client_set_test_hook(vd_rpc_hook);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        g_vd_name_case = cases[i].fixture;
+        struct json_value input = vd_named_shielded_input();
+        struct zcl_command_reply reply;
+        vd_run_send_shielded(send_shielded, owner, &input, &reply);
+        VD_CHECK("named shielded refusal has typed code",
+                 strcmp(reply.error.code, cases[i].code) == 0);
+        VD_CHECK("named shielded refusal stops before wallet dispatch",
+                 json_get(&reply.data, "preflight") == NULL &&
+                 json_get(&reply.data, "commit_input") == NULL);
+        VD_CHECK("named shielded refusal returns no proof",
+                 json_get(&reply.data, "znam_resolution") == NULL);
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+    }
+    g_vd_name_case = NULL;
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
 int test_vault_dispatch(void);
 int test_vault_dispatch(void)
 {
@@ -662,6 +811,8 @@ int test_vault_dispatch(void)
     failures += vd_case_agent_spend_policy(send, list, reg, &owner);
 
     failures += vd_case_shielded_plan_route(send_shielded, &owner);
+    failures += vd_case_named_shielded_preview(send_shielded, &owner);
+    failures += vd_case_named_shielded_refusals(send_shielded, &owner);
 
     /* 6b. shielded route is session-gated identically. */
     {

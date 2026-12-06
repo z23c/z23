@@ -375,6 +375,24 @@ int test_shared_validators_zcl_address(void)
         PASS();
     }
 
+    TEST("Sapling-only validation follows the active network HRP") {
+        ASSERT(zcl_validate_sapling_address(zs1_addr));
+        ASSERT(!zcl_validate_sapling_address(t1_addr));
+        chain_params_select(CHAIN_TESTNET);
+        const struct chain_params *test = chain_params_get();
+        const char *hrp = test->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS];
+        uint8_t diversifier[ZC_DIVERSIFIER_SIZE] = {0x44};
+        uint8_t pk_d[32] = {0x55};
+        char test_addr[160];
+        bool encoded = sapling_encode_payment_address(
+            diversifier, pk_d, hrp, test_addr, sizeof(test_addr));
+        bool test_valid = encoded && zcl_validate_sapling_address(test_addr);
+        chain_params_select(CHAIN_MAIN);
+        ASSERT(encoded && test_valid);
+        ASSERT(!zcl_validate_sapling_address(test_addr));
+        PASS();
+    }
+
 _test_next:;
     if (failures == 0)
         printf("test_shared_validators_zcl_address: all passed\n");

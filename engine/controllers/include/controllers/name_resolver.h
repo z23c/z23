@@ -34,40 +34,41 @@
 
 struct json_value;
 
-/* The four ways a resolution can end other than success. Ordered so a new
- * case can be appended without renumbering; the wire identity is the code
- * STRING from name_resolve_status_code(), never this integer. */
+/* Resolution verdicts are stable wire codes, not integer contracts. */
 enum name_resolve_status {
     NAME_RESOLVE_OK = 0,
-    /* The label itself violates the ZNAM syntax contract (1-63 chars,
-     * lowercase alphanumeric + hyphens). Nothing was looked up. */
     NAME_RESOLVE_MALFORMED = 1,
-    /* Well-formed, but no registration for it exists on chain. */
     NAME_RESOLVE_ABSENT = 2,
-    /* Registered — but it carries no record of the target type asked for
-     * (e.g. asking a payment-only name for an .onion). Distinct from
-     * ABSENT: the name has an owner, so there is somebody to ask. */
     NAME_RESOLVE_NO_SUCH_TARGET = 3,
-    /* The caller named a target type this protocol has no code for. */
     NAME_RESOLVE_TYPE_UNKNOWN = 4,
-    /* The projection is not wired/open. Not the name's fault — this node
-     * cannot answer right now, which is a 503, not a 404. */
     NAME_RESOLVE_REGISTRY_UNAVAILABLE = 5,
 };
 
-/* One resolution's answer. `entry` is filled whenever the name resolved to
- * a registration at all — that includes NAME_RESOLVE_NO_SUCH_TARGET, so a
- * caller can still show the owner and point at the records that DO exist. */
+#define NAME_RESOLVE_UNCONFIRMED ((enum name_resolve_status)6)
+#define NAME_RESOLVE_EXPIRED ((enum name_resolve_status)7)
+#define NAME_RESOLVE_REVOKED ((enum name_resolve_status)8)
+#define NAME_RESOLVE_AMBIGUOUS ((enum name_resolve_status)9)
+#define NAME_RESOLVE_REGISTRY_CORRUPT ((enum name_resolve_status)10)
+
+/* One resolution's answer, including its chain-proof height metadata. */
 struct name_resolution {
     struct znam_entry entry;
     bool     have_entry;
-    uint8_t  requested_type;                 /* 0 = "any target"            */
-    uint8_t  matched_type;                   /* type actually resolved (OK) */
-    char     value[ZNAM_VALUE_MAX + 1];      /* resolved target value  (OK) */
+    uint8_t  requested_type;
+    uint8_t  matched_type;
+    char     value[ZNAM_VALUE_MAX + 1];
+    int64_t  resolved_height;
+    int64_t  confirmations;
 };
 
-/* Resolve `name`, optionally constrained to `want_type` (0 = any target).
- * `out` may be NULL when only the verdict is wanted. Never allocates. */
+/* Resolve at an explicit connected-tip height. A negative height, missing
+ * lease metadata, or a registration above the tip is not confirmed. */
+enum name_resolve_status name_resolve_at(struct node_db *ndb, const char *name,
+                                         uint8_t want_type, int64_t tip_height,
+                                         struct name_resolution *out);
+
+/* Resolve at the active tip, falling back to the connected blocks projection.
+ * Accepts canonical names, @name, name.zcl, and @name.zcl. */
 enum name_resolve_status name_resolve(struct node_db *ndb, const char *name,
                                       uint8_t want_type,
                                       struct name_resolution *out);
@@ -153,14 +154,14 @@ bool name_resolve_error_json(struct node_db *ndb, const char *name,
 
 #define NAME_RESOLVE_RPC_HELP \
     "name_resolve \"name\" ( \"type\" )\n" \
-    "\nResolve a ZCL Name to its target and resolver records.\n" \
+    "\nResolve name, @name, name.zcl, or @name.zcl at the active tip.\n" \
     "\nArguments:\n" \
-    "1. name (string, required) The name to resolve\n" \
+    "1. name (string, required) The handle to resolve\n" \
     "2. type (string, optional) Constrain to one target type: onion,\n" \
     "   zaddr, taddr, btc, ltc, doge, content\n" \
-    "\nResult: the name entry, or a zcl.names.resolve_error.v1 body whose\n" \
-    "error_code distinguishes NAME_MALFORMED (bad syntax), NAME_ABSENT\n" \
-    "(not registered), NAME_NO_SUCH_TARGET (registered, no record of that\n" \
-    "type), NAME_TYPE_UNKNOWN, and NAME_REGISTRY_UNAVAILABLE.\n"
+    "\nResult: the target plus registration and resolution height metadata,\n" \
+    "or a typed error. Codes include NAME_MALFORMED, NAME_ABSENT,\n" \
+    "NAME_NO_SUCH_TARGET, NAME_UNCONFIRMED, NAME_EXPIRED, NAME_REVOKED,\n" \
+    "NAME_AMBIGUOUS, NAME_REGISTRY_CORRUPT, and NAME_REGISTRY_UNAVAILABLE.\n"
 
 #endif /* ZCL_CONTROLLERS_NAME_RESOLVER_H */

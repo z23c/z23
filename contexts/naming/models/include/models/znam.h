@@ -32,9 +32,8 @@ struct znam_entry {
     int32_t reg_height;
     uint8_t last_update_txid[32];
     /* Overlay bookkeeping (path A / node.db only): registration term
-     * granted at REGISTER (reg_height + ZNAM_REGISTRATION_TERM_BLOCKS) and
-     * extended by each RENEW. 0 for rows created before the expiry column
-     * existed. Not enforced by resolution today — see znam.h. */
+     * granted at REGISTER and extended by each RENEW. Zero is legacy
+     * metadata and is not accepted as an active resolution lease. */
     int32_t expiry_height;
 };
 
@@ -52,6 +51,14 @@ struct znam_addr_record {
     char address[ZNAM_VALUE_MAX + 1];
 };
 
+enum db_znam_read_result {
+    DB_ZNAM_READ_ERROR = -1,
+    DB_ZNAM_READ_MISSING = 0,
+    DB_ZNAM_READ_OK = 1,
+    DB_ZNAM_READ_REVOKED = 2,
+    DB_ZNAM_READ_CORRUPT = 3,
+};
+
 struct ar_callbacks *db_znam_entry_callbacks(void);
 struct ar_callbacks *db_znam_text_callbacks(void);
 struct ar_callbacks *db_znam_addr_callbacks(void);
@@ -64,6 +71,9 @@ bool db_znam_addr_validate(const struct znam_addr_record *rec,
                            struct ar_errors *errors);
 
 bool db_znam_save(struct node_db *ndb, const struct znam_entry *entry);
+enum db_znam_read_result db_znam_find_read(struct node_db *ndb,
+                                           const char *name,
+                                           struct znam_entry *out);
 bool db_znam_find(struct node_db *ndb, const char *name,
                   struct znam_entry *out);
 /* Property-catalog reads keyed by the registration transaction, which is
@@ -98,6 +108,9 @@ int db_znam_wallet_address_count(struct node_db *ndb);
 /* Text records */
 bool db_znam_text_save(struct node_db *ndb, const char *name,
                        const char *key, const char *value);
+enum db_znam_read_result db_znam_text_read(struct node_db *ndb,
+                                           const char *name, const char *key,
+                                           char *value_out, size_t max);
 bool db_znam_text_get(struct node_db *ndb, const char *name,
                       const char *key, char *value_out, size_t max);
 int db_znam_text_list(struct node_db *ndb, const char *name,
@@ -109,6 +122,9 @@ int db_znam_text_count(struct node_db *ndb, const char *name);
 /* Multi-coin address records */
 bool db_znam_addr_save(struct node_db *ndb, const char *name,
                        uint8_t coin_type, const char *address);
+enum db_znam_read_result db_znam_addr_read(struct node_db *ndb,
+                                           const char *name, uint8_t coin_type,
+                                           char *addr_out, size_t max);
 bool db_znam_addr_get(struct node_db *ndb, const char *name,
                       uint8_t coin_type, char *addr_out, size_t max);
 int db_znam_addr_list(struct node_db *ndb, const char *name,

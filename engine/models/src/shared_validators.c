@@ -50,6 +50,15 @@ static bool zcl_sapling_address_decodes(const char *addr, size_t len)
     return false;
 }
 
+bool zcl_validate_sapling_address(const char *addr)
+{
+    if (!addr || !addr[0])
+        return false;
+    size_t len = strlen(addr);
+    return zcl_address_charset_ok(addr, len) &&
+           zcl_sapling_address_decodes(addr, len);
+}
+
 bool zcl_validate_zcl_address(const char *addr)
 {
     if (!addr || !addr[0])
