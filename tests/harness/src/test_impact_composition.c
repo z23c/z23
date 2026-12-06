@@ -9002,6 +9002,250 @@ static int test_ic_changed_set_fresh_source_closure(void)
 }
 
 
+enum { IC_ADDED_FIXTURE_BATCH = 20, IC_ADDED_FIXTURE_OVERFLOW = 65 };
+
+static bool ic_added_fixture_sha(const char *rel, char out[65])
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s", IC_FIX_SPLIT, rel) >=
+        (int)sizeof(path))
+        return false;
+    FILE *f = fopen(path, "r");
+    if (!f || !fgets(out, 65, f)) {
+        if (f) fclose(f);
+        return false;
+    }
+    fclose(f);
+    out[strcspn(out, "\n")] = '\0';
+    size_t len = strlen(out);
+    return len == 40 || len == 64;
+}
+
+static bool ic_added_fixture_write_batch(size_t count)
+{
+    static const char *const extensions[] = {
+        ".json", ".txt", ".err", ".hex", ".bin", ".dat", ".raw",
+        ".pem", ".csv", ".md", ".yaml", ".yml", ".jsonl"
+    };
+    for (size_t i = 0; i < count; i++) {
+        if (i == 0) {
+            if (!ic_split_w("tests/fixtures/z23wallet/rpc/node_blocks/_script.tsv",
+                            "fixture\n"))
+                return false;
+            continue;
+        }
+        char path[160];
+        size_t ext = (i - 1) % (sizeof(extensions) / sizeof(extensions[0]));
+        int n = snprintf(path, sizeof(path),
+                         "tests/fixtures/z23wallet/rpc/node_blocks/case_%02zu%s",
+                         i, extensions[ext]);
+        if (n < 0 || (size_t)n >= sizeof(path) ||
+            !ic_split_w(path, "fixture\n"))
+            return false;
+    }
+    return true;
+}
+
+static bool ic_added_fixture_batch(void)
+{
+    return ic_added_fixture_write_batch(IC_ADDED_FIXTURE_BATCH);
+}
+
+static bool ic_added_fixture_overflow(void)
+{
+    return ic_added_fixture_write_batch(IC_ADDED_FIXTURE_OVERFLOW);
+}
+
+static bool ic_added_fixture_c(void)
+{
+    return ic_fresh_add("tests/fixtures/z23wallet/rpc/fixture_code.c",
+                        IC_FRESH_BODY("fixture_code"));
+}
+
+static bool ic_added_fixture_h(void)
+{
+    return ic_split_w("tests/fixtures/z23wallet/rpc/fixture_header.h", "fixture\n");
+}
+
+static bool ic_added_fixture_def(void)
+{
+    return ic_split_w("tests/fixtures/z23wallet/rpc/fixture_rules.def", "fixture\n");
+}
+
+static bool ic_added_fixture_sh(void)
+{
+    return ic_split_w("tests/fixtures/z23wallet/rpc/fixture_script.sh", "fixture\n");
+}
+
+static bool ic_added_fixture_mk(void)
+{
+    return ic_split_w("tests/fixtures/z23wallet/rpc/fixture_build.mk", "fixture\n");
+}
+
+static bool ic_added_fixture_gen(void)
+{
+    return ic_split_w("tests/fixtures/z23wallet/rpc/fixture_unknown.gen", "fixture\n");
+}
+
+static bool ic_added_fixture_unrouted(void)
+{
+    return ic_split_w("tests/fixtures/unrouted/fixture.json", "fixture\n");
+}
+
+struct ic_added_fixture_case {
+    const char *name;
+    bool (*edit)(void);
+    size_t rows;
+    size_t fresh;
+    bool universal;
+};
+
+static const struct ic_added_fixture_case ic_added_fixture_cases[] = {
+    {"fixturebatch", ic_added_fixture_batch, 20, 20, false},
+    {"fixtureoverflow", ic_added_fixture_overflow, 65, 64, true},
+    {"fixturec", ic_added_fixture_c, 3, 0, true},
+    {"fixtureh", ic_added_fixture_h, 1, 0, true},
+    {"fixturedef", ic_added_fixture_def, 1, 0, true},
+    {"fixturesh", ic_added_fixture_sh, 1, 0, true},
+    {"fixturemk", ic_added_fixture_mk, 1, 0, true},
+    {"fixturegen", ic_added_fixture_gen, 1, 0, true},
+    {"fixtureunrouted", ic_added_fixture_unrouted, 1, 0, true},
+};
+
+static bool ic_added_fixture_build(void)
+{
+    if (!ic_split_base_build()) return false;
+    size_t count = sizeof(ic_added_fixture_cases) /
+                   sizeof(ic_added_fixture_cases[0]);
+    for (size_t i = 0; i < count; i++)
+        if (!ic_split_branch(ic_added_fixture_cases[i].name,
+                             ic_added_fixture_cases[i].edit))
+            return false;
+    return ic_split_git("git rev-parse base > ../base.sha");
+}
+
+static bool ic_added_fixture_capture(const char *name,
+                                     struct zcl_dev_proof_changed_set *set,
+                                     char *why, size_t why_len)
+{
+    char base[65], head[65], rel[64], cwd[512], scratch[640];
+    if (!ic_added_fixture_sha("base.sha", base) ||
+        snprintf(rel, sizeof(rel), "%s.sha", name) >= (int)sizeof(rel) ||
+        !ic_added_fixture_sha(rel, head) ||
+        snprintf(rel, sizeof(rel), "%s.cap", name) >= (int)sizeof(rel) ||
+        !getcwd(cwd, sizeof(cwd)) ||
+        snprintf(scratch, sizeof(scratch), "%s/" IC_FIX_SPLIT "/%s", cwd, rel) >=
+            (int)sizeof(scratch))
+        return false;
+    return zcl_dev_proof_changed_set_capture(
+        IC_SPLIT_REPO, base, head, scratch, NULL, set, why, why_len);
+}
+
+static bool ic_added_fixture_select(
+    const char *name, struct zcl_dev_proof_changed_set *set, char *selector,
+    size_t selector_size, uint32_t *selected, bool *universal, char *gated,
+    size_t gated_size, char *why, size_t why_len)
+{
+    if (!ic_added_fixture_capture(name, set, why, why_len)) return false;
+    return zcl_dev_proof_test_changed_set_selector(
+        set, IC_FIX_HOST_FULL, selector, selector_size, selected, universal,
+        gated, gated_size);
+}
+
+static bool ic_added_fixture_set_ok(
+    const struct ic_added_fixture_case *c,
+    const struct zcl_dev_proof_changed_set *set)
+{
+    size_t structural = c->universal ? 1u : 0u;
+    return set->count == c->rows && set->fresh_count == c->fresh &&
+           set->fresh_fixture_count == c->fresh &&
+           set->structural_count == structural &&
+           (set->structural_path != NULL) == c->universal &&
+           set->current_count == set->count &&
+           (!set->fresh_count || set->fresh_path != NULL) &&
+           (!c->universal || set->structural_status == 'A');
+}
+
+static bool ic_added_fixture_groups_ok(const char *selector, uint32_t selected)
+{
+    static const char *const routes[] = {
+        "z23wallet", "z23wallet_send", "z23wallet_activity", "make_lint_gates"};
+    size_t expected = 0;
+    for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
+        const char *full = zcl_test_group_catalog_at(i);
+        bool allowed = false;
+        for (size_t r = 0; r < sizeof(routes) / sizeof(routes[0]); r++)
+            allowed = allowed || zcl_test_group_plan_selects(routes[r], full);
+        if (allowed) expected++;
+        if (ic_selector_has(selector, full) != allowed) return false;
+    }
+    return expected == (size_t)selected && expected >= 3;
+}
+
+static bool ic_added_fixture_selection_ok(
+    const struct ic_added_fixture_case *c, const char *reason,
+    const char *selector, uint32_t selected, bool universal, const char *gated)
+{
+    if (universal != c->universal || !reason) return false;
+    if (c->universal)
+        return strcmp(reason, "changed-input-structure") == 0 &&
+               ic_selector_is_universal(
+                   selector, selected,
+                   !ic_fuzz_host_ready() +
+                       (ic_guest_host_missing() + ic_display_apps_missing()));
+    return strcmp(reason, "fresh-source-closure") == 0 &&
+           (size_t)selected < zcl_test_group_catalog_count() &&
+           ic_added_fixture_groups_ok(selector, selected) && gated[0] == '\0';
+}
+
+static int test_ic_changed_set_added_data_fixtures(void)
+{
+    int failures = 0;
+    static char saved[4096];
+    bool was_set = ic_host_fixture_save(saved, sizeof(saved));
+    TEST("proof changed set: added data fixtures stay routed and fail closed") {
+        ASSERT(ic_added_fixture_build());
+        ASSERT(ic_host_need_full_root(IC_FIX_HOST_FULL));
+        ic_host_fixture_env(true);
+        ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
+        static char selector[ZCL_DEVLOOP_MAX_PLAN_SELECTIONS *
+                             (ZCL_TEST_GROUP_FULL_MAX + 1)];
+        size_t count = sizeof(ic_added_fixture_cases) /
+                       sizeof(ic_added_fixture_cases[0]);
+        for (size_t i = 0; i < count; i++) {
+            const struct ic_added_fixture_case *c = &ic_added_fixture_cases[i];
+            struct zcl_dev_proof_changed_set set = {0};
+            char why[256] = {0};
+            char gated[PROOF_HOST_GATED_MAX];
+            uint32_t selected = 0;
+            bool universal = false;
+            memset(selector, 0, sizeof(selector));
+            bool chose = ic_added_fixture_select(
+                c->name, &set, selector, sizeof(selector), &selected, &universal,
+                gated, sizeof(gated), why, sizeof(why));
+            const char *reason = zcl_dev_proof_test_changed_set_reason(&set);
+            printf("invariant=added_fixture case=%s chose=%d rows=%zu fresh=%zu "
+                   "fixtures=%zu structural=%zu universal=%d selected=%u "
+                   "reason=%s why=%s\n",
+                   c->name, chose ? 1 : 0, set.count, set.fresh_count,
+                   set.fresh_fixture_count, set.structural_count,
+                   universal ? 1 : 0, (unsigned)selected,
+                   reason ? reason : "-", why[0] ? why : "-");
+            ASSERT(chose);
+            ASSERT(ic_added_fixture_set_ok(c, &set));
+            ASSERT(ic_added_fixture_selection_ok(c, reason, selector, selected,
+                                                 universal, gated));
+            zcl_dev_proof_changed_set_release(&set);
+            ASSERT(set.fresh_fixture_count == 0);
+        }
+        PASS();
+    } _test_next:;
+    (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
+    ic_host_fixture_restore(saved, was_set);
+    return failures;
+}
+
+
 /* ── a deleted shell script that nothing live names stays exact ────────────
  *
  * The shell-to-C program deletes a script in almost every lane. When no
@@ -19343,6 +19587,7 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_changed_set_widens_structural_changes();
     failures += test_ic_changed_set_split_sibling_closure();
     failures += test_ic_changed_set_fresh_source_closure();
+    failures += test_ic_changed_set_added_data_fixtures();
     failures += test_ic_changed_set_deleted_script_closure();
     failures += test_ic_proof_select_timing_wire();
     failures += test_ic_proof_select_timing_budget();

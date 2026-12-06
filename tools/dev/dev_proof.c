@@ -35,6 +35,7 @@
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "codeindex/codeindex.h"
+#include "controllers/agent_impact_rules.h"
 #include "crypto/random_secret.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
@@ -1990,6 +1991,7 @@ void zcl_dev_proof_changed_set_release(struct zcl_dev_proof_changed_set *set)
     set->structural_status = 0;
     set->fresh_path = NULL;
     set->fresh_count = 0;
+    set->fresh_fixture_count = 0;
     set->fresh_sidecars = 0;
     set->deleted_path = NULL;
     set->deleted_count = 0;
@@ -3376,7 +3378,7 @@ static bool dp_fresh_sidecar_admit(const struct dp_split_ctx *c,
     return ok;
 }
 
-/* ---- Added header or document ----
+/* ---- Added header, document, or routed data fixture ----
  *
  * `#include`, `__has_include`, `#embed` and every build list spell the name of
  * what they read, so an added `.h` or `.md` whose stem only changed rows spell
@@ -3388,11 +3390,54 @@ static bool dp_fresh_sidecar_admit(const struct dp_split_ctx *c,
  * Any other file type in a sealed tree comes through here too: under the
  * sealed rule, or, when the sealed rule refuses a mixed change, under the
  * same named-only rule (dp_fresh_named_only_by_changed). Anything else stays
- * structural. */
+ * structural. A fixture is different: only a safe path, a strict data suffix
+ * and a concrete rule whose groups all expand admit it. Every fixture path
+ * takes this fixture branch, never the looser header or document branch. */
+#define DP_FRESH_FIXTURE_ROOT "tests/fixtures/"
+
+static bool dp_fresh_fixture_path(const char *path)
+{
+    return strncmp(path, DP_FRESH_FIXTURE_ROOT,
+                   strlen(DP_FRESH_FIXTURE_ROOT)) == 0;
+}
+
+static bool dp_fresh_fixture_data(const char *path)
+{
+    static const char *const extensions[] = {
+        ".tsv", ".json", ".txt", ".err", ".hex", ".bin", ".dat",
+        ".raw", ".pem", ".csv", ".md", ".yaml", ".yml", ".jsonl"};
+    const char *leaf = dp_split_leaf(path);
+    const char *dot = strrchr(leaf, '.');
+    if (!dp_fresh_fixture_path(path) || !dot || dot == leaf) return false;
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++)
+        if (strcmp(dot, extensions[i]) == 0) return true;
+    return false;
+}
+
+static bool dp_fresh_fixture_route(const char *path)
+{
+    struct agent_impact_acc acc = {0};
+    if (!agent_impact_apply_shared_rules(path, &acc) ||
+        acc.shared_rule_hits == 0 || acc.groups_len == 0 || acc.groups_lost)
+        return false;
+    for (size_t i = 0; i < acc.groups_len; i++)
+        if (!zcl_test_group_family_expand(acc.groups[i], NULL, NULL))
+            return false;
+    return true;
+}
+
+static bool dp_fresh_fixture_admit(const char *path)
+{
+    return dp_split_name_safe(path) &&
+           strlen(dp_split_leaf(path)) <= DP_SPLIT_LEAF_MAX &&
+           dp_fresh_fixture_data(path) && dp_fresh_fixture_route(path);
+}
+
 static bool dp_fresh_is_leaf(const char *path)
 {
     size_t n = strlen(path);
-    return (n > 2 && strcmp(path + n - 2, ".h") == 0) ||
+    return dp_fresh_fixture_data(path) ||
+           (n > 2 && strcmp(path + n - 2, ".h") == 0) ||
            (n > 3 && strcmp(path + n - 3, ".md") == 0) ||
            (dp_fresh_sealed(path) && !dp_split_is_c(path) &&
             !dp_fresh_is_sidecar(path));
@@ -3403,6 +3448,7 @@ static bool dp_fresh_leaf_admit(const struct dp_split_ctx *c, const char **refs,
 {
     const char *added = refs[i];
     char stem[DP_SPLIT_LEAF_MAX + 1];
+    if (dp_fresh_fixture_path(added)) return dp_fresh_fixture_admit(added);
     if (dp_fresh_sealed(added) &&
         dp_fresh_sealed_admit(c, refs, count, added))
         return true;
@@ -3452,8 +3498,8 @@ static void dp_changed_set_sidecar_classify(
     }
 }
 
-/* Settle every added header and document: an admitted one counts as fresh and
- * stays in the closure input; the rest become structural. */
+/* Settle every added leaf: an admitted one counts as fresh and stays in the
+ * closure input; the rest become structural. */
 static void dp_changed_set_leaf_classify(
     const struct dp_split_ctx *c, const char **refs, const char *status,
     struct zcl_dev_proof_changed_set *set)
@@ -3465,6 +3511,7 @@ static void dp_changed_set_leaf_classify(
             dp_fresh_leaf_admit(c, refs, set->count, i)) {
             if (!set->fresh_path) set->fresh_path = refs[i];
             set->fresh_count++;
+            if (dp_fresh_fixture_path(refs[i])) set->fresh_fixture_count++;
         } else dp_set_add_structural(set, refs[i]);
     }
 }
@@ -3472,7 +3519,7 @@ static void dp_changed_set_leaf_classify(
 /* Settle every deferred added `.c` row: admitted ones are counted as splits
  * and leave the closure input (the sibling carries their impact); a fresh one
  * is counted and stays in it; the rest become structural exactly as an added
- * path always was. Then settle the capability sidecars, headers and documents. */
+ * path always was. Then settle the capability sidecars and other leaves. */
 static void dp_changed_set_split_classify(
     const struct dp_split_ctx *c, const char **refs, char *status,
     struct zcl_dev_proof_changed_set *set)
@@ -3480,6 +3527,10 @@ static void dp_changed_set_split_classify(
     size_t candidates = 0, count = set->count;
     for (size_t i = 0; i < count; i++) {
         if (status[i] != 'A' || !dp_split_is_c(refs[i])) continue;
+        if (dp_fresh_fixture_path(refs[i])) {
+            dp_set_add_structural(set, refs[i]);
+            continue;
+        }
         const char *detail = "candidate_limit";
         if (candidates++ < DP_SPLIT_CANDIDATES_MAX &&
             dp_split_admit(c, refs, status, count, i)) {
@@ -9694,24 +9745,25 @@ static bool dp_changed_set_widen(const struct zcl_dev_proof_changed_set *set,
                                  struct zcl_devloop_plan *plan)
 {
     if (set && set->fresh_count > 0 && !set->structural_path) {
-        /* A fresh source file enters the source universe the inventory,
-         * ontology, catalog and platform enumerators walk, and the test
-         * registry's own checks see its group: route both subjects, which
-         * are not changed rows, through the shared rules. The walkers read a
-         * fresh document too, so an added file is never docs-only. */
         plan->docs_only = false;
-        zcl_devloop_plan_take_rule_path(plan, DP_FRESH_UNIVERSE_PATH);
-        zcl_devloop_plan_take_rule_path(plan, DP_FRESH_REGISTRY_PATH);
-        zcl_devloop_plan_take_rule_path(plan, DP_FRESH_RANK_PATH);
-        if (set->fresh_sidecars > 0)
-            zcl_devloop_plan_take_rule_path(plan, DP_FRESH_CAPS_PATH);
-        /* A new lint file is reached through the gate wiring's own rule. */
-        for (size_t i = 0; i < set->count; i++)
-            if (strncmp(set->files[i], DP_FRESH_LINT_ROOT,
-                        strlen(DP_FRESH_LINT_ROOT)) == 0) {
-                zcl_devloop_plan_take_rule_path(plan, DP_FRESH_LINT_PATH);
-                break;
-            }
+        if (set->fresh_count > set->fresh_fixture_count) {
+            /* A fresh non-fixture source enters the source universe the
+             * inventory, ontology, catalog and platform enumerators walk,
+             * and the test registry's own checks see its group. A fresh data
+             * fixture instead takes only its concrete path-rule groups. */
+            zcl_devloop_plan_take_rule_path(plan, DP_FRESH_UNIVERSE_PATH);
+            zcl_devloop_plan_take_rule_path(plan, DP_FRESH_REGISTRY_PATH);
+            zcl_devloop_plan_take_rule_path(plan, DP_FRESH_RANK_PATH);
+            if (set->fresh_sidecars > 0)
+                zcl_devloop_plan_take_rule_path(plan, DP_FRESH_CAPS_PATH);
+            /* A new lint file is reached through the gate wiring's own rule. */
+            for (size_t i = 0; i < set->count; i++)
+                if (strncmp(set->files[i], DP_FRESH_LINT_ROOT,
+                            strlen(DP_FRESH_LINT_ROOT)) == 0) {
+                    zcl_devloop_plan_take_rule_path(plan, DP_FRESH_LINT_PATH);
+                    break;
+                }
+        }
     }
     /* An unreferenced deleted script keeps its path in the plan so its rule
      * groups run; a deletion is never a docs-only change. */

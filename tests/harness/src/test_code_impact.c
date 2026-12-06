@@ -1784,6 +1784,8 @@ static int test_code_impact_rule_predicate(void)
              {"lab", "lab_case_members", "lab_diff_context", "lab_promote", "lab_live",
               "plugin_journey", "command_registry_catalog", "native_api_contract",
               "lab_check"}},
+            {"tests/fixtures/z23wallet/rpc/node_blocks/_script.tsv", 1, 4,
+             {"z23wallet", "z23wallet_send", "z23wallet_activity", "make_lint_gates"}},
             {"platform/adapters/outbound/persistence/src/hodl_history_sqlite.c", 1, 2,
              {"hodl_history_port", "make_lint_gates"}},
             {"tests/harness/src/test_zcode_policy.c", 1, 1,

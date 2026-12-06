@@ -436,9 +436,13 @@ struct zcl_dev_proof_changed_set {
      * selection is exact, under the reason fresh-source-closure. An added
      * `.h` or `.md` only changed files name counts the same way, and so does
      * an added file of any type in a sealed tree (see dp_fresh_sealed).
-     * `fresh_path` is the first such row, `fresh_count` how many. */
+     * An added data fixture counts only after its strict extension and
+     * concrete rule route are proven. `fresh_path` is the first such row,
+     * `fresh_count` how many, and `fresh_fixture_count` how many are data
+     * fixtures. Fixture-only fresh sets add no source-universe walkers. */
     const char *fresh_path;
     size_t fresh_count;
+    size_t fresh_fixture_count;
     /* Added capability sidecars of fresh rows (see dp_fresh_sidecar_admit). */
     size_t fresh_sidecars;
     /* A deleted `.sh` that no tracked file at the verified revision names by
