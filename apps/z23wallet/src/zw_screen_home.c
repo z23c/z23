@@ -197,6 +197,7 @@ static void balances(struct gui_tree *t)
 void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m)
 {
     sync_row(t, m);
+    if (zw_backup_reminder(m)) zw_backup_reminder_build(t, m);
     gui_box(t, "h_groups", m->narrow ? GUI_COL : GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_GAP, 7);

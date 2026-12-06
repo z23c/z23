@@ -227,12 +227,7 @@ enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_
 enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE };
 #define ZW_PHRASE_CAP 513
 #define ZW_PHRASE_INPUT "phrase_input"
-struct zw_phrase_job {
-    enum zw_phrase_op op;
-    enum zw_profile profile;
-    uint16_t port;
-    char datadir[ZW_PATH], params[ZW_PHRASE_CAP * 2 + 4];
-};
+enum { ZW_BACKUP_WORDS = 24, ZW_BACKUP_CHECKS = 3, ZW_BACKUP_FUNDED = 32 };
 
 struct zw_node_scan {
     struct zw_node_history draft;
@@ -278,6 +273,20 @@ enum zw_addr_kind zw_addr_kind_of(const char *addr);
 
 enum { ZW_RECEIVE_NETWORKS = 3, ZW_RECEIVE_PAGE = 5 };
 typedef char zw_receive_addr[100];
+
+struct zw_phrase_job {
+    enum zw_phrase_op op;
+    enum zw_profile profile;
+    uint16_t port;
+    char datadir[ZW_PATH], params[ZW_PHRASE_CAP + 4];
+    struct zw_balances balances; /* immutable funded roster at probe time */
+};
+
+struct zw_backup_coverage {
+    size_t n;
+    bool more;
+    zw_receive_addr addresses[ZW_BACKUP_FUNDED];
+};
 struct zw_receive_request {
     char datadir[ZW_PATH], chain[16];
     char previous_private[100]; /* selected address when requesting another one */
@@ -310,7 +319,9 @@ struct zw_result {
     enum zw_phrase_op phrase_op;
     bool phrase_available;
     size_t phrase_count;
-    char phrase_text[ZW_PHRASE_CAP]; /* revealed words or the info fingerprint */
+    char phrase_text[ZW_PHRASE_CAP];
+    char phrase_fingerprint[65];
+    struct zw_backup_coverage phrase_coverage;
     zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
@@ -326,6 +337,7 @@ struct zw_result {
 };
 
 int64_t zw_geti(const struct json_value *obj, const char *key, int64_t dflt);
+bool zw_rpc_int_in_range(const struct json_value *v, int64_t min, int64_t max);
 void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out);
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out);
 void zw_result_release(struct zw_result *r);
@@ -354,7 +366,7 @@ void zw_worker_reset_auth(struct zw_worker *w);
 void zw_worker_restart(struct zw_worker *w); /* watchdog: abort the request in flight, locate afresh */
 bool zw_worker_reset_pending(struct zw_worker *w);
 void zw_worker_stop(struct zw_worker *w);
-void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op);
+void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op, const char *params);
 void zw_worker_phrase_close(struct zw_worker *w);
 /* "worker: no reply after 6 s (phase=recv, 127.0.0.1:8023)" */
 void zw_watchdog_line(int phase, uint16_t port, char *buf, size_t cap);
@@ -364,15 +376,30 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW,
-               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE };
+               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE, ZW_MENU_RESTORE };
 
 struct zw_phrase_view {
     enum zw_phrase_op pending;
-    bool supported, available;
-    size_t uncovered;
-    char fingerprint[65], message[160];
-    char phrase[ZW_PHRASE_CAP], restore[ZW_PHRASE_CAP * 2 + 4];
+    bool probed, available, verified, info_due, wait_balances, checking, success;
+    unsigned restore_words;
+    uint8_t asked[ZW_BACKUP_CHECKS];
+    char fingerprint[65], words[ZW_BACKUP_WORDS][16];
+    const char *check_error;
+    char message[128];
+    struct zw_backup_coverage coverage;
 };
+
+extern const char zw_backup_unsupported[];
+extern const char *const zw_backup_quiz_ids[ZW_BACKUP_CHECKS];
+bool zw_backup_fingerprint(const char *text);
+bool zw_backup_read_written(const char *dir, const char *fingerprint);
+bool zw_backup_save_written(const char *dir, const char *fingerprint);
+const struct zw_bal_row *zw_backup_balance(const struct zw_balances *b, const char *addr);
+const char *zw_backup_next_word(const char *s, size_t *n);
+bool zw_backup_reminder(const struct zw_model *m);
+void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m);
+void zw_backup_dialog(struct gui_tree *t, const struct zw_model *m);
+void zw_screen_backup_build(struct gui_tree *t, const struct zw_model *m);
 
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
@@ -450,6 +477,7 @@ struct zw_model {
     /* view state the screens depend on */
     bool narrow, about_open;
     enum zw_menu menu;
+    bool phrase_supported;
     const struct zw_phrase_view *phrase;
     int64_t menu_row;
     char msg[120];            /* transient status-bar message */

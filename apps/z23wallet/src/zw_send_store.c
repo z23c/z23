@@ -515,10 +515,9 @@ static bool read_custom_fees(const struct zw_send *s)
     return fclose(f) == 0 && enabled;
 }
 
-bool zw_send_set_custom_fees(struct zw_send *s, bool enabled)
+static bool zw_backup_write_state(const char *path, const char *text)
 {
-    char path[ZW_PATH], tmp[ZW_PATH + 32];
-    if (!fee_preference_path(s, path)) return false;
+    char tmp[ZW_PATH + 32];
 #if defined(_WIN32)
     unsigned long pid = GetCurrentProcessId();
 #else
@@ -528,11 +527,42 @@ bool zw_send_set_custom_fees(struct zw_send *s, bool enabled)
     make_parents(path);
     FILE *f = open_private_new(tmp);
     if (!f) return false;
-    bool ok = fputc(enabled ? '1' : '0', f) != EOF && fflush(f) == 0 && sync_file(f);
+    bool ok = fputs(text, f) != EOF && fflush(f) == 0 && sync_file(f);
     ok = fclose(f) == 0 && ok;
     if (!ok || !replace_file(tmp, path)) { remove_file(tmp); return false; }
+    return true;
+}
+
+bool zw_send_set_custom_fees(struct zw_send *s, bool enabled)
+{
+    char path[ZW_PATH];
+    if (!fee_preference_path(s, path) || !zw_backup_write_state(path, enabled ? "1" : "0")) return false;
     s->form.explicit_fee = enabled;
     return true;
+}
+
+static bool zw_backup_state_path(const char *dir, char path[ZW_PATH])
+{
+    int n = snprintf(path, ZW_PATH, "%s/written-phrase.txt", dir);
+    return *dir && n > 0 && n < ZW_PATH;
+}
+
+bool zw_backup_read_written(const char *dir, const char *fingerprint)
+{
+    if (!zw_backup_fingerprint(fingerprint)) return false;
+    char path[ZW_PATH], text[65];
+    FILE *f = zw_backup_state_path(dir, path) ? zw_fopen_read(path) : NULL;
+    if (!f) return false;
+    size_t n = fread(text, 1, sizeof(text), f);
+    bool match = !ferror(f) && n == strlen(fingerprint) && !memcmp(text, fingerprint, n);
+    return fclose(f) == 0 && match;
+}
+
+bool zw_backup_save_written(const char *dir, const char *fingerprint)
+{
+    char path[ZW_PATH];
+    return zw_backup_fingerprint(fingerprint) && zw_backup_state_path(dir, path) &&
+           zw_backup_write_state(path, fingerprint);
 }
 
 void zw_send_open_store(struct zw_send *s, const char *dir)

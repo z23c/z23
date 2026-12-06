@@ -164,45 +164,6 @@ static void shortcuts_dialog(struct gui_tree *t)
     gui_end(t);
 }
 
-static void zw_phrase_dialog(struct gui_tree *t, const struct zw_phrase_view *p)
-{
-    gui_dialog(t, "phrase_dialog", "Recovery phrase", "menu.close");
-    gui_attr(t, GUI_A_W, 520);
-    if (p->supported) {
-        char summary[96];
-        snprintf(summary, sizeof(summary), "Seed fingerprint: %s", p->fingerprint[0] ? p->fingerprint : "Unavailable");
-        gui_text(t, "phrase_fingerprint", GS_BODY, summary);
-        if (p->uncovered)
-            snprintf(summary, sizeof(summary), "%zu older/imported address(es) are not covered by this recovery phrase.",
-                     p->uncovered);
-        gui_text(t, "phrase_coverage", GS_MUTED, p->uncovered ? summary :
-                 "All addresses are covered by this recovery phrase.");
-        gui_flag(t, GUI_F_WRAP);
-        if (p->phrase[0]) {
-            gui_text(t, "phrase_words", GS_BODY, p->phrase);
-            gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-            gui_button(t, "phrase_hide", GS_BUTTON, "Hide words", "phrase.hide");
-        } else {
-            gui_button(t, "phrase_show", GS_BUTTON, p->available ? "Show 24-word phrase" : "Recovery phrase unavailable",
-                       "phrase.show");
-            if (!p->available || p->pending) gui_flag(t, GUI_F_DISABLED);
-        }
-        gui_text(t, NULL, GS_BODY, "Restore from 24-word phrase");
-        gui_input(t, ZW_PHRASE_INPUT, GUI_IN_MEMO, NULL, "Enter 24 space-separated words", ZW_PHRASE_CAP - 1);
-        gui_attr(t, GUI_A_H, 62);
-        if (p->pending) gui_flag(t, GUI_F_DISABLED);
-        gui_button(t, "phrase_restore", GS_BUTTON_PRIMARY, "Restore phrase", "phrase.restore");
-        if (p->pending) gui_flag(t, GUI_F_DISABLED);
-    }
-    const char *message = p->message;
-    if (p->pending == ZW_PHRASE_RESTORE) message = "Restoring and rescanning...";
-    else if (p->pending && !p->supported) message = "Checking recovery phrase support...";
-    gui_text(t, "phrase_status", GS_MUTED, message);
-    gui_flag(t, GUI_F_WRAP);
-    gui_button(t, "phrase_close", GS_BUTTON, "Close", "menu.close");
-    gui_end(t);
-}
-
 static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     char label[96];
@@ -294,6 +255,7 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
     for (size_t i = 0; i < ZW_SCREEN_ADVANCED; i++) rail_item(t, screen, i);
     if (zw_names_available(m)) rail_item(t, screen, ZW_SCREEN_NAMES);
     if (zw_tokens_available(m)) rail_item(t, screen, ZW_SCREEN_TOKENS);
+    if (m->phrase_supported) rail_item(t, screen, ZW_SCREEN_BACKUP);
     rail_item(t, screen, ZW_SCREEN_ADVANCED);
     gui_spacer(t, 0);
     gui_attr(t, GUI_A_H, 2);
@@ -349,6 +311,7 @@ bool zw_optional_screen_available(const struct zw_model *m, size_t screen)
 {
     if (screen == ZW_SCREEN_NAMES) return zw_names_available(m);
     if (screen == ZW_SCREEN_TOKENS) return zw_tokens_available(m);
+    if (screen == ZW_SCREEN_BACKUP) return m->phrase_supported;
     return true;
 }
 
@@ -371,7 +334,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_end(t);
     statusbar(t, m);
     menu_popup(t, m, screen);
-    if (m->phrase) zw_phrase_dialog(t, m->phrase);
+    if (m->menu == ZW_MENU_PHRASE || m->menu == ZW_MENU_RESTORE) zw_backup_dialog(t, m);
     if (m->about_open) about_dialog(t);
     if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);

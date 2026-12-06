@@ -66,38 +66,80 @@ static void open_uri(struct app *a);
 static void finish_export(struct app *a);
 static void cancel_export(struct app *a);
 static void set_menu(struct app *a, enum zw_menu m);
+static void show_msg(struct app *a, const char *msg);
+static void zw_backup_poll(struct app *a);
 
-static void zw_phrase_erase_tree(struct app *a)
+static void zw_backup_redraw(struct app *a)
 {
-    int at = gui_tree_find(a->tree, "phrase_words");
-    if (at < 0) return;
-    struct gui_node *n = &a->tree->nodes[at];
-    memory_cleanse(a->tree->text + n->text_off, n->text_len);
-    n->text_len = 0;
+    a->have_key = false;
+    a->model_dirty = true;
 }
 
-static void zw_phrase_erase_words(struct app *a)
+static void zw_backup_erase_tree(struct gui_tree *t)
 {
-    memory_cleanse(a->phrase.phrase, sizeof(a->phrase.phrase));
-    zw_phrase_erase_tree(a);
+    for (size_t i = 0; i < t->count; i++) {
+        struct gui_node *n = &t->nodes[i];
+        if (n->kind != GUI_TEXT || !(n->flags & GUI_F_SECRET)) continue;
+        memory_cleanse(t->text + n->text_off, n->text_len);
+        n->text_len = 0;
+    }
 }
 
-static void zw_phrase_erase_input(struct app *a)
+static void zw_backup_erase_words(struct app *a)
 {
-    memory_cleanse(a->phrase.restore, sizeof(a->phrase.restore));
+    if (a->phrase.words[0][0]) zw_backup_erase_tree(a->tree);
+    memory_cleanse(a->phrase.words, sizeof(a->phrase.words));
+    for (size_t i = 0; i < ZW_BACKUP_CHECKS; i++) gui_ui_input_clear(a->ui, zw_backup_quiz_ids[i]);
+    a->phrase.checking = false;
+    a->phrase.check_error = NULL;
+}
+
+static void zw_backup_erase_input(struct app *a)
+{
     gui_ui_input_clear(a->ui, ZW_PHRASE_INPUT);
+    a->phrase.restore_words = 0;
 }
 
-static void zw_phrase_close(struct app *a)
+static void zw_backup_leave(struct app *a)
+{
+    if (a->phrase.pending == ZW_PHRASE_SHOW) {
+        zw_worker_phrase_close(a->worker);
+        a->phrase.pending = ZW_PHRASE_IDLE;
+    }
+    zw_backup_erase_words(a);
+    if (a->phrase.pending != ZW_PHRASE_RESTORE) zw_backup_erase_input(a);
+    zw_backup_redraw(a);
+}
+
+static void zw_backup_reset(struct app *a)
 {
     if (!a->model.phrase) return;
     zw_worker_phrase_close(a->worker);
-    zw_phrase_erase_words(a);
-    zw_phrase_erase_input(a);
-    a->phrase = (struct zw_phrase_view){0};
-    a->model.phrase = NULL;
-    a->model.menu = ZW_MENU_NONE;
-    a->model_dirty = true;
+    zw_backup_erase_words(a);
+    zw_backup_erase_input(a);
+    bool visible = a->screen == ZW_SCREEN_BACKUP || a->model.phrase_supported;
+    a->phrase = (struct zw_phrase_view){.info_due = true};
+    a->model.phrase_supported = false;
+    if (a->model.menu == ZW_MENU_PHRASE || a->model.menu == ZW_MENU_RESTORE) a->model.menu = ZW_MENU_NONE;
+    if (visible) zw_backup_redraw(a);
+}
+
+static const char *zw_backup_input(struct app *a, const char *id)
+{
+    const struct gui_input_state *in = gui_ui_input_find(a->ui, id, false, 0);
+    return in ? in->buf : "";
+}
+
+static void zw_backup_sync_count(struct app *a)
+{
+    if (a->screen != ZW_SCREEN_BACKUP) return;
+    const char *s = zw_backup_input(a, ZW_PHRASE_INPUT);
+    unsigned count = 0;
+    size_t n;
+    for (s = zw_backup_next_word(s, &n); n; s = zw_backup_next_word(s + n, &n)) count++;
+    if (count == a->phrase.restore_words) return;
+    a->phrase.restore_words = count;
+    zw_backup_redraw(a);
 }
 
 static const char *zw_window_title(const struct zw_model *m)
@@ -140,7 +182,7 @@ static bool rebuild(struct app *a)
     if (!strncmp(a->ui->pressed, "block.copy", 10) && !zw_node_block_copy(&a->model, a->ui, a->ui->pressed))
         a->ui->pressed[0] = 0;
     char err[96];
-    if (a->model.phrase) zw_phrase_erase_tree(a);
+    if (a->phrase.words[0][0]) zw_backup_erase_tree(a->tree);
     zw_shell_build(a->tree, &a->model, a->screen);
     if (!gui_tree_end(a->tree, err, sizeof(err))) {
         zw_log("screen build failed: %s", err);
@@ -231,9 +273,10 @@ static void render(struct app *a)
     }
     sync_send_before_render(a);
     sync_receive_request(a);
+    zw_backup_sync_count(a);
     if (a->model_dirty) {
         if (!zw_optional_screen_available(&a->model, a->screen)) {
-            zw_phrase_close(a);
+            if (a->screen == ZW_SCREEN_BACKUP) zw_backup_leave(a);
             a->screen = ZW_SCREEN_HOME;
         }
         update_window_title(a);
@@ -348,7 +391,7 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
-    zw_phrase_close(a);
+    zw_backup_reset(a);
     zw_tokens_clear(&a->model);
     if (a->uri_bound) {
         a->uri_requested = false;
@@ -411,12 +454,12 @@ static void resume_payment_uri(struct app *a)
     if (zw_send_uri_ready(&a->model)) open_uri(a);
 }
 
-static void zw_phrase_apply(struct app *a, const struct zw_result *r);
+static void zw_backup_apply(struct app *a, const struct zw_result *r);
 
 static bool drain_page_result(struct app *a, struct zw_result *r)
 {
     if (r->kind == ZW_Q_PHRASE) {
-        zw_phrase_apply(a, r);
+        zw_backup_apply(a, r);
         memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
         return true;
     }
@@ -441,45 +484,126 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
     return false;
 }
 
-static void zw_phrase_queue(struct app *a, enum zw_phrase_op op)
+static void zw_backup_queue(struct app *a, enum zw_phrase_op op, const char *params)
 {
     a->phrase.pending = op;
-    zw_worker_phrase(a->worker, &a->model, op);
+    zw_worker_phrase(a->worker, &a->model, op, params);
     arm_watchdog(a);
-    a->have_key = false;
-    a->model_dirty = true;
+    if (a->screen == ZW_SCREEN_BACKUP) zw_backup_redraw(a);
 }
 
-static void zw_phrase_apply(struct app *a, const struct zw_result *r)
+static void zw_backup_poll(struct app *a)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (!p->info_due || p->wait_balances || p->pending || !a->worker ||
+        a->model.conn != ZW_CONN_ONLINE || a->model.requested == ZW_PROFILE_RELEASE2) return;
+    p->info_due = false;
+    p->probed = true;
+    zw_backup_queue(a, ZW_PHRASE_INFO, NULL);
+}
+
+static const char *zw_backup_store_dir(const struct app *a)
+{
+    return a->model.send ? a->model.send->store_dir : "";
+}
+
+static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (r->err != ZW_OK) {
+        if (r->rpc.code == -32601) {
+            if (a->model.phrase_supported) zw_backup_reset(a);
+            p->info_due = false;
+            p->probed = true;
+        } else p->probed = false;
+        return;
+    }
+    if (!r->phrase_available || strcmp(p->fingerprint, r->phrase_fingerprint)) {
+        zw_backup_erase_words(a);
+        p->success = false;
+    }
+    if (!strncmp(a->ui->pressed, "phrase.move.", 12)) a->ui->pressed[0] = 0;
+    strcpy(p->fingerprint, r->phrase_fingerprint);
+    p->verified = zw_backup_read_written(zw_backup_store_dir(a), p->fingerprint);
+    p->available = r->phrase_available;
+    p->coverage = r->phrase_coverage;
+    a->model.phrase_supported = true;
+    if (a->model.menu == ZW_MENU_PHRASE) set_screen(a, ZW_SCREEN_BACKUP);
+    zw_backup_redraw(a);
+}
+
+static bool zw_backup_letters(const char *word, size_t n)
+{
+    return strspn(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == n;
+}
+
+static bool zw_backup_read_words(struct zw_phrase_view *p, const char *s)
+{
+    size_t n;
+    for (size_t i = 0; i < ZW_BACKUP_WORDS; i++, s += n) {
+        s = zw_backup_next_word(s, &n);
+        if (!n || n >= sizeof(p->words[i]) || !zw_backup_letters(s, n)) return false;
+        memcpy(p->words[i], s, n);
+    }
+    (void)zw_backup_next_word(s, &n);
+    return n == 0;
+}
+
+static void zw_backup_apply_show(struct app *a, const struct zw_result *r)
+{
+    if (a->screen != ZW_SCREEN_BACKUP) return;
+    struct zw_phrase_view *p = &a->phrase;
+    if (r->err == ZW_OK && !strcmp(p->fingerprint, r->phrase_fingerprint) &&
+        zw_backup_read_words(p, r->phrase_text)) return;
+    zw_backup_erase_words(a);
+    strcpy(p->message, "The recovery phrase could not be shown.");
+    p->info_due = true;
+}
+
+static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    zw_backup_erase_input(a);
+    if (r->err == ZW_OK)
+        snprintf(p->message, sizeof(p->message), "Restore finished: %zu address(es) with history found.", r->phrase_count);
+    else strcpy(p->message, r->rpc.code == -8 ? "Invalid recovery phrase or checksum." :
+                r->rpc.code == -13 ? "Unlock the node's wallet before restoring." : "The node did not confirm the restore.");
+    if (a->screen != ZW_SCREEN_BACKUP) show_msg(a, p->message);
+    enqueue(a, ZW_Q_WALLET);
+    enqueue(a, ZW_Q_BALANCES);
+    p->wait_balances = p->info_due = true;
+}
+
+static void zw_backup_apply(struct app *a, const struct zw_result *r)
 {
     struct zw_phrase_view *p = &a->phrase;
     if (!a->model.phrase || r->generation != a->model.generation || r->phrase_op != p->pending) return;
     p->pending = ZW_PHRASE_IDLE;
-    if (r->phrase_op == ZW_PHRASE_INFO) p->supported = r->err == ZW_OK;
-    if (r->phrase_op == ZW_PHRASE_RESTORE) zw_phrase_erase_input(a);
-    if (r->err != ZW_OK) {
-        if (r->err != ZW_ERR_RPC) {
-            zw_phrase_erase_words(a);
-            zw_phrase_erase_input(a);
-            p->supported = false;
-        }
-        const char *message = r->rpc.message[0] ? r->rpc.message : "Recovery phrase request failed.";
-        if (r->rpc.code == -32601) message = "This node does not support 24-word recovery phrases.";
-        snprintf(p->message, sizeof(p->message), "%s", message);
-    } else if (r->phrase_op == ZW_PHRASE_INFO) {
-        memcpy(p->fingerprint, r->phrase_text, sizeof(p->fingerprint));
-        p->available = r->phrase_available;
-        p->uncovered = r->phrase_count;
-    } else if (r->phrase_op == ZW_PHRASE_SHOW) {
-        strcpy(p->phrase, r->phrase_text);
-    } else {
-        snprintf(p->message, sizeof(p->message), "Restore finished: %zu address(es) with history found.", r->phrase_count);
-        enqueue(a, ZW_Q_WALLET);
-        enqueue(a, ZW_Q_BALANCES);
-        zw_phrase_queue(a, ZW_PHRASE_INFO);
-    }
-    a->have_key = false;
-    a->model_dirty = true;
+    if (r->phrase_op == ZW_PHRASE_INFO) zw_backup_apply_info(a, r);
+    else if (r->phrase_op == ZW_PHRASE_SHOW) zw_backup_apply_show(a, r);
+    else zw_backup_apply_restore(a, r);
+    if (a->screen == ZW_SCREEN_BACKUP || a->model.menu == ZW_MENU_PHRASE) zw_backup_redraw(a);
+}
+
+static bool zw_backup_roster_changed(const struct zw_model *m, const struct zw_balances *next)
+{
+    if (!m->rcv.fresh || !m->bal || m->bal->n != next->n) return true;
+    for (size_t i = 0; i < next->n; i++)
+        if (strcmp(m->bal->rows[i].addr, next->rows[i].addr)) return true;
+    return false;
+}
+
+static void zw_backup_watch_result(struct app *a, const struct zw_result *r)
+{
+    if (!a->model.phrase || r->generation != a->model.generation) return;
+    struct zw_phrase_view *p = &a->phrase;
+    if (r->kind == ZW_Q_CHAIN && r->err == ZW_OK && !p->probed) p->info_due = true;
+    if (r->kind != ZW_Q_BALANCES) return;
+    p->wait_balances = false;
+    if (!r->bal) return;
+    if ((a->model.phrase_supported || p->pending == ZW_PHRASE_INFO) && zw_backup_roster_changed(&a->model, r->bal))
+        p->info_due = true;
+    if (a->screen == ZW_SCREEN_BACKUP) zw_backup_redraw(a);
 }
 
 static void drain_result(struct app *a, struct zw_result *r)
@@ -495,6 +619,7 @@ static void drain_result(struct app *a, struct zw_result *r)
     char datadir[ZW_PATH];
     snprintf(datadir, sizeof(datadir), "%s", a->model.datadir);
     if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
+    zw_backup_watch_result(a, r);
     publish_result_change(a, r);
     if (generation != a->model.generation || port != a->model.port || profile != a->model.profile ||
         strcmp(datadir, a->model.datadir)) {
@@ -533,6 +658,7 @@ static void drain(struct app *a)
         page_poll(a);
     }
     a->was_online = online;
+    zw_backup_poll(a);
     gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
 }
 
@@ -686,8 +812,12 @@ static void set_screen(struct app *a, size_t s)
     if (a->screen == ZW_SCREEN_ADVANCED) close_node_views(a);
     if (a->screen == ZW_SCREEN_SEND) zw_send_cancel_review(a->model.send, a->ui);
     if (a->screen == ZW_SCREEN_ACTIVITY) zw_activity_search_close(&a->model, a->ui);
-    zw_phrase_close(a);
+    if (a->screen == ZW_SCREEN_BACKUP) zw_backup_leave(a);
     a->screen = s;
+    if (s == ZW_SCREEN_BACKUP) {
+        a->phrase.info_due = true;
+        zw_backup_poll(a);
+    }
     a->model.menu = ZW_MENU_NONE;
     a->model_dirty = true;
     page_poll(a);
@@ -706,7 +836,12 @@ static bool close_guarded(struct app *a)
 
 static void refresh_now(struct app *a)
 {
-    zw_phrase_close(a);
+    if (a->phrase.pending == ZW_PHRASE_RESTORE) return;
+    zw_backup_leave(a);
+    zw_worker_phrase_close(a->worker);
+    a->phrase.pending = ZW_PHRASE_IDLE;
+    a->phrase.info_due = true;
+    a->phrase.wait_balances = true;
     cancel_export(a);
     a->model.generation++;
     a->model.av.search_grow_at = 0;
@@ -733,9 +868,7 @@ static void refresh_now(struct app *a)
 
 static void set_menu(struct app *a, enum zw_menu m)
 {
-    bool same = a->model.menu == m;
-    zw_phrase_close(a);
-    a->model.menu = same ? ZW_MENU_NONE : m;
+    a->model.menu = a->model.menu == m ? ZW_MENU_NONE : m;
     a->model_dirty = true;
 }
 
@@ -988,54 +1121,126 @@ static void open_address_book(struct app *a, const char *name)
     else send_apply(a, &out);
 }
 
-/* Serialize a single RPC argument while joining whitespace-delimited words. */
-static bool zw_phrase_params(struct app *a)
+/* The input is bounded by ZW_PHRASE_CAP. Accept ASCII words and normalize
+ * spacing and case before sending one JSON string to the node. */
+static bool zw_backup_params(const char *s, char *out)
 {
-    const struct gui_input_state *in = gui_ui_input_find(a->ui, ZW_PHRASE_INPUT, false, 0);
-    const char *s = in ? in->buf : "";
-    const char *space = " \t\r\n\v\f";
-    char *out = a->phrase.restore;
     *out++ = '[';
     *out++ = '"';
-    unsigned words = 0;
-    while (*(s += strspn(s, space))) {
-        if (words++) *out++ = ' ';
-        size_t n = strcspn(s, space);
-        while (n--) {
-            unsigned char c = (unsigned char)*s++;
-            if (c < 32) return false;
-            if (c == '\\' || c == '"') *out++ = '\\';
-            *out++ = (char)c;
-        }
+    size_t n;
+    for (unsigned i = 0; i < ZW_BACKUP_WORDS; i++) {
+        s = zw_backup_next_word(s, &n);
+        if (!n || !zw_backup_letters(s, n)) return false;
+        if (i) *out++ = ' ';
+        for (size_t j = 0; j < n; j++) *out++ = (char)(*s++ | 32);
     }
+    (void)zw_backup_next_word(s, &n);
     memcpy(out, "\"]", 3);
-    return words == 24;
+    return n == 0;
 }
 
-static bool zw_phrase_action(struct app *a, const char *name)
+static void zw_backup_start_quiz(struct app *a)
 {
     struct zw_phrase_view *p = &a->phrase;
-    if (!strcmp(name, "menu.phrase")) {
-        if (a->model.conn != ZW_CONN_ONLINE || a->model.requested == ZW_PROFILE_RELEASE2) return true;
-        set_menu(a, ZW_MENU_PHRASE);
-        a->model.phrase = p;
-        zw_phrase_queue(a, ZW_PHRASE_INFO);
-    } else if (!a->model.phrase || strncmp(name, "phrase.", 7)) return false;
-    else if (!strcmp(name, "phrase.hide")) zw_phrase_erase_words(a);
-    else if (p->pending || !p->supported) return true;
-    else if (!strcmp(name, "phrase.show") && p->available) {
-        p->message[0] = 0;
-        zw_phrase_queue(a, ZW_PHRASE_SHOW);
-    } else if (!strcmp(name, "phrase.restore")) {
-        if (zw_phrase_params(a)) {
-            zw_phrase_erase_words(a);
-            p->message[0] = 0;
-            zw_phrase_queue(a, ZW_PHRASE_RESTORE);
-        } else strcpy(p->message, "Enter exactly 24 words separated by whitespace.");
-        memory_cleanse(p->restore, sizeof(p->restore));
+    uint32_t rng = (uint32_t)zw_monotonic_ms();
+    for (const char *s = p->fingerprint; *s; s++) rng = (rng ^ (uint8_t)*s) * 16777619u;
+    uint8_t pool[ZW_BACKUP_WORDS];
+    for (uint8_t i = 0; i < ZW_BACKUP_WORDS; i++) pool[i] = i;
+    uint32_t selected = 0;
+    for (unsigned i = 0; i < ZW_BACKUP_CHECKS; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        unsigned j = (rng >> 8) % (ZW_BACKUP_WORDS - i);
+        selected |= 1u << pool[j];
+        pool[j] = pool[ZW_BACKUP_WORDS - 1 - i];
     }
-    a->have_key = false;
-    a->model_dirty = true;
+    for (unsigned i = 0, j = 0; i < ZW_BACKUP_WORDS; i++)
+        if (selected & (1u << i)) p->asked[j++] = (uint8_t)i;
+    p->checking = true;
+}
+
+static bool zw_backup_word_matches(const char *input, const char *word)
+{
+    size_t n, extra;
+    input = zw_backup_next_word(input, &n);
+    (void)zw_backup_next_word(input + n, &extra);
+    if (n != strlen(word) || extra) return false;
+    for (size_t i = 0; i < n; i++)
+        if ((input[i] | 32) != (word[i] | 32)) return false;
+    return true;
+}
+
+static void zw_backup_check_quiz(struct app *a)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    for (size_t i = 0; i < ZW_BACKUP_CHECKS; i++) {
+        if (zw_backup_word_matches(zw_backup_input(a, zw_backup_quiz_ids[i]), p->words[p->asked[i]])) continue;
+        p->check_error = "Those words don't match your phrase \xE2\x80\x94 check your paper and try again.";
+        return;
+    }
+    if (!zw_backup_save_written(zw_backup_store_dir(a), p->fingerprint)) {
+        p->check_error = "The words matched, but the verification could not be saved. Try again.";
+        return;
+    }
+    zw_backup_erase_words(a);
+    p->verified = p->success = true;
+}
+
+static void zw_backup_move(struct app *a, const char *index)
+{
+    unsigned long i = strtoul(index, NULL, 10);
+    const struct zw_backup_coverage *c = &a->phrase.coverage;
+    if (!a->model.send || !a->model.rcv.fresh || i >= c->n) return;
+    const struct zw_bal_row *row = zw_backup_balance(a->model.bal, c->addresses[i]);
+    if (!row) return;
+    zw_send_prefill_from(a->model.send, row->addr);
+    set_screen(a, ZW_SCREEN_SEND);
+}
+
+static void zw_backup_restore(struct app *a)
+{
+    if (a->model.menu != ZW_MENU_RESTORE) return;
+    set_menu(a, ZW_MENU_NONE);
+    char params[ZW_PHRASE_CAP + 4];
+    if (zw_backup_params(zw_backup_input(a, ZW_PHRASE_INPUT), params)) {
+        zw_backup_erase_words(a);
+        zw_backup_erase_input(a);
+        a->phrase.message[0] = 0;
+        a->phrase.success = false;
+        zw_backup_queue(a, ZW_PHRASE_RESTORE, params);
+    } else strcpy(a->phrase.message, "Enter 24 words using letters and spaces.");
+    memory_cleanse(params, sizeof(params));
+}
+
+static void zw_backup_page_action(struct app *a, const char *name)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (!strcmp(name, "hide")) zw_backup_erase_words(a);
+    else if (!strncmp(name, "move.", 5)) zw_backup_move(a, name + 5);
+    else if (p->pending) return;
+    else if (!strcmp(name, "show") && p->available) {
+        p->message[0] = 0;
+        zw_backup_queue(a, ZW_PHRASE_SHOW, NULL);
+    } else if (!strcmp(name, "quiz") && !p->verified && p->words[0][0]) zw_backup_start_quiz(a);
+    else if (!strcmp(name, "check") && p->checking) zw_backup_check_quiz(a);
+    else if (!strcmp(name, "restore") && p->restore_words == ZW_BACKUP_WORDS) set_menu(a, ZW_MENU_RESTORE);
+    else if (!strcmp(name, "confirm")) zw_backup_restore(a);
+    zw_backup_redraw(a);
+}
+
+static bool zw_backup_action(struct app *a, const char *name)
+{
+    if (!strcmp(name, "menu.phrase")) {
+        if (!a->model.phrase_supported) set_menu(a, ZW_MENU_PHRASE);
+        else if (a->screen != ZW_SCREEN_BACKUP) set_screen(a, ZW_SCREEN_BACKUP);
+        else {
+            set_menu(a, ZW_MENU_NONE);
+            a->phrase.info_due = true;
+            zw_backup_poll(a);
+        }
+        return true;
+    }
+    if (strncmp(name, "phrase.", 7)) return false;
+    if (a->screen == ZW_SCREEN_BACKUP && a->model.phrase_supported) zw_backup_page_action(a, name + 7);
     return true;
 }
 
@@ -1049,11 +1254,11 @@ static bool dispatch_menu(struct app *a, const char *name)
     else if (!strncmp(name, "status.", 7)) status_action(a, name);
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
     else if (!strcmp(name, "menu.uri")) open_uri(a);
-    else if (!strcmp(name, "app.exit")) a->running = false;
+    else if (!strcmp(name, "app.exit")) { zw_backup_reset(a); a->running = false; }
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
     else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
     else if (!strcmp(name, "menu.book")) open_address_book(a, name);
-    else return zw_phrase_action(a, name);
+    else return zw_backup_action(a, name);
     return true;
 }
 
@@ -1208,7 +1413,7 @@ static void write_shot(struct app *a, const char *path)
 static bool modal_open(const struct app *a)
 {
     if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION || a->model.menu == ZW_MENU_SHORTCUTS ||
-        a->model.menu == ZW_MENU_PHRASE)
+        a->model.menu == ZW_MENU_PHRASE || a->model.menu == ZW_MENU_RESTORE)
         return true;
     if (a->screen == ZW_SCREEN_ACTIVITY && a->model.av.dialog != ZW_ACT_DLG_NONE) return true;
     return a->screen == ZW_SCREEN_SEND && a->model.send && zw_send_dialog_title(a->model.send)[0] != 0;
@@ -1307,9 +1512,55 @@ static bool lookup_enter(const struct app *a, const struct gui_event *ev)
            !ev->mods && ev->key.key == GUI_KEY_ENTER && !strcmp(a->ui->focus, "node_lookup");
 }
 
+/* Keep clipboard scratch for sensitive fields inside the Backup page and wipe
+ * it after use. Treat pasted line breaks and tabs as word separators. */
+static void zw_backup_paste(struct app *a)
+{
+    const char *id = a->ui->focus;
+    struct gui_input_state *in = gui_ui_input_find(a->ui, id, false, 0);
+    if (!in || in->cap >= ZW_PHRASE_CAP) return;
+    char clip[ZW_PHRASE_CAP + 4], text[ZW_PHRASE_CAP];
+    size_t n = gui_clipboard_get_text(a->win, clip, sizeof(clip));
+    size_t lo = in->caret < in->anchor ? in->caret : in->anchor;
+    size_t hi = in->caret > in->anchor ? in->caret : in->anchor;
+    size_t word_bytes = strspn(clip, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ \t\r\n\v\f");
+    if (n && n == word_bytes && in->len - (hi - lo) + n <= in->cap) {
+        memcpy(text, in->buf, lo);
+        for (size_t i = 0; i < n; i++) text[lo + i] = clip[i] < ' ' ? ' ' : clip[i];
+        memcpy(text + lo + n, in->buf + hi, in->len - hi + 1);
+        gui_ui_input_set(a->ui, id, text);
+    } else if (n) gui_ui_toast(a->ui, "Paste words separated by spaces.", 3000);
+    memory_cleanse(text, sizeof(text));
+    memory_cleanse(clip, sizeof(clip));
+}
+
+static bool zw_backup_key(struct app *a, const struct gui_event *ev)
+{
+    if (a->screen != ZW_SCREEN_BACKUP) return false;
+    if (ev->key.key == GUI_KEY_ESCAPE) {
+        zw_backup_leave(a);
+        set_menu(a, ZW_MENU_NONE);
+        zw_backup_poll(a);
+        return true;
+    }
+    if (a->model.menu != ZW_MENU_NONE || ev->key.key != GUI_KEY_V || !(ev->mods & GUI_MOD_CTRL)) return false;
+    if (!strcmp(a->ui->focus, ZW_PHRASE_INPUT)) {
+        if (a->phrase.pending != ZW_PHRASE_RESTORE) zw_backup_paste(a);
+        return true;
+    }
+    for (size_t i = 0; a->phrase.checking && i < ZW_BACKUP_CHECKS; i++) {
+        if (strcmp(a->ui->focus, zw_backup_quiz_ids[i])) continue;
+        zw_backup_paste(a);
+        return true;
+    }
+    return false;
+}
+
 static bool on_key(struct app *a, const struct gui_event *ev)
 {
-    if (!ev->key.down || modal_open(a)) return false;
+    if (!ev->key.down) return false;
+    if (zw_backup_key(a, ev)) return true;
+    if (modal_open(a)) return false;
     if (lookup_enter(a, ev)) {
         block_action(a, "block.lookup");
         return true;
@@ -1353,7 +1604,7 @@ static void handle_event(struct app *a, const struct gui_event *ev)
 {
     struct gui_action act;
     switch (ev->type) {
-    case GUI_EV_CLOSE: zw_phrase_close(a); a->running = close_guarded(a); return;
+    case GUI_EV_CLOSE: zw_backup_reset(a); a->running = close_guarded(a); return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
     case GUI_EV_WAKE: drain(a); send_wake(a); return;
     case GUI_EV_KEY:
@@ -1496,6 +1747,8 @@ static bool prepare_session(struct app *a)
 static void start_session(struct app *a)
 {
     const struct zw_options *o = a->o;
+    a->model.phrase = &a->phrase;
+    a->phrase.info_due = true;
     a->model.send = zw_send_new(); /* NULL: the Send page says it is unavailable */
     a->model.owner_interactive = zw_receive_owner_mode(o);
     if (!o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0) /* fixture runs record nothing, so never send */
@@ -1513,7 +1766,7 @@ static void start_session(struct app *a)
 
 static void release_session(struct app *a)
 {
-    zw_phrase_close(a);
+    zw_backup_reset(a);
     close_export(a);
     zw_worker_stop(a->worker); /* joins: nothing touches the window after this line */
     zw_send_free(a->model.send); /* joins a send runner the same way */

@@ -45,11 +45,6 @@ static bool legacy_row(const struct json_value *v, struct token_row *row)
         zw_token_text(v, "amount", row->amount, sizeof(row->amount)) && legacy_amount(row->amount, d->val.i);
 }
 
-static bool integer_in(const struct json_value *v, int64_t min, int64_t max)
-{
-    return v && v->type == JSON_INT && v->val.i >= min && v->val.i <= max;
-}
-
 static bool legacy_output(const struct json_value *v, struct token_output *o)
 {
     const char *id = json_get_str(json_get(v, "txid")), *role = json_get_str(json_get(v, "role"));
@@ -57,7 +52,7 @@ static bool legacy_output(const struct json_value *v, struct token_output *o)
     const struct json_value *protection = json_get(v, "protected");
     uint8_t hash[32];
     if (!legacy_row(v, &o->token) || !zcl_hex_decode(id, hash, sizeof(hash)) ||
-        !integer_in(index, 0, UINT32_MAX) || !integer_in(depth, 1, INT32_MAX) ||
+        !zw_rpc_int_in_range(index, 0, UINT32_MAX) || !zw_rpc_int_in_range(depth, 1, INT32_MAX) ||
         !protection || protection->type != JSON_BOOL ||
         !zw_token_text(v, "address", o->address, sizeof(o->address))) return false;
     o->baton = !strcmp(role, "mintbaton");

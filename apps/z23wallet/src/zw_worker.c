@@ -41,7 +41,9 @@ struct zw_worker {
 static void push_result(struct zw_worker *w, struct zw_result *r)
 {
     if (w->count == RESULT_CAP) { /* drop the oldest; the model only needs fresh data */
-        zw_result_release(&w->ring[w->head]);
+        struct zw_result *old = &w->ring[w->head];
+        if (old->kind == ZW_Q_PHRASE) memory_cleanse(old->phrase_text, sizeof(old->phrase_text));
+        zw_result_release(old);
         w->head = (w->head + 1) % RESULT_CAP;
         w->count--;
     }
@@ -172,14 +174,18 @@ static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t genera
     return !coalesced;
 }
 
-void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op)
+void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op, const char *params)
 {
     pthread_mutex_lock(&w->mu);
     w->phrase.op = op;
     w->phrase.port = m->port;
     w->phrase.profile = m->profile;
     strcpy(w->phrase.datadir, m->datadir);
-    strcpy(w->phrase.params, m->phrase->restore);
+    if (params) strcpy(w->phrase.params, params);
+    if (op == ZW_PHRASE_INFO) {
+        w->phrase.balances.n = 0;
+        if (m->rcv.fresh && m->bal) w->phrase.balances = *m->bal;
+    }
     enqueue_locked(w, ZW_Q_PHRASE, m->generation);
     pthread_mutex_unlock(&w->mu);
 }

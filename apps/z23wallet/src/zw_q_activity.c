@@ -850,31 +850,26 @@ static bool native_id_new(struct native_history *h, const char *id)
     return true;
 }
 
-static bool int_in_range(const struct json_value *v, int64_t min, int64_t max)
-{
-    return v && v->type == JSON_INT && v->val.i >= min && v->val.i <= max;
-}
-
 static bool native_row_valid(const struct json_value *entry)
 {
     uint8_t bytes[32];
     const struct json_value *amount = json_get(entry, "net_zat"), *memo = json_get(entry, "memo_present");
     return zcl_hex_decode_lower(jstr(entry, "txid"), bytes, sizeof(bytes)) &&
-           int_in_range(amount, -ZW_MAX_MONEY, ZW_MAX_MONEY) &&
+           zw_rpc_int_in_range(amount, -ZW_MAX_MONEY, ZW_MAX_MONEY) &&
            memo && memo->type == JSON_BOOL && jstr(entry, "direction")[0];
 }
 
 static bool native_status_valid(const struct json_value *entry)
 {
     const struct json_value *confs = json_get(entry, "confirmations");
-    if (!int_in_range(confs, 0, INT32_MAX)) return false;
+    if (!zw_rpc_int_in_range(confs, 0, INT32_MAX)) return false;
     const struct json_value *time = json_get(entry, "time");
-    if (!time || (time->type != JSON_NULL && !int_in_range(time, 1, INT64_MAX))) return false;
+    if (!time || (time->type != JSON_NULL && !zw_rpc_int_in_range(time, 1, INT64_MAX))) return false;
     const struct json_value *height = json_get(entry, "height");
     if (!height) return false;
     const char *status = jstr(entry, "status");
     if (height->type == JSON_NULL) return !strcmp(status, "pending") && confs->val.i == 0;
-    return int_in_range(height, 1, INT32_MAX) && !strcmp(status, "confirmed");
+    return zw_rpc_int_in_range(height, 1, INT32_MAX) && !strcmp(status, "confirmed");
 }
 
 static enum zw_err z23_rows_of(struct native_history *h, const struct json_value *list, size_t limit, struct zw_result *out)
@@ -967,7 +962,7 @@ static enum zw_err z23_page(struct job *j, struct native_history *h)
         h->page.shielded_unavailable = true;
     if (e == ZW_OK && (!list || list->type != JSON_ARR)) e = bad(j->out, "wallethistory");
     if (e == ZW_OK && j->exporting && (strcmp(jstr(&v, "shielded_state"), "ok") ||
-        !int_in_range(json_get(&v, "count"), (int64_t)json_size(list), (int64_t)json_size(list))))
+        !zw_rpc_int_in_range(json_get(&v, "count"), (int64_t)json_size(list), (int64_t)json_size(list))))
         e = bad(j->out, "Cannot verify native transaction history coverage");
     if (e == ZW_OK) e = z23_rows_of(h, list, limit, j->out);
     if (e == ZW_OK) e = advance_cursor(&v, h->cursor, j->out);
@@ -1114,7 +1109,7 @@ static enum zw_err read_export_tip(struct zw_rpc *r, struct zw_result *out, stru
     const char *chain = jstr(&reply, "chain");
     const struct json_value *blocks = json_get(&reply, "blocks");
     if (e == ZW_OK && (!chain[0] || strlen(chain) >= sizeof(tip->chain) ||
-        !int_in_range(blocks, 0, INT64_MAX) ||
+        !zw_rpc_int_in_range(blocks, 0, INT64_MAX) ||
         !zcl_hex_decode(jstr(&reply, "bestblockhash"), tip->hash, sizeof(tip->hash))))
         e = bad(out, "Node did not identify the chain tip for export");
     if (e == ZW_OK) {

@@ -89,21 +89,26 @@ static void zw_phrase_json_free(struct json_value *v)
     json_free(v);
 }
 
-/* A node error may quote the submitted words. Keep those out of the UI. */
-static const char *zw_phrase_error_message(const char *message, const char *params)
+bool zw_rpc_int_in_range(const struct json_value *v, int64_t min, int64_t max)
 {
-    if (!message || !params) return message;
-    const char *words = params + 2; /* opening bracket and quote */
-    const char *end = strchr(words, ' ');
-    if (end) end = strchr(end + 1, ' ');
-    if (!end) return message;
-    for (const char *p = message; *p; p++)
-        if (!strncmp(p, words, (size_t)(end - words))) return "The node rejected the recovery phrase.";
-    return message;
+    return v && v->type == JSON_INT && v->val.i >= min && v->val.i <= max;
+}
+
+static void zw_backup_envelope_error(const char *method, const struct json_value *err, bool sensitive,
+                                     struct zw_rpc_error *e)
+{
+    const struct json_value *c = json_get(err, "code");
+    const struct json_value *m = err->type == JSON_STR ? err : json_get(err, "message");
+    set_err(e, ZW_ERR_RPC, c ? (int)json_get_int(c) : 0, sensitive ? NULL : json_get_str(m));
+    if (e->code == -32601) {
+        size_t len = strspn(method, "abcdefghijklmnopqrstuvwxyz0123456789_");
+        const char *name = len && len < 48 && !method[len] ? method : "the requested method";
+        snprintf(e->message, sizeof(e->message), "RPC -32601: the node does not support %s.", name);
+    }
 }
 
 static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, struct json_value *result,
-                                  struct zw_rpc_error *e, const char *restore_params)
+                                  struct zw_rpc_error *e)
 {
     struct json_value root;
     json_init(&root);
@@ -116,15 +121,7 @@ static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, stru
     struct json_value *res = json_get_mut(&root, "result");
     enum zw_err out = ZW_OK;
     if (err && !json_is_null(err)) {
-        const struct json_value *c = json_get(err, "code");
-        const struct json_value *m = err->type == JSON_STR ? err : json_get(err, "message");
-        set_err(e, ZW_ERR_RPC, c ? (int)json_get_int(c) : 0,
-                zw_phrase_error_message(json_get_str(m), restore_params));
-        if (e->code == -32601) {
-            size_t len = strspn(method, "abcdefghijklmnopqrstuvwxyz0123456789_");
-            const char *name = len && len < 48 && !method[len] ? method : "the requested method";
-            snprintf(e->message, sizeof(e->message), "RPC -32601: the node does not support %s.", name);
-        }
+        zw_backup_envelope_error(method, err, reply->sensitive, e);
         out = ZW_ERR_RPC;
     } else if (!res) {
         set_err(e, ZW_ERR_BAD_REPLY, 0, method);
@@ -248,7 +245,7 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     if (restore) memory_cleanse(body, cap);
     free(body);
     if (err == ZW_OK) {
-        err = parse_envelope(method, &reply, result, e, restore ? params : NULL);
+        err = parse_envelope(method, &reply, result, e);
         if (err == ZW_ERR_BAD_REPLY && status == 403) err = ZW_ERR_AUTH;
     }
     zw_buf_free(&reply);
@@ -399,7 +396,7 @@ enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params
 {
     if (!strcmp(method, zw_phrase_methods[ZW_PHRASE_SHOW]) ||
         !strcmp(method, zw_phrase_methods[ZW_PHRASE_RESTORE])) {
-        set_err(e, ZW_ERR_RPC, 0, "Use the Recovery phrase dialog");
+        set_err(e, ZW_ERR_RPC, 0, "Use the Backup screen");
         return ZW_ERR_RPC;
     }
     if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
@@ -413,25 +410,41 @@ enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params
     return rpc_call_once(r, method, params_json, result, e, &handover);
 }
 
-static bool zw_phrase_read_info(struct zw_result *out, const struct json_value *v)
+static void zw_backup_add_funded(struct zw_backup_coverage *c, const struct zw_balances *b, const char *addr)
+{
+    if (!zw_backup_balance(b, addr)) return;
+    for (size_t i = 0; i < c->n; i++)
+        if (!strcmp(c->addresses[i], addr)) return;
+    if (c->n == ZW_BACKUP_FUNDED) c->more = true;
+    else strcpy(c->addresses[c->n++], addr);
+}
+
+static bool zw_backup_read_info(struct zw_result *out, const struct json_value *v, const struct zw_balances *b)
 {
     const struct json_value *a = json_get(v, "available"), *n = json_get(v, "not_covered");
-    const char *text = json_get_str(json_get(v, "fingerprint"));
-    if (!a || a->type != JSON_BOOL || !n || n->type != JSON_ARR || !text || strlen(text) > 64) return false;
+    if (!a || a->type != JSON_BOOL || !n || n->type != JSON_ARR) return false;
     out->phrase_available = json_get_bool(a);
-    out->phrase_count = json_size(n);
-    strcpy(out->phrase_text, text);
+    for (size_t i = 0; i < json_size(n); i++) {
+        const char *addr = json_get_str(json_at(n, i));
+        if (!addr || !*addr) return false;
+        zw_backup_add_funded(&out->phrase_coverage, b, addr);
+    }
     return true;
 }
 
-static bool zw_phrase_read_result(struct zw_result *out, const struct json_value *v)
+static bool zw_backup_read_result(struct zw_result *out, const struct json_value *v,
+                                  const struct zw_phrase_job *job)
 {
-    if (out->phrase_op == ZW_PHRASE_INFO) return zw_phrase_read_info(out, v);
-    if (out->phrase_op == ZW_PHRASE_RESTORE) {
+    if (job->op == ZW_PHRASE_RESTORE) {
         const struct json_value *t = json_get(v, "transparent"), *z = json_get(v, "sapling");
         out->phrase_count = json_size(t) + json_size(z);
         return t && t->type == JSON_ARR && z && z->type == JSON_ARR;
     }
+    const char *fp = json_get_str(json_get(v, "fingerprint"));
+    if (!fp || (*fp ? !zw_backup_fingerprint(fp) : job->op != ZW_PHRASE_INFO)) return false;
+    strcpy(out->phrase_fingerprint, fp);
+    if (job->op == ZW_PHRASE_INFO)
+        return zw_backup_read_info(out, v, &job->balances) && (!out->phrase_available || *fp);
     const char *text = json_get_str(json_get(v, "phrase"));
     if (!text || !*text || strlen(text) >= sizeof(out->phrase_text)) return false;
     strcpy(out->phrase_text, text);
@@ -458,6 +471,7 @@ void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_
     r->deadline_ms = deadline;
     int phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     (void)after_failure(r, out->err, phase);
-    if (out->err == ZW_OK && !zw_phrase_read_result(out, &v)) out->err = ZW_ERR_BAD_REPLY;
-    zw_phrase_json_free(&v);
+    if (out->err == ZW_OK && !zw_backup_read_result(out, &v, job)) out->err = ZW_ERR_BAD_REPLY;
+    if (job->op == ZW_PHRASE_INFO) json_free(&v);
+    else zw_phrase_json_free(&v);
 }
