@@ -1301,6 +1301,49 @@ static int test_money_journey_status_one_line_contract(void)
         json_free(&d);
         PASS();
     }
+    TEST("status line says whether history is still being fetched") {
+        struct json_value d;
+        json_init(&d);
+        json_set_object(&d);
+        json_push_kv_bool(&d, "node_healthy", true);
+        json_push_kv_bool(&d, "synced", true);
+        json_push_kv_str(&d, "next_action", "none");
+        char buf[1024];
+        /* An older node reports neither word: the line says nothing. */
+        zcl_native_status_journey_render(&d, buf, sizeof(buf));
+        ASSERT(strstr(buf, "history=") == NULL);
+        json_push_kv_str(&d, "history_backfill", "throttled");
+        zcl_native_status_journey_render(&d, buf, sizeof(buf));
+        ASSERT(strstr(buf, "history=") == NULL);
+        json_push_kv_str(&d, "history_status", "incomplete");
+        zcl_native_status_journey_render(&d, buf, sizeof(buf));
+        ASSERT(strstr(buf, "synced=yes") != NULL);
+        ASSERT(strstr(buf, " history=throttled:incomplete") != NULL);
+        ASSERT(strlen(buf) <= 320);
+        ASSERT(strchr(buf, '\n') == NULL);
+        json_free(&d);
+
+        /* A line already near the limit keeps its answers and drops the
+         * history segment rather than overflow. */
+        json_init(&d);
+        json_set_object(&d);
+        json_push_kv_bool(&d, "node_healthy", true);
+        json_push_kv_int(&d, "spendable_zat", INT64_MAX);
+        json_push_kv_int(&d, "pending_zat", INT64_MAX);
+        json_push_kv_int(&d, "reserved_zat", INT64_MAX);
+        json_push_kv_str(&d, "primary_blocker",
+                         "a_long_typed_blocker_name_of_forty_seven_chars_");
+        json_push_kv_str(&d, "next_action",
+                         "z23 core sync diagnose and then read the long "
+                         "explanation it prints at the end");
+        json_push_kv_str(&d, "history_backfill", "throttled");
+        json_push_kv_str(&d, "history_status", "incomplete");
+        zcl_native_status_journey_render(&d, buf, sizeof(buf));
+        ASSERT(strlen(buf) <= 320);
+        ASSERT(strstr(buf, "node=healthy") != NULL);
+        json_free(&d);
+        PASS();
+    }
     TEST("money journey next action cannot inject another output line") {
         struct json_value d;
         json_init(&d);

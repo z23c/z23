@@ -2880,7 +2880,10 @@ static char *status_journey_mock_rpc(const char *method,
     if (strcmp(method, "getmempoolinfo") == 0)
         return strdup("{\"size\":1}");
     if (strcmp(method, "getnodepace") == 0)
-        return strdup("{\"pace\":\"gentle\"}");
+        return strdup("{\"pace\":\"gentle\",\"body_history\":{"
+                      "\"backfill\":\"off\",\"status\":\"incomplete\","
+                      "\"held\":10,\"missing\":3,\"unmeasured\":4,"
+                      "\"lowest_missing\":7}}");
     return strdup("null");
 }
 
@@ -3013,6 +3016,12 @@ static int test_status_journey_safe_money_frontdoor(void)
         ASSERT_STR_EQ(json_get_str(json_get(data, "sapling_witness_state")),
                       "ready");
         ASSERT_STR_EQ(json_get_str(json_get(data, "pace")), "gentle");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "history_backfill")),
+                      "off");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "history_status")),
+                      "incomplete");
+        ASSERT_EQ(json_get_int(json_get(data, "history_missing")),
+                  (int64_t)7);
         ASSERT_STR_EQ(json_get_str(json_get(data, "error_code")), "NONE");
         ASSERT_STR_EQ(json_get_str(json_get(data, "operator_status")),
                       "healthy");

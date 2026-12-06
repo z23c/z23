@@ -878,6 +878,63 @@ static int test_bh_fully_measured_is_looked_not_proven(void)
     return failures;
 }
 
+static int test_bh_status_json_carries_policy_and_verdict(void)
+{
+    int failures = 0;
+    TEST("body_history status json names the backfill policy and the verdict") {
+        body_history_reset();
+        unsetenv("ZCL_BODY_HISTORY_BACKFILL_MODE");
+        ASSERT_STR_EQ(body_history_backfill_policy(), "throttled");
+        setenv("ZCL_BODY_HISTORY_BACKFILL_MODE", "off", 1);
+        ASSERT_STR_EQ(body_history_backfill_policy(), "off");
+        setenv("ZCL_BODY_HISTORY_BACKFILL_MODE", "normal", 1);
+        ASSERT_STR_EQ(body_history_backfill_policy(), "normal");
+        /* An unrecognised word is the default, never a fourth policy. */
+        setenv("ZCL_BODY_HISTORY_BACKFILL_MODE", "fast", 1);
+        ASSERT_STR_EQ(body_history_backfill_policy(), "throttled");
+
+        ASSERT(!body_history_status_json(NULL));
+
+        /* Nothing published: the policy is known, the coverage is not. */
+        setenv("ZCL_BODY_HISTORY_BACKFILL_MODE", "off", 1);
+        struct json_value v = {0};
+        ASSERT(body_history_status_json(&v));
+        ASSERT_STR_EQ(json_get_str(json_get(&v, "backfill")), "off");
+        ASSERT_STR_EQ(json_get_str(json_get(&v, "status")), "unknown");
+        ASSERT_EQ(json_get_int(json_get(&v, "lowest_missing")), (int64_t)-1);
+        json_free(&v);
+
+        struct body_history_verdict inc;
+        memset(&inc, 0, sizeof(inc));
+        inc.status = BODY_HISTORY_INCOMPLETE;
+        inc.window_lo = 0;
+        inc.window_hi = 3344000;
+        inc.held_count = 710656;
+        inc.missing_count = 4096;
+        inc.lowest_missing = 710657;
+        inc.unmeasured_count = 2629248;
+        inc.lowest_unmeasured = 714753;
+        body_history_publish(&inc);
+
+        struct json_value v2 = {0};
+        ASSERT(body_history_status_json(&v2));
+        ASSERT_STR_EQ(json_get_str(json_get(&v2, "backfill")), "off");
+        ASSERT_STR_EQ(json_get_str(json_get(&v2, "status")), "incomplete");
+        ASSERT_EQ(json_get_int(json_get(&v2, "held")), (int64_t)710656);
+        ASSERT_EQ(json_get_int(json_get(&v2, "missing")), (int64_t)4096);
+        ASSERT_EQ(json_get_int(json_get(&v2, "unmeasured")),
+                  (int64_t)2629248);
+        ASSERT_EQ(json_get_int(json_get(&v2, "lowest_missing")),
+                  (int64_t)710657);
+        json_free(&v2);
+
+        unsetenv("ZCL_BODY_HISTORY_BACKFILL_MODE");
+        body_history_reset();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_bh_dump_state_json_separates_the_three(void)
 {
     int failures = 0;
@@ -1811,5 +1868,6 @@ int test_body_history(void)
     failures += test_bh_persistence_never_restores_a_verdict();
     failures += test_bh_fully_measured_is_looked_not_proven();
     failures += test_bh_dump_state_json_separates_the_three();
+    failures += test_bh_status_json_carries_policy_and_verdict();
     return failures;
 }

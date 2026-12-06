@@ -189,6 +189,10 @@ struct journey_facts {
     int64_t peer_best;
     const char *sync_state, *primary_blocker;
     const char *pace;   /* node_pace word, NULL when the node did not answer */
+    /* getnodepace body_history: policy word and status word, NULL on an
+     * older node; history_missing counts bodies not yet proven held. */
+    const char *history_backfill, *history_status;
+    int64_t history_missing;
     /* The brief's zcl.status_trust.v1 object, NULL on an older node. */
     const struct json_value *trust;
     bool wallet_fields, persistence_healthy, encrypted, unlocked;
@@ -353,6 +357,18 @@ static enum journey_reason journey_reason_for(const struct journey_facts *f)
     return reason;
 }
 
+/* Whether old block bodies are still being fetched: absent on an older node. */
+static void journey_render_history(struct json_value *out,
+                                   const struct journey_facts *f)
+{
+    if (!f->history_backfill || !f->history_status ||
+        !f->history_backfill[0] || !f->history_status[0])
+        return;
+    (void)json_push_kv_str(out, "history_backfill", f->history_backfill);
+    (void)json_push_kv_str(out, "history_status", f->history_status);
+    (void)json_push_kv_int(out, "history_missing", f->history_missing);
+}
+
 static void journey_render_chain(struct json_value *out,
                                  const struct journey_facts *f)
 {
@@ -381,6 +397,7 @@ static void journey_render_chain(struct json_value *out,
                            f->primary_blocker ? f->primary_blocker
                                               : "unknown");
     (void)json_push_kv_str(out, "pace", f->pace ? f->pace : "unknown");
+    journey_render_history(out, f);
     if (f->trust)
         (void)json_push_kv(out, "trust", f->trust);
 }
@@ -467,6 +484,11 @@ static void journey_read_pace(struct journey_facts *f, struct json_value *pace,
                               bool pace_ok)
 {
     f->pace = pace_ok ? json_get_str(json_get(pace, "pace")) : NULL;
+    const struct json_value *h = pace_ok ? json_get(pace, "body_history") : NULL;
+    f->history_backfill = h ? json_get_str(json_get(h, "backfill")) : NULL;
+    f->history_status = h ? json_get_str(json_get(h, "status")) : NULL;
+    f->history_missing = h ? json_get_int(json_get(h, "missing")) +
+                             json_get_int(json_get(h, "unmeasured")) : 0;
 }
 
 /* ── Degraded journey from the reserved-lane front door ───────────────────

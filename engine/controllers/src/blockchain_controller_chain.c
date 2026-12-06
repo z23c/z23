@@ -38,6 +38,7 @@
 #include "primitives/block.h"
 #include "sapling/incremental_merkle_tree.h"
 #include "services/utxo_audit_service.h"
+#include "storage/body_history.h"
 #include "storage/block_index_db.h"
 #include "storage/coins_kv.h"
 #include "storage/progress_store.h"
@@ -356,10 +357,16 @@ bool rpc_getnodepace(const struct json_value *params, bool help,
 {
     (void)params;
     RPC_HELP(help, result,
-        "getnodepace\nReturns the node pace: normal, gentle or pause.");
+        "getnodepace\nReturns the node pace (normal, gentle or pause) and "
+        "body_history: the below-tip body backfill policy and coverage.");
 
     json_set_object(result);
     json_push_kv_str(result, "pace", node_pace_name(node_pace_get()));
+    struct json_value history;
+    json_init(&history);
+    if (body_history_status_json(&history))
+        json_push_kv(result, "body_history", &history);
+    json_free(&history);
     return true;
 }
 

@@ -75,10 +75,10 @@ enum bb_backfill_mode {
 
 static enum bb_backfill_mode bb_backfill_mode(void)
 {
-    const char *mode = getenv("ZCL_BODY_HISTORY_BACKFILL_MODE");
-    if (mode && strcmp(mode, "off") == 0)
+    const char *mode = body_history_backfill_policy();
+    if (strcmp(mode, "off") == 0)
         return BB_BACKFILL_OFF;
-    if (mode && strcmp(mode, "normal") == 0)
+    if (strcmp(mode, "normal") == 0)
         return BB_BACKFILL_NORMAL;
     return BB_BACKFILL_THROTTLED;
 }

@@ -383,4 +383,16 @@ bool body_history_load(struct sqlite3 *db);
 struct json_value;
 bool body_history_dump_state_json(struct json_value *out, const char *key);
 
+/* The below-tip body backfill policy an operator set with
+ * -bodyhistorybackfill (ZCL_BODY_HISTORY_BACKFILL_MODE): "off", "normal", or
+ * "throttled" for the default and for any other value. The backfill service
+ * and the status surfaces share this one parser. */
+const char *body_history_backfill_policy(void);
+
+/* Fill `out` with the policy word and the published verdict, the small
+ * object `getnodepace` carries so `z23 status` can say whether history is
+ * still being fetched: backfill, status, held, missing, unmeasured and
+ * lowest_missing (-1 when none is known). Returns false when out is NULL. */
+bool body_history_status_json(struct json_value *out);
+
 #endif /* ZCL_STORAGE_BODY_HISTORY_H */

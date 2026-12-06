@@ -3727,6 +3727,20 @@ static void nc_journey_degraded_tail(const struct json_value *d, char *tail,
  * fallback in zcl_native_status_journey_render. */
 #define NC_JOURNEY_BLOCKER_CAP 128
 
+/* " history=<backfill>:<status>" when the node reported both words and the
+ * segment still fits the 320-character line; otherwise nothing is added. */
+static void nc_journey_history_append(const struct json_value *d, char *line,
+                                      size_t cap)
+{
+    const char *mode = d ? json_get_str(json_get(d, "history_backfill")) : NULL;
+    const char *st = d ? json_get_str(json_get(d, "history_status")) : NULL;
+    size_t used = strlen(line);
+    if (!mode || !st || !mode[0] || !st[0] ||
+        used + strlen(mode) + strlen(st) + 11 > cap)
+        return;
+    (void)snprintf(line + used, cap - used, " history=%s:%s", mode, st);
+}
+
 void zcl_native_status_journey_render(const struct json_value *d, char *buf,
                                       size_t cap)
 {
@@ -3773,6 +3787,8 @@ void zcl_native_status_journey_render(const struct json_value *d, char *buf,
                        "node=%s blocker=%s next_action=%s",
                        nc_bool_answer(d, "node_healthy", "healthy", "blocked"),
                        blocker_text, next_action_text);
+    else
+        nc_journey_history_append(d, line, sizeof(line));
     (void)snprintf(buf, cap, "%s", line);
 }
 

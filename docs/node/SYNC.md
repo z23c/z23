@@ -558,7 +558,7 @@ status) writes one word to `<datadir>/pace`:
 The node re-reads the file at most once per second; a missing, empty or
 unrecognised file means `normal`. The pace never changes a validation verdict.
 `z23 status` reports the applied pace as `pace`, and the `getnodepace` RPC
-returns it as `{"pace":"gentle"}`.
+returns it as `"pace":"gentle"` beside a `body_history` object.
 
 During `pause`:
 
@@ -583,6 +583,35 @@ During `pause`:
   and paused therefore still does at most one bounded drain burst (up to 2 s)
   per network block; catch-up is not fully paused, only background fetching and
   validation are.
+
+## History backfill
+
+A node that started from a snapshot is usable at the tip while it still
+lacks the block bodies below it. By default it fetches them in the
+background, which takes days and writes the whole chain to disk.
+`-bodyhistorybackfill=` chooses the policy:
+
+| Value | Effect |
+| ----- | ------ |
+| `throttled` | Default. Requests old bodies only while the download queue has headroom, so tip work goes first. |
+| `off` | Requests no old bodies. The census still runs, so the node keeps reporting what it lacks. |
+| `normal` | Requests old bodies without the queue headroom limit. |
+
+`z23 status` ends its line with `history=<policy>:<status>`, where status is
+`complete`, `incomplete` or `unknown`, and `z23 status --format=json` adds
+`history_backfill`, `history_status` and `history_missing` (bodies not yet
+proven held). `synced=yes` with `history=throttled:incomplete` means the node
+follows the tip and is still downloading history. The `getnodepace` RPC
+carries the same facts under `body_history`. `z23 dumpstate body_history`
+gives the full census.
+
+<!-- claim: symbol-present body_history_backfill_policy engine/modules/storage/src/body_history.c # one parser for the backfill policy word -->
+<!-- claim: symbol-present nc_journey_history_append tools/command/native_command.c # status line history segment -->
+
+`-utxomirror=off` skips the derived UTXO mirror service; the default `auto`
+starts it.
+
+<!-- claim: symbol-present ZCL_UTXO_MIRROR_MODE engine/composition/src/boot_runtime_sync_services.c # mirror service start gate -->
 
 ## Check sync status
 

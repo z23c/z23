@@ -795,3 +795,29 @@ bool body_history_dump_state_json(struct json_value *out, const char *key)
     json_free(&census);
     return true;
 }
+
+const char *body_history_backfill_policy(void)
+{
+    const char *mode = getenv("ZCL_BODY_HISTORY_BACKFILL_MODE");
+    if (mode && strcmp(mode, "off") == 0)
+        return "off";
+    if (mode && strcmp(mode, "normal") == 0)
+        return "normal";
+    return "throttled";
+}
+
+bool body_history_status_json(struct json_value *out)
+{
+    if (!out)
+        return false;
+    struct body_history_verdict v;
+    (void)body_history_get_verdict(&v); /* unpublished reads as unknown */
+    json_set_object(out);
+    json_push_kv_str(out, "backfill", body_history_backfill_policy());
+    json_push_kv_str(out, "status", body_history_status_name(v.status));
+    json_push_kv_int(out, "held", v.held_count);
+    json_push_kv_int(out, "missing", v.missing_count);
+    json_push_kv_int(out, "unmeasured", v.unmeasured_count);
+    json_push_kv_int(out, "lowest_missing", v.lowest_missing);
+    return true;
+}
