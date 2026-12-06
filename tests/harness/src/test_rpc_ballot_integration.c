@@ -6,6 +6,7 @@
 #include "chain/chainparams.h"
 #include "controllers/blockchain_controller.h"
 #include "jobs/reducer_frontier.h"
+#include "models/database.h"
 #include "services/miner_signal_catalog_pin.h"
 #include "services/research_rules.h"
 #include "primitives/block.h"
@@ -564,6 +565,93 @@ static bool bf_window_branch(struct ballot_fixture *f)
     return bf_advance(f, 3) && single_refused && batch_refused;
 }
 
+/* getblock verbosity wider than int must be refused as a parameter error.
+ * Narrowing 64 bits with (int) wraps modulo 2^32: 2^32 selects raw mode and
+ * 2^32+2 selects tx-detail mode, so a wrapped call answers a different
+ * question than the caller asked. */
+static bool bf_getblock_verbosity_refusal(struct ballot_fixture *f)
+{
+    static const long long wrap[] = { 2147483648LL, 4294967296LL, 4294967298LL };
+    char hash_hex[65];
+    uint256_get_hex(&f->hash[1], hash_hex);
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(wrap) / sizeof(wrap[0]); i++) {
+        char raw[160];
+        if (snprintf(raw, sizeof(raw), "[\"%s\", %lld]", hash_hex, wrap[i]) >= (int)sizeof(raw))
+            return false;
+        struct json_value params = {0}, result = {0};
+        bool parsed = json_read(&params, raw, strlen(raw));
+        bool called = parsed && rpc_table_execute(&f->table, "getblock", &params, &result);
+        const char *error = result.type == JSON_STR ? json_get_str(&result) : NULL;
+        bool pass = !called && error && strstr(error, "out of integer range") != NULL;
+        if (!pass)
+            fprintf(stderr, "ballot RPC: getblock verbosity %lld not refused (called=%d)\n",
+                    wrap[i], called);
+        ok = ok && pass;
+        json_free(&result);
+        json_free(&params);
+    }
+    return ok;
+}
+
+/* rebuildsaplingtree must mark the in-memory tree loaded only when the
+ * persisted node_state["sapling_tree"] blob parses completely. A corrupt
+ * or truncated blob left the tree half-parsed but flagged loaded. */
+static bool bf_rebuildsaplingtree_load_guard(struct ballot_fixture *f)
+{
+    struct node_db ndb;
+    memset(&ndb, 0, sizeof(ndb));
+    if (!node_db_open(&ndb, ":memory:"))
+        return false;
+    rpc_blockchain_set_node_db(&ndb);
+
+    bool ok = true;
+    struct json_value params = {0}, result = {0};
+    json_init(&params);
+    json_set_array(&params);
+
+    /* One discriminant byte claiming a left hash that never arrives:
+     * the deserializer must refuse it. */
+    const uint8_t truncated[1] = { 0x01 };
+    bool seeded = node_db_state_set(&ndb, "sapling_tree", truncated, sizeof(truncated));
+    bool called = rpc_table_execute(&f->table, "rebuildsaplingtree", &params, &result);
+    bool corrupt_refused = seeded && called && !f->ms.sapling_tree_loaded;
+    if (!corrupt_refused)
+        fprintf(stderr, "ballot RPC: corrupt sapling_tree blob still marked tree loaded\n");
+    ok = ok && corrupt_refused;
+    json_free(&result);
+
+    /* Positive control: a complete (empty) tree serialization loads. */
+    struct incremental_merkle_tree tree;
+    sapling_tree_init(&tree);
+    struct byte_stream blob;
+    stream_init(&blob, 256);
+    bool valid_seeded = incremental_tree_serialize(&tree, &blob) &&
+          node_db_state_set(&ndb, "sapling_tree", blob.data, blob.size);
+    json_init(&result);
+    called = rpc_table_execute(&f->table, "rebuildsaplingtree", &params, &result);
+    bool valid_loaded = valid_seeded && called && f->ms.sapling_tree_loaded;
+    if (!valid_loaded)
+        fprintf(stderr, "ballot RPC: valid sapling_tree blob did not load\n");
+    ok = ok && valid_loaded;
+    stream_free(&blob);
+    json_free(&result);
+    json_free(&params);
+
+    rpc_blockchain_set_node_db(NULL);
+    node_db_close(&ndb);
+    return ok;
+}
+
+/* Both input-hardening guards, always executed: one refusal must never
+ * mask the other's verdict. */
+static bool bf_input_hardening_cases(struct ballot_fixture *f)
+{
+    bool verbosity = bf_getblock_verbosity_refusal(f);
+    bool load_guard = bf_rebuildsaplingtree_load_guard(f);
+    return verbosity && load_guard;
+}
+
 static bool bf_rules_bound(struct ballot_fixture *f, const char *raw, bool expected)
 {
     struct json_value params = {0}, result = {0};
@@ -615,11 +703,13 @@ static int ballot_integration_child(bool research)
     bool ok = bf_setup(&f, research);
     if (research)
         ok = ok && bf_bound_status(&f);
-    else
+    else {
         ok = ok && bf_positive_cases(&f) && bf_membership_cases(&f) &&
               bf_window_branch(&f) && bf_selected_revisions(&f) && bf_catalog_status(&f, true) &&
               bf_catalog_limit(&f) && bf_foreign_pin(&f) &&
               bf_negative_cases(&f);
+        ok = bf_input_hardening_cases(&f) && ok;
+    }
     static struct block_index stored;
     ok = ok && rpc_ironwood_body_case(&f.ms, &f.table, &stored, f.blocks, research);
     if (!bf_cleanup(&f))

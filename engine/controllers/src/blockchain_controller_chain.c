@@ -684,6 +684,11 @@ bool rpc_getutxoaudit(const struct json_value *params, bool help,
     const char *remote_sha3 = rpc_permit_str(&p, 0, "remote_sha3", NULL);
     int64_t remote_height = rpc_permit_int(&p, 1, "remote_height", 0);
     const char *source = rpc_permit_str(&p, 2, "source", "peer-commitment");
+    /* The audit height is int32 downstream: a 64-bit value above INT32_MAX
+     * would wrap modulo 2^32 at the narrowing cast and persist a bogus
+     * utxo_audit_last_height plus drift events naming the wrapped height. */
+    if (p.valid && remote_height > INT32_MAX)
+        rpc_params_set_error(&p, "Parameter remote_height is out of range");
     if (rpc_params_invalid(&p)) {
         rpc_params_error(&p, result);
         LOG_FAIL("blockchain", "getutxoaudit: invalid params");

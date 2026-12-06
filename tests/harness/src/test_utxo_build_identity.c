@@ -56,6 +56,53 @@ static bool ubi_call(bool (*fn)(const struct json_value *, bool,
     return ok;
 }
 
+/* getutxoaudit's remote_height is int32 downstream: a 64-bit value above
+ * INT32_MAX must be refused as a parameter error instead of wrapping
+ * modulo 2^32 at the narrowing cast (2^32+129 would audit height 129 and
+ * persist that bogus height as utxo_audit_last_height). */
+static int ubi_audit_height_cases(void)
+{
+    int failures = 0;
+    static const char remote_hex[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const int64_t wrap_height = 4294967425; /* 2^32 + 129 */
+
+    {
+        struct json_value params, hash_arg, height_arg, res;
+        json_init(&params); json_set_array(&params);
+        json_init(&hash_arg);   json_set_str(&hash_arg, remote_hex);
+        json_init(&height_arg); json_set_int(&height_arg, wrap_height);
+        json_init(&res);
+        bool ok = json_push_back(&params, &hash_arg) &&
+                  json_push_back(&params, &height_arg);
+        bool called = ok && rpc_getutxoaudit(&params, false, &res);
+        const char *err = res.type == JSON_STR ? json_get_str(&res) : NULL;
+        UBI_CHECK("audit refuses remote_height that wraps int32",
+                  !called && err && strstr(err, "out of range") != NULL);
+        json_free(&res); json_free(&height_arg); json_free(&hash_arg);
+        json_free(&params);
+    }
+
+    /* INT32_MAX itself stays a valid (unreachable) audit height. */
+    {
+        struct json_value params, hash_arg, height_arg, res;
+        json_init(&params); json_set_array(&params);
+        json_init(&hash_arg);   json_set_str(&hash_arg, remote_hex);
+        json_init(&height_arg); json_set_int(&height_arg, INT32_MAX);
+        json_init(&res);
+        bool ok = json_push_back(&params, &hash_arg) &&
+                  json_push_back(&params, &height_arg);
+        bool called = ok && rpc_getutxoaudit(&params, false, &res);
+        const struct json_value *rh = json_get(&res, "remote_height");
+        UBI_CHECK("audit accepts INT32_MAX remote_height",
+                  called && res.type == JSON_OBJ && rh &&
+                  json_get_int(rh) == INT32_MAX);
+        json_free(&res); json_free(&height_arg); json_free(&hash_arg);
+        json_free(&params);
+    }
+    return failures;
+}
+
 static int ubi_check_replies(void)
 {
     int failures = 0;
@@ -75,6 +122,7 @@ static int ubi_check_replies(void)
               json_get(&res, "local_sha3") && json_get(&res, "local_utxo_count"));
     UBI_CHECK("audit names the running build", ubi_names_build(&res));
     json_free(&res);
+    failures += ubi_audit_height_cases();
     return failures;
 }
 

@@ -156,6 +156,32 @@ int test_waitforheight_provable(void)
         json_free(&res);
     }
 
+    /* -- height range: refuse values that cannot narrow to int -------- */
+    {
+        /* (int) of anything here would wrap modulo 2^32: 2^31 becomes
+         * INT_MIN, which the loop would report as instantly reached. */
+        static const int64_t bad_heights[] = {
+            -1, 2147483648, 4294967296, 7465025786,
+        };
+        for (size_t i = 0; i < sizeof(bad_heights) / sizeof(bad_heights[0]); i++) {
+            struct json_value res; json_init(&res);
+            struct json_value params; json_init(&params);
+            make_params(&params, bad_heights[i], 0, false);
+            bool called = rpc_waitforheight(&params, false, &res);
+            const char *err = res.type == JSON_STR ? json_get_str(&res) : NULL;
+            WP_CHECK("height out of int range refused",
+                     !called && err && strstr(err, "out of range") != NULL);
+            json_free(&params);
+            json_free(&res);
+        }
+        /* INT_MAX itself stays a valid (never-reachable) target. */
+        struct json_value res; json_init(&res);
+        run_once(INT_MAX, false, &res);
+        WP_CHECK("INT_MAX height still accepted",
+                 res.type == JSON_OBJ && res_bool(&res, "reached") == false);
+        json_free(&res);
+    }
+
     /* Restore the cache to the init anchor so later test groups in the same
      * process (sequential runner) see the pristine default. The fork-parallel
      * runner isolates each group in its own process, so this is belt-and-braces. */

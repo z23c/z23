@@ -37,6 +37,7 @@
 #include "util/thread_registry.h"
 #include "validation/main_state.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -108,7 +109,13 @@ bool rpc_waitforheight(const struct json_value *params, bool help,
     struct rpc_params p;
     rpc_params_init(&p, params);
     rpc_params_expect(&p, 1, 3);
-    int target = (int)rpc_require_int(&p, 0, "height");
+    /* Range-check the full 64-bit value before narrowing: (int) of a
+     * height above INT_MAX wraps modulo 2^32 (implementation-defined)
+     * and can produce a negative target the loop reports as instantly
+     * reached. Heights are non-negative by definition. */
+    int64_t target_wide = rpc_require_int(&p, 0, "height");
+    if (p.valid && (target_wide < 0 || target_wide > INT_MAX))
+        rpc_params_set_error(&p, "Parameter height is out of range");
     int64_t timeout_ms = rpc_permit_int(&p, 1, "timeout_ms", WAIT_RPC_DEFAULT_MS);
     bool provable = rpc_permit_bool(&p, 2, "provable", false);
     if (rpc_params_invalid(&p)) {
@@ -116,6 +123,7 @@ bool rpc_waitforheight(const struct json_value *params, bool help,
         LOG_FAIL("blockchain", "waitforheight: invalid params");
         return true;
     }
+    int target = (int)target_wide;
     if (!ctx->main_state) {
         json_set_str(result, "Chain state is not ready. Wait for node initialization to finish, then retry waitforheight.");
         LOG_FAIL("blockchain", "waitforheight: main_state not initialized");

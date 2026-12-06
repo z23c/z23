@@ -487,7 +487,15 @@ static int rpc_permit_getblock_verbose(struct rpc_params *p, size_t idx,
         if (value->type == JSON_BOOL)
             return json_get_bool(value) ? 1 : 0;
     }
-    return (int)rpc_permit_int(p, idx, "verbose", default_value);
+    int64_t wide = rpc_permit_int(p, idx, "verbose", default_value);
+    /* Refuse a verbosity too wide for int instead of narrowing it: the
+     * cast would wrap modulo 2^32 and silently select a different mode
+     * (2^32 wraps to raw, 2^32+2 wraps to tx-detail verbosity). */
+    if (p->valid && (wide < INT_MIN || wide > INT_MAX)) {
+        rpc_params_set_error(p, "Parameter verbose is out of integer range");
+        return default_value;
+    }
+    return (int)wide;
 }
 
 static bool rpc_getblock_body_hash_matches(const struct block_index *bi,

@@ -202,8 +202,19 @@ bool rpc_rebuildsaplingtree(const struct json_value *params,
         struct byte_stream ts;
         stream_init_from_data(&ts, tbuf, tlen);
         sapling_tree_init(&ms->sapling_tree);
-        incremental_tree_deserialize(&ms->sapling_tree, &ts);
-        ms->sapling_tree_loaded = true;
+        /* Only a fully parseable blob may mark the tree loaded (the same
+         * rule as boot_steps.c): a corrupt or truncated persistence must
+         * leave the tree unloaded so no consumer trusts a half-parsed
+         * state. The in-memory content was just re-initialized, so the
+         * stale loaded flag must drop with it. */
+        if (incremental_tree_deserialize(&ms->sapling_tree, &ts)) {
+            ms->sapling_tree_loaded = true;
+        } else {
+            ms->sapling_tree_loaded = false;
+            LOG_WARN("blockchain",
+                     "rebuildsaplingtree: persisted sapling tree failed to"
+                     " deserialize; tree left unloaded");
+        }
     }
 
     /* Verify against chain tip */
