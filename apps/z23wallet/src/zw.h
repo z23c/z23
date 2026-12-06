@@ -34,6 +34,8 @@ enum zw_connection_choice {
 struct zw_options {
     char datadir[ZW_PATH];
     uint16_t rpcport;
+    uint16_t faucet_port;
+    char faucet_host[254];
     enum zw_profile profile;
     enum gui_backend_kind backend;
     int32_t width, height;
@@ -109,10 +111,12 @@ void zw_cancel_free(struct zw_cancel *c);
 void zw_cancel_fire(struct zw_cancel *c);
 void zw_cancel_abort(struct zw_cancel *c);
 void zw_cancel_clear_abort(struct zw_cancel *c);
+bool zw_cancelled(struct zw_cancel *c);
 enum zw_phase { ZW_PHASE_IDLE, ZW_PHASE_LOCATE, ZW_PHASE_CONNECT, ZW_PHASE_SEND, ZW_PHASE_RECV };
 const char *zw_phase_name(int phase);
 struct zw_buf { char *data; size_t len, cap; bool sensitive; };
 void zw_buf_free(struct zw_buf *b);
+char *zw_http_reply_body(char *raw, size_t *len, int *status);
 /* One request; deadline_ms bounds connect + send + every receive together. */
 enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t len,
                          struct zw_buf *reply, uint32_t deadline_ms, int *http_status,
@@ -222,7 +226,14 @@ bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY,
                 ZW_Q_RECEIVE, ZW_Q_NAMES, ZW_Q_COUNT, ZW_Q_TOKEN_INDEX = ZW_Q_COUNT,
                 ZW_Q_TOKENS, ZW_Q_CREATE_ADDRESS, ZW_Q_NODE_LOOKUP,
-                ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE, ZW_Q_PHRASE };
+                ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE, ZW_Q_PHRASE, ZW_Q_FAUCET };
+
+struct zw_faucet_job {
+    char address[36], datadir[ZW_PATH];
+    enum zw_profile profile;
+    uint16_t port;
+    bool regtest;
+};
 
 enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE };
 #define ZW_PHRASE_CAP 513
@@ -326,6 +337,7 @@ struct zw_result {
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
     char issued_transparent[36];
+    char faucet_status[128];
     bool transparent_request;
     bool additional_private;
     char checked_transparent[36];
@@ -368,6 +380,13 @@ bool zw_worker_reset_pending(struct zw_worker *w);
 void zw_worker_stop(struct zw_worker *w);
 void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op, const char *params);
 void zw_worker_phrase_close(struct zw_worker *w);
+bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m);
+bool zw_faucet_visible(const struct zw_model *m);
+bool zw_faucet_parse(const char *url, struct zw_options *o);
+bool zw_faucet_solve(const char *challenge, const char *address, unsigned bits,
+                     struct zw_cancel *cancel, uint64_t *nonce);
+bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result *out);
+void zw_faucet_run(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result *out);
 /* "worker: no reply after 6 s (phase=recv, 127.0.0.1:8023)" */
 void zw_watchdog_line(int phase, uint16_t port, char *buf, size_t cap);
 
@@ -478,6 +497,8 @@ struct zw_model {
     bool narrow, about_open;
     enum zw_menu menu;
     bool phrase_supported;
+    bool faucet_pending;
+    char faucet_status[128];
     const struct zw_phrase_view *phrase;
     int64_t menu_row;
     char msg[120];            /* transient status-bar message */

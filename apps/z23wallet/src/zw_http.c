@@ -52,7 +52,7 @@ void zw_cancel_clear_abort(struct zw_cancel *c)
     if (c) atomic_store(&c->abort, false);
 }
 
-static bool cancel_fired(struct zw_cancel *c)
+bool zw_cancelled(struct zw_cancel *c)
 {
     return c && (atomic_load(&c->fired) || atomic_load(&c->abort));
 }
@@ -116,7 +116,7 @@ static int32_t remaining_ms(uint64_t deadline_ns)
 static enum zw_err wait_ready(platform_socket_t s, struct zw_cancel *c, uint64_t stop_ns, bool for_write)
 {
     for (;;) {
-        if (cancel_fired(c)) return ZW_ERR_IO;
+        if (zw_cancelled(c)) return ZW_ERR_IO;
         int32_t left = remaining_ms(stop_ns);
         if (left <= 0) return ZW_ERR_TIMEOUT;
         int slice = left < WAIT_SLICE_MS ? left : WAIT_SLICE_MS;
@@ -128,7 +128,7 @@ static enum zw_err wait_ready(platform_socket_t s, struct zw_cancel *c, uint64_t
 static enum zw_err connect_loopback(const struct zw_endpoint *ep, uint64_t deadline_ns, struct zw_cancel *c,
                                     platform_socket_t *out)
 {
-    if (cancel_fired(c)) return ZW_ERR_IO;
+    if (zw_cancelled(c)) return ZW_ERR_IO;
     platform_socket_t s = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
     if (s == PLATFORM_SOCKET_INVALID) return ZW_ERR_IO;
     struct sockaddr_in a;
@@ -187,25 +187,19 @@ static void lowercase_headers(char *p)
 }
 
 /* Parse the status line and framing headers of a complete reply. */
-static enum zw_err parse_reply(struct zw_buf *raw, struct zw_buf *reply, int *status)
+char *zw_http_reply_body(char *raw, size_t *len, int *status)
 {
-    /* A peer that closes without a byte leaves raw->data NULL, and a truncated
-     * header has no blank line: check the length before any string call. */
-    if (!raw->data || raw->len < 12 || strncmp(raw->data, "HTTP/1.", 7) != 0) return ZW_ERR_BAD_REPLY;
-    char *end = strstr(raw->data, "\r\n\r\n");
-    if (!end) return ZW_ERR_BAD_REPLY;
-    if (!reply_status(raw->data, status)) return ZW_ERR_BAD_REPLY;
+    if (!raw || *len < 12 || strncmp(raw, "HTTP/1.", 7) != 0) return NULL;
+    char *end = strstr(raw, "\r\n\r\n");
+    if (!end || !reply_status(raw, status)) return NULL;
     *end = 0;
-    lowercase_headers(raw->data);
-    if (strstr(raw->data, "\r\ntransfer-encoding:")) return ZW_ERR_BAD_REPLY;
-    char *cl = strstr(raw->data, "\r\ncontent-length:");
+    lowercase_headers(raw);
+    if (strstr(raw, "\r\ntransfer-encoding:")) return NULL;
+    char *cl = strstr(raw, "\r\ncontent-length:");
     char *body = end + 4;
-    size_t have = raw->len - (size_t)(body - raw->data);
-    if (cl) {
-        if (!reply_length(cl + 17, have, &have)) return ZW_ERR_BAD_REPLY;
-    }
-    /* The headers were lowercased in place; the body was not touched. */
-    return buf_add(reply, body, have) ? ZW_OK : ZW_ERR_NOMEM;
+    *len -= (size_t)(body - raw);
+    if (cl && !reply_length(cl + 17, *len, len)) return NULL;
+    return body;
 }
 
 static enum zw_err send_request(platform_socket_t s, const struct zw_endpoint *ep, const char *body, size_t len)
@@ -261,7 +255,12 @@ enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t 
     set_phase(phase, ZW_PHASE_RECV);
     if (e == ZW_OK) e = receive_all(s, deadline_ns, cancel, &raw);
     platform_socket_close(s);
-    if (e == ZW_OK) e = parse_reply(&raw, reply, http_status);
+    if (e == ZW_OK) {
+        size_t size = raw.len;
+        char *body_start = zw_http_reply_body(raw.data, &size, http_status);
+        if (!body_start) e = ZW_ERR_BAD_REPLY;
+        else if (!buf_add(reply, body_start, size)) e = ZW_ERR_NOMEM;
+    }
     zw_buf_free(&raw);
     return e;
 }

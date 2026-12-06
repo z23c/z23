@@ -80,9 +80,9 @@ ifeq ($(ZCL_CC_IS_CLANG),)
 # GCC's single link partition shares more code across this small program.
 # The text rasterizer produces identical glyphs at -O2 without the -O3 expansion.
 $(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: Z23WALLET_OPT := -O2
-# Keep the Windows release within its size budget without changing layout or glyphs.
-$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw.o: Z23WALLET_OPT := -O2
-$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/ui_paint.o: Z23WALLET_OPT := -O2
+# Use size optimization for Windows drawing and painting to fit the release budget.
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw.o: Z23WALLET_OPT := -Oz
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/ui_paint.o: Z23WALLET_OPT := -Oz
 Z23WALLET_PROFILE_LDFLAGS += -flto-partition=one
 endif
 else ifneq ($(Z23WALLET_DARWIN),)

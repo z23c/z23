@@ -7,6 +7,7 @@
  * goldens rendered headless from fixture replies. Isolated temp directories
  * only; no real node, key, address or balance is touched. */
 #include "encoding/qr.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@ static void record_window_title(struct gui_window *win, const char *title)
 #include <float.h>
 #include <math.h>
 #include "z23wallet_mock_node.h"
+#include "platform/socket_compat.h"
 #include "platform/time_compat.h"
 
 /* From ui_layout.c (not in ui.h). */
@@ -4981,6 +4983,263 @@ static void zw_testnet_chooser(void)
     hermetic_env();
 }
 
+#define ZW_FAUCET_TEST_CHALLENGE "0123456789abcdef0123456789abcdef"
+
+static void zw_faucet_test_units(void)
+{
+    static const uint8_t expected[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    uint8_t digest[32];
+    zw_sha256((const uint8_t *)"abc", 3, digest);
+    CHECK("faucet SHA-256 matches the NIST abc vector", !memcmp(digest, expected, sizeof(digest)));
+    uint64_t nonce = 0;
+    bool solved = zw_faucet_solve(ZW_FAUCET_TEST_CHALLENGE, ZW_TESTNET_T, 12, NULL, &nonce);
+    char proof[96];
+    int len = snprintf(proof, sizeof(proof), ZW_FAUCET_TEST_CHALLENGE ":" ZW_TESTNET_T ":%llu",
+                       (unsigned long long)nonce);
+    zw_sha256((const uint8_t *)proof, (size_t)len, digest);
+    CHECK("faucet solver produces a valid 12-bit proof", solved && !digest[0] && digest[1] < 16);
+    struct zw_cancel *cancel = zw_cancel_new();
+    zw_cancel_fire(cancel);
+    CHECK("faucet solver honors cancellation and refuses difficulty above 24",
+          cancel && !zw_faucet_solve(ZW_FAUCET_TEST_CHALLENGE, ZW_TESTNET_T, 24, cancel, &nonce) &&
+          !zw_faucet_solve(ZW_FAUCET_TEST_CHALLENGE, ZW_TESTNET_T, 25, NULL, &nonce));
+    zw_cancel_free(cancel);
+}
+
+static void zw_faucet_test_options(void)
+{
+    struct zw_options opt;
+    char err[96];
+    char *argv[] = {"z23-wallet", "--faucet=http://74.50.74.102:18080"};
+    CHECK("CLI accepts the public faucet URL", zw_args_parse(2, argv, &opt, err, sizeof(err)) &&
+          !strcmp(opt.faucet_host, "74.50.74.102") && opt.faucet_port == 18080);
+    argv[1] = "--faucet=http://127.0.0.1:18080";
+    CHECK("CLI accepts a loopback faucet override", zw_args_parse(2, argv, &opt, err, sizeof(err)) &&
+          !strcmp(opt.faucet_host, "127.0.0.1") && opt.faucet_port == 18080);
+    static char *const bad[] = {
+        "--faucet=https://127.0.0.1:18080", "--faucet=http://localhost\r\nCookie:10",
+        "--faucet=http://localhost:10\r\n", "--faucet=http://localhost:0",
+        "--faucet=http://localhost:65536", "--faucet=http://localhost:+123",
+        "--faucet=http://:80", "--faucet=http://x\t:80", "--faucet=http://x/x:80",
+        "--faucet=http://127.0.0.256:80"
+    };
+    bool rejected = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        argv[1] = bad[i];
+        if (zw_args_parse(2, argv, &opt, err, sizeof(err))) rejected = false;
+    }
+    CHECK("CLI rejects bad faucet schemes, control characters, hosts and ports", rejected);
+}
+
+struct zw_faucet_mock {
+    platform_socket_t listener;
+    pthread_t thread;
+    atomic_bool stop;
+    unsigned requests, proofs;
+    bool clean;
+};
+
+static char *zw_faucet_mock_read(platform_socket_t s, char request[1024])
+{
+    platform_socket_set_receive_timeout(s, 500);
+    size_t len = 0;
+    while (len < 1023) {
+        int n = platform_socket_receive(s, request + len, 1023 - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+        request[len] = 0;
+        char *body = strstr(request, "\r\n\r\n");
+        if (body) {
+            const char *length = strstr(request, "Content-Length:");
+            size_t want = length ? strtoul(length + 15, NULL, 10) : 0;
+            if (len - (size_t)(body + 4 - request) == want) return body + 4;
+        }
+    }
+    return NULL;
+}
+
+static bool zw_faucet_mock_proof(const char *body, bool zero_bits)
+{
+    struct json_value v = {0};
+    bool parsed = json_read(&v, body, strlen(body));
+    const char *addr = json_get_str(json_get(&v, "address"));
+    const char *challenge = json_get_str(json_get(&v, "challenge"));
+    const struct json_value *nonce = json_get(&v, "pow_nonce");
+    bool ok = parsed && addr && !strcmp(addr, ZW_TESTNET_T);
+    if (zero_bits) ok = ok && json_size(&v) == 1;
+    else if (ok && challenge && !strcmp(challenge, ZW_FAUCET_TEST_CHALLENGE) &&
+             nonce && nonce->type == JSON_INT && nonce->val.i >= 0) {
+        char proof[96];
+        int len = snprintf(proof, sizeof(proof), "%s:%s:%lld", challenge, addr, (long long)nonce->val.i);
+        uint8_t digest[32];
+        zw_sha256((const uint8_t *)proof, (size_t)len, digest);
+        ok = !digest[0];
+    } else ok = false;
+    json_free(&v);
+    return ok;
+}
+
+static void zw_faucet_mock_serve(struct zw_faucet_mock *mock, platform_socket_t s)
+{
+    static const int statuses[] = {200, 200, 200, 429, 410, 200, 200, 200};
+    static const char *const replies[] = {
+        "{\"ok\":true,\"challenge\":\"" ZW_FAUCET_TEST_CHALLENGE "\",\"pow_bits\":8}",
+        "{\"ok\":true,\"txid\":\"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\"}",
+        "{\"ok\":true,\"challenge\":\"" ZW_FAUCET_TEST_CHALLENGE "\",\"pow_bits\":8}",
+        "{\"ok\":false,\"error\":\"Drip rate limit reached.\\nTry again later.\"}",
+        "{\"ok\":false,\"error\":\"Expired\"}",
+        "{\"ok\":true,\"challenge\":\"" ZW_FAUCET_TEST_CHALLENGE "\",\"pow_bits\":25}",
+        "{\"ok\":true,\"challenge\":\"" ZW_FAUCET_TEST_CHALLENGE "\",\"pow_bits\":0}",
+        "{\"ok\":true}"
+    };
+    size_t step = mock->requests++;
+    char request[1024];
+    char *body = zw_faucet_mock_read(s, request);
+    if (!body || step > sizeof(statuses) / sizeof(statuses[0])) { mock->clean = false; return; }
+    bool post = step == 1 || step == 3 || step == 7;
+    mock->clean &= starts(request, post ? "POST /drip HTTP/1.1\r\n" : "GET /challenge HTTP/1.1\r\n") &&
+                   !strstr(request, "Authorization:") && !strstr(request, "Cookie:") && !strstr(request, COOKIE);
+    if (step == sizeof(statuses) / sizeof(statuses[0])) {
+        char oversized[16385];
+        memset(oversized, ' ', sizeof(oversized));
+        (void)platform_socket_send_all(s, oversized, sizeof(oversized));
+        return;
+    }
+    if (post && zw_faucet_mock_proof(body, step == 7)) mock->proofs++;
+    char response[384];
+    int written = snprintf(response, sizeof(response),
+                           "HTTP/1.1 %d Fixture\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                           statuses[step], strlen(replies[step]), replies[step]);
+    (void)platform_socket_send_all(s, response, (size_t)written);
+}
+
+static void *zw_faucet_mock_main(void *arg)
+{
+    struct zw_faucet_mock *mock = arg;
+    while (!atomic_load(&mock->stop)) {
+        if (platform_socket_wait_readable(mock->listener, 50) <= 0) continue;
+        struct sockaddr_in peer;
+        size_t len = sizeof(peer);
+        platform_socket_t s = platform_socket_accept(mock->listener, (struct sockaddr *)&peer, &len);
+        if (s != PLATFORM_SOCKET_INVALID) {
+            zw_faucet_mock_serve(mock, s);
+            platform_socket_close(s);
+        }
+    }
+    return NULL;
+}
+
+static bool zw_faucet_mock_start(struct zw_faucet_mock *mock, uint16_t *port)
+{
+    atomic_init(&mock->stop, false);
+    mock->clean = true;
+    mock->listener = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
+    if (mock->listener == PLATFORM_SOCKET_INVALID) return false;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    if (!platform_socket_bind(mock->listener, (const struct sockaddr *)&addr, sizeof(addr)) &&
+        !platform_socket_listen(mock->listener, 4) &&
+        !getsockname(mock->listener, (struct sockaddr *)&addr, &len) &&
+        !pthread_create(&mock->thread, NULL, zw_faucet_mock_main, mock)) {
+        *port = ntohs(addr.sin_port);
+        return true;
+    }
+    platform_socket_close(mock->listener);
+    return false;
+}
+
+static bool zw_faucet_test_click(struct app *a, const char *message)
+{
+    if (!chooser_click(a, "h_faucet")) return false;
+    const char *initial = gui_ui_get(a->ui, "home.faucet_status");
+    bool pending = initial && !strcmp(initial, "Requesting test ZCT…") &&
+                   a->model.faucet_pending && !chooser_click(a, "h_faucet");
+    settle(a);
+    const char *shown = gui_ui_get(a->ui, "home.faucet_status");
+    return pending && !a->model.faucet_pending && shown && !strcmp(shown, message);
+}
+
+static void zw_faucet_test_requests(struct app *a, struct node *n)
+{
+    int at = gui_tree_find(a->tree, "h_faucet");
+    CHECK("Home shows Get test ZCT when connected to public testnet",
+          zw_faucet_visible(&a->model) && at >= 0 &&
+          !strcmp(gui_tree_text(a->tree, &a->tree->nodes[at]), "Get test ZCT"));
+    unsigned balance_reads = zw_mock_calls(n->mock, "listunspent");
+    CHECK("one click issues an address and shows faucet success with a txid prefix",
+          zw_faucet_test_click(a, "Faucet sent test ZCT! Txid abcdef01") &&
+          zw_mock_calls(n->mock, "getnewaddress") == 1);
+    CHECK("faucet success refreshes the balance immediately", zw_mock_calls(n->mock, "listunspent") > balance_reads);
+    write_file(n->dir, "listunspent.json", "[{\"address\":\"" ZW_TESTNET_T "\",\"amount\":1,\"confirmations\":1}]");
+    enqueue(a, ZW_Q_BALANCES);
+    settle(a);
+    CHECK("faucet shows a sanitized 429 response and reuses the loaded address",
+          zw_faucet_test_click(a, "Drip rate limit reached. Try again later.") &&
+          zw_mock_calls(n->mock, "getnewaddress") == 1);
+    CHECK("faucet shows the 410 expiry message",
+          zw_faucet_test_click(a, "The 30-day testnet faucet has expired."));
+    CHECK("faucet rejects a challenge above 24 bits before sending a drip",
+          zw_faucet_test_click(a, "Faucet PoW difficulty too high"));
+    CHECK("faucet also supports zero difficulty", zw_faucet_test_click(a, "Faucet sent test ZCT! Confirming soon."));
+    CHECK("faucet rejects a reply larger than 16 KiB", zw_faucet_test_click(a, "Faucet request failed."));
+}
+
+static void zw_faucet_test_visibility(struct app *a)
+{
+    a->model.testnet = false;
+    a->model_dirty = true;
+    render(a);
+    CHECK("Home hides the faucet on mainnet", gui_tree_find(a->tree, "h_faucet") < 0);
+    a->model.testnet = true;
+    a->model.conn = ZW_CONN_NOT_FOUND;
+    CHECK("offline testnet has no faucet", !zw_faucet_visible(&a->model));
+    a->model.conn = ZW_CONN_ONLINE;
+    strcpy(a->model.chain.chain, "ironwood");
+    bool hidden = !zw_faucet_visible(&a->model);
+    strcpy(a->model.chain.chain, "ironwood-rel2");
+    CHECK("neither Ironwood chain shows the faucet", hidden && !zw_faucet_visible(&a->model));
+    a->model.regtest = true;
+    strcpy(a->model.chain.chain, "regtest");
+    CHECK("a connected regtest wallet can use a configured faucet", zw_faucet_visible(&a->model));
+}
+
+static void zw_faucet_test_home(void)
+{
+    struct app a = {0};
+    struct node n;
+    bool ready = legacy_start(&n, NULL, "faucet",
+                              "rpcuser=fixtureuser\nrpcpassword=faucetNodeFixturePass\ntestnet=1\n",
+                              "fixtureuser:faucetNodeFixturePass");
+    struct zw_faucet_mock mock = {0};
+    bool serving = ready && zw_faucet_mock_start(&mock, &n.opt.faucet_port);
+    CHECK("faucet and node fixtures start", serving);
+    if (serving) {
+        strcpy(n.opt.faucet_host, "localhost");
+        write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"test\",\"blocks\":50,\"headers\":50}");
+        write_file(n.dir, "getnetworkinfo.json", "{\"connections\":1}");
+        write_file(n.dir, "getinfo.json", "{\"testnet\":true}");
+        write_file(n.dir, "getnewaddress.json", "\"" ZW_TESTNET_T "\"");
+        write_file(n.dir, "z_listunspent.json", "[]");
+        write_file(n.dir, "listunspent.json", "[]");
+        write_file(n.dir, "getwalletsummary.json", "{\"private\":\"0\",\"transparent\":\"0\",\"total\":\"0\"}");
+        if (app_case_connect(&a, &n)) {
+            enqueue(&a, ZW_Q_CHAIN);
+            settle(&a);
+            zw_faucet_test_requests(&a, &n);
+            zw_faucet_test_visibility(&a);
+        } else CHECK("faucet Home fixture connects", false);
+        atomic_store(&mock.stop, true);
+        pthread_join(mock.thread, NULL);
+        platform_socket_close(mock.listener);
+        CHECK("faucet received the expected GET and POST sequence, three valid drips and no credentials",
+              mock.clean && mock.requests == 9 && mock.proofs == 3);
+    }
+    app_case_down(&a, &n);
+}
+
 #undef ZW_TESTNET_T
 #undef ZW_TESTNET_Z
 
@@ -4988,6 +5247,8 @@ int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
     g_fail = 0;
+    zw_faucet_test_units();
+    zw_faucet_test_options();
     test_ironwood_connection_banners();
     test_reported_network_banner();
     test_receive_refuses();
@@ -5010,6 +5271,7 @@ int test_z23wallet(void)
     test_legacy_network_flags();
     test_locate_reasons();
     test_rpc();
+    zw_faucet_test_home();
     test_hostile_peers();
     test_worker_shutdown();
     test_worker_coalescing();

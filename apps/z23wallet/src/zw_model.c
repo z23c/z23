@@ -494,6 +494,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_create(m)) << 33) |
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_issue(m)) << 34) |
+           ((uint64_t)(screen == ZW_SCREEN_HOME && zw_faucet_visible(m)) << 33) |
+           ((uint64_t)(screen == ZW_SCREEN_HOME && m->faucet_pending) << 34) |
            (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
            node_view_bits(m, screen) | token_view_bits(m, screen);
 }

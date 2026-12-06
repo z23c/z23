@@ -308,6 +308,18 @@ static enum zw_err issue_after_chain_check(struct zw_rpc *r, const struct zw_rec
     return e;
 }
 
+bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result *out)
+{
+    if (!r->ep.valid || r->ep.port != job->port || r->ep.profile != job->profile ||
+        strcmp(r->ep.datadir, job->datadir)) return false;
+    if (confirm_receive_chain(r, job->regtest ? "regtest" : "test", &out->rpc) != ZW_OK) return false;
+    if (job->address[0]) return true;
+    out->transparent_request = out->testnet = true;
+    if (issue_address(r, 0, out) != ZW_OK) return false;
+    strcpy(job->address, out->issued_transparent);
+    return true;
+}
+
 void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
 {
     out->kind = ZW_Q_CREATE_ADDRESS;

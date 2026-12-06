@@ -391,6 +391,8 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
+    a->model.faucet_pending = false;
+    a->model.faucet_status[0] = 0;
     zw_backup_reset(a);
     zw_tokens_clear(&a->model);
     if (a->uri_bound) {
@@ -458,6 +460,18 @@ static void zw_backup_apply(struct app *a, const struct zw_result *r);
 
 static bool drain_page_result(struct app *a, struct zw_result *r)
 {
+    if (r->kind == ZW_Q_FAUCET) {
+        if (r->generation == a->model.generation) {
+            a->model.faucet_pending = false;
+            strcpy(a->model.faucet_status, r->faucet_status);
+            a->model_dirty = true;
+            if (r->err == ZW_OK) {
+                enqueue(a, ZW_Q_WALLET);
+                enqueue(a, ZW_Q_BALANCES);
+            }
+        }
+        return true;
+    }
     if (r->kind == ZW_Q_PHRASE) {
         zw_backup_apply(a, r);
         memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
@@ -844,6 +858,11 @@ static void refresh_now(struct app *a)
     a->phrase.wait_balances = true;
     cancel_export(a);
     a->model.generation++;
+    if (a->model.faucet_pending) {
+        a->model.faucet_pending = false;
+        a->model.faucet_status[0] = 0;
+        a->model_dirty = true;
+    }
     a->model.av.search_grow_at = 0;
     zw_names_clear(&a->model);
     a->model_dirty |= a->model.tokens_enabled;
@@ -1280,6 +1299,12 @@ static void home_action(struct app *a, const char *name)
     if (!strcmp(name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
     else if (a->model.requested == ZW_PROFILE_RELEASE2) return;
     else if (!strcmp(name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
+    else if (!strcmp(name, "home.faucet")) {
+        if (a->model.faucet_pending || !zw_worker_faucet(a->worker, &a->model)) return;
+        a->model.faucet_pending = true;
+        strcpy(a->model.faucet_status, "Requesting test ZCT…");
+        a->model_dirty = true;
+    }
     else if (!strcmp(name, "home.shield")) home_shield(a, NULL);
     else zw_log("unhandled action %s", name);
 }

@@ -26,9 +26,10 @@ struct zw_worker {
     struct zw_receive_request receive_request;
     char check_transparent[36];
     uint32_t pending; /* bitmask of queries */
-    uint32_t gens[ZW_Q_PHRASE + 1], phrase_ticket;
+    uint32_t gens[ZW_Q_FAUCET + 1], phrase_ticket;
     struct zw_phrase_job phrase;
-    bool restoring;
+    struct zw_faucet_job faucet;
+    bool restoring, fauceting;
     uint32_t sample_ticket;
     int64_t sample_height;
     struct zw_result *ring;
@@ -81,6 +82,15 @@ static void zw_phrase_worker_run(struct zw_worker *w, struct zw_result *res)
     memory_cleanse(res->phrase_text, sizeof(res->phrase_text));
 }
 
+/* Called with the lock released. Only the read worker uses this RPC client. */
+static void zw_faucet_worker_query(struct zw_worker *w, enum zw_query q,
+                                  const struct zw_receive_request *request, struct zw_result *res)
+{
+    if (q == ZW_Q_FAUCET) zw_faucet_run(w->rpc, &w->faucet, res);
+    else if (q == ZW_Q_CREATE_ADDRESS) zw_create_address_run(w->rpc, request, res);
+    else (void)zw_query_run(w->rpc, q, res);
+}
+
 static void *worker_main(void *arg)
 {
     struct zw_worker *w = arg;
@@ -97,7 +107,6 @@ static void *worker_main(void *arg)
         uint32_t gen = w->gens[q];
         struct block_request block = {0};
         if (q == ZW_Q_NODE_BLOCK || q == ZW_Q_NODE_LOOKUP) block = w->blocks[q == ZW_Q_NODE_BLOCK];
-        if (q == ZW_Q_NODE_SAMPLE) block.ticket = w->sample_ticket;
         int64_t sample_height = w->sample_height;
         w->busy = true;
         zw_rpc_progress(w->rpc); /* the job starts the watchdog clock afresh */
@@ -109,18 +118,19 @@ static void *worker_main(void *arg)
         }
         struct zw_receive_request request;
         if (q == ZW_Q_CREATE_ADDRESS) request = w->receive_request;
+        w->fauceting = q == ZW_Q_FAUCET;
         memset(res, 0, sizeof(*res));
         if (q == ZW_Q_RECEIVE) memcpy(res->checked_transparent, w->check_transparent, sizeof(w->check_transparent));
         memcpy(res->block_query, block.query, sizeof(block.query));
-        res->block_ticket = block.ticket;
+        res->block_ticket = q == ZW_Q_NODE_SAMPLE ? w->sample_ticket : block.ticket;
         res->generation = gen;
         if (q == ZW_Q_NODE_SAMPLE) res->sample_height = sample_height;
         if (q == ZW_Q_PHRASE) zw_phrase_worker_run(w, res);
         else {
             pthread_mutex_unlock(&w->mu);
-            if (q == ZW_Q_CREATE_ADDRESS) zw_create_address_run(w->rpc, &request, res);
-            else (void)zw_query_run(w->rpc, q, res);
+            zw_faucet_worker_query(w, q, &request, res);
             pthread_mutex_lock(&w->mu);
+            w->fauceting = false;
             push_result(w, res);
         }
         atomic_store(&w->port, (int)w->rpc->ep.port);
@@ -166,6 +176,7 @@ fail:
 static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
     if (generation != w->gens[ZW_Q_CREATE_ADDRESS]) w->pending &= ~(1u << ZW_Q_CREATE_ADDRESS);
+    if (generation != w->gens[ZW_Q_FAUCET]) w->pending &= ~(1u << ZW_Q_FAUCET);
     if (!w->busy && !w->pending) zw_rpc_progress(w->rpc); /* work arrives at an idle worker: its clock starts now */
     bool coalesced = (w->pending & (1u << q)) != 0;
     w->pending |= 1u << q;
@@ -201,6 +212,29 @@ void zw_worker_phrase_close(struct zw_worker *w)
         if (r->kind == ZW_Q_PHRASE) memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
     }
     pthread_mutex_unlock(&w->mu);
+}
+
+bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
+{
+    if (!zw_faucet_visible(m)) return false;
+    pthread_mutex_lock(&w->mu);
+    bool ready = !w->fauceting && !(w->pending & (1u << ZW_Q_FAUCET));
+    if (ready) {
+        w->faucet = (struct zw_faucet_job){.port = m->port, .profile = m->profile, .regtest = m->regtest};
+        strcpy(w->faucet.datadir, m->datadir);
+        if (m->bal) {
+            for (size_t i = 0; i < m->bal->n; i++) {
+                const char *addr = m->bal->rows[i].addr;
+                if (zw_receive_transparent_valid(addr, true)) {
+                    strcpy(w->faucet.address, addr);
+                    break;
+                }
+            }
+        }
+        enqueue_locked(w, ZW_Q_FAUCET, m->generation);
+    }
+    pthread_mutex_unlock(&w->mu);
+    return ready;
 }
 
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
@@ -363,7 +397,7 @@ void zw_worker_stop(struct zw_worker *w)
 uint64_t zw_worker_stall_ms(struct zw_worker *w)
 {
     pthread_mutex_lock(&w->mu);
-    bool working = !w->restoring && (w->busy || w->pending);
+    bool working = !w->restoring && !w->fauceting && (w->busy || w->pending);
     pthread_mutex_unlock(&w->mu);
     if (!working) return 0;
     uint64_t now = zw_monotonic_ms();

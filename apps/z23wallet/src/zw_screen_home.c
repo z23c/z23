@@ -160,11 +160,21 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_button(t, "h_faucet", GS_BUTTON_SECONDARY, "Get test ZCT", "home.faucet");
+    gui_attr(t, GUI_A_H, 40);
+    if (m->faucet_pending) gui_flag(t, GUI_F_DISABLED);
+    gui_text_bind(t, "h_faucet_status", GS_MUTED, "home.faucet_status");
+    gui_flag(t, GUI_F_WRAP);
+}
+
 static void summary(struct gui_tree *t, const struct zw_model *m)
 {
     zw_group_begin(t, "h_summary", "Summary", 26, 17, !m->narrow); /* stacked: natural height */
     hero(t, m);
     if (m->requested != ZW_PROFILE_RELEASE2) quick_actions(t, m);
+    if (zw_faucet_visible(m)) zw_faucet_button(t, m);
     if (known(m) && m->wallet.publicf > 10) {
         gui_box(t, "h_fixit", GUI_COL, GS_CARD_AMBER);
         gui_attr(t, GUI_A_PAD, 12);
@@ -347,6 +357,7 @@ void zw_home_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
     char a[64], t[200];
     sync_texts(m, ui, now_s);
+    if (zw_faucet_visible(m)) gui_ui_set(ui, "home.faucet_status", m->faucet_status);
     hero_texts(m, ui, now_s);
     zw_amount_format_net(m->wallet.publicf, a, sizeof(a), zw_test_coin_units(m));
     snprintf(t, sizeof(t), "%s is PUBLIC and visible to everyone.", a);

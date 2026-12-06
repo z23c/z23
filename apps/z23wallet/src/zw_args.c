@@ -19,6 +19,7 @@ const char *zw_args_help(void)
            "  --rpcport=<n>       node RPC port (default: .rpcport, then 18232)\n"
            "  --node=auto|z23|zclassicd|testnet|ironwood-testnet\n"
            "  --node=ironwood-rel2 is a compatibility alias\n"
+           "  --faucet=http://host:port (default: http://74.50.74.102:18080)\n"
            "  --backend=auto|win32|x11|cocoa|headless\n"
            "  --size=WxH          window size in logical px (default 1100x720)\n"
            "  --scale=F           headless scale factor\n"
@@ -152,6 +153,11 @@ static bool parse_one(const char *name, const char *v, struct zw_options *o, cha
     for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++)
         if (!strcmp(name, k_paths[i].name)) return copy_path((char *)o + k_paths[i].off, v, err, cap, name);
     if (!strcmp(name, "node") || !strcmp(name, "backend")) return parse_enum(name, v, o, err, cap);
+    if (!strcmp(name, "faucet")) {
+        if (zw_faucet_parse(v, o)) return true;
+        snprintf(err, cap, "Expected --faucet=http://host:port");
+        return false;
+    }
     bool known;
     bool ok = parse_numeric(name, v, o, err, cap, &known);
     if (!known) snprintf(err, cap, "unknown option --%s (try --help)", name);
