@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: The fleet carriage lane's durable pull cursors: one fixed-width
- * record per peer, read once per process and written after each answer. A file
+ * record per peer, read once per process and written when it changes. A file
  * that does not add up is refused whole and the pull starts again from the
  * beginning, which dedupe by post id keeps correct.
  */
@@ -13,6 +13,7 @@
 #include "platform/private_file.h"
 #include "platform/rng.h"
 #include "util/log_macros.h"
+#include "util/sync.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -21,8 +22,37 @@
 /* One durable cursor record. Fixed width so a short or long file is
  * refused whole and the pull starts again from the beginning, which
  * dedupe by post id keeps correct. */
-#define BOARD_CURSOR_REC (4u + 32u + FLEET_BOARD_FLEET_EPOCH_BYTES + 32u)
 #define BOARD_CURSOR_MAGIC "FBc1"
+#define BOARD_CURSOR_REC (4u + 32u + FLEET_BOARD_FLEET_EPOCH_BYTES + 32u)
+#define BOARD_CURSOR_WIRE_MAX (8u + FLEET_BOARD_FLEET_CURSOR_SLOTS * BOARD_CURSOR_REC)
+
+struct board_cursor_disk {
+    size_t len; /* 0 = no confirmed on-disk image */
+    char path[1200];
+    uint8_t wire[BOARD_CURSOR_WIRE_MAX];
+};
+
+static struct board_cursor_disk g_cursor_disk;
+static zcl_mutex_t g_cursor_io_lock;
+static zcl_once_t g_cursor_io_once = ZCL_ONCE_INIT;
+
+static void board_cursor_io_init(void)
+{
+    zcl_mutex_init(&g_cursor_io_lock);
+}
+
+static void board_cursor_io_lock(void)
+{
+    (void)zcl_once_call(&g_cursor_io_once, board_cursor_io_init);
+    zcl_mutex_lock(&g_cursor_io_lock);
+}
+
+void board_cursor_disk_reset(void)
+{
+    board_cursor_io_lock();
+    g_cursor_disk.len = 0;
+    zcl_mutex_unlock(&g_cursor_io_lock);
+}
 
 static void board_cursor_pack(const struct board_cursor *c, uint8_t *out)
 {
@@ -91,23 +121,66 @@ static bool board_cursor_save(const char *path, const uint8_t *buf, size_t bytes
     return ok;
 }
 
+static size_t board_cursor_encode(const struct board_cursor *rows, size_t n,
+                                  uint8_t *out)
+{
+    memcpy(out, BOARD_CURSOR_MAGIC, 4);
+    zcl_write_u32_be(out + 4, (uint32_t)n);
+    for (size_t i = 0; i < n; i++)
+        board_cursor_pack(&rows[i], out + 8u + i * BOARD_CURSOR_REC);
+    return 8u + n * BOARD_CURSOR_REC;
+}
+
+static void board_cursor_warn(const char *path)
+{
+    LOG_WARN("fleet.board", "Board sync progress could not be saved; "
+             "some posts may be checked again after restart. Check free "
+             "disk space and write access: path=%s", path);
+}
+
 void board_cursor_write(const char *path, const struct board_cursor *rows,
                         size_t n)
 {
-    uint8_t *buf = NULL;
-    size_t bytes = 8u + n * BOARD_CURSOR_REC;
-    buf = zcl_malloc(bytes, "fleet-board-cursors");
+    uint8_t *buf = zcl_malloc(8u + n * BOARD_CURSOR_REC, "fleet-board-cursors");
     if (!buf)
         return;
-    memcpy(buf, BOARD_CURSOR_MAGIC, 4);
-    zcl_write_u32_be(buf + 4, (uint32_t)n);
-    for (size_t i = 0; i < n; i++)
-        board_cursor_pack(&rows[i], buf + 8u + i * BOARD_CURSOR_REC);
-    if (!board_cursor_save(path, buf, bytes))
-        LOG_WARN("fleet.board", "Board sync progress could not be saved; "
-                 "some posts may be checked again after restart. Check free "
-                 "disk space and write access: path=%s", path);
+    board_cursor_io_lock();
+    g_cursor_disk.len = 0;
+    bool saved = board_cursor_save(path, buf, board_cursor_encode(rows, n, buf));
+    zcl_mutex_unlock(&g_cursor_io_lock);
+    if (!saved)
+        board_cursor_warn(path);
     free(buf);
+}
+
+void board_cursor_sync(const char *path, const struct board_cursor *rows,
+                       size_t n)
+{
+    uint8_t wire[BOARD_CURSOR_WIRE_MAX];
+    struct board_cursor_disk *disk = &g_cursor_disk;
+    if (n > FLEET_BOARD_FLEET_CURSOR_SLOTS) {
+        board_cursor_disk_reset();
+        board_cursor_warn(path);
+        return;
+    }
+    size_t bytes = board_cursor_encode(rows, n, wire);
+    board_cursor_io_lock();
+    if (disk->len == bytes && strcmp(disk->path, path) == 0 &&
+        memcmp(disk->wire, wire, bytes) == 0) {
+        zcl_mutex_unlock(&g_cursor_io_lock);
+        return;
+    }
+    disk->len = 0;
+    bool saved = board_cursor_save(path, wire, bytes);
+    size_t path_bytes = strlen(path) + 1;
+    if (saved && path_bytes <= sizeof disk->path) {
+        memcpy(disk->path, path, path_bytes);
+        memcpy(disk->wire, wire, bytes);
+        disk->len = bytes;
+    }
+    zcl_mutex_unlock(&g_cursor_io_lock);
+    if (!saved)
+        board_cursor_warn(path);
 }
 
 size_t board_cursor_read(const char *path, struct board_cursor *out,

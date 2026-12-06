@@ -1087,10 +1087,13 @@ bool platform_private_file_publish_no_clobber(
  * unambiguous to the C23 inventory.  The arm-local descriptor accessors above
  * remain private implementation details. */
 bool platform_private_file_authority_flush(struct platform_private_file *f) {
+  if (!f)
+    return false;
+  atomic_fetch_add(&g_pf_flush_events, 1);
 #if defined(_WIN32)
-  return f && FlushFileBuffers(pf_handle(f)) != 0;
+  return FlushFileBuffers(pf_handle(f)) != 0;
 #else
-  return f && platform_authority_sync(pf_fd(f)) == 0;
+  return platform_authority_sync(pf_fd(f)) == 0;
 #endif
 }
 

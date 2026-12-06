@@ -242,6 +242,34 @@ static int test_rep_happy_path(void)
     return failures;
 }
 
+static int test_rep_idle_pull_skips_cursor_write(void)
+{
+    int failures = 0;
+    struct fleet_board_post post;
+    bool opened = rep_open(&g_rep, FBW_PAIRING_EXPIRES, FBW_NOW);
+    TEST("fleet board replication: only changed pulls flush the cursor") {
+        ASSERT(opened);
+        ASSERT(access(g_rep.cursor_path, F_OK) != 0);
+        unsigned long flushes_before = platform_private_flush_events();
+        ASSERT_EQ(rep_pull(&g_rep), (size_t)0);
+        ASSERT(access(g_rep.cursor_path, F_OK) == 0);
+        unsigned long flushes_after_first = platform_private_flush_events();
+        ASSERT(flushes_after_first > flushes_before);
+        ASSERT_EQ(rep_pull(&g_rep), (size_t)0);
+        ASSERT_EQ(rep_pull(&g_rep), (size_t)0);
+        ASSERT_EQ(platform_private_flush_events(), flushes_after_first);
+        ASSERT(rep_post_n(&g_rep, 7, 0, 1, &post));
+        ASSERT_EQ(rep_pull(&g_rep), (size_t)1);
+        unsigned long flushes_after_post = platform_private_flush_events();
+        ASSERT(flushes_after_post > flushes_after_first);
+        ASSERT_EQ(rep_pull(&g_rep), (size_t)0);
+        ASSERT_EQ(platform_private_flush_events(), flushes_after_post);
+        PASS();
+    } _test_next:;
+    rep_close(&g_rep);
+    return failures;
+}
+
 /* ── (b) restart in the middle of a transfer ────────────────────────── */
 static int test_rep_restart_midway(void)
 {
@@ -3201,7 +3229,8 @@ int test_fleet_board_replication(void)
     return test_rep_cursor_atomic_roundtrip() +
            test_rep_cursor_failed_save_preserves_prior() +
            test_rep_cursor_short_write_preserves_prior() +
-           test_rep_happy_path() + test_rep_restart_midway() +
+           test_rep_happy_path() + test_rep_idle_pull_skips_cursor_write() +
+           test_rep_restart_midway() +
            test_rep_partition() + test_rep_cursor_missing_or_behind() +
            test_rep_cursor_ahead() + test_rep_expired() +
            test_rep_duplicate_delivery() + test_rep_stage_text() +

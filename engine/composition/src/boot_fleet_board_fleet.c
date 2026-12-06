@@ -188,17 +188,21 @@ void boot_fleet_board_observe_query(const uint8_t peer[32], const uint8_t post[3
     board_unlock();
 }
 
-/* The board store this box serves from and commits into. */
+static struct node_db *board_db_locked(void)
+{
+    struct node_db *ndb = g_svc ? g_svc->node_db : NULL;
+#ifdef ZCL_TESTING
+    ndb = g_test_db ? g_test_db : ndb;
+#endif
+    return ndb && ndb->open ? ndb : NULL;
+}
+
 struct node_db *board_db(void)
 {
     board_lock();
-    struct node_db *ndb = g_svc ? g_svc->node_db : NULL;
-#ifdef ZCL_TESTING
-    if (g_test_db)
-        ndb = g_test_db;
-#endif
+    struct node_db *ndb = board_db_locked();
     board_unlock();
-    return ndb && ndb->open ? ndb : NULL;
+    return ndb;
 }
 
 /* ── the answer epoch ────────────────────────────────────────────────── */
@@ -609,7 +613,7 @@ static struct board_cursor *board_cursor_slot(const uint8_t box_id[32],
                              create);
 }
 
-static bool board_cursor_file(char *out, size_t cap)
+static bool board_cursor_file_locked(char *out, size_t cap)
 {
 #ifdef ZCL_TESTING
     if (g_test_cursor_dir[0]) {
@@ -617,36 +621,30 @@ static bool board_cursor_file(char *out, size_t cap)
         return n > 0 && (size_t)n < cap;
     }
 #endif
-    struct node_db *ndb = board_db();
+    struct node_db *ndb = board_db_locked();
     const char *slash = ndb ? strrchr(ndb->path, '/') : NULL;
-    if (!ndb || ndb->path[0] == '\0' || ndb->path[0] == ':' || !slash ||
-        slash == ndb->path)
+    if (!slash || slash == ndb->path || ndb->path[0] == ':')
         return false;
     int n = snprintf(out, cap, "%.*s/fleet-board-cursors",
                      (int)(slash - ndb->path), ndb->path);
     return n > 0 && (size_t)n < cap;
 }
 
-/* Fill an empty in-memory table from the cursor file once per process.
- * A missing file is a box that has never pulled. A later forget (a test
- * bind, or shutdown) clears the flag so the next pull reads again. */
 static void board_cursors_load(void)
 {
     char path[1200];
     struct board_cursor snap[FLEET_BOARD_FLEET_CURSOR_SLOTS];
-    size_t n = 0;
-    bool loaded = false;
     board_lock();
-    loaded = g_cursors_loaded;
-    board_unlock();
-    if (loaded)
+    if (g_cursors_loaded) {
+        board_unlock();
         return;
-    if (board_cursor_file(path, sizeof path))
-        n = board_cursor_read(path, snap, FLEET_BOARD_FLEET_CURSOR_SLOTS);
+    }
+    bool has_path = board_cursor_file_locked(path, sizeof path);
+    board_unlock();
+    size_t n = has_path ? board_cursor_read(path, snap, FLEET_BOARD_FLEET_CURSOR_SLOTS) : 0;
     board_lock();
     if (!g_cursors_loaded) {
-        for (size_t i = 0; i < n && i < FLEET_BOARD_FLEET_CURSOR_SLOTS; i++)
-            g_cursors[i] = snap[i];
+        memcpy(g_cursors, snap, n * sizeof *snap);
         /* The file was synced; the row store, at synchronous=NORMAL, may
          * have lost rows a power cut after it. Offer them all again. */
         board_cursor_arm_sweeps(g_cursors, FLEET_BOARD_FLEET_CURSOR_SLOTS);
@@ -698,6 +696,7 @@ static void board_cursor_load(const uint8_t box_id[32],
  * stores back. */
 static void board_cursor_store(const struct board_cursor *in)
 {
+    char path[1200];
     struct board_cursor snap[FLEET_BOARD_FLEET_CURSOR_SLOTS];
     size_t n = 0;
     board_lock();
@@ -707,15 +706,13 @@ static void board_cursor_store(const struct board_cursor *in)
         *c = *in;
         c->seen = seen; /* the copy's epoch reset zeroed its own */
     }
-    for (size_t i = 0; i < FLEET_BOARD_FLEET_CURSOR_SLOTS; i++) {
+    for (size_t i = 0; i < FLEET_BOARD_FLEET_CURSOR_SLOTS; i++)
         if (g_cursors[i].used)
             snap[n++] = g_cursors[i];
-    }
-    g_cursors_loaded = true;
+    bool has_path = board_cursor_file_locked(path, sizeof path);
     board_unlock();
-    char path[1200];
-    if (board_cursor_file(path, sizeof path))
-        board_cursor_write(path, snap, n);
+    if (has_path)
+        board_cursor_sync(path, snap, n);
 }
 
 /* Is this answer's numbering the one the cursor holds? A different epoch
@@ -1305,6 +1302,7 @@ static void board_forget_locked(void)
     memset(g_observations, 0, sizeof g_observations);
     g_observation_sequence = 0;
     g_cursors_loaded = false;
+    board_cursor_disk_reset();
     g_last_pull = 0;
     g_last_second = 0;
     g_last_roster_publish = 0;
@@ -1466,6 +1464,7 @@ void boot_fleet_board_fleet_test_cursor_dir(const char *dir)
 {
     board_lock();
     g_test_cursor_dir[0] = '\0';
+    board_cursor_disk_reset();
     if (dir && dir[0])
         (void)snprintf(g_test_cursor_dir, sizeof g_test_cursor_dir, "%s", dir);
     board_unlock();
@@ -1476,6 +1475,7 @@ void boot_fleet_board_fleet_test_restart_cursors(void)
     board_lock();
     memset(g_cursors, 0, sizeof g_cursors);
     g_cursors_loaded = false;
+    board_cursor_disk_reset();
     board_unlock();
 }
 

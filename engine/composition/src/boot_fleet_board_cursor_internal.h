@@ -44,6 +44,9 @@ struct board_cursor { // hardening-ok: one peer's sync position; it parses no by
 
 void board_cursor_write(const char *path, const struct board_cursor *rows,
                         size_t n);
+void board_cursor_sync(const char *path, const struct board_cursor *rows,
+                       size_t n);
+void board_cursor_disk_reset(void);
 /* The slot for a peer, made if `create`: when all `n` are taken the idlest is
  * evicted, which costs that peer one re-pull, never a lost row. */
 struct board_cursor *board_cursor_find(struct board_cursor *rows, size_t n,
