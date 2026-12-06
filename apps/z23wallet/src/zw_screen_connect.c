@@ -19,6 +19,7 @@ static const char *wanted(const struct zw_model *m)
     case ZW_PROFILE_ZCLASSICD: return "a ZClassic node (zclassicd)";
     case ZW_PROFILE_Z23: return "a Z23 node";
     case ZW_PROFILE_RELEASE2: return "the private Ironwood testnet node";
+    case ZW_PROFILE_TESTNET: return "a public ZClassic testnet node";
     default: return "a Z23 node or a ZClassic node (zclassicd)";
     }
 }
@@ -46,6 +47,8 @@ static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
     if (m->requested == ZW_PROFILE_RELEASE2)
         snprintf(buf + o, cap - o, "Start your private Ironwood node, then choose Try again. "
                  "For a custom node folder, run z23-wallet --node=ironwood-testnet --datadir=\"<Ironwood data folder>\".");
+    else if (m->requested == ZW_PROFILE_TESTNET)
+        snprintf(buf + o, cap - o, "Start your testnet node (-testnet), or choose Wallet connection to switch back.");
     else
         snprintf(buf + o, cap - o, "Start your node, or run z23-wallet --datadir=<folder>.");
 }
@@ -92,7 +95,7 @@ void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
         gui_button(t, "c_retry", GS_BUTTON_PRIMARY, "Try again", "connect.retry");
         gui_flag(t, GUI_F_DEFAULT);
         gui_button(t, "c_copy", GS_BUTTON, "Copy details", "connect.copy");
-        if (m->requested == ZW_PROFILE_RELEASE2)
+        if (m->requested == ZW_PROFILE_RELEASE2 || m->requested == ZW_PROFILE_TESTNET)
             gui_button(t, "c_connection", GS_BUTTON, "Wallet connection", "connection.open");
         gui_end(t);
     }

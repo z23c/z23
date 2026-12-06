@@ -17,7 +17,7 @@ const char *zw_args_help(void)
            "  zclassic:<address>  open a payment link for review\n"
            "  --datadir=<dir>     node data folder (holds .cookie)\n"
            "  --rpcport=<n>       node RPC port (default: .rpcport, then 18232)\n"
-           "  --node=auto|z23|zclassicd|ironwood-testnet\n"
+           "  --node=auto|z23|zclassicd|testnet|ironwood-testnet\n"
            "  --node=ironwood-rel2 is a compatibility alias\n"
            "  --backend=auto|win32|x11|cocoa|headless\n"
            "  --size=WxH          window size in logical px (default 1100x720)\n"
@@ -72,6 +72,7 @@ static bool parse_enum(const char *name, const char *v, struct zw_options *o, ch
         else if (!strcmp(v, "z23")) o->profile = ZW_PROFILE_Z23;
         else if (!strcmp(v, "ironwood-testnet") || !strcmp(v, "ironwood-rel2")) o->profile = ZW_PROFILE_RELEASE2;
         else if (!strcmp(v, "zclassicd")) o->profile = ZW_PROFILE_ZCLASSICD;
+        else if (!strcmp(v, "testnet")) o->profile = ZW_PROFILE_TESTNET;
         else ok = false;
     } else {
         if (!strcmp(v, "auto")) o->backend = GUI_BACKEND_AUTO;

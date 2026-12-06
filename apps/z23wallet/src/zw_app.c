@@ -26,7 +26,7 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 
 struct connection_options {
     const struct zw_options *launch;
-    struct zw_options alternate, local_zclassicd;
+    struct zw_options alternate, local_zclassicd, public_testnet;
 };
 
 struct app {
@@ -951,6 +951,7 @@ static bool launch_export(struct app *a)
     a->export_options = *a->o;
     a->export_options.export_history = true;
     a->export_options.profile = a->model.profile;
+    a->export_options.public_testnet = zw_public_testnet(a->o);
     a->export_options.rpcport = a->model.port;
     snprintf(a->export_options.datadir, sizeof(a->export_options.datadir), "%s", a->model.datadir);
     a->export_generation = a->model.generation;
@@ -1060,6 +1061,7 @@ static void choose_connection(struct app *a, const char *action)
 {
     if (a->model.menu != ZW_MENU_CONNECTION) return;
     if (!strcmp(action, "connection.local")) (void)switch_connection(a, ZW_CONNECTION_LOCAL_ZCLASSICD);
+    else if (!strcmp(action, "connection.testnet")) (void)switch_connection(a, ZW_CONNECTION_PUBLIC_TESTNET);
     else if (!strcmp(action, "connection.return")) (void)switch_connection(a, ZW_CONNECTION_LAUNCH);
     else if (!strcmp(action, "connection.switch")) {
         enum zw_connection_choice choice = a->model.connection_choice == ZW_CONNECTION_ALTERNATE ?
@@ -1541,7 +1543,8 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     next->win = a->win;
     next->connections = a->connections;
     next->o = choice == ZW_CONNECTION_LAUNCH ? a->connections->launch :
-              choice == ZW_CONNECTION_ALTERNATE ? &a->connections->alternate : &a->connections->local_zclassicd;
+              choice == ZW_CONNECTION_ALTERNATE ? &a->connections->alternate :
+              choice == ZW_CONNECTION_PUBLIC_TESTNET ? &a->connections->public_testnet : &a->connections->local_zclassicd;
     next->running = a->running;
     next->frames = a->frames;
     next->bench = a->bench;
@@ -1578,6 +1581,8 @@ static void connection_options_init(struct connection_options *options, const st
     options->alternate.rpcport = 0;
     options->local_zclassicd = options->alternate;
     options->local_zclassicd.profile = ZW_PROFILE_ZCLASSICD;
+    options->public_testnet = options->alternate;
+    options->public_testnet.profile = ZW_PROFILE_TESTNET;
 }
 
 int zw_app_run(const struct zw_options *o)

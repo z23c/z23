@@ -246,11 +246,12 @@ static void conf_wipe(struct conf *c) { memory_cleanse(c, sizeof(*c)); }
 
 /* ---- legacy zclassicd ---- */
 
-static bool legacy_dir(const struct zw_options *o, char *out, size_t cap, struct zw_locate_report *rep)
+static bool legacy_dir(const char *override, bool testnet, char *out, size_t cap, struct zw_locate_report *rep)
 {
     char a[ZW_PATH - 48];
-    if (o->datadir[0] && o->profile == ZW_PROFILE_ZCLASSICD) {
-        snprintf(out, cap, "%s", o->datadir);
+    (void)testnet;
+    if (override[0]) {
+        snprintf(out, cap, "%s", override);
         return true;
     }
 #if defined(_WIN32)
@@ -258,7 +259,7 @@ static bool legacy_dir(const struct zw_options *o, char *out, size_t cap, struct
     snprintf(out, cap, "%s/ZClassic", a);
 #elif defined(__APPLE__)
     if (!zw_env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/Library/Application Support/ZClassic", "HOME is not set"); return false; }
-    snprintf(out, cap, "%s/Library/Application Support/ZClassic", a);
+    snprintf(out, cap, "%s/%s", a, testnet ? ".zclassic" : "Library/Application Support/ZClassic");
 #else
     if (!zw_env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/.zclassic", "HOME is not set"); return false; }
     snprintf(out, cap, "%s/.zclassic", a);
@@ -308,16 +309,22 @@ static uint16_t legacy_port(const struct zw_options *o, const struct conf *c)
     return (uint16_t)(c->testnet || c->regtest ? LEGACY_TESTNET_PORT : LEGACY_PORT);
 }
 
-static bool locate_legacy(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep)
+static bool locate_legacy(const struct zw_options *o, const char *override, struct zw_endpoint *ep,
+                          struct zw_locate_report *rep)
 {
     char dir[ZW_PATH];
-    if (!legacy_dir(o, dir, sizeof(dir), rep)) return false;
+    bool testnet = zw_public_testnet(o);
+    if (!legacy_dir(override, testnet, dir, sizeof(dir), rep)) return false;
     if (!dir_exists(dir)) { tried(rep, dir, "not found"); return false; }
     struct conf *c = calloc(1, sizeof(*c));
     if (!c) { tried(rep, dir, "out of memory"); return false; }
     snprintf(ep->conf_path, sizeof(ep->conf_path), "%.480s/zclassic.conf", dir);
     parse_conf(ep->conf_path, c);
-    snprintf(ep->datadir, sizeof(ep->datadir), "%s", c->datadir[0] ? c->datadir : dir);
+    if (testnet) {
+        c->testnet = true;
+        c->regtest = false;
+    }
+    snprintf(ep->datadir, sizeof(ep->datadir), "%s", !testnet && c->datadir[0] ? c->datadir : dir);
     ep->cookie_dir[0] = 0;
     bool ok = legacy_port_valid(o, c);
     if (!ok) tried(rep, dir, "invalid rpcport: fix config or set --rpcport");
@@ -346,8 +353,9 @@ static void add_unique(char c[6][ZW_PATH], size_t *n, const char *path)
 static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_t *n)
 {
     char e[ZW_PATH - 48], t[ZW_PATH];
+    const char *suffix = zw_public_testnet(o) ? "/testnet3" : "";
     *n = 0;
-    if (o->datadir[0]) add_unique(c, n, o->datadir);
+    if (o->datadir[0] && o->profile != ZW_PROFILE_TESTNET) add_unique(c, n, o->datadir);
     if (o->profile == ZW_PROFILE_RELEASE2) {
         if (*n) return;
         const char *home = zw_env_utf8("HOME", e, sizeof(e));
@@ -362,18 +370,18 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
     }
 #if defined(_WIN32)
     if (zw_env_utf8("LOCALAPPDATA", e, sizeof(e))[0]) {
-        snprintf(t, sizeof(t), "%s/Z23/data", e); /* make windows-service-install */
+        snprintf(t, sizeof(t), "%s/Z23%s/data%s", e, *suffix ? "Node" : "", suffix);
         add_unique(c, n, t);
-        snprintf(t, sizeof(t), "%s/Z23Node/data", e); /* the per-user scheduled-task install */
+        snprintf(t, sizeof(t), "%s/Z23%s/data%s", e, *suffix ? "" : "Node", suffix);
         add_unique(c, n, t);
     }
     if (zw_env_utf8("USERPROFILE", e, sizeof(e))[0]) {
-        snprintf(t, sizeof(t), "%s/.zclassic-c23", e);
+        snprintf(t, sizeof(t), "%s/.zclassic-c23%s", e, suffix);
         add_unique(c, n, t);
     }
 #endif
     if (zw_env_utf8("HOME", e, sizeof(e))[0]) {
-        snprintf(t, sizeof(t), "%s/.zclassic-c23", e);
+        snprintf(t, sizeof(t), "%s/.zclassic-c23%s", e, suffix);
         add_unique(c, n, t);
     }
 }
@@ -473,30 +481,40 @@ static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpo
     ep->conf_path[0] = 0;
     if (!zw_cookie_load(ep)) { tried(rep, dir, "no .cookie"); return false; }
     ep->profile = ZW_PROFILE_Z23;
-    ep->testnet = ep->regtest = false;
+    ep->testnet = zw_public_testnet(o);
+    ep->regtest = false;
     ep->port = Z23_DEFAULT_PORT;
     if (o->rpcport) ep->port = o->rpcport;
-    else if (o->profile == ZW_PROFILE_RELEASE2) {
-        if (!read_z23_port(ep->datadir, 28123, &ep->port)) {
-            tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
-            zw_endpoint_wipe(ep);
-            ep->cred_src = ZW_CRED_NONE;
-            return false;
-        }
+    else if (ep->testnet || o->profile == ZW_PROFILE_RELEASE2) {
+        if (!read_z23_port(ep->datadir, ep->testnet ? LEGACY_TESTNET_PORT : 28123, &ep->port))
+            goto bad_port;
     } else if (read_small(dir, ".rpcport", buf, sizeof(buf), &len)) {
         long p = parse_port(trim(buf));
-        if (!p) {
-            tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
-            zw_endpoint_wipe(ep);
-            ep->cred_src = ZW_CRED_NONE;
-            return false;
-        }
+        if (!p) goto bad_port;
         ep->port = (uint16_t)p;
     }
     return true;
+
+bad_port:
+    tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
+    zw_endpoint_wipe(ep);
+    ep->cred_src = ZW_CRED_NONE;
+    return false;
 }
 
 static const char *cred_name(enum zw_cred c) { return c == ZW_CRED_CONF ? "conf" : "cookie"; }
+
+static bool zw_locate_testnet_override(const struct zw_options *o, struct zw_endpoint *ep,
+                                       struct zw_locate_report *rep)
+{
+    if (o->profile != ZW_PROFILE_TESTNET || !o->datadir[0]) return false;
+    /* A legacy base can hold a mainnet cookie alongside its testnet folder. */
+    char path[ZW_PATH + 16];
+    snprintf(path, sizeof(path), "%s/testnet3", o->datadir);
+    bool legacy_base = dir_exists(path);
+    if (legacy_base && locate_legacy(o, o->datadir, ep, rep)) return true;
+    return try_z23(o, o->datadir, ep, rep) || (!legacy_base && locate_legacy(o, o->datadir, ep, rep));
+}
 
 bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep)
 {
@@ -504,13 +522,15 @@ bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_loc
     ep->valid = false;
     ep->cred_src = ZW_CRED_NONE;
     if (rep) rep->ntried = 0;
-    if (o->profile != ZW_PROFILE_ZCLASSICD) {
+    ep->valid = zw_locate_testnet_override(o, ep, rep);
+    if (!ep->valid && o->profile != ZW_PROFILE_ZCLASSICD) {
         char cand[6][ZW_PATH];
         size_t n = 0;
         add_candidates(o, cand, &n);
         for (size_t i = 0; i < n && !ep->valid; i++) ep->valid = try_z23(o, cand[i], ep, rep);
     }
-    if (!ep->valid && (o->profile == ZW_PROFILE_AUTO || o->profile == ZW_PROFILE_ZCLASSICD)) ep->valid = locate_legacy(o, ep, rep);
+    if (!ep->valid && o->profile != ZW_PROFILE_RELEASE2 && o->profile != ZW_PROFILE_Z23)
+        ep->valid = locate_legacy(o, o->profile == ZW_PROFILE_ZCLASSICD ? o->datadir : "", ep, rep);
     if (ep->valid)
         zw_log("locate: using %s port %u creds=%s", ep->profile == ZW_PROFILE_Z23 ? "z23" : "zclassicd",
                (unsigned)ep->port, cred_name(ep->cred_src));

@@ -332,23 +332,25 @@ void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *re
     atomic_store(&r->phase, ZW_PHASE_IDLE);
 }
 
-/* The release shares genesis with original Ironwood. Require both facts before
- * each read, including after the authenticated loopback service restarts. */
-static enum zw_err verify_release2(struct zw_rpc *r, struct json_value *chain_result,
-                                   struct zw_rpc_error *e)
+/* Check the live chain before using a testnet endpoint. Ironwood also
+ * requires its genesis because both Ironwood releases share that block. */
+static enum zw_err zw_verify_testnet(struct zw_rpc *r, bool release2, struct json_value *chain_result,
+                                    struct zw_rpc_error *e)
 {
     static const char genesis[] = "0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7";
     struct json_value info = {0}, hash = {0};
     enum zw_err err = exchange(r, "getblockchaininfo", "[]", &info, e);
     const struct json_value *chain = json_get(&info, "chain");
-    if (err == ZW_OK && (!chain || chain->type != JSON_STR || strcmp(json_get_str(chain), "ironwood-rel2")))
+    if (err == ZW_OK && (!chain || chain->type != JSON_STR ||
+                         strcmp(json_get_str(chain), release2 ? "ironwood-rel2" : "test")))
         err = ZW_ERR_BAD_REPLY;
-    if (err == ZW_OK) {
+    if (err == ZW_OK && release2) {
         err = exchange(r, "getblockhash", "[0]", &hash, e);
         if (err == ZW_OK && (hash.type != JSON_STR || strcmp(json_get_str(&hash), genesis)))
             err = ZW_ERR_BAD_REPLY;
     }
-    if (err == ZW_ERR_BAD_REPLY) set_err(e, err, 0, "Expected the Ironwood testnet chain and genesis");
+    if (err == ZW_ERR_BAD_REPLY) set_err(e, err, 0, release2 ?
+        "Expected the Ironwood testnet chain and genesis" : "Expected the public ZClassic testnet chain");
     if (err == ZW_OK && chain_result) {
         json_free(chain_result);
         *chain_result = info;
@@ -366,8 +368,9 @@ static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const cha
     enum zw_err err = precheck(r, method, e);
     if (err != ZW_OK) return err;
     bool release2 = release2_requested(r);
-    bool chain = release2 && !strcmp(method, "getblockchaininfo");
-    if (release2) err = verify_release2(r, chain ? result : NULL, e);
+    bool verify = release2 || zw_public_testnet(r->opt);
+    bool chain = verify && !strcmp(method, "getblockchaininfo");
+    if (verify) err = zw_verify_testnet(r, release2, chain ? result : NULL, e);
     if (err == ZW_OK && !chain) err = exchange(r, method, params_json, result, e);
     int fail_phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     if (err != ZW_OK && e->kind == ZW_OK) set_err(e, err, 0, method);
@@ -445,11 +448,13 @@ void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_
         atomic_store(&r->phase, ZW_PHASE_IDLE);
         return;
     }
+    out->err = zw_public_testnet(r->opt) ? zw_verify_testnet(r, false, NULL, &out->rpc) : ZW_OK;
     bool restore = job->op == ZW_PHRASE_RESTORE;
     uint32_t deadline = r->deadline_ms;
     if (restore) r->deadline_ms = 30 * 60 * 1000; /* Beta15 scans from genesis. */
     struct json_value v = {0};
-    out->err = exchange(r, zw_phrase_methods[job->op], restore ? job->params : NULL, &v, &out->rpc);
+    if (out->err == ZW_OK)
+        out->err = exchange(r, zw_phrase_methods[job->op], restore ? job->params : NULL, &v, &out->rpc);
     r->deadline_ms = deadline;
     int phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     (void)after_failure(r, out->err, phase);

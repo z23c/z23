@@ -93,6 +93,7 @@ static const char *selected_connection(enum zw_profile profile)
 {
     switch (profile) {
     case ZW_PROFILE_RELEASE2: return "Selected: IRONWOOD TESTNET (read-only)";
+    case ZW_PROFILE_TESTNET: return "Selected: public ZClassic testnet";
     case ZW_PROFILE_ZCLASSICD: return "Selected: zclassicd wallet";
     case ZW_PROFILE_Z23: return "Selected: Z23 node";
     case ZW_PROFILE_AUTO: return "Selected: automatic node discovery";
@@ -112,9 +113,12 @@ static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
     gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
     gui_flag(t, GUI_F_WRAP);
     if (!local) gui_button(t, "connection_local", GS_BUTTON, "Use local zclassicd wallet", "connection.local");
+    if (m->requested != ZW_PROFILE_TESTNET)
+        gui_button(t, "connection_testnet", GS_BUTTON, "Use public testnet", "connection.testnet");
     const char *other = m->launch_profile == ZW_PROFILE_RELEASE2 ? "Find a local node automatically" : "Try Ironwood testnet";
     gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, alternate ? "Return to launch settings" : other, "connection.switch");
-    if (local) gui_button(t, "connection_return", GS_BUTTON, "Return to launch settings", "connection.return");
+    if (local || m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET)
+        gui_button(t, "connection_return", GS_BUTTON, "Return to launch settings", "connection.return");
     gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");
     gui_end(t);
 }

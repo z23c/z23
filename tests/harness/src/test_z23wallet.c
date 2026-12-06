@@ -51,6 +51,7 @@ static int g_fail;
 
 #define TMP "build/test-tmp/z23wallet"
 #define FIX "tests/fixtures/z23wallet/rpc/"
+#define ZW_TESTNET_HOME TMP "/testnet-profile"
 #define COOKIE "__cookie__:fixturecookie0123456789"
 #define NOW_S INT64_C(1700000016) /* fixture tiptime + 16 s */
 #define ZA "zs1fixtureaddressa000000000000000000000000000000000000000000000000000000000000"
@@ -174,7 +175,7 @@ static void test_age_and_version(void)
     CHECK("zclassicd version decodes as beta13 does", beta && rel && rc && post);
 }
 
-static void test_args(void)
+static void zw_test_args(void)
 {
     struct zw_options o;
     char err[160];
@@ -185,6 +186,9 @@ static void test_args(void)
     char *testnet[] = { "z23-wallet", "--node=ironwood-testnet" };
     CHECK("Ironwood testnet selector parses",
           zw_args_parse(2, testnet, &o, err, sizeof(err)) && o.profile == ZW_PROFILE_RELEASE2);
+    char *public_testnet[] = { "z23-wallet", "--node=testnet" };
+    CHECK("public testnet selector parses",
+          zw_args_parse(2, public_testnet, &o, err, sizeof(err)) && o.profile == ZW_PROFILE_TESTNET);
     char *legacy[] = { "z23-wallet", "--node=ironwood-rel2" };
     CHECK("legacy Ironwood selector remains compatible",
           zw_args_parse(2, legacy, &o, err, sizeof(err)) && o.profile == ZW_PROFILE_RELEASE2);
@@ -234,6 +238,39 @@ static void test_locate_z23(void)
           !zw_locate(&none, &ep, &rep) && rep.ntried >= 2 && has_reason(&rep, "/emptydd", "no .cookie") &&
           has_reason(&rep, ".zclassic-c23", "not found"));
     zw_endpoint_wipe(&ep);
+}
+
+static void zw_testnet_fixture_env(void)
+{
+    set_env("HOME", ZW_TESTNET_HOME);
+    set_env("USERPROFILE", ZW_TESTNET_HOME);
+    set_env("LOCALAPPDATA", ZW_TESTNET_HOME "/local");
+    set_env("APPDATA", ZW_TESTNET_HOME "/roaming");
+}
+
+static void zw_testnet_z23_discovery(void)
+{
+    zw_testnet_fixture_env();
+    const char *home = ZW_TESTNET_HOME "/.zclassic-c23/testnet3";
+    const char *custom = TMP "/loc_testnet";
+    mkdirs(home);
+    mkdirs(custom);
+    zw_mock_write_cookie(home, COOKIE);
+    zw_mock_write_cookie(custom, COOKIE);
+    write_file(home, ".rpcport", "19023");
+    remove_file(custom, ".rpcport");
+    struct zw_options o = { .datadir = TMP "/loc_testnet", .profile = ZW_PROFILE_TESTNET };
+    struct zw_endpoint ep = {0};
+    CHECK("testnet --datadir wins and defaults to 18023",
+          zw_locate(&o, &ep, NULL) && !strcmp(ep.datadir, custom) && ep.port == 18023);
+    CHECK("public testnet selects the live Z23 wallet profile", ep.profile == ZW_PROFILE_Z23 && ep.testnet && !ep.regtest);
+    o.datadir[0] = 0;
+    CHECK("Z23 testnet3 discovery honors .rpcport",
+          zw_locate(&o, &ep, NULL) && !strcmp(ep.datadir, home) && ep.port == 19023);
+    zw_endpoint_wipe(&ep);
+    remove_file(home, ".cookie");
+    remove_file(home, ".rpcport");
+    hermetic_env();
 }
 
 static void test_locate_conf(void)
@@ -4613,6 +4650,146 @@ static void zw_phrase_test_dialog(void)
 #undef PHRASE_FIXTURE
 #undef PHRASE_FOUR
 
+#define ZW_TESTNET_Z "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu"
+#define ZW_TESTNET_T "tmLRMgaNqwsNhJcQ725cbgiGr2HJ5FSnqV5"
+
+static const char *zw_testnet_mock_wallet(struct node *n)
+{
+#if defined(_WIN32)
+    const char *base = ZW_TESTNET_HOME "/roaming/ZClassic";
+#else
+    const char *base = ZW_TESTNET_HOME "/.zclassic";
+#endif
+    char dir[ZW_PATH], text[160];
+    snprintf(dir, sizeof(dir), "%s/testnet3", base);
+    mkdirs(dir);
+    zw_mock_write_cookie(dir, COOKIE);
+    struct zw_options o = {.profile = ZW_PROFILE_TESTNET};
+    struct zw_endpoint ep = {0};
+    remove_file(base, "zclassic.conf");
+    CHECK("legacy testnet uses its own cookie and the public testnet port",
+          zw_locate(&o, &ep, NULL) && ep.profile == ZW_PROFILE_ZCLASSICD && ep.port == 18023 &&
+          ep.testnet && !ep.regtest && !strcmp(ep.cookie_dir, dir));
+    zw_endpoint_wipe(&ep);
+    snprintf(text, sizeof(text), "rpcport=%u\n", (unsigned)n->port);
+    write_file(base, "zclassic.conf", text);
+    zw_mock_write_cookie(base, COOKIE);
+    snprintf(o.datadir, sizeof(o.datadir), "%s", base);
+    CHECK("a legacy override reads the parent config and the testnet cookie",
+          zw_locate(&o, &ep, NULL) && ep.port == n->port && !strcmp(ep.cookie_dir, dir));
+    remove_file(base, ".cookie");
+    zw_endpoint_wipe(&ep);
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"main\"}");
+    write_file(n->dir, "getnetworkinfo.json", "{\"connections\":1}");
+    write_file(n->dir, "getinfo.json", "{\"testnet\":true}");
+    write_file(n->dir, "getwalletsummary.json", "{\"private\":\"12.5\",\"transparent\":\"0\",\"total\":\"12.5\"}");
+    write_file(n->dir, "z_listunspent.json", "[{\"address\":\"" ZW_TESTNET_Z "\",\"amount\":12.5,\"confirmations\":20}]");
+    write_file(n->dir, "z_listaddresses.json", "[\"" ZW_TESTNET_Z "\"]");
+    write_file(n->dir, "listunspent.json", "[]");
+    write_file(n->dir, "z_getphraseinfo.json", "{\"available\":true,\"not_covered\":[],\"fingerprint\":\"cafebeef\"}");
+    write_file(n->dir, "z_sendmany.json", "\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"");
+    return base;
+}
+
+static void zw_testnet_exercise_send(struct app *a, struct node *n)
+{
+    set_screen(a, ZW_SCREEN_SEND);
+    render(a);
+    zw_send_prefill_from(a->model.send, ZW_TESTNET_Z);
+    strcpy(a->model.send->form.to[0].addr, ZW_TESTNET_T);
+    strcpy(a->model.send->form.to[0].amount, "1");
+    send_action(a, "send.review");
+    render(a);
+    CHECK("public testnet Send can review a valid ZCT payment",
+          a->model.send->dlg == ZW_DLG_CONFIRM && gui_tree_find(a->tree, "s_read_only") < 0);
+    const char *params = "[\"" ZW_TESTNET_Z "\",[{\"address\":\"" ZW_TESTNET_T "\",\"amount\":1}]]";
+    struct zw_sender *sender = zw_sender_start(a->win, a->o, &a->model, params, params);
+    CHECK("the public testnet send runner starts", sender != NULL);
+    if (!sender) return;
+    uint64_t deadline = zw_monotonic_ms() + 3000;
+    while (!zw_sender_finished(sender) && zw_monotonic_ms() < deadline)
+        platform_sleep_ms(5); /* real-clock: waits for the fixture's loopback response */
+    struct zw_send_status status = {0};
+    zw_sender_poll(sender, &status);
+    CHECK("the pinned runner submits to the testnet wallet",
+          status.phase == ZW_SP_SENT && zw_mock_calls(n->mock, "z_sendmany") == 1);
+    zw_sender_free(sender);
+    send_action(a, "send.close");
+}
+
+static void zw_testnet_connect_mock(struct app *a, struct node *n)
+{
+    settle(a);
+    CHECK("public testnet rejects a mainnet reply before reading wallet data",
+          !a->model.have_wallet && !zw_mock_calls(n->mock, "getwalletsummary"));
+    char chain[144];
+    snprintf(chain, sizeof(chain), "{\"chain\":\"test\",\"blocks\":50,\"headers\":50,\"tiptime\":%lld}", (long long)wall_s());
+    write_file(n->dir, "getblockchaininfo.json", chain);
+    refresh_now(a);
+    settle(a);
+    CHECK("public testnet connects to its own live wallet and chain",
+          a->model.have_wallet && a->model.port == n->port && a->model.testnet &&
+          !a->model.regtest && !strcmp(a->model.chain.chain, "test"));
+    chooser_check_title("TESTNET - Z23 Wallet v" ZW_VERSION);
+}
+
+static void zw_testnet_round_trip(struct app *a, struct node *n)
+{
+    const struct zw_options *launch = a->o;
+    strcpy(a->model.send->form.to[0].addr, SEND_T1);
+    a->model_dirty = true;
+    render(a);
+    bool switched = click_connection(a, "connection_testnet");
+    CHECK("Edit switches to public testnet and clears the mainnet draft",
+          switched && a->o->profile == ZW_PROFILE_TESTNET &&
+          a->model.connection_choice == ZW_CONNECTION_PUBLIC_TESTNET && !a->model.have_wallet &&
+          !a->model.send->form.to[0].addr[0]);
+    if (a->o->profile != ZW_PROFILE_TESTNET) return;
+    zw_testnet_connect_mock(a, n);
+    zw_testnet_exercise_send(a, n);
+    set_screen(a, ZW_SCREEN_RECEIVE);
+    settle(a);
+    CHECK("Receive shows the testnet wallet's own address",
+          !strcmp(gui_ui_get(a->ui, "receive.address"), ZW_TESTNET_Z) && gui_tree_find(a->tree, "r_copy") >= 0);
+    CHECK("Recovery phrase is enabled and queries the public testnet wallet",
+          zw_phrase_test_open(a) && a->phrase.supported && a->phrase.available);
+    chooser_click(a, "phrase_close");
+    CHECK("Return to launch settings restores the exact mainnet options",
+          click_connection(a, "connection_return") && a->o == launch && !a->model.have_chain);
+    settle(a);
+    CHECK("the original mainnet wallet reconnects",
+          a->model.have_wallet && a->model.port == launch->rpcport && !strcmp(a->model.chain.chain, "main"));
+}
+
+static void zw_testnet_chooser(void)
+{
+    zw_testnet_fixture_env();
+    struct app a;
+    struct node ordinary, testnet;
+    bool ready = app_case_up(&a, &ordinary, "testnet_main");
+    CHECK("testnet chooser mainnet fixture starts", ready);
+    if (ready) {
+        ready = node_start(&testnet, NULL, "testnet_public");
+        CHECK("public testnet mock node starts", ready);
+        if (ready) {
+            struct connection_options connections;
+            ordinary.opt.qa_frames = 1;
+            connection_options_init(&connections, a.o);
+            a.connections = &connections;
+            const char *base = zw_testnet_mock_wallet(&testnet);
+            zw_testnet_round_trip(&a, &testnet);
+            remove_file(base, "zclassic.conf");
+            remove_file(base, "testnet3/.cookie");
+        }
+        node_stop(&testnet);
+    }
+    app_case_down(&a, &ordinary);
+    hermetic_env();
+}
+
+#undef ZW_TESTNET_T
+#undef ZW_TESTNET_Z
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -4632,8 +4809,9 @@ int test_z23wallet(void)
     test_bench_host_memory();
     test_amount();
     test_age_and_version();
-    test_args();
+    zw_test_args();
     test_locate_z23();
+    zw_testnet_z23_discovery();
     test_locate_conf();
     test_legacy_network_flags();
     test_locate_reasons();
@@ -4682,6 +4860,7 @@ int test_z23wallet(void)
     test_payment_link_actions();
     test_receive_payment_request();
     test_connection_chooser();
+    zw_testnet_chooser();
     test_fee_menu();
     zw_phrase_test_dialog();
     test_node_line_send_wording();

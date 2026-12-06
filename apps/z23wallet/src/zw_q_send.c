@@ -460,6 +460,7 @@ static struct zw_sender *sender_new(struct gui_window *win, const struct zw_opti
     struct zw_sender *s = zcl_calloc(1, sizeof(*s), "zw_sender");
     if (!s) return NULL;
     s->opt = *o;
+    s->opt.public_testnet = zw_public_testnet(o);
     s->opt.profile = m->profile == ZW_PROFILE_ZCLASSICD ? ZW_PROFILE_ZCLASSICD : ZW_PROFILE_Z23;
     if (m->requested == ZW_PROFILE_RELEASE2) s->opt.profile = ZW_PROFILE_RELEASE2;
     if (m->datadir[0]) snprintf(s->opt.datadir, sizeof(s->opt.datadir), "%s", m->datadir);

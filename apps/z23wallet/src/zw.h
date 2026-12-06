@@ -26,8 +26,10 @@ enum zw_err {
     ZW_ERR_RPC, ZW_ERR_NOMEM, ZW_ERR_IO, ZW_ERR_SEARCHING
 };
 
-enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD, ZW_PROFILE_RELEASE2 };
-enum zw_connection_choice { ZW_CONNECTION_LAUNCH, ZW_CONNECTION_ALTERNATE, ZW_CONNECTION_LOCAL_ZCLASSICD };
+enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD, ZW_PROFILE_RELEASE2, ZW_PROFILE_TESTNET };
+enum zw_connection_choice {
+    ZW_CONNECTION_LAUNCH, ZW_CONNECTION_ALTERNATE, ZW_CONNECTION_LOCAL_ZCLASSICD, ZW_CONNECTION_PUBLIC_TESTNET
+};
 
 struct zw_options {
     char datadir[ZW_PATH];
@@ -42,7 +44,13 @@ struct zw_options {
     int32_t shot_after_ms, qa_frames;
     bool exit_after_shot, version, help;
     bool export_history; /* The independent CSV worker uses strict, uncached Activity reads. */
+    bool public_testnet; /* A separate worker pinned to the discovered node kind. */
 };
+
+static inline bool zw_public_testnet(const struct zw_options *o)
+{
+    return o->profile == ZW_PROFILE_TESTNET || o->public_testnet;
+}
 
 /* ---- log ---- */
 void zw_log_open(const char *path);
