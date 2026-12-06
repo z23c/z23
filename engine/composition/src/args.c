@@ -61,6 +61,8 @@ void print_usage_all(const char *prog)
     printf("  -gen                Enable mining\n");
     printf("  -txindex            Transaction index\n");
     printf("  -noexplorer         Disable heavy explorer projections (default: on)\n");
+    printf("  -par=<n>            Cap verification workers: 0 or absent = automatic,\n");
+    printf("                      1 = serial, 2..16 caps the proof-check pool threads\n");
     printf("  -tor                Redundant: a build that linked real Tor\n");
     printf("                      (`--version` prints `tor: full`) starts the\n");
     printf("                      hidden service and routes dialling through\n");
@@ -130,7 +132,9 @@ void print_usage_all(const char *prog)
     printf("                      the installer)\n");
     printf("  -site-start=<path>  Make /start on the clearnet HTTPS port redirect\n");
     printf("                      to this path (default: /start is not special)\n");
-    printf("  -profile=<name>     Service profile: full, zclassic-only, explorer, onion-node, legacy-compat\n");
+    printf("  -profile=<name>     Service profile: full, zclassic-only, explorer, onion-node, legacy-compat,\n");
+    printf("                      light (2 GB / 2-core personal node: explorer/store/file service off,\n");
+    printf("                      heavy backfill and telemetry loops skipped, indexing defaulted off)\n");
     printf("  -operator-lane=<name>  Operator lane: canonical, soak, dev, test,\n");
     printf("                      copy, standby. canonical, soak and standby\n");
     printf("                      serve the network, so the Tor escape\n");
@@ -687,13 +691,28 @@ static int args_arm_peer_wiring(const char *arg,
     return ARGS_ARM_TAKEN;
 }
 
+static int args_parse_par_workers(const char *val)
+{
+    /* Strict integer, then the shared clamp: garbage, negatives and
+     * out-of-range values read as 0 (automatic) -- the flag has always
+     * accepted every argv, so the wired version keeps accepting them. */
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(val, &end, 10);
+    if (errno == ERANGE || end == val || *end != '\0' ||
+        v < INT_MIN || v > INT_MAX)
+        v = 0;
+    return app_verify_worker_count((int)v);
+}
+
 static int args_arm_mining_build(const char *arg,
                                  struct args_arm_state *st)
 {
     struct app_context *ctx = st->ctx;
     if (strncmp(arg, "-mineraddress=", 14) == 0) ctx->miner_address = arg+14;
     else if (strncmp(arg, "-genproclimit=", 14) == 0) ctx->gen_threads = atoi(arg+14);
-    else if (strncmp(arg, "-par=", 5) == 0) ctx->par_workers = atoi(arg+5);
+    else if (strncmp(arg, "-par=", 5) == 0)
+        ctx->par_workers = args_parse_par_workers(arg + 5);
     else if (strncmp(arg, "-snapshot=", 10) == 0) ctx->snapshot_dir = arg+10;
     else return ARGS_ARM_NOMATCH;
     return ARGS_ARM_TAKEN;
@@ -1376,6 +1395,11 @@ static int args_resolve_private_listeners(struct app_context *ctx)
  * fail-closed admission check. Returns 0 to continue booting, 1 on a refusal. */
 static int args_admit_options(struct app_context *ctx)
 {
+    /* Post-loop so argv order never matters: -profile=light defaults are
+     * skipped by any explicit flag/env (app_context.c folds each knob),
+     * and -par=N hands its clamped worker count to the pool knobs. */
+    app_context_apply_profile_defaults(ctx);
+    app_context_apply_verify_workers(ctx);
     /* Resolve the -onion-persist default AFTER the whole loop so flag order
      * never matters (-addnode=/-tor/-onion-persist can appear in any
      * order). Only applies when the operator did not name either explicit

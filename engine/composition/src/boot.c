@@ -910,11 +910,14 @@ static bool boot_register_maintenance_services(void)
         .flags = ZCL_SERVICE_OPTIONAL,
     };
     sovereign_promotion_service_register();
+    /* -profile=light: a personal node publishes no consensus bundles. */
+    const bool light = g_boot_app_ctx && g_boot_app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
     return zcl_service_kernel_register(&g_maintenance_kernel, &wallet_backup_spec) &&
            zcl_service_kernel_register(&g_maintenance_kernel, &db_maintenance_spec) &&
            storage_housekeeping_register_service(&g_maintenance_kernel, g_datadir) &&
            zcl_service_kernel_register(&g_maintenance_kernel, &binary_staleness_spec) &&
-           bundle_exporter_register_service(&g_maintenance_kernel, g_datadir) &&
+           (light ||
+            bundle_exporter_register_service(&g_maintenance_kernel, g_datadir)) &&
            boot_register_network_observability_services(
                &g_maintenance_kernel, &g_node_db);
 }

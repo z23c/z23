@@ -22,7 +22,14 @@ enum zcl_runtime_profile {
     ZCL_RUNTIME_ZCLASSIC_ONLY,
     ZCL_RUNTIME_EXPLORER,
     ZCL_RUNTIME_ONION_NODE,
-    ZCL_RUNTIME_LEGACY_COMPAT
+    ZCL_RUNTIME_LEGACY_COMPAT,
+    /* The 2 GB / 2-core personal node (laptop, mini-PC, home node serving
+     * a phone wallet): explorer, store and file-service surfaces off,
+     * telemetry/backfill loops skipped, indexing flags defaulted off --
+     * see app_runtime_profile_has_* and app_context_apply_profile_
+     * defaults(). Appended LAST so every existing profile's numeric
+     * value is unchanged. */
+    ZCL_RUNTIME_LIGHT
 };
 
 enum zcl_operator_lane {
@@ -403,10 +410,15 @@ struct app_context {
     int n_https_alt_domains;
     bool allow_degraded;       /* -allow-degraded : continue past failed post-restore integrity check
                                  * (default false → boot FATALs on broken chain state). */
-    int  par_workers;          /* -par=N : verification-engine worker count.
-                                 * 0 (default) => GetNumCores()-1, clamped >= 1.
-                                 * 1 => serial. ADDITIVE foundation — not yet
-                                 * wired into the staged reducer / consensus path. */
+    int  par_workers;          /* -par=N : verification-worker cap.
+                                 * 0 (default) => automatic sizing; 1 =>
+                                 * serial verification; 2..APP_PAR_WORKERS_
+                                 * MAX caps the proof pre-verification pool
+                                 * (and -par=1 forces the per-block
+                                 * proof/script sweeps onto the serial
+                                 * reference path). Parsed clamped through
+                                 * app_verify_worker_count(); applied by
+                                 * app_context_apply_verify_workers(). */
     const char *load_snapshot_at_own_height; /* -load-snapshot-at-own-height=PATH :
                                  * EXPLICIT-ONLY recovery (NEVER fires on a normal
                                  * boot — NULL unless the operator sets the flag).
@@ -596,6 +608,31 @@ bool app_runtime_profile_has_store(enum zcl_runtime_profile profile);
 bool app_runtime_profile_has_onion(enum zcl_runtime_profile profile,
                                    bool tor_flag);
 bool app_runtime_profile_has_file_service(enum zcl_runtime_profile profile);
+
+/* == -par=N worker-count helper ======================================
+ *
+ * The single clamp every -par consumer shares. Pure: <= 0 answers 0
+ * (meaning "automatic -- size yourself as you always have"), anything
+ * above APP_PAR_WORKERS_MAX answers APP_PAR_WORKERS_MAX (the widest pool
+ * the verification engine can build, validate_work_pool.h's VWP_MAX_
+ * THREADS), and 1..MAX passes through unchanged. args.c normalizes the
+ * parsed argv value through this, and the apply step below hands it to
+ * the pool knobs, so no consumer can see an unclamped count. */
+#define APP_PAR_WORKERS_MAX 16
+int app_verify_worker_count(int par_workers);
+
+/* == -profile=light / -par=N post-parse application =================== *
+ *
+ * Both run AFTER the whole argv loop (args.c's args_admit_options), so
+ * flag order never matters: "-profile=light -txindex=1" and the reverse
+ * parse identically. They fold the profile default into the context and
+ * the environment the owning services read, and touch NOTHING when the
+ * flag they answer to is absent -- a FULL boot is byte-for-byte today.
+ * Each knob is only defaulted when the operator named neither its CLI
+ * flag nor its env var, so an explicit setting always wins. */
+void app_context_apply_profile_defaults(struct app_context *ctx);
+void app_context_apply_verify_workers(const struct app_context *ctx);
+
 const char *app_operator_lane_name(enum zcl_operator_lane lane);
 bool app_operator_lane_parse(const char *name,
                              enum zcl_operator_lane *out);

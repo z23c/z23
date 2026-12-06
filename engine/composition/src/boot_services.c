@@ -150,8 +150,21 @@ struct db_service *boot_db_service(struct boot_svc_ctx *svc)
  * the TU boundary; they stay beside boot_profile_has_file_service. */
 bool boot_profile_has_explorer(const struct app_context *ctx)
 {
-    return !ctx || (!ctx->private_listeners &&
-                    app_runtime_profile_has_explorer(ctx->runtime_profile));
+    if (!ctx)
+        return true;
+    if (ctx->private_listeners)
+        return false;
+    /* -noexplorer / -explorer=0 is the off switch for EVERY explorer
+     * surface, not just the catchup projections (the callers below are
+     * the HODL history filler, the API cache and the HTTPS listener;
+     * boot_configure_explorer_index folds the same flag in for the
+     * catchup walk). -profile=light flips the DEFAULT to off; an
+     * explicit -explorer re-enables it on top of the light profile. */
+    if (ctx->runtime_profile == ZCL_RUNTIME_LIGHT)
+        return GetBoolArg("-explorer", false);
+    if (!GetBoolArg("-explorer", true))
+        return false;
+    return app_runtime_profile_has_explorer(ctx->runtime_profile);
 }
 static void boot_configure_explorer_index(const struct app_context *ctx)
 {
@@ -252,8 +265,36 @@ static bool boot_register_network_services(struct boot_svc_ctx *svc)
     return zcl_service_kernel_register(&svc->network_kernel, &connman_spec);
 }
 
+/* The runtime monitors. Soak attestation and canary watch are fleet
+ * evidence a -profile=light personal node does not produce, so the light
+ * gate skips them; everything else registers on every profile. */
+static bool boot_register_runtime_monitors(struct boot_svc_ctx *svc,
+                                           bool light)
+{
+    if (!boot_utxo_parity_register(svc) ||
+        (!light && !boot_soak_attestation_register(svc)) ||
+        (!light && !boot_canary_watch_register(svc)) ||
+        !boot_mem_pressure_register(svc) ||
+        !boot_utxo_mirror_sync_register(svc) ||
+        !boot_supervisor_backstop_register(svc) ||
+        !boot_segment_sealer_register(svc) ||
+        !boot_configured_sync_probe_register(svc))
+        return false;
+
+    /* Register the node.db-writing payment worker last so reverse-order
+     * runtime shutdown signals and joins it before any other runtime stop.
+     * The entire runtime kernel drains before DB/WAL/state release. */
+    return boot_register_store_payment_runtime(svc);
+}
+
 static bool boot_register_runtime_services(struct boot_svc_ctx *svc)
 {
+    /* -profile=light: skip the telemetry/attestation trio (header probe,
+     * soak attestation, canary watch) so a 2-core personal node's few
+     * threads stay on sync and wallet work. FULL boots register exactly
+     * what they did before. */
+    const bool light = svc->app_ctx &&
+        svc->app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
     const struct zcl_service_spec specs[] = {
         {
             .name = "bg_validation",
@@ -266,13 +307,6 @@ static bool boot_register_runtime_services(struct boot_svc_ctx *svc)
             .name = "bg_hash_verify",
             .start = boot_bg_hash_verify_start,
             .stop = boot_bg_hash_verify_stop,
-            .ctx = svc,
-            .flags = ZCL_SERVICE_OPTIONAL,
-        },
-        {
-            .name = "header_probe",
-            .start = boot_header_probe_start,
-            .stop = boot_header_probe_stop,
             .ctx = svc,
             .flags = ZCL_SERVICE_OPTIONAL,
         },
@@ -317,20 +351,22 @@ static bool boot_register_runtime_services(struct boot_svc_ctx *svc)
         if (!zcl_service_kernel_register(&svc->runtime_kernel, &specs[i]))
             return false;
     }
-    if (!boot_utxo_parity_register(svc) ||
-        !boot_soak_attestation_register(svc) ||
-        !boot_canary_watch_register(svc) ||
-        !boot_mem_pressure_register(svc) ||
-        !boot_utxo_mirror_sync_register(svc) ||
-        !boot_supervisor_backstop_register(svc) ||
-        !boot_segment_sealer_register(svc) ||
-        !boot_configured_sync_probe_register(svc))
-        return false;
-
-    /* Register the node.db-writing payment worker last so reverse-order
-     * runtime shutdown signals and joins it before any other runtime stop.
-     * The entire runtime kernel drains before DB/WAL/state release. */
-    return boot_register_store_payment_runtime(svc);
+    /* header_probe (the 127.0.0.1:8232 self-probe) sits OUTSIDE the spec
+     * table above so the light gate can skip it without touching the
+     * spec array the other services share. */
+    if (!light) {
+        const struct zcl_service_spec header_probe_spec = {
+            .name = "header_probe",
+            .start = boot_header_probe_start,
+            .stop = boot_header_probe_stop,
+            .ctx = svc,
+            .flags = ZCL_SERVICE_OPTIONAL,
+        };
+        if (!zcl_service_kernel_register(&svc->runtime_kernel,
+                                         &header_probe_spec))
+            return false;
+    }
+    return boot_register_runtime_monitors(svc, light);
 }
 
 bool boot_running(const struct boot_svc_ctx *svc)
@@ -427,7 +463,24 @@ static void boot_register_core_liveness_and_reducer(
     condition_registry_register_all();
     invariant_sentinel_register(); /* fail-loud validation pack sweeps (also arms the authority/projection audit) */
     op_return_backfill_set_datadir(svc->datadir);
-    op_return_backfill_register(); zslp_ledger_backfill_register(); address_index_service_register(); txindex_projection_service_register(); /* projection backfills to H*: op_return + zslp_ledger (always) + -addressindex/-txindex (opt-in, no-op when off) */
+    /* Projection backfills to H*: op_return + zslp_ledger (always on a
+     * FULL boot) and -addressindex/-txindex (flag-gated inside their
+     * register functions). -profile=light defaults all four OFF -- a
+     * personal node serves a wallet, not a projection backfill -- while
+     * an explicit -addressindex/-txindex still registers, whatever the
+     * argv order, because the register call is skipped only when the
+     * flag is absent. */
+    const bool light_backfills =
+        svc->app_ctx &&
+        svc->app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
+    if (!light_backfills) {
+        op_return_backfill_register();
+        zslp_ledger_backfill_register();
+    }
+    if (!light_backfills || GetArg("-addressindex", NULL))
+        address_index_service_register();
+    if (!light_backfills || GetArg("-txindex", NULL))
+        txindex_projection_service_register();
     t_clr = boot_mark_step(t_clr, "svc.clr.register_contracts", "svc.clr.build_fabric");
     struct zcl_result build_runtime = build_fabric_runtime_register(svc->app_ctx->build_worker, svc->datadir); if (!build_runtime.ok) LOG_WARN("build_fabric", "%s", build_runtime.message);
     t_clr = boot_mark_step(t_clr, "svc.clr.build_fabric", "svc.clr.register_contracts_rest");
@@ -753,7 +806,13 @@ static void boot_start_nat_probe(struct boot_svc_ctx *svc, const struct app_cont
 
 static void boot_start_background_workers(struct boot_svc_ctx *svc)
 {
-    if (svc->want_address_backfill) {
+    /* -profile=light: the address-aggregation backfill is explorer-side
+     * bulk work over the whole UTXO set; a personal node skips it (an
+     * explicit -addressindex still registers its own supervised backfill
+     * above). */
+    const bool light = svc->app_ctx &&
+        svc->app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
+    if (svc->want_address_backfill && !light) {
         /* Re-enabled: SIGSEGV was caused by SQLite memory pressure from
          * a single massive GROUP BY over 1.3M UTXOs with 256MB mmap.
          * Fixed by batching per-address with bounded memory. */

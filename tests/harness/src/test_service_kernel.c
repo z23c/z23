@@ -485,6 +485,8 @@ static int test_runtime_profile_parse(void)
         ASSERT_EQ((int)profile, (int)ZCL_RUNTIME_ONION_NODE);
         ASSERT(app_runtime_profile_parse("legacy-compat", &profile));
         ASSERT_EQ((int)profile, (int)ZCL_RUNTIME_LEGACY_COMPAT);
+        ASSERT(app_runtime_profile_parse("light", &profile));
+        ASSERT_EQ((int)profile, (int)ZCL_RUNTIME_LIGHT);
         ASSERT(!app_runtime_profile_parse("unknown", &profile));
         ASSERT(strcmp(app_runtime_profile_name(ZCL_RUNTIME_ZCLASSIC_ONLY),
                       "zclassic-only") == 0);
@@ -507,6 +509,26 @@ static int test_runtime_profile_zclassic_only_capabilities(void)
             ZCL_RUNTIME_ZCLASSIC_ONLY, false));
         ASSERT(app_runtime_profile_has_onion(
             ZCL_RUNTIME_ZCLASSIC_ONLY, true));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_runtime_profile_light_capabilities(void)
+{
+    int failures = 0;
+    TEST("runtime profile: light is the personal-node profile") {
+        ASSERT(!app_runtime_profile_has_explorer(ZCL_RUNTIME_LIGHT));
+        ASSERT(!app_runtime_profile_has_store(ZCL_RUNTIME_LIGHT));
+        ASSERT(!app_runtime_profile_has_file_service(
+            ZCL_RUNTIME_LIGHT));
+        /* The onion still follows the Tor flag: a phone wallet reaches a
+         * light home node through its onion service, so the profile must
+         * not silently turn that path off. */
+        ASSERT(!app_runtime_profile_has_onion(ZCL_RUNTIME_LIGHT, false));
+        ASSERT(app_runtime_profile_has_onion(ZCL_RUNTIME_LIGHT, true));
+        ASSERT(strcmp(app_runtime_profile_name(ZCL_RUNTIME_LIGHT),
+                      "light") == 0);
         PASS();
     } _test_next:;
     return failures;
@@ -551,6 +573,7 @@ int test_service_kernel(void)
     failures += test_service_kernel_optional_failures();
     failures += test_runtime_profile_parse();
     failures += test_runtime_profile_zclassic_only_capabilities();
+    failures += test_runtime_profile_light_capabilities();
     failures += test_runtime_profile_app_surface_capabilities();
     return failures;
 }

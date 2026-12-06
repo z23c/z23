@@ -3,6 +3,8 @@
 #include "config/boot.h"
 
 #include "base/compiler.h"
+#include "platform/environment_compat.h"
+#include "util/util.h"              /* GetArg/GetBoolArg: explicit-flag wins */
 #include "wallet/wallet_keystore.h"
 
 #include <stdint.h>
@@ -30,7 +32,7 @@ void app_context_defaults(struct app_context *ctx)
     ctx->sv_lookahead = false;
     ctx->runtime_profile = ZCL_RUNTIME_FULL;
     ctx->operator_lane = ZCL_OPERATOR_LANE_UNKNOWN;
-    ctx->par_workers = 0;   /* 0 => verify engine sizes to GetNumCores()-1 */
+    ctx->par_workers = 0;   /* 0 => automatic worker sizing (the default) */
     ctx->full_fold_target = -1;   /* no pin: -full-fold arms at the header tip */
 }
 
@@ -47,6 +49,8 @@ const char *app_runtime_profile_name(enum zcl_runtime_profile profile)
         return "onion-node";
     case ZCL_RUNTIME_LEGACY_COMPAT:
         return "legacy-compat";
+    case ZCL_RUNTIME_LIGHT:
+        return "light";
     default:
         return "unknown";
     }
@@ -80,6 +84,10 @@ bool app_runtime_profile_parse(const char *name,
         *out = ZCL_RUNTIME_LEGACY_COMPAT;
         return true;
     }
+    if (strcmp(name, "light") == 0) {
+        *out = ZCL_RUNTIME_LIGHT;
+        return true;
+    }
     return false;
 }
 
@@ -89,7 +97,7 @@ bool app_runtime_profile_parse(const char *name,
 const char *app_runtime_profile_accepted_csv(void)
 {
     return "full, zclassic-only (alias: zclassic), explorer, "
-           "onion-node (alias: onion), legacy-compat (alias: legacy)";
+           "onion-node (alias: onion), legacy-compat (alias: legacy), light";
 }
 
 /* ── Tor build identity (see config/boot.h) ─────────────────────────
@@ -219,6 +227,76 @@ bool app_runtime_profile_has_file_service(enum zcl_runtime_profile profile)
     return profile == ZCL_RUNTIME_FULL ||
            profile == ZCL_RUNTIME_ONION_NODE ||
            profile == ZCL_RUNTIME_LEGACY_COMPAT;
+}
+
+/* == -par=N worker-count helper (config/boot.h contract) ============= */
+
+int app_verify_worker_count(int par_workers)
+{
+    if (par_workers <= 0)
+        return 0;
+    if (par_workers > APP_PAR_WORKERS_MAX)
+        return APP_PAR_WORKERS_MAX;
+    return par_workers;
+}
+
+/* == -profile=light / -par=N application (config/boot.h contract) ===== */
+
+/* Default one env-mode knob for the light profile: only when the operator
+ * named neither the CLI flag (args table) nor the env var itself, so an
+ * explicit setting always wins over the profile default, whatever the
+ * argv order. Helper for app_context_apply_profile_defaults(). */
+static void app_profile_env_default(const struct app_context *ctx,
+                                    const char *flag, const char *env,
+                                    const char *value)
+{
+    if (ctx->runtime_profile != ZCL_RUNTIME_LIGHT)
+        return;
+    if (!GetArg(flag, NULL) && !getenv(env))
+        platform_environment_set(env, value, 1);
+}
+
+void app_context_apply_profile_defaults(struct app_context *ctx)
+{
+    if (!ctx || ctx->runtime_profile != ZCL_RUNTIME_LIGHT)
+        return;
+    /* No on-spelling exists for either switch, so defaulting them on for
+     * the personal-node profile cannot contradict an explicit flag. */
+    ctx->no_bg_validation = true;
+    ctx->no_portmap = true;
+    app_profile_env_default(ctx, "-bodyhistorybackfill",
+                            "ZCL_BODY_HISTORY_BACKFILL_MODE", "off");
+    app_profile_env_default(ctx, "-utxomirror",
+                            "ZCL_UTXO_MIRROR_MODE", "off");
+    app_profile_env_default(ctx, "-legacyoracle",
+                            "ZCL_LEGACY_ORACLE_MODE", "off");
+    app_profile_env_default(ctx, "-netcrawl",
+                            "ZCL_NETWORK_CRAWLER", "0");
+}
+
+void app_context_apply_verify_workers(const struct app_context *ctx)
+{
+    if (!ctx || ctx->par_workers <= 0)
+        return;
+    /* The proof pre-verification pool (engine/jobs/src/pv_lookahead.c)
+     * sizes itself from ZCL_PV_WORKERS, clamped 1..16 there; par_workers
+     * is already normalized to that range by app_verify_worker_count(). */
+    if (!getenv("ZCL_PV_WORKERS")) {
+        char n[8];
+        snprintf(n, sizeof(n), "%d", ctx->par_workers);
+        platform_environment_set("ZCL_PV_WORKERS", n, 1);
+    }
+    /* -par=1 is the serial spelling: push each per-block sweep's parallel
+     * threshold past any real block (both readers clamp at 1000000), so
+     * proof and script validation keep the serial reference path. */
+    if (ctx->par_workers == 1) {
+        if (!getenv("ZCL_PV_PARALLEL_MIN_SHIELDED"))
+            platform_environment_set("ZCL_PV_PARALLEL_MIN_SHIELDED",
+                                     "1000000", 1);
+        if (!getenv("ZCL_SV_PARALLEL_MIN_INPUTS"))
+            platform_environment_set("ZCL_SV_PARALLEL_MIN_INPUTS",
+                                     "1000000", 1);
+    }
 }
 
 const char *app_operator_lane_name(enum zcl_operator_lane lane)

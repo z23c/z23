@@ -7,6 +7,7 @@
  * boot service table stays under the file-size ceiling. */
 
 #include "config/boot_network_monitor.h"
+#include "config/boot_internal.h"   /* boot_active_svc: the -profile=light gate */
 
 #include "kernel/service_kernel.h"
 #include "models/database.h"
@@ -19,9 +20,26 @@
 
 #include <stdio.h>
 
+/* -profile=light: this family (network_monitor sampler, whole-network
+ * crawler, mesh observation sampler/collector) is fleet observability.
+ * A 2 GB / 2-core personal node skips all three so its threads stay on
+ * sync and wallet work. The gate reads the live boot service context
+ * (app_init_services has wired svc->app_ctx before maintenance services
+ * start); a FULL boot is unchanged. */
+static bool boot_network_observability_light(void)
+{
+    const struct boot_svc_ctx *svc = boot_active_svc();
+    return svc && svc->app_ctx &&
+           svc->app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
+}
+
 static bool boot_network_monitor_service_start(void *ctx)
 {
     struct node_db *db = ctx;
+    if (boot_network_observability_light()) {
+        printf("Network monitor: off (-profile=light)\n");
+        return true;
+    }
     struct network_monitor_config cfg;
     network_monitor_config_defaults(&cfg);
     struct zcl_result nr =
@@ -65,6 +83,10 @@ bool boot_register_network_monitor_service(struct zcl_service_kernel *k,
 static bool boot_network_crawler_service_start(void *ctx)
 {
     (void)ctx;
+    if (boot_network_observability_light()) {
+        printf("Network crawler: off (-profile=light)\n");
+        return true;
+    }
     struct connman *cm = sync_monitor_connman();
     struct addr_man *am = cm ? connman_addrman(cm) : NULL;
     /* A NULL addrman is not a boot failure: the crawler worker still registers
@@ -112,6 +134,10 @@ bool boot_register_network_crawler_service(struct zcl_service_kernel *k)
 static bool boot_mesh_observation_service_start(void *ctx)
 {
     (void)ctx;
+    if (boot_network_observability_light()) {
+        printf("Mesh observation: off (-profile=light)\n");
+        return true;
+    }
     struct zcl_result sampler = mesh_observation_register_sampler();
     struct zcl_result collector = mesh_observation_collect_register();
     if (!sampler.ok)

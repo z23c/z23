@@ -3,6 +3,7 @@
 #include "test/test_core.h"
 
 #include "config/boot.h"
+#include "config/boot_internal.h"   /* boot_profile_has_explorer: -noexplorer/-profile=light gate */
 #include "config/args.h"
 #include "config/command_catalog.h"
 #include "command/cli_render.h"
@@ -18,6 +19,7 @@
 #include "net/onion_v3_address.h"
 #include "rpc/legacy_rpc_client.h"
 #include "services/mesh_observation.h"
+#include "platform/environment_compat.h"
 #include "util/util.h"
 
 #include <stdio.h>
@@ -838,6 +840,7 @@ static int app_context_check_profile_parse(void)
         { "onion-node", ZCL_RUNTIME_ONION_NODE },
         { "legacy", ZCL_RUNTIME_LEGACY_COMPAT },
         { "legacy-compat", ZCL_RUNTIME_LEGACY_COMPAT },
+        { "light", ZCL_RUNTIME_LIGHT },
     };
 
     for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
@@ -863,6 +866,8 @@ static int app_context_check_profile_names(void)
                         "explorer") == 0 &&
                  strcmp(app_runtime_profile_name(ZCL_RUNTIME_ONION_NODE),
                         "onion-node") == 0 &&
+                 strcmp(app_runtime_profile_name(ZCL_RUNTIME_LIGHT),
+                        "light") == 0 &&
                  strcmp(app_runtime_profile_name(ZCL_RUNTIME_LEGACY_COMPAT),
                         "legacy-compat") == 0 &&
                  strcmp(app_runtime_profile_name((enum zcl_runtime_profile)999),
@@ -965,6 +970,18 @@ static bool app_context_surfaces_onion_legacy(void)
            app_runtime_profile_has_file_service(ZCL_RUNTIME_LEGACY_COMPAT);
 }
 
+/* The light personal node: explorer/store/file-service surfaces off (the
+ * phone wallet reaches it through P2P/RPC/onion, not through them), while
+ * the onion answer still follows the Tor flag like every other profile. */
+static bool app_context_surfaces_light(void)
+{
+    return !app_runtime_profile_has_explorer(ZCL_RUNTIME_LIGHT) &&
+           !app_runtime_profile_has_store(ZCL_RUNTIME_LIGHT) &&
+           !app_runtime_profile_has_file_service(ZCL_RUNTIME_LIGHT) &&
+           !app_runtime_profile_has_onion(ZCL_RUNTIME_LIGHT, false) &&
+           app_runtime_profile_has_onion(ZCL_RUNTIME_LIGHT, true);
+}
+
 static int app_context_check_profile_surfaces(void)
 {
     int failures = 0;
@@ -972,6 +989,314 @@ static int app_context_check_profile_surfaces(void)
     APPCTX_CHECK("application profiles expose expected surfaces",
                  app_context_surfaces_full_explorer() &&
                  app_context_surfaces_onion_legacy());
+    APPCTX_CHECK("the light profile keeps explorer/store/file service off",
+                 app_context_surfaces_light());
+    return failures;
+}
+
+/* == -profile=light / -noexplorer / -par=N argv behavior ============= */
+
+/* Every environment knob the light defaults and -par write (or a test of
+ * theirs may read), so one helper can scrub and restore them all. */
+static const char *const k_appctx_profile_envs[] = {
+    "ZCL_BODY_HISTORY_BACKFILL_MODE",
+    "ZCL_UTXO_MIRROR_MODE",
+    "ZCL_LEGACY_ORACLE_MODE",
+    "ZCL_NETWORK_CRAWLER",
+    "ZCL_PV_WORKERS",
+    "ZCL_PV_PARALLEL_MIN_SHIELDED",
+    "ZCL_SV_PARALLEL_MIN_INPUTS",
+    "ZCL_NO_PORTMAP",
+};
+#define APPCTX_PROFILE_ENV_COUNT \
+    (sizeof(k_appctx_profile_envs) / sizeof(k_appctx_profile_envs[0]))
+
+/* Windows has no unsetenv(); dropping the CRT variable is _putenv_s(name,""). */
+static void appctx_env_unset(const char *name)
+{
+#if defined(_WIN32)
+    (void)platform_environment_set(name, "", 1);
+#else
+    (void)unsetenv(name);
+#endif
+}
+
+/* Drop every knob this suite writes, so one parse cannot observe a
+ * previous parse's defaults (each case starts from a clean slate). */
+static void appctx_env_clear(void)
+{
+    for (size_t i = 0; i < APPCTX_PROFILE_ENV_COUNT; i++)
+        appctx_env_unset(k_appctx_profile_envs[i]);
+}
+
+struct appctx_env_save {
+    char saved[APPCTX_PROFILE_ENV_COUNT][64];
+    bool present[APPCTX_PROFILE_ENV_COUNT];
+};
+
+static void appctx_env_scrub(struct appctx_env_save *keep)
+{
+    for (size_t i = 0; i < APPCTX_PROFILE_ENV_COUNT; i++) {
+        const char *v = getenv(k_appctx_profile_envs[i]);
+        keep->present[i] = v != NULL;
+        snprintf(keep->saved[i], sizeof(keep->saved[i]), "%s",
+                 v ? v : "");
+        appctx_env_unset(k_appctx_profile_envs[i]);
+    }
+}
+
+static void appctx_env_restore(const struct appctx_env_save *keep)
+{
+    for (size_t i = 0; i < APPCTX_PROFILE_ENV_COUNT; i++) {
+        if (keep->present[i])
+            (void)platform_environment_set(k_appctx_profile_envs[i],
+                                           keep->saved[i], 1);
+        else
+            appctx_env_unset(k_appctx_profile_envs[i]);
+    }
+}
+
+/* Parse a full node argv the way main.c does: the args table first, then
+ * the composition ladder (so GetArg/GetBoolArg reflect THIS argv). */
+static int appctx_parse_profile(char **argv, int argc, struct app_context *ctx)
+{
+    bool show_metrics = false;
+    ParseParameters(argc, (const char *const *)argv);
+    app_context_defaults(ctx);
+    return args_parse_node_options(argc, argv, ctx, &show_metrics);
+}
+
+static bool appctx_env_is(const char *name, const char *want)
+{
+    const char *v = getenv(name);
+    return v != NULL && strcmp(v, want) == 0;
+}
+
+/* One case per check family: the failure label is function-scoped, so
+ * each TEST block below lives in its own function. */
+
+static int appctx_light_defaults_applied(void)
+{
+    int failures = 0;
+    char *argv[] = { "z23", "-profile=light" };
+    struct app_context ctx;
+    bool ok = appctx_parse_profile(argv, 2, &ctx) == -1;
+    ok = ok && ctx.runtime_profile == ZCL_RUNTIME_LIGHT;
+    ok = ok && ctx.no_bg_validation && ctx.no_portmap;
+    ok = ok && appctx_env_is("ZCL_BODY_HISTORY_BACKFILL_MODE", "off");
+    ok = ok && appctx_env_is("ZCL_UTXO_MIRROR_MODE", "off");
+    ok = ok && appctx_env_is("ZCL_LEGACY_ORACLE_MODE", "off");
+    ok = ok && appctx_env_is("ZCL_NETWORK_CRAWLER", "0");
+    ok = ok && !boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("-profile=light applies the lightweight defaults", ok);
+    return failures;
+}
+
+static int appctx_light_leaves_full_untouched(void)
+{
+    int failures = 0;
+    char *argv[] = { "z23", "-profile=full" };
+    struct app_context ctx;
+    appctx_env_clear();  /* the light case above left its defaults behind */
+    bool ok = appctx_parse_profile(argv, 2, &ctx) == -1;
+    ok = ok && ctx.runtime_profile == ZCL_RUNTIME_FULL;
+    ok = ok && !ctx.no_bg_validation && !ctx.no_portmap;
+    ok = ok && getenv("ZCL_BODY_HISTORY_BACKFILL_MODE") == NULL &&
+           getenv("ZCL_UTXO_MIRROR_MODE") == NULL &&
+           getenv("ZCL_LEGACY_ORACLE_MODE") == NULL &&
+           getenv("ZCL_NETWORK_CRAWLER") == NULL;
+    ok = ok && boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("a full boot keeps every default it had today", ok);
+    return failures;
+}
+
+static int appctx_light_explicit_flags_win(void)
+{
+    int failures = 0;
+    struct app_context ctx;
+    char *flag_first[] = { "z23", "-profile=light", "-txindex=1" };
+    char *flag_last[] = { "z23", "-txindex=1", "-profile=light" };
+    char *mode[] = { "z23", "-profile=light",
+                     "-bodyhistorybackfill=throttled" };
+    char *explorer[] = { "z23", "-profile=light", "-explorer" };
+
+    bool order = appctx_parse_profile(flag_first, 3, &ctx) == -1 &&
+        GetBoolArg("-txindex", false) &&
+        appctx_parse_profile(flag_last, 3, &ctx) == -1 &&
+        GetBoolArg("-txindex", false) &&
+        ctx.runtime_profile == ZCL_RUNTIME_LIGHT;
+    APPCTX_CHECK("an explicit -txindex=1 beats the light default in any "
+                 "argv order", order);
+
+    bool kept = appctx_parse_profile(mode, 3, &ctx) == -1 &&
+        appctx_env_is("ZCL_BODY_HISTORY_BACKFILL_MODE", "throttled");
+    APPCTX_CHECK("an explicit -bodyhistorybackfill beats the light default",
+                 kept);
+
+    bool explorer_on = appctx_parse_profile(explorer, 3, &ctx) == -1 &&
+        boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("an explicit -explorer re-enables the light explorer",
+                 explorer_on);
+    return failures;
+}
+
+static int appctx_noexplorer_gates_predicates(void)
+{
+    int failures = 0;
+    struct app_context ctx;
+    char *off[] = { "z23", "-noexplorer" };
+    char *off_eq[] = { "z23", "-explorer=0" };
+    char *on_eq[] = { "z23", "-explorer=1" };
+    char *plain[] = { "z23" };
+
+    bool off_ok = appctx_parse_profile(off, 2, &ctx) == -1 &&
+        !boot_profile_has_explorer(&ctx);
+    /* The catchup projections read the same flag through the table, so
+     * the operator's one off switch covers them too. */
+    bool flag_reads_off = !GetBoolArg("-explorer", true);
+    bool off_eq_ok = appctx_parse_profile(off_eq, 2, &ctx) == -1 &&
+        !boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("-noexplorer and -explorer=0 both turn every explorer "
+                 "predicate off", off_ok && flag_reads_off && off_eq_ok);
+
+    bool on_eq_ok = appctx_parse_profile(on_eq, 2, &ctx) == -1 &&
+        boot_profile_has_explorer(&ctx);
+    bool plain_ok = appctx_parse_profile(plain, 1, &ctx) == -1 &&
+        boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("the default and -explorer=1 keep the explorer on",
+                 on_eq_ok && plain_ok);
+    return failures;
+}
+
+static bool appctx_par_case(const char *value, int want)
+{
+    char flag[32];
+    char *argv[2] = { "z23", NULL };
+    int argc = 1;
+    if (value) {
+        snprintf(flag, sizeof(flag), "-par=%s", value);
+        argv[1] = flag;
+        argc = 2;
+    }
+    struct app_context ctx;
+    return appctx_parse_profile(argv, argc, &ctx) == -1 &&
+        ctx.par_workers == want;
+}
+
+static int appctx_par_workers_parse_and_clamp(void)
+{
+    int failures = 0;
+    /* NULL = the flag is absent entirely. Garbage, negatives and
+     * out-of-int-range values read as 0 (automatic); 999 clamps to
+     * APP_PAR_WORKERS_MAX. */
+    static const struct {
+        const char *value;
+        int want;
+    } rows[] = {
+        { "1", 1 },
+        { "2", 2 },
+        { "0", 0 },
+        { "-5", 0 },
+        { "banana", 0 },
+        { "999", APP_PAR_WORKERS_MAX },
+        { "2147483648", 0 },
+        { NULL, 0 },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
+        ok = ok && appctx_par_case(rows[i].value, rows[i].want);
+    APPCTX_CHECK("-par=N parses and clamps to 0..APP_PAR_WORKERS_MAX", ok);
+    return failures;
+}
+
+static int appctx_par_helper_clamps(void)
+{
+    int failures = 0;
+    bool ok = app_verify_worker_count(0) == 0 &&
+              app_verify_worker_count(-3) == 0 &&
+              app_verify_worker_count(1) == 1 &&
+              app_verify_worker_count(8) == 8 &&
+              app_verify_worker_count(APP_PAR_WORKERS_MAX) ==
+                  APP_PAR_WORKERS_MAX &&
+              app_verify_worker_count(APP_PAR_WORKERS_MAX + 1) ==
+                  APP_PAR_WORKERS_MAX &&
+              app_verify_worker_count(999) == APP_PAR_WORKERS_MAX;
+    APPCTX_CHECK("the worker-count helper clamps every input", ok);
+    return failures;
+}
+
+static int appctx_par_env_honored(void)
+{
+    int failures = 0;
+    struct app_context ctx;
+    char *one[] = { "z23", "-par=1" };
+    char *two[] = { "z23", "-par=2" };
+    char *huge[] = { "z23", "-par=999" };
+    char *absent[] = { "z23" };
+
+    appctx_env_clear();
+    bool one_ok = appctx_parse_profile(one, 2, &ctx) == -1 &&
+        appctx_env_is("ZCL_PV_WORKERS", "1") &&
+        appctx_env_is("ZCL_PV_PARALLEL_MIN_SHIELDED", "1000000") &&
+        appctx_env_is("ZCL_SV_PARALLEL_MIN_INPUTS", "1000000");
+    APPCTX_CHECK("-par=1 caps the pool at one worker and forces the "
+                 "serial sweep thresholds", one_ok);
+
+    appctx_env_clear();
+    bool two_ok = appctx_parse_profile(two, 2, &ctx) == -1 &&
+        appctx_env_is("ZCL_PV_WORKERS", "2") &&
+        getenv("ZCL_PV_PARALLEL_MIN_SHIELDED") == NULL &&
+        getenv("ZCL_SV_PARALLEL_MIN_INPUTS") == NULL;
+    APPCTX_CHECK("-par=2 caps the pool without forcing serial sweeps", two_ok);
+
+    appctx_env_clear();
+    bool huge_ok = appctx_parse_profile(huge, 2, &ctx) == -1 &&
+        appctx_env_is("ZCL_PV_WORKERS", "16");
+    APPCTX_CHECK("-par=999 hands the pool the clamped helper value", huge_ok);
+
+    appctx_env_clear();
+    bool absent_ok = appctx_parse_profile(absent, 1, &ctx) == -1 &&
+        getenv("ZCL_PV_WORKERS") == NULL;
+    APPCTX_CHECK("no -par leaves the pool knobs untouched", absent_ok);
+
+    appctx_env_clear();
+    (void)platform_environment_set("ZCL_PV_WORKERS", "3", 1);
+    char *two_again[] = { "z23", "-par=2" };
+    bool shell_wins = appctx_parse_profile(two_again, 2, &ctx) == -1 &&
+        appctx_env_is("ZCL_PV_WORKERS", "3");
+    APPCTX_CHECK("an operator's exported ZCL_PV_WORKERS beats -par",
+                 shell_wins);
+    return failures;
+}
+
+static int test_runtime_profile_light_argv(void)
+{
+    struct appctx_env_save keep;
+    int failures = 0;
+    appctx_env_scrub(&keep);
+    failures += appctx_light_defaults_applied();
+    failures += appctx_light_leaves_full_untouched();
+    failures += appctx_light_explicit_flags_win();
+    failures += appctx_noexplorer_gates_predicates();
+    appctx_env_restore(&keep);
+
+    char *clear[] = { "z23" };
+    ParseParameters(1, (const char *const *)clear);
+    return failures;
+}
+
+static int test_par_workers(void)
+{
+    struct appctx_env_save keep;
+    int failures = 0;
+    appctx_env_scrub(&keep);
+    failures += appctx_par_workers_parse_and_clamp();
+    failures += appctx_par_helper_clamps();
+    failures += appctx_par_env_honored();
+    appctx_env_restore(&keep);
+
+    char *clear[] = { "z23" };
+    ParseParameters(1, (const char *const *)clear);
     return failures;
 }
 
@@ -1607,6 +1932,8 @@ int test_app_context(void)
     failures += app_context_check_lane_names();
     failures += app_context_check_zclassic_lean();
     failures += app_context_check_profile_surfaces();
+    failures += test_runtime_profile_light_argv();
+    failures += test_par_workers();
     failures += test_app_context_tor_policy();
     failures += test_nonmainnet_legacy_import_default();
     failures += test_network_selectors();
