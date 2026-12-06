@@ -347,22 +347,77 @@ static int aop_header_cb(const char *h, void *vctx)
     return aop_add_impls(e, libdir, stem);
 }
 
-static int aop_index_dir(struct aop_ctx *c, const char *dir)
+enum { AOP_INDEX_JOBS = 8 };
+
+static int aop_index_pipe(FILE *pipe, const char *cmd, struct aop_ctx *c)
 {
-    char spec[RS_PATH * 2], q[RS_PATH * 2 + 8], cmd[RS_PATH * 2 + 64];
-    if (ovf(snprintf(spec, sizeof spec, "%s/include/*.h", dir), sizeof spec)
-        || sh_single_quote(spec, q, sizeof q)
-        || ovf(snprintf(cmd, sizeof cmd, "git ls-files -z -- %s", q), sizeof cmd))
-        return 2;
-    return each_zpath(cmd, aop_header_cb, c);
+    char *buf = NULL;
+    size_t cap = 0;
+    int rc = 0;
+    ssize_t n;
+    while ((n = getdelim(&buf, &cap, '\0', pipe)) >= 0) {
+        if (n <= 0 || buf[0] == '\0')
+            continue;
+        rc = aop_header_cb(buf, c);
+        if (rc != 0)
+            break;
+    }
+    if (rc == 0 && ferror(pipe))
+        rc = die("z23-lint: read failed (%s)\n", cmd);
+    free(buf);
+    int st = pclose(pipe);
+    if (rc != 0)
+        return rc;
+    return cmd_done(cmd, st, 0);
+}
+
+static int aop_index_batch(struct aop_ctx *c, char *const *dirs, size_t n)
+{
+    char cmd[AOP_INDEX_JOBS][RS_PATH * 2 + 64];
+    FILE *pipe[AOP_INDEX_JOBS] = { 0 };
+    size_t launched = 0, done = 0;
+    int rc = 0, deferred = 0, popen_failed = 0;
+    for (size_t i = 0; i < n; i++) {
+        char spec[RS_PATH * 2], q[RS_PATH * 2 + 8];
+        if (ovf(snprintf(spec, sizeof spec, "%s/include/*.h", dirs[i]),
+                sizeof spec)
+            || sh_single_quote(spec, q, sizeof q)
+            || ovf(snprintf(cmd[i], sizeof cmd[i], "git ls-files -z -- %s", q),
+                   sizeof cmd[i])) {
+            deferred = 2;
+            break;
+        }
+        pipe[i] = popen(cmd[i], "r");
+        if (!pipe[i]) {
+            deferred = 2;
+            popen_failed = 1;
+            break;
+        }
+        launched++;
+    }
+    while (done < launched && rc == 0) {
+        rc = aop_index_pipe(pipe[done], cmd[done], c);
+        pipe[done] = NULL;
+        done++;
+    }
+    for (size_t i = done; i < launched; i++)
+        if (pipe[i])
+            (void)pclose(pipe[i]);
+    if (rc)
+        return rc;
+    if (popen_failed)
+        return die("z23-lint: popen failed (%s)\n", cmd[launched]);
+    return deferred;
 }
 
 static int aop_build_index(struct aop_ctx *c)
 {
     struct aop_vec dirs = { 0 };
     int rc = aop_module_dirs(&dirs);
-    for (size_t i = 0; rc == 0 && i < dirs.n; i++)
-        rc = aop_index_dir(c, dirs.v[i]);
+    for (size_t i = 0; rc == 0 && i < dirs.n; i += AOP_INDEX_JOBS) {
+        size_t n = dirs.n - i < AOP_INDEX_JOBS ? dirs.n - i : AOP_INDEX_JOBS;
+        rc = aop_index_batch(c, dirs.v + i, n);
+    }
     aop_vec_free(&dirs);
     if (rc)
         return rc;

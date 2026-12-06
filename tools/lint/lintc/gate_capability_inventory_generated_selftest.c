@@ -33,41 +33,34 @@ static const char k_cigs_claim[] =
 static const char k_cigs_repl[] = "\"regenerate\":\"-\"";
 static const char k_cigs_cap[] = "{\"record\":\"capability";
 
-/* lc_each_line context for both tampered copies: pending is 1 until the
- * first line is tampered (dropped, or its regenerate claim replaced). */
-struct cigs_tamper { FILE *out; int pending; };
+struct cigs_tamper {
+    FILE *dropped;
+    FILE *claim;
+    int drop_pending;
+    int claim_pending;
+};
 
-/* lc_each_line context: copy every line, skipping the first capability row. */
-static int cigs_drop_line(void *ctx, const char *line, size_t len)
+static int cigs_tamper_line(void *ctx, const char *line, size_t len)
 {
-    struct cigs_tamper *d = ctx;
-    if (d->pending && strncmp(line, k_cigs_cap, strlen(k_cigs_cap)) == 0) {
-        d->pending = 0;
-        return 0;
-    }
+    struct cigs_tamper *t = ctx;
     (void)len;
-    return fputs(line, d->out) < 0 ? 2 : 0;
-}
-
-/* lc_each_line context: copy, with the regenerate claim replaced in the
- * first line only. */
-static int cigs_claim_line(void *ctx, const char *line, size_t len)
-{
-    struct cigs_tamper *c = ctx;
-    (void)len;
-    if (c->pending) {
-        c->pending = 0;
+    if (t->drop_pending && strncmp(line, k_cigs_cap, strlen(k_cigs_cap)) == 0)
+        t->drop_pending = 0;
+    else if (fputs(line, t->dropped) < 0)
+        return 2;
+    if (t->claim_pending) {
+        t->claim_pending = 0;
         const char *p = strstr(line, k_cigs_claim);
         if (p) {
             size_t head = (size_t)(p - line);
-            if (fwrite(line, 1, head, c->out) != head ||
-                fputs(k_cigs_repl, c->out) < 0 ||
-                fputs(p + strlen(k_cigs_claim), c->out) < 0)
+            if (fwrite(line, 1, head, t->claim) != head ||
+                fputs(k_cigs_repl, t->claim) < 0 ||
+                fputs(p + strlen(k_cigs_claim), t->claim) < 0)
                 return 2;
             return 0;
         }
     }
-    return fputs(line, c->out) < 0 ? 2 : 0;
+    return fputs(line, t->claim) < 0 ? 2 : 0;
 }
 
 static void cigs_dump(FILE *f, FILE *to)
@@ -96,18 +89,6 @@ static int cigs_expect_fail(const char *path, const char *name)
     return 0;
 }
 
-static int cigs_write_tamper(const char *doc, const char *path,
-                             int (*cb)(void *ctx, const char *line, size_t len))
-{
-    FILE *out = fopen(path, "w");
-    if (!out)
-        return die("z23-lint: cannot write %s\n", path);
-    struct cigs_tamper t = { out, 1 };
-    int rc = lc_each_line(doc, cb, &t, 1);
-    fclose(out);
-    return rc;
-}
-
 /* Writes the two tampered copies under scratch and proves both are
  * refused. *bad collects a selftest violation. 0 ok, 2 internal. */
 static int cigs_tamper_suite(const char *doc, const char *scratch, int *bad)
@@ -118,13 +99,21 @@ static int cigs_tamper_suite(const char *doc, const char *scratch, int *bad)
         ovf(snprintf(claim, sizeof claim, "%s/dropped_claim.jsonl", scratch),
             sizeof claim))
         return 2;
-    int rc = cigs_write_tamper(doc, dropped, cigs_drop_line);
+    FILE *dropped_out = fopen(dropped, "w");
+    if (!dropped_out)
+        return die("z23-lint: cannot write %s\n", dropped);
+    FILE *claim_out = fopen(claim, "w");
+    if (!claim_out) {
+        fclose(dropped_out);
+        return die("z23-lint: cannot write %s\n", claim);
+    }
+    struct cigs_tamper t = { dropped_out, claim_out, 1, 1 };
+    int rc = lc_each_line(doc, cigs_tamper_line, &t, 1);
+    fclose(dropped_out);
+    fclose(claim_out);
     if (rc)
         return rc;
     *bad |= cigs_expect_fail(dropped, "a dropped capability row");
-    rc = cigs_write_tamper(doc, claim, cigs_claim_line);
-    if (rc)
-        return rc;
     *bad |= cigs_expect_fail(claim, "a removed header claim");
     return 0;
 }

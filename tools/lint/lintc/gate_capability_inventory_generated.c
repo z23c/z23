@@ -355,10 +355,11 @@ static const char *cig_cap_header(const char *line)
 
 static int cig_record_is(const char *line, const char *rec)
 {
-    char pfx[96];
-    if (ovf(snprintf(pfx, sizeof pfx, "{\"record\":\"%s\"", rec), sizeof pfx))
-        return 0;
-    return strncmp(line, pfx, strlen(pfx)) == 0;
+    static const char pfx[] = "{\"record\":\"";
+    size_t n = strlen(rec);
+    return strncmp(line, pfx, sizeof pfx - 1) == 0
+        && strncmp(line + sizeof pfx - 1, rec, n) == 0
+        && line[sizeof pfx - 1 + n] == '"';
 }
 
 static void cig_cap_store(const char *h, size_t len)
@@ -565,10 +566,11 @@ static int cig_claims_check(const char *meta, FILE *err)
  * The OK line goes to out; FATAL/FAIL lines go to err. */
 int cig_verify_file(const char *path, FILE *out, FILE *err)
 {
+    static int tracked_ready;
+    static long cached_catalog = -1;
     char meta[CIG_LINE];
     long rows[CIG_NREC] = { 0 };
     struct cig_meta_fields m;
-    g_cig_ntrk = 0;
     g_cig_nrep = 0;
     int rc = cig_scan_doc(path, meta, sizeof meta, rows, err);
     if (rc)
@@ -577,11 +579,20 @@ int cig_verify_file(const char *path, FILE *out, FILE *err)
     rc = cig_floor_check(&m, err);
     if (rc)
         return rc;
-    if (cig_tracked(err))
-        return 2;
+    if (!tracked_ready) {
+        g_cig_ntrk = 0;
+        if (cig_tracked(err))
+            return 2;
+        tracked_ready = 1;
+    }
     if (!cig_census_equal())
         return cig_census_fail(err);
-    long catalog = cig_catalog_groups();
+    long catalog = cached_catalog;
+    if (catalog < 0) {
+        catalog = cig_catalog_groups();
+        if (catalog >= 0)
+            cached_catalog = catalog;
+    }
     if (catalog < 0) {
         fprintf(err, "%s: FATAL — cannot read %s\n", k_cig_gate,
                 k_cig_catalog);
