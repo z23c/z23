@@ -1855,6 +1855,31 @@ static int t_lint_fast_tor_graph(void)
         "rm -f \"$HOME/calls\"; fixture_make lint-fast ZCL_LINT_SERIAL=1 LINT_FAST_GATES=fixture-fast ZCL_LINT_FAST_PRECHECK=0 > serial-optout.log 2>&1\n"
         "[ \"$(grep -c '^run$' \"$HOME/calls\")\" = 1 ]\n"
         "[ \"$(grep -c '^precheck$' \"$HOME/calls\" || :)\" = 0 ]\n";
+    static const char docs_stub[] =
+        "printf '#!/bin/sh\\nif [ \"$1\" = run ] && [ \"$#\" = 6 ] && [ \"$6\" = check-cookbook ]; then out=\"$HOME/args-check-cookbook\"; else out=\"$HOME/args\"; fi\\nprintf \"%%s\\\\n\" \"$@\" > \"$out\"\\n[ \"${FAIL_STAGE:-}\" != \"$1\" ]\\n' > stub-lint\n"
+        "chmod +x stub-lint\n";
+    static const char docs_checks[] =
+        "printf '%s\\n' 'fixture-print-docs-gates:' '\t@printf \"%s\\\\n\" $(LINT_DOCS_PROOF_GATES)' 'fixture-print-all-gates:' '\t@printf \"%s\\\\n\" $(LINT_GATES)' >> overlay.mk\n"
+        "docs_make() { fixture_make_raw -o tools/core_seal -o build/bin/core_seal -o build/bin/z23-fleet-observe -o build/bin/z23_bounded_run -o build/bin/agent_sha3 -o build/bin/jsonq -o build/bin/retrieval-eval \"$@\"; }\n"
+        "docs_make fixture-print-docs-gates > docs-expected 2>docs-parse.log || { cat docs-parse.log >&2; exit 1; }\n"
+        "docs_make fixture-print-all-gates > docs-all 2>>docs-parse.log || { cat docs-parse.log >&2; exit 1; }\n"
+        "test -s docs-expected\n"
+        "while IFS= read -r gate; do grep -Fx -- \"$gate\" docs-all >/dev/null || { echo \"docs gate absent from LINT_GATES: $gate\" >&2; exit 1; }; done < docs-expected\n"
+        "for gate in check-core-seal check-doc-claims check-markdown-links check-no-api-keys check-no-python check-architecture-tree check-kpi-floor; do grep -Fx -- \"$gate\" docs-expected >/dev/null || { echo \"required docs gate missing: $gate\" >&2; exit 1; }; done\n"
+        "for gate in check-windows-cross-syntax check-windows-acceptance check-clang-portability; do if grep -Fx -- \"$gate\" docs-expected >/dev/null; then echo \"heavy docs gate included: $gate\" >&2; exit 1; fi; done\n"
+        "docs_make -n -p lint-docs-proof > docs.db 2>&1\n"
+        "for tool in tools/core_seal build/bin/z23_bounded_run build/bin/jsonq build/bin/agent_sha3 build/bin/retrieval-eval; do grep -E \"^lint-docs-proof-(suite|cookbook)[^:]*: .*$tool([[:space:]]|$)\" docs.db >/dev/null || { echo \"docs helper prerequisite missing: $tool\" >&2; exit 1; }; done\n"
+        "grep -E '^tools/core_seal: build/bin/core_seal([[:space:]]|$)' docs.db >/dev/null\n"
+        "grep -E '^docs-proof-tools: .*build/bin/z23-fleet-observe([[:space:]]|$)' docs.db >/dev/null\n"
+        "if grep -E '^lint-docs-proof[^:]*:.*(z23-dev|node-c23)' docs.db >/dev/null; then echo 'node build entered docs-proof graph' >&2; exit 1; fi\n"
+        "rm -f \"$HOME/calls\" \"$HOME/args\" \"$HOME/args-check-cookbook\"; docs_make -j8 lint-docs-proof > docs-run.log 2>&1 || { cat docs-run.log >&2; exit 1; }\n"
+        "grep -Fxv check-cookbook docs-expected > docs-suite-expected\n"
+        "tail -n +6 \"$HOME/args\" > docs-suite-actual; cmp docs-suite-expected docs-suite-actual\n"
+        "printf 'check-cookbook\\n' > docs-cookbook-expected\n"
+        "tail -n +6 \"$HOME/args-check-cookbook\" > docs-cookbook-actual; cmp docs-cookbook-expected docs-cookbook-actual\n"
+        "grep -Fx 'lint-docs-proof: OK' docs-run.log >/dev/null\n"
+        "rm -f \"$HOME/calls\" \"$HOME/args\" \"$HOME/args-check-cookbook\"; if FAIL_STAGE=run docs_make -j8 lint-docs-proof > docs-fail.log 2>&1; then echo 'docs gate failure accepted' >&2; exit 1; fi\n"
+        "if grep -Fx 'lint-docs-proof: OK' docs-fail.log >/dev/null; then echo 'docs failure printed OK' >&2; exit 1; fi\n";
     static const char tor_checks[] =
         "for mode in 0 1; do\n"
         "  rm -f \"$HOME/tor\" \"$HOME/calls\"\n"
@@ -1932,8 +1957,8 @@ static int t_lint_fast_tor_graph(void)
         "done\n";
     char fixture[PATH_MAX] = {0};
     test_make_tmpdir(fixture, sizeof(fixture), "lint_fast", "tor_graph");
-    char combined[sizeof(script) + sizeof(checks) + sizeof(tor_checks) + sizeof(epoch_checks) + sizeof(union_checks)];
-    int n = snprintf(combined, sizeof(combined), "%s%s%s%s%s", script, checks, tor_checks, union_checks, epoch_checks);
+    char combined[sizeof(script) + sizeof(checks) + sizeof(docs_stub) + sizeof(docs_checks) + sizeof(tor_checks) + sizeof(epoch_checks) + sizeof(union_checks)];
+    int n = snprintf(combined, sizeof(combined), "%s%s%s%s%s%s%s", script, checks, tor_checks, union_checks, docs_stub, docs_checks, epoch_checks);
     if (n < 0 || (size_t)n >= sizeof(combined)) return 1;
     int bad = build_needs_fixture_run(repo_root(), fixture, combined);
     if (test_rm_rf_recursive(fixture) != 0) bad = 1;
