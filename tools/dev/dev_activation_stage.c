@@ -18,6 +18,7 @@
 #include "platform/directory_compat.h"
 #include "platform/os_proc.h"
 #include "platform/positioned_file.h"
+#define dev_stage_snapshot_equal platform_positioned_file_snapshot_equal
 #include "platform/private_directory.h"
 #include "platform/private_file.h"
 #include "platform/file_sync.h"
@@ -123,18 +124,6 @@ static bool dev_write_manifest(const char *path, const char *generation,
                  strerror(errno));
     }
     return true;
-}
-
-static bool dev_stage_snapshot_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
 /* Copy one stable executable snapshot into a create-only private destination.

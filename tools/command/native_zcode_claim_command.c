@@ -3,6 +3,8 @@
 #include "command/native_command.h"
 
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define zclaim_str rpc_json_string
 #include "json/json.h"
 #include "platform/private_directory.h"
 #include "vcs/vcs_object.h"
@@ -14,12 +16,6 @@
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
-
-static const char *zclaim_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool zclaim_keys(const struct json_value *input,
                         const char *const *allowed, size_t count)

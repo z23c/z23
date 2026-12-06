@@ -5,6 +5,8 @@
 
 #include "base/hex.h"
 #include "controllers/agent_impact_rules.h"
+#include "controllers/strong_params.h"
+#define npc_str rpc_json_string
 #include "json/json.h"
 #include "platform/directory_compat.h"
 #include "presentation/model.h"
@@ -37,12 +39,6 @@ static void npc_fail(struct zcl_command_reply *reply, const char *code,
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
         ZCL_COMMAND_EXIT_INVALID, code, "verify", false, false, message,
         NPC_LEAF);
-}
-
-static const char *npc_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
 }
 
 static bool npc_source_path(const char *path)

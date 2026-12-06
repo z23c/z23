@@ -68,6 +68,14 @@ static inline void rpc_params_error(const struct rpc_params *p,
     json_set_str(result, p->error);
 }
 
+/* Read a named string, returning NULL for absent or non-string values. */
+static inline const char *rpc_json_string(const struct json_value *object,
+                                          const char *key)
+{
+    const struct json_value *value = json_get(object, key);
+    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
+}
+
 /* ── Integer Coercion (shared by require and permit) ──────────── */
 
 /* 2^63, the first double past int64_t: every finite double from INT64_MIN

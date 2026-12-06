@@ -9,6 +9,7 @@
 #include "models/file_offer.h"
 #include "net/file_market.h"
 #include "platform/positioned_file.h"
+#define market_content_snapshot_equal platform_positioned_file_snapshot_equal
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -34,18 +35,6 @@ enum market_content_error {
 
 static pthread_mutex_t g_content_registration_mutex =
     PTHREAD_MUTEX_INITIALIZER;
-
-static bool market_content_snapshot_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
-}
 
 static bool market_content_snapshot_stable(
     const struct platform_positioned_file *file,

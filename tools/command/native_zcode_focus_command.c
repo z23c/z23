@@ -5,6 +5,8 @@
 #include "base/hex.h"
 #include "command/native_story_internal.h"
 #include "crypto/sha3.h"
+#include "controllers/strong_params.h"
+#define zfocus_string rpc_json_string
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "vcs/vcs_object.h"
@@ -40,13 +42,6 @@ struct zfocus_claim_input {
     struct vcs_zcode_work_request_v1 work_request;
     struct vcs_zcode_work_admission_v1 admission;
 };
-
-static const char *zfocus_string(const struct json_value *input,
-                                 const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool zfocus_root_text(const char *text, uint8_t out[32])
 {

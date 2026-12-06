@@ -5,6 +5,7 @@
 
 #include "platform/file_metadata.h"
 #include "platform/positioned_file.h"
+#define source_package_snapshot_same platform_positioned_file_snapshot_equal
 #include "util/safe_alloc.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_content.h"
@@ -33,18 +34,6 @@ static const char *const offline_input_paths[] = {
     "vendor/.cache/sqlite-amalgamation-3510300.zip",
     "vendor/.cache/zlib-1.3.1.tar.gz",
 };
-
-static bool source_package_snapshot_same(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
-}
 
 static bool source_package_proven_lane(
     const uint8_t *wire, size_t wire_len, const uint8_t source_root[32],

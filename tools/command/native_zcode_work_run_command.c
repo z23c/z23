@@ -44,12 +44,6 @@
 
 #include "native_zcode_work_run_priv.h"
 
-const char *run_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
 bool run_bool(const struct json_value *input, const char *key)
 {
     const struct json_value *value = input ? json_get(input, key) : NULL;

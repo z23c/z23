@@ -6,6 +6,8 @@
 #include "command/native_zcode_policy.h"
 
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define mvspace_str rpc_json_string
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "platform/directory_compat.h"
@@ -30,13 +32,6 @@
 struct mvspace_chain_proof {
   uint8_t wire[VCS_ZCODE_DHT_DELEGATION_WIRE_BYTES];
 };
-
-static const char *mvspace_str(const struct json_value *input,
-                               const char *key)
-{
-  const struct json_value *value = input ? json_get(input, key) : NULL;
-  return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static int64_t mvspace_int(const struct json_value *input, const char *key,
                            int64_t fallback)

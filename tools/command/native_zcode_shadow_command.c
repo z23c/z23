@@ -4,6 +4,8 @@
 #include "command/native_command.h"
 
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define zcs_str rpc_json_string
 #include "json/json.h"
 #include "vcs/vcs_object.h"
 #include "vcs/zcode_shadow_simulation.h"
@@ -12,12 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
-static const char *zcs_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool zcs_keys(const struct json_value *input,
                      const char *const *allowed, size_t count)

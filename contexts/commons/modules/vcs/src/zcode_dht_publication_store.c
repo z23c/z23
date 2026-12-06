@@ -8,6 +8,7 @@
 #include "platform/file_metadata.h"
 #include "platform/os_proc.h"
 #include "platform/positioned_file.h"
+#define publication_snapshot_equal platform_positioned_file_snapshot_equal
 #include "platform/private_file.h"
 
 #include <errno.h>
@@ -174,18 +175,6 @@ bool vcs_zcode_dht_publications_save(
   return publication_commit_staged(&staged, created, temporary, resolved,
                                    parent, wire, offset, error_out,
                                    error_capacity);
-}
-
-static bool publication_snapshot_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-  return a->size == b->size && a->volume == b->volume &&
-         a->file_low == b->file_low && a->file_high == b->file_high &&
-         a->modified_seconds == b->modified_seconds &&
-         a->modified_nanoseconds == b->modified_nanoseconds &&
-         a->changed_seconds == b->changed_seconds &&
-         a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
 static uint64_t publication_lifetime_max(

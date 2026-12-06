@@ -51,6 +51,7 @@
 #if defined(_WIN32)
 #include "platform/directory_transaction.h"
 #include "platform/positioned_file.h"
+#define zr_snapshot_same platform_positioned_file_snapshot_equal
 #endif
 #include "platform/private_file.h"
 #include "platform/rng.h"
@@ -92,17 +93,6 @@ static const char *zr_datadir(const struct zcl_command_request *request)
 }
 
 #if defined(_WIN32)
-static bool zr_snapshot_same(const struct platform_positioned_file_snapshot *a,
-                             const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
-}
-
 static bool zr_read_stable(const char *path, void *bytes, size_t cap,
                            size_t *size_out, bool require_private)
 {

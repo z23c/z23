@@ -8,6 +8,7 @@
 #include "vcs_priv.h"
 
 #include "platform/positioned_file.h"
+#define blob_snapshot_same platform_positioned_file_snapshot_equal
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -445,18 +446,6 @@ bool vcs_walk_tracked(const char *repo_root, vcs_walk_cb cb, void *user)
         return false;
     return !w.aborted;
 #endif
-}
-
-static bool blob_snapshot_same(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
 bool vcs_blob_hash_file(const char *repo_root, const char *relpath,

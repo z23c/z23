@@ -6,6 +6,8 @@
 #include "command/native_command.h"
 #include "command/native_story_internal.h"
 #include "config/command_catalog.h"
+#include "controllers/strong_params.h"
+#define story_input_string rpc_json_string
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "vcs/vcs_manifest.h"
@@ -13,13 +15,6 @@
 
 #include <stdint.h>
 #include <string.h>
-
-static const char *story_input_string(const struct json_value *input,
-                                      const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static const char *story_status_name(enum zcl_ontology_status status)
 {

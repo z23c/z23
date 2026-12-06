@@ -72,6 +72,7 @@
 #include "models/zid_identity.h"
 #include "platform/time_compat.h"
 #include "platform/positioned_file.h"
+#define pcw_snapshot_same platform_positioned_file_snapshot_equal
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
@@ -1075,17 +1076,6 @@ static void pcw_rung7_identity_anchor(struct pcw_walk *w,
 }
 
 /* ── document intake ───────────────────────────────────────────────── */
-
-static bool pcw_snapshot_same(const struct platform_positioned_file_snapshot *a,
-                              const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
-}
 
 /* `text`'s first `n` bytes with trailing whitespace removed: the length
  * that remains. */

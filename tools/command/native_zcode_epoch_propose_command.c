@@ -5,6 +5,8 @@
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "controllers/strong_params.h"
+#define zep_str rpc_json_string
 #include "json/json.h"
 #include "hotswap/hotswap_service.h"
 #include "services/zcode_c23_economics_service.h"
@@ -15,12 +17,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-
-static const char *zep_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool zep_keys(const struct json_value *input,
                      const char *const *allowed, size_t count)

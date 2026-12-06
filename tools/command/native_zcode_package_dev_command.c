@@ -5,6 +5,8 @@
 #include "command/native_package_artifact.h"
 
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define zpd_str rpc_json_string
 #include "json/json.h"
 #include "util/safe_alloc.h"
 #include "util/log_macros.h"
@@ -18,12 +20,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static const char *zpd_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool zpd_int(const struct json_value *input, const char *key,
                     int64_t *out)

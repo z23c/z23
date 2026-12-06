@@ -12,6 +12,7 @@
 #include "slhdsa/slhdsa_envelope.h"
 #include "crypto/sha3.h"
 #include "platform/positioned_file.h"
+#define build_stat_equal platform_positioned_file_snapshot_equal
 #include "util/spawn.h"
 #include "util/sync.h"
 #include "util/thread_registry.h"
@@ -132,18 +133,6 @@ bool vcs_build_input_closure_v1_root(
     sha3_256_write(&sha, closure->policy_sha3, 32);
     sha3_256_finalize(&sha, out);
     return true;
-}
-
-static bool build_stat_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
 static bool build_sha3_file(const char *path, uint8_t out[32],

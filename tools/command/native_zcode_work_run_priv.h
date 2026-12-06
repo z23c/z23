@@ -9,6 +9,7 @@
 #ifndef ZCL_NATIVE_ZCODE_WORK_RUN_PRIV_H
 #define ZCL_NATIVE_ZCODE_WORK_RUN_PRIV_H
 
+#include "controllers/strong_params.h"
 #include "json/json.h"
 #include "models/build_proof_event.h"
 #include "vcs/zcode_agent_context.h"
@@ -29,8 +30,7 @@
 #define ZWORK_RUN_LOG "zcode.work.run"
 #define ZWORK_PREFLIGHT_OUTPUT_MAX 2048u
 
-/* Shared JSON accessors (native_zcode_work_run_command.c). */
-const char *run_str(const struct json_value *input, const char *key);
+#define run_str rpc_json_string
 bool run_bool(const struct json_value *input, const char *key);
 
 #if defined(_WIN32)

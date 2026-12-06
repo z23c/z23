@@ -6,6 +6,8 @@
 #include "base/hex.h"
 #include "controllers/rpc_client.h"
 #include "controllers/rpc_params.h"
+#include "controllers/strong_params.h"
+#define zsb_str rpc_json_string
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #include "platform/directory_compat.h"
@@ -36,12 +38,6 @@
 #endif
 
 #define ZSB_PATH_MAX 4400
-
-static const char *zsb_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static void zsb_fail(struct zcl_command_reply *reply, const char *code,
                      const char *stage, const char *detail)

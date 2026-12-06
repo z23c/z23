@@ -8,6 +8,7 @@
 #include "util/boot_phase.h"   /* enum boot_stage (writer-side derivation only) */
 #include "util/log_macros.h"
 #include "platform/positioned_file.h"
+#define boot_status_snapshot_same platform_positioned_file_snapshot_equal
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "json/json.h"
@@ -96,18 +97,6 @@ static bool boot_status_source_id_valid(const char *id)
 static int32_t g_stage_mark_stage[ZCL_BOOT_STATUS_STAGES_MAX];
 static int64_t g_stage_mark_mono_ms[ZCL_BOOT_STATUS_STAGES_MAX];
 static int32_t g_stage_marks_len;
-
-static bool boot_status_snapshot_same(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-           a->file_low == b->file_low && a->file_high == b->file_high &&
-           a->modified_seconds == b->modified_seconds &&
-           a->modified_nanoseconds == b->modified_nanoseconds &&
-           a->changed_seconds == b->changed_seconds &&
-           a->changed_nanoseconds == b->changed_nanoseconds;
-}
 
 /* ── Phase derivation (pure) ─────────────────────────────────────────── */
 const char *boot_status_phase_for_stage(int stage, bool *rpc_bound,

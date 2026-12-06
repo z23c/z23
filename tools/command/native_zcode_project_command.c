@@ -5,6 +5,8 @@
 
 #include "base/checked.h"
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define zproject_str rpc_json_string
 #include "json/json.h"
 #if defined(_WIN32)
 #include "platform/directory_transaction.h"
@@ -54,13 +56,6 @@ static const char *zproject_short_name(const char *package_name)
 {
     const char *slash = package_name ? strchr(package_name, '/') : NULL;
     return slash ? slash + 1 : package_name;
-}
-
-static const char *zproject_str(const struct json_value *input,
-                                const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
 }
 
 static void zproject_fail(struct zcl_command_reply *reply, const char *code,

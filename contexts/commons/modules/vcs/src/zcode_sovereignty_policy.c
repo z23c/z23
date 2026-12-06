@@ -11,6 +11,7 @@
 #include "platform/file_metadata.h"
 #include "platform/os_proc.h"
 #include "platform/positioned_file.h"
+#define policy_snapshot_equal platform_positioned_file_snapshot_equal
 #include "platform/private_directory.h"
 #include "platform/private_file.h"
 
@@ -518,18 +519,6 @@ enum vcs_zcode_sovereignty_result vcs_zcode_sovereignty_policy_save(
   if (error_out && error_capacity)
     error_out[0] = '\0';
   return VCS_ZCODE_SOVEREIGNTY_OK;
-}
-
-static bool policy_snapshot_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-  return a->size == b->size && a->volume == b->volume &&
-         a->file_low == b->file_low && a->file_high == b->file_high &&
-         a->modified_seconds == b->modified_seconds &&
-         a->modified_nanoseconds == b->modified_nanoseconds &&
-         a->changed_seconds == b->changed_seconds &&
-         a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
 static bool policy_load_open_checked(

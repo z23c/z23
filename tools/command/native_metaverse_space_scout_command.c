@@ -7,6 +7,8 @@
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "controllers/strong_params.h"
+#define scout_str rpc_json_string
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "services/metaverse_space_scout_service.h"
@@ -21,12 +23,6 @@
 #include <string.h>
 
 #define MVSCOUT_PATH_MAX 4096u
-
-static const char *scout_str(const struct json_value *input, const char *key)
-{
-  const struct json_value *value = input ? json_get(input, key) : NULL;
-  return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static int64_t scout_int(const struct json_value *input, const char *key,
                          int64_t fallback)

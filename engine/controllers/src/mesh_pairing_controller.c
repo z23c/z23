@@ -4,6 +4,8 @@
 #include "controllers/mesh_pairing_controller.h"
 
 #include "base/log_macros.h"
+#include "controllers/strong_params.h"
+#define mesh_pairing_string rpc_json_string
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "services/mesh_pairing_service.h"
@@ -56,13 +58,6 @@ static bool mesh_pairing_exact_keys(const struct json_value *input,
             return false;
     }
     return have_first && have_second;
-}
-
-static const char *mesh_pairing_string(const struct json_value *input,
-                                       const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
 }
 
 static void mesh_pairing_push_public(

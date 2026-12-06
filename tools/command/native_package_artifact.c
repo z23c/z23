@@ -2,6 +2,8 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "command/native_package_artifact.h"
 #include "base/hex.h"
+#include "controllers/strong_params.h"
+#define artifact_string rpc_json_string
 #include "platform/private_file.h"
 #include "platform/positioned_file.h"
 #include "sha3/sha3.h"
@@ -15,11 +17,6 @@ void zcl_native_package_artifact_digest(uint8_t digest[32], const uint8_t *bytes
     sha3_256_write(&context, bytes, length); sha3_256_finalize(&context, digest);
 }
 
-static const char *artifact_string(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 bool zcl_native_package_artifact_absolute(const char *path, char *absolute, size_t capacity)
 {
     char parent[4096];

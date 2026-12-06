@@ -3,6 +3,8 @@
 #include "command/native_command.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "controllers/strong_params.h"
+#define npr_str rpc_json_string
 #include "json/json.h"
 #include "services/package_resident.h"
 #include "models/package_resident.h"
@@ -25,12 +27,6 @@ static uint64_t npr_now(void)
 {
     int64_t now = platform_time_monotonic_us();
     return now > 0 ? (uint64_t)now : 0;
-}
-
-static const char *npr_str(const struct json_value *input, const char *key)
-{
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
 }
 
 static void npr_fail(struct zcl_command_reply *reply, const char *message)

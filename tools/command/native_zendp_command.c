@@ -84,6 +84,7 @@
 #include "models/database.h"
 #include "platform/directory_transaction.h"
 #include "platform/positioned_file.h"
+#define zec_snapshot_same platform_positioned_file_snapshot_equal
 #include "platform/private_directory.h"
 #include "platform/time_compat.h"
 #include "support/cleanse.h"
@@ -188,18 +189,6 @@ static const char *zec_window_too_long_message(void)
 }
 
 #if defined(_WIN32)
-static bool zec_snapshot_same(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-        a->file_low == b->file_low && a->file_high == b->file_high &&
-        a->modified_seconds == b->modified_seconds &&
-        a->modified_nanoseconds == b->modified_nanoseconds &&
-        a->changed_seconds == b->changed_seconds &&
-        a->changed_nanoseconds == b->changed_nanoseconds;
-}
-
 static bool zec_stable_read(const char *path, void *bytes, size_t capacity,
                             size_t *size_out, bool private_file)
 {

@@ -15,6 +15,7 @@
 #include "platform/directory_transaction.h"
 #include "platform/file_metadata.h"
 #include "platform/positioned_file.h"
+#define run_snapshot_equal platform_positioned_file_snapshot_equal
 #include "util/file_tree_ops.h"
 #include "util/safe_alloc.h"
 #include "vcs/zcode_agent_context.h"
@@ -33,18 +34,6 @@
 #include <unistd.h>
 
 #if defined(_WIN32)
-static bool run_snapshot_equal(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-        a->file_low == b->file_low && a->file_high == b->file_high &&
-        a->modified_seconds == b->modified_seconds &&
-        a->modified_nanoseconds == b->modified_nanoseconds &&
-        a->changed_seconds == b->changed_seconds &&
-        a->changed_nanoseconds == b->changed_nanoseconds;
-}
-
 bool run_stable_read(const char *path, void *bytes, size_t cap,
                             size_t *len_out, bool current_user_only)
 {

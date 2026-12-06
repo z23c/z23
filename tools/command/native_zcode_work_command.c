@@ -3,6 +3,7 @@
  * HOT_FORK strictly exercises caller-owned input normalization and byte totals. */
 
 #include "base/checked.h"
+#include "controllers/strong_params.h"
 #include "json/json.h"
 #include "vcs/package_prepare.h"
 
@@ -98,8 +99,7 @@ bool zwork_task_path(char out[ZWORK_PATH_MAX], const char *task,
 
 const char *zwork_str(const struct json_value *input, const char *key)
 {
-    const struct json_value *value = input ? json_get(input, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
+    return rpc_json_string(input, key);
 }
 
 bool zwork_bool(const struct json_value *input, const char *key)
