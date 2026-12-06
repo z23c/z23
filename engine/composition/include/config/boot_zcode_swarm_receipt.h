@@ -29,7 +29,9 @@ size_t boot_zcode_swarm_receipt_drain(
     struct msg_processor *mp, struct p2p_node *node,
     struct vcs_swarm_engine *engine, const char *zcode_dir, int64_t day);
 
+/* The caller holds the swarm state lock for session mutations. */
 void boot_zcode_swarm_receipt_close(void);
+void boot_zcode_swarm_receipt_peer_drop(uint64_t peer);
 
 /* See AGENTS.md "Adding state introspection". Reentrant-safe. The key is
  * ignored: this is a session-wide snapshot. Reports enabled=false and

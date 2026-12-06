@@ -305,6 +305,10 @@ struct vcs_swarm_receipt_session *vcs_swarm_receipt_session_open_secret(
     const uint8_t secret[32]);
 void vcs_swarm_receipt_session_free(struct vcs_swarm_receipt_session *s);
 
+/* Release the identity and receipt state of a disconnected peer. */
+void vcs_swarm_receipt_session_peer_drop(struct vcs_swarm_receipt_session *s,
+                                         uint64_t peer);
+
 bool vcs_swarm_receipt_session_local_pub(
     const struct vcs_swarm_receipt_session *s, uint8_t out[33]);
 bool vcs_swarm_receipt_session_remote_pub(

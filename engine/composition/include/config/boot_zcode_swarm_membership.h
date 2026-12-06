@@ -5,6 +5,7 @@
 #define ZCL_CONFIG_BOOT_ZCODE_SWARM_MEMBERSHIP_H
 
 #include "net/peer_scoring.h"
+#include "util/sync.h"
 #include "vcs/package_swarm_node.h"
 
 #include <stdbool.h>
@@ -17,12 +18,16 @@ struct p2p_node;
 struct vcs_swarm_engine;
 struct vcs_zcode_work_node;
 
+extern zcl_mutex_t zcode_swarm_lock_state;
+void boot_zcode_swarm_lock(void);
+
 uint64_t boot_zcode_swarm_peer_id(const struct p2p_node *node);
 bool boot_zcode_swarm_peer_key(const struct p2p_node *node, uint8_t out[33]);
 bool boot_zcode_swarm_eligible(const struct p2p_node *node);
 bool boot_zcode_swarm_add_peer(
     struct vcs_swarm_engine *engine, struct vcs_zcode_work_node *work,
     struct p2p_node *node, bool announce_complete);
+/* Caller holds the swarm state lock. */
 void boot_zcode_swarm_sync_membership(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct vcs_zcode_work_node *work);

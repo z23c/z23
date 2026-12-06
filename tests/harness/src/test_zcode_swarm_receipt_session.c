@@ -3,6 +3,12 @@
 #include "test/test_core.h"
 #include "base/hex.h"
 #include "config/boot_zcode_swarm_receipt.h"
+#include "config/boot_zcode_swarm_membership.h"
+#include "net/fast_sync.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
+#include "vcs/zcode_work_node.h"
+#include <pthread.h>
 #include "json/json.h"
 #include "vcs/package_service.h"
 #include "vcs/package_swarm_node.h"
@@ -347,6 +353,150 @@ static int session_case_delayed_verification(struct receipt_session_ctx *rc,
     return failures;
 }
 
+static int test_receipt_session_churn_and_fail_closed_bind(
+    const struct receipt_session_ctx *rc, struct vcs_service_book *book)
+{
+    int failures = 0;
+    struct vcs_swarm_receipt_session *s =
+        vcs_swarm_receipt_session_open_secret(rc->down_sec);
+    struct vcs_swarm_transfer grown = rc->leech_x;
+    grown.fetched++;
+    bool churned = s != NULL;
+    for (uint64_t peer = 1; peer <= VCS_SWARM_MAX_PEERS; peer++) {
+        churned &= vcs_swarm_receipt_session_handle(
+            s, book, &grown, peer, SW_DAY, rc->offer, sizeof(rc->offer),
+            NULL, NULL) == VCS_SWARM_RECEIPT_STALE;
+        vcs_swarm_receipt_session_peer_drop(s, peer);
+    }
+    const uint64_t next = VCS_SWARM_MAX_PEERS + 1u;
+    uint8_t got[33];
+    SW_CHECK("session: 64 disconnected peers release slots for peer 65",
+             churned && vcs_swarm_receipt_session_handle(
+                 s, book, &grown, next, SW_DAY, rc->offer, sizeof(rc->offer),
+                 NULL, NULL) == VCS_SWARM_RECEIPT_STALE &&
+             vcs_swarm_receipt_session_remote_pub(s, next, got) &&
+             memcmp(got, rc->up_pub, sizeof(got)) == 0);
+    vcs_swarm_receipt_session_peer_drop(s, next);
+
+    bool full = s != NULL;
+    for (uint64_t peer = 1; peer <= VCS_SWARM_MAX_PEERS; peer++)
+        full &= vcs_swarm_receipt_session_handle(
+            s, book, &grown, peer, SW_DAY, rc->offer, sizeof(rc->offer),
+            NULL, NULL) == VCS_SWARM_RECEIPT_STALE;
+    uint8_t *reply = NULL;
+    size_t reply_len = 1;
+    SW_CHECK("session: full table refuses peer 200 without co-signing",
+             full && vcs_swarm_receipt_session_handle(
+                 s, book, &rc->leech_x, 200, SW_DAY, rc->offer,
+                 sizeof(rc->offer), &reply, &reply_len) ==
+                 VCS_SWARM_RECEIPT_NOT_PARTY && !reply && reply_len == 0);
+    free(reply);
+    vcs_swarm_receipt_session_free(s);
+    return failures;
+}
+
+struct membership_lock_probe {
+    zcl_mutex_t *lock;
+    bool available;
+};
+
+static void *membership_probe_nodes_lock(void *arg)
+{
+    struct membership_lock_probe *probe = arg;
+    probe->available = zcl_mutex_trylock(probe->lock);
+    if (probe->available)
+        zcl_mutex_unlock(probe->lock);
+    return NULL;
+}
+
+static uint64_t membership_score(const uint8_t key[33], void *arg)
+{
+    (void)key;
+    struct membership_lock_probe *probe = arg;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, membership_probe_nodes_lock, probe) == 0)
+        (void)pthread_join(thread, NULL);
+    return SW_CONTRIBUTOR_SCORE;
+}
+
+static bool membership_announced(struct vcs_swarm_engine *engine,
+                                 uint64_t peer, const uint8_t root[32])
+{
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    uint64_t target = 0;
+    size_t len = 0;
+    struct vcs_package_swarm_message msg;
+    return vcs_swarm_engine_next_outbound(engine, peer, &target, frame, &len) &&
+           target == peer && vcs_package_swarm_parse(frame, len, &msg) &&
+           msg.type == VCS_PACKAGE_SWARM_ANNOUNCE &&
+           memcmp(msg.body.announce.package_root, root, 32) == 0;
+}
+
+static bool membership_receipt_count(size_t count)
+{
+    struct json_value state = {0};
+    bool ok = boot_zcode_swarm_receipt_dump_state_json(&state, NULL) &&
+              json_get_bool(json_get(&state, "present")) &&
+              json_size(json_get(&state, "peers")) == count;
+    json_free(&state);
+    return ok;
+}
+
+static int test_membership_drop_and_announce(struct sw_node *seed,
+                                              const uint8_t remote_pub[33])
+{
+    int failures = 0;
+    struct p2p_node node = {
+        .id = 97, .services = NODE_ZCL23, .addr_name = "198.51.100.9:8233",
+    };
+    atomic_init(&node.state, PEER_HANDSHAKE_COMPLETE);
+    struct p2p_node *nodes[] = { &node };
+    struct net_manager nm = { .nodes = nodes, .num_nodes = 1 };
+    struct msg_processor mp = { .net_mgr = &nm };
+    zcl_mutex_init(&nm.cs_nodes);
+    struct membership_lock_probe probe = { .lock = &nm.cs_nodes };
+    struct vcs_swarm_engine *engine = vcs_swarm_engine_create(
+        seed->store, seed->book, seed->zcode_dir, membership_score, &probe);
+    struct vcs_zcode_work_node *work = vcs_zcode_work_node_create();
+    uint8_t root[32];
+    bool ready = engine && work && sw_seed_in_tree_package(
+        seed, "contexts/commons/packages/zhex", 0x61, 1, root);
+    SW_CHECK("membership: announce fixture ready", ready);
+    if (ready) {
+        uint64_t peer = boot_zcode_swarm_peer_id(&node);
+        uint8_t ident[VCS_SWARM_RECEIPT_IDENTITY_BYTES] =
+            VCS_SWARM_RECEIPT_IDENTITY_MAGIC;
+        memcpy(ident + 4, remote_pub, 33);
+        boot_zcode_swarm_lock();
+        boot_zcode_swarm_sync_membership(&mp, engine, work);
+        bool consumed = boot_zcode_swarm_receipt_frame(
+            &mp, &node, engine, seed->book, seed->zcode_dir, ident,
+            sizeof(ident), SW_DAY);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
+        SW_CHECK("membership: peer registration releases cs_nodes",
+                 probe.available);
+        SW_CHECK("membership: sync queues the package announcement",
+                 membership_announced(engine, peer, root));
+        SW_CHECK("membership: receipt identity is present",
+                 consumed && membership_receipt_count(1));
+
+        atomic_store(&node.disconnect, true);
+        boot_zcode_swarm_lock();
+        boot_zcode_swarm_sync_membership(&mp, engine, work);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
+        SW_CHECK("membership: disconnect removes engine and receipt peers",
+                 !vcs_swarm_engine_peer_known(engine, peer) &&
+                 membership_receipt_count(0));
+        boot_zcode_swarm_lock();
+        boot_zcode_swarm_receipt_close();
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
+    }
+    vcs_zcode_work_node_free(work);
+    vcs_swarm_engine_free(engine);
+    zcl_mutex_destroy(&nm.cs_nodes);
+    return failures;
+}
+
 int t_swarm_receipt_session(void)
 {
     int failures = 0;
@@ -364,6 +514,8 @@ int t_swarm_receipt_session(void)
     failures += session_case_replay_and_refusals(&rc, &seeder, &leecher);
     failures += session_case_observation_identity(&rc);
     failures += session_case_persist(&seeder);
+    failures += test_receipt_session_churn_and_fail_closed_bind(&rc, leecher.book);
+    failures += test_membership_drop_and_announce(&seeder, rc.down_pub);
 
     vcs_swarm_receipt_session_free(rc.up);
     vcs_swarm_receipt_session_free(rc.down);

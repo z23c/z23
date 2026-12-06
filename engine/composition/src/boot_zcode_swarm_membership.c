@@ -2,6 +2,7 @@
  * purpose: Keep ZCODE swarm membership derived from live peer sessions. */
 
 #include "config/boot_zcode_swarm_membership.h"
+#include "config/boot_zcode_swarm_receipt.h"
 
 #include "crypto/sha3.h"
 #include "net/fast_sync.h"
@@ -99,16 +100,10 @@ bool boot_zcode_swarm_eligible(const struct p2p_node *node)
            !node->one_shot && peer_supports_fast_sync(node->services);
 }
 
-bool boot_zcode_swarm_add_peer(
+static bool swarm_add_snapshot_peer(
     struct vcs_swarm_engine *engine, struct vcs_zcode_work_node *work,
-    struct p2p_node *node, bool announce_complete)
+    uint64_t peer, const uint8_t key[33], bool announce_complete)
 {
-    if (!engine || !work || !boot_zcode_swarm_eligible(node))
-        return false;
-    uint8_t key[33];
-    if (!boot_zcode_swarm_peer_key(node, key))
-        return false;
-    uint64_t peer = boot_zcode_swarm_peer_id(node);
     bool known = vcs_swarm_engine_peer_known(engine, peer);
     if (!vcs_swarm_engine_peer_add(engine, peer, key) ||
         !vcs_zcode_work_node_peer_add(work, peer))
@@ -118,6 +113,62 @@ bool boot_zcode_swarm_add_peer(
     return true;
 }
 
+bool boot_zcode_swarm_add_peer(
+    struct vcs_swarm_engine *engine, struct vcs_zcode_work_node *work,
+    struct p2p_node *node, bool announce_complete)
+{
+    if (!engine || !work || !boot_zcode_swarm_eligible(node))
+        return false;
+    uint8_t key[33];
+    if (!boot_zcode_swarm_peer_key(node, key))
+        return false;
+    return swarm_add_snapshot_peer(engine, work, boot_zcode_swarm_peer_id(node),
+                                   key, announce_complete);
+}
+
+struct swarm_membership_peer {
+    uint64_t id;
+    uint8_t key[33];
+    bool live;
+    bool keyed;
+};
+
+static size_t swarm_membership_slot(const uint64_t *ids, size_t count,
+                                    uint64_t id)
+{
+    for (size_t i = 0; i < count; i++)
+        if (ids[i] == id)
+            return i;
+    return count;
+}
+
+static size_t swarm_membership_snapshot(
+    struct net_manager *nm, const uint64_t *ids, size_t known,
+    struct swarm_membership_peer *peers)
+{
+    size_t count = known;
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i < nm->num_nodes; i++) {
+        const struct p2p_node *node = nm->nodes[i];
+        if (!node || !boot_zcode_swarm_eligible(node))
+            continue;
+        uint64_t id = boot_zcode_swarm_peer_id(node);
+        size_t slot = swarm_membership_slot(ids, known, id);
+        if (slot == known)
+            slot = count;
+        if (slot == known + VCS_SWARM_MAX_PEERS)
+            continue;
+        peers[slot].id = id;
+        peers[slot].live = true;
+        peers[slot].keyed = boot_zcode_swarm_peer_key(node, peers[slot].key);
+        if (slot == count && peers[slot].keyed)
+            count++;
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return count;
+}
+
+/* Caller holds the swarm state lock. Acquire cs_nodes only for the snapshot. */
 void boot_zcode_swarm_sync_membership(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct vcs_zcode_work_node *work)
@@ -125,30 +176,22 @@ void boot_zcode_swarm_sync_membership(
     struct net_manager *nm = mp ? mp->net_mgr : NULL;
     if (!nm || !engine || !work)
         return;
-    zcl_mutex_lock(&nm->cs_nodes);
-    for (size_t i = 0; i < nm->num_nodes; i++)
-        if (nm->nodes[i])
-            (void)boot_zcode_swarm_add_peer(
-                engine, work, nm->nodes[i], true);
+
     uint64_t ids[VCS_SWARM_MAX_PEERS];
-    size_t count = vcs_swarm_engine_peer_ids(
-        engine, ids, VCS_SWARM_MAX_PEERS);
-    for (size_t i = 0; i < count; i++) {
-        bool live = false;
-        for (size_t j = 0; j < nm->num_nodes; j++) {
-            struct p2p_node *node = nm->nodes[j];
-            if (node && boot_zcode_swarm_peer_id(node) == ids[i] &&
-                boot_zcode_swarm_eligible(node)) {
-                live = true;
-                break;
-            }
-        }
-        if (!live) {
-            vcs_swarm_engine_peer_drop(engine, ids[i]);
-            vcs_zcode_work_node_peer_drop(work, ids[i]);
-        }
+    size_t known = vcs_swarm_engine_peer_ids(engine, ids, VCS_SWARM_MAX_PEERS);
+    struct swarm_membership_peer peers[2 * VCS_SWARM_MAX_PEERS] = {0};
+    size_t count = swarm_membership_snapshot(nm, ids, known, peers);
+    for (size_t i = 0; i < known; i++) {
+        if (peers[i].live)
+            continue;
+        vcs_swarm_engine_peer_drop(engine, ids[i]);
+        vcs_zcode_work_node_peer_drop(work, ids[i]);
+        boot_zcode_swarm_receipt_peer_drop(ids[i]);
     }
-    zcl_mutex_unlock(&nm->cs_nodes);
+    for (size_t i = 0; i < count; i++)
+        if (peers[i].keyed)
+            (void)swarm_add_snapshot_peer(engine, work, peers[i].id,
+                                          peers[i].key, true);
 }
 
 void boot_zcode_swarm_send(struct msg_processor *mp, struct p2p_node *node,

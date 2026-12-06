@@ -215,6 +215,14 @@ static struct receipt_peer *peer_find(struct vcs_swarm_receipt_session *s,
     return p;
 }
 
+void vcs_swarm_receipt_session_peer_drop(struct vcs_swarm_receipt_session *s,
+                                         uint64_t peer)
+{
+    struct receipt_peer *p = peer_find(s, peer, false);
+    if (p)
+        memset(p, 0, sizeof(*p));
+}
+
 bool vcs_swarm_receipt_session_local_pub(
     const struct vcs_swarm_receipt_session *s, uint8_t out[33])
 {
@@ -426,9 +434,11 @@ static bool vcs_swarm_receipt_session_party_roles(
 static bool vcs_swarm_receipt_session_bind_remote(struct receipt_peer *p,
                                                   const uint8_t *remote_pub)
 {
-    if (p && p->have_remote && memcmp(p->remote_pub, remote_pub, 33) != 0)
+    if (!p || !remote_pub)
         return false;
-    if (p && !p->have_remote) {
+    if (p->have_remote && memcmp(p->remote_pub, remote_pub, 33) != 0)
+        return false;
+    if (!p->have_remote) {
         memcpy(p->remote_pub, remote_pub, 33);
         p->have_remote = true;
     }

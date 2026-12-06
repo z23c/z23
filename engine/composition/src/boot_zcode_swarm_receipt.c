@@ -42,6 +42,11 @@ void boot_zcode_swarm_receipt_close(void)
     s_open_attempted = false;
 }
 
+void boot_zcode_swarm_receipt_peer_drop(uint64_t peer)
+{
+    vcs_swarm_receipt_session_peer_drop(s_session, peer);
+}
+
 static bool is_identity(const uint8_t *payload, size_t len)
 {
     return payload && len == VCS_SWARM_RECEIPT_IDENTITY_BYTES &&
@@ -80,6 +85,8 @@ bool boot_zcode_swarm_receipt_frame(
     if (!receipt_frame_context_ready(session, engine, book, node))
         return true; /* consume; never feed ZSID/ZSR1 to the swarm codec */
     uint64_t peer = boot_zcode_swarm_peer_id(node);
+    if (!vcs_swarm_engine_peer_known(engine, peer))
+        return true;
     if (is_identity(payload, payload_len)) {
         if (!vcs_swarm_receipt_identity_note(session, peer, payload,
                                              payload_len))
@@ -114,6 +121,8 @@ size_t boot_zcode_swarm_receipt_drain(
     if (!session || !mp || !node || !engine)
         return 0;
     uint64_t peer = boot_zcode_swarm_peer_id(node);
+    if (!vcs_swarm_engine_peer_known(engine, peer))
+        return 0;
     size_t sent = 0;
     uint8_t ident[VCS_SWARM_RECEIPT_IDENTITY_BYTES];
     size_t ident_len = 0;
@@ -206,5 +215,8 @@ bool boot_zcode_swarm_receipt_dump_state_json(struct json_value *out,
                                               const char *key)
 {
     (void)key;
-    return boot_zcode_swarm_receipt_dump_session_json(out, s_session);
+    boot_zcode_swarm_lock();
+    bool ok = boot_zcode_swarm_receipt_dump_session_json(out, s_session);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
+    return ok;
 }

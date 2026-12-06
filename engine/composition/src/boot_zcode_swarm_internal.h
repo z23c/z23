@@ -46,7 +46,6 @@ bool boot_review_recovery_on_time(
     const struct vcs_zcode_work_review_result_v1 *result, int64_t observed_at,
     int64_t event_deadline);
 
-extern zcl_mutex_t zcode_swarm_lock_state;
 extern struct vcs_zcode_work_node *zcode_swarm_work;
 extern uint8_t zcode_swarm_secret[32], zcode_swarm_pubkey[32];
 extern bool zcode_swarm_key_ready;
@@ -55,7 +54,6 @@ extern struct boot_review_slot zcode_swarm_review_slot;
 extern struct boot_review_pending_result
     zcode_swarm_review_pending[VCS_ZCODE_WORK_NODE_MAX_RESULTS];
 extern struct boot_svc_ctx *zcode_swarm_svc;
-void boot_zcode_swarm_lock(void);
 bool boot_zcode_work_workspace(void);
 bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall);
 bool boot_review_assign(uint64_t peer,

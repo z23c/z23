@@ -69,7 +69,8 @@
 static_assert(VCS_ZCODE_TASK_MAX_OUTPUT_BYTES <= UINT64_MAX - 32u,
               "signed output limit must leave room for action binding");
 zcl_mutex_t zcode_swarm_lock_state;
-static bool s_lock_init;
+static atomic_bool s_lock_init;
+static zcl_once_t s_lock_once = ZCL_ONCE_INIT;
 static struct vcs_swarm_engine *s_engine;   /* owned here */
 struct vcs_zcode_work_node *zcode_swarm_work;  /* owned work adapter */
 static struct vcs_service_book *s_book;     /* owned here */
@@ -124,7 +125,6 @@ static size_t boot_zcode_swarm_drain_node(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct p2p_node *node);
 bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall);
-void boot_zcode_swarm_lock(void);
 bool boot_zcode_work_workspace(void)
 {
     if (zcode_swarm_workspace[0]) return true;
@@ -788,15 +788,15 @@ bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall)
     s_work_capability_expires = capability.expires_unix;
     return true;
 }
+static void boot_zcode_swarm_lock_init(void)
+{
+    zcl_mutex_init(&zcode_swarm_lock_state);
+    atomic_store(&s_lock_init, true);
+}
+
 void boot_zcode_swarm_lock(void)
 {
-    if (!s_lock_init) {
-        /* wire() initializes eagerly before the supervisor child can
-         * fire; this fallback covers a frame arriving on an unwired
-         * msg_processor (single message-handler thread at that point). */
-        zcl_mutex_init(&zcode_swarm_lock_state);
-        s_lock_init = true;
-    }
+    (void)zcl_once_call(&s_lock_once, boot_zcode_swarm_lock_init);
     zcl_mutex_lock(&zcode_swarm_lock_state);
 }
 /* score_fn for the engine: earned score from the reward ledger. Pseudo-
@@ -1050,7 +1050,7 @@ static size_t boot_zcode_swarm_find_peers(const char *onion,
                                           const uint8_t *noise_fp,
                                           uint64_t *ids, size_t max)
 {
-    if (!ids || max == 0 || !s_lock_init)
+    if (!ids || max == 0 || !atomic_load(&s_lock_init))
         return 0;
     boot_zcode_swarm_lock();
     struct net_manager *nm = zcode_swarm_svc && zcode_swarm_svc->msg_processor
@@ -1084,7 +1084,7 @@ size_t boot_zcode_swarm_peers_for_noise(const uint8_t fingerprint[32],
 
 bool boot_zcode_swarm_local_noise_fingerprint(uint8_t out[32])
 {
-    if (!out || !s_lock_init)
+    if (!out || !atomic_load(&s_lock_init))
         return false;
     boot_zcode_swarm_lock();
     struct net_manager *nm = zcode_swarm_svc && zcode_swarm_svc->msg_processor
@@ -1398,10 +1398,7 @@ bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trick
 void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc)
 {
     if (!svc || !svc->msg_processor) return;
-    if (!s_lock_init) {
-        zcl_mutex_init(&zcode_swarm_lock_state);
-        s_lock_init = true;
-    }
+    (void)zcl_once_call(&s_lock_once, boot_zcode_swarm_lock_init);
     atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
     pthread_mutex_lock(&s_callback_lock);
     s_callbacks_active = true;
