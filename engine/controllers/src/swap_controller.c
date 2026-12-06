@@ -3,6 +3,7 @@
  * Atomic Swap RPC controller.
  * Cross-chain: ZCL <-> BTC, LTC, DOGE via HTLC. */
 
+#include "base/hex.h"
 #include "controllers/wallet_private_broadcast.h"
 #include "platform/time_compat.h"
 #include "controllers/swap_controller.h"
@@ -103,6 +104,7 @@ static void swap_to_json(const struct swap_contract *swap, struct json_value *ob
     if (swap->has_secret) {
         HexStr(swap->secret, 32, false, hex, sizeof(hex));
         json_push_kv_str(obj, "secret", hex);
+        memory_cleanse(hex, sizeof(hex));
     }
 
     double amt = swap->amount / 100000000.0;
@@ -157,7 +159,13 @@ bool swap_amount_to_zat(double amount_coins, int64_t *zat_out)
         amount_coins > max_whole_coins ||
         amount_coins * 100000000.0 < 1.0)
         return false;
-    *zat_out = (int64_t)(amount_coins * 100000000.0);
+    /* Round to nearest: truncation turns 0.57 coins (56999999.99999999 as a
+     * double) into 56999999 zatoshi, silently shorting the contract. */
+    double scaled = amount_coins * 100000000.0;
+    int64_t zat = (int64_t)llround(scaled);
+    if (zat < 1 || fabs(scaled - (double)zat) > 0.01)
+        return false;
+    *zat_out = zat;
     return true;
 }
 
@@ -233,11 +241,13 @@ static bool swap_build_and_persist(const char *my_addr, const char *counter_addr
     swap.created_at = (int64_t)platform_time_wall_time_t();
 
     if (!g_swap_ndb || !db_swap_save(g_swap_ndb, &swap)) {
+        memory_cleanse(swap.secret, sizeof(swap.secret));
         json_set_str(result, "Failed to persist swap contract");
         return false;
     }
 
     swap_to_json(&swap, result);
+    memory_cleanse(swap.secret, sizeof(swap.secret));
     return true;
 }
 
@@ -345,9 +355,11 @@ static bool rpc_swap_initiate(const struct json_value *params, bool help,
     uint8_t secret[32], secret_hash[32];
     htlc_generate_secret(secret, secret_hash);
 
-    if (!swap_build_and_persist(my_addr, counter_addr, amount, locktime_abs,
-                                chain, secret_hash, secret, SWAP_INITIATOR,
-                                result))
+    bool built = swap_build_and_persist(my_addr, counter_addr, amount,
+                                        locktime_abs, chain, secret_hash,
+                                        secret, SWAP_INITIATOR, result);
+    memory_cleanse(secret, sizeof(secret));
+    if (!built)
         return false;
 
     const struct swap_chain_params *cp = swap_get_chain_params(chain);
@@ -454,7 +466,19 @@ static bool swap_resolve_funding(const struct json_value *params,
             json_set_str(result, "Invalid funding_txid (expect 64-char hex)");
             return false;
         }
-        out->n = (uint32_t)json_get_int(json_at(params, arg_vout));
+        /* Omitted vout means output 0; an explicit one must fit a uint32_t
+         * exactly, or 4294967296 would silently select output 0. */
+        int64_t vout = 0;
+        if (json_size(params) > (size_t)arg_vout) {
+            const struct json_value *vv = json_at(params, arg_vout);
+            if (!vv || vv->type != JSON_INT ||
+                json_get_int(vv) < 0 || json_get_int(vv) > UINT32_MAX) {
+                json_set_str(result, "Invalid funding vout");
+                return false;
+            }
+            vout = json_get_int(vv);
+        }
+        out->n = (uint32_t)vout;
         return true;
     }
 
@@ -541,6 +565,7 @@ static bool swap_key_for_pkh(const uint8_t pkh[20], struct privkey *key,
     zcl_mutex_unlock(&g_swap_wallet->cs);
 
     if (!got) {
+        memory_cleanse(key->vch, sizeof(key->vch));
         json_set_str(result,
             "Wallet does not hold the private key required to settle this "
             "swap (the pubkey-hash in the contract is not ours)");
@@ -685,24 +710,11 @@ static bool swap_secret_for_redeem(const char *secret_hex,
 
 /* ── swap_redeem ────────────────────────────────────────────────── */
 
-static bool rpc_swap_redeem(const struct json_value *params, bool help,
-                            struct json_value *result)
+/* Redeem body; the caller owns and cleanses the preimage buffer on every
+ * return path. */
+static bool swap_redeem_run(const struct json_value *params,
+                            struct json_value *result, uint8_t secret[32])
 {
-    if (swap_settle_usage(params, help, 2,
-            "swap_redeem \"swap_id\" \"secret\" [\"funding_txid\" vout]\n"
-            "\nClaim a FUNDED HTLC on the ZCL chain by revealing the secret.\n"
-            "Builds the redeem tx (claim branch), signs it with the wallet's\n"
-            "recipient key, broadcasts it, and marks the swap redeemed.\n"
-            "\nArguments:\n"
-            "1. swap_id      (string) The swap contract id\n"
-            "2. secret       (string) 64-char hex preimage of secret_hash\n"
-            "3. funding_txid (string, optional) The tx that funded the P2SH\n"
-            "4. vout         (number, optional) Output index of the funding\n"
-            "\nZCL-chain only: the counterparty leg on BTC/LTC/DOGE must be\n"
-            "settled by that chain's wallet (cross-chain broadcast is out of\n"
-            "scope here).\n", result))
-        return true;
-
     const char *swap_id = json_get_str(json_at(params, 0));
     const char *secret_hex = json_get_str(json_at(params, 1));
 
@@ -711,7 +723,6 @@ static bool rpc_swap_redeem(const struct json_value *params, bool help,
 
     if (swap_already_settled(&swap, result)) return false;
 
-    uint8_t secret[32];
     if (!swap_secret_for_redeem(secret_hex, &swap, secret, result)) return false;
 
     struct outpoint funding;
@@ -773,6 +784,7 @@ static bool rpc_swap_redeem(const struct json_value *params, bool help,
     if (!db_swap_save(g_swap_ndb, &swap))
         LOG_WARN("swap", "swap_redeem: broadcast OK but state persist failed "
                  "for %s", swap_id);
+    memory_cleanse(swap.secret, sizeof(swap.secret));
 
     json_set_object(result);
     json_push_kv_str(result, "status", "redeemed");
@@ -780,6 +792,30 @@ static bool rpc_swap_redeem(const struct json_value *params, bool help,
     json_push_kv_str(result, "txid", txid_hex);
     json_push_kv_int(result, "amount_zatoshi", funding_value);
     return true;
+}
+
+static bool rpc_swap_redeem(const struct json_value *params, bool help,
+                            struct json_value *result)
+{
+    if (swap_settle_usage(params, help, 2,
+            "swap_redeem \"swap_id\" \"secret\" [\"funding_txid\" vout]\n"
+            "\nClaim a FUNDED HTLC on the ZCL chain by revealing the secret.\n"
+            "Builds the redeem tx (claim branch), signs it with the wallet's\n"
+            "recipient key, broadcasts it, and marks the swap redeemed.\n"
+            "\nArguments:\n"
+            "1. swap_id      (string) The swap contract id\n"
+            "2. secret       (string) 64-char hex preimage of secret_hash\n"
+            "3. funding_txid (string, optional) The tx that funded the P2SH\n"
+            "4. vout         (number, optional) Output index of the funding\n"
+            "\nZCL-chain only: the counterparty leg on BTC/LTC/DOGE must be\n"
+            "settled by that chain's wallet (cross-chain broadcast is out of\n"
+            "scope here).\n", result))
+        return true;
+
+    uint8_t secret[32] = {0};
+    bool ok = swap_redeem_run(params, result, secret);
+    memory_cleanse(secret, sizeof(secret));
+    return ok;
 }
 
 /* ── swap_refund ────────────────────────────────────────────────── */
@@ -912,14 +948,16 @@ static bool rpc_swap_extractsecret(const struct json_value *params, bool help,
         return false;
     }
     uint8_t buf[MAX_SCRIPT_SIZE];
-    size_t n = ParseHex(hex, buf, sizeof(buf));
-    if (n == 0) {
+    size_t n = 0;
+    if (!zcl_hex_decode_n(hex, buf, sizeof(buf), &n) || n == 0) {
         json_set_str(result, "Invalid scriptsig_hex");
         return false;
     }
 
     uint8_t secret[32];
     if (!htlc_extract_secret(buf, n, secret)) {
+        memory_cleanse(secret, sizeof(secret));
+        memory_cleanse(buf, sizeof(buf));
         json_set_str(result,
             "No 32-byte secret found in scriptSig (not an HTLC redeem input?)");
         return false;
@@ -938,6 +976,9 @@ static bool rpc_swap_extractsecret(const struct json_value *params, bool help,
     json_set_object(result);
     json_push_kv_str(result, "secret", shex);
     json_push_kv_str(result, "secret_hash", hhex);
+    memory_cleanse(secret, sizeof(secret));
+    memory_cleanse(shex, sizeof(shex));
+    memory_cleanse(buf, sizeof(buf));
     return true;
 }
 

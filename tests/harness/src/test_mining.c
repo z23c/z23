@@ -793,6 +793,37 @@ static int mining_rate_extra(struct rpc_table *t, struct block_index *blocks)
 }
 
 
+static bool mining_refuses(struct rpc_table *t, const char *name, const char *args,
+                           const char *message)
+{
+    struct json_value p = {0}, out = {0};
+    bool ok = json_read(&p, args, strlen(args)) && !rpc_table_execute(t, name, &p, &out);
+    const char *got = json_get_str(&out);
+    ok = ok && got && strcmp(got, message) == 0;
+    json_free(&p);
+    json_free(&out);
+    return ok;
+}
+
+/* Wire-width and malformed-hex refusals: a height above INT32_MAX must not
+ * truncate onto a small height, and submitblock must not decode a valid hex
+ * prefix of a string that carries bad characters or an odd nibble. */
+static int mining_wire_bounds(struct rpc_table *t)
+{
+    int failures = 0;
+    MT_CHECK("getblocksubsidy refuses a height that truncates to 1",
+             mining_refuses(t, "getblocksubsidy", "[4294967297]",
+                            "height must be in 0..2147483647"));
+    MT_CHECK("getblocksubsidy refuses a negative height",
+             mining_refuses(t, "getblocksubsidy", "[-1]",
+                            "height must be in 0..2147483647"));
+    MT_CHECK("submitblock refuses odd-length hex",
+             mining_refuses(t, "submitblock", "[\"abc\"]", "Block decode failed"));
+    MT_CHECK("submitblock refuses a bad-character suffix",
+             mining_refuses(t, "submitblock", "[\"0000zz\"]", "Block decode failed"));
+    return failures;
+}
+
 static int mining_rate_cases(void)
 {
     int failures = 0;
@@ -827,6 +858,7 @@ static int mining_rate_cases(void)
     json_free(&args);
     json_free(&out);
     failures += mining_rate_extra(&t, blocks);
+    failures += mining_wire_bounds(&t);
     blocks[0].nTime = blocks[1].nTime = blocks[2].nTime = blocks[3].nTime;
     MT_CHECK("equal times rate zero", mining_rate_call(&t, "getnetworksolps", "[]", 0));
     rpc_mining_set_state(NULL, NULL, NULL);

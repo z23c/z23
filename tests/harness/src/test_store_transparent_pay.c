@@ -450,6 +450,31 @@ static int tstp_claim_failures(void)
     return failures;
 }
 
+/* A corrupted non-positive tokens_per_purchase must never reach the uint64_t
+ * mint cast (-1 would wrap to 2^64-1 tokens): the paid order stays pending. */
+static int tstp_nonpositive_tokens(void)
+{
+    int failures = 0;
+    struct tstp_claim_fixture f = {0};
+    bool setup = tstp_claim_setup(&f);
+    TSTP_CHECK("non-positive tokens fixture", setup);
+    if (setup) {
+        uint64_t before = tstp_claim_balance(&f);
+        char sql[128];
+        snprintf(sql, sizeof(sql), "UPDATE products SET tokens_per_purchase=-1 "
+                 "WHERE id=%lld", (long long)f.offer.product_id);
+        bool corrupted = sqlite3_exec(f.ndb.db, sql, NULL, NULL, NULL) == SQLITE_OK;
+        store_process_payments_with_db(&f.ndb, f.datadir, TSTP_TIP);
+        TSTP_CHECK("negative tokens_per_purchase mints nothing", corrupted &&
+            tstp_order_status(f.datadir, f.order_id) == STORE_ORDER_PENDING &&
+            tstp_claim_balance(&f) == before);
+    }
+    if (f.ndb.open)
+        node_db_close(&f.ndb);
+    test_cleanup_tmpdir(f.datadir);
+    return failures;
+}
+
 enum {
     TSTP_PAY_EXACT = 0,
     TSTP_PAY_TIMES_10 = 1,
@@ -1091,6 +1116,7 @@ int test_store_transparent_pay(void)
     failures += tstp_csrf_concurrent();
     failures += tstp_claim_stale_page();
     failures += tstp_claim_failures();
+    failures += tstp_nonpositive_tokens();
     failures += tstp_exact_chain_payment();
 
     test_make_tmpdir(datadir, sizeof(datadir), "store_transparent_pay",

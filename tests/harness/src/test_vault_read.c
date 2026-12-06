@@ -479,6 +479,10 @@ static int vr_check_swap_amount_conversions(void)
              zat == 9223372036800000000LL);
     VR_CHECK("fractional amount converts to exact zatoshis",
              swap_amount_to_zat(1337.42, &zat) && zat == 133742000000LL);
+    VR_CHECK("0.57 coins is 57000000 zatoshi, not truncated to 56999999",
+             swap_amount_to_zat(0.57, &zat) && zat == 57000000LL);
+    VR_CHECK("1.15 coins is 115000000 zatoshi, not truncated",
+             swap_amount_to_zat(1.15, &zat) && zat == 115000000LL);
     return failures;
 }
 
@@ -779,6 +783,39 @@ static int vr_swap_funding_case(struct node_db *db, struct coins_view_cache *coi
     return failures;
 }
 
+/* A vout above UINT32_MAX must not wrap onto a real output index, and a
+ * malformed scriptSig hex must not decode as its valid prefix. */
+static int vr_swap_wire_bounds(struct node_db *db, struct swap_contract *swap)
+{
+    int failures = 0;
+    const char *txid = "5151515151515151515151515151515151515151"
+                       "515151515151515151515151";
+    char body[256];
+    struct swap_contract stored;
+    struct json_value params = {0}, result = {0};
+
+    swap->state = SWAP_PENDING;
+    VR_CHECK("wire-bounds fixture saved", db_swap_save(db, swap));
+    snprintf(body, sizeof(body), "[\"%s\",\"%s\",4294967296]", swap->swap_id, txid);
+    bool parsed = json_read(&params, body, strlen(body));
+    VR_CHECK("status with a wrapping vout does not confirm funding",
+             parsed && rpc_table_execute(&vr_swap_rpc, "swap_status", &params, &result) &&
+             !json_get_bool(json_get(&result, "funding_confirmed")));
+    VR_CHECK("wrapping vout leaves the swap pending",
+             db_swap_find(db, swap->swap_id, &stored) && stored.state == SWAP_PENDING);
+    json_free(&params);
+    json_free(&result);
+    snprintf(body, sizeof(body), "[\"%s\",\"%s\",4294967296]", swap->swap_id, txid);
+    VR_CHECK("refund refuses a vout that wraps to output 0",
+             vr_swap_error("swap_refund", body, "Invalid funding vout"));
+    snprintf(body, sizeof(body), "[\"%s\",\"%s\",-1]", swap->swap_id, txid);
+    VR_CHECK("refund refuses a negative vout",
+             vr_swap_error("swap_refund", body, "Invalid funding vout"));
+    VR_CHECK("extractsecret refuses hex with a bad suffix",
+             vr_swap_error("swap_extractsecret", "[\"00zz\"]", "Invalid scriptsig_hex"));
+    return failures;
+}
+
 static int vr_swap_security_regressions(void)
 {
     int failures = 0;
@@ -812,6 +849,7 @@ static int vr_swap_security_regressions(void)
         failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount - 1);
         failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount);
         failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount + 1);
+        failures += vr_swap_wire_bounds(&db, &swap);
     }
     VR_CHECK("underfunded attempts never enter the mempool", tx_mempool_size(&pool) == 0);
     rpc_swap_set_context(NULL, NULL, NULL, NULL, NULL, NULL);

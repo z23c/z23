@@ -618,10 +618,16 @@ static bool rpc_submitblock(const struct json_value *params, bool help,
     }
     size_t hex_len = strlen(hex);
     size_t bin_len = hex_len / 2;
+    /* ParseHex stops silently at the first bad character, which would let a
+     * truncated or garbage-suffixed block decode as a shorter valid one. */
+    if (hex_len == 0 || (hex_len & 1)) {
+        json_set_str(result, "Block decode failed");
+        return false;
+    }
     unsigned char *bin = zcl_malloc(bin_len, "submitblock_bin");
     if (!bin) LOG_FAIL("mining", "malloc failed for submitblock hex decode (%zu bytes)", bin_len);
 
-    size_t parsed = ParseHex(hex, bin, bin_len);
+    size_t parsed = zcl_hex_decode(hex, bin, bin_len) ? bin_len : 0;
     if (parsed == 0) {
         free(bin);
         json_set_str(result, "Block decode failed");
@@ -856,17 +862,26 @@ static bool rpc_getblocksubsidy(const struct json_value *params, bool help,
         "getblocksubsidy height\n"
         "Returns block subsidy reward of block at given height.");
 
+    if (!ctx->main_state) {
+        json_set_str(result, "Mining state not initialized");
+        return false;
+    }
     struct block_index *tip = active_chain_tip(&ctx->main_state->chain_active);
     int default_height = tip ? tip->nHeight : 0;
 
     struct rpc_params p;
     rpc_params_init(&p, params);
     rpc_params_expect(&p, 0, 1);
-    int height = (int)rpc_permit_int(&p, 0, "height", default_height);
+    int64_t wide_height = rpc_permit_int(&p, 0, "height", default_height);
     if (rpc_params_invalid(&p)) {
         rpc_params_error(&p, result);
         return false;
     }
+    if (wide_height < 0 || wide_height > INT32_MAX) {
+        json_set_str(result, "height must be in 0..2147483647");
+        return false;
+    }
+    int height = (int)wide_height;
 
     const struct chain_params *cp = chain_params_get();
 

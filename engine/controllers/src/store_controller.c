@@ -688,6 +688,16 @@ static bool store_reconcile_pending_order(
                      (long long)order_id, (long long)order_id, pay_addr);
         return true;
     }
+    /* tokens_per_purchase is signed; a non-positive stored value would wrap
+     * to a ~2^64 mint through the uint64_t cast below. Refuse, stay pending. */
+    if (order->tokens_per_purchase <= 0) {
+        if ((*log_budget)-- > 0)
+            LOG_ERROR("store", "order #%lld has a visible payment but a "
+                      "non-positive tokens_per_purchase (%lld) - not minting",
+                      (long long)order_id,
+                      (long long)order->tokens_per_purchase);
+        return true;
+    }
     int64_t received = store_confirmed_payment(ndb, pay_addr, order_id,
                                                min_height);
     if (received < order->amount_zatoshi)
