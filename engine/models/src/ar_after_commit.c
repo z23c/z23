@@ -92,6 +92,8 @@ bool ar_after_commit_enqueue(void (*fn)(void *record, void *ctx), void *ctx,
 {
     if (!fn)
         return true; /* nothing registered is not a failure */
+    if (!record)
+        LOG_FAIL("db", "after_commit: hook has no saved record");
 
     if (g_depth == 0) {
         /* No transaction: the statement has already succeeded and is durable
@@ -102,8 +104,8 @@ bool ar_after_commit_enqueue(void (*fn)(void *record, void *ctx), void *ctx,
         return true;
     }
 
-    if (!record || record_size == 0)
-        LOG_FAIL("db", "after_commit: hook has no record size to copy — "
+    if (record_size == 0)
+        LOG_FAIL("db", "after_commit: hook has no record size to copy; "
                         "register it with ar_register_after_commit(cbs, fn, "
                         "sizeof(*record))");
     if (g_len >= AR_AFTER_COMMIT_MAX_QUEUED)

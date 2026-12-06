@@ -51,7 +51,11 @@
 static const char OP_RETURN_INDEX_FOLD_TAG_V2[] = "ZCL.op_return_index.fold.v2";
 static const char OP_RETURN_INDEX_BASE_TAG_V2[] = "ZCL.op_return_index.base.v2";
 
-DEFINE_MODEL_CALLBACKS(op_return_index)
+struct ar_callbacks *db_op_return_index_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static atomic_flag g_fold_reset_guard = ATOMIC_FLAG_INIT;
 
@@ -225,6 +229,8 @@ bool db_op_return_index_save(struct node_db *ndb,
         LOG_FAIL("op_return_index", "db_op_return_index_save: row is NULL");
 
     struct ar_callbacks *cbs = db_op_return_index_callbacks();
+    if (!memchr(row->tag_text, '\0', sizeof(row->tag_text)))
+        LOG_FAIL("op_return_index", "Cannot save an unterminated tag");
     struct qb q;
     qb_insert(&q, QB_T_op_return_index, QB_INSERT_OR_IGNORE);
     qb_value_blob(&q, QB_C_op_return_index_txid, row->txid, 32);
@@ -316,6 +322,10 @@ static bool read_v2_record(struct node_db *ndb,
     if (len != OP_RETURN_INDEX_STATE_RECORD_LEN)
         return false;
     if (buf[0] != OP_RETURN_INDEX_STATE_VERSION_BYTE)
+        return false;
+    int64_t base = zcl_read_i64_le(buf + 1);
+    int64_t height = zcl_read_i64_le(buf + 41);
+    if (base < 0 || base > INT32_MAX || height < base - 1 || height > INT32_MAX)
         return false;
     memcpy(rec, buf, OP_RETURN_INDEX_STATE_RECORD_LEN);
     return true;
@@ -485,9 +495,9 @@ bool op_return_index_set_cursor(struct node_db *ndb,
 {
     if (!ndb || !ndb->open || !cur)
         LOG_FAIL("op_return_index", "set_cursor: invalid args");
-    if (cur->height < cur->base_height - 1)
+    if (cur->base_height < 0 || cur->height < cur->base_height - 1)
         LOG_FAIL("op_return_index",
-                 "set_cursor: height=%d is below base_height=%d - 1 — the "
+                 "set_cursor: invalid height=%d or base_height=%d; the "
                  "cursor may never sit outside its declared range",
                  cur->height, cur->base_height);
 

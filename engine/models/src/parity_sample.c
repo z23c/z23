@@ -8,7 +8,11 @@
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 
-DEFINE_MODEL_CALLBACKS(parity_sample)
+struct ar_callbacks *db_parity_sample_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 bool db_parity_sample_validate(const struct db_parity_sample *s,
                                struct ar_errors *errors)
@@ -32,9 +36,12 @@ bool db_parity_sample_save(struct node_db *ndb,
     if (!ndb || !ndb->open || !s) {
         LOG_FAIL("model", "db_parity_sample_save: bad args");
     }
-    if (s->ts == 0)
-        ((struct db_parity_sample *)s)->ts =
-            (int64_t)platform_time_wall_unix();
+    struct db_parity_sample stamped;
+    if (s->ts == 0) {
+        stamped = *s;
+        stamped.ts = (int64_t)platform_time_wall_unix();
+        s = &stamped;
+    }
 
     struct qb q;
     qb_insert(&q, QB_T_parity_samples, QB_INSERT_PLAIN);

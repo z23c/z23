@@ -15,7 +15,11 @@
 #include "models/activerecord.h"
 #include "models/ar_after_commit.h"
 #include "models/file_service.h"
+#include "models/op_return_index.h"
+#include "models/parity_sample.h"
+#include "models/tx_index.h"
 #include "models/utxo.h"
+#include "base/serialize_le.h"
 #include "event/event.h"
 
 #include <pthread.h>
@@ -1176,6 +1180,131 @@ static int t_after_commit_refuses_without_a_record_size(void)
 }
 /* ── Aggregator ─────────────────────────────────────────────── */
 
+static void dt_dispose_committed(void *record, void *ctx)
+{
+    (void)record;
+    db_txn_auto_rollback(ctx);
+}
+
+static int t_after_commit_can_dispose_scope(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    dt_install_observer();
+    struct db_txn *txn = db_txn_begin(&ndb, "test.after_commit.dispose");
+    int record = 1;
+    bool queued = txn && ar_after_commit_enqueue(dt_dispose_committed, &txn,
+                                                   &record, sizeof(record));
+    DT_RUN("dt: a commit hook can dispose of the committed handle",
+           queued && db_txn_commit(txn) && txn == NULL &&
+           atomic_load(&g_ev_commit) == 1 && atomic_load(&g_ev_leaked) == 0);
+    db_txn_auto_rollback(&txn);
+    DT_RUN("ac: a missing record cannot reach an immediate hook",
+           !ar_after_commit_enqueue(dt_dispose_committed, &txn, NULL, 0));
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int dt_deny_rollback(void *ctx, int action, const char *arg,
+                            const char *detail, const char *db, const char *trigger)
+{
+    (void)ctx; (void)detail; (void)db; (void)trigger;
+    return action == SQLITE_TRANSACTION && strcmp(arg, "ROLLBACK") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int t_explicit_rollback_retry(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    struct db_txn *txn = db_txn_begin(&ndb, "test.rollback.retry");
+    bool installed = sqlite3_set_authorizer(ndb.db, dt_deny_rollback, NULL)
+        == SQLITE_OK;
+    db_txn_rollback(txn);
+    DT_RUN("dt: denied rollback leaves the handle eligible for cleanup",
+           txn && installed && !txn->rolled_back && !sqlite3_get_autocommit(ndb.db));
+    int cleared = sqlite3_set_authorizer(ndb.db, NULL, NULL);
+    db_txn_auto_rollback(&txn);
+    DT_RUN("dt: cleanup retries a denied rollback",
+           cleared == SQLITE_OK && sqlite3_get_autocommit(ndb.db));
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int t_model_values_in_transaction(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    struct db_txn *txn = db_txn_begin(&ndb, "test.model.values");
+    static const struct db_parity_sample sample = {0};
+    struct db_parity_sample saved;
+    DT_RUN("dt: a read-only parity sample gets a timestamp on disk",
+           txn && db_parity_sample_save(&ndb, &sample) && sample.ts == 0 &&
+           db_parity_sample_recent(&ndb, &saved, 1) == 1 && saved.ts > 0);
+
+    bool inserted = node_db_exec(&ndb,
+        "INSERT INTO tx_outputs(txid,vout,value,block_height) VALUES"
+        "(zeroblob(32),4294967295,42,0),(zeroblob(32),0,'invalid',0)");
+    int64_t value = -1;
+    const uint8_t txid[32] = {0};
+    DT_RUN("dt: output lookup binds the full uint32_t index",
+           inserted && db_tx_output_value(&ndb, txid, UINT32_MAX, &value) &&
+           value == 42);
+    DT_RUN("dt: output lookup rejects noninteger values without publishing them",
+           inserted && !db_tx_output_value(&ndb, txid, 0, &value) && value == 42);
+    db_txn_rollback(txn);
+    db_txn_auto_rollback(&txn);
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int t_catalog_boundary_inputs_in_transaction(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    struct db_txn *txn = db_txn_begin(&ndb, "test.catalog.boundaries");
+    struct op_return_index_row row = {0};
+    memset(row.tag_text, 'x', sizeof(row.tag_text));
+    DT_RUN("dt: catalog save rejects an unterminated tag",
+           txn && !db_op_return_index_save(&ndb, &row) &&
+           op_return_index_count(&ndb) == 0);
+    struct op_return_index_cursor cursor = {.base_height = INT32_MIN};
+    DT_RUN("dt: catalog rejects a negative cursor base",
+           txn && !op_return_index_set_cursor(&ndb, &cursor));
+    uint8_t encoded[81] = {2};
+    zcl_write_i64_le(encoded + 41, (int64_t)UINT32_MAX + 1);
+    DT_RUN("dt: catalog rejects a stored height outside the cursor type",
+           txn && node_db_state_set(&ndb, "op_return_index_state.v2",
+                                    encoded, sizeof(encoded)) &&
+           !op_return_index_get_cursor(&ndb, &cursor));
+    db_txn_rollback(txn);
+    db_txn_auto_rollback(&txn);
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int t_checked_tx_lookup_rejects_bad_offset(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    bool inserted = node_db_exec(&ndb,
+        "INSERT INTO transactions(txid,block_hash,block_height,tx_index,file_num,file_pos)"
+        " VALUES(zeroblob(32),zeroblob(32),1,0,0,4294967296)");
+    const uint8_t txid[32] = {0};
+    struct db_tx_index row = {.file_pos = -1};
+    bool present = true;
+    DT_RUN("dt: checked lookup rejects an out-of-range offset",
+           inserted && !db_tx_find_checked(&ndb, txid, &row, &present) &&
+           !present && row.file_pos == -1);
+    node_db_close(&ndb);
+    return failures;
+}
+
 int test_db_txn(void)
 {
     printf("\n=== db_txn tests ===\n");
@@ -1206,6 +1335,11 @@ int test_db_txn(void)
     failures += t_after_commit_immediate_without_transaction();
     failures += t_after_commit_only_outermost_drains();
     failures += t_after_commit_refuses_without_a_record_size();
+    failures += t_after_commit_can_dispose_scope();
+    failures += t_explicit_rollback_retry();
+    failures += t_model_values_in_transaction();
+    failures += t_catalog_boundary_inputs_in_transaction();
+    failures += t_checked_tx_lookup_rejects_bad_offset();
 
     event_clear_observers(EV_DB_TXN_BEGIN);
     event_clear_observers(EV_DB_TXN_COMMIT);

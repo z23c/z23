@@ -16,16 +16,16 @@
 #include "models/tx_index.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
+#include "util/sync.h"
 #include "event/event.h"
 #include "crypto/sha3.h"
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "util/safe_alloc.h"
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
-
-DEFINE_MODEL_CALLBACKS(utxo)
 
 /* before_save: validate money range + script coherence */
 static bool utxo_before_save(void *record, void *ctx)
@@ -55,14 +55,20 @@ static void utxo_after_save(void *record, void *ctx)
                 u->height, (long long)u->value);
 }
 
+static struct ar_callbacks utxo_callbacks;
+
 static void utxo_init_hooks(void)
 {
-    static bool done = false;
-    if (done) return;
-    struct ar_callbacks *cbs = db_utxo_callbacks();
-    ar_register_before_save(cbs, utxo_before_save);
-    ar_register_after_save(cbs, utxo_after_save);
-    done = true;
+    ar_register_before_save(&utxo_callbacks, utxo_before_save);
+    ar_register_after_save(&utxo_callbacks, utxo_after_save);
+}
+
+struct ar_callbacks *db_utxo_callbacks(void)
+{
+    static zcl_once_t once = ZCL_ONCE_INIT;
+    if (!zcl_once_call(&once, utxo_init_hooks))
+        LOG_NULL("utxo", "Could not initialize unspent output callbacks");
+    return &utxo_callbacks;
 }
 
 /* SQLite interprets a NULL pointer passed to sqlite3_bind_blob() as SQL NULL,
@@ -74,6 +80,8 @@ static int utxo_bind_script(sqlite3_stmt *stmt, int pos,
 {
     if (u->script_len == 0)
         return sqlite3_bind_zeroblob(stmt, pos, 0);
+    if (u->script_len > INT_MAX)
+        return SQLITE_TOOBIG;
     return AR_BIND_BLOB(stmt, pos, u->script, u->script_len);
 }
 
@@ -104,31 +112,41 @@ bool db_utxo_validate(const struct db_utxo *u, struct ar_errors *errors)
     return !ar_errors_any(errors);
 }
 
-/* ── Save ──────────────────────────────────────────────────────── */
+static bool utxo_bind_insert(sqlite3_stmt *s, const struct db_utxo *u)
+{
+    return AR_BIND_BLOB(s, 1, u->txid, 32) == SQLITE_OK &&
+           AR_BIND_INT(s, 2, (int)u->vout) == SQLITE_OK &&
+           AR_BIND_INT(s, 3, u->value) == SQLITE_OK &&
+           utxo_bind_script(s, 4, u) == SQLITE_OK &&
+           AR_BIND_INT(s, 5, u->script_type) == SQLITE_OK &&
+           AR_BIND_BLOB(s, 6, u->has_address ? u->address_hash : NULL, 20) == SQLITE_OK &&
+           AR_BIND_INT(s, 7, u->height) == SQLITE_OK &&
+           AR_BIND_INT(s, 8, u->is_coinbase) == SQLITE_OK;
+}
+
+static bool utxo_insert(struct node_db *ndb, const struct db_utxo *u)
+{
+    sqlite3_mutex *mutex = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(mutex);
+    sqlite3_stmt *s = ndb->stmt_utxo_insert;
+    bool bound = utxo_bind_insert(s, u);
+    bool ok = bound && AR_STEP_DONE(s);
+    int reset_rc = sqlite3_reset(s);
+    int clear_rc = sqlite3_clear_bindings(s);
+    sqlite3_mutex_leave(mutex);
+    if (!bound)
+        LOG_FAIL("utxo", "Could not bind unspent output details");
+    return ok && reset_rc == SQLITE_OK && clear_rc == SQLITE_OK;
+}
 
 bool db_utxo_save(struct node_db *ndb, const struct db_utxo *u)
 {
-    if (!ndb->open) return false;
-
-    utxo_init_hooks();
+    if (!ndb || !ndb->open || !ndb->stmt_utxo_insert || !u) return false;
     struct ar_callbacks *cbs = db_utxo_callbacks();
+    if (!cbs) return false;
     AR_BEGIN_SAVE(cbs, "utxo", u, db_utxo_validate);
 
-    sqlite3_stmt *s = ndb->stmt_utxo_insert;
-    sqlite3_reset(s);
-    AR_BIND_BLOB(s, 1, u->txid, 32);
-    AR_BIND_INT(s, 2, (int)u->vout);
-    AR_BIND_INT(s, 3, u->value);
-    utxo_bind_script(s, 4, u);
-    AR_BIND_INT(s, 5, (int)u->script_type);
-    if (u->has_address)
-        AR_BIND_BLOB(s, 6, u->address_hash, 20);
-    else
-        AR_BIND_NULL(s, 6);
-    AR_BIND_INT(s, 7, u->height);
-    AR_BIND_INT(s, 8, u->is_coinbase ? 1 : 0);
-
-    bool ok = AR_STEP_DONE(s);
+    bool ok = utxo_insert(ndb, u);
     /* Don't emit per-UTXO events during bulk import — db_utxo_insert_raw()
      * deliberately bypasses this model lifecycle. */
     AR_FINISH_SAVE(cbs, u, ok);
@@ -138,49 +156,49 @@ bool db_utxo_save(struct node_db *ndb, const struct db_utxo *u)
 
 bool db_utxo_insert_raw(struct node_db *ndb, const struct db_utxo *u)
 {
-    sqlite3_stmt *s = ndb->stmt_utxo_insert;
-    sqlite3_reset(s);
-    AR_BIND_BLOB(s, 1, u->txid, 32);
-    AR_BIND_INT(s, 2, (int)u->vout);
-    AR_BIND_INT(s, 3, u->value);
-    utxo_bind_script(s, 4, u);
-    AR_BIND_INT(s, 5, (int)u->script_type);
-    if (u->has_address)
-        AR_BIND_BLOB(s, 6, u->address_hash, 20);
-    else
-        AR_BIND_NULL(s, 6);
-    AR_BIND_INT(s, 7, u->height);
-    AR_BIND_INT(s, 8, u->is_coinbase ? 1 : 0);
-    return AR_STEP_DONE(s);
+    if (!ndb || !ndb->open || !ndb->stmt_utxo_insert || !u) return false;
+    return utxo_insert(ndb, u);
 }
 
 /* ── Find ──────────────────────────────────────────────────────── */
 
+static bool utxo_copy_script(sqlite3_stmt *s, uint8_t **script, size_t *len)
+{
+    const void *sc = sqlite3_column_blob(s, 1);
+    *len = (size_t)AR_COL_BYTES(s, 1);
+    if (!sc || *len == 0)
+        return *len == 0;
+    *script = zcl_malloc(*len, "utxo find script");
+    if (!*script)
+        return false;
+    memcpy(*script, sc, *len);
+    return true;
+}
+
 bool db_utxo_find(struct node_db *ndb, const uint8_t txid[32], uint32_t vout,
                   struct db_utxo *out)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !txid || !out || !ndb->stmt_utxo_find)
+        return false;
     sqlite3_stmt *s = ndb->stmt_utxo_find;
     sqlite3_reset(s);
-    AR_BIND_BLOB(s, 1, txid, 32);
-    AR_BIND_INT(s, 2, (int)vout);
-    if (!AR_STEP_ROW(s)) {
+    uint8_t *script = NULL;
+    size_t script_len = 0;
+    if (sqlite3_bind_blob(s, 1, txid, 32, SQLITE_TRANSIENT) != SQLITE_OK ||
+        AR_BIND_INT(s, 2, (int)vout) != SQLITE_OK || !AR_STEP_ROW(s) ||
+        !utxo_copy_script(s, &script, &script_len)) {
         sqlite3_reset(s);
+        sqlite3_clear_bindings(s);
         return false;
     }
+    uint8_t txid_copy[32];
+    memcpy(txid_copy, txid, sizeof(txid_copy));
     memset(out, 0, sizeof(*out));
-    memcpy(out->txid, txid, 32);
+    memcpy(out->txid, txid_copy, sizeof(out->txid));
     out->vout = vout;
+    out->script = script;
+    out->script_len = script_len;
     out->value = AR_COL_INT(s, 0);
-    out->script_len = (size_t)AR_COL_BYTES(s, 1);
-    const void *sc = sqlite3_column_blob(s, 1);
-    if (sc && out->script_len > 0) {
-        out->script = zcl_malloc(out->script_len, "utxo find script");
-        if (out->script)
-            memcpy(out->script, sc, out->script_len);
-    } else {
-        out->script = NULL;
-    }
     out->script_type = (enum script_type)AR_COL_INT(s, 2);
     const void *ah = sqlite3_column_blob(s, 3);
     if (ah && AR_COL_BYTES(s, 3) >= 20) {
@@ -189,23 +207,26 @@ bool db_utxo_find(struct node_db *ndb, const uint8_t txid[32], uint32_t vout,
     }
     out->height = (int)AR_COL_INT(s, 4);
     out->is_coinbase = AR_COL_INT(s, 5) != 0;
-    /* Every column is copied out above, so the row can be released now. A
-     * cached reader parked on a row holds this connection's read transaction
-     * open and pins the WAL snapshot behind it — see AR_FIND_ONE_CACHED. */
-    sqlite3_reset(s);
+    int reset_rc = sqlite3_reset(s);
+    int clear_rc = sqlite3_clear_bindings(s);
+    if (reset_rc != SQLITE_OK || clear_rc != SQLITE_OK) {
+        db_utxo_free(out);
+        return false;
+    }
     return true;
 }
 
 bool db_utxo_exists(struct node_db *ndb, const uint8_t txid[32], uint32_t vout)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !txid || !ndb->stmt_utxo_find)
+        return false;
     sqlite3_stmt *s = ndb->stmt_utxo_find;
     sqlite3_reset(s);
-    AR_BIND_BLOB(s, 1, txid, 32);
-    AR_BIND_INT(s, 2, (int)vout);
-    bool found = AR_STEP_ROW(s);
-    sqlite3_reset(s);
-    return found;
+    bool found = AR_BIND_BLOB(s, 1, txid, 32) == SQLITE_OK &&
+                 AR_BIND_INT(s, 2, (int)vout) == SQLITE_OK && AR_STEP_ROW(s);
+    int reset_rc = sqlite3_reset(s);
+    int clear_rc = sqlite3_clear_bindings(s);
+    return found && reset_rc == SQLITE_OK && clear_rc == SQLITE_OK;
 }
 
 /* ── Delete ────────────────────────────────────────────────────── */
@@ -215,6 +236,7 @@ bool db_utxo_delete(struct node_db *ndb, const uint8_t txid[32], uint32_t vout)
     if (!ndb->open) return false;
 
     struct ar_callbacks *cbs = db_utxo_callbacks();
+    if (!cbs) return false;
     struct db_utxo u;
     memset(&u, 0, sizeof(u));
     memcpy(u.txid, txid, 32);

@@ -164,17 +164,21 @@ bool db_txn_commit(struct db_txn *txn)
         return false;
     }
 
+    char label[DB_TXN_LABEL_MAX];
+    memcpy(label, txn->label, sizeof(label));
+    int64_t started_us = txn->started_us;
+    /* COMMIT drains hooks synchronously. A hook can dispose of this handle. */
+    txn->committed = true;
     bool ok = node_db_commit(txn->db);
-    int64_t elapsed = db_txn_now_us() - txn->started_us;
     if (ok) {
-        txn->committed = true;
-        emit_commit(txn->label, elapsed);
+        emit_commit(label, db_txn_now_us() - started_us);
     } else {
         /* SQLite can leave a transaction active after a failed COMMIT (for
          * example, a deferred foreign-key violation). node_db_commit() only
          * issues COMMIT, so explicitly unwind before relinquishing ownership.
          * If rollback itself fails, leave the handle live: scope cleanup gets
          * one more rollback attempt and emits the leak loudly. */
+        txn->committed = false;
         bool rollback_ok = node_db_rollback(txn->db);
         txn->rolled_back = rollback_ok;
         emit_rollback(txn->label, rollback_ok
@@ -192,9 +196,8 @@ void db_txn_rollback(struct db_txn *txn)
      * a prior commit succeeded — tolerate that. */
     if (txn->committed || txn->rolled_back) return;
 
-    node_db_rollback(txn->db);
-    emit_rollback(txn->label, "explicit");
-    txn->rolled_back = true;
+    txn->rolled_back = node_db_rollback(txn->db);
+    emit_rollback(txn->label, txn->rolled_back ? "explicit" : "explicit_failed");
 }
 
 /* ── RAII cleanup helper ────────────────────────────────────── */

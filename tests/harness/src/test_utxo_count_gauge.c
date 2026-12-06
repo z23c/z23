@@ -5,6 +5,7 @@
  * spend and re-insert (undo) once its age bound passes. */
 
 #include "test/test_core.h"
+#include "base/safe_alloc.h"
 
 #include "models/database.h"
 #include "models/utxo.h"
@@ -134,6 +135,51 @@ static int ucg_case_failed_refresh_keeps_last_good(void)
     return failures;
 }
 
+static int ucg_case_bind_failure_does_not_insert(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    bool seeded = ucg_put(&ndb, 1);
+    uint8_t script[129] = {0x51};
+    struct db_utxo u = {.txid = {2}, .value = 1, .height = 1,
+                        .script = script, .script_len = sizeof(script)};
+    int old_limit = sqlite3_limit(ndb.db, SQLITE_LIMIT_LENGTH, 128);
+    bool lifecycle_refused = !db_utxo_save(&ndb, &u);
+    bool raw_refused = !db_utxo_insert_raw(&ndb, &u);
+    sqlite3_limit(ndb.db, SQLITE_LIMIT_LENGTH, old_limit);
+    UCG_CHECK("failed binds cannot reuse a stale script or insert an output",
+              seeded && lifecycle_refused && raw_refused &&
+              node_db_utxo_count(&ndb) == 1);
+    UCG_CHECK("the same insert statement accepts a subsequent valid output",
+              db_utxo_save(&ndb, &u) && node_db_utxo_count(&ndb) == 2);
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int ucg_case_failed_script_copy(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    bool seeded = ucg_put(&ndb, 1);
+    const uint8_t txid[32] = {1};
+    struct db_utxo row = {.value = -1};
+    zcl_alloc_fault_fail_next("utxo find script");
+    bool found = db_utxo_find(&ndb, txid, 0, &row);
+    zcl_alloc_fault_clear();
+    UCG_CHECK("failed script allocation leaves the result untouched",
+              seeded && !found && row.value == -1 && !row.script);
+    memcpy(row.txid, txid, sizeof(row.txid));
+    bool found_again = db_utxo_find(&ndb, row.txid, 0, &row);
+    UCG_CHECK("lookup retries successfully after script allocation failure",
+              found_again && row.script && row.script_len == 3 &&
+              memcmp(row.txid, txid, sizeof(row.txid)) == 0);
+    db_utxo_free(&row);
+    node_db_close(&ndb);
+    return failures;
+}
+
 int test_utxo_count_gauge(void)
 {
     printf("\n=== utxo_count_gauge tests ===\n");
@@ -141,5 +187,7 @@ int test_utxo_count_gauge(void)
     failures += ucg_case_cached_and_correct();
     failures += ucg_case_cache_primitive();
     failures += ucg_case_failed_refresh_keeps_last_good();
+    failures += ucg_case_bind_failure_does_not_insert();
+    failures += ucg_case_failed_script_copy();
     return failures;
 }

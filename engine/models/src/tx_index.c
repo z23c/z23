@@ -9,12 +9,12 @@
 
 #include "models/tx_index.h"
 #include "models/database_internal.h"
-#include "util/sync.h"
 #include "models/block.h"
 #include "models/model_fields.h"
 #include "models/def/tx_index_fields.def"
 #include "util/log_macros.h"
 #include "util/ar_step_readonly.h"
+#include <limits.h>
 #include <string.h>
 
 /* ── Column mapping ───────────────────────────────────────────────
@@ -32,8 +32,6 @@ ZCL_MODEL_READ_ROW_FN(tx_index_by_block_read_row, struct db_tx_index,
                       TX_INDEX_BY_BLOCK_FIELDS)
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
-
-DEFINE_MODEL_CALLBACKS(tx)
 
 /* before_save: validate txid non-null, height/file_number non-negative */
 static bool tx_index_before_save(void *record, void *ctx)
@@ -55,12 +53,13 @@ static bool tx_index_before_save(void *record, void *ctx)
     return true;
 }
 
-static zcl_once_t s_tx_hooks_once = ZCL_ONCE_INIT;
-
-static void tx_index_register_hooks(void)
+struct ar_callbacks *db_tx_callbacks(void)
 {
-    struct ar_callbacks *cbs = db_tx_callbacks();
-    ar_register_before_save(cbs, tx_index_before_save);
+    static struct ar_callbacks callbacks = {
+        .before_save = {tx_index_before_save},
+        .n_before_save = 1,
+    };
+    return &callbacks;
 }
 
 #if defined(ZCL_TESTING)
@@ -93,7 +92,6 @@ bool db_tx_save(struct node_db *ndb, const struct db_tx_index *t)
 {
     if (!ndb || !ndb->open || !ndb->stmt_tx_insert) return false;
 
-    if (!zcl_once_call(&s_tx_hooks_once, tx_index_register_hooks)) return false;
     struct ar_callbacks *cbs = db_tx_callbacks();
     AR_BEGIN_SAVE(cbs, "tx_index", t, db_tx_validate);
 
@@ -161,6 +159,13 @@ static bool tx_index_checked_read(sqlite3_stmt *s, const uint8_t txid[32],
     if (rc != SQLITE_ROW || sqlite3_column_type(s, 0) != SQLITE_BLOB ||
         sqlite3_column_bytes(s, 0) != 32 || !sqlite3_column_blob(s, 0))
         return false;
+    for (int col = 1; col <= 4; col++) {
+        if (sqlite3_column_type(s, col) != SQLITE_INTEGER)
+            return false;
+        int64_t value = AR_COL_INT(s, col);
+        if (value < 0 || value > INT_MAX)
+            return false;
+    }
     tx_index_by_txid_read_row(row, s);
     memcpy(row->txid, txid, 32);
     *found = true;
@@ -332,10 +337,17 @@ bool db_tx_output_value(struct node_db *ndb, const uint8_t txid[32],
     if (!ndb || !ndb->open || !txid || !out_value)
         return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
-        "SELECT value FROM tx_outputs WHERE txid=? AND vout=?",
-        (AR_BIND_BLOB(s, 1, txid, 32), AR_BIND_INT(s, 2, (int)vout)),
-        (*out_value = AR_COL_INT(s, 0)));
+    AR_PREPARE_BOOL(ndb, s,
+        "SELECT value FROM tx_outputs WHERE txid=? AND vout=?");
+    bool ok = AR_BIND_BLOB(s, 1, txid, 32) == SQLITE_OK &&
+              AR_BIND_INT(s, 2, vout) == SQLITE_OK &&
+              ar_step_checked(s, "transaction output value", NULL) == ZCL_STEP_ROW &&
+              sqlite3_column_type(s, 0) == SQLITE_INTEGER;
+    int64_t value = ok ? AR_COL_INT(s, 0) : 0;
+    if (sqlite3_finalize(s) != SQLITE_OK || !ok)
+        return false;
+    *out_value = value;
+    return true;
 }
 
 /* ── Relationships ─────────────────────────────────────────────── */
