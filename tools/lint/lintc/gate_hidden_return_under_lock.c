@@ -305,6 +305,71 @@ static int hrl_line(void *ctx, const char *line, size_t len)
     return 0;
 }
 
+/* Sound raw-byte prefilter. A finding needs a held lock AND a hidden-return
+ * macro. Every lock identifier the scan acts on contains "_lock", "rdlock" or
+ * "wrlock"; every macro contains "LOG_FAIL", "LOG_RETURN" or "GUARD_NOT_NULL".
+ * A file whose raw bytes (comments and literals included, a superset of the
+ * code) lack either set can never report one. A line that would trip the
+ * cstrip length cap still takes the full scan so its diagnostic is kept; any
+ * read problem or an oversized file also falls back to the full scan. */
+enum { HRL_PRE_CAP = 1 << 20 };
+
+static int hrl_has_str(const char *b, size_t n, const char *w)
+{
+    size_t wl = strlen(w);
+    while (n >= wl) {
+        const char *p = memchr(b, w[0], n - wl + 1);
+        if (!p)
+            return 0;
+        if (memcmp(p, w, wl) == 0)
+            return 1;
+        n -= (size_t)(p - b) + 1;
+        b = p + 1;
+    }
+    return 0;
+}
+
+static int hrl_has_lock(const char *b, size_t n)
+{
+    return hrl_has_str(b, n, "_lock") || hrl_has_str(b, n, "rdlock")
+        || hrl_has_str(b, n, "wrlock");
+}
+
+static int hrl_has_macro(const char *b, size_t n)
+{
+    return hrl_has_str(b, n, "GUARD_NOT_NULL") || hrl_has_str(b, n, "LOG_FAIL")
+        || hrl_has_str(b, n, "LOG_RETURN");
+}
+
+static int hrl_long_line(const char *b, size_t n)
+{
+    const char *end = b + n;
+    while (b < end) {
+        const char *nl = memchr(b, '\n', (size_t)(end - b));
+        size_t len = nl ? (size_t)(nl - b) : (size_t)(end - b);
+        if (len >= CSTRIP_LINE_MAX)
+            return 1;
+        b += len + 1;
+    }
+    return 0;
+}
+
+static int hrl_provably_clean(const char *open_path)
+{
+    static char buf[HRL_PRE_CAP];
+    FILE *f = fopen(open_path, "r");
+    if (!f)
+        return 0;
+    size_t n = fread(buf, 1, sizeof buf, f);
+    int bad = ferror(f) || n == sizeof buf;
+    (void)fclose(f);
+    if (bad)
+        return 0;
+    if (hrl_long_line(buf, n))
+        return 0;
+    return !hrl_has_lock(buf, n) || !hrl_has_macro(buf, n);
+}
+
 static int hrl_scan_file_at(const char *open_path, const char *logical,
                             FILE *out, int *findings)
 {
@@ -313,6 +378,8 @@ static int hrl_scan_file_at(const char *open_path, const char *logical,
     memset(s, 0, sizeof *s);
     s->path = logical;
     s->out = out;
+    if (hrl_provably_clean(open_path))
+        return 0;
     int rc = lc_each_line(open_path, hrl_line, s, 0);
     *findings += s->findings;
     return rc ? 2 : 0;

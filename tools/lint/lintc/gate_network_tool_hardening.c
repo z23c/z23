@@ -30,11 +30,14 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
 
@@ -63,42 +66,110 @@ static bool nth_on_linux(void)
 
 static bool nth_readelf_avail(void)
 {
-    FILE *p = popen("command -v readelf 2>/dev/null", "r");
+    const char *p = getenv("PATH");
     if (!p)
-        return false;
-    char line[256];
-    bool ok = fgets(line, sizeof(line), p) != NULL && line[0] != '\0';
-    if (pclose(p) < 0)
-        return false;
-    return ok;
+        p = "/usr/local/bin:/usr/bin:/bin";
+    for (;;) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        char cand[1024];
+        int n = snprintf(cand, sizeof cand, "%.*s%sreadelf", (int)len, p,
+                         len ? "/" : "");
+        struct stat st;
+        if (n > 0 && (size_t)n < sizeof cand && stat(cand, &st) == 0 &&
+            S_ISREG(st.st_mode) && access(cand, X_OK) == 0)
+            return true;
+        if (!end)
+            return false;
+        p = end + 1;
+    }
 }
 
-/* Capture all stdout+stderr of "readelf <flags> <path>" into buf. */
-static bool nth_capture(const char *flags, const char *path,
-                        char *buf, size_t cap)
+/* One running "readelf <flags> -- <path>" with stdout+stderr merged into one
+ * pipe. fork + execvp with an argv array: no shell, and the three reads of a
+ * tool run concurrently. fd < 0 means it could not start. */
+struct nth_job {
+    pid_t pid;
+    int fd;
+};
+
+static void nth_exec(const char *a1, const char *a2, const char *path,
+                     const int pf[2])
 {
+    dup2(pf[1], 1);
+    dup2(pf[1], 2);
+    close(pf[0]);
+    close(pf[1]);
+    char *argv[7];
+    int a = 0;
+    argv[a++] = (char *)"readelf";
+    argv[a++] = (char *)a1;
+    if (a2)
+        argv[a++] = (char *)a2;
+    argv[a++] = (char *)"--";
+    argv[a++] = (char *)path;
+    argv[a] = NULL;
+    execvp("readelf", argv);
+    _exit(127);
+}
+
+static struct nth_job nth_start(const char *a1, const char *a2,
+                                const char *path)
+{
+    struct nth_job j = { -1, -1 };
     char cmd[1024];
-    int n = snprintf(cmd, sizeof(cmd), "readelf %s -- '%s' 2>&1",
-                     flags, path);
+    int n = snprintf(cmd, sizeof(cmd), "readelf %s%s%s -- '%s' 2>&1", a1,
+                     a2 ? " " : "", a2 ? a2 : "", path);
     if (n <= 0 || (size_t)n >= sizeof(cmd))
-        return false;
-    FILE *p = popen(cmd, "r");
-    if (!p)
+        return j;
+    int pf[2];
+    if (pipe(pf) != 0)
+        return j;
+    (void)fcntl(pf[0], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pf[0]);
+        close(pf[1]);
+        return j;
+    }
+    if (pid == 0)
+        nth_exec(a1, a2, path, pf);
+    close(pf[1]);
+    j.pid = pid;
+    j.fd = pf[0];
+    return j;
+}
+
+/* Drain a job into buf and reap it; true only for a complete capture of a
+ * readelf that exited 0. */
+static bool nth_finish(struct nth_job j, char *buf, size_t cap)
+{
+    if (j.fd < 0)
         return false;
     size_t used = 0;
+    bool ok = true;
     for (;;) {
         if (used + 1 >= cap) {
-            (void)pclose(p);
-            return false; /* truncated capture is UNPROVEN, not a verdict */
-        }
-        size_t got = fread(buf + used, 1, cap - used - 1, p);
-        used += got;
-        if (got == 0)
+            ok = false; /* truncated capture is UNPROVEN, not a verdict */
             break;
+        }
+        ssize_t got = read(j.fd, buf + used, cap - used - 1);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            break;
+        used += (size_t)got;
     }
+    close(j.fd);
+    int st = 0;
+    pid_t r;
+    do {
+        r = waitpid(j.pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    if (!ok)
+        return false;
     buf[used] = 0;
-    int rc = pclose(p);
-    return rc == 0;
+    return r == j.pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
 /* Line containing needle, or NULL. */
@@ -188,9 +259,13 @@ static bool nth_verdict(const char *elf_h, const char *elf_l,
 static int nth_check_one(const struct nth_tool *tool, char *why, size_t why_cap)
 {
     char h[NTH_BUFCAP], l[NTH_BUFCAP], d[NTH_BUFCAP];
-    if (!nth_capture("-h", tool->path, h, sizeof(h)) ||
-        !nth_capture("-W -l", tool->path, l, sizeof(l)) ||
-        !nth_capture("-d", tool->path, d, sizeof(d))) {
+    struct nth_job jh = nth_start("-h", NULL, tool->path);
+    struct nth_job jl = nth_start("-W", "-l", tool->path);
+    struct nth_job jd = nth_start("-d", NULL, tool->path);
+    bool okh = nth_finish(jh, h, sizeof(h));
+    bool okl = nth_finish(jl, l, sizeof(l));
+    bool okd = nth_finish(jd, d, sizeof(d));
+    if (!okh || !okl || !okd) {
         snprintf(why, why_cap, "UNPROVEN — readelf could not inspect %s",
                  tool->path);
         return 2;

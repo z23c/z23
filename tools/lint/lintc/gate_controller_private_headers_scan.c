@@ -477,6 +477,30 @@ static int cphs_scan_lines(const char *path, FILE *f)
     return fin(f, line, path, rc);
 }
 
+/* Sound raw-byte prefilter: the include ERE and its binary-file note both
+ * need the literal "controllers/" on one line, so a file whose whole buffer
+ * lacks it yields neither an edge nor a note. One bulk read replaces the NUL
+ * probe, the getline loop and a regexec per line. A read problem or an
+ * oversized file returns 0 (not provably clean) and takes the full scan. */
+enum { CPHS_PRE_CAP = 1 << 20 };
+
+static int cphs_lacks_controllers(FILE *f)
+{
+    static char buf[CPHS_PRE_CAP];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    if (ferror(f) || n == sizeof buf)
+        return 0;
+    for (size_t i = 11; i < n;) {
+        const char *p = memchr(buf + i, '/', n - i);
+        if (!p)
+            return 1;
+        if (memcmp(p - 11, "controllers", 11) == 0)
+            return 0;
+        i = (size_t)(p - buf) + 1;
+    }
+    return 1;
+}
+
 static int cphs_scan_file(const char *file, const char *root)
 {
     if (!*file)
@@ -489,6 +513,11 @@ static int cphs_scan_file(const char *file, const char *root)
         fprintf(stderr, "grep: %s: %s\n", file, strerror(errno));
         return 0;
     }
+    if (cphs_lacks_controllers(f)) {
+        (void)fclose(f);
+        return 0;
+    }
+    rewind(f);
     int binary = 0;
     int rc = lint_stream_has_nul(f, &binary);
     if (rc == 0 && binary) {
