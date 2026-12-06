@@ -33,6 +33,7 @@
 #include "command/lab_exec.h"
 #include "command/native_command.h"
 #include "command/native_app_compose.h"
+#include "config/command_catalog.h"
 #include "json/json.h"
 #include "util/spawn.h"
 
@@ -3215,6 +3216,167 @@ static int test_pcn_gpu_unavailable(void)
     return failures;
 }
 
+static int test_pcn_machines_empty(void)
+{
+    static const char doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"ops.mesh.machines\","
+        "\"ok\":true,\"data_schema\":\"zcl.mesh.machines.v1\",\"data\":{"
+        "\"observed_at\":2000,\"total\":0,\"returned\":0,"
+        "\"truncated\":false,\"machines\":[]}}";
+    int failures = 0;
+    TEST("machines empty card teaches two-step pairing at 40 and 80 columns") {
+        char out[8192];
+        for (int width = 40; width <= 80; width += 40) {
+            struct zcl_cli_render_env env = cr_env(width, false);
+            size_t n = zcl_cli_render_doc(doc, strlen(doc), "machines", &env,
+                                          out, sizeof(out));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, "No machines are paired yet") != NULL);
+            ASSERT(strstr(out, "On the machine to share:\n  z23 pair\n") != NULL);
+            ASSERT(strstr(out, "On this machine:\n"
+                               "  z23 pair join --token <token>\n") != NULL);
+            ASSERT(strstr(out, "single-use token privately") != NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)width));
+        }
+        struct zcl_cli_render_env pipe = cr_env(80, false);
+        pipe.human = false;
+        snprintf(out, sizeof(out), "%s", doc);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "machines", &pipe,
+                                  out, sizeof(out)) == 0);
+        ASSERT_STR_EQ(out, doc);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_machines_fleet(void)
+{
+    static const char doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"ops.mesh.machines\","
+        "\"ok\":true,\"data_schema\":\"zcl.mesh.machines.v1\",\"data\":{"
+        "\"observed_at\":2000,\"total\":4,\"returned\":4,"
+        "\"truncated\":false,\"machines\":["
+        "{\"pairing_id\":"
+        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"label\":\"Desk\\u001b[31m\",\"auth_mode\":\"owner_key\","
+        "\"pairing_state\":\"active\",\"live_reachability\":\"online\","
+        "\"observation_state\":\"fresh\",\"observed_unix\":1995,"
+        "\"tip_height\":123456,\"peers\":7,\"tor_state\":\"connected\","
+        "\"onion_address\":\"hidden-service-address.onion\","
+        "\"secret\":\"TOPSECRET-DO-NOT-PRINT\","
+        "\"peer_master_pubkey\":"
+        "\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"peer_noise_fingerprint\":"
+        "\"2222222222222222222222222222222222222222222222222222222222222222\"},"
+        "{\"pairing_id\":"
+        "\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\","
+        "\"auth_mode\":\"zid_chain\",\"pairing_state\":\"active\","
+        "\"live_reachability\":\"unreachable\","
+        "\"observation_state\":\"unknown\","
+        "\"tor_state\":\"hidden-service-address.onion\","
+        "\"live_detail\":\"TOPSECRET-DO-NOT-PRINT\\noffline\"},"
+        "{\"pairing_id\":"
+        "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+        "\"label\":\"Old laptop\",\"auth_mode\":\"owner_key\","
+        "\"pairing_state\":\"expired\",\"observation_state\":\"stale\","
+        "\"observed_unix\":1000},"
+        "{\"pairing_id\":"
+        "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+        "\"label\":\"Revoked laptop\",\"auth_mode\":\"zid_chain\","
+        "\"pairing_state\":\"revoked\",\"observation_state\":\"stale\","
+        "\"observed_unix\":1000}]}}";
+    static const char bad[] =
+        "{\"data_schema\":\"zcl.mesh.machines.v1\",\"data\":{"
+        "\"total\":1,\"returned\":1,\"truncated\":false,\"machines\":[{"
+        "\"pairing_id\":"
+        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"auth_mode\":\"other\",\"pairing_state\":\"active\","
+        "\"observation_state\":\"unknown\"}]}}";
+    int failures = 0;
+    TEST("machines fleet card is honest redacted ASCII at 40 and 80 columns") {
+        char out[8192];
+        for (int width = 40; width <= 80; width += 40) {
+            struct zcl_cli_render_env env = cr_env(width, false);
+            size_t n = zcl_cli_render_doc(doc, strlen(doc), "machines", &env,
+                                          out, sizeof(out));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, "Z23 machines (4 paired)") != NULL);
+            ASSERT(strstr(out, "Desk?[31m") != NULL);
+            ASSERT(strstr(out, "pair fedcba987654") != NULL);
+            ASSERT(strstr(out, "auth owner_key | pairing active") != NULL);
+            ASSERT(strstr(out, "auth zid_chain | pairing active") != NULL);
+            ASSERT(strstr(out, "pairing expired") != NULL);
+            ASSERT(strstr(out, "pairing revoked") != NULL);
+            ASSERT(strstr(out, "live online") != NULL);
+            ASSERT(strstr(out, "receipt fresh, observed 5s ago") != NULL);
+            ASSERT(strstr(out, "tip 123456 | peers 7 | Tor connected") != NULL);
+            const char *offline = strstr(out, "offline: unreachable");
+            ASSERT(offline != NULL);
+            ASSERT(strstr(offline, "waiting for first check") != NULL);
+            ASSERT(strstr(offline, "tip ") == NULL);
+            ASSERT(strstr(offline, "peers ") == NULL);
+            ASSERT(strstr(offline, "Tor ") == NULL);
+            ASSERT(strstr(out, "next: z23 pair\n") != NULL);
+            ASSERT(strstr(out, ".onion") == NULL);
+            ASSERT(strstr(out, "TOPSECRET-DO-NOT-PRINT") == NULL);
+            ASSERT(strstr(out, "1111111111111111") == NULL);
+            ASSERT(strstr(out, "2222222222222222") == NULL);
+            ASSERT(strstr(out, "fedcba9876543210fedcba9876543210") == NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)width));
+        }
+        struct zcl_cli_render_env env = cr_env(80, false);
+        env.human = false;
+        snprintf(out, sizeof(out), "%s", doc);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "machines", &env,
+                                  out, sizeof(out)) == 0);
+        ASSERT_STR_EQ(out, doc);
+        env.human = true;
+        struct json_value root = {0};
+        ASSERT(json_read(&root, bad, strlen(bad)));
+        ASSERT(zcl_cli_render_pcn(&root, &env, out, sizeof(out)) == 0);
+        json_free(&root);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_machines_alias(void)
+{
+    int failures = 0;
+    TEST("machines and pair aliases enter native registry dispatch") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        ASSERT(zcl_native_command_is_root("machines"));
+        ASSERT(zcl_native_command_is_root("pair"));
+        const char *words[] = { "machines" };
+        size_t consumed = 0;
+        bool alias = false;
+        char invoked[ZCL_COMMAND_MAX_PATH];
+        const struct zcl_command_spec *spec = zcl_command_registry_resolve_words(
+            reg, words, 1, &consumed, &alias, invoked, sizeof(invoked));
+        ASSERT(spec != NULL);
+        ASSERT_STR_EQ(spec->path, "ops.mesh.machines");
+        ASSERT_EQ(consumed, 1);
+        ASSERT(alias);
+        ASSERT_STR_EQ(invoked, "machines");
+        alias = false;
+        ASSERT(zcl_command_registry_find(reg, "pair", &alias) != NULL);
+        ASSERT(alias);
+        const char *join_words[] = { "pair", "join" };
+        consumed = 0;
+        alias = false;
+        spec = zcl_command_registry_resolve_words(
+            reg, join_words, 2, &consumed, &alias, invoked, sizeof(invoked));
+        ASSERT(spec != NULL);
+        ASSERT_STR_EQ(spec->path, "ops.mesh.pair.join");
+        ASSERT_EQ(consumed, 2);
+        ASSERT(alias);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_pcn_pairing_render(void)
 {
     static const struct {
@@ -4559,6 +4721,9 @@ int test_cli_render(void)
     failures += test_pcn_vitals_roster_hint();
     failures += test_pcn_vitals_gpu_summary();
     failures += test_pcn_gpu_unavailable();
+    failures += test_pcn_machines_empty();
+    failures += test_pcn_machines_fleet();
+    failures += test_pcn_machines_alias();
     failures += test_pcn_link_render();
     failures += test_pcn_route_render();
     failures += test_pcn_place_render();

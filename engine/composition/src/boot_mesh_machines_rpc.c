@@ -67,7 +67,69 @@ static const struct mesh_machine_row *live_row_for(
     return NULL;
 }
 
-/* Project the peer's mind row out of the receipt this node already stored.
+static bool mesh_machine_capsule_peers(const struct json_value *capsule,
+                                       int64_t *peers)
+{
+    static const char *const keys[] = {
+        "noise_peers", "plaintext_peers", "handshaking_peers"
+    };
+    const struct json_value *transport = json_get(capsule, "transport");
+    int64_t total = 0;
+    if (!transport || transport->type != JSON_OBJ)
+        return false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const struct json_value *value = json_get(transport, keys[i]);
+        if (!value || value->type != JSON_INT || json_get_int(value) < 0 ||
+            total > INT64_MAX - json_get_int(value))
+            return false;
+        total += json_get_int(value);
+    }
+    *peers = total;
+    return true;
+}
+
+static bool mesh_machine_tor_token(const char *state)
+{
+    size_t length = state ? strlen(state) : 0;
+    if (length == 0 || length > 24)
+        return false;
+    for (size_t i = 0; i < length; i++) {
+        char c = state[i];
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+            c != '_' && c != '-')
+            return false;
+    }
+    return true;
+}
+
+static void mesh_machine_capsule_facts(struct json_value *item,
+                                       const struct json_value *capsule)
+{
+    const struct json_value *chain = json_get(capsule, "chain");
+    const struct json_value *tip = json_get(capsule, "tip_height");
+    if (!tip)
+        tip = json_get(chain, "tip_height");
+    if (tip && tip->type == JSON_INT && json_get_int(tip) >= 0)
+        json_push_kv_int(item, "tip_height", json_get_int(tip));
+    const struct json_value *peers = json_get(capsule, "peers");
+    int64_t transport_peers;
+    if (peers && peers->type == JSON_INT && json_get_int(peers) >= 0)
+        json_push_kv_int(item, "peers", json_get_int(peers));
+    else if (mesh_machine_capsule_peers(capsule, &transport_peers))
+        json_push_kv_int(item, "peers", transport_peers);
+    const struct json_value *tor = json_get(capsule, "tor");
+    const struct json_value *state_value = json_get(capsule, "tor_state");
+    if (!state_value)
+        state_value = json_get(tor, "state");
+    const char *state = state_value && state_value->type == JSON_STR
+                            ? json_get_str(state_value) : NULL;
+    if (mesh_machine_tor_token(state))
+        json_push_kv_str(item, "tor_state", state);
+}
+
+/* Project allowlisted status facts and the peer's mind row from the stored
+ * receipt. Tip height, peer count and Tor state are copied only when present
+ * and typed; this helper never projects an address or raw key bytes.
  *
  * Nothing here re-verifies the signature: the row is only ever read from a
  * receipt db_mesh_machine_observation_save already validated end to end (its
@@ -88,10 +150,14 @@ static void mesh_machine_mind_json(
         return;
     struct json_value capsule;
     json_init(&capsule);
+    if (!json_read(&capsule, (const char *)receipt.capsule,
+                   receipt.capsule_len)) {
+        json_free(&capsule);
+        return;
+    }
+    mesh_machine_capsule_facts(item, &capsule);
     struct zcl_mind_peer peer;
-    if (json_read(&capsule, (const char *)receipt.capsule,
-                  receipt.capsule_len) &&
-        zcl_mind_capsule_parse(&capsule, &peer)) {
+    if (zcl_mind_capsule_parse(&capsule, &peer)) {
         json_push_kv_str(item, "mind_index_root", peer.index_root);
         json_push_kv_int(item, "mind_index_age_s", peer.index_age_s);
         json_push_kv_int(item, "mind_checkouts", peer.checkouts);
@@ -129,6 +195,9 @@ static void mesh_machine_json(struct json_value *array,
     char hex[65];
     json_push_kv_str(&item, "pairing_id", view->pairing.pairing_id);
     json_push_kv_str(&item, "pairing_state", pairing_state);
+    json_push_kv_str(&item, "auth_mode",
+                     view->pairing.auth_mode == MESH_PAIR_AUTH_OWNER_KEY
+                         ? "owner_key" : "zid_chain");
     boot_mesh_status_key_fingerprint("zcl.mesh.master.fingerprint.v1",
                                      view->pairing.peer_master_pubkey, hex);
     json_push_kv_str(&item, "peer_master_fingerprint", hex);

@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * cli_render_pcn - bounded ASCII presentation of Z23 Personal Compute
- * Network machine vitals, one-box vitals, fleet doctor, connection
- * diagnostics, machine pairing and job placement.
+ * Network machine vitals, paired fleet state, one-box vitals, fleet doctor,
+ * connection diagnostics, machine pairing and job placement.
  * Canonical JSON is computed first and remains unchanged. Unrecognized or
  * oversized output returns 0 so the caller prints that JSON. */
 
@@ -1305,6 +1305,263 @@ static bool pcn_pair_invitation(struct pcn_buf *b, size_t width,
                           pcn_str(data, "invite_token"));
 }
 
+static bool pcn_machine_onion(const char *text)
+{
+    static const char needle[] = ".onion";
+    for (size_t i = 0; text && text[i]; i++) {
+        size_t j = 0;
+        for (; j < sizeof(needle) - 1; j++) {
+            char c = text[i + j];
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c + 'a' - 'A');
+            if (c != needle[j])
+                break;
+        }
+        if (j == sizeof(needle) - 1)
+            return true;
+    }
+    return false;
+}
+
+static bool pcn_machine_name(char *out, size_t cap,
+                             const struct json_value *row)
+{
+    const char *label = pcn_str(row, "label");
+    size_t length = label ? strlen(label) : 0;
+    bool raw_key = length == 64 &&
+        strspn(label, "0123456789abcdefABCDEF") == 64;
+    if (length > 0 && length <= 64 && !raw_key && !pcn_machine_onion(label)) {
+        pcn_clean(out, cap, label);
+        if (out[0])
+            return true;
+    }
+    const char *id = pcn_pair_hex(row, "pairing_id", 64);
+    if (!id)
+        return false;
+    (void)snprintf(out, cap, "pair %.12s", id);
+    return true;
+}
+
+static const char *pcn_machine_auth(const struct json_value *row)
+{
+    const char *auth = pcn_str(row, "auth_mode");
+    if (auth && (strcmp(auth, "owner_key") == 0 ||
+                 strcmp(auth, "zid_chain") == 0))
+        return auth;
+    return NULL;
+}
+
+static const char *pcn_machine_live(const struct json_value *row)
+{
+    const char *live = pcn_str(row, "live_reachability");
+    if (!live)
+        return "live not checked";
+    if (strcmp(live, "online") == 0)
+        return "live online";
+    if (strcmp(live, "unreachable") == 0)
+        return "offline: unreachable";
+    if (strcmp(live, "timeout") == 0)
+        return "offline: timeout";
+    if (strcmp(live, "unknown") == 0)
+        return "live unknown";
+    if (strcmp(live, "expired") == 0)
+        return "live expired";
+    if (strcmp(live, "revoked") == 0)
+        return "live revoked";
+    if (strncmp(live, "refused:", 8) == 0)
+        return "live refused";
+    return NULL;
+}
+
+static bool pcn_machine_receipt(char *out, size_t cap,
+                                const struct json_value *data,
+                                const struct json_value *row)
+{
+    const char *state = pcn_str(row, "observation_state");
+    const char *live = pcn_str(row, "live_reachability");
+    if (state && strcmp(state, "unknown") == 0) {
+        (void)snprintf(out, cap, "%s", live && strcmp(live, "online") == 0
+                                      ? "receipt not recorded"
+                                      : "waiting for first check");
+        return true;
+    }
+    if (!state || (strcmp(state, "fresh") != 0 && strcmp(state, "stale") != 0))
+        return false;
+    int64_t now, observed;
+    if (pcn_int(data, "observed_at", &now) &&
+        pcn_int(row, "observed_unix", &observed) && observed >= 0 &&
+        now >= observed)
+        (void)snprintf(out, cap, "receipt %s, observed %llds ago", state,
+                       (long long)(now - observed));
+    else
+        (void)snprintf(out, cap, "receipt %s", state);
+    return true;
+}
+
+static const struct json_value *pcn_machine_value(const struct json_value *row,
+                                                  const char *key)
+{
+    const struct json_value *value = json_get(row, key);
+    if (value)
+        return value;
+    return json_get(json_get(row, "capsule"), key);
+}
+
+static bool pcn_machine_tip(const struct json_value *row, int64_t *tip)
+{
+    const struct json_value *value = pcn_machine_value(row, "tip_height");
+    if (!value) {
+        const struct json_value *capsule = json_get(row, "capsule");
+        value = json_get(json_get(capsule, "chain"), "tip_height");
+    }
+    if (!value || value->type != JSON_INT || json_get_int(value) < 0)
+        return false;
+    *tip = json_get_int(value);
+    return true;
+}
+
+static bool pcn_machine_peers(const struct json_value *row, int64_t *peers)
+{
+    const struct json_value *value = pcn_machine_value(row, "peers");
+    if (!value)
+        value = pcn_machine_value(row, "peer_count");
+    if (!value || value->type != JSON_INT || json_get_int(value) < 0)
+        return false;
+    *peers = json_get_int(value);
+    return true;
+}
+
+static const char *pcn_machine_tor(const struct json_value *row)
+{
+    static const char *const states[] = {
+        "connected", "disconnected", "ready", "unavailable", "enabled",
+        "disabled", "starting", "running", "stopped", "unknown"
+    };
+    const struct json_value *value = pcn_machine_value(row, "tor_state");
+    if (!value) {
+        const struct json_value *tor = pcn_machine_value(row, "tor");
+        value = json_get(tor, "state");
+    }
+    const char *state = value && value->type == JSON_STR
+                            ? json_get_str(value) : NULL;
+    for (size_t i = 0; state && i < sizeof(states) / sizeof(states[0]); i++)
+        if (strcmp(state, states[i]) == 0)
+            return state;
+    return NULL;
+}
+
+static void pcn_machine_fact(char *out, size_t cap, const char *fact)
+{
+    size_t used = strlen(out);
+    if (fact[0])
+        (void)snprintf(out + used, cap - used, "%s%s", used ? " | " : "", fact);
+}
+
+static void pcn_machine_facts(char *out, size_t cap,
+                              const struct json_value *row)
+{
+    int64_t value;
+    char fact[64];
+    out[0] = '\0';
+    if (pcn_machine_tip(row, &value)) {
+        (void)snprintf(fact, sizeof(fact), "tip %lld", (long long)value);
+        pcn_machine_fact(out, cap, fact);
+    }
+    if (pcn_machine_peers(row, &value)) {
+        (void)snprintf(fact, sizeof(fact), "peers %lld", (long long)value);
+        pcn_machine_fact(out, cap, fact);
+    }
+    const char *tor = pcn_machine_tor(row);
+    if (tor) {
+        (void)snprintf(fact, sizeof(fact), "Tor %s", tor);
+        pcn_machine_fact(out, cap, fact);
+    }
+}
+
+static bool pcn_machine_row(struct pcn_buf *b, size_t width, size_t index,
+                            const struct json_value *data,
+                            const struct json_value *row)
+{
+    char name[PCN_CELL_CAP], receipt[128], line[384], facts[192];
+    const char *auth = pcn_machine_auth(row);
+    const char *state = pcn_str(row, "pairing_state");
+    const char *live = pcn_machine_live(row);
+    if (!pcn_machine_name(name, sizeof(name), row) || !auth ||
+        !pcn_pair_state(state) || !live ||
+        !pcn_machine_receipt(receipt, sizeof(receipt), data, row))
+        return false;
+    pcn_puts(b, "\n");
+    (void)snprintf(line, sizeof(line), "%zu. %s", index + 1, name);
+    pcn_doctor_wrap(b, "", "  ", line, width);
+    (void)snprintf(line, sizeof(line), "auth %s | pairing %s", auth, state);
+    pcn_doctor_wrap(b, "   ", "   ", line, width);
+    pcn_doctor_wrap(b, "   ", "   ", live, width);
+    pcn_doctor_wrap(b, "   ", "   ", receipt, width);
+    pcn_machine_facts(facts, sizeof(facts), row);
+    if (facts[0])
+        pcn_doctor_wrap(b, "   ", "   ", facts, width);
+    return !b->overflow;
+}
+
+static bool pcn_machines_bounds(const struct zcl_cli_render_env *env,
+                                const struct json_value *data,
+                                const struct json_value **rows,
+                                size_t *total, size_t *shown)
+{
+    int64_t all, returned;
+    bool truncated;
+    *rows = pcn_pair_array(data, "machines");
+    if (!*rows || !pcn_int(data, "total", &all) ||
+        !pcn_int(data, "returned", &returned) || all < 0 || returned < 0 ||
+        returned > all || (uint64_t)all > SIZE_MAX ||
+        (uint64_t)returned != json_size(*rows) ||
+        !pcn_pair_bool(data, "truncated", &truncated))
+        return false;
+    *total = (size_t)all;
+    *shown = pcn_cap_rows(json_size(*rows), env->max_rows);
+    return true;
+}
+
+static void pcn_machines_empty(struct pcn_buf *b)
+{
+    pcn_puts(b, "Z23 machines\n\n");
+    pcn_puts(b, "No machines are paired yet.\n");
+    pcn_puts(b, "Pair your first machine in two steps:\n\n");
+    pcn_puts(b, "On the machine to share:\n");
+    pcn_puts(b, "  z23 pair\n\n");
+    pcn_puts(b, "On this machine:\n");
+    pcn_puts(b, "  z23 pair join --token <token>\n\n");
+    pcn_puts(b, "Share the single-use token privately.\n");
+}
+
+static bool pcn_machines(struct pcn_buf *b,
+                         const struct zcl_cli_render_env *env,
+                         const struct json_value *data)
+{
+    const struct json_value *rows;
+    size_t total, shown;
+    size_t width = (size_t)env->width;
+    char line[96];
+    if (!pcn_machines_bounds(env, data, &rows, &total, &shown))
+        return false;
+    if (total == 0) {
+        pcn_machines_empty(b);
+        return !b->overflow;
+    }
+    (void)snprintf(line, sizeof(line), "Z23 machines (%zu paired)", total);
+    pcn_doctor_wrap(b, "", "", line, width);
+    for (size_t i = 0; i < shown; i++)
+        if (!pcn_machine_row(b, width, i, data, json_at(rows, i)))
+            return false;
+    if (total > shown) {
+        (void)snprintf(line, sizeof(line), "... (%zu more, use --json for all)",
+                       total - shown);
+        pcn_doctor_wrap(b, "", "", line, width);
+    }
+    pcn_puts(b, "\nnext: z23 pair\n");
+    return !b->overflow;
+}
+
 static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                          const struct json_value *data, const char *schema)
 {
@@ -1313,6 +1570,8 @@ static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env
         return legacy && pcn_dispatch_legacy(b, env, data, legacy);
     }
     size_t width = env->width >= 40 ? (size_t)env->width : 40u;
+    if (strcmp(schema, "zcl.mesh.machines.v1") == 0)
+        return pcn_machines(b, env, data);
     if (strcmp(schema, "zcl.fleet_nodes_table.v1") == 0)
         return pcn_pair_nodes(b, width, data);
     if (strcmp(schema, "zcl.mesh.pairing.invite.v1") == 0)

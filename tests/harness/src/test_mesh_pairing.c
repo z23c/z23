@@ -1293,6 +1293,15 @@ static int test_mesh_owner_authority(void)
         struct db_mesh_machine_view view;
         ASSERT_EQ(db_mesh_machine_observation_list(&ndb, &view, 1, 1900), 1);
         ASSERT_EQ(view.pairing.auth_mode, MESH_PAIR_AUTH_OWNER_KEY);
+        struct json_value fleet;
+        json_init(&fleet);
+        boot_mesh_status_machines_test_render(&ndb, 1900, &fleet);
+        const struct json_value *fleet_row = json_at(json_get(&fleet, "machines"), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(fleet_row, "auth_mode")), "owner_key");
+        ASSERT(json_get(fleet_row, "tip_height") == NULL);
+        ASSERT(json_get(fleet_row, "peers") == NULL);
+        ASSERT(json_get(fleet_row, "tor_state") == NULL);
+        json_free(&fleet);
         ASSERT(mesh_owner_schema_checks(&ndb));
         ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, owner,
                                                  NULL, 1899, &row));
@@ -1492,7 +1501,11 @@ int test_mesh_pairing(void)
         struct db_mesh_pairing pairing;
         ASSERT_EQ(db_mesh_pairing_list(&ndb, &pairing, 1), 1);
         struct db_mesh_machine_observation latest;
-        ASSERT(mesh_observation_fixture(&pairing, 2400, "{}", &latest));
+        ASSERT(mesh_observation_fixture(
+            &pairing, 2400,
+            "{\"tip_height\":123,\"tor\":{\"state\":\"connected\"},"
+            "\"transport\":{\"noise_peers\":2,\"plaintext_peers\":3,"
+            "\"handshaking_peers\":1}}", &latest));
         ASSERT(db_mesh_machine_observation_save(&ndb, &latest));
         /* An exact replay is idempotent. */
         latest.received_unix++;
@@ -1524,6 +1537,10 @@ int test_mesh_pairing(void)
         const struct json_value *item = json_at(items, 0);
         ASSERT_STR_EQ(json_get_str(json_get(item, "observation_state")),
                       "fresh");
+        ASSERT_STR_EQ(json_get_str(json_get(item, "auth_mode")), "zid_chain");
+        ASSERT_EQ(json_get_int(json_get(item, "tip_height")), 123);
+        ASSERT_EQ(json_get_int(json_get(item, "peers")), 6);
+        ASSERT_STR_EQ(json_get_str(json_get(item, "tor_state")), "connected");
         ASSERT(json_get(item, "peer_master_pubkey") == NULL);
         ASSERT(json_get(item, "peer_noise_pubkey") == NULL);
         json_free(&machines);

@@ -663,7 +663,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_ops_mesh_terminal)
 ZCL_COMMAND_READY_READ(
-    "ops.mesh.machines", "ops.mesh", "",
+    "ops.mesh.machines", "ops.mesh", "machines",
     "List paired machines and check their connections",
     "Every durable pairing record — active, expired, and revoked — rendered "
     "from the observation store with redacted identity fingerprints, pairing "
@@ -680,7 +680,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_RESULT_BUDGET,
     "mesh,machines,fleet,observations,online,offline,stale,reachability",
     "zcl.command.empty_input.v1", "zcl.mesh.machines.v1", "", "",
-    "z23 ops mesh machines",
+    "z23 machines",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
     ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
