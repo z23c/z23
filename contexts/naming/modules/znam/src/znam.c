@@ -167,11 +167,13 @@ static size_t znam_build_targeted(uint8_t *out, size_t out_len,
 {
     if (!znam_validate_name(name) || !target_value || !target_value[0]) return 0;
     if (target_type < 1 || target_type > ZNAM_TYPE_CONTENT) return 0;
+    size_t len = strlen(target_value);
+    if (len > ZNAM_VALUE_MAX) return 0;
 
     struct overlay_writer w;
     znam_build_header(&w, out, out_len, command, name);
     overlay_put_u8(&w, target_type);
-    overlay_put_field(&w, (const uint8_t *)target_value, strlen(target_value));
+    overlay_put_field(&w, (const uint8_t *)target_value, len);
     return znam_build_finish(&w);
 }
 
@@ -195,10 +197,12 @@ size_t znam_build_transfer(uint8_t *out, size_t out_len,
                            const char *name, const char *new_owner)
 {
     if (!znam_validate_name(name) || !new_owner || !new_owner[0]) return 0;
+    size_t len = strlen(new_owner);
+    if (len >= sizeof(((struct znam_message *)0)->new_owner)) return 0;
 
     struct overlay_writer w;
     znam_build_header(&w, out, out_len, ZNAM_CMD_TRANSFER, name);
-    overlay_put_field(&w, (const uint8_t *)new_owner, strlen(new_owner));
+    overlay_put_field(&w, (const uint8_t *)new_owner, len);
     return znam_build_finish(&w);
 }
 

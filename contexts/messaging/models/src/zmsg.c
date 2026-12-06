@@ -88,9 +88,9 @@ bool db_zmsg_validate(const struct zmsg_message *msg,
     validates_custom(errors,
         memcmp(msg->msg_id, zero32, 32) != 0,
         "msg_id", "is missing; create a message ID before saving");
-    validates_presence_of(errors, msg, sender);
-    validates_presence_of(errors, msg, recipient);
-    validates_presence_of(errors, msg, body);
+    validates_custom(errors, msg->sender[0] != '\0', "sender", "can't be blank");
+    validates_custom(errors, msg->recipient[0] != '\0', "recipient", "can't be blank");
+    validates_custom(errors, msg->body[0] != '\0', "body", "can't be blank");
     validates_inclusion_of(errors, msg, direction,
         ((int[]){ZMSG_INBOUND, ZMSG_OUTBOUND}), 2);
     validates_inclusion_of(errors, msg, channel,
@@ -117,24 +117,28 @@ bool db_zmsg_save(struct node_db *ndb, const struct zmsg_message *msg)
     struct ar_callbacks *cbs = db_zmsg_callbacks();
     sqlite3_stmt *s = NULL;
     static const uint8_t zero[32] = {0};
-    AR_ADHOC_SAVE(ndb, s,
+    AR_BEGIN_SAVE(cbs, "zmsg", msg, db_zmsg_validate);
+    AR_PREPARE_BOOL(ndb, s,
         "INSERT OR IGNORE INTO zmsg_messages"
         "(msg_id,direction,channel,sender,recipient,body,"
         "timestamp,txid,read)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
-        cbs, "zmsg", msg, db_zmsg_validate,
-        AR_BIND_BLOB(s, 1, msg->msg_id, 32);
-        AR_BIND_INT(s, 2, msg->direction);
-        AR_BIND_INT(s, 3, msg->channel);
-        AR_BIND_TEXT(s, 4, msg->sender);
-        AR_BIND_TEXT(s, 5, msg->recipient);
-        AR_BIND_TEXT(s, 6, msg->body);
-        AR_BIND_INT(s, 7, msg->timestamp);
-        if (memcmp(msg->txid, zero, 32) != 0)
-            AR_BIND_BLOB(s, 8, msg->txid, 32);
-        else
-            AR_BIND_NULL(s, 8);
-        AR_BIND_INT(s, 9, msg->read ? 1 : 0));
+        " VALUES(?,?,?,?,?,?,?,?,?)");
+    bool ok = AR_BIND_BLOB(s, 1, msg->msg_id, 32) == SQLITE_OK &&
+        AR_BIND_INT(s, 2, msg->direction) == SQLITE_OK &&
+        AR_BIND_INT(s, 3, msg->channel) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 4, msg->sender) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 5, msg->recipient) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 6, msg->body) == SQLITE_OK &&
+        AR_BIND_INT(s, 7, msg->timestamp) == SQLITE_OK &&
+        (memcmp(msg->txid, zero, 32) == 0
+            ? AR_BIND_NULL(s, 8) : AR_BIND_BLOB(s, 8, msg->txid, 32)) == SQLITE_OK &&
+        AR_BIND_INT(s, 9, msg->read ? 1 : 0) == SQLITE_OK;
+    if (ok) AR_FINALIZE_STEP_DONE(s, ok);
+    else {
+        AR_FINALIZE(s);
+        LOG_FAIL("zmsg", "db_zmsg_save: parameter binding failed");
+    }
+    AR_FINISH_SAVE(cbs, msg, ok);
 }
 
 static bool read_zmsg_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
@@ -150,14 +154,28 @@ static bool read_zmsg_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
     return true;
 }
 
+static bool zmsg_read_enums(sqlite3_stmt *s, struct zmsg_message *out)
+{
+    if (sqlite3_column_type(s, 1) != SQLITE_INTEGER ||
+        sqlite3_column_type(s, 2) != SQLITE_INTEGER)
+        LOG_FAIL("zmsg", "zmsg_messages direction or channel is not an integer");
+    int64_t direction = sqlite3_column_int64(s, 1);
+    int64_t channel = sqlite3_column_int64(s, 2);
+    if ((direction != ZMSG_INBOUND && direction != ZMSG_OUTBOUND) ||
+        (channel != ZMSG_CHANNEL_ONCHAIN && channel != ZMSG_CHANNEL_P2P))
+        LOG_FAIL("zmsg", "zmsg_messages direction or channel is invalid");
+    out->direction = (int)direction;
+    out->channel = (int)channel;
+    return true;
+}
+
 static bool row_to_zmsg(sqlite3_stmt *s, struct zmsg_message *out)
 {
     memset(out, 0, sizeof(*out));
     if (!read_zmsg_blob(s, 0, out->msg_id, 32, "msg_id"))
         LOG_FAIL("zmsg", "zmsg_messages.msg_id rejected");
 
-    out->direction = sqlite3_column_int(s, 1);
-    out->channel = sqlite3_column_int(s, 2);
+    if (!zmsg_read_enums(s, out)) return false;
 
     if (!read_zmsg_text(s, 3, out->sender, sizeof(out->sender)) ||
         !read_zmsg_text(s, 4, out->recipient, sizeof(out->recipient)) ||
@@ -169,7 +187,7 @@ static bool row_to_zmsg(sqlite3_stmt *s, struct zmsg_message *out)
     if (!read_zmsg_optional_blob(s, 7, out->txid, 32, "txid"))
         LOG_FAIL("zmsg", "zmsg_messages.txid rejected");
 
-    out->read = sqlite3_column_int(s, 8) != 0;
+    out->read = sqlite3_column_int64(s, 8) != 0;
     return true;
 }
 
@@ -395,6 +413,10 @@ bool zmsg_ingest_onchain_note(struct node_db *ndb,
     if (!zmsg_memo_decode(memo, &parsed))
         return false;   // raw-return-ok: memo is not a ZMSG (the common, benign case for every non-ZMSG shielded note); logging here would spam every decrypted memo
 
+    size_t blen = parsed.payload_len;
+    if (blen == 0 || blen >= ZMSG_MAX_BODY || memchr(parsed.payload, '\0', blen))
+        LOG_FAIL("zmsg", "ingest_onchain_note: memo body cannot be stored as text");
+
     struct zmsg_message m;
     memset(&m, 0, sizeof(m));
     m.direction = ZMSG_INBOUND;
@@ -404,8 +426,6 @@ bool zmsg_ingest_onchain_note(struct node_db *ndb,
     snprintf(m.recipient, sizeof(m.recipient), "self");
     memcpy(m.txid, txid, 32);
 
-    size_t blen = parsed.payload_len;
-    if (blen > ZMSG_MAX_BODY - 1) blen = ZMSG_MAX_BODY - 1;
     memcpy(m.body, parsed.payload, blen);
     m.body[blen] = '\0';
 
@@ -419,8 +439,7 @@ bool zmsg_ingest_onchain_note(struct node_db *ndb,
     sha3_256_write(&sha3, memo, ZMSG_MEMO_LEN);
     sha3_256_finalize(&sha3, m.msg_id);
 
+    if (ndb && !db_zmsg_save(ndb, &m)) return false;
     zmsg_store_add(&m);   /* in-memory store dedups by msg_id */
-    if (ndb)
-        return db_zmsg_save(ndb, &m);   /* SQLite INSERT OR IGNORE on msg_id PK */
     return true;
 }

@@ -99,10 +99,143 @@ static bool check_swap_contract_rows(struct node_db *ndb, bool ok)
     return ok;
 }
 
+static bool check_znam_model_validation(void)
+{
+    struct ar_callbacks *names = db_znam_entry_callbacks();
+    struct ar_callbacks *text = db_znam_text_callbacks();
+    struct ar_callbacks *addr = db_znam_addr_callbacks();
+    bool ok = names != text && text != addr && names != addr;
+    ok &= names->n_after_save == 1 && text->n_after_save == 1 &&
+          addr->n_after_save == 1;
+    ok &= names->after_save[0] && text->after_save[0] && addr->after_save[0];
+    ok &= names->after_save[0] != text->after_save[0] &&
+          text->after_save[0] != addr->after_save[0] &&
+          names->after_save[0] != addr->after_save[0];
+
+    struct ar_errors errors;
+    struct znam_entry e = {.owner_address = "owner", .target_value = "target",
+                           .target_type = ZNAM_TYPE_BTC, .reg_txid = {1}};
+    struct znam_text_record t = {.name = "name", .key = "k"};
+    struct znam_addr_record a = {.name = "name", .coin_type = ZNAM_TYPE_BTC,
+                                  .address = "address"};
+    memset(e.name, 'n', sizeof(e.name));
+    ok &= !db_znam_entry_validate(&e, &errors);
+    memset(t.name, 'n', sizeof(t.name));
+    ok &= !db_znam_text_validate(&t, &errors);
+    memset(a.name, 'n', sizeof(a.name));
+    ok &= !db_znam_addr_validate(&a, &errors);
+
+    strcpy(t.name, "name");
+    strcpy(a.name, "name");
+    t.key[1] = 'k';
+    t.key[0] = '\0';
+    a.address[0] = '\0';
+    ok &= !db_znam_text_validate(&t, &errors);
+    ok &= !db_znam_addr_validate(&a, &errors);
+    return ok;
+}
+
+static bool check_znam_failed_bind(struct node_db *ndb)
+{
+    char value[ZNAM_TEXT_VAL_MAX + 1];
+    memset(value, 'v', sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
+    bool ok = db_znam_text_save(ndb, "name", "key", "original");
+    int limit = sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, 100);
+    ok &= !db_znam_text_save(ndb, "name", "key", value);
+    ok &= db_znam_text_count(ndb, value) == -1;
+    ok &= db_znam_addr_count(ndb, value) == -1;
+    sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, limit);
+    char got[16];
+    ok &= db_znam_text_get(ndb, "name", "key", got, sizeof(got)) &&
+          strcmp(got, "original") == 0;
+    return ok;
+}
+
+static bool check_zmsg_save_validation(struct node_db *ndb)
+{
+    struct zmsg_message m = {.msg_id = {1}, .direction = ZMSG_INBOUND,
+                             .channel = ZMSG_CHANNEL_P2P,
+                             .sender = "sender", .recipient = "recipient",
+                             .body = "body"};
+    struct ar_errors errors;
+    m.sender[0] = '\0';
+    bool ok = !db_zmsg_validate(&m, &errors);
+    m.sender[0] = 's';
+    m.recipient[0] = '\0';
+    ok &= !db_zmsg_validate(&m, &errors);
+    m.recipient[0] = 'r';
+    m.body[0] = '\0';
+    ok &= !db_zmsg_validate(&m, &errors);
+    memset(m.body, 'x', 256);
+    m.body[256] = '\0';
+    int count = db_zmsg_count(ndb, false);
+    int limit = sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, 128);
+    ok &= !db_zmsg_save(ndb, &m);
+    sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, limit);
+    ok &= count >= 0 && db_zmsg_count(ndb, false) == count;
+    ok &= db_zmsg_save(ndb, &m) && db_zmsg_save(ndb, &m);
+    return ok && db_zmsg_count(ndb, false) == count + 1;
+}
+
+static bool check_zmsg_scalar_widths(struct node_db *ndb)
+{
+    struct zmsg_message row;
+    if (!exec_sql(ndb->db, "UPDATE zmsg_messages SET direction=4294967296"))
+        return false;
+    bool ok = db_zmsg_list(ndb, &row, 1, false) == 0;
+    if (!exec_sql(ndb->db, "UPDATE zmsg_messages SET direction=0,channel=4294967297"))
+        return false;
+    ok &= db_zmsg_list(ndb, &row, 1, false) == 0;
+    return ok && exec_sql(ndb->db, "UPDATE zmsg_messages SET channel=1,read=4294967296") &&
+           db_zmsg_list(ndb, &row, 1, false) == 1 && row.read &&
+           db_zmsg_list(ndb, &row, 1, true) == 0;
+}
+
+static bool check_zmsg_memo_ingest(struct node_db *ndb)
+{
+    uint8_t memo[ZMSG_MEMO_LEN], txid[32] = {0x23};
+    uint8_t payload[] = {'a', 0, 'b'};
+    int cached = zmsg_store_count();
+    if (!zmsg_memo_encode(memo, payload, sizeof(payload), NULL)) return false;
+    bool ok = !zmsg_ingest_onchain_note(NULL, memo, txid);
+    if (!zmsg_memo_encode(memo, NULL, 0, NULL)) return false;
+    ok &= !zmsg_ingest_onchain_note(NULL, memo, txid);
+    ok &= zmsg_store_count() == cached;
+
+    uint8_t full[ZMSG_MEMO_MAX_PAYLOAD];
+    memset(full, 'p', sizeof(full));
+    if (!zmsg_memo_encode(memo, full, sizeof(full), NULL)) return false;
+    struct node_db closed = {0};
+    ok &= !zmsg_ingest_onchain_note(&closed, memo, txid);
+    ok &= zmsg_store_count() == cached;
+    ok &= zmsg_ingest_onchain_note(ndb, memo, txid);
+    struct zmsg_message row;
+    return ok && db_zmsg_list(ndb, &row, 1, false) == 1 &&
+           strlen(row.body) == sizeof(full) &&
+           memcmp(row.body, full, sizeof(full)) == 0;
+}
+
+static int check_model_regressions(void)
+{
+    struct node_db ndb = {0};
+    bool callbacks = check_znam_model_validation();
+    if (!node_db_open(&ndb, ":memory:")) return 1;
+    bool znam_bind = check_znam_failed_bind(&ndb);
+    bool zmsg_save = check_zmsg_save_validation(&ndb);
+    bool zmsg_width = zmsg_save && check_zmsg_scalar_widths(&ndb);
+    bool zmsg_memo = check_zmsg_memo_ingest(&ndb);
+    node_db_close(&ndb);
+    if (callbacks && znam_bind && zmsg_save && zmsg_width && zmsg_memo)
+        return 0;
+    fprintf(stderr, "model checks: callbacks=%d znam_bind=%d zmsg_save=%d zmsg_width=%d zmsg_memo=%d\n",
+            callbacks, znam_bind, zmsg_save, zmsg_width, zmsg_memo);
+    return 1;
+}
+
 int test_blob_read_bounds(void)
 {
-    int failures = 0;
-
+    int failures = check_model_regressions();
     printf("blob_read_bounds: malformed fixed blobs fail closed via model APIs... ");
     {
         struct node_db ndb;

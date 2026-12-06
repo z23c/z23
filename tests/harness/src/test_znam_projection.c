@@ -3,6 +3,7 @@
 #include "test/test_core.h"
 
 #include "json/json.h"
+#include "models/znam.h"
 #include "storage/event_log.h"
 #include "storage/event_log_payloads.h"
 #include "storage/znam_projection.h"
@@ -339,6 +340,50 @@ static int t_register_replay(void)
     return failures;
 }
 
+static int t_model_save_projection(void)
+{
+    int failures = 0;
+    char dir[256], elog_path[300], proj_path[300];
+    test_make_tmpdir(dir, sizeof(dir), "znam_projection", "model");
+    test_projection_paths(dir, "znam", elog_path, sizeof(elog_path),
+                          proj_path, sizeof(proj_path));
+    event_log_t *log = event_log_open(elog_path);
+    znam_projection_t *p = znam_projection_open(proj_path, log);
+    struct node_db ndb = {0};
+    bool opened = node_db_open(&ndb, ":memory:");
+    ZP_CHECK("open model and projection", opened && p && log);
+
+    event_log_t *previous = znam_projection_event_log();
+    znam_projection_set_event_log(log);
+    struct znam_entry entry = {
+        .name = "model", .owner_address = "owner",
+        .target_type = ZNAM_TYPE_ONION, .target_value = "model.onion",
+        .reg_txid = {1}, .reg_height = 200, .expiry_height = 60200,
+    };
+    ZP_CHECK("save name", opened && db_znam_save(&ndb, &entry));
+    ZP_CHECK("save text", opened && db_znam_text_save(&ndb, "model", "key", "value"));
+    ZP_CHECK("save address", opened && db_znam_addr_save(&ndb, "model", ZNAM_TYPE_BTC, "btc"));
+    znam_projection_set_event_log(previous);
+
+    int32_t expiry = 0;
+    char value[16];
+    ZP_CHECK("catch up after model saves", znam_projection_catch_up(p) != UINT64_MAX);
+    ZP_CHECK("register hook preserves expiry",
+             znam_projection_find(p, "model", NULL, 0, NULL, NULL, 0, NULL, &expiry) &&
+             expiry == entry.expiry_height);
+    ZP_CHECK("text hook preserves key and value",
+             znam_projection_text_get(p, "model", "key", value, sizeof(value)) &&
+             strcmp(value, "value") == 0);
+    ZP_CHECK("address hook preserves coin and value",
+             znam_projection_addr_get(p, "model", ZNAM_TYPE_BTC, value, sizeof(value)) &&
+             strcmp(value, "btc") == 0);
+    if (opened) node_db_close(&ndb);
+    znam_projection_close(p);
+    event_log_close(log);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 static int t_update_addr_and_text(void)
 {
     int failures = 0;
@@ -506,6 +551,7 @@ int test_znam_projection(void)
     failures += t_payload_roundtrip();
     failures += t_open_close_clean();
     failures += t_register_replay();
+    failures += t_model_save_projection();
     failures += t_update_addr_and_text();
     failures += t_transfer_renew_expire();
     failures += t_persists_across_reopen();

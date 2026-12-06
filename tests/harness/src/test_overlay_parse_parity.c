@@ -1030,7 +1030,12 @@ static bool builders_znam_text_identical(const char *name, const char *val)
 
     size_t la = ref_znam_build_transfer(a, sizeof(a), name, val);
     size_t lb = znam_build_transfer(b, sizeof(b), name, val);
-    if (la != lb || (la && memcmp(a, b, la) != 0)) ok = false;
+    if (la && strlen(val) >= sizeof(((struct znam_message *)0)->new_owner)) {
+        struct znam_message parsed;
+        if (lb != 0 || ref_znam_parse(a, la, &parsed)) ok = false;
+    } else if (la != lb || (la && memcmp(a, b, la) != 0)) {
+        ok = false;
+    }
 
     la = ref_znam_build_set_text(a, sizeof(a), name, "email", val);
     lb = znam_build_set_text(b, sizeof(b), name, "email", val);
@@ -1048,6 +1053,32 @@ static bool builders_znam_pair_identical(const char *name, const char *val)
     bool ok = builders_znam_targeted_identical(name, val);
     if (!builders_znam_text_identical(name, val)) ok = false;
     return ok;
+}
+
+static bool znam_builder_field_limits(void)
+{
+    uint8_t script[256];
+    struct znam_message parsed;
+    char target[ZNAM_VALUE_MAX + 2];
+    char owner[sizeof(parsed.new_owner) + 1];
+    memset(target, 't', sizeof(target) - 1);
+    memset(owner, 'o', sizeof(owner) - 1);
+    target[sizeof(target) - 1] = '\0';
+    owner[sizeof(owner) - 1] = '\0';
+
+    if (znam_build_register(script, sizeof(script), "a", ZNAM_TYPE_BTC, target) ||
+        znam_build_update(script, sizeof(script), "a", ZNAM_TYPE_BTC, target) ||
+        znam_build_set_record(script, sizeof(script), "a", ZNAM_TYPE_BTC, target) ||
+        znam_build_transfer(script, sizeof(script), "a", owner))
+        return false;
+
+    target[ZNAM_VALUE_MAX] = '\0';
+    owner[sizeof(parsed.new_owner) - 1] = '\0';
+    size_t n = znam_build_register(script, sizeof(script), "a", ZNAM_TYPE_BTC, target);
+    if (!n || !znam_parse(script, n, &parsed) || strcmp(parsed.target_value, target))
+        return false;
+    n = znam_build_transfer(script, sizeof(script), "a", owner);
+    return n && znam_parse(script, n, &parsed) && strcmp(parsed.new_owner, owner) == 0;
 }
 
 /* ZNAM builders over a grid of names, values and target types. */
@@ -1345,6 +1376,10 @@ int test_overlay_parse_parity(void)
     failures += randomized_parity_sweep(&checked);
 
     failures += builders_byte_identity_check();
+
+    printf("overlay parse parity: znam builder field limits... ");
+    if (znam_builder_field_limits()) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
 
     /* ── ZSLP empty fields still encode as OP_PUSHDATA1/0, not OP_0 ── */
     printf("overlay parse parity: zslp empty push stays 0x4c 0x00... ");

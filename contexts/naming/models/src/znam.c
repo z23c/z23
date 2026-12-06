@@ -45,10 +45,6 @@ void db_znam_test_set_count_step(int (*step_fn)(void *stmt))
 #define ZNAM_COUNT_STEP(stmt) AR_STEP_ROW_READONLY(stmt)
 #endif
 
-DEFINE_MODEL_CALLBACKS(znam_entry)
-DEFINE_MODEL_CALLBACKS(znam_text)
-DEFINE_MODEL_CALLBACKS(znam_addr)
-
 static bool znam_copy_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
 {
     const unsigned char *p = sqlite3_column_text(s, col);
@@ -65,8 +61,10 @@ static bool znam_copy_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
 static bool znam_read_integer(sqlite3_stmt *s, int col, int64_t min,
                               int64_t max, int64_t *out)
 {
+    if (sqlite3_column_type(s, col) != SQLITE_INTEGER)
+        LOG_FAIL("znam", "invalid stored integer type (column %d)", col);
     int64_t n = sqlite3_column_int64(s, col);
-    if (sqlite3_column_type(s, col) != SQLITE_INTEGER || n < min || n > max)
+    if (n < min || n > max)
         LOG_FAIL("znam", "invalid stored integer (column %d)", col);
     *out = n;
     return true;
@@ -101,7 +99,7 @@ static void znam_entry_after_save(void *record, void *ctx)
     if (!znam_projection_emit_register(
             entry->name, entry->owner_address, entry->target_type,
             entry->target_value, entry->reg_txid, entry->reg_height,
-            (uint32_t)(clock_now_wall_ms() / 1000), 0)) {
+            (uint32_t)(clock_now_wall_ms() / 1000), entry->expiry_height)) {
         fprintf(stderr,  // obs-ok:znam-projection-emit
                 "znam projection emit failed for register\n");
     }
@@ -142,37 +140,31 @@ static void znam_addr_after_save(void *record, void *ctx)
     }
 }
 
-static struct ar_callbacks *znam_entry_callbacks_ready(void)
+struct ar_callbacks *db_znam_entry_callbacks(void)
 {
-    struct ar_callbacks *cbs = db_znam_entry_callbacks();
-    static bool hooks_done = false;
-    if (!hooks_done) {
-        ar_register_after_save(cbs, znam_entry_after_save);
-        hooks_done = true;
-    }
-    return cbs;
+    static struct ar_callbacks cbs = {
+        .after_save = {znam_entry_after_save},
+        .n_after_save = 1,
+    };
+    return &cbs;
 }
 
-static struct ar_callbacks *znam_text_callbacks_ready(void)
+struct ar_callbacks *db_znam_text_callbacks(void)
 {
-    struct ar_callbacks *cbs = db_znam_text_callbacks();
-    static bool hooks_done = false;
-    if (!hooks_done) {
-        ar_register_after_save(cbs, znam_text_after_save);
-        hooks_done = true;
-    }
-    return cbs;
+    static struct ar_callbacks cbs = {
+        .after_save = {znam_text_after_save},
+        .n_after_save = 1,
+    };
+    return &cbs;
 }
 
-static struct ar_callbacks *znam_addr_callbacks_ready(void)
+struct ar_callbacks *db_znam_addr_callbacks(void)
 {
-    struct ar_callbacks *cbs = db_znam_addr_callbacks();
-    static bool hooks_done = false;
-    if (!hooks_done) {
-        ar_register_after_save(cbs, znam_addr_after_save);
-        hooks_done = true;
-    }
-    return cbs;
+    static struct ar_callbacks cbs = {
+        .after_save = {znam_addr_after_save},
+        .n_after_save = 1,
+    };
+    return &cbs;
 }
 
 bool db_znam_entry_validate(const struct znam_entry *entry,
@@ -187,6 +179,7 @@ bool db_znam_entry_validate(const struct znam_entry *entry,
     static const uint8_t zero32[32] = {0};
 
     validates_custom(errors,
+        memchr(entry->name, '\0', sizeof(entry->name)) &&
         znam_validate_name(entry->name),
         "name", "is not a valid ZNAM name");
     validates_custom(errors,
@@ -222,9 +215,10 @@ bool db_znam_text_validate(const struct znam_text_record *rec,
     }
 
     validates_custom(errors,
+        memchr(rec->name, '\0', sizeof(rec->name)) &&
         znam_validate_name(rec->name),
         "name", "is not a valid ZNAM name");
-    validates_presence_of(errors, rec, key);
+    validates_custom(errors, rec->key[0] != '\0', "key", "can't be blank");
     validates_custom(errors,
         strnlen(rec->key, ZNAM_TEXT_KEY_MAX + 1) <= ZNAM_TEXT_KEY_MAX,
         "key", "exceeds ZNAM_TEXT_KEY_MAX");
@@ -246,11 +240,12 @@ bool db_znam_addr_validate(const struct znam_addr_record *rec,
     }
 
     validates_custom(errors,
+        memchr(rec->name, '\0', sizeof(rec->name)) &&
         znam_validate_name(rec->name),
         "name", "is not a valid ZNAM name");
     validates_range(errors, rec, coin_type,
                     ZNAM_TYPE_ONION, ZNAM_TYPE_CONTENT);
-    validates_presence_of(errors, rec, address);
+    validates_custom(errors, rec->address[0] != '\0', "address", "can't be blank");
     validates_custom(errors,
         strnlen(rec->address, ZNAM_VALUE_MAX + 1) <= ZNAM_VALUE_MAX,
         "address", "exceeds ZNAM_VALUE_MAX");
@@ -263,7 +258,7 @@ bool db_znam_save(struct node_db *ndb, const struct znam_entry *entry)
     if (!ndb || !ndb->open) LOG_FAIL("znam", "db_znam_save: db not open");
     if (!entry) LOG_FAIL("znam", "db_znam_save: entry is NULL");
 
-    struct ar_callbacks *cbs = znam_entry_callbacks_ready();
+    struct ar_callbacks *cbs = db_znam_entry_callbacks();
     sqlite3_stmt *s = NULL;
     AR_BEGIN_SAVE(cbs, "znam_entry", entry, db_znam_entry_validate);
     AR_PREPARE_BOOL(ndb, s,
@@ -271,17 +266,19 @@ bool db_znam_save(struct node_db *ndb, const struct znam_entry *entry)
         "(name,owner_address,target_type,target_value,"
         "reg_txid,reg_height,last_update_txid,expiry_height)"
         " VALUES(?,?,?,?,?,?,?,?)");
-    AR_BIND_TEXT(s, 1, entry->name);
-    AR_BIND_TEXT(s, 2, entry->owner_address);
-    AR_BIND_INT(s, 3, entry->target_type);
-    AR_BIND_TEXT(s, 4, entry->target_value);
-    AR_BIND_BLOB(s, 5, entry->reg_txid, 32);
-    AR_BIND_INT(s, 6, entry->reg_height);
-    AR_BIND_BLOB(s, 7, entry->last_update_txid, 32);
-    AR_BIND_INT(s, 8, entry->expiry_height);
-
-    bool ok = false;
-    AR_FINALIZE_STEP_DONE(s, ok);
+    bool ok = AR_BIND_TEXT(s, 1, entry->name) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 2, entry->owner_address) == SQLITE_OK &&
+        AR_BIND_INT(s, 3, entry->target_type) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 4, entry->target_value) == SQLITE_OK &&
+        AR_BIND_BLOB(s, 5, entry->reg_txid, 32) == SQLITE_OK &&
+        AR_BIND_INT(s, 6, entry->reg_height) == SQLITE_OK &&
+        AR_BIND_BLOB(s, 7, entry->last_update_txid, 32) == SQLITE_OK &&
+        AR_BIND_INT(s, 8, entry->expiry_height) == SQLITE_OK;
+    if (ok) AR_FINALIZE_STEP_DONE(s, ok);
+    else {
+        AR_FINALIZE(s);
+        LOG_FAIL("znam", "save: parameter binding failed");
+    }
     AR_FINISH_SAVE(cbs, entry, ok);
 }
 
@@ -376,7 +373,10 @@ int db_znam_find_by_reg_txid(struct node_db *ndb, const uint8_t reg_txid[32],
             -1, &s, NULL) != SQLITE_OK || !s)
         LOG_RETURN(-1, "znam", "db_znam_find_by_reg_txid: prepare failed: %s",
                    sqlite3_errmsg(ndb->db));
-    AR_BIND_BLOB(s, 1, reg_txid, 32);
+    if (AR_BIND_BLOB(s, 1, reg_txid, 32) != SQLITE_OK) {
+        AR_FINALIZE(s);
+        LOG_RETURN(-1, "znam", "db_znam_find_by_reg_txid: bind failed");
+    }
     rc = AR_STEP_ROW_READONLY(s);
     if (rc == SQLITE_ROW) {
         bool ok = row_to_znam(s, out);
@@ -652,18 +652,20 @@ bool db_znam_text_save(struct node_db *ndb, const char *name,
     snprintf(rec.key, sizeof(rec.key), "%s", key);
     if (value) snprintf(rec.value, sizeof(rec.value), "%s", value);
 
-    struct ar_callbacks *cbs = znam_text_callbacks_ready();
+    struct ar_callbacks *cbs = db_znam_text_callbacks();
     sqlite3_stmt *s = NULL;
     AR_BEGIN_SAVE(cbs, "znam_text", &rec, db_znam_text_validate);
     AR_PREPARE_BOOL(ndb, s,
         "INSERT OR REPLACE INTO znam_text_records(name,key,value)"
         " VALUES(?,?,?)");
-    AR_BIND_TEXT(s, 1, rec.name);
-    AR_BIND_TEXT(s, 2, rec.key);
-    AR_BIND_TEXT(s, 3, rec.value);
-
-    bool ok = false;
-    AR_FINALIZE_STEP_DONE(s, ok);
+    bool ok = AR_BIND_TEXT(s, 1, rec.name) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 2, rec.key) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 3, rec.value) == SQLITE_OK;
+    if (ok) AR_FINALIZE_STEP_DONE(s, ok);
+    else {
+        AR_FINALIZE(s);
+        LOG_FAIL("znam", "save: parameter binding failed");
+    }
     AR_FINISH_SAVE(cbs, &rec, ok);
 }
 
@@ -755,12 +757,12 @@ int db_znam_text_count(struct node_db *ndb, const char *name)
     int64_t count = 0;
     AR_PREPARE_RET(ndb, s,
         "SELECT count(*) FROM znam_text_records WHERE name=?", -1);
-    AR_BIND_TEXT(s, 1, name);
-    int step_rc = ZNAM_COUNT_STEP(s);
+    int step_rc = AR_BIND_TEXT(s, 1, name);
+    if (step_rc == SQLITE_OK) step_rc = ZNAM_COUNT_STEP(s);
     if (step_rc != SQLITE_ROW) {
         AR_FINALIZE(s);
         LOG_RETURN(-1, "znam",
-                   "db_znam_text_count: count step failed rc=%d: %s",
+                   "db_znam_text_count: count bind or step failed rc=%d: %s",
                    step_rc, sqlite3_errmsg(ndb->db));
     }
     count = sqlite3_column_int64(s, 0);
@@ -784,18 +786,20 @@ bool db_znam_addr_save(struct node_db *ndb, const char *name,
     rec.coin_type = coin_type;
     snprintf(rec.address, sizeof(rec.address), "%s", address);
 
-    struct ar_callbacks *cbs = znam_addr_callbacks_ready();
+    struct ar_callbacks *cbs = db_znam_addr_callbacks();
     sqlite3_stmt *s = NULL;
     AR_BEGIN_SAVE(cbs, "znam_addr", &rec, db_znam_addr_validate);
     AR_PREPARE_BOOL(ndb, s,
         "INSERT OR REPLACE INTO znam_addr_records(name,coin_type,address)"
         " VALUES(?,?,?)");
-    AR_BIND_TEXT(s, 1, rec.name);
-    AR_BIND_INT(s, 2, rec.coin_type);
-    AR_BIND_TEXT(s, 3, rec.address);
-
-    bool ok = false;
-    AR_FINALIZE_STEP_DONE(s, ok);
+    bool ok = AR_BIND_TEXT(s, 1, rec.name) == SQLITE_OK &&
+        AR_BIND_INT(s, 2, rec.coin_type) == SQLITE_OK &&
+        AR_BIND_TEXT(s, 3, rec.address) == SQLITE_OK;
+    if (ok) AR_FINALIZE_STEP_DONE(s, ok);
+    else {
+        AR_FINALIZE(s);
+        LOG_FAIL("znam", "save: parameter binding failed");
+    }
     AR_FINISH_SAVE(cbs, &rec, ok);
 }
 
@@ -850,12 +854,12 @@ int db_znam_addr_count(struct node_db *ndb, const char *name)
     int64_t count = 0;
     AR_PREPARE_RET(ndb, s,
         "SELECT count(*) FROM znam_addr_records WHERE name=?", -1);
-    AR_BIND_TEXT(s, 1, name);
-    int step_rc = ZNAM_COUNT_STEP(s);
+    int step_rc = AR_BIND_TEXT(s, 1, name);
+    if (step_rc == SQLITE_OK) step_rc = ZNAM_COUNT_STEP(s);
     if (step_rc != SQLITE_ROW) {
         AR_FINALIZE(s);
         LOG_RETURN(-1, "znam",
-                   "db_znam_addr_count: count step failed rc=%d: %s",
+                   "db_znam_addr_count: count bind or step failed rc=%d: %s",
                    step_rc, sqlite3_errmsg(ndb->db));
     }
     count = sqlite3_column_int64(s, 0);
