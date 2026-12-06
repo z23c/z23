@@ -4463,6 +4463,32 @@ static int test_bundle_handoff_fallback(void)
     return failures;
 }
 
+static int test_contrib_submission_cards(void)
+{
+    int failures = 0;
+    static const struct { const char *command, *doc, *expected; } cases[] = {
+        {"contrib.submit", HANDOFF_DOC("{\"dry_run\":true,\"transport\":\"inline_board_post\","
+          "\"bundle_bytes\":12288,\"bundle_sha256\":\"" HANDOFF_SHA "\",\"grant_id\":\"" HANDOFF_SHA "\"}"),
+          "PREVIEW"},
+        {"fleet.contrib.watch", HANDOFF_DOC("{\"state\":\"landed\",\"room\":\"contrib\","
+          "\"matches\":2,\"ref\":\"" HANDOFF_SHA "\",\"latest_reply\":{\"text\":\"landed\\u001b[31m\\u00e9\"},"
+          "\"next\":\"z23 contrib watch --ref " HANDOFF_SHA "\"}"), "landed"},
+    };
+    TEST("contribution submit and watch fit ASCII terminals at 40 and 80 columns") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (size_t width = 40; width <= 80; width += 40) {
+                char out[4096];
+                size_t n = contrib_at(cases[i].command, cases[i].doc, width, false, out, sizeof(out));
+                ASSERT(contrib_screen_ok(out, n, width));
+                ASSERT(strstr(out, cases[i].expected));
+                ASSERT(!strstr(out, "\"data\""));
+            }
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 #undef HANDOFF_PATH
 #undef HANDOFF_SHA
 #undef HANDOFF_DOC
@@ -4474,6 +4500,7 @@ int test_cli_render(void)
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
+    failures += test_contrib_submission_cards();
     failures += test_bundle_handoff();
     failures += test_bundle_handoff_fallback();
     failures += test_pcn_vitals_render();

@@ -362,6 +362,10 @@ static int contrib_which(const char *path)
         return 2;
     if (strcmp(path, "fleet.contrib.verify") == 0)
         return 3;
+    if (!strcmp(path, "fleet.contrib.submit") || !strcmp(path, "contrib.submit"))
+        return 4;
+    if (!strcmp(path, "fleet.contrib.watch") || !strcmp(path, "contrib.watch"))
+        return 5;
     return 0;
 }
 
@@ -374,9 +378,47 @@ static void contrib_error_body(struct contrib_buf *b, size_t width, int which,
         contrib_fail(b, width, root);
 }
 
+static void contrib_submission_card(struct contrib_buf *b, size_t width,
+                                     const struct json_value *data)
+{
+    char bytes[32];
+    snprintf(bytes, sizeof(bytes), "%lld bytes",
+             (long long)json_get_int(json_get(data, "bundle_bytes")));
+    contrib_title_line(b, width, json_get_bool(json_get(data, "dry_run")) ? "PREVIEW" : "SUBMITTED");
+    contrib_field(b, width, "Transport:", contrib_str(data, "transport"));
+    contrib_field(b, width, "Bundle:", bytes);
+    contrib_field(b, width, "SHA256:", contrib_str(data, "bundle_sha256"));
+    contrib_field(b, width, "Grant ID:", contrib_str(data, "grant_id"));
+    contrib_field(b, width, "Post:", contrib_str(data, "post_id"));
+    contrib_field(b, width, "Next:", contrib_str(data, "next"));
+}
+
+static void contrib_watch_card(struct contrib_buf *b, size_t width,
+                                const struct json_value *data)
+{
+    char matches[32];
+    snprintf(matches, sizeof(matches), "%lld",
+             (long long)json_get_int(json_get(data, "matches")));
+    contrib_title_line(b, width, "WATCH");
+    contrib_field(b, width, "State:", contrib_str(data, "state"));
+    contrib_field(b, width, "Room:", contrib_str(data, "room"));
+    contrib_field(b, width, "Ref:", contrib_str(data, "ref"));
+    contrib_field(b, width, "Matches:", matches);
+    contrib_field(b, width, "Latest:", contrib_str(json_get(data, "latest_reply"), "text"));
+    contrib_field(b, width, "Next:", contrib_str(data, "next"));
+}
+
 static void contrib_ok_body(struct contrib_buf *b, size_t width, int which,
                             const struct json_value *data)
 {
+    if (which == 4) {
+        contrib_submission_card(b, width, data);
+        return;
+    }
+    if (which == 5) {
+        contrib_watch_card(b, width, data);
+        return;
+    }
     if (which == 2 && !json_get_bool(json_get(data, "agreed"))) {
         contrib_pending(b, width, data);
         return;

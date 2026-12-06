@@ -135,9 +135,35 @@ static enum zcl_fleet_bundle_status zfb_put_refused(
                       false, false);
 }
 
-enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
+static enum zcl_fleet_bundle_status zfb_offer_put(
+    struct vcs_package_store *store, const uint8_t *buf, size_t len,
+    const uint8_t *expected, struct zcl_fleet_bundle_outcome *out)
+{
+    zfb_sha256(buf, len, out->sha256);
+    if (expected && memcmp(expected, out->sha256, sizeof(out->sha256)))
+        return zfb_refuse(out, "BUNDLE_CHANGED",
+                          "bundle bytes changed after submission preflight", false, false);
+    /* Another process may have committed a package since this resident
+     * handle opened. Reconcile its catalog before any bundle admission;
+     * later generation checks still refuse a concurrent writer. */
+    if (!vcs_package_store_refresh(store))
+        return zfb_refuse(out, "STORE_REFRESH_REFUSED",
+                          "the package store could not be reconciled; "
+                          "inspect the store before retrying", true, true);
+    enum vcs_bundle_result vr =
+        vcs_bundle_put_to_no_evict(store, buf, len, out->root);
+    if (vr != VCS_BUNDLE_OK) {
+        enum zcl_fleet_bundle_status refused = zfb_put_refused(out, vr);
+        /* Refresh may have performed recovery before this later failure. */
+        out->mutated = true;
+        return refused;
+    }
+    return ZCL_FLEET_BUNDLE_DONE;
+}
+
+enum zcl_fleet_bundle_status zcl_fleet_bundle_offer_checked(
     struct vcs_package_store *store, struct vcs_swarm_engine *engine,
-    const char *path, struct zcl_fleet_bundle_outcome *out)
+    const char *path, const uint8_t *expected, struct zcl_fleet_bundle_outcome *out)
 {
     memset(out, 0, sizeof(*out));
     if (!store)
@@ -149,25 +175,10 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
     size_t len = 0;
     if (zfb_read_file(path, &buf, &len, out) != ZCL_FLEET_BUNDLE_DONE)
         return ZCL_FLEET_BUNDLE_REFUSED;
-    /* Another process may have committed a package since this resident
-     * handle opened. Reconcile its catalog before any bundle admission;
-     * later generation checks still refuse a concurrent writer. */
-    if (!vcs_package_store_refresh(store)) {
-        free(buf);
-        return zfb_refuse(out, "STORE_REFRESH_REFUSED",
-                          "the package store could not be reconciled; "
-                          "inspect the store before retrying", true, true);
-    }
-    zfb_sha256(buf, len, out->sha256);
-    enum vcs_bundle_result vr =
-        vcs_bundle_put_to_no_evict(store, buf, len, out->root);
+    enum zcl_fleet_bundle_status status = zfb_offer_put(store, buf, len, expected, out);
     free(buf);
-    if (vr != VCS_BUNDLE_OK) {
-        enum zcl_fleet_bundle_status refused = zfb_put_refused(out, vr);
-        /* Refresh may have performed recovery before this later failure. */
-        out->mutated = true;
-        return refused;
-    }
+    if (status != ZCL_FLEET_BUNDLE_DONE)
+        return status;
     out->size = len;
     if (vcs_package_store_pin(store, out->root, true) !=
         VCS_PACKAGE_STORE_OK)
@@ -178,6 +189,13 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
         out->announced = vcs_swarm_engine_announce_root(engine, out->root);
     out->status = ZCL_FLEET_BUNDLE_DONE;
     return ZCL_FLEET_BUNDLE_DONE;
+}
+
+enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
+    struct vcs_package_store *store, struct vcs_swarm_engine *engine,
+    const char *path, struct zcl_fleet_bundle_outcome *out)
+{
+    return zcl_fleet_bundle_offer_checked(store, engine, path, NULL, out);
 }
 
 /* ── fetch ───────────────────────────────────────────────────────── */

@@ -1356,3 +1356,32 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_verify)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.submit", "fleet.contrib", "contrib.submit",
+    "Submit a contribution bundle",
+    "Checks your Apache-2.0 grant and chooses an inline board post or a package swarm offer. Use dry_run to preview the transport.", 4096,
+    "fleet,contrib,bundle,submit",
+    "zcl.fleet_contrib_submit.input.v1", "zcl.fleet_contrib_submit.v1",
+    "bundle,card,ref,summary,room,dry_run", "bundle",
+    "z23 contrib submit --bundle=change.bundle",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_submit)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.watch", "fleet.contrib", "contrib.watch",
+    "Check contribution replies",
+    "Checks recent posts held by your node for replies to a contribution or need. Board results report what a signer claims.", 4096,
+    "fleet,contrib,board,watch",
+    "zcl.fleet_contrib_watch.input.v1", "zcl.fleet_contrib_watch.v1",
+    "ref,room,limit", "ref", "z23 contrib watch --ref=<post-id>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_watch)

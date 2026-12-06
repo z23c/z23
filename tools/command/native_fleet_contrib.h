@@ -51,4 +51,9 @@ const char *zcl_contrib_grant_ensure_auto(bool explicit_flag, const char *name,
                                           const char *email, struct zcl_contrib_grant *out,
                                           bool *auto_created);
 
+struct json_value;
+struct zcl_command_reply;
+bool zcl_contrib_board_call(struct zcl_command_reply *reply,
+                            struct json_value *input, struct json_value *body);
+
 #endif

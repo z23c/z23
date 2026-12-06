@@ -101,6 +101,7 @@ bool zcl_native_command_is_root(const char *word)
          * how that memory stops being read. It grants no authority — the
          * board carries requests and pointers, and the gates decide. */
         "fleet",
+        "contrib",
         "search",
         /* `z23 wiki [topic]` is a bare alias of discover.wiki. */
         "wiki",

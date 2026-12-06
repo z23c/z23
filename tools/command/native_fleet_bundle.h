@@ -51,6 +51,12 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
     struct vcs_package_store *store, struct vcs_swarm_engine *engine,
     const char *path, struct zcl_fleet_bundle_outcome *out);
 
+enum zcl_fleet_bundle_status zcl_fleet_bundle_offer_checked(
+    struct vcs_package_store *store, struct vcs_swarm_engine *engine,
+    const char *path, const uint8_t *expected, struct zcl_fleet_bundle_outcome *out);
+void zcl_native_fleet_bundle_offer_checked(const char *file, const char *sha256,
+                                           struct zcl_command_reply *reply);
+
 struct zcl_fleet_bundle_fetch_args {
     uint8_t root[32];
     uint8_t sha256[32];

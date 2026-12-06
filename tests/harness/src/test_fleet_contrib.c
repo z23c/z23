@@ -2,19 +2,28 @@
  * purpose: Exercise the contributor receipt commands and fail-closed verifier. */
 #include "test/test_core.h"
 
+#include "command/native_command.h"
 #include "command/native_fleet_contrib.h"
 #include "config/command_catalog.h"
+#include "controllers/rpc_client.h"
 #include "kernel/command_registry.h"
+#include "platform/directory_compat.h"
 #include "platform/positioned_file.h"
 #include "platform/private_file.h"
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define AGREE "fleet.contrib.agree"
 #define STATUS "fleet.contrib.status"
 #define VERIFY "fleet.contrib.verify"
+#define SUBMIT "fleet.contrib.submit"
+#define WATCH "fleet.contrib.watch"
+#define POST_REF "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+#define REPLY_ID "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+#define LAND_SHA "1234567890123456789012345678901234567890"
 #define ACCEPT_ENV "ZCL_CONTRIB_ACCEPT_APACHE_2_0"
 #define NAME_ENV "ZCL_CONTRIB_NAME"
 #define EMAIL_ENV "ZCL_CONTRIB_EMAIL"
@@ -121,6 +130,26 @@ static int contrib_refusals(const struct contrib_fixture *fixture)
         char unused[4096];
         int n = snprintf(unused, sizeof(unused), "%s/z23", fixture->root);
         ASSERT(n > 0 && (size_t)n < sizeof(unused) && platform_private_path_absent(unused));
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static int contrib_submit_missing_grant(void)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("submit needs a standing grant even on dry run") {
+        ASSERT(zcl_native_command_is_root("contrib"));
+        ASSERT(zcl_native_command_is_root("contrib.watch"));
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "bundle", "missing.bundle"));
+        ASSERT(json_push_kv_bool(&input, "dry_run", true));
+        ASSERT(contrib_execute(SUBMIT, &input, &answer));
+        ASSERT(contrib_error(&answer, "GRANT_REQUIRED"));
+        const char *message = json_get_str(json_get(json_get(&answer, "error"), "message"));
+        ASSERT(message && strstr(message, "z23 fleet contrib agree"));
     } TEST_END
     json_free(&answer);
     json_free(&input);
@@ -440,6 +469,10 @@ static bool contrib_fixture_paths(struct contrib_fixture *fixture)
            (size_t)n < sizeof(fixture->key);
 }
 
+static int contrib_submit_fixture(const struct contrib_fixture *fixture);
+static int contrib_watch_fixture(void);
+static int contrib_submit_rpc_fixture(const struct contrib_fixture *fixture);
+
 int test_fleet_contrib(void)
 {
 #if defined(_WIN32)
@@ -472,10 +505,14 @@ int test_fleet_contrib(void)
     }
     if (count == sizeof(keys) / sizeof(keys[0]) && contrib_fixture_paths(&fixture)) {
         failures = contrib_refusals(&fixture);
+        failures += contrib_submit_missing_grant();
         failures += contrib_auto_agree(&fixture);
         failures += contrib_auto_reuse(&fixture);
         failures += contrib_git_default(&fixture, config);
         failures += contrib_round_trip(&fixture);
+        failures += contrib_submit_fixture(&fixture);
+        failures += contrib_submit_rpc_fixture(&fixture);
+        failures += contrib_watch_fixture();
         failures += contrib_export(&fixture);
         if (fixture.len) failures += contrib_tamper_matrix(&fixture);
     }
@@ -488,5 +525,162 @@ int test_fleet_contrib(void)
     }
     json_free(&saved);
     test_rm_rf(fixture.root);
+    return failures;
+}
+
+static bool contrib_submit_call(const char *path, const char *ref, struct json_value *answer)
+{
+    struct json_value input = {0};
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "bundle", path) &&
+              json_push_kv_bool(&input, "dry_run", true) &&
+              (!ref || json_push_kv_str(&input, "ref", ref)) &&
+              contrib_execute("contrib.submit", &input, answer);
+    json_free(&input);
+    return ok;
+}
+
+static bool contrib_write_bundle(const char *path, size_t bytes)
+{
+    uint8_t data[12289] = "# v2 git bundle\n";
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_create(path, &file)) return false;
+    bool ok = platform_private_file_write_at(&file, data, bytes, 0);
+    platform_private_file_close(&file);
+    return ok;
+}
+
+static int contrib_submit_fixture(const struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    char small[4200], large[4200], missing[4200];
+    snprintf(small, sizeof(small), "%s/small.bundle", fixture->root);
+    snprintf(large, sizeof(large), "%s/large.bundle", fixture->root);
+    snprintf(missing, sizeof(missing), "%s/missing.bundle", fixture->root);
+    TEST_CASE("submit previews exact inline threshold and swarm fallback") {
+        ASSERT(contrib_write_bundle(small, 12288));
+        ASSERT(contrib_write_bundle(large, 12289));
+        ASSERT(contrib_submit_call(small, POST_REF, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "transport")), "inline_board_post");
+        ASSERT_EQ(json_get_int(json_get(data, "bundle_bytes")), 12288);
+        ASSERT(!json_get(data, "post_id"));
+        ASSERT_STR_EQ(json_get_str(json_get(data, "next")), "z23 contrib watch --ref " POST_REF);
+        ASSERT(contrib_submit_call(large, POST_REF, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "transport")), "package_swarm");
+        ASSERT_EQ(json_get_int(json_get(data, "bundle_bytes")), 12289);
+        ASSERT(contrib_submit_call(small, NULL, &answer) && contrib_ok(&answer));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&answer, "data"), "transport")), "package_swarm");
+        PASS();
+    } }
+    TEST_CASE("submit refuses missing, non-regular and symlink bundles") {
+        ASSERT(contrib_submit_call(missing, POST_REF, &answer));
+        ASSERT(contrib_error(&answer, "BUNDLE_UNREADABLE"));
+        ASSERT(platform_directory_create(missing, 0700) == 0);
+        ASSERT(contrib_submit_call(missing, POST_REF, &answer));
+        ASSERT(contrib_error(&answer, "BUNDLE_UNREADABLE"));
+#ifndef _WIN32
+        char link[4200];
+        snprintf(link, sizeof(link), "%s/link.bundle", fixture->root);
+        ASSERT(symlink(small, link) == 0);
+        ASSERT(contrib_submit_call(link, POST_REF, &answer));
+        ASSERT(contrib_error(&answer, "BUNDLE_UNREADABLE"));
+#endif
+    } TEST_END
+    json_free(&answer);
+    return failures;
+}
+
+static const char *contrib_board_fixture;
+
+static char *contrib_watch_rpc(const char *method, const char *params)
+{
+    if (strcmp(method, "fleet_board") || !strstr(params, "\"op\":\"list\"") ||
+        !strstr(params, "\"room\":\"contrib\"") || !strstr(params, "\"limit\":20"))
+        return strdup("null");
+    return strdup(contrib_board_fixture);
+}
+
+static int contrib_watch_fixture(void)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    static const struct { const char *row; const char *state; } cases[] = {
+        {"", "not_found"},
+        {"{\"id\":\"" POST_REF "\",\"kind\":\"need\",\"text\":\"Contribution\"}", "submitted"},
+        {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"claim\"}", "reviewed"},
+        {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"result\","
+         "\"text\":\"LANDED RECEIPT commit=" LAND_SHA "\"}", "landed"},
+        {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"result\","
+         "\"text\":\"LANDED RECEIPT without commit\"}", "reviewed"},
+        {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"note\","
+         "\"text\":\"LANDED RECEIPT commit=" LAND_SHA "\"}", "submitted"},
+    };
+    TEST_CASE("watch resolves a hex prefix and classifies board replies") {
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "ref", "ABCDEF01"));
+        node_rpc_client_set_test_hook(contrib_watch_rpc);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char body[600];
+            snprintf(body, sizeof(body), "{\"ok\":true,\"posts\":[%s],\"has_more\":false}", cases[i].row);
+            contrib_board_fixture = body;
+            ASSERT(contrib_execute("contrib.watch", &input, &answer) && contrib_ok(&answer));
+            const struct json_value *data = json_get(&answer, "data");
+            ASSERT_STR_EQ(json_get_str(json_get(data, "state")), cases[i].state);
+            ASSERT_EQ(json_get_int(json_get(data, "matches")), i ? 1 : 0);
+            ASSERT_STR_EQ(json_get_str(json_get(data, "ref")), "abcdef01");
+        }
+        contrib_board_fixture = "{\"ok\":true,\"posts\":[]}";
+        ASSERT(contrib_execute(WATCH, &input, &answer));
+        ASSERT(contrib_error(&answer, "WATCH_RESULT_FAILED"));
+    } TEST_END
+    node_rpc_client_set_test_hook(NULL);
+    contrib_board_fixture = NULL;
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static char *contrib_submit_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "fleet_bundle_offer_checked") && strstr(params, "\"sha256\":\""))
+        return strdup("{\"ok\":false,\"code\":\"BUNDLE_CHANGED\",\"message\":\"Digest changed\","
+                      "\"retryable\":false,\"mutated\":false}");
+    if (strcmp(method, "fleet_board") || !strstr(params, "\"kind\":\"bundle\"") ||
+        !strstr(params, "\"room\":\"contrib\"") || !strstr(params, "\"ref\":\"" POST_REF "\""))
+        return strdup("null");
+    const char *text = strstr(params, "\"text\":\"");
+    if (!text || strcspn(text + 8, "\"") != 16384) return strdup("null");
+    return strdup("{\"ok\":true,\"id\":\"" REPLY_ID "\"}");
+}
+
+static int contrib_submit_rpc_fixture(const struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    char small[4200], large[4200];
+    snprintf(small, sizeof(small), "%s/small.bundle", fixture->root);
+    snprintf(large, sizeof(large), "%s/large.bundle", fixture->root);
+    TEST_CASE("submit posts inline bytes and propagates a checked swarm refusal") {
+        node_rpc_client_set_test_hook(contrib_submit_rpc);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "bundle", small));
+        ASSERT(json_push_kv_str(&input, "card", POST_REF));
+        ASSERT(contrib_execute(SUBMIT, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "post_id")), REPLY_ID);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "next")), "z23 contrib watch --ref " REPLY_ID);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "bundle", large));
+        ASSERT(contrib_execute(SUBMIT, &input, &answer));
+        ASSERT(contrib_error(&answer, "BUNDLE_CHANGED"));
+        ASSERT(!json_get_bool(json_get(json_get(&answer, "error"), "mutated")));
+    } TEST_END
+    node_rpc_client_set_test_hook(NULL);
+    json_free(&answer);
+    json_free(&input);
     return failures;
 }

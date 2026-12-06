@@ -331,15 +331,9 @@ static void fbc_offer_local_identity(struct json_value *data)
     }
 }
 
-void zcl_native_handle_fleet_bundle_offer(
-    const struct zcl_command_request *request,
-    struct zcl_command_reply *reply)
+static void fbc_offer(const char *file, const char *endpoint, const uint8_t *expected,
+                      struct zcl_command_reply *reply)
 {
-    if (!request || !reply)
-        return;
-    const char *endpoint;
-    if (!fbc_parse_endpoint(request->input, &endpoint, reply, FBC_OFFER_CMD)) return;
-    const char *file = fbc_str(request->input, "file");
     if (!platform_path_is_absolute(file)) {
         fbc_fail(reply, "MISSING_FILE",
                  "file is required and must be an absolute path", false,
@@ -351,13 +345,16 @@ void zcl_native_handle_fleet_bundle_offer(
         struct json_value fwd, data;
         json_init(&fwd);
         json_set_object(&fwd);
+        char sha256[65];
+        if (expected) zcl_hex_encode(expected, 32, sha256);
         if (!json_push_kv_str(&fwd, "file", file) ||
+            (expected && !json_push_kv_str(&fwd, "sha256", sha256)) ||
             (endpoint && !json_push_kv_str(&fwd, "endpoint", endpoint))) {
             json_free(&fwd);
             fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode the offer", false, false, FBC_OFFER_CMD);
             return;
         }
-        bool ok = fbc_forward("fleet_bundle_offer", &fwd, reply, &data,
+        bool ok = fbc_forward(expected ? "fleet_bundle_offer_checked" : "fleet_bundle_offer", &fwd, reply, &data,
                               FBC_OFFER_CMD, NULL);
         json_free(&fwd);
         if (!ok)
@@ -368,7 +365,7 @@ void zcl_native_handle_fleet_bundle_offer(
         return;
     }
     struct zcl_fleet_bundle_outcome o;
-    if (zcl_fleet_bundle_offer(store, vcs_swarm_engine_global(), file, &o) !=
+    if (zcl_fleet_bundle_offer_checked(store, vcs_swarm_engine_global(), file, expected, &o) !=
         ZCL_FLEET_BUNDLE_DONE) {
         fbc_fail_outcome(reply, &o, FBC_OFFER_CMD);
         return;
@@ -382,7 +379,28 @@ void zcl_native_handle_fleet_bundle_offer(
     fbc_offer_finish(reply, endpoint);
 }
 
-/* ── fetch ───────────────────────────────────────────────────────── */
+void zcl_native_handle_fleet_bundle_offer(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    if (!request || !reply) return;
+    const char *endpoint;
+    if (fbc_parse_endpoint(request->input, &endpoint, reply, FBC_OFFER_CMD))
+        fbc_offer(fbc_str(request->input, "file"), endpoint, NULL, reply);
+}
+
+void zcl_native_fleet_bundle_offer_checked(const char *file, const char *sha256,
+                                           struct zcl_command_reply *reply)
+{
+    uint8_t expected[32];
+    if (!sha256 || strlen(sha256) != 64 || !zcl_hex_decode_lower(sha256, expected, 32)) {
+        fbc_fail(reply, "BAD_SHA256", "sha256 must be 64 lowercase hex chars",
+                 false, false, FBC_OFFER_CMD);
+        return;
+    }
+    fbc_offer(file, NULL, expected, reply);
+}
+
+/* Fetch */
 
 struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;

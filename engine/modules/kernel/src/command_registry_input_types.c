@@ -525,7 +525,7 @@ static bool cr_match_leaf_ints(const char *path, const char *key,
     if (cr_match_schema_rows(path, key, value, type_ok))
         return true;
     if (strcmp(key, "limit") == 0 && strcmp(path, "fleet.ledger.add") != 0) {
-        *type_ok = cr_int_range(value, 1, 1000000);
+        *type_ok = cr_int_range(value, 1, strcmp(path, "fleet.contrib.watch") == 0 ? 100 : 1000000);
         return true;
     }
     return false;

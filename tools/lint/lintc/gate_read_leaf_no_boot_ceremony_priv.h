@@ -14,7 +14,8 @@
 
 #define RLB_PATH 1024
 #define RLB_LINE 8192
-#define RLB_READS 512
+/* Keep headroom for the READ catalog. Overflow still fails closed. */
+#define RLB_READS 1024
 #define RLB_ARG 8192
 #define RLB_ARGS 32
 #define RLB_DEFS 256

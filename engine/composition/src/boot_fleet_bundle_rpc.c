@@ -76,6 +76,25 @@ static bool bundle_offer(const struct json_value *params, bool help,
                           zcl_native_handle_fleet_bundle_offer);
 }
 
+static void bundle_offer_checked_call(const struct zcl_command_request *request,
+                                      struct zcl_command_reply *reply)
+{
+    const struct json_value *input = request->input;
+    zcl_native_fleet_bundle_offer_checked(json_get_str(json_get(input, "file")),
+                                         json_get_str(json_get(input, "sha256")), reply);
+}
+
+static bool bundle_offer_checked(const struct json_value *params, bool help,
+                                 struct json_value *result)
+{
+    if (help) {
+        json_set_str(result, "fleet_bundle_offer_checked {file,sha256}");
+        return true;
+    }
+    return bundle_rpc_run(params, result, "zcl.fleet_bundle_offer.v1",
+                          bundle_offer_checked_call);
+}
+
 static bool bundle_fetch(const struct json_value *params, bool help,
                          struct json_value *result)
 {
@@ -111,6 +130,7 @@ void boot_fleet_bundle_register_rpc(struct rpc_table *table)
 {
     const struct rpc_command commands[] = {
         { "fleet", "fleet_bundle_offer", bundle_offer, true },
+        { "fleet", "fleet_bundle_offer_checked", bundle_offer_checked, true },
         { "fleet", "fleet_bundle_fetch", bundle_fetch, true },
         { "fleet", "fleet_bundle_fetch_local", bundle_fetch_local, true },
     };

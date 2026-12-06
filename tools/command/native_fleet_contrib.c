@@ -2,6 +2,12 @@
  * purpose: Sign and verify the pinned offline contributor pledge. */
 #include "native_fleet_contrib.h"
 #include "native_command.h"
+#include "native_fleet_bundle.h"
+#include "platform/directory_compat.h"
+#include "platform/path_compat.h"
+#include "session/fleet_board_proto.h"
+#include "vcs/bundle_carry.h"
+#include "zbase64/zbase64.h"
 
 #include "base/cleanse.h"
 #include "base/hex.h"
@@ -655,16 +661,8 @@ static bool grant_verified_reply(struct json_value *data, const char *path,
            (!status || json_push_kv_bool(data, "agreed", true));
 }
 
-static void grant_read_reply(const struct zcl_command_request *request,
-                             struct zcl_command_reply *reply, bool status)
+static void grant_path_reply(const char *file, struct zcl_command_reply *reply, bool status)
 {
-    char path[GRANT_PATH_CAP];
-    const struct json_value *input = request ? request->input : NULL;
-    const char *file = grant_read_path(input, status, path, sizeof(path));
-    if (!file && !(status && !json_get(input, "file"))) {
-        grant_fail(reply, "GRANT_BAD_FIELDS", "Cannot resolve a receipt path.", NULL);
-        return;
-    }
     struct zcl_contrib_grant grant = {0};
     const char *why = file ? zcl_contrib_grant_read(file, &grant, NULL, NULL) : "GRANT_NOT_FOUND";
     struct json_value *data = &reply->data;
@@ -682,6 +680,19 @@ static void grant_read_reply(const struct zcl_command_request *request,
         grant_fail(reply, "GRANT_BAD_FIELDS", "Cannot render the verification result.", NULL);
 }
 
+static void grant_read_reply(const struct zcl_command_request *request,
+                             struct zcl_command_reply *reply, bool status)
+{
+    char path[GRANT_PATH_CAP];
+    const struct json_value *input = request ? request->input : NULL;
+    const char *file = grant_read_path(input, status, path, sizeof(path));
+    if (!file && !(status && !json_get(input, "file"))) {
+        grant_fail(reply, "GRANT_BAD_FIELDS", "Cannot resolve a receipt path.", NULL);
+        return;
+    }
+    grant_path_reply(file, reply, status);
+}
+
 void zcl_native_handle_fleet_contrib_status(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
@@ -692,4 +703,454 @@ void zcl_native_handle_fleet_contrib_verify(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     grant_read_reply(request, reply, false);
+}
+
+static const char *contrib_arg(const struct json_value *input, const char *key)
+{
+    const struct json_value *value = json_get(input, key);
+    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
+}
+
+static bool contrib_hex(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static bool contrib_ref(const char *ref, size_t min)
+{
+    if (!ref) return false;
+    size_t len = strlen(ref);
+    if (len < min || len > 64 || (len == 64 && strspn(ref, "0") == len)) return false;
+    for (size_t i = 0; i < len; i++)
+        if (!contrib_hex(ref[i])) return false;
+    return true;
+}
+
+static void contrib_lower_ref(char out[65], const char *ref)
+{
+    size_t i = 0;
+    for (; ref && ref[i]; i++) {
+        char c = ref[i];
+        out[i] = c >= 'A' && c <= 'F' ? (char)(c + ('a' - 'A')) : c;
+    }
+    out[i] = '\0';
+}
+
+static bool contrib_ascii(const char *text, size_t max)
+{
+    if (!text) return true;
+    if (strlen(text) > max) return false;
+    for (; *text; text++)
+        if ((unsigned char)*text < 32 || (unsigned char)*text > 126) return false;
+    return true;
+}
+
+static const char *contrib_room(const struct json_value *input)
+{
+    const char *room = contrib_arg(input, "room");
+    return room ? room : FLEET_BOARD_ROOM_CONTRIB;
+}
+
+static bool contrib_grant_id(struct zcl_command_reply *reply, char id[65])
+{
+    struct zcl_command_reply status;
+    zcl_command_reply_init(&status, "zcl.fleet_contrib_status.v1");
+    char path[GRANT_PATH_CAP];
+    grant_path_reply(zcl_contrib_grant_default_path(path, sizeof(path)) ? path : NULL,
+                     &status, true);
+    const char *hash = contrib_arg(&status.data, "grant_sha256");
+    bool verified = status.status == ZCL_COMMAND_STATUS_PASSED &&
+                    json_get_bool(json_get(&status.data, "agreed")) &&
+                    json_get_bool(json_get(&status.data, "verified")) &&
+                    contrib_ref(hash, 64);
+    if (verified) memcpy(id, hash, 65);
+    zcl_command_reply_free(&status);
+    if (!verified)
+        grant_fail(reply, "GRANT_REQUIRED",
+                   "A valid standing Apache-2.0 grant is required. Run z23 fleet contrib agree.",
+                   "fleet.contrib.status");
+    return verified;
+}
+
+struct contrib_submission {
+    char path[4096];
+    char ref[65];
+    char sha[65];
+    char grant[65];
+    const char *room;
+    const char *card;
+    const char *summary;
+    const uint8_t *bytes;
+    size_t size;
+    bool dry_run;
+    bool inline_post;
+};
+
+static bool contrib_bundle_path(const char *path, char *out, size_t cap)
+{
+    if (!path) return false;
+    size_t len = strlen(path);
+    if (len < 7 || strcmp(path + len - 7, ".bundle")) return false;
+    if (platform_path_is_absolute(path)) {
+        if (len >= cap) return false;
+        memcpy(out, path, len + 1);
+        return true;
+    }
+#ifdef _WIN32
+    if (path[0] == '/' || path[0] == '\\' || strchr(path, ':')) return false;
+#endif
+    char cwd[4096];
+    if (!platform_directory_canonical_real(".", cwd, sizeof(cwd))) return false;
+    int n = snprintf(out, cap, "%s/%s", cwd, path);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool contrib_submission_args(struct contrib_submission *sub,
+                                    const struct json_value *in)
+{
+    const char *ref = contrib_arg(in, "ref");
+    sub->card = contrib_arg(in, "card");
+    sub->summary = contrib_arg(in, "summary");
+    sub->room = contrib_room(in);
+    sub->dry_run = json_get_bool(json_get(in, "dry_run"));
+    if (!ref && contrib_ref(sub->card, 64)) ref = sub->card;
+    if (ref && !contrib_ref(ref, 64)) return false;
+    contrib_lower_ref(sub->ref, ref);
+    return fleet_board_room_valid(sub->room) &&
+           contrib_ascii(sub->card, 240) && contrib_ascii(sub->summary, 240) &&
+           contrib_bundle_path(contrib_arg(in, "bundle"), sub->path, sizeof(sub->path));
+}
+
+static bool contrib_bundle_read(struct contrib_submission *sub,
+                                struct zcl_command_reply *reply)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_open_observation(sub->path, &file)) return false;
+    uint64_t size = 0, after = 0;
+    uint8_t *bytes = NULL;
+    if (platform_private_file_size(&file, &size) && size && size <= VCS_BUNDLE_MAX_BYTES)
+        bytes = zcl_reply_alloc(reply, (size_t)size, "contrib-bundle");
+    bool ok = bytes && platform_private_file_read_at(&file, bytes, (size_t)size, 0) &&
+              platform_private_file_size(&file, &after) && size == after;
+    platform_private_file_close(&file);
+    if (!ok) return false;
+    sub->bytes = bytes;
+    sub->size = (size_t)size;
+    sub->inline_post = size <= FLEET_BOARD_BUNDLE_RAW_MAX && sub->ref[0];
+    grant_hash(bytes, sub->size, sub->sha);
+    return true;
+}
+
+static bool contrib_result_str(struct json_value *data, const char *key, const char *text)
+{
+    return !text || !*text || json_push_kv_str(data, key, text);
+}
+
+static bool contrib_watch_next(struct json_value *data, const char *ref, const char *room)
+{
+    char command[160];
+    int n = snprintf(command, sizeof(command), "z23 contrib watch --ref %s%s%s", ref,
+                     strcmp(room, FLEET_BOARD_ROOM_CONTRIB) ? " --room " : "",
+                     strcmp(room, FLEET_BOARD_ROOM_CONTRIB) ? room : "");
+    return n > 0 && (size_t)n < sizeof(command) && json_push_kv_str(data, "next", command);
+}
+
+static bool contrib_submit_data(struct json_value *data, const struct contrib_submission *sub)
+{
+    return json_push_kv_str(data, "bundle_sha256", sub->sha) &&
+           json_push_kv_int(data, "bundle_bytes", (int64_t)sub->size) &&
+           json_push_kv_str(data, "grant_id", sub->grant) &&
+           json_push_kv_str(data, "room", sub->room) &&
+           json_push_kv_bool(data, "dry_run", sub->dry_run) &&
+           json_push_kv_str(data, "transport", sub->inline_post ? "inline_board_post" : "package_swarm") &&
+           contrib_result_str(data, "ref", sub->ref) &&
+           contrib_result_str(data, "card", sub->card) &&
+           contrib_result_str(data, "summary", sub->summary);
+}
+
+static bool contrib_post(struct zcl_command_reply *reply, const struct contrib_submission *sub,
+                         const char *kind, const char *text, const char *receipt)
+{
+    struct json_value input = {0}, body = {0};
+    json_set_object(&input);
+    bool built = json_push_kv_str(&input, "op", "post") &&
+                 json_push_kv_str(&input, "scope", "public") &&
+                 json_push_kv_str(&input, "room", sub->room) &&
+                 json_push_kv_str(&input, "kind", kind) &&
+                 json_push_kv_str(&input, "text", text) &&
+                 json_push_kv_str(&input, "receipt", receipt) &&
+                 contrib_result_str(&input, "ref", sub->ref);
+    bool posted = built && zcl_contrib_board_call(reply, &input, &body);
+    const char *id = contrib_arg(&body, "id");
+    bool ok = posted && contrib_ref(id, 64) && json_push_kv_str(&reply->data, "post_id", id) &&
+              contrib_watch_next(&reply->data, id, sub->room);
+    if (!ok && reply->status == ZCL_COMMAND_STATUS_PASSED)
+        grant_fail(reply, "POST_RESULT_FAILED", "Could not build the board request or read its post ID.", NULL);
+    if (posted && !ok) reply->error.mutated = true;
+    json_free(&body);
+    json_free(&input);
+    return ok;
+}
+
+static void contrib_inline(struct zcl_command_reply *reply, const struct contrib_submission *sub)
+{
+    size_t cap = zbase64_encode_len(sub->size) + 1;
+    char *text = zcl_reply_alloc(reply, cap, "contrib-inline-base64");
+    if (!text || !zbase64_encode(sub->bytes, sub->size, text, cap)) {
+        grant_fail(reply, "BUNDLE_ENCODING_FAILED", "Could not encode the inline bundle.", NULL);
+        return;
+    }
+    char receipt[128];
+    snprintf(receipt, sizeof(receipt), "Apache-2.0 grant=%s", sub->grant);
+    (void)contrib_post(reply, sub, "bundle", text, receipt);
+}
+
+/* Keep caller text from introducing extra READY coordinate tokens. */
+static void contrib_offer_note(char out[241], const char *text)
+{
+    size_t i = 0;
+    for (; text && text[i]; ++i)
+        out[i] = text[i] == '=' ? ':' : text[i];
+    out[i] = 0;
+}
+
+static bool contrib_offer_text(char *text, size_t cap, const struct contrib_submission *sub,
+                               const struct json_value *data)
+{
+    const char *root = contrib_arg(data, "root");
+    const char *sha = contrib_arg(data, "sha256");
+    const char *onion = contrib_arg(data, "onion");
+    const char *noise = contrib_arg(data, "noise_peer");
+    if (!contrib_ref(root, 64) || !sha || strcmp(sha, sub->sha) ||
+        json_get_int(json_get(data, "size")) != (int64_t)sub->size) return false;
+    const char *peer = NULL;
+    if (zcl_fleet_bundle_peer_is_onion(onion)) peer = onion;
+    else if (zcl_fleet_bundle_peer_is_noise(noise, NULL)) peer = noise;
+    char card[241], summary[241];
+    contrib_offer_note(card, sub->card);
+    contrib_offer_note(summary, sub->summary);
+    int n = snprintf(text, cap, "READY root=%s sha256=%s size=%zu%s%s%s%s%s%s",
+                     root, sub->sha, sub->size, peer ? " peer=" : "", peer ? peer : "",
+                     card[0] ? "\nCard: " : "", card, summary[0] ? "\nSummary: " : "", summary);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void contrib_swarm(struct zcl_command_reply *reply, const struct contrib_submission *sub)
+{
+    struct zcl_command_reply offer;
+    zcl_command_reply_init(&offer, "zcl.fleet_bundle_offer.v1");
+    zcl_native_fleet_bundle_offer_checked(sub->path, sub->sha, &offer);
+    if (offer.status != ZCL_COMMAND_STATUS_PASSED) {
+        reply->status = offer.status;
+        reply->exit_code = offer.exit_code;
+        reply->error = offer.error;
+    } else {
+        char text[1024], receipt[128];
+        snprintf(receipt, sizeof(receipt), "Apache-2.0 grant=%s", sub->grant);
+        if (!contrib_offer_text(text, sizeof(text), sub, &offer.data) ||
+            !json_push_kv_str(&reply->data, "package_root", contrib_arg(&offer.data, "root"))) {
+            grant_fail(reply, "OFFER_RESULT_FAILED", "Could not confirm the pinned package coordinates.", NULL);
+            reply->error.mutated = true;
+        } else if (!contrib_post(reply, sub, sub->ref[0] ? "offer" : "need", text, receipt)) {
+            reply->error.mutated = true;
+        }
+    }
+    zcl_command_reply_free(&offer);
+}
+
+void zcl_native_handle_fleet_contrib_submit(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    struct contrib_submission sub = {0};
+    if (!contrib_grant_id(reply, sub.grant)) return;
+    if (!contrib_submission_args(&sub, request->input)) {
+        grant_fail(reply, "BAD_SUBMISSION",
+                   "Use a .bundle path, a valid room, a 64-hex ref, and printable ASCII card and summary (up to 240 bytes).", NULL);
+        return;
+    }
+    if (!contrib_bundle_read(&sub, reply)) {
+        grant_fail(reply, "BUNDLE_UNREADABLE",
+                   "Use a readable regular .bundle file (1 byte to 5 MiB). Symlinks are refused.", NULL);
+        return;
+    }
+    if (!contrib_submit_data(&reply->data, &sub) ||
+        (sub.dry_run && sub.ref[0] && !contrib_watch_next(&reply->data, sub.ref, sub.room))) {
+        grant_fail(reply, "RESULT_BUILD_FAILED", "Could not build the submission response.", NULL);
+        return;
+    }
+    if (sub.dry_run) return;
+    if (sub.inline_post) contrib_inline(reply, &sub);
+    else contrib_swarm(reply, &sub);
+}
+
+enum contrib_state {
+    CONTRIB_NOT_FOUND, CONTRIB_SUBMITTED, CONTRIB_REVIEWED, CONTRIB_LANDED
+};
+
+static bool contrib_commit_token(const char *text)
+{
+    const char *begin = text;
+    while (*text) {
+        if (!contrib_hex(*text)) {
+            ++text;
+            continue;
+        }
+        const char *start = text;
+        while (contrib_hex(*text)) ++text;
+        size_t n = (size_t)(text - start);
+        if ((n == 40 || n == 64) && strspn(start, "0") != n &&
+            (start == begin || strchr(" =:\t\r\n([", start[-1])) &&
+            (*text == '\0' || strchr(" \t\r\n,;)]", *text))) return true;
+    }
+    return false;
+}
+
+static bool contrib_landed_marker(const char *text)
+{
+    if (!text) return false;
+    size_t marker = strncmp(text, "LANDED RECEIPT", 14) == 0 ? 14u :
+                    strncmp(text, "LAND", 4) == 0 ? 4u : 0u;
+    return marker && text[marker] && strchr(" :\t\r\n", text[marker]) &&
+           contrib_commit_token(text + marker);
+}
+
+static enum contrib_state contrib_post_state(const struct json_value *post)
+{
+    const char *kind = contrib_arg(post, "kind");
+    if (!kind) return CONTRIB_SUBMITTED;
+    if (!strcmp(kind, "claim")) return CONTRIB_REVIEWED;
+    if (strcmp(kind, "result")) return CONTRIB_SUBMITTED;
+    if (contrib_landed_marker(contrib_arg(post, "receipt")) ||
+        contrib_landed_marker(contrib_arg(post, "text"))) return CONTRIB_LANDED;
+    return CONTRIB_REVIEWED;
+}
+
+struct contrib_watch {
+    char ref[65];
+    char resolved[65];
+    const char *room;
+    size_t limit;
+    size_t matches;
+    enum contrib_state state;
+    struct json_value latest;
+};
+
+static bool contrib_latest(struct contrib_watch *watch, const struct json_value *post)
+{
+    if (watch->latest.type == JSON_OBJ) return true;
+    json_set_object(&watch->latest);
+    const char *kind = contrib_arg(post, "kind");
+    const char *text = contrib_arg(post, "text");
+    if (kind && !strcmp(kind, "bundle")) text = "Inline bundle";
+    char preview[241];
+    size_t n = text ? strlen(text) : 0;
+    if (n >= sizeof(preview)) {
+        n = sizeof(preview) - 1;
+        while (((unsigned char)text[n] & 0xc0u) == 0x80u) --n;
+    }
+    if (n) memcpy(preview, text, n);
+    preview[n] = 0;
+    return json_push_kv_str(&watch->latest, "id", contrib_arg(post, "id")) &&
+           contrib_result_str(&watch->latest, "ref", contrib_arg(post, "ref")) &&
+           contrib_result_str(&watch->latest, "kind", kind) &&
+           contrib_result_str(&watch->latest, "text", preview) &&
+           contrib_result_str(&watch->latest, "receipt", contrib_arg(post, "receipt"));
+}
+
+static bool contrib_watch_post(struct contrib_watch *watch, const struct json_value *post)
+{
+    const char *id = contrib_arg(post, "id");
+    const char *ref = contrib_arg(post, "ref");
+    size_t len = strlen(watch->ref);
+    if (!contrib_ref(id, 64)) return false;
+    bool is_reply = contrib_ref(ref, 64) && !strncmp(ref, watch->ref, len);
+    if (!is_reply && strncmp(id, watch->ref, len)) return true;
+    const char *target = is_reply ? ref : id;
+    if (watch->resolved[0] && strcmp(watch->resolved, target)) return false;
+    memcpy(watch->resolved, target, sizeof(watch->resolved));
+    watch->matches++;
+    enum contrib_state state = is_reply ? contrib_post_state(post) : CONTRIB_SUBMITTED;
+    if (state > watch->state) watch->state = state;
+    return !is_reply || contrib_latest(watch, post);
+}
+
+static bool contrib_watch_page(struct contrib_watch *watch, struct zcl_command_reply *reply,
+                              size_t remaining, const char *before, struct json_value *body)
+{
+    struct json_value in = {0};
+    json_set_object(&in);
+    bool built = json_push_kv_str(&in, "op", "list") &&
+                 json_push_kv_str(&in, "scope", "public") &&
+                 json_push_kv_str(&in, "room", watch->room) &&
+                 json_push_kv_int(&in, "limit", (int64_t)remaining) &&
+                 contrib_result_str(&in, "before", before);
+    bool ok = built && zcl_contrib_board_call(reply, &in, body);
+    json_free(&in);
+    return ok;
+}
+
+static bool contrib_watch_rows(struct contrib_watch *watch, const struct json_value *posts,
+                              size_t remaining)
+{
+    if (!posts || posts->type != JSON_ARR || posts->num_children > remaining) return false;
+    for (size_t i = 0; i < posts->num_children; i++)
+        if (!contrib_watch_post(watch, json_at(posts, i))) return false;
+    return true;
+}
+
+static bool contrib_watch_scan(struct contrib_watch *watch, struct zcl_command_reply *reply)
+{
+    size_t remaining = watch->limit;
+    char before[65] = "";
+    while (remaining) {
+        struct json_value body = {0};
+        bool called = contrib_watch_page(watch, reply, remaining, before, &body);
+        const struct json_value *posts = json_get(&body, "posts");
+        const struct json_value *more = json_get(&body, "has_more");
+        bool ok = called && more && more->type == JSON_BOOL &&
+                  contrib_watch_rows(watch, posts, remaining);
+        if (ok) remaining -= posts->num_children;
+        if (!json_get_bool(more)) remaining = 0;
+        if (ok && remaining) {
+            const char *id = contrib_arg(&body, "next_id");
+            ok = posts->num_children > 0 && contrib_ref(id, 64) && strcmp(before, id);
+            if (ok) memcpy(before, id, sizeof(before));
+        }
+        json_free(&body);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool contrib_watch_data(struct zcl_command_reply *reply, const struct contrib_watch *watch)
+{
+    static const char *const states[] = {"not_found", "submitted", "reviewed", "landed"};
+    struct json_value *data = &reply->data;
+    return json_push_kv_str(data, "ref", watch->ref) &&
+           json_push_kv_str(data, "room", watch->room) &&
+           json_push_kv_str(data, "state", states[watch->state]) &&
+           json_push_kv_int(data, "matches", (int64_t)watch->matches) &&
+           json_push_kv(data, "latest_reply", &watch->latest) &&
+           contrib_watch_next(data, watch->ref, watch->room);
+}
+
+void zcl_native_handle_fleet_contrib_watch(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    const char *ref = contrib_arg(request->input, "ref");
+    const char *room = contrib_room(request->input);
+    const struct json_value *limit = json_get(request->input, "limit");
+    int64_t count = limit ? json_get_int(limit) : 20;
+    if (!contrib_ref(ref, 8) || !fleet_board_room_valid(room) || count < 1 || count > 100) {
+        grant_fail(reply, "BAD_WATCH", "Use 8 to 64 hex digits for ref, a valid room and a limit of 1 to 100.", NULL);
+        return;
+    }
+    struct contrib_watch watch = {.room = room, .limit = (size_t)count};
+    contrib_lower_ref(watch.ref, ref);
+    bool ok = contrib_watch_scan(&watch, reply) && contrib_watch_data(reply, &watch);
+    if (!ok && reply->status == ZCL_COMMAND_STATUS_PASSED)
+        grant_fail(reply, "WATCH_RESULT_FAILED", "Could not read or render the contribution board page.", NULL);
+    json_free(&watch.latest);
 }

@@ -15,6 +15,7 @@
  */
 
 #include "command/native_command.h"
+#include "command/native_fleet_contrib.h"
 #include "command/native_fleet.h"
 #include "config/boot_fleet_board.h"
 #include "config/command_catalog.h"
@@ -597,6 +598,12 @@ static bool fb_call(struct zcl_command_reply *reply, struct json_value *in,
                     struct json_value *body, int64_t deadline_ms)
 {
     return fb_call_bounded(reply, in, body, deadline_ms, FLEET_BOARD_RPC_PARAMS_MAX);
+}
+
+bool zcl_contrib_board_call(struct zcl_command_reply *reply,
+                            struct json_value *input, struct json_value *body)
+{
+    return fb_call(reply, input, body, 0);
 }
 
 /* Copy `key` from the request input into the outgoing object, falling back to
