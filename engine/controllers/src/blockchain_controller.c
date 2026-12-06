@@ -15,6 +15,7 @@
 
 #include "platform/time_compat.h"
 #include "controllers/blockchain_controller.h"
+#include "blockchain_controller_compact_blocks.h"
 #include "blockchain_controller_internal.h"
 #include "chain/chain.h"
 #include "chain/mmr.h"
@@ -443,6 +444,7 @@ void register_blockchain_rpc_commands(struct rpc_table *t)
         { "blockchain", "getblockhash",      rpc_getblockhash,      true },
         { "blockchain", "getblockheader",    rpc_getblockheader,    true },
         { "blockchain", "getblock",          rpc_getblock,          true },
+        { "blockchain", "getcompactblocks",  rpc_getcompactblocks,  true },
         { "blockchain", "getblockchaininfo", rpc_getblockchaininfo, true },
         { "blockchain", "getmempoolinfo",    rpc_getmempoolinfo,    true },
         { "blockchain", "getrawmempool",     rpc_getrawmempool,     true },

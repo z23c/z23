@@ -435,6 +435,7 @@ AGENT_IMPACT_RULE("tests/harness/src/test_chain_reorg_adoption_reconcile.c", "ch
 AGENT_IMPACT_RULE("tests/harness/src/test_chain_reorg_adoption_reservation.c", "chain_reorg_adoption")
 AGENT_IMPACT_RULE("tests/harness/src/test_code_guide_lessons.c", "code_impact")
 AGENT_IMPACT_RULE("tests/harness/src/test_rpc_safety_sign_coins.c", "rpc_safety")
+AGENT_IMPACT_RULE("engine/controllers/src/blockchain_controller_compact_blocks.h|engine/controllers/src/blockchain_controller_compact_blocks.c|tests/harness/src/test_rpc_compact_blocks.c", "rpc_safety make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/test_wallet_summary_handlers.c", "wallet_summary_history")
 AGENT_IMPACT_RULE("engine/services/include/services/ironwood_verify_proof.h|engine/services/src/ironwood_verify_proof.c|tests/harness/src/test_ironwood_verify_proof.c|tests/fixtures/ironwood/postnu63-ballot-v6.bin", "ironwood_verify_proof make_lint_gates")
 AGENT_IMPACT_RULE("engine/services/include/services/miner_signal_round.h|engine/services/src/miner_signal_round.c|tests/harness/src/test_miner_signal_round.c", "miner_signal_round mining make_lint_gates")

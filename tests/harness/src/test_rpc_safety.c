@@ -2934,6 +2934,7 @@ static int rs_case_p2sh_2of2(void)
 
 int scs_run_tests(void);
 int wrc_run_tests(void);
+int rcb_run_tests(void);
 /* Unknown valid hashes cannot mutate the empty isolated index; distinguish
  * parser refusal from the normal block-not-found response. */
 static bool rs_recovery_hash_call(struct rpc_table *tbl, const char *method,
@@ -3236,6 +3237,7 @@ int test_rpc_safety(void)
     failures += rs_case_getrawmempool_live();
 
     failures += rs_case_rawtx_locator();
+    failures += rcb_run_tests();
     failures += rs_case_getbestblockhash();
     failures += rs_case_genesis_body_fallback();
     failures += rs_case_sparse_getblockhash();
