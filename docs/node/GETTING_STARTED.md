@@ -11,8 +11,11 @@ qualification criteria and limits. Keep a second mainnet node available.
 
 Use LLVM Clang 23.1.6, GNU make and Git. Put Clang 23.1.6 first on `PATH`. See [LLVM 23.1.6](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6).
 The first build needs internet access to fetch pinned dependencies.
-`make doctor` reports missing tools; [build prerequisites](../dev/BUILD.md#prerequisites)
-own the full list. Windows users should start at [Windows setup](WINDOWS.md);
+`make doctor` checks compiler readiness, submodules, Git identity, and the
+Apache-2.0 contribution grant before checking the remaining build prerequisites.
+It can report what to install before your compiler supports C23.
+<!-- claim: symbol-present doctor Makefile # portable build-readiness entry point -->
+Windows users should start at [Windows setup](WINDOWS.md);
 macOS users should also read [the macOS build reference](../dev/BUILD.md#macos-build-and-check-host).
 
 Confirm the version command reports exactly 23.1.6.

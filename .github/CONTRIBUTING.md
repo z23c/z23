@@ -107,7 +107,8 @@ composition over new abstractions. The product is described in
 ## Prerequisites
 
 - Use LLVM Clang 23.1.6, GNU make and Git. See [LLVM 23.1.6](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6).
-- `make doctor` reports the missing tools for your build. The
+- Run `make doctor` to check your compiler, submodules, Git identity, and
+  Apache-2.0 contribution grant. The
   [build reference](../docs/dev/BUILD.md#prerequisites) owns the full prerequisite
   list; the test/dev oracles also need Clang++ 23.1.6.
 - Platform setup: [Getting started](../docs/node/GETTING_STARTED.md).

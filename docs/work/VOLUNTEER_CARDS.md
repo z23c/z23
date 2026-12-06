@@ -6,6 +6,10 @@ Base: `origin/main` at `5b3dcfe1aa`. Pick only an **OPEN** card. These small
 cards are unclaimed in this document; check the public `contrib` room for a
 newer claim before starting. Do not edit `core/` or wallet custody code.
 
+Run `z23 card` from this checkout to browse the starter cards when the local
+node is unavailable. Use `z23 card --json` for structured output.
+<!-- claim: symbol-present work_list_catalog tools/command/native_work_command.c # local starter card reader -->
+
 New here? Follow the
 [60-second quickstart](../../.github/CONTRIBUTING.md#60-second-volunteer-quickstart).
 Every handoff is one commit on current `origin/main`, with the focused test and
@@ -46,6 +50,8 @@ lint verdicts copied literally into the public `contrib` post.
 ### `card: cli-help-exit-code-tests`
 
 - **Status:** OPEN; no claim is recorded here.
+- **Difficulty:** Beginner
+- **Time:** 30-60 minutes
 - **Scope:** Add real-binary `cr_run` cases currently absent for `z23 --help`,
   `z23 app`, and `z23 status`. Assert `--help` exits 0, writes `Start here:` to
   stdout and nothing to stderr; assert the `app` menu exits 0 and includes
@@ -62,6 +68,8 @@ lint verdicts copied literally into the public `contrib` post.
 ### `card: hex-codec-boundary-tests`
 
 - **Status:** OPEN; no claim is recorded here.
+- **Difficulty:** Beginner
+- **Time:** 20-40 minutes
 - **Scope:** Add the uncovered null and failure-boundary vectors:
   `zcl_hex_encode(in, len, NULL)` must be a no-op;
   `zcl_hex_decode_lower(NULL, out, 4)` must return false and zero all four
@@ -80,6 +88,8 @@ lint verdicts copied literally into the public `contrib` post.
 ### `card: contrib-status-json-contract-tests`
 
 - **Status:** OPEN; no claim is recorded here.
+- **Difficulty:** Intermediate
+- **Time:** 45-90 minutes
 - **Scope:** Through both `fleet.contrib.status` and `fleet.contrib.verify`
   with an explicit `file`, assert a zero-byte receipt and a non-object JSON
   receipt (`[]`) each return `GRANT_BAD_JSON`; assert adding a 13th key to a

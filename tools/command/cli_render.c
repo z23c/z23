@@ -2416,6 +2416,52 @@ static void emit_ascii_row(struct buf *b, const struct zcl_cli_render_env *e,
     }
 }
 
+static void render_card_summary(struct buf *b, const struct zcl_cli_render_env *e,
+                                const char *summary)
+{
+    char line[768];
+    snprintf(line, sizeof(line), "%s", summary);
+    menu_ascii(line);
+    emit_kv_wrap(b, e, 10, "Summary", line);
+}
+
+static void render_card_row(struct buf *b, const struct zcl_cli_render_env *e,
+                            const struct json_value *row, bool local)
+{
+    emit_ascii_row(b, e, 10, "ID", lab_str(json_get(row, "id")));
+    if (local) {
+        emit_ascii_row(b, e, 10, "Difficulty", lab_str(json_get(row, "difficulty")));
+        emit_ascii_row(b, e, 10, "Time", lab_str(json_get(row, "time")));
+    } else {
+        emit_ascii_row(b, e, 10, "Name", lab_str(json_get(row, "name")));
+        emit_ascii_row(b, e, 10, "Level", lab_str(json_get(row, "level")));
+        emit_ascii_row(b, e, 10, "Status", lab_str(json_get(row, "state")));
+    }
+    render_card_summary(b, e, lab_str(json_get(row, local ? "summary" : "outcome")));
+}
+
+static void render_work_list(struct buf *b, const struct zcl_cli_render_env *e,
+                             const struct json_value *root)
+{
+    struct zcl_cli_render_env plain = *e;
+    plain.ansi = false;
+    if (plain.width > 80)
+        plain.width = 80;
+    const struct json_value *data = json_get(root, "data");
+    bool local = strcmp(lab_str(json_get(data, "source")), "local_catalog") == 0;
+    const struct json_value *rows = json_get(data, "cards");
+    buf_puts(b, local ? "Starter cards (local catalog)\n" : "Work cards (live board)\n");
+    if (json_size(rows) == 0)
+        buf_puts(b, "No cards to show.\n");
+    for (size_t i = 0; i < json_size(rows); i++) {
+        buf_puts(b, "\n");
+        render_card_row(b, &plain, json_at(rows, i), local);
+    }
+    if (local)
+        emit_kv_wrap(b, &plain, 0, "",
+            "See docs/work/VOLUNTEER_CARDS.md for details. Check for claims before starting.");
+}
+
 /* Build form and whether another device can build it.
  * A missing or empty field leaves its line out. */
 static void build_portability_rows(struct buf *b,
@@ -2851,6 +2897,7 @@ static const struct {
     { "yardsale.guide", render_yardsale_guide },
     { "core.network.peers.list", render_peer_list },
     { "lab.run", render_lab_run },
+    { "work.list", render_work_list },
     { "app.list", render_app_list },
     { "app.open", render_app_open },
     { "app.inspect", render_app_inspect },

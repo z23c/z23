@@ -6,11 +6,13 @@
 
 #include "test/test_core.h"
 
+#include "command/cli_render.h"
 #include "command/native_command.h"
 #include "command/work_card.h"
 #include "config/boot.h"
 #include "config/boot_fleet_board.h"
 #include "config/boot_internal.h"
+#include "config/command_catalog.h"
 #include "config/runtime.h"
 #include "controllers/rpc_client.h"
 #include "crypto/ed25519.h"
@@ -781,6 +783,118 @@ static int test_work_card_crowding(void)
     return failures;
 }
 
+static enum zcl_command_exit wc_catalog_cli(char *out, size_t capacity)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const char *const words[] = {"card"};
+    char invoked[ZCL_COMMAND_MAX_PATH];
+    bool alias = false;
+    const struct zcl_command_spec *spec = zcl_command_registry_resolve_words(
+        reg, words, 1, NULL, &alias, invoked, sizeof(invoked));
+    struct zcl_command_context ctx = {
+        .registry = reg,
+        .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    enum zcl_command_exit rc = ZCL_COMMAND_EXIT_INTERNAL;
+    size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, &input,
+        alias, invoked, "normal", 0, 0, NULL, out, capacity, &rc);
+    json_free(&input);
+    return n ? rc : ZCL_COMMAND_EXIT_INTERNAL;
+}
+
+static bool wc_catalog_fixture(void)
+{
+    if (mkdir(".git", 0700) != 0 || mkdir("docs", 0700) != 0 ||
+        mkdir("docs/work", 0700) != 0)
+        return false;
+    FILE *file = fopen("docs/work/VOLUNTEER_CARDS.md", "w");
+    if (!file)
+        return false;
+    bool ok = fputs(
+        "## Landed\n"
+        "### `card: completed`\n- **Status:** LANDED\n- **Scope:** Ignore this.\n\n"
+        "## Open starter cards\n"
+        "### `card: sample-starter`\n- **Status:** OPEN; unclaimed.\n"
+        "- **Difficulty:** Beginner\n- **Time:** 20 minutes\n"
+        "- **Scope:** Start with the fixture and write a small regression test.\n"
+        "  Check the terminal output at the end of the test.\n"
+        "- **Files:** `sample.c`\n", file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool wc_catalog_fields(const struct json_value *data)
+{
+    const struct json_value *rows = json_get(data, "cards");
+    const struct json_value *card = json_at(rows, 0);
+    return strcmp(json_get_str(json_get(data, "source")), "local_catalog") == 0 &&
+        json_size(rows) == 1 &&
+        strcmp(json_get_str(json_get(card, "id")), "sample-starter") == 0 &&
+        strcmp(json_get_str(json_get(card, "difficulty")), "Beginner") == 0 &&
+        strcmp(json_get_str(json_get(card, "time")), "20 minutes") == 0 &&
+        strcmp(json_get_str(json_get(card, "summary")),
+               "Start with the fixture and write a small regression test. "
+               "Check the terminal output at the end of the test.") == 0;
+}
+
+static bool wc_catalog_screen(const char *wire)
+{
+    struct zcl_cli_render_env env = {.human = true, .ansi = true, .width = 120};
+    char screen[2048];
+    if (!zcl_cli_render_doc(wire, strlen(wire), "work.list", &env,
+                            screen, sizeof(screen)) ||
+        !strstr(screen, "Starter cards (local catalog)") ||
+        !strstr(screen, "sample-starter") || !strstr(screen, "Beginner") ||
+        !strstr(screen, "20 minutes") || !strstr(screen, "Summary") ||
+        strstr(screen, "CONNECT_REFUSED"))
+        return false;
+    size_t width = 0;
+    for (const unsigned char *p = (const unsigned char *)screen; *p; p++) {
+        if (*p == '\n')
+            width = 0;
+        else if (*p < 0x20 || *p > 0x7e || ++width > 80)
+            return false;
+    }
+    return true;
+}
+
+static int test_work_card_catalog(void)
+{
+    int failures = 0;
+    char cwd[PATH_MAX], dir[PATH_MAX] = {0}, wire[4096];
+    bool entered = false;
+    struct json_value root;
+    json_init(&root);
+    TEST("card: offline checkout catalog supplies JSON and an ASCII screen") {
+        ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "starter_cards") != NULL);
+        ASSERT(chdir(dir) == 0);
+        entered = true;
+        node_rpc_client_set_test_hook(wc_rpc);
+        ASSERT(wc_catalog_fixture());
+        ASSERT(chdir("docs") == 0);
+        ASSERT_EQ(wc_catalog_cli(wire, sizeof(wire)), ZCL_COMMAND_EXIT_OK);
+        ASSERT(strstr(wire, "CONNECT_REFUSED") == NULL);
+        ASSERT(json_read(&root, wire, strlen(wire)));
+        ASSERT(wc_catalog_fields(json_get(&root, "data")));
+        ASSERT(wc_catalog_screen(wire));
+        ASSERT(unlink("work/VOLUNTEER_CARDS.md") == 0);
+        ASSERT_EQ(wc_catalog_cli(wire, sizeof(wire)), ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(strstr(wire, "CARD_CATALOG_UNAVAILABLE") != NULL);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    json_free(&root);
+    if (entered && chdir(cwd) != 0)
+        return failures + 1;
+    if (entered && test_rm_rf_recursive(dir) != 0)
+        return failures + 1;
+    return failures;
+}
+
 int test_work_card(void)
 {
     int failures = 0;
@@ -801,5 +915,6 @@ int test_work_card(void)
     failures += test_work_card_show();
     failures += test_work_card_show_refusals();
     failures += test_work_card_crowding();
+    failures += test_work_card_catalog();
     return failures;
 }

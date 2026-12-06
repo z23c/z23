@@ -333,6 +333,8 @@ ZCL_ANDROID_STANDALONE_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filt
 
 # These wrappers only validate and recurse; child makes establish their own inputs.
 override ZCL_AGENT_VERIFY_WRAPPER_ONLY := $(if $(filter 1,$(words $(MAKECMDGOALS))),$(if $(filter agent-verify agent-verify-evidence,$(MAKECMDGOALS)),1,))
+ZCL_DOCTOR_GOALS := doctor doctor-env doctor-env-selftest doctor-selftest
+ZCL_DOCTOR_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(filter-out $(ZCL_DOCTOR_GOALS),$(MAKECMDGOALS)),,1),)
 
 # Capture the incoming driver before Make adds its own compile-cache wrapper.
 ZCL_CC_PROGRAM := $(firstword $(foreach w,$(CC),$(if $(or $(and $(findstring =,$(w)),$(if $(findstring /,$(firstword $(subst =, ,$(w)))),,1)),$(filter env zcc ccache sccache,$(notdir $(w)))),,$(w))))
@@ -348,7 +350,7 @@ ZCL_USE_CCACHE ?= 1
 # to install, and fall back to a host cache only if the in-tree one cannot be
 # built here. This is a parse-time $(shell) because $(CC) is fixed before the
 # first recipe runs; see tools/dev/zcc_bootstrap.sh for why and what it costs.
-ifneq ($(ZCL_AGENT_VERIFY_WRAPPER_ONLY),1)
+ifeq ($(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_DOCTOR_ONLY),)
 ZCL_CCACHE_BIN := $(shell if [ "$(ZCL_USE_CCACHE)" != "0" ] && [ "$(ZCL_WINDOWS_STANDALONE_ONLY)" != "1" ] && [ "$(ZCL_ANDROID_STANDALONE_ONLY)" != "1" ]; then \
                               $(CURDIR)/tools/dev/zcc_bootstrap.sh 2>/dev/null \
                               || command -v sccache 2>/dev/null \
@@ -487,12 +489,12 @@ ZCL_WORKTREE_PRIME_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-o
 # archives before entering a nested authoritative Make. On a from-empty clone,
 # do not let this outer parse first bootstrap host-ABI archives that the
 # portable builder would immediately replace.
-# doctor-env is here for a different reason than the portable sysroot
+# The doctors are here for a different reason than the portable sysroot
 # front doors: it must run on a machine whose compiler cannot compile
 # C23, so it cannot trip the parse-time -std=c23 toolchain gate below.
 ZCL_PORTABLE_FRONTDOOR_GOALS := portable c23-portable-toolchain \
 	c23-portable-release c23-portable-install c23-commons-installed-acceptance \
-	native-agent-ui-alpha doctor-env doctor-env-selftest
+	native-agent-ui-alpha $(ZCL_DOCTOR_GOALS)
 ZCL_PORTABLE_FRONTDOOR_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip \
 	$(filter-out $(ZCL_PORTABLE_FRONTDOOR_GOALS),$(MAKECMDGOALS))),,1),)
 
@@ -632,7 +634,7 @@ ifeq ($(strip $(MAKE_RESTARTS)),)
 ifeq ($(ZCL_HOTSWAP_LOOP_ONLY),)
 ifeq ($(ZCL_INVENTORY_LINT_ONLY),)
 ifeq ($(ZCL_GENERATED_HEADER_ONLY),)
-ifeq ($(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_SUB_ONLY),)
+ifeq ($(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_SUB_ONLY)$(ZCL_DOCTOR_ONLY),)
 -include $(VIEW_BOOTSTRAP_MK)
 endif
 endif
@@ -689,7 +691,7 @@ endif
 # derives a new token, so cross-invocation supersession detection (a real
 # source edit between two separate builds) is untouched; see the session
 # cache in tools/dev/source-identity.sh.
-BUILD_EPOCH_CLEAN_ONLY := $(if $(ZCL_STANDALONE_CLEAN)$(ZCL_HOTSWAP_LOOP_ONLY)$(ZCL_INVENTORY_LINT_ONLY)$(ZCL_GENERATED_HEADER_ONLY)$(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_SUB_ONLY),1,)
+BUILD_EPOCH_CLEAN_ONLY := $(if $(ZCL_STANDALONE_CLEAN)$(ZCL_HOTSWAP_LOOP_ONLY)$(ZCL_INVENTORY_LINT_ONLY)$(ZCL_GENERATED_HEADER_ONLY)$(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_SUB_ONLY)$(ZCL_DOCTOR_ONLY),1,)
 BUILD_INVOCATION_PID := $(if $(BUILD_EPOCH_CLEAN_ONLY),0,$(strip $(shell printf '%s' $$PPID)))
 BUILD_INVOCATION_START := $(if $(BUILD_EPOCH_CLEAN_ONLY),0,$(strip $(shell tools/dev/process-start-token.sh '$(BUILD_INVOCATION_PID)' 2>/dev/null)))
 BUILD_INVOCATION_ID := $(if $(BUILD_EPOCH_CLEAN_ONLY),clean,$(strip $(shell printf '%s\0%s' '$(BUILD_INVOCATION_PID)' '$(BUILD_INVOCATION_START)' | sha256sum | awk '{print $$1}')))
@@ -18833,7 +18835,7 @@ setup:
 # What is missing on THIS host, and the one command that installs it.
 # Source of truth is tools/scripts/vendor_prereqs.tsv; the script fails if
 # that table has fallen behind build_vendor.sh.
-doctor:
+doctor: doctor-env
 	@tools/scripts/doctor.sh
 
 # C23 build-environment doctor. Compiles with a plain `cc -std=c2x` so a
@@ -18844,7 +18846,7 @@ doctor:
 doctor-env:
 	@mkdir -p build/bin
 	cc -std=c2x -Wall -Wextra -o build/bin/z23_doctor tools/dev/z23_doctor.c
-	@build/bin/z23_doctor $(ARGS)
+	@CC="$(CC)" build/bin/z23_doctor $(ARGS)
 
 # Read existing timing artifacts; their host and source identity may be unknown.
 TIMINGS_SRCS = tools/dev/timings.c tools/dev/timings_selftest.c \
@@ -19092,6 +19094,9 @@ doctor-env-selftest:
 	[ -n "$$doc_act" ] && [ "$$env_act" = "$$doc_act" ] || { echo "doctor-env selftest: FAIL - the two doctors print different vendor/tor lines: [$$env_act] vs [$$doc_act]" >&2; exit 1; }; \
 	cc_out="$$(CC=/nonexistent/zcl-no-such-cc build/bin/z23_doctor --root="$$d" 2>&1)" && cc_rc=0 || cc_rc=$$?; \
 	[ "$$cc_rc" = 1 ] && echo "$$cc_out" | grep -Eq "^MISSING[[:space:]]+compiler" || { echo "doctor-env selftest: FAIL - a missing compiler must still fail doctor-env: $$cc_out" >&2; exit 1; }; \
+	front_out="$$(GIT_CEILING_DIRECTORIES="$$d" $(MAKE) --no-print-directory -s doctor CC=/nonexistent/zcl-no-such-cc ARGS="--root=$$d" 2>&1)" && front_rc=0 || front_rc=$$?; \
+	[ "$$front_rc" = 2 ] && echo "$$front_out" | grep -Eq "^MISSING[[:space:]]+compiler" && \
+	  echo "$$front_out" | grep -Eq "^ACTION[[:space:]]+vendor/tor" || { echo "doctor-env selftest: FAIL - make doctor did not reach portable checks: $$front_out" >&2; exit 1; }; \
 	printf '%s\n' "$$env_out" | grep -Eq '^optional[[:space:]]+contrib[[:space:]]' || { echo "doctor-env selftest: FAIL - expected optional contrib"; exit 1; }; \
 	json="$$(build/bin/z23_doctor --root="$$d" --input=json)" && \
 	  printf '%s\n' "$$json" | grep -Fq '"git_identity_status":' || { echo "doctor-env selftest: FAIL - expected git_identity_status in JSON"; exit 1; }; \

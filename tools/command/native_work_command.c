@@ -11,7 +11,11 @@
 
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "platform/directory_compat.h"
+#include "platform/file_metadata.h"
+#include "platform/file_stream.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -333,6 +337,158 @@ static void work_list_publish(struct work_listing *l, const char *owner,
                                      "read one card whole with its claims and results");
 }
 
+static const char work_catalog_path[] = "docs/work/VOLUNTEER_CARDS.md";
+
+static FILE *work_catalog_open(const char *path)
+{
+    if (platform_file_shape_read(path) != PLATFORM_FILE_SHAPE_REGULAR)
+        return NULL;
+    return platform_file_stream_open_read(path);
+}
+
+static FILE *work_catalog_find(void)
+{
+    FILE *file = work_catalog_open(work_catalog_path);
+    if (file)
+        return file;
+    char dir[PATH_MAX], path[PATH_MAX], parent[PATH_MAX];
+    if (!platform_directory_canonical_real(".", dir, sizeof(dir)))
+        return NULL;
+    for (;;) {
+        int n = snprintf(path, sizeof(path), "%s/.git", dir);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            enum platform_file_shape marker = platform_file_shape_read(path);
+            if (marker == PLATFORM_FILE_SHAPE_REGULAR || marker == PLATFORM_FILE_SHAPE_OTHER)
+                break;
+        }
+        n = snprintf(path, sizeof(path), "%s/..", dir);
+        if (n < 0 || (size_t)n >= sizeof(path) ||
+            !platform_directory_canonical_real(path, parent, sizeof(parent)) ||
+            strcmp(dir, parent) == 0)
+            return NULL;
+        memcpy(dir, parent, strlen(parent) + 1);
+    }
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, work_catalog_path);
+    return n > 0 && (size_t)n < sizeof(path) ? work_catalog_open(path) : NULL;
+}
+
+struct starter_card {
+    char id[96];
+    char difficulty[48];
+    char time[48];
+    char summary[768];
+    bool open;
+    bool in_summary;
+};
+
+static bool starter_row(struct json_value *rows, const struct starter_card *card)
+{
+    if (!card->open || !card->id[0] || !card->summary[0])
+        return true;
+    struct json_value row;
+    json_init(&row);
+    json_set_object(&row);
+    bool ok = json_push_kv_str(&row, "id", card->id) &&
+              json_push_kv_str(&row, "difficulty", card->difficulty) &&
+              json_push_kv_str(&row, "time", card->time) &&
+              json_push_kv_str(&row, "summary", card->summary) &&
+              json_push_back(rows, &row);
+    json_free(&row);
+    return ok;
+}
+
+static void starter_summary(struct starter_card *card, const char *line)
+{
+    size_t used = strlen(card->summary);
+    snprintf(card->summary + used, sizeof(card->summary) - used,
+             "%s%s", used ? " " : "", line);
+}
+
+static void starter_field(struct starter_card *card, const char *line)
+{
+    if (card->in_summary && strncmp(line, "  ", 2) == 0) {
+        starter_summary(card, line + 2);
+        return;
+    }
+    card->in_summary = false;
+    if (strncmp(line, "- **Status:** OPEN", 18) == 0 &&
+        (line[18] == ';' || line[18] == '\0'))
+        card->open = true;
+    else if (strncmp(line, "- **Difficulty:** ", 18) == 0)
+        snprintf(card->difficulty, sizeof(card->difficulty), "%s", line + 18);
+    else if (strncmp(line, "- **Time:** ", 12) == 0)
+        snprintf(card->time, sizeof(card->time), "%s", line + 12);
+    else if (strncmp(line, "- **Scope:** ", 13) == 0) {
+        card->in_summary = true;
+        starter_summary(card, line + 13);
+    }
+}
+
+static void starter_id(struct starter_card *card, const char *line)
+{
+    static const char heading[] = "### `card: ";
+    if (strncmp(line, heading, sizeof(heading) - 1) != 0)
+        return;
+    const char *id = line + sizeof(heading) - 1;
+    size_t n = strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    if (n && n < sizeof(card->id) && strcmp(id + n, "`") == 0)
+        memcpy(card->id, id, n);
+}
+
+static bool starter_catalog_read(FILE *file, struct json_value *rows, size_t limit)
+{
+    struct starter_card card = {0};
+    char line[1024];
+    json_set_array(rows);
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "##", 2) != 0) {
+            starter_field(&card, line);
+            continue;
+        }
+        if (!starter_row(rows, &card))
+            return false;
+        if (json_size(rows) >= limit)
+            return true;
+        card = (struct starter_card){0};
+        starter_id(&card, line);
+    }
+    return !ferror(file) && starter_row(rows, &card);
+}
+
+static void work_list_catalog(struct zcl_command_reply *reply, size_t limit)
+{
+    const char *schema = reply->data_schema;
+    zcl_command_reply_free(reply);
+    zcl_command_reply_init(reply, schema);
+    FILE *file = work_catalog_find();
+    if (!file) {
+        work_fail(reply, "CARD_CATALOG_UNAVAILABLE", "read",
+                  "The local board is unavailable. Run z23 card from a checkout with "
+                  "docs/work/VOLUNTEER_CARDS.md, or connect to a running node.");
+        return;
+    }
+    struct json_value rows;
+    json_init(&rows);
+    bool ok = starter_catalog_read(file, &rows, limit) &&
+              json_push_kv_str(&reply->data, "source", "local_catalog") &&
+              json_push_kv(&reply->data, "cards", &rows);
+    fclose(file);
+    json_free(&rows);
+    if (!ok)
+        work_fail(reply, "CARD_CATALOG_READ_FAILED", "read",
+                  "Could not read the starter cards in docs/work/VOLUNTEER_CARDS.md.");
+}
+
+static bool work_list_can_use_catalog(const struct zcl_command_request *request,
+                                      const struct zcl_command_reply *reply)
+{
+    return request->invoked_by_alias && request->invoked_name &&
+           strcmp(request->invoked_name, "card") == 0 &&
+           !work_input_str(request, "owner") && !work_input_str(request, "level") &&
+           strcmp(reply->error.code, "NODE_UNAVAILABLE") == 0;
+}
+
 void zcl_native_handle_work_list(const struct zcl_command_request *request,
                                  struct zcl_command_reply *reply)
 {
@@ -354,7 +510,8 @@ void zcl_native_handle_work_list(const struct zcl_command_request *request,
         else
             work_fail(reply, "WORK_ALLOC", "serialize",
                       "the work card list could not be built");
-    }
+    } else if (work_list_can_use_catalog(request, reply))
+        work_list_catalog(reply, l.limit);
     json_free(&l.rows);
     json_free(&l.rejected);
     json_free(&needs);
