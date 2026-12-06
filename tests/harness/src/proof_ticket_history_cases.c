@@ -1095,9 +1095,94 @@ static int phc_case_untrusted_cp_fork_seen(void)
     return failures;
 }
 
+/* Equal-size checkpoints conflict even when their parents differ. Their
+ * signed evidence must survive the same compaction pressure as a shared-
+ * parent fork, including a peaks-only contradiction. */
+static int phc_case_cross_parent_evidence(bool peaks_only)
+{
+    int failures = 0;
+    char name[112];
+    snprintf(name, sizeof(name),
+             "proof_history: cross-parent %s fork evidence stays pinned",
+             peaks_only ? "peaks" : "MMR");
+    TEST_CASE(name) {
+        ASSERT(phc_fresh());
+        uint8_t a[2][VCS_PROOF_TICKET_WIRE_BYTES];
+        uint8_t b[VCS_PROOF_TICKET_WIRE_BYTES];
+        uint8_t other[VCS_PROOF_TICKET_WIRE_BYTES];
+        uint8_t cp_a[VCS_PROOF_CHECKPOINT_WIRE_BYTES];
+        uint8_t cp_b[VCS_PROOF_CHECKPOINT_WIRE_BYTES];
+        uint8_t parent[VCS_PROOF_CHECKPOINT_WIRE_BYTES];
+        uint8_t orphan[VCS_PROOF_CHECKPOINT_WIRE_BYTES];
+        uint8_t scratch[VCS_PROOF_TICKET_WIRE_BYTES];
+        ASSERT(ptf_emit(&g_h, PTF_A, &g_h.base, ptf_pass(), a[0], NULL));
+        ASSERT(ptf_emit(&g_h, PTF_A, &g_h.base, ptf_pass(), a[1], NULL));
+        ASSERT(ptf_emit(&g_h, PTF_B, &g_h.base, ptf_pass(), b, NULL));
+        ASSERT(phc_fork_ticket("unit/cross-parent/other", other));
+        ASSERT(vcs_proof_issuer_log_checkpoint(g_h.logs[PTF_A], 60, cp_a));
+        ASSERT(vcs_proof_issuer_log_checkpoint(g_h.logs[PTF_B], 61, cp_b));
+        struct vcs_proof_issuer_log *fork =
+            vcs_proof_issuer_log_new(g_h.seed[PTF_A]);
+        ASSERT(fork != NULL);
+        struct vcs_proof_ticket_v1 t;
+        ASSERT(vcs_proof_ticket_decode(a[0], sizeof(a[0]), &t));
+        ASSERT(vcs_proof_issuer_log_append(fork, &t, scratch));
+        ASSERT(vcs_proof_issuer_log_checkpoint(fork, 62, parent));
+        ASSERT(vcs_proof_ticket_decode(peaks_only ? a[1] : other,
+                                       VCS_PROOF_TICKET_WIRE_BYTES, &t));
+        ASSERT(vcs_proof_issuer_log_append(fork, &t, scratch));
+        ASSERT(vcs_proof_issuer_log_checkpoint(fork, 63, orphan));
+        vcs_proof_issuer_log_free(fork);
+        if (peaks_only) {
+            struct vcs_proof_checkpoint_v1 c;
+            ASSERT(vcs_proof_checkpoint_decode(orphan, sizeof(orphan), &c));
+            c.peaks_root[0] ^= 1u;
+            ASSERT(vcs_proof_checkpoint_sign(&c, g_h.seed[PTF_A]));
+            ASSERT(vcs_proof_checkpoint_encode(&c, orphan));
+        }
+        char dir[256];
+        test_make_tmpdir(dir, sizeof(dir), "proof_history", "crossparent");
+        struct vcs_package_store *store = vcs_package_store_open(dir, PHC_QUOTA);
+        ASSERT(store != NULL);
+        ASSERT(phc_put(store, a[0], sizeof(a[0]), NULL));
+        ASSERT(phc_put(store, a[1], sizeof(a[1]), NULL));
+        ASSERT(phc_put(store, b, sizeof(b), NULL));
+        ASSERT(phc_put(store, cp_a, sizeof(cp_a), NULL));
+        ASSERT(phc_put(store, cp_b, sizeof(cp_b), NULL));
+        ASSERT(phc_put(store, orphan, sizeof(orphan), NULL));
+        struct vcs_proof_receiver *rx = phc_rebuilt(store, 64u);
+        ASSERT(rx != NULL);
+        ASSERT(vcs_proof_receiver_issuer_equivocating(rx, g_h.pub[PTF_A]));
+        struct vcs_proof_ticket_class cls[PHC_CAP];
+        struct vcs_proof_reuse_decision d;
+        ASSERT(phc_decide(rx, &g_h.base, NULL, cls, &d));
+        ASSERT(d.outcome != VCS_PROOF_REUSE_HIT_PASS);
+        vcs_proof_receiver_free(rx);
+        ASSERT(phc_pinned(store, cp_a, sizeof(cp_a)));
+        ASSERT(phc_pinned(store, orphan, sizeof(orphan)));
+        vcs_package_store_close(store);
+        ASSERT(!phc_compact(dir, orphan, sizeof(orphan), 0x54));
+        store = vcs_package_store_open(dir, PHC_QUOTA);
+        ASSERT(store != NULL);
+        rx = phc_rebuilt(store, 64u);
+        ASSERT(rx != NULL);
+        ASSERT(vcs_proof_receiver_issuer_equivocating(rx, g_h.pub[PTF_A]));
+        ASSERT(phc_decide(rx, &g_h.base, NULL, cls, &d));
+        ASSERT(d.outcome != VCS_PROOF_REUSE_HIT_PASS);
+        ASSERT(phc_pinned(store, cp_a, sizeof(cp_a)));
+        ASSERT(phc_pinned(store, orphan, sizeof(orphan)));
+        vcs_proof_receiver_free(rx);
+        vcs_package_store_close(store);
+        test_rm_rf(dir);
+    } TEST_END
+    return failures;
+}
+
 int ptf_history_cases(void)
 {
     int failures = 0;
+    failures += phc_case_cross_parent_evidence(false);
+    failures += phc_case_cross_parent_evidence(true);
     failures += phc_case_stranger_forks_unpinned();
     failures += phc_case_untrusted_fork_unpinned();
     failures += phc_case_untrusted_cp_fork_seen();

@@ -48,12 +48,12 @@ static bool pfe_signed_ticket(const struct pr_entry *e)
 }
 
 static bool pfe_signed_checkpoint(const struct pr_checkpoint *cp,
-                                  const uint8_t issuer[VCS_PROOF_PUBKEY_BYTES])
+                                  const uint8_t issuer[VCS_PROOF_PUBKEY_BYTES],
+                                  struct vcs_proof_checkpoint_v1 *out)
 {
-    struct vcs_proof_checkpoint_v1 c;
-    return vcs_proof_checkpoint_decode(cp->wire, sizeof(cp->wire), &c) &&
-           vcs_proof_checkpoint_signature_valid(&c) &&
-           memcmp(c.issuer_pubkey, issuer, VCS_PROOF_PUBKEY_BYTES) == 0;
+    return vcs_proof_checkpoint_decode(cp->wire, sizeof(cp->wire), out) &&
+           vcs_proof_checkpoint_signature_valid(out) &&
+           memcmp(out->issuer_pubkey, issuer, VCS_PROOF_PUBKEY_BYTES) == 0;
 }
 
 /* One group of mutually conflicting blobs signed by one issuer. Two pinned
@@ -142,16 +142,112 @@ static bool pfe_scan_tickets(const struct vcs_proof_receiver *view,
 
 struct pfe_cp_ref {
     const struct pr_checkpoint *cp;
+    struct vcs_proof_checkpoint_v1 parsed;
 };
 
 static int pfe_prev_compare(const void *a, const void *b)
 {
     const struct pfe_cp_ref *x = a, *y = b;
-    int c = memcmp(x->cp->prev, y->cp->prev, VCS_PROOF_ROOT_BYTES);
+    int c = memcmp(x->parsed.prev_checkpoint_root,
+                   y->parsed.prev_checkpoint_root, VCS_PROOF_ROOT_BYTES);
     return c ? c : memcmp(x->cp->root, y->cp->root, VCS_PROOF_ROOT_BYTES);
 }
 
-/* Two signed checkpoints that name one parent: an honest log never does. */
+static int pfe_size_compare(const void *a, const void *b)
+{
+    const struct pfe_cp_ref *x = a, *y = b;
+    if (x->parsed.leaf_count != y->parsed.leaf_count)
+        return x->parsed.leaf_count < y->parsed.leaf_count ? -1 : 1;
+    int c = memcmp(x->parsed.mmr_root, y->parsed.mmr_root,
+                   VCS_PROOF_ROOT_BYTES);
+    if (c) return c;
+    c = memcmp(x->parsed.peaks_root, y->parsed.peaks_root,
+               VCS_PROOF_ROOT_BYTES);
+    return c ? c : memcmp(x->cp->root, y->cp->root, VCS_PROOF_ROOT_BYTES);
+}
+
+static bool pfe_state_differs(const struct pfe_cp_ref *a,
+                              const struct pfe_cp_ref *b)
+{
+    return memcmp(a->parsed.mmr_root, b->parsed.mmr_root,
+                  VCS_PROOF_ROOT_BYTES) != 0 ||
+           memcmp(a->parsed.peaks_root, b->parsed.peaks_root,
+                  VCS_PROOF_ROOT_BYTES) != 0;
+}
+
+static bool pfe_members(struct vcs_package_store *store,
+                        const struct pfe_cp_ref *refs, size_t count,
+                        struct pfe_member *members)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!vcs_blob_root(refs[i].cp->wire, sizeof(refs[i].cp->wire),
+                           members[i].root))
+            return false;
+        members[i].pinned = pfe_pinned(store, members[i].root);
+    }
+    return true;
+}
+
+/* The size sort puts each MMR/peaks state next to its neighbors. First and
+ * last therefore conflict whenever any two members of the run do. Prefer a
+ * pinned member paired with the opposite state, and detect a durable pair. */
+static void pfe_consider_size(struct pfe_issuer *is,
+                              const struct pfe_cp_ref *refs,
+                              const struct pfe_member *members, size_t count)
+{
+    if (count < 2u || !pfe_state_differs(&refs[0], &refs[count - 1u]))
+        return;
+    for (size_t i = 0; i < count && !is->durable; i++) {
+        if (!members[i].pinned) continue;
+        size_t other = pfe_state_differs(&refs[i], &refs[0]) ? 0u : count - 1u;
+        struct pfe_member pair[2] = {members[i], members[other]};
+        pfe_consider(is, pair, 2u);
+    }
+    if (!is->durable) {
+        struct pfe_member pair[2] = {members[0], members[count - 1u]};
+        pfe_consider(is, pair, 2u);
+    }
+}
+
+static bool pfe_scan_prev(struct pfe_cp_ref *refs, size_t n,
+                          struct vcs_package_store *store,
+                          struct pfe_issuer *state,
+                          struct pfe_member *members)
+{
+    qsort(refs, n, sizeof(*refs), pfe_prev_compare);
+    for (size_t lo = 0; lo < n && !state->durable;) {
+        size_t hi = lo + 1u;
+        while (hi < n &&
+               memcmp(refs[hi].parsed.prev_checkpoint_root,
+                      refs[lo].parsed.prev_checkpoint_root,
+                      VCS_PROOF_ROOT_BYTES) == 0)
+            hi++;
+        if (!pfe_members(store, refs + lo, hi - lo, members)) return false;
+        pfe_consider(state, members, hi - lo);
+        lo = hi;
+    }
+    return true;
+}
+
+static bool pfe_scan_size(struct pfe_cp_ref *refs, size_t n,
+                          struct vcs_package_store *store,
+                          struct pfe_issuer *state,
+                          struct pfe_member *members)
+{
+    qsort(refs, n, sizeof(*refs), pfe_size_compare);
+    for (size_t lo = 0; lo < n && !state->durable;) {
+        size_t hi = lo + 1u;
+        while (hi < n &&
+               refs[hi].parsed.leaf_count == refs[lo].parsed.leaf_count)
+            hi++;
+        if (!pfe_members(store, refs + lo, hi - lo, members)) return false;
+        pfe_consider_size(state, refs + lo, members, hi - lo);
+        lo = hi;
+    }
+    return true;
+}
+
+/* Shared-parent and equal-size MMR/peaks contradictions both prove a fork. */
 static bool pfe_scan_checkpoints(const struct pr_issuer *is,
                                  struct vcs_package_store *store,
                                  struct pfe_issuer *state)
@@ -168,26 +264,10 @@ static bool pfe_scan_checkpoints(const struct pr_issuer *is,
     }
     size_t n = 0;
     for (size_t i = 0; i < is->cp_count; i++)
-        if (pfe_signed_checkpoint(&is->cps[i], is->pubkey))
+        if (pfe_signed_checkpoint(&is->cps[i], is->pubkey, &refs[n].parsed))
             refs[n++].cp = &is->cps[i];
-    qsort(refs, n, sizeof(*refs), pfe_prev_compare);
-    bool ok = true;
-    for (size_t lo = 0; ok && lo < n && !state->durable;) {
-        size_t hi = lo;
-        size_t count = 0;
-        while (ok && hi < n &&
-               memcmp(refs[hi].cp->prev, refs[lo].cp->prev,
-                      VCS_PROOF_ROOT_BYTES) == 0) {
-            ok = vcs_blob_root(refs[hi].cp->wire, sizeof(refs[hi].cp->wire),
-                               members[count].root);
-            members[count].pinned = ok && pfe_pinned(store,
-                                                     members[count].root);
-            count++;
-            hi++;
-        }
-        if (ok) pfe_consider(state, members, count);
-        lo = hi;
-    }
+    bool ok = pfe_scan_prev(refs, n, store, state, members) &&
+              pfe_scan_size(refs, n, store, state, members);
     free(members);
     free(refs);
     if (!ok) LOG_ERROR(PFE_LOG, "evidence: checkpoint blob root failed");

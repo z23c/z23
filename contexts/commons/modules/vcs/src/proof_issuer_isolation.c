@@ -114,6 +114,9 @@ static int pii_by_size(const void *a, const void *b)
         return x->decoded.leaf_count < y->decoded.leaf_count ? -1 : 1;
     int cmp = memcmp(x->decoded.mmr_root, y->decoded.mmr_root,
                      VCS_PROOF_ROOT_BYTES);
+    if (cmp) return cmp;
+    cmp = memcmp(x->decoded.peaks_root, y->decoded.peaks_root,
+                 VCS_PROOF_ROOT_BYTES);
     return cmp ? cmp : memcmp(x->root, y->root, VCS_PROOF_ROOT_BYTES);
 }
 
@@ -134,8 +137,8 @@ static int pii_size_key(const struct pts_cp *item,
 
 /* Two signed checkpoints under one key contradict when they name the same
  * parent but differ (two children of one head), or cover the same number
- * of tickets with different logs. The receiver's sync treats both the
- * same way. */
+ * of tickets with different MMR or peaks roots. The receiver's sync treats
+ * both the same way. */
 static bool pii_prev_conflict(const struct pr_checkpoint *kept,
                               const struct pts_cp *item)
 {
@@ -145,7 +148,13 @@ static bool pii_prev_conflict(const struct pr_checkpoint *kept,
 static bool pii_size_conflict(const struct pr_checkpoint *kept,
                               const struct pts_cp *item)
 {
-    return memcmp(kept->mmr_root, item->decoded.mmr_root,
+    if (memcmp(kept->mmr_root, item->decoded.mmr_root,
+               VCS_PROOF_ROOT_BYTES) != 0)
+        return true;
+    struct vcs_proof_checkpoint_v1 decoded;
+    if (!vcs_proof_checkpoint_decode(kept->wire, sizeof(kept->wire), &decoded))
+        return true;
+    return memcmp(decoded.peaks_root, item->decoded.peaks_root,
                   VCS_PROOF_ROOT_BYTES) != 0;
 }
 
@@ -167,6 +176,7 @@ static void pii_as_kept(const struct pts_cp *item, struct pr_checkpoint *out)
     memcpy(out->mmr_root, item->decoded.mmr_root, sizeof(out->mmr_root));
     memcpy(out->prev, item->decoded.prev_checkpoint_root, sizeof(out->prev));
     memcpy(out->root, item->root, sizeof(out->root));
+    memcpy(out->wire, item->wire, sizeof(out->wire));
 }
 
 /* Runs of listed checkpoints equal under the rule's key: a run whose ends
