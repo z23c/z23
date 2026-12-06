@@ -61,6 +61,20 @@ static const char *sbc_datadir(void)
     return g_datadir[0] ? g_datadir : NULL;
 }
 
+/* A numeric id argument counts only when it is a JSON integer. json_get_int
+ * would turn 2.9 into 2, "7" into 0 and an out-of-range real into an
+ * undefined cast, so a money-moving command could act on an id the
+ * caller never named. */
+static bool sbc_int_arg(const struct json_value *params, size_t index,
+                        int64_t *out)
+{
+    const struct json_value *v = json_at(params, index);
+    if (!v || v->type != JSON_INT)
+        return false;
+    *out = json_get_int(v);
+    return true;
+}
+
 /* Render one purchase row into `into`. */
 static void sbc_push_purchase(struct json_value *into,
                               const struct db_store_purchase *p)
@@ -165,7 +179,10 @@ static bool rpc_storebuy_order(const struct json_value *params, bool help,
     if (!datadir)
         return sbc_refuse(result, STORE_BUYER_ERR_DB, "no data directory wired");
 
-    int64_t product_id = json_get_int(json_at(params, 0));
+    int64_t product_id = 0;
+    if (!sbc_int_arg(params, 0, &product_id))
+        return sbc_refuse(result, STORE_BUYER_ERR_ARGS,
+                          "product_id must be an integer");
     const char *addr = json_get_str(json_at(params, 1));
     const char *out_path = json_size(params) >= 3
                                ? json_get_str(json_at(params, 2)) : NULL;
@@ -225,7 +242,10 @@ static bool rpc_storebuy_remote_order(const struct json_value *params,
         return sbc_refuse(result, STORE_BUYER_ERR_DB, "no data directory wired");
 
     const char *seller = json_get_str(json_at(params, 0));
-    int64_t product_id = json_get_int(json_at(params, 1));
+    int64_t product_id = 0;
+    if (!sbc_int_arg(params, 1, &product_id))
+        return sbc_refuse(result, STORE_BUYER_ERR_ARGS,
+                          "product_id must be an integer");
     const char *addr = json_get_str(json_at(params, 2));
     const char *out_path = json_size(params) >= 4
                                ? json_get_str(json_at(params, 3)) : NULL;
@@ -326,7 +346,10 @@ static bool rpc_storebuy_pay(const struct json_value *params, bool help,
     if (!datadir)
         return sbc_refuse(result, STORE_BUYER_ERR_DB, "no data directory wired");
 
-    int64_t purchase_id = json_get_int(json_at(params, 0));
+    int64_t purchase_id = 0;
+    if (!sbc_int_arg(params, 0, &purchase_id))
+        return sbc_refuse(result, STORE_BUYER_ERR_ARGS,
+                          "purchase_id must be an integer");
     const char *from = json_get_str(json_at(params, 1));
 
     struct store_buyer_payment pay;
@@ -437,7 +460,10 @@ static bool rpc_storebuy_status(const struct json_value *params, bool help,
         return sbc_refuse(result, STORE_BUYER_ERR_DB, "no data directory wired");
 
     if (params && json_size(params) >= 1) {
-        int64_t purchase_id = json_get_int(json_at(params, 0));
+        int64_t purchase_id = 0;
+        if (!sbc_int_arg(params, 0, &purchase_id))
+            return sbc_refuse(result, STORE_BUYER_ERR_ARGS,
+                              "purchase_id must be an integer");
         struct store_buyer_state state;
         struct zcl_result r =
             store_buyer_refresh(datadir, purchase_id, &state);
@@ -508,7 +534,10 @@ static bool rpc_storebuy_collect(const struct json_value *params, bool help,
     if (!datadir)
         return sbc_refuse(result, STORE_BUYER_ERR_DB, "no data directory wired");
 
-    int64_t purchase_id = json_get_int(json_at(params, 0));
+    int64_t purchase_id = 0;
+    if (!sbc_int_arg(params, 0, &purchase_id))
+        return sbc_refuse(result, STORE_BUYER_ERR_ARGS,
+                          "purchase_id must be an integer");
     const char *out_path = json_size(params) >= 2
                                ? json_get_str(json_at(params, 1)) : NULL;
 

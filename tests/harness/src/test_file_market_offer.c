@@ -4,7 +4,11 @@
 #include "test/test_core.h"
 
 #include "chain/chainparams.h"
+#include "controllers/store_buyer_controller.h"
 #include "crypto/sha3.h"
+#include "json/json.h"
+#include "rpc/server.h"
+#include "services/store_buyer.h"
 #include "models/database.h"
 #include "models/file_offer.h"
 #include "models/market_content.h"
@@ -394,9 +398,70 @@ static int offer_timestamp_bounds_tests(
     return failures;
 }
 
+/* storebuy_* id arguments must be JSON integers: a real (2.9), a string
+ * ("7") or a missing/null id may never be coerced into some other id. */
+static bool offer_storebuy_refuses_id(const struct rpc_table *table,
+                                      const char *name,
+                                      struct json_value *params)
+{
+    const struct rpc_command *command = rpc_table_find(table, name);
+    struct json_value result = {0};
+    bool called = command && command->actor &&
+                  command->actor(params, false, &result);
+    const char *code = json_get_str(json_get(&result, "code"));
+    const char *detail = json_get_str(json_get(&result, "detail"));
+    bool refused = called && !json_get_bool(json_get(&result, "ok")) &&
+        strcmp(code, store_buyer_status_code(STORE_BUYER_ERR_ARGS)) == 0 &&
+        strstr(detail, "must be an integer") != NULL;
+    json_free(&result);
+    return refused;
+}
+
+static int offer_storebuy_integer_id_tests(void)
+{
+    int failures = 0;
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_store_buyer_rpc_commands(&table);
+    rpc_store_buyer_set_state("/nonexistent-z23-storebuy-id-test");
+    static const struct { const char *name; size_t id_at; size_t argc; } cmds[] = {
+        { "storebuy_order", 0, 2 }, { "storebuy_remote_order", 1, 3 },
+        { "storebuy_pay", 0, 2 }, { "storebuy_status", 0, 1 },
+        { "storebuy_collect", 0, 1 },
+    };
+    for (size_t c = 0; c < sizeof(cmds) / sizeof(cmds[0]); c++) {
+        for (int kind = 0; kind < 3; kind++) {
+            struct json_value params = {0}, id = {0}, filler = {0};
+            json_set_array(&params);
+            json_set_str(&filler, "x");
+            for (size_t i = 0; i < cmds[c].argc; i++) {
+                if (i == cmds[c].id_at) {
+                    if (kind == 0) json_set_real(&id, 2.9);
+                    else if (kind == 1) json_set_str(&id, "7");
+                    else json_set_real(&id, 1e30);
+                    json_push_back(&params, &id);
+                } else {
+                    json_push_back(&params, &filler);
+                }
+            }
+            char label[96];
+            snprintf(label, sizeof(label), "%s refuses non-integer id (kind %d)",
+                     cmds[c].name, kind);
+            OFFER_CHECK(label,
+                        offer_storebuy_refuses_id(&table, cmds[c].name, &params));
+            json_free(&params);
+            json_free(&id);
+            json_free(&filler);
+        }
+    }
+    rpc_store_buyer_set_state(NULL);
+    return failures;
+}
+
 int file_market_offer_tests(void)
 {
     int failures = 0;
+    failures += offer_storebuy_integer_id_tests();
     enum { PAYLOAD_SIZE = 9001 };
     uint8_t payload[PAYLOAD_SIZE];
     for (size_t i = 0; i < sizeof(payload); i++)
