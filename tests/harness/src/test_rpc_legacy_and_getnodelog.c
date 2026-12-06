@@ -29,6 +29,141 @@
 #include "platform/socket_compat.h"
 #include <unistd.h>
 #include "test/test_rpc_priv.h"
+#include "primitives/block.h"
+#include "rpc/legacy_header_client.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+
+/* A loopback legacy node that answers every request with one canned
+ * JSON-RPC body and counts the complete requests it received. */
+struct lhc_fake_node {
+    platform_socket_t listener;
+    int port;
+    const char *body;
+    pthread_t thread;
+    _Atomic bool stop;
+    _Atomic int requests;
+};
+
+static void lhc_fake_read_request(struct lhc_fake_node *s,
+                                  platform_socket_t conn)
+{
+    char buf[8192];
+    size_t len = 0;
+    while (len + 1 < sizeof(buf)) {
+        int n = platform_socket_receive(conn, buf + len,
+                                        sizeof(buf) - 1 - len);
+        if (n <= 0) return;
+        len += (size_t)n;
+        buf[len] = '\0';
+        const char *end = strstr(buf, "\r\n\r\n");
+        const char *cl = strstr(buf, "Content-Length:");
+        if (end && cl &&
+            len >= (size_t)(end - buf) + 4 + strtoul(cl + 15, NULL, 10)) {
+            atomic_fetch_add(&s->requests, 1);
+            return;
+        }
+    }
+}
+
+static void *lhc_fake_serve(void *arg)
+{
+    struct lhc_fake_node *s = arg;
+    char reply[1024];
+    int rlen = snprintf(reply, sizeof(reply),
+        "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+        "Connection: close\r\n\r\n%s", strlen(s->body), s->body);
+    while (!atomic_load(&s->stop)) {
+        if (platform_socket_wait_readable(s->listener, 20) <= 0) continue;
+        struct sockaddr_in peer;
+        size_t peer_len = sizeof(peer);
+        platform_socket_t conn = platform_socket_accept(
+            s->listener, (struct sockaddr *)&peer, &peer_len);
+        if (conn == PLATFORM_SOCKET_INVALID) continue;
+        (void)platform_socket_set_receive_timeout(conn, 2000);
+        lhc_fake_read_request(s, conn);
+        if (rlen > 0 && (size_t)rlen < sizeof(reply))
+            (void)platform_socket_send_all(conn, reply, (size_t)rlen);
+        platform_socket_close(conn);
+    }
+    return NULL;
+}
+
+static bool lhc_fake_start(struct lhc_fake_node *s, const char *body)
+{
+    memset(s, 0, sizeof(*s));
+    s->body = body;
+    s->listener = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
+    struct sockaddr_in a = { .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    size_t len = sizeof(a);
+    if (s->listener == PLATFORM_SOCKET_INVALID ||
+        platform_socket_bind(s->listener, (struct sockaddr *)&a,
+                             sizeof(a)) != 0 ||
+        platform_socket_listen(s->listener, 4) != 0 ||
+        platform_socket_local_address(s->listener, (struct sockaddr *)&a,
+                                      &len) != 0) {
+        if (s->listener != PLATFORM_SOCKET_INVALID)
+            platform_socket_close(s->listener);
+        return false;
+    }
+    s->port = ntohs(a.sin_port);
+    if (pthread_create(&s->thread, NULL, lhc_fake_serve, s) != 0) {
+        platform_socket_close(s->listener);
+        return false;
+    }
+    return true;
+}
+
+static int lhc_fake_stop(struct lhc_fake_node *s)
+{
+    atomic_store(&s->stop, true);
+    pthread_join(s->thread, NULL);
+    platform_socket_close(s->listener);
+    return atomic_load(&s->requests);
+}
+
+/* 64 characters, none of the structure hex: a hash that closes the params
+ * string and appends a "method":"stop" member to the follow-up request. */
+#define LHC_INJECT_HASH \
+    "\\\"],\\\"method\\\":\\\"stop\\\",\\\"x\\\":[\\\"" \
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/* The legacy header client splices each returned block hash into its next
+ * authenticated request. A non-hex hash must end the fetch before a second
+ * request is ever sent, on both the single and the batch path. */
+static int check_rpc_legacy_header_rejects_injected_hash(void)
+{
+    int failures = 0;
+    printf("legacy_header rejects non-hex hash before follow-up... ");
+    static const char one[] =
+        "{\"result\":\"" LHC_INJECT_HASH "\",\"error\":null,\"id\":1}";
+    static const char batch[] =
+        "[{\"result\":\"" LHC_INJECT_HASH "\",\"error\":null,\"id\":0}]";
+    char err[128] = {0};
+    struct block_header hdr;
+    struct lhc_fake_node s;
+    bool ok = lhc_fake_start(&s, one);
+    if (ok) {
+        ok = !legacy_header_rpc_fetch_one("127.0.0.1", s.port, "u", "p", 1,
+                                          &hdr, err, sizeof(err));
+        ok = (lhc_fake_stop(&s) == 1) && ok;
+        ok = ok && strstr(err, "hash not 64 hex chars") != NULL;
+    }
+    int count = -1;
+    err[0] = '\0';
+    if (ok && (ok = lhc_fake_start(&s, batch))) {
+        ok = legacy_header_rpc_fetch_batch("127.0.0.1", s.port, "u", "p", 1,
+                                           1, &hdr, &count, err,
+                                           sizeof(err));
+        ok = (lhc_fake_stop(&s) == 1) && !ok && count == 0;
+        ok = ok && strstr(err, "not 64 hex chars") != NULL;
+    }
+    if (ok) printf("OK\n");
+    else { printf("FAIL (%s)\n", err); failures++; }
+    return failures;
+}
 
 
 struct rpc_fake_clock {
@@ -101,6 +236,8 @@ int check_rpc_legacy_rpc_parse_results(void)
         ok = ok && strstr(errbuf, "bad item") != NULL;
         if (ok) printf("OK\n"); else { printf("FAIL\n"); failures++; }
     }
+
+    failures += check_rpc_legacy_header_rejects_injected_hash();
 
 
     return failures;

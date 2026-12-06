@@ -44,11 +44,21 @@ void async_op_free(struct async_rpc_operation *op)
     zcl_mutex_destroy(&op->lock);
 }
 
+/* Atomic READY -> to transition. A separate is_ready() check followed by a
+ * store lets cancel and the worker's start interleave: cancel could
+ * overwrite EXECUTING with CANCELLED while the work runs on to SUCCESS, or
+ * the worker could overwrite CANCELLED with EXECUTING and run work the
+ * caller was told was cancelled. Exactly one of the two transitions wins. */
+static bool async_op_claim_ready(struct async_rpc_operation *op,
+                                 enum async_op_status to)
+{
+    enum async_op_status expected = ASYNC_OP_READY;
+    return atomic_compare_exchange_strong(&op->state, &expected, to);
+}
+
 void async_op_cancel(struct async_rpc_operation *op)
 {
-    if (async_op_is_ready(op)) {
-        atomic_store(&op->state, ASYNC_OP_CANCELLED);
-    }
+    (void)async_op_claim_ready(op, ASYNC_OP_CANCELLED);
     if (op->cancel_fn)
         op->cancel_fn(op);
 }
@@ -186,8 +196,7 @@ void async_op_get_status_json(const struct async_rpc_operation *op,
 
 void async_op_default_main(struct async_rpc_operation *op)
 {
-    if (async_op_is_cancelled(op)) return;
-    async_op_set_state(op, ASYNC_OP_EXECUTING);
+    if (!async_op_claim_ready(op, ASYNC_OP_EXECUTING)) return;
     async_op_start_clock(op);
     async_op_stop_clock(op);
     struct json_value v;

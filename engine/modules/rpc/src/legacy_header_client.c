@@ -40,6 +40,19 @@ static void lhc_build_getblockcount_body(char *body, size_t body_sz)
         "\"method\":\"getblockcount\",\"params\":[]}");
 }
 
+/* A block hash from the legacy node is spliced verbatim into the next
+ * JSON-RPC request body, so it must be exactly 64 hex digits. A length
+ * check alone let a hostile or corrupted reply carry quotes and brackets
+ * that rewrite the authenticated follow-up request (JSON injection). */
+static bool lhc_hash_hex_valid(const char *s)
+{
+    size_t i = 0;
+    for (; s[i] != '\0'; i++) {
+        if (i >= 64 || HexDigit(s[i]) < 0) return false;
+    }
+    return i == 64;
+}
+
 static bool lhc_deserialize_header_hex(const char *hex,
                                        struct block_header *out_hdr,
                                        const char *err_prefix,
@@ -133,7 +146,7 @@ bool legacy_header_rpc_fetch_one(const char *host, int port,
     free(resp);
     if (!ok)
         return false;
-    if (strlen(hash_hex) != 64) {
+    if (!lhc_hash_hex_valid(hash_hex)) {
         snprintf(err, err_sz, "hash not 64 hex chars");
         return false;
     }
@@ -243,7 +256,7 @@ static bool lhc_check_hash_lengths(const char *hashes, int n,
 {
     for (int i = 0; i < n; i++) {
         const char *h_str = hashes + (size_t)i * hash_slot;
-        if (strlen(h_str) != 64) {
+        if (!lhc_hash_hex_valid(h_str)) {
             snprintf(err, err_sz,
                      "hash[%d] not 64 hex chars (got %zu)",
                      i, strlen(h_str));

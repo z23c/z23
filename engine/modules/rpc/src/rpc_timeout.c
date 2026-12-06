@@ -286,12 +286,15 @@ int rpc_timeout_sweep(struct rpc_timeout_mgr *mgr, int64_t current_us)
         return 0;
     }
 
-    /* We can hold the lock while collecting hits, then release it
-     * and run shutdown()+event_emit() outside so we don't stall new
-     * registrations.  Snapshot the kill list (bounded to slot count)
-     * then act on it. */
+    /* shutdown() runs UNDER the lock: the worker unregisters its slot
+     * before it closes the socket, so while the lock is held the slot's
+     * descriptor is still the worker's connection. Shutting it down after
+     * the unlock would race that close: the number could already belong
+     * to an unrelated socket opened by another thread (FD reuse), and the
+     * watchdog would tear down that innocent connection. shutdown() does
+     * not block. Only event_emit() (observers may re-enter this module)
+     * runs after the unlock, from a bounded snapshot. */
     struct kill_info {
-        platform_socket_t fd;
         uint32_t ip_be;
         int64_t  elapsed_us;
         char     method[RPC_TIMEOUT_METHOD_LEN];
@@ -307,7 +310,10 @@ int rpc_timeout_sweep(struct rpc_timeout_mgr *mgr, int64_t current_us)
         mgr->slots[i].killed = true;
         mgr->stat_killed++;
 
-        kills[nkills].fd         = mgr->slots[i].client_fd;
+        /* Force the worker's in-flight read/write to fail fast. */
+        if (mgr->slots[i].client_fd != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_shutdown_both(mgr->slots[i].client_fd);
+
         kills[nkills].ip_be      = mgr->slots[i].ip_be;
         kills[nkills].elapsed_us = elapsed;
         memcpy(kills[nkills].method, mgr->slots[i].method,
@@ -317,9 +323,6 @@ int rpc_timeout_sweep(struct rpc_timeout_mgr *mgr, int64_t current_us)
     pthread_mutex_unlock(&mgr->lock);
 
     for (int i = 0; i < nkills; i++) {
-        /* Force the worker's in-flight read/write to fail fast. */
-        if (kills[i].fd != PLATFORM_SOCKET_INVALID)
-            (void)platform_socket_shutdown_both(kills[i].fd);
         char ipbuf[32];
         ip_be_to_str(kills[i].ip_be, ipbuf, sizeof(ipbuf));
         const char *m = kills[i].method[0] ? kills[i].method : "(none)";

@@ -22,6 +22,80 @@
 #include "platform/socket_compat.h"
 #include <unistd.h>
 #include "test/test_rpc_priv.h"
+#include "rpc/async_rpc_operation.h"
+
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+
+/* async_op cancel vs worker start. Each round a parked worker runs
+ * async_op_default_main while this thread cancels the same READY op.
+ * Exactly one may win: an op that reads CANCELLED once cancel returns must
+ * stay CANCELLED and never produce a result. With a check-then-store
+ * transition, cancel could overwrite EXECUTING (the work then finishes
+ * SUCCESS) or the worker could overwrite CANCELLED with EXECUTING. */
+#define RPC_CANCEL_RACE_ROUNDS 20000
+
+struct rpc_cancel_race {
+    struct async_rpc_operation op;
+    _Atomic int go;
+    _Atomic int done;
+    _Atomic bool quit;
+};
+
+static void *rpc_cancel_race_worker(void *arg)
+{
+    struct rpc_cancel_race *r = arg;
+    for (int seen = 0;;) {
+        int go;
+        while ((go = atomic_load(&r->go)) == seen) {
+            if (atomic_load(&r->quit)) return NULL;
+            sched_yield();
+        }
+        seen = go;
+        async_op_default_main(&r->op);
+        atomic_store(&r->done, go);
+    }
+}
+
+/* One race round; true when the cancel/start outcome is consistent. */
+static bool rpc_cancel_race_round(struct rpc_cancel_race *r, int round)
+{
+    async_op_init(&r->op);
+    atomic_store(&r->go, round);
+    async_op_cancel(&r->op);
+    enum async_op_status after_cancel = async_op_get_state(&r->op);
+    while (atomic_load(&r->done) != round) sched_yield();
+    enum async_op_status final = async_op_get_state(&r->op);
+    bool ok = final == ASYNC_OP_CANCELLED || final == ASYNC_OP_SUCCESS;
+    if (after_cancel == ASYNC_OP_CANCELLED)
+        ok = ok && final == ASYNC_OP_CANCELLED;
+    if (final == ASYNC_OP_CANCELLED)
+        ok = ok && r->op.result.type == JSON_NULL;
+    async_op_free(&r->op);
+    return ok;
+}
+
+static int check_rpc_async_op_cancel_start_race(void)
+{
+    int failures = 0;
+    printf("async_op cancel/start race has one winner... ");
+    static struct rpc_cancel_race r;
+    memset(&r, 0, sizeof(r));
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, rpc_cancel_race_worker, &r) != 0) {
+        printf("FAIL (worker thread)\n");
+        return 1;
+    }
+    int bad = 0;
+    for (int round = 1; round <= RPC_CANCEL_RACE_ROUNDS; round++)
+        if (!rpc_cancel_race_round(&r, round)) bad++;
+    atomic_store(&r.quit, true);
+    pthread_join(worker, NULL);
+    if (bad == 0) printf("OK\n");
+    else { printf("FAIL (%d inconsistent rounds)\n", bad); failures++; }
+    return failures;
+}
 
 /* Every on-disk and on-network resource this group touches must be unique to
  * this process. Two copies of the suite run concurrently (and each worktree
@@ -67,6 +141,7 @@ int test_rpc(void) {
     failures += check_rpc_tx_to_json();
     failures += check_rpc_async_op_init_state();
     failures += check_rpc_async_op_execute_result();
+    failures += check_rpc_async_op_cancel_start_race();
     failures += check_rpc_async_op_error();
     failures += check_rpc_async_op_status_json();
     failures += check_rpc_async_queue();

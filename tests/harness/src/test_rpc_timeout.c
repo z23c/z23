@@ -553,6 +553,83 @@ static int test_sweep_second_pass_no_reemit(void)
     return failures;
 }
 
+/* -- Sweep: shutdown never reaches a reused descriptor -------- */
+
+#if !defined(_WIN32)
+/* Plays the second worker at the first kill's event: its slot completes,
+ * it closes its socket, and another thread's new connection is handed the
+ * same descriptor number (dup2 makes the POSIX lowest-free reuse exact).
+ * A sweep that shut down after unlocking would then shut down that new,
+ * unrelated connection. */
+#if defined(MSG_NOSIGNAL)
+#define RT_NOSIGNAL MSG_NOSIGNAL
+#else
+#define RT_NOSIGNAL 0
+#endif
+
+struct rt_reuse_ctx {
+    int slot;
+    int fd;
+    int fresh[2];
+    bool reused;
+};
+
+static void rt_reuse_observer(enum event_type type, uint32_t peer_id,
+                              const void *payload, uint32_t payload_len,
+                              void *ctx)
+{
+    (void)type; (void)peer_id; (void)payload; (void)payload_len;
+    struct rt_reuse_ctx *c = ctx;
+    if (c->reused || c->fresh[0] >= 0) return;
+    rpc_timeout_unregister(&mgr, c->slot);
+    close(c->fd);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, c->fresh) != 0) return;
+    if (c->fresh[0] != c->fd) {
+        if (dup2(c->fresh[0], c->fd) != c->fd) return;
+        close(c->fresh[0]);
+        c->fresh[0] = c->fd;
+    }
+    c->reused = true;
+}
+
+static int test_sweep_shutdown_ignores_reused_fd(void)
+{
+    int failures = 0;
+    TEST("rpc_timeout: sweep never shuts down a closed-and-reused fd") {
+        fresh_mgr();
+        mgr.timeout_ms = 100;
+        int a[2] = { -1, -1 }, b[2] = { -1, -1 };
+        ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0);
+        ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, b) == 0);
+        int sa = rpc_timeout_register(&mgr, a[0], 0x0100007F);
+        int sb = rpc_timeout_register(&mgr, b[0], 0x0100007F);
+        ASSERT(sa >= 0 && sb > sa);
+
+        struct rt_reuse_ctx c = { .slot = sb, .fd = b[0],
+                                  .fresh = { -1, -1 }, .reused = false };
+        event_clear_observers(EV_RPC_TIMEOUT);
+        event_observe(EV_RPC_TIMEOUT, rt_reuse_observer, &c);
+        int killed = rpc_timeout_sweep(&mgr, mgr.slots[sa].start_us +
+                                             500 * 1000);
+        event_clear_observers(EV_RPC_TIMEOUT);
+        ASSERT(killed == 2);
+        ASSERT(c.reused);
+
+        /* The innocent connection on the reused number still carries data:
+         * a shutdown(SHUT_RDWR) on it would make this recv return 0. */
+        ASSERT(send(c.fresh[1], "x", 1, RT_NOSIGNAL) == 1);
+        char ch = 0;
+        ASSERT(recv(c.fd, &ch, 1, MSG_DONTWAIT) == 1 && ch == 'x');
+
+        rpc_timeout_unregister(&mgr, sa);
+        close(a[0]); close(a[1]); close(b[1]);
+        close(c.fresh[0]); close(c.fresh[1]);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 /* ── Env overrides ─────────────────────────────────────────── */
 
 static int test_env_overrides(void)
@@ -783,6 +860,9 @@ int test_rpc_timeout(void)
     failures += test_sweep_expiry_kills_and_emits();
     failures += test_sweep_kills_before_method_set();
     failures += test_sweep_second_pass_no_reemit();
+#if !defined(_WIN32)
+    failures += test_sweep_shutdown_ignores_reused_fd();
+#endif
     failures += test_env_overrides();
     failures += test_env_rejects_malformed();
     failures += test_sweep_timestamp_boundaries();
