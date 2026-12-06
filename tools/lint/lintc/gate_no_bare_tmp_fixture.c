@@ -198,7 +198,7 @@ static int ntf_hit_at(const char *s)
 static int ntf_count_hits(const char *line)
 {
     int n = 0;
-    for (const char *p = line; *p; p++)
+    for (const char *p = line; (p = strstr(p, "\"/tmp")); p++)
         if (ntf_hit_at(p)) n++;
     return n;
 }
@@ -223,6 +223,12 @@ static int ntf_scan_file(const char *path, struct ntf_set *s)
     while (rc == 0 && (n = getline(&line, &cap, f)) >= 0) {
         lineno++;
         if (n > 0 && line[n - 1] == '\n') line[--n] = '\0';
+        /* A slash is required both for a hit and to change block state.
+         * Without a star, only lines with a possible hit need stripping. */
+        if (!memchr(line, '/', (size_t)n))
+            continue;
+        if (!memchr(line, 't', (size_t)n) && !memchr(line, '*', (size_t)n))
+            continue;
         const char *coded = ntf_strip(&cs, line, (size_t)n, stripped,
                                       sizeof stripped) ? stripped : line;
         int hits = ntf_count_hits(coded);

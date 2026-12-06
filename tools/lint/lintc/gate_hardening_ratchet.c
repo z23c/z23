@@ -80,6 +80,8 @@ static int hr_banned_word(const char *w, size_t len)
 
 static int hr_scan_banned(const char *s, size_t n)
 {
+    if (!memchr(s, '(', n))
+        return 0;
     int hits = 0;
     size_t i = 0;
     while (i < n) {
@@ -143,6 +145,9 @@ static int hr_typedef_close(const char *s, size_t n)
 
 static int hr_scan_reader(const char *s, size_t n)
 {
+    /* Every accepted reader suffix starts with an underscore. */
+    if (!memchr(s, '_', n))
+        return 0;
     int hits = hr_typedef_close(s, n);
     size_t i = 0;
     while (i < n) {
@@ -167,6 +172,8 @@ static int hr_scan_reader(const char *s, size_t n)
  * call (p->free, ops.free) and not a longer name (json_free, xfree). */
 static int hr_scan_raw_free(const char *s, size_t n)
 {
+    if (!memchr(s, 'f', n) || !memchr(s, '(', n))
+        return 0;
     int hits = 0;
     size_t i = 0;
     while (i < n) {

@@ -656,6 +656,9 @@ static int da_scan_file(const char *root, const char *rel, const regex_t *re,
     int r, fail = 0;
     while ((r = da_line_next(&p, end, line, DA_LINE)) == 1) {
         ln++;
+        /* In the C locale, every claim contains an ASCII digit and g or G. */
+        if (!strpbrk(line, "0123456789") || !strpbrk(line, "gG"))
+            continue;
         int c = da_claim_line(line, re, mkstr, make_count, rel, ln, claims,
                               out);
         if (c == 2)

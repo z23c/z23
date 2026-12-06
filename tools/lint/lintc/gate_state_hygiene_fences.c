@@ -613,8 +613,14 @@ static void owp_free(struct owp_re *r)
 
 static int owp_pat_hit(const struct owp_re *r, const char *line)
 {
-    return regexec(&r->a, line, 0, NULL, 0) == 0
-        || regexec(&r->b, line, 0, NULL, 0) == 0;
+    /* These literals are required by the corresponding ERE alternatives. */
+    if ((strstr(line, "active_chain_set_tip") ||
+         strstr(line, "coins_view_sqlite_batch_write") ||
+         strstr(line, "coins_view_cache_flush")) &&
+        regexec(&r->a, line, 0, NULL, 0) == 0)
+        return 1;
+    return strstr(line, "utxo_projection_set_author") &&
+           regexec(&r->b, line, 0, NULL, 0) == 0;
 }
 
 static int owp_make_key(const char *path, int lineno, const char *line,
