@@ -19,9 +19,13 @@
 #include <stdlib.h>
 #endif
 
+#define ROW_X 16
 #define ROW_Y 152
 #define ROW_H 36
 #define VISIBLE_ROWS 8u
+#define CHECKBOX_X 24
+#define CHECKBOX_Y 8
+#define CHECKBOX_SIZE 16
 
 struct desktop {
     struct gui_window *window;
@@ -38,10 +42,23 @@ struct desktop {
     size_t input_len;
     uint32_t selected;
     uint32_t first;
+    float wheel_rows;
     bool undo_available;
     bool running;
+    bool native_pointer;
     const char *message;
 };
+
+static int tasks_px(float scale, int logical)
+{
+    scale = scale > 0.25f ? scale : 1.0f;
+    return (int)(logical * scale + 0.5f);
+}
+
+static uint32_t max_first(const struct desktop *app)
+{
+    return app->tasks.count > VISIBLE_ROWS ? app->tasks.count - VISIBLE_ROWS : 0;
+}
 
 static void keep_selection_visible(struct desktop *app)
 {
@@ -54,6 +71,9 @@ static void keep_selection_visible(struct desktop *app)
             app->first = app->selected;
         if (app->selected >= app->first + VISIBLE_ROWS)
             app->first = app->selected - VISIBLE_ROWS + 1;
+        uint32_t last = max_first(app);
+        if (app->first > last)
+            app->first = last;
     }
 }
 
@@ -183,18 +203,73 @@ static void input_key(struct desktop *app, const struct gui_event *event)
         return;
     if ((event->mods & (GUI_MOD_CTRL | GUI_MOD_SUPER)) && event->key.key == GUI_KEY_Z) {
         undo_task(app);
-    } else if (event->key.key == GUI_KEY_ENTER) {
+        return;
+    }
+    switch (event->key.key) {
+    case GUI_KEY_ENTER:
         add_task(app);
-    } else if (event->key.key == GUI_KEY_BACKSPACE && app->input_len) {
-        app->input[--app->input_len] = '\0';
-    } else if (event->key.key == GUI_KEY_UP && app->selected > 0) {
-        --app->selected;
-    } else if (event->key.key == GUI_KEY_DOWN && app->selected + 1 < app->tasks.count) {
-        ++app->selected;
-    } else if (event->key.key == GUI_KEY_DELETE) {
+        return;
+    case GUI_KEY_BACKSPACE:
+        if (app->input_len)
+            app->input[--app->input_len] = '\0';
+        return;
+    case GUI_KEY_UP:
+        if (app->selected > 0)
+            --app->selected;
+        break;
+    case GUI_KEY_DOWN:
+        if (app->selected + 1 < app->tasks.count)
+            ++app->selected;
+        break;
+    case GUI_KEY_HOME:
+        app->selected = 0;
+        break;
+    case GUI_KEY_END:
+        if (app->tasks.count)
+            app->selected = app->tasks.count - 1;
+        break;
+    case GUI_KEY_DELETE:
         toggle_task(app);
+        break;
+    default:
+        return;
     }
     keep_selection_visible(app);
+}
+
+static void input_click(struct desktop *app, const struct gui_event *event)
+{
+    if (!event->button.down || event->button.button != 1)
+        return;
+    float scale = 1.0f;
+    if (app->native_pointer)
+        gui_window_size(app->window, NULL, NULL, &scale);
+    if (event->button.x < tasks_px(scale, ROW_X) || event->button.y < tasks_px(scale, ROW_Y))
+        return;
+    for (uint32_t row = 0; row < VISIBLE_ROWS && app->first + row < app->tasks.count; ++row) {
+        int bottom = ROW_Y + ((int)row + 1) * ROW_H;
+        if (event->button.y < tasks_px(scale, bottom)) {
+            app->selected = app->first + row;
+            toggle_task(app);
+            return;
+        }
+    }
+}
+
+static void input_wheel(struct desktop *app, float dy)
+{
+    if (!(dy < 0.0f || dy > 0.0f))
+        return;
+    int first = (int)app->first;
+    int last = (int)max_first(app);
+    float rows = app->wheel_rows - dy;
+    if (rows < -first)
+        rows = (float)-first;
+    if (rows > last - first)
+        rows = (float)(last - first);
+    int step = (int)rows;
+    app->first = (uint32_t)(first + step);
+    app->wheel_rows = rows - step;
 }
 
 static void input_event(struct desktop *app, const struct gui_event *event)
@@ -210,21 +285,18 @@ static void input_event(struct desktop *app, const struct gui_event *event)
         input_text(app, event->text.codepoint);
     } else if (event->type == GUI_EV_KEY) {
         input_key(app, event);
-    } else if (event->type == GUI_EV_MOUSE_BUTTON && event->button.down &&
-               event->button.button == 1 && event->button.x >= 16 &&
-               event->button.y >= ROW_Y) {
-        uint32_t row = (uint32_t)(event->button.y - ROW_Y) / ROW_H;
-        if (row < VISIBLE_ROWS && app->first + row < app->tasks.count) {
-            app->selected = app->first + row;
-            toggle_task(app);
-        }
+    } else if (event->type == GUI_EV_MOUSE_BUTTON) {
+        input_click(app, event);
+    } else if (event->type == GUI_EV_MOUSE_WHEEL) {
+        input_wheel(app, event->wheel.dy);
     }
 }
 
-static void label(struct gui_surface *surface, int x, int y, int size,
-                  const char *text, uint32_t color)
+static void tasks_draw_label(struct gui_surface *surface, float scale, int x, int y,
+                             int size, const char *text, uint32_t color)
 {
-    gui_text_draw(surface, GUI_FONT_TEXT, size, x, y, text, strlen(text), color);
+    gui_text_draw(surface, GUI_FONT_TEXT, tasks_px(scale, size), tasks_px(scale, x),
+                  tasks_px(scale, y), text, strlen(text), color);
 }
 
 static bool draw(struct desktop *app)
@@ -233,26 +305,41 @@ static bool draw(struct desktop *app)
     if (!gui_cpu_acquire(app->window, &frame))
         return false;
     struct gui_surface surface = gui_surface_from_frame(&frame);
+    float scale = frame.scale;
     uint32_t dark = gui_rgb(22, 29, 40), white = gui_rgb(240, 244, 248);
+    uint32_t panel = gui_rgb(49, 61, 77);
     gui_fill_rect(&surface, (struct gui_rect){0, 0, frame.width, frame.height}, dark);
+    const char *title = "Tasks - temporary session";
 #ifdef TASKS_DURABLE_HOST
-    label(&surface, 20, 32, 22, app->host ? "Tasks - saved on this device" : "Tasks - temporary session", white);
-#else
-    label(&surface, 20, 32, 22, "Tasks - temporary session", white);
+    if (app->host)
+        title = "Tasks - saved on this device";
 #endif
-    label(&surface, 20, 57, 14, "Enter: add | Up/Down: select | Delete or click: toggle | Ctrl/Cmd+Z: undo", white);
-    gui_fill_rect(&surface, (struct gui_rect){20, 72, frame.width - 40, 36}, gui_rgb(49, 61, 77));
-    label(&surface, 28, 96, 16, app->input_len ? app->input : "Type a task title...", white);
-    label(&surface, 20, 132, 14, app->message, gui_rgb(175, 195, 215));
+    tasks_draw_label(&surface, scale, 20, 32, 22, title, white);
+    tasks_draw_label(&surface, scale, 20, 57, 14,
+                     "Enter: add | Up/Down: select | Delete or click: toggle | Ctrl/Cmd+Z: undo", white);
+    int field_x = tasks_px(scale, 20);
+    int field_y = tasks_px(scale, 72);
+    gui_fill_rect(&surface, (struct gui_rect){field_x, field_y, frame.width - 2 * field_x,
+                                             tasks_px(scale, 108) - field_y}, panel);
+    tasks_draw_label(&surface, scale, 28, 96, 16, app->input_len ? app->input : "Type a task title...", white);
+    tasks_draw_label(&surface, scale, 20, 132, 14, app->message, gui_rgb(175, 195, 215));
+    int row_x = tasks_px(scale, ROW_X);
+    int box_x = tasks_px(scale, CHECKBOX_X);
+    int box_w = tasks_px(scale, CHECKBOX_X + CHECKBOX_SIZE) - box_x;
     for (uint32_t n = 0; n < VISIBLE_ROWS && app->first + n < app->tasks.count; ++n) {
         uint32_t at = app->first + n;
         const struct ta_task *task = &app->tasks.tasks[at];
         int y = ROW_Y + (int)n * ROW_H;
-        if (at == app->selected)
-            gui_fill_rect(&surface, (struct gui_rect){16, y, frame.width - 32, ROW_H - 2}, gui_rgb(49, 61, 77));
-        gui_fill_rect(&surface, (struct gui_rect){24, y + 8, 16, 16},
+        if (at == app->selected) {
+            int row_y = tasks_px(scale, y);
+            gui_fill_rect(&surface, (struct gui_rect){row_x, row_y, frame.width - 2 * row_x,
+                                                     tasks_px(scale, y + ROW_H - 2) - row_y}, panel);
+        }
+        int box_y = tasks_px(scale, y + CHECKBOX_Y);
+        int box_h = tasks_px(scale, y + CHECKBOX_Y + CHECKBOX_SIZE) - box_y;
+        gui_fill_rect(&surface, (struct gui_rect){box_x, box_y, box_w, box_h},
                       task->done ? gui_rgb(76, 198, 137) : white);
-        label(&surface, 50, y + 23, 16, task->title, white);
+        tasks_draw_label(&surface, scale, 50, y + 23, 16, task->title, white);
     }
     return gui_cpu_present(app->window, NULL, 0);
 }
@@ -269,6 +356,8 @@ static bool open_window(struct desktop *app, enum gui_backend_kind backend)
         fprintf(stderr, "tasks: %s\n", error);
         return false;
     }
+    /* Native backends report physical clicks. The task tests inject logical clicks. */
+    app->native_pointer = backend != GUI_BACKEND_HEADLESS;
     gui_window_set_text_input(app->window, true, (struct gui_rect){28, 78, 1, 20});
 #ifdef TASKS_DURABLE_HOST
     app->message = app->host ? "Changes are saved in the folder you chose." :
@@ -299,9 +388,13 @@ static bool drain(struct desktop *app)
 static uint32_t checkbox_pixel(struct desktop *app)
 {
     struct gui_cpu_frame frame;
-    if (!gui_cpu_acquire(app->window, &frame) || frame.width <= 26 || frame.height <= ROW_Y + 10)
+    if (!gui_cpu_acquire(app->window, &frame))
         return 0;
-    return frame.pixels[(ROW_Y + 10) * frame.stride_px + 26];
+    int x = tasks_px(frame.scale, 26);
+    int y = tasks_px(frame.scale, ROW_Y + 10);
+    if (frame.width <= x || frame.height <= y)
+        return 0;
+    return frame.pixels[y * frame.stride_px + x];
 }
 
 static bool enter_test_title(struct desktop *app, const char *title)
@@ -319,13 +412,59 @@ static bool enter_test_title(struct desktop *app, const char *title)
 static bool toggle_and_undo_test_task(struct desktop *app)
 {
     uint32_t open_pixel = checkbox_pixel(app);
+    float scale = 1.0f;
+    if (app->native_pointer)
+        gui_window_size(app->window, NULL, NULL, &scale);
     struct gui_event click = {.type = GUI_EV_MOUSE_BUTTON};
-    click.button.x = 28; click.button.y = ROW_Y + 10;
+    click.button.x = tasks_px(scale, 28); click.button.y = tasks_px(scale, ROW_Y + 10);
     click.button.button = 1; click.button.down = true;
-    return gui_headless_inject(app->window, &click) && drain(app) &&
-           app->tasks.tasks[0].done == 1 && checkbox_pixel(app) != open_pixel &&
+    return open_pixel == gui_rgb(240, 244, 248) &&
+           gui_headless_inject(app->window, &click) && drain(app) &&
+           app->tasks.tasks[0].done == 1 && checkbox_pixel(app) == gui_rgb(76, 198, 137) &&
            inject_key(app, GUI_KEY_Z, GUI_MOD_CTRL) && drain(app) &&
            app->tasks.tasks[0].done == 0 && checkbox_pixel(app) == open_pixel;
+}
+
+static bool hidpi_test(struct desktop *app)
+{
+    const float scale = 1.75f;
+    int width, height;
+    gui_window_size(app->window, &width, &height, NULL);
+    gui_headless_set_size(app->window, tasks_px(scale, width), tasks_px(scale, height), scale);
+    float actual_scale = 0.0f;
+    gui_window_size(app->window, NULL, NULL, &actual_scale);
+    if (actual_scale != scale || tasks_px(scale, 26) != 46 || tasks_px(scale, ROW_Y + 10) != 284 ||
+        !drain(app) || !toggle_and_undo_test_task(app))
+        return false;
+    app->native_pointer = true;
+    bool ok = toggle_and_undo_test_task(app);
+    app->native_pointer = false;
+    return ok;
+}
+
+static bool inject_wheel(struct desktop *app, float dy)
+{
+    struct gui_event wheel = {.type = GUI_EV_MOUSE_WHEEL, .wheel = {.dy = dy}};
+    return gui_headless_inject(app->window, &wheel) && drain(app);
+}
+
+static bool scroll_test(struct desktop *app)
+{
+    while (app->tasks.count < VISIBLE_ROWS + 2) {
+        if (!ta_add(&app->tasks, "More tasks"))
+            return false;
+    }
+    return inject_wheel(app, -0.5f) && app->first == 0 &&
+           inject_wheel(app, -0.5f) && app->first == 1 && app->selected == 0 &&
+           inject_wheel(app, -5.0f) && app->first == 2 &&
+           inject_wheel(app, 5.0f) && app->first == 0;
+}
+
+static bool home_end_test(struct desktop *app)
+{
+    return inject_key(app, GUI_KEY_END, 0) && drain(app) && app->first == 2 &&
+           app->selected == VISIBLE_ROWS + 1 &&
+           inject_key(app, GUI_KEY_HOME, 0) && drain(app) && app->first == 0 && app->selected == 0;
 }
 
 static int self_test(void)
@@ -335,7 +474,8 @@ static int self_test(void)
         return 1;
     bool ok = draw(&app) && enter_test_title(&app, "Buy milk") &&
               toggle_and_undo_test_task(&app) && app.tasks.revision == 3 &&
-              app.tasks.last_write == 3 && gui_headless_present_count(app.window) >= 4;
+              app.tasks.last_write == 3 && gui_headless_present_count(app.window) >= 4 &&
+              hidpi_test(&app) && scroll_test(&app) && home_end_test(&app);
     gui_window_close(app.window);
     puts(ok ? "tasks desktop self-test: PASS" : "tasks desktop self-test: FAIL");
     return ok ? 0 : 1;
