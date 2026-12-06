@@ -806,6 +806,34 @@ static int test_slp_wallet_reserves_token_dust(void)
     return failures;
 }
 
+static int test_slp_input_boundaries(void)
+{
+    uint8_t script[256];
+    struct uint256 id = {0};
+    uint64_t amount = 1;
+    size_t len = slp_build_send(script, sizeof(script), &id, &amount, 1);
+    if (len == 0 || len == sizeof(script))
+        return 1;
+    memmove(script + 9, script + 8, len - 8);
+    script[6] = 2;
+    script[7] = 0;
+    script[8] = 1;
+
+    struct slp_message msg;
+    bool ok = slp_parse(script, len + 1, &msg);
+    script[7] = 1;
+    ok &= !slp_parse(script, len + 1, &msg);
+
+    struct transaction tx = { .num_vout = 2 };
+    struct slp_output_metadata metadata;
+    ok &= !slp_classify_tx_output(&tx, 1, &metadata);
+    ok &= slp_build_mint(script, sizeof(script), NULL, 0, 1) == 0;
+    ok &= slp_build_send(script, sizeof(script), NULL, &amount, 1) == 0;
+    ok &= slp_build_send(script, sizeof(script), &id, NULL, 1) == 0;
+    printf("slp input boundaries... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_slp(void)
 {
     int failures = 0;
@@ -815,6 +843,7 @@ int test_slp(void)
     failures += test_slp_parse_mint_cases();
     failures += test_slp_parse_send_cases();
     failures += test_slp_parse_rejects_malformed();
+    failures += test_slp_input_boundaries();
     failures += test_slp_genesis_round_trip();
     failures += test_slp_mint_round_trip();
     failures += test_slp_send_round_trip_and_empty_ticker();

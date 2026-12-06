@@ -56,7 +56,7 @@ static bool slp_classify_args_valid(const struct transaction *tx,
                                     uint32_t vout,
                                     const struct slp_output_metadata *out)
 {
-    if (!tx || !out || tx->num_vout == 0 || vout == 0 ||
+    if (!tx || !tx->vout || !out || vout == 0 ||
         vout >= tx->num_vout)
         return false;
     return true;
@@ -155,9 +155,9 @@ static int slp_read_token_type(struct overlay_reader *r,
     size_t len = 0;
     if (!overlay_read_field(r, &data, &len)) return -1;
     if (len < 1 || len > 2) return -1;
-    msg->token_type = (uint8_t)be_to_u64(data, len);
-    if (msg->token_type != SLP_TOKEN_TYPE_1) return -1;
-    return 0;
+    uint64_t token_type = be_to_u64(data, len);
+    msg->token_type = data[len - 1];
+    return token_type == SLP_TOKEN_TYPE_1 ? 0 : -1;
 }
 
 /* Read the optional mint_baton_vout field: an empty field keeps the
@@ -360,6 +360,8 @@ size_t slp_build_mint(uint8_t *out, size_t out_len,
                        uint8_t mint_baton_vout,
                        uint64_t additional_quantity)
 {
+    if (!token_id) return 0;
+
     struct overlay_writer w;
     overlay_writer_begin(&w, out, out_len, SLP_LOKAD_BYTES);
 
@@ -383,7 +385,8 @@ size_t slp_build_send(uint8_t *out, size_t out_len,
                        const struct uint256 *token_id,
                        const uint64_t *quantities, int num_outputs)
 {
-    if (num_outputs < 1 || num_outputs > 19) return 0;
+    if (!token_id || !quantities || num_outputs < 1 || num_outputs > 19)
+        return 0;
 
     struct overlay_writer w;
     overlay_writer_begin(&w, out, out_len, SLP_LOKAD_BYTES);

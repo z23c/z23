@@ -202,6 +202,28 @@ static int tzslp_test_balance_validate(void)
     return failures;
 }
 
+static bool tzslp_balance_rejects_overlong_keys(struct node_db *ndb)
+{
+    struct db_zslp_balance row = { .balance = 1 };
+    char token[ZSLP_TOKEN_KEY_MAX + 2];
+    char address[ZSLP_ADDRESS_MAX + 2];
+    memset(token, 'A', sizeof(token) - 1);
+    memset(address, 'B', sizeof(address) - 1);
+    token[sizeof(token) - 1] = '\0';
+    address[sizeof(address) - 1] = '\0';
+    memcpy(row.token_id, token, sizeof(row.token_id) - 1);
+    memcpy(row.address, address, sizeof(row.address) - 1);
+    if (!db_zslp_balance_save(ndb, &row))
+        return false;
+
+    struct db_zslp_balance found;
+    bool ok = !db_zslp_balance_find(ndb, token, row.address, &found);
+    ok &= !db_zslp_balance_find(ndb, row.token_id, address, &found);
+    ok &= !db_zslp_balance_credit(ndb, token, row.address, 1);
+    ok &= !db_zslp_balance_credit(ndb, row.token_id, address, 1);
+    return ok;
+}
+
 /* The body of the original "if (ok)" block of the balance case. */
 static bool tzslp_balance_body(struct node_db *ndb)
 {
@@ -258,6 +280,7 @@ static int tzslp_test_balance_save(void)
 
         if (ok) {
             ok = tzslp_balance_body(&ndb);
+            ok &= tzslp_balance_rejects_overlong_keys(&ndb);
             node_db_close(&ndb);
         }
 
@@ -306,6 +329,40 @@ static bool tzslp_token_list_checks(struct node_db *ndb, bool ok,
     return ok;
 }
 
+static bool tzslp_expect_binary_record(void *record, void *ctx)
+{
+    (void)ctx;
+    return ((const unsigned char *)record)[0] == 'a';
+}
+
+static bool tzslp_binary_save_after_key(struct node_db *ndb)
+{
+    uint8_t token_id[32] = { 'a' };
+    struct ar_callbacks *callbacks = db_zslp_token_callbacks();
+    struct ar_callbacks saved = *callbacks;
+    bool ok = ar_register_before_save(callbacks, tzslp_expect_binary_record) &&
+              db_zslp_token_save(ndb, token_id, "BIN", "", 0, "", 0, 1);
+    *callbacks = saved;
+    return ok;
+}
+
+static bool tzslp_token_rejects_overlong_key(struct node_db *ndb)
+{
+    char key[ZSLP_TOKEN_KEY_MAX + 2];
+    memset(key, 'A', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    struct ar_errors errors;
+    bool ok = !db_zslp_token_validate_key(key, &errors);
+    ok &= !db_zslp_token_save_key(ndb, key, "LONG", "", 0, "", 0, 1);
+    key[sizeof(key) - 2] = '\0';
+    if (!db_zslp_token_save_key(ndb, key, "LIMIT", "", 0, "", 0, 1))
+        return false;
+    key[sizeof(key) - 2] = 'A';
+    struct db_zslp_token_info found;
+    ok &= !db_zslp_token_find(ndb, key, &found);
+    return ok;
+}
+
 static bool tzslp_token_body(struct node_db *ndb)
 {
     bool ok;
@@ -330,7 +387,9 @@ static bool tzslp_token_body(struct node_db *ndb)
     ok = tzslp_token_find_checks(ndb, ok, &token);
     ok = tzslp_token_list_checks(ndb, ok, listed);
 
-    return ok;
+    return ok && tzslp_binary_save_after_key(ndb) &&
+           tzslp_token_rejects_overlong_key(ndb) &&
+           !db_zslp_token_save(ndb, NULL, "NULL", "", 0, "", 0, 1);
 }
 
 static int tzslp_test_token_model(void)
@@ -404,6 +463,19 @@ static bool tzslp_transfer_body(struct node_db *ndb)
     return ok;
 }
 
+static bool tzslp_transfer_rejects_invalid_args(struct node_db *ndb)
+{
+    uint8_t txid[32] = { 0x11 };
+    uint8_t token_id[32] = { 0x22 };
+    struct db_zslp_transfer_info listed;
+    char key[ZSLP_TOKEN_KEY_MAX + 2];
+    memset(key, '2', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    return db_zslp_transfer_list_by_token(ndb, key, &listed, 1) == 0 &&
+           !db_zslp_transfer_save(ndb, NULL, 123, token_id, 2, 77, 1, NULL) &&
+           !db_zslp_transfer_save(ndb, txid, 123, NULL, 2, 77, 1, NULL);
+}
+
 static int tzslp_test_transfer_model(void)
 {
     int failures = 0;
@@ -421,6 +493,7 @@ static int tzslp_test_transfer_model(void)
 
         if (ok) {
             ok = tzslp_transfer_body(&ndb);
+            ok &= tzslp_transfer_rejects_invalid_args(&ndb);
             node_db_close(&ndb);
         }
 

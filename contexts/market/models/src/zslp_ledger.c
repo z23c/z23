@@ -145,7 +145,9 @@ bool zslp_ledger_mark_valid_spent(struct node_db *ndb,
                                    const uint8_t spender_txid[32],
                                    int32_t height)
 {
-    if (!ndb || !ndb->open) return false;
+    if (!ndb || !ndb->open || !prev_txid || !spender_txid ||
+        prev_vout < 0 || height < 0)
+        LOG_FAIL("zslp_ledger", "mark_valid_spent: invalid argument");
     sqlite3_stmt *s = NULL;
     AR_EXEC_CHANGED_BOOL(ndb, s,
         "UPDATE zslp_ledger SET spent_by_txid=?,spent_height=?"
@@ -434,17 +436,25 @@ static int zslp_ledger_read_outpoint(struct node_db *ndb,
                                      struct zslp_outpoint_read out[2])
 {
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_PREPARE_RET(ndb, s,
         "SELECT token_id,amount,role,spent_by_txid FROM zslp_ledger "
-        "WHERE txid=? AND vout=? LIMIT 2", out, 2,
-        AR_BIND_BLOB(s, 1, txid, 32);
-        AR_BIND_INT(s, 2, vout),
+        "WHERE txid=? AND vout=? LIMIT 2", -1);
+    AR_BIND_BLOB(s, 1, txid, 32);
+    AR_BIND_INT(s, 2, vout);
+    int count = 0;
+    enum zcl_step step;
+    while ((step = ar_step_checked(s, "zslp outpoint lookup", NULL)) ==
+           ZCL_STEP_ROW) {
         out[count].token_id_len = AR_COL_BYTES(s, 0);
         if (out[count].token_id_len == 32)
             AR_READ_BLOB(s, 0, out[count].token_id, 32);
         out[count].amount = AR_COL_INT(s, 1);
         out[count].role = (int)AR_COL_INT(s, 2);
-        out[count].spent = sqlite3_column_type(s, 3) != SQLITE_NULL);
+        out[count].spent = sqlite3_column_type(s, 3) != SQLITE_NULL;
+        count++;
+    }
+    AR_FINALIZE(s);
+    return step == ZCL_STEP_ERROR ? -1 : count;
 }
 
 enum zslp_ledger_outpoint_state zslp_ledger_token_outpoint_state(
@@ -457,6 +467,8 @@ enum zslp_ledger_outpoint_state zslp_ledger_token_outpoint_state(
     }
     struct zslp_outpoint_read rows[2];
     int count = zslp_ledger_read_outpoint(ndb, txid, vout, rows);
+    if (count < 0)
+        return ZSLP_LEDGER_OUTPOINT_ERROR;
     if (count == 0)
         return ZSLP_LEDGER_OUTPOINT_ABSENT;
     if (count != 1 || rows[0].token_id_len != 32 ||

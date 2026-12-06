@@ -772,6 +772,55 @@ static int test_strict_validity_rejections(void)
 
 /* ── Entry point ──────────────────────────────────────────────────── */
 
+static int interrupt_outpoint_lookup(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static bool check_outpoint_lookup_errors(struct node_db *ndb,
+                                         const uint8_t id[32])
+{
+    sqlite3_progress_handler(ndb->db, 1, interrupt_outpoint_lookup, NULL);
+    enum zslp_ledger_outpoint_state state =
+        zslp_ledger_token_outpoint_state(ndb, id, 1, id, 42);
+    sqlite3_progress_handler(ndb->db, 0, NULL, NULL);
+    bool ok = state == ZSLP_LEDGER_OUTPOINT_ERROR;
+    ok &= node_db_exec(ndb, "DROP TABLE zslp_ledger");
+    ok &= zslp_ledger_token_outpoint_state(ndb, id, 1, id, 42) ==
+          ZSLP_LEDGER_OUTPOINT_ERROR;
+    return ok;
+}
+
+static bool check_spend_arguments(struct node_db *ndb, const uint8_t id[32])
+{
+    bool ok = zslp_ledger_record_valid_output(ndb, id, id, 1, 42, NULL, 1,
+                                              ZSLP_LEDGER_TOKEN);
+    ok &= zslp_ledger_mark_valid_spent(ndb, id, 1, id, 2);
+    ok &= !zslp_ledger_mark_valid_spent(ndb, id, 1, NULL, 2);
+    ok &= !zslp_ledger_mark_valid_spent(ndb, NULL, 1, id, 2);
+    ok &= !zslp_ledger_mark_valid_spent(ndb, id, 1, id, -1);
+    ok &= !zslp_ledger_mark_valid_spent(ndb, id, -1, id, 2);
+    ok &= zslp_ledger_token_outpoint_state(ndb, id, 1, id, 42) ==
+          ZSLP_LEDGER_OUTPOINT_SPENT;
+    return ok;
+}
+
+static int test_ledger_outpoint_errors(void)
+{
+    struct node_db ndb;
+    if (!open_in_memory_node_db(&ndb))
+        return 1;
+    uint8_t id[32] = { 1 };
+    bool ok = zslp_ledger_token_outpoint_state(&ndb, id, 1, id, 42) ==
+              ZSLP_LEDGER_OUTPOINT_ABSENT;
+    ok &= check_spend_arguments(&ndb, id);
+    ok &= check_outpoint_lookup_errors(&ndb, id);
+    node_db_close(&ndb);
+    printf("zslp ledger outpoint errors... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int zslp_validity_walk_tests(void);
 
 int test_zslp_ledger(void)
@@ -783,6 +832,7 @@ int test_zslp_ledger(void)
     failures += test_live_hook();
     failures += test_wallet_wide_sweep();
     failures += test_strict_validity_rejections();
+    failures += test_ledger_outpoint_errors();
     failures += zslp_validity_walk_tests();
     return failures;
 }

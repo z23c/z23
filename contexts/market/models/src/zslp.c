@@ -86,7 +86,6 @@ static void zslp_bind_token_key(sqlite3_stmt *s, int blob_pos, int text_pos,
 DEFINE_MODEL_CALLBACKS(zslp_token)
 DEFINE_MODEL_CALLBACKS(zslp_transfer)
 DEFINE_MODEL_CALLBACKS(zslp_balance)
-static bool zslp_token_before_validate(void *record, void *ctx);
 
 static bool zslp_balance_before_validate(void *record, void *ctx)
 {
@@ -96,7 +95,6 @@ static bool zslp_balance_before_validate(void *record, void *ctx)
     return true;
 }
 
-DEFINE_MODEL_BEFORE_VALIDATE_READY(zslp_token, zslp_token_before_validate)
 DEFINE_MODEL_BEFORE_VALIDATE_READY(zslp_balance, zslp_balance_before_validate)
 
 /* ── Token Validation ─────────────────────────────────────────── */
@@ -115,14 +113,6 @@ struct zslp_token_key_record {
     int genesis_height;
     int64_t initial_quantity;
 };
-
-static bool zslp_token_before_validate(void *record, void *ctx)
-{
-    struct zslp_token_key_record *rec = (struct zslp_token_key_record *)record;
-    (void)ctx;
-    model_ascii_upcase(rec->token_id);
-    return true;
-}
 
 bool db_zslp_token_validate_record(const struct zslp_token_record *rec,
                                     struct ar_errors *errors);
@@ -187,6 +177,11 @@ bool db_zslp_token_validate_key(const char *token_key,
 {
     struct zslp_token_key_record rec;
 
+    if (token_key && strlen(token_key) > ZSLP_TOKEN_KEY_MAX) {
+        ar_errors_clear(errors);
+        ar_errors_add(errors, "token_id", "exceeds max length 64");
+        return false;
+    }
     memset(&rec, 0, sizeof(rec));
     if (token_key)
         snprintf(rec.token_id, sizeof(rec.token_id), "%s", token_key);
@@ -227,7 +222,7 @@ bool db_zslp_token_save(struct node_db *ndb, const uint8_t token_id[32],
                          int decimals, const char *document_url,
                          int genesis_height, int64_t initial_quantity)
 {
-    if (!ndb || !ndb->open) return false;
+    if (!ndb || !ndb->open || !token_id) return false;
     struct zslp_token_record rec;
     memcpy(rec.token_id, token_id, 32);
     rec.decimals = decimals;
@@ -277,15 +272,17 @@ bool db_zslp_token_save_key(struct node_db *ndb, const char *token_key,
     struct ar_callbacks *cbs;
     struct zslp_token_key_record rec;
 
-    if (!ndb || !ndb->open || !token_key)
+    if (!ndb || !ndb->open || !token_key ||
+        strlen(token_key) > ZSLP_TOKEN_KEY_MAX)
         return false;
 
     memset(&rec, 0, sizeof(rec));
     snprintf(rec.token_id, sizeof(rec.token_id), "%s", token_key);
+    model_ascii_upcase(rec.token_id);
     rec.decimals = decimals;
     rec.genesis_height = genesis_height;
     rec.initial_quantity = initial_quantity;
-    cbs = zslp_token_callbacks_ready();
+    cbs = db_zslp_token_callbacks();
     if (!ticker || ticker[0] == '\0' || strlen(ticker) > ZSLP_TICKER_MAX) {
         fprintf(stderr, "zslp_token validation FAILED: ticker invalid\n");
         return false;
@@ -323,7 +320,7 @@ bool db_zslp_transfer_save(struct node_db *ndb, const uint8_t txid[32],
                             int tx_type, int64_t amount, int vout,
                             const uint8_t *to_addr)
 {
-    if (!ndb || !ndb->open) return false;
+    if (!ndb || !ndb->open || !txid || !token_id) return false;
     struct zslp_transfer_record rec;
     memcpy(rec.txid, txid, 32);
     memcpy(rec.token_id, token_id, 32);
@@ -401,7 +398,9 @@ bool db_zslp_balance_find(struct node_db *ndb, const char *token_id,
     sqlite3_stmt *s = NULL;
     struct db_zslp_balance lookup;
 
-    if (!ndb || !ndb->open || !token_id || !address || !out)
+    if (!ndb || !ndb->open || !token_id || !address || !out ||
+        strlen(token_id) > ZSLP_TOKEN_KEY_MAX ||
+        strlen(address) > ZSLP_ADDRESS_MAX)
         return false;
 
     memset(&lookup, 0, sizeof(lookup));
@@ -437,7 +436,8 @@ bool db_zslp_token_find(struct node_db *ndb, const char *token_key,
     char lookup[ZSLP_TOKEN_KEY_MAX + 1];
     uint8_t key_bytes[32];
 
-    if (!ndb || !ndb->open || !token_key || !out)
+    if (!ndb || !ndb->open || !token_key || !out ||
+        strlen(token_key) > ZSLP_TOKEN_KEY_MAX)
         return false;
 
     memset(lookup, 0, sizeof(lookup));
@@ -618,7 +618,8 @@ int db_zslp_transfer_list_by_token(struct node_db *ndb, const char *token_key,
     uint8_t key_bytes[32];
     int count = 0;
 
-    if (!ndb || !ndb->open || !token_key || !out || max_out == 0)
+    if (!ndb || !ndb->open || !token_key || !out || max_out == 0 ||
+        strlen(token_key) > ZSLP_TOKEN_KEY_MAX)
         return 0;
 
     memset(lookup, 0, sizeof(lookup));
@@ -684,7 +685,9 @@ bool db_zslp_balance_credit(struct node_db *ndb, const char *token_id,
     struct db_zslp_balance rec;
     struct db_zslp_balance existing;
 
-    if (!ndb || !ndb->open || !token_id || !address || amount <= 0)
+    if (!ndb || !ndb->open || !token_id || !address || amount <= 0 ||
+        strlen(token_id) > ZSLP_TOKEN_KEY_MAX ||
+        strlen(address) > ZSLP_ADDRESS_MAX)
         return false;
 
     memset(&rec, 0, sizeof(rec));
