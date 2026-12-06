@@ -510,10 +510,12 @@ static int ccg_objects(struct ccg_scan *s)
     }
     rc = ccg_walk(s, s->epoch, "", ".o", &rel);
     if (rc == 0) {
+        ccd_map_sort(&rel);
         ccg_select_iw(s, &rel);
         rc = ccg_stale_scan(s, &rel);
     }
     if (rc == 0 && s->older.n > 0) {
+        ccd_map_sort(&s->older);
         ccg_stale_report(s);
         rc = CCG_REPORTED;
     }
@@ -524,6 +526,7 @@ static int ccg_objects(struct ccg_scan *s)
         return 2;
     if (rc != 0)
         return ccg_fatal(s, "out of memory scanning", s->epoch);
+    ccd_map_sort(&s->foreign);
     ccg_foreign_report(s);
     if (s->objs.n < s->cfg->min_objects) {
         ccg_say(s, "check_capability_closure: UNPROVEN " CCG_DASH " %s holds only %zu\n"
@@ -614,6 +617,7 @@ static int ccg_nm(struct ccg_scan *s)
  * add must never leave the unobserved total under-counted. */
 static int ccg_coverage_scan(struct ccg_scan *s)
 {
+    ccd_map_sort(&s->mods.raw);
     for (size_t i = 0; i < s->mods.raw.n; i++) {
         const char *path = s->mods.raw.ent[i].key;
         if (!ccg_is_file(s->root, path))
@@ -661,6 +665,7 @@ static int ccg_coverage_floor(struct ccg_scan *s)
  * the table, even if the table calls it harmless. */
 static void ccg_closure(struct ccg_scan *s)
 {
+    ccd_map_sort(&s->undef);
     for (size_t i = 0; i < s->undef.n; i++) {
         const char *name = s->undef.ent[i].key;
         if (ccd_map_get(&s->defined, name) || ccd_map_get(&s->sym, name))
@@ -786,6 +791,7 @@ static int ccg_symmetry_class(struct ccg_scan *s, const char *path, const char *
 static int ccg_symmetry(struct ccg_scan *s)
 {
     int rc = 0;
+    ccd_map_sort(&s->mods.raw);
     for (size_t i = 0; rc == 0 && i < s->mods.raw.n; i++) {
         const char *path = s->mods.raw.ent[i].key;
         char *raw = zcl_strdup(s->mods.raw.ent[i].val, "ccg_symmetry raw"), *save = NULL;
@@ -911,6 +917,7 @@ static int ccg_sources(const struct ccg_scan *s, struct ccg_list *out)
         return 1;
     if (rc == 0 && out->n == 0)
         rc = ccg_walk(s, s->root, "", ".c", &walked);
+    ccd_map_sort(&walked);
     for (size_t i = 0; rc == 0 && i < walked.n; i++)
         rc = ccg_list_add(out, walked.ent[i].key);
     ccd_map_free(&walked);
@@ -1040,6 +1047,10 @@ int check_capability_closure_run(int argc, char **argv)
     (void)argv;
     if (argc > 0) {
         fputs("usage: build/bin/z23-lint check-capability-closure [--selftest]\n", stderr);
+        return 2;
+    }
+    if (ccd_c_locale() != 0) {
+        fputs("check_capability_closure: FATAL - cannot select the C locale\n", stderr);
         return 2;
     }
     if (cic_repo_root(root, sizeof root) != 0 || lsc_install() != 0)

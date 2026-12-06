@@ -15,14 +15,16 @@ enum { CCD_PATH = 4096, CCD_ERR = CCD_PATH + 256, CCD_NM_BATCH = 512,
 
 enum ccd_os { CCD_LINUX, CCD_DARWIN, CCD_WINDOWS, CCD_OTHER };
 
-/* String-keyed table kept sorted bytewise by key, so iteration is in
- * LC_ALL=C order. Put copies key and value and replaces a known key's value. */
+/* Hashed string-keyed table. Put copies key and value and replaces a known
+ * key's value. Sort before direct entry iteration for LC_ALL=C key order. */
 struct ccd_ent { char *key; char *val; };
-struct ccd_map { struct ccd_ent *ent; size_t n, cap; };
+struct ccd_map { struct ccd_ent *ent; size_t n, cap; size_t *slot, slot_cap; };
 
 int ccd_map_put(struct ccd_map *m, const char *key, const char *val);
 const char *ccd_map_get(const struct ccd_map *m, const char *key);
+void ccd_map_sort(struct ccd_map *m);
 void ccd_map_free(struct ccd_map *m);
+int ccd_c_locale(void);
 
 /* Zero when the declared source is not part of this host's complete epoch. */
 int ccd_coverage_applicable(enum ccd_os os, const char *path);

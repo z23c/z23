@@ -94,6 +94,8 @@ int ccs_scratch(struct ccs_fx *fx)
 {
     const char *tmp = getenv("TMPDIR");
     char parent[512];
+    if (ccd_c_locale() != 0)
+        return -1;
     if (tmp && tmp[0] == '/')
         snprintf(parent, sizeof parent, "%s", tmp);
     else if (cic_repo_root(parent, 400) != 0 || !strcat(parent, "/test-tmp") || csr_mkdirs(parent) != 0)

@@ -16,6 +16,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #endif
+#include <locale.h>
 #include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,40 +45,73 @@ static void *ccd_grow(void *p, size_t *cap, size_t need, size_t elem)
     return q;
 }
 
-static size_t ccd_lower(const struct ccd_map *m, const char *key, int *hit)
+static size_t ccd_hash(const char *key)
 {
-    size_t lo = 0, hi = m->n, mid = 0;
-    for (*hit = 0; lo < hi && !*hit;) {
-        mid = lo + (hi - lo) / 2;
-        int c = strcmp(m->ent[mid].key, key);
-        *hit = c == 0;
-        if (c < 0)
-            lo = mid + 1;
-        else
-            hi = mid;
+    size_t h = (size_t)1469598103934665603ULL;
+    for (; *key; key++)
+        h = (h ^ (unsigned char)*key) * (size_t)1099511628211ULL;
+    return h;
+}
+
+static size_t ccd_slot(const struct ccd_map *m, const char *key)
+{
+    size_t at = ccd_hash(key) & (m->slot_cap - 1);
+    while (m->slot[at]) {
+        size_t i = m->slot[at] - 1;
+        if (strcmp(m->ent[i].key, key) == 0)
+            break;
+        at = (at + 1) & (m->slot_cap - 1);
     }
-    return *hit ? mid : lo;
+    return at;
+}
+
+static void ccd_reindex(struct ccd_map *m)
+{
+    memset(m->slot, 0, m->slot_cap * sizeof *m->slot);
+    for (size_t i = 0; i < m->n; i++) {
+        size_t at = ccd_slot(m, m->ent[i].key);
+        m->slot[at] = i + 1;
+    }
+}
+
+static int ccd_map_grow(struct ccd_map *m)
+{
+    size_t cap = m->slot_cap ? m->slot_cap : 16;
+    size_t zero = 0;
+    if (m->slot_cap && cap > SIZE_MAX / 2)
+        return -1;
+    cap *= m->slot_cap ? 2 : 1;
+    if (cap > SIZE_MAX / sizeof *m->slot)
+        return -1;
+    size_t *slot = ccd_grow(NULL, &zero, cap, sizeof *slot);
+    if (!slot)
+        return -1;
+    free(m->slot);
+    m->slot = slot;
+    m->slot_cap = cap;
+    ccd_reindex(m);
+    return 0;
 }
 
 int ccd_map_put(struct ccd_map *m, const char *key, const char *val)
 {
-    int hit;
-    size_t at = ccd_lower(m, key, &hit);
     char *v = strndup(val, strlen(val));
     if (!v)
         return -1;
-    if (hit) {
-        free(m->ent[at].val);
-        m->ent[at].val = v;
-        return 0;
+    if (m->n) {
+        size_t at = ccd_slot(m, key);
+        if (m->slot[at]) {
+            struct ccd_ent *e = &m->ent[m->slot[at] - 1];
+            free(e->val);
+            e->val = v;
+            return 0;
+        }
     }
-    if (m->n == SIZE_MAX) {
+    if (m->n == SIZE_MAX || (m->n + 1 > m->slot_cap / 2 && ccd_map_grow(m) != 0)) {
         free(v);
         return -1;
     }
     struct ccd_ent *e = m->n < m->cap ? m->ent : ccd_grow(m->ent, &m->cap, m->n + 1, sizeof *e);
-    /* Publish a moved allocation before the next fallible operation. n still
-     * names only complete entries, so cleanup stays valid if strdup fails. */
     if (e)
         m->ent = e;
     char *k = e ? strndup(key, strlen(key)) : NULL;
@@ -85,16 +119,33 @@ int ccd_map_put(struct ccd_map *m, const char *key, const char *val)
         free(v);
         return -1;
     }
-    memmove(e + at + 1, e + at, (m->n++ - at) * sizeof *e);
-    e[at] = (struct ccd_ent){ k, v };
+    size_t at = ccd_slot(m, key);
+    e[m->n] = (struct ccd_ent){ k, v };
+    m->slot[at] = m->n + 1;
+    m->n++;
     return 0;
 }
 
 const char *ccd_map_get(const struct ccd_map *m, const char *key)
 {
-    int hit;
-    size_t at = ccd_lower(m, key, &hit);
-    return hit ? m->ent[at].val : NULL;
+    if (!m->n)
+        return NULL;
+    size_t at = ccd_slot(m, key);
+    return m->slot[at] ? m->ent[m->slot[at] - 1].val : NULL;
+}
+
+static int ccd_ent_cmp(const void *a, const void *b)
+{
+    const struct ccd_ent *ea = a, *eb = b;
+    return strcmp(ea->key, eb->key);
+}
+
+void ccd_map_sort(struct ccd_map *m)
+{
+    if (m->n > 1)
+        qsort(m->ent, m->n, sizeof *m->ent, ccd_ent_cmp);
+    if (m->slot)
+        ccd_reindex(m);
 }
 
 void ccd_map_free(struct ccd_map *m)
@@ -104,7 +155,20 @@ void ccd_map_free(struct ccd_map *m)
         free(m->ent[i].val);
     }
     free(m->ent);
+    free(m->slot);
     *m = (struct ccd_map){ 0 };
+}
+
+int ccd_c_locale(void)
+{
+#ifdef _WIN32
+    if (_putenv_s("LC_ALL", "C") != 0)
+        return -1;
+#else
+    if (setenv("LC_ALL", "C", 1) != 0)
+        return -1;
+#endif
+    return setlocale(LC_ALL, "C") ? 0 : -1;
 }
 
 static const struct { char os; const char *path; } k_ccd_skip[] = {
