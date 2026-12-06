@@ -1427,10 +1427,10 @@ static bool fb_dispatch_more(
 }
 
 static void fb_dispatch_node(
-    struct node_db *ndb, const char *op, const struct json_value *in,
-    struct json_value *result, int64_t now)
+    struct node_db *ndb, struct node_db *node, const char *op,
+    const struct json_value *in, struct json_value *result, int64_t now)
 {
-    if (boot_app_host_rpc_dispatch(ndb, op, in, result, now))
+    if (boot_app_host_rpc_dispatch(node, op, in, result, now))
         return;
     if (strcmp(op, "post") == 0)
         fb_op_post(ndb, in, result, now);
@@ -1451,7 +1451,7 @@ static void fb_dispatch_node(
 }
 
 static bool fb_dispatch_at(
-    struct node_db *ndb, const struct json_value *params, bool help,
+    struct node_db *ndb, struct node_db *node, const struct json_value *params, bool help,
     struct json_value *result, int64_t now)
 {
     const struct json_value *in = NULL;
@@ -1464,10 +1464,10 @@ static bool fb_dispatch_at(
     }
     if (!ndb || !ndb->open) {
         fb_error(result, "NODE_DB_UNAVAILABLE",
-                 "the node database is not open; the board lives in it");
+                 "the fleet board database is not open");
         return true;
     }
-    fb_dispatch_node(ndb, op, in, result, now);
+    fb_dispatch_node(ndb, node, op, in, result, now);
     return true;
 }
 
@@ -1475,7 +1475,7 @@ static bool rpc_fleet_board(
     const struct json_value *params, bool help, struct json_value *result)
 {
     return fb_dispatch_at(
-        app_runtime_node_db(), params, help, result,
+        app_runtime_mesh_db(), app_runtime_node_db(), params, help, result,
         (int64_t)platform_time_wall_time_t());
 }
 
@@ -1484,7 +1484,7 @@ void fb_test_board_dispatch_at(
     struct node_db *ndb, const struct json_value *params,
     struct json_value *result, int64_t now)
 {
-    bool answered = fb_dispatch_at(ndb, params, false, result, now);
+    bool answered = fb_dispatch_at(ndb, ndb, params, false, result, now);
     if (!answered)
         fb_error(result, "TEST_DISPATCH_FAILED", "board dispatch failed");
 }

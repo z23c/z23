@@ -505,6 +505,7 @@ static bool shutdown_persist_runtime_state(struct boot_svc_ctx *svc,
     }
 
     shutdown_persist_progress_store(&ok);
+    if (diagnostics_drained) app_runtime_close_mesh_db();
     shutdown_persist_node_db(svc, diagnostics_drained, &ok);
     printf("[shutdown] stopping DB provider kernel\n");
     boot_stop_db_service_kernel();
@@ -837,6 +838,7 @@ bool boot_offline_persist_runtime(struct node_db *ndb)
         progress_store_close();
     }
     boot_stop_projection_storage();
+    app_runtime_close_mesh_db();
     if (ndb && ndb->open) {
         if (!node_db_sync_flush(ndb) ||
             !node_db_exec(ndb, "PRAGMA synchronous=FULL") ||

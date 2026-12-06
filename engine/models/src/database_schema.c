@@ -8,10 +8,16 @@
  *   The DDL is not a row record, so the validates_* / AR_BEGIN_SAVE
  *   lifecycle does not apply. */
 
+#include "base/hex.h"
 #include "models/database.h"
 #include "models/database_internal.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
+#include "util/ar_step_readonly.h"
+
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -467,4 +473,299 @@ bool create_schema(struct node_db *ndb)
             return false;
     }
     return true;
+}
+
+/* Matches the post rebuild in v82, including the inline-bundle kind range,
+ * then v84/v87/v90 indexes and v93/v94 delivery storage. */
+static const char *const MESH_SCHEMA[] = {
+    "CREATE TABLE mesh_db_meta("
+    "key TEXT PRIMARY KEY,value BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE fleet_board_posts("
+    "id BLOB PRIMARY KEY CHECK(length(id)=32),"
+    "seq INTEGER NOT NULL,"
+    "kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 64),"
+    "created_at INTEGER NOT NULL CHECK(created_at>0),"
+    "ttl INTEGER NOT NULL CHECK(ttl BETWEEN 1 AND 2592000),"
+    "expires_at INTEGER NOT NULL CHECK(expires_at>created_at),"
+    "ref BLOB NOT NULL CHECK(length(ref)=32),"
+    "host_pubkey BLOB NOT NULL CHECK(length(host_pubkey)=32),"
+    "agent TEXT NOT NULL CHECK(length(agent)<=64),"
+    "slug TEXT NOT NULL CHECK(length(slug)<=64),"
+    "title TEXT NOT NULL CHECK(length(title)<=128),"
+    "supersedes BLOB NOT NULL CHECK(length(supersedes)=32),"
+    "receipt TEXT NOT NULL CHECK(length(receipt)<=256),"
+    "text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 16384),"
+    "body_bytes INTEGER NOT NULL CHECK(body_bytes BETWEEN 1 AND 17408),"
+    "signature BLOB NOT NULL CHECK(length(signature)=64),"
+    "chain_prev BLOB NOT NULL CHECK(length(chain_prev)=32),"
+    "chain_hash BLOB NOT NULL CHECK(length(chain_hash)=32),"
+    "received_at INTEGER NOT NULL CHECK(received_at>=0),"
+    "scope INTEGER NOT NULL DEFAULT 0 CHECK(scope BETWEEN 0 AND 2),"
+    "room TEXT NOT NULL DEFAULT '' CHECK(length(room)<=32),"
+    "arrival INTEGER NOT NULL DEFAULT 0 CHECK(arrival>=0))",
+    "CREATE UNIQUE INDEX idx_fleet_board_seq ON fleet_board_posts(seq)",
+    "CREATE UNIQUE INDEX idx_fleet_board_arrival ON fleet_board_posts(arrival)",
+    "CREATE INDEX idx_fleet_board_created ON fleet_board_posts(created_at DESC,id)",
+    "CREATE INDEX idx_fleet_board_ref ON fleet_board_posts(ref,kind)",
+    "CREATE INDEX idx_fleet_board_slug ON fleet_board_posts(slug,created_at DESC,id)",
+    "CREATE INDEX idx_fleet_board_room ON fleet_board_posts(room,created_at DESC,id)",
+    "CREATE INDEX idx_fleet_board_wiki_latest "
+    "ON fleet_board_posts(kind,slug,created_at DESC,id DESC)",
+    "CREATE INDEX idx_fleet_board_app_page "
+    "ON fleet_board_posts(room,scope,kind,created_at DESC,id DESC)",
+    "CREATE TABLE fleet_board_deliveries("
+    "post_id BLOB NOT NULL CHECK(length(post_id)=32),"
+    "peer BLOB NOT NULL CHECK(length(peer)=32),"
+    "verdict INTEGER NOT NULL CHECK(verdict BETWEEN 0 AND 4),"
+    "reason TEXT NOT NULL DEFAULT '' CHECK(length(reason)<=40),"
+    "at INTEGER NOT NULL CHECK(at>=0),"
+    "transport INTEGER NOT NULL DEFAULT 0,"
+    "rtt_plus_one INTEGER NOT NULL DEFAULT 0,"
+    "direct_pushes INTEGER NOT NULL DEFAULT 0,"
+    "tor_pushes INTEGER NOT NULL DEFAULT 0,"
+    "PRIMARY KEY(post_id,peer)) WITHOUT ROWID",
+    "CREATE INDEX idx_fleet_board_deliveries_at ON fleet_board_deliveries(at)",
+    "CREATE TABLE fleet_board_threads("
+    "root_id BLOB PRIMARY KEY CHECK(length(root_id)=32),"
+    "scope INTEGER NOT NULL DEFAULT 0 CHECK(scope BETWEEN 0 AND 2),"
+    "room TEXT NOT NULL DEFAULT '' CHECK(length(room)<=32),"
+    "reply_count INTEGER NOT NULL DEFAULT 0 CHECK(reply_count>=0),"
+    "last_reply_at INTEGER NOT NULL DEFAULT 0 CHECK(last_reply_at>=0),"
+    "updated_at INTEGER NOT NULL DEFAULT 0 CHECK(updated_at>=0)) WITHOUT ROWID",
+    "CREATE INDEX idx_fleet_board_threads_updated "
+    "ON fleet_board_threads(scope,room,last_reply_at DESC,root_id)",
+};
+
+static int mesh_query_int(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *stmt = NULL;
+    int result = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        ar_step_checked(stmt, "mesh database query", NULL) == ZCL_STEP_ROW)
+        result = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+static bool mesh_schema_has_ddl(sqlite3 *db, const char *ddl)
+{
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db,
+        "SELECT 1 FROM main.sqlite_schema WHERE sql=?1", -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, ddl, -1, SQLITE_STATIC) == SQLITE_OK &&
+        ar_step_checked(stmt, "mesh database query", NULL) == ZCL_STEP_ROW;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static bool mesh_schema_apply(struct node_db *mdb, bool fresh)
+{
+    for (size_t i = 0; i < sizeof(MESH_SCHEMA) / sizeof(*MESH_SCHEMA); i++) {
+        bool ok = fresh ? node_db_exec(mdb, MESH_SCHEMA[i])
+                        : mesh_schema_has_ddl(mdb->db, MESH_SCHEMA[i]);
+        if (!ok)
+            LOG_FAIL("db", "mesh database: refused schema object: %s", MESH_SCHEMA[i]);
+    }
+    return true;
+}
+
+bool create_mesh_schema(struct node_db *mdb)
+{
+    if (!node_db_exec(mdb, "BEGIN IMMEDIATE"))
+        return false; // raw-return-ok:node_db_exec logs the SQLite failure
+    int count = mesh_query_int(mdb->db,
+        "SELECT count(*) FROM main.sqlite_schema WHERE sql IS NOT NULL");
+    bool ok = (count == 0 || count == (int)(sizeof(MESH_SCHEMA) / sizeof(*MESH_SCHEMA))) &&
+              mesh_schema_apply(mdb, count == 0) && node_db_exec(mdb, "COMMIT");
+    if (!ok) {
+        (void)node_db_exec(mdb, "ROLLBACK");
+        LOG_FAIL("db", "mesh database: incompatible or unreadable schema");
+    }
+    return true;
+}
+
+static int mesh_legacy_columns(sqlite3 *db, const char *table)
+{
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM nodesrc.sqlite_schema WHERE "
+        "name='%s' AND type<>'table') THEN -1 ELSE "
+        "(SELECT count(*) FROM pragma_table_info('%s','nodesrc')) "
+        "END", table, table);
+    return mesh_query_int(db, sql);
+}
+
+static bool mesh_copy_posts(struct node_db *mdb)
+{
+#define MESH_POST_BASE "id,seq,kind,created_at,ttl,expires_at,ref,host_pubkey," \
+    "agent,slug,title,supersedes,receipt,text,body_bytes,signature," \
+    "chain_prev,chain_hash,received_at"
+    const char *tail;
+    switch (mesh_legacy_columns(mdb->db, "fleet_board_posts")) {
+    case 0: return true;
+    case 19: tail = "0,'',seq"; break;
+    case 21: tail = "scope,room,seq"; break;
+    case 22: tail = "scope,room,arrival"; break;
+    default: LOG_FAIL("db", "mesh backfill: unsupported legacy posts schema");
+    }
+    char sql[768];
+    snprintf(sql, sizeof(sql),
+        "INSERT INTO main.fleet_board_posts(" MESH_POST_BASE ",scope,room,arrival) "
+        "SELECT " MESH_POST_BASE ",%s FROM nodesrc.fleet_board_posts ORDER BY seq", tail);
+#undef MESH_POST_BASE
+    return node_db_exec(mdb, sql);
+}
+
+static bool mesh_copy_deliveries(struct node_db *mdb)
+{
+#define MESH_DELIVERY_BASE "post_id,peer,verdict,reason,at"
+#define MESH_DELIVERY_EXTRA "transport,rtt_plus_one,direct_pushes,tor_pushes"
+    switch (mesh_legacy_columns(mdb->db, "fleet_board_deliveries")) {
+    case 0: return true;
+    case 5: return node_db_exec(mdb,
+        "INSERT INTO main.fleet_board_deliveries(" MESH_DELIVERY_BASE ") "
+        "SELECT " MESH_DELIVERY_BASE " FROM nodesrc.fleet_board_deliveries");
+    case 9: return node_db_exec(mdb,
+        "INSERT INTO main.fleet_board_deliveries(" MESH_DELIVERY_BASE "," MESH_DELIVERY_EXTRA ") "
+        "SELECT " MESH_DELIVERY_BASE "," MESH_DELIVERY_EXTRA " FROM nodesrc.fleet_board_deliveries");
+    default: LOG_FAIL("db", "mesh backfill: unsupported legacy deliveries schema");
+    }
+#undef MESH_DELIVERY_BASE
+#undef MESH_DELIVERY_EXTRA
+}
+
+static bool mesh_copy_threads(struct node_db *mdb)
+{
+#define MESH_THREAD_COLUMNS "root_id,scope,room,reply_count,last_reply_at,updated_at"
+    switch (mesh_legacy_columns(mdb->db, "fleet_board_threads")) {
+    case 0: return true;
+    case 6: return node_db_exec(mdb,
+        "INSERT INTO main.fleet_board_threads(" MESH_THREAD_COLUMNS ") "
+        "SELECT " MESH_THREAD_COLUMNS " FROM nodesrc.fleet_board_threads");
+    default: LOG_FAIL("db", "mesh backfill: unsupported legacy threads schema");
+    }
+#undef MESH_THREAD_COLUMNS
+}
+
+static void mesh_source_uri(const char *path, char *uri)
+{
+    memcpy(uri, "file:", 5);
+    uri += 5;
+#ifdef _WIN32
+    if (path[0] && path[1] == ':') {
+        memcpy(uri, "///", 3);
+        uri += 3;
+    }
+#endif
+    /* Caller reserves three bytes for every source byte. Escape percent as
+     * well so SQLite cannot decode path bytes as part of an injected URI. */
+    while (*path) {
+        unsigned char c = (unsigned char)*path++;
+#ifdef _WIN32
+        if (c == '\\')
+            c = '/';
+#endif
+        if (c == '?' || c == '#' || c == '%') {
+            *uri++ = '%';
+            zcl_hex_encode(&c, 1, uri);
+            uri += 2;
+            continue;
+        }
+        *uri++ = (char)c;
+    }
+    memcpy(uri, "?mode=ro", sizeof("?mode=ro"));
+}
+
+static bool mesh_attach_source(sqlite3 *db, const char *uri)
+{
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, "ATTACH DATABASE ?1 AS nodesrc", -1,
+                                &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, uri, -1, SQLITE_STATIC) == SQLITE_OK &&
+              ar_step_checked(stmt, "mesh backfill attach", NULL) == ZCL_STEP_DONE;
+    sqlite3_finalize(stmt);
+    if (!ok)
+        LOG_WARN("db", "mesh backfill: read-only node.db attach failed: %s",
+                 sqlite3_errmsg(db));
+    return ok;
+}
+
+static bool mesh_copy_and_stamp(struct node_db *mdb, bool attached)
+{
+    if (!node_db_exec(mdb, "BEGIN IMMEDIATE"))
+        return false; // raw-return-ok:node_db_exec logs the SQLite failure
+    /* A legacy chain cannot safely be merged with independently written rows.
+     * Plain INSERT also makes every constraint failure roll back the batch. */
+    bool empty = mesh_query_int(mdb->db,
+        "SELECT NOT (EXISTS(SELECT 1 FROM main.fleet_board_posts) OR "
+        "EXISTS(SELECT 1 FROM main.fleet_board_deliveries) OR "
+        "EXISTS(SELECT 1 FROM main.fleet_board_threads))") == 1;
+    if (!empty)
+        LOG_WARN("db", "mesh backfill: unstamped destination is not empty or unreadable");
+    bool ok = empty &&
+        (!attached || (mesh_copy_posts(mdb) && mesh_copy_deliveries(mdb) &&
+                       mesh_copy_threads(mdb))) &&
+        node_db_exec(mdb, "INSERT INTO main.mesh_db_meta(key,value) "
+                          "VALUES('node_db_backfill_v1',X'01')") &&
+        node_db_exec(mdb, "COMMIT");
+    if (!ok)
+        (void)node_db_exec(mdb, "ROLLBACK");
+    return ok;
+}
+
+bool mesh_db_backfill_from_node_db(struct node_db *mdb, const char *datadir)
+{
+    int stamped = mesh_query_int(mdb->db,
+        "SELECT COALESCE((SELECT CASE WHEN value=X'01' THEN 1 ELSE -1 END "
+        "FROM main.mesh_db_meta WHERE key='node_db_backfill_v1'),0)");
+    if (stamped != 0)
+        return stamped == 1;
+    char path[sizeof(mdb->path)];
+    int len = snprintf(path, sizeof(path), "%s/node.db", datadir);
+    if (len < 0 || (size_t)len >= sizeof(path))
+        LOG_FAIL("db", "mesh backfill: node.db path is too long");
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (errno == ENOENT)
+            return mesh_copy_and_stamp(mdb, false);
+        LOG_FAIL("db", "mesh backfill: cannot stat node.db: %s", strerror(errno));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0)
+        LOG_FAIL("db", "mesh backfill: expected a nonempty regular node.db");
+    char uri[3 * sizeof(path) + 24];
+    mesh_source_uri(path, uri);
+    if (!mesh_attach_source(mdb->db, uri))
+        return false; // raw-return-ok:mesh_attach_source logs the refusal
+    bool copied = mesh_copy_and_stamp(mdb, true);
+    return node_db_exec(mdb, "DETACH DATABASE nodesrc") && copied;
+}
+
+bool mesh_db_configure(struct node_db *mdb, bool memory)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_busy_timeout(mdb->db, ZCL_NODE_DB_BUSY_TIMEOUT_MS) != SQLITE_OK)
+        LOG_FAIL("db", "mesh database: cannot set busy timeout");
+    bool row = sqlite3_prepare_v2(mdb->db, "PRAGMA journal_mode=WAL",
+                                  -1, &stmt, NULL) == SQLITE_OK &&
+               ar_step_checked(stmt, "mesh database query", NULL) == ZCL_STEP_ROW;
+    const char *mode = row ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+    bool configured = mode && strcmp(mode, memory ? "memory" : "wal") == 0;
+    sqlite3_finalize(stmt);
+    if (!configured)
+        LOG_FAIL("db", "mesh database: cannot establish journal mode");
+    return node_db_exec(mdb,
+        "PRAGMA synchronous=NORMAL;PRAGMA cache_size=-4096;PRAGMA mmap_size=0;"
+        "PRAGMA wal_autocheckpoint=1000;PRAGMA journal_size_limit=16777216;"
+        "PRAGMA temp_store=MEMORY;PRAGMA foreign_keys=ON");
+}
+
+void mesh_db_close(struct node_db *mdb)
+{
+    if (mdb && mdb->open) {
+        int rc = sqlite3_wal_checkpoint_v2(mdb->db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                          NULL, NULL);
+        if (rc != SQLITE_OK)
+            LOG_WARN("db", "mesh database: truncate checkpoint failed (%d)", rc);
+    }
+    node_db_close(mdb);
 }

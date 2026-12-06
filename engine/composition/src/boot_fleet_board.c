@@ -96,7 +96,7 @@ void boot_fleet_board_wire(struct boot_svc_ctx *svc)
     /* Outside the lock: this reads the board store and may mint a
      * grant, and neither belongs under a lock the frame path takes.
      * Once per wire, at boot, before a single frame is served. */
-    size_t held = boot_fleet_board_grandfather(app_runtime_node_db());
+    size_t held = boot_fleet_board_grandfather(app_runtime_mesh_db());
     if (held)
         LOG_INFO("fleet.board",
                  "role bootstrap: %zu key(s) this node already stores"
@@ -479,7 +479,7 @@ bool boot_fleet_board_inventory_cursor_commit_for_testing(
 static struct node_db *fleet_board_db(void)
 {
     fleet_board_lock();
-    struct node_db *ndb = s_svc ? s_svc->node_db : NULL;
+    struct node_db *ndb = s_svc ? (s_svc->mesh_db ? s_svc->mesh_db : s_svc->node_db) : NULL;
     zcl_mutex_unlock(&s_lock);
     return ndb && ndb->open ? ndb : NULL;
 }

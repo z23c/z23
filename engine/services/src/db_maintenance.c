@@ -413,37 +413,20 @@ static struct db_service *dbm_board_writer_for(struct node_db *db)
     return db_service_node_db(svc) == db ? svc : NULL;
 }
 
-/* The fleet-board reclaim leg. The model owns the whole operation — board
- * write lock, one transaction, delete then re-chain — so this service only
- * decides WHEN it runs and says what it took back.
- *
- * WHERE it runs is not this thread. The pass opens a node-wide transaction,
- * and node.db admits exactly one; running it on the maintenance thread would
- * put that transaction beside the reducer's own, so a block-connect
- * node_db_begin() landing mid-pass would fail and fail the block with it.
- * The pass goes through the same serialized DB-service writer every other
- * off-reducer node.db writer uses, which is what makes "one transaction at a
- * time" a property of the thread rather than a race between two checks.
- *
- * try_ (not run_) because the writer is the reducer's thread too: a pass
- * that would have to queue behind block-connect jobs yields instead of
- * holding this service's lock for that queue, and the next tick still finds
- * the op due.
- *
- * Two different not-ok answers, kept apart. A leg that failed is a
- * maintenance failure and is reported as one: a reclaim that never runs is
- * exactly the drift the board's resident quota would rather not carry. But
- * a busy writer, or another transaction already open, is the node's own
- * writers doing their job — an every-syncing-node event, not a fault — so it
- * sets `*deferred` and the tick yields. Counting that as a failure would
- * latch this service's health at not-ok for the life of the process on any
- * node that is catching up. */
+/* The mesh store owns its transaction independently. A legacy fixture using
+ * node.db still yields to its serialized service writer when one is present. */
+static struct node_db *dbm_board_db(struct node_db *db)
+{
+    return db == app_runtime_node_db() ? app_runtime_mesh_db() : db;
+}
+
 static bool dbm_run_board_reclaim(struct node_db *db, int64_t *removed_out,
                                   bool *deferred, char *err, size_t errsz)
 {
     struct dbm_board_reclaim_ctx c = {
         .ran = false, .removed = 0, .verdict = FLEET_BOARD_RECLAIM_FAILED,
     };
+    db = dbm_board_db(db);
     struct db_service *svc = dbm_board_writer_for(db);
 
     if (svc)
@@ -561,8 +544,7 @@ static bool dbm_defer_for_catchup_locked(const char *op)
 /* The board reclaim owns the whole transaction it needs, so it cannot run
  * inside somebody else's. Asked here, before the op starts, so the ordinary
  * case yields without emitting a start it will never finish. This is a hint,
- * not the guard: the pass itself runs on the serialized DB-service writer
- * and asks again there, on the one thread that can answer without racing.
+ * not the guard: the model checks again under the board write lock.
  * Like the catchup yield above, a deferral leaves the last-run stamp
  * untouched, so the next tick still finds the op due. */
 static bool dbm_defer_for_open_txn(struct node_db *db, const char *op)
@@ -570,7 +552,7 @@ static bool dbm_defer_for_open_txn(struct node_db *db, const char *op)
     if (strcmp(op, DBM_OP_BOARD_RECLAIM) != 0)
         return false;
     struct node_db_status st;
-    node_db_get_status(db, &st);
+    node_db_get_status(dbm_board_db(db), &st);
     if (!st.tx_open)
         return false;
     LOG_INFO("db_maintenance",

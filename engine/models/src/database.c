@@ -30,6 +30,10 @@
  * the cached INSERT below and tx_index.c's binder cannot disagree. */
 #include "models/def/tx_index_fields.def"
 #include <errno.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1405,3 +1409,92 @@ bool node_db_close_checked(struct node_db *ndb)
 
 /* node_db_state_*, node_db_schema_version, and node_db_migrate live
  * in database_migrate.c (the KV store + migration runner). */
+#ifndef _WIN32
+static bool mesh_private_file(const char *path, bool create)
+{
+    int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = open(path, create ? flags | O_CREAT : flags, 0600);
+    if (fd < 0)
+        return !create && errno == ENOENT;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1 && fchmod(fd, 0600) == 0;
+    return close(fd) == 0 && ok;
+}
+#else
+static bool mesh_private_file(const char *path, bool create)
+{
+    int flags = _O_RDWR | _O_BINARY | _O_NOINHERIT;
+    int fd = _open(path, create ? flags | _O_CREAT : flags, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+        return !create && errno == ENOENT;
+    return _close(fd) == 0;
+}
+#endif
+static bool mesh_private_family(const char *path)
+{
+    char sidecar[sizeof(((struct node_db *)0)->path) + 4];
+    snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
+    if (!mesh_private_file(sidecar, false))
+        return false; // raw-return-ok:mesh_open_handle logs the failed permission check
+    snprintf(sidecar, sizeof(sidecar), "%s-shm", path);
+    return mesh_private_file(sidecar, false) && mesh_private_file(path, true);
+}
+static bool mesh_open_handle(struct node_db *mdb, const char *path, bool create)
+{
+    *mdb = (struct node_db){.lifetime_owner_lease_slot = -1};
+    if (!db_open_store_identity(mdb, path))
+        LOG_FAIL("db", "mesh database: invalid path");
+    node_db_state_init(mdb);
+    if (!db_open_join_owner_lease(mdb, false, create ? "mesh_db.canonical" : "mesh_db.writer"))
+        return node_db_open_abort(mdb);
+    if (create && strcmp(path, ":memory:") != 0 && !mesh_private_family(path)) {
+        LOG_WARN("db", "mesh database: cannot secure database family at %s", mdb->path);
+        return node_db_open_abort(mdb);
+    }
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW;
+    if (create)
+        flags |= SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+    struct db_lifetime_scope scope;
+    db_lifetime_scope_enter(&scope, mdb->lifetime_owner, DB_LIFETIME_HANDLE_OWNER, 0);
+    int rc = sqlite3_open_v2(mdb->path, &mdb->db, flags, NULL);
+    mdb->lifetime_generation = db_lifetime_scope_generation();
+    db_lifetime_scope_leave(&scope);
+    if (rc != SQLITE_OK) {
+        LOG_WARN("db", "mesh database: open failed (%d) at %s", rc, mdb->path);
+        return node_db_open_abort(mdb);
+    }
+    mdb->open = true;
+    return true;
+}
+bool mesh_db_open_writer(struct node_db *mdb, const char *path)
+{
+    if (!mesh_open_handle(mdb, path, false))
+        return false; // raw-return-ok:mesh_open_handle logs the open failure
+    if (sqlite3_busy_timeout(mdb->db, 0) != SQLITE_OK ||
+        !node_db_exec(mdb, "PRAGMA mmap_size=0")) {
+        node_db_close(mdb);
+        return false;
+    }
+    zcl_db_txn_trace_register(mdb->db, "mesh_db.writer");
+    return true;
+}
+bool mesh_db_open(struct node_db *mdb, const char *datadir)
+{
+    if (!datadir || !datadir[0]) LOG_FAIL("db", "mesh database: missing datadir");
+    bool memory = strcmp(datadir, ":memory:") == 0;
+    char path[sizeof(mdb->path)];
+    int len = snprintf(path, sizeof(path), "%s%s", datadir, memory ? "" : "/mesh.db");
+    if (len < 0 || (size_t)len >= sizeof(path))
+        LOG_FAIL("db", "mesh database: path too long");
+    if (!mesh_open_handle(mdb, path, true))
+        return false; // raw-return-ok:mesh_open_handle logs the open failure
+    if (!mesh_db_configure(mdb, memory) || !create_mesh_schema(mdb) ||
+        (!memory && !mesh_db_backfill_from_node_db(mdb, datadir))) {
+        node_db_close(mdb);
+        return false;
+    }
+    db_register_all_validators();
+    zcl_db_txn_trace_register(mdb->db, "mesh_db");
+    return true;
+}

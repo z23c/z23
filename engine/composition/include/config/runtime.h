@@ -19,6 +19,7 @@ struct coins_view_cache;
 
 struct app_runtime_context {
     struct db_service *db_service;
+    struct node_db *mesh_db;
     struct snapshot_sync_service *snapshot_sync;
     struct tx_mempool *mempool;
     struct wallet *wallet;
@@ -42,6 +43,9 @@ void app_runtime_set_current(struct app_runtime_context *runtime);
 
 struct db_service *app_runtime_db_service(void);
 struct node_db *app_runtime_node_db(void);
+struct node_db *app_runtime_mesh_db(void);
+bool app_runtime_open_mesh_db(struct app_runtime_context *rt, const char *datadir);
+void app_runtime_close_mesh_db(void);
 bool app_runtime_node_db_handle_open(const struct node_db *ndb);
 /* Like state_set, but refuses admission behind an occupied DB worker.
  * An admitted write still waits for its own storage operation. */

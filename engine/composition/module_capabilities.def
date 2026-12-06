@@ -304,6 +304,7 @@ ZCL_MODULE_CAPABILITY("engine/models/src/database_modes.c", CAP_CLOCK|CAP_FS_REA
 ZCL_MODULE_CAPABILITY("engine/models/src/database_progress.c", CAP_NONE, "registers callbacks on a SQLite connection through the harmless progress-handler call; no file, clock or process access")
 ZCL_MODULE_CAPABILITY("engine/models/src/database_owner_lease.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/database_runtime_ops.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("engine/models/src/database_schema.c", CAP_FS_READ|CAP_CLOCK|CAP_FS_WRITE, "Checks and reads legacy node.db and initializes, backfills and checkpoints mesh.db")
 ZCL_MODULE_CAPABILITY("engine/models/src/database_schema_preflight.c", CAP_FS_READ|CAP_CLOCK|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/db_txn.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/explorer/models/src/explorer_index.c", CAP_FS_WRITE|CAP_FS_READ, "")

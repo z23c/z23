@@ -18,6 +18,7 @@
 #include <stddef.h>
 
 static struct app_runtime_context *g_current_runtime = NULL;
+static struct node_db g_mesh_db;
 
 void app_runtime_set_current(struct app_runtime_context *runtime)
 {
@@ -285,4 +286,27 @@ static void app_runtime_register_lib_ports(void)
 {
     node_db_runtime_port_set(&g_node_db_runtime_port);
     process_block_set_activation_controller(boot_activation_controller);
+}
+
+struct node_db *app_runtime_mesh_db(void)
+{
+    /* A configured handle remains authoritative after it closes. */
+    if (g_current_runtime && g_current_runtime->mesh_db)
+        return g_current_runtime->mesh_db;
+    return app_runtime_node_db();
+}
+
+bool app_runtime_open_mesh_db(struct app_runtime_context *rt, const char *datadir)
+{
+    if (!g_mesh_db.open && !mesh_db_open(&g_mesh_db, datadir))
+        return false;
+    rt->mesh_db = &g_mesh_db;
+    app_runtime_set_current(rt);
+    return true;
+}
+
+void app_runtime_close_mesh_db(void)
+{
+    if (g_mesh_db.open)
+        mesh_db_close(&g_mesh_db);
 }

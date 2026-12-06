@@ -93,7 +93,7 @@ static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
                      "role, held-id, quota). Discovery's only write path.");
         return true;
     }
-    struct node_db *ndb = app_runtime_node_db();
+    struct node_db *ndb = app_runtime_mesh_db();
     if (!ndb || !app_runtime_node_db_handle_open(ndb)) {
         fb_error(result, "NODE_DB_UNAVAILABLE",
                  "the node database is not open; the board lives in it");

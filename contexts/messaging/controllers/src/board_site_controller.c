@@ -621,7 +621,7 @@ static size_t bs_apps_route(const char *method, const char *path,
     const char *missing = "{\"schema\":\"zcl.board_apps.v1\",\"error\":\"not_found\"}";
     if (!bs_apps_request(method, path, route, rlen, body_len, &head, &id))
         return bs_apps_response("404 Not Found", missing, head, response, response_max);
-    return bs_apps_reply(app_runtime_node_db(), id, head, response, response_max);
+    return bs_apps_reply(app_runtime_mesh_db(), id, head, response, response_max);
 }
 enum bs_single_state { BS_SINGLE_UNAVAILABLE, BS_SINGLE_EMPTY, BS_SINGLE_READY };
 static bool bs_single_target(const struct fleet_board_post *post, const char *id)
@@ -686,12 +686,11 @@ static size_t bs_html_route(const char *method, const char *route,
         return bs_simple_error("405 Method Not Allowed", "Read-only board",
                                "use GET or HEAD", response, response_max);
 
-    struct node_db *ndb = app_runtime_node_db();
+    struct node_db *ndb = app_runtime_mesh_db();
     if (!ndb || !ndb->open)
         return bs_simple_error("503 Service Unavailable",
                                "Board unavailable",
-                               "the node database is not open; the board "
-                               "lives in it",
+                               "the fleet board database is not open",
                                response, response_max);
 
     if (bs_path_eq(route, "/board") || bs_path_eq(route, "/board/"))

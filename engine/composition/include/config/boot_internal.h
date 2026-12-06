@@ -314,6 +314,7 @@ struct boot_svc_ctx {
     struct gen_context *gen;
     struct wallet_sqlite *wallet_sqlite;
     struct node_db *node_db;
+    struct node_db *mesh_db;
     struct db_service *db_service;
     struct metrics_context *metrics;
     _Atomic bool *running;

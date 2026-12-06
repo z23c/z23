@@ -486,6 +486,7 @@ static void boot_step_build_svc_ctx(struct app_context *ctx,
         .gen = &g_gen,
         .wallet_sqlite = &g_wallet_sqlite,
         .node_db = &g_node_db,
+        .mesh_db = g_boot_runtime.mesh_db,
         .db_service = &g_db_service,
         .metrics = &g_metrics,
         .running = &g_running,
@@ -1071,7 +1072,6 @@ static bool boot_db_worker_service_start(void *ctx)
 {
     (void)ctx;
     if (db_service_start(&g_db_service)) {
-        memset(&g_boot_runtime, 0, sizeof(g_boot_runtime));
         g_boot_runtime.db_service = &g_db_service;
         app_runtime_set_current(&g_boot_runtime);
         return true;
@@ -1202,6 +1202,7 @@ static bool boot_seq_open_node_db(struct app_context *ctx)
 #endif
         int migrate_rc = node_db_migrate(&g_node_db, ctx->datadir);
         if (!boot_node_db_migration_accept(&g_node_db, migrate_rc)) return false;
+        if (!app_runtime_open_mesh_db(&g_boot_runtime, ctx->datadir)) return false;
         process_block_set_node_db(&g_node_db);
         if (!db_service_is_started(&g_db_service)) {
             if (!boot_step_start_db_service()) {

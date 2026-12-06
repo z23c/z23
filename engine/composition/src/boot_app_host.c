@@ -10,6 +10,7 @@
 #include "json/json.h"
 #include "models/app_host_intent.h"
 #include "models/database.h"
+#include "config/runtime.h"
 #include "models/fleet_board_post.h"
 #include "util/sync.h"
 #include "vcs/bundle_carry.h"
@@ -176,6 +177,12 @@ static bool host_same_binding(const struct app_host_binding *a,
         !strcmp(a->carrier_root, b->carrier_root) && !strcmp(a->sha256, b->sha256);
 }
 
+static struct node_db *host_board_db(struct node_db *db)
+{
+    struct node_db *mesh = app_runtime_mesh_db();
+    return mesh && db == app_runtime_node_db() ? mesh : db;
+}
+
 static bool host_source_offer(struct node_db *db,
                               const struct boot_app_host_plan *plan, int64_t now)
 {
@@ -185,7 +192,7 @@ static bool host_source_offer(struct node_db *db,
     char expected[ZCL_APP_OFFER_TEXT_MAX + 1u], actual[ZCL_APP_OFFER_TEXT_MAX + 1u];
     return zcl_hex_decode_lower(plan->post_id, id, sizeof(id)) &&
         zcl_hex_decode_lower(plan->post_host, host, sizeof(host)) &&
-        db_fleet_board_post_lookup_checked(db, id, &row) == FLEET_BOARD_LOOKUP_FOUND &&
+        db_fleet_board_post_lookup_checked(host_board_db(db), id, &row) == FLEET_BOARD_LOOKUP_FOUND &&
         row.post.kind == FLEET_BOARD_KIND_OFFER && row.post.scope == FLEET_BOARD_SCOPE_PUBLIC &&
         !strcmp(row.post.room, "apps") && !memcmp(row.post.host_pubkey, host, sizeof(host)) &&
         fleet_board_post_check_time(&row.post, now) == FLEET_BOARD_OK &&
@@ -443,7 +450,7 @@ static enum fleet_board_lookup_status host_lookup(struct node_db *db,
     if (s_host_test_hooks && s_host_test_hooks->lookup)
         return (enum fleet_board_lookup_status)s_host_test_hooks->lookup(s_host_test_hooks->context, db, id, out);
 #endif
-    return db_fleet_board_post_lookup_checked(db, id, out);
+    return db_fleet_board_post_lookup_checked(host_board_db(db), id, out);
 }
 
 static void host_announce(const uint8_t id[32])
@@ -647,7 +654,12 @@ static enum boot_app_host_result host_due_snapshot(struct node_db *db, int64_t n
 
 static bool host_prepare_writer(struct node_db *db, struct node_db *writer)
 {
-    if (!db->path[0] || !node_db_open_existing_runtime(writer, db->path, "app_host.renew")) return false;
+    struct node_db *board = host_board_db(db);
+    if (!board->open || !board->path[0]) return false;
+    bool opened = board == db
+        ? node_db_open_existing_runtime(writer, board->path, "app_host.renew")
+        : mesh_db_open_writer(writer, board->path);
+    if (!opened) return false;
     if (sqlite3_busy_timeout(writer->db, 0) == SQLITE_OK) {
         db_fleet_board_post_prepare_nowait(); return true;
     }

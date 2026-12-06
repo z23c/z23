@@ -135,6 +135,13 @@ struct node_db {
  * one-time-per-process boot open. Creates all tables/indexes if absent. */
 bool node_db_open(struct node_db *ndb, const char *path);
 
+/* Open mesh.db and copy legacy board rows once through a read-only attach. */
+bool mesh_db_open(struct node_db *mdb, const char *datadir);
+/* Open an existing mesh board writer with no busy wait. */
+bool mesh_db_open_writer(struct node_db *mdb, const char *path);
+/* Truncate the mesh WAL and close the canonical handle. */
+void mesh_db_close(struct node_db *mdb);
+
 /* Run the same boot ceremony with progress on stderr for command output. */
 bool node_db_open_command(struct node_db *ndb, const char *path);
 /* Stream choice is scoped to the calling thread during the ceremony. */

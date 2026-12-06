@@ -36,6 +36,7 @@
 #include "net/v2_identity.h"
 #include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
+#include "crypto/sha256.h"
 #include "models/database.h"
 #include "models/fleet_board_post.h"
 #include "models/fleet_board_delivery.h"
@@ -58,6 +59,7 @@
 #include "platform/environment_compat.h"
 #include "platform/private_directory.h"
 #include "util/thread_registry.h"
+#include "util/ar_step_readonly.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
 #include "test/fleet_board_two_node_fixture.h"
@@ -75,6 +77,7 @@
 #include "base/serialize_le.h"
 #include "vcs/zcode_dht_delegation.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -82,6 +85,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int test_fleet_board_wire_arguments(void)
@@ -21088,6 +21092,261 @@ static int test_fleet_board_menu_from_ops(void)
     return failures;
 }
 
+static bool fb_mesh_hash(const char *path, uint8_t digest[32])
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    struct sha256_ctx hash;
+    uint8_t bytes[4096];
+    size_t count;
+    sha256_init(&hash);
+    while ((count = fread(bytes, 1, sizeof(bytes), file)) != 0)
+        sha256_write(&hash, bytes, count);
+    bool ok = !ferror(file);
+    fclose(file);
+    sha256_finalize(&hash, digest);
+    return ok;
+}
+
+static bool fb_mesh_sign(struct fleet_board_post *post,
+                         uint8_t kind, const char *text, uint64_t at)
+{
+    uint8_t seed[32], key[32];
+    fb_test_identity(19, seed, key);
+    if (kind == FLEET_BOARD_KIND_BUNDLE)
+        fb_test_bundle(post, text, at);
+    else
+        fb_test_compose(post, kind, "mesh-test", text, at, 100);
+    if (kind == FLEET_BOARD_KIND_WIKI) {
+        snprintf(post->slug, sizeof(post->slug), "%s", "mesh-durable");
+        snprintf(post->title, sizeof(post->title), "%s", "Mesh durable");
+        snprintf(post->receipt, sizeof(post->receipt), "%s", "mesh-test-receipt");
+    }
+    return fleet_board_post_sign(post, seed, key) == FLEET_BOARD_OK;
+}
+
+static bool fb_mesh_post(struct node_db *db, struct fleet_board_post *post,
+                         uint8_t kind, const char *text, uint64_t at)
+{
+    return fb_mesh_sign(post, kind, text, at) &&
+           db_fleet_board_post_ingest(db, post, (int64_t)at, NULL) == FLEET_BOARD_OK;
+}
+
+static bool fb_mesh_delivery(struct node_db *db, const uint8_t id[32])
+{
+    struct db_fleet_board_delivery row = {
+        .peer = {7}, .verdict = FLEET_BOARD_DELIVERY_STORED, .at = 1002,
+        .reason = "stored"
+    };
+    memcpy(row.post_id, id, 32);
+    return db_fleet_board_delivery_save(db, &row);
+}
+
+static bool fb_mesh_private(const char *path)
+{
+#ifdef _WIN32
+    (void)path;
+    return true;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && (st.st_mode & 0777) == 0600;
+#endif
+}
+
+static bool fb_mesh_wal_mode(sqlite3 *db)
+{
+    sqlite3_stmt *stmt = NULL;
+    bool row = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &stmt, NULL) == SQLITE_OK &&
+               AR_STEP_ROW_READONLY(stmt) == SQLITE_ROW;
+    const char *mode = row ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+    bool ok = mode && strcmp(mode, "wal") == 0;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static bool fb_mesh_wal_empty(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? st.st_size == 0 : errno == ENOENT;
+}
+
+static int test_mesh_db_isolates_board_writes_from_node_db_wal(void)
+{
+    int failures = 0;
+    struct node_db node = {0}, mesh = {0};
+    TEST("fleet board: mesh writes and reclaim leave node database bytes unchanged") {
+        char dir[256], path[320], mesh_path[320], node_wal[320], mesh_wal[320];
+        uint8_t before[32], after[32];
+        test_make_tmpdir(dir, sizeof(dir), "fleet_board", "mesh-isolation");
+        snprintf(path, sizeof(path), "%s/node.db", dir);
+        snprintf(mesh_path, sizeof(mesh_path), "%s/mesh.db", dir);
+        snprintf(node_wal, sizeof(node_wal), "%s/node.db-wal", dir);
+        snprintf(mesh_wal, sizeof(mesh_wal), "%s/mesh.db-wal", dir);
+        ASSERT(node_db_open(&node, path));
+        ASSERT(node_db_migrate(&node, dir) >= 0);
+        ASSERT_EQ(sqlite3_wal_checkpoint_v2(node.db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                            NULL, NULL), SQLITE_OK);
+        ASSERT(fb_mesh_wal_empty(node_wal));
+        struct stat before_stat, after_stat;
+        ASSERT_EQ(stat(path, &before_stat), 0);
+        int changes = sqlite3_total_changes(node.db);
+        ASSERT(fb_mesh_hash(path, before));
+#ifndef _WIN32
+        ASSERT_EQ(symlink("node.db", mesh_path), 0);
+        ASSERT(!mesh_db_open(&mesh, dir));
+        ASSERT_EQ(unlink(mesh_path), 0);
+#endif
+        ASSERT(mesh_db_open(&mesh, dir));
+        ASSERT(fb_mesh_private(mesh_path));
+        ASSERT(fb_mesh_wal_mode(mesh.db));
+        struct db_service service = {.node_db = &node, .started = true};
+        struct app_runtime_context runtime = {.db_service = &service, .mesh_db = &mesh};
+        app_runtime_set_current(&runtime);
+        struct node_db *board = app_runtime_mesh_db();
+        ASSERT(board == &mesh);
+        ASSERT(node_db_begin_immediate(&node));
+        struct fleet_board_post note, wiki;
+        ASSERT(fb_mesh_post(board, &note, FLEET_BOARD_KIND_NOTE, "expires", 1000));
+        ASSERT(fb_mesh_sign(&wiki, FLEET_BOARD_KIND_WIKI, "durable", 1001));
+        struct db_fleet_board_post written;
+        enum fleet_board_result refusal;
+        ASSERT_EQ(db_fleet_board_wiki_write(board, &wiki, NULL, 1001, &written, &refusal),
+                  FLEET_WIKI_WRITE_OK);
+        ASSERT(fb_mesh_delivery(board, wiki.id));
+        int64_t removed = 0, checked = 0;
+        ASSERT_EQ(db_fleet_board_reclaim_expired(board, 2000, &removed),
+                  FLEET_BOARD_RECLAIM_DONE);
+        ASSERT_EQ(removed, 1);
+        ASSERT(!db_fleet_board_have(&mesh, note.id));
+        ASSERT(db_fleet_board_have(&mesh, wiki.id));
+        ASSERT_EQ(db_fleet_board_delivery_count(&mesh), 1);
+        ASSERT(db_fleet_board_chain_verify(&mesh, &checked));
+        ASSERT_EQ(checked, 1);
+        ASSERT(!db_fleet_board_post_find(&node, wiki.id, &written));
+        ASSERT(fb_mesh_wal_empty(node_wal));
+        struct stat wal_stat;
+        ASSERT_EQ(stat(mesh_wal, &wal_stat), 0);
+        ASSERT(wal_stat.st_size > 0);
+        ASSERT_EQ(sqlite3_total_changes(node.db), changes);
+        ASSERT_EQ(stat(path, &after_stat), 0);
+        ASSERT_EQ(before_stat.st_size, after_stat.st_size);
+        ASSERT(fb_mesh_hash(path, after));
+        ASSERT(memcmp(before, after, sizeof(before)) == 0);
+        ASSERT(node_db_rollback(&node));
+        PASS();
+    } _test_next:;
+    app_runtime_set_current(NULL);
+    if (mesh.open) mesh_db_close(&mesh);
+    if (node.open) node_db_close(&node);
+    return failures;
+}
+
+static int test_mesh_db_backfill_from_legacy_node_db_readonly_idempotent(void)
+{
+    int failures = 0;
+    struct node_db node = {0}, mesh = {0};
+    TEST("fleet board: mesh backfills chained posts and delivery once") {
+        char dir[256], path[320];
+        uint8_t before[32], after[32];
+        test_make_tmpdir(dir, sizeof(dir), "fleet_board", "mesh-backfill%23#");
+        snprintf(path, sizeof(path), "%s/node.db", dir);
+        ASSERT(node_db_open(&node, path));
+        ASSERT(node_db_migrate(&node, dir) >= 0);
+        struct fleet_board_post first, second, bundle, late;
+        ASSERT(fb_mesh_post(&node, &first, FLEET_BOARD_KIND_NOTE, "first", 1000));
+        ASSERT(fb_mesh_post(&node, &second, FLEET_BOARD_KIND_WIKI, "second", 1001));
+        ASSERT(fb_mesh_post(&node, &bundle, FLEET_BOARD_KIND_BUNDLE,
+                            FB_BUNDLE_HELLO_TEXT, 1002));
+        ASSERT(fb_mesh_delivery(&node, second.id));
+        /* Retain writable SQLite sidecars before making the main file read-only. */
+        int persist_wal = 1;
+        ASSERT_EQ(sqlite3_file_control(node.db, "main", SQLITE_FCNTL_PERSIST_WAL,
+                                       &persist_wal), SQLITE_OK);
+        ASSERT_EQ(sqlite3_wal_checkpoint_v2(node.db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                            NULL, NULL), SQLITE_OK);
+        node_db_close(&node);
+        ASSERT(fb_mesh_hash(path, before));
+#ifndef _WIN32
+        ASSERT_EQ(chmod(path, 0400), 0);
+#endif
+        bool opened = mesh_db_open(&mesh, dir);
+#ifndef _WIN32
+        ASSERT_EQ(chmod(path, 0600), 0);
+#endif
+        ASSERT(opened);
+        ASSERT(fb_mesh_hash(path, after));
+        ASSERT(memcmp(before, after, sizeof(before)) == 0);
+        struct db_fleet_board_post row;
+        ASSERT(db_fleet_board_post_find(&mesh, first.id, &row));
+        ASSERT_EQ(row.seq, 1);
+        ASSERT(db_fleet_board_post_find(&mesh, second.id, &row));
+        ASSERT_EQ(row.seq, 2);
+        ASSERT(memcmp(row.post.id, second.id, 32) == 0);
+        ASSERT(db_fleet_board_post_find(&mesh, bundle.id, &row));
+        ASSERT_EQ(row.seq, 3);
+        ASSERT_EQ(row.post.kind, FLEET_BOARD_KIND_BUNDLE);
+        ASSERT_STR_EQ(row.post.text, FB_BUNDLE_HELLO_TEXT);
+        int64_t checked = 0, verdict = -1;
+        const uint8_t peer[32] = {7};
+        ASSERT(db_fleet_board_chain_verify(&mesh, &checked));
+        ASSERT_EQ(checked, 3);
+        ASSERT_EQ(db_fleet_board_delivery_recorded(&mesh, second.id, peer,
+                                                   &verdict), 1);
+        ASSERT_EQ(verdict, FLEET_BOARD_DELIVERY_STORED);
+        mesh_db_close(&mesh);
+        ASSERT(node_db_open(&node, path));
+        ASSERT(fb_mesh_post(&node, &late, FLEET_BOARD_KIND_NOTE, "late", 1002));
+        node_db_close(&node);
+        ASSERT(mesh_db_open(&mesh, dir));
+        ASSERT(!db_fleet_board_have(&mesh, late.id));
+        ASSERT(db_fleet_board_have(&mesh, first.id));
+        ASSERT_EQ(db_fleet_board_delivery_count(&mesh), 1);
+        ASSERT(db_fleet_board_chain_verify(&mesh, &checked));
+        ASSERT_EQ(checked, 3);
+        ASSERT(node_db_exec(&mesh, "DROP INDEX idx_fleet_board_arrival"));
+        mesh_db_close(&mesh);
+        ASSERT(!mesh_db_open(&mesh, dir));
+        ASSERT(!mesh.open);
+        PASS();
+    } _test_next:;
+    if (mesh.open) mesh_db_close(&mesh);
+    if (node.open) node_db_close(&node);
+    return failures;
+}
+
+static int test_mesh_db_null_fallback_to_node_db(void)
+{
+    int failures = 0;
+    struct node_db node = {0}, mesh = {0};
+    TEST("fleet board: runtime prefers mesh and retains the null mesh fallback") {
+        ASSERT(node_db_open(&node, ":memory:"));
+        ASSERT(mesh_db_open(&mesh, ":memory:"));
+        struct db_service service = {.node_db = &node, .started = true};
+        struct app_runtime_context runtime = {.db_service = &service};
+        app_runtime_set_current(&runtime);
+        ASSERT(app_runtime_mesh_db() == &node);
+        runtime.mesh_db = &mesh;
+        ASSERT(app_runtime_mesh_db() == &mesh);
+        mesh_db_close(&mesh);
+        ASSERT(app_runtime_mesh_db() == &mesh);
+        ASSERT(!app_runtime_mesh_db()->open);
+        ASSERT(mesh_db_open(&mesh, ":memory:"));
+        runtime.mesh_db = NULL;
+        struct fleet_board_post post;
+        ASSERT(fb_mesh_post(app_runtime_mesh_db(), &post, FLEET_BOARD_KIND_NOTE,
+                            "legacy fixture", 1000));
+        ASSERT(db_fleet_board_have(&node, post.id));
+        ASSERT(!db_fleet_board_have(&mesh, post.id));
+        app_runtime_set_current(NULL);
+        ASSERT(app_runtime_mesh_db() == NULL);
+        PASS();
+    } _test_next:;
+    app_runtime_set_current(NULL);
+    if (mesh.open) mesh_db_close(&mesh);
+    if (node.open) node_db_close(&node);
+    return failures;
+}
+
 int test_fleet_board(void)
 {
     int failures = 0;
@@ -21106,6 +21365,9 @@ int test_fleet_board(void)
     failures += test_fleet_board_bounds();
     failures += test_fleet_board_frames();
     failures += test_fleet_board_store();
+    failures += test_mesh_db_isolates_board_writes_from_node_db_wal();
+    failures += test_mesh_db_backfill_from_legacy_node_db_readonly_idempotent();
+    failures += test_mesh_db_null_fallback_to_node_db();
     failures += test_fleet_board_chain_interrupted();
     failures += test_fleet_board_agents_kind();
     failures += test_fleet_board_default_ttl();

@@ -978,7 +978,7 @@ size_t wiki_site_handle_request(const char *method, const char *path,
     if (rq.route == WS_BAD)
         return ws_request_error(&rq, "404 Not Found", "not_found", false,
                                 head_only, response, response_max);
-    struct node_db *ndb = app_runtime_node_db();
+    struct node_db *ndb = app_runtime_mesh_db();
     if (!ndb || !ndb->open)
         return ws_page_error(&rq, "503 Service Unavailable",
                              "wiki_unavailable", head_only, response,

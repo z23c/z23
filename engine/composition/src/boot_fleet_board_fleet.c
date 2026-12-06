@@ -190,7 +190,7 @@ void boot_fleet_board_observe_query(const uint8_t peer[32], const uint8_t post[3
 
 static struct node_db *board_db_locked(void)
 {
-    struct node_db *ndb = g_svc ? g_svc->node_db : NULL;
+    struct node_db *ndb = g_svc ? (g_svc->mesh_db ? g_svc->mesh_db : g_svc->node_db) : NULL;
 #ifdef ZCL_TESTING
     ndb = g_test_db ? g_test_db : ndb;
 #endif
@@ -1260,7 +1260,7 @@ static void board_tick_at(struct boot_svc_ctx *svc, int64_t now)
     atomic_fetch_add_explicit(&g_test_pull_runs, 1, memory_order_relaxed);
 #endif
     struct vcs_package_store *host_store = vcs_package_store_global();
-    if (host_store) (void)boot_app_host_tick(ndb, host_store, now);
+    if (host_store) (void)boot_app_host_tick(app_runtime_node_db(), host_store, now);
     board_publish_roster_due(ndb, now);
     board_pull_paired_peers(svc, now);
     (void)board_pull_roster_peers(svc, ndb, now);
