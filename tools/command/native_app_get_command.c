@@ -76,10 +76,6 @@ static void ag_build_recovery(struct zcl_command_reply *out,
     json_free(&input);
 }
 
-struct ag_one;
-static bool ag_observation(const struct ag_one *s, const struct json_value *build,
-                           const char *opened, struct zcl_app_rebuild *r);
-
 static bool ag_hash(const char *path, const struct zcl_app_offer *offer)
 {
     struct platform_file_metadata md;
@@ -90,26 +86,34 @@ static bool ag_hash(const char *path, const struct zcl_app_offer *offer)
            !strcmp(sha, offer->sha256);
 }
 
-/* Only call after this invocation created the exclusive private directory. */
-static bool ag_cleanup(const char *dir, const char *path,
-                       struct zcl_command_reply *reply, bool mutated)
+static bool ag_fetch_input(const struct zcl_app_offer_row *row, const char *path,
+                           struct json_value *in)
 {
-    bool removed = unlink(path) == 0 || errno == ENOENT;
-    if (removed && rmdir(dir) == 0) return true;
-    zcl_package_copy_fail(reply, "TEMP_CLEANUP_FAILED", mutated,
-                          "private get directory could not be removed", dir);
-    return false;
+    const struct zcl_app_offer *o = &row->offer;
+    const char *peer = o->onion;
+    char noise[71];
+    if (row->has_v2) {
+        peer = row->offer_v2.route.endpoint;
+        if (!strcmp(row->offer_v2.route.transport, "tcp")) {
+            (void)snprintf(noise, sizeof(noise), "noise:%s",
+                           row->offer_v2.route.peer_identity);
+            peer = noise;
+        }
+    }
+    const char *kv[] = {"root", o->carrier, "sha256", o->sha256,
+                        "out", path, "peer", peer};
+    bool built = zcl_app_input(in, kv, 8) &&
+        json_push_kv_int(in, "size", o->size);
+    if (built && row->has_v2 && !strcmp(row->offer_v2.route.transport, "tcp"))
+        built = json_push_kv_str(in, "endpoint", row->offer_v2.route.endpoint);
+    return built;
 }
 
 static bool ag_fetch(const struct zcl_app_offer_row *row, const char *path,
                      int64_t timeout_s, struct zcl_command_reply *out)
 {
     struct json_value in;
-    const struct zcl_app_offer *o = &row->offer;
-    const char *kv[] = {"root", o->carrier, "sha256", o->sha256,
-                        "out", path, "peer", o->onion};
-    bool built = zcl_app_input(&in, kv, 8) &&
-                 json_push_kv_int(&in, "size", o->size) &&
+    bool built = ag_fetch_input(row, path, &in) &&
                  json_push_kv_int(&in, "timeout_s", timeout_s);
     bool ok = built && zcl_app_offer_call(ZCL_APP_OFFER_BUNDLE_FETCH, &in, out);
     json_free(&in);
@@ -225,6 +229,92 @@ static bool ag_private_cleanup(struct ag_private_stage *p, struct ag_one *s)
     if (p->parent >= 0) close(p->parent);
     return ok;
 }
+
+static void ag_private_close(struct ag_private_stage *p)
+{
+    platform_directory_transaction_close(&p->dir);
+    if (p->parent >= 0) close(p->parent);
+    p->parent = -1;
+}
+
+static bool ag_private_reopen(struct ag_private_stage *p, struct ag_one *s,
+                              const char *anchor)
+{
+    memset(p, 0, sizeof(*p)); p->parent = -1; platform_directory_transaction_init(&p->dir);
+#if defined(_WIN32)
+    (void)s; (void)anchor; return false;
+#else
+    if (strlen(anchor) >= sizeof(p->anchor)) return false;
+    memcpy(p->anchor, anchor, strlen(anchor) + 1);
+    int n = snprintf(p->leaf, sizeof(p->leaf), ".app-get-%s", s->token);
+    int d = snprintf(s->dir, sizeof(s->dir), "%s/%s", anchor, p->leaf);
+    int f = snprintf(s->path, sizeof(s->path), "%s/offer.z23share", s->dir);
+    if (n <= 0 || (size_t)n >= sizeof(p->leaf) || d <= 0 || (size_t)d >= sizeof(s->dir) ||
+        f <= 0 || (size_t)f >= sizeof(s->path)) return false;
+    p->parent = open(anchor, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    if (p->parent < 0 || fstat(p->parent, &st) || st.st_uid != geteuid() || (st.st_mode & 022)) return false;
+    s->created = platform_directory_transaction_bootstrap_child(anchor, p->leaf, false,
+        &p->dir) == PLATFORM_DIRECTORY_OK && ag_private_bound(p, s->dir);
+    return s->created;
+#endif
+}
+
+#if !defined(_WIN32)
+static bool ag_hash_open_file(int fd, const struct zcl_app_offer *offer)
+{
+    struct sha256_ctx ctx;
+    uint8_t buf[8192], digest[32];
+    size_t left = (size_t)offer->size;
+    sha256_init(&ctx);
+    while (left) {
+        ssize_t n = read(fd, buf, left < sizeof(buf) ? left : sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sha256_write(&ctx, buf, (size_t)n);
+        left -= (size_t)n;
+    }
+    uint8_t extra;
+    ssize_t n;
+    do n = read(fd, &extra, 1); while (n < 0 && errno == EINTR);
+    if (n != 0) return false;
+    sha256_finalize(&ctx, digest);
+    char actual[65];
+    zcl_hex_encode(digest, sizeof(digest), actual);
+    return !strcmp(actual, offer->sha256);
+}
+
+static bool ag_named_file(const struct ag_private_stage *p, int fd,
+                          const struct stat *opened)
+{
+    struct stat named, held;
+    return fstat(fd, &held) == 0 &&
+        fstatat((int)p->dir.native, "offer.z23share", &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(named.st_mode) && named.st_dev == held.st_dev && named.st_ino == held.st_ino &&
+        named.st_dev == opened->st_dev && named.st_ino == opened->st_ino;
+}
+#endif
+
+static bool ag_stage_hash(const struct ag_private_stage *p, const struct ag_one *s)
+{
+#if defined(_WIN32)
+    (void)p; (void)s; return false;
+#else
+    if (!ag_private_bound(p, s->dir) ||
+        !platform_directory_transaction_empty_except(&p->dir, "offer.z23share")) return false;
+    int fd = openat((int)p->dir.native, "offer.z23share",
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 077) &&
+        st.st_size >= 0 && (uint64_t)st.st_size == (uint64_t)s->row->offer.size;
+    if (ok) ok = ag_hash_open_file(fd, &s->row->offer);
+    if (ok) ok = ag_named_file(p, fd, &st);
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    return ok && ag_private_bound(p, s->dir);
+#endif
+}
+
 struct app_private_stage {
     struct ag_private_stage private;
     struct ag_one one;
@@ -329,40 +419,38 @@ static void ag_orphan_sweep(const char *datadir)
 #endif
 }
 
-/* ag_stage outcome: the carrier is staged and hash-verified (AG_STAGED),
- * the download window was closed so nothing is received (AG_CANCELED), or
- * the fetch or verification failed and the reply says why (AG_FAILED). */
-enum ag_stage_result { AG_STAGED, AG_CANCELED, AG_FAILED };
-/* ag_stage_fetch outcome: staged, canceled by the download window, or
- * failed with the refusal already forwarded to the reply. */
-enum ag_stage_fetch { AG_FETCH_STAGED, AG_FETCH_CANCELED, AG_FETCH_FAILED };
-static enum ag_stage_fetch ag_stage_fetch(struct ag_one *s, int64_t timeout_s);
+enum ag_stage_result { AG_STAGED, AG_FAILED };
 
-static enum ag_stage_result ag_stage(struct ag_one *s, int64_t timeout_s)
+static enum ag_stage_result ag_stage(struct ag_one *s,
+    struct ag_private_stage *private, int64_t timeout_s)
 {
-    int n = snprintf(s->dir, sizeof(s->dir), "%s/.app-get-%s", s->datadir, s->token);
-    if (n <= 0 || (size_t)n >= sizeof(s->dir) ||
-        snprintf(s->path, sizeof(s->path), "%s/offer.z23share", s->dir) >= (int)sizeof(s->path) ||
-        !platform_private_directory_create(s->dir)) {
-        zcl_package_copy_fail(s->reply, "TEMP_UNAVAILABLE", false, "cannot create private get directory", AG_COMMAND);
+    if (!ag_private_create(private, s, s->datadir)) {
+        zcl_package_copy_fail(s->reply, "TEMP_UNAVAILABLE", s->created,
+            "cannot create private get directory", AG_COMMAND);
         return AG_FAILED;
     }
-    s->created = true;
-    enum ag_stage_fetch fetched = ag_stage_fetch(s, timeout_s);
-    if (fetched != AG_FETCH_STAGED) return fetched == AG_FETCH_CANCELED ? AG_CANCELED : AG_FAILED;
-    if (!ag_hash(s->path, &s->row->offer)) {
-        zcl_package_copy_fail(s->reply, "SHA256_MISMATCH", false, "fetched bytes do not match the offer", AG_COMMAND);
+    if (!ag_fetch(s->row, s->path, timeout_s, &s->inner)) {
+        zcl_app_inner_fail(s->reply, &s->inner, false);
+        zcl_command_reply_free(&s->inner);
+        return AG_FAILED;
+    }
+    if (!ag_stage_hash(private, s)) {
+        zcl_package_copy_fail(s->reply, "SHA256_MISMATCH", false,
+            "fetched bytes do not match the offer", AG_COMMAND);
         return AG_FAILED;
     }
     return AG_STAGED;
 }
 
-static bool ag_receive_plan(struct ag_one *s)
+static bool ag_min_input(const struct json_value *source, struct json_value *out)
 {
-    struct json_value in;
-    const char *kv[] = {"file", s->path, "datadir", s->datadir};
-    bool built = zcl_app_input(&in, kv, 4);
-    bool ok = zcl_app_inner_call_built("app.receive-copy", &in, built, &s->inner);
+    int64_t minimum;
+    return app_offer_min_rebuilders(source, &minimum) &&
+        (!minimum || json_push_kv_int(out, "min_rebuilders", minimum));
+}
+
+static bool ag_receive_identity(struct ag_one *s, bool ok)
+{
     const char *root = ok ? zcl_app_inner_str(&s->inner, "package_root") : NULL;
     const char *pub = ok ? zcl_app_inner_str(&s->inner, "publisher_fingerprint") : NULL;
     const char *plan = ok ? zcl_app_inner_str(&s->inner, "plan_id") : NULL;
@@ -377,10 +465,40 @@ static bool ag_receive_plan(struct ag_one *s)
         return false;
     }
     (void)snprintf(s->receive_plan, sizeof(s->receive_plan), "%s", plan);
-    const struct zcl_app_offer *o = &s->row->offer;
-    return vcs_app_get_recurring_plan(o, s->row->post_id, s->row->host,
-                                      s->receive_plan, s->datadir, s->token,
-                                      s->plan);
+    return true;
+}
+
+static bool ag_outer_plan(struct ag_one *s)
+{
+    bool planned = s->row->has_v2 ?
+        vcs_app_get_plan_v3(&s->row->offer_v2, s->row->post_id, s->row->host,
+                            s->receive_plan, s->datadir, s->token, s->plan) :
+        vcs_app_get_recurring_plan(&s->row->offer, s->row->post_id, s->row->host,
+                                   s->receive_plan, s->datadir, s->token, s->plan);
+    int64_t minimum;
+    if (planned && app_offer_min_rebuilders(s->input, &minimum) && minimum)
+        app_offer_quorum_plan("zcl.app_get.quorum_plan.v1", s->plan, minimum, s->plan);
+    return planned;
+}
+
+static bool ag_receive_plan(struct ag_one *s)
+{
+    struct json_value in;
+    const char *kv[] = {"file", s->path, "datadir", s->datadir};
+    bool built = zcl_app_input(&in, kv, 4) && ag_min_input(s->input, &in);
+    bool ok = zcl_app_inner_call_built("app.receive-copy", &in, built, &s->inner);
+    return ag_receive_identity(s, ok) && ag_outer_plan(s);
+}
+
+static bool ag_plan_route(struct ag_one *s)
+{
+    bool recurring = !s->row->has_v2;
+    return json_push_kv_str(&s->reply->data, "offer_schema",
+        recurring ? ZCL_APP_OFFER_SCHEMA : ZCL_APP_OFFER_V2_SCHEMA) &&
+        json_push_kv_bool(&s->reply->data, "carrier_staged", true) &&
+        json_push_kv_bool(&s->reply->data, "pin_received_carrier", recurring) &&
+        json_push_kv_bool(&s->reply->data, "public_hosting_if_ready", recurring) &&
+        json_push_kv_bool(&s->reply->data, "recurring_hosting", recurring);
 }
 
 static bool ag_plan_reply(struct ag_one *s)
@@ -393,163 +511,12 @@ static bool ag_plan_reply(struct ag_one *s)
          json_push_kv_str(&s->reply->data, "offer_id", s->row->post_id) &&
          json_push_kv_str(&s->reply->data, "token", s->token) &&
          json_push_kv_bool(&s->reply->data, "public_build_reporting", true) &&
-         json_push_kv_bool(&s->reply->data, "pin_received_carrier", true) &&
-         json_push_kv_bool(&s->reply->data, "public_hosting_if_ready", true) &&
-         json_push_kv_bool(&s->reply->data, "recurring_hosting", true) &&
+         ag_min_input(s->input, &s->reply->data) && ag_plan_route(s) &&
          json_push_kv_int(&s->reply->data, "hosting_ttl_seconds", 86400) &&
          zcl_package_copy_push_root(&s->reply->data, "plan_id", s->plan) &&
          json_push_kv_bool(&s->reply->data, "executed", false);
     if (!ok) zcl_package_copy_fail(s->reply, "ALLOC", false, "cannot describe get plan", AG_COMMAND);
     return ok;
-}
-
-static bool ag_record_field(const struct json_value *build, const char *key, const uint8_t expected[32])
-{
-    uint8_t value[32]; const char *s = zcl_package_copy_str(build, key);
-    return ag_hex(s, 32) && zcl_hex_decode_lower(s, value, sizeof(value)) && !memcmp(value, expected, sizeof(value));
-}
-
-static bool ag_record_keys(const struct json_value *build, uint8_t package[32],
-                           uint8_t environment[32], uint8_t dependency[32])
-{
-    if (!build || build->type != JSON_OBJ) return false;
-    const char *version = zcl_package_copy_str(build, "version");
-    const char *pkg = zcl_package_copy_str(build, "package_root"), *env = zcl_package_copy_str(build, "env_root"), *dep = zcl_package_copy_str(build, "dependency_root");
-    return ag_hex(version, 32) && ag_hex(pkg, 32) && ag_hex(env, 32) && ag_hex(dep, 32) &&
-        zcl_hex_decode_lower(pkg, package, 32) && zcl_hex_decode_lower(env, environment, 32) &&
-        zcl_hex_decode_lower(dep, dependency, 32);
-}
-
-static bool ag_load_record(const struct json_value *build, const char *opened,
-                           struct app_image_build *rec, uint8_t record[32])
-{
-    const char *store = zcl_package_copy_str(build, "record_store");
-    uint8_t package[32], environment[32], dependency[32];
-    if (!store || !ag_record_keys(build, package, environment, dependency)) return false;
-    bool hit = false;
-    if (!app_image_build_load(store, package, environment, dependency, rec, &hit).ok || !hit ||
-        !app_image_build_id(rec, record).ok || !ag_record_field(build, "record_id", record) ||
-        !ag_record_field(build, "closure_root", rec->closure_root) || !ag_record_field(build, "image_sha3", rec->image_sha3)) return false;
-    uint8_t opened_hash[32];
-    return ag_hex(opened, 32) && zcl_hex_decode_lower(opened, opened_hash, 32) && !memcmp(opened_hash, rec->image_sha3, 32);
-}
-
-static bool ag_observation(const struct ag_one *s, const struct json_value *build,
-                           const char *opened, struct zcl_app_rebuild *r)
-{
-    struct app_image_build rec; uint8_t record[32];
-    if (!ag_load_record(build, opened, &rec, record)) return false;
-    const char *version = zcl_package_copy_str(build, "version");
-    memset(r, 0, sizeof(*r));
-    (void)snprintf(r->publisher, sizeof(r->publisher), "%s", s->row->offer.publisher);
-    (void)snprintf(r->release_root, sizeof(r->release_root), "%s", s->row->offer.root);
-    (void)snprintf(r->version, sizeof(r->version), "%s", version);
-    zcl_hex_encode(rec.package_root, 32, r->package_root); zcl_hex_encode(rec.closure_root, 32, r->closure);
-    zcl_hex_encode(rec.env_root, 32, r->environment); zcl_hex_encode(rec.dependency_root, 32, r->dependency);
-    zcl_hex_encode(rec.image_sha3, 32, r->image); zcl_hex_encode(record, 32, r->record);
-    return platform_toolchain_canonical_target(r->target, sizeof(r->target));
-}
-
-static void ag_rebuild_post(struct json_value *data, const struct zcl_app_rebuild *r)
-{
-    char text[ZCL_APP_OFFER_TEXT_MAX + 1u];
-    if (!zcl_app_rebuild_format(r, text, sizeof(text))) {
-        (void)json_push_kv_str(data, "rebuild_report", "unavailable: invalid observation"); return;
-    }
-    struct json_value in; struct zcl_command_reply post;
-    const char *kv[] = {"room", "apps", "scope", "public", "kind", "result", "text", text};
-    bool built = zcl_app_input(&in, kv, 8) && json_push_kv_int(&in, "ttl", 2592000);
-    bool posted = built && zcl_app_offer_call(ZCL_APP_OFFER_BOARD_POST, &in, &post);
-    json_free(&in);
-    if (!built) zcl_command_reply_init(&post, "zcl.app_rebuild.post.v1");
-    const char *id = posted ? zcl_app_inner_str(&post, "id") : NULL;
-    if (!ag_hex(id, 32)) {
-        (void)json_push_kv_str(data, "rebuild_report", "publication unconfirmed; retry the observation");
-        (void)json_push_kv_str(data, "rebuild_retry_text", text);
-        char retry[ZCL_APP_OFFER_TEXT_MAX + 160u];
-        int n = snprintf(retry, sizeof(retry), "z23 fleet board post --kind=result --scope=public --room=apps --ttl=2592000 --text='%s'", text);
-        if (n > 0 && (size_t)n < sizeof(retry)) (void)json_push_kv_str(data, "rebuild_retry", retry);
-        zcl_command_reply_free(&post); return;
-    }
-    (void)json_push_kv_str(data, "rebuild_report", "published");
-    (void)json_push_kv_str(data, "rebuild_post_id", id);
-    zcl_command_reply_free(&post);
-}
-
-static void ag_rebuild_report(struct ag_one *s, const struct json_value *build, const char *image)
-{
-    struct zcl_app_rebuild r; struct json_value *data = &s->reply->data;
-    const struct json_value *made = json_get(build, "make_ran");
-    if (!made || made->type != JSON_BOOL || !ag_observation(s, build, image, &r)) {
-        (void)json_push_kv_str(data, "rebuild_report", "unavailable: build evidence could not be verified");
-        (void)json_push_kv_str(data, "rebuild_count_status", "incomplete: build evidence unavailable"); return;
-    }
-    if (json_get_bool(made)) ag_rebuild_post(data, &r);
-    else (void)json_push_kv_str(data, "rebuild_report", "not published: cached image");
-    struct zcl_command_reply why; size_t count = 0;
-    if (zcl_app_rebuild_count(&r, &count, &why)) {
-        (void)json_push_kv_int(data, "matching_rebuild_keys", (int64_t)count);
-        (void)json_push_kv_str(data, "rebuild_count_status", "local snapshot; global count unknown");
-    } else {
-        (void)json_push_kv_str(data, "rebuild_count_status", "incomplete: board query unavailable or capped");
-    }
-    zcl_command_reply_free(&why);
-}
-static const struct json_value *ag_rebuild_envelope(const struct json_value *wire, const char *command)
-{
-    const char *actual = zcl_package_copy_str(wire, "command"), *status = zcl_package_copy_str(wire, "status");
-    const struct json_value *ok = json_get(wire, "ok"), *data = json_get(wire, "data");
-    return actual && !strcmp(actual, command) && status && !strcmp(status, "passed") &&
-        ok && ok->type == JSON_BOOL && json_get_bool(ok) && data && data->type == JSON_OBJ ? data : NULL;
-}
-enum app_get_rebuild_state app_get_rebuild_prepare(const struct zcl_app_offer_row *row,
-    const struct json_value *wire, const struct json_value *open_wire, struct zcl_app_rebuild *observation)
-{
-    const struct json_value *data = ag_rebuild_envelope(wire, "app.build"), *made = json_get(data, "make_ran");
-    const struct json_value *opened = ag_rebuild_envelope(open_wire, "app.open");
-    const char *image = zcl_package_copy_str(opened, "image_sha3");
-    const char *version = zcl_package_copy_str(data, "version"), *open_version = zcl_package_copy_str(opened, "version");
-    const char *package = zcl_package_copy_str(data, "package_root"), *open_package = zcl_package_copy_str(opened, "package_root");
-    if (!row || !observation || !data || !opened || !made || made->type != JSON_BOOL)
-        return APP_GET_REBUILD_INVALID;
-    if (!version || !open_version || strcmp(version, open_version) || !package || !open_package || strcmp(package, open_package))
-        return APP_GET_REBUILD_INVALID;
-    struct ag_one s = {.row = row};
-    if (!ag_observation(&s, data, image, observation)) return APP_GET_REBUILD_INVALID;
-    return json_get_bool(made) ? APP_GET_REBUILD_FRESH : APP_GET_REBUILD_CACHED;
-}
-bool app_get_rebuild_publish(const struct zcl_app_rebuild *observation, struct zcl_command_reply *reply)
-{
-    if (!observation || !reply) return false;
-    ag_rebuild_post(&reply->data, observation);
-    const char *status = zcl_package_copy_str(&reply->data, "rebuild_report");
-    const char *id = zcl_package_copy_str(&reply->data, "rebuild_post_id");
-    const char *retry = zcl_package_copy_str(&reply->data, "rebuild_retry_text");
-    if (!status || (!strcmp(status, "published") ? !ag_hex(id, 32) : !retry)) {
-        app_get_rebuild_result_unavailable(reply);
-        return false;
-    }
-    struct zcl_command_reply why; size_t count = 0;
-    bool counted = zcl_app_rebuild_count(observation, &count, &why);
-    bool described = counted ? json_push_kv_int(&reply->data, "matching_rebuild_keys", (int64_t)count) &&
-        json_push_kv_str(&reply->data, "rebuild_count_status", "local snapshot; global count unknown") :
-        json_push_kv_str(&reply->data, "rebuild_count_status", "incomplete: board query unavailable or capped");
-    zcl_command_reply_free(&why);
-    if (!described) app_get_rebuild_result_unavailable(reply);
-    return described;
-}
-void app_get_rebuild_result_unavailable(struct zcl_command_reply *reply)
-{
-    if (!reply) return;
-    struct json_value facts; json_init(&facts); json_set_object(&facts);
-    const char *keys[] = {"rebuild_report", "rebuild_post_id", "rebuild_retry_text"};
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-        const struct json_value *value = json_get(&reply->data, keys[i]);
-        if (value) (void)json_push_kv(&facts, keys[i], value);
-    }
-    (void)json_push_kv(&reply->data, "failure_facts", &facts); json_free(&facts);
-    zcl_package_copy_fail(reply, "REBUILD_RESULT_UNAVAILABLE", true,
-        "the copy remains; the public report may have been posted, so inspect before retrying", AG_COMMAND);
 }
 
 static bool ag_open_matches(const struct zcl_command_reply *inner)
@@ -751,63 +718,166 @@ static bool ag_result_observations(struct ag_one *s, const struct json_value *da
         json_push_kv(&s->reply->data, "version", version);
     return ok;
 }
-static bool ag_commit_result(struct ag_one *s, struct zcl_command_reply *inner)
+static bool ag_rebuild_forward(struct ag_one *s, const struct json_value *data)
+{
+    static const char *const keys[] = {
+        "rebuild_report", "rebuild_post_id", "rebuild_retry_text", "rebuild_retry",
+        "rebuild_count_status", "matching_rebuild_keys", "independent_rebuilders",
+        "min_rebuilders", "rebuild_quorum"
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        ok = ag_copy_data(&s->reply->data, data, keys[i]) && ok;
+    return ok;
+}
+
+static bool ag_commit_valid(struct ag_one *s, const struct zcl_command_reply *inner)
 {
     const char *copy = zcl_app_inner_str(inner, "copy");
     const char *image = zcl_app_inner_str(inner, "image_sha3");
     const struct json_value *executed = json_get(&inner->data, "executed");
     const struct json_value *pid = json_get(&inner->data, "pid");
-    if (!copy || !ag_hex(image, 32) || !executed || executed->type != JSON_BOOL ||
-        !json_get_bool(executed) || (pid && pid->type != JSON_INT)) {
-        zcl_package_copy_fail(s->reply, "MALFORMED_INNER", true,
-                              "receive completed without a valid copy, image or execution result", AG_COMMAND);
-        return false;
+    if (copy && ag_hex(image, 32) && executed && executed->type == JSON_BOOL &&
+        json_get_bool(executed) && (!pid || pid->type == JSON_INT)) return true;
+    zcl_package_copy_fail(s->reply, "MALFORMED_INNER", true,
+        "receive completed without a valid copy, image or execution result", AG_COMMAND);
+    return false;
+}
+
+static bool ag_commit_rebuild(struct ag_one *s, const struct zcl_command_reply *inner,
+                              const char *image, bool ok)
+{
+    if (ok && json_get(&inner->data, "rebuild_quorum"))
+        return ag_rebuild_forward(s, &inner->data);
+    if (ok && ag_open_matches(inner)) {
+        app_offer_rebuild_report(s->row, json_get(&inner->data, "build"), image, s->reply);
+        return true;
     }
+    if (ok) {
+        (void)json_push_kv_str(&s->reply->data, "rebuild_report", "unavailable: opened version differs from build");
+        (void)json_push_kv_str(&s->reply->data, "rebuild_count_status", "incomplete: build evidence unavailable");
+    }
+    return ok;
+}
+
+static bool ag_commit_result(struct ag_one *s, struct zcl_command_reply *inner)
+{
+    if (!ag_commit_valid(s, inner)) return false;
+    const char *image = zcl_app_inner_str(inner, "image_sha3");
     bool ok = true;
     const char *keys[] = {"copy", "destination", "pid", "image_sha3", "executed", "open_attempted"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         ok = ag_copy_data(&s->reply->data, &inner->data, keys[i]) && ok;
     ok = ok && ag_result_observations(s, &inner->data);
-    if (ok && ag_open_matches(inner))
-        ag_rebuild_report(s, json_get(&inner->data, "build"), image);
-    else if (ok) {
-        (void)json_push_kv_str(&s->reply->data, "rebuild_report", "unavailable: opened version differs from build");
-        (void)json_push_kv_str(&s->reply->data, "rebuild_count_status", "incomplete: build evidence unavailable");
-    }
+    ok = ag_commit_rebuild(s, inner, image, ok);
     if (!ok) zcl_package_copy_fail(s->reply, "ALLOC", true, "cannot describe received app", AG_COMMAND);
     return ok;
 }
 
-static bool ag_commit(struct ag_one *s)
+static void ag_commit_failure(struct ag_one *s, const struct zcl_command_reply *inner)
+{
+    zcl_app_inner_fail(s->reply, inner, false);
+    ag_build_recovery(s->reply, inner, s->datadir);
+    (void)zcl_app_copy_recovery(&s->reply->data, &inner->data);
+    (void)ag_copy_data(&s->reply->data, &inner->data, "copy");
+    (void)ag_copy_data(&s->reply->data, &inner->data, "destination");
+    (void)ag_copy_data(&s->reply->data, &inner->data, "received");
+    (void)ag_copy_data(&s->reply->data, &inner->data, "open_attempted");
+    (void)ag_copy_data(&s->reply->data, &inner->data, "executed");
+    (void)ag_copy_data(&s->reply->data, &inner->data, "pid");
+    const struct json_value *build = json_get(&inner->data, "build");
+    if (build) (void)json_push_kv(&s->reply->data, "build", build);
+    if (json_get(&inner->data, "rebuild_quorum"))
+        (void)ag_rebuild_forward(s, &inner->data);
+    else if (build) {
+        app_offer_rebuild_report(s->row, build,
+            zcl_package_copy_str(build, "image_sha3"), s->reply);
+    }
+}
+
+static void ag_rehost_received(struct ag_one *s, const struct json_value *inner)
+{
+    const struct json_value *received = json_get(inner, "received");
+    if (!received || received->type != JSON_BOOL || !json_get_bool(received)) return;
+    if (!s->row->has_v2) {
+        ag_rehost(s);
+        return;
+    }
+    if (!json_push_kv_str(&s->reply->data, "hosting_status",
+        "not advertised: recurring hosting accepts v1 offers")) ag_host_report_failure(s);
+}
+
+static bool ag_commit(struct ag_one *s, struct ag_private_stage *private)
 {
     if (!zcl_package_copy_plan_matches(s->input, s->plan, s->reply, AG_COMMAND)) return false;
+    if (!ag_stage_hash(private, s)) {
+        zcl_package_copy_fail(s->reply, "SHA256_MISMATCH", false,
+            "staged carrier changed before confirmation", AG_COMMAND);
+        return false;
+    }
     struct json_value in;
     const char *kv[] = {"file", s->path, "datadir", s->datadir};
-    bool built = zcl_app_input(&in, kv, 4) && json_push_kv_str(&in, "plan_id", s->receive_plan) &&
+    bool built = zcl_app_input(&in, kv, 4) && ag_min_input(s->input, &in) &&
+                 json_push_kv_str(&in, "plan_id", s->receive_plan) &&
                  json_push_kv_bool(&in, "confirm", true);
     struct zcl_command_reply inner;
     bool ok = zcl_app_inner_call_built("app.receive-copy", &in, built, &inner);
-    if (!ok) {
-        zcl_app_inner_fail(s->reply, &inner, false);
-        ag_build_recovery(s->reply, &inner, s->datadir);
-        (void)zcl_app_copy_recovery(&s->reply->data, &inner.data);
-        (void)ag_copy_data(&s->reply->data, &inner.data, "copy");
-        (void)ag_copy_data(&s->reply->data, &inner.data, "destination");
-        (void)ag_copy_data(&s->reply->data, &inner.data, "received");
-        (void)ag_copy_data(&s->reply->data, &inner.data, "open_attempted");
-        (void)ag_copy_data(&s->reply->data, &inner.data, "executed");
-        (void)ag_copy_data(&s->reply->data, &inner.data, "pid");
-        const struct json_value *build = json_get(&inner.data, "build");
-        if (build) {
-            (void)json_push_kv(&s->reply->data, "build", build);
-            ag_rebuild_report(s, build, zcl_package_copy_str(build, "image_sha3"));
-        }
-    }
+    if (!ok) ag_commit_failure(s, &inner);
     else ok = ag_commit_result(s, &inner);
-    const struct json_value *received = json_get(&inner.data, "received");
-    if (received && received->type == JSON_BOOL && json_get_bool(received)) ag_rehost(s);
+    ag_rehost_received(s, &inner.data);
     zcl_command_reply_free(&inner);
     return ok && s->reply->status == ZCL_COMMAND_STATUS_PASSED;
+}
+
+static enum ag_stage_result ag_stage_selected(struct ag_one *s,
+    struct ag_private_stage *private, int64_t timeout_s)
+{
+    if (!zcl_package_copy_confirmed(s->input)) return ag_stage(s, private, timeout_s);
+    if (!ag_private_reopen(private, s, s->datadir)) {
+        zcl_package_copy_fail(s->reply, "STAGE_MISSING", false,
+            "the planned carrier is missing or its private staging is unsafe; review a fresh plan", AG_COMMAND);
+        return AG_FAILED;
+    }
+    if (!ag_stage_hash(private, s)) {
+        zcl_package_copy_fail(s->reply, "SHA256_MISMATCH", false,
+            "staged carrier changed before confirmation", AG_COMMAND);
+        return AG_FAILED;
+    }
+    return AG_STAGED;
+}
+
+static bool ag_plan_metadata(struct ag_one *s)
+{
+    if (ag_copy_data(&s->reply->data, &s->inner.data, "build_mode") &&
+        ag_copy_data(&s->reply->data, &s->inner.data, "cross_device_portable")) return true;
+    zcl_package_copy_fail(s->reply, "ALLOC", false,
+        "cannot describe verified build metadata", AG_COMMAND);
+    return false;
+}
+
+static void ag_plan_discard(struct ag_one *s, struct ag_private_stage *private)
+{
+    zcl_command_reply_free(&s->inner);
+    if (s->created) (void)ag_private_cleanup(private, s);
+    else ag_private_close(private);
+}
+
+static bool ag_plan_finish(struct ag_one *s, struct ag_private_stage *private, bool ok)
+{
+    zcl_command_reply_free(&s->inner);
+    if (!zcl_package_copy_confirmed(s->input)) {
+        if (ok) {
+            ag_private_close(private);
+            return true;
+        }
+        if (s->created) (void)ag_private_cleanup(private, s);
+        else ag_private_close(private);
+        return false;
+    }
+    if (ag_private_cleanup(private, s)) return ok;
+    zcl_package_copy_fail(s->reply, "TEMP_CLEANUP_FAILED", ok || s->reply->error.mutated,
+        "private get directory could not be removed", s->dir);
+    return false;
 }
 
 static bool ag_plan_one(const struct zcl_app_offer_row *row, const char *datadir,
@@ -816,24 +886,14 @@ static bool ag_plan_one(const struct zcl_app_offer_row *row, const char *datadir
 {
     struct ag_one s = {.row = row, .datadir = datadir, .input = input, .token = token,
         .reply = reply, .fetch_timeout_s = timeout_s};
-    enum ag_stage_result staged = ag_stage(&s, timeout_s);
-    if (staged == AG_CANCELED) return ag_cleanup(s.dir, s.path, reply, false);
-    if (staged == AG_FAILED) {
-        zcl_command_reply_free(&s.inner);
-        if (s.created) (void)ag_cleanup(s.dir, s.path, reply, false);
+    struct ag_private_stage private;
+    if (ag_stage_selected(&s, &private, timeout_s) == AG_FAILED) {
+        ag_plan_discard(&s, &private);
         return false;
     }
-    bool ok = ag_receive_plan(&s);
-    /* Confirm fetches and verifies the carrier again. Use that read for
-     * the build metadata as well as for the receive plan binding. */
-    if (ok && !(ag_copy_data(&reply->data, &s.inner.data, "build_mode") &&
-                ag_copy_data(&reply->data, &s.inner.data, "cross_device_portable"))) {
-        zcl_package_copy_fail(reply, "ALLOC", false, "cannot describe verified build metadata", AG_COMMAND);
-        ok = false;
-    }
-    if (ok) ok = zcl_package_copy_confirmed(input) ? ag_commit(&s) : ag_plan_reply(&s);
-    zcl_command_reply_free(&s.inner);
-    return ag_cleanup(s.dir, s.path, reply, zcl_package_copy_confirmed(input) && (ok || reply->error.mutated)) && ok;
+    bool ok = ag_receive_plan(&s) && ag_plan_metadata(&s);
+    if (ok) ok = zcl_package_copy_confirmed(input) ? ag_commit(&s, &private) : ag_plan_reply(&s);
+    return ag_plan_finish(&s, &private, ok);
 }
 
 static bool ag_hex(const char *text, size_t bytes)
@@ -843,14 +903,26 @@ static bool ag_hex(const char *text, size_t bytes)
            zcl_hex_decode_lower(text, value, bytes);
 }
 
+static bool ag_v2_common(const struct zcl_app_offer_row *r)
+{
+    const struct zcl_app_offer *a = &r->offer;
+    const struct zcl_app_offer_v2 *b = &r->offer_v2;
+    return zcl_app_offer_valid_v2(b) && !strcmp(a->name, b->name) &&
+        !strcmp(a->root, b->root) && !strcmp(a->publisher, b->publisher) &&
+        !strcmp(a->carrier, b->carrier) && !strcmp(a->sha256, b->sha256) &&
+        a->size == b->size && (strcmp(b->route.transport, "tor") ||
+        !strcmp(a->onion, b->route.endpoint));
+}
+
 static bool ag_row_bounded(const struct zcl_app_offer_row *r)
 {
     const struct zcl_app_offer *o = &r->offer;
+    bool valid = r->has_v2 ? ag_v2_common(r) : zcl_app_offer_valid(o);
     return memchr(o->name, 0, sizeof(o->name)) && memchr(o->root, 0, sizeof(o->root)) &&
         memchr(o->publisher, 0, sizeof(o->publisher)) && memchr(o->carrier, 0, sizeof(o->carrier)) &&
         memchr(o->sha256, 0, sizeof(o->sha256)) && memchr(o->onion, 0, sizeof(o->onion)) &&
         memchr(r->post_id, 0, sizeof(r->post_id)) && memchr(r->host, 0, sizeof(r->host)) &&
-        ag_hex(r->post_id, 32) && ag_hex(r->host, 32) && zcl_app_offer_valid(o);
+        ag_hex(r->post_id, 32) && ag_hex(r->host, 32) && valid;
 }
 static bool ag_stage_identity(const struct ag_one *s, struct app_receive_identity *identity)
 {
@@ -876,64 +948,6 @@ static bool ag_progress_fetch(void *work)
     return s->fetch_ok = ag_fetch(s->row, s->path,
         s->fetch_timeout_s > 0 ? s->fetch_timeout_s : AG_BUDGET_MS / 1000, &s->inner);
 }
-/* Forward the fetch worker's own refusal; nothing may override it. */
-static void ag_fetch_refused(struct ag_one *s)
-{
-    zcl_app_inner_fail(s->reply, &s->inner, false);
-    zcl_command_reply_free(&s->inner);
-}
-/* The window could not be shown. The worker may already have fetched, and
-   that outcome — not a second fetch — is the honest one. */
-static bool ag_unshown_fetch(struct ag_one *s)
-{
-    return s->fetch_ran ? s->fetch_ok : ag_progress_fetch(s);
-}
-/* The confirmed half re-fetches the carrier with no output of its own for
- * up to the whole fetch budget. Surface the same bounded download window
- * the Discover room shows (app_fetch_progress_run), so the wait is visible
- * and closing the window cancels before any receive plan runs. A caller
- * that cannot show the window keeps the plain silent fetch instead of
- * failing the get. */
-#ifdef ZCL_TESTING
-/* Injected only by tests; NULL shows the default native download window. */
-static app_confirm_presenter ag_confirm_presenter;
-static void *ag_confirm_presenter_context;
-#endif
-static enum ag_stage_fetch ag_confirmed_fetch(struct ag_one *s)
-{
-    enum app_fetch_progress_result result;
-#ifdef ZCL_TESTING
-    result = app_fetch_progress_run(ag_progress_fetch, s,
-        ag_confirm_presenter, ag_confirm_presenter_context);
-#else
-    result = app_fetch_progress_run(ag_progress_fetch, s, NULL, NULL);
-#endif
-    if (result == APP_FETCH_CLOSED) {
-        zcl_command_reply_free(&s->inner);
-        if (json_push_kv_str(&s->reply->data, "status", "canceled")) return AG_FETCH_CANCELED;
-        zcl_package_copy_fail(s->reply, "ALLOC", false, "Cannot report that the download was closed.", AG_COMMAND);
-        return AG_FETCH_FAILED;
-    }
-    if (result == APP_FETCH_UNAVAILABLE) result = ag_unshown_fetch(s) ? APP_FETCH_OK : APP_FETCH_FAILED;
-    if (result != APP_FETCH_OK) ag_fetch_refused(s);
-    return result == APP_FETCH_OK ? AG_FETCH_STAGED : AG_FETCH_FAILED;
-}
-static enum ag_stage_fetch ag_stage_fetch(struct ag_one *s, int64_t timeout_s)
-{
-    if (!zcl_package_copy_confirmed(s->input)) {
-        if (ag_fetch(s->row, s->path, timeout_s, &s->inner)) return AG_FETCH_STAGED;
-        ag_fetch_refused(s);
-        return AG_FETCH_FAILED;
-    }
-    return ag_confirmed_fetch(s);
-}
-#ifdef ZCL_TESTING
-void zcl_test_app_get_confirm_presenter(app_confirm_presenter presenter, void *context)
-{
-    ag_confirm_presenter = presenter;
-    ag_confirm_presenter_context = context;
-}
-#endif
 static enum app_fetch_progress_result ag_run_fetch(struct ag_one *s, bool progress,
     app_confirm_presenter presenter, void *presenter_context)
 {
@@ -1168,7 +1182,8 @@ struct ag_request {
 
 static bool ag_no_name_fields(const struct ag_request *r)
 {
-    const char *keys[] = {"root", "publisher", "offer_id", "token", "plan_id", "confirm"};
+    const char *keys[] = {"root", "publisher", "offer_id", "token", "plan_id", "confirm",
+                          "min_rebuilders"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         if (json_get(r->input, keys[i])) return true;
     return false;
@@ -1179,6 +1194,12 @@ static bool ag_validate(struct ag_request *r)
     if (!r->name && ag_no_name_fields(r)) {
         zcl_package_copy_fail(r->reply, "BAD_INPUT", false,
                               "an app name is required for selection or confirmation", AG_COMMAND);
+        return false;
+    }
+    int64_t minimum;
+    if (!app_offer_min_rebuilders(r->input, &minimum)) {
+        zcl_package_copy_fail(r->reply, "BAD_MIN_REBUILDERS", false,
+            "min_rebuilders must be an integer from 1 to 64", AG_COMMAND);
         return false;
     }
     bool confirmed = zcl_package_copy_confirmed(r->input);

@@ -1,19 +1,16 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * native_app_offer — the public app catalog entry (zcl.app_offer.v1) that
- * `z23 app publish COPY` posts to board room `apps` and `z23 app get`
- * reads back. One entry names one saved, signed app version and where its
- * .z23share bytes can be fetched: the version root, the publisher's full
- * fingerprint, the bundle carrier root, the sha256 and size of the file,
- * and the publisher node's v3 onion.
+ * native_app_offer: public app catalog entries (zcl.app_offer.v1 and v2).
+ * `z23 app publish COPY` posts to board room `apps` and `z23 app get` reads
+ * back. Each entry names a signed app version, its carrier root, exact file
+ * digest and size, and a v1 onion or an explicit v2 Tor or Noise/TCP route.
  *
  * A post is untrusted data. The catalog keeps only posts whose board
  * signature verifies here (the id re-derived from the bytes, then the host
  * key's Ed25519 signature), in room `apps`, kind offer, whose text parses
- * STRICTLY: exactly the eight keys, 64-hex roots, a 66-hex publisher, a v3
- * onion and a size of 1 B to 5 MiB. Anything else is dropped. Nothing on
- * the board is a verdict: `app get` still checks the fetched bytes against
- * the entry, and app.receive-copy still asks the owner.
+ * strictly under its schema. Anything else is dropped. Nothing on the board
+ * is a verdict: `app get` still checks fetched bytes against the entry, and
+ * app.receive-copy still asks the owner.
  *
  * The transport (board list, board post, bundle offer and fetch) runs
  * through one call seam so a registered test can stand in for the node. */
@@ -37,6 +34,7 @@
 #define ZCL_APP_OFFER_BOARD_LIST "fleet.board.list.raw"
 #define ZCL_APP_OFFER_BOARD_SHOW "fleet.board.show"
 #define ZCL_APP_OFFER_BOARD_POST "fleet.board.post"
+#define ZCL_APP_OFFER_BOARD_STATUS "fleet.board.status"
 #define ZCL_APP_OFFER_BUNDLE_OFFER "fleet.bundle.offer"
 #define ZCL_APP_OFFER_BUNDLE_FETCH "fleet.bundle.fetch"
 #define ZCL_APP_HOST_ENABLE "app.host.enable"
@@ -49,10 +47,15 @@ bool zcl_app_offer_local_endpoint(char host[static 63],
 /* One catalog row: a verified entry and the post that carried it. */
 struct zcl_app_offer_row {
     struct zcl_app_offer offer;
+    struct zcl_app_offer_v2 offer_v2;
+    bool has_v2;
     char post_id[65];
     char host[65];
     int64_t created_at;
 };
+
+bool zcl_app_offer_parse_row(struct zcl_app_offer_row *row,
+                             const char *text, size_t len);
 
 /* A host-signed observation, not a proof of independent execution. */
 struct zcl_app_rebuild {
@@ -65,6 +68,8 @@ bool zcl_app_rebuild_format(const struct zcl_app_rebuild *observation,
                             char *out, size_t cap);
 bool zcl_app_rebuild_count(const struct zcl_app_rebuild *local, size_t *count,
                            struct zcl_command_reply *why);
+bool zcl_app_rebuild_count_independent(const struct zcl_app_rebuild *local,
+    const char *exclude_host, size_t *count, struct zcl_command_reply *why);
 
 /* Every field well formed (the same rules parse applies). */
 bool zcl_app_offer_valid(const struct zcl_app_offer *o);

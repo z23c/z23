@@ -89,7 +89,7 @@ ZCL_COMMAND_READY_COMMAND(
     "app.library", "app", "", "Apps",
     "Browse saved apps and node advertisements. app_profile=desktop selects the saved desktop profile instead of datadir.",
     32768, "apps,library,desktop,kept,discover",
-    "zcl.app_library.input.v1", "zcl.app_open.v1", "datadir,app_profile", "", "z23 app library",
+    "zcl.app_library.input.v1", "zcl.app_open.v1", "datadir,app_profile,qr", "", "z23 app library",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -592,7 +592,7 @@ ZCL_COMMAND_READY_COMMAND(
     "changed head or key requires a new plan. No build, run or sharing.",
     ZCL_COMMAND_LIST_BUDGET, "app,personalize,publisher,namespace,copy",
     "zcl.app_personalize.input.v1", "zcl.app_personalize.v1",
-    "copy,datadir,version,expected_head,plan_id,confirm,name,expected_revision", "",
+    "copy,datadir,version,expected_head,plan_id,confirm,name,expected_revision,qr", "",
     "z23 app personalize --input='{\"name\":\"kept:my-app\",\"expected_revision\":1}'",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -700,11 +700,12 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "app.publish", "app", "", "Publish",
     "Plan and confirm publication of a signed copy to the public apps board. "
-    "--qr=true adds a scannable code of the published offer after confirm; "
-    "the plan id ignores qr.",
+    "endpoint and peer_identity together add a v2 Noise/TCP offer and permit "
+    "an unavailable onion route. --qr=true adds a scannable code of the "
+    "published v1 offer after confirm; the plan id ignores qr.",
     ZCL_COMMAND_LARGE_LIST_BUDGET,
     "app,publish,share,catalog,board", "zcl.app_publish.input.v1",
-    "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm,qr", "copy",
+    "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm,qr,endpoint,peer_identity", "copy",
     "z23 app publish skycombat-1", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -714,10 +715,11 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "app.get", "app", "", "Get",
-    "List public offers or verify and receive an exact app identity; uri accepts a canonical scanned offer and keeps the same verification and consent plan.",
+    "List public offers or verify and receive an exact app identity; uri accepts a canonical scanned offer and keeps the same verification and consent plan. "
+    "min_rebuilders requires that many independent matching receipts before execution.",
     16384,
     "app,get,catalog,receive,board", "zcl.app_get.input.v1",
-    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm", "",
+    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm,min_rebuilders", "",
     "z23 app get alice/game", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -749,11 +751,12 @@ ZCL_COMMAND_READY_COMMAND(
     "writes nothing. With that plan_id and confirm:true, receives it as "
     "<datadir>/copies/<name>-<n> trusting exactly the verified file's "
     "publisher and root, builds it with app.build and opens that image "
-    "with app.run.copy. A file that does not verify keeps nothing.",
+    "with app.run.copy. min_rebuilders checks independent receipts before "
+    "execution. A file that does not verify keeps nothing.",
     16384,
     "app,receive,open,friend,file,z23share,trust,fingerprint",
     "zcl.app_receive_copy.input.v1", "zcl.app_receive_copy.v1",
-    "file,datadir,day,plan_id,confirm", "file",
+    "file,datadir,day,plan_id,confirm,min_rebuilders", "file",
     "z23 app open skycombat-1.z23share",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

@@ -91,6 +91,15 @@ static int aoff2_round_trip_tests(void)
     AOFF2_CHECK(zcl_app_offer_parse_v2(tor, sizeof(tor) - 1, &offer));
     AOFF2_CHECK(zcl_app_offer_format_v2(&offer, wire, sizeof(wire)));
     AOFF2_CHECK(strcmp(wire, tor) == 0);
+    struct zcl_app_offer_row row;
+    AOFF2_CHECK(zcl_app_offer_parse_row(&row, AOFF2_WIRE, sizeof(AOFF2_WIRE) - 1));
+    AOFF2_CHECK(row.has_v2 && !row.offer.onion[0]);
+    AOFF2_CHECK(!strcmp(row.offer.root, row.offer_v2.root));
+    AOFF2_CHECK(!strcmp(row.offer_v2.route.transport, "tcp"));
+    AOFF2_CHECK(zcl_app_offer_parse_row(&row, tor, sizeof(tor) - 1));
+    AOFF2_CHECK(row.has_v2 && !strcmp(row.offer.onion, row.offer_v2.route.endpoint));
+    AOFF2_CHECK(zcl_app_offer_parse_row(&row, AOFF2_OLD, sizeof(AOFF2_OLD) - 1));
+    AOFF2_CHECK(!row.has_v2);
     offer.route.peer_identity[0] = 'a';
     AOFF2_CHECK(!zcl_app_offer_valid_v2(&offer));
     return 0;

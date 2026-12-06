@@ -37,7 +37,10 @@ static bool anj_row_arg(const struct zcl_app_offer_row *r, char *out, size_t cap
     if (!anj_selected_bounded(r)) return false;
     char offer[ZCL_APP_OFFER_TEXT_MAX + 1];
     struct json_value v; json_init(&v); json_set_object(&v);
-    bool ok = zcl_app_offer_format(&r->offer, offer, sizeof(offer)) &&
+    bool formatted = r->has_v2 ?
+        zcl_app_offer_format_v2(&r->offer_v2, offer, sizeof(offer)) :
+        zcl_app_offer_format(&r->offer, offer, sizeof(offer));
+    bool ok = formatted &&
         json_push_kv_str(&v, "post_id", r->post_id) && json_push_kv_str(&v, "host", r->host) &&
         json_push_kv_int(&v, "created_at", r->created_at) && json_push_kv_str(&v, "offer", offer);
     size_t n = ok ? json_write(&v, out, cap) : cap;

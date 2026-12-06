@@ -29,6 +29,17 @@ bool app_network_json_canonical(const struct json_value *v, const char *wire, si
     bool ok = json_write(v, canonical, len + 1) == len && !memcmp(canonical, wire, len);
     free(canonical); return ok;
 }
+static bool anr_route_equal(const struct zcl_app_offer_row *a,
+                            const struct zcl_app_offer_row *b)
+{
+    if (a->has_v2 != b->has_v2) return false;
+    if (!a->has_v2) return !strcmp(a->offer.onion, b->offer.onion);
+    const struct zcl_app_offer_route_v2 *x = &a->offer_v2.route;
+    const struct zcl_app_offer_route_v2 *y = &b->offer_v2.route;
+    return !strcmp(x->transport, y->transport) &&
+        !strcmp(x->endpoint, y->endpoint) &&
+        !strcmp(x->peer_identity, y->peer_identity);
+}
 bool app_network_row_equal(const struct zcl_app_offer_row *a, const struct zcl_app_offer_row *b)
 {
     const struct zcl_app_offer *x = &a->offer, *y = &b->offer;
@@ -36,15 +47,16 @@ bool app_network_row_equal(const struct zcl_app_offer_row *a, const struct zcl_a
         a->created_at == b->created_at && !strcmp(x->name, y->name) &&
         !strcmp(x->root, y->root) && !strcmp(x->publisher, y->publisher) &&
         !strcmp(x->carrier, y->carrier) && !strcmp(x->sha256, y->sha256) &&
-        !strcmp(x->onion, y->onion) && x->size == y->size;
+        x->size == y->size && anr_route_equal(a, b);
 }
 bool app_network_row_decode(const struct json_value *v, struct zcl_app_offer_row *row)
 {
     if (!row || !anr_keys(v)) return false;
+    memset(row, 0, sizeof(*row));
     const char *id = app_network_json_string(v, "post_id"), *host = app_network_json_string(v, "host");
     const char *offer = app_network_json_string(v, "offer"); const struct json_value *created = json_get(v, "created_at");
     if (!vcs_app_offer_hex_valid(id, 32) || !vcs_app_offer_hex_valid(host, 32) ||
         !created || created->type != JSON_INT || json_get_int(created) <= 0 || !offer ||
-        !zcl_app_offer_parse(offer, strlen(offer), &row->offer)) return false;
+        !zcl_app_offer_parse_row(row, offer, strlen(offer))) return false;
     memcpy(row->post_id, id, 65); memcpy(row->host, host, 65); row->created_at = json_get_int(created); return true;
 }

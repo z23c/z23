@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: the zcl.app_offer.v1 catalog entry and the catalog read (see
+ * Purpose: zcl.app_offer.v1 and v2 catalog entries and reads (see
  * command/native_app_offer.h). Every post is untrusted: its board
  * signature is checked here again, and its text is parsed strictly. */
 
@@ -7,6 +7,9 @@
 
 #include "command/native_app_compose.h"
 #include "command/native_fleet_bundle.h"
+#include "command/native_app_get_stage.h"
+#include "command/app_image.h"
+#include "command/native_zcode_package_copy.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -14,6 +17,7 @@
 #include "json/json.h"
 #include "net/acme_b64url.h"
 #include "platform/time_compat.h"
+#include "platform/toolchain.h"
 #include "session/fleet_board_proto.h"
 
 #include <stdio.h>
@@ -113,6 +117,28 @@ static bool zao_post_keys(const struct json_value *post,
            zcl_hex_decode_lower(sig, p->signature, FLEET_BOARD_SIG_BYTES);
 }
 
+bool zcl_app_offer_parse_row(struct zcl_app_offer_row *row,
+                             const char *text, size_t len)
+{
+    if (!row) return false;
+    memset(&row->offer, 0, sizeof(row->offer));
+    memset(&row->offer_v2, 0, sizeof(row->offer_v2));
+    row->has_v2 = false;
+    if (zcl_app_offer_parse(text, len, &row->offer)) return true;
+    if (!zcl_app_offer_parse_v2(text, len, &row->offer_v2)) return false;
+    const struct zcl_app_offer_v2 *o = &row->offer_v2;
+    (void)snprintf(row->offer.name, sizeof(row->offer.name), "%s", o->name);
+    (void)snprintf(row->offer.root, sizeof(row->offer.root), "%s", o->root);
+    (void)snprintf(row->offer.publisher, sizeof(row->offer.publisher), "%s", o->publisher);
+    (void)snprintf(row->offer.carrier, sizeof(row->offer.carrier), "%s", o->carrier);
+    (void)snprintf(row->offer.sha256, sizeof(row->offer.sha256), "%s", o->sha256);
+    row->offer.size = o->size;
+    if (!strcmp(o->route.transport, "tor"))
+        (void)snprintf(row->offer.onion, sizeof(row->offer.onion), "%s", o->route.endpoint);
+    row->has_v2 = true;
+    return true;
+}
+
 bool zcl_app_offer_from_post(const struct json_value *post,
                              struct zcl_app_offer_row *row)
 {
@@ -128,7 +154,7 @@ bool zcl_app_offer_from_post(const struct json_value *post,
               fleet_board_post_verify(p) == FLEET_BOARD_OK &&
               fleet_board_post_check_time(p, platform_time_wall_unix()) ==
                   FLEET_BOARD_OK &&
-              zcl_app_offer_parse(p->text, p->text_len, &row->offer);
+              zcl_app_offer_parse_row(row, p->text, p->text_len);
     if (ok) {
         fleet_board_id_to_hex(p->id, row->post_id);
         fleet_board_id_to_hex(p->host_pubkey, row->host);
@@ -243,6 +269,16 @@ bool zcl_app_offer_parse_text_or_uri(const char *text, size_t len,
 
 /* ── the catalog ─────────────────────────────────────────────────────── */
 
+static bool zao_same_route(const struct zcl_app_offer_row *a,
+                           const struct zcl_app_offer_row *b)
+{
+    if (a->has_v2 != b->has_v2) return false;
+    if (!a->has_v2) return !strcmp(a->offer.onion, b->offer.onion);
+    return !strcmp(a->offer_v2.route.transport, b->offer_v2.route.transport) &&
+        !strcmp(a->offer_v2.route.endpoint, b->offer_v2.route.endpoint) &&
+        !strcmp(a->offer_v2.route.peer_identity, b->offer_v2.route.peer_identity);
+}
+
 /* Coalesce repeats only when the signed host and advertised bytes agree. */
 static bool zao_add_row(struct zcl_app_offer_row *rows, size_t cap,
                         size_t *count, const struct zcl_app_offer_row *row)
@@ -252,7 +288,7 @@ static bool zao_add_row(struct zcl_app_offer_row *rows, size_t cap,
         if (strcmp(rows[i].host, row->host) || strcmp(a->name, b->name) ||
             strcmp(a->root, b->root) || strcmp(a->publisher, b->publisher) ||
             strcmp(a->carrier, b->carrier) || strcmp(a->sha256, b->sha256) ||
-            strcmp(a->onion, b->onion) || a->size != b->size)
+            a->size != b->size || !zao_same_route(&rows[i], row))
             continue;
         if (row->created_at > rows[i].created_at)
             rows[i] = *row;
@@ -509,7 +545,25 @@ static bool zar_matches(const struct zcl_app_rebuild *a, const struct zcl_app_re
         !strcmp(a->image, b->image) && !strcmp(a->target, b->target) && !strcmp(a->environment, b->environment);
 }
 
-bool zcl_app_rebuild_count(const struct zcl_app_rebuild *local, size_t *count, struct zcl_command_reply *why)
+static int zar_count_one(const struct zcl_app_rebuild *local, const char *exclude,
+    char hosts[ZCL_APP_OFFER_ROWS_MAX][65], size_t *count, const struct json_value *post)
+{
+    struct zcl_app_rebuild r = {0};
+    char host[65];
+    int valid = zar_post(post, &r, host);
+    if (valid <= 0) return valid;
+    if (!zar_matches(&r, local) || (exclude && !strcmp(host, exclude))) return 0;
+    size_t j = 0;
+    while (j < *count && strcmp(hosts[j], host)) ++j;
+    if (j == *count) {
+        memcpy(hosts[*count], host, sizeof(host));
+        ++*count;
+    }
+    return 1;
+}
+
+static bool zar_count(const struct zcl_app_rebuild *local, const char *exclude,
+                      size_t *count, struct zcl_command_reply *why)
 {
     struct json_value in; *count = 0;
     const char *kv[] = {"room", "apps", "scope", "public", "kind", "result"};
@@ -521,15 +575,29 @@ bool zcl_app_rebuild_count(const struct zcl_app_rebuild *local, size_t *count, s
     const struct json_value *posts = json_get(&why->data, "posts");
     if (!posts || posts->type != JSON_ARR || json_size(posts) >= ZCL_APP_OFFER_ROWS_MAX) return false;
     char hosts[ZCL_APP_OFFER_ROWS_MAX][65];
-    for (size_t i = 0; i < json_size(posts); ++i) {
-        struct zcl_app_rebuild r = {0}; char host[65];
-        int valid = zar_post(json_at(posts, i), &r, host);
-        if (valid < 0) { *count = 0; return false; }
-        if (!valid || !zar_matches(&r, local)) continue;
-        size_t j = 0; while (j < *count && strcmp(hosts[j], host)) ++j;
-        if (j == *count) { memcpy(hosts[*count], host, sizeof(host)); ++*count; }
-    }
+    for (size_t i = 0; i < json_size(posts); ++i)
+        if (zar_count_one(local, exclude, hosts, count, json_at(posts, i)) < 0) {
+            *count = 0;
+            return false;
+        }
     return true;
+}
+
+bool zcl_app_rebuild_count(const struct zcl_app_rebuild *local, size_t *count,
+                           struct zcl_command_reply *why)
+{
+    return zar_count(local, NULL, count, why);
+}
+
+bool zcl_app_rebuild_count_independent(const struct zcl_app_rebuild *local,
+    const char *exclude_host, size_t *count, struct zcl_command_reply *why)
+{
+    if (!vcs_app_offer_hex_valid(exclude_host, 32)) {
+        zcl_command_reply_init(why, "zcl.app_rebuild.list.v1");
+        *count = 0;
+        return false;
+    }
+    return zar_count(local, exclude_host, count, why);
 }
 
 void zcl_app_offer_age(int64_t created_at, int64_t now, char *out,
@@ -744,4 +812,317 @@ bool zcl_app_offer_call(const char *path, const struct json_value *input,
                         struct zcl_command_reply *out)
 {
     return (g_zao_call ? g_zao_call : zao_default_call)(path, input, out);
+}
+
+#define AOR_COMMAND "app.get"
+#define AOR_QUORUM_MAX 64
+
+bool app_offer_min_rebuilders(const struct json_value *input, int64_t *minimum)
+{
+    if (!minimum) return false;
+    *minimum = 0;
+    const struct json_value *value = json_get(input, "min_rebuilders");
+    if (!value) return true;
+    if (value->type != JSON_INT || json_get_int(value) < 1 ||
+        json_get_int(value) > AOR_QUORUM_MAX) return false;
+    *minimum = json_get_int(value);
+    return true;
+}
+
+void app_offer_quorum_plan(const char *domain, const uint8_t base[32],
+                           int64_t minimum, uint8_t out[32])
+{
+    char base_hex[65], bound[24];
+    zcl_hex_encode(base, 32, base_hex);
+    (void)snprintf(bound, sizeof(bound), "%lld", (long long)minimum);
+    const char *parts[] = {base_hex, bound, "prelaunch-rebuild-quorum-v1"};
+    vcs_app_plan_hash(domain, parts, 3, out);
+}
+
+static bool aor_record_field(const struct json_value *build, const char *key,
+                             const uint8_t expected[32])
+{
+    uint8_t value[32];
+    const char *s = zcl_package_copy_str(build, key);
+    return vcs_app_offer_hex_valid(s, 32) && zcl_hex_decode_lower(s, value, sizeof(value)) &&
+        !memcmp(value, expected, sizeof(value));
+}
+
+static bool aor_record_keys(const struct json_value *build, uint8_t package[32],
+                            uint8_t environment[32], uint8_t dependency[32])
+{
+    if (!build || build->type != JSON_OBJ) return false;
+    const char *version = zcl_package_copy_str(build, "version");
+    const char *pkg = zcl_package_copy_str(build, "package_root");
+    const char *env = zcl_package_copy_str(build, "env_root");
+    const char *dep = zcl_package_copy_str(build, "dependency_root");
+    return vcs_app_offer_hex_valid(version, 32) && vcs_app_offer_hex_valid(pkg, 32) &&
+        vcs_app_offer_hex_valid(env, 32) && vcs_app_offer_hex_valid(dep, 32) &&
+        zcl_hex_decode_lower(pkg, package, 32) &&
+        zcl_hex_decode_lower(env, environment, 32) &&
+        zcl_hex_decode_lower(dep, dependency, 32);
+}
+
+static bool aor_load_record(const struct json_value *build, const char *opened,
+                            struct app_image_build *rec, uint8_t record[32])
+{
+    const char *store = zcl_package_copy_str(build, "record_store");
+    uint8_t package[32], environment[32], dependency[32];
+    if (!store || !aor_record_keys(build, package, environment, dependency)) return false;
+    bool hit = false;
+    if (!app_image_build_load(store, package, environment, dependency, rec, &hit).ok ||
+        !hit || !app_image_build_id(rec, record).ok ||
+        !aor_record_field(build, "record_id", record) ||
+        !aor_record_field(build, "closure_root", rec->closure_root) ||
+        !aor_record_field(build, "image_sha3", rec->image_sha3)) return false;
+    uint8_t opened_hash[32];
+    return vcs_app_offer_hex_valid(opened, 32) && zcl_hex_decode_lower(opened, opened_hash, 32) &&
+        !memcmp(opened_hash, rec->image_sha3, 32);
+}
+
+static bool aor_observation(const struct zcl_app_offer_row *row,
+                            const struct json_value *build, const char *opened,
+                            struct zcl_app_rebuild *r)
+{
+    struct app_image_build rec;
+    uint8_t record[32];
+    if (!row || !aor_load_record(build, opened, &rec, record)) return false;
+    const char *version = zcl_package_copy_str(build, "version");
+    memset(r, 0, sizeof(*r));
+    (void)snprintf(r->publisher, sizeof(r->publisher), "%s", row->offer.publisher);
+    (void)snprintf(r->release_root, sizeof(r->release_root), "%s", row->offer.root);
+    (void)snprintf(r->version, sizeof(r->version), "%s", version);
+    zcl_hex_encode(rec.package_root, 32, r->package_root);
+    zcl_hex_encode(rec.closure_root, 32, r->closure);
+    zcl_hex_encode(rec.env_root, 32, r->environment);
+    zcl_hex_encode(rec.dependency_root, 32, r->dependency);
+    zcl_hex_encode(rec.image_sha3, 32, r->image);
+    zcl_hex_encode(record, 32, r->record);
+    return platform_toolchain_canonical_target(r->target, sizeof(r->target));
+}
+
+static void aor_rebuild_post(struct json_value *data, const struct zcl_app_rebuild *r)
+{
+    char text[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    if (!zcl_app_rebuild_format(r, text, sizeof(text))) {
+        (void)json_push_kv_str(data, "rebuild_report", "unavailable: invalid observation");
+        return;
+    }
+    struct json_value in;
+    struct zcl_command_reply post;
+    const char *kv[] = {"room", "apps", "scope", "public", "kind", "result", "text", text};
+    bool built = zcl_app_input(&in, kv, 8) && json_push_kv_int(&in, "ttl", 2592000);
+    bool posted = built && zcl_app_offer_call(ZCL_APP_OFFER_BOARD_POST, &in, &post);
+    json_free(&in);
+    if (!built) zcl_command_reply_init(&post, "zcl.app_rebuild.post.v1");
+    const char *id = posted ? zcl_app_inner_str(&post, "id") : NULL;
+    if (!vcs_app_offer_hex_valid(id, 32)) {
+        (void)json_push_kv_str(data, "rebuild_report", "publication unconfirmed; retry the observation");
+        (void)json_push_kv_str(data, "rebuild_retry_text", text);
+        char retry[ZCL_APP_OFFER_TEXT_MAX + 160u];
+        int n = snprintf(retry, sizeof(retry),
+            "z23 fleet board post --kind=result --scope=public --room=apps --ttl=2592000 --text='%s'", text);
+        if (n > 0 && (size_t)n < sizeof(retry))
+            (void)json_push_kv_str(data, "rebuild_retry", retry);
+        zcl_command_reply_free(&post);
+        return;
+    }
+    (void)json_push_kv_str(data, "rebuild_report", "published");
+    (void)json_push_kv_str(data, "rebuild_post_id", id);
+    zcl_command_reply_free(&post);
+}
+
+static bool aor_report_count(const struct zcl_app_rebuild *r,
+                             struct zcl_command_reply *reply)
+{
+    struct zcl_command_reply why;
+    size_t count = 0;
+    bool ok = zcl_app_rebuild_count(r, &count, &why);
+    bool described;
+    if (ok) {
+        described = json_push_kv_int(&reply->data, "matching_rebuild_keys", (int64_t)count) &&
+            json_push_kv_str(&reply->data, "rebuild_count_status",
+                             "local snapshot; global count unknown");
+    } else {
+        described = json_push_kv_str(&reply->data, "rebuild_count_status",
+                                     "incomplete: board query unavailable or capped");
+    }
+    zcl_command_reply_free(&why);
+    return described;
+}
+
+static bool aor_observation_valid(const struct zcl_app_offer_row *row,
+    const struct json_value *build, const char *image, struct zcl_app_rebuild *r)
+{
+    const struct json_value *made = json_get(build, "make_ran");
+    return made && made->type == JSON_BOOL && aor_observation(row, build, image, r);
+}
+
+void app_offer_rebuild_report(const struct zcl_app_offer_row *row,
+    const struct json_value *build, const char *image, struct zcl_command_reply *reply)
+{
+    struct zcl_app_rebuild r;
+    struct json_value *data = &reply->data;
+    if (!aor_observation_valid(row, build, image, &r)) {
+        (void)json_push_kv_str(data, "rebuild_report",
+                               "unavailable: build evidence could not be verified");
+        (void)json_push_kv_str(data, "rebuild_count_status",
+                               "incomplete: build evidence unavailable");
+        return;
+    }
+    if (json_get_bool(json_get(build, "make_ran"))) aor_rebuild_post(data, &r);
+    else (void)json_push_kv_str(data, "rebuild_report", "not published: cached image");
+    (void)aor_report_count(&r, reply);
+}
+
+static const struct json_value *aor_rebuild_envelope(const struct json_value *wire,
+                                                      const char *command)
+{
+    const char *actual = zcl_package_copy_str(wire, "command");
+    const char *status = zcl_package_copy_str(wire, "status");
+    const struct json_value *ok = json_get(wire, "ok"), *data = json_get(wire, "data");
+    return actual && !strcmp(actual, command) && status && !strcmp(status, "passed") &&
+        ok && ok->type == JSON_BOOL && json_get_bool(ok) && data &&
+        data->type == JSON_OBJ ? data : NULL;
+}
+
+enum app_get_rebuild_state app_get_rebuild_prepare(const struct zcl_app_offer_row *row,
+    const struct json_value *wire, const struct json_value *open_wire,
+    struct zcl_app_rebuild *observation)
+{
+    const struct json_value *data = aor_rebuild_envelope(wire, "app.build");
+    const struct json_value *made = json_get(data, "make_ran");
+    const struct json_value *opened = aor_rebuild_envelope(open_wire, "app.open");
+    const char *image = zcl_package_copy_str(opened, "image_sha3");
+    const char *version = zcl_package_copy_str(data, "version");
+    const char *open_version = zcl_package_copy_str(opened, "version");
+    const char *package = zcl_package_copy_str(data, "package_root");
+    const char *open_package = zcl_package_copy_str(opened, "package_root");
+    if (!row || !observation || !data || !opened || !made || made->type != JSON_BOOL)
+        return APP_GET_REBUILD_INVALID;
+    if (!version || !open_version || strcmp(version, open_version) || !package ||
+        !open_package || strcmp(package, open_package)) return APP_GET_REBUILD_INVALID;
+    if (!aor_observation(row, data, image, observation)) return APP_GET_REBUILD_INVALID;
+    return json_get_bool(made) ? APP_GET_REBUILD_FRESH : APP_GET_REBUILD_CACHED;
+}
+
+bool app_get_rebuild_publish(const struct zcl_app_rebuild *observation,
+                             struct zcl_command_reply *reply)
+{
+    if (!observation || !reply) return false;
+    aor_rebuild_post(&reply->data, observation);
+    const char *status = zcl_package_copy_str(&reply->data, "rebuild_report");
+    const char *id = zcl_package_copy_str(&reply->data, "rebuild_post_id");
+    const char *retry = zcl_package_copy_str(&reply->data, "rebuild_retry_text");
+    if (!status || (!strcmp(status, "published") ? !vcs_app_offer_hex_valid(id, 32) : !retry)) {
+        app_get_rebuild_result_unavailable(reply);
+        return false;
+    }
+    bool described = aor_report_count(observation, reply);
+    if (!described) app_get_rebuild_result_unavailable(reply);
+    return described;
+}
+
+void app_get_rebuild_result_unavailable(struct zcl_command_reply *reply)
+{
+    if (!reply) return;
+    struct json_value facts;
+    json_init(&facts);
+    json_set_object(&facts);
+    const char *keys[] = {"rebuild_report", "rebuild_post_id", "rebuild_retry_text"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        const struct json_value *value = json_get(&reply->data, keys[i]);
+        if (value) (void)json_push_kv(&facts, keys[i], value);
+    }
+    (void)json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    zcl_package_copy_fail(reply, "REBUILD_RESULT_UNAVAILABLE", true,
+        "the copy remains; the public report may have been posted, so inspect before retrying",
+        AOR_COMMAND);
+}
+
+static bool aor_local_host(char host[65])
+{
+    struct json_value in;
+    json_init(&in);
+    json_set_object(&in);
+    struct zcl_command_reply status;
+    bool ok = zcl_app_offer_call(ZCL_APP_OFFER_BOARD_STATUS, &in, &status);
+    json_free(&in);
+    const char *host_text = ok ? zcl_app_inner_str(&status, "host") : NULL;
+    ok = vcs_app_offer_hex_valid(host_text, 32);
+    if (ok) memcpy(host, host_text, 65);
+    zcl_command_reply_free(&status);
+    return ok;
+}
+
+static bool aor_gate_refuse(struct zcl_command_reply *reply, const char *code,
+                            const char *message, int64_t minimum, size_t observed)
+{
+    (void)json_push_kv_int(&reply->data, "min_rebuilders", minimum);
+    (void)json_push_kv_int(&reply->data, "independent_rebuilders", (int64_t)observed);
+    (void)json_push_kv_str(&reply->data, "rebuild_quorum", "refused");
+    zcl_package_copy_fail(reply, code, true, message, AOR_COMMAND);
+    return false;
+}
+
+static bool aor_gate_observation(const struct zcl_app_offer_row *row,
+    const struct json_value *build, struct zcl_app_rebuild *observation,
+    struct zcl_command_reply *reply, int64_t minimum)
+{
+    const char *image = zcl_package_copy_str(build, "image_sha3");
+    if (aor_observation_valid(row, build, image, observation)) return true;
+    return aor_gate_refuse(reply, "REBUILD_QUORUM_UNAVAILABLE",
+        "build evidence could not be verified before launch", minimum, 0);
+}
+
+static bool aor_gate_publication(const struct json_value *build,
+    const struct zcl_app_rebuild *observation, struct zcl_command_reply *reply,
+    int64_t minimum)
+{
+    if (!json_get_bool(json_get(build, "make_ran"))) {
+        (void)json_push_kv_str(&reply->data, "rebuild_report", "not published: cached image");
+        return true;
+    }
+    aor_rebuild_post(&reply->data, observation);
+    const char *status = zcl_package_copy_str(&reply->data, "rebuild_report");
+    if (status && !strcmp(status, "published")) return true;
+    return aor_gate_refuse(reply, "REBUILD_QUORUM_UNAVAILABLE",
+        "the local rebuild receipt could not be confirmed before launch", minimum, 0);
+}
+
+static bool aor_gate_count(const struct zcl_app_rebuild *observation,
+    struct zcl_command_reply *reply, int64_t minimum, size_t *observed)
+{
+    char host[65];
+    if (!aor_local_host(host))
+        return aor_gate_refuse(reply, "REBUILD_QUORUM_UNAVAILABLE",
+            "the local board identity is unavailable before launch", minimum, 0);
+    struct zcl_command_reply why;
+    bool ok = zcl_app_rebuild_count_independent(observation, host, observed, &why);
+    zcl_command_reply_free(&why);
+    if (!ok) return aor_gate_refuse(reply, "REBUILD_QUORUM_UNAVAILABLE",
+        "independent rebuild receipts are unavailable or capped", minimum, 0);
+    (void)json_push_kv_int(&reply->data, "matching_rebuild_keys", (int64_t)*observed);
+    (void)json_push_kv_str(&reply->data, "rebuild_count_status",
+                           "local snapshot; global count unknown");
+    return true;
+}
+
+bool app_offer_rebuild_gate(const struct zcl_app_offer_row *row,
+    const struct json_value *build, int64_t minimum, struct zcl_command_reply *reply)
+{
+    struct zcl_app_rebuild observation;
+    size_t observed = 0;
+    if (minimum < 1 || minimum > AOR_QUORUM_MAX ||
+        !aor_gate_observation(row, build, &observation, reply, minimum) ||
+        !aor_gate_publication(build, &observation, reply, minimum) ||
+        !aor_gate_count(&observation, reply, minimum, &observed)) return false;
+    if (observed < (size_t)minimum)
+        return aor_gate_refuse(reply, "REBUILD_QUORUM_UNMET",
+            "independent rebuild quorum is not satisfied; execution was not attempted",
+            minimum, observed);
+    return json_push_kv_int(&reply->data, "min_rebuilders", minimum) &&
+        json_push_kv_int(&reply->data, "independent_rebuilders", (int64_t)observed) &&
+        json_push_kv_str(&reply->data, "rebuild_quorum", "satisfied");
 }

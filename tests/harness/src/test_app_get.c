@@ -79,6 +79,7 @@ int test_app_get(void)
 #include "net/tor_integration.h"
 #include "plugin/plugin_dist.h"
 #include "plugin/plugin_pack.h"
+#include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
 #include "vcs/bundle_carry.h"
@@ -113,6 +114,8 @@ int test_app_get(void)
     "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion"
 #define TAG_ENDPOINT TAG_ONION ":28133"
 #define TAG_LOCAL_HOST "1111111111111111111111111111111111111111111111111111111111111111"
+#define TAG_NOISE_PEER "noise:" TAG_LOCAL_HOST
+#define TAG_TCP_ENDPOINT "127.0.0.1:28333"
 #define TAG_TEXT (ZCL_APP_OFFER_TEXT_MAX + 1u)
 
 /* The `app discover` worker-child seam this file owns (see
@@ -166,6 +169,7 @@ struct tag_stub {
     bool fail_host_output_alloc;
     int fetch_failures;
     char fetch_root[65], fetch_peer[96], fetch_out[TAG_PATH], shown_id[65];
+    char fetch_endpoint[ZCL_APP_OFFER_V2_ENDPOINT_MAX + 1u];
 };
 
 static struct tag_stub g_tag;
@@ -180,7 +184,6 @@ static bool tag_capture_signed_post(struct zcl_command_reply *out);
 extern bool zcl_app_get_host_reply_valid_for_testing(const struct json_value *, const char *);
 extern void zcl_test_app_get_host_enabled(const char *, const char *, const char *, struct zcl_command_reply *);
 extern bool zcl_test_app_publish_next(char *, size_t, const char *, const char *, const char *, const char *);
-extern void zcl_test_app_get_confirm_presenter(app_confirm_presenter presenter, void *context);
 
 static bool tag_host_reply_case(const char *ok_field, const char *host,
                                 const char *carrier, const char *generation)
@@ -695,10 +698,13 @@ static bool tag_offer(const struct json_value *in, struct zcl_command_reply *out
     tag_sha(g_tag.bytes, g_tag.len, g_tag.sha);
     g_tag.offers++;
     if (g_tag.change_after_offer) g_tag.onion_changed = true;
+    const char *endpoint = tag_in(in, "endpoint");
     return json_push_kv_str(&out->data, "root", g_tag.bad_host_offer ? "bad" : TAG_CARRIER) &&
            json_push_kv_str(&out->data, "sha256", g_tag.sha) &&
            json_push_kv_int(&out->data, "size", (int64_t)g_tag.len) &&
-           json_push_kv_bool(&out->data, "pinned", true);
+           json_push_kv_bool(&out->data, "pinned", true) &&
+           (!*endpoint || (json_push_kv_str(&out->data, "noise_peer", TAG_NOISE_PEER) &&
+               json_push_kv_str(&out->data, "endpoint", endpoint)));
 }
 
 static bool tag_change_staged(void)
@@ -708,6 +714,22 @@ static bool tag_change_staged(void)
     int c = fgetc(f); bool ok = c != EOF && fseek(f, 0, SEEK_SET) == 0 && fputc(c ^ 1, f) != EOF;
     if (fclose(f) != 0) ok = false;
     return ok;
+}
+
+static bool tag_current_stage_dir(char *out, size_t cap)
+{
+    if (snprintf(out, cap, "%s", g_tag.fetch_out) >= (int)cap) return false;
+    char *slash = strrchr(out, '/');
+    if (!slash) return false;
+    *slash = '\0';
+    return true;
+}
+
+static bool tag_remove_plan_stage(void)
+{
+    char dir[TAG_PATH];
+    return tag_current_stage_dir(dir, sizeof(dir)) &&
+        unlink(g_tag.fetch_out) == 0 && rmdir(dir) == 0;
 }
 
 static bool tag_real_board_post(const struct json_value *in, struct zcl_command_reply *out)
@@ -757,6 +779,19 @@ static void tag_wait_fetch_progress(void)
         if (!atomic_load(&tag_fetch_progress_release)) atomic_store(&tag_fetch_progress_timeout, true);
     }
 }
+/* Match the real fleet fetch's exclusive, owner-only output. */
+static bool tag_write_fetch(const void *bytes, size_t len)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_create(g_tag.fetch_out, &file))
+        return false;
+    bool ok = platform_private_file_write_at(&file, bytes, len, 0) &&
+        platform_private_file_flush(&file);
+    platform_private_file_close(&file);
+    return ok;
+}
+
 static bool tag_fetch(const struct json_value *in, struct zcl_command_reply *out)
 {
     tag_wait_fetch_progress();
@@ -767,19 +802,18 @@ static bool tag_fetch(const struct json_value *in, struct zcl_command_reply *out
                    tag_in(in, "peer"));
     (void)snprintf(g_tag.fetch_out, sizeof(g_tag.fetch_out), "%s",
                    tag_in(in, "out"));
+    (void)snprintf(g_tag.fetch_endpoint, sizeof(g_tag.fetch_endpoint), "%s",
+                   tag_in(in, "endpoint"));
     if (g_tag.fetch_failures > 0) { g_tag.fetch_failures--; return false; }
     if (!g_tag.bytes || g_tag.len < 64)
         return false;
     if (g_tag.fetch_partial) {
-        FILE *partial = fopen(g_tag.fetch_out, "wbx");
-        if (partial) { (void)fputs("partial", partial); (void)fclose(partial); }
+        (void)tag_write_fetch("partial", sizeof("partial") - 1);
         return false;
     }
     if (g_tag.tamper)
         g_tag.bytes[g_tag.len / 2] ^= 0x01;
-    FILE *f = fopen(g_tag.fetch_out, "wbx");
-    bool ok = f && fwrite(g_tag.bytes, 1, g_tag.len, f) == g_tag.len;
-    ok = f ? fclose(f) == 0 && ok : false;
+    bool ok = tag_write_fetch(g_tag.bytes, g_tag.len);
     if (g_tag.tamper)
         g_tag.bytes[g_tag.len / 2] ^= 0x01;
     return ok && json_push_kv_str(&out->data, "state", "complete");
@@ -934,6 +968,8 @@ static bool tag_call(const char *path, const struct json_value *in,
         ok = tag_list(in, out);
     else if (strcmp(path, ZCL_APP_OFFER_BOARD_SHOW) == 0)
         ok = tag_show(in, out);
+    else if (strcmp(path, ZCL_APP_OFFER_BOARD_STATUS) == 0)
+        ok = json_push_kv_str(&out->data, "host", TAG_LOCAL_HOST);
     else if (strcmp(path, "core.network.onion.status") == 0)
         ok = tag_onion_status(out);
     else if (strcmp(path, ZCL_APP_HOST_ENABLE) == 0)
@@ -3039,6 +3075,7 @@ static int tag_published_continuation(struct tag_world *w)
         close(saved); fclose(out);
         ASSERT(handled && restored && rc == 0);
         ASSERT(g_tag.shows == shows + 1 && g_tag.catalog_lists == lists);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     return failures;
@@ -3083,6 +3120,7 @@ static int tag_identity_selection(struct tag_world *w)
         ASSERT(asf_pass("app.get", &l));
         ASSERT(strcmp(asf_get(&l, "package_root"), w->offer.root) == 0);
         asf_close(&l);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     return failures;
@@ -3124,6 +3162,7 @@ static int tag_get_plan_hint(struct tag_world *w)
         ASSERT(strstr(next, root_sel) != NULL);
         ASSERT(strstr(next, publisher_sel) != NULL);
         ASSERT(strstr(next, " --yes") != NULL);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     return failures;
@@ -3162,6 +3201,7 @@ static int tag_endpoint_limit(struct tag_world *w)
         ASSERT(asf_pass("app.get", &l));
         ASSERT(strcmp(asf_get(&l, "offer_id"), offer) == 0);
         asf_close(&l);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     g_tag.fetch_failures = 0;
@@ -3198,6 +3238,7 @@ static int tag_independent_fallback(struct tag_world *w, bool corrupt)
         ASSERT_EQ(g_tag.fetches, fetches + 2);
         ASSERT(!strncmp(g_tag.fetch_peer, second.onion, strlen(second.onion)));
         ASSERT_EQ(g_tag.offers, offers); ASSERT_EQ(g_tag.posts, posts);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     g_tag.fetch_failures = 0;
@@ -3352,7 +3393,7 @@ static int tag_b_plan(struct tag_world *w)
 {
     int failures = 0;
     TEST("app get: the plan fetches the entry's carrier from its onion, "
-         "hands receive the exact bytes and keeps nothing") {
+         "verifies it and retains only the private staged carrier") {
         struct asf_leaf l;
         int fetches = g_tag.fetches;
         int offers = g_tag.offers;
@@ -3380,6 +3421,13 @@ static int tag_b_plan(struct tag_world *w)
         ASSERT(!asf_flag(&l, "executed"));
         asf_close(&l);
         ASSERT_EQ(tag_glob(w->j.b_datadir, "copies/*"), 0u);
+        ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 1u);
+        char stage_dir[TAG_PATH];
+        struct stat stage_stat;
+        ASSERT(tag_current_stage_dir(stage_dir, sizeof(stage_dir)));
+        ASSERT(stat(stage_dir, &stage_stat) == 0 && S_ISDIR(stage_stat.st_mode) &&
+               (stage_stat.st_mode & 07777) == 0700);
+        ASSERT(tag_remove_plan_stage());
         ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
         PASS();
     } _test_next:;
@@ -6454,6 +6502,7 @@ static int tag_failed_fetch_cleanup(struct tag_world *w)
         ASSERT(json_push_kv_str(&l.in, "name", w->name));
         ASSERT(asf_pass("app.get", &l));
         asf_close(&l);
+        ASSERT(tag_remove_plan_stage());
         PASS();
     } _test_next:;
     g_tag.fetch_partial = false;
@@ -6781,88 +6830,58 @@ static bool tag_receive_observation_cases(struct tag_world *w)
     return tag_receive_observations(datadir, file, false) &&
         tag_receive_observations(datadir, file, true);
 }
-/* The confirmed get's fetch must not be silent: it shows the same bounded
- * download window Discover shows, and closing it cancels before Receive. */
-static bool tag_confirm_progress_presenter(void *context, const struct zcl_present_model_v1 *model,
-    const struct zcl_present_window_pages_v1 *pages, const struct zcl_present_window_live_view_v1 *live,
-    char *why, size_t cap)
+static int tag_confirm_single_fetch(struct tag_world *w)
 {
-    struct tag_discover *d = context; (void)pages;
-    if (!zcl_present_model_validate_v1(model, why, cap)) return false;
-    if (strcmp(model->request_id, "discover-fetch-progress")) return false;
-    return tag_fetch_present(d, model, live);
-}
-static int tag_confirm_progress(struct tag_world *w)
-{
-    int failures = 0; struct asf_leaf leaf; bool opened = false;
+    int failures = 0;
+    struct asf_leaf leaf;
+    bool opened = false;
     char token[33], plan[65], offer[65];
-    struct tag_discover d = {0}, child = {0};
-    TEST("app get: the confirmed fetch shows the download window; closing it cancels before Receive") {
+    long child = 0;
+    TEST("app get: confirm reuses the planned carrier without a second fetch") {
         ASSERT(tag_board_variant(w, NULL, NULL, false));
         ASSERT(setenv("HOME", w->j.b_home, 1) == 0);
-        asf_open(&leaf); opened = true;
+        asf_open(&leaf);
+        opened = true;
         ASSERT(json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
             json_push_kv_str(&leaf.in, "name", w->name));
+        int fetches = g_tag.fetches;
         ASSERT(asf_pass("app.get", &leaf));
         ASSERT(tag_get_plan_ids(&leaf, token, plan, offer));
-        d.fetch_close = true;
-        atomic_store(&tag_fetch_progress_seen, false);
-        atomic_store(&tag_fetch_progress_entered, false);
-        atomic_store(&tag_fetch_progress_release, false);
-        tag_require_fetch_progress = true;
-        zcl_test_app_get_confirm_presenter(tag_confirm_progress_presenter, &d);
+        ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 1u);
         zcl_command_reply_free(&leaf.out);
         zcl_command_reply_init(&leaf.out, "zcl.app_get.v1");
-        ASSERT(json_push_kv_str(&leaf.in, "token", token) && json_push_kv_str(&leaf.in, "offer_id", offer) &&
-            json_push_kv_str(&leaf.in, "plan_id", plan) && json_push_kv_bool(&leaf.in, "confirm", true));
-        bool passed = asf_pass("app.get", &leaf);
-        zcl_test_app_get_confirm_presenter(NULL, NULL);
-        tag_require_fetch_progress = false;
-        atomic_store(&tag_fetch_progress_release, true);
+        ASSERT(json_push_kv_str(&leaf.in, "token", token) &&
+            json_push_kv_str(&leaf.in, "offer_id", offer) &&
+            json_push_kv_str(&leaf.in, "plan_id", plan) &&
+            json_push_kv_bool(&leaf.in, "confirm", true));
+        ASSERT(asf_pass("app.get", &leaf));
+        ASSERT_EQ(g_tag.fetches, fetches + 1);
         const struct json_value *pid = json_get(&leaf.out.data, "pid");
-        if (pid && pid->type == JSON_INT) child.pid = (long)json_get_int(pid);
-        ASSERT(passed);
-        /* the confirm half was no longer silent: the download window showed */
-        ASSERT(atomic_load(&tag_fetch_progress_seen));
-        const char *status = zcl_package_copy_str(&leaf.out.data, "status");
-        ASSERT(status && !strcmp(status, "canceled"));
-        ASSERT(!json_get(&leaf.out.data, "copy") && !json_get(&leaf.out.data, "executed"));
-        ASSERT(!leaf.out.error.mutated);
+        if (pid && pid->type == JSON_INT) child = (long)json_get_int(pid);
+        ASSERT(child > 1);
         ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
         PASS();
     } _test_next:;
-    if (child.pid > 1) (void)asf_alive_then_stop(child.pid);
+    if (child > 1) (void)asf_alive_then_stop(child);
     if (opened) asf_close(&leaf);
     return failures;
 }
-/* The front door must not print "done: z23 app get NAME" when the user
- * closes the confirmed-get download window: closing it canceled the fetch
- * before Receive, so the door reports nothing changed and exits nonzero,
- * exactly like a declined y/N. */
-static int tag_door_confirm_cancel(struct tag_world *w)
+
+static int tag_door_single_fetch(struct tag_world *w)
 {
-    int failures = 0; struct tag_discover d = {0};
-    TEST("app get: closing the confirmed download window at the door reports nothing changed and exits 1") {
-        char text[2048];
+    int failures = 0;
+    TEST("app get: the front door completes plan and confirm with one fetch") {
+        char text[8192];
         ASSERT(tag_board_variant(w, NULL, NULL, false));
         ASSERT(setenv("HOME", w->j.b_home, 1) == 0);
         const char *words[5] = {"z23", "app", "get", w->name, "--yes"};
-        d.fetch_close = true;
-        /* Let the plan fetch pass, then hold the confirmed fetch until
-         * the presenter observes it and sends Close. */
-        atomic_store(&tag_fetch_progress_seen, false);
-        atomic_store(&tag_fetch_progress_entered, false);
-        atomic_store(&tag_fetch_progress_timeout, false);
-        atomic_store(&tag_fetch_progress_release, false);
-        atomic_store(&tag_fetch_progress_skip_once, true);
-        atomic_store(&tag_fetch_progress_skipped, false);
         int fetches = g_tag.fetches;
-        FILE *out = tmpfile(); ASSERT(out != NULL);
+        FILE *out = tmpfile();
+        ASSERT(out != NULL);
         int saved = dup(STDOUT_FILENO), rc = -1;
         ASSERT(saved >= 0 && fflush(stdout) == 0 &&
                dup2(fileno(out), STDOUT_FILENO) >= 0);
-        tag_require_fetch_progress = true;
-        zcl_test_app_get_confirm_presenter(tag_confirm_progress_presenter, &d);
         bool handled = zcl_app_front_door_try(asf_spec("app.get"), words, 5, 3,
                                               w->j.b_datadir, &rc);
         (void)fflush(stdout);
@@ -6872,35 +6891,24 @@ static int tag_door_confirm_cancel(struct tag_world *w)
         size_t n = fread(text, 1, sizeof(text) - 1u, out);
         text[n] = '\0';
         fclose(out);
-        zcl_test_app_get_confirm_presenter(NULL, NULL);
-        tag_require_fetch_progress = false;
-        atomic_store(&tag_fetch_progress_release, true);
         ASSERT(handled && restored);
-        ASSERT(atomic_load(&tag_fetch_progress_skipped));
-        ASSERT(!atomic_load(&tag_fetch_progress_skip_once));
-        ASSERT(atomic_load(&tag_fetch_progress_entered));
-        ASSERT(!atomic_load(&tag_fetch_progress_timeout));
-        ASSERT_EQ(g_tag.fetches, fetches + 2);
-        ASSERT(atomic_load(&tag_fetch_progress_seen));
-        ASSERT_EQ(rc, 1);
-        ASSERT(strstr(text, "download window closed") != NULL);
-        ASSERT(strstr(text, "nothing changed") != NULL);
-        ASSERT(strstr(text, "done:") == NULL);
+        ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT_EQ(rc, 0);
+        ASSERT(strstr(text, "download window closed") == NULL);
+        ASSERT(strstr(text, "opened ") != NULL);
+        long pid = asf_door_pid(text);
+        ASSERT(pid > 1 && asf_alive_then_stop(pid));
         ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
         PASS();
     } _test_next:;
-    zcl_test_app_get_confirm_presenter(NULL, NULL);
-    tag_require_fetch_progress = false;
-    atomic_store(&tag_fetch_progress_skip_once, false);
-    atomic_store(&tag_fetch_progress_skipped, false);
-    atomic_store(&tag_fetch_progress_release, true);
     return failures;
 }
+
 static int tag_b_journeys(struct tag_world *w)
 {
     int failures = tag_b_get(w);
-    if (!failures) failures += tag_confirm_progress(w);
-    if (!failures) failures += tag_door_confirm_cancel(w);
+    if (!failures) failures += tag_confirm_single_fetch(w);
+    if (!failures) failures += tag_door_single_fetch(w);
     if (!failures) failures += tag_get_observations(w, w->j.b_datadir, true);
     char fresh[TAG_PATH];
     int n = snprintf(fresh, sizeof(fresh), "%s/observation-fresh", w->root);
@@ -7514,6 +7522,249 @@ static int tag_reseed_cases(struct tag_world *w)
     return failures;
 }
 
+static bool tag_tcp_route_input(struct asf_leaf *leaf, const struct tag_world *w)
+{
+    return json_push_kv_str(&leaf->in, "copy", w->j.copy) &&
+        json_push_kv_str(&leaf->in, "datadir", w->j.a_datadir) &&
+        json_push_kv_str(&leaf->in, "endpoint", TAG_TCP_ENDPOINT) &&
+        json_push_kv_str(&leaf->in, "peer_identity", TAG_LOCAL_HOST);
+}
+
+static bool tag_tcp_confirm_input(struct asf_leaf *leaf, const struct tag_world *w,
+    const char *token, const char *plan)
+{
+    json_free(&leaf->in);
+    json_init(&leaf->in);
+    json_set_object(&leaf->in);
+    zcl_command_reply_free(&leaf->out);
+    zcl_command_reply_init(&leaf->out, "zcl.test.app_get.v1");
+    return tag_tcp_route_input(leaf, w) &&
+        json_push_kv_str(&leaf->in, "token", token) &&
+        json_push_kv_str(&leaf->in, "plan_id", plan) &&
+        json_push_kv_bool(&leaf->in, "confirm", true);
+}
+
+static bool tag_tcp_offer_valid(struct tag_world *w)
+{
+    struct zcl_app_offer_row row = {0};
+    bool ok = zcl_app_offer_parse_row(&row, g_tag.text, strlen(g_tag.text)) &&
+        row.has_v2 && !strcmp(row.offer_v2.route.transport, "tcp") &&
+        !strcmp(row.offer_v2.route.endpoint, TAG_TCP_ENDPOINT) &&
+        !strcmp(row.offer_v2.route.peer_identity, TAG_LOCAL_HOST) &&
+        !row.offer.onion[0] && json_size(&g_tag.board) == 1;
+    if (ok) {
+        w->offer = row.offer;
+        (void)snprintf(w->name, sizeof(w->name), "%s", row.offer.name);
+    }
+    return ok;
+}
+
+static bool tag_tcp_publish(struct tag_world *w)
+{
+    struct asf_leaf leaf;
+    bool restored = asf_put(w->j.a_copy, "src/main.c", k_tag_main);
+    asf_open(&leaf);
+    g_tag.onion_unavailable = true;
+    bool ok = restored && tag_tcp_route_input(&leaf, w);
+    int transports = g_tag.offers + g_tag.posts + g_tag.fetches;
+    if (ok) ok = asf_pass("app.publish", &leaf) &&
+        !strcmp(asf_get(&leaf, "offer_schema"), ZCL_APP_OFFER_V2_SCHEMA) &&
+        g_tag.offers + g_tag.posts + g_tag.fetches == transports;
+    if (ok) {
+        char token[33], plan[65];
+        (void)snprintf(token, sizeof(token), "%s", asf_get(&leaf, "token"));
+        (void)snprintf(plan, sizeof(plan), "%s", asf_get(&leaf, "plan_id"));
+        ok = tag_tcp_confirm_input(&leaf, w, token, plan);
+    }
+    if (ok) ok = asf_pass("app.publish", &leaf);
+    g_tag.onion_unavailable = false;
+    ok = ok && tag_tcp_offer_valid(w);
+    asf_close(&leaf);
+    return ok;
+}
+
+static bool tag_mixed_route_fallback(struct tag_world *w)
+{
+    struct zcl_app_offer legacy = w->offer;
+    (void)snprintf(legacy.onion, sizeof(legacy.onion), "%s", TAG_ENDPOINT);
+    char text[TAG_TEXT];
+    bool ok = zcl_app_offer_format(&legacy, text, sizeof(text));
+    const struct tag_post_spec post = {text, "apps", FLEET_BOARD_KIND_OFFER, false};
+    if (ok) ok = tag_board_add_as(&post, 60, 0x5a);
+    struct asf_leaf leaf;
+    asf_open(&leaf);
+    int fetches = g_tag.fetches;
+    g_tag.fetch_failures = 1;
+    ok = ok && json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
+        json_push_kv_str(&leaf.in, "name", w->name) &&
+        json_push_kv_str(&leaf.in, "root", w->offer.root) &&
+        json_push_kv_str(&leaf.in, "publisher", w->offer.publisher) &&
+        asf_pass("app.get", &leaf);
+    g_tag.fetch_failures = 0;
+    ok = ok && g_tag.fetches == fetches + 2 &&
+        !strcmp(g_tag.fetch_peer, TAG_ENDPOINT) && !g_tag.fetch_endpoint[0];
+    asf_close(&leaf);
+    return ok && tag_remove_plan_stage();
+}
+
+static bool tag_tcp_get_plan(struct asf_leaf *leaf, const struct tag_world *w,
+    int64_t minimum, char token[33], char plan[65], char offer[65])
+{
+    asf_open(leaf);
+    bool ok = json_push_kv_str(&leaf->in, "datadir", w->j.b_datadir) &&
+        json_push_kv_str(&leaf->in, "name", w->name) &&
+        json_push_kv_str(&leaf->in, "root", w->offer.root) &&
+        json_push_kv_str(&leaf->in, "publisher", w->offer.publisher) &&
+        (!minimum || json_push_kv_int(&leaf->in, "min_rebuilders", minimum));
+    if (ok) ok = asf_pass("app.get", leaf);
+    return ok && tag_get_plan_ids(leaf, token, plan, offer) &&
+        asf_flag(leaf, "carrier_staged") &&
+        !strcmp(g_tag.fetch_peer, TAG_NOISE_PEER) &&
+        !strcmp(g_tag.fetch_endpoint, TAG_TCP_ENDPOINT) &&
+        tag_glob(w->j.b_datadir, ".app-get-*") == 1u;
+}
+
+static long tag_tcp_confirm(struct asf_leaf *leaf, const char *token,
+    const char *plan, const char *offer, int64_t minimum)
+{
+    bool ok = json_push_kv_str(&leaf->in, "token", token) &&
+        json_push_kv_str(&leaf->in, "offer_id", offer) &&
+        json_push_kv_str(&leaf->in, "plan_id", plan) &&
+        json_push_kv_bool(&leaf->in, "confirm", true) &&
+        (!minimum || json_get(&leaf->in, "min_rebuilders") ||
+            json_push_kv_int(&leaf->in, "min_rebuilders", minimum));
+    zcl_command_reply_free(&leaf->out);
+    zcl_command_reply_init(&leaf->out, "zcl.app_get.v1");
+    if (!ok || !asf_exec("app.get", leaf)) return -1;
+    const struct json_value *pid = json_get(&leaf->out.data, "pid");
+    return pid && pid->type == JSON_INT ? (long)json_get_int(pid) : 0;
+}
+
+static bool tag_rebuild_wires(const struct json_value *build,
+    struct json_value *build_wire, struct json_value *open_wire,
+    struct json_value *open_data)
+{
+    json_init(build_wire); json_set_object(build_wire);
+    json_init(open_wire); json_set_object(open_wire);
+    json_init(open_data); json_set_object(open_data);
+    return build && json_push_kv_str(build_wire, "command", "app.build") &&
+        json_push_kv_str(build_wire, "status", "passed") &&
+        json_push_kv_bool(build_wire, "ok", true) &&
+        json_push_kv(build_wire, "data", build) &&
+        json_push_kv_str(open_data, "image_sha3", tag_in(build, "image_sha3")) &&
+        json_push_kv(open_data, "version", json_get(build, "version")) &&
+        json_push_kv(open_data, "package_root", json_get(build, "package_root")) &&
+        json_push_kv_str(open_wire, "command", "app.open") &&
+        json_push_kv_str(open_wire, "status", "passed") &&
+        json_push_kv_bool(open_wire, "ok", true) &&
+        json_push_kv(open_wire, "data", open_data);
+}
+
+static char tag_quorum_seed[TAG_TEXT];
+
+static bool tag_rebuild_text(const struct asf_leaf *leaf, char text[TAG_TEXT])
+{
+    const struct json_value *build = json_get(&leaf->out.data, "build");
+    struct json_value build_wire, open_wire, open_data;
+    bool ok = tag_rebuild_wires(build, &build_wire, &open_wire, &open_data);
+    struct zcl_app_offer_row row = {0};
+    struct zcl_app_rebuild observation;
+    if (ok) ok = zcl_app_offer_parse_row(&row, g_tag.text, strlen(g_tag.text));
+    if (ok) {
+        enum app_get_rebuild_state state = app_get_rebuild_prepare(&row, &build_wire,
+            &open_wire, &observation);
+        ok = state != APP_GET_REBUILD_INVALID &&
+            zcl_app_rebuild_format(&observation, text, TAG_TEXT);
+    }
+    json_free(&build_wire); json_free(&open_wire); json_free(&open_data);
+    return ok;
+}
+
+static bool tag_seed_independent_rebuilds(const struct asf_leaf *leaf)
+{
+    tag_quorum_seed[0] = '\0';
+    bool ok = tag_rebuild_text(leaf, tag_quorum_seed);
+    const struct tag_post_spec post = {tag_quorum_seed, "apps", FLEET_BOARD_KIND_RESULT, false};
+    if (ok) ok = tag_board_add_as(&post, 10, 0x6b) && tag_board_add_as(&post, 9, 0x6c);
+    return ok;
+}
+
+static bool tag_stage_attack(const struct tag_world *w, unsigned mode)
+{
+    if (mode == 0) return tag_change_staged();
+    if (mode == 1) return unlink(g_tag.fetch_out) == 0;
+    char foreign[TAG_PATH];
+    int n = snprintf(foreign, sizeof(foreign), "%s/foreign-carrier", w->root);
+    if (n <= 0 || (size_t)n >= sizeof(foreign)) return false;
+    FILE *out = fopen(foreign, "wbx");
+    bool ok = out && fwrite(g_tag.bytes, 1, g_tag.len, out) == g_tag.len;
+    if (out && fclose(out) != 0) ok = false;
+    return ok && unlink(g_tag.fetch_out) == 0 && symlink(foreign, g_tag.fetch_out) == 0;
+}
+
+static int tag_tcp_quorum_single_fetch(struct tag_world *w)
+{
+    int failures = 0;
+    struct asf_leaf leaf;
+    bool opened = false;
+    long child = 0;
+    TEST("app offer v2: TCP get is single-fetch and quorum gates execution") {
+        ASSERT(tag_tcp_publish(w));
+        ASSERT(tag_mixed_route_fallback(w));
+        char token[33], plan[65], offer[65];
+        int fetches = g_tag.fetches;
+        opened = true;
+        ASSERT(tag_tcp_get_plan(&leaf, w, 2, token, plan, offer));
+        long refused = tag_tcp_confirm(&leaf, token, plan, offer, 2);
+        ASSERT(refused == 0 && asf_refusal(&leaf, "REBUILD_QUORUM_UNMET"));
+        ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT(asf_flag(&leaf, "received"));
+        ASSERT(json_get(&leaf.out.data, "build") != NULL);
+        ASSERT(!json_get(&leaf.out.data, "open_attempted"));
+        ASSERT(!json_get(&leaf.out.data, "executed"));
+        ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
+        ASSERT(tag_seed_independent_rebuilds(&leaf));
+        asf_close(&leaf); opened = false;
+
+        fetches = g_tag.fetches;
+        opened = true;
+        ASSERT(tag_tcp_get_plan(&leaf, w, 2, token, plan, offer));
+        child = tag_tcp_confirm(&leaf, token, plan, offer, 2);
+        if (child <= 1 || leaf.out.status != ZCL_COMMAND_STATUS_PASSED)
+            fprintf(stderr, "tcp quorum admit: code=%s message=%s quorum=%s independent=%lld report=%s count=%s\n",
+                leaf.out.error.code, leaf.out.error.message,
+                json_get_str(json_get(&leaf.out.data, "rebuild_quorum")),
+                (long long)json_get_int(json_get(&leaf.out.data, "independent_rebuilders")),
+                json_get_str(json_get(&leaf.out.data, "rebuild_report")),
+                json_get_str(json_get(&leaf.out.data, "rebuild_count_status")));
+        ASSERT(child > 1 && leaf.out.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT_EQ(json_get_int(json_get(&leaf.out.data, "independent_rebuilders")), 2);
+        ASSERT_STR_EQ(json_get_str(json_get(&leaf.out.data, "rebuild_quorum")), "satisfied");
+        ASSERT(asf_alive_then_stop(child)); child = 0;
+        ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
+        asf_close(&leaf); opened = false;
+
+        for (unsigned attack = 0; attack < 3; ++attack) {
+            fetches = g_tag.fetches;
+            opened = true;
+            ASSERT(tag_tcp_get_plan(&leaf, w, 0, token, plan, offer));
+            ASSERT(tag_stage_attack(w, attack));
+            long pid = tag_tcp_confirm(&leaf, token, plan, offer, 0);
+            ASSERT(pid == 0 && asf_refusal(&leaf, "SHA256_MISMATCH"));
+            ASSERT_EQ(g_tag.fetches, fetches + 1);
+            ASSERT(!json_get(&leaf.out.data, "open_attempted"));
+            ASSERT(!json_get(&leaf.out.data, "executed"));
+            ASSERT_EQ(tag_glob(w->j.b_datadir, ".app-get-*"), 0u);
+            asf_close(&leaf); opened = false;
+        }
+        PASS();
+    } _test_next:;
+    if (child > 1) (void)asf_alive_then_stop(child);
+    if (opened) asf_close(&leaf);
+    return failures;
+}
+
 static int tag_world_cases(struct tag_world *w)
 {
     int failures = 0;
@@ -7563,6 +7814,14 @@ static int tag_world_cases(struct tag_world *w)
     if (failures == 0) failures += tag_reseed_cases(w);
     return failures;
 }
+static int tag_late_world(struct tag_world *w)
+{
+    int failures = tag_discover_command(w);
+    failures += tag_discover_network_messages(w);
+    if (!failures) failures += tag_tcp_quorum_single_fetch(w);
+    return failures;
+}
+
 int test_app_get(void);
 int test_app_get(void)
 {
@@ -7616,8 +7875,7 @@ int test_app_get(void)
     if (failures == 0) failures += tag_publish_long_name(&w);
     if (failures == 0) failures += tag_published_continuation(&w);
     if (failures == 0) failures += tag_world_cases(&w);
-    failures += tag_discover_command(&w);
-    failures += tag_discover_network_messages(&w);
+    failures += tag_late_world(&w);
     zcl_app_offer_set_call(NULL);
     json_free(&g_tag.board);
     free(g_tag.bytes);

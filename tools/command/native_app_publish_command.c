@@ -33,6 +33,8 @@ struct ap_state {
     char share_name[160], root[65], publisher[67], onion[ZCL_APP_OFFER_ONION_MAX + 1u], host[63];
     char planned_name[160], planned_publisher[67];
     uint8_t plan[32];
+    struct zcl_app_offer_route_v2 tcp;
+    bool has_tcp;
     bool makes_key, saves_first;
 };
 
@@ -81,13 +83,39 @@ static bool ap_token(struct ap_state *s)
     return true;
 }
 
+static bool ap_tcp_route(struct ap_state *s)
+{
+    const char *endpoint = zcl_package_copy_str(s->input, "endpoint");
+    const char *identity = zcl_package_copy_str(s->input, "peer_identity");
+    if (!endpoint && !identity) return true;
+    bool valid = endpoint && identity && vcs_app_offer_hex_valid(identity, 32) &&
+        vcs_app_tcp_endpoint_v2(endpoint, strlen(endpoint), s->tcp.endpoint,
+                                sizeof(s->tcp.endpoint));
+    if (!valid) {
+        zcl_package_copy_fail(s->reply, "BAD_ROUTE", false,
+            "endpoint and a 32-byte peer_identity are required together", AP_COMMAND);
+        return false;
+    }
+    (void)snprintf(s->tcp.transport, sizeof(s->tcp.transport), "tcp");
+    (void)snprintf(s->tcp.peer_identity, sizeof(s->tcp.peer_identity), "%s", identity);
+    s->has_tcp = vcs_app_route_valid_v2(&s->tcp);
+    if (s->has_tcp) return true;
+    zcl_package_copy_fail(s->reply, "BAD_ROUTE", false,
+        "the paired Noise/TCP route is not canonical", AP_COMMAND);
+    return false;
+}
+
 static bool ap_onion(struct ap_state *s)
 {
     bool ok = false;
     bool ready = zcl_app_offer_local_endpoint(s->host, s->onion, &ok);
+    if (!ready && ok && s->has_tcp) {
+        s->host[0] = s->onion[0] = '\0';
+        return true;
+    }
     if (!ready) zcl_package_copy_fail(s->reply, "ONION_UNAVAILABLE", false,
         ok ? "node onion publication is not ready" : "node onion status is unavailable", AP_COMMAND);
-    return ready;
+    return ready || (ok && s->has_tcp);
 }
 
 static bool ap_share_input(struct ap_state *s, struct json_value *in, bool confirm)
@@ -105,6 +133,33 @@ static bool ap_build_metadata(struct ap_state *s, const struct zcl_command_reply
     const char *mode = zcl_app_inner_str(inner, "build_mode");
     return !mode || (json_push_kv_str(&s->reply->data, "build_mode", mode) &&
         json_push_kv_bool(&s->reply->data, "cross_device_portable", !strcmp(mode, "recipe")));
+}
+
+static void ap_v1_plan(const struct ap_state *s, uint8_t out[32])
+{
+    const char *parts[] = {s->name, s->datadir, s->path, s->share_plan, s->onion};
+    zcl_app_plan_id("zcl.app_publish.plan.v1", parts, 5, out);
+}
+
+static bool ap_bind_plan(struct ap_state *s)
+{
+    if (!s->has_tcp) {
+        ap_v1_plan(s, s->plan);
+        return true;
+    }
+    if (!s->onion[0])
+        return vcs_app_publish_plan_v2(s->name, s->datadir, s->path,
+                                       s->share_plan, &s->tcp, s->plan);
+    uint8_t legacy[32], tcp[32];
+    ap_v1_plan(s, legacy);
+    if (!vcs_app_publish_plan_v2(s->name, s->datadir, s->path,
+                                 s->share_plan, &s->tcp, tcp)) return false;
+    char legacy_hex[65], tcp_hex[65];
+    zcl_hex_encode(legacy, sizeof(legacy), legacy_hex);
+    zcl_hex_encode(tcp, sizeof(tcp), tcp_hex);
+    const char *parts[] = {legacy_hex, tcp_hex, "publish-multi-route-v1"};
+    zcl_app_plan_id("zcl.app_publish.plan.multi.v1", parts, 3, s->plan);
+    return true;
 }
 
 static bool ap_plan(struct ap_state *s)
@@ -132,16 +187,27 @@ static bool ap_plan(struct ap_state *s)
         zcl_package_copy_fail(s->reply, "ALLOC", false, "cannot describe publish build metadata", AP_COMMAND);
         return false;
     }
-    const char *parts[] = {s->name, s->datadir, s->path, s->share_plan, s->onion};
-    zcl_app_plan_id("zcl.app_publish.plan.v1", parts, 5, s->plan);
-    return true;
+    if (ap_bind_plan(s)) return true;
+    zcl_package_copy_fail(s->reply, "OFFER_INVALID", false,
+                          "the selected publication route is invalid", AP_COMMAND);
+    return false;
+}
+
+static bool ap_plan_route_fields(struct ap_state *s)
+{
+    struct json_value *d = &s->reply->data;
+    const char *schema = !s->has_tcp ? ZCL_APP_OFFER_SCHEMA :
+        s->onion[0] ? "zcl.app_offer.multi.v1" : ZCL_APP_OFFER_V2_SCHEMA;
+    return json_push_kv_str(d, "offer_schema", schema) &&
+        (!s->has_tcp || (json_push_kv_str(d, "endpoint", s->tcp.endpoint) &&
+            json_push_kv_str(d, "peer_identity", s->tcp.peer_identity)));
 }
 
 static bool ap_plan_reply(struct ap_state *s)
 {
     struct json_value *d = &s->reply->data;
     return json_push_kv_str(d, "room", "apps") &&
-           json_push_kv_str(d, "offer_schema", ZCL_APP_OFFER_SCHEMA) &&
+           ap_plan_route_fields(s) &&
            json_push_kv_str(d, "token", s->token) &&
            json_push_kv_bool(d, "makes_key", s->makes_key) &&
            json_push_kv_bool(d, "saves_first", s->saves_first) &&
@@ -200,7 +266,7 @@ static bool ap_carrier_fields(struct ap_state *s, struct zcl_app_offer *offer,
     const char *onion = zcl_app_inner_str(inner, "onion");
     const struct json_value *sz = json_get(&inner->data, "size");
     if (!carrier || strlen(carrier) != 64 || !sha || strlen(sha) != 64 ||
-        (onion && strcmp(onion, s->host) != 0 && strcmp(onion, s->onion) != 0) ||
+        (s->onion[0] && onion && strcmp(onion, s->host) && strcmp(onion, s->onion)) ||
         !sz || sz->type != JSON_INT)
         return false;
     (void)snprintf(offer->carrier, sizeof(offer->carrier), "%s", carrier);
@@ -210,25 +276,58 @@ static bool ap_carrier_fields(struct ap_state *s, struct zcl_app_offer *offer,
     return true;
 }
 
-static bool ap_offer(struct ap_state *s, char text[ZCL_APP_OFFER_TEXT_MAX + 1u])
+static bool ap_noise_matches(const struct ap_state *s,
+                             const struct zcl_command_reply *inner)
+{
+    if (!s->has_tcp) return true;
+    char expected[71];
+    (void)snprintf(expected, sizeof(expected), "noise:%s", s->tcp.peer_identity);
+    const char *noise = zcl_app_inner_str(inner, "noise_peer");
+    const char *endpoint = zcl_app_inner_str(inner, "endpoint");
+    return noise && endpoint && !strcmp(noise, expected) &&
+        !strcmp(endpoint, s->tcp.endpoint);
+}
+
+static void ap_offer_common(const struct ap_state *s, struct zcl_app_offer *offer)
+{
+    (void)snprintf(offer->name, sizeof(offer->name), "%s", s->share_name);
+    (void)snprintf(offer->root, sizeof(offer->root), "%s", s->root);
+    (void)snprintf(offer->publisher, sizeof(offer->publisher), "%s", s->publisher);
+}
+
+static bool ap_offer_v2(const struct ap_state *s, const struct zcl_app_offer *offer,
+                        char text[ZCL_APP_OFFER_TEXT_MAX + 1u])
+{
+    struct zcl_app_offer_v2 out = {.size = offer->size, .route = s->tcp};
+    (void)snprintf(out.name, sizeof(out.name), "%s", offer->name);
+    (void)snprintf(out.root, sizeof(out.root), "%s", offer->root);
+    (void)snprintf(out.publisher, sizeof(out.publisher), "%s", offer->publisher);
+    (void)snprintf(out.carrier, sizeof(out.carrier), "%s", offer->carrier);
+    (void)snprintf(out.sha256, sizeof(out.sha256), "%s", offer->sha256);
+    return zcl_app_offer_format_v2(&out, text, ZCL_APP_OFFER_TEXT_MAX + 1u);
+}
+
+static bool ap_offer(struct ap_state *s, char text[ZCL_APP_OFFER_TEXT_MAX + 1u],
+                     char tcp_text[ZCL_APP_OFFER_TEXT_MAX + 1u])
 {
     struct json_value in;
     struct zcl_command_reply inner;
     const char *kv[] = {"file", s->path};
     bool built = zcl_app_input(&in, kv, 2);
+    if (built && s->has_tcp)
+        built = json_push_kv_str(&in, "endpoint", s->tcp.endpoint);
     bool ok = built && zcl_app_offer_call(ZCL_APP_OFFER_BUNDLE_OFFER, &in, &inner);
     json_free(&in);
     if (!built) zcl_command_reply_init(&inner, "zcl.app_publish.inner.v1");
     struct zcl_app_offer offer = {0};
-    if (!ok || !ap_carrier_fields(s, &offer, &inner)) {
-        if (ok) zcl_package_copy_fail(s->reply, "MALFORMED_INNER", true, "carrier omitted required offer fields", AP_COMMAND);
+    if (!ok || !ap_carrier_fields(s, &offer, &inner) || !ap_noise_matches(s, &inner)) {
+        if (ok) zcl_package_copy_fail(s->reply, "MALFORMED_INNER", true, "carrier omitted required offer or route fields", AP_COMMAND);
         else zcl_app_inner_fail(s->reply, &inner, true);
         zcl_command_reply_free(&inner); return false;
     }
-    (void)snprintf(offer.name, sizeof(offer.name), "%s", s->share_name);
-    (void)snprintf(offer.root, sizeof(offer.root), "%s", s->root);
-    (void)snprintf(offer.publisher, sizeof(offer.publisher), "%s", s->publisher);
-    ok = zcl_app_offer_format(&offer, text, ZCL_APP_OFFER_TEXT_MAX + 1u);
+    ap_offer_common(s, &offer);
+    ok = (!s->onion[0] || zcl_app_offer_format(&offer, text, ZCL_APP_OFFER_TEXT_MAX + 1u)) &&
+        (!s->has_tcp || ap_offer_v2(s, &offer, tcp_text));
     zcl_command_reply_free(&inner);
     if (!ok) zcl_package_copy_fail(s->reply, "OFFER_INVALID", true, "carrier returned an invalid offer", AP_COMMAND);
     return ok;
@@ -387,6 +486,74 @@ static void ap_post(struct ap_state *s, const char *text)
     zcl_command_reply_free(&inner);
 }
 
+static bool ap_tcp_primary_fields(struct ap_state *s, const char *next)
+{
+    return json_push_kv_str(&s->reply->data, "name", s->share_name) &&
+        json_push_kv_str(&s->reply->data, "package_root", s->root) &&
+        json_push_kv_str(&s->reply->data, "publisher_fingerprint", s->publisher) &&
+        json_push_kv_str(&s->reply->data, "next", next) &&
+        json_push_kv_bool(&s->reply->data, "executed", true);
+}
+
+static bool ap_tcp_route_fields(struct ap_state *s, const char *id, bool primary)
+{
+    return json_push_kv_str(&s->reply->data, primary ? "post_id" : "tcp_post_id", id) &&
+        json_push_kv_str(&s->reply->data, primary ? "offer_schema" : "tcp_offer_schema",
+                         ZCL_APP_OFFER_V2_SCHEMA) &&
+        json_push_kv_str(&s->reply->data, "endpoint", s->tcp.endpoint) &&
+        json_push_kv_str(&s->reply->data, "peer_identity", s->tcp.peer_identity);
+}
+
+static bool ap_tcp_result(struct ap_state *s, const struct zcl_command_reply *inner,
+                          bool primary)
+{
+    const char *id = zcl_app_inner_str(inner, "id");
+    uint8_t decoded[32];
+    char next[512];
+    if (!id || !zcl_hex_decode_lower(id, decoded, sizeof(decoded)) ||
+        (primary && !ap_next(next, sizeof(next), s->share_name, s->root,
+                             s->publisher, id))) {
+        zcl_package_copy_fail(s->reply, "PUBLISH_OUTCOME_UNKNOWN", true,
+            "TCP offer returned no valid post id; the offer may exist", AP_COMMAND);
+        return false;
+    }
+    bool ok = ap_tcp_route_fields(s, id, primary);
+    if (primary) ok = ok && ap_tcp_primary_fields(s, next);
+    if (ok) return true;
+    zcl_package_copy_fail(s->reply, "ALLOC", true,
+                          "TCP offer result could not be described", AP_COMMAND);
+    return false;
+}
+
+static void ap_post_tcp(struct ap_state *s, const char *text, bool primary)
+{
+    struct json_value in;
+    struct zcl_command_reply inner;
+    const char *kv[] = {"kind", "offer", "scope", "public", "room", "apps", "text", text};
+    bool built = zcl_app_input(&in, kv, 8) && json_push_kv_int(&in, "ttl", 86400);
+    bool ok = built && zcl_app_offer_call(ZCL_APP_OFFER_BOARD_POST, &in, &inner);
+    json_free(&in);
+    if (!built) zcl_command_reply_init(&inner, "zcl.app_publish.inner.v1");
+    if (!ok) zcl_app_inner_fail(s->reply, &inner, true);
+    else (void)ap_tcp_result(s, &inner, primary);
+    zcl_command_reply_free(&inner);
+}
+
+static void ap_post_routes(struct ap_state *s, const char *text, const char *tcp_text)
+{
+    if (!s->has_tcp) {
+        ap_post(s, text);
+        return;
+    }
+    if (!s->onion[0]) {
+        ap_post_tcp(s, tcp_text, true);
+        return;
+    }
+    ap_post(s, text);
+    if (s->reply->status == ZCL_COMMAND_STATUS_PASSED)
+        ap_post_tcp(s, tcp_text, false);
+}
+
 static bool ap_snapshot_view(struct app_confirm *v, const struct zcl_app_share_identity *id,
                              const char *onion, char *why, size_t cap)
 {
@@ -451,7 +618,7 @@ static void ap_snapshot_execute(struct ap_state *s, struct zcl_app_share_session
     }
     zcl_command_reply_free(&inner);
     char text[ZCL_APP_OFFER_TEXT_MAX + 1u];
-    bool offered = shared && ap_verify(s) && ap_offer(s, text);
+    bool offered = shared && ap_verify(s) && ap_offer(s, text, NULL);
     bool cleaned = ap_cleanup(s, shared || reply->error.mutated);
     bool post_attempted = cleaned && offered;
     if (post_attempted) ap_post(s, text);
@@ -506,6 +673,26 @@ void zcl_native_app_publish_snapshot(const char *name, const struct app_selectio
     zcl_app_share_dispose(share);
 }
 
+static void ap_confirmed(struct ap_state *s)
+{
+    if (!zcl_package_copy_plan_matches(s->input, s->plan, s->reply, AP_COMMAND)) return;
+    if (!platform_private_directory_create(s->dir)) {
+        zcl_package_copy_fail(s->reply, "TEMP_UNAVAILABLE", false, "cannot create private publish directory", AP_COMMAND);
+        return;
+    }
+    bool shared = ap_share(s);
+    char text[ZCL_APP_OFFER_TEXT_MAX + 1u], tcp_text[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    bool offered = shared && ap_verify(s) && ap_offer(s, text, tcp_text);
+    if (!ap_cleanup(s, shared || s->reply->error.mutated) || !offered) return;
+    ap_post_routes(s, text, tcp_text);
+    if (!s->has_tcp) {
+        ap_qr_attach(s, text);
+        return;
+    }
+    if (s->reply->status == ZCL_COMMAND_STATUS_PASSED && json_get_bool(json_get(s->input, "qr")))
+        ap_qr_note(s->request, s->reply, "qr_tcp_offer_unsupported");
+}
+
 void zcl_native_handle_app_publish(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
@@ -513,20 +700,10 @@ void zcl_native_handle_app_publish(const struct zcl_command_request *request,
                          .reply = reply};
     s.name = zcl_package_copy_str(s.input, "copy");
     s.datadir = zcl_package_copy_datadir(s.input, reply, AP_COMMAND);
-    if (!s.datadir || !ap_onion(&s) || !ap_token(&s) || !ap_plan(&s)) return;
+    if (!s.datadir || !ap_tcp_route(&s) || !ap_onion(&s) || !ap_token(&s) || !ap_plan(&s)) return;
     if (!zcl_package_copy_confirmed(s.input)) {
         if (!ap_plan_reply(&s)) zcl_package_copy_fail(reply, "ALLOC", false, "cannot describe publish plan", AP_COMMAND);
         return;
     }
-    if (!zcl_package_copy_plan_matches(s.input, s.plan, reply, AP_COMMAND)) return;
-    if (!platform_private_directory_create(s.dir)) {
-        zcl_package_copy_fail(reply, "TEMP_UNAVAILABLE", false, "cannot create private publish directory", AP_COMMAND);
-        return;
-    }
-    bool shared = ap_share(&s);
-    char text[ZCL_APP_OFFER_TEXT_MAX + 1u];
-    bool offered = shared && ap_verify(&s) && ap_offer(&s, text);
-    if (!ap_cleanup(&s, shared || reply->error.mutated) || !offered) return;
-    ap_post(&s, text);
-    ap_qr_attach(&s, text);
+    ap_confirmed(&s);
 }

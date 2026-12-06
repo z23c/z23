@@ -355,6 +355,7 @@ static const struct cr_int_bound *cr_find_int_bound(const char *key)
          * fell through to the default string rule and every numeric ttl was
          * refused at normalize. */
         { "ttl", 1, 2592000 },
+        { "min_rebuilders", 1, 64 },
         { "earned_score", 0, INT64_MAX },
         { "uploaded_bytes", 0, INT64_MAX },
         { "downloaded_bytes", 0, INT64_MAX },

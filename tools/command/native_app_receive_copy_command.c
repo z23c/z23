@@ -16,13 +16,15 @@
  * file (never a value the caller typed), then builds (app.build) and opens
  * (app.run.copy) that build's exact image. Tasks packages instead use their
  * native zcode.use recipe and file a task preview offer without executing it.
- * A file that does not verify stops at the plan and keeps nothing. */
+ * A requested rebuild quorum is verified before any open. A file that does
+ * not verify stops at the plan and keeps nothing. */
 
 #include "command/native_command.h"
 
 #include "command/app_copy_build.h"
 #include "command/native_app_compose.h"
 #include "command/native_app_receive_copy.h"
+#include "command/native_app_get_stage.h"
 #include "command/native_zcode_package_copy.h"
 
 #include "base/bytes.h"
@@ -57,6 +59,7 @@ struct zrv {
     char receive_plan[65];
     uint8_t plan_id[32];
     size_t observation_bytes;
+    int64_t min_rebuilders;
 };
 
 static bool zrv_observe(struct zrv *z, const char *key, const char *command,
@@ -175,6 +178,9 @@ static bool zrv_plan(struct zrv *z)
                                              "publisher_fingerprint"),
                            zcl_app_inner_str(&z->verify, "package_root")};
     zcl_app_plan_id(ZRV_DOMAIN, parts, 6, z->plan_id);
+    if (z->min_rebuilders > 0)
+        app_offer_quorum_plan("zcl.app_receive.quorum_plan.v1", z->plan_id,
+                              z->min_rebuilders, z->plan_id);
     return accepted;
 }
 
@@ -674,6 +680,18 @@ bool app_receive_tasks_offer(const char *datadir, struct zcl_command_reply *rece
     zcl_command_reply_free(&z->verify); free(z); return ok;
 }
 
+static bool zrv_rebuild_gate(struct zrv *z, const struct json_value *build)
+{
+    if (!z->min_rebuilders) return true;
+    struct zcl_app_offer_row row = {0};
+    const char *publisher = zcl_app_inner_str(&z->verify, "publisher_fingerprint");
+    const char *root = zcl_app_inner_str(&z->verify, "package_root");
+    if (!publisher || !root) return false;
+    (void)snprintf(row.offer.publisher, sizeof(row.offer.publisher), "%s", publisher);
+    (void)snprintf(row.offer.root, sizeof(row.offer.root), "%s", root);
+    return app_offer_rebuild_gate(&row, build, z->min_rebuilders, z->reply);
+}
+
 static void zrv_build_open(struct zrv *z)
 {
     if (zrv_tasks_package(z)) {
@@ -693,6 +711,13 @@ static void zrv_build_open(struct zrv *z)
     if (!zrv_observe(z, "build_observation", "app.build", &build, zrv_build_fields,
                      sizeof(zrv_build_fields) / sizeof(zrv_build_fields[0]))) {
         zcl_command_reply_free(&build); return;
+    }
+    if (!zrv_rebuild_gate(z, &build.data)) {
+        if (z->reply->status == ZCL_COMMAND_STATUS_PASSED)
+            zcl_package_copy_fail(z->reply, "REBUILD_QUORUM_UNAVAILABLE", true,
+                "rebuild evidence could not be verified; execution was not attempted", z->dest);
+        zcl_command_reply_free(&build);
+        return;
     }
     (void)json_push_kv_bool(&z->reply->data, "open_attempted", true);
     bool ok = zrv_open(z, &inner);
@@ -731,6 +756,42 @@ static void zrv_commit(struct zrv *z)
     zrv_build_open(z);
 }
 
+static bool zrv_input(struct zrv *z)
+{
+    if (!app_offer_min_rebuilders(z->input, &z->min_rebuilders)) {
+        zcl_package_copy_fail(z->reply, "BAD_MIN_REBUILDERS", false,
+            "min_rebuilders must be an integer from 1 to 64", ZRV_COMMAND);
+        return false;
+    }
+    if (z->datadir && !z->file) {
+        zcl_package_copy_fail(z->reply, "BAD_FILE", false,
+            "file names the .z23share file to open", "");
+        return false;
+    }
+    return z->datadir != NULL;
+}
+
+static void zrv_plan_reply(struct zrv *z)
+{
+    char next[4 * APP_COPY_BUILD_PATH + 160], plan_hex[65];
+    zcl_hex_encode(z->plan_id, sizeof(z->plan_id), plan_hex);
+    zrv_describe(z, "plan");
+    zrv_portability(z);
+    zcl_package_copy_push_root(&z->reply->data, "plan_id", z->plan_id);
+    (void)json_push_kv_bool(&z->reply->data, "executed", false);
+    bool hinted;
+    if (z->min_rebuilders) {
+        (void)json_push_kv_int(&z->reply->data, "min_rebuilders", z->min_rebuilders);
+        hinted = zcl_app_hint(next, sizeof(next), z->datadir,
+            "open %s --plan-id=%s --yes --min_rebuilders=%lld",
+            z->file, plan_hex, (long long)z->min_rebuilders);
+    } else {
+        hinted = zcl_app_hint(next, sizeof(next), z->datadir,
+            "open %s --plan-id=%s --yes", z->file, plan_hex);
+    }
+    if (hinted) (void)json_push_kv_str(&z->reply->data, "next", next);
+}
+
 void zcl_native_handle_app_receive_copy(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
@@ -747,24 +808,9 @@ void zcl_native_handle_app_receive_copy(const struct zcl_command_request *reques
     z->reply = reply;
     z->file = zcl_package_copy_str(request->input, "file");
     z->datadir = zcl_package_copy_datadir(request->input, reply, ZRV_COMMAND);
-    if (z->datadir && !z->file)
-        zcl_package_copy_fail(reply, "BAD_FILE", false, "file names the "
-                              ".z23share file to open", "");
-    else if (z->datadir && zrv_plan(z)) {
-        if (zcl_package_copy_confirmed(request->input)) {
-            zrv_commit(z);
-        } else {
-            char next[4 * APP_COPY_BUILD_PATH + 160], plan_hex[65];
-            zcl_hex_encode(z->plan_id, sizeof(z->plan_id), plan_hex);
-            zrv_describe(z, "plan");
-            zrv_portability(z);
-            zcl_package_copy_push_root(&reply->data, "plan_id", z->plan_id);
-            (void)json_push_kv_bool(&reply->data, "executed", false);
-            if (zcl_app_hint(next, sizeof(next),
-                             z->datadir,
-                             "open %s --plan-id=%s --yes", z->file, plan_hex))
-                (void)json_push_kv_str(&reply->data, "next", next);
-        }
+    if (zrv_input(z) && zrv_plan(z)) {
+        if (zcl_package_copy_confirmed(request->input)) zrv_commit(z);
+        else zrv_plan_reply(z);
     }
     if (z->verify_live)
         zcl_command_reply_free(&z->verify);
