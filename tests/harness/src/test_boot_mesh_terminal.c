@@ -22,18 +22,29 @@
 #include "test/test_core.h"
 
 #include "config/boot_mesh_terminal.h"
+#include "config/boot_internal.h"
 #include "config/mesh_stream.h"
+#include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
+#include "test/mesh_stream_loopback.h"
 #include "test/mesh_term_fixture.h"
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "command/native_command.h"
 #include "command/native_mesh_terminal_hub.h"
+#include "crypto/sha3.h"
+#include "net/net.h"
+#include "platform/clock.h"
+#include "platform/os_sandbox.h"
+#include "platform/time_compat.h"
 #include "session/mesh_terminal_hub.h"
 #include "services/mesh_pairing_service.h"
+#include "util/util.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
@@ -55,6 +66,10 @@
 static int hub_cli_bad_args(void)
 {
     int failures = 0;
+    TEST("boot mesh terminal: shell is recognized as a native CLI root") {
+        ASSERT(zcl_native_command_is_root("shell"));
+        PASS();
+    }
     TEST("boot mesh terminal: malformed hub ports, timeouts and duplicate flags are refused") {
         static const char *const invalid[] = {
             "--direct_port=0", "--direct_port=65536", "--listen_port=65536",
@@ -293,7 +308,7 @@ static void kb_worker(struct mesh_terminal_worker *w, int wfd)
     w->last_activity_unix = 1;
 }
 
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(__APPLE__)
 /* The terminal worker is the Linux confinement stack: elsewhere its input
  * is an honest refusal (UNSUPPORTED) and no pipe can stand in for a pty, so
  * a stalled shell cannot exist and the two stall cases below do not apply. */
@@ -449,6 +464,294 @@ _test_next:
 }
 #endif
 
+static bool owner_terminal_roundtrip(struct mesh_term_fixture *f,
+                                     struct mesh_terminal_open_v1 *open)
+{
+    uint8_t sent[MESH_TERMINAL_OPEN_V1_WIRE_BYTES], received[sizeof(sent)];
+    return mesh_terminal_open_v1_encode(open, sent) == MESH_TERMINAL_PROTO_OK &&
+        mesh_term_frame_roundtrip(f->term_peer.ini, f->res_term, sent,
+                                  sizeof(sent), received, sizeof(received)) &&
+        mesh_terminal_open_v1_decode(open, received, sizeof(received)) ==
+            MESH_TERMINAL_PROTO_OK;
+}
+
+static bool owner_terminal_answer(
+    struct mesh_term_fixture *f, const struct mesh_terminal_open_v1 *open,
+    enum mesh_terminal_receipt_status status)
+{
+    struct mesh_terminal_receipt_v1 receipt;
+    uint8_t capsule[MESH_TERMINAL_CAPSULE_MAX];
+    uint8_t msg[1 + MESH_TERMINAL_RECEIPT_V1_MAX_WIRE_BYTES];
+    uint8_t frame[sizeof(msg) + 64], received[sizeof(frame)], tid[32];
+    uint8_t no_online_key[32] = {0};
+    size_t capsule_len = 0, wire_len = 0;
+    uint64_t sid = 0;
+    bool grant = status == MESH_TERMINAL_RECEIPT_OK;
+    if (grant && !boot_mesh_terminal_render_grant_capsule(capsule, &capsule_len))
+        return false;
+    if (!boot_mesh_terminal_compose_receipt(
+            open, &f->term_peer.res_snap, status, f->genesis,
+            f->resp_noise_pub, f->resp_online_pub, f->resp_noise_pub, 0,
+            TERM_WIRE_NOW, capsule, capsule_len, f->resp_online_seed, &receipt) ||
+        mesh_terminal_receipt_v1_encode(&receipt, msg + 1, sizeof(msg) - 1,
+                                        &wire_len) != MESH_TERMINAL_PROTO_OK ||
+        !boot_mesh_terminal_client_test_inject(open, f->resp_noise_pub,
+            no_online_key, f->resp_noise_pub, NULL, 0, 0, false, tid, &sid))
+        return false;
+    msg[0] = MESH_TERMINAL_MSG_RECEIPT;
+    size_t len = grant
+        ? mesh_stream_test_data_frame(sid, msg, wire_len + 1, frame, sizeof(frame))
+        : mesh_stream_test_close_frame(sid, MESH_STREAM_CLOSED_BY_SERVICE,
+            msg, wire_len + 1, frame, sizeof(frame));
+    struct p2p_node node = {.transport = f->term_peer.ini};
+    struct boot_mesh_terminal_client_view view;
+    return len && mesh_term_frame_roundtrip(f->res_term, f->term_peer.ini,
+            frame, len, received, sizeof(received)) &&
+        mesh_stream_frame(NULL, &node, received, len, NULL) &&
+        boot_mesh_terminal_client_poll(tid, &view) ==
+            (grant ? MESH_TERMINAL_CLIENT_LIVE : MESH_TERMINAL_CLIENT_REFUSED) &&
+        view.verdict == status;
+}
+
+static int owner_terminal_cases(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    const char *const no_rule[] = { "z23" };
+    const uint8_t local_pairing_id[32] = {1};
+    TEST("owner-key terminal: status alone refuses, explicit receiver rule "
+         "authorizes the authenticated Noise exchange") {
+        uint8_t scope[32];
+        sha3_256(f->resp_noise_pub, 32, scope);
+        struct db_mesh_pairing row = {
+            .auth_mode = MESH_PAIR_AUTH_OWNER_KEY,
+            .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+            .delegation_sequence = 1,
+            .paired_at = TERM_WIRE_NOW - 20,
+            .expires_at = TERM_WIRE_NOW + 60,
+        };
+        memcpy(row.network_genesis, scope, 32);
+        memcpy(row.peer_master_pubkey, f->resp_noise_pub, 32);
+        memcpy(row.peer_noise_pubkey, f->term_peer.noise_pub, 32);
+        ASSERT(mesh_pairing_id_derive(scope, row.peer_master_pubkey,
+                                      row.peer_noise_pubkey, row.pairing_id));
+        ASSERT(db_mesh_pairing_insert(&f->ndb, &row));
+        struct mesh_terminal_open_v1 open;
+        mesh_term_compose_open(f, &f->term_peer, local_pairing_id,
+            TERM_WIRE_NOW - 10, TERM_WIRE_NOW + 20,
+            MESH_TERMINAL_CAP_TERMINAL_EXEC, &open);
+        open.flags = MESH_TERMINAL_OPEN_FLAG_OWNER_KEY;
+        memcpy(open.target_master_pubkey, f->resp_noise_pub, 32);
+        memcpy(open.requester_master_pubkey, f->resp_noise_pub, 32);
+        ASSERT(owner_terminal_roundtrip(f, &open));
+        const struct noise_transport_snapshot *session = &f->term_peer.res_snap;
+        ParseParameters(1, no_rule);
+        ASSERT_EQ(boot_mesh_terminal_decide(&f->ndb, &open, session, NULL, 0,
+                     f->genesis, TERM_WIRE_NOW, NULL),
+                  MESH_TERMINAL_RECEIPT_CAPABILITY_UNAVAILABLE);
+        boot_mesh_terminal_client_test_reset();
+        ASSERT(owner_terminal_answer(f, &open,
+                    MESH_TERMINAL_RECEIPT_CAPABILITY_UNAVAILABLE));
+        boot_mesh_terminal_client_test_reset();
+        char allow[96];
+        snprintf(allow, sizeof(allow), "-terminalallowowner=%s", row.pairing_id);
+        const char *const allowed[] = { "z23", allow };
+        ParseParameters(2, allowed);
+        ASSERT_EQ(boot_mesh_terminal_decide(&f->ndb, &open,
+                     &f->status_peer.res_snap, NULL, 0,
+                     f->genesis, TERM_WIRE_NOW, NULL),
+                  MESH_TERMINAL_RECEIPT_SESSION_MISMATCH);
+        ASSERT_EQ(boot_mesh_terminal_decide(&f->ndb, &open, session, NULL, 0,
+                     f->genesis, TERM_WIRE_NOW, NULL), MESH_TERMINAL_RECEIPT_OK);
+        ASSERT(owner_terminal_answer(f, &open, MESH_TERMINAL_RECEIPT_OK));
+        enum mesh_terminal_close_reason reason = MESH_TERMINAL_CLOSE_REQUESTED;
+        ASSERT(!boot_mesh_terminal_pairing_lost(&f->ndb, &open, TERM_WIRE_NOW,
+                                              &reason));
+        ParseParameters(1, no_rule);
+        ASSERT(boot_mesh_terminal_pairing_lost(&f->ndb, &open, TERM_WIRE_NOW,
+                                             &reason));
+        ASSERT_EQ(reason, MESH_TERMINAL_CLOSE_REVOKED);
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_client_test_reset();
+    ParseParameters(1, no_rule);
+    return failures;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+struct owner_terminal_link {
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *nodes[2];
+    struct send_segment *queues[2];
+};
+
+static bool owner_terminal_link_open(struct owner_terminal_link *link,
+                                     struct mesh_term_fixture *f)
+{
+    struct net_address address = {0};
+    struct noise_transport *transport[] = { f->status_peer.ini, f->res_status };
+    for (size_t i = 0; i < 2; i++) {
+        struct p2p_node *node = p2p_node_create(
+            &link->nm, ZCL_INVALID_SOCKET, &address, "owner-terminal", i == 1);
+        if (!node)
+            return false;
+        link->nodes[i] = node;
+        link->queues[i] = mesh_loop_sentinel(node);
+        if (!link->queues[i])
+            return false;
+        node->transport = transport[i];
+        atomic_store(&node->state, PEER_HANDSHAKE_COMPLETE);
+    }
+    link->nm.nodes = link->nodes;
+    link->nm.num_nodes = 2;
+    link->nm.noise_enabled = true;
+    link->mp.net_mgr = &link->nm;
+    link->mp.params = chain_params_get();
+    return link->mp.params != NULL;
+}
+
+static size_t owner_terminal_pump(struct owner_terminal_link *link, size_t from)
+{
+    struct p2p_node *to = link->nodes[1 - from];
+    return mesh_loop_pump(link->nodes[from], link->queues[from], to->transport,
+                          &link->mp, to);
+}
+
+static bool owner_terminal_pair(struct node_db *ndb, const uint8_t local[32],
+                                const uint8_t remote[32], const uint8_t master[32],
+                                char id[MESH_PAIRING_ID_HEX + 1])
+{
+    struct db_mesh_pairing row = {
+        .auth_mode = MESH_PAIR_AUTH_OWNER_KEY,
+        .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+        .delegation_sequence = 1, .paired_at = TERM_WIRE_NOW - 1,
+        .expires_at = TERM_WIRE_NOW + 300,
+    };
+    sha3_256(local, 32, row.network_genesis);
+    memcpy(row.peer_noise_pubkey, remote, 32);
+    memcpy(row.peer_master_pubkey, master, 32);
+    if (!mesh_pairing_id_derive(row.network_genesis, master, remote, row.pairing_id) ||
+        !db_mesh_pairing_insert(ndb, &row))
+        return false;
+    memcpy(id, row.pairing_id, sizeof(row.pairing_id));
+    return true;
+}
+
+static bool owner_terminal_open_live(
+    struct owner_terminal_link *link, const struct mesh_term_fixture *f,
+    const char *pairing, uint8_t tid[32])
+{
+    memcpy(link->nm.identity_pub, f->status_peer.noise_pub, 32);
+    enum boot_mesh_terminal_open_result opened =
+        boot_mesh_terminal_client_open(pairing, 80, 24, tid);
+    memcpy(link->nm.identity_pub, f->resp_noise_pub, 32);
+    return opened == MESH_TERMINAL_OPEN_OK && owner_terminal_pump(link, 0) == 1 &&
+        owner_terminal_pump(link, 1) == 1;
+}
+
+static bool owner_terminal_shell_output(struct owner_terminal_link *link,
+                                        const uint8_t tid[32])
+{
+    static const uint8_t command[] = "printf '%s-%s\\n' owner-terminal live\n";
+    if (!boot_mesh_terminal_client_write(tid, command, sizeof(command) - 1) ||
+        owner_terminal_pump(link, 0) == 0)
+        return false;
+    char output[2048] = {0};
+    size_t used = 0;
+    int64_t deadline = platform_time_monotonic_ms() + 3000;
+    while (platform_time_monotonic_ms() < deadline && used < sizeof(output) - 1) {
+        mesh_stream_test_pump_tick();
+        (void)owner_terminal_pump(link, 1);
+        used += boot_mesh_terminal_client_drain(
+            tid, (uint8_t *)output + used, sizeof(output) - 1 - used);
+        (void)owner_terminal_pump(link, 0);
+        if (strstr(output, "owner-terminal-live"))
+            return true;
+        usleep(10000);
+    }
+    return false;
+}
+
+static int64_t owner_terminal_fixture_wall_ms(void *context)
+{
+    (void)context;
+    return (int64_t)TERM_WIRE_NOW * 1000;
+}
+
+static int owner_terminal_live_cases(struct mesh_term_fixture *f, const char *dir)
+{
+    int failures = 0;
+    char shell[PATH_MAX] = "/bin/sh";
+#if defined(__linux__)
+    if (!os_sandbox_userns_available() || !realpath("build/bin/fbsh", shell)) {
+        puts("owner-key terminal PTY loopback: SKIP (Linux cage or fbsh unavailable)");
+        return 0;
+    }
+#endif
+    struct owner_terminal_link *link = calloc(1, sizeof(*link));
+    if (!link)
+        return 1;
+    zcl_mutex_init(&link->nm.cs_nodes);
+    zcl_mutex_init(&link->nm.cs_last_node_id);
+    struct boot_svc_ctx svc = {.msg_processor = &link->mp, .datadir = dir};
+    struct db_service dbsvc = {.node_db = &f->ndb, .started = true};
+    struct app_runtime_context runtime = {.db_service = &dbsvc};
+    const char *const no_rule[] = {"z23"};
+    clock_iface_t fixture_clock = *clock_default();
+    fixture_clock.now_wall_ms = owner_terminal_fixture_wall_ms;
+    clock_set_default(&fixture_clock);
+    TEST("owner-key terminal: production Noise loopback refuses by default "
+         "and relays a confined shell with an explicit pairing rule") {
+        ASSERT(owner_terminal_link_open(link, f));
+        char issuer[MESH_PAIRING_ID_HEX + 1], joiner[MESH_PAIRING_ID_HEX + 1];
+        ASSERT(owner_terminal_pair(&f->ndb, f->resp_noise_pub,
+            f->status_peer.noise_pub, f->resp_noise_pub, issuer));
+        ASSERT(owner_terminal_pair(&f->ndb, f->status_peer.noise_pub,
+            f->resp_noise_pub, f->resp_noise_pub, joiner));
+        char shell_arg[PATH_MAX + sizeof("-terminalshell=")];
+        snprintf(shell_arg, sizeof(shell_arg), "-terminalshell=%s", shell);
+        const char *const denied[] = {"z23", shell_arg};
+        ParseParameters(2, denied);
+        app_runtime_set_current(&runtime);
+        mesh_stream_test_bind(&svc);
+        boot_mesh_terminal_shutdown();
+        boot_mesh_terminal_wire(&svc);
+        uint8_t tid[32];
+        struct boot_mesh_terminal_client_view view;
+        ASSERT(owner_terminal_open_live(link, f, joiner, tid));
+        ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
+                  MESH_TERMINAL_CLIENT_REFUSED);
+        ASSERT_EQ(view.verdict, MESH_TERMINAL_RECEIPT_CAPABILITY_UNAVAILABLE);
+        char allow[96];
+        snprintf(allow, sizeof(allow), "-terminalallowowner=%s", issuer);
+        const char *const allowed[] = {"z23", shell_arg, allow};
+        ParseParameters(3, allowed);
+        ASSERT(owner_terminal_open_live(link, f, joiner, tid));
+        ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view), MESH_TERMINAL_CLIENT_LIVE);
+        ASSERT(owner_terminal_shell_output(link, tid));
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_shutdown();
+    clock_reset_default();
+    mesh_stream_test_bind(NULL);
+    app_runtime_set_current(NULL);
+    ParseParameters(1, no_rule);
+    for (size_t i = 0; i < 2; i++) {
+        if (link->nodes[i]) {
+            mesh_loop_free_queue(link->nodes[i], link->queues[i]);
+            p2p_node_free(link->nodes[i]);
+        }
+        free(link->queues[i]);
+    }
+    zcl_mutex_destroy(&link->nm.cs_nodes);
+    zcl_mutex_destroy(&link->nm.cs_last_node_id);
+    free(link);
+    return failures;
+}
+#endif
+
 int test_boot_mesh_terminal(void)
 {
     int failures = 0;
@@ -461,6 +764,8 @@ int test_boot_mesh_terminal(void)
 #if !defined(_WIN32)
 #if defined(__linux__)
     failures += hub_cli_cleanup_cases(dir);
+#endif
+#if defined(__linux__) || defined(__APPLE__)
     failures += kb_stall_cases();
     failures += kb_deadline_cases();
 #else
@@ -1249,8 +1554,13 @@ int test_boot_mesh_terminal(void)
     }
 
 _test_next:
-    if (fixture_open)
+    if (fixture_open) {
+        failures += owner_terminal_cases(&f);
+#if defined(__linux__) || defined(__APPLE__)
+        failures += owner_terminal_live_cases(&f, dir);
+#endif
         mesh_term_fixture_close(&f);
+    }
     test_rm_rf_recursive(dir);
     return failures;
 }

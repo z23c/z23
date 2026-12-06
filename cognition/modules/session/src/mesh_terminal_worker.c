@@ -1,7 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: The confined terminal worker implementation — see the header
- * for the contract. Linux uses a PTY; Windows uses ConPTY; the stub
- * refuses by name on every other platform. */
+ * Purpose: Confined PTY workers on Linux and macOS. Windows uses ConPTY.
+ * The stub refuses by name on other platforms. */
 
 #define _GNU_SOURCE /* ptsname_r, pipe2 — must precede every include */
 
@@ -10,7 +9,7 @@
 #include "mesh_terminal_worker_spawn.h"
 #include "mesh_terminal_worker_internal.h"
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include "platform/os_sandbox.h"
 
 #include <errno.h>
@@ -71,7 +70,7 @@ const char *mesh_terminal_win_env_name(size_t index)
     return tw_env_table[index].name;
 }
 
-#if !defined(__linux__) && !defined(_WIN32)
+#if !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
 
 /* Honest refusal on platforms with no Landlock/seccomp cage: never a
  * simulated success, never a degraded shell. */
@@ -130,7 +129,7 @@ static void mesh_terminal_worker_kill_platform_arm(struct mesh_terminal_worker *
     (void)w;
 }
 
-#elif defined(__linux__) /* __linux__ */
+#elif defined(__linux__) || defined(__APPLE__)
 
 /* Record a natural or forced exit; keeps an enforcement reason that a
  * previous call already set (byte-limit, lifetime, ...) — a named kill
@@ -204,6 +203,7 @@ static const char *tw_binary(const struct mesh_terminal_worker_config *cfg)
     return cfg->argv ? cfg->argv[0] : cfg->shell_path;
 }
 
+#if defined(__linux__)
 #define TW_RULES_MAX 6u
 
 /* The cage's filesystem grants: the workdir read/write, the one binary
@@ -227,8 +227,11 @@ static size_t tw_grant_rules(const struct mesh_terminal_worker_config *cfg,
     return n;
 }
 
+#endif
+
 /* Pre-exit stage report: the parent names this failure from its own EOF read. */
-[[noreturn]] static void tw_fail(int stage_fd, uint8_t stage, int code)
+[[noreturn]]
+static void tw_fail(int stage_fd, uint8_t stage, int code)
 {
     ssize_t reported = write(stage_fd, &stage, 1);
     (void)reported;
@@ -256,6 +259,34 @@ static bool tw_reset_caught_signals(void)
 }
 
 /* The child half of spawn: never returns; stages failures by name. */
+static void tw_confine(const struct mesh_terminal_worker_config *cfg,
+                       const char *slave_path, int stage_fd)
+{
+#if defined(__APPLE__)
+    char cwd[1024], binary[1024], policy[5120];
+    struct stat st;
+    if (!getcwd(cwd, sizeof(cwd)) || !realpath(tw_binary(cfg), binary) ||
+        stat(binary, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (st.st_mode & (S_ISUID | S_ISGID)) ||
+        !os_sandbox_terminal_seatbelt_profile(policy, sizeof(policy), cwd,
+                                             binary, slave_path) ||
+        !os_sandbox_terminal_seatbelt_enter(policy).ok)
+        tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
+#else
+    (void)slave_path;
+    if (os_sandbox_pidns_enter(stage_fd) != 0)
+        tw_fail(stage_fd, TW_STAGE_PIDNS, 126);
+    struct os_sandbox_path_rule rules[TW_RULES_MAX];
+    size_t n_rules = tw_grant_rules(cfg, rules);
+    struct os_sandbox_profile profile =
+        os_sandbox_terminal_worker_profile(rules, n_rules);
+    if (cfg->argv)
+        profile.seccomp_deny_exec_mmap = OS_SANDBOX_WX_FILE_EXEC;
+    if (!os_sandbox_enter(&profile).ok)
+        tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
+#endif
+}
+
 static void tw_child(const struct mesh_terminal_worker_config *cfg,
                      const char *slave_path, int master, int stage_fd,
                      const sigset_t *original_mask)
@@ -272,20 +303,7 @@ static void tw_child(const struct mesh_terminal_worker_config *cfg,
         tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
 
     if (chdir(cfg->workdir) < 0) tw_fail(stage_fd, TW_STAGE_CHDIR, 126);
-    /* Own PID namespace: no outside pid is addressable. Fail closed. */
-    if (os_sandbox_pidns_enter(stage_fd) != 0) tw_fail(stage_fd, TW_STAGE_PIDNS, 126);
-
-    /* The grant IS the filesystem: the per-terminal workdir (the child's
-     * cwd and HOME) plus the one granted binary (and, for an explicit argv,
-     * the standard library directories). */
-    struct os_sandbox_path_rule rules[TW_RULES_MAX];
-    size_t n_rules = tw_grant_rules(cfg, rules);
-    struct os_sandbox_profile profile =
-        os_sandbox_terminal_worker_profile(rules, n_rules);
-    /* An explicit argv may be dynamically linked: let ld.so map libraries
-     * (file-backed PROT_EXEC mmap) while anonymous/mprotect exec stays killed. */
-    if (cfg->argv) profile.seccomp_deny_exec_mmap = OS_SANDBOX_WX_FILE_EXEC;
-    if (!os_sandbox_enter(&profile).ok) tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
+    tw_confine(cfg, slave_path, stage_fd);
 
     /* Deliberately minimal environment: no PATH to leak a search order,
      * HOME/PWD pinned to the grant so no rc file outside it is read. */
@@ -328,10 +346,24 @@ static struct zcl_result tw_spawn_config_check(
     return ZCL_OK;
 }
 
+static bool tw_slave_name(int master, char *name, size_t capacity)
+{
+#if defined(__APPLE__)
+    return capacity >= 128 && ioctl(master, TIOCPTYGNAME, name) == 0 &&
+           memchr(name, '\0', 128) != NULL;
+#else
+    return ptsname_r(master, name, capacity) == 0;
+#endif
+}
+
 static struct zcl_result tw_open_pty(int *master_out, char *slave_path,
                                      size_t slave_cap)
 {
+#if defined(__APPLE__)
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+#else
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+#endif
     if (master < 0)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_PTY,
                        "posix_openpt failed errno=%d", errno);
@@ -340,13 +372,31 @@ static struct zcl_result tw_open_pty(int *master_out, char *slave_path,
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_PTY,
                        "grantpt/unlockpt failed errno=%d", errno);
     }
-    if (ptsname_r(master, slave_path, slave_cap) != 0) {
+    if (!tw_slave_name(master, slave_path, slave_cap)) {
         close(master);
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_PTY,
                        "ptsname failed errno=%d", errno);
     }
     *master_out = master;
     return ZCL_OK;
+}
+
+static int tw_stage_pipe(int fds[2])
+{
+#if defined(__APPLE__)
+    if (pipe(fds) != 0)
+        return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0)
+        return 0;
+    int saved = errno;
+    close(fds[0]);
+    close(fds[1]);
+    errno = saved;
+    return -1;
+#else
+    return pipe2(fds, O_CLOEXEC);
+#endif
 }
 
 static int tw_block_all_signals(sigset_t *blocked, sigset_t *original_mask)
@@ -402,7 +452,7 @@ static struct zcl_result mesh_terminal_worker_spawn_platform_arm(
     /* The staging pipe tells the parent WHICH named stage failed, and its
      * O_CLOEXEC turns EOF into the exec-succeeded signal. */
     int stage_pipe[2];
-    if (pipe2(stage_pipe, O_CLOEXEC) != 0) {
+    if (tw_stage_pipe(stage_pipe) != 0) {
         close(master);
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_SPAWN,
                        "stage pipe failed errno=%d", errno);

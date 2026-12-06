@@ -208,6 +208,10 @@ static int portable_refusal_case(void)
     int failures = 0, sv[2], rp[2], code = 0;
     struct mesh_terminal_hub_serve_cfg cfg;
     p_serve_cfg(&cfg);
+#if defined(__APPLE__)
+    /* An overbroad workdir cannot enter the Seatbelt terminal cage. */
+    cfg.workdir = "/";
+#endif
     if (hub_socketpair_cloexec(sv) != 0 || hub_pipe_cloexec_nonblock(rp) != 0)
         return pcheck(failures, false, "portable: refusal fixture sockets");
     pid_t pid = fork();

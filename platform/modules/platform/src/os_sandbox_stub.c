@@ -154,7 +154,7 @@ static bool seatbelt_finish_profile(struct seatbelt_profile_builder *builder,
         (!leaf || seatbelt_append(builder, "(deny process-fork)"));
 }
 
-static struct zcl_result seatbelt_apply_profile(char *profile)
+static struct zcl_result seatbelt_apply_profile(const char *profile)
 {
     /* Vendored Tor also exports a function named sandbox_init. A direct link
      * would therefore bind by executable symbol order, not by authority, and
@@ -165,7 +165,6 @@ static struct zcl_result seatbelt_apply_profile(char *profile)
     typedef void (*seatbelt_free_error_fn)(char *);
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!library) {
-        free(profile);
         return ZCL_ERR(OS_SANDBOX_ERR_SEATBELT,
                        "cannot load system Seatbelt library: %s", dlerror());
     }
@@ -175,7 +174,6 @@ static struct zcl_result seatbelt_apply_profile(char *profile)
     seatbelt_free_error_fn seatbelt_free_error = NULL;
     if (!init_symbol || !free_symbol || sizeof(init_symbol) != sizeof(seatbelt_init) ||
         sizeof(free_symbol) != sizeof(seatbelt_free_error)) {
-        free(profile);
         (void)dlclose(library);
         return ZCL_ERR(OS_SANDBOX_ERR_SEATBELT,
                        "system Seatbelt entry points are unavailable");
@@ -184,7 +182,6 @@ static struct zcl_result seatbelt_apply_profile(char *profile)
     memcpy(&seatbelt_free_error, &free_symbol, sizeof(seatbelt_free_error));
     char *error = NULL;
     int applied = seatbelt_init(profile, 0, &error);
-    free(profile);
     if (applied != 0) {
         char detail[192];
         (void)snprintf(detail, sizeof(detail), "%s",
@@ -197,6 +194,15 @@ static struct zcl_result seatbelt_apply_profile(char *profile)
     seatbelt_free_error(error);
     (void)dlclose(library);
     return ZCL_OK;
+}
+
+struct zcl_result os_sandbox_terminal_seatbelt_enter(const char *profile)
+{
+    struct os_sandbox_rlimits limits = os_sandbox_terminal_worker_rlimits();
+    limits.as_bytes = OS_SANDBOX_RLIMIT_KEEP;
+    limits.nproc = OS_SANDBOX_RLIMIT_KEEP;
+    struct zcl_result result = os_sandbox_set_rlimits(&limits);
+    return result.ok ? seatbelt_apply_profile(profile) : result;
 }
 #endif
 
@@ -260,7 +266,9 @@ static struct zcl_result package_restrict(
         return ZCL_ERR(OS_SANDBOX_ERR_SEATBELT,
                        "Seatbelt profile construction failed");
     }
-    return seatbelt_apply_profile(profile);
+    struct zcl_result result = seatbelt_apply_profile(profile);
+    free(profile);
+    return result;
 #else
     (void)rules;
     (void)n_rules;

@@ -15,13 +15,12 @@
  * A stream OPEN carries a mesh_terminal_open_v1 (binding the live session,
  * the pairing, and a 60-second answer window) and is answered with a
  * signed mesh_terminal_receipt_v1 — OK carrying the granted session
- * bounds as the stream's first DATA, or a named refusal riding the CLOSE
- * — only when the session is an established Noise session bound to a live
- * ZID delegation whose pairing row carries the commit-time
- * MESH_PAIRING_CAP_TERMINAL_EXEC capability. That same capability is what
- * the stream primitive demands of the peer's pairing row before an OPEN
- * ever reaches this lane. Anything less is dropped quietly or refused by
- * name; responder key material never crosses an unauthenticated channel.
+ * bounds as the stream's first DATA, or a named refusal riding the CLOSE.
+ * Chain pairings require a live ZID delegation and a pairing row with
+ * MESH_PAIRING_CAP_TERMINAL_EXEC. Owner-key pairings bind the live Noise
+ * static to a local status row and require -terminalallowowner to name
+ * that exact receiver-side pairing. The stream primitive prefilters both
+ * modes against the corresponding live pairing before invoking this lane.
  *
  * An OK receipt opens one confined terminal worker (mesh_terminal_worker):
  * the granted shell on a PTY inside the terminal-worker sandbox profile,

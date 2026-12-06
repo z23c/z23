@@ -606,7 +606,53 @@ static int test_mesh_terminal_shell_path_table(void)
     return failures + test_mesh_terminal_confinement_gate();
 }
 
-#if !defined(__linux__)
+#if defined(__APPLE__)
+
+static bool macos_read_terminal_marker(struct mesh_terminal_worker *w)
+{
+    char screen[2048] = {0};
+    size_t used = 0;
+    int64_t deadline = platform_time_monotonic_ms() + 3000;
+    while (platform_time_monotonic_ms() < deadline && used < sizeof(screen) - 1) {
+        size_t n = 0;
+        struct zcl_result result = mesh_terminal_worker_output(
+            w, (uint8_t *)screen + used, sizeof(screen) - used - 1, &n,
+            platform_time_wall_time_t());
+        if (!result.ok)
+            return false;
+        used += n;
+        if (strstr(screen, "seatbelt-pty-ok"))
+            return true;
+        usleep(10000);
+    }
+    return false;
+}
+
+static int test_mesh_terminal_worker_platform_arm(void)
+{
+    test_make_tmpdir(g_dir, sizeof(g_dir), "mesh_terminal_worker", "seatbelt");
+    snprintf(g_fbsh, sizeof(g_fbsh), "/bin/sh");
+    struct mesh_terminal_worker_config cfg;
+    struct mesh_terminal_worker w;
+    live_config(&cfg);
+    struct zcl_result started = mesh_terminal_worker_spawn(
+        &cfg, platform_time_wall_time_t(), &w);
+    int failures = check(0, started.ok, "Seatbelt PTY shell starts");
+    if (started.ok) {
+        static const uint8_t command[] = "printf '%s-%s\\n' seatbelt pty-ok\n";
+        struct zcl_result sent = mesh_terminal_worker_input(
+            &w, command, sizeof(command) - 1, platform_time_wall_time_t());
+        failures = check(failures, sent.ok && macos_read_terminal_marker(&w),
+                         "Seatbelt PTY delivers shell output");
+        mesh_terminal_worker_kill(&w);
+    } else {
+        printf("mesh_terminal_worker: %s\n", started.message);
+    }
+    test_rm_rf_recursive(g_dir);
+    return failures;
+}
+
+#elif !defined(__linux__)
 
 /* The worker must refuse honestly on platforms with no confinement
  * stack — every entry by name, never a simulated success. */

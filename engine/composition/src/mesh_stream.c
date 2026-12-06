@@ -451,10 +451,11 @@ static uint64_t stream_local_parity(const struct p2p_node *node)
 /* The peer's live pairing row for this Noise static, when one grants the
  * capability the service asked for. The scan is bounded by the pairing
  * list ceiling; an unreadable list fails closed. */
-static bool stream_peer_pairing_allows(uint64_t capability, int64_t now_unix,
+static bool stream_peer_pairing_allows(const struct mesh_stream_service *service,
+                                       int64_t now_unix,
                                        const uint8_t peer_static[32])
 {
-    if (capability == 0)
+    if (service->required_pairing_capability == 0)
         return true; /* the service owns its own, stronger decision */
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb)
@@ -466,6 +467,10 @@ static bool stream_peer_pairing_allows(uint64_t capability, int64_t now_unix,
     for (int i = 0; i < count; i++) {
         if (memcmp(rows[i].peer_noise_pubkey, peer_static, 32) != 0)
             continue;
+        uint64_t capability = service->required_pairing_capability;
+        if (rows[i].auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
+            service->owner_key_pairing_capability)
+            capability = service->owner_key_pairing_capability;
         if (mesh_pairing_allows(&rows[i], capability, now_unix))
             return true;
     }
@@ -548,7 +553,7 @@ static enum mesh_stream_refusal stream_open_service_locked(
          !stream_open_overflow_charge_locked(now)))
         return MESH_STREAM_REFUSED_RATE;
     if (!stream_peer_pairing_allows(
-            g_services[index].required_pairing_capability, now,
+            &g_services[index], now,
             snap->remote_static))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     if (g_services[index].required_pairing_capability != 0)

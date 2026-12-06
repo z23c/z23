@@ -6,7 +6,8 @@
  * hang or exhaust the node: wall-clock lifetime, idle timeout, input and
  * output byte budgets, and a census-backed process-group kill are all
  * enforced HERE, above the seccomp/Landlock cage the child itself runs
- * under, on Linux. Windows spawns the same grant behind ConPTY
+ * under, on Linux. macOS uses Seatbelt with a single PTY slave and denies
+ * worker forks. Windows spawns the same grant behind ConPTY
  * (CreatePseudoConsole) instead of a PTY, enforces the same byte/lifetime/
  * idle budgets, and holds the shell and every descendant in a kill-on-close
  * Job Object (live-process limit = the POSIX census budget), so a close, a

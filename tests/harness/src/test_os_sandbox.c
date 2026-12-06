@@ -87,6 +87,38 @@ int test_exec_tier_pure_cases(void);
 #include <sys/wait.h>
 #endif
 
+static bool terminal_seatbelt_rejects_bad_paths(void)
+{
+    char policy[5120];
+    return !os_sandbox_terminal_seatbelt_profile(
+        policy, sizeof(policy), "/", "/bin/sh", "/dev/ttys007") && !policy[0] &&
+        !os_sandbox_terminal_seatbelt_profile(
+            policy, sizeof(policy), "/safe/../other", "/bin/sh", "/dev/ttys007") &&
+        !os_sandbox_terminal_seatbelt_profile(
+            policy, sizeof(policy), "/safe", "/bin/sh", "/dev/tty") &&
+        !os_sandbox_terminal_seatbelt_profile(
+            policy, 8, "/safe", "/bin/sh", "/dev/ttys007") && !policy[0];
+}
+
+static int terminal_seatbelt_policy_case(void)
+{
+    char policy[5120];
+    bool built = os_sandbox_terminal_seatbelt_profile(
+        policy, sizeof(policy), "/private/tmp/work\"dir", "/bin/sh",
+        "/dev/ttys007");
+    bool confined = built && strstr(policy, "(deny default)") &&
+        strstr(policy, "(deny network*)") && strstr(policy, "(deny process-fork)") &&
+        strstr(policy, "(subpath \"/private/tmp/work\\\"dir\")") &&
+        strstr(policy, "(literal \"/dev/ttys007\")") &&
+        strstr(policy, "(literal \"/dev/ptmx\")") &&
+        strstr(policy, "[.]z23(/|$)") && strstr(policy, "[.]ssh(/|$)") &&
+        !strstr(policy, "(import");
+    bool refused = terminal_seatbelt_rejects_bad_paths();
+    printf("os_sandbox: terminal Seatbelt policy... %s\n",
+           confined && refused ? "OK" : "FAIL");
+    return confined && refused ? 0 : 1;
+}
+
 #if defined(__APPLE__)
 #include <signal.h>
 #include <spawn.h>
@@ -181,6 +213,36 @@ static int macos_seatbelt_inet_connect_refused(void)
         (connect_errno != EPERM && connect_errno != EACCES))
         return 77;
     return 0;
+}
+
+static int c_macos_terminal_seatbelt_scope(void)
+{
+    char profile[5120], output[320];
+    snprintf(output, sizeof(output), "%s/output", g_macos_allowed);
+    if (!os_sandbox_terminal_seatbelt_profile(
+            profile, sizeof(profile), g_macos_allowed, "/bin/sh", "/dev/ttys007"))
+        return 80;
+    if (!os_sandbox_terminal_seatbelt_enter(profile).ok)
+        return 81;
+    int fd = open(output, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0)
+        return 82;
+    if (write(fd, "ok", 2) != 2 || close(fd) != 0)
+        return 83;
+    int denied = macos_seatbelt_denied_open_refused();
+    if (denied)
+        return denied;
+    denied = macos_seatbelt_inet_connect_refused();
+    if (denied)
+        return denied;
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(0);
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+        return 84;
+    }
+    return errno == EPERM || errno == EACCES ? 0 : 85;
 }
 
 static int c_macos_seatbelt_scope(void)
@@ -608,7 +670,7 @@ static int c_macos_rlimit_fsize(void)
 
 int test_os_sandbox(void)
 {
-    int failures = 0;
+    int failures = terminal_seatbelt_policy_case();
     char root[] = "/private/tmp/z23-seatbelt-test.XXXXXX";
     if (!mkdtemp(root)) return 1;
     int n1 = snprintf(g_macos_allowed, sizeof(g_macos_allowed),
@@ -635,6 +697,8 @@ int test_os_sandbox(void)
                     "seatbelt") == 0);
     SB_CHECK("Seatbelt scopes files and denies network",
              sb_run_child(c_macos_seatbelt_scope) == 0);
+    SB_CHECK("terminal Seatbelt grants workdir and denies outside files, network and fork",
+             sb_run_child(c_macos_terminal_seatbelt_scope) == 0);
     int descendant_rc = macos_descendant_supervise();
     SB_CHECK("package descendant inherits file, network and signal restrictions",
              descendant_rc == 0);
@@ -680,7 +744,7 @@ int test_os_sandbox(void)
 int test_os_sandbox(void)
 {
     struct os_sandbox_caps caps = os_sandbox_probe_caps();
-    int failures = test_exec_tier_pure_cases();
+    int failures = test_exec_tier_pure_cases() + terminal_seatbelt_policy_case();
     printf("\n=== os_sandbox platform availability ===\n");
     printf("os_sandbox: userns=%d landlock_abi=%d seccomp=%d; "
            "Linux confinement tests are not applicable\n",
@@ -1612,7 +1676,7 @@ static int userns_map_roundtrip(void)
 int test_os_sandbox(void)
 {
     printf("\n=== platform os_sandbox tests ===\n");
-    int failures = 0;
+    int failures = terminal_seatbelt_policy_case();
 
     test_make_tmpdir(g_ll_dir, sizeof g_ll_dir, "os_sandbox", "ll");
     test_make_tmpdir(g_ll2_dir, sizeof g_ll2_dir, "os_sandbox", "ll2");

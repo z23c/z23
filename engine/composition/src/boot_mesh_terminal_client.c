@@ -230,11 +230,14 @@ static bool client_receipt_binds(
         memcmp(session->remote_static, s->peer_noise_static, 32) != 0)
         return false;
     if (memcmp(receipt->responder_master_pubkey,
-               s->expected_responder_master, 32) != 0 ||
-        memcmp(receipt->responder_online_pubkey,
-               s->expected_responder_online, 32) != 0)
+               s->expected_responder_master, 32) != 0)
         return false;
-    return true;
+    /* The first verified owner-key receipt arrives on the pinned Noise
+     * session. Its signing key is then held for the closing receipt. */
+    if (s->open.flags == MESH_TERMINAL_OPEN_FLAG_OWNER_KEY && !s->open_confirmed)
+        return receipt->status != MESH_TERMINAL_RECEIPT_CLOSED;
+    return memcmp(receipt->responder_online_pubkey,
+                  s->expected_responder_online, 32) == 0;
 }
 
 /* Exact non-negative integer field; reals, strings and negatives refuse. */
@@ -356,6 +359,8 @@ static void client_receipt(struct mesh_stream *st,
         s->last_activity_unix = now;
     } else if (receipt.status == MESH_TERMINAL_RECEIPT_OK &&
                !s->open_confirmed) {
+        memcpy(s->expected_responder_online, receipt.responder_online_pubkey,
+               32);
         s->open_confirmed = true;
         s->verdict = MESH_TERMINAL_RECEIPT_OK;
         s->last_activity_unix = now;
@@ -587,7 +592,9 @@ static enum boot_mesh_terminal_open_result client_open_pairing_row(
 {
     if (!db_mesh_pairing_find(ndb, pairing_id_hex, row))
         return MESH_TERMINAL_OPEN_NOT_PAIRED;
-    if (!mesh_pairing_allows(row, MESH_PAIRING_CAP_TERMINAL_EXEC, now))
+    uint64_t capability = row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY
+        ? MESH_PAIRING_CAP_STATUS_READ : MESH_PAIRING_CAP_TERMINAL_EXEC;
+    if (!mesh_pairing_allows(row, capability, now))
         return row->revoked_at != 0 ? MESH_TERMINAL_OPEN_REVOKED
                                     : MESH_TERMINAL_OPEN_EXPIRED;
     return MESH_TERMINAL_OPEN_OK;
@@ -603,6 +610,13 @@ static enum boot_mesh_terminal_open_result client_open_peer_authority(
         mp->net_mgr, row->peer_noise_pubkey, session);
     if (!peer)
         return MESH_TERMINAL_OPEN_PEER_NOT_CONNECTED;
+    p2p_node_release(peer);
+
+    if (row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY)
+        return mesh_pairing_service_authorize_status(
+            ndb, NULL, pairing_id_hex, NULL, session->remote_static, now) ==
+                MESH_PAIRING_OK
+            ? MESH_TERMINAL_OPEN_OK : MESH_TERMINAL_OPEN_PEER_IDENTITY_UNAVAILABLE;
 
     /* Pre-flight the exact authority the responder will re-verify: the
      * peer's greatest-seq held delegation must support this pairing. */
@@ -612,10 +626,8 @@ static enum boot_mesh_terminal_open_result client_open_peer_authority(
         mesh_pairing_service_authorize_terminal(
             ndb, network_genesis, pairing_id_hex, responder_delegation,
             session->remote_static, now) != MESH_PAIRING_OK) {
-        p2p_node_release(peer);
         return MESH_TERMINAL_OPEN_PEER_IDENTITY_UNAVAILABLE;
     }
-    p2p_node_release(peer);
     return MESH_TERMINAL_OPEN_OK;
 }
 
@@ -657,6 +669,29 @@ static enum boot_mesh_terminal_open_result client_open_refusal_result(
     }
 }
 
+static enum boot_mesh_terminal_open_result client_open_ready(
+    struct msg_processor *mp, struct node_db **ndb, int64_t *now)
+{
+    if (!client_open_msg_processor_ready(mp)) {
+        LOG_ERROR("net.mesh_terminal", "client open: msg_processor incomplete");
+        return MESH_TERMINAL_OPEN_UNAVAILABLE;
+    }
+    if (!mp->net_mgr->noise_enabled)
+        return MESH_TERMINAL_OPEN_NOISE_DISABLED;
+
+    *ndb = client_open_node_db();
+    if (!*ndb) {
+        LOG_ERROR("net.mesh_terminal", "client open: node_db unavailable");
+        return MESH_TERMINAL_OPEN_UNAVAILABLE;
+    }
+    *now = (int64_t)platform_time_wall_time_t();
+    if (*now <= 0) {
+        LOG_ERROR("net.mesh_terminal", "client open: wall clock unavailable");
+        return MESH_TERMINAL_OPEN_UNAVAILABLE;
+    }
+    return MESH_TERMINAL_OPEN_OK;
+}
+
 enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
     const char *pairing_id_hex, uint16_t cols, uint16_t rows,
     uint8_t terminal_id_out[32])
@@ -669,35 +704,22 @@ enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
     if (preflight != MESH_TERMINAL_OPEN_OK)
         return preflight;
     struct msg_processor *mp = svc->msg_processor;
-    if (!client_open_msg_processor_ready(mp)) {
-        LOG_ERROR("net.mesh_terminal", "client open: msg_processor incomplete");
-        return MESH_TERMINAL_OPEN_UNAVAILABLE;
-    }
-    if (!mp->net_mgr->noise_enabled)
-        return MESH_TERMINAL_OPEN_NOISE_DISABLED;
-
-    struct node_db *ndb = client_open_node_db();
-    if (!ndb) {
-        LOG_ERROR("net.mesh_terminal", "client open: node_db unavailable");
-        return MESH_TERMINAL_OPEN_UNAVAILABLE;
-    }
-    int64_t now = (int64_t)platform_time_wall_time_t();
-    if (now <= 0) {
-        LOG_ERROR("net.mesh_terminal", "client open: wall clock unavailable");
-        return MESH_TERMINAL_OPEN_UNAVAILABLE;
-    }
+    struct node_db *ndb = NULL;
+    int64_t now = 0;
+    preflight = client_open_ready(mp, &ndb, &now);
+    if (preflight != MESH_TERMINAL_OPEN_OK)
+        return preflight;
     struct db_mesh_pairing row;
     enum boot_mesh_terminal_open_result paired =
         client_open_pairing_row(ndb, pairing_id_hex, now, &row);
     if (paired != MESH_TERMINAL_OPEN_OK)
         return paired;
 
-    /* The open names OUR anchored master identity from the filed local
-     * delegation; without it no honest open can be composed. */
+    bool owner_key = row.auth_mode == MESH_PAIR_AUTH_OWNER_KEY;
     struct vcs_zcode_dht_delegation local;
     char error[160];
-    if (!vcs_zcode_dht_delegation_load(svc->datadir, &local, error,
-                                       sizeof(error))) {
+    if (!owner_key && !vcs_zcode_dht_delegation_load(
+            svc->datadir, &local, error, sizeof(error))) {
         LOG_ERROR("net.mesh_terminal",
                   "client open: local delegation unavailable (%s)", error);
         return MESH_TERMINAL_OPEN_IDENTITY_UNAVAILABLE;
@@ -705,7 +727,7 @@ enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
 
     struct noise_transport_snapshot session;
     memset(&session, 0, sizeof(session));
-    struct vcs_zcode_dht_delegation responder_delegation;
+    struct vcs_zcode_dht_delegation responder_delegation = {0};
     enum boot_mesh_terminal_open_result peer_state =
         client_open_peer_authority(mp, &row, ndb, pairing_id_hex, now,
                                    &session, &responder_delegation);
@@ -715,7 +737,8 @@ enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
     struct mesh_terminal_open_v1 open;
     memset(&open, 0, sizeof(open));
     open.version = MESH_TERMINAL_PROTO_VERSION;
-    open.flags = MESH_TERMINAL_PROTO_FLAGS_NONE;
+    open.flags = owner_key ? MESH_TERMINAL_OPEN_FLAG_OWNER_KEY
+                           : MESH_TERMINAL_PROTO_FLAGS_NONE;
     open.capability = MESH_TERMINAL_CAP_TERMINAL_EXEC;
     bool have_id = false;
     enum boot_mesh_terminal_open_result picked =
@@ -734,8 +757,13 @@ enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
     }
     memcpy(open.network_genesis,
            mp->params->consensus.hashGenesisBlock.data, 32);
-    memcpy(open.target_master_pubkey, row.peer_master_pubkey, 32);
-    memcpy(open.requester_master_pubkey, local.doc.master_pubkey, 32);
+    if (owner_key) {
+        memcpy(open.target_master_pubkey, row.peer_noise_pubkey, 32);
+        memcpy(open.requester_master_pubkey, row.peer_noise_pubkey, 32);
+    } else {
+        memcpy(open.target_master_pubkey, row.peer_master_pubkey, 32);
+        memcpy(open.requester_master_pubkey, local.doc.master_pubkey, 32);
+    }
     memcpy(open.requester_noise_static, mp->net_mgr->identity_pub, 32);
     memcpy(open.pairing_id, pairing_id, 32);
     /* The open binds the shared session evidence; the responder's decide
@@ -761,7 +789,7 @@ enum boot_mesh_terminal_open_result boot_mesh_terminal_client_open(
     if (!s)
         return MESH_TERMINAL_OPEN_UNAVAILABLE;
     s->open = open;
-    memcpy(s->expected_responder_master, row.peer_master_pubkey, 32);
+    memcpy(s->expected_responder_master, open.target_master_pubkey, 32);
     memcpy(s->expected_responder_online, responder_delegation.online_pubkey,
            32);
     memcpy(s->peer_noise_static, session.remote_static, 32);

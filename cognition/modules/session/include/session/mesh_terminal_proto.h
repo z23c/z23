@@ -13,6 +13,7 @@
 
 #define MESH_TERMINAL_PROTO_VERSION 1u
 #define MESH_TERMINAL_PROTO_FLAGS_NONE 0u
+#define MESH_TERMINAL_OPEN_FLAG_OWNER_KEY 2u
 /* The wire capability equals MESH_PAIRING_CAP_TERMINAL_EXEC (the pairing
  * authority bit); the test group pins the equality. */
 #define MESH_TERMINAL_CAP_TERMINAL_EXEC UINT64_C(2)

@@ -145,7 +145,8 @@ static enum mesh_terminal_proto_error open_shape(
         return MESH_TERMINAL_PROTO_NULL;
     if (open->version != MESH_TERMINAL_PROTO_VERSION)
         return MESH_TERMINAL_PROTO_VERSION_INVALID;
-    if (open->flags != MESH_TERMINAL_PROTO_FLAGS_NONE)
+    if (open->flags != MESH_TERMINAL_PROTO_FLAGS_NONE &&
+        open->flags != MESH_TERMINAL_OPEN_FLAG_OWNER_KEY)
         return MESH_TERMINAL_PROTO_FLAGS;
     if (open->capability != MESH_TERMINAL_CAP_TERMINAL_EXEC)
         return MESH_TERMINAL_PROTO_CAPABILITY;

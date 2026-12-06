@@ -6,7 +6,7 @@
 
 #include "mesh_terminal_worker_spawn.h"
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>

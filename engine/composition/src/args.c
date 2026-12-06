@@ -196,6 +196,7 @@ void print_usage_all(const char *prog)
     printf("  -meshstatusplugins  Add installed plugin names and generation prefixes to the\n");
     printf("                      signed mesh-status capsule every paired machine can\n");
     printf("                      read (default off)\n");
+    printf("  -terminalallowowner=<64hex> Allow one local owner-key pairing to open a confined terminal.\n");
     printf("  -terminalacceptunconfined\n");
     printf("                      Windows only: let the terminal lane run the\n");
     printf("                      shell as the node's own user, with all of its\n");
@@ -333,6 +334,7 @@ static const char *const k_extra_getarg_flags[] = {
     "-meshstatusplugins", "-nomeshstatusplugins",
     "-terminalshell",
     "-terminalacceptunconfined", "-noterminalacceptunconfined",
+    "-terminalallowowner",
     "-terminalmaxbytesout",
 };
 

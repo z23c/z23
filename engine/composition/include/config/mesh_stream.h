@@ -194,6 +194,8 @@ struct mesh_stream {
 struct mesh_stream_service {
     const char *name;
     uint64_t required_pairing_capability;
+    /* When set, owner-key rows use this preliminary gate instead. */
+    uint64_t owner_key_pairing_capability;
     enum mesh_stream_refusal (*on_open)(struct mesh_stream *st,
                                         const uint8_t *payload, size_t len,
                                         uint8_t *reply, size_t reply_cap,

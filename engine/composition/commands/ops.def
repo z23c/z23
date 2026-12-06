@@ -626,7 +626,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_status)
 ZCL_COMMAND_READY_COMMAND(
-    "ops.mesh.terminal", "ops.mesh", "",
+    "ops.mesh.terminal", "ops.mesh", "shell",
     "Open a restricted terminal on a paired machine",
     "CLI-only bridge to the mesh terminal lane: opens a terminal session on "
     "the paired peer through this node's mesh_terminal_* RPCs over the "
@@ -648,12 +648,14 @@ ZCL_COMMAND_READY_COMMAND(
     "(alternate screen, mouse, bracketed paste) are not reset on exit. A "
     "Windows peer needs CR line ends and has no end-of-file byte on piped "
     "input. Needs the peer's pairing to carry the "
-    "terminal capability. Dispatch through JSON returns a blocker.",
+    "terminal capability for chain pairings. For an owner-key pairing, the "
+    "receiver must configure -terminalallowowner=<receiver-side pairing id>. "
+    "Dispatch through JSON returns a blocker.",
     ZCL_COMMAND_RESULT_BUDGET,
     "mesh,terminal,shell,attach,pairing,noise,pty",
     "zcl.ops_mesh_terminal.input.v1", "zcl.ops_mesh_terminal.blocker.v1",
     "pairing_id", "pairing_id",
-    "z23 ops mesh terminal --pairing_id=<64hex>",
+    "z23 shell <pairing-id>",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_STREAM,

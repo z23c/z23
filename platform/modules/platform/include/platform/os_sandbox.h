@@ -715,6 +715,14 @@ struct os_sandbox_profile os_sandbox_session_child_profile(
  * shell can spawn children) with strict W^X (FILE_EXEC, which is not W^X, for
  * an explicit argv; see enum os_sandbox_wx). Linux only; the stub profile refuses in
  * os_sandbox_enter() like every other profile. */
+/* Generate a default-deny profile from canonical grant paths. */
+bool os_sandbox_terminal_seatbelt_profile(
+    char *out, size_t cap, const char *workdir, const char *binary,
+    const char *slave);
+#if defined(__APPLE__)
+struct zcl_result os_sandbox_terminal_seatbelt_enter(const char *profile);
+#endif
+
 struct os_sandbox_profile os_sandbox_terminal_worker_profile(
     const struct os_sandbox_path_rule *fs_rules, size_t n_fs_rules);
 

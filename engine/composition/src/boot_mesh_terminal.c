@@ -22,7 +22,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/random_secret.h"
-#include "json/json.h"
+#include "crypto/sha3.h"
 #include "models/mesh_pairing.h"
 #include "net/net.h"
 #include "net/noise_transport.h"
@@ -346,6 +346,31 @@ static enum mesh_terminal_receipt_status terminal_authorize_live(
     return MESH_TERMINAL_RECEIPT_OK;
 }
 
+static enum mesh_terminal_receipt_status terminal_authorize_owner(
+    struct node_db *ndb, const struct mesh_terminal_open_v1 *open,
+    uint64_t now, uint64_t *generation)
+{
+    uint8_t scope[32];
+    sha3_256(open->target_master_pubkey, 32, scope);
+    char id[MESH_PAIRING_ID_HEX + 1];
+    struct db_mesh_pairing row;
+    if (memcmp(open->requester_master_pubkey, open->target_master_pubkey, 32) ||
+        !mesh_pairing_id_derive(scope, open->target_master_pubkey,
+                                open->requester_noise_static, id) ||
+        !db_mesh_pairing_find(ndb, id, &row) ||
+        row.auth_mode != MESH_PAIR_AUTH_OWNER_KEY)
+        return MESH_TERMINAL_RECEIPT_NOT_PAIRED;
+    if (g_term_unconfined || strcmp(GetArg("-terminalallowowner", ""), id))
+        return MESH_TERMINAL_RECEIPT_CAPABILITY_UNAVAILABLE;
+    if (now > INT64_MAX)
+        return MESH_TERMINAL_RECEIPT_EXPIRED;
+    enum mesh_pairing_reason verdict = mesh_pairing_service_authorize_status(
+        ndb, NULL, id, NULL, open->requester_noise_static, (int64_t)now);
+    if (verdict == MESH_PAIRING_OK && generation)
+        *generation = row.revocation_generation;
+    return terminal_from_pairing_reason(verdict);
+}
+
 enum mesh_terminal_receipt_status boot_mesh_terminal_decide(
     struct node_db *ndb, const struct mesh_terminal_open_v1 *open,
     const struct noise_transport_snapshot *session,
@@ -365,6 +390,10 @@ enum mesh_terminal_receipt_status boot_mesh_terminal_decide(
         return verdict;
     if (!ndb || !app_runtime_node_db_handle_open(ndb))
         return MESH_TERMINAL_RECEIPT_INTERNAL;
+
+    if (open->flags == MESH_TERMINAL_OPEN_FLAG_OWNER_KEY)
+        return terminal_authorize_owner(ndb, open, now_unix,
+                                        revocation_generation_out);
 
     const struct vcs_zcode_dht_delegation *live = NULL;
     verdict = terminal_live_delegation(delegations, delegation_count, session,
@@ -394,145 +423,12 @@ enum mesh_terminal_receipt_status boot_mesh_terminal_decide(
     return MESH_TERMINAL_RECEIPT_OK;
 }
 
-/* ── Pure capsule rendering ──────────────────────────────────────────── */
-
-/* Oversize output is replaced by a minimal deterministic marker object —
- * never truncated mid-document. */
-static bool terminal_capsule_commit(struct json_value *capsule,
-                                    uint8_t out[MESH_TERMINAL_CAPSULE_MAX],
-                                    size_t *out_len)
-{
-    static const char oversize[] =
-        "{\"schema\":\"zcl.terminal_capsule.v1\",\"capsule_oversize\":true}";
-    size_t needed = json_write(capsule, NULL, 0);
-    if (needed == 0 || needed > MESH_TERMINAL_CAPSULE_MAX) {
-        json_free(capsule);
-        if (sizeof(oversize) - 1 > MESH_TERMINAL_CAPSULE_MAX) {
-            LOG_ERROR("net.mesh_terminal", "oversize marker exceeds the cap");
-            return false;
-        }
-        memcpy(out, oversize, sizeof(oversize) - 1);
-        *out_len = sizeof(oversize) - 1;
-        return true;
-    }
-    char buffer[MESH_TERMINAL_CAPSULE_MAX + 1];
-    size_t written = json_write(capsule, buffer, sizeof(buffer));
-    json_free(capsule);
-    if (written != needed) {
-        LOG_ERROR("net.mesh_terminal", "capsule serialization truncated");
-        return false;
-    }
-    memcpy(out, buffer, needed);
-    *out_len = needed;
-    return true;
-}
-
 bool boot_mesh_terminal_render_grant_capsule(
     uint8_t out[MESH_TERMINAL_CAPSULE_MAX], size_t *out_len)
 {
     return boot_mesh_terminal_render_grant_capsule_marked(
         g_term_unconfined ? MESH_TERMINAL_CONFINEMENT_UNCONFINED : NULL, out,
         out_len);
-}
-
-bool boot_mesh_terminal_render_grant_capsule_marked(
-    const char *marker, uint8_t out[MESH_TERMINAL_CAPSULE_MAX],
-    size_t *out_len)
-{
-    if (!out || !out_len)
-        return false;
-    *out_len = 0;
-    struct json_value capsule;
-    json_init(&capsule);
-    json_set_object(&capsule);
-    bool rendered =
-        json_push_kv_str(&capsule, "schema", "zcl.terminal_grant.v1") &&
-        json_push_kv_int(&capsule, "max_lifetime_s",
-                         (int64_t)MESH_TERMINAL_SERVICE_LIFETIME_SECONDS) &&
-        json_push_kv_int(&capsule, "idle_seconds",
-                         (int64_t)MESH_TERMINAL_SERVICE_IDLE_SECONDS) &&
-        json_push_kv_int(&capsule, "max_bytes_in",
-                         (int64_t)MESH_TERMINAL_SERVICE_MAX_BYTES_IN) &&
-        json_push_kv_int(&capsule, "max_bytes_out",
-                         (int64_t)boot_mesh_terminal_max_bytes_out());
-    if (rendered && marker)
-        rendered = json_push_kv_str(&capsule, "terminal_confinement", marker);
-    if (!rendered) {
-        json_free(&capsule);
-        LOG_ERROR("net.mesh_terminal", "grant capsule render refused");
-        return false;
-    }
-    return terminal_capsule_commit(&capsule, out, out_len);
-}
-
-/* worker-exited carries exactly one status; every other reason carries
- * none. */
-static bool terminal_close_status_valid(enum mesh_terminal_close_reason reason,
-                                        int exit_code, int signal)
-{
-    bool has_exit = exit_code >= 0;
-    bool has_signal = signal != 0;
-    if (exit_code < -1 || exit_code > 255 || signal < 0 || signal > 64)
-        return false;
-    if (reason == MESH_TERMINAL_CLOSE_WORKER_EXITED)
-        return has_exit != has_signal;
-    return !has_exit && !has_signal;
-}
-
-/* Shared body: writes "exit_code" when >= 0 and "signal" when > 0. */
-static bool terminal_render_close(uint64_t bytes_in, uint64_t bytes_out,
-                                  uint64_t duration_seconds,
-                                  enum mesh_terminal_close_reason reason,
-                                  int exit_code, int signal,
-                                  uint8_t out[MESH_TERMINAL_CAPSULE_MAX],
-                                  size_t *out_len)
-{
-    if (!out || !out_len || bytes_in > INT64_MAX || bytes_out > INT64_MAX ||
-        duration_seconds > INT64_MAX)
-        return false;
-    *out_len = 0;
-    struct json_value capsule;
-    json_init(&capsule);
-    json_set_object(&capsule);
-    bool rendered =
-        json_push_kv_str(&capsule, "schema", "zcl.terminal_close_evidence.v1") &&
-        json_push_kv_int(&capsule, "bytes_in", (int64_t)bytes_in) &&
-        json_push_kv_int(&capsule, "bytes_out", (int64_t)bytes_out) &&
-        json_push_kv_int(&capsule, "duration_s", (int64_t)duration_seconds) &&
-        json_push_kv_str(&capsule, "reason",
-                         mesh_terminal_close_reason_string(reason));
-    if (rendered && exit_code >= 0)
-        rendered = json_push_kv_int(&capsule, "exit_code", exit_code);
-    if (rendered && signal > 0)
-        rendered = json_push_kv_int(&capsule, "signal", signal);
-    if (!rendered) {
-        json_free(&capsule);
-        LOG_ERROR("net.mesh_terminal", "close capsule render refused");
-        return false;
-    }
-    return terminal_capsule_commit(&capsule, out, out_len);
-}
-
-/* The pre-status shape: no status keys whatever the reason, exactly what a
- * node that predates the fields sends. */
-bool boot_mesh_terminal_render_close_capsule(
-    uint64_t bytes_in, uint64_t bytes_out, uint64_t duration_seconds,
-    enum mesh_terminal_close_reason reason,
-    uint8_t out[MESH_TERMINAL_CAPSULE_MAX], size_t *out_len)
-{
-    return terminal_render_close(bytes_in, bytes_out, duration_seconds,
-                                 reason, -1, 0, out, out_len);
-}
-
-bool boot_mesh_terminal_render_close_capsule_status(
-    uint64_t bytes_in, uint64_t bytes_out, uint64_t duration_seconds,
-    enum mesh_terminal_close_reason reason, int exit_code, int signal,
-    uint8_t out[MESH_TERMINAL_CAPSULE_MAX], size_t *out_len)
-{
-    if (!terminal_close_status_valid(reason, exit_code, signal))
-        return false;
-    return terminal_render_close(bytes_in, bytes_out, duration_seconds,
-                                 reason, exit_code, signal, out, out_len);
 }
 
 uint64_t boot_mesh_terminal_resolve_max_bytes_out(int64_t arg)
@@ -548,7 +444,7 @@ uint64_t boot_mesh_terminal_max_bytes_out(void)
     return g_term_max_out;
 }
 
-bool boot_mesh_terminal_pairing_lost(
+static bool terminal_chain_pairing_lost(
     struct node_db *ndb, const struct mesh_terminal_open_v1 *open,
     uint64_t now_unix, enum mesh_terminal_close_reason *reason_out)
 {
@@ -584,6 +480,22 @@ bool boot_mesh_terminal_pairing_lost(
     if (is_lost && reason_out)
         *reason_out = lost;
     return is_lost;
+}
+
+bool boot_mesh_terminal_pairing_lost(
+    struct node_db *ndb, const struct mesh_terminal_open_v1 *open,
+    uint64_t now_unix, enum mesh_terminal_close_reason *reason_out)
+{
+    if (!open || open->flags != MESH_TERMINAL_OPEN_FLAG_OWNER_KEY)
+        return terminal_chain_pairing_lost(ndb, open, now_unix, reason_out);
+    enum mesh_terminal_receipt_status status =
+        terminal_authorize_owner(ndb, open, now_unix, NULL);
+    if (status == MESH_TERMINAL_RECEIPT_OK)
+        return false;
+    if (reason_out)
+        *reason_out = status == MESH_TERMINAL_RECEIPT_EXPIRED
+            ? MESH_TERMINAL_CLOSE_EXPIRED : MESH_TERMINAL_CLOSE_REVOKED;
+    return true;
 }
 
 /* ── Pure receipt composition ────────────────────────────────────────── */
@@ -739,20 +651,32 @@ struct mesh_terminal_end {
     uint8_t master[32];
     uint8_t online_pub[32];
     uint8_t online_seed[32];
-    bool identity_ok;
 };
 
 /* The responder's own receipt identity, resolved once per ending.
  * Shared with the mesh status lane (boot_mesh_local_identity): same
  * fail-closed rules — no filed delegation, non-ACTIVE master, or online
  * key mismatch means no honest receipt exists. */
-static bool terminal_end_identity(struct mesh_terminal_end *end)
+static bool terminal_identity(struct mesh_terminal_end *end,
+                              const struct mesh_terminal_open_v1 *open,
+                              const uint8_t local_static[32])
 {
-    end->identity_ok = end->ndb && end->datadir &&
-                       boot_mesh_local_identity(end->ndb, end->datadir,
-                                                end->master, end->online_pub,
-                                                end->online_seed);
-    return end->identity_ok;
+    if (open->flags == MESH_TERMINAL_OPEN_FLAG_OWNER_KEY) {
+        if (!local_static || !end->datadir)
+            return false;
+        memcpy(end->master, local_static, 32);
+        char error[160];
+        bool identity_ok = vcs_zcode_dht_online_key_load_or_create(
+            end->datadir, end->online_seed, end->online_pub, error, sizeof(error));
+        if (!identity_ok) {
+            memory_cleanse(end->online_seed, 32);
+            LOG_ERROR("net.mesh_terminal", "owner receipt key (%s)", error);
+        }
+        return identity_ok;
+    }
+    return end->ndb && end->datadir &&
+        boot_mesh_local_identity(end->ndb, end->datadir, end->master,
+                                end->online_pub, end->online_seed);
 }
 
 /* The remote shell's status for the close evidence: a signal death names
@@ -772,6 +696,17 @@ static void terminal_close_status(const struct mesh_terminal_worker *w,
                                                                 : 255;
 }
 
+static bool terminal_close_identity(struct mesh_terminal_end *end,
+                                    const struct mesh_terminal_open_v1 *open,
+                                    const struct boot_svc_ctx *svc)
+{
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
+        return false;
+    end->ndb = app_runtime_node_db();
+    end->datadir = svc->datadir;
+    return terminal_identity(end, open, svc->msg_processor->net_mgr->identity_pub);
+}
+
 /* End one live session: the CLOSED receipt with byte/duration evidence as
  * the stream's last DATA (when an honest identity exists and the credit
  * is there), then the stream CLOSE naming the reason. The kill, the
@@ -785,12 +720,8 @@ static void terminal_end_session(struct mesh_stream *st,
         s->worker.close_reason; /* enforcement paths already named it */
     struct boot_svc_ctx *svc = g_term_svc;
     struct msg_processor *mp = svc ? svc->msg_processor : NULL;
-    struct mesh_terminal_end end = {
-        .ndb = svc ? app_runtime_node_db() : NULL,
-        .datadir = svc ? svc->datadir : NULL,
-    };
-    terminal_end_identity(&end);
-    if (end.identity_ok && mp && mp->net_mgr) {
+    struct mesh_terminal_end end = {0};
+    if (terminal_close_identity(&end, &s->open, svc)) {
         struct noise_transport_snapshot snap;
         boot_mesh_terminal_stream_session(st, &snap);
         uint64_t duration = 0;
@@ -978,6 +909,24 @@ static enum mesh_terminal_receipt_status terminal_spawn_worker(
     return MESH_TERMINAL_RECEIPT_OK;
 }
 
+static enum mesh_terminal_receipt_status terminal_service_decide(
+    struct mesh_terminal_end *identity, const struct mesh_terminal_open_v1 *open,
+    const struct noise_transport_snapshot *session, const uint8_t genesis[32],
+    const uint8_t local_static[32], uint64_t now, uint64_t *generation)
+{
+    struct mesh_terminal_delegation_collect collect = {0};
+    if (open->flags == MESH_TERMINAL_OPEN_FLAG_OWNER_KEY) {
+        if (memcmp(open->target_master_pubkey, local_static, 32))
+            return MESH_TERMINAL_RECEIPT_SESSION_MISMATCH;
+    } else {
+        memcpy(collect.remote_static, session->remote_static, 32);
+        (void)boot_zcode_dht_service_apply(terminal_collect_delegation, &collect);
+    }
+    return boot_mesh_terminal_decide(
+        identity->ndb, open, session, collect.matched, collect.matched_count,
+        genesis, now, generation);
+}
+
 /* The service's answer to an inbound stream OPEN. Every refusal is the
  * node's own signed verdict riding the CLOSE; only an OK reserves a
  * confined worker, and only after the cage exists. */
@@ -1009,20 +958,15 @@ static enum mesh_stream_refusal terminal_service_open(
     uint8_t genesis[32];
     memcpy(genesis, mp->params->consensus.hashGenesisBlock.data, 32);
 
-    struct mesh_terminal_delegation_collect collect;
-    memset(&collect, 0, sizeof(collect));
-    memcpy(collect.remote_static, session.remote_static, 32);
-    (void)boot_zcode_dht_service_apply(terminal_collect_delegation, &collect);
-
-    struct node_db *ndb = app_runtime_node_db();
+    struct mesh_terminal_end identity = {
+        .ndb = app_runtime_node_db(), .datadir = svc->datadir,
+    };
     uint64_t revocation_generation = 0;
-    enum mesh_terminal_receipt_status status = boot_mesh_terminal_decide(
-        ndb, &open, &session, collect.matched, collect.matched_count, genesis,
+    enum mesh_terminal_receipt_status status = terminal_service_decide(
+        &identity, &open, &session, genesis, mp->net_mgr->identity_pub,
         now, &revocation_generation);
 
-    uint8_t master[32], online_pub[32], online_seed[32];
-    if (!boot_mesh_local_identity(ndb, svc->datadir, master, online_pub,
-                                  online_seed))
+    if (!terminal_identity(&identity, &open, mp->net_mgr->identity_pub))
         return MESH_STREAM_REFUSED_UNAVAILABLE; /* no honest receipt exists */
 
     /* Post-decide bounded-resource verdict, still answered by name. */
@@ -1050,14 +994,16 @@ static enum mesh_stream_refusal terminal_service_open(
     }
 
     *reply_len = terminal_compose_reply(
-        &open, &session, status, revocation_generation, now, genesis, master,
-        online_pub, online_seed, mp->net_mgr->identity_pub, reply, reply_cap);
-    memory_cleanse(online_seed, 32);
-    if (status != MESH_TERMINAL_RECEIPT_OK) {
+        &open, &session, status, revocation_generation, now, genesis,
+        identity.master, identity.online_pub, identity.online_seed,
+        mp->net_mgr->identity_pub, reply, reply_cap);
+    memory_cleanse(identity.online_seed, 32);
+    if (status != MESH_TERMINAL_RECEIPT_OK || *reply_len == 0) {
         if (spawned) {
             mesh_terminal_worker_kill(&worker);
             dir_remove_tree(workdir);
         }
+        free(s);
         return MESH_STREAM_CLOSED_BY_SERVICE;
     }
 
@@ -1384,6 +1330,7 @@ bool boot_mesh_terminal_register_service(void)
     memset(&service, 0, sizeof(service));
     service.name = MESH_TERMINAL_SERVICE_NAME;
     service.required_pairing_capability = MESH_PAIRING_CAP_TERMINAL_EXEC;
+    service.owner_key_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     service.on_open = terminal_service_open;
     service.on_data = terminal_service_data;
     service.on_close = terminal_service_close;
