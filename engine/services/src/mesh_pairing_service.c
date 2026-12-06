@@ -7,6 +7,7 @@
 #include "services/mesh_pairing_service.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "base/log_macros.h"
 #include "base/serialize_le.h"
@@ -14,6 +15,7 @@
 #include "models/block.h"
 #include "models/zid_identity.h"
 #include "net/v2_identity.h"
+#include "platform/rng.h"
 #include "util/safe_alloc.h"
 #include "validation/main_constants.h"
 
@@ -146,6 +148,7 @@ static bool mesh_pairing_same(const struct db_mesh_pairing *left,
                                     right->peer_master_pubkey, 32) &&
            mesh_pairing_bytes_equal(left->peer_noise_pubkey,
                                     right->peer_noise_pubkey, 32) &&
+           left->auth_mode == right->auth_mode &&
            left->capability_mask == right->capability_mask &&
            left->delegation_sequence == right->delegation_sequence;
 }
@@ -600,6 +603,92 @@ static bool mesh_pairing_reauthorized(
                                        required_capability);
 }
 
+bool mesh_pairing_owner_invite_create(
+    struct node_db *ndb, const uint8_t owner_pubkey[32],
+    uint64_t capability_mask, int64_t ttl_s, int64_t now,
+    uint8_t out_secret_32[32], uint8_t out_invite_hash_32[32])
+{
+    int64_t ttl = ttl_s == 0 ? 900 : ttl_s;
+    if (!ndb || !owner_pubkey || !out_secret_32 ||
+        !out_invite_hash_32 || out_secret_32 == out_invite_hash_32 ||
+        ttl <= 0 || ttl > 3600 || now <= 0 || now > INT64_MAX - ttl)
+        return false;
+    if (capability_mask != 0 && capability_mask != MESH_PAIRING_CAP_STATUS_READ)
+        return false;
+
+    struct db_mesh_pair_invite invite = {
+        .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+        .created_at = now,
+        .expires_at = now + ttl,
+    };
+    memcpy(invite.owner_pubkey, owner_pubkey, 32);
+    uint8_t secret[32];
+    if (!rng_host_fill(secret, sizeof(secret)))
+        LOG_FAIL("mesh_pairing", "invite create: OS entropy unavailable");
+    sha3_256(secret, sizeof(secret), invite.invite_hash);
+    bool ok = db_mesh_pair_invite_insert(ndb, &invite);
+    if (ok) {
+        memcpy(out_secret_32, secret, 32);
+        memcpy(out_invite_hash_32, invite.invite_hash, 32);
+    }
+    memory_cleanse(secret, sizeof(secret));
+    return ok;
+}
+
+bool mesh_pairing_owner_invite_accept(
+    struct node_db *ndb, const uint8_t invite_secret_32[32],
+    const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
+    const char *peer_label, int64_t now, struct db_mesh_pairing *out_record)
+{
+    (void)peer_label;
+    if (!ndb || !ndb->open || !invite_secret_32 || !local_noise_pub_32 ||
+        !peer_noise_pub_32 || !out_record || now <= 0 ||
+        now > INT64_MAX - MESH_PAIRING_MAX_LIFETIME_SECONDS ||
+        !zcl_bytes_any_set(local_noise_pub_32, 32) ||
+        !zcl_bytes_any_set(peer_noise_pub_32, 32))
+        return false;
+
+    struct db_mesh_pairing row = {
+        .auth_mode = MESH_PAIR_AUTH_OWNER_KEY,
+        .delegation_sequence = 1,
+        .paired_at = now,
+        .expires_at = now + MESH_PAIRING_MAX_LIFETIME_SECONDS,
+    };
+    /* Reuse the fixed-width identity namespace column for the local Noise
+     * key digest. Owner-key authority belongs to this local pairing store. */
+    sha3_256(local_noise_pub_32, 32, row.network_genesis);
+    memcpy(row.peer_noise_pubkey, peer_noise_pub_32, 32);
+    uint8_t invite_hash[32];
+    sha3_256(invite_secret_32, 32, invite_hash);
+    if (!db_mesh_pair_invite_accept(ndb, invite_hash, &row))
+        LOG_FAIL("mesh_pairing", "invite accept: invite or pairing refused");
+    *out_record = row;
+    return true;
+}
+
+static enum mesh_pairing_reason mesh_pairing_authorize_owner(
+    struct node_db *ndb, const struct db_mesh_pairing *before,
+    const uint8_t session_noise_static[32],
+    uint64_t required_capability, int64_t now)
+{
+    if (required_capability != MESH_PAIRING_CAP_STATUS_READ)
+        return MESH_PAIRING_CAPABILITY_UNAVAILABLE;
+    if (now < before->paired_at)
+        return MESH_PAIRING_WINDOW_INVALID;
+    enum mesh_pairing_reason gate = mesh_pairing_row_gate(before, now, required_capability);
+    if (gate != MESH_PAIRING_OK)
+        return gate;
+    if (!mesh_pairing_bytes_equal(before->peer_noise_pubkey, session_noise_static, 32))
+        return MESH_PAIRING_SESSION_MISMATCH;
+    struct db_mesh_pairing after;
+    if (!db_mesh_pairing_find(ndb, before->pairing_id, &after) ||
+        !mesh_pairing_row_still_live(before, &after, now, required_capability) ||
+        !mesh_pairing_same(before, &after) ||
+        before->paired_at != after.paired_at || before->expires_at != after.expires_at)
+        return MESH_PAIRING_AUTHORITY_CHANGED;
+    return MESH_PAIRING_OK;
+}
+
 static enum mesh_pairing_reason mesh_pairing_authorize(
     struct node_db *ndb, const uint8_t network_genesis[32],
     const char *pairing_id,
@@ -607,12 +696,17 @@ static enum mesh_pairing_reason mesh_pairing_authorize(
     const uint8_t session_noise_static[32], uint64_t required_capability,
     int64_t now)
 {
-    if (!ndb || !ndb->open || !network_genesis || !pairing_id ||
-        !live_delegation || !session_noise_static || now <= 0)
+    if (!ndb || !ndb->open || !pairing_id || !session_noise_static || now <= 0)
         return MESH_PAIRING_BAD_ARGUMENT;
     struct db_mesh_pairing before;
+    bool chain_inputs = network_genesis && live_delegation;
     if (!db_mesh_pairing_find(ndb, pairing_id, &before))
-        return MESH_PAIRING_NOT_FOUND;
+        return chain_inputs ? MESH_PAIRING_NOT_FOUND : MESH_PAIRING_BAD_ARGUMENT;
+    if (before.auth_mode == MESH_PAIR_AUTH_OWNER_KEY)
+        return mesh_pairing_authorize_owner(ndb, &before, session_noise_static,
+                                           required_capability, now);
+    if (!chain_inputs)
+        return MESH_PAIRING_BAD_ARGUMENT;
     enum mesh_pairing_reason gate =
         mesh_pairing_row_gate(&before, now, required_capability);
     if (gate != MESH_PAIRING_OK)

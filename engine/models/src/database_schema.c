@@ -59,10 +59,20 @@ static const char *SCHEMA[] = {
     "revoked_at INTEGER NOT NULL DEFAULT 0 CHECK(revoked_at>=0),"
     "revocation_generation INTEGER NOT NULL DEFAULT 0 "
     "CHECK(revocation_generation>=0),"
+    "auth_mode INTEGER NOT NULL DEFAULT 0 CHECK(auth_mode IN (0,1)) "
+    "CHECK(auth_mode=0 OR capability_mask=1),"
     "UNIQUE(network_genesis,peer_master_pubkey,peer_noise_pubkey))",
 
     "CREATE INDEX IF NOT EXISTS idx_mesh_pairings_active"
     " ON mesh_pairings(revoked_at,expires_at)",
+
+    "CREATE TABLE IF NOT EXISTS mesh_pair_invites("
+    "invite_hash BLOB PRIMARY KEY NOT NULL CHECK(length(invite_hash)=32),"
+    "owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),"
+    "capability_mask INTEGER NOT NULL CHECK(capability_mask=1),"
+    "created_at INTEGER NOT NULL CHECK(created_at>0),"
+    "expires_at INTEGER NOT NULL CHECK(expires_at>created_at),"
+    "consumed_at INTEGER NOT NULL DEFAULT 0 CHECK(consumed_at>=0))",
 
     /* Private-object grants bind both machines and move monotonically from
      * available to claimed to completed. Sealed chunks are canonical 64 KiB

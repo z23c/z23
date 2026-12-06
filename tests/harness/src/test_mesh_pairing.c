@@ -16,6 +16,7 @@
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "crypto/ed25519.h"
+#include "crypto/sha3.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "models/mesh_machine_observation.h"
@@ -935,6 +936,8 @@ static const struct {
     { "NULL integer", "UPDATE mesh_pairings SET delegation_sequence=NULL" },
     { "wrong-type integer", "UPDATE mesh_pairings SET capability_mask='not an integer'" },
     { "NULL revoked_at", "UPDATE mesh_pairings SET revoked_at=NULL" },
+    { "unknown auth mode", "UPDATE mesh_pairings SET auth_mode=4294967297" },
+    { "owner terminal capability", "UPDATE mesh_pairings SET auth_mode=1,capability_mask=3" },
 };
 
 /* raw-sql-ok:test-fixture -- weakens only an isolated replacement table to
@@ -954,7 +957,7 @@ static bool mesh_pairing_malformed_fixture(struct node_db *ndb,
         "pairing_id TEXT,network_genesis BLOB,peer_master_pubkey BLOB,"
         "peer_noise_pubkey BLOB,capability_mask INTEGER,"
         "delegation_sequence INTEGER,paired_at INTEGER,expires_at INTEGER,"
-        "revoked_at INTEGER,revocation_generation INTEGER);"
+        "revoked_at INTEGER,revocation_generation INTEGER,auth_mode INTEGER);"
         "INSERT INTO mesh_pairings SELECT * FROM mesh_pairing_saved;"
         "DROP TABLE mesh_pairing_saved;"))
         return false;
@@ -1247,9 +1250,177 @@ static int test_mesh_pairing_revoke_token_refusals(void)
     return failures;
 }
 
+static bool mesh_owner_schema_checks(struct node_db *ndb)
+{
+    static const char *const invalid[] = {
+        "UPDATE mesh_pairings SET auth_mode=2",
+        "UPDATE mesh_pairings SET auth_mode=1,capability_mask=3",
+        "UPDATE mesh_pair_invites SET capability_mask=3",
+        "UPDATE mesh_pair_invites SET created_at=0",
+        "UPDATE mesh_pair_invites SET expires_at=created_at",
+        "UPDATE mesh_pair_invites SET consumed_at=-1",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        if (node_db_exec(ndb, invalid[i]) ||
+            sqlite3_extended_errcode(ndb->db) != SQLITE_CONSTRAINT_CHECK)
+            return false;
+    }
+    return true;
+}
+
+static int test_mesh_owner_authority(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    uint8_t owner[32] = {1}, local[32] = {2}, peer[32] = {3};
+    uint8_t secret[32], hash[32], digest[32];
+    struct db_mesh_pairing row = {0};
+
+    TEST("mesh owner: empty chain, one use, exact Noise and status only") {
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 0, 1000,
+                                                secret, hash));
+        sha3_256(secret, sizeof(secret), digest);
+        ASSERT(memcmp(hash, digest, sizeof(hash)) == 0);
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                "desktop", 1899, &row));
+        ASSERT_EQ(row.auth_mode, MESH_PAIR_AUTH_OWNER_KEY);
+        ASSERT_EQ(row.capability_mask, MESH_PAIRING_CAP_STATUS_READ);
+        ASSERT(memcmp(row.peer_master_pubkey, owner, sizeof(owner)) == 0);
+        struct db_mesh_pairing listed;
+        ASSERT_EQ(db_mesh_pairing_list_after_checked(&ndb, &listed, 1, 0), 1);
+        ASSERT_EQ(listed.auth_mode, MESH_PAIR_AUTH_OWNER_KEY);
+        struct db_mesh_machine_view view;
+        ASSERT_EQ(db_mesh_machine_observation_list(&ndb, &view, 1, 1900), 1);
+        ASSERT_EQ(view.pairing.auth_mode, MESH_PAIR_AUTH_OWNER_KEY);
+        ASSERT(mesh_owner_schema_checks(&ndb));
+        ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, owner,
+                                                 NULL, 1899, &row));
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, NULL, row.pairing_id, NULL, peer, 1900), MESH_PAIRING_OK);
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, NULL, row.pairing_id, NULL, local, 1900),
+                  MESH_PAIRING_SESSION_MISMATCH);
+        ASSERT_EQ(mesh_pairing_service_authorize_terminal(
+                      &ndb, NULL, row.pairing_id, NULL, peer, 1900),
+                  MESH_PAIRING_CAPABILITY_UNAVAILABLE);
+        ASSERT_EQ(mesh_pairing_service_authorize_delegation(
+                      &ndb, NULL, row.pairing_id, NULL, peer, 1900),
+                  MESH_PAIRING_CAPABILITY_UNAVAILABLE);
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, NULL, row.pairing_id, NULL, peer, row.expires_at),
+                  MESH_PAIRING_EXPIRED);
+        ASSERT(db_mesh_pairing_revoke(&ndb, row.pairing_id, 2000));
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, NULL, row.pairing_id, NULL, peer, 2000),
+                  MESH_PAIRING_ALREADY_REVOKED);
+        PASS();
+    }
+_test_next:
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
+static int test_mesh_owner_invite_refusals(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    uint8_t owner[32] = {1}, local[32] = {2}, peer[32] = {3}, other[32] = {4};
+    uint8_t secret[32], hash[32];
+    struct db_mesh_pairing row;
+
+    TEST("mesh owner: TTL, shell refusal and atomic rollback") {
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(!mesh_pairing_owner_invite_create(
+            &ndb, owner, MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC,
+            0, 1000, secret, hash));
+        ASSERT(!mesh_pairing_owner_invite_create(&ndb, owner, 0, 3601, 1000,
+                                                 secret, hash));
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 0, 1000,
+                                                secret, hash));
+        ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                 NULL, 999, &row));
+        ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                 NULL, 1900, &row));
+        ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                 NULL, 1901, &row));
+        ASSERT_EQ(db_mesh_pairing_list(&ndb, &row, 1), 0);
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 3600, 2000,
+                                                secret, hash));
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                NULL, 2001, &row));
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 900, 2001,
+                                                secret, hash));
+        ASSERT(!mesh_pairing_owner_invite_accept(&ndb, secret, local, peer,
+                                                 NULL, 2002, &row));
+        ASSERT(mesh_pairing_owner_invite_accept(&ndb, secret, local, other,
+                                                NULL, 2002, &row));
+        PASS();
+    }
+_test_next:
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
+static int test_mesh_owner_migration(void)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_pairing", "owner_migration");
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    struct node_db ndb = {0};
+    struct vcs_zcode_dht_delegation delegation;
+    uint8_t fingerprint[32], genesis[32];
+    struct db_mesh_pairing row, restored;
+
+    TEST("mesh owner: schema 94 upgrades and retains chain authority checks") {
+        ASSERT(mesh_fixture(&ndb, path, &delegation, fingerprint, genesis));
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, &row),
+                  MESH_PAIRING_OK);
+        ASSERT_EQ(row.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
+        ASSERT(node_db_exec(&ndb, "ALTER TABLE mesh_pairings DROP COLUMN auth_mode;"
+                                  "DROP TABLE mesh_pair_invites;"
+                                  "DELETE FROM schema_migrations WHERE version='095'"));
+        int32_t old_version = 94;
+        ASSERT(node_db_state_set(&ndb, "schema_version", &old_version, sizeof(old_version)));
+        node_db_close(&ndb);
+        ASSERT(node_db_open(&ndb, path));
+        ASSERT_EQ(node_db_schema_version(&ndb), 95);
+        ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
+        ASSERT_EQ(restored.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
+        ASSERT_EQ(restored.capability_mask, row.capability_mask);
+        ASSERT_EQ(restored.expires_at, row.expires_at);
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, genesis, row.pairing_id, &delegation,
+                      delegation.noise_static_pubkey, 2500), MESH_PAIRING_OK);
+        ASSERT(node_db_exec(&ndb, "DELETE FROM zid_identities"));
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+                      &ndb, genesis, row.pairing_id, &delegation,
+                      delegation.noise_static_pubkey, 2500), MESH_PAIRING_MASTER_INACTIVE);
+        uint8_t secret[32], hash[32];
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, delegation.doc.master_pubkey,
+                                                0, 0, 2500, secret, hash));
+        ASSERT(mesh_owner_schema_checks(&ndb));
+        PASS();
+    }
+_test_next:
+    if (ndb.open)
+        node_db_close(&ndb);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_pairing(void)
 {
     int failures = test_mesh_pairing_wiring_lifecycle();
+    failures += test_mesh_owner_authority();
+    failures += test_mesh_owner_invite_refusals();
+    failures += test_mesh_owner_migration();
     failures += test_mesh_pairing_enrollment_refusals();
     failures += test_mesh_pairing_expired_enrollment();
     failures += test_mesh_pairing_existing_enrollment_refusals();
@@ -1604,7 +1775,9 @@ int test_mesh_pairing(void)
         PASS();
     }
 
-    for (unsigned which = 0; which < 10; which++)
+    for (unsigned which = 0;
+         which < sizeof(mesh_pairing_malformed_cases) / sizeof(mesh_pairing_malformed_cases[0]);
+         which++)
         for (unsigned layer = 0; layer < (which == 9 ? 1u : 3u); layer++)
             failures += test_mesh_pairing_malformed_row(which, layer);
     failures += test_mesh_pairing_malformed_authority();

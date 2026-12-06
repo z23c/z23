@@ -8,6 +8,8 @@
 #include "models/database_internal.h"
 #include "util/ar_step_readonly.h"
 
+#include <stdio.h>
+
 static bool mesh_capability_v79_present(struct node_db *ndb)
 {
     const char *type = NULL;
@@ -757,6 +759,35 @@ static int db_migrate_board_transport(struct node_db *ndb, int *current_ver,
     return 0;
 }
 
+static int db_migrate_owner_pairing(struct node_db *ndb, int *current_ver,
+                                    int *floor_ver, int *applied)
+{
+    if (*current_ver >= 95) return 0;
+    int column = 0;
+    if (!db_migrate_inspect_scalar(ndb,
+            "SELECT coalesce(min(CASE WHEN type='INTEGER' AND "
+            "\"notnull\"=1 AND dflt_value='0' AND hidden=0 THEN 1 ELSE -1 END),0) "
+            "FROM pragma_table_xinfo('mesh_pairings','main') "
+            "WHERE name COLLATE NOCASE='auth_mode'", &column) || column < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    const char *sql = "CREATE TABLE IF NOT EXISTS mesh_pair_invites("
+        "invite_hash BLOB PRIMARY KEY NOT NULL CHECK(length(invite_hash)=32),"
+        "owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),"
+        "capability_mask INTEGER NOT NULL CHECK(capability_mask=1),"
+        "created_at INTEGER NOT NULL CHECK(created_at>0),"
+        "expires_at INTEGER NOT NULL CHECK(expires_at>created_at),"
+        "consumed_at INTEGER NOT NULL DEFAULT 0 CHECK(consumed_at>=0))";
+    const char *alter = "ALTER TABLE mesh_pairings ADD COLUMN "
+        "auth_mode INTEGER NOT NULL DEFAULT 0 CHECK(auth_mode IN (0,1)) "
+        "CHECK(auth_mode=0 OR capability_mask=1)";
+    char ddl[768];
+    int len = snprintf(ddl, sizeof(ddl), "%s;%s", column ? "SELECT 1" : alter, sql);
+    if (len < 0 || (size_t)len >= sizeof(ddl))
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    return db_migrate_additive_sql(ndb, current_ver, floor_ver, applied, 95,
+        ddl, "INSERT OR IGNORE INTO schema_migrations(version) VALUES('095')");
+}
+
 static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
                                 int *floor_ver, int *applied,
                                 int *version_out, int *floor_out)
@@ -815,6 +846,8 @@ static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES('093')") < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     if (db_migrate_board_transport(ndb, current_ver, floor_ver, applied) < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    if (db_migrate_owner_pairing(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     *version_out = *current_ver;
     *floor_out = *floor_ver;

@@ -22,6 +22,11 @@
 #define MESH_PAIRING_CAP_KNOWN \
     (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | MESH_PAIRING_CAP_GUEST_CHAN)
 
+enum mesh_pairing_auth_mode {
+    MESH_PAIR_AUTH_ZID_CHAIN = 0,
+    MESH_PAIR_AUTH_OWNER_KEY = 1,
+};
+
 struct db_mesh_pairing {
     char pairing_id[MESH_PAIRING_ID_HEX + 1];
     uint8_t network_genesis[32];
@@ -33,7 +38,24 @@ struct db_mesh_pairing {
     int64_t expires_at;
     int64_t revoked_at;
     uint64_t revocation_generation;
+    enum mesh_pairing_auth_mode auth_mode;
 };
+
+struct db_mesh_pair_invite {
+    uint8_t invite_hash[32];
+    uint8_t owner_pubkey[32];
+    uint64_t capability_mask;
+    int64_t created_at;
+    int64_t expires_at;
+};
+
+bool db_mesh_pair_invite_insert(struct node_db *ndb,
+                                const struct db_mesh_pair_invite *invite);
+/* Fill peer_master_pubkey and capability_mask from the invite and save the
+ * pairing in the same transaction that consumes it. */
+bool db_mesh_pair_invite_accept(struct node_db *ndb,
+                                const uint8_t invite_hash[32],
+                                struct db_mesh_pairing *row);
 
 struct db_mesh_pairing_counts {
     int64_t total;

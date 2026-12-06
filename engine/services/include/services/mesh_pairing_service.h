@@ -125,11 +125,28 @@ enum mesh_pairing_reason mesh_pairing_service_revoke_commit(
     const char *confirmation_token, int64_t now,
     struct mesh_pairing_revoke_result *out);
 
+/* Mint a single-use, status-only bearer invite. ttl_s=0 selects 900 seconds;
+ * the maximum is 3600. Outputs are written only on success. */
+bool mesh_pairing_owner_invite_create(
+    struct node_db *ndb, const uint8_t owner_pubkey[32],
+    uint64_t capability_mask, int64_t ttl_s, int64_t now,
+    uint8_t out_secret_32[32], uint8_t out_invite_hash_32[32]);
+
+/* Accept on the issuer's local DB. The supplied Noise keys must come from
+ * the local identity and authenticated peer session. peer_label is optional
+ * display metadata and has no authority or persistence in this slice.
+ * The pairing uses the existing maximum lease, independent of invite TTL. */
+bool mesh_pairing_owner_invite_accept(
+    struct node_db *ndb, const uint8_t invite_secret_32[32],
+    const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
+    const char *peer_label, int64_t now, struct db_mesh_pairing *out_record);
+
 /* Authorize the private status operation against current local revocation and
  * chain state plus the exact established Noise peer. `network_genesis` is the
  * caller-resolved local consensus genesis (see mesh_pairing_service_accept).
  * The delegation is live session evidence, never a substitute for the local
- * pairing record. */
+ * pairing record. Owner-key rows use the authenticated Noise static alone;
+ * their callers may pass NULL for genesis and delegation. */
 enum mesh_pairing_reason mesh_pairing_service_authorize_status(
     struct node_db *ndb, const uint8_t network_genesis[32],
     const char *pairing_id,
