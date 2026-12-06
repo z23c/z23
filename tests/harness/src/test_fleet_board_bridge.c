@@ -756,6 +756,78 @@ static int test_fleet_board_live_pq(void)
     return failures;
 }
 
+static int test_fleet_board_mesh_runtime(void)
+{
+    int failures = 0;
+    static struct node_db node;
+    static struct db_fleet_board_post row;
+    static struct fleet_board_post post;
+    struct db_service service = {.node_db = &node, .started = true};
+    struct app_runtime_context boot_runtime = {.db_service = &service};
+    struct boot_svc_ctx svc = {.node_db = &node,
+                               .runtime = {.db_service = &service}};
+    const char *env = "ZCL_FLEET_BOARD_PQ_KEY";
+    char dir[512], node_path[544], key_path[544];
+    test_make_tmpdir(dir, sizeof(dir), "board-mesh-runtime", "restart");
+
+    TEST_CASE("board publish and runtime lookup share mesh.db across restart") {
+        ASSERT(snprintf(node_path, sizeof(node_path), "%s/node.db", dir) > 0);
+        ASSERT(snprintf(key_path, sizeof(key_path), "%s/key", dir) > 0);
+        ASSERT(fbpq_test_write_key(key_path));
+        ASSERT_EQ(setenv(env, key_path, 1), 0);
+        ASSERT(node_db_open(&node, node_path));
+        ASSERT(node_db_migrate(&node, dir) >= 0);
+        int node_changes = sqlite3_total_changes(node.db);
+        app_runtime_set_current(&svc.runtime);
+        ASSERT(app_runtime_mesh_db() == &node);
+
+        ASSERT(app_runtime_open_mesh_db(&boot_runtime, dir));
+        svc.mesh_db = boot_runtime.mesh_db;
+        svc.runtime.mesh_db = svc.mesh_db;
+        app_runtime_set_current(&svc.runtime);
+        ASSERT(app_runtime_mesh_db() == svc.mesh_db);
+        ASSERT(app_runtime_mesh_db() != app_runtime_node_db());
+        boot_fleet_board_wire(&svc);
+
+        /* Reproduce the missing mesh handle in the service runtime. */
+        svc.runtime.mesh_db = NULL;
+        app_runtime_set_current(&svc.runtime);
+        fbpq_test_fill_note(&post);
+        post.scope = FLEET_BOARD_SCOPE_PUBLIC;
+        strcpy(post.room, "contrib");
+        ASSERT_EQ(boot_fleet_board_publish(&post, (int64_t)post.created_at),
+                  FLEET_BOARD_OK);
+        ASSERT(app_runtime_mesh_db() == svc.mesh_db);
+        ASSERT(db_fleet_board_post_find(app_runtime_mesh_db(), post.id, &row));
+        ASSERT(!db_fleet_board_post_find(&node, post.id, &row));
+        ASSERT_EQ(sqlite3_total_changes(node.db), node_changes);
+
+        boot_fleet_board_shutdown();
+        app_runtime_close_mesh_db();
+        ASSERT(app_runtime_mesh_db() == svc.mesh_db);
+        ASSERT(!svc.mesh_db->open);
+        app_runtime_set_current(NULL);
+        app_runtime_set_current(&svc.runtime);
+        ASSERT(app_runtime_mesh_db() == &node);
+        app_runtime_set_current(NULL);
+        node_db_close(&node);
+
+        ASSERT(node_db_open(&node, node_path));
+        ASSERT(app_runtime_open_mesh_db(&boot_runtime, dir));
+        app_runtime_set_current(&svc.runtime);
+        ASSERT(app_runtime_mesh_db() == boot_runtime.mesh_db);
+        ASSERT(db_fleet_board_post_find(app_runtime_mesh_db(), post.id, &row));
+        ASSERT(!db_fleet_board_post_find(&node, post.id, &row));
+    } TEST_END
+    boot_fleet_board_shutdown();
+    app_runtime_close_mesh_db();
+    app_runtime_set_current(NULL);
+    node_db_close(&node);
+    unsetenv(env);
+    (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int test_fleet_board_pq_schema_upgrade(void)
 {
     int failures = 0;
@@ -809,6 +881,6 @@ int test_fleet_board_bridge(void)
            test_fleet_board_pq_id_oracle()+test_fleet_board_pq_roundtrip_and_wiki()+
            test_fleet_board_pq_policy_and_tamper()+
            test_fleet_board_pq_overlap_and_rng_failure()+test_fleet_board_live_pq()+
-           test_fleet_board_pq_schema_upgrade();
+           test_fleet_board_pq_schema_upgrade()+test_fleet_board_mesh_runtime();
 #endif
 }

@@ -19,10 +19,13 @@
 
 static struct app_runtime_context *g_current_runtime = NULL;
 static struct node_db g_mesh_db;
+static bool g_mesh_db_configured;
 
 void app_runtime_set_current(struct app_runtime_context *runtime)
 {
     g_current_runtime = runtime;
+    if (!runtime)
+        g_mesh_db_configured = false;
 }
 
 struct db_service *app_runtime_db_service(void)
@@ -293,6 +296,8 @@ struct node_db *app_runtime_mesh_db(void)
     /* A configured handle remains authoritative after it closes. */
     if (g_current_runtime && g_current_runtime->mesh_db)
         return g_current_runtime->mesh_db;
+    if (g_mesh_db_configured)
+        return &g_mesh_db;
     return app_runtime_node_db();
 }
 
@@ -300,6 +305,7 @@ bool app_runtime_open_mesh_db(struct app_runtime_context *rt, const char *datadi
 {
     if (!g_mesh_db.open && !mesh_db_open(&g_mesh_db, datadir))
         return false;
+    g_mesh_db_configured = true;
     rt->mesh_db = &g_mesh_db;
     app_runtime_set_current(rt);
     return true;

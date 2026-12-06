@@ -938,6 +938,7 @@ bool app_init_services(struct app_context *ctx, const struct chain_params *param
     svc->runtime.wallet = svc->wallet;
     svc->runtime.main_state = svc->state;
     svc->runtime.coins_tip = svc->coins_tip;
+    svc->runtime.mesh_db = svc->mesh_db;
     app_runtime_set_current(&svc->runtime);
     reducer_startup_gate_seal();
     boot_register_process_block_hooks(svc);
