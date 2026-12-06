@@ -98,8 +98,11 @@ static size_t nllh_strip_nl(char *s, size_t n)
  * behind one. Returns the new length. */
 static size_t nllh_drop_nul(char *s, size_t n)
 {
-    size_t w = 0;
-    for (size_t i = 0; i < n; i++)
+    char *first = memchr(s, '\0', n);
+    if (!first)
+        return n;
+    size_t w = (size_t)(first - s);
+    for (size_t i = w + 1; i < n; i++)
         if (s[i] != '\0')
             s[w++] = s[i];
     s[w] = '\0';

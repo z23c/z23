@@ -37,7 +37,7 @@
 #include "lintc_sig.h"
 
 enum { ARG_FLOOR_DEFS = 20, ARG_FLOOR_ENTRIES = 200, ARG_FLOOR_LEAVES = 300,
-       ARG_GRACE_MS = 2000 };
+       ARG_GRACE_MS = 2000, ARG_PATH_CAP = 160, ARG_NEEDLE_CAP = ARG_PATH_CAP + 2 };
 
 const char arg_gen_src[] = "tools/gen_api_reference.c";
 const char arg_template[] = "docs/API_REFERENCE.md.in";
@@ -341,20 +341,69 @@ static int arg_leaf_at(const char *s, char *path, size_t cap)
     return 1;
 }
 
+struct arg_rows {
+    const char *text;
+    const char **ticks;
+    size_t count;
+};
+
+static int arg_tick_cmp(const void *a, const void *b)
+{
+    return strncmp(*(const char *const *)a, *(const char *const *)b, ARG_NEEDLE_CAP - 1);
+}
+
+/* Every needle starts with a backtick. Index all such offsets, including
+ * overlapping matches and occurrences outside the catalog table. */
+static struct arg_rows arg_index_rows(const char *out)
+{
+    struct arg_rows rows = { .text = out };
+    for (const char *p = out; (p = strchr(p, '`')) != NULL; p++)
+        rows.count++;
+    if (!rows.count || rows.count > (size_t)-1 / sizeof *rows.ticks)
+        return rows;
+    rows.ticks = malloc(rows.count * sizeof *rows.ticks); // raw-alloc-ok:lint-runtime
+    if (!rows.ticks)
+        return rows;
+    size_t i = 0;
+    for (const char *p = out; (p = strchr(p, '`')) != NULL; p++)
+        rows.ticks[i++] = p;
+    qsort(rows.ticks, rows.count, sizeof *rows.ticks, arg_tick_cmp);
+    return rows;
+}
+
+static int arg_has_row(const struct arg_rows *rows, const char *needle)
+{
+    if (!rows->ticks)
+        return strstr(rows->text, needle) != NULL;
+    size_t len = strlen(needle), lo = 0, hi = rows->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = strncmp(rows->ticks[mid], needle, len);
+        if (cmp == 0)
+            return 1;
+        if (cmp < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
 /* Counts the leaves of one .def and reports each whose CLI row is absent. */
-static int arg_check_def(const struct arg_io *io, const char *def, const char *out, size_t *leaves)
+static int arg_check_def(const struct arg_io *io, const char *def,
+                         const struct arg_rows *rows, size_t *leaves)
 {
     char *text = arg_slurp(def);
     int missing = 0;
     if (!text)
         return -1;
     for (const char *p = text; (p = strstr(p, "ZCL_COMMAND_")) != NULL; p += 12) {
-        char path[160], needle[170];
+        char path[ARG_PATH_CAP], needle[ARG_NEEDLE_CAP];
         if (!arg_leaf_at(p + 12, path, sizeof path))
             continue;
         (*leaves)++;
         snprintf(needle, sizeof needle, "`%s`", path);
-        if (strstr(out, needle) == NULL) {
+        if (!arg_has_row(rows, needle)) {
             fprintf(io->err, "%s: command leaf `%s` (%s) is missing from %s\n", arg_name, path,
                     def, arg_doc);
             missing++;
@@ -376,12 +425,14 @@ int arg_verify(const struct arg_io *io, const struct arg_defs *d, char *entries,
         fprintf(io->err, "%s: FATAL — cannot read %s\n", arg_name, out ? arg_template : arg_doc);
         rc = 2;
     } else {
+        struct arg_rows rows = arg_index_rows(out);
         bad = arg_check_sections(io, tpl, out);
         for (size_t i = 0; rc == 0 && i < d->n; i++) {
-            int m = arg_check_def(io, d->path[i], out, &leaves);
+            int m = arg_check_def(io, d->path[i], &rows, &leaves);
             rc = m < 0 ? 2 : 0;
             bad += m > 0 ? m : 0;
         }
+        free(rows.ticks);
         if (rc == 0 && gate_require_scanned((int)leaves, ARG_FLOOR_LEAVES, arg_name,
                                             "almost no command leaves found in the .def catalogs"))
             rc = 2;
