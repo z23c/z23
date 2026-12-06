@@ -4925,6 +4925,7 @@ int test_block_index_loader(void)
     /* ── T4: SQLite loader applies the SAME reconcile. A FAILED_VALID tip
      * above a low override checkpoint is demoted on load_block_index_sqlite. */
     failures += bil_failed_bit_sqlite_case();
+    failures += block_index_snapshot_cases();
 
     printf("=== block index loader: %d failures ===\n", failures);
     return failures + ZCL_TEST_SETUP_FAILURES();

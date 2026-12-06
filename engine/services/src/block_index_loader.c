@@ -25,6 +25,7 @@
 #include "platform/read_mapping.h"
 #include "platform/file_stream.h"
 #include "services/block_index_loader.h"
+#include "services/block_index_snapshot.h"
 #include "services/island_anchor.h"
 #include "storage/blocks_mmap_reader.h"
 #include "core/serialize.h"
@@ -274,6 +275,19 @@ void save_block_index_flat(const char *datadir, struct main_state *ms)
 void boot_persist_block_index(const char *datadir, struct main_state *ms)
 {
     save_block_index_flat(datadir, ms);
+    struct zcl_result saved = block_index_snapshot_save(
+        datadir, ms, chain_params_get(), active_chain_tip(&ms->chain_active));
+    if (!saved.ok)
+        LOG_WARN("block_index_snapshot", "%s", saved.message);
+}
+
+struct zcl_result load_block_index_snapshot(
+    const char *datadir, struct main_state *ms,
+    const struct chain_params *params,
+    const struct block_index_snapshot_expectation *expected)
+{
+    block_index_flat_identity_forget();
+    return block_index_snapshot_load(datadir, ms, params, expected);
 }
 
 /* Boot scan flat-save gate: see block_index_loader.h. */

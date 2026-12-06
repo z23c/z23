@@ -1,11 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * PURPOSE: The block-index load ladder, folded out of engine/composition/src/boot.c
  * app_init into a const rung table. Each rung is { name, applicable, load,
- * post }; the driver iterates them in the SAME order the old hand-written
- * if/else chain ran, fires each applicable rung's load (+ optional post), and
- * bumps that rung's fire counter. The loader functions themselves are
- * unchanged — this file owns the dispatch shape, post-load structural repair,
- * and the flat_union_tainted guard (now a first-class context field) + the fire-counter dump_state entry.
+ * post }. The verified snapshot rung follows the optional projection rebuild
+ * and precedes the flat rung; every refusal uses the unchanged fallback order.
+ * Legacy rung numbers below are stable identifiers, not table indices. The
+ * driver fires each applicable load and optional post and bumps its counter.
+ * This file owns dispatch, post-load repair, flat_union_tainted and counters.
  * Split out of boot.c for the E1 file-size ceiling (same seam pattern as
  * engine/composition/src/boot_legacy_import.c). */
 
@@ -13,7 +13,9 @@
 #include "config/boot_internal.h"
 
 #include "config/boot.h"                     /* app_context, boot_dispatch_blocks_table_hydrate */
+#include "config/boot_shutdown_marker.h"
 #include "services/block_index_loader.h"     /* load_block_index* / rebuild / save_block_index_flat */
+#include "services/block_index_snapshot.h"
 #include "storage/block_index_projection.h"  /* verified bound-delta preflight */
 #include "models/block.h"                     /* db_block, db_block_find_by_height, db_block_max_height */
 #include "controllers/sync_controller.h"      /* node_db_sync_get_tip_height / _hash */
@@ -68,11 +70,11 @@ static bool rung_from_log_load(struct boot_blkidx_load_ctx *c)
     return false;
 }
 
-/* Rung 1 — flat file (mmap, <2s). Unconditionally sets `loaded` from the
- * flat load result when the projection path did not win. */
+/* Rung 1 -- flat file (mmap, <2s). Runs only when neither the projection nor
+ * the verified snapshot has already populated the map. */
 static bool rung_flat_applicable(const struct boot_blkidx_load_ctx *c)
 {
-    return !c->rebuilt_from_log;
+    return !c->rebuilt_from_log && !c->loaded;
 }
 static bool rung_flat_load(struct boot_blkidx_load_ctx *c)
 {
@@ -240,6 +242,47 @@ static bool rung_taint_load(struct boot_blkidx_load_ctx *c)
     return false;
 }
 
+/* The table dispatches this verified-clean rung before the flat rung. */
+static bool rung_snapshot_applicable(const struct boot_blkidx_load_ctx *c)
+{
+    return !c->rebuilt_from_log && !c->loaded && c->ndb && c->ndb->open;
+}
+
+static bool rung_snapshot_db_matches(
+    const struct boot_blkidx_load_ctx *c,
+    const struct shutdown_clean_binding *binding)
+{
+    if (binding->fr_tip_height < 0 ||
+        binding->fr_tip_height > INT32_MAX ||
+        binding->fr_block_index_count <= 0 ||
+        binding->fr_block_index_count > UINT32_MAX)
+        return false;
+    int64_t height = rung_taint_resolve_db_height(c->ndb);
+    if (height != binding->fr_tip_height) return false;
+    uint8_t hash[32];
+    if (node_db_sync_get_tip_hash(c->ndb, hash))
+        return memcmp(hash, binding->fr_tip_hash, 32) == 0;
+    struct db_block tip;
+    return db_block_find_by_height(c->ndb, (int)height, &tip) &&
+           memcmp(tip.hash, binding->fr_tip_hash, 32) == 0;
+}
+
+static bool rung_snapshot_load(struct boot_blkidx_load_ctx *c)
+{
+    struct shutdown_clean_binding binding;
+    if (!boot_shutdown_marker_peek_fast_restart_binding(&binding) ||
+        !rung_snapshot_db_matches(c, &binding))
+        return false;
+    struct block_index_snapshot_expectation expected = {
+        .entry_count = (uint32_t)binding.fr_block_index_count,
+        .tip_height = (int32_t)binding.fr_tip_height,
+    };
+    memcpy(expected.tip_hash, binding.fr_tip_hash, 32);
+    c->loaded = load_block_index_snapshot(
+        c->ctx->datadir, c->st, c->params, &expected).ok;
+    return c->loaded;
+}
+
 /* Rung 5 — hydrate the map from the node.db `blocks` table (the
  * --importblockindex CLI's sink). Dispatch fires on blocks-table-vs-map-size,
  * NOT on `!loaded` alone, so a small STALE map from an earlier rung never
@@ -332,6 +375,7 @@ struct boot_blkidx_rung {
 
 static const struct boot_blkidx_rung k_blkidx_rungs[] = {
     { "rebuild_from_log", rung_from_log_applicable,       rung_from_log_load,       NULL },
+    { "verified_snapshot", rung_snapshot_applicable,      rung_snapshot_load,       NULL },
     { "flat",            rung_flat_applicable,            rung_flat_load,           NULL },
     { "sqlite",          rung_sqlite_applicable,          rung_sqlite_load,         NULL },
     { "kill9_projection", rung_kill9_applicable,          rung_kill9_load,          NULL },

@@ -40,6 +40,7 @@ struct chain_params;
 struct block_tree_db;
 struct block_index_projection;
 struct block_index;
+struct block_index_snapshot_expectation;
 struct sqlite3;
 
 uint32_t block_index_genesis_bits(const struct chain_params *params);
@@ -136,6 +137,12 @@ bool block_index_projection_bound_covers_tip(
  * Exact duplicate rows still skip without changing the resident node.
  * Failed loads invalidate the verified flat identity. */
 struct zcl_result load_block_index_flat(const char *datadir, struct main_state *ms);
+
+/* Verified-clean pointer-free snapshot rung. Refusal leaves an empty map. */
+struct zcl_result load_block_index_snapshot(
+    const char *datadir, struct main_state *ms,
+    const struct chain_params *params,
+    const struct block_index_snapshot_expectation *expected);
 
 /* Refuse a decoded count above max_entries before reserving the map or allocating rows. */
 struct zcl_result load_block_index_flat_bounded(const char *datadir, struct main_state *ms,

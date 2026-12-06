@@ -1,12 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * PURPOSE: Table-driven block-index load ladder for boot (engine/composition/src/boot.c
- * app_init). The ordered rungs that select where the in-memory block index
- * comes from — projection rebuild, flat file, sqlite cache, kill-9 projection
- * rebuild, flat-union taint check, blocks-table hydrate, LevelDB — live here as
- * a const rung table iterated in order, keeping boot.c under the E1 file-size
- * ceiling. Post-load structural repair lives beside the ladder. The flat_union_tainted guard (the LevelDB rung's mid-boot
- * flat-save gate) is a first-class field of the shared context. Per-rung fire counters are surfaced via the boot_block_index_rungs
- * dump_state entry (see CLAUDE.md "Adding state introspection"). */
+ * app_init). The ordered rungs are projection rebuild, verified snapshot,
+ * flat file, sqlite cache, kill-9 projection rebuild, flat-union taint check,
+ * blocks-table hydrate and LevelDB. Snapshot refusal leaves the older fallbacks
+ * unchanged. Post-load structural repair lives beside the ladder. The
+ * flat_union_tainted guard and per-rung counters are first-class context and
+ * diagnostic state (see CLAUDE.md "Adding state introspection"). */
 #ifndef CONFIG_BOOT_BLKIDX_LADDER_H
 #define CONFIG_BOOT_BLKIDX_LADDER_H
 
