@@ -234,6 +234,7 @@ static void lifetime_log(const char *event, const char *path,
         return;
     if (!lifetime_trace_enabled() && !unauthorized)
         return;
+    int saved_errno = errno;
     char caller[1024];
     uint64_t path_dev = 0, path_ino = 0;
     bool path_present = lifetime_stat_path(path, &path_dev, &path_ino);
@@ -254,6 +255,7 @@ static void lifetime_log(const char *event, const char *path,
             flags, refs,
             unauthorized ? 1 : 0, rc, caller[0] ? caller : "unavailable");
     fflush(stderr);
+    errno = saved_errno;
 }
 
 static unsigned lifetime_open_record(struct db_lifetime_file *file)

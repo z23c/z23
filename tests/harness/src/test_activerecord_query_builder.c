@@ -576,6 +576,22 @@ int test_activerecord_query_builder(void)
         PASS();
     }
 
+    TEST("qb: either subquery form rejects its own builder") {
+        struct qb q;
+        qb_select(&q, QB_T_peers);
+        qb_select_column(&q, QB_C_peers_id);
+        qb_where_in_select(&q, QB_C_peers_id, false, &q);
+        ASSERT(!qb_ok(&q));
+        ASSERT(strstr(qb_error(&q), "separate") != NULL);
+        qb_select(&q, QB_T_peers);
+        qb_select_column(&q, QB_C_peers_id);
+        qb_where_int(&q, QB_C_peers_id, QB_GT, 1);
+        qb_where_scalar_select(&q, QB_C_peers_id, QB_GT, &q);
+        ASSERT(!qb_ok(&q));
+        ASSERT(strstr(qb_error(&q), "separate") != NULL);
+        PASS();
+    }
+
     TEST("qb: a built subquery splices its text AND its binds, in order") {
         struct qb keep;
         qb_select(&keep, QB_T_parity_samples);

@@ -101,6 +101,16 @@ int schema_migration_current_version(struct node_db *ndb)
     return node_db_schema_version(ndb);
 }
 
+static int migration_read_version(struct node_db *ndb)
+{
+    int32_t version = 0;
+    bool present = false;
+    if (!node_db_state_read(ndb, "schema_version", &version, sizeof(version),
+                            NULL, &present))
+        LOG_RETURN(-1, "schema_migration", "cannot read schema version marker");
+    return version;
+}
+
 const struct schema_migration *schema_migration_get(int version)
 {
     for (int i = 0; i < g_migration_count; i++) {
@@ -188,6 +198,10 @@ int schema_migration_run_pending(struct node_db *ndb)
     if (!ndb || !ndb->open)
         return -1;
 
+    int current_ver = migration_read_version(ndb);
+    if (current_ver < 0)
+        return -1; // raw-return-ok:version-read-already-logged
+
     /* Ensure schema_migrations table exists (idempotent).  The old
      * migration system also creates this, but we do it here too so
      * the framework works standalone.  If this CREATE fails we have
@@ -204,7 +218,6 @@ int schema_migration_run_pending(struct node_db *ndb)
         return -1;
     }
 
-    int current_ver = schema_migration_current_version(ndb);
     int applied = 0;
 
     for (int i = 0; i < g_migration_count; i++) {
@@ -253,7 +266,7 @@ bool schema_migration_rollback_last(struct node_db *ndb)
     if (!ndb || !ndb->open)
         LOG_FAIL("schema_migration", "rollback: db not open");
 
-    int current_ver = schema_migration_current_version(ndb);
+    int current_ver = migration_read_version(ndb);
     if (current_ver <= 0)
         LOG_FAIL("schema_migration", "rollback: no migrations to roll back");
 

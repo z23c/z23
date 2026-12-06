@@ -561,23 +561,20 @@ bool node_db_turbo_maybe_checkpoint(struct node_db *ndb,
     return true;
 }
 
-/* True only when the connection's journal mode is actually WAL — in-memory
- * and rollback-journal handles report something else here. */
-static bool wal_checkpoint_journal_mode_is_wal(sqlite3 *db)
+/* Distinguish a failed probe from a confirmed non-WAL journal mode. */
+static int wal_checkpoint_read_journal_mode(sqlite3 *db, bool *is_wal)
 {
     sqlite3_stmt *stmt = NULL;
-    bool is_wal = false;
-    if (sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &stmt, NULL) == SQLITE_OK &&
-        stmt && sqlite3_step(stmt) == SQLITE_ROW) {  // raw-sql-ok:read-only-introspection
-        /* sqlite3_column_text points INTO the stmt; it is freed by
-         * sqlite3_finalize below. Capture the comparison while the stmt is
-         * still live — reading `mode` after finalize is a use-after-free. */
+    int rc = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &stmt, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(stmt); // raw-sql-ok:read-only-introspection
+    if (rc == SQLITE_ROW) {
         const char *mode = (const char *)sqlite3_column_text(stmt, 0);
-        is_wal = (mode && strcmp(mode, "wal") == 0);
+        *is_wal = mode && strcmp(mode, "wal") == 0;
+        rc = mode ? SQLITE_OK : SQLITE_ERROR;
     }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    return is_wal;
+    int finalized = sqlite3_finalize(stmt);
+    return rc == SQLITE_OK ? finalized : rc;
 }
 
 /* A .wal file reset (TRUNCATE) failure that is a real error: not "never
@@ -723,7 +720,19 @@ static bool wal_checkpoint_run(struct node_db *ndb, struct wal_ckpt_record *out,
         ndb->lifetime_backing_owner ? DB_LIFETIME_BACKING_OWNER
                                     : DB_LIFETIME_HANDLE_OWNER,
         ndb->lifetime_generation);
-    bool is_wal = wal_checkpoint_journal_mode_is_wal(ndb->db);
+    bool is_wal = false;
+    int mode_rc = wal_checkpoint_read_journal_mode(ndb->db, &is_wal);
+    if (mode_rc != SQLITE_OK) {
+        struct wal_ckpt_record rec =
+            wal_checkpoint_record_from_result(mode_rc, -1, -1);
+        wal_ckpt_stats_note(&rec);
+        if (out)
+            *out = rec;
+        node_db_note_activity(ndb, "wal_checkpoint", mode_rc);
+        db_lifetime_scope_leave(&lifetime_scope);
+        LOG_FAIL("db", "could not read journal mode for checkpoint: rc=%d",
+                 mode_rc);
+    }
     if (!is_wal) {
         /* Not a WAL database (an in-memory or rollback-journal handle): there
          * is no write-ahead log to reclaim, so this is exempt, not drained.

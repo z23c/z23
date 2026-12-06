@@ -186,12 +186,12 @@ void db_long_op_start(sqlite3 *db, struct db_long_op_progress *progress,
      * occupied either way, and a status call can coincide with it. */
     db_long_op_publish(progress->op, progress->start_ms);
 
-    if (!db || !progress->log_enabled)
+    if (!db)
         return;
-
-    LOG_INFO("db", "db: %s start path=%s",
-             progress->op ? progress->op : "long_op",
-             progress->path ? progress->path : "(unknown)");
+    if (progress->log_enabled)
+        LOG_INFO("db", "db: %s start path=%s",
+                 progress->op ? progress->op : "long_op",
+                 progress->path ? progress->path : "(unknown)");
     (void)db_progress_add(db, ZCL_DB_LONG_OP_PROGRESS_OPS,
                           db_long_op_progress_cb, progress);
 }
@@ -199,7 +199,7 @@ void db_long_op_start(sqlite3 *db, struct db_long_op_progress *progress,
 void db_long_op_finish(sqlite3 *db, struct db_long_op_progress *progress,
                        bool ok, int rc)
 {
-    if (db && progress && progress->log_enabled)
+    if (db && progress)
         db_progress_remove(db, db_long_op_progress_cb, progress);
     db_long_op_unpublish();
     if (!progress || !progress->log_enabled)

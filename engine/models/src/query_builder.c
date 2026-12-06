@@ -71,8 +71,6 @@ const char *qb_schema_sql(enum qb_schema_statement statement)
     return k_schema[statement];
 }
 
-/* ── Failure latch ───────────────────────────────────────────────────── */
-
 static void qb_fail(struct qb *q, const char *fmt, ...)
 {
     if (!q || q->failed)
@@ -86,36 +84,23 @@ static void qb_fail(struct qb *q, const char *fmt, ...)
     q->len = 0;
 }
 
-/* ── SQL text emission. Only ever called with builder-owned bytes. ──── */
-
-static void qb_puts(struct qb *q, const char *s)
+static void qb_append(struct qb *q, char *buf, size_t *used, size_t cap,
+                      const char *s)
 {
     if (q->failed)
         return;
     size_t n = strlen(s);
-    if (q->len + n + 1 > sizeof(q->sql)) {
-        qb_fail(q, "statement exceeds %zu bytes", sizeof(q->sql));
+    if (n >= cap - *used) {
+        qb_fail(q, "SQL exceeds %zu bytes", cap);
         return;
     }
-    memcpy(q->sql + q->len, s, n);
-    q->len += n;
-    q->sql[q->len] = '\0';
+    memcpy(buf + *used, s, n + 1);
+    *used += n;
 }
 
-static void qb_put_values(struct qb *q, const char *s)
-{
-    if (q->failed)
-        return;
-    size_t n = strlen(s);
-    if (q->values_len + n + 1 > sizeof(q->values)) {
-        qb_fail(q, "INSERT placeholder list exceeds %zu bytes",
-                sizeof(q->values));
-        return;
-    }
-    memcpy(q->values + q->values_len, s, n);
-    q->values_len += n;
-    q->values[q->values_len] = '\0';
-}
+#define qb_puts(q, s) qb_append(q, (q)->sql, &(q)->len, sizeof((q)->sql), s)
+#define qb_put_values(q, s) \
+    qb_append(q, (q)->values, &(q)->values_len, sizeof((q)->values), s)
 
 static bool qb_table_valid(struct qb *q, enum qb_table t, const char *what)
 {
@@ -900,8 +885,8 @@ void qb_where_in_text(struct qb *q, enum qb_column c,
 
 static bool qb_select_ready(struct qb *q, struct qb *sub)
 {
-    if (!sub) {
-        qb_fail(q, "subquery needs a built subquery");
+    if (!sub || sub == q) {
+        qb_fail(q, "subquery needs a separate built SELECT");
         return false;
     }
     (void)qb_sql(sub);

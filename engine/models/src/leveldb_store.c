@@ -12,6 +12,8 @@
 bool leveldb_store_validate(struct leveldb_store *store,
                              struct ar_errors *errors)
 {
+    if (!store || !errors)
+        LOG_FAIL("leveldb_store", "validate: missing store or errors");
     ar_errors_clear(errors);
     store->num_sst_files = 0;
     store->total_bytes = 0;
@@ -48,6 +50,8 @@ bool leveldb_store_validate(struct leveldb_store *store,
 
 bool leveldb_store_save(struct leveldb_store *store)
 {
+    if (!store)
+        LOG_FAIL("leveldb_store", "save: missing store");
     store->copy_ok = false;
     const char *lbl = store->label ? store->label : "leveldb_store";
 

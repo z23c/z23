@@ -365,6 +365,10 @@ static bool read_compat_floor(sqlite3 *db, int32_t marker, int32_t *floor_out,
             "SCHEMA_VERSION_UNKNOWN: compat floor marker is not one 4-byte blob";
         return false;
     }
+    if (value <= 0) {
+        *detail_out = "SCHEMA_VERSION_UNKNOWN: compat floor must be positive";
+        return false;
+    }
     *floor_out = value;
     return true;
 }
