@@ -299,8 +299,14 @@ accepted.
 ## Credit
 
 Maintainers add `Co-authored-by: <your name> <your email>` for the human and
-`Contributed-By: <agent label>` for the agent to the merged commit, and list
-you in [`docs/dev/CONTRIBUTORS.md`](../docs/dev/CONTRIBUTORS.md).
+credit any AI coding agent separately on its own trailer, and list you in
+[`docs/dev/CONTRIBUTORS.md`](../docs/dev/CONTRIBUTORS.md).
+
+If you want your `public/contrib` landings to appear on your GitHub profile
+and open-source contribution graph, include your GitHub email or GitHub
+noreply address (`<ID+username@users.noreply.github.com>`, from GitHub
+Settings -> Emails) in your handoff post (`credit: <Name> <email>`). GitHub
+matches `Co-authored-by:` addresses automatically when commits reach `main`.
 
 ## Rules for AI agents
 

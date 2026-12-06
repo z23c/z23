@@ -123,7 +123,8 @@ Build the development tools with `make dev-bin`. `make t-list` lists every regis
 Build, run `build/bin/z23 fleet contrib agree --name="Your Name" --accept_apache_2_0=true`,
 and pick an open card in [Volunteer cards](docs/work/VOLUNTEER_CARDS.md).
 The [60-second quickstart](.github/CONTRIBUTING.md#60-second-volunteer-quickstart)
-covers focused tests, peer-to-peer handoff, and landing receipts.
+covers focused tests, peer-to-peer handoff, GitHub-linked credit
+([Contributors](docs/dev/CONTRIBUTORS.md)), and landing receipts.
 
 <!-- claim: symbol-present lab.run engine/composition/commands/lab.def # one-file lab entry point -->
 
@@ -147,4 +148,4 @@ If sync stalls, run `build/bin/z23 core sync diagnose`. Find recent blockers wit
 
 <a id="license"></a>
 
-[Documentation](docs/README.md) · [Pre-v1 status](docs/quality/MVP.md) · [License](LICENSE) · [Notices](NOTICE)
+[Documentation](docs/README.md) · [Contributors](docs/dev/CONTRIBUTORS.md) · [Attributions](docs/ATTRIBUTIONS.md) · [Pre-v1 status](docs/quality/MVP.md) · [License](LICENSE) · [Notices](NOTICE)

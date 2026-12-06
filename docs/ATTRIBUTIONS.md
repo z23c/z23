@@ -17,7 +17,7 @@ naming you here, open a PR or ping the maintainers and we'll add you.
 ## Erigon — Ethereum execution client, LGPL-3.0
 
 **Repository:** https://github.com/erigontech/erigon
-**License:** [GNU LGPL-3.0](https://github.com/erigontech/erigon/blob/main/COPYING.LESSER)
+**License:** [GNU LGPL-3.0](https://github.com/erigontech/erigon/blob/main/COPYING)
 **Attribution:** Copyright © The Erigon Authors
 
 Concepts we've adopted:
@@ -191,7 +191,7 @@ recipe and source/subset hashes are recorded in `vendor/typography/SOURCE`.
 
 ## AGENTS.md portable-standard (community convention) — no license
 
-**Reference:** https://www.augmentcode.com/guides/how-to-build-agents-md, https://github.com/0xdevalias/some-notes-on-ai-rule-files
+**Reference:** https://www.augmentcode.com/guides/how-to-build-agents-md (and 0xdevalias notes on AI rule files)
 
 Z23 uses root [`../AGENTS.md`](../AGENTS.md) for its agent contract. [`../CLAUDE.md`](../CLAUDE.md) is the compatibility entry: read that contract, then [`THE_Z23_WAY.md`](THE_Z23_WAY.md), then one section of [`dev/DEVELOPING.md`](dev/DEVELOPING.md).
 
