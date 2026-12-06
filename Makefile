@@ -1152,6 +1152,7 @@ LIB_SRCS := $(filter-out core/modules/net/src/file_service_client.c \
 	platform/modules/platform/src/os_sandbox_linux.c \
 	platform/modules/platform/src/os_sandbox_landlock_linux.c \
 	platform/modules/platform/src/os_sandbox_package_linux.c \
+	platform/modules/platform/src/os_sandbox_seccomp_linux.c \
 	platform/modules/platform/src/os_sandbox_terminal_worker.c \
 	platform/modules/util/src/self_backtrace_stub.c \
 	contexts/commons/modules/vcs/src/vcs_devloop.c \
@@ -1161,6 +1162,7 @@ else
 LIB_SRCS := $(filter-out platform/modules/platform/src/os_sandbox_linux.c \
 	platform/modules/platform/src/os_sandbox_landlock_linux.c \
 	platform/modules/platform/src/os_sandbox_package_linux.c \
+	platform/modules/platform/src/os_sandbox_seccomp_linux.c \
 	platform/modules/platform/src/os_sandbox_terminal_worker.c \
 	platform/modules/util/src/self_backtrace.c \
 	contexts/commons/modules/vcs/src/vcs_devloop_windows.c,$(LIB_SRCS))
@@ -8761,7 +8763,8 @@ $(BIN_DIR)/z23-package-verify: $(VIEW_GEN_HEADERS) \
 ZCL_TOOL_SANDBOX_SRC = platform/modules/platform/src/os_sandbox_linux.c \
 	platform/modules/platform/src/os_sandbox_terminal_worker.c \
 	platform/modules/platform/src/os_sandbox_landlock_linux.c \
-	platform/modules/platform/src/os_sandbox_package_linux.c
+	platform/modules/platform/src/os_sandbox_package_linux.c \
+	platform/modules/platform/src/os_sandbox_seccomp_linux.c
 ifneq ($(filter-out Linux,$(ZCL_HOST_OS)),)
 # The confinement entry points exist per host: Darwin supplies its qualified
 # Seatbelt backend, while Windows continues to refuse until its native package

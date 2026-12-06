@@ -23,7 +23,9 @@
  * shim). The os_sandbox steady-state profile is only a defense if boot
  * actually ENTERS it: boot.c must register a SYSINIT boundary record named
  * "sandbox" on the SERVICES_RUNNING boundary and delegate to the startup file,
- * which calls os_sandbox_enter() and os_sandbox_note_requested(); os_sandbox_linux.c must
+ * which calls os_sandbox_enter() and os_sandbox_note_requested(); the
+ * seccomp filter compiler that os_sandbox_linux.c now shares the backend
+ * with, os_sandbox_seccomp_linux.c, must
  * install the seccomp filter with SECCOMP_FILTER_FLAG_TSYNC through the
  * seccomp(2) syscall (all-thread coverage, not just the boot thread); the
  * witness must never live-probe Landlock (a probe from a confined process is
@@ -33,7 +35,7 @@
  * resolved to exactly one git-tracked owner via git ls-files over the
  * feature-first controller rooms, floor 8 so a moved include pattern fails
  * loudly). All FAIL lines go to stderr and accumulate; a missing boot.c or
- * startup file or os_sandbox_linux.c is FATAL rc 2.
+ * startup file or os_sandbox_linux.c or os_sandbox_seccomp_linux.c is FATAL rc 2.
  * Parity notes: grep -Eq is a per-line ERE predicate; the shell word-boundary
  * escape has no POSIX regex form (glibc regcomp rejects [[:<:]]), so the
  * three word-boundary IDENT( predicates are matched by sw_ident_call()
@@ -48,6 +50,8 @@ static const char k_sw_startup[] =
     "engine/composition/src/boot_sandbox_startup.c";
 static const char k_sw_linux[] =
     "platform/modules/platform/src/os_sandbox_linux.c";
+static const char k_sw_seccomp[] =
+    "platform/modules/platform/src/os_sandbox_seccomp_linux.c";
 static const char k_sw_witness[] =
     "platform/modules/platform/src/os_sandbox_witness.c";
 static const char k_sw_agg[] =
@@ -233,7 +237,8 @@ static int sw_check_confinement(regex_t *conf)
 
 static int sw_required_files(void)
 {
-    const char *const paths[] = { k_sw_boot, k_sw_startup, k_sw_linux };
+    const char *const paths[] = { k_sw_boot, k_sw_startup, k_sw_linux,
+                                  k_sw_seccomp };
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
         if (!sw_is_reg(paths[i])) {
             fprintf(stderr, "check_sandbox_wired: FATAL — missing %s; run from the repository root and restore this required source file if it was removed.\n", paths[i]);
@@ -277,16 +282,16 @@ int check_sandbox_wired_run(int argc, char **argv)
                 "box_enter() in %s\n", k_sw_startup);
         fail = 1;
     }
-    if (!sw_file_has_lit(k_sw_linux, "SECCOMP_FILTER_" "FLAG_TSYNC")) {
+    if (!sw_file_has_lit(k_sw_seccomp, "SECCOMP_FILTER_" "FLAG_TSYNC")) {
         fprintf(stderr, "check_sandbox_wired: FAIL — %s does not use SECCOMP_FILTER_"
                 "FLAG_TSYNC (seccomp would confine only the boot thread)\n",
-                k_sw_linux);
+                k_sw_seccomp);
         fail = 1;
     }
-    if (!sw_file_has(k_sw_linux, &r.nrsec)) {
+    if (!sw_file_has(k_sw_seccomp, &r.nrsec)) {
         fprintf(stderr, "check_sandbox_wired: FAIL — %s never installs via the "
                 "seccomp(2) syscall (__NR_" "seccomp) for the TSYNC path\n",
-                k_sw_linux);
+                k_sw_seccomp);
         fail = 1;
     }
     if (!sw_file_has_ident(k_sw_startup, "os_sandbox_" "note_requested")) {

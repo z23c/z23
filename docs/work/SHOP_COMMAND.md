@@ -20,7 +20,7 @@ live" verification. Compose existing primitives; never duplicate them.
 - Worker-mode precedent for future isolation: same-image self-respawn
   (`engine/services/src/build_fabric_worker.c:65-74`,
   `platform/modules/util/src/spawn.c:128-259`) + `os_sandbox_enter()`
-  (Landlock/seccomp/rlimits, `platform/modules/platform/src/os_sandbox_linux.c:1165`).
+  (Landlock/seccomp/rlimits, `platform/modules/platform/src/os_sandbox_linux.c:790`).
   Shop design must not foreclose restricted wallet/onion/content worker
   modes later — same LTO binary, OS-enforced authority.
 
