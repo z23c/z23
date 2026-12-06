@@ -4,7 +4,6 @@
 #include "vcs/vcs.h"
 #include "vcs_materialize_internal.h"
 
-#include "util/file_tree_ops.h"
 #include "vcs/package_manifest.h"
 #include "vcs/vcs_object.h"
 
@@ -62,11 +61,37 @@ static bool materialize_write_relative(
     return ok;
 }
 #else
-static bool materialize_write(const char *path, const uint8_t *bytes,
+static bool materialize_close_ok(int fd)
+{
+    return close(fd) == 0 || errno == EINTR;
+}
+
+static bool materialize_closedir_ok(DIR *dir)
+{
+    return closedir(dir) == 0 || errno == EINTR;
+}
+
+static bool materialize_finish(int fd, uint32_t mode, bool durable)
+{
+    /* Restore manifest permissions after openat filters them through umask. */
+    int rc;
+    do { rc = fchmod(fd, (mode_t)(mode & 0777u)); }
+    while (rc < 0 && errno == EINTR);
+    if (rc == 0 && durable) {
+        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    }
+    return rc == 0;
+}
+
+static bool materialize_write(int dfd, const char *leaf, const uint8_t *bytes,
                               size_t len, uint32_t mode, bool durable)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                  (mode_t)mode);
+    int fd;
+    do {
+        fd = openat(dfd, leaf,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    (mode_t)mode);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < len) {
@@ -75,15 +100,13 @@ static bool materialize_write(const char *path, const uint8_t *bytes,
         if (wrote <= 0) break;
         off += (size_t)wrote;
     }
-    /* open() filters mode through the ambient umask, so restore the exact
-     * manifest permission bits: a re-capture must hash identically even
-     * when the materializing process runs under a restrictive umask. */
-    bool chmodded = off == len &&
-                    fchmod(fd, (mode_t)(mode & 0777u)) == 0;
-    bool synced = chmodded && (!durable || fsync(fd) == 0);
-    bool closed = close(fd) == 0;
-    bool ok = synced && closed;
-    if (!ok) (void)unlink(path);
+    bool finished = off == len && materialize_finish(fd, mode, durable);
+    bool closed = materialize_close_ok(fd);
+    bool ok = finished && closed;
+    if (!ok) {
+        int rc;
+        do { rc = unlinkat(dfd, leaf, 0); } while (rc < 0 && errno == EINTR);
+    }
     return ok;
 }
 #endif
@@ -155,27 +178,73 @@ static int vcs_tree_materialize_windows(const char *object_store_root,
     return result;
 }
 #else
+static int materialize_open_dir(int parent, const char *path)
+{
+    int fd;
+    do {
+        fd = openat(parent, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int materialize_open_root(const char *destination)
+{
+    char path[VCS_MATERIALIZE_PATH_MAX];
+    size_t len = strlen(destination);
+    if (len >= sizeof(path)) return -1;
+    /* A trailing slash would make the final symlink a directory lookup. */
+    while (len > 1 && destination[len - 1] == '/') --len;
+    memcpy(path, destination, len);
+    path[len] = '\0';
+    return materialize_open_dir(AT_FDCWD, path);
+}
+
+static int materialize_open_child(int parent, const char *segment)
+{
+    int rc;
+    do { rc = mkdirat(parent, segment, 0700); } while (rc < 0 && errno == EINTR);
+    if (rc < 0 && errno != EEXIST) return -1;
+    return materialize_open_dir(parent, segment);
+}
+
+static bool materialize_path_fits(size_t prefix, const char *path)
+{
+    return prefix < VCS_MATERIALIZE_PATH_MAX - 1u &&
+           strlen(path) < VCS_MATERIALIZE_PATH_MAX - prefix - 1u;
+}
+
 /* Shared byte writer: CAS readers and verified transport use identical path,
  * exclusive-create, mode, write/close and durability behavior. */
-static int materialize_bytes_posix(const char *destination,
+static int materialize_bytes_posix(int root_dfd,
     const struct vcs_entry *entry, const uint8_t *bytes, size_t len,
     uint32_t file_mode, bool durable)
 {
-    char path[VCS_MATERIALIZE_PATH_MAX], parent[VCS_MATERIALIZE_PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/%s", destination, entry->path);
-    if (n <= 0 || (size_t)n >= sizeof(path)) return VCS_REFUSED;
-    (void)snprintf(parent, sizeof(parent), "%s", path);
-    char *slash = strrchr(parent, '/');
-    if (slash) *slash = '\0';
-    struct zcl_result made = zcl_mkdir_p(parent, 0700);
+    /* Both callers validate the full relative path before reaching here. */
+    char path[VCS_PACKAGE_PATH_MAX + 1u];
+    memcpy(path, entry->path, strlen(entry->path) + 1u);
+    char *leaf = path;
+    char *slash;
+    int dfd = root_dfd;
+    while ((slash = strchr(leaf, '/')) != NULL) {
+        *slash = '\0';
+        int child = materialize_open_child(dfd, leaf);
+        if (dfd != root_dfd && !materialize_close_ok(dfd)) {
+            if (child >= 0) (void)materialize_close_ok(child);
+            return VCS_ERR;
+        }
+        if (child < 0) return VCS_ERR;
+        dfd = child;
+        leaf = slash + 1;
+    }
     uint32_t mode = file_mode ? file_mode : entry->mode & 0777u;
-    return made.ok && materialize_write(path, bytes, len, mode, durable)
-               ? VCS_OK : VCS_ERR;
+    bool ok = materialize_write(dfd, leaf, bytes, len, mode, durable);
+    if (dfd != root_dfd && !materialize_close_ok(dfd)) ok = false;
+    return ok ? VCS_OK : VCS_ERR;
 }
 /* One entry of the declared tree, or VCS_REFUSED/VCS_ERR without writing
  * anything if it fails the size/path/type check for this entry alone. */
 static int materialize_entry_posix(const char *object_store_root,
-                                   const char *destination,
+                                   int root_dfd, size_t prefix,
                                    const struct vcs_entry *entry,
                                    uint64_t *total, uint64_t maximum_bytes,
                                    uint32_t file_mode, bool readonly, bool durable)
@@ -191,7 +260,9 @@ static int materialize_entry_posix(const char *object_store_root,
         free(bytes);
         return VCS_ERR;
     }
-    int result = materialize_bytes_posix(destination, entry, bytes, len, file_mode, durable);
+    int result = materialize_path_fits(prefix, entry->path)
+        ? materialize_bytes_posix(root_dfd, entry, bytes, len, file_mode, durable)
+        : VCS_REFUSED;
     free(bytes);
     if (result == VCS_OK) *total += entry->size;
     return result;
@@ -203,21 +274,24 @@ static int vcs_tree_materialize_posix(const char *object_store_root,
                                       uint64_t maximum_bytes,
                                       uint32_t file_mode, bool readonly, bool durable)
 {
-    struct stat st;
-    if (lstat(destination, &st) != 0 || !S_ISDIR(st.st_mode))
-        return VCS_ERR;
+    int root_dfd = materialize_open_root(destination);
+    if (root_dfd < 0) return VCS_ERR;
     struct vcs_manifest tree;
     if (!(readonly ? vcs_tree_load_readonly_bounded(object_store_root, tree_hash,
-            (size_t)maximum_bytes, 16384u, &tree) : vcs_tree_load(object_store_root, tree_hash, &tree)))
+            (size_t)maximum_bytes, 16384u, &tree) : vcs_tree_load(object_store_root, tree_hash, &tree))) {
+        (void)close(root_dfd);
         return VCS_ERR;
+    }
     uint64_t total = 0;
+    size_t prefix = strlen(destination);
     int result = VCS_OK;
     for (size_t i = 0; i < tree.count; i++) {
-        result = materialize_entry_posix(object_store_root, destination,
+        result = materialize_entry_posix(object_store_root, root_dfd, prefix,
                                          &tree.entries[i], &total,
                                          maximum_bytes, file_mode, readonly, durable);
         if (result != VCS_OK) break;
     }
+    if (!materialize_close_ok(root_dfd)) result = VCS_ERR;
     vcs_manifest_free(&tree);
     return result;
 }
@@ -266,11 +340,10 @@ int vcs_tree_materialize_readonly_disposable(const char *object_store_root,
 
 #if !defined(_WIN32)
 /* Root no-follow and descriptor-bound ownership/emptiness. Stop at the first
- * entry: this is not another recursive walker. Trusted ancestors and sole
- * ownership remain required by the shared pathname writer. */
+ * entry. The shared writer retains this directory during reconstruction. */
 static DIR *materialize_empty_private(const char *destination)
 {
-    int fd = open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = materialize_open_root(destination);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 077u)) {
@@ -295,20 +368,18 @@ static bool materialize_payload_valid(const struct vcs_manifest *tree,
         const struct vcs_entry *e = &tree->entries[i];
         if (!S_ISREG(e->mode) || !vcs_package_path_valid(e->path) ||
             e->size > length - total) return false;
-        size_t path = strlen(e->path);
-        if (prefix >= VCS_MATERIALIZE_PATH_MAX - 1u ||
-            path >= VCS_MATERIALIZE_PATH_MAX - prefix - 1u) return false;
+        if (!materialize_path_fits(prefix, e->path)) return false;
         total += (size_t)e->size;
     }
     return total == length;
 }
 static int materialize_payload_write(const struct vcs_manifest *tree,
-    const uint8_t *bytes, const char *destination)
+    const uint8_t *bytes, int root_dfd)
 {
     size_t off = 0;
     for (size_t i = 0; i < tree->count; ++i) {
         const struct vcs_entry *e = &tree->entries[i];
-        int rc = materialize_bytes_posix(destination, e, bytes + off, (size_t)e->size, 0, false);
+        int rc = materialize_bytes_posix(root_dfd, e, bytes + off, (size_t)e->size, 0, false);
         if (rc != VCS_OK) return rc;
         off += (size_t)e->size;
     }
@@ -326,8 +397,9 @@ int vcs_materialize_verified_bytes_disposable(const struct vcs_manifest *tree,
     if (!materialize_payload_valid(tree, length, destination)) return VCS_REFUSED;
     DIR *dir = materialize_empty_private(destination);
     if (!dir) return VCS_REFUSED;
-    int rc = materialize_payload_write(tree, bytes, destination);
-    if (closedir(dir) != 0) rc = VCS_ERR;
+    int root_dfd = dirfd(dir);
+    int rc = root_dfd < 0 ? VCS_ERR : materialize_payload_write(tree, bytes, root_dfd);
+    if (!materialize_closedir_ok(dir)) rc = VCS_ERR;
     return rc;
 #endif
 }

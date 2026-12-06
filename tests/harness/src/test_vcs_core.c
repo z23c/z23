@@ -94,9 +94,11 @@ static int vcm_fsync(int fd)
 }
 static int vcm_close(int fd)
 {
-    ++vcm_closes;
+    struct stat st;
+    bool file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    if (file) ++vcm_closes;
     int rc = close(fd);
-    if (vcm_fail_close) { errno = EIO; return -1; }
+    if (file && vcm_fail_close) { errno = EIO; return -1; }
     return rc;
 }
 static ssize_t vcm_write(int fd, const void *bytes, size_t len)
@@ -1428,6 +1430,65 @@ static int tsb_direct_bad_blob(struct tsb_ctx *ctx)
             ctx->first_root, dir, NULL) == VCS_SOURCE_BUNDLE_ERR_BLOB && tsb_direct_empty(dir));
     free(wire); source_bundle_decoded_free(&decoded); test_rm_rf_recursive(dir); return failures;
 }
+static int tsb_materialize_noescape(struct tsb_ctx *ctx, bool leaf)
+{
+    int failures = 0;
+    char dir[512], dest[1024], outside[1024], sub[1024], file[1024];
+    test_make_tmpdir(dir, sizeof(dir), "vcs_core", "materialize-nofollow");
+    snprintf(dest, sizeof(dest), "%s/dest", dir);
+    snprintf(outside, sizeof(outside), "%s/outside", dir);
+    snprintf(sub, sizeof(sub), "%s/dest/src", dir);
+    snprintf(file, sizeof(file), "%s/dest/src/a.c", dir);
+    bool ready = mkdir(dest, 0700) == 0 && mkdir(outside, 0700) == 0;
+    if (ready && leaf)
+        ready = mkdir(sub, 0700) == 0 && symlink("../../outside/target", file) == 0;
+    else if (ready)
+        ready = symlink("../outside", sub) == 0;
+    VC_CHECK("materialize symlink fixture staged", ready);
+    if (ready) {
+        int rc = vcs_tree_materialize(ctx->consumer, ctx->first_root, dest,
+                                       VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0);
+        VC_CHECK("materialize refuses symlink", rc != VCS_OK);
+        VC_CHECK("materialize leaves outside directory empty", tsb_direct_empty(outside));
+    }
+    VC_CHECK("materialize symlink fixture removed", test_rm_rf_recursive(dir) == 0);
+    return failures;
+}
+
+static int tsb_materialize_root_and_sentinel(struct tsb_ctx *ctx)
+{
+    int failures = 0;
+    char dir[512], dest[1024], outside[1024], sub[1024], file[1024], sentinel[1024], dlink[1024], dlink_slash[1028];
+    test_make_tmpdir(dir, sizeof(dir), "vcs_core", "materialize-sentinel");
+    snprintf(dest, sizeof(dest), "%s/dest", dir);
+    snprintf(outside, sizeof(outside), "%s/outside", dir);
+    snprintf(sub, sizeof(sub), "%s/dest/src", dir);
+    snprintf(file, sizeof(file), "%s/dest/src/a.c", dir);
+    snprintf(sentinel, sizeof(sentinel), "%s/target", outside);
+    snprintf(dlink, sizeof(dlink), "%s/dest-link", dir);
+    snprintf(dlink_slash, sizeof(dlink_slash), "%s/", dlink);
+    bool ready = mkdir(dest, 0700) == 0 && mkdir(outside, 0700) == 0 && mkdir(sub, 0700) == 0;
+    FILE *f = ready ? fopen(sentinel, "wx") : NULL;
+    ready = f != NULL && fwrite("untouched", 1, 9, f) == 9;
+    if (f && fclose(f) != 0) ready = false;
+    ready = ready && symlink("../../outside/target", file) == 0 && symlink("outside", dlink) == 0;
+    VC_CHECK("materialize sentinel fixture staged", ready);
+    if (ready) {
+        VC_CHECK("materialize refuses leaf symlink to existing file",
+                 vcs_tree_materialize(ctx->consumer, ctx->first_root, dest,
+                                      VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0) != VCS_OK);
+        VC_CHECK("materialize refuses trailing-slash root symlink",
+                 vcs_tree_materialize(ctx->consumer, ctx->first_root, dlink_slash,
+                                      VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0) != VCS_OK);
+        size_t len = 0;
+        char *bytes = vc_read(outside, "target", &len);
+        VC_CHECK("materialize outside sentinel unchanged", bytes && len == 9 && !memcmp(bytes, "untouched", 9));
+        free(bytes);
+    }
+    VC_CHECK("materialize sentinel fixture removed", test_rm_rf_recursive(dir) == 0);
+    return failures;
+}
+
 static int tsb_direct_noescape(struct tsb_ctx *ctx)
 {
     int failures = 0; char dir[512], outside[512], link[1024], sentinel[1024];
@@ -1630,6 +1691,9 @@ static int tsb_disposable_controls(struct tsb_ctx *ctx)
     failures += tsb_direct_public(ctx);
     failures += tsb_direct_refusals(ctx);
     failures += tsb_direct_bad_blob(ctx);
+    failures += tsb_materialize_noescape(ctx, false);
+    failures += tsb_materialize_noescape(ctx, true);
+    failures += tsb_materialize_root_and_sentinel(ctx);
     failures += tsb_direct_noescape(ctx);
     failures += tsb_direct_paths();
     failures += tsb_direct_occupied(ctx);
