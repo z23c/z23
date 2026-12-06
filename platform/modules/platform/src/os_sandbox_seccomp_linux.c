@@ -42,7 +42,6 @@
 #    define ZCL_HAVE_SECCOMP 1
 #    include <linux/seccomp.h>
 #    include <linux/filter.h>
-#    include <linux/audit.h>
 #  endif
 #endif
 
@@ -303,7 +302,7 @@ static void sc_emit_preamble(struct sock_filter *filt, size_t *kp)
     filt[k++] = (struct sock_filter)BPF_STMT(
         BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
     filt[k++] = (struct sock_filter)BPF_JUMP(
-        BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
+        BPF_JMP | BPF_JEQ | BPF_K, ZCL_SECCOMP_AUDIT_ARCH, 1, 0);
     filt[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     filt[k++] = (struct sock_filter)BPF_STMT(
         BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));

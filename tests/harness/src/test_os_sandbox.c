@@ -47,6 +47,22 @@
 #include "test/test_core.h"
 #include "platform/os_sandbox.h"
 
+#if defined(__linux__)
+#include "../../../platform/modules/platform/src/os_sandbox_seccomp_internal.h"
+#include <sys/prctl.h>
+
+#ifdef ZCL_SECCOMP_AUDIT_ARCH
+#if defined(__x86_64__)
+static_assert(ZCL_SECCOMP_AUDIT_ARCH == AUDIT_ARCH_X86_64);
+#elif defined(__aarch64__)
+static_assert(ZCL_SECCOMP_AUDIT_ARCH == AUDIT_ARCH_AARCH64);
+#elif defined(__riscv)
+static_assert(ZCL_SECCOMP_AUDIT_ARCH ==
+              (EM_RISCV | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE));
+#endif
+#endif
+#endif
+
 /* Defined in test_os_sandbox_exec_tier.c (pure tier-picker cases). */
 int test_exec_tier_cases(void);
 int test_exec_tier_pure_cases(void);
@@ -718,6 +734,15 @@ static int c_seccomp_exec(void)
     /* Now the denied syscall — must SIGSYS-kill the whole process. */
     execve("/bin/true", (char *const[]){"/bin/true", NULL}, (char *const[]){NULL});
     return 5; /* reached only if the filter failed to block execve */
+}
+
+static int c_seccomp_native_audit_arch(void)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) return 1;
+    if (!os_sandbox_seccomp_guard_signals().ok) return 2;
+    if (!os_sandbox_seccomp_deny_ext(NULL, 0, OS_SANDBOX_WX_STRICT,
+                                    NULL, 0, true).ok) return 3;
+    return getpid() > 0 ? 0 : 4;
 }
 
 /* W^X variants. mode 1 = strict, 2 = file-backed exec allowed. Each child
@@ -1607,6 +1632,8 @@ int test_os_sandbox(void)
     /* seccomp: normal code runs, denied syscalls SIGSYS-kill the process */
     SB_CHECK("seccomp deny: execve -> SIGSYS", sb_run_child(c_seccomp_exec) == -SIGSYS);
     SB_CHECK("seccomp deny: socket -> SIGSYS", sb_run_child(c_seccomp_socket) == -SIGSYS);
+    SB_CHECK("seccomp native audit arch: signal guard and W^X allow getpid and exit",
+             sb_run_child(c_seccomp_native_audit_arch) == 0);
     SB_CHECK("seccomp W^X strict: file-backed PROT_EXEC mmap -> SIGSYS",
              sb_run_child(c_wx_strict_file) == -SIGSYS);
     SB_CHECK("seccomp W^X file-exec: file-backed PROT_EXEC mmap allowed",

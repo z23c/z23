@@ -10,6 +10,23 @@
 #if defined(__linux__)
 #include "platform/os_sandbox.h"
 
+#if __has_include(<linux/audit.h>)
+#include <linux/audit.h>
+
+#if defined(__x86_64__)
+#define ZCL_SECCOMP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define ZCL_SECCOMP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#ifndef AUDIT_ARCH_RISCV64
+#define AUDIT_ARCH_RISCV64 (EM_RISCV | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE)
+#endif
+#define ZCL_SECCOMP_AUDIT_ARCH AUDIT_ARCH_RISCV64
+#else
+#error "Unsupported Linux seccomp audit architecture"
+#endif
+#endif
+
 /* True once a seccomp filter is in force in this process, installed by ANY
  * mechanism (TSYNC or prctl). os_sandbox_unconfined() treats this as one
  * of the enforcement mechanisms that make a process confined. Defined in

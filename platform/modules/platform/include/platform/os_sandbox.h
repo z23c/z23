@@ -497,8 +497,8 @@ const int *os_sandbox_node_confine_serving_allowed_syscalls(size_t *count_out);
  * unexpected syscall kills the whole process loudly rather than being tolerated.
  * ONE-WAY. Apply AFTER no_new_privs and AFTER every other one-time setup
  * (Landlock, fd opening), since those need syscalls the allow-list would
- * otherwise have to include. The filter prologue checks AUDIT_ARCH_X86_64 and
- * KILLs any 32-bit/compat caller. Installed via seccomp(2)+SECCOMP_FILTER_FLAG_
+ * otherwise have to include. The filter prologue checks the native audit
+ * architecture and kills mismatches. Installed via seccomp(2)+SECCOMP_FILTER_FLAG_
  * TSYNC so it binds EVERY thread atomically (fail-closed if a running thread
  * carries an incompatible filter); on a kernel without seccomp(2) (ENOSYS) it
  * falls back to prctl(PR_SET_SECCOMP) (caller + descendants only). Returns

@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include "platform/os_sandbox.h"
+#include "os_sandbox_seccomp_internal.h"
 #include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,7 +19,6 @@
 #    define PKG_HAVE_SECCOMP 1
 #    include <linux/seccomp.h>
 #    include <linux/filter.h>
-#    include <linux/audit.h>
 #  endif
 #endif
 
@@ -107,7 +107,7 @@ struct zcl_result os_sandbox_seccomp_guard_signals(void)
     f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
         offsetof(struct seccomp_data, arch));
     f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-        AUDIT_ARCH_X86_64, 1, 0);
+        ZCL_SECCOMP_AUDIT_ARCH, 1, 0);
     f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0x80000000U);
     f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
         offsetof(struct seccomp_data, nr));
@@ -201,7 +201,7 @@ static size_t pkg_self_program(struct sock_filter *f, uint32_t self,
     const bool fd_rules = !(flags & OS_SANDBOX_SELF_SIGNALS_NO_FD_OWNER);
     size_t k = 0;
     f[k++] = pkg_ld(offsetof(struct seccomp_data, arch));
-    f[k] = pkg_jeq(AUDIT_ARCH_X86_64, k, 3u), k++;
+    f[k] = pkg_jeq(ZCL_SECCOMP_AUDIT_ARCH, k, 3u), k++;
     f[k++] = pkg_ret(0x80000000U);
     f[k++] = pkg_ld(offsetof(struct seccomp_data, nr));
     f[k] = pkg_jeq((uint32_t)__NR_kill, k, PKG_AT_SELF), k++;
