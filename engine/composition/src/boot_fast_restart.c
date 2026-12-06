@@ -595,7 +595,7 @@ static void boot_bg_quick_check_name_root(sqlite3 *db, sqlite3_int64 root,
 static void boot_bg_quick_check_name_trees(sqlite3 *db, const char *txt,
                                            char *trees, char *tables)
 {
-    sqlite3_int64 roots[BG_QC_MAX_TREES];
+    sqlite3_int64 roots[BG_QC_MAX_TREES] = {0};
     int n = db && txt ? boot_bg_quick_check_parse_roots(txt, roots) : 0;
     for (int i = 0; i < n; i++)
         boot_bg_quick_check_name_root(db, roots[i], trees, tables);

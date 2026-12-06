@@ -27,8 +27,8 @@
 #include <unistd.h>
 
 #if defined(_WIN32)
+#include "platform/windows_path.h"
 #include <io.h>
-#include <windows.h>
 #endif
 
 #define NODE_DB_PREFLIGHT_URI_MAX 128
@@ -36,8 +36,42 @@
 struct preflight_sidecars {
     bool wal;
     bool shm;
-    off_t wal_size;
+    int64_t wal_size;
 };
+
+#if defined(_WIN32)
+typedef struct __stat64 preflight_stat_t;
+#else
+typedef struct stat preflight_stat_t;
+#endif
+
+static int preflight_stat_path(const char *path, preflight_stat_t *st)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide)) {
+        errno = EINVAL;
+        return -1; // raw-return-ok:stat-contract
+    }
+    return _wstat64(wide, st);
+#else
+    return stat(path, st);
+#endif
+}
+
+static int preflight_open_fd(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide)) {
+        errno = EINVAL;
+        return -1; // raw-return-ok:open-contract
+    }
+    return _wopen(wide, _O_RDONLY | _O_BINARY);
+#else
+    return open(path, O_RDONLY | O_CLOEXEC);
+#endif
+}
 
 static struct node_db_schema_preflight preflight_result(
     enum node_db_schema_preflight_state state, int32_t version,
@@ -71,14 +105,14 @@ static bool read_header(int fd, unsigned char header[20])
 }
 
 static bool probe_one_sidecar(const char *path, const char *suffix,
-                              bool *present, off_t *size_out)
+                              bool *present, int64_t *size_out)
 {
     char side[1400];
     int n = snprintf(side, sizeof(side), "%s%s", path, suffix);
     if (n <= 0 || (size_t)n >= sizeof(side))
         return false;
-    struct stat st;
-    if (stat(side, &st) == 0) {
+    preflight_stat_t st;
+    if (preflight_stat_path(side, &st) == 0) {
         if (!S_ISREG(st.st_mode))
             return false; // raw-return-ok:nonregular-sidecar-is-unknown
         *present = true;
@@ -179,10 +213,14 @@ static void log_preflight_open_failure(const char *path, int fd,
                                        int open_errno, sqlite3 *db,
                                        const struct preflight_sidecars *sidecars)
 {
-    struct stat opened = { 0 };
-    struct stat named = { 0 };
+    preflight_stat_t opened = { 0 };
+    preflight_stat_t named = { 0 };
+#if defined(_WIN32)
+    bool opened_ok = _fstat64(fd, &opened) == 0;
+#else
     bool opened_ok = fstat(fd, &opened) == 0;
-    bool named_ok = stat(path, &named) == 0;
+#endif
+    bool named_ok = preflight_stat_path(path, &named) == 0;
     const char *identity = !opened_ok || !named_ok ? "unavailable" :
         opened.st_dev == named.st_dev && opened.st_ino == named.st_ino
             ? "match" : "mismatch";
@@ -194,14 +232,14 @@ static void log_preflight_open_failure(const char *path, int fd,
              "extended_rc=%d errno=%d system_errno=%d detail=%s fd=%d "
              "identity=%s fd_stat=%d fd_dev=%" PRIuMAX " fd_ino=%" PRIuMAX
              " path_stat=%d path_dev=%" PRIuMAX " path_ino=%" PRIuMAX
-             " wal=%d shm=%d wal_size=%" PRIdMAX,
+             " wal=%d shm=%d wal_size=%lld",
              branch ? branch : "(unknown)", rc, rc & 0xff, extended_rc,
              open_errno, system_errno, message ? message : "(none)", fd,
              identity, opened_ok ? 0 : -1, (uintmax_t)opened.st_dev,
              (uintmax_t)opened.st_ino, named_ok ? 0 : -1,
              (uintmax_t)named.st_dev, (uintmax_t)named.st_ino,
              sidecars->wal ? 1 : 0, sidecars->shm ? 1 : 0,
-             (intmax_t)sidecars->wal_size);
+             (long long)sidecars->wal_size);
 }
 
 static int count_tables(sqlite3 *db, int *count_out)
@@ -519,7 +557,7 @@ static int preflight_classify_path(const char *path,
                                    enum node_db_schema_preflight_state *state_out,
                                    const char **detail_out)
 {
-    struct stat st;
+    preflight_stat_t st;
     if (!path || path[0] == '\0') {
         *state_out = NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN;
         *detail_out = "SCHEMA_VERSION_UNKNOWN: database path missing";
@@ -530,7 +568,7 @@ static int preflight_classify_path(const char *path,
         *detail_out = "in-memory database";
         return 1;
     }
-    if (stat(path, &st) != 0) {
+    if (preflight_stat_path(path, &st) != 0) {
         if (errno == ENOENT) {
             *state_out = NODE_DB_SCHEMA_PREFLIGHT_FRESH;
             *detail_out = "database path absent";
@@ -580,11 +618,7 @@ struct node_db_schema_preflight node_db_schema_preflight_existing(
     if (preflight_classify_path(path, &path_state, &path_detail) != 0)
         return preflight_result(path_state, 0, path_detail);
 
-#if defined(_WIN32)
-    int fd = _open(path, _O_RDONLY | _O_BINARY);
-#else
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-#endif
+    int fd = preflight_open_fd(path);
     if (fd < 0)
         return preflight_result(NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN, 0,
             "SCHEMA_VERSION_UNKNOWN: database file cannot be read");

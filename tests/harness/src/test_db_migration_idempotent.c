@@ -26,6 +26,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
 static int mkdir_p(const char *p)
 {
     if (mkdir(p, 0700) == 0) return 0;
@@ -3151,6 +3156,59 @@ static int t_numeric_migration_ledger_preflight(void)
     return failures;
 }
 
+#if defined(_WIN32)
+static bool db_mig_extend_sparse(const wchar_t *path, LONGLONG bytes)
+{
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD returned = 0;
+    LARGE_INTEGER end = { .QuadPart = bytes };
+    LARGE_INTEGER size;
+    bool ok = DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
+                              &returned, NULL) &&
+              SetFilePointerEx(file, end, NULL, FILE_BEGIN) &&
+              SetEndOfFile(file) && GetFileSizeEx(file, &size) &&
+              size.QuadPart == bytes;
+    return CloseHandle(file) && ok;
+}
+
+static int t_sparse_database_preflight(const char *leaf)
+{
+    int failures = 0;
+    char dir[] = "./test-tmp/db_mig_sparse_XXXXXX";
+    char *tmp = mkdtemp(dir);
+    wchar_t wide[MAX_PATH] = {0};
+    TEST("db_mig: Windows preflight accepts a sparse SQLite file above 2 GiB") {
+        ASSERT(tmp);
+        char path[256];
+        int n = snprintf(path, sizeof(path), "%s/%s", tmp, leaf);
+        ASSERT(n > 0 && (size_t)n < sizeof(path));
+        ASSERT(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                   wide, MAX_PATH) > 0);
+        ASSERT(db_mig_numeric_ledger_fixture(path, "'1'"));
+        const LONGLONG bytes = 2200LL * 1024 * 1024;
+        ASSERT(db_mig_extend_sparse(wide, bytes));
+
+        struct node_db_schema_preflight pf = node_db_schema_preflight_existing(path);
+        fprintf(stderr, "sparse preflight: file=%s size=%lld detail=%s\n",
+                leaf, (long long)bytes, pf.detail);
+        ASSERT_EQ(pf.state, NODE_DB_SCHEMA_PREFLIGHT_SUPPORTED);
+        ASSERT_EQ(pf.version, NODE_DB_SCHEMA_LATEST);
+        PASS();
+    } _test_next:;
+    if (wide[0] && !DeleteFileW(wide) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        fprintf(stderr, "sparse preflight fixture cleanup failed: %lu\n",
+                (unsigned long)GetLastError());
+        failures++;
+    }
+    if (tmp)
+        test_cleanup_tmpdir(tmp);
+    return failures;
+}
+#endif
+
 int test_db_migration_idempotent(void);
 
 int test_db_migration_idempotent(void)
@@ -3159,6 +3217,10 @@ int test_db_migration_idempotent(void)
     int failures = 0;
     mkdir_p("./test-tmp");
     failures += t_numeric_migration_ledger_preflight();
+#if defined(_WIN32)
+    failures += t_sparse_database_preflight("node.db");
+    failures += t_sparse_database_preflight("node-\xE7\xAF\x80.db");
+#endif
     failures += t_marker_failure_reopens_from_bootstrap();
     failures += t_v40_duplicate_purchase_orders();
     failures += t_fresh_reaches_latest();
