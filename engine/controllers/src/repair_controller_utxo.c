@@ -6,7 +6,9 @@
 
 #include "controllers/repair_controller_internal.h"
 #include "base/hex.h"
+#include "core/amount.h"
 #include <errno.h>
+#include <math.h>
 
 static bool repair_parse_uint(const char *text, uint64_t max, uint64_t *out)
 {
@@ -27,6 +29,31 @@ static bool repair_remote_height(const char *body, uint64_t *height)
     p += 8;
     while (*p == ' ' || *p == ':') p++;
     return repair_parse_uint(p, INT32_MAX, height);
+}
+
+/* Zatoshi value from a decimal "value" field of a zclassicd response.
+ *
+ * The one-line cast this replaces was undefined behavior for any field
+ * whose scaled zatoshi left int64_t range: a response of 1e308, inf or
+ * nan made the floating-to-integer conversion undefined (C23 6.3.1.4),
+ * and the resulting garbage value reached the coins cache as a UTXO
+ * amount. Refuse those shapes instead, with the same MoneyRange bound
+ * and rounding the wallet applies everywhere else (the shape of
+ * rawtx_sign_parse_prevtx_amount in transaction_controller_sign.c). */
+static bool repair_value_zatoshi(const char *text, int64_t *out)
+{
+    char *end = NULL;
+    double coins = strtod(text, &end);
+
+    if (end == text || !isfinite(coins) || coins < 0.0)
+        return false;
+    if (coins > (double)MAX_MONEY / (double)COIN)
+        return false;
+    double scaled = round(coins * (double)COIN);
+    if (!isfinite(scaled) || scaled > (double)MAX_MONEY)
+        return false; // raw-return-ok:callers-log-this-refusal
+    *out = (int64_t)scaled;
+    return true;
 }
 
 static bool repair_decode_txid(const char *hex, uint8_t bytes[32])
@@ -95,12 +122,14 @@ static bool fetch_utxo_gettxout(int port, const char *creds,
     while (*res == ' ' || *res == ':') res++;
     if (*res == 'n') return false; /* null = already spent — expected, not an error */
 
-    /* Extract value (ZCL → zatoshi) */
+    /* Extract value (ZCL -> zatoshi); refused when the field is not a
+     * finite non-negative amount within MoneyRange. */
     const char *vp = strstr(res, "\"value\"");
     if (!vp) LOG_FAIL("repair", "gettxout missing \"value\" field for %s:%u", txid_hex, vout);
     vp += 7;
     while (*vp == ' ' || *vp == ':') vp++;
-    *value = (int64_t)(strtod(vp, NULL) * 100000000.0 + 0.5);
+    if (!repair_value_zatoshi(vp, value))
+        LOG_FAIL("repair", "gettxout invalid value field for %s:%u", txid_hex, vout);
 
     /* Extract scriptPubKey hex */
     const char *sph = strstr(res, "\"hex\"");
@@ -152,7 +181,8 @@ enum repair_rawtx_output_status {
     REPAIR_RAWTX_OUTPUT_OK = 0,
     REPAIR_RAWTX_OUTPUT_NO_VALUE = 1,
     REPAIR_RAWTX_OUTPUT_NO_HEX = 2,
-    REPAIR_RAWTX_OUTPUT_SCRIPT_TOO_LARGE = 3
+    REPAIR_RAWTX_OUTPUT_SCRIPT_TOO_LARGE = 3,
+    REPAIR_RAWTX_OUTPUT_BAD_VALUE = 4
 };
 
 /* Extract value + scriptPubKey from one getrawtransaction vout object,
@@ -166,7 +196,11 @@ static enum repair_rawtx_output_status repair_rawtx_extract_output(
     if (!vp || vp > ventry + 200) return REPAIR_RAWTX_OUTPUT_NO_VALUE;
     vp += 7;
     while (*vp == ' ' || *vp == ':') vp++;
-    *value = (int64_t)(strtod(vp, NULL) * 100000000.0 + 0.5);
+    /* Refused when the field is not a finite non-negative amount within
+     * MoneyRange: the old cast was undefined behavior for a hostile
+     * value field (1e308, inf, nan). */
+    if (!repair_value_zatoshi(vp, value))
+        return REPAIR_RAWTX_OUTPUT_BAD_VALUE;
 
     /* Extract scriptPubKey hex */
     const char *sph = strstr(obj, "\"hex\"");
@@ -249,6 +283,12 @@ static bool fetch_utxo_rawtx(int port, const char *creds,
                  "for %s:%u",
                  hex_bytes, txid_hex, vout);
     }
+    if (st == REPAIR_RAWTX_OUTPUT_BAD_VALUE) {
+        free(resp);
+        LOG_FAIL("repair",
+                 "getrawtransaction invalid value for %s:%u",
+                 txid_hex, vout);
+    }
 
     repair_rawtx_height_and_coinbase(res, height, coinbase);
 
@@ -256,8 +296,13 @@ static bool fetch_utxo_rawtx(int port, const char *creds,
     return true;
 }
 
-/* Insert a repaired UTXO into coins cache + SQLite */
-static void insert_repaired_utxo(const uint8_t txid_bytes[32], uint32_t vout,
+/* Insert a repaired UTXO into coins cache + SQLite.
+ *
+ * Returns true only when the UTXO was actually persisted by
+ * db_utxo_save; an allocation failure or a SQLite failure returns
+ * false so the caller can count the UTXO as still-missing instead of
+ * reporting a repair that never happened. */
+static bool insert_repaired_utxo(const uint8_t txid_bytes[32], uint32_t vout,
                                   int64_t value, const uint8_t *script_data,
                                   size_t script_len, int height, bool is_coinbase)
 {
@@ -307,6 +352,12 @@ static void insert_repaired_utxo(const uint8_t txid_bytes[32], uint32_t vout,
     u.vout = vout;
     u.value = value;
     u.script = zcl_malloc(script_len, "repair_utxo_script");
+    if (!u.script && script_len > 0) {
+        /* zcl_malloc already logged the failure. A zero-length script
+         * legitimately yields NULL (malloc(0)) and binds as a zero blob;
+         * only a nonzero length without storage is a lost write. */
+        return false;
+    }
     if (u.script) memcpy(u.script, script_data, script_len);
     u.script_len = script_len;
     u.script_type = stype;
@@ -314,8 +365,11 @@ static void insert_repaired_utxo(const uint8_t txid_bytes[32], uint32_t vout,
     if (has_addr) memcpy(u.address_hash, addr_hash, 20);
     u.height = height;
     u.is_coinbase = is_coinbase;
-    db_utxo_save(ctx->node_db, &u);
+    bool saved = db_utxo_save(ctx->node_db, &u);
     free(u.script);
+    if (!saved)
+        LOG_WARN("repair", "repairutxos: db_utxo_save failed; UTXO not persisted");
+    return saved;
 }
 
 /* ── RPC handler ───────────────────────────────────────────────── */
@@ -574,6 +628,31 @@ bool repair_prevout_for_test(const char *text, uint8_t *bytes, uint32_t *vout)
         return false;
     return repair_decode_txid(hex, bytes);
 }
+bool repair_value_zatoshi_for_test(const char *, int64_t *);
+bool repair_value_zatoshi_for_test(const char *text, int64_t *out)
+{
+    return repair_value_zatoshi(text, out);
+}
+/* Run one insert through the real repair context (coins_tip disabled,
+ * node_db pointed at the caller's fixture) and report whether the row
+ * was persisted. Save/restores the global context. */
+bool repair_insert_utxo_for_test(struct node_db *, const uint8_t *, uint32_t,
+                                 int64_t, const uint8_t *, size_t, int, bool);
+bool repair_insert_utxo_for_test(struct node_db *ndb, const uint8_t *txid,
+                                 uint32_t vout, int64_t value,
+                                 const uint8_t *script, size_t script_len,
+                                 int height, bool is_coinbase)
+{
+    struct node_db *saved_db = g_repair_ctx.node_db;
+    struct coins_view_cache *saved_coins = g_repair_ctx.coins_tip;
+    g_repair_ctx.node_db = ndb;
+    g_repair_ctx.coins_tip = NULL;
+    bool ok = insert_repaired_utxo(txid, vout, value, script, script_len,
+                                   height, is_coinbase);
+    g_repair_ctx.node_db = saved_db;
+    g_repair_ctx.coins_tip = saved_coins;
+    return ok;
+}
 #endif
 
 /* Coins cache first, then SQLite — the original's lookup order. */
@@ -621,18 +700,16 @@ static void repairutxos_repair_missing_utxo(
     int utxo_height = 0;
     bool is_coinbase = false;
 
-    bool fetched = fetch_utxo_gettxout(
+    bool via_gettxout = fetch_utxo_gettxout(
         port, creds, prev_txid_hex, prev_vout,
         &value, script, &script_len, &utxo_height, &is_coinbase);
 
+    bool fetched = via_gettxout;
     if (!fetched) {
         fetched = fetch_utxo_rawtx(
             port, creds, prev_txid_hex, prev_vout,
             &value, script, &script_len, &utxo_height,
             &is_coinbase);
-        if (fetched) cnt->repaired_rawtx++;
-    } else {
-        cnt->repaired_gettxout++;
     }
 
     if (!fetched) {
@@ -642,9 +719,22 @@ static void repairutxos_repair_missing_utxo(
         return;
     }
 
-    insert_repaired_utxo(prev_txid_bytes, prev_vout, value,
-                          script, script_len, utxo_height,
-                          is_coinbase);
+    /* Count a repair only when the insert actually persisted the row:
+     * a fetch whose write is lost to an allocation or SQLite failure is
+     * reported as failed so the next scan and the operator both see the
+     * UTXO is still missing. */
+    if (!insert_repaired_utxo(prev_txid_bytes, prev_vout, value,
+                              script, script_len, utxo_height,
+                              is_coinbase)) {
+        cnt->repair_failed++;
+        printf("repairutxos: FAILED to persist %s:%u\n",
+               prev_txid_hex, prev_vout);
+        return;
+    }
+    if (via_gettxout)
+        cnt->repaired_gettxout++;
+    else
+        cnt->repaired_rawtx++;
 }
 
 /* Parse vin arrays for prevout references */

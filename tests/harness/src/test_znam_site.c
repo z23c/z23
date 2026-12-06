@@ -1320,6 +1320,65 @@ static int t_commit_refusals(void)
     return !ok;
 }
 
+/* name_register must enforce the ZNAM_VALUE_MAX cap the name_update and
+ * name_set_record paths already enforce. The OP_RETURN builder only
+ * refuses past the 223-byte relay limit, while the on-chain parser drops
+ * any value longer than 128 chars, so without this gate a caller gets
+ * "status: broadcast" for a fee-paying tx that can never register the
+ * name (the projection silently drops the mutation). */
+static int t_register_value_cap(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct node_db ndb = {0};
+    if (!open_site_db(&db, &ndb))
+        return 1;
+    rpc_name_set_state(&ndb);
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_name_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "name_register");
+    TS_CHECK("name_register is registered", cmd != NULL);
+
+    char oversize[ZNAM_VALUE_MAX + 2];
+    memset(oversize, 'v', sizeof(oversize) - 1);
+    oversize[sizeof(oversize) - 1] = '\0';
+    char at_cap[ZNAM_VALUE_MAX + 1];
+    memset(at_cap, 'w', sizeof(at_cap) - 1);
+    at_cap[sizeof(at_cap) - 1] = '\0';
+
+    char args[2 * ZNAM_VALUE_MAX + 64];
+    const struct { const char *value; bool refuse; const char *label; } cases[] = {
+        { oversize, true,  "oversize value refused" },
+        { at_cap,   false, "value at the cap accepted" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct json_value params = {0}, result = {0};
+        snprintf(args, sizeof(args), "[\"capcheck%zu\",\"taddr\",\"%s\"]",
+                 i, cases[i].value);
+        bool parsed = json_read(&params, args, strlen(args));
+        bool accepted = cmd && parsed && cmd->actor(&params, false, &result);
+        if (cases[i].refuse) {
+            TS_CHECK(cases[i].label, !accepted);
+            TS_CHECK("oversize value message matches update/set_record",
+                     strcmp(json_get_str(&result),
+                            "Value too long (max 128 chars)") == 0);
+        } else {
+            bool ready = accepted &&
+                strcmp(json_get_str(json_get(&result, "status")),
+                       "ready") == 0 &&
+                json_get(&result, "op_return_hex") != NULL;
+            TS_CHECK(cases[i].label, ready);
+        }
+        json_free(&result);
+        json_free(&params);
+    }
+
+    rpc_name_set_state(NULL);
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_znam_site(void)
 {
     int failures = 0;
@@ -1344,6 +1403,7 @@ int test_znam_site(void)
     failures += t_gateway_relay_is_inert();
     failures += t_gateway_caps();
     failures += t_commit_refusals();
+    failures += t_register_value_cap();
     printf("znam_site: %d failures\n", failures);
     return failures;
 }

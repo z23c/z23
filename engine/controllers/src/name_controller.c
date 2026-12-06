@@ -390,6 +390,15 @@ static bool rpc_name_register(const struct json_value *params, bool help,
     if (!name_target_args_valid(name, type_str, value, &target_type, result)) {
         return false; // raw-return-ok: error already set in result
     }
+    /* Same cap rpc_name_update and rpc_name_set_record enforce (see the
+     * comment there): znam_build_register only checks the OP_RETURN
+     * buffer, while the on-chain parser caps VALUE at ZNAM_VALUE_MAX, so
+     * a longer value here would broadcast a fee-paying tx the projection
+     * silently drops. */
+    if (strlen(value) > ZNAM_VALUE_MAX) {
+        json_set_str(result, "Value too long (max 128 chars)");
+        return false;
+    }
 
     /* Check if name already exists */
     struct znam_entry existing;

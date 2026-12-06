@@ -10,6 +10,10 @@
  *   - The range resolution math: default look-back below the tip,
  *     explicit from_height, upper-bound clamping to the remote tip,
  *     the recent-window cap, and the idempotent at-tip no-op signal.
+ *   - The repairutxos value parser and insert honesty contracts (via
+ *     the controller's ZCL_TESTING hooks), so a hostile zclassicd
+ *     response cannot reach the coins cache as a UB-cast amount and a
+ *     failed write cannot be reported as a repair.
  *
  * WHAT THESE TESTS MOCK / DO NOT COVER:
  *   - The actual fetch from zclassicd (legacy_chain_rpc_get_block_hex /
@@ -31,6 +35,10 @@
  */
 
 #include "test/test_core.h"
+
+#include "base/safe_alloc.h"
+#include "models/database.h"
+#include "models/utxo.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -190,6 +198,81 @@ static int t_within_window(void)
     return failures;
 }
 
+/* 9. repairutxos zatoshi value parsing (repair_value_zatoshi in
+ *    repair_controller_utxo.c, via the ZCL_TESTING hook). The one-line
+ *    cast this replaces was undefined behavior for a hostile "value"
+ *    field (1e308, inf, nan): the conversion had no defined result and
+ *    the garbage landed in the coins cache as a UTXO amount. */
+extern bool repair_value_zatoshi_for_test(const char *, int64_t *);
+
+static int t_repair_value_zatoshi(void)
+{
+    int failures = 0;
+    int64_t v = 0;
+
+    RR_RUN("rr: 12.5 ZCL parses to 1250000000 zatoshi",
+           repair_value_zatoshi_for_test("12.5", &v) && v == 1250000000);
+    RR_RUN("rr: 4.2 ZCL keeps +0.5 rounding",
+           repair_value_zatoshi_for_test("4.2", &v) && v == 420000000);
+    RR_RUN("rr: smallest denomination parses to 1 zatoshi",
+           repair_value_zatoshi_for_test("0.00000001", &v) && v == 1);
+    RR_RUN("rr: max money parses",
+           repair_value_zatoshi_for_test("21000000", &v) &&
+           v == 2100000000000000LL);
+    /* The old cast was UB for each of these; each must be refused. */
+    const char *bad[] = { "1e308", "1e300", "inf", "nan", "-1",
+                          "21000001", "abc", "" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        int64_t sink = -1;
+        if (repair_value_zatoshi_for_test(bad[i], &sink)) {
+            printf("FAIL (accepted '%s')\n", bad[i]);
+            failures++;
+        }
+    }
+    if (failures == 0)
+        printf("rr: hostile value fields all refused... OK\n");
+    return failures;
+}
+
+/* 10. insert_repaired_utxo must report persistence honestly: an
+ *     allocation failure or a SQLite failure returns false (and writes
+ *     no row) instead of counting as a repair that never happened. */
+extern bool repair_insert_utxo_for_test(struct node_db *, const uint8_t *,
+                                        uint32_t, int64_t,
+                                        const uint8_t *, size_t, int, bool);
+
+static int t_repair_insert_honesty(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    if (!node_db_open(&ndb, ":memory:")) {
+        printf("rr: insert fixture open failed... FAIL\n");
+        return 1;
+    }
+
+    uint8_t txid[32];
+    memset(txid, 0x43, sizeof(txid));
+    uint8_t script[] = { 0x51 };
+    bool ok = repair_insert_utxo_for_test(&ndb, txid, 0, 100000,
+                                          script, sizeof(script),
+                                          300, false);
+    RR_RUN("rr: repaired UTXO insert persists and reports true",
+           ok && db_utxo_exists(&ndb, txid, 0));
+
+    /* Same insert, script allocation forced to fail: refuse, no row. */
+    uint8_t txid2[32];
+    memset(txid2, 0x44, sizeof(txid2));
+    zcl_alloc_fault_fail_next("repair_utxo_script");
+    ok = repair_insert_utxo_for_test(&ndb, txid2, 0, 100000,
+                                     script, sizeof(script),
+                                     300, false);
+    RR_RUN("rr: script alloc failure refuses the insert",
+           !ok && !db_utxo_exists(&ndb, txid2, 0));
+
+    node_db_close(&ndb);
+    return failures;
+}
+
 int test_rebuild_recent(void)
 {
     int failures = 0;
@@ -202,5 +285,7 @@ int test_rebuild_recent(void)
     failures += t_refuse_deep_replay();
     failures += t_bad_inputs();
     failures += t_within_window();
+    failures += t_repair_value_zatoshi();
+    failures += t_repair_insert_honesty();
     return failures;
 }
