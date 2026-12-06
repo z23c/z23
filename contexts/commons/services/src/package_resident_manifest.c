@@ -308,6 +308,7 @@ static void prm_denied_policy(struct package_resident_confinement *out,
     static_assert(PRM_DENIED_COUNT <= PACKAGE_RESIDENT_MANIFEST_DENIED_MAX,
                   "resident denied storage covers the policy");
     out->n_denied = 0;
+#if defined(__linux__)
     for (size_t i = 0; i < PRM_DENIED_COUNT; ++i) {
         int nr = prm_denied[i];
         bool skip = prm_network_syscall(nr) && network != PACKAGE_RESIDENT_NETWORK_NONE;
@@ -316,6 +317,11 @@ static void prm_denied_policy(struct package_resident_confinement *out,
 #endif
         if (!skip) out->denied[out->n_denied++] = nr;
     }
+#else
+    (void)network;
+    (void)prm_denied;
+    (void)prm_network_syscall;
+#endif
 }
 
 struct zcl_result package_resident_manifest_profile(
