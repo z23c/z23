@@ -44,14 +44,15 @@ bool gui_win32_clip_set(void *hwnd, const char *utf8, size_t len)
 {
     wchar_t *wide = zcl_malloc((len + 1) * sizeof(wchar_t), "gui_clip_wide");
     if (!wide) return false;
-    int n = gui_win32_utf8_to_wide(utf8, len, wide, (int)len + 1);
-    HGLOBAL g = clip_alloc(wide, n);
+    int n = len ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, (int)len,
+                                     wide, (int)len) : 0;
+    wide[n] = 0;
+    HGLOBAL g = n || !len ? clip_alloc(wide, n) : NULL;
     free(wide);
     if (!g) return false;
     bool ok = false;
     if (OpenClipboard((HWND)hwnd)) {
-        EmptyClipboard();
-        ok = SetClipboardData(CF_UNICODETEXT, g) != NULL;
+        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, g) != NULL;
         CloseClipboard();
     }
     if (!ok) GlobalFree(g);

@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <windowsx.h>
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -38,7 +39,8 @@ struct w32 {
     DWORD saved_style;
     wchar_t hi_surrogate;
     struct gpar_click click;
-    uint8_t clicks;
+    uint8_t clicks, buttons_down;
+    bool tracking_leave;
     enum gui_mouse_mode mouse_mode;
     bool raw_registered, cursor_hidden;
     bool modal; /* inside the OS size/move loop */
@@ -78,6 +80,12 @@ static void make_dpi_aware(void)
     set_dpi_ctx_fn f = GUI_FN_CAST(set_dpi_ctx_fn, user32_proc("SetProcessDpiAwarenessContext"));
     if (f && f((HANDLE)-4)) return; /* PER_MONITOR_AWARE_V2 */
     SetProcessDPIAware();
+}
+
+static BOOL adjust_frame(RECT *r, DWORD style, DWORD exstyle, UINT dpi)
+{
+    adjust_rect_dpi_fn f = GUI_FN_CAST(adjust_rect_dpi_fn, user32_proc("AdjustWindowRectExForDpi"));
+    return f ? f(r, style, FALSE, exstyle, dpi) : AdjustWindowRectEx(r, style, FALSE, exstyle);
 }
 
 /* AltGr reports as Ctrl+Alt; on layouts that have it the right Alt arrives with
@@ -137,6 +145,7 @@ static void on_button(struct gui_window *w, LPARAM lp, uint8_t button, bool down
     uint8_t clicks = 1;
     button = gpar_button(GPAR_WIN32, button);
     if (!button) return;
+    uint8_t bit = (uint8_t)(1u << button);
     if (down) {
         struct gpar_click_policy policy = {
             (uint64_t)GetDoubleClickTime() * 1000000u,
@@ -144,16 +153,29 @@ static void on_button(struct gui_window *w, LPARAM lp, uint8_t button, bool down
         };
         clicks = gpar_click_count(&s->click, &policy, gui_now_ns(), x, y, button);
         s->clicks = clicks;
+        s->buttons_down |= bit;
         SetCapture(s->hwnd);
     } else {
+        if (!(s->buttons_down & bit)) return;
+        s->buttons_down &= (uint8_t)~bit;
         clicks = s->clicks ? s->clicks : 1;
-        if (!(GetKeyState(VK_LBUTTON) & 0x8000) && !(GetKeyState(VK_RBUTTON) & 0x8000) &&
-            !(GetKeyState(VK_MBUTTON) & 0x8000))
-            ReleaseCapture();
+        if (!s->buttons_down && GetCapture() == s->hwnd) ReleaseCapture();
     }
     struct gui_event e = { .type = GUI_EV_MOUSE_BUTTON, .mods = cur_mods(),
                            .button = { x, y, button, down, clicks } };
     gui_ring_push(w, &e);
+}
+
+static void cancel_buttons(struct gui_window *w)
+{
+    struct w32 *s = st(w);
+    for (uint8_t button = 1; button <= 3; button++) {
+        if (!(s->buttons_down & (1u << button))) continue;
+        struct gui_event e = { .type = GUI_EV_MOUSE_BUTTON,
+                               .button = { -1, -1, button, false, 1 } };
+        gui_ring_push(w, &e);
+    }
+    s->buttons_down = 0;
 }
 
 static void on_wheel(struct gui_window *w, WPARAM wp, LPARAM lp, bool horizontal)
@@ -192,6 +214,7 @@ static void on_dpi(struct gui_window *w, WPARAM wp, LPARAM lp)
 {
     struct w32 *s = st(w);
     s->dpi = HIWORD(wp) ? HIWORD(wp) : 96;
+    if (s->dpi_changing) return;
     const RECT *r = (const RECT *)lp;
     s->dpi_changing = true;
     SetWindowPos(s->hwnd, NULL, r->left, r->top, r->right - r->left,
@@ -254,12 +277,17 @@ static void on_paint(struct gui_window *w, HWND h)
 static void on_minmax(struct gui_window *w, HWND h, LPARAM lp)
 {
     MINMAXINFO *mm = (MINMAXINFO *)lp;
-    if (w->min_w <= 0 || w->min_h <= 0) return;
-    RECT r = { 0, 0, w->min_w, w->min_h };
-    AdjustWindowRectEx(&r, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE,
-                       (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE));
-    mm->ptMinTrackSize.x = r.right - r.left;
-    mm->ptMinTrackSize.y = r.bottom - r.top;
+    DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+    if (style & WS_POPUP) return;
+    UINT dpi = st(w)->dpi;
+    RECT r = {0};
+    if (!adjust_frame(&r, style, (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE), dpi)) return;
+    LONG width = MulDiv(w->min_w, (int)dpi, 96);
+    LONG height = MulDiv(w->min_h, (int)dpi, 96);
+    if (width > 0 && width <= LONG_MAX - (r.right - r.left))
+        mm->ptMinTrackSize.x = width + (r.right - r.left);
+    if (height > 0 && height <= LONG_MAX - (r.bottom - r.top))
+        mm->ptMinTrackSize.y = height + (r.bottom - r.top);
 }
 
 static void push_simple(struct gui_window *w, struct gui_event e) { gui_ring_push(w, &e); }
@@ -268,16 +296,17 @@ static bool w32_mouse_mode(struct gui_window *w, enum gui_mouse_mode mode);
 static void on_focus(struct gui_window *w, bool gained)
 {
     struct w32 *s = st(w);
+    push_simple(w, (struct gui_event){ .type = GUI_EV_FOCUS, .focus = { gained } });
     if (!gained) {
         s->hi_surrogate = 0;
         s->click = (struct gpar_click){0};
         s->clicks = 0;
+        cancel_buttons(w);
         if (GetCapture() == s->hwnd) ReleaseCapture();
         if (s->mouse_mode == GUI_MOUSE_RELATIVE) ClipCursor(NULL);
     } else if (s->mouse_mode == GUI_MOUSE_RELATIVE) {
         (void)w32_mouse_mode(w, s->mouse_mode);
     }
-    push_simple(w, (struct gui_event){ .type = GUI_EV_FOCUS, .focus = { gained } });
 }
 
 /* The OS runs its own loop while the user drags a border or the title bar:
@@ -354,12 +383,24 @@ static LRESULT key_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
     case WM_CHAR: on_char(w, (wchar_t)wp); return 0;
     case WM_UNICHAR:
         if (wp == UNICODE_NOCHAR) return TRUE;
+        st(w)->hi_surrogate = 0;
         push_text(w, (uint32_t)wp);
         return FALSE;
     default: break;
     }
     *handled = false;
     return 0;
+}
+
+static void mouse_move(struct gui_window *w, HWND h, int x, int y)
+{
+    struct w32 *s = st(w);
+    if (!s->tracking_leave) {
+        TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, h, 0 };
+        s->tracking_leave = TrackMouseEvent(&track) != FALSE;
+    }
+    push_simple(w, (struct gui_event){ .type = GUI_EV_MOUSE_MOVE, .mods = cur_mods(),
+                .move = { x, y } });
 }
 
 static LRESULT mouse_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM lp, bool *handled)
@@ -376,9 +417,17 @@ static LRESULT mouse_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM
         }
     switch (m) {
     case WM_MOUSEMOVE:
-        push_simple(w, (struct gui_event){ .type = GUI_EV_MOUSE_MOVE, .mods = cur_mods(),
-                    .move = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) } });
+        mouse_move(w, h, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
+    case WM_MOUSELEAVE:
+        st(w)->tracking_leave = false;
+        push_simple(w, (struct gui_event){ .type = GUI_EV_MOUSE_MOVE, .mods = cur_mods(),
+                    .move = { -1, -1 } });
+        return 0;
+    case WM_CAPTURECHANGED: cancel_buttons(w); return 0;
+    case WM_CANCELMODE:
+        cancel_buttons(w);
+        return DefWindowProcW(h, m, wp, lp);
     case WM_MOUSEWHEEL: on_wheel(w, wp, lp, false); return 0;
     case WM_MOUSEHWHEEL: on_wheel(w, wp, lp, true); return 0;
     case WM_INPUT: on_raw_input(w, lp); return DefWindowProcW(h, m, wp, lp);
@@ -428,6 +477,55 @@ void gui_win32_err_last(char *err, size_t cap, const char *what)
     if (err && cap) snprintf(err, cap, "%s (Windows error %lu). Try reopening the window; if this continues, check your display driver.", what, GetLastError());
 }
 
+static LONG initial_pixels(int32_t logical, UINT dpi, LONG limit)
+{
+    int64_t pixels = ((int64_t)logical * dpi + 48) / 96;
+    return pixels < limit ? (LONG)pixels : limit;
+}
+
+static bool place_window(HWND h, const RECT *work, DWORD style,
+                         const struct gui_window_desc *d, UINT dpi)
+{
+    LONG ww = work->right - work->left, wh = work->bottom - work->top;
+    RECT frame = {0};
+    if (!adjust_frame(&frame, style, 0, dpi)) return false;
+    int64_t width = (int64_t)initial_pixels(d->width, dpi, ww) + frame.right - frame.left;
+    int64_t height = (int64_t)initial_pixels(d->height, dpi, wh) + frame.bottom - frame.top;
+    LONG ow = width < ww ? (LONG)width : ww;
+    LONG oh = height < wh ? (LONG)height : wh;
+    return SetWindowPos(h, NULL, work->left + (ww - ow) / 2, work->top + (wh - oh) / 2,
+                        ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+}
+
+static bool open_hwnd(struct gui_window *w, const struct gui_window_desc *d,
+                      const wchar_t *cls)
+{
+    struct w32 *s = st(w);
+    POINT cursor = {0};
+    GetCursorPos(&cursor);
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    if (!s->resizable) style &= ~(DWORD)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    wchar_t title[256];
+    const char *text = d->title_utf8 ? d->title_utf8 : "Z23";
+    gui_win32_utf8_to_wide(text, strlen(text), title, 256);
+    s->dpi = dpi_of(NULL);
+    s->dpi_changing = true;
+    s->hwnd = CreateWindowExW(0, cls, title, style, mi.rcWork.left, mi.rcWork.top,
+                              1, 1, NULL, NULL, GetModuleHandleW(NULL), w);
+    if (!s->hwnd) return false;
+    s->dpi = dpi_of(s->hwnd);
+    RECT client;
+    if (!place_window(s->hwnd, &mi.rcWork, style, d, s->dpi) ||
+        !GetClientRect(s->hwnd, &client)) return false;
+    s->dpi_changing = false;
+    w->scale = (float)s->dpi / 96.0f;
+    w->w = client.right - client.left;
+    w->h = client.bottom - client.top;
+    return true;
+}
+
 static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
                      char *err, size_t cap)
 {
@@ -447,28 +545,13 @@ static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
         w->be = NULL;
         return false;
     }
-    s->dpi = dpi_of(NULL);
-    float sc = (float)s->dpi / 96.0f;
-    DWORD style = s->resizable ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPEDWINDOW & ~(DWORD)(WS_THICKFRAME | WS_MAXIMIZEBOX));
-    RECT r = { 0, 0, (LONG)((float)d->width * sc + 0.5f), (LONG)((float)d->height * sc + 0.5f) };
-    adjust_rect_dpi_fn adj = GUI_FN_CAST(adjust_rect_dpi_fn, user32_proc("AdjustWindowRectExForDpi"));
-    if (adj) adj(&r, style, FALSE, 0, s->dpi); else AdjustWindowRectEx(&r, style, FALSE, 0);
-    wchar_t title[256];
-    gui_win32_utf8_to_wide(d->title_utf8 ? d->title_utf8 : "Z23", d->title_utf8 ? strlen(d->title_utf8) : 3, title, 256);
-    s->hwnd = CreateWindowExW(0, cls, title, style, CW_USEDEFAULT, CW_USEDEFAULT,
-                              r.right - r.left, r.bottom - r.top, NULL, NULL,
-                              GetModuleHandleW(NULL), w);
-    if (!s->hwnd) {
-        gui_win32_err_last(err, cap, "cannot create window");
+    if (!open_hwnd(w, d, cls)) {
+        gui_win32_err_last(err, cap, "cannot create or place window");
+        if (s->hwnd) DestroyWindow(s->hwnd);
         free(s);
         w->be = NULL;
         return false;
     }
-    s->dpi = dpi_of(s->hwnd);
-    w->scale = (float)s->dpi / 96.0f;
-    GetClientRect(s->hwnd, &r);
-    w->w = r.right - r.left;
-    w->h = r.bottom - r.top;
     if (s->gl && !gui_win32_gl_create(w, s->hwnd, d->gl, err, cap)) {
         DestroyWindow(s->hwnd);
         free(s);

@@ -16,6 +16,7 @@
 typedef HGLRC (WINAPI *wgl_create_fn)(HDC);
 typedef BOOL (WINAPI *wgl_delete_fn)(HGLRC);
 typedef BOOL (WINAPI *wgl_make_fn)(HDC, HGLRC);
+typedef HGLRC (WINAPI *wgl_current_fn)(void);
 typedef PROC (WINAPI *wgl_getproc_fn)(LPCSTR);
 typedef BOOL (WINAPI *wgl_swap_interval_fn)(int);
 
@@ -27,6 +28,7 @@ struct w32gl {
     wgl_create_fn create;
     wgl_delete_fn del;
     wgl_make_fn make;
+    wgl_current_fn current;
     wgl_getproc_fn getproc;
 };
 
@@ -45,6 +47,16 @@ bool gui_win32_gl_probe(void)
     return true;
 }
 
+static bool resolve_wgl(struct w32gl *s)
+{
+    s->create = GUI_FN_CAST(wgl_create_fn, GetProcAddress(s->lib, "wglCreateContext"));
+    s->del = GUI_FN_CAST(wgl_delete_fn, GetProcAddress(s->lib, "wglDeleteContext"));
+    s->make = GUI_FN_CAST(wgl_make_fn, GetProcAddress(s->lib, "wglMakeCurrent"));
+    s->current = GUI_FN_CAST(wgl_current_fn, GetProcAddress(s->lib, "wglGetCurrentContext"));
+    s->getproc = GUI_FN_CAST(wgl_getproc_fn, GetProcAddress(s->lib, "wglGetProcAddress"));
+    return s->create && s->del && s->make && s->current && s->getproc;
+}
+
 bool gui_win32_gl_create(struct gui_window *w, void *hwnd,
                          const struct gui_gl_desc *g, char *err, size_t cap)
 {
@@ -53,10 +65,12 @@ bool gui_win32_gl_create(struct gui_window *w, void *hwnd,
     s->hwnd = (HWND)hwnd;
     s->lib = load_opengl32();
     if (!s->lib) { gui_win32_err_last(err, cap, "opengl32.dll is not available"); free(s); return false; }
-    s->create = GUI_FN_CAST(wgl_create_fn, GetProcAddress(s->lib, "wglCreateContext"));
-    s->del = GUI_FN_CAST(wgl_delete_fn, GetProcAddress(s->lib, "wglDeleteContext"));
-    s->make = GUI_FN_CAST(wgl_make_fn, GetProcAddress(s->lib, "wglMakeCurrent"));
-    s->getproc = GUI_FN_CAST(wgl_getproc_fn, GetProcAddress(s->lib, "wglGetProcAddress"));
+    if (!resolve_wgl(s)) {
+        gui_win32_err_last(err, cap, "cannot resolve OpenGL entry points");
+        FreeLibrary(s->lib);
+        free(s);
+        return false;
+    }
     s->dc = GetDC(s->hwnd);
     PIXELFORMATDESCRIPTOR pfd;
     memset(&pfd, 0, sizeof(pfd));
@@ -67,7 +81,7 @@ bool gui_win32_gl_create(struct gui_window *w, void *hwnd,
     pfd.cColorBits = 32;
     pfd.cDepthBits = g && g->depth_bits ? g->depth_bits : 24;
     pfd.cStencilBits = g && g->stencil_bits ? g->stencil_bits : 8;
-    int fmt = (s->create && s->dc) ? ChoosePixelFormat(s->dc, &pfd) : 0;
+    int fmt = s->dc ? ChoosePixelFormat(s->dc, &pfd) : 0;
     if (!fmt || !SetPixelFormat(s->dc, fmt, &pfd)) {
         gui_win32_err_last(err, cap, "no usable OpenGL pixel format");
     } else if (!(s->rc = s->create(s->dc))) {
@@ -89,7 +103,10 @@ void gui_win32_gl_destroy(struct gui_window *w)
 {
     struct w32gl *s = (struct w32gl *)w->be_gl;
     if (!s) return;
-    if (s->rc) { s->make(NULL, NULL); s->del(s->rc); }
+    if (s->rc) {
+        if (s->current() == s->rc) s->make(NULL, NULL);
+        s->del(s->rc);
+    }
     if (s->dc) ReleaseDC(s->hwnd, s->dc);
     if (s->lib) FreeLibrary(s->lib);
     free(s);

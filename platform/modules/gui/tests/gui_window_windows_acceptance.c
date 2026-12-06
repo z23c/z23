@@ -60,6 +60,9 @@ static bool readback_and_clipboard(struct gui_window *w)
     if (!gui_clipboard_set_text(w, text, strlen(text))) return fail("clipboard set");
     if (gui_clipboard_get_text(w, back, sizeof(back)) != strlen(text) || strcmp(back, text) != 0)
         return fail("clipboard round trip");
+    if (gui_clipboard_set_text(w, "\xFF", 1)) return fail("accepted invalid clipboard UTF-8");
+    if (gui_clipboard_get_text(w, back, sizeof(back)) != strlen(text) || strcmp(back, text) != 0)
+        return fail("invalid clipboard write replaced existing text");
     return true;
 }
 
@@ -248,9 +251,99 @@ static bool live_resize(struct gui_window *w)
     return true;
 }
 
+static bool centered_in_work_area(HWND h)
+{
+    RECT outer;
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    if (!h || !GetWindowRect(h, &outer) ||
+        !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+        return fail("read startup placement");
+    RECT work = mi.rcWork;
+    if (outer.left < work.left || outer.top < work.top ||
+        outer.right > work.right || outer.bottom > work.bottom)
+        return fail("startup window exceeds monitor work area");
+    if (labs((outer.left - work.left) - (work.right - outer.right)) > 1 ||
+        labs((outer.top - work.top) - (work.bottom - outer.bottom)) > 1)
+        return fail("startup window is not centered in monitor work area");
+    return true;
+}
+
+static bool minimum_size(HWND h, float scale)
+{
+    RECT outer, client;
+    if (!GetWindowRect(h, &outer) || !GetClientRect(h, &client))
+        return fail("read window frame for minimum size");
+    MINMAXINFO sizes = {0};
+    SendMessageW(h, WM_GETMINMAXINFO, 0, (LPARAM)&sizes);
+    if (sizes.ptMinTrackSize.x != (LONG)(240 * scale + 0.5f) +
+            (outer.right - outer.left) - (client.right - client.left) ||
+        sizes.ptMinTrackSize.y != (LONG)(160 * scale + 0.5f) +
+            (outer.bottom - outer.top) - (client.bottom - client.top))
+        return fail("minimum tracking size does not match scaled client minimum plus frame");
+    return true;
+}
+
+static bool oversized_startup(void)
+{
+    struct gui_window_desc d = { .title_utf8 = "z23 oversized acceptance",
+        .width = INT32_MAX, .height = INT32_MAX, .flags = GUI_WINDOW_HIDDEN,
+        .surface = GUI_SURFACE_CPU, .backend = GUI_BACKEND_WIN32 };
+    struct gui_window *w = NULL;
+    char err[160];
+    if (!gui_window_open(&d, &w, err, sizeof(err))) return fail(err);
+    HWND h = FindWindowW(NULL, L"z23 oversized acceptance");
+    bool ok = centered_in_work_area(h);
+    gui_window_close(w);
+    return ok && (!IsWindow(h) || fail("startup window was not destroyed"));
+}
+
+static bool text_input(struct gui_window *w, HWND h)
+{
+    SendMessageW(h, WM_CHAR, 0xD83D, 0);
+    SendMessageW(h, WM_CHAR, 0xDE00, 0);
+    SendMessageW(h, WM_CHAR, 0xDE00, 0);
+    struct gui_event e;
+    int count = 0;
+    while (gui_window_wait(w, 0, &e)) {
+        if (e.type != GUI_EV_TEXT) continue;
+        if (e.text.codepoint != 0x1F600) return fail("unexpected UTF-16 text event");
+        count++;
+    }
+    return count == 1 || fail("UTF-16 pair must emit exactly one scalar");
+}
+
+static bool capture_loss(struct gui_window *w, HWND h)
+{
+    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    if (GetCapture() != h || !ReleaseCapture()) return fail("capture and release");
+    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+    struct gui_event e;
+    int downs = 0, ups = 0;
+    bool left = false;
+    while (gui_window_wait(w, 0, &e)) {
+        if (e.type == GUI_EV_MOUSE_MOVE && e.move.x == -1 && e.move.y == -1) left = true;
+        if (e.type != GUI_EV_MOUSE_BUTTON || e.button.button != 1) continue;
+        if (e.button.down) downs++;
+        else if (e.button.x == -1 && e.button.y == -1) ups++;
+        else return fail("capture loss delivered an in-window release");
+    }
+    return (downs == 1 && ups == 1 && left) || fail("capture-loss release or mouse leave missing");
+}
+
+static bool check_window(struct gui_window *w, float scale)
+{
+    HWND h = FindWindowW(NULL, TITLE_WIDE);
+    return centered_in_work_area(h) && minimum_size(h, scale) && oversized_startup() &&
+           present_gradient(w) && pump_and_timer(w) && readback_and_clipboard(w) &&
+           text_input(w, h) && capture_loss(w, h) &&
+           partial_present(w) && headless_calls_are_inert(w) && live_resize(w);
+}
+
 int main(void)
 {
     struct gui_window_desc d = { .title_utf8 = TITLE_UTF8, .width = 320, .height = 200,
+        .min_width = 240, .min_height = 160,
         .flags = GUI_WINDOW_RESIZABLE, .surface = GUI_SURFACE_CPU, .backend = GUI_BACKEND_WIN32 };
     struct gui_window *w = NULL;
     char err[160];
@@ -262,8 +355,7 @@ int main(void)
     float scale = 0.0f;
     gui_window_size(w, &pw, &ph, &scale);
     bool ok = pw > 0 && ph > 0 && scale > 0.0f ? true : fail("window size or scale");
-    ok = ok && present_gradient(w) && pump_and_timer(w) && readback_and_clipboard(w);
-    ok = ok && partial_present(w) && headless_calls_are_inert(w) && live_resize(w);
+    ok = ok && check_window(w, scale);
     gui_window_close(w);
     if (ok) printf("gui_window: PASS scale=%.2f size=%dx%d\n", (double)scale, pw, ph);
     return ok ? 0 : 1;
