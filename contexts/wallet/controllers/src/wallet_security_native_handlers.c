@@ -6,8 +6,11 @@
 #include "command/native_command.h"
 #include "controllers/rpc_params.h"
 #include "json/json.h"
+#include "support/cleanse.h"
+#include "wallet/wallet_lock.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static bool wallet_security_secret_input(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
@@ -41,6 +44,19 @@ static void wallet_security_copy_status(struct zcl_command_reply *reply,
         json_free(&copy);
     }
     json_free(&body);
+}
+
+static void wallet_security_secret_status(
+    struct zcl_command_reply *reply, const char *method, char *params)
+{
+    size_t size = strlen(params) + 1;
+    bool locked = wallet_lock_secret_page_lock(params, size);
+    wallet_security_copy_status(reply, method, params);
+    if (locked)
+        wallet_lock_secret_page_unlock(params, size);
+    else
+        memory_cleanse(params, size);
+    free(params);
 }
 
 void zcl_native_handle_wallet_security_status(
@@ -81,8 +97,7 @@ void zcl_native_handle_wallet_security_unlock(
                  "could not encode wallet unlock request", "walletunlock");
         return;
     }
-    wallet_security_copy_status(reply, "walletunlock", params);
-    free(params);
+    wallet_security_secret_status(reply, "walletunlock", params);
     if (reply->exit_code == ZCL_COMMAND_EXIT_OK)
         reply->error.mutated = true;
 }
@@ -107,8 +122,7 @@ void zcl_native_handle_wallet_security_encrypt(
                  "could not encode wallet encryption request", "walletencrypt");
         return;
     }
-    wallet_security_copy_status(reply, "walletencrypt", params);
-    free(params);
+    wallet_security_secret_status(reply, "walletencrypt", params);
     if (reply->exit_code == ZCL_COMMAND_EXIT_OK)
         reply->error.mutated = true;
 }

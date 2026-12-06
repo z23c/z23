@@ -4,8 +4,8 @@
 // is fallible and returns struct zcl_result.
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Purpose: wallet-backup configuration defaults and the
- * WALLET_BACKUP_PASSWORD environment encryption policy.
+ * Purpose: wallet-backup configuration defaults and the environment policy
+ * for backup encryption and explicit cleartext opt-in.
  *
  * Split out of contexts/wallet/services/src/wallet_backup_service.c when the
  * lifecycle half passed the 800-line shape ceiling. This TU owns one seam:
@@ -37,23 +37,23 @@
 
 static const char wbs_alloc_label[] = "wallet_backup_password";
 
-/* WALLET_BACKUP_PASSWORD env policy: non-empty => encrypt; absent or
- * empty => plaintext with a one-time warning (the service is the
- * key-loss safety net, so it must not refuse to run). This pointer is a
- * borrowed process-environment view used only until wallet_backup_start()
- * makes the service-owned full-length copy. Keeping allocation and cleanup
- * in the service avoids immortal copies while preserving exact password
- * bytes for the documented restore path. */
+/* WALLET_BACKUP_PASSWORD enables whole-file encryption. An encrypted wallet
+ * also needs that layer or the separate WALLET_BACKUP_ALLOW_PLAINTEXT=1
+ * opt-in before a cleartext snapshot may be written. Plaintext-wallet backups
+ * keep their existing behavior. The password pointer is borrowed only until
+ * wallet_backup_start() installs its service-owned copy. */
 static void wbs_config_apply_env_password(struct wallet_backup_config *cfg)
 {
     static bool warned_plaintext;
     const char *env_pw = getenv("WALLET_BACKUP_PASSWORD");
+    const char *allow = getenv("WALLET_BACKUP_ALLOW_PLAINTEXT");
+    cfg->allow_plaintext = allow && strcmp(allow, "1") == 0;
     if (!env_pw || !*env_pw) {
         if (!warned_plaintext) {
             warned_plaintext = true;
             LOG_WARN("wallet_backup",
-                     "WALLET_BACKUP_PASSWORD not set — wallet backups will "
-                     "be written in cleartext (set it to enable encryption)");
+                     "WALLET_BACKUP_PASSWORD not set - encrypted-wallet "
+                     "backups require it or WALLET_BACKUP_ALLOW_PLAINTEXT=1");
         }
         return;
     }

@@ -226,10 +226,11 @@ void wallet_sqlite_flush_set_begin_budget_ms(int64_t ms);
  * plaintext mirror writer). When a passphrase is configured, upgrades
  * wallet_keys.privkey to a fast WKD1 envelope under one passphrase-wrapped
  * wallet DEK, while wallet_sapling_keys.xsk and wallet_seed.seed retain WKS1.
- * Byte content is preserved and nothing is deleted. No-op without a passphrase — raw 32-byte
- * secrets are the legitimate format for an unencrypted wallet.  Runs
- * inside one BEGIN IMMEDIATE transaction; any failure rolls back and
- * returns a WSQL_* error.  Idempotent. */
+ * Byte content is preserved and no wallet row is deleted. Without a
+ * passphrase, raw secrets are the legitimate unencrypted format. Row upgrades
+ * run in one BEGIN IMMEDIATE transaction. After commit, a checked WAL
+ * checkpoint(TRUNCATE), needed VACUUM, and second checkpoint remove old
+ * plaintext storage remnants; every failure is returned as WSQL_*. */
 struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws);
 /* Rewrite loaded transparent keys under WKD1 in one transaction. This is the
  * one-time bridge from legacy WKS1 without paying its KDF twice: boot first

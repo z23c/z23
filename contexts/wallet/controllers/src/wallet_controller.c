@@ -15,6 +15,7 @@
 #include "controllers/wallet_activity.h"
 #include "controllers/wallet_row_coins.h"
 #include "controllers/yardsale_wallet_controller.h"
+#include "services/wallet_create_service.h"
 #include "wallet/wallet_lock.h"
 #include "rpc/httpserver.h"
 void rpc_wallet_set_state(struct wallet *w, struct main_state *ms,
@@ -304,6 +305,10 @@ static bool rpc_walletencrypt(const struct json_value *params, bool help,
     if (rpc_params_invalid(&p)) {
         rpc_params_error(&p, result);
         LOG_FAIL("wallet", "walletencrypt: invalid passphrase argument");
+    }
+    if (strlen(pass) < WALLET_CREATE_MIN_PASSPHRASE) {
+        json_set_str(result, "Error: passphrase must be at least 12 bytes");
+        LOG_FAIL("wallet", "walletencrypt: passphrase below minimum length");
     }
     struct zcl_result unlocked =
         wallet_lock_unlock(ctx->wallet, ctx->wallet_db, pass);

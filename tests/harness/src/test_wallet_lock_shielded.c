@@ -2319,6 +2319,29 @@ static int test_import_key_without_database(void)
 }
 #endif
 
+static int test_encrypt_rejects_short_passphrase(void)
+{
+    int failures = 0;
+    struct wls_fixture f;
+    static uint8_t before[WLS_DUMP_CAP], after[WLS_DUMP_CAP];
+    TEST("wallet_lock_shielded: walletencrypt enforces the passphrase floor") {
+        ASSERT(wls_provision(&f, false, false));
+        ASSERT(wls_boot(&f));
+        size_t count = wls_dump_rows(f.db, before, sizeof(before));
+        ASSERT(count > 0);
+        struct json_value result;
+        wls_rpc(&f, "walletencrypt", "x", &result);
+        ASSERT(strstr(wls_str(&result), "12 bytes") != NULL);
+        ASSERT(wls_dump_rows(f.db, after, sizeof(after)) == count);
+        ASSERT(memcmp(before, after, count) == 0);
+        ASSERT(!wallet_lock_encrypted_at_rest());
+        json_free(&result);
+        wls_teardown(&f);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_wallet_lock_shielded(void);
 int test_wallet_lock_shielded(void)
 {
@@ -2336,6 +2359,7 @@ int test_wallet_lock_shielded(void)
     failures += test_wallet_is_not_unlocked_before_its_keys_are_loaded();
     failures += test_lock_during_send_cannot_sign_with_wiped_key();
     failures += test_plaintext_wallet_is_unchanged();
+    failures += test_encrypt_rejects_short_passphrase();
     failures += test_sealed_boot_keeps_wallet_records();
     failures += test_hd_master_follows_lock_and_unlock();
     failures += test_unlock_after_locked_boot_adopts_the_seed();

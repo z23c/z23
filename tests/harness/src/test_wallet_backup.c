@@ -41,6 +41,8 @@
 #include "support/cleanse.h"
 #include "event/event.h"
 #include "util/supervisor.h"
+#include "wallet/wallet_lock.h"
+#include "wallet/wallet_sqlite_key_crypto.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1201,6 +1203,115 @@ static int t_encrypted_service_run(void)
     WB_RUN("wbenc: decrypt round-trip restores the seeded wallet_keys rows",
            dec_ok && seeded == 4 && rows == 4);
 
+    wb_fixture_tear_down(&f);
+    supervisor_reset_for_testing();
+    return failures;
+}
+
+static bool wb_mark_wallet_encrypted(struct node_db *ndb)
+{
+    wallet_lock_reset_for_test();
+    bool ok = wallet_lock_unlock(NULL, NULL, "backup-policy-passphrase").ok &&
+              wallet_sqlite_key_crypto_prepare(ndb->db);
+    wallet_sqlite_key_crypto_reset();
+    return ok;
+}
+
+static int t_encrypted_wallet_backup_refusals(void)
+{
+    int failures = 0;
+    wb_install_observer();
+    supervisor_reset_for_testing();
+    struct wb_fixture f;
+    if (!wb_fixture_init(&f, "encrypted_refusals"))
+        return 1;
+    int seeded = wb_seed_keys(&f.ndb, 2);
+    bool marked = wb_mark_wallet_encrypted(&f.ndb);
+
+    char path[512] = "";
+    char err[256] = "";
+    struct zcl_result refused = wallet_backup_run_once(
+        f.backup_dir, &f.ndb, path, sizeof(path), NULL, err, sizeof(err));
+    char listing[4][512];
+    int listed = wallet_backup_list(f.backup_dir, listing, 4);
+    WB_RUN("wb: encrypted wallet direct cleartext is refused before export",
+           marked && seeded == 2 && !refused.ok && refused.code == -33 &&
+           err[0] != '\0' && listed == 0 && atomic_load(&g_wb_ok) == 0);
+
+    struct wallet_backup_config cfg;
+    wallet_backup_config_defaults(&cfg);
+    cfg.backup_dir = f.backup_dir;
+    cfg.interval_seconds = 999999;
+    cfg.encrypt = false;
+    cfg.encrypt_password = NULL;
+    cfg.allow_plaintext = false;
+    struct zcl_result start_refused = wallet_backup_start(&cfg, &f.ndb);
+    struct wallet_backup_status status;
+    wallet_backup_status_snapshot(&status);
+    WB_RUN("wb: encrypted wallet plaintext service refuses before thread start",
+           !start_refused.ok && start_refused.code == -33 && !status.running &&
+           wallet_backup_list(f.backup_dir, listing, 4) == 0);
+
+    wallet_lock_reset_for_test();
+    wb_fixture_tear_down(&f);
+    supervisor_reset_for_testing();
+    return failures;
+}
+
+static int t_encrypted_wallet_backup_opt_ins(void)
+{
+    int failures = 0;
+    wb_install_observer();
+    supervisor_reset_for_testing();
+    struct wb_fixture f;
+    if (!wb_fixture_init(&f, "encrypted_opt_ins"))
+        return 1;
+    wb_seed_keys(&f.ndb, 2);
+    bool marked = wb_mark_wallet_encrypted(&f.ndb);
+    char path[512] = "";
+    char err[256] = "";
+    struct zcl_result opted_in = wallet_backup_run_once_allow_plaintext(
+        f.backup_dir, &f.ndb, path, sizeof(path), NULL, err, sizeof(err));
+    WB_RUN("wb: explicit direct plaintext opt-in preserves the wallet rows",
+           marked && opted_in.ok &&
+           wb_count_rows_in_file(path, "wallet_keys") == 2);
+
+    struct wallet_backup_config cfg;
+    wallet_backup_config_defaults(&cfg);
+    cfg.backup_dir = f.backup_dir;
+    cfg.interval_seconds = 999999;
+    cfg.encrypt = false;
+    cfg.encrypt_password = NULL;
+    cfg.allow_plaintext = true;
+    struct wallet_backup_status base, status;
+    wallet_backup_status_snapshot(&base);
+    bool plain_started = wallet_backup_start(&cfg, &f.ndb).ok;
+    if (plain_started)
+        wb_wait_runs_past(base.total_runs, &status);
+    wallet_backup_stop();
+    WB_RUN("wb: scheduled plaintext requires and honors the explicit opt-in",
+           plain_started && status.total_runs == base.total_runs + 1 &&
+           status.total_failures == base.total_failures &&
+           wb_count_dir_suffix(f.backup_dir,
+                               WALLET_BACKUP_FILENAME_SUFFIX) == 2);
+
+    cfg.allow_plaintext = false;
+    cfg.encrypt = true;
+    cfg.encrypt_password = "encrypted-wallet-backup-password";
+    wallet_backup_status_snapshot(&base);
+    bool enc_started = wallet_backup_start(&cfg, &f.ndb).ok;
+    if (enc_started)
+        wb_wait_runs_past(base.total_runs, &status);
+    wallet_backup_stop();
+    WB_RUN("wb: whole-file encryption needs no plaintext opt-in",
+           enc_started && status.total_runs == base.total_runs + 1 &&
+           status.total_failures == base.total_failures &&
+           wb_count_dir_suffix(f.backup_dir,
+                               WALLET_BACKUP_FILENAME_SUFFIX_ENC) == 1 &&
+           wb_count_dir_suffix(f.backup_dir,
+                               WALLET_BACKUP_FILENAME_SUFFIX) == 2);
+
+    wallet_lock_reset_for_test();
     wb_fixture_tear_down(&f);
     supervisor_reset_for_testing();
     return failures;
@@ -2397,6 +2508,8 @@ int test_wallet_backup(void)
     failures += t_encrypt_tamper_detected();
     failures += t_rotation_timestamp_overflow_falls_back();
     failures += t_encrypted_service_run();
+    failures += t_encrypted_wallet_backup_refusals();
+    failures += t_encrypted_wallet_backup_opt_ins();
     failures += t_encrypt_requires_password();
     failures += t_env_password_is_borrowed();
     failures += t_service_password_copy_oom();

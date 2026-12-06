@@ -12,6 +12,7 @@
 #include "platform/time_compat.h"
 #include "platform/private_file.h"
 #include "support/cleanse.h"
+#include "support/pagelocker.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 #include "util/thread_registry.h"
@@ -44,6 +45,8 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* All fields guarded by g_mu. */
 static char  g_runtime_pass[WLK_MAX_PASS + 1];
+static bool  g_runtime_pass_page_locked;
+static bool  g_page_lock_warned;
 static bool  g_have_runtime_pass;   /* an unlock cached a passphrase */
 static bool  g_force_locked;        /* an explicit lock — wins over env */
 static bool  g_unlock_loading;       /* an unlock published the passphrase and is
@@ -80,6 +83,21 @@ struct wallet_lock_timer {
     uint64_t generation;
 };
 
+bool wallet_lock_secret_page_lock(void *memory, size_t size)
+{
+    if (!memory || size == 0 || !memory_page_lock(memory, size))
+        return false;
+    lock_object(memory, size);
+    return true;
+}
+
+void wallet_lock_secret_page_unlock(void *memory, size_t size)
+{
+    if (!memory || size == 0)
+        return;
+    unlock_object(memory, size);
+}
+
 /* Resolve the effective passphrase under g_mu already held. Returns a
  * pointer into g_runtime_pass, the env value, or NULL. */
 static const char *effective_pass_locked(void)
@@ -91,9 +109,32 @@ static const char *effective_pass_locked(void)
     return NULL;
 }
 
+static void wlk_lock_pass_page(void)
+{
+    if (g_runtime_pass_page_locked)
+        return;
+    g_runtime_pass_page_locked = wallet_lock_secret_page_lock(
+        g_runtime_pass, sizeof(g_runtime_pass));
+    if (!g_runtime_pass_page_locked && !g_page_lock_warned) {
+        g_page_lock_warned = true;
+        LOG_WARN("wallet_lock", "passphrase page lock unavailable; "
+                 "continuing with cleanse-on-wipe memory");
+    }
+}
+
+static void wlk_release_pass_page(void)
+{
+    if (!g_runtime_pass_page_locked) {
+        memory_cleanse(g_runtime_pass, sizeof(g_runtime_pass));
+        return;
+    }
+    wallet_lock_secret_page_unlock(g_runtime_pass, sizeof(g_runtime_pass));
+    g_runtime_pass_page_locked = false;
+}
+
 static bool wallet_lock_apply_locked(void)
 {
-    memory_cleanse(g_runtime_pass, sizeof(g_runtime_pass));
+    wlk_release_pass_page();
     g_have_runtime_pass = false;
     g_force_locked = true;
     g_timeout_generation++;
@@ -285,6 +326,7 @@ static void wlk_publish(const char *passphrase, size_t plen,
     prev->have = g_have_runtime_pass;
     prev->force = g_force_locked;
     memcpy(prev->pass, g_runtime_pass, sizeof(prev->pass));
+    wlk_lock_pass_page();
     memcpy(g_runtime_pass, passphrase, plen);
     g_runtime_pass[plen] = '\0';
     g_have_runtime_pass = true;
@@ -620,12 +662,21 @@ uint32_t wallet_lock_unlock_entries_for_test(void)
     pthread_mutex_unlock(&g_mu);
     return entries;
 }
+
+bool wallet_lock_passphrase_page_locked_for_test(void)
+{
+    pthread_mutex_lock(&g_mu);
+    bool locked = g_runtime_pass_page_locked;
+    pthread_mutex_unlock(&g_mu);
+    return locked;
+}
 #endif
 
 void wallet_lock_reset_for_test(void)
 {
     pthread_mutex_lock(&g_mu);
-    memory_cleanse(g_runtime_pass, sizeof(g_runtime_pass));
+    wlk_release_pass_page();
+    g_page_lock_warned = false;
     g_have_runtime_pass = false;
     g_force_locked = false;
     g_unlock_loading = false;

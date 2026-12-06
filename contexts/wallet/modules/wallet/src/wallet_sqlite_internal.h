@@ -14,6 +14,7 @@ enum wsql_snapshot_kind { WSQL_SNAPSHOT_SCAN, WSQL_SNAPSHOT_V2 };
 bool wsql_snapshot_release(sqlite3 *db, enum wsql_snapshot_kind kind);
 
 struct zcl_result wsql_fail(struct wallet_sqlite *ws, struct zcl_result r);
+struct zcl_result wsql_secure_delete(sqlite3 *db);
 void wallet_sqlite_reset_all_statements(struct wallet_sqlite *ws);
 bool wallet_sqlite_replace_keypool_locked(struct wallet_sqlite *ws,
                                           const struct wallet *w,

@@ -72,6 +72,12 @@ const char *wallet_lock_effective_passphrase(void);
  * The caller must cleanse `out` after use. */
 bool wallet_lock_copy_passphrase(char *out, size_t out_size);
 
+/* Lock a secret's pages before handing the range to the shared page manager.
+ * False means the OS refused the lock; the caller keeps cleanse-on-wipe
+ * semantics and tracks that the range is not locked. */
+bool wallet_lock_secret_page_lock(void *memory, size_t size);
+void wallet_lock_secret_page_unlock(void *memory, size_t size);
+
 /* Record that the wallet uses at-rest encryption — the persistence layer
  * calls this the first time it encrypts or detects a WKS1/WKD1 envelope, so the
  * lock subsystem can tell an encrypted wallet (lockable) from a plaintext
@@ -184,6 +190,8 @@ void wallet_lock_flip_after_unlock_checks_for_test(uint32_t n);
  * last wallet_lock_reset_for_test(). Lets a test prove a refusal happened
  * before the unlock path (and so before any key was decrypted). */
 uint32_t wallet_lock_unlock_entries_for_test(void);
+/* True only when the OS lock and the shared page-manager tracking succeeded. */
+bool wallet_lock_passphrase_page_locked_for_test(void);
 #endif
 
 #ifdef __cplusplus

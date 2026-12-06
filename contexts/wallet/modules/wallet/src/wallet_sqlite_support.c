@@ -15,6 +15,37 @@ struct zcl_result wsql_fail(struct wallet_sqlite *ws, struct zcl_result r)
     return r;
 }
 
+static bool wsql_secure_delete_active(sqlite3 *db)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA secure_delete", -1, &stmt, NULL) !=
+            SQLITE_OK || !stmt) {
+        if (stmt) sqlite3_finalize(stmt);
+        return false;
+    }
+    bool active = ar_step_checked(stmt, "wallet secure_delete read", NULL) ==
+                      ZCL_STEP_ROW && sqlite3_column_int(stmt, 0) == 1;
+    if (ar_step_checked(stmt, "wallet secure_delete completion", NULL) !=
+        ZCL_STEP_DONE)
+        active = false;
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        active = false;
+    return active;
+}
+
+struct zcl_result wsql_secure_delete(sqlite3 *db)
+{
+    if (sqlite3_exec(db, "PRAGMA secure_delete=ON", NULL, NULL, NULL) !=
+        SQLITE_OK)
+        return ZCL_ERR(WSQL_PREPARE_FAIL,
+            "wallet secure_delete could not be enabled: %s",
+            sqlite3_errmsg(db));
+    if (!wsql_secure_delete_active(db))
+        return ZCL_ERR(WSQL_READ_FAIL,
+            "wallet secure_delete did not remain enabled");
+    return ZCL_OK;
+}
+
 static void wsql_reset_statement(sqlite3_stmt *stmt)
 {
     if (stmt)

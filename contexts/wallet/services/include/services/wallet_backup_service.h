@@ -55,9 +55,10 @@
  *
  * Encryption
  * ----------
- * Phase 1 ships unencrypted. Phase 2 will add AES-256-GCM via
- * scrypt-derived keys. The header already carries the hooks so a
- * follow-up commit can land the crypto path without API churn.
+ * WBE1 wraps the complete snapshot with ChaCha20-Poly1305 under a separate
+ * backup password. An encrypted wallet never exports a cleartext snapshot by
+ * default: it needs WBE1 or an explicit plaintext opt-in. Plaintext-wallet
+ * snapshots retain their existing behavior.
  *
  * Thread safety
  * -------------
@@ -116,6 +117,9 @@ struct wallet_backup_config {
     int         interval_seconds;  /* 0 = use default */
     int         max_versions;      /* 0 = use default */
     bool        encrypt;           /* encrypt snapshots (WBE1); requires encrypt_password */
+    /* Explicitly permit cleartext snapshots of an encrypted wallet. Ignored
+     * when encrypt is active; plaintext-wallet snapshots are unaffected. */
+    bool        allow_plaintext;
     /* Borrowed through wallet_backup_start(); the service keeps and retires
      * its own full-length copy while the worker is running. */
     const char *encrypt_password;
@@ -218,6 +222,11 @@ void wallet_backup_stop(void);
  * any thread — serialised by the service mutex. */
 struct zcl_result wallet_backup_now(void);
 
+/* Run one backup after the caller explicitly confirmed the cleartext
+ * exposure. This is the only service-level plaintext opt-in for an encrypted
+ * wallet that is not already enabled in the scheduled configuration. */
+struct zcl_result wallet_backup_now_allow_plaintext(void);
+
 /* Run one synchronously verified backup with an invocation-scoped second
  * encryption layer. The password is consumed only while the service lock is
  * held; it is never retained in service state after this call returns. This
@@ -278,6 +287,14 @@ const char *const *wallet_backup_tables(size_t *out_count);
  * keep the buffer form still work. The returned zcl_result is the
  * source of truth. */
 struct zcl_result wallet_backup_run_once(const char *backup_dir,
+                             struct node_db *db,
+                             char *out_path, size_t out_path_cap,
+                             int64_t *out_key_count,
+                             char *err_out, size_t err_cap);
+
+/* Explicit cleartext-opt-in form of wallet_backup_run_once. */
+struct zcl_result wallet_backup_run_once_allow_plaintext(
+                             const char *backup_dir,
                              struct node_db *db,
                              char *out_path, size_t out_path_cap,
                              int64_t *out_key_count,

@@ -50,6 +50,7 @@
 #include "adapters/outbound/persistence/wallet_backup_store_sqlite.h"
 #include "ports/wallet_backup_store_port.h"
 
+#include "models/wallet_key.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -185,13 +186,37 @@ static struct zcl_result wbs_build_backup_path(const char *dir,
     return ZCL_OK;
 }
 
+struct zcl_result wbs_backup_policy_admit(struct node_db *db,
+                                          bool encrypt_file,
+                                          bool allow_plaintext)
+{
+    if (!db || !db->open || !db->db)
+        return ZCL_ERR(-32, "backup encryption policy cannot read a closed db");
+    if (encrypt_file || allow_plaintext)
+        return ZCL_OK;
+    bool encrypted = false;
+    if (!db_wallet_keys_encrypted_at_rest(db, &encrypted))
+        return ZCL_ERR(-32,
+            "backup encryption policy could not inspect wallet rows");
+    if (encrypted)
+        return ZCL_ERR(-33,
+            "encrypted-wallet cleartext backup refused; use whole-file "
+            "encryption or an explicit plaintext opt-in");
+    return ZCL_OK;
+}
+
 static struct zcl_result wbs_admit_backup_run(
-    const char *backup_dir, const struct node_db *db,
+    const char *backup_dir, struct node_db *db,
     char *dst_path, size_t dst_path_cap,
-    const char *result_out, size_t result_cap)
+    const char *result_out, size_t result_cap,
+    bool encrypt_file, bool allow_plaintext)
 {
     if (!backup_dir || !db || !db->open || !db->db)
         return ZCL_ERR(-1, "null arg or db not open");
+    struct zcl_result policy = wbs_backup_policy_admit(
+        db, encrypt_file, allow_plaintext);
+    if (!policy.ok)
+        return policy;
     return wbs_build_backup_path(backup_dir, dst_path, dst_path_cap,
                                  result_out, result_cap);
 }
@@ -578,6 +603,8 @@ struct zcl_result wbs_run_once_impl(const char *backup_dir,
                              char *out_path, size_t out_path_cap,
                              int64_t *out_key_count,
                              char *err_out, size_t err_cap,
+                             bool encrypt_file,
+                             bool allow_plaintext,
                              struct wbs_verify_out *vout)
 {
     wbs_reset_run_outputs(vout, out_path, out_path_cap, out_key_count,
@@ -585,7 +612,8 @@ struct zcl_result wbs_run_once_impl(const char *backup_dir,
 
     char dst_path[640];
     struct zcl_result admission = wbs_admit_backup_run(
-        backup_dir, db, dst_path, sizeof(dst_path), out_path, out_path_cap);
+        backup_dir, db, dst_path, sizeof(dst_path), out_path, out_path_cap,
+        encrypt_file, allow_plaintext);
     if (!admission.ok)
         WBS_FAIL(err_out, err_cap, admission.code, "%s", admission.message);
 
@@ -632,13 +660,32 @@ struct zcl_result wbs_run_once_impl(const char *backup_dir,
     return ZCL_OK;
 }
 
+static struct zcl_result wbs_run_once_policy(
+    const char *backup_dir, struct node_db *db,
+    char *out_path, size_t out_path_cap, int64_t *out_key_count,
+    char *err_out, size_t err_cap, bool allow_plaintext)
+{
+    struct wbs_verify_out vout;
+    return wbs_run_once_impl(backup_dir, db, out_path, out_path_cap,
+                             out_key_count, err_out, err_cap, false,
+                             allow_plaintext, &vout);
+}
+
 struct zcl_result wallet_backup_run_once(const char *backup_dir,
                              struct node_db *db,
                              char *out_path, size_t out_path_cap,
                              int64_t *out_key_count,
                              char *err_out, size_t err_cap)
 {
-    struct wbs_verify_out vout;
-    return wbs_run_once_impl(backup_dir, db, out_path, out_path_cap,
-                             out_key_count, err_out, err_cap, &vout);
+    return wbs_run_once_policy(backup_dir, db, out_path, out_path_cap,
+                               out_key_count, err_out, err_cap, false);
+}
+
+struct zcl_result wallet_backup_run_once_allow_plaintext(
+    const char *backup_dir, struct node_db *db,
+    char *out_path, size_t out_path_cap, int64_t *out_key_count,
+    char *err_out, size_t err_cap)
+{
+    return wbs_run_once_policy(backup_dir, db, out_path, out_path_cap,
+                               out_key_count, err_out, err_cap, true);
 }

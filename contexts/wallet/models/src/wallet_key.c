@@ -43,6 +43,50 @@ DEFINE_MODEL_CALLBACKS(wallet_key)
 DEFINE_MODEL_CALLBACKS(sapling_key)
 DEFINE_MODEL_CALLBACKS(wallet_script)
 
+static bool wallet_key_envelope_probe(sqlite3 *db, const char *sql,
+                                      bool *found)
+{
+    *found = false;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || !stmt) {
+        if (stmt) sqlite3_finalize(stmt);
+        return false; // raw-return-ok:caller-returns-typed-read-error
+    }
+    enum zcl_step rc = ar_step_checked(
+        stmt, "wallet encryption policy read", NULL);
+    bool ok = rc == ZCL_STEP_ROW || rc == ZCL_STEP_DONE;
+    if (rc == ZCL_STEP_ROW)
+        *found = true;
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        ok = false;
+    return ok;
+}
+
+bool db_wallet_keys_encrypted_at_rest(struct node_db *ndb, bool *encrypted)
+{
+    static const char *const probes[] = {
+        "SELECT 1 FROM wallet_key_encryption WHERE id=1 LIMIT 1",
+        "SELECT 1 FROM wallet_keys WHERE substr(privkey,1,4) IN "
+        "(x'574b4431',x'574b5331') LIMIT 1",
+        "SELECT 1 FROM wallet_sapling_keys WHERE "
+        "substr(xsk,1,4)=x'574b5331' LIMIT 1",
+        "SELECT 1 FROM wallet_seed WHERE substr(seed,1,4)=x'574b5331' LIMIT 1",
+    };
+    if (!ndb || !ndb->open || !ndb->db || !encrypted)
+        return false; // raw-return-ok:caller-returns-typed-policy-error
+    *encrypted = false;
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        bool found = false;
+        if (!wallet_key_envelope_probe(ndb->db, probes[i], &found))
+            return false; // raw-return-ok:caller-returns-typed-policy-error
+        if (found) {
+            *encrypted = true;
+            return true;
+        }
+    }
+    return true;
+}
+
 /* ── Validation ────────────────────────────────────────────────── */
 
 bool db_wallet_key_validate(const struct db_wallet_key *k,

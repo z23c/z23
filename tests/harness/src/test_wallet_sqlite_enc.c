@@ -1583,6 +1583,148 @@ static int test_diagnostic_checked_readers(void)
 }
 
 
+static int wse_file_contains(const char *path, const uint8_t *needle,
+                             size_t needle_len)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return 0;
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return -1;
+    }
+    long size = ftell(file);
+    if (size < 0 || size > 64 * 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return -1;
+    }
+    uint8_t *bytes = malloc(size > 0 ? (size_t)size : 1);
+    if (!bytes) {
+        fclose(file);
+        return -1;
+    }
+    bool read_ok = size == 0 || fread(bytes, 1, (size_t)size, file) ==
+                                      (size_t)size;
+    fclose(file);
+    if (!read_ok) {
+        free(bytes);
+        return -1;
+    }
+    int found = 0;
+    for (size_t i = 0; needle_len > 0 && i + needle_len <= (size_t)size; i++) {
+        if (memcmp(bytes + i, needle, needle_len) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    free(bytes);
+    return found;
+}
+
+static int test_secret_page_lock_accounting(void)
+{
+    int failures = 0;
+    TEST("wallet_sqlite_enc: secret page locks are tracked and released") {
+        uint8_t probe = 0;
+        bool available = wallet_lock_secret_page_lock(&probe, sizeof(probe));
+        if (available)
+            wallet_lock_secret_page_unlock(&probe, sizeof(probe));
+        set_passphrase("page-accounting-passphrase");
+        sqlite3 *db = open_mem_db();
+        ASSERT(db);
+        struct wallet_sqlite ws;
+        ASSERT(wallet_sqlite_open(&ws, db));
+        struct privkey key;
+        struct pubkey pk;
+        make_test_key(&key, &pk, 0x5c);
+        ASSERT(wallet_sqlite_write_key(&ws, &pk, &key));
+        ASSERT(wallet_lock_passphrase_page_locked_for_test() == available);
+        ASSERT(wallet_sqlite_key_crypto_dek_page_locked_for_test() == available);
+        wallet_lock_lock(NULL);
+        ASSERT(!wallet_lock_passphrase_page_locked_for_test());
+        ASSERT(!wallet_sqlite_key_crypto_dek_page_locked_for_test());
+        wallet_sqlite_close(&ws);
+        ASSERT(sqlite3_close(db) == SQLITE_OK);
+        set_passphrase(NULL);
+        PASS();
+    } _test_next:;
+    set_passphrase(NULL);
+    return failures;
+}
+
+static int test_scrub_eliminates_file_and_wal_secrets(void)
+{
+    int failures = 0;
+    char dir[256], path[320], wal_path[336];
+    test_make_tmpdir(dir, sizeof(dir), "wallet_sqlite_enc", "wal_scrub");
+    snprintf(path, sizeof(path), "%s/wallet.db", dir);
+    snprintf(wal_path, sizeof(wal_path), "%s-wal", path);
+    sqlite3 *db = NULL;
+    struct wallet_sqlite ws = {0};
+    TEST("wallet_sqlite_enc: scrub leaves no raw keys in db or WAL bytes") {
+        set_passphrase(NULL);
+        ASSERT(sqlite3_open(path, &db) == SQLITE_OK);
+        ASSERT(sqlite3_exec(db, "PRAGMA journal_mode=WAL;"
+                            "PRAGMA synchronous=FULL;", NULL, NULL, NULL) ==
+               SQLITE_OK);
+        ASSERT(sqlite3_exec(db, k_schema, NULL, NULL, NULL) == SQLITE_OK);
+        ASSERT(wallet_sqlite_open(&ws, db));
+
+        struct privkey key;
+        struct pubkey pk;
+        make_test_key(&key, &pk, 0x6d);
+        ASSERT(wallet_sqlite_write_key(&ws, &pk, &key));
+        struct sapling_key_entry entry;
+        memset(&entry, 0, sizeof(entry));
+        memset(entry.ivk, 0xa1, sizeof(entry.ivk));
+        memset(&entry.xsk, 0xa2, sizeof(entry.xsk));
+        memset(&entry.xfvk, 0xa3, sizeof(entry.xfvk));
+        memset(entry.diversifier, 0xa4, sizeof(entry.diversifier));
+        memset(entry.pk_d, 0xa5, sizeof(entry.pk_d));
+        entry.used = true;
+        ASSERT(wallet_sqlite_write_sapling_key(&ws, 0, &entry));
+        uint8_t seed[32];
+        memset(seed, 0xa6, sizeof(seed));
+        ASSERT(wallet_sqlite_write_sapling_seed(&ws, seed));
+        int log_frames = -1, checkpointed = -1;
+        ASSERT(sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+               &log_frames, &checkpointed) == SQLITE_OK);
+        ASSERT(wallet_sqlite_write_key(&ws, &pk, &key));
+
+        const uint8_t *secrets[] = {
+            key.vch, (const uint8_t *)&entry.xsk, seed
+        };
+        const size_t secret_lens[] = {32, sizeof(entry.xsk), sizeof(seed)};
+        for (size_t i = 0; i < 3; i++) {
+            int in_db = wse_file_contains(path, secrets[i], secret_lens[i]);
+            int in_wal = wse_file_contains(wal_path, secrets[i], secret_lens[i]);
+            ASSERT(in_db == 1 || in_wal == 1);
+        }
+
+        set_passphrase("file-and-wal-scrub-passphrase");
+        ASSERT(wallet_sqlite_scrub_plaintext_r(&ws).ok);
+        wallet_sqlite_close(&ws);
+        ASSERT(sqlite3_close(db) == SQLITE_OK);
+        db = NULL;
+        FILE *main_file = fopen(path, "rb");
+        ASSERT(main_file != NULL);
+        fclose(main_file);
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT(wse_file_contains(path, secrets[i], secret_lens[i]) == 0);
+            ASSERT(wse_file_contains(wal_path, secrets[i], secret_lens[i]) == 0);
+        }
+        set_passphrase(NULL);
+        PASS();
+    } _test_next:;
+    if (ws.open)
+        wallet_sqlite_close(&ws);
+    if (db)
+        sqlite3_close(db);
+    set_passphrase(NULL);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_wallet_sqlite_enc(void);
 
 int test_wallet_sqlite_enc(void)
@@ -1605,7 +1747,9 @@ int test_wallet_sqlite_enc(void)
     failures += test_seed_ops_leave_no_open_txn();
     failures += test_read_ops_leave_no_open_txn();
     failures += test_runtime_unlock_lock_reload();
+    failures += test_secret_page_lock_accounting();
     failures += test_scrub_upgrades_plaintext_rows();
+    failures += test_scrub_eliminates_file_and_wal_secrets();
     failures += test_scrub_noop_without_passphrase();
     failures += test_legacy_wks1_migrates_and_restarts();
     failures += test_plaintext_migration_preserves_keypool();

@@ -970,13 +970,20 @@ static __attribute__((noinline)) int part2_backup_restore(void)
     IB_CHECK("part2: source wallet balance is funded",
              orig_balance == BALANCE);
 
-    /* Plain backup, then the ChaCha20-Poly1305 encrypted variant — both
-     * the exact production primitives wallet_backup_service uses. */
+    /* Encrypted wallets refuse cleartext snapshots by default; then exercise
+     * the explicit plaintext opt-in + ChaCha20-Poly1305 encrypted variant --
+     * both the exact production primitives wallet_backup_service uses. */
     char plainpath[512] = "";
     int64_t key_count = -1;
-    bool ran = wallet_backup_run_once(backupdir, &ndb, plainpath,
-                                      sizeof(plainpath), &key_count,
-                                      NULL, 0).ok;
+    IB_CHECK("part2: encrypted wallet refuses default cleartext backup",
+             !wallet_backup_run_once(backupdir, &ndb, plainpath,
+                                     sizeof(plainpath), &key_count,
+                                     NULL, 0).ok);
+    bool ran = wallet_backup_run_once_allow_plaintext(backupdir, &ndb,
+                                                      plainpath,
+                                                      sizeof(plainpath),
+                                                      &key_count,
+                                                      NULL, 0).ok;
     IB_CHECK("part2: plain backup produced with 1 key",
              ran && key_count == 1 && plainpath[0]);
 

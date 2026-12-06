@@ -34,6 +34,12 @@ struct wbs_verify_out {
     char missing[WBS_MISSING_TABLES_MAX];     /* absent-in-source names */
 };
 
+/* Refuse cleartext exports of an encrypted wallet unless file encryption or
+ * an explicit plaintext opt-in is present. Read failures fail closed. */
+struct zcl_result wbs_backup_policy_admit(struct node_db *db,
+                                          bool encrypt_file,
+                                          bool allow_plaintext);
+
 /* The whole one-shot run. `vout` (required) receives the per-table
  * verification result. wallet_backup_run_once() is the public thin wrapper
  * that throws `vout` away. */
@@ -42,6 +48,8 @@ struct zcl_result wbs_run_once_impl(const char *backup_dir,
                                     char *out_path, size_t out_path_cap,
                                     int64_t *out_key_count,
                                     char *err_out, size_t err_cap,
+                                    bool encrypt_file,
+                                    bool allow_plaintext,
                                     struct wbs_verify_out *vout);
 
 /* Create `dir` with mode 0700 if missing. ZCL_OK when it exists on return;

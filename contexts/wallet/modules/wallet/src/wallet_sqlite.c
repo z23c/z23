@@ -321,6 +321,8 @@ struct zcl_result wallet_sqlite_open_r(struct wallet_sqlite *ws, sqlite3 *db)
      * and clears ws->open to false. */
     memset(ws, 0, sizeof(*ws));
     ws->db = db;
+    struct zcl_result secure = wsql_secure_delete(db);
+    if (!secure.ok) return wsql_fail(ws, secure);
 
     const struct wsql_prep_spec preps[] = {
         { &ws->stmt_key_write,

@@ -75,6 +75,11 @@ void zcl_native_handle_wallet_backup_now(
     rpc_arg_builder_init(&params);
     if (wnhb_password_present(password))
         rpc_arg_builder_push_str(&params, password);
+    else
+        rpc_arg_builder_push_str(&params, "");
+    /* The plan named the cleartext exposure and confirm:true is the explicit
+     * opt-in. Whole-file encryption still takes precedence when configured. */
+    rpc_arg_builder_push_int(&params, 1);
     char *params_json = rpc_arg_builder_to_json(&params);
     if (!params_json) {
         wnh_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "ARG_BUILD_FAILED",

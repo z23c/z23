@@ -50,8 +50,12 @@ operator who will not place the second secret in an environment,
 `core wallet backup now --input=-` also accepts an invocation-scoped
 `password`: it is stdin-only, is never retained in service configuration, and
 is deliberately absent from the rendered `commit_input`. Setting one layer
-does not set the other, and leaving scheduled-backup encryption unset logs one
-warning and proceeds.
+does not set the other. An encrypted wallet writes no cleartext backup by
+default. Scheduled backups require either `WALLET_BACKUP_PASSWORD` or the
+explicit `WALLET_BACKUP_ALLOW_PLAINTEXT=1` opt-in; the on-demand plan's
+cleartext warning followed by `confirm:true` is the explicit one-shot opt-in.
+Plaintext-wallet backup behavior is unchanged.
+<!-- claim: symbol-present wbs_backup_policy_admit contexts/wallet/services/src/wallet_backup_run.c # encrypted-wallet cleartext needs explicit opt-in -->
 
 `-walletbackup=0` turns the scheduled backup service off: it is not started and
 no `wallet_backups` directory is created, so no copies of the wallet
@@ -253,6 +257,17 @@ public-key hash as AAD. Copying ciphertext to another wallet row therefore
 fails authentication. The password KDF is paid once per unlocked database,
 not once per address; explicit lock, auto-lock, passphrase changes, and
 database close wipe the cached DEK.
+
+Wallet SQLite connections require `PRAGMA secure_delete=ON`. After a plaintext
+migration commits, checked WAL checkpoints and a needed `VACUUM` remove old
+plaintext pages; a checkpoint or rebuild failure fails the scrub.
+<!-- claim: symbol-present wsql_secure_delete contexts/wallet/modules/wallet/src/wallet_sqlite_support.c # wallet connections require secure_delete -->
+<!-- claim: symbol-present wkey_scrub_storage contexts/wallet/modules/wallet/src/wallet_sqlite_key_crypto.c # post-migration WAL and page cleanup -->
+The runtime passphrase and cached DEK use the shared pagelocker when the OS
+permits it. A refused page lock is tracked as unlocked, logs one warning, and
+never disables cleanse-on-wipe. Native passphrase JSON buffers follow the same
+rule.
+<!-- claim: symbol-present wallet_lock_secret_page_lock contexts/wallet/modules/wallet/src/wallet_lock.c # checked page locking with cleanse fallback -->
 
 The persistence layer applies both formats. `wallet_sqlite.c` dispatches
 transparent reads to legacy WKS1 or WKD1 and still accepts a plaintext row for

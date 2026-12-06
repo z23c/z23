@@ -511,17 +511,22 @@ static struct zcl_result wbs_encrypt_backup_locked(const char *path)
     return res;
 }
 
-static struct zcl_result wbs_run_one_locked(void)
+static struct zcl_result wbs_run_one_locked(bool allow_plaintext)
 {
     int64_t started_ms = platform_time_monotonic_ms();
     char path[512] = "";
     char err[256]  = "";
     int64_t key_count = -1;
     struct wbs_verify_out vout;
+    bool encrypt_file = g_wbs.cfg.encrypt && g_wbs.cfg.encrypt_password &&
+                        *g_wbs.cfg.encrypt_password;
     struct zcl_result res = wbs_run_once_impl(g_wbs.cfg.backup_dir, g_wbs.db,
                                       path, sizeof(path),
-                                      &key_count,
-                                      err, sizeof(err), &vout);
+                                      &key_count, err, sizeof(err),
+                                      encrypt_file,
+                                      allow_plaintext ||
+                                          g_wbs.cfg.allow_plaintext,
+                                      &vout);
     bool ok = res.ok;
     int64_t elapsed = platform_time_monotonic_ms() - started_ms;
     g_wbs.last_tables_verified = vout.tables_verified;
@@ -537,8 +542,7 @@ static struct zcl_result wbs_run_one_locked(void)
         struct stat st;
         g_wbs.last_size_bytes =
             stat(path, &st) == 0 ? (int64_t)st.st_size : -1;
-        if (g_wbs.cfg.encrypt && g_wbs.cfg.encrypt_password &&
-            *g_wbs.cfg.encrypt_password)
+        if (encrypt_file)
             res = wbs_encrypt_backup_locked(path);
         if (res.ok) {
             int max = g_wbs.cfg.max_versions > 0
@@ -552,7 +556,8 @@ static struct zcl_result wbs_run_one_locked(void)
     }
     return res;
 }
-struct zcl_result wallet_backup_now(void)
+
+static struct zcl_result wbs_backup_now_policy(bool allow_plaintext)
 {
     pthread_mutex_lock(&g_wbs.lock);
     if (!g_wbs.db || !g_wbs.cfg.backup_dir) {
@@ -562,9 +567,19 @@ struct zcl_result wallet_backup_now(void)
         pthread_mutex_unlock(&g_wbs.lock);
         return r;
     }
-    struct zcl_result res = wbs_run_one_locked();
+    struct zcl_result res = wbs_run_one_locked(allow_plaintext);
     pthread_mutex_unlock(&g_wbs.lock);
     return res;
+}
+
+struct zcl_result wallet_backup_now(void)
+{
+    return wbs_backup_now_policy(false);
+}
+
+struct zcl_result wallet_backup_now_allow_plaintext(void)
+{
+    return wbs_backup_now_policy(true);
 }
 struct zcl_result wallet_backup_now_encrypted(const char *password)
 {
@@ -582,7 +597,7 @@ struct zcl_result wallet_backup_now_encrypted(const char *password)
     int64_t failures_before = g_wbs.total_failures;
     g_wbs.cfg.encrypt = true;
     g_wbs.cfg.encrypt_password = password;
-    struct zcl_result res = wbs_run_one_locked();
+    struct zcl_result res = wbs_run_one_locked(false);
     g_wbs.cfg.encrypt = saved_encrypt;
     g_wbs.cfg.encrypt_password = saved_password;
     size_t path_len = strlen(g_wbs.last_path);
@@ -712,6 +727,12 @@ static void *wbs_thread_fn(void *arg)
 static struct zcl_result wbs_prepare_start_locked(
     const struct wallet_backup_config *cfg, struct node_db *db)
 {
+    bool encrypt_file = cfg->encrypt && cfg->encrypt_password &&
+                        *cfg->encrypt_password;
+    struct zcl_result policy = wbs_backup_policy_admit(
+        db, encrypt_file, cfg->allow_plaintext);
+    if (!policy.ok)
+        return policy;
     /* Refuse to back up into the same datadir as the source — the
      * whole point is an *external* copy. */
     char src_path[1024];

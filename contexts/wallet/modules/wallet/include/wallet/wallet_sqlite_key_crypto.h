@@ -46,6 +46,10 @@ bool wallet_sqlite_key_decrypt(sqlite3 *db,
 /* Lock/passphrase transitions and database close wipe the cached DEK. */
 void wallet_sqlite_key_crypto_reset(void);
 
+#ifdef ZCL_TESTING
+bool wallet_sqlite_key_crypto_dek_page_locked_for_test(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

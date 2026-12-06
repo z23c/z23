@@ -67,15 +67,20 @@ bool rpc_walletbackupnow(const struct json_value *params, bool help,
                          struct json_value *result)
 {
     RPC_HELP(help, result,
-        "walletbackupnow [password]\n"
+        "walletbackupnow [password] [allow_plaintext=1]\n"
         "Runs one synchronous wallet backup and verifies the copied rows. "
         "A non-empty password adds the WBE1 backup-file encryption layer "
-        "for this invocation only.");
+        "for this invocation only. Cleartext export of an encrypted wallet "
+        "requires an explicit allow_plaintext=1 opt-in.");
 
     const char *password = params && json_size(params) > 0
         ? json_get_str(json_at(params, 0)) : NULL;
+    bool allow_plaintext = params && json_size(params) > 1 &&
+        json_get_int(json_at(params, 1)) != 0;
     struct zcl_result r = password && password[0]
-        ? wallet_backup_now_encrypted(password) : wallet_backup_now();
+        ? wallet_backup_now_encrypted(password)
+        : allow_plaintext ? wallet_backup_now_allow_plaintext()
+                          : wallet_backup_now();
     if (!r.ok) {
         json_set_object(result);
         json_push_kv_bool(result, "ok", false);

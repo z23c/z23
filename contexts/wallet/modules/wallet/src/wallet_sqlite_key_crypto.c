@@ -3,10 +3,12 @@
  * One expensive passphrase wrap per wallet, fast AEAD per key row. */
 
 #include "wallet/wallet_sqlite_key_crypto.h"
+#include "wallet_sqlite_internal.h"
 
 #include "base/serialize_le.h"
 #include "support/cleanse.h"
 #include "util/ar_step_readonly.h"
+#include "util/log_macros.h"
 #include "util/result.h"
 #include "util/safe_alloc.h"
 #include "wallet/wallet_keystore.h"
@@ -30,18 +32,54 @@
 static pthread_mutex_t g_key_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
 static sqlite3 *g_key_crypto_db;
 static uint8_t g_key_crypto_dek[WKEY_DEK_LEN];
+static bool g_key_crypto_dek_page_locked;
+static bool g_key_crypto_page_lock_warned;
 static bool g_key_crypto_ready;
 static bool g_key_crypto_failed;
+
+static void wkey_release_dek_page(void)
+{
+    if (!g_key_crypto_dek_page_locked) {
+        memory_cleanse(g_key_crypto_dek, sizeof(g_key_crypto_dek));
+        return;
+    }
+    wallet_lock_secret_page_unlock(g_key_crypto_dek,
+                                   sizeof(g_key_crypto_dek));
+    g_key_crypto_dek_page_locked = false;
+}
+
+static void wkey_lock_dek_page(void)
+{
+    if (g_key_crypto_dek_page_locked)
+        return;
+    g_key_crypto_dek_page_locked = wallet_lock_secret_page_lock(
+        g_key_crypto_dek, sizeof(g_key_crypto_dek));
+    if (!g_key_crypto_dek_page_locked && !g_key_crypto_page_lock_warned) {
+        g_key_crypto_page_lock_warned = true;
+        LOG_WARN("wallet_sqlite", "DEK page lock unavailable; "
+                 "continuing with cleanse-on-wipe memory");
+    }
+}
 
 void wallet_sqlite_key_crypto_reset(void)
 {
     pthread_mutex_lock(&g_key_crypto_mu);
-    memory_cleanse(g_key_crypto_dek, sizeof(g_key_crypto_dek));
+    wkey_release_dek_page();
     g_key_crypto_db = NULL;
     g_key_crypto_ready = false;
     g_key_crypto_failed = false;
     pthread_mutex_unlock(&g_key_crypto_mu);
 }
+
+#ifdef ZCL_TESTING
+bool wallet_sqlite_key_crypto_dek_page_locked_for_test(void)
+{
+    pthread_mutex_lock(&g_key_crypto_mu);
+    bool locked = g_key_crypto_dek_page_locked;
+    pthread_mutex_unlock(&g_key_crypto_mu);
+    return locked;
+}
+#endif
 
 bool wallet_sqlite_key_is_envelope(const void *blob, size_t blob_len)
 {
@@ -196,6 +234,7 @@ bool wallet_sqlite_key_crypto_prepare(sqlite3 *db)
     }
 
     if (ok) {
+        wkey_lock_dek_page();
         memcpy(g_key_crypto_dek, dek, sizeof(dek));
         g_key_crypto_ready = true;
     } else {
@@ -745,6 +784,9 @@ static struct zcl_result wkey_scrub_precheck(struct wallet_sqlite *ws,
     if (!ws->open)
         return wkey_scrub_fail(ws, ZCL_ERR(WSQL_DB_NOT_OPEN,
             "scrub: wallet_sqlite is not open"));
+    struct zcl_result secure = wsql_secure_delete(ws->db);
+    if (!secure.ok)
+        return wkey_scrub_fail(ws, secure);
     if (!wallet_lock_effective_passphrase())
         return ZCL_OK;
     if (!wallet_sqlite_key_crypto_prepare(ws->db))
@@ -768,6 +810,60 @@ static bool wkey_scrub_upgrade_rows(struct wallet_sqlite *ws,
     if (*transparent < 0 || *sapling < 0 || *seed < 0)
         return false;
     return true;
+}
+
+static bool wkey_checkpoint_truncated(sqlite3 *db)
+{
+    int log_frames = -1;
+    int checkpointed = -1;
+    int rc = sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                       &log_frames, &checkpointed);
+    return rc == SQLITE_OK && log_frames == checkpointed;
+}
+
+static bool wkey_freelist_pending(sqlite3 *db, bool *pending)
+{
+    *pending = false;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA freelist_count", -1, &stmt, NULL) !=
+            SQLITE_OK || !stmt) {
+        if (stmt) sqlite3_finalize(stmt);
+        return false;
+    }
+    int rc = AR_STEP_ROW_READONLY(stmt);
+    bool ok = rc == SQLITE_ROW && sqlite3_column_int64(stmt, 0) >= 0;
+    if (ok)
+        *pending = sqlite3_column_int64(stmt, 0) > 0;
+    if (AR_STEP_ROW_READONLY(stmt) != SQLITE_DONE)
+        ok = false;
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        ok = false;
+    return ok;
+}
+
+static struct zcl_result wkey_scrub_storage(struct wallet_sqlite *ws,
+                                            int upgraded)
+{
+    wallet_sqlite_reset_all_statements(ws);
+    if (!sqlite3_get_autocommit(ws->db))
+        return ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: storage cleanup requires an idle connection");
+    if (!wkey_checkpoint_truncated(ws->db))
+        return ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: initial WAL checkpoint(TRUNCATE) failed: %s",
+            sqlite3_errmsg(ws->db));
+    bool vacuum = upgraded > 0;
+    if (!vacuum && !wkey_freelist_pending(ws->db, &vacuum))
+        return ZCL_ERR(WSQL_READ_FAIL,
+            "scrub: freelist state could not be read");
+    if (vacuum && sqlite3_exec(ws->db, "VACUUM", NULL, NULL, NULL) != SQLITE_OK)
+        return ZCL_ERR(WSQL_WRITE_FAIL, "scrub: VACUUM failed: %s",
+                       sqlite3_errmsg(ws->db));
+    if (!wkey_checkpoint_truncated(ws->db))
+        return ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: final WAL checkpoint(TRUNCATE) failed: %s",
+            sqlite3_errmsg(ws->db));
+    return ZCL_OK;
 }
 
 struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws)
@@ -802,10 +898,13 @@ struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws)
         sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
         return wkey_scrub_fail(ws, result);
     }
-    if (transparent + sapling + seed > 0)
+    int upgraded = transparent + sapling + seed;
+    struct zcl_result storage = wkey_scrub_storage(ws, upgraded);
+    if (!storage.ok)
+        return wkey_scrub_fail(ws, storage);
+    if (upgraded > 0)
         printf("wallet_sqlite: upgraded %d secret row(s) " // wallet-log-ok:row-count
                "(transparent_wkd1=%d sapling_wks1=%d seed_wks1=%d)\n",
-               transparent + sapling + seed,
-               transparent, sapling, seed);
+               upgraded, transparent, sapling, seed);
     return ZCL_OK;
 }

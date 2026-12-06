@@ -17,10 +17,12 @@ that status section.
   empty wallet over them. The everyday steps are the checklist in
   [Wallet persistence recovery](./WALLET_PERSISTENCE_RECOVERY.md).
   <!-- claim: symbol-present BOOT_WALLET_PERSISTENCE_OPEN_FAILED engine/composition/src/boot_refusal_reports.c # unreadable keys refuse boot -->
-- **Backup encryption is on only when you set a password.**
-  `WALLET_BACKUP_PASSWORD` wraps the backup file. With no password, the node
-  still writes the backup and warns, so a second copy exists.
+- **Encrypted-wallet backups fail closed by default.**
+  `WALLET_BACKUP_PASSWORD` wraps the backup file. Without that layer, an
+  encrypted wallet writes no cleartext backup unless the operator explicitly
+  opts in. Plaintext-wallet backups keep their existing warning and behavior.
   <!-- claim: symbol-present wallet_backup_encrypt_file contexts/wallet/services/src/wallet_backup_crypto.c # a password wraps the backup file -->
+  <!-- claim: symbol-present wbs_backup_policy_admit contexts/wallet/services/src/wallet_backup_run.c # encrypted-wallet cleartext needs explicit opt-in -->
 - **A status check does not move money.** Reading backup status writes
   nothing. Creating a backup or restoring one asks you to confirm before it
   writes.
@@ -227,9 +229,11 @@ height. Anchor membership is checked independently on both paths.
   (`utxo_apply.nullifier_backfill_gap`), remediated by the owner-gated
   `engine/services/src/nullifier_backfill_service.c` populate-only walker.
 - **Wallet backups are encrypted** when `WALLET_BACKUP_PASSWORD` is set
-  (ChaCha20-Poly1305 via `wallet_backup_encrypt_file`); no password means
-  plaintext continues with a loud boot warning, since refusing would silently
-  kill the fleet-wide key-loss safety net.
+  (ChaCha20-Poly1305 via `wallet_backup_encrypt_file`). An encrypted wallet
+  refuses cleartext export unless the operator explicitly opts in with
+  `WALLET_BACKUP_ALLOW_PLAINTEXT=1` for scheduled backups or confirms the
+  cleartext warning for a one-shot backup. Plaintext wallets keep the warning.
+  <!-- claim: symbol-present wbs_backup_policy_admit contexts/wallet/services/src/wallet_backup_run.c # encrypted-wallet cleartext needs explicit opt-in -->
 - **Refuted findings (pinned so they are not "fixed" again):** the retarget half
   of "difficulty retarget not enforced on live ingest" is false — every P2P
   header runs `accept_block_header → contextual_check_block_header →

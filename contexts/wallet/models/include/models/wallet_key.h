@@ -40,6 +40,9 @@ bool db_wallet_key_find(struct node_db *ndb, const uint8_t pubkey_hash[20],
 bool db_wallet_key_delete(struct node_db *ndb, const uint8_t pubkey_hash[20]);
 bool db_wallet_key_exists(struct node_db *ndb, const uint8_t pubkey_hash[20]);
 int db_wallet_key_count(struct node_db *ndb);
+/* Report whether any wallet secret row proves at-rest encryption. False
+ * means the evidence could not be read; callers must fail closed. */
+bool db_wallet_keys_encrypted_at_rest(struct node_db *ndb, bool *encrypted);
 
 /* Copy the first wallet key's 20-byte pubkey_hash into out (LIMIT 1, the
  * same arbitrary "any key" the API wallet panel encodes as the display
