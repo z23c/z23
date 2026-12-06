@@ -1,8 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: typed development jobs over an authorized SSH peer, plus the
- * read-only place ranking of candidate machines. */
+ * purpose: typed development jobs over an authorized SSH peer or, with
+ * transport=tunnel, over the zero-SSH paired PSK device-host tunnel, plus
+ * the read-only place ranking of candidate machines. */
 #include "command/native_command.h"
 #include "command/native_dev_job.h"
+#include "command/native_pair_common.h"
 #include "base/hex.h"
 #include "config/command_catalog.h"
 #include "native_dev_fleet_job.h"
@@ -65,6 +67,51 @@ static void fj_fail(struct zcl_command_reply *reply, const char *code, const cha
                            code, "validate", false, false, why, "dev.fleet.job");
 }
 
+/* transport is "ssh" (the default) or "tunnel"; anything else is refused
+ * before any other input is interpreted. */
+static bool fj_transport_mode(const struct json_value *in, bool *tunnel,
+                              struct zcl_command_reply *reply)
+{
+    const char *transport = fj_str(in, "transport");
+    if (!*transport || !strcmp(transport, "ssh")) *tunnel = false;
+    else if (!strcmp(transport, "tunnel")) *tunnel = true;
+    else {
+        fj_fail(reply, "INVALID_TRANSPORT", "transport must be ssh or tunnel");
+        return false;
+    }
+    return true;
+}
+
+/* bundle_sha256 (64 lowercase hex) is the content address of the exact
+ * commit: valid for a start, and on a dispatch only with the tunnel
+ * transport. A local start verifies it against this checkout. */
+static bool fj_bundle_input(const struct json_value *in, const char *op,
+                            const char *peer, bool automatic, bool tunnel,
+                            struct zcl_command_reply *reply)
+{
+    const char *bundle = fj_str(in, "bundle_sha256");
+    uint8_t raw[32];
+    if (!*bundle) return true;
+    if (strlen(bundle) != 64 || !zcl_hex_decode_lower(bundle, raw, sizeof raw)) {
+        fj_fail(reply, "INVALID_INPUT", "bundle_sha256 must be 64 lowercase hex");
+        return false;
+    }
+    if (strcmp(op, "start")) {
+        fj_fail(reply, "INVALID_INPUT", "bundle_sha256 is only valid when starting");
+        return false;
+    }
+    if (!tunnel && (*peer || automatic)) {
+        fj_fail(reply, "INVALID_INPUT", "bundle_sha256 needs the tunnel transport on a dispatch");
+        return false;
+    }
+    return true;
+}
+
+static bool fj_wants_tunnel(const struct json_value *in)
+{
+    return !strcmp(fj_str(in, "transport"), "tunnel");
+}
+
 static bool fj_check_source(const char *cwd, const char *head)
 {
     const char *rev[] = {"git", "rev-parse", "HEAD", NULL};
@@ -120,25 +167,34 @@ static const char *fj_make_goal(const char *task)
     return NULL;
 }
 
+static bool fj_bundle_matches(const char *cwd, const char *head, const char *bundle)
+{
+    char digest[65];
+    return !*bundle || (zcl_fleet_job_bundle_digest(cwd, head, digest) && !strcmp(digest, bundle));
+}
+
 static void fj_local_start(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply, const char *cwd,
                            const char *head, const char *task, const char *group, bool no_cache)
 {
+    const char *bundle = fj_str(request->input, "bundle_sha256");
     if (!fj_check_source(cwd, head)) { fj_fail(reply, "SOURCE_MISMATCH", "HEAD differs or tracked files are dirty"); return; }
+    if (!fj_bundle_matches(cwd, head, bundle)) {
+        fj_fail(reply, "BUNDLE_MISMATCH", "the source bundle digest does not match this checkout at the expected head"); return;
+    }
     struct json_value input, args; json_init(&input); json_set_object(&input);
     json_init(&args); json_set_array(&args);
     bool ok = fj_add_arg(&args, "devbuild") && fj_add_arg(&args, "--wait") && fj_add_arg(&args, "make");
     if (!strcmp(task, "test")) ok = ok && fj_test_args(&args, group, no_cache);
-    else {
-        const char *goal = fj_make_goal(task);
-        ok = ok && goal && fj_add_arg(&args, goal);
-    }
+    else { const char *goal = fj_make_goal(task); ok = ok && goal && fj_add_arg(&args, goal); }
     ok = ok && json_push_kv(&input, "argv", &args) && json_push_kv_str(&input, "cwd", cwd);
     json_free(&args);
     if (!ok) { json_free(&input); fj_fail(reply, "JOB_INPUT_FAILED", "could not construct job"); return; }
-    fj_job_invoke(request, &input, reply, "dev.loop.job.start",
-                  zcl_native_handle_dev_job_start);
-    if (reply->status == ZCL_COMMAND_STATUS_PASSED) (void)json_push_kv_str(&reply->data, "preflight_head", head);
+    fj_job_invoke(request, &input, reply, "dev.loop.job.start", zcl_native_handle_dev_job_start);
+    if (reply->status == ZCL_COMMAND_STATUS_PASSED) {
+        (void)json_push_kv_str(&reply->data, "preflight_head", head);
+        if (*bundle) (void)json_push_kv_str(&reply->data, "bundle_sha256", bundle);
+    }
     json_free(&input);
 }
 
@@ -162,7 +218,7 @@ static bool fj_remote_state(const char *op, const char *state)
 }
 
 static bool fj_remote_valid(const struct json_value *root, const char *op,
-                            const char *head, const char *id)
+                            const char *head, const char *id, const char *bundle)
 {
     const struct json_value *v = json_get(root, "ok");
     const struct json_value *data = json_get(root, "data");
@@ -172,6 +228,7 @@ static bool fj_remote_valid(const struct json_value *root, const char *op,
         strcmp(fj_str(root, "command"), "dev.fleet.job") ||
         !fj_token(fj_str(data, "job_id"), 64) || !fj_remote_state(op, fj_str(data, "state")))
         return false;
+    if (*bundle && strcmp(fj_str(data, "bundle_sha256"), bundle)) return false;
     return !strcmp(op, "start") ? !strcmp(fj_str(data, "preflight_head"), head)
                                 : !strcmp(fj_str(data, "job_id"), id);
 }
@@ -221,15 +278,24 @@ static bool fj_peer_data(struct json_value *out, const struct json_value *data,
            (!placement || json_push_kv(out, "placement", placement));
 }
 
+/* The receipt facts a dispatch binds: the transport that carried the job
+ * and, on the tunnel lane, the exact task, group and source bundle. */
+struct fj_receipt {
+    const char *transport; /* "ssh" or "tunnel" */
+    const char *task;      /* "" when the receipt does not bind it */
+    const char *group;     /* "" when absent */
+    const char *bundle;    /* "" when no content address was used */
+};
+
 static bool fj_peer_followup(struct zcl_command_reply *reply, const char *op,
-                             const char *peer, const char *slot)
+                             const char *peer, const char *slot, bool tunnel)
 {
     const char *state = fj_str(&reply->data, "state");
     if (strcmp(op, "start") && strcmp(state, "running")) return true;
     char input[512];
     int n = snprintf(input, sizeof input,
-        "{\"operation\":\"wait\",\"peer\":\"%s\",\"peer_binary\":\"%s\",\"job_id\":\"%s\"}",
-        peer, slot, fj_str(&reply->data, "job_id"));
+        "{\"operation\":\"wait\",\"peer\":\"%s\",\"peer_binary\":\"%s\",\"job_id\":\"%s\"%s}",
+        peer, slot, fj_str(&reply->data, "job_id"), tunnel ? ",\"transport\":\"tunnel\"" : "");
     if (n > 0 && (size_t)n < sizeof input &&
         zcl_command_reply_add_next(reply, "dev.fleet.job", input, "wait for this peer job")) return true;
     (void)json_push_kv_str(&reply->data, "next_unavailable",
@@ -253,23 +319,30 @@ static bool fj_dispatch_valid(const char *peer, const char *slot, const char *op
            (!no_cache || !strcmp(task, "test"));
 }
 
+static bool fj_bind_receipt_meta(struct json_value *data, const struct fj_receipt *meta)
+{
+    if (!json_push_kv_str(data, "transport", meta->transport)) return false;
+    if (*meta->task && (!json_push_kv_str(data, "task", meta->task) ||
+                        (*meta->group && !json_push_kv_str(data, "group", meta->group)))) return false;
+    return !*meta->bundle || json_push_kv_str(data, "bundle_sha256", meta->bundle);
+}
+
 static void fj_dispatch_reply(struct zcl_command_reply *reply, const char *output,
                               int rc, bool timed_out, const char *op,
                               const char *peer, const char *slot, const char *head,
-                              const char *id, const struct json_value *placement)
+                              const char *id, const struct fj_receipt *meta,
+                              const struct json_value *placement)
 {
     struct json_value root; json_init(&root);
     const char *start_json = strchr(output, '{');
     bool parsed = !timed_out && rc >= 0 && start_json && json_read(&root, start_json, strlen(start_json));
-    if (parsed && fj_remote_refused(reply, &root)) {
-        json_free(&root);
-        return;
-    }
-    bool ok = parsed && rc == 0 && fj_remote_valid(&root, op, head, id);
+    if (parsed && fj_remote_refused(reply, &root)) { json_free(&root); return; }
+    bool ok = parsed && rc == 0 && fj_remote_valid(&root, op, head, id, meta->bundle);
     if (ok) {
         json_free(&reply->data);
         ok = fj_peer_data(&reply->data, json_get(&root, "data"), peer, slot, placement) &&
-             fj_peer_followup(reply, op, peer, slot);
+             fj_bind_receipt_meta(&reply->data, meta) &&
+             fj_peer_followup(reply, op, peer, slot, !strcmp(meta->transport, "tunnel"));
     }
     if (!ok)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
@@ -325,8 +398,9 @@ static void fj_remote(struct zcl_command_reply *reply, const char *peer,
     else
 #endif
         rc = zcl_spawn_capture_observed(argv, output, sizeof output, 250000, &timed_out);
+    struct fj_receipt meta = {"ssh", "", "", ""};
     fj_dispatch_reply(reply, output, rc, timed_out, op, peer, slot, head,
-                      id, placement);
+                      id, &meta, placement);
 }
 
 static bool fj_start_valid(const char *cwd, const char *head, const char *task,
@@ -337,6 +411,70 @@ static bool fj_start_valid(const char *cwd, const char *head, const char *task,
     if (strcmp(task, "test")) return !*group;
     char full[ZCL_TEST_GROUP_FULL_MAX];
     return fj_token(group, 95) && zcl_test_group_resolve_exact(group, full);
+}
+
+/* The zero-SSH dispatch: the typed job request rides the paired PSK
+ * device-host tunnel through the local product binary's mesh terminal
+ * connect, which runs the far slot in the peer's confined terminal hub.
+ * No ssh binary is invoked, and the active pairing route is verified
+ * before anything is dispatched. */
+static void fj_tunnel(struct zcl_command_reply *reply, const char *peer,
+                      const char *slot, const char *op, const char *cwd,
+                      const char *head, const char *task, const char *group,
+                      const char *bundle, const char *id, int64_t timeout,
+                      bool no_cache, const struct json_value *placement)
+{
+    struct fj_receipt meta = {"tunnel", task, group, bundle};
+    char route[PAIR_PATH_MAX], key[PAIR_PATH_MAX];
+    char carrier[1024], exec[2016];
+    char a[PAIR_PATH_MAX + 16], b[PAIR_PATH_MAX + 16], c[80], d[2048];
+    char output[65536] = {0};
+    const char *argv[10];
+    size_t n = 0;
+    bool timed_out = false;
+    int rc = -1;
+    if (!fj_dispatch_valid(peer, slot, op, cwd, head, task, group, id,
+                           timeout, no_cache)) {
+        fj_fail(reply, "INVALID_INPUT", "invalid remote job arguments");
+        return;
+    }
+    if (!zcl_fleet_job_tunnel_route(peer, route, sizeof route)) {
+        fj_fail(reply, "TUNNEL_PEER_UNPAIRED",
+                "no active pairing route names that peer; pair the machines first");
+        return;
+    }
+    if (!zcl_fleet_job_tunnel_exec(exec, sizeof exec, slot, op, cwd, head, task,
+                                   group, bundle, id, timeout, no_cache)) {
+        fj_fail(reply, "INVALID_INPUT", "the tunnel job request exceeds the carrier budget");
+        return;
+    }
+    if (!zcl_fleet_job_tunnel_carrier(carrier, sizeof carrier) ||
+        !zcl_fleet_job_tunnel_key(route, key, sizeof key)) {
+        fj_fail(reply, "TUNNEL_CARRIER_UNAVAILABLE",
+                "the local tunnel carrier or the peer route could not be resolved");
+        return;
+    }
+    snprintf(a, sizeof a, "--key_file=%s", key);
+    snprintf(b, sizeof b, "--route_input=%s", route);
+    snprintf(c, sizeof c, "--name=%s", peer);
+    snprintf(d, sizeof d, "--exec=%s", exec);
+    argv[n++] = carrier; argv[n++] = "ops"; argv[n++] = "mesh"; argv[n++] = "terminal";
+    argv[n++] = "connect"; argv[n++] = a; argv[n++] = b; argv[n++] = c; argv[n++] = d;
+    argv[n] = NULL;
+#if defined(ZCL_TESTING)
+    if (fj_transport) rc = fj_transport(argv, output, sizeof output, 250000, &timed_out);
+    else
+#endif
+    {
+        if (!zcl_fleet_job_tunnel_key_available(key)) {
+            fj_fail(reply, "TUNNEL_KEY_UNAVAILABLE",
+                    "the peer's terminal key is missing beside its route file");
+            return;
+        }
+        rc = zcl_spawn_capture_observed(argv, output, sizeof output, 250000, &timed_out);
+    }
+    fj_dispatch_reply(reply, output, rc, timed_out, op, peer, slot, head,
+                      id, &meta, placement);
 }
 
 static bool fj_host_alnum(unsigned char c)
@@ -926,7 +1064,11 @@ static void fj_auto_start(const struct zcl_command_request *request,
                                    "PLACE_REPLY_FAILED", "start", true, false,
                                    "job started but placement summary could not be attached", "dev.fleet.job");
     } else {
-        fj_remote(reply, m->target, m->slot, "start", cwd, head, task, group, "", 60, no_cache, &summary);
+        if (fj_wants_tunnel(request->input))
+            fj_tunnel(reply, m->target, m->slot, "start", cwd, head, task, group,
+                      fj_str(request->input, "bundle_sha256"), "", 60, no_cache, &summary);
+        else
+            fj_remote(reply, m->target, m->slot, "start", cwd, head, task, group, "", 60, no_cache, &summary);
     }
     json_free(&summary);
 }
@@ -936,7 +1078,7 @@ static bool fj_input_shape(const struct json_value *input)
 {
     static const char *const strings[] = {
         "operation", "peer", "peer_binary", "cwd", "expected_head", "task",
-        "group", "job_id", "required_arch"
+        "group", "job_id", "required_arch", "transport", "bundle_sha256"
     };
     if (!input || input->type != JSON_OBJ) return false;
     for (size_t i = 0; i < sizeof strings / sizeof strings[0]; i++) {
@@ -1005,34 +1147,41 @@ static void fj_start(const struct zcl_command_request *request, struct zcl_comma
         return;
     }
     if (automatic) fj_auto_start(request, reply, slot, cwd, head, task, group, no_cache);
-    else if (*peer) fj_remote(reply, peer, slot, "start", cwd, head, task, group, "", 60, no_cache, NULL);
+    else if (*peer) {
+        if (fj_wants_tunnel(request->input))
+            fj_tunnel(reply, peer, slot, "start", cwd, head, task, group,
+                      fj_str(request->input, "bundle_sha256"), "", 60, no_cache, NULL);
+        else fj_remote(reply, peer, slot, "start", cwd, head, task, group, "", 60, no_cache, NULL);
+    }
     else fj_local_start(request, reply, cwd, head, task, group, no_cache);
+}
+
+static void fj_handle_wait(const struct zcl_command_request *request,
+                           struct zcl_command_reply *reply, const char *peer,
+                           const char *slot, bool tunnel)
+{
+    const char *id = fj_str(request->input, "job_id");
+    const struct json_value *tv = json_get(request->input, "timeout_s");
+    int64_t timeout = tv ? json_get_int(tv) : 60;
+    if (!fj_wait_valid(id, timeout)) { fj_fail(reply, "INVALID_INPUT", "invalid job id or timeout"); return; }
+    if (!*peer) { fj_local_wait(request, reply, id, timeout); return; }
+    if (tunnel) fj_tunnel(reply, peer, slot, "wait", "", "", "", "", "", id, timeout, false, NULL);
+    else fj_remote(reply, peer, slot, "wait", "", "", "", "", id, timeout, false, NULL);
 }
 
 void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *request,
                                      struct zcl_command_reply *reply)
 {
     if (!reply) return;
-    if (!request || !fj_input_shape(request->input)) {
-        fj_fail(reply, "INVALID_INPUT", "invalid input field shape"); return;
-    }
+    if (!request || !fj_input_shape(request->input)) { fj_fail(reply, "INVALID_INPUT", "invalid input field shape"); return; }
     const struct json_value *in = request->input;
-    const char *op = fj_str(in, "operation"), *peer = fj_str(in, "peer"), *slot = fj_str(in, "peer_binary");
-    const char *task = fj_str(in, "task");
-    bool automatic = !strcmp(op, "start") && !strcmp(peer, "auto");
-    if (!fj_operation_valid(in, op, task, automatic, reply)) return;
+    const char *op = fj_str(in, "operation"), *peer = fj_str(in, "peer"), *slot = fj_str(in, "peer_binary"), *task = fj_str(in, "task");
+    bool automatic = !strcmp(op, "start") && !strcmp(peer, "auto"), tunnel = false;
+    if (!fj_transport_mode(in, &tunnel, reply)) return;
+    if (tunnel && !strcmp(op, "place")) { fj_fail(reply, "INVALID_INPUT", "transport is only valid when dispatching a job"); return; }
+    if (!fj_operation_valid(in, op, task, automatic, reply) || !fj_bundle_input(in, op, peer, automatic, tunnel, reply)) return;
     if (!strcmp(op, "place")) { fj_place(request, reply); return; }
-    if (!automatic && !fj_peer_valid(peer, slot)) {
-        fj_fail(reply, "INVALID_INPUT", "invalid peer or executable path"); return;
-    }
-    if (!strcmp(op, "wait")) {
-        const char *id = fj_str(in, "job_id");
-        const struct json_value *tv = json_get(in, "timeout_s");
-        int64_t timeout = tv ? json_get_int(tv) : 60;
-        if (!fj_wait_valid(id, timeout)) { fj_fail(reply, "INVALID_INPUT", "invalid job id or timeout"); return; }
-        if (*peer) fj_remote(reply, peer, slot, op, "", "", "", "", id, timeout, false, NULL);
-        else fj_local_wait(request, reply, id, timeout);
-        return;
-    }
+    if (!automatic && !fj_peer_valid(peer, slot)) { fj_fail(reply, "INVALID_INPUT", "invalid peer or executable path"); return; }
+    if (!strcmp(op, "wait")) { fj_handle_wait(request, reply, peer, slot, tunnel); return; }
     fj_start(request, reply, peer, slot, task, automatic);
 }

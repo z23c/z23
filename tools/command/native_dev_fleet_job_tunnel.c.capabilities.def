@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_fleet_job_tunnel.c", CAP_FS_READ, "Reads owner-only mesh terminal key path, active pairing route state, and git commit metadata for zero-SSH tunnel fleet job dispatch")

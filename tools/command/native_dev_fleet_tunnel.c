@@ -1,11 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The operator's five `z23 dev fleet tunnel` leaves. Each is a
- * bounded envelope over one node RPC: the listeners, the loopback dial and
- * the allow table all live in the node (engine/composition/src/
- * mesh_tunnel.c), and nothing here decides anything the node has not
- * already decided. A refusal arrives as the tunnel's own named token and
- * is surfaced unchanged, so the operator reads the same word the code
- * used. */
+ * purpose: Start a TCP tunnel listener with `z23 dev fleet tunnel open`.
+ * Open, close, list, allow and deny each call one node RPC. The listeners,
+ * loopback dial and allow table live in engine/composition/src/mesh_tunnel.c.
+ * These commands surface the node's refusal tokens unchanged. */
 
 #include "command/native_dev_fleet.h"
 #include "command/native_command.h"

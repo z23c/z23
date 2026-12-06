@@ -665,6 +665,372 @@ _test_next:;
     return failures;
 }
 
+/* ── transport=tunnel: the zero-SSH dispatch lane ──────────────────────
+ * The spawn seam sees the mesh terminal connect carrier argv (never ssh);
+ * the route seam answers for peers that hold an active pairing. */
+
+static unsigned fjt_tunnel_calls;
+static unsigned fjt_route_calls;
+static bool fjt_tunnel_ssh_seen;
+static bool fjt_far_bundle_ok = true;
+static bool fjt_far_bundle_absent;
+static bool fjt_far_head_ok = true;
+static const char fjt_tunnel_head[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char fjt_wrong_head[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static const char fjt_wrong_bundle[] =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+static const char fjt_sent_bundle[] =
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+static bool fjt_tunnel_argv_ok(const char *const argv[])
+{
+    static const char *const exact[] = { "ops", "mesh", "terminal", "connect" };
+    static const char *const prefs[] = { "--key_file=", "--route_input=", "--name=", "--exec=" };
+    if (!argv[0] || !strcmp(argv[0], "ssh") || argv[9]) return false;
+    for (size_t i = 0; i < 4; i++) {
+        if (!argv[i + 1] || strcmp(argv[i + 1], exact[i])) return false;
+        if (!argv[i + 5] || strncmp(argv[i + 5], prefs[i], strlen(prefs[i]))) return false;
+    }
+    return true;
+}
+
+static int fjt_tunnel_transport(const char *const argv[], char *out, size_t cap,
+                                int timeout_ms, bool *timed_out)
+{
+    char sent[80] = "", bundle_json[96] = "";
+    const char *exec, *at;
+    (void)timeout_ms;
+    *timed_out = false;
+    ++fjt_tunnel_calls;
+    if (argv[0] && !strcmp(argv[0], "ssh")) fjt_tunnel_ssh_seen = true;
+    /* The carrier is the local product binary running mesh terminal
+     * connect; the far command rides inside the --exec JSON word. */
+    if (!fjt_tunnel_argv_ok(argv)) return -1;
+    exec = argv[8] + 7;
+    if (!strstr(exec, "\"dev\",\"fleet\",\"job\"")) return -1;
+    at = strstr(exec, "--bundle_sha256=");
+    if (at && strlen(at + 16) >= 64) {
+        memcpy(sent, at + 16, 64);
+        sent[64] = 0;
+    }
+    if (*sent && !fjt_far_bundle_absent)
+        snprintf(bundle_json, sizeof bundle_json, ",\"bundle_sha256\":\"%s\"",
+                 fjt_far_bundle_ok ? sent : fjt_wrong_bundle);
+    snprintf(out, cap,
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,"
+        "\"data\":{\"state\":\"started\",\"job_id\":\"job1\","
+        "\"preflight_head\":\"%s\"%s}}",
+        fjt_far_head_ok ? fjt_tunnel_head : fjt_wrong_head, bundle_json);
+    return 0;
+}
+
+static bool fjt_tunnel_route(const char *peer, char *route_file, size_t cap)
+{
+    ++fjt_route_calls;
+    if (strcmp(peer, "gpu24")) return false;
+    snprintf(route_file, cap, "/work/pair/%s-e1/client.json", peer);
+    return true;
+}
+
+static void fjt_tunnel_arm(void)
+{
+    fjt_tunnel_calls = 0;
+    fjt_route_calls = 0;
+    fjt_tunnel_ssh_seen = false;
+    fjt_far_bundle_ok = true;
+    fjt_far_bundle_absent = false;
+    fjt_far_head_ok = true;
+    zcl_fleet_job_set_test_transport(fjt_tunnel_transport);
+    zcl_fleet_job_set_test_tunnel_route(fjt_tunnel_route);
+}
+
+static int fjt_tunnel_positive(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job tunnel: auto start never invokes ssh and binds the receipt") {
+        struct fjt_call c;
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"start\",\"peer\":\"auto\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"transport\":\"tunnel\",\"bundle_sha256\":\"cccccccccccccccccccccccccccccccc"
+            "cccccccccccccccccccccccccccccccc\",\"task\":\"build\",\"candidates\":"
+            "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600},"
+            "{\"peer\":\"gpu24\",\"host_alias\":\"gpu24\",\"slot\":\"/opt/z23-dev\","
+            "\"reachable\":true,\"spare_cores_centi\":1800}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_tunnel_calls, 1);
+        ASSERT_EQ(fjt_route_calls, 1);
+        ASSERT(!fjt_tunnel_ssh_seen);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "peer")), "gpu24");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "peer_binary")), "/opt/z23-dev");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "transport")), "tunnel");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "task")), "build");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "preflight_head")), fjt_tunnel_head);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "bundle_sha256")), fjt_sent_bundle);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "state")), "started");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "job_id")), "job1");
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job tunnel: an explicit paired peer starts with the group bound") {
+        struct fjt_call c;
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"transport\":\"tunnel\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"test\",\"group\":\"dev_job\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_tunnel_calls, 1);
+        ASSERT_EQ(fjt_route_calls, 1);
+        ASSERT(!fjt_tunnel_ssh_seen);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "transport")), "tunnel");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "task")), "test");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "group")), "dev_job");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "preflight_head")), fjt_tunnel_head);
+        ASSERT(c.reply.next_count == 1);
+        struct json_value next;
+        json_init(&next);
+        ASSERT(json_read(&next, c.reply.next[0].input_json, strlen(c.reply.next[0].input_json)));
+        ASSERT_STR_EQ(json_get_str(json_get(&next, "peer")), "gpu24");
+        ASSERT_STR_EQ(json_get_str(json_get(&next, "transport")), "tunnel");
+        json_free(&next);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job ssh: the receipt records the ssh transport for telemetry") {
+        struct fjt_call c;
+        fjt_transport_calls = 0;
+        zcl_fleet_job_set_test_transport(fjt_transport);
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"start\",\"peer\":\"auto\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"candidates\":"
+            "[{\"peer\":\"gpu24\",\"host_alias\":\"gpu24\",\"slot\":\"/opt/z23-dev\","
+            "\"reachable\":true,\"spare_cores_centi\":800}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_transport_calls, 1);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "peer")), "gpu24");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "transport")), "ssh");
+        fjt_end(&c);
+        zcl_fleet_job_set_test_transport(NULL);
+        PASS();
+    }
+_test_next:;
+    zcl_fleet_job_set_test_transport(NULL);
+    zcl_fleet_job_set_test_tunnel_route(NULL);
+    return failures;
+}
+
+static int fjt_tunnel_fail_closed(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job tunnel: an unknown transport is refused fail-closed") {
+        struct fjt_call c;
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"wait\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"job_id\":\"job1\",\"transport\":\"ftp\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "INVALID_TRANSPORT"));
+        ASSERT_EQ(fjt_tunnel_calls, 0);
+        ASSERT_EQ(fjt_route_calls, 0);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job tunnel: an unpaired peer refuses before any dispatch") {
+        struct fjt_call c;
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"start\",\"peer\":\"cpu-fast\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"transport\":\"tunnel\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "TUNNEL_PEER_UNPAIRED"));
+        ASSERT_EQ(fjt_route_calls, 1);
+        ASSERT_EQ(fjt_tunnel_calls, 0);
+        ASSERT(!c.reply.next_count);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job tunnel: bundle and transport input discipline fails closed") {
+        static const char *const inputs[] = {
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"bundle_sha256\":\"cccccccccccccccccccccccccccccccc"
+            "cccccccccccccccccccccccccccccccc\"}",
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"transport\":\"ssh\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"bundle_sha256\":\"cccccccccccccccccccccccccccccccc"
+            "cccccccccccccccccccccccccccccccc\"}",
+            "{\"operation\":\"wait\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"job_id\":\"job1\",\"transport\":\"tunnel\",\"bundle_sha256\":"
+            "\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}",
+            "{\"operation\":\"place\",\"transport\":\"tunnel\",\"candidates\":\"roster\"}",
+            "{\"operation\":\"start\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"bundle_sha256\":\"not-hex\"}",
+            "{\"operation\":\"start\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"bundle_sha256\":"
+            "\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\"}"
+        };
+        fjt_tunnel_arm();
+        bool refused = true;
+        for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+            struct fjt_call c;
+            ASSERT(fjt_begin(&c, inputs[i]));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            refused &= fjt_error(&c, "INVALID_INPUT");
+            fjt_end(&c);
+        }
+        ASSERT(refused);
+        ASSERT_EQ(fjt_tunnel_calls, 0);
+        PASS();
+    }
+
+    TEST("dev.fleet.job tunnel: a tampered receipt is refused fail-closed") {
+        struct fjt_call c;
+        static const char input[] =
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"transport\":\"tunnel\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"bundle_sha256\":\"cccccccccccccccccccccccccccccccc"
+            "cccccccccccccccccccccccccccccccc\"}";
+        fjt_tunnel_arm();
+        fjt_far_bundle_ok = false;
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status != ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(c.reply.error.code, "PEER_OUTCOME_UNKNOWN");
+        ASSERT(c.reply.error.mutated);
+        fjt_end(&c);
+
+        fjt_tunnel_arm();
+        fjt_far_bundle_absent = true;
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status != ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(c.reply.error.code, "PEER_OUTCOME_UNKNOWN");
+        fjt_end(&c);
+
+        fjt_tunnel_arm();
+        fjt_far_head_ok = false;
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status != ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(c.reply.error.code, "PEER_OUTCOME_UNKNOWN");
+        fjt_end(&c);
+        ASSERT(!fjt_tunnel_ssh_seen);
+        PASS();
+    }
+_test_next:;
+    zcl_fleet_job_set_test_transport(NULL);
+    zcl_fleet_job_set_test_tunnel_route(NULL);
+    return failures;
+}
+
+static bool fjt_commit_more(const char *root, char head[128])
+{
+    const char *commit[] = {"git", "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-q",
+                            "--allow-empty", "-m", "fixture2", NULL};
+    const char *rev[] = {"git", "rev-parse", "HEAD", NULL};
+    if (zcl_spawn_capture_in_dir_observed(commit, root, head, 128, 15000, NULL) ||
+        zcl_spawn_capture_in_dir_observed(rev, root, head, 128, 15000, NULL)) return false;
+    head[strcspn(head, "\r\n")] = '\0';
+    return true;
+}
+
+static int fjt_local_bundle(const char *root)
+{
+    int failures = 0;
+    TEST("dev.fleet.job bundle: a local start verifies the exact commit digest") {
+        char head1[128], head2[128], digest1[65], digest2[65];
+        struct zcl_dev_job_hooks hooks = { .launch = fjt_launch, .primary_checkout = root };
+        ASSERT(fjt_fixture_head(root, head1));
+        ASSERT(zcl_fleet_job_bundle_digest(root, head1, digest1));
+        ASSERT(fjt_commit_more(root, head2));
+        ASSERT(strcmp(head1, head2) != 0);
+        ASSERT(zcl_fleet_job_bundle_digest(root, head2, digest2));
+        ASSERT(strcmp(digest1, digest2) != 0);
+        zcl_dev_job_set_hooks(&hooks);
+        fjt_launch_calls = 0;
+
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c, "{\"operation\":\"start\",\"task\":\"lint\"}"));
+        ASSERT(json_push_kv_str(&c.input, "cwd", root));
+        ASSERT(json_push_kv_str(&c.input, "expected_head", head2));
+        ASSERT(json_push_kv_str(&c.input, "bundle_sha256", digest1));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "BUNDLE_MISMATCH"));
+        ASSERT_EQ(fjt_launch_calls, 0);
+        fjt_end(&c);
+
+        ASSERT(fjt_begin(&c, "{\"operation\":\"start\",\"task\":\"lint\"}"));
+        ASSERT(json_push_kv_str(&c.input, "cwd", root));
+        ASSERT(json_push_kv_str(&c.input, "expected_head", head2));
+        ASSERT(json_push_kv_str(&c.input, "bundle_sha256", digest2));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_launch_calls, 1);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "preflight_head")), head2);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "bundle_sha256")), digest2);
+        fjt_end(&c);
+
+        ASSERT(fjt_begin(&c, "{\"operation\":\"start\",\"task\":\"dev-bin\"}"));
+        ASSERT(json_push_kv_str(&c.input, "cwd", root));
+        ASSERT(json_push_kv_str(&c.input, "expected_head", head2));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_launch_calls, 2);
+        ASSERT(!json_get(&c.reply.data, "bundle_sha256"));
+        fjt_end(&c);
+        zcl_dev_job_set_hooks(NULL);
+        PASS();
+    }
+_test_next:;
+    zcl_dev_job_set_hooks(NULL);
+    return failures;
+}
+
+static int fjt_tunnel_bundle_place(void)
+{
+    int failures = 0;
+    char root[512];
+    struct fixture_env home = {0}, xdg = {0}, state = {0};
+    test_make_tmpdir(root, sizeof root, "fleet_job_bundle", "local");
+    if (!root[0] || !fixture_env_save(&home, "HOME") ||
+        !fixture_env_save(&xdg, "XDG_STATE_HOME") ||
+        !fixture_env_save(&state, "ZCL_STATE_ROOT") ||
+        setenv("HOME", root, 1) != 0 || setenv("XDG_STATE_HOME", root, 1) != 0 ||
+        setenv("ZCL_STATE_ROOT", root, 1) != 0) {
+        ++failures;
+        goto _test_next;
+    }
+    failures += fjt_local_bundle(root);
+_test_next:;
+    {
+        bool restored = fixture_env_restore(&home);
+        restored = fixture_env_restore(&xdg) && restored;
+        restored = fixture_env_restore(&state) && restored;
+        if (!restored) ++failures;
+    }
+    if (root[0]) (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 int test_dev_fleet_job(void);
 int test_dev_fleet_job(void)
 {
@@ -676,6 +1042,9 @@ int test_dev_fleet_job(void)
     failures += fjt_default_and_ties();
     failures += fjt_arch_visibility();
     failures += fjt_remote_rejects_unsafe_words();
+    failures += fjt_tunnel_positive();
+    failures += fjt_tunnel_fail_closed();
+    failures += fjt_tunnel_bundle_place();
     if (!failures) printf("test_dev_fleet_job: all passed\n");
     else printf("test_dev_fleet_job: %d FAILED\n", failures);
     return failures;

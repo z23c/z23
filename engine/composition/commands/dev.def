@@ -3435,34 +3435,26 @@ ZCL_COMMAND_DEV_READ(
 ZCL_COMMAND_DEV_COMMAND(
     "dev.fleet.job", "dev.fleet", "",
     "Start, observe or place a typed development job on an SSH peer",
-    "Accepts build, dev-bin, lint, lint-fast-preflight or a registered test group. Authorized SSH "
-    "receivers validate the workspace and HEAD and use local admission. "
-    "For a test start, no_cache:true requests uncached execution. "
-    "operation=place is read-only: candidates=roster discovers live roster "
-    "vitals; otherwise candidates (a JSON array or JSON text "
-    "of 1..16 fleet.vitals.table-shaped rows: peer or label, optional "
-    "peer_binary or slot, reachable, spare_cores_centi required only from "
-    "a reachable, routed row, optional jobs_running, jobs_queued, "
-    "mem_avail_mib, rtt_ms, no_route or source no_route, arch, integer "
-    "gpu_count and gpu_vram_mb, and boolean gpu_available; others ignored) "
-    "is refused wholesale as INVALID_CANDIDATES when "
-    "any row is malformed, then filtered honestly (no_route, "
-    "unreachable, arch_mismatch when required_arch is given and the row "
-    "arch differs or is missing, insufficient_memory below 512 MiB, no_gpu "
-    "when require_gpu or min_vram_mb is set, and insufficient_vram) and "
-    "scored in integer arithmetic: max(spare_cores_centi,0) - "
-    "jobs_queued*100 - min(rtt_ms/5,500), ties broken by spare cores, "
-    "queue depth, rtt and input order. The reply ranks every candidate "
-    "best-first with its score or exact exclude_reason and selects the "
-    "machine expected to finish soonest; without GPU constraints, no "
-    "eligible row answers ok with selected null and advice. "
-    "Start with peer=auto ranks candidates or roster vitals. For place and "
-    "automatic start, include_local:true admits the live local roster row. "
-    "An automatic start runs locally when that row wins."
-    " NO_ELIGIBLE_PEER starts nothing. "
+    "Accepts build, dev-bin, lint, lint-fast-preflight or a registered test "
+    "group. Authorized receivers validate workspace and HEAD and use local "
+    "admission. no_cache:true skips test cache. operation=place is read-only: "
+    "candidates=roster reads live roster vitals; else candidates (1..16 "
+    "fleet.vitals.table JSON rows: peer/label, optional peer_binary/slot, "
+    "reachable, spare_cores_centi on routed rows, jobs_running/queued, "
+    "mem_avail_mib, rtt_ms, no_route, arch, gpu fields) rejects malformed rows "
+    "as INVALID_CANDIDATES, filters (no_route, unreachable, arch_mismatch, "
+    "insufficient_memory <512 MiB, no_gpu, insufficient_vram), scores "
+    "max(spare_cores_centi,0)-jobs_queued*100-min(rtt_ms/5,500), and ranks "
+    "best-first (without GPU constraints, no eligible row returns selected "
+    "null). peer=auto ranks candidates or roster; include_local:true admits "
+    "the local row and runs locally when it wins; NO_ELIGIBLE_PEER starts "
+    "nothing. transport=tunnel dispatches zero-SSH via the peer mesh terminal "
+    "hub (TUNNEL_PEER_UNPAIRED if unpaired). bundle_sha256 (64 lower hex, "
+    "tunnel start) verifies commit content (BUNDLE_MISMATCH); receipt binds "
+    "transport, task and group. "
     "Results are observations, not source-identity proof receipts.", 8192,
     "fleet,job,build,test,lint,place", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
-    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch,require_gpu,min_vram_mb,include_local", "",
+    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch,require_gpu,min_vram_mb,include_local,transport,bundle_sha256", "",
     "z23-dev dev fleet job --operation=start --task=lint --cwd=/worktree --expected_head=<sha>",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
