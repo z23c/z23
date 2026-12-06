@@ -176,15 +176,17 @@ enum zswap_ceremony_error zswap_accept_validate(
         return ZSWAP_CEREMONY_ERR_VERSION;
     if (!zcl_bytes_any_set(accept->quote_root, 32))
         return ZSWAP_CEREMONY_ERR_ROOT_ZERO;
-    if (zswap_buyer_accept_validate(&accept->buyer) != ZSWAP_ASSEMBLY_OK)
+    if (accept->buyer.fee_sats > (uint64_t)INT64_MAX ||
+        zswap_buyer_accept_validate(&accept->buyer) != ZSWAP_ASSEMBLY_OK)
         return ZSWAP_CEREMONY_ERR_ACCEPT;
     return ZSWAP_CEREMONY_OK;
 }
 
 size_t zswap_accept_wire_size(const struct zswap_accept_v1 *accept)
 {
-    return ACCEPT_FIXED_BYTES +
-           zswap_buyer_accept_serialized_size(&accept->buyer);
+    if (!accept) return 0;
+    size_t body = zswap_buyer_accept_serialized_size(&accept->buyer);
+    return body == 0 ? 0 : ACCEPT_FIXED_BYTES + body;
 }
 
 enum zswap_ceremony_error zswap_accept_encode(
@@ -329,8 +331,9 @@ enum zswap_ceremony_error zswap_partial_validate(
 
 size_t zswap_partial_wire_size(const struct zswap_partial_v1 *partial)
 {
-    return PARTIAL_FIXED_BYTES +
-           zswap_seller_accept_serialized_size(&partial->seller);
+    if (!partial) return 0;
+    size_t body = zswap_seller_accept_serialized_size(&partial->seller);
+    return body == 0 ? 0 : PARTIAL_FIXED_BYTES + body;
 }
 
 enum zswap_ceremony_error zswap_partial_encode(
@@ -527,7 +530,7 @@ static enum zswap_ceremony_error zswap_ceremony_check_tx_shape(
         return ZSWAP_CEREMONY_ERR_TERMS;
 
     /* Inputs: the seller's token input leads, then the sorted buyer list. */
-    if (assembly->seller_input_count != 1 ||
+    if (!tx->vin || !tx->vout || assembly->seller_input_count != 1 ||
         assembly->buyer_input_count != buyer->num_inputs ||
         tx->num_vin != 1 + buyer->num_inputs)
         return ZSWAP_CEREMONY_ERR_TERMS;
@@ -565,6 +568,9 @@ static enum zswap_ceremony_error zswap_ceremony_check_input_prevouts(
         tx->vin[0].prevout.n != seller->token_input.vout)
         return ZSWAP_CEREMONY_ERR_TERMS;
     for (size_t i = 0; i < buyer->num_inputs; i++) {
+        if (zswap_ceremony_input_outpoint_cmp(&sorted[i], &seller->token_input) == 0 ||
+            (i > 0 && zswap_ceremony_input_outpoint_cmp(&sorted[i], &sorted[i - 1]) == 0))
+            return ZSWAP_CEREMONY_ERR_TERMS;
         if (memcmp(tx->vin[1 + i].prevout.hash.data, sorted[i].txid, 32) != 0 ||
             tx->vin[1 + i].prevout.n != sorted[i].vout)
             return ZSWAP_CEREMONY_ERR_TERMS;
@@ -1122,7 +1128,7 @@ enum zswap_ceremony_error zswap_ceremony_buyer_verify_partial(
 
 bool zswap_ceremony_all_inputs_signed(const struct transaction *tx)
 {
-    if (!tx || tx->num_vin == 0) return false;
+    if (!tx || !tx->vin || tx->num_vin == 0) return false;
     for (size_t i = 0; i < tx->num_vin; i++)
         if (tx->vin[i].script_sig.size == 0)
             return false;

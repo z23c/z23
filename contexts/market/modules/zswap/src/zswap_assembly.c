@@ -163,6 +163,7 @@ static bool sort_inputs(struct zswap_swap_input *inputs, size_t n)
 
 size_t zswap_buyer_accept_serialized_size(const struct zswap_buyer_accept *b)
 {
+    if (zswap_buyer_accept_validate(b) != ZSWAP_ASSEMBLY_OK) return 0;
     size_t total = 1 + 2 * ZSWAP_ADDRESS_FIELD_BYTES + 8 + 8;
     for (size_t i = 0; i < b->num_inputs; i++)
         total += input_serialized_size(&b->inputs[i]);
@@ -171,6 +172,7 @@ size_t zswap_buyer_accept_serialized_size(const struct zswap_buyer_accept *b)
 
 size_t zswap_seller_accept_serialized_size(const struct zswap_seller_accept *s)
 {
+    if (zswap_seller_accept_validate(s) != ZSWAP_ASSEMBLY_OK) return 0;
     return input_serialized_size(&s->token_input) +
            2 * ZSWAP_ADDRESS_FIELD_BYTES + 8;
 }
@@ -560,11 +562,20 @@ void zswap_assembly_free(struct zswap_assembly *assembly)
     memset(assembly, 0, sizeof(*assembly));
 }
 
+static bool transaction_arrays_present(const struct transaction *tx)
+{
+    return (tx->num_vin == 0 || tx->vin) &&
+           (tx->num_vout == 0 || tx->vout) &&
+           (tx->num_joinsplit == 0 || tx->v_joinsplit) &&
+           (tx->num_shielded_spend == 0 || tx->v_shielded_spend) &&
+           (tx->num_shielded_output == 0 || tx->v_shielded_output);
+}
+
 bool zswap_assembly_tx_serialize(const struct transaction *tx,
                                  uint8_t *out, size_t out_cap,
                                  size_t *out_len)
 {
-    if (!tx || !out || !out_len) return false;
+    if (!tx || !out || !out_len || !transaction_arrays_present(tx)) return false;
     struct byte_stream s;
     stream_init(&s, 512);
     bool ok = transaction_serialize(tx, &s) && !s.error;
@@ -589,7 +600,8 @@ bool zswap_assembly_input_sighash(const struct transaction *tx,
                                   uint8_t out[32])
 {
     if (!tx || !script_pub_key || !out) return false;
-    if (input_index >= tx->num_vin) return false;
+    if (input_index >= tx->num_vin || !transaction_arrays_present(tx))
+        return false;
     if (script_len == 0 || script_len > MAX_SCRIPT_SIZE) return false;
 
     struct script script_code;

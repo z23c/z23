@@ -57,15 +57,7 @@
 #define ZSC_BUYER_IN_A_VALUE 150000000LL
 #define ZSC_BUYER_IN_B_VALUE 50000000LL
 
-/* Pinned golden vectors for the fixture below (sealed ad: net[i]=0xA0+i,
- * ed25519 seed 0x11, token[i]=0x40+i, nonce ZSC_NONCE, token_amount
- * ZSC_TOKEN_AMOUNT, zcl_amount ZSC_ZCL_AMOUNT, issued/expires ZSC_ISSUED/
- * ZSC_EXPIRES; seller key 0x31 (recv) / 0x32 (change), buyer key 0x42
- * (recv+inputs) / 0x43 (change); seller input txid[i]=0x30+i vout 2 value
- * 10000; buyer inputs txid[i]=0x50+i vout 1 value 150000000 and
- * txid[i]=0x60+i vout 0 value 50000000; fee ZSC_FEE_SATS; branch
- * ZSC_BRANCH_ID). Empty strings print the computed value and FAIL — a KAT
- * is never a hollow pass. */
+/* Pinned golden vectors for the deterministic fixture below. */
 #define ZSC_KAT_TX_HEX "0400008085202f8903303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000ffffffff505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f0100000000ffffffff606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f0000000000ffffffff050000000000000000376a04534c500001010453454e44205f5e5d5c5b5a595857565554535251504f4e4d4c4b4a4948474645444342414008000000000007a12022020000000000001976a91414db4138d56a2ecfb10881a9be394d9f321985b288ac40597307000000001976a9148320611ff032223c1f4bb1fbbd2291fd2b3f43d988acee240000000000001976a914e13e93c4d1c15865bfa3cd3295a5e45b2a075e8e88acb0417804000000001976a914331eb609f3aacffe680f86309d6b7470e7215b0c88ac00000000000000000000000000000000000000"
 #define ZSC_KAT_ASSEMBLY_ROOT_HEX "d62ba75743e52fcdd2c4b42c6f3a66deb18cf034d33394d6a8c1342a0e565c6b"
 #define ZSC_KAT_ACCEPT_WIRE_HEX "5a53574143500d0a0100e104ed1f04da7980152906ccd88775cf615ba0e3ebccf89f4acb41da7b7dacd802505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f0100000080d1f008000000001976a91414db4138d56a2ecfb10881a9be394d9f321985b288ac606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f0000000080f0fa02000000001976a91414db4138d56a2ecfb10881a9be394d9f321985b288ac74314b6d744247357976707a6f6534383745776e73736d52396e683935586a66336439000000000000000000000000000000000000000000000000000000000074314e587546786f4366674a714277326d4c5177544173386576424d59324d796f684800000000000000000000000000000000000000000000000000000000001027000000000000adea8b6800000000"
@@ -92,8 +84,6 @@ static bool zsc_kat_pin(const char *name, const char *expect, const char *got)
     }
     return strcmp(expect, got) == 0;
 }
-
-/* ── fixtures ──────────────────────────────────────────────────────── */
 
 /* A deterministic compressed secp256k1 key from a repeated byte. */
 static void zsc_key(struct privkey *key, uint8_t fill)
@@ -230,8 +220,6 @@ static bool zsc_assembly(struct zswap_quote_v1 *ad,
            zswap_assemble(ad, buyer, seller, out) == ZSWAP_ASSEMBLY_OK;
 }
 
-/* ── KAT ───────────────────────────────────────────────────────────── */
-
 static int t_kat(void)
 {
     int failures = 0;
@@ -296,7 +284,6 @@ static int t_kat(void)
     zsc_hex(partial_wire, partial_len, hex);
     ZSC_CHECK("kat: partial wire golden",
               zsc_kat_pin("partial", ZSC_KAT_PARTIAL_WIRE_HEX, hex));
-
     /* Full ceremony: buyer verifies, signs his inputs, serializes the
      * broadcast-ready transaction. */
     struct zswap_partial_v1 partial_back;
@@ -330,7 +317,6 @@ static int t_kat(void)
     ZSC_CHECK("kat: final tx golden",
               zsc_kat_pin("final_tx", ZSC_KAT_FINAL_TX_HEX, hex));
     transaction_free(&final_tx);
-
     /* Byte-identical re-assembly: the whole point of the deterministic
      * assembler. */
     struct zswap_assembly again = {0};
@@ -349,8 +335,6 @@ static int t_kat(void)
     return failures;
 }
 
-/* ── canonical ordering ────────────────────────────────────────────── */
-
 static int t_ordering(void)
 {
     int failures = 0;
@@ -360,7 +344,6 @@ static int t_ordering(void)
     struct zswap_assembly assembly;
     ZSC_CHECK("order: fixture assembles",
               zsc_assembly(&ad, &buyer, &seller, &assembly));
-
     /* The fixture listed input B (txid 0x60..) before input A (txid 0x50..);
      * the assembled vin is the canonical sort: seller input, then A, then B. */
     uint8_t txid_a[32], txid_b[32];
@@ -372,7 +355,6 @@ static int t_ordering(void)
               assembly.tx.vin[1].prevout.n == 1 &&
               memcmp(assembly.tx.vin[2].prevout.hash.data, txid_b, 32) == 0 &&
               assembly.tx.vin[2].prevout.n == 0);
-
     /* Encode sorts a copy too: the wire is input-order independent. */
     struct zswap_buyer_accept sorted = buyer;
     struct zswap_swap_input tmp = sorted.inputs[0];
@@ -386,7 +368,6 @@ static int t_ordering(void)
               zswap_buyer_accept_serialize(&sorted, w2, sizeof(w2), &l2) ==
                   ZSWAP_ASSEMBLY_OK &&
               l1 == l2 && memcmp(w1, w2, l1) == 0);
-
     /* An unsorted WIRE is refused: swap the two 70-byte input records in a
      * full accept wire and decode must name INPUT_ORDER. */
     uint8_t quote_root[32];
@@ -412,7 +393,6 @@ static int t_ordering(void)
     ZSC_CHECK("order: unsorted wire refused",
               zswap_accept_decode(wire, wire_len, &back) ==
                   ZSWAP_CEREMONY_ERR_INPUT_ORDER);
-
     /* Duplicate outpoints are never canonical. */
     struct zswap_buyer_accept dup = buyer;
     dup.inputs[1] = dup.inputs[0];
@@ -427,8 +407,6 @@ static int t_ordering(void)
     return failures;
 }
 
-/* ── assembler money-math negatives ────────────────────────────────── */
-
 static int t_assembly_negatives(void)
 {
     int failures = 0;
@@ -439,7 +417,6 @@ static int t_assembly_negatives(void)
     ZSC_CHECK("neg: fixture assembles",
               zsc_assembly(&ad, &buyer, &seller, &assembly));
     zswap_assembly_free(&assembly);
-
     /* Insufficient buyer funds: inputs < price + fee. */
     struct zswap_buyer_accept x = buyer;
     x.inputs[0].value_sats = 1000;
@@ -470,7 +447,6 @@ static int t_assembly_negatives(void)
               assembly.vout_buyer_change == -1 &&
               assembly.tx.num_vout == 4);
     zswap_assembly_free(&assembly);
-
     /* A seller input under the dust it must carry. */
     struct zswap_seller_accept s = seller;
     s.token_input.value_sats = ZSWAP_TOKEN_DUST_ZAT - 1;
@@ -485,7 +461,6 @@ static int t_assembly_negatives(void)
                   ZSWAP_ASSEMBLY_OK &&
               assembly.vout_seller_change == -1);
     zswap_assembly_free(&assembly);
-
     /* A malformed address never reaches the assembler's outputs. */
     s = seller;
     memset(s.zcl_recv_address, 0, ZSWAP_ADDRESS_FIELD_BYTES);
@@ -493,7 +468,6 @@ static int t_assembly_negatives(void)
     ZSC_CHECK("neg: bad seller address",
               zswap_assemble(&ad, &buyer, &s, &assembly) ==
                   ZSWAP_ASSEMBLY_ERR_ADDRESS);
-
     /* The deadline IS the ad's expiry. */
     x = buyer;
     x.deadline_unix = ZSC_EXPIRES + 1;
@@ -505,7 +479,6 @@ static int t_assembly_negatives(void)
     ZSC_CHECK("neg: seller deadline mismatch",
               zswap_assemble(&ad, &buyer, &s, &assembly) ==
                   ZSWAP_ASSEMBLY_ERR_DEADLINE);
-
     /* Wrong token amount in the ad: token_amount 0 fails structural
      * validation before any assembly happens. */
     struct zswap_quote_v1 bad_ad = ad;
@@ -515,8 +488,6 @@ static int t_assembly_negatives(void)
                   ZSWAP_ASSEMBLY_ERR_AD);
     return failures;
 }
-
-/* ── wire codec negatives ──────────────────────────────────────────── */
 
 static int t_wire_negatives(void)
 {
@@ -561,7 +532,6 @@ static int t_wire_negatives(void)
                                   &rewire_len) == ZSWAP_CEREMONY_OK &&
               rewire_len == wire_len &&
               memcmp(rewire, wire, wire_len) == 0);
-
     /* Trailing byte / truncation / magic / version. */
     uint8_t long_wire[ZSWAP_ACCEPT_WIRE_MAX_BYTES + 1];
     memcpy(long_wire, wire, wire_len);
@@ -583,7 +553,6 @@ static int t_wire_negatives(void)
     ZSC_CHECK("wire: accept bad version rejected",
               zswap_accept_decode(bad, wire_len, &back) ==
                   ZSWAP_CEREMONY_ERR_VERSION);
-
     /* partial: build a real one, then attack the wire. */
     struct privkey seller_key;
     zsc_key(&seller_key, 0x31);
@@ -619,7 +588,6 @@ static int t_wire_negatives(void)
     ZSC_CHECK("wire: partial bad magic rejected",
               zswap_partial_decode(bad, pwire_len, &pback) ==
                   ZSWAP_CEREMONY_ERR_WIRE_MAGIC);
-
     /* SIGHASH_ALL only: the trailing signature byte is part of the signed
      * statement's meaning. */
     struct zswap_partial_v1 notall = partial;
@@ -646,7 +614,55 @@ static int t_wire_negatives(void)
     return failures;
 }
 
-/* ── ceremony flow + tamper matrix ─────────────────────────────────── */
+static int t_malformed_assembly(void)
+{
+    int failures = 0;
+    struct zswap_quote_v1 ad;
+    struct zswap_buyer_accept buyer;
+    struct zswap_seller_accept seller;
+    struct zswap_assembly a;
+    if (!zsc_assembly(&ad, &buyer, &seller, &a)) return 1;
+    struct zswap_assembly bad = a;
+    bad.tx.vin = NULL;
+    ZSC_CHECK("verify: missing inputs", zswap_ceremony_seller_verify_assembly(
+        &ad, &buyer, &seller, &bad, ZSC_NOW) == ZSWAP_CEREMONY_ERR_TERMS);
+    ZSC_CHECK("signed: missing inputs", !zswap_ceremony_all_inputs_signed(&bad.tx));
+    bad = a;
+    bad.tx.vout = NULL;
+    ZSC_CHECK("verify: missing outputs", zswap_ceremony_seller_verify_assembly(
+        &ad, &buyer, &seller, &bad, ZSC_NOW) == ZSWAP_CEREMONY_ERR_TERMS);
+    struct transaction missing[] = {a.tx, bad.tx, a.tx, a.tx, a.tx};
+    missing[0].vin = NULL;
+    missing[2].num_joinsplit = 1;
+    missing[3].num_shielded_spend = 1;
+    missing[4].num_shielded_output = 1;
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+        uint8_t buf[ZSC_TX_BUF_BYTES];
+        size_t len = 0;
+        ZSC_CHECK("serialize: missing transaction array",
+            !zswap_assembly_tx_serialize(&missing[i], buf, sizeof(buf), &len));
+        ZSC_CHECK("sighash: missing transaction array", !zswap_assembly_input_sighash(
+            &missing[i], 0, seller.token_input.script_pub_key, seller.token_input.script_len,
+            seller.token_input.value_sats, ZSC_BRANCH_ID, buf));
+    }
+    struct zswap_swap_input original_input = buyer.inputs[0];
+    struct outpoint original_prevout = a.tx.vin[2].prevout;
+    memcpy(buyer.inputs[0].txid, buyer.inputs[1].txid, 32);
+    buyer.inputs[0].vout = buyer.inputs[1].vout;
+    a.tx.vin[2].prevout = a.tx.vin[1].prevout;
+    ZSC_CHECK("verify: repeated buyer prevout", zswap_ceremony_seller_verify_assembly(
+        &ad, &buyer, &seller, &a, ZSC_NOW) == ZSWAP_CEREMONY_ERR_TERMS);
+    buyer.inputs[0] = original_input;
+    a.tx.vin[2].prevout = original_prevout;
+    memcpy(seller.token_input.txid, buyer.inputs[1].txid, 32);
+    seller.token_input.vout = buyer.inputs[1].vout;
+    a.tx.vin[0].prevout = a.tx.vin[1].prevout;
+    ZSC_CHECK("verify: shared seller and buyer prevout",
+        zswap_ceremony_seller_verify_assembly(
+            &ad, &buyer, &seller, &a, ZSC_NOW) == ZSWAP_CEREMONY_ERR_TERMS);
+    zswap_assembly_free(&a);
+    return failures;
+}
 
 static int t_ceremony(void)
 {
@@ -675,7 +691,6 @@ static int t_ceremony(void)
               zswap_ceremony_seller_build_partial(
                   &ad, &accept, &seller, &seller_key, ZSC_BRANCH_ID,
                   ZSC_NOW, &partial, NULL) == ZSWAP_CEREMONY_OK);
-
     /* Buyer verifies: half-signed tx comes back, seller input signed only. */
     struct transaction tx;
     ZSC_CHECK("flow: buyer verifies partial",
@@ -688,7 +703,6 @@ static int t_ceremony(void)
               tx.vin[2].script_sig.size == 0 &&
               !zswap_ceremony_all_inputs_signed(&tx));
     transaction_free(&tx);
-
     /* Tamper: accept naming a different ad root. */
     struct zswap_accept_v1 bad_accept = accept;
     bad_accept.quote_root[0] ^= 0x01;
@@ -697,7 +711,6 @@ static int t_ceremony(void)
               zswap_ceremony_seller_build_partial(
                   &ad, &bad_accept, &seller, &seller_key, ZSC_BRANCH_ID,
                   ZSC_NOW, &out, NULL) == ZSWAP_CEREMONY_ERR_QUOTE_ROOT);
-
     /* Tamper: seller's assembly_root does not match the accept tuple. */
     struct zswap_partial_v1 bad_partial = partial;
     bad_partial.assembly_root[0] ^= 0x01;
@@ -705,7 +718,6 @@ static int t_ceremony(void)
               zswap_ceremony_buyer_verify_partial(
                   &ad, &accept, &bad_partial, ZSC_BRANCH_ID, ZSC_NOW, &tx) ==
                   ZSWAP_CEREMONY_ERR_ASSEMBLY_ROOT);
-
     /* Tamper: flipped signature byte fails ECDSA verification. */
     bad_partial = partial;
     bad_partial.signature[2] ^= 0x01;
@@ -713,7 +725,6 @@ static int t_ceremony(void)
               zswap_ceremony_buyer_verify_partial(
                   &ad, &accept, &bad_partial, ZSC_BRANCH_ID, ZSC_NOW, &tx) ==
                   ZSWAP_CEREMONY_ERR_SIGNATURE);
-
     /* A pubkey not bound to the token input's script is KEY_MISMATCH even
      * with a self-consistent signature field. */
     bad_partial = partial;
@@ -727,14 +738,12 @@ static int t_ceremony(void)
               zswap_ceremony_buyer_verify_partial(
                   &ad, &accept, &bad_partial, ZSC_BRANCH_ID, ZSC_NOW, &tx) ==
                   ZSWAP_CEREMONY_ERR_KEY_MISMATCH);
-
     /* A different branch id changes the sighash: the seller's signature no
      * longer verifies. */
     ZSC_CHECK("flow: wrong branch id refused",
               zswap_ceremony_buyer_verify_partial(
                   &ad, &accept, &partial, 0x00000000U, ZSC_NOW, &tx) ==
                   ZSWAP_CEREMONY_ERR_SIGNATURE);
-
     /* A stale ceremony dies with the ad. */
     ZSC_CHECK("flow: expired ceremony refused",
               zswap_ceremony_buyer_verify_partial(
@@ -743,7 +752,6 @@ static int t_ceremony(void)
               zswap_ceremony_seller_build_partial(
                   &ad, &accept, &seller, &seller_key, ZSC_BRANCH_ID,
                   ZSC_EXPIRES, &out, NULL) == ZSWAP_CEREMONY_ERR_EXPIRED);
-
     /* Signing with a key that does not own the input is KEY_MISMATCH,
      * never a worthless signature. */
     ZSC_CHECK("flow: reassemble for wrong-key sign",
@@ -756,7 +764,6 @@ static int t_ceremony(void)
                   seller.token_input.value_sats, ZSC_BRANCH_ID,
                   &wrong_key) == ZSWAP_CEREMONY_ERR_KEY_MISMATCH);
     zswap_assembly_free(&assembly);
-
     /* Terms: a shortchanged assembly is un-signable. Flip the seller
      * payment down by one sat and seller_verify must name TERMS. */
     ZSC_CHECK("flow: good assembly passes terms",
@@ -783,8 +790,6 @@ static int t_ceremony(void)
     zswap_assembly_free(&assembly);
     return failures;
 }
-
-/* ── mutation-sweep gap tests ──────────────────────────────────────── */
 
 struct zsc_world {
     struct zswap_quote_v1 ad;
@@ -817,8 +822,6 @@ static void zsc_put_u64(uint8_t *p, uint64_t v)
 {
     for (size_t i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
-
-/* ── error strings ─────────────────────────────────────────────────── */
 
 static int t_error_strings(void)
 {
@@ -858,8 +861,6 @@ static int t_error_strings(void)
               past != NULL && strcmp(past, "unknown") == 0);
     return failures;
 }
-
-/* ── accept validate + encode edges ────────────────────────────────── */
 
 static int t_accept_validate(void)
 {
@@ -924,10 +925,16 @@ static int t_accept_encode_edges(void)
     ZSC_CHECK("ae: null out",
               zswap_accept_encode(&w.accept, NULL, sizeof(buf), &len) ==
                   ZSWAP_CEREMONY_ERR_NULL);
+    bad = w.accept;
+    bad.buyer.fee_sats = (uint64_t)INT64_MAX + 1;
+    ZSC_CHECK("ae: rejects fee above INT64_MAX",
+        zswap_accept_encode(&bad, buf, sizeof(buf), &len) == ZSWAP_CEREMONY_ERR_ACCEPT);
+    bad.buyer.num_inputs = ZSWAP_MAX_BUYER_INPUTS + 1;
+    ZSC_CHECK("ae: oversized input list has no wire size", zswap_accept_wire_size(&bad) == 0);
+    ZSC_CHECK("ae: null has no wire size", zswap_accept_wire_size(NULL) == 0 &&
+        zswap_buyer_accept_serialized_size(NULL) == 0);
     return failures;
 }
-
-/* ── partial validate + encode edges ───────────────────────────────── */
 
 static int t_partial_validate_roots(void)
 {
@@ -1070,10 +1077,12 @@ static int t_partial_encode_edges(void)
     ZSC_CHECK("pe: null out",
               zswap_partial_encode(&w.partial, NULL, sizeof(buf), &len) ==
                   ZSWAP_CEREMONY_ERR_NULL);
+    ZSC_CHECK("pe: null has no wire size", zswap_partial_wire_size(NULL) == 0 &&
+        zswap_seller_accept_serialized_size(NULL) == 0);
+    bad.seller.token_input.script_len = ZSWAP_MAX_INPUT_SCRIPT_BYTES + 1;
+    ZSC_CHECK("pe: oversized script has no wire size", zswap_partial_wire_size(&bad) == 0);
     return failures;
 }
-
-/* ── partial decode size boundaries ────────────────────────────────── */
 
 static int t_partial_decode_sizes(void)
 {
@@ -1081,7 +1090,6 @@ static int t_partial_decode_sizes(void)
     struct zsc_world w;
     ZSC_CHECK("pd: world builds", zsc_world_init(&w));
     if (failures) return failures;
-
     /* The smallest legal partial: a one-byte token script. */
     struct zswap_partial_v1 p = w.partial;
     p.seller.token_input.script_len = 1;
@@ -1094,7 +1102,6 @@ static int t_partial_decode_sizes(void)
     ZSC_CHECK("pd: minimal partial decodes",
               zswap_partial_decode(wire, len, &out) == ZSWAP_CEREMONY_OK &&
               out.seller.token_input.script_len == 1);
-
     /* One byte smaller: the script length byte (offset 118) says zero. */
     uint8_t shorter[ZSWAP_PARTIAL_WIRE_MAX_BYTES] = {0};
     memcpy(shorter, wire, len);
@@ -1104,7 +1111,6 @@ static int t_partial_decode_sizes(void)
     ZSC_CHECK("pd: one byte under the minimum is wire-size",
               zswap_partial_decode(shorter, len - 1, &out) ==
                   ZSWAP_CEREMONY_ERR_WIRE_SIZE);
-
     /* A short wire never reaches the field parser: a bad version behind
      * the magic must not be seen. */
     uint8_t stub[ZSWAP_PARTIAL_WIRE_MAX_BYTES] = {0};
@@ -1115,8 +1121,6 @@ static int t_partial_decode_sizes(void)
                   ZSWAP_CEREMONY_ERR_WIRE_SIZE);
     return failures;
 }
-
-/* ── accept decode: size, count and truncation boundaries ──────────── */
 
 static int t_accept_decode_sizes(void)
 {
@@ -1154,7 +1158,6 @@ static int t_accept_decode_sizes(void)
               zswap_accept_decode(NULL, 0, &out) == ZSWAP_CEREMONY_ERR_NULL);
     ZSC_CHECK("ad: null out",
               zswap_accept_decode(wire, len, NULL) == ZSWAP_CEREMONY_ERR_NULL);
-
     /* A single-input accept is legal. */
     struct zswap_accept_v1 one = w.accept;
     one.buyer.num_inputs = 1;
@@ -1173,7 +1176,6 @@ static int t_accept_decode_max(void)
     struct zsc_world w;
     ZSC_CHECK("am: world builds", zsc_world_init(&w));
     if (failures) return failures;
-
     /* The largest legal accept: 16 inputs with 128-byte scripts is exactly
      * ZSWAP_ACCEPT_WIRE_MAX_BYTES, and it must decode. */
     struct zswap_accept_v1 a = w.accept;
@@ -1238,8 +1240,6 @@ static int t_accept_decode_truncation(void)
     return failures;
 }
 
-/* ── accept decode: numeric field limits ───────────────────────────── */
-
 static enum zswap_ceremony_error zsc_decode_patched(const uint8_t *wire,
                                                     size_t len, size_t off,
                                                     uint64_t v)
@@ -1293,8 +1293,6 @@ static int t_accept_decode_limits(void)
     return failures;
 }
 
-/* ── accept decode: output wipe on refusal ─────────────────────────── */
-
 static int t_accept_decode_wipe(void)
 {
     int failures = 0;
@@ -1318,7 +1316,6 @@ static int t_accept_decode_wipe(void)
               zswap_accept_decode(bad, len, &out) ==
                   ZSWAP_CEREMONY_ERR_WIRE_MAGIC &&
               memcmp(&out, &zero_accept, sizeof(out)) == 0);
-
     /* Duplicate outpoint: record 1 overwritten with record 0. */
     memcpy(bad, wire, len);
     memcpy(bad + 43 + 70, bad + 43, 70);
@@ -1327,7 +1324,6 @@ static int t_accept_decode_wipe(void)
               zswap_accept_decode(bad, len, &out) ==
                   ZSWAP_CEREMONY_ERR_INPUT_ORDER &&
               memcmp(&out, &zero_accept, sizeof(out)) == 0);
-
     /* Fee past INT64_MAX: refused by the terms range check and wiped. */
     memcpy(bad, wire, len);
     zsc_put_u64(bad + len - 16, (uint64_t)INT64_MAX + 1);
@@ -1336,7 +1332,6 @@ static int t_accept_decode_wipe(void)
               zswap_accept_decode(bad, len, &out) ==
                   ZSWAP_CEREMONY_ERR_ACCEPT &&
               memcmp(&out, &zero_accept, sizeof(out)) == 0);
-
     /* Success: the inputs the wire did not carry stay zero. */
     static const struct zswap_swap_input zero_inputs[ZSWAP_MAX_BUYER_INPUTS] = {0};
     memset(&out, 0xa5, sizeof(out));
@@ -1347,8 +1342,6 @@ static int t_accept_decode_wipe(void)
                   0);
     return failures;
 }
-
-/* ── canonical input order across txid and vout ────────────────────── */
 
 /* A buyer accept whose two inputs carry the given outpoints. */
 static bool zsc_buyer_pair(struct zswap_buyer_accept *b,
@@ -1394,7 +1387,6 @@ static int t_accept_decode_order(void)
     int failures = 0;
     uint8_t wire[ZSWAP_ACCEPT_WIRE_MAX_BYTES] = {0};
     struct zswap_buyer_accept b;
-
     /* Same txid, vouts 1 and 256: the low vout byte alone would order them
      * the wrong way round, so the whole vout must compare. The scratch
      * words in front are all-ones so a stray read below the inputs would
@@ -1412,7 +1404,6 @@ static int t_accept_decode_order(void)
     ZSC_CHECK("ao: same-txid vouts 256 then 1 refused",
               zswap_accept_decode(wire, len, &slot.a) ==
                   ZSWAP_CEREMONY_ERR_INPUT_ORDER);
-
     /* Txids that differ only in the last byte decide before the vouts. */
     ZSC_CHECK("ao: last-byte pair builds", zsc_buyer_pair(&b, 0x10, 5, 0x11, 0));
     len = zsc_pair_wire(&b, wire);
@@ -1481,6 +1472,7 @@ int test_zswap_ceremony(void)
     failures += t_assembly_negatives();
     failures += t_wire_negatives();
     failures += t_ceremony();
+    failures += t_malformed_assembly();
     { extern int zswap_ceremony_script_bound_tests(void); failures += zswap_ceremony_script_bound_tests(); }
     { extern int zswap_ceremony_wire_bounds_tests(void); failures += zswap_ceremony_wire_bounds_tests(); }
     { extern int zswap_ceremony_verify_tests(void); failures += zswap_ceremony_verify_tests(); }
