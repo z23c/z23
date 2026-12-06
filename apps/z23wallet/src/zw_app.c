@@ -463,7 +463,7 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
     if (r->kind == ZW_Q_FAUCET) {
         if (r->generation == a->model.generation) {
             a->model.faucet_pending = false;
-            strcpy(a->model.faucet_status, r->faucet_status);
+            snprintf(a->model.faucet_status, sizeof(a->model.faucet_status), "%s", r->faucet_status);
             a->model_dirty = true;
             if (r->err == ZW_OK) {
                 enqueue(a, ZW_Q_WALLET);
@@ -537,7 +537,7 @@ static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
         p->success = false;
     }
     if (!strncmp(a->ui->pressed, "phrase.move.", 12)) a->ui->pressed[0] = 0;
-    strcpy(p->fingerprint, r->phrase_fingerprint);
+    snprintf(p->fingerprint, sizeof(p->fingerprint), "%s", r->phrase_fingerprint);
     p->verified = zw_backup_read_written(zw_backup_store_dir(a), p->fingerprint);
     p->available = r->phrase_available;
     p->coverage = r->phrase_coverage;
@@ -570,7 +570,7 @@ static void zw_backup_apply_show(struct app *a, const struct zw_result *r)
     if (r->err == ZW_OK && !strcmp(p->fingerprint, r->phrase_fingerprint) &&
         zw_backup_read_words(p, r->phrase_text)) return;
     zw_backup_erase_words(a);
-    strcpy(p->message, "The recovery phrase could not be shown.");
+    snprintf(p->message, sizeof(p->message), "The recovery phrase could not be shown.");
     p->info_due = true;
 }
 
@@ -580,8 +580,9 @@ static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
     zw_backup_erase_input(a);
     if (r->err == ZW_OK)
         snprintf(p->message, sizeof(p->message), "Restore finished: %zu address(es) with history found.", r->phrase_count);
-    else strcpy(p->message, r->rpc.code == -8 ? "Invalid recovery phrase or checksum." :
-                r->rpc.code == -13 ? "Unlock the node's wallet before restoring." : "The node did not confirm the restore.");
+    else snprintf(p->message, sizeof(p->message), "%s",
+                  r->rpc.code == -8 ? "Invalid recovery phrase or checksum." :
+                  r->rpc.code == -13 ? "Unlock the node's wallet before restoring." : "The node did not confirm the restore.");
     if (a->screen != ZW_SCREEN_BACKUP) show_msg(a, p->message);
     enqueue(a, ZW_Q_WALLET);
     enqueue(a, ZW_Q_BALANCES);
@@ -1226,7 +1227,7 @@ static void zw_backup_restore(struct app *a)
         a->phrase.message[0] = 0;
         a->phrase.success = false;
         zw_backup_queue(a, ZW_PHRASE_RESTORE, params);
-    } else strcpy(a->phrase.message, "Enter 24 words using letters and spaces.");
+    } else snprintf(a->phrase.message, sizeof(a->phrase.message), "Enter 24 words using letters and spaces.");
     memory_cleanse(params, sizeof(params));
 }
 
@@ -1302,7 +1303,7 @@ static void home_action(struct app *a, const char *name)
     else if (!strcmp(name, "home.faucet")) {
         if (a->model.faucet_pending || !zw_worker_faucet(a->worker, &a->model)) return;
         a->model.faucet_pending = true;
-        strcpy(a->model.faucet_status, "Requesting test ZCT…");
+        snprintf(a->model.faucet_status, sizeof(a->model.faucet_status), "Requesting test ZCT…");
         a->model_dirty = true;
     }
     else if (!strcmp(name, "home.shield")) home_shield(a, NULL);

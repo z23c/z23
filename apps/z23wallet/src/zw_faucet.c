@@ -47,7 +47,7 @@ bool zw_faucet_parse(const char *url, struct zw_options *o)
     if (!*port || port[strspn(port, "0123456789")]) return false;
     unsigned long n = strtoul(port, NULL, 10);
     if (!n || n > UINT16_MAX) return false;
-    strcpy(o->faucet_host, name);
+    memcpy(o->faucet_host, name, len + 1);
     o->faucet_port = (uint16_t)n;
     return true;
 }
@@ -128,7 +128,7 @@ static bool zw_faucet_resolve(const char *host, struct in_addr *address,
     struct zw_faucet_dns *dns = calloc(1, sizeof(*dns));
     pthread_t thread;
     if (dns) {
-        strcpy(dns->host, host);
+        snprintf(dns->host, sizeof(dns->host), "%s", host);
         atomic_init(&dns->refs, 2);
         atomic_init(&dns->done, false);
     }
@@ -193,7 +193,8 @@ static size_t zw_faucet_exchange(platform_socket_t s, const char *req, char *rep
 
 static bool zw_faucet_status(const struct json_value *v, int status, char *message)
 {
-    if (status == 410) strcpy(message, "The 30-day testnet faucet has expired.");
+    if (status == 410) memcpy(message, "The 30-day testnet faucet has expired.",
+                              sizeof("The 30-day testnet faucet has expired."));
     else if (status == 200 && json_get_bool(json_get(v, "ok"))) return true;
     else {
         const char *error = json_get_str(json_get(v, "error"));
@@ -239,8 +240,10 @@ static bool zw_faucet_payload(const struct json_value *v, const char *address, s
     int64_t bits = difficulty && difficulty->type == JSON_INT ? difficulty->val.i : -1;
     const char *challenge = json_get_str(json_get(v, "challenge"));
     uint64_t nonce;
-    if (bits > ZW_FAUCET_BITS) strcpy(message, "Faucet PoW difficulty too high");
-    else if (bits < 0 || !zw_faucet_hex(challenge, 32)) strcpy(message, "Invalid faucet challenge.");
+    if (bits > ZW_FAUCET_BITS)
+        memcpy(message, "Faucet PoW difficulty too high", sizeof("Faucet PoW difficulty too high"));
+    else if (bits < 0 || !zw_faucet_hex(challenge, 32))
+        memcpy(message, "Invalid faucet challenge.", sizeof("Invalid faucet challenge."));
     else if (!bits) {
         snprintf(body, 144, "{\"address\":\"%s\"}", address);
         return true;
@@ -248,7 +251,7 @@ static bool zw_faucet_payload(const struct json_value *v, const char *address, s
         snprintf(body, 144, "{\"address\":\"%s\",\"challenge\":\"%s\",\"pow_nonce\":%" PRIu64 "}",
                  address, challenge, nonce);
         return true;
-    } else strcpy(message, "Faucet proof did not finish. Try again.");
+    } else memcpy(message, "Faucet proof did not finish. Try again.", sizeof("Faucet proof did not finish. Try again."));
     return false;
 }
 
@@ -257,14 +260,14 @@ void zw_faucet_run(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result
     out->kind = ZW_Q_FAUCET;
     out->err = ZW_ERR_IO;
     char *message = out->faucet_status;
-    strcpy(message, "No testnet receiving address available.");
+    memcpy(message, "No testnet receiving address available.", sizeof("No testnet receiving address available."));
     if (!zw_faucet_address(r, job, out)) return;
     const char *host = r->opt->faucet_port ? r->opt->faucet_host : "74.50.74.102";
     struct sockaddr_in addr = {
         .sin_family = AF_INET, .sin_port = htons(r->opt->faucet_port ? r->opt->faucet_port : 18080)
     };
     uint64_t deadline = zw_monotonic_ms() + ZW_FAUCET_MS;
-    strcpy(message, "Could not resolve faucet host.");
+    memcpy(message, "Could not resolve faucet host.", sizeof("Could not resolve faucet host."));
     if (!zw_faucet_resolve(host, &addr.sin_addr, deadline, r->cancel)) return;
     struct json_value reply = {0};
     char body[144];
@@ -274,7 +277,7 @@ void zw_faucet_run(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result
     if (!ready) return;
     if (zw_faucet_http(host, &addr, body, zw_monotonic_ms() + ZW_FAUCET_MS, r->cancel, &reply, message)) {
         const char *txid = json_get_str(json_get(&reply, "txid"));
-        strcpy(message, "Faucet sent test ZCT! Confirming soon.");
+        memcpy(message, "Faucet sent test ZCT! Confirming soon.", sizeof("Faucet sent test ZCT! Confirming soon."));
         if (zw_faucet_hex(txid, 64))
             snprintf(message, sizeof(out->faucet_status), "Faucet sent test ZCT! Txid %.8s", txid);
         out->err = ZW_OK;

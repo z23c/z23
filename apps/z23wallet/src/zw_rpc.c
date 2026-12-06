@@ -316,7 +316,7 @@ bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_re
     if (job->address[0]) return true;
     out->transparent_request = out->testnet = true;
     if (issue_address(r, 0, out) != ZW_OK) return false;
-    strcpy(job->address, out->issued_transparent);
+    memcpy(job->address, out->issued_transparent, sizeof(job->address));
     return true;
 }
 
@@ -428,7 +428,7 @@ static void zw_backup_add_funded(struct zw_backup_coverage *c, const struct zw_b
     for (size_t i = 0; i < c->n; i++)
         if (!strcmp(c->addresses[i], addr)) return;
     if (c->n == ZW_BACKUP_FUNDED) c->more = true;
-    else strcpy(c->addresses[c->n++], addr);
+    else snprintf(c->addresses[c->n++], sizeof(c->addresses[0]), "%s", addr);
 }
 
 static bool zw_backup_read_info(struct zw_result *out, const struct json_value *v, const struct zw_balances *b)
@@ -454,12 +454,14 @@ static bool zw_backup_read_result(struct zw_result *out, const struct json_value
     }
     const char *fp = json_get_str(json_get(v, "fingerprint"));
     if (!fp || (*fp ? !zw_backup_fingerprint(fp) : job->op != ZW_PHRASE_INFO)) return false;
-    strcpy(out->phrase_fingerprint, fp);
+    snprintf(out->phrase_fingerprint, sizeof(out->phrase_fingerprint), "%s", fp);
     if (job->op == ZW_PHRASE_INFO)
         return zw_backup_read_info(out, v, &job->balances) && (!out->phrase_available || *fp);
     const char *text = json_get_str(json_get(v, "phrase"));
-    if (!text || !*text || strlen(text) >= sizeof(out->phrase_text)) return false;
-    strcpy(out->phrase_text, text);
+    if (!text || !*text) return false;
+    size_t len = strlen(text);
+    if (len >= sizeof(out->phrase_text)) return false;
+    memcpy(out->phrase_text, text, len + 1);
     return true;
 }
 

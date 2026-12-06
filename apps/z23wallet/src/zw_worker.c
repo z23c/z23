@@ -191,8 +191,12 @@ void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phr
     w->phrase.op = op;
     w->phrase.port = m->port;
     w->phrase.profile = m->profile;
-    strcpy(w->phrase.datadir, m->datadir);
-    if (params) strcpy(w->phrase.params, params);
+    snprintf(w->phrase.datadir, sizeof(w->phrase.datadir), "%s", m->datadir);
+    if (params) {
+        size_t len = strnlen(params, sizeof(w->phrase.params) - 1);
+        memcpy(w->phrase.params, params, len);
+        w->phrase.params[len] = '\0';
+    }
     if (op == ZW_PHRASE_INFO) {
         w->phrase.balances.n = 0;
         if (m->rcv.fresh && m->bal) w->phrase.balances = *m->bal;
@@ -221,12 +225,12 @@ bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
     bool ready = !w->fauceting && !(w->pending & (1u << ZW_Q_FAUCET));
     if (ready) {
         w->faucet = (struct zw_faucet_job){.port = m->port, .profile = m->profile, .regtest = m->regtest};
-        strcpy(w->faucet.datadir, m->datadir);
+        snprintf(w->faucet.datadir, sizeof(w->faucet.datadir), "%s", m->datadir);
         if (m->bal) {
             for (size_t i = 0; i < m->bal->n; i++) {
                 const char *addr = m->bal->rows[i].addr;
                 if (zw_receive_transparent_valid(addr, true)) {
-                    strcpy(w->faucet.address, addr);
+                    memcpy(w->faucet.address, addr, sizeof(w->faucet.address));
                     break;
                 }
             }

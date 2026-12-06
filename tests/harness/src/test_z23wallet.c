@@ -4791,7 +4791,7 @@ static void zw_backup_test_cap(struct node *n)
         r->zat = 1;
         o += (size_t)snprintf(reply + o, sizeof(reply) - o, ",\"%s\"", r->addr);
     }
-    strcpy(reply + o, ",\"tfixture00\"]}");
+    snprintf(reply + o, sizeof(reply) - o, ",\"tfixture00\"]}");
     write_file(n->dir, "z_getphraseinfo.json", reply);
     struct zw_result r = {0};
     zw_phrase_rpc(n->rpc, &job, &r);
@@ -4892,8 +4892,8 @@ static void zw_testnet_exercise_send(struct app *a, struct node *n)
     set_screen(a, ZW_SCREEN_SEND);
     render(a);
     zw_send_prefill_from(a->model.send, ZW_TESTNET_Z);
-    strcpy(a->model.send->form.to[0].addr, ZW_TESTNET_T);
-    strcpy(a->model.send->form.to[0].amount, "1");
+    snprintf(a->model.send->form.to[0].addr, sizeof(a->model.send->form.to[0].addr), "%s", ZW_TESTNET_T);
+    snprintf(a->model.send->form.to[0].amount, sizeof(a->model.send->form.to[0].amount), "1");
     send_action(a, "send.review");
     render(a);
     CHECK("public testnet Send can review a valid ZCT payment",
@@ -4932,7 +4932,7 @@ static void zw_testnet_connect_mock(struct app *a, struct node *n)
 static void zw_testnet_round_trip(struct app *a, struct node *n)
 {
     const struct zw_options *launch = a->o;
-    strcpy(a->model.send->form.to[0].addr, SEND_T1);
+    snprintf(a->model.send->form.to[0].addr, sizeof(a->model.send->form.to[0].addr), "%s", SEND_T1);
     a->model_dirty = true;
     render(a);
     bool switched = click_connection(a, "connection_testnet");
@@ -5197,12 +5197,12 @@ static void zw_faucet_test_visibility(struct app *a)
     a->model.conn = ZW_CONN_NOT_FOUND;
     CHECK("offline testnet has no faucet", !zw_faucet_visible(&a->model));
     a->model.conn = ZW_CONN_ONLINE;
-    strcpy(a->model.chain.chain, "ironwood");
+    snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "ironwood");
     bool hidden = !zw_faucet_visible(&a->model);
-    strcpy(a->model.chain.chain, "ironwood-rel2");
+    snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "ironwood-rel2");
     CHECK("neither Ironwood chain shows the faucet", hidden && !zw_faucet_visible(&a->model));
     a->model.regtest = true;
-    strcpy(a->model.chain.chain, "regtest");
+    snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "regtest");
     CHECK("a connected regtest wallet can use a configured faucet", zw_faucet_visible(&a->model));
 }
 
@@ -5217,7 +5217,7 @@ static void zw_faucet_test_home(void)
     bool serving = ready && zw_faucet_mock_start(&mock, &n.opt.faucet_port);
     CHECK("faucet and node fixtures start", serving);
     if (serving) {
-        strcpy(n.opt.faucet_host, "localhost");
+        snprintf(n.opt.faucet_host, sizeof(n.opt.faucet_host), "localhost");
         write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"test\",\"blocks\":50,\"headers\":50}");
         write_file(n.dir, "getnetworkinfo.json", "{\"connections\":1}");
         write_file(n.dir, "getinfo.json", "{\"testnet\":true}");
