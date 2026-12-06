@@ -619,6 +619,8 @@ enum vcs_c23_shadow_election_error vcs_c23_shadow_election_build(
     struct vcs_c23_shadow_election_v1 *out)
 {
     if (out) memset(out, 0, sizeof(*out));
+    if (seat_capacity > SIZE_MAX / sizeof(*seats))
+        return VCS_C23_SHADOW_ELECTION_LIMIT;
     if (seats && seat_capacity)
         memset(seats, 0, seat_capacity * sizeof(*seats));
     if (!input || !seats || !out || !input->snapshot ||

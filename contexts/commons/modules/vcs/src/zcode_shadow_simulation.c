@@ -169,6 +169,7 @@ bool zcode_shadow_simulation_pq_matches_scenario(
 
 struct shadow_fixture_callbacks {
     const struct vcs_zcode_commons_projection *projection;
+    const char *workspace;
     uint64_t opening_height;
     uint8_t opening_hash[32];
     uint64_t maturity_height;
@@ -273,13 +274,75 @@ static bool shadow_fixture_duplicate(void *opaque,
     return false;
 }
 
+static uint8_t shadow_fixture_event_class(uint16_t category)
+{
+    switch (category) {
+    case VCS_ZCODE_CREATION_BORN_RED_FIX:
+    case VCS_ZCODE_CREATION_SECURITY_FIX: return 1;
+    case VCS_ZCODE_CREATION_INDEPENDENT_REPRODUCTION: return 2;
+    case VCS_ZCODE_CREATION_COMPATIBILITY: return 3;
+    case VCS_ZCODE_CREATION_PRESERVATION: return 4;
+    default: return 0;
+    }
+}
+
+static bool shadow_fixture_load_creation(
+    const char *workspace, const uint8_t root[32],
+    struct vcs_zcode_creation_attribution_v1 *out)
+{
+    uint8_t *wire = NULL, derived[32];
+    size_t wire_len = 0;
+    bool ok = shadow_sim_load(
+            workspace, root, VCS_ZCODE_CREATION_ATTRIBUTION_WIRE_BYTES,
+            &wire, &wire_len) &&
+        vcs_zcode_creation_attribution_parse(wire, wire_len, out) ==
+            VCS_ZCODE_CREATION_OK &&
+        vcs_zcode_creation_attribution_root(out, derived) ==
+            VCS_ZCODE_CREATION_OK && shadow_sim_equal(derived, root);
+    free(wire);
+    return ok;
+}
+
+static bool shadow_fixture_same_event(
+    const struct vcs_zcode_creation_attribution_v1 *left,
+    const struct vcs_zcode_creation_attribution_v1 *right)
+{
+    return shadow_fixture_event_class(left->category) != 0 &&
+        shadow_fixture_event_class(left->category) ==
+            shadow_fixture_event_class(right->category) &&
+        shadow_sim_equal(left->score_receipt_root,
+                         right->score_receipt_root) &&
+        shadow_sim_equal(left->package_root, right->package_root) &&
+        shadow_sim_equal(left->release_root, right->release_root) &&
+        shadow_sim_equal(left->task_root, right->task_root);
+}
+
 static bool shadow_fixture_continuity_duplicate(
     void *opaque, const uint8_t event_key[32],
     const uint8_t attribution_root[32])
 {
-    (void)opaque;
+    const struct shadow_fixture_callbacks *fixture = opaque;
     (void)event_key;
-    (void)attribution_root;
+    if (!fixture || !fixture->workspace || !fixture->projection ||
+        !attribution_root)
+        return true;
+    struct vcs_zcode_creation_attribution_v1 queried;
+    if (!shadow_fixture_load_creation(
+            fixture->workspace, attribution_root, &queried))
+        return true;
+    size_t count = vcs_zcode_commons_projection_creation_count(
+        fixture->projection);
+    for (size_t i = 0; i < count; i++) {
+        const struct vcs_zcode_commons_creation_entry *entry =
+            vcs_zcode_commons_projection_creation_at(fixture->projection, i);
+        if (!entry || shadow_sim_equal(entry->root, attribution_root))
+            continue;
+        struct vcs_zcode_creation_attribution_v1 other;
+        if (!shadow_fixture_load_creation(fixture->workspace, entry->root,
+                                          &other))
+            return true;
+        if (shadow_fixture_same_event(&queried, &other)) return true;
+    }
     return false;
 }
 
@@ -538,6 +601,7 @@ static enum vcs_zcode_shadow_simulation_error shadow_attribution_verify(
         return VCS_ZCODE_SHADOW_SIMULATION_CAS;
     struct shadow_fixture_callbacks fixture = {
         .projection = projection,
+        .workspace = input->workspace,
         .opening_height = clock->opening_height,
         .maturity_height = clock->maturity_height,
     };
@@ -759,6 +823,7 @@ static enum vcs_zcode_shadow_simulation_error shadow_epoch_verify(
     }
     struct shadow_fixture_callbacks fixture = {
         .projection = projection,
+        .workspace = input->workspace,
         .opening_height = epoch->opening_height,
         .maturity_height = epoch->maturity_height,
     };

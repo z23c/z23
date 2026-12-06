@@ -729,6 +729,562 @@ static int shadow_pq_tests(void)
     return failures;
 }
 
+#include "vcs/zcode_shadow_election.h"
+
+#include "core/uint256.h"
+#include "crypto/sha3.h"
+#include "keys/key.h"
+#include "keys/pubkey.h"
+#include "vcs/package_manifest.h"
+#include "vcs/package_release.h"
+#include "vcs/zcode_contributor_binding.h"
+#include "vcs/zcode_continuity_policy.h"
+#include "vcs/zcode_shadow_simulation.h"
+
+#include <stdlib.h>
+
+struct shadow_vertical_roots {
+    uint8_t task[32], candidate[32], proof_policy[32], proof_set[32];
+    uint8_t lane[32], score[32], package[32], release[32], license[32];
+    uint8_t binding[32], continuity[32];
+};
+
+struct shadow_work_fixture {
+    struct vcs_zcode_work_receipt_v1 receipt;
+    uint8_t root[32];
+};
+
+struct shadow_score_fixture {
+    struct vcs_zcode_task_v1 task;
+    struct vcs_zcode_candidate_v1 candidate;
+    struct vcs_zcode_proof_policy_v1 policy;
+    struct vcs_zcode_lane_receipt_v1 lane;
+    struct shadow_work_fixture works[VCS_ZCODE_SCORE_UNITS];
+    uint8_t lane_secret[32], lane_pubkey[32];
+};
+
+static const uint8_t shadow_author_pubkey[32] = {
+    0xdb, 0x99, 0x5f, 0xe2, 0x51, 0x69, 0xd1, 0x41,
+    0xca, 0xb9, 0xbb, 0xba, 0x92, 0xba, 0xa0, 0x1f,
+    0x9f, 0x2e, 0x1e, 0xce, 0x7d, 0xf4, 0xcb, 0x2a,
+    0xc0, 0x51, 0x90, 0xf3, 0x7f, 0xcc, 0x1f, 0x9d,
+};
+
+static const uint8_t shadow_work_pubkeys[VCS_ZCODE_SCORE_UNITS][32] = {
+    {0xee, 0x93, 0xa4, 0xf6, 0x6f, 0x8d, 0x16, 0xb8,
+     0x19, 0xbb, 0x9b, 0xeb, 0x9f, 0xfc, 0xcd, 0xfc,
+     0xdc, 0x14, 0x12, 0xe8, 0x7f, 0xee, 0x6a, 0x32,
+     0x4c, 0x2a, 0x99, 0xa1, 0xe0, 0xe6, 0x71, 0x48},
+    {0xe2, 0x8a, 0x89, 0x70, 0x75, 0x33, 0x32, 0xbd,
+     0x72, 0xfe, 0xf4, 0x13, 0xe6, 0xb0, 0xb2, 0xef,
+     0x1b, 0x4a, 0xad, 0xda, 0x7a, 0xa2, 0xc1, 0x41,
+     0xf2, 0x33, 0x71, 0x2a, 0x68, 0x76, 0xb3, 0x51},
+    {0xd4, 0xee, 0xc1, 0x86, 0x9f, 0xb1, 0xb8, 0xa4,
+     0xe8, 0x17, 0x51, 0x6a, 0xd5, 0xa9, 0x31, 0x55,
+     0x7c, 0xb5, 0x68, 0x05, 0xc3, 0xeb, 0x16, 0xe8,
+     0xf3, 0xa8, 0x03, 0xd6, 0x47, 0xdf, 0x78, 0x69},
+    {0x77, 0x2c, 0x8a, 0x44, 0x2b, 0x7d, 0xb0, 0x6e,
+     0x16, 0x6c, 0xfb, 0xc1, 0xcc, 0xbc, 0xbc, 0xde,
+     0x6f, 0x3e, 0xba, 0x76, 0xa4, 0xe9, 0x8e, 0xf3,
+     0xff, 0xc5, 0x19, 0x50, 0x22, 0x37, 0xd6, 0xef},
+    {0x35, 0x3c, 0x8a, 0x7f, 0xee, 0xca, 0x38, 0xb2,
+     0xc4, 0x53, 0x6e, 0x0b, 0xd2, 0x58, 0x6f, 0xdb,
+     0x18, 0xd0, 0x70, 0xe5, 0x0e, 0x05, 0x9f, 0x1d,
+     0x43, 0xf8, 0xbf, 0xef, 0xb9, 0x7a, 0x7c, 0xe1},
+};
+
+static const uint8_t shadow_lane_pubkey[32] = {
+    0x6b, 0x73, 0x4a, 0x8e, 0xff, 0x24, 0x6f, 0xe7,
+    0x34, 0xb3, 0x8d, 0x40, 0x46, 0xc1, 0x48, 0xee,
+    0xe5, 0xf0, 0x4f, 0xe8, 0x7b, 0x3a, 0x0a, 0x42,
+    0x39, 0x55, 0xa7, 0x79, 0x56, 0xde, 0x06, 0x6b,
+};
+
+static int shadow_work_compare(const void *left, const void *right)
+{
+    const struct shadow_work_fixture *a = left, *b = right;
+    return memcmp(a->root, b->root, 32);
+}
+
+static bool shadow_release_store(const char *workspace,
+                                 struct shadow_vertical_roots *roots)
+{
+    struct privkey secret = {.fValid = true, .fCompressed = true};
+    struct pubkey publisher;
+    memset(secret.vch, 0x31, 32);
+    if (!privkey_get_pubkey(&secret, &publisher)) return false;
+    struct vcs_package_release release;
+    memset(&release, 0, sizeof(release));
+    release.schema_version = VCS_PACKAGE_RELEASE_VERSION;
+    strcpy(release.name, "commons/work");
+    strcpy(release.semver, "0.1.0");
+    memcpy(release.package_root, roots->package, 32);
+    memcpy(release.publisher_pubkey, publisher.vch, 33);
+    release.publisher_sequence = 1;
+    strcpy(release.license, "MIT");
+    shadow_fill(release.recipe_root, 0x51);
+    strcpy(release.chain_id, "zclassic-main");
+    uint8_t id[32];
+    struct uint256 hash;
+    unsigned char compact[COMPACT_SIGNATURE_SIZE];
+    if (vcs_package_release_id(&release, id) != VCS_PACKAGE_RELEASE_OK)
+        return false;
+    memcpy(hash.data, id, 32);
+    if (!privkey_sign_compact(&secret, &hash, compact)) return false;
+    memcpy(release.signature, compact + 1, 64);
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    bool ok = vcs_package_release_verify(&release) == VCS_PACKAGE_RELEASE_OK &&
+        vcs_package_release_serialize(&release, &wire, &wire_len) ==
+            VCS_PACKAGE_RELEASE_OK &&
+        vcs_package_release_id(&release, roots->release) ==
+            VCS_PACKAGE_RELEASE_OK;
+    ok = ok && vcs_object_put_addressed(workspace, roots->release,
+                                        wire, wire_len);
+    free(wire);
+    return ok;
+}
+
+static bool shadow_package_store(const char *workspace,
+                                 struct shadow_vertical_roots *roots)
+{
+    static const uint8_t license[] = "MIT\n";
+    uint8_t chunk_hash[32], *wire = NULL;
+    size_t wire_len = 0;
+    struct vcs_package_manifest manifest;
+    vcs_package_manifest_init(&manifest);
+    bool ok = vcs_package_chunk_hash(license, sizeof(license) - 1u,
+                                     chunk_hash) &&
+        vcs_package_manifest_add(&manifest, "LICENSE", VCS_PACKAGE_MODE_FILE,
+                                 sizeof(license) - 1u, chunk_hash, 1) &&
+        vcs_package_manifest_root(&manifest, roots->package) &&
+        vcs_package_file_hash(&manifest.files[0], roots->license) &&
+        vcs_package_manifest_serialize(&manifest, &wire, &wire_len);
+    ok = ok && vcs_object_put_addressed(workspace, roots->package,
+                                        wire, wire_len) &&
+        vcs_object_put_addressed(workspace, chunk_hash,
+                                 license, sizeof(license) - 1u);
+    free(wire);
+    vcs_package_manifest_free(&manifest);
+    return ok && shadow_release_store(workspace, roots);
+}
+
+static bool shadow_binding_store(
+    const char *workspace, const uint8_t network[32],
+    const uint8_t author_pubkey[32], const uint8_t author_secret[32],
+    struct shadow_vertical_roots *roots)
+{
+    uint8_t zcl_secret[32];
+    memset(zcl_secret, 0x42, sizeof(zcl_secret));
+    struct privkey secret = {.fValid = true, .fCompressed = true};
+    struct pubkey pubkey;
+    memcpy(secret.vch, zcl_secret, 32);
+    if (!privkey_get_pubkey(&secret, &pubkey)) return false;
+    struct vcs_zcode_contributor_binding_v1 binding;
+    memset(&binding, 0, sizeof(binding));
+    binding.schema_version = VCS_ZCODE_CONTRIBUTOR_BINDING_VERSION;
+    memcpy(binding.network_genesis_root, network, 32);
+    memcpy(binding.zid_pubkey, author_pubkey, 32);
+    memcpy(binding.zcl_pubkey, pubkey.vch, 33);
+    struct key_id key_id = pubkey_get_id(&pubkey);
+    memcpy(binding.zcl_key_id, key_id.id.data, 20);
+    binding.sequence = 1;
+    binding.issued_unix = 100;
+    binding.expires_unix = 1000000;
+    binding.operation = VCS_ZCODE_BINDING_ACTIVE;
+    uint8_t wire[VCS_ZCODE_CONTRIBUTOR_BINDING_WIRE_BYTES];
+    return vcs_zcode_contributor_binding_seal(
+               &binding, author_secret, author_pubkey, zcl_secret) ==
+            VCS_ZCODE_BINDING_OK &&
+        vcs_zcode_contributor_binding_root(&binding, roots->binding) ==
+            VCS_ZCODE_BINDING_OK &&
+        vcs_zcode_contributor_binding_serialize(&binding, wire) ==
+            VCS_ZCODE_BINDING_OK &&
+        vcs_object_put_addressed(workspace, roots->binding, wire, sizeof(wire));
+}
+
+static bool shadow_continuity_policy_store(
+    const char *workspace, const uint8_t network[32],
+    const uint8_t author_pubkey[32], const uint8_t author_secret[32],
+    struct shadow_vertical_roots *roots)
+{
+    struct vcs_zcode_continuity_policy_v1 policy;
+    memset(&policy, 0, sizeof(policy));
+    policy.schema_version = VCS_ZCODE_CONTINUITY_POLICY_VERSION;
+    policy.event_mask = VCS_ZCODE_CONTINUITY_BORN_RED_FIX |
+        VCS_ZCODE_CONTINUITY_SECURITY_FIX;
+    policy.flags = VCS_ZCODE_CONTINUITY_NO_AUTHORITY |
+        VCS_ZCODE_CONTINUITY_SIMULATION_ONLY;
+    memcpy(policy.network_genesis_root, network, 32);
+    shadow_fill(policy.zc23_token_or_simulation_root, 0xe1);
+    memcpy(policy.patron_contributor_binding_root, roots->binding, 32);
+    memcpy(policy.patron_zid_pubkey, author_pubkey, 32);
+    memcpy(policy.package_root, roots->package, 32);
+    memcpy(policy.current_release_root, roots->release, 32);
+    shadow_fill(policy.from_capsule_root, 0xe2);
+    shadow_fill(policy.to_capsule_root, 0x53);
+    memcpy(policy.proof_policy_root, roots->proof_policy, 32);
+    policy.maximum_cycles = 3;
+    policy.per_cycle_cap_atoms = UINT64_C(250000000);
+    policy.total_cap_atoms = UINT64_C(750000000);
+    policy.created_unix = 1000;
+    policy.expires_unix = 800000;
+    policy.sequence = 1;
+    uint8_t wire[VCS_ZCODE_CONTINUITY_POLICY_WIRE_BYTES];
+    return vcs_zcode_continuity_policy_seal(
+               &policy, author_secret, author_pubkey) ==
+            VCS_ZCODE_CONTINUITY_OK &&
+        vcs_zcode_continuity_policy_root(&policy, roots->continuity) ==
+            VCS_ZCODE_CONTINUITY_OK &&
+        vcs_zcode_continuity_policy_serialize(&policy, wire) ==
+            VCS_ZCODE_CONTINUITY_OK &&
+        vcs_object_put_addressed(workspace, roots->continuity,
+                                 wire, sizeof(wire));
+}
+
+static void shadow_proof_policy_fill(struct vcs_zcode_proof_policy_v1 *policy)
+{
+    memset(policy, 0, sizeof(*policy));
+    policy->schema_version = VCS_ZCODE_DEV_VERSION;
+    policy->required_proofs = VCS_ZCODE_PROOF_COMPILE |
+        VCS_ZCODE_PROOF_TEST | VCS_ZCODE_PROOF_FUZZ |
+        VCS_ZCODE_PROOF_REVIEW | VCS_ZCODE_PROOF_LOCAL_REPRODUCTION;
+    policy->minimum_compile_receipts = 1;
+    policy->minimum_test_receipts = 1;
+    policy->minimum_fuzz_receipts = 1;
+    policy->minimum_reviews = 1;
+    policy->minimum_matching_receipts = 1;
+    policy->flags = VCS_ZCODE_POLICY_INDEPENDENT_SIGNERS |
+        VCS_ZCODE_POLICY_RELEASE_BYTE_IDENTITY;
+    policy->deterministic_fuzz_seeds = 1;
+    policy->audit_basis_points = 100;
+    policy->maximum_proof_age_seconds = 3600;
+}
+
+static bool shadow_score_build(struct shadow_vertical_roots *roots,
+                               const uint8_t author_pubkey[32],
+                               struct shadow_score_fixture *fixture)
+{
+    memset(fixture, 0, sizeof(*fixture));
+    shadow_proof_policy_fill(&fixture->policy);
+    if (vcs_zcode_proof_policy_root(&fixture->policy, roots->proof_policy) !=
+        VCS_ZCODE_DEV_OK) return false;
+    fixture->task.schema_version = VCS_ZCODE_DEV_VERSION;
+    memcpy(fixture->task.source_root, roots->package, 32);
+    shadow_fill(fixture->task.dependency_lock_root, 0x52);
+    shadow_fill(fixture->task.toolchain_capsule_root, 0x53);
+    shadow_fill(fixture->task.write_scope_root, 4);
+    shadow_fill(fixture->task.acceptance_tests_root, 5);
+    memcpy(fixture->task.proof_policy_root, roots->proof_policy, 32);
+    shadow_fill(fixture->task.model_policy_root, 7);
+    shadow_fill(fixture->task.goal_root, 8);
+    fixture->task.capabilities = VCS_ZCODE_TASK_CAP_V1_MASK;
+    fixture->task.max_changed_files = 8;
+    fixture->task.max_patch_bytes = 4096;
+    fixture->task.max_context_bytes = 4096;
+    fixture->task.max_cpu_seconds = 60;
+    fixture->task.max_memory_bytes = 1024 * 1024;
+    fixture->task.max_output_bytes = 1024 * 1024;
+    fixture->task.expires_unix = 5000;
+    if (vcs_zcode_task_root(&fixture->task, roots->task) != VCS_ZCODE_DEV_OK)
+        return false;
+    fixture->candidate.schema_version = VCS_ZCODE_DEV_VERSION;
+    memcpy(fixture->candidate.task_root, roots->task, 32);
+    memcpy(fixture->candidate.base_source_root, roots->package, 32);
+    shadow_fill(fixture->candidate.patch_root, 9);
+    memcpy(fixture->candidate.candidate_source_root, roots->package, 32);
+    shadow_fill(fixture->candidate.adapter_policy_root, 11);
+    memcpy(fixture->candidate.author_pubkey, author_pubkey, 32);
+    fixture->candidate.sequence = 1;
+    fixture->candidate.created_unix = 1000;
+    if (vcs_zcode_candidate_root(&fixture->candidate, roots->candidate) !=
+        VCS_ZCODE_DEV_OK) return false;
+    for (size_t i = 0; i < VCS_ZCODE_SCORE_UNITS; i++) {
+        struct vcs_zcode_work_receipt_v1 *work = &fixture->works[i].receipt;
+        work->schema_version = VCS_ZCODE_DEV_VERSION;
+        memcpy(work->task_root, roots->task, 32);
+        memcpy(work->candidate_root, roots->candidate, 32);
+        vcs_zcode_score_action_root((enum vcs_zcode_score_unit)i,
+                                    work->action_root);
+        shadow_fill(work->input_root, (uint8_t)(20 + i));
+        shadow_fill(work->output_root, (uint8_t)(30 + i));
+        memcpy(work->proof_policy_root, roots->proof_policy, 32);
+        memcpy(work->toolchain_capsule_root,
+               fixture->task.toolchain_capsule_root, 32);
+        shadow_fill(work->lease_id, (uint8_t)(40 + i));
+        struct sha3_256_ctx sha;
+        static const char domain[] = "zcl.zcode.selfhost_vertical_evidence.v1";
+        sha3_256_init(&sha);
+        sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
+        sha3_256_write(&sha, roots->package, 32);
+        sha3_256_write(&sha, work->action_root, 32);
+        sha3_256_finalize(&sha, work->evidence_root);
+        shadow_fill(work->confinement_root, (uint8_t)(60 + i));
+        static const uint8_t kinds[VCS_ZCODE_SCORE_UNITS] = {
+            VCS_ZCODE_WORK_REVIEW, VCS_ZCODE_WORK_TEST,
+            VCS_ZCODE_WORK_REPRODUCE, VCS_ZCODE_WORK_BUILD,
+            VCS_ZCODE_WORK_BUILD,
+        };
+        work->work_kind = kinds[i];
+        work->status = VCS_ZCODE_WORK_PASS;
+        work->started_unix = 1100 + (int64_t)i;
+        work->finished_unix = 1200 + (int64_t)i;
+        uint8_t secret[32];
+        shadow_fill(secret, (uint8_t)(70 + i));
+        if (vcs_zcode_work_receipt_seal(
+                work, secret, shadow_work_pubkeys[i]) != VCS_ZCODE_DEV_OK ||
+            vcs_zcode_work_receipt_id(work, fixture->works[i].root) !=
+                VCS_ZCODE_DEV_OK) return false;
+    }
+    qsort(fixture->works, VCS_ZCODE_SCORE_UNITS,
+          sizeof(fixture->works[0]), shadow_work_compare);
+    uint8_t proof_roots[VCS_ZCODE_SCORE_UNITS][32];
+    for (size_t i = 0; i < VCS_ZCODE_SCORE_UNITS; i++)
+        memcpy(proof_roots[i], fixture->works[i].root, 32);
+    if (vcs_zcode_proof_set_root(proof_roots, VCS_ZCODE_SCORE_UNITS,
+                                 roots->proof_set) != VCS_ZCODE_DEV_OK)
+        return false;
+    fixture->lane.schema_version = VCS_ZCODE_DEV_VERSION;
+    fixture->lane.lane = VCS_ZCODE_LANE_PROVEN;
+    memcpy(fixture->lane.source_root, roots->package, 32);
+    memcpy(fixture->lane.task_root, roots->task, 32);
+    memcpy(fixture->lane.candidate_root, roots->candidate, 32);
+    memcpy(fixture->lane.proof_policy_root, roots->proof_policy, 32);
+    memcpy(fixture->lane.proof_set_root, roots->proof_set, 32);
+    shadow_fill(fixture->lane.prior_receipt_root, 90);
+    fixture->lane.created_unix = 1400;
+    shadow_fill(fixture->lane_secret, 91);
+    memcpy(fixture->lane_pubkey, shadow_lane_pubkey, 32);
+    return vcs_zcode_lane_receipt_seal(
+               &fixture->lane, fixture->lane_secret, fixture->lane_pubkey) ==
+            VCS_ZCODE_DEV_OK &&
+        vcs_zcode_lane_receipt_id(&fixture->lane, roots->lane) ==
+            VCS_ZCODE_DEV_OK;
+}
+
+struct shadow_score_encoding {
+    uint8_t proof_roots[VCS_ZCODE_SCORE_UNITS][32];
+    struct vcs_zcode_work_receipt_v1 receipts[VCS_ZCODE_SCORE_UNITS];
+    uint8_t task_wire[VCS_ZCODE_TASK_WIRE_BYTES];
+    uint8_t candidate_wire[VCS_ZCODE_CANDIDATE_WIRE_BYTES];
+    uint8_t policy_wire[VCS_ZCODE_PROOF_POLICY_WIRE_BYTES];
+    uint8_t lane_wire[VCS_ZCODE_LANE_WIRE_BYTES];
+    uint8_t proof_wire[VCS_ZCODE_PROOF_SET_WIRE_MAX];
+    uint8_t score_wire[VCS_ZCODE_SCORE_WIRE_BYTES];
+    size_t proof_len;
+};
+
+static bool shadow_score_encode(
+    struct shadow_vertical_roots *roots,
+    const struct shadow_score_fixture *fixture,
+    struct shadow_score_encoding *encoding)
+{
+    memset(encoding, 0, sizeof(*encoding));
+    for (size_t i = 0; i < VCS_ZCODE_SCORE_UNITS; i++) {
+        memcpy(encoding->proof_roots[i], fixture->works[i].root, 32);
+        encoding->receipts[i] = fixture->works[i].receipt;
+    }
+    uint8_t recipe[32];
+    shadow_fill(recipe, 0x51);
+    struct vcs_zcode_score_plan_input input = {
+        .task = &fixture->task, .candidate = &fixture->candidate,
+        .proof_policy = &fixture->policy, .proven_lane = &fixture->lane,
+        .proof_receipt_roots = encoding->proof_roots,
+        .work_receipts = encoding->receipts,
+        .work_receipt_count = VCS_ZCODE_SCORE_UNITS,
+        .package_root = roots->package, .release_root = roots->release,
+        .recipe_root = recipe,
+        .dependency_lock_root = fixture->task.dependency_lock_root,
+        .api_capsule_root = fixture->task.toolchain_capsule_root,
+    };
+    struct vcs_zcode_score_receipt_v1 score;
+    bool ok = vcs_zcode_score_plan(&input, &score) == VCS_ZCODE_SCORE_OK &&
+        vcs_zcode_score_receipt_seal(&score, fixture->lane_secret,
+                                     fixture->lane_pubkey) ==
+            VCS_ZCODE_SCORE_OK &&
+        vcs_zcode_score_receipt_id(&score, roots->score) == VCS_ZCODE_SCORE_OK;
+    ok = ok && vcs_zcode_task_serialize(
+            &fixture->task, encoding->task_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_candidate_serialize(
+            &fixture->candidate, encoding->candidate_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_proof_policy_serialize(
+            &fixture->policy, encoding->policy_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_lane_receipt_serialize(
+            &fixture->lane, encoding->lane_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_proof_set_serialize(
+            encoding->proof_roots, VCS_ZCODE_SCORE_UNITS,
+            encoding->proof_wire, sizeof(encoding->proof_wire),
+            &encoding->proof_len) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_score_receipt_serialize(&score, encoding->score_wire) ==
+            VCS_ZCODE_SCORE_OK;
+    return ok;
+}
+
+static bool shadow_score_store(const char *workspace,
+                               struct shadow_vertical_roots *roots,
+                               const struct shadow_score_fixture *fixture)
+{
+    struct shadow_score_encoding encoding;
+    bool ok = shadow_score_encode(roots, fixture, &encoding);
+    ok = ok && vcs_object_put_addressed(
+            workspace, roots->task, encoding.task_wire,
+            sizeof(encoding.task_wire)) &&
+        vcs_object_put_addressed(
+            workspace, roots->candidate, encoding.candidate_wire,
+            sizeof(encoding.candidate_wire)) &&
+        vcs_object_put_addressed(
+            workspace, roots->proof_policy, encoding.policy_wire,
+            sizeof(encoding.policy_wire)) &&
+        vcs_object_put_addressed(workspace, roots->proof_set,
+                                 encoding.proof_wire, encoding.proof_len) &&
+        vcs_object_put_addressed(workspace, roots->lane,
+                                 encoding.lane_wire, sizeof(encoding.lane_wire)) &&
+        vcs_object_put_addressed(workspace, roots->score,
+                                 encoding.score_wire,
+                                 sizeof(encoding.score_wire));
+    for (size_t i = 0; ok && i < VCS_ZCODE_SCORE_UNITS; i++) {
+        uint8_t work_wire[VCS_ZCODE_WORK_RECEIPT_WIRE_BYTES];
+        ok = vcs_zcode_work_receipt_serialize(
+                &encoding.receipts[i], work_wire) == VCS_ZCODE_DEV_OK &&
+            vcs_object_put_addressed(workspace, encoding.proof_roots[i],
+                                     work_wire, sizeof(work_wire));
+    }
+    return ok;
+}
+
+static bool shadow_continuity_store(
+    const char *workspace,
+    const struct vcs_zcode_creation_attribution_v1 *attribution,
+    uint8_t root[32])
+{
+    uint8_t wire[VCS_ZCODE_CREATION_ATTRIBUTION_WIRE_BYTES];
+    return vcs_zcode_creation_attribution_serialize(attribution, wire) ==
+            VCS_ZCODE_CREATION_OK &&
+        vcs_zcode_creation_attribution_root(attribution, root) ==
+            VCS_ZCODE_CREATION_OK &&
+        vcs_object_put_addressed(workspace, root, wire, sizeof(wire));
+}
+
+static bool shadow_attribution_fill(
+    struct vcs_zcode_creation_attribution_v1 *attribution,
+    const struct vcs_zcode_policy_candidate_v1 *policy,
+    const uint8_t policy_root[32], const uint8_t branch_root[32],
+    const struct shadow_vertical_roots *roots)
+{
+    memset(attribution, 0, sizeof(*attribution));
+    attribution->schema_version = VCS_ZCODE_CREATION_ATTRIBUTION_VERSION;
+    attribution->category = VCS_ZCODE_CREATION_SECURITY_FIX;
+    attribution->lineage_kind = VCS_ZCODE_CREATION_LINEAGE_CONTINUITY_POLICY;
+    memcpy(attribution->lineage_root, roots->continuity, 32);
+    attribution->epoch = 0;
+    attribution->challenge_opening_height = 0;
+    attribution->challenge_maturity_height = VCS_ZC23_CHALLENGE_BLOCKS;
+    attribution->challenge_opening_mtp = 1000;
+    attribution->challenge_maturity_mtp = 1000 + VCS_ZC23_CHALLENGE_SECONDS;
+    attribution->created_unix = attribution->challenge_maturity_mtp;
+    memcpy(attribution->network_genesis_root, policy->network_genesis_root, 32);
+    memcpy(attribution->zc23_policy_root, policy_root, 32);
+    memcpy(attribution->contributor_binding_root, roots->binding, 32);
+    memcpy(attribution->task_root, roots->task, 32);
+    memcpy(attribution->candidate_root, roots->candidate, 32);
+    memcpy(attribution->proof_policy_root, roots->proof_policy, 32);
+    memcpy(attribution->proof_set_root, roots->proof_set, 32);
+    memcpy(attribution->proven_lane_root, roots->lane, 32);
+    memcpy(attribution->score_receipt_root, roots->score, 32);
+    memcpy(attribution->package_root, roots->package, 32);
+    memcpy(attribution->release_root, roots->release, 32);
+    memcpy(attribution->license_evidence_root, roots->license, 32);
+    return vcs_zcode_policy_candidate_award_atoms(
+               policy, attribution->category, &attribution->award_atoms) ==
+            VCS_ZCODE_SHADOW_OK &&
+        vcs_zcode_shadow_fixture_anchor_root(
+            policy_root, branch_root, 0, 1,
+            attribution->challenge_opening_hash);
+}
+
+static int shadow_continuity_regression_test(void)
+{
+    int failures = 0;
+    TEST("shadow epoch: canonical continuity equivocation fails closed") {
+        char workspace[256];
+        test_make_tmpdir(workspace, sizeof(workspace),
+                         "zcode_shadow_continuity", "cas");
+        ASSERT(vcs_object_store_init(workspace));
+        struct vcs_zcode_approved_reproducer_set_v1 set;
+        struct vcs_zcode_policy_candidate_v1 policy;
+        ASSERT(shadow_set(&set));
+        ASSERT(shadow_policy(&policy, &set));
+        uint8_t policy_root[32], branch_root[32];
+        uint8_t policy_wire[VCS_ZCODE_POLICY_CANDIDATE_WIRE_BYTES];
+        ASSERT(vcs_zcode_policy_candidate_root(&policy, policy_root) ==
+               VCS_ZCODE_SHADOW_OK);
+        ASSERT(vcs_zcode_policy_candidate_serialize(&policy, policy_wire) ==
+               VCS_ZCODE_SHADOW_OK);
+        ASSERT(vcs_object_put_addressed(workspace, policy_root,
+                                        policy_wire, sizeof(policy_wire)));
+        shadow_fill(branch_root, 0xd1);
+        uint8_t author_secret[32], author_pubkey[32];
+        shadow_fill(author_secret, 0x41);
+        memcpy(author_pubkey, shadow_author_pubkey, 32);
+        struct shadow_vertical_roots roots;
+        memset(&roots, 0, sizeof(roots));
+        ASSERT(shadow_package_store(workspace, &roots));
+        ASSERT(shadow_binding_store(workspace, policy.network_genesis_root,
+                                    author_pubkey, author_secret, &roots));
+        struct shadow_score_fixture fixture;
+        ASSERT(shadow_score_build(&roots, author_pubkey, &fixture));
+        ASSERT(shadow_continuity_policy_store(
+            workspace, policy.network_genesis_root,
+            author_pubkey, author_secret, &roots));
+        ASSERT(shadow_score_store(workspace, &roots, &fixture));
+        struct vcs_zcode_creation_attribution_v1 second;
+        ASSERT(shadow_attribution_fill(&second, &policy, policy_root,
+                                       branch_root, &roots));
+        uint8_t second_root[32];
+        ASSERT_EQ(vcs_zcode_creation_attribution_validate(&second),
+                  VCS_ZCODE_CREATION_OK);
+        ASSERT(shadow_continuity_store(workspace, &second, second_root));
+        struct vcs_zcode_shadow_epoch_input input = {
+            .workspace = workspace, .policy_candidate_root = policy_root,
+            .attribution_root = second_root, .fixture_branch_root = branch_root,
+            .previous_epoch_creation_root = (const uint8_t[32]){0},
+            .now_unix = second.created_unix,
+        };
+        struct vcs_zcode_shadow_epoch_plan unique_plan, equivocation_plan;
+        enum vcs_zcode_shadow_simulation_error unique_error =
+            vcs_zcode_shadow_epoch_plan_cas(&input, &unique_plan);
+        vcs_zcode_shadow_epoch_plan_free(&unique_plan);
+        struct vcs_zcode_creation_attribution_v1 first = second;
+        first.category = VCS_ZCODE_CREATION_BORN_RED_FIX;
+        shadow_fill(first.candidate_root, 0xe6);
+        uint8_t first_root[32];
+        ASSERT(shadow_continuity_store(workspace, &first, first_root));
+        enum vcs_zcode_shadow_simulation_error equivocation_error =
+            vcs_zcode_shadow_epoch_plan_cas(&input, &equivocation_plan);
+        vcs_zcode_shadow_epoch_plan_free(&equivocation_plan);
+        test_rm_rf(workspace);
+        ASSERT_EQ(unique_error, VCS_ZCODE_SHADOW_SIMULATION_OK);
+        ASSERT_EQ(equivocation_error, VCS_ZCODE_SHADOW_SIMULATION_DUPLICATE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int shadow_election_capacity_regression_test(void)
+{
+    int failures = 0;
+    TEST("shadow election: overflowing seat capacity is rejected before clearing") {
+        struct vcs_c23_shadow_election_seat seat;
+        struct vcs_c23_shadow_election_v1 election;
+        size_t capacity = SIZE_MAX / sizeof(seat) + 1u;
+        ASSERT_EQ(vcs_c23_shadow_election_build(
+                      NULL, &seat, capacity, &election),
+                  VCS_C23_SHADOW_ELECTION_LIMIT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_zcode_shadow_policy(void)
 {
     int failures = 0;
@@ -738,5 +1294,7 @@ int test_zcode_shadow_policy(void)
     failures += reproduction_request_codec_test();
     failures += reproduction_request_command_test();
     failures += shadow_pq_tests();
+    failures += shadow_continuity_regression_test();
+    failures += shadow_election_capacity_regression_test();
     return failures;
 }
