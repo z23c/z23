@@ -14,9 +14,9 @@
  * ---------------------------------
  * 1. Touch a datadir a node is holding. <datadir>/zclassic23.pid is the
  *    single-writer lock; two writers on one node.db corrupt both stores.
- *    The service takes and immediately releases a non-blocking exclusive
- *    flock on that file to prove nobody else holds it, and refuses with
- *    the holder's pid otherwise. Stop the node, then restore.
+ *    The service holds an exclusive flock on the pidfile when present,
+ *    and on wallet-recovery.lock, through inspection, merge and cleanup.
+ *    Both regular restores and dry runs use these locks.
  * 2. Install the backup file AS node.db. The backup's tables were made
  *    with "CREATE TABLE t AS SELECT * FROM src.t", which copies values and
  *    drops primary keys, CHECK constraints and indexes. The service opens
@@ -53,7 +53,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Upper bound on the wallet table set (currently eight). */
+/* Upper bound on the wallet table set (currently fourteen). */
 #define WALLET_RESTORE_TABLE_MAX 16
 
 struct wallet_restore_request {

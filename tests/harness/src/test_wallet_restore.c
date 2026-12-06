@@ -41,11 +41,17 @@
 #include "adapters/outbound/persistence/wallet_backup_store_sqlite.h"
 #include "controllers/wallet_helpers.h"
 #include "models/database.h"
+#include "models/market_seller_key.h"
+#include "models/vault_intent.h"
+#include "models/wallet_label.h"
+#include "models/wallet_metadata_crypto.h"
 #include "ports/wallet_backup_store_port.h"
 #include "services/wallet_backup_service.h"
 #include "services/wallet_restore_service.h"
+#include "support/cleanse.h"
 #include "validation/chainstate.h"
 #include "wallet/wallet.h"
+#include "wallet/wallet_lock.h"
 #include "wallet/wallet_sqlite.h"
 
 #include <sqlite3.h>
@@ -283,6 +289,7 @@ static void wr_rmdir_datadir(const char *dir)
     snprintf(p, sizeof(p), "%s/node.db-wal", dir);  unlink(p);
     snprintf(p, sizeof(p), "%s/node.db-shm", dir);  unlink(p);
     snprintf(p, sizeof(p), "%s/zclassic23.pid", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/wallet-recovery.lock", dir); unlink(p);
     /* Darwin keeps the owner lease in a sidecar file next to the database. */
     snprintf(p, sizeof(p), "%s/node.db.owner-lock", dir); unlink(p);
     rmdir(dir);
@@ -571,6 +578,28 @@ static int wr_test_rescan_reports_missing_bodies(void)
 }
 
 #if !defined(_WIN32)
+static int wr_test_writer_lock(struct wallet_restore_request req, const char *target_db)
+{
+    int failures = 0;
+    struct wallet_restore_report rep;
+    struct wallet_restore_datadir_lock lock = {.fd = -1};
+    struct zcl_result held = wallet_restore_datadir_hold(req.datadir, &lock);
+    WR_CHECK("test can hold the recovery writer lock", held.ok);
+    if (!held.ok) return failures;
+    for (int mode = 0; mode < 2; mode++) {
+        req.dry_run = mode == 0;
+        struct zcl_result r = wallet_restore_run(&req, &rep);
+        WR_CHECK("dry-run and commit refuse a concurrent recovery writer",
+                 !r.ok && r.code == -34 && strstr(r.message, "another wallet recovery"));
+        WR_CHECK("locked restore leaves the target database absent",
+                 access(target_db, F_OK) != 0);
+        WR_CHECK("writer-lock refusal releases the already acquired node lock",
+                 wallet_restore_datadir_free(req.datadir).ok);
+    }
+    wallet_restore_datadir_release(&lock);
+    return failures;
+}
+
 static int wr_test_restore_refusals(struct wallet_restore_request req, const char *backup_dir,
                                     const char *target, const char *target_db)
 {
@@ -611,12 +640,7 @@ static int wr_test_restore_refusals(struct wallet_restore_request req, const cha
         WR_CHECK("refuses a database holding no wallet tables", !r.ok);
         wr_rm(empty);
     }
-    {   /* a datadir another writer is holding
-         *
-         * flock(2) and O_CLOEXEC have no Windows equivalent in this shape;
-         * this sub-test is not exercised on Windows, only kept
-         * syntactically valid there. */
-#if !defined(_WIN32)
+    {   /* a datadir another writer is holding */
         platform_directory_create(target, 0700);
         char pidfile[400];
         snprintf(pidfile, sizeof(pidfile), "%s/zclassic23.pid", target);
@@ -630,16 +654,24 @@ static int wr_test_restore_refusals(struct wallet_restore_request req, const cha
             WR_CHECK("the refusal names the datadir",
                      strstr(lr.message, target) != NULL);
             struct zcl_result r = wallet_restore_run(&req, &rep);
-            WR_CHECK("restore refuses a held datadir", !r.ok);
+            WR_CHECK("dry-run refuses a held node lock", !r.ok && r.code == -34);
+            req.dry_run = false;
+            r = wallet_restore_run(&req, &rep);
+            WR_CHECK("commit refuses a held node lock", !r.ok && r.code == -34);
             WR_CHECK("nothing was written to the held datadir",
                      access(target_db, F_OK) != 0);
             (void)flock(fd, LOCK_UN);
             close(fd);
         }
-        unlink(pidfile);
         WR_CHECK("datadir_free is ok once the lock is released",
                  wallet_restore_datadir_free(target).ok);
-#endif /* !defined(_WIN32) */
+        failures += wr_test_writer_lock(req, target_db);
+        WR_CHECK("blocked the target database path with a directory",
+                 mkdir(target_db, 0700) == 0);
+        struct zcl_result blocked = wallet_restore_run(&req, &rep);
+        WR_CHECK("restore reports target database open failure",
+                 !blocked.ok && blocked.code == -37);
+        WR_CHECK("removed the target database blocker", rmdir(target_db) == 0);
     }
 
     return failures;
@@ -826,7 +858,7 @@ static int wr_test_encrypted(struct wallet_restore_request req, const char *back
         ereq.password = "restore-test-pw";
         struct zcl_result pr = wallet_restore_run(&ereq, &rep);
         WR_CHECK("restores an encrypted backup with the password", pr.ok);
-        WR_CHECK("encrypted restore sees all eight tables",
+        WR_CHECK("encrypted restore sees all wallet tables",
                  rep.tables_in_backup == (int)n_wallet_tables);
         char tmp[512];
         snprintf(tmp, sizeof(tmp), "%s.restore-%ld.tmp", target_db,
@@ -882,6 +914,9 @@ static int wr_check_long_target_empty(const char *datadir)
              errno == ENOENT);
     WR_CHECK("refusal creates no database at the complete target",
              fstatat(fd, "node.db", &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+             errno == ENOENT);
+    WR_CHECK("invalid paths create no recovery lock",
+             fstatat(fd, "wallet-recovery.lock", &st, AT_SYMLINK_NOFOLLOW) != 0 &&
              errno == ENOENT);
     WR_CHECK("closed the long-path fixture after absence checks", close(fd) == 0);
     return failures;
@@ -964,6 +999,7 @@ static int wr_test_target_path_case(const char *backup_path, bool fits,
     if (fits) {
         WR_CHECK("last fitting target reaches source checks without path changes",
                  !r.ok && r.code == -33 && strcmp(rep.target_db, full_db) == 0);
+        failures += wr_check_long_target_empty(datadir);
     } else {
         WR_CHECK("refuses the first target that cannot fit exactly",
                  !r.ok && r.code == -59);
@@ -1039,13 +1075,21 @@ static bool wr_missing_watch_restore(const char *backup, const char *target, con
            wr_watch_row(target_db, 0, "target-sentinel", 17) && wr_sentinel_unchanged(target_db);
 }
 
+#define WR_DROP_METADATA \
+    "DROP TABLE wallet_metadata_key; DROP TABLE wallet_labels;" \
+    "DROP TABLE vault_intents; DROP TABLE market_seller_key;" \
+    "DELETE FROM " WALLET_BACKUP_MANIFEST_TABLE \
+    " WHERE table_name IN ('wallet_metadata_key','wallet_labels'," \
+    "'vault_intents','market_seller_key');"
+
 static int wr_test_watch_compat(const char *source, const char *legacy, const char *target,
                                 const char *target_db, const char *scratch)
 {
     int failures = 0;
     sqlite3 *db = NULL;
     bool ok = sqlite3_open_v2(legacy, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK;
-    if (ok) ok = wr_exec(db, "DROP TABLE wallet_watch_only; DELETE FROM " WALLET_BACKUP_MANIFEST_TABLE
+    if (ok) ok = wr_exec(db, WR_DROP_METADATA
+                             "DROP TABLE wallet_watch_only; DELETE FROM " WALLET_BACKUP_MANIFEST_TABLE
                              " WHERE table_name='wallet_watch_only';");
     if (db && sqlite3_close(db) != SQLITE_OK) ok = false;
     WR_CHECK("old nine-table backup restores and preserves target rows",
@@ -1132,8 +1176,144 @@ static int wr_test_watch_backup(void)
     WR_CHECK("removed watch-only fixture", test_rm_rf_recursive(scratch) == 0);
     return failures;
 }
-#endif
+static const uint8_t wr_plan_id[32] = {1};
+static const uint8_t wr_payload[] = "synthetic vault intent";
+struct wr_metadata_expected {
+    struct db_wallet_label label;
+    uint8_t pubkey[32];
+};
 
+static bool wr_seller_key(struct node_db *db, uint8_t pubkey[32])
+{
+    uint8_t seed[32];
+    bool ok = db_market_seller_key_ensure(db, seed, pubkey, 17);
+    memory_cleanse(seed, sizeof(seed));
+    return ok;
+}
+
+static bool wr_metadata_seed(struct node_db *db, struct wr_metadata_expected *expected)
+{
+    struct vault_intent_row intent = {
+        .plan_id = {1}, .digest = {2}, .anchor_hash = {3},
+        .route = VAULT_INTENT_ROUTE_PRIVATE,
+        .created_at = 17, .expires_at = 29, .updated_at = 17,
+        .confirm_height = -1,
+    };
+    return db_wallet_label_save(db, &expected->label) &&
+           db_wallet_label_find(db, "restore-fixture", &expected->label) &&
+           wallet_metadata_encrypt(db, wr_plan_id, sizeof(wr_plan_id),
+               wr_payload, sizeof(wr_payload), intent.encrypted_payload,
+               sizeof(intent.encrypted_payload), &intent.encrypted_payload_len) &&
+           vault_intent_save(db, &intent) && wr_seller_key(db, expected->pubkey) &&
+           wr_seed_keys(db->db, 1) == 1;
+}
+
+static bool wr_metadata_restored(const char *path, const struct wr_metadata_expected *expected)
+{
+    struct node_db db = {0};
+    if (!node_db_open(&db, path)) return false;
+    struct vault_intent_row intent = {0};
+    struct db_wallet_label label = {0};
+    uint8_t payload[sizeof(wr_payload)], restored_pubkey[32];
+    size_t len = 0;
+    bool ok = db_wallet_label_find(&db, expected->label.address, &label) &&
+              strcmp(label.label, expected->label.label) == 0 &&
+              label.updated_at == expected->label.updated_at &&
+              vault_intent_find(&db, wr_plan_id, &intent) &&
+              wallet_metadata_decrypt(&db, wr_plan_id, sizeof(wr_plan_id),
+                  intent.encrypted_payload, intent.encrypted_payload_len,
+                  payload, sizeof(payload), &len) &&
+              len == sizeof(wr_payload) && memcmp(payload, wr_payload, len) == 0 &&
+              wr_seller_key(&db, restored_pubkey) &&
+              memcmp(restored_pubkey, expected->pubkey, sizeof(restored_pubkey)) == 0;
+    node_db_close(&db);
+    return ok;
+}
+
+static bool wr_edit_backup(const char *path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    bool ok = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+              wr_exec(db, sql);
+    if (db && sqlite3_close(db) != SQLITE_OK) ok = false;
+    return ok;
+}
+
+static int wr_test_metadata_conflict(struct wallet_restore_request req, const char *target_db,
+                                     const struct wr_metadata_expected *expected)
+{
+    int failures = 0;
+    bool changed = wr_edit_backup(req.backup_path,
+        "UPDATE wallet_metadata_key SET wrapped_dek=x'01020304' WHERE id=1;"
+        "UPDATE wallet_labels SET address='conflict-label';");
+    WR_CHECK("prepared a conflicting wrapper and a new label in the backup", changed);
+    if (!changed) return failures;
+    struct wallet_restore_report rep;
+    struct zcl_result r = wallet_restore_run(&req, &rep);
+    WR_CHECK("conflicting metadata DEK aborts the merge",
+             !r.ok && r.code == -38 && strstr(r.message, "wallet-metadata") &&
+             rep.total_inserted == 0 && rep.total_collided == 0);
+    WR_CHECK("metadata conflict leaves the original wallet intact",
+             wr_count_in_file(target_db, "wallet_labels") == 1 &&
+             wr_metadata_restored(target_db, expected));
+    return failures;
+}
+
+static int wr_test_metadata_restore(struct wallet_restore_request req, const char *target_db,
+                                    const struct wr_metadata_expected *expected)
+{
+    int failures = 0;
+    struct wallet_restore_report rep;
+    struct zcl_result r = wallet_restore_run(&req, &rep);
+    WR_CHECK("all fourteen tables restore with a clean manifest",
+             r.ok && rep.tables_in_backup == 14 && rep.manifest_mismatches == 0 &&
+             rep.total_inserted == 5 && rep.total_rejected == 0);
+    WR_CHECK("restored label, vault payload and existing seller identity open",
+             r.ok && wr_metadata_restored(target_db, expected));
+    failures += wr_test_metadata_conflict(req, target_db, expected);
+    bool legacy = wr_edit_backup(req.backup_path, WR_DROP_METADATA);
+    WR_CHECK("prepared a ten-table legacy wallet backup", legacy);
+    if (!legacy) return failures;
+    r = wallet_restore_run(&req, &rep);
+    WR_CHECK("legacy backup restores without changing existing metadata",
+             r.ok && rep.tables_in_backup == 10 && rep.manifest_mismatches == 0 &&
+             rep.total_collided == 1 && rep.total_inserted == 0 &&
+             wr_metadata_restored(target_db, expected));
+    return failures;
+}
+
+static int wr_test_metadata_backup(void)
+{
+    int failures = 0;
+    char scratch[200], source[256], backup_dir[256], target[256], target_db[320];
+    char backup[512] = "", err[256] = "";
+    struct wr_metadata_expected expected = {.label = {"restore-fixture", "backup label", 0}};
+    struct node_db src = {0};
+    int64_t count = 0;
+    if (!test_mkdtemp(scratch, sizeof(scratch), "wr_metadata")) return 1;
+    snprintf(source, sizeof(source), "%s/source.db", scratch);
+    snprintf(backup_dir, sizeof(backup_dir), "%s/backup", scratch);
+    snprintf(target, sizeof(target), "%s/target", scratch);
+    snprintf(target_db, sizeof(target_db), "%s/node.db", target);
+    wallet_lock_reset_for_test();
+    wallet_lock_note_encrypted_at_rest();
+    bool setup = wallet_lock_unlock(NULL, NULL, "restore-fixture-pass").ok &&
+                 platform_private_directory_ensure(backup_dir) &&
+                 node_db_open(&src, source) && wr_metadata_seed(&src, &expected);
+    struct zcl_result br = {0};
+    if (setup) br = wallet_backup_run_once(backup_dir, &src, backup, sizeof(backup),
+                                           &count, err, sizeof(err));
+    node_db_close(&src);
+    WR_CHECK("backed up a wallet with encrypted metadata", setup && br.ok);
+    if (br.ok) {
+        struct wallet_restore_request req = {.backup_path = backup, .datadir = target};
+        failures += wr_test_metadata_restore(req, target_db, &expected);
+    }
+    wallet_lock_reset_for_test();
+    WR_CHECK("removed metadata fixture", test_rm_rf_recursive(scratch) == 0);
+    return failures;
+}
+#endif
 
 int test_wallet_restore(void)
 {
@@ -1232,7 +1412,7 @@ int test_wallet_restore(void)
     struct zcl_result r = wallet_restore_run(&req, &rep);
     WR_CHECK("dry run ok", r.ok);
     WR_CHECK("dry run reports itself as a dry run", rep.dry_run);
-    WR_CHECK("dry run found all eight wallet tables in the backup",
+    WR_CHECK("dry run found all wallet tables in the backup",
              rep.tables_in_backup == (int)n_wallet_tables);
     WR_CHECK("dry run would insert 4+3+1+2 = 10 rows",
              rep.total_inserted == 10);
@@ -1296,6 +1476,7 @@ int test_wallet_restore(void)
 
     failures += wr_test_rescan_reports_missing_bodies();
     failures += wr_test_watch_backup();
+    failures += wr_test_metadata_backup();
 
     /* ---- cleanup ---- */
     {

@@ -368,11 +368,8 @@ static struct zcl_result wrs_materialize(const char *src, const char *password,
     (void)chmod(tmp_out, 0600);
     return ZCL_OK;
 }
-/* Preserve the existing filesystem and single-writer checks after the
- * target pathname has been proven representable. */
 static struct zcl_result wrs_prepare_target(
-    const struct wallet_restore_request *req,
-    struct wallet_restore_report *out)
+    const struct wallet_restore_request *req)
 {
     struct stat st;
     if (stat(req->backup_path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -380,11 +377,7 @@ static struct zcl_result wrs_prepare_target(
         return ZCL_ERR(-33, "backup %s is not a readable file",
                        req->backup_path);
     }
-    out->target_created = stat(out->target_db, &st) != 0;
 
-    /* Restoring onto a rebuilt machine means the datadir may not exist yet.
-     * Create it 0700 — a directory that does not exist cannot be held by a
-     * node, so this cannot race the single-writer proof below. */
     if (stat(req->datadir, &st) != 0) {
         if (mkdir(req->datadir, 0700) != 0) {
             LOG_WARN(WRS_TAG, "cannot create datadir %s: %s", req->datadir,
@@ -397,13 +390,29 @@ static struct zcl_result wrs_prepare_target(
         return ZCL_ERR(-39, "%s is not a directory", req->datadir);
     }
 
-    /* (1) Single-writer proof BEFORE anything opens the datadir. */
-    struct zcl_result lock_r = wallet_restore_datadir_free(req->datadir);
-    if (!lock_r.ok) {
-        LOG_WARN(WRS_TAG, "refusing restore: %s", lock_r.message);
-        return ZCL_ERR(-34, "%s", lock_r.message);
-    }
+    return ZCL_OK;
+}
 
+static void wrs_cleanup_run(struct wallet_restore_datadir_lock *lock,
+                            int *node_fd, const char *tmp)
+{
+    if (tmp[0]) (void)unlink(tmp);
+    wallet_restore_datadir_release(lock);
+    wallet_restore_node_lock_release(node_fd);
+}
+
+static struct zcl_result wrs_hold_target(const char *datadir,
+                                         struct wallet_restore_datadir_lock *lock,
+                                         int *node_fd)
+{
+    struct zcl_result r = wallet_restore_node_lock_acquire(datadir, node_fd);
+    if (r.ok)
+        r = wallet_restore_datadir_hold(datadir, lock);
+    if (!r.ok) {
+        wallet_restore_node_lock_release(node_fd);
+        LOG_WARN(WRS_TAG, "refusing restore: %s", r.message);
+        return ZCL_ERR(-34, "%s", r.message);
+    }
     return ZCL_OK;
 }
 
@@ -465,16 +474,27 @@ struct zcl_result wallet_restore_run(const struct wallet_restore_request *req,
 
     out->n_tables = n_tables;
     out->dry_run = req->dry_run;
-    struct zcl_result target_r = wrs_prepare_target(req, out);
+    struct zcl_result target_r = wrs_prepare_target(req);
     if (!target_r.ok)
         return target_r;
 
+    struct wallet_restore_datadir_lock lock = {.fd = -1};
+    int node_fd = -1;
+    struct zcl_result held = wrs_hold_target(req->datadir, &lock, &node_fd);
+    if (!held.ok)
+        return held;
+
+    struct stat st;
+    out->target_created = stat(out->target_db, &st) != 0;
+
     /* (2) Decrypt if needed. */
-    char tmp[1200];
+    char tmp[1200] = "";
     struct zcl_result mr = wrs_materialize(req->backup_path, req->password,
                                            tmp, sizeof(tmp), out);
-    if (!mr.ok)
+    if (!mr.ok) {
+        wrs_cleanup_run(&lock, &node_fd, tmp);
         return mr;
+    }
     const char *source = tmp[0] ? tmp : req->backup_path;
 
     struct wallet_restore_store_sqlite_ctx ctx;
@@ -482,19 +502,19 @@ struct zcl_result wallet_restore_run(const struct wallet_restore_request *req,
     (void)wallet_restore_store_sqlite_bind(&ctx, NULL, &port);
 
     /* (3) Inspect read-only; refuse a file that is not a wallet backup
-     * before the target datadir is touched at all. */
+     * before opening the target database. */
     char err[ZCL_RESULT_MSG_MAX] = "";
     struct zcl_result inspect_r =
         wrs_inspect_source(&port, source, tables, n_tables, req, out);
     if (!inspect_r.ok) {
-        if (tmp[0]) (void)unlink(tmp);
+        wrs_cleanup_run(&lock, &node_fd, tmp);
         return inspect_r;
     }
 
     /* (4) Open the TARGET through the schema path. */
     struct node_db ndb;
     if (!node_db_open(&ndb, out->target_db)) {
-        if (tmp[0]) (void)unlink(tmp);
+        wrs_cleanup_run(&lock, &node_fd, tmp);
         LOG_WARN(WRS_TAG, "cannot open target %s", out->target_db);
         return ZCL_ERR(-37, "cannot open target database %s", out->target_db);
     }
@@ -505,7 +525,7 @@ struct zcl_result wallet_restore_run(const struct wallet_restore_request *req,
         port.merge_into_target(port.self, source, tables, n_tables,
                                req->dry_run, out->tables, err, sizeof(err));
     node_db_close(&ndb);
-    if (tmp[0]) (void)unlink(tmp);
+    wrs_cleanup_run(&lock, &node_fd, tmp);
 
     wrs_summarize(out);
 

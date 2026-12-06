@@ -409,24 +409,15 @@ static int64_t wrs_count_collisions(sqlite3 *db, const char *table,
     return n;
 }
 
-/* A target and backup may each carry WKD1 rows only when they name the same
+/* A target and backup may each carry encrypted rows only when they name the same
  * wrapped DEK. INSERT OR IGNORE on id=1 would otherwise keep the target
  * wrapper while importing ciphertext encrypted under the backup's different
  * DEK, producing durable but permanently unreadable keys. */
 enum wrs_compat { WRS_COMPATIBLE, WRS_CONFLICT, WRS_COMPAT_ERROR };
 
-static enum wrs_compat wrs_key_encryption_compatible(sqlite3 *db)
+static enum wrs_compat wrs_compare_wrapped_deks(sqlite3 *db, const char *sql)
 {
-    enum wrs_presence main = wrs_table_exists(db, "main", "wallet_key_encryption");
-    enum wrs_presence bak = wrs_table_exists(db, "bak", "wallet_key_encryption");
-    if (main == WRS_ERROR || bak == WRS_ERROR) return WRS_COMPAT_ERROR;
-    if (main == WRS_ABSENT || bak == WRS_ABSENT) return WRS_COMPATIBLE;
     sqlite3_stmt *stmt = NULL;
-    const char *sql =
-        "SELECT m.wrapped_dek=b.wrapped_dek "
-        "FROM main.wallet_key_encryption m "
-        "CROSS JOIN bak.wallet_key_encryption b "
-        "WHERE m.id=1 AND b.id=1";
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || !stmt) {
         sqlite3_finalize(stmt);
         return WRS_COMPAT_ERROR;
@@ -441,6 +432,22 @@ static enum wrs_compat wrs_key_encryption_compatible(sqlite3 *db)
     }
     if (sqlite3_finalize(stmt) != SQLITE_OK) result = WRS_COMPAT_ERROR;
     return result;
+}
+
+static enum wrs_compat wrs_wrapped_dek_compatible(sqlite3 *db, const char *table)
+{
+    if (!wrs_ident_ok(table)) return WRS_COMPAT_ERROR;
+    enum wrs_presence main = wrs_table_exists(db, "main", table);
+    enum wrs_presence bak = wrs_table_exists(db, "bak", table);
+    if (main == WRS_ERROR || bak == WRS_ERROR) return WRS_COMPAT_ERROR;
+    if (main == WRS_ABSENT || bak == WRS_ABSENT) return WRS_COMPATIBLE;
+
+    char sql[256];
+    int n = snprintf(sql, sizeof(sql),
+        "SELECT m.wrapped_dek=b.wrapped_dek FROM main.\"%s\" m "
+        "CROSS JOIN bak.\"%s\" b WHERE m.id=1 AND b.id=1", table, table);
+    if (n < 0 || (size_t)n >= sizeof(sql)) return WRS_COMPAT_ERROR;
+    return wrs_compare_wrapped_deks(db, sql);
 }
 
 /* Copies the backup rows the target lacks and records the row accounting. */
@@ -558,12 +565,22 @@ static enum wallet_restore_store_status wrs_open_merge(
         (void)sqlite3_exec(db, "DETACH DATABASE bak", NULL, NULL, NULL);
         return WR_STORE_MERGE_FAILED;
     }
-    enum wrs_compat compatible = wrs_key_encryption_compatible(db);
-    if (compatible != WRS_COMPATIBLE) {
+    static const struct {
+        const char *table;
+        const char *identity;
+    } keys[] = {
+        {"wallet_key_encryption", "wallet-key"},
+        {"wallet_metadata_key", "wallet-metadata"},
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        enum wrs_compat compatible = wrs_wrapped_dek_compatible(db, keys[i].table);
+        if (compatible == WRS_COMPATIBLE) continue;
         if (compatible == WRS_COMPAT_ERROR)
-            wrs_err(err, err_cap, "cannot read wallet-key encryption identity: %s", sqlite3_errmsg(db));
+            wrs_err(err, err_cap, "cannot read %s encryption identity: %s",
+                    keys[i].identity, sqlite3_errmsg(db));
         else
-            wrs_err(err, err_cap, "backup wallet-key encryption identity conflicts with the target; restore into a fresh datadir");
+            wrs_err(err, err_cap, "backup %s encryption identity conflicts with "
+                    "the target; restore into a fresh datadir", keys[i].identity);
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         (void)sqlite3_exec(db, "DETACH DATABASE bak", NULL, NULL, NULL);
         return WR_STORE_MERGE_FAILED;
