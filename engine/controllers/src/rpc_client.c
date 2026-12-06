@@ -790,18 +790,20 @@ static char *node_rpc_call_http_with_body(const char *method,
      * credential that the node would reject with a cryptic 401. The read is
      * blocking file I/O and cannot be preempted by the deadline checks. */
     char cookie[256];
-    if (!rpc_cookie_available(datadir, cookie, sizeof(cookie)))
+    if (!rpc_cookie_available(datadir, cookie, sizeof(cookie))) {
+        memset(cookie, 0, sizeof(cookie));
         return cookie_error_body(datadir);
+    }
     if (rpc_budget_expired(&budget)) {
         memset(cookie, 0, sizeof(cookie));
         return rpc_deadline_expired_body("during the cookie read");
     }
 
-    int blen = rpc_compose_request_body(body, ZCL_RPC_CLIENT_BODY_CAP, method,
-                                        params_json);
+    int blen = rpc_compose_request_body(body, RPC_CLIENT_MAX_REQUEST_BODY_BYTES,
+                                        method, params_json);
     if (blen < 0) {
         memset(cookie, 0, sizeof(cookie));
-        return rpc_transport_error("JSON-RPC request too large — pass "
+        return rpc_transport_error("JSON-RPC request too large -- pass "
                                    "smaller parameters");
     }
 
@@ -811,8 +813,10 @@ static char *node_rpc_call_http_with_body(const char *method,
 
     platform_socket_t sock = platform_socket_open(AF_INET, SOCK_STREAM, 0,
                                                    true, true);
-    if (sock == PLATFORM_SOCKET_INVALID)
+    if (sock == PLATFORM_SOCKET_INVALID) {
+        memset(cookie, 0, sizeof(cookie));
         return rpc_transport_error("socket failed");
+    }
 
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
@@ -821,6 +825,7 @@ static char *node_rpc_call_http_with_body(const char *method,
     if (platform_socket_parse_address(AF_INET, "127.0.0.1",
                                       &addr.sin_addr) != 1) {
         platform_socket_close(sock);
+        memset(cookie, 0, sizeof(cookie));
         return rpc_transport_error("invalid loopback address");
     }
     if (rpc_budget_expired(&budget)) {
@@ -893,7 +898,7 @@ static char *node_rpc_call_http_impl(const char *method,
                                      struct rpc_budget budget,
                                      const char *datadir, int rpc_port)
 {
-    char *body = zcl_malloc(ZCL_RPC_CLIENT_BODY_CAP, "rpc request body");
+    char *body = zcl_malloc(RPC_CLIENT_MAX_REQUEST_BODY_BYTES, "rpc request body");
     if (!body)
         return rpc_transport_error("could not allocate JSON-RPC request body");
     char *result = node_rpc_call_http_with_body(method, params_json, budget,

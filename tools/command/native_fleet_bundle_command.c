@@ -68,6 +68,32 @@ static void fbc_fail(struct zcl_command_reply *reply, const char *code,
                            command);
 }
 
+static bool fbc_request_too_large(const struct json_value *body)
+{
+    static const char reason[] = "JSON-RPC request too large";
+    const struct json_value *err = json_get(body, "error");
+    const struct json_value *obj =
+        (err && err->type == JSON_OBJ) ? err : body;
+    const struct json_value *code = json_get(obj, "code");
+    const char *message = json_get_str(json_get(obj, "message"));
+    return code && code->type == JSON_INT &&
+           json_get_int(code) == RPC_INTERNAL_ERROR && message &&
+           strncmp(message, reason, sizeof(reason) - 1) == 0;
+}
+
+static void fbc_request_too_large_reply(struct zcl_command_reply *reply,
+                                        const char *command)
+{
+    char message[256];
+    (void)snprintf(message, sizeof(message),
+        "the serialized bundle request exceeds the %u-byte JSON-RPC client "
+        "buffer. Use a smaller request. No request was sent.",
+        (unsigned)RPC_CLIENT_MAX_REQUEST_BODY_BYTES);
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                           ZCL_COMMAND_EXIT_INVALID, "REQUEST_TOO_LARGE",
+                           "dispatch", false, false, message, command);
+}
+
 static bool fbc_port_ok(const char *s)
 {
     if (!s || *s < '1' || *s > '9') return false;
@@ -219,14 +245,20 @@ static bool fbc_forward(const char *method, const struct json_value *fwd,
     free(params);
     struct json_value body;
     json_init(&body);
-    bool parsed = raw && json_read(&body, raw, strlen(raw)) &&
-                  body.type == JSON_OBJ && json_get(&body, "ok");
+    bool decoded = raw && json_read(&body, raw, strlen(raw)) &&
+                   body.type == JSON_OBJ;
+    bool too_large = decoded && fbc_request_too_large(&body);
+    bool parsed = decoded && json_get(&body, "ok");
     free(raw);
     if (!parsed) {
         json_free(&body);
-        fbc_fail(reply, "NODE_UNAVAILABLE",
-                 "the node did not answer (is it running with "
-                 "-packagehost=1?)", true, false, command);
+        if (too_large) {
+            fbc_request_too_large_reply(reply, command);
+        } else {
+            fbc_fail(reply, "NODE_UNAVAILABLE",
+                     "the node did not answer (is it running with "
+                     "-packagehost=1?)", true, false, command);
+        }
         return false;
     }
     const struct json_value *d = json_get(&body, "data");

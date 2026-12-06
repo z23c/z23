@@ -5,6 +5,7 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "rpc/client.h"
+#include "controllers/rpc_client.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -408,39 +409,58 @@ int rpc_call_local(int port, const char *creds,
                                     outmax))
         return -1;
 
-    platform_socket_t sock = rpc_connect_local_socket(port);
-    if (sock == PLATFORM_SOCKET_INVALID) return -1;
-
-    char body[4096];
-    int blen = snprintf(body, sizeof(body),
+    char *body = zcl_malloc(RPC_CLIENT_MAX_REQUEST_BODY_BYTES,
+                            "rpc local request body");
+    if (!body) {
+        LOG_ERR("rpc", "could not allocate local RPC request body");
+        return -1;
+    }
+    int blen = snprintf(body, RPC_CLIENT_MAX_REQUEST_BODY_BYTES,
         "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"%s\",\"params\":%s}",
         method, params_json);
-    if (blen < 0 || blen >= (int)sizeof(body)) {
-        platform_socket_close(sock);
-        LOG_ERR("rpc", "local rpc body truncated: len=%d cap=%zu",
-                blen, sizeof(body));
+    if (blen < 0 || (size_t)blen >= RPC_CLIENT_MAX_REQUEST_BODY_BYTES) {
+        LOG_ERR("rpc", "JSON-RPC request too large: len=%d cap=%u",
+                blen, (unsigned)RPC_CLIENT_MAX_REQUEST_BODY_BYTES);
+        free(body);
+        return -1;
     }
-    size_t body_len = strlen(body);
+
+    platform_socket_t sock = rpc_connect_local_socket(port);
+    if (sock == PLATFORM_SOCKET_INVALID) {
+        free(body);
+        return -1;
+    }
 
     /* HTTP Basic auth: base64("user:pass") */
     char auth_b64[256];
-    EncodeBase64((const unsigned char *)creds, strlen(creds),
-                 auth_b64, sizeof(auth_b64));
+    size_t creds_len = strlen(creds);
+    size_t auth_len = EncodeBase64((const unsigned char *)creds, creds_len,
+                                   auth_b64, sizeof(auth_b64));
+    if (auth_len != ((creds_len + 2) / 3) * 4) {
+        memset(auth_b64, 0, sizeof(auth_b64));
+        platform_socket_close(sock);
+        free(body);
+        return -1;
+    }
 
-    char req[8192];
-    int rlen = snprintf(req, sizeof(req),
+    char header[1024];
+    int hlen = snprintf(header, sizeof(header),
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
         "Authorization: Basic %s\r\n"
         "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        auth_b64, body_len, body);
-    if (rlen < 0 || rlen >= (int)sizeof(req)) {
+        "Content-Length: %d\r\nConnection: close\r\n\r\n",
+        auth_b64, blen);
+    memset(auth_b64, 0, sizeof(auth_b64));
+    if (hlen <= 0 || (size_t)hlen >= sizeof(header)) {
         platform_socket_close(sock);
-        LOG_ERR("rpc", "local rpc request truncated: len=%d cap=%zu",
-                rlen, sizeof(req));
+        free(body);
+        return -1;
     }
 
-    if (!platform_socket_send_all(sock, req, (size_t)rlen)) {
+    bool sent = platform_socket_send_all(sock, header, (size_t)hlen) &&
+                platform_socket_send_all(sock, body, (size_t)blen);
+    free(body);
+    if (!sent) {
         platform_socket_close(sock);
         return -1;
     }

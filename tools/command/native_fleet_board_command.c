@@ -126,7 +126,7 @@ static void fb_request_too_large_reply(struct zcl_command_reply *reply)
         "the serialized board request exceeds the %u-byte JSON-RPC client "
         "buffer. Reduce the inline content or wiki body and retry with "
         "smaller parameters. No request was sent.",
-        (unsigned)ZCL_RPC_CLIENT_BODY_CAP);
+        (unsigned)RPC_CLIENT_MAX_REQUEST_BODY_BYTES);
     fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
             "REQUEST_TOO_LARGE", "dispatch", false, message, "fleet.board");
 }
@@ -583,6 +583,15 @@ static bool fb_body_accepted(struct zcl_command_reply *reply, struct json_value 
 static bool fb_call_bounded(struct zcl_command_reply *reply, struct json_value *in,
                     struct json_value *body, int64_t deadline_ms, size_t capacity)
 {
+    static const char empty_request[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fleet_board\",\"params\":[]}";
+    size_t serialized = json_write(in, NULL, 0);
+    const size_t envelope = sizeof(empty_request) - 1;
+    if (serialized != SIZE_MAX &&
+        serialized >= RPC_CLIENT_MAX_REQUEST_BODY_BYTES - envelope) {
+        fb_request_too_large_reply(reply);
+        return false;
+    }
     char *params = zcl_malloc(capacity, "fleet_board_rpc_params");
     if (!params) {
         fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,

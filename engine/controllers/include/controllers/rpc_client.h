@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZCL_RPC_CLIENT_BODY_CAP 65536u
+#define RPC_CLIENT_MAX_REQUEST_BODY_BYTES 65536u
 
 /* Call once at startup (from the node/CLI entry point). */
 void node_rpc_client_init(const char *datadir, int rpc_port);

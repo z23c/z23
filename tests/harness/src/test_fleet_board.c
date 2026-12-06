@@ -3708,7 +3708,7 @@ static void *fb_pull_thread_main(void *ctx)
 static bool fb_pull_threads_run(const uint8_t id[32])
 {
     pthread_t threads[FB_PULL_TEST_THREADS];
-    struct fb_pull_thread_case tests[FB_PULL_TEST_THREADS] = {{0}};
+    struct fb_pull_thread_case tests[FB_PULL_TEST_THREADS] = {0};
     size_t started = 0;
     bool ok = true;
     for (unsigned i = 0; i < FB_PULL_TEST_THREADS; i++) {
@@ -4178,6 +4178,43 @@ static int test_fleet_board_request_too_large(void)
     node_rpc_client_set_test_hook(NULL);
     fb_skew_body = NULL;
     json_free(&input);
+    return failures;
+}
+
+static int test_fleet_board_oversize_request(void)
+{
+    int failures = 0;
+    struct json_value input;
+    json_init(&input);
+    char *text = zcl_malloc(RPC_CLIENT_MAX_REQUEST_BODY_BYTES + 1,
+                            "fleet board oversize request");
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_post.v1");
+    fb_skew_calls = 0;
+    fb_skew_body = NULL;
+    node_rpc_client_set_test_hook(fb_skew_rpc);
+    TEST("fleet board: oversize request is a local nonretryable refusal") {
+        ASSERT(text != NULL);
+        memset(text, 'x', RPC_CLIENT_MAX_REQUEST_BODY_BYTES);
+        text[RPC_CLIENT_MAX_REQUEST_BODY_BYTES] = '\0';
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "kind", "note"));
+        ASSERT(json_push_kv_str(&input, "text", text));
+        struct zcl_command_request request = {.input = &input};
+        zcl_native_handle_fleet_board_post(&request, &reply);
+        ASSERT_STR_EQ(reply.error.code, "REQUEST_TOO_LARGE");
+        ASSERT(strcmp(reply.error.code, "NODE_UNAVAILABLE") != 0);
+        ASSERT(!reply.error.retryable);
+        ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(strstr(reply.error.message, "65536") != NULL);
+        ASSERT(strstr(reply.error.message, "No request was sent") != NULL);
+        ASSERT_EQ(fb_skew_calls, 0);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    free(text);
     return failures;
 }
 
@@ -21839,6 +21876,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_slug_bound();
     failures += test_fleet_board_peer_lacks_ready_op();
     failures += test_fleet_board_request_too_large();
+    failures += test_fleet_board_oversize_request();
     failures += test_fleet_board_post_input_atomic();
     failures += test_fleet_board_native_busy();
     failures += test_fleet_board_native_status_filters();

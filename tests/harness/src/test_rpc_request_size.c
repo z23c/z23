@@ -18,6 +18,7 @@
 #include "../../../engine/entry/main_cli_dispatch.h"
 #include "test/test_rpc_priv.h"
 #include "base/safe_alloc.h"
+#include "encoding/utilstrencodings.h"
 #include "platform/socket_compat.h"
 #include "platform/clock.h"
 #include <signal.h>
@@ -31,7 +32,7 @@
 #include <fcntl.h>
 
 #define RR_REQUEST_CAP (256u * 1024u)
-#define RR_BODY_CAP ZCL_RPC_CLIENT_BODY_CAP
+#define RR_BODY_CAP RPC_CLIENT_MAX_REQUEST_BODY_BYTES
 #define RR_ACCEPT_MS 2000
 #define RR_RECV_IDLE_S 2
 
@@ -114,6 +115,7 @@ static bool rr_request_matches(const char *buf, size_t len,
     if (!rr_find_seq(buf, len, "\r\n\r\n", 4, &hdr_at)) return false;
     static const char *const formats[] = {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"%s\",\"params\":%s}",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"%s\",\"params\":%s}",
         "{\"jsonrpc\":\"1.0\",\"id\":\"cli\",\"method\":\"%s\",\"params\":%s}",
         "{\"jsonrpc\":\"1.0\",\"id\":\"z\",\"method\":\"%s\",\"params\":%s}",
     };
@@ -278,9 +280,15 @@ static bool rr_wait_child(pid_t pid, int *status, int timeout_ms)
     }
 }
 
+enum rr_client_kind {
+    RR_CLIENT_RELATIVE,
+    RR_CLIENT_ABSOLUTE,
+    RR_CLIENT_LOCAL,
+};
+
 static char *rr_call_with_listener(const char *datadir, const char *method,
                                    const char *params, const char *reply_body,
-                                   int *child_verdict, bool absolute)
+                                   int *child_verdict, enum rr_client_kind kind)
 {
     uint16_t port = 0;
     int listen_fd = rr_listen(&port);
@@ -298,10 +306,21 @@ static char *rr_call_with_listener(const char *datadir, const char *method,
     if (pid == 0)
         rr_serve_child(listen_fd, reply_body, method, params);
     close(listen_fd);
-    char *resp = absolute
-        ? node_rpc_call_at_until(datadir, (int)port, method, params, 250,
-                                 clock_now_monotonic_ns() / 1000000 + 5000)
-        : node_rpc_call_at_deadline(datadir, (int)port, method, params, 250, 5000);
+    char *resp = NULL;
+    if (kind == RR_CLIENT_LOCAL) {
+        resp = zcl_malloc(RR_BODY_CAP, "rr local response");
+        if (resp && rpc_call_local((int)port, "rruser:rrpass", method, params,
+                                  resp, RR_BODY_CAP) < 0) {
+            free(resp);
+            resp = NULL;
+        }
+    } else if (kind == RR_CLIENT_ABSOLUTE) {
+        resp = node_rpc_call_at_until(datadir, (int)port, method, params, 250,
+                                      clock_now_monotonic_ns() / 1000000 + 5000);
+    } else {
+        resp = node_rpc_call_at_deadline(datadir, (int)port, method, params,
+                                         250, 5000);
+    }
     int status = 0;
     if (!rr_wait_child(pid, &status, 10000) || !WIFEXITED(status)) {
         fprintf(stderr, "rr_call_with_listener: child was not observed exiting\n");
@@ -464,7 +483,7 @@ static bool rr_observe_refusal(const char *dir, const char *method,
                                const char *params)
 {
     int verdict = 3;
-    char *resp = rr_call_with_listener(dir, method, params, NULL, &verdict, false);
+    char *resp = rr_call_with_listener(dir, method, params, NULL, &verdict, RR_CLIENT_RELATIVE);
     bool named = resp && strstr(resp, "too large") != NULL;
     bool ok = named && verdict == 2;
     if (!ok) printf("FAIL (verdict=%d refusal=%s)\n", verdict,
@@ -481,6 +500,14 @@ static char *rr_params_for_body_size(size_t size)
     return rr_params_of_size(size - (size_t)overhead);
 }
 
+static char *rr_params_for_local_body_size(size_t size)
+{
+    int overhead = snprintf(NULL, 0,
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"rrmethod\",\"params\":[\"\"]}");
+    if (overhead <= 0 || size < (size_t)overhead) return NULL;
+    return rr_params_of_size(size - (size_t)overhead);
+}
+
 static int rr_absolute_boundaries(const char *dir)
 {
     int failures = 0;
@@ -488,12 +515,33 @@ static int rr_absolute_boundaries(const char *dir)
         char *params = rr_params_for_body_size(size);
         int verdict = 3;
         char *resp = params ? rr_call_with_listener(dir, "rrmethod", params,
-            rr_reply_body, &verdict, true) : NULL;
+            rr_reply_body, &verdict, RR_CLIENT_ABSOLUTE) : NULL;
         bool fitting = size < RR_BODY_CAP;
         bool ok = resp && (fitting
             ? verdict == 0 && strstr(resp, "pong") != NULL
             : verdict == 2 && strstr(resp, "too large") != NULL);
         printf("rpc absolute-deadline exact request boundary %zu... %s\n",
+               size, ok ? "OK" : "FAIL");
+        failures += !ok;
+        free(resp);
+        free(params);
+    }
+    return failures;
+}
+
+static int rr_local_boundaries(const char *dir)
+{
+    int failures = 0;
+    for (size_t size = RR_BODY_CAP - 1; size <= RR_BODY_CAP; size++) {
+        char *params = rr_params_for_local_body_size(size);
+        int verdict = 3;
+        char *resp = params ? rr_call_with_listener(dir, "rrmethod", params,
+            rr_reply_body, &verdict, RR_CLIENT_LOCAL) : NULL;
+        bool fitting = size < RR_BODY_CAP;
+        bool ok = fitting
+            ? resp && verdict == 0 && strstr(resp, "pong") != NULL
+            : !resp && verdict == 2;
+        printf("rpc local exact request boundary %zu... %s\n",
                size, ok ? "OK" : "FAIL");
         failures += !ok;
         free(resp);
@@ -538,7 +586,7 @@ static int rr_large_error(const char *dir)
         "{\"result\":null,\"error\":{\"code\":-1,\"message\":\"%s\"},\"id\":1}", message);
     if (n < 0 || (size_t)n >= sizeof(body)) return 1;
     int verdict = 3;
-    char *reply = rr_call_with_listener(dir, "rrmethod", "[]", body, &verdict, false);
+    char *reply = rr_call_with_listener(dir, "rrmethod", "[]", body, &verdict, RR_CLIENT_RELATIVE);
     struct json_value parsed = {0};
     bool ok = reply && verdict == 0 && json_read(&parsed, reply, strlen(reply));
     const char *actual = json_get_str(json_get(&parsed, "message"));
@@ -602,17 +650,83 @@ int check_rpc_node_client_rejects_oversized_request(void)
     return failures;
 }
 
+static int rr_wire_request(const char *dir, const char *params,
+                           const char *label)
+{
+    int verdict = 3;
+    char *resp = params ? rr_call_with_listener(dir, "rrmethod", params,
+        rr_reply_body, &verdict, RR_CLIENT_RELATIVE) : NULL;
+    bool ok = resp && strstr(resp, "pong") != NULL && verdict == 0;
+    printf("%s... %s\n", label, ok ? "OK" : "FAIL");
+    free(resp);
+    return ok ? 0 : 1;
+}
+
+static char *rr_wiki_params(void)
+{
+    const size_t text_len = 16384;
+    char *text = zcl_malloc(text_len + 1, "rr wiki text");
+    char *params = NULL;
+    if (text) {
+        for (size_t i = 0; i < text_len; i++)
+            text[i] = i % 80 == 79 ? ' ' : 'w';
+        text[text_len] = 0;
+        int n = snprintf(NULL, 0,
+            "[{\"op\":\"post\",\"kind\":\"wiki\",\"slug\":\"rpc-size\","
+            "\"title\":\"Sixteen KiB wiki\",\"text\":\"%s\"}]", text);
+        if (n > 0)
+            params = zcl_malloc((size_t)n + 1, "rr wiki params");
+        if (params)
+            (void)snprintf(params, (size_t)n + 1,
+                "[{\"op\":\"post\",\"kind\":\"wiki\",\"slug\":\"rpc-size\","
+                "\"title\":\"Sixteen KiB wiki\",\"text\":\"%s\"}]", text);
+    }
+    free(text);
+    return params;
+}
+
+static char *rr_bundle_params(void)
+{
+    const size_t raw_len = 9000, encoded_len = 12000;
+    uint8_t *raw = zcl_malloc(raw_len, "rr bundle bytes");
+    char *encoded = zcl_malloc(encoded_len + 1, "rr bundle base64");
+    char *params = NULL;
+    if (raw && encoded) {
+        for (size_t i = 0; i < raw_len; i++)
+            raw[i] = (uint8_t)(i * 31u + 7u);
+        size_t n = EncodeBase64(raw, raw_len, encoded, encoded_len + 1);
+        int plen = n == encoded_len && n > 10240 ? snprintf(NULL, 0,
+            "[{\"op\":\"post\",\"kind\":\"bundle\","
+            "\"ref\":\"0000000000000000000000000000000000000000000000000000000000000001\","
+            "\"scope\":\"fleet\",\"text\":\"%s\"}]", encoded) : -1;
+        if (plen > 0)
+            params = zcl_malloc((size_t)plen + 1, "rr bundle params");
+        if (params)
+            (void)snprintf(params, (size_t)plen + 1,
+                "[{\"op\":\"post\",\"kind\":\"bundle\","
+                "\"ref\":\"0000000000000000000000000000000000000000000000000000000000000001\","
+                "\"scope\":\"fleet\",\"text\":\"%s\"}]", encoded);
+    }
+    free(encoded);
+    free(raw);
+    return params;
+}
+
 static int rr_medium_request(const char *dir)
 {
     char *params = rr_params_for_body_size(16384);
-    int verdict = 3;
-    char *resp = params ? rr_call_with_listener(dir, "rrmethod", params,
-        rr_reply_body, &verdict, false) : NULL;
-    bool ok = resp && strstr(resp, "pong") != NULL && verdict == 0;
-    printf("rpc_node_client_sends_16KiB_request... %s\n", ok ? "OK" : "FAIL");
-    free(resp);
+    int failures = rr_wire_request(dir, params,
+                                   "rpc_node_client_sends_16KiB_request");
     free(params);
-    return ok ? 0 : 1;
+    params = rr_wiki_params();
+    failures += rr_wire_request(dir, params,
+                                "rpc_node_client_sends_16KiB_wiki_request");
+    free(params);
+    params = rr_bundle_params();
+    failures += rr_wire_request(dir, params,
+                                "rpc_node_client_sends_12000_byte_base64_bundle_request");
+    free(params);
+    return failures;
 }
 
 int check_rpc_node_client_sends_max_sized_request(void)
@@ -632,7 +746,7 @@ int check_rpc_node_client_sends_max_sized_request(void)
             ok = false;
         if (ok)
             resp = rr_call_with_listener(dir, "rrmethod", params, rr_reply_body,
-                                         &verdict, false);
+                                         &verdict, RR_CLIENT_RELATIVE);
         /* The largest fitting body must round-trip intact: the listener
          * checked every byte against the expected body, and the client parsed
          * the result out of the reply. */
@@ -647,6 +761,7 @@ int check_rpc_node_client_sends_max_sized_request(void)
         free(params);
         failures += rr_medium_request(dir);
         failures += rr_absolute_boundaries(dir);
+        failures += rr_local_boundaries(dir);
         test_rm_rf(dir);
     }
 
