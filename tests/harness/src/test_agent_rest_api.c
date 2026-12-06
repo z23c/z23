@@ -11,6 +11,12 @@
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/un.h>
+#endif
+
+#define FLEET_ID "eeeeeeee00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define REST "/api/v1"
 #define BOARD REST "/board/posts"
 #define HELP REST "/commands/discover.help"
@@ -41,30 +47,75 @@ static uint16_t rest_available_port(void)
 struct rest_client {
     uint16_t port;
     bool ipv6;
+    const char *unix_path;
+    const char *host;
+    const char *extra_headers;
     char auth[1024];
     char *response;
     size_t capacity;
     const char *body;
 };
 
+static size_t rest_expected_length(const char *response, const char **body)
+{
+    const char *separator = strstr(response, "\r\n\r\n");
+    const char *header = strstr(response, "\r\nContent-Length: ");
+    size_t length;
+    if (!separator || !header || header >= separator ||
+        sscanf(header + sizeof("\r\nContent-Length: ") - 1, "%zu", &length) != 1)
+        return 0;
+    *body = separator + 4;
+    size_t prefix = (size_t)(*body - response);
+    return length <= SIZE_MAX - prefix ? prefix + length : 0;
+}
+
 static int rest_receive(struct rest_client *client, platform_socket_t fd)
 {
-    size_t used = 0;
+    size_t used = 0, expected = 0;
     while (used < client->capacity - 1) {
         int count = platform_socket_receive(fd, client->response + used,
                                             client->capacity - 1 - used);
-        if (count < 0) return -1;
-        if (count == 0) break;
+        if (count <= 0)
+            break;
         used += (size_t)count;
+        client->response[used] = '\0';
+        if (!expected)
+            expected = rest_expected_length(client->response, &client->body);
+        if (expected && used >= expected)
+            break;
     }
-    if (used == client->capacity - 1) return -1;
-    client->response[used] = '\0';
-    const char *separator = strstr(client->response, "\r\n\r\n");
     int status;
-    if (!separator || sscanf(client->response, "HTTP/1.1 %d", &status) != 1)
+    if (!expected || used != expected || sscanf(client->response, "HTTP/1.1 %d", &status) != 1)
         return -1;
-    client->body = separator + 4;
     return status;
+}
+
+static platform_socket_t rest_connect(const struct rest_client *client)
+{
+    struct sockaddr_storage address;
+    socklen_t size;
+#if !defined(_WIN32)
+    if (client->unix_path) {
+        struct sockaddr_un local = {.sun_family = AF_UNIX};
+        int len = snprintf(local.sun_path, sizeof(local.sun_path), "%s", client->unix_path);
+        if (len < 0 || (size_t)len >= sizeof(local.sun_path))
+            return PLATFORM_SOCKET_INVALID;
+        memcpy(&address, &local, sizeof(local));
+        size = sizeof(local);
+    } else
+#endif
+    if (!platform_socket_listen_address(client->ipv6 ? "::1" : "127.0.0.1",
+                                        client->port, false, &address, &size))
+        return PLATFORM_SOCKET_INVALID;
+    platform_socket_t fd = platform_socket_open(address.ss_family, SOCK_STREAM, 0, true, false);
+    if (fd == PLATFORM_SOCKET_INVALID)
+        return fd;
+    if (platform_socket_set_send_timeout(fd, 5000) == 0 &&
+        platform_socket_set_receive_timeout(fd, 5000) == 0 &&
+        platform_socket_connect(fd, (struct sockaddr *)&address, size) == 0)
+        return fd;
+    platform_socket_close(fd);
+    return PLATFORM_SOCKET_INVALID;
 }
 
 static int rest_request(struct rest_client *client, const char *method,
@@ -72,26 +123,22 @@ static int rest_request(struct rest_client *client, const char *method,
                         const void *body, size_t length)
 {
     client->body = "";
-    struct sockaddr_storage address;
-    socklen_t size;
-    if (!platform_socket_listen_address(client->ipv6 ? "::1" : "127.0.0.1",
-                                        client->port, false, &address, &size))
-        return -1;
-    platform_socket_t fd = platform_socket_open(address.ss_family, SOCK_STREAM, 0,
-                                                true, false);
+    platform_socket_t fd = rest_connect(client);
     if (fd == PLATFORM_SOCKET_INVALID) return -1;
 
+    char literal[32];
+    snprintf(literal, sizeof(literal), "%s:%u", client->ipv6 ? "[::1]" : "127.0.0.1",
+             client->port);
+    const char *host = client->host ? client->host : client->unix_path ? "localhost" : literal;
     char headers[2048];
     int n = snprintf(headers, sizeof(headers),
-                     "%s %s HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n"
+                     "%s %s HTTP/1.1\r\nHost: %s\r\n%s%sConnection: close\r\n"
                      "Content-Type: %s\r\nContent-Length: %zu\r\n\r\n",
-                     method, path, authenticated ? client->auth : "",
+                     method, path, host, authenticated ? client->auth : "",
+                     client->extra_headers ? client->extra_headers : "",
                      content_type, length);
     int status = -1;
     if (n <= 0 || (size_t)n >= sizeof(headers) ||
-        platform_socket_set_send_timeout(fd, 5000) < 0 ||
-        platform_socket_set_receive_timeout(fd, 5000) < 0 ||
-        platform_socket_connect(fd, (struct sockaddr *)&address, size) < 0 ||
         !platform_socket_send_all(fd, headers, (size_t)n) ||
         (body && !platform_socket_send_all(fd, body, length)))
         goto done;
@@ -140,6 +187,13 @@ static bool rest_auth(struct rest_client *client, const char *dir)
     return n > 0 && (size_t)n < sizeof(client->auth);
 }
 
+static int rest_public(struct rest_client *client, const char *method,
+                       const char *path, const char *body)
+{
+    return rest_request(client, method, path, false, "application/json",
+                        body, body ? strlen(body) : 0);
+}
+
 static bool rest_string(const struct json_value *value, const char *expected)
 {
     const char *string = json_get_str(value);
@@ -155,8 +209,11 @@ static bool rest_board_row(struct json_value *row, const char *id)
 
 static bool rest_board_list(const struct json_value *args, struct json_value *result)
 {
-    if (!rest_string(json_get(args, "scope"), "public") ||
-        !rest_string(json_get(args, "room"), "contrib")) return false;
+    if (!rest_string(json_get(args, "scope"), "public")) return false;
+    if (rest_string(json_get(args, "room"), "work"))
+        return json_read(result, "{\"posts\":[]}", sizeof("{\"posts\":[]}") - 1);
+    const char *room = json_get_str(json_get(args, "room"));
+    if (*room && strcmp(room, "contrib") != 0) return false;
     const char *ids[] = {UNIQUE_ID, MATCH_ID1, MATCH_ID2};
     struct json_value rows = {0}, row = {0};
     json_set_array(&rows);
@@ -169,6 +226,18 @@ static bool rest_board_list(const struct json_value *args, struct json_value *re
     return ok;
 }
 
+static bool rest_board_post(const struct json_value *args, struct json_value *result)
+{
+    if (!rest_string(json_get(args, "scope"), "public") ||
+        !rest_string(json_get(args, "room"), "contrib")) return false;
+    const struct json_value *kind = json_get(args, "kind");
+    bool expected = rest_string(kind, "bundle") ?
+        rest_string(json_get(args, "ref"), UNIQUE_ID) &&
+        *json_get_str(json_get(args, "text")) :
+        rest_string(json_get(args, "text"), "fixture post");
+    return expected && json_push_kv_str(result, "id", UNIQUE_ID);
+}
+
 static bool rest_board(const struct json_value *params, bool help, struct json_value *result)
 {
     if (help) return false;
@@ -177,21 +246,26 @@ static bool rest_board(const struct json_value *params, bool help, struct json_v
     json_set_object(result);
     if (!json_push_kv_bool(result, "ok", true)) return false;
     if (rest_string(op, "list")) return rest_board_list(args, result);
+    if (rest_string(op, "wiki_list"))
+        return rest_string(json_get(args, "scope"), "public") &&
+            json_read(result, "{\"posts\":[],\"more\":false}",
+                      sizeof("{\"posts\":[],\"more\":false}") - 1);
     if (rest_string(op, "status")) return json_push_kv_int(result, "posts", 3);
-    if (rest_string(op, "post")) {
-        if (!rest_string(json_get(args, "scope"), "public") ||
-            !rest_string(json_get(args, "room"), "contrib")) return false;
-        const struct json_value *kind = json_get(args, "kind");
-        bool expected = rest_string(kind, "bundle") ?
-            rest_string(json_get(args, "ref"), UNIQUE_ID) &&
-            *json_get_str(json_get(args, "text")) :
-            rest_string(json_get(args, "text"), "fixture post");
-        return expected && json_push_kv_str(result, "id", UNIQUE_ID);
-    }
+    if (rest_string(op, "post")) return rest_board_post(args, result);
+    if (rest_string(op, "show") && rest_string(json_get(args, "id"), FLEET_ID))
+        return json_read(result, "{\"ok\":true,\"scope\":\"fleet\",\"text\":\"private fixture\"}",
+            sizeof("{\"ok\":true,\"scope\":\"fleet\",\"text\":\"private fixture\"}") - 1);
     if (!rest_string(op, "show") || !rest_string(json_get(args, "id"), UNIQUE_ID))
         return false;
 
     return rest_board_row(result, UNIQUE_ID) && json_push_kv_bool(result, "ok", true);
+}
+
+static bool rest_chain(const struct json_value *params, bool help, struct json_value *result)
+{
+    (void)params;
+    static const char chain[] = "{\"chain\":\"main\",\"blocks\":23,\"headers\":24}";
+    return !help && json_read(result, chain, sizeof(chain) - 1);
 }
 
 static bool rest_legacy(const struct json_value *params, bool help, struct json_value *result)
@@ -238,16 +312,14 @@ static int rest_command_routes(struct rest_client *client)
     int failures = 0;
     struct json_value answer = {0};
     TEST_CASE("agent REST index, OpenAPI and command results over authenticated HTTP") {
-        ASSERT_EQ(rest_request(client, "GET", REST, false, "application/json", NULL, 0), 401);
-        ASSERT(rest_parse(client, &answer));
-        ASSERT(rest_string(json_get(json_get(&answer, "error"), "code"), "UNAUTHORIZED"));
         ASSERT_EQ(rest_json(client, "GET", REST, NULL), 200);
         ASSERT(rest_parse(client, &answer));
         ASSERT(json_get_bool(json_get(&answer, "ok")));
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 12);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 17);
+        ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
 
         ASSERT_EQ(rest_json(client, "GET", REST "/openapi.json", NULL), 200);
         ASSERT(rest_parse(client, &answer));
@@ -377,11 +449,124 @@ static int rest_contrib_routes(struct rest_client *client, const char *dir)
     return failures;
 }
 
+static int rest_cookie_free(struct rest_client *client)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    TEST_CASE("public TCP discovery, board, work and wiki need no cookie") {
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "principal"), "public"));
+        ASSERT_EQ(json_size(json_get(&answer, "caps")), 1);
+        ASSERT(rest_string(json_at(json_get(&answer, "caps"), 0), "public_read"));
+        ASSERT_EQ(rest_public(client, "GET", REST "/status", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT_EQ(json_get_int(json_get(&answer, "blocks")), 23);
+        ASSERT_EQ(rest_public(client, "GET", REST "/commands", NULL), 200);
+        ASSERT_EQ(rest_public(client, "GET", BOARD "?scope=public", NULL), 200);
+        ASSERT_EQ(rest_public(client, "GET", REST "/board/status", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "scope"), "public"));
+        ASSERT(!json_get(&answer, "posts"));
+        ASSERT_EQ(rest_public(client, "GET", REST "/work?level=haiku&limit=2", NULL), 200);
+        ASSERT_EQ(rest_public(client, "GET", REST "/wiki", NULL), 200);
+        ASSERT_EQ(rest_public(client, "GET", REST "/wiki?scope=fleet&q=secret", NULL), 401);
+        ASSERT_EQ(rest_public(client, "GET", BOARD "?scope=%66leet", NULL), 401);
+        ASSERT(strstr(client->body, "AUTH_REQUIRED"));
+        ASSERT_EQ(rest_public(client, "GET", BOARD "/" FLEET_ID, NULL), 401);
+        ASSERT(!strstr(client->body, "private fixture"));
+        ASSERT_EQ(rest_public(client, "GET", REST "/contrib/status", NULL), 401);
+        ASSERT_EQ(rest_public(client, "POST", BOARD, "{}"), 401);
+        ASSERT(strstr(client->body, "AUTH_REQUIRED") && strstr(client->body, "api.sock"));
+    } TEST_END
+    json_free(&answer);
+    return failures;
+}
+
+static int rest_browser_guards(struct rest_client *client)
+{
+    int failures = 0;
+    TEST_CASE("loopback TCP REST rejects rebinding, browser headers and invalid authorization") {
+        client->host = "evil.com:8023";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 421);
+        ASSERT(strstr(client->body, "DNS_REBINDING_BLOCKED"));
+        client->host = NULL;
+        client->extra_headers = "Origin: https://evil.com\r\n";
+        ASSERT_EQ(rest_json(client, "GET", REST, NULL), 403);
+        ASSERT(strstr(client->body, "CROSS_SITE_BLOCKED"));
+        client->extra_headers = "Sec-Fetch-Site: cross-site\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 403);
+        ASSERT(strstr(client->body, "CROSS_SITE_BLOCKED"));
+        client->extra_headers = "Sec-Fetch-Site: NoNe\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        client->extra_headers = "Host: 127.0.0.1\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 413);
+        client->extra_headers = "Origin: a\r\nOrigin: b\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 413);
+        client->extra_headers = "Sec-Fetch-Site: none\r\nSec-Fetch-Site: none\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 413);
+        client->extra_headers = "Authorization: Basic invalid\r\n";
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 401);
+        ASSERT(strstr(client->body, "UNAUTHORIZED"));
+    } TEST_END
+    client->host = NULL;
+    client->extra_headers = NULL;
+    return failures;
+}
+
+#if !defined(_WIN32)
+static bool rest_stale_socket(const char *dir)
+{
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    int len = snprintf(address.sun_path, sizeof(address.sun_path), "%s/api.sock", dir);
+    if (len < 0 || (size_t)len >= sizeof(address.sun_path))
+        return false;
+    platform_socket_t fd = platform_socket_open(AF_UNIX, SOCK_STREAM, 0, true, false);
+    if (fd == PLATFORM_SOCKET_INVALID)
+        return false;
+    bool bound = platform_socket_bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    platform_socket_close(fd);
+    return bound;
+}
+
+static int rest_unix_routes(struct rest_client *client)
+{
+    int failures = 0;
+    char path[108];
+    struct json_value answer = {0};
+    TEST_CASE("local AF_UNIX peer needs no cookie and has no custody grant") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        struct stat info;
+        ASSERT_EQ(stat(path, &info), 0);
+        ASSERT_EQ(info.st_mode & 0777, 0600);
+        client->unix_path = path;
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "principal"), "peercred"));
+        ASSERT(rest_string(json_get(&answer, "unix_socket"), path));
+        ASSERT_EQ(json_size(json_get(&answer, "caps")), 4);
+        ASSERT_EQ(rest_public(client, "POST", BOARD,
+                            "{\"room\":\"contrib\",\"text\":\"fixture post\"}"), 201);
+        ASSERT_EQ(rest_public(client, "POST", HELP, "{}"), 200);
+        ASSERT_EQ(rest_public(client, "POST", REST "/commands/core.epoch.anchor", "{}"), 403);
+        ASSERT(strstr(client->body, "CUSTODY_DENIED"));
+    } TEST_END
+    client->unix_path = NULL;
+    json_free(&answer);
+    return failures;
+}
+#endif
+
 int test_agent_rest_api(void)
 {
     int failures = rest_loopback();
     char dir[4096];
+#if defined(_WIN32)
     if (!test_mkdtemp(dir, sizeof(dir), "agent_rest_api")) return failures + 1;
+#else
+    if (!test_mksockdir(dir, sizeof(dir), "agent_rest_api", sizeof("api.sock") - 1))
+        return failures + 1;
+#endif
 #ifdef _WIN32
     const char *state_key = "ZCL_STATE_ROOT";
 #else
@@ -408,21 +593,38 @@ int test_agent_rest_api(void)
         const struct rpc_command legacy = {"control", "agent_rest_legacy", rest_legacy, true};
         ASSERT(rpc_table_append(&table, &board));
         ASSERT(rpc_table_append(&table, &legacy));
+        const struct rpc_command chain = {"blockchain", "getblockchaininfo", rest_chain, true};
+        ASSERT(rpc_table_append(&table, &chain));
         set_rpc_warmup_finished();
         rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
+#if !defined(_WIN32)
+        ASSERT(rest_stale_socket(dir));
+#endif
         started = rpc_http_start(&table, client.port, NULL, NULL, dir);
         ASSERT(started);
         ASSERT(rest_auth(&client, dir));
         if (rest_ipv6_available()) {
             client.ipv6 = true;
-            ASSERT_EQ(rest_json(&client, "GET", REST, NULL), 200);
+            ASSERT_EQ(rest_public(&client, "GET", REST, NULL), 200);
             client.ipv6 = false;
         }
+        failures += rest_cookie_free(&client);
+        failures += rest_browser_guards(&client);
+#if !defined(_WIN32)
+        failures += rest_unix_routes(&client);
+#endif
         failures += rest_command_routes(&client);
         failures += rest_board_routes(&client);
         failures += rest_contrib_routes(&client, dir);
     } TEST_END
     if (started) rpc_http_stop();
+#if !defined(_WIN32)
+    char path[sizeof(dir) + sizeof("/api.sock")];
+    snprintf(path, sizeof(path), "%s/api.sock", dir);
+    struct stat stopped;
+    if (started && (lstat(path, &stopped) == 0 || errno != ENOENT))
+        failures++;
+#endif
     rpc_http_set_rest_handler(NULL, NULL);
     free(client.response);
     if (isolated) {

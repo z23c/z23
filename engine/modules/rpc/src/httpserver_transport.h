@@ -17,6 +17,10 @@ struct rpc_conn {
     /* A TLS connection accepted but not yet handshaken: a worker runs
      * SSL_accept (never the accept loop) before request handling. */
     bool tls_pending;
+    bool is_unix_socket;
+    uint32_t peer_uid;
+    uint32_t peer_pid;
+    bool peercred_verified;
     /* peer holds the source address resolved at accept time. */
     bool peer_resolved;
     /* The middleware already admitted this peer (the TLS accept loop's
@@ -25,6 +29,11 @@ struct rpc_conn {
     bool mw_admitted;
     struct rpc_http_peer_key peer;
 };
+
+#define RPC_HTTP_UNIX_PATH_CAP 108
+platform_socket_t rpc_http_unix_open(const char *datadir);
+void rpc_http_unix_close(void);
+bool rpc_http_unix_verify(struct rpc_conn *conn);
 
 bool conn_write_all(const struct rpc_conn *conn, const void *data, size_t size);
 bool read_line(const struct rpc_conn *conn, char *line, size_t capacity);

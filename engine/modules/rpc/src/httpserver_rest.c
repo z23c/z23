@@ -14,6 +14,16 @@
 
 #define REST_JSON "application/json; charset=utf-8"
 
+enum rest_header_flag {
+    REST_AUTH = 1u << 0,
+    REST_HOST = 1u << 4,
+    REST_ORIGIN = 1u << 5,
+    REST_FETCH_SITE = 1u << 6,
+};
+
+#define REST_OPERATOR_CAPS (RPC_REST_CAP_PUBLIC_READ | RPC_REST_CAP_OPERATOR_READ | \
+                            RPC_REST_CAP_COMMONS_WRITE | RPC_REST_CAP_TX_INTENT)
+
 struct rest_headers {
     size_t length;
     bool seen_length;
@@ -22,15 +32,20 @@ struct rest_headers {
     char type[256];
     char title[4096];
     char card[4096];
+    char host[4096];
+    char origin[4096];
+    char fetch_site[4096];
 };
 
 static void rest_refuse(struct rpc_conn *conn, int status, const char *reason,
                         const char *code, const char *message)
 {
-    char body[512];
+    char body[768];
     int n = snprintf(body, sizeof(body),
-        "{\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
-        code, message);
+        "{\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"%s}}",
+        code, message, status == 401
+            ? ",\"hint\":\"Use curl --unix-socket <datadir>/api.sock http://localhost/api/v1/... for zero-cookie local access\""
+            : "");
     if (n > 0 && (size_t)n < sizeof(body))
         rpc_conn_send_response_with_type(conn, status, reason, REST_JSON,
                                         body, (size_t)n);
@@ -63,6 +78,9 @@ static bool rest_header_store(struct rest_headers *headers, char *line)
         {"Content-Type", headers->type, sizeof(headers->type)},
         {"X-Z23-Title", headers->title, sizeof(headers->title)},
         {"X-Z23-Card", headers->card, sizeof(headers->card)},
+        {"Host", headers->host, sizeof(headers->host)},
+        {"Origin", headers->origin, sizeof(headers->origin)},
+        {"Sec-Fetch-Site", headers->fetch_site, sizeof(headers->fetch_site)},
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         if (strcasecmp(line, fields[i].name) != 0)
@@ -115,12 +133,94 @@ static bool rest_authenticate(struct rpc_conn *conn,
     return true;
 }
 
+static bool rest_literal_host(const char *host)
+{
+    const char *suffix;
+    if (strncmp(host, "127.0.0.1", 9) == 0)
+        suffix = host + 9;
+    else if (strncmp(host, "[::1]", 5) == 0)
+        suffix = host + 5;
+    else
+        return false;
+    if (!*suffix)
+        return true;
+    return suffix[0] == ':' && suffix[1] &&
+           suffix[1 + strspn(suffix + 1, "0123456789")] == '\0';
+}
+
+static bool rest_tcp_guard(struct rpc_conn *conn, const struct rest_headers *headers,
+                           const char *version)
+{
+    bool host_ok = headers->seen_fields & REST_HOST
+        ? rest_literal_host(headers->host) : strcmp(version, "HTTP/1.0") == 0;
+    if (!host_ok) {
+        rest_refuse(conn, 421, "Misdirected Request", "DNS_REBINDING_BLOCKED",
+                    "Host header must be literal 127.0.0.1 or [::1]");
+        return false;
+    }
+    if ((headers->seen_fields & REST_ORIGIN) ||
+        ((headers->seen_fields & REST_FETCH_SITE) &&
+         strcasecmp(headers->fetch_site, "none") != 0)) {
+        rest_refuse(conn, 403, "Forbidden", "CROSS_SITE_BLOCKED",
+                    "Browser cross-site requests to local Agent REST API are blocked");
+        return false;
+    }
+    return true;
+}
+
+static bool rest_public_read(const char *path)
+{
+    static const char *const exact[] = {
+        "/api/v1", "/api/v1/", "/api/v1/openapi.json", "/api/v1/status",
+        "/api/v1/commands", "/api/v1/board/posts", "/api/v1/board/status",
+        "/api/v1/work", "/api/v1/wiki",
+    };
+    static const char *const detail[] = {
+        "/api/v1/commands/", "/api/v1/board/posts/", "/api/v1/work/", "/api/v1/wiki/",
+    };
+    for (size_t i = 0; i < sizeof(exact) / sizeof(*exact); i++)
+        if (strcmp(path, exact[i]) == 0)
+            return true;
+    for (size_t i = 0; i < sizeof(detail) / sizeof(*detail); i++) {
+        size_t len = strlen(detail[i]);
+        if (strncmp(path, detail[i], len) == 0 && path[len] && !strchr(path + len, '/'))
+            return true;
+    }
+    return false;
+}
+
+static bool rest_authorize(struct rpc_conn *conn,
+                            const struct rpc_http_request_context *context,
+                            struct rpc_http_peer_key peer, struct rest_headers *headers,
+                            struct rpc_http_rest_request *req)
+{
+    if (conn->peercred_verified) {
+        req->principal = RPC_REST_PRINCIPAL_PEERCRED;
+        req->caps = REST_OPERATOR_CAPS;
+        return true;
+    }
+    if (headers->seen_fields & REST_AUTH) {
+        if (!rest_authenticate(conn, context, peer, headers))
+            return false;
+        req->principal = RPC_REST_PRINCIPAL_LEGACY_COOKIE;
+        req->caps = REST_OPERATOR_CAPS;
+        return true;
+    }
+    if (strcmp(req->method, "GET") == 0 && rest_public_read(req->path)) {
+        req->caps = RPC_REST_CAP_PUBLIC_READ;
+        return true;
+    }
+    rest_refuse(conn, 401, "Unauthorized", "AUTH_REQUIRED",
+                "Write and private routes require local AF_UNIX api.sock or Basic auth");
+    return false;
+}
+
 static bool rest_admit(struct rpc_conn *conn,
                        const struct rpc_http_request_context *context,
                        struct rpc_http_peer_key peer, const char *method,
-                       struct rest_headers *headers)
+                       const char *version, struct rest_headers *headers)
 {
-    if (conn->ssl || !rpc_http_peer_key_is_loopback(peer)) {
+    if (conn->ssl || (!conn->peercred_verified && !rpc_http_peer_key_is_loopback(peer))) {
         (void)rest_read_headers(conn, NULL);
         rest_refuse(conn, 403, "Forbidden", "LOOPBACK_ONLY",
                     "Agent REST API is loopback-only");
@@ -143,7 +243,7 @@ static bool rest_admit(struct rpc_conn *conn,
                     "Use GET or POST");
         return false;
     }
-    return rest_authenticate(conn, context, peer, headers);
+    return conn->peercred_verified || rest_tcp_guard(conn, headers, version);
 }
 
 static void rest_invoke(struct rpc_conn *conn,
@@ -189,41 +289,50 @@ static char *rest_read_body(struct rpc_conn *conn, size_t len)
 void rpc_http_rest_dispatch(
     struct rpc_conn *conn, const struct rpc_http_request_context *context,
     struct rpc_http_peer_key peer, const char *method, char *path,
-    int tmo_slot, struct trace_span *span)
+    const char *version, int tmo_slot, struct trace_span *span)
 {
     struct rest_headers headers = {0};
-    if (!rest_admit(conn, context, peer, method, &headers))
-        return;
-    if (strlen(path) == 1023) {
-        rest_refuse(conn, 414, "URI Too Long", "URI_TOO_LONG",
-                    "REST request target exceeds the supported length");
+    bool admitted = rest_admit(conn, context, peer, method, version, &headers);
+    if (!admitted || strlen(path) == 1023) {
+        memory_cleanse(headers.auth, sizeof(headers.auth));
+        if (admitted)
+            rest_refuse(conn, 414, "URI Too Long", "URI_TOO_LONG",
+                        "REST request target exceeds the supported length");
         return;
     }
-
-    size_t len = strcmp(method, "POST") == 0 ? headers.length : 0;
-    char *body = len ? rest_read_body(conn, len) : NULL;
-    if (len && !body)
-        return;
 
     char *query = strchr(path, '?');
     if (query)
         *query++ = '\0';
-    if (tmo_slot >= 0)
-        rpc_timeout_set_method(context->timeout, tmo_slot, path);
-    trace_attr_str(span, "method", path);
-
-    const struct rpc_http_rest_request req = {
+    char socket_path[RPC_HTTP_UNIX_PATH_CAP];
+    (void)rpc_http_unix_socket_path(socket_path, sizeof(socket_path));
+    struct rpc_http_rest_request req = {
         .method = method,
         .path = path,
         .query = query ? query : "",
         .content_type = headers.type,
         .x_z23_title = headers.title,
         .x_z23_card = headers.card,
-        .body = body ? body : "",
-        .body_len = len,
         .rpc_table = context->table,
         .datadir = context->datadir ? context->datadir : "",
+        .peer_uid = conn->peer_uid,
+        .peer_pid = conn->peer_pid,
+        .via_unix_socket = conn->is_unix_socket,
+        .unix_socket_path = socket_path,
     };
+    bool authorized = rest_authorize(conn, context, peer, &headers, &req);
+    memory_cleanse(headers.auth, sizeof(headers.auth));
+    if (!authorized)
+        return;
+    size_t len = strcmp(method, "POST") == 0 ? headers.length : 0;
+    char *body = len ? rest_read_body(conn, len) : NULL;
+    if (len && !body)
+        return;
+    req.body = body ? body : "";
+    req.body_len = len;
+    if (tmo_slot >= 0)
+        rpc_timeout_set_method(context->timeout, tmo_slot, path);
+    trace_attr_str(span, "method", path);
     rest_invoke(conn, context, &req);
     if (body) {
         memory_cleanse(body, len);

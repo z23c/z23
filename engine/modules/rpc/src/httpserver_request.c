@@ -618,12 +618,13 @@ void rpc_http_request_handle(
     if (!read_line(&conn, line, sizeof(line)))
         goto done;
 
-    if (sscanf(line, "%15s %1023s", method, path) != 2)
+    char version[16] = "";
+    if (sscanf(line, "%15s %1023s %15s", method, path, version) < 2)
         goto done;
 
     if (strcmp(path, "/api/v1") == 0 || strncmp(path, "/api/v1/", 8) == 0 ||
         strncmp(path, "/api/v1?", 8) == 0) {
-        rpc_http_rest_dispatch(&conn, context, peer, method, path,
+        rpc_http_rest_dispatch(&conn, context, peer, method, path, version,
                                tmo_slot, rpc_span);
         goto done;
     }

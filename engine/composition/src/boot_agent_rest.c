@@ -20,6 +20,11 @@ static const struct {
     const char *path, *get, *post, *parameter;
 } routes[] = {
     {API, "Discover the REST API", NULL, NULL},
+    {API "/status", "Read compact node status", NULL, NULL},
+    {API "/work", "List public work cards", NULL, NULL},
+    {API "/work/{id}", "Read a public work card", NULL, "id"},
+    {API "/wiki", "List or search wiki pages", NULL, NULL},
+    {API "/wiki/{slug}", "Read a wiki page", NULL, "slug"},
     {OPENAPI, "Get the OpenAPI document", NULL, NULL},
     {API "/board/posts", "List board posts", "Create a board post", NULL},
     {API "/board/posts/{id_or_prefix}", "Read a board post", NULL, "id_or_prefix"},
@@ -37,6 +42,7 @@ static const char *rest_reason(int status)
     case 200: return "OK";
     case 201: return "Created";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -73,6 +79,8 @@ bool boot_agent_rest_error(struct rpc_http_rest_response *resp, int status,
     json_set_object(&out);
     bool ok = json_push_kv_str(&error, "code", code) &&
               json_push_kv_str(&error, "message", message) &&
+              (status != 401 || json_push_kv_str(&error, "hint",
+                  "Use curl --unix-socket <datadir>/api.sock http://localhost/api/v1/... for zero-cookie local access")) &&
               json_push_kv_bool(&out, "ok", false) &&
               json_push_kv(&out, "error", &error);
     if (ok)
@@ -80,6 +88,12 @@ bool boot_agent_rest_error(struct rpc_http_rest_response *resp, int status,
     json_free(&error);
     json_free(&out);
     return ok ? true : rest_fail(resp);
+}
+
+bool boot_agent_rest_auth_required(struct rpc_http_rest_response *resp)
+{
+    return boot_agent_rest_error(resp, 401, "AUTH_REQUIRED",
+        "Write and private routes require local AF_UNIX api.sock or Basic auth");
 }
 
 bool boot_agent_rest_body(const struct rpc_http_rest_request *req,
@@ -221,7 +235,8 @@ static bool rest_endpoints(struct json_value *list)
     return true;
 }
 
-static bool rest_index(struct rpc_http_rest_response *resp)
+static bool rest_index(const struct rpc_http_rest_request *req,
+                       struct rpc_http_rest_response *resp)
 {
     const struct zcl_command_registry *catalog = zcl_command_catalog();
     size_t count = 0;
@@ -233,7 +248,7 @@ static bool rest_index(struct rpc_http_rest_response *resp)
     bool ok = rest_endpoints(&endpoints) &&
         json_push_kv_bool(&out, "ok", true) &&
         json_push_kv_str(&out, "api", "z23.agent_rest.v1") &&
-        json_push_kv_str(&out, "auth", "HTTP Basic (.cookie or rpcuser:rpcpassword), loopback only") &&
+        boot_agent_rest_access(req, &out) &&
         json_push_kv_str(&out, "openapi", OPENAPI) &&
         json_push_kv(&out, "endpoints", &endpoints) &&
         json_push_kv_int(&out, "commands_count", (int64_t)count);
@@ -312,7 +327,11 @@ static bool rest_openapi(struct rpc_http_rest_response *resp)
     static const char base[] =
         "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Z23 Agent REST API\",\"version\":\"1.0.0\"},"
         "\"components\":{\"securitySchemes\":{\"basicAuth\":{\"type\":\"http\",\"scheme\":\"basic\"}}},"
-        "\"security\":[{\"basicAuth\":[]}]}";
+        "\"security\":[{},{\"basicAuth\":[]}],"
+        "\"x-z23-access\":["
+        "\"curl --unix-socket ~/.zclassic-c23/api.sock http://localhost/api/v1\","
+        "\"curl http://127.0.0.1:8023/api/v1 (use the running node's RPC port)\","
+        "\"Legacy Basic auth on loopback TCP for private reads and writes\"]}";
     const struct zcl_command_registry *catalog = zcl_command_catalog();
     struct json_value out = {0}, paths = {0}, commands = {0};
     json_set_array(&commands);
@@ -438,7 +457,7 @@ static bool rest_discovery(const struct rpc_http_rest_request *req,
     const char *path = req->path;
     bool get = strcmp(req->method, "GET") == 0;
     if (get && (strcmp(path, API) == 0 || strcmp(path, API "/") == 0))
-        return rest_index(resp);
+        return rest_index(req, resp);
     if (get && strcmp(path, OPENAPI) == 0)
         return rest_openapi(resp);
     if (get && strcmp(path, COMMANDS) == 0)
@@ -454,6 +473,10 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
 {
     (void)user_ctx;
     const char *path = req->path;
+    if (strcmp(req->method, "POST") == 0 && !(req->caps & RPC_REST_CAP_COMMONS_WRITE))
+        return boot_agent_rest_auth_required(resp);
+    if (strcmp(path, API "/contrib/status") == 0 && !(req->caps & RPC_REST_CAP_OPERATOR_READ))
+        return boot_agent_rest_auth_required(resp);
     if (strncmp(path, COMMANDS "/", sizeof(COMMANDS)) == 0)
         return rest_command(req, resp, path + sizeof(COMMANDS));
     if (strcmp(path, API "/contrib/status") == 0 ||
@@ -462,5 +485,5 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
         return boot_agent_rest_contrib(req, resp);
     if (strncmp(path, API "/board/", sizeof(API "/board/") - 1) == 0)
         return boot_agent_rest_board(req, resp);
-    return rest_discovery(req, resp);
+    return boot_agent_rest_ux(req, resp) || rest_discovery(req, resp);
 }

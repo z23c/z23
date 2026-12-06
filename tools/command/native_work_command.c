@@ -248,7 +248,8 @@ static bool work_reject(struct json_value *rejected, const char *id,
 /* True for a need post in room `work` signed by the owner key. */
 static bool work_owned_need(const struct json_value *post, const char *owner)
 {
-    return strcmp(json_get_str(json_get(post, "kind")), "need") == 0 &&
+    return strcmp(json_get_str(json_get(post, "scope")), "public") == 0 &&
+           strcmp(json_get_str(json_get(post, "kind")), "need") == 0 &&
            strcmp(json_get_str(json_get(post, "room")), k_work_room) == 0 &&
            strcmp(json_get_str(json_get(post, "host")), owner) == 0;
 }

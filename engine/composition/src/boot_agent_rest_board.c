@@ -261,6 +261,9 @@ static bool board_exact(const struct rpc_http_rest_request *req,
     bool answered;
     if (status != 200)
         answered = board_error(resp, status, &result);
+    else if (!(req->caps & RPC_REST_CAP_OPERATOR_READ) &&
+             strcmp(json_get_str(json_get(&result, "scope")), "public") != 0)
+        answered = boot_agent_rest_auth_required(resp);
     else if (!board_visible(view, &result))
         answered = board_missing(resp);
     else
@@ -359,6 +362,27 @@ static bool board_show(const struct rpc_http_rest_request *req,
     return answered;
 }
 
+static bool board_public_status(const struct rpc_http_rest_request *req,
+                                 struct rpc_http_rest_response *resp)
+{
+    struct json_value input = {0}, result = {0}, out = {0};
+    json_set_object(&input);
+    json_set_object(&out);
+    bool built = json_push_kv_str(&input, "op", "list") &&
+                 json_push_kv_str(&input, "scope", "public") &&
+                 json_push_kv_int(&input, "limit", 1);
+    int status = built ? board_rpc(req, &input, &result) : 500;
+    bool ok = json_push_kv_bool(&out, "ok", true) &&
+              json_push_kv_str(&out, "scope", "public");
+    bool answered = status == 200 && ok ? boot_agent_rest_json(resp, 200, &out)
+        : boot_agent_rest_error(resp, 503, "BOARD_UNAVAILABLE",
+                                "The public board could not answer. Retry later.");
+    json_free(&out);
+    json_free(&result);
+    json_free(&input);
+    return answered;
+}
+
 static bool board_status(const struct rpc_http_rest_request *req,
                          struct rpc_http_rest_response *resp)
 {
@@ -385,13 +409,17 @@ bool boot_agent_rest_board(const struct rpc_http_rest_request *req,
     if (strcmp(req->method, "GET"))
         return boot_agent_rest_error(resp, 405, "METHOD_NOT_ALLOWED", "Unsupported method for this board route");
     if (status)
-        return board_status(req, resp);
+        return req->caps & RPC_REST_CAP_OPERATOR_READ ? board_status(req, resp)
+                                                    : board_public_status(req, resp);
     struct json_value query;
     json_init(&query);
     bool valid = boot_agent_rest_query(req->query, &query);
     bool answered;
     if (!valid)
         answered = boot_agent_rest_error(resp, 400, "BAD_QUERY", "Invalid board query string");
+    else if (!(req->caps & RPC_REST_CAP_OPERATOR_READ) && json_get(&query, "scope") &&
+             strcmp(json_get_str(json_get(&query, "scope")), "public") != 0)
+        answered = boot_agent_rest_auth_required(resp);
     else if (posts)
         answered = board_list(req, resp, &query);
     else

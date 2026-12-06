@@ -78,6 +78,7 @@ static platform_socket_t g_listen_thread_v6_fd = PLATFORM_SOCKET_INVALID;
 /* The listener thread's own copy of g_listen_fd.  rpc_http_start writes it
  * just before spawning the thread; rpc_http_stop never writes it. */
 static platform_socket_t g_listen_thread_fd = PLATFORM_SOCKET_INVALID;
+static platform_socket_t g_unix_listener = PLATFORM_SOCKET_INVALID;
 static pthread_t g_listen_thread;
 static bool g_listen_thread_started = false;
 /* g_running coordinates the listener + worker threads with rpc_http_stop().
@@ -296,8 +297,17 @@ static void rpc_plain_accept(platform_socket_t listener)
     }
     struct rpc_conn conn = { .fd = client_fd, .ssl = NULL,
                              .admitted_us = 0 };
-    conn.peer_resolved = rpc_http_middleware_peer_key(
-        (struct sockaddr *)&peer_addr, addr_len, &conn.peer);
+    conn.is_unix_socket = listener == g_unix_listener;
+    if (conn.is_unix_socket) {
+        if (!rpc_http_unix_verify(&conn)) {
+            rpc_conn_close(&conn);
+            return;
+        }
+        conn.mw_admitted = true;
+    } else {
+        conn.peer_resolved = rpc_http_middleware_peer_key(
+            (struct sockaddr *)&peer_addr, addr_len, &conn.peer);
+    }
     if (!rpc_http_queue_admit(conn)) {
         /* Bound the 503 write: this runs ON THE ACCEPT LOOP, so a
          * client that never reads its rejection would otherwise
@@ -316,11 +326,17 @@ static void *listen_thread_fn(void *arg)
 {
     (void)arg;
     /* Snapshot descriptors are published by thread creation. */
-    platform_socket_pollfd listeners[] = {
-        {.fd = g_listen_thread_fd, .events = PLATFORM_SOCKET_POLL_READ},
-        {.fd = g_listen_thread_v6_fd, .events = PLATFORM_SOCKET_POLL_READ},
+    const platform_socket_t sockets[] = {
+        g_listen_thread_fd, g_listen_thread_v6_fd, g_unix_listener,
     };
-    size_t count = g_listen_thread_v6_fd == PLATFORM_SOCKET_INVALID ? 1 : 2;
+    platform_socket_pollfd listeners[3];
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(sockets) / sizeof(sockets[0]); i++) {
+        if (sockets[i] != PLATFORM_SOCKET_INVALID)
+            listeners[count++] = (platform_socket_pollfd){
+                .fd = sockets[i], .events = PLATFORM_SOCKET_POLL_READ,
+            };
+    }
     while (g_running) {
         int ready = platform_socket_poll(listeners, count, RPC_HTTP_ACCEPT_POLL_MS);
         if (ready < 0 && g_running &&
@@ -873,6 +889,7 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
         goto fail;
     rpc_http_start_phase(&phase_timer, "spawn_workers");
 
+    g_unix_listener = rpc_http_unix_open(datadir);
     g_listen_thread_fd = g_listen_fd;
     g_listen_thread_v6_fd = g_listen_v6_fd;
     if (thread_registry_spawn("zcl_rpc_listen", listen_thread_fn, NULL,
@@ -928,6 +945,11 @@ void rpc_http_stop(void)
         pthread_join(g_listen_thread, NULL);
         g_listen_thread_started = false;
         thread_liveness_retire(&g_rpc_listen_liveness);
+    }
+    if (g_unix_listener != PLATFORM_SOCKET_INVALID) {
+        platform_socket_close(g_unix_listener);
+        g_unix_listener = PLATFORM_SOCKET_INVALID;
+        rpc_http_unix_close();
     }
     if (g_workers_started > 0) {
         for (size_t i = 0; i < g_workers_started; i++)

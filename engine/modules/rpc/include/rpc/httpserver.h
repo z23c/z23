@@ -13,6 +13,20 @@
 
 #define RPC_HTTP_MAX_RESP_BYTES ((size_t)128 * 1024 * 1024)
 
+enum rpc_rest_principal {
+    RPC_REST_PRINCIPAL_PUBLIC = 0,
+    RPC_REST_PRINCIPAL_PEERCRED,
+    RPC_REST_PRINCIPAL_LEGACY_COOKIE,
+};
+
+#define RPC_REST_CAP_PUBLIC_READ   (1ULL << 0)
+#define RPC_REST_CAP_OPERATOR_READ (1ULL << 1)
+#define RPC_REST_CAP_COMMONS_WRITE (1ULL << 2)
+#define RPC_REST_CAP_TX_INTENT     (1ULL << 3)
+/* REST never grants ambient custody signing. */
+
+bool rpc_http_unix_socket_path(char *out, size_t cap);
+
 /* Request strings are borrowed for the duration of the callback. */
 struct rpc_http_rest_request {
     const char *method;
@@ -25,6 +39,12 @@ struct rpc_http_rest_request {
     size_t body_len;
     const struct rpc_table *rpc_table;
     const char *datadir;
+    enum rpc_rest_principal principal;
+    uint64_t caps;
+    uint32_t peer_uid;
+    uint32_t peer_pid;
+    bool via_unix_socket;
+    const char *unix_socket_path;
 };
 
 struct rpc_http_rest_response {
