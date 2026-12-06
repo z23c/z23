@@ -1833,7 +1833,7 @@ static int fox_case_attempt_allocations(void)
     (void)test_rm_rf_recursive(root);
     return failures;
 }
-
+int fox_shm_cases(void);
 int fox_repair_cases(void);
 int fox_pair_cases(void);
 int fox_train_cases(void);
@@ -1846,8 +1846,8 @@ int test_fleet_objectives(void)
     /* Never the real HOME ledger: every case that reaches the producer sees
      * a path that does not exist unless the case names its own fixture. */
     (void)setenv("ZCL_C3_STOPWATCH_HISTORY", FOX_NO_STOPWATCH, 1);
-    /* Never the real experiment ledger: no XDG state root exists here. */
     (void)setenv("XDG_STATE_HOME", FOX_NO_STATE, 1);
+    (void)setenv("ZCL_HOST_GC_RAM_SCRATCH_DIR", "", 1);
     failures += fox_case_sync();
     failures += fox_case_ledger_extent();
     failures += fox_case_windows();
@@ -1863,7 +1863,7 @@ int test_fleet_objectives(void)
     failures += fox_case_attempt_allocations();
     failures += fox_repair_cases();
     failures += fox_pair_cases();
-    failures += fox_train_cases();
+    failures += fox_train_cases() + fox_shm_cases();
     char root[512];
     char outcomes_ok[1024], outcomes_missing[1024];
     char attempts_dir[1024], inflight_dir[1024];

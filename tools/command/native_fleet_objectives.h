@@ -166,6 +166,10 @@ struct zcl_objective_value zcl_objectives_node_tip_lag_blocks(
     const struct zcl_objectives_options *options);
 struct zcl_objective_value zcl_objectives_node_warm_restart_s(
     const struct zcl_objectives_options *options);
+/* Allocated bytes in provably dead direct-child scratch roots. The walk is
+ * read-only, never follows symlinks, and never crosses a filesystem. */
+struct zcl_objective_value zcl_objectives_shm_scratch_dead_bytes(
+    const struct zcl_objectives_options *options);
 /* Hours until the soonest expiry among the newest-epoch device pairings in
  * the local pairing store (native_fleet_objectives_pair.c). */
 struct zcl_objective_value zcl_objectives_device_pair_ttl_h(

@@ -1,11 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The PRODUCT producers behind `fleet.objectives` — what the
- *          running node itself measures about itself: resident memory and
- *          tip lag from the same status brief `z23 status` prints, and the
- *          seconds from process start to serving from the datadir's
- *          boot_status.json beacon. Read-only, no new RPC client, and a
- *          node that is down or silent is unmeasured with the reason, never
- *          a fabricated number.
+ * purpose: The native node and host producers behind `fleet.objectives`:
+ *          resident memory and tip lag from the same status brief `z23 status`
+ *          prints, seconds from process start to serving from the datadir's
+ *          boot_status.json beacon, and a read-only dry run of dead tmpfs test
+ *          scratch. A node that is down or silent is unmeasured with the reason,
+ *          never a fabricated number.
  *
  * Tests never need a live node: options->brief names a file holding a
  * status-brief document that is read instead of asking the node, and
@@ -18,12 +17,23 @@
 #include "controllers/native_handler_body.h"
 #include "controllers/status_native_handlers.h"
 #include "json/json.h"
+#include "platform/time_compat.h"
 #include "util/boot_phase.h"
 #include "util/boot_status.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#endif
 
 #define OBJ_NODE_DOC_MAX (256u * 1024u)
 
@@ -302,5 +312,355 @@ struct zcl_objective_value zcl_objectives_node_warm_restart_s(
                        "latest boot: started_unix=%s updated_unix=%s; source identity unavailable",
                        started, updated);
     obj_node_boot_interval(&v, &snap);
+    return v;
+}
+
+
+#if defined(__linux__)
+#define OBJ_SHM_ROOT_DEFAULT "/dev/shm/z23-scratch"
+#define OBJ_SHM_ROOT_VARIABLE "ZCL_HOST_GC_RAM_SCRATCH_DIR"
+#define OBJ_SHM_LOCK_NAME ".z23-runner.lock"
+#define OBJ_SHM_KEEP_NAME ".z23-keep"
+
+enum {
+    OBJ_SHM_GRACE_SECONDS = 120,
+    OBJ_SHM_LEGACY_SECONDS = 6 * 3600,
+    OBJ_SHM_KEEP_SECONDS = 6 * 3600,
+    OBJ_SHM_KEEP_PRESSURE_SECONDS = 3600,
+    OBJ_SHM_PRESSURE_FREE_PCT = 25,
+    OBJ_SHM_MAX_DEPTH = 200
+};
+
+struct obj_shm_proof {
+    int lockfd;
+    bool dir_locked;
+    bool file_locked;
+};
+
+static bool obj_shm_add_bytes(const struct stat *st, uint64_t *bytes)
+{
+    uint64_t allocated;
+    if (st->st_blocks <= 0)
+        return true;
+    if ((uint64_t)st->st_blocks > UINT64_MAX / 512u)
+        goto overflow;
+    allocated = (uint64_t)st->st_blocks * 512u;
+    if (allocated > UINT64_MAX - *bytes)
+        goto overflow;
+    *bytes += allocated;
+    return true;
+overflow:
+    errno = EOVERFLOW;
+    return false;
+}
+
+static int obj_shm_open_dir(int parentfd, const char *name,
+                            const struct stat *want)
+{
+    struct stat got;
+    int fd = openat(parentfd, name,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &got) != 0) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (!S_ISDIR(got.st_mode) || got.st_dev != want->st_dev ||
+        got.st_ino != want->st_ino) {
+        (void)close(fd);
+        errno = ESTALE;
+        return -1;
+    }
+    return fd;
+}
+
+static bool obj_shm_walk_entry(int parentfd, const char *name, dev_t dev,
+                               unsigned depth, uint64_t *bytes);
+
+static bool obj_shm_walk_children(int fd, dev_t dev, unsigned depth,
+                                  uint64_t *bytes)
+{
+    int dupfd = dup(fd);
+    DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+    bool ok = true;
+    int saved = 0;
+    if (!dir) {
+        saved = errno;
+        if (dupfd >= 0)
+            (void)close(dupfd);
+        errno = saved;
+        return false;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            saved = errno;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (!obj_shm_walk_entry(fd, entry->d_name, dev, depth, bytes)) {
+            ok = false;
+            saved = errno;
+            break;
+        }
+    }
+    if (closedir(dir) != 0 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok)
+        errno = saved;
+    return ok;
+}
+
+static bool obj_shm_walk_entry(int parentfd, const char *name, dev_t dev,
+                               unsigned depth, uint64_t *bytes)
+{
+    struct stat st;
+    bool ok;
+    int fd, saved;
+    if (fstatat(parentfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT;
+    if (S_ISDIR(st.st_mode) && st.st_dev != dev) {
+        errno = EXDEV;
+        return false;
+    }
+    if (!obj_shm_add_bytes(&st, bytes))
+        return false;
+    if (!S_ISDIR(st.st_mode))
+        return true;
+    if (depth >= OBJ_SHM_MAX_DEPTH) {
+        errno = ELOOP;
+        return false;
+    }
+    fd = obj_shm_open_dir(parentfd, name, &st);
+    if (fd < 0)
+        return errno == ENOENT;
+    ok = obj_shm_walk_children(fd, dev, depth + 1, bytes);
+    saved = errno;
+    if (close(fd) != 0 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok)
+        errno = saved;
+    return ok;
+}
+
+static int64_t obj_shm_keep_seconds(int parentfd)
+{
+    struct statfs fs;
+    if (fstatfs(parentfd, &fs) != 0 || fs.f_blocks == 0)
+        return OBJ_SHM_KEEP_SECONDS;
+    if ((uint64_t)fs.f_bavail * 100u <
+        (uint64_t)fs.f_blocks * OBJ_SHM_PRESSURE_FREE_PCT)
+        return OBJ_SHM_KEEP_PRESSURE_SECONDS;
+    return OBJ_SHM_KEEP_SECONDS;
+}
+
+static bool obj_shm_keep_fresh(int rootfd, int64_t now, int64_t keep_seconds,
+                               bool *fresh)
+{
+    struct stat st;
+    *fresh = false;
+    if (fstatat(rootfd, OBJ_SHM_KEEP_NAME, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT;
+    if (S_ISREG(st.st_mode))
+        *fresh = (int64_t)st.st_mtime > now - keep_seconds;
+    return true;
+}
+
+static bool obj_shm_try_flock(int fd, bool *locked)
+{
+    *locked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    return *locked || errno == EWOULDBLOCK || errno == EAGAIN;
+}
+
+static void obj_shm_proof_close(int rootfd, struct obj_shm_proof *proof)
+{
+    if (proof->file_locked)
+        (void)flock(proof->lockfd, LOCK_UN);
+    if (proof->dir_locked)
+        (void)flock(rootfd, LOCK_UN);
+    if (proof->lockfd >= 0)
+        (void)close(proof->lockfd);
+    (void)close(rootfd);
+}
+
+static bool obj_shm_lock_proof(int rootfd, struct obj_shm_proof *proof,
+                               bool *live)
+{
+    *proof = (struct obj_shm_proof){.lockfd = -1};
+    *live = false;
+    if (!obj_shm_try_flock(rootfd, &proof->dir_locked))
+        return false;
+    if (!proof->dir_locked) {
+        *live = true;
+        return true;
+    }
+    proof->lockfd = openat(rootfd, OBJ_SHM_LOCK_NAME,
+                           O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (proof->lockfd < 0)
+        return errno == ENOENT;
+    if (!obj_shm_try_flock(proof->lockfd, &proof->file_locked))
+        return false;
+    if (!proof->file_locked)
+        *live = true;
+    return true;
+}
+
+static bool obj_shm_root(int parentfd, const char *name, const struct stat *st,
+                         int64_t now, int64_t keep_seconds, uint64_t *bytes,
+                         bool *dead)
+{
+    struct obj_shm_proof proof;
+    uint64_t seen = 0;
+    bool live, fresh, ok;
+    int rootfd;
+    *dead = false;
+    rootfd = obj_shm_open_dir(parentfd, name, st);
+    if (rootfd < 0)
+        return errno == ENOENT;
+    if (!obj_shm_lock_proof(rootfd, &proof, &live)) {
+        obj_shm_proof_close(rootfd, &proof);
+        return false;
+    }
+    if (live) {
+        obj_shm_proof_close(rootfd, &proof);
+        return true;
+    }
+    if (!obj_shm_keep_fresh(rootfd, now, keep_seconds, &fresh)) {
+        obj_shm_proof_close(rootfd, &proof);
+        return false;
+    }
+    if (fresh) {
+        obj_shm_proof_close(rootfd, &proof);
+        return true;
+    }
+    int64_t floor = proof.lockfd >= 0 ? OBJ_SHM_GRACE_SECONDS
+                                      : OBJ_SHM_LEGACY_SECONDS;
+    if ((int64_t)st->st_mtime > now - floor) {
+        obj_shm_proof_close(rootfd, &proof);
+        return true;
+    }
+    ok = obj_shm_walk_entry(parentfd, name, st->st_dev, 0, &seen);
+    obj_shm_proof_close(rootfd, &proof);
+    if (ok) {
+        *bytes = seen;
+        *dead = true;
+    }
+    return ok;
+}
+
+static bool obj_shm_consider(int parentfd, const char *name, int64_t now,
+                             int64_t keep_seconds, uint64_t *bytes)
+{
+    struct stat st;
+    uint64_t seen = 0;
+    bool dead;
+    if (fstatat(parentfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+        return true;
+    if (!obj_shm_root(parentfd, name, &st, now, keep_seconds, &seen, &dead))
+        return false;
+    if (dead && seen > UINT64_MAX - *bytes) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    if (dead)
+        *bytes += seen;
+    return true;
+}
+
+static bool obj_shm_scan(int parentfd, int64_t now, uint64_t *bytes)
+{
+    int dupfd = dup(parentfd);
+    DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+    int64_t keep_seconds = obj_shm_keep_seconds(parentfd);
+    bool ok = true;
+    int saved = 0;
+    if (!dir) {
+        saved = errno;
+        if (dupfd >= 0)
+            (void)close(dupfd);
+        errno = saved;
+        return false;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            saved = errno;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (!obj_shm_consider(parentfd, entry->d_name, now, keep_seconds, bytes)) {
+            ok = false;
+            saved = errno;
+            break;
+        }
+    }
+    if (closedir(dir) != 0 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok)
+        errno = saved;
+    return ok;
+}
+#endif
+
+struct zcl_objective_value zcl_objectives_shm_scratch_dead_bytes(
+    const struct zcl_objectives_options *options)
+{
+    struct zcl_objective_value v = {0};
+#if !defined(__linux__)
+    (void)options;
+    obj_node_reason(&v, "not supported on this host", "");
+#else
+    const char *root = getenv(OBJ_SHM_ROOT_VARIABLE);
+    uint64_t bytes = 0;
+    int64_t now = options && options->now > 0 ? options->now : platform_time_wall_unix();
+    int parentfd, saved;
+    if (!root)
+        root = OBJ_SHM_ROOT_DEFAULT;
+    if (!root[0]) {
+        obj_node_reason(&v, "scratch root disabled by " OBJ_SHM_ROOT_VARIABLE, "");
+        return v;
+    }
+    parentfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentfd < 0 && errno == ENOENT) {
+        v.measured = true;
+        v.value = 0;
+        return v;
+    }
+    if (parentfd < 0) {
+        obj_node_reason(&v, "cannot read scratch root", root);
+        return v;
+    }
+    bool ok = obj_shm_scan(parentfd, now, &bytes);
+    saved = errno;
+    (void)close(parentfd);
+    if (!ok) {
+        errno = saved;
+        obj_node_reason(&v, "cannot completely measure scratch root", root);
+    } else if (bytes > INT64_MAX) {
+        obj_node_reason(&v, "dead scratch bytes exceed the reporting range", "");
+    } else {
+        v.measured = true;
+        v.value = (int64_t)bytes;
+        (void)snprintf(v.note, sizeof(v.note),
+                       "allocated bytes in unlocked, unkept roots past the grace window");
+    }
+#endif
     return v;
 }
