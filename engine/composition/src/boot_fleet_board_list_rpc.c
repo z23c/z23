@@ -27,23 +27,55 @@ static bool fb_show_store_offset(struct json_value *result,
     return ok;
 }
 
+static void fb_show_ambiguous(struct json_value *result,
+                              const uint8_t matches[][32], size_t count)
+{
+    fb_error(result, "AMBIGUOUS_ID",
+             "id prefix matches multiple posts; pass more hex characters");
+    struct json_value arr;
+    json_init(&arr);
+    json_set_array(&arr);
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++) {
+        char hex[65];
+        fleet_board_id_to_hex(matches[i], hex);
+        struct json_value item;
+        json_init(&item);
+        json_set_str(&item, hex);
+        ok = json_push_back(&arr, &item);
+        json_free(&item);
+    }
+    if (ok)
+        (void)json_push_kv(result, "matches", &arr);
+    json_free(&arr);
+}
+
 void fb_op_show(struct node_db *ndb, const struct json_value *in,
                 struct json_value *result)
 {
-    uint8_t id[32];
     const char *hex = fb_str(in, "id", NULL);
-    if (!hex || !fleet_board_id_from_hex(hex, id)) {
-        fb_error(result, "BAD_ID", "id must be a 64-character post id");
-        return;
-    }
     struct db_fleet_board_post row;
-    enum fleet_board_lookup_status lookup = db_fleet_board_post_lookup_checked(ndb, id, &row);
-    if (lookup == FLEET_BOARD_LOOKUP_ERROR) {
-        fb_error(result, "BOARD_READ_FAILED", "the local board post could not be read; inspect node storage logs");
+    uint8_t matches[5][32];
+    size_t match_count = 0;
+    enum fleet_board_prefix_status status =
+        db_fleet_board_post_find_prefix(ndb, hex, &row, matches, 5,
+                                        &match_count);
+    if (status == FLEET_BOARD_PREFIX_INVALID) {
+        fb_error(result, "BAD_ID",
+                 "id must be an 8 to 64 character hex post id");
         return;
     }
-    if (lookup == FLEET_BOARD_LOOKUP_ABSENT) {
+    if (status == FLEET_BOARD_PREFIX_UNREADABLE) {
+        fb_error(result, "BOARD_READ_FAILED",
+                 "the local board post could not be read; inspect node storage logs");
+        return;
+    }
+    if (status == FLEET_BOARD_PREFIX_NOT_FOUND) {
         fb_error(result, "NOT_FOUND", "no post with that id is held here");
+        return;
+    }
+    if (status == FLEET_BOARD_PREFIX_AMBIGUOUS) {
+        fb_show_ambiguous(result, matches, match_count);
         return;
     }
     json_set_object(result);

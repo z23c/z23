@@ -279,6 +279,26 @@ enum fleet_board_reclaim db_fleet_board_reclaim_expired(
 bool db_fleet_board_post_find(struct node_db *ndb, const uint8_t id[32],
                               struct db_fleet_board_post *out);
 
+enum fleet_board_prefix_status {
+    FLEET_BOARD_PREFIX_NOT_FOUND = 0,
+    FLEET_BOARD_PREFIX_FOUND,
+    FLEET_BOARD_PREFIX_AMBIGUOUS,
+    FLEET_BOARD_PREFIX_INVALID,
+    FLEET_BOARD_PREFIX_UNREADABLE,
+};
+
+/* Bounded 8..64 hex-character id or prefix lookup using an indexed primary-key
+ * range scan. Length 64 delegates to exact lookup. Returns FOUND with *out
+ * filled on a single verified match, AMBIGUOUS with up to matches_cap 32-byte
+ * ids written to matches_out when 2+ rows match, NOT_FOUND when absent,
+ * INVALID when prefix_hex is not 8..64 ASCII hex chars, and UNREADABLE on
+ * storage or row-verification failure. */
+enum fleet_board_prefix_status db_fleet_board_post_find_prefix(
+    struct node_db *ndb, const char *prefix_hex,
+    struct db_fleet_board_post *out,
+    uint8_t matches_out[][32], size_t matches_cap,
+    size_t *match_count_out);
+
 /* Newest-first listing under `filter`. Returns the number written, at most
  * `max` (capped at FLEET_BOARD_LIST_MAX). Expired discussions are excluded;
  * durable wiki revisions remain discoverable.

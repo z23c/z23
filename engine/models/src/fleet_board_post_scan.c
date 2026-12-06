@@ -461,3 +461,152 @@ void board_apply_filter_more(struct qb *q, const struct fleet_board_filter *filt
                      filter->max_arrival);
     board_apply_exclude_room(q, filter->exclude_room);
 }
+
+static int fb_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
+}
+
+/* Parse 8..64 ASCII hex chars into inclusive 32-byte primary-key bounds. */
+static bool fb_prefix_bounds(const char *hex, uint8_t lo[32], uint8_t hi[32],
+                             size_t *hex_len_out)
+{
+    if (!hex)
+        return false;
+    size_t len = strlen(hex);
+    if (len < 8 || len > 64)
+        return false;
+    memset(lo, 0x00, 32);
+    memset(hi, 0xFF, 32);
+    for (size_t i = 0; i < len; i++) {
+        int nib = fb_hex_nibble(hex[i]);
+        if (nib < 0)
+            return false;
+        size_t byte_idx = i / 2;
+        if ((i & 1u) == 0) {
+            lo[byte_idx] = (uint8_t)(nib << 4);
+            hi[byte_idx] = (uint8_t)((nib << 4) | 0x0Fu);
+        } else {
+            lo[byte_idx] = (uint8_t)((lo[byte_idx] & 0xF0u) | (uint8_t)nib);
+            hi[byte_idx] = lo[byte_idx];
+        }
+    }
+    *hex_len_out = len;
+    return true;
+}
+
+static enum fleet_board_prefix_status fb_prefix_exact(
+    struct node_db *ndb, const uint8_t id[32], struct db_fleet_board_post *out,
+    uint8_t matches_out[][32], size_t matches_cap, size_t *match_count_out)
+{
+    enum fleet_board_lookup_status st =
+        db_fleet_board_post_lookup_checked(ndb, id, out);
+    if (st == FLEET_BOARD_LOOKUP_ERROR)
+        return FLEET_BOARD_PREFIX_UNREADABLE;
+    if (st == FLEET_BOARD_LOOKUP_ABSENT)
+        return FLEET_BOARD_PREFIX_NOT_FOUND;
+    if (matches_out && matches_cap > 0)
+        memcpy(matches_out[0], out->post.id, 32);
+    if (match_count_out)
+        *match_count_out = 1;
+    return FLEET_BOARD_PREFIX_FOUND;
+}
+
+static enum fleet_board_prefix_status fb_prefix_finish(
+    bool clean, size_t seen, struct db_fleet_board_post *out,
+    size_t *match_count_out)
+{
+    if (!clean) {
+        memset(out, 0, sizeof(*out));
+        return FLEET_BOARD_PREFIX_UNREADABLE;
+    }
+    if (seen == 0) {
+        memset(out, 0, sizeof(*out));
+        return FLEET_BOARD_PREFIX_NOT_FOUND;
+    }
+    if (seen == 1) {
+        if (match_count_out)
+            *match_count_out = 1;
+        return FLEET_BOARD_PREFIX_FOUND;
+    }
+    memset(out, 0, sizeof(*out));
+    return FLEET_BOARD_PREFIX_AMBIGUOUS;
+}
+
+static enum fleet_board_prefix_status fb_prefix_scan(
+    struct node_db *ndb, const uint8_t lo[32], const uint8_t hi[32],
+    struct db_fleet_board_post *out, uint8_t matches_out[][32], size_t cap,
+    size_t *match_count_out)
+{
+    size_t limit = (cap >= 2 ? cap : 2) + 1;
+    struct qb q;
+    fleet_board_select_row(&q, ndb);
+    qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_GE, lo, 32);
+    qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_LE, hi, 32);
+    qb_order_by(&q, QB_C_fleet_board_posts_id, QB_ASC);
+    qb_limit(&q, (int64_t)limit);
+
+    sqlite3_stmt *s = NULL;
+    if (!QB_PREPARE(ndb, &q, s)) {
+        LOG_WARN("fleet.board", "prefix lookup prepare failed: %s",
+                 qb_error(&q));
+        return FLEET_BOARD_PREFIX_UNREADABLE;
+    }
+
+    size_t seen = 0;
+    size_t recorded = 0;
+    bool clean = true;
+    struct db_fleet_board_post row;
+    enum zcl_step step;
+    while ((step = ar_step_checked(s, "fleet.board prefix lookup", NULL)) ==
+           ZCL_STEP_ROW) {
+        if (!fleet_board_row_read(s, &row)) {
+            clean = false;
+            break;
+        }
+        if (seen == 0)
+            *out = row;
+        if (matches_out && recorded < cap) {
+            memcpy(matches_out[recorded], row.post.id, 32);
+            recorded++;
+        }
+        seen++;
+    }
+    if (step == ZCL_STEP_ERROR || sqlite3_finalize(s) != SQLITE_OK)
+        clean = false;
+    if (match_count_out && clean && seen > 1)
+        *match_count_out = recorded;
+    return fb_prefix_finish(clean, seen, out, match_count_out);
+}
+
+enum fleet_board_prefix_status db_fleet_board_post_find_prefix(
+    struct node_db *ndb, const char *prefix_hex,
+    struct db_fleet_board_post *out,
+    uint8_t matches_out[][32], size_t matches_cap,
+    size_t *match_count_out)
+{
+    if (match_count_out)
+        *match_count_out = 0;
+    if (!out)
+        return FLEET_BOARD_PREFIX_UNREADABLE;
+    memset(out, 0, sizeof(*out));
+
+    uint8_t lo[32], hi[32];
+    size_t hex_len = 0;
+    if (!fb_prefix_bounds(prefix_hex, lo, hi, &hex_len))
+        return FLEET_BOARD_PREFIX_INVALID;
+    if (!ndb || !ndb->open)
+        return FLEET_BOARD_PREFIX_UNREADABLE;
+    if (hex_len == 64)
+        return fb_prefix_exact(ndb, lo, out, matches_out, matches_cap,
+                               match_count_out);
+
+    size_t cap = matches_cap > 16 ? 16 : matches_cap;
+    return fb_prefix_scan(ndb, lo, hi, out, matches_out, cap, match_count_out);
+}

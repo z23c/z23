@@ -2453,6 +2453,7 @@ static void run_full_suite_late_and_specs(int *failures)
     { extern int test_fleet_board_carriage(void); *failures += test_fleet_board_carriage(); }
     { extern int test_fleet_board_inbox(void); *failures += test_fleet_board_inbox(); }
     { extern int test_fleet_board_thread(void); *failures += test_fleet_board_thread(); }
+    { extern int test_fleet_board_prefix(void); *failures += test_fleet_board_prefix(); }
     { extern int test_fleet_board_replication(void); *failures += test_fleet_board_replication(); }
     { extern int test_board_site(void); *failures += test_board_site(); }
 
