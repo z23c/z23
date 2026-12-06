@@ -301,11 +301,9 @@ static int resident_child_clear_slot(int fd, size_t n_extra)
     return moved;
 }
 
-/* A confined child starts from a clean signal state: nothing the caller
- * blocked or ignored survives the exec, and it dies with the caller. The
- * getppid() re-check closes the window where the caller exits between the
- * fork and PR_SET_PDEATHSIG. */
-static void resident_child_clean_signals(pid_t parent)
+/* A confined child starts from a clean signal state. Protocol residents die
+ * with the caller; desktop apps are detached like the old app launcher. */
+static void resident_child_clean_signals(pid_t parent, bool desktop)
 {
     sigset_t none;
     sigemptyset(&none);
@@ -316,9 +314,9 @@ static void resident_child_clean_signals(pid_t parent)
         sigaction(sig, &dfl, NULL);
     }
 #if defined(__linux__)
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) _exit(126);
+    if (!desktop && prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) _exit(126);
 #endif
-    if (getppid() != parent) _exit(126);
+    if (!desktop && getppid() != parent) _exit(126);
 }
 
 /* A setup failure must send an errno byte before closing the status pipe.
@@ -396,7 +394,7 @@ static void resident_child_exec(struct resident_child_plan plan,
     if (borrowed_logfd >= 0 && close(borrowed_logfd) != 0)
         resident_child_setup_fail(plan.status_write, errno);
     if (setsid() < 0) _exit(126);
-    if (plan.profile) resident_child_clean_signals(plan.parent);
+    if (plan.profile) resident_child_clean_signals(plan.parent, desktop_signals);
     else if (desktop_signals) resident_child_desktop_signals(plan.status_write);
     resident_child_place_fds(&plan);
     if (plan.stdout_to_stderr && dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -416,10 +414,8 @@ static void resident_child_exec(struct resident_child_plan plan,
     _exit(126); /* unreachable: execve returns only on failure */
 }
 
-/* A confined image must be a static ELF (ADR-0004: apps are static PIE). A
- * PT_INTERP image would need a loader and libraries, which means granting
- * whole directories; no manifest field names exact interpreter objects yet,
- * so it is refused by name. */
+/* Confined images are static by default. A desktop or resident caller may
+ * explicitly permit PT_INTERP after pinning its read/execute runtime grants. */
 #if defined(__linux__)
 #define RESIDENT_ELF_PHNUM_MAX 128u
 
@@ -469,7 +465,7 @@ static int resident_image_native(const Elf64_Ehdr *eh)
 }
 
 static bool resident_image_static_only(const struct platform_positioned_file *file,
-                                       char *error, size_t error_size)
+                                       bool allow_dynamic, char *error, size_t error_size)
 {
     Elf64_Ehdr eh;
     if (!resident_image_check_headers(file, &eh)) {
@@ -511,12 +507,12 @@ static bool resident_image_static_only(const struct platform_positioned_file *fi
                           " program header");
             return false;
         }
-        if (ph.p_type == PT_INTERP) {
+        if (ph.p_type == PT_INTERP && !allow_dynamic) {
             errno = ENOEXEC;
             resident_fail(error, error_size,
                           "resident launch: IMAGE_HAS_INTERPRETER: PT_INTERP"
-                          " images are refused; apps must be static PIE (no"
-                          " loader directory is ever granted)");
+                          " images are refused by default; a desktop profile"
+                          " must explicitly grant its runtime");
             return false;
         }
     }
@@ -525,9 +521,10 @@ static bool resident_image_static_only(const struct platform_positioned_file *fi
 
 #else
 static bool resident_image_static_only(const struct platform_positioned_file *file,
-                                       char *error, size_t error_size)
+                                       bool allow_dynamic, char *error, size_t error_size)
 {
     (void)file;
+    (void)allow_dynamic;
     errno = ENOTSUP;
     resident_fail(error, error_size,
                   "resident launch: CONFINEMENT_UNAVAILABLE: Linux-only");
@@ -744,7 +741,8 @@ static bool resident_spawn_linux(struct resident_launch *launch,
         return false;
     }
     if (!resident_preflight_bytes(launch, file, error, error_size)) return false;
-    if (profile && !resident_image_static_only(file, error, error_size)) return false;
+    if (profile && !resident_image_static_only(file, launch->allow_dynamic_image,
+                                               error, error_size)) return false;
     if (!resident_extra_fds_check(launch, profile, error, error_size)) return false;
     int ipc[2] = {-1, -1}, status_pipe[2] = {-1, -1};
     if (!resident_spawn_channels(ipc, status_pipe, error, error_size))
@@ -832,10 +830,11 @@ static int resident_log_duplicate(const struct resident_launch *launch,
                                   const struct os_sandbox_profile *profile,
                                   char *error, size_t error_size)
 {
+    (void)profile;
     if (!launch->log_stdio) return -1;
-    if (profile || launch->null_stdio || launch->n_extra_fds || launch->log_stdio_fd < 3) {
+    if (launch->null_stdio || launch->n_extra_fds || launch->log_stdio_fd < 3) {
         errno = EINVAL;
-        resident_fail(error, error_size, "resident launch: log stdio requires an unconfined spawn and a separate log fd");
+        resident_fail(error, error_size, "resident launch: log stdio requires a separate log fd");
         return -2;
     }
     const struct platform_positioned_file *file =

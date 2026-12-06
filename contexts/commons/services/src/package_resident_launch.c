@@ -1,7 +1,9 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: own installed app snapshot lifetime around the existing resident seam. */
 #include "services/package_resident.h"
+#include "services/package_resident_manifest.h"
 #include "platform/os_proc.h"
+#include "platform/file_metadata.h"
 #include "platform/temp_directory.h"
 #include "base/hex.h"
 #include "sha3/sha3.h"
@@ -416,6 +418,47 @@ static bool pr_receipt_image_valid(const struct package_resident *app)
         pr_same_digest(r->image_sha3_hex, app->artifact.accepted.image_sha3_hex);
 }
 
+static struct zcl_result pr_runtime_grants(struct package_resident_confinement *c)
+{
+    static const struct {
+        const char *path;
+        enum package_resident_grant grant;
+    } paths[] = {
+        {"/usr/lib", PACKAGE_RESIDENT_GRANT_EXECUTE},
+        {"/usr/lib64", PACKAGE_RESIDENT_GRANT_EXECUTE},
+        {"/etc/ld.so.cache", PACKAGE_RESIDENT_GRANT_READ},
+        {"/dev/null", PACKAGE_RESIDENT_GRANT_WRITE},
+        {"/dev/urandom", PACKAGE_RESIDENT_GRANT_READ},
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        if (platform_file_shape_read(paths[i].path) == PLATFORM_FILE_SHAPE_MISSING)
+            continue;
+        ZCL_CHECK(package_resident_confinement_add(c, paths[i].path, paths[i].grant));
+    }
+    return ZCL_OK;
+}
+
+static bool pr_spawn_confined(struct package_resident *app, char *const argv[],
+                              char *const envp[], char *error, size_t error_size)
+{
+    struct package_resident_manifest manifest;
+    struct package_resident_confinement confinement;
+    package_resident_manifest_init(&manifest);
+    struct zcl_result built = package_resident_manifest_profile(
+        &manifest, app->snapshot_image, &confinement);
+    if (built.ok) built = pr_runtime_grants(&confinement);
+    if (!built.ok) {
+        (void)snprintf(error, error_size, "%s", built.message);
+        package_resident_confinement_release(&confinement);
+        return false;
+    }
+    app->launch.allow_dynamic_image = true;
+    bool spawned = resident_launch_spawn_confined(&app->launch, argv, envp,
+        &confinement.profile, &app->receipt, error, error_size);
+    package_resident_confinement_release(&confinement);
+    return spawned;
+}
+
 struct zcl_result package_resident_start(struct package_resident *app)
 {
     if (!app || app->launch.spawned || !app->snapshot_image[0])
@@ -425,7 +468,7 @@ struct zcl_result package_resident_start(struct package_resident *app)
     char *env[] = {"Z23_RESIDENT_STARTUP_V2=1", NULL};
     if (!resident_startup_check(&app->startup, error, sizeof(error)))
         return ZCL_ERR(-1, "resident-startup-budget: %s", error);
-    if (!resident_launch_spawn(&app->launch, argv, env, &app->receipt, error, sizeof(error)))
+    if (!pr_spawn_confined(app, argv, env, error, sizeof(error)))
         return ZCL_ERR(-1, "resident-spawn-refused: %s", error);
     if (!pr_receipt_process_valid(app) || !pr_receipt_image_valid(app)) {
         struct zcl_result cleanup = package_resident_close(app);

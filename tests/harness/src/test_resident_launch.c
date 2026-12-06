@@ -934,6 +934,79 @@ static int rl_confined_checks(const struct package_resident_artifact *good,
     return failures;
 }
 
+#if defined(__linux__)
+static bool rl_start_exchange(struct package_resident *app)
+{
+    char error[RESIDENT_LAUNCH_ERROR_MAX] = {0};
+    if (!resident_startup_read(&app->launch, &app->startup, error, sizeof(error))) {
+        printf("resident start: startup exchange failed: %s\n", error);
+        return false;
+    }
+    if (!resident_launch_send_frame(&app->launch, "probe", 5, 2000,
+                                    error, sizeof(error))) {
+        printf("resident start: probe send failed: %s\n", error);
+        return false;
+    }
+    struct resident_result_header header;
+    char output[32] = {0};
+    bool read = resident_result_read(&app->launch, &header, output,
+                                     sizeof(output) - 1, 2000, error, sizeof(error));
+    printf("resident start: probe read=%d len=%u text=%.*s error=%s\n", (int)read,
+           read ? (unsigned)header.payload_len : 0,
+           read ? (int)header.payload_len : 0, read ? output : "", error);
+    return read && header.payload_len == 13 &&
+           memcmp(output, "CANARY_DENIED", 13) == 0;
+}
+
+static int rl_start_confinement(const char *dir)
+{
+    int failures = 0;
+    char installed[512], image[640];
+    (void)snprintf(installed, sizeof(installed), "%s/start", dir);
+    (void)snprintf(image, sizeof(image), "%s/image", installed);
+    RL_CHECK("resident start: lay out an installed dynamic image", mkdir(installed, 0700) == 0);
+    struct package_resident_artifact artifact;
+    RL_CHECK("resident start: stage the protocol fixture with its acceptance record",
+             rl_artifact_for("build/fixtures/rlc_child_v1", image, &artifact));
+    struct package_resident app;
+    package_resident_init(&app);
+    int fds = rl_open_fd_count();
+    struct zcl_result prepared = package_resident_prepare(&app, &artifact);
+    RL_CHECK("resident start: independent dynamic snapshot prepares", prepared.ok);
+    char canary[1024];
+    bool planted = false;
+    if (prepared.ok) {
+        (void)snprintf(canary, sizeof(canary), "%s/canary", app.snapshot_directory);
+        planted = rl_write_fixture(canary);
+    }
+    RL_CHECK("resident start: plant an out-of-manifest canary", planted);
+    struct zcl_result started = package_resident_start(&app);
+    if (!rl_confined_host()) {
+        RL_CHECK("resident start: unavailable OS confinement refuses closed",
+                 !started.ok && !app.launch.spawned);
+        RL_CHECK("resident start: refusal cleanup", package_resident_close(&app).ok);
+        return failures;
+    }
+    RL_CHECK("resident start: dynamic image launches confined", started.ok);
+    bool denied = started.ok && rl_start_exchange(&app);
+    RL_CHECK("resident start: child cannot read the snapshot canary", denied);
+    int status = 0;
+    pid_t reaped = -1;
+    if (denied) {
+        do { reaped = waitpid((pid_t)app.launch.pid, &status, 0); }
+        while (reaped < 0 && errno == EINTR);
+    }
+    RL_CHECK("resident start: inet socket attempt is killed with SIGSYS",
+             denied && reaped == (pid_t)app.launch.pid &&
+             WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);
+    if (reaped == (pid_t)app.launch.pid) app.launch.spawned = false;
+    RL_CHECK("resident start: remove the test canary", unlink(canary) == 0);
+    RL_CHECK("resident start: close removes every staged byte and descriptor",
+             package_resident_close(&app).ok && rl_open_fd_count() == fds);
+    return failures;
+}
+#endif
+
 static int rl_package_admission_checks(const char *dir)
 {
     int failures = 0;
@@ -954,6 +1027,9 @@ static int rl_package_admission_checks(const char *dir)
     failures += rl_locator_parent_refusal(dir, &good, fds);
     failures += rl_profile_checks(dir, image, fds);
     failures += rl_confined_checks(&good, dir);
+#if defined(__linux__)
+    failures += rl_start_confinement(dir);
+#endif
     return failures;
 }
 

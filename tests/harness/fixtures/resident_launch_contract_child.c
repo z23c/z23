@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 #if !defined(RLC_FIXTURE_BROKEN)
 static bool rlc_clean_signals(void)
@@ -87,6 +88,38 @@ static int rlc_stdio_probe(int argc, char **argv)
     for (;;) pause();
 }
 
+static int rlc_security_probe(const char *nonce, const char *image)
+{
+    const char *slash = strrchr(image, '/');
+    size_t dir = slash ? (size_t)(slash - image) : 0;
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%.*s/canary", (int)dir, image);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return 90;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)close(fd);
+        return rlc_child_reply(nonce, "CANARY_READ", 11) ? 91 : 92;
+    }
+    if (errno != EACCES) return rlc_child_reply(nonce, "CANARY_ERROR", 12) ? 93 : 94;
+    if (!rlc_child_reply(nonce, "CANARY_DENIED", 13)) return 95;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        (void)close(fd);
+        return rlc_child_reply(nonce, "NETWORK_OPEN", 12) ? 96 : 97;
+    }
+    return rlc_child_reply(nonce, "NETWORK_BLOCKED", 15) ? 0 : 98;
+}
+
+static bool rlc_child_input(const char *nonce,
+    struct resident_result_header *input, char payload[1024])
+{
+    return rlc_child_io(input, sizeof(*input), false) &&
+        memcmp(input->magic, "z23-res-run-v1", sizeof("z23-res-run-v1")) == 0 &&
+        memcmp(input->nonce, nonce, sizeof(input->nonce)) == 0 &&
+        input->payload_len > 0 && input->payload_len <= 1024 &&
+        rlc_child_io(payload, input->payload_len, false);
+}
+
 static int rlc_resident_probe(int argc, char **argv)
 {
     if (argc < 3 || strcmp(argv[1], "--resident") != 0)
@@ -103,12 +136,9 @@ static int rlc_resident_probe(int argc, char **argv)
     struct resident_result_header input;
     memset(&input, 0, sizeof(input));
     char payload[1024];
-    if (!rlc_child_io(&input, sizeof(input), false) ||
-        memcmp(input.magic, "z23-res-run-v1", sizeof("z23-res-run-v1")) != 0 ||
-        memcmp(input.nonce, nonce, sizeof(input.nonce)) != 0 ||
-        input.payload_len == 0 || input.payload_len > sizeof(payload) ||
-        !rlc_child_io(payload, input.payload_len, false))
-        return 4;
+    if (!rlc_child_input(nonce, &input, payload)) return 4;
+    if (input.payload_len == 5 && memcmp(payload, "probe", 5) == 0)
+        return rlc_security_probe(nonce, argv[0]);
     if (!rlc_child_reply(nonce, payload, input.payload_len))
         return 5;
     return 0;

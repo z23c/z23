@@ -140,6 +140,8 @@ static bool app_record_write(const char *state_dir,
                      APP_RECORD_SCHEMA "\npid=%ld\nstart_time=%llu\n"
                      "executable=%s\n", rec->pid,
                      (unsigned long long)rec->start_time, rec->executable);
+    if (rec->confined_proof && n > 0 && (size_t)n < sizeof(text))
+        n += snprintf(text + n, sizeof(text) - (size_t)n, "proof=confirmed\n");
     snprintf(suffix, sizeof(suffix), ".pid.tmp.%ld", (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(text) ||
         !app_record_path(tmp, sizeof(tmp), state_dir, rec->id, suffix) ||
@@ -198,6 +200,10 @@ static bool app_record_field(struct app_launch_record *rec, const char *line)
         if (len >= sizeof(rec->executable))
             return false;
         memcpy(rec->executable, line + 11, len + 1);
+        return true;
+    }
+    if (strcmp(line, "proof=confirmed") == 0) {
+        rec->confined_proof = true;
         return true;
     }
     return false;

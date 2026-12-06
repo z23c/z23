@@ -191,6 +191,10 @@ static struct zcl_result prm_limits_check(const struct os_sandbox_rlimits *l)
 static struct zcl_result prm_policy_check(const struct package_resident_manifest *m)
 {
     ZCL_CHECK(prm_limits_check(&m->rlimits));
+    if ((unsigned)m->network > (unsigned)PACKAGE_RESIDENT_NETWORK_ALL)
+        return ZCL_ERR(-1, "resident-manifest: unknown network capability");
+    if (m->network == PACKAGE_RESIDENT_NETWORK_ALL)
+        LOG_ERROR("app.run.confined", "opt-out: manifest grants full network access");
     if (m->allow_children)
         return ZCL_ERR(-1, "resident-manifest: allow_children refused: descendant containment (cgroup or subreaper kill-all) is not implemented");
     if (!prm_limits_unbounded(&m->rlimits)) return ZCL_OK;
@@ -254,6 +258,66 @@ static struct zcl_result prm_bind_grants(struct package_resident_confinement *ou
     return ZCL_OK;
 }
 
+struct zcl_result package_resident_confinement_add(
+    struct package_resident_confinement *out, const char *path,
+    enum package_resident_grant grant)
+{
+    size_t cap = sizeof(out->rules) / sizeof(out->rules[0]);
+    size_t n = out ? out->profile.n_fs_rules : 0;
+    if (!out || out->profile.fs_rules != out->rules || n >= cap ||
+        out->n_grant_fds != n || (unsigned)grant > PACKAGE_RESIDENT_GRANT_EXECUTE)
+        return ZCL_ERR(-1, "resident-manifest: invalid additional grant state");
+    ZCL_CHECK(prm_path_check(path, "runtime"));
+    int fd = prm_open_grant(path);
+    if (fd < 0)
+        return ZCL_ERR(-1, "resident-manifest: runtime grant cannot be pinned: %s", path);
+    bool write = grant == PACKAGE_RESIDENT_GRANT_WRITE;
+    out->rules[n] = (struct os_sandbox_path_rule){
+        .path = path, .allow_read = true, .allow_write = write,
+        .allow_execute = grant == PACKAGE_RESIDENT_GRANT_EXECUTE,
+        .allow_create = write, .has_fd = true, .fd = fd};
+    out->grant_fds[out->n_grant_fds++] = fd;
+    out->profile.n_fs_rules = n + 1u;
+    return ZCL_OK;
+}
+
+static bool prm_network_syscall(int nr)
+{
+#if defined(__linux__)
+    switch (nr) {
+    case __NR_socket:
+    case __NR_socketpair:
+    case __NR_connect:
+    case __NR_bind:
+    case __NR_listen:
+    case __NR_accept:
+    case __NR_accept4:
+        return true;
+    default:
+        return false;
+    }
+#else
+    (void)nr;
+    return false;
+#endif
+}
+
+static void prm_denied_policy(struct package_resident_confinement *out,
+                              enum package_resident_network network)
+{
+    static_assert(PRM_DENIED_COUNT <= PACKAGE_RESIDENT_MANIFEST_DENIED_MAX,
+                  "resident denied storage covers the policy");
+    out->n_denied = 0;
+    for (size_t i = 0; i < PRM_DENIED_COUNT; ++i) {
+        int nr = prm_denied[i];
+        bool skip = prm_network_syscall(nr) && network != PACKAGE_RESIDENT_NETWORK_NONE;
+#ifdef __NR_socketcall
+        skip = skip || (nr == __NR_socketcall && network == PACKAGE_RESIDENT_NETWORK_ALL);
+#endif
+        if (!skip) out->denied[out->n_denied++] = nr;
+    }
+}
+
 struct zcl_result package_resident_manifest_profile(
     const struct package_resident_manifest *m, const char *image_path,
     struct package_resident_confinement *out)
@@ -274,6 +338,7 @@ struct zcl_result package_resident_manifest_profile(
         .path = out->image_path, .allow_read = true, .allow_execute = true};
     n = prm_add_manifest_rules(out->rules, n, m);
     ZCL_CHECK(prm_bind_grants(out, n));
+    prm_denied_policy(out, m->network);
     out->profile = (struct os_sandbox_profile){
         .name = "resident_confined_run",
         .no_new_privs = true,
@@ -283,8 +348,8 @@ struct zcl_result package_resident_manifest_profile(
         .fs_rules = out->rules,
         .n_fs_rules = n,
         .seccomp = true,
-        .denied_syscalls = prm_denied,
-        .n_denied = PRM_DENIED_COUNT,
+        .denied_syscalls = out->denied,
+        .n_denied = out->n_denied,
         .enosys_syscalls = prm_enosys,
         .n_enosys = PRM_ENOSYS_COUNT,
         .seccomp_clone_threads_only = true,
@@ -292,6 +357,7 @@ struct zcl_result package_resident_manifest_profile(
          * child's own pid (raise/abort keep working) while kill(-1), the
          * supervisor and every other same-uid process answer EPERM. */
         .seccomp_self_signals = true,
+        .seccomp_local_sockets_only = m->network == PACKAGE_RESIDENT_NETWORK_LOCAL,
     };
     if (out->profile.rlimits.core_bytes == OS_SANDBOX_RLIMIT_KEEP)
         out->profile.rlimits.core_bytes = 0;

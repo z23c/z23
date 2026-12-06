@@ -30,8 +30,9 @@
  * APP_OUT under <datadir>/app_build/work/<copy root>, using a private temporary
  * alias when that path cannot be passed literally to make recipes. The
  * temporary source and writable work remain separate; configured TMPDIR is
- * respected and unsafe temporary paths refuse before the build. It is confined where the
- * host can (the reply says "unconfined" where not), refuses BUILD_FAILED
+ * respected and unsafe temporary paths refuse before the build. A host that
+ * cannot apply Landlock and seccomp refuses CONFINEMENT_UNAVAILABLE before any
+ * make target runs. The command refuses BUILD_FAILED
  * with a bounded log tail, refuses CLOSURE_DRIFT when a depfile names an
  * input the plan's closure did not declare, stores the image at
  * <datadir>/app_build/images/<image_sha3> and saves the record under
@@ -680,6 +681,12 @@ static bool zab_derive(struct zab *z)
         return true;
     }
     z->confine = app_build_make_confinable();
+    if (!z->confine) {
+        zab_fail(z, "CONFINEMENT_UNAVAILABLE", false,
+                 "this host cannot confine app builds with Landlock and seccomp; no build logic was run",
+                 ZAB_COMMAND);
+        return false;
+    }
     if (!zab_environment(z))
         return false;
     if (!zab_closure(z) || !zab_cache(z))

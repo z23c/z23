@@ -797,7 +797,7 @@ static bool abc_failure_tail(const struct json_value *facts, const char *marker,
     if (!tail || !mode || !cut || cut->type != JSON_BOOL) return false;
     if (strlen(tail) > 768 || !strstr(tail, marker) || json_get_bool(cut) != truncated) return false;
     if (truncated && (!strstr(tail, "APP_BUILD_TAIL_END") || strstr(tail, "DISCARDED_PREFIX"))) return false;
-    if (strcmp(mode, lab_sandbox_available() ? "landlock" : "unconfined")) return false;
+    if (strcmp(mode, "landlock")) return false;
     return abc_failure_tail_bytes(tail);
 }
 
@@ -946,8 +946,7 @@ static int abc_landlock_contains(const struct abc_world *w)
     int failures = 0;
     if (!lab_sandbox_available()) {
         printf("app.build: Landlock containment... SKIP (this host cannot "
-               "apply Landlock and seccomp to a child; builds run unconfined "
-               "and say so)\n");
+               "apply Landlock and seccomp; app.build refuses before make)\n");
         return 0;
     }
     TEST("app.build: under Landlock a make fragment that writes outside the "
@@ -973,7 +972,36 @@ static int abc_landlock_contains(const struct abc_world *w)
         abc_close(&l);
         ASSERT(stat(escape, &st) != 0);
         PASS();
+    }
+    TEST("app.build: a build cannot read a host canary or open an inet socket") {
+        struct abc_leaf l;
+        char canary[ABC_PATH], makefile[ABC_PATH * 2];
+        (void)snprintf(canary, sizeof(canary), "%s/host-wallet-canary", w->root);
+        ASSERT(abc_put(w->root, "host-wallet-canary", "CANARY_SECRET_NEVER_LEAK\n"));
+        (void)snprintf(makefile, sizeof(makefile),
+            ".PHONY: app print-app-closure\nprint-app-closure:\n"
+            "\t@printf '%%s\\n' Makefile src/main.c\napp:\n"
+            "\tcc -MD -MF $(APP_OUT)/main.d -c src/main.c -o $(APP_OUT)/main.o\n"
+            "\t@if /usr/bin/cat %s >/dev/null 2>&1; then "
+            "echo CANARY_READ >&2; exit 90; else echo CANARY_DENIED >&2; fi\n"
+            "\t@echo NETWORK_ATTEMPT >&2\n"
+            "\t@/usr/bin/curl --silent --show-error --max-time 1 "
+            "http://127.0.0.1:9/ && echo NETWORK_OPEN >&2\n",
+            canary);
+        ASSERT(abc_put(w->copy, "src/main.c", "int main(void) { return 0; }\n"));
+        ASSERT(abc_build_refused(w, "Makefile", makefile, "BUILD_FAILED", &l));
+        const char *tail = abc_failure_get(&l, "log_tail");
+        printf("app.build canary log: %s\n", tail);
+        ASSERT(strstr(tail, "CANARY_DENIED") != NULL);
+        ASSERT(strstr(tail, "NETWORK_ATTEMPT") != NULL);
+        ASSERT(strstr(tail, "CANARY_READ") == NULL);
+        ASSERT(strstr(tail, "NETWORK_OPEN") == NULL);
+        ASSERT(strstr(tail, "CANARY_SECRET_NEVER_LEAK") == NULL);
+        abc_close(&l);
+        PASS();
     } _test_next:;
+    if (!abc_put(w->copy, "Makefile", k_makefile) ||
+        !abc_put(w->copy, "src/main.c", k_main)) ++failures;
     return failures;
 }
 
@@ -1560,7 +1588,7 @@ static bool abc_workspace_result(const struct abc_world *w, const struct abc_lea
         !strncmp(build, w->alice_datadir, len) && build[len] == '/' &&
         abc_make_runs(build) == runs && abc_saved_image(abc_get(l, "image_path")) &&
         abc_record_matches(l, w->alice_datadir) &&
-        !strcmp(abc_get(l, "confinement"), lab_sandbox_available() ? "landlock" : "unconfined");
+        !strcmp(abc_get(l, "confinement"), "landlock");
 }
 
 static bool abc_workspace_head(const struct abc_world *w, struct abc_selected *s)
@@ -1847,8 +1875,24 @@ static int abc_carry_verifies(void)
     return failures;
 }
 
+static int abc_confinement_required(const struct abc_world *w)
+{
+    int failures = 0;
+    TEST("app.build: an unconfined host refuses before running build logic") {
+        struct abc_leaf l;
+        abc_build_input(&l, w->copy, w->alice_datadir);
+        ASSERT(abc_exec("app.build", &l));
+        ASSERT_STR_EQ(l.out.error.code, "CONFINEMENT_UNAVAILABLE");
+        ASSERT(!l.out.error.mutated);
+        abc_close(&l);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int abc_build_cases(struct abc_world *w)
 {
+    if (!lab_sandbox_available()) return abc_confinement_required(w);
     int failures = abc_mcp_plan_first(w);
     failures += abc_refuses_unadopted(w);
     failures += abc_refuses_wrong_deps(w);
@@ -1876,6 +1920,7 @@ int test_app_build_copy(void)
 {
     int failures = 0;
     struct abc_world w;
+    bool confine = lab_sandbox_available();
     chain_params_select(CHAIN_MAIN);
     failures += abc_copy_paths();
     failures += abc_carry_verifies();
@@ -1888,15 +1933,15 @@ int test_app_build_copy(void)
         (void)setenv("HOME", w.saved_home, 1);
     if (!failures)
         (void)test_rm_rf_recursive(w.root);
-    if (!failures)
+    if (!failures && confine)
         failures += abc_explicit_saved_version();
-    if (!failures)
+    if (!failures && confine)
         failures += abc_preview_skycombat();
-    if (!failures)
+    if (!failures && confine)
         failures += abc_preview_outside_copy();
-    if (!failures)
+    if (!failures && confine)
         failures += abc_spaced_workspace();
-    if (!failures)
+    if (!failures && confine)
         failures += abc_workspace_nested();
     return failures;
 }

@@ -263,6 +263,8 @@ static bool as_desktop(struct as_open *a)
     if (strlen(a->image) >= sizeof(a->entry.executable))
         return as_fail(a, "BAD_IMAGE_PATH", "image path is too long for the launcher", a->image);
     memcpy(a->entry.executable, a->image, strlen(a->image) + 1);
+    a->entry.allow_network = false;
+    a->entry.allow_profile = false;
     if (!app_launch_state_dir_ready(a->env_cfg.state_dir))
         return as_fail(a, "STATE_FAILED", "launcher state directory is unavailable", a->env_cfg.state_dir);
     int n = snprintf(a->log, sizeof(a->log), "%s/selected-XXXXXX", a->env_cfg.state_dir);
@@ -351,8 +353,9 @@ static void as_launch(struct as_open *a)
     resident_launch_init(&a->launch);
     struct zcl_result result = app_image_build_prepare(&a->record, a->image, &a->launch);
     if (!result.ok) { resident_launch_close(&a->launch); as_unspawned_failure(a, "IMAGE_REFUSED", "the built image no longer matches its record", result.message); return; }
+    struct app_launch_scope scope = {.state_dir = a->env_cfg.state_dir};
     bool spawned = app_proc_resident_spawn_and_wait(&a->entry, &a->launch, a->log,
-        a->env_cfg.ready_timeout_ms, a->env_cfg.settle_ms, &a->receipt,
+        &scope, a->env_cfg.ready_timeout_ms, a->env_cfg.settle_ms, &a->receipt,
         &a->outcome, error, sizeof(error));
     if (!spawned) {
         if (a->outcome.pid > 0) {

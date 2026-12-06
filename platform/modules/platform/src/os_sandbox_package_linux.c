@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #if defined(__has_include)
 #  if __has_include(<linux/seccomp.h>) && __has_include(<linux/filter.h>) \
        && __has_include(<linux/audit.h>)
@@ -257,4 +258,42 @@ struct zcl_result os_sandbox_seccomp_self_signals_only_ext(unsigned flags)
 struct zcl_result os_sandbox_seccomp_self_signals_only(void)
 {
     return os_sandbox_seccomp_self_signals_only_ext(0);
+}
+
+struct zcl_result os_sandbox_seccomp_local_sockets_only(void)
+{
+#ifndef PKG_HAVE_SECCOMP
+    return ZCL_ERR(OS_SANDBOX_ERR_SECCOMP_UNAVAILABLE,
+                   "seccomp headers absent at build time");
+#else
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ZCL_SECCOMP_AUDIT_ARCH, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, 0x80000000U),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+#if defined(__x86_64__)
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, UINT32_C(0x40000000), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0x80000000U),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 512u, 0, 2),
+        BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, 547u, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, 0x80000000U),
+#endif
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_socket, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, 0x80000000U),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(f) / sizeof(f[0])), .filter = f};
+    long r = syscall(__NR_seccomp, (long)SECCOMP_SET_MODE_FILTER,
+                     (long)SECCOMP_FILTER_FLAG_TSYNC, &prog);
+    if (r != 0 && errno == ENOSYS)
+        r = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+    if (r != 0)
+        return ZCL_ERR(OS_SANDBOX_ERR_SECCOMP,
+                       "local-socket filter install failed errno=%d (%s)",
+                       errno, strerror(errno));
+    return ZCL_OK;
+#endif
 }

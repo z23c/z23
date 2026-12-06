@@ -59,11 +59,20 @@
  * the narrow shape the sandbox needs until it does. Paths are absolute, never
  * contain a ".." segment and must exist. Read paths are read-only; write
  * paths are read/write/create. Zero-init is NOT valid: call _init first. */
+enum package_resident_network {
+    PACKAGE_RESIDENT_NETWORK_NONE = 0,
+    PACKAGE_RESIDENT_NETWORK_LOCAL = 1,
+    PACKAGE_RESIDENT_NETWORK_ALL = 2,
+};
+
 struct package_resident_manifest {
     const char *read_paths[PACKAGE_RESIDENT_MANIFEST_PATHS];
     size_t n_read;
     const char *write_paths[PACKAGE_RESIDENT_MANIFEST_PATHS];
     size_t n_write;
+    /* NONE denies new sockets. LOCAL admits AF_UNIX for desktop transports.
+     * ALL is an explicit network capability, never the default. */
+    enum package_resident_network network;
     /* _init sets the finite PACKAGE_RESIDENT_DEFAULT_* limits. A field set to
      * OS_SANDBOX_RLIMIT_KEEP (untouched) is REFUSED unless the manifest also
      * sets allow_unbounded_limits, which is logged as an explicit opt-out. */
@@ -76,6 +85,8 @@ struct package_resident_manifest {
     bool allow_children;
 };
 
+#define PACKAGE_RESIDENT_MANIFEST_DENIED_MAX 40u
+
 /* The built profile and the storage its pointers reference. Must stay at a
  * stable address from build until the spawn returns. */
 struct package_resident_confinement {
@@ -86,7 +97,21 @@ struct package_resident_confinement {
      * component) and bound to the rules above; the caller releases them. */
     int grant_fds[2u * PACKAGE_RESIDENT_MANIFEST_PATHS + 8u];
     size_t n_grant_fds;
+    int denied[PACKAGE_RESIDENT_MANIFEST_DENIED_MAX];
+    size_t n_denied;
 };
+
+enum package_resident_grant {
+    PACKAGE_RESIDENT_GRANT_READ = 0,
+    PACKAGE_RESIDENT_GRANT_WRITE = 1,
+    PACKAGE_RESIDENT_GRANT_EXECUTE = 2,
+};
+
+/* Add one descriptor-pinned grant to a built profile. WRITE includes creation;
+ * EXECUTE is read+execute. The path must remain alive until spawn returns. */
+struct zcl_result package_resident_confinement_add(
+    struct package_resident_confinement *out, const char *path,
+    enum package_resident_grant grant);
 
 /* Close the grant descriptors _profile opened. Safe on a failed or already
  * released confinement. */

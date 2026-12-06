@@ -290,6 +290,11 @@ struct zcl_result os_sandbox_package_leaf_restrict(
     return package_restrict(rules, n_rules, true);
 }
 
+struct zcl_result os_sandbox_seccomp_local_sockets_only(void)
+{
+    return unavailable("local-socket seccomp filtering");
+}
+
 const char *os_sandbox_fs_grant_at(size_t i, bool *readable, bool *writable)
 {
     (void)i;

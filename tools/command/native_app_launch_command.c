@@ -71,19 +71,28 @@ const char *app_raise_outcome_name(enum app_raise_outcome raise)
 
 /* ── running instance ─────────────────────────────────────────────────── */
 
+static bool app_record_live(const struct app_launch_record *rec,
+                            const struct app_launch_entry *entry)
+{
+    uint64_t start = 0;
+    bool alive = app_proc_start_time(rec->pid, &start);
+    bool same_executable = strcmp(rec->executable, entry->executable) == 0;
+    if (rec->confined_proof)
+        return alive && start == rec->start_time && same_executable;
+    if (!alive || start != rec->start_time || !same_executable) return false;
+    char exe[APP_LAUNCH_PATH_MAX];
+    return app_proc_identity(rec->pid, exe, &start) &&
+           strcmp(exe, rec->executable) == 0 && start == rec->start_time;
+}
+
 long app_launch_running_pid(const struct app_launch_env *env,
                             const struct app_launch_entry *entry,
                             const char **found_by)
 {
     struct app_launch_record rec;
-    char exe[APP_LAUNCH_PATH_MAX];
-    uint64_t start = 0;
     *found_by = NULL;
-    if (env->state_dir[0] &&
-        app_launch_record_load(env->state_dir, entry->id, &rec) &&
-        app_proc_identity(rec.pid, exe, &start) &&
-        strcmp(exe, rec.executable) == 0 &&
-        strcmp(exe, entry->executable) == 0 && start == rec.start_time) {
+    if (env->state_dir[0] && app_launch_record_load(env->state_dir, entry->id, &rec) &&
+        app_record_live(&rec, entry)) {
         *found_by = "record";
         return rec.pid;
     }
@@ -183,7 +192,6 @@ static void app_open_spawned(const struct app_launch_env *env,
                              struct app_open_result *out)
 {
     struct app_launch_record rec = {0};
-    char exe[APP_LAUNCH_PATH_MAX];
     out->pid = sp->pid;
     out->ready_ms = sp->ready_ms;
     out->ready_basis = entry->ready_marker[0] ? "marker" : "alive";
@@ -191,7 +199,8 @@ static void app_open_spawned(const struct app_launch_env *env,
     snprintf(rec.id, sizeof(rec.id), "%s", entry->id);
     snprintf(rec.executable, sizeof(rec.executable), "%s", entry->executable);
     rec.pid = sp->pid;
-    bool saved = app_proc_identity(sp->pid, exe, &rec.start_time) &&
+    rec.confined_proof = sp->confined_proof;
+    bool saved = app_proc_start_time(sp->pid, &rec.start_time) &&
                  app_launch_record_save(env->state_dir, &rec);
     snprintf(out->message, sizeof(out->message), "%s opened as pid %ld in "
              "%lld ms%s", entry->id, sp->pid, (long long)sp->ready_ms,
@@ -292,8 +301,12 @@ static void app_open_locked(const struct app_launch_env *env,
         ++launch.arg_count;
     }
     struct app_spawn_outcome sp;
-    (void)app_proc_spawn_and_wait(&launch, out->log_path, env->ready_timeout_ms,
-                                  env->settle_ms, &sp);
+    struct app_launch_scope scope = {
+        .state_dir = env->state_dir,
+        .profile_dir = launch.allow_profile ? env->datadir : NULL,
+    };
+    (void)app_proc_spawn_and_wait(&launch, out->log_path, &scope,
+                                  env->ready_timeout_ms, env->settle_ms, &sp);
     if (sp.pid && sp.ready && !sp.exited)
         app_open_spawned(env, &launch, &sp, out);
     else

@@ -92,6 +92,8 @@ static void al_kill_all(void)
 struct al_fx {
     char root[PATH_MAX];
     char raised[PATH_MAX];
+    char data_dir[PATH_MAX];
+    char canary[PATH_MAX];
     char bin_ready[PATH_MAX];
     char bin_exit[PATH_MAX];
     char bin_clean[PATH_MAX];
@@ -166,6 +168,8 @@ static bool al_write_tsv(struct al_fx *f)
                          f->bin_liar, "sigusr1", "nohandler", f->raised);
     at += (size_t)al_row(text + at, sizeof(text) - at, "dyingapp", "-",
                          f->bin_die, "-", "readydie", f->raised);
+    at += (size_t)al_row(text + at, sizeof(text) - at, "probeapp", "-",
+                         f->bin_ready, "-", "probe", f->canary);
     return at < sizeof(text) &&
            al_write_file(f->env.config_path, text, 0600);
 }
@@ -191,6 +195,17 @@ static bool al_paths(struct al_fx *f)
            al_path(f->bin_die, sizeof(f->bin_die), f->root, "app-die");
 }
 
+static bool al_copy_binaries(struct al_fx *f, const char *fixture)
+{
+    return al_copy_exe(fixture, f->bin_ready, 0700) &&
+           al_copy_exe(fixture, f->bin_exit, 0700) &&
+           al_copy_exe(fixture, f->bin_clean, 0700) &&
+           al_copy_exe(fixture, f->bin_silent, 0700) &&
+           al_copy_exe(fixture, f->bin_quiet, 0700) &&
+           al_copy_exe(fixture, f->bin_liar, 0700) &&
+           al_copy_exe(fixture, f->bin_die, 0700);
+}
+
 static bool al_setup(struct al_fx *f)
 {
     char fixture[PATH_MAX];
@@ -201,14 +216,13 @@ static bool al_setup(struct al_fx *f)
     f->env.desktop = true;
     f->env.ready_timeout_ms = 10000;
     f->env.settle_ms = 200;
-    bool ok = al_paths(f);
-    ok = ok && al_copy_exe(fixture, f->bin_ready, 0700) &&
-         al_copy_exe(fixture, f->bin_exit, 0700) &&
-         al_write_file(f->bin_clean, "#!/bin/sh\nexit 0\n", 0700) &&
-         al_copy_exe(fixture, f->bin_silent, 0700) &&
-         al_copy_exe(fixture, f->bin_quiet, 0700) &&
-         al_copy_exe(fixture, f->bin_liar, 0700) &&
-         al_copy_exe(fixture, f->bin_die, 0700) && al_write_tsv(f);
+    bool ok = al_paths(f) && al_copy_binaries(f, fixture) &&
+         zcl_test_app_data_dir(f->bin_ready, f->env.state_dir,
+                               f->data_dir, sizeof(f->data_dir)) &&
+         al_path(f->raised, sizeof(f->raised), f->data_dir, "raised") &&
+         al_path(f->canary, sizeof(f->canary), f->root, "host-wallet-canary") &&
+         al_write_file(f->canary, "CANARY_SECRET_NEVER_LEAK\n", 0600) &&
+         al_write_tsv(f);
     if (ok)
         app_launch_registry_load(&f->env, &f->reg);
     return ok;
@@ -252,7 +266,7 @@ static int case_open_raise_reopen(struct al_fx *f)
     long first = 0;
     TEST("open starts the app and waits for its ready marker") {
         ASSERT(f->reg.config_error[0] == '\0');
-        ASSERT(f->reg.count == 8u);
+        ASSERT(f->reg.count == 9u);
         al_open(f, "fixtureapp");
         ASSERT_STR_EQ(app_open_status_name(f->res.status), "opened");
         ASSERT(f->res.pid > 1);
@@ -404,10 +418,14 @@ static int case_refusals(struct al_fx *f)
         for (size_t i = 0; i < f->reg.count; ++i)
             if (!strcmp(f->reg.entries[i].id, "crashy")) entry = &f->reg.entries[i];
         ASSERT(entry);
-        char saved[sizeof(entry->executable)]; (void)snprintf(saved, sizeof(saved), "%s", entry->executable);
+        char saved[sizeof(entry->executable)], mode[sizeof(entry->args[0])];
+        (void)snprintf(saved, sizeof(saved), "%s", entry->executable);
+        (void)snprintf(mode, sizeof(mode), "%s", entry->args[0]);
         (void)snprintf(entry->executable, sizeof(entry->executable), "%s", f->bin_clean);
+        (void)snprintf(entry->args[0], sizeof(entry->args[0]), "clean");
         al_open(f, "crashy");
         (void)snprintf(entry->executable, sizeof(entry->executable), "%s", saved);
+        (void)snprintf(entry->args[0], sizeof(entry->args[0]), "%s", mode);
         ASSERT_STR_EQ(app_open_stage_name(f->res.stage), "exited_early");
         ASSERT(f->res.exited); ASSERT_EQ(f->res.exit_code, 0); ASSERT_EQ(f->res.term_signal, 0);
         ASSERT(strstr(f->res.message, "exited cleanly during the startup check"));
@@ -1580,7 +1598,8 @@ static int case_resident_app(struct al_fx *f, const char *image, const char *mod
     TEST("prepared exact app uses marker readiness and retains receipt") {
         ASSERT(al_path(log, sizeof(log), f->root, "resident.log"));
         ASSERT(al_prepared(image, &launch));
-        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log, 500, 100,
+        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log,
+        &(struct app_launch_scope){.state_dir = f->env.state_dir}, 500, 100,
                                                &receipt, &out, error, sizeof(error)));
         if (!out.exited) al_track(out.pid);
         ASSERT(out.pid > 0 && receipt.pid == (uint64_t)out.pid && receipt.mapped_proof[0]);
@@ -1676,7 +1695,8 @@ static int case_resident_mutation(struct al_fx *f)
         ASSERT(al_prepared(image, &launch));
         int fd = open(image, O_WRONLY | O_APPEND);
         ASSERT(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0);
-        ASSERT(!app_proc_resident_spawn_and_wait(&entry, &launch, log, 500, 100,
+        ASSERT(!app_proc_resident_spawn_and_wait(&entry, &launch, log,
+        &(struct app_launch_scope){.state_dir = f->env.state_dir}, 500, 100,
                                                 &receipt, &out, error, sizeof(error)));
         ASSERT(out.pid == 0 && out.spawn_errno != 0);
         ASSERT_EQ(al_fd_count(), before);
@@ -1687,13 +1707,18 @@ _test_next:
 
 /* -- the received-app environment scrub ---------------------------------- */
 
-static bool al_env_has(char *const env[], size_t n, const char *name)
+static const char *al_env_value(char *const env[], size_t n, const char *name)
 {
     size_t len = strlen(name);
     for (size_t i = 0; i < n; i++)
         if (strncmp(env[i], name, len) == 0 && env[i][len] == '=')
-            return true;
-    return false;
+            return env[i] + len + 1;
+    return NULL;
+}
+
+static bool al_env_has(char *const env[], size_t n, const char *name)
+{
+    return al_env_value(env, n, name) != NULL;
 }
 
 static int case_resident_env_allowlist(void)
@@ -1702,23 +1727,29 @@ static int case_resident_env_allowlist(void)
     struct al_saved_env saved[] = {{"DISPLAY", NULL},
                                    {"WALLET_BACKUP_PASSWORD", NULL},
                                    {"SSH_AUTH_SOCK", NULL},
-                                   {"CREDENTIALS_DIRECTORY", NULL}};
+                                   {"CREDENTIALS_DIRECTORY", NULL},
+                                   {"DBUS_SESSION_BUS_ADDRESS", NULL}};
     size_t nsaved = sizeof(saved) / sizeof(saved[0]);
     al_env_save(saved, nsaved);
     TEST("the app env allowlist keeps desktop basics and drops secrets") {
-        char *env[APP_LAUNCH_ENV_MAX + 1u];
+        struct app_launch_env_child env;
         ASSERT(setenv("DISPLAY", ":4701", 1) == 0);
         ASSERT(setenv("WALLET_BACKUP_PASSWORD", "wallet-backup-secret", 1) == 0);
         ASSERT(setenv("SSH_AUTH_SOCK", "probe-agent-sock", 1) == 0);
         ASSERT(setenv("CREDENTIALS_DIRECTORY", "probe-creds-dir", 1) == 0);
-        size_t n = app_build_scrubbed_env(env);
-        ASSERT(n > 0 && n <= APP_LAUNCH_ENV_MAX && env[n] == NULL);
-        ASSERT(al_env_has(env, n, "HOME"));
-        ASSERT(al_env_has(env, n, "PATH"));
-        ASSERT(al_env_has(env, n, "DISPLAY"));
-        ASSERT(!al_env_has(env, n, "WALLET_BACKUP_PASSWORD"));
-        ASSERT(!al_env_has(env, n, "SSH_AUTH_SOCK"));
-        ASSERT(!al_env_has(env, n, "CREDENTIALS_DIRECTORY"));
+        ASSERT(setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/secret/session", 1) == 0);
+        size_t n = app_build_scrubbed_env(&env, "/image-private");
+        ASSERT(n > 0 && n <= APP_LAUNCH_ENV_MAX && env.entries[n] == NULL);
+        ASSERT(al_env_has(env.entries, n, "HOME"));
+        ASSERT(al_env_has(env.entries, n, "PATH"));
+        ASSERT(al_env_has(env.entries, n, "DISPLAY"));
+        ASSERT_STR_EQ(al_env_value(env.entries, n, "HOME"), "/image-private");
+        ASSERT_STR_EQ(al_env_value(env.entries, n, "XDG_CONFIG_HOME"),
+                      "/image-private/config");
+        ASSERT(!al_env_has(env.entries, n, "WALLET_BACKUP_PASSWORD"));
+        ASSERT(!al_env_has(env.entries, n, "SSH_AUTH_SOCK"));
+        ASSERT(!al_env_has(env.entries, n, "CREDENTIALS_DIRECTORY"));
+        ASSERT(!al_env_has(env.entries, n, "DBUS_SESSION_BUS_ADDRESS"));
     PASS(); }
     _test_next:
     al_env_restore(saved, nsaved);
@@ -1732,7 +1763,8 @@ static bool al_log_env_scrubbed(const char *log)
 {
     static const char *const want[] = {"ENV HOME present", "ENV PATH present",
         "ENV DISPLAY present", "ENV WALLET_BACKUP_PASSWORD absent",
-        "ENV SSH_AUTH_SOCK absent", "ENV CREDENTIALS_DIRECTORY absent"};
+        "ENV SSH_AUTH_SOCK absent", "ENV CREDENTIALS_DIRECTORY absent",
+        "ENV DBUS_SESSION_BUS_ADDRESS absent"};
     char tail[APP_LAUNCH_TAIL_MAX];
     app_proc_log_tail(log, tail, sizeof(tail));
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
@@ -1747,7 +1779,8 @@ static int case_resident_env_child(struct al_fx *f)
     struct al_saved_env saved[] = {{"DISPLAY", NULL},
                                    {"WALLET_BACKUP_PASSWORD", NULL},
                                    {"SSH_AUTH_SOCK", NULL},
-                                   {"CREDENTIALS_DIRECTORY", NULL}};
+                                   {"CREDENTIALS_DIRECTORY", NULL},
+                                   {"DBUS_SESSION_BUS_ADDRESS", NULL}};
     size_t nsaved = sizeof(saved) / sizeof(saved[0]);
     al_env_save(saved, nsaved);
     TEST("a received app's child sees the scrubbed environment, not the operator's") {
@@ -1761,12 +1794,14 @@ static int case_resident_env_child(struct al_fx *f)
         ASSERT(setenv("WALLET_BACKUP_PASSWORD", "wallet-backup-secret", 1) == 0);
         ASSERT(setenv("SSH_AUTH_SOCK", "probe-agent-sock", 1) == 0);
         ASSERT(setenv("CREDENTIALS_DIRECTORY", "probe-creds-dir", 1) == 0);
+        ASSERT(setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/secret/session", 1) == 0);
         snprintf(entry.executable, sizeof(entry.executable), "%s", f->bin_ready);
         snprintf(entry.args[0], sizeof(entry.args[0]), "%s", "env");
         snprintf(entry.args[1], sizeof(entry.args[1]), "%s", f->raised);
         entry.arg_count = 2;
         ASSERT(al_prepared(f->bin_ready, &launch));
-        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log, 500, 100,
+        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log,
+        &(struct app_launch_scope){.state_dir = f->env.state_dir}, 500, 100,
                                                 &receipt, &out, error, sizeof(error)));
         if (!out.exited) al_track(out.pid);
         ASSERT(out.exited && out.exit_code == 0);
@@ -1776,6 +1811,73 @@ static int case_resident_env_child(struct al_fx *f)
     al_env_restore(saved, nsaved);
     return failures;
 }
+
+#if defined(__linux__)
+static bool al_probe_log(const char *path)
+{
+    static const char *const want[] = {"CANARY_DENIED", "APP_DATA_WRITE_OK",
+                                       "LOCAL_SOCKET_OK", "NETWORK_ATTEMPT"};
+    static const char *const reject[] = {"CANARY_READ", "NETWORK_OPEN",
+                                         "CANARY_SECRET_NEVER_LEAK"};
+    char tail[APP_LAUNCH_TAIL_MAX];
+    app_proc_log_tail(path, tail, sizeof(tail));
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); ++i)
+        if (!strstr(tail, want[i])) return false;
+    for (size_t i = 0; i < sizeof(reject) / sizeof(reject[0]); ++i)
+        if (strstr(tail, reject[i])) return false;
+    return true;
+}
+
+static bool al_probe_data(const struct al_fx *f)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    return al_path(path, sizeof(path), f->data_dir, "probe-out") &&
+           stat(path, &st) == 0 && st.st_size == 1;
+}
+
+static int case_catalog_confinement(struct al_fx *f)
+{
+    int failures = 0;
+    TEST("catalog app open confines host files and network but allows app data and local sockets") {
+        al_kill_all();
+        al_open(f, "probeapp");
+        ASSERT_STR_EQ(app_open_stage_name(f->res.stage), "exited_early");
+        ASSERT(f->res.exited && f->res.term_signal == SIGSYS);
+        ASSERT(al_probe_log(f->res.log_path));
+        ASSERT(al_probe_data(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int case_resident_confinement(struct al_fx *f)
+{
+    int failures = 0;
+    struct app_launch_entry entry = {0};
+    struct resident_launch launch;
+    struct resident_receipt receipt = {0};
+    struct app_spawn_outcome out = {0};
+    char log[PATH_MAX], error[RESIDENT_LAUNCH_ERROR_MAX] = {0};
+    TEST("selected app open uses the same fail-closed per-app sandbox") {
+        snprintf(entry.executable, sizeof(entry.executable), "%s", f->bin_ready);
+        snprintf(entry.args[0], sizeof(entry.args[0]), "probe");
+        snprintf(entry.args[1], sizeof(entry.args[1]), "%s", f->canary);
+        entry.arg_count = 2;
+        ASSERT(al_path(log, sizeof(log), f->root, "resident-confined.log"));
+        ASSERT(al_prepared(f->bin_ready, &launch));
+        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log,
+            &(struct app_launch_scope){.state_dir = f->env.state_dir},
+            500, 100, &receipt, &out, error, sizeof(error)));
+        if (!out.exited) al_track(out.pid);
+        ASSERT(out.exited && out.term_signal == SIGSYS);
+        ASSERT(al_probe_log(log));
+        ASSERT(al_probe_data(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
 
 static int case_preview(void)
 {
@@ -4835,6 +4937,10 @@ _test_next:
     failures += case_resident_mutation(&f);
     failures += case_resident_env_allowlist();
     failures += case_resident_env_child(&f);
+#if defined(__linux__)
+    failures += case_catalog_confinement(&f);
+    failures += case_resident_confinement(&f);
+#endif
     failures += case_library(&f);
     failures += case_library_utf8_summary();
     failures += case_library_create_view();

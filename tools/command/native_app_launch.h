@@ -36,6 +36,17 @@ bool app_desktop_profile_resolve(char *path, size_t cap, bool *selected, struct 
 /* Most environment names a received app may receive; see the scrub allowlist
  * documented with app_build_scrubbed_env. */
 #define APP_LAUNCH_ENV_MAX 24u
+#define APP_LAUNCH_ENV_OVERRIDES 8u
+
+struct app_launch_env_child {
+    char *entries[APP_LAUNCH_ENV_MAX + 1u];
+    char values[APP_LAUNCH_ENV_OVERRIDES][APP_LAUNCH_PATH_MAX + 24u];
+};
+
+struct app_launch_scope {
+    const char *state_dir;
+    const char *profile_dir;
+};
 
 struct zcl_command_request;
 struct zcl_command_reply;
@@ -59,6 +70,9 @@ struct app_launch_entry {
     bool raise_sigusr1; /* the app declares a SIGUSR1 bring-to-front handler */
     bool builtin;
     bool installed;
+    /* Compiled-in first-party capabilities only; selected images clear both. */
+    bool allow_network;
+    bool allow_profile;
 };
 /* Fixed descriptor only; selected-open supplies and validates the exact image.
  * Never insert this descriptor in the ordinary executable-path launcher. */
@@ -204,6 +218,9 @@ const char *app_open_status_name(enum app_open_status status);
  * A path the kernel marks " (deleted)" is returned without that suffix. */
 bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
                        uint64_t *start_time);
+/* Kernel start time without requiring the executable magic link, which a
+ * confined process deliberately makes unreadable to later same-uid opens. */
+bool app_proc_start_time(long pid, uint64_t *start_time);
 /* Lowest pid owned by this user whose executable is exe; 0 when none or
  * when the host has no process table to scan. */
 long app_proc_scan(const char *exe);
@@ -223,35 +240,37 @@ struct app_spawn_outcome {
     int term_signal;
     bool ready;
     int64_t ready_ms;
+    bool confined_proof;
 };
-/* posix_spawn with no shell, a new session, stdin from /dev/null, stdout and
- * stderr to log_path (truncated), default signal dispositions, and no
- * inherited descriptor above 2; then wait for the ready marker (or settle). */
+/* Confined exact launch with no shell, a new session, scrubbed environment,
+ * stdin from /dev/null and stdout/stderr to log_path; then wait for readiness. */
 bool app_proc_spawn_and_wait(const struct app_launch_entry *entry,
-                             const char *log_path, int timeout_ms,
-                             int settle_ms, struct app_spawn_outcome *out);
+                             const char *log_path,
+                             const struct app_launch_scope *scope,
+                             int timeout_ms, int settle_ms,
+                             struct app_spawn_outcome *out);
 /* Consumes prepared on every outcome. Authorization precedes prepare. A ready
  * or timed-out child stays running; an early exit is reaped. The receipt is
  * retained on timeout. No pathname fallback or resident READY protocol. */
 struct resident_launch;
 struct resident_receipt;
-/* The environment a received app is allowed to see: exactly the allowlist
- * names (HOME, PATH, USER, LOGNAME, TMPDIR, LANG, LC_ALL, LC_CTYPE, TERM,
- * DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, XDG_SESSION_TYPE,
- * XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, XAUTHORITY,
- * DBUS_SESSION_BUS_ADDRESS, ZCL_APP_DATA_DIR, Z23_APP_DATA_DIR) this process
- * defines, and nothing else. WALLET_BACKUP_PASSWORD, SSH_AUTH_SOCK,
- * CREDENTIALS_DIRECTORY, RPC and API tokens and every other variable never
- * reach the app. Fills env[0..n) with entries that alias the environment,
- * NULL-terminates it and returns n; env must hold APP_LAUNCH_ENV_MAX + 1
- * pointers. */
-size_t app_build_scrubbed_env(char *env[APP_LAUNCH_ENV_MAX + 1u]);
+/* Keep only desktop basics from the host. HOME, temporary and XDG data paths
+ * are replaced by data_dir; session bus, credential and unrelated secret
+ * variables never reach the app. Returns zero when a replacement cannot fit. */
+size_t app_build_scrubbed_env(struct app_launch_env_child *env,
+                              const char *data_dir);
 bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
                                      struct resident_launch *prepared,
-                                     const char *log_path, int timeout_ms,
-                                     int settle_ms, struct resident_receipt *receipt,
+                                     const char *log_path,
+                                     const struct app_launch_scope *scope,
+                                     int timeout_ms, int settle_ms,
+                                     struct resident_receipt *receipt,
                                      struct app_spawn_outcome *out,
                                      char *error, size_t error_size);
+#if defined(ZCL_TESTING)
+bool zcl_test_app_data_dir(const char *image_path, const char *state_dir,
+                           char *out, size_t cap);
+#endif
 /* The last lines of a log file, at most out_size - 1 bytes. */
 void app_proc_log_tail(const char *path, char *out, size_t out_size);
 /* The last five lines, at most APP_LAUNCH_BRIEF_MAX bytes, for a reply. */
@@ -265,6 +284,7 @@ struct app_launch_record {
     long pid;
     uint64_t start_time;
     char executable[APP_LAUNCH_PATH_MAX];
+    bool confined_proof;
 };
 
 /* Validated, written to a private sibling, fsynced, renamed over

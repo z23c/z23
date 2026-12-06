@@ -109,14 +109,18 @@ struct resident_launch {
     bool null_stdio;
     /* Confined child only: retain stdin and stderr, route stdout to stderr. */
     bool stdout_to_stderr;
-    /* Unconfined desktop spawn only, set after prepare. Borrowed writable
-     * regular-file descriptor; child stdin is /dev/null and stdout/stderr
-     * are duplicated to it. Caller retains ownership. Incompatible with
-     * confined spawn, null_stdio and extra descriptor grants. */
+    /* Desktop spawn only, set after prepare. Borrowed writable regular-file
+     * descriptor; child stdin is /dev/null and stdout/stderr are duplicated
+     * to it before the sandbox arms. Caller retains ownership. Incompatible
+     * with null_stdio and extra descriptor grants. */
     bool log_stdio;
     int log_stdio_fd;
-    /* Opt-in desktop spawn signal mask and dispositions, set after prepare. */
+    /* Opt-in detached desktop lifecycle and signal dispositions, set after
+     * prepare. Protocol residents keep parent-death cleanup. */
     bool desktop_signals;
+    /* Confined desktop spawn only: admit a native ELF PT_INTERP image after
+     * the caller has pinned read/execute runtime grants. Default is static-only. */
+    bool allow_dynamic_image;
     /* Last confined handshake outcome and, for EXEC_FAILED, the child's errno. */
     enum resident_exec_state exec_state;
     int exec_errno;
@@ -167,8 +171,9 @@ bool resident_launch_spawn(struct resident_launch *launch,
                            char *error, size_t error_size);
 /* Same exact fexecve launch, but the child arms `profile` (built BEFORE the
  * fork by the caller) with os_sandbox_enter just before the exec. The profile
- * must enable no_new_privs, Landlock (with EXECUTE on the image only; no loader
- * directory is granted, so a PT_INTERP image is REFUSED by name) and a seccomp deny-list that leaves execve allowed. Where Landlock
+ * must enable no_new_privs, Landlock and a seccomp deny-list that leaves execve
+ * allowed. A PT_INTERP image is refused unless allow_dynamic_image was set after
+ * prepare and the profile carries explicit read/execute runtime grants. Where Landlock
  * or seccomp is unavailable this REFUSES by name (LANDLOCK_UNAVAILABLE /
  * SECCOMP_UNAVAILABLE / CONFINEMENT_UNAVAILABLE) before any process exists;
  * it never runs the image unconfined. A child that cannot arm the sandbox

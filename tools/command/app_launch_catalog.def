@@ -25,6 +25,9 @@
  *                 <datadir>/app_build/previews/<image sha3>.png through
  *                 app_launch_preview_as
  *
+ * ZCL_APP_LAUNCH_CAPS adds explicit network and profile grants for a trusted
+ * built-in. Selected and operator-supplied images never inherit those grants.
+ *
  * Launch commands are data compiled into this binary or read from the
  * operator's own apps.tsv. They never come from the board, wiki, packages
  * or fetched source.
@@ -39,6 +42,6 @@ ZCL_APP_LAUNCH("skycombat", "sky,sky-combat,airplane", "z23-skycombat",
                ZCL_APP_RAISE_SIGUSR1, "make game",
                ZCL_APP_ARGV("--qa-frames=12", "--capture=%s"), "preview.png")
 
-ZCL_APP_LAUNCH("tasks", "task,ztasks", "z23", ZCL_APP_ARGV("app", "tasks", "open"), "",
+ZCL_APP_LAUNCH_CAPS("tasks", "task,ztasks", "z23", ZCL_APP_ARGV("app", "tasks", "open"), "",
                ZCL_APP_RAISE_UNSUPPORTED, "z23 app copy tasks",
-               ZCL_APP_ARGV(), "")
+               ZCL_APP_ARGV(), "", true, true)

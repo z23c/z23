@@ -26,6 +26,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 #define FIXTURE_LIFETIME_S 60
 #define FIXTURE_MARKER "FIXTURE: Device initialized successfully"
@@ -55,6 +57,48 @@ static void record_raise(const char *path)
     (void)close(fd);
 }
 
+static int probe_data(void)
+{
+    const char *root = getenv("Z23_APP_DATA_DIR");
+    if (!root) return -1;
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/probe-out", root);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    bool ok = write(fd, "x", 1) == 1 && close(fd) == 0;
+    printf("APP_DATA_WRITE_%s\n", ok ? "OK" : "FAILED");
+    return ok ? 0 : -1;
+}
+
+static int probe(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char byte;
+        (void)read(fd, &byte, 1);
+        (void)close(fd);
+        puts("CANARY_READ");
+        return 90;
+    }
+    if (errno != EACCES) return 91;
+    puts("CANARY_DENIED");
+    if (probe_data() != 0) return 92;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 93;
+    (void)close(fd);
+    puts("LOCAL_SOCKET_OK");
+    puts("NETWORK_ATTEMPT");
+    fflush(stdout);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        puts("NETWORK_OPEN");
+        (void)close(fd);
+        return 94;
+    }
+    return 95;
+}
+
 static int tasks_launch(int argc, char **argv)
 {
     const char *datadir = NULL;
@@ -75,8 +119,10 @@ static int tasks_launch(int argc, char **argv)
     return 0;
 }
 
-static int special_mode(const char *mode)
+static int special_mode(const char *mode, const char *arg)
 {
+    if (strcmp(mode, "clean") == 0) return 0;
+    if (strcmp(mode, "probe") == 0) return probe(arg);
     if (strcmp(mode, "exit") == 0) {
         fprintf(stderr, "FIXTURE: cannot open display: no such display\n");
         return 3;
@@ -95,7 +141,7 @@ static int special_mode(const char *mode)
          * and demands them dropped and kept here. */
         static const char *const names[] = {"HOME", "PATH", "DISPLAY",
             "WALLET_BACKUP_PASSWORD", "SSH_AUTH_SOCK",
-            "CREDENTIALS_DIRECTORY"};
+            "CREDENTIALS_DIRECTORY", "DBUS_SESSION_BUS_ADDRESS"};
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
             printf("ENV %s %s\n", names[i],
                    getenv(names[i]) ? "present" : "absent");
@@ -136,7 +182,7 @@ int main(int argc, char **argv)
         int rc = tasks_launch(argc, argv);
         if (rc) return rc;
     } else if (argc != 3) return 2;
-    int special = tasks ? -1 : special_mode(argv[1]);
+    int special = tasks ? -1 : special_mode(argv[1], argv[2]);
     if (special >= 0) return special;
     bool handler = strcmp(argv[1], "nohandler") != 0;
     struct sigaction sa;

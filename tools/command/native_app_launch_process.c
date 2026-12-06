@@ -7,14 +7,19 @@
  * with a bounded wait for its ready marker. No shell anywhere. */
 
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE 1 /* posix_spawn_file_actions_addclosefrom_np */
+#define _GNU_SOURCE 1 /* realpath and process descriptor interfaces */
 #endif
 
 #include "command/native_app_launch.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "command/app_image.h"
+#include "platform/directory_compat.h"
 #include "platform/time_compat.h"
 #include "platform/resident_launch.h"
+#include "services/package_resident_manifest.h"
+#include "util/file_tree_ops.h"
 #include "util/log_macros.h"
 
 #include <errno.h>
@@ -27,7 +32,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -144,6 +148,13 @@ static bool app_os_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
         state == 'X')
         return false;
     return app_proc_exe(pid, exe);
+}
+
+static bool app_os_start_time(long pid, uint64_t *start_time)
+{
+    char state = 0;
+    return pid > 1 && !app_proc_reaped(pid) &&
+           app_proc_stat(pid, &state, start_time) && state != 'Z' && state != 'X';
 }
 
 static bool app_proc_numeric(const char *name, long *pid)
@@ -372,90 +383,6 @@ static enum app_raise_outcome app_os_raise(long pid, char *note,
     return APP_RAISE_DELIVERED;
 }
 
-/* ── spawn ────────────────────────────────────────────────────────────── */
-
-[[maybe_unused]] static unsigned app_spawn_fds(int fds[256])
-{
-    unsigned count = 0;
-    DIR *d = opendir("/dev/fd");
-    if (!d) return 0;
-    int self = dirfd(d);
-    for (struct dirent *de = readdir(d); de && count < 256; de = readdir(d)) {
-        int fd;
-        if (app_proc_fd(de->d_name, &fd) && fd > 2 && fd != self)
-            fds[count++] = fd;
-    }
-    (void)closedir(d);
-    return count;
-}
-
-static bool app_spawn_actions(posix_spawn_file_actions_t *fa, int logfd)
-{
-    bool ok =
-        posix_spawn_file_actions_addopen(fa, 0, "/dev/null", O_RDONLY, 0) == 0 &&
-        posix_spawn_file_actions_adddup2(fa, logfd, 1) == 0 &&
-        posix_spawn_file_actions_adddup2(fa, logfd, 2) == 0;
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 34)
-    ok = ok && posix_spawn_file_actions_addclosefrom_np(fa, 3) == 0;
-#else
-    /* Close every descriptor this process holds above 2 (the log fd is
-     * O_CLOEXEC; its duplicates on 1 and 2 are not). */
-    int fds[256];
-    unsigned nfds = app_spawn_fds(fds);
-    for (unsigned i = 0; ok && i < nfds; i++)
-        ok = posix_spawn_file_actions_addclose(fa, fds[i]) == 0;
-#endif
-    return ok;
-}
-
-static bool app_spawn_attrs(posix_spawnattr_t *at)
-{
-    sigset_t defaults, empty;
-    short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
-    (void)sigemptyset(&empty);
-    (void)sigemptyset(&defaults);
-    (void)sigaddset(&defaults, SIGPIPE);
-    (void)sigaddset(&defaults, SIGTERM);
-    (void)sigaddset(&defaults, SIGINT);
-    (void)sigaddset(&defaults, SIGHUP);
-    (void)sigaddset(&defaults, SIGUSR1);
-    (void)sigaddset(&defaults, SIGCHLD);
-#if defined(POSIX_SPAWN_SETSID)
-    flags |= POSIX_SPAWN_SETSID;
-#else
-    flags |= POSIX_SPAWN_SETPGROUP;
-    if (posix_spawnattr_setpgroup(at, 0) != 0)
-        return false;
-#endif
-    return posix_spawnattr_setsigdefault(at, &defaults) == 0 &&
-           posix_spawnattr_setsigmask(at, &empty) == 0 &&
-           posix_spawnattr_setflags(at, flags) == 0;
-}
-
-static int app_spawn(const struct app_launch_entry *entry, int logfd,
-                     pid_t *pid)
-{
-    char *argv[APP_LAUNCH_ARGS_MAX + 2];
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_t at;
-    argv[0] = (char *)entry->executable;
-    for (unsigned i = 0; i < entry->arg_count; i++)
-        argv[i + 1] = (char *)entry->args[i];
-    argv[entry->arg_count + 1] = NULL;
-    if (posix_spawn_file_actions_init(&fa) != 0)
-        return ENOMEM;
-    if (posix_spawnattr_init(&at) != 0) {
-        (void)posix_spawn_file_actions_destroy(&fa);
-        return ENOMEM;
-    }
-    int rc = app_spawn_actions(&fa, logfd) && app_spawn_attrs(&at)
-                 ? posix_spawn(pid, entry->executable, &fa, &at, argv, environ)
-                 : EINVAL;
-    (void)posix_spawnattr_destroy(&at);
-    (void)posix_spawn_file_actions_destroy(&fa);
-    return rc;
-}
-
 #if defined(ZCL_TESTING)
 static _Thread_local pid_t (*app_test_waitpid)(pid_t, int *, int);
 void zcl_test_app_settle_waitpid(pid_t (*hook)(pid_t, int *, int))
@@ -544,41 +471,6 @@ void zcl_test_app_settle_after_ready(long pid, bool marker, int settle_ms,
 }
 #endif
 
-static bool app_os_spawn_and_wait(const struct app_launch_entry *entry,
-                                  const char *log_path, int timeout_ms,
-                                  int settle_ms, struct app_spawn_outcome *out)
-{
-    pid_t pid = 0;
-    memset(out, 0, sizeof(*out));
-    int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-                                   O_NOFOLLOW, 0600);
-    if (logfd < 0) {
-        out->spawn_errno = errno;
-        LOG_ERROR("app-launch", "cannot open app log %s: %s", log_path,
-                  strerror(errno));
-        return false;
-    }
-    int rc = app_spawn(entry, logfd, &pid);
-    (void)close(logfd);
-    if (rc != 0) {
-        out->spawn_errno = rc;
-        LOG_ERROR("app-launch", "Could not start %s: %s. Check that the app is installed and built for this machine.", entry->executable,
-                  strerror(rc));
-        return false;
-    }
-    out->pid = (long)pid;
-    int64_t start = platform_time_monotonic_ms();
-    for (;;) {
-        int64_t elapsed = platform_time_monotonic_ms() - start;
-        if (app_wait_step(pid, entry, log_path, -1, elapsed, settle_ms, out) ||
-            elapsed >= timeout_ms) {
-            app_settle_after_ready(pid, entry, -1, settle_ms, out);
-            return true;
-        }
-        platform_sleep_ms(APP_POLL_MS);
-    }
-}
-
 static bool app_resident_wait(const struct app_launch_entry *entry,
                               int logfd,
                               int timeout_ms, int settle_ms,
@@ -630,32 +522,189 @@ static void app_os_log_tail(const char *path, char *out, size_t out_size)
     app_log_printable(buf, (size_t)n, out, out_size);
 }
 
+#define APP_CONFINED_PATHS 16u
+
+struct app_confined {
+    struct package_resident_manifest manifest;
+    struct package_resident_confinement confinement;
+    struct app_launch_env_child env;
+    char data_dir[APP_LAUNCH_PATH_MAX];
+    char paths[APP_CONFINED_PATHS][APP_LAUNCH_PATH_MAX];
+    size_t n_paths;
+};
+
+static bool app_data_dir(const char *state_dir, const char digest[65],
+                         char *out, size_t cap)
+{
+    if (!state_dir || state_dir[0] != '/' || !digest) return false;
+    for (size_t i = 0; i < 64; ++i)
+        if (!((digest[i] >= '0' && digest[i] <= '9') ||
+              (digest[i] >= 'a' && digest[i] <= 'f'))) return false;
+    if (digest[64] != '\0') return false;
+    int n = snprintf(out, cap, "%s/data/%.64s", state_dir, digest);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool app_data_dirs(char *data_dir)
+{
+    static const char *const suffix[] = {"", "/work", "/config", "/data",
+                                         "/cache", "/state"};
+    for (size_t i = 0; i < sizeof(suffix) / sizeof(suffix[0]); ++i) {
+        char path[APP_LAUNCH_PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s%s", data_dir, suffix[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path) || !zcl_mkdir_p(path, 0700).ok)
+            return false;
+    }
+    char real[APP_LAUNCH_PATH_MAX];
+    struct stat st;
+    return platform_directory_canonical_real(data_dir, real, sizeof(real)) &&
+           strcmp(real, data_dir) == 0 && stat(data_dir, &st) == 0 &&
+           st.st_uid == getuid();
+}
+
+static bool app_add_path(struct app_confined *c, const char *path,
+                         enum package_resident_grant grant, bool required)
+{
+    if (!path || !path[0]) return !required;
+    if (c->n_paths >= APP_CONFINED_PATHS) return false;
+    char *real = c->paths[c->n_paths];
+    if (!realpath(path, real)) return !required;
+    for (size_t i = 0; i < c->n_paths; ++i)
+        if (strcmp(real, c->paths[i]) == 0) return true;
+    struct zcl_result added = package_resident_confinement_add(
+        &c->confinement, real, grant);
+    if (!added.ok) return false;
+    ++c->n_paths;
+    return true;
+}
+
+static bool app_display_paths(struct app_confined *c)
+{
+    const char *auth = getenv("XAUTHORITY");
+    if (auth && auth[0] == '/' && !app_add_path(c, auth, PACKAGE_RESIDENT_GRANT_READ, false))
+        return false;
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    const char *display = getenv("WAYLAND_DISPLAY");
+    if (!runtime || !display || !display[0]) return true;
+    char path[APP_LAUNCH_PATH_MAX];
+    int n = display[0] == '/' ? snprintf(path, sizeof(path), "%s", display) :
+        snprintf(path, sizeof(path), "%s/%s", runtime, display);
+    return n > 0 && (size_t)n < sizeof(path) &&
+           app_add_path(c, path, PACKAGE_RESIDENT_GRANT_WRITE, false);
+}
+
+static bool app_runtime_paths(struct app_confined *c)
+{
+    static const struct {
+        const char *path;
+        enum package_resident_grant grant;
+        bool required;
+    } paths[] = {
+        {"/dev/null", PACKAGE_RESIDENT_GRANT_WRITE, true},
+        {"/dev/urandom", PACKAGE_RESIDENT_GRANT_READ, true},
+        {"/usr/lib", PACKAGE_RESIDENT_GRANT_EXECUTE, true},
+        {"/usr/lib64", PACKAGE_RESIDENT_GRANT_EXECUTE, false},
+        {"/etc/ld.so.cache", PACKAGE_RESIDENT_GRANT_READ, false},
+        {"/etc/fonts", PACKAGE_RESIDENT_GRANT_READ, false},
+        {"/usr/share/fonts", PACKAGE_RESIDENT_GRANT_READ, false},
+        {"/usr/share/X11", PACKAGE_RESIDENT_GRANT_READ, false},
+        {"/usr/share/vulkan", PACKAGE_RESIDENT_GRANT_READ, false},
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+        if (!app_add_path(c, paths[i].path, paths[i].grant, paths[i].required))
+            return false;
+    return app_display_paths(c);
+}
+
+static struct zcl_result app_confine(struct app_confined *c,
+    const struct app_launch_entry *entry, struct resident_launch *prepared,
+    const struct app_launch_scope *scope)
+{
+    memset(c, 0, sizeof(*c));
+    if (!scope || (scope->profile_dir && !entry->allow_profile))
+        return ZCL_ERR(-1, "app launch: an undeclared profile grant was refused");
+    if (!app_data_dir(scope->state_dir, prepared->accepted.image_sha3_hex,
+                      c->data_dir, sizeof(c->data_dir)) || !app_data_dirs(c->data_dir))
+        return ZCL_ERR(-1, "app launch: private app data directory is unavailable");
+    package_resident_manifest_init(&c->manifest);
+    c->manifest.network = entry->allow_network ? PACKAGE_RESIDENT_NETWORK_ALL
+                                               : PACKAGE_RESIDENT_NETWORK_LOCAL;
+    c->manifest.rlimits.as_bytes = UINT64_C(4) << 30;
+    c->manifest.rlimits.cpu_seconds = 86400;
+    c->manifest.rlimits.nofile = 256;
+    struct zcl_result built = package_resident_manifest_profile(
+        &c->manifest, entry->executable, &c->confinement);
+    bool ok = built.ok &&
+        app_add_path(c, c->data_dir, PACKAGE_RESIDENT_GRANT_WRITE, true) &&
+        app_runtime_paths(c) &&
+        (!scope->profile_dir ||
+         app_add_path(c, scope->profile_dir, PACKAGE_RESIDENT_GRANT_WRITE, true)) &&
+        app_build_scrubbed_env(&c->env, c->data_dir) != 0;
+    if (built.ok && !ok) built = ZCL_ERR(-1, "app launch: confinement grants could not be pinned");
+    if (!built.ok) package_resident_confinement_release(&c->confinement);
+    return built;
+}
+
+static bool app_prepare_image(const struct app_launch_entry *entry,
+                              struct resident_launch *launch,
+                              char *error, size_t error_size)
+{
+    struct app_image_build record;
+    struct zcl_result captured = app_image_capture_executable(entry->executable,
+                                                              &record, NULL);
+    if (!captured.ok) {
+        (void)snprintf(error, error_size, "%s", captured.message);
+        return false;
+    }
+    struct resident_launch_accepted accepted;
+    app_image_build_accepted(&record, &accepted);
+    resident_launch_init(launch);
+    return resident_launch_prepare(launch, entry->executable, &accepted,
+                                   error, error_size);
+}
+
 #endif /* !_WIN32 */
 
 /* ── public entry points: one definition each ─────────────────────────── */
 
-size_t app_build_scrubbed_env(char *env[APP_LAUNCH_ENV_MAX + 1u])
+size_t app_build_scrubbed_env(struct app_launch_env_child *env,
+                              const char *data_dir)
 {
-    static const char *const names[] = {"HOME", "PATH", "USER", "LOGNAME",
-        "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "DISPLAY",
-        "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XAUTHORITY",
-        "DBUS_SESSION_BUS_ADDRESS", "ZCL_APP_DATA_DIR", "Z23_APP_DATA_DIR"};
-    static_assert(sizeof(names) / sizeof(names[0]) <= APP_LAUNCH_ENV_MAX,
-                  "scrub allowlist fits the env vector");
+    static const char *const host[] = {"PATH", "USER", "LOGNAME", "LANG",
+        "LC_ALL", "LC_CTYPE", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XAUTHORITY"};
+    static const char *const names[APP_LAUNCH_ENV_OVERRIDES] = {
+        "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+        "XDG_CACHE_HOME", "XDG_STATE_HOME", "ZCL_APP_DATA_DIR",
+        "Z23_APP_DATA_DIR"};
+    static const char *const suffix[APP_LAUNCH_ENV_OVERRIDES] = {
+        "", "/work", "/config", "/data", "/cache", "/state", "", ""};
+    if (!env) return 0;
+    memset(env, 0, sizeof(*env));
+    if (!data_dir || data_dir[0] != '/') return 0;
+    for (const unsigned char *p = (const unsigned char *)data_dir; *p; ++p)
+        if (*p < 32 || *p == 127) return 0;
     size_t n = 0;
-#if !defined(_WIN32) /* no exact launch there: the child never exists */
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        size_t len = strlen(names[i]);
-        for (char **entry = environ; entry && *entry; entry++) {
-            if (strncmp(*entry, names[i], len) == 0 && (*entry)[len] == '=') {
-                env[n++] = *entry;
+#if !defined(_WIN32)
+    for (size_t i = 0; i < sizeof(host) / sizeof(host[0]); ++i) {
+        size_t len = strlen(host[i]);
+        for (char **entry = environ; entry && *entry; ++entry) {
+            if (strncmp(*entry, host[i], len) == 0 && (*entry)[len] == '=') {
+                env->entries[n++] = *entry;
                 break;
             }
         }
     }
 #endif
-    env[n] = NULL;
+    for (size_t i = 0; i < APP_LAUNCH_ENV_OVERRIDES; ++i) {
+        int written = snprintf(env->values[i], sizeof(env->values[i]), "%s=%s%s",
+                               names[i], data_dir, suffix[i]);
+        if (written <= 0 || (size_t)written >= sizeof(env->values[i])) return 0;
+        env->entries[n++] = env->values[i];
+    }
+    static_assert(sizeof(host) / sizeof(host[0]) + APP_LAUNCH_ENV_OVERRIDES <=
+                  APP_LAUNCH_ENV_MAX, "app environment fits its vector");
+    env->entries[n] = NULL;
     return n;
 }
 
@@ -666,6 +715,19 @@ bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
     (void)pid; (void)exe; (void)start_time;
     return false;
 #else
+    return app_os_identity(pid, exe, start_time);
+#endif
+}
+
+bool app_proc_start_time(long pid, uint64_t *start_time)
+{
+#if defined(_WIN32)
+    (void)pid; (void)start_time;
+    return false;
+#elif defined(__linux__)
+    return app_os_start_time(pid, start_time);
+#else
+    char exe[APP_LAUNCH_PATH_MAX];
     return app_os_identity(pid, exe, start_time);
 #endif
 }
@@ -692,16 +754,28 @@ enum app_raise_outcome app_proc_raise(long pid, char *note, size_t note_size)
 }
 
 bool app_proc_spawn_and_wait(const struct app_launch_entry *entry,
-                             const char *log_path, int timeout_ms,
-                             int settle_ms, struct app_spawn_outcome *out)
+                             const char *log_path,
+                             const struct app_launch_scope *scope,
+                             int timeout_ms, int settle_ms,
+                             struct app_spawn_outcome *out)
 {
 #if defined(_WIN32)
-    (void)entry; (void)log_path; (void)timeout_ms; (void)settle_ms;
+    (void)entry; (void)log_path; (void)scope; (void)timeout_ms; (void)settle_ms;
     memset(out, 0, sizeof(*out));
     out->spawn_errno = ENOSYS;
     return false;
 #else
-    return app_os_spawn_and_wait(entry, log_path, timeout_ms, settle_ms, out);
+    if (!entry || !log_path || !out) return false;
+    memset(out, 0, sizeof(*out));
+    char error[RESIDENT_LAUNCH_ERROR_MAX] = {0};
+    struct resident_launch launch;
+    if (!app_prepare_image(entry, &launch, error, sizeof(error))) {
+        out->spawn_errno = errno ? errno : ENOENT;
+        LOG_ERROR("app-launch", "Could not start %s: %s", entry->executable, error);
+        return false;
+    }
+    return app_proc_resident_spawn_and_wait(entry, &launch, log_path, scope,
+        timeout_ms, settle_ms, &(struct resident_receipt){0}, out, error, sizeof(error));
 #endif
 }
 
@@ -714,10 +788,62 @@ static bool app_resident_inputs_valid(const struct app_launch_entry *entry,
            entry->arg_count <= APP_LAUNCH_ARGS_MAX;
 }
 
+#if !defined(_WIN32)
+static bool app_resident_posix(const struct app_launch_entry *entry,
+    struct resident_launch *prepared, const char *log_path,
+    const struct app_launch_scope *scope, int timeout_ms, int settle_ms,
+    struct resident_receipt *receipt, struct app_spawn_outcome *out,
+    char *error, size_t error_size)
+{
+    int logfd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (logfd < 0) {
+        out->spawn_errno = errno;
+        resident_launch_close(prepared);
+        return false;
+    }
+    struct app_confined confined;
+    struct zcl_result confinement = app_confine(&confined, entry, prepared, scope);
+    if (!confinement.ok) {
+        out->spawn_errno = errno ? errno : EPERM;
+        if (error && error_size) (void)snprintf(error, error_size, "%s", confinement.message);
+        close(logfd);
+        resident_launch_close(prepared);
+        return false;
+    }
+    char *argv[APP_LAUNCH_ARGS_MAX + 2];
+    argv[0] = (char *)entry->executable;
+    for (unsigned i = 0; i < entry->arg_count; ++i) argv[i + 1] = (char *)entry->args[i];
+    argv[entry->arg_count + 1] = NULL;
+    prepared->desktop_signals = true;
+    prepared->log_stdio = true;
+    prepared->log_stdio_fd = logfd;
+    prepared->allow_dynamic_image = true;
+    bool spawned = resident_launch_spawn_confined(prepared, argv, confined.env.entries,
+        &confined.confinement.profile, receipt, error, error_size);
+    package_resident_confinement_release(&confined.confinement);
+    out->confined_proof = spawned &&
+        strcmp(receipt->mapped_proof, "proc_exe_triple") == 0;
+    if (spawned) {
+        out->pid = receipt->pid;
+        if (!app_resident_wait(entry, logfd, timeout_ms, settle_ms, out)) {
+            bool cancelled = resident_launch_cancel(prepared, 20, error, error_size);
+            if (cancelled && out->spawn_errno == ETIMEDOUT && error && error_size)
+                (void)snprintf(error, error_size, "the monotonic clock did not advance during readiness observation");
+            spawned = false;
+        }
+    } else out->spawn_errno = errno ? errno : EPERM;
+    close(logfd);
+    resident_launch_close(prepared);
+    return spawned;
+}
+#endif
+
 bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
                                      struct resident_launch *prepared,
-                                     const char *log_path, int timeout_ms,
-                                     int settle_ms, struct resident_receipt *receipt,
+                                     const char *log_path,
+                                     const struct app_launch_scope *scope,
+                                     int timeout_ms, int settle_ms,
+                                     struct resident_receipt *receipt,
                                      struct app_spawn_outcome *out,
                                      char *error, size_t error_size)
 {
@@ -729,44 +855,29 @@ bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
         return false;
     }
 #if defined(_WIN32)
-    (void)entry; (void)log_path; (void)timeout_ms; (void)settle_ms;
+    (void)entry; (void)log_path; (void)scope; (void)timeout_ms; (void)settle_ms;
     (void)receipt; (void)error; (void)error_size;
     out->spawn_errno = ENOSYS;
     resident_launch_close(prepared);
     return false;
 #else
-    int logfd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (logfd < 0) {
-        out->spawn_errno = errno;
-        resident_launch_close(prepared);
-        return false;
-    }
-    char *argv[APP_LAUNCH_ARGS_MAX + 2];
-    argv[0] = (char *)entry->executable;
-    for (unsigned i = 0; i < entry->arg_count; ++i) argv[i + 1] = (char *)entry->args[i];
-    argv[entry->arg_count + 1] = NULL;
-    prepared->desktop_signals = true;
-    prepared->log_stdio = true;
-    prepared->log_stdio_fd = logfd;
-    /* A received app sees the scrubbed allowlist environment, never this
-     * operator process's tokens, sockets or credential locations. */
-    char *env[APP_LAUNCH_ENV_MAX + 1u];
-    (void)app_build_scrubbed_env(env);
-    bool spawned = resident_launch_spawn(prepared, argv, env, receipt, error, error_size);
-    if (spawned) {
-        out->pid = receipt->pid;
-        if (!app_resident_wait(entry, logfd, timeout_ms, settle_ms, out)) {
-            bool cancelled = resident_launch_cancel(prepared, 20, error, error_size);
-            if (cancelled && out->spawn_errno == ETIMEDOUT && error && error_size)
-                (void)snprintf(error, error_size, "the monotonic clock did not advance during readiness observation");
-            spawned = false;
-        }
-    } else out->spawn_errno = errno;
-    close(logfd);
-    resident_launch_close(prepared);
-    return spawned;
+    return app_resident_posix(entry, prepared, log_path, scope, timeout_ms,
+                              settle_ms, receipt, out, error, error_size);
 #endif
 }
+
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+bool zcl_test_app_data_dir(const char *image_path, const char *state_dir,
+                           char *out, size_t cap)
+{
+    struct app_image_build record;
+    struct zcl_result captured = app_image_capture_executable(image_path, &record, NULL);
+    if (!captured.ok) return false;
+    char digest[65];
+    zcl_hex_encode(record.image_sha3, sizeof(record.image_sha3), digest);
+    return app_data_dir(state_dir, digest, out, cap);
+}
+#endif
 
 void app_proc_log_tail(const char *path, char *out, size_t out_size)
 {

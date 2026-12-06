@@ -39,18 +39,25 @@ struct app_builtin {
     const char *build_hint;
     const char *const *preview_argv; /* NULL-terminated; one "%s" capture slot */
     const char *preview_file;        /* capture file in a copy's directory */
+    bool allow_network;
+    bool allow_profile;
 };
 
 #define ZCL_APP_RAISE_UNSUPPORTED false
 #define ZCL_APP_RAISE_SIGUSR1 true
 
 static const struct app_builtin k_app_builtins[] = {
+#define ZCL_APP_LAUNCH_CAPS(id_, aliases_, exe_, argv_, marker_, raise_, hint_, \
+                            preview_argv_, preview_file_, network_, profile_) \
+    {id_, aliases_, exe_, argv_, marker_, raise_, hint_, preview_argv_, \
+     preview_file_, network_, profile_},
 #define ZCL_APP_LAUNCH(id_, aliases_, exe_, argv_, marker_, raise_, hint_, \
                        preview_argv_, preview_file_) \
-    {id_, aliases_, exe_, argv_, marker_, raise_, hint_, preview_argv_, \
-     preview_file_},
+    ZCL_APP_LAUNCH_CAPS(id_, aliases_, exe_, argv_, marker_, raise_, hint_, \
+                        preview_argv_, preview_file_, false, false)
 #include "app_launch_catalog.def"
 #undef ZCL_APP_LAUNCH
+#undef ZCL_APP_LAUNCH_CAPS
 };
 
 #define APP_TSV_MAX_BYTES 16384u
@@ -251,6 +258,8 @@ static void app_builtin_load(const struct app_launch_env *env,
     (void)app_copy(e->build_hint, sizeof(e->build_hint), b->build_hint,
                    strlen(b->build_hint));
     e->raise_sigusr1 = b->raise_sigusr1;
+    e->allow_network = b->allow_network;
+    e->allow_profile = b->allow_profile;
     /* Seam for unit U9: an adopted, built personal copy will resolve here
      * and open through resident_launch, never posix_spawn by path. Today a
      * built-in resolves only beside the running binary. */

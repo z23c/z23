@@ -790,6 +790,9 @@ struct os_sandbox_profile os_sandbox_node_confine_serving_profile(
 struct zcl_result os_sandbox_enter(const struct os_sandbox_profile *p)
 {
     if (!p) return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "profile==NULL");
+    if (p->seccomp_local_sockets_only && !p->seccomp)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
+                       "local-socket filtering requires seccomp");
     /* 1. no_new_privs — unlocks rootless Landlock + seccomp. */
     if (p->no_new_privs && !os_sandbox_no_new_privs())
         return ZCL_ERR(OS_SANDBOX_ERR_NO_NEW_PRIVS,
@@ -817,6 +820,8 @@ struct zcl_result os_sandbox_enter(const struct os_sandbox_profile *p)
          * raise/abort alive, answers EPERM for every other signalling path. */
         if (p->seccomp_self_signals)
             ZCL_CHECK(os_sandbox_seccomp_self_signals_only());
+        if (p->seccomp_local_sockets_only)
+            ZCL_CHECK(os_sandbox_seccomp_local_sockets_only());
     }
 
     g_sandbox_active = true;

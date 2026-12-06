@@ -271,6 +271,7 @@ struct os_sandbox_profile {
      * user can be signalled. Install after the last fork; the profile's
      * children must not need cross-process signalling. */
     bool seccomp_self_signals;
+    bool seccomp_local_sockets_only;            /* socket(2) admits AF_UNIX only; every other family is killed */
 
     /* seccomp ALLOW-list mode (the -confine profile). When true, the seccomp
      * step installs an ALLOW-list instead of a deny-list: default action is
@@ -473,6 +474,10 @@ struct zcl_result os_sandbox_seccomp_guard_signals(void);
 enum { OS_SANDBOX_SELF_SIGNALS_NO_FD_OWNER = 1u };
 struct zcl_result os_sandbox_seccomp_self_signals_only_ext(unsigned flags);
 struct zcl_result os_sandbox_seccomp_self_signals_only(void);
+
+/* Stack after the profile deny-list for desktop apps: socket(2) is allowed
+ * only for AF_UNIX. Other families are killed; other syscalls are unchanged. */
+struct zcl_result os_sandbox_seccomp_local_sockets_only(void);
 
 /* The RESIDENT NODE's -confine ALLOW-list: the empirically-derived steady-state
  * syscall set a booted node needs for status RPC, SELECT-only storage queries,

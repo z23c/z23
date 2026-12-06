@@ -190,8 +190,8 @@ static bool abm_child_init(struct abm_child *c, const struct app_build_make *m,
     return true;
 }
 
-/* A host lab_exec cannot run children on (not Linux): the plain bounded
- * spawn, unconfined, merged output. */
+/* Explicit unconfined internal harness only. app.build requires confinement;
+ * a requested confined spawn never reaches this non-Linux fallback. */
 static void abm_run_plain(const struct abm_child *c, const char *cwd,
                           uint32_t timeout_ms, struct lab_proc *p)
 {
@@ -277,7 +277,7 @@ static bool abm_spawn(const struct app_build_make *m, const char *target,
         abm_why(why, why_cap, "private compiler mount directory cleanup failed");
         return false;
     }
-    if (!kit && p->launch == LAB_LAUNCH_UNSUPPORTED) {
+    if (!kit && !m->confine && p->launch == LAB_LAUNCH_UNSUPPORTED) {
         lab_proc_reset(p);
         *unconfined = true;
         abm_run_plain(&c, m->copy_dir, spawn.timeout_ms, p);

@@ -18,6 +18,7 @@
 
 #include "test/test_core.h"
 
+#include "command/native_app_launch.h"
 #include "command/native_command.h"
 #include "command/native_zcode_package_bundle.h"
 #include "config/command_catalog.h"
@@ -172,13 +173,17 @@ static bool ma_copy_exe(const char *from, const char *to)
 /* <root>/cfg/z23/apps.tsv registering a private copy of the fixture. */
 static bool ma_fixture(struct ma *m)
 {
-    char fixture[PATH_MAX], path[PATH_MAX + 32], exe[PATH_MAX + 16];
+    char fixture[PATH_MAX], path[PATH_MAX + 32], exe[PATH_MAX + 16],
+        state_dir[PATH_MAX + 32], data_dir[PATH_MAX];
     if (!realpath(MA_FIXTURE, fixture) ||
         !test_mkdtemp(m->root, sizeof(m->root), "mcp_apps"))
         return false;
-    snprintf(m->raised, sizeof(m->raised), "%s/raised", m->root);
     snprintf(exe, sizeof(exe), "%s/app-ready", m->root);
-    bool ok = ma_copy_exe(fixture, exe);
+    snprintf(state_dir, sizeof(state_dir), "%s/state/z23/apps", m->root);
+    bool ok = ma_copy_exe(fixture, exe) &&
+              zcl_test_app_data_dir(exe, state_dir, data_dir, sizeof(data_dir));
+    int rn = ok ? snprintf(m->raised, sizeof(m->raised), "%s/raised", data_dir) : -1;
+    ok = ok && rn > 0 && (size_t)rn < sizeof(m->raised);
     snprintf(path, sizeof(path), "%s/cfg", m->root);
     ok = ok && mkdir(path, 0700) == 0;
     snprintf(path, sizeof(path), "%s/cfg/z23", m->root);
