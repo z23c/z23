@@ -151,12 +151,12 @@ static int snapshot_extract_bip34_height_from_block(const struct block *blk)
     if (nbytes > 8 || (size_t)nbytes + 1 > sig->size)
         return -1; // raw-return-ok:bin-parser-bounds
 
-    int64_t h = 0;
+    uint64_t h = 0;
     for (uint8_t i = 0; i < nbytes; i++)
-        h |= (int64_t)sig->data[1 + i] << (8 * i);
+        h |= (uint64_t)sig->data[1 + i] << (8 * i);
     if (sig->data[nbytes] & 0x80)
-        h = -(h & ~((int64_t)0x80 << (8 * (nbytes - 1))));
-    if (h < 0 || h > INT32_MAX)
+        h = -(h & ~((uint64_t)0x80 << (8 * (nbytes - 1))));
+    if (h > INT32_MAX)
         return -1; // raw-return-ok:bin-parser-bounds
     return (int)h;
 }
@@ -542,25 +542,16 @@ static int snapshot_tx_index_skip_row(int *skipped, int logged_status)
     return due ? logged_status : TX_ROW_DONE;
 }
 
-/* Save the first num_tx transactions of a verified block (all when num_tx is
- * not positive or exceeds the block), then release it. */
+/* Save every transaction of a verified block, then release it. */
 static bool snapshot_tx_index_save_row_block(struct tx_index_walk *w,
                                              struct block *blk,
                                              const struct uint256 *block_hash,
                                              int height, int file_num,
-                                             int data_pos, int num_tx,
-                                             int *indexed)
+                                             int data_pos, int *indexed)
 {
-    size_t tx_limit = blk->num_vtx;
-    if (num_tx > 0 && (size_t)num_tx < tx_limit)
-        tx_limit = (size_t)num_tx;
-
-    size_t saved_num_vtx = blk->num_vtx;
-    blk->num_vtx = tx_limit;
     bool saved = snapshot_tx_index_save_block_txs(
         w->ndb, blk, block_hash, height, file_num, data_pos,
         indexed, w->t_start, w->tx_open);
-    blk->num_vtx = saved_num_vtx;
     block_free(blk);
     return saved;
 }
@@ -570,9 +561,9 @@ static bool snapshot_tx_index_save_row_block(struct tx_index_walk *w,
 static int snapshot_tx_index_row_process(struct tx_index_walk *w,
                                          const uint8_t *block_hash,
                                          int height, int file_num,
-                                         int data_pos, int num_tx,
-                                         int *indexed, int *skipped,
-                                         bool *ok, char *got, char *want)
+                                         int data_pos, int *indexed,
+                                         int *skipped, bool *ok,
+                                         char *got, char *want)
 {
     if (!block_hash || file_num < 0 || data_pos < 0)
         return TX_ROW_DONE;
@@ -615,8 +606,7 @@ static int snapshot_tx_index_row_process(struct tx_index_walk *w,
     }
 
     *ok = snapshot_tx_index_save_row_block(w, &blk, &expected_hash, height,
-                                           file_num, data_pos, num_tx,
-                                           indexed);
+                                           file_num, data_pos, indexed);
     return TX_ROW_DONE;
 }
 
@@ -789,11 +779,10 @@ static void *build_tx_index_thread(void *arg)
         int height = sqlite3_column_int(query, 1);
         int file_num = sqlite3_column_int(query, 2);
         int data_pos = sqlite3_column_int(query, 3);
-        int num_tx = sqlite3_column_int(query, 4);
         char got[65] = "", want[65] = "";
 
         int row = snapshot_tx_index_row_process(
-            &walk, block_hash, height, file_num, data_pos, num_tx,
+            &walk, block_hash, height, file_num, data_pos,
             &indexed, &skipped, &ok, got, want);
         size_t cached_size = walk.cached_size;
         if (row == TX_ROW_BAD_OFFSET)
@@ -896,3 +885,34 @@ bool snapshot_tx_index_job_is_started(const struct snapshot_tx_index_job *job)
 {
     return job && job->started;
 }
+
+#ifdef ZCL_TESTING
+int snapshot_tx_index_bip34_height_for_test(const uint8_t *data, size_t size)
+{
+    struct block blk = {0};
+    struct transaction tx = {0};
+    struct tx_in in = {0};
+    if (!data || size > sizeof(in.script_sig.data))
+        return -1; // raw-return-ok:bin-parser-bounds
+    memcpy(in.script_sig.data, data, size);
+    in.script_sig.size = size;
+    tx.vin = &in;
+    tx.num_vin = 1;
+    blk.vtx = &tx;
+    blk.num_vtx = 1;
+    return snapshot_extract_bip34_height_from_block(&blk);
+}
+
+bool snapshot_tx_index_save_row_for_test(struct node_db *ndb,
+                                         struct block *blk, int num_tx,
+                                         int *indexed)
+{
+    (void)num_tx;
+    bool tx_open = false;
+    struct tx_index_walk w = {.ndb = ndb, .tx_open = &tx_open};
+    struct uint256 hash = {0};
+    hash.data[0] = 1;
+    return snapshot_tx_index_save_row_block(&w, blk, &hash, 1, 0, 8,
+                                            indexed);
+}
+#endif

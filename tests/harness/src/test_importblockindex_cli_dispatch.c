@@ -22,7 +22,11 @@
 #include "test/importblockindex_fixture.h"
 #include "coins/compressor.h"
 #include "core/serialize.h"
+#include "models/database.h"
+#include "models/tx_index.h"
+#include "primitives/block.h"
 #include "storage/dbwrapper.h"
+#include "util/safe_alloc.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -510,7 +514,68 @@ static int test_importblockindex_cli_dispatch_platform_arm(void)
 }
 #endif
 
+extern int snapshot_tx_index_bip34_height_for_test(const uint8_t *data,
+                                                    size_t size);
+extern bool snapshot_tx_index_save_row_for_test(struct node_db *ndb,
+    struct block *blk, int num_tx, int *indexed);
+
+static int icd_bip34_eight_byte_negative_height(void)
+{
+    const uint8_t script[9] = {8, 1, 0, 0, 0, 0, 0, 0, 0x80};
+    int height = snapshot_tx_index_bip34_height_for_test(script,
+                                                         sizeof(script));
+    if (height == -1)
+        return 0;
+    fprintf(stderr, "importblockindex CLI: 8-byte negative height accepted: "
+            "%d\n", height);
+    return 1;
+}
+
+static int icd_tx_index_uses_block_tx_count(void)
+{
+    char dir[PATH_MAX], db_path[PATH_MAX];
+    test_make_tmpdir(dir, sizeof(dir), "importblockindex_cli_dispatch",
+                     "tx_count");
+    snprintf(db_path, sizeof(db_path), "%s/node.db", dir);
+    struct node_db ndb;
+    bool ok = node_db_open(&ndb, db_path);
+    bool tx_open = false;
+    if (ok)
+        ok = db_tx_configure_additive_build(&ndb);
+    if (ok) {
+        tx_open = node_db_begin(&ndb);
+        ok = tx_open;
+    }
+    struct block blk;
+    block_init(&blk);
+    blk.vtx = zcl_calloc(2, sizeof(*blk.vtx), "icd tx index block");
+    if (!blk.vtx) {
+        ok = false;
+    } else {
+        blk.num_vtx = 2;
+        transaction_init(&blk.vtx[0]);
+        transaction_init(&blk.vtx[1]);
+        blk.vtx[1].lock_time = 1;
+    }
+    int indexed = 0;
+    if (blk.vtx)
+        ok = snapshot_tx_index_save_row_for_test(&ndb, &blk, 1, &indexed) &&
+             ok;
+    int stored = ndb.open ? db_tx_count(&ndb) : -1;
+    if (tx_open)
+        (void)node_db_rollback(&ndb);
+    node_db_close(&ndb);
+    (void)test_rm_rf_recursive(dir);
+    if (ok && indexed == 2 && stored == 2)
+        return 0;
+    fprintf(stderr, "importblockindex CLI: num_tx truncated verified block: "
+            "ok=%d indexed=%d stored=%d\n", ok, indexed, stored);
+    return 1;
+}
+
 int test_importblockindex_cli_dispatch(void)
 {
-    return test_importblockindex_cli_dispatch_platform_arm();
+    return icd_bip34_eight_byte_negative_height() +
+           icd_tx_index_uses_block_tx_count() +
+           test_importblockindex_cli_dispatch_platform_arm();
 }

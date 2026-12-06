@@ -1085,6 +1085,77 @@ static int ibr_wallet_failure(const char *base)
     return failures;
 }
 
+extern bool snapshot_import_batch_rollover_for_test(struct node_db *ndb, bool *tx_open);
+
+static int ibr_batch_rollback(const char *base)
+{
+    int failures = 0;
+    char db_path[380];
+    snprintf(db_path, sizeof(db_path), "%s/batch_rollback.db", base);
+    struct node_db ndb;
+    bool opened = node_db_open(&ndb, db_path);
+    bool tx_open = false, ok = opened;
+    if (ok) {
+        tx_open = node_db_begin(&ndb);
+        ok = tx_open;
+    }
+    if (ok)
+        ok = node_db_state_set_int(&ndb, "import_batch_probe", 1);
+    if (ok)
+        ok = snapshot_import_batch_rollover_for_test(&ndb, &tx_open);
+    if (tx_open)
+        ok = node_db_rollback(&ndb) && ok;
+    int64_t value = 0;
+    bool present = opened && node_db_state_get_int(
+        &ndb, "import_batch_probe", &value);
+    IBR_CHECK("batch boundary rollback removes every imported row",
+              ok && !present);
+    if (opened)
+        node_db_close(&ndb);
+    return failures;
+}
+
+static int ibr_malformed_key_only(const char *base)
+{
+    int failures = 0;
+    char src[340], idx[512], db_path[380];
+    snprintf(src, sizeof(src), "%s/legacy-src-long-key", base);
+    snprintf(idx, sizeof(idx), "%s/blocks/index", src);
+    snprintf(db_path, sizeof(db_path), "%s/long_key.db", base);
+    ibr_mkdir_p(src);
+    struct db_wrapper dbw;
+    bool built = db_wrapper_open(&dbw, idx, 4 << 20, false, true);
+    struct disk_block_index row;
+    struct uint256 hash;
+    disk_block_index_init(&row);
+    row.nHeight = 1;
+    row.nStatus = BLOCK_VALID_TRANSACTIONS | BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO;
+    row.nTx = 1; row.nFile = 0;
+    row.nDataPos = 100; row.nUndoPos = 200;
+    row.nVersion = 4;
+    row.hashPrev.data[0] = 1;
+    row.hashMerkleRoot.data[0] = 2;
+    built = built && ibr_mine_pow(&row, ibr_pow_limit_bits(), &hash);
+    struct byte_stream s;
+    stream_init(&s, 256);
+    char key[34];
+    key[0] = 'b';
+    memcpy(key + 1, hash.data, 32);
+    key[33] = 0;
+    if (built)
+        built = disk_block_index_serialize(&row, &s) && !s.error;
+    if (built)
+        built = db_write(&dbw, key, sizeof(key), (const char *)s.data,
+                         s.size, false);
+    stream_free(&s);
+    db_wrapper_close(&dbw);
+    int count = -1;
+    bool ok = built && snapshot_import_block_index(src, db_path, true, &count);
+    IBR_CHECK("malformed-only snapshot cannot complete an empty import",
+              built && !ok && count == 0);
+    return failures;
+}
+
 int test_importblockindex_roundtrip(void)
 {
     int failures = 0;
@@ -1118,6 +1189,8 @@ int test_importblockindex_roundtrip(void)
     failures += ibr_test_shutdown_abort();
     failures += ibr_row_verify_bounds();
     failures += ibr_wallet_failure(base);
+    failures += ibr_batch_rollback(base);
+    failures += ibr_malformed_key_only(base);
 
     return failures;
 }

@@ -215,14 +215,14 @@ static void import_block_index_close_sources(struct db_wrapper *dbw,
 
 static bool import_block_index_rebuild_block_indexes(struct node_db *ndb);
 
-/* A failed import keeps the delete and the batches it already committed, so the
- * blocks table is partial and the import must be rerun. Put back the dropped
- * indexes for the rest of this boot; on shutdown leave that to the next open,
- * whose schema step creates them. */
+/* A failed import rolls back every bulk row, but the earlier projection reset
+ * may already have removed the prior rows. Put back the dropped indexes for
+ * the rest of this boot; on shutdown leave that to the next open, whose schema
+ * step creates them. */
 static void import_block_index_restore_after_failure(struct node_db *ndb)
 {
-    LOG_WARN("snapshot", "T1: the blocks table may be partial; rerun the "
-             "import");
+    LOG_WARN("snapshot", "T1: import incomplete; rerun it before using the "
+             "blocks table");
     if (!thread_registry_shutdown_requested())
         (void)import_block_index_rebuild_block_indexes(ndb);
 }
@@ -349,8 +349,8 @@ enum snapshot_import_row_status {
 };
 
 /* Fetch, deserialize, and harden-verify the row under *it. Rows that are
- * skipped (short key, failed deserialize, off the selected chain, or
- * quarantined by verification) advance the iterator and return
+ * skipped (malformed key length, failed deserialize, off the selected chain,
+ * or quarantined by verification) advance the iterator and return
  * ..._SKIPPED; the first non-'b' key returns ..._END without advancing;
  * a row that passes every check is filled into *db_blk (whose solution
  * points into the caller-owned *dbi, which must outlive the save) and
@@ -371,7 +371,7 @@ import_block_index_next_row(struct db_iterator *it,
 
     if (key_len < 1 || key_data[0] != 'b')
         return SNAPSHOT_IMPORT_ROW_END;
-    if (key_len < 33) {
+    if (key_len != 33) {
         db_iter_next(it);
         return SNAPSHOT_IMPORT_ROW_SKIPPED;
     }
@@ -426,28 +426,21 @@ import_block_index_next_row(struct db_iterator *it,
     return SNAPSHOT_IMPORT_ROW_READY;
 }
 
-/* Every 100000 imported rows: commit the in-flight bulk transaction,
- * report progress, and reopen a fresh one. Updates *tx_open to the live
- * transaction state and returns false when the batch commit or reopen
- * failed — the caller aborts the walk. */
-static bool import_block_index_batch_rollover(struct node_db *ndb, int count,
+/* Every 100000 imported rows, report progress without ending the bulk
+ * transaction. A failure or crash before the final commit must not leave a
+ * committed prefix of the new chain behind. */
+static bool import_block_index_batch_progress(struct node_db *ndb, int count,
                                               int64_t t_start, bool *tx_open)
 {
+    (void)ndb;
+    (void)tx_open;
     if (count % 100000 != 0)
         return true;
-    bool committed = snapshot_tx_commit_checked(ndb, "T1 batch commit");
-    if (!committed) {
-        *tx_open = false;
-        return committed;
-    }
-    *tx_open = false;
     int64_t elapsed = (int64_t)platform_time_wall_time_t() - t_start;
     int rate = elapsed > 0 ? count / (int)elapsed : count;
     printf("T1: %d blocks (%d/s)\n", count, rate);
     fflush(stdout);
-    bool reopened = snapshot_tx_begin_checked(ndb, "T1 batch reopen");
-    *tx_open = reopened;
-    return reopened;
+    return true;
 }
 
 /* Rebuild the block indexes dropped for the bulk load and restore the
@@ -481,7 +474,7 @@ static bool import_block_index_rebuild_block_indexes(struct node_db *ndb)
 }
 
 /* Wind the import down after the bulk walk. ok=false rolls the open bulk
- * transaction back (if any) and stops; otherwise the tail transaction is
+ * transaction back (if any) and stops; otherwise the bulk transaction is
  * committed, the block indexes rebuilt, the fast-boot cursors stamped,
  * the sources closed and, on full success, the completion line printed
  * and a->result set to 0. Every failure path closes the sources and
@@ -493,7 +486,7 @@ static void import_block_index_finalize(struct node_db *ndb,
                                         int64_t t_start,
                                         struct block_index_import_args *a)
 {
-    if (!ok || a->quarantined > 0) {
+    if (!ok || a->count == 0 || a->quarantined > 0) {
         if (tx_open)
             snapshot_tx_rollback_best_effort(ndb, "T1 rollback after failure");
         LOG_WARN("snapshot", "T1: import failed after %d rows (%d selected-chain "
@@ -631,7 +624,7 @@ static void *import_block_index_thread(void *arg)
         }
         a->count++;
 
-        if (!import_block_index_batch_rollover(&ndb, a->count, t_start,
+        if (!import_block_index_batch_progress(&ndb, a->count, t_start,
                                                &tx_open)) {
             ok = false;
             break;
@@ -906,6 +899,12 @@ static void *import_wallet_thread(void *arg)
 }
 
 #ifdef ZCL_TESTING
+bool snapshot_import_batch_rollover_for_test(struct node_db *ndb, bool *tx_open)
+{
+    return import_block_index_batch_progress(
+        ndb, 100000, (int64_t)platform_time_wall_time_t(), tx_open);
+}
+
 bool snapshot_import_job_succeeded_for_test(int quarantined)
 {
     struct snapshot_import_job job = {0};
