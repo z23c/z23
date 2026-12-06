@@ -1,4 +1,5 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: private declarations for installing and rolling back a phrase restore. */
 
 #ifndef ZCL_WALLET_PHRASE_INTERNAL_H
 #define ZCL_WALLET_PHRASE_INTERNAL_H

@@ -47,8 +47,25 @@ bool wsql_write_tx_reference(struct wallet_sqlite *ws, const struct wallet_tx *w
                              bool v2, int reference);
 bool wsql_used_entries_stored(struct wallet_sqlite *ws, const struct wallet *w,
                               bool writes_secrets);
+
+/* Flush phases shared by ordinary persistence and recovery phrase restore. */
+struct wallet_phrase_undo;
+bool wsql_flush_keys_ready(struct wallet_sqlite *ws, bool *full_state);
+struct zcl_result wsql_flush_precheck(struct wallet_sqlite *ws, const struct wallet *w);
+struct wsql_flush_halt wsql_flush_halt_none(void);
+struct zcl_result wsql_flush_begin_immediate(struct wallet_sqlite *ws);
+struct wsql_flush_halt wsql_flush_write_transparent_keys(
+    struct wallet_sqlite *ws, struct wallet *w, bool full_state, bool held);
 struct wsql_flush_halt wsql_flush_write_keypool_and_tx(
     struct wallet_sqlite *ws, struct wallet *w, bool held);
+struct wsql_flush_halt wsql_flush_write_sapling_material(
+    struct wallet_sqlite *ws, struct wallet *w, bool full_state,
+    const struct wallet_phrase_undo *phrase);
+struct wsql_flush_halt wsql_flush_write_scripts_and_scan(
+    struct wallet_sqlite *ws, struct wallet *w, bool full_state);
 struct zcl_result wsql_flush_commit_txn(struct wallet_sqlite *ws);
+struct zcl_result wsql_flush_rollback_txn(struct wallet_sqlite *ws,
+    struct wallet *w, bool held, struct wsql_flush_halt h, bool count_failed);
+void wsql_flush_unlock_wallet(struct wallet *w, bool held);
 
 #endif /* ZCL_WALLET_SQLITE_INTERNAL_H */
