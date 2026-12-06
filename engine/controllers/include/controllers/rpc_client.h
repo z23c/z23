@@ -148,4 +148,11 @@ typedef int (*node_rpc_test_connect_wait_fn)(int wait_ms, void *ctx);
 void node_rpc_test_set_connect_wait(node_rpc_test_connect_wait_fn wait, void *ctx);
 #endif
 
+typedef char *(*node_rpc_inprocess_fn)(const char *method,
+                                      const char *params_json, void *user_ctx);
+/* The callback returns an owned JSON string. NULL clears this thread's hook. */
+void node_rpc_client_set_thread_inprocess(node_rpc_inprocess_fn fn,
+                                         void *user_ctx);
+bool node_rpc_client_thread_inprocess_active(void);
+
 #endif

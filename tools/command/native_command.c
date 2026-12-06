@@ -341,7 +341,7 @@ static char g_bridge_datadir[512];
 static int g_bridge_rpc_port;
 static bool g_bridge_rpc_ready;
 static thread_local bool g_native_input_from_stdin;
-static bool g_native_envelope_on_stderr;
+static thread_local bool g_native_envelope_on_stderr;
 static bool g_native_datadir_explicit;
 static enum chain_network g_native_network = CHAIN_MAIN;
 
@@ -357,26 +357,38 @@ void zcl_native_envelope_to_stderr(void)
 
 const char *zcl_native_command_datadir(void)
 {
+    if (node_rpc_client_thread_inprocess_active())
+        return node_rpc_client_datadir();
     return g_bridge_datadir;
 }
 
 int zcl_native_command_rpc_port(void)
 {
+    if (node_rpc_client_thread_inprocess_active())
+        return node_rpc_client_port();
     return g_bridge_rpc_port;
 }
 
 bool zcl_native_command_datadir_is_explicit(void)
 {
-    return g_native_datadir_explicit;
+    return node_rpc_client_thread_inprocess_active() || g_native_datadir_explicit;
 }
 
 enum chain_network zcl_native_command_network(void)
 {
+    if (node_rpc_client_thread_inprocess_active() && AreBaseParamsConfigured()) {
+        const char *network = chain_params_get()->strNetworkID;
+        if (strcmp(network, "test") == 0)
+            return CHAIN_TESTNET;
+        return strcmp(network, "regtest") == 0 ? CHAIN_REGTEST : CHAIN_MAIN;
+    }
     return g_native_network;
 }
 
 void zcl_native_bridge_bind_rpc(const char *datadir, int rpc_port)
 {
+    if (node_rpc_client_thread_inprocess_active())
+        return;
     (void)snprintf(g_bridge_datadir, sizeof(g_bridge_datadir), "%s",
                    datadir ? datadir : "");
     g_bridge_rpc_port = rpc_port;
@@ -386,7 +398,7 @@ void zcl_native_bridge_bind_rpc(const char *datadir, int rpc_port)
 
 static void bridge_ensure_rpc_client(void)
 {
-    if (g_bridge_rpc_ready)
+    if (node_rpc_client_thread_inprocess_active() || g_bridge_rpc_ready)
         return;
     /* A one-shot native process has no app_init(): initialize the JSON-RPC
      * client (datadir cookie + port) and select mainnet chain params for any

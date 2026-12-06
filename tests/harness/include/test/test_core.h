@@ -1008,6 +1008,7 @@ bool lint_gates_group_requires_quiet_pool(const char *group_name);
 
 int test_multisig(void);
 int test_rpc_auth_hardening(void);
+int test_agent_rest_api(void);
 int test_disk_block_io(void);
 int test_msg_handlers(void);
 int test_process_headers_adversarial(void);

@@ -1,0 +1,26 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * purpose: Agent REST entry point and shared route helpers. */
+#ifndef ZCL_CONFIG_BOOT_AGENT_REST_H
+#define ZCL_CONFIG_BOOT_AGENT_REST_H
+
+#include "rpc/httpserver.h"
+
+bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
+                            struct rpc_http_rest_response *resp, void *user_ctx);
+bool boot_agent_rest_board(const struct rpc_http_rest_request *req,
+                           struct rpc_http_rest_response *resp);
+bool boot_agent_rest_contrib(const struct rpc_http_rest_request *req,
+                             struct rpc_http_rest_response *resp);
+bool boot_agent_rest_error(struct rpc_http_rest_response *resp, int status,
+                           const char *code, const char *message);
+bool boot_agent_rest_json(struct rpc_http_rest_response *resp, int status,
+                          const struct json_value *value);
+/* Callers initialize and dispose of output JSON values. */
+bool boot_agent_rest_body(const struct rpc_http_rest_request *req,
+                          struct json_value *out);
+bool boot_agent_rest_query(const char *query, struct json_value *out);
+bool boot_agent_rest_run(const struct rpc_http_rest_request *req,
+                         struct rpc_http_rest_response *resp, const char *path,
+                         const struct json_value *input);
+
+#endif

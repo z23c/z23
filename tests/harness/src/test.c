@@ -2393,6 +2393,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_make_lint_gates_family();
     *failures += test_multisig();
     *failures += test_rpc_auth_hardening();
+    *failures += test_agent_rest_api();
     *failures += test_disk_block_io();
     *failures += test_msg_handlers();
     *failures += test_process_headers_adversarial();

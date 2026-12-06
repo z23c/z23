@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_agent_rest_api.c", CAP_FS_READ | CAP_FS_WRITE | CAP_NETWORK, "Loopback RPC with isolated cookie, contributor grant and bundle staging fixtures")

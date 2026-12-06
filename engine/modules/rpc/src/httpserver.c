@@ -73,6 +73,8 @@
 #define RPC_HTTP_ACCEPT_POLL_MS 250
 
 static platform_socket_t g_listen_fd = PLATFORM_SOCKET_INVALID;
+static platform_socket_t g_listen_v6_fd = PLATFORM_SOCKET_INVALID;
+static platform_socket_t g_listen_thread_v6_fd = PLATFORM_SOCKET_INVALID;
 /* The listener thread's own copy of g_listen_fd.  rpc_http_start writes it
  * just before spawning the thread; rpc_http_stop never writes it. */
 static platform_socket_t g_listen_thread_fd = PLATFORM_SOCKET_INVALID;
@@ -90,6 +92,15 @@ static bool g_middleware_active = false;
 static struct rpc_timeout_mgr g_rpc_timeout;
 static bool g_rpc_timeout_active = false;
 static struct rpc_http_request_context g_request_context;
+static rpc_http_rest_handler_fn g_rest_handler;
+static void *g_rest_ctx;
+static char *g_rest_datadir;
+
+void rpc_http_set_rest_handler(rpc_http_rest_handler_fn handler, void *user_ctx)
+{
+    g_rest_handler = handler;
+    g_rest_ctx = user_ctx;
+}
 /* Prometheus /metrics HTTP endpoint. Off by default; an operator
  * sets ZCL_METRICS_HTTP_ENABLE=1 to expose the metrics renderer. Gated behind
  * the same RPC Basic-auth
@@ -271,45 +282,55 @@ static bool rpc_listener_ready(platform_socket_t listener,
     return false;
 }
 
+static void rpc_plain_accept(platform_socket_t listener)
+{
+    struct sockaddr_storage peer_addr;
+    size_t addr_len = sizeof(peer_addr);
+    platform_socket_t client_fd = platform_socket_accept(
+        listener, (struct sockaddr *)&peer_addr, &addr_len);
+    thread_liveness_beat(&g_rpc_listen_liveness, -1);
+    if (client_fd == PLATFORM_SOCKET_INVALID) {
+        if (g_running)
+            perror("accept");
+        return;
+    }
+    struct rpc_conn conn = { .fd = client_fd, .ssl = NULL,
+                             .admitted_us = 0 };
+    conn.peer_resolved = rpc_http_middleware_peer_key(
+        (struct sockaddr *)&peer_addr, addr_len, &conn.peer);
+    if (!rpc_http_queue_admit(conn)) {
+        /* Bound the 503 write: this runs ON THE ACCEPT LOOP, so a
+         * client that never reads its rejection would otherwise
+         * stop the node accepting any RPC at all. */
+        rpc_conn_set_deadlines(client_fd);
+        char errbuf[256];
+        size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
+            RPC_INTERNAL_ERROR, "RPC server busy", NULL, NULL);
+        rpc_conn_send_response(&conn, 503, "Service Unavailable",
+                               errbuf, elen);
+        rpc_conn_close(&conn);
+    }
+}
+
 static void *listen_thread_fn(void *arg)
 {
     (void)arg;
-    /* g_listen_thread_fd was written by rpc_http_start before this thread
-     * was spawned, so the spawn orders that write before this read.
-     * rpc_http_stop closes the socket to wake accept() but writes only
-     * g_listen_fd, never this copy. */
-    const platform_socket_t listener = g_listen_thread_fd;
+    /* Snapshot descriptors are published by thread creation. */
+    platform_socket_pollfd listeners[] = {
+        {.fd = g_listen_thread_fd, .events = PLATFORM_SOCKET_POLL_READ},
+        {.fd = g_listen_thread_v6_fd, .events = PLATFORM_SOCKET_POLL_READ},
+    };
+    size_t count = g_listen_thread_v6_fd == PLATFORM_SOCKET_INVALID ? 1 : 2;
     while (g_running) {
-        if (!rpc_listener_ready(listener, "plain"))
+        int ready = platform_socket_poll(listeners, count, RPC_HTTP_ACCEPT_POLL_MS);
+        if (ready < 0 && g_running &&
+            !platform_socket_error_interrupted(platform_socket_last_error()))
+            perror("RPC plain listener poll");
+        if (ready <= 0)
             continue;
-        if (!g_running)
-            break;
-        struct sockaddr_storage peer_addr;
-        size_t addr_len = sizeof(peer_addr);
-        platform_socket_t client_fd = platform_socket_accept(
-            listener, (struct sockaddr *)&peer_addr, &addr_len);
-        thread_liveness_beat(&g_rpc_listen_liveness, -1);
-        if (client_fd == PLATFORM_SOCKET_INVALID) {
-            if (g_running)
-                perror("accept");
-            continue;
-        }
-        struct rpc_conn conn = { .fd = client_fd, .ssl = NULL,
-                                 .admitted_us = 0 };
-        conn.peer_resolved = rpc_http_middleware_peer_key(
-            (struct sockaddr *)&peer_addr, addr_len, &conn.peer);
-        if (!rpc_http_queue_admit(conn)) {
-            /* Bound the 503 write: this runs ON THE ACCEPT LOOP, so a
-             * client that never reads its rejection would otherwise
-             * stop the node accepting any RPC at all. */
-            rpc_conn_set_deadlines(client_fd);
-            char errbuf[256];
-            size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
-                RPC_INTERNAL_ERROR, "RPC server busy", NULL, NULL);
-            rpc_conn_send_response(&conn, 503, "Service Unavailable",
-                                   errbuf, elen);
-            rpc_conn_close(&conn);
-        }
+        for (size_t i = 0; i < count && g_running; i++)
+            if ((listeners[i].revents & PLATFORM_SOCKET_POLL_READ) != 0)
+                rpc_plain_accept(listeners[i].fd);
     }
     return NULL;
 }
@@ -462,6 +483,39 @@ static bool rpc_loopback_listener_open(uint16_t port)
     }
 
     return true;
+}
+
+/* IPv4 remains available on hosts without an IPv6 loopback interface. */
+static void rpc_loopback_listener_open_v6(void)
+{
+    char address[PLATFORM_IPV6_ADDRESS_TEXT_SIZE];
+    uint16_t port;
+    struct sockaddr_storage bind_addr;
+    socklen_t len;
+    if (!platform_socket_local_name(g_listen_fd, address, sizeof(address), &port) ||
+        !platform_socket_listen_address("::1", port, false, &bind_addr, &len))
+        return;
+    platform_socket_t fd = platform_socket_open(AF_INET6, SOCK_STREAM, 0, true, false);
+    if (fd == PLATFORM_SOCKET_INVALID)
+        return;
+#if defined(_WIN32)
+    int exclusive = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive,
+                   sizeof(exclusive)) != 0) {
+        platform_socket_close(fd);
+        return;
+    }
+#else
+    (void)platform_socket_set_reuse_address(fd, true);
+#endif
+    if (platform_socket_bind(fd, (struct sockaddr *)&bind_addr, len) < 0 ||
+        platform_socket_listen(fd, 8) < 0) {
+        platform_socket_close(fd);
+        LOG_WARN("rpc", "IPv6 RPC loopback listener unavailable on port %u",
+                 (unsigned)port);
+        return;
+    }
+    g_listen_v6_fd = fd;
 }
 
 /* Brings the HTTP middleware up on first start and publishes it. */
@@ -701,6 +755,66 @@ bool rpc_http_test_start_timing(const char *const *phases, const int64_t *ends_m
     return rpc_http_start_finish_at(&t, last);
 }
 
+static void rpc_http_start_optional_tls(uint16_t port)
+{
+    /* Optional TLS listener for non-loopback RPC. Set ZCL_RPC_TLS_CERT
+     * and ZCL_RPC_TLS_KEY to PEM file paths. TLS listener binds to
+     * the -bind address (0.0.0.0 without one) on rpcport+1 (or
+     * ZCL_RPC_TLS_PORT). Plain-text listener
+     * stays on 127.0.0.1 for local tools. */
+    g_tls_ctx = NULL;
+    g_tls_listen_fd = PLATFORM_SOCKET_INVALID;
+    g_tls_listen_thread_started = false;
+    g_tls_port = 0;
+    {
+        const char *cert = getenv("ZCL_RPC_TLS_CERT");
+        const char *key  = getenv("ZCL_RPC_TLS_KEY");
+        if (g_tls_forbidden && rpc_tls_env_configured(cert, key))
+            printf("RPC TLS listener not started: forbidden by -private-listeners\n");
+        else if (rpc_tls_env_configured(cert, key)) {
+            g_tls_ctx = tls_init(cert, key);
+            if (g_tls_ctx) {
+                /* Determine TLS port */
+                g_tls_port = port + 1;
+                const char *tp = getenv("ZCL_RPC_TLS_PORT");
+                g_tls_port = rpc_tls_port_from_env(tp, g_tls_port);
+
+                rpc_tls_listen_socket_setup();
+
+                if (g_tls_listen_fd == PLATFORM_SOCKET_INVALID) {
+                    /* TLS socket failed. Clean up ctx and continue
+                     * with plain-text listener only */
+                    SSL_CTX_free(g_tls_ctx);
+                    g_tls_ctx = NULL;
+                    fprintf(stderr, "RPC TLS: disabled (socket failed)\n");  // obs-ok:helper-context-logged
+                }
+            }
+        }
+    }
+}
+
+static bool rpc_http_setup_request_context(const struct rpc_table *table,
+    const char *rpc_user, const char *rpc_password, const char *datadir)
+{
+    if (g_rest_handler && datadir) {
+        g_rest_datadir = strdup(datadir);
+        if (!g_rest_datadir) {
+            LOG_FAIL("rpc", "Could not copy the HTTP RPC datadir for agent REST");
+        }
+    }
+    bool auth_configured = rpc_user && rpc_password
+        ? *rpc_user && *rpc_password
+        : datadir && *datadir;
+    g_request_context = (struct rpc_http_request_context) {
+        .table = table,
+        .datadir = g_rest_datadir ? g_rest_datadir : "",
+        .rest_handler = g_rest_handler,
+        .rest_ctx = g_rest_ctx,
+        .rest_auth_configured = auth_configured,
+    };
+    return true;
+}
+
 bool rpc_http_start(const struct rpc_table *table, uint16_t port,
                      const char *rpc_user, const char *rpc_password,
                      const char *datadir)
@@ -716,12 +830,8 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
         queue_wait_ms = rpc_queue_wait_ms_from_env(queue_wait_env);
     }
     rpc_http_queue_start(queue_wait_ms);
-    g_request_context = (struct rpc_http_request_context) {
-        .table = table,
-        .middleware = NULL,
-        .timeout = NULL,
-        .metrics_http_enable = false,
-    };
+    if (!rpc_http_setup_request_context(table, rpc_user, rpc_password, datadir))
+        goto fail;
     rpc_http_start_phase(&phase_timer, "queue_start");
     rpc_http_auth_configure(rpc_user, rpc_password, datadir, port);
     rpc_http_start_phase(&phase_timer, "auth_configure");
@@ -749,42 +859,10 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     }
     rpc_http_start_phase(&phase_timer, "metrics_setup");
 
-    /* Optional TLS listener for non-loopback RPC. Set ZCL_RPC_TLS_CERT
-     * and ZCL_RPC_TLS_KEY to PEM file paths. TLS listener binds to
-     * the -bind address (0.0.0.0 without one) on rpcport+1 (or
-     * ZCL_RPC_TLS_PORT). Plain-text listener
-     * stays on 127.0.0.1 for local tools. */
-    g_tls_ctx = NULL;
-    g_tls_listen_fd = PLATFORM_SOCKET_INVALID;
-    g_tls_listen_thread_started = false;
-    g_tls_port = 0;
-    {
-        const char *cert = getenv("ZCL_RPC_TLS_CERT");
-        const char *key  = getenv("ZCL_RPC_TLS_KEY");
-        if (g_tls_forbidden && rpc_tls_env_configured(cert, key))
-            printf("RPC TLS listener not started: forbidden by -private-listeners\n");
-        else if (rpc_tls_env_configured(cert, key)) {
-            g_tls_ctx = tls_init(cert, key);
-            if (g_tls_ctx) {
-                /* Determine TLS port */
-                g_tls_port = port + 1;
-                const char *tp = getenv("ZCL_RPC_TLS_PORT");
-                g_tls_port = rpc_tls_port_from_env(tp, g_tls_port);
-
-                rpc_tls_listen_socket_setup();
-
-                if (g_tls_listen_fd == PLATFORM_SOCKET_INVALID) {
-                    /* TLS socket failed — clean up ctx but continue
-                     * with plain-text listener only */
-                    SSL_CTX_free(g_tls_ctx);
-                    g_tls_ctx = NULL;
-                    fprintf(stderr, "RPC TLS: disabled (socket failed)\n");  // obs-ok:helper-context-logged
-                }
-            }
-        }
-    }
-
+    rpc_http_start_optional_tls(port);
     rpc_http_start_phase(&phase_timer, "tls_setup");
+    if (g_request_context.rest_handler)
+        rpc_loopback_listener_open_v6();
     g_running = true;
     printf("RPC server listening on 127.0.0.1:%u\n", port);
     if (g_tls_ctx)
@@ -796,6 +874,7 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     rpc_http_start_phase(&phase_timer, "spawn_workers");
 
     g_listen_thread_fd = g_listen_fd;
+    g_listen_thread_v6_fd = g_listen_v6_fd;
     if (thread_registry_spawn("zcl_rpc_listen", listen_thread_fn, NULL,
                                   &g_listen_thread) != 0) {
         perror("thread_registry_spawn");
@@ -829,6 +908,11 @@ void rpc_http_stop(void)
         platform_socket_close(g_listen_fd);
         g_listen_fd = PLATFORM_SOCKET_INVALID;
     }
+    if (g_listen_v6_fd != PLATFORM_SOCKET_INVALID) {
+        platform_socket_shutdown_both(g_listen_v6_fd);
+        platform_socket_close(g_listen_v6_fd);
+        g_listen_v6_fd = PLATFORM_SOCKET_INVALID;
+    }
     if (g_tls_listen_fd != PLATFORM_SOCKET_INVALID) {
         platform_socket_shutdown_both(g_tls_listen_fd);
         platform_socket_close(g_tls_listen_fd);
@@ -854,10 +938,9 @@ void rpc_http_stop(void)
 
     rpc_http_queue_drain();
     rpc_http_auth_stop();
-    g_request_context.table = NULL;
-    g_request_context.middleware = NULL;
-    g_request_context.timeout = NULL;
-    g_request_context.metrics_http_enable = false;
+    g_request_context = (struct rpc_http_request_context){0};
+    free(g_rest_datadir);
+    g_rest_datadir = NULL;
     if (g_rpc_timeout_active) {
         rpc_timeout_stop_watchdog(&g_rpc_timeout);
         rpc_timeout_set_global(NULL);

@@ -44,6 +44,7 @@
 #include "util/log_macros.h"
 #include "rpc/httpserver.h"
 #include "rpc/protocol.h"
+#include "config/boot_agent_rest.h"
 #include "chain/chainparams.h"
 #include "keys/key_io.h"
 #include "script/standard.h"
@@ -168,13 +169,16 @@ static bool boot_rpc_http_start(void *ctx)
     if (!rpc_http_set_tls_bind(svc->app_ctx->p2p_bind_address))
         LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",
                  svc->app_ctx->p2p_bind_address);
+    rpc_http_set_rest_handler(boot_agent_rest_handle, svc);
     if (!rpc_http_start(svc->rpc_table,
                         (uint16_t)svc->app_ctx->rpc_port,
                         svc->app_ctx->rpc_user,
                         svc->app_ctx->rpc_password,
-                        svc->datadir))
+                        svc->datadir)) {
+        rpc_http_set_rest_handler(NULL, NULL);
         LOG_FAIL("rpc_http", "Cannot start the RPC server on port %d; check whether another program is using this port",
                  svc->app_ctx->rpc_port);
+    }
 
     /* Readiness follows the listening workers: warmup clears only after bind. */
     set_rpc_warmup_finished();
@@ -187,6 +191,7 @@ static void boot_rpc_http_stop(void *ctx)
 {
     (void)ctx;
     rpc_http_stop();
+    rpc_http_set_rest_handler(NULL, NULL);
     /* Symmetry with boot_rpc_http_start's set_rpc_warmup_finished(): the
      * kernel supports stop_all -> start_all, so the warmup flag is re-armed
      * on stop rather than answering RPC as "ready" during re-initialisation. */

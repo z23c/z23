@@ -89,6 +89,7 @@ material belongs in the topic indexes below, away from the newcomer route.
 | [Quality](quality/README.md) | Acceptance, simulators, chaos and benchmarks |
 | [Specifications](spec/README.md) | Normative formats and protocols |
 | [Agents](agent/README.md) | Maintainer fleet, lessons and work cards |
+| [Agent REST API](agent/AGENT_REST_API.md) | Authenticated loopback HTTP for agents and contributors |
 | [Work](work/README.md) | Scoped plans and retained rationale |
 | [Decisions](adr/README.md) and [proposals](zrc/README.md) | Design records and the proposal process |
 

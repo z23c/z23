@@ -73,6 +73,8 @@ struct rpc_http_peer_key {
     uint8_t bytes[RPC_HTTP_PEER_KEY_BYTES];
 };
 
+bool rpc_http_peer_key_is_loopback(struct rpc_http_peer_key peer);
+
 /* Normalize a socket address (AF_INET or AF_INET6; a v4-mapped IPv6
  * address lands in the same key as its IPv4 twin) into a peer key.
  * Returns false (leaving *out all-zero) for any other family or an

@@ -45,6 +45,11 @@ static bool is_loopback_be(struct rpc_http_peer_key peer)
            peer.bytes[12] == 127;
 }
 
+bool rpc_http_peer_key_is_loopback(struct rpc_http_peer_key peer)
+{
+    return is_loopback_be(peer);
+}
+
 bool rpc_http_middleware_peer_key(const struct sockaddr *addr,
                                   size_t addr_len,
                                   struct rpc_http_peer_key *out)

@@ -1,0 +1,435 @@
+/* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
+ * purpose: End-to-end agent REST API tests over the loopback RPC listener. */
+
+#include "test/test_core.h"
+
+#include "base/safe_alloc.h"
+#include "command/native_fleet_contrib.h"
+#include "config/boot_agent_rest.h"
+#include "encoding/utilstrencodings.h"
+#include "platform/directory_compat.h"
+#include "rpc/http_middleware.h"
+#include "rpc/httpserver.h"
+
+#define REST "/api/v1"
+#define BOARD REST "/board/posts"
+#define HELP REST "/commands/discover.help"
+#define UNIQUE_ID "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define MATCH_ID1 "aaaaaaaa00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define MATCH_ID2 "aaaaaaaa11abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+static struct sockaddr_in rest_address(uint16_t port)
+{
+    return (struct sockaddr_in){
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port = htons(port),
+    };
+}
+
+static uint16_t rest_available_port(void)
+{
+    platform_socket_t fd = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
+    if (fd == PLATFORM_SOCKET_INVALID) return 0;
+    struct sockaddr_in address = rest_address(0);
+    size_t size = sizeof(address);
+    bool ok = platform_socket_bind(fd, (struct sockaddr *)&address, size) == 0 &&
+              platform_socket_local_address(fd, (struct sockaddr *)&address, &size) == 0;
+    platform_socket_close(fd);
+    return ok ? ntohs(address.sin_port) : 0;
+}
+
+struct rest_client {
+    uint16_t port;
+    bool ipv6;
+    char auth[1024];
+    char *response;
+    size_t capacity;
+    const char *body;
+};
+
+static int rest_receive(struct rest_client *client, platform_socket_t fd)
+{
+    size_t used = 0;
+    while (used < client->capacity - 1) {
+        int count = platform_socket_receive(fd, client->response + used,
+                                            client->capacity - 1 - used);
+        if (count < 0) return -1;
+        if (count == 0) break;
+        used += (size_t)count;
+    }
+    if (used == client->capacity - 1) return -1;
+    client->response[used] = '\0';
+    const char *separator = strstr(client->response, "\r\n\r\n");
+    int status;
+    if (!separator || sscanf(client->response, "HTTP/1.1 %d", &status) != 1)
+        return -1;
+    client->body = separator + 4;
+    return status;
+}
+
+static int rest_request(struct rest_client *client, const char *method,
+                        const char *path, bool authenticated, const char *content_type,
+                        const void *body, size_t length)
+{
+    client->body = "";
+    struct sockaddr_storage address;
+    socklen_t size;
+    if (!platform_socket_listen_address(client->ipv6 ? "::1" : "127.0.0.1",
+                                        client->port, false, &address, &size))
+        return -1;
+    platform_socket_t fd = platform_socket_open(address.ss_family, SOCK_STREAM, 0,
+                                                true, false);
+    if (fd == PLATFORM_SOCKET_INVALID) return -1;
+
+    char headers[2048];
+    int n = snprintf(headers, sizeof(headers),
+                     "%s %s HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n"
+                     "Content-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+                     method, path, authenticated ? client->auth : "",
+                     content_type, length);
+    int status = -1;
+    if (n <= 0 || (size_t)n >= sizeof(headers) ||
+        platform_socket_set_send_timeout(fd, 5000) < 0 ||
+        platform_socket_set_receive_timeout(fd, 5000) < 0 ||
+        platform_socket_connect(fd, (struct sockaddr *)&address, size) < 0 ||
+        !platform_socket_send_all(fd, headers, (size_t)n) ||
+        (body && !platform_socket_send_all(fd, body, length)))
+        goto done;
+
+    status = rest_receive(client, fd);
+done:
+    platform_socket_close(fd);
+    return status;
+}
+
+static bool rest_ipv6_available(void)
+{
+    platform_socket_t fd = platform_socket_open(AF_INET6, SOCK_STREAM, 0, true, false);
+    if (fd == PLATFORM_SOCKET_INVALID)
+        return false;
+    struct sockaddr_in6 address = {.sin6_family = AF_INET6};
+    address.sin6_addr.s6_addr[15] = 1;
+    bool bound = platform_socket_bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    platform_socket_close(fd);
+    return bound;
+}
+
+static int rest_json(struct rest_client *client, const char *method, const char *path,
+                     const char *body)
+{
+    return rest_request(client, method, path, true, "application/json",
+                        body, body ? strlen(body) : 0);
+}
+
+static bool rest_auth(struct rest_client *client, const char *dir)
+{
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/.cookie", dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    char cookie[256];
+    size_t count = fread(cookie, 1, sizeof(cookie), file);
+    fclose(file);
+    if (count == 0 || count == sizeof(cookie)) return false;
+    while (count && (cookie[count - 1] == '\n' || cookie[count - 1] == '\r')) --count;
+    char base64[512];
+    if (!EncodeBase64((const unsigned char *)cookie, count, base64, sizeof(base64)))
+        return false;
+    n = snprintf(client->auth, sizeof(client->auth), "Authorization: Basic %s\r\n", base64);
+    return n > 0 && (size_t)n < sizeof(client->auth);
+}
+
+static bool rest_string(const struct json_value *value, const char *expected)
+{
+    const char *string = json_get_str(value);
+    return string && strcmp(string, expected) == 0;
+}
+
+static bool rest_board_row(struct json_value *row, const char *id)
+{
+    json_set_object(row);
+    return json_push_kv_str(row, "id", id) && json_push_kv_str(row, "scope", "public") &&
+           json_push_kv_str(row, "room", "contrib");
+}
+
+static bool rest_board_list(const struct json_value *args, struct json_value *result)
+{
+    if (!rest_string(json_get(args, "scope"), "public") ||
+        !rest_string(json_get(args, "room"), "contrib")) return false;
+    const char *ids[] = {UNIQUE_ID, MATCH_ID1, MATCH_ID2};
+    struct json_value rows = {0}, row = {0};
+    json_set_array(&rows);
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(ids) / sizeof(ids[0]); ++i)
+        ok = rest_board_row(&row, ids[i]) && json_push_back(&rows, &row);
+    ok = ok && json_push_kv(result, "posts", &rows);
+    json_free(&row);
+    json_free(&rows);
+    return ok;
+}
+
+static bool rest_board(const struct json_value *params, bool help, struct json_value *result)
+{
+    if (help) return false;
+    const struct json_value *args = json_at(params, 0);
+    const struct json_value *op = json_get(args, "op");
+    json_set_object(result);
+    if (!json_push_kv_bool(result, "ok", true)) return false;
+    if (rest_string(op, "list")) return rest_board_list(args, result);
+    if (rest_string(op, "status")) return json_push_kv_int(result, "posts", 3);
+    if (rest_string(op, "post")) {
+        if (!rest_string(json_get(args, "scope"), "public") ||
+            !rest_string(json_get(args, "room"), "contrib")) return false;
+        const struct json_value *kind = json_get(args, "kind");
+        bool expected = rest_string(kind, "bundle") ?
+            rest_string(json_get(args, "ref"), UNIQUE_ID) &&
+            *json_get_str(json_get(args, "text")) :
+            rest_string(json_get(args, "text"), "fixture post");
+        return expected && json_push_kv_str(result, "id", UNIQUE_ID);
+    }
+    if (!rest_string(op, "show") || !rest_string(json_get(args, "id"), UNIQUE_ID))
+        return false;
+
+    return rest_board_row(result, UNIQUE_ID) && json_push_kv_bool(result, "ok", true);
+}
+
+static bool rest_legacy(const struct json_value *params, bool help, struct json_value *result)
+{
+    (void)params;
+    if (help) return false;
+    json_set_str(result, "legacy result");
+    return result->type == JSON_STR;
+}
+
+static int rest_loopback(void)
+{
+    int failures = 0;
+    TEST_CASE("agent REST recognizes only known loopback peer addresses") {
+        struct rpc_http_peer_key key = {0};
+        ASSERT(!rpc_http_peer_key_is_loopback(key));
+        struct sockaddr_in address = rest_address(0);
+        ASSERT(!rpc_http_middleware_peer_key((struct sockaddr *)&address, 1, &key));
+        ASSERT(!rpc_http_peer_key_is_loopback(key));
+        ASSERT(rpc_http_middleware_peer_key((struct sockaddr *)&address, sizeof(address), &key));
+        ASSERT(rpc_http_peer_key_is_loopback(key));
+        address.sin_addr.s_addr = htonl(0xc0000201);
+        ASSERT(rpc_http_middleware_peer_key((struct sockaddr *)&address, sizeof(address), &key));
+        ASSERT(!rpc_http_peer_key_is_loopback(key));
+        struct sockaddr_in6 address6 = {.sin6_family = AF_INET6};
+        address6.sin6_addr.s6_addr[15] = 1;
+        ASSERT(rpc_http_middleware_peer_key((struct sockaddr *)&address6, sizeof(address6), &key));
+        ASSERT(rpc_http_peer_key_is_loopback(key));
+        address6.sin6_addr.s6_addr[0] = 0x20;
+        ASSERT(rpc_http_middleware_peer_key((struct sockaddr *)&address6, sizeof(address6), &key));
+        ASSERT(!rpc_http_peer_key_is_loopback(key));
+    } TEST_END
+    return failures;
+}
+
+static bool rest_parse(const struct rest_client *client, struct json_value *answer)
+{
+    json_set_null(answer);
+    return json_read(answer, client->body, strlen(client->body));
+}
+
+static int rest_command_routes(struct rest_client *client)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    TEST_CASE("agent REST index, OpenAPI and command results over authenticated HTTP") {
+        ASSERT_EQ(rest_request(client, "GET", REST, false, "application/json", NULL, 0), 401);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(json_get(&answer, "error"), "code"), "UNAUTHORIZED"));
+        ASSERT_EQ(rest_json(client, "GET", REST, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(json_get_bool(json_get(&answer, "ok")));
+        ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
+        ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
+        ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 12);
+
+        ASSERT_EQ(rest_json(client, "GET", REST "/openapi.json", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "openapi"), "3.1.0"));
+        ASSERT(strlen(client->body) < 256u * 1024u);
+        const struct json_value *paths = json_get(&answer, "paths");
+        ASSERT(json_get(paths, REST "/commands"));
+        ASSERT(json_get(paths, BOARD));
+
+        ASSERT_EQ(rest_json(client, "GET", REST "/commands", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(json_get_bool(json_get(&answer, "ok")));
+        ASSERT(strstr(client->body, "\"discover.help\""));
+
+        ASSERT_EQ(rest_json(client, "GET", HELP, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(json_get(&answer, "command"), "path"), "discover.help"));
+
+        ASSERT_EQ(rest_json(client, "POST", HELP, "{}"), 200);
+        ASSERT_EQ(rest_json(client, "POST", HELP, "{\"path\":\"discover.help\"}"), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(json_get_bool(json_get(&answer, "ok")));
+        ASSERT(rest_string(json_get(&answer, "schema"), "zcl.result.v1"));
+        ASSERT(rest_string(json_get(&answer, "command"), "discover.help"));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT(rest_string(json_get(data, "schema"), "zcl.command_spec.v1"));
+        ASSERT(rest_string(json_get(data, "path"), "discover.help"));
+
+        ASSERT_EQ(rest_json(client, "POST", REST "/commands/does.not.exist", "{}"), 404);
+        ASSERT_EQ(rest_json(client, "POST", REST "/commands/core.epoch.anchor", "{}"), 403);
+        ASSERT_EQ(rest_json(client, "DELETE", REST, NULL), 405);
+        ASSERT_EQ(rest_json(client, "POST", "/",
+                            "{\"method\":\"agent_rest_legacy\",\"params\":[],\"id\":17}"), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT_EQ(json_get_int(json_get(&answer, "id")), 17);
+        ASSERT(rest_string(json_get(&answer, "result"), "legacy result"));
+        const struct json_value *error = json_get(&answer, "error");
+        ASSERT(error && error->type == JSON_NULL);
+    } TEST_END
+    json_free(&answer);
+    return failures;
+}
+
+static int rest_board_routes(struct rest_client *client)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    TEST_CASE("agent REST board projects public posts and resolves unique ID prefixes") {
+        ASSERT_EQ(rest_json(client, "POST", BOARD,
+                            "{\"room\":\"contrib\",\"text\":\"fixture post\"}"), 201);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "id"), UNIQUE_ID));
+
+        ASSERT_EQ(rest_json(client, "GET", BOARD "?scope=public&room=contrib", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        const struct json_value *row = json_at(json_get(&answer, "posts"), 0);
+        ASSERT(rest_string(json_get(row, "id"), UNIQUE_ID));
+        ASSERT(rest_string(json_get(row, "room"), "contrib"));
+        ASSERT(rest_string(json_get(row, "scope"), "public"));
+
+        ASSERT_EQ(rest_json(client, "GET", BOARD "/01234567?room=contrib", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "id"), UNIQUE_ID));
+        ASSERT_EQ(rest_json(client, "GET", BOARD "/not-hex?room=contrib", NULL), 400);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(json_get(&answer, "error"), "code"), "INVALID_ID"));
+        ASSERT_EQ(rest_json(client, "GET", BOARD "/aaaaaaaa?room=contrib", NULL), 409);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(json_get(&answer, "error"), "code"), "AMBIGUOUS_PREFIX"));
+        ASSERT_EQ(rest_json(client, "GET", BOARD "/deadbeef?room=contrib", NULL), 404);
+
+        ASSERT_EQ(rest_json(client, "GET", REST "/board/status", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT_EQ(json_get_int(json_get(&answer, "posts")), 3);
+    } TEST_END
+    json_free(&answer);
+    return failures;
+}
+
+static bool rest_empty_staging(const char *dir)
+{
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/tmp", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    struct platform_directory_list contents = {0};
+    bool empty = platform_directory_list_real_sorted(path, &contents) && contents.count == 0;
+    platform_directory_list_free(&contents);
+    return empty;
+}
+
+static int rest_contrib_routes(struct rest_client *client, const char *dir)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    TEST_CASE("agent REST contributor status and raw dry run clean up the bundle") {
+        ASSERT_EQ(rest_json(client, "GET", REST "/contrib/status", NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(json_get_bool(json_get(json_get(&answer, "data"), "agreed")));
+
+        static const unsigned char bundle[] = {'b', 'u', 'n', 'd', 'l', 'e', 0, 255};
+        ASSERT_EQ(rest_request(client, "POST", REST "/contrib/submit?dry_run=1",
+                               true, "application/octet-stream", bundle, sizeof(bundle)), 200);
+        ASSERT(rest_parse(client, &answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT(json_get_bool(json_get(data, "dry_run")));
+        ASSERT_EQ(json_get_int(json_get(data, "bundle_bytes")), (int64_t)sizeof(bundle));
+        ASSERT(rest_string(json_get(data, "bundle_sha256"),
+                           "32a8d1b27bbb9a960ea8280ae69c6e46fae37bc57322bf25d72b83acb93ecf38"));
+        ASSERT(rest_empty_staging(dir));
+        ASSERT_EQ(rest_request(client, "POST", REST "/contrib/submit?dry_run=typo",
+                               true, "application/octet-stream", bundle, sizeof(bundle)), 400);
+
+        /* Inline submission reaches the same stub RPC table from the native
+         * command. The fixture has no board DB or remote RPC listener. */
+        ASSERT_EQ(rest_request(client, "POST", REST "/contrib/submit?ref=" UNIQUE_ID,
+                               true, "application/octet-stream", bundle, sizeof(bundle)), 200);
+        ASSERT(rest_parse(client, &answer));
+        data = json_get(&answer, "data");
+        ASSERT(rest_string(json_get(data, "transport"), "inline_board_post"));
+        ASSERT(rest_string(json_get(data, "post_id"), UNIQUE_ID));
+        ASSERT(rest_empty_staging(dir));
+        ASSERT_EQ(rest_request(client, "POST", REST "/contrib/submit?dry_run=1",
+                               true, "application/octet-stream", NULL, 11u * 1024u * 1024u), 413);
+        ASSERT(rest_empty_staging(dir));
+    } TEST_END
+    json_free(&answer);
+    return failures;
+}
+
+int test_agent_rest_api(void)
+{
+    int failures = rest_loopback();
+    char dir[4096];
+    if (!test_mkdtemp(dir, sizeof(dir), "agent_rest_api")) return failures + 1;
+#ifdef _WIN32
+    const char *state_key = "ZCL_STATE_ROOT";
+#else
+    const char *state_key = "XDG_STATE_HOME";
+#endif
+    struct json_value saved_state = {0};
+    const char *prior_state = getenv(state_key);
+    if (prior_state) json_set_str(&saved_state, prior_state);
+    bool isolated = false, started = false;
+    struct rest_client client = {.capacity = 8u * 1024u * 1024u};
+    struct rpc_table table;
+    rpc_table_init(&table);
+
+    TEST_CASE("agent REST loopback server and isolated contributor grant setup") {
+        ASSERT(!prior_state || saved_state.type == JSON_STR);
+        ASSERT_EQ(setenv(state_key, dir, 1), 0);
+        isolated = true;
+        ASSERT(zcl_contrib_grant_ensure_auto(true, "Agent REST Fixture", "", NULL, NULL) == NULL);
+        client.response = zcl_calloc(client.capacity, 1, "agent REST test response");
+        ASSERT(client.response);
+        client.port = rest_available_port();
+        ASSERT(client.port);
+        const struct rpc_command board = {"control", "fleet_board", rest_board, true};
+        const struct rpc_command legacy = {"control", "agent_rest_legacy", rest_legacy, true};
+        ASSERT(rpc_table_append(&table, &board));
+        ASSERT(rpc_table_append(&table, &legacy));
+        set_rpc_warmup_finished();
+        rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
+        started = rpc_http_start(&table, client.port, NULL, NULL, dir);
+        ASSERT(started);
+        ASSERT(rest_auth(&client, dir));
+        if (rest_ipv6_available()) {
+            client.ipv6 = true;
+            ASSERT_EQ(rest_json(&client, "GET", REST, NULL), 200);
+            client.ipv6 = false;
+        }
+        failures += rest_command_routes(&client);
+        failures += rest_board_routes(&client);
+        failures += rest_contrib_routes(&client, dir);
+    } TEST_END
+    if (started) rpc_http_stop();
+    rpc_http_set_rest_handler(NULL, NULL);
+    free(client.response);
+    if (isolated) {
+        const char *prior = saved_state.type == JSON_STR ? json_get_str(&saved_state) : NULL;
+        failures += (prior ? setenv(state_key, prior, 1) : unsetenv(state_key)) != 0;
+    }
+    json_free(&saved_state);
+    test_rm_rf(dir);
+    return failures;
+}

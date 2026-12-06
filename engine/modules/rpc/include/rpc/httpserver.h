@@ -13,6 +13,36 @@
 
 #define RPC_HTTP_MAX_RESP_BYTES ((size_t)128 * 1024 * 1024)
 
+/* Request strings are borrowed for the duration of the callback. */
+struct rpc_http_rest_request {
+    const char *method;
+    const char *path;
+    const char *query;
+    const char *content_type;
+    const char *x_z23_title;
+    const char *x_z23_card;
+    const char *body;
+    size_t body_len;
+    const struct rpc_table *rpc_table;
+    const char *datadir;
+};
+
+struct rpc_http_rest_response {
+    int status_code;
+    const char *status_text;
+    const char *content_type; /* NULL selects JSON with UTF-8. */
+    char *body;               /* Ownership transfers to the HTTP worker. */
+    size_t body_len;
+};
+
+typedef bool (*rpc_http_rest_handler_fn)(
+    const struct rpc_http_rest_request *req,
+    struct rpc_http_rest_response *resp, void *user_ctx);
+
+/* Register before start; clear after stop. The callback and its context
+ * must remain valid until the request workers have joined. */
+void rpc_http_set_rest_handler(rpc_http_rest_handler_fn handler, void *user_ctx);
+
 bool rpc_http_start(const struct rpc_table *table, uint16_t port,
                      const char *rpc_user, const char *rpc_password,
                      const char *datadir);

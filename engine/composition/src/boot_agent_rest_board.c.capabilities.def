@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_agent_rest_board.c", CAP_NONE, "Translate HTTP board requests and delegate operations to the registered RPC.")

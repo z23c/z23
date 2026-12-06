@@ -304,6 +304,8 @@ static char *rpc_transport_error(const char *reason)
 
 static int g_port = 18232;
 static char g_datadir[512];
+static _Thread_local node_rpc_inprocess_fn g_rpc_inprocess;
+static _Thread_local void *g_rpc_inprocess_ctx;
 
 #ifdef ZCL_TESTING
 static node_rpc_test_fn g_test_rpc_hook;
@@ -421,6 +423,8 @@ static char *cookie_error_body(const char *datadir)
 
 void node_rpc_client_init(const char *datadir, int rpc_port)
 {
+    if (g_rpc_inprocess)
+        return;
     /* Never select a different directory by truncating the credential path.
      * Empty disables cookie lookup and yields the normal actionable error. */
     if (datadir && strlen(datadir) < sizeof(g_datadir))
@@ -893,11 +897,32 @@ static char *node_rpc_call_http_with_body(const char *method,
     return rpc_finish_reply(buf, len, cap, timed_out);
 }
 
+void node_rpc_client_set_thread_inprocess(node_rpc_inprocess_fn fn,
+                                         void *user_ctx)
+{
+    g_rpc_inprocess = fn;
+    g_rpc_inprocess_ctx = user_ctx;
+}
+
+bool node_rpc_client_thread_inprocess_active(void)
+{
+    return g_rpc_inprocess != NULL;
+}
+
+static bool rpc_is_distinct_target(const char *datadir, int rpc_port)
+{
+    return g_rpc_inprocess &&
+           (rpc_port != g_port || strcmp(datadir ? datadir : "", g_datadir) != 0);
+}
+
 static char *node_rpc_call_http_impl(const char *method,
                                      const char *params_json,
                                      struct rpc_budget budget,
                                      const char *datadir, int rpc_port)
 {
+    if (g_rpc_inprocess)
+        return g_rpc_inprocess(method, params_json, g_rpc_inprocess_ctx);
+
     char *body = zcl_malloc(RPC_CLIENT_MAX_REQUEST_BODY_BYTES, "rpc request body");
     if (!body)
         return rpc_transport_error("could not allocate JSON-RPC request body");
@@ -951,6 +976,8 @@ char *node_rpc_call_at_deadline(const char *datadir, int rpc_port,
     if (g_test_rpc_hook)
         return g_test_rpc_hook(method, params_json);
 #endif
+    if (rpc_is_distinct_target(datadir, rpc_port))
+        return rpc_transport_error("Explicit RPC target differs from the in-process node");
     return node_rpc_call_http_impl(method, params_json,
         rpc_relative_budget(connect_ms, total_ms), datadir, rpc_port);
 }
@@ -963,6 +990,8 @@ char *node_rpc_call_at_until(const char *datadir, int rpc_port,
     if (g_test_rpc_hook)
         return g_test_rpc_hook(method, params_json);
 #endif
+    if (rpc_is_distinct_target(datadir, rpc_port))
+        return rpc_transport_error("Explicit RPC target differs from the in-process node");
     return node_rpc_call_http_impl(method, params_json,
         rpc_absolute_budget(connect_ms, deadline_ms), datadir, rpc_port);
 }

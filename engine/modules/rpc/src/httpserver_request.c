@@ -23,8 +23,6 @@
 #include <string.h>
 #include <strings.h>
 
-#define HTTP_MAX_REQUEST_HEADERS 512
-
 /* The peer key for an admitted connection: the accept path resolved it
  * into the conn when it could; a conn that reached the worker without
  * one (the test hooks drive the handler directly) resolves it here from
@@ -370,7 +368,7 @@ static bool http_tchar(unsigned char c)
  * colon must be refused (RFC 9112 5.1, 5.2): the substring matches below
  * skip such a line, while a lenient intermediary may honour it as
  * Transfer-Encoding or Content-Length and frame the body differently. */
-static bool http_field_line_valid(const char *line)
+bool rpc_http_field_line_valid(const char *line)
 {
     size_t i = 0;
     while (http_tchar((unsigned char)line[i])) i++;
@@ -396,7 +394,7 @@ static bool http_post_read_headers(
         if (!read_line(conn, line, line_sz)) return false;
         if (line[0] == '\0') break;
         if (++post_hdrs > HTTP_MAX_REQUEST_HEADERS) return false;
-        if (!http_field_line_valid(line)) {
+        if (!rpc_http_field_line_valid(line)) {
             framing->invalid_framing = true;
             continue;
         }
@@ -614,14 +612,21 @@ void rpc_http_request_handle(
         goto done;
 
     char method[16];
-    char path[256];
+    char path[1024];
     char line[4096];
 
     if (!read_line(&conn, line, sizeof(line)))
         goto done;
 
-    if (sscanf(line, "%15s %255s", method, path) != 2)
+    if (sscanf(line, "%15s %1023s", method, path) != 2)
         goto done;
+
+    if (strcmp(path, "/api/v1") == 0 || strncmp(path, "/api/v1/", 8) == 0 ||
+        strncmp(path, "/api/v1?", 8) == 0) {
+        rpc_http_rest_dispatch(&conn, context, peer, method, path,
+                               tmo_slot, rpc_span);
+        goto done;
+    }
 
     /* GET /metrics serves Prometheus text when enabled via
      * ZCL_METRICS_HTTP_ENABLE=1. Auth required — same Basic-auth
