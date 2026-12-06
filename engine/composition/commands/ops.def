@@ -726,6 +726,36 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_roster)
 ZCL_COMMAND_BRANCH("ops.mesh.pair", "ops.mesh", "Pairing",
                    ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.pair.invite", "ops.mesh.pair", "pair,pair.invite",
+    "Invite another machine",
+    "Creates a single-use, status-read invite for this node's Noise identity. "
+    "Share the token privately. The endpoint defaults to the node's onion.",
+    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise",
+    "zcl.ops_mesh_pair_invite.input.v1", "zcl.mesh.pairing.invite.v1",
+    "endpoint", "", "z23 pair invite [--endpoint=127.0.0.1:8033]",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_mesh_pair_invite)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.pair.join", "ops.mesh.pair", "pair.join",
+    "Join a machine using its invite",
+    "Redeems a single-use invite over a pinned Noise connection and saves "
+    "a status-read pairing on both machines.",
+    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,join,noise",
+    "zcl.ops_mesh_pair_join.input.v1", "zcl.mesh.pairing.join.v1",
+    "token,label", "", "z23 pair join --token <token>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_mesh_pair_join)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.pair.plan", "ops.mesh.pair", "",
     "Preview pairing one connected machine",

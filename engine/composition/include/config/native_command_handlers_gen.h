@@ -270,6 +270,8 @@ void zcl_native_handle_ops_mesh_status(const struct zcl_command_request *, struc
 void zcl_native_handle_ops_mesh_terminal(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_machines(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_roster(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_mesh_pair_invite(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_mesh_pair_join(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_pair_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_pair_commit(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_pair_list(const struct zcl_command_request *, struct zcl_command_reply *);

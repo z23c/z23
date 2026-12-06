@@ -6,6 +6,7 @@
  * (ActiveRecord lifecycle) — never raw SQL here. */
 
 #include "config/boot_mesh_pairing.h"
+#include "boot_mesh_invite_private.h"
 
 #include "config/boot_mesh_status.h"
 #include "config/runtime.h"
@@ -337,4 +338,10 @@ void boot_mesh_pairing_register_rpc(struct rpc_table *table)
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++)
         rpc_table_must_append(table, &commands[i]);
+    const struct rpc_command invite = {
+        "mesh", "mesh_pairing_invite", rpc_mesh_pairing_invite, true};
+    const struct rpc_command join = {
+        "mesh", "mesh_pairing_join", rpc_mesh_pairing_join, true};
+    rpc_table_must_append(table, &invite);
+    rpc_table_must_append(table, &join);
 }

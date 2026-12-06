@@ -3,6 +3,7 @@
  * accept ceremony (plan/commit), and owner pairing inspection/revocation. */
 
 #include "command/native_command.h"
+#include "base/cleanse.h"
 
 #include "controllers/rpc_client.h"
 #include "controllers/rpc_params.h"
@@ -52,7 +53,7 @@ static void mesh_status_fail(struct zcl_command_reply *reply,
 }
 
 /* One bounded bridge call; the parsed body moves to `body`. */
-static bool mesh_status_rpc(struct json_value *input, const char *method,
+static bool mesh_status_rpc(const struct json_value *input, const char *method,
                             struct json_value *body,
                             struct zcl_command_reply *reply)
 {
@@ -68,7 +69,11 @@ static bool mesh_status_rpc(struct json_value *input, const char *method,
         return false;
     }
     zcl_native_bridge_ensure_rpc();
-    char *raw = node_rpc_call(method, params);
+    bool joins = strcmp(method, "mesh_pairing_join") == 0;
+    char *raw = joins ? node_rpc_call_deadline(method, params, 2000, 35000)
+                      : node_rpc_call(method, params);
+    if (joins)
+        memory_cleanse(params, strlen(params));
     free(params);
     if (!raw) {
         mesh_status_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
@@ -80,6 +85,8 @@ static bool mesh_status_rpc(struct json_value *input, const char *method,
     }
     json_init(body);
     bool parsed = json_read(body, raw, strlen(raw));
+    if (strcmp(method, "mesh_pairing_invite") == 0)
+        memory_cleanse(raw, strlen(raw));
     free(raw);
     if (!parsed || body->type != JSON_OBJ) {
         json_free(body);
@@ -412,7 +419,7 @@ static void mesh_pair_apply_refusal(struct zcl_command_reply *reply,
 /* Bridge one pairing RPC body; on success projects it, optionally marking
  * the reply mutated (commit/revoke write durable authority). */
 static void mesh_pair_bridge(const struct zcl_command_request *request,
-                             struct json_value *input, const char *method,
+                             const struct json_value *input, const char *method,
                              bool mutates, struct zcl_command_reply *reply)
 {
     struct json_value body;
@@ -427,6 +434,18 @@ static void mesh_pair_bridge(const struct zcl_command_request *request,
         reply->error.mutated = true;
     zcl_native_bridge_project(request, &body, reply);
     json_free(&body);
+}
+
+void zcl_native_handle_ops_mesh_pair_invite(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    mesh_pair_bridge(request, request->input, "mesh_pairing_invite", true, reply);
+}
+
+void zcl_native_handle_ops_mesh_pair_join(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    mesh_pair_bridge(request, request->input, "mesh_pairing_join", true, reply);
 }
 
 void zcl_native_handle_ops_mesh_pair_plan(

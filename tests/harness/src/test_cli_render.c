@@ -3316,6 +3316,26 @@ static int test_pcn_pairing_render(void)
             "Peer handshake pending", "join_status",
             0,
         },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.invite.v1\",\"data\":{"
+            "\"capability\":\"status_read\",\"expires_at\":1700000000,"
+            "\"invite_token\":\"z23pair1:"
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:"
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:"
+            "127.0.0.1:8033\"}}",
+            "Machine pairing invite", "z23 pair join --token <token>",
+            0,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.join.v1\",\"data\":{"
+            "\"capability\":\"status_read\",\"expires_at\":1700000000,"
+            "\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}",
+            "Machine paired", "Grant: status read",
+            64,
+        },
     };
     int failures = 0;
     TEST("PCN pairing cards preserve fingerprints and tokens at 40 and 80 columns") {

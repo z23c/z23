@@ -1418,6 +1418,8 @@ _test_next:
 int test_mesh_pairing(void)
 {
     int failures = test_mesh_pairing_wiring_lifecycle();
+    extern int mesh_invite_loopback_check(void);
+    failures += mesh_invite_loopback_check();
     failures += test_mesh_owner_authority();
     failures += test_mesh_owner_invite_refusals();
     failures += test_mesh_owner_migration();

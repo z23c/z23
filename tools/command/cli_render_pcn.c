@@ -1284,6 +1284,27 @@ static bool pcn_dispatch_legacy(struct pcn_buf *b, const struct zcl_cli_render_e
     return pcn_place_schema(b, env, data, schema);
 }
 
+static bool pcn_pair_invitation(struct pcn_buf *b, size_t width,
+                                const struct json_value *data, bool issued)
+{
+    const char *capability = pcn_str(data, "capability");
+    int64_t expires;
+    if (!capability || strcmp(capability, "status_read") != 0 ||
+        !pcn_int(data, "expires_at", &expires) || expires <= 0)
+        return false;
+    pcn_puts(b, issued ? "Machine pairing invite\n" : "Machine paired\n");
+    pcn_puts(b, "  Grant: status read\n");
+    pcn_printf(b, "  Expires (Unix): %lld\n", (long long)expires);
+    if (!issued)
+        return pcn_pair_value(b, width, "Pairing ID:",
+                              pcn_pair_hex(data, "pairing_id", 64));
+    pcn_puts(b, "On the other machine, run:\n");
+    pcn_puts(b, "  z23 pair join --token <token>\n");
+    pcn_puts(b, "Share this single-use token privately.\n");
+    return pcn_pair_value(b, width, "Token (join lines):",
+                          pcn_str(data, "invite_token"));
+}
+
 static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                          const struct json_value *data, const char *schema)
 {
@@ -1294,6 +1315,10 @@ static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env
     size_t width = env->width >= 40 ? (size_t)env->width : 40u;
     if (strcmp(schema, "zcl.fleet_nodes_table.v1") == 0)
         return pcn_pair_nodes(b, width, data);
+    if (strcmp(schema, "zcl.mesh.pairing.invite.v1") == 0)
+        return pcn_pair_invitation(b, width, data, true);
+    if (strcmp(schema, "zcl.mesh.pairing.join.v1") == 0)
+        return pcn_pair_invitation(b, width, data, false);
     if (strcmp(schema, "zcl.mesh.pairing.plan.v1") == 0)
         return pcn_pair_preview(b, width, data);
     if (strcmp(schema, "zcl.mesh.pairing.commit.v1") == 0)

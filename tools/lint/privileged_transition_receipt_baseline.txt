@@ -69,6 +69,8 @@ dev.generation.activate    receipt:tools/command/native_dev_activation_command.c
 dev.agent.mutate           exempt: edits one line of one CHECKOUT source file and writes it back in the same call; installs no artifact, opens no datadir, and refuses any path outside the checkout
 ops.recovery.rebuild       exempt: refold reset, gated by copy-prove doctrine
 ops.mesh.pair.commit       exempt: node.db pairing AR write via mesh_pairing_service, no artifact install
+ops.mesh.pair.invite       exempt: records an expiring single-use node.db invite through the pairing service
+ops.mesh.pair.join         exempt: redeems a Noise-bound invite and records status-read pairing authority in node.db
 
 # ZCL app-feature writes (engine/composition/commands/app_features.def). None of them
 # installs a privileged datadir artifact, so every row stays `exempt` — the

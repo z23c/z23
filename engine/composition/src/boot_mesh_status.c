@@ -9,6 +9,7 @@
 
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_route.h"
+#include "boot_mesh_invite_private.h"
 #include "boot_mesh_status_internal.h"
 
 #include "config/boot_internal.h"
@@ -975,6 +976,7 @@ bool mesh_status_send(struct msg_processor *mp, struct p2p_node *node,
     }
     p2p_node_write_message_data(node, frame,
                                 wire_len + MESH_STATUS_FRAME_PREFIX_LEN + 1u);
+    memory_cleanse(frame, wire_len + MESH_STATUS_FRAME_PREFIX_LEN + 1u);
     if (!p2p_node_end_message(node)) {
         LOG_ERROR("net.mesh_status", "end_message failed for peer %lld",
                   (long long)node->id);
@@ -1203,6 +1205,10 @@ bool boot_mesh_status_frame(struct msg_processor *mp, struct p2p_node *node,
     if (!mp || !node)
         return true; /* our namespace, unusable context: drop quietly */
     switch (kind) {
+    case MESH_INVITE_REDEEM:
+    case MESH_INVITE_REPLY:
+        boot_mesh_invite_frame(mp, node, kind, wire, wire_len, svc);
+        return true;
     case MESH_STATUS_FRAME_KIND_REQUEST:
         mesh_respond(mp, node, wire, wire_len, svc);
         return true;
