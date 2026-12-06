@@ -628,7 +628,8 @@ static int test_result_dispatch_precedence(void)
     TEST("app open prints its sentence on a terminal, nothing for a pipe") {
         const char *doc =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"app.open\","
-            "\"ok\":true,\"message\":\"skycombat opened as pid 42 in 900 ms\"}";
+            "\"ok\":true,\"data\":{\"message\":"
+            "\"skycombat opened as pid 42 in 900 ms\"}}";
         const char *want = "skycombat opened as pid 42 in 900 ms";
         struct zcl_cli_render_env e = cr_env(80, false);
         char out[1024];
@@ -2124,7 +2125,7 @@ static int test_app_menu_render(void)
         ASSERT(strstr(out, "/checkout/") == NULL);
         ASSERT(cr_ascii_lines_within(out, 80));
         n = cr_app_render("app.list",
-            "{\"launchable\":[{\"id\":\"skycombat\"}],"
+            "{\"launchable\":[{\"id\":\"skycombat\",\"installed\":true}],"
             "\"next\":\"z23 -datadir=/custom\\\\ profile app tasks list\"}",
             out, sizeof(out));
         ASSERT(n > 0);
@@ -2297,6 +2298,119 @@ static bool cr_ascii_lines_within(const char *out, size_t width)
         p = nl ? nl + 1 : p + len;
     }
     return true;
+}
+
+/* Product onboarding quickstart: the surfaces a first-time user meets --
+ * app open's own sentence, the build hint for an unbuilt app, discover's
+ * offer lines -- and the pipe contract scripts depend on. */
+static int test_app_onboarding_render(void)
+{
+    int failures = 0;
+    char out[4096];
+    TEST("app.open prints the sentence the launch reply carries in data") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"app.open\","
+            "\"ok\":true,\"status\":\"passed\",\"data\":{"
+            "\"status\":\"already_open\",\"id\":\"skycombat\","
+            "\"raise\":\"sigusr1\","
+            "\"message\":\"skycombat is already open; its window was raised\"}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "app.open", &e, out,
+                                      sizeof(out));
+        ASSERT(n > 0 && out[0] != '{');
+        ASSERT(strstr(out, "skycombat is already open; its window was raised")
+               != NULL);
+        ASSERT(strstr(out, "\"schema\"") == NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        e.human = false;
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "app.open", &e, out,
+                                  sizeof(out)) == 0);
+        PASS();
+    }
+    TEST("app.list builds an unbuilt app, never suggests its failing open") {
+        size_t n = cr_app_render("app.list",
+            "{\"launchable\":[{\"id\":\"skycombat\",\"installed\":false,"
+            "\"open\":\"/checkout/build/bin/z23 app open skycombat\","
+            "\"build_hint\":\"make game\"}],"
+            "\"next\":\"z23 -datadir=/d app tasks list\"}", out, sizeof(out));
+        ASSERT(n > 0 && out[0] != '{');
+        ASSERT(strstr(out, "skycombat - not installed yet") != NULL);
+        ASSERT(strstr(out, "  build  make game") != NULL);
+        ASSERT(strstr(out, "make game") != NULL);
+        ASSERT(strstr(out, "app open skycombat") == NULL);
+        ASSERT(strstr(out, "next: make game\n") != NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        PASS();
+    }
+    TEST("app.list points next at the first installed app, not an unbuilt one") {
+        size_t n = cr_app_render("app.list",
+            "{\"launchable\":[{\"id\":\"skycombat\",\"installed\":false,"
+            "\"build_hint\":\"make game\"},"
+            "{\"id\":\"tasks\",\"installed\":true,"
+            "\"open\":\"/checkout/build/bin/z23 app open tasks\"}],"
+            "\"next\":\"z23 -datadir=/d/z app tasks list\"}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "skycombat - not installed yet") != NULL);
+        ASSERT(strstr(out, "  build  make game") != NULL);
+        ASSERT(strstr(out, "tasks - installed") != NULL);
+        ASSERT(strstr(out, "next: z23 -datadir=/d/z app open tasks\n") != NULL);
+        ASSERT(strstr(out, "app open skycombat") == NULL);
+        PASS();
+    }
+    TEST("app.discover prints offer lines for a human, nothing for a pipe") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"app.discover\","
+            "\"ok\":true,\"status\":\"passed\",\"data\":{"
+            "\"lines\":[\"game abc12345 00112233445566778899aabb 5m ago "
+            "offer=00112233445566778899aabb\"],"
+            "\"count\":1,\"stored\":false,"
+            "\"source\":\"abcdefghijklmnopqrstuv234567abcdefghijklmnopqrst.onion\"}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "app.discover", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0 && out[0] != '{');
+        ASSERT(strstr(out, "game abc12345") != NULL);
+        ASSERT(strstr(out, "offer=00112233445566") != NULL);
+        ASSERT(strstr(out, "\"lines\"") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        e.human = false;
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "app.discover", &e, out,
+                                  sizeof(out)) == 0);
+        PASS();
+    }
+    TEST("app.discover neutralizes control bytes from network offer lines") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"app.discover\","
+            "\"ok\":true,\"status\":\"passed\",\"data\":{"
+            "\"lines\":[\"bad\\u001b[2Jname 12345678 0011223344556677 5m ago "
+            "offer=aabb\"],"
+            "\"count\":1,\"stored\":false,\"source\":\"x234567.onion\"}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "app.discover", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(!cr_has_esc(out));
+        ASSERT(strstr(out, "bad?") != NULL);
+        PASS();
+    }
+    TEST("app.discover shows the ingested offer and its completing command") {
+        size_t n = cr_app_render("app.discover",
+            "{\"offer_id\":\"aabbccddeeff00112233445566778899aabbccddeeff0011\","
+            "\"name\":\"game\",\"root\":\"root123\",\"publisher\":\"pub123\","
+            "\"ingested\":true,\"stored\":true,"
+            "\"next\":\"z23 app get game --root=root123 --publisher=pub123 "
+            "--offer=aabb\"}", out, sizeof(out));
+        ASSERT(n > 0 && out[0] != '{');
+        ASSERT(strstr(out, "offer ingested") != NULL);
+        ASSERT(strstr(out, "game") != NULL);
+        ASSERT(strstr(out, "stored") != NULL);
+        ASSERT(strstr(out, "z23 app get game") != NULL);
+        ASSERT(strstr(out, "\"offer_id\"") == NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        PASS();
+    }
+    _test_next:;
+    return failures;
 }
 
 /* app.share-copy and app.receive-copy: build form and portability. */
@@ -4412,6 +4526,7 @@ int test_cli_render(void)
     failures += test_start_hint();
     failures += test_lab_run_render();
     failures += test_app_menu_render();
+    failures += test_app_onboarding_render();
     failures += test_app_share_receive_render();
     failures += test_zcode_bundle_render();
 

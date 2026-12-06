@@ -53,8 +53,11 @@ walkthrough below uses an explicit private directory so trying it does not modif
 your everyday task list:
 
 ```bash
-z23 app tasks --input='{"action":"open","datadir":"/tmp/z23-tasks-demo"}'
+z23 app open tasks --datadir=/tmp/z23-tasks-demo
 ```
+
+Pipe the command into another program and it prints the JSON envelope a script
+can read, so automation keeps its machine view.
 
 Choose **New task**, type, and wait for **Saved**. Close the app, run the same
 command, and open the task again. The app saves your exact text and undo state.

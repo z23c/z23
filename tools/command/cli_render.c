@@ -2179,8 +2179,9 @@ static void render_lab_run(struct buf *b, const struct zcl_cli_render_env *e,
 }
 
 /* z23 app list for a human: the apps `app open` can start come first, each
- * with the command that opens it; then the manifest-only apps and the
- * copies. The canonical JSON keeps every field. */
+ * with the command that opens it; an app not built yet shows its build
+ * hint instead. Then the manifest-only apps and the copies. The canonical
+ * JSON keeps every field. */
 static void app_list_copy_names(char *out, size_t cap,
                                 const struct json_value *arr)
 {
@@ -2259,9 +2260,54 @@ static void app_list_command(struct buf *b, const struct zcl_cli_render_env *e,
         emit_kv_command(b, e, 5, key, command);
 }
 
+/* True when the row can be opened now: installed, or a kept version that
+ * is checked when opened. */
+static bool app_list_openable(const struct json_value *it)
+{
+    const char *source = json_get_str(json_get(it, "source"));
+    return (source && strcmp(source, "kept") == 0) ||
+           json_get_bool(json_get(it, "installed"));
+}
+
+/* The first build hint among launchable rows that are not built yet. */
+static const char *app_list_first_build(const struct json_value *launch)
+{
+    for (size_t i = 0; launch && launch->type == JSON_ARR &&
+                       i < launch->num_children; i++) {
+        const struct json_value *it = json_at(launch, i);
+        const char *hint = lab_str(json_get(it, "build_hint"));
+        if (hint[0] && !app_list_openable(it))
+            return hint;
+    }
+    return NULL;
+}
+
+/* The next command for a tasks/open verb, scoped to the first openable
+ * row: the program path and explicit datadir become a pasteable
+ * `z23 ... app open <id>`; a kept row lends its own open command. */
+static const char *app_list_next_open(char *open, size_t cap,
+                                      const char *args, const char *verb,
+                                      const struct json_value *first,
+                                      const char *next)
+{
+    const char *id = lab_str(json_get(first, "id"));
+    const char *command = lab_str(json_get(first, "open"));
+    if (*id && id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                             "0123456789_.:@+-")] == '\0') {
+        int n = snprintf(open, cap, "z23%.*s app open %s",
+                         (int)(verb - args), args, id);
+        if (n > 0 && (size_t)n < cap)
+            return open;
+    } else if (*command) {
+        return command;
+    }
+    return next;
+}
+
 static void app_list_next(struct buf *b, const struct zcl_cli_render_env *e,
                           const struct json_value *data,
-                          const struct json_value *first)
+                          const struct json_value *first,
+                          const struct json_value *launch)
 {
     const char *next = lab_str(json_get(data, "next"));
     if (!*next)
@@ -2271,18 +2317,23 @@ static void app_list_next(struct buf *b, const struct zcl_cli_render_env *e,
     if (strncmp(verb, " -datadir=", 10) == 0)
         verb = app_list_word_end(verb + 1);
     char open[APP_LIST_COMMAND_CAP];
-    if (first && (strncmp(verb, " app tasks ", 11) == 0 ||
-                  strncmp(verb, " app open ", 10) == 0)) {
-        const char *id = lab_str(json_get(first, "id"));
-        const char *command = lab_str(json_get(first, "open"));
-        if (*id && id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                 "0123456789_.:@+-")] == '\0') {
-            int n = snprintf(open, sizeof(open), "z23%.*s app open %s",
-                             (int)(verb - args), args, id);
-            if (n > 0 && (size_t)n < sizeof(open))
-                next = open;
-        } else if (*command) {
-            next = command;
+    if (strncmp(verb, " app tasks ", 11) == 0 ||
+        strncmp(verb, " app open ", 10) == 0) {
+        if (!first) {
+            /* No app is openable yet: the build hint is the honest next
+             * step, emitted verbatim (never the z23 program rewrite). */
+            const char *build = app_list_first_build(launch);
+            if (build) {
+                buf_putc(b, '\n');
+                if (strlen(build) + 6 <= (size_t)e->width)
+                    emit_hint_line(b, e, "next: ", build);
+                else
+                    emit_kv_command(b, e, 5, "next", build);
+                return;
+            }
+        } else {
+            next = app_list_next_open(open, sizeof(open), args, verb, first,
+                                      next);
         }
     }
     buf_putc(b, '\n');
@@ -2308,6 +2359,35 @@ static void app_list_web_rows(struct buf *b, const struct zcl_cli_render_env *e,
     }
 }
 
+/* One launchable row: the id and its state, then the command that opens
+ * an openable row or, for an app not built yet, the command that builds
+ * it (an open command on an unbuilt row would fail not_installed).
+ * Returns whether the row is openable now. */
+static bool app_list_row(struct buf *b, const struct zcl_cli_render_env *e,
+                         const struct json_value *it)
+{
+    const char *id = json_get_str(json_get(it, "id"));
+    const char *cmd = json_get_str(json_get(it, "open"));
+    const char *source = json_get_str(json_get(it, "source"));
+    bool openable = app_list_openable(it);
+    const char *state = source && strcmp(source, "kept") == 0
+        ? "kept version; checked when opened"
+        : (openable ? "installed" : "not installed yet");
+    char row[512];
+    (void)snprintf(row, sizeof(row), "%s - %s", id ? id : "?", state);
+    emit_kv_wrap(b, e, 0, "", row);
+    if (openable && cmd && cmd[0])
+        app_list_command(b, e, "open", cmd);
+    else if (!openable) {
+        /* A build hint is its own command, not a z23 program path: emit
+         * it verbatim so a word like `make` is never rewritten. */
+        const char *hint = lab_str(json_get(it, "build_hint"));
+        if (hint[0])
+            emit_kv_command(b, e, 5, "build", hint);
+    }
+    return openable;
+}
+
 static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
                             const struct json_value *root)
 {
@@ -2320,19 +2400,8 @@ static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
     for (size_t i = 0; launch && launch->type == JSON_ARR &&
                        i < launch->num_children; i++) {
         const struct json_value *it = json_at(launch, i);
-        const char *id = json_get_str(json_get(it, "id"));
-        const char *cmd = json_get_str(json_get(it, "open"));
-        if (!first && id && *id)
+        if (app_list_row(b, e, it) && !first)
             first = it;
-        const char *source = json_get_str(json_get(it, "source"));
-        const char *state = source && strcmp(source, "kept") == 0
-            ? "kept version; checked when opened"
-            : (json_get_bool(json_get(it, "installed")) ? "installed" : "not installed yet");
-        char row[512];
-        (void)snprintf(row, sizeof(row), "%s - %s", id ? id : "?", state);
-        emit_kv_wrap(b, e, 0, "", row);
-        if (cmd && cmd[0])
-            app_list_command(b, e, "open", cmd);
     }
     app_list_web_rows(b, e, json_get(data, "apps"));
     const struct json_value *copies = json_get(data, "copies");
@@ -2341,14 +2410,16 @@ static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
         if (names[0])
             emit_kv(b, e, 10, "your copies", names);
     }
-    app_list_next(b, e, data, first);
+    app_list_next(b, e, data, first, launch);
 }
 
-/* z23 app open for a human: the envelope's own sentence, one line. */
+/* z23 app open for a human: the envelope's own sentence, one line. The
+ * launch and raise message lives in data (app_render puts it there), so a
+ * top-level lookup would silently drop it. */
 static void render_app_open(struct buf *b, const struct zcl_cli_render_env *e,
                             const struct json_value *root)
 {
-    const char *msg = json_get_str(json_get(root, "message"));
+    const char *msg = json_get_str(json_get(json_get(root, "data"), "message"));
     if (!msg || !msg[0])
         msg = "app opened";
     buf_puts_trunc(b, msg, (size_t)e->width);
@@ -2439,6 +2510,62 @@ static void render_work_list(struct buf *b, const struct zcl_cli_render_env *e,
     if (local)
         emit_kv_wrap(b, &plain, 0, "",
             "See docs/work/VOLUNTEER_CARDS.md for details. Check for claims before starting.");
+}
+
+/* z23 app discover <link> without --offer: the room's offer lines, one
+ * sanitized row each, capped like every other list. Offer text arrives
+ * from the network, so it reaches the terminal only through the ASCII row
+ * sanitizer that replaces control bytes. */
+static void app_discover_list(struct buf *b,
+                              const struct zcl_cli_render_env *e,
+                              const struct json_value *data)
+{
+    const struct json_value *lines = json_get(data, "lines");
+    size_t n = lines && lines->type == JSON_ARR ? lines->num_children : 0;
+    char head[96];
+    (void)snprintf(head, sizeof(head),
+                   "app discover: %zu offer%s, nothing stored",
+                   n, n == 1 ? "" : "s");
+    emit_header(b, e, head);
+    buf_putc(b, '\n');
+    emit_ascii_row(b, e, 12, "source", lab_str(json_get(data, "source")));
+    buf_putc(b, '\n');
+    if (n == 0)
+        buf_puts(b, "  no offers yet\n");
+    for (size_t i = 0; i < n && i < e->max_rows; i++) {
+        const char *line = json_get_str(json_at(lines, i));
+        if (line && line[0])
+            emit_ascii_row(b, e, 0, "", line);
+    }
+    if (n > e->max_rows)
+        emit_more_footer(b, n - e->max_rows);
+}
+
+/* z23 app discover --offer: the one signed post that was verified and
+ * handed to the node's board, plus the command that completes the
+ * journey. Every value is network text, so it goes through the sanitizer. */
+static void render_app_discover(struct buf *b,
+                                const struct zcl_cli_render_env *e,
+                                const struct json_value *root)
+{
+    const struct json_value *data = json_get(root, "data");
+    if (json_get(data, "lines")) {
+        app_discover_list(b, e, data);
+        return;
+    }
+    emit_header(b, e, "app discover: offer ingested");
+    buf_putc(b, '\n');
+    emit_ascii_row(b, e, 12, "name", lab_str(json_get(data, "name")));
+    emit_ascii_row(b, e, 12, "publisher", lab_str(json_get(data, "publisher")));
+    emit_ascii_row(b, e, 12, "root", lab_str(json_get(data, "root")));
+    emit_ascii_row(b, e, 12, "offer", lab_str(json_get(data, "offer_id")));
+    emit_kv(b, e, 12, "board",
+            json_get_bool(json_get(data, "stored")) ? "stored" : "not stored");
+    const char *next = lab_str(json_get(data, "next"));
+    if (next[0]) {
+        buf_putc(b, '\n');
+        emit_kv_command(b, e, 12, "next", next);
+    }
 }
 
 /* Build form and whether another device can build it.
@@ -2877,6 +3004,7 @@ static const struct {
     { "core.network.peers.list", render_peer_list },
     { "lab.run", render_lab_run },
     { "work.list", render_work_list },
+    { "app.discover", render_app_discover },
     { "app.list", render_app_list },
     { "app.open", render_app_open },
     { "app.inspect", render_app_inspect },
