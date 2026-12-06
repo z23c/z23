@@ -8,7 +8,8 @@
  * archive against a caller-supplied sha256, materializes the epoch
  * owner-only (0700 directories, 0600 files) under a caller-supplied state
  * root and refuses to overwrite. Pure filesystem + sha256: no network, no
- * ssh, no fork/exec; no secret byte is ever read into a reply or a log. */
+ * ssh, no fork/exec; no secret byte is ever read into a reply or a log.
+ * Also stages owner-only local clones for authenticated epoch rollover. */
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -846,6 +847,118 @@ done:
     /* The import view held the PSK file's bytes: wipe before free. */
     if (bytes) memory_cleanse(bytes, len);
     free(bytes);
+}
+
+struct pe_clone_budget {
+    uint32_t files;
+    uint64_t total;
+};
+
+static bool pe_clone_admit(const struct stat *info, struct pe_clone_budget *budget)
+{
+    if ((uint64_t)info->st_size > PE_FILE_MAX || ++budget->files > PE_FILES_MAX ||
+        budget->total + (uint64_t)info->st_size > PE_TOTAL_MAX) return false;
+    budget->total += (uint64_t)info->st_size;
+    return true;
+}
+
+static bool pe_clone_write(int out, const uint8_t *block, size_t length)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = write(out, block + done, length - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool pe_clone_stream(int in, int out, uint64_t size)
+{
+    uint8_t block[65536];
+    uint64_t done = 0;
+    bool ok = true;
+    while (ok && done < size) {
+        size_t want = size - done < sizeof(block) ? (size_t)(size - done) : sizeof(block);
+        ssize_t got;
+        do got = read(in, block, want); while (got < 0 && errno == EINTR);
+        if (got <= 0) { ok = false; break; }
+        ok = pe_clone_write(out, block, (size_t)got);
+        done += (uint64_t)got;
+    }
+    if (ok) {
+        uint8_t extra;
+        ssize_t n;
+        do n = read(in, &extra, 1); while (n < 0 && errno == EINTR);
+        ok = n == 0 && fsync(out) == 0;
+    }
+    memory_cleanse(block, sizeof(block));
+    return ok;
+}
+
+static bool pe_clone_file(const char *source, const char *destination, const struct stat *info,
+                          struct pe_clone_budget *budget)
+{
+    if (!pe_clone_admit(info, budget)) return false;
+    int in = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY);
+    int out = open(destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY, 0600);
+    bool ok = in >= 0 && out >= 0 && pe_clone_stream(in, out, (uint64_t)info->st_size);
+    if (in >= 0 && close(in) != 0) ok = false;
+    if (out >= 0 && close(out) != 0) ok = false;
+    if (!ok && out >= 0) unlink(destination);
+    return ok;
+}
+
+static bool pe_clone_tree(const char *source, const char *destination, unsigned depth,
+                          struct pe_clone_budget *budget);
+
+static bool pe_clone_entry(const char *source, const char *destination, const char *name,
+                           unsigned depth, struct pe_clone_budget *budget)
+{
+    char src[PAIR_PATH_MAX + PE_NAME_MAX], dst[PAIR_PATH_MAX + PE_NAME_MAX];
+    int sn = snprintf(src, sizeof(src), "%s/%s", source, name);
+    int dn = snprintf(dst, sizeof(dst), "%s/%s", destination, name);
+    struct stat info;
+    if (sn < 0 || (size_t)sn >= sizeof(src) || dn < 0 || (size_t)dn >= sizeof(dst) || lstat(src, &info) != 0)
+        return false;
+    if (S_ISDIR(info.st_mode)) return pe_clone_tree(src, dst, depth + 1, budget);
+    if (S_ISREG(info.st_mode)) return pe_clone_file(src, dst, &info, budget);
+    return false;
+}
+
+static bool pe_clone_sync(const char *directory)
+{
+    int fd = open(directory, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    bool ok = fd >= 0 && fsync(fd) == 0;
+    return (fd < 0 || close(fd) == 0) && ok;
+}
+
+static bool pe_clone_tree(const char *source, const char *destination, unsigned depth,
+                          struct pe_clone_budget *budget)
+{
+    if (depth > PE_DEPTH_MAX || mkdir(destination, 0700) != 0) return false;
+    DIR *handle = opendir(source);
+    if (!handle) return false;
+    bool ok = true;
+    for (const struct dirent *entry = readdir(handle); ok && entry; entry = readdir(handle)) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!pe_entry_ok(entry->d_name)) { ok = false; break; }
+        ok = pe_clone_entry(source, destination, entry->d_name, depth, budget);
+    }
+    closedir(handle);
+    return pe_clone_sync(destination) && ok;
+}
+
+bool pair_epoch_stage_clone(const char *source, const char *destination)
+{
+    struct pe_clone_budget budget = {0};
+    return source && destination && pe_clone_tree(source, destination, 0, &budget);
+}
+
+void pair_epoch_stage_remove(const char *directory)
+{
+    if (directory) pe_rmtree(directory, 0);
 }
 #else
 /* The epoch directory walk composes POSIX descriptor-relative file semantics;

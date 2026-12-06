@@ -1,4 +1,4 @@
-/* purpose: Share the renewal plan state between the pair.renew planner and its executor. */
+/* purpose: Share renewal planning and authenticated in-band epoch rollover. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #ifndef ZCL_TOOLS_NATIVE_PAIR_RENEW_H
 #define ZCL_TOOLS_NATIVE_PAIR_RENEW_H
@@ -34,4 +34,51 @@ void pr_fail(struct zcl_command_reply *reply, const char *code, const char *phas
 bool pr_leaf(const char *path, const struct json_value *input, struct zcl_command_reply *reply);
 /* Create epoch N+1, smoke it, retire N; fills reply with the result or a typed failure. */
 void pair_renew_execute(const struct pr_cfg *cfg, const struct pr_state *state, struct zcl_command_reply *reply);
+
+#define PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES 380u
+#define PAIR_EPOCH_ROLLOVER_DEFAULT_TTL_S UINT64_C(604800)
+#define PAIR_EPOCH_ROLLOVER_MIN_TTL_S UINT64_C(432000)
+#define PAIR_EPOCH_ROLLOVER_OVERLAP_S UINT64_C(345600)
+#define PAIR_EPOCH_ROLLOVER_MAX_AGE_S UINT64_C(3600)
+
+enum pair_epoch_rollover_role {
+    PAIR_EPOCH_ROLLOVER_CLIENT = 1,
+    PAIR_EPOCH_ROLLOVER_RECEIVER = 2
+};
+struct pair_epoch_rollover_side {
+    const char *state_dir;
+    const char *peer;
+    enum pair_epoch_rollover_role role;
+};
+enum pair_epoch_rollover_status {
+    PAIR_ROLLOVER_OK,
+    PAIR_ROLLOVER_INPUT,
+    PAIR_ROLLOVER_NOT_DUE,
+    PAIR_ROLLOVER_FORMAT,
+    PAIR_ROLLOVER_STATE,
+    PAIR_ROLLOVER_EXPIRED,
+    PAIR_ROLLOVER_EPOCH,
+    PAIR_ROLLOVER_REPLAY,
+    PAIR_ROLLOVER_PEER,
+    PAIR_ROLLOVER_AUTH,
+    PAIR_ROLLOVER_PUBLICATION,
+    PAIR_ROLLOVER_ACTIVATE,
+    PAIR_ROLLOVER_RECEIPT
+};
+struct pair_epoch_rollover_result {
+    uint32_t epoch, previous_epoch;
+    uint64_t expires_at, overlap_until;
+    uint8_t acknowledgement[32], receipt_digest[32];
+    char psk_fingerprint[17], staging_dir[PAIR_PATH_MAX];
+    bool mutation_attempted, applied, receipt_written;
+};
+/* Issue is read-only. Apply authenticates every field before staging, then
+ * rotates a local clone and atomically renames it into place. Epoch N is not revoked. */
+enum pair_epoch_rollover_status pair_epoch_rollover_issue(const struct pair_epoch_rollover_side *side,
+    uint64_t now, uint64_t ttl_s, bool force, uint8_t *envelope, size_t capacity, size_t *length);
+enum pair_epoch_rollover_status pair_epoch_rollover_verify_apply(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, size_t length, struct pair_epoch_rollover_result *result);
+enum pair_epoch_rollover_status pair_epoch_rollover_ack_verify(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, size_t length, const uint8_t acknowledgement[32]);
+const char *pair_epoch_rollover_status_name(enum pair_epoch_rollover_status status);
 #endif

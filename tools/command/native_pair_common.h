@@ -1,4 +1,4 @@
-/* purpose: Share the fleet pairing-epoch reader, smoke gate and path rules between the pair.status and pair.renew leaves. */
+/* purpose: Share pairing-epoch reads, smoke, paths and local staging between renewal paths. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #ifndef ZCL_TOOLS_NATIVE_PAIR_COMMON_H
 #define ZCL_TOOLS_NATIVE_PAIR_COMMON_H
@@ -66,6 +66,9 @@ bool pair_psk_fingerprint(const char *profile, const uint8_t peer[32], const uin
                           uint64_t now, char out[17]);
 bool pair_epoch_emit(struct json_value *object, const struct pair_epoch *epoch, uint64_t now,
                      uint64_t before_s, bool current);
+/* Local staging only: stream an owner-only tree without following links. */
+bool pair_epoch_stage_clone(const char *source, const char *destination);
+void pair_epoch_stage_remove(const char *directory);
 
 struct pair_smoke_in {
     const char *client_profile, *hub_profile;

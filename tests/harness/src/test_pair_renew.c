@@ -1,11 +1,14 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
- * purpose: fleet hash-PSK pairing renewal: plan/confirm epoch N+1, smoke gate,
- * retire N, typed failure, no secret bytes in any output, plan binding. */
+ * purpose: pairing renewal plan/confirm plus authenticated in-band rollover,
+ * overlap preservation, typed fail-closed refusal and secret hygiene. */
 #include "test/test_core.h"
 #include "command/native_command.h"
+#include "command/native_fleet_objectives.h"
+#include "command/native_pair_renew.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
 #include "platform/clock.h"
 #include "platform/socket_compat.h"
 #include "services/device_identity.h"
@@ -576,6 +579,239 @@ static int pr_bounds(void)
     return failures;
 }
 
+static void pr_rollover_sides(const struct pr_fx *fx, struct pair_epoch_rollover_side *client,
+                              struct pair_epoch_rollover_side *receiver)
+{
+    *client = (struct pair_epoch_rollover_side){.state_dir = fx->cs, .peer = "r2", .role = PAIR_EPOCH_ROLLOVER_CLIENT};
+    *receiver = (struct pair_epoch_rollover_side){.state_dir = fx->hs, .peer = "r1", .role = PAIR_EPOCH_ROLLOVER_RECEIVER};
+}
+
+static bool pr_rollover_absent(const struct pr_fx *fx)
+{
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/r2-e2", fx->cs);
+    if (access(path, F_OK) == 0) return false;
+    snprintf(path, sizeof(path), "%s/r1-e2", fx->hs);
+    return access(path, F_OK) != 0;
+}
+
+static uint64_t pr_profile_expiry(const char *profile, const char *peer_hex)
+{
+    struct device_identity id = {0};
+    struct device_identity_publication_report report;
+    struct device_pairing_store store;
+    struct db_device_pairing row;
+    uint8_t peer[32], root[32];
+    if (!zcl_hex_decode(peer_hex, peer, 32) || !device_identity_open(&id, profile, false, &report).ok) return 0;
+    uint64_t value = 0;
+    if (device_identity_pair_store(&id, peer, &store).ok && db_device_pairing_inspect(&store, peer, &row, root))
+        value = row.expires_at;
+    device_identity_close(&id);
+    return value;
+}
+
+static uint64_t pr_receiver_expiry(const struct pr_fx *fx, unsigned epoch)
+{
+    char path[1400], profile[1400];
+    struct json_value route = {0};
+    snprintf(path, sizeof(path), "%s/r1-e%u/receiver.json", fx->hs, epoch);
+    snprintf(profile, sizeof(profile), "%s/r1-e%u/profile", fx->hs, epoch);
+    bool ok = pr_json_file(path, &route);
+    uint64_t expiry = ok ? pr_profile_expiry(profile, json_get_str(json_get(&route, "peer_key"))) : 0;
+    json_free(&route);
+    return expiry;
+}
+
+static bool pr_smoke_epoch(const struct pr_fx *fx, unsigned epoch)
+{
+    char cp[1400], hp[1400], path[1400];
+    struct json_value cj = {0}, hj = {0};
+    struct pair_smoke_in in = {.target_port = fx->target_port, .budget_ms = 15000};
+    struct pair_smoke_out out;
+    snprintf(cp, sizeof(cp), "%s/r2-e%u/profile", fx->cs, epoch);
+    snprintf(hp, sizeof(hp), "%s/r1-e%u/profile", fx->hs, epoch);
+    snprintf(path, sizeof(path), "%s/r2-e%u/client.json", fx->cs, epoch);
+    bool ok = pr_json_file(path, &cj);
+    snprintf(path, sizeof(path), "%s/r1-e%u/receiver.json", fx->hs, epoch);
+    ok = ok && pr_json_file(path, &hj) &&
+        zcl_hex_decode(json_get_str(json_get(&cj, "peer_key")), in.hub_key, 32) &&
+        zcl_hex_decode(json_get_str(json_get(&cj, "expected_root")), in.client_root, 32) &&
+        zcl_hex_decode(json_get_str(json_get(&hj, "peer_key")), in.client_key, 32) &&
+        zcl_hex_decode(json_get_str(json_get(&hj, "expected_root")), in.hub_root, 32);
+    in.client_profile = cp;
+    in.hub_profile = hp;
+    if (ok) pair_smoke_run(&in, &out);
+    json_free(&cj);
+    json_free(&hj);
+    return ok && out.passed;
+}
+
+static int pr_rollover_roundtrip(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_renew: authenticated in-band rollover advances both peers and preserves the overlap") {
+        struct pr_fx fx;
+        ASSERT(pr_fixture(&fx, 72 * 3600));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint64_t now = pair_now();
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], wrong_ack[32];
+        size_t length = 0;
+        ASSERT(pair_epoch_rollover_issue(&a, now, 0, false, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_OK);
+        ASSERT_EQ(length, sizeof(envelope));
+        struct pair_epoch_rollover_result rb = {0}, ra = {0};
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, envelope, length, &rb) == PAIR_ROLLOVER_OK);
+        ASSERT(rb.applied && rb.receipt_written && rb.mutation_attempted);
+        ASSERT_EQ(rb.epoch, 2u); ASSERT_EQ(rb.previous_epoch, 1u);
+        ASSERT(rb.expires_at - now >= 120 * 3600);
+        ASSERT(rb.overlap_until > now && rb.overlap_until <= now + PAIR_EPOCH_ROLLOVER_OVERLAP_S);
+        ASSERT(pair_epoch_rollover_ack_verify(&a, now, envelope, length, rb.acknowledgement) == PAIR_ROLLOVER_OK);
+        memcpy(wrong_ack, rb.acknowledgement, 32); wrong_ack[0] ^= 1;
+        ASSERT(pair_epoch_rollover_ack_verify(&a, now, envelope, length, wrong_ack) == PAIR_ROLLOVER_AUTH);
+        ASSERT(pair_epoch_rollover_verify_apply(&a, now, envelope, length, &ra) == PAIR_ROLLOVER_OK);
+        ASSERT(ra.applied && ra.receipt_written && ra.expires_at == rb.expires_at);
+        ASSERT(!strcmp(ra.psk_fingerprint, rb.psk_fingerprint));
+        struct pair_epoch old, fresh;
+        ASSERT(pair_epoch_load(fx.cs, "r2", 1, &old));
+        ASSERT(pair_epoch_load(fx.cs, "r2", 2, &fresh));
+        ASSERT(pair_epoch_state(&old, now) == PAIR_ACTIVE);
+        ASSERT(pair_epoch_state(&fresh, now) == PAIR_ACTIVE);
+        ASSERT(!pair_renew_due(&fresh, now, PAIR_EPOCH_ROLLOVER_OVERLAP_S));
+        struct zcl_command_reply planned = {0};
+        ASSERT(pr_plan(&fx, NULL, 0, &planned)); ASSERT(pr_passed(&planned));
+        ASSERT_EQ(json_get_int(json_get(&planned.data, "current_epoch")), 2);
+        ASSERT(pr_bool(&planned, "renew_due", false));
+        zcl_command_reply_free(&planned);
+        ASSERT(fresh.row.expires_at >= old.row.expires_at);
+        ASSERT(pr_receiver_expiry(&fx, 1) == old.row.expires_at);
+        ASSERT(pr_receiver_expiry(&fx, 2) == fresh.row.expires_at);
+        uint64_t c1, h1, c2, h2;
+        ASSERT(pr_epoch_revoked(&fx, 1, &c1, &h1)); ASSERT(pr_epoch_revoked(&fx, 2, &c2, &h2));
+        ASSERT(c1 == 0 && h1 == 0 && c2 == 0 && h2 == 0);
+        struct zcl_objectives_options options = {.pair_state_dir = fx.cs, .now = (int64_t)now};
+        struct zcl_objective_value ttl = zcl_objectives_measure(&options, "device_pair_ttl_h");
+        ASSERT(ttl.measured); ASSERT(ttl.value >= 120);
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/rollover-r1-r2-e2.receipt", fx.cs); ASSERT(pr_exists(path));
+        snprintf(path, sizeof(path), "%s/rollover-r1-r1-e2.receipt", fx.hs); ASSERT(pr_exists(path));
+        ASSERT(pr_smoke_epoch(&fx, 1));
+        ASSERT(pr_smoke_epoch(&fx, 2));
+        pr_close(&fx);
+    } TEST_END
+    return failures;
+}
+
+static int pr_rollover_not_due(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_renew: rollover uses the 96 hour threshold and never decreases expiry") {
+        struct pr_fx fx;
+        ASSERT(pr_fixture(&fx, 10 * 86400));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 1;
+        uint64_t now = pair_now();
+        ASSERT(pair_epoch_rollover_issue(&a, now, 0, false, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_NOT_DUE);
+        ASSERT_EQ(length, 0u); ASSERT(pr_rollover_absent(&fx));
+        ASSERT(pair_epoch_rollover_issue(&a, now, 119 * 3600, true, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_INPUT);
+        ASSERT(pair_epoch_rollover_issue(&a, now, 0, true, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_OK);
+        struct pair_epoch current;
+        ASSERT(pair_epoch_load(fx.cs, "r2", 1, &current));
+        ASSERT(zcl_read_u64_le(envelope + 328) >= current.row.expires_at);
+        ASSERT(pr_rollover_absent(&fx));
+        pr_close(&fx);
+    } TEST_END
+    return failures;
+}
+
+static int pr_rollover_refusals(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_renew: forged truncated wrong-peer replayed and downgraded envelopes refuse without mutation") {
+        struct pr_fx fx, other;
+        ASSERT(pr_fixture(&fx, 72 * 3600)); ASSERT(pr_fixture(&other, 72 * 3600));
+        struct pair_epoch_rollover_side a, b, wrong_a, wrong_b;
+        pr_rollover_sides(&fx, &a, &b); pr_rollover_sides(&other, &wrong_a, &wrong_b);
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], changed[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 0;
+        uint64_t now = pair_now();
+        ASSERT(pair_epoch_rollover_issue(&a, now, 0, false, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_OK);
+        struct pair_epoch_rollover_result result = {0};
+        memcpy(changed, envelope, length); changed[length - 1] ^= 1;
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, changed, length, &result) == PAIR_ROLLOVER_AUTH);
+        ASSERT(!result.mutation_attempted && !result.applied); ASSERT(pr_rollover_absent(&fx));
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, envelope, length - 1, &result) == PAIR_ROLLOVER_FORMAT);
+        ASSERT(!result.mutation_attempted); ASSERT(pr_rollover_absent(&fx));
+        ASSERT(pair_epoch_rollover_verify_apply(&wrong_b, now, envelope, length, &result) == PAIR_ROLLOVER_PEER);
+        ASSERT(!result.mutation_attempted); ASSERT(pr_rollover_absent(&other));
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, envelope, length, &result) == PAIR_ROLLOVER_OK);
+        ASSERT(result.applied);
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, envelope, length, &result) == PAIR_ROLLOVER_REPLAY);
+        ASSERT(!result.mutation_attempted && !result.applied);
+        memcpy(changed, envelope, length);
+        changed[300] = 1; changed[301] = changed[302] = changed[303] = 0;
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now, changed, length, &result) == PAIR_ROLLOVER_FORMAT);
+        ASSERT(!result.mutation_attempted);
+        uint64_t c1, h1;
+        ASSERT(pr_epoch_revoked(&fx, 1, &c1, &h1)); ASSERT(c1 == 0 && h1 == 0);
+        ASSERT(pr_receiver_expiry(&fx, 2) > now);
+        pr_close(&other); pr_close(&fx);
+    } TEST_END
+    return failures;
+}
+
+static int pr_rollover_expired(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_renew: an expired current epoch refuses rollover before any mutation") {
+        struct pr_fx fx;
+        ASSERT(pr_fixture(&fx, 3600));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 0;
+        uint64_t now = pair_now();
+        ASSERT(pair_epoch_rollover_issue(&a, now, 0, false, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_OK);
+        struct pair_epoch_rollover_result result = {0};
+        ASSERT(pair_epoch_rollover_verify_apply(&b, now + 3601, envelope, length, &result) == PAIR_ROLLOVER_EXPIRED);
+        ASSERT(!result.mutation_attempted && !result.applied); ASSERT(pr_rollover_absent(&fx));
+        uint64_t c1, h1;
+        ASSERT(pr_epoch_revoked(&fx, 1, &c1, &h1)); ASSERT(c1 == 0 && h1 == 0);
+        pr_close(&fx);
+    } TEST_END
+    return failures;
+}
+
+static int pr_rollover_interruptions(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_renew: interrupted rotation stays staged and never displaces epoch N") {
+        for (unsigned stage = 1; stage <= 7; ++stage) {
+            struct pr_fx fx;
+            ASSERT(pr_fixture(&fx, 72 * 3600));
+            struct pair_epoch_rollover_side a, b;
+            pr_rollover_sides(&fx, &a, &b);
+            uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+            size_t length = 0;
+            uint64_t now = pair_now();
+            ASSERT(pair_epoch_rollover_issue(&a, now, 0, false, envelope, sizeof(envelope), &length) == PAIR_ROLLOVER_OK);
+            struct pair_epoch_rollover_result result = {0};
+            device_pairing_test_interrupt(stage);
+            ASSERT(pair_epoch_rollover_verify_apply(&b, now, envelope, length, &result) == PAIR_ROLLOVER_PUBLICATION);
+            device_pairing_test_interrupt(0);
+            ASSERT(result.mutation_attempted && !result.applied);
+            ASSERT(result.staging_dir[0] && pr_exists(result.staging_dir));
+            ASSERT(pr_rollover_absent(&fx));
+            uint64_t c1, h1;
+            ASSERT(pr_epoch_revoked(&fx, 1, &c1, &h1)); ASSERT(c1 == 0 && h1 == 0);
+            pr_close(&fx);
+        }
+    } TEST_END
+    device_pairing_test_interrupt(0);
+    return failures;
+}
+
 #endif
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -668,6 +904,11 @@ int test_pair_renew(void)
     failures += pr_refusals();
     failures += pr_status();
     failures += pr_bounds();
+    failures += pr_rollover_roundtrip();
+    failures += pr_rollover_not_due();
+    failures += pr_rollover_refusals();
+    failures += pr_rollover_expired();
+    failures += pr_rollover_interruptions();
 #endif
     return failures;
 }

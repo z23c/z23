@@ -4,18 +4,25 @@
  * plan, commit, revoke inspect/confirm) to create epoch N+1, switches the hub
  * unit environment, requires the smoke round trip, and only then retires epoch
  * N. Any failure revokes N+1, restores the environment and leaves N in force.
- * No PSK byte is read, held, printed or logged here: both commits import the
- * one owner-private source file the client mint wrote, which is then removed. */
+ * That local executor never reads the PSK: both commits import one private file.
+ * The rollover helper below uses an owning PSK snapshot only for HKDF and HMAC,
+ * cleanses it on exit, and never prints or logs secret bytes. */
 #if !defined(_WIN32)
 #include "command/native_pair_renew.h"
 #include "config/command_catalog.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
+#include "crypto/hkdf_sha3.h"
+#include "crypto/hmac_sha3.h"
 #include "net/v2_identity.h"
 #include "services/device_host_runtime_entry.h"
+#include "services/device_identity.h"
 #include "platform/rng.h"
 #include "sha3/sha3.h"
 #include "util/authority_receipt.h"
 #include "util/log_macros.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -540,6 +547,601 @@ void pair_renew_execute(const struct pr_cfg *cfg, const struct pr_state *state, 
     prr_emit(&run, retired);
     if (!retired && run.reply->status == ZCL_COMMAND_STATUS_PASSED)
         pr_fail(run.reply, "RENEW_RETIRE_INCOMPLETE", "retire", "epoch N+1 is in force and smoked, but epoch N could not be revoked on every side; revoke it with ops mesh device revoke", true);
+}
+
+/* Authenticated epoch rollover: fixed wire, derived shared secret, staged local clone. */
+enum {
+    PRO_MAGIC = 0, PRO_ROUTE = 8, PRO_INITIATOR = 72, PRO_RESPONDER = 104,
+    PRO_CREDENTIAL = 136, PRO_CURRENT_FP = 168, PRO_NEXT_CREDENTIAL = 200,
+    PRO_NEXT_FP = 232, PRO_NONCE = 264, PRO_FROM = 296, PRO_TO = 300,
+    PRO_NEXT_KEY = 304, PRO_ISSUED = 312, PRO_CURRENT_EXPIRY = 320,
+    PRO_NEXT_EXPIRY = 328, PRO_OVERLAP = 336, PRO_TARGET = 344,
+    PRO_ROUTE_PORT = 346, PRO_MAC = 348, PRO_BODY = 348
+};
+
+struct prr_current {
+    struct pair_epoch ep;
+    uint8_t local_key[32], secret[32];
+};
+struct prr_next_key {
+    uint8_t secret[32], credential[32], fingerprint[32];
+};
+
+static bool pro_json_hex(const struct json_value *object, const char *key, uint8_t out[32])
+{
+    const char *text = json_get_str(json_get(object, key));
+    return text && strlen(text) == 64 && zcl_hex_decode(text, out, 32);
+}
+
+static bool pro_route_epoch(const char *route, uint32_t epoch)
+{
+    char suffix[16];
+    int n = snprintf(suffix, sizeof(suffix), "-e%u", (unsigned)epoch);
+    size_t length = strlen(route);
+    return n > 0 && (size_t)n < sizeof(suffix) && length > (size_t)n && !strcmp(route + length - (size_t)n, suffix);
+}
+
+static bool pro_json_u16(const struct json_value *object, const char *key, uint16_t *out)
+{
+    const struct json_value *value = json_get(object, key);
+    if (!value || value->type != JSON_INT) return false;
+    int64_t number = json_get_int(value);
+    if (number < 1 || number > UINT16_MAX) return false;
+    *out = (uint16_t)number;
+    return true;
+}
+
+static bool pro_receiver_keys(const struct json_value *route, uint32_t epoch, struct pair_epoch *out)
+{
+    const char *id = json_get_str(json_get(route, "route_id"));
+    const char *directory = json_get_str(json_get(route, "directory"));
+    if (!id || !directory || strlen(id) >= sizeof(out->route_id) || strlen(directory) >= sizeof(out->profile)) return false;
+    if (!pro_json_hex(route, "peer_key", out->peer_key) || !pro_json_hex(route, "expected_root", out->cfg_root) ||
+        !pro_route_epoch(id, epoch)) return false;
+    char want[PAIR_PATH_MAX + 16];
+    snprintf(want, sizeof(want), "%s/profile", out->dir);
+    if (strcmp(directory, want)) return false;
+    memcpy(out->route_id, id, strlen(id) + 1);
+    memcpy(out->profile, directory, strlen(directory) + 1);
+    return true;
+}
+
+static bool pro_receiver_route(const struct pair_epoch_rollover_side *side, uint32_t epoch, struct pair_epoch *out)
+{
+    char path[PAIR_PATH_MAX + 32], text[PRR_TEXT_MAX];
+    size_t length = 0;
+    struct json_value route = {0};
+    memset(out, 0, sizeof(*out));
+    out->epoch = epoch;
+    int n = snprintf(out->dir, sizeof(out->dir), "%s/%s-e%u", side->state_dir, side->peer, (unsigned)epoch);
+    if (n < 0 || (size_t)n >= sizeof(out->dir) || snprintf(path, sizeof(path), "%s/receiver.json", out->dir) >= (int)sizeof(path))
+        return false;
+    bool ok = zcl_native_device_host_input_file_read(path, text, sizeof(text), &length) &&
+              json_read(&route, text, length) && route.type == JSON_OBJ && pro_receiver_keys(&route, epoch, out) &&
+              pro_json_u16(&route, "target_port", &out->target_port) && pro_json_u16(&route, "listen_port", &out->route_port);
+    if (ok) memcpy(out->client, side->peer, strlen(side->peer) + 1);
+    json_free(&route);
+    return ok;
+}
+
+static bool pro_side_valid(const struct pair_epoch_rollover_side *side, uint64_t now)
+{
+    return side && now && pair_path_ok(side->state_dir) && pair_name_ok(side->peer) &&
+           (side->role == PAIR_EPOCH_ROLLOVER_CLIENT || side->role == PAIR_EPOCH_ROLLOVER_RECEIVER);
+}
+
+static enum pair_epoch_rollover_status pro_current_secret(const struct device_identity *identity,
+    const struct pair_epoch_rollover_side *side, uint64_t now, struct prr_current *out)
+{
+    struct device_pairing_store store;
+    struct device_pairing_guard guard = {0};
+    struct device_pairing_psk_snapshot snapshot = {0};
+    bool ok = device_identity_pair_store(identity, out->ep.peer_key, &store).ok &&
+              db_device_pairing_inspect(&store, out->ep.peer_key, &out->ep.row, out->ep.root) &&
+              !memcmp(out->ep.root, out->ep.cfg_root, 32);
+    enum pair_epoch_rollover_status status = PAIR_ROLLOVER_STATE;
+    if (ok && (out->ep.row.revoked_at || out->ep.row.expires_at <= now)) status = PAIR_ROLLOVER_EXPIRED;
+    else if (ok) {
+        enum device_pairing_host_direction direction = side->role == PAIR_EPOCH_ROLLOVER_CLIENT ?
+            DEVICE_PAIRING_HOST_OUTBOUND : DEVICE_PAIRING_HOST_INBOUND;
+        ok = device_pairing_psk_snapshot_acquire(&store, out->ep.peer_key, out->ep.root, now, direction,
+                                                 out->ep.target_port, &guard, &snapshot);
+        if (ok) {
+            memcpy(out->local_key, identity->public_key, 32);
+            memcpy(out->secret, snapshot.secret, 32);
+            out->ep.row = snapshot.row;
+            status = PAIR_ROLLOVER_OK;
+        }
+    }
+    device_pairing_guard_release(&guard);
+    device_pairing_psk_snapshot_destroy(&snapshot);
+    return status;
+}
+
+static enum pair_epoch_rollover_status pro_current_load(const struct pair_epoch_rollover_side *side,
+    uint32_t epoch, uint64_t now, struct prr_current *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!pro_side_valid(side, now)) return PAIR_ROLLOVER_INPUT;
+    bool loaded = side->role == PAIR_EPOCH_ROLLOVER_CLIENT ? pair_epoch_load_meta(side->state_dir, side->peer, epoch, &out->ep)
+                                                            : pro_receiver_route(side, epoch, &out->ep);
+    if (!loaded) return PAIR_ROLLOVER_STATE;
+    struct device_identity identity = {0};
+    struct device_identity_publication_report report;
+    enum pair_epoch_rollover_status status = PAIR_ROLLOVER_STATE;
+    if (device_identity_open(&identity, out->ep.profile, false, &report).ok)
+        status = pro_current_secret(&identity, side, now, out);
+    device_identity_close(&identity);
+    if (status != PAIR_ROLLOVER_OK) memory_cleanse(out, sizeof(*out));
+    return status;
+}
+
+static void pro_psk_digest(const uint8_t secret[32], uint8_t out[32])
+{
+    static const uint8_t domain[] = "z23.device.host.psk.fingerprint.v1";
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, domain, sizeof(domain));
+    sha3_256_write(&hash, secret, 32);
+    sha3_256_finalize(&hash, out);
+    memory_cleanse(&hash, sizeof(hash));
+}
+
+static size_t pro_info(uint8_t out[416], const char *domain, const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES])
+{
+    size_t n = strlen(domain) + 1;
+    memcpy(out, domain, n);
+    memcpy(out + n, envelope, PRO_BODY);
+    memset(out + n + PRO_NEXT_CREDENTIAL, 0, PRO_NONCE - PRO_NEXT_CREDENTIAL);
+    return n + PRO_BODY;
+}
+
+static bool pro_derive(const char *domain, const uint8_t secret[32],
+    const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], uint8_t out[32])
+{
+    uint8_t info[416];
+    size_t length = pro_info(info, domain, envelope);
+    bool ok = hkdf_sha3_256(envelope + PRO_NONCE, 32, secret, 32, info, length, out, 32);
+    memory_cleanse(info, sizeof(info));
+    return ok;
+}
+
+static bool pro_next(const uint8_t current[32], const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES],
+    struct prr_next_key *out)
+{
+    memset(out, 0, sizeof(*out));
+    bool ok = pro_derive("z23.pair.epoch.rollover.psk.v1", current, envelope, out->secret) &&
+              pro_derive("z23.pair.epoch.rollover.credential.v1", out->secret, envelope, out->credential);
+    if (ok) pro_psk_digest(out->secret, out->fingerprint);
+    return ok;
+}
+
+static void pro_mac(const uint8_t secret[32], const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES],
+    const char *domain, size_t length, uint8_t out[32])
+{
+    struct hmac_sha3_256_ctx mac;
+    hmac_sha3_256_init(&mac, secret, 32);
+    hmac_sha3_256_write(&mac, (const uint8_t *)domain, strlen(domain) + 1);
+    hmac_sha3_256_write(&mac, envelope, length);
+    hmac_sha3_256_finalize(&mac, out);
+    memory_cleanse(&mac, sizeof(mac));
+}
+
+static bool pro_equal(const uint8_t a[32], const uint8_t b[32])
+{
+    uint8_t different = 0;
+    for (size_t i = 0; i < 32; ++i) different |= (uint8_t)(a[i] ^ b[i]);
+    return different == 0;
+}
+
+static bool pro_route_text(const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], char out[64])
+{
+    size_t n = 0;
+    while (n < 64 && envelope[PRO_ROUTE + n]) ++n;
+    if (!n || n >= 64) return false;
+    for (size_t i = n + 1; i < 64; ++i) if (envelope[PRO_ROUTE + i]) return false;
+    memcpy(out, envelope + PRO_ROUTE, n + 1);
+    return true;
+}
+
+static bool pro_nonce_ok(const uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES])
+{
+    uint8_t any = 0;
+    for (size_t i = 0; i < 32; ++i) any |= envelope[PRO_NONCE + i];
+    return any != 0;
+}
+
+static bool pro_epoch_shape(const uint8_t *envelope)
+{
+    uint32_t from = zcl_read_u32_le(envelope + PRO_FROM), to = zcl_read_u32_le(envelope + PRO_TO);
+    return from && from < UINT32_MAX && to == from + 1 && zcl_read_u64_le(envelope + PRO_NEXT_KEY) >= 2;
+}
+
+static bool pro_time_shape(const uint8_t *envelope)
+{
+    uint64_t issued = zcl_read_u64_le(envelope + PRO_ISSUED);
+    uint64_t current = zcl_read_u64_le(envelope + PRO_CURRENT_EXPIRY);
+    uint64_t next = zcl_read_u64_le(envelope + PRO_NEXT_EXPIRY);
+    uint64_t overlap = zcl_read_u64_le(envelope + PRO_OVERLAP);
+    return issued && current > issued && next >= current && next - issued >= PAIR_EPOCH_ROLLOVER_MIN_TTL_S &&
+           overlap > issued && overlap <= current && overlap - issued <= PAIR_EPOCH_ROLLOVER_OVERLAP_S;
+}
+
+static bool pro_shape(const uint8_t *envelope, size_t length)
+{
+    if (!envelope || length != PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES || memcmp(envelope, "Z23PER01", 8)) return false;
+    char route[64];
+    return pro_epoch_shape(envelope) && pro_time_shape(envelope) && zcl_read_u16_le(envelope + PRO_TARGET) &&
+           zcl_read_u16_le(envelope + PRO_ROUTE_PORT) && pro_route_text(envelope, route) && pro_nonce_ok(envelope);
+}
+
+static enum pair_epoch_rollover_status pro_fresh(uint64_t now, const uint8_t *envelope)
+{
+    uint64_t issued = zcl_read_u64_le(envelope + PRO_ISSUED);
+    uint64_t current = zcl_read_u64_le(envelope + PRO_CURRENT_EXPIRY);
+    uint64_t next = zcl_read_u64_le(envelope + PRO_NEXT_EXPIRY);
+    uint64_t overlap = zcl_read_u64_le(envelope + PRO_OVERLAP);
+    if (!now || now >= current || now >= overlap) return PAIR_ROLLOVER_EXPIRED;
+    if ((issued > now && issued - now > 300) || (issued <= now && now - issued > PAIR_EPOCH_ROLLOVER_MAX_AGE_S) ||
+        next - now < PAIR_EPOCH_ROLLOVER_MIN_TTL_S) return PAIR_ROLLOVER_EXPIRED;
+    return PAIR_ROLLOVER_OK;
+}
+
+static void pro_current_clear(struct prr_current *current)
+{
+    memory_cleanse(current, sizeof(*current));
+}
+
+const char *pair_epoch_rollover_status_name(enum pair_epoch_rollover_status status)
+{
+    static const char *const names[] = {
+        "ok", "input", "not_due", "format", "state", "expired", "epoch", "replay",
+        "peer", "auth", "publication", "activate", "receipt"
+    };
+    return status >= PAIR_ROLLOVER_OK && status <= PAIR_ROLLOVER_RECEIPT ? names[status] : "unknown";
+}
+
+static bool pro_issue_args(const struct pair_epoch_rollover_side *side, uint64_t now, uint64_t *ttl_s,
+    const uint8_t *envelope, size_t capacity, const size_t *length)
+{
+    if (!side || side->role != PAIR_EPOCH_ROLLOVER_CLIENT || !pair_path_ok(side->state_dir) ||
+        !pair_name_ok(side->peer) || !envelope || !length || capacity < PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES ||
+        !now || now > UINT64_MAX - UINT64_C(2592000)) return false;
+    if (!*ttl_s) *ttl_s = PAIR_EPOCH_ROLLOVER_DEFAULT_TTL_S;
+    return *ttl_s >= PAIR_EPOCH_ROLLOVER_MIN_TTL_S && *ttl_s <= UINT64_C(2592000);
+}
+
+static enum pair_epoch_rollover_status pro_issue_load(const struct pair_epoch_rollover_side *side,
+    uint64_t now, uint32_t *from, struct prr_current *current)
+{
+    uint32_t epochs[PAIR_EPOCH_LIST_MAX];
+    size_t count = pair_epoch_list(side->state_dir, side->peer, epochs, PAIR_EPOCH_LIST_MAX);
+    if (!count) return PAIR_ROLLOVER_STATE;
+    *from = epochs[count - 1];
+    if (pair_dir_max(side->state_dir, side->peer) != *from || *from == UINT32_MAX) return PAIR_ROLLOVER_EPOCH;
+    return pro_current_load(side, *from, now, current);
+}
+
+static enum pair_epoch_rollover_status pro_issue_expiry(const struct prr_current *current,
+    uint64_t now, uint64_t ttl_s, bool force, uint64_t *next_expiry)
+{
+    if (!force && current->ep.row.expires_at > now + PAIR_EPOCH_ROLLOVER_OVERLAP_S) return PAIR_ROLLOVER_NOT_DUE;
+    if (current->ep.row.host_scope.binding.psk.key_epoch == UINT64_MAX) return PAIR_ROLLOVER_EPOCH;
+    *next_expiry = now + ttl_s;
+    if (*next_expiry < current->ep.row.expires_at) *next_expiry = current->ep.row.expires_at;
+    return *next_expiry - current->ep.row.paired_at <= UINT64_C(2592000) ? PAIR_ROLLOVER_OK : PAIR_ROLLOVER_INPUT;
+}
+
+static bool pro_issue_fill(const struct prr_current *current, uint32_t from, uint64_t now,
+    uint64_t next_expiry, uint8_t *envelope, struct prr_next_key *next)
+{
+    memset(envelope, 0, PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES);
+    memcpy(envelope, "Z23PER01", 8);
+    memcpy(envelope + PRO_ROUTE, current->ep.route_id, strlen(current->ep.route_id) + 1);
+    memcpy(envelope + PRO_INITIATOR, current->local_key, 32);
+    memcpy(envelope + PRO_RESPONDER, current->ep.peer_key, 32);
+    memcpy(envelope + PRO_CREDENTIAL, current->ep.row.host_scope.binding.psk.credential_id, 32);
+    pro_psk_digest(current->secret, envelope + PRO_CURRENT_FP);
+    zcl_write_u32_le(envelope + PRO_FROM, from);
+    zcl_write_u32_le(envelope + PRO_TO, from + 1);
+    zcl_write_u64_le(envelope + PRO_NEXT_KEY, current->ep.row.host_scope.binding.psk.key_epoch + 1);
+    zcl_write_u64_le(envelope + PRO_ISSUED, now);
+    zcl_write_u64_le(envelope + PRO_CURRENT_EXPIRY, current->ep.row.expires_at);
+    zcl_write_u64_le(envelope + PRO_NEXT_EXPIRY, next_expiry);
+    uint64_t overlap = now + PAIR_EPOCH_ROLLOVER_OVERLAP_S;
+    if (overlap > current->ep.row.expires_at) overlap = current->ep.row.expires_at;
+    zcl_write_u64_le(envelope + PRO_OVERLAP, overlap);
+    zcl_write_u16_le(envelope + PRO_TARGET, current->ep.target_port);
+    zcl_write_u16_le(envelope + PRO_ROUTE_PORT, current->ep.route_port);
+    if (!rng_host_fill(envelope + PRO_NONCE, 32) || !pro_next(current->secret, envelope, next)) return false;
+    memcpy(envelope + PRO_NEXT_CREDENTIAL, next->credential, 32);
+    memcpy(envelope + PRO_NEXT_FP, next->fingerprint, 32);
+    pro_mac(current->secret, envelope, "z23.pair.epoch.rollover.mac.v1", PRO_BODY, envelope + PRO_MAC);
+    return true;
+}
+
+enum pair_epoch_rollover_status pair_epoch_rollover_issue(const struct pair_epoch_rollover_side *side,
+    uint64_t now, uint64_t ttl_s, bool force, uint8_t *envelope, size_t capacity, size_t *length)
+{
+    if (length) *length = 0;
+    if (!pro_issue_args(side, now, &ttl_s, envelope, capacity, length)) return PAIR_ROLLOVER_INPUT;
+    uint32_t from;
+    struct prr_current current;
+    enum pair_epoch_rollover_status status = pro_issue_load(side, now, &from, &current);
+    if (status != PAIR_ROLLOVER_OK) return status;
+    uint64_t next_expiry;
+    status = pro_issue_expiry(&current, now, ttl_s, force, &next_expiry);
+    struct prr_next_key next = {0};
+    if (status == PAIR_ROLLOVER_OK) {
+        if (pro_issue_fill(&current, from, now, next_expiry, envelope, &next)) *length = PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES;
+        else status = PAIR_ROLLOVER_STATE;
+    }
+    memory_cleanse(&next, sizeof(next));
+    pro_current_clear(&current);
+    if (status != PAIR_ROLLOVER_OK) memory_cleanse(envelope, PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES);
+    return status;
+}
+
+static bool pro_peer_binding(const struct pair_epoch_rollover_side *side, const uint8_t *envelope,
+    const struct prr_current *current)
+{
+    char route[64];
+    (void)pro_route_text(envelope, route);
+    bool client = side->role == PAIR_EPOCH_ROLLOVER_CLIENT;
+    const uint8_t *local = envelope + (client ? PRO_INITIATOR : PRO_RESPONDER);
+    const uint8_t *peer = envelope + (client ? PRO_RESPONDER : PRO_INITIATOR);
+    return !strcmp(route, current->ep.route_id) && !memcmp(local, current->local_key, 32) &&
+           !memcmp(peer, current->ep.peer_key, 32);
+}
+
+static bool pro_epoch_binding(const uint8_t *envelope, const struct prr_current *current)
+{
+    uint64_t old_key = current->ep.row.host_scope.binding.psk.key_epoch;
+    return !memcmp(envelope + PRO_CREDENTIAL, current->ep.row.host_scope.binding.psk.credential_id, 32) &&
+           zcl_read_u64_le(envelope + PRO_CURRENT_EXPIRY) == current->ep.row.expires_at && old_key != UINT64_MAX &&
+           zcl_read_u64_le(envelope + PRO_NEXT_KEY) == old_key + 1 &&
+           zcl_read_u16_le(envelope + PRO_TARGET) == current->ep.target_port &&
+           zcl_read_u16_le(envelope + PRO_ROUTE_PORT) == current->ep.route_port;
+}
+
+static bool pro_crypto_binding(const uint8_t *envelope, const struct prr_current *current, struct prr_next_key *next)
+{
+    uint8_t current_fp[32], mac[32];
+    pro_psk_digest(current->secret, current_fp);
+    pro_mac(current->secret, envelope, "z23.pair.epoch.rollover.mac.v1", PRO_BODY, mac);
+    bool ok = pro_equal(current_fp, envelope + PRO_CURRENT_FP) && pro_equal(mac, envelope + PRO_MAC) &&
+              pro_next(current->secret, envelope, next) &&
+              memcmp(next->credential, current->ep.row.host_scope.binding.psk.credential_id, 32) != 0 &&
+              pro_equal(next->credential, envelope + PRO_NEXT_CREDENTIAL) && pro_equal(next->fingerprint, envelope + PRO_NEXT_FP);
+    memory_cleanse(current_fp, sizeof(current_fp));
+    memory_cleanse(mac, sizeof(mac));
+    return ok;
+}
+
+static enum pair_epoch_rollover_status pro_authenticate(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, size_t length, struct prr_current *current, struct prr_next_key *next)
+{
+    memset(current, 0, sizeof(*current));
+    memset(next, 0, sizeof(*next));
+    if (!pro_shape(envelope, length)) return PAIR_ROLLOVER_FORMAT;
+    enum pair_epoch_rollover_status status = pro_fresh(now, envelope);
+    if (status != PAIR_ROLLOVER_OK) return status;
+    status = pro_current_load(side, zcl_read_u32_le(envelope + PRO_FROM), now, current);
+    if (status != PAIR_ROLLOVER_OK) return status;
+    if (!pro_peer_binding(side, envelope, current)) status = PAIR_ROLLOVER_PEER;
+    else if (!pro_epoch_binding(envelope, current)) status = PAIR_ROLLOVER_EPOCH;
+    else if (!pro_crypto_binding(envelope, current, next)) status = PAIR_ROLLOVER_AUTH;
+    if (status != PAIR_ROLLOVER_OK) {
+        pro_current_clear(current);
+        memory_cleanse(next, sizeof(*next));
+    }
+    return status;
+}
+
+static bool pro_paths(const struct pair_epoch_rollover_side *side, const uint8_t *envelope,
+    char *stage, char *final, size_t capacity)
+{
+    char nonce[65];
+    zcl_hex_encode(envelope + PRO_NONCE, 32, nonce);
+    int a = snprintf(stage, capacity, "%s/.rollover-%s-%u-%s", side->state_dir, side->peer,
+                     (unsigned)zcl_read_u32_le(envelope + PRO_TO), nonce);
+    int b = snprintf(final, capacity, "%s/%s-e%u", side->state_dir, side->peer,
+                     (unsigned)zcl_read_u32_le(envelope + PRO_TO));
+    return a >= 0 && (size_t)a < capacity && b >= 0 && (size_t)b < capacity;
+}
+
+static bool pro_next_route(const char *old, uint32_t from, uint32_t to, char out[64])
+{
+    char suffix[16];
+    int n = snprintf(suffix, sizeof(suffix), "e%u", (unsigned)from);
+    size_t length = strlen(old);
+    if (n <= 0 || length <= (size_t)n || strcmp(old + length - (size_t)n, suffix)) return false;
+    size_t base = length - (size_t)n;
+    int written = snprintf(out + base, 64 - base, "e%u", (unsigned)to);
+    if (base >= 64 || written < 0 || (size_t)written >= 64 - base) return false;
+    memcpy(out, old, base);
+    return true;
+}
+
+static bool pro_route_write(const struct pair_epoch_rollover_side *side, const struct prr_current *current,
+    const char *stage, const char *final, uint32_t to, const uint8_t root[32])
+{
+    const char *name = side->role == PAIR_EPOCH_ROLLOVER_CLIENT ? "client.json" : "receiver.json";
+    char path[PAIR_PATH_MAX + 32], old_text[PRR_TEXT_MAX], text[PRR_TEXT_MAX], profile[PAIR_PATH_MAX];
+    char next_route[64] = {0};
+    size_t length = 0;
+    struct json_value old = {0};
+    int n = snprintf(path, sizeof(path), "%s/%s", current->ep.dir, name);
+    bool ok = n > 0 && (size_t)n < sizeof(path) && snprintf(profile, sizeof(profile), "%s/profile", final) < (int)sizeof(profile) &&
+              pro_next_route(current->ep.route_id, current->ep.epoch, to, next_route) &&
+              zcl_native_device_host_input_file_read(path, old_text, sizeof(old_text), &length) &&
+              json_read(&old, old_text, length) && old.type == JSON_OBJ &&
+              prr_rebind(&old, profile, current->ep.peer_key, root, next_route, text, sizeof(text));
+    json_free(&old);
+    return ok && prr_write_checked(stage, name, text, side->role == PAIR_EPOCH_ROLLOVER_RECEIVER);
+}
+
+static bool pro_rotate(const char *stage, const struct prr_current *current, const uint8_t *envelope,
+    const struct prr_next_key *next, uint64_t now, uint8_t root[32], struct device_pairing_psk_publication *report)
+{
+    char profile[PAIR_PATH_MAX];
+    struct device_identity identity = {0};
+    struct device_identity_publication_report publication;
+    struct device_pairing_store store;
+    struct db_device_pairing row = current->ep.row, found;
+    uint8_t old_root[32], proposal[32];
+    snprintf(profile, sizeof(profile), "%s/profile", stage);
+    bool ok = device_identity_open(&identity, profile, false, &publication).ok &&
+              device_identity_pair_store(&identity, current->ep.peer_key, &store).ok &&
+              db_device_pairing_inspect(&store, current->ep.peer_key, &found, old_root) &&
+              !memcmp(old_root, current->ep.root, 32) && !memcmp(found.host_scope.binding.psk.credential_id,
+                  current->ep.row.host_scope.binding.psk.credential_id, 32);
+    row.expires_at = zcl_read_u64_le(envelope + PRO_NEXT_EXPIRY);
+    memcpy(row.host_scope.binding.psk.credential_id, next->credential, 32);
+    row.host_scope.binding.psk.key_epoch = zcl_read_u64_le(envelope + PRO_NEXT_KEY);
+    if (ok) ok = device_pairing_host_proposal_root(&row, proposal) &&
+                 db_device_pairing_rotate_host_psk(&store, &row, next->secret, proposal, old_root, now, report) &&
+                 db_device_pairing_inspect(&store, current->ep.peer_key, &found, root) &&
+                 found.expires_at == row.expires_at && !memcmp(found.host_scope.binding.psk.credential_id, next->credential, 32);
+    device_identity_close(&identity);
+    memory_cleanse(&row, sizeof(row));
+    return ok;
+}
+
+static bool pro_sync_directory(const char *directory)
+{
+    int fd = open(directory, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    bool ok = fd >= 0 && fsync(fd) == 0;
+    return (fd < 0 || close(fd) == 0) && ok;
+}
+
+static bool pro_receipt(const struct pair_epoch_rollover_side *side, const struct prr_current *installed,
+    const uint8_t *envelope, uint8_t digest_out[32])
+{
+    struct authority_receipt_header header = {0};
+    struct sha3_256_ctx hash;
+    char name[96], final_path[PAIR_PATH_MAX + 96];
+    snprintf(header.schema, sizeof(header.schema), "z23.device.pair.rollover.v1");
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, envelope, PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES);
+    sha3_256_finalize(&hash, header.artifact_digest);
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, envelope + PRO_ROUTE, 64);
+    sha3_256_write(&hash, envelope + PRO_FROM, 8);
+    sha3_256_finalize(&hash, header.context_anchor);
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, installed->ep.root, 32);
+    sha3_256_write(&hash, envelope + PRO_NEXT_FP, 32);
+    sha3_256_write(&hash, envelope + PRO_NEXT_EXPIRY, 16);
+    sha3_256_finalize(&hash, header.detail_digest);
+    snprintf(name, sizeof(name), "rollover-%s-%s-e%u.receipt", installed->ep.client, side->peer, installed->ep.epoch);
+    if (!authority_receipt_header_seal_and_write(&header, side->state_dir, name, final_path, sizeof(final_path))) return false;
+    memcpy(digest_out, header.receipt_digest, 32);
+    return true;
+}
+
+static void pro_result_fill(struct pair_epoch_rollover_result *result, const struct prr_next_key *next,
+    const uint8_t *envelope)
+{
+    result->epoch = zcl_read_u32_le(envelope + PRO_TO);
+    result->previous_epoch = zcl_read_u32_le(envelope + PRO_FROM);
+    result->expires_at = zcl_read_u64_le(envelope + PRO_NEXT_EXPIRY);
+    result->overlap_until = zcl_read_u64_le(envelope + PRO_OVERLAP);
+    zcl_hex_encode(next->fingerprint, 8, result->psk_fingerprint);
+}
+
+static enum pair_epoch_rollover_status pro_apply_preflight(const struct pair_epoch_rollover_side *side,
+    const uint8_t *envelope, char stage[PAIR_PATH_MAX], char final[PAIR_PATH_MAX])
+{
+    uint32_t from = zcl_read_u32_le(envelope + PRO_FROM), to = zcl_read_u32_le(envelope + PRO_TO);
+    uint32_t maximum = pair_dir_max(side->state_dir, side->peer);
+    if (maximum >= to) return PAIR_ROLLOVER_REPLAY;
+    if (maximum != from) return PAIR_ROLLOVER_EPOCH;
+    if (!pro_paths(side, envelope, stage, final, PAIR_PATH_MAX)) return PAIR_ROLLOVER_INPUT;
+    return access(final, F_OK) == 0 || access(stage, F_OK) == 0 ? PAIR_ROLLOVER_REPLAY : PAIR_ROLLOVER_OK;
+}
+
+static enum pair_epoch_rollover_status pro_apply_stage(const struct pair_epoch_rollover_side *side,
+    const struct prr_current *current, const uint8_t *envelope, const struct prr_next_key *next,
+    uint64_t now, const char *stage, const char *final, uint8_t root[32], struct pair_epoch_rollover_result *result)
+{
+    if (!pair_epoch_stage_clone(current->ep.dir, stage)) {
+        pair_epoch_stage_remove(stage);
+        return PAIR_ROLLOVER_PUBLICATION;
+    }
+    struct device_pairing_psk_publication publication = {0};
+    uint32_t to = zcl_read_u32_le(envelope + PRO_TO);
+    if (!pro_rotate(stage, current, envelope, next, now, root, &publication) ||
+        !pro_route_write(side, current, stage, final, to, root)) {
+        if (!publication.mutation_attempted) pair_epoch_stage_remove(stage);
+        else memcpy(result->staging_dir, stage, strlen(stage) + 1);
+        return PAIR_ROLLOVER_PUBLICATION;
+    }
+    if (rename(stage, final) != 0) {
+        memcpy(result->staging_dir, stage, strlen(stage) + 1);
+        return PAIR_ROLLOVER_ACTIVATE;
+    }
+    result->applied = true;
+    return pro_sync_directory(side->state_dir) ? PAIR_ROLLOVER_OK : PAIR_ROLLOVER_ACTIVATE;
+}
+
+static enum pair_epoch_rollover_status pro_apply_finish(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, const struct prr_next_key *next,
+    const uint8_t root[32], struct pair_epoch_rollover_result *result)
+{
+    struct prr_current installed;
+    enum pair_epoch_rollover_status status = pro_current_load(side, zcl_read_u32_le(envelope + PRO_TO), now, &installed);
+    if (status != PAIR_ROLLOVER_OK || memcmp(installed.ep.root, root, 32) || !pro_equal(installed.secret, next->secret))
+        status = PAIR_ROLLOVER_ACTIVATE;
+    if (status == PAIR_ROLLOVER_OK) {
+        pro_result_fill(result, next, envelope);
+        result->receipt_written = pro_receipt(side, &installed, envelope, result->receipt_digest);
+        if (!result->receipt_written) status = PAIR_ROLLOVER_RECEIPT;
+        else pro_mac(next->secret, envelope, "z23.pair.epoch.rollover.ack.v1",
+                     PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES, result->acknowledgement);
+    }
+    pro_current_clear(&installed);
+    return status;
+}
+
+enum pair_epoch_rollover_status pair_epoch_rollover_verify_apply(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, size_t length, struct pair_epoch_rollover_result *result)
+{
+    if (!result) return PAIR_ROLLOVER_INPUT;
+    memset(result, 0, sizeof(*result));
+    struct prr_current current;
+    struct prr_next_key next;
+    enum pair_epoch_rollover_status status = pro_authenticate(side, now, envelope, length, &current, &next);
+    if (status != PAIR_ROLLOVER_OK) return status;
+    char stage[PAIR_PATH_MAX] = {0}, final[PAIR_PATH_MAX] = {0};
+    uint8_t root[32];
+    status = pro_apply_preflight(side, envelope, stage, final);
+    if (status == PAIR_ROLLOVER_OK) {
+        result->mutation_attempted = true;
+        status = pro_apply_stage(side, &current, envelope, &next, now, stage, final, root, result);
+    }
+    if (status == PAIR_ROLLOVER_OK) status = pro_apply_finish(side, now, envelope, &next, root, result);
+    memory_cleanse(&next, sizeof(next));
+    pro_current_clear(&current);
+    return status;
+}
+
+enum pair_epoch_rollover_status pair_epoch_rollover_ack_verify(const struct pair_epoch_rollover_side *side,
+    uint64_t now, const uint8_t *envelope, size_t length, const uint8_t acknowledgement[32])
+{
+    if (!acknowledgement) return PAIR_ROLLOVER_INPUT;
+    struct prr_current current;
+    struct prr_next_key next;
+    enum pair_epoch_rollover_status status = pro_authenticate(side, now, envelope, length, &current, &next);
+    if (status == PAIR_ROLLOVER_OK) {
+        uint8_t expected[32];
+        pro_mac(next.secret, envelope, "z23.pair.epoch.rollover.ack.v1", PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES, expected);
+        if (!pro_equal(expected, acknowledgement)) status = PAIR_ROLLOVER_AUTH;
+        memory_cleanse(expected, sizeof(expected));
+    }
+    memory_cleanse(&next, sizeof(next));
+    pro_current_clear(&current);
+    return status;
 }
 #else
 typedef int native_pair_renew_run_unsupported_on_windows;
