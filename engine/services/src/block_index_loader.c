@@ -17,6 +17,9 @@
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE 1
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "platform/time_compat.h"
 #include "platform/read_mapping.h"
@@ -793,9 +796,9 @@ static void bil_flat_arena_register(struct main_state *ms,
  * none is needed. Because registration happens only for a CANONICAL,
  * FILE-MAPPED arena, the anonymous zcl_calloc fallback is structurally
  * invisible here: the call is a no-op for a fallback arena, never an
- * madvise over anonymous memory. Shared-file semantics give the dropped
- * entries the residency-drop guarantee the fixture proves: they read
- * back identically on refault and dirty pages keep their writes.
+ * madvise over anonymous memory. The shared mapping preserves dirty
+ * writes. Linux drops page-table residency. Darwin marks the pages
+ * inactive for reclamation, which can happen after the advice returns.
  *
  * Callable repeatedly — a later call re-ages pages re-faulted since the
  * last one. Returns the advised byte count, or 0 for another owner, a
@@ -807,10 +810,12 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
     if (!ms || ms != g_bil_flat_arena_owner || !g_bil_flat_arena_base ||
         !g_bil_flat_arena_bytes || window_bytes >= g_bil_flat_arena_bytes)
         return 0;
-#if defined(__linux__)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(MADV_DONTNEED)
     size_t cold_bytes = g_bil_flat_arena_bytes - window_bytes;
     long page = sysconf(_SC_PAGESIZE);
-    size_t page_size = page > 0 ? (size_t)page : 4096;
+    if (page <= 0)
+        return 0;
+    size_t page_size = (size_t)page;
     cold_bytes -= cold_bytes % page_size; /* whole pages only */
     if (!cold_bytes)
         return 0;
@@ -830,22 +835,19 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
 #endif
 }
 
-/* Paced re-aging baselines. Start "due immediately" (height -1)
- * so the FIRST call ages — the boot-time SERVICES_RUNNING pass and every
- * later maintenance pass go through this one entry point. Plain (non-
- * atomic) by contract: the only runtime callers are the boot composition's
- * single re-age worker, and the boot-time pass runs BEFORE that worker
- * spawns, so the two never overlap. */
-size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
-                                    int64_t now_ms, size_t window_bytes)
+/* The first pass is due immediately (height -1). The boot-time pass runs
+ * before the single maintenance worker starts, so both use the same
+ * plain baselines without overlapping. */
+size_t block_index_flat_periodic_reage(struct main_state *ms, int tip_height,
+                                      int64_t now_ms, size_t window_bytes)
 {
     if (g_bil_flat_arena_owner && ms != g_bil_flat_arena_owner)
+        return 0;
+    if (tip_height < 0 || now_ms < g_bil_flat_reage_last_ms)
         return 0;
     if (g_bil_flat_reage_last_height >= 0 &&
         now_ms - g_bil_flat_reage_last_ms <
         (int64_t)BLOCK_INDEX_ARENA_REAGE_SECONDS * 1000)
-        return 0;
-    if (tip_height < 0 || tip_height == g_bil_flat_reage_last_height)
         return 0;
     size_t aged = block_index_flat_age_arena_pages(ms, window_bytes);
     /* Advance the baselines even when the age no-ops (anonymous fallback
@@ -854,6 +856,14 @@ size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
     g_bil_flat_reage_last_ms = now_ms;
     g_bil_flat_reage_last_height = tip_height;
     return aged;
+}
+
+size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
+                                    int64_t now_ms, size_t window_bytes)
+{
+    if (tip_height == g_bil_flat_reage_last_height)
+        return 0;
+    return block_index_flat_periodic_reage(ms, tip_height, now_ms, window_bytes);
 }
 
 /* ── File-backed load arena ────────────────────────────────

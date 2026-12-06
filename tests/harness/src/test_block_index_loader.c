@@ -1677,6 +1677,34 @@ static bool bil_reage_pages_dropped(size_t before, size_t after)
     return before != (size_t)-1 && after != (size_t)-1 && after < before;
 }
 
+static int bil_reage_idle_tip_case(struct main_state *ms, const void *base,
+                                  size_t bytes, size_t window, int height,
+                                  int64_t last_ms)
+{
+    int failures = 0;
+    unsigned char *snapshot = base && bytes ? malloc(bytes) : NULL;
+    BIL_CHECK("bil: idle-tip refault fixture has a byte snapshot", snapshot);
+    if (!snapshot)
+        return failures;
+
+    memcpy(snapshot, base, bytes);
+    size_t before = bil_test_present_pages(base, bytes);
+    int64_t due_ms = last_ms + (int64_t)BLOCK_INDEX_ARENA_REAGE_SECONDS * 1000;
+    size_t early = block_index_flat_periodic_reage(ms, height, due_ms - 1,
+                                                  window);
+    size_t aged = block_index_flat_periodic_reage(ms, height, due_ms, window);
+    size_t after = bil_test_present_pages(base, bytes);
+    BIL_CHECK("bil: periodic re-age waits for the full interval", early == 0);
+    BIL_CHECK("bil: periodic re-age drops cold pages at an unchanged tip",
+              aged > 0 && bil_reage_pages_dropped(before, after));
+    BIL_CHECK("bil: idle-tip refault preserves every arena byte",
+              memcmp(snapshot, base, bytes) == 0);
+    BIL_CHECK("bil: periodic re-age shares pacing with height-gated re-age",
+              bil_test_paced_reage(ms, height + 1, due_ms + 1, window) == 0);
+    free(snapshot);
+    return failures;
+}
+
 static bool bil_reage_reregister_case(struct main_state *source,
                                       struct main_state *old_owner,
                                       int height, int64_t now_ms,
@@ -1822,6 +1850,9 @@ static int bil_flat_arena_reage_case(void)
         BIL_CHECK("bil: entries and pprev links survive the second pass",
                   bil_test_age_entries_ok(loaded, first, tip, chain_n,
                                           &ms, &ms2));
+        failures += bil_reage_idle_tip_case(&ms2, first, arena_bytes,
+                                           window_bytes, fake_height,
+                                           fake_clock_ms);
         BIL_CHECK("bil: replacement canonical arena gets a fresh first pass",
                   bil_reage_reregister_case(&ms, &ms2, fake_height,
                                             fake_clock_ms + 1, chain_n, page_size));

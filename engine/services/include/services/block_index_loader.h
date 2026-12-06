@@ -152,12 +152,9 @@ struct zcl_result load_block_index_flat_bounded(const char *datadir, struct main
 /* Age the successful canonical file-backed load arena: advise
  * MADV_DONTNEED over the cold prefix below the newest `window_bytes` and
  * keep that tip window resident. The arena is height-ascending, so the
- * cold prefix is the oldest blocks' entries; dropped entries read back
- * identically on refault and dirty pages keep their writes (the mapping
- * and entries stay valid; shared-file semantics make the advise a pure
- * residency drop). Callable repeatedly — the boot composition's paced
- * re-age worker calls it again each time the tip height has advanced,
- * so walks' re-faults are dropped again. The owner pointer IS the
+ * cold prefix is the oldest blocks' entries. The shared mapping preserves
+ * writes and entries read back identically on refault. The boot worker
+ * repeats the advice after each elapsed interval. The owner pointer is the
  * guard: g_bil_flat_arena_* are written only by the boot-time flat load
  * (bil_flat_arena_register), before any caller of this entry point can
  * exist, so a foreign main_state — or a call on an anonymous fallback
@@ -173,14 +170,12 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
  * when at least this many seconds elapsed since the last one. */
 #define BLOCK_INDEX_ARENA_REAGE_SECONDS 300
 
-/* Paced periodic re-aging, the boot composition's maintenance-tick entry:
+/* Paced re-aging with a height-change requirement:
  * age only when BOTH guards hold — at least BLOCK_INDEX_ARENA_REAGE_SECONDS
  * elapsed since the last pass (idle-time cadence), AND `tip_height`
- * advanced since it (new blocks are what grow the resident set again:
- * their inserts fault fresh arena entries and walks pull neighbours in).
+ * changed since it. Both re-age entry points share the same baselines.
  * The baselines are loader-owned and start "due immediately" (clock 0,
- * height -1), so the FIRST call ages — the boot-time SERVICES_RUNNING
- * pass and every later pass go through this one entry point. The
+ * height -1), so the first valid pass is due immediately. The
  * baselines advance even when the age itself no-ops (anonymous fallback
  * arena): they ARE the pace. Callers are the boot composition's single
  * re-age worker (the boot-time pass runs before the worker spawns), so
@@ -188,6 +183,11 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
  * when paced out or when the underlying age is a no-op. */
 size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
                                     int64_t now_ms, size_t window_bytes);
+
+/* Maintenance tick and initial boot pass. Requires a valid tip and uses
+ * the shared time gate, including after scans at an unchanged tip. */
+size_t block_index_flat_periodic_reage(struct main_state *ms, int tip_height,
+                                      int64_t now_ms, size_t window_bytes);
 
 /* Private rows are owned until all users of the state have detached and the
  * state is freed. An escaped public ancestry must be promoted before linking;

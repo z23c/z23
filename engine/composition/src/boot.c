@@ -986,11 +986,9 @@ static struct zcl_result sr_network_ready(void *ctx)
         return ZCL_ERR(-1, "network boundary reached without a connman");
     return ZCL_OK;
 }
-// supervisor-ok:paced-arena-reage — registry-owned 5 s-tick worker; exits on the shutdown flag and is joined by the registry; its only periodic work is the loader's paced re-age below, so no resident domain loop needs a liveness contract.
-/* The SERVICES_RUNNING age runs once per boot and every later pprev/pskip
- * walk re-faults the dropped cold prefix — without a repeat, steady-state
- * RSS climbs right back — so the worker re-invokes the loader's paced
- * entry point (guards live with its baselines). */
+// supervisor-ok:paced-arena-reage - registry-owned 5 s-tick worker; exits on the shutdown flag and is joined by the registry.
+/* Deep pprev/pskip walks can re-fault the cold prefix after boot.
+ * The worker renews the advice on the loader's elapsed-time cadence. */
 static _Atomic bool g_arena_reage_worker_live;
 
 static void *arena_reage_main(void *arg)
@@ -1000,7 +998,7 @@ static void *arena_reage_main(void *arg)
         struct timespec ts = { .tv_sec = 5, .tv_nsec = 0 };
         nanosleep(&ts, NULL);
         if (!thread_registry_shutdown_requested())
-            (void)block_index_flat_paced_reage(
+            (void)block_index_flat_periodic_reage(
                 &g_state, active_chain_height(&g_state.chain_active),
                 boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
     }
@@ -1015,9 +1013,9 @@ static struct zcl_result sr_services_running(void *ctx)
      * keep the newest blocks' tip window hot and drop the ~700 MB cold
      * prefix (kernel-reclaimable); self-guarding no-op for the anonymous
      * fallback arena. Also the paced re-age baseline: the worker above
-     * repeats it whenever block_index_flat_paced_reage's guards hold, so
-     * later walks' re-faults are dropped again, not climbed into RSS. */
-    (void)block_index_flat_paced_reage(
+     * repeats it on an elapsed-time cadence even at an unchanged tip,
+     * so later full-chain scans can be followed by another release. */
+    (void)block_index_flat_periodic_reage(
         &g_state, active_chain_height(&g_state.chain_active),
         boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
     bool live = false;
