@@ -67,6 +67,50 @@ static const char zf_page_style[] =
     "<button id=request disabled>Request Testnet ZCT</button></form><p id=message role=status></p></section>"
     "<section><h2>Recent drips</h2><ul id=recent><li class=muted>No drips yet.</li></ul></section></main>";
 
+/* SHA-256 compression over padded ASCII, with scratch reused across nonce attempts. */
+static const char zf_page_pow[] =
+    "<script>'use strict';"
+    "const zf_k=new Uint32Array(["
+    "0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,"
+    "0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,"
+    "0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,"
+    "0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,"
+    "0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,"
+    "0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,"
+    "0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,"
+    "0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);"
+    "const zf_initial=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,"
+    "0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);"
+    "const zf_rotr=(x,n)=>(x>>>n)|(x<<(32-n));"
+    "function zf_sha256(input,length,w,state){state.set(zf_initial);"
+    "for(let offset=0;offset<length;offset+=64){"
+    "for(let i=0;i<16;i++)w[i]=input.getUint32(offset+i*4);"
+    "for(let i=16;i<64;i++){const x=w[i-15],y=w[i-2];"
+    "w[i]=w[i-16]+(zf_rotr(x,7)^zf_rotr(x,18)^(x>>>3))+w[i-7]+(zf_rotr(y,17)^zf_rotr(y,19)^(y>>>10))}"
+    "let a=state[0],b=state[1],c=state[2],d=state[3],e=state[4],f=state[5],g=state[6],h=state[7];"
+    "for(let i=0;i<64;i++){"
+    "const t1=h+(zf_rotr(e,6)^zf_rotr(e,11)^zf_rotr(e,25))+((e&f)^(~e&g))+zf_k[i]+w[i];"
+    "const t2=(zf_rotr(a,2)^zf_rotr(a,13)^zf_rotr(a,22))+((a&b)^(a&c)^(b&c));"
+    "h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0}"
+    "state[0]+=a;state[1]+=b;state[2]+=c;state[3]+=d;state[4]+=e;state[5]+=f;state[6]+=g;state[7]+=h}}"
+    "async function zf_solve(challenge,address,bits,deadline){"
+    "const prefix=challenge+':'+address+':';"
+    "if(address.length>96||/[^ -~]/.test(prefix))throw Error('Enter a testnet address.');"
+    "const bytes=new Uint8Array(192),input=new DataView(bytes.buffer);"
+    "const w=new Uint32Array(64),state=new Uint32Array(8);"
+    "for(let i=0;i<prefix.length;i++)bytes[i]=prefix.charCodeAt(i);"
+    "for(let nonce=0;performance.now()<deadline;){"
+    "const sliceEnd=Math.min(performance.now()+12,deadline);"
+    "do{for(let i=0;i<256;i++,nonce++){const decimal=String(nonce);"
+    "const end=prefix.length+decimal.length,length=Math.ceil((end+9)/64)*64;"
+    "for(let j=0;j<decimal.length;j++)bytes[prefix.length+j]=decimal.charCodeAt(j);"
+    "bytes.fill(0,end,length);bytes[end]=128;input.setUint32(length-4,end*8);"
+    "zf_sha256(input,length,w,state);if(Math.clz32(state[0])>=bits)return nonce}"
+    "}while(performance.now()<sliceEnd);"
+    "await new Promise(resolve=>setTimeout(resolve,0))}"
+    "throw Error('The rate-limit challenge expired. Try again.')}"
+    "</script>";
+
 static const char zf_page_script[] =
     "<script>'use strict';const el=id=>document.getElementById(id);"
     "let until=null,live=false,sending=false,loading=false;"
@@ -90,8 +134,16 @@ static const char zf_page_script[] =
     "put('balance',s.ok?zct(s.balance_zct):'—');put('drip',zct(s.drip_zct));recent(s.recent_drips);"
     "}catch{live=false;put('badge','Unavailable');el('badge').classList.remove('live')}finally{loading=false;tick()}}"
     "el('form').addEventListener('submit',async e=>{e.preventDefault();if(!live||sending)return;"
-    "sending=true;tick();put('message','Requesting testnet ZCT…');try{const r=await fetch('/drip',"
-    "{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:el('address').value})});"
+    "sending=true;tick();put('message','Requesting challenge…');"
+    "const payload={address:el('address').value};"
+    "try{const started=performance.now(),r=await fetch('/challenge',{cache:'no-store'}),c=await r.json();"
+    "if(!r.ok)throw Error(c.error);"
+    "if(c.pow_bits>0){put('message','Solving rate-limit proof…');payload.challenge=c.challenge;"
+    "payload.pow_nonce=await zf_solve(c.challenge,payload.address,c.pow_bits,started+c.expires_in*1000)}"
+    "}catch(error){put('message',error.message||'Could not get a rate-limit challenge.');"
+    "sending=false;tick();refresh();return}"
+    "put('message','Requesting testnet ZCT…');try{const r=await fetch('/drip',"
+    "{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});"
     "const d=await r.json();put('message',r.ok?'Sent. Transaction ID: '+d.txid:"
     "d.error+(d.retry_after_sec?' Retry in '+d.retry_after_sec+' seconds.':''));"
     "}catch{put('message','The faucet connection closed before it confirmed the request.')}"
@@ -178,13 +230,27 @@ static bool zf_form_octet(const char **cursor, char *out)
     return true;
 }
 
-bool zf_http_extract_address(const char *body, char *out, size_t cap)
+static const char *zf_form_field(const char *body, const char *key)
 {
-    if (*body != 'a') return zf_json_find_string(body, "address", out, cap);
-    if (strncmp(body, "address=", 8) || !cap) return false;
-    const char *p = body + 8;
+    const char *found = NULL;
+    size_t len = strlen(key);
+    for (const char *p = body; p; ) {
+        if (!strncmp(p, key, len) && p[len] == '=') {
+            if (found) return NULL;
+            found = p + len + 1;
+        }
+        p = strchr(p, '&');
+        if (p) ++p;
+    }
+    return found;
+}
+
+static bool zf_form_value(const char *body, const char *key, char *out, size_t cap)
+{
+    const char *p = zf_form_field(body, key);
+    if (!p || !cap) return false;
     size_t len = 0;
-    while (*p) {
+    while (*p && *p != '&') {
         if (len == cap - 1 || !zf_form_octet(&p, out + len)) return false;
         ++len;
     }
@@ -192,6 +258,34 @@ bool zf_http_extract_address(const char *body, char *out, size_t cap)
     return len > 0;
 }
 
+static bool zf_body_is_json(const char *body)
+{
+    return body[strspn(body, " \t\r\n")] == '{';
+}
+
+static bool zf_body_string(const char *body, const char *key, char *out, size_t cap)
+{
+    return zf_body_is_json(body) ? zf_json_find_string(body, key, out, cap) :
+                                  zf_form_value(body, key, out, cap);
+}
+
+bool zf_http_extract_address(const char *body, char *out, size_t cap)
+{
+    return zf_body_string(body, "address", out, cap);
+}
+
+static bool zf_body_nonce(const char *body, uint64_t *nonce)
+{
+    char digits[21];
+    if (zf_body_is_json(body)) {
+        struct zf_json value;
+        if (!zf_json_find((struct zf_json){body, strlen(body)}, "pow_nonce", &value) ||
+            !zf_copy(digits, sizeof(digits), value.data, value.len)) return false;
+    } else if (!zf_form_value(body, "pow_nonce", digits, sizeof(digits))) {
+        return false;
+    }
+    return zf_parse_u64(digits, UINT64_MAX, nonce);
+}
 static bool zf_request_header(struct zf_http_request *req, const char *line, size_t len)
 {
     struct zf_json name, value;
@@ -280,23 +374,30 @@ static const char *zf_http_reason(int code)
     }
 }
 
-static void zf_http_reply(zf_socket client, int code, const char *type, const char *body,
-                          const char *tail, const char *extra)
+static void zf_http_reply_parts(zf_socket client, int code, const char *type,
+                                const char *const parts[], size_t count, const char *extra)
 {
     char header[768];
-    size_t len = strlen(body), rest = tail ? strlen(tail) : 0;
+    size_t len = 0;
+    for (size_t i = 0; i < count; ++i) len += strlen(parts[i]);
     int n = snprintf(header, sizeof(header), "HTTP/1.1 %d %s\r\nContent-Type: %s; charset=utf-8\r\n"
                      "Content-Length: %zu\r\nConnection: close\r\nCache-Control: no-store\r\n"
                      "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                      "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
                      "script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; "
                      "frame-ancestors 'none'; base-uri 'none'\r\n%s\r\n",
-                     code, zf_http_reason(code), type, len + rest, extra ? extra : "");
+                     code, zf_http_reason(code), type, len, extra ? extra : "");
     int64_t deadline = zf_monotonic_ms() + 1000;
-    if (n > 0 && (size_t)n < sizeof(header) &&
-        zf_socket_send(client, header, (size_t)n, deadline, NULL, NULL) &&
-        zf_socket_send(client, body, len, deadline, NULL, NULL) && rest)
-        zf_socket_send(client, tail, rest, deadline, NULL, NULL);
+    if (n <= 0 || (size_t)n >= sizeof(header) ||
+        !zf_socket_send(client, header, (size_t)n, deadline, NULL, NULL)) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (!zf_socket_send(client, parts[i], strlen(parts[i]), deadline, NULL, NULL)) return;
+    }
+}
+
+static void zf_http_reply(zf_socket client, int code, const char *type, const char *body, const char *extra)
+{
+    zf_http_reply_parts(client, code, type, &body, 1, extra);
 }
 
 static void zf_http_error(zf_socket client, int status, const char *error, const char *extra)
@@ -304,7 +405,7 @@ static void zf_http_error(zf_socket client, int status, const char *error, const
     char escaped[512], body[560];
     if (!error || !zf_json_escape(error, escaped, sizeof(escaped))) strcpy(escaped, "Request failed.");
     snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", escaped);
-    zf_http_reply(client, status, "application/json", body, NULL, extra);
+    zf_http_reply(client, status, "application/json", body, extra);
 }
 
 struct zf_status_buffer { char text[8192]; size_t used; };
@@ -350,11 +451,11 @@ static bool zf_status_json(struct zf_status_buffer *buffer, const struct zf_serv
     zf_format_amount(service->drip, drip);
     const char *chain = zf_chain_is_safe_testnet(node->chain) ? node->chain : "";
     return zf_status_append(buffer, "{\"ok\":%s,\"chain\":\"%s\",\"blocks\":%" PRId64 ",\"peers\":%" PRId64
-                            ",\"balance_zct\":%s,\"drip_zct\":%s,\"launch_unix\":%" PRId64
+                            ",\"balance_zct\":%s,\"drip_zct\":%s,\"pow_bits\":%d,\"launch_unix\":%" PRId64
                             ",\"expires_unix\":%" PRId64 ",\"remaining_sec\":%" PRId64
                             ",\"countdown\":\"%s\",\"destroyed\":%s,\"recent_drips\":[",
                             zf_json_bool_word(node->ok && remaining > 0 && !service->state_error),
-                            chain, node->blocks, node->peers, balance, drip, ex->launch_unix,
+                            chain, node->blocks, node->peers, balance, drip, service->pow_bits, ex->launch_unix,
                             ex->expires_unix, remaining, countdown, zf_json_bool_word(ex->destroyed)) &&
            zf_status_recent(buffer, &service->rate);
 }
@@ -369,7 +470,7 @@ static void zf_status_route(struct zf_service *service, zf_socket client)
     zf_service_running(service);
     struct zf_status_buffer body = {0};
     if (!zf_status_json(&body, service)) zf_http_error(client, 503, "Status is unavailable.", NULL);
-    else zf_http_reply(client, 200, "application/json", body.text, NULL, NULL);
+    else zf_http_reply(client, 200, "application/json", body.text, NULL);
 }
 
 static void zf_retry_response(zf_socket client, int64_t retry)
@@ -378,7 +479,7 @@ static void zf_retry_response(zf_socket client, int64_t retry)
     snprintf(header, sizeof(header), "Retry-After: %" PRId64 "\r\n", retry);
     snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"Drip rate limit reached.\","
              "\"retry_after_sec\":%" PRId64 "}", retry);
-    zf_http_reply(client, 429, "application/json", body, NULL, header);
+    zf_http_reply(client, 429, "application/json", body, header);
 }
 
 static bool zf_http_active(struct zf_service *service, zf_socket client)
@@ -386,6 +487,75 @@ static bool zf_http_active(struct zf_service *service, zf_socket client)
     bool running = zf_service_running(service);
     if (service->expiry.destroyed) zf_http_error(client, 410, "The faucet has expired.", NULL);
     return running;
+}
+
+static struct zf_challenge *zf_challenge_slot(struct zf_service *service, int64_t now)
+{
+    for (size_t i = 0; i < ZF_CHALLENGE_SLOTS; ++i) {
+        struct zf_challenge *entry = &service->challenges[i];
+        if (entry->expires_ms <= now) return entry;
+    }
+    return NULL;
+}
+
+static void zf_challenge_route(struct zf_service *service, zf_socket client, bool cross_site)
+{
+    if (!zf_http_active(service, client)) return;
+    if (cross_site) {
+        zf_http_error(client, 403, "Cross-site challenge requests are refused.", NULL);
+        return;
+    }
+    int64_t now = zf_monotonic_ms();
+    struct zf_challenge *entry = service->pow_bits ? zf_challenge_slot(service, now) : NULL;
+    if (service->pow_bits && now >= 0 && !entry) {
+        zf_http_error(client, 429, "All challenge slots are in use. Try again shortly.", NULL);
+        return;
+    }
+    char token[ZF_CHALLENGE_CAP], body[128];
+    if (now < 0 || !zf_challenge_generate(token)) {
+        zf_http_error(client, 503, "A rate-limit challenge could not be generated.", NULL);
+        return;
+    }
+    if (entry) {
+        memcpy(entry->token, token, sizeof(token));
+        entry->expires_ms = now + ZF_CHALLENGE_TTL * 1000;
+    }
+    snprintf(body, sizeof(body), "{\"ok\":true,\"challenge\":\"%s\",\"pow_bits\":%d,\"expires_in\":%d}",
+             token, service->pow_bits, ZF_CHALLENGE_TTL);
+    zf_http_reply(client, 200, "application/json", body, NULL);
+}
+
+static bool zf_challenge_consume(struct zf_service *service, const char *token)
+{
+    int64_t now = zf_monotonic_ms();
+    if (now < 0) return false;
+    for (size_t i = 0; i < ZF_CHALLENGE_SLOTS; ++i) {
+        struct zf_challenge *entry = &service->challenges[i];
+        if (entry->expires_ms > now && !strcmp(entry->token, token)) {
+            entry->expires_ms = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool zf_drip_proof(struct zf_service *service, zf_socket client, const char *body, const char *address)
+{
+    if (!service->pow_bits) return true;
+    char token[ZF_CHALLENGE_CAP];
+    uint64_t nonce;
+    if (!zf_body_string(body, "challenge", token, sizeof(token)) || !*token) {
+        zf_http_error(client, 400, "A rate-limit challenge is required. Fetch /challenge.", NULL);
+    } else if (!zf_challenge_consume(service, token)) {
+        zf_http_error(client, 400, "Challenge is unknown, expired, or already used. Fetch a new challenge.", NULL);
+    } else if (!zf_body_nonce(body, &nonce)) {
+        zf_http_error(client, 400, "pow_nonce must be an unsigned 64-bit decimal integer.", NULL);
+    } else if (!zf_pow_verify(token, address, nonce, service->pow_bits)) {
+        zf_http_error(client, 400, "Rate-limit proof failed. Fetch a new challenge.", NULL);
+    } else {
+        return true;
+    }
+    return false;
 }
 
 static void zf_rate_failure(struct zf_service *service)
@@ -414,7 +584,7 @@ static void zf_drip_send(struct zf_service *service, zf_socket client, const cha
     }
     char body[128];
     snprintf(body, sizeof(body), "{\"ok\":true,\"txid\":\"%s\"}", txid);
-    zf_http_reply(client, 200, "application/json", body, NULL, NULL);
+    zf_http_reply(client, 200, "application/json", body, NULL);
 }
 
 static void zf_drip_route(struct zf_service *service, zf_socket client, const struct zf_http_request *req,
@@ -431,6 +601,7 @@ static void zf_drip_route(struct zf_service *service, zf_socket client, const st
         zf_http_error(client, 400, "Enter a transparent or Sapling testnet address.", NULL);
         return;
     }
+    if (!zf_drip_proof(service, client, req->body, address)) return;
     if (service->state_error) {
         zf_http_error(client, 503, "Faucet rate state is unavailable.", NULL);
         return;
@@ -441,7 +612,7 @@ static void zf_drip_route(struct zf_service *service, zf_socket client, const st
     else zf_drip_send(service, client, address, ip, now);
 }
 
-static void zf_route(struct zf_service *service, zf_socket client, const char *ip)
+void zf_http_handle(struct zf_service *service, zf_socket client, const char *ip)
 {
     struct zf_http_request req = {0};
     if (!zf_request_read(service, client, &req)) {
@@ -451,7 +622,8 @@ static void zf_route(struct zf_service *service, zf_socket client, const char *i
     bool drip = !strcmp(req.path, "/drip");
     bool status = !strcmp(req.path, "/status");
     bool root = !strcmp(req.path, "/");
-    if (!drip && !status && !root) {
+    bool challenge = !strcmp(req.path, "/challenge");
+    if (!drip && !status && !root && !challenge) {
         zf_http_error(client, 404, "Page not found.", NULL);
     } else if (strcmp(req.method, drip ? "POST" : "GET")) {
         zf_http_error(client, 405, "Method not allowed.", drip ? "Allow: POST\r\n" : "Allow: GET\r\n");
@@ -459,8 +631,11 @@ static void zf_route(struct zf_service *service, zf_socket client, const char *i
         zf_drip_route(service, client, &req, ip);
     } else if (status) {
         zf_status_route(service, client);
+    } else if (challenge) {
+        zf_challenge_route(service, client, req.cross_site);
     } else {
-        zf_http_reply(client, 200, "text/html", zf_page_style, zf_page_script, NULL);
+        const char *const page[] = {zf_page_style, zf_page_pow, zf_page_script};
+        zf_http_reply_parts(client, 200, "text/html", page, sizeof(page) / sizeof(*page), NULL);
     }
 }
 
@@ -504,7 +679,7 @@ static void zf_http_accept(struct zf_service *service, zf_socket listener)
     zf_socket client = accept(listener, (struct sockaddr *)&peer, &size);
     if (client == ZF_BAD_SOCKET) return;
     char ip[ZF_IP_CAP];
-    if (zf_socket_nonblocking(client) && zf_peer_ip(&peer, ip)) zf_route(service, client, ip);
+    if (zf_socket_nonblocking(client) && zf_peer_ip(&peer, ip)) zf_http_handle(service, client, ip);
     zf_socket_close(client);
 }
 

@@ -6,12 +6,13 @@
 
 enum zf_option {
     ZF_BIND, ZF_PORT, ZF_RPC_HOST, ZF_RPC_PORT, ZF_DATADIR, ZF_CONF, ZF_RPC_USER, ZF_RPC_PASS,
-    ZF_STATE_DIR, ZF_TTL, ZF_DRIP, ZF_DAILY_BUDGET, ZF_ADDRESS_WAIT, ZF_IP_WAIT, ZF_OPTIONS
+    ZF_STATE_DIR, ZF_TTL, ZF_DRIP, ZF_DAILY_BUDGET, ZF_ADDRESS_WAIT, ZF_IP_WAIT, ZF_POW_BITS, ZF_OPTIONS
 };
 
 static const char *const zf_option_names[ZF_OPTIONS] = {
     "--bind", "--port", "--rpc-host", "--rpc-port", "--datadir", "--conf", "--rpc-user", "--rpc-pass",
-    "--state-dir", "--ttl-days", "--drip-zct", "--daily-budget-zct", "--address-cooldown", "--ip-cooldown"
+    "--state-dir", "--ttl-days", "--drip-zct", "--daily-budget-zct", "--address-cooldown", "--ip-cooldown",
+    "--pow-bits"
 };
 
 struct zf_options {
@@ -44,6 +45,7 @@ static void zf_cli_help(void)
          "  --daily-budget-zct ZCT        Rolling 24-hour amount limit (500)\n"
          "  --address-cooldown SECONDS   Per-address cooldown (600)\n"
          "  --ip-cooldown SECONDS        Per-IP cooldown (120)\n"
+         "  --pow-bits N                 SHA-256 proof difficulty, 0 disables (18; range 0–24)\n"
          "  --self-test                  Run the offline faucet tests\n"
          "  --help                       Show this help");
 }
@@ -87,7 +89,8 @@ static bool zf_cli_numbers(struct zf_options *options, struct zf_service *servic
         !zf_cli_uint(value[ZF_RPC_PORT], UINT16_MAX, 18232, &rpc_port) ||
         !zf_cli_uint(value[ZF_ADDRESS_WAIT], ZF_SECS_PER_DAY, ZF_DEFAULT_ADDRESS_COOLDOWN, &address_wait) ||
         !zf_cli_uint(value[ZF_IP_WAIT], ZF_SECS_PER_DAY, ZF_DEFAULT_IP_COOLDOWN, &ip_wait) ||
-        !zf_cli_ttl(value[ZF_TTL], &options->ttl)) return false;
+        !zf_cli_ttl(value[ZF_TTL], &options->ttl) ||
+        !zf_pow_parse_bits(value[ZF_POW_BITS], &service->pow_bits)) return false;
     options->port = (uint16_t)port;
     service->rpc.port = (uint16_t)rpc_port;
     options->address_wait = (int)address_wait;

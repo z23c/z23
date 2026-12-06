@@ -32,7 +32,17 @@ Start a synced testnet node with a dedicated, funded test wallet. Pass the direc
 
 Open `http://127.0.0.1:18080`. Windows uses `./build/z23-faucet.exe` and Windows paths. `--conf FILE` reads `rpcuser` and `rpcpassword`. A complete `--rpc-user` and `--rpc-pass` pair takes precedence over `--conf`, which takes precedence over `--datadir/.cookie`. Prefer cookie or config authentication because command-line credentials can be visible to local inspection. Restart the faucet when its RPC cookie rotates.
 
-Set `--bind` and `--port` for the HTTP listener. The API exposes `GET /status` and `POST /drip`. Post `{"address":"tm..."}` or `address=tm...`. Requests use a decimal amount of 0.1 ZCT by default. The faucet applies 600-second address and 120-second IP cooldowns and a 500 ZCT rolling 24-hour payout budget. See `--help` for overrides. Transparent payouts use `sendtoaddress`. Sapling payouts use `z_sendmany` from a confirmed funded wallet address. The status balance comes from `getbalance`, which reports the transparent wallet balance on Z23.
+Set `--bind` and `--port` for the HTTP listener. Requests use a decimal amount of 0.1 ZCT by default. The faucet applies 600-second address and 120-second IP cooldowns and a 500 ZCT rolling 24-hour payout budget. See `--help` for overrides. Transparent payouts use `sendtoaddress`. Sapling payouts use `z_sendmany` from a confirmed funded wallet address. The status balance comes from `getbalance`, which reports the transparent wallet balance on Z23.
+
+## Request a drip
+
+The browser solves the proof automatically, including when the faucet is served over plain HTTP. Wallet and other API clients can follow the same sequence.
+
+1. Fetch `GET /challenge`. A successful response contains `challenge` (32 lowercase hex characters), `pow_bits`, and `expires_in` (120 seconds).
+2. Find an unsigned 64-bit nonce whose SHA-256 digest of the ASCII string `<challenge>:<address>:<nonce_decimal>` starts with at least `pow_bits` zero bits. Encode the nonce in decimal without leading zeros when hashing.
+3. Send `POST /drip` with JSON fields `address`, `challenge`, and numeric `pow_nonce`, or the corresponding URL-encoded form fields. A successful reply contains `txid`. Once a request presents a live challenge with a valid address, the faucet consumes the challenge even if the nonce, cooldown, or payout check fails. Fetch a new challenge for each retry.
+
+`--pow-bits N` accepts 0 through 24 and defaults to 18. With `--pow-bits 0`, the drip request requires only the address. `GET /status` reports the configured `pow_bits`. If all 512 challenge slots are occupied, `GET /challenge` returns HTTP 429 until a slot expires or is consumed.
 
 ## Expiry and operation
 

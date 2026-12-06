@@ -30,6 +30,8 @@ typedef SOCKET zf_socket;
 enum {
     ZF_DEFAULT_TTL_DAYS = 30, ZF_MAX_TTL_DAYS = 30, ZF_SECS_PER_DAY = 86400,
     ZF_DEFAULT_ADDRESS_COOLDOWN = 600, ZF_DEFAULT_IP_COOLDOWN = 120,
+    ZF_DEFAULT_POW_BITS = 18, ZF_MAX_POW_BITS = 24, ZF_CHALLENGE_TTL = 120,
+    ZF_CHALLENGE_CAP = 33, ZF_CHALLENGE_SLOTS = 512,
     ZF_RATE_KEYS = 256, ZF_RECENT_DRIPS = 16, ZF_RATE_EVENTS = 8192,
     ZF_ADDRESS_CAP = 97, ZF_IP_CAP = 46, ZF_TXID_CAP = 65, ZF_PATH_CAP = 1024,
     ZF_RPC_TIMEOUT_MS = 10000, ZF_RPC_BODY_CAP = 65536, ZF_AUTH_CAP = 512
@@ -79,13 +81,17 @@ struct zf_node {
     bool ok;
 };
 
+struct zf_challenge { char token[ZF_CHALLENGE_CAP]; int64_t expires_ms; };
+
 struct zf_service {
     struct zf_rpc rpc;
     struct zf_expiry expiry;
     struct zf_rate rate;
     struct zf_node node;
+    struct zf_challenge challenges[ZF_CHALLENGE_SLOTS];
     const volatile sig_atomic_t *stop;
     int64_t drip, next_probe_ms, time_start, monotonic_start;
+    int pow_bits;
     bool state_error;
 };
 
@@ -118,6 +124,14 @@ bool zf_txid_valid(const char *txid);
 bool zf_ascii_equal(const char *text, size_t len, const char *word);
 int64_t zf_wall_now(void);
 int64_t zf_monotonic_ms(void);
+
+void zf_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+int zf_pow_leading_zeros(const uint8_t hash[32]);
+bool zf_pow_verify(const char *challenge, const char *address, uint64_t nonce, int bits);
+bool zf_pow_solve(const char *challenge, const char *address, int bits, uint64_t max_iters,
+                  uint64_t *nonce_out);
+bool zf_pow_parse_bits(const char *text, int *out);
+bool zf_challenge_generate(char token[ZF_CHALLENGE_CAP]);
 
 bool zf_state_path(char out[ZF_PATH_CAP], const char *dir, const char *name);
 bool zf_atomic_write(const char *path, zf_file_writer write_file, const void *context,
@@ -165,6 +179,7 @@ enum zf_send_result zf_rpc_drip(const struct zf_rpc *cfg, const char *address,
 bool zf_service_running(void *context);
 int64_t zf_service_now(const struct zf_service *service);
 bool zf_http_extract_address(const char *body, char *out, size_t cap);
+void zf_http_handle(struct zf_service *service, zf_socket client, const char *ip);
 bool zf_http_serve(struct zf_service *service, const char *bind_host, uint16_t port);
 int zf_self_test(void);
 

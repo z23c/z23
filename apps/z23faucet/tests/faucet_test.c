@@ -3,7 +3,10 @@
 
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -312,6 +315,339 @@ static void zf_test_http(void)
     ZF_CHECK(!zf_http_header(" Content-Length: 34", 19, &headers));
 }
 
+static void zf_test_sha256(void)
+{
+    static const uint8_t abc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    static const uint8_t multiblock[32] = {
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1
+    };
+    static const uint8_t message[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    uint8_t hash[32];
+    zf_sha256((const uint8_t *)"abc", 3, hash);
+    ZF_CHECK(!memcmp(hash, abc, sizeof(hash)));
+    zf_sha256(message, sizeof(message) - 1, hash);
+    ZF_CHECK(!memcmp(hash, multiblock, sizeof(hash)));
+    memset(hash, 0, sizeof(hash));
+    ZF_CHECK(zf_pow_leading_zeros(hash) == 256);
+    hash[31] = 1;
+    ZF_CHECK(zf_pow_leading_zeros(hash) == 255);
+    hash[1] = 0x10;
+    ZF_CHECK(zf_pow_leading_zeros(hash) == 11);
+    hash[0] = 0x80;
+    ZF_CHECK(zf_pow_leading_zeros(hash) == 0);
+}
+
+static void zf_test_pow(void)
+{
+    const char *token = "0123456789abcdef0123456789abcdef";
+    int difficulty;
+    ZF_CHECK(zf_pow_parse_bits(NULL, &difficulty) && difficulty == 18);
+    ZF_CHECK(zf_pow_parse_bits("24", &difficulty) && difficulty == 24);
+    ZF_CHECK(!zf_pow_parse_bits("-1", &difficulty));
+    ZF_CHECK(!zf_pow_parse_bits("25", &difficulty));
+    uint64_t nonce = 0;
+    ZF_CHECK(zf_pow_solve(token, zf_test_tm, 12, 100000, &nonce));
+    ZF_CHECK(zf_pow_verify(token, zf_test_tm, nonce, 12));
+    ZF_CHECK(!zf_pow_verify(token, zf_test_t2, nonce, 12));
+    ZF_CHECK(!zf_pow_solve(token, zf_test_tm, 12, nonce, &nonce));
+    ZF_CHECK(!zf_pow_solve(token, zf_test_tm, 0, 0, &nonce));
+    ZF_CHECK(zf_pow_solve(token, zf_test_tm, 0, 1, &nonce) && nonce == 0);
+    char text[160];
+    uint8_t hash[32];
+    snprintf(text, sizeof(text), "%s:%s:18446744073709551615", token, zf_test_sapling);
+    zf_sha256((const uint8_t *)text, strlen(text), hash);
+    int bits = zf_pow_leading_zeros(hash);
+    ZF_CHECK(zf_pow_verify(token, zf_test_sapling, UINT64_MAX, bits));
+    ZF_CHECK(!zf_pow_verify(token, zf_test_sapling, UINT64_MAX, bits + 1));
+}
+
+static zf_socket zf_test_listen(uint16_t *port)
+{
+    struct sockaddr_in ep = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(ep);
+    zf_socket listener = zf_socket_open(AF_INET);
+    if (listener == ZF_BAD_SOCKET) return listener;
+    if (!bind(listener, (const struct sockaddr *)&ep, size) &&
+        !listen(listener, 1) && !getsockname(listener, (struct sockaddr *)&ep, &size)) {
+        *port = ntohs(ep.sin_port);
+        return listener;
+    }
+    zf_socket_close(listener);
+    return ZF_BAD_SOCKET;
+}
+
+static zf_socket zf_test_connect(uint16_t port)
+{
+    struct sockaddr_in ep = {
+        .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    zf_socket client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == ZF_BAD_SOCKET) return client;
+    if (!connect(client, (const struct sockaddr *)&ep, sizeof(ep)) && zf_socket_nonblocking(client)) return client;
+    zf_socket_close(client);
+    return ZF_BAD_SOCKET;
+}
+
+static bool zf_test_read_http(zf_socket client, char *response, size_t cap)
+{
+    int64_t deadline = zf_monotonic_ms() + 2000;
+    size_t used = 0;
+    while (used < cap - 1) {
+        int n = zf_socket_recv(client, response + used, cap - 1 - used, deadline, NULL, NULL);
+        if (n < 0) return false;
+        response[used + (size_t)n] = '\0';
+        if (!n) return used > 0;
+        used += (size_t)n;
+    }
+    return false;
+}
+
+static int zf_test_http_status(zf_socket client, char json[1024])
+{
+    char response[1024];
+    if (!zf_test_read_http(client, response, sizeof(response))) return 0;
+    const char *data = strstr(response, "\r\n\r\n");
+    int code = 0;
+    if (!data || sscanf(response, "HTTP/1.1 %d", &code) != 1) return 0;
+    strcpy(json, data + 4);
+    return code;
+}
+
+static bool zf_test_send_http(zf_socket client, const char *path, const char *body, int64_t deadline)
+{
+    char request[512];
+    int len = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Length: %zu\r\n\r\n%s", body ? "POST" : "GET", path,
+                       body ? strlen(body) : 0, body ? body : "");
+    return len > 0 && (size_t)len < sizeof(request) &&
+           zf_socket_send(client, request, (size_t)len, deadline, NULL, NULL);
+}
+
+static int zf_test_request(struct zf_service *service, const char *path, const char *body, char json[1024])
+{
+    uint16_t port = 0;
+    zf_socket listener = zf_test_listen(&port);
+    if (listener == ZF_BAD_SOCKET) return 0;
+    zf_socket client = zf_test_connect(port);
+    int64_t deadline = zf_monotonic_ms() + 2000;
+    zf_socket server = ZF_BAD_SOCKET;
+    if (client != ZF_BAD_SOCKET && zf_socket_wait(listener, false, deadline, NULL, NULL) == 1)
+        server = accept(listener, NULL, NULL);
+    zf_socket_close(listener);
+    bool sent = client != ZF_BAD_SOCKET && server != ZF_BAD_SOCKET && zf_socket_nonblocking(server) &&
+                zf_test_send_http(client, path, body, deadline);
+    if (sent) zf_http_handle(service, server, "127.0.0.1");
+    if (server != ZF_BAD_SOCKET) zf_socket_close(server);
+    int code = sent ? zf_test_http_status(client, json) : 0;
+    if (client != ZF_BAD_SOCKET) zf_socket_close(client);
+    if (!code)
+        fprintf(stderr, "Faucet HTTP test received no response for %s (connected=%d, accepted=%d, sent=%d).\n",
+                path, client != ZF_BAD_SOCKET, server != ZF_BAD_SOCKET, sent);
+    return code;
+}
+
+struct zf_test_rpc { zf_socket listener; const char *address; };
+
+static bool zf_test_rpc_request(zf_socket client, const char *expected, int64_t deadline)
+{
+    char request[1024];
+    size_t used = 0, expected_len = strlen(expected);
+    while (used < sizeof(request) - 1) {
+        int n = zf_socket_recv(client, request + used, sizeof(request) - 1 - used, deadline, NULL, NULL);
+        if (n <= 0) return false;
+        used += (size_t)n;
+        request[used] = '\0';
+        const char *header_end = strstr(request, "\r\n\r\n");
+        if (header_end && (size_t)(request + used - (header_end + 4)) >= expected_len)
+            return !strcmp(header_end + 4, expected);
+    }
+    return false;
+}
+
+static bool zf_test_rpc_reply(zf_socket listener, const char *method, const char *params, const char *result)
+{
+    int64_t deadline = zf_monotonic_ms() + 4000;
+    if (zf_socket_wait(listener, false, deadline, NULL, NULL) != 1) return false;
+    zf_socket client = accept(listener, NULL, NULL);
+    if (client == ZF_BAD_SOCKET) return false;
+    char expected[256], response[384], body[256];
+    snprintf(expected, sizeof(expected), "{\"jsonrpc\":\"1.1\",\"id\":1,\"method\":\"%s\",\"params\":%s}",
+             method, params);
+    snprintf(body, sizeof(body), "{\"result\":%s,\"error\":null,\"id\":1}", result);
+    int len = snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                       "Connection: close\r\n\r\n%s", strlen(body), body);
+    bool ok = zf_socket_nonblocking(client) && zf_test_rpc_request(client, expected, deadline) &&
+              len > 0 && (size_t)len < sizeof(response) &&
+              zf_socket_send(client, response, (size_t)len, deadline, NULL, NULL);
+    zf_socket_close(client);
+    return ok;
+}
+
+static bool zf_test_rpc_run(const struct zf_test_rpc *fixture)
+{
+    char params[128], result[ZF_TXID_CAP + 2];
+    snprintf(params, sizeof(params), "[\"%s\",0.10000000]", fixture->address);
+    snprintf(result, sizeof(result), "\"%s\"", zf_test_txid);
+    return zf_test_rpc_reply(fixture->listener, "getblockchaininfo", "[]", "{\"chain\":\"test\",\"blocks\":1}") &&
+           zf_test_rpc_reply(fixture->listener, "sendtoaddress", params, result);
+}
+
+#ifdef _WIN32
+static unsigned __stdcall zf_test_rpc_worker(void *data)
+{
+    return zf_test_rpc_run(data) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
+
+static void zf_test_payout(struct zf_service *service, const char *address, const char *body)
+{
+    struct zf_test_rpc fixture = {zf_test_listen(&service->rpc.port), address};
+    ZF_CHECK(fixture.listener != ZF_BAD_SOCKET);
+    if (fixture.listener == ZF_BAD_SOCKET) return;
+#ifdef _WIN32
+    HANDLE worker = (HANDLE)_beginthreadex(NULL, 0, zf_test_rpc_worker, &fixture, 0, NULL);
+    bool started = worker != NULL;
+#else
+    pid_t worker = fork();
+    if (!worker) _exit(zf_test_rpc_run(&fixture) ? EXIT_SUCCESS : EXIT_FAILURE);
+    bool started = worker > 0;
+#endif
+    ZF_CHECK(started);
+    if (started) {
+        char json[1024], txid[ZF_TXID_CAP];
+        int code = zf_test_request(service, "/drip", body, json);
+        if (code && code != 200) fprintf(stderr, "Faucet payout fixture returned HTTP %d %s\n", code, json);
+        ZF_CHECK(code == 200 &&
+                 zf_json_find_string(json, "txid", txid, sizeof(txid)) && !strcmp(txid, zf_test_txid));
+#ifdef _WIN32
+        DWORD status = EXIT_FAILURE;
+        ZF_CHECK(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0 &&
+                 GetExitCodeThread(worker, &status) && status == EXIT_SUCCESS);
+        CloseHandle(worker);
+#else
+        int status;
+        ZF_CHECK(waitpid(worker, &status, 0) == worker && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+#endif
+    }
+    zf_socket_close(fixture.listener);
+}
+
+static bool zf_test_get_challenge(struct zf_service *service, char token[ZF_CHALLENGE_CAP])
+{
+    char json[1024];
+    double bits, ttl;
+    bool ok;
+    return zf_test_request(service, "/challenge", NULL, json) == 200 &&
+           zf_json_find_bool(json, "ok", &ok) && ok &&
+           zf_json_find_number(json, "pow_bits", &bits) && bits == service->pow_bits &&
+           zf_json_find_number(json, "expires_in", &ttl) && ttl == ZF_CHALLENGE_TTL &&
+           zf_json_find_string(json, "challenge", token, ZF_CHALLENGE_CAP) &&
+           strspn(token, "0123456789abcdef") == ZF_CHALLENGE_CAP - 1;
+}
+
+static void zf_test_proof_body(char body[256], const char *token, uint64_t nonce)
+{
+    snprintf(body, 256, "{\"address\":\"%s\",\"challenge\":\"%s\",\"pow_nonce\":%" PRIu64 "}",
+             zf_test_tm, token, nonce);
+}
+
+static void zf_test_pow_rejections(struct zf_service *service)
+{
+    char token[ZF_CHALLENGE_CAP], body[256], json[1024];
+    uint64_t nonce = 0;
+    snprintf(body, sizeof(body), "address=%s", zf_test_tm);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "challenge is required"));
+    bool issued = zf_test_get_challenge(service, token);
+    ZF_CHECK(issued);
+    if (!issued) return;
+    while (zf_pow_verify(token, zf_test_tm, nonce, service->pow_bits)) ++nonce;
+    zf_test_proof_body(body, token, nonce);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "proof failed"));
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "already used"));
+    issued = zf_test_get_challenge(service, token);
+    ZF_CHECK(issued);
+    if (!issued) return;
+    service->challenges[0].expires_ms = zf_monotonic_ms();
+    zf_test_proof_body(body, token, 0);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "expired"));
+    issued = zf_test_get_challenge(service, token);
+    ZF_CHECK(issued);
+    if (!issued) return;
+    snprintf(body, sizeof(body), "address=%s&challenge=%s&pow_nonce=18446744073709551616", zf_test_tm, token);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "unsigned 64-bit"));
+    zf_test_proof_body(body, token, 0);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "already used"));
+}
+
+static void zf_test_pow_success(struct zf_service *service)
+{
+    char token[ZF_CHALLENGE_CAP], body[256], json[1024];
+    uint64_t nonce;
+    bool solved = zf_test_get_challenge(service, token) &&
+                  zf_pow_solve(token, zf_test_tm, service->pow_bits, 100000, &nonce);
+    ZF_CHECK(solved);
+    if (!solved) return;
+    snprintf(body, sizeof(body), "address=invalid&challenge=%s&pow_nonce=%" PRIu64, token, nonce);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "Enter a transparent"));
+    zf_test_proof_body(body, token, nonce);
+    zf_test_payout(service, zf_test_tm, body);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "already used"));
+    solved = zf_test_get_challenge(service, token) &&
+             zf_pow_solve(token, zf_test_tm, service->pow_bits, 100000, &nonce);
+    ZF_CHECK(solved);
+    if (!solved) return;
+    snprintf(body, sizeof(body), "challenge=%s&pow_nonce=%" PRIu64 "&address=%s", token, nonce, zf_test_tm);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 429 && strstr(json, "Drip rate limit"));
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "already used"));
+}
+
+static void zf_test_pow_capacity(struct zf_service *service)
+{
+    char first[ZF_CHALLENGE_CAP], token[ZF_CHALLENGE_CAP], body[256], json[1024];
+    bool filled = zf_test_get_challenge(service, first);
+    for (size_t i = 1; filled && i < ZF_CHALLENGE_SLOTS; ++i)
+        filled = zf_test_get_challenge(service, token) && strcmp(first, token);
+    ZF_CHECK(filled);
+    if (!filled) return;
+    ZF_CHECK(zf_test_request(service, "/challenge", NULL, json) == 429 && strstr(json, "All challenge slots"));
+    snprintf(body, sizeof(body), "address=%s&challenge=%s", zf_test_tm, first);
+    ZF_CHECK(zf_test_request(service, "/drip", body, json) == 400 && strstr(json, "unsigned 64-bit"));
+    ZF_CHECK(zf_test_get_challenge(service, token) && strcmp(first, token));
+}
+
+static void zf_test_pow_routes(void)
+{
+    static struct zf_service service;
+    memset(&service, 0, sizeof(service));
+    service.pow_bits = 8;
+    service.drip = ZF_DEFAULT_DRIP;
+    service.time_start = zf_wall_now();
+    service.monotonic_start = zf_monotonic_ms();
+    service.next_probe_ms = INT64_MAX;
+    service.expiry.expires_unix = service.time_start + ZF_SECS_PER_DAY;
+    strcpy(service.rpc.host, "127.0.0.1");
+    strcpy(service.rpc.auth, "fixture:test");
+    ZF_CHECK(zf_rate_init(&service.rate, NULL, ZF_DEFAULT_BUDGET, 600, 120, service.time_start));
+    char json[1024];
+    double bits;
+    ZF_CHECK(zf_test_request(&service, "/status", NULL, json) == 200 &&
+             zf_json_find_number(json, "pow_bits", &bits) && bits == 8);
+    zf_test_pow_rejections(&service);
+    zf_test_pow_success(&service);
+    zf_test_pow_capacity(&service);
+
+    ZF_CHECK(zf_pow_parse_bits("0", &service.pow_bits) && service.pow_bits == 0);
+    char token[ZF_CHALLENGE_CAP], body[256];
+    ZF_CHECK(zf_test_get_challenge(&service, token));
+    ZF_CHECK(zf_rate_init(&service.rate, NULL, ZF_DEFAULT_BUDGET, 600, 120, service.time_start));
+    snprintf(body, sizeof(body), "address=%s", zf_test_t2);
+    zf_test_payout(&service, zf_test_t2, body);
+}
+
 static void zf_test_state(void)
 {
     char dir[ZF_PATH_CAP];
@@ -345,6 +681,9 @@ int zf_self_test(void)
     zf_test_rate_ring();
     zf_test_rate_tables();
     zf_test_http();
+    zf_test_sha256();
+    zf_test_pow();
+    zf_test_pow_routes();
     zf_test_state();
     zf_net_stop();
     printf("%s: %u of %u faucet checks passed.\n", zf_failures ? "FAIL" : "PASS",

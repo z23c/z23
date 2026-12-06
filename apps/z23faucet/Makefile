@@ -1,7 +1,7 @@
 # Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
 
 STRICT = -std=c23 -O2 -Wall -Wextra -Werror -pedantic
-SOURCES = src/zf_util.c src/zf_expiry.c src/zf_rate.c src/zf_rpc.c src/zf_http.c
+SOURCES = src/zf_util.c src/zf_expiry.c src/zf_rate.c src/zf_rpc.c src/zf_http.c src/zf_pow.c
 TESTS = tests/faucet_test.c
 
 ifeq ($(OS),Windows_NT)
