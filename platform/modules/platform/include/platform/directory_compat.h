@@ -80,6 +80,18 @@ bool platform_directory_list_regular_sorted(
 bool platform_directory_list_children_sorted(
     const char *path, struct platform_directory_list *directories,
     struct platform_directory_list *files);
+struct platform_directory_child_files {
+    const char *name;
+    struct platform_directory_list files;
+};
+
+/* List regular files at path and directly inside the named child directories.
+ * Child names are single components. Missing and linked children are omitted.
+ * All listings are relative to the same retained root; no symlinks or
+ * reparse points are traversed. The caller owns each output list. */
+bool platform_directory_inventory(
+    const char *path, struct platform_directory_list *files,
+    struct platform_directory_child_files *children, size_t child_count);
 void platform_directory_list_free(struct platform_directory_list *list);
 
 #endif

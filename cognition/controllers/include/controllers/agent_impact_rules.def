@@ -206,6 +206,7 @@ AGENT_IMPACT_RULE("tools/command/legacy_seed*|tools/command/legacy_status.*|tool
 AGENT_IMPACT_RULE("tools/command/native_ops_slot_install.c|tools/command/release_pin.c|tools/command/release_pin.h|tests/harness/src/test_ops_slot_install.c", "ops_slot_install zcode_release")
 AGENT_IMPACT_RULE("tools/command/native_ops_slot_install.c|tools/command/native_ops_slot_activate.c|tools/command/native_ops_slot_status.c|tools/command/native_slot_common.c|tools/command/native_slot_common.h|tools/command/native_slot_tip.c|tests/harness/src/test_ops_slot_activate.c|tools/command/release_pin.c|tools/command/release_pin.h|tests/harness/src/test_ops_slot_install.c", "ops_slot_install ops_slot_activate zcode_release")
 AGENT_IMPACT_RULE("tools/command/native_ops_node_restart.c|tests/harness/src/test_ops_node_restart.c", "ops_node_restart")
+AGENT_IMPACT_RULE("tools/command/native_ops_storage_command.c|platform/modules/platform/src/directory_compat.c|platform/modules/platform/include/platform/directory_compat.h|tests/harness/src/test_storage_housekeeping.c", "storage_housekeeping command_registry_catalog")
 AGENT_IMPACT_RULE("platform/packaging/release/build_release.sh|platform/packaging/release/AGENT_CARD.md|docs/work/BOOTSTRAP_PLAN.md", "make_lint_gates")
 AGENT_IMPACT_RULE(".grok/rules/*", "make_lint_gates")
 AGENT_IMPACT_RULE("cognition/controllers/include/controllers/agent_direct_development_contracts.def|cognition/controllers/include/controllers/agent_impact_rules.def", "code_impact impact_composition syncdiag_rpc test_group_selector make_lint_gates")

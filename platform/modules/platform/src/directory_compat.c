@@ -98,6 +98,14 @@ void platform_directory_list_free(struct platform_directory_list *list)
     list->count = 0;
 }
 
+static bool directory_list_has(const struct platform_directory_list *list,
+                               const char *name)
+{
+    for (size_t i = 0; i < list->count; i++)
+        if (strcmp(list->entries[i].name, name) == 0) return true;
+    return false;
+}
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -573,27 +581,104 @@ static bool windows_query_children(
     return ok;
 }
 
-static bool platform_directory_list_children_sorted_impl(
-    const char *path, struct platform_directory_list *directories,
+typedef NTSTATUS (NTAPI *directory_open_component_fn)(
+    PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+static HANDLE windows_open_child(directory_open_component_fn create,
+                                 HANDLE parent, wchar_t *part, size_t length)
+{
+    UNICODE_STRING name = {
+        .Length = (USHORT)(length * sizeof(*part)),
+        .MaximumLength = (USHORT)(length * sizeof(*part)),
+        .Buffer = part,
+    };
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE,
+                               parent, NULL);
+    IO_STATUS_BLOCK io = {0};
+    HANDLE child = INVALID_HANDLE_VALUE;
+    NTSTATUS status = create(&child, FILE_LIST_DIRECTORY | FILE_TRAVERSE |
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io, NULL,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE |
+        FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE |
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (status < 0) return INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (windows_root_handle_valid(child, &info)) return child;
+    CloseHandle(child);
+    return INVALID_HANDLE_VALUE;
+}
+
+static HANDLE windows_open_directory(const wchar_t *path, DWORD extra_access)
+{
+    return CreateFileW(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
+        SYNCHRONIZE | extra_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL);
+}
+
+static directory_open_component_fn windows_directory_open_resolve(void)
+{
+    HMODULE module = GetModuleHandleW(L"ntdll.dll");
+    FARPROC symbol = module ? GetProcAddress(module, "NtCreateFile") : NULL;
+    directory_open_component_fn create = NULL;
+    static_assert(sizeof(create) == sizeof(symbol),
+                  "Windows function pointer representations must match");
+    memcpy(&create, &symbol, sizeof(create));
+    return create;
+}
+
+static HANDLE windows_walk_nofollow(wchar_t *path,
+                                    directory_open_component_fn create)
+{
+    /* Only normalized DOS drive paths have a local root we can open here. */
+    if (!create || wcsncmp(path, L"\\\\?\\", 4) != 0 ||
+        wcslen(path) < 7 || path[5] != L':' || path[6] != L'\\')
+        return INVALID_HANDLE_VALUE;
+    wchar_t drive[8] = {0};
+    memcpy(drive, path, 7 * sizeof(*drive));
+    HANDLE current = windows_open_directory(drive, FILE_TRAVERSE);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!windows_root_handle_valid(current, &info)) {
+        if (current != INVALID_HANDLE_VALUE) CloseHandle(current);
+        return INVALID_HANDLE_VALUE;
+    }
+    for (wchar_t *part = path + 7; *part;) {
+        size_t length = wcscspn(part, L"\\");
+        if (!length) { part++; continue; }
+        HANDLE child = windows_open_child(create, current, part, length);
+        CloseHandle(current);
+        if (child == INVALID_HANDLE_VALUE) return child;
+        current = child;
+        part += length;
+    }
+    return current;
+}
+
+static HANDLE windows_open_nofollow(wchar_t *path,
+                                    directory_open_component_fn create)
+{
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0)
+        return windows_walk_nofollow(path, create);
+    wchar_t full[32768];
+    DWORD length = GetFullPathNameW(path, 32768, full, NULL);
+    if (!length || length >= 32768 ||
+        !platform_windows_prefix_extended(full, length))
+        return INVALID_HANDLE_VALUE;
+    return windows_walk_nofollow(full, create);
+}
+
+static bool windows_list_handle(
+    const char *path, HANDLE root_handle, struct platform_directory_list *directories,
     struct platform_directory_list *files)
 {
-    if (!directories && !files) return false;
     if (directories) *directories = (struct platform_directory_list){0};
     if (files) *files = (struct platform_directory_list){0};
-    wchar_t *root = utf8_to_wide(path);
-    if (!root) return false;
-    HANDLE root_handle = CreateFileW(
-        root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     BY_HANDLE_FILE_INFORMATION root_info = {0};
-    bool root_ok = windows_root_handle_valid(root_handle, &root_info);
-    free(root);
-    if (!root_ok) {
-        if (root_handle != INVALID_HANDLE_VALUE) CloseHandle(root_handle);
+    if (!windows_root_handle_valid(root_handle, &root_info))
         return false;
-    }
     directory_query_fn query = directory_query_resolve();
     bool ok = query != NULL;
     const char *failure = ok ? NULL : "resolve NtQueryDirectoryFile";
@@ -602,7 +687,6 @@ static bool platform_directory_list_children_sorted_impl(
     ok = windows_query_children(query, root_handle, &root_info,
         directories, files, ok, &failure, &failure_status,
         &failure_information, &failure_offset);
-    CloseHandle(root_handle);
     if (!ok) {
         fprintf(stderr, /* obs-ok:directory-compat-list-refusal */
                 "[directory_compat] child listing failed path=%s "
@@ -619,6 +703,52 @@ static bool platform_directory_list_children_sorted_impl(
     if (files)
         sort_entries(files);
     return true;
+}
+
+static bool platform_directory_list_children_sorted_impl(
+    const char *path, struct platform_directory_list *directories,
+    struct platform_directory_list *files)
+{
+    wchar_t *root = utf8_to_wide(path);
+    if (!root) return false;
+    HANDLE handle = windows_open_directory(root, 0);
+    free(root);
+    bool ok = windows_list_handle(path, handle, directories, files);
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    return ok;
+}
+
+static bool windows_inventory_child(const char *path, HANDLE root,
+    directory_open_component_fn create, struct platform_directory_child_files *child)
+{
+    wchar_t name[256];
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   child->name, -1, name, 256);
+    if (!length) return false;
+    HANDLE handle = windows_open_child(create, root, name, (size_t)length - 1);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    bool ok = windows_list_handle(path, handle, NULL, &child->files);
+    CloseHandle(handle);
+    return ok;
+}
+
+static bool directory_inventory_impl(const char *path,
+    struct platform_directory_list *dirs, struct platform_directory_list *files,
+    struct platform_directory_child_files *children, size_t count)
+{
+    wchar_t *root = utf8_to_wide(path);
+    if (!root) return false;
+    directory_open_component_fn create = windows_directory_open_resolve();
+    HANDLE handle = windows_open_nofollow(root, create);
+    free(root);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    bool ok = windows_list_handle(path, handle, dirs, files);
+    for (size_t i = 0; ok && i < count; i++) {
+        if (directory_list_has(dirs, children[i].name))
+            ok = windows_inventory_child(path, handle, create, &children[i]);
+    }
+    CloseHandle(handle);
+    return ok;
 }
 
 bool platform_directory_list_regular_sorted(
@@ -882,13 +1012,39 @@ bool platform_directory_list_regular_sorted(
     return true;
 }
 
-static bool platform_directory_list_children_sorted_impl(
-    const char *path, struct platform_directory_list *directories,
+static DIR *directory_open_nofollow(const char *path)
+{
+    char component[4096];
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open(path[0] == '/' ? "/" : ".", flags);
+    if (fd < 0) return NULL;
+    for (const char *part = path; *part;) {
+        size_t length = strcspn(part, "/");
+        if (!length) { part++; continue; }
+        if (length >= sizeof(component)) {
+            close(fd);
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        memcpy(component, part, length);
+        component[length] = '\0';
+        int next = openat(fd, component, flags);
+        close(fd);
+        if (next < 0) return NULL;
+        fd = next;
+        part += length;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) close(fd);
+    return dir;
+}
+
+static bool directory_list_handle(
+    DIR *dir, struct platform_directory_list *directories,
     struct platform_directory_list *files)
 {
-    *directories = (struct platform_directory_list){0};
+    if (directories) *directories = (struct platform_directory_list){0};
     *files = (struct platform_directory_list){0};
-    DIR *dir = directory_open_real(path);
     if (!dir) return false;
     bool ok = true;
     int fd = dirfd(dir);
@@ -903,7 +1059,7 @@ static bool platform_directory_list_children_sorted_impl(
             break;
         }
         if (S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
+        if (directories && S_ISDIR(st.st_mode)) {
             ok = append_entry(directories, entry->d_name, NULL);
         } else if (S_ISREG(st.st_mode)) {
             struct platform_directory_entry snapshot =
@@ -911,15 +1067,54 @@ static bool platform_directory_list_children_sorted_impl(
             ok = append_entry(files, entry->d_name, &snapshot);
         }
     }
-    if (closedir(dir) != 0) ok = false;
     if (!ok) {
         platform_directory_list_free(directories);
         platform_directory_list_free(files);
         return false;
     }
-    sort_entries(directories);
+    if (directories) sort_entries(directories);
     sort_entries(files);
     return true;
+}
+
+static bool platform_directory_list_children_sorted_impl(
+    const char *path, struct platform_directory_list *directories,
+    struct platform_directory_list *files)
+{
+    DIR *dir = directory_open_real(path);
+    bool ok = directory_list_handle(dir, directories, files);
+    if (dir && closedir(dir) != 0) {
+        platform_directory_list_free(directories);
+        platform_directory_list_free(files);
+        return false;
+    }
+    return ok;
+}
+
+static bool directory_inventory_child(DIR *root,
+    struct platform_directory_child_files *child)
+{
+    int fd = openat(dirfd(root), child->name,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return false; }
+    bool ok = directory_list_handle(dir, NULL, &child->files);
+    return closedir(dir) == 0 && ok;
+}
+
+static bool directory_inventory_impl(const char *path,
+    struct platform_directory_list *dirs, struct platform_directory_list *files,
+    struct platform_directory_child_files *children, size_t count)
+{
+    DIR *dir = directory_open_nofollow(path);
+    if (!dir) return false;
+    bool ok = directory_list_handle(dir, dirs, files);
+    for (size_t i = 0; ok && i < count; i++) {
+        if (directory_list_has(dirs, children[i].name))
+            ok = directory_inventory_child(dir, &children[i]);
+    }
+    return closedir(dir) == 0 && ok;
 }
 #endif
 
@@ -937,6 +1132,33 @@ bool platform_directory_list_children_sorted(
     if (files) *files = (struct platform_directory_list){0};
     if (!directory_arguments_valid(path, directories, 1)) return false;
     if (!directory_arguments_valid(path, files, 1)) return false;
-    return platform_directory_list_children_sorted_impl(path, directories,
-                                                         files);
+    return platform_directory_list_children_sorted_impl(path, directories, files);
+}
+
+static bool inventory_child_name_valid(const char *name)
+{
+    return name && *name && !strpbrk(name, "/\\:") &&
+           strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
+bool platform_directory_inventory(
+    const char *path, struct platform_directory_list *files,
+    struct platform_directory_child_files *children, size_t count)
+{
+    if (files) *files = (struct platform_directory_list){0};
+    if (count && !children) return false;
+    for (size_t i = 0; i < count; i++)
+        children[i].files = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, files, 1)) return false;
+    for (size_t i = 0; i < count; i++)
+        if (!inventory_child_name_valid(children[i].name)) return false;
+    struct platform_directory_list dirs = {0};
+    bool ok = directory_inventory_impl(path, &dirs, files, children, count);
+    platform_directory_list_free(&dirs);
+    if (!ok) {
+        platform_directory_list_free(files);
+        for (size_t i = 0; i < count; i++)
+            platform_directory_list_free(&children[i].files);
+    }
+    return ok;
 }

@@ -169,6 +169,10 @@ static const struct rlw_leaf g_rlw_leaves[] = {
      * the same afterwards. */
     { "ops.mesh.roster",        zcl_native_handle_fleet_roster,
       NULL, NULL,               NULL, NULL, NULL },
+    /* Storage summary inventories datadir files and blocks/bundles read-only;
+     * a non-directory blocks entry fails closed with STORAGE_SCAN_FAILED. */
+    { "ops.storage.summary",    zcl_native_handle_ops_storage_summary,
+      NULL, NULL,               NULL, NULL, "blocks" },
     /* fleet.doctor composes fleet.nodes.table (the guarded read-only open)
      * and node RPC reads; it never writes the datadir it is pointed at. */
     { "fleet.doctor",           zcl_native_handle_fleet_doctor,

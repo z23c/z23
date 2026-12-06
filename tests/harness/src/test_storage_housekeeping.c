@@ -30,6 +30,10 @@
  */
 
 #include "test/test_core.h"
+#include "config/command_catalog.h"
+#include "json/json.h"
+#include "kernel/command_registry.h"
+#include "platform/directory_compat.h"
 
 #include "kernel/service_kernel.h"
 #include "net/netaddr.h"
@@ -829,6 +833,171 @@ static int shk_case_stop_with_tick_due(const struct storage_pacing *pacing)
     return failures;
 }
 
+static bool storage_summary_file(const char *dir, const char *name, size_t size)
+{
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return false;
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return false;
+    char contents[32] = {0};
+    bool ok = size <= sizeof(contents) &&
+              fwrite(contents, 1, size, file) == size;
+    return fclose(file) == 0 && ok;
+}
+
+static bool storage_summary_fixture(const char *dir)
+{
+    static const struct {
+        const char *name;
+        size_t size;
+    } files[] = {
+        {"consensus.db", 3}, {"consensus.db-shm", 2},
+        {"progress.kv", 5}, {"progress.kv-wal", 7}, {"node.db", 11},
+        {"block_index_projection.db-wal", 13}, {".block_index.arena", 2},
+        {".block_index.snapshot.1", 3}, {"block_index.bin", 4},
+        {"event_log.dat.1", 17}, {"blocks/blk00000.dat", 19},
+        {"bundles/bundle-wal", 23}, {"consensus-state-bundle-1.sqlite", 29},
+        {"consensus.db.preinstall.1.2.3", 31}, {"unrelated-wal", 1},
+        {"blocks/nested/ignored", 32},
+    };
+    const char *dirs[] = {"blocks", "bundles", "blocks/nested"};
+    char path[512];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, dirs[i]);
+        if (platform_directory_create(path, 0700) != 0)
+            return false;
+    }
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (!storage_summary_file(dir, files[i].name, files[i].size))
+            return false;
+    }
+#ifndef _WIN32
+    snprintf(path, sizeof(path), "%s/linked-wal", dir);
+    if (symlink("node.db", path) != 0)
+        return false;
+    snprintf(path, sizeof(path), "%s/blocks/linked-wal", dir);
+    if (symlink("../node.db", path) != 0)
+        return false;
+    snprintf(path, sizeof(path), "%s/linked-root", dir);
+    if (symlink(".", path) != 0)
+        return false;
+#endif
+    return true;
+}
+
+static bool storage_summary_execute(const char *dir, struct json_value *doc)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(reg, "ops.storage.summary", NULL);
+    if (!spec)
+        return false;
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    char wire[4096];
+    enum zcl_command_exit exit_code;
+    size_t n = json_push_kv_str(&input, "datadir", dir)
+        ? zcl_command_registry_execute_json(reg, spec, NULL, &input, false,
+            spec->path, NULL, 0, 0, NULL, wire, sizeof(wire), &exit_code)
+        : 0;
+    json_free(&input);
+    return n > 0 && n < sizeof(wire) && json_read(doc, wire, n);
+}
+
+static int storage_summary_counts(const char *dir)
+{
+    int failures = 0;
+    struct json_value doc;
+    json_init(&doc);
+    bool read = storage_summary_execute(dir, &doc);
+    SHK_CHECK("ops.storage.summary succeeds",
+              read && json_get_bool(json_get(&doc, "ok")));
+    const struct json_value *data = json_get(&doc, "data");
+    static const struct {
+        const char *key;
+        int64_t bytes;
+    } expected[] = {
+        {"consensus_db_bytes", 5}, {"progress_kv_bytes", 12},
+        {"node_db_bytes", 11}, {"block_index_bytes", 22},
+        {"event_log_bytes", 17}, {"blocks_dir_bytes", 19},
+        {"bundles_dir_bytes", 52}, {"reclaimable_preinstall_bytes", 31},
+        {"other_bytes", 1}, {"wal_total_bytes", 44}, {"total_bytes", 170},
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        const struct json_value *value = json_get(data, expected[i].key);
+        SHK_CHECK(expected[i].key, value && value->type == JSON_INT &&
+                  json_get_int(value) == expected[i].bytes);
+    }
+    const char *screen = json_get_str(json_get(data, "screen"));
+    SHK_CHECK("screen names the WAL subtotal",
+              screen && strstr(screen, "WAL (included above)"));
+    json_free(&doc);
+    return failures;
+}
+
+static bool storage_summary_refused(const char *path)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool read = storage_summary_execute(path, &doc);
+    const char *code = json_get_str(json_get(json_get(&doc, "error"), "code"));
+    bool refused = read && !json_get_bool(json_get(&doc, "ok")) &&
+                   code && strcmp(code, "STORAGE_SCAN_FAILED") == 0;
+    json_free(&doc);
+    return refused;
+}
+
+#ifndef _WIN32
+static int storage_summary_linked_blocks(const char *dir)
+{
+    int failures = 0;
+    char root[512], link[512];
+    snprintf(root, sizeof(root), "%s/linked-child-fixture", dir);
+    snprintf(link, sizeof(link), "%s/linked-child-fixture/blocks", dir);
+    bool ready = platform_directory_create(root, 0700) == 0 &&
+                 symlink("../blocks", link) == 0;
+    struct json_value doc;
+    json_init(&doc);
+    bool read = ready && storage_summary_execute(root, &doc);
+    const struct json_value *total = json_get(json_get(&doc, "data"), "total_bytes");
+    SHK_CHECK("storage summary skips a linked blocks directory",
+              read && json_get_bool(json_get(&doc, "ok")) &&
+              total && total->type == JSON_INT && json_get_int(total) == 0);
+    json_free(&doc);
+    return failures;
+}
+#endif
+
+static int shk_case_ops_storage_summary(void)
+{
+    char dir[256], path[512];
+    int failures = 0;
+    test_make_tmpdir(dir, sizeof(dir), "storage_housekeeping", "summary");
+    bool ready = storage_summary_fixture(dir);
+    SHK_CHECK("set up storage summary fixture", ready);
+    if (ready) {
+        failures += storage_summary_counts(dir);
+        snprintf(path, sizeof(path), "%s/absent", dir);
+        SHK_CHECK("storage summary refuses an absent datadir",
+                  storage_summary_refused(path));
+#ifndef _WIN32
+        snprintf(path, sizeof(path), "%s/linked-root/", dir);
+        SHK_CHECK("storage summary refuses a linked datadir",
+                  storage_summary_refused(path));
+        snprintf(path, sizeof(path), "%s/linked-root/blocks", dir);
+        SHK_CHECK("storage summary refuses a linked datadir ancestor",
+                  storage_summary_refused(path));
+        failures += storage_summary_linked_blocks(dir);
+#endif
+    }
+    SHK_CHECK("remove storage summary fixture", test_rm_rf_recursive(dir) == 0);
+    return failures;
+}
+
 int test_storage_housekeeping(void)
 {
     printf("\n=== storage_housekeeping tests ===\n");
@@ -851,6 +1020,7 @@ int test_storage_housekeeping(void)
     failures += shk_case_boot_start_not_blocked_by_held_lock();
     failures += shk_case_stop_ends_sweep_blocked_on_token();
     failures += shk_case_stop_after_token_won();
+    failures += shk_case_ops_storage_summary();
 
     shk_restore_pacing();
     if (failures == 0)

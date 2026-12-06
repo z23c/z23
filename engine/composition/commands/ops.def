@@ -1628,6 +1628,19 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     zcl_native_handle_ops_slot_status)
 
+ZCL_COMMAND_BRANCH("ops.storage", "ops", "Datadir storage", ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_READY_READ(
+    "ops.storage.summary", "ops.storage", "", "Show datadir store sizes",
+    "Counts logical file bytes at the datadir root and directly in blocks and bundles. "
+    "WAL bytes are included in the total. Symlinks are skipped.",
+    4096, "datadir,storage,bytes,wal",
+    "zcl.ops_storage_summary.input.v1", "zcl.ops_storage_summary.v1",
+    "datadir", "", "z23 ops storage summary --datadir=<path>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_storage_summary)
+
 ZCL_COMMAND_BRANCH("ops.node", "ops", "Manage this machine's node service",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(

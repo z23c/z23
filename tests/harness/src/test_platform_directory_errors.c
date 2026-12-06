@@ -42,11 +42,13 @@ static struct dirent *directory_fault_readdir(DIR *dir)
 #define platform_directory_list_real_bounded fault_directory_list_real_bounded
 #define platform_directory_list_regular_sorted fault_directory_list_regular_sorted
 #define platform_directory_list_children_sorted fault_directory_list_children_sorted
+#define platform_directory_inventory fault_directory_inventory
 #define platform_directory_list_free fault_directory_list_free
 #define readdir directory_fault_readdir
 #include "../../../platform/modules/platform/src/directory_compat.c"
 #undef readdir
 #undef platform_directory_list_free
+#undef platform_directory_inventory
 #undef platform_directory_list_children_sorted
 #undef platform_directory_list_regular_sorted
 #undef platform_directory_list_real_sorted
