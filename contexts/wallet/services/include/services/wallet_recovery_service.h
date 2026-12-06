@@ -209,6 +209,7 @@ struct wallet_recovery_report {
 /* Creation-only entry: generates fresh entropy internally, ignores supplied
  * phrase and birthday flags, and returns the new phrase to its caller. The
  * caller must cleanse that buffer; ordinary recovery never returns a phrase. */
+struct zcl_result wallet_creation_preflight(const char *datadir);
 struct zcl_result wallet_creation_prepare(const char *datadir, char *phrase, size_t phrase_cap, uint8_t nonce[32]);
 struct zcl_result wallet_creation_cancel(const char *datadir, const uint8_t nonce[32]);
 struct zcl_result wallet_creation_commit(const char *datadir, const char *words,

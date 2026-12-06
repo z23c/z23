@@ -16,7 +16,7 @@
  * not empty. The portable shape probe does not follow a final symlink and
  * reads an entry it cannot classify as present, the direction that refuses
  * to create a wallet beside one it could not look at. */
-static bool wcs_legacy_wallet_present(const char *datadir)
+bool wallet_create_legacy_present(const char *datadir)
 {
     char legacy[2048];
     int n = snprintf(legacy, sizeof(legacy), "%s/wallet", datadir);
@@ -61,7 +61,7 @@ struct zcl_result wallet_create_run(const struct wallet_create_request *req,
             "without one. Nothing was written",
             WALLET_CREATE_MIN_PASSPHRASE);
 
-    if (wcs_legacy_wallet_present(req->datadir))
+    if (wallet_create_legacy_present(req->datadir))
         return ZCL_ERR(-62,
             "%s holds a wallet directory from an earlier version, so it is not "
             "an empty datadir. Nothing was written. Create into a new datadir",

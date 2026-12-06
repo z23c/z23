@@ -42,6 +42,7 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "command/native_command.h"
+#include "command/cli_render.h"
 #include "wallet/wallet_sqlite.h"
 #include "models/database.h"                   /* struct node_db (RO shim) */
 #include "models/wallet_key.h"
@@ -53,6 +54,7 @@
 
 #include "util/log_macros.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +62,12 @@
 #include <unistd.h>
 #ifndef _WIN32
 #include <sys/resource.h>
+#include <signal.h>
+#include <poll.h>
+#include <termios.h>
+#else
+#include <io.h>
+#include <windows.h>
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -834,7 +842,7 @@ static void wrp_push_created(struct zcl_command_reply *reply,
 /* A crash must not write the phrase or the passphrase to a core file. The
  * process is one-shot and this does not make its memory secret; it closes the
  * one path that outlives it. */
-static void wrp_disable_core_dumps(void)
+void zcl_native_wallet_disable_core_dumps(void)
 {
 #ifndef _WIN32
     struct rlimit none = { 0, 0 };
@@ -981,7 +989,7 @@ static void wrp_create_body(const struct zcl_command_request *request,
 void zcl_native_handle_wallet_recovery_restore(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-    wrp_disable_core_dumps();
+    zcl_native_wallet_disable_core_dumps();
     int saved = wrp_stdout_to_stderr();
     wrp_restore_body(request, reply);
     if (saved >= 0 && !wrp_stdout_restore(saved)) {
@@ -1003,7 +1011,7 @@ void zcl_native_handle_wallet_recovery_restore(
 void zcl_native_handle_wallet_create(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-    wrp_disable_core_dumps();
+    zcl_native_wallet_disable_core_dumps();
     int saved = wrp_stdout_to_stderr();
     if (saved < 0) {
         wnh_fail(reply, ZCL_COMMAND_EXIT_FAILED, "STDOUT_UNAVAILABLE",
@@ -1028,6 +1036,370 @@ void zcl_native_handle_wallet_create(
     }
 }
 
+#define WRP_SETUP "core.wallet.setup"
+#define WRP_SETUP_PASS_CAP 513 /* wallet_lock_unlock accepts up to 512 bytes. */
+
+static void wrp_setup_fail(struct zcl_command_reply *reply, const char *code,
+                           const char *message)
+{
+    wnh_fail(reply, ZCL_COMMAND_EXIT_INVALID, code, message, WRP_SETUP);
+}
+
+static void wrp_setup_target_fail(struct zcl_command_reply *reply, struct zcl_result rc)
+{
+    enum zcl_command_exit ex;
+    const char *code = wrp_create_failure_code(rc.code, &ex);
+    wnh_fail(reply, ex, code, rc.code == -62 ?
+        "Wallet material or unfinished setup exists. Run z23 wallet status. "
+        "Use z23 core wallet recovery restore with your words and a fresh datadir." :
+        rc.message, WRP_SETUP);
+}
+
+#ifndef _WIN32
+static volatile sig_atomic_t wrp_setup_interrupted;
+
+static void wrp_setup_interrupt(int sig)
+{
+    (void)sig;
+    wrp_setup_interrupted = 1;
+}
+
+static const int wrp_setup_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
+struct wrp_setup_signal_scope {
+    struct sigaction saved[sizeof(wrp_setup_signals) / sizeof(wrp_setup_signals[0])];
+    size_t installed;
+};
+
+static bool wrp_setup_signal_begin(struct wrp_setup_signal_scope *scope)
+{
+    wrp_setup_interrupted = 0;
+    struct sigaction action = {.sa_handler = wrp_setup_interrupt};
+    if (sigemptyset(&action.sa_mask) != 0) return false;
+    for (size_t i = 0; i < sizeof(wrp_setup_signals) / sizeof(wrp_setup_signals[0]); ++i) {
+        if (sigaction(wrp_setup_signals[i], &action, &scope->saved[i]) != 0) return false;
+        ++scope->installed;
+    }
+    return true;
+}
+
+static bool wrp_setup_signal_end(struct wrp_setup_signal_scope *scope)
+{
+    bool ok = true;
+    while (scope->installed) {
+        size_t i = --scope->installed;
+        ok = sigaction(wrp_setup_signals[i], &scope->saved[i], NULL) == 0 && ok;
+    }
+    wrp_setup_interrupted = 0;
+    return ok;
+}
+#endif
+
+static bool wrp_setup_cancelled(void)
+{
+#ifndef _WIN32
+    return wrp_setup_interrupted != 0;
+#else
+    return false;
+#endif
+}
+
+static bool wrp_setup_write(int fd, const char *text)
+{
+    size_t left = strlen(text);
+    while (left) {
+        ssize_t n = write(fd, text, (unsigned)left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        text += n;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
+static bool wrp_setup_read_byte(unsigned char *ch)
+{
+#ifndef _WIN32
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    while (!wrp_setup_cancelled()) {
+        int ready = poll(&input, 1, 100);
+        if (!ready) continue;
+        if (ready < 0 || !(input.revents & POLLIN)) return false;
+        return read(STDIN_FILENO, ch, 1) == 1;
+    }
+    return false;
+#else
+    return read(STDIN_FILENO, ch, 1) == 1;
+#endif
+}
+
+/* Keyboard interrupt and EOF are handled as bytes while the terminal mode
+ * is scoped to a prompt. This lets Ctrl-C restore echo before unwinding. */
+static bool wrp_setup_read_line(char *out, size_t cap)
+{
+    size_t len = 0;
+    unsigned char ch = 0;
+    bool ok = false;
+    while (wrp_setup_read_byte(&ch)) {
+        if (ch == '\r' || ch == '\n') { ok = true; break; }
+        if (ch == 0 || ch == 3 || ch == 4 || ch == 26 || ch == 27) break;
+        if (ch == 8 || ch == 127) {
+            if (len) memory_cleanse(out + --len, 1);
+            continue;
+        }
+        if (len + 1 == cap) break;
+        out[len++] = (char)ch;
+    }
+    memory_cleanse(&ch, sizeof(ch));
+    out[len] = '\0';
+    return ok;
+}
+
+static bool wrp_setup_prompt(int fd, const char *prompt, char *out, size_t cap)
+{
+#ifdef _WIN32
+    HANDLE console = (HANDLE)_get_osfhandle(STDIN_FILENO);
+    DWORD saved;
+    if (!GetConsoleMode(console, &saved) ||
+        !SetConsoleMode(console, saved & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
+                                           ENABLE_PROCESSED_INPUT)))
+        return false;
+#else
+    struct termios saved;
+    if (tcgetattr(STDIN_FILENO, &saved) != 0) return false;
+    struct termios masked = saved;
+    masked.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    masked.c_iflag &= (tcflag_t)~(IXON | IXOFF);
+    masked.c_cc[VMIN] = 0;
+    masked.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &masked) != 0) return false;
+#endif
+    bool ok = wrp_setup_write(fd, prompt) && wrp_setup_read_line(out, cap);
+#ifdef _WIN32
+    bool restored = SetConsoleMode(console, saved) != 0;
+#else
+    int rc;
+    do { rc = tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved); }
+    while (rc < 0 && errno == EINTR);
+    bool restored = rc == 0;
+#endif
+    return wrp_setup_write(fd, "\n") && restored && ok && !wrp_setup_cancelled();
+}
+
+static bool wrp_setup_passphrase(struct zcl_command_reply *reply,
+    const char *pass, const char *confirmation)
+{
+    if (!pass || strlen(pass) < WALLET_CREATE_MIN_PASSPHRASE) {
+        wrp_setup_fail(reply, "PASSPHRASE_TOO_SHORT", "Use at least 12 bytes.");
+        return false;
+    }
+    if (strlen(pass) >= WRP_SETUP_PASS_CAP) {
+        wrp_setup_fail(reply, "PASSPHRASE_TOO_LONG", "Use at most 512 bytes.");
+        return false;
+    }
+    if (!confirmation || strcmp(pass, confirmation) != 0) {
+        wrp_setup_fail(reply, "PASSPHRASE_MISMATCH", "The passphrases did not match.");
+        return false;
+    }
+    return true;
+}
+
+static bool wrp_setup_prompt_passphrase(struct zcl_command_reply *reply,
+    int fd, char pass[WRP_SETUP_PASS_CAP])
+{
+    char confirmation[WRP_SETUP_PASS_CAP] = {0};
+    bool ok = wrp_setup_prompt(fd, "New passphrase (at least 12 bytes): ",
+                               pass, WRP_SETUP_PASS_CAP) &&
+              wrp_setup_prompt(fd, "Repeat passphrase: ", confirmation, sizeof(confirmation));
+    if (!ok) wrp_setup_fail(reply, "SETUP_CANCELLED", "Passphrase entry was cancelled.");
+    else ok = wrp_setup_passphrase(reply, pass, confirmation);
+    memory_cleanse(confirmation, sizeof(confirmation));
+    return ok;
+}
+
+static bool wrp_setup_confirm_words(int fd, const char *phrase)
+{
+    char card[640] = {0};
+    char answer[8] = {0};
+    int width = zcl_cli_render_resolve(fd).width;
+    bool ok = zcl_cli_render_wallet_words(phrase, width, card, sizeof(card)) &&
+              wrp_setup_write(fd, card) &&
+              wrp_setup_prompt(fd, "\nSaved all 24 words? Type yes: ", answer, sizeof(answer)) &&
+              strcmp(answer, "yes") == 0;
+    memory_cleanse(card, sizeof(card));
+    memory_cleanse(answer, sizeof(answer));
+    return ok;
+}
+
+static void wrp_setup_clear_data(struct zcl_command_reply *reply)
+{
+    json_cleanse_strings(&reply->data);
+    json_set_object(&reply->data);
+}
+
+/* Stage and size the reply data before commit. Only the address is filled
+ * in place afterward. The registry still owns envelope serialization. */
+static char *wrp_setup_reply(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply, const char *datadir, const char *phrase)
+{
+    char address[sizeof(((struct wallet_recovery_report *)0)->first_shielded_address)];
+    memset(address, 'z', sizeof(address) - 1);
+    address[sizeof(address) - 1] = '\0';
+    if (!json_push_kv_str(&reply->data, "datadir", datadir) ||
+        !json_push_kv_bool(&reply->data, "encrypted_at_rest", true) ||
+        !json_push_kv_bool(&reply->data, "committed", true) ||
+        !json_push_kv_str(&reply->data, "first_shielded_address", address) ||
+        (phrase && !json_push_kv_str(&reply->data, "phrase", phrase)) ||
+        json_write(&reply->data, NULL, 0) > request->success_data_budget)
+        return NULL;
+    return json_get_mut(&reply->data, "first_shielded_address")->val.s;
+}
+
+static void wrp_setup_cancel(struct zcl_command_reply *reply, const char *datadir,
+    const uint8_t nonce[32])
+{
+    wrp_setup_clear_data(reply);
+    struct zcl_result rc = wallet_creation_cancel(datadir, nonce);
+    if (!rc.ok) {
+        wnh_fail(reply, ZCL_COMMAND_EXIT_BLOCKED, "CANCEL_FAILED",
+                 "Could not cancel the prepared setup. Stop any running node and "
+                 "inspect z23 core wallet recovery status before retrying.", WRP_SETUP);
+        reply->error.mutated = true;
+    }
+}
+
+static void wrp_setup_create(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply, const char *datadir, const char *pass,
+    int terminal_fd)
+{
+    char phrase[MNEMONIC_MAX_PHRASE_SIZE] = {0};
+    uint8_t nonce[32];
+    struct zcl_result rc = wallet_creation_prepare(datadir, phrase, sizeof(phrase), nonce);
+    if (!rc.ok) { wrp_setup_target_fail(reply, rc); goto done; }
+    if (terminal_fd >= 0 && !wrp_setup_confirm_words(terminal_fd, phrase)) {
+        wrp_setup_fail(reply, "SETUP_CANCELLED", "Recovery words were not confirmed.");
+        wrp_setup_cancel(reply, datadir, nonce);
+        goto done;
+    }
+
+    char *address = wrp_setup_reply(request, reply, datadir, terminal_fd < 0 ? phrase : NULL);
+    if (!address) {
+        wrp_setup_fail(reply, "SETUP_REPLY_FAILED", "The complete setup reply would not fit.");
+        wrp_setup_cancel(reply, datadir, nonce);
+        goto done;
+    }
+
+    struct wallet_recovery_report report = {0};
+    if (terminal_fd >= 0 && wrp_setup_cancelled()) {
+        wrp_setup_fail(reply, "SETUP_CANCELLED", "Setup was interrupted before commit.");
+        wrp_setup_cancel(reply, datadir, nonce);
+        goto done;
+    }
+    rc = wallet_creation_commit(datadir, phrase, nonce, pass, &report);
+    if (!rc.ok) {
+        wrp_setup_target_fail(reply, rc);
+        wrp_setup_cancel(reply, datadir, nonce);
+        goto done;
+    }
+    memcpy(address, report.first_shielded_address, strlen(report.first_shielded_address) + 1);
+    reply->error.mutated = true;
+done:
+    memory_cleanse(phrase, sizeof(phrase));
+    memory_cleanse(nonce, sizeof(nonce));
+}
+
+static bool wrp_setup_script_confirmed(const struct json_value *input,
+                                       struct zcl_command_reply *reply)
+{
+    const struct json_value *confirm = json_get(input, "confirm");
+    if (confirm && confirm->type == JSON_BOOL && json_get_bool(confirm)) return true;
+    wrp_setup_fail(reply, "CONFIRM_REQUIRED",
+                   "Use confirm:true to create the wallet and receive the recovery words once.");
+    return false;
+}
+
+static void wrp_setup_body(const struct zcl_command_request *request,
+                          struct zcl_command_reply *reply, int terminal_fd)
+{
+    const bool scripted = zcl_native_input_was_stdin();
+    const char *datadir = json_get_str(json_get(request->input, "datadir"));
+    if (!json_get(request->input, "datadir") && !scripted)
+        datadir = zcl_native_command_datadir();
+    if (!datadir || !datadir[0]) {
+        wrp_setup_fail(reply, "MISSING_DATADIR", "Name an empty datadir for the new wallet.");
+        return;
+    }
+    struct zcl_result rc = wallet_creation_preflight(datadir);
+    if (!rc.ok) { wrp_setup_target_fail(reply, rc); return; }
+    wrp_select_chain_params_if_standalone();
+
+    if (scripted) {
+        const char *pass = json_get_str(json_get(request->input, "passphrase"));
+        const char *again = json_get_str(json_get(request->input, "passphrase_confirmation"));
+        if (wrp_setup_script_confirmed(request->input, reply) &&
+            wrp_setup_passphrase(reply, pass, again))
+            wrp_setup_create(request, reply, datadir, pass, -1);
+        return;
+    }
+
+    char pass[WRP_SETUP_PASS_CAP] = {0};
+    if (wrp_setup_prompt_passphrase(reply, terminal_fd, pass))
+        wrp_setup_create(request, reply, datadir, pass, terminal_fd);
+    memory_cleanse(pass, sizeof(pass));
+}
+
+static void wrp_setup_dispatch(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply, int terminal_fd)
+{
+#ifndef _WIN32
+    struct wrp_setup_signal_scope scope = {0};
+    if (terminal_fd >= 0 && !wrp_setup_signal_begin(&scope))
+        wrp_setup_fail(reply, "TERMINAL_UNAVAILABLE", "Cannot protect terminal state during setup.");
+    else
+#endif
+        wrp_setup_body(request, reply, terminal_fd);
+#ifndef _WIN32
+    if (terminal_fd >= 0 && !wrp_setup_signal_end(&scope)) {
+        bool mutated = reply->error.mutated;
+        wrp_setup_clear_data(reply);
+        wrp_setup_fail(reply, "TERMINAL_RESTORE_FAILED",
+                       "Inspect z23 core wallet recovery status before retrying.");
+        reply->error.mutated = mutated;
+    }
+#endif
+}
+
+void zcl_native_handle_wallet_setup(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    const bool scripted = zcl_native_input_was_stdin();
+    const bool machine = request->context && request->context->machine_output;
+    const bool terminal = zcl_native_interactive_dispatch() &&
+                          isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+                          (!machine || isatty(STDERR_FILENO));
+    if (!scripted && (!terminal || json_get(request->input, "passphrase") ||
+        json_get(request->input, "passphrase_confirmation") || json_get(request->input, "confirm"))) {
+        wrp_setup_fail(reply, "STDIN_REQUIRED",
+                       "Use an interactive terminal or pass the setup JSON through --input=-.");
+        return;
+    }
+
+    zcl_native_wallet_disable_core_dumps();
+    int saved = wrp_stdout_to_stderr();
+    if (saved < 0) {
+        wrp_setup_fail(reply, "STDOUT_UNAVAILABLE", "Cannot isolate setup output from diagnostics.");
+        return;
+    }
+    int terminal_fd = machine ? STDERR_FILENO : saved;
+    wrp_setup_dispatch(request, reply, scripted ? -1 : terminal_fd);
+    if (!wrp_stdout_restore(saved)) {
+        bool mutated = reply->error.mutated;
+        wrp_setup_clear_data(reply);
+        wrp_setup_fail(reply, "STDOUT_RESTORE_FAILED",
+                       "Reply withheld. Inspect z23 core wallet recovery status before retrying.");
+        reply->error.mutated = mutated;
+    }
+}
+
 /* ── core.wallet.recovery.new ──────────────────────────────────────────
  *
  * A fresh recovery phrase and nothing else: no datadir, no database, no lock,
@@ -1040,7 +1412,7 @@ void zcl_native_handle_wallet_recovery_new(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     (void)request;
-    wrp_disable_core_dumps();
+    zcl_native_wallet_disable_core_dumps();
     char phrase[MNEMONIC_MAX_PHRASE_SIZE];
     struct zcl_result r = wallet_create_phrase(phrase, sizeof(phrase));
     if (!r.ok) {

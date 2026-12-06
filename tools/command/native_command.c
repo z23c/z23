@@ -34,6 +34,7 @@
 #include "kernel/command_registry.h"
 #include "session/fleet_board_proto.h"
 #include "json/json.h"
+#include "support/cleanse.h"
 #include "zutf8/zutf8.h"
 #if defined(ZCL_TESTING) && !defined(ZCL_DEV_BUILD)
 #include "devloop.h"
@@ -77,6 +78,9 @@
 
 #include <ctype.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <signal.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,6 +131,7 @@ bool zcl_native_command_is_root(const char *word)
          * for exactly the reason above: a four-word canonical path is not
          * what someone types on their first day. */
         "join", "update",
+        "wallet",
         /* `general` is the dispatch brief for one territory (engine/composition/commands/
          * code.def). It is a root rather than a `code.*` child because it is
          * what an agent runs BEFORE it starts work, and putting a prefix
@@ -329,7 +334,7 @@ static bool bridge_has_exact_binding(const char *path)
 static char g_bridge_datadir[512];
 static int g_bridge_rpc_port;
 static bool g_bridge_rpc_ready;
-static bool g_native_input_from_stdin;
+static thread_local bool g_native_input_from_stdin;
 static bool g_native_envelope_on_stderr;
 static bool g_native_datadir_explicit;
 static enum chain_network g_native_network = CHAIN_MAIN;
@@ -2995,17 +3000,6 @@ static bool nc_parse_size_control(const char *value, size_t minimum,
     return true;
 }
 
-/* Read the whole `--input=-` document, refusing anything past `max_bytes`.
- * `max_bytes` is the caller's per-leaf budget from
- * zcl_command_registry_input_budget_bytes(), NOT a constant: a leaf that
- * declares a 1 MiB manifest key must be able to receive 2 MiB of hex, and a
- * leaf that declares only short keys must not. `*oversize` distinguishes
- * "the document is bigger than this leaf can take" from "the read failed",
- * so the CLI can name the rule instead of reporting a generic parse error. */
-static char *nc_read_stdin(size_t max_bytes, bool *oversize)
-{
-    return zcl_native_read_stdin(max_bytes, oversize, NULL);
-}
 #ifdef ZCL_DEV_BUILD
 enum nc_dev_retrieval_flags_result {
     NC_DEV_RETRIEVAL_NOT_REQUESTED,
@@ -3096,7 +3090,7 @@ static bool nc_dev_retrieval_read_input(const struct zcl_command_spec *spec,
 {
     bool oversize = false;
     size_t input_budget = zcl_command_registry_input_budget_bytes(spec);
-    char *raw = nc_read_stdin(input_budget, &oversize);
+    char *raw = zcl_native_read_stdin(input_budget, &oversize, NULL);
     json_init(input);
     bool parsed = raw && json_read(input, raw, strlen(raw)) &&
                   input->type == JSON_OBJ;
@@ -4452,6 +4446,25 @@ static bool nc_main_flag_format_bad(bool seen, const char *value)
 }
 
 /* True when the leaf declares `key` among its input keys. */
+static bool nc_main_is_wallet_setup(const struct nc_main_state *st)
+{
+    return strcmp(st->spec->path, "core.wallet.setup") == 0;
+}
+
+static void nc_main_input_free(struct nc_main_state *st)
+{
+    if (nc_main_is_wallet_setup(st))
+        json_cleanse_strings(&st->input);
+    json_free(&st->input);
+}
+
+static bool nc_main_wallet_stdin_only(const struct nc_main_state *st, const char *key)
+{
+    return nc_main_is_wallet_setup(st) &&
+        (strcmp(key, "passphrase") == 0 || strcmp(key, "passphrase_confirmation") == 0 ||
+         strcmp(key, "confirm") == 0);
+}
+
 static bool nc_main_leaf_declares_key(const struct nc_main_state *st,
                                       const char *key)
 {
@@ -4735,6 +4748,20 @@ static enum nc_main_flag_result nc_main_apply_flag_group4(
 typedef enum nc_main_flag_result (*nc_main_flag_group_fn)(
     const char *, const char *, struct nc_main_state *, char *, size_t);
 
+static enum nc_main_flag_result nc_main_set_leaf_flag(struct nc_main_state *st,
+    const char *key, const char *value, char *why, size_t why_cap)
+{
+    if (nc_main_wallet_stdin_only(st, key)) {
+        (void)snprintf(why, why_cap, "wallet setup credentials and confirmation require --input=-");
+        return NC_FLAG_BAD;
+    }
+    if (!nc_set_host_value(st->spec, &st->flags, key, value)) {
+        (void)snprintf(why, why_cap, "malformed, duplicate, or out-of-range --%s value", key);
+        return NC_FLAG_BAD;
+    }
+    return NC_FLAG_OK;
+}
+
 /* One flag word: response controls and client targets first, then the
  * leaf's own typed input. `next_word` is the word after it, if any. */
 static enum nc_main_flag_result nc_main_apply_flag(
@@ -4772,13 +4799,7 @@ static enum nc_main_flag_result nc_main_apply_flag(
         value = next_word;
         *consumed_next = true;
     }
-    if (!nc_set_host_value(st->spec, &st->flags, flag_key, value)) {
-        (void)snprintf(why, why_cap,
-                       "malformed, duplicate, or out-of-range --%s value",
-                       flag_key);
-        return NC_FLAG_BAD;
-    }
-    return NC_FLAG_OK;
+    return nc_main_set_leaf_flag(st, flag_key, value, why, why_cap);
 }
 
 /* True when a bare `key=value` word may name `key`: every positional slot is
@@ -5046,12 +5067,14 @@ static bool nc_main_build_input(struct nc_main_state *st, int *rc)
         if (strcmp(st->input_flag, "-") == 0) {
             g_native_input_from_stdin = true;
             bool oversize = false;
-            char *raw = nc_read_stdin(input_budget, &oversize);
-            bool ok = raw && json_read(&st->input, raw, strlen(raw)) &&
+            size_t raw_len = 0;
+            char *raw = zcl_native_read_stdin(input_budget, &oversize, &raw_len);
+            bool ok = raw && json_read(&st->input, raw, raw_len) &&
                       st->input.type == JSON_OBJ;
+            if (raw) memory_cleanse(raw, raw_len + 1);
             free(raw);
             if (!ok) {
-                json_free(&st->input);
+                nc_main_input_free(st);
                 json_free(&st->flags);
                 char detail[192];
                 if (oversize)
@@ -5071,7 +5094,7 @@ static bool nc_main_build_input(struct nc_main_state *st, int *rc)
                 return false;
             }
         } else if (strlen(st->input_flag) > input_budget) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             json_free(&st->flags);
             char detail[192];
             (void)snprintf(detail, sizeof(detail),
@@ -5087,7 +5110,7 @@ static bool nc_main_build_input(struct nc_main_state *st, int *rc)
         } else if (!json_read(&st->input, st->input_flag,
                               strlen(st->input_flag)) ||
                    st->input.type != JSON_OBJ) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             json_free(&st->flags);
             nc_print_error_next_string(
                 st->spec->path, "BAD_INPUT", "normalize",
@@ -5132,7 +5155,7 @@ static bool nc_main_guide_paths(struct nc_main_state *st, int *rc)
     ok = ok && json_push_kv(&st->input, "paths", &paths);
     json_free(&paths);
     if (!ok) {
-        json_free(&st->input);
+        nc_main_input_free(st);
         nc_print_error(st->spec->path, "BAD_INPUT", "normalize",
                        "could not set positional paths", "paths", "", "", "");
         *rc = ZCL_COMMAND_EXIT_INTERNAL;
@@ -5156,7 +5179,7 @@ static bool nc_main_attest_paths(struct nc_main_state *st, int *rc)
     ok = ok && json_push_kv(&st->input, "paths", &paths);
     json_free(&paths);
     if (!ok) {
-        json_free(&st->input);
+        nc_main_input_free(st);
         nc_print_error(st->spec->path, "BAD_INPUT", "normalize",
                        "could not set attestation paths", "paths", "", "", "");
         *rc = ZCL_COMMAND_EXIT_INTERNAL;
@@ -5180,7 +5203,7 @@ static bool nc_main_map_positionals(struct nc_main_state *st, int *rc)
     const char *at = pk;
     for (size_t i = 0; i < st->npos; i++) {
         if (!at || !*at) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error_next_string(
                 st->spec->path, "TOO_MANY_ARGS", "normalize",
                 "more positional arguments than the leaf accepts",
@@ -5193,7 +5216,7 @@ static bool nc_main_map_positionals(struct nc_main_state *st, int *rc)
         size_t klen = end ? (size_t)(end - at) : strlen(at);
         char key[64];
         if (klen >= sizeof(key)) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error(st->spec->path, "BAD_SCHEMA", "normalize",
                            "positional key too long", st->spec->path, "", "",
                            "");
@@ -5203,7 +5226,7 @@ static bool nc_main_map_positionals(struct nc_main_state *st, int *rc)
         memcpy(key, at, klen);
         key[klen] = 0;
         if (!nc_set_host_value(st->spec, &st->input, key, st->positional[i])) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error(st->spec->path, "BAD_INPUT", "normalize",
                            "could not set positional argument", key, "",
                            "", "");
@@ -5231,7 +5254,7 @@ static bool nc_main_validate_input(struct nc_main_state *st, int *rc)
     char why[128];
     if (!zcl_command_registry_input_validate(st->spec, &st->input, why,
                                              sizeof(why))) {
-        json_free(&st->input);
+        nc_main_input_free(st);
         char detail[ZCL_COMMAND_MAX_PATH + 512];
         (void)zcl_command_registry_input_reject_detail(st->spec, why, detail,
                                                        sizeof(detail));
@@ -5256,7 +5279,7 @@ static bool nc_main_normalize_controls(struct nc_main_state *st, int *rc)
     const struct json_value *input_view = json_get(&st->input, "view");
     if (input_view) {
         if (st->seen_view) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error_next_string(
                 st->spec->path, "DUPLICATE_CONTROL", "normalize",
                 "view was supplied both inside --input and as a flag", "view",
@@ -5271,7 +5294,7 @@ static bool nc_main_normalize_controls(struct nc_main_state *st, int *rc)
         json_get(&st->input, "max_items");
     if (input_max_items) {
         if (st->seen_max_items) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error_next_string(
                 st->spec->path, "DUPLICATE_CONTROL", "normalize",
                 "max_items was supplied both inside --input and as a flag",
@@ -5286,7 +5309,7 @@ static bool nc_main_normalize_controls(struct nc_main_state *st, int *rc)
         json_get(&st->input, "cursor");
     if (input_cursor_value) {
         if (st->seen_cursor) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error_next_string(
                 st->spec->path, "DUPLICATE_CONTROL", "normalize",
                 "cursor was supplied both inside --input and as a flag",
@@ -5319,9 +5342,37 @@ static bool nc_main_precheck_flag_keys(struct nc_main_state *st, int *rc)
     return true;
 }
 
+static bool nc_wallet_setup_write_reply(const char *text, bool rendered);
+
+static bool nc_main_wallet_transport(struct nc_main_state *st, int *rc)
+{
+    if (!nc_main_is_wallet_setup(st)) return true;
+    zcl_native_wallet_disable_core_dumps();
+    const bool scripted = st->input_flag && strcmp(st->input_flag, "-") == 0;
+    if (scripted || !isatty(STDOUT_FILENO)) g_nc_format_json = true;
+    if (!st->input_file_flag && !st->field_csv && !st->seen_brief &&
+        !st->suggest_next && (!st->input_flag || (scripted && !isatty(STDIN_FILENO)))) {
+        /* Probe the destination before reading secrets or preparing a wallet.
+         * Leading whitespace is part of the same JSON document. */
+        if (!scripted || nc_wallet_setup_write_reply(" ", true)) return true;
+        json_free(&st->flags);
+        fputs("Wallet setup needs a writable JSON output. Nothing was created.\n", stderr);
+        *rc = ZCL_COMMAND_EXIT_FAILED;
+        return false;
+    }
+    json_free(&st->flags);
+    nc_print_error(st->spec->path, "SETUP_TRANSPORT_REFUSED", "normalize",
+                   "Use a terminal or pipe JSON with --input=-. Keep the complete reply.",
+                   "", "", "", "");
+    *rc = ZCL_COMMAND_EXIT_INVALID;
+    return false;
+}
+
 static bool nc_main_prepare_input(struct nc_main_state *st, int *rc,
                                   const struct zcl_native_standalone_runtime *runtime)
 {
+    if (!nc_main_wallet_transport(st, rc))
+        return false;
     if (!nc_main_build_input(st, rc))
         return false;
     if (!nc_main_precheck_flag_keys(st, rc))
@@ -5333,7 +5384,7 @@ static bool nc_main_prepare_input(struct nc_main_state *st, int *rc,
     if (runtime && runtime->argv_datadir && strcmp(st->spec->path, "app.tasks") == 0 &&
         !json_get(&st->input, "datadir") &&
         !json_push_kv_str(&st->input, "datadir", runtime->argv_datadir)) {
-        json_free(&st->input);
+        nc_main_input_free(st);
         nc_print_error(st->spec->path, "ALLOCATION_FAILED", "normalize",
                        "could not bind the requested Tasks directory", "datadir", "", "", "");
         *rc = ZCL_COMMAND_EXIT_INTERNAL;
@@ -5368,7 +5419,7 @@ static bool nc_main_train_input(struct nc_main_state *st, int *rc)
     json_init(&st->input);
     if (!zcl_native_dev_train_cli_input(st->words, st->count, st->consumed,
                                         &st->input, why, sizeof(why))) {
-        json_free(&st->input);
+        nc_main_input_free(st);
         json_free(&st->flags);
         nc_print_error(st->spec->path, "INVALID_ARGUMENTS", "parse", why,
                        st->spec->path, "", "", "");
@@ -5432,14 +5483,14 @@ static bool nc_compare_begin(struct nc_main_state *st,
 {
         if (!runtime || !runtime->begin || !runtime->end || !runtime->cancelled ||
             !runtime->reserve_cleanup || !runtime->cleanup) {
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error(st->spec->path, "CANCELLATION_UNAVAILABLE", "dispatch",
                 "comparison requires an entry-owned cancellation scope", "", "", "", "");
             *rc = ZCL_COMMAND_EXIT_BLOCKED; return false;
         }
         if (!runtime->begin(runtime->context)) {
             bool restored = runtime->end(runtime->context);
-            json_free(&st->input);
+            nc_main_input_free(st);
             nc_print_error(st->spec->path, "CANCELLATION_SETUP_FAILED", "dispatch",
                 restored ? "signal scope refused" : "signal restoration failed", "", "", "", "");
             *rc = ZCL_COMMAND_EXIT_INTERNAL; return false;
@@ -5458,7 +5509,7 @@ static bool nc_compare_end(struct nc_main_state *st,
         bool restored = runtime->end(runtime->context);
         bool cancelled = runtime->cancelled(runtime->context);
         if (!cleaned || !restored || cancelled) {
-            memset(out, 0, capacity); json_free(&st->input);
+            memset(out, 0, capacity); nc_main_input_free(st);
             nc_print_error(st->spec->path,
                 !cleaned ? (strcmp(st->spec->path, "core.consensus.bundle.validate") == 0 ? "VALIDATION_CLEANUP_FAILED" : "COMPARISON_CLEANUP_FAILED") :
                 restored ? (strcmp(st->spec->path, "core.consensus.bundle.validate") == 0 ? "VALIDATION_CANCELLED" : "COMPARISON_CANCELLED") : "CANCELLATION_RESTORE_FAILED",
@@ -5564,7 +5615,8 @@ static bool nc_main_execute(struct nc_main_state *st,
     g_native_envelope_on_stderr = false;
     bool previous_interactive_dispatch = g_nc_interactive_dispatch;
     bool previous_gio_open_dispatch = g_nc_gio_open_dispatch;
-    g_nc_interactive_dispatch = nc_presentation_allowed(st);
+    g_nc_interactive_dispatch = nc_presentation_allowed(st) ||
+        (nc_main_is_wallet_setup(st) && st->seen_format && isatty(STDERR_FILENO));
     g_nc_gio_open_dispatch = false;
 #if defined(__linux__)
     if (g_nc_interactive_dispatch && strcmp(st->spec->path, "app.open") == 0) {
@@ -5581,7 +5633,7 @@ static bool nc_main_execute(struct nc_main_state *st,
     g_nc_gio_open_dispatch = previous_gio_open_dispatch;
     if (scoped && !nc_compare_end(st, runtime, out, out_cap, rc)) return false;
     g_native_input_from_stdin = false;
-    json_free(&st->input);
+    nc_main_input_free(st);
     if (n == 0) {
         nc_print_error(st->spec->path, "EXECUTE_FAILED", "serialize",
                        "handler produced no bounded result", st->spec->path, "",
@@ -5756,6 +5808,45 @@ static int nc_main_run_without_handler(struct nc_main_state *st)
     return NC_MAIN_CONTINUE;
 }
 
+static bool nc_wallet_setup_write_reply(const char *text, bool rendered)
+{
+#ifndef _WIN32
+    struct sigaction old;
+    struct sigaction ignore = {.sa_handler = SIG_IGN};
+    if (sigemptyset(&ignore.sa_mask) < 0 || sigaction(SIGPIPE, &ignore, &old) < 0)
+        return false;
+#endif
+    bool ok = fputs(text, stdout) != EOF &&
+              (rendered || fputc('\n', stdout) != EOF) && fflush(stdout) == 0;
+#ifndef _WIN32
+    ok = sigaction(SIGPIPE, &old, NULL) == 0 && ok;
+#endif
+    return ok;
+}
+
+static int nc_main_print_result(const struct nc_main_state *st,
+    char *out, size_t out_cap, enum zcl_command_exit exit_code)
+{
+    if (!nc_main_is_wallet_setup(st)) {
+        nc_print_doc(out, st->spec->path);
+        return (int)exit_code;
+    }
+
+    char card[ZCL_COMMAND_LIST_BUDGET + 1];
+    struct zcl_cli_render_env env = *nc_render_env();
+    env.human = !g_nc_format_json && isatty(STDOUT_FILENO);
+    bool rendered = zcl_cli_render_doc(out, strlen(out), st->spec->path,
+                                      &env, card, sizeof(card)) > 0;
+    bool delivered = nc_wallet_setup_write_reply(rendered ? card : out, rendered);
+    memory_cleanse(out, out_cap);
+    if (!delivered) {
+        fputs("Wallet setup output could not be delivered. The wallet may already "
+              "be committed. Check z23 core wallet recovery status for the same datadir.\n", stderr);
+        return ZCL_COMMAND_EXIT_FAILED;
+    }
+    return (int)exit_code;
+}
+
 int zcl_native_command_main_standalone(const char *root_word, const char *const *args,
                             int nargs, const char *datadir, int rpc_port,
                             enum chain_network network,
@@ -5799,7 +5890,7 @@ int zcl_native_command_main_standalone(const char *root_word, const char *const 
     size_t out_cap = nc_main_response_capacity(st.spec);
     char *out = zcl_malloc(out_cap, "native_command_response");
     if (!out) {
-        json_free(&st.input);
+        nc_main_input_free(&st);
         nc_print_error(st.spec->path, "ALLOCATION_FAILED", "serialize",
                        "could not allocate bounded command response", st.spec->path,
                        "", "", "");
@@ -5825,9 +5916,9 @@ int zcl_native_command_main_standalone(const char *root_word, const char *const 
         return rc;
     }
 
-    nc_print_doc(out, st.spec->path);
+    rc = nc_main_print_result(&st, out, out_cap, exit_code);
     free(out);
-    return (int)exit_code;
+    return rc;
 }
 
 int zcl_native_command_main(const char *root_word, const char *const *args,

@@ -24,6 +24,7 @@ extern "C" {
 
 bool zcl_native_command_is_root(const char *word);
 bool zcl_native_interactive_dispatch(void);
+void zcl_native_wallet_disable_core_dumps(void);
 bool zcl_native_take_gio_open_dispatch(void);
 
 /* The checkout a request runs against: the request context's source root,

@@ -183,7 +183,7 @@ static bool wcr_cap_end(struct wcr_cap *c, char *out, size_t cap, size_t *length
 
 /* Run `z23 core <args>` in process with `stdin_text` on standard input,
  * capturing stdout and stderr. */
-static bool wcr_cli_args(const char *const *args, int nargs,
+static bool wcr_cli_root(const char *root, const char *const *args, int nargs,
                          const char *stdin_text, struct wcr_run *run)
 {
     struct wcr_cap in, out, err;
@@ -191,7 +191,7 @@ static bool wcr_cli_args(const char *const *args, int nargs,
     ok = wcr_cap_begin(&out, stdout, NULL) && ok;
     ok = wcr_cap_begin(&err, stderr, NULL) && ok;
     if (ok) {
-        run->rc = zcl_native_command_main("core", args, nargs, "", 0,
+        run->rc = zcl_native_command_main(root, args, nargs, "", 0,
                                           CHAIN_MAIN, false);
     }
     ok = wcr_cap_end(&in, NULL, 0, NULL) && ok;
@@ -201,6 +201,12 @@ static bool wcr_cli_args(const char *const *args, int nargs,
 }
 
 /* Run `z23 core wallet create --input=-` with `stdin_text` on standard input. */
+static bool wcr_cli_args(const char *const *args, int nargs,
+                         const char *stdin_text, struct wcr_run *run)
+{
+    return wcr_cli_root("core", args, nargs, stdin_text, run);
+}
+
 static bool wcr_cli(const char *stdin_text, struct wcr_run *run)
 {
     const char *args[] = {"wallet", "create", "--input=-", "--format=json"};
@@ -3962,6 +3968,110 @@ static int creation_fresh_history_fixture(void)
     return failures;
 }
 
+static bool wcr_setup(const char *dir, const char *pass, const char *again,
+                      struct wcr_run *run)
+{
+    char input[1400];
+    const char *args[] = {"setup", "--input=-"};
+    snprintf(input, sizeof(input),
+             "{\"datadir\":\"%s\",\"passphrase\":\"%s\","
+             "\"passphrase_confirmation\":\"%s\",\"confirm\":true}", dir, pass, again);
+    bool ok = wcr_cli_root("wallet", args, 2, input, run);
+    memory_cleanse(input, sizeof(input));
+    return ok;
+}
+
+static int wcr_setup_check_disk(const char *dir, const char *phrase)
+{
+    int failures = 0;
+    struct node_db db;
+    struct wallet_sqlite ws;
+    bool opened = wcr_open(&db, dir);
+    bool wallet_open = opened && wallet_sqlite_open_r(&ws, db.db).ok;
+    uint8_t expected[32], actual[32] = {0};
+    wcr_phrase_seed(phrase, expected);
+    WCR_CHECK("setup seed is locked on disk and plaintext seed is absent",
+              wallet_open && wallet_sqlite_sapling_seed_state(&ws, NULL) == WALLET_SEED_LOCKED &&
+              wcr_count_in_tree(dir, (const char *)expected, sizeof(expected)) == 0);
+    bool unlocked = wallet_open && wallet_lock_unlock(NULL, NULL, WCR_PASS).ok;
+    WCR_CHECK("setup seed decrypts to the displayed phrase",
+              unlocked && wallet_sqlite_sapling_seed_state(&ws, actual) == WALLET_SEED_UNLOCKED &&
+              memcmp(actual, expected, sizeof(actual)) == 0);
+    wallet_lock_lock(NULL);
+    if (wallet_open) wallet_sqlite_close(&ws);
+    if (opened) node_db_close(&db);
+    memory_cleanse(expected, sizeof(expected));
+    memory_cleanse(actual, sizeof(actual));
+    return failures;
+}
+
+static int wcr_setup_check_reply(const struct wcr_run *run, const char *dir,
+    const char *plan, const char *phrase, const char *address)
+{
+    int failures = 0;
+    const struct wallet_recovery_request req = {
+        .datadir = plan, .phrase = phrase, .dry_run = true, .shielded_only = true,
+    };
+    struct wallet_recovery_report report = {0};
+    WCR_CHECK("setup emits one valid 24-word phrase matching its address",
+              wallet_recovery_run(&req, &report).ok && report.word_count == 24 &&
+              report.phrase_valid && strcmp(address, report.first_shielded_address) == 0 &&
+              wcr_count(run->wire, run->wire_len, phrase, strlen(phrase)) == 1);
+    WCR_CHECK("setup credentials stay out of output, logs and datadir files",
+              !strstr(run->wire, WCR_PASS) && !strstr(run->err, WCR_PASS) &&
+              !strstr(run->err, phrase) && !wcr_count_in_tree(dir, phrase, strlen(phrase)));
+    return failures;
+}
+
+static int creation_setup_fixture(void)
+{
+    int failures = 0;
+    char dir[1024], plan[1024], phrase[600] = {0}, address[200] = {0};
+    struct wcr_run run = {0};
+    wcr_fixture(dir, sizeof(dir), "setup");
+    wcr_fixture(plan, sizeof(plan), "setup_plan");
+    wallet_lock_reset_for_test();
+    bool ran = wcr_setup(dir, WCR_PASS, WCR_PASS, &run);
+    bool got = ran && run.rc == 0 && wcr_field(&run, "phrase", phrase, sizeof(phrase)) &&
+               wcr_field(&run, "first_shielded_address", address, sizeof(address));
+    WCR_CHECK("wallet setup alias commits encrypted custody and returns zs address",
+              got && wcr_data_bool(&run, "encrypted_at_rest") &&
+              wcr_data_bool(&run, "committed") && strncmp(address, "zs", 2) == 0);
+    if (got) failures += wcr_setup_check_reply(&run, dir, plan, phrase, address);
+    WCR_CHECK("second setup refuses and returns no phrase",
+              wcr_setup(dir, WCR_PASS, WCR_PASS, &run) && run.rc != 0 &&
+              wcr_error_is(&run, "WALLET_ALREADY_PRESENT") && !strstr(run.wire, "\"phrase\":"));
+    if (got) failures += wcr_setup_check_disk(dir, phrase);
+    memory_cleanse(phrase, sizeof(phrase));
+    memory_cleanse(&run, sizeof(run));
+    return failures;
+}
+
+static int creation_setup_refusals(void)
+{
+    int failures = 0;
+    char dir[1024], legacy[1100];
+    struct wcr_run run = {0};
+    wcr_fixture(dir, sizeof(dir), "setup_refusal");
+    WCR_CHECK("setup refuses short passphrase without opening a database",
+              wcr_setup(dir, "short", "short", &run) && run.rc != 0 &&
+              wcr_error_is(&run, "PASSPHRASE_TOO_SHORT") && !wcr_exists(dir, "node.db"));
+    WCR_CHECK("setup refuses mismatched passphrases without opening a database",
+              wcr_setup(dir, WCR_PASS, "different-secret", &run) && run.rc != 0 &&
+              wcr_error_is(&run, "PASSPHRASE_MISMATCH") && !wcr_exists(dir, "node.db"));
+    const char *argv[] = {"setup", "--input=-", ("--passphrase=" WCR_PASS)};
+    WCR_CHECK("setup refuses argv passphrase even with --input=-",
+              wcr_cli_root("wallet", argv, 3, "{}", &run) && run.rc != 0 &&
+              wcr_error_is(&run, "BAD_FLAG") && !strstr(run.wire, WCR_PASS) &&
+              !strstr(run.err, WCR_PASS));
+    snprintf(legacy, sizeof(legacy), "%s/wallet", dir);
+    WCR_CHECK("setup refuses a legacy wallet directory",
+              mkdir(legacy, 0700) == 0 && wcr_setup(dir, WCR_PASS, WCR_PASS, &run) &&
+              run.rc != 0 && wcr_error_is(&run, "WALLET_ALREADY_PRESENT") &&
+              !wcr_exists(dir, "node.db"));
+    return failures;
+}
+
 /* Case identity and ownership live in one table. The registered base group
  * proves the partition; each shard group runs its assigned cases in table
  * order, so a case only ever moves between shards and none is dropped.
@@ -3984,6 +4094,8 @@ static const struct wcr_case g_wcr_cases[] = {
     WCR_CASE(creation_cancel_fixture, 1),
     WCR_CASE(creation_atomic_failure_fixture, 2),
     WCR_CASE(creation_cli_fixture, 2),
+    WCR_CASE(creation_setup_fixture, 2),
+    WCR_CASE(creation_setup_refusals, 2),
     WCR_CASE(creation_exit_fixture, 2),
     WCR_CASE(creation_fresh_history_fixture, 1),
     WCR_CASE(t_round_trip, 3),
@@ -4069,7 +4181,7 @@ int test_wallet_create(void)
     bool nonempty = true;
     for (unsigned s = 0; s < WCR_SHARD_COUNT; s++)
         nonempty &= counts[s] > 0;
-    if (WCR_CASE_COUNT != 34u || !unique || !nonempty) {
+    if (WCR_CASE_COUNT != 36u || !unique || !nonempty) {
         fprintf(stderr, "wallet_create: case partition invalid\n");
         failures++;
     }

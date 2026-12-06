@@ -35,6 +35,8 @@ TX_NONCHAIN_COMMAND("core.wallet.recovery.new", "wallet_key_management",
     "Draws a new phrase in memory and shows it once; it creates no chain transaction.")
 TX_NONCHAIN_COMMAND("core.wallet.create", "wallet_key_management",
     "Creates a new local wallet and shows its phrase once; it creates no chain transaction.")
+TX_NONCHAIN_COMMAND("core.wallet.setup", "wallet_key_management",
+    "Guides offline encrypted wallet creation without a transaction.")
 TX_NONCHAIN_COMMAND("core.wallet.rescan-witnesses", "wallet_scan",
     "Rebuilds local shielded witnesses from chain data; it creates no transaction.")
 TX_NONCHAIN_COMMAND("core.wallet.rescan", "wallet_scan",

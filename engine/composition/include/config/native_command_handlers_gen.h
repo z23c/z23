@@ -89,6 +89,7 @@ void zcl_native_handle_wallet_recovery_status(const struct zcl_command_request *
 void zcl_native_handle_wallet_recovery_restore(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_wallet_recovery_new(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_wallet_create(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_wallet_setup(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_wallet_rescan_witnesses(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_wallet_rescan(const struct zcl_command_request *, struct zcl_command_reply *);

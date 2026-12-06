@@ -4515,9 +4515,40 @@ static int test_contrib_submission_cards(void)
 
 /* ── group entry ───────────────────────────────────────────────────── */
 
+static int test_wallet_setup_cards(void)
+{
+    int failures = 0;
+    const char *phrase = "abandon abandon abandon abandon abandon abandon "
+        "abandon abandon abandon abandon abandon abandon abandon abandon "
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+    const char *doc = "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+        "\"datadir\":\"/fixture/long-name-for-a-new-wallet-setup\\u001b\","
+        "\"first_shielded_address\":\"zsaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+        "\"encrypted_at_rest\":true,\"passphrase\":\"secret-fixture\"}}";
+    TEST_CASE("wallet setup cards use printable ASCII at 40 and 80 columns") {
+        char out[700];
+        for (int width = 40; width <= 80; width += 40) {
+            ASSERT(zcl_cli_render_wallet_words(phrase, width, out, sizeof(out)) > 0);
+            ASSERT(cr_ascii_lines_within(out, (size_t)width));
+            ASSERT(strstr(out, " 1. abandon") && strstr(out, "24. art"));
+            struct zcl_cli_render_env env = cr_env(width, true);
+            ASSERT(zcl_cli_render_doc(doc, strlen(doc), "core.wallet.setup",
+                                      &env, out, sizeof(out)) > 0);
+            ASSERT(cr_ascii_lines_within(out, (size_t)width));
+            ASSERT(strstr(out, "Wallet encrypted and ready") && strstr(out, "zsaaaa") &&
+                   strstr(out, "z23 start") && strstr(out, "z23 status") &&
+                   strstr(out, "z23 core wallet backup now") &&
+                   strstr(out, "The 24 words will never be shown again."));
+            ASSERT(!strstr(out, "secret-fixture") && !strstr(out, "abandon"));
+        }
+    } TEST_END
+    return failures;
+}
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
+    failures += test_wallet_setup_cards();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

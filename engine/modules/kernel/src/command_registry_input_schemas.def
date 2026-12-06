@@ -33,6 +33,15 @@
     "ops.mesh.device.host.receiver"
 
 #define CR_INPUT_DESC_BOUNDS \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(passphrase, 1, 512), \
+                   "new wallet passphrase, stdin only, at least 12 bytes") }, \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(passphrase_confirmation, 1, 512), \
+                   "repeat the new passphrase, stdin only") }, \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(confirm), \
+                   "authorize scripted creation and receipt of the only phrase copy") }, \
     /* ops.mesh.device.pair: whole days to renew, seconds before expiry. */ \
     { "ops.mesh.device.pair.renew", \
       ZCL_DESC_ROW(ZCL_DESC_INT(grant_days, 1, 30), \

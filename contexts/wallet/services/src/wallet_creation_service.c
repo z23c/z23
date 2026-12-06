@@ -2,12 +2,14 @@
  * Offline wallet creation prepare, commit, and cancellation. */
 #include "wallet_recovery_internal.h"
 #include "services/wallet_create_service.h"
+#include "services/wallet_restore_service.h"
 #include "core/random.h"
 #include "models/wallet_key.h"
 #include "support/cleanse.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
+#include "platform/private_file.h"
 #include "wallet/mnemonic.h"
 #include "wallet/wallet.h"
 #include "wallet/wallet_lock.h"
@@ -123,6 +125,55 @@ static struct zcl_result wrc_creation_prepare_locked(const char *datadir, char *
     return rc;
 }
 
+/* Read-only guidance before prompting. Prepare and commit still take their
+ * writer locks and prove the target again before opening it for writes. */
+static struct zcl_result wrc_creation_probe(const struct wallet_recovery_request *req,
+    struct wallet_recovery_report *report)
+{
+    if (wallet_create_legacy_present(req->datadir))
+        return ZCL_ERR(-62, "datadir holds a legacy wallet");
+    if (platform_private_path_absent(report->target_db)) return ZCL_OK;
+    struct wrc_run st = {0};
+    st.wlock.fd = -1;
+    struct zcl_result rc = wrc_open_existing_target_ro(req, report, &st);
+    if (!rc.ok) return rc;
+    struct wallet_create_pending pending;
+    if (!wrc_creation_wallet_free_r(st.ndb.db).ok ||
+        !wrc_creation_no_auxiliary_keys_r(st.ndb.db).ok ||
+        !wrc_creation_no_dek(st.ndb.db) ||
+        db_wallet_create_pending_get(&st.ndb, &pending) != WALLET_BIRTHDAY_PROOF_ABSENT)
+        rc = ZCL_ERR(-62, "wallet material or an unfinished setup already exists");
+    wrc_run_release(&st);
+    return rc;
+}
+
+struct zcl_result wallet_creation_preflight(const char *datadir)
+{
+    struct wallet_recovery_report report;
+    if (!datadir || !datadir[0] || strlen(datadir) + sizeof("/node.db") > sizeof(report.target_db))
+        return ZCL_ERR(-60, "name an empty wallet datadir with a supported path length");
+    struct zcl_result rc = wallet_recovery_refuse_live_process();
+    if (!rc.ok) return rc;
+    int fd = -1;
+    rc = wallet_restore_node_lock_acquire(datadir, &fd);
+    if (!rc.ok) return ZCL_ERR(-61, "%s", rc.message);
+
+    const struct wallet_recovery_request req = {.datadir = datadir, .dry_run = true};
+    wrc_reset(&report, datadir);
+    rc = wrc_creation_probe(&req, &report);
+    wallet_restore_node_lock_release(&fd);
+    return rc;
+}
+
+static struct zcl_result wrc_creation_admit_target(const char *datadir)
+{
+    struct zcl_result rc = wallet_restore_datadir_free(datadir);
+    if (!rc.ok) return ZCL_ERR(-61, "%s", rc.message);
+    if (wallet_create_legacy_present(datadir))
+        return ZCL_ERR(-62, "datadir holds a legacy wallet");
+    return ZCL_OK;
+}
+
 struct zcl_result wallet_creation_prepare(const char *datadir, char *phrase, size_t phrase_cap,
                                            uint8_t nonce[32])
 {
@@ -141,6 +192,8 @@ struct zcl_result wallet_creation_prepare(const char *datadir, char *phrase, siz
     rc = wrc_take_writer_lock(&req, &report, &st);
     if (!rc.ok) return rc;
     struct stat sb;
+    rc = wrc_creation_admit_target(datadir);
+    if (!rc.ok) { wrc_run_release(&st); return rc; }
     report.target_created = stat(report.target_db, &sb) != 0;
     bool seeded = false;
     rc = wrc_inspect_and_open_target(&req, &report, &st, &seeded, true);
@@ -281,6 +334,8 @@ struct zcl_result wallet_creation_commit(const char *datadir, const char *words,
     struct wrc_run st = {0}; st.wlock.fd = -1;
     rc = wrc_take_writer_lock(&req, &report, &st);
     if (!rc.ok) return rc;
+    rc = wrc_creation_admit_target(datadir);
+    if (!rc.ok) { wrc_run_release(&st); return rc; }
     rc = wrc_open_existing_target_ro(&req, &report, &st);
     if (!rc.ok) return rc;
     rc = wrc_read_existing_wallet_facts(&report, &st);

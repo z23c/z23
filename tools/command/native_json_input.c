@@ -2,17 +2,27 @@
  * Purpose: shared bounded stdin reads and native JSON error envelopes. */
 #include "command/native_json_input.h"
 #include "json/json.h"
+#include "support/cleanse.h"
 #include "util/safe_alloc.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
-static bool native_input_grow(char **buffer, size_t *capacity, size_t hard_cap)
+static void native_input_discard(char *buffer, size_t length)
+{
+    memory_cleanse(buffer, length);
+    free(buffer);
+}
+
+static bool native_input_grow(char **buffer, size_t *capacity, size_t hard_cap, size_t len)
 {
     size_t next = *capacity > hard_cap / 2u ? hard_cap : *capacity * 2u;
-    char *grown = zcl_realloc(*buffer, next, "native_command.stdin");
+    char *grown = zcl_malloc(next, "native_command.stdin");
     if (!grown) return false;
+    memcpy(grown, *buffer, len);
+    native_input_discard(*buffer, len);
     *buffer = grown;
     *capacity = next;
     return true;
@@ -51,14 +61,14 @@ char *zcl_native_read_stdin(size_t max_bytes, bool *oversize, size_t *length)
         if (len + 1 >= cap) {
             if (cap >= hard_cap)
                 break; /* read the sentinel byte; length check below rules */
-            if (!native_input_grow(&buf, &cap, hard_cap)) {
-                free(buf);
+            if (!native_input_grow(&buf, &cap, hard_cap, len)) {
+                native_input_discard(buf, len);
                 return NULL;
             }
         }
         ssize_t r = native_input_read(buf + len, cap - len - 1);
         if (r < 0) {
-            free(buf);
+            native_input_discard(buf, len);
             return NULL;
         }
         if (r == 0)
@@ -67,7 +77,7 @@ char *zcl_native_read_stdin(size_t max_bytes, bool *oversize, size_t *length)
     }
     if (len > max_bytes) {
         *oversize = true;
-        free(buf);
+        native_input_discard(buf, len);
         return NULL;
     }
     buf[len] = 0;

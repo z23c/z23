@@ -31,6 +31,7 @@
 
 /* Shortest passphrase accepted, in bytes. */
 #define WALLET_CREATE_MIN_PASSPHRASE 12
+bool wallet_create_legacy_present(const char *datadir);
 
 struct wallet_create_request {
     const char *datadir;      /* target datadir; required */

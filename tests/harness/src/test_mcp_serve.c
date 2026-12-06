@@ -4178,6 +4178,26 @@ static bool ms_has_prefix(const char *s, const char *prefix)
 
 /* Wallet-data reads: refused by the plain policy, admitted only by the
  * --wallet-reads check, and never for a wallet-risk or owner-authority leaf. */
+static int case_policy_wallet_setup(void)
+{
+    int failures = 0;
+    TEST_CASE("MCP refuses the owner-only local wallet setup alias and canonical leaf") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        bool alias = false;
+        const struct zcl_command_spec *spec = zcl_command_registry_find(reg, "wallet.setup", &alias);
+        struct mcp_refusal why = {0};
+        ASSERT(spec && alias && strcmp(spec->path, "core.wallet.setup") == 0);
+        if (spec) {
+            ASSERT(spec->risk == ZCL_COMMAND_RISK_WALLET);
+            ASSERT(spec->scope == ZCL_COMMAND_SCOPE_LOCAL);
+            ASSERT(spec->authority == ZCL_COMMAND_AUTH_OWNER);
+            ASSERT(!mcp_policy_wallet_read(spec));
+            ASSERT(!mcp_policy_allows(spec, reg, NULL, &why));
+        }
+    } TEST_END
+    return failures;
+}
+
 static int case_policy_wallet_data(void)
 {
     int failures = 0;
@@ -4534,6 +4554,7 @@ int test_mcp_serve(void)
     failures += case_select_missing();
     failures += case_policy_reads();
     failures += case_policy_wallet_data();
+    failures += case_policy_wallet_setup();
     failures += case_policy_wallet_catalog();
     failures += case_policy_hotswap_probe_default();
     failures += case_policy_hotswap_probe_exact();

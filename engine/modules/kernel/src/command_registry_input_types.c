@@ -1061,6 +1061,25 @@ static bool cr_objectives_path_key(const char *path, const char *key)
     return !strcmp(path, "fleet.objectives") && command_registry_key_in_set(key, keys, sizeof(keys) / sizeof(keys[0]));
 }
 
+static void cr_bound_descriptor(const struct zcl_schema_field_desc *field,
+                                struct zcl_command_input_descriptor *out)
+{
+    switch (field->kind) {
+    case ZCL_SF_STR:
+        out->type = JSON_STR;
+        out->max_bytes = (size_t)field->max_len_or_val;
+        break;
+    case ZCL_SF_BOOL:
+        out->type = JSON_BOOL;
+        break;
+    default:
+        out->type = JSON_INT;
+        out->minimum = field->min_len_or_val;
+        out->maximum = field->max_len_or_val;
+        break;
+    }
+}
+
 static bool cr_general_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out)
@@ -1081,9 +1100,7 @@ static bool cr_general_descriptor(
     } else if (cr_telegram_descriptor(spec, key, out)) {
         /* Leaf-specific types share the same execution and discovery rule. */
     } else if (host_bound) {
-        out->type = JSON_INT;
-        out->minimum = host_bound->min_len_or_val;
-        out->maximum = host_bound->max_len_or_val;
+        cr_bound_descriptor(host_bound, out);
     } else if (command_registry_key_in_set(key, strings, sizeof(strings) / sizeof(strings[0])) ||
                cr_docs_path_key(spec->path, key) || cr_objectives_path_key(spec->path, key)) {
         out->type = JSON_STR;

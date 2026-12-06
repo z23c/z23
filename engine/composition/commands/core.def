@@ -853,7 +853,7 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_BRANCH("core.wallet", "core", "Keys, balance, and transactions",
                    ZCL_COMMAND_LAYER_CORE)
 ZCL_COMMAND_READY_READ(
-    "core.wallet.status", "core.wallet", "", "Wallet summary and key counts",
+    "core.wallet.status", "core.wallet", "wallet.status", "Wallet summary and key counts",
     "Live wallet summary (key/address counts, load state) read from "
     "the running node's wallet subsystem at call time.", 0,
     "wallet,status,info", "zcl.command.empty_input.v1", "zcl.wallet_status.v1",
@@ -1665,6 +1665,27 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
     ZCL_COMMAND_CAP_WALLET_REQUEST, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_wallet_create)
+ZCL_COMMAND_READY_COMMAND(
+    "core.wallet.setup", "core.wallet", "wallet.setup",
+    "Set up a new encrypted wallet",
+    "Use an empty datadir while the node is stopped. In a terminal, enter and "
+    "confirm a masked passphrase of at least 12 bytes, then save the 24 recovery "
+    "words and confirm their backup. With --json on a terminal, prompts use "
+    "terminal stderr. With --input=-, send datadir, passphrase, "
+    "passphrase_confirmation and confirm:true to create and receive the words "
+    "once in JSON. Protect that output. Existing wallets are refused. "
+    "Owner only, local only, unavailable through MCP.",
+    0, "wallet,setup,encrypted,recovery",
+    "zcl.wallet_setup.input.v1", "zcl.wallet_setup.v1",
+    "datadir,passphrase,passphrase_confirmation,confirm", "",
+    "z23 wallet setup --datadir=DIR",
+    ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_WALLET,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_WALLET_REQUEST, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_wallet_setup)
 ZCL_COMMAND_READY_COMMAND(
     "core.wallet.rescan-witnesses", "core.wallet", "",
     "Rebuild Sapling witnesses for unspent notes",

@@ -3070,6 +3070,63 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
+size_t zcl_cli_render_wallet_words(const char *phrase, int width, char *out, size_t cap)
+{
+    if (!phrase || !out || !cap) return 0;
+    struct buf b = {.p = out, .cap = cap};
+    const unsigned columns = width >= 80 ? 4u : 2u;
+    buf_puts(&b, "Save these 24 recovery words\n");
+    buf_puts(&b, "Keep them private and offline.\n\n");
+    for (unsigned i = 0; i < 24; ++i) {
+        const size_t len = strspn(phrase, "abcdefghijklmnopqrstuvwxyz");
+        const char delimiter = i == 23 ? '\0' : ' ';
+        if (!len || len > 12 || phrase[len] != delimiter) return 0;
+        buf_printf(&b, "%2u. %-12.*s%s", i + 1, (int)len, phrase,
+                   (i + 1) % columns ? "  " : "\n");
+        phrase += len + (delimiter == ' ');
+    }
+    return b.overflow ? 0 : b.len;
+}
+
+static void render_wallet_setup_value(struct buf *b, const char *text, int width)
+{
+    int column = 0;
+    width = width >= 80 ? 80 : 40;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        bool plain = *p >= 32 && *p <= 126 && *p != '\\';
+        int bytes = plain ? 1 : 4;
+        if (column + bytes > width) {
+            buf_putc(b, '\n');
+            column = 0;
+        }
+        if (plain) buf_putc(b, (char)*p);
+        else buf_printf(b, "\\x%02x", (unsigned)*p);
+        column += bytes;
+    }
+    buf_putc(b, '\n');
+}
+
+static bool render_wallet_setup(struct buf *b, const struct zcl_cli_render_env *env,
+                                const struct json_value *data)
+{
+    const char *dir = json_get_str(json_get(data, "datadir"));
+    const char *addr = json_get_str(json_get(data, "first_shielded_address"));
+    if (!dir || !addr || strncmp(addr, "zs", 2) || json_get(data, "phrase") ||
+        !json_get_bool(json_get(data, "encrypted_at_rest")))
+        return false;
+    buf_puts(b, "Wallet encrypted and ready\n\nDatadir\n");
+    render_wallet_setup_value(b, dir, env->width);
+    buf_puts(b, "\nFirst shielded receive address\n");
+    render_wallet_setup_value(b, addr, env->width);
+    buf_puts(b, "\nNext commands\n"
+                 "Use -datadir=DIR with each command.\n"
+                 "  z23 start\n"
+                 "  z23 status\n"
+                 "  z23 core wallet backup now\n\n"
+                 "The 24 words will never be shown again.\n");
+    return true;
+}
+
 static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
                           const struct json_value *root, const char *command_path)
 {
@@ -3082,6 +3139,8 @@ static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
         render_error(b, env, root);
         return true;
     }
+    if (command_path && strcmp(command_path, "core.wallet.setup") == 0)
+        return render_wallet_setup(b, env, json_get(root, "data"));
     if (render_guide_or_wiki(b, env, root, command_path)) return true;
     if (render_enrol(b, env, root, command_path))
         return true;

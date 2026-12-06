@@ -38,6 +38,8 @@ struct zcl_cli_render_env {
  * Pure: reads isatty/ioctl/getenv only. */
 struct zcl_cli_render_env zcl_cli_render_resolve(int fd);
 
+size_t zcl_cli_render_wallet_words(const char *phrase, int width, char *out, size_t cap);
+
 size_t zcl_cli_render_status_card(const struct json_value *data,
                                   const struct zcl_cli_render_env *env,
                                   const char *no_node_headline,
