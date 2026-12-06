@@ -465,7 +465,7 @@ struct dlrv_run {
     const char *wt, *rail, *leaf;
     char jobs[16];
     int secs;
-    bool gate;
+    bool gate, deadline_armed;
     int64_t deadline_ms;
     struct zcl_command_reply *reply;
 };
@@ -475,8 +475,16 @@ static int64_t dlrv_now_ms(void)
     return clock_now_monotonic_ns() / 1000000;
 }
 
-static int dlrv_left_ms(const struct dlrv_run *r)
+/* Arm the shared monotonic deadline at the first step launch so setup
+ * allocations (zcl_calloc/unlink) before step 0 never shave a tick off the
+ * initial timeout bound. */
+static int dlrv_left_ms(struct dlrv_run *r)
 {
+    if (!r->deadline_armed) {
+        r->deadline_armed = true;
+        r->deadline_ms = dlrv_now_ms() + (int64_t)r->secs * 1000;
+        return r->secs * 1000;
+    }
     int64_t left = r->deadline_ms - dlrv_now_ms();
     return left > 0 ? (int)left : 0;
 }
@@ -538,7 +546,7 @@ static bool dlrv_gate_timeout(const struct dlrv_run *r, const char *stage,
 
 /* One bounded gate step; false with the refusal in reply when it timed out,
  * could not start or had no time left. On true `*rc` is its exit. */
-static bool dlrv_gate_step(const struct dlrv_run *r, const char *stage,
+static bool dlrv_gate_step(struct dlrv_run *r, const char *stage,
                            const char **av, char *text, size_t cap, int *rc)
 {
     bool timed_out = false;
@@ -557,7 +565,7 @@ static bool dlrv_gate_step(const struct dlrv_run *r, const char *stage,
 }
 
 /* The lint preparation land qualify runs, each goal behind the rail. */
-static bool dlrv_gate_prepare(const struct dlrv_run *r)
+static bool dlrv_gate_prepare(struct dlrv_run *r)
 {
     const char *av[DLRV_ARGV_MAX];
     char *text = zcl_calloc(1, DLRV_OUT_MAX, "dev_land_verify.prepare");
@@ -591,7 +599,7 @@ static bool dlrv_gate_prepare(const struct dlrv_run *r)
 /* Full lint with the land proof's cold cache; a pass is exit 0 plus lint's
  * closing line, anything else REVERIFY_LINT_FAILED with the first FAIL line
  * (else the tail) as evidence. */
-static bool dlrv_gate_lint(const struct dlrv_run *r)
+static bool dlrv_gate_lint(struct dlrv_run *r)
 {
     const char *av[DLRV_ARGV_MAX];
     char fail[DLRV_TAIL + 8], ev[DLRV_TAIL + 96], tail[DLRV_TAIL + 8];
@@ -622,7 +630,7 @@ static bool dlrv_gate_lint(const struct dlrv_run *r)
     return ok;
 }
 
-static bool dlrv_child_exec(const struct dlrv_run *r, const char *base,
+static bool dlrv_child_exec(struct dlrv_run *r, const char *base,
                             char *text, int *rc, bool *timed_out)
 {
     const char *argv[DLRV_ARGV_MAX];
@@ -653,7 +661,7 @@ static bool dlrv_child_exec(const struct dlrv_run *r, const char *base,
 }
 
 /* The focused proof as a bounded child in the scratch worktree. */
-static bool dlrv_child(const struct dlrv_run *r, const char *base)
+static bool dlrv_child(struct dlrv_run *r, const char *base)
 {
     bool timed_out = false, pass;
     int rc = -1;
@@ -710,7 +718,6 @@ bool zcl_dlr_verify_run(const char *wt, const char *commit, int secs,
     if (!r.rail || !dlrv_apply(wt, commit, base, sizeof(base), leaf, reply))
         return false;
     (void)platform_build_jobs_arg(r.jobs); /* -j1 kept when unknown */
-    r.deadline_ms = dlrv_now_ms() + (int64_t)secs * 1000;
     if (r.gate && !(dlrv_gate_prepare(&r) && dlrv_gate_lint(&r)))
         return false;
     return dlrv_child(&r, base);
