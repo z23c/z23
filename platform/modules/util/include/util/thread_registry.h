@@ -41,9 +41,10 @@
  *     subsystem is hanging shutdown.
  *
  * Ownership is explicit at spawn: NULL out_tid means the registry owns the
- * join and retains a finished thread until join_all reaps it. A non-NULL
- * out_tid transfers join ownership to the subsystem; its stop routine must
- * join that tid. The registry remains a shutdown fallback while it is live.
+ * join. Spawn reaps a finished registry-owned thread before taking a new
+ * slot; join_all reaps whatever remains at shutdown. A non-NULL out_tid
+ * transfers join ownership to the subsystem; its stop routine must join
+ * that tid. The registry remains a shutdown fallback while it is live.
  */
 
 #ifndef ZCL_THREAD_REGISTRY_H
@@ -70,11 +71,13 @@
 /* Spawn a thread via pthread_create and record it in the registry.
  * `name` is copied; pass NULL for "unnamed". When `out_tid` is
  * non-NULL, writes the spawned thread's pthread_t into *out_tid so the
- * caller can pthread_join it from its own subsystem stop() path. The
- * A NULL `out_tid` gives join ownership to the registry: normal exit marks the
- * row finished but join_all still reaps it. A non-NULL `out_tid` gives join
- * ownership to the caller: normal exit unregisters the row and the caller's
- * stop routine must pthread_join the retained tid.
+ * caller can pthread_join it from its own subsystem stop() path.
+ * A NULL `out_tid` gives join ownership to the registry: normal exit marks
+ * the row finished. The next thread_registry_spawn reaps that joinable
+ * pthread before reserving a slot, and join_all still reaps any row left
+ * at shutdown. A non-NULL `out_tid` gives join ownership to the caller:
+ * normal exit unregisters the row and the caller's stop routine must
+ * pthread_join the retained tid.
  *
  * Pass a non-NULL `out_tid` for bounded-lifetime services that already
  * have their own stop() routine; pass NULL for long-running daemons
@@ -95,9 +98,10 @@ bool thread_registry_shutdown_requested(void);
 void thread_registry_request_shutdown(void);
 
 /* Record that the calling thread is exiting. For registry-owned threads the
- * row remains pending until join_all reaps the joinable pthread. For
- * caller-owned threads the row is removed; their stop routine retained the
- * tid and must join it. The spawn trampoline calls this automatically. */
+ * row stays pending until a later spawn reaps it or join_all joins it. For
+ * caller-owned threads the row is removed unless a join is already claimed;
+ * their stop routine retained the tid and must join it. The spawn trampoline
+ * calls this automatically. */
 void thread_registry_unregister_self(void);
 
 /* Bounded-join each registered thread with `timeout_sec`. Returns the number

@@ -38,13 +38,20 @@ struct entry {
 
 static struct entry         g_entries[ZCL_THREAD_REGISTRY_CAP];
 static pthread_mutex_t      g_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Signaled when a join claim is released (slot cleared or joining dropped). */
+static pthread_cond_t       g_join_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic bool         g_shutdown = false;
 
+/* A finished registry-owned worker has already cleared `running`. The
+ * deadline only covers the trampoline return that follows unregister. */
+#define ZCL_THREAD_REGISTRY_REAP_TIMEOUT_SEC 5
+
 /* The trampoline records normal exit. Registry-owned pthreads (spawned with
- * out_tid == NULL) remain occupied until join_all reaps them; a returned
- * joinable pthread still consumes resources and must not disappear from the
- * ownership table. Caller-owned pthreads unregister on exit because their
- * subsystem retained the tid and is contractually responsible for joining it.
+ * out_tid == NULL) stay occupied until spawn reaps them or join_all joins
+ * them. A returned joinable pthread still consumes a stack and a registry
+ * slot, so it must not disappear from the ownership table before that join.
+ * Caller-owned pthreads unregister on exit because their subsystem retained
+ * the tid and is contractually responsible for joining it.
  * Allocated per-spawn and freed in the trampoline. */
 struct trampoline_args {
     void *(*entry)(void *);
@@ -106,10 +113,135 @@ static void thread_registry_set_thread_name(pthread_t tid,
 #endif
 }
 
+static void thread_registry_join_deadline(struct timespec *ts, int timeout_sec);
+static bool thread_registry_tid_is_excluded(pthread_t tid,
+                                            const pthread_t *excluded,
+                                            size_t excluded_count);
+
+/* Same portable join as thread_registry_join_all: platform_thread_join_until
+ * (timedjoin on Linux, waitable handle on Win32, try-join poll elsewhere).
+ * Retries EINTR against the same absolute deadline. Never call while holding
+ * g_mu. */
+static int thread_registry_join_until(pthread_t tid, const struct timespec *ts)
+{
+    int rc;
+    do {
+        rc = platform_thread_join_until(tid, NULL, ts);
+    } while (rc == EINTR);
+    return rc;
+}
+
+/* Caller holds g_mu. Claim one finished registry-owned row at or after
+ * start_slot that this thread can join. Skips rows already claimed and skips
+ * the caller so a thread that unregistered itself cannot join itself. */
+static int thread_registry_claim_finished_locked(int start_slot,
+                                                 pthread_t *out_tid)
+{
+    pthread_t self = pthread_self();
+    for (int i = start_slot; i < ZCL_THREAD_REGISTRY_CAP; i++) {
+        struct entry *e = &g_entries[i];
+        if (!e->occupied || e->running || !e->registry_owns_join ||
+            e->registry_joining || pthread_equal(e->tid, self))
+            continue;
+        e->registry_joining = true;
+        *out_tid = e->tid;
+        return i;
+    }
+    return -1;
+}
+
+/* Caller holds g_mu. Publish the result of a join claimed earlier.
+ * Success always drops the row. Failure releases the claim so a later
+ * reap or join_all can retry. A timed join of a caller-owned row that
+ * has already exited drops that row too, matching join_all. */
+static void thread_registry_note_join_locked(int slot, pthread_t tid, int rc,
+                                             bool drop_finished_caller)
+{
+    struct entry *e = &g_entries[slot];
+    if (!e->occupied || !pthread_equal(e->tid, tid)) {
+        pthread_cond_broadcast(&g_join_cv);
+        return;
+    }
+    if (rc == 0) {
+        memset(e, 0, sizeof(*e));
+    } else {
+        e->registry_joining = false;
+        if (drop_finished_caller && !e->running && !e->registry_owns_join)
+            memset(e, 0, sizeof(*e));
+    }
+    pthread_cond_broadcast(&g_join_cv);
+}
+
+/* Caller holds g_mu. Exclusive claim for join_all. Waits while another
+ * joiner holds the same tid, then claims it. A slot another joiner already
+ * reaped, or a tid that was replaced, is left alone so the pthread is
+ * joined exactly once. */
+static bool thread_registry_claim_slot_join_locked(int slot,
+                                                   const pthread_t *excluded,
+                                                   size_t excluded_count,
+                                                   pthread_t *out_tid,
+                                                   char *name)
+{
+    if (!g_entries[slot].occupied)
+        return false;
+    pthread_t seen = g_entries[slot].tid;
+    for (;;) {
+        struct entry *e = &g_entries[slot];
+        if (!e->occupied || !pthread_equal(e->tid, seen))
+            return false;
+        if (thread_registry_tid_is_excluded(e->tid, excluded, excluded_count))
+            return false;
+        if (!e->registry_joining)
+            break;
+        if (pthread_cond_wait(&g_join_cv, &g_mu) != 0)
+            return false;
+    }
+    g_entries[slot].registry_joining = true;
+    *out_tid = g_entries[slot].tid;
+    memcpy(name, g_entries[slot].name, sizeof(g_entries[slot].name));
+    return true;
+}
+
+static bool thread_registry_reap_one(int slot, pthread_t tid)
+{
+    struct timespec ts;
+    thread_registry_join_deadline(&ts, ZCL_THREAD_REGISTRY_REAP_TIMEOUT_SEC);
+    int rc = thread_registry_join_until(tid, &ts);
+    if (rc != 0) {
+        fprintf(stderr,  // obs-ok:helper-context-logged
+                "[thread_registry] reap of finished worker failed: "
+                "rc=%d: %s\n",
+                rc, strerror(rc));
+    }
+    pthread_mutex_lock(&g_mu);
+    thread_registry_note_join_locked(slot, tid, rc, false);
+    pthread_mutex_unlock(&g_mu);
+    return rc == 0;
+}
+
+/* Join every finished registry-owned row in one bounded pass. The join itself
+ * always runs outside g_mu. Advancing next_slot ensures a single slow or
+ * timed-out row neither spins nor blocks reaping higher-numbered rows. */
+static void thread_registry_reap_finished(void)
+{
+    for (int next_slot = 0; next_slot < ZCL_THREAD_REGISTRY_CAP; ) {
+        pthread_mutex_lock(&g_mu);
+        pthread_t tid;
+        memset(&tid, 0, sizeof(tid));
+        int slot = thread_registry_claim_finished_locked(next_slot, &tid);
+        pthread_mutex_unlock(&g_mu);
+        if (slot < 0)
+            return;
+        (void)thread_registry_reap_one(slot, tid);
+        next_slot = slot + 1;
+    }
+}
+
 int thread_registry_spawn(const char *name,
                           void *(*entry)(void *), void *arg,
                           pthread_t *out_tid)
 {
+    thread_registry_reap_finished();
     if (!entry) return EINVAL;
 
 #if defined(__APPLE__)
@@ -162,6 +294,7 @@ int thread_registry_spawn(const char *name,
     g_entries[slot].occupied = true;
     g_entries[slot].running = true;
     g_entries[slot].registry_owns_join = (out_tid == NULL);
+    g_entries[slot].registry_joining = false;
     /* tid filled in after pthread_create succeeds. */
     thread_registry_set_entry_name(&g_entries[slot], name);
     /* Keep g_mu held across create + tid publication. A very short-lived
@@ -264,40 +397,28 @@ int thread_registry_join_all_except(int timeout_sec,
 
     for (int i = 0; i < ZCL_THREAD_REGISTRY_CAP; i++) {
         pthread_mutex_lock(&g_mu);
-        bool occupied = g_entries[i].occupied;
-        pthread_t tid = g_entries[i].tid;
+        pthread_t tid;
         char name[sizeof(g_entries[i].name)];
-        if (occupied) {
-            memcpy(name, g_entries[i].name, sizeof(name));
-            if (!thread_registry_tid_is_excluded(
-                    tid, excluded, excluded_count))
-                g_entries[i].registry_joining = true;
-        }
+        memset(&tid, 0, sizeof(tid));
+        memset(name, 0, sizeof(name));
+        bool claim = thread_registry_claim_slot_join_locked(
+            i, excluded, excluded_count, &tid, name);
         pthread_mutex_unlock(&g_mu);
-        if (!occupied) continue;
-        if (thread_registry_tid_is_excluded(tid, excluded, excluded_count))
+        if (!claim)
             continue;
 
         struct timespec ts;
         thread_registry_join_deadline(&ts, timeout_sec);
-
-        int rc = platform_thread_join_until(tid, NULL, &ts);
-        if (rc == 0) {
-            pthread_mutex_lock(&g_mu);
-            memset(&g_entries[i], 0, sizeof(g_entries[i]));
-            pthread_mutex_unlock(&g_mu);
-        } else {
+        int rc = thread_registry_join_until(tid, &ts);
+        if (rc != 0) {
             fprintf(stderr, "[thread_registry] straggler after %ds: "  // obs-ok:helper-context-logged
                     "'%s' (rc=%d: %s)\n",
                     timeout_sec, name, rc, strerror(rc));
             failed++;
-            pthread_mutex_lock(&g_mu);
-            g_entries[i].registry_joining = false;
-            if (!g_entries[i].running &&
-                !g_entries[i].registry_owns_join)
-                memset(&g_entries[i], 0, sizeof(g_entries[i]));
-            pthread_mutex_unlock(&g_mu);
         }
+        pthread_mutex_lock(&g_mu);
+        thread_registry_note_join_locked(i, tid, rc, true);
+        pthread_mutex_unlock(&g_mu);
     }
     return failed;
 }
@@ -312,19 +433,14 @@ void thread_registry_join_all_owned_except(const pthread_t *excluded,
 {
     for (int i = 0; i < ZCL_THREAD_REGISTRY_CAP; i++) {
         pthread_mutex_lock(&g_mu);
-        bool occupied = g_entries[i].occupied;
-        pthread_t tid = g_entries[i].tid;
+        pthread_t tid;
         char name[sizeof(g_entries[i].name)];
-        if (occupied) {
-            memcpy(name, g_entries[i].name, sizeof(name));
-            if (!thread_registry_tid_is_excluded(
-                    tid, excluded, excluded_count))
-                g_entries[i].registry_joining = true;
-        }
+        memset(&tid, 0, sizeof(tid));
+        memset(name, 0, sizeof(name));
+        bool claim = thread_registry_claim_slot_join_locked(
+            i, excluded, excluded_count, &tid, name);
         pthread_mutex_unlock(&g_mu);
-        if (!occupied)
-            continue;
-        if (thread_registry_tid_is_excluded(tid, excluded, excluded_count))
+        if (!claim)
             continue;
 
         fprintf(stderr,  // obs-ok:shutdown-owner-join-progress
@@ -343,14 +459,9 @@ void thread_registry_join_all_owned_except(const pthread_t *excluded,
             /* Keep the registry entry active. The caller's shutdown watchdog
              * remains responsible for a truthful unclean process exit; we
              * must not manufacture a successful ownership handoff. */
-            pthread_mutex_lock(&g_mu);
-            g_entries[i].registry_joining = false;
-            pthread_mutex_unlock(&g_mu);
-            continue;
         }
-
         pthread_mutex_lock(&g_mu);
-        memset(&g_entries[i], 0, sizeof(g_entries[i]));
+        thread_registry_note_join_locked(i, tid, rc, rc == ESRCH);
         pthread_mutex_unlock(&g_mu);
     }
 }
@@ -400,5 +511,6 @@ void thread_registry_reset_for_test(void)
     pthread_mutex_lock(&g_mu);
     memset(g_entries, 0, sizeof(g_entries));
     atomic_store_explicit(&g_shutdown, false, memory_order_release);
+    pthread_cond_broadcast(&g_join_cv);
     pthread_mutex_unlock(&g_mu);
 }

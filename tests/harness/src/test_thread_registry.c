@@ -16,6 +16,7 @@
 #include <windows.h>
 #endif
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
@@ -167,6 +168,72 @@ static void *tr_worker(void *arg)
     }
     atomic_fetch_add_explicit(&ctx->exited, 1, memory_order_relaxed);
     return NULL;
+}
+
+/* Registry-owned one-shots (out_tid == NULL) used to stay occupied until
+ * process shutdown. ZCL_THREAD_REGISTRY_CAP finished rows then made every
+ * later spawn fail. Spawn reaps a finished registry-owned row, outside the
+ * registry lock, before reserving a new slot. */
+struct reap_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    _Atomic int ran;
+};
+
+static void *tr_oneshot_reap_worker(void *arg)
+{
+    struct reap_gate *gate = arg;
+    pthread_mutex_lock(&gate->mu);
+    atomic_fetch_add_explicit(&gate->ran, 1, memory_order_release);
+    pthread_cond_signal(&gate->cv);
+    pthread_mutex_unlock(&gate->mu);
+    return NULL;
+}
+
+/* `ran` is published before the worker returns. The trampoline then clears
+ * `running`. Wait for both so the next spawn sees a finished row and reaps
+ * it before the table can fill. No wall-clock bound: completion is the
+ * counter plus a live-count of zero. */
+static void tr_wait_oneshot_settled(struct reap_gate *gate, int want)
+{
+    pthread_mutex_lock(&gate->mu);
+    while (atomic_load_explicit(&gate->ran, memory_order_acquire) < want)
+        pthread_cond_wait(&gate->cv, &gate->mu);
+    pthread_mutex_unlock(&gate->mu);
+    while (thread_registry_live_count() != 0)
+        sched_yield();
+}
+
+static int t_registry_reaps_oneshot_past_cap(void)
+{
+    int failures = 0;
+    struct reap_gate gate;
+    memset(&gate, 0, sizeof(gate));
+    pthread_mutex_init(&gate.mu, NULL);
+    pthread_cond_init(&gate.cv, NULL);
+    thread_registry_reset_for_test();
+
+    TEST("thread_registry: one-shot spawns past cap reap finished slots") {
+        const int n = ZCL_THREAD_REGISTRY_CAP * 2;
+        for (int i = 0; i < n; i++) {
+            ASSERT_EQ(thread_registry_spawn("tr-oneshot",
+                                            tr_oneshot_reap_worker,
+                                            &gate, NULL), 0);
+            tr_wait_oneshot_settled(&gate, i + 1);
+        }
+        ASSERT_EQ(atomic_load_explicit(&gate.ran, memory_order_acquire), n);
+        ASSERT_EQ(thread_registry_live_count(), 0);
+        ASSERT_EQ(thread_registry_unreaped_count(), 1);
+        ASSERT_EQ(thread_registry_join_all(5), 0);
+        ASSERT_EQ(thread_registry_live_count(), 0);
+        ASSERT_EQ(thread_registry_unreaped_count(), 0);
+        PASS();
+    } _test_next:;
+
+    (void)thread_registry_join_all(5);
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+    return failures;
 }
 
 /* Spawn N worker threads. Block (condvar) until all of them reach
@@ -460,6 +527,7 @@ int test_thread_registry(void)
     failures += t_registry_darwin_stack_headroom();
 #endif
     failures += t_registry_rejects_null_entry();
+    failures += t_registry_reaps_oneshot_past_cap();
     failures += t_registry_snapshot();
     failures += t_registry_stress_50_threads();
     failures += t_registry_reports_straggler();
