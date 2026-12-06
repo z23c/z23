@@ -1061,6 +1061,39 @@ static int rl_stdio_no_inherited_log(const char *image, int logfd)
     return failures;
 }
 
+/* An unconfined child sweeps every ungranted descriptor too: a deliberate
+ * non-CLOEXEC parent pipe is closed before the exec (the probe demands
+ * EBADF at that number, so its markers only appear when the sweep ran),
+ * while the parent's own pipe ends stay open. */
+static int rl_no_inherited_pipe(const char *image, int logfd)
+{
+    int failures = 0;
+    int fds[2] = {-1, -1};
+    RL_CHECK("non-CLOEXEC parent pipe available", pipe(fds) == 0 && fcntl(fds[0], F_GETFD) == 0);
+    if (fds[0] < 0) return failures + 1;
+    char number[32], error[RESIDENT_LAUNCH_ERROR_MAX] = {0};
+    (void)snprintf(number, sizeof(number), "%d", fds[0]);
+    char *const argv[] = { "rlc_child_v1", "--stdio-probe", number, NULL };
+    char *const envp[] = { NULL };
+    struct resident_launch_accepted accepted;
+    struct resident_launch launch; resident_launch_init(&launch);
+    bool prepared = rl_accept_of(image, &accepted) && resident_launch_prepare(&launch, image, &accepted, error, sizeof(error));
+    RL_CHECK("pipe probe fixture prepared", prepared);
+    if (prepared) {
+        struct resident_receipt receipt;
+        launch.log_stdio = true; launch.log_stdio_fd = logfd;
+        RL_CHECK("clear previous output", ftruncate(logfd, 0) == 0 && lseek(logfd, 0, SEEK_SET) == 0);
+        bool spawned = resident_launch_spawn(&launch, argv, envp, &receipt, error, sizeof(error));
+        RL_CHECK("unconfined child closes the non-CLOEXEC parent pipe fd",
+                 spawned && rl_stdio_wait_log(logfd) && fcntl(fds[0], F_GETFD) >= 0);
+        if (spawned) RL_CHECK("pipe probe child canceled and reaped", resident_launch_cancel(&launch, 20, error, sizeof(error)) && rl_wait_reaped(receipt.pid));
+        resident_launch_close(&launch);
+    }
+    close(fds[0]);
+    close(fds[1]);
+    return failures;
+}
+
 static bool rl_stdio_parent_signals_unchanged(void)
 {
     sigset_t current;
@@ -1149,6 +1182,7 @@ static int rl_stdio_child(const char *directory)
     RL_CHECK("borrowed log remains open", fcntl(logfd, F_GETFD) >= 0);
     RL_CHECK("stdio spawn closes temporary descriptors", rl_open_fd_count() == fds_before);
     failures += rl_stdio_no_inherited_log(image, logfd);
+    failures += rl_no_inherited_pipe(image, logfd);
     RL_CHECK("desktop child signals reset and parent unchanged", rl_stdio_signals(image, logfd) == 0);
     for (int fd = 0; fd < 3; ++fd)
         RL_CHECK("closed standard descriptor refused", rl_stdio_closed_standard(image, logfd, fd) == 0);

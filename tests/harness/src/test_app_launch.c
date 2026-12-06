@@ -1685,6 +1685,98 @@ _test_next:
     return failures;
 }
 
+/* -- the received-app environment scrub ---------------------------------- */
+
+static bool al_env_has(char *const env[], size_t n, const char *name)
+{
+    size_t len = strlen(name);
+    for (size_t i = 0; i < n; i++)
+        if (strncmp(env[i], name, len) == 0 && env[i][len] == '=')
+            return true;
+    return false;
+}
+
+static int case_resident_env_allowlist(void)
+{
+    int failures = 0;
+    struct al_saved_env saved[] = {{"DISPLAY", NULL},
+                                   {"WALLET_BACKUP_PASSWORD", NULL},
+                                   {"SSH_AUTH_SOCK", NULL},
+                                   {"CREDENTIALS_DIRECTORY", NULL}};
+    size_t nsaved = sizeof(saved) / sizeof(saved[0]);
+    al_env_save(saved, nsaved);
+    TEST("the app env allowlist keeps desktop basics and drops secrets") {
+        char *env[APP_LAUNCH_ENV_MAX + 1u];
+        ASSERT(setenv("DISPLAY", ":4701", 1) == 0);
+        ASSERT(setenv("WALLET_BACKUP_PASSWORD", "wallet-backup-secret", 1) == 0);
+        ASSERT(setenv("SSH_AUTH_SOCK", "probe-agent-sock", 1) == 0);
+        ASSERT(setenv("CREDENTIALS_DIRECTORY", "probe-creds-dir", 1) == 0);
+        size_t n = app_build_scrubbed_env(env);
+        ASSERT(n > 0 && n <= APP_LAUNCH_ENV_MAX && env[n] == NULL);
+        ASSERT(al_env_has(env, n, "HOME"));
+        ASSERT(al_env_has(env, n, "PATH"));
+        ASSERT(al_env_has(env, n, "DISPLAY"));
+        ASSERT(!al_env_has(env, n, "WALLET_BACKUP_PASSWORD"));
+        ASSERT(!al_env_has(env, n, "SSH_AUTH_SOCK"));
+        ASSERT(!al_env_has(env, n, "CREDENTIALS_DIRECTORY"));
+    PASS(); }
+    _test_next:
+    al_env_restore(saved, nsaved);
+    return failures;
+}
+
+/* The fixture's env probe writes one "ENV <name> present|absent" line per
+ * probed name; the scrub holds when every desktop basic reports present
+ * and every planted secret reports absent. */
+static bool al_log_env_scrubbed(const char *log)
+{
+    static const char *const want[] = {"ENV HOME present", "ENV PATH present",
+        "ENV DISPLAY present", "ENV WALLET_BACKUP_PASSWORD absent",
+        "ENV SSH_AUTH_SOCK absent", "ENV CREDENTIALS_DIRECTORY absent"};
+    char tail[APP_LAUNCH_TAIL_MAX];
+    app_proc_log_tail(log, tail, sizeof(tail));
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+        if (!strstr(tail, want[i]))
+            return false;
+    return true;
+}
+
+static int case_resident_env_child(struct al_fx *f)
+{
+    int failures = 0;
+    struct al_saved_env saved[] = {{"DISPLAY", NULL},
+                                   {"WALLET_BACKUP_PASSWORD", NULL},
+                                   {"SSH_AUTH_SOCK", NULL},
+                                   {"CREDENTIALS_DIRECTORY", NULL}};
+    size_t nsaved = sizeof(saved) / sizeof(saved[0]);
+    al_env_save(saved, nsaved);
+    TEST("a received app's child sees the scrubbed environment, not the operator's") {
+        char log[PATH_MAX], error[RESIDENT_LAUNCH_ERROR_MAX] = {0};
+        struct app_launch_entry entry = {0};
+        struct resident_launch launch;
+        struct resident_receipt receipt = {0};
+        struct app_spawn_outcome out = {0};
+        ASSERT(al_path(log, sizeof(log), f->root, "env-scrub.log"));
+        ASSERT(setenv("DISPLAY", ":4701", 1) == 0);
+        ASSERT(setenv("WALLET_BACKUP_PASSWORD", "wallet-backup-secret", 1) == 0);
+        ASSERT(setenv("SSH_AUTH_SOCK", "probe-agent-sock", 1) == 0);
+        ASSERT(setenv("CREDENTIALS_DIRECTORY", "probe-creds-dir", 1) == 0);
+        snprintf(entry.executable, sizeof(entry.executable), "%s", f->bin_ready);
+        snprintf(entry.args[0], sizeof(entry.args[0]), "%s", "env");
+        snprintf(entry.args[1], sizeof(entry.args[1]), "%s", f->raised);
+        entry.arg_count = 2;
+        ASSERT(al_prepared(f->bin_ready, &launch));
+        ASSERT(app_proc_resident_spawn_and_wait(&entry, &launch, log, 500, 100,
+                                                &receipt, &out, error, sizeof(error)));
+        if (!out.exited) al_track(out.pid);
+        ASSERT(out.exited && out.exit_code == 0);
+        ASSERT(al_log_env_scrubbed(log));
+    PASS(); }
+    _test_next:
+    al_env_restore(saved, nsaved);
+    return failures;
+}
+
 static int case_preview(void)
 {
     int failures = 0;
@@ -4741,6 +4833,8 @@ _test_next:
     failures += case_resident_app(&f, f.bin_silent, "silent", false, false);
     failures += case_settle_deadline();
     failures += case_resident_mutation(&f);
+    failures += case_resident_env_allowlist();
+    failures += case_resident_env_child(&f);
     failures += case_library(&f);
     failures += case_library_utf8_summary();
     failures += case_library_create_view();

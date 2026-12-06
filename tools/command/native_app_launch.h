@@ -33,6 +33,9 @@
 #define APP_LAUNCH_READY_TIMEOUT_MS 15000
 bool app_desktop_profile_resolve(char *path, size_t cap, bool *selected, struct zcl_command_reply *reply);
 #define APP_LAUNCH_SETTLE_MS 1000
+/* Most environment names a received app may receive; see the scrub allowlist
+ * documented with app_build_scrubbed_env. */
+#define APP_LAUNCH_ENV_MAX 24u
 
 struct zcl_command_request;
 struct zcl_command_reply;
@@ -232,6 +235,17 @@ bool app_proc_spawn_and_wait(const struct app_launch_entry *entry,
  * retained on timeout. No pathname fallback or resident READY protocol. */
 struct resident_launch;
 struct resident_receipt;
+/* The environment a received app is allowed to see: exactly the allowlist
+ * names (HOME, PATH, USER, LOGNAME, TMPDIR, LANG, LC_ALL, LC_CTYPE, TERM,
+ * DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, XDG_SESSION_TYPE,
+ * XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, XAUTHORITY,
+ * DBUS_SESSION_BUS_ADDRESS, ZCL_APP_DATA_DIR, Z23_APP_DATA_DIR) this process
+ * defines, and nothing else. WALLET_BACKUP_PASSWORD, SSH_AUTH_SOCK,
+ * CREDENTIALS_DIRECTORY, RPC and API tokens and every other variable never
+ * reach the app. Fills env[0..n) with entries that alias the environment,
+ * NULL-terminates it and returns n; env must hold APP_LAUNCH_ENV_MAX + 1
+ * pointers. */
+size_t app_build_scrubbed_env(char *env[APP_LAUNCH_ENV_MAX + 1u]);
 bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
                                      struct resident_launch *prepared,
                                      const char *log_path, int timeout_ms,

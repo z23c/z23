@@ -158,7 +158,9 @@ bool resident_launch_prepare(struct resident_launch *launch,
                              char *error, size_t error_size);
 /* Launches the prepared image with the IPC socket at RESIDENT_LAUNCH_CHILD_FD
  * and returns the platform's mapped-image receipt on success. Unconfined
- * callers must leave n_extra_fds at zero and null_stdio disabled. */
+ * callers must leave n_extra_fds at zero and null_stdio disabled. Every
+ * child, confined or not, closes every inherited descriptor the launch did
+ * not name before the exec. */
 bool resident_launch_spawn(struct resident_launch *launch,
                            char *const argv[], char *const envp[],
                            struct resident_receipt *receipt,

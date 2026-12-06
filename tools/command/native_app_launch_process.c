@@ -634,6 +634,31 @@ static void app_os_log_tail(const char *path, char *out, size_t out_size)
 
 /* ── public entry points: one definition each ─────────────────────────── */
 
+size_t app_build_scrubbed_env(char *env[APP_LAUNCH_ENV_MAX + 1u])
+{
+    static const char *const names[] = {"HOME", "PATH", "USER", "LOGNAME",
+        "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "DISPLAY",
+        "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS", "ZCL_APP_DATA_DIR", "Z23_APP_DATA_DIR"};
+    static_assert(sizeof(names) / sizeof(names[0]) <= APP_LAUNCH_ENV_MAX,
+                  "scrub allowlist fits the env vector");
+    size_t n = 0;
+#if !defined(_WIN32) /* no exact launch there: the child never exists */
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        size_t len = strlen(names[i]);
+        for (char **entry = environ; entry && *entry; entry++) {
+            if (strncmp(*entry, names[i], len) == 0 && (*entry)[len] == '=') {
+                env[n++] = *entry;
+                break;
+            }
+        }
+    }
+#endif
+    env[n] = NULL;
+    return n;
+}
+
 bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
                        uint64_t *start_time)
 {
@@ -723,7 +748,11 @@ bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
     prepared->desktop_signals = true;
     prepared->log_stdio = true;
     prepared->log_stdio_fd = logfd;
-    bool spawned = resident_launch_spawn(prepared, argv, environ, receipt, error, error_size);
+    /* A received app sees the scrubbed allowlist environment, never this
+     * operator process's tokens, sockets or credential locations. */
+    char *env[APP_LAUNCH_ENV_MAX + 1u];
+    (void)app_build_scrubbed_env(env);
+    bool spawned = resident_launch_spawn(prepared, argv, env, receipt, error, error_size);
     if (spawned) {
         out->pid = receipt->pid;
         if (!app_resident_wait(entry, logfd, timeout_ms, settle_ms, out)) {

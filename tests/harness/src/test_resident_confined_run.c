@@ -577,6 +577,27 @@ static int rcr_policy_checks(const char *image)
 }
 #endif /* RCR_LEGACY_BASELINE */
 
+/* Raw fork+execv control without resident_launch_spawn's fd sweep. */
+static struct rcr_outcome rcr_run_raw_fork(const char *image, const char *verb,
+                                           const char *arg)
+{
+    struct rcr_outcome out = {0};
+    pid_t pid = fork();
+    if (pid < 0) return out;
+    if (pid == 0) {
+        char *const argv[] = {(char *)image, (char *)verb, (char *)arg, NULL};
+        execv(image, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    out.spawned = true;
+    out.exited = WIFEXITED(status);
+    out.code = out.exited ? WEXITSTATUS(status) : -1;
+    out.signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    return out;
+}
+
 /* Finding 1: Landlock does not revoke an open fd, so the sweep must. */
 static int rcr_fd_checks(const char *image, const struct rcr_paths *p,
                          const struct package_resident_manifest *m)
@@ -590,9 +611,12 @@ static int rcr_fd_checks(const char *image, const struct rcr_paths *p,
     (void)snprintf(num, sizeof(num), "%d", fd);
     RCR_CHECK("setup: a writable out-of-manifest descriptor without CLOEXEC",
         fd >= 20 && (fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0);
-    struct rcr_outcome control = rcr_run(image, NULL, "fdwrite", num);
-    RCR_CHECK("red twin: UNCONFINED the child inherits and writes the descriptor",
+    struct rcr_outcome control = rcr_run_raw_fork(image, "fdwrite", num);
+    RCR_CHECK("red twin: without the sweep a raw child inherits and writes the descriptor",
         control.spawned && control.exited && control.code == 0);
+    struct rcr_outcome unconfined = rcr_run(image, NULL, "fdwrite", num);
+    RCR_CHECK("unconfined resident launch: inherited descriptor is EBADF in the child",
+        unconfined.spawned && unconfined.exited && unconfined.code == EBADF);
     struct rcr_outcome confined = rcr_run(image, m, "fdwrite", num);
     printf("  [fd leak: spawned=%d exited=%d code=%d sig=%d]\n", confined.spawned,
            confined.exited, confined.code, confined.signal);

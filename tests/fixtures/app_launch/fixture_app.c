@@ -9,6 +9,10 @@
  *                                               SIGUSR1, exit on SIGTERM
  *   z23-app-launch-fixture exit   <raise-file>  print a display error, exit 3
  *   z23-app-launch-fixture silent <raise-file>  never print the marker
+ *   z23-app-launch-fixture env    <raise-file>  print one "ENV <name>
+ *                                               present|absent" line per
+ *                                               probed environment name,
+ *                                               then exit 0 (the scrub test)
  *   z23-app-launch-fixture nohandler <raise-file>  like ready, but installs no
  *                                               SIGUSR1 handler, so a stray
  *                                               SIGUSR1 ends it (as it would
@@ -25,6 +29,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -83,6 +88,19 @@ static int special_mode(const char *mode)
         nanosleep(&ts, NULL);
         fprintf(stderr, "FIXTURE: X connection broken\n");
         return 1;
+    }
+    if (strcmp(mode, "env") == 0) {
+        /* Report which environment names reached the app, one line each:
+         * the scrub test plants secrets and desktop basics in the parent
+         * and demands them dropped and kept here. */
+        static const char *const names[] = {"HOME", "PATH", "DISPLAY",
+            "WALLET_BACKUP_PASSWORD", "SSH_AUTH_SOCK",
+            "CREDENTIALS_DIRECTORY"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+            printf("ENV %s %s\n", names[i],
+                   getenv(names[i]) ? "present" : "absent");
+        fflush(stdout);
+        return 0;
     }
     return -1;
 }

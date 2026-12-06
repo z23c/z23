@@ -402,10 +402,10 @@ static void resident_child_exec(struct resident_child_plan plan,
     if (plan.stdout_to_stderr && dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
         resident_child_setup_fail(plan.status_write, errno);
     if (logfd >= 0) resident_child_log_stdio(logfd, plan.status_write);
-    if (plan.profile) {
-        resident_child_close_inherited(&plan);
-        resident_child_arm(&plan);
-    }
+    /* Every child sweeps ungranted descriptors, confined or not: an
+     * unconfined app must not inherit operator descriptors either. */
+    resident_child_close_inherited(&plan);
+    if (plan.profile) resident_child_arm(&plan);
     if (platform_execve_fd(plan.pinned_fd, argv, envp) < 0) {
         int why = errno ? errno : ENOEXEC;
         unsigned char code = (unsigned char)(why & 0xff);

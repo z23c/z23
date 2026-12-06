@@ -366,10 +366,11 @@ static size_t resident_keep_collect(const struct resident_child_plan *plan,
     return n;
 }
 
-/* Landlock does not revoke an already-open descriptor, so a confined child
- * must not inherit any the caller did not name. close_range first; if it is
- * unavailable, enumerate the open descriptors instead. When neither works the
- * launch is refused (sandbox-stage byte, exit) rather than run with leaks. */
+/* No child inherits a descriptor the caller did not name: Landlock does not
+ * revoke an already-open one (confined), and an unconfined app must not see
+ * operator descriptors. close_range first; if it is unavailable, enumerate
+ * the open descriptors instead. When neither works the launch is refused
+ * (sandbox-stage byte, exit) rather than run with leaks. */
 void resident_child_close_inherited(const struct resident_child_plan *plan)
 {
     int keep[RESIDENT_KEEP_MAX];
