@@ -311,6 +311,7 @@ static int test_snapshot_serve_loopback_impl(bool corrupt_chunk)
         lb_build_chunk(&chunk2, 2, 1);
         snapsync_init(&ref_svc, &ref_ndb);
         ref_svc.state = SNAPSYNC_RECEIVING;
+        ref_svc.offered_count = LB_ENTRY_COUNT;
         ASSERT(snapsync_apply_chunk(&ref_svc, chunk1.data, chunk1.size) == 2);
         ASSERT(snapsync_apply_chunk(&ref_svc, chunk2.data, chunk2.size) == 1);
         utxo_commitment_sha3_compute_table(ref_ndb.db, "snapshot_staging_utxos",
@@ -1018,6 +1019,63 @@ static int test_snapshot_offer_serving(void)
     return failures;
 }
 
+static int test_snapshot_serve_cursor_bounds(void)
+{
+    int failures = 0;
+    TEST("snapshot serve rejects negative cursors and counter overflow") {
+        struct p2p_node node;
+        struct snapsync_serve_step step;
+        uint8_t storage[64] = {0};
+        uint8_t *buf = storage + 4;
+        memset(&node, 0, sizeof(node));
+        buf[-1] = 1;
+        buf[52] = 1;
+        node.zsync_file_offset = -1;
+        ASSERT(!snapsync_prepare_serve_step(&step, &node, buf, 54).ok);
+
+        struct byte_stream chunk;
+        lb_build_chunk(&chunk, 0, 1);
+        memset(&node, 0, sizeof(node));
+        node.zsync_offset = UINT64_MAX;
+        node.zsync_sent = UINT64_MAX;
+        ASSERT(!snapsync_prepare_serve_step(&step, &node, chunk.data,
+                                            (int64_t)chunk.size).ok);
+        ASSERT(node.zsync_offset == UINT64_MAX);
+        ASSERT(node.zsync_sent == UINT64_MAX);
+        stream_free(&chunk);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_snapshot_chunk_offer_limit(void)
+{
+    int failures = 0;
+    struct node_db ndb;
+    struct byte_stream first, second;
+    memset(&ndb, 0, sizeof(ndb));
+    memset(&first, 0, sizeof(first));
+    memset(&second, 0, sizeof(second));
+    TEST("snapshot receive refuses entries beyond the offered count") {
+        struct snapshot_sync_service svc;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        snapsync_init(&svc, &ndb);
+        svc.state = SNAPSYNC_RECEIVING;
+        svc.offered_count = 1;
+        lb_build_chunk(&first, 0, 1);
+        lb_build_chunk(&second, 1, 1);
+        ASSERT(snapsync_apply_chunk(&svc, first.data, first.size) == 1);
+        ASSERT(snapsync_apply_chunk(&svc, second.data, second.size) < 0);
+        ASSERT(svc.received_utxos == 1);
+        ASSERT(svc.state == SNAPSYNC_FAILED);
+        PASS();
+    } _test_next:;
+    stream_free(&first);
+    stream_free(&second);
+    if (ndb.open) node_db_close(&ndb);
+    return failures;
+}
+
 int test_snapshot_serve_loopback(void)
 {
     int failures = 0;
@@ -1042,6 +1100,8 @@ int test_snapshot_serve_loopback(void)
     failures += test_snapshot_offer_send_tick();
     failures += test_snapshot_offer_swarm_gate();
     failures += test_snapshot_offer_serving();
+    failures += test_snapshot_serve_cursor_bounds();
+    failures += test_snapshot_chunk_offer_limit();
 
     {
         struct snapsync_serve_puzzle_census c;

@@ -215,9 +215,15 @@ static bool snapsync_scan_chunk_entries(const uint8_t *buf, int64_t buf_size,
     int64_t scan = *io_scan;
     bool ok = true;
 
+    if (scan < 0 || scan > buf_size)
+        return false;
     for (uint32_t i = 0; i < entries && ok; i++) {
         uint64_t slen;
 
+        if (buf_size - scan < 49) {
+            ok = false;
+            break;
+        }
         scan += 49;
         if (scan >= buf_size) {
             ok = false;
@@ -226,14 +232,14 @@ static bool snapsync_scan_chunk_entries(const uint8_t *buf, int64_t buf_size,
 
         slen = buf[scan++];
         if (slen == 253) {
-            if (scan + 2 > buf_size) {
+            if (buf_size - scan < 2) {
                 ok = false;
                 break;
             }
             slen = buf[scan] | ((uint16_t)buf[scan + 1] << 8);
             scan += 2;
         } else if (slen == 254) {
-            if (scan + 4 > buf_size) {
+            if (buf_size - scan < 4) {
                 ok = false;
                 break;
             }
@@ -242,11 +248,22 @@ static bool snapsync_scan_chunk_entries(const uint8_t *buf, int64_t buf_size,
                    ((uint32_t)buf[scan + 3] << 24);
             scan += 4;
         }
+        if ((uint64_t)(buf_size - scan) < slen) {
+            ok = false;
+            break;
+        }
         scan += (int64_t)slen;
     }
 
     *io_scan = scan;
     return ok;
+}
+
+static bool snapsync_serve_progress_valid(const struct p2p_node *node,
+                                          uint32_t entries)
+{
+    return (uint64_t)entries <= UINT64_MAX - node->zsync_offset &&
+        node->zsync_sent != UINT64_MAX;
 }
 
 struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
@@ -277,12 +294,15 @@ struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
         return ZCL_OK;  /* step->action == SNAPSYNC_SERVE_ACTION_NONE (backpressure) */
 
     pos = node->zsync_file_offset;
+    if (pos < 0)
+        return ZCL_ERR(-5, "prepare_serve_step: negative snapshot cursor %lld",
+                       (long long)pos);
     if (pos >= buf_size) {
         step->action = SNAPSYNC_SERVE_ACTION_SEND_END;
         return ZCL_OK;
     }
 
-    if (pos + 4 > buf_size)
+    if (buf_size - pos < 4)
         return ZCL_ERR(-2, "prepare_serve_step: pos %lld + 4 > buf_size %lld. "
                        "Snapshot chunk header is incomplete; regenerate the served snapshot.",
                        (long long)pos, (long long)buf_size);
@@ -309,6 +329,11 @@ struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
                        "buf_size=%lld entries=%u. Snapshot chunk is incomplete or "
                        "malformed; regenerate the served snapshot.",
                        (long long)scan, (long long)buf_size, entries);
+
+    if (!snapsync_serve_progress_valid(node, entries))
+        return ZCL_ERR(-6, "prepare_serve_step: serve progress counter overflow");
+    if ((uint64_t)(scan - pos) > (uint64_t)SIZE_MAX)
+        return ZCL_ERR(-7, "prepare_serve_step: chunk length exceeds size_t");
 
     step->action = SNAPSYNC_SERVE_ACTION_SEND_CHUNK;
     step->chunk_offset = pos;

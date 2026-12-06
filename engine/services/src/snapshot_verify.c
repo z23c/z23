@@ -37,6 +37,17 @@
 #include <string.h>
 #include <stdio.h>
 
+#ifdef ZCL_TESTING
+static void (*g_fc_before_commit_hook)(void *ctx);
+static void *g_fc_before_commit_ctx;
+
+void snapsync_verify_test_before_commit(void (*hook)(void *ctx), void *ctx)
+{
+    g_fc_before_commit_hook = hook;
+    g_fc_before_commit_ctx = ctx;
+}
+#endif
+
 /* ── Failure helpers ─────────────────────────────────────── */
 
 void snapsync_mark_failed_internal(struct snapshot_sync_service *svc,
@@ -716,9 +727,27 @@ struct snapsync_fc_binding {
  * service lock and cs_main are never held together. */
 struct snapsync_fc_offer {
     int32_t height;
+    uint64_t count;
     uint8_t block_hash[32];
     uint8_t chain_work[32];
+    uint8_t utxo_root[32];
 };
+
+static bool snapsync_fc_session_matches_locked(
+    const struct snapshot_sync_service *svc, enum snapshot_sync_state state,
+    uint32_t peer_id, const struct fc_challenge *challenge,
+    const struct snapsync_fc_offer *offer)
+{
+    return svc->state == state && svc->serving_peer_id == peer_id &&
+        svc->offered_height == offer->height &&
+        svc->offered_count == offer->count &&
+        memcmp(svc->offered_block_hash, offer->block_hash, 32) == 0 &&
+        memcmp(svc->offered_chain_work, offer->chain_work, 32) == 0 &&
+        memcmp(svc->offered_utxo_root, offer->utxo_root, 32) == 0 &&
+        memcmp(svc->fc_challenge.seed, challenge->seed, 32) == 0 &&
+        svc->fc_challenge.chain_length == challenge->chain_length &&
+        memcmp(svc->fc_challenge.mmb_root, challenge->mmb_root, 32) == 0;
+}
 
 static struct zcl_result snapsync_fc_check_chainwork_floor(
     const struct consensus_params *consensus,
@@ -900,6 +929,41 @@ static struct zcl_result snapsync_fc_check_self_consistent(
     return ZCL_OK;
 }
 
+static struct zcl_result snapsync_fc_begin_receive_verified(
+    struct snapshot_sync_service *svc, uint32_t serving_peer_id,
+    const struct fc_challenge *challenge, const struct snapsync_fc_offer *offer)
+{
+    snapsync_service_lock_internal();
+    bool session_matches = snapsync_fc_session_matches_locked(
+        svc, SNAPSYNC_NEGOTIATING, serving_peer_id, challenge, offer);
+    if (session_matches)
+        svc->fc_verified = false;
+    snapsync_service_unlock_internal();
+    if (!session_matches)
+        return snapsync_fc_stand_down(svc, serving_peer_id,
+                                      "offer_changed_before_receive");
+
+    struct zcl_result started = snapsync_begin_receive(svc);
+    if (!started.ok)
+        return ZCL_ERR(-8, "verify_flyclient: begin_receive failed: %s",
+                       started.message);
+
+#ifdef ZCL_TESTING
+    if (g_fc_before_commit_hook)
+        g_fc_before_commit_hook(g_fc_before_commit_ctx);
+#endif
+    snapsync_service_lock_internal();
+    session_matches = snapsync_fc_session_matches_locked(
+        svc, SNAPSYNC_RECEIVING, serving_peer_id, challenge, offer);
+    if (session_matches)
+        svc->fc_verified = true;
+    snapsync_service_unlock_internal();
+    if (!session_matches)
+        return snapsync_fc_stand_down(svc, serving_peer_id,
+                                      "offer_changed_during_receive");
+    return ZCL_OK;
+}
+
 /* Action: verify a peer's FlyClient proof before staging its UTXO snapshot.
  *
  * What this proves: the offered anchor and every sampled leaf (FC_NUM_SAMPLES,
@@ -931,8 +995,10 @@ struct zcl_result snapsync_verify_flyclient(struct snapshot_sync_service *svc,
     serving_peer_id = svc->serving_peer_id;
     memcpy(&challenge, &svc->fc_challenge, sizeof(challenge));
     offer.height = svc->offered_height;
+    offer.count = svc->offered_count;
     memcpy(offer.block_hash, svc->offered_block_hash, 32);
     memcpy(offer.chain_work, svc->offered_chain_work, 32);
+    memcpy(offer.utxo_root, svc->offered_utxo_root, 32);
     snapsync_service_unlock_internal();
     if (state != SNAPSYNC_NEGOTIATING) {
         printf("[snapsync] FlyClient: wrong state %s\n",
@@ -971,19 +1037,10 @@ struct zcl_result snapsync_verify_flyclient(struct snapshot_sync_service *svc,
     if (!floor_res.ok)
         return floor_res;
 
-    snapsync_service_lock_internal();
-    svc->fc_verified = false;
-    snapsync_service_unlock_internal();
-    {
-        struct zcl_result br = snapsync_begin_receive(svc);
-        if (!br.ok)
-            return ZCL_ERR(-8, "verify_flyclient: begin_receive failed: %s",
-                           br.message);
-    }
-
-    snapsync_service_lock_internal();
-    svc->fc_verified = true;
-    snapsync_service_unlock_internal();
+    struct zcl_result started = snapsync_fc_begin_receive_verified(
+        svc, serving_peer_id, &challenge, &offer);
+    if (!started.ok)
+        return started;
     printf("*** FlyClient PASSED: %u samples match local headers, "
            "MMB proofs verified ***\n", resp->num_samples);
     event_emitf(EV_FC_CHAIN_VERIFIED, serving_peer_id,

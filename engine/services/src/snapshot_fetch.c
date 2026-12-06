@@ -365,16 +365,32 @@ static uint64_t snapsync_chunk_varint_value(const uint8_t *chunk_data, size_t *p
     return v;
 }
 
-/* Account the applied rows under the service lock. Returns false when the
- * service is no longer receiving (nothing is counted then). */
-static bool snapsync_chunk_account(struct snapshot_sync_service *svc, int applied,
-                                   bool *commit_batch, uint64_t *received,
-                                   uint64_t *offered_count, uint32_t *serving_peer_id)
+static bool snapsync_chunk_offer_has_room(struct snapshot_sync_service *svc,
+                                          uint32_t entries)
+{
+    snapsync_service_lock_internal();
+    bool ok = svc->state == SNAPSYNC_RECEIVING &&
+        svc->received_utxos <= svc->offered_count &&
+        (uint64_t)entries <= svc->offered_count - svc->received_utxos;
+    snapsync_service_unlock_internal();
+    return ok;
+}
+
+/* Account the applied rows under the service lock. Returns 1 on success, 0
+ * when receive stopped, and -1 when the offered count would be exceeded. */
+static int snapsync_chunk_account(struct snapshot_sync_service *svc, int applied,
+                                  bool *commit_batch, uint64_t *received,
+                                  uint64_t *offered_count, uint32_t *serving_peer_id)
 {
     snapsync_service_lock_internal();
     if (svc->state != SNAPSYNC_RECEIVING) {
         snapsync_service_unlock_internal();
-        return false;
+        return 0;
+    }
+    if (svc->received_utxos > svc->offered_count ||
+        (uint64_t)applied > svc->offered_count - svc->received_utxos) {
+        snapsync_service_unlock_internal();
+        return -1; /* raw-return-ok:caller-logs-offered-count-overflow */
     }
 
     svc->received_utxos += (uint64_t)applied;
@@ -387,7 +403,7 @@ static bool snapsync_chunk_account(struct snapshot_sync_service *svc, int applie
         svc->last_commit_at = *received;
     }
     snapsync_service_unlock_internal();
-    return true;
+    return 1;
 }
 
 /* When a batch is due, commit and reopen the transaction, then emit the
@@ -477,6 +493,8 @@ static int snapsync_apply_chunk_local(struct snapshot_sync_service *svc,
     entries = (uint32_t)snapsync_chunk_read_le(chunk_data, 4);
     if (!snapsync_chunk_entry_count_ok(entries))
         LOG_ERR("snapshot_sync", "apply_chunk: bad entry count %u", entries);
+    if (!snapsync_chunk_offer_has_room(svc, entries))
+        LOG_ERR("snapshot_sync", "apply_chunk: %u entries exceed offered count", entries);
 
     for (uint32_t i = 0; i < entries; i++) {
         int one = snapsync_apply_one_entry(svc, chunk_data, chunk_len, &pos, i);
@@ -485,8 +503,11 @@ static int snapsync_apply_chunk_local(struct snapshot_sync_service *svc,
         applied += one;
     }
 
-    if (!snapsync_chunk_account(svc, applied, &commit_batch, &received,
-                                &offered_count, &serving_peer_id))
+    int accounted = snapsync_chunk_account(svc, applied, &commit_batch, &received,
+                                           &offered_count, &serving_peer_id);
+    if (accounted < 0)
+        LOG_ERR("snapshot_sync", "apply_chunk: offered count exceeded during apply");
+    if (accounted == 0)
         return 0;
 
     if (!snapsync_chunk_commit_batch(svc, commit_batch, received, offered_count, serving_peer_id))

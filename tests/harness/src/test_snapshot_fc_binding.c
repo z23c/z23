@@ -260,9 +260,17 @@ static void fcb_teardown(void)
         fcb_clock_end();
 }
 
+void snapsync_verify_test_before_commit(void (*hook)(void *ctx), void *ctx);
 static struct zcl_result fcb_verify(void)
 {
     return snapsync_verify_flyclient(&g.svc, &g.ms, &g.resp);
+}
+static void fcb_replace_offer_before_commit(void *ctx)
+{
+    (void)ctx;
+    g.svc.offered_height--;
+    g.svc.serving_peer_id++;
+    memset(g.svc.offered_block_hash, 0, 32);
 }
 
 /* A height the challenge samples other than the anchor; nth counts them. */
@@ -666,6 +674,12 @@ static int fcb_case_route_late_reply_not_scored(void)
         ASSERT(fcb_route_deliver());
         ASSERT(g.svc.state == SNAPSYNC_IDLE);
         ASSERT(atomic_load(&g.node->misbehavior) == 0);
+        ASSERT(fcb_prove());
+        fcb_arm_offer();
+        snapsync_verify_test_before_commit(fcb_replace_offer_before_commit, NULL);
+        struct zcl_result replaced = fcb_verify();
+        snapsync_verify_test_before_commit(NULL, NULL);
+        ASSERT(!replaced.ok && !g.svc.fc_verified);
         PASS();
     } _test_next:;
     fcb_teardown();
