@@ -10,12 +10,25 @@
 
 #include "storage/anchor_kv.h"
 #include "storage/progress_store.h"
+#include "util/util.h"
 
 #include <sqlite3.h>
 #include <stdatomic.h>
 
 static _Atomic bool g_from_seed;
 static _Atomic bool g_from_seed_effective;
+static _Atomic int g_explorer_index_enabled = -1;
+
+void node_db_catchup_configure_explorer_index(bool enabled)
+{
+    atomic_store(&g_explorer_index_enabled, enabled ? 1 : 0);
+}
+
+bool node_db_catchup_explorer_index_enabled(void)
+{
+    int configured = atomic_load(&g_explorer_index_enabled);
+    return configured < 0 ? GetBoolArg("-explorer", true) : configured == 1;
+}
 
 void node_db_catchup_set_from_seed(bool enabled)
 {

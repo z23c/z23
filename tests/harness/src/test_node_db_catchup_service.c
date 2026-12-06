@@ -843,6 +843,145 @@ static int ndc_check_default_cap_one_commit(struct ndc_fix_ctx *fx)
         treeA_ok, treeB_ok, treeA, treeB);
 }
 
+static int ndc_gate_sql_count(struct node_db *ndb, const char *sql)
+{
+    if (!ndb->open)
+        return -1;
+    sqlite3_stmt *stmt = NULL;
+    int count = -1;
+    if (sqlite3_prepare_v2(ndb->db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW)
+        count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+static int ndc_gate_heavy_rows(struct node_db *ndb)
+{
+    return ndc_gate_sql_count(ndb,
+        "SELECT (SELECT count(*) FROM tx_outputs) +"
+        " (SELECT count(*) FROM tx_inputs) +"
+        " (SELECT count(*) FROM op_returns) +"
+        " (SELECT count(*) FROM op_return_index) +"
+        " (SELECT count(*) FROM sapling_spends) +"
+        " (SELECT count(*) FROM sapling_outputs) +"
+        " (SELECT count(*) FROM joinsplits) +"
+        " (SELECT count(*) FROM sprout_nullifiers) +"
+        " (SELECT count(*) FROM view_integrity)");
+}
+
+static bool ndc_gate_heavy_table(const char *table)
+{
+    static const char *const names[] = {
+        "tx_outputs", "tx_inputs", "op_returns", "op_return_index",
+        "sapling_spends", "sapling_outputs", "joinsplits",
+        "sprout_nullifiers", "view_integrity",
+    };
+    if (!table)
+        return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strcmp(table, names[i]) == 0)
+            return true;
+    return false;
+}
+
+static int ndc_gate_deny_writes(void *ctx, int action, const char *table,
+                                const char *column, const char *db,
+                                const char *source)
+{
+    int *denied = ctx;
+    (void)column;
+    (void)db;
+    (void)source;
+    if (action != SQLITE_INSERT && action != SQLITE_UPDATE &&
+        action != SQLITE_DELETE)
+        return SQLITE_OK;
+    if (!ndc_gate_heavy_table(table))
+        return SQLITE_OK;
+    (*denied)++;
+    return SQLITE_DENY;
+}
+
+static int ndc_gate_run(struct node_db *ndb, const char *path,
+                        struct ndc_fix_ctx *fx, bool deny_writes, int *denied)
+{
+    node_db_catchup_lock_guard_test_reset();
+    bool up = node_db_open(ndb, path) && ndc_seed_genesis(ndb);
+    if (up && deny_writes)
+        up = sqlite3_set_authorizer(
+            ndb->db, ndc_gate_deny_writes, denied) == SQLITE_OK;
+    int result = up
+        ? node_db_catchup_service_run(ndb, &fx->ac, NULL, fx->dirF)
+        : -99;
+    if (deny_writes && ndb->open)
+        (void)sqlite3_set_authorizer(ndb->db, NULL, NULL);
+    return result;
+}
+
+static bool ndc_gate_tree_equal(struct node_db *a, struct node_db *b)
+{
+    int64_t ah = -1, bh = -1;
+    bool a_height = node_db_state_get_int(a, "sapling_tree_rebuild_height", &ah);
+    bool b_height = node_db_state_get_int(b, "sapling_tree_rebuild_height", &bh);
+    uint8_t a_blob[8192], b_blob[8192];
+    size_t a_len = 0, b_len = 0;
+    bool a_blob_found = node_db_state_get(a, "sapling_tree", a_blob,
+                                         sizeof(a_blob), &a_len);
+    bool b_blob_found = node_db_state_get(b, "sapling_tree", b_blob,
+                                         sizeof(b_blob), &b_len);
+    if (a_height != b_height || a_blob_found != b_blob_found)
+        return false;
+    if (a_height && ah != bh)
+        return false;
+    return !a_blob_found ||
+        (a_len == b_len && memcmp(a_blob, b_blob, a_len) == 0);
+}
+
+static bool ndc_gate_chain_state_equal(struct node_db *off, struct node_db *on)
+{
+    if (!off->open || !on->open)
+        return false;
+    return node_db_sync_get_tip_height(off) == NDC_FIX_N &&
+        node_db_sync_get_tip_height(on) == NDC_FIX_N &&
+        db_block_max_height(off) == NDC_FIX_N &&
+        db_block_max_height(on) == NDC_FIX_N &&
+        ndc_gate_sql_count(off, "SELECT count(*) FROM blocks") == NDC_FIX_N &&
+        ndc_gate_sql_count(on, "SELECT count(*) FROM blocks") == NDC_FIX_N &&
+        ndc_gate_sql_count(off, "SELECT count(*) FROM transactions") == NDC_FIX_N &&
+        ndc_gate_sql_count(on, "SELECT count(*) FROM transactions") == NDC_FIX_N &&
+        ndc_gate_tree_equal(off, on);
+}
+
+static int ndc_check_explorer_gate(struct ndc_fix_ctx *fx)
+{
+    int failures = 0;
+    char off_dir[256], on_dir[256], off_path[512], on_path[512];
+    test_make_tmpdir(off_dir, sizeof(off_dir), "node_db_catchup", "explorer_off");
+    test_make_tmpdir(on_dir, sizeof(on_dir), "node_db_catchup", "explorer_on");
+    snprintf(off_path, sizeof(off_path), "%s/node.db", off_dir);
+    snprintf(on_path, sizeof(on_path), "%s/node.db", on_dir);
+    struct node_db off = {0}, on = {0};
+    int denied = 0;
+    const char *off_args[] = {"test", "-noexplorer"};
+    const char *on_args[] = {"test"};
+    ParseParameters(2, off_args);
+    int off_result = ndc_gate_run(&off, off_path, fx, true, &denied);
+    ParseParameters(1, on_args);
+    int on_result = ndc_gate_run(&on, on_path, fx, false, NULL);
+    NDC_CHECK("disabled explorer walk attempts no heavy writes",
+              off_result == NDC_FIX_N && denied == 0 &&
+              ndc_gate_heavy_rows(&off) == 1);
+    NDC_CHECK("default explorer walk retains heavy writes",
+              on_result == NDC_FIX_N && ndc_gate_heavy_rows(&on) > 1);
+    NDC_CHECK("conditional indexing preserves chain, transaction and cursor state",
+              ndc_gate_chain_state_equal(&off, &on));
+    if (off.open) node_db_close(&off);
+    if (on.open) node_db_close(&on);
+    test_cleanup_tmpdir(off_dir);
+    test_cleanup_tmpdir(on_dir);
+    return failures;
+}
+
 static int ndc_check_busy_snapshot_restart(struct ndc_fix_ctx *fx)
 {
     int failures = 0;
@@ -7535,6 +7674,7 @@ int test_node_db_catchup_service(void)
 #endif
     failures += ndc_check_batch_cap_two(&fx);
     failures += ndc_check_default_cap_one_commit(&fx);
+    failures += ndc_check_explorer_gate(&fx);
     failures += ndc_check_busy_snapshot_restart(&fx);
     failures += ndc_check_transient_reopen_busy(&fx);
     failures += ndc_check_reopen_busy_never_clears(&fx);

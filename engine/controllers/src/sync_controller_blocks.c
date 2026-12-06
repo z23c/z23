@@ -9,6 +9,7 @@
 #include "controllers/sync_controller.h"
 #include "sync_controller_internal.h"
 #include "services/block_source_policy.h"
+#include "services/node_db_catchup_service.h"
 #include "services/recovery_policy.h"
 #include "models/block.h"
 #include "models/db_txn.h"
@@ -292,6 +293,39 @@ static bool sync_append_block_outputs(
     return has_sapling_outputs;
 }
 
+static bool sync_block_has_sapling_outputs(const struct block *blk)
+{
+    for (size_t i = 0; i < blk->num_vtx; i++)
+        if (blk->vtx[i].num_shielded_output > 0)
+            return true;
+    return false;
+}
+
+/* Save tree to node_state as one atomic blob + height pair inside the writer
+ * transaction both callers already own. */
+static bool sync_persist_tree_state(struct node_db *ndb,
+                                    struct incremental_merkle_tree *tree,
+                                    int height)
+{
+    struct byte_stream ts;
+    stream_init(&ts, 4096);
+    incremental_tree_serialize(tree, &ts);
+    bool ok = sapling_tree_persist_pair_in_open_tx(
+        ndb, ts.data, ts.size, (int64_t)height);
+    stream_free(&ts);
+    return ok;
+}
+
+static bool sync_advance_empty_block(struct node_db *ndb,
+                                     struct incremental_merkle_tree *tree,
+                                     int height, bool persist_tree)
+{
+    bool ok = db_sapling_note_advance_witness_height(ndb, height - 1, height);
+    if (persist_tree && !sync_persist_tree_state(ndb, tree, height))
+        ok = false;
+    return ok;
+}
+
 /* Advance Sapling commitment tree and all wallet witnesses for one block.
  * Creates initial witnesses for wallet notes whose cm appears in this block.
  * Saves updated tree and witnesses to SQLite. */
@@ -300,6 +334,9 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
                                   int height, struct wallet *wallet,
                                   bool persist_tree)
 {
+    if (!sync_block_has_sapling_outputs(blk))
+        return sync_advance_empty_block(ndb, tree, height, persist_tree);
+
     /* Load ALL unspent notes that may need initial witnesses. A fixed 256-cap
      * would leave notes ranked below it without a witness (unspendable) and
      * freeze the witness of any note demoted out of the top 256 at a stale
@@ -323,7 +360,7 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
     /* Deserialize existing witnesses for advancement */
     struct incremental_witness *witnesses = NULL;
     int num_with_witness = 0;
-    int *witness_idx = NULL; /* maps witness array → wnotes index */
+    int *witness_idx = NULL; /* maps witness array -> wnotes index */
     if (nw > 0) {
         witnesses = zcl_calloc((size_t)nw, sizeof(struct incremental_witness), "sync witnesses");
         witness_idx = zcl_calloc((size_t)nw, sizeof(int), "sync witness_idx");
@@ -347,21 +384,10 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
                                       has_sapling_outputs, height))
         ok = false;
 
-    /* Save tree to node_state — blob + height as one atomic pair inside the
-     * serialized writer transaction both callers already own. Do not infer
-     * ownership from ndb->sync_in_batch: node_db_catchup_service owns a plain
-     * transaction while intentionally leaving that reducer-specific flag
-     * false. Treating its own transaction as foreign made every post-bundle
-     * catchup abort at its first block. */
-    if (persist_tree) {
-        struct byte_stream ts;
-        stream_init(&ts, 4096);
-        incremental_tree_serialize(tree, &ts);
-        if (!sapling_tree_persist_pair_in_open_tx(ndb, ts.data, ts.size,
-                                                  (int64_t)height))
-            ok = false;
-        stream_free(&ts);
-    }
+    /* Do not infer transaction ownership from ndb->sync_in_batch: catchup owns
+     * a plain transaction while intentionally leaving that reducer flag false. */
+    if (persist_tree && !sync_persist_tree_state(ndb, tree, height))
+        ok = false;
 
     free(witnesses);
     free(witness_idx);
@@ -748,9 +774,9 @@ static bool node_db_sync_connect_block_async_write(struct node_db *ndb,
         return true;
     bool ok = node_db_sync_connect_block_local(
         ndb, &async->blk, &async->pindex, async->wallet);
-    /* Fold the explorer projections (op_returns / tx_outputs / tx_inputs /
-     * zslp overlays / the chained view_integrity receipt) into the SAME
-     * job. Load-bearing, not redundant with catchup: connect_block_local
+    /* Fold the enabled explorer projections (op_returns / tx_outputs /
+     * tx_inputs / zslp overlays / the chained view_integrity receipt) into the
+     * SAME job. Load-bearing, not redundant with catchup: connect_block_local
      * bumps sync_projection_tip_height, so the node_db catchup pass — the
      * only other explorer_index_block caller — early-returns on these
      * heights forever (db_tip >= chain_tip). On regtest, where this feed is
@@ -763,7 +789,7 @@ static bool node_db_sync_connect_block_async_write(struct node_db *ndb,
      * contiguity rule above refuses any job past a dropped height, so h-1's
      * receipt exists when h folds. A missing predecessor suppresses the
      * receipt while other projections and existing receipts are preserved. */
-    if (ok) {
+    if (ok && node_db_catchup_explorer_index_enabled()) {
         uint8_t prev_receipt[32] = {0};
         bool have_prev = async->pindex.nHeight == 0 ||
             db_view_integrity_get(ndb, async->pindex.nHeight - 1, prev_receipt);

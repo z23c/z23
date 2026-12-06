@@ -18,6 +18,7 @@
 #include "services/chain_state_service.h"
 #include "services/chain_tip.h"
 #include "services/catchup_lifecycle_service.h"
+#include "services/node_db_catchup_service.h"
 #include "services/hodl_history_service.h"
 /* The eight staged-sync stage Job headers are no longer included here: stage
  * teardown relocated to the staged-sync supervisor unit, which owns the
@@ -152,6 +153,13 @@ bool boot_profile_has_explorer(const struct app_context *ctx)
     return !ctx || (!ctx->private_listeners &&
                     app_runtime_profile_has_explorer(ctx->runtime_profile));
 }
+static void boot_configure_explorer_index(const struct app_context *ctx)
+{
+    bool enabled = ctx->reindex_explorer ||
+        (boot_profile_has_explorer(ctx) && GetBoolArg("-explorer", true));
+    node_db_catchup_configure_explorer_index(enabled);
+}
+
 bool boot_profile_has_store(const struct app_context *ctx)
 {
     if (!ctx)
@@ -851,6 +859,7 @@ bool app_init_services(struct app_context *ctx, const struct chain_params *param
     snapsync_init(&svc->snapshot_sync, svc->node_db);
     svc->app_ctx = ctx;
     svc->params = params;
+    boot_configure_explorer_index(ctx);
     /* Bind resident diagnostics to this node before callbacks can run. */
     node_rpc_client_init(ctx->datadir, ctx->rpc_port);
     tx_mempool_init(svc->mempool, WALLET_DEFAULT_FEE_ZAT);

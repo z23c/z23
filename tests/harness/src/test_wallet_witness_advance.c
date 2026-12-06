@@ -72,6 +72,60 @@ static bool wa_connect(struct node_db *ndb, struct incremental_merkle_tree *tree
     return ok;
 }
 
+static int wa_deny_note_reads(void *ctx, int action, const char *table,
+                              const char *column, const char *db,
+                              const char *source)
+{
+    int *denied = ctx;
+    (void)db;
+    (void)source;
+    if (action != SQLITE_READ || !table || !column ||
+        strcmp(table, "wallet_sapling_notes") != 0 ||
+        strcmp(column, "value") != 0)
+        return SQLITE_OK;
+    (*denied)++;
+    return SQLITE_DENY;
+}
+
+static bool wa_connect_empty_fast(struct node_db *ndb,
+                                  struct incremental_merkle_tree *tree,
+                                  int height, const uint8_t txid[32],
+                                  const uint8_t cm[32])
+{
+    uint8_t *before = NULL, *after = NULL;
+    size_t before_len = 0, after_len = 0;
+    int before_height = 0, after_height = 0, denied = 0;
+    struct uint256 root_before, root_after;
+    incremental_tree_root(tree, &root_before);
+    bool loaded = db_sapling_note_load_witness(
+        ndb, txid, 0, &before, &before_len, &before_height);
+    bool armed = loaded && sqlite3_set_authorizer(
+        ndb->db, wa_deny_note_reads, &denied) == SQLITE_OK;
+    bool connected = armed && wa_connect(ndb, tree, height, 0, cm);
+    if (armed)
+        (void)sqlite3_set_authorizer(ndb->db, NULL, NULL);
+    bool reloaded = connected && db_sapling_note_load_witness(
+        ndb, txid, 0, &after, &after_len, &after_height);
+    incremental_tree_root(tree, &root_after);
+    bool ok = reloaded && denied == 0 && before_height == height - 1 &&
+        after_height == height && before_len == after_len &&
+        memcmp(before, after, before_len) == 0 &&
+        memcmp(root_before.data, root_after.data, 32) == 0;
+    free(before);
+    free(after);
+    return ok;
+}
+
+static bool wa_connect_block(struct node_db *ndb,
+                             struct incremental_merkle_tree *tree, int height,
+                             size_t n_out, const uint8_t txid[32],
+                             const uint8_t cm[32])
+{
+    if (n_out)
+        return wa_connect(ndb, tree, height, n_out, cm);
+    return wa_connect_empty_fast(ndb, tree, height, txid, cm);
+}
+
 static bool wa_witness_matches(struct node_db *ndb, const uint8_t txid[32],
                                int want_height,
                                const struct incremental_merkle_tree *tree)
@@ -96,6 +150,17 @@ static bool wa_witness_matches(struct node_db *ndb, const uint8_t txid[32],
     }
     free(blob);
     return ok;
+}
+
+static bool wa_note_preserved(const struct db_sapling_note *notes, int count,
+                              const uint8_t txid[32], const uint8_t cm[32],
+                              const uint8_t nf[32])
+{
+    return count == 1 && notes[0].value == 125000000 &&
+        notes[0].output_index == 0 && !notes[0].is_spent &&
+        memcmp(notes[0].txid, txid, 32) == 0 &&
+        memcmp(notes[0].cm, cm, 32) == 0 &&
+        memcmp(notes[0].nullifier, nf, 32) == 0;
 }
 
 int test_wallet_witness_advance(void);
@@ -138,8 +203,8 @@ int test_wallet_witness_advance(void)
         node_db_close(&ndb);
         memset(&ndb, 0, sizeof(ndb));
         ok = node_db_open(&ndb, dbpath) &&
-             wa_connect(&ndb, &tree, WA_RECV_HEIGHT + k, k == 1 ? 1 : 0,
-                        other);
+             wa_connect_block(&ndb, &tree, WA_RECV_HEIGHT + k,
+                              k == 1 ? 1 : 0, txid, other);
         char name[96];
         snprintf(name, sizeof(name),
                  "witness height and root at H+%d (%s)", k,
@@ -147,6 +212,12 @@ int test_wallet_witness_advance(void)
         WA_CHECK(name, ok && wa_witness_matches(
                      &ndb, txid, WA_RECV_HEIGHT + k, &tree));
     }
+
+    struct db_sapling_note *notes = NULL;
+    int note_count = ok ? db_sapling_note_list_unspent_alloc(&ndb, &notes) : -1;
+    WA_CHECK("zero-output blocks preserve balance, note identity and spend state",
+             wa_note_preserved(notes, note_count, txid, cm, nf));
+    free(notes);
 
     /* A walk that skipped heights (tree repaired forward, cursor behind)
      * reaches a block whose parent is not the witness height. The stored

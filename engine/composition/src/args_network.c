@@ -103,3 +103,44 @@ void args_warn_unrecognized(const char *arg)
                 "z23 flag.\n", arg);
     }
 }
+
+/* Start-here lines name the program, not a long argv[0] path. Both
+ * separators, so a Windows path still prints z23 or z23-dev. Long or
+ * non-ASCII names fall back to z23 to preserve pure ASCII <= 78 cols. */
+static const char *usage_prog_base(const char *prog)
+{
+    const char *slash;
+    const char *bslash;
+    const char *base;
+    size_t len = 0;
+    if (!prog || prog[0] == '\0')
+        return "z23";
+    slash = strrchr(prog, '/');
+    bslash = strrchr(prog, '\\');
+    if (bslash && (!slash || bslash > slash))
+        slash = bslash;
+    base = slash ? slash + 1 : prog;
+    if (base[0] == '\0')
+        return "z23";
+    for (; base[len] != '\0'; ++len) {
+        unsigned char c = (unsigned char)base[len];
+        if (len >= 12 || c < 0x21u || c > 0x7Eu)
+            return "z23";
+    }
+    return base;
+}
+
+void print_usage(const char *prog)
+{
+    const char *name = usage_prog_base(prog);
+    printf("Start here:\n");
+    printf("  %s start    Run in foreground. Bare %s opens the menu.\n", name, name);
+    printf("  %s status             How the node is doing, and what to do next\n", name);
+    printf("  %s wiki               Read the built-in guides\n", name);
+    printf("  %s card     Pick a task. Try %s lab run --demo (Linux).\n", name, name);
+    printf("  %s lab run <file.c>   Compile and run one C23 file in a sandbox\n", name);
+    printf("  %s app list           Apps you can open, copy, build and share\n", name);
+    printf("  %s fleet doctor       Check your Personal Compute Network health\n", name);
+    printf("  %s discover help      Find every command by task\n", name);
+    printf("  %s --help-all         Every command and node option\n", name);
+}

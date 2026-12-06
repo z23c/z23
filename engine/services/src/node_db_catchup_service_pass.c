@@ -175,6 +175,21 @@ static enum catchup_open catchup_yield_open(struct catchup_pass *ps)
     return CATCHUP_OPEN_YIELD;
 }
 
+static enum db_receipt_read_result catchup_seed_receipt(struct catchup_pass *ps)
+{
+    ps->receipt_valid = false;
+    if (!node_db_catchup_explorer_index_enabled())
+        return DB_RECEIPT_READ_FOUND;
+    if (ps->start == 0) {
+        ps->receipt_valid = true;
+        return DB_RECEIPT_READ_FOUND;
+    }
+    enum db_receipt_read_result seed = db_view_integrity_get_checked(
+        ps->ndb, ps->start - 1, ps->prev_receipt);
+    ps->receipt_valid = seed == DB_RECEIPT_READ_FOUND;
+    return seed;
+}
+
 static enum catchup_open catchup_open_pass(struct catchup_pass *ps)
 {
     if (node_db_catchup_lock_guard_foreign_txn(ps->ndb))
@@ -240,9 +255,7 @@ static enum catchup_open catchup_open_pass(struct catchup_pass *ps)
     ps->cb.tx_open = true;
     catchup_sapling_tree_persist_dirty(ps->ndb, &ps->sapling_tree);
 
-    enum db_receipt_read_result seed = ps->start == 0 ? DB_RECEIPT_READ_FOUND :
-        db_view_integrity_get_checked(ps->ndb, ps->start - 1, ps->prev_receipt);
-    ps->receipt_valid = seed == DB_RECEIPT_READ_FOUND;
+    enum db_receipt_read_result seed = catchup_seed_receipt(ps);
     if (seed == DB_RECEIPT_READ_ERROR)
         LOG_ERROR("catchup", "catchup: predecessor receipt unreadable at height %d", ps->start - 1);
     if (seed == DB_RECEIPT_READ_ERROR ||

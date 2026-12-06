@@ -96,6 +96,14 @@ struct wallet;
  * With the option off nothing changes. */
 void node_db_catchup_set_from_seed(bool enabled);
 bool node_db_catchup_from_seed(void);
+
+/* Heavy explorer projections default on. Composition disables them for a
+ * non-explorer profile or private listeners; -noexplorer disables them
+ * directly. Explicit -reindex-explorer overrides both. An unconfigured caller
+ * keeps the default and reads -explorer directly. */
+void node_db_catchup_configure_explorer_index(bool enabled);
+bool node_db_catchup_explorer_index_enabled(void);
+
 /* The option as applied: false once a pass walks the prefix because the wallet
  * needs it. Equals the option until a pass decides. */
 bool node_db_catchup_from_seed_effective(void);

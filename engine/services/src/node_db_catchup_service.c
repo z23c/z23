@@ -225,10 +225,35 @@ bool catchup_reopen_batch_txn(struct node_db *ndb, int h,
     return false;
 }
 
-/* Lean index: block header + txid index + the full explorer projections.
+static bool sync_explorer_projection(
+    struct node_db *ndb, const struct block *blk,
+    const struct block_index *pindex, const uint8_t prev_receipt[32],
+    uint8_t out_receipt[32], bool *receipt_stored)
+{
+    *receipt_stored = false;
+    if (!node_db_catchup_explorer_index_enabled())
+        return true;
+    if (!explorer_index_block_checked(ndb, blk, pindex, prev_receipt, out_receipt,
+                                      NULL, NULL, receipt_stored)) {
+        LOG_ERROR_IN("sync_block_lean", "catchup",
+                     "sync_block_lean: explorer projection failed at height %d",
+                     pindex->nHeight);
+        return false;
+    }
+    if (!node_db_catchup_receipt_store_ok(ndb, prev_receipt != NULL,
+                                         *receipt_stored, pindex->nHeight)) {
+        LOG_ERROR_IN("sync_block_lean", "catchup",
+                     "sync_block_lean: receipt invalidation failed at height %d",
+                     pindex->nHeight);
+        return false;
+    }
+    return true;
+}
+
+/* Lean index: block header + txid index + optional explorer projections.
  *
  * Per-block write order: stamp the txid index rows (transactions table),
- * run the single per-block explorer hook (explorer_index_block, which
+ * run the enabled per-block explorer hook (explorer_index_block, which
  * writes tx_outputs/inputs/op_returns/sapling/joinsplits/sprout_nullifiers
  * + the chained view_integrity receipt), compute the per-block shielded
  * values using the consensus helper, THEN db_block_save_canonical.
@@ -291,12 +316,9 @@ bool sync_block_lean(struct node_db *ndb,
     }
 
     /* Explorer receipt values retain their existing sign convention. */
-    if (!explorer_index_block_checked(ndb, blk, pindex, prev_receipt, out_receipt,
-                                      NULL, NULL, receipt_stored))
-        LOG_FAIL("catchup", "sync_block_lean: explorer projection failed at height %d",
-                 pindex->nHeight);
-    if (!node_db_catchup_receipt_store_ok(ndb, prev_receipt != NULL, *receipt_stored, pindex->nHeight))
-        LOG_FAIL("catchup", "sync_block_lean: receipt invalidation failed at height %d", pindex->nHeight);
+    if (!sync_explorer_projection(ndb, blk, pindex, prev_receipt, out_receipt,
+                                  receipt_stored))
+        return false; // raw-return-ok:the helper logs the failed projection step
     connect_block_shielded_values(blk, &db_blk.sprout_value,
                                   &db_blk.sapling_value, NULL);
 
