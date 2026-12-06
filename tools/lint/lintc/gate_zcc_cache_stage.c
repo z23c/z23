@@ -153,12 +153,28 @@ static int object_integrity(void)
     return 0;
 }
 
-int zc_sec_artifacts(void)
+int zc_sec_artifact_bin(void)
 {
-    static const char *const kinds[] = { "bin", "dep", "err", "meta" };
-    for (size_t i = 0; i < 4; i++)
-        if (artifact_kind(kinds[i]))
-            return 1;
+    return artifact_kind("bin");
+}
+
+int zc_sec_artifact_dep(void)
+{
+    return artifact_kind("dep");
+}
+
+int zc_sec_artifact_err(void)
+{
+    return artifact_kind("err");
+}
+
+int zc_sec_artifact_meta(void)
+{
+    return artifact_kind("meta");
+}
+
+int zc_sec_artifact_object(void)
+{
     return object_integrity();
 }
 

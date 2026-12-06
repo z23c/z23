@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -27,30 +28,57 @@
 #include "gate_zcc_cache_priv.h"
 
 static const struct zc_group zc_groups[] = {
-    { "basic",     5,  1, { zc_sec_basic, zc_sec_header, NULL, NULL } },
-    { "linux",     8,  0, { zc_sec_linux, NULL, NULL, NULL } },
-    { "apple",     8,  0, { zc_sec_apple, NULL, NULL, NULL } },
-    { "env",       4,  1, { zc_sec_envfilter, zc_sec_compilerversion,
-                            zc_sec_truncated, NULL } },
-    { "race",      4,  1, { zc_sec_racing, zc_sec_verified, NULL, NULL } },
-    { "probe",     3,  1, { zc_sec_optional, zc_sec_search, NULL, NULL } },
-    { "named",     7,  1, { zc_sec_named, zc_sec_archive, NULL, NULL } },
-    { "stage",     5,  1, { zc_sec_explicit, zc_sec_stage, NULL, NULL } },
-    { "artifacts", 7,  0, { zc_sec_artifacts, NULL, NULL, NULL } },
-    { "rsp",       5,  1, { zc_sec_rsp, zc_sec_epoch, NULL, NULL } },
-    { "envkey",    6,  0, { zc_sec_envkey, NULL, NULL, NULL } },
-    { "portable",  8,  0, { zc_sec_portable, NULL, NULL, NULL } },
-    { "flight",    9,  0, { zc_sec_flight, NULL, NULL, NULL } },
-    { "boot",     10,  0, { zc_sec_boot, NULL, NULL, NULL } },
+    { "basic",                5, 1, { zc_sec_basic, zc_sec_header, NULL, NULL } },
+    { "linux",                8, 0, { zc_sec_linux, NULL, NULL, NULL } },
+    { "apple",                8, 0, { zc_sec_apple, NULL, NULL, NULL } },
+    { "env",                  4, 1, { zc_sec_envfilter, zc_sec_compilerversion,
+                                      zc_sec_truncated, NULL } },
+    { "race",                 4, 1, { zc_sec_racing, zc_sec_verified, NULL, NULL } },
+    { "probe",                3, 1, { zc_sec_optional, zc_sec_search, NULL, NULL } },
+    { "named",                7, 1, { zc_sec_named, NULL, NULL, NULL } },
+    { "archive",              4, 1, { zc_sec_archive, NULL, NULL, NULL } },
+    { "stage",                5, 1, { zc_sec_explicit, zc_sec_stage, NULL, NULL } },
+    { "artifact-bin",         5, 0, { zc_sec_artifact_bin, NULL, NULL, NULL } },
+    { "artifact-dep",         5, 0, { zc_sec_artifact_dep, NULL, NULL, NULL } },
+    { "artifact-err",         5, 0, { zc_sec_artifact_err, NULL, NULL, NULL } },
+    { "artifact-meta",        5, 0, { zc_sec_artifact_meta, NULL, NULL, NULL } },
+    { "artifact-object",      6, 0, { zc_sec_artifact_object, NULL, NULL, NULL } },
+    { "rsp",                  5, 1, { zc_sec_rsp, zc_sec_epoch, NULL, NULL } },
+    { "envkey",               6, 0, { zc_sec_envkey, NULL, NULL, NULL } },
+    { "portable-shared",      4, 0, { zc_sec_portable_shared, NULL, NULL, NULL } },
+    { "portable-unshared",    4, 0, { zc_sec_portable_unshared, NULL, NULL, NULL } },
+    { "portable-env",         5, 0, { zc_sec_portable_env, NULL, NULL, NULL } },
+    { "portable-default",     4, 0, { zc_sec_portable_env_default, NULL, NULL, NULL } },
+    { "portable-nonstock",    5, 0, { zc_sec_portable_nonstock, NULL, NULL, NULL } },
+    { "portable-flags",       5, 0, { zc_sec_portable_side_flags, NULL, NULL, NULL } },
+    { "portable-artifacts",   4, 0, { zc_sec_portable_side_artifacts, NULL, NULL, NULL } },
+    { "portable-cpath",       4, 0, { zc_sec_portable_cpath, NULL, NULL, NULL } },
+    { "portable-dep",         4, 0, { zc_sec_portable_dep, NULL, NULL, NULL } },
+    { "flight-shared",        5, 0, { zc_sec_flight_shared, NULL, NULL, NULL } },
+    { "flight-audit",         4, 0, { zc_sec_flight_audit, NULL, NULL, NULL } },
+    { "flight-failed",        4, 0, { zc_sec_flight_failed, NULL, NULL, NULL } },
+    { "flight-changed",       4, 0, { zc_sec_flight_changed, NULL, NULL, NULL } },
+    { "flight-symlink",       3, 0, { zc_sec_flight_unavailable_symlink, NULL, NULL, NULL } },
+    { "flight-directory",     3, 0, { zc_sec_flight_unavailable_directory, NULL, NULL, NULL } },
+    { "flight-killed",        4, 0, { zc_sec_flight_killed, NULL, NULL, NULL } },
+    { "boot",                10, 0, { zc_sec_boot, NULL, NULL, NULL } },
 };
 
-enum { ZC_GROUP_CAP = 32 };
+enum { ZC_GROUP_CAP = 33 };
 
 struct zc_group_res {
     int rc;
     int failures;
     int overflow;
 };
+
+static volatile sig_atomic_t zc_pool_signal;
+static const int zc_stop_signals[] = { SIGINT, SIGTERM, SIGHUP };
+
+static void zc_on_stop(int sig)
+{
+    zc_pool_signal = sig;
+}
 
 /* Also used by the real-compiler observation selftest. */
 int zc_find_zcc(void);
@@ -199,8 +227,11 @@ static pid_t zc_spawn_group(const struct zc_group *g, size_t idx,
         return -2;
     (void)fflush(NULL);
     pid_t pid = fork();
-    if (pid == 0)
+    if (pid == 0) {
+        if (setpgid(0, 0) != 0)
+            _exit(2);
         zc_worker_exec(g, sub, out_p, err_p, res_p);
+    }
     return pid;
 }
 
@@ -238,6 +269,8 @@ static int zc_reap_owned_one(pid_t pids[ZC_GROUP_CAP], int wait_st[ZC_GROUP_CAP]
                 done[i] = -1;
                 return -1;
             }
+            if (zc_pool_signal)
+                return 1;
         }
         if (!block_first) {
             struct timespec ts = { 0, 1000000L };
@@ -280,6 +313,39 @@ struct zc_pool {
     int done[ZC_GROUP_CAP];
 };
 
+static void zc_kill_groups(struct zc_pool *pool, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (pool->pids[i] <= 0 || pool->done[i])
+            continue;
+        (void)kill(-pool->pids[i], SIGKILL);
+        (void)kill(pool->pids[i], SIGKILL);
+    }
+}
+
+static int zc_restore_signals(struct sigaction old[3], size_t count)
+{
+    int rc = 0;
+    for (size_t i = 0; i < count; i++)
+        rc |= sigaction(zc_stop_signals[i], &old[i], NULL) != 0;
+    return rc;
+}
+
+static int zc_arm_signals(struct sigaction old[3])
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = zc_on_stop;
+    sigemptyset(&sa.sa_mask);
+    zc_pool_signal = 0;
+    for (size_t i = 0; i < 3; i++)
+        if (sigaction(zc_stop_signals[i], &sa, &old[i]) != 0) {
+            (void)zc_restore_signals(old, i);
+            return 2;
+        }
+    return 0;
+}
+
 static int zc_dispatch_groups(const struct zc_group *groups, size_t count,
                               size_t max_jobs, const char *parent_work,
                               struct zc_pool *pool)
@@ -289,7 +355,8 @@ static int zc_dispatch_groups(const struct zc_group *groups, size_t count,
     size_t launched = 0, running = 0;
     int spawn_rc = 0;
     while ((launched < count && spawn_rc == 0) || running > 0) {
-        while (launched < count && running < max_jobs && spawn_rc == 0) {
+        while (launched < count && running < max_jobs && spawn_rc == 0 &&
+               !zc_pool_signal) {
             size_t idx = order[launched++];
             pid_t pid = zc_spawn_group(&groups[idx], idx, parent_work,
                                        pool->out_p[idx], pool->err_p[idx],
@@ -301,15 +368,41 @@ static int zc_dispatch_groups(const struct zc_group *groups, size_t count,
             pool->pids[idx] = pid;
             running++;
         }
+        int sig = zc_pool_signal;
+        zc_pool_signal = 0;
+        if (sig) {
+            zc_kill_groups(pool, count);
+            if (spawn_rc == 0)
+                spawn_rc = 128 + sig;
+        }
         if (running == 0)
             break;
         int drain = (launched >= count || spawn_rc != 0);
-        if (zc_reap_owned_one(pool->pids, pool->wait_st, pool->done,
-                              count, drain) != 0)
+        int reaped = zc_reap_owned_one(pool->pids, pool->wait_st, pool->done,
+                                       count, drain);
+        if (reaped < 0)
             spawn_rc = 2;
-        running--;
+        if (reaped <= 0)
+            running--;
     }
     return spawn_rc;
+}
+
+static int zc_replay_pool(struct zc_pool *pool, size_t count, int rc)
+{
+    for (size_t i = 0; i < count && rc < 128 && !zc_pool_signal; i++) {
+        if (pool->pids[i] <= 0) {
+            rc = rc ? rc : 2;
+            break;
+        }
+        int grc = zc_replay_group(pool->wait_st[i], pool->done[i],
+                                  pool->out_p[i], pool->err_p[i], pool->res_p[i]);
+        if (grc != 0) {
+            rc = grc;
+            break;
+        }
+    }
+    return rc;
 }
 
 int zc_run_groups_parallel(const struct zc_group *groups, size_t count,
@@ -328,24 +421,35 @@ int zc_run_groups_parallel(const struct zc_group *groups, size_t count,
         pool.wait_st[i] = 0;
         pool.done[i] = 0;
     }
-    int dispatch_rc = zc_dispatch_groups(groups, count, jobs, parent_work, &pool);
-    for (size_t i = 0; i < count; i++) {
-        if (pool.pids[i] <= 0)
-            return dispatch_rc ? dispatch_rc : 2;
-        int grc = zc_replay_group(pool.wait_st[i], pool.done[i],
-                                  pool.out_p[i], pool.err_p[i], pool.res_p[i]);
-        if (grc != 0)
-            return grc;
-    }
-    return dispatch_rc;
+    struct sigaction old[3];
+    if (zc_arm_signals(old) != 0)
+        return 2;
+    int rc = zc_dispatch_groups(groups, count, jobs, parent_work, &pool);
+    rc = zc_replay_pool(&pool, count, rc);
+    if (zc_pool_signal && rc == 0)
+        rc = 128 + zc_pool_signal;
+    if (zc_restore_signals(old, 3) != 0 && rc == 0)
+        rc = 2;
+    return rc;
 }
 
 static size_t zc_default_jobs(size_t count)
 {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *configured = env_or("ZCL_LINT_JOBS", "8");
+    char *end = NULL;
+    long jobs = strtol(configured, &end, 10);
     if (n < 1)
         n = 1;
-    return (size_t)n > count ? count : (size_t)n;
+    if (end == configured || *end != '\0')
+        jobs = 8;
+    if (jobs < 1)
+        jobs = 1;
+    if (jobs > 8)
+        jobs = 8;
+    if (jobs > n)
+        jobs = n;
+    return (size_t)jobs > count ? count : (size_t)jobs;
 }
 
 static int zc_sections_run(void)

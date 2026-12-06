@@ -9,6 +9,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,6 +159,14 @@ static int zs_pg_after_fatal(void)
 {
     fputs("after2\n", stdout);
     return 1;
+}
+
+static int zs_pg_interrupt(void)
+{
+    if (kill(getppid(), SIGTERM) != 0)
+        return 1;
+    for (;;)
+        pause();
 }
 
 static int zs_capture_groups(const struct zc_group *gs, size_t n,
@@ -318,6 +327,19 @@ static int zs_parallel_partial_and_foreign(void)
     return 0;
 }
 
+static int zs_parallel_signal(void)
+{
+    static const struct zc_group gs[] = {
+        { "sig", 1, 0, { zs_pg_interrupt, NULL, NULL, NULL } },
+    };
+    int fails = 0;
+    int rc = zs_capture_groups(gs, 1, zcw("pg-signal.out"),
+                               zcw("pg-signal.err"), &fails);
+    if (rc != 128 + SIGTERM)
+        return zs_fail("parallel signal did not kill and reap its worker");
+    return 0;
+}
+
 static int zs_parallel_groups(void)
 {
     static const struct zc_group order_gs[] = {
@@ -344,7 +366,7 @@ static int zs_parallel_groups(void)
         zs_read_small(zcw("pg-stop.out"), buf, sizeof buf) != 0 ||
         strcmp(buf, "out0\nfatal1\n") != 0)
         return zs_fail("parallel group fatal early-stop precedence");
-    return zs_parallel_partial_and_foreign();
+    return zs_parallel_partial_and_foreign() || zs_parallel_signal();
 }
 
 int check_zcc_cache_selftest(void)

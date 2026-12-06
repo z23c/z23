@@ -419,9 +419,52 @@ static int pk_fixture(void)
            zc_put("portable.s2/inc/q.h", "#define PK_Q 1\n");
 }
 
-int zc_sec_portable(void)
+static int pk_run(int (*run)(void))
 {
-    return pk_fixture() || pk_shared() || pk_unshared() || pk_env() ||
-           pk_env_default() || pk_env_nonstock() || pk_side_flags() ||
-           pk_side_artifacts() || pk_cpath() || pk_dep_portable();
+    return pk_fixture() || run();
+}
+
+int zc_sec_portable_shared(void)
+{
+    return pk_run(pk_shared);
+}
+
+int zc_sec_portable_unshared(void)
+{
+    return pk_run(pk_unshared);
+}
+
+int zc_sec_portable_env(void)
+{
+    return pk_run(pk_env);
+}
+
+int zc_sec_portable_env_default(void)
+{
+    return pk_run(pk_env_default);
+}
+
+int zc_sec_portable_nonstock(void)
+{
+    return pk_run(pk_env_nonstock);
+}
+
+int zc_sec_portable_side_flags(void)
+{
+    return pk_run(pk_side_flags);
+}
+
+int zc_sec_portable_side_artifacts(void)
+{
+    return pk_run(pk_side_artifacts);
+}
+
+int zc_sec_portable_cpath(void)
+{
+    return pk_run(pk_cpath);
+}
+
+int zc_sec_portable_dep(void)
+{
+    return pk_run(pk_dep_portable);
 }

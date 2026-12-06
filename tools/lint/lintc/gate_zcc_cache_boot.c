@@ -122,11 +122,11 @@ static int boot_probe(const char *a, const char *b, int want_ok, const char *msg
     return zc_want(ok == want_ok, msg);
 }
 
-static int boot_edit_mutate(const char *root)
+static int boot_edit_mutate(const char *root, const char *original)
 {
     const char *zc_c = zcf("%s/tools/zcc.c", root);
     const char *edited = zcf("%s/tools/zcc.c.fixture", root);
-    return zc_copy(zc_c, zcw("bootstrap-source-original"), 1) ||
+    return zc_copy(zc_c, original, 1) ||
            zc_sed_first(zc_c, edited, "usage: zcc <compiler>",
                         "usage: zcc-fixture <compiler>") ||
            rename(edited, zc_c) != 0;
@@ -266,37 +266,62 @@ static void boot_verify_wave1(void)
     boot_sign();
 }
 
+static int boot_wave1(const char *restore_root, const char *out_one,
+                      const char *out_rep, const char *out_two,
+                      const char *out_restore)
+{
+    pid_t p_rep = boot_start(bs_one, out_rep, zcw("boot-rep.out"), NULL);
+    pid_t p_two = boot_start(bs_two, out_two, zcw("boot-two.out"), NULL);
+    pid_t p_restore = boot_start(restore_root, out_restore,
+                                 zcw("boot-restore-cold.out"), NULL);
+    int r_one = boot_run(bs_one, out_one, NULL);
+    int r_rep = boot_finish(p_rep, out_rep, zcw("boot-rep.out"));
+    int r_two = boot_finish(p_two, out_two, zcw("boot-two.out"));
+    int r_restore = boot_finish(p_restore, out_restore,
+                                zcw("boot-restore-cold.out"));
+    if (r_one || r_rep || r_two || r_restore)
+        return 1;
+    boot_verify_wave1();
+    return 0;
+}
+
+static int boot_wave2(const char *restore_root, const char *out_two,
+                      const char *out_restore, const char *hash)
+{
+    /* All three invalidations rebuild independently from their wave1 bytes. */
+    pid_t p_ed1 = boot_start(bs_two, out_two, zcw("boot-ed1.out"), NULL);
+    pid_t p_restore = boot_start(restore_root, out_restore,
+                                 zcw("boot-restore-warm.out"), NULL);
+    int r_tail = boot_tail(hash);
+    int r_ed1 = boot_finish(p_ed1, out_two, zcw("boot-ed1.out"));
+    int r_restore = boot_finish(p_restore, out_restore,
+                                zcw("boot-restore-warm.out"));
+    if (r_tail || r_ed1 || r_restore)
+        return 1;
+    return boot_edit_check_mutated(zcf("%s/zcc", out_two), hash) ||
+           boot_edit_check_restored(zcf("%s/zcc", out_restore), hash);
+}
+
 int zc_sec_boot(void)
 {
     char hash[ZC_SHA];
     const char *out_one = zcw("bootstrap-out-one");
     const char *out_rep = zcw("bootstrap-out-repeat");
     const char *out_two = zcw("bootstrap-out-two");
-    const char *bin_two = zcw("bootstrap-out-two/zcc");
+    const char *out_restore = zcw("bootstrap-out-restore");
+    const char *restore_root = zcw("bootstrap-restore");
+    const char *restore_original = zcw("bootstrap-restore-original");
     zc_str(bs_one, sizeof bs_one, zcw("bootstrap-one"));
     zc_str(bs_two, sizeof bs_two, zcw("bootstrap-two"));
     zc_str(bs_bin, sizeof bs_bin, zcw("bootstrap-out-one/zcc"));
-    if (boot_fixture(bs_one) || boot_fixture(bs_two))
+    if (boot_fixture(bs_one) || boot_fixture(bs_two) || boot_fixture(restore_root))
         return 1;
-    pid_t p_rep = boot_start(bs_one, out_rep, zcw("boot-rep.out"), NULL);
-    pid_t p_two = boot_start(bs_two, out_two, zcw("boot-two.out"), NULL);
-    int r_one = boot_run(bs_one, out_one, NULL);
-    int r_rep = boot_finish(p_rep, out_rep, zcw("boot-rep.out"));
-    int r_two = boot_finish(p_two, out_two, zcw("boot-two.out"));
-    if (r_one || r_rep || r_two || !zc_sha(bs_bin, hash))
+    if (boot_edit_mutate(restore_root, restore_original) ||
+        boot_wave1(restore_root, out_one, out_rep, out_two, out_restore) ||
+        !zc_sha(bs_bin, hash) || boot_edit_mutate(bs_two, zcw("bootstrap-source-original")))
         return 1;
-    boot_verify_wave1();
-    if (boot_edit_mutate(bs_two))
+    if (zc_copy(restore_original, zcf("%s/tools/zcc.c", restore_root), 1) ||
+        boot_wave2(restore_root, out_two, out_restore, hash))
         return 1;
-    /* Overwrite-invalidate existing out_two/zcc on source edit while
-     * out_one/zcc verifies unchanged freshness + flag-edit overwrite. */
-    pid_t p_ed1 = boot_start(bs_two, out_two, zcw("boot-ed1.out"), NULL);
-    int r_tail = boot_tail(hash);
-    int r_ed1 = boot_finish(p_ed1, out_two, zcw("boot-ed1.out"));
-    if (r_tail || r_ed1 || boot_edit_check_mutated(bin_two, hash))
-        return 1;
-    if (zc_copy(zcw("bootstrap-source-original"), zcf("%s/tools/zcc.c", bs_two), 1) ||
-        boot_run(bs_two, out_two, NULL))
-        return 1;
-    return boot_edit_check_restored(bin_two, hash) || boot_probes(bin_two, bs_two);
+    return boot_probes(zcf("%s/zcc", out_restore), restore_root);
 }

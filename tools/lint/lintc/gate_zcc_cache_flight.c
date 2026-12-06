@@ -288,7 +288,7 @@ static int sf_killed(void)
     return sf_release() || sf_ready(sp("released"));
 }
 
-int zc_sec_flight(void)
+static int sf_run(int (*run)(void))
 {
     if (!zc_which("cc", sf_cc, sizeof sf_cc))
         return 1;
@@ -296,6 +296,50 @@ int zc_sec_flight(void)
     if (csr_mkdirs(sf_root) || csr_write(zcf("%s/compiler", sf_root), sf_wrapper) ||
         chmod(zcf("%s/compiler", sf_root), 0755) != 0)
         return 1;
-    return sf_shared() || sf_audit() || sf_failed() || sf_changed() ||
-           sf_unavailable("symlink") || sf_unavailable("directory") || sf_killed();
+    return run();
+}
+
+static int sf_symlink_case(void)
+{
+    return sf_unavailable("symlink");
+}
+
+static int sf_directory_case(void)
+{
+    return sf_unavailable("directory");
+}
+
+int zc_sec_flight_shared(void)
+{
+    return sf_run(sf_shared);
+}
+
+int zc_sec_flight_audit(void)
+{
+    return sf_run(sf_audit);
+}
+
+int zc_sec_flight_failed(void)
+{
+    return sf_run(sf_failed);
+}
+
+int zc_sec_flight_changed(void)
+{
+    return sf_run(sf_changed);
+}
+
+int zc_sec_flight_unavailable_symlink(void)
+{
+    return sf_run(sf_symlink_case);
+}
+
+int zc_sec_flight_unavailable_directory(void)
+{
+    return sf_run(sf_directory_case);
+}
+
+int zc_sec_flight_killed(void)
+{
+    return sf_run(sf_killed);
 }
