@@ -389,7 +389,14 @@ int64_t json_get_int(const struct json_value *v)
     if (!v) return 0;
     if (v->type == JSON_INT) return v->val.i;
     if (v->type == JSON_REAL && v->has_fixed8) return v->fixed8 / INT64_C(100000000);
-    if (v->type == JSON_REAL) return (int64_t)v->val.d;
+    if (v->type == JSON_REAL) {
+        /* A double-to-int64 cast is UB when the truncated value is not
+         * representable (NaN, Inf, |d| >= 2^63); both bounds are exact. */
+        double d = v->val.d;
+        if (isfinite(d) && d >= -9223372036854775808.0 &&
+            d < 9223372036854775808.0)
+            return (int64_t)d;
+    }
     return 0;
 }
 
@@ -469,6 +476,9 @@ static size_t json_write_number(const struct json_value *v, char *buf, size_t ca
                          magnitude % UINT64_C(100000000));
         return json_write_literal(tmp, (size_t)n, buf, cap);
     }
+    /* JSON has no NaN/Infinity token; "nan"/"inf" would be invalid JSON. */
+    if (v->type == JSON_REAL && !isfinite(v->val.d))
+        return json_write_literal("null", 4, buf, cap);
     int n = v->type == JSON_INT ? snprintf(tmp, sizeof(tmp), "%" PRId64, v->val.i)
                                 : snprintf(tmp, sizeof(tmp), "%.8g", v->val.d);
     return json_write_literal(tmp, (size_t)n, buf, cap);

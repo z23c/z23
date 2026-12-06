@@ -3,6 +3,7 @@
 #include "base/safe_alloc.h"
 #include "json/json.h"
 
+#include <math.h>
 #include <string.h>
 int cgo_decoder_tests(void);
 int cgo_passive_tests(void);
@@ -1093,6 +1094,39 @@ static int json_fixed8_cases(void)
     return 0;
 }
 
+/* json_get_int must not cast an unrepresentable double; json_write must not
+ * print nan/inf, which are not JSON. */
+#define DNAN ((double)NAN)
+#define DINF ((double)INFINITY)
+static int json_nonfinite_real_cases(void)
+{
+    printf("json real->int is bounded and non-finite reals write null... ");
+    static const struct { double d; int64_t want; } ints[] = {
+        {DNAN, 0}, {DINF, 0}, {-DINF, 0}, {1e30, 0}, {-1e30, 0},
+        {9223372036854775808.0, 0}, {-9223372036854777856.0, 0},
+        {-9223372036854775808.0, INT64_MIN}, {9223372036854774784.0, INT64_C(9223372036854774784)},
+        {-2.9, -2}, {2.9, 2}
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++) {
+        struct json_value v;
+        json_init(&v);
+        json_set_real(&v, ints[i].d);
+        ok = json_get_int(&v) == ints[i].want && ok;
+    }
+    static const double bad[] = {DNAN, DINF, -DINF};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct json_value v;
+        char out[16];
+        json_init(&v);
+        json_set_real(&v, bad[i]);
+        ok = json_write(&v, out, sizeof(out)) == 4 && strcmp(out, "null") == 0 &&
+             json_write(&v, NULL, 0) == 4 && ok;
+    }
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_json(void)
 {
     int failures = json_unicode_cases() + json_number_cases() + json_heap_accounting_cases() + json_checked_copy_cases() + json_growth_cases() + json_append_target_cases() + cgo_decoder_tests() + cgo_passive_tests() + cga_goal_tests();
@@ -1118,6 +1152,7 @@ int test_json(void)
     failures += json_scalar_boundary_case();
     failures += json_nesting_limit_and_copy_cases();
     failures += json_accessors_null_safe_case();
+    failures += json_nonfinite_real_cases();
 
     printf("json_valid is json_read's grammar with no allocation... ");
     failures += json_valid_case();
