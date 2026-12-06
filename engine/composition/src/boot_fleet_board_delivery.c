@@ -114,10 +114,10 @@ static void delivery_pull_count_peer(struct pull_delivery_entry *entry,
     entry->counts.pulled_by_peers++;
 }
 
-static void delivery_note_pull(const uint8_t id[32], const uint8_t peer[32],
-                               int64_t at)
+void board_delivery_note_pull(const uint8_t id[32], const uint8_t peer[32],
+                              int64_t at)
 {
-    if (at <= 0)
+    if (!id || at <= 0)
         return;
     delivery_lock();
     struct pull_delivery_entry *entry = delivery_pull_slot(id);
@@ -129,8 +129,10 @@ static void delivery_note_pull(const uint8_t id[32], const uint8_t peer[32],
     }
     if (entry->counts.pulls_served < INT64_MAX)
         entry->counts.pulls_served++;
-    entry->counts.last_pulled_at = at;
-    delivery_pull_count_peer(entry, peer);
+    if (at > entry->counts.last_pulled_at)
+        entry->counts.last_pulled_at = at;
+    if (peer)
+        delivery_pull_count_peer(entry, peer);
     zcl_mutex_unlock(&g_delivery_lock);
 }
 
@@ -150,7 +152,7 @@ bool board_delivery_send_pull(struct mesh_stream *st, const uint8_t *answer,
             memcpy(pinned, record.id, sizeof pinned);
         else if (memcmp(pinned, record.id, sizeof pinned) == 0)
             continue;
-        delivery_note_pull(record.id, st->peer_static, at);
+        board_delivery_note_pull(record.id, st->peer_static, at);
     }
     return true;
 }

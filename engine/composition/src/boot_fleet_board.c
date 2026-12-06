@@ -2,6 +2,8 @@
  * The only net-to-fleet-board adapter; see config/boot_fleet_board.h. */
 
 #include "config/boot_fleet_board.h"
+#include "boot_fleet_board_authority_internal.h"
+#include "boot_fleet_board_push_internal.h"
 #include "session/fleet_board_proto_pq.h"
 #include "session/fleet_wiki_entry.h"
 
@@ -14,6 +16,7 @@
 #include "models/fleet_board_post.h"
 #include "net/fast_sync.h"
 #include "net/net.h"
+#include "net/noise_transport.h"
 #include "net/peer_scoring.h"
 #include "platform/time_compat.h"
 #include "platform/private_file.h"
@@ -654,6 +657,15 @@ static void fleet_board_handle_inv(struct msg_processor *mp,
     (void)fleet_board_send(mp, node, frame, frame_len);
 }
 
+static const uint8_t *fleet_board_public_peer(
+    const struct p2p_node *node, struct noise_transport_snapshot *snapshot)
+{
+    if (!node->transport ||
+        !noise_transport_snapshot(node->transport, snapshot))
+        return NULL;
+    return snapshot->remote_static;
+}
+
 /* GET: serve every requested id this node holds, one post per frame. Serving
  * is bounded by the id ceiling the request frame itself carries. A
  * fleet-scoped post is never served on this public path even when asked for
@@ -664,6 +676,8 @@ static void fleet_board_handle_get(struct msg_processor *mp,
                                    const uint8_t (*ids)[32], size_t count,
                                    struct node_db *ndb)
 {
+    struct noise_transport_snapshot snapshot = {0};
+    const uint8_t *peer = fleet_board_public_peer(node, &snapshot);
     for (size_t i = 0; i < count; i++) {
         struct db_fleet_board_post row;
         if (!db_fleet_board_post_find(ndb, ids[i], &row))
@@ -677,6 +691,7 @@ static void fleet_board_handle_get(struct msg_processor *mp,
             continue;
         if (!fleet_board_send(mp, node, frame, frame_len))
             return;
+        board_delivery_note_pull(row.post.id, peer, board_now());
     }
 }
 

@@ -48,6 +48,7 @@
 #include "command/native_fleet_bundle.h"
 #include "controllers/rpc_client.h"
 #include "session/fleet_board_proto.h"
+#include "session/fleet_board_proto_pq.h"
 #include "session/fleet_wiki_entry.h"
 #include "chain/chainparams.h"
 #include "net/fast_sync.h"
@@ -3428,6 +3429,319 @@ static bool fb_delivery_pull_matches(struct node_db *db, const uint8_t id[32],
     json_free(&in);
     json_free(&out);
     return ok;
+}
+
+static bool fb_public_send_get(struct fb_nat_leg *leg,
+                               const uint8_t (*ids)[32], size_t count)
+{
+    uint8_t frame[FLEET_BOARD_FRAME_MAX];
+    size_t len = 0;
+    return fleet_board_frame_encode_ids(FLEET_BOARD_FRAME_GET, ids, count,
+                                        frame, sizeof(frame), &len) ==
+               FLEET_BOARD_OK &&
+           fb_nat_deliver(leg, frame, len);
+}
+
+static bool fb_public_take_post(struct fb_nat_leg *leg, const uint8_t id[32],
+                                struct noise_transport *peer)
+{
+    uint8_t frame[FLEET_BOARD_FRAME_PQ_MAX];
+    size_t len = 0;
+    if (peer) {
+        bool more = false;
+        len = mesh_loop_take(leg->node, leg->q, peer, frame, sizeof(frame),
+                             &more);
+    } else {
+        len = fb_nat_take(leg->node, leg->q, frame, sizeof(frame));
+    }
+    struct fleet_board_post post;
+    return len > 0 && fleet_board_frame_type(frame, len) ==
+               FLEET_BOARD_FRAME_POST &&
+           fleet_board_frame_decode_post(frame, len, &post) == FLEET_BOARD_OK &&
+           memcmp(post.id, id, 32) == 0;
+}
+
+static bool fb_public_get_pair(struct fb_nat_leg *leg,
+                               const struct fleet_board_post *first,
+                               const struct fleet_board_post *second,
+                               const struct fleet_board_post *hidden)
+{
+    uint8_t ids[3][32];
+    memcpy(ids[0], first->id, 32);
+    memcpy(ids[1], second->id, 32);
+    memcpy(ids[2], hidden->id, 32);
+    return fb_public_send_get(leg, ids, 3) &&
+           fb_public_take_post(leg, first->id, NULL) &&
+           fb_public_take_post(leg, second->id, NULL) &&
+           leg->q->next == NULL;
+}
+
+static bool fb_public_get_one(struct fb_nat_leg *leg, const uint8_t id[32],
+                              struct noise_transport *peer)
+{
+    uint8_t ids[1][32];
+    memcpy(ids[0], id, 32);
+    return fb_public_send_get(leg, ids, 1) &&
+           fb_public_take_post(leg, id, peer) && leg->q->next == NULL;
+}
+
+static bool fb_public_noise_pair(struct p2p_node *node, uint8_t seed,
+                                 struct noise_transport **local_out,
+                                 struct noise_transport **peer_out)
+{
+    uint8_t local_secret[32], peer_secret[32];
+    memset(local_secret, seed, sizeof(local_secret));
+    memset(peer_secret, seed + 1, sizeof(peer_secret));
+    struct noise_transport *local = NULL, *peer = NULL;
+    bool ok = mesh_term_handshake(local_secret, peer_secret, &local, &peer);
+    memory_cleanse(local_secret, sizeof(local_secret));
+    memory_cleanse(peer_secret, sizeof(peer_secret));
+    if (!ok)
+        return false;
+    node->transport = local;
+    *local_out = local;
+    *peer_out = peer;
+    return true;
+}
+
+static void fb_public_node_free(struct p2p_node *node,
+                                struct send_segment *sentinel)
+{
+    if (!node) {
+        free(sentinel);
+        return;
+    }
+    mesh_loop_free_queue(node, sentinel);
+    node->transport = NULL;
+    free(sentinel);
+    p2p_node_free(node);
+}
+
+static bool fb_public_pull_matches(struct node_db *db,
+                                   const struct fleet_board_post *post,
+                                   int64_t pulls, int64_t peers, int64_t min_at,
+                                   int64_t *at)
+{
+    struct board_pull_delivery pull = board_delivery_pull(post->id);
+    *at = pull.last_pulled_at;
+    return pull.pulls_served == (uint64_t)pulls &&
+           pull.pulled_by_peers == (uint64_t)peers &&
+           pull.last_pulled_at >= min_at && pull.last_pulled_at <= board_now() &&
+           fb_delivery_pull_matches(db, post->id, true, pulls, peers, *at,
+                                    "mesh and public GET");
+}
+
+static int test_fleet_board_public_get_delivery(void)
+{
+    int failures = 0;
+    bool db_open = false;
+    struct node_db db = {0};
+    struct net_manager nm;
+    struct p2p_node *anonymous = NULL, *auth_a = NULL, *auth_b = NULL;
+    struct send_segment *anonymous_q = NULL, *auth_a_q = NULL, *auth_b_q = NULL;
+    struct noise_transport *local_a = NULL, *peer_a = NULL;
+    struct noise_transport *local_b = NULL, *peer_b = NULL;
+    net_manager_init(&nm);
+    board_delivery_forget();
+    boot_fleet_board_fleet_test_bind_authority(NULL, NULL, 0);
+    TEST("fleet board: public GET tracks anonymous and authenticated pulls") {
+        const struct chain_params *params = chain_params_get();
+        const int64_t now = 300000;
+        struct msg_processor mp = {.params = params, .net_mgr = &nm};
+        struct boot_svc_ctx svc = {.node_db = &db, .msg_processor = &mp,
+                                   .params = params};
+        struct net_address addr;
+        struct fleet_board_post first, second, hidden;
+        ASSERT(params != NULL);
+        net_address_init(&addr);
+        anonymous = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr,
+                                    "public-anonymous", true);
+        auth_a = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr,
+                                 "public-auth-a", false);
+        auth_b = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr,
+                                 "public-auth-b", true);
+        ASSERT(anonymous && auth_a && auth_b);
+        ASSERT(node_db_open(&db, ":memory:"));
+        db_open = true;
+        fb_test_compose(&first, FLEET_BOARD_KIND_NOTE, "author",
+                        "public contrib pull", (uint64_t)now, 3600);
+        fb_test_scope(&first, FLEET_BOARD_SCOPE_PUBLIC,
+                      FLEET_BOARD_ROOM_CONTRIB);
+        ASSERT(fb_nat_store(&db, &first, 31, now));
+        fb_test_compose(&second, FLEET_BOARD_KIND_NOTE, "author",
+                        "public room pull", (uint64_t)now, 3600);
+        fb_test_scope(&second, FLEET_BOARD_SCOPE_PUBLIC, "general");
+        ASSERT(fb_nat_store(&db, &second, 32, now));
+        fb_test_compose(&hidden, FLEET_BOARD_KIND_NOTE, "author",
+                        "private pull", (uint64_t)now, 3600);
+        fb_test_scope(&hidden, FLEET_BOARD_SCOPE_FLEET, "");
+        ASSERT(fb_nat_store(&db, &hidden, 33, now));
+        anonymous_q = mesh_loop_sentinel(anonymous);
+        auth_a_q = mesh_loop_sentinel(auth_a);
+        auth_b_q = mesh_loop_sentinel(auth_b);
+        ASSERT(anonymous_q && auth_a_q && auth_b_q);
+        ASSERT(fb_public_noise_pair(auth_a, 0x41, &local_a, &peer_a));
+        ASSERT(fb_public_noise_pair(auth_b, 0x51, &local_b, &peer_b));
+        ASSERT(fb_nat_handshake(anonymous));
+        ASSERT(fb_nat_handshake(auth_a));
+        ASSERT(fb_nat_handshake(auth_b));
+        struct fb_nat_leg anonymous_leg = {&mp, anonymous, anonymous_q, &svc};
+        struct fb_nat_leg auth_a_leg = {&mp, auth_a, auth_a_q, &svc};
+        struct fb_nat_leg auth_b_leg = {&mp, auth_b, auth_b_q, &svc};
+        ASSERT(fb_delivery_pull_matches(&db, first.id, true, 0, 0, 0,
+                                        "no mesh or public GET pull observed"));
+        int64_t requested_at = board_now();
+        int64_t first_at = requested_at, second_at = requested_at;
+        ASSERT(fb_public_get_pair(&anonymous_leg, &first, &second, &hidden));
+        ASSERT(fb_public_pull_matches(&db, &first, 1, 0, first_at, &first_at));
+        ASSERT(fb_public_pull_matches(&db, &second, 1, 0, second_at,
+                                      &second_at));
+        ASSERT(fb_delivery_pull_matches(&db, hidden.id, false, 0, 0, 0,
+                                        "no mesh or public GET pull observed"));
+        ASSERT(fb_public_get_one(&auth_a_leg, first.id, peer_a));
+        ASSERT(fb_public_pull_matches(&db, &first, 2, 1, first_at, &first_at));
+        ASSERT(fb_public_get_one(&auth_b_leg, first.id, peer_b));
+        ASSERT(fb_public_pull_matches(&db, &first, 3, 2, first_at, &first_at));
+        ASSERT(fb_public_get_one(&auth_a_leg, first.id, peer_a));
+        ASSERT(fb_public_pull_matches(&db, &first, 4, 2, first_at, &first_at));
+        ASSERT(fb_public_pull_matches(&db, &second, 1, 0, second_at,
+                                      &second_at));
+        PASS();
+    } _test_next:;
+    fb_public_node_free(anonymous, anonymous_q);
+    fb_public_node_free(auth_a, auth_a_q);
+    fb_public_node_free(auth_b, auth_b_q);
+    noise_transport_free(local_a);
+    noise_transport_free(peer_a);
+    noise_transport_free(local_b);
+    noise_transport_free(peer_b);
+    board_delivery_forget();
+    boot_fleet_board_fleet_test_bind_authority(NULL, NULL, 0);
+    boot_fleet_board_shutdown();
+    if (db_open)
+        node_db_close(&db);
+    net_manager_free(&nm);
+    return failures;
+}
+
+static void fb_pull_test_id(uint8_t id[32], unsigned n)
+{
+    memset(id, (int)(n + 1u), 32);
+}
+
+static bool fb_pull_counts_are(const uint8_t id[32], int64_t pulls,
+                               int64_t peers, int64_t at)
+{
+    struct board_pull_delivery pull = board_delivery_pull(id);
+    return pull.pulls_served == (uint64_t)pulls &&
+           pull.pulled_by_peers == (uint64_t)peers &&
+           pull.last_pulled_at == at;
+}
+
+static int test_fleet_board_pull_delivery_bounds(void)
+{
+    int failures = 0;
+    board_delivery_forget();
+    TEST("fleet board: pull observations keep their post and peer bounds") {
+        uint8_t id[32], peer[32];
+        for (unsigned i = 0; i < 128; i++) {
+            fb_pull_test_id(id, i);
+            board_delivery_note_pull(id, NULL, 100 + (int64_t)i);
+        }
+        fb_pull_test_id(id, 0);
+        ASSERT(fb_pull_counts_are(id, 1, 0, 100));
+        fb_pull_test_id(id, 127);
+        ASSERT(fb_pull_counts_are(id, 1, 0, 227));
+        fb_pull_test_id(id, 128);
+        board_delivery_note_pull(id, NULL, 228);
+        ASSERT(fb_pull_counts_are(id, 1, 0, 228));
+        fb_pull_test_id(id, 0);
+        ASSERT(fb_pull_counts_are(id, 0, 0, 0));
+        fb_pull_test_id(id, 1);
+        ASSERT(fb_pull_counts_are(id, 1, 0, 101));
+
+        board_delivery_forget();
+        memset(id, 0x42, sizeof(id));
+        for (unsigned i = 0; i <= BOARD_PULL_DELIVERY_PEER_CAP; i++) {
+            memset(peer, (int)(i + 1u), sizeof(peer));
+            board_delivery_note_pull(id, peer, 300 + (int64_t)i);
+        }
+        board_delivery_note_pull(id, NULL, 333);
+        memset(peer, 1, sizeof(peer));
+        board_delivery_note_pull(id, peer, 334);
+        ASSERT(fb_pull_counts_are(id, 35, BOARD_PULL_DELIVERY_PEER_CAP, 334));
+        board_delivery_note_pull(NULL, NULL, 500);
+        board_delivery_note_pull(id, NULL, 0);
+        board_delivery_note_pull(id, NULL, -1);
+        ASSERT(fb_pull_counts_are(id, 35, BOARD_PULL_DELIVERY_PEER_CAP, 334));
+        board_delivery_note_pull(id, peer, 200);
+        ASSERT(fb_pull_counts_are(id, 36, BOARD_PULL_DELIVERY_PEER_CAP, 334));
+        PASS();
+    } _test_next:;
+    board_delivery_forget();
+    return failures;
+}
+
+#define FB_PULL_TEST_THREADS 4u
+#define FB_PULL_TEST_OPS 64u
+struct fb_pull_thread_case {
+    uint8_t id[32];
+    uint8_t peer[32];
+    bool failed;
+};
+
+static void *fb_pull_thread_main(void *ctx)
+{
+    struct fb_pull_thread_case *test = ctx;
+    for (unsigned i = 0; i < FB_PULL_TEST_OPS; i++) {
+        board_delivery_note_pull(test->id, test->peer, 1000 + (int64_t)i);
+        struct board_pull_delivery pull = board_delivery_pull(test->id);
+        if (!pull.pulls_served ||
+            pull.pulled_by_peers > BOARD_PULL_DELIVERY_PEER_CAP) {
+            test->failed = true;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static bool fb_pull_threads_run(const uint8_t id[32])
+{
+    pthread_t threads[FB_PULL_TEST_THREADS];
+    struct fb_pull_thread_case tests[FB_PULL_TEST_THREADS] = {{0}};
+    size_t started = 0;
+    bool ok = true;
+    for (unsigned i = 0; i < FB_PULL_TEST_THREADS; i++) {
+        memcpy(tests[i].id, id, 32);
+        memset(tests[i].peer, (int)(i + 1u), 32);
+        if (pthread_create(&threads[i], NULL, fb_pull_thread_main,
+                           &tests[i]) != 0) {
+            ok = false;
+            break;
+        }
+        started++;
+    }
+    for (size_t i = 0; i < started; i++)
+        if (pthread_join(threads[i], NULL) != 0 || tests[i].failed)
+            ok = false;
+    return ok && started == FB_PULL_TEST_THREADS &&
+           fb_pull_counts_are(id, FB_PULL_TEST_THREADS * FB_PULL_TEST_OPS,
+                              FB_PULL_TEST_THREADS,
+                              1000 + FB_PULL_TEST_OPS - 1);
+}
+
+static int test_fleet_board_pull_delivery_locks(void)
+{
+    int failures = 0;
+    board_delivery_forget();
+    TEST("fleet board: concurrent pull notes and reads stay exact") {
+        uint8_t id[32];
+        memset(id, 0x51, sizeof(id));
+        ASSERT(fb_pull_threads_run(id));
+        PASS();
+    } _test_next:;
+    board_delivery_forget();
+    return failures;
 }
 
 static bool fb_delivery_fixture_deny(const uint8_t key[32], const char *leaf,
@@ -10375,8 +10689,9 @@ static bool fbw_repeat_delivery_pull(struct fbw *w,
     boot_fleet_board_fleet_test_serve();
     boot_fleet_board_fleet_test_serve();
     mesh_loop_discard(w->answerer, w->answer_q, w->f.term_peer.ini);
-    return fb_delivery_pull_matches(&w->a, post->id, false, 2, 1,
-                                     FBW_NOW + 1, "pulled by 1 peer(s)");
+    return fb_delivery_pull_matches(
+        &w->a, post->id, false, 2, 1, FBW_NOW + 1,
+        "served 2 pull(s) to 1 authenticated peer(s)");
 }
 
 /* Each authority change gets a fresh independently paired Noise fixture. */
@@ -10421,7 +10736,7 @@ static int test_fleet_board_delayed_authority(unsigned change)
                                  answer, sizeof(answer), &more), (size_t)0);
         ASSERT(!more); /* The actual credit window held the cached page. */
         ASSERT(fb_delivery_pull_matches(&w.a, post.id, false, 0, 0, 0,
-                                        "no mesh pull observed"));
+                                        "no mesh or public GET pull observed"));
         if (change == 1)
             ASSERT(db_mesh_pairing_revoke(&w.f.ndb,
                                           w.f.term_peer.pairing.pairing_id,
@@ -10447,8 +10762,9 @@ static int test_fleet_board_delayed_authority(unsigned change)
             ASSERT(fbw_exact_answer(answer, len, &post));
         ASSERT(fb_delivery_pull_matches(&w.a, post.id, false, !change, !change,
                                         change ? 0 : FBW_NOW,
-                                        change ? "no mesh pull observed"
-                                               : "pulled by 1 peer(s), last at "));
+                                        change ? "no mesh or public GET pull observed"
+                                               : "served 1 pull(s) to 1 authenticated "
+                                                 "peer(s), last at "));
         boot_fleet_board_fleet_test_serve();
         if (change) {
             ASSERT_EQ(mesh_loop_take(w.answerer, w.answer_q,
@@ -21493,6 +21809,9 @@ int test_fleet_board(void)
     failures += test_fleet_wiki_review_budget();
     failures += test_fleet_board_waits_for_peer_handshake();
     failures += test_fleet_board_nat_contrib_catchup();
+    failures += test_fleet_board_public_get_delivery();
+    failures += test_fleet_board_pull_delivery_bounds();
+    failures += test_fleet_board_pull_delivery_locks();
     failures += test_fleet_board_peer_churn_limits();
     failures += test_fleet_board_identity_consent();
     failures += test_fleet_board_rpc_verification();

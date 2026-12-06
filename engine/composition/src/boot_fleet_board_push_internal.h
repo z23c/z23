@@ -121,6 +121,9 @@ struct board_pull_delivery {
     uint64_t pulled_by_peers;
     int64_t last_pulled_at;
 };
+/* Note one served post. A NULL peer means an anonymous public GET. */
+void board_delivery_note_pull(const uint8_t id[32], const uint8_t peer[32],
+                              int64_t at);
 /* Queue a complete mesh pull answer and observe its records on success. */
 bool board_delivery_send_pull(struct mesh_stream *st, const uint8_t *answer,
                               size_t len, bool roster);

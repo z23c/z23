@@ -719,14 +719,18 @@ static bool fb_delivery_pull_fields(struct json_value *result,
 {
     struct board_pull_delivery pull = board_delivery_pull(id);
     const char *note = pull_only
-        ? "no paired push peers for this post; public posts travel by pull "
-          "(public pulls are not observed here)"
-        : "no mesh pull observed in the current in-memory history";
+        ? "no paired push peers for this post; no mesh or public GET pull "
+          "observed in the current in-memory history"
+        : "no mesh or public GET pull observed in the current "
+          "in-memory history";
     char summary[192];
     if (pull.pulls_served) {
         (void)snprintf(summary, sizeof summary,
-                       "pulled by %s%" PRIu64 " peer(s), last at %" PRId64
-                       " (queueing observed; bounded in-memory history)",
+                       "served %" PRIu64 " pull(s) to %s%" PRIu64
+                       " authenticated peer(s), last at %" PRId64
+                       " (queueing observed; bounded in-memory history covers "
+                       "mesh and public GET pulls)",
+                       pull.pulls_served,
                        pull.pulled_by_peers == BOARD_PULL_DELIVERY_PEER_CAP
                            ? "at least " : "",
                        pull.pulled_by_peers, pull.last_pulled_at);
