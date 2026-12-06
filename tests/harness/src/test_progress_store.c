@@ -24,6 +24,7 @@
 #include "storage/projection_store.h"
 #include "util/blocker.h"
 #include "util/stage.h"
+#include "util/thread_registry.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -31,6 +32,7 @@
 #include <pthread.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -1524,6 +1526,56 @@ static int ps_test_compact_grow_and_drop(sqlite3 *pdb)
     return failures;
 }
 
+static int64_t ps_pragma_int(sqlite3 *pdb, const char *sql)
+{
+    int64_t v = INT64_MIN;
+    sqlite3_stmt *q = NULL;
+    projection_store_tx_lock();
+    if (pdb && sqlite3_prepare_v2(pdb, sql, -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW)  // raw-sql-ok:test-fixture-seeding
+        v = sqlite3_column_int64(q, 0);
+    sqlite3_finalize(q);
+    projection_store_tx_unlock();
+    return v;
+}
+
+/* progress.kv WAL bound: a 16 MiB autocheckpoint window instead of the
+ * per-batch 4 MiB default, and a 32 MiB cap on the -wal file. */
+static int ps_test_projection_wal_bound(sqlite3 *pdb)
+{
+    int failures = 0;
+    PS_CHECK("wal bound: wal_autocheckpoint is 4096 pages",
+             ps_pragma_int(pdb, "PRAGMA wal_autocheckpoint") == 4096);
+    PS_CHECK("wal bound: journal_size_limit is 32 MiB",
+             ps_pragma_int(pdb, "PRAGMA journal_size_limit") == 33554432);
+    return failures;
+}
+
+/* Shutdown raises the thread-registry flag long before release-resources
+ * runs projection_store_close(); an over-bound store must refuse to start
+ * (or continue) its VACUUM from that moment, with the store still open. */
+static int ps_test_compact_shutdown_cancel(sqlite3 *pdb)
+{
+    int failures = 0;
+    struct projection_store_usage before, after, now;
+    thread_registry_request_shutdown();
+    bool compacted = projection_store_compact_if_needed(
+        1024 * 1024, 250, &before, &after);
+    PS_CHECK("shutdown cancel: the store is still open",
+             projection_store_db() == pdb && pdb != NULL);
+    PS_CHECK("shutdown cancel: the store was over its bound",
+             projection_store_over_bound(&before, 1024 * 1024, 250));
+    PS_CHECK("shutdown cancel: requested shutdown aborts the VACUUM",
+             !compacted);
+    PS_CHECK("shutdown cancel: the file was not rewritten",
+             projection_store_usage(&now) &&
+             now.file_bytes == before.file_bytes);
+    thread_registry_reset_for_test();
+    PS_CHECK("shutdown cancel: flag cleared for the remaining cases",
+             !thread_registry_shutdown_requested());
+    return failures;
+}
+
 static int ps_test_compact_bounds(sqlite3 *pdb, const char *dir)
 {
     int failures = 0;
@@ -1587,7 +1639,9 @@ static int ps_test_progress_compact(void)
         sqlite3 *pdb = projection_store_db();
         PS_CHECK("compact: projection handle live", pdb != NULL);
 
+        failures += ps_test_projection_wal_bound(pdb);
         failures += ps_test_compact_grow_and_drop(pdb);
+        failures += ps_test_compact_shutdown_cancel(pdb);
         failures += ps_test_compact_bounds(pdb, dir);
     }
     return failures;

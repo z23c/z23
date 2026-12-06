@@ -14,6 +14,7 @@
 #include "jobs/utxo_apply_delta.h"
 #include "jobs/utxo_apply_turnstile.h"
 #include "jobs/utxo_apply_turnstile_seed.h"
+#include "platform/time_compat.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "storage/shielded_pool_kv.h"
@@ -650,6 +651,80 @@ static int test_seed_mutant_gaps(void)
            test_seed_reset_clears_everything();
 }
 
+static bool sd_wait_holds(struct sd_fx *fx, int64_t now_us)
+{
+    return utxo_apply_turnstile_seed_body_wait_holds(&fx->ms, now_us);
+}
+
+/* Field case: a snapshot-booted node at tip has no committed h=1 body, so the
+ * 2 s drain hook used to re-probe h=1 (and read the stage cursor under
+ * progress_store_tx_lock) forever. */
+static int test_seed_body_wait_backoff(void)
+{
+    int failures = 0;
+    struct sd_fx fx;
+    SD_CHECK("backoff: fixture", sd_open(&fx, 10, 10));
+    fx.bi[1].nStatus = 0;
+    (void)sd_run(&fx);
+    int64_t now = platform_time_monotonic_us();
+    SD_CHECK("backoff: genesis written, missing h=1 raises the hold",
+             sd_max(&fx) == 0 &&
+             blocker_exists("utxo_apply.turnstile_seed_body"));
+    SD_CHECK("backoff: a slice that wrote rows does not arm the backoff",
+             !sd_wait_holds(&fx, now));
+    SD_CHECK("backoff: re-probing missing h=1 writes nothing",
+             !sd_run(&fx) && sd_max(&fx) == 0);
+    now = platform_time_monotonic_us();
+    SD_CHECK("backoff: missing h=1 holds the drain hook",
+             sd_wait_holds(&fx, now));
+    SD_CHECK("backoff: the hold is bounded by the retry ceiling",
+             !sd_wait_holds(&fx, now + UA_TURNSTILE_SEED_BODY_RETRY_US));
+    SD_CHECK("backoff: a NULL main_state never holds",
+             !utxo_apply_turnstile_seed_body_wait_holds(NULL, now));
+    active_chain_move_window_tip(&fx.ms.chain_active, &fx.bi[0]);
+    SD_CHECK("backoff: a reorg below the held height re-probes",
+             !sd_wait_holds(&fx, now));
+    active_chain_move_window_tip(&fx.ms.chain_active, &fx.bi[9]);
+    SD_CHECK("backoff: the same chain entry holds again",
+             sd_wait_holds(&fx, now));
+    fx.bi[1].nStatus = BLOCK_HAVE_DATA;
+    SD_CHECK("backoff: an arriving body re-probes at once",
+             !sd_wait_holds(&fx, now));
+    SD_CHECK("backoff: the arriving body resumes seeding",
+             sd_run(&fx) && sd_max(&fx) == 9);
+    SD_CHECK("backoff: seeding clears the hold and the backoff",
+             !sd_wait_holds(&fx, now) &&
+             !blocker_exists("utxo_apply.turnstile_seed_body"));
+    sd_close(&fx);
+    return failures;
+}
+
+/* An indexed but unreadable body has no presence bit to watch: the hook
+ * waits out the ceiling, while the direct run path never consults it. */
+static int test_seed_body_wait_read_failure(void)
+{
+    int failures = 0;
+    struct sd_fx fx;
+    SD_CHECK("backoff read: fixture", sd_open(&fx, 10, 10));
+    fx.fail_h = 1;
+    (void)sd_run(&fx);
+    SD_CHECK("backoff read: unreadable h=1 writes nothing",
+             !sd_run(&fx) && sd_max(&fx) == 0);
+    int64_t now = platform_time_monotonic_us();
+    SD_CHECK("backoff read: unreadable h=1 holds the drain hook",
+             sd_wait_holds(&fx, now));
+    SD_CHECK("backoff read: the ceiling re-probes",
+             !sd_wait_holds(&fx, now + UA_TURNSTILE_SEED_BODY_RETRY_US));
+    fx.fail_h = -1;
+    SD_CHECK("backoff read: the direct run resumes without waiting",
+             sd_run(&fx) && sd_max(&fx) == 9 && !sd_wait_holds(&fx, now));
+    utxo_apply_turnstile_seed_reset_for_test();
+    SD_CHECK("backoff read: reset leaves nothing armed",
+             !sd_wait_holds(&fx, now));
+    sd_close(&fx);
+    return failures;
+}
+
 static int test_seed_ironwood(void)
 {
     int failures = 0;
@@ -676,5 +751,7 @@ int test_utxo_apply_turnstile_seed(void)
            test_seed_missing_body() + test_seed_ignores_cached_values() +
            test_seed_discards_stale_slice() + test_seed_handoff() +
            test_seed_negative_total() + test_seed_ironwood() +
+           test_seed_body_wait_backoff() +
+           test_seed_body_wait_read_failure() +
            test_seed_mutant_gaps();
 }

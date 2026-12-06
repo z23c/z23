@@ -31,6 +31,7 @@
 #include "event/event.h"
 #include "json/json.h"
 #include "util/log_macros.h"
+#include "util/thread_registry.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -667,6 +668,16 @@ void projection_store_integrity_scan_result(bool ok)
 #define PROJECTION_STORE_CACHE_KIB   (64 * 1024)             /* 64 MiB */
 #define PROJECTION_STORE_MMAP_BYTES  (256LL * 1024 * 1024)   /* 256 MiB */
 
+/* WAL bound for progress.kv. The default 1000-page autocheckpoint makes
+ * nearly every 2 s index batch COMMIT run a synchronous PASSIVE checkpoint
+ * on the committing thread (every page written twice); 4096 pages (16 MiB
+ * at 4 KiB pages) coalesces those folds. journal_size_limit truncates the
+ * -wal FILE back to 32 MiB after a checkpoint reset instead of pinning it
+ * at its peak high-water mark forever. Neither changes which bytes are
+ * committed or when a transaction is durable. */
+#define PROJECTION_STORE_WAL_AUTOCHECKPOINT "PRAGMA wal_autocheckpoint=4096"
+#define PROJECTION_STORE_JOURNAL_LIMIT "PRAGMA journal_size_limit=33554432"
+
 /* Folding <-> steady switch for the open projection handle. PRAGMA-only:
  * cache_size and mmap_size change how SQLite holds and reads pages, never
  * which bytes are read or written, transaction boundaries or durability.
@@ -715,6 +726,8 @@ static bool apply_pragmas(sqlite3 *db)
         "PRAGMA synchronous=NORMAL",
         "PRAGMA foreign_keys=ON",
         "PRAGMA busy_timeout=5000",
+        PROJECTION_STORE_WAL_AUTOCHECKPOINT,
+        PROJECTION_STORE_JOURNAL_LIMIT,
         cache_pragma,
         mmap_pragma,
         NULL,
@@ -1317,10 +1330,18 @@ bool projection_store_over_bound(const struct projection_store_usage *usage,
     return usage->file_bytes * 100 > usage->live_bytes * (int64_t)ratio_pct;
 }
 
+/* Abort an in-flight VACUUM as soon as the process is stopping. g_closing
+ * alone is set only inside projection_store_close() (release-resources),
+ * which runs AFTER storage_housekeeping_stop() has joined the sweeper in
+ * worker-drain, so a VACUUM started before shutdown used to run to the end
+ * (56-122 s on a slow disk). The thread registry flag is raised at the very
+ * start of shutdown. An interrupted VACUUM rolls back atomically. */
 static int projection_vacuum_progress(void *ctx)
 {
     (void)ctx;
-    return atomic_load_explicit(&g_closing, memory_order_acquire) ? 1 : 0;
+    bool stop = atomic_load_explicit(&g_closing, memory_order_acquire) ||
+                thread_registry_shutdown_requested();
+    return stop ? 1 : 0;
 }
 
 /* Caller holds the transaction lock through handler removal and cache trim. */

@@ -66,7 +66,26 @@ static void *g_gap_user = NULL;
 
 static const char *const k_hold_names[] = { "none", "body", "negative_total" };
 
-static void seed_body_blocker(int64_t height, const char *why)
+/* Body-hold backoff for the drain hook, guarded by g_busy. The failed height
+ * is remembered with its active-chain entry and body-presence bit; the hook
+ * skips the whole slice (and its stage-cursor read under
+ * progress_store_tx_lock) until that entry or bit changes or the retry
+ * ceiling passes. g_wait_until_us == 0 means not armed. */
+static const struct block_index *g_wait_bi = NULL;
+static int64_t g_wait_height = -1;
+static bool g_wait_present = false;
+static int64_t g_wait_until_us = 0;
+
+static void seed_wait_disarm(void)
+{
+    g_wait_bi = NULL;
+    g_wait_height = -1;
+    g_wait_present = false;
+    g_wait_until_us = 0;
+}
+
+static void seed_body_blocker(const struct block_index *bi, int64_t height,
+                              bool present)
 {
     struct blocker_record rec;
     if (!blocker_init(&rec, "utxo_apply.turnstile_seed_body", STAGE_NAME, BLOCKER_TRANSIENT,
@@ -74,11 +93,25 @@ static void seed_body_blocker(int64_t height, const char *why)
         return;
     snprintf(rec.reason, sizeof(rec.reason),
              "height=%lld: %s; turnstile seeding paused, blocks unaffected",
-             (long long)height, why);
+             (long long)height,
+             present ? "body read failed" : "no committed body on the active chain");
     snprintf(rec.escape_action, sizeof(rec.escape_action),
              "repair blk files or reindex");
     (void)blocker_set(&rec);
     atomic_store(&g_hold, 1);
+    g_wait_bi = bi;
+    g_wait_height = height;
+    g_wait_present = present;
+    g_wait_until_us = 0;
+}
+
+/* Arm only when the very first height of the slice failed: nothing at all
+ * could be written, so re-probing it before the body changes is pure churn. */
+static void seed_wait_arm(int64_t first)
+{
+    if (atomic_load(&g_hold) != 1 || g_wait_height != first)
+        return;
+    g_wait_until_us = platform_time_monotonic_us() + UA_TURNSTILE_SEED_BODY_RETRY_US;
 }
 
 static void seed_body_clear(void)
@@ -86,6 +119,7 @@ static void seed_body_clear(void)
     if (atomic_load(&g_hold) == 1) {
         blocker_clear(SEED_BODY_BLOCKER);
         atomic_store(&g_hold, 0);
+        seed_wait_disarm();
     }
 }
 
@@ -110,6 +144,22 @@ static bool seed_body_present(const struct block_index *bi)
 {
     return bi && bi->nFile >= 0 && (bi->nStatus & BLOCK_HAVE_DATA) &&
            !(bi->nDataPos == 0 && bi->nHeight > 0);
+}
+
+/* True while the drain hook should skip: armed, inside the retry ceiling,
+ * and the failed height still maps to the same active-chain entry with the
+ * same body-presence bit. A body arriving, a reorg at that height or the
+ * ceiling passing re-probes on the next tick. */
+static bool seed_body_wait_holds(struct main_state *ms, int64_t now_us)
+{
+    if (atomic_load(&g_hold) != 1 || g_wait_until_us == 0 ||
+        g_wait_height < 0 || g_wait_height > INT_MAX)
+        return false;
+    if (now_us >= g_wait_until_us)
+        return false;
+    const struct block_index *bi =
+        active_chain_at(&ms->chain_active, (int)g_wait_height);
+    return bi == g_wait_bi && seed_body_present(bi) == g_wait_present;
 }
 
 /* Z23 may hold no readable genesis body, and genesis carries no shielded
@@ -153,8 +203,7 @@ static int seed_scan(struct main_state *ms, const char *datadir,
             continue;
         }
         if (!ok) {
-            seed_body_blocker(h, present ? "body read failed"
-                                         : "no committed body on the active chain");
+            seed_body_blocker(bi, h, present);
             break;
         }
         g_rows[n].height = h;
@@ -500,8 +549,10 @@ static bool seed_run_once(sqlite3 *db, struct main_state *ms,
     if (k + 1 > limit)
         return false;
     int n = seed_scan(ms, datadir, reader, reader_user, k + 1, limit);
-    if (n == 0)
+    if (n == 0) {
+        seed_wait_arm(k + 1);
         return false;
+    }
     if (g_gap_hook)
         g_gap_hook(g_gap_user);
     int wrote = seed_commit(db, ms, k, k_found, n);
@@ -542,6 +593,9 @@ static bool seed_post_commit_locked(void)
         return false;
     if (catchup_cadence_active() || reducer_drive_active())
         return false;
+    /* Idle at tip with the next body absent: no slice, no cursor read. */
+    if (seed_body_wait_holds(ms, platform_time_monotonic_us()))
+        return false;
     return !atomic_load(&g_halted) && seed_run_once(db, ms, datadir, reader, user);
 }
 
@@ -551,6 +605,17 @@ bool utxo_apply_turnstile_seed_post_commit(void)
     bool ran = seed_post_commit_locked();
     pthread_mutex_unlock(&g_busy);
     return ran;
+}
+
+bool utxo_apply_turnstile_seed_body_wait_holds(struct main_state *ms,
+                                               int64_t now_us)
+{
+    if (!ms)
+        return false;
+    pthread_mutex_lock(&g_busy);
+    bool holds = seed_body_wait_holds(ms, now_us);
+    pthread_mutex_unlock(&g_busy);
+    return holds;
 }
 
 void utxo_apply_turnstile_seed_stats_get(
@@ -575,6 +640,7 @@ void utxo_apply_turnstile_seed_shutdown(void)
 {
     pthread_mutex_lock(&g_busy);
     seed_replay_reset();
+    seed_wait_disarm();
     pthread_mutex_unlock(&g_busy);
 }
 

@@ -24,6 +24,9 @@ struct sqlite3;
 
 #define UA_TURNSTILE_SEED_MAX_ROWS 1024
 #define UA_TURNSTILE_SEED_READ_BUDGET_US 100000
+/* Drain-hook re-probe ceiling while held on a missing or unreadable body.
+ * Well under the transient blocker TTL, so the hold stays visible. */
+#define UA_TURNSTILE_SEED_BODY_RETRY_US (60LL * 1000000)
 
 struct utxo_apply_turnstile_seed_stats {
     int64_t seeded_through;   /* highest height this process wrote, -1 none */
@@ -49,6 +52,14 @@ bool utxo_apply_turnstile_seed_run(
  * Skips while the stage is unbound, catch-up cadence or a reducer drive is
  * active. Call with no progress_store lock held. */
 bool utxo_apply_turnstile_seed_post_commit(void);
+
+/* The drain hook's body-hold admission at monotonic time `now_us`: true
+ * while a slice whose first height had no readable body is held, until the
+ * active-chain entry or body-presence bit at that height changes or
+ * UA_TURNSTILE_SEED_BODY_RETRY_US passes. utxo_apply_turnstile_seed_run()
+ * never consults it. */
+bool utxo_apply_turnstile_seed_body_wait_holds(struct main_state *ms,
+                                               int64_t now_us);
 
 void utxo_apply_turnstile_seed_stats_get(
     struct utxo_apply_turnstile_seed_stats *out);
