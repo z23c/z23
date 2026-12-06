@@ -1538,9 +1538,10 @@ static bool trusted_failed_batch(const struct zcl_dev_warm_tu_producer *p,
     const struct generation *g, const char *ledger)
 {
     char before[16384], after[16384];
-    size_t n = read_fixture(ledger, before, sizeof(before));
     const struct zcl_dev_warm_tu_recipe recipe = {unit, g->argv, 16};
     const struct zcl_dev_warm_tu_recipe duplicate[] = {recipe, recipe};
+    if (!zcl_dev_warm_tu_produce(p, &recipe, 1)) return false;
+    size_t n = read_fixture(ledger, before, sizeof(before));
     return n && !zcl_dev_warm_tu_produce(p, duplicate, 2) &&
         access(g->object, F_OK) == 0 && access(g->dep, F_OK) == 0 &&
         n == read_fixture(ledger, after, sizeof(after)) && !memcmp(before, after, n);
@@ -1675,6 +1676,222 @@ _test_next:
     return (int)failures;
 }
 
+/* Incremental producer-merge fixture: three TUs (a, b, c) in one epoch. */
+static const struct zcl_dev_warm_tu_epoch_unit merge_units[] = {
+    {"epoch", "a.o", "a.d", "a.c"},
+    {"epoch", "b.o", "b.d", "b.c"},
+    {"epoch", "c.o", "c.d", "c.c"},
+};
+static const char *const merge_unit_args[][3] = {
+    {"epoch/a.d", "a.c", "epoch/a.o"},
+    {"epoch/b.d", "b.c", "epoch/b.o"},
+    {"epoch/c.d", "c.c", "epoch/c.o"},
+};
+static const char *const merge_seeds[] = {
+    "-frandom-seed=a.c", "-frandom-seed=b.c", "-frandom-seed=c.c",
+};
+static const char merge_a_source[] = "#include \"unit.h\"\nint a(void) { return VALUE; }\n";
+static const char merge_b_v1[] = "#include \"unit.h\"\nint b(void) { return VALUE; }\n";
+static const char merge_b_v2[] = "#include \"unit.h\"\nint b(void) { return VALUE + 1; }\n";
+static const char merge_c_source[] = "#include \"unit.h\"\nint c(void) { return VALUE + 2; }\n";
+
+static void merge_recipe(struct zcl_dev_warm_tu_recipe *recipe, const char *argv[16],
+    const char *compiler, const char *map, size_t unit)
+{
+    static const char *const fixed[] = {"-std=c23", "-g",
+        "-gno-record-gcc-switches", "-MD", "-MP", "-MF", "-c", "-o", "-MT"};
+    argv[0] = compiler;
+    argv[1] = fixed[0];
+    argv[2] = fixed[1];
+    argv[3] = map;
+    argv[4] = fixed[2];
+    argv[5] = fixed[3];
+    argv[6] = fixed[4];
+    argv[7] = fixed[5];
+    argv[8] = merge_unit_args[unit][0];
+    argv[9] = fixed[6];
+    argv[10] = merge_unit_args[unit][1];
+    argv[11] = fixed[7];
+    argv[12] = merge_unit_args[unit][2];
+    argv[13] = merge_seeds[unit];
+    argv[14] = fixed[8];
+    argv[15] = merge_unit_args[unit][2];
+    *recipe = (struct zcl_dev_warm_tu_recipe){merge_units[unit], argv, 16};
+}
+
+static bool merge_worktree(const char *path, const char *b_source, bool with_c)
+{
+    char epoch[PATH_MAX];
+    int n = snprintf(epoch, sizeof(epoch), "%s/epoch", path);
+    return n > 0 && (size_t)n < sizeof(epoch) && mkdir(path, 0700) == 0 &&
+        mkdir(epoch, 0700) == 0 && write_text(path, "unit.h", header) &&
+        write_text(path, "a.c", merge_a_source) &&
+        write_text(path, "b.c", b_source) &&
+        (!with_c || write_text(path, "c.c", merge_c_source));
+}
+
+static bool merge_unlink_output(const char *work, size_t unit)
+{
+    char object[PATH_MAX], dep[PATH_MAX];
+    int o = snprintf(object, sizeof(object), "%s/%s", work, merge_unit_args[unit][2]);
+    int d = snprintf(dep, sizeof(dep), "%s/%s", work, merge_unit_args[unit][0]);
+    return o > 0 && (size_t)o < sizeof(object) && d > 0 && (size_t)d < sizeof(dep) &&
+        unlink(object) == 0 && unlink(dep) == 0;
+}
+
+static bool merge_unlink_outputs(const char *work, size_t count)
+{
+    for (size_t u = 0; u < count; ++u)
+        if (!merge_unlink_output(work, u)) return false;
+    return true;
+}
+
+static const struct zcl_dev_warm_tu_ledger_entry *merge_find_row(
+    const struct zcl_dev_warm_tu_ledger *ledger, size_t unit)
+{
+    for (size_t i = 0; i < ledger->count; ++i)
+        if (!strcmp(ledger->entries[i].object, merge_unit_args[unit][2]))
+            return &ledger->entries[i];
+    return NULL;
+}
+
+static bool merge_objects_match(const char *from, const char *to, size_t count)
+{
+    for (size_t u = 0; u < count; ++u) {
+        char left[PATH_MAX], right[PATH_MAX];
+        int l = snprintf(left, sizeof(left), "%s/%s", from, merge_unit_args[u][2]);
+        int r = snprintf(right, sizeof(right), "%s/%s", to, merge_unit_args[u][2]);
+        if (l <= 0 || (size_t)l >= sizeof(left) || r <= 0 || (size_t)r >= sizeof(right) ||
+            !files_match(left, right)) return false;
+    }
+    return true;
+}
+
+static bool merge_ledger_bytes(const char *path, const char *before, size_t len)
+{
+    char after[16384];
+    size_t n = read_fixture(path, after, sizeof(after));
+    return n == len && !memcmp(before, after, len);
+}
+
+static int test_trusted_merge_refusals(struct zcl_dev_warm_tu_producer *producer,
+    struct zcl_dev_proof_rootless_policy *policy, struct zcl_dev_warm_tu_ledger *loaded,
+    const char *ledger, const char *work, const struct zcl_dev_warm_tu_recipe *initial,
+    const struct zcl_dev_warm_tu_recipe *delta)
+{
+    unsigned failures = 0;
+    TEST("producer merge fails closed and preserves the prior ledger byte-for-byte") {
+        char before[16384];
+        size_t n = read_fixture(ledger, before, sizeof(before));
+        const struct zcl_dev_warm_tu_ledger_entry *kept = merge_find_row(loaded, 0);
+        ASSERT(n && kept);
+        policy->scratch_rw_dir = work;
+        producer->worktree = work;
+        /* An uncompilable delta fails after the kept row was staged. */
+        ASSERT(merge_unlink_output(work, 1));
+        ASSERT(write_text(work, "b.c", "#error merge refusal\n"));
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, kept, 1, &delta[0], 1, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        struct zcl_dev_warm_tu_ledger_entry wrong = *kept;
+        wrong.compiler = "/nonexistent-compiler";
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, &wrong, 1, NULL, 0, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        wrong = *kept;
+        wrong.published_object = "other-epoch/a.o";
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, &wrong, 1, NULL, 0, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        struct zcl_dev_warm_tu_producer elsewhere = *producer;
+        elsewhere.epoch = "other-epoch";
+        ASSERT(!zcl_dev_warm_tu_produce_merge(&elsewhere, kept, 1, NULL, 0, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        /* A fresh recipe for a retained output is a duplicate target. */
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, kept, 1, &initial[0], 1, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        ASSERT(write_text(work, "b.c", merge_b_v2));
+        struct zcl_dev_warm_tu_recipe twice[2] = {delta[0], delta[0]};
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, NULL, 0, twice, 2, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        struct zcl_dev_warm_tu_ledger_entry kept_twice[2] = {*kept, *kept};
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, kept_twice, 2, NULL, 0, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, NULL, 1, NULL, 0, 0));
+        ASSERT(!zcl_dev_warm_tu_produce_merge(producer, kept, 0, NULL, 0, 0));
+        ASSERT(merge_ledger_bytes(ledger, before, n));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
+static bool merge_only_a(const struct zcl_dev_warm_tu_ledger *ledger)
+{
+    return ledger->count == 1 && merge_find_row(ledger, 0) &&
+        !merge_find_row(ledger, 1) && !merge_find_row(ledger, 2);
+}
+
+static int test_trusted_merge(const char *root, const char *compiler)
+{
+    unsigned failures = 0;
+    char store[PATH_MAX], work[PATH_MAX], seed[PATH_MAX], ledger[PATH_MAX];
+    char map[PATH_MAX + 32];
+    snprintf(store, sizeof(store), "%s/merge-store", root);
+    snprintf(work, sizeof(work), "%s/merge-work", root);
+    snprintf(seed, sizeof(seed), "%s/merge-seed", root);
+    snprintf(map, sizeof(map), "-ffile-prefix-map=%s=/zclassic23", work);
+    struct zcl_dev_proof_rootless_policy policy = {.scratch_rw_dir = work};
+    struct zcl_dev_warm_tu_producer producer = {store, work, "epoch", compiler, build, &policy};
+    struct zcl_dev_warm_tu_ledger loaded = {0};
+    const char *argv_a[16], *argv_b[16], *argv_c[16];
+    struct zcl_dev_warm_tu_recipe initial[2], delta[2];
+    merge_recipe(&initial[0], argv_a, compiler, map, 0);
+    merge_recipe(&initial[1], argv_b, compiler, map, 1);
+    merge_recipe(&delta[0], argv_b, compiler, map, 1);
+    merge_recipe(&delta[1], argv_c, compiler, map, 2);
+    TEST("incremental producer merge retains kept rows, seals deltas and restores all three") {
+        ASSERT(mkdir(store, 0700) == 0);
+        ASSERT(merge_worktree(work, merge_b_v1, false));
+        ASSERT(zcl_dev_warm_tu_produce(&producer, initial, 2));
+        ASSERT(trusted_ledger_path(store, ledger));
+        ASSERT(zcl_dev_warm_tu_ledger_load(ledger, &loaded) && loaded.count == 2);
+        const struct zcl_dev_warm_tu_ledger_entry *kept = merge_find_row(&loaded, 0);
+        ASSERT(kept);
+        /* Only fresh delta outputs must be absent before recapture. */
+        ASSERT(merge_unlink_output(work, 1));
+        ASSERT(write_text(work, "b.c", merge_b_v2) && write_text(work, "c.c", merge_c_source));
+        ASSERT(zcl_dev_warm_tu_produce_merge(&producer, kept, 1, delta, 2, 2));
+        zcl_dev_warm_tu_ledger_free(&loaded);
+        ASSERT(zcl_dev_warm_tu_ledger_load(ledger, &loaded) && loaded.count == 3);
+        ASSERT(merge_find_row(&loaded, 0) && merge_find_row(&loaded, 1) &&
+               merge_find_row(&loaded, 2));
+        ASSERT(merge_worktree(seed, merge_b_v2, true));
+        policy.scratch_rw_dir = seed;
+        producer.worktree = seed;
+        struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_seed_produced(&producer);
+        ASSERT(stats.hits == 3 && !stats.misses && !stats.refused);
+        ASSERT(merge_objects_match(work, seed, 3));
+        PASS();
+    }
+    TEST("producer merge prunes outputs omitted from the kept rows") {
+        const struct zcl_dev_warm_tu_ledger_entry *kept = merge_find_row(&loaded, 0);
+        ASSERT(kept);
+        ASSERT(zcl_dev_warm_tu_produce_merge(&producer, kept, 1, NULL, 0, 0));
+        zcl_dev_warm_tu_ledger_free(&loaded);
+        ASSERT(zcl_dev_warm_tu_ledger_load(ledger, &loaded) && merge_only_a(&loaded));
+        char bytes[16384];
+        size_t n = read_fixture(ledger, bytes, sizeof(bytes));
+        ASSERT(n && !strstr(bytes, "epoch/b.o") && !strstr(bytes, "epoch/c.o"));
+        ASSERT(merge_unlink_outputs(seed, 3));
+        struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_seed_produced(&producer);
+        ASSERT(stats.hits == 1 && !stats.misses && !stats.refused);
+        PASS();
+    }
+    failures += (unsigned)test_trusted_merge_refusals(&producer, &policy, &loaded,
+        ledger, work, initial, delta);
+_test_next:
+    zcl_dev_warm_tu_ledger_free(&loaded);
+    return (int)failures;
+}
+
 static int test_warm_tu_zcc(void)
 {
     char compiler[PATH_MAX], zcc[PATH_MAX], root[PATH_MAX - 150];
@@ -1697,6 +1914,7 @@ static int test_warm_tu_zcc(void)
         failures = exercise(root, compiler, zcc);
         failures += test_trusted_producer(root, compiler);
         failures += test_warm_tu_seed_bridge(root, compiler);
+        failures += test_trusted_merge(root, compiler);
         int rc = had_state ? setenv("XDG_STATE_HOME", saved, 1) : unsetenv("XDG_STATE_HOME");
         failures += rc != 0;
     }

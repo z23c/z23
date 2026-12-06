@@ -154,6 +154,18 @@ struct zcl_dev_warm_tu_recipe {
 bool zcl_dev_warm_tu_produce(const struct zcl_dev_warm_tu_producer *producer,
     const struct zcl_dev_warm_tu_recipe *recipes, size_t count);
 
+/* Incremental producer update: retain `kept[0..kept_count)` pre-verified rows
+ * from the prior producer ledger for `(producer->build_system_id, producer->epoch)`,
+ * capture and PQ-seal `delta[0..delta_count)` fresh recipes (up to `jobs`
+ * concurrent compiles; jobs==0 defaults to 1, bounded safely), and atomically
+ * replace `<tu-recipes>/<name>.jsonl` only if every kept row validates and
+ * every delta row compiles, rederives v2 action root, and seals cleanly. */
+bool zcl_dev_warm_tu_produce_merge(
+    const struct zcl_dev_warm_tu_producer *producer,
+    const struct zcl_dev_warm_tu_ledger_entry *kept, size_t kept_count,
+    const struct zcl_dev_warm_tu_recipe *delta, size_t delta_count,
+    unsigned jobs);
+
 /* Same driver ownership and recipe-identity requirements as ledger replay.
  * Reads only the private producer ledger for this build identity and epoch. */
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_produced(

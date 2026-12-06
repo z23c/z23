@@ -22,6 +22,10 @@
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <sys/file.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1116,6 +1120,29 @@ static int recipe_dir(const char *store, bool create)
     return dir;
 }
 
+static int recipe_lock(const char *store)
+{
+#if !defined(_WIN32)
+    int dir = recipe_dir(store, true);
+    if (dir < 0) return -1;
+    int rc;
+    do { rc = flock(dir, LOCK_EX); } while (rc != 0 && errno == EINTR);
+    if (rc == 0) return dir;
+    (void)close(dir);
+#else
+    (void)store;
+#endif
+    return -1;
+}
+
+static void recipe_unlock(int dir)
+{
+#if !defined(_WIN32)
+    (void)flock(dir, LOCK_UN);
+#endif
+    (void)close(dir);
+}
+
 static bool recipe_string(FILE *file, const char *prefix, const char *value)
 {
     char escaped[LEDGER_LINE_CAP];
@@ -1222,10 +1249,104 @@ static bool recipe_capture(const struct zcl_dev_warm_tu_producer *p,
     zcl_compile_observation_close(observation);
     return ok;
 }
-
-static bool recipe_publish(int dir, const char *name,
-    const struct zcl_dev_warm_tu_producer *p, const struct zcl_dev_warm_tu_recipe *recipes,
-    size_t count)
+#define RECIPE_JOBS_MAX 64u
+struct recipe_row {
+    const struct zcl_dev_warm_tu_producer *p;
+    const struct zcl_dev_warm_tu_recipe *recipe;
+    struct zcl_dev_warm_tu_epoch_unit unit;
+    struct zcl_action_root_request action;
+    struct epoch_paths paths;
+    char bytes[LEDGER_LINE_CAP]; size_t size; bool ok;
+};
+static bool recipe_buffer(struct recipe_row *row, bool fresh)
+{
+    FILE *file = fmemopen(row->bytes, sizeof(row->bytes), "w");
+    bool ok = file && (fresh ? recipe_capture(row->p, row->recipe, file) :
+        recipe_write(file, &row->action, &row->unit, &row->paths));
+    if (file) {
+        off_t end = ftello(file);
+        row->size = end > 0 ? (size_t)end : 0; ok = fclose(file) == 0 && end > 0 && ok;
+    }
+    row->ok = ok; return ok;
+}
+static void *recipe_worker(void *arg) { (void)recipe_buffer(arg, true); return NULL; }
+static const char *recipe_kept_output(const char *path, const char *published,
+    const char *cwd, const char *epoch)
+{
+    const char *object = ledger_output(path, cwd, epoch);
+    const char *other = ledger_output(published, cwd, epoch);
+    return object && other && !strcmp(object, other) ? object : NULL;
+}
+static bool recipe_kept(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_ledger_entry *kept, struct recipe_row *row)
+{
+    if (!kept || !kept->keep_system_deps || !kept->cwd || !kept->compiler || !kept->source)
+        return false;
+    const char *object = recipe_kept_output(kept->object, kept->published_object, kept->cwd, p->epoch);
+    const char *dep = recipe_kept_output(kept->depfile, kept->published_depfile, kept->cwd, p->epoch);
+    const char *source = dep_path(kept->cwd, kept->source, false);
+    if (!object || !dep || !source) return false;
+    row->p = p;
+    row->unit = (struct zcl_dev_warm_tu_epoch_unit){p->epoch, object, dep, source};
+    row->action = (struct zcl_action_root_request){
+        .root = kept->cwd, .argv = kept->argv, .argc = kept->argc};
+    bool ok = epoch_request(&row->action, &row->unit, &row->paths) &&
+        epoch_relocatable_row(kept->cwd, p->epoch, &row->unit, &row->action) &&
+        !strcmp(kept->compiler, p->compiler) && !strcmp(kept->argv[0], p->compiler);
+    return ok && recipe_buffer(row, false);
+}
+static bool recipe_prepare(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_ledger_entry *kept, size_t kept_count,
+    const struct zcl_dev_warm_tu_recipe *delta, size_t delta_count, struct recipe_row *rows)
+{
+    for (size_t i = 0; i < kept_count + delta_count; ++i) {
+        bool ok;
+        if (i < kept_count) ok = recipe_kept(p, &kept[i], &rows[i]);
+        else {
+            rows[i].p = p; rows[i].recipe = &delta[i - kept_count];
+            ok = recipe_ready(p, rows[i].recipe, &rows[i].paths);
+        }
+        if (!ok) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (!strcmp(rows[i].paths.object, rows[j].paths.object)) return false;
+    }
+    return true;
+}
+static bool recipe_capture_rows(struct recipe_row *rows, size_t count, unsigned jobs)
+{
+    if (!jobs) jobs = 1;
+    if (jobs > RECIPE_JOBS_MAX) jobs = RECIPE_JOBS_MAX;
+    bool ok = true;
+    for (size_t base = 0; base < count && ok;) {
+        pthread_t threads[RECIPE_JOBS_MAX];
+        size_t batch = count - base, started = 0;
+        if (batch > jobs) batch = jobs;
+        for (; started < batch; ++started)
+            // raw-pthread-ok:bounded batch, every started worker joined before rows are freed
+            if (pthread_create(&threads[started], NULL, recipe_worker,
+                &rows[base + started]) != 0) {
+                ok = false;
+                break;
+            }
+        for (size_t i = 0; i < started; ++i)
+            if (pthread_join(threads[i], NULL) != 0 || !rows[base + i].ok) ok = false;
+        base += started; if (started != batch) ok = false;
+    }
+    return ok;
+}
+static bool recipe_destination(int dir, const char *name)
+{
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+    return S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1 &&
+        (st.st_mode & 07777) == 0600;
+}
+static bool recipe_finish(FILE *file, int fd, bool ok)
+{
+    ok = ok && fflush(file) == 0 && fsync(fd) == 0; return fclose(file) == 0 && ok;
+}
+static bool recipe_publish(int dir, const char *name, struct recipe_row *rows,
+    size_t kept_count, size_t count, unsigned jobs)
 {
     static atomic_uint sequence;
     unsigned serial = atomic_fetch_add_explicit(&sequence, 1, memory_order_relaxed);
@@ -1234,19 +1355,17 @@ static bool recipe_publish(int dir, const char *name,
     int fd = openat(dir, staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     FILE *file = hint_private_file(fd, 0) ? fdopen(fd, "w") : NULL;
-    bool ok = file != NULL;
-    if (file) {
-        for (size_t i = 0; ok && i < count; ++i) ok = recipe_capture(p, &recipes[i], file);
-        ok = ok && fflush(file) == 0 && fsync(fd) == 0;
-        ok = fclose(file) == 0 && ok;
-    } else {
-        (void)close(fd);
-    }
-    if (ok && renameat(dir, staging, dir, name) == 0) return fsync(dir) == 0;
-    (void)unlinkat(dir, staging, 0);
-    return false;
+    bool ok = file && recipe_destination(dir, name);
+    if (ok) ok = recipe_capture_rows(rows + kept_count, count - kept_count, jobs);
+    for (size_t i = 0; ok && i < count; ++i)
+        if (!rows[i].ok || !rows[i].size ||
+            fwrite(rows[i].bytes, 1, rows[i].size, file) != rows[i].size) ok = false;
+    if (file) ok = recipe_finish(file, fd, ok);
+    else (void)close(fd);
+    if (ok && recipe_destination(dir, name) && renameat(dir, staging, dir, name) == 0)
+        return fsync(dir) == 0;
+    (void)unlinkat(dir, staging, 0); return false;
 }
-
 static bool recipe_producer_valid(const struct zcl_dev_warm_tu_producer *p)
 {
     char compiler[PATH_MAX];
@@ -1256,26 +1375,37 @@ static bool recipe_producer_valid(const struct zcl_dev_warm_tu_producer *p)
         zcl_action_root_builtin_dir_canonical(p->worktree) && recipe_policy_safe(p);
 }
 #endif
-
-bool zcl_dev_warm_tu_produce(const struct zcl_dev_warm_tu_producer *p,
-    const struct zcl_dev_warm_tu_recipe *recipes, size_t count)
+bool zcl_dev_warm_tu_produce_merge(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_ledger_entry *kept, size_t kept_count,
+    const struct zcl_dev_warm_tu_recipe *delta, size_t delta_count, unsigned jobs)
 {
 #if defined(__linux__)
     char name[RECIPE_NAME_SIZE];
-    if (!recipes || !count || count > LEDGER_FILE_CAP / LEDGER_LINE_CAP ||
-        !recipe_producer_valid(p) || !recipe_name(p, name))
+    if ((kept_count && !kept) || (delta_count && !delta) || kept_count > SIZE_MAX - delta_count)
         return false;
-    int dir = recipe_dir(p->store, true);
-    if (dir < 0) return false;
-    bool ok = recipe_publish(dir, name, p, recipes, count);
-    (void)close(dir);
-    return ok;
+    size_t count = kept_count + delta_count;
+    if (!count || count > LEDGER_FILE_CAP / LEDGER_LINE_CAP ||
+        !recipe_producer_valid(p) || !recipe_name(p, name)) return false;
+    struct zcl_frame storage = {0};
+    struct recipe_row *rows = zcl_frame_calloc(&storage, count, sizeof(*rows), "warm TU merge rows");
+    if (!rows) { zcl_frame_free(&storage); return false; }
+    bool ok = recipe_prepare(p, kept, kept_count, delta, delta_count, rows);
+    int dir = ok ? recipe_lock(p->store) : -1;
+    if (dir >= 0) {
+        ok = recipe_publish(dir, name, rows, kept_count, count, jobs);
+        recipe_unlock(dir);
+    } else ok = false;
+    zcl_frame_free(&storage); return ok;
 #else
-    (void)p; (void)recipes; (void)count;
+    (void)p; (void)kept; (void)kept_count; (void)delta; (void)delta_count; (void)jobs;
     return false;
 #endif
 }
-
+bool zcl_dev_warm_tu_produce(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_recipe *recipes, size_t count)
+{
+    return zcl_dev_warm_tu_produce_merge(p, NULL, 0, recipes, count, 1);
+}
 #if defined(__linux__)
 static bool recipe_load(int dir, const char *name, struct zcl_dev_warm_tu_ledger *ledger)
 {
