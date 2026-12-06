@@ -358,12 +358,24 @@ static int zdic_plan_id_parse_status(const struct json_value *input,
     return 0;
 }
 
+/* The idempotency key is copied into a fixed buffer: an over-long key would be
+ * silently truncated, letting two distinct keys share a prefix and replay
+ * each other's plan. Refuse instead. */
 static bool zdic_plan_fields_valid(const char *operation, const char *hostname,
                                    const char *idempotency)
 {
     return operation && hostname && onion_hostname_valid(hostname) &&
-           idempotency;
+           idempotency && idempotency[0] &&
+           strnlen(idempotency, VAULT_INTENT_IDEMPOTENCY_MAX + 1) <=
+               VAULT_INTENT_IDEMPOTENCY_MAX;
 }
+
+#ifdef ZCL_TESTING
+bool zcl_test_zdic_plan_fields_valid(const char *operation,
+                                     const char *hostname,
+                                     const char *idempotency)
+{ return zdic_plan_fields_valid(operation, hostname, idempotency); }
+#endif
 
 static int zdic_plan_semantics_fill(const char *operation, const char *pubkey,
                                     struct overlay_intent_request *request)

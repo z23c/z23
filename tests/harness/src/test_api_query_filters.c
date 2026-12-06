@@ -392,6 +392,55 @@ static bool name_route_cases(void)
     return ok;
 }
 
+/* A chain-controlled text-record key must never become a traversal or
+ * query-bearing route link. */
+static bool name_route_unsafe_key_cases(void)
+{
+    char dir[192], dbpath[256];
+    struct node_db ndb;
+    struct znam_entry entry;
+    struct json_value base = {0};
+    const struct json_value *recs;
+    bool opened, ok;
+
+    memset(&ndb, 0, sizeof(ndb));
+    test_make_tmpdir(dir, sizeof(dir), "api_query_filters", "unsafe_key");
+    snprintf(dbpath, sizeof(dbpath), "%s/node.db", dir);
+    opened = node_db_open(&ndb, dbpath);
+    memset(&entry, 0, sizeof(entry));
+    snprintf(entry.name, sizeof(entry.name), "unsafekey");
+    snprintf(entry.owner_address, sizeof(entry.owner_address), "t1-unsafe");
+    entry.target_type = ZNAM_TYPE_CONTENT;
+    snprintf(entry.target_value, sizeof(entry.target_value), "sha3:unsafe");
+    memset(entry.reg_txid, 0x72, sizeof(entry.reg_txid));
+    entry.reg_height = 72;
+    ok = opened && db_znam_save(&ndb, &entry) &&
+         db_znam_text_save(&ndb, "unsafekey", "service.../../x?y#z", "v") &&
+         db_znam_text_save(&ndb, "unsafekey", "service.good_one", "v");
+    if (ok) {
+        rpc_name_set_state(&ndb);
+        ok = api_name_service_directory("unsafekey", &base);
+    }
+    recs = ok ? json_get(&base, "records") : NULL;
+    ok = ok && recs && json_size(recs) == 2;
+    for (size_t i = 0; ok && i < json_size(recs); i++) {
+        const struct json_value *r = json_at(recs, i);
+        const char *key = json_get_str(json_get(r, "key"));
+        const char *route = json_get_str(json_get(r, "service_catalog_route"));
+        if (key && strchr(key, '/'))
+            ok = json_get(r, "service_catalog_route") == NULL;
+        else
+            ok = route && strcmp(route,
+                     "/api/v1/service-catalog/good_one") == 0;
+    }
+    json_free(&base);
+    rpc_name_set_state(NULL);
+    if (opened)
+        node_db_close(&ndb);
+    (void)zcl_tree_remove(dir);
+    return ok;
+}
+
 int api_query_filters_focused_tests(void)
 {
     printf("api: shared query-filter aliases, precedence, and bounds... ");
@@ -400,7 +449,7 @@ int api_query_filters_focused_tests(void)
                      validation_precedence_cases() &&
                      internal_contract_errors_are_logged();
     bool service_ok = service_route_cases();
-    bool name_ok = name_route_cases();
+    bool name_ok = name_route_cases() && name_route_unsafe_key_cases();
 
     if (engine_ok && service_ok && name_ok) {
         printf("OK\n");

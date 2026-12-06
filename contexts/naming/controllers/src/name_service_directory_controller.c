@@ -240,6 +240,28 @@ classify_service_record(const char *key, const char *value)
     return c;
 }
 
+/* A chain-controlled key suffix becomes a URL path segment below. Only a
+ * plain token may be linked: no '/', '?', '#', '%', spaces, leading dot or
+ * ".." (route traversal), and short enough that the route is never
+ * truncated into a different, valid route. */
+static bool route_segment_is_safe(const char *s)
+{
+    size_t n = 0;
+
+    if (!s || !s[0] || s[0] == '.')
+        return false; /* raw-return-ok:predicate-null-input */
+    for (const char *p = s; *p; p++, n++) {
+        unsigned char c = (unsigned char)*p;
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.')
+            return false; /* raw-return-ok:predicate-negative-match */
+        if (c == '.' && p[1] == '.')
+            return false; /* raw-return-ok:predicate-negative-match */
+        if (n >= 96)
+            return false; /* raw-return-ok:predicate-negative-match */
+    }
+    return true;
+}
+
 static void push_service_route_links(
     struct json_value *obj,
     const struct service_record_classification *classification)
@@ -258,8 +280,7 @@ static void push_service_route_links(
     if (!obj || !classification)
         return;
 
-    if (classification->service_contract_name &&
-        classification->service_contract_name[0]) {
+    if (route_segment_is_safe(classification->service_contract_name)) {
         service_known = api_service_catalog_has_service(
             classification->service_contract_name);
         snprintf(catalog_route, sizeof(catalog_route),

@@ -995,6 +995,31 @@ static int t_resolve_diagnostics(void)
     return failures;
 }
 
+#define ZWP_IDEM_MAX 64 /* VAULT_INTENT_IDEMPOTENCY_MAX */
+bool zcl_test_zdic_plan_fields_valid(const char *operation,
+                                     const char *hostname,
+                                     const char *idempotency);
+
+/* An over-long idempotency key must be refused, never silently truncated
+ * into a prefix that collides with another key's plan. */
+static int t_intent_idempotency_bound(void)
+{
+    int failures = 0;
+    char host[64], key[ZWP_IDEM_MAX + 8];
+    zwp_mk_host(host, sizeof(host), 'k');
+    memset(key, 'a', sizeof(key));
+    key[ZWP_IDEM_MAX] = '\0';
+    ZWP_CHECK("intent: max-length idempotency key accepted",
+              zcl_test_zdic_plan_fields_valid("register", host, key));
+    key[ZWP_IDEM_MAX] = 'a';
+    key[ZWP_IDEM_MAX + 1] = '\0';
+    ZWP_CHECK("intent: over-long idempotency key refused",
+              !zcl_test_zdic_plan_fields_valid("register", host, key));
+    ZWP_CHECK("intent: empty idempotency key refused",
+              !zcl_test_zdic_plan_fields_valid("register", host, ""));
+    return failures;
+}
+
 int test_zdir_write_path(void)
 {
     printf("\n=== ZDIR write path (announce/retire a node on-chain) ===\n");
@@ -1008,6 +1033,7 @@ int test_zdir_write_path(void)
     failures += t_no_transfer();
     failures += t_rpc_surface();
     failures += t_resolve_diagnostics();
+    failures += t_intent_idempotency_bound();
 
     node_rpc_client_set_test_hook(NULL);
     return failures;
