@@ -4809,6 +4809,7 @@ static void zw_backup_test_native(void)
     bool ready = node_start(&n, NULL, "phrase_native");
     if (ready) {
         zw_backup_test_write_rpc(&n);
+        write_file(n.dir, "walletsummary.json", "{\"schema\":\"zcl.wallet_summary.v1\",\"spendable_zat\":0}");
         remove_file(n.dir, "z_getphraseinfo.json");
         n.opt.profile = ZW_PROFILE_Z23;
         ready = zw_backup_test_connect(&a, &n, &connections);
