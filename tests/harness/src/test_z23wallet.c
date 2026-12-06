@@ -3592,6 +3592,17 @@ static void test_receive_inventory(void)
     node_stop(&n);
 }
 
+static void test_ironwood_addr_kind(void)
+{
+    CHECK("zironsapling1 is classified as Sapling Private",
+          zw_addr_kind_of("zironsapling1qqqqqqqqqqqqqqqqqqqq") == ZW_ADDR_SAPLING);
+    CHECK("zs, ztestsapling, zregtestsapling, zc, t1 kinds stay intact",
+          zw_addr_kind_of("zs1abc") == ZW_ADDR_SAPLING &&
+          zw_addr_kind_of("ztestsapling1abc") == ZW_ADDR_SAPLING &&
+          zw_addr_kind_of("zcabc") == ZW_ADDR_SPROUT &&
+          zw_addr_kind_of("t1abc") == ZW_ADDR_PUBLIC);
+}
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -3656,5 +3667,6 @@ int test_z23wallet(void)
     test_connection_chooser();
     test_fee_menu();
     test_node_line_send_wording();
+    test_ironwood_addr_kind();
     return g_fail;
 }

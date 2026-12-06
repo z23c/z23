@@ -24,14 +24,21 @@ static void safe_dll_search(void)
     (void)SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
-/* Output of --help/--version goes to the parent console when there is one;
- * the program itself has no console window. */
+/* Output of --help/--version goes to the parent console when there is one,
+ * without clobbering stdout/stderr that a caller already redirected to a pipe
+ * or file. The program itself has no console window. */
 static void attach_console(void)
 {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        FILE *f;
-        f = freopen("CONOUT$", "w", stdout);
-        f = freopen("CONOUT$", "w", stderr);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    int need_out = (!out || out == INVALID_HANDLE_VALUE ||
+                    GetFileType(out) == FILE_TYPE_UNKNOWN);
+    int need_err = (!err || err == INVALID_HANDLE_VALUE ||
+                    GetFileType(err) == FILE_TYPE_UNKNOWN);
+    if ((need_out || need_err) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE *f = NULL;
+        if (need_out) f = freopen("CONOUT$", "w", stdout);
+        if (need_err) f = freopen("CONOUT$", "w", stderr);
         (void)f;
     }
 }
@@ -76,7 +83,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (o.help) { fputs(zw_args_help(), stdout); return 0; }
-    if (o.version) { puts("z23-wallet 0.1 (milestone 1: Connect, Home, Node)"); return 0; }
+    if (o.version) { puts("z23-wallet " ZW_VERSION " (" ZW_RELEASE_DATE ")"); return 0; }
     zw_log_open(o.log);
     int rc = zw_app_run(&o);
     zw_log_close();

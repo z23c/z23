@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Copyright 2026 Rhett Creighton - Apache License 2.0. asInvoker (never elevated), per-monitor DPI v2, Windows 10 compatibility. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Z23.Wallet" version="0.1.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="Z23.Wallet" version="0.2.0.0" processorArchitecture="amd64"/>
   <description>Z23 Wallet</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

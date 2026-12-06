@@ -77,4 +77,11 @@ size_t gui_text_index_at_x(enum gui_font f, int32_t px, const char *utf8,
 size_t gui_text_cache_resets(void);
 void gui_text_cache_reset(void);
 
+/* Exact (x + 127) / 255 for all 0 <= x <= 255 * 255 without hardware division. */
+static inline uint32_t gui_div255(uint32_t x)
+{
+    uint32_t t = x + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 #endif

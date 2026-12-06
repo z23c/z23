@@ -32,6 +32,8 @@
 
 struct w32 {
     HWND hwnd;
+    HBRUSH bg_brush;
+    uint32_t bg_color;
     UINT dpi;
     bool gl;
     bool fullscreen, resizable;
@@ -42,7 +44,7 @@ struct w32 {
     uint8_t clicks, buttons_down;
     bool tracking_leave;
     enum gui_mouse_mode mouse_mode;
-    bool raw_registered, cursor_hidden;
+    bool raw_registered, cursor_hidden, releasing_capture;
     bool modal; /* inside the OS size/move loop */
     bool dpi_changing; /* SetWindowPos sends WM_SIZE synchronously. */
     enum gui_cursor cursor;
@@ -54,6 +56,7 @@ typedef UINT (WINAPI *get_dpi_for_window_fn)(HWND);
 typedef UINT (WINAPI *get_dpi_for_system_fn)(void);
 typedef BOOL (WINAPI *adjust_rect_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
 typedef BOOL (WINAPI *set_dpi_ctx_fn)(HANDLE);
+typedef HRESULT (WINAPI *dwm_set_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
 
 static FARPROC user32_proc(const char *name)
 {
@@ -63,13 +66,43 @@ static FARPROC user32_proc(const char *name)
 
 static UINT dpi_of(HWND h)
 {
-    get_dpi_for_window_fn f = GUI_FN_CAST(get_dpi_for_window_fn, user32_proc("GetDpiForWindow"));
-    UINT d = f && h ? f(h) : 0;
-    if (!d) {
-        get_dpi_for_system_fn s = GUI_FN_CAST(get_dpi_for_system_fn, user32_proc("GetDpiForSystem"));
-        d = s ? s() : 96;
+    static bool loaded;
+    static get_dpi_for_window_fn fn_win;
+    static get_dpi_for_system_fn fn_sys;
+    if (!loaded) {
+        fn_win = GUI_FN_CAST(get_dpi_for_window_fn, user32_proc("GetDpiForWindow"));
+        fn_sys = GUI_FN_CAST(get_dpi_for_system_fn, user32_proc("GetDpiForSystem"));
+        loaded = true;
     }
+    UINT d = fn_win && h ? fn_win(h) : 0;
+    if (!d) d = fn_sys ? fn_sys() : 96;
     return d ? d : 96;
+}
+
+static BOOL adjust_frame(RECT *r, DWORD style, DWORD ex_style, UINT dpi)
+{
+    static bool loaded;
+    static adjust_rect_dpi_fn fn_adj;
+    if (!loaded) {
+        fn_adj = GUI_FN_CAST(adjust_rect_dpi_fn, user32_proc("AdjustWindowRectExForDpi"));
+        loaded = true;
+    }
+    return fn_adj ? fn_adj(r, style, FALSE, ex_style, dpi)
+                  : AdjustWindowRectEx(r, style, FALSE, ex_style);
+}
+
+static void apply_dark_titlebar(HWND h)
+{
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return;
+    dwm_set_attr_fn set_attr = GUI_FN_CAST(dwm_set_attr_fn, GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (set_attr) {
+        BOOL dark = TRUE;
+        /* 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); 19 = Win10 1809-1909. */
+        if (FAILED(set_attr(h, 20u, &dark, (DWORD)sizeof(dark))))
+            (void)set_attr(h, 19u, &dark, (DWORD)sizeof(dark));
+    }
+    FreeLibrary(dwm);
 }
 
 static void make_dpi_aware(void)
@@ -80,12 +113,6 @@ static void make_dpi_aware(void)
     set_dpi_ctx_fn f = GUI_FN_CAST(set_dpi_ctx_fn, user32_proc("SetProcessDpiAwarenessContext"));
     if (f && f((HANDLE)-4)) return; /* PER_MONITOR_AWARE_V2 */
     SetProcessDPIAware();
-}
-
-static BOOL adjust_frame(RECT *r, DWORD style, DWORD exstyle, UINT dpi)
-{
-    adjust_rect_dpi_fn f = GUI_FN_CAST(adjust_rect_dpi_fn, user32_proc("AdjustWindowRectExForDpi"));
-    return f ? f(r, style, FALSE, exstyle, dpi) : AdjustWindowRectEx(r, style, FALSE, exstyle);
 }
 
 /* AltGr reports as Ctrl+Alt; on layouts that have it the right Alt arrives with
@@ -159,7 +186,12 @@ static void on_button(struct gui_window *w, LPARAM lp, uint8_t button, bool down
         if (!(s->buttons_down & bit)) return;
         s->buttons_down &= (uint8_t)~bit;
         clicks = s->clicks ? s->clicks : 1;
-        if (!s->buttons_down && GetCapture() == s->hwnd) ReleaseCapture();
+        if (!s->buttons_down && GetCapture() == s->hwnd) {
+            /* ReleaseCapture sends WM_CAPTURECHANGED synchronously. */
+            s->releasing_capture = true;
+            ReleaseCapture();
+            s->releasing_capture = false;
+        }
     }
     struct gui_event e = { .type = GUI_EV_MOUSE_BUTTON, .mods = cur_mods(),
                            .button = { x, y, button, down, clicks } };
@@ -176,6 +208,8 @@ static void cancel_buttons(struct gui_window *w)
         gui_ring_push(w, &e);
     }
     s->buttons_down = 0;
+    s->click = (struct gpar_click){0};
+    s->clicks = 0;
 }
 
 static void on_wheel(struct gui_window *w, WPARAM wp, LPARAM lp, bool horizontal)
@@ -226,29 +260,41 @@ static void on_dpi(struct gui_window *w, WPARAM wp, LPARAM lp)
                                  (float)s->dpi / 96.0f);
 }
 
-static void blit(struct gui_window *w, HDC dc, struct gui_rect r)
+static void init_bmi(BITMAPINFO *bmi, int32_t w, int32_t h)
 {
-    if (!w->fb || !gui_rect_clip_frame(&r, w->fb_w, w->fb_h)) return;
-    BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w->fb_w;
-    bmi.bmiHeader.biHeight = -w->fb_h; /* top-down */
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(dc, r.x, r.y, (DWORD)r.w, (DWORD)r.h, r.x, gui_dib_src_y(w->fb_h, &r), 0,
-                      (UINT)w->fb_h, w->fb, &bmi, DIB_RGB_COLORS);
+    memset(bmi, 0, sizeof(*bmi));
+    bmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi->bmiHeader.biWidth = w;
+    bmi->bmiHeader.biHeight = -h; /* top-down */
+    bmi->bmiHeader.biPlanes = 1;
+    bmi->bmiHeader.biBitCount = 32;
+    bmi->bmiHeader.biCompression = BI_RGB;
 }
 
-static LPCWSTR cursor_id(enum gui_cursor c)
+static void blit_bmi(const struct gui_window *w, HDC dc, const BITMAPINFO *bmi, struct gui_rect r)
 {
-    switch (c) {
-    case GUI_CURSOR_IBEAM: return CURSOR_IBEAM;
-    case GUI_CURSOR_HAND: return CURSOR_HAND;
-    case GUI_CURSOR_WAIT: return CURSOR_WAIT;
-    default: return CURSOR_ARROW;
+    if (!w->fb || !gui_rect_clip_frame(&r, w->fb_w, w->fb_h)) return;
+    SetDIBitsToDevice(dc, r.x, r.y, (DWORD)r.w, (DWORD)r.h, r.x, gui_dib_src_y(w->fb_h, &r), 0,
+                      (UINT)w->fb_h, w->fb, bmi, DIB_RGB_COLORS);
+}
+
+static HCURSOR cursor_handle(enum gui_cursor c)
+{
+    static HCURSOR cache[4];
+    static LPCWSTR const ids[4] = { CURSOR_ARROW, CURSOR_IBEAM, CURSOR_HAND, CURSOR_WAIT };
+    unsigned idx = (unsigned)c < 4u ? (unsigned)c : 0u;
+    if (!cache[idx]) cache[idx] = LoadCursorW(NULL, ids[idx]);
+    return cache[idx];
+}
+
+static HBRUSH bg_brush_of(struct w32 *s, uint32_t bg)
+{
+    if (!s->bg_brush || s->bg_color != bg) {
+        if (s->bg_brush) DeleteObject(s->bg_brush);
+        s->bg_brush = CreateSolidBrush(RGB((bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF));
+        s->bg_color = bg;
     }
+    return s->bg_brush;
 }
 
 /* Paint what the framebuffer covers, then fill the rest of the dirty rectangle
@@ -259,15 +305,15 @@ static void on_paint(struct gui_window *w, HWND h)
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     if (w->surface == GUI_SURFACE_CPU) {
-        blit(w, dc, (struct gui_rect){ ps.rcPaint.left, ps.rcPaint.top,
-            ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top });
-        if (w->fb) ExcludeClipRect(dc, 0, 0, w->fb_w, w->fb_h);
-        uint32_t bg = gui_theme(GS_SCREEN)->bg;
-        HBRUSH br = CreateSolidBrush(RGB((bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF));
-        if (br) {
-            FillRect(dc, &ps.rcPaint, br);
-            DeleteObject(br);
+        if (w->fb) {
+            BITMAPINFO bmi;
+            init_bmi(&bmi, w->fb_w, w->fb_h);
+            blit_bmi(w, dc, &bmi, (struct gui_rect){ ps.rcPaint.left, ps.rcPaint.top,
+                ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top });
+            ExcludeClipRect(dc, 0, 0, w->fb_w, w->fb_h);
         }
+        HBRUSH br = bg_brush_of(st(w), gui_theme(GS_SCREEN)->bg);
+        if (br) FillRect(dc, &ps.rcPaint, br);
     }
     EndPaint(h, &ps);
     struct gui_event e = { .type = GUI_EV_EXPOSE };
@@ -299,8 +345,6 @@ static void on_focus(struct gui_window *w, bool gained)
     push_simple(w, (struct gui_event){ .type = GUI_EV_FOCUS, .focus = { gained } });
     if (!gained) {
         s->hi_surrogate = 0;
-        s->click = (struct gpar_click){0};
-        s->clicks = 0;
         cancel_buttons(w);
         if (GetCapture() == s->hwnd) ReleaseCapture();
         if (s->mouse_mode == GUI_MOUSE_RELATIVE) ClipCursor(NULL);
@@ -359,13 +403,21 @@ static LRESULT win_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
     case WM_GETMINMAXINFO: on_minmax(w, h, lp); return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) != HTCLIENT) break;
-        SetCursor(st(w)->mouse_mode == GUI_MOUSE_NORMAL ? LoadCursorW(NULL, cursor_id(st(w)->cursor)) : NULL);
+        SetCursor(st(w)->mouse_mode == GUI_MOUSE_NORMAL ? cursor_handle(st(w)->cursor) : NULL);
         return TRUE;
+    case WM_CAPTURECHANGED:
+        if (!st(w)->releasing_capture && (HWND)lp != h) cancel_buttons(w);
+        return 0;
     case WM_GUI_WAKE: return 0;
     default: break;
     }
     *handled = false;
     return 0;
+}
+
+static bool is_ascii_alnum(WPARAM wp)
+{
+    return (wp >= 'A' && wp <= 'Z') || (wp >= 'a' && wp <= 'z') || (wp >= '0' && wp <= '9');
 }
 
 static LRESULT key_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM lp, bool *handled)
@@ -381,6 +433,10 @@ static LRESULT key_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
         push_key(w, wp, lp, false);
         return m == WM_SYSKEYUP ? DefWindowProcW(h, m, wp, lp) : 0;
     case WM_CHAR: on_char(w, (wchar_t)wp); return 0;
+    case WM_SYSCHAR:
+        if (is_ascii_alnum(wp))
+            return 0; /* app handles Alt+letter menus; suppress Windows error beep */
+        break;
     case WM_UNICHAR:
         if (wp == UNICODE_NOCHAR) return TRUE;
         st(w)->hi_surrogate = 0;
@@ -424,7 +480,6 @@ static LRESULT mouse_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM
         push_simple(w, (struct gui_event){ .type = GUI_EV_MOUSE_MOVE, .mods = cur_mods(),
                     .move = { -1, -1 } });
         return 0;
-    case WM_CAPTURECHANGED: cancel_buttons(w); return 0;
     case WM_CANCELMODE:
         cancel_buttons(w);
         return DefWindowProcW(h, m, wp, lp);
@@ -467,7 +522,7 @@ static bool register_class(const wchar_t *name, bool own_dc)
     wc.style = own_dc ? CS_OWNDC : 0;
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.hCursor = LoadCursorW(NULL, CURSOR_ARROW);
+    wc.hCursor = cursor_handle(GUI_CURSOR_ARROW);
     wc.lpszClassName = name;
     return RegisterClassExW(&wc) != 0;
 }
@@ -552,6 +607,7 @@ static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
         w->be = NULL;
         return false;
     }
+    apply_dark_titlebar(s->hwnd);
     if (s->gl && !gui_win32_gl_create(w, s->hwnd, d->gl, err, cap)) {
         DestroyWindow(s->hwnd);
         free(s);
@@ -578,6 +634,7 @@ static void w32_close(struct gui_window *w)
     }
     if (s->gl) gui_win32_gl_destroy(w);
     if (s->hwnd) DestroyWindow(s->hwnd);
+    if (s->bg_brush) DeleteObject(s->bg_brush);
     free(s);
     w->be = NULL;
 }
@@ -610,10 +667,13 @@ static void w32_wake(struct gui_window *w)
 static bool w32_present(struct gui_window *w, const struct gui_rect *rects, size_t n)
 {
     struct w32 *s = st(w);
+    if (!w->fb) return true;
     HDC dc = GetDC(s->hwnd);
     if (!dc) return false;
-    if (n == 0) blit(w, dc, (struct gui_rect){ 0, 0, w->fb_w, w->fb_h });
-    for (size_t i = 0; i < n; i++) blit(w, dc, rects[i]);
+    BITMAPINFO bmi;
+    init_bmi(&bmi, w->fb_w, w->fb_h);
+    if (n == 0) blit_bmi(w, dc, &bmi, (struct gui_rect){ 0, 0, w->fb_w, w->fb_h });
+    for (size_t i = 0; i < n; i++) blit_bmi(w, dc, &bmi, rects[i]);
     ReleaseDC(s->hwnd, dc);
     return true;
 }
@@ -637,8 +697,15 @@ static void w32_title(struct gui_window *w, const char *utf8)
 
 static void w32_cursor(struct gui_window *w, enum gui_cursor c)
 {
-    st(w)->cursor = c;
-    SetCursor(LoadCursorW(NULL, cursor_id(c)));
+    struct w32 *s = st(w);
+    if (s->cursor == c) return;
+    s->cursor = c;
+    if (s->mouse_mode != GUI_MOUSE_NORMAL || !s->hwnd) return;
+    POINT pt;
+    RECT rc;
+    if (GetCursorPos(&pt) && WindowFromPoint(pt) == s->hwnd &&
+        ScreenToClient(s->hwnd, &pt) && GetClientRect(s->hwnd, &rc) && PtInRect(&rc, pt))
+        SetCursor(cursor_handle(c));
 }
 
 static bool w32_mouse_mode(struct gui_window *w, enum gui_mouse_mode m)

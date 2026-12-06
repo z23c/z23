@@ -200,24 +200,32 @@ int32_t gui_text_width(enum gui_font f, int32_t px, const char *utf8, size_t len
 
 static void glyph_pixel(uint32_t *p, uint32_t color, uint32_t cov)
 {
+    if (cov == 255u) { *p = color; return; }
     uint32_t d = *p, ia = 255u - cov;
-    uint32_t r = (((d >> 16) & 255u) * ia + ((color >> 16) & 255u) * cov + 127u) / 255u;
-    uint32_t g = (((d >> 8) & 255u) * ia + ((color >> 8) & 255u) * cov + 127u) / 255u;
-    uint32_t b = ((d & 255u) * ia + (color & 255u) * cov + 127u) / 255u;
+    uint32_t r = gui_div255(((d >> 16) & 255u) * ia + ((color >> 16) & 255u) * cov);
+    uint32_t g = gui_div255(((d >> 8) & 255u) * ia + ((color >> 8) & 255u) * cov);
+    uint32_t b = gui_div255((d & 255u) * ia + (color & 255u) * cov);
     *p = (r << 16) | (g << 8) | b;
 }
 
 static void glyph_draw(struct gui_surface *s, struct gui_rect clip, const struct glyph *g,
                        int64_t pen, int32_t baseline, uint32_t color)
 {
-    for (int32_t gy = 0; gy < g->h; gy++) {
-        int64_t y = (int64_t)baseline + g->yoff + gy;
-        if (y < clip.y || y >= (int64_t)clip.y + clip.h) continue;
+    int64_t y0 = (int64_t)baseline + g->yoff;
+    int64_t x0 = pen + g->xoff;
+    int64_t clip_x1 = (int64_t)clip.x + clip.w;
+    int64_t clip_y1 = (int64_t)clip.y + clip.h;
+    if (x0 >= clip_x1 || x0 + g->w <= clip.x || y0 >= clip_y1 || y0 + g->h <= clip.y) return;
+    int32_t gy0 = y0 < clip.y ? (int32_t)(clip.y - y0) : 0;
+    int32_t gy1 = y0 + g->h > clip_y1 ? (int32_t)(clip_y1 - y0) : (int32_t)g->h;
+    int32_t gx0 = x0 < clip.x ? (int32_t)(clip.x - x0) : 0;
+    int32_t gx1 = x0 + g->w > clip_x1 ? (int32_t)(clip_x1 - x0) : (int32_t)g->w;
+    for (int32_t gy = gy0; gy < gy1; gy++) {
         const uint8_t *row = g_arena + g->off + (size_t)gy * g->w;
-        for (int32_t gx = 0; gx < g->w; gx++) {
-            int64_t x = pen + g->xoff + gx;
-            if (!row[gx] || x < clip.x || x >= (int64_t)clip.x + clip.w) continue;
-            glyph_pixel(&s->px[(size_t)y * (size_t)s->stride + (size_t)x], color, row[gx]);
+        uint32_t *dst = s->px + (size_t)(y0 + gy) * (size_t)s->stride + (size_t)(x0 + gx0);
+        for (int32_t gx = gx0; gx < gx1; gx++, dst++) {
+            uint32_t cov = row[gx];
+            if (cov) glyph_pixel(dst, color, cov);
         }
     }
 }
@@ -229,6 +237,7 @@ void gui_text_draw(struct gui_surface *s, enum gui_font f, int32_t px,
     if (!s || !s->px || !utf8 || s->w <= 0 || s->h <= 0 || s->stride < s->w) return;
     struct gui_rect clip;
     if (!gui_rect_intersect(s->clip, (struct gui_rect){ 0, 0, s->w, s->h }, &clip)) return;
+    int64_t clip_right_guard = (int64_t)clip.x + clip.w + MAX_PX;
     size_t i = 0;
     int64_t pen = x;
     while (i < len) {
@@ -236,7 +245,7 @@ void gui_text_draw(struct gui_surface *s, enum gui_font f, int32_t px,
         if (!g) continue;
         glyph_draw(s, clip, g, pen, baseline_y, color);
         pen += g->advance;
-        if (pen > (int64_t)INT32_MAX + MAX_PX) return;
+        if (pen > clip_right_guard || pen > (int64_t)INT32_MAX + MAX_PX) return;
     }
 }
 

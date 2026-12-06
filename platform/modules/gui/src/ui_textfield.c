@@ -204,11 +204,23 @@ static const char *paste_rule(enum gui_input_kind k)
     }
 }
 
+/* Normalize Windows CRLF (\r\n) line endings to LF (\n) for multi-line fields. */
+static size_t normalize_crlf(char *clip, size_t cl)
+{
+    size_t w = 0;
+    for (size_t r = 0; r < cl; r++) {
+        if (clip[r] == '\r' && r + 1 < cl && clip[r + 1] == '\n') continue;
+        clip[w++] = clip[r];
+    }
+    return w;
+}
+
 static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
     char clip[4104], saved[4104]; /* include lookahead past a 4096-byte payment link */
     size_t cl = ui->win ? gui_clipboard_get_text(ui->win, clip, sizeof(clip)) : 0;
     if (n->ikind == GUI_IN_ADDRESS || n->ikind == GUI_IN_AMOUNT) cl = trim_clip(clip, cl);
+    else if (n->ikind == GUI_IN_MEMO) cl = normalize_crlf(clip, cl);
     size_t a, b;
     sel_range(s, &a, &b);
     if (s->len - (b - a) + cl > s->cap || s->len >= sizeof(saved)) {
@@ -276,25 +288,36 @@ static bool nav_key(struct gui_input_state *s, const struct gui_event *ev)
     }
 }
 
+static size_t backspace_from(const struct gui_input_state *s, bool ctrl)
+{
+    return ctrl ? word_step(s, s->caret, false) : gui_utf8_prev(s->buf, s->len, s->caret);
+}
+
+static size_t delete_to(const struct gui_input_state *s, bool ctrl)
+{
+    if (ctrl) return word_step(s, s->caret, true);
+    size_t i = s->caret;
+    (void)gui_utf8_next(s->buf, s->len, &i);
+    return i;
+}
+
 static bool edit_key(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s,
                      const struct gui_event *ev)
 {
+    bool ctrl = (ev->mods & GUI_MOD_CTRL) != 0;
     size_t a, b;
     sel_range(s, &a, &b);
     switch (ev->key.key) {
     case GUI_KEY_BACKSPACE:
         if (sel_active(s)) delete_range(s, a, b);
-        else if (s->caret > 0) delete_range(s, gui_utf8_prev(s->buf, s->len, s->caret), s->caret);
+        else if (s->caret > 0) delete_range(s, backspace_from(s, ctrl), s->caret);
         else return true;
         changed(ui, n, s);
         return true;
     case GUI_KEY_DELETE:
         if (sel_active(s)) delete_range(s, a, b);
-        else if (s->caret < s->len) {
-            size_t i = s->caret;
-            (void)gui_utf8_next(s->buf, s->len, &i);
-            delete_range(s, s->caret, i);
-        } else return true;
+        else if (s->caret < s->len) delete_range(s, s->caret, delete_to(s, ctrl));
+        else return true;
         changed(ui, n, s);
         return true;
     case GUI_KEY_ENTER:

@@ -38,11 +38,11 @@ void gui_msgbox(struct gui_tree *t, const char *id, const char *title, const cha
     gui_dialog_open(t, id, title, cancel_action, width);
     snprintf(sub, sizeof(sub), "%.24s_body", id);
     gui_text(t, sub, GS_DIALOG, body ? body : "");
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     if (detail && detail[0]) {
         snprintf(sub, sizeof(sub), "%.24s_detail", id);
         gui_text(t, sub, GS_MUTED, detail);
-        gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+        gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     }
     snprintf(sub, sizeof(sub), "%.24s_btns", id);
     gui_dialog_buttons(t, sub, b, n);

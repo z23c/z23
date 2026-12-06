@@ -312,12 +312,8 @@ static bool text_input(struct gui_window *w, HWND h)
     return count == 1 || fail("UTF-16 pair must emit exactly one scalar");
 }
 
-static bool capture_loss(struct gui_window *w, HWND h)
+static bool check_cancelled_drag_events(struct gui_window *w)
 {
-    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
-    if (GetCapture() != h || !ReleaseCapture()) return fail("capture and release");
-    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
-    SendMessageW(h, WM_MOUSELEAVE, 0, 0);
     struct gui_event e;
     int downs = 0, ups = 0;
     bool left = false;
@@ -331,13 +327,61 @@ static bool capture_loss(struct gui_window *w, HWND h)
     return (downs == 1 && ups == 1 && left) || fail("capture-loss release or mouse leave missing");
 }
 
+static bool cancel_drag(struct gui_window *w, HWND h, bool cancel_mode)
+{
+    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    if (GetCapture() != h) return fail("capture for cancelled drag");
+    if (cancel_mode) SendMessageW(h, WM_CANCELMODE, 0, 0);
+    else if (!ReleaseCapture()) return fail("release external capture");
+    if (GetCapture() == h) return fail("cancelled drag retained capture");
+    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+    return check_cancelled_drag_events(w);
+}
+
 static bool check_window(struct gui_window *w, float scale)
 {
     HWND h = FindWindowW(NULL, TITLE_WIDE);
     return centered_in_work_area(h) && minimum_size(h, scale) && oversized_startup() &&
            present_gradient(w) && pump_and_timer(w) && readback_and_clipboard(w) &&
-           text_input(w, h) && capture_loss(w, h) &&
+           text_input(w, h) && cancel_drag(w, h, false) && cancel_drag(w, h, true) &&
            partial_present(w) && headless_calls_are_inert(w) && live_resize(w);
+}
+
+static bool windows_double_click(struct gui_window *w, HWND h)
+{
+    struct gui_event ev;
+    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    uint8_t max_clicks = 0;
+    while (gui_window_wait(w, 0, &ev))
+        if (ev.type == GUI_EV_MOUSE_BUTTON && ev.button.down && ev.button.clicks > max_clicks)
+            max_clicks = ev.button.clicks;
+    return max_clicks >= 2 ? true : fail("ordinary Win32 button release broke double-click count");
+}
+
+static bool windows_ergonomics(struct gui_window *w, float scale)
+{
+    HWND h = FindWindowW(NULL, TITLE_WIDE);
+    if (!h) return fail("find the window for ergonomics checks");
+    MINMAXINFO mm;
+    memset(&mm, 0, sizeof(mm));
+    SendMessageW(h, WM_GETMINMAXINFO, 0, (LPARAM)&mm);
+    LONG min_w = (LONG)(240.0f * scale + 0.5f), min_h = (LONG)(160.0f * scale + 0.5f);
+    if (mm.ptMinTrackSize.x < min_w || mm.ptMinTrackSize.y < min_h)
+        return fail("WM_GETMINMAXINFO did not scale minimum size by DPI");
+    if (SendMessageW(h, WM_SYSCHAR, (WPARAM)'f', 0) != 0)
+        return fail("WM_SYSCHAR did not suppress system menu beep for Alt+F");
+    struct gui_event ev;
+    while (gui_window_wait(w, 0, &ev)) {}
+    SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+    bool left = false;
+    while (gui_window_wait(w, 0, &ev))
+        if (ev.type == GUI_EV_MOUSE_MOVE && ev.move.x == -1 && ev.move.y == -1) left = true;
+    if (!left) return fail("WM_MOUSELEAVE did not clear pointer hover position");
+    return windows_double_click(w, h);
 }
 
 int main(void)
@@ -355,7 +399,7 @@ int main(void)
     float scale = 0.0f;
     gui_window_size(w, &pw, &ph, &scale);
     bool ok = pw > 0 && ph > 0 && scale > 0.0f ? true : fail("window size or scale");
-    ok = ok && check_window(w, scale);
+    ok = ok && check_window(w, scale) && windows_ergonomics(w, scale);
     gui_window_close(w);
     if (ok) printf("gui_window: PASS scale=%.2f size=%dx%d\n", (double)scale, pw, ph);
     return ok ? 0 : 1;

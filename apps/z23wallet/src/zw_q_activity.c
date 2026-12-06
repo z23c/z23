@@ -591,8 +591,20 @@ static enum zw_err z_rows(struct job *j, struct zw_activity *act, int64_t oldest
 
 static bool store_path(bool testnet, char *out, size_t cap)
 {
-    const char *prof = getenv("ZCLWALLET_PROFILE_DIR"), *name = testnet ? "testnet-senttxstore.dat" : "senttxstore.dat";
+    const char *name = testnet ? "testnet-senttxstore.dat" : "senttxstore.dat";
     char base[ZW_PATH - 32];
+#if defined(_WIN32)
+    /* Preserve set-but-empty refusal while decoding Unicode Windows paths as UTF-8. */
+    if (_wgetenv(L"ZCLWALLET_PROFILE_DIR") != NULL) {
+        if (!zw_env_utf8("ZCLWALLET_PROFILE_DIR", base, sizeof(base))[0]) return false;
+        snprintf(out, cap, "%s/appdata/%s", base, name);
+        return true;
+    }
+    char a[ZW_PATH - 64];
+    if (!zw_env_utf8("APPDATA", a, sizeof(a))[0]) return false;
+    snprintf(base, sizeof(base), "%s/zcl-qt-wallet-org/zcl-qt-wallet", a);
+#else
+    const char *prof = getenv("ZCLWALLET_PROFILE_DIR");
     /* A profile directory that is set but empty is a mistake, never the real profile
      * (beta13's profilepaths.h refuses it too): an isolated run cannot reach real data. */
     if (prof) {
@@ -600,11 +612,7 @@ static bool store_path(bool testnet, char *out, size_t cap)
         snprintf(out, cap, "%s/appdata/%s", prof, name);
         return true;
     }
-#if defined(_WIN32)
-    const char *a = getenv("APPDATA");
-    if (!a || !a[0]) return false;
-    snprintf(base, sizeof(base), "%s/zcl-qt-wallet-org/zcl-qt-wallet", a);
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
     const char *h = getenv("HOME");
     if (!h || !h[0]) return false;
     snprintf(base, sizeof(base), "%s/Library/Application Support/zcl-qt-wallet-org/zcl-qt-wallet", h);
@@ -613,6 +621,7 @@ static bool store_path(bool testnet, char *out, size_t cap)
     if (x && x[0]) snprintf(base, sizeof(base), "%s/zcl-qt-wallet-org/zcl-qt-wallet", x);
     else if (h && h[0]) snprintf(base, sizeof(base), "%s/.local/share/zcl-qt-wallet-org/zcl-qt-wallet", h);
     else return false;
+#endif
 #endif
     snprintf(out, cap, "%s/%s", base, name);
     return true;

@@ -64,9 +64,9 @@ void gui_clip_pop(struct gui_surface *s)
 static uint32_t mix(uint32_t dst, uint32_t src, uint32_t a /* 0..255 */)
 {
     uint32_t ia = 255u - a;
-    uint32_t r = (((dst >> 16) & 255u) * ia + ((src >> 16) & 255u) * a + 127u) / 255u;
-    uint32_t g = (((dst >> 8) & 255u) * ia + ((src >> 8) & 255u) * a + 127u) / 255u;
-    uint32_t b = ((dst & 255u) * ia + (src & 255u) * a + 127u) / 255u;
+    uint32_t r = gui_div255(((dst >> 16) & 255u) * ia + ((src >> 16) & 255u) * a);
+    uint32_t g = gui_div255(((dst >> 8) & 255u) * ia + ((src >> 8) & 255u) * a);
+    uint32_t b = gui_div255((dst & 255u) * ia + (src & 255u) * a);
     return (r << 16) | (g << 8) | b;
 }
 
@@ -91,13 +91,34 @@ void gui_fill_rect(struct gui_surface *s, struct gui_rect r, uint32_t color)
 void gui_fill_rect_blend(struct gui_surface *s, struct gui_rect r,
                          uint32_t color, uint8_t alpha)
 {
+    if (alpha == 0) return;
+    if (alpha == 255) { gui_fill_rect(s, r, color); return; }
     struct gui_rect c;
     if (!gui_rect_intersect(r, s->clip, &c)) return;
+    uint32_t a = alpha, ia = 255u - a;
+    uint32_t sr = ((color >> 16) & 255u) * a;
+    uint32_t sg = ((color >> 8) & 255u) * a;
+    uint32_t sb = (color & 255u) * a;
     for (int32_t y = c.y; y < c.y + c.h; y++) {
         uint32_t *row = s->px + (size_t)y * (size_t)s->stride;
-        for (int32_t x = c.x; x < c.x + c.w; x++)
-            row[x] = mix(row[x], color, alpha);
+        for (int32_t x = c.x; x < c.x + c.w; x++) {
+            uint32_t d = row[x];
+            uint32_t rr = gui_div255(((d >> 16) & 255u) * ia + sr);
+            uint32_t gg = gui_div255(((d >> 8) & 255u) * ia + sg);
+            uint32_t bb = gui_div255((d & 255u) * ia + sb);
+            row[x] = (rr << 16) | (gg << 8) | bb;
+        }
     }
+}
+
+/* Min/max |delta| across the 4 subsample centres of pixel p relative to c4. */
+static void sub_span(int32_t p, int32_t c4, int64_t *lo, int64_t *hi)
+{
+    int64_t d0 = (int64_t)p * 8 + 1 - (int64_t)c4 * 2;
+    int64_t d1 = d0 + 6;
+    if (d0 >= 0) { *lo = d0; *hi = d1; }
+    else if (d1 <= 0) { *lo = -d1; *hi = -d0; }
+    else { *lo = 0; *hi = -d0 > d1 ? -d0 : d1; }
 }
 
 /* Coverage 0..255 of pixel (px,py) by a disc of radius r centred at (cx,cy)
@@ -105,14 +126,38 @@ void gui_fill_rect_blend(struct gui_surface *s, struct gui_rect r,
 static uint32_t disc_cov(int32_t px, int32_t py, int32_t cx4, int32_t cy4,
                          int32_t r4)
 {
+    int64_t xlo, xhi, ylo, yhi, r2 = (int64_t)r4 * r4 * 4;
+    sub_span(px, cx4, &xlo, &xhi);
+    sub_span(py, cy4, &ylo, &yhi);
+    if (xhi * xhi + yhi * yhi <= r2) return 255u;
+    if (xlo * xlo + ylo * ylo > r2) return 0u;
     int32_t in = 0;
-    for (int32_t sy = 0; sy < 4; sy++)
+    for (int32_t sy = 0; sy < 4; sy++) {
+        int64_t dy = (int64_t)(py * 4 + sy) * 2 + 1 - (int64_t)cy4 * 2;
+        int64_t dy2 = dy * dy;
         for (int32_t sx = 0; sx < 4; sx++) {
             int64_t dx = (int64_t)(px * 4 + sx) * 2 + 1 - (int64_t)cx4 * 2;
-            int64_t dy = (int64_t)(py * 4 + sy) * 2 + 1 - (int64_t)cy4 * 2;
-            if (dx * dx + dy * dy <= (int64_t)r4 * r4 * 4) in++;
+            if (dx * dx + dy2 <= r2) in++;
         }
+    }
     return (uint32_t)(in * 255 / 16);
+}
+
+static void fill_round_corner(struct gui_surface *s, int32_t ox, int32_t oy,
+                              int32_t ccx4, int32_t ccy4, int32_t rad,
+                              uint32_t color)
+{
+    struct gui_rect cb;
+    if (!gui_rect_intersect((struct gui_rect){ ox, oy, rad, rad }, s->clip, &cb))
+        return;
+    int32_t rad4 = rad * 4;
+    for (int32_t y = cb.y; y < cb.y + cb.h; y++) {
+        uint32_t *row = s->px + (size_t)y * (size_t)s->stride;
+        for (int32_t x = cb.x; x < cb.x + cb.w; x++) {
+            uint32_t cov = disc_cov(x, y, ccx4, ccy4, rad4);
+            if (cov) row[x] = cov >= 255u ? color : mix(row[x], color, cov);
+        }
+    }
 }
 
 void gui_fill_round_rect(struct gui_surface *s, struct gui_rect r,
@@ -130,12 +175,9 @@ void gui_fill_round_rect(struct gui_surface *s, struct gui_rect r,
         for (int32_t cx = 0; cx < 2; cx++) {
             int32_t ox = cx ? r.x + r.w - rad : r.x;
             int32_t oy = cy ? r.y + r.h - rad : r.y;
-            int32_t ccx = cx ? ox : ox + rad; /* corner centre */
-            int32_t ccy = cy ? oy : oy + rad;
-            for (int32_t y = oy; y < oy + rad; y++)
-                for (int32_t x = ox; x < ox + rad; x++)
-                    put_cov(s, x, y, color,
-                            disc_cov(x, y, ccx * 4, ccy * 4, rad * 4));
+            int32_t ccx4 = (cx ? ox : ox + rad) * 4;
+            int32_t ccy4 = (cy ? oy : oy + rad) * 4;
+            fill_round_corner(s, ox, oy, ccx4, ccy4, rad, color);
         }
 }
 
@@ -169,10 +211,17 @@ void gui_fill_circle(struct gui_surface *s, int32_t cx, int32_t cy,
                      int32_t radius, uint32_t color)
 {
     if (radius <= 0) return;
-    for (int32_t y = cy - radius; y <= cy + radius; y++)
-        for (int32_t x = cx - radius; x <= cx + radius; x++)
-            put_cov(s, x, y, color,
-                    disc_cov(x, y, cx * 4 + 2, cy * 4 + 2, radius * 4));
+    struct gui_rect cb;
+    struct gui_rect box = { cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1 };
+    if (!gui_rect_intersect(box, s->clip, &cb)) return;
+    int32_t cx4 = cx * 4 + 2, cy4 = cy * 4 + 2, r4 = radius * 4;
+    for (int32_t y = cb.y; y < cb.y + cb.h; y++) {
+        uint32_t *row = s->px + (size_t)y * (size_t)s->stride;
+        for (int32_t x = cb.x; x < cb.x + cb.w; x++) {
+            uint32_t cov = disc_cov(x, y, cx4, cy4, r4);
+            if (cov) row[x] = cov >= 255u ? color : mix(row[x], color, cov);
+        }
+    }
 }
 
 void gui_blit_mask(struct gui_surface *s, struct gui_rect dst,
@@ -184,11 +233,13 @@ void gui_blit_mask(struct gui_surface *s, struct gui_rect dst,
         !gui_rect_intersect(dst, visible, &visible)) return;
     /* Clip before walking pixels, but sample relative to the original dst.
      * Widen before subtraction: a visible pixel can be INT32_MAX from dst. */
-    for (int32_t y = visible.y; y < visible.y + visible.h; y++)
+    for (int32_t y = visible.y; y < visible.y + visible.h; y++) {
+        int32_t my = (int32_t)(((int64_t)y - dst.y) * mh / dst.h);
+        const uint8_t *mrow = mask + (size_t)my * (size_t)mw;
+        uint32_t *drow = s->px + (size_t)y * (size_t)s->stride;
         for (int32_t x = visible.x; x < visible.x + visible.w; x++) {
             int32_t mx = (int32_t)(((int64_t)x - dst.x) * mw / dst.w);
-            int32_t my = (int32_t)(((int64_t)y - dst.y) * mh / dst.h);
-            if (mask[(size_t)my * (size_t)mw + (size_t)mx])
-                s->px[(size_t)y * (size_t)s->stride + (size_t)x] = color;
+            if (mrow[mx]) drow[x] = color;
         }
+    }
 }

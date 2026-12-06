@@ -39,8 +39,8 @@ void gui_ui_run_draw(struct gui_surface *s, enum gui_font f, int32_t px, int32_t
     for (size_t i = 0; i <= len; i++) {
         if (i < len && str[i] != 1 && str[i] != 2) continue;
         gui_text_draw(s, f, px, x, baseline, str + start, i - start, color);
-        x += gui_text_width(f, px, str + start, i - start);
         if (i < len) {
+            x += gui_text_width(f, px, str + start, i - start);
             int32_t w = gui_text_width(f, px, str[i] == 1 ? " " : "o", 1);
             int32_t r = str[i] == 1 ? (px + 8) / 10 : px * 3 / 10;
             gui_fill_circle(s, x + w / 2, baseline - px * 7 / 20, r < 1 ? 1 : r, str[i] == 1 ? color : dot_color);
@@ -422,6 +422,7 @@ static void paint_toast(struct gui_ui *ui, struct gui_surface *s)
     int32_t padx = gui_px(ui, 12), pady = gui_px(ui, 6);
     struct gui_rect r = { ui->w - tw - 2 * padx - gui_px(ui, 12),
                           ui->h - lh - 2 * pady - gui_px(ui, 40), tw + 2 * padx, lh + 2 * pady };
+    if (!gui_rect_intersect(r, s->clip, NULL)) return;
     panel(ui, s, r, th);
     gui_ui_run_draw(s, th->font, px, r.x + padx, r.y + pady + asc, str, len, th->fg, th->fg);
 }

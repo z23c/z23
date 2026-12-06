@@ -193,11 +193,11 @@ static void details_dialog(struct gui_tree *t)
     gui_dialog(t, "txd", "Transaction details", "tx.dlg_close");
     gui_attr(t, GUI_A_W, 480);
     gui_text_bind(t, "txd_head", GS_BODY, "activity.d_head");
-    gui_flag(t, GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "txd_conf", GS_BODY, "activity.d_conf");
-    gui_flag(t, GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "txd_body", GS_BODY, "activity.d_body");
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_box(t, "txd_btns", GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GAP, 8);
     gui_spacer(t, 1);
@@ -217,7 +217,7 @@ static void memo_dialog(struct gui_tree *t, bool hex)
         gui_flag(t, GUI_F_WRAP);
     }
     gui_text_bind(t, "txm_text", GS_BODY, "activity.d_memo");
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_box(t, "txm_btns", GUI_ROW, GS_BODY);
     gui_spacer(t, 1);
     gui_button(t, "txm_ok", GS_BUTTON_PRIMARY, "OK", "tx.dlg_close");

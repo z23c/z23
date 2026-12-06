@@ -1648,12 +1648,130 @@ static void test_cocoa_fullscreen_wide(void)
 #endif
 }
 
+static void test_windows_crlf_and_focus_reset(void)
+{
+    struct gui_window_desc d = { .title_utf8 = "crlf", .width = 400, .height = 200,
+                                 .surface = GUI_SURFACE_CPU, .backend = GUI_BACKEND_HEADLESS };
+    struct gui_window *w = NULL;
+    char err[64];
+    if (!gui_window_open(&d, &w, err, sizeof(err))) { CHECK("headless opens for crlf test", false); return; }
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    gui_ui_set_window(ui, w);
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_input(t, "memo", GUI_IN_MEMO, "", "", 128);
+    gui_attr(t, GUI_A_H, 80);
+    gui_button(t, "btn", GS_BUTTON, "OK", "ok");
+    gui_attr(t, GUI_A_H, 32);
+    gui_end(t);
+    gui_tree_end(t, err, sizeof(err));
+    gui_ui_layout(ui, 400, 200);
+    gui_ui_focus(ui, "memo");
+    gui_clipboard_set_text(w, "line1\r\nline2", 12);
+    struct gui_event paste = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = { GUI_KEY_V, 0, true, false } };
+    struct gui_action act;
+    (void)gui_ui_event(ui, &paste, &act);
+    char got[64] = "";
+    CHECK("memo paste normalizes Windows CRLF to LF",
+          gui_ui_input_text(ui, "memo", got, sizeof(got)) && !strcmp(got, "line1\nline2"));
+    int bi = gui_tree_find(t, "btn");
+    struct gui_rect bf = t->nodes[bi].frame;
+    struct gui_event mv = { .type = GUI_EV_MOUSE_MOVE, .move = { bf.x + 5, bf.y + 5 } };
+    struct gui_event dn = { .type = GUI_EV_MOUSE_BUTTON, .button = { bf.x + 5, bf.y + 5, 1, true, 1 } };
+    struct gui_event blur = { .type = GUI_EV_FOCUS, .focus = { false } };
+    (void)gui_ui_event(ui, &mv, &act);
+    (void)gui_ui_event(ui, &dn, &act);
+    bool had_state = !strcmp(ui->hover, "btn") && !strcmp(ui->pressed, "btn");
+    (void)gui_ui_event(ui, &blur, &act);
+    CHECK("focus loss clears hover and pressed button state", had_state && !ui->hover[0] && !ui->pressed[0]);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+    gui_window_close(w);
+}
+
+static void test_word_delete_and_popup_nav(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_input(t, "ed", GUI_IN_TEXT, "", "", 64);
+    gui_button(t, "anchor", GS_BUTTON, "File", "menu.file");
+    gui_menu_begin(t, "anchor", "menu.close");
+    gui_menu_item(t, "m_first", "First", "act.first", true);
+    gui_menu_item(t, "m_off", "Disabled", "act.none", false);
+    gui_menu_item(t, "m_last", "Last", "act.last", true);
+    gui_menu_end(t);
+    gui_end(t);
+    gui_ui_layout(ui, 400, 300);
+
+    struct gui_action act;
+    struct gui_event dn = { .type = GUI_EV_KEY, .key = { GUI_KEY_DOWN, 0, true, false } };
+    struct gui_event up = { .type = GUI_EV_KEY, .key = { GUI_KEY_UP, 0, true, false } };
+    struct gui_event endk = { .type = GUI_EV_KEY, .key = { GUI_KEY_END, 0, true, false } };
+    struct gui_event homek = { .type = GUI_EV_KEY, .key = { GUI_KEY_HOME, 0, true, false } };
+    struct gui_event ent = { .type = GUI_EV_KEY, .key = { GUI_KEY_ENTER, 0, true, false } };
+    (void)gui_ui_event(ui, &dn, &act);
+    CHECK("popup Down focuses first enabled item", !strcmp(ui->focus, "m_first"));
+    (void)gui_ui_event(ui, &dn, &act);
+    CHECK("popup Down skips disabled item", !strcmp(ui->focus, "m_last"));
+    (void)gui_ui_event(ui, &up, &act);
+    CHECK("popup Up returns to first item", !strcmp(ui->focus, "m_first"));
+    struct gui_rect d[8];
+    (void)gui_ui_take_dirty(ui, d, 8);
+    (void)gui_ui_event(ui, &endk, &act);
+    CHECK("popup End jumps to last enabled item", !strcmp(ui->focus, "m_last"));
+    CHECK("popup End invalidates both old and new focus rings", gui_ui_take_dirty(ui, d, 8) >= 2);
+    CHECK("popup Enter fires focused item", gui_ui_event(ui, &ent, &act) && !strcmp(act.name, "act.last"));
+    (void)gui_ui_event(ui, &homek, &act);
+    CHECK("popup Home jumps to first enabled item", !strcmp(ui->focus, "m_first"));
+
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_dialog(t, "dlg", "Info", "dlg.close");
+    gui_text(t, "dlg_msg", GS_BODY, "Selectable text");
+    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+    gui_button(t, "dlg_ok", GS_BUTTON_PRIMARY, "OK", "dlg.ok");
+    gui_flag(t, GUI_F_DEFAULT);
+    gui_end(t);
+    gui_end(t);
+    gui_ui_rebind(ui);
+    gui_ui_layout(ui, 400, 300);
+    gui_ui_focus(ui, "dlg_msg");
+    CHECK("Enter on focused dialog text still fires default button",
+          gui_ui_event(ui, &ent, &act) && !strcmp(act.name, "dlg.ok"));
+
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_input(t, "ed", GUI_IN_TEXT, "", "", 64);
+    gui_end(t);
+    gui_ui_rebind(ui);
+    gui_ui_layout(ui, 400, 300);
+    gui_ui_input_set(ui, "ed", "alpha beta gamma");
+    gui_ui_focus(ui, "ed");
+    struct gui_event cbs = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = { GUI_KEY_BACKSPACE, 0, true, false } };
+    struct gui_event cdel = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = { GUI_KEY_DELETE, 0, true, false } };
+    char got[64] = "";
+    (void)gui_ui_event(ui, &cbs, &act);
+    CHECK("Ctrl+Backspace deletes previous word",
+          gui_ui_input_text(ui, "ed", got, sizeof(got)) && !strcmp(got, "alpha beta "));
+    (void)gui_ui_event(ui, &homek, &act);
+    (void)gui_ui_event(ui, &cdel, &act);
+    CHECK("Ctrl+Delete deletes next word",
+          gui_ui_input_text(ui, "ed", got, sizeof(got)) && !strcmp(got, " beta "));
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
 int gui_split_tests(void);
 int test_gui(void)
 {
     printf("\n=== gui ===\n");
     g_fail = 0;
     g_fail += gui_split_tests();
+    test_windows_crlf_and_focus_reset();
+    test_word_delete_and_popup_nav();
     test_wheel_notch();
     test_wheel_small();
     test_cocoa_auto();

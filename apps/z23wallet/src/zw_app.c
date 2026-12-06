@@ -649,12 +649,17 @@ static void toggle_custom_fees(struct app *a)
     show_msg(a, s->form.explicit_fee ? "You can edit the network fee on Send." : "Default network fee restored.");
 }
 
+static void toggle_menu(struct app *a, enum zw_menu m)
+{
+    set_menu(a, a->model.menu == m ? ZW_MENU_NONE : m);
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
-    if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
+    if (!strcmp(name, "menu.file")) toggle_menu(a, ZW_MENU_FILE);
     else if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
-    else if (!strcmp(name, "menu.edit")) set_menu(a, ZW_MENU_EDIT);
-    else if (!strcmp(name, "menu.help")) set_menu(a, ZW_MENU_HELP);
+    else if (!strcmp(name, "menu.edit")) toggle_menu(a, ZW_MENU_EDIT);
+    else if (!strcmp(name, "menu.help")) toggle_menu(a, ZW_MENU_HELP);
     else if (!strncmp(name, "status.", 7)) status_action(a, name);
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
     else if (!strcmp(name, "menu.uri")) open_uri(a);
@@ -778,16 +783,63 @@ static void write_shot(struct app *a, const char *path)
            h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
 }
 
+static bool modal_open(const struct app *a)
+{
+    if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION) return true;
+    if (a->screen == ZW_SCREEN_ACTIVITY && a->model.av.dialog != ZW_ACT_DLG_NONE) return true;
+    return a->screen == ZW_SCREEN_SEND && a->model.send && zw_send_dialog_title(a->model.send)[0] != 0;
+}
+
+static bool step_top_menu(struct app *a, bool right)
+{
+    static const enum zw_menu k_top[3] = { ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP };
+    for (int i = 0; i < 3; i++) {
+        if (a->model.menu == k_top[i]) {
+            set_menu(a, k_top[(i + (right ? 1 : 2)) % 3]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool menubar_switch_click(struct app *a, const struct gui_event *ev)
+{
+    if (ev->type != GUI_EV_MOUSE_BUTTON || ev->button.button != 1 || !ev->button.down) return false;
+    if (a->model.menu != ZW_MENU_FILE && a->model.menu != ZW_MENU_EDIT && a->model.menu != ZW_MENU_HELP)
+        return false;
+    static const struct { const char *id; enum zw_menu m; } k_bar[3] = {
+        { "menu_file", ZW_MENU_FILE }, { "menu_edit", ZW_MENU_EDIT }, { "menu_help", ZW_MENU_HELP }
+    };
+    for (int i = 0; i < 3; i++) {
+        int at = gui_tree_find(a->tree, k_bar[i].id);
+        if (at >= 0 && gui_rect_contains(a->tree->nodes[at].frame, ev->button.x, ev->button.y)) {
+            toggle_menu(a, k_bar[i].m);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool alt_menu_key(struct app *a, const struct gui_event *ev)
+{
+    if (!(ev->mods & GUI_MOD_ALT)) return false;
+    switch (ev->key.key) {
+    case GUI_KEY_F: toggle_menu(a, ZW_MENU_FILE); return true;
+    case GUI_KEY_E: toggle_menu(a, ZW_MENU_EDIT); return true;
+    case GUI_KEY_H: toggle_menu(a, ZW_MENU_HELP); return true;
+    default: return false;
+    }
+}
+
 static void on_key(struct app *a, const struct gui_event *ev)
 {
-    if (!ev->key.down) return;
+    if (!ev->key.down || modal_open(a)) return;
     enum gui_key k = ev->key.key;
-    if (k == GUI_KEY_F5) refresh_now(a);
+    if ((k == GUI_KEY_LEFT || k == GUI_KEY_RIGHT) && step_top_menu(a, k == GUI_KEY_RIGHT)) return;
+    if (alt_menu_key(a, ev)) return;
+    if (k == GUI_KEY_F5 || ((ev->mods & GUI_MOD_CTRL) && k == GUI_KEY_R)) refresh_now(a);
     else if ((ev->mods & GUI_MOD_CTRL) && k >= GUI_KEY_1 && k < GUI_KEY_1 + ZW_SCREEN_COUNT)
         set_screen(a, (size_t)(k - GUI_KEY_1));
-    else if ((ev->mods & GUI_MOD_ALT) && k == GUI_KEY_F) set_menu(a, ZW_MENU_FILE);
-    else if ((ev->mods & GUI_MOD_ALT) && k == GUI_KEY_E) set_menu(a, ZW_MENU_EDIT);
-    else if ((ev->mods & GUI_MOD_ALT) && k == GUI_KEY_H) set_menu(a, ZW_MENU_HELP);
 }
 
 static void on_timer(struct app *a, uint32_t id)
@@ -822,6 +874,7 @@ static void handle_event(struct app *a, const struct gui_event *ev)
     case GUI_EV_KEY: on_key(a, ev); break;
     default: break;
     }
+    if (menubar_switch_click(a, ev)) return;
     if (gui_ui_event(a->ui, ev, &act)) dispatch(a, &act);
     else if (gui_ui_context_press(a->ui, ev, "statusbar")) set_menu(a, ZW_MENU_STATUS);
     gui_window_set_cursor(a->win, gui_ui_cursor(a->ui));

@@ -133,7 +133,8 @@ static enum gui_key gpar_range_key(enum gpar_native native, uint32_t symbol)
     } ranges[] = {{GPAR_X11, 'A', 'Z', GUI_KEY_A},       {GPAR_X11, 'a', 'z', GUI_KEY_A},
                   {GPAR_X11, '0', '9', GUI_KEY_0},       {GPAR_X11, 0xffbe, 0xffc9, GUI_KEY_F1},
                   {GPAR_X11, 0xffb0, 0xffb9, GUI_KEY_0}, {GPAR_WIN32, 'A', 'Z', GUI_KEY_A},
-                  {GPAR_WIN32, '0', '9', GUI_KEY_0},     {GPAR_WIN32, 0x70, 0x7b, GUI_KEY_F1}};
+                  {GPAR_WIN32, '0', '9', GUI_KEY_0},     {GPAR_WIN32, 0x60, 0x69, GUI_KEY_0},
+                  {GPAR_WIN32, 0x70, 0x7b, GUI_KEY_F1}};
     if (native == GPAR_COCOA)
         return gpar_cocoa_key(symbol);
     for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)

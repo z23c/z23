@@ -88,6 +88,8 @@ static void contract_input(void)
     VERIFY(gpar_lookup_key(GPAR_X11, 0x123456) == GUI_KEY_NONE);
     VERIFY(gpar_lookup_key(GPAR_WIN32, 'Z') == GUI_KEY_Z);
     VERIFY(gpar_lookup_key(GPAR_COCOA, 36) == GUI_KEY_ENTER);
+    VERIFY(gpar_lookup_key(GPAR_WIN32, 0x60) == GUI_KEY_0);
+    VERIFY(gpar_lookup_key(GPAR_WIN32, 0x69) == GUI_KEY_9);
     VERIFY(gpar_button(GPAR_X11, 2) == 3);
     VERIFY(gpar_button(GPAR_X11, 99) == 0);
     struct gui_event e = gpar_key_event(GPAR_WIN32, 'A', 42, GUI_MOD_ALT, false, true);

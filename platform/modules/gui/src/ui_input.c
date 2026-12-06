@@ -352,9 +352,37 @@ static bool key_on_focus(struct gui_ui *ui, const struct gui_event *ev, struct g
     case GUI_TABLE:
         return gui_ui_table_key(ui, n, ev, out);
     case GUI_TEXT:
-        return guisp_text_key(ui, ev, n);
+        if (guisp_text_key(ui, ev, n)) return true;
+        return k == GUI_KEY_ENTER && fire_default(ui, out);
     default: return false;
     }
+}
+
+static void focus_edge(struct gui_ui *ui, int dialog, bool last)
+{
+    const struct gui_tree *t = ui->tree;
+    int count = (int)t->count;
+    for (int k = 0; k < count; k++) {
+        int i = last ? count - 1 - k : k;
+        if (interactive(&t->nodes[i]) && guisp_available(t, (uint16_t)i, dialog)) {
+            set_focus(ui, t->nodes[i].id, true);
+            return;
+        }
+    }
+}
+
+static bool popup_nav_key(struct gui_ui *ui, int dialog, enum gui_key k)
+{
+    if (dialog < 0 || !gui_ui_is_popup(&ui->tree->nodes[dialog])) return false;
+    if (k == GUI_KEY_DOWN || k == GUI_KEY_UP) {
+        focus_step(ui, k == GUI_KEY_UP);
+        return true;
+    }
+    if (k == GUI_KEY_HOME || k == GUI_KEY_END) {
+        focus_edge(ui, dialog, k == GUI_KEY_END);
+        return true;
+    }
+    return false;
 }
 
 static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_action *out)
@@ -367,6 +395,7 @@ static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_act
     }
     int dialog = open_dialog(ui->tree);
     if (k == GUI_KEY_ESCAPE && dialog >= 0) return fire(&ui->tree->nodes[dialog], out);
+    if (popup_nav_key(ui, dialog, k)) return false;
     int f = guisp_focus_target(ui, dialog);
     if (f >= 0) {
         ui->kbd_focus = true;
@@ -482,6 +511,16 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
     }
     case GUI_EV_FOCUS:
         ui->win_focused = ev->focus.gained;
+        if (!ev->focus.gained) {
+            if (ui->pressed[0]) {
+                gui_ui_mark_node(ui, ui->pressed);
+                ui->pressed[0] = 0;
+            }
+            if (ui->hover[0]) {
+                gui_ui_mark_node(ui, ui->hover);
+                ui->hover[0] = 0;
+            }
+        }
         gui_ui_mark_node(ui, ui->focus);
         return false;
     default: return false;

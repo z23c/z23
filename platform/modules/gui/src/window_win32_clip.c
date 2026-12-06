@@ -19,11 +19,23 @@ int gui_win32_utf8_to_wide(const char *s, size_t len, wchar_t *out, int cap)
 {
     if (cap < 1) return 0;
     out[0] = 0;
-    if (len > 100000 || len == 0) return 0;
+    if (!s || len > GUI_CLIP_CAP || len == 0) return 0;
     int n = MultiByteToWideChar(CP_UTF8, 0, s, (int)len, out, cap - 1);
     if (n < 0) n = 0;
     out[n] = 0;
     return n;
+}
+
+/* Windows clipboard ownership is global; clipboard history, RDP and other apps
+ * briefly lock it on WM_CLIPBOARDUPDATE right after a write. Retry briefly. */
+static bool open_clipboard_retry(HWND hwnd)
+{
+    for (int attempt = 0; attempt < 15; attempt++) {
+        if (OpenClipboard(hwnd)) return true;
+        if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+        Sleep(2);
+    }
+    return false;
 }
 
 static HGLOBAL clip_alloc(const wchar_t *wide, int n)
@@ -42,6 +54,7 @@ static HGLOBAL clip_alloc(const wchar_t *wide, int n)
 
 bool gui_win32_clip_set(void *hwnd, const char *utf8, size_t len)
 {
+    if (len > GUI_CLIP_CAP) return false;
     wchar_t *wide = zcl_malloc((len + 1) * sizeof(wchar_t), "gui_clip_wide");
     if (!wide) return false;
     int n = len ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, (int)len,
@@ -51,7 +64,7 @@ bool gui_win32_clip_set(void *hwnd, const char *utf8, size_t len)
     free(wide);
     if (!g) return false;
     bool ok = false;
-    if (OpenClipboard((HWND)hwnd)) {
+    if (open_clipboard_retry((HWND)hwnd)) {
         ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, g) != NULL;
         CloseClipboard();
     }
@@ -77,7 +90,7 @@ size_t gui_win32_clip_get(void *hwnd, char *buf, size_t cap)
     size_t out = 0;
     if (!buf || cap == 0) return 0;
     buf[0] = 0;
-    if (!OpenClipboard((HWND)hwnd)) return 0;
+    if (!open_clipboard_retry((HWND)hwnd)) return 0;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     const wchar_t *p = h ? (const wchar_t *)GlobalLock(h) : NULL;
     if (p) {
