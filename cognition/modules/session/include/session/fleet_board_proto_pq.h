@@ -22,7 +22,6 @@
 enum {
     FLEET_BOARD_PQ_PUBKEY_BYTES = ZCL_SLHDSA_SHAKE_128S_PUBLIC_KEY_SIZE,
     FLEET_BOARD_PQ_SECRET_BYTES = ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE,
-    FLEET_BOARD_PQ_SIG_BYTES = ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE,
     FLEET_BOARD_PQ_HEADER_BYTES =
         sizeof(FLEET_BOARD_POST_PQ_V1_DOMAIN) + 4u,
     FLEET_BOARD_PQ_WIRE_MAX =
@@ -49,6 +48,11 @@ struct fleet_board_post_pq {
 enum fleet_board_result fleet_board_pq_keygen(
     uint8_t public_key[FLEET_BOARD_PQ_PUBKEY_BYTES],
     uint8_t secret_key[FLEET_BOARD_PQ_SECRET_BYTES]);
+
+/* Sign a live post using the pure-PQ board wire format. */
+enum fleet_board_result fleet_board_post_sign_pq(
+    struct fleet_board_post *post,
+    const uint8_t secret[FLEET_BOARD_PQ_SECRET_BYTES]);
 
 /* Compute domain-separated pure-PQ post id:
  *   SHA3-256(FLEET_BOARD_POST_PQ_V1_DOMAIN "\0" || canonical_v2_body).

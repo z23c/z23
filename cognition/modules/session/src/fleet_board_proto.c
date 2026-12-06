@@ -6,6 +6,7 @@
  * state a caller could mistake for a post. */
 
 #include "session/fleet_board_proto.h"
+#include "session/fleet_board_proto_pq.h"
 
 #include "base/hex.h"
 #include "base/serialize_le.h"
@@ -557,7 +558,8 @@ enum fleet_board_result fleet_board_post_sign(
 {
     if (!post || !secret_seed || !host_pubkey)
         return FLEET_BOARD_ERR_ARGS;
-    if (fleet_board_crypto_policy_get() != FLEET_BOARD_CRYPTO_COMPAT)
+    if (post->pq_signature_len ||
+        fleet_board_crypto_policy_get() != FLEET_BOARD_CRYPTO_COMPAT)
         return FLEET_BOARD_ERR_SIGNATURE;
     memcpy(post->host_pubkey, host_pubkey, FLEET_BOARD_PUBKEY_BYTES);
     enum fleet_board_result r = fleet_board_post_compute_id(post, post->id);
@@ -568,6 +570,45 @@ enum fleet_board_result fleet_board_post_sign(
     ed25519_sign(post->signature, digest, sizeof(digest), secret_seed,
                  host_pubkey);
     return FLEET_BOARD_OK;
+}
+
+static void fb_attach_pq(struct fleet_board_post *post,
+                         const struct fleet_board_post_pq *pq)
+{
+    *post = pq->post;
+    memcpy(post->pq_signature, pq->pq_signature, sizeof(post->pq_signature));
+    post->pq_signature_len = sizeof(post->pq_signature);
+}
+
+enum fleet_board_result fleet_board_post_sign_pq(
+    struct fleet_board_post *post,
+    const uint8_t secret[ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE])
+{
+    if (!post || !secret)
+        return FLEET_BOARD_ERR_ARGS;
+    struct fleet_board_post_pq pq = {.post = *post};
+    enum fleet_board_result r =
+        fleet_board_post_pq_sign(&pq, secret, secret + FLEET_BOARD_PQ_PUBKEY_BYTES);
+    if (r == FLEET_BOARD_OK)
+        fb_attach_pq(post, &pq);
+    return r;
+}
+
+static enum fleet_board_result fb_unpack_pq(const struct fleet_board_post *post,
+                                            struct fleet_board_post_pq *pq)
+{
+    if (post->pq_signature_len != sizeof(post->pq_signature))
+        return FLEET_BOARD_ERR_SIGNATURE;
+    pq->post = *post;
+    memcpy(pq->pq_signature, post->pq_signature, sizeof(pq->pq_signature));
+    return FLEET_BOARD_OK;
+}
+
+static enum fleet_board_result fb_verify_pq(const struct fleet_board_post *post)
+{
+    struct fleet_board_post_pq pq;
+    enum fleet_board_result r = fb_unpack_pq(post, &pq);
+    return r == FLEET_BOARD_OK ? fleet_board_post_pq_verify(&pq) : r;
 }
 
 /* Verify an already-computed identity without re-encoding the body. */
@@ -591,6 +632,8 @@ enum fleet_board_result fleet_board_post_verify(
 {
     if (!post)
         return FLEET_BOARD_ERR_ARGS;
+    if (post->pq_signature_len)
+        return fb_verify_pq(post);
     if (fleet_board_crypto_policy_get() != FLEET_BOARD_CRYPTO_COMPAT)
         return FLEET_BOARD_ERR_SIGNATURE;
     uint8_t id[32];
@@ -620,12 +663,28 @@ enum fleet_board_result fleet_board_post_check_time(
     return FLEET_BOARD_OK;
 }
 
+static enum fleet_board_result fb_encode_pq(
+    const struct fleet_board_post *post, uint8_t *out, size_t cap,
+    size_t *len, bool framed)
+{
+    struct fleet_board_post_pq pq;
+    enum fleet_board_result r = fb_unpack_pq(post, &pq);
+    if (r != FLEET_BOARD_OK) {
+        *len = 0;
+        return r;
+    }
+    return framed ? fleet_board_frame_encode_pq_post(&pq, out, cap, len)
+                  : fleet_board_post_pq_encode(&pq, out, cap, len);
+}
+
 enum fleet_board_result fleet_board_post_encode(
     const struct fleet_board_post *post, uint8_t *out, size_t out_capacity,
     size_t *out_len)
 {
     if (!post || !out_len)
         return FLEET_BOARD_ERR_ARGS;
+    if (post->pq_signature_len)
+        return fb_encode_pq(post, out, out_capacity, out_len, false);
     size_t body_len = 0;
     enum fleet_board_result r =
         fleet_board_post_canonical(post, out, out_capacity, &body_len);
@@ -787,13 +846,9 @@ static enum fleet_board_result fb_decode_post_self_check(
     return FLEET_BOARD_OK;
 }
 
-enum fleet_board_result fleet_board_post_decode(
+static enum fleet_board_result fb_decode_legacy(
     const uint8_t *wire, size_t wire_len, struct fleet_board_post *out)
 {
-    if (!wire || !out)
-        return FLEET_BOARD_ERR_ARGS;
-    memset(out, 0, sizeof(*out));
-
     struct fb_reader r = {.p = wire, .len = wire_len};
     bool v2 = false;
     enum fleet_board_result dom = fb_decode_post_domain(&r, out, &v2);
@@ -813,6 +868,25 @@ enum fleet_board_result fleet_board_post_decode(
     }
 
     return fb_decode_post_self_check(out);
+}
+
+enum fleet_board_result fleet_board_post_decode(
+    const uint8_t *wire, size_t wire_len, struct fleet_board_post *out)
+{
+    if (!out)
+        return FLEET_BOARD_ERR_ARGS;
+    memset(out, 0, sizeof(*out));
+    if (!wire)
+        return FLEET_BOARD_ERR_ARGS;
+    if (wire_len < sizeof(FLEET_BOARD_POST_PQ_V1_DOMAIN) ||
+        memcmp(wire, FLEET_BOARD_POST_PQ_V1_DOMAIN,
+               sizeof(FLEET_BOARD_POST_PQ_V1_DOMAIN)) != 0)
+        return fb_decode_legacy(wire, wire_len, out);
+    struct fleet_board_post_pq pq;
+    enum fleet_board_result r = fleet_board_post_pq_decode(wire, wire_len, &pq);
+    if (r == FLEET_BOARD_OK)
+        fb_attach_pq(out, &pq);
+    return r;
 }
 
 /* ── frames ─────────────────────────────────────────────────────────── */
@@ -896,6 +970,8 @@ enum fleet_board_result fleet_board_frame_encode_post(
 {
     if (!post || !out || !out_len)
         return FLEET_BOARD_ERR_ARGS;
+    if (post->pq_signature_len)
+        return fb_encode_pq(post, out, out_capacity, out_len, true);
     if (out_capacity < FLEET_BOARD_FRAME_MAGIC_BYTES + 1)
         return FLEET_BOARD_ERR_CAPACITY;
     memcpy(out, FLEET_BOARD_FRAME_MAGIC, FLEET_BOARD_FRAME_MAGIC_BYTES);
@@ -914,10 +990,17 @@ enum fleet_board_result fleet_board_frame_decode_post(
     if (!wire || !out)
         return FLEET_BOARD_ERR_ARGS;
     memset(out, 0, sizeof(*out));
-    if (fleet_board_frame_type(wire, wire_len) != FLEET_BOARD_FRAME_POST)
-        return FLEET_BOARD_ERR_KIND;
-    size_t header = FLEET_BOARD_FRAME_MAGIC_BYTES + 1;
-    return fleet_board_post_decode(wire + header, wire_len - header, out);
+    if (!fleet_board_frame_is_pq(wire, wire_len)) {
+        if (fleet_board_frame_type(wire, wire_len) != FLEET_BOARD_FRAME_POST)
+            return FLEET_BOARD_ERR_KIND;
+        size_t header = FLEET_BOARD_FRAME_MAGIC_BYTES + 1;
+        return fb_decode_legacy(wire + header, wire_len - header, out);
+    }
+    struct fleet_board_post_pq pq;
+    enum fleet_board_result r = fleet_board_frame_decode_pq_post(wire, wire_len, &pq);
+    if (r == FLEET_BOARD_OK)
+        fb_attach_pq(out, &pq);
+    return r;
 }
 
 void fleet_board_chain_step(const uint8_t previous[32], const uint8_t id[32],

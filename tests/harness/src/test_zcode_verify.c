@@ -4173,6 +4173,93 @@ static int zc_rejections(const char *datadir)
     return failures;
 }
 
+static bool zc_pq_fixture(const char *store, const char *root_hex,
+    const struct vcs_package_build_receipt *receipt, char sidecar[4400])
+{
+    uint8_t seed[72] = {1}, pk[48], sk[96], builder[48], builder_sk[96];
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof(seed),
+        pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    seed[0] = 2;
+    ok = ok && zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof(seed),
+        builder, sizeof(builder), builder_sk, sizeof(builder_sk)) == ZCL_SLHDSA_OK;
+    struct vcs_package_reproduce_pq claim = {.reproduced_at_unix = 1};
+    memcpy(claim.source_root, receipt->package_root, 32);
+    memcpy(claim.recipe_root, receipt->recipe_root, 32);
+    memcpy(claim.artifact_sha3, receipt->outputs[0].sha3, 32);
+    memcpy(claim.reproducer_pk, pk, sizeof(pk));
+    memcpy(claim.builder_pk, builder, sizeof(builder));
+    claim.artifact_bytes = receipt->outputs[0].bytes;
+    strcpy(claim.target_triple, "test-native"); strcpy(claim.package_name, "alice/addpkg");
+    uint8_t wire[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN]; size_t n = 0;
+    ok = ok && vcs_package_reproduce_pq_sign(&claim, sk, sizeof(sk), wire,
+        sizeof(wire), &n) == VCS_PACKAGE_REPRODUCE_PQ_OK;
+    char path[4400]; snprintf(path, sizeof(path), "%s/pq/reproductions", store);
+    ok = ok && zv_mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/pq/reproducer.pk", store);
+    ok = ok && zv_write_file(path, pk, sizeof(pk), 0600);
+    snprintf(path, sizeof(path), "%s/pq/builder.pk", store);
+    ok = ok && zv_write_file(path, builder, sizeof(builder), 0600);
+    snprintf(path, sizeof(path), "%s/pq/reproducer.sk", store);
+    ok = ok && zv_write_file(path, sk, sizeof(sk), 0600);
+    snprintf(sidecar, 4400, "%s/pq/reproductions/%s.pq", store, root_hex);
+    ok = ok && zv_write_file(sidecar, wire, n, 0600);
+    memory_cleanse(sk, sizeof(sk)); memory_cleanse(builder_sk, sizeof(builder_sk));
+    return ok;
+}
+static int zc_pq_readonly_checks(const char *datadir, const char *store,
+    const char *root_hex, const char *sidecar)
+{
+    int failures = 0; struct zv_cmd c;
+    zc_run_verify(&c, datadir, root_hex);
+    const struct json_value *repro = json_get(&c.reply.data, "reproduction");
+    ZV_CHECK("command: an independently pinned PQ claim verifies against the identified receipt",
+        c.reply.status == ZCL_COMMAND_STATUS_PASSED && repro && json_get_bool(json_get(repro, "reproduced")));
+    zv_cmd_free(&c);
+    uint8_t wire[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + 1u]; size_t n = 0;
+    bool ready = zv_read_file(sidecar, wire, sizeof(wire), &n) &&
+        n == VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN;
+    if (ready) wire[n - 1] ^= 1;
+    ZV_CHECK("command: PQ signature tamper fixture persists", ready && zv_write_file(sidecar, wire, n, 0600));
+    zc_run_verify(&c, datadir, root_hex);
+    ZV_CHECK("command: tampered present PQ reproduction refuses the legacy reproduced headline",
+        !strcmp(c.reply.error.code, "PQ_REPRO_INVALID") && !c.reply.error.mutated);
+    zv_cmd_free(&c);
+    char marker[4400]; snprintf(marker, sizeof(marker), "%s/pq/reproduce-sign", store);
+    ZV_CHECK("command: signing opt-in fixture persists", zv_write_file(marker, "1", 1, 0600) && unlink(sidecar) == 0);
+    zc_run_verify(&c, datadir, root_hex);
+    struct stat st;
+    ZV_CHECK("command: read-only verify never signs even with consent and a usable secret",
+        !strcmp(c.reply.error.code, "PQ_REPRO_INVALID") && !c.reply.error.mutated && lstat(sidecar, &st) != 0 && errno == ENOENT);
+    zv_cmd_free(&c);
+    ZV_CHECK("command: signing opt-in cleanup", unlink(marker) == 0);
+    char release[4400]; snprintf(release, sizeof(release), "%s/releases/%s.pq", store, root_hex);
+    ZV_CHECK("command: malformed release sidecar persists", zv_write_file(release, "x", 1, 0600));
+    zc_run_verify(&c, datadir, root_hex);
+    ZV_CHECK("command: a present malformed PQ release refuses legacy quorum acceptance",
+        !strcmp(c.reply.error.code, "PQ_RELEASE_INVALID") && !c.reply.error.mutated);
+    zv_cmd_free(&c);
+    ZV_CHECK("command: release sidecar cleanup", unlink(release) == 0);
+    return failures;
+}
+static int zc_pq_command(const char *datadir, const char *store, const char *root_hex,
+    const struct vcs_package_build_receipt *first, const struct vcs_package_build_receipt *second)
+{
+    int failures = 0;
+    char receipts[4400], saved[4400], sidecar[4400];
+    snprintf(receipts, sizeof(receipts), "%s/receipts", store);
+    snprintf(saved, sizeof(saved), "%s/receipts-pq-test-saved", store);
+    struct vcs_package_build_receipt a = *first, b = *second;
+    a.output_count = 1; b.output_count = 1;
+    bool moved = rename(receipts, saved) == 0;
+    bool ready = moved && zv_store_receipt(receipts, &a) && zv_store_receipt(receipts, &b) &&
+        zc_pq_fixture(store, root_hex, &a, sidecar);
+    ZV_CHECK("command: isolated single-artifact PQ verification fixture", ready);
+    if (ready) failures += zc_pq_readonly_checks(datadir, store, root_hex, sidecar);
+    zv_rm_rf(receipts);
+    ZV_CHECK("command: original multi-output receipt evidence restored", moved && rename(saved, receipts) == 0);
+    return failures;
+}
+
 static int zc_repro_ok(const char *datadir, const char *store,
                        const char *root_hex,
                        const uint8_t package_root[32],
@@ -4215,6 +4302,7 @@ static int zc_repro_ok(const char *datadir, const char *store,
              json_get_int(json_get(repro, "distinct_toolchains")) == 2 &&
              json_get_bool(json_get(repro, "cross_toolchain")));
     zv_cmd_free(&c);
+    failures += zc_pq_command(datadir, store, root_hex, &r1, &r2);
     return failures;
 }
 

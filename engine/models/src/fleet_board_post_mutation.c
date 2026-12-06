@@ -55,7 +55,7 @@ static enum fleet_board_wiki_write_status wiki_write_replay(
     struct db_fleet_board_post *out)
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     qb_where_text(&q, QB_C_fleet_board_posts_receipt, QB_EQ, post->receipt);
     qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, post->host_pubkey, 32);
@@ -100,7 +100,7 @@ static enum fleet_board_wiki_write_status wiki_write_review_head(
     struct node_db *ndb, const struct fleet_board_post *post, const uint8_t *expected)
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     qb_where_blob(&q, QB_C_fleet_board_posts_ref, QB_EQ, post->ref, 32);
     qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, post->host_pubkey, 32);
@@ -143,7 +143,7 @@ static enum fleet_board_wiki_write_status wiki_write_head(
     const uint8_t *expected)
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     struct json_value review;
     enum fleet_wiki_review_status kind = fleet_wiki_review_parse(post->text, post->text_len, &review, NULL);
@@ -214,7 +214,7 @@ static enum fleet_board_wiki_write_status wiki_write_transaction(
     /* Read back the exact canonical row before committing; this also catches
      * an insertion/readback error without publishing partial success. */
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_EQ, post->id, 32);
     bool found;
     status = wiki_write_row(ndb, &q, out, true, &found);

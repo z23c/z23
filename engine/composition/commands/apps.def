@@ -688,7 +688,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_RESULT_BUDGET,
     "app,share,copy,friend,file,z23share,sign,fingerprint",
     "zcl.app_share_copy.input.v1", "zcl.app_share_copy.v1",
-    "copy,datadir,output,day,plan_id,confirm", "copy",
+    "copy,datadir,output,day,plan_id,confirm,pq_release", "copy",
     "z23 app share skycombat-1",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

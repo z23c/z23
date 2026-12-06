@@ -86,7 +86,7 @@ static bool cr_bool_key(const char *key)
         "verbose",           "details",           "confirm",
         "enabled",           "relink_generation", "wait_for_edit",
         "all",               "allow_high_fees",   "exact",
-        "restore",           "release",           "once", "require_pq",
+        "restore",           "release",           "once", "require_pq", "pq_release",
         "dry_run",           "include_markdown",      "require_existing_watcher", "require_ready", "allow_external",
         "runner_ok_only",    "dedupe",            "route_only",
         "route-only",        "explain",

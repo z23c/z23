@@ -33,6 +33,7 @@ struct node_db_status {
 struct node_db {
     sqlite3 *db;
     bool open;
+    bool board_pq_storage;
     char path[1024];
 
     /* Prepared statements cached for hot paths */

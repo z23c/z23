@@ -72,6 +72,34 @@
 #define PACKAGE_LIFECYCLE_RULE_MAX 63u
 #define PACKAGE_LIFECYCLE_DETAIL_MAX 191u
 
+/* Optional PQ transition policy lives in owner-controlled zcode/pq/.
+ * A present required marker makes release verification require
+ * releases/<root>.pq and publisher.pk (48 raw bytes). No key is learned
+ * from an envelope. Legacy envelopes and content checks still apply.
+ * Signing uses publisher.sk (96 raw bytes), never generates an identity,
+ * and returns a detached release claim; transport remains version 1.
+ * Caller must convey the .pq file and the publisher pin independently.
+ * Reproduction checks pq/reproductions/<root>.pq against the actual rebuild,
+ * reproducer.pk and builder.pk (distinct, independently installed keys).
+ * With reproduce-sign present, a missing reproduction claim
+ * is signed with owner-private reproducer.sk; an existing claim is always
+ * verified, never repaired. Only single-artifact packages are supported.
+ * These are transition checks; legacy ECC verification still runs. Key
+ * inequality alone supplies no claim of separate hardware or operators. */
+struct zcl_result package_lifecycle_pq_publisher(
+    const char *datadir, uint8_t publisher_pk[48]);
+struct zcl_result package_lifecycle_pq_release_sign(
+    const char *datadir, const uint8_t root[32], const uint8_t publisher_pin[48],
+    uint8_t *wire, size_t wire_cap, size_t *wire_len);
+
+/* Read-only PQ policy checks. These never create/sign a claim, including
+ * when reproduce-sign is enabled. A NULL reference_id permits only stores
+ * with no active PQ reproduction policy and no existing PQ claim. */
+struct zcl_result package_lifecycle_pq_release_check(
+    const char *datadir, const uint8_t root[32]);
+struct zcl_result package_lifecycle_pq_reproduction_check(
+    const char *datadir, const uint8_t root[32], const uint8_t *reference_id);
+
 struct package_lifecycle_step {
     uint8_t root[32];
     char name[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];

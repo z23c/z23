@@ -108,7 +108,7 @@ int db_fleet_board_inbox_scan(struct node_db *ndb, int64_t now,
         return -1;
     *scanned_out = iq->after;
     struct qb q, sub, mail;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_arrival, QB_GT, iq->after);
     fleet_board_where_discoverable(&q, now);
     qb_where_text(&q, QB_C_fleet_board_posts_agent, QB_NE, iq->agent);

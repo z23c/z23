@@ -584,6 +584,16 @@ static struct zcl_result pkgl_reproduce_run(
     if (!r.ok)
         return r;
 
+    struct vcs_package_build_receipt pq_receipt;
+    if (vcs_package_build_parse(wire, wire_len, &pq_receipt) != VCS_PACKAGE_BUILD_OK)
+        r = ZCL_ERR(-1, "PQ_REPRO_INVALID: rebuild receipt cannot be parsed");
+    else
+        r = pkgl_verify_pq_reproduction(ctx, &pq_receipt, release->name);
+    if (!r.ok) {
+        free(wire);
+        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.work), "failed reproduce work removed");
+        return pkgl_reproduce_refused(out, "pq-reproduction-invalid", r);
+    }
     return pkgl_reproduce_file_receipt(ctx, &p, rebuild_id, wire, wire_len,
                                        out);
 }

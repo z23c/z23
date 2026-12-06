@@ -73,7 +73,7 @@ static int board_wiki_rows(struct node_db *ndb,
                            struct board_wiki_row *rows)
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ,
                   post->host_pubkey, 32);
     qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_EQ, post->scope);
@@ -204,7 +204,7 @@ bool fleet_board_wiki_bytes_fit(struct node_db *ndb, int64_t body_bytes)
     struct qb q;
     int64_t bytes = 0;
     qb_select(&q, QB_T_fleet_board_posts);
-    qb_select_agg(&q, QB_SUM, QB_C_fleet_board_posts_body_bytes, true);
+    qb_select_agg(&q, QB_SUM, fleet_board_stored_bytes_column(ndb), true);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ,
                  FLEET_BOARD_KIND_WIKI);
     if (!fleet_board_aggregate_checked(ndb, &q, &bytes)) {
@@ -293,7 +293,7 @@ enum fleet_board_lookup_status db_fleet_board_wiki_lookup_checked(
 {
     if (!ndb || !ndb->open || !id || !out) return FLEET_BOARD_LOOKUP_ERROR;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_EQ, id, 32);
     wiki_view_where(&q, view);
     return fleet_board_lookup_query_checked(ndb, &q, out);
@@ -339,7 +339,7 @@ static enum fleet_wiki_query_status board_wiki_query_latest(
 {
     *found = false;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     wiki_view_where(&q, view);
     if (author) qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, author, 32);
@@ -653,7 +653,7 @@ bool db_fleet_board_wiki_reviews_in(struct node_db *ndb,
     *count = 0; *more = false;
     memcpy(next, after, 32);
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     qb_where_blob(&q, QB_C_fleet_board_posts_ref, QB_EQ, target, 32);
     qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_EQ, fleet_wiki_view_scope(view));
@@ -717,7 +717,7 @@ static bool review_graph_load(struct node_db *ndb, const struct fleet_board_post
     struct db_fleet_board_post *rows, size_t *count, unsigned *verified)
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     qb_where_blob(&q, QB_C_fleet_board_posts_ref, QB_EQ, post->ref, 32);
     qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, post->host_pubkey, 32);
@@ -816,7 +816,7 @@ bool db_fleet_board_wiki_read_in(struct node_db *ndb, enum fleet_wiki_view view,
     if (!ndb || !ndb->open || !out || !fleet_board_slug_valid(slug))
         return false; // raw-return-ok:absent-page-is-not-an-error
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ,
                  FLEET_BOARD_KIND_WIKI);
     wiki_view_where(&q, view);
@@ -854,7 +854,7 @@ int db_fleet_board_wiki_history_in(struct node_db *ndb,
     if (max > FLEET_BOARD_LIST_MAX)
         max = FLEET_BOARD_LIST_MAX;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ, FLEET_BOARD_KIND_WIKI);
     wiki_view_where(&q, view);
     qb_where_text(&q, QB_C_fleet_board_posts_slug, QB_EQ, slug);

@@ -89,6 +89,7 @@
 #include "json/json.h"
 #include "platform/path_compat.h"
 #include "services/zcode_package_view_service.h"
+#include "services/package_lifecycle.h"
 #include "platform/time_compat.h"
 #include "vcs/package_attest.h"
 #include "vcs/package_attest_transport.h"
@@ -1874,6 +1875,41 @@ static bool zc_verify_release_binding(const struct vcs_package_release *release,
     return strcmp(actual, index_id) == 0 && memcmp(release->package_root, root, 32) == 0;
 }
 
+static bool zc_verify_pq_result(struct zcl_result r,
+    struct zcl_command_reply *reply, const char *code, const char *evidence)
+{
+    if (r.ok) return true;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+        ZCL_COMMAND_EXIT_INVALID, code, "execute", false, false,
+        r.message, evidence);
+    return false;
+}
+static bool zc_verify_release_read(const char *path,
+    const uint8_t root[32], const char *id_hex, struct vcs_package_release *release,
+    uint8_t release_id[32], struct zcl_command_reply *reply)
+{
+    uint8_t *wire = NULL; size_t n = 0;
+    bool ok = zc_read_object(path, VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES, &wire, &n) &&
+        vcs_package_release_parse(wire, n, release) == VCS_PACKAGE_RELEASE_OK &&
+        zc_verify_release_binding(release, root, id_hex, release_id);
+    free(wire);
+    if (!ok)
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INTERNAL, "RELEASE_READ", "execute", false, false,
+            "the persisted release is unreadable or does not match its indexed identity", id_hex);
+    return ok;
+}
+static bool zc_verify_pq_reproduction(const char *datadir,
+    const uint8_t root[32], const struct vcs_reproduce_report *repro,
+    struct zcl_command_reply *reply)
+{
+    const uint8_t *reference = NULL;
+    for (size_t i = 0; i < repro->row_count; ++i)
+        if (repro->rows[i].reference) { reference = repro->rows[i].receipt_id; break; }
+    return zc_verify_pq_result(package_lifecycle_pq_reproduction_check(
+        datadir, root, reference), reply, "PQ_REPRO_INVALID", "zcode.package.verify");
+}
+
 void zcl_native_handle_zcode_package_verify(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -1930,32 +1966,11 @@ void zcl_native_handle_zcode_package_verify(
     char release_id_hex[65];
     snprintf(release_id_hex, sizeof(release_id_hex), "%s", e->release_id_hex);
     vcs_package_index_free(index);
-    uint8_t *release_wire = NULL;
-    size_t release_wire_len = 0;
     struct vcs_package_release release;
-    if (!zc_read_object(path, VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES,
-                        &release_wire, &release_wire_len) ||
-        vcs_package_release_parse(release_wire, release_wire_len,
-                                  &release) != VCS_PACKAGE_RELEASE_OK) {
-        free(release_wire);
-        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
-                               ZCL_COMMAND_EXIT_INTERNAL, "RELEASE_READ",
-                               "execute", false, false,
-                               "the persisted release envelope is unreadable",
-                               release_id_hex);
-        return;
-    }
-    free(release_wire);
-
     uint8_t release_id[32];
-    if (!zc_verify_release_binding(&release, root, release_id_hex, release_id)) {
-        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
-                               ZCL_COMMAND_EXIT_INTERNAL, "RELEASE_READ",
-                               "execute", false, false,
-                               "the indexed release does not match its envelope",
-                               release_id_hex);
-        return;
-    }
+    if (!zc_verify_release_read(path, root, release_id_hex, &release, release_id, reply)) return;
+    if (!zc_verify_pq_result(package_lifecycle_pq_release_check(datadir, root),
+        reply, "PQ_RELEASE_INVALID", root_hex)) return;
 
     /* The approved-verifier allowlist: explicit local configuration, never
      * the network. A missing/unloadable file means NO quorum is possible —
@@ -2011,6 +2026,7 @@ void zcl_native_handle_zcode_package_verify(
     struct vcs_reproduce_report repro;
     bool repro_scanned =
         vcs_package_reproduce_scan(path, root, release.recipe_root, &repro);
+    if (!zc_verify_pq_reproduction(datadir, root, &repro, reply)) return;
 
     (void)json_push_kv_str(&reply->data, "name", name);
     (void)json_push_kv_str(&reply->data, "semver", semver);

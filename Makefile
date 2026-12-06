@@ -2539,6 +2539,8 @@ NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED = $(and $(filter Linux,$(ZCL_HOST_OS)),$(i
 # Filter the node source list so archive members retain their link order.
 WIKI_RUNTIME_ARCHIVE_SRCS = tools/dev/wiki_runtime.c \
     cognition/modules/session/src/fleet_board_proto.c engine/models/src/database_lifetime.c \
+    cognition/modules/session/src/fleet_board_proto_pq.c \
+    $(addprefix platform/modules/slhdsa/src/,hash.c fors.c wots.c tree.c params.c slhdsa.c) \
     core/chainparams/src/chainparams.c core/chainparams/src/chainparamsbase.c core/modules/core/src/random.c \
     core/consensus/src/upgrades.c core/params/src/upgrades.c core/math/src/uint256.c \
     $(addprefix core/modules/crypto/src/,ed25519.c random_secret.c sha512.c) \

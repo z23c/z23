@@ -21,15 +21,11 @@
 #include "models/fleet_board_post.h"
 #include "platform/time_compat.h"
 #include "rpc/server.h"
-#include "session/fleet_board_proto.h"
+#include "session/fleet_board_proto_pq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* ZFB1 magic + type byte + one canonical body + signature. */
-#define FBI_FRAME_MAX (FLEET_BOARD_FRAME_MAGIC_BYTES + 1u + \
-                       FLEET_BOARD_BODY_MAX + FLEET_BOARD_SIG_BYTES)
 
 static const char *fbi_frame_hex(const struct json_value *params)
 {
@@ -101,7 +97,7 @@ static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
     }
     const char *hex = fbi_frame_hex(params);
     size_t chars = hex ? strlen(hex) : 0;
-    if (!hex || (chars & 1u) || chars / 2u > FBI_FRAME_MAX) {
+    if (!hex || (chars & 1u) || chars / 2u > FLEET_BOARD_FRAME_PQ_MAX) {
         fb_error(result, "BAD_FRAME",
                  "one raw signed post frame as bounded hex is required");
         return true;

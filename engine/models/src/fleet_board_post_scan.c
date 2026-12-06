@@ -3,8 +3,8 @@
  * Fleet board store: the whole-table scans that page or enumerate rows rather
  * than find one — the FLEET-scope page the paired pull serves, the bare lines
  * under one fleet agent, and the list of keys this node is storing posts from.
- * See models/fleet_board_post.h. Rows are read through the shared row reader in
- * fleet_board_post.c, so every row handed on here verified again first; the bare
+ * See models/fleet_board_post.h. Rows are read through the shared row reader below,
+ * so every row handed on here verified again first; the bare
  * lines are the one exception, and their caller reads a row by id to act on it.
  *
  * ar-validate-skip:read-only-scans — this file never writes a row; every
@@ -16,11 +16,82 @@
 #include "base/safe_alloc.h"
 #include "models/activerecord.h"
 #include "models/query_builder.h"
+#include "models/model_fields.h"
+#include "models/def/fleet_board_post_fields.def"
 #include "util/log_macros.h"
 #include "util/ar_step_readonly.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+/* The stored projection and the row reader are BOTH derived from the one
+ * field list, so the query builder's column order and the read indices
+ * cannot drift apart. */
+#define FB_QB_COLUMN(kind, col, member, extra) \
+    ZCL_MF_CAT(QB_C_fleet_board_posts_, col),
+static const enum qb_column k_board_cols[] = {
+    ZCL_MODEL_EXPAND(FB_QB_COLUMN, FLEET_BOARD_POST_FIELDS)
+};
+#define BOARD_NCOLS (sizeof(k_board_cols) / sizeof(k_board_cols[0]))
+
+ZCL_MODEL_READ_ROW_FN(board_read_row, struct db_fleet_board_post,
+                      FLEET_BOARD_POST_FIELDS)
+
+static bool board_read_pq_signature(sqlite3_stmt *s, struct fleet_board_post *post)
+{
+    const int col = (int)BOARD_NCOLS;
+    if (sqlite3_column_count(s) == col || sqlite3_column_type(s, col) == SQLITE_NULL)
+        return true;
+    if (sqlite3_column_type(s, col) != SQLITE_BLOB ||
+        sqlite3_column_bytes(s, col) != FLEET_BOARD_PQ_SIG_BYTES)
+        return false;
+    const void *sig = sqlite3_column_blob(s, col);
+    if (!sig)
+        return false;
+    memcpy(post->pq_signature, sig, sizeof(post->pq_signature));
+    post->pq_signature_len = sizeof(post->pq_signature);
+    return post->scope == FLEET_BOARD_SCOPE_PUBLIC;
+}
+
+bool fleet_board_row_read(sqlite3_stmt *s, struct db_fleet_board_post *out)
+{
+    board_read_row(out, s);
+    /* text_len is the exact SIGNED byte count, so it is re-derived from the
+     * bytes that came back rather than stored a second time and trusted. */
+    out->post.text_len = (uint32_t)strlen(out->post.text);
+
+    /* Stored bytes remain inert until both their canonical id and signature
+     * verify again. A corrupted row is logged, zeroed, and refused to every
+     * read caller. */
+    enum fleet_board_result verified = board_read_pq_signature(s, &out->post)
+        ? fleet_board_post_verify(&out->post) : FLEET_BOARD_ERR_SIGNATURE;
+    if (verified != FLEET_BOARD_OK) {
+        LOG_WARN("fleet.board",
+                 "stored post seq=%lld failed read verification: %s",
+                 (long long)out->seq, fleet_board_result_string(verified));
+        /* The arrival number is this node's own bookkeeping, not post
+         * content: kept so a page walk can step past the row. */
+        int64_t arrival = out->arrival;
+        memset(out, 0, sizeof(*out));
+        out->arrival = arrival;
+        return false;
+    }
+    return true;
+}
+
+void fleet_board_select_row(struct qb *q, const struct node_db *ndb)
+{
+    qb_select(q, QB_T_fleet_board_posts);
+    qb_select_columns(q, k_board_cols, BOARD_NCOLS);
+    if (ndb->board_pq_storage)
+        qb_select_column(q, QB_C_fleet_board_posts_pq_signature);
+}
+
+enum qb_column fleet_board_stored_bytes_column(const struct node_db *ndb)
+{
+    return ndb->board_pq_storage ? QB_C_fleet_board_posts_stored_bytes
+                                : QB_C_fleet_board_posts_body_bytes;
+}
 
 /* Step the prepared page, handing each verified row to `visit`. A row that
  * no longer verifies is logged by fleet_board_row_read and consumed without
@@ -58,7 +129,7 @@ int db_fleet_board_fleet_after(struct node_db *ndb, int64_t now,
         return -1;
     *scanned_out = after_arrival;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_int(&q, QB_C_fleet_board_posts_arrival, QB_GT, after_arrival);
     qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_EQ,
                  FLEET_BOARD_SCOPE_FLEET);
@@ -92,7 +163,7 @@ bool db_fleet_board_fleet_newest_of_agent(struct node_db *ndb, int64_t now,
     if (!ndb || !ndb->open || !agent || !out)
         return false;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_text(&q, QB_C_fleet_board_posts_agent, QB_EQ, agent);
     qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_EQ,
                  FLEET_BOARD_SCOPE_FLEET);
@@ -190,7 +261,7 @@ bool db_fleet_board_copy_near(struct node_db *ndb,
 static bool board_host_verifies(struct node_db *ndb, const uint8_t key[32])
 {
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, key, 32);
     qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_NE,
                  FLEET_BOARD_SCOPE_PUBLIC);
@@ -313,7 +384,7 @@ int db_fleet_board_list_page(struct node_db *ndb,
     if (max > FLEET_BOARD_LIST_MAX)
         max = FLEET_BOARD_LIST_MAX;
     struct qb q, sub;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     board_apply_filter(&q, filter, now, &sub);
     if (filter && filter->after_set) {
         qb_order_by(&q, QB_C_fleet_board_posts_arrival, QB_ASC);

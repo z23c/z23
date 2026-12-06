@@ -688,6 +688,7 @@ struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
         return ZCL_ERR(-1, "null argument verifying a package");
     if (rule_out && rule_cap)
         rule_out[0] = '\0';
+    ZCL_CHECK(pkgl_verify_pq_release(ctx, root, rule_out, rule_cap));
     char hex[65];
     zcl_hex_encode(root, 32, hex);
 

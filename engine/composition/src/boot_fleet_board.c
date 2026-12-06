@@ -2,6 +2,7 @@
  * The only net-to-fleet-board adapter; see config/boot_fleet_board.h. */
 
 #include "config/boot_fleet_board.h"
+#include "session/fleet_board_proto_pq.h"
 #include "session/fleet_wiki_entry.h"
 
 #include "config/boot_fleet_roster.h"
@@ -15,6 +16,7 @@
 #include "net/net.h"
 #include "net/peer_scoring.h"
 #include "platform/time_compat.h"
+#include "platform/private_file.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
 #include "vcs/zcode_dht_identity.h"
@@ -22,6 +24,7 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static zcl_mutex_t s_lock;
@@ -83,6 +86,9 @@ static void fleet_board_lock(void)
 
 void boot_fleet_board_wire(struct boot_svc_ctx *svc)
 {
+    const char *require_pq = getenv("ZCL_FLEET_BOARD_REQUIRE_PQ");
+    if (require_pq)
+        fleet_board_crypto_policy_set(FLEET_BOARD_CRYPTO_PQ_ONLY);
     fleet_board_lock();
     memory_cleanse(s_seed, sizeof(s_seed));
     memset(s_pubkey, 0, sizeof(s_pubkey));
@@ -664,8 +670,7 @@ static void fleet_board_handle_get(struct msg_processor *mp,
             continue;
         if (row.post.scope == FLEET_BOARD_SCOPE_FLEET)
             continue;
-        uint8_t frame[FLEET_BOARD_FRAME_MAGIC_BYTES + 1 +
-                      FLEET_BOARD_BODY_MAX + FLEET_BOARD_SIG_BYTES];
+        uint8_t frame[FLEET_BOARD_FRAME_PQ_MAX];
         size_t frame_len = 0;
         if (fleet_board_frame_encode_post(&row.post, frame, sizeof(frame),
                                           &frame_len) != FLEET_BOARD_OK)
@@ -812,7 +817,8 @@ bool boot_fleet_board_frame(struct msg_processor *mp, struct p2p_node *node,
                             void *ctx)
 {
     (void)ctx;
-    if (!fleet_board_frame_is_board(payload, payload_len))
+    bool pq = fleet_board_frame_is_pq(payload, payload_len);
+    if (!pq && !fleet_board_frame_is_board(payload, payload_len))
         return false;
     if (!mp || !node)
         return true;
@@ -828,7 +834,8 @@ bool boot_fleet_board_frame(struct msg_processor *mp, struct p2p_node *node,
     if (!ndb)
         return true;    /* store not open: the board is quiet, not broken */
 
-    uint8_t type = fleet_board_frame_type(payload, payload_len);
+    uint8_t type = pq ? FLEET_BOARD_FRAME_POST
+                      : fleet_board_frame_type(payload, payload_len);
     if (type == FLEET_BOARD_FRAME_INV || type == FLEET_BOARD_FRAME_GET) {
         uint8_t ids[FLEET_BOARD_FRAME_IDS_MAX][32];
         size_t count = 0;
@@ -878,8 +885,10 @@ void boot_fleet_board_announce(const uint8_t id[32])
     msg_processor_flood_message(mp, "zpkgswm", frame, frame_len);
 }
 
-static enum fleet_board_result fleet_board_sign_local(struct fleet_board_post *post)
+static enum fleet_board_result fleet_board_sign_legacy(struct fleet_board_post *post)
 {
+    if (fleet_board_crypto_policy_get() == FLEET_BOARD_CRYPTO_PQ_ONLY)
+        return FLEET_BOARD_ERR_SIGNATURE;
     uint8_t seed[32], pubkey[32];
     char why[256];
     if (!boot_fleet_board_identity(seed, pubkey, why, sizeof(why))) {
@@ -887,8 +896,47 @@ static enum fleet_board_result fleet_board_sign_local(struct fleet_board_post *p
         return FLEET_BOARD_ERR_SIGNATURE;
     }
     enum fleet_board_result r = fleet_board_post_sign(post, seed, pubkey);
-    memset(seed, 0, sizeof(seed));
+    memory_cleanse(seed, sizeof(seed));
     return r;
+}
+
+static bool fleet_board_pq_room(const struct fleet_board_post *post)
+{
+    return post->scope == FLEET_BOARD_SCOPE_PUBLIC &&
+        (post->kind == FLEET_BOARD_KIND_WIKI ||
+         strcmp(post->room, "wiki") == 0 ||
+         strcmp(post->room, "apps") == 0 ||
+         strcmp(post->room, FLEET_BOARD_ROOM_CONTRIB) == 0);
+}
+
+static enum fleet_board_result fleet_board_sign_pq_file(
+    struct fleet_board_post *post, const char *path)
+{
+    struct platform_private_file file;
+    if (!platform_private_file_open_observation(path, &file))
+        return FLEET_BOARD_ERR_SIGNATURE;
+    uint8_t secret[FLEET_BOARD_PQ_SECRET_BYTES] = {0};
+    uint64_t size = 0;
+    bool ok = platform_private_file_validate_owner_private(&file) &&
+              platform_private_file_size(&file, &size) &&
+              size == sizeof(secret) &&
+              platform_private_file_read_at(&file, secret, sizeof(secret), 0);
+    platform_private_file_close(&file);
+    enum fleet_board_result r = ok ? fleet_board_post_sign_pq(post, secret)
+                                  : FLEET_BOARD_ERR_SIGNATURE;
+    memory_cleanse(secret, sizeof(secret));
+    return r;
+}
+
+static enum fleet_board_result fleet_board_sign_local(struct fleet_board_post *post)
+{
+    enum fleet_board_result shape = fleet_board_post_validate(post);
+    if (shape != FLEET_BOARD_OK)
+        return shape;
+    const char *path = getenv("ZCL_FLEET_BOARD_PQ_KEY");
+    if (path && fleet_board_pq_room(post))
+        return fleet_board_sign_pq_file(post, path);
+    return fleet_board_sign_legacy(post);
 }
 
 static enum fleet_board_result fleet_board_review_prepare(
@@ -946,7 +994,8 @@ static bool fleet_board_is_app_offer(const struct fleet_board_post *post)
 enum fleet_board_result boot_fleet_board_sign_app_offer(struct fleet_board_post *post)
 {
     if (!fleet_board_is_app_offer(post)) return FLEET_BOARD_ERR_ARGS;
-    return fleet_board_sign_local(post);
+    /* Recurring host jobs pin the existing online host identity. */
+    return fleet_board_sign_legacy(post);
 }
 
 bool boot_fleet_board_validate_app_offer(const struct fleet_board_post *post,

@@ -207,6 +207,8 @@ QB_COLUMN(fleet_board_posts, received_at)
 QB_COLUMN(fleet_board_posts, scope)
 QB_COLUMN(fleet_board_posts, room)
 QB_COLUMN(fleet_board_posts, arrival)
+QB_COLUMN(fleet_board_posts, pq_signature)
+QB_COLUMN(fleet_board_posts, stored_bytes)
 /* fleet_board_deliveries — schema v93, database_migrate_features_v67_up.c */
 QB_TABLE(fleet_board_deliveries)
 QB_COLUMN(fleet_board_deliveries, post_id)

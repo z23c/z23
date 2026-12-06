@@ -13,6 +13,12 @@
 #include "base/result.h"
 #include "base/text_fit.h"
 #include "base/safe_alloc.h"
+#include "base/cleanse.h"
+#include "vcs/package_release_pq.h"
+#include "vcs/package_reproduce_pq.h"
+#include "platform/private_file.h"
+#include "platform/rng.h"
+#include "platform/time_compat.h"
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -136,6 +142,312 @@ static struct zcl_result pkgl_lock_for(const struct pkgl_ctx *ctx,
         return ZCL_ERR(-1, "cannot hash the dependency lock: %s",
                        vcs_package_deps_error_string(err));
     return ZCL_OK;
+}
+
+/* PQ pins are local policy, never copied from a received envelope. The
+ * marker is sticky across missing or stripped sidecars: only removing the
+ * owner's policy opts a store back into legacy verification. */
+static struct zcl_result pkgl_pq_required(const struct pkgl_ctx *ctx,
+                                          bool *required)
+{
+    char path[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_join(ctx, "pq/required", path, sizeof(path)));
+    return pkgl_exists(path, required);
+}
+
+static struct zcl_result pkgl_pq_read(const struct pkgl_ctx *ctx,
+    const char *relative, uint8_t *out, size_t bytes)
+{
+    char path[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_join(ctx, relative, path, sizeof(path)));
+    uint8_t *wire = NULL;
+    size_t n = 0;
+    struct zcl_result r = pkgl_read_file(path, bytes, &wire, &n);
+    if (r.ok && n != bytes)
+        r = ZCL_ERR(-1, "PQ_POLICY_INVALID: %s must contain %zu raw bytes",
+                    relative, bytes);
+    if (r.ok) memcpy(out, wire, bytes);
+    if (wire) memory_cleanse(wire, n);
+    free(wire);
+    return r;
+}
+
+static struct zcl_result pkgl_pq_secret(const struct pkgl_ctx *ctx,
+    const char *relative, uint8_t out[96])
+{
+    char path[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_join(ctx, relative, path, sizeof(path)));
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    uint64_t bytes = 0;
+    bool ok = platform_private_file_open_observation(path, &file) &&
+        platform_private_file_validate_owner_private(&file) &&
+        platform_private_file_size(&file, &bytes) && bytes == 96 &&
+        platform_private_file_read_at(&file, out, 96, 0);
+    platform_private_file_close(&file);
+    if (!ok) return ZCL_ERR(-1, "PQ_KEY_UNAVAILABLE: %s must be an owner-private 96-byte key", relative);
+    return ZCL_OK;
+}
+
+struct zcl_result package_lifecycle_pq_publisher(
+    const char *datadir, uint8_t publisher_pk[48])
+{
+    if (!publisher_pk) return ZCL_ERR(-1, "PQ_POLICY_INVALID: missing key output");
+    struct pkgl_ctx ctx;
+    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    struct zcl_result r = pkgl_pq_read(&ctx, "pq/publisher.pk", publisher_pk, 48);
+    pkgl_ctx_close(&ctx);
+    return r;
+}
+
+static struct zcl_result pkgl_pq_release_claim(const struct pkgl_ctx *ctx,
+    const uint8_t root[32], struct vcs_package_release_pq *claim)
+{
+    const struct vcs_package_release *release = pkgl_release_for_root(ctx, root);
+    if (!release) return ZCL_ERR(-1, "PQ_RELEASE_INVALID: no matching release");
+    if (strlen(release->name) >= sizeof(claim->package_name) ||
+        strlen(release->semver) >= sizeof(claim->version))
+        return ZCL_ERR(-1, "PQ_RELEASE_UNSUPPORTED: release name or version exceeds PQ bounds");
+    memset(claim, 0, sizeof(*claim));
+    (void)snprintf(claim->package_name, sizeof(claim->package_name), "%s", release->name);
+    (void)snprintf(claim->version, sizeof(claim->version), "%s", release->semver);
+    memcpy(claim->source_manifest_root, root, 32);
+    struct vcs_package_lock lock;
+    ZCL_CHECK(pkgl_lock_for(ctx, root, &lock, claim->dependency_lock_root));
+    return pkgl_pq_read(ctx, "pq/publisher.pk", claim->publisher_pk, 48);
+}
+
+struct zcl_result pkgl_verify_pq_release(const struct pkgl_ctx *ctx,
+    const uint8_t root[32], char *rule, size_t rule_cap)
+{
+    bool required = false;
+    struct zcl_result r = pkgl_pq_required(ctx, &required);
+    char hex[65], relative[96], path[PKGL_PATH_MAX];
+    zcl_hex_encode(root, 32, hex);
+    (void)snprintf(relative, sizeof(relative), "releases/%s.pq", hex);
+    uint8_t *wire = NULL;
+    size_t n = 0;
+    if (r.ok) r = pkgl_join(ctx, relative, path, sizeof(path));
+    bool present = false;
+    if (r.ok) r = pkgl_exists(path, &present);
+    if (r.ok && !required && !present) return ZCL_OK;
+    struct vcs_package_release_pq expected, verified;
+    if (r.ok) r = pkgl_pq_release_claim(ctx, root, &expected);
+    if (r.ok) r = pkgl_read_file(path, VCS_RELEASE_PQ_WIRE_MAX, &wire, &n);
+    struct vcs_release_pq_pin pin = {0};
+    if (r.ok) {
+        memcpy(pin.publisher_pk, expected.publisher_pk, sizeof(pin.publisher_pk));
+        struct vcs_release_pq_policy policy = {&pin, 1,
+            expected.source_manifest_root, expected.dependency_lock_root};
+        if (!vcs_package_release_pq_verify(wire, n, &policy, &verified) ||
+            strcmp(verified.package_name, expected.package_name) ||
+            strcmp(verified.version, expected.version))
+            r = ZCL_ERR(-1, "PQ_RELEASE_INVALID: signature, publisher pin or release binding failed");
+    }
+    free(wire);
+    if (!r.ok && rule && rule_cap)
+        (void)snprintf(rule, rule_cap, "pq-release-invalid");
+    return r;
+}
+
+struct zcl_result package_lifecycle_pq_release_sign(
+    const char *datadir, const uint8_t root[32], const uint8_t publisher_pin[48],
+    uint8_t *wire, size_t wire_cap, size_t *wire_len)
+{
+    if (!root || !publisher_pin || !wire || !wire_len)
+        return ZCL_ERR(-1, "PQ_RELEASE_INVALID: root and sidecar output are required");
+    *wire_len = 0;
+    struct pkgl_ctx ctx;
+    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    struct vcs_package_release_pq claim = {0};
+    struct zcl_result r = pkgl_pq_release_claim(&ctx, root, &claim);
+    if (r.ok && memcmp(publisher_pin, claim.publisher_pk, 48))
+        r = ZCL_ERR(-1, "PQ_POLICY_CHANGED: publisher pin changed since plan");
+    uint8_t sk[96] = {0};
+    if (r.ok) r = pkgl_pq_secret(&ctx, "pq/publisher.sk", sk);
+    int64_t now = platform_time_wall_unix();
+    claim.released_at = now > 0 ? (uint64_t)now : 0;
+    if (r.ok && !vcs_package_release_pq_sign(&claim, sk, sizeof(sk), wire, wire_cap, wire_len))
+        r = ZCL_ERR(-1, "PQ_SIGNING_FAILED: SLH-DSA signer or configured key refused");
+    memory_cleanse(sk, sizeof(sk));
+    pkgl_ctx_close(&ctx);
+    return r;
+}
+
+static struct zcl_result pkgl_pq_publish(const char *path,
+    const uint8_t *wire, size_t n)
+{
+    uint8_t random[16]; char hex[33], staged[PKGL_PATH_MAX];
+    if (!rng_fill(random, sizeof(random))) return ZCL_ERR(-1, "PQ_WRITE_FAILED: temporary name unavailable");
+    zcl_hex_encode(random, sizeof(random), hex);
+    int len = snprintf(staged, sizeof(staged), "%s.%s.tmp", path, hex);
+    if (len <= 0 || (size_t)len >= sizeof(staged)) return ZCL_ERR(-1, "PQ_WRITE_FAILED: path exceeds bounds");
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool created = platform_private_file_create(staged, &file), exists = false;
+    bool ok = created && platform_private_file_write_at(&file, wire, n, 0) &&
+        platform_private_file_flush(&file) &&
+        platform_private_file_publish_no_clobber(&file, staged, path, &exists);
+    if (created && (!ok || exists)) {
+        bool retired = platform_private_file_retire(&file, staged);
+        if (!retired) ok = false;
+    }
+    platform_private_file_close(&file);
+    if (!ok) return ZCL_ERR(-1, "PQ_WRITE_FAILED: signed reproduction could not be published");
+    return ZCL_OK;
+}
+
+static struct zcl_result pkgl_pq_sign_reproduction(const struct pkgl_ctx *ctx,
+    const struct vcs_package_build_receipt *receipt, const char *name,
+    const uint8_t reproducer[48], const uint8_t builder[48], const char *path)
+{
+    struct vcs_package_reproduce_pq claim = {0};
+    if (strlen(name) >= sizeof(claim.package_name))
+        return ZCL_ERR(-1, "PQ_REPRO_UNSUPPORTED: package name exceeds PQ bounds");
+    memcpy(claim.source_root, receipt->package_root, 32);
+    memcpy(claim.recipe_root, receipt->recipe_root, 32);
+    memcpy(claim.artifact_sha3, receipt->outputs[0].sha3, 32);
+    memcpy(claim.reproducer_pk, reproducer, 48);
+    memcpy(claim.builder_pk, builder, 48);
+    claim.artifact_bytes = receipt->outputs[0].bytes;
+    int64_t now = platform_time_wall_unix();
+    claim.reproduced_at_unix = now > 0 ? (uint64_t)now : 0;
+    (void)snprintf(claim.package_name, sizeof(claim.package_name), "%s", name);
+#if defined(__x86_64__) && defined(__linux__)
+    (void)snprintf(claim.target_triple, sizeof(claim.target_triple), "x86_64-linux-gnu");
+#elif defined(__aarch64__) && defined(__linux__)
+    (void)snprintf(claim.target_triple, sizeof(claim.target_triple), "aarch64-linux-gnu");
+#elif defined(__aarch64__) && defined(__APPLE__)
+    (void)snprintf(claim.target_triple, sizeof(claim.target_triple), "aarch64-apple-darwin");
+#elif defined(__x86_64__) && defined(__APPLE__)
+    (void)snprintf(claim.target_triple, sizeof(claim.target_triple), "x86_64-apple-darwin");
+#else
+    return ZCL_ERR(-1, "PQ_REPRO_UNSUPPORTED: native target is not supported");
+#endif
+    uint8_t sk[96] = {0}, wire[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN];
+    size_t n = 0;
+    struct zcl_result r = pkgl_pq_secret(ctx, "pq/reproducer.sk", sk);
+    if (r.ok && vcs_package_reproduce_pq_sign(&claim, sk, sizeof(sk), wire,
+        sizeof(wire), &n) != VCS_PACKAGE_REPRODUCE_PQ_OK)
+        r = ZCL_ERR(-1, "PQ_REPRO_SIGNING_FAILED: SLH-DSA signer or independent key refused");
+    memory_cleanse(sk, sizeof(sk));
+    if (r.ok) r = pkgl_pq_publish(path, wire, n);
+    return r;
+}
+
+/* A supplied remote claim is checked against the local rebuild. The
+ * owner's reproduce-sign marker instead explicitly enables signing this
+ * local rebuild with the independently pinned reproducer identity. Key
+ * inequality is enforced by the codec; it proves no host independence.
+ * The codec names one artifact; multiple outputs fail closed. */
+static struct zcl_result pkgl_pq_reproduction(const struct pkgl_ctx *ctx,
+    const struct vcs_package_build_receipt *receipt, const char *name, bool allow_sign)
+{
+    bool required = false;
+    ZCL_CHECK(pkgl_pq_required(ctx, &required));
+    char hex[65], relative[112], path[PKGL_PATH_MAX];
+    zcl_hex_encode(receipt->package_root, 32, hex);
+    (void)snprintf(relative, sizeof(relative), "pq/reproductions/%s.pq", hex);
+    ZCL_CHECK(pkgl_join(ctx, relative, path, sizeof(path)));
+    bool present = false;
+    ZCL_CHECK(pkgl_exists(path, &present));
+    char marker[PKGL_PATH_MAX];
+    bool sign_local = false;
+    ZCL_CHECK(pkgl_join(ctx, "pq/reproduce-sign", marker, sizeof(marker)));
+    ZCL_CHECK(pkgl_exists(marker, &sign_local));
+    if (!required && !present && !sign_local) return ZCL_OK;
+    if (receipt->output_count != 1)
+        return ZCL_ERR(-1, "PQ_REPRO_UNSUPPORTED: exactly one artifact is required");
+    uint8_t pin[48], builder[48];
+    ZCL_CHECK(pkgl_pq_read(ctx, "pq/reproducer.pk", pin, sizeof(pin)));
+    ZCL_CHECK(pkgl_pq_read(ctx, "pq/builder.pk", builder, sizeof(builder)));
+    if (allow_sign && sign_local && !present)
+        ZCL_CHECK(pkgl_pq_sign_reproduction(ctx, receipt, name, pin, builder, path));
+    uint8_t *wire = NULL;
+    size_t n = 0;
+    ZCL_CHECK(pkgl_read_file(path, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN, &wire, &n));
+    struct vcs_package_reproduce_pq claim;
+    bool verified = vcs_package_reproduce_pq_verify(wire, n, pin, sizeof(pin), &claim) == VCS_PACKAGE_REPRODUCE_PQ_OK;
+    free(wire);
+    if (!verified || memcmp(claim.builder_pk, builder, sizeof(builder)) ||
+        !vcs_package_reproduce_pq_matches_repro(&claim, receipt->package_root,
+            receipt->recipe_root, receipt->outputs[0].sha3) ||
+        claim.artifact_bytes != receipt->outputs[0].bytes || strcmp(claim.package_name, name))
+        return ZCL_ERR(-1, "PQ_REPRO_INVALID: independent pins, signature or rebuilt artifact binding failed");
+    return ZCL_OK;
+}
+
+struct zcl_result pkgl_verify_pq_reproduction(const struct pkgl_ctx *ctx,
+    const struct vcs_package_build_receipt *receipt, const char *name)
+{
+    return pkgl_pq_reproduction(ctx, receipt, name, true);
+}
+
+static struct zcl_result pkgl_pq_probe(const char *datadir,
+    const uint8_t root[32], bool reproduction, bool *active)
+{
+    if (!datadir) return ZCL_ERR(-1, "PQ_POLICY_INVALID: datadir is required");
+    struct pkgl_ctx ctx = {0};
+    int n = snprintf(ctx.zcode_dir, sizeof(ctx.zcode_dir), "%s/zcode", datadir);
+    if (n <= 0 || (size_t)n >= sizeof(ctx.zcode_dir))
+        return ZCL_ERR(-1, "PQ_POLICY_INVALID: datadir path exceeds bounds");
+    bool required = false, present = false, sign_local = false;
+    ZCL_CHECK(pkgl_pq_required(&ctx, &required));
+    char hex[65], relative[112], path[PKGL_PATH_MAX];
+    zcl_hex_encode(root, 32, hex);
+    (void)snprintf(relative, sizeof(relative), "%s/%s.pq",
+        reproduction ? "pq/reproductions" : "releases", hex);
+    ZCL_CHECK(pkgl_join(&ctx, relative, path, sizeof(path)));
+    ZCL_CHECK(pkgl_exists(path, &present));
+    if (reproduction) {
+        ZCL_CHECK(pkgl_join(&ctx, "pq/reproduce-sign", path, sizeof(path)));
+        ZCL_CHECK(pkgl_exists(path, &sign_local));
+    }
+    *active = required || present || sign_local;
+    return ZCL_OK;
+}
+
+struct zcl_result package_lifecycle_pq_release_check(
+    const char *datadir, const uint8_t root[32])
+{
+    if (!root) return ZCL_ERR(-1, "PQ_RELEASE_INVALID: root is required");
+    bool active = false;
+    ZCL_CHECK(pkgl_pq_probe(datadir, root, false, &active));
+    if (!active) return ZCL_OK;
+    struct pkgl_ctx ctx;
+    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    char rule[64];
+    struct zcl_result r = pkgl_verify_pq_release(&ctx, root, rule, sizeof(rule));
+    pkgl_ctx_close(&ctx);
+    return r;
+}
+
+struct zcl_result package_lifecycle_pq_reproduction_check(
+    const char *datadir, const uint8_t root[32], const uint8_t *reference_id)
+{
+    if (!root) return ZCL_ERR(-1, "PQ_REPRO_INVALID: root is required");
+    bool active = false;
+    ZCL_CHECK(pkgl_pq_probe(datadir, root, true, &active));
+    if (!active) return ZCL_OK;
+    struct pkgl_ctx ctx;
+    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    const struct vcs_package_release *release = pkgl_release_for_root(&ctx, root);
+    struct vcs_package_build_receipt receipt = {0};
+    memcpy(receipt.package_root, root, 32);
+    struct zcl_result r = release ? ZCL_OK :
+        ZCL_ERR(-1, "PQ_REPRO_INVALID: no matching release");
+    if (r.ok && reference_id) {
+        r = package_lifecycle_receipt_read(datadir, reference_id, &receipt);
+        if (r.ok && (!vcs_package_build_installable(&receipt) ||
+            memcmp(receipt.package_root, root, 32) ||
+            memcmp(receipt.recipe_root, release->recipe_root, 32)))
+            r = ZCL_ERR(-1, "PQ_REPRO_INVALID: reference receipt does not match the release");
+    }
+    if (r.ok) r = pkgl_pq_reproduction(&ctx, &receipt, release->name, false);
+    if (!r.ok && !reference_id)
+        r = ZCL_ERR(-1, "PQ_REPRO_REFERENCE_UNAVAILABLE: a PQ claim requires an identified build receipt");
+    pkgl_ctx_close(&ctx);
+    return r;
 }
 
 static struct zcl_result pkgl_plan_path(const struct pkgl_ctx *ctx,
@@ -591,6 +903,8 @@ struct zcl_result package_lifecycle_installed_inspect(
         pkgl_release_for_root(&ctx, root);
     struct zcl_result result = release
         ? ZCL_OK : ZCL_ERR(-1, "no release names the inspected package root");
+    if (result.ok)
+        result = pkgl_verify_pq_release(&ctx, root, out->rule, sizeof(out->rule));
     char installed[PKGL_PATH_MAX];
     bool present = false;
     if (result.ok)
@@ -637,6 +951,11 @@ static struct zcl_result pkgl_commit_step(const struct pkgl_ctx *ctx,
     (void)snprintf(step->semver, sizeof(step->semver), "%s", ps->semver);
     step->depth = ps->depth;
     step->state = VCS_PACKAGE_LIFECYCLE_DISCOVERED;
+    struct zcl_result pq = pkgl_verify_pq_release(ctx, ps->root, step->rule, sizeof(step->rule));
+    if (!pq.ok) {
+        (void)snprintf(step->detail, sizeof(step->detail), "%.191s", pq.message);
+        return pq;
+    }
 
     char installed[PKGL_PATH_MAX];
     ZCL_CHECK(pkgl_installed_dir(ctx, ps->root, installed, sizeof(installed)));

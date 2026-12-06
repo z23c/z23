@@ -6,10 +6,16 @@
 #if !defined(_WIN32)
 #include "base/cleanse.h"
 #include "base/hex.h"
+#include "config/boot_fleet_board.h"
+#include "config/boot_internal.h"
+#include "config/runtime.h"
 #include "crypto/ed25519.h"
 #include "json/json.h"
+#include "models/fleet_board_post.h"
+#include "platform/private_file.h"
 #include "platform/rng.h"
 #include "session/fleet_board_proto_pq.h"
+#include "test/fleet_board_two_node_fixture.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -677,6 +683,117 @@ static int test_fleet_board_pq_overlap_and_rng_failure(void)
     memory_cleanse(sk, sizeof(sk));
     return failures;
 }
+
+static bool fbpq_test_write_key(const char *path)
+{
+    uint8_t pk[FLEET_BOARD_PQ_PUBKEY_BYTES];
+    uint8_t sk[FLEET_BOARD_PQ_SECRET_BYTES];
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool ok = fleet_board_pq_keygen(pk, sk) == FLEET_BOARD_OK &&
+              platform_private_file_create(path, &file) &&
+              platform_private_file_write_at(&file, sk, sizeof(sk), 0);
+    platform_private_file_close(&file);
+    memory_cleanse(sk, sizeof(sk));
+    return ok;
+}
+
+static int test_fleet_board_live_pq(void)
+{
+    int failures = 0;
+    static struct node_db mesh;
+    static struct db_fleet_board_post row;
+    static struct fleet_board_post post, decoded;
+    static uint8_t frame[FLEET_BOARD_FRAME_PQ_MAX];
+    struct boot_svc_ctx svc = {.mesh_db = &mesh};
+    struct app_runtime_context runtime = {.mesh_db = &mesh};
+    const char *env = "ZCL_FLEET_BOARD_PQ_KEY";
+    char dir[256], path[512] = {0};
+    TEST_CASE("live SLH-DSA board publish persists, relays, and rejects tamper") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "board-pq"));
+        ASSERT(snprintf(path, sizeof(path), "%s/key", dir) > 0);
+        ASSERT(fbpq_test_write_key(path));
+        ASSERT_EQ(setenv(env, path, 1), 0);
+        ASSERT(mesh_db_open(&mesh, ":memory:"));
+        app_runtime_set_current(&runtime);
+        boot_fleet_board_wire(&svc);
+        fbpq_test_fill_note(&post);
+        post.scope = FLEET_BOARD_SCOPE_PUBLIC;
+        strcpy(post.room, "contrib");
+        ASSERT_EQ(boot_fleet_board_publish(&post, (int64_t)post.created_at),
+                  FLEET_BOARD_OK);
+        ASSERT(db_fleet_board_post_find(&mesh, post.id, &row));
+        ASSERT_EQ(row.post.pq_signature_len, FLEET_BOARD_PQ_SIG_BYTES);
+        ASSERT_EQ(fleet_board_post_verify(&row.post), FLEET_BOARD_OK);
+        size_t len = 0;
+        ASSERT_EQ(fleet_board_frame_encode_post(&row.post, frame, sizeof(frame),
+                                               &len), FLEET_BOARD_OK);
+        ASSERT(fleet_board_frame_is_pq(frame, len));
+        ASSERT_EQ(fleet_board_frame_decode_post(frame, len, &decoded),
+                  FLEET_BOARD_OK);
+        ASSERT(memcmp(decoded.id, post.id, sizeof(post.id)) == 0);
+        frame[len - 1] ^= 1u;
+        ASSERT_EQ(fleet_board_frame_decode_post(frame, len, &decoded),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        frame[len - 1] ^= 1u;
+        frame[len - FLEET_BOARD_PQ_SIG_BYTES - 1] ^= 1u;
+        ASSERT_EQ(fleet_board_frame_decode_post(frame, len, &decoded),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        row.post.pq_signature_len = 0;
+        ASSERT_EQ(fleet_board_post_verify(&row.post), FLEET_BOARD_ERR_ID);
+        ASSERT(node_db_exec(&mesh,
+                     "UPDATE fleet_board_posts SET pq_signature=zeroblob(7856)"));
+        ASSERT(!db_fleet_board_post_find(&mesh, post.id, &row));
+    } TEST_END
+    boot_fleet_board_shutdown();
+    app_runtime_set_current(NULL);
+    if (mesh.open) mesh_db_close(&mesh);
+    if (path[0]) {
+        unlink(path);
+        rmdir(dir);
+        unsetenv(env);
+    }
+    return failures;
+}
+
+static int test_fleet_board_pq_schema_upgrade(void)
+{
+    int failures = 0;
+    static struct node_db mesh;
+    static struct fleet_board_post legacy;
+    static struct db_fleet_board_post row;
+    char dir[256], path[512] = {0};
+    TEST_CASE("legacy mesh schema upgrades and retains verifiable board posts") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "board-pq-upgrade"));
+        ASSERT(snprintf(path, sizeof(path), "%s/mesh.db", dir) > 0);
+        ASSERT(mesh_db_open(&mesh, dir));
+        uint8_t pk[32], seed[32];
+        fb_test_identity(23, seed, pk);
+        fbpq_test_fill_note(&legacy);
+        legacy.scope = FLEET_BOARD_SCOPE_PUBLIC;
+        strcpy(legacy.room, "contrib");
+        ASSERT_EQ(fleet_board_post_sign(&legacy, seed, pk), FLEET_BOARD_OK);
+        bool stored = false;
+        ASSERT_EQ(db_fleet_board_post_ingest(&mesh, &legacy,
+                     (int64_t)legacy.created_at, &stored), FLEET_BOARD_OK);
+        ASSERT(stored);
+        ASSERT(node_db_exec(&mesh, "ALTER TABLE fleet_board_posts DROP COLUMN stored_bytes"));
+        ASSERT(node_db_exec(&mesh, "ALTER TABLE fleet_board_posts DROP COLUMN pq_signature"));
+        mesh_db_close(&mesh);
+        ASSERT(mesh_db_open(&mesh, dir));
+        ASSERT(db_fleet_board_post_find(&mesh, legacy.id, &row));
+        ASSERT_EQ(row.post.pq_signature_len, 0);
+        mesh_db_close(&mesh);
+        ASSERT(mesh_db_open(&mesh, dir));
+        ASSERT(db_fleet_board_post_find(&mesh, legacy.id, &row));
+    } TEST_END
+    if (mesh.open) mesh_db_close(&mesh);
+    if (path[0]) {
+        unlink(path);
+        rmdir(dir);
+    }
+    return failures;
+}
 #endif /* !_WIN32: the bridge requires POSIX child and filesystem semantics. */
 
 int test_fleet_board_bridge(void)
@@ -691,6 +808,7 @@ int test_fleet_board_bridge(void)
            test_fleet_board_bridge_stdout()+
            test_fleet_board_pq_id_oracle()+test_fleet_board_pq_roundtrip_and_wiki()+
            test_fleet_board_pq_policy_and_tamper()+
-           test_fleet_board_pq_overlap_and_rng_failure();
+           test_fleet_board_pq_overlap_and_rng_failure()+test_fleet_board_live_pq()+
+           test_fleet_board_pq_schema_upgrade();
 #endif
 }

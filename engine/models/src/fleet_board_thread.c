@@ -59,7 +59,7 @@ enum fleet_board_lookup_status db_fleet_board_thread_scan(
         return FLEET_BOARD_LOOKUP_ABSENT;
 
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_group_begin(&q, QB_OR);
     qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_EQ, root, 32);
     qb_where_blob(&q, QB_C_fleet_board_posts_ref, QB_EQ, root, 32);

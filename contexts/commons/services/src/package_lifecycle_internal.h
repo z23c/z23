@@ -111,6 +111,10 @@ struct zcl_result pkgl_materialize_package(const struct pkgl_ctx *ctx,
 struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
                                       const uint8_t root[32],
                                       char *rule_out, size_t rule_cap);
+struct zcl_result pkgl_verify_pq_release(const struct pkgl_ctx *ctx,
+    const uint8_t root[32], char *rule, size_t rule_cap);
+struct zcl_result pkgl_verify_pq_reproduction(const struct pkgl_ctx *ctx,
+    const struct vcs_package_build_receipt *receipt, const char *name);
 
 /* ── filesystem primitives (the only place this layer touches disk) ─── */
 

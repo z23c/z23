@@ -59,7 +59,7 @@ ZCL_FACT("fleet.board", "board_future_skew",
          "cognition/modules/session/include/session/fleet_board_proto.h",
          "FLEET_BOARD_FUTURE_SKEW_MAX = 300,")
 ZCL_FACT("fleet.board", "board_frame_magic",
-         "Every board gossip frame begins with the 4-byte magic ZFB1.",
+         "Legacy posts and inventory frames begin with the 4-byte magic ZFB1.",
          "cognition/modules/session/include/session/fleet_board_proto.h",
          "#define FLEET_BOARD_FRAME_MAGIC")
 ZCL_FACT("fleet.board", "board_frame_ids_max",

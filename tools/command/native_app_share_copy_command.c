@@ -75,6 +75,7 @@
 #include "util/path_util.h"
 #include "vcs/package_recipe.h"
 #include "vcs/package_release.h"
+#include "vcs/package_release_pq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,6 +125,10 @@ struct zsh {
     char old_name[ZSH_NAME_MAX];
     char new_name[ZSH_NAME_MAX]; /* "" until the key is known */
     bool rename;
+    bool pq_release;
+    uint8_t pq_publisher[48];
+    char pq_pin[97];
+    char pq_output[APP_COPY_BUILD_PATH];
     char inner_plan[65];
     uint8_t plan_id[32];
 #if defined(ZCL_TESTING)
@@ -348,8 +353,8 @@ static bool zsh_plan(struct zsh *z, struct zcl_command_reply *inner)
                        zcl_app_inner_str(inner, "plan_id"));
     }
     const char *parts[] = {z->dir, z->head, z->output, z->inner_plan,
-                           z->new_name[0] ? z->new_name : "no-key"};
-    zcl_app_plan_id(ZSH_DOMAIN, parts, 5, z->plan_id);
+                           z->new_name[0] ? z->new_name : "no-key", z->pq_pin};
+    zcl_app_plan_id(ZSH_DOMAIN, parts, z->pq_release ? 6 : 5, z->plan_id);
     return true;
 }
 
@@ -402,6 +407,11 @@ static void zsh_plan_reply(struct zsh *z, const struct zcl_command_reply *in)
     (void)json_push_kv_str(d, "publishes_as", as);
     (void)json_push_kv_bool(d, "saves_first", z->dirty || z->rename);
     (void)json_push_kv_bool(d, "makes_key", !z->have_key);
+    if (z->pq_release) {
+        (void)json_push_kv_str(d, "pq_release_file", z->pq_output);
+        (void)json_push_kv_str(d, "pq_publisher", z->pq_pin);
+        (void)json_push_kv_str(d, "pq_mode", "detached-release-transition");
+    }
     (void)zsh_push_portability(z, in);
     zcl_app_push_publisher(d, zcl_app_inner_str(in, "publisher_fingerprint"));
     zcl_package_copy_push_root(d, "plan_id", z->plan_id);
@@ -628,6 +638,15 @@ static bool zsh_share_line(const struct zsh *z,
     return n > 0 && (size_t)n < cap;
 }
 
+static bool zsh_pq_reply(struct zsh *z)
+{
+    if (!z->pq_release) return true;
+    struct json_value *d = &z->reply->data;
+    return json_push_kv_str(d, "pq_release_file", z->pq_output) &&
+        json_push_kv_str(d, "pq_publisher", z->pq_pin) &&
+        json_push_kv_str(d, "pq_mode", "detached-release-transition");
+}
+
 static bool zsh_copy_identity(struct zsh *z, const struct zcl_command_reply *s)
 {
     struct json_value *d = &z->reply->data;
@@ -645,6 +664,7 @@ static bool zsh_copy_identity(struct zsh *z, const struct zcl_command_reply *s)
     }
     const char *semver = zcl_app_inner_str(s, "semver");
     if (semver && !json_push_kv_str(d, "semver", semver)) return false;
+    if (!zsh_pq_reply(z)) return false;
     return json_push_kv_str(d, "publisher_fingerprint", publisher) &&
         json_push_kv_str(d, "publisher", brief);
 }
@@ -771,6 +791,57 @@ static bool zsh_prepare_name(struct zsh *z)
     return true;
 }
 
+static bool zsh_pq_prepare(struct zsh *z)
+{
+    const struct json_value *mode = json_get(z->input, "pq_release");
+    if (!mode) return true;
+    if (mode->type != JSON_BOOL) {
+        zcl_package_copy_fail(z->reply, "PQ_POLICY_INVALID", false,
+            "pq_release must be a boolean", ZSH_COMMAND);
+        return false;
+    }
+    z->pq_release = json_get_bool(mode);
+    if (!z->pq_release) return true;
+    int n = snprintf(z->pq_output, sizeof(z->pq_output), "%s.pq", z->output);
+    bool present = n <= 0 || (size_t)n >= sizeof(z->pq_output) ||
+        platform_file_shape_read(z->pq_output) != PLATFORM_FILE_SHAPE_MISSING;
+    struct zcl_result r = package_lifecycle_pq_publisher(z->datadir, z->pq_publisher);
+    if (present || !r.ok) {
+        zcl_package_copy_fail(z->reply, "PQ_POLICY_UNAVAILABLE", false,
+            present ? "The detached PQ destination must be absent and bounded." : r.message,
+            ZSH_COMMAND);
+        return false;
+    }
+    zcl_hex_encode(z->pq_publisher, sizeof(z->pq_publisher), z->pq_pin);
+    return true;
+}
+
+static bool zsh_pq_sign(struct zsh *z, const struct zcl_command_reply *inner)
+{
+    if (!z->pq_release) return true;
+    const char *root_hex = zcl_app_inner_str(inner, "package_root");
+    uint8_t root[32];
+    uint8_t *wire = zcl_reply_alloc(z->reply, VCS_RELEASE_PQ_WIRE_MAX, "app.share.pq");
+    if (!wire || !root_hex || strlen(root_hex) != 64 || !zcl_hex_decode_lower(root_hex, root, 32)) {
+        zcl_package_copy_fail(z->reply, "PQ_RELEASE_INVALID", true,
+            "The legacy share is kept but its exact release root is unavailable.", z->output);
+        return false;
+    }
+    size_t n = 0;
+    struct zcl_result r = package_lifecycle_pq_release_sign(z->datadir, root,
+        z->pq_publisher, wire, VCS_RELEASE_PQ_WIRE_MAX, &n);
+    if (!r.ok) {
+        zcl_package_copy_fail(z->reply, "PQ_SIGNING_FAILED", true, r.message, z->output);
+        return false;
+    }
+    if (!zcl_native_source_bundle_write_exclusive(z->pq_output, wire, n)) {
+        zcl_package_copy_fail(z->reply, "PQ_SIDECAR_WRITE_FAILED", true,
+            "The legacy share is kept but the detached PQ claim could not be written.", z->output);
+        return false;
+    }
+    return true;
+}
+
 static void zsh_commit(struct zsh *z)
 {
     struct json_value in;
@@ -800,6 +871,10 @@ static void zsh_commit(struct zsh *z)
                               ZSH_SIGN_LEAF);
     }
     json_free(&in);
+    if (ok && !zsh_pq_sign(z, &inner)) {
+        zcl_command_reply_free(&inner);
+        return;
+    }
     if (ok) {
         z->reply->error.mutated = true;
         zsh_keep_build(z);
@@ -841,7 +916,7 @@ static void zsh_handle(const struct zcl_command_request *request,
 #endif
     z->name = zcl_package_copy_str(request->input, "copy");
     z->datadir = zcl_package_copy_datadir(request->input, reply, ZSH_COMMAND);
-    if (z->datadir && zsh_state(z) && zsh_output(z) && zsh_key_read(z) &&
+    if (z->datadir && zsh_state(z) && zsh_output(z) && zsh_pq_prepare(z) && zsh_key_read(z) &&
         zsh_names(z) && zsh_plan(z, &inner)) {
         if (zcl_package_copy_confirmed(request->input))
             zsh_commit(z);

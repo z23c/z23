@@ -59,8 +59,8 @@ static int64_t bs_now(void)
 #define BS_APPS_LIMIT 4u
 #define BS_APP_FRAME_MAX (FLEET_BOARD_TEXT_MAX + FLEET_BOARD_ROOM_MAX + \
     FLEET_BOARD_AGENT_MAX + FLEET_BOARD_SLUG_MAX + FLEET_BOARD_TITLE_MAX + \
-    FLEET_BOARD_RECEIPT_MAX + 512u)
-#define BS_APPS_BODY_MAX (BS_APPS_LIMIT * (2u * BS_APP_FRAME_MAX + 4u) + 128u)
+    FLEET_BOARD_RECEIPT_MAX + FLEET_BOARD_PQ_SIG_BYTES + 512u)
+#define BS_APPS_BODY_MAX (65536u - 512u)
 static_assert(BS_APPS_BODY_MAX < WIKI_SITE_BODY_MAX, "bounded catalog body");
 static_assert(BS_APPS_BODY_MAX + 256u < 65536u, "onion response bound");
 /* Long posts render as a lead, not a wall: the full signed text is one
@@ -521,8 +521,10 @@ static bool bs_apps_frame(const struct fleet_board_post *p, char *out,
         fleet_board_post_check_time(p, now) != FLEET_BOARD_OK ||
         fleet_board_post_verify(p) != FLEET_BOARD_OK ||
         fleet_board_frame_encode_post(p, wire, sizeof(wire), &len) != FLEET_BOARD_OK ||
-        len > (cap - 1u) / 2u)
+        len > (cap - 1u) / 2u) {
+        LOG_WARN(BS_LOG, "App catalog post failed frame validation or encoding");
         return false;
+    }
     zcl_hex_encode(wire, len, out);
     return true;
 }
@@ -539,15 +541,21 @@ bool board_site_app_frame_valid_for_testing(const struct fleet_board_post *post,
 #endif
 
 static bool bs_apps_frames(const struct db_fleet_board_post *rows, int count,
-                           char *body, size_t *off, int64_t now)
+                           char *body, size_t *off, int64_t now, bool *truncated)
 {
+    char frame[2u * BS_APP_FRAME_MAX + 1u];
     for (int i = 0; i < count; i++) {
+        if (!bs_apps_frame(&rows[i].post, frame, sizeof(frame), now))
+            return false; // raw-return-ok:bs_apps_frame logs the refusal
+        size_t len = strlen(frame);
+        if (len + 64u > BS_APPS_BODY_MAX - *off) {
+            *truncated = true;
+            break;
+        }
         if (i) body[(*off)++] = ',';
         body[(*off)++] = '"';
-        if (!bs_apps_frame(&rows[i].post, body + *off,
-                           BS_APPS_BODY_MAX - *off, now))
-            return false;
-        *off += strlen(body + *off);
+        memcpy(body + *off, frame, len);
+        *off += len;
         body[(*off)++] = '"';
     }
     return true;
@@ -560,7 +568,8 @@ static size_t bs_apps_emit(const struct db_fleet_board_post *rows, int count, bo
     const char *unavailable = "{\"schema\":\"zcl.board_apps.v1\",\"error\":\"unavailable\"}";
     size_t off = (size_t)snprintf(body, BS_APPS_BODY_MAX,
         "{\"schema\":\"zcl.board_apps.v1\",\"version\":1,\"frames\":[");
-    if (complete) complete = bs_apps_frames(rows, count, body, &off, now);
+    bool truncated = false;
+    if (complete) complete = bs_apps_frames(rows, count, body, &off, now, &truncated);
     size_t n;
     if (!complete)
         n = bs_apps_response("503 Service Unavailable", unavailable, head, response, max);
@@ -568,7 +577,8 @@ static size_t bs_apps_emit(const struct db_fleet_board_post *rows, int count, bo
         n = bs_apps_response("404 Not Found", missing, head, response, max);
     else {
         (void)snprintf(body + off, BS_APPS_BODY_MAX - off,
-                       "],\"incomplete\":%s}", !exact && count == BS_APPS_LIMIT ? "true" : "false");
+                       "],\"incomplete\":%s}",
+                       !exact && (truncated || count == BS_APPS_LIMIT) ? "true" : "false");
         n = bs_apps_response("200 OK", body, head, response, max);
         if (!n) n = bs_apps_response("503 Service Unavailable", unavailable, head, response, max);
     }

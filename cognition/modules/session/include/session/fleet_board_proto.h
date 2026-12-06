@@ -33,6 +33,7 @@ enum {
     FLEET_BOARD_ID_BYTES = 32,
     FLEET_BOARD_PUBKEY_BYTES = 32,
     FLEET_BOARD_SIG_BYTES = 64,
+    FLEET_BOARD_PQ_SIG_BYTES = 7856,
 
     FLEET_BOARD_AGENT_MAX = 64,
     FLEET_BOARD_SLUG_MAX = 64,
@@ -137,6 +138,9 @@ struct fleet_board_post {
     char text[FLEET_BOARD_WIKI_TEXT_MAX + 1];
     uint32_t text_len;
     uint8_t signature[FLEET_BOARD_SIG_BYTES];
+    /* Zero for legacy posts, exactly FLEET_BOARD_PQ_SIG_BYTES for pure PQ. */
+    uint32_t pq_signature_len;
+    uint8_t pq_signature[FLEET_BOARD_PQ_SIG_BYTES];
 };
 
 /* Every refusal this codec can make. The strings are fixed vocabulary, safe to
@@ -279,7 +283,7 @@ enum fleet_board_result fleet_board_post_verify(
 enum fleet_board_result fleet_board_post_check_time(
     const struct fleet_board_post *post, int64_t now);
 
-/* Wire form: canonical body, then the 64-byte signature. */
+/* Wire form: legacy body and 64-byte signature, or the pure-PQ envelope. */
 enum fleet_board_result fleet_board_post_encode(
     const struct fleet_board_post *post, uint8_t *out, size_t out_capacity,
     size_t *out_len);

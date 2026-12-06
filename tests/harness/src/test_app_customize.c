@@ -33,6 +33,10 @@
 #include "vcs/package_store.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_release.h"
+#include "base/cleanse.h"
+#include "platform/rng.h"
+#include "vcs/package_release_pq.h"
+#include "../../../contexts/commons/services/src/package_lifecycle_internal.h"
 
 #include <stdio.h>
 #include <fcntl.h>
@@ -4088,13 +4092,112 @@ static int ast_publish_case(void)
     } _test_next:;
     zcl_app_offer_set_call(NULL); act_cleanup(&f); return failures;
 }
+static bool ast_pq_random(void *context, uint8_t *out, size_t n)
+{
+    (void)context;
+    return rng_fill(out, n);
+}
+static bool ast_pq_configure(struct ac_fixture *f)
+{
+    uint8_t pk[48], sk[96];
+    bool ok = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, ast_pq_random, NULL,
+        pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    char dir[PKGL_PATH_MAX], path[PKGL_PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/zcode/pq", f->world.alice_datadir);
+    ok = ok && n > 0 && (size_t)n < sizeof(dir) && pkgl_mkdir_p(dir).ok;
+    n = snprintf(path, sizeof(path), "%s/publisher.pk", dir);
+    ok = ok && n > 0 && (size_t)n < sizeof(path) && pkgl_write_atomic(path, pk, sizeof(pk)).ok;
+    n = snprintf(path, sizeof(path), "%s/publisher.sk", dir);
+    ok = ok && n > 0 && (size_t)n < sizeof(path) && pkgl_write_atomic(path, sk, sizeof(sk)).ok;
+    memory_cleanse(sk, sizeof(sk));
+    return ok;
+}
+static bool ast_pq_corruption(struct pkgl_ctx *ctx, const uint8_t root[32],
+    uint8_t *wire, size_t n, const char *path, const char *marker)
+{
+    char rule[64];
+    wire[n - 1] ^= 1;
+    bool ok = pkgl_write_atomic(path, wire, n).ok &&
+        !pkgl_verify_pq_release(ctx, root, rule, sizeof(rule)).ok &&
+        !strcmp(rule, "pq-release-invalid") && pkgl_rm_rf(marker).ok &&
+        !pkgl_verify_pq_release(ctx, root, rule, sizeof(rule)).ok;
+    wire[n - 1] ^= 1;
+    return ok && pkgl_write_atomic(path, wire, n).ok &&
+        pkgl_verify_pq_release(ctx, root, rule, sizeof(rule)).ok &&
+        pkgl_rm_rf(path).ok &&
+        pkgl_write_atomic(marker, (const uint8_t *)"1", 1).ok &&
+        !pkgl_verify_pq_release(ctx, root, rule, sizeof(rule)).ok;
+}
+static bool ast_pq_pin_refusal(struct pkgl_ctx *ctx, const uint8_t root[32])
+{
+    char path[PKGL_PATH_MAX], rule[64];
+    uint8_t *pin = NULL; size_t n = 0;
+    bool ok = pkgl_join(ctx, "pq/publisher.pk", path, sizeof(path)).ok &&
+        pkgl_read_file(path, 48, &pin, &n).ok && n == 48;
+    if (ok) {
+        pin[0] ^= 1;
+        ok = pkgl_write_atomic(path, pin, n).ok &&
+            !pkgl_verify_pq_release(ctx, root, rule, sizeof(rule)).ok;
+        pin[0] ^= 1;
+        ok = pkgl_write_atomic(path, pin, n).ok && ok;
+    }
+    free(pin); return ok;
+}
+static bool ast_pq_lifecycle(struct ac_fixture *f, const uint8_t root[32],
+    const char *sidecar)
+{
+    struct pkgl_ctx ctx;
+    if (!pkgl_ctx_open(&ctx, f->world.alice_datadir).ok) return false;
+    uint8_t *wire = NULL; size_t n = 0;
+    bool ok = pkgl_read_file(sidecar, VCS_RELEASE_PQ_WIRE_MAX, &wire, &n).ok && n > 0;
+    char hex[65], relative[96], path[PKGL_PATH_MAX], marker[PKGL_PATH_MAX], rule[64];
+    zcl_hex_encode(root, 32, hex);
+    snprintf(relative, sizeof(relative), "releases/%s.pq", hex);
+    ok = ok && pkgl_join(&ctx, relative, path, sizeof(path)).ok &&
+        pkgl_write_atomic(path, wire, n).ok &&
+        pkgl_join(&ctx, "pq/required", marker, sizeof(marker)).ok &&
+        pkgl_write_atomic(marker, (const uint8_t *)"1", 1).ok &&
+        pkgl_verify_pq_release(&ctx, root, rule, sizeof(rule)).ok;
+    if (ok) ok = ast_pq_pin_refusal(&ctx, root);
+    if (ok) ok = ast_pq_corruption(&ctx, root, wire, n, path, marker);
+    free(wire); pkgl_ctx_close(&ctx); return ok;
+}
+static bool ast_pq_share(struct ac_fixture *f)
+{
+    if (!ast_pq_configure(f)) return false;
+    char output[PKGL_PATH_MAX], sidecar[PKGL_PATH_MAX];
+    snprintf(output, sizeof(output), "%s/pq-export.z23share", f->world.root);
+    struct abc_leaf l; abc_open(&l);
+    bool ok = json_push_kv_str(&l.in, "copy", f->world.copy) &&
+        json_push_kv_str(&l.in, "datadir", f->world.alice_datadir) &&
+        json_push_kv_str(&l.in, "output", output) &&
+        json_push_kv_int(&l.in, "day", ABC_DAY) &&
+        json_push_kv_bool(&l.in, "pq_release", true) &&
+        abc_plan_confirm("app.share-copy", &l);
+    uint8_t root[32];
+    ok = ok && zcl_hex_decode_lower(abc_get(&l, "package_root"), root, 32) &&
+        !strcmp(abc_get(&l, "pq_mode"), "detached-release-transition") &&
+        strlen(abc_get(&l, "pq_publisher")) == 96;
+    snprintf(sidecar, sizeof(sidecar), "%s", abc_get(&l, "pq_release_file"));
+    abc_close(&l);
+    return ok && ast_pq_lifecycle(f, root, sidecar);
+}
+static int ast_pq_case(void)
+{
+    int failures = 0; struct ac_fixture f = {0};
+    TEST("app.share-copy emits a real SLH-DSA release claim; lifecycle rejects tampering and stripping") {
+        ASSERT(act_setup(&f, false)); ASSERT(ast_pq_share(&f)); PASS();
+    } _test_next:;
+    act_cleanup(&f); return failures;
+}
+
 int test_app_share(void)
 {
     int failures = 0; struct ac_fixture f;
     TEST("native share confirms the exact Keep and cancel does not mutate it") {
         ASSERT(act_setup(&f, false)); ASSERT(ast_journey(&f)); PASS();
     } _test_next:;
-    act_cleanup(&f); failures += ast_snapshot_case(); failures += ast_publish_case(); failures += ast_partial_case(); failures += ast_kept_case(); failures += ast_mismatch_test(); failures += ast_forward_action_test(); return failures;
+    act_cleanup(&f); failures += ast_snapshot_case(); failures += ast_publish_case(); failures += ast_partial_case(); failures += ast_kept_case(); failures += ast_mismatch_test(); failures += ast_forward_action_test(); failures += ast_pq_case(); return failures;
 }
 #else
 int test_app_share(void) { return 0; }

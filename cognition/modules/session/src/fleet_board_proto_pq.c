@@ -15,6 +15,9 @@
 
 static_assert(FLEET_BOARD_FRAME_PQ_HEADER_BYTES == 5,
               "PQ frame header is four magic bytes and one type byte");
+static_assert((size_t)FLEET_BOARD_PQ_SIG_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE,
+              "board signature must match the SLH-DSA parameter set");
 static_assert(sizeof(FLEET_BOARD_FRAME_PQ_MAGIC) == 5,
               "PQ frame magic is four bytes plus its NUL terminator");
 static_assert(sizeof(((struct fleet_board_post *)0)->text) >

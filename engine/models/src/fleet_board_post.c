@@ -86,49 +86,8 @@ int64_t fleet_board_max_bytes(void)
     return FLEET_BOARD_STORE_MAX_BYTES;
 }
 
-/* The stored projection and the row reader are BOTH derived from the one
- * field list, so the query builder's column order and the read indices
- * cannot drift apart — neither is written down. */
 #define FB_QB_COLUMN(kind, col, member, extra) \
     ZCL_MF_CAT(QB_C_fleet_board_posts_, col),
-static const enum qb_column k_board_cols[] = {
-    ZCL_MODEL_EXPAND(FB_QB_COLUMN, FLEET_BOARD_POST_FIELDS)
-};
-#define BOARD_NCOLS (sizeof(k_board_cols) / sizeof(k_board_cols[0]))
-
-ZCL_MODEL_READ_ROW_FN(board_read_row, struct db_fleet_board_post,
-                      FLEET_BOARD_POST_FIELDS)
-
-bool fleet_board_row_read(sqlite3_stmt *s, struct db_fleet_board_post *out)
-{
-    board_read_row(out, s);
-    /* text_len is the exact SIGNED byte count, so it is re-derived from the
-     * bytes that came back rather than stored a second time and trusted. */
-    out->post.text_len = (uint32_t)strlen(out->post.text);
-
-    /* Stored bytes remain inert until both their canonical id and signature
-     * verify again. A corrupted row is logged, zeroed, and refused to every
-     * read caller. */
-    enum fleet_board_result verified = fleet_board_post_verify(&out->post);
-    if (verified != FLEET_BOARD_OK) {
-        LOG_WARN("fleet.board",
-                 "stored post seq=%lld failed read verification: %s",
-                 (long long)out->seq, fleet_board_result_string(verified));
-        /* The arrival number is this node's own bookkeeping, not post
-         * content: kept so a page walk can step past the row. */
-        int64_t arrival = out->arrival;
-        memset(out, 0, sizeof(*out));
-        out->arrival = arrival;
-        return false;
-    }
-    return true;
-}
-
-void fleet_board_select_row(struct qb *q)
-{
-    qb_select(q, QB_T_fleet_board_posts);
-    qb_select_columns(q, k_board_cols, BOARD_NCOLS);
-}
 
 /* The three narrow projections. Each one names its columns through the same
  * constructors as the full row, so inserting a column into the table cannot
@@ -364,6 +323,9 @@ static bool board_insert_stmt(struct node_db *ndb,
     qb_value_int(&q, QB_C_fleet_board_posts_body_bytes, record->body_bytes);
     qb_value_blob(&q, QB_C_fleet_board_posts_signature,
                   record->post.signature, 64);
+    if (record->post.pq_signature_len)
+        qb_value_blob(&q, QB_C_fleet_board_posts_pq_signature,
+                      record->post.pq_signature, record->post.pq_signature_len);
     qb_value_blob(&q, QB_C_fleet_board_posts_chain_prev, record->chain_prev, 32);
     qb_value_blob(&q, QB_C_fleet_board_posts_chain_hash, record->chain_hash, 32);
     qb_value_int(&q, QB_C_fleet_board_posts_received_at, record->received_at);
@@ -468,7 +430,7 @@ static bool board_append_fits(struct node_db *ndb, int64_t body_bytes)
         return false;
     }
     qb_select(&q, QB_T_fleet_board_posts);
-    qb_select_agg(&q, QB_SUM, QB_C_fleet_board_posts_body_bytes, true);
+    qb_select_agg(&q, QB_SUM, fleet_board_stored_bytes_column(ndb), true);
     if (!fleet_board_aggregate_checked(ndb, &q, &bytes)) {
         LOG_WARN("fleet.board", "append capacity byte-sum aggregate failed");
         return false;
@@ -576,6 +538,13 @@ static enum fleet_board_result board_ingest_admissible(
     r = fleet_board_post_check_time(post, now);
     if (r != FLEET_BOARD_OK)
         return r;
+    /* Existing role grants identify legacy host keys by their raw bytes. */
+    if (post->pq_signature_len) {
+        if (post->scope != FLEET_BOARD_SCOPE_PUBLIC)
+            return FLEET_BOARD_ERR_SCOPE;
+        if (!ndb->board_pq_storage)
+            return FLEET_BOARD_ERR_STORAGE;
+    }
     r = fleet_board_post_verify(post);
     if (r != FLEET_BOARD_OK)
         return r;
@@ -622,10 +591,11 @@ enum fleet_board_result fleet_board_append_record(
     struct node_db *ndb, const struct fleet_board_post *post, int64_t now,
     size_t body_len)
 {
-    if (!board_append_fits(ndb, (int64_t)body_len))
+    int64_t stored_bytes = (int64_t)body_len + post->pq_signature_len;
+    if (!board_append_fits(ndb, stored_bytes))
         return FLEET_BOARD_ERR_CAPACITY;
     if (post->kind == FLEET_BOARD_KIND_WIKI &&
-        !fleet_board_wiki_bytes_fit(ndb, (int64_t)body_len))
+        !fleet_board_wiki_bytes_fit(ndb, stored_bytes))
         return FLEET_BOARD_ERR_CAPACITY;
 
     struct db_fleet_board_post record;
@@ -1147,7 +1117,7 @@ enum fleet_board_lookup_status db_fleet_board_post_lookup_checked(
     if (!ndb || !ndb->open || !id || !out)
         return FLEET_BOARD_LOOKUP_ERROR;
     struct qb q;
-    fleet_board_select_row(&q);
+    fleet_board_select_row(&q, ndb);
     qb_where_blob(&q, QB_C_fleet_board_posts_id, QB_EQ, id, 32);
     return fleet_board_lookup_query_checked(ndb, &q, out);
 }
@@ -1301,12 +1271,11 @@ static bool fleet_board_inventory_row_valid(sqlite3_stmt *s,
            (previous == 0 || row->seq < previous);
 }
 
-static void fleet_board_inventory_query(struct qb *q, int64_t now,
+static void fleet_board_inventory_query(struct qb *q, struct node_db *ndb, int64_t now,
                                         int64_t before_seq, bool public_only,
                                         size_t max)
 {
-    qb_select(q, QB_T_fleet_board_posts);
-    qb_select_columns(q, k_board_cols, BOARD_NCOLS);
+    fleet_board_select_row(q, ndb);
     fleet_board_where_discoverable(q, now);
     if (public_only)
         qb_where_int(q, QB_C_fleet_board_posts_scope, QB_NE,
@@ -1337,7 +1306,7 @@ int db_fleet_board_ids_before(struct node_db *ndb, int64_t now,
     if (max > FLEET_BOARD_LIST_MAX)
         max = FLEET_BOARD_LIST_MAX;
     struct qb q;
-    fleet_board_inventory_query(&q, now, before_seq, public_only, max);
+    fleet_board_inventory_query(&q, ndb, now, before_seq, public_only, max);
     sqlite3_stmt *s = NULL;
     int count = 0;
     int64_t previous_seq = before_seq;
@@ -1413,7 +1382,7 @@ bool db_fleet_board_status(struct node_db *ndb, int64_t now,
     /* Each row stores the canonical size it was measured at on ingest, so
      * the footprint is one aggregate rather than a walk of every row. */
     qb_select(&q, QB_T_fleet_board_posts);
-    qb_select_agg(&q, QB_SUM, QB_C_fleet_board_posts_body_bytes, true);
+    qb_select_agg(&q, QB_SUM, fleet_board_stored_bytes_column(ndb), true);
     out->bytes = board_scalar(ndb, &q);
 
     qb_select(&q, QB_T_fleet_board_posts);
@@ -1452,8 +1421,7 @@ enum fleet_board_chain_check db_fleet_board_chain_check(
     if (!ndb || !ndb->open)
         return FLEET_BOARD_CHAIN_READ_FAILED;
     struct qb q;
-    qb_select(&q, QB_T_fleet_board_posts);
-    qb_select_columns(&q, k_board_cols, BOARD_NCOLS);
+    fleet_board_select_row(&q, ndb);
     qb_order_by(&q, QB_C_fleet_board_posts_seq, QB_ASC);
     sqlite3_stmt *s = NULL;
     if (!QB_PREPARE(ndb, &q, s)) {

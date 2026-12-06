@@ -12,6 +12,7 @@
 #include "models/database.h"
 #include "models/database_internal.h"
 #include "platform/time_compat.h"
+#include "session/fleet_board_proto.h"
 #include "util/log_macros.h"
 #include "util/ar_step_readonly.h"
 
@@ -476,32 +477,41 @@ bool create_schema(struct node_db *ndb)
 
 /* Matches the post rebuild in v82, including the inline-bundle kind range,
  * then v84/v87/v90 indexes and v93/v94 delivery storage. */
+#define MESH_POST_SCHEMA \
+    "CREATE TABLE fleet_board_posts(" \
+    "id BLOB PRIMARY KEY CHECK(length(id)=32)," \
+    "seq INTEGER NOT NULL," \
+    "kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 64)," \
+    "created_at INTEGER NOT NULL CHECK(created_at>0)," \
+    "ttl INTEGER NOT NULL CHECK(ttl BETWEEN 1 AND 2592000)," \
+    "expires_at INTEGER NOT NULL CHECK(expires_at>created_at)," \
+    "ref BLOB NOT NULL CHECK(length(ref)=32)," \
+    "host_pubkey BLOB NOT NULL CHECK(length(host_pubkey)=32)," \
+    "agent TEXT NOT NULL CHECK(length(agent)<=64)," \
+    "slug TEXT NOT NULL CHECK(length(slug)<=64)," \
+    "title TEXT NOT NULL CHECK(length(title)<=128)," \
+    "supersedes BLOB NOT NULL CHECK(length(supersedes)=32)," \
+    "receipt TEXT NOT NULL CHECK(length(receipt)<=256)," \
+    "text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 16384)," \
+    "body_bytes INTEGER NOT NULL CHECK(body_bytes BETWEEN 1 AND 17408)," \
+    "signature BLOB NOT NULL CHECK(length(signature)=64)," \
+    "chain_prev BLOB NOT NULL CHECK(length(chain_prev)=32)," \
+    "chain_hash BLOB NOT NULL CHECK(length(chain_hash)=32)," \
+    "received_at INTEGER NOT NULL CHECK(received_at>=0)," \
+    "scope INTEGER NOT NULL DEFAULT 0 CHECK(scope BETWEEN 0 AND 2)," \
+    "room TEXT NOT NULL DEFAULT '' CHECK(length(room)<=32)," \
+    "arrival INTEGER NOT NULL DEFAULT 0 CHECK(arrival>=0)"
+static_assert(FLEET_BOARD_PQ_SIG_BYTES == 7856, "board PQ schema size");
+#define MESH_POST_PQ_COLUMN \
+    "pq_signature BLOB CHECK(pq_signature IS NULL OR " \
+    "(typeof(pq_signature)='blob' AND length(pq_signature)=7856))"
+#define MESH_POST_STORED_BYTES_COLUMN \
+    "stored_bytes INTEGER GENERATED ALWAYS AS " \
+    "(body_bytes + coalesce(length(pq_signature),0)) VIRTUAL"
 static const char *const MESH_SCHEMA[] = {
     "CREATE TABLE mesh_db_meta("
     "key TEXT PRIMARY KEY,value BLOB NOT NULL) WITHOUT ROWID",
-    "CREATE TABLE fleet_board_posts("
-    "id BLOB PRIMARY KEY CHECK(length(id)=32),"
-    "seq INTEGER NOT NULL,"
-    "kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 64),"
-    "created_at INTEGER NOT NULL CHECK(created_at>0),"
-    "ttl INTEGER NOT NULL CHECK(ttl BETWEEN 1 AND 2592000),"
-    "expires_at INTEGER NOT NULL CHECK(expires_at>created_at),"
-    "ref BLOB NOT NULL CHECK(length(ref)=32),"
-    "host_pubkey BLOB NOT NULL CHECK(length(host_pubkey)=32),"
-    "agent TEXT NOT NULL CHECK(length(agent)<=64),"
-    "slug TEXT NOT NULL CHECK(length(slug)<=64),"
-    "title TEXT NOT NULL CHECK(length(title)<=128),"
-    "supersedes BLOB NOT NULL CHECK(length(supersedes)=32),"
-    "receipt TEXT NOT NULL CHECK(length(receipt)<=256),"
-    "text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 16384),"
-    "body_bytes INTEGER NOT NULL CHECK(body_bytes BETWEEN 1 AND 17408),"
-    "signature BLOB NOT NULL CHECK(length(signature)=64),"
-    "chain_prev BLOB NOT NULL CHECK(length(chain_prev)=32),"
-    "chain_hash BLOB NOT NULL CHECK(length(chain_hash)=32),"
-    "received_at INTEGER NOT NULL CHECK(received_at>=0),"
-    "scope INTEGER NOT NULL DEFAULT 0 CHECK(scope BETWEEN 0 AND 2),"
-    "room TEXT NOT NULL DEFAULT '' CHECK(length(room)<=32),"
-    "arrival INTEGER NOT NULL DEFAULT 0 CHECK(arrival>=0))",
+    MESH_POST_SCHEMA ", " MESH_POST_PQ_COLUMN ", " MESH_POST_STORED_BYTES_COLUMN ")",
     "CREATE UNIQUE INDEX idx_fleet_board_seq ON fleet_board_posts(seq)",
     "CREATE UNIQUE INDEX idx_fleet_board_arrival ON fleet_board_posts(arrival)",
     "CREATE INDEX idx_fleet_board_created ON fleet_board_posts(created_at DESC,id)",
@@ -568,6 +578,16 @@ static bool mesh_schema_apply(struct node_db *mdb, bool fresh)
     return true;
 }
 
+static bool mesh_schema_upgrade_board(struct node_db *mdb)
+{
+    if (!mesh_schema_has_ddl(mdb->db, MESH_POST_SCHEMA ")"))
+        return true;
+    return node_db_exec(mdb, "ALTER TABLE fleet_board_posts ADD COLUMN "
+                            MESH_POST_PQ_COLUMN) &&
+           node_db_exec(mdb, "ALTER TABLE fleet_board_posts ADD COLUMN "
+                            MESH_POST_STORED_BYTES_COLUMN);
+}
+
 bool create_mesh_schema(struct node_db *mdb)
 {
     if (!node_db_exec(mdb, "BEGIN IMMEDIATE"))
@@ -575,6 +595,7 @@ bool create_mesh_schema(struct node_db *mdb)
     int count = mesh_query_int(mdb->db,
         "SELECT count(*) FROM main.sqlite_schema WHERE sql IS NOT NULL");
     bool ok = (count == 0 || count == (int)(sizeof(MESH_SCHEMA) / sizeof(*MESH_SCHEMA))) &&
+              (count == 0 || mesh_schema_upgrade_board(mdb)) &&
               mesh_schema_apply(mdb, count == 0) && node_db_exec(mdb, "COMMIT");
     if (!ok) {
         (void)node_db_exec(mdb, "ROLLBACK");

@@ -3,6 +3,9 @@
 #include "vcs/package_release_pq.h"
 #include "slhdsa/slhdsa_envelope.h"
 #include "base/cleanse.h"
+#include "../../../contexts/commons/services/src/package_lifecycle_internal.h"
+#include "platform/temp_directory.h"
+#include "vcs/package_reproduce_pq.h"
 #include <stdio.h>
 #include <string.h>
 #define PQ_CHECK(e) do { if (!(e)) { fprintf(stderr, "package_release_pq:%d: %s\n", __LINE__, #e); return 1; } } while (0)
@@ -169,12 +172,61 @@ static int rpq_cases(const uint8_t *pk, const uint8_t *sk)
         rpq_boundaries(&m, wire, n);
     return result;
 }
+static int rpq_lifecycle(const uint8_t pk[48], const uint8_t sk[96])
+{
+    char temp[PLATFORM_TEMP_PATH_MAX];
+    PQ_CHECK(platform_temp_directory_create("z23-pq-policy-", temp, sizeof(temp)));
+    struct pkgl_ctx ctx = {0};
+    PQ_CHECK(snprintf(ctx.zcode_dir, sizeof(ctx.zcode_dir), "%s", temp) > 0);
+    char path[PKGL_PATH_MAX], rule[64];
+    uint8_t root[32] = {1};
+    PQ_CHECK(pkgl_verify_pq_release(&ctx, root, rule, sizeof(rule)).ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/reproductions", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_mkdir_p(path).ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/required", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, (const uint8_t *)"1", 1).ok);
+    PQ_CHECK(!pkgl_verify_pq_release(&ctx, root, rule, sizeof(rule)).ok);
+    PQ_CHECK(!strcmp(rule, "pq-release-invalid"));
+    PQ_CHECK(pkgl_join(&ctx, "pq/reproducer.pk", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, pk, 48).ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/reproducer.sk", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, sk, 96).ok);
+    uint8_t builder[48]; memcpy(builder, pk, sizeof(builder)); builder[0] ^= 1;
+    PQ_CHECK(pkgl_join(&ctx, "pq/builder.pk", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, builder, sizeof(builder)).ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/reproduce-sign", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, (const uint8_t *)"1", 1).ok);
+    struct vcs_package_build_receipt receipt = {.package_root = {1},
+        .recipe_root = {2}, .output_count = 1,
+        .outputs = {{.sha3 = {3}, .bytes = 7}}};
+    PQ_CHECK(pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    PQ_CHECK(pkgl_rm_rf(path).ok);
+    PQ_CHECK(pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    PQ_CHECK(pkgl_write_atomic(path, (const uint8_t *)"1", 1).ok);
+    receipt.outputs[0].sha3[0] ^= 1;
+    PQ_CHECK(!pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    receipt.outputs[0].sha3[0] ^= 1;
+    PQ_CHECK(pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    PQ_CHECK(!pkgl_verify_pq_reproduction(&ctx, &receipt, "other/package").ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/builder.pk", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_write_atomic(path, pk, 48).ok);
+    PQ_CHECK(!pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    receipt.output_count = 2;
+    PQ_CHECK(!pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    PQ_CHECK(pkgl_join(&ctx, "pq/required", path, sizeof(path)).ok);
+    PQ_CHECK(pkgl_rm_rf(path).ok);
+    receipt.output_count = 1;
+    PQ_CHECK(!pkgl_verify_pq_reproduction(&ctx, &receipt, "publisher/package").ok);
+    PQ_CHECK(pkgl_rm_rf(temp).ok);
+    return 0;
+}
+
 int test_package_release_pq(void)
 {
     uint8_t pk[VCS_RELEASE_PQ_PK_BYTES], sk[VCS_RELEASE_PQ_SK_BYTES], counter = 0;
     enum zcl_slhdsa_status st = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S,
         rpq_random, &counter, pk, sizeof pk, sk, sizeof sk);
-    int result = st == ZCL_SLHDSA_OK ? rpq_cases(pk, sk) : 1;
+    int result = st == ZCL_SLHDSA_OK ? (rpq_cases(pk, sk) || rpq_lifecycle(pk, sk)) : 1;
     memory_cleanse(sk, sizeof sk);
     return result;
 }

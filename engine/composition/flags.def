@@ -994,6 +994,10 @@ Z23_FLAG("ZCL_FIRST_BUILD_WORKDIR", "env_build", "-", "-",
           "undocumented; first use tools/scripts/first_build_timing.sh:auto")
 Z23_FLAG("ZCL_FLEET_BOARD_BRIDGE_BIN", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_fleet_board_bridge.c:auto")
+Z23_FLAG("ZCL_FLEET_BOARD_PQ_KEY", "env_runtime", "-", "-",
+          "Owner-private raw SLH-DSA-SHAKE-128s secret path for public apps, contrib, and wiki posts. First use engine/composition/src/boot_fleet_board.c:auto")
+Z23_FLAG("ZCL_FLEET_BOARD_REQUIRE_PQ", "env_runtime", "-", "-",
+          "When set, require pure-PQ board post signatures. First use engine/composition/src/boot_fleet_board.c:auto")
 Z23_FLAG("ZCL_FLEET_BOX", "env_build", "-", "-",
           "undocumented; first use tools/dev/fleet-identity.sh:auto")
 Z23_FLAG("ZCL_FLEET_DIR", "env_build", "-", "-",

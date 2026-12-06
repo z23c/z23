@@ -21,7 +21,8 @@
 
 /* Start `q` as a SELECT of every stored column of fleet_board_posts, in
  * the order fleet_board_row_read decodes them. */
-void fleet_board_select_row(struct qb *q);
+void fleet_board_select_row(struct qb *q, const struct node_db *ndb);
+enum qb_column fleet_board_stored_bytes_column(const struct node_db *ndb);
 
 /* Execute an exact-row query with checked read and validation. */
 enum fleet_board_lookup_status fleet_board_lookup_query_checked(

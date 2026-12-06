@@ -192,6 +192,12 @@ static DIR *za_pkgl_opendir(const char *path)
 #define package_lifecycle_rollback za_retained_twin_package_lifecycle_rollback
 #define package_lifecycle_data_dir za_retained_twin_package_lifecycle_data_dir
 #define package_lifecycle_active za_retained_twin_package_lifecycle_active
+#define package_lifecycle_pq_release_check za_retained_twin_package_lifecycle_pq_release_check
+#define package_lifecycle_pq_reproduction_check za_retained_twin_package_lifecycle_pq_reproduction_check
+#define package_lifecycle_pq_publisher za_retained_twin_package_lifecycle_pq_publisher
+#define package_lifecycle_pq_release_sign za_retained_twin_package_lifecycle_pq_release_sign
+#define pkgl_verify_pq_release za_retained_twin_pkgl_verify_pq_release
+#define pkgl_verify_pq_reproduction za_retained_twin_pkgl_verify_pq_reproduction
 #define platform_positioned_file_read za_midcopy_read
 struct zcl_result pkgl_worker_path_for_executable(const char *executable,
                                                  char *out, size_t cap);
@@ -309,6 +315,12 @@ struct zcl_result package_lifecycle_active(
 #undef package_lifecycle_rollback
 #undef package_lifecycle_data_dir
 #undef package_lifecycle_active
+#undef package_lifecycle_pq_release_check
+#undef package_lifecycle_pq_reproduction_check
+#undef package_lifecycle_pq_publisher
+#undef package_lifecycle_pq_release_sign
+#undef pkgl_verify_pq_release
+#undef pkgl_verify_pq_reproduction
 
 static bool za_exists(const char *path)
 {

@@ -1442,7 +1442,7 @@ static bool mesh_private_family(const char *path)
 }
 static bool mesh_open_handle(struct node_db *mdb, const char *path, bool create)
 {
-    *mdb = (struct node_db){.lifetime_owner_lease_slot = -1};
+    *mdb = (struct node_db){.lifetime_owner_lease_slot = -1, .board_pq_storage = true};
     if (!db_open_store_identity(mdb, path))
         LOG_FAIL("db", "mesh database: invalid path");
     node_db_state_init(mdb);
