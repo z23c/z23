@@ -13,6 +13,7 @@
 #include "chain/chainparams.h"
 #include "config/runtime.h"
 #include "controllers/yardsale_controller.h"
+#include "core/amount.h"
 #include "keys/key_io.h"
 #include "models/database.h"
 #include "models/yardsale_plan.h"
@@ -22,9 +23,9 @@
 #include "support/cleanse.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
+#include "util/template.h"
 #include "zswap/zswap_assembly.h"
 
-#include <errno.h>
 #include <stdlib.h>
 
 /* Locate the three colons of "txid:vout:value:scripthex" and bound the
@@ -170,12 +171,14 @@ static void webbuy_plan_row(struct db_yardsale_plan *row,
 
 static size_t yardsale_render_buy_plan_page(
     const struct db_yardsale_plan *plan, const uint8_t root[32],
-    const struct zswap_buyer_accept *buyer, bool committed,
+    const struct zswap_buyer_accept *buyer, uint64_t total_sats,
+    bool committed,
     uint8_t *response, size_t response_max)
 {
-    uint64_t total_sats = 0;
-    for (size_t i = 0; i < buyer->num_inputs; i++)
-        total_sats += (uint64_t)buyer->inputs[i].value_sats;
+    char token_recv[6 * ZSWAP_ADDRESS_FIELD_BYTES];
+    char change[6 * ZSWAP_ADDRESS_FIELD_BYTES];
+    html_escape(token_recv, sizeof(token_recv), buyer->token_recv_address);
+    html_escape(change, sizeof(change), buyer->change_address);
     char root_short[24];
     hex_short(root, 32, 8, root_short, sizeof(root_short));
     char page[3072];
@@ -202,7 +205,7 @@ static size_t yardsale_render_buy_plan_page(
         plan->state,
         (long long)plan->expires_unix,
         root_short,
-        buyer->token_recv_address, buyer->change_address,
+        token_recv, change,
         (size_t)buyer->num_inputs, (unsigned long long)total_sats,
         (unsigned long long)buyer->fee_sats, plan->request_hash,
         committed
@@ -234,6 +237,7 @@ struct buy_post {
     bool confirm;
     uint8_t root[32];
     uint64_t fee;
+    uint64_t total_sats;
     struct zswap_buyer_accept buyer;
     struct privkey keys[ZSWAP_MAX_BUYER_INPUTS];
     struct node_db *ndb;
@@ -351,10 +355,7 @@ static const char *buy_read_fee(struct buy_post *bp, const char *bad)
         return bad;
     if (bp->buyer.num_inputs == 0)
         bad = "at least one ZCL input is required";
-    char *end = NULL;
-    errno = 0;
-    bp->fee = strtoull(bp->fee_s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || bp->fee == 0)
+    if (!parse_strict_u64(bp->fee_s, MAX_MONEY, &bp->fee) || bp->fee == 0)
         bad = "fee must be positive sats";
     return bad;
 }
@@ -456,12 +457,29 @@ static const char *buy_plan_new(struct buy_post *bp)
 }
 
 /* Terms and ledger resolution use only public bytes. */
+static const char *buy_check_amounts(struct buy_post *bp)
+{
+    for (size_t i = 0; i < bp->buyer.num_inputs; i++) {
+        uint64_t value = (uint64_t)bp->buyer.inputs[i].value_sats;
+        if (value > MAX_MONEY - bp->total_sats)
+            return "the total ZCL input value exceeds the money limit";
+        bp->total_sats += value;
+    }
+    if (bp->fee > bp->total_sats ||
+        bp->ad.quote.zcl_amount > bp->total_sats - bp->fee)
+        return "ZCL inputs must cover the listing price and fee";
+    return NULL;
+}
+
 static const char *buy_resolve_plan(struct buy_post *bp, const char *bad)
 {
     if (bad)
         return bad;
     if (!zswap_yardsale_find(bp->root, &bp->ad))
         return "that sign is not in this node's yardsale";
+    bad = buy_check_amounts(bp);
+    if (bad)
+        return bad;
     bp->buyer.deadline_unix = bp->ad.quote.expires_unix;
     if (zswap_buyer_accept_serialize(&bp->buyer, bp->ser, sizeof(bp->ser),
                                      &bp->ser_len) != ZSWAP_ASSEMBLY_OK)
@@ -587,7 +605,7 @@ size_t yardsale_site_handle_buy_post(const uint8_t *body, size_t body_len,
                                    bad, response, response_max);
     if (bp.already_begun || !bp.arm_now)
         return yardsale_render_buy_plan_page(&bp.plan, bp.root, &bp.buyer,
-                                             bp.already_begun,
+                                             bp.total_sats, bp.already_begun,
                                              response, response_max);
     if (bp.result != YARDSALE_OK)
         return yardsale_error_page("502 Bad Gateway",

@@ -16,14 +16,21 @@
 
 #include "test/test_core.h"
 
+#include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "chain/chainparams.h"
+#include "config/db_service.h"
+#include "config/runtime.h"
+#include "controllers/yardsale_site_controller.h"
 #include "core/serialize.h"
 #include "crypto/ed25519.h"
 #include "json/json.h"
+#include "keys/key_io.h"
 #include "models/database.h"
 #include "models/zswap_ad.h"
 #include "net/msgprocessor.h"
 #include "platform/time_compat.h"
+#include "support/cleanse.h"
 #include "util/util.h"
 #include "validation/main_state.h"
 #include "zswap/zswap_quote.h"
@@ -441,6 +448,34 @@ static int t_best_price(const uint8_t net[32])
     for (size_t i = 0; i < 32; i++) other_token[i] = (uint8_t)(0x60u + i);
     ZYS_CHECK("best: unknown token empty",
               zswap_yardsale_best_for_token(other_token, now, out, 8) == 0);
+    ZYS_CHECK("best: zero capacity needs no output buffer",
+              zswap_yardsale_best_for_token(token, now, NULL, 0) == 0);
+    return failures;
+}
+
+static int t_best_at_capacity(const uint8_t net[32])
+{
+    int failures = 0;
+    const int64_t now = 1000;
+    uint8_t token[32], wire[ZSWAP_QUOTE_WIRE_BYTES];
+    zys_token(token);
+    for (uint64_t i = 0; i <= ZSWAP_YARDSALE_QUERY_CAP; i++) {
+        if (zys_wire(wire, net, 0x11, 700 + i, token, 1000,
+                     i == ZSWAP_YARDSALE_QUERY_CAP ? 1 : 1000,
+                     now - 1, now + 45) &&
+            zswap_yardsale_ingest_wire(wire, sizeof(wire), net,
+                                       100 + (int64_t)i, now, NULL) ==
+                ZSWAP_YARDSALE_INGEST_NEW)
+            continue;
+        ZYS_CHECK("best: fill past the query cap", false);
+        break;
+    }
+    struct zswap_yardsale_ad best;
+    ZYS_CHECK("best: clock before issuance shows no ads",
+              zswap_yardsale_best_for_token(token, now - 2, &best, 1) == 0);
+    ZYS_CHECK("best: considers cheaper ads beyond the query cap",
+              zswap_yardsale_best_for_token(token, now, &best, 1) == 1 &&
+              best.quote.zcl_amount == 1);
     return failures;
 }
 
@@ -577,7 +612,132 @@ static int t_dump_state(const uint8_t net[32])
               deduped && json_get_int(deduped) == 1 &&
               expired && json_get_int(expired) == 1 &&
               newest && json_get_int(newest) > now);
+    zcl_alloc_fault_fail_nth("json_push_kv_key", 2);
+    ZYS_CHECK("dump: allocation failure discards partial state",
+              !zswap_dump_state_json(&j, NULL) && j.type == JSON_NULL);
+    zcl_alloc_fault_clear();
     json_free(&j);
+    return failures;
+}
+
+static bool zys_http_status(const uint8_t *response, size_t len,
+                            const char *status)
+{
+    return len >= strlen(status) && memcmp(response, status, strlen(status)) == 0;
+}
+
+static int t_site_paths(void)
+{
+    int failures = 0;
+    static const char *const roots[] = {
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "x000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000/extra",
+    };
+    static const char *const statuses[] = {
+        "HTTP/1.1 404 ", "HTTP/1.1 400 ", "HTTP/1.1 404 ",
+    };
+    uint8_t response[4096];
+    char path[300];
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        snprintf(path, sizeof(path), "/yardsale/ad/%s?view=full", roots[i]);
+        size_t n = yardsale_site_handle_request("GET", path, NULL, 0,
+                                               response, sizeof(response));
+        ZYS_CHECK("site: listing errors use the outer HTTP status",
+                  zys_http_status(response, n, statuses[i]));
+    }
+    snprintf(path, sizeof(path), "/other/%0280d", 0);
+    ZYS_CHECK("site: long foreign route passes through",
+              yardsale_site_handle_request("GET", path, NULL, 0,
+                                            response, sizeof(response)) == 0);
+    snprintf(path, sizeof(path), "/yardsale/%0280d", 0);
+    size_t n = yardsale_site_handle_request("GET", path, NULL, 0,
+                                           response, sizeof(response));
+    ZYS_CHECK("site: long owned route is refused",
+              zys_http_status(response, n, "HTTP/1.1 400 "));
+    return failures;
+}
+
+static int t_site_buy(const uint8_t net[32])
+{
+    int failures = 0;
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    uint8_t token[32], wire[ZSWAP_QUOTE_WIRE_BYTES];
+    struct zswap_yardsale_ad ad;
+    zys_token(token);
+    bool listed = zys_wire(wire, net, 0x11, 901, token, 100, 1000,
+                           now - 1, now + 59) &&
+        zswap_yardsale_ingest_wire(wire, sizeof(wire), net, 22, now, &ad) ==
+            ZSWAP_YARDSALE_INGEST_NEW;
+    ZYS_CHECK("site: live listing for buy preview", listed);
+    if (!listed)
+        return failures;
+
+    struct privkey key = {.fValid = true, .fCompressed = true, .vch = {1}};
+    const struct chain_params *cp = chain_params_get();
+    size_t prefix_len = 0;
+    const uint8_t *prefix = chain_params_base58_prefix(
+        cp, B58_SECRET_KEY, &prefix_len);
+    char wif[128];
+    bool encoded = encode_secret(&key, prefix, prefix_len, wif, sizeof(wif));
+    ZYS_CHECK("site: fixture input key encodes", encoded);
+    memory_cleanse(&key, sizeof(key));
+    if (!encoded)
+        return failures;
+
+    char root[65], txid[65];
+    zcl_hex_encode(ad.quote_root, 32, root);
+    zcl_hex_encode(token, 32, txid);
+    static const struct { const char *fee, *value, *status, *detail; } cases[] = {
+        {"10", "1010", "200", "buyer&amp;seller"},
+        {"-10", "1010", "400", "fee must be positive sats"},
+        {"10", "9223372036854775807", "400", "exceeds the money limit"},
+        {"10", "1009", "400", "must cover the listing price and fee"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char form[1024], status[16];
+        uint8_t response[4096] = {0};
+        snprintf(form, sizeof(form),
+                 "root=%s&fee=%s&in1=%s:0:%s:51&key1=%s"
+                 "&token_recv=abcdefghijklmnopqrstbuyer%%26seller"
+                 "&change=abcdefghijklmnopqrstbuyer%%26seller",
+                 root, cases[i].fee, txid, cases[i].value, wif);
+        snprintf(status, sizeof(status), "HTTP/1.1 %s ", cases[i].status);
+        size_t n = yardsale_site_handle_request(
+            "POST", "/yardsale/buy", (const uint8_t *)form, strlen(form),
+            response, sizeof(response) - 1);
+        ZYS_CHECK("site: buy preview validates amounts and escapes text",
+                  zys_http_status(response, n, status) &&
+                  strstr((const char *)response, cases[i].detail) != NULL);
+        memory_cleanse(form, sizeof(form));
+    }
+    memory_cleanse(wif, sizeof(wif));
+    return failures;
+}
+
+static int t_site(const uint8_t net[32], const char *dir)
+{
+    int failures = 0;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/site.db", dir);
+    struct node_db ndb = {0};
+    bool opened = node_db_open(&ndb, path);
+    ZYS_CHECK("site: test plan ledger opens", opened);
+    if (!opened)
+        return failures;
+    struct db_service dbsvc;
+    db_service_init(&dbsvc);
+    bool ready = db_service_attach(&dbsvc, &ndb) && db_service_start_test_worker(&dbsvc);
+    ZYS_CHECK("site: fixture runtime ready", ready);
+    if (ready) {
+        struct app_runtime_context rt = {.db_service = &dbsvc};
+        app_runtime_set_current(&rt);
+        failures += t_site_paths();
+        failures += t_site_buy(net);
+        app_runtime_set_current(NULL);
+        db_service_stop(&dbsvc);
+    }
+    node_db_close(&ndb);
     return failures;
 }
 
@@ -630,6 +790,9 @@ int test_zswap_yardsale(void)
     failures += t_best_price(net);
 
     zswap_yardsale_reset();
+    failures += t_best_at_capacity(net);
+
+    zswap_yardsale_reset();
     failures += t_lazy_prune(net);
 
     zswap_yardsale_reset();
@@ -637,6 +800,9 @@ int test_zswap_yardsale(void)
 
     zswap_yardsale_reset();
     failures += t_dump_state(net);
+
+    zswap_yardsale_reset();
+    failures += t_site(net, dir);
 
     printf("=== zswap_yardsale complete: %d failure(s) ===\n", failures);
     return failures;

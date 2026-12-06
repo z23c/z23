@@ -316,22 +316,26 @@ int zswap_yardsale_best_for_token(const uint8_t token_id[32],
                                   int64_t now_unix,
                                   struct zswap_yardsale_ad *out, size_t max)
 {
-    if (!token_id || (!out && max > 0))
+    if (max == 0)
+        return 0;
+    if (!token_id || !out)
         LOG_RETURN(0, "zswap",
                    "yardsale_best_for_token: NULL token=%d out=%d",
                    !token_id, !out);
 
-    struct zswap_yardsale_ad match[ZSWAP_YARDSALE_QUERY_CAP];
+    struct zswap_yardsale_ad match[ZSWAP_YARDSALE_MAX_ADS];
     size_t n = 0;
     pthread_mutex_lock(&g_yardsale_mutex);
     yardsale_prune_locked(now_unix);
-    for (int i = 0; i < g_ad_count && n < ZSWAP_YARDSALE_QUERY_CAP; i++) {
-        if (memcmp(g_ads[i].quote.token_id, token_id, 32) == 0)
+    for (int i = 0; i < g_ad_count; i++) {
+        if (g_ads[i].quote.issued_unix <= now_unix &&
+            memcmp(g_ads[i].quote.token_id, token_id, 32) == 0)
             match[n++] = g_ads[i];
     }
     pthread_mutex_unlock(&g_yardsale_mutex);
 
     qsort(match, n, sizeof(match[0]), ad_price_qsort_cmp);
+    if (n > ZSWAP_YARDSALE_QUERY_CAP) n = ZSWAP_YARDSALE_QUERY_CAP;
     if (n > max) n = max;
     memcpy(out, match, n * sizeof(match[0]));
     return (int)n;
@@ -378,21 +382,27 @@ bool zswap_dump_state_json(struct json_value *out, const char *key)
     struct zswap_yardsale_counters c = g_counters;
     pthread_mutex_unlock(&g_yardsale_mutex);
 
-    json_push_kv_int(out, "cache_size", (int64_t)cache_size);
-    json_push_kv_int(out, "cache_cap", (int64_t)ZSWAP_YARDSALE_MAX_ADS);
-    json_push_kv_int(out, "wires_seen", (int64_t)c.wires_seen);
-    json_push_kv_int(out, "ads_stored", (int64_t)c.ads_stored);
-    json_push_kv_int(out, "ads_deduped", (int64_t)c.ads_deduped);
-    json_push_kv_int(out, "ads_dropped_invalid", (int64_t)c.ads_dropped_invalid);
-    json_push_kv_int(out, "ads_dropped_expired", (int64_t)c.ads_dropped_expired);
-    json_push_kv_int(out, "ads_dropped_rate", (int64_t)c.ads_dropped_rate);
-    json_push_kv_int(out, "ads_pruned", (int64_t)c.ads_pruned);
-    json_push_kv_int(out, "ads_evicted", (int64_t)c.ads_evicted);
-    json_push_kv_int(out, "oldest_expiry_unix", oldest_expiry);
-    json_push_kv_int(out, "newest_expiry_unix", newest_expiry);
-    json_push_kv_int(out, "peer_window_secs",
-                     (int64_t)ZSWAP_YARDSALE_PEER_WINDOW_SECS);
-    json_push_kv_int(out, "peer_window_max_ads",
-                     (int64_t)ZSWAP_YARDSALE_PEER_WINDOW_MAX_ADS);
+    const struct { const char *key; int64_t value; } fields[] = {
+        {"cache_size", cache_size},
+        {"cache_cap", ZSWAP_YARDSALE_MAX_ADS},
+        {"wires_seen", (int64_t)c.wires_seen},
+        {"ads_stored", (int64_t)c.ads_stored},
+        {"ads_deduped", (int64_t)c.ads_deduped},
+        {"ads_dropped_invalid", (int64_t)c.ads_dropped_invalid},
+        {"ads_dropped_expired", (int64_t)c.ads_dropped_expired},
+        {"ads_dropped_rate", (int64_t)c.ads_dropped_rate},
+        {"ads_pruned", (int64_t)c.ads_pruned},
+        {"ads_evicted", (int64_t)c.ads_evicted},
+        {"oldest_expiry_unix", oldest_expiry},
+        {"newest_expiry_unix", newest_expiry},
+        {"peer_window_secs", ZSWAP_YARDSALE_PEER_WINDOW_SECS},
+        {"peer_window_max_ads", ZSWAP_YARDSALE_PEER_WINDOW_MAX_ADS},
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (!json_push_kv_int(out, fields[i].key, fields[i].value)) {
+            json_set_null(out);
+            return false;
+        }
+    }
     return true;
 }

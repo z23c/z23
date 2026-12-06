@@ -162,19 +162,20 @@ size_t yardsale_test_render_index(struct node_db *ndb, uint8_t *out,
 
 static size_t yardsale_render_ad(struct node_db *ndb, int64_t now,
                                  const char *root_hex,
-                                 uint8_t *out, size_t out_cap)
+                                 uint8_t *out, size_t out_cap,
+                                 uint8_t *response, size_t response_max)
 {
     uint8_t root[32];
     if (!zcl_hex_decode_lower(root_hex, root, 32))
         return yardsale_error_page("400 Bad Request", "400 Bad Request",
             "the sign root must be 64 lowercase hex characters",
-            out, out_cap);
+            response, response_max);
 
     struct zswap_yardsale_ad ad;
     if (!db_zswap_ad_find(ndb, root, &ad) ||
         ad.quote.expires_unix <= now)
         return yardsale_error_page("404 Not Found", "404 Not Found",
-            "no live sign with that root", out, out_cap);
+            "no live sign with that root", response, response_max);
 
     char token_hex[65], seller_hex[65];
     zcl_hex_encode(ad.quote.token_id, 32, token_hex);
@@ -223,7 +224,8 @@ static size_t yardsale_render_ad(struct node_db *ndb, int64_t now,
         (long long)(ad.quote.expires_unix - now), root_hex);
     if (n < 0 || (size_t)n >= out_cap)
         return 0;
-    return (size_t)n;
+    return yardsale_http_response("200 OK", "text/html; charset=utf-8",
+                                  out, (size_t)n, response, response_max);
 }
 
 
@@ -269,22 +271,22 @@ static bool yardsale_site_args_valid(const char *method, const char *path,
     return method && path && response && response_max >= 1024;
 }
 
-/* Strips the query into `clean` (NUL-terminated), enforces the buffer,
- * then the /yardsale mount prefix. */
+/* Checks the mount before copying the query-free path into clean. */
 static enum yardsale_path_state yardsale_site_clean_path(const char *path,
                                                          char *clean,
                                                          size_t clean_cap)
 {
+    if (strncmp(path, "/yardsale", 9) != 0 ||
+        (path[9] != '\0' && path[9] != '/' && path[9] != '?'))
+        return YARDSALE_PATH_FOREIGN;
+
     const char *query = strchr(path, '?');
     size_t path_len = query ? (size_t)(query - path) : strlen(path);
-    if (path_len == 0 || path_len >= clean_cap)
+    if (path_len >= clean_cap)
         return YARDSALE_PATH_BAD;
     memcpy(clean, path, path_len);
     clean[path_len] = 0;
 
-    if (strncmp(clean, "/yardsale", 9) != 0 ||
-        (clean[9] != 0 && clean[9] != '/'))
-        return YARDSALE_PATH_FOREIGN;
     return YARDSALE_PATH_OK;
 }
 
@@ -315,25 +317,24 @@ static size_t yardsale_site_serve_page(struct node_db *ndb, int64_t now,
     if (!rendered)
         LOG_RETURN(0, "yardsale", "response allocation failed");
 
-    size_t rendered_len = 0;
+    size_t response_len = 0;
     if (clean[9] == 0 || strcmp(clean, "/yardsale/") == 0) {
-        rendered_len = yardsale_render_index(ndb, now, rendered,
-                                             response_max);
+        size_t rendered_len = yardsale_render_index(ndb, now, rendered,
+                                                    response_max);
+        if (rendered_len > 0)
+            response_len = yardsale_http_response(
+                "200 OK", "text/html; charset=utf-8", rendered, rendered_len,
+                response, response_max);
     } else if (strncmp(clean, "/yardsale/ad/", 13) == 0 &&
                strlen(clean + 13) == 64) {
-        rendered_len = yardsale_render_ad(ndb, now, clean + 13, rendered,
-                                          response_max);
+        response_len = yardsale_render_ad(ndb, now, clean + 13, rendered,
+                                          response_max, response, response_max);
     } else {
         free(rendered);
         return yardsale_error_page("404 Not Found", "404 Not Found",
             "no such yardsale page", response, response_max);
     }
 
-    size_t response_len = 0;
-    if (rendered_len > 0)
-        response_len = yardsale_http_response(
-            "200 OK", "text/html; charset=utf-8", rendered, rendered_len,
-            response, response_max);
     free(rendered);
     if (response_len == 0)
         return yardsale_error_page("404 Not Found", "404 Not Found",
