@@ -4123,6 +4123,30 @@ static bool nc_print_status_headline(const char *path,
     return true;
 }
 
+static bool nc_print_status_card(const char *path, const struct json_value *data,
+                                 char *card, size_t cap)
+{
+    if (strcmp(path, "status") != 0 || !nc_human() ||
+        !data || data->type != JSON_OBJ)
+        return false;
+    char headline[640];
+    const char *no_node = NULL;
+    const char *reason = json_get_str(json_get(data, "error_code"));
+    if (reason && strcmp(reason, "STATUS_SOURCE_UNAVAILABLE") == 0) {
+        int port = node_rpc_client_port();
+        if (!node_rpc_port_listening(port, 250)) {
+            (void)snprintf(headline, sizeof(headline),
+                           "No node answered on 127.0.0.1:%d (datadir %s).",
+                           port, node_rpc_client_datadir());
+            no_node = headline;
+        }
+    }
+    if (!zcl_cli_render_status_card(data, nc_render_env(), no_node, card, cap))
+        return false;
+    fputs(card, stdout);
+    return true;
+}
+
 static const char *nc_status_next_command(const char *path,
                                           const struct json_value *data,
                                           bool no_node)
@@ -4195,7 +4219,7 @@ struct nc_main_state {
     size_t budget;
     size_t max_items;
     bool seen_input, seen_input_file, seen_view, seen_side, seen_budget, seen_max_items,
-        seen_cursor, seen_format, seen_field;
+        seen_cursor, seen_format, seen_field, seen_brief;
     const char *field_csv;
     bool suggest_next;
 
@@ -4381,6 +4405,7 @@ static void nc_main_flags_reset(struct nc_main_state *st)
     st->seen_max_items = false;
     st->seen_cursor = false;
     st->seen_format = false;
+    st->seen_brief = false;
     st->field_csv = NULL;
     st->seen_field = false;
     st->suggest_next = false;
@@ -4567,6 +4592,22 @@ static enum nc_main_flag_result nc_main_apply_flag_group3(
     return NC_FLAG_UNMATCHED;
 }
 
+/* --brief is a valueless response control. */
+static enum nc_main_flag_result nc_main_apply_brief_flag(
+    const char *flag_key, const char *value, struct nc_main_state *st,
+    char *why, size_t why_cap)
+{
+    if (strcmp(flag_key, "brief") != 0)
+        return NC_FLAG_UNMATCHED;
+    if (st->seen_brief || value != NULL) {
+        (void)snprintf(why, why_cap,
+                       "--brief takes no value and may appear once");
+        return NC_FLAG_BAD;
+    }
+    st->seen_brief = true;
+    return NC_FLAG_OK;
+}
+
 /* --cursor / --json / --format / --field / --next / the removed --fields
  * and --quiet spellings: the remaining response-control flags. */
 static enum nc_main_flag_result nc_main_apply_flag_group2(
@@ -4701,7 +4742,7 @@ static enum nc_main_flag_result nc_main_apply_flag(
 {
     static const nc_main_flag_group_fn groups[] = {
         nc_main_apply_flag_group3, nc_main_apply_flag_group1,
-        nc_main_apply_flag_group4, nc_main_apply_flag_group2,
+        nc_main_apply_brief_flag, nc_main_apply_flag_group4, nc_main_apply_flag_group2,
     };
     if (!value && !nc_main_leaf_declares_key(st, flag_key) &&
         zcl_app_front_door_ignores_flag(st->spec, flag_key))
@@ -5614,7 +5655,8 @@ static bool nc_main_apply_field_selection(const struct zcl_command_spec *spec,
  * Returns true when this call is fully handled (*rc holds the process
  * exit code); false means fall through to the plain JSON document. */
 static bool nc_main_render_prose(const struct zcl_command_spec *spec,
-                                 bool seen_format, bool suggest_next,
+                                 bool seen_format, bool seen_brief,
+                                 bool suggest_next,
                                  const char *out, size_t n,
                                  enum zcl_command_exit exit_code, int *rc)
 {
@@ -5626,16 +5668,22 @@ static bool nc_main_render_prose(const struct zcl_command_spec *spec,
     if (json_read(&env, out, n) && env.type == JSON_OBJ) {
         char text[ZCL_COMMAND_LIST_BUDGET + 1];
         const struct json_value *data = json_get(&env, "data");
+        if (!seen_brief &&
+            nc_print_status_card(spec->path, data, text, sizeof(text))) {
+            json_free(&env);
+            *rc = (int)exit_code;
+            return true;
+        }
         if (nc_prose_text(spec->path, data, text, sizeof(text))) {
             /* The ONE-LINE brief is the frozen contract; on a human
              * terminal it additionally takes ANSI accents (dim keys,
              * sync/blocker tint). Pipes and NO_COLOR get the exact
              * plain line. */
+            bool status = strcmp(spec->path, "status") == 0 ||
+                          strcmp(spec->path, "core.status.brief") == 0;
             const char *emit = text;
             char colored[ZCL_COMMAND_LIST_BUDGET + 1];
-            if (nc_human() &&
-                (strcmp(spec->path, "status") == 0 ||
-                 strcmp(spec->path, "core.status.brief") == 0) &&
+            if (nc_human() && status &&
                 zcl_cli_render_brief(text, nc_render_env(), colored,
                                      sizeof(colored)) > 0)
                 emit = colored;
@@ -5644,9 +5692,7 @@ static bool nc_main_render_prose(const struct zcl_command_spec *spec,
             /* The next: line prints by default on a human terminal
              * (nc_human); pipes keep the frozen one-line contract
              * unless --next was passed explicitly. */
-            if ((suggest_next || nc_human()) &&
-                (strcmp(spec->path, "status") == 0 ||
-                 strcmp(spec->path, "core.status.brief") == 0))
+            if ((suggest_next || nc_human()) && status)
                 printf("next: %s\n",
                        nc_status_next_command(spec->path, data, no_node));
             json_free(&env);
@@ -5771,7 +5817,8 @@ int zcl_native_command_main_standalone(const char *root_word, const char *const 
         return rc;
     }
 
-    if (nc_main_render_prose(st.spec, st.seen_format, st.suggest_next, out, n,
+    if (nc_main_render_prose(st.spec, st.seen_format, st.seen_brief, st.suggest_next,
+                             out, n,
                              exit_code, &rc)) {
         free(out);
         return rc;

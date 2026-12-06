@@ -2404,6 +2404,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
 /* Full-suite part 5: agent sync architecture contracts and spec stories. */
 static void run_full_suite_late_and_specs(int *failures)
 {
+    { extern int test_onboarding_ux(void); *failures += test_onboarding_ux(); }
     /* Step-0 contracts commit — agent-oriented sync architecture (tidy-fog). */
     { extern int test_sync_reduce(void); *failures += test_sync_reduce(); }
     { extern int test_sync_reduce_invariants(void); *failures += test_sync_reduce_invariants(); }

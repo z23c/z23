@@ -41,6 +41,7 @@ struct zcl_status_journey_sources {
     const char *mempool;
     const char *pace;
     const char *frontdoor;
+    const char *onion;
 };
 /* Compose the journey body from already-fetched sources. No I/O. */
 char *zcl_native_status_journey_compose(

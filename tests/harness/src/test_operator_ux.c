@@ -1188,6 +1188,7 @@ static int test_status_cli_no_node_headline(void)
     int closed_fd = -1, open_fd = -1;
     int closed_port = ux_hold_loopback_port(false, &closed_fd);
     int listen_port = ux_hold_loopback_port(true, &open_fd);
+    const char *brief_args[] = { "--brief" };
     const char *json_args[] = { "--format=json" };
     char want[256];
     (void)snprintf(want, sizeof(want),
@@ -1204,7 +1205,7 @@ static int test_status_cli_no_node_headline(void)
         PASS();
     }
     TEST("status CLI on a terminal leads with the plain sentence") {
-        ASSERT(ux_status_cli_capture("1", closed_port, NULL, 0, human,
+        ASSERT(ux_status_cli_capture("1", closed_port, brief_args, 1, human,
                                      sizeof(human)));
         ASSERT(strncmp(human, want, strlen(want)) == 0);
         const char *line2 = human + strlen(want);
@@ -1218,10 +1219,27 @@ static int test_status_cli_no_node_headline(void)
         PASS();
     }
     TEST("status CLI on a terminal says nothing when the RPC port listens") {
-        ASSERT(ux_status_cli_capture("1", listen_port, NULL, 0, out, sizeof(out)));
+        ASSERT(ux_status_cli_capture("1", listen_port, brief_args, 1, out, sizeof(out)));
         ASSERT(strncmp(out, "node=blocked synced=no ", 23) == 0);
         ASSERT(strstr(out, "No node") == NULL);
         ASSERT(strstr(out, "\nnext: z23 core status brief\n") != NULL);
+        PASS();
+    }
+    TEST("status CLI warm card checks the port and ends with its next command") {
+        char endpoint[48];
+        (void)snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%d", closed_port);
+        ASSERT(ux_status_cli_capture("1", closed_port, NULL, 0, human, sizeof(human)));
+        ASSERT(strstr(human, endpoint) != NULL);
+        ASSERT(strstr(human, "node=blocked") == NULL);
+        ASSERT(strstr(human, "wallet=not_ready") == NULL);
+        ASSERT(strstr(human, "\nnext: ") != NULL);
+        ASSERT_STR_EQ(strstr(human, "\nnext: "), "\nnext: z23\n");
+        ASSERT(ux_status_cli_capture("1", listen_port, NULL, 0, out, sizeof(out)));
+        ASSERT(strstr(out, "127.0.0.1:") == NULL);
+        ASSERT(strstr(out, "node=blocked") == NULL);
+        ASSERT(strstr(out, "wallet=not_ready") == NULL);
+        ASSERT(strstr(out, "\nnext: ") != NULL);
+        ASSERT_STR_EQ(strstr(out, "\nnext: "), "\nnext: z23 core status brief\n");
         PASS();
     }
     TEST("status CLI --format=json on a terminal stays the JSON document") {
@@ -1343,12 +1361,14 @@ static const char ux_refused_reply[] =
 static const char *g_ux_general_reply;
 static const char *g_ux_fd_reply;
 static int g_ux_calls;
-static int g_ux_fd_calls;
+static int g_ux_fd_calls, g_ux_onion_calls;
 
 static char *ux_busy_rpc(const char *method, const char *params_json)
 {
     (void)params_json;
     g_ux_calls++;
+    if (strcmp(method, "onionstatus") == 0)
+        g_ux_onion_calls++;
     if (strcmp(method, "dumpstate") == 0) {
         g_ux_fd_calls++;
         return strdup(g_ux_fd_reply);
@@ -1394,6 +1414,7 @@ static bool ux_run_journey(const char *general, const char *frontdoor,
     g_ux_fd_reply = frontdoor;
     g_ux_calls = 0;
     g_ux_fd_calls = 0;
+    g_ux_onion_calls = 0;
     node_rpc_client_set_test_hook(ux_busy_rpc);
     struct zcl_native_body_err err = {0};
     char *body = zcl_native_status_journey_body(NULL, &err);
@@ -1583,22 +1604,23 @@ static const char ux_truncated_reply[] =
     "dropped\"}}";
 
 /* Pinned literal: the skew brief is not a usable brief, so today's code
- * prints the unavailable line after all six calls. */
+ * prints the unavailable line after the six existing calls and onion status. */
 static const char ux_skew_line[] =
     "node=blocked synced=no wallet=not_ready receive=no send=no "
     "spendable_zat=unknown pending_zat=unknown reserved_zat=unknown "
     "blocker=STATUS_SOURCE_UNAVAILABLE next_action=z23 core status brief";
 
-static int test_status_answered_brief_body_makes_six_calls(void)
+static int test_status_answered_brief_body_queries_onion(void)
 {
     int failures = 0;
-    TEST("answered brief: six general calls, no front-door call, today's line") {
+    TEST("answered brief: six existing calls and one onion status call") {
         char fd[1024], line[1024];
         struct json_value d;
         ux_fd_fixture(fd, sizeof(fd), 3320884, false);
         ASSERT(ux_run_journey(ux_skew_brief, fd, line, sizeof(line), &d));
         ASSERT_EQ(g_ux_fd_calls, 0);
-        ASSERT_EQ(g_ux_calls, 6);
+        ASSERT_EQ(g_ux_calls - g_ux_onion_calls, 6);
+        ASSERT_EQ(g_ux_onion_calls, 1);
         ASSERT_STR_EQ(line, ux_skew_line);
         ASSERT(json_get(&d, "tip_height") == NULL);
         json_free(&d);
@@ -1864,7 +1886,7 @@ int test_operator_ux(void)
     failures += test_status_busy_each_freshness_guard_alone();
     failures += test_status_busy_peer_gap_keeps_trust_label();
     failures += test_status_busy_unpublished_tip_is_unknown();
-    failures += test_status_answered_brief_body_makes_six_calls();
+    failures += test_status_answered_brief_body_queries_onion();
     failures += test_status_truncated_brief_uses_frontdoor();
     failures += test_status_refused_node_skips_frontdoor();
     failures += test_status_answered_brief_ignores_frontdoor();

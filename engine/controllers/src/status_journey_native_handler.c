@@ -185,6 +185,8 @@ struct journey_facts {
     bool chain_fields, healthy, synced, tip_follow, wallet_view;
     bool wallet_spend_allowed;
     int64_t hstar, header, gap, peers;
+    bool peer_best_known;
+    int64_t peer_best;
     const char *sync_state, *primary_blocker;
     const char *pace;   /* node_pace word, NULL when the node did not answer */
     /* The brief's zcl.status_trust.v1 object, NULL on an older node. */
@@ -206,7 +208,10 @@ struct journey_facts {
 static void journey_read_chain(struct journey_facts *f,
                                const struct json_value *brief, bool brief_ok)
 {
-    f->chain_fields = brief_ok &&
+    if (!brief_ok)
+        brief = NULL;
+    f->peer_best_known = journey_nonnegative(brief, "peer_best", &f->peer_best);
+    f->chain_fields =
         journey_nonnegative(brief, "hstar", &f->hstar) &&
         journey_nonnegative(brief, "header_height", &f->header) &&
         journey_nonnegative(brief, "gap", &f->gap) &&
@@ -216,11 +221,9 @@ static void journey_read_chain(struct journey_facts *f,
         journey_bool(brief, "wallet_view_ready", &f->wallet_view) &&
         journey_bool(brief, "wallet_spend_allowed",
                      &f->wallet_spend_allowed);
-    f->sync_state = brief_ok
-        ? json_get_str(json_get(brief, "sync_state")) : NULL;
-    f->primary_blocker = brief_ok
-        ? json_get_str(json_get(brief, "primary_blocker")) : NULL;
-    const struct json_value *trust = brief_ok ? json_get(brief, "trust") : NULL;
+    f->sync_state = json_get_str(json_get(brief, "sync_state"));
+    f->primary_blocker = json_get_str(json_get(brief, "primary_blocker"));
+    const struct json_value *trust = json_get(brief, "trust");
     f->trust = journey_is_obj(trust) ? trust : NULL;
     /* Payment readiness follows the authoritative served frontier, not the
      * background archive FSM.  A node may keep fetching historical bodies
@@ -371,6 +374,7 @@ static void journey_render_chain(struct json_value *out,
                              f->header);
     status_push_int_if_known(out, "gap", f->chain_fields, f->gap);
     status_push_int_if_known(out, "peer_count", f->chain_fields, f->peers);
+    status_push_int_if_known(out, "peer_best", f->peer_best_known, f->peer_best);
     (void)json_push_kv_str(out, "sync_state",
                            f->sync_state ? f->sync_state : "unknown");
     (void)json_push_kv_str(out, "primary_blocker",
@@ -545,6 +549,28 @@ static void journey_push_unknown(struct json_value *out, const char *key)
     status_push_int_if_known(out, key, false, 0);
 }
 
+static void journey_render_onion(struct json_value *out, const char *raw)
+{
+    static const char *const states[] = {
+        "ready", "bootstrapping", "publishing", "disabled", "unavailable",
+    };
+    struct json_value doc;
+    const char *state = "unknown";
+    bool ready = false, known = false, tor_ready = false;
+    if (journey_obj(&doc, raw)) {
+        const char *word = json_get_str(json_get(&doc, "bootstrap_state"));
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++)
+            if (word && strcmp(word, states[i]) == 0) state = states[i];
+        known = journey_bool(&doc, "onion_service_ready", &ready);
+        if (ready && (!journey_bool(&doc, "tor_ready", &tor_ready) || !tor_ready))
+            known = false;
+    }
+    json_free(&doc);
+    (void)json_push_kv_str(out, "tor_state", state);
+    if (known) (void)json_push_kv_bool(out, "onion_service_ready", ready);
+    else journey_push_unknown(out, "onion_service_ready");
+}
+
 static void journey_render_degraded_chain(struct json_value *out,
                                           const struct json_value *st)
 {
@@ -552,10 +578,11 @@ static void journey_render_degraded_chain(struct json_value *out,
     bool tip_known = journey_fd_tip(st, &tip);
     bool gap_known = journey_fd_peer_gap(st, &gap);
     (void)json_push_kv_bool(out, "status_complete", false);
+    journey_render_onion(out, NULL);
     (void)json_push_kv_bool(out, "node_healthy", false);
     static const char *const unknown_keys[] = {
         "synced", "gap", "wallet_ready", "can_receive", "can_send", "can_send_transparent",
-        "can_send_sapling", "header_height", "peer_count",
+        "can_send_sapling", "header_height", "peer_count", "peer_best",
     };
     for (size_t i = 0; i < sizeof(unknown_keys) / sizeof(unknown_keys[0]); i++)
         journey_push_unknown(out, unknown_keys[i]);
@@ -661,6 +688,7 @@ char *zcl_native_status_journey_compose(
     json_init(&out);
     json_set_object(&out);
     journey_render_chain(&out, &f);
+    journey_render_onion(&out, src->onion);
     journey_render_money(&out, &f);
     journey_render_wallet(&out, &f);
     journey_render_reason(&out, &f, reason);
@@ -736,13 +764,16 @@ char *zcl_native_status_journey_body(const struct json_value *args,
         JOURNEY_RPC_TOTAL_MS);
     char *pace_raw = node_rpc_call_deadline(
         "getnodepace", NULL, JOURNEY_RPC_CONNECT_MS, JOURNEY_RPC_TOTAL_MS);
+    char *onion_raw = node_rpc_call_deadline(
+        "onionstatus", NULL, JOURNEY_RPC_CONNECT_MS, JOURNEY_RPC_TOTAL_MS);
     const struct zcl_status_journey_sources src = {
+        .onion = onion_raw,
         .brief = brief_raw, .money = money_raw, .wallet = wallet_raw,
         .backup = backup_raw, .mempool = mempool_raw, .pace = pace_raw,
     };
     char *body = zcl_native_status_journey_compose(&src, err);
     free(brief_raw); free(money_raw); free(wallet_raw); free(backup_raw);
-    free(mempool_raw); free(pace_raw);
+    free(mempool_raw); free(pace_raw); free(onion_raw);
     return body;
 }
 

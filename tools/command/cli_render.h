@@ -38,6 +38,11 @@ struct zcl_cli_render_env {
  * Pure: reads isatty/ioctl/getenv only. */
 struct zcl_cli_render_env zcl_cli_render_resolve(int fd);
 
+size_t zcl_cli_render_status_card(const struct json_value *data,
+                                  const struct zcl_cli_render_env *env,
+                                  const char *no_node_headline,
+                                  char *out, size_t cap);
+
 /* Render one canonical JSON document (the exact text the JSON path would
  * print) for a human. Dispatches on the document's own "schema" field:
  *   zcl.command_menu.v1    — branch menu / discover help  → table
