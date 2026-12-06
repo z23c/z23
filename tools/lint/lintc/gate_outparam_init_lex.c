@@ -254,6 +254,9 @@ static void op_openers(struct op_fn *f, int slashes)
 static int op_strip(struct op_fn *f)
 {
     char *s = f->work.p;
+    /* Literal replacement cannot introduce a star-slash. */
+    if (f->incomment && !strstr(s, "*/"))
+        return 1;
     if (strchr(s, '"'))
         op_requote(s, '"', "\"\"");
     if (f->mode == OP_MODE_SCAN) {

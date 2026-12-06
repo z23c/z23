@@ -241,18 +241,18 @@ static void rma_check_line(const char *path, int lineno, char *buf, size_t n,
     }
 }
 
-static int rma_buf_has_alloc(const char *buf, size_t len)
+static const char *rma_next_alloc(const char *buf, size_t len)
 {
     const char *p = buf, *end = len >= 5 ? buf + len - 4 : buf;
     for (; p < end; p++) {
         const char *q = memchr(p, 'a', (size_t)(end - p));
         if (!q)
-            return 0;
+            return NULL;
         if (memcmp(q, "alloc", 5) == 0)
-            return 1;
+            return q;
         p = q;
     }
-    return 0;
+    return NULL;
 }
 
 static int rma_scan_fdopen(int fd, const char *path, const regex_t *re,
@@ -282,17 +282,23 @@ static void rma_scan_buf(const char *path, const char *raw, size_t len,
                          int *nallow, char viol[][RMA_LINE], int *nv)
 {
     char buf[RMA_LINE];
-    size_t pos = 0;
+    const char *end = raw + len;
+    const char *alloc = rma_next_alloc(raw, len);
     int lineno = 0;
-    while (pos < len) {
-        size_t max_n = len - pos < RMA_LINE - 1 ? len - pos : RMA_LINE - 1;
-        const char *nl = memchr(raw + pos, '\n', max_n);
-        size_t n = nl ? (size_t)(nl - (raw + pos)) + 1 : max_n;
-        memcpy(buf, raw + pos, n);
-        buf[n] = '\0';
+    while (alloc) {
+        size_t left = (size_t)(end - raw);
+        size_t max_n = left < RMA_LINE - 1 ? left : RMA_LINE - 1;
+        const char *nl = memchr(raw, '\n', max_n);
+        size_t n = nl ? (size_t)(nl - raw) + 1 : max_n;
         lineno++;
-        rma_check_line(path, lineno, buf, n, re, allow, nallow, viol, nv);
-        pos += n;
+        if (alloc < raw + n) {
+            /* Keep fgets chunk boundaries, including for split tokens. */
+            memcpy(buf, raw, n);
+            buf[n] = '\0';
+            rma_check_line(path, lineno, buf, n, re, allow, nallow, viol, nv);
+            alloc = rma_next_alloc(raw + n, left - n);
+        }
+        raw += n;
     }
 }
 
@@ -349,8 +355,7 @@ static int rma_scan_file(const char *path, const regex_t *re,
     }
     if (close(fd) != 0)
         return rma_unproven(path);
-    if (rma_buf_has_alloc(raw, total))
-        rma_scan_buf(path, raw, total, re, allow, nallow, viol, nv);
+    rma_scan_buf(path, raw, total, re, allow, nallow, viol, nv);
     return 0;
 }
 

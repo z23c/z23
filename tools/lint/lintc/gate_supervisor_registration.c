@@ -230,7 +230,8 @@ static int sr_load_base(struct sr_base *b, const char *path)
     return 0;
 }
 
-static int sr_file_has(const char *path, const regex_t *re)
+static int sr_file_has(const char *path, const regex_t *re,
+                       const char *literal, const char *alternate)
 {
     FILE *f = fopen(path, "r");
     char buf[SR_LINE];
@@ -240,7 +241,8 @@ static int sr_file_has(const char *path, const regex_t *re)
         return -1;
     }
     while (fgets(buf, (int)sizeof buf, f))
-        if (regexec(re, buf, 0, NULL, 0) == 0) {
+        if ((strstr(buf, literal) || (alternate && strstr(buf, alternate)))
+            && regexec(re, buf, 0, NULL, 0) == 0) {
             hit = 1;
             break;
         }
@@ -251,21 +253,20 @@ static int sr_file_has(const char *path, const regex_t *re)
 static int sr_unmarked_pthread(const char *path, const regex_t *pt)
 {
     FILE *f = fopen(path, "r");
-    char cur[SR_LINE], prev[SR_LINE];
-    int hit = 0;
-    prev[0] = '\0';
+    char cur[SR_LINE];
+    int hit = 0, prev_marked = 0;
     if (!f) {
         sr_unreadable(path);
         return -1;
     }
     while (fgets(cur, (int)sizeof cur, f)) {
-        if (regexec(pt, cur, 0, NULL, 0) == 0
-            && strstr(cur, "raw-pthread-ok") == NULL
-            && strstr(prev, "raw-pthread-ok") == NULL)
+        int marked = strstr(cur, "raw-pthread-ok") != NULL;
+        if (!marked && !prev_marked && strstr(cur, "pthread_create")
+            && regexec(pt, cur, 0, NULL, 0) == 0) {
             hit = 1;
-        memcpy(prev, cur, strlen(cur) + 1);
-        if (hit)
             break;
+        }
+        prev_marked = marked;
     }
     fclose(f);
     return hit;
@@ -274,7 +275,7 @@ static int sr_unmarked_pthread(const char *path, const regex_t *pt)
 static int sr_long_running(const char *path, const regex_t *spawn,
                            const regex_t *pt)
 {
-    int a = sr_file_has(path, spawn);
+    int a = sr_file_has(path, spawn, "thread_registry_spawn", "health_register_periodic(");
     int b;
     if (a < 0)
         return -1;
@@ -342,12 +343,12 @@ static int sr_one(const char *path, const regex_t *cover, const regex_t *ok,
         return 2;
     if (!lr)
         return 0;
-    h = sr_file_has(path, cover);
+    h = sr_file_has(path, cover, "register", NULL);
     if (h < 0)
         return 2;
     if (h)
         return 0;
-    h = sr_file_has(path, ok);
+    h = sr_file_has(path, ok, "supervisor-ok:", NULL);
     if (h < 0)
         return 2;
     if (h || sr_bhas(base, path))
