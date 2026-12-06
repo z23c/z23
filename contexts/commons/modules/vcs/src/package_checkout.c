@@ -44,6 +44,7 @@ enum vcs_package_checkout_result vcs_package_checkout(
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -291,6 +292,27 @@ static enum vcs_package_checkout_result checkout_materialize_publish(
     return result;
 }
 
+static bool checkout_create_stage(int parent_fd, const char *leaf,
+                                  char *stage, size_t stage_cap)
+{
+    static atomic_uint checkout_sequence;
+    for (unsigned attempt = 0; attempt < 16u; attempt++) {
+        unsigned sequence = atomic_fetch_add_explicit(&checkout_sequence, 1u,
+                                                       memory_order_relaxed);
+        int n = snprintf(stage, stage_cap, ".zcheckout.%ld.%u",
+                         (long)getpid(), sequence);
+        if (n <= 0 || (size_t)n >= stage_cap)
+            return false;
+        if (strcmp(stage, leaf) == 0)
+            continue;
+        if (mkdirat(parent_fd, stage, 0700) == 0)
+            return true;
+        if (errno != EEXIST)
+            return false;
+    }
+    return false;
+}
+
 static enum vcs_package_checkout_result checkout_publish(
     struct vcs_package_store *store, const uint8_t package_root[32],
     const char *destination, const struct vcs_package_manifest *manifest,
@@ -312,10 +334,7 @@ static enum vcs_package_checkout_result checkout_publish(
         return VCS_PACKAGE_CHECKOUT_DESTINATION;
     }
     char stage[NAME_MAX + 1u];
-    int n = snprintf(stage, sizeof(stage), ".%s.zcheckout.%ld", leaf,
-                     (long)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(stage) ||
-        mkdirat(parent_fd, stage, 0700) != 0) {
+    if (!checkout_create_stage(parent_fd, leaf, stage, sizeof(stage))) {
         close(parent_fd);
         return VCS_PACKAGE_CHECKOUT_DESTINATION;
     }

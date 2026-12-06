@@ -145,18 +145,8 @@ static const struct accept_ns_record *accept_ns_find(
     return NULL;
 }
 
-static bool accept_pub_record(struct vcs_package_accept *accept,
-                              const uint8_t pubkey[33], uint64_t sequence,
-                              const uint8_t release_id[32])
+static bool accept_pub_reserve(struct vcs_package_accept *accept)
 {
-    struct accept_pub_record *record = accept_pub_find(accept, pubkey);
-    if (record) {
-        record->sequence = sequence;
-        memcpy(record->release_id, release_id, 32);
-        return true;
-    }
-    if (accept->pubs_count >= VCS_PACKAGE_ACCEPT_MAX_PUBLISHERS)
-        LOG_FAIL("vcs.accept", "publisher limit reached");
     if (accept->pubs_count == accept->pubs_cap) {
         size_t cap = accept->pubs_cap ? accept->pubs_cap * 2 : 16;
         if (cap > VCS_PACKAGE_ACCEPT_MAX_PUBLISHERS)
@@ -168,18 +158,11 @@ static bool accept_pub_record(struct vcs_package_accept *accept,
         accept->pubs = pubs;
         accept->pubs_cap = cap;
     }
-    struct accept_pub_record *fresh = &accept->pubs[accept->pubs_count++];
-    memcpy(fresh->pubkey, pubkey, VCS_PACKAGE_RELEASE_PUBKEY_BYTES);
-    fresh->sequence = sequence;
-    memcpy(fresh->release_id, release_id, 32);
     return true;
 }
 
-static bool accept_ns_bind(struct vcs_package_accept *accept,
-                           const char *publisher, const uint8_t pubkey[33])
+static bool accept_ns_reserve(struct vcs_package_accept *accept)
 {
-    if (accept->ns_count >= VCS_PACKAGE_ACCEPT_MAX_NAMESPACES)
-        LOG_FAIL("vcs.accept", "namespace limit reached");
     if (accept->ns_count == accept->ns_cap) {
         size_t cap = accept->ns_cap ? accept->ns_cap * 2 : 16;
         if (cap > VCS_PACKAGE_ACCEPT_MAX_NAMESPACES)
@@ -192,10 +175,6 @@ static bool accept_ns_bind(struct vcs_package_accept *accept,
         accept->namespaces = namespaces;
         accept->ns_cap = cap;
     }
-    struct accept_ns_record *fresh =
-        &accept->namespaces[accept->ns_count++];
-    snprintf(fresh->publisher, sizeof(fresh->publisher), "%s", publisher);
-    memcpy(fresh->pubkey, pubkey, VCS_PACKAGE_RELEASE_PUBKEY_BYTES);
     return true;
 }
 
@@ -271,7 +250,7 @@ static enum vcs_package_accept_result accept_commit_release(
     struct vcs_package_accept *accept,
     const struct vcs_package_release *release,
     const uint8_t release_id[32], const char *publisher,
-    const struct accept_pub_record *cursor,
+    struct accept_pub_record *cursor,
     const struct accept_ns_record *ns)
 {
     /* Accepted. Bound checks happen BEFORE any mutation so a refusal
@@ -280,12 +259,20 @@ static enum vcs_package_accept_result accept_commit_release(
         return VCS_PACKAGE_ACCEPT_ERR_LIMIT;
     if (!ns && accept->ns_count >= VCS_PACKAGE_ACCEPT_MAX_NAMESPACES)
         return VCS_PACKAGE_ACCEPT_ERR_LIMIT;
-    if (!accept_pub_record(accept, release->publisher_pubkey,
-                           release->publisher_sequence, release_id))
+    if ((!cursor && !accept_pub_reserve(accept)) ||
+        (!ns && !accept_ns_reserve(accept)))
         return VCS_PACKAGE_ACCEPT_ERR_ALLOC;
-    if (!ns && !accept_ns_bind(accept, publisher,
-                               release->publisher_pubkey))
-        return VCS_PACKAGE_ACCEPT_ERR_ALLOC;
+    if (!cursor) {
+        cursor = &accept->pubs[accept->pubs_count++];
+        memcpy(cursor->pubkey, release->publisher_pubkey, sizeof(cursor->pubkey));
+    }
+    cursor->sequence = release->publisher_sequence;
+    memcpy(cursor->release_id, release_id, sizeof(cursor->release_id));
+    if (!ns) {
+        struct accept_ns_record *fresh = &accept->namespaces[accept->ns_count++];
+        memcpy(fresh->publisher, publisher, strlen(publisher) + 1u);
+        memcpy(fresh->pubkey, release->publisher_pubkey, sizeof(fresh->pubkey));
+    }
     return VCS_PACKAGE_ACCEPT_OK;
 }
 

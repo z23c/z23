@@ -27,6 +27,7 @@
 #include "platform/private_file.h"
 #include "base/hex.h"
 #include "base/cleanse.h"
+#include "base/safe_alloc.h"
 #include "slhdsa/slhdsa_kat.h"
 #include "slhdsa/slhdsa_envelope.h"
 
@@ -777,6 +778,46 @@ static int t_accept_pq_aliases(void)
     return failures;
 }
 
+static int t_accept_namespace_allocation_failure(void)
+{
+    int failures = 0;
+    struct vcs_package_release first, second;
+    struct vcs_package_accept *accept = vcs_package_accept_new();
+    bool ready = accept && va_fixture(&first, 1, 1, "first/pkg") &&
+                 va_fixture(&second, 1, 2, "second/pkg");
+    VA_CHECK("allocation failure fixture", ready);
+    if (!ready) {
+        vcs_package_accept_free(accept);
+        return failures;
+    }
+    zcl_alloc_fault_fail_next("vcs_accept_namespaces");
+    enum vcs_package_accept_result result = vcs_package_accept(accept, &first);
+    zcl_alloc_fault_clear();
+    VA_CHECK("namespace allocation failure leaves no new cursor",
+             result == VCS_PACKAGE_ACCEPT_ERR_ALLOC &&
+             !vcs_package_accept_lookup(accept, first.publisher_pubkey, NULL, NULL));
+    VA_CHECK("a release refused for allocation can be retried",
+             vcs_package_accept(accept, &first) == VCS_PACKAGE_ACCEPT_OK);
+
+    struct vcs_package_accept *copy = vcs_package_accept_clone(accept);
+    vcs_package_accept_free(accept);
+    VA_CHECK("clone has a full namespace allocation", copy != NULL);
+    if (!copy)
+        return failures;
+    zcl_alloc_fault_fail_next("vcs_accept_namespaces");
+    result = vcs_package_accept(copy, &second);
+    zcl_alloc_fault_clear();
+    uint64_t sequence = 0;
+    VA_CHECK("namespace growth failure preserves an existing cursor",
+             result == VCS_PACKAGE_ACCEPT_ERR_ALLOC &&
+             vcs_package_accept_lookup(copy, first.publisher_pubkey, &sequence, NULL) &&
+             sequence == first.publisher_sequence);
+    VA_CHECK("a refused update can be retried",
+             vcs_package_accept(copy, &second) == VCS_PACKAGE_ACCEPT_OK);
+    vcs_package_accept_free(copy);
+    return failures;
+}
+
 int test_vcs_accept(void)
 {
     printf("\n=== vcs_accept: node-bound release acceptance ===\n");
@@ -785,6 +826,7 @@ int test_vcs_accept(void)
     failures += t_accept_sequence_rules();
     failures += t_accept_node_bound_rules();
     failures += t_accept_namespace_binding();
+    failures += t_accept_namespace_allocation_failure();
     failures += t_accept_invalid_and_strings();
     failures += t_observe_store_cursor();
     failures += t_accept_pq_receipt();

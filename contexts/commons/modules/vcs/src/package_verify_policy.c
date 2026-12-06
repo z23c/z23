@@ -119,7 +119,7 @@ bool vcs_verifier_policy_add(struct vcs_verifier_policy *policy,
 bool vcs_verifier_policy_contains(const struct vcs_verifier_policy *policy,
                                   const uint8_t pubkey[33])
 {
-    if (!policy || !pubkey)
+    if (!policy || !pubkey || policy->count > VCS_VERIFIER_POLICY_MAX_KEYS)
         return false;
     for (size_t i = 0; i < policy->count; i++)
         if (memcmp(policy->keys[i], pubkey, 33) == 0)
@@ -218,9 +218,10 @@ bool vcs_verifier_policy_load(struct vcs_verifier_policy *policy,
             *err_out = VCS_VERIFIER_POLICY_ERR_IO;
         LOG_FAIL(POLICY_LOG, "Not enough memory to read verifier policy %s. Close other applications and try again.", path);
     }
-    size_t len = fread(text, 1, VCS_VERIFIER_POLICY_MAX_FILE_BYTES, f);
-    bool bad = ferror(f) || !feof(f); /* !feof: longer than the bound */
-    fclose(f);
+    size_t len = fread(text, 1, VCS_VERIFIER_POLICY_MAX_FILE_BYTES + 1u, f);
+    bool bad = ferror(f) || len > VCS_VERIFIER_POLICY_MAX_FILE_BYTES;
+    if (fclose(f) != 0)
+        bad = true;
     if (bad) {
         free(text);
         if (err_out)
@@ -306,9 +307,12 @@ void vcs_verify_evaluate(const struct vcs_verify_candidate *candidates,
                          const struct vcs_verifier_policy *policy,
                          struct vcs_verify_quorum *out)
 {
+    if (!out)
+        return;
     memset(out, 0, sizeof(*out));
     if (!candidates || !package_root || !release_id || !recipe_root ||
-        !publisher_pubkey || !policy)
+        !publisher_pubkey || !policy || candidate_count > UINT32_MAX ||
+        candidate_count > SIZE_MAX / sizeof(*candidates))
         return;
     out->candidates = (uint32_t)candidate_count;
 
@@ -317,18 +321,7 @@ void vcs_verify_evaluate(const struct vcs_verify_candidate *candidates,
      * enters it only when COUNTED, so every entry belongs to exactly one
      * class — the per-class count cannot double-count a key). */
     size_t class_counts[6] = { 0 };
-    uint8_t(*signer_store)[VCS_PACKAGE_ATTEST_PUBKEY_BYTES] = NULL;
-    if (candidate_count > 0) {
-        signer_store = zcl_malloc(
-            candidate_count * sizeof(*signer_store), "verify_signers");
-        if (!signer_store) {
-            /* Cannot track distinct signers: no honest quorum is possible,
-             * so evaluate nothing (out stays zeroed) rather than risk a
-             * duplicate-inflated count. */
-            LOG_ERROR(POLICY_LOG, "alloc %zu signer slots", candidate_count);
-            return;
-        }
-    }
+    uint8_t signer_store[VCS_VERIFIER_POLICY_MAX_KEYS][VCS_PACKAGE_ATTEST_PUBKEY_BYTES];
     size_t store_used = 0;
 
     for (size_t i = 0; i < candidate_count; i++) {
@@ -366,7 +359,6 @@ void vcs_verify_evaluate(const struct vcs_verify_candidate *candidates,
     out->quorum_class = out->quorum_reached ? best_class : 0;
     out->verified = out->quorum_reached &&
                     vcs_package_attest_result_is_pass(best_class);
-    free(signer_store);
 }
 
 /* ── FIPS 205 SLH-DSA-SHAKE-192s signed verify policy ──────────────── */

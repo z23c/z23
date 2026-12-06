@@ -123,7 +123,7 @@ static bool package_manifest_totals(const struct vcs_package_manifest *manifest,
     if (!manifest || !total_bytes || !total_chunks ||
         manifest->count > VCS_PACKAGE_MAX_FILES ||
         manifest->cap > VCS_PACKAGE_MAX_FILES || manifest->count > manifest->cap ||
-        (manifest->count > 0 && !manifest->files))
+        (manifest->cap > 0 && !manifest->files))
         return false;
 
     uint64_t bytes = 0;

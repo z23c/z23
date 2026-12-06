@@ -25,6 +25,9 @@
 #define _GNU_SOURCE
 
 #include "test/test_core.h"
+#include "vcs/package_checkout.h"
+#include "vcs/package_store.h"
+#include "vcs/package_verify_policy.h"
 #if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
 #include <stdio.h>
@@ -864,11 +867,136 @@ static int t_failure_detail_selection(void)
     return failures;
 }
 
+static int t_attestation_field_bounds(void)
+{
+    int failures = 0;
+    struct vcs_package_attest attest = {
+        .schema_version = VCS_PACKAGE_ATTEST_VERSION,
+        .package_root = {1},
+        .release_id = {1},
+        .recipe_root = {1},
+        .result_class = VCS_PACKAGE_ATTEST_RESULT_BUILD_PASS,
+        .compiler_count = 1,
+        .compilers = {{.id = "clang", .version = "23"}},
+        .sanitizer_count = 1,
+    };
+    memset(attest.detail, 'x', sizeof(attest.detail));
+    PVM_CHECK("unterminated attestation detail is rejected",
+              vcs_package_attest_validate(&attest) == VCS_PACKAGE_ATTEST_ERR_DETAIL_TEXT);
+    attest.detail[0] = '\0';
+    memset(attest.compilers[0].id, 'x', sizeof(attest.compilers[0].id));
+    PVM_CHECK("unterminated compiler id is rejected",
+              vcs_package_attest_validate(&attest) == VCS_PACKAGE_ATTEST_ERR_COMPILER_ID);
+    memcpy(attest.compilers[0].id, "clang", sizeof("clang"));
+    memset(attest.compilers[0].version, 'x', sizeof(attest.compilers[0].version));
+    PVM_CHECK("unterminated compiler version is rejected",
+              vcs_package_attest_validate(&attest) == VCS_PACKAGE_ATTEST_ERR_COMPILER_VERSION);
+    memcpy(attest.compilers[0].version, "23", sizeof("23"));
+    memset(attest.sanitizers[0].name, 'x', sizeof(attest.sanitizers[0].name));
+    PVM_CHECK("unterminated sanitizer name is rejected",
+              vcs_package_attest_validate(&attest) == VCS_PACKAGE_ATTEST_ERR_SANITIZER_NAME);
+    return failures;
+}
+
+static int t_verifier_policy_file_bound(void)
+{
+    int failures = 0;
+    char root[PATH_MAX], path[PATH_MAX + 16];
+    if (!test_mkdtemp(root, sizeof(root), "pvm-policy-size"))
+        return 1;
+    snprintf(path, sizeof(path), "%s/policy", root);
+    static uint8_t text[VCS_VERIFIER_POLICY_MAX_FILE_BYTES + 1u];
+    memset(text, '#', sizeof(text));
+    struct vcs_verifier_policy policy = {0};
+    enum vcs_verifier_policy_error err = VCS_VERIFIER_POLICY_OK;
+    PVM_CHECK("policy accepts its exact file size limit",
+              pvm_write_all_file(path, text, sizeof(text) - 1u) &&
+              vcs_verifier_policy_load(&policy, path, &err));
+    PVM_CHECK("policy rejects one byte beyond its file size limit",
+              pvm_write_all_file(path, text, sizeof(text)) &&
+              !vcs_verifier_policy_load(&policy, path, &err) &&
+              err == VCS_VERIFIER_POLICY_ERR_IO);
+    PVM_CHECK("policy fixture removed", pv_rm_rf(root));
+    return failures;
+}
+
+static int t_verifier_policy_array_bounds(void)
+{
+    int failures = 0;
+    const uint8_t root[32] = {0};
+    const uint8_t key[33] = {0};
+    struct vcs_verify_candidate candidate = {0};
+    struct vcs_verifier_policy policy = {.count = VCS_VERIFIER_POLICY_MAX_KEYS + 1u};
+    PVM_CHECK("out-of-range key count invalidates the policy",
+              !vcs_verifier_policy_contains(&policy, key));
+    vcs_verifier_policy_init(&policy);
+    vcs_verify_evaluate(&candidate, 1, root, root, root, key, &policy, NULL);
+    struct vcs_verify_quorum quorum;
+    vcs_verify_evaluate(&candidate, SIZE_MAX, root, root, root, key, &policy, &quorum);
+    PVM_CHECK("impossible candidate length is refused before evaluation",
+              quorum.candidates == 0 && quorum.row_count == 0);
+    return failures;
+}
+
+static int t_manifest_storage_bounds(void)
+{
+    int failures = 0;
+    struct vcs_package_manifest manifest = {.cap = 1};
+    PVM_CHECK("manifest insertion rejects capacity without backing storage",
+              !vcs_package_manifest_add(&manifest, "file", VCS_PACKAGE_MODE_FILE,
+                                        0, NULL, 0) &&
+              manifest.count == 0 && manifest.cap == 1 && !manifest.files);
+    return failures;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+static int t_checkout_long_leaf(void)
+{
+    int failures = 0;
+    char root[PATH_MAX];
+    if (!test_mkdtemp(root, sizeof(root), "pvm-checkout-leaf"))
+        return 1;
+    struct vcs_package_store *store = vcs_package_store_open(root, 1000000);
+    struct vcs_package_manifest manifest = {0};
+    uint8_t *wire = NULL, package[32];
+    size_t wire_len = 0;
+    bool ready = store &&
+        vcs_package_manifest_add(&manifest, "file", VCS_PACKAGE_MODE_FILE, 0, NULL, 0) &&
+        vcs_package_manifest_serialize(&manifest, &wire, &wire_len) &&
+        vcs_package_store_put_manifest(store, wire, wire_len, package) == VCS_PACKAGE_STORE_OK;
+    PVM_CHECK("long checkout fixture admitted", ready);
+    if (ready) {
+        char leaf[VCS_PACKAGE_PATH_SEGMENT_MAX + 1u];
+        memset(leaf, 'a', sizeof(leaf) - 1u);
+        leaf[sizeof(leaf) - 1u] = '\0';
+        char dest[PATH_MAX + sizeof(leaf)], file[sizeof(dest) + sizeof("/file")];
+        snprintf(dest, sizeof(dest), "%s/%s", root, leaf);
+        snprintf(file, sizeof(file), "%s/file", dest);
+        PVM_CHECK("checkout supports a maximum-length destination leaf",
+                  vcs_package_checkout(store, package, dest, NULL) ==
+                      VCS_PACKAGE_CHECKOUT_OK &&
+                  pvm_file_len(file) == 0);
+    }
+    free(wire);
+    vcs_package_manifest_free(&manifest);
+    vcs_package_store_close(store);
+    PVM_CHECK("checkout fixture removed", pv_rm_rf(root));
+    return failures;
+}
+#endif
+
 int test_package_verify_materialize(void)
 {
     int failures = 0;
     printf("\n=== test_package_verify_materialize ===\n");
     failures += t_failure_detail_selection();
+    failures += t_attestation_field_bounds();
+    failures += t_verifier_policy_file_bound();
+    failures += t_verifier_policy_array_bounds();
+    failures += t_manifest_storage_bounds();
+#if defined(__linux__) || defined(__APPLE__)
+    failures += t_checkout_long_leaf();
+#endif
     failures += t_package_boundary();
     failures += t_missing_chunk_custody();
     failures += t_corrupt_chunk_unwritten();

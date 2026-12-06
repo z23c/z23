@@ -1022,12 +1022,13 @@ static bool pkgcap_scan_one(const struct vcs_pkgcap_options *options,
     int w = snprintf(path, sizeof(path), "%s/%s", options->package_dir,
                      sources->paths[i]);
     if (w < 0 || (size_t)w >= sizeof(path)) {
+        bool ok = pkgcap_verdict(out, VCS_PKGCAP_UNPROVEN,
+                                 VCS_PKGCAP_RULE_LIMIT_EXCEEDED,
+                                 "shipped path is too long: %s",
+                                 sources->paths[i]);
         pkgcap_sources_free(sources);
         pkgcap_table_free(table);
-        return pkgcap_verdict(out, VCS_PKGCAP_UNPROVEN,
-                              VCS_PKGCAP_RULE_LIMIT_EXCEEDED,
-                              "shipped path is too long: %s",
-                              sources->paths[i]);
+        return ok;
     }
     char *text = NULL;
     size_t text_len = 0;

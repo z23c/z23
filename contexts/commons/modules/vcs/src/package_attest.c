@@ -133,9 +133,8 @@ static bool attest_root_nonzero(const uint8_t root[32])
     return acc != 0;
 }
 
-static bool attest_printable(const char *s)
+static bool attest_printable(const char *s, size_t len)
 {
-    size_t len = strlen(s);
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < 0x20 || c > 0x7e)
@@ -146,7 +145,7 @@ static bool attest_printable(const char *s)
 
 static bool attest_token_valid(const char *s, size_t max_len)
 {
-    size_t len = s ? strlen(s) : 0;
+    size_t len = strnlen(s, max_len + 1u);
     if (len == 0 || len > max_len)
         return false;
     for (size_t i = 0; i < len; i++) {
@@ -192,8 +191,9 @@ static enum vcs_package_attest_error attest_validate_identity(const struct vcs_p
         return VCS_PACKAGE_ATTEST_ERR_RESULT_CLASS;
     if (attest->detail_code > VCS_PACKAGE_ATTEST_DETAIL_RESOURCE_LIMIT)
         return VCS_PACKAGE_ATTEST_ERR_DETAIL_CODE;
-    if (strlen(attest->detail) > VCS_PACKAGE_ATTEST_DETAIL_MAX ||
-        !attest_printable(attest->detail))
+    size_t detail_len = strnlen(attest->detail, sizeof(attest->detail));
+    if (detail_len == sizeof(attest->detail) ||
+        !attest_printable(attest->detail, detail_len))
         return VCS_PACKAGE_ATTEST_ERR_DETAIL_TEXT;
     bool pass = vcs_package_attest_result_is_pass(attest->result_class);
     if (pass && (attest->detail_code != VCS_PACKAGE_ATTEST_DETAIL_NONE ||
@@ -214,9 +214,9 @@ static enum vcs_package_attest_error attest_validate_compilers(const struct vcs_
         const struct vcs_package_attest_compiler *c = &attest->compilers[i];
         if (!attest_token_valid(c->id, VCS_PACKAGE_ATTEST_COMPILER_ID_MAX))
             return VCS_PACKAGE_ATTEST_ERR_COMPILER_ID;
-        size_t vlen = strlen(c->version);
-        if (vlen == 0 || vlen > VCS_PACKAGE_ATTEST_COMPILER_VERSION_MAX ||
-            !attest_printable(c->version))
+        size_t vlen = strnlen(c->version, sizeof(c->version));
+        if (vlen == 0 || vlen == sizeof(c->version) ||
+            !attest_printable(c->version, vlen))
             return VCS_PACKAGE_ATTEST_ERR_COMPILER_VERSION;
         if (c->outcome > VCS_PACKAGE_ATTEST_OUTCOME_UNAVAILABLE)
             return VCS_PACKAGE_ATTEST_ERR_COMPILER_OUTCOME;
