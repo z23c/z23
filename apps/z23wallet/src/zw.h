@@ -103,7 +103,7 @@ void zw_cancel_abort(struct zw_cancel *c);
 void zw_cancel_clear_abort(struct zw_cancel *c);
 enum zw_phase { ZW_PHASE_IDLE, ZW_PHASE_LOCATE, ZW_PHASE_CONNECT, ZW_PHASE_SEND, ZW_PHASE_RECV };
 const char *zw_phase_name(int phase);
-struct zw_buf { char *data; size_t len, cap; };
+struct zw_buf { char *data; size_t len, cap; bool sensitive; };
 void zw_buf_free(struct zw_buf *b);
 /* One request; deadline_ms bounds connect + send + every receive together. */
 enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t len,
@@ -214,7 +214,17 @@ bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY,
                 ZW_Q_RECEIVE, ZW_Q_NAMES, ZW_Q_COUNT, ZW_Q_TOKEN_INDEX = ZW_Q_COUNT,
                 ZW_Q_TOKENS, ZW_Q_CREATE_ADDRESS, ZW_Q_NODE_LOOKUP,
-                ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE };
+                ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE, ZW_Q_PHRASE };
+
+enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE };
+#define ZW_PHRASE_CAP 513
+#define ZW_PHRASE_INPUT "phrase_input"
+struct zw_phrase_job {
+    enum zw_phrase_op op;
+    enum zw_profile profile;
+    uint16_t port;
+    char datadir[ZW_PATH], params[ZW_PHRASE_CAP * 2 + 4];
+};
 
 struct zw_node_scan {
     struct zw_node_history draft;
@@ -289,6 +299,10 @@ struct zw_result {
     struct zw_balances *bal; /* heap; ownership moves to the model on apply */
     struct zw_activity *act; /* heap; ownership moves to the model on apply (lane P3) */
     bool act_same;           /* the Activity fingerprint did not change: no rows sent */
+    enum zw_phrase_op phrase_op;
+    bool phrase_available;
+    size_t phrase_count;
+    char phrase_text[ZW_PHRASE_CAP]; /* revealed words or the info fingerprint */
     zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
@@ -304,6 +318,7 @@ struct zw_result {
 };
 
 int64_t zw_geti(const struct json_value *obj, const char *key, int64_t dflt);
+void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out);
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out);
 void zw_result_release(struct zw_result *r);
 enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out);
@@ -331,6 +346,8 @@ void zw_worker_reset_auth(struct zw_worker *w);
 void zw_worker_restart(struct zw_worker *w); /* watchdog: abort the request in flight, locate afresh */
 bool zw_worker_reset_pending(struct zw_worker *w);
 void zw_worker_stop(struct zw_worker *w);
+void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op);
+void zw_worker_phrase_close(struct zw_worker *w);
 /* "worker: no reply after 6 s (phase=recv, 127.0.0.1:8023)" */
 void zw_watchdog_line(int phase, uint16_t port, char *buf, size_t cap);
 
@@ -339,7 +356,15 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW,
-               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS };
+               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE };
+
+struct zw_phrase_view {
+    enum zw_phrase_op pending;
+    bool supported, available;
+    size_t uncovered;
+    char fingerprint[65], message[160];
+    char phrase[ZW_PHRASE_CAP], restore[ZW_PHRASE_CAP * 2 + 4];
+};
 
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
@@ -417,6 +442,7 @@ struct zw_model {
     /* view state the screens depend on */
     bool narrow, about_open;
     enum zw_menu menu;
+    const struct zw_phrase_view *phrase;
     int64_t menu_row;
     char msg[120];            /* transient status-bar message */
     struct zw_submitted_tx submitted;

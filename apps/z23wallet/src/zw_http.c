@@ -59,8 +59,9 @@ static bool cancel_fired(struct zw_cancel *c)
 
 void zw_buf_free(struct zw_buf *b)
 {
+    if (b->sensitive && b->data) memory_cleanse(b->data, b->len);
     free(b->data);
-    *b = (struct zw_buf){0};
+    *b = (struct zw_buf){.sensitive = b->sensitive};
 }
 
 const char *zw_phase_name(int phase)
@@ -74,12 +75,23 @@ static void set_phase(atomic_int *p, int v)
     if (p) atomic_store(p, v);
 }
 
+static char *zw_phrase_grow_buf(struct zw_buf *b, size_t cap)
+{
+    char *d = zcl_malloc(cap, "zw_http_buf");
+    if (d && b->data) {
+        memcpy(d, b->data, b->len);
+        memory_cleanse(b->data, b->len);
+        free(b->data);
+    }
+    return d;
+}
+
 static bool buf_add(struct zw_buf *b, const char *p, size_t n)
 {
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 4096;
         while (cap < b->len + n + 1) cap *= 2;
-        char *d = zcl_realloc(b->data, cap, "zw_http_buf");
+        char *d = b->sensitive ? zw_phrase_grow_buf(b, cap) : zcl_realloc(b->data, cap, "zw_http_buf");
         if (!d) return false;
         b->data = d;
         b->cap = cap;
@@ -213,19 +225,23 @@ static enum zw_err send_request(platform_socket_t s, const struct zw_endpoint *e
 static enum zw_err receive_all(platform_socket_t s, uint64_t deadline_ns, struct zw_cancel *c, struct zw_buf *raw)
 {
     char chunk[4096];
+    enum zw_err err;
     for (;;) {
-        enum zw_err w = wait_ready(s, c, deadline_ns, false);
-        if (w != ZW_OK) return w;
+        err = wait_ready(s, c, deadline_ns, false);
+        if (err != ZW_OK) break;
         int n = platform_socket_receive(s, chunk, sizeof(chunk));
-        if (n == 0) return ZW_OK;
+        if (n == 0) break;
         if (n < 0) {
             int e = platform_socket_last_error();
             if (platform_socket_error_would_block(e)) continue;
-            return platform_socket_error_timed_out(e) ? ZW_ERR_TIMEOUT : ZW_ERR_IO;
+            err = platform_socket_error_timed_out(e) ? ZW_ERR_TIMEOUT : ZW_ERR_IO;
+            break;
         }
-        if (raw->len + (size_t)n > ZW_REPLY_MAX + 4096) return ZW_ERR_BAD_REPLY;
-        if (!buf_add(raw, chunk, (size_t)n)) return ZW_ERR_NOMEM;
+        if (raw->len + (size_t)n > ZW_REPLY_MAX + 4096) { err = ZW_ERR_BAD_REPLY; break; }
+        if (!buf_add(raw, chunk, (size_t)n)) { err = ZW_ERR_NOMEM; break; }
     }
+    if (raw->sensitive) memory_cleanse(chunk, sizeof(chunk));
+    return err;
 }
 
 enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t len,
@@ -241,7 +257,7 @@ enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t 
     platform_socket_set_receive_timeout(s, (int)ms);
     set_phase(phase, ZW_PHASE_SEND);
     e = send_request(s, ep, body, len);
-    struct zw_buf raw = {0};
+    struct zw_buf raw = {.sensitive = reply->sensitive};
     set_phase(phase, ZW_PHASE_RECV);
     if (e == ZW_OK) e = receive_all(s, deadline_ns, cancel, &raw);
     platform_socket_close(s);

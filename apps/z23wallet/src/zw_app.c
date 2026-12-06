@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "base/cleanse.h"
 #include "zw.h"
 #include "zw_send.h"
 
@@ -36,6 +37,7 @@ struct app {
     struct gui_tree *tree;
     struct gui_ui *ui;
     struct zw_model model;
+    struct zw_phrase_view phrase;
     struct gui_table_source optional_source, tokens_source;
     struct zw_worker *worker, *export_worker;
     struct zw_options export_options;
@@ -63,6 +65,40 @@ static void page_poll(struct app *a);
 static void open_uri(struct app *a);
 static void finish_export(struct app *a);
 static void cancel_export(struct app *a);
+static void set_menu(struct app *a, enum zw_menu m);
+
+static void zw_phrase_erase_tree(struct app *a)
+{
+    int at = gui_tree_find(a->tree, "phrase_words");
+    if (at < 0) return;
+    struct gui_node *n = &a->tree->nodes[at];
+    memory_cleanse(a->tree->text + n->text_off, n->text_len);
+    n->text_len = 0;
+}
+
+static void zw_phrase_erase_words(struct app *a)
+{
+    memory_cleanse(a->phrase.phrase, sizeof(a->phrase.phrase));
+    zw_phrase_erase_tree(a);
+}
+
+static void zw_phrase_erase_input(struct app *a)
+{
+    memory_cleanse(a->phrase.restore, sizeof(a->phrase.restore));
+    gui_ui_input_clear(a->ui, ZW_PHRASE_INPUT);
+}
+
+static void zw_phrase_close(struct app *a)
+{
+    if (!a->model.phrase) return;
+    zw_worker_phrase_close(a->worker);
+    zw_phrase_erase_words(a);
+    zw_phrase_erase_input(a);
+    a->phrase = (struct zw_phrase_view){0};
+    a->model.phrase = NULL;
+    a->model.menu = ZW_MENU_NONE;
+    a->model_dirty = true;
+}
 
 static const char *zw_window_title(const struct zw_model *m)
 {
@@ -104,6 +140,7 @@ static bool rebuild(struct app *a)
     if (!strncmp(a->ui->pressed, "block.copy", 10) && !zw_node_block_copy(&a->model, a->ui, a->ui->pressed))
         a->ui->pressed[0] = 0;
     char err[96];
+    if (a->model.phrase) zw_phrase_erase_tree(a);
     zw_shell_build(a->tree, &a->model, a->screen);
     if (!gui_tree_end(a->tree, err, sizeof(err))) {
         zw_log("screen build failed: %s", err);
@@ -195,7 +232,10 @@ static void render(struct app *a)
     sync_send_before_render(a);
     sync_receive_request(a);
     if (a->model_dirty) {
-        if (!zw_optional_screen_available(&a->model, a->screen)) a->screen = ZW_SCREEN_HOME;
+        if (!zw_optional_screen_available(&a->model, a->screen)) {
+            zw_phrase_close(a);
+            a->screen = ZW_SCREEN_HOME;
+        }
         update_window_title(a);
         a->model.now_s = wall_s();
         rebuild(a);
@@ -308,6 +348,7 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
+    zw_phrase_close(a);
     zw_tokens_clear(&a->model);
     if (a->uri_bound) {
         a->uri_requested = false;
@@ -370,8 +411,15 @@ static void resume_payment_uri(struct app *a)
     if (zw_send_uri_ready(&a->model)) open_uri(a);
 }
 
+static void zw_phrase_apply(struct app *a, const struct zw_result *r);
+
 static bool drain_page_result(struct app *a, struct zw_result *r)
 {
+    if (r->kind == ZW_Q_PHRASE) {
+        zw_phrase_apply(a, r);
+        memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
+        return true;
+    }
     if (r->kind == ZW_Q_TOKENS || r->kind == ZW_Q_TOKEN_INDEX) {
         a->model_dirty |= zw_model_apply(&a->model, r);
         return true;
@@ -391,6 +439,47 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
         return true;
     }
     return false;
+}
+
+static void zw_phrase_queue(struct app *a, enum zw_phrase_op op)
+{
+    a->phrase.pending = op;
+    zw_worker_phrase(a->worker, &a->model, op);
+    arm_watchdog(a);
+    a->have_key = false;
+    a->model_dirty = true;
+}
+
+static void zw_phrase_apply(struct app *a, const struct zw_result *r)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (!a->model.phrase || r->generation != a->model.generation || r->phrase_op != p->pending) return;
+    p->pending = ZW_PHRASE_IDLE;
+    if (r->phrase_op == ZW_PHRASE_INFO) p->supported = r->err == ZW_OK;
+    if (r->phrase_op == ZW_PHRASE_RESTORE) zw_phrase_erase_input(a);
+    if (r->err != ZW_OK) {
+        if (r->err != ZW_ERR_RPC) {
+            zw_phrase_erase_words(a);
+            zw_phrase_erase_input(a);
+            p->supported = false;
+        }
+        const char *message = r->rpc.message[0] ? r->rpc.message : "Recovery phrase request failed.";
+        if (r->rpc.code == -32601) message = "This node does not support 24-word recovery phrases.";
+        snprintf(p->message, sizeof(p->message), "%s", message);
+    } else if (r->phrase_op == ZW_PHRASE_INFO) {
+        memcpy(p->fingerprint, r->phrase_text, sizeof(p->fingerprint));
+        p->available = r->phrase_available;
+        p->uncovered = r->phrase_count;
+    } else if (r->phrase_op == ZW_PHRASE_SHOW) {
+        strcpy(p->phrase, r->phrase_text);
+    } else {
+        snprintf(p->message, sizeof(p->message), "Restore finished: %zu address(es) with history found.", r->phrase_count);
+        enqueue(a, ZW_Q_WALLET);
+        enqueue(a, ZW_Q_BALANCES);
+        zw_phrase_queue(a, ZW_PHRASE_INFO);
+    }
+    a->have_key = false;
+    a->model_dirty = true;
 }
 
 static void drain_result(struct app *a, struct zw_result *r)
@@ -597,6 +686,7 @@ static void set_screen(struct app *a, size_t s)
     if (a->screen == ZW_SCREEN_ADVANCED) close_node_views(a);
     if (a->screen == ZW_SCREEN_SEND) zw_send_cancel_review(a->model.send, a->ui);
     if (a->screen == ZW_SCREEN_ACTIVITY) zw_activity_search_close(&a->model, a->ui);
+    zw_phrase_close(a);
     a->screen = s;
     a->model.menu = ZW_MENU_NONE;
     a->model_dirty = true;
@@ -616,6 +706,7 @@ static bool close_guarded(struct app *a)
 
 static void refresh_now(struct app *a)
 {
+    zw_phrase_close(a);
     cancel_export(a);
     a->model.generation++;
     a->model.av.search_grow_at = 0;
@@ -642,7 +733,9 @@ static void refresh_now(struct app *a)
 
 static void set_menu(struct app *a, enum zw_menu m)
 {
-    a->model.menu = a->model.menu == m ? ZW_MENU_NONE : m;
+    bool same = a->model.menu == m;
+    zw_phrase_close(a);
+    a->model.menu = same ? ZW_MENU_NONE : m;
     a->model_dirty = true;
 }
 
@@ -894,6 +987,57 @@ static void open_address_book(struct app *a, const char *name)
     else send_apply(a, &out);
 }
 
+/* Serialize a single RPC argument while joining whitespace-delimited words. */
+static bool zw_phrase_params(struct app *a)
+{
+    const struct gui_input_state *in = gui_ui_input_find(a->ui, ZW_PHRASE_INPUT, false, 0);
+    const char *s = in ? in->buf : "";
+    const char *space = " \t\r\n\v\f";
+    char *out = a->phrase.restore;
+    *out++ = '[';
+    *out++ = '"';
+    unsigned words = 0;
+    while (*(s += strspn(s, space))) {
+        if (words++) *out++ = ' ';
+        size_t n = strcspn(s, space);
+        while (n--) {
+            unsigned char c = (unsigned char)*s++;
+            if (c < 32) return false;
+            if (c == '\\' || c == '"') *out++ = '\\';
+            *out++ = (char)c;
+        }
+    }
+    memcpy(out, "\"]", 3);
+    return words == 24;
+}
+
+static bool zw_phrase_action(struct app *a, const char *name)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (!strcmp(name, "menu.phrase")) {
+        if (a->model.conn != ZW_CONN_ONLINE || a->model.requested == ZW_PROFILE_RELEASE2) return true;
+        set_menu(a, ZW_MENU_PHRASE);
+        a->model.phrase = p;
+        zw_phrase_queue(a, ZW_PHRASE_INFO);
+    } else if (!a->model.phrase || strncmp(name, "phrase.", 7)) return false;
+    else if (!strcmp(name, "phrase.hide")) zw_phrase_erase_words(a);
+    else if (p->pending || !p->supported) return true;
+    else if (!strcmp(name, "phrase.show") && p->available) {
+        p->message[0] = 0;
+        zw_phrase_queue(a, ZW_PHRASE_SHOW);
+    } else if (!strcmp(name, "phrase.restore")) {
+        if (zw_phrase_params(a)) {
+            zw_phrase_erase_words(a);
+            p->message[0] = 0;
+            zw_phrase_queue(a, ZW_PHRASE_RESTORE);
+        } else strcpy(p->message, "Enter exactly 24 words separated by whitespace.");
+        memory_cleanse(p->restore, sizeof(p->restore));
+    }
+    a->have_key = false;
+    a->model_dirty = true;
+    return true;
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) toggle_menu(a, ZW_MENU_FILE);
@@ -908,7 +1052,7 @@ static bool dispatch_menu(struct app *a, const char *name)
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
     else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
     else if (!strcmp(name, "menu.book")) open_address_book(a, name);
-    else return false;
+    else return zw_phrase_action(a, name);
     return true;
 }
 
@@ -1061,7 +1205,8 @@ static void write_shot(struct app *a, const char *path)
 
 static bool modal_open(const struct app *a)
 {
-    if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION || a->model.menu == ZW_MENU_SHORTCUTS)
+    if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION || a->model.menu == ZW_MENU_SHORTCUTS ||
+        a->model.menu == ZW_MENU_PHRASE)
         return true;
     if (a->screen == ZW_SCREEN_ACTIVITY && a->model.av.dialog != ZW_ACT_DLG_NONE) return true;
     return a->screen == ZW_SCREEN_SEND && a->model.send && zw_send_dialog_title(a->model.send)[0] != 0;
@@ -1206,7 +1351,7 @@ static void handle_event(struct app *a, const struct gui_event *ev)
 {
     struct gui_action act;
     switch (ev->type) {
-    case GUI_EV_CLOSE: a->running = close_guarded(a); return;
+    case GUI_EV_CLOSE: zw_phrase_close(a); a->running = close_guarded(a); return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
     case GUI_EV_WAKE: drain(a); send_wake(a); return;
     case GUI_EV_KEY:
@@ -1366,6 +1511,7 @@ static void start_session(struct app *a)
 
 static void release_session(struct app *a)
 {
+    zw_phrase_close(a);
     close_export(a);
     zw_worker_stop(a->worker); /* joins: nothing touches the window after this line */
     zw_send_free(a->model.send); /* joins a send runner the same way */

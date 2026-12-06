@@ -139,7 +139,7 @@ static void shortcuts_dialog(struct gui_tree *t)
         { "Navigation", "Ctrl+1 to Ctrl+5   Home, Send, Receive, Activity, Advanced\n"
                         "Alt+F/E/H + arrow keys   Navigate menus" },
         { "Actions", "F5 / Ctrl+R   Refresh\nCtrl+F   Find in Activity\n"
-                     "Ctrl+E   Export CSV\nCtrl+L   Open Block Lookup" },
+                     "Ctrl+E   Export CSV\nCtrl+L   Open Block Lookup\nFile > Recovery phrase" },
         { "Copy & Edit", "Ctrl+C   Copy selected address, name target, ID, or text\n"
                          "Ctrl+Shift+C   Copy address on Receive\n"
                          "Ctrl+Backspace / Ctrl+Delete   Delete a word\nEsc   Close or clear" },
@@ -160,6 +160,45 @@ static void shortcuts_dialog(struct gui_tree *t)
     gui_end(t);
 }
 
+static void zw_phrase_dialog(struct gui_tree *t, const struct zw_phrase_view *p)
+{
+    gui_dialog(t, "phrase_dialog", "Recovery phrase", "menu.close");
+    gui_attr(t, GUI_A_W, 520);
+    if (p->supported) {
+        char summary[96];
+        snprintf(summary, sizeof(summary), "Seed fingerprint: %s", p->fingerprint[0] ? p->fingerprint : "Unavailable");
+        gui_text(t, "phrase_fingerprint", GS_BODY, summary);
+        if (p->uncovered)
+            snprintf(summary, sizeof(summary), "%zu older/imported address(es) are not covered by this recovery phrase.",
+                     p->uncovered);
+        gui_text(t, "phrase_coverage", GS_MUTED, p->uncovered ? summary :
+                 "All addresses are covered by this recovery phrase.");
+        gui_flag(t, GUI_F_WRAP);
+        if (p->phrase[0]) {
+            gui_text(t, "phrase_words", GS_BODY, p->phrase);
+            gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+            gui_button(t, "phrase_hide", GS_BUTTON, "Hide words", "phrase.hide");
+        } else {
+            gui_button(t, "phrase_show", GS_BUTTON, p->available ? "Show 24-word phrase" : "Recovery phrase unavailable",
+                       "phrase.show");
+            if (!p->available || p->pending) gui_flag(t, GUI_F_DISABLED);
+        }
+        gui_text(t, NULL, GS_BODY, "Restore from 24-word phrase");
+        gui_input(t, ZW_PHRASE_INPUT, GUI_IN_MEMO, NULL, "Enter 24 space-separated words", ZW_PHRASE_CAP - 1);
+        gui_attr(t, GUI_A_H, 62);
+        if (p->pending) gui_flag(t, GUI_F_DISABLED);
+        gui_button(t, "phrase_restore", GS_BUTTON_PRIMARY, "Restore phrase", "phrase.restore");
+        if (p->pending) gui_flag(t, GUI_F_DISABLED);
+    }
+    const char *message = p->message;
+    if (p->pending == ZW_PHRASE_RESTORE) message = "Restoring and rescanning...";
+    else if (p->pending && !p->supported) message = "Checking recovery phrase support...";
+    gui_text(t, "phrase_status", GS_MUTED, message);
+    gui_flag(t, GUI_F_WRAP);
+    gui_button(t, "phrase_close", GS_BUTTON, "Close", "menu.close");
+    gui_end(t);
+}
+
 static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     char label[96];
@@ -167,7 +206,8 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
     case ZW_MENU_FILE:
         gui_dialog(t, "menu_file_pop", "", "menu.close");
         gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
-        gui_menu_item(t, "mf_backup", "Back up my wallet\xE2\x80\xA6 (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_phrase", "Recovery phrase\xE2\x80\xA6", "menu.phrase",
+                      m->conn == ZW_CONN_ONLINE && m->requested != ZW_PROFILE_RELEASE2);
         gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
                       "menu.export", zw_model_can_export(m));
         gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
@@ -327,6 +367,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_end(t);
     statusbar(t, m);
     menu_popup(t, m, screen);
+    if (m->phrase) zw_phrase_dialog(t, m->phrase);
     if (m->about_open) about_dialog(t);
     if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);

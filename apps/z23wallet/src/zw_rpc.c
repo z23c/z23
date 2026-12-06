@@ -8,7 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base/cleanse.h"
 #include "zw.h"
+
+static const char *const zw_phrase_methods[] = {
+    "", "z_getphraseinfo", "z_getrecoveryphrase", "z_restorefromphrase"
+};
 
 /* Read-only calls permitted on legacy nodes. */
 static const char *const k_legacy_allow[] = {
@@ -78,24 +83,43 @@ static enum zw_err post_with_auth_retry(struct zw_rpc *r, const char *body, size
     return e == ZW_OK && *status == 401 ? ZW_ERR_AUTH : e;
 }
 
+static void zw_phrase_json_free(struct json_value *v)
+{
+    json_cleanse_strings(v);
+    json_free(v);
+}
+
+/* A node error may quote the submitted words. Keep those out of the UI. */
+static const char *zw_phrase_error_message(const char *message, const char *params)
+{
+    if (!message || !params) return message;
+    const char *words = params + 2; /* opening bracket and quote */
+    const char *end = strchr(words, ' ');
+    if (end) end = strchr(end + 1, ' ');
+    if (!end) return message;
+    for (const char *p = message; *p; p++)
+        if (!strncmp(p, words, (size_t)(end - words))) return "The node rejected the recovery phrase.";
+    return message;
+}
+
 static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, struct json_value *result,
-                                  struct zw_rpc_error *e)
+                                  struct zw_rpc_error *e, const char *restore_params)
 {
     struct json_value root;
     json_init(&root);
     if (!reply->data || !json_read(&root, reply->data, reply->len) || root.type != JSON_OBJ) {
-        json_free(&root);
+        zw_phrase_json_free(&root);
         set_err(e, ZW_ERR_BAD_REPLY, 0, method);
         return ZW_ERR_BAD_REPLY;
     }
     const struct json_value *err = json_get(&root, "error");
-    const struct json_value *res = json_get(&root, "result");
+    struct json_value *res = json_get_mut(&root, "result");
     enum zw_err out = ZW_OK;
     if (err && !json_is_null(err)) {
         const struct json_value *c = json_get(err, "code");
         const struct json_value *m = err->type == JSON_STR ? err : json_get(err, "message");
         set_err(e, ZW_ERR_RPC, c ? (int)json_get_int(c) : 0,
-                json_get_str(m));
+                zw_phrase_error_message(json_get_str(m), restore_params));
         if (e->code == -32601) {
             size_t len = strspn(method, "abcdefghijklmnopqrstuvwxyz0123456789_");
             const char *name = len && len < 48 && !method[len] ? method : "the requested method";
@@ -106,9 +130,12 @@ static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, stru
         set_err(e, ZW_ERR_BAD_REPLY, 0, method);
         out = ZW_ERR_BAD_REPLY;
     } else if (result) {
-        json_copy(result, res);
+        json_free(result);
+        *result = *res;
+        json_init(res);
     }
-    json_free(&root);
+    if (reply->sensitive) zw_phrase_json_free(&root);
+    else json_free(&root);
     return out;
 }
 
@@ -209,17 +236,19 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     }
     int n = snprintf(body, cap, "{\"jsonrpc\":\"1.0\",\"id\":%u,\"method\":\"%s\",\"params\":%s}",
                      (unsigned)++r->next_id, method, params);
-    struct zw_buf reply = {0};
+    bool restore = method == zw_phrase_methods[ZW_PHRASE_RESTORE];
+    struct zw_buf reply = {.sensitive = restore || method == zw_phrase_methods[ZW_PHRASE_SHOW]};
     int status = 0;
     enum zw_err err;
-    if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
+    if (restore || !strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
         err = zw_http_post(&r->ep, body, (size_t)n, &reply, r->deadline_ms, &status, &r->phase, r->cancel);
         zw_rpc_progress(r);
         if (err == ZW_OK && status == 401) err = ZW_ERR_AUTH;
     } else err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
+    if (restore) memory_cleanse(body, cap);
     free(body);
     if (err == ZW_OK) {
-        err = parse_envelope(method, &reply, result, e);
+        err = parse_envelope(method, &reply, result, e, restore ? params : NULL);
         if (err == ZW_ERR_BAD_REPLY && status == 403) err = ZW_ERR_AUTH;
     }
     zw_buf_free(&reply);
@@ -365,6 +394,11 @@ enum zw_err zw_rpc_inventory_read(struct zw_rpc *r, const char *method, const ch
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e)
 {
+    if (!strcmp(method, zw_phrase_methods[ZW_PHRASE_SHOW]) ||
+        !strcmp(method, zw_phrase_methods[ZW_PHRASE_RESTORE])) {
+        set_err(e, ZW_ERR_RPC, 0, "Use the Recovery phrase dialog");
+        return ZW_ERR_RPC;
+    }
     if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
         set_err(e, ZW_ERR_RPC, 0, "Create addresses on the Receive screen");
         return ZW_ERR_RPC;
@@ -374,4 +408,51 @@ enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params
     if (!handover) return err;
     zw_log("rpc: Z23 port did not answer; trying zclassicd");
     return rpc_call_once(r, method, params_json, result, e, &handover);
+}
+
+static bool zw_phrase_read_info(struct zw_result *out, const struct json_value *v)
+{
+    const struct json_value *a = json_get(v, "available"), *n = json_get(v, "not_covered");
+    const char *text = json_get_str(json_get(v, "fingerprint"));
+    if (!a || a->type != JSON_BOOL || !n || n->type != JSON_ARR || !text || strlen(text) > 64) return false;
+    out->phrase_available = json_get_bool(a);
+    out->phrase_count = json_size(n);
+    strcpy(out->phrase_text, text);
+    return true;
+}
+
+static bool zw_phrase_read_result(struct zw_result *out, const struct json_value *v)
+{
+    if (out->phrase_op == ZW_PHRASE_INFO) return zw_phrase_read_info(out, v);
+    if (out->phrase_op == ZW_PHRASE_RESTORE) {
+        const struct json_value *t = json_get(v, "transparent"), *z = json_get(v, "sapling");
+        out->phrase_count = json_size(t) + json_size(z);
+        return t && t->type == JSON_ARR && z && z->type == JSON_ARR;
+    }
+    const char *text = json_get_str(json_get(v, "phrase"));
+    if (!text || !*text || strlen(text) >= sizeof(out->phrase_text)) return false;
+    strcpy(out->phrase_text, text);
+    return true;
+}
+
+void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out)
+{
+    out->kind = ZW_Q_PHRASE;
+    out->phrase_op = job->op;
+    out->err = ZW_ERR_SEARCHING;
+    if (release2_requested(r) || !zw_rpc_ensure(r) || job->profile != r->ep.profile ||
+        job->port != r->ep.port || strcmp(job->datadir, r->ep.datadir)) {
+        atomic_store(&r->phase, ZW_PHASE_IDLE);
+        return;
+    }
+    bool restore = job->op == ZW_PHRASE_RESTORE;
+    uint32_t deadline = r->deadline_ms;
+    if (restore) r->deadline_ms = 30 * 60 * 1000; /* Beta15 scans from genesis. */
+    struct json_value v = {0};
+    out->err = exchange(r, zw_phrase_methods[job->op], restore ? job->params : NULL, &v, &out->rpc);
+    r->deadline_ms = deadline;
+    int phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
+    (void)after_failure(r, out->err, phase);
+    if (out->err == ZW_OK && !zw_phrase_read_result(out, &v)) out->err = ZW_ERR_BAD_REPLY;
+    zw_phrase_json_free(&v);
 }

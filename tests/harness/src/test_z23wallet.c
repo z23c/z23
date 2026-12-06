@@ -2382,10 +2382,8 @@ static void test_goldens(void)
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) run_golden(&cases[i]);
 }
 
-static bool app_case_up(struct app *a, struct node *n, const char *tag)
+static bool app_case_connect(struct app *a, struct node *n)
 {
-    memset(a, 0, sizeof(*a));
-    if (!legacy_start(n, "send_success", tag, "rpcuser=u\nrpcpassword=p\n", "u:p")) return false;
     a->o = &n->opt;
     zw_model_init(&a->model, n->opt.profile);
     for (enum zw_query q = 0; q < ZW_Q_COUNT; q++) {
@@ -2408,8 +2406,15 @@ static bool app_case_up(struct app *a, struct node *n, const char *tag)
     return a->win && a->tree && a->ui && a->model.send && a->worker && a->model.bal;
 }
 
+static bool app_case_up(struct app *a, struct node *n, const char *tag)
+{
+    memset(a, 0, sizeof(*a));
+    return legacy_start(n, "send_success", tag, "rpcuser=u\nrpcpassword=p\n", "u:p") && app_case_connect(a, n);
+}
+
 static void app_case_down(struct app *a, struct node *n)
 {
+    zw_phrase_close(a);
     if (a->worker) zw_worker_stop(a->worker);
     zw_send_free(a->model.send);
     free(a->model.rcv.list);
@@ -4435,6 +4440,179 @@ static void test_beta15_tokens(void)
 #undef TOKEN_TX
 #undef TOKEN_ID
 
+#define PHRASE_FOUR "abandon abandon abandon abandon "
+#define PHRASE_FIXTURE PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR "abandon abandon abandon art"
+#define PHRASE_ID "0a1b2c3d"
+
+static const char *zw_phrase_test_text(struct app *a, const char *id)
+{
+    int at = gui_tree_find(a->tree, id);
+    return at < 0 ? "" : gui_tree_text(a->tree, &a->tree->nodes[at]);
+}
+
+static bool zw_phrase_test_open(struct app *a)
+{
+    bool opened = chooser_click(a, "menu_file") && chooser_click(a, "mf_phrase");
+    settle(a);
+    return opened && a->model.menu == ZW_MENU_PHRASE;
+}
+
+static bool zw_phrase_test_show(struct app *a)
+{
+    bool clicked = chooser_click(a, "phrase_show");
+    settle(a);
+    return clicked && !strcmp(zw_phrase_test_text(a, "phrase_words"), PHRASE_FIXTURE);
+}
+
+static bool zw_phrase_test_empty(struct app *a)
+{
+    char input[ZW_PHRASE_CAP] = {0};
+    return gui_ui_input_text(a->ui, ZW_PHRASE_INPUT, input, sizeof(input)) &&
+           !input[0] && !a->phrase.restore[0] && !a->phrase.phrase[0];
+}
+
+static void zw_phrase_test_copy(struct app *a)
+{
+    char words[ZW_PHRASE_CAP];
+    gui_ui_focus(a->ui, "phrase_words");
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("the revealed words can be copied explicitly",
+          gui_clipboard_get_text(a->win, words, sizeof(words)) == strlen(PHRASE_FIXTURE) &&
+          !strcmp(words, PHRASE_FIXTURE));
+    gui_clipboard_set_text(a->win, "", 0);
+    memory_cleanse(words, sizeof(words));
+}
+
+static void zw_phrase_test_info(struct app *a, struct node *n)
+{
+    remove_file(n->dir, "z_getphraseinfo.json");
+    CHECK("older nodes show a clear recovery phrase support message", zw_phrase_test_open(a) &&
+          !strcmp(zw_phrase_test_text(a, "phrase_status"), "This node does not support 24-word recovery phrases.") &&
+          gui_tree_find(a->tree, "phrase_restore") < 0);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    write_file(n->dir, "z_getphraseinfo.json",
+               "{\"available\":false,\"fingerprint\":\"" PHRASE_ID "\",\"not_covered\":[]}");
+    CHECK("a supported wallet without a phrase can restore but cannot reveal", zw_phrase_test_open(a) &&
+          gui_tree_find(a->tree, "phrase_restore") >= 0 && !chooser_click(a, "phrase_show"));
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    write_file(n->dir, "z_getphraseinfo.json",
+               "{\"available\":true,\"fingerprint\":\"" PHRASE_ID "\",\"not_covered\":[]}");
+    CHECK("phrase info shows the seed fingerprint and full coverage", zw_phrase_test_open(a) &&
+          !strcmp(zw_phrase_test_text(a, "phrase_fingerprint"), "Seed fingerprint: " PHRASE_ID) &&
+          !strcmp(zw_phrase_test_text(a, "phrase_coverage"), "All addresses are covered by this recovery phrase."));
+    CHECK("opening the phrase dialog never requests the words",
+          !zw_mock_calls(n->mock, "z_getrecoveryphrase") && !a->phrase.phrase[0]);
+}
+
+static void zw_phrase_test_reveal(struct app *a, struct node *n)
+{
+    write_file(n->dir, "z_getrecoveryphrase.json",
+               "{\"phrase\":\"" PHRASE_FIXTURE "\",\"fingerprint\":\"" PHRASE_ID "\"}");
+    CHECK("the explicit Show button requests and displays the words",
+          zw_phrase_test_show(a) && zw_mock_calls(n->mock, "z_getrecoveryphrase") == 1);
+    zw_phrase_test_copy(a);
+    CHECK("Hide immediately wipes the revealed words", chooser_click(a, "phrase_hide") &&
+          !a->phrase.phrase[0] && gui_tree_find(a->tree, "phrase_words") < 0);
+    CHECK("Show can explicitly request the words again", zw_phrase_test_show(a));
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    CHECK("Escape wipes the words and restore input", a->model.menu == ZW_MENU_NONE && zw_phrase_test_empty(a));
+    CHECK("the phrase dialog can reopen and reveal", zw_phrase_test_open(a) && zw_phrase_test_show(a));
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    CHECK("Close wipes the words and restore input", chooser_click(a, "phrase_close") &&
+          a->model.menu == ZW_MENU_NONE && zw_phrase_test_empty(a));
+    CHECK("the phrase dialog can reveal before a screen switch", zw_phrase_test_open(a) && zw_phrase_test_show(a));
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    set_screen(a, ZW_SCREEN_RECEIVE);
+    render(a);
+    CHECK("switching screens wipes both secrets and closes the dialog",
+          a->model.menu == ZW_MENU_NONE && zw_phrase_test_empty(a));
+    set_screen(a, ZW_SCREEN_HOME);
+    settle(a);
+}
+
+static void zw_phrase_test_restore(struct app *a, struct node *n)
+{
+    CHECK("the restore dialog opens", zw_phrase_test_open(a));
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, "abandon art");
+    CHECK("a short restore is rejected locally", chooser_click(a, "phrase_restore") &&
+          strstr(zw_phrase_test_text(a, "phrase_status"), "exactly 24 words") &&
+          !zw_mock_calls(n->mock, "z_restorefromphrase"));
+    write_file(n->dir, "z_restorefromphrase.json",
+               "{\"fingerprint\":\"" PHRASE_ID "\",\"transparent\":[\"t1\",\"t2\"],\"sapling\":[\"zs1\"]}");
+    write_file(n->dir, "z_getphraseinfo.json",
+               "{\"available\":true,\"fingerprint\":\"cafebeef\",\"not_covered\":[\"t3\",\"zs2\"]}");
+    unsigned infos = zw_mock_calls(n->mock, "z_getphraseinfo");
+    unsigned balances = zw_mock_calls(n->mock, "listunspent");
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT,
+                     "  " PHRASE_FOUR "\n" PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR "abandon abandon abandon art  ");
+    CHECK("restore reports that a rescan is running", chooser_click(a, "phrase_restore") &&
+          !strcmp(zw_phrase_test_text(a, "phrase_status"), "Restoring and rescanning..."));
+    settle(a);
+    CHECK("restore sends one normalized 24-word argument and clears it",
+          zw_mock_calls(n->mock, "z_restorefromphrase") == 1 &&
+          zw_mock_saw(n->mock, "\"z_restorefromphrase\",\"params\":[\"" PHRASE_FIXTURE "\"]") &&
+          zw_phrase_test_empty(a));
+    CHECK("restore reports found addresses and refreshes balances and coverage",
+          !strcmp(zw_phrase_test_text(a, "phrase_status"), "Restore finished: 3 address(es) with history found.") &&
+          !strcmp(zw_phrase_test_text(a, "phrase_fingerprint"), "Seed fingerprint: cafebeef") &&
+          !strcmp(zw_phrase_test_text(a, "phrase_coverage"),
+                  "2 older/imported address(es) are not covered by this recovery phrase.") &&
+          zw_mock_calls(n->mock, "z_getphraseinfo") == infos + 1 &&
+          zw_mock_calls(n->mock, "listunspent") > balances);
+}
+
+static void zw_phrase_test_failure(struct app *a, struct node *n)
+{
+    write_file(n->dir, "z_restorefromphrase.err", "-8\tInvalid recovery phrase checksum");
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    bool requested = chooser_click(a, "phrase_restore");
+    settle(a);
+    CHECK("restore errors present the node's message and clear input", requested &&
+          !strcmp(zw_phrase_test_text(a, "phrase_status"), "Invalid recovery phrase checksum") &&
+          zw_phrase_test_empty(a));
+    write_file(n->dir, "z_restorefromphrase.err", "-8\tInvalid recovery phrase " PHRASE_FIXTURE);
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    requested = chooser_click(a, "phrase_restore");
+    settle(a);
+    CHECK("an RPC error that echoes the phrase hides the words", requested &&
+          !strcmp(zw_phrase_test_text(a, "phrase_status"), "The node rejected the recovery phrase.") &&
+          zw_phrase_test_empty(a));
+    remove_file(n->dir, "z_restorefromphrase.err");
+    CHECK("the words can be revealed before a disconnect", zw_phrase_test_show(a));
+    gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
+    zw_mock_set_auth(n->mock, "offline:fixture");
+    enqueue(a, ZW_Q_CHAIN);
+    settle(a);
+    CHECK("disconnect wipes both secrets and closes the dialog", a->model.menu == ZW_MENU_NONE &&
+          a->model.conn != ZW_CONN_ONLINE && zw_phrase_test_empty(a));
+}
+
+static void zw_phrase_test_dialog(void)
+{
+    struct node n;
+    struct app a = {0};
+    bool ready = legacy_start(&n, NULL, "phrase", "rpcuser=u\nrpcpassword=p\n", "u:p");
+    if (ready) {
+        write_beta15_token_fixture(&n);
+        ready = app_case_connect(&a, &n);
+    }
+    CHECK("the disposable phrase fixture opens", ready);
+    if (ready) {
+        a.model_dirty = true;
+        render(&a);
+        zw_phrase_test_info(&a, &n);
+        zw_phrase_test_reveal(&a, &n);
+        zw_phrase_test_restore(&a, &n);
+        zw_phrase_test_failure(&a, &n);
+    }
+    app_case_down(&a, &n);
+}
+
+#undef PHRASE_ID
+#undef PHRASE_FIXTURE
+#undef PHRASE_FOUR
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -4505,6 +4683,7 @@ int test_z23wallet(void)
     test_receive_payment_request();
     test_connection_chooser();
     test_fee_menu();
+    zw_phrase_test_dialog();
     test_node_line_send_wording();
     test_ironwood_addr_kind();
     return g_fail;
