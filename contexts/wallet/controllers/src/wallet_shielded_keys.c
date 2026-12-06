@@ -165,7 +165,9 @@ static bool wallet_import_finish_scan(struct wallet_rpc_context *ctx, int start_
         struct wallet_scan_retry saved = ctx->wallet->scan_retry;
         zcl_mutex_unlock(&ctx->wallet->cs);
         struct wallet_rescan_report report;
-        (void)wallet_rescan_report(ctx->wallet, &ctx->main_state->chain_active, start_height, -1, ctx->datadir, &report);
+        (void)wallet_rescan_report_store(ctx->wallet, &ctx->main_state->chain_active,
+                                         start_height, -1, ctx->datadir,
+                                         ctx->node_db, &report);
         if (!wallet_flush_from_context(ctx).ok) {
             zcl_mutex_lock(&ctx->wallet->cs);
             if (!ctx->wallet->scan_retry.pending && saved.pending) ctx->wallet->scan_retry = saved;

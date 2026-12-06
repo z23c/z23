@@ -3772,7 +3772,8 @@ static bool ndc_parallel_deliver(struct node_db *db, event_log_t *log,
 }
 
 static bool ndc_parallel_evidence(struct ndc_replay_fixture *f, struct node_db *source,
-    struct transaction *tx, const struct sapling_key_entry *keys, int workers, bool fresh,
+    struct transaction *tx, const struct sapling_key_entry *keys, size_t key_count,
+    int workers, bool fresh,
     unsigned sequence, struct ndc_parallel_evidence *out)
 {
     char dbpath[512], logpath[512];
@@ -3792,7 +3793,7 @@ static bool ndc_parallel_evidence(struct ndc_replay_fixture *f, struct node_db *
     int found = -1;
     node_db_catchup_parallel_test_workers(workers);
     bool begun = ok && node_db_begin(&db);
-    if (begun) ok = node_db_catchup_replay_sapling_decrypt_parallel(&db, tx, keys, 20,
+    if (begun) ok = node_db_catchup_replay_sapling_decrypt_parallel(&db, tx, keys, key_count,
         1, &found, &delivery, workers ? &parallel : NULL);
     else ok = false;
     if (ok && workers) ok = node_db_catchup_parallel_test_worker_count(&parallel) == workers;
@@ -3808,7 +3809,8 @@ static bool ndc_parallel_evidence(struct ndc_replay_fixture *f, struct node_db *
     return ok;
 }
 
-static bool ndc_parallel_parity(struct ndc_replay_fixture *f, struct node_db *db, struct transaction *tx)
+static bool ndc_parallel_parity(struct ndc_replay_fixture *f, struct node_db *db,
+                                struct transaction *tx, size_t key_count)
 {
     static unsigned sequence;
     struct sapling_key_entry *keys = zcl_calloc(20, sizeof(*keys), "parallel parity keys");
@@ -3818,16 +3820,16 @@ static bool ndc_parallel_parity(struct ndc_replay_fixture *f, struct node_db *db
         memset(keys[i].ivk, 0, sizeof(keys[i].ivk));
         keys[i].ivk[0] = (uint8_t)(i + 2);
     }
-    keys[19] = f->wallet->sapling_keys.keys[0];
+    keys[key_count - 1] = f->wallet->sapling_keys.keys[0];
     struct ndc_parallel_evidence baseline = {0}, candidate = {0};
     unsigned run = ++sequence;
     bool ok = true;
     for (int fresh = 0; ok && fresh <= 1; ++fresh) {
         memset(&baseline, 0, sizeof(baseline));
-        ok = ndc_parallel_evidence(f, db, tx, keys, 0, fresh != 0, run, &baseline);
+        ok = ndc_parallel_evidence(f, db, tx, keys, key_count, 0, fresh != 0, run, &baseline);
         for (int workers = 1; ok && workers <= 4; workers *= 2) {
             memset(&candidate, 0, sizeof(candidate));
-            ok = ndc_parallel_evidence(f, db, tx, keys, workers, fresh != 0, run, &candidate) &&
+            ok = ndc_parallel_evidence(f, db, tx, keys, key_count, workers, fresh != 0, run, &candidate) &&
                 baseline.delivery_count == candidate.delivery_count && baseline.committed == candidate.committed &&
                 !memcmp(baseline.note, candidate.note, sizeof(baseline.note)) &&
                 baseline.event_type == candidate.event_type && baseline.event_len == candidate.event_len &&
@@ -3852,7 +3854,7 @@ static bool ndc_parallel_signal_child(struct ndc_replay_fixture *f)
     if (ok) keys[19] = f->wallet->sapling_keys.keys[0];
     struct ndc_parallel_evidence result = {0};
     node_db_catchup_parallel_test_signal(true);
-    if (ok) ok = ndc_parallel_evidence(f, &db, &b.vtx[0], keys, 4, false, 999, &result);
+    if (ok) ok = ndc_parallel_evidence(f, &db, &b.vtx[0], keys, 20, 4, false, 999, &result);
     node_db_catchup_parallel_test_signal(false);
     ok = ok && thread_registry_shutdown_requested();
     if (keys) { memory_cleanse(keys, 20 * sizeof(*keys)); free(keys); }
@@ -3895,7 +3897,8 @@ static bool ndc_epk_matrix(struct ndc_replay_fixture *f, struct node_db *db,
     int unspent = db_sapling_note_count_unspent(db);
     uint8_t before[65], after[65];
     if (ok) ok = ndc_epk_note_state(db, f->note_txid.data, before);
-    if (ok) ok = ndc_parallel_parity(f, db, &b.vtx[0]);
+    if (ok) ok = ndc_parallel_parity(f, db, &b.vtx[0], 20) &&
+                 ndc_parallel_parity(f, db, &b.vtx[0], 1);
     if (ok) ok = ndc_epk_key_cases(f, db, &b.vtx[0]);
     if (ok) ok = ndc_epk_edge_cases(f, db, &b.vtx[0]);
     ok = ok && ndc_epk_note_state(db, f->note_txid.data, after) && !memcmp(before, after, sizeof(before)) &&
@@ -7375,6 +7378,102 @@ static int ndc_check_dropped_tip_note_rederived(void)
     (void)test_rm_rf_recursive(f.dir);
     return failures;
 }
+
+static bool ndc_rescan_witness(struct node_db *db,
+                               const struct ndc_replay_fixture *f)
+{
+    uint8_t *blob = NULL;
+    size_t len = 0;
+    int height = -1;
+    if (!db_sapling_note_load_witness(db, f->note_txid.data, 1,
+                                     &blob, &len, &height))
+        return false;
+    struct byte_stream in;
+    stream_init_from_data(&in, blob, len);
+    struct incremental_witness witness;
+    bool ok = incremental_witness_deserialize(&witness, &in, f->tree.depth,
+        f->tree.combine, f->tree.uncommitted);
+    stream_free(&in);
+    free(blob);
+    if (!ok) return false;
+    struct uint256 root;
+    incremental_witness_root(&witness, &root);
+    return height == NDC_SAP_OFF && incremental_tree_size(&witness.tree) == 2 &&
+           uint256_eq(&root, &f->root);
+}
+
+static bool ndc_rescan_note_state(struct node_db *db,
+    const struct ndc_replay_fixture *f, bool spent)
+{
+    struct db_sapling_note row = {0};
+    int n = db_sapling_note_list_all_checked(db, &row, 1);
+    bool ok = n == 1 && row.output_index == 1 && row.is_spent == spent &&
+        memcmp(row.txid, f->note_txid.data, 32) == 0 &&
+        memcmp(row.nullifier, f->true_nf, 32) == 0 &&
+        (!spent || memcmp(row.spent_txid, f->spend_txid.data, 32) == 0);
+    db_sapling_note_free(&row);
+    return ok;
+}
+
+static bool ndc_rescan_reload_note(struct node_db *db,
+    const struct ndc_replay_fixture *f, bool spent)
+{
+    struct wallet *reloaded = zcl_calloc(1, sizeof(*reloaded), "rescan reload wallet");
+    if (!reloaded) return false;
+    wallet_init(reloaded);
+    bool ok = wallet_sapling_notes_sync_from_store(reloaded, db, true) &&
+        reloaded->num_sapling_notes == 1 &&
+        reloaded->sapling_notes[0].spent == spent &&
+        memcmp(reloaded->sapling_notes[0].nf, f->true_nf, 32) == 0;
+    wallet_free(reloaded);
+    free(reloaded);
+    return ok;
+}
+
+static int ndc_rescan_check_reopened(struct ndc_replay_fixture *f)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    bool open = node_db_open(&db, f->dbpath);
+    NDC_CHECK("Sapling rescan note and witness survive SQLite reopen and wallet reload",
+        open && ndc_rescan_reload_note(&db, f, false) && ndc_rescan_witness(&db, f));
+    struct wallet_rescan_report report = {0};
+    if (open) (void)wallet_rescan_report_store(f->wallet, &f->state.chain_active,
+        NDC_SAP_OFF + 1, NDC_SAP_OFF + 1, f->dir, &db, &report);
+    NDC_CHECK("Sapling rescan marks the later real nullifier spent in SQLite and RAM",
+        open && report.coverage_ok && ndc_rescan_note_state(&db, f, true) &&
+        ndc_rescan_reload_note(&db, f, true));
+    if (open) node_db_close(&db);
+    return failures;
+}
+
+static int ndc_check_durable_wallet_rescan(void)
+{
+    int failures = 0;
+    chain_params_select(CHAIN_TESTNET);
+    struct ndc_replay_fixture f = {.height_offset = NDC_SAP_OFF - 1};
+    bool built = ndc_drop_note_fixture(&f);
+    uint8_t unused[32] = {0};
+    built = built && ndc_replay_write_fixture_block(&f, 2, unused, unused);
+    struct node_db db = {0};
+    bool open = built && node_db_open(&db, f.dbpath);
+    struct wallet_rescan_report report;
+    bool scanned = open && wallet_rescan_report_store(f.wallet,
+        &f.state.chain_active, NDC_SAP_OFF, NDC_SAP_OFF, f.dir, &db, &report) == 1;
+    NDC_CHECK("Sapling rescan records one note at exact position with a witness",
+        scanned && report.coverage_ok && report.sapling_notes_persisted == 1 &&
+        ndc_rescan_note_state(&db, &f, false) && ndc_rescan_witness(&db, &f));
+    if (open) node_db_close(&db);
+    if (open) failures += ndc_rescan_check_reopened(&f);
+    if (f.wallet) {
+        wallet_free(f.wallet);
+        free(f.wallet);
+    }
+    main_state_free(&f.state);
+    (void)test_rm_rf_recursive(f.dir);
+    chain_params_select(CHAIN_MAIN);
+    return failures;
+}
 #endif
 
 int test_node_db_catchup_service(void)
@@ -7384,6 +7483,7 @@ int test_node_db_catchup_service(void)
     failures += ndc_check_dropped_tip_wallet_tx_rederived();
 #ifndef _WIN32
     failures += ndc_check_dropped_tip_note_rederived();
+    failures += ndc_check_durable_wallet_rescan();
     failures += ndc_check_sapling_replay();
     failures += ndc_check_empty_cutover();
     failures += ndc_check_fresh_spend_publication();

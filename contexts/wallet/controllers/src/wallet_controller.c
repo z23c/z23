@@ -797,14 +797,16 @@ static bool rpc_rescanblockchain(const struct json_value *params, bool help,
 
     const bool was_marked = ctx->wallet->scan_retry.pending;
     struct wallet_rescan_report rep;
-    wallet_rescan_report(ctx->wallet, &ctx->main_state->chain_active,
-                         start_height, stop_height, ctx->datadir, &rep);
+    wallet_rescan_report_store(ctx->wallet, &ctx->main_state->chain_active,
+                         start_height, stop_height, ctx->datadir, ctx->node_db, &rep);
     /* A rescan that cleared the unread marker must reach disk: the marker is
      * what keeps the wallet reading incomplete across a restart. */
-    if (was_marked && !ctx->wallet->scan_retry.pending && ctx->wallet_db) {
+    bool store_failed = strcmp(rep.blocker, WALLET_RESCAN_BLOCKER_SAPLING_STORE) == 0;
+    if (ctx->wallet_db &&
+        (store_failed || (was_marked && !ctx->wallet->scan_retry.pending))) {
         struct zcl_result fr = wallet_flush_from_context(ctx);
         if (!fr.ok)
-            LOG_WARN("wallet", "rescanblockchain: marker cleared but the "
+            LOG_WARN("wallet", "rescanblockchain: scan marker changed but the "
                      "flush failed (code=%d): %s", fr.code, fr.message);
     }
     wallet_rescan_report_to_json(result, &rep);

@@ -605,14 +605,15 @@ static int wallet_scan_pass2_guarded(struct node_db *ndb,
                                      int num_files, int matched_files,
                                      const struct timespec *ts_start,
                                      const struct timespec *ts_p1,
-                                     struct wallet_scan_coverage *cov)
+                                     struct wallet_scan_coverage *cov,
+                                     struct wallet *w)
 {
     if (!wallet_scan_guard_range(chain, start_height, end_height, cov))
         return WALLET_SCAN_REFUSED_MISSING_DATA;
-    return wallet_scan_pass2_execute(ndb, chain, datadir,
+    return wallet_scan_pass2_execute_with_wallet(ndb, chain, datadir,
                                      start_height, end_height,
                                      aht, file_has_match, num_files,
-                                     matched_files, ts_start, ts_p1, cov);
+                                     matched_files, ts_start, ts_p1, cov, w);
 }
 
 /* True when wallet_utxos or wallet_transactions holds at least one row, read
@@ -637,7 +638,7 @@ static bool wallet_scan_rows_present(struct node_db *ndb)
  * empty replace passes the same coverage guard first. */
 static int wallet_scan_zero_keys(struct node_db *ndb,
                                  const struct active_chain *chain,
-                                 const struct wallet *w, const char *datadir,
+                                 struct wallet *w, const char *datadir,
                                  int start_height, int end_height,
                                  const struct scan_addr_ht *aht,
                                  struct wallet_scan_coverage *cov)
@@ -648,15 +649,56 @@ static int wallet_scan_zero_keys(struct node_db *ndb,
     if (guarded &&
         !wallet_scan_guard_range(chain, start_height, end_height, cov))
         return WALLET_SCAN_REFUSED_MISSING_DATA;
-    return wallet_scan_pass2_execute(ndb, chain, datadir,
+    return wallet_scan_pass2_execute_with_wallet(ndb, chain, datadir,
                                      start_height, end_height,
-                                     aht, NULL, 0, 0, NULL, NULL, cov);
+                                     aht, NULL, 0, 0, NULL, NULL, cov, w);
+}
+
+/* A z-only wallet (Sapling keys, no transparent address): Pass 1 has no
+ * script pattern to match, but the durable Sapling store must parse every
+ * height of the range, so the scan goes straight to Pass 2 with every
+ * block file a candidate. */
+static int wallet_scan_zonly(struct node_db *ndb,
+                             const struct active_chain *chain,
+                             struct wallet *w, const char *datadir,
+                             int start_height, int end_height,
+                             const struct scan_addr_ht *aht,
+                             struct wallet_scan_coverage *cov)
+{
+    if (!wallet_scan_guard_range(chain, start_height, end_height, cov))
+        return WALLET_SCAN_REFUSED_MISSING_DATA;
+    uint64_t cur_sizes[WSCAN_MAX_FILES];
+    int num_files = wallet_scan_count_block_files(datadir, cur_sizes);
+    printf("wallet_scan: Sapling-only scan over %d block files\n", num_files);
+    fflush(stdout);
+    struct timespec ts_start, ts_p1;
+    platform_time_monotonic_timespec(&ts_start);
+    ts_p1 = ts_start;
+    return wallet_scan_pass2_execute_with_wallet(ndb, chain, datadir,
+                                     start_height, end_height,
+                                     aht, NULL, num_files, num_files,
+                                     &ts_start, &ts_p1, cov, w);
+}
+
+static int wallet_scan_without_transparent_keys(struct node_db *ndb,
+    const struct active_chain *chain, struct wallet *w, const char *datadir,
+    int start_height, int end_height, const struct scan_addr_ht *aht,
+    struct wallet_scan_coverage *cov)
+{
+    zcl_mutex_lock(&w->sapling_keys.cs);
+    bool has_sapling = w->sapling_keys.num_keys != 0;
+    zcl_mutex_unlock(&w->sapling_keys.cs);
+    if (has_sapling)
+        return wallet_scan_zonly(ndb, chain, w, datadir, start_height,
+                                 end_height, aht, cov);
+    return wallet_scan_zero_keys(ndb, chain, w, datadir, start_height,
+                                 end_height, aht, cov);
 }
 
 /* --- Main entry point --- */
 int wallet_scan_blocks(struct node_db *ndb,
                        const struct active_chain *chain,
-                       const struct wallet *w,
+                       struct wallet *w,
                        const char *datadir,
                        int start_height,
                        int end_height)
@@ -667,7 +709,7 @@ int wallet_scan_blocks(struct node_db *ndb,
 
 int wallet_scan_blocks_checked(struct node_db *ndb,
                                const struct active_chain *chain,
-                               const struct wallet *w,
+                               struct wallet *w,
                                const char *datadir,
                                int start_height,
                                int end_height,
@@ -698,9 +740,10 @@ int wallet_scan_blocks_checked(struct node_db *ndb,
                start_height, end_height,
                start_height <= 0 ? "replacing with empty result"
                                  : "nothing to scan, existing rows kept");
-        return wallet_scan_pass2_execute(ndb, chain, datadir,
+        return wallet_scan_pass2_execute_with_wallet(ndb, chain, datadir,
                                          start_height, end_height,
-                                         NULL, NULL, 0, 0, NULL, NULL, cov);
+                                         NULL, NULL, 0, 0, NULL, NULL, cov,
+                                         w);
     }
 
     struct timespec ts_start, ts_p1;
@@ -717,13 +760,13 @@ int wallet_scan_blocks_checked(struct node_db *ndb,
     /* zero-keys fast-path. Without any keys to
      * match, the parallel raw scan would read every block file
      * looking for hashes that aren't in the set — minutes of
-     * pointless disk I/O. */
+     * pointless disk I/O. A wallet holding Sapling keys still scans:
+     * the durable Sapling store parses every height. */
     if (aht.count == 0) {
-        int empty_result = wallet_scan_zero_keys(ndb, chain, w, datadir,
-                                                 start_height, end_height,
-                                                 &aht, cov);
+        int result = wallet_scan_without_transparent_keys(ndb, chain, w,
+            datadir, start_height, end_height, &aht, cov);
         scan_aht_free(&aht);
-        return empty_result;
+        return result;
     }
 
     /* Coverage guard, before any block file is read or any row deleted. The
@@ -834,7 +877,7 @@ int wallet_scan_blocks_checked(struct node_db *ndb,
                                           start_height, end_height,
                                           &aht, file_has_match, num_files,
                                           matched_files, &ts_start, &ts_p1,
-                                          cov);
+                                          cov, w);
 
     /* Cleanup */
     scan_aht_free(&aht);

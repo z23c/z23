@@ -66,7 +66,7 @@ static void boot_wallet_catch_up_settle(struct wallet *w,
     /* Only a read of every body clears the marker. coverage_ok tolerates
      * a 1% short read once coins are found, and an unread block can still
      * hold one. */
-    bool read_all = r->blocks_scanned == r->blocks_in_range;
+    bool read_all = r->coverage_ok && r->blocks_scanned == r->blocks_in_range;
     const char *blocker = r->blocker[0] ? r->blocker
                                         : WALLET_RESCAN_BLOCKER_INCOMPLETE;
     zcl_mutex_lock(&w->cs);
@@ -139,9 +139,9 @@ static void boot_wallet_level_with_tip(struct wallet *w, int scan_from,
     zcl_mutex_unlock(&w->cs);
 }
 
-int boot_wallet_catch_up(struct wallet *w, const struct active_chain *chain,
-                         const char *datadir,
-                         struct wallet_rescan_report *report)
+static int boot_wallet_catch_up_store(struct wallet *w, const struct active_chain *chain,
+                               const char *datadir, struct node_db *ndb,
+                               struct wallet_rescan_report *report)
 {
     int tip_height = active_chain_height(chain);
     int scan_from = boot_wallet_catch_up_start(w, chain, tip_height);
@@ -174,10 +174,18 @@ int boot_wallet_catch_up(struct wallet *w, const struct active_chain *chain,
     GetDataDir(true, body_root, sizeof(body_root));
     struct wallet_rescan_report local;
     struct wallet_rescan_report *r = report ? report : &local;
-    int found = wallet_rescan_report(w, chain, scan_from, tip_height,
-                                     body_root[0] ? body_root : datadir, r);
+    int found = wallet_rescan_report_store(w, chain, scan_from, tip_height,
+                                           body_root[0] ? body_root : datadir,
+                                           ndb, r);
     boot_wallet_catch_up_settle(w, r);
     return found;
+}
+
+int boot_wallet_catch_up(struct wallet *w, const struct active_chain *chain,
+                         const char *datadir,
+                         struct wallet_rescan_report *report)
+{
+    return boot_wallet_catch_up_store(w, chain, datadir, NULL, report);
 }
 
 #define BOOT_BIRTHDAY_CHANGED_BLOCKER WALLET_BIRTHDAY_CHANGED_BLOCKER
@@ -279,5 +287,5 @@ int boot_wallet_boot_catch_up(struct wallet *w, const struct active_chain *chain
     }
     if (!boot_wallet_birthday_prepare(w, chain, ndb))
         return -1;
-    return boot_wallet_catch_up(w, chain, datadir, NULL);
+    return boot_wallet_catch_up_store(w, chain, datadir, ndb, NULL);
 }

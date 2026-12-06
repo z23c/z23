@@ -141,6 +141,26 @@ static void sapling_replay_after_commit(void *record, void *opaque)
     delivery->committed++;
 }
 
+static void sapling_rescan_after_commit(void *record, void *opaque)
+{
+    (void)opaque;
+    const struct sapling_replay_event *event = record;
+    if (!wallet_projection_emit_note_decrypted(event->txid, event->output_index,
+            event->value, event->cm, event->block_height))
+        LOG_WARN("wallet_projection", "rescan note projection emit failed");
+}
+
+static struct sapling_replay_event sapling_note_event(const struct db_sapling_note *note)
+{
+    struct sapling_replay_event event = {
+        .output_index = note->output_index, .value = note->value,
+        .block_height = note->block_height
+    };
+    memcpy(event.txid, note->txid, 32);
+    memcpy(event.cm, note->cm, 32);
+    return event;
+}
+
 static bool sapling_replay_enqueue_event(const struct db_sapling_note *n,
                                          struct sapling_replay_delivery *delivery)
 {
@@ -154,10 +174,7 @@ static bool sapling_replay_enqueue_event(const struct db_sapling_note *n,
         delivery->events = grown;
         delivery->capacity = next;
     }
-    struct sapling_replay_event e = {.output_index = n->output_index,
-                                      .value = n->value, .block_height = n->block_height};
-    memcpy(e.txid, n->txid, 32);
-    memcpy(e.cm, n->cm, 32);
+    struct sapling_replay_event e = sapling_note_event(n);
     if (!ar_after_commit_enqueue(sapling_replay_after_commit, delivery, &e, sizeof(e))) {
         LOG_ERROR("sapling_note", "cannot enqueue replay projection delivery");
         return false;
@@ -244,7 +261,13 @@ static bool sapling_note_save_impl(struct node_db *ndb, const struct db_sapling_
     bool ok = AR_STEP_DONE(s);
     AR_FINALIZE(s);
     if (ok && defer_projection) {
-        ok = sapling_replay_enqueue_event(n, delivery);
+        if (delivery) {
+            ok = sapling_replay_enqueue_event(n, delivery);
+        } else {
+            struct sapling_replay_event event = sapling_note_event(n);
+            ok = ar_after_commit_enqueue(sapling_rescan_after_commit, NULL,
+                                         &event, sizeof(event));
+        }
     } else if (ok && !wallet_projection_emit_note_decrypted(
             n->txid, n->output_index, n->value, n->cm, n->block_height)) {
         LOG_WARN("wallet_projection", "[wallet_projection] note decrypted projection emit failed");
@@ -285,11 +308,22 @@ static bool sapling_replay_identity_equal(sqlite3_stmt *s,
         sapling_replay_blob_equal(s, 6, n->cm, 32);
 }
 
+static enum sapling_replay_merge_result sapling_replay_match(
+    sqlite3_stmt *stmt, const struct db_sapling_note *note, bool replace_view)
+{
+    const unsigned char *source = sqlite3_column_text(stmt, 8);
+    if (replace_view && source &&
+        strcmp((const char *)source, DB_SAPLING_NOTE_SOURCE_VIEW) == 0)
+        return SAPLING_REPLAY_MERGE_INSERTED;
+    return sapling_replay_identity_equal(stmt, note) ?
+        SAPLING_REPLAY_MERGE_EXISTING : SAPLING_REPLAY_MERGE_CONFLICT;
+}
+
 static enum sapling_replay_merge_result sapling_replay_lookup(
-    struct node_db *ndb, const struct db_sapling_note *note)
+    struct node_db *ndb, const struct db_sapling_note *note, bool replace_view)
 {
     sqlite3_stmt *s = NULL;
-    const char *sql = "SELECT value,rcm,memo,ivk,diversifier,pk_d,cm,block_height "
+    const char *sql = "SELECT value,rcm,memo,ivk,diversifier,pk_d,cm,block_height,source "
                       "FROM wallet_sapling_notes WHERE txid=? AND output_index=?";
     if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK) {
         if (s) sqlite3_finalize(s);
@@ -298,14 +332,13 @@ static enum sapling_replay_merge_result sapling_replay_lookup(
     bool bound = sqlite3_bind_blob(s, 1, note->txid, 32, SQLITE_TRANSIENT) == SQLITE_OK &&
                  sqlite3_bind_int64(s, 2, note->output_index) == SQLITE_OK;
     int rc = bound ? AR_STEP_ROW_READONLY(s) : SQLITE_ERROR;
-    bool same = rc == SQLITE_ROW && sapling_replay_identity_equal(s, note);
+    enum sapling_replay_merge_result result = rc == SQLITE_ROW ?
+        sapling_replay_match(s, note, replace_view) : SAPLING_REPLAY_MERGE_INSERTED;
     if (rc == SQLITE_ROW && AR_STEP_ROW_READONLY(s) != SQLITE_DONE) rc = SQLITE_ERROR;
     int final_rc = sqlite3_finalize(s);
     if (final_rc != SQLITE_OK || (rc != SQLITE_ROW && rc != SQLITE_DONE))
         return SAPLING_REPLAY_MERGE_ERROR;
-    if (rc == SQLITE_ROW)
-        return same ? SAPLING_REPLAY_MERGE_EXISTING : SAPLING_REPLAY_MERGE_CONFLICT;
-    return SAPLING_REPLAY_MERGE_INSERTED;
+    return result;
 }
 
 enum sapling_replay_merge_result db_sapling_note_merge_replayed(
@@ -314,11 +347,25 @@ enum sapling_replay_merge_result db_sapling_note_merge_replayed(
     if (!ndb || !ndb->open || !ndb->db || !note || !delivery || note->memo_len > sizeof(note->memo) ||
         sqlite3_get_autocommit(ndb->db) != 0 || ar_after_commit_depth() == 0)
         return SAPLING_REPLAY_MERGE_ERROR;
-    enum sapling_replay_merge_result result = sapling_replay_lookup(ndb, note);
+    enum sapling_replay_merge_result result = sapling_replay_lookup(ndb, note, false);
     if (result == SAPLING_REPLAY_MERGE_EXISTING)
         return sapling_replay_enqueue_event(note, delivery) ? result : SAPLING_REPLAY_MERGE_ERROR;
     if (result != SAPLING_REPLAY_MERGE_INSERTED) return result;
     return sapling_note_save_impl(ndb, note, true, delivery) ? SAPLING_REPLAY_MERGE_INSERTED : SAPLING_REPLAY_MERGE_ERROR;
+}
+
+enum sapling_replay_merge_result db_sapling_note_merge_rescan(
+    struct node_db *ndb, const struct db_sapling_note *note)
+{
+    if (!ndb || !ndb->open || !ndb->db || !note ||
+        note->memo_len > sizeof(note->memo) ||
+        sqlite3_get_autocommit(ndb->db) || ar_after_commit_depth() == 0)
+        return SAPLING_REPLAY_MERGE_ERROR;
+    enum sapling_replay_merge_result result = sapling_replay_lookup(ndb, note, true);
+    if (result == SAPLING_REPLAY_MERGE_INSERTED &&
+        !sapling_note_save_impl(ndb, note, true, NULL))
+        return SAPLING_REPLAY_MERGE_ERROR;
+    return result;
 }
 
 enum db_mark_spent_result db_sapling_note_mark_spent(
@@ -1010,34 +1057,56 @@ bool db_sapling_note_save_witness_and_nullifier(
         AR_BIND_INT(s, 5, (int)note.output_index));
 }
 
-bool db_sapling_note_load_witness(struct node_db *ndb,
+int db_sapling_note_load_witness_checked(struct node_db *ndb,
                                    const uint8_t txid[32], uint32_t output_index,
                                    uint8_t **witness_blob_out, size_t *blob_len_out,
                                    int *height_out)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open) return -1;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    int prepared = sqlite3_prepare_v2(ndb->db,
         "SELECT witness_data,witness_height FROM wallet_sapling_notes"
         " WHERE txid=? AND output_index=?",
         -1, &s, NULL);
-    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (prepared != SQLITE_OK) {
+        sqlite3_finalize(s);
+        LOG_ERR("sapling_note", "witness prepare failed: %s", sqlite3_errmsg(ndb->db));
+        return -1;
+    }
     AR_BIND_BLOB(s, 1, txid, 32);
     AR_BIND_INT(s, 2, (int)output_index);
-    if (!AR_STEP_ROW(s)) { AR_FINALIZE(s); return false; }
+    if (!AR_STEP_ROW(s)) { AR_FINALIZE(s); return -1; }
+
+    if (sqlite3_column_type(s, 0) == SQLITE_NULL) {
+        AR_FINALIZE(s);
+        return 0;
+    }
 
     int wlen = AR_COL_BYTES(s, 0);
     const void *wdata = sqlite3_column_blob(s, 0);
-    if (!wdata || wlen <= 0 || wlen > 8192) { AR_FINALIZE(s); return false; }
+    if (!wdata || wlen <= 0 || wlen > 8192 ||
+        sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_type(s, 1) != SQLITE_INTEGER) {
+        AR_FINALIZE(s);
+        return -1;
+    }
 
     *witness_blob_out = zcl_malloc((size_t)wlen, "wallet_tx witness blob");
-    if (!*witness_blob_out) { AR_FINALIZE(s); return false; }
+    if (!*witness_blob_out) { AR_FINALIZE(s); return -1; }
     memcpy(*witness_blob_out, wdata, (size_t)wlen);
     *blob_len_out = (size_t)wlen;
     if (height_out)
         *height_out = (int)AR_COL_INT(s, 1);
     AR_FINALIZE(s);
-    return true;
+    return 1;
+}
+
+bool db_sapling_note_load_witness(struct node_db *ndb,
+    const uint8_t txid[32], uint32_t output_index, uint8_t **witness_blob_out,
+    size_t *blob_len_out, int *height_out)
+{
+    return db_sapling_note_load_witness_checked(ndb, txid, output_index,
+        witness_blob_out, blob_len_out, height_out) == 1;
 }
 
 bool db_sapling_note_delete_all(struct node_db *ndb)

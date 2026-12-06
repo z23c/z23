@@ -32,6 +32,7 @@
 #include "sapling/fr.h"
 #include "sapling/note_encryption.h"
 #include "support/cleanse.h"
+#include "util/log_macros.h"
 #include "util/workpool.h"
 #include "util/safe_alloc.h"
 #if defined(ZCL_TESTING) && !defined(_WIN32)
@@ -43,15 +44,24 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* False when a null argument, an output-less transaction, or a keyless
- * wallet makes trial decryption a no-op. Checks short-circuit left to
- * right. */
-static bool catchup_sapling_decrypt_inputs_ready(const struct node_db *ndb,
-                                                 const struct transaction *tx,
-                                                 const struct wallet *w)
+/* The worker needs viewing material only. Keep the keystore lock out of
+ * the worker pool and SQLite save path. */
+static bool catchup_copy_viewing_keys(struct sapling_keystore *store,
+    struct sapling_key_entry **keys, size_t *count)
 {
-    return ndb && tx && w && tx->num_shielded_output != 0 &&
-           w->sapling_keys.num_keys != 0;
+    if (!zcl_mutex_trylock(&store->cs))
+        LOG_FAIL("catchup", "Sapling viewing keys are busy");
+    *count = store->num_keys;
+    *keys = *count ? zcl_calloc(*count, sizeof(**keys), "catchup viewing keys") : NULL;
+    if (*keys) {
+        for (size_t i = 0; i < *count; i++) {
+            (*keys)[i].used = store->keys[i].used;
+            memcpy((*keys)[i].ivk, store->keys[i].ivk, 32);
+            (*keys)[i].xfvk.fvk = store->keys[i].xfvk.fvk;
+        }
+    }
+    zcl_mutex_unlock(&store->cs);
+    return *count == 0 || *keys;
 }
 
 /* The public EPK is shared by all trial keys for one output. */
@@ -59,6 +69,11 @@ struct catchup_epk {
     struct jub_point point;
     bool prepared, valid;
 };
+
+static bool catchup_sapling_output_opened_by_key(struct node_db *ndb,
+    const struct output_description *od, const struct sapling_key_entry *ke,
+    const struct uint256 *txid, size_t oi, int height, int *found, bool *ok,
+    bool replay, struct sapling_replay_delivery *delivery, struct catchup_epk *epk);
 
 static bool catchup_sapling_agree(const struct output_description *od,
     const struct sapling_key_entry *ke, struct catchup_epk *epk, uint8_t out[32])
@@ -117,11 +132,19 @@ struct catchup_trial {
     bool valid;
 };
 
+/* One parallel batch covers `outputs` output_descriptions x `keys` trial
+ * keys each, so the pool also serves the standard 1-key ZIP-32 wallet: it
+ * batches consecutive outputs of one transaction instead of falling back
+ * to a single-threaded walk. `count` is the fixed trial capacity (outputs
+ * x keys, bounded by MAX_SAPLING_KEYS); a run may submit fewer trials. */
 struct catchup_parallel {
     struct workpool pool;
     struct catchup_trial *trials;
+    struct catchup_epk *epks;
     void **items;
     size_t count;
+    size_t keys;
+    size_t outputs;
 };
 
 #ifdef ZCL_TESTING
@@ -170,15 +193,29 @@ void node_db_catchup_parallel_free(struct catchup_parallel_state *state)
     workpool_destroy(&p->pool);
     memory_cleanse(p->trials, p->count * sizeof(*p->trials));
     free(p->trials);
+    free(p->epks);
     free(p->items);
     free(p);
     state->pool = NULL;
 }
 
-static struct catchup_parallel *catchup_parallel_get(struct catchup_parallel_state *state, size_t count)
+/* Outputs per parallel batch: MAX_SAPLING_KEYS trials shared over the key
+ * count. A 1-key wallet batches MAX_SAPLING_KEYS outputs, a 20-key wallet
+ * 12, a 256-key wallet one (the pre-batch shape). */
+static size_t catchup_parallel_outputs(size_t key_count)
 {
-    if (!state || count < 2 || count > MAX_SAPLING_KEYS) return NULL;
-    if (state->attempted) return state->pool && state->pool->count == count ? state->pool : NULL;
+    if (key_count == 0 || key_count > MAX_SAPLING_KEYS) return 0;
+    return MAX_SAPLING_KEYS / key_count;
+}
+
+static struct catchup_parallel *catchup_parallel_get(
+    struct catchup_parallel_state *state, size_t key_count)
+{
+    size_t outputs = catchup_parallel_outputs(key_count);
+    size_t count = outputs * key_count;
+    if (!state || count < 2) return NULL;
+    if (state->attempted)
+        return state->pool && state->pool->keys == key_count ? state->pool : NULL;
     state->attempted = true;
 #ifdef ZCL_TESTING
     if (catchup_test_fail_init) return NULL;
@@ -187,40 +224,107 @@ static struct catchup_parallel *catchup_parallel_get(struct catchup_parallel_sta
     if (!p) return NULL;
     p->trials = zcl_calloc(count, sizeof(*p->trials), "Sapling trial results");
     p->items = zcl_calloc(count, sizeof(*p->items), "Sapling trial items");
+    p->epks = zcl_calloc(outputs, sizeof(*p->epks), "Sapling trial epks");
     int workers = count < 4 ? (int)count : 4;
 #ifdef ZCL_TESTING
-    if (catchup_test_workers > 0 && catchup_test_workers <= 4) workers = catchup_test_workers;
+    if (catchup_test_workers > 0 && catchup_test_workers <= 4)
+        workers = catchup_test_workers;
 #endif
-    if (!p->trials || !p->items || !workpool_init(&p->pool, workers, count, catchup_trial_run)) {
-        free(p->trials); free(p->items); free(p); return NULL;
+    if (!p->trials || !p->items || !p->epks ||
+        !workpool_init(&p->pool, workers, count, catchup_trial_run)) {
+        free(p->trials);
+        free(p->items);
+        free(p->epks);
+        free(p);
+        return NULL;
     }
     p->count = count;
+    p->keys = key_count;
+    p->outputs = outputs;
     return state->pool = p;
 }
 
-static bool catchup_parallel_select(struct catchup_parallel *p,
-    const struct output_description *od, const struct sapling_key_entry *keys,
-    size_t *selected, struct catchup_epk *epk)
+/* Prepare every output's shared EPK on the master thread before the run:
+ * workers then only read epk->point/valid (see catchup_sapling_agree). */
+static void catchup_parallel_prepare_epks(struct catchup_parallel *p,
+    const struct transaction *tx, size_t start_oi, size_t n_out)
 {
-    epk->valid = jub_from_bytes(&epk->point, od->ephemeral_key.data);
-    if (epk->valid) jub_mul_by_cofactor(&epk->point, &epk->point);
-    epk->prepared = true;
-    for (size_t i = 0; i < p->count; ++i) {
-        p->trials[i] = (struct catchup_trial){.output = od, .key = &keys[i], .epk = epk};
+    for (size_t b = 0; b < n_out; ++b) {
+        const struct output_description *od =
+            &tx->v_shielded_output[start_oi + b];
+        struct catchup_epk *epk = &p->epks[b];
+        epk->valid = jub_from_bytes(&epk->point, od->ephemeral_key.data);
+        if (epk->valid) jub_mul_by_cofactor(&epk->point, &epk->point);
+        epk->prepared = true;
+    }
+}
+
+/* Lay out the batch's trials output-major (trial i covers output
+ * start_oi + i / keys with key i % keys) so the deterministic save walk
+ * below visits outputs in chain order and keys in keystore order. */
+static void catchup_parallel_fill_trials(struct catchup_parallel *p,
+    const struct transaction *tx, const struct sapling_key_entry *keys,
+    size_t start_oi, size_t n_out)
+{
+    size_t n = n_out * p->keys;
+    for (size_t i = 0; i < n; ++i) {
+        size_t oi = i / p->keys;
+        p->trials[i] = (struct catchup_trial){
+            .output = &tx->v_shielded_output[start_oi + oi],
+            .key = &keys[i % p->keys], .epk = &p->epks[oi]};
         p->items[i] = &p->trials[i];
     }
-    bool ok = workpool_run(&p->pool, p->items, p->count);
+}
+
+/* Save the batch's notes in deterministic order: for each output the
+ * lowest keystore index whose trial validated, exactly as the
+ * single-threaded walk would have accepted it. */
+static void catchup_parallel_save_batch(struct catchup_parallel *p,
+    struct node_db *ndb, struct transaction *tx,
+    const struct sapling_key_entry *keys, size_t start_oi, size_t n_out,
+    int height, int *found, bool *ok, bool replay,
+    struct sapling_replay_delivery *delivery)
+{
+    for (size_t b = 0; *ok && b < n_out; ++b) {
+        size_t selected = p->keys;
+        for (size_t ki = 0; ki < p->keys; ++ki) {
+            if (p->trials[b * p->keys + ki].valid) {
+                selected = ki;
+                break;
+            }
+        }
 #ifdef ZCL_TESTING
-    if (catchup_test_fail_run && ok) { catchup_test_run_failed = true; ok = false; }
+        catchup_test_selected = selected;
 #endif
-    if (!ok) return false;
-    *selected = p->count;
-    for (size_t i = 0; i < p->count; ++i) {
-        if (p->trials[i].valid) { *selected = i; break; }
+        if (selected < p->keys && !catchup_sapling_output_opened_by_key(ndb,
+                &tx->v_shielded_output[start_oi + b], &keys[selected],
+                &tx->hash, start_oi + b, height, found, ok, replay,
+                delivery, &p->epks[b]))
+            *ok = false;
     }
+}
+
+/* One parallel batch over [start_oi, start_oi + n_out). False only when the
+ * pool run itself failed (the caller aborts the pass); a save failure is
+ * carried in *ok. */
+static bool catchup_parallel_batch(struct catchup_parallel *p,
+    struct node_db *ndb, struct transaction *tx,
+    const struct sapling_key_entry *keys, size_t start_oi, size_t n_out,
+    int height, int *found, bool *ok, bool replay,
+    struct sapling_replay_delivery *delivery)
+{
+    catchup_parallel_prepare_epks(p, tx, start_oi, n_out);
+    catchup_parallel_fill_trials(p, tx, keys, start_oi, n_out);
+    bool ok_run = workpool_run(&p->pool, p->items, n_out * p->keys);
 #ifdef ZCL_TESTING
-    catchup_test_selected = *selected;
+    if (catchup_test_fail_run && ok_run) {
+        catchup_test_run_failed = true;
+        ok_run = false;
+    }
 #endif
+    if (!ok_run) return false;
+    catchup_parallel_save_batch(p, ndb, tx, keys, start_oi, n_out, height,
+                                found, ok, replay, delivery);
     return true;
 }
 
@@ -256,9 +360,11 @@ static bool catchup_sapling_output_opened_by_key(
     int *found,
     bool *ok, bool replay, struct sapling_replay_delivery *delivery, struct catchup_epk *epk)
 {
-    uint8_t plaintext[564];
-    if (!catchup_sapling_open_output_plaintext(od, ke, plaintext, epk))
-        return false; // raw-return-ok:not-mine answer, no error
+    uint8_t plaintext[564] = {0};
+    if (!catchup_sapling_open_output_plaintext(od, ke, plaintext, epk)) {
+        memory_cleanse(plaintext, sizeof(plaintext));
+        return false;
+    }
 
     uint8_t d[11];
     memcpy(d, plaintext + 1, sizeof(d));
@@ -269,18 +375,14 @@ static bool catchup_sapling_output_opened_by_key(
     memcpy(rcm, plaintext + 20, sizeof(rcm));
 
     uint8_t pk_d[32];
-    if (!sapling_ivk_to_pkd(ke->ivk, d, pk_d))
-        return false; // raw-return-ok:not-mine answer, no error
-
     uint8_t cm[32];
-    if (!sapling_compute_cm(d, pk_d, value, rcm, cm))
-        return false; // raw-return-ok:not-mine answer, no error
-    if (memcmp(cm, od->cm.data, sizeof(cm)) != 0)
-        return false; // raw-return-ok:not-mine answer, no error
-
-    uint8_t ak[32], nk[32];
-    memcpy(ak, ke->xfvk.fvk.ak, sizeof(ak));
-    memcpy(nk, ke->xfvk.fvk.nk, sizeof(nk));
+    if (!sapling_ivk_to_pkd(ke->ivk, d, pk_d) ||
+        !sapling_compute_cm(d, pk_d, value, rcm, cm) ||
+        memcmp(cm, od->cm.data, sizeof(cm)) != 0) {
+        memory_cleanse(plaintext, sizeof(plaintext));
+        memory_cleanse(rcm, sizeof(rcm));
+        return false;
+    }
 
     /* Position-0 placeholder nullifier. As in
      * wallet_try_sapling_decrypt (contexts/wallet/modules/wallet/src/wallet.c), the note's
@@ -291,11 +393,12 @@ static bool catchup_sapling_output_opened_by_key(
      * would be a WRONG nullifier, strictly worse than this non-blank
      * placeholder. See BUG #7. */
     uint8_t nf[32];
-    bool nf_ok = sapling_compute_nf(d, pk_d, value, rcm, ak, nk, 0, nf);
-    bool saved = replay ? nf_ok && catchup_replay_note_save(ndb, txid, oi, height, value, rcm,
+    bool nf_ok = sapling_compute_nf(d, pk_d, value, rcm,
+        ke->xfvk.fvk.ak, ke->xfvk.fvk.nk, 0, nf);
+    bool saved = nf_ok && (replay ? catchup_replay_note_save(ndb, txid, oi, height, value, rcm,
                          plaintext + 52, ke->ivk, d, pk_d, cm, nf, delivery) :
         node_db_sync_sapling_note(ndb, txid->data, (uint32_t)oi, (int64_t)value, rcm,
-                                  plaintext + 52, 512, ke->ivk, d, pk_d, cm, nf, height);
+                                  plaintext + 52, 512, ke->ivk, d, pk_d, cm, nf, height));
     if (!saved) {
         *ok = false;
     } else {
@@ -303,52 +406,68 @@ static bool catchup_sapling_output_opened_by_key(
     }
 
     memory_cleanse(plaintext, sizeof(plaintext));
+    memory_cleanse(rcm, sizeof(rcm));
+    memory_cleanse(nf, sizeof(nf));
     return true;
 }
 
-/* Try-decrypt Sapling outputs in a transaction and save to SQLite.
- * Returns number of notes found. */
-int node_db_catchup_try_sapling_decrypt(struct node_db *ndb,
-                                        const struct transaction *tx,
-                                        const struct wallet *w,
-                                        int height,
-                                        bool *ok_out)
+static bool catchup_decrypt_outputs(struct node_db *ndb,
+    struct transaction *tx, const struct sapling_key_entry *keys, size_t key_count,
+    int height, int *found_out, struct sapling_replay_delivery *delivery,
+    struct catchup_parallel_state *state)
 {
-    if (!catchup_sapling_decrypt_inputs_ready(ndb, tx, w)) {
-        if (ok_out)
-            *ok_out = true;
-        return 0;
-    }
-
     int found = 0;
     bool ok = true;
-    struct uint256 txid;
-    {
-        struct transaction *mtx = (struct transaction *)tx;
-        transaction_compute_hash(mtx);
-        txid = mtx->hash;
-    }
-
-    for (size_t oi = 0; oi < tx->num_shielded_output; oi++) {
-        const struct output_description *od = &tx->v_shielded_output[oi];
-
-        for (size_t ki = 0; ki < w->sapling_keys.num_keys; ki++) {
-            const struct sapling_key_entry *ke = &w->sapling_keys.keys[ki];
-            if (catchup_sapling_output_opened_by_key(ndb, od, ke, &txid, oi,
-                                                     height, &found, &ok, false, NULL, NULL)) {
-                if (!ok)
-                    break;
-
-                break;
+    transaction_compute_hash(tx);
+    bool replay = delivery != NULL;
+    struct catchup_parallel *p = NULL;
+    if (key_count > 1 || tx->num_shielded_output > 1)
+        p = catchup_parallel_get(state, key_count);
+    size_t oi = 0;
+    while (ok && oi < tx->num_shielded_output) {
+        if (p) {
+            size_t n_out = tx->num_shielded_output - oi;
+            if (n_out > p->outputs) n_out = p->outputs;
+            if (n_out * p->keys >= 2) {
+                if (!catchup_parallel_batch(p, ndb, tx, keys, oi, n_out,
+                                            height, &found, &ok, replay,
+                                            delivery))
+                    ok = false;
+                oi += n_out;
+                continue;
             }
         }
-
-        if (!ok)
-            break;
+        /* Serial fallback: no pool, or a batch too small to parallelize
+         * (one output tried against one key). */
+        struct catchup_epk epk = {0};
+        for (size_t ki = 0; ki < key_count; ki++) {
+            if (catchup_sapling_output_opened_by_key(ndb,
+                    &tx->v_shielded_output[oi], &keys[ki], &tx->hash, oi,
+                    height, &found, &ok, replay, delivery, &epk))
+                break;
+        }
+        oi++;
     }
-    if (ok_out)
-        *ok_out = ok;
-    return found;
+    *found_out = found;
+    return ok;
+}
+
+bool node_db_catchup_try_sapling_decrypt(struct node_db *ndb,
+    struct transaction *tx, struct wallet *w, int height,
+    struct catchup_parallel_state *parallel)
+{
+    if (tx->num_shielded_output == 0)
+        return true;
+    struct sapling_key_entry *keys = NULL;
+    size_t count = 0;
+    if (!catchup_copy_viewing_keys(&w->sapling_keys, &keys, &count))
+        LOG_FAIL("catchup", "could not snapshot Sapling viewing keys");
+    int found = 0;
+    bool ok = catchup_decrypt_outputs(ndb, tx, keys, count, height, &found,
+                                     NULL, parallel);
+    if (keys) memory_cleanse(keys, count * sizeof(*keys));
+    free(keys);
+    return ok;
 }
 
 bool node_db_catchup_replay_sapling_decrypt_parallel(struct node_db *ndb,
@@ -356,32 +475,10 @@ bool node_db_catchup_replay_sapling_decrypt_parallel(struct node_db *ndb,
     int height, int *found_out, struct sapling_replay_delivery *delivery,
     struct catchup_parallel_state *state)
 {
-    if (!ndb || !tx || (!keys && key_count) || !found_out || !delivery) return false;
-    int found = 0;
-    bool ok = true;
-    transaction_compute_hash(tx);
-    for (size_t oi = 0; ok && oi < tx->num_shielded_output; oi++) {
-        struct catchup_epk epk = {0};
-        struct catchup_parallel *p = catchup_parallel_get(state, key_count);
-        if (p) {
-            size_t selected = key_count;
-            if (!catchup_parallel_select(p, &tx->v_shielded_output[oi], keys, &selected, &epk)) {
-                ok = false;
-                break;
-            }
-            if (selected < key_count && !catchup_sapling_output_opened_by_key(ndb,
-                    &tx->v_shielded_output[oi], &keys[selected], &tx->hash, oi,
-                    height, &found, &ok, true, delivery, &epk)) ok = false;
-            continue;
-        }
-        for (size_t ki = 0; ki < key_count; ki++) {
-            if (catchup_sapling_output_opened_by_key(ndb, &tx->v_shielded_output[oi],
-                    &keys[ki], &tx->hash, oi, height, &found, &ok, true, delivery, &epk))
-                break;
-        }
-    }
-    *found_out = found;
-    return ok;
+    if (!ndb || !tx || (!keys && key_count) || !found_out || !delivery)
+        return false;
+    return catchup_decrypt_outputs(ndb, tx, keys, key_count, height, found_out,
+                                   delivery, state);
 }
 
 bool node_db_catchup_replay_sapling_decrypt(struct node_db *ndb,

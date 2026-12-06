@@ -764,6 +764,8 @@ struct wallet_rescan_report {
                                       * legitimate configuration. */
     bool     coverage_ok;            /* false whenever blocker[0] is set */
     char     blocker[48];            /* "" when coverage_ok */
+    int64_t  sapling_notes_persisted; /* durable rows written by the store
+                                       * (0 when no store was attached) */
 };
 
 /* Typed blocker names published in `blocker`. Stable strings — an operator
@@ -771,6 +773,11 @@ struct wallet_rescan_report {
 #define WALLET_RESCAN_BLOCKER_NO_BLOCK_DATA   "RESCAN_NO_BLOCK_DATA"
 #define WALLET_RESCAN_BLOCKER_INCOMPLETE      "RESCAN_INCOMPLETE_COVERAGE"
 #define WALLET_RESCAN_BLOCKER_INCONCLUSIVE    "RESCAN_INCONCLUSIVE_ZERO"
+/* A scan whose Sapling notes could not be made durable: the commitment
+ * tree at the scan start could not be established, or a store write
+ * failed mid-scan. RAM-only notes would silently vanish on restart, so
+ * the whole scan result is refused. */
+#define WALLET_RESCAN_BLOCKER_SAPLING_STORE   "RESCAN_SAPLING_STORE"
 /* A restored wallet whose chain range has not been read yet. */
 #define WALLET_RESTORE_BLOCKER_UNREAD         "WALLET_RESTORE_UNREAD"
 /* A live tip finalize skipped a block, or met a block whose predecessor the
@@ -787,6 +794,21 @@ int wallet_rescan_report(struct wallet *w, const struct active_chain *chain,
                          int start_height, int stop_height,
                          const char *datadir,
                          struct wallet_rescan_report *out);
+/* wallet_rescan_report with a durable Sapling store attached: decrypted
+ * notes are also saved as wallet_sapling_notes rows through the
+ * ActiveRecord model, the commitment tree is replayed from the scan start
+ * so every note gets its exact-position nullifier and a witness, and each
+ * block's spends mark rows spent. `ndb` NULL (or a keyless wallet) keeps
+ * the RAM-only behavior of wallet_rescan_report. Fail closed: when the
+ * tree cannot be established or a store write fails, the report carries
+ * WALLET_RESCAN_BLOCKER_SAPLING_STORE and coverage_ok is false. */
+struct node_db;
+int wallet_rescan_report_store(struct wallet *w,
+                               const struct active_chain *chain,
+                               int start_height, int stop_height,
+                               const char *datadir,
+                               struct node_db *ndb,
+                               struct wallet_rescan_report *out);
 /* Highest height through which every block's wallet effects were read: the
  * last fully scanned height. Equals best_block_height unless a boot catch-up
  * left a range unread, then scan_retry.from - 1. Caller holds w->cs or owns
@@ -823,6 +845,53 @@ struct output_description;
 int wallet_try_sapling_decrypt(struct wallet *w,
                                 const struct transaction *tx,
                                 const struct uint256 *txid);
+/* Receiver for one decrypted, commitment-verified note in output order.
+ * The sink owns publication. False aborts the walk with -1. */
+typedef bool (*wallet_sapling_note_sink)(void *ctx,
+    const struct sapling_received_note *note);
+int wallet_try_sapling_decrypt_sink(struct wallet *w,
+                                    const struct transaction *tx,
+                                    const struct uint256 *txid,
+                                    uint64_t first_position,
+                                    wallet_sapling_note_sink sink,
+                                    void *sink_ctx);
+
+/* Durable Sapling scan store.
+ * One scanner-session object shared by the two wallet scanners (the
+ * module rescan and the wallet-scan service): it owns the replayed
+ * commitment tree, the per-block ActiveRecord writes, and the fail-closed
+ * flag. Defined in wallet_rescan.c; opaque here. */
+struct node_db;
+struct block;
+struct wallet_sapling_store;
+/* Attach a store covering [start_height, ...]: seeds the tree from the
+ * reducer's verified anchor frontier at start_height-1 when present, else
+ * replays block bodies from Sapling activation. NULL when the tree cannot
+ * be established (missing bodies; the caller must refuse to scan). */
+struct wallet_sapling_store *wallet_sapling_store_open(
+    struct node_db *ndb, const struct active_chain *chain,
+    const char *datadir, int start_height);
+void wallet_sapling_store_close(struct wallet_sapling_store *store);
+/* One block's durable Sapling effects inside one node.db transaction:
+ * trial-decrypt into wallet_sapling_notes rows, mark this block's
+ * spend nullifiers spent, advance the tree, and persist witnesses with
+ * their exact-position nullifiers. *notes_found (nullable) receives the
+ * notes the decrypt matched. False = store failure (fail closed). */
+bool wallet_sapling_store_block(struct wallet_sapling_store *store,
+    struct wallet *w, const struct block *blk, int height,
+    int *notes_found);
+/* False once any durable step failed. */
+bool wallet_sapling_store_ok(const struct wallet_sapling_store *store);
+/* Notes the store has written this session. */
+int64_t wallet_sapling_store_persisted(const struct wallet_sapling_store *st);
+/* Merge the stored wallet_sapling_notes rows into the wallet's RAM note
+ * array: add unspent rows that are missing, refresh nullifiers from the
+ * exact-position values the store derived, and mirror the spent flag, so
+ * z_getbalance (SQLite) and wallet_get_sapling_balance/mark nullifiers
+ * spent (RAM) agree after a rescan and across a restart. False on a read
+ * failure (RAM left as it was). */
+bool wallet_sapling_notes_sync_from_store(struct wallet *w,
+                                          struct node_db *ndb, bool replace);
 bool wallet_sapling_nullifier_is_spent(const struct wallet *w,
                                         const uint8_t nf[32]);
 void wallet_mark_sapling_nullifiers_spent(struct wallet *w,

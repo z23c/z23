@@ -2080,8 +2080,8 @@ static bool wrc_reject_invalid_body(struct wallet *wallet, const char *dir,
 struct wrc_r {
     struct node_db *ndb;
     struct rpc_table *tbl;
-    const struct wallet *w;
-    const struct wallet *owner;
+    struct wallet *w;
+    struct wallet *owner;
     struct main_state *ms;
     const char *datadir;
     struct block_index *idx;
@@ -2438,7 +2438,7 @@ static bool wrc_r_reseed(struct node_db *ndb)
 }
 
 /* One boot scan of the delta above cursor 149 for `w`, with deletes counted. */
-static int wrc_r_delta_boot_scan(const struct wrc_r *r, const struct wallet *w,
+static int wrc_r_delta_boot_scan(const struct wrc_r *r, struct wallet *w,
                                  bool *armed, int *deletes)
 {
     *armed = wrc_r_stamp_cursor(r->ndb, w, 149) &&
@@ -2661,7 +2661,7 @@ static int wrc_r_deny_table_read(void *arg, int action, const char *a,
 }
 
 static int wrc_r_delta_read_fails(const struct wrc_r *r,
-                                  const struct wallet *w, const char *table,
+                                  struct wallet *w, const char *table,
                                   const char *label)
 {
     int failures = 0;
@@ -3079,7 +3079,7 @@ static int wrc_r17_deny_utxo_read_in_tx(void *arg, int action, const char *a,
     return SQLITE_DENY;
 }
 
-static int wrc_r17_run(const struct wrc_r *r, const struct wallet *w,
+static int wrc_r17_run(const struct wrc_r *r, struct wallet *w,
                        bool seeded, const char *label)
 {
     int failures = 0;
@@ -3277,7 +3277,7 @@ static int wrc_r_coverage_guard(const struct wrc_r *r)
 #define WRC_U_NOT_RUN (-100)
 
 struct wrc_u {
-    const struct wallet *w;
+    struct wallet *w;
     struct active_chain *chain;
     struct block_index *tip; /* the one height (0) of the scanned range */
     const char *dir;
@@ -3493,7 +3493,7 @@ static int wrc_u_no_files(struct wrc_u *h, const char *basedir,
     return failures;
 }
 
-static int wrc_u_unreadable_holes(const struct wallet *w,
+static int wrc_u_unreadable_holes(struct wallet *w,
                                   const struct key_id *kid,
                                   const char *basedir)
 {

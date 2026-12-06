@@ -88,13 +88,10 @@ bool node_db_catchup_replay_sapling_decrypt(struct node_db *ndb,
     struct transaction *tx, const struct sapling_key_entry *keys, size_t key_count,
     int height, int *found_out, struct sapling_replay_delivery *delivery);
 
-/* Try-decrypt Sapling outputs in a transaction and save to SQLite
- * (returns notes found). Defined in node_db_catchup_decrypt.c. */
-int node_db_catchup_try_sapling_decrypt(struct node_db *ndb,
-                                        const struct transaction *tx,
-                                        const struct wallet *w,
-                                        int height,
-                                        bool *ok_out);
+/* Try-decrypt Sapling outputs in a transaction and save to SQLite. */
+bool node_db_catchup_try_sapling_decrypt(struct node_db *ndb,
+    struct transaction *tx, struct wallet *w, int height,
+    struct catchup_parallel_state *parallel);
 
 struct sqlite3;
 struct active_chain;

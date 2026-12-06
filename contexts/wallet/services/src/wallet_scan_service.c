@@ -21,6 +21,7 @@
 // -1 on error) so the Controller can return it verbatim.
 
 #include "services/wallet_scan_service.h"
+#include "wallet/wallet.h"
 #include "wallet/wallet_public_frame.h"
 #include "chain/chainparams.h"
 #include "domain/consensus/check_block.h"
@@ -700,7 +701,11 @@ struct wallet_scan_pass2_hole {
  * where uset holds a coin. Returns -1 having stopped at the
  * first hole, which it stores in *hole; otherwise the number of blocks
  * deserialized. Every height is checked before the file filter, so this is
- * also the scan-time recheck of the caller's coverage guard. */
+ * also the scan-time recheck of the caller's coverage guard.
+ * With a Sapling store attached no height is skipped: the commitment tree
+ * needs every block's outputs, and Pass 1's transparent file filter cannot
+ * decide for it. *store_failed records a durable Sapling step failure (the
+ * caller refuses the whole scan with rows kept). */
 static int wallet_scan_pass2_walk(const struct active_chain *chain,
                                   const char *datadir,
                                   int start_height, int end_height,
@@ -708,7 +713,10 @@ static int wallet_scan_pass2_walk(const struct active_chain *chain,
                                   const bool *file_has_match, int num_files,
                                   struct scan_utxo_set *uset,
                                   struct scan_wtx_list *wl,
-                                  struct wallet_scan_pass2_hole *hole)
+                                  struct wallet_scan_pass2_hole *hole,
+                                  struct wallet *w,
+                                  struct wallet_sapling_store *store,
+                                  bool *store_failed)
 {
     int blocks_deserialized = 0;
     struct wallet_scan_pass2_file f = {.file = -1, .fd = -1};
@@ -722,10 +730,13 @@ static int wallet_scan_pass2_walk(const struct active_chain *chain,
         enum wallet_scan_hole_kind kind = wallet_scan_pass2_locate(
             pi, file_has_match, num_files, &matched);
         /* Skip files that pass 1 read and ruled out, unparsed, only while
-         * no wallet coin is held: Pass 1 matches output scripts, so a block
-         * that spends a held coin and pays no wallet key sits in a file it
-         * ruled out. From the first coin on, every height is parsed. */
-        if (kind == WALLET_SCAN_HOLE_NONE && !matched && uset->count == 0)
+         * no wallet coin is held and no Sapling tree is being replayed:
+         * Pass 1 matches output scripts, so a block that spends a held
+         * coin, or carries shielded commitments, can sit in a file it
+         * ruled out. From the first coin on, and for the tree always,
+         * every height is parsed. */
+        if (kind == WALLET_SCAN_HOLE_NONE && !matched && uset->count == 0 &&
+            !store)
             continue;
         if (kind == WALLET_SCAN_HOLE_NONE)
             kind = wallet_scan_pass2_read(pi, datadir, &f, &blk, block_hash);
@@ -738,9 +749,17 @@ static int wallet_scan_pass2_walk(const struct active_chain *chain,
         }
         blocks_deserialized++;
         bool scanned = scan_block_txs(&blk, h, block_hash, aht, uset, wl);
+        bool sapling_ok = !scanned ||
+            !store || wallet_sapling_store_block(store, w, &blk, h, NULL);
         block_free(&blk);
         if (!scanned) {
             *hole = (struct wallet_scan_pass2_hole){.height = h, .file = pi->nFile, .kind = WALLET_SCAN_HOLE_UNPARSED};
+            blocks_deserialized = -1;
+            break;
+        }
+        if (!sapling_ok) {
+            hole->height = h;
+            *store_failed = true;
             blocks_deserialized = -1;
             break;
         }
@@ -832,7 +851,9 @@ static int wallet_scan_pass2_nonempty(struct node_db *ndb,
                                       int num_files,
                                       const struct timespec *ts_start,
                                       const struct timespec *ts_p1,
-                                      struct wallet_scan_coverage *cov)
+                                      struct wallet_scan_coverage *cov,
+                                      struct wallet *w,
+                                      struct wallet_sapling_store *store)
 {
     struct timespec ts_p2;
 
@@ -857,12 +878,20 @@ static int wallet_scan_pass2_nonempty(struct node_db *ndb,
     }
 
     struct wallet_scan_pass2_hole hole = {.height = -1, .file = -1};
+    bool store_failed = false;
     int blocks_deserialized = wallet_scan_pass2_walk(
         chain, datadir, start_height, end_height, aht,
-        file_has_match, num_files, &uset, &wl, &hole);
+        file_has_match, num_files, &uset, &wl, &hole, w, store,
+        &store_failed);
     if (blocks_deserialized < 0) {
         scan_uset_free(&uset);
         scan_wl_free(&wl);
+        if (store_failed) {
+            LOG_ERR("wallet_scan",
+                    "wallet_scan: the durable Sapling step failed at height "
+                    "%d; scan refused, wallet rows kept", hole.height);
+            return -1;
+        }
         return wallet_scan_pass2_refuse(&hole, start_height, end_height, cov);
     }
     if (uset.dropped > 0) {
@@ -902,7 +931,16 @@ static int wallet_scan_pass2_nonempty(struct node_db *ndb,
     return result;
 }
 
-int wallet_scan_pass2_execute(struct node_db *ndb,
+static bool wallet_scan_has_sapling_keys(struct wallet *w)
+{
+    if (!w) return false;
+    zcl_mutex_lock(&w->sapling_keys.cs);
+    bool has_keys = w->sapling_keys.num_keys != 0;
+    zcl_mutex_unlock(&w->sapling_keys.cs);
+    return has_keys;
+}
+
+int wallet_scan_pass2_execute_with_wallet(struct node_db *ndb,
                               const struct active_chain *chain,
                               const char *datadir,
                               int start_height,
@@ -913,16 +951,34 @@ int wallet_scan_pass2_execute(struct node_db *ndb,
                               int matched_files,
                               const struct timespec *ts_start,
                               const struct timespec *ts_p1,
-                              struct wallet_scan_coverage *cov)
+                              struct wallet_scan_coverage *cov,
+                              struct wallet *w)
 {
     if (matched_files < 0)
         LOG_ERR("wallet_scan", "negative matched-file count: %d",
                 matched_files);
 
+    /* A wallet holding Sapling keys gets the durable store: its notes are
+     * persisted with exact-position nullifiers and witnesses as the walk
+     * passes their blocks. Fail closed when the commitment tree cannot be
+     * established below the scan start. */
+    struct wallet_sapling_store *store = NULL;
+    if (start_height <= end_height && wallet_scan_has_sapling_keys(w)) {
+        store = wallet_sapling_store_open(ndb, chain, datadir, start_height);
+        if (!store) {
+            LOG_ERR("wallet_scan",
+                    "wallet_scan: no Sapling commitment tree could be "
+                    "established at height %d; scan refused, wallet rows "
+                    "kept", start_height);
+            return WALLET_SCAN_REFUSED_MISSING_DATA;
+        }
+    }
+
     /* Keep the empty replacement outside the nonempty worker's large stack
      * frame and heap working sets on every compiler/profile. A delta that
-     * rereads stored coins walks its range even with no matched file. */
-    if (matched_files == 0 &&
+     * rereads stored coins walks its range even with no matched file; a
+     * Sapling store always walks (the tree replays every height). */
+    if (matched_files == 0 && !store &&
         !wallet_scan_delta_reads_stored(start_height, end_height,
                                         file_has_match, num_files)) {
         struct scan_utxo_set empty_uset = {0};
@@ -931,8 +987,26 @@ int wallet_scan_pass2_execute(struct node_db *ndb,
                                          &empty_uset, &empty_wl);
     }
 
-    return wallet_scan_pass2_nonempty(ndb, chain, datadir,
-                                      start_height, end_height,
-                                      aht, file_has_match, num_files,
-                                      ts_start, ts_p1, cov);
+    int found = wallet_scan_pass2_nonempty(ndb, chain, datadir,
+                                           start_height, end_height,
+                                           aht, file_has_match, num_files,
+                                           ts_start, ts_p1, cov, w, store);
+    if (store) {
+        bool synced = wallet_sapling_notes_sync_from_store(w, ndb, false);
+        if (!wallet_sapling_store_ok(store) || !synced)
+            found = -1;
+        wallet_sapling_store_close(store);
+    }
+    return found;
+}
+
+int wallet_scan_pass2_execute(struct node_db *ndb, const struct active_chain *chain,
+    const char *datadir, int start_height, int end_height,
+    const struct scan_addr_ht *aht, const bool *file_has_match, int num_files,
+    int matched_files, const struct timespec *ts_start,
+    const struct timespec *ts_p1, struct wallet_scan_coverage *cov)
+{
+    return wallet_scan_pass2_execute_with_wallet(ndb, chain, datadir,
+        start_height, end_height, aht, file_has_match, num_files,
+        matched_files, ts_start, ts_p1, cov, NULL);
 }

@@ -264,7 +264,7 @@ int boot_cursor_wallet_scan_start(bool have_cursor, int64_t cursor,
 
 int boot_cursor_scan_wallet(struct node_db *ndb,
                             const struct active_chain *chain,
-                            const struct wallet *w,
+                            struct wallet *w,
                             const char *datadir, int tip_h)
 {
     if (!ndb || !ndb->open || !chain || !w || !datadir || tip_h <= 0)

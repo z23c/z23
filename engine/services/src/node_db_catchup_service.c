@@ -401,9 +401,10 @@ enum catchup_frame_check catchup_frame_check(
 
 /* Wallet scan of one block. On a failure *tx_i / *spend_i name the
  * offending transaction / spend for the caller's log line. */
-enum catchup_wallet_scan catchup_scan_wallet_block(
+static enum catchup_wallet_scan catchup_scan_wallet_block_with_pool(
     struct node_db *ndb, struct block *blk, struct wallet *w, int h,
-    int *wallet_hits, size_t *tx_i, size_t *spend_i)
+    int *wallet_hits, size_t *tx_i, size_t *spend_i,
+    struct catchup_parallel_state *parallel)
 {
     if (!w)
         return CATCHUP_WALLET_OK;
@@ -416,10 +417,8 @@ enum catchup_wallet_scan catchup_scan_wallet_block(
             return CATCHUP_WALLET_TX_FAILED;
         if (tx_is_ours)
             (*wallet_hits)++;
-        bool decrypt_ok = true;
-        node_db_catchup_try_sapling_decrypt(ndb, &blk->vtx[i], w, h,
-                                            &decrypt_ok);
-        if (!decrypt_ok)
+        if (!node_db_catchup_try_sapling_decrypt(ndb, &blk->vtx[i], w, h,
+                                                parallel))
             return CATCHUP_WALLET_DECRYPT_FAILED;
         for (size_t si = 0; si < blk->vtx[i].num_shielded_spend; si++) {
             struct transaction *mtx = (struct transaction *)&blk->vtx[i];
@@ -434,6 +433,17 @@ enum catchup_wallet_scan catchup_scan_wallet_block(
         }
     }
     return CATCHUP_WALLET_OK;
+}
+
+enum catchup_wallet_scan catchup_scan_wallet_block(
+    struct node_db *ndb, struct block *blk, struct wallet *w, int h,
+    int *wallet_hits, size_t *tx_i, size_t *spend_i)
+{
+    struct catchup_parallel_state parallel = {0};
+    enum catchup_wallet_scan result = catchup_scan_wallet_block_with_pool(
+        ndb, blk, w, h, wallet_hits, tx_i, spend_i, &parallel);
+    node_db_catchup_parallel_free(&parallel);
+    return result;
 }
 
 int catchup_count_wallet_keys(const struct wallet *w)

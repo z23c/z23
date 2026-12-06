@@ -103,8 +103,13 @@ static bool rpc_replaywalletfromchain(const struct json_value *params,
 
 /* Re-read the stored wallet into memory. The key rows reload under the lock
  * module's transition mutex, so a lock that fires during the reload can
- * neither be undone by it nor leave spending secrets resident. */
-bool wallet_rescan_reload_from_store(struct wallet *w, struct wallet_sqlite *db)
+ * neither be undone by it nor leave spending secrets resident. The Sapling
+ * note rows (node.db wallet_sapling_notes) merge into the RAM note array
+ * with their exact-position nullifiers, so z_getbalance (SQLite) and the
+ * RAM balance/nullifier matching agree after the reload. */
+bool wallet_rescan_reload_from_store(struct wallet *w,
+                                     struct wallet_sqlite *db,
+                                     struct node_db *ndb)
 {
     struct zcl_result rk = wallet_lock_reload_keys(w, db);
     if (!rk.ok)
@@ -114,6 +119,8 @@ bool wallet_rescan_reload_from_store(struct wallet *w, struct wallet_sqlite *db)
         LOG_FAIL("wallet", "wallet_repair: transaction reload failed");
     wallet_sqlite_read_scripts(db, w);
     wallet_sqlite_read_watch_only(db, w);
+    if (ndb && !wallet_sapling_notes_sync_from_store(w, ndb, true))
+        LOG_FAIL("wallet", "wallet_repair: Sapling note reload failed");
     return true;
 }
 
@@ -164,7 +171,8 @@ static bool rpc_import_from(const struct json_value *params, bool help,
     json_push_kv_bool(&phase1, "repair_success", repaired);
 
     if (ctx->wallet_db && ctx->wallet_db->open &&
-        !wallet_rescan_reload_from_store(ctx->wallet, ctx->wallet_db))
+        !wallet_rescan_reload_from_store(ctx->wallet, ctx->wallet_db,
+                                         ctx->node_db))
         return false;
 
     size_t keys_after = ctx->wallet->keystore.num_keys;
@@ -436,6 +444,8 @@ void wallet_rescan_report_to_json(struct json_value *out,
     json_push_kv_bool(out, "ironwood_ownership_examined", false);
     json_push_kv_int(out, "shielded_txs_unscanned", rep->shielded_txs_unscanned);
     json_push_kv_int(out, "sapling_key_count", (int64_t)rep->sapling_key_count);
+    json_push_kv_int(out, "sapling_notes_persisted",
+                     rep->sapling_notes_persisted);
     json_push_kv_bool(out, "shielded_scan_skipped", rep->shielded_scan_skipped);
     json_push_kv_bool(out, "coverage_ok", rep->coverage_ok);
     if (!rep->coverage_ok)

@@ -130,8 +130,25 @@ int wallet_scan_block_file_map(const char *path,
  * a full scan: it takes the same replace path as start_height == 0.
  *
  * Returns the number of wallet transactions found, -1 on error, or
- * WALLET_SCAN_REFUSED_MISSING_DATA. */
-int wallet_scan_pass2_execute(struct node_db *ndb,
+ * WALLET_SCAN_REFUSED_MISSING_DATA.
+ *
+ * w:              optional wallet. When it holds Sapling keys, Pass 2 also
+ *                 runs the durable Sapling store: every height of the range
+ *                 is parsed (the commitment tree cannot skip a block),
+ *                 decrypted notes are saved as wallet_sapling_notes rows
+ *                 with exact-position nullifiers and witnesses, and the
+ *                 RAM note array is reconciled with the rows afterwards.
+ *                 A store that cannot be established, or a durable write
+ *                 that fails, refuses the scan with -1 and keeps every
+ *                 row (fail closed). */
+int wallet_scan_pass2_execute(struct node_db *ndb, const struct active_chain *chain,
+    const char *datadir, int start_height, int end_height,
+    const struct scan_addr_ht *aht, const bool *file_has_match, int num_files,
+    int matched_files, const struct timespec *ts_start,
+    const struct timespec *ts_p1, struct wallet_scan_coverage *cov);
+
+struct wallet;
+int wallet_scan_pass2_execute_with_wallet(struct node_db *ndb,
                               const struct active_chain *chain,
                               const char *datadir,
                               int start_height,
@@ -142,6 +159,7 @@ int wallet_scan_pass2_execute(struct node_db *ndb,
                               int matched_files,
                               const struct timespec *ts_start,
                               const struct timespec *ts_p1,
-                              struct wallet_scan_coverage *cov);
+                              struct wallet_scan_coverage *cov,
+                              struct wallet *w);
 
 #endif /* ZCL_WALLET_SCAN_SERVICE_H */

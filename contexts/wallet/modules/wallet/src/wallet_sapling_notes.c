@@ -2,6 +2,8 @@
  * Purpose: in-memory Sapling received-note store of the wallet. */
 #include "wallet/wallet.h"
 #include "wallet_internal.h"
+#include "models/database.h"
+#include "models/wallet_tx.h"
 #include "support/cleanse.h"
 #include "util/safe_alloc.h"
 #include <stdlib.h>
@@ -134,4 +136,117 @@ struct sapling_received_note *wallet_copy_sapling_notes(const struct wallet *w,
     if (count)
         *count = n;
     return snap;
+}
+
+/* RAM and store reconciliation. */
+
+/* RAM slot of the note an outpoint names, or NULL. Caller holds w->cs. */
+static struct sapling_received_note *wallet_sapling_note_slot_locked(
+    struct wallet *w, const uint8_t txid[32], uint32_t output_index)
+{
+    for (size_t i = 0; i < w->num_sapling_notes; i++) {
+        struct sapling_received_note *note = &w->sapling_notes[i];
+        if (note->used && note->output_index == output_index &&
+            memcmp(note->txid.data, txid, 32) == 0)
+            return note;
+    }
+    return NULL;
+}
+
+static bool wallet_sapling_note_reserve_locked(struct wallet *w, size_t count)
+{
+    if (count > SIZE_MAX - w->num_sapling_notes)
+        return false;
+    size_t cap = w->num_sapling_notes + count;
+    if (cap <= w->sapling_notes_cap)
+        return true;
+    struct sapling_received_note *notes =
+        zcl_calloc(cap, sizeof(*notes), "rescan RAM Sapling notes");
+    if (!notes)
+        return false;
+    if (w->num_sapling_notes)
+        memcpy(notes, w->sapling_notes, w->num_sapling_notes * sizeof(*notes));
+    wallet_release_note_buffer(w->sapling_notes, w->sapling_notes_cap);
+    w->sapling_notes = notes;
+    w->sapling_notes_cap = cap;
+    return true;
+}
+
+static void wallet_sapling_note_fill(struct sapling_received_note *note,
+    const struct db_sapling_note *row, int tip_height)
+{
+    memset(note, 0, sizeof(*note));
+    memcpy(note->txid.data, row->txid, 32);
+    note->output_index = row->output_index;
+    memcpy(note->diversifier, row->diversifier, 11);
+    memcpy(note->pk_d, row->pk_d, 32);
+    note->value = (uint64_t)row->value;
+    memcpy(note->rcm, row->rcm, 32);
+    if (row->memo_len > 0)
+        memcpy(note->memo, row->memo, row->memo_len);
+    memcpy(note->ivk, row->ivk, 32);
+    memcpy(note->cm, row->cm, 32);
+    memcpy(note->nf, row->nullifier, 32);
+    if (row->block_height > 0 && tip_height >= row->block_height)
+        note->confirms = tip_height - row->block_height + 1;
+    note->spent = row->is_spent;
+    note->used = true;
+}
+
+static bool wallet_sapling_notes_apply_locked(struct wallet *w,
+    const struct db_sapling_note *rows, size_t count, bool replace)
+{
+    if (!wallet_sapling_note_reserve_locked(w, count))
+        return false;
+    if (replace && w->num_sapling_notes) {
+        memory_cleanse(w->sapling_notes, w->num_sapling_notes * sizeof(*w->sapling_notes));
+        w->num_sapling_notes = 0;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(rows[i].source, DB_SAPLING_NOTE_SOURCE_VIEW) == 0)
+            continue;
+        struct sapling_received_note *slot = replace ? NULL :
+            wallet_sapling_note_slot_locked(w, rows[i].txid, rows[i].output_index);
+        if (!slot)
+            slot = &w->sapling_notes[w->num_sapling_notes++];
+        wallet_sapling_note_fill(slot, &rows[i], w->best_block_height);
+    }
+    return true;
+}
+
+static bool wallet_sapling_notes_read_locked(struct wallet *w, struct node_db *ndb,
+                                             bool replace)
+{
+    sqlite3_mutex *mutex = sqlite3_db_mutex(ndb->db);
+    if (!mutex || sqlite3_mutex_try(mutex) != SQLITE_OK)
+        return false;
+    if (!sqlite3_get_autocommit(ndb->db)) {
+        sqlite3_mutex_leave(mutex);
+        return false;
+    }
+    int total = db_sapling_note_count_all(ndb);
+    size_t cap = total > 0 ? (size_t)total : 1;
+    struct db_sapling_note *rows =
+        zcl_calloc(cap, sizeof(*rows), "wallet note sync rows");
+    int n = rows ? db_sapling_note_list_all_checked(ndb, rows, cap) : -1;
+    bool ok = n >= 0 && wallet_sapling_notes_apply_locked(w, rows, (size_t)n, replace);
+    sqlite3_mutex_leave(mutex);
+    if (n > 0) {
+        for (int i = 0; i < n; i++)
+            db_sapling_note_free(&rows[i]);
+        memory_cleanse(rows, (size_t)n * sizeof(*rows));
+    }
+    free(rows);
+    return ok;
+}
+
+bool wallet_sapling_notes_sync_from_store(struct wallet *w, struct node_db *ndb,
+                                          bool replace)
+{
+    if (!w || !ndb || !ndb->open || !ndb->db)
+        return false;
+    zcl_mutex_lock(&w->cs);
+    bool ok = wallet_sapling_notes_read_locked(w, ndb, replace);
+    zcl_mutex_unlock(&w->cs);
+    return ok;
 }

@@ -376,6 +376,9 @@ enum sapling_replay_merge_result {
 enum sapling_replay_merge_result db_sapling_note_merge_replayed(
     struct node_db *ndb, const struct db_sapling_note *note,
     struct sapling_replay_delivery *delivery);
+/* Preserve an identical existing note. New rows emit after commit. */
+enum sapling_replay_merge_result db_sapling_note_merge_rescan(
+    struct node_db *ndb, const struct db_sapling_note *note);
 
 /* Tri-state result for marking a sapling note spent.
  *
@@ -549,6 +552,11 @@ bool db_sapling_note_load_witness(struct node_db *ndb,
                                    const uint8_t txid[32], uint32_t output_index,
                                    uint8_t **witness_blob_out, size_t *blob_len_out,
                                    int *height_out);
+
+/* 1 for a valid blob, 0 for a row without a witness, -1 on read failure. */
+int db_sapling_note_load_witness_checked(struct node_db *ndb,
+    const uint8_t txid[32], uint32_t output_index, uint8_t **witness_blob_out,
+    size_t *blob_len_out, int *height_out);
 bool db_sapling_note_delete_all(struct node_db *ndb);
 bool db_sapling_note_delete(struct node_db *ndb, const uint8_t txid[32],
                             uint32_t output_index);

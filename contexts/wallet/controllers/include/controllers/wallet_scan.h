@@ -46,7 +46,7 @@ struct wallet;
  * WALLET_SCAN_REFUSED_MISSING_DATA. */
 int wallet_scan_blocks(struct node_db *ndb,
                        const struct active_chain *chain,
-                       const struct wallet *w,
+                       struct wallet *w,
                        const char *datadir,
                        int start_height,
                        int end_height);
@@ -58,7 +58,7 @@ int wallet_scan_blocks(struct node_db *ndb,
  * with nothing missing. */
 int wallet_scan_blocks_checked(struct node_db *ndb,
                                const struct active_chain *chain,
-                               const struct wallet *w,
+                               struct wallet *w,
                                const char *datadir,
                                int start_height,
                                int end_height,

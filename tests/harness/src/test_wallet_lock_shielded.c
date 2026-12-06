@@ -1513,7 +1513,7 @@ static bool wls_mint_unstored_sapling(struct wls_fixture *f)
 
 /* The import-from reload helper; its header cannot be included beside the
  * shielded internals. */
-bool wallet_rescan_reload_from_store(struct wallet *w, struct wallet_sqlite *db);
+bool wallet_rescan_reload_from_store(struct wallet *w, struct wallet_sqlite *db, struct node_db *ndb);
 
 typedef bool (*wls_mint_fn)(struct wls_fixture *f);
 
@@ -1648,7 +1648,7 @@ static bool wls_reload_while_locking(bool via_import)
     struct wls_midlock m = { .f = &f };
     sqlite3_progress_handler(f.db, 1, wls_lock_mid_reload, &m);
     bool ok = via_import
-        ? wallet_rescan_reload_from_store(f.w, &f.ws)
+        ? wallet_rescan_reload_from_store(f.w, &f.ws, NULL)
         : wallet_lock_reload_keys(f.w, &f.ws).ok;
     sqlite3_progress_handler(f.db, 0, NULL, NULL);
     bool started = m.started;
