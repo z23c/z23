@@ -6,9 +6,10 @@
  * core/ path is REFUSE, two posts adding the same file differently give the
  * later one CONFLICT(with=<the earlier id>), and a run without commit (or
  * with commit but no confirm) leaves the checkout's refs untouched and
- * reports applied=false. */
+ * reports applied=false. Public contrib cases also prove signed grant admission,
+ * malformed input refusal and volunteer restricted-path policy. */
 
-#include "test/test_dev_batch_fixture.h"
+#include "test/test_dev_intake_fixture.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -21,14 +22,6 @@
 #include "command/native_dev_land_remote_shared.h"
 
 #include <unistd.h>
-
-struct di {
-    struct dbf f;
-    char bdir[800], allow[900], posts[900];
-    uint8_t seed[32], pk[32];
-    char pkhex[65];
-    char ids[12][65];
-};
 
 static bool di_bundle(struct di *d, const char *lane, const char *file,
                       const char *text, char sha[65])
@@ -48,36 +41,57 @@ static bool di_bundle(struct di *d, const char *lane, const char *file,
     return rename(tmp, dst) == 0;
 }
 
-/* One signed READY post as a board-list row; flip=true breaks the text after
- * signing. Returns the id in ids[slot]. */
-struct di_spec {
-    int slot;
-    uint64_t at;
-    const char *text, *receipt;
-    bool omit_receipt, flip;
-    uint8_t kind;      /* 0 is a note */
-    const char *agent; /* NULL is "lab" */
-    const char *ref;   /* 64 hex of the post answered, or NULL */
-    const uint8_t *seed, *pk; /* another signer than the lab key, or NULL */
-};
+static void di_post_row(struct di *d, struct json_value *arr,
+                        const struct di_spec *sp, const struct fleet_board_post *p,
+                        const uint8_t *pk, const char *text)
+{
+    struct json_value r;
+    char hex[129];
+    json_init(&r);
+    json_set_object(&r);
+    (void)json_push_kv_str(&r, "id", d->ids[sp->slot]);
+    (void)json_push_kv_str(&r, "kind", fleet_board_kind_name(p->kind));
+    (void)json_push_kv_int(&r, "created_at", (int64_t)sp->at);
+    (void)json_push_kv_int(&r, "ttl", 86400);
+    zcl_hex_encode(p->ref, 32, hex);
+    (void)json_push_kv_str(&r, "ref", hex);
+    zcl_hex_encode(pk, 32, hex);
+    (void)json_push_kv_str(&r, "host", hex);
+    zcl_hex_encode(p->signature, 64, hex);
+    (void)json_push_kv_str(&r, "signature", hex);
+    (void)json_push_kv_str(&r, "agent", p->agent);
+    (void)json_push_kv_str(&r, "scope", fleet_board_scope_name(p->scope));
+    (void)json_push_kv_str(&r, "room", p->room);
+    if (p->slug[0]) (void)json_push_kv_str(&r, "slug", p->slug);
+    if (p->title[0]) (void)json_push_kv_str(&r, "title", p->title);
+    if (!sp->omit_receipt && p->receipt[0])
+        (void)json_push_kv_str(&r, "receipt", p->receipt);
+    (void)json_push_kv_str(&r, "text", text);
+    (void)json_push_back(arr, &r);
+    json_free(&r);
+}
 
+/* Sign one public board row and retain its id in ids[slot]. */
 static void di_post_s(struct di *d, struct json_value *arr, const struct di_spec *sp)
 {
     struct fleet_board_post p;
-    struct json_value r;
-    char text[256], hex[129];
+    char text[FLEET_BOARD_WIKI_TEXT_MAX + 1];
     const char *agent = sp->agent ? sp->agent : "lab";
+    const char *receipt = sp->receipt ? sp->receipt : "";
     int slot = sp->slot;
     const uint8_t *pk = sp->pk ? sp->pk : d->pk;
     memset(&p, 0, sizeof(p));
     p.kind = sp->kind ? sp->kind : FLEET_BOARD_KIND_NOTE;
     p.scope = FLEET_BOARD_SCOPE_PUBLIC;
+    if (sp->scope) (void)fleet_board_scope_from_name(sp->scope, &p.scope);
     p.created_at = sp->at;
     p.ttl = 86400;
-    (void)snprintf(p.room, sizeof(p.room), "fleet");
+    (void)snprintf(p.room, sizeof(p.room), "%s", sp->room ? sp->room : "fleet");
     (void)snprintf(p.agent, sizeof(p.agent), "%s", agent);
     (void)snprintf(text, sizeof(text), "%s", sp->text);
-    (void)snprintf(p.receipt, sizeof(p.receipt), "%s", sp->receipt);
+    (void)snprintf(p.receipt, sizeof(p.receipt), "%s", receipt);
+    if (sp->slug) (void)snprintf(p.slug, sizeof(p.slug), "%s", sp->slug);
+    if (sp->title) (void)snprintf(p.title, sizeof(p.title), "%s", sp->title);
     p.text_len = (uint32_t)strlen(text);
     memcpy(p.text, text, p.text_len + 1);
     if (sp->ref)
@@ -86,26 +100,7 @@ static void di_post_s(struct di *d, struct json_value *arr, const struct di_spec
     zcl_hex_encode(p.id, 32, d->ids[slot]);
     if (sp->flip)
         text[strlen(text) - 1] = 'X';
-    json_init(&r);
-    json_set_object(&r);
-    (void)json_push_kv_str(&r, "id", d->ids[slot]);
-    (void)json_push_kv_str(&r, "kind", fleet_board_kind_name(p.kind));
-    (void)json_push_kv_int(&r, "created_at", (int64_t)sp->at);
-    (void)json_push_kv_int(&r, "ttl", 86400);
-    zcl_hex_encode(p.ref, 32, hex);
-    (void)json_push_kv_str(&r, "ref", hex);
-    zcl_hex_encode(pk, 32, hex);
-    (void)json_push_kv_str(&r, "host", hex);
-    zcl_hex_encode(p.signature, 64, hex);
-    (void)json_push_kv_str(&r, "signature", hex);
-    (void)json_push_kv_str(&r, "agent", agent);
-    (void)json_push_kv_str(&r, "scope", "public");
-    (void)json_push_kv_str(&r, "room", "fleet");
-    if (!sp->omit_receipt && sp->receipt[0])
-        (void)json_push_kv_str(&r, "receipt", sp->receipt);
-    (void)json_push_kv_str(&r, "text", text);
-    (void)json_push_back(arr, &r);
-    json_free(&r);
+    di_post_row(d, arr, sp, &p, pk, text);
 }
 
 static void di_post_r(struct di *d, struct json_value *arr, int slot,
@@ -231,6 +226,14 @@ static bool di_allow_default(const struct di *d)
     return dbf_put(d->allow, p);
 }
 
+static void di_signer(uint8_t seed[32], uint8_t pk[32], unsigned char tag)
+{
+    uint8_t sk[32];
+    memset(seed, tag, 32);
+    ed25519_keypair(pk, sk, seed);
+    memcpy(seed, sk, 32);
+}
+
 static bool di_setup(struct di *d)
 {
     memset(d, 0, sizeof(*d));
@@ -241,12 +244,7 @@ static bool di_setup(struct di *d)
     (void)snprintf(d->posts, sizeof(d->posts), "%s/posts.json", d->f.root);
     if (!dbf_mkdirs(d->bdir))
         return false;
-    memset(d->seed, 7, 32);
-    {
-        uint8_t sk[32];
-        ed25519_keypair(d->pk, sk, d->seed);
-        memcpy(d->seed, sk, 32);
-    }
+    di_signer(d->seed, d->pk, 7);
     zcl_hex_encode(d->pk, 32, d->pkhex);
     return di_allow_default(d);
 }
@@ -262,6 +260,8 @@ enum di_cur { DI_CUR_OK, DI_CUR_NO_HAS_MORE, DI_CUR_MISSING, DI_CUR_REPEAT, DI_C
 static enum di_cur g_di_cur;
 static bool g_di_list_fail;
 static char g_di_before[8][80], g_di_ptext[256];
+static int g_di_contrib;
+static char g_di_scope[16];
 
 /* The next cursor of page i, bent by g_di_cur on the second page. */
 static void di_stub_cursor(struct zcl_command_reply *rp, int i)
@@ -276,9 +276,32 @@ static void di_stub_cursor(struct zcl_command_reply *rp, int i)
     (void)json_push_kv_str(&rp->data, "next_id", json_get_str(json_get(last, "id")));
 }
 
+static void di_stub_advance(struct zcl_command_reply *rp, int i)
+{
+    if (i + 1 >= g_di_pn || (g_di_cur == DI_CUR_MISSING && i == 1)) return;
+    di_stub_cursor(rp, i);
+    if (i == 0 && g_di_cur == DI_ROW_OOM)
+        zcl_alloc_fault_fail_next("json_copy_children");
+    if (i == 0 && g_di_cur == DI_QUERY_OOM)
+        zcl_alloc_fault_fail_next("json_set_str");
+}
+
 static void di_stub_list(const struct zcl_command_request *rq,
                          struct zcl_command_reply *rp)
 {
+    const char *room = json_get_str(json_get(rq->input, "room"));
+    if (room && strcmp(room, "contrib") == 0) {
+        struct json_value empty;
+        const char *scope = json_get_str(json_get(rq->input, "scope"));
+        ++g_di_contrib;
+        (void)snprintf(g_di_scope, sizeof(g_di_scope), "%s", scope ? scope : "");
+        json_init(&empty);
+        json_set_array(&empty);
+        (void)json_push_kv(&rp->data, "posts", &empty);
+        (void)json_push_kv_bool(&rp->data, "has_more", false);
+        json_free(&empty);
+        return;
+    }
     int i = g_di_calls++;
     const char *b = json_get_str(json_get(rq->input, "before_id"));
     if (i < 8)
@@ -297,13 +320,7 @@ static void di_stub_list(const struct zcl_command_request *rq,
     if (g_di_cur == DI_CUR_NO_HAS_MORE && i == 0)
         return;
     (void)json_push_kv_bool(&rp->data, "has_more", i + 1 < g_di_pn);
-    if (i + 1 >= g_di_pn || (g_di_cur == DI_CUR_MISSING && i == 1))
-        return;
-    di_stub_cursor(rp, i);
-    if (i == 0 && g_di_cur == DI_ROW_OOM)
-        zcl_alloc_fault_fail_next("json_copy_children");
-    if (i == 0 && g_di_cur == DI_QUERY_OOM)
-        zcl_alloc_fault_fail_next("json_set_str");
+    di_stub_advance(rp, i);
 }
 
 static void di_stub_post(const struct zcl_command_request *rq,
@@ -321,10 +338,10 @@ static void di_stub_reset(void)
         json_free(&g_di_pg[i]);
     memset(g_di_pg, 0, sizeof(g_di_pg));
     memset(g_di_before, 0, sizeof(g_di_before));
-    g_di_pn = g_di_calls = g_di_nposts = 0;
+    g_di_pn = g_di_calls = g_di_nposts = g_di_contrib = 0;
     g_di_list_fail = false;
     g_di_cur = DI_CUR_OK;
-    g_di_ptext[0] = '\0';
+    g_di_ptext[0] = g_di_scope[0] = '\0';
     zcl_dev_intake_hooks_for_test(NULL, NULL);
 }
 
@@ -499,6 +516,8 @@ static int di_case_board_pages(struct di *d)
         di_stub_on();
         di_call(d, &o, &reply, dump, sizeof(dump));
         ASSERT_EQ(g_di_calls, 2);
+        ASSERT_EQ(g_di_contrib, 1);
+        ASSERT_STR_EQ(g_di_scope, "public");
         ASSERT_STR_EQ(g_di_before[1], d->ids[1]);
         ASSERT_EQ(di_count(dump, "REFUSE(no_bundle)"), 3);
         ASSERT(strstr(dump, "\"truncated\":false") != NULL);
@@ -1005,6 +1024,8 @@ _test_next:;
     return failures;
 }
 
+#include "test/test_dev_intake_contrib.h"
+
 int test_dev_intake(void);
 int test_dev_intake(void)
 {
@@ -1311,6 +1332,7 @@ int test_dev_intake(void)
     failures += di_case_author_line(&d, shaA);
     failures += di_case_answer_cap(&d);
     failures += di_case_cursor(&d);
+    failures += test_dev_intake_contrib_cases(&d);
     failures += di_case_on_main(&d, shaA);
 
 _test_next:;

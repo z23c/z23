@@ -1,30 +1,18 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * purpose: dev.land.intake, the lead's hand intake of READY posts as one leaf.
- * For each READY post on the board (or in a saved list, posts_file) it gives
- * one typed verdict: ACCEPT_FOR_QUEUE, REFUSE(reason) or CONFLICT(with=id).
- *
- * A READY post that offers a bundle reads
- *   READY root=<64hex> sha256=<64hex> size=<n> [peer=<v3 onion>] free text
- * (a READY post without sha256 is REFUSE(no_bundle); bundle_sha256= is read as
- * sha256=, as `dev land send --bundle_out` prints it). Checks, in order:
- *   1 the post signature (fleet_board_post_verify over the listed fields)
- *   2 the author key is in the allow file (one 64-hex key per line, as
- *     z23-lab-peer's --authors)
- *   3 the bundle: <bundle_dir>/<sha256>.bundle is used when present, else
- *     fetched by the fleet.bundle.fetch leaf; its sha256 is recomputed
- *   4 scope: no path under core/, engine/reducer/, contexts/wallet/ or a
- *     prefix of the optional deny file, against origin/main (three-dot diff)
- *   5 git merge-tree --write-tree against origin/main, then pairwise against
- *     the earlier accepted posts of the batch (oldest first; the later post
- *     of a conflicting pair gets CONFLICT(with=<the earlier id>)).
- * Git work runs in a private bare scratch repository under bundle_dir that
- * borrows the checkout's objects (alternates) and is removed on every path:
- * the checkout gets no ref and no object. Without commit=true nothing but
- * bundle_dir's fetched bundles is written. commit=true first returns the plan
- * (plan_id over the verdicts); with that plan_id and confirm=true it hands
- * each ACCEPT_FOR_QUEUE bundle to dev.land.receive and posts one result reply
- * (ref = the READY post) per post through fleet.board.post. */
+ * Purpose: typed intake of READY offers and public contrib inline bundles.
+ * READY carries root=, sha256= (or bundle_sha256=), size= and an optional peer.
+ * Signature, author, revocation, bundle hash, path scope and merge checks run
+ * before ACCEPT_FOR_QUEUE, REFUSE(reason) or CONFLICT(with=id).
+ * Public contrib also polls scope=public, room=contrib for kind=bundle posts.
+ * Its receipt names grant=, sha256= and size=. An unallowlisted author needs a
+ * same-host signed wiki grant whose ref is the bundle post, whose slug is the
+ * grant hash and whose title is zcl.contrib_license_grant.v1. The raw grant is
+ * verified before private no-clobber staging; declared coordinates must match.
+ * Volunteer changes to sealed, build, hook or lint policy paths are refused.
+ * Git uses a private bare scratch repository with alternates and three-dot
+ * diffs, then merge-tree against origin/main and earlier accepted submissions.
+ * Without commit no ref changes. commit returns a plan; plan_id plus confirm
+ * queues accepted bundles and posts one result per submission. */
 
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
@@ -32,6 +20,7 @@
 
 #include "command/native_command.h"
 #include "command/native_dev_batch.h"
+#include "command/native_dev_intake_contrib.h"
 #include "command/native_dev_land_remote_shared.h"
 
 #include "base/cleanse.h"
@@ -92,6 +81,11 @@ struct in_post {
     char root[65], sha256[65], peer[128], size[16];
     char bundle[IN_PATH], tip[41], lane[IN_PATH], commit[41];
     char step[320]; /* operator_step: what a person must do when we cannot fetch */
+    const char *inline_text, *grant_text;
+    size_t grant_len;
+    struct zcl_dev_intake_contrib_meta contrib;
+    char grant_pubkey[65], detail[IN_PATH];
+    bool is_contrib, allowlisted;
     int idx;        /* refs/intake/<idx> in the scratch repository */
     int64_t created;
     char verdict[24]; /* ACCEPT_FOR_QUEUE | REFUSE | CONFLICT | ANSWERED */
@@ -105,11 +99,12 @@ struct in_ctx {
     char repo[IN_PATH], bundle_dir[IN_PATH], scratch[IN_PATH + 16];
     bool board; /* posts come from the live board (show can re-read a post) */
     char main_sha[41], *out;
+    struct json_value doc;
     struct in_list allow, deny;
     struct in_post posts[IN_CAP];
     int n;
     int active;      /* posts that are not ANSWERED, at most IN_MAX */
-    int skipped;     /* READY posts read but not taken for want of room */
+    int skipped;     /* submissions read but not taken for want of room */
     bool truncated;  /* skipped > 0, or the board had pages past the cap */
     bool board_more; /* the board had older posts past IN_PAGES pages */
     bool by_id;      /* one post asked for by id=: results do not answer it */
@@ -497,6 +492,34 @@ static bool in_set_answered(struct in_ctx *x, struct in_post *p)
     return true;
 }
 
+static bool in_json_is(const struct json_value *j, const char *key,
+                       const char *wanted)
+{
+    const char *value = json_get_str(json_get(j, key));
+    return value && strcmp(value, wanted) == 0;
+}
+
+static bool in_is_contrib(const struct json_value *j)
+{
+    return in_json_is(j, "kind", "bundle") &&
+           in_json_is(j, "scope", "public") &&
+           in_json_is(j, "room", "contrib");
+}
+
+static void in_contrib_form(struct in_post *p, const struct json_value *src)
+{
+    p->inline_text = json_get_str(json_get(src, "text"));
+    const char *why = zcl_dev_intake_contrib_parse(
+        json_get_str(json_get(src, "receipt")), !p->allowlisted, &p->contrib);
+    if (why) {
+        in_refuse(p, why);
+        return;
+    }
+    (void)snprintf(p->sha256, sizeof(p->sha256), "%s", p->contrib.sha256);
+    if (p->contrib.has_size)
+        (void)snprintf(p->size, sizeof(p->size), "%zu", p->contrib.size);
+}
+
 /* A verified post's fields and its first verdict: time, author, answered,
  * revocation, then the bundle form. */
 static void in_judge(struct in_ctx *x, struct in_post *p,
@@ -509,15 +532,20 @@ static void in_judge(struct in_ctx *x, struct in_post *p,
     in_str(p->agent, sizeof(p->agent), src, "agent");
     in_str(p->room, sizeof(p->room), src, "room");
     p->created = json_get_int(json_get(src, "created_at"));
-    timed.kind = FLEET_BOARD_KIND_NOTE;
+    p->allowlisted = in_allowed(&x->allow, p->host);
+    timed.kind = p->is_contrib ? FLEET_BOARD_KIND_BUNDLE : FLEET_BOARD_KIND_NOTE;
     timed.created_at = (uint64_t)p->created;
     timed.ttl = ttl > 0 && ttl <= UINT32_MAX ? (uint32_t)ttl : 0;
     if (fleet_board_post_check_time(&timed, platform_time_wall_unix()) != FLEET_BOARD_OK)
         in_refuse(p, "post_expired_or_invalid_time");
-    else if (!in_allowed(&x->allow, p->host))
+    else if (!p->allowlisted && !p->is_contrib)
         in_refuse(p, "author_not_allowed");
-    else if (!in_set_answered(x, p) && !in_refuse_revoked(p))
-        in_bundle_form(json_get_str(json_get(src, "text")), p);
+    else if (!in_set_answered(x, p) && !in_refuse_revoked(p)) {
+        if (p->is_contrib)
+            in_contrib_form(p, src);
+        else
+            in_bundle_form(json_get_str(json_get(src, "text")), p);
+    }
 }
 
 /* One listed post. Unsigned/foreign/bundle-less posts get their verdict here. */
@@ -525,9 +553,10 @@ static void in_ingest(struct in_ctx *x, const struct json_value *j)
 {
     struct in_post *p;
     struct json_value shown;
-    const struct json_value *src;
+    const struct json_value *src = j;
     const char *text = json_get_str(json_get(j, "text"));
-    if (!text || !in_is_ready(text))
+    bool contrib = in_is_contrib(j);
+    if (!text || (!contrib && !in_is_ready(text)))
         return;
     if (x->n >= IN_CAP || x->active >= IN_MAX) {
         x->skipped++; /* read, not taken: the reply says so */
@@ -539,8 +568,11 @@ static void in_ingest(struct in_ctx *x, const struct json_value *j)
     memset(p, 0, sizeof(*p));
     p->submitted = -1;
     p->live = true;
+    p->is_contrib = contrib;
     json_init(&shown);
-    if (!in_verified(x, j, &shown, &src)) {
+    bool verified = contrib ? in_sig_ok(j, text)
+                            : in_verified(x, j, &shown, &src);
+    if (!verified) {
         in_str(p->id, sizeof(p->id), j, "id");
         in_refuse(p, "bad_signature");
     } else
@@ -651,15 +683,17 @@ static bool in_page_take(const struct json_value *page, int64_t *at, char id[65]
 /* One board page (room, since, and the cursor of the page before it). */
 static bool in_page_read(in_handler list, const struct json_value *in, int64_t *at,
                          char id[65], struct json_value *posts, bool *more,
-                         struct in_err *err)
+                         struct in_err *err, bool contrib)
 {
-    const char *room = db_opt_str(in, "room");
+    const char *room = contrib ? "contrib" : db_opt_str(in, "room");
     struct json_value q, page;
     bool ok;
     json_init(&q);
     json_set_object(&q);
     ok = json_push_kv_str(&q, "room", room[0] ? room : "fleet") &&
          json_push_kv_int(&q, "limit", IN_PAGE_ROWS);
+    if (ok && contrib)
+        ok = json_push_kv_str(&q, "scope", "public");
     if (ok && json_get(in, "since"))
         ok = json_push_kv_int(&q, "since", json_get_int(json_get(in, "since")));
     if (ok && id[0])
@@ -679,22 +713,35 @@ static bool in_page_read(in_handler list, const struct json_value *in, int64_t *
     return ok;
 }
 
-/* The live board, every page up to IN_PAGES, into a posts array. more is true
- * when the board still had older posts at the cap. A failed page keeps its
- * error in err and fails the whole read: a partial board is not a board. */
+static bool in_load_board_room(in_handler list, const struct json_value *in,
+                               struct json_value *doc, struct in_err *err,
+                               bool *more, bool contrib)
+{
+    char id[65] = "";
+    int64_t at = 0;
+    bool ok = true;
+    *more = false;
+    for (int page = 0; ok && page < IN_PAGES; page++) {
+        ok = in_page_read(list, in, &at, id, doc, more, err, contrib);
+        if (ok && !*more)
+            break;
+    }
+    return ok;
+}
+
+/* Read the selected room and the public contrib room. A partial read fails. */
 static bool in_load_board(const struct json_value *in, struct json_value *doc,
                           struct in_err *err, bool *more)
 {
     in_handler list = g_in_list_hook ? g_in_list_hook : zcl_native_handle_fleet_board_list;
-    char id[65] = "";
-    int64_t at = 0;
-    bool ok = true;
+    bool selected_contrib = in_json_is(in, "room", "contrib");
+    bool contrib_more = false;
     json_set_array(doc);
     *more = false;
-    for (int page = 0; ok && page < IN_PAGES; page++) {
-        ok = in_page_read(list, in, &at, id, doc, more, err);
-        if (ok && !*more)
-            break;
+    bool ok = in_load_board_room(list, in, doc, err, more, selected_contrib);
+    if (ok && !*more && !selected_contrib) {
+        ok = in_load_board_room(list, in, doc, err, &contrib_more, true);
+        *more = contrib_more;
     }
     if (!ok && !err->code[0])
         in_err_set(err, "BOARD_LIST_FAILED", "fleet.board.list did not pass");
@@ -755,7 +802,38 @@ static void in_note_result(struct in_ctx *x, const struct json_value *j)
     x->nans++;
 }
 
-/* The listed rows: results first (they answer), then the READY posts. */
+static bool in_grant_shape(const struct in_post *p, const struct json_value *j)
+{
+    return in_json_is(j, "kind", "wiki") &&
+           in_json_is(j, "scope", "public") &&
+           in_json_is(j, "room", "contrib") &&
+           in_json_is(j, "title", "zcl.contrib_license_grant.v1") &&
+           in_json_is(j, "slug", p->contrib.grant) &&
+           in_json_is(j, "ref", p->id) && in_json_is(j, "host", p->host);
+}
+
+static void in_grant_attach(struct in_post *p, const struct json_value *list)
+{
+    if (!p->live || !p->is_contrib || !p->contrib.grant[0]) return;
+    for (size_t i = 0; i < json_size(list); ++i) {
+        const struct json_value *j = json_at(list, i);
+        if (!in_grant_shape(p, j)) continue;
+        const char *text = json_get_str(json_get(j, "text"));
+        if (!text || !in_sig_ok(j, text)) {
+            in_refuse(p, "license_grant_bad_board");
+            return;
+        }
+        if (p->grant_text) {
+            in_refuse(p, "license_grant_ambiguous");
+            return;
+        }
+        p->grant_text = text;
+        p->grant_len = strlen(text);
+    }
+    if (!p->grant_text) in_refuse(p, "license_grant_missing");
+}
+
+/* Results answer first, submissions next, then signed grants join by ref. */
 static void in_take_posts(struct in_ctx *x, const struct json_value *list,
                           const char *want, bool more)
 {
@@ -766,6 +844,8 @@ static void in_take_posts(struct in_ctx *x, const struct json_value *list,
         if (!want[0] || !strncmp(json_get_str(json_get(j, "id")), want, strlen(want)))
             in_ingest(x, j);
     }
+    for (int i = 0; i < x->n; ++i)
+        in_grant_attach(&x->posts[i], list);
     x->board_more = more;
     x->truncated = x->truncated || more;
 }
@@ -795,24 +875,21 @@ static void in_load_refuse(struct zcl_command_reply *reply, const struct in_err 
 static void in_collect(struct in_ctx *x, const struct json_value *in,
                        struct zcl_command_reply *reply, bool *ok)
 {
-    struct json_value doc;
     const struct json_value *list;
     struct in_err err = {{0}, {0}, {0}};
     const char *want = db_opt_str(in, "id");
     bool more = false;
-    json_init(&doc);
     x->board = !db_opt_str(in, "posts_file")[0];
     x->by_id = want[0] != '\0';
-    *ok = in_load(in, &doc, &err, &more);
-    list = json_get(&doc, "posts");
-    if (!list && doc.type == JSON_ARR)
-        list = &doc;
+    *ok = in_load(in, &x->doc, &err, &more);
+    list = json_get(&x->doc, "posts");
+    if (!list && x->doc.type == JSON_ARR)
+        list = &x->doc;
     *ok = *ok && list;
     if (!*ok)
         in_load_refuse(reply, &err);
     else
         in_take_posts(x, list, want, more);
-    json_free(&doc);
 }
 
 /* ── bundle and git ────────────────────────────────────────────────────── */
@@ -854,6 +931,23 @@ static void in_fetch(struct in_ctx *x, struct in_post *p)
     }
     if (!in_have_sha(p))
         in_refuse(p, "bundle_sha_mismatch");
+}
+
+static void in_stage_contrib(struct in_ctx *x, struct in_post *p)
+{
+    struct zcl_dev_intake_contrib_result result;
+    const char *why = zcl_dev_intake_contrib_stage(
+        x->bundle_dir, p->inline_text, &p->contrib, p->grant_text, p->grant_len,
+        p->bundle, sizeof(p->bundle), &result);
+    if (why) {
+        in_refuse(p, why);
+        return;
+    }
+    (void)snprintf(p->sha256, sizeof(p->sha256), "%s", result.sha256);
+    (void)snprintf(p->size, sizeof(p->size), "%zu", result.size);
+    (void)snprintf(p->grant_pubkey, sizeof(p->grant_pubkey), "%s",
+                   result.contributor);
+    if (!in_have_sha(p)) in_refuse(p, "bundle_sha_mismatch");
 }
 
 static int in_git(const struct in_ctx *x, const char *const *args)
@@ -1014,8 +1108,18 @@ static void in_scope(struct in_ctx *x, struct in_post *p)
         }
         memcpy(path, x->out + pos, len);
         path[len] = '\0';
-        if (path[0] == '"' || in_denied(x, path)) {
-            in_refuse(p, path[0] == '"' ? "odd_path" : "denied_path");
+        if (path[0] == '"') {
+            in_refuse(p, "odd_path");
+            return;
+        }
+        if (p->is_contrib && !p->allowlisted &&
+            zcl_dev_intake_contrib_restricted(path)) {
+            (void)snprintf(p->detail, sizeof(p->detail), "%s", path);
+            in_refuse(p, "restricted_path");
+            return;
+        }
+        if (in_denied(x, path)) {
+            in_refuse(p, "denied_path");
             return;
         }
         pos += len + (nl ? 1u : 0u);
@@ -1084,8 +1188,12 @@ static void in_landed(struct in_ctx *x)
 static void in_checks(struct in_ctx *x)
 {
     for (int i = 0; i < x->n; i++)
-        if (x->posts[i].live)
-            in_fetch(x, &x->posts[i]);
+        if (x->posts[i].live) {
+            if (x->posts[i].is_contrib)
+                in_stage_contrib(x, &x->posts[i]);
+            else
+                in_fetch(x, &x->posts[i]);
+        }
     for (int i = 0; i < x->n; i++)
         if (x->posts[i].live)
             in_import(x, &x->posts[i], i);
@@ -1105,9 +1213,9 @@ static void in_plan_id(const struct in_ctx *x, char out[65])
     sha3_256_init(&c);
     sha3_256_write(&c, (const unsigned char *)"z23.dev_intake.plan.v1\n", 23);
     for (int i = 0; i < x->n; i++) {
-        char line[256];
-        int n = snprintf(line, sizeof(line), "%s %s %s %s %s\n", x->posts[i].id,
-                         x->posts[i].verdict, x->posts[i].reason,
+        char line[IN_PATH + 256];
+        int n = snprintf(line, sizeof(line), "%s %s %s %s %s %s\n", x->posts[i].id,
+                         x->posts[i].verdict, x->posts[i].reason, x->posts[i].detail,
                          x->posts[i].with, x->posts[i].tip);
         sha3_256_write(&c, (const unsigned char *)line, (size_t)n);
     }
@@ -1124,6 +1232,8 @@ static void in_text(const struct in_post *p, char *out, size_t cap)
         (void)snprintf(out, cap, "intake ACCEPT_FOR_QUEUE %s", p->submitted == 1 ? "queued" : "not queued");
     else if (p->with[0])
         (void)snprintf(out, cap, "intake CONFLICT(with=%s): rebase and re-post READY", p->with);
+    else if (!strcmp(p->reason, "restricted_path"))
+        (void)snprintf(out, cap, "intake REFUSE(restricted_path: %s)", p->detail);
     else
         (void)snprintf(out, cap, "intake REFUSE(%s)", p->reason);
 }
@@ -1170,7 +1280,7 @@ static void in_queue(struct in_ctx *x, struct in_post *p)
 static void in_apply_one(struct in_ctx *x, struct in_post *p)
 {
     struct json_value q;
-    char text[160];
+    char text[IN_PATH + 64];
     if (!strcmp(p->verdict, "ANSWERED"))
         return; /* already has its result: nothing is posted twice */
     if (!strcmp(p->verdict, "ACCEPT_FOR_QUEUE"))
@@ -1183,6 +1293,8 @@ static void in_apply_one(struct in_ctx *x, struct in_post *p)
     (void)json_push_kv_str(&q, "ref", p->id);
     (void)json_push_kv_str(&q, "room", p->room[0] ? p->room : "fleet");
     (void)json_push_kv_str(&q, "agent", "intake");
+    if (p->is_contrib)
+        (void)json_push_kv_str(&q, "scope", "public");
     (void)in_sub(g_in_post_hook ? g_in_post_hook : zcl_native_handle_fleet_board_post, "fleet.board.post",
                  "zcl.fleet_board_post_id.v1", &q, NULL);
     json_free(&q);
@@ -1193,8 +1305,10 @@ static void in_apply_one(struct in_ctx *x, struct in_post *p)
 static void in_row(struct json_value *arr, const struct in_post *p)
 {
     struct json_value r;
-    char typed[96];
-    if (!strcmp(p->verdict, "REFUSE"))
+    char typed[IN_PATH + 64];
+    if (!strcmp(p->verdict, "REFUSE") && !strcmp(p->reason, "restricted_path"))
+        (void)snprintf(typed, sizeof(typed), "REFUSE(restricted_path: %s)", p->detail);
+    else if (!strcmp(p->verdict, "REFUSE"))
         (void)snprintf(typed, sizeof(typed), "REFUSE(%s)", p->reason);
     else if (!strcmp(p->verdict, "CONFLICT"))
         (void)snprintf(typed, sizeof(typed), "CONFLICT(with=%s)", p->with);
@@ -1211,6 +1325,12 @@ static void in_row(struct json_value *arr, const struct in_post *p)
     (void)json_push_kv_str(&r, "reason", p->reason);
     (void)json_push_kv_str(&r, "with", p->with);
     (void)json_push_kv_str(&r, "tip", p->tip);
+    if (p->detail[0])
+        (void)json_push_kv_str(&r, "restricted_path", p->detail);
+    if (p->grant_pubkey[0]) {
+        (void)json_push_kv_str(&r, "license_grant", "verified");
+        (void)json_push_kv_str(&r, "contributor_pubkey", p->grant_pubkey);
+    }
     if (p->step[0])
         (void)json_push_kv_str(&r, "operator_step", p->step);
     if (p->submitted >= 0)
@@ -1221,8 +1341,7 @@ static void in_row(struct json_value *arr, const struct in_post *p)
     json_free(&r);
 }
 
-/* A run that did not see or take every READY post says so and says what to
- * do: it is never a complete-looking answer. */
+/* A run that did not take every submission says so; it is never complete. */
 static void in_publish_truncation(const struct in_ctx *x,
                                   struct zcl_command_reply *reply)
 {
@@ -1232,7 +1351,7 @@ static void in_publish_truncation(const struct in_ctx *x,
     if (!x->truncated)
         return;
     (void)snprintf(step, sizeof(step),
-                   "%d READY post(s) were read but not taken (a run takes %d)%s%s: "
+                   "%d submission(s) were read but not taken (a run takes %d)%s%s: "
                    "rerun with id=<post id prefix> for one post, or since=<unix "
                    "time> to read newer posts",
                    x->skipped, IN_MAX,
@@ -1362,6 +1481,7 @@ void zcl_native_handle_dev_intake(const struct zcl_command_request *request,
         db_refuse(reply, "NO_MEMORY", "intake", "cannot allocate intake context");
         return;
     }
+    json_init(&x->doc);
     x->out = zcl_malloc(IN_OUT, "dev_intake_out");
     if (!x->out)
         db_refuse(reply, "NO_MEMORY", "intake", "cannot allocate intake output buffer");
@@ -1369,6 +1489,7 @@ void zcl_native_handle_dev_intake(const struct zcl_command_request *request,
         in_run(x, in, reply);
     if (x->scratch[0])
         in_rm(x->scratch);
+    json_free(&x->doc);
     free(x->out);
     free(x);
 }
