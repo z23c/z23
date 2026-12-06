@@ -89,13 +89,16 @@ static bool ru_host_abort(struct ru_proc *p)
  * going; otherwise *stop holds the typed reason. */
 static int ru_slice(struct ru_proc *p, uint64_t *work, enum rvuser_stop *stop)
 {
-    uint64_t left = p->lim->max_work - *work, before = p->hart.instret;
+    /* Work and the abort interval count hart.retired, the host-only counter. instret is the
+     * architectural minstret: an M-mode guest can rewrite it (csrw minstret) or freeze it
+     * (mcountinhibit.IR), which would let it run unbounded while being charged nothing. */
+    uint64_t left = p->lim->max_work - *work, before = p->hart.retired;
     enum rvemu_stop why = RVEMU_STOP_NONE;
     if (left == 0) { *stop = RVUSER_STOP_WORK_BUDGET; return 0; }
     if (ru_host_abort(p)) { *stop = RVUSER_STOP_HOST_ABORT; return 0; }
     rvemu_run(&p->hart, &p->mem, ru_slice_limit(p, left), &why);
-    *work += p->hart.instret - before;
-    p->since_check += p->hart.instret - before;
+    *work += p->hart.retired - before;
+    p->since_check += p->hart.retired - before;
     if (why == RVEMU_STOP_STEP_LIMIT) {
         if (*work < p->lim->max_work) return 1; /* slice boundary, not the budget */
         *stop = RVUSER_STOP_WORK_BUDGET;

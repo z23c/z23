@@ -253,4 +253,9 @@ void ru_syscall(struct ru_proc *p)
     p->hart.x[T0_REG] = err ? 1u : 0u;
     p->hart.x[A0_REG] = err ? (uint64_t)err : ret;
     if (!err) p->hart.x[A0_REG + 1u] = 0;
+    /* A handler may have written guest RAM through ru_guest_ptr (read, pread, fstat, ...): a
+     * store the hart did not perform. Per the rvemu_icache_note_store contract, advance the
+     * decode-cache epoch so every cached parcel is re-read and compared before it runs again;
+     * otherwise code just replaced by read/pread would execute its stale decode. */
+    rvemu_icache_note_store(&p->hart, p->mem.base, 1u);
 }

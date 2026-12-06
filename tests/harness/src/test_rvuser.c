@@ -998,10 +998,64 @@ static int rut_pread_huge_len(void)
                    "pread with a length beyond the offset range is EINVAL, not a short transfer");
 }
 
+/* The work budget must not trust the guest-writable minstret. Red without the fix: rewriting
+ * minstret to 2^63 charges ~2^63 work after three instructions; with mcountinhibit.IR set,
+ * instret freezes, nothing is charged and the run never ends. */
+static int rut_counter_gas(void)
+{
+    /* li t0,1; slli t0,t0,63; csrw minstret,t0; j . */
+    static const uint32_t rewrite[] = {0x00100293, 0x03F29293, 0xB0229073, 0x0000006f};
+    /* csrsi mcountinhibit,4 (IR); j . */
+    static const uint32_t inhibit[] = {0x32026073, 0x0000006f};
+    uint8_t elf[512];
+    struct rut_run r;
+    int bad = 0;
+    rut_run_img(elf, rut_mkelf(elf, rewrite, RUT_N(rewrite)), 1000, &r);
+    bad += rut_chk(r.res.stop == RVUSER_STOP_WORK_BUDGET && r.res.work == 1000,
+                   "csrw minstret cannot shrink or inflate the charged work");
+    rut_run_img(elf, rut_mkelf(elf, inhibit, RUT_N(inhibit)), 1000, &r);
+    bad += rut_chk(r.res.stop == RVUSER_STOP_WORK_BUDGET && r.res.work == 1000,
+                   "mcountinhibit.IR cannot stop the work budget from counting");
+    return bad;
+}
+
+/* Code replaced by pread must not run its stale cached decode. Pass one runs L (a0 = 1), then
+ * preads "addi a0,x0,2" over L and jumps back; pass two must exit 2. Red without the fix:
+ * the decode cache still holds L from pass one (no guest store in between), so it exits 1. */
+static int rut_icache_syscall_write(void)
+{
+    static const uint32_t code[] = {
+        0x00000493, /* 120: li s1,0 */
+        0x00100513, /* 124: L: li a0,1 (patched) */
+        0x02049863, /* 128: bnez s1,176 */
+        0x00100493, /* 132: li s1,1 */
+        0x10000513, 0x00000593, 0x00500293, 0x00000073, /* open(256, O_RDONLY) */
+        0x07C00593, 0x00400613, 0x00000693, 0x1DB00293, 0x00000073, /* pread(fd,124,4,0) */
+        0xFD1FF06F, /* 172: j L */
+        0x00100293, 0x00000073 /* 176: exit(a0) */
+    };
+    static const char patch[4] = {0x13, 0x05, 0x20, 0x00}; /* addi a0,x0,2 */
+    uint8_t elf[512];
+    struct rut_store st;
+    struct rut_run r;
+    struct rvuser_limits lim = rut_limits();
+    const char *const none[] = {"p", NULL};
+    size_t len = rut_mkelf(elf, code, RUT_N(code));
+    memset(elf + len, 0, sizeof(elf) - len);
+    memcpy(elf + 256, "/data/code", 11);
+    zcl_write_u64_le(elf + 96, 272);
+    zcl_write_u64_le(elf + 104, 0x1000);
+    rut_fill(&st);
+    rut_put(&st, "/data/code", patch, sizeof(patch));
+    rut_exec_st(elf, 272, none, &lim, &st, &r);
+    return rut_chk(r.res.stop == RVUSER_STOP_EXIT && r.res.exit_status == 2,
+                   "code rewritten by pread runs the new bytes, not a stale cached decode");
+}
+
 static int rut_hostile(void)
 {
     return rut_hostile_vaddr() + rut_loader_bounds() + rut_stack_no_fit() + rut_null_args() +
-           rut_pread_huge_len();
+           rut_pread_huge_len() + rut_counter_gas() + rut_icache_syscall_write();
 }
 
 int test_rvuser(void)
