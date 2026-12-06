@@ -1091,13 +1091,19 @@ static bool root_map_flag_declines(const char *a)
            strcmp(a, "--coverage") == 0 || strcmp(a, "-ftest-coverage") == 0;
 }
 
+static bool root_map_eligible(const struct plan *pl)
+{
+    const char *portable = getenv("ZCC_PORTABLE_ENV");
+    if (pl->dep_path && (!pl->want_dep || pl->src_n != 1 ||
+                         !portable || strcmp(portable, "1") != 0))
+        return false;
+    return !lto_in_effect(pl) && pl->rsp_n == 0;
+}
+
 static bool root_map(const struct plan *pl, const char *cwd,
                      struct rootmap *rm)
 {
-    /* A depfile spells every header path the compile found, and a hit restores
-     * those bytes verbatim: with an absolute -I that would hand root B a
-     * depfile naming root A's headers. Keep such a compile per-root. */
-    if (lto_in_effect(pl) || pl->rsp_n > 0 || pl->want_dep || pl->dep_path)
+    if (!root_map_eligible(pl))
         return false;
     int file_maps = 0;
     size_t old_len = 0;
@@ -1116,6 +1122,9 @@ static bool root_map(const struct plan *pl, const char *cwd,
     }
     if (file_maps != 1 || !repl || old_len >= sizeof rm->old ||
         strlen(repl) >= sizeof rm->repl)
+        return false;
+    /* Depfile relocation needs a complete directory prefix. */
+    if (pl->want_dep && old_len != strlen(cwd))
         return false;
     memcpy(rm->old, cwd, old_len);
     rm->old[old_len] = '\0';
@@ -2182,6 +2191,41 @@ static const struct rootmap *env_root_map(const struct plan *pl,
     return rm;
 }
 
+static bool hash_compile_context(struct sha3_256_ctx *h, const struct plan *pl,
+                                 const char *ccpath)
+{
+    /* The compiler-recorded directory determines artifact identity. See
+     * "THE RECORDED WORKING DIRECTORY" above for why the difference is the
+     * whole cross-worktree hit rate, and for the fallback rule. */
+    char cwd[PATH_MAX], recorded[PATH_MAX];
+    const char *real = getcwd(cwd, sizeof cwd) ? cwd : NULL;
+    struct rootmap map;
+    const struct rootmap *rm = NULL;
+    if (real && recorded_cwd(pl, real, recorded)) {
+        if (root_map(pl, real, &map))
+            rm = &map;
+        hstr(h, recorded);
+        if (pl->want_dep && !rm)
+            hstr(h, real);
+        hash_argv(h, pl, real, rm);
+    } else {
+        hstr(h, real ? real : "<nocwd>");
+        hash_argv(h, pl, NULL, NULL);
+    }
+    if (pl->want_dep) {
+        hstr(h, rm ? "zcc:portable-dep-v1" : "zcc:local-dep-v1");
+        if (!rm && !pl->mt_path)
+            hstr(h, pl->out_path);
+    }
+    /* Compiler drivers read CPATH, SDKROOT, LANG, and custom selectors; the
+     * allowlist in key_env_allowed() names the ones that can change output.
+     * Environment entry order is irrelevant unless a name is duplicated;
+     * reject duplicates rather than guessing which value the compiler sees. */
+    enum env_key_mode mode = env_key_mode_for(pl, ccpath);
+    return hash_environment(h, tmpdir_may_reach_object(pl), mode,
+                            env_root_map(pl, mode, rm));
+}
+
 static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
                            const char *cache_root)
 {
@@ -2209,29 +2253,7 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
 #else
     (void)cache_root;
 #endif
-    /* The directory the compiler will RECORD, not the one it runs in — see
-     * "THE RECORDED WORKING DIRECTORY" above for why the difference is the
-     * whole cross-worktree hit rate, and for the fallback rule. */
-    char cwd[PATH_MAX], recorded[PATH_MAX];
-    const char *real = getcwd(cwd, sizeof cwd) ? cwd : NULL;
-    struct rootmap map;
-    const struct rootmap *rm = NULL;
-    if (real && recorded_cwd(pl, real, recorded)) {
-        if (root_map(pl, real, &map))
-            rm = &map;
-        hstr(h, recorded);
-        hash_argv(h, pl, real, rm);
-    } else {
-        hstr(h, real ? real : "<nocwd>");
-        hash_argv(h, pl, NULL, NULL);
-    }
-    /* Compiler drivers read CPATH, SDKROOT, LANG, and custom selectors; the
-     * allowlist in key_env_allowed() names the ones that can change output.
-     * Environment entry order is irrelevant unless a name is duplicated;
-     * reject duplicates rather than guessing which value the compiler sees. */
-    enum env_key_mode mode = env_key_mode_for(pl, ccpath);
-    return hash_environment(h, tmpdir_may_reach_object(pl), mode,
-                            env_root_map(pl, mode, rm));
+    return hash_compile_context(h, pl, ccpath);
 }
 
 #if defined(__linux__)
@@ -3006,6 +3028,54 @@ static bool content_hash_sources(struct sha3_256_ctx *h, const struct plan *pl,
     return true;
 }
 
+/* The preprocessed text can stay identical after a comment-only or unused
+ * macro edit. Bind the actual include bytes as well as the expanded text. */
+static bool hash_dep_inputs(struct sha3_256_ctx *h, const struct deps *d,
+                            const char *cwd, const struct rootmap *rm)
+{
+    char cwd_marker[PATH_MAX + 2u];
+    snprintf(cwd_marker, sizeof cwd_marker, "%s//", cwd ? cwd : "");
+    if (!d->n)
+        return false;
+    for (size_t i = 0; i < d->n; i++) {
+        const char *path = d->path[i];
+        if (strcmp(path, cwd_marker) == 0)
+            continue;
+        char digest[HEXLEN + 1u];
+        if (!is_regular(path) || !file_hex(path, digest))
+            return false;
+        hash_mapped_path(h, rm, path, 0u);
+        hstr(h, digest);
+    }
+    return true;
+}
+
+static bool content_hash_extra(struct sha3_256_ctx *h, const struct plan *pl,
+                               const char *cache_root)
+{
+    for (int i = 0; i < pl->blob_n; i++) {
+        struct buf b = { 0 };
+        if (!read_file(pl->argv[pl->blob[i]], &b)) {
+            buf_free(&b);
+            return false;
+        }
+        hstr(h, pl->argv[pl->blob[i]]);
+        hfield(h, b.p, b.len);
+        buf_free(&b);
+    }
+    for (int i = 0; i < pl->rsp_n; i++) {
+        struct buf b = { 0 };
+        if (!read_file(pl->rsp[i], &b)) {
+            buf_free(&b);
+            return false;
+        }
+        hstr(h, pl->rsp[i]);
+        hfield(h, b.p, b.len);
+        buf_free(&b);
+    }
+    return hash_named_libs(h, pl, cache_root);
+}
+
 static bool content_key(const struct plan *pl, const char *tmpdir,
                         const char *cache_root,
                         struct deps *d,
@@ -3029,27 +3099,9 @@ static bool content_key(const struct plan *pl, const char *tmpdir,
         real && root_map(pl, real, &rm_store) ? &rm_store : NULL;
     if (!content_hash_sources(&h, pl, tmpdir, &first, d, raw, rm))
         return false;
-    for (int i = 0; i < pl->blob_n; i++) {
-        struct buf b = { 0 };
-        if (!read_file(pl->argv[pl->blob[i]], &b)) {
-            buf_free(&b);
-            return false;
-        }
-        hstr(&h, pl->argv[pl->blob[i]]);
-        hfield(&h, b.p, b.len);
-        buf_free(&b);
-    }
-    for (int i = 0; i < pl->rsp_n; i++) {
-        struct buf b = { 0 };
-        if (!read_file(pl->rsp[i], &b)) {
-            buf_free(&b);
-            return false;
-        }
-        hstr(&h, pl->rsp[i]);
-        hfield(&h, b.p, b.len);
-        buf_free(&b);
-    }
-    if (!hash_named_libs(&h, pl, cache_root))
+    if (pl->want_dep && !hash_dep_inputs(&h, d, real, rm))
+        return false;
+    if (!content_hash_extra(&h, pl, cache_root))
         return false;
     unsigned char dg[SHA3_256_OUTPUT_SIZE];
     sha3_256_finalize(&h, dg);
@@ -3998,6 +4050,152 @@ static void log_lookup_failure(const char *reason, const char *ckey,
     logline("LOOKUP", detail, pl);
 }
 
+/* A portable sidecar accepts only simple make paths, one ordinary rule,
+ * and the empty rules emitted by -MP. Unsupported quoting or syntax is
+ * left to the real compiler. '@' is reserved for cache-internal tokens. */
+static bool dep_path_word(const unsigned char *s, size_t len)
+{
+    static const char allowed[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+-";
+    if (!len || len >= PATH_MAX)
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if (!s[i] || !strchr(allowed, s[i]))
+            return false;
+    return true;
+}
+
+static size_t dep_word_end(const unsigned char *s, size_t len)
+{
+    size_t n = 0;
+    while (n < len && s[n] != ':' && s[n] != ' ' && s[n] != '\t' &&
+           s[n] != '\n' && s[n] != '\\')
+        n++;
+    return n;
+}
+
+static bool dep_relocatable_suffix(const unsigned char *s, size_t n)
+{
+    if (!dep_path_word(s, n))
+        return false;
+    for (size_t i = 0; i + 3u <= n; i++)
+        if (memcmp(s + i, "/..", 3) == 0 &&
+            (i + 3u == n || s[i + 3u] == '/'))
+            return false;
+    return true;
+}
+
+static bool dep_append_path(struct buf *out, const unsigned char *s, size_t n,
+                            const struct rootmap *rm, bool replay)
+{
+    if (replay && n > 2u && s[0] == '@' && s[1] == '/')
+        return dep_relocatable_suffix(s + 1, n - 1) &&
+               buf_add(out, rm->old, rm->old_len) && buf_add(out, s + 1, n - 1);
+    if (!dep_path_word(s, n))
+        return false;
+    if (n >= rm->old_len && memcmp(s, rm->old, rm->old_len) == 0) {
+        /* The compiler prefix map also matches siblings with this prefix.
+         * Such paths cannot be rebased as checkout prerequisites. */
+        if (replay || n == rm->old_len || s[rm->old_len] != '/')
+            return false;
+        s += rm->old_len;
+        n -= rm->old_len;
+        if (!dep_relocatable_suffix(s, n) || !buf_add(out, "@", 1))
+            return false;
+    }
+    return buf_add(out, s, n);
+}
+
+static size_t dep_space(const unsigned char *p, size_t left, bool main_rule)
+{
+    if (*p == ' ' || *p == '\t')
+        return 1;
+    return main_rule && left >= 2 && p[0] == '\\' && p[1] == '\n' ? 2u : 0u;
+}
+
+static bool dep_rule_tail(struct buf *out, const unsigned char **cursor,
+                          const unsigned char *end, const struct rootmap *rm,
+                          bool replay, bool main_rule)
+{
+    const unsigned char *p = *cursor;
+    size_t words = 0;
+    while (p < end && *p != '\n') {
+        size_t n = dep_space(p, (size_t)(end - p), main_rule);
+        if (n) {
+            if (!buf_add(out, p, n))
+                return false;
+        } else {
+            n = dep_word_end(p, (size_t)(end - p));
+            if (!main_rule || !dep_append_path(out, p, n, rm, replay))
+                return false;
+            words++;
+        }
+        p += n;
+    }
+    if (p == end || (main_rule && !words) || !buf_add(out, p, 1))
+        return false;
+    *cursor = p + 1;
+    return true;
+}
+
+static bool dep_rule_target(struct buf *out, const unsigned char *p, size_t n,
+                            const struct rootmap *rm, bool replay,
+                            const char *target)
+{
+    if (!target)
+        return dep_append_path(out, p, n, rm, replay);
+    size_t len = strlen(target);
+    if (!dep_path_word((const unsigned char *)target, len))
+        return false;
+    if (replay)
+        return n == 1 && p[0] == '@' && buf_add(out, target, len);
+    return n == len && memcmp(p, target, n) == 0 && buf_add(out, "@", 1);
+}
+
+static bool dep_rules(struct buf *out, const struct buf *in,
+                      const struct rootmap *rm, bool replay, const char *target)
+{
+    if (!in->len)
+        return false;
+    const unsigned char *p = in->p, *end = p + in->len;
+    do {
+        size_t n = dep_word_end(p, (size_t)(end - p));
+        if (n == (size_t)(end - p) || p[n] != ':' ||
+            !dep_rule_target(out, p, n, rm, replay, target) ||
+            !buf_add(out, ":", 1))
+            return false;
+        p += n + 1;
+        if (!dep_rule_tail(out, &p, end, rm, replay, target != NULL))
+            return false;
+        target = NULL;
+    } while (p < end);
+    return true;
+}
+
+static bool dep_sidecar(struct buf *data, const struct plan *pl, bool replay)
+{
+    char cwd[PATH_MAX];
+    struct rootmap rm;
+    if (!pl->want_dep || !getcwd(cwd, sizeof cwd) || !root_map(pl, cwd, &rm)) {
+        if (!pl->mt_path || !*pl->mt_path)
+            return true;
+        return replay ? buf_replace_prefix(data, ZCC_MT_PLACEHOLDER, pl->mt_path)
+                      : buf_replace_prefix(data, pl->mt_path, ZCC_MT_PLACEHOLDER);
+    }
+    if (!dep_path_word((const unsigned char *)rm.old, rm.old_len))
+        return false;
+    struct buf rewritten = {0};
+    const char *target = pl->mt_path ? pl->mt_path : pl->out_path;
+    bool ok = dep_rules(&rewritten, data, &rm, replay, target);
+    if (ok) {
+        buf_free(data);
+        *data = rewritten;
+    } else {
+        buf_free(&rewritten);
+    }
+    return ok;
+}
+
 static bool serve(const struct cache *c, const char *ckey,
                   const struct plan *pl)
 {
@@ -4019,9 +4217,9 @@ static bool serve(const struct cache *c, const char *ckey,
     /* Verify all stored bytes before writing either output. The verified
      * buffers are also the bytes copied out, closing a cache-file swap race. */
     if (pl->dep_path && (meta.flags & ZCC_RESULT_DEP)) {
-        if (pl->mt_path && pl->mt_path[0])
-            (void)buf_replace_prefix(&dep, ZCC_MT_PLACEHOLDER, pl->mt_path);
         reason = "dep-restore";
+        if (!dep_sidecar(&dep, pl, true))
+            goto done;
         if (!write_buf_dest(&dep, pl->dep_path, dep_st.st_mode & 07777u))
             goto done;
     }
@@ -4050,8 +4248,7 @@ static bool store_sidecar(const struct cache *c, const char *ckey,
     char dst[PATH_MAX];
     if (!read_file(source, data))
         return false;
-    if (slot == 1u && pl->mt_path && pl->mt_path[0] &&
-        !buf_replace_prefix(data, pl->mt_path, ZCC_MT_PLACEHOLDER))
+    if (slot == 1u && !dep_sidecar(data, pl, false))
         return false;
     meta->flags |= slot == 1u ? ZCC_RESULT_DEP : ZCC_RESULT_ERR;
     zcl_write_u64_le(meta->lengths_le[slot], (uint64_t)data->len);

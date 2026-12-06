@@ -237,36 +237,27 @@ static bool fj_peer_followup(struct zcl_command_reply *reply, const char *op,
     return true;
 }
 
-static void fj_remote(struct zcl_command_reply *reply, const char *peer,
-                      const char *slot, const char *op, const char *cwd,
-                      const char *head, const char *task, const char *group,
-                      const char *id, int64_t timeout, bool no_cache,
-                      const struct json_value *placement)
+static bool fj_peer_valid(const char *peer, const char *slot);
+static bool fj_start_valid(const char *cwd, const char *head, const char *task,
+                           const char *group);
+static bool fj_wait_valid(const char *id, int64_t timeout);
+
+static bool fj_dispatch_valid(const char *peer, const char *slot, const char *op,
+                              const char *cwd, const char *head, const char *task,
+                              const char *group, const char *id, int64_t timeout,
+                              bool no_cache)
 {
-    char a[1040], b[1040], c[1040], d[1040], e[1040], t[64], output[65536] = {0};
-    snprintf(a, sizeof a, "--operation=%s", op);
-    snprintf(b, sizeof b, "--cwd=%s", cwd);
-    snprintf(c, sizeof c, "--expected_head=%s", head);
-    snprintf(d, sizeof d, "--task=%s", task);
-    snprintf(e, sizeof e, "--group=%s", group);
-    snprintf(t, sizeof t, "--timeout_s=%lld", (long long)timeout);
-    char j[1100]; snprintf(j, sizeof j, "--job_id=%s", id);
-    const char *start[] = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", peer, slot,
-                           "dev", "fleet", "job", a, b, c, d, e, "--json", NULL};
-    const char *start_cold[] = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", peer, slot,
-                                "dev", "fleet", "job", a, b, c, d, e, "--no_cache=true", "--json", NULL};
-    const char *start_no_group[] = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", peer, slot,
-                                    "dev", "fleet", "job", a, b, c, d, "--json", NULL};
-    const char *wait[] = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", peer, slot,
-                          "dev", "fleet", "job", a, j, t, "--json", NULL};
-    bool timed_out = false;
-    const char *const *argv = !strcmp(op, "wait") ? wait : (no_cache ? start_cold : (*group ? start : start_no_group));
-    int rc;
-#if defined(ZCL_TESTING)
-    if (fj_transport) rc = fj_transport(argv, output, sizeof output, 250000, &timed_out);
-    else
-#endif
-        rc = zcl_spawn_capture_observed(argv, output, sizeof output, 250000, &timed_out);
+    if (!*peer || !fj_peer_valid(peer, slot)) return false;
+    if (!strcmp(op, "wait")) return !no_cache && fj_wait_valid(id, timeout);
+    return !strcmp(op, "start") && fj_start_valid(cwd, head, task, group) &&
+           (!no_cache || !strcmp(task, "test"));
+}
+
+static void fj_dispatch_reply(struct zcl_command_reply *reply, const char *output,
+                              int rc, bool timed_out, const char *op,
+                              const char *peer, const char *slot, const char *head,
+                              const char *id, const struct json_value *placement)
+{
     struct json_value root; json_init(&root);
     const char *start_json = strchr(output, '{');
     bool parsed = !timed_out && rc >= 0 && start_json && json_read(&root, start_json, strlen(start_json));
@@ -287,6 +278,57 @@ static void fj_remote(struct zcl_command_reply *reply, const char *peer,
     json_free(&root);
 }
 
+static void fj_remote(struct zcl_command_reply *reply, const char *peer,
+                      const char *slot, const char *op, const char *cwd,
+                      const char *head, const char *task, const char *group,
+                      const char *id, int64_t timeout, bool no_cache,
+                      const struct json_value *placement)
+{
+    /* SSH joins remote argv with spaces. Validate every variable word
+     * before it can reach the remote login shell. */
+    if (!fj_dispatch_valid(peer, slot, op, cwd, head, task, group, id,
+                           timeout, no_cache)) {
+        fj_fail(reply, "INVALID_INPUT", "invalid remote job arguments");
+        return;
+    }
+    char a[32], b[1040], c[64], d[64], e[112], t[64], j[80];
+    char output[65536] = {0};
+    snprintf(a, sizeof a, "--operation=%s", op);
+    const char *argv[20] = {"ssh", "-o", "BatchMode=yes", "-o",
+                            "StrictHostKeyChecking=yes", "--", peer, slot,
+                            "dev", "fleet", "job", a};
+    size_t n = 12;
+    if (!strcmp(op, "wait")) {
+        snprintf(j, sizeof j, "--job_id=%s", id);
+        snprintf(t, sizeof t, "--timeout_s=%lld", (long long)timeout);
+        argv[n++] = j;
+        argv[n++] = t;
+    } else {
+        snprintf(b, sizeof b, "--cwd=%s", cwd);
+        snprintf(c, sizeof c, "--expected_head=%s", head);
+        snprintf(d, sizeof d, "--task=%s", task);
+        argv[n++] = b;
+        argv[n++] = c;
+        argv[n++] = d;
+        if (*group) {
+            snprintf(e, sizeof e, "--group=%s", group);
+            argv[n++] = e;
+        }
+        if (no_cache) argv[n++] = "--no_cache=true";
+    }
+    argv[n++] = "--json";
+    argv[n] = NULL;
+    bool timed_out = false;
+    int rc;
+#if defined(ZCL_TESTING)
+    if (fj_transport) rc = fj_transport(argv, output, sizeof output, 250000, &timed_out);
+    else
+#endif
+        rc = zcl_spawn_capture_observed(argv, output, sizeof output, 250000, &timed_out);
+    fj_dispatch_reply(reply, output, rc, timed_out, op, peer, slot, head,
+                      id, placement);
+}
+
 static bool fj_start_valid(const char *cwd, const char *head, const char *task,
                            const char *group)
 {
@@ -297,12 +339,34 @@ static bool fj_start_valid(const char *cwd, const char *head, const char *task,
     return fj_token(group, 95) && zcl_test_group_resolve_exact(group, full);
 }
 
+static bool fj_host_alnum(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+static bool fj_host_valid(const char *peer)
+{
+    if (strlen(peer) > 64) return false;
+    const char *label = peer;
+    for (const char *p = peer;; p++) {
+        if (*p == '.' || *p == '\0') {
+            if (p == label || p - label > 63 ||
+                !fj_host_alnum(*label) || !fj_host_alnum(p[-1])) return false;
+            if (!*p) return true;
+            label = p + 1;
+        } else if (!fj_host_alnum(*p) && *p != '-') {
+            return false;
+        }
+    }
+}
+
 /* A remote executable and alias are data, never shell syntax. */
 static bool fj_peer_valid(const char *peer, const char *slot)
 {
     if (!*peer) return true;
     const char *leaf = strrchr(slot, '/');
-    return fj_token(peer, 64) && fj_path(slot) && leaf && !strcmp(leaf + 1, "z23-dev");
+    return fj_host_valid(peer) && fj_path(slot) && leaf && !strcmp(leaf + 1, "z23-dev");
 }
 
 static bool fj_wait_valid(const char *id, int64_t timeout)

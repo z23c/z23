@@ -614,6 +614,57 @@ _test_next:;
     return failures;
 }
 
+static bool fjt_reject_remote(const char *op, const char *fields)
+{
+    char input[768];
+    int n = snprintf(input, sizeof input, "{\"operation\":\"%s\",%s}", op, fields);
+    struct fjt_call c;
+    if (n < 0 || (size_t)n >= sizeof input || !fjt_begin(&c, input))
+        return false;
+    zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+    bool refused = fjt_error(&c, "INVALID_INPUT");
+    fjt_end(&c);
+    return refused;
+}
+
+static int fjt_remote_rejects_unsafe_words(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job rejects unsafe remote words before invoking SSH") {
+        static const char *const waits[] = {
+            "\"peer\":\"-oProxyCommand\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"user@host\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"host..local\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"host;true\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"host\",\"peer_binary\":\"/opt/../z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"host\",\"peer_binary\":\"/opt/$(true)/z23-dev\",\"job_id\":\"job1\"",
+            "\"peer\":\"host\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\\ntrue\"",
+            "\"peer\":\"host\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\",\"timeout_s\":231"
+        };
+        const char *prefix = "\"peer\":\"host\",\"peer_binary\":\"/opt/z23-dev\","
+                             "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",";
+        char start[512];
+        fjt_transport_calls = 0;
+        zcl_fleet_job_set_test_transport(fjt_transport);
+        bool refused = true;
+        for (size_t i = 0; i < sizeof waits / sizeof waits[0]; i++)
+            refused &= fjt_reject_remote("wait", waits[i]);
+        snprintf(start, sizeof start, "%s\"cwd\":\"/work/tree;true\",\"task\":\"build\"", prefix);
+        refused &= fjt_reject_remote("start", start);
+        snprintf(start, sizeof start, "%s\"cwd\":\"/work/tree\",\"task\":\"build;true\"", prefix);
+        refused &= fjt_reject_remote("start", start);
+        snprintf(start, sizeof start, "%s\"cwd\":\"/work/tree\",\"task\":\"test\","
+                 "\"group\":\"dev_fleet_job;true\"", prefix);
+        refused &= fjt_reject_remote("start", start);
+        zcl_fleet_job_set_test_transport(NULL);
+        ASSERT(refused);
+        ASSERT_EQ(fjt_transport_calls, 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_dev_fleet_job(void);
 int test_dev_fleet_job(void)
 {
@@ -624,6 +675,7 @@ int test_dev_fleet_job(void)
     failures += fjt_roster_place();
     failures += fjt_default_and_ties();
     failures += fjt_arch_visibility();
+    failures += fjt_remote_rejects_unsafe_words();
     if (!failures) printf("test_dev_fleet_job: all passed\n");
     else printf("test_dev_fleet_job: %d FAILED\n", failures);
     return failures;

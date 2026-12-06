@@ -27,6 +27,7 @@
  * (NULL for none). */
 static const char *pk_extra; /* one extra compiler flag for the next pk_cc */
 static const char *pk_driver = "cc"; /* compiler argv[0] for the next pk_cc */
+static const char *pk_dep_mode = "-MMD";
 static int pk_portable = 1;          /* export ZCC_PORTABLE_ENV=1 to zcc */
 
 static int pk_cc(const char *dir, const char *src, const char *obj, int map,
@@ -49,7 +50,9 @@ static int pk_cc(const char *dir, const char *src, const char *obj, int map,
     if (inc2)
         av[n++] = zcf("-I%s", inc2);
     if (dep) {
-        av[n++] = "-MMD";
+        av[n++] = pk_dep_mode;
+        if (!strcmp(pk_dep_mode, "-MD"))
+            av[n++] = "-MP";
         av[n++] = "-MF";
         av[n++] = dep;
     }
@@ -297,13 +300,14 @@ static int pk_side_flags(void)
            pk_one_flag("--coverage", "j5.c", 0);
 }
 
-/* (f) a depfile or a stored warning would name this root's absolute paths, so
- * neither may be replayed into another root. */
+/* Without portable mode, depfiles stay local. Diagnostic text that names
+ * the producer's root stays local even with portable mode enabled. */
 static int pk_side_artifacts(void)
 {
     const char *a = zcw("portable.a"), *b = zcw("portable.b");
-    if (pk_cc(a, "d.c", zcw("d.a.o"), 1, NULL, zcw("d.a.d"), NULL) != 0 ||
-        pk_cc(b, "d.c", zcw("d.b.o"), 1, NULL, zcw("d.b.d"), NULL) != 0)
+    const char *const local[] = { "ZCC_PORTABLE_ENV", NULL };
+    if (pk_cc(a, "d.c", zcw("d.a.o"), 1, NULL, zcw("d.a.d"), local) != 0 ||
+        pk_cc(b, "d.c", zcw("d.b.o"), 1, NULL, zcw("d.b.d"), local) != 0)
         zc_fail("portable key (f): depfile compile failed");
     zc_disp("MISS", "portable key (f): a depfile compile was shared across roots");
     if (pk_cc(a, "w.c", zcw("w.a.o"), 1, NULL, NULL, NULL) != 0 ||
@@ -312,6 +316,88 @@ static int pk_side_artifacts(void)
     zc_disp("MISS", "portable key (f): a warning naming the root was replayed "
                     "into another root");
     return 0;
+}
+
+static int pk_dep_replay(const char *a, const char *b, const char *obj,
+                         const char *dep)
+{
+    const char *const fresh[] = { "ZCC_DISABLE=1", NULL };
+    if (pk_cc(a, "d.c", zcw("dep-a.o"), 1, NULL, zcw("dep-a.d"), NULL))
+        return 1;
+    zc_disp("MISS", "portable depfile: cold compile did not miss");
+    if (pk_cc(b, "d.c", obj, 1, NULL, dep, NULL))
+        return 1;
+    zc_disp("HIT", "portable depfile: second root did not hit");
+    if (rename(dep, zcw("dep-hit.d")) ||
+        rename(obj, zcw("dep-hit.o")) ||
+        pk_cc(b, "d.c", obj, 1, NULL, dep, fresh))
+        return 1;
+    zc_want(zc_same(zcw("dep-hit.d"), dep),
+            "portable depfile: replay differs from the receiving compiler");
+    zc_want(zc_same(zcw("dep-hit.o"), obj),
+            "portable depfile: replay differs from the receiving object");
+    return 0;
+}
+
+static int pk_dep_header_edits(const char *b, const char *obj, const char *dep)
+{
+    if (zc_put("portable.b/inc/p.h", "#define PK_VALUE 7 /* changed */\n") ||
+        pk_cc(b, "d.c", obj, 1, NULL, dep, NULL))
+        return 1;
+    zc_disp("MISS", "portable depfile: comment-only header edit did not miss");
+    if (zc_put("portable.b/inc/p.h", "#define PK_VALUE 9\n") ||
+        pk_cc(b, "d.c", obj, 1, NULL, dep, NULL))
+        return 1;
+    zc_disp("MISS", "portable depfile: header value edit did not miss");
+    zc_want(!zc_same(zcw("dep-hit.o"), obj),
+            "portable depfile: header value edit replayed a stale object");
+    return 0;
+}
+
+static int pk_dep_explicit(const char *a, const char *b)
+{
+    pk_dep_mode = "-MD";
+    pk_extra = "-MTtarget-a";
+    int rc = pk_cc(a, "d.c", zcw("explicit-a.o"), 1, NULL,
+                   zcw("explicit-a.d"), NULL);
+    pk_extra = "-MTtarget-b";
+    if (!rc)
+        rc = pk_cc(b, "d.c", zcw("explicit-b.o"), 1, NULL,
+                   zcw("explicit-b.d"), NULL);
+    if (!rc)
+        zc_disp("HIT", "portable depfile: -MD -MP with a new -MT target missed");
+    const char *const fresh[] = { "ZCC_DISABLE=1", NULL };
+    const char *dep = zcw("explicit-b.d");
+    if (!rc)
+        rc = rename(dep, zcw("explicit-hit.d")) ||
+             pk_cc(b, "d.c", zcw("explicit-b.o"), 1, NULL, dep, fresh);
+    pk_extra = NULL;
+    pk_dep_mode = "-MMD";
+    if (!rc)
+        zc_want(zc_same(zcw("explicit-hit.d"), dep),
+                "portable depfile: -MD -MP replay differs from the receiving compiler");
+    return rc;
+}
+
+static int pk_dep_unsafe_target(const char *a, const char *b)
+{
+    pk_extra = "-MTtwo targets";
+    int rc = pk_cc(a, "d.c", zcw("unsafe-a.o"), 1, NULL, zcw("unsafe-a.d"), NULL) ||
+             pk_cc(b, "d.c", zcw("unsafe-b.o"), 1, NULL, zcw("unsafe-b.d"), NULL);
+    pk_extra = NULL;
+    if (!rc)
+        zc_disp("MISS", "portable depfile: multiple targets were served from cache");
+    return rc;
+}
+
+static int pk_dep_portable(void)
+{
+    const char *a = zcw("portable.a"), *b = zcw("portable.b");
+    const char *obj = zcw("dep-b.o"), *dep = zcw("dep-b.d");
+    if (pk_dep_replay(a, b, obj, dep) || pk_dep_header_edits(b, obj, dep))
+        return 1;
+    return zc_put("portable.b/inc/p.h", "#define PK_VALUE 7\n") ||
+           pk_dep_explicit(a, b) || pk_dep_unsafe_target(a, b);
 }
 
 static int pk_fixture(void)
@@ -337,5 +423,5 @@ int zc_sec_portable(void)
 {
     return pk_fixture() || pk_shared() || pk_unshared() || pk_env() ||
            pk_env_default() || pk_env_nonstock() || pk_side_flags() ||
-           pk_side_artifacts() || pk_cpath();
+           pk_side_artifacts() || pk_cpath() || pk_dep_portable();
 }
