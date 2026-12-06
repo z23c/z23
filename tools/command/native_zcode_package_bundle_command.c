@@ -3,7 +3,7 @@
  * zcode.package.bundle.verify and the owner-only zcode.package.bundle.receive,
  * plus the receive trust record. Layout and record: native_zcode_package_bundle.h.
  *
- * Nothing here signs, builds or executes. Verify and the receive plan write
+ * Nothing here builds or executes. Verify and the receive plan write
  * only private scratch they remove. The verify's single read also answers
  * the tree's build form (build_mode: makefile, recipe or none), so callers
  * like app.receive-copy describe what building the kept copy needs without
@@ -150,11 +150,11 @@ static bool zpb_put_wire(struct zcl_codec_writer *w, const uint8_t *bytes,
 /* Bound each add before computing the allocation size, including on 32-bit
  * hosts. The file budget is also stricter than every u32 wire length. */
 static bool zpb_size(const struct zcl_package_bundle_wires *wires,
-                     size_t source_len, size_t *total)
+                     size_t source_len, size_t seal_len, size_t *total)
 {
     size_t size = ZPB_MAGIC_BYTES + 4u * 5u + 32u;
     const size_t lengths[] = {wires->release_len, wires->manifest_len,
-                              wires->recipe_len, source_len};
+                              wires->recipe_len, source_len, seal_len};
     for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
         if (lengths[i] > UINT32_MAX ||
             lengths[i] > VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES - size)
@@ -167,27 +167,31 @@ static bool zpb_size(const struct zcl_package_bundle_wires *wires,
 
 static bool zpb_encode(const struct zcl_package_bundle_wires *wires,
                        const uint8_t tree[32], const uint8_t *source,
-                       size_t source_len, struct zpb_file *out)
+                       size_t source_len, const uint8_t *secret,
+                       struct zpb_file *out)
 {
-    size_t total = 0;
-    if (!zpb_size(wires, source_len, &total))
+    size_t total = 0, seal_len = secret ? appb_share_seal_size : 0;
+    if (!zpb_size(wires, source_len, seal_len, &total))
         return false;
     struct zcl_codec_writer w;
     size_t written = 0;
     out->bytes = zcl_malloc(total, "zcode.package.bundle.file");
     if (!out->bytes)
         return false;
-    zcl_codec_writer_init(&w, out->bytes, total);
+    size_t prefix = total - seal_len;
+    uint32_t version = secret ? ZCL_PACKAGE_BUNDLE_PQ_VERSION : ZCL_PACKAGE_BUNDLE_VERSION;
+    zcl_codec_writer_init(&w, out->bytes, prefix);
     out->len = total;
     return zcl_codec_write_bytes(&w, ZCL_PACKAGE_BUNDLE_MAGIC,
                                  ZPB_MAGIC_BYTES) &&
-           zcl_codec_write_u32le(&w, ZCL_PACKAGE_BUNDLE_VERSION) &&
+           zcl_codec_write_u32le(&w, version) &&
            zpb_put_wire(&w, wires->release, wires->release_len) &&
            zpb_put_wire(&w, wires->manifest, wires->manifest_len) &&
            zpb_put_wire(&w, wires->recipe, wires->recipe_len) &&
            zcl_codec_write_bytes(&w, tree, 32) &&
            zpb_put_wire(&w, source, source_len) &&
-           zcl_codec_writer_finish(&w, &written) && written == total;
+           zcl_codec_writer_finish(&w, &written) && written == prefix &&
+           (!secret || appb_share_seal(out->bytes, total, secret));
 }
 
 static bool zpb_inputs_valid(const char *output, const char *copy_dir,
@@ -197,13 +201,13 @@ static bool zpb_inputs_valid(const char *output, const char *copy_dir,
     size_t minimum = 0;
     return output && output[0] && copy_dir && copy_dir[0] && tree && wires &&
            wires->release && wires->manifest && wires->recipe &&
-           zpb_size(wires, 0, &minimum);
+           zpb_size(wires, 0, 0, &minimum);
 }
 
-bool zcl_package_bundle_write(const char *output, const char *copy_dir,
-                              const uint8_t tree[32],
-                              const struct zcl_package_bundle_wires *wires,
-                              struct zcl_command_reply *reply)
+static bool zpb_write(const char *output, const char *copy_dir,
+                      const uint8_t tree[32],
+                      const struct zcl_package_bundle_wires *wires,
+                      const uint8_t *secret, struct zcl_command_reply *reply)
 {
     if (!reply)
         return false;
@@ -220,7 +224,7 @@ bool zcl_package_bundle_write(const char *output, const char *copy_dir,
     struct zpb_file file = {0};
     bool ok = vcs_source_bundle_create(copy_dir, tree, &source, &source_len,
                                        &metrics) == VCS_SOURCE_BUNDLE_OK &&
-              zpb_encode(wires, tree, source, source_len, &file) &&
+              zpb_encode(wires, tree, source, source_len, secret, &file) &&
               file.len <= VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES;
     if (!ok)
         zcl_package_copy_fail(reply, "SHARE_FILE_ENCODE", true,
@@ -240,6 +244,27 @@ bool zcl_package_bundle_write(const char *output, const char *copy_dir,
     return ok;
 }
 
+bool zcl_package_bundle_write(const char *output, const char *copy_dir,
+                              const uint8_t tree[32],
+                              const struct zcl_package_bundle_wires *wires,
+                              struct zcl_command_reply *reply)
+{
+    return zpb_write(output, copy_dir, tree, wires, NULL, reply);
+}
+
+bool zcl_package_bundle_write_pq(const char *output, const char *copy_dir,
+                                const uint8_t tree[32],
+                                const struct zcl_package_bundle_wires *wires,
+                                const uint8_t secret[appb_secret_size],
+                                struct zcl_command_reply *reply)
+{
+    if (secret) return zpb_write(output, copy_dir, tree, wires, secret, reply);
+    if (reply)
+        zcl_package_copy_fail(reply, "SHARE_FILE_INPUT", false,
+                              "an SLH-DSA secret is required", "bundle.sign");
+    return false;
+}
+
 /* ── verify ─────────────────────────────────────────────────────────── */
 
 struct zpb_receive {
@@ -249,6 +274,7 @@ struct zpb_receive {
     struct zpb_file file;
     struct vcs_package_share share;
     char fingerprint[67];
+    char pq_fingerprint[65];
     char package_hex[65];
     char release_hex[65];
 };
@@ -269,7 +295,7 @@ static bool zpb_refuse(struct zpb_receive *s, const char *why, bool zip)
     return false;
 }
 
-static bool zpb_load(struct zpb_receive *s)
+static bool zpb_load(struct zpb_receive *s, bool pin_supplied)
 {
     const char *reason = NULL;
     s->path = zcl_package_copy_str(s->input, "file");
@@ -279,6 +305,14 @@ static bool zpb_load(struct zpb_receive *s)
         return false;
     }
     if (!vcs_package_share_load(&s->share, s->file.bytes, s->file.len, &reason)) return zpb_refuse(s, reason, zpb_zip_prefix(&s->file));
+    const struct json_value *require = json_get(s->input, "require_pq");
+    if (require && require->type != JSON_BOOL)
+        return zpb_refuse(s, "require_pq must be a boolean", false);
+    if (!s->share.pq_verified &&
+        ((require && json_get_bool(require)) || pin_supplied))
+        return zpb_refuse(s, "this share has no SLH-DSA envelope", false);
+    if (s->share.pq_verified)
+        zcl_hex_encode(s->share.pq_fingerprint, 32, s->pq_fingerprint);
     zcl_hex_encode(s->share.release.publisher_pubkey, VCS_PACKAGE_RELEASE_PUBKEY_BYTES, s->fingerprint);
     zcl_hex_encode(s->share.release.package_root, 32, s->package_hex);
     zcl_hex_encode(s->share.release_id, 32, s->release_hex);
@@ -340,6 +374,9 @@ static void zpb_describe(struct zpb_receive *s, const char *stage)
     (void)json_push_kv_str(d, "package_root", s->package_hex);
     zcl_package_copy_push_root(d, "recipe_root", s->share.release.recipe_root);
     (void)json_push_kv_str(d, "publisher_fingerprint", s->fingerprint);
+    (void)json_push_kv_bool(d, "pq_verified", s->share.pq_verified);
+    if (s->share.pq_verified)
+        (void)json_push_kv_str(d, "pq_signer_fingerprint", s->pq_fingerprint);
     (void)json_push_kv_int(d, "publisher_sequence",
                            (int64_t)s->share.release.publisher_sequence);
     if (s->share.release.has_parent)
@@ -359,10 +396,16 @@ void zcl_native_handle_zcode_package_bundle_verify(
     struct zpb_receive *s = zpb_new(request, reply, k_zpb_verify);
     if (!s)
         return;
-    if (zpb_load(s) && zpb_check_source(s)) {
+    if (zpb_load(s, false) && zpb_check_source(s)) {
         char next[1024];
         zpb_describe(s, "verify");
-        (void)snprintf(next, sizeof(next),
+        if (s->share.pq_verified)
+            (void)snprintf(next, sizeof(next),
+                           "Check publisher %s, PQ signer %s and the package "
+                           "root with the sender, then use zcode.package.bundle.receive.",
+                           s->fingerprint, s->pq_fingerprint);
+        else
+            (void)snprintf(next, sizeof(next),
                        "Check publisher %s and the package root with the sender. "
                        "For an app, open the share file in Z23, review Receive, "
                        "then preview and choose Keep. For other packages, use "
@@ -397,6 +440,8 @@ static void zpb_plan_id(const struct zpb_receive *s, struct zpb_keep *k)
     for (size_t i = 0; i < 2; i++)
         sha3_256_write(&ctx, (const unsigned char *)texts[i],
                        strlen(texts[i]) + 1u);
+    if (s->share.pq_verified)
+        sha3_256_write(&ctx, s->file.bytes, s->file.len);
     sha3_256_finalize(&ctx, k->plan_id);
 }
 
@@ -440,6 +485,13 @@ static bool zpb_trusted(struct zpb_receive *s)
                               "trust_publisher and trust_root must equal this "
                               "file's publisher fingerprint and package root",
                               s->fingerprint);
+        return false;
+    }
+    const char *pq = zcl_package_copy_str(s->input, "trust_pq_signer");
+    if (s->share.pq_verified && (!pq || strcmp(pq, s->pq_fingerprint) != 0)) {
+        zcl_package_copy_fail(s->reply, "TRUST_MISMATCH", false,
+                              "confirm the checked PQ fingerprint as trust_pq_signer",
+                              s->pq_fingerprint);
         return false;
     }
     return true;
@@ -574,7 +626,11 @@ static void zpb_keep_reply(struct zpb_receive *s, const struct zpb_keep *k)
 
 static void zpb_receive_plan(struct zpb_receive *s, const struct zpb_keep *k)
 {
-    char next[1536];
+    char next[1536], pq[128] = {0};
+    if (s->share.pq_verified)
+        (void)snprintf(pq, sizeof(pq),
+                       ",\"require_pq\":true,\"trust_pq_signer\":\"%s\"",
+                       s->pq_fingerprint);
     zpb_describe(s, "plan");
     zcl_package_copy_push_root(&s->reply->data, "plan_id", k->plan_id);
     char plan[65];
@@ -584,9 +640,9 @@ static void zpb_receive_plan(struct zpb_receive *s, const struct zpb_keep *k)
                    "z23 zcode package bundle receive --input='{\"file\":\"%s\","
                    "\"destination\":\"%s\",\"plan_id\":\"%s\","
                    "\"trust_publisher\":\"%s\",\"trust_root\":\"%s\","
-                   "\"confirm\":true}'",
+                   "\"confirm\":true%s}'",
                    s->fingerprint, s->package_hex, s->path, k->destination,
-                   plan, s->fingerprint, s->package_hex);
+                   plan, s->fingerprint, s->package_hex, pq);
     (void)json_push_kv_str(&s->reply->data, "next", next);
 }
 
@@ -599,7 +655,8 @@ void zcl_native_handle_zcode_package_bundle_receive(
         return;
     /* Trust is checked against the signed envelope before the source is
      * rebuilt; nothing is kept until the whole file verifies. */
-    if (zpb_receive_inputs(s, &k) && zpb_load(s)) {
+    if (zpb_receive_inputs(s, &k) &&
+        zpb_load(s, json_get(s->input, "trust_pq_signer") != NULL)) {
         zpb_plan_id(s, &k);
         if (!zcl_package_copy_confirmed(s->input)) {
             if (zpb_check_source(s))

@@ -16,8 +16,9 @@
  * an AUTH_OWNER leaf (MCP refuses it, so an agent never signs) that signs
  * with the owner's own release key file, the format plugin publish
  * --release-key reads, kept at ~/.z23/zcode_publisher.key and made 0600 on
- * first use. Signing happens inside plugin_dist_release_key_sign; the secret
- * never reaches this file. Either confirm can also write one .z23share file
+ * first use. The classical secret stays inside plugin_dist_release_key_sign.
+ * The owner can add a separate SLH-DSA seal with pq_key_file. Either confirm
+ * can also write one .z23share file
  * (native_zcode_package_bundle.h) that a friend receives with no node. Both
  * the plan and the confirm reply carry the prepared tree's build form
  * (build_mode: makefile, recipe or none) and cross_device_portable (true
@@ -32,10 +33,12 @@
 #include "command/native_app_personalize_command.h"
 
 #include "base/hex.h"
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
 #include "sha3/sha3.h"
 #include "platform/temp_directory.h"
+#include "platform/private_file.h"
 #include "plugin/plugin_dist.h"
 #include "plugin/plugin_pack.h"
 #include "util/file_tree_ops.h"
@@ -187,6 +190,7 @@ struct zps_share {
     struct zps_offline offline;
     const struct json_value *input;
     const struct json_value *expected_key_value;
+    const struct json_value *pq_key_value;
     struct zcl_command_reply *reply;
     const char *command;
     bool local_key;
@@ -206,6 +210,8 @@ struct zps_share {
     struct vcs_package_prepared prepared;
     bool prepared_live;
     uint8_t release_id[32], plan_id[32];
+    bool pq_sign;
+    uint8_t pq_secret[appb_secret_size], pq_fingerprint[32];
     bool explicit_version;
 };
 
@@ -568,7 +574,11 @@ static void zps_next(struct zps_share *s)
         (void)snprintf(version, sizeof(version), ",\"version\":\"%s\"", selected);
     }
     zcl_hex_encode(s->plan_id, 32, plan);
-    if (s->local_key)
+    if (s->pq_sign)
+        (void)snprintf(next, sizeof(next),
+                       "Check both publisher fingerprints, then repeat the "
+                       "same inputs with plan_id %s and confirm:true.", plan);
+    else if (s->local_key)
         (void)snprintf(next, sizeof(next),
                        "check the name, version and publisher fingerprint, "
                        "then: z23 zcode package bundle sign --input='{\"dir\":\"%s\","
@@ -670,8 +680,12 @@ static void zps_share_file(struct zps_share *s, const uint8_t *wire,
         .recipe_len = s->prepared.recipe_wire_len,
     };
     char line[ZPS_PATH_MAX + 512u], root[65], fingerprint[67];
-    if (!zcl_package_bundle_write(s->output, s->dir, s->copy.selected_tree,
-                                  &wires, s->reply))
+    bool wrote = s->pq_sign ?
+        zcl_package_bundle_write_pq(s->output, s->dir, s->copy.selected_tree,
+                                   &wires, s->pq_secret, s->reply) :
+        zcl_package_bundle_write(s->output, s->dir, s->copy.selected_tree,
+                                 &wires, s->reply);
+    if (!wrote)
         return;
     zcl_hex_encode(s->prepared.package_root, 32, root);
     zcl_hex_encode(s->options.publisher_pubkey,
@@ -723,14 +737,55 @@ static void zps_commit(struct zps_share *s)
     free(wire);
 }
 
+static bool zps_pq_key(struct zps_share *s)
+{
+    const struct json_value *value = s->pq_key_value;
+    if (!value) return true;
+    const char *path = json_get_str(value);
+    struct platform_private_file file;
+    uint64_t size = 0;
+    platform_private_file_init(&file);
+    bool ok = path && path[0] && platform_private_file_open_observation(path, &file) &&
+        platform_private_file_validate_owner_private(&file) &&
+        platform_private_file_size(&file, &size) && size == sizeof s->pq_secret &&
+        platform_private_file_read_at(&file, s->pq_secret, sizeof s->pq_secret, 0);
+    platform_private_file_close(&file);
+    if (!ok) {
+        zcl_package_copy_fail(s->reply, "SHARE_PQ_KEY", false,
+                              "pq_key_file must hold a private raw SHAKE-192s secret key",
+                              s->command);
+        return false;
+    }
+    appb_publisher_fingerprint(s->pq_secret + appb_secret_size - appb_key_size,
+                               s->pq_fingerprint);
+    s->pq_sign = true;
+    return true;
+}
+
+static void zps_pq_plan(struct zps_share *s)
+{
+    static const uint8_t domain[] = "zcl.zcode.share.pq.plan.v1";
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, domain, sizeof(domain));
+    sha3_256_write(&ctx, s->plan_id, sizeof s->plan_id);
+    sha3_256_write(&ctx, s->copy.selected_tree, 32);
+    sha3_256_write(&ctx, s->pq_fingerprint, sizeof s->pq_fingerprint);
+    sha3_256_finalize(&ctx, s->plan_id);
+}
+
 /* Everything both plan and confirm re-derive, in order. */
 static bool zps_ready(struct zps_share *s)
 {
-    if (!zps_inputs(s) || !zps_admit(s) || (s->local_key && !zps_local_key(s))) return false;
+    if (!zps_pq_key(s) || !zps_inputs(s) || !zps_admit(s) ||
+        (s->local_key && !zps_local_key(s))) return false;
     /* Bundle encoding after approval may repair source CAS aliases. */
     s->expected_key_cas_may_change = s->local_key &&
         zcl_package_copy_confirmed(s->input) && s->expected_key_value != NULL;
-    return zps_fork_untampered(s) && zps_next_sequence(s) && zps_prepare_head(s);
+    if (!zps_fork_untampered(s) || !zps_next_sequence(s) || !zps_prepare_head(s))
+        return false;
+    if (s->pq_sign) zps_pq_plan(s);
+    return true;
 }
 
 /* share (offline signature) and sign (the owner's local key, offline NULL)
@@ -750,7 +805,8 @@ static void zps_expected_failure_mutation(struct zps_share *s)
 static void zps_run(const struct zcl_command_request *request,
                     struct zcl_command_reply *reply, const char *command,
                     const struct zps_offline *offline,
-                    const struct json_value *expected_key_value)
+                    const struct json_value *expected_key_value,
+                    const struct json_value *pq_key_value)
 {
     if (!request || !reply)
         return;
@@ -761,6 +817,7 @@ static void zps_run(const struct zcl_command_request *request,
     }
     s->input = request->input;
     s->expected_key_value = expected_key_value;
+    s->pq_key_value = pq_key_value;
     s->reply = reply;
     s->command = command;
     s->local_key = offline == NULL;
@@ -771,12 +828,15 @@ static void zps_run(const struct zcl_command_request *request,
             zps_commit(s);
         else
             zps_plan_reply(s);
+        if (s->pq_sign && reply->status == ZCL_COMMAND_STATUS_PASSED)
+            zcl_package_copy_push_root(&reply->data, "pq_signer_fingerprint", s->pq_fingerprint);
     }
     zps_expected_failure_mutation(s);
     if (s->prepared_live)
         vcs_package_prepared_free(&s->prepared);
     zps_scratch_remove(s->scratch);
     zcl_package_copy_close(&s->copy);
+    memory_cleanse(s->pq_secret, sizeof s->pq_secret);
     free(s);
 }
 
@@ -788,7 +848,7 @@ void zcl_native_handle_zcode_package_share(
         .publisher_pubkey = zcl_package_copy_str(input, "publisher_pubkey"),
         .signature_hex = zcl_package_copy_str(input, "signature_hex"),
     };
-    zps_run(request, reply, k_zps_command, &offline, NULL);
+    zps_run(request, reply, k_zps_command, &offline, NULL, NULL);
 }
 
 void zcl_native_handle_zcode_package_bundle_sign(
@@ -796,5 +856,6 @@ void zcl_native_handle_zcode_package_bundle_sign(
 {
     const struct json_value *input = request ? request->input : NULL;
     const struct json_value *expected_key_value = json_get(input, "expected_publisher_pubkey");
-    zps_run(request, reply, k_zps_sign, NULL, expected_key_value);
+    zps_run(request, reply, k_zps_sign, NULL, expected_key_value,
+            json_get(input, "pq_key_file"));
 }

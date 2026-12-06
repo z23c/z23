@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: Verify signed package shares and their bounded source contents. */
 #include "vcs/package_share.h"
+#include "vcs/app_bundle_pq.h"
 #include "codec/cursor.h"
 #include "util/file_io.h"
 #include "util/file_tree_ops.h"
@@ -19,20 +20,37 @@ static bool share_wire(struct zcl_codec_reader *r, size_t cap,
 }
 
 static bool share_decode(struct vcs_package_share *s, const uint8_t *bytes,
-                         size_t len)
+                         size_t len, uint32_t *version)
 {
     struct zcl_codec_reader r;
-    uint8_t magic[8]; uint32_t version = 0;
+    uint8_t magic[8];
     zcl_codec_reader_init(&r, bytes, len);
     return zcl_codec_read_bytes(&r, magic, sizeof(magic)) &&
           memcmp(magic, ZCL_PACKAGE_BUNDLE_MAGIC, sizeof(magic)) == 0 &&
-          zcl_codec_read_u32le(&r, &version) && version == ZCL_PACKAGE_BUNDLE_VERSION &&
+          zcl_codec_read_u32le(&r, version) &&
           share_wire(&r, VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES, &s->wires.release, &s->wires.release_len) &&
           share_wire(&r, VCS_PACKAGE_MANIFEST_MAX_WIRE_BYTES, &s->wires.manifest, &s->wires.manifest_len) &&
           share_wire(&r, VCS_PACKAGE_RECIPE_MAX_WIRE_BYTES, &s->wires.recipe, &s->wires.recipe_len) &&
           zcl_codec_read_bytes(&r, s->tree, 32) &&
           share_wire(&r, VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES, &s->source, &s->source_len) &&
-          zcl_codec_reader_finish(&r);
+          (*version != ZCL_PACKAGE_BUNDLE_PQ_VERSION ||
+           zcl_codec_take(&r, appb_share_seal_size) != NULL) &&
+          zcl_codec_reader_finish(&r) &&
+          (*version == ZCL_PACKAGE_BUNDLE_VERSION ||
+           *version == ZCL_PACKAGE_BUNDLE_PQ_VERSION);
+}
+
+static bool share_authenticate(struct vcs_package_share *s, const uint8_t *bytes,
+                               size_t len, uint32_t version, const char **reason)
+{
+    *reason = "the signed release envelope does not verify";
+    if (vcs_package_release_parse(s->wires.release, s->wires.release_len, &s->release) != VCS_PACKAGE_RELEASE_OK ||
+        vcs_package_release_id(&s->release, s->release_id) != VCS_PACKAGE_RELEASE_OK ||
+        vcs_package_release_verify(&s->release) != VCS_PACKAGE_RELEASE_OK) return false;
+    if (version == ZCL_PACKAGE_BUNDLE_VERSION) return true;
+    *reason = "the SLH-DSA share envelope does not verify";
+    s->pq_verified = appb_share_verify(bytes, len, s->pq_fingerprint);
+    return s->pq_verified;
 }
 
 bool vcs_package_share_load(struct vcs_package_share *s, const uint8_t *bytes,
@@ -41,12 +59,11 @@ bool vcs_package_share_load(struct vcs_package_share *s, const uint8_t *bytes,
     if (!s) return false;
     memset(s, 0, sizeof(*s));
     if (!bytes || !reason) return false;
-    *reason = "This file is not a supported version 1 .z23share package. Ask the sender to export a new copy.";
-    if (len > VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES || !share_decode(s, bytes, len)) return false;
-    *reason = "the signed release envelope does not verify";
-    if (vcs_package_release_parse(s->wires.release, s->wires.release_len, &s->release) != VCS_PACKAGE_RELEASE_OK ||
-        vcs_package_release_id(&s->release, s->release_id) != VCS_PACKAGE_RELEASE_OK ||
-        vcs_package_release_verify(&s->release) != VCS_PACKAGE_RELEASE_OK) return false;
+    uint32_t version = 0;
+    *reason = "This file is not a supported .z23share package. Ask the sender to export a new copy.";
+    if (len > VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES ||
+        !share_decode(s, bytes, len, &version) ||
+        !share_authenticate(s, bytes, len, version, reason)) return false;
     vcs_package_manifest_init(&s->manifest); vcs_package_recipe_init(&s->recipe); s->parsed = true;
     *reason = "The package file list or build instructions could not be read. Ask the sender to export a new copy.";
     s->loaded = vcs_package_manifest_parse(s->wires.manifest, s->wires.manifest_len, &s->manifest) &&

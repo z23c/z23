@@ -5,12 +5,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "slhdsa/slhdsa.h"
 
 enum {
     appb_key_size = ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
     appb_secret_size = ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
     appb_sig_size = ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+    appb_share_seal_size = appb_key_size + appb_sig_size,
     appb_header_size = 11,
     appb_body_max = 8192,
     appb_wire_max = appb_header_size + appb_body_max + appb_sig_size,
@@ -105,6 +107,17 @@ struct appb_result {
 [[nodiscard]] enum appb_status appb_authenticate_manifest(
     const uint8_t *, size_t, const uint8_t *pin, size_t pin_len,
     struct appb_manifest *);
+
+/* A package share seal is the public key followed by the deterministic
+ * signature over the preceding container bytes. It uses a separate domain
+ * from the GUI manifest. Verification returns the same publisher identifier
+ * as the manifest codec, for comparison with an independently trusted pin. */
+void appb_publisher_fingerprint(const uint8_t key[appb_key_size],
+                                uint8_t fingerprint[32]);
+[[nodiscard]] bool appb_share_seal(uint8_t *wire, size_t len,
+                                   const uint8_t secret[appb_secret_size]);
+[[nodiscard]] bool appb_share_verify(const uint8_t *wire, size_t len,
+                                     uint8_t fingerprint[32]);
 
 /* Reproduction claims authenticate assertions, never execution authority.
  * Distinct keys do not prove independent operators. Pin operator-controlled

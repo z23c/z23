@@ -5070,11 +5070,12 @@ ZCL_COMMAND_READY_COMMAND(
     "confirm:true, signs the digest inside the key module, publishes through "
     "zcode.package.publish.commit and writes one .z23share file (output, "
     "default <dir>.z23share) with one share line: name, package root, "
-    "publisher fingerprint and file. Nothing is built or executed.",
+    "publisher fingerprint and file. Optional pq_key_file adds an SLH-DSA "
+    "seal using a private raw 96-byte SHAKE-192s key.",
     ZCL_COMMAND_LIST_BUDGET,
     "zcode,package,sign,share,publisher,key,fingerprint,file,friend,remix",
     "zcl.zcode_package_sign.input.v1", "zcl.zcode_package_sign.v1",
-    "dir,datadir,output,reward_address,day,plan_id,confirm,version,expected_publisher_pubkey", "dir",
+    "dir,datadir,output,reward_address,day,plan_id,confirm,version,expected_publisher_pubkey,pq_key_file", "dir",
     "z23 zcode package bundle sign --input='{\"dir\":\"/tmp/my-skycombat\"}'",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
@@ -5093,12 +5094,12 @@ ZCL_COMMAND_READY_READ(
     "publication rules publish.commit applies: release signature, manifest "
     "root, recipe root and every chunk. Shows the name, package root, "
     "release id, parent release and the publisher fingerprint. Needs no node "
-    "and keeps nothing; the scratch is removed.",
+    "and keeps nothing. Use require_pq:true to require an SLH-DSA seal.",
     ZCL_COMMAND_RESULT_BUDGET,
     "zcode,package,bundle,share,file,verify,fingerprint,friend,no-node",
     "zcl.zcode_package_bundle_verify.input.v1",
     "zcl.zcode_package_bundle_verify.v1",
-    "file", "file",
+    "file,require_pq", "file",
     "z23 zcode package bundle verify --input='{\"file\":\"/tmp/skycombat.z23share\"}'",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
@@ -5121,12 +5122,13 @@ ZCL_COMMAND_READY_COMMAND(
     "makes a copy beneath the absent destination with zcode.package.fork "
     "(its fork record names the sender's release, whose envelope names its "
     "parent) and records the one-time trust confirmation under "
-    "<datadir>/zcode/received. Needs no node; nothing is built or executed.",
+    "<datadir>/zcode/received. Use require_pq:true to require SLH-DSA; "
+    "confirmation of a sealed share requires its trust_pq_signer fingerprint.",
     ZCL_COMMAND_RESULT_BUDGET,
     "zcode,package,bundle,share,file,receive,trust,fingerprint,friend,fork",
     "zcl.zcode_package_bundle_receive.input.v1",
     "zcl.zcode_package_bundle_receive.v1",
-    "file,destination,datadir,trust_publisher,trust_root,day,plan_id,confirm",
+    "file,destination,datadir,trust_publisher,trust_root,day,plan_id,confirm,require_pq,trust_pq_signer",
     "file,destination",
     "z23 zcode package bundle receive --input='{\"file\":\"/tmp/skycombat.z23share\",\"destination\":\"/tmp/skycombat-from-a-friend\"}'",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,

@@ -13,10 +13,11 @@
  * recipe root, every chunk) before anything is kept.
  *
  * Layout, little-endian:
- *   "Z23SHARE" | u32 version (1)
+ *   "Z23SHARE" | u32 version (1 or 2)
  *   | u32 len | release wire | u32 len | manifest wire | u32 len | recipe wire
  *   | 32-byte ZVCS tree root | u32 len | source bundle wire
- * and nothing after it.
+ * Version 1 ends there. Version 2 appends the app_bundle_pq share seal,
+ * which authenticates every preceding byte, including the version.
  *
  * Receive trust record: the friend's one-time confirmation of a publisher
  * fingerprint and an exact package root, written only by the owner-only
@@ -40,6 +41,7 @@
 #define ZCL_NATIVE_ZCODE_PACKAGE_BUNDLE_H
 
 #include "command/native_command.h"
+#include "vcs/app_bundle_pq.h"
 #include "vcs/package_share.h"
 
 #include <stdbool.h>
@@ -67,6 +69,11 @@ bool zcl_package_bundle_write(const char *output, const char *copy_dir,
                               const uint8_t tree[32],
                               const struct zcl_package_bundle_wires *wires,
                               struct zcl_command_reply *reply);
+bool zcl_package_bundle_write_pq(const char *output, const char *copy_dir,
+                                const uint8_t tree[32],
+                                const struct zcl_package_bundle_wires *wires,
+                                const uint8_t secret[appb_secret_size],
+                                struct zcl_command_reply *reply);
 
 /* Read the receive trust record for (copy_root, release_id) under datadir.
  * True only when the record exists, parses exactly and names both keys. */

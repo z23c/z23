@@ -13,6 +13,7 @@
 
 #define ZCL_PACKAGE_BUNDLE_MAGIC "Z23SHARE"
 #define ZCL_PACKAGE_BUNDLE_VERSION 1u
+#define ZCL_PACKAGE_BUNDLE_PQ_VERSION 2u
 #define VCS_PACKAGE_SHARE_PATH_MAX 4400
 struct zcl_package_bundle_wires {
     const uint8_t *release; size_t release_len;
@@ -25,6 +26,8 @@ struct vcs_package_share {
     const uint8_t *source; size_t source_len;
     struct vcs_package_release release;
     uint8_t release_id[32];
+    bool pq_verified;
+    uint8_t pq_fingerprint[32];
     struct vcs_package_manifest manifest;
     struct vcs_package_recipe recipe;
     bool parsed, loaded, source_checked;

@@ -13,6 +13,7 @@
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "base/cleanse.h"
 #include "chain/chainparams.h"
 #include "command/native_command.h"
 #include "command/native_zcode_package_bundle.h"
@@ -23,8 +24,11 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "mcp/mcp_policy.h"
+#include "platform/private_file.h"
 #include "plugin/plugin_dist.h"
 #include "plugin/plugin_pack.h"
+#include "sha3/sha3.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_release.h"
 #include "vcs/bundle_carry.h"
@@ -1082,6 +1086,180 @@ static int zpb_build_form_modes(const struct zpb_world *w)
     return failures;
 }
 
+static bool zpb_pq_fixture(const char *path, char fingerprint[65])
+{
+    const uint8_t seed[72] = {3};
+    uint8_t pk[appb_key_size], sk[appb_secret_size], digest[32];
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed,
+        sizeof seed, pk, sizeof pk, sk, sizeof sk) == ZCL_SLHDSA_OK &&
+        platform_private_file_create(path, &file) &&
+        platform_private_file_write_at(&file, sk, sizeof sk, 0);
+    platform_private_file_close(&file);
+    memory_cleanse(sk, sizeof sk);
+    if (ok) {
+        const uint8_t domain[] = "Z23AB.v1/publisher";
+        struct sha3_256_ctx ctx;
+        sha3_256_init(&ctx);
+        sha3_256_write(&ctx, domain, sizeof domain - 1);
+        sha3_256_write(&ctx, pk, sizeof pk);
+        sha3_256_finalize(&ctx, digest);
+        zcl_hex_encode(digest, sizeof digest, fingerprint);
+    }
+    return ok;
+}
+
+static bool zpb_pq_reply(const struct zpb_leaf *l, const char *fingerprint)
+{
+    const struct json_value *verified = json_get(&l->out.data, "pq_verified");
+    return verified && verified->type == JSON_BOOL && json_get_bool(verified) &&
+           strcmp(zpb_get(l, "pq_signer_fingerprint"), fingerprint) == 0;
+}
+
+static bool zpb_pq_refuses(const struct zpb_world *w, const char *file, bool require)
+{
+    const char *const paths[] = {"zcode.package.bundle.verify",
+                                 "zcode.package.bundle.receive"};
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        struct zpb_leaf l;
+        if (i)
+            zpb_receive_input(&l, file, w->bob_datadir, w->bob_copy);
+        else {
+            zpb_open(&l);
+            (void)json_push_kv_str(&l.in, "file", file);
+        }
+        (void)json_push_kv_bool(&l.in, "require_pq", require);
+        bool ok = zpb_exec(paths[i], &l) && zpb_refusal(&l, "BUNDLE_REFUSED");
+        zpb_close(&l);
+        if (!ok) return false;
+    }
+    struct stat st;
+    return stat(w->bob_copy, &st) != 0;
+}
+
+static size_t zpb_pq_root_offset(const struct vcs_package_share *s, const uint8_t *bytes)
+{
+    for (size_t i = 0; i + 32 <= s->wires.release_len; ++i)
+        if (!memcmp(s->wires.release + i, s->release.package_root, 32))
+            return (size_t)(s->wires.release + i - bytes);
+    return 0;
+}
+
+static bool zpb_pq_tamper_bytes(const struct zpb_world *w, uint8_t *bytes,
+                                size_t len, const char *bad)
+{
+    struct vcs_package_share s;
+    const char *reason = NULL;
+    bool loaded = vcs_package_share_load(&s, bytes, len, &reason);
+    if (!loaded) {
+        vcs_package_share_cleanup(&s);
+        return false;
+    }
+    size_t prefix = len - appb_share_seal_size;
+    size_t offsets[] = {(size_t)(s.source - bytes) + s.source_len - 1,
+                        zpb_pq_root_offset(&s, bytes), prefix, len - 1};
+    vcs_package_share_cleanup(&s);
+    if (!offsets[1]) return false;
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        bytes[offsets[i]] ^= 1;
+        bool ok = zpb_write_fixture(bad, bytes, len) && zpb_pq_refuses(w, bad, false);
+        bytes[offsets[i]] ^= 1;
+        if (!ok) return false;
+    }
+    if (!zpb_write_fixture(bad, bytes, prefix) || !zpb_pq_refuses(w, bad, false))
+        return false;
+    bytes[8] = ZCL_PACKAGE_BUNDLE_VERSION;
+    return zpb_write_fixture(bad, bytes, prefix) && zpb_pq_refuses(w, bad, true);
+}
+
+static bool zpb_pq_tamper(const struct zpb_world *w)
+{
+    char bad[700];
+    (void)snprintf(bad, sizeof bad, "%s/tampered.z23share", w->root);
+    size_t len = 0;
+    uint8_t *bytes = zcl_native_source_bundle_read(w->share_file, &len);
+    bool ok = bytes && zpb_pq_tamper_bytes(w, bytes, len, bad);
+    free(bytes);
+    return ok;
+}
+
+static bool zpb_pq_receive(const struct zpb_world *w, const char *fingerprint)
+{
+    struct zpb_leaf l;
+    zpb_receive_input(&l, w->share_file, w->bob_datadir, w->bob_copy);
+    (void)json_push_kv_bool(&l.in, "require_pq", true);
+    (void)json_push_kv_str(&l.in, "trust_publisher", w->fingerprint);
+    (void)json_push_kv_str(&l.in, "trust_root", w->shared_package);
+    (void)json_push_kv_str(&l.in, "trust_pq_signer", fingerprint);
+    bool ok = zpb_plan_confirm("zcode.package.bundle.receive", &l) &&
+              zpb_pq_reply(&l, fingerprint) && zpb_source_is_two(w->bob_copy);
+    zpb_close(&l);
+    return ok;
+}
+
+static bool zpb_pq_refuses_unpinned(const struct zpb_world *w)
+{
+    struct zpb_leaf l;
+    zpb_receive_input(&l, w->share_file, w->bob_datadir, w->bob_copy);
+    bool planned = zpb_pass("zcode.package.bundle.receive", &l);
+    char plan[65];
+    (void)snprintf(plan, sizeof plan, "%s", zpb_get(&l, "plan_id"));
+    zpb_close(&l);
+    if (!planned) return false;
+    const char *const pins[] = {NULL, "wrong"};
+    for (size_t i = 0; i < sizeof pins / sizeof pins[0]; ++i) {
+        zpb_receive_input(&l, w->share_file, w->bob_datadir, w->bob_copy);
+        (void)json_push_kv_str(&l.in, "plan_id", plan);
+        (void)json_push_kv_bool(&l.in, "confirm", true);
+        (void)json_push_kv_str(&l.in, "trust_publisher", w->fingerprint);
+        (void)json_push_kv_str(&l.in, "trust_root", w->shared_package);
+        if (pins[i]) (void)json_push_kv_str(&l.in, "trust_pq_signer", pins[i]);
+        bool ok = zpb_exec("zcode.package.bundle.receive", &l) &&
+                  zpb_refusal(&l, "TRUST_MISMATCH");
+        zpb_close(&l);
+        if (!ok) return false;
+    }
+    struct stat st;
+    return stat(w->bob_copy, &st) != 0;
+}
+
+static int zpb_pq_journey(void)
+{
+    int failures = 0;
+    struct zpb_world w = {0};
+    TEST("zcode package bundle: SLH-DSA sign, verify, tamper refusal and receive") {
+        struct zpb_leaf l;
+        char key[700], fingerprint[65];
+        ASSERT(zpb_world_init(&w));
+        (void)snprintf(key, sizeof key, "%s/publisher.pq", w.alice_home);
+        ASSERT(zpb_pq_fixture(key, fingerprint));
+        ASSERT(zpb_sign_input(&l, &w));
+        ASSERT(json_push_kv_str(&l.in, "pq_key_file", key));
+        ASSERT(zpb_plan_confirm("zcode.package.bundle.sign", &l));
+        ASSERT_STR_EQ(zpb_get(&l, "pq_signer_fingerprint"), fingerprint);
+        (void)snprintf(w.fingerprint, sizeof w.fingerprint, "%s",
+                       zpb_get(&l, "publisher_fingerprint"));
+        (void)snprintf(w.shared_package, sizeof w.shared_package, "%s",
+                       zpb_get(&l, "package_root"));
+        zpb_close(&l);
+        ASSERT(zpb_as(w.bob_home));
+        zpb_open(&l);
+        ASSERT(json_push_kv_str(&l.in, "file", w.share_file));
+        ASSERT(json_push_kv_bool(&l.in, "require_pq", true));
+        ASSERT(zpb_pass("zcode.package.bundle.verify", &l));
+        ASSERT(zpb_pq_reply(&l, fingerprint));
+        zpb_close(&l);
+        ASSERT(zpb_pq_tamper(&w));
+        ASSERT(zpb_pq_refuses_unpinned(&w));
+        ASSERT(zpb_pq_receive(&w, fingerprint));
+        PASS();
+    } _test_next:;
+    if (w.saved_home[0]) (void)setenv("HOME", w.saved_home, 1);
+    if (!failures) (void)test_rm_rf_recursive(w.root);
+    return failures;
+}
+
 int test_zcode_package_bundle(void)
 {
     int failures = 0;
@@ -1103,6 +1281,7 @@ int test_zcode_package_bundle(void)
         failures += zpb_flipped_refused(&w);
         failures += zpb_selected_bundle(&w);
         failures += zpb_build_form_modes(&w);
+        failures += zpb_pq_journey();
     }
     if (w.saved_home[0])
         (void)setenv("HOME", w.saved_home, 1);

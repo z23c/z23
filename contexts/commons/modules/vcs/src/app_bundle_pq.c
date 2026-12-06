@@ -291,6 +291,15 @@ enum appb_status appb_decode(const uint8_t *wire, size_t n,
     return st;
 }
 
+void appb_publisher_fingerprint(const uint8_t key[appb_key_size],
+                                uint8_t fingerprint[32])
+{
+    uint8_t identity[sizeof appb_domain - 1 + appb_key_size];
+    memcpy(identity, appb_domain, sizeof appb_domain - 1);
+    memcpy(identity + sizeof appb_domain - 1, key, appb_key_size);
+    zcl_sha3_256(identity, sizeof identity, fingerprint);
+}
+
 enum appb_status appb_authenticate_manifest(const uint8_t *wire, size_t n,
     const uint8_t *pin, size_t k, struct appb_manifest *out)
 {
@@ -302,10 +311,8 @@ enum appb_status appb_authenticate_manifest(const uint8_t *wire, size_t n,
     enum appb_status st = appb_decode(wire, n, &m);
     if (st != appb_ok) return st;
 
-    uint8_t identity[sizeof appb_domain - 1 + appb_key_size], digest[32];
-    memcpy(identity, appb_domain, sizeof appb_domain - 1);
-    memcpy(identity + sizeof appb_domain - 1, m.publisher, sizeof m.publisher);
-    zcl_sha3_256(identity, sizeof identity, digest);
+    uint8_t digest[32];
+    appb_publisher_fingerprint(m.publisher, digest);
     if (memcmp(pin, digest, sizeof digest)) return appb_pin;
 
     size_t prefix = n - appb_sig_size;
@@ -315,6 +322,39 @@ enum appb_status appb_authenticate_manifest(const uint8_t *wire, size_t n,
         != ZCL_SLHDSA_OK) return appb_signature;
     *out = m;
     return appb_ok;
+}
+
+static const char appb_share_domain[] = "z23.app-bundle-share.v2";
+
+bool appb_share_verify(const uint8_t *wire, size_t len, uint8_t fingerprint[32])
+{
+    if (!wire || !fingerprint || len <= appb_share_seal_size ||
+        appb_overlap(wire, len, fingerprint, 32))
+        return false;
+    size_t prefix = len - appb_share_seal_size;
+    const uint8_t *key = wire + prefix;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            appb_share_domain, wire, prefix, key, appb_key_size,
+            key + appb_key_size, appb_sig_size))
+        return false;
+    appb_publisher_fingerprint(key, fingerprint);
+    return true;
+}
+
+bool appb_share_seal(uint8_t *wire, size_t len,
+                    const uint8_t secret[appb_secret_size])
+{
+    if (!wire || !secret || len <= appb_share_seal_size ||
+        appb_overlap(wire, len, secret, appb_secret_size))
+        return false;
+    size_t prefix = len - appb_share_seal_size, sig_len = 0;
+    uint8_t *key = wire + prefix;
+    uint8_t fingerprint[32];
+    memcpy(key, secret + appb_secret_size - appb_key_size, appb_key_size);
+    return zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+               appb_share_domain, wire, prefix, secret, appb_secret_size,
+               key + appb_key_size, appb_sig_size, &sig_len) &&
+           sig_len == appb_sig_size && appb_share_verify(wire, len, fingerprint);
 }
 
 /* S344: bounded reproduction assertions, separate from manifest signatures. */
