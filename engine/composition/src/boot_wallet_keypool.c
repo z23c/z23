@@ -54,7 +54,22 @@ void boot_wallet_top_up_legacy_keypool_or_exit(
     if (pre_open_key_rows <= 0 || wallet->key_pool_size != 0 ||
         wallet_lock_is_locked())
         return;
-    if (!wallet_top_up_key_pool(wallet, DEFAULT_KEYPOOL_SIZE)) {
+    size_t num_keys = wallet->keystore.num_keys;
+    size_t free_slots = num_keys < MAX_KEYSTORE_KEYS
+        ? (size_t)MAX_KEYSTORE_KEYS - num_keys : 0;
+    size_t target = free_slots < (size_t)DEFAULT_KEYPOOL_SIZE
+        ? free_slots : (size_t)DEFAULT_KEYPOOL_SIZE;
+    if (target == 0) {
+        fprintf(stderr, "WARNING: wallet restart keypool top-up skipped: "
+                "transparent keystore is full (%zu of %d keys).\n",
+                num_keys, MAX_KEYSTORE_KEYS);
+        return;
+    }
+    if (target < (size_t)DEFAULT_KEYPOOL_SIZE)
+        fprintf(stderr, "WARNING: wallet restart keypool top-up capped to "
+                "%zu available slot(s).\n", target);
+    if (!wallet_top_up_key_pool(wallet, (unsigned int)target)) {
+        wallet_key_pool_discard_unpersisted(wallet);
         fprintf(stderr, "FATAL: wallet keypool top-up failed during restart.\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "wallet_keypool_restart_topup_failed");

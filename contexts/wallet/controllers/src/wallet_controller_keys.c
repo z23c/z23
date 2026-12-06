@@ -558,16 +558,43 @@ static bool wallet_direct_keypool_needs_topup(struct wallet_rpc_context *ctx,
         wallet_key_pool_persisted_size(ctx->wallet) == 0;
 }
 
-/* Flush the just-topped-up keypool so no unpersisted address can be handed
- * out. With no database there is nothing to flush; `flush_out` receives the
- * flush result. */
-static bool wallet_direct_topup_flush_ok(struct wallet_rpc_context *ctx,
-                                         struct zcl_result *flush_out)
+/* Persist the legacy pool before any of its addresses can be handed out. */
+static bool wck_top_up_legacy_keypool(struct wallet_rpc_context *ctx,
+                                     char *err_out, size_t err_max)
 {
-    if (!ctx->wallet_db)
-        return true;
-    *flush_out = wallet_flush_from_context(ctx);
-    return flush_out->ok;
+    struct wallet *wallet = ctx->wallet;
+    zcl_mutex_lock(&wallet->keystore.cs);
+    size_t num_keys = wallet->keystore.num_keys;
+    zcl_mutex_unlock(&wallet->keystore.cs);
+    if (num_keys >= MAX_KEYSTORE_KEYS) {
+        (void)snprintf(err_out, err_max, "transparent keystore is full "
+                       "(%zu of %d keys); no unused receive addresses remain",
+                       num_keys, MAX_KEYSTORE_KEYS);
+        LOG_FAIL("wallet", "new_durable_address: transparent keystore full "
+                          "(%zu of %d keys)", num_keys, MAX_KEYSTORE_KEYS);
+    }
+
+    size_t free_slots = (size_t)MAX_KEYSTORE_KEYS - num_keys;
+    size_t target = free_slots < (size_t)DEFAULT_KEYPOOL_SIZE
+        ? free_slots : (size_t)DEFAULT_KEYPOOL_SIZE;
+    if (!wallet_top_up_key_pool(wallet, (unsigned int)target)) {
+        wallet_key_pool_discard_unpersisted(wallet);
+        (void)snprintf(err_out, err_max, "keypool top-up failed");
+        LOG_FAIL("wallet", "new_durable_address: keypool top-up failed");
+    }
+    int64_t pool_generation = wallet_key_pool_generation_ceiling(wallet);
+    struct zcl_result topup_flush = wallet_flush_from_context(ctx);
+    if (!topup_flush.ok) {
+        wallet_key_pool_discard_unpersisted(wallet);
+        (void)snprintf(err_out, err_max,
+            "wallet persistence failed. No unpersisted keypool "
+            "address was returned.");
+        LOG_FAIL("wallet", "new_durable_address: keypool durability failed "
+                          "(code=%d): %s",
+                 topup_flush.code, topup_flush.message);
+    }
+    wallet_key_pool_mark_persisted_through(wallet, pool_generation);
+    return true;
 }
 
 /* Undo a partial directly generated batch: drop the keys already added. */
@@ -710,28 +737,9 @@ bool wallet_direct_getnewaddresses(
     }
 
     bool direct_generated = wallet_has_hd(ctx->wallet);
-    if (wallet_direct_keypool_needs_topup(ctx, direct_generated)) {
-        if (!wallet_top_up_key_pool(ctx->wallet, DEFAULT_KEYPOOL_SIZE)) {
-            wallet_key_pool_discard_unpersisted(ctx->wallet);
-            (void)snprintf(err_out, err_max, "keypool top-up failed");
-            LOG_FAIL("wallet", "new_durable_address: keypool top-up failed");
-        }
-        int64_t pool_generation =
-            wallet_key_pool_generation_ceiling(ctx->wallet);
-        struct zcl_result topup_flush;
-        if (!wallet_direct_topup_flush_ok(ctx, &topup_flush)) {
-            wallet_key_pool_discard_unpersisted(ctx->wallet);
-            (void)snprintf(err_out, err_max,
-                "wallet persistence failed. No unpersisted keypool "
-                "address was returned.");
-            LOG_FAIL("wallet",
-                     "new_durable_address: keypool durability failed "
-                     "(code=%d): %s",
-                     topup_flush.code, topup_flush.message);
-        }
-        wallet_key_pool_mark_persisted_through(
-            ctx->wallet, pool_generation);
-    }
+    if (wallet_direct_keypool_needs_topup(ctx, direct_generated) &&
+        !wck_top_up_legacy_keypool(ctx, err_out, err_max))
+        return false; /* raw-return-ok: top-up failure already reported */
 
     struct key_id generated[WALLET_DIRECT_ADDRESS_BATCH_MAX];
     size_t generated_count = 0;

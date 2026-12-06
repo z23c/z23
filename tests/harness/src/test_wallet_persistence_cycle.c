@@ -10,6 +10,9 @@
  * wallet_sqlite_write_key_r, and wallet_sqlite_get_health. */
 
 #include "test/test_core.h"
+#include "config/boot_internal.h"
+#include "controllers/wallet_controller.h"
+#include "controllers/wallet_helpers.h"
 #include "wallet/wallet_sqlite.h"
 #include "wallet/wallet.h"
 #include "wallet/keystore.h"
@@ -290,6 +293,128 @@ static int test_keypool_membership_survives_restart(void)
         unlink(path);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+/* Use distinct, valid fixture scalars so the wallet really has this many
+ * historical keys, with an empty keypool like an upgraded legacy wallet. */
+static bool bwk_test_save_legacy_keys(struct wallet_sqlite *ws, size_t count)
+{
+    struct wallet *w = alloc_wallet();
+    if (!w)
+        return false;
+
+    bool ok = true;
+    for (size_t i = 1; i <= count; i++) {
+        struct privkey key = { .fValid = true, .fCompressed = true };
+        key.vch[30] = (uint8_t)(i >> 8);
+        key.vch[31] = (uint8_t)i;
+        if (!keystore_add_key(&w->keystore, &key)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok)
+        ok = wallet_sqlite_flush_r(ws, w).ok;
+    free_wallet(w);
+    return ok;
+}
+
+static int bwk_test_restart_at_capacity(size_t free_slots)
+{
+    int failures = 0;
+    struct wallet_sqlite ws = {0};
+    sqlite3 *db = NULL;
+    struct wallet *loaded = NULL;
+    struct wallet *readback = NULL;
+    TEST(free_slots ? "wallet restart: persists all 95 available keypool slots"
+                    : "wallet restart: boots with a full transparent keystore") {
+        clear_passphrase();
+        db = open_fixture_db(":memory:", true);
+        ASSERT(db);
+        ASSERT(wallet_sqlite_open_r(&ws, db).ok);
+        size_t historical_keys = (size_t)MAX_KEYSTORE_KEYS - free_slots;
+        ASSERT(bwk_test_save_legacy_keys(&ws, historical_keys));
+        loaded = alloc_wallet();
+        readback = alloc_wallet();
+        ASSERT(loaded && readback);
+        ASSERT(wallet_sqlite_read_keys_r(&ws, loaded).ok);
+        ASSERT(wallet_sqlite_read_keypool_r(&ws, loaded).ok);
+        ASSERT_EQ(loaded->keystore.num_keys, historical_keys);
+        ASSERT_EQ(loaded->key_pool_size, 0);
+        sqlite3_int64 changes = sqlite3_total_changes64(db);
+
+        boot_wallet_top_up_legacy_keypool_or_exit((int64_t)historical_keys,
+                                                 &ws, loaded);
+        if (free_slots == 0)
+            ASSERT_EQ(sqlite3_total_changes64(db), changes);
+        ASSERT_EQ(loaded->keystore.num_keys, MAX_KEYSTORE_KEYS);
+        ASSERT_EQ(loaded->key_pool_size, free_slots);
+        ASSERT_EQ(wallet_key_pool_persisted_size(loaded), free_slots);
+        ASSERT(wallet_sqlite_read_keys_r(&ws, readback).ok);
+        ASSERT_EQ(readback->keystore.num_keys, MAX_KEYSTORE_KEYS);
+        ASSERT(wallet_sqlite_read_keypool_r(&ws, readback).ok);
+        ASSERT_EQ(wallet_key_pool_persisted_size(readback), free_slots);
+        PASS();
+    } _test_next:;
+    free_wallet(readback);
+    free_wallet(loaded);
+    wallet_sqlite_close(&ws);
+    sqlite3_close(db);
+    return failures;
+}
+
+static bool wck_test_issue_remaining_addresses(struct wallet *w)
+{
+    char addresses[3][WALLET_DIRECT_ADDRESS_MAX];
+    char err[256];
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        if (!wallet_direct_getnewaddress(addresses[i], sizeof(addresses[i]),
+                                         err, sizeof(err)) ||
+            addresses[i][0] == '\0' ||
+            wallet_key_pool_persisted_size(w) != 2 - i)
+            return false;
+        for (size_t j = 0; j < i; j++)
+            if (strcmp(addresses[i], addresses[j]) == 0)
+                return false;
+    }
+    char exhausted[WALLET_DIRECT_ADDRESS_MAX];
+    return !wallet_direct_getnewaddress(exhausted, sizeof(exhausted),
+                                        err, sizeof(err)) &&
+           exhausted[0] == '\0' &&
+           strstr(err, "transparent keystore is full") != NULL;
+}
+
+static int wck_test_getnewaddress_at_capacity(void)
+{
+    int failures = 0;
+    struct wallet_sqlite ws = {0};
+    sqlite3 *db = NULL;
+    struct wallet *w = NULL;
+    struct wallet_rpc_context saved = g_wallet_ctx;
+    TEST("getnewaddress: issues the last three legacy addresses at capacity") {
+        clear_passphrase();
+        db = open_fixture_db(":memory:", true);
+        ASSERT(db);
+        ASSERT(wallet_sqlite_open_r(&ws, db).ok);
+        ASSERT(bwk_test_save_legacy_keys(&ws, MAX_KEYSTORE_KEYS - 3));
+        w = alloc_wallet();
+        ASSERT(w);
+        ASSERT(wallet_sqlite_read_keys_r(&ws, w).ok);
+        ASSERT_EQ(w->keystore.num_keys, MAX_KEYSTORE_KEYS - 3);
+        ASSERT_EQ(w->key_pool_size, 0);
+
+        g_wallet_ctx = (struct wallet_rpc_context){ .wallet = w, .wallet_db = &ws };
+        ASSERT(wck_test_issue_remaining_addresses(w));
+        ASSERT_EQ(w->keystore.num_keys, MAX_KEYSTORE_KEYS);
+        ASSERT_EQ(wallet_sqlite_get_health(&ws, MAX_KEYSTORE_KEYS).row_count,
+                  MAX_KEYSTORE_KEYS);
+        PASS();
+    } _test_next:;
+    g_wallet_ctx = saved;
+    free_wallet(w);
+    wallet_sqlite_close(&ws);
+    sqlite3_close(db);
     return failures;
 }
 
@@ -1054,6 +1179,9 @@ int test_wallet_persistence_cycle(void)
     failures += test_self_test_passes();
     failures += test_write_then_reopen_preserves_keys();
     failures += test_keypool_membership_survives_restart();
+    failures += bwk_test_restart_at_capacity(95);
+    failures += bwk_test_restart_at_capacity(0);
+    failures += wck_test_getnewaddress_at_capacity();
     failures += test_flush_retries_under_write_lock();
     failures += test_flush_retries_under_same_connection_tx();
     failures += test_flush_waits_out_transient_lock();
