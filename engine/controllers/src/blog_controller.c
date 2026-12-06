@@ -243,7 +243,8 @@ size_t blog_build_node_announce(uint8_t *out, size_t out_len,
 
     /* Append hostname as additional pushdata */
     size_t hlen = strlen(onion_hostname);
-    if (slp_len + 1 + hlen > out_len) return slp_len;
+    /* The length prefix is one byte; a longer hostname would wrap it. */
+    if (hlen > 255 || slp_len + 1 + hlen > out_len) return slp_len;
     out[slp_len] = (uint8_t)hlen;
     memcpy(out + slp_len + 1, onion_hostname, hlen);
     return slp_len + 1 + hlen;
@@ -357,11 +358,13 @@ static int blog_discover_onion_peers_wallet(const char *datadir,
 
     int found = 0;
     int row_count = db_wallet_tx_recent_raw(&ndb, rows, max);
-    for (int ri = 0; ri < row_count && found < (int)max; ++ri) {
+    for (int ri = 0; ri < row_count; ++ri) {
         const uint8_t *raw = rows[ri].raw_tx;
         int raw_len = (int)rows[ri].raw_tx_len;
         int height = rows[ri].block_height;
-        if (!raw || raw_len < 10) {
+        /* Every returned row owns a buffer; keep looping after the slate is
+         * full so the remaining rows are freed, not leaked. */
+        if (found >= (int)max || !raw || raw_len < 10) {
             db_wallet_tx_raw_view_free(&rows[ri]);
             continue;
         }
@@ -543,6 +546,13 @@ bool blog_auto_announce_onion(const char *datadir, const char *onion_address)
     }
 
     memset(&ann, 0, sizeof(ann));
+    /* snprintf/hex truncation would persist a different address or a cut
+     * script and still report success. */
+    if (strlen(onion_address) >= sizeof(ann.onion_address) ||
+        slen * 2 >= sizeof(ann.script_hex)) {
+        node_db_close(&ndb);
+        LOG_FAIL("blog", "auto_announce_onion: address or script too long for %s", onion_address);
+    }
     snprintf(ann.onion_address, sizeof(ann.onion_address), "%s", onion_address);
     blog_script_hex(script, slen, ann.script_hex, sizeof(ann.script_hex));
 

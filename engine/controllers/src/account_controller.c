@@ -121,9 +121,15 @@ void zcl_native_handle_auth_verify(const struct zcl_command_request *request,
     const char *server = json_get_str_or(in, "server", "zclassic23");
     const char *pubkey = json_get_str_or(in, "pubkey", NULL);
 
+    /* ParseHex stops silently at the first bad digit or when the buffer is
+     * full, so a malformed or oversized signature would verify as a
+     * truncated prefix. Demand strict even-length hex that fits whole. */
     uint8_t sig[128];
-    size_t sig_len = ParseHex(sig_hex, sig, sizeof(sig));
-    if (sig_len == 0) {
+    size_t sig_hex_len = strlen(sig_hex);
+    size_t sig_len = 0;
+    if (sig_hex_len <= 2 * sizeof(sig) && IsHex(sig_hex))
+        sig_len = ParseHex(sig_hex, sig, sizeof(sig));
+    if (sig_len == 0 || sig_len * 2 != sig_hex_len) {
         acc_fail(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_SIGNATURE_HEX",
                  "signature is not valid hex", "signature");
         return;
@@ -231,6 +237,22 @@ void zcl_native_handle_account_whoami(const struct zcl_command_request *request,
 }
 
 /* ── account.add ────────────────────────────────────────────────────── */
+static bool acc_parse_key_kind(const struct json_value *in,
+                               enum principal_key_kind *out)
+{
+    *out = PRINCIPAL_KEY_SECP256K1;
+    const struct json_value *kk = json_get(in, "key_kind");
+    if (!kk)
+        return true;
+    if (kk->type != JSON_INT)
+        return false;
+    int64_t val = json_get_int(kk);
+    if (val < 0 || val > 1)
+        return false;
+    *out = (enum principal_key_kind)val;
+    return true;
+}
+
 void zcl_native_handle_account_add(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
@@ -249,6 +271,24 @@ void zcl_native_handle_account_add(const struct zcl_command_request *request,
                  "role must be guest|member|operator|owner", role_s);
         return;
     }
+    /* snprintf below would silently truncate an over-long address or pubkey
+     * into a different identity; refuse instead. */
+    if (strlen(address) > PRINCIPAL_ADDRESS_MAX ||
+        strlen(pubkey) > PRINCIPAL_PUBKEY_HEX_MAX) {
+        acc_fail(reply, ZCL_COMMAND_EXIT_INVALID, "ARG_TOO_LONG",
+                 "address or pubkey exceeds the maximum length",
+                 "account.add");
+        return;
+    }
+    /* json ints are 64-bit and json_get_int coerces non-ints to 0/truncated;
+     * require an explicit JSON integer in [0, 1] when key_kind is present. */
+    enum principal_key_kind key_kind = (enum principal_key_kind)0;
+    if (!acc_parse_key_kind(in, &key_kind)) {
+        acc_fail(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_KEY_KIND",
+                 "key_kind must be 0 (secp256k1) or 1 (ed25519)",
+                 "key_kind");
+        return;
+    }
     struct node_db *ndb = acc_db(reply);
     if (!ndb)
         return;
@@ -262,8 +302,7 @@ void zcl_native_handle_account_add(const struct zcl_command_request *request,
     }
     (void)snprintf(p.pubkey_hex, sizeof(p.pubkey_hex), "%s", pubkey);
     p.role = role;
-    p.key_kind = (enum principal_key_kind)json_get_int_or(in, "key_kind",
-                                                          PRINCIPAL_KEY_SECP256K1);
+    p.key_kind = (enum principal_key_kind)key_kind;
     if (!db_principal_save(ndb, &p)) {
         acc_fail(reply, ZCL_COMMAND_EXIT_FAILED, "SAVE_FAILED",
                  "principal did not validate or persist", address);

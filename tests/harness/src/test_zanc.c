@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <limits.h>
 
 static int zanc_model_bounds_failures(void)
@@ -432,6 +433,45 @@ static int zanc_rpc_verify_hit_miss_failures(struct rpc_table *t,
     return failures;
 }
 
+/* Hardening regressions: non-string hash_type and FIFO file paths. */
+static int zanc_rpc_hardening_failures(struct rpc_table *t, const char *hex)
+{
+    int failures = 0;
+    {
+        struct json_value obj = {0}, r = {0};
+        json_set_object(&obj);
+        json_push_kv_str(&obj, "digest", hex);
+        json_push_kv_int(&obj, "hash_type", 1);
+        printf("anchor_publish: reject non-string hash_type... ");
+        bool ok = call_anchor_obj(t, "anchor_publish", &obj, &r);
+        if (!ok) printf("OK\n");
+        else { printf("FAIL\n"); failures++; }
+        json_free(&obj); json_free(&r);
+    }
+    
+#if !defined(_WIN32)
+    /* verify: a FIFO path must fail fast, never block the RPC */
+    {
+        char dir[256], fifo[300];
+        test_make_tmpdir(dir, sizeof(dir), "zanc", "fifo");
+        snprintf(fifo, sizeof(fifo), "%s/f", dir);
+        struct json_value obj = {0}, r = {0};
+        json_set_object(&obj);
+        json_push_kv_str(&obj, "file", fifo);
+        bool made = mkfifo(fifo, 0600) == 0;
+        printf("anchor_verify: FIFO is refused without blocking... ");
+        bool ok = made && !call_anchor_obj(t, "anchor_verify",
+                                           &obj, &r);
+        if (made) unlink(fifo);
+        test_cleanup_tmpdir(dir);
+        if (ok) printf("OK\n");
+        else { printf("FAIL\n"); failures++; }
+        json_free(&obj); json_free(&r);
+    }
+#endif
+    return failures;
+}
+
 static int zanc_rpc_surface_failures(void)
 {
     int failures = 0;
@@ -500,6 +540,9 @@ static int zanc_rpc_surface_failures(void)
                 else { printf("FAIL\n"); failures++; }
                 json_free(&obj); json_free(&r);
             }
+
+            failures += zanc_rpc_hardening_failures(&t, hex);
+
 
             rpc_anchor_set_state(NULL);
             sqlite3_close(db);

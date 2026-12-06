@@ -5,6 +5,7 @@
 #include "test/test_core.h"
 #include "net/p2p_game.h"
 #include "controllers/game_controller.h"
+#include "test/app_seed_fixture.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -378,9 +379,66 @@ done:
     return failures;
 }
 
+/* Account RPC input validation: every refusal below fires before the node
+ * database is consulted, so no fixture database is needed. */
+static bool acct_refused(const char *path, const char *k1, const char *v1,
+                         const char *k2, const char *v2, const char *k3,
+                         const char *v3, int64_t kind, const char *code)
+{
+    struct asf_leaf l;
+    asf_open(&l);
+    json_push_kv_str(&l.in, k1, v1);
+    json_push_kv_str(&l.in, k2, v2);
+    json_push_kv_str(&l.in, k3, v3);
+    if (kind >= 0)
+        json_push_kv_int(&l.in, "key_kind", kind);
+    /* Run the handler directly: the point is its own validation, not the
+     * registry input contract in front of it. */
+    const struct zcl_command_spec *spec = asf_spec(path);
+    bool ok = spec && spec->handler;
+    if (ok) {
+        l.req.spec = spec;
+        l.req.input = &l.in;
+        l.req.invoked_name = spec->path;
+        spec->handler(&l.req, &l.out);
+        ok = asf_refusal(&l, code);
+    }
+    asf_close(&l);
+    return ok;
+}
+
+static int test_account_input_validation(void)
+{
+    char long_addr[200], long_key[200], big_sig[300];
+    memset(long_addr, 'a', sizeof(long_addr) - 1);
+    long_addr[sizeof(long_addr) - 1] = '\0';
+    memset(long_key, 'b', sizeof(long_key) - 1);
+    long_key[sizeof(long_key) - 1] = '\0';
+    memset(big_sig, 'a', sizeof(big_sig) - 1);
+    big_sig[sizeof(big_sig) - 1] = '\0';
+
+    bool ok = acct_refused("app.auth.verify", "address", "t1x", "nonce", "n",
+                           "signature", "aabbzz", -1, "BAD_SIGNATURE_HEX");
+    ok = ok && acct_refused("app.auth.verify", "address", "t1x", "nonce", "n",
+                            "signature", "aabbc", -1, "BAD_SIGNATURE_HEX");
+    ok = ok && acct_refused("app.auth.verify", "address", "t1x", "nonce", "n",
+                            "signature", big_sig, -1, "BAD_SIGNATURE_HEX");
+    ok = ok && acct_refused("app.account.add", "address", long_addr, "pubkey",
+                            "02ab", "role", "member", -1, "ARG_TOO_LONG");
+    ok = ok && acct_refused("app.account.add", "address", "t1x", "pubkey",
+                            long_key, "role", "member", -1, "ARG_TOO_LONG");
+    ok = ok && acct_refused("app.account.add", "address", "t1x", "pubkey", "02ab",
+                            "role", "member", 4294967296LL, "BAD_KEY_KIND");
+    printf("account: bad sig hex, long args, wrapped key_kind refused... %s\n",
+           ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_game(void)
 {
     int failures = 0;
+
+    failures += test_account_input_validation();
 
     failures += test_peer_latency_samples();
     failures += test_ttt_init_and_valid_move();

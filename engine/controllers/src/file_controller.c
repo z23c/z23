@@ -15,6 +15,7 @@
 #include "crypto/sha3.h"
 #include "encoding/utilstrencodings.h"
 #include "json/json.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -670,7 +671,10 @@ static bool file_chunk_fetch(const struct file_chunk *chunk,
     FILE *f = fopen(path, "rb");
     if (!f) LOG_FAIL("file", "chunk_read: cannot open %s", path);
 
-    if (fseek(f, (long)chunk->offset, SEEK_SET) != 0) {
+    /* fseek takes a long (32-bit on Win32): a larger offset would wrap and
+     * read the wrong bytes instead of failing. */
+    if (chunk->offset > (uint64_t)LONG_MAX ||
+        fseek(f, (long)chunk->offset, SEEK_SET) != 0) {
         fclose(f);
         LOG_FAIL("file", "chunk_read: fseek to offset %llu failed in %s", (unsigned long long)chunk->offset, path);
     }

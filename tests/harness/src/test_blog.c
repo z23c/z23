@@ -938,6 +938,18 @@ static bool test_blog_announce_rejects_invalid(void)
     ok = ok && !blog_auto_announce_onion(dir, NULL);
     ok = ok && !blog_auto_announce_onion(dir, "");
     ok = ok && !blog_auto_announce_onion(dir, "no_suffix");
+    /* An address past the 127-byte column must be refused, not truncated. */
+    char longaddr[300];
+    memset(longaddr, 'a', sizeof(longaddr) - 7);
+    memcpy(longaddr + sizeof(longaddr) - 7, ".onion", 7);
+    ok = ok && !blog_auto_announce_onion(dir, longaddr);
+    /* A hostname over 255 bytes would wrap the one-byte push length: the
+     * builder must emit the SEND alone, identical to the no-host form. */
+    uint8_t big[1024], plain[1024];
+    uint8_t tid[32] = {0};
+    size_t with_host = blog_build_node_announce(big, sizeof(big), tid, longaddr);
+    size_t no_host = blog_build_node_announce(plain, sizeof(plain), tid, NULL);
+    ok = ok && with_host == no_host && no_host > 0;
     test_cleanup_tmpdir(dir);
     return ok;
 }

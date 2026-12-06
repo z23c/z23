@@ -24,6 +24,7 @@
 #include "platform/os_proc.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -65,18 +66,21 @@ void rpc_anchor_set_wallet(struct wallet *w, struct tx_mempool *mp,
 
 /* Read a string field: params[0] as a JSON object {key: ...} (the --input
  * form) if present, else the positional arg at idx. Returns NULL if absent. */
-static const char *anchor_str_field(const struct json_value *params,
-                                    size_t idx, const char *key)
+static const struct json_value *anchor_raw_field(const struct json_value *params,
+                                                 size_t idx, const char *key)
 {
     if (!params) return NULL;
     const struct json_value *p0 = json_size(params) > 0 ? json_at(params, 0)
                                                         : NULL;
-    if (p0 && p0->type == JSON_OBJ) {
-        const struct json_value *v = json_get(p0, key);
-        return (v && v->type == JSON_STR) ? json_get_str(v) : NULL;
-    }
-    const struct json_value *v = json_size(params) > idx ? json_at(params, idx)
-                                                         : NULL;
+    if (p0 && p0->type == JSON_OBJ)
+        return json_get(p0, key);
+    return json_size(params) > idx ? json_at(params, idx) : NULL;
+}
+
+static const char *anchor_str_field(const struct json_value *params,
+                                    size_t idx, const char *key)
+{
+    const struct json_value *v = anchor_raw_field(params, idx, key);
     return (v && v->type == JSON_STR) ? json_get_str(v) : NULL;
 }
 
@@ -178,7 +182,15 @@ static bool hash_file(const char *path, uint8_t sha2[32], uint8_t sha3[32])
     int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
     if (fd < 0) CloseHandle(handle);
 #else
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* O_NONBLOCK keeps open() on a FIFO from hanging the RPC thread; the
+     * fstat below then refuses anything but a regular file. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat file_st;
+    if (fd >= 0 && (fstat(fd, &file_st) != 0 || !S_ISREG(file_st.st_mode))) {
+        close(fd);
+        LOG_RETURN(false, "zanc", "hash_file: %s is not a regular file",
+                   path);
+    }
 #endif
     if (fd < 0)
         LOG_RETURN(false, "zanc", "hash_file: open %s failed: %s",
@@ -253,6 +265,11 @@ static void emit_lookup(uint8_t hash_type, const uint8_t digest[32],
  * given, the documented SHA3-256 default otherwise. */
 static uint8_t anchor_publish_hash_type(const struct json_value *params)
 {
+    /* A present but non-string hash_type (e.g. 1) must not silently fall
+     * back to SHA3 and anchor the wrong digest family. */
+    const struct json_value *raw = anchor_raw_field(params, 3, "hash_type");
+    if (raw && raw->type != JSON_STR && raw->type != JSON_NULL)
+        return 0;
     const char *ht_str = anchor_str_field(params, 3, "hash_type");
     return ht_str ? parse_hash_type(ht_str) : ZANC_HASH_SHA3_256;
 }
