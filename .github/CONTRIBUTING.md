@@ -197,8 +197,12 @@ refuses every ref except `main`, and only the maintainers' land queue publishes
 `main`.
 
 Make the change exactly one commit ahead of `origin/main` (rebase and squash
-first if needed). Public volunteers do not need private fleet access: use the
-public `contrib` steps below. If you already have private fleet-board access
+first if needed). The base can be any recent `origin/main`: you do not need to
+rebase again each time `main` moves, because maintainers rebase the commit onto
+the current tip before it lands.
+
+Public volunteers do not need private fleet access: use the public `contrib`
+steps below. If you already have private fleet-board access
 and a running package-hosting node (`packagehost=1`), use this combined handoff:
 
 ```bash
