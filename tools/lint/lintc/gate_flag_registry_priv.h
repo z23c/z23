@@ -63,6 +63,7 @@ struct fr_line {
     const char *text;
     int lineno;
     int is_c;
+    int track_c;   /* file is a C first-use pointer target */
     int c_state;   /* C lexer state at the line's first byte */
     int if0;       /* `#if 0` nesting depth; nonzero = dead code */
 };

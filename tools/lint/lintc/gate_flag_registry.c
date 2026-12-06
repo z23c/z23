@@ -1,25 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * purpose: gate family — the flag registry lint gate of the C23 lint
- * runtime (check-flag-registry). One family file, one gate: the closed
- * catalog at engine/composition/flags.def is a data file the OTHER seven
- * families have no reason to touch, and this gate's own logic (an X-macro
- * text parser plus a two-shape read-site scanner) does not fit the git-scan,
- * tree-walk, build-config, doc-index, ratchet-ports or landing-proof shapes
- * those families already carry.
- */
-
-/*
  * Gates: check-flag-registry
- * Default landing spot for a FUTURE gate port: a filesystem-tree-walking
- * gate (walk_src/clock_walk/repo_shape_room_dirs) joins gate_tree_walk.c;
- * a git-tracked-enumeration gate (each_zpath/each_zpath_st) joins whichever
- * of gate_git_scan_a.c/gate_git_scan_b.c is currently smaller by wc -l;
- * a proof/landing/receipt-shaped gate joins gate_landing_proof.c; a
- * build-flag/CI-toggle-shaped gate joins gate_build_config.c; only once
- * EVERY existing family is within ~200 lines of the ~1500 cap does a new
- * gate warrant a new family file — name it for its own subject the same
- * way the eight above are named for theirs.
+ * purpose: parse flags.def, reconcile C and shell reads, and verify first use.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -46,6 +27,8 @@ enum {
 
 struct fr_htab {
     int slot[FR_HTAB_SLOTS]; /* 0 = empty, else row index + 1 */
+    const char *paths[FR_MAX];
+    size_t path_count;
 };
 
 struct fr_ctx {
@@ -322,7 +305,10 @@ static void fr_htab_build(struct fr_htab *ht, const struct fr_row *rows, int n)
         uint32_t k = fr_htab_slot(ht, rows, rows[i].name);
         if (!ht->slot[k])
             ht->slot[k] = i + 1;
+        if (rows[i].fu_present)
+            ht->paths[ht->path_count++] = rows[i].fu_path;
     }
+    qsort(ht->paths, ht->path_count, sizeof ht->paths[0], lintc_strcmp_ptr);
 }
 
 static int fr_find(const struct fr_ctx *ctx, const char *name)
@@ -442,31 +428,31 @@ static int fr_scan_line(struct fr_ctx *ctx, const regex_t *re, int grp,
     }
 }
 
-static int fr_buf_has_zcl(const char *buf, size_t len)
+static const char *fr_buf_next_zcl(const char *buf, size_t len)
 {
     if (len < 4)
-        return 0;
+        return NULL;
     const char *p = buf, *end = buf + len - 3;
     while (p < end) {
         const char *q = memchr(p, 'Z', (size_t)(end - p));
         if (!q)
-            return 0;
+            return NULL;
         if (memcmp(q, "ZCL_", 4) == 0)
-            return 1;
+            return q;
         p = q + 1;
     }
-    return 0;
+    return NULL;
 }
 
 static int fr_process_line(struct fr_ctx *ctx, const regex_t *re, int grp,
-                           struct fr_line *ln, const char *line)
+                           struct fr_line *ln, const char *line, int candidate)
 {
     ln->lineno++;
     ln->text = line;
-    if (ln->is_c && ln->c_state == FR_CODE)
+    if (ln->track_c && ln->c_state == FR_CODE)
         ln->if0 = frl_c_if0(line, ln->if0);
-    int rc = strstr(line, "ZCL_") ? fr_scan_line(ctx, re, grp, ln) : 0;
-    if (rc == 0 && ln->is_c)
+    int rc = candidate ? fr_scan_line(ctx, re, grp, ln) : 0;
+    if (rc == 0 && ln->track_c)
         ln->c_state = frl_c_state_after(line, ln->c_state);
     return rc;
 }
@@ -483,7 +469,7 @@ static int fr_scan_fdopen(int fd, const char *path, struct fr_ctx *ctx,
     size_t cap = 0;
     int rc = 0;
     while (getline(&line, &cap, f) >= 0) {
-        rc = fr_process_line(ctx, re, grp, ln, line);
+        rc = fr_process_line(ctx, re, grp, ln, line, strstr(line, "ZCL_") != NULL);
         if (rc)
             break;
     }
@@ -494,16 +480,24 @@ static int fr_scan_buf(const char *buf, size_t len, struct fr_ctx *ctx,
                        const regex_t *re, int grp, struct fr_line *ln)
 {
     static char lbuf[FR_BULK_CAP + 1];
+    const char *next = fr_buf_next_zcl(buf, len);
     size_t pos = 0;
-    while (pos < len) {
+    while (next) {
         const char *nl = memchr(buf + pos, '\n', len - pos);
         size_t n = nl ? (size_t)(nl - (buf + pos)) + 1 : len - pos;
-        memcpy(lbuf, buf + pos, n);
-        lbuf[n] = '\0';
-        int rc = fr_process_line(ctx, re, grp, ln, lbuf);
-        if (rc)
-            return rc;
+        int candidate = next < buf + pos + n;
+        if (candidate || ln->track_c) {
+            memcpy(lbuf, buf + pos, n);
+            lbuf[n] = '\0';
+            int rc = fr_process_line(ctx, re, grp, ln, lbuf, candidate);
+            if (rc)
+                return rc;
+        } else {
+            ln->lineno++;
+        }
         pos += n;
+        if (candidate)
+            next = fr_buf_next_zcl(buf + pos, len - pos);
     }
     return 0;
 }
@@ -531,6 +525,9 @@ static int fr_scan_file(const char *path, void *vctx)
     struct fr_ctx *ctx = vctx;
     struct fr_line ln = { .path = path, .is_c = fr_is_c_path(path),
                           .c_state = FR_CODE };
+    /* Only pointer targets can ask whether a C match is in live code. */
+    ln.track_c = ln.is_c && bsearch(&path, ctx->ht->paths, ctx->ht->path_count,
+                                   sizeof ctx->ht->paths[0], lintc_strcmp_ptr);
     const regex_t *re = ln.is_c ? &g_fr_c_re : &g_fr_sh_re;
     int grp = ln.is_c ? 2 : 1;
     int fd = open(path, O_RDONLY);
@@ -559,8 +556,7 @@ static int fr_scan_file(const char *path, void *vctx)
     }
     if (close(fd) != 0)
         return die("z23-lint: fclose failed: %s\n", path);
-    return fr_buf_has_zcl(bulk, total)
-        ? fr_scan_buf(bulk, total, ctx, re, grp, &ln) : 0;
+    return fr_scan_buf(bulk, total, ctx, re, grp, &ln);
 }
 
 /* ── post-scan reconciliation ────────────────────────────────────────── */

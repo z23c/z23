@@ -298,13 +298,7 @@ static int cyc_pp_cond(struct cyc_lx *lx, const char *path, const char *line,
     return 0;
 }
 
-/* strcmp(t, kw) == 0 with a first-mismatch early exit: this predicate runs
- * per identifier token over every scanned file, and nearly every token
- * differs from the keyword in its first letter, so the short-circuit keeps
- * the whole-tree cost off strcmp. The boolean result is identical for every
- * pair of NUL-terminated strings: compare char by char, differ -> 0, equal
- * prefix with both strings ending -> 1, keyword exhausted while t continues
- * -> 0. It never reads past t's terminator (the mismatch returns first). */
+/* Compare a NUL-terminated token to a keyword with an early mismatch exit. */
 static int cyc_is_kw(const char *t, const char *kw)
 {
     size_t i = 0;
@@ -330,17 +324,16 @@ static void cyc_tok_end(struct cyc_lx *lx)
         return;
     if (!lx->tok_ovf) {
         lx->tok[lx->toklen] = '\0';
-        if (cyc_is_kw(lx->tok, "if") || cyc_is_kw(lx->tok, "for")
-            || cyc_is_kw(lx->tok, "while") || cyc_is_kw(lx->tok, "case"))
+        const char *t = lx->tok;
+        int n = lx->toklen;
+        if ((n == 2 && memcmp(t, "if", 2) == 0)
+            || (n == 3 && memcmp(t, "for", 3) == 0)
+            || (n == 4 && memcmp(t, "case", 4) == 0)
+            || (n == 5 && memcmp(t, "while", 5) == 0))
             cyc_decide(lx);
-        if (lx->mac && cyc_is_kw(lx->tok, "do") && lx->mac_m == 1)
+        if (lx->mac && n == 2 && memcmp(t, "do", 2) == 0 && lx->mac_m == 1)
             lx->mac_do = 1;
-        /* Fixed-width copy of the whole token buffer, not toklen+1: the
-         * bytes past the NUL are never read by anything (every reader of
-         * these name buffers is NUL-bounded -- cyc_is_kw, strcmp and the
-         * on_func callbacks), so the observable string is byte-identical
-         * either way, and the constant width lets the compiler inline the
-         * copy instead of paying a libc call per identifier token. */
+        /* Fixed-width copy lets the compiler inline it. */
         memcpy(lx->last_tok, lx->tok, sizeof lx->last_tok);
         lx->last_sig = 'i';
     }
@@ -682,24 +675,6 @@ static int cyc_mac_close(struct cyc_lx *lx, const struct cyc_emit *em)
                        em->ctx);
 }
 
-/* Feed one code-state character. Returns 0 or the callback/die rc. */
-static int cyc_code_char(struct cyc_lx *lx, const struct cyc_emit *em,
-                         const struct cyc_span *s, char c)
-{
-    if (lx->sol && c == '#')
-        lx->pp = 1;
-    cyc_mac_tail(lx, c);
-    if (lintc_ident_char((unsigned char)c)) {
-        cyc_ident_char(lx, c);
-        return 0;
-    }
-    cyc_tok_end(lx);
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-        return 0;
-    lx->sol = 0;
-    return cyc_punct(lx, em, s, c);
-}
-
 /* End-of-line: a trailing backslash splices line comments, literals, and
  * preprocessor directives onto the next line; anything else resets them. */
 static void cyc_eol(struct cyc_lx *lx, const char *line, ssize_t n)
@@ -772,6 +747,20 @@ static int cyc_open_nc(struct cyc_lx *lx, const char *line, ssize_t n,
     return 0;
 }
 
+static int cyc_feed_punct(struct cyc_lx *lx, const struct cyc_emit *em,
+                          const struct cyc_span *s, char c)
+{
+    if (lx->sol && c == '#')
+        lx->pp = 1;
+    cyc_mac_tail(lx, c);
+    if (lx->toklen > 0)
+        cyc_tok_end(lx);
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+        return 0;
+    lx->sol = 0;
+    return cyc_punct(lx, em, s, c);
+}
+
 static int cyc_feed_line(struct cyc_lx *lx, const struct cyc_emit *em,
                          const char *line, ssize_t n, int lineno)
 {
@@ -793,10 +782,15 @@ static int cyc_feed_line(struct cyc_lx *lx, const struct cyc_emit *em,
             continue;
         }
         if (lx->state == LX_LINE)
+            break;
+        if (lintc_ident_char((unsigned char)c)) {
+            cyc_mac_tail(lx, c);
+            cyc_ident_char(lx, c);
             continue;
+        }
         if (cyc_open_nc(lx, line, n, &i, c))
             continue;
-        int rc = cyc_code_char(lx, em, &s, c);
+        int rc = cyc_feed_punct(lx, em, &s, c);
         if (rc)
             return rc;
     }
