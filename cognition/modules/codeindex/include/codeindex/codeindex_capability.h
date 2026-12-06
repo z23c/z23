@@ -15,20 +15,19 @@
  *
  * ── What it searches ──
  * Concepts, via cheap morphology, not embeddings. The query is lowercased,
- * split, stripped of stopwords, and suffix-stemmed ("validation" → "valid",
- * "hashing" → "hash", "records" → "record"), then each stem is matched as a
- * case-insensitive SUBSTRING against five kinds of recorded text:
- *   symbol names, symbol doc comments, symbol signatures,
- *   file purposes (the leading block comment's first substantive line),
- *   and repo paths / group names.
+ * split, suffix-stemmed, and then stopword-filtered ("validation" -> "valid",
+ * "hashing" -> "hash", "records" -> "record"). Each stem is matched as a
+ * case-insensitive SUBSTRING against symbol names, docs and signatures, file
+ * purposes, repo paths and groups, and indexed prose titles, summaries and
+ * headings. At most twelve base terms are retained; aliases share their term.
  * That is the whole trick. It carries a surprising amount of the value
  * because this tree documents itself; it carries NONE of the value where the
  * tree does not. See "What this cannot find" at the bottom.
  *
  * ── What it returns ──
- * Capabilities, anchored on the FILE that owns the API (a header when one
- * declares the symbols, else the defining .c), each carrying the evidence that
- * put it there. The load-bearing field is `used_by_files`: a capability with
+ * Capabilities, with independent anchors for a declaring header and its
+ * defining C file, each carrying the evidence that put it there. The
+ * load-bearing field is `used_by_files`: a capability with
  * sixty callers is a live part of this system, and a capability with zero is
  * something somebody left behind. That single number is what would have
  * stopped the ActiveRecord mistake.
@@ -66,7 +65,7 @@ struct codeindex;
 
 /* Query stems kept. A longer query is truncated to these, reported through
  * `terms_dropped` rather than silently narrowed. */
-#define CI_CAPABILITY_TERM_CAP 6
+#define CI_CAPABILITY_TERM_CAP 12
 /* Stems are short by construction; this bounds one stem's stored text. */
 #define CI_CAPABILITY_TERM_MAX 48
 /* Symbol names rendered per capability. `symbol_count` is the true total. */
@@ -82,7 +81,7 @@ struct ci_capability {
     /* A short label derived from the anchor: its file stem plus, when the
      * matched symbols share one, their common name prefix. Never invented. */
     char what[192];
-    /* The file that owns the API — a header when one declares the symbols. */
+    /* The declaring header and the defining C file are independent anchors. */
     char header[256];
     char group[64];
     /* The anchor's recorded one-line purpose ("" when the file has none). */
@@ -102,6 +101,14 @@ struct ci_capability {
     char example_caller[256];
     /* Deterministic ranking convenience; not a probability. */
     int  score;
+    /* Original coverage and usage score retained for rank fusion. */
+    int  base_score;
+    /* Integer inverse-document-frequency weight of all matched base terms. */
+    int  idf_terms;
+    /* The same weight restricted to path, purpose, and basename evidence. */
+    int  idf_where;
+    /* Whether path or purpose evidence covers every base query term. */
+    bool whole_cover;
     /* How many of the query's stems this candidate matched anywhere. */
     int  terms_matched;
     /* Query base-term groups matched by the basename, including aliases. */
@@ -137,12 +144,11 @@ enum ci_capability_verdict {
  * returns the count (>=0), -1 on a hard error. `q` (required) receives what
  * the search did.
  *
- * Admission is deliberately strict: a candidate must match EVERY query stem.
- * Only when that yields nothing is the bar dropped to n-1 stems (and only for
- * a query of two or more), with `q->relaxed` set. A candidate that matches one
- * stem out of three is not returned at all, because a weak match dressed as an
- * answer teaches the caller to stop trusting this query — which costs more
- * than returning nothing. */
+ * Candidates are considered at every coverage tier down to half the query,
+ * or two independent terms for longer spoken questions. `q->relaxed` records
+ * when no full-coverage candidate exists. Baseline, field-IDF and source
+ * rankings are combined by deterministic reciprocal rank fusion. Confidence
+ * still comes only from the emitted evidence, never from a rank alone. */
 int codeindex_capabilities(struct codeindex *ci, const char *text,
                            struct ci_capability *out, int cap,
                            struct ci_capability_query *q);

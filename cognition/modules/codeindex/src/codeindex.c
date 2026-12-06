@@ -177,6 +177,7 @@ struct codeindex *codeindex_open_retrieval_view(const char *root)
 void codeindex_close(struct codeindex *ci)
 {
     if (!ci) return;
+    ci_story_cache_close(ci);
     if (ci->store) ci_store_close(ci->store);
     ci_merkle_free(ci->pending_merkle);
     free(ci);

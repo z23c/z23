@@ -350,15 +350,12 @@ uint32_t zcl_retrieval_add(struct zcl_retrieval *r, const char *name,
 struct query_ctx {
     const struct zcl_retrieval *r;
     struct zcl_retrieval_hit   *acc; /* indexed by doc id */
+    bool                        subwords;
 };
 
-static bool query_emit(const char *tok, void *vctx)
+static void query_score_token(struct query_ctx *c,
+                              const struct token_entry *te, double weight)
 {
-    struct query_ctx *c = vctx;
-    const struct token_entry *te = tok_find(c->r, tok);
-    if (!te)
-        return true; /* a query term the corpus does not hold scores nothing */
-
     const struct posting_list *pl = &te->plist;
     double n = (double)pl->n;
     double n_docs = (double)(c->r->count - 1);
@@ -376,8 +373,31 @@ static bool query_emit(const char *tok, void *vctx)
         if (denom == 0.0)
             denom = 1.0;
         c->acc[pl->data[i].doc].score +=
-            idf * (tf * (ZCL_RETRIEVAL_K1 + 1.0)) / denom;
+            weight * idf * (tf * (ZCL_RETRIEVAL_K1 + 1.0)) / denom;
     }
+}
+
+static void query_score_subwords(struct query_ctx *c, const char *tok)
+{
+    size_t nl = strlen(tok);
+    if (!c->subwords || nl < 3)
+        return;
+    for (size_t i = 0; i < c->r->cap_toks; i++) {
+        const struct token_entry *te = &c->r->toks[i];
+        if (!te->token || !strstr(te->token, tok) || strcmp(te->token, tok) == 0)
+            continue;
+        double weight = 0.25 * (double)nl / (double)strlen(te->token);
+        query_score_token(c, te, weight);
+    }
+}
+
+static bool query_emit(const char *tok, void *vctx)
+{
+    struct query_ctx *c = vctx;
+    const struct token_entry *te = tok_find(c->r, tok);
+    if (te)
+        query_score_token(c, te, 1.0);
+    query_score_subwords(c, tok);
     return true;
 }
 
@@ -398,10 +418,10 @@ static int cmp_hit(const void *va, const void *vb)
     return 0;
 }
 
-bool zcl_retrieval_query_checked(const struct zcl_retrieval *r,
-                                 const char *query,
-                                 struct zcl_retrieval_hit *out, size_t cap,
-                                 size_t *out_count)
+static bool query_checked_mode(const struct zcl_retrieval *r,
+                               const char *query,
+                               struct zcl_retrieval_hit *out, size_t cap,
+                               size_t *out_count, bool subwords)
 {
     if (!out_count)
         return false;
@@ -420,7 +440,7 @@ bool zcl_retrieval_query_checked(const struct zcl_retrieval *r,
     for (size_t i = 0; i < r->count; i++)
         acc[i].doc = (uint32_t)i;
 
-    struct query_ctx ctx = { .r = r, .acc = acc };
+    struct query_ctx ctx = { .r = r, .acc = acc, .subwords = subwords };
     (void)zcl_retrieval_tokenize(query, query_emit, &ctx);
     /* query_emit never refuses */
 
@@ -434,6 +454,22 @@ bool zcl_retrieval_query_checked(const struct zcl_retrieval *r,
     free(acc);
     *out_count = n;
     return true;
+}
+
+bool zcl_retrieval_query_checked(const struct zcl_retrieval *r,
+                                 const char *query,
+                                 struct zcl_retrieval_hit *out, size_t cap,
+                                 size_t *out_count)
+{
+    return query_checked_mode(r, query, out, cap, out_count, false);
+}
+
+bool zcl_retrieval_query_checked_subwords(const struct zcl_retrieval *r,
+                                          const char *query,
+                                          struct zcl_retrieval_hit *out,
+                                          size_t cap, size_t *out_count)
+{
+    return query_checked_mode(r, query, out, cap, out_count, true);
 }
 
 size_t zcl_retrieval_query(const struct zcl_retrieval *r, const char *query,

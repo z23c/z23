@@ -10,221 +10,125 @@
 #include <sqlite3.h>
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { CI_STORY_INITIAL_ROWS = 64, CI_STORY_MAX_ROWS = 65536 };
+#define CI_STORY_MAX_ROWS 65536u
+#define CI_STORY_DOCUMENT_MAX ((size_t)16u * 1024u * 1024u)
+#define CI_STORY_CORPUS_MAX ((size_t)256u * 1024u * 1024u)
 
-static bool story_add_size(size_t *total, size_t add)
+struct story_builder {
+    char *text;
+    size_t len;
+    size_t cap;
+    size_t total;
+    size_t files;
+    char path[256];
+};
+
+static bool story_reserve(struct story_builder *b, size_t add)
 {
-    if (!total || SIZE_MAX - *total < add)
-        LOG_FAIL("codeindex", "Search text for a source file is too large to prepare; reduce that file's size or number of symbols.");
-    *total += add;
+    if (add > CI_STORY_DOCUMENT_MAX - b->len)
+        LOG_FAIL("codeindex", "story document exceeds its 16 MiB bound");
+    size_t need = b->len + add + 1u;
+    if (need <= b->cap) return true;
+    size_t next = b->cap ? b->cap : 4096u;
+    while (next < need && next < CI_STORY_DOCUMENT_MAX) {
+        if (next > CI_STORY_DOCUMENT_MAX / 2u) {
+            next = CI_STORY_DOCUMENT_MAX;
+            break;
+        }
+        next *= 2u;
+    }
+    if (next < need)
+        LOG_FAIL("codeindex", "story document buffer overflow");
+    char *grown = zcl_realloc(b->text, next, "codeindex story document");
+    if (!grown) return false;
+    b->text = grown;
+    b->cap = next;
     return true;
 }
 
-static bool story_append(char *out, size_t cap, size_t *used,
-                         const char *field)
+static bool story_append(struct story_builder *b, const char *field)
 {
+    if (!field) field = "";
     size_t len = strlen(field);
-    if (*used > cap || len > cap - *used || cap - *used - len < 1)
-        LOG_FAIL("codeindex", "Search text does not fit its prepared buffer; report this code-search error with the command you ran.");
-    memcpy(out + *used, field, len);
-    *used += len;
-    out[(*used)++] = '\n';
+    if (!story_reserve(b, len + 1u)) return false;
+    memcpy(b->text + b->len, field, len);
+    b->len += len;
+    b->text[b->len++] = '\n';
+    b->text[b->len] = '\0';
     return true;
 }
 
-static char *story_document(const struct ci_file *file,
-                            const struct ci_symbol *symbols,
-                            size_t symbol_count)
+static bool story_finish(struct codeindex *ci, struct story_builder *b)
 {
-    size_t need = 1;
-    const char *base[] = { file->path, file->group, file->purpose };
-    for (size_t i = 0; i < sizeof(base) / sizeof(base[0]); i++)
-        if (!story_add_size(&need, strlen(base[i]) + 1u)) return NULL;
-    for (size_t i = 0; i < symbol_count; i++) {
-        const char *fields[] = { symbols[i].name, symbols[i].signature,
-                                 symbols[i].doc, symbols[i].guard };
-        for (size_t j = 0; j < sizeof(fields) / sizeof(fields[0]); j++)
-            if (!story_add_size(&need, strlen(fields[j]) + 1u)) return NULL;
-    }
-    char *out = zcl_malloc(need, "codeindex story document");
-    if (!out) return NULL;
-    size_t used = 0;
-    for (size_t i = 0; i < sizeof(base) / sizeof(base[0]); i++)
-        if (!story_append(out, need, &used, base[i])) {
-            free(out);
-            return NULL;
-        }
-    for (size_t i = 0; i < symbol_count; i++) {
-        const char *fields[] = { symbols[i].name, symbols[i].signature,
-                                 symbols[i].doc, symbols[i].guard };
-        for (size_t j = 0; j < sizeof(fields) / sizeof(fields[0]); j++)
-            if (!story_append(out, need, &used, fields[j])) {
-                free(out);
-                return NULL;
-            }
-    }
-    out[used] = '\0';
-    return out;
+    if (!b->path[0]) return true;
+    if (b->files >= CI_STORY_MAX_ROWS)
+        LOG_FAIL("codeindex", "story file corpus exceeds bound");
+    if (b->len > CI_STORY_CORPUS_MAX - b->total)
+        LOG_FAIL("codeindex", "story corpus exceeds its 256 MiB bound");
+    if (zcl_retrieval_add(ci->story, b->path, b->text) == 0)
+        return false;
+    b->files++;
+    b->total += b->len;
+    b->path[0] = '\0';
+    return true;
 }
 
-static bool story_load_groups(struct codeindex *ci, struct ci_group **out,
-                              size_t *count)
+static bool story_start(struct story_builder *b, const char *path,
+                        const char *group, const char *purpose)
 {
-    int cap = CI_STORY_INITIAL_ROWS;
-    struct ci_group *rows = NULL;
-    for (;;) {
-        struct ci_group *grown = zcl_realloc(
-            rows, (size_t)cap * sizeof(*rows), "codeindex story groups");
-        if (!grown) {
-            free(rows);
-            return false;
-        }
-        rows = grown;
-        int n = codeindex_groups(ci, rows, cap);
-        if (n < 0) {
-            free(rows);
-            return false;
-        }
-        if (n < cap) {
-            *out = rows;
-            *count = (size_t)n;
-            return true;
-        }
-        if (cap >= CI_STORY_MAX_ROWS) {
-            free(rows);
-            LOG_FAIL("codeindex", "story group corpus exceeds bound");
-        }
-        cap *= 2;
-    }
+    if (!path || !path[0]) return false;
+    int n = snprintf(b->path, sizeof(b->path), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(b->path)) return false;
+    b->len = 0;
+    return story_append(b, path) && story_append(b, group) &&
+           story_append(b, purpose);
 }
 
-static bool story_load_files(struct codeindex *ci, const char *group,
-                             struct ci_file **out, size_t *count)
+static bool story_row(struct codeindex *ci, struct story_builder *b,
+                      sqlite3_stmt *stmt)
 {
-    int cap = CI_STORY_INITIAL_ROWS;
-    struct ci_file *rows = NULL;
-    for (;;) {
-        struct ci_file *grown = zcl_realloc(
-            rows, (size_t)cap * sizeof(*rows), "codeindex story files");
-        if (!grown) {
-            free(rows);
-            return false;
-        }
-        rows = grown;
-        int n = codeindex_files_in_group(ci, group, rows, cap);
-        if (n < 0) {
-            free(rows);
-            return false;
-        }
-        if (n < cap) {
-            *out = rows;
-            *count = (size_t)n;
-            return true;
-        }
-        if (cap >= CI_STORY_MAX_ROWS) {
-            free(rows);
-            LOG_FAIL("codeindex", "story file group exceeds bound");
-        }
-        cap *= 2;
-    }
+    const char *path = (const char *)sqlite3_column_text(stmt, 0);
+    if (b->path[0] && (!path || strcmp(b->path, path) != 0) &&
+        !story_finish(ci, b))
+        return false;
+    if (!b->path[0] &&
+        !story_start(b, path,
+                     (const char *)sqlite3_column_text(stmt, 1),
+                     (const char *)sqlite3_column_text(stmt, 2)))
+        return false;
+    const char *name = (const char *)sqlite3_column_text(stmt, 3);
+    if (!name) return true;
+    return story_append(b, name) &&
+           story_append(b, (const char *)sqlite3_column_text(stmt, 4)) &&
+           story_append(b, (const char *)sqlite3_column_text(stmt, 5)) &&
+           story_append(b, (const char *)sqlite3_column_text(stmt, 6));
 }
 
-static bool story_load_symbols(struct codeindex *ci, const char *path,
-                               struct ci_symbol **out, size_t *count)
+static bool story_index_store(struct codeindex *ci, size_t *file_count)
 {
-    int cap = CI_STORY_INITIAL_ROWS;
-    struct ci_symbol *rows = NULL;
-    for (;;) {
-        struct ci_symbol *grown = zcl_realloc(
-            rows, (size_t)cap * sizeof(*rows), "codeindex story symbols");
-        if (!grown) {
-            free(rows);
-            return false;
-        }
-        rows = grown;
-        int n = codeindex_symbols_in_file(ci, path, rows, cap);
-        if (n < 0) {
-            free(rows);
-            return false;
-        }
-        if (n < cap) {
-            *out = rows;
-            *count = (size_t)n;
-            return true;
-        }
-        if (cap >= CI_STORY_MAX_ROWS) {
-            free(rows);
-            LOG_FAIL("codeindex", "story symbol file exceeds bound: %s", path);
-        }
-        cap *= 2;
+    static const char sql[] =
+        "SELECT f.path,f.\"group\",f.purpose,"
+        "s.name,s.signature,s.doc,s.guard FROM files f LEFT JOIN symbols s "
+        "ON s.def_path=f.path OR s.decl_path=f.path ORDER BY f.path ASC,"
+        "(s.def_path=f.path) DESC,s.def_line ASC,s.decl_line ASC,s.name ASC,s.id ASC";
+    struct story_builder b = {0};
+    sqlite3_stmt *stmt = NULL;
+    ci_store_lock(ci->store);
+    bool ok = sqlite3_prepare_v2(ci_store_db(ci->store), sql, -1, &stmt, NULL) == SQLITE_OK;
+    int rc = SQLITE_ERROR;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {  // raw-sql-ok:codeindex-derived
+        ok = story_row(ci, &b, stmt);
     }
-}
-
-static int story_file_cmp(const void *left, const void *right)
-{
-    return strcmp(((const struct ci_file *)left)->path,
-                  ((const struct ci_file *)right)->path);
-}
-
-/* qsort's base is declared nonnull; sorting 0 or 1 entries is a no-op. */
-static void story_files_sort(struct ci_file *files, size_t n)
-{
-    if (n > 1) qsort(files, n, sizeof(*files), story_file_cmp);
-}
-
-static bool story_collect_files(struct codeindex *ci, struct ci_file **out,
-                                size_t *count)
-{
-    struct ci_group *groups = NULL;
-    struct ci_file *all = NULL;
-    size_t group_count = 0, used = 0, cap = 0;
-    if (!story_load_groups(ci, &groups, &group_count)) return false;
-    for (size_t g = 0; g < group_count; g++) {
-        struct ci_file *files = NULL;
-        size_t file_count = 0;
-        if (!story_load_files(ci, groups[g].path, &files, &file_count)) {
-            free(groups);
-            free(all);
-            return false;
-        }
-        if (file_count > SIZE_MAX - used) {
-            free(files); free(groups); free(all);
-            LOG_FAIL("codeindex", "story file count overflow");
-        }
-        size_t want = used + file_count;
-        if (want > cap) {
-            size_t next = cap ? cap : CI_STORY_INITIAL_ROWS;
-            while (next < want && next <= SIZE_MAX / 2u) next *= 2u;
-            if (next < want || next > CI_STORY_MAX_ROWS) {
-                free(files); free(groups); free(all);
-                LOG_FAIL("codeindex", "story file corpus exceeds bound");
-            }
-            struct ci_file *grown = zcl_realloc(
-                all, next * sizeof(*all), "codeindex story file corpus");
-            if (!grown) {
-                free(files); free(groups); free(all);
-                return false;
-            }
-            all = grown;
-            cap = next;
-        }
-        if (file_count) memcpy(all + used, files, file_count * sizeof(*files));
-        used += file_count;
-        free(files);
-    }
-    free(groups);
-    story_files_sort(all, used);
-    for (size_t i = 1; i < used; i++) {
-        if (strcmp(all[i - 1u].path, all[i].path) == 0) {
-            free(all);
-            LOG_FAIL("codeindex", "story file belongs to multiple groups");
-        }
-    }
-    *out = all;
-    *count = used;
+    ok = ok && rc == SQLITE_DONE && story_finish(ci, &b);
+    if (sqlite3_finalize(stmt) != SQLITE_OK) ok = false;
+    ci_store_unlock(ci->store);
+    free(b.text);
+    if (!ok) LOG_FAIL("codeindex", "build joined story corpus");
+    *file_count = b.files;
     return true;
 }
 
@@ -305,27 +209,6 @@ static void story_reset_outputs(size_t *corpus_files, bool *truncated)
     if (truncated) *truncated = false;
 }
 
-static bool story_index_files(struct codeindex *ci, const struct ci_file *files,
-                              size_t file_count,
-                              struct zcl_retrieval *retrieval)
-{
-    for (size_t i = 0; i < file_count; i++) {
-        struct ci_symbol *symbols = NULL;
-        size_t symbol_count = 0;
-        if (!story_load_symbols(ci, files[i].path, &symbols, &symbol_count))
-            return false;
-        char *document = story_document(&files[i], symbols, symbol_count);
-        free(symbols);
-        if (!document || zcl_retrieval_add(
-                retrieval, files[i].path, document) == 0) {
-            free(document);
-            return false;
-        }
-        free(document);
-    }
-    return true;
-}
-
 static bool story_copy_hits(struct zcl_retrieval *retrieval,
                             const struct zcl_retrieval_hit *hits,
                             struct ci_story_hit *out, size_t shown)
@@ -349,7 +232,7 @@ static int story_rank_hits(struct zcl_retrieval *retrieval, const char *query,
     struct zcl_retrieval_hit *hits = zcl_calloc(
         hit_cap, sizeof(*hits), "codeindex story hits");
     size_t count = 0;
-    if (hits && zcl_retrieval_query_checked(
+    if (hits && zcl_retrieval_query_checked_subwords(
             retrieval, query, hits, hit_cap, &count)) {
         *truncated = count > (size_t)cap;
         size_t shown = *truncated ? (size_t)cap : count;
@@ -360,6 +243,48 @@ static int story_rank_hits(struct zcl_retrieval *retrieval, const char *query,
     return result;
 }
 
+static bool story_cache_build(struct codeindex *ci)
+{
+    struct zcl_retrieval *retrieval = zcl_retrieval_create();
+    if (!retrieval) return false;
+    ci->story = retrieval;
+    ci->story_store = ci->store;
+    ci->story_owner = ci;
+    size_t files = 0;
+    if (!story_index_store(ci, &files) || files == 0) {
+        zcl_retrieval_destroy(retrieval);
+        ci->story = NULL;
+        ci->story_store = NULL;
+        ci->story_owner = NULL;
+        return false;
+    }
+    ci->story_files = files;
+    return true;
+}
+
+static bool story_cache_ready(struct codeindex *ci)
+{
+    if (ci->story && ci->story_store == ci->store) return true;
+    if (ci->story && ci->story_owner == ci)
+        zcl_retrieval_destroy(ci->story);
+    ci->story = NULL;
+    ci->story_store = NULL;
+    ci->story_owner = NULL;
+    ci->story_files = 0;
+    return story_cache_build(ci);
+}
+
+void ci_story_cache_close(struct codeindex *ci)
+{
+    if (!ci) return;
+    if (ci->story && ci->story_owner == ci)
+        zcl_retrieval_destroy(ci->story);
+    ci->story = NULL;
+    ci->story_store = NULL;
+    ci->story_owner = NULL;
+    ci->story_files = 0;
+}
+
 int codeindex_search_story(struct codeindex *ci, const char *query,
                            struct ci_story_hit *out, int cap,
                            size_t *corpus_files, bool *truncated)
@@ -368,24 +293,10 @@ int codeindex_search_story(struct codeindex *ci, const char *query,
     if (!ci || !query || !query[0] || !out || cap <= 0 || !corpus_files ||
         !truncated || cap == INT_MAX)
         LOG_ERR("codeindex", "bad arg to search_story");
-    struct ci_file *files = NULL;
-    size_t file_count = 0;
-    if (!story_collect_files(ci, &files, &file_count) || file_count == 0) {
-        free(files);
+    if (!story_cache_ready(ci))
         LOG_ERR("codeindex", "story file corpus is unavailable or empty");
-    }
-    struct zcl_retrieval *retrieval = zcl_retrieval_create();
-    if (!retrieval) {
-        free(files);
-        LOG_ERR("codeindex", "story retrieval allocation failed");
-    }
-    bool indexed = story_index_files(ci, files, file_count, retrieval);
-    int result = -1;
-    if (indexed)
-        result = story_rank_hits(retrieval, query, out, cap, truncated);
-    *corpus_files = file_count;
-    zcl_retrieval_destroy(retrieval);
-    free(files);
+    *corpus_files = ci->story_files;
+    int result = story_rank_hits(ci->story, query, out, cap, truncated);
     if (result < 0) LOG_ERR("codeindex", "story ranking failed");
     return result;
 }

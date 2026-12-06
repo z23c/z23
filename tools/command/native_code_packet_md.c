@@ -46,6 +46,13 @@ const char *pk_size_class(int max_dependents)
     return "L";
 }
 
+static void pk_focused_gate(const struct pk_facts *f, const char *groups,
+                            char *out)
+{
+    (void)snprintf(out, PK_GATE_LEN, "devbuild --wait make -j8 %s ONLY=%s",
+                   f->auto_seed ? "agent-verify" : "t-fast-exact", groups);
+}
+
 size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
 {
     size_t n = 0;
@@ -65,8 +72,7 @@ size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
     if (f->ngroup > 0) {
         char groups[PK_GATE_LEN - 64];
         if (zcl_test_group_family_csv(f->group[0].plan, groups, sizeof(groups)))
-            (void)snprintf(out[n++], PK_GATE_LEN,
-                           "devbuild --wait make -j8 t-fast-exact ONLY=%s", groups);
+            pk_focused_gate(f, groups, out[n++]);
         else {
             verify = true;
             (void)snprintf(out[n++], PK_GATE_LEN,

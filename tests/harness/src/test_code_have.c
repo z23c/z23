@@ -398,6 +398,31 @@ static int ch_check_real_capability_evidence(struct codeindex *ci,
     return failures;
 }
 
+static int ch_check_entry_and_bounds(struct codeindex *ci)
+{
+    int failures = 0;
+    struct ci_capability caps[8];
+    struct ci_capability_query q;
+    int n = codeindex_capabilities(ci, "Android app entry point for the Z23 node",
+                                   caps, 5, &q);
+    CH_CHECK("the Android entry-point query reaches its app",
+             n > 0 && ch_find(caps, n, "apps/z23android/android_main.c") >= 0);
+    n = codeindex_capabilities(
+        ci, "device review screen that shows a ledger transaction before signing",
+        caps, 5, &q);
+    CH_CHECK("the Ledger device review query reaches its transaction parser",
+             n > 0 && ch_find(caps, n, "apps/zcl-ledger/src/zcl_tx_review.c") >= 0);
+    int capped = codeindex_capabilities(
+        ci, "zqa zqb zqc zqd zqe zqf zqg zqh zqi zqj zqk zql zqm",
+        caps, 8, &q);
+    CH_CHECK("twelve query terms survive and the thirteenth is reported",
+             capped == 0 && q.term_count == 12 && q.terms_dropped == 1);
+    int stopped = codeindex_capabilities(ci, "whether", caps, 8, &q);
+    CH_CHECK("stopword filtering happens after stemming",
+             stopped == 0 && q.term_count == 0);
+    return failures;
+}
+
 /* Open the checkout's own index and check its validation capability. */
 static int ch_check_real_tree(struct ci_capability *caps,
                               struct ci_capability_query *q)
@@ -473,30 +498,7 @@ static int ch_check_real_tree(struct ci_capability *caps,
         CH_CHECK("the accepted-work query reaches its shared fixture",
                  ch_query_reaches(ci, "shared fixture setup for accepted work acceptance tests",
                                   "tests/harness/src/accepted_work_fixture.c"));
-        struct ci_capability android[5];
-        struct ci_capability_query android_q;
-        int android_n = codeindex_capabilities(
-            ci, "Android app entry point for the Z23 node", android, 5,
-            &android_q);
-        bool android_found = false;
-        for (int i = 0; i < android_n; i++)
-            if (strcmp(android[i].header,
-                       "apps/z23android/android_main.c") == 0)
-                android_found = true;
-        CH_CHECK("the Android entry-point query reaches its app",
-                 android_found);
-        struct ci_capability ledger[5];
-        struct ci_capability_query ledger_q;
-        int ledger_n = codeindex_capabilities(
-            ci, "device review screen that shows a ledger transaction before signing",
-            ledger, 5, &ledger_q);
-        bool ledger_found = false;
-        for (int i = 0; i < ledger_n; i++)
-            if (strcmp(ledger[i].header,
-                       "apps/zcl-ledger/src/zcl_tx_review.c") == 0)
-                ledger_found = true;
-        CH_CHECK("the Ledger device review query reaches its transaction parser",
-                 ledger_found);
+        failures += ch_check_entry_and_bounds(ci);
         codeindex_close(ci);
     }
     return failures;
@@ -713,7 +715,7 @@ static bool ch_paired_header_ownership(struct codeindex *ci)
  * never lower it to admit a regression. */
 #define HAVE_CASES_PATH   "tests/fixtures/code_have/cases.jsonl"
 #define HAVE_TOPK         5
-#define HAVE_MIN_HIT_PERCENT 49 /* of all cases: 33/63 (52%) on 2026-11-21, kept 2 hits of slack for path renames; ratchet up as lanes land */
+#define HAVE_MIN_HIT_PERCENT 77 /* of all cases: 49/63 (77.78%) measured on 2026-12-06 */
 
 static bool ch_path_answers(const char *path, const struct json_value *answers)
 {

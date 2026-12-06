@@ -1,29 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * Purpose: rank in-tree CAPABILITIES for a concept query, and derive the
- * exists/partial/absent verdict from the same evidence the caller renders.
- *
- * Contract, rationale, and the honest limits are in
- * include/codeindex/codeindex_capability.h. This file is the mechanism:
- * stemming, the two candidate scans, anchor aggregation, the usage count, and
- * the verdict thresholds.
- *
- * Cost shape. Both candidate scans push their matching into SQLite's
- * case-insensitive LIKE operator so the symbol rows and file rows are
- * filtered in C without being marshalled out. This avoids recomputing
- * lower(column) for every query stem while retaining ASCII case folding; only
- * rows that matched a stem cross into this file. The expensive per-candidate
- * step is the usage count, so it runs for the top CI_CAP_RANK_POOL anchors
- * only, AFTER the cheap score has ordered them — then the pool is re-ranked
- * with the usage number in hand, because "how many files actually call this"
- * is the fact the caller came for.
- *
- * On Windows that LIKE plan is a full scan of every symbol row, and a
- * four-stem query on this tree costs more than the fast command budget
- * before the usage count even runs. The symbol scan therefore prefers a
- * packed image of the same ordered rows, sealed to source_merkle_root_sha3
- * and rebuilt from the store when that root changes. The store stays the
- * authority; the pack is only a read accelerator.
+ * Purpose: rank capabilities and derive verdicts from the same evidence.
+ * The store is authoritative. The packed symbol image is only a read
+ * accelerator sealed to source_merkle_root_sha3 on every supported OS.
  */
 
 #include "codeindex_priv.h"
@@ -42,67 +20,44 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Anchors held while ranking. Beyond this the scan stops admitting NEW
- * anchors and sets q->truncated; it never silently drops evidence for an
- * anchor already admitted. */
-#define CI_CAP_ANCHOR_CAP 4096
-/* Anchors that pay for a usage count and are then re-ranked by it.
- *
- * This is the number that decides whether the RIGHT answer is even eligible to
- * win. The cheap score saturates: a broad query like "validation" leaves
- * dozens of anchors tied at the symbol-name ceiling, and at a pool of 8 the
- * tie was broken alphabetically — which put three block-validation stages on
- * the podium and left the ActiveRecord validation macros, used by twice as
- * many files, outside the pool entirely. The usage count is what actually
- * separates them, so the pool has to be wide enough for it to do its job. */
-#define CI_CAP_RANK_POOL  24
-/* Cap on directory peers credited, and the size of the directory hash. */
+#define CI_CAP_ANCHOR_CAP 8192
 #define CI_CAP_DIR_PEERS_CAP 4
 #define CI_CAP_DIR_SLOTS 8192u
 
-/* Score weights. Named so the ranking is readable rather than a pile of
- * integers: a matched symbol NAME is the strongest single signal, a matched
- * file purpose is next, and doc-comment matches are supporting evidence that
- * must not let one enormous well-documented file outrank a small exact one. */
 enum {
-    CI_W_SYM_NAME      = 25,   /* per symbol whose name matched */
+    CI_W_SYM_NAME      = 25,
     CI_W_SYM_NAME_CAP  = 600,
-    CI_W_SYM_DOC       = 4,    /* per symbol whose doc/signature matched */
+    CI_W_SYM_DOC       = 4,
     CI_W_SYM_DOC_CAP   = 60,
-    CI_W_FILE_PURPOSE  = 60,   /* per distinct stem found in the purpose */
-    CI_W_FILE_PATH     = 50,   /* per distinct stem found in the path */
-    CI_W_FILE_GROUP    = 15,   /* per distinct stem found in the group id */
-    /* A header is an API; a .c is an implementation. The caller is deciding
-     * what to REUSE, and what you reuse is the thing you can include. */
+    CI_W_FILE_PURPOSE  = 60,
+    CI_W_FILE_PATH     = 50,
+    CI_W_FILE_GROUP    = 15,
     CI_W_HEADER        = 100,
-    /* The file stem itself carries a term ("testcache" holds "test" and
-     * "cache"): the author named the file for it. */
     CI_W_FILE_STEM     = 90,
-    /* Path or purpose locating several terms: quadratic in the count, so two
-     * terms located is worth far more than one. */
     CI_W_WHERE_SQ      = 40,
-    /* A path/purpose locating EVERY term outranks any symbol-name pile-up:
-     * the largest score without it stays well under this. */
     CI_W_WHOLE_COVER   = 4000,
-    CI_W_DIR_PEER      = 10,   /* per other matched anchor in the directory */
+    CI_W_DIR_PEER      = 10,
 };
 
-/* Verdict thresholds. One place, read by both the per-candidate confidence
- * and the overall verdict, so the two cannot drift apart. */
 enum {
     CI_CONF_HIGH_MIN_USERS = 3,
     CI_CONF_MED_MIN_USERS  = 1,
 };
 
-static_assert(CI_CAPABILITY_TERM_CAP <= 6, "symbol mask set requires at most six terms");
+static_assert(CI_CAPABILITY_TERM_CAP == 12,
+              "query masks and bounds require twelve terms");
+
+#define CI_CAP_SYMBOL_MASK_CAP 64
 
 struct cap_anchor {
     char     path[256];
     char     group[64];
-    uint64_t symbol_masks;  /* sets of base terms on individual symbols */
+    uint32_t symbol_masks[CI_CAP_SYMBOL_MASK_CAP];
+    int      symbol_mask_count;
+    bool     symbol_masks_truncated;
     uint32_t name_mask;      /* stems found in some symbol NAME here */
     uint32_t doc_mask;       /* stems found in some symbol doc/signature */
-    uint32_t purpose_mask;   /* stems found in the file purpose */
+    uint32_t purpose_mask;   /* stems found in the file purpose or prose */
     uint32_t path_mask;      /* stems found in the repo path */
     uint32_t group_mask;     /* stems found in the group id */
     uint32_t stem_mask;      /* stems found in the file basename stem */
@@ -114,14 +69,7 @@ struct cap_anchor {
     char     syms[CI_CAPABILITY_SYMBOL_CAP][128];
 };
 
-/* Open-addressed path → anchor index. Without it the lookup is a linear walk
- * of every admitted anchor for every matched row, which on a broad query is
- * millions of strcmp() and is the difference between this leaf being reflexive
- * and being something nobody calls twice. Power of two, load factor 1/2. */
 #define CI_CAP_SLOTS (CI_CAP_ANCHOR_CAP * 2)
-
-/* The query terms plus their aliases. Stem i stands for base term grp[i]; the
- * first `base` entries are the base terms themselves. */
 struct cap_stemset {
     int           term_count;      /* all stems, aliases included */
     int           base;            /* the query's own terms */
@@ -134,8 +82,11 @@ struct cap_scan {
     struct cap_anchor *a;
     int                n;
     int                cap;
+    int                rank_cap;
     bool               truncated;
     int               *slot;      /* CI_CAP_SLOTS entries; -1 == empty */
+    uint32_t           df[CI_CAPABILITY_TERM_CAP];
+    uint32_t           idf[CI_CAPABILITY_TERM_CAP];
 };
 
 static uint32_t cap_hash(const char *s)
@@ -156,6 +107,7 @@ static const char *const cap_stopwords[] = {
     "than", "then", "these", "those", "all", "not", "but", "its", "you",
     "your", "they", "them", "was", "were", "been", "will", "tell", "whether",
     "one", "per", "given", "keep", "kept", "get", "also", "may", "up",
+    "doe", "thi", "thes", "thos", "someth", "anyth", "wheth", "bas", "yet",
     NULL,
 };
 
@@ -166,14 +118,7 @@ static bool cap_is_stopword(const char *w)
     return false;
 }
 
-/* Suffix table, longest first. Each entry strips `drop` bytes; a strip that
- * would leave fewer than three characters is refused, because a two-letter
- * stem matches most of the tree and is worse than no reduction at all.
- *
- * "ation" strips five rather than three deliberately: "validation" → "valid"
- * reaches `validates_*` and `validate_*` alike, where "validat" would reach
- * only the first, and "serialization" → "serializ" reaches `serialize` where
- * "serializat" reaches nothing. */
+/* Longest suffix first; never leave a stem shorter than three bytes. */
 static const struct { const char *suf; size_t drop; } cap_suffixes[] = {
     { "ations", 6 }, { "ation", 5 },
     { "ments",  5 }, { "ment",  4 },
@@ -181,6 +126,7 @@ static const struct { const char *suf; size_t drop; } cap_suffixes[] = {
     { "ings",   4 }, { "ing",   3 },
     { "ness",   4 },
     { "ies",    3 },
+    { "able",   4 },
     { "ers",    3 }, { "ors",   3 },
     { "er",     2 },
     { "ed",     2 }, { "es",    2 }, { "s", 1 },
@@ -203,13 +149,7 @@ void ci_capability_stem(char *word)
         stripped = true;
         break;
     }
-    /* "logging" → "logg" → "log": a strip commonly exposes the consonant
-     * English doubled before the suffix. Collapse it so the stem matches the
-     * base word it came from.
-     *
-     * ONLY after a strip. A word that kept its own ending keeps its own
-     * spelling — collapsing unconditionally would turn "full" into "ful" and
-     * "buzz" into "buz", changing words the query never suffixed. */
+    /* Collapse a doubled consonant exposed only by an actual suffix strip. */
     if (stripped && n > 3 && word[n - 1] == word[n - 2] &&
         !strchr("aeiou", word[n - 1]))
         word[n - 1] = '\0';
@@ -226,14 +166,15 @@ static int cap_terms(const char *text, struct ci_capability_query *q)
         if (!*p) break;
         char word[CI_CAPABILITY_TERM_MAX];
         size_t k = 0;
-        while (*p && (isalnum((unsigned char)*p) || *p == '_')) {
+        while (*p && isalnum((unsigned char)*p)) {
             if (k + 1 < sizeof(word))
                 word[k++] = (char)tolower((unsigned char)*p);
             p++;
         }
         word[k] = '\0';
-        if (k < 3 || cap_is_stopword(word)) continue;
+        if (k < 3) continue;
         ci_capability_stem(word);
+        if (cap_is_stopword(word)) continue;
         /* A stem already present adds nothing and would double-count its
          * weight, so drop the duplicate rather than the query. */
         bool dup = false;
@@ -270,9 +211,6 @@ static struct cap_anchor *cap_anchor_for(struct cap_scan *s, const char *path)
     return NULL;
 }
 
-/* The file that OWNS an API: the declaring header when there is one, else the
- * defining translation unit. A caller looking for "what already does X" wants
- * the header it would include, not the .c it would never touch. */
 static const char *cap_anchor_path(const char *def_path, const char *decl_path)
 {
     size_t n = decl_path ? strlen(decl_path) : 0;
@@ -282,17 +220,7 @@ static const char *cap_anchor_path(const char *def_path, const char *decl_path)
     return decl_path && decl_path[0] ? decl_path : NULL;
 }
 
-/* An include guard is a macro, so the index records it as a symbol — but
- * `ZCL_CONSENSUS_VALIDATION_H` is not part of anything's API, and listing it
- * beside `validates_blob_size` both wastes a slot in a short list and inflates
- * the symbol count a reader is being invited to check by hand.
- *
- * The test is shape, not lookup: a macro whose name is entirely uppercase,
- * digits and underscores and ends in "_H". That is the guard convention this
- * tree uses everywhere. It can in principle exclude a real all-caps macro
- * named `*_H`; nothing in this tree is, and quietly dropping one from a
- * capability list is a far smaller error than teaching every reader to skip
- * the first line of every result. */
+/* Exclude uppercase macro names ending in _H: they are include guards. */
 static bool cap_is_include_guard(const char *name, char kind)
 {
     if (kind != 'M' || !name) return false;
@@ -320,10 +248,6 @@ static bool cap_contains(const char *hay, const char *needle)
     return false;
 }
 
-/* Build "(<col> LIKE ?k ESCAPE '\\' OR ...)" over `cols` for every stem.
- * The wildcard patterns are BOUND, never spliced, so this is a shape, not a
- * value. SQLite LIKE folds ASCII case without allocating a lower-case copy of
- * every candidate column for every term. */
 static bool cap_where(char *sql, size_t cap, const char *const *cols,
                       int ncols, int nterms)
 {
@@ -360,10 +284,6 @@ static void cap_bind_patterns(sqlite3_stmt *stmt,
     }
 }
 
-/* ── candidate scans ──────────────────────────────────────────────────── */
-
-/* Which query terms the name (name mask) or, failing that, the doc and
- * signature (doc mask) contain. */
 static void cap_term_masks(const struct cap_stemset *q,
                            const char *name, const char *doc, const char *sig,
                            uint32_t *nm, uint32_t *dm)
@@ -387,32 +307,27 @@ static void cap_record_name_hit(struct cap_anchor *a, const char *name,
         ci_cpy(a->syms[a->syms_listed++], sizeof(a->syms[0]), name);
 }
 
-/* One ordered symbol row. `name` / `anchor` absence and include guards are
- * not evidence. Adjacent equal names for one anchor count once because the
- * caller walks ORDER BY name, def_path: a declaration and a definition of
- * the same symbol sit next to each other. `symbol_count` is a count of the
- * API, not of index rows. */
-static void cap_symbol_row(struct cap_scan *s, struct ci_capability_query *q,
-                           const char *name, const char *defp,
-                           const char *declp, const char *grp,
-                           const char *doc, const char *sig,
-                           const char *kindtext)
+static void cap_symbol_mask_add(struct cap_scan *s, struct cap_anchor *a,
+                                uint32_t mask)
 {
-    char kind = kindtext && kindtext[0] ? kindtext[0] : '\0';
-    const char *anchor = cap_anchor_path(defp, declp);
-    if (!name || !anchor) return;
-    if (cap_is_include_guard(name, kind)) return;
-    q->symbol_rows++;
+    for (int i = 0; i < a->symbol_mask_count; i++)
+        if (a->symbol_masks[i] == mask) return;
+    if (a->symbol_mask_count >= CI_CAP_SYMBOL_MASK_CAP) {
+        a->symbol_masks_truncated = true;
+        s->truncated = true;
+        return;
+    }
+    a->symbol_masks[a->symbol_mask_count++] = mask;
+}
+
+static void cap_symbol_anchor_row(struct cap_scan *s, const char *anchor,
+                                  const char *name, const char *grp,
+                                  uint32_t nm, uint32_t dm, uint32_t base_mask)
+{
     struct cap_anchor *a = cap_anchor_for(s, anchor);
     if (!a) return;
     if (!a->group[0] && grp) ci_cpy(a->group, sizeof(a->group), grp);
-
-    uint32_t nm = 0, dm = 0;
-    cap_term_masks(&s->ss, name, doc, sig, &nm, &dm);
-    uint32_t base_mask = 0;
-    for (int i = 0; i < s->ss.term_count; ++i)
-        if ((nm | dm) & (1u << i)) base_mask |= 1u << s->ss.grp[i];
-    a->symbol_masks |= UINT64_C(1) << base_mask;
+    cap_symbol_mask_add(s, a, base_mask);
     if (nm) {
         cap_record_name_hit(a, name, nm);
     } else if (dm) {
@@ -421,12 +336,31 @@ static void cap_symbol_row(struct cap_scan *s, struct ci_capability_query *q,
     }
 }
 
-#if defined(_WIN32)
-/* Packed symbol image. Little-endian. Not a second authority: the bytes are
- * the store's symbol rows in ORDER BY name, def_path, and the header carries
- * the store's source_merkle_root_sha3. A different root rebuilds the image
- * from the store. SQLite LIKE stays the fallback when the image is absent
- * or the root is not sealed yet.
+/* Credit both the API declaration and its C implementation. Each anchor has
+ * its own file evidence and usage count; neither borrows the other's callers. */
+static void cap_symbol_row(struct cap_scan *s, struct ci_capability_query *q,
+                           const char *name, const char *defp,
+                           const char *declp, const char *grp,
+                           const char *doc, const char *sig,
+                           const char *kindtext)
+{
+    char kind = kindtext && kindtext[0] ? kindtext[0] : '\0';
+    const char *anchor = cap_anchor_path(defp, declp);
+    if (!name || !anchor || cap_is_include_guard(name, kind)) return;
+    q->symbol_rows++;
+    uint32_t nm = 0, dm = 0;
+    cap_term_masks(&s->ss, name, doc, sig, &nm, &dm);
+    uint32_t base_mask = 0;
+    for (int i = 0; i < s->ss.term_count; ++i)
+        if ((nm | dm) & (1u << i)) base_mask |= 1u << s->ss.grp[i];
+    cap_symbol_anchor_row(s, anchor, name, grp, nm, dm, base_mask);
+    size_t n = defp ? strlen(defp) : 0;
+    if (n >= 2 && defp[n - 2] == '.' && defp[n - 1] == 'c' &&
+        strcmp(anchor, defp) != 0)
+        cap_symbol_anchor_row(s, defp, name, grp, nm, dm, base_mask);
+}
+
+/* ZCLCAP01 is a sealed little-endian symbol-row image, not an authority.
  *
  *   0  char[8]  "ZCLCAP01"
  *   8  uint8[32] source_merkle_root_sha3
@@ -444,17 +378,9 @@ enum {
 static const char cap_pack_leaf[] = "capability_scan.v1";
 static const char cap_pack_magic[] = "ZCLCAP01";
 
-static unsigned char cap_fold_lut[256];
-static bool cap_fold_ready;
-
-static void cap_fold_init(void)
+static unsigned char cap_fold(unsigned char c)
 {
-    if (cap_fold_ready) return;
-    for (int i = 0; i < 256; i++)
-        cap_fold_lut[i] = (unsigned char)i;
-    for (int c = 'A'; c <= 'Z'; c++)
-        cap_fold_lut[c] = (unsigned char)(c - 'A' + 'a');
-    cap_fold_ready = true;
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
 }
 
 static void cap_put_u16(unsigned char *p, unsigned v)
@@ -472,19 +398,16 @@ static uint32_t cap_get_u32(const unsigned char *p)
     return zcl_read_u32_le(p);
 }
 
-/* ASCII case-fold substring. Same fold as SQLite's default LIKE, which is
- * what the SQL scan uses as the prefilter. Classification still goes through
- * cap_contains so a row's name-versus-doc mask does not move. */
 static bool cap_ascii_has(const char *hay, const char *needle)
 {
     if (!hay || !needle || !needle[0]) return false;
     size_t nl = strlen(needle);
     unsigned char n0 = (unsigned char)needle[0];
     for (const unsigned char *p = (const unsigned char *)hay; *p; p++) {
-        if (cap_fold_lut[*p] != n0) continue;
+        if (cap_fold(*p) != n0) continue;
         size_t i = 1;
         for (; i < nl; i++) {
-            if (!p[i] || cap_fold_lut[p[i]] != (unsigned char)needle[i])
+            if (!p[i] || cap_fold(p[i]) != (unsigned char)needle[i])
                 break;
         }
         if (i == nl) return true;
@@ -656,7 +579,6 @@ static bool cap_pack_apply(struct cap_scan *s, struct ci_capability_query *q,
     return p == end;
 }
 
-/* A packed image and its opened payload view. `image` is owned. */
 struct cap_pack_view {
     unsigned char *image;
     size_t length;
@@ -665,8 +587,6 @@ struct cap_pack_view {
     uint32_t count;
 };
 
-/* Opens the loaded image when it is present and current. Otherwise rebuilds
- * it from the store and saves it. False leaves no image behind. */
 static bool cap_pack_open_or_rebuild(struct ci_store *st, const char *root,
                                      const uint8_t merkle[32], bool found,
                                      struct cap_pack_view *v)
@@ -689,14 +609,10 @@ static bool cap_pack_open_or_rebuild(struct ci_store *st, const char *root,
     return true;
 }
 
-/* 1: scan consumed the pack. 0: caller should use SQL. -1: the checked
- * image could not be walked a second time, so scan state may be partial
- * and SQL must not run over it. */
 static int cap_pack_try(struct ci_store *st, struct cap_scan *s,
                         struct ci_capability_query *q, const char *root)
 {
     if (!st || !s || !q || !root || !root[0]) return 0;
-    cap_fold_init();
     uint8_t merkle[32];
     size_t merkle_len = 0;
     bool merkle_found = false;
@@ -717,26 +633,19 @@ static int cap_pack_try(struct ci_store *st, struct cap_scan *s,
     free(view.image);
     return applied ? 1 : -1;
 }
-#endif
 
 static bool cap_scan_symbols(struct ci_store *st, struct cap_scan *s,
                              struct ci_capability_query *q, const char *root)
 {
-#if defined(_WIN32)
     int packed = cap_pack_try(st, s, q, root);
     if (packed < 0)
         LOG_FAIL("codeindex", "capability symbol pack diverged from its image");
     if (packed > 0) return true;
-#else
-    (void)root;
-#endif
     static const char *const cols[] = { "name", "doc", "signature" };
     char where[4096];
     if (!cap_where(where, sizeof(where), cols, 3, s->ss.term_count))
         LOG_FAIL("codeindex", "capability symbol predicate overflow");
     char sql[4400];
-    /* Both index generations order by name and path. The newer index adds
-     * def_line before the rowid tie-break. Keep the original order on both. */
     if (snprintf(sql, sizeof(sql),
                  "SELECT name,def_path,decl_path,\"group\",doc,signature,kind"
                  " FROM symbols NOT INDEXED WHERE %s"
@@ -822,16 +731,55 @@ static bool cap_scan_files(struct ci_store *st, struct cap_scan *s,
     return true;
 }
 
-/* ── usage: the number the caller actually came for ───────────────────── */
+static void cap_doc_row(struct cap_scan *s, struct ci_capability_query *q,
+                        const char *path, const char *title,
+                        const char *summary, const char *headings)
+{
+    if (!path) return;
+    q->file_rows++;
+    struct cap_anchor *a = cap_anchor_for(s, path);
+    if (!a) return;
+    if (!a->group[0]) ci_cpy(a->group, sizeof(a->group), "docs");
+    cap_file_masks(s, a, path, "docs", NULL);
+    for (int t = 0; t < s->ss.term_count; t++) {
+        if (cap_contains(title, s->ss.stems[t]) ||
+            cap_contains(summary, s->ss.stems[t]) ||
+            cap_contains(headings, s->ss.stems[t]))
+            a->purpose_mask |= 1u << t;
+    }
+}
 
-/* Distinct files with a recorded call site of this anchor's symbols, and the
- * lowest-sorting one. `name_matched` selects the two bases documented on
- * ci_capability.count_basis: the stem-matched symbols of the anchor, or all of
- * them when nothing matched by name.
- *
- * The anchor is excluded from its own count. A header that declares a symbol
- * and a .c that defines it are different files, so a definition site is not
- * counted as a use of the header — only real callers are. */
+static bool cap_scan_docs(struct ci_store *st, struct cap_scan *s,
+                          struct ci_capability_query *q)
+{
+    static const char *const cols[] = { "path", "title", "summary", "headings" };
+    char where[4096];
+    if (!cap_where(where, sizeof(where), cols, 4, s->ss.term_count))
+        LOG_FAIL("codeindex", "capability docs predicate overflow");
+    char sql[4400];
+    if (snprintf(sql, sizeof(sql),
+                 "SELECT path,title,summary,headings FROM docs WHERE %s"
+                 " ORDER BY path ASC", where) >= (int)sizeof(sql))
+        LOG_FAIL("codeindex", "capability docs sql overflow");
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(ci_store_db(st), sql, -1, &stmt, NULL) != SQLITE_OK)
+        LOG_FAIL("codeindex", "prepare capability docs scan");
+    cap_bind_patterns(stmt, &s->ss);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {  // raw-sql-ok:codeindex-derived
+        cap_doc_row(s, q,
+                    (const char *)sqlite3_column_text(stmt, 0),
+                    (const char *)sqlite3_column_text(stmt, 1),
+                    (const char *)sqlite3_column_text(stmt, 2),
+                    (const char *)sqlite3_column_text(stmt, 3));
+    }
+    bool ok = rc == SQLITE_DONE;
+    if (sqlite3_finalize(stmt) != SQLITE_OK) ok = false;
+    if (!ok) LOG_FAIL("codeindex", "step capability docs scan");
+    return true;
+}
+
+/* Count distinct callers, excluding the anchor and declaration-only sites. */
 static bool cap_usage(struct ci_store *st, const struct cap_stemset *q,
                       const char *anchor, bool name_matched,
                       int *out_files, char *example, size_t example_cap)
@@ -895,29 +843,6 @@ static bool cap_is_header(const char *path)
     return n >= 2 && path[n - 2] == '.' && path[n - 1] == 'h';
 }
 
-static bool cap_is_c_file(const char *path)
-{
-    size_t n = path ? strlen(path) : 0;
-    return n >= 2 && path[n - 2] == '.' && path[n - 1] == 'c';
-}
-
-/* Basename minus one extension equals `stem`. "subsidy.c" matches "subsidy";
- * "test_amount_subsidy_edge.c" does not. */
-static bool cap_basename_eq(const char *path, const char *stem)
-{
-    const char *slash;
-    const char *base;
-    size_t n;
-    if (!path || !stem || !stem[0]) return false;
-    slash = strrchr(path, '/');
-    base = slash ? slash + 1 : path;
-    n = strlen(stem);
-    if (strncmp(base, stem, n) != 0) return false;
-    return base[n] == '.' || base[n] == '\0';
-}
-
-/* Base-term groups covered by a mask over the stem set. An alias hit covers
- * the term it stands for. */
 static uint32_t cap_groups(const struct cap_stemset *ss, uint32_t mask)
 {
     uint32_t r = 0;
@@ -926,8 +851,6 @@ static uint32_t cap_groups(const struct cap_stemset *ss, uint32_t mask)
     return r;
 }
 
-/* Every term located in the file's path or purpose: the file is ABOUT the
- * question, not merely holding symbols that echo it. */
 static bool cap_whole_cover(const struct cap_scan *s,
                             const struct cap_anchor *a)
 {
@@ -936,10 +859,39 @@ static bool cap_whole_cover(const struct cap_scan *s,
            (cap_groups(&s->ss, a->path_mask | a->purpose_mask) & full) == full;
 }
 
-static int cap_score(const struct cap_scan *s, const struct cap_anchor *a)
+static int cap_mask_weight(const struct cap_scan *s, uint32_t mask)
+{
+    uint32_t groups = cap_groups(&s->ss, mask);
+    int weight = 0;
+    for (int b = 0; b < s->ss.base; b++)
+        if (groups & (1u << b)) weight += (int)s->idf[b];
+    return weight;
+}
+
+static int cap_idf_terms(const struct cap_scan *s, const struct cap_anchor *a)
+{
+    return cap_mask_weight(s, a->name_mask | a->doc_mask | a->purpose_mask |
+                           a->path_mask | a->group_mask);
+}
+
+static int cap_idf_where(const struct cap_scan *s, const struct cap_anchor *a)
+{
+    return cap_mask_weight(s, a->path_mask | a->purpose_mask | a->stem_mask);
+}
+
+static int cap_field_score(const struct cap_scan *s, uint32_t mask,
+                           int weight, bool idf)
+{
+    if (idf) return cap_mask_weight(s, mask) * weight / 16;
+    return cap_popcount(cap_groups(&s->ss, mask)) * weight;
+}
+
+static int cap_score_mode(const struct cap_scan *s, const struct cap_anchor *a,
+                          bool idf)
 {
     const struct cap_stemset *ss = &s->ss;
-    int name = a->name_hits * CI_W_SYM_NAME;
+    int name = a->name_hits * CI_W_SYM_NAME +
+               (idf ? cap_mask_weight(s, a->name_mask) * CI_W_SYM_NAME / 16 : 0);
     if (name > CI_W_SYM_NAME_CAP) name = CI_W_SYM_NAME_CAP;
     int doc = a->doc_hits * CI_W_SYM_DOC;
     if (doc > CI_W_SYM_DOC_CAP) doc = CI_W_SYM_DOC_CAP;
@@ -947,10 +899,10 @@ static int cap_score(const struct cap_scan *s, const struct cap_anchor *a)
     int peers = a->dir_peers > CI_CAP_DIR_PEERS_CAP ? CI_CAP_DIR_PEERS_CAP
                                                     : a->dir_peers;
     int sc = name + doc +
-           cap_popcount(cap_groups(ss, a->purpose_mask)) * CI_W_FILE_PURPOSE +
-           cap_popcount(cap_groups(ss, a->path_mask)) * CI_W_FILE_PATH +
-           cap_popcount(cap_groups(ss, a->group_mask)) * CI_W_FILE_GROUP +
-           cap_popcount(cap_groups(ss, a->stem_mask)) * CI_W_FILE_STEM +
+           cap_field_score(s, a->purpose_mask, CI_W_FILE_PURPOSE, idf) +
+           cap_field_score(s, a->path_mask, CI_W_FILE_PATH, idf) +
+           cap_field_score(s, a->group_mask, CI_W_FILE_GROUP, idf) +
+           cap_field_score(s, a->stem_mask, CI_W_FILE_STEM, idf) +
            (ss->base >= 2 ? where * where * CI_W_WHERE_SQ : 0) +
            peers * CI_W_DIR_PEER +
            (cap_is_header(a->path) ? CI_W_HEADER : 0);
@@ -958,20 +910,28 @@ static int cap_score(const struct cap_scan *s, const struct cap_anchor *a)
     return sc;
 }
 
+static int cap_base_score(const struct cap_scan *s, const struct cap_anchor *a)
+{
+    return cap_score_mode(s, a, false);
+}
+
+static int cap_score(const struct cap_scan *s, const struct cap_anchor *a)
+{
+    return cap_score_mode(s, a, true);
+}
+
 static int cap_coherent_terms(const struct cap_scan *s, const struct cap_anchor *a)
 {
+    if (a->symbol_masks_truncated) return 0;
     uint32_t context = cap_groups(&s->ss, a->path_mask | a->purpose_mask);
     int best = cap_popcount(context);
-    for (unsigned i = 0; i < (1u << s->ss.base); ++i) {
-        if (a->symbol_masks & (UINT64_C(1) << i)) {
-            int n = cap_popcount(context | i);
-            if (n > best) best = n;
-        }
+    for (int i = 0; i < a->symbol_mask_count; i++) {
+        int n = cap_popcount(context | a->symbol_masks[i]);
+        if (n > best) best = n;
     }
     return best;
 }
 
-/* Check a referenced symbol using the same ownership and eligibility rules as the scan. */
 static bool cap_coherent_row(sqlite3_stmt *stmt, const struct cap_scan *s,
                              const struct cap_anchor *a, uint32_t context)
 {
@@ -990,7 +950,6 @@ static bool cap_coherent_row(sqlite3_stmt *stmt, const struct cap_scan *s,
     return (nm | dm) && (cap_groups(&s->ss, nm | dm) | context) == full;
 }
 
-/* Count distinct caller files of coherent symbols, using recorded names. */
 static bool cap_coherent_usage(struct ci_store *st, const struct cap_scan *s,
                                const struct cap_anchor *a, int *out)
 {
@@ -1028,10 +987,6 @@ static int cap_terms_matched(const struct cap_scan *s,
                         a->path_mask | a->group_mask));
 }
 
-/* Directory credit: how many OTHER anchors in this anchor's directory matched
- * the question. A module whose files all light up is a better answer than a
- * lone file that happens to echo a word. Keyed by a directory hash; a rare
- * collision only shares a little credit, it never drops a candidate. */
 static uint32_t cap_dir_key(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -1055,7 +1010,6 @@ static void cap_dir_credit(struct cap_scan *s)
     }
 }
 
-/* File stem: basename minus its extension. */
 static void cap_stem_of_path(const char *path, char *out, size_t cap)
 {
     const char *base = strrchr(path, '/');
@@ -1065,10 +1019,6 @@ static void cap_stem_of_path(const char *path, char *out, size_t cap)
     out[i] = '\0';
 }
 
-/* The longest common prefix of the listed symbol names, "" when shorter than
- * three characters. `validates_presence_of` + `validates_range` + … yields
- * "validates_", which is what makes the rendered label a fact about the code
- * rather than a phrase this file invented. */
 static void cap_common_prefix(const struct ci_capability *c, char *out,
                               size_t cap)
 {
@@ -1125,6 +1075,21 @@ static bool cap_scan_alloc(struct cap_scan *s)
     return true;
 }
 
+static void cap_idf_prepare(struct cap_scan *s)
+{
+    for (int i = 0; i < s->n; i++) {
+        uint32_t groups = cap_groups(&s->ss,
+            s->a[i].name_mask | s->a[i].doc_mask | s->a[i].purpose_mask |
+            s->a[i].path_mask | s->a[i].group_mask);
+        for (int b = 0; b < s->ss.base; b++)
+            if (groups & (1u << b)) s->df[b]++;
+    }
+    for (int b = 0; b < s->ss.base; b++) {
+        uint32_t n = (uint32_t)s->n;
+        s->idf[b] = n ? 1u + 63u * (n - s->df[b]) / n : 1u;
+    }
+}
+
 static bool cap_scan_run(struct codeindex *ci, struct cap_scan *s,
                          struct ci_capability_query *q)
 {
@@ -1132,8 +1097,12 @@ static bool cap_scan_run(struct codeindex *ci, struct cap_scan *s,
     /* Broad symbol matches must not fill the anchor table before a file with
      * whole-query purpose evidence is admitted. */
     bool ok = cap_scan_files(ci->store, s, q) &&
+              cap_scan_docs(ci->store, s, q) &&
               cap_scan_symbols(ci->store, s, q, ci->root);
-    if (ok) cap_dir_credit(s);
+    if (ok) {
+        cap_idf_prepare(s);
+        cap_dir_credit(s);
+    }
     ci_store_unlock(ci->store);
     free(s->slot);
     s->slot = NULL;
@@ -1143,34 +1112,55 @@ static bool cap_scan_run(struct codeindex *ci, struct cap_scan *s,
     return true;
 }
 
-/* insertion sort into the fixed pool, by score then path */
+static bool cap_pool_before(const struct cap_scan *s, int prev, int i,
+                            int psc, int sc, bool specific)
+{
+    if (!specific)
+        return psc > sc || (psc == sc &&
+               strcmp(s->a[prev].path, s->a[i].path) < 0);
+    int pi = cap_idf_where(s, &s->a[prev]);
+    int ci = cap_idf_where(s, &s->a[i]);
+    if (pi != ci) return pi > ci;
+    int ps = cap_popcount(cap_groups(&s->ss, s->a[prev].stem_mask));
+    int cs = cap_popcount(cap_groups(&s->ss, s->a[i].stem_mask));
+    if (ps != cs) return ps > cs;
+    bool pw = cap_whole_cover(s, &s->a[prev]);
+    bool cw = cap_whole_cover(s, &s->a[i]);
+    if (pw != cw) return pw > cw;
+    int pt = cap_terms_matched(s, &s->a[prev]);
+    int ct = cap_terms_matched(s, &s->a[i]);
+    if (pt != ct) return pt > ct;
+    return psc > sc || (psc == sc &&
+           strcmp(s->a[prev].path, s->a[i].path) < 0);
+}
+
 static void cap_pool_insert(const struct cap_scan *s, int *pool_idx,
-                            int *pool_n, int i, int sc)
+                            int *pool_n, int i, int sc, bool specific)
 {
     int at = *pool_n;
     while (at > 0) {
         int prev = pool_idx[at - 1];
-        int psc = cap_score(s, &s->a[prev]);
-        if (psc > sc ||
-            (psc == sc && strcmp(s->a[prev].path, s->a[i].path) < 0))
-            break;
-        if (at < CI_CAP_RANK_POOL) pool_idx[at] = prev;
+        int psc = specific ? cap_score(s, &s->a[prev])
+                           : cap_base_score(s, &s->a[prev]);
+        if (cap_pool_before(s, prev, i, psc, sc, specific)) break;
+        if (at < s->rank_cap) pool_idx[at] = prev;
         at--;
     }
-    if (at < CI_CAP_RANK_POOL) {
+    if (at < s->rank_cap) {
         pool_idx[at] = i;
-        if (*pool_n < CI_CAP_RANK_POOL) (*pool_n)++;
+        if (*pool_n < s->rank_cap) (*pool_n)++;
     }
 }
 
 static void cap_admit_pass(const struct cap_scan *s, int need,
-                           int *pool_idx, int *pool_n)
+                           int *pool_idx, int *pool_n, bool specific)
 {
     for (int i = 0; i < s->n; i++) {
-        if (cap_terms_matched(s, &s->a[i]) < need) continue;
-        int sc = cap_score(s, &s->a[i]);
+        if (cap_terms_matched(s, &s->a[i]) != need) continue;
+        int sc = specific ? cap_score(s, &s->a[i])
+                          : cap_base_score(s, &s->a[i]);
         if (sc <= 0) continue;
-        cap_pool_insert(s, pool_idx, pool_n, i, sc);
+        cap_pool_insert(s, pool_idx, pool_n, i, sc, specific);
     }
 }
 
@@ -1181,12 +1171,8 @@ static bool cap_pool_has(const int *pool_idx, int pool_n, int idx)
     return false;
 }
 
-/* A stem this common is a word like "block", not the name of the edit. */
 #define CI_CAP_RARE_PATH_MAX 32
 
-/* True when stem b is a better "file named for the question" than best.
- * More of the question matched by that filename wins; a tie prefers the
- * stem that occurs in fewer paths. */
 static bool cap_named_better(int b, int best, const int *hits, const int *cover)
 {
     if (best < 0) return true;
@@ -1194,10 +1180,6 @@ static bool cap_named_better(int b, int best, const int *hits, const int *cover)
     return hits[b] < hits[best];
 }
 
-/* The query stem whose filename covers the most of the question, when that
- * stem still occurs in few paths. "amount" may name a file and be rare, but
- * subsidy.c covers block, subsidy and height, so "subsidy" wins. NULL when
- * nothing qualifies. */
 static const char *cap_rarest_named(const struct cap_scan *s,
                                     const struct ci_capability_query *q)
 {
@@ -1218,7 +1200,7 @@ static const char *cap_rarest_named(const struct cap_scan *s,
         int matched = cap_terms_matched(s, &s->a[i]);
         for (int b = 0; b < nterms; b++) {
             if (covered & (1u << b)) hits[b]++;
-            if (!cap_basename_eq(s->a[i].path, q->stems[b])) continue;
+            if (!ci_cap_basename_eq(s->a[i].path, q->stems[b])) continue;
             named[b] = true;
             if (matched > cover[b]) cover[b] = matched;
         }
@@ -1230,18 +1212,18 @@ static const char *cap_rarest_named(const struct cap_scan *s,
     return best < 0 ? NULL : q->stems[best];
 }
 
-/* The fixed score pool dropped this named file. Keep it by replacing the
- * lowest-scoring occupant that is not itself named for `rare`. */
 static void cap_pool_keep_named(const struct cap_scan *s, const char *rare,
-                                int *pool_idx, int pool_n, int named_i)
+                                int *pool_idx, int pool_n, int named_i,
+                                bool specific)
 {
     int at = -1;
     int low = 0;
-    if (pool_n < CI_CAP_RANK_POOL) return;
+    if (pool_n < s->rank_cap) return;
     for (int i = 0; i < pool_n; i++) {
         int sc;
-        if (cap_basename_eq(s->a[pool_idx[i]].path, rare)) continue;
-        sc = cap_score(s, &s->a[pool_idx[i]]);
+        if (ci_cap_basename_eq(s->a[pool_idx[i]].path, rare)) continue;
+        sc = specific ? cap_score(s, &s->a[pool_idx[i]])
+                      : cap_base_score(s, &s->a[pool_idx[i]]);
         if (at < 0 || sc < low ||
             (sc == low && strcmp(s->a[pool_idx[i]].path,
                                  s->a[pool_idx[at]].path) > 0)) {
@@ -1252,46 +1234,37 @@ static void cap_pool_keep_named(const struct cap_scan *s, const char *rare,
     if (at >= 0) pool_idx[at] = named_i;
 }
 
-/* Term-count admission drops a file that is literally named for the rare
- * stem when the question also carries words that file does not use. Keep
- * those files when they still match at least half the question. */
 static void cap_admit_named(const struct cap_scan *s, const char *rare,
-                            int floor_need, int *pool_idx, int *pool_n)
+                            int floor_need, int *pool_idx, int *pool_n,
+                            bool specific)
 {
     if (!rare || !rare[0]) return;
     for (int i = 0; i < s->n; i++) {
-        if (!cap_basename_eq(s->a[i].path, rare)) continue;
+        if (!ci_cap_basename_eq(s->a[i].path, rare)) continue;
         if (cap_terms_matched(s, &s->a[i]) < floor_need) continue;
         if (cap_pool_has(pool_idx, *pool_n, i)) continue;
-        int sc = cap_score(s, &s->a[i]);
+        int sc = specific ? cap_score(s, &s->a[i])
+                          : cap_base_score(s, &s->a[i]);
         if (sc <= 0) continue;
-        cap_pool_insert(s, pool_idx, pool_n, i, sc);
+        cap_pool_insert(s, pool_idx, pool_n, i, sc, specific);
         if (!cap_pool_has(pool_idx, *pool_n, i))
-            cap_pool_keep_named(s, rare, pool_idx, *pool_n, i);
+            cap_pool_keep_named(s, rare, pool_idx, *pool_n, i, specific);
     }
 }
 
 static int cap_admit(const struct cap_scan *s, struct ci_capability_query *q,
-                     const char *rare, int *pool_idx)
+                     const char *rare, int *pool_idx, bool specific)
 {
-    /* Admission. Every term must be matched. Only if that is empty do we
-     * relax one term at a time, down to half the question (rounded up), and
-     * then only for a multi-term query: a one-term query that matched nothing
-     * has nothing to relax to, and relaxing it would return the whole tree.
-     * A relaxed answer is flagged and can never reach high confidence. A
-     * spoken-language question carries words no file shares, so n-1 alone
-     * answers almost none of them. */
-    int floor_need = (q->term_count + 1) / 2;
-    int need = q->term_count;
+    int floor_need = q->term_count > 3 ? 2 : (q->term_count + 1) / 2;
     int pool_n = 0;
-    for (; pool_n == 0 && need >= floor_need && need >= 1; need--) {
-        if (need < q->term_count) q->relaxed = true;
-        cap_admit_pass(s, need, pool_idx, &pool_n);
+    int full_n = 0;
+    for (int need = q->term_count; need >= floor_need && need >= 1; need--) {
+        cap_admit_pass(s, need, pool_idx, &pool_n, specific);
+        if (need == q->term_count) full_n = pool_n;
     }
-    /* Only a question that already had to drop a term. An all-term hit
-     * keeps the order it had. */
+    q->relaxed = full_n == 0;
     if (q->relaxed)
-        cap_admit_named(s, rare, floor_need, pool_idx, &pool_n);
+        cap_admit_named(s, rare, floor_need, pool_idx, &pool_n, specific);
     return pool_n;
 }
 
@@ -1306,6 +1279,10 @@ static bool cap_fill_candidate(struct codeindex *ci, const struct cap_scan *s,
         ci_cpy(c->symbols[k], sizeof(c->symbols[k]), a->syms[k]);
     c->symbol_count = a->name_hits;
     c->score = cap_score(s, a);
+    c->base_score = cap_base_score(s, a);
+    c->idf_terms = cap_idf_terms(s, a);
+    c->idf_where = cap_idf_where(s, a);
+    c->whole_cover = cap_whole_cover(s, a);
     c->terms_matched = cap_terms_matched(s, a);
     c->file_stem_terms = cap_popcount(cap_groups(&s->ss, a->stem_mask));
     c->coherent_terms_matched = cap_coherent_terms(s, a);
@@ -1345,56 +1322,6 @@ static bool cap_fill_pool(struct codeindex *ci, struct cap_scan *s,
     return true;
 }
 
-/* <0 when `p` is the file named for `rare` and `k` is not. Two such files
- * put the .c (the edit) ahead of the header. 0 when this key does not
- * decide. */
-static int cap_named_cmp(const struct ci_capability *p,
-                         const struct ci_capability *k, const char *rare)
-{
-    bool pn = rare && cap_basename_eq(p->header, rare);
-    bool kn = rare && cap_basename_eq(k->header, rare);
-    if (pn != kn) return pn ? -1 : 1;
-    if (!pn) return 0;
-    bool pc = cap_is_c_file(p->header), kc = cap_is_c_file(k->header);
-    if (pc != kc) return pc ? -1 : 1;
-    return 0;
-}
-
-/* Ranking order after usage is known: a file named for the rarest stem,
- * then terms answered, then whether the path or purpose covers the whole
- * question, then how load-bearing the file is, then the cheap score, then
- * path for determinism. Returns <0 when `p` goes first. */
-static int cap_order(const struct ci_capability *p,
-                     const struct ci_capability *k, const char *rare)
-{
-    int named = cap_named_cmp(p, k, rare);
-    if (named) return named;
-    if (p->terms_matched != k->terms_matched)
-        return p->terms_matched > k->terms_matched ? -1 : 1;
-    bool ps = p->score >= CI_W_WHOLE_COVER, ks = k->score >= CI_W_WHOLE_COVER;
-    if (ps != ks) return ps ? -1 : 1;
-    int pst = p->file_stem_terms >= 2 ? p->file_stem_terms : 0;
-    int kst = k->file_stem_terms >= 2 ? k->file_stem_terms : 0;
-    if (pst != kst) return pst > kst ? -1 : 1;
-    if (p->used_by_files != k->used_by_files)
-        return p->used_by_files > k->used_by_files ? -1 : 1;
-    if (p->score != k->score) return p->score > k->score ? -1 : 1;
-    return strcmp(p->header, k->header);
-}
-
-static void cap_rerank(struct ci_capability *pool, int pool_n, const char *rare)
-{
-    for (int i = 1; i < pool_n; i++) {
-        struct ci_capability key = pool[i];
-        int j = i - 1;
-        while (j >= 0 && cap_order(&pool[j], &key, rare) > 0) {
-            pool[j + 1] = pool[j];
-            j--;
-        }
-        pool[j + 1] = key;
-    }
-}
-
 int codeindex_capabilities(struct codeindex *ci, const char *text,
                            struct ci_capability *out, int cap,
                            struct ci_capability_query *q)
@@ -1416,7 +1343,17 @@ int codeindex_capabilities(struct codeindex *ci, const char *text,
 
     const char *rare = cap_rarest_named(&s, q);
     int pool_idx[CI_CAP_RANK_POOL];
-    int pool_n = cap_admit(&s, q, rare, pool_idx);
+    int base_idx[CI_CAP_ONE_RANK_POOL];
+    s.rank_cap = CI_CAP_ONE_RANK_POOL;
+    int pool_n = cap_admit(&s, q, rare, pool_idx, true);
+    struct ci_capability_query base_q = *q;
+    int base_n = cap_admit(&s, &base_q, rare, base_idx, false);
+    q->relaxed = q->relaxed && base_q.relaxed;
+    for (int i = 0; i < base_n; i++) {
+        if (pool_n >= CI_CAP_RANK_POOL) break;
+        if (!cap_pool_has(pool_idx, pool_n, base_idx[i]))
+            pool_idx[pool_n++] = base_idx[i];
+    }
     if (pool_n == 0) { free(s.a); return 0; }
 
     /* Materialise the pool, then buy the usage count for it. */
@@ -1425,7 +1362,8 @@ int codeindex_capabilities(struct codeindex *ci, const char *text,
     if (!cap_fill_pool(ci, &s, pool_idx, pool_n, pool))
         LOG_ERR("codeindex", "capability usage failed");
 
-    cap_rerank(pool, pool_n, q->relaxed ? rare : NULL);
+    if (!ci_cap_rerank(pool, pool_n, q->relaxed ? rare : NULL, q->term_count))
+        LOG_ERR("codeindex", "capability rank merge failed");
     int n = pool_n < cap ? pool_n : cap;
     for (int i = 0; i < n; i++) out[i] = pool[i];
     return n;

@@ -833,6 +833,60 @@ static int test_code_packet_creates_no_files(void)
     return failures;
 }
 
+static int test_code_packet_goal_only(void)
+{
+    int failures = 0;
+    TEST("code_packet: goal-only input seeds a bounded read-only capsule") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture());
+        ASSERT(pkt_index_build());
+        unsigned long long before = 0, after = 0;
+        int before_n = 0, after_n = 0;
+        pkt_tree(PKT_FIX, &before, &before_n);
+        struct json_value input;
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "goal", "small add"));
+        struct zcl_command_reply reply;
+        pkt_run(PKT_FIX, &input, &reply);
+        json_free(&input);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_write(&reply.data, NULL, 0) < 12288u);
+        ASSERT(json_get_bool(json_get(&reply.data, "goal_auto_seeded")));
+        bool found_file = false, found_symbol = false, found_verify = false;
+        const struct json_value *files = json_get(&reply.data, "files");
+        for (size_t i = 0; i < json_size(files); i++) {
+            const char *path = json_get_str(json_get(json_at(files, i), "path"));
+            if (path && strcmp(path, "core/modules/net/src/pk_small.c") == 0)
+                found_file = true;
+        }
+        const struct json_value *excerpts = json_get(&reply.data, "excerpts");
+        for (size_t i = 0; i < json_size(excerpts); i++) {
+            const struct json_value *row = json_at(excerpts, i);
+            const char *name = json_get_str(json_get(row, "symbol"));
+            const char *status = json_get_str(json_get(row, "status"));
+            if (name && strcmp(name, "pk_small_add") == 0 &&
+                status && strcmp(status, "ok") == 0)
+                found_symbol = true;
+        }
+        const struct json_value *gates = json_get(&reply.data, "gates");
+        for (size_t i = 0; i < json_size(gates); i++) {
+            const char *gate = json_get_str(json_at(gates, i));
+            if (gate && strstr(gate, "agent-verify ONLY=") != NULL)
+                found_verify = true;
+        }
+        ASSERT(found_file);
+        ASSERT(found_symbol);
+        ASSERT(found_verify);
+        zcl_command_reply_free(&reply);
+        pkt_tree(PKT_FIX, &after, &after_n);
+        ASSERT_EQ(before_n, after_n);
+        ASSERT(before == after);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_code_packet_generation_and_staleness(void)
 {
     int failures = 0;
@@ -1877,6 +1931,7 @@ int test_code_packet(void)
     failures += test_code_packet_markdown_fields();
     failures += test_code_packet_structured_only();
     failures += test_code_packet_creates_no_files();
+    failures += test_code_packet_goal_only();
     failures += test_code_packet_generation_and_staleness();
     failures += test_code_packet_authority_and_pattern();
     failures += test_code_packet_deterministic();

@@ -18,4 +18,11 @@ int ci_cap_alias_expand(const char base[][CI_CAPABILITY_TERM_MAX], int nbase,
                         char stems[][CI_CAPABILITY_TERM_MAX],
                         unsigned char *grp);
 
+#define CI_CAP_ONE_RANK_POOL 96
+#define CI_CAP_RANK_POOL  (CI_CAP_ONE_RANK_POOL * 2)
+
+bool ci_cap_basename_eq(const char *path, const char *stem);
+bool ci_cap_rerank(struct ci_capability *pool, int pool_n, const char *rare,
+                   int base_terms);
+
 #endif

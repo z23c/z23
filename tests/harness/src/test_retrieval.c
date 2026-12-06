@@ -25,6 +25,9 @@
 #include <base/safe_alloc.h>
 #include <base/log_level.h>
 #include <retrieval/retrieval.h>
+#include "codeindex/codeindex.h"
+#include "../../../cognition/modules/codeindex/src/codeindex_priv.h"
+#include <sqlite3.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -892,6 +895,101 @@ static int case_gold_diagnostics(void)
     return failures;
 }
 
+static int case_subwords(void)
+{
+    int failures = 0;
+    struct zcl_retrieval *r = zcl_retrieval_create();
+    RT_CHECK("subword fixture creates an index", r != NULL);
+    if (!r) return failures;
+    RT_CHECK("subword fixture indexes compound and plain documents",
+             zcl_retrieval_add(r, "compound", "testcache result") == 1 &&
+             zcl_retrieval_add(r, "plain", "test result cache") == 2 &&
+             zcl_retrieval_add(r, "other", "network") == 3);
+    struct zcl_retrieval_hit hits[4];
+    RT_CHECK("ordinary BM25 does not split compound tokens",
+             zcl_retrieval_query(r, "test cache", hits, 4) == 1 &&
+             strcmp(zcl_retrieval_name(r, hits[0].doc), "plain") == 0);
+    size_t count = 0;
+    bool ok = zcl_retrieval_query_checked_subwords(r, "test cache", hits, 4,
+                                                   &count);
+    bool compound = false;
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(zcl_retrieval_name(r, hits[i].doc), "compound") == 0)
+            compound = true;
+    RT_CHECK("checked subwords find the compound without changing the default",
+             ok && count == 2 && compound && zcl_retrieval_doc_len(r, 1) == 2);
+    size_t exact_count = 0, subword_count = 0;
+    struct zcl_retrieval_hit exact[2], discounted[2];
+    RT_CHECK("an exact compound keeps full BM25 weight",
+             zcl_retrieval_query_checked(r, "testcache", exact, 2,
+                                         &exact_count) &&
+             zcl_retrieval_query_checked_subwords(r, "testcache", discounted, 2,
+                                                  &subword_count) &&
+             exact_count == 1 && subword_count == 1 &&
+             exact[0].doc == discounted[0].doc &&
+             exact[0].score == discounted[0].score);
+    zcl_retrieval_destroy(r);
+    return failures;
+}
+
+static int rt_story_statement(unsigned kind, void *context, void *statement,
+                              void *expanded)
+{
+    (void)statement;
+    (void)expanded;
+    if (kind == SQLITE_TRACE_STMT) (*(unsigned *)context)++;
+    return 0;
+}
+
+static int case_story_join(void)
+{
+    int failures = 0;
+    struct ci_store *store = ci_store_open_path(":memory:");
+    RT_CHECK("story fixture opens an isolated store", store != NULL);
+    if (!store) return failures;
+    struct codeindex ci = {.store = store, .root = "fixture"};
+    sqlite3 *db = ci_store_db(store);
+    static const char seed[] =
+        "INSERT INTO groups(path,kind,parent,purpose) "
+        "VALUES('lib','lib','','lib');"
+        "INSERT INTO files(id,path,\"group\",purpose,content_sha3,mtime,line_count) "
+        "VALUES(1,'lib/a_testcache.c','lib','result',zeroblob(32),0,1),"
+        "(2,'lib/b_plain.c','lib','test result cache',zeroblob(32),0,1),"
+        "(3,'lib/c_net.c','lib','network',zeroblob(32),0,1),"
+        "(4,'lib/d_sync.c','lib','sync',zeroblob(32),0,1),"
+        "(5,'lib/e_proof.c','lib','proof',zeroblob(32),0,1),"
+        "(6,'lib/f_codec.c','lib','codec',zeroblob(32),0,1),"
+        "(7,'lib/g_index.c','lib','index',zeroblob(32),0,1),"
+        "(8,'lib/h_store.c','lib','store',zeroblob(32),0,1);";
+    RT_CHECK("story fixture seeds eight files",
+             sqlite3_exec(db, seed, NULL, NULL, NULL) == SQLITE_OK);
+    unsigned statements = 0;
+    struct ci_story_hit first[4], second[4];
+    size_t corpus = 0;
+    bool truncated = false;
+    (void)sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rt_story_statement, &statements);
+    int n = codeindex_search_story(&ci, "test result cache", first, 4,
+                                   &corpus, &truncated);
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+    bool compound = false;
+    for (int i = 0; i < n; i++)
+        if (strcmp(first[i].path, "lib/a_testcache.c") == 0) compound = true;
+    RT_CHECK("one joined statement builds the complete story corpus",
+             n > 0 && corpus == 8 && !truncated && statements == 1 && compound);
+    statements = 0;
+    (void)sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rt_story_statement, &statements);
+    int second_n = codeindex_search_story(&ci, "test result cache", second, 4,
+                                          &corpus, &truncated);
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+    RT_CHECK("a warm story query performs no SQLite statements",
+             second_n == n && statements == 0 && corpus == 8 &&
+             strcmp(first[0].path, second[0].path) == 0 &&
+             first[0].score == second[0].score);
+    ci_story_cache_close(&ci);
+    ci_store_close(store);
+    return failures;
+}
+
 int test_retrieval(void);
 int test_retrieval(void)
 {
@@ -907,6 +1005,8 @@ int test_retrieval(void)
     failures += case_checked_refusals();
     failures += case_gold_metrics();
     failures += case_gold_diagnostics();
+    failures += case_subwords();
+    failures += case_story_join();
     printf("retrieval: %d failure(s)\n", failures);
     return failures;
 }

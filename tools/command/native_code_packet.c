@@ -2,7 +2,8 @@
  *
  * The code.packet handler: ONE call that returns the work packet a builder
  * needs, composed from the index-backed code.* readers instead of a scout
- * pass. For each symbol it returns the verbatim definition (head and tail
+ * pass. A goal-only request seeds at most two story-ranked files and one
+ * definition. For each symbol it returns the verbatim definition (head and tail
  * elided past max_lines); for every touched file the covering test groups
  * (the code.tests resolver), the blast radius (the code.impact closure), the
  * module_capabilities and remote-class rows, the exact gate lines, and routed
@@ -259,12 +260,69 @@ static bool pk_parse_input(const struct zcl_command_request *request,
                        sizeof(in->files[0]), &in->files[0][0], &in->nfile,
                        pk_path_ok, "TOO_MANY_FILES", "BAD_PATH"))
         return false;
-    if (in->nsym == 0 && in->nfile == 0) {
-        pk_refuse(reply, "EMPTY_PACKET",
-                  "give at least one symbol or one file", "symbols,files");
-        return false;
+    in->auto_seed = in->nsym == 0 && in->nfile == 0;
+    return true;
+}
+
+#define PK_AUTO_REPLY_CAP ((size_t)10240u)
+#define PK_AUTO_FILES 2
+
+static bool pk_seed_file(struct pk_run *run, const char *path)
+{
+    if (!pk_path_ok(path)) return false;
+    for (int i = 0; i < run->in.nfile; i++)
+        if (strcmp(run->in.files[i], path) == 0) return true;
+    if (run->in.nfile >= PK_AUTO_FILES) return true;
+    int n = snprintf(run->in.files[run->in.nfile],
+                     sizeof(run->in.files[0]), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(run->in.files[0])) return false;
+    run->in.nfile++;
+    return true;
+}
+
+static bool pk_seed_definition(struct pk_run *run, const char *path)
+{
+    if (run->in.nsym > 0) return true;
+    static struct ci_symbol symbols[64];
+    int n = codeindex_symbols_in_file(run->ctx.ci, path, symbols, 64);
+    if (n < 0) return false;
+    for (int i = 0; i < n; i++) {
+        const struct ci_symbol *s = &symbols[i];
+        if ((s->kind != 'T' && s->kind != 't') || s->def_line <= 0 ||
+            strcmp(s->def_path, path) != 0 || !pk_ident_ok(s->name))
+            continue;
+        (void)snprintf(run->in.symbols[0], sizeof(run->in.symbols[0]),
+                       "%s", s->name);
+        run->in.nsym = 1;
+        break;
     }
     return true;
+}
+
+static bool pk_seed_goal(struct zcl_command_reply *reply, struct pk_run *run)
+{
+    if (!run->in.auto_seed) return true;
+    struct ci_story_hit hits[PK_AUTO_FILES];
+    size_t corpus = 0;
+    bool truncated = false;
+    int n = codeindex_search_story(run->ctx.ci, run->in.goal, hits,
+                                   PK_AUTO_FILES, &corpus, &truncated);
+    bool ok = n >= 0;
+    for (int i = 0; ok && i < n; i++)
+        ok = pk_seed_file(run, hits[i].path) &&
+             pk_seed_definition(run, hits[i].path);
+    if (ok && run->in.nfile > 0) return true;
+    if (!ok) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_QUERY",
+                               "rank", true, false,
+                               "could not rank files for the goal", "goal");
+        return false;
+    }
+    pk_refuse(reply, "EMPTY_PACKET",
+              "no files match the goal; give at least one symbol or one file",
+              "goal,symbols,files");
+    return false;
 }
 
 /* ── small JSON helpers ─────────────────────────────────────────────────── */
@@ -1195,6 +1253,7 @@ static void pk_run_reset(struct pk_run *run, int max_lines)
     run->declaration_output_failed = false;
     run->impact_error_path[0] = 0;
     run->traps = 0;
+    run->f.auto_seed = run->in.auto_seed;
     run->ctx.max_lines = max_lines;
 }
 
@@ -1303,6 +1362,12 @@ static bool pk_json_previous_failure(const struct pk_run *run,
     return ok;
 }
 
+static bool pk_tail_auto_seed(const struct pk_run *run, struct json_value *out)
+{
+    return !run->in.auto_seed ||
+           json_push_kv_bool(out, "goal_auto_seeded", true);
+}
+
 static bool pk_tail_header(const struct pk_run *run, struct json_value *out)
 {
     if (!json_push_kv_str(out, "name", run->f.name) ||
@@ -1317,7 +1382,7 @@ static bool pk_tail_header(const struct pk_run *run, struct json_value *out)
         !json_push_kv_int(out, "excerpt_lines", run->f.excerpt_lines) ||
         !json_push_kv_int(out, "bytes_read", (int64_t)run->ctx.bytes_read))
         return false;
-    return true;
+    return pk_tail_auto_seed(run, out);
 }
 
 static bool pk_tail_sections(const struct pk_run *run, struct json_value *out)
@@ -1622,12 +1687,19 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
     for (size_t i = 0; i < sizeof(built) / sizeof(built[0]); i++)
         built[i]->fr = run->ctx.fr;
     if (!pk_parse_input(request, reply, &run->in) ||
-        !pk_open(request, reply, run)) {
+        !pk_open(request, reply, run) || !pk_seed_goal(reply, run)) {
         pk_run_release(run);
         return;
     }
+    size_t budget = pk_reply_cap(request);
+    if (run->in.auto_seed && budget > PK_AUTO_REPLY_CAP)
+        budget = PK_AUTO_REPLY_CAP;
     struct json_value out;
-    enum pk_render_result fit = pk_fit(run, pk_reply_cap(request), &out);
+    enum pk_render_result fit = pk_fit(run, budget, &out);
+    if (fit == PK_RENDER_FIT && run->in.auto_seed && run->in.nfile > 1) {
+        run->in.nfile--;
+        fit = pk_fit(run, budget, &out);
+    }
     if (fit != PK_RENDER_OK) {
         if (fit == PK_RENDER_IMPACT) {
             json_free(&reply->data);

@@ -419,7 +419,9 @@ ZCL_COMMAND_READY_READ(
     "or absent index, an unsafe path, or an input past its bounds; never "
     "rebuilds, writes, locks or spawns. Output also depends on the mutable "
     "last-run artifact, which has no commit identity. symbols and files are JSON arrays "
-    "of strings supplied inside --input=JSON. max_lines is an integer from "
+    "of strings supplied inside --input=JSON. With neither, the goal seeds at most "
+    "two story-ranked files and one definition symbol, bounded below 12 KiB; "
+    "an empty ranking keeps EMPTY_PACKET. max_lines is an integer from "
     "20 to 120 (default 60).", 65536,
     "code,packet,brief,scout,excerpt,tests,impact,gates",
     "zcl.code_packet.input.v1", "zcl.code_packet.v1",

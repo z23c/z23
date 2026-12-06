@@ -81,6 +81,7 @@ bool ci_pages_discard(struct ci_store *store);
 bool ci_store_same_inode(struct ci_store *a, struct ci_store *b);
 struct ci_merkle;
 struct ci_merkle_leaf;
+struct zcl_retrieval;
 struct codeindex {
     bool one_shot;
     struct ci_store *store;
@@ -91,7 +92,13 @@ struct codeindex {
     uint8_t           fresh_merkle[32]; /* live digests of the last fresh walk */
     uint8_t           fresh_dep[32];
     char             root[CI_PATH_MAX];
+    struct codeindex *story_owner;
+    struct ci_store *story_store;
+    struct zcl_retrieval *story;
+    size_t story_files;
 };
+
+void ci_story_cache_close(struct codeindex *ci);
 
 static inline void ci_cpy(char *dst, size_t cap, const char *src)
 {
@@ -178,7 +185,6 @@ struct ci_store *ci_store_open_readonly_fd(int fd);
  * not the directory-relative authority. */
 bool ci_store_write_image_child(struct ci_store *s,
                                 struct platform_directory_child *child);
-#if defined(_WIN32)
 bool ci_merkle_snapshot_image_load_windows(
     const char *root, const char *leaf, size_t maximum,
     unsigned char **image_out, size_t *length_out, bool *found);
@@ -187,7 +193,6 @@ bool ci_merkle_snapshot_image_save_windows(
     size_t length);
 bool ci_merkle_snapshot_image_forget_windows(const char *root,
                                              const char *leaf);
-#endif
 
 /* The racy-clean rule for Merkle leaves (codeindex_merkle_settled.c): the
  * second a pass begins in, and the mtime nanoseconds such a pass may record

@@ -47,8 +47,8 @@
  * clear it short of destroying the index, which is the point — a retrieval
  * index that degrades quietly is worse than one that stops.
  *
- * NOT PERSISTENT. The corpus is rebuilt from its source on each run; there is
- * no on-disk index format and no staleness key to get wrong.
+ * NOT PERSISTENT. A codeindex handle may reuse its in-memory corpus across
+ * queries; there is no on-disk index format or staleness key to get wrong.
  */
 
 #ifndef ZCL_RETRIEVAL_H
@@ -109,6 +109,15 @@ bool zcl_retrieval_query_checked(const struct zcl_retrieval *r,
                                  const char *query,
                                  struct zcl_retrieval_hit *out, size_t cap,
                                  size_t *out_count);
+
+/* Checked query with discounted substring matches for compound code tokens.
+ * Exact BM25 matches keep full weight. A subword of three or more bytes also
+ * matches inside a longer token with one quarter weight times its length ratio.
+ * The corpus and ordinary query APIs are unchanged. */
+bool zcl_retrieval_query_checked_subwords(const struct zcl_retrieval *r,
+                                          const char *query,
+                                          struct zcl_retrieval_hit *out,
+                                          size_t cap, size_t *out_count);
 
 /* Stored fields. NULL for an unknown id. */
 const char *zcl_retrieval_name(const struct zcl_retrieval *r, uint32_t doc);

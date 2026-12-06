@@ -134,6 +134,7 @@ struct pk_input {
     int nfile;
     int max_lines;
     bool include_markdown;
+    bool auto_seed;
 };
 
 struct pk_group_line {
@@ -163,6 +164,7 @@ struct pk_facts {
     int excerpt_lines;
     int max_dependents;
     int ntouch;
+    bool auto_seed;
 };
 
 /* Packet-shape pieces (native_code_packet_md.c). */

@@ -1,10 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Retained-handle Windows publication for sealed Merkle cache bytes. */
+ * purpose: Retained-handle publication for sealed Merkle cache bytes. */
 
 #include "codeindex_priv.h"
 #include "codeindex/codeindex_merkle.h"
-
-#if defined(_WIN32)
 
 #include "platform/private_directory.h"
 #include "util/log_macros.h"
@@ -177,7 +175,3 @@ bool ci_merkle_snapshot_image_forget_windows(const char *root,
     platform_directory_transaction_close(&directory);
     return ok;
 }
-
-#else
-typedef int codeindex_merkle_snapshot_windows_not_built;
-#endif
