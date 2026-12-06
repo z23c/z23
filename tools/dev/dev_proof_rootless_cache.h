@@ -30,6 +30,28 @@ struct zcl_dev_warm_tu_stats {
     size_t hits, misses, refused;
 };
 
+#if defined(__linux__)
+enum zcl_dev_warm_tu_lex_policy {
+    ZCL_DEV_WARM_TU_LEX_SYSTEM = 1,
+    ZCL_DEV_WARM_TU_LEX_RELOCATE = 2,
+};
+
+/* Zero-initialize once, scan complete chunks, then finish at end of input.
+ * Keep the policy unchanged across all chunks of one source. */
+struct zcl_dev_warm_tu_lexer {
+    unsigned mode, escaped_mode, directive, include_form, policy;
+    unsigned component, dots, percent_bol, continued_cr;
+    size_t word_length, path_length;
+    bool word_overflow, not_bol;
+    char path_first;
+    char word[14];
+};
+
+bool zcl_dev_warm_tu_lexer_scan(struct zcl_dev_warm_tu_lexer *state,
+    const char *bytes, size_t count, unsigned policy);
+bool zcl_dev_warm_tu_lexer_finish(struct zcl_dev_warm_tu_lexer *state);
+#endif
+
 enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seal(const char *store,
     const uint8_t build_system_id[32], const struct zcl_compile_observation *observation,
     const struct zcl_action_root_result *compiled);

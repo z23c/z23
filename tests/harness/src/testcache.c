@@ -366,8 +366,9 @@ static bool trc_file_hash(struct testcache *tc, const char *relpath,
  * Hashing the environment beats denylisting the ~16 groups: it is exhaustive by
  * construction and cannot rot when someone adds the 17th gate. We fold every
  * ZCL_-prefixed variable (they are this project's namespace: gates, fuzz seeds,
- * fixture path overrides, tunables) plus HOME (the ~/.zcash-params root) and the
- * two legacy-named gates.
+ * fixture path overrides, tunables) plus the two legacy-named gates. HOME is
+ * excluded because it selects per-account storage, not test coverage; groups
+ * that read external parameter files are denylisted below.
  *
  * EXCLUDED, and it must stay that way: the cache's OWN control variables and
  * ZCL_FAST_* and the lint-only ZCL_LINT_TU_CACHE switch. Fast-CI exports its
@@ -407,8 +408,7 @@ static bool trc_env_is_relevant(const char *entry)
         return false;
     if (namelen > 4 && strncmp(entry, "ZCL_", 4) == 0)
         return true;
-    static const char *const extra[] = { "HOME", "EQUIHASH_TEST",
-                                         "REDUCER_FUZZ_SEED" };
+    static const char *const extra[] = { "EQUIHASH_TEST", "REDUCER_FUZZ_SEED" };
     for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++)
         if (strlen(extra[i]) == namelen &&
             strncmp(entry, extra[i], namelen) == 0)

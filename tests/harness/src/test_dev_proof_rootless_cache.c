@@ -382,6 +382,54 @@ _test_next:
     return (int)failures;
 }
 
+static const char tu_c23_source[] =
+    "#include <stdint.h>\n"
+    "#pragma once\n"
+    "#define TU_CAT_(a, b) a##b\n"
+    "#define TU_CAT(a, b) TU_CAT_(a, b)\n"
+    "#define TU_SUM(a, b) ((a) + \\\n"
+    "                        (b))\n"
+    "/* __DATE__ #embed #line */\n"
+    "// __TIME__ #include \"../escape.h\"\n"
+    "__asm__(\"nop\");\n"
+    "int legacy_import_foo(void);\n"
+    "int TU_CAT(legacy_import_, foo)(void) {\n"
+    "    static const char text[] = \"\\n ../ #1 #/ // pragma import embed\";\n"
+    "    static const char quoted[] = \"\\\"__DATE__\\\"\";\n"
+    "    char slash = '\\\\';\n"
+    "    char quote = '\\'';\n"
+    "    return (int)TU_SUM(sizeof(uint32_t), text[0]) + quoted[0] + slash + quote;\n"
+    "}\n";
+
+static int test_warm_tu_c23_roundtrip(const char *root)
+{
+    unsigned failures = 0;
+    char cwd[PATH_MAX], store[PATH_MAX], hex[65], sealed[PATH_MAX];
+    const uint8_t build[32] = {12};
+    struct tu_fixture f = {0};
+    struct zcl_dev_warm_tu unit;
+    snprintf(cwd, sizeof(cwd), "%s/c23-work", root);
+    snprintf(store, sizeof(store), "%s/c23-store", root);
+    TEST("real C23 and pinned system headers admit and hit the warm TU cache") {
+        ASSERT(mkdir(cwd, 0700) == 0);
+        ASSERT(tu_write_fixture(cwd, "c23.c", tu_c23_source));
+        ASSERT(tu_fixture_compile(cwd, "c23.c", "c23", &f));
+        ASSERT_EQ(tu_fixture_seal(store, build, &f), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(tu_remove_outputs(&f));
+        unit = (struct zcl_dev_warm_tu){&f.replay, f.compiled.root, true};
+        ASSERT_EQ(zcl_dev_warm_tu_restore(store, build, &unit), ZCL_DEV_WARM_TU_HIT);
+        zcl_hex_encode(f.compiled.root, 32, hex);
+        snprintf(sealed, sizeof(sealed), "%s/tu/%s/unit.o", store, hex);
+        ASSERT(tu_outputs_match(&f, sealed));
+        ASSERT(tu_remove_outputs(&f));
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&f.compiled);
+    zcl_compile_observation_close(f.observation);
+    return (int)failures;
+}
+
 static bool indexed_snapshot(const char *path, const char *b_source)
 {
     char early[PATH_MAX], late[PATH_MAX];
@@ -659,6 +707,38 @@ static bool tu_relocation_restore(const char *store, const uint8_t build[32],
         strcmp(bytes, "build/dev-obj/epochs/profile/a.o: a.c late/shared.h\n") == 0;
 }
 
+static bool tu_lexer_chunk(struct zcl_dev_warm_tu_lexer *state,
+    const char *bytes, size_t count, unsigned policy)
+{
+    bool system = (policy & ZCL_DEV_WARM_TU_LEX_SYSTEM) != 0;
+    if (policy & ZCL_DEV_WARM_TU_LEX_RELOCATE)
+        return zcl_dev_warm_tu_source_relocatable(bytes, count, state, system);
+    return zcl_dev_warm_tu_lexer_scan(state, bytes, count, policy);
+}
+
+static bool tu_lexer_admits(const char *text, unsigned policy, bool bytewise)
+{
+    struct zcl_dev_warm_tu_lexer state = {0};
+    size_t count = strlen(text);
+    if (!bytewise)
+        return tu_lexer_chunk(&state, text, count, policy) &&
+            zcl_dev_warm_tu_lexer_finish(&state);
+    for (size_t i = 0; i < count; ++i)
+        if (!tu_lexer_chunk(&state, text + i, 1, policy)) return false;
+    return zcl_dev_warm_tu_lexer_finish(&state);
+}
+
+static bool tu_lexer_admits_all(const char *text, unsigned policy)
+{
+    return tu_lexer_admits(text, policy, false) && tu_lexer_admits(text, policy, true);
+}
+
+static bool tu_lexer_refuses(const char *text)
+{
+    return !tu_lexer_admits_all(text, 0) &&
+        !tu_lexer_admits_all(text, ZCL_DEV_WARM_TU_LEX_RELOCATE);
+}
+
 static int test_warm_tu_relocation_policy(const char *root)
 {
     unsigned failures = 0;
@@ -677,9 +757,51 @@ static int test_warm_tu_relocation_policy(const char *root)
             argv[4] = refused[i];
             ASSERT(zcl_dev_warm_tu_cwd_identity(&action) == root);
         }
-        unsigned directive = 0;
-        ASSERT(zcl_dev_warm_tu_source_relocatable("#  li", 5, &directive));
-        ASSERT(!zcl_dev_warm_tu_source_relocatable("ne", 2, &directive));
+        struct zcl_dev_warm_tu_lexer directive = {0};
+        ASSERT(zcl_dev_warm_tu_source_relocatable("#  li", 5, &directive, false));
+        ASSERT(!zcl_dev_warm_tu_source_relocatable("ne", 2, &directive, false));
+        PASS();
+    }
+    TEST("C23 lexer admits real source in whole and bytewise chunks but fails closed") {
+        static const char *const safe[] = {
+            "#include <stdint.h>\n",
+            "#include \"foo..bar.h\"\n",
+            "#define HEADER <stdint.h>\n#include HEADER\n",
+            "#pragma once\n#define TU_CAT(a, b) a##b\n",
+            "#define TU_SUM(a, b) ((a) + \\\n(b))\n",
+            "const char s[] = \"\\n ../ #1 #/ // pragma import embed\";\n",
+            "/* __DATE__ #embed #line */\n// __TIME__\n",
+            "int legacy_import_foo;\n__asm__(\"nop\");\n",
+            "const char q = '\\''; const char b = '\\\\';\n",
+        };
+        for (size_t i = 0; i < sizeof(safe) / sizeof(safe[0]); ++i) {
+            ASSERT(tu_lexer_admits_all(safe[i], 0));
+            ASSERT(tu_lexer_admits_all(safe[i], ZCL_DEV_WARM_TU_LEX_RELOCATE));
+        }
+        ASSERT(tu_lexer_admits_all("__FILE__ __BASE_FILE__\n", 0));
+        ASSERT(tu_lexer_admits_all("__FILE__ __BASE_FILE__\n",
+                                   ZCL_DEV_WARM_TU_LEX_RELOCATE));
+        ASSERT(tu_lexer_admits_all("#include_next <stdint.h>\n",
+                                   ZCL_DEV_WARM_TU_LEX_SYSTEM));
+        ASSERT(tu_lexer_admits_all("#include_next \"../pinned.h\"\n",
+                                   ZCL_DEV_WARM_TU_LEX_SYSTEM |
+                                   ZCL_DEV_WARM_TU_LEX_RELOCATE));
+        ASSERT(tu_lexer_admits_all("#include \"/pinned.h\"\n",
+                                   ZCL_DEV_WARM_TU_LEX_SYSTEM));
+        static const char *const unsafe[] = {
+            "__DATE__", "__TIME__", "__TIMESTAMP__",
+            "const char *s = __DA\\\nTE__;\n",
+            "#line 1 \"forged.c\"\n", "%:line 1 \"forged.c\"\n",
+            "# /* forge */ line 1 \"forged.c\"\n",
+            "#embed \"payload.bin\"\n",
+            "#if __has_embed(\"payload.bin\")\n#endif\n",
+            "#include \"../escape.h\"\n", "#include \"dir/../escape.h\"\n",
+            "#include \"..\\escape.h\"\n", "#include \"/escape.h\"\n",
+            "#include <../escape.h>\n", "#include \"C:/escape.h\"\n",
+            "#include_next <stdint.h>\n", "/*", "const char s[] = \"x;",
+        };
+        for (size_t i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); ++i)
+            ASSERT(tu_lexer_refuses(unsafe[i]));
         PASS();
     }
 _test_next:
@@ -1965,6 +2087,7 @@ int test_dev_proof_rootless_cache(void)
     failures += test_warm(root);
     failures += test_warm_tu_build_system_id();
     failures += test_warm_tu(root);
+    failures += test_warm_tu_c23_roundtrip(root);
     failures += test_indexed_warm_tu(root);
     failures += test_warm_tu_epoch(root);
     failures += test_warm_tu_relocation_policy(root);

@@ -14,7 +14,7 @@ const char *zcl_dev_warm_tu_cwd_identity(const struct zcl_action_root_request *a
 bool zcl_dev_warm_tu_depfile_relocatable(FILE *file,
     const char *physical_root);
 bool zcl_dev_warm_tu_source_relocatable(const char *bytes, size_t count,
-    unsigned *directive);
+    struct zcl_dev_warm_tu_lexer *directive, bool system_header);
 #endif
 
 /* The Linux index uses an existing absolute store and clean relative output

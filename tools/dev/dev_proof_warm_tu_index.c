@@ -450,26 +450,14 @@ bool zcl_dev_warm_tu_depfile_relocatable(FILE *file,
     }
 }
 
-/* Synthetic filenames can make the map affect the same source differently
- * at each cwd. Refuse #line, numeric markers and comments after '#' in the
- * relocatable subset. The existing lexical policy refuses splices/digraphs. */
+/* Prefix mapping canonicalizes __FILE__ and __BASE_FILE__. Synthetic line
+ * markers stay refused; comments, literals and chunks share one lexer. */
 bool zcl_dev_warm_tu_source_relocatable(const char *bytes, size_t count,
-    unsigned *directive)
+    struct zcl_dev_warm_tu_lexer *directive, bool system_header)
 {
-    const char line[] = "line";
-    unsigned state = *directive;
-    for (size_t i = 0; i < count; ++i) {
-        char ch = bytes[i];
-        if (state == 1 && strchr(" \t\v\f", ch)) continue;
-        if (state == 1 && strchr("/0123456789", ch)) return false;
-        if (state && ch == line[state - 1]) {
-            if (++state == sizeof(line)) return false;
-        } else {
-            state = ch == '#' ? 1u : 0u;
-        }
-    }
-    *directive = state;
-    return true;
+    unsigned policy = ZCL_DEV_WARM_TU_LEX_RELOCATE;
+    if (system_header) policy |= ZCL_DEV_WARM_TU_LEX_SYSTEM;
+    return zcl_dev_warm_tu_lexer_scan(directive, bytes, count, policy);
 }
 
 struct epoch_paths {

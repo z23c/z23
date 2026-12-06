@@ -3767,6 +3767,42 @@ static int tc_phase_h_stress_env(void)
     return failures;
 }
 
+static bool tc_home_probe(const char *home, bool store, uint8_t key[32], bool *hit)
+{
+    if (setenv("HOME", home, 1) != 0) return false;
+    struct testcache *tc = testcache_open(TC_FIX);
+    if (!tc) return false;
+    struct testcache_probe p = {0};
+    testcache_probe_group(tc, "test_demo_entry", &p);
+    bool ok = p.key_valid && p.cacheable;
+    if (ok) {
+        memcpy(key, p.key, 32);
+        *hit = p.hit;
+        if (store) testcache_store_pass(tc, p.key);
+    }
+    testcache_close(tc);
+    return ok;
+}
+
+static int tc_phase_home_isolation(void)
+{
+    int failures = 0;
+    struct tc_envsave saved;
+    tc_env_capture(&saved, "HOME");
+    TC_CHECK("HOME isolation restores its fixture",
+             write_fixture(TC_LEAF_A, TC_OTHER_A, TC_H_A));
+    TC_CHECK("HOME isolation starts with an empty verdict store",
+             tc_shell("rm -rf %s/.zvcs/objects", TC_FIX));
+    uint8_t first[32] = {0}, second[32] = {0};
+    bool first_hit = false, second_hit = false;
+    bool ok = tc_home_probe("/isolated/home-a", true, first, &first_hit) &&
+        tc_home_probe("/isolated/home-b", false, second, &second_hit);
+    TC_CHECK("HOME changes preserve the cache key and reuse the stored PASS",
+             ok && !first_hit && second_hit && memcmp(first, second, 32) == 0);
+    tc_env_restore(&saved, "HOME");
+    return failures;
+}
+
 static int tc_phase_inherited_flags(void)
 {
     int failures = 0;
@@ -4275,6 +4311,7 @@ int test_testcache(void)
     failures += tc_phase_f_def_registry();
     failures += tc_phase_g_no_graph();
     failures += tc_phase_h_stress_env();
+    failures += tc_phase_home_isolation();
     failures += tc_phase_inherited_flags();
     failures += tc_phase_fast_record();
     failures += tc_phase_env_restore_probe();

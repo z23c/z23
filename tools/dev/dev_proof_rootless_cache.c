@@ -210,52 +210,378 @@ static const char *tu_leaf(const char *path)
     return strrchr(path, '/') + 1;
 }
 
-/* The action codec does not record clock values or inode identity. Admit a
- * conservative lexical subset, including literal conditional lookups. Refuse
- * spellings that can hide a clock macro through translation or token pasting. */
-static bool tu_text_safe(const char *s)
+enum {
+    TU_LEX_CODE, TU_LEX_LINE, TU_LEX_BLOCK, TU_LEX_STAR,
+    TU_LEX_STRING, TU_LEX_CHAR, TU_LEX_SLASH, TU_LEX_PERCENT,
+    TU_LEX_ESCAPED, TU_LEX_ANGLE,
+};
+enum { TU_DIRECTIVE_NONE, TU_DIRECTIVE_HASH, TU_DIRECTIVE_INCLUDE, TU_DIRECTIVE_OTHER };
+enum { TU_INCLUDE_WAIT, TU_INCLUDE_QUOTE, TU_INCLUDE_ANGLE, TU_INCLUDE_DONE };
+
+static bool tu_newline(char ch)
 {
-    static const char *const unsupported[] = {
-        "__TIME__", "__DATE__", "__TIMESTAMP__", "##", "%:", "??", "\\",
-        "pragma", "_Pragma", "include_next", "import", "asm", "../",
-    };
-    for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i)
-        if (strstr(s, unsupported[i])) return false;
-    for (const char *p = s; (p = strstr(p, "embed")); p += 5)
-        if ((size_t)(p - s) < 6 || memcmp(p - 6, "__has_", 6)) return false;
+    return ch == '\n' || ch == '\r';
+}
+
+static bool tu_space(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\v' || ch == '\f';
+}
+
+static bool tu_ident(char ch)
+{
+    unsigned char c = (unsigned char)ch;
+    return c == '_' || c >= 0x80 || (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static void tu_word_reset(struct zcl_dev_warm_tu_lexer *state)
+{
+    state->word_length = 0;
+    state->word_overflow = false;
+    state->word[0] = 0;
+}
+
+static bool tu_word_forbidden(const struct zcl_dev_warm_tu_lexer *state)
+{
+    if (state->word_overflow) return false;
+    if (!strcmp(state->word, "__TIME__") || !strcmp(state->word, "__DATE__") ||
+        !strcmp(state->word, "__TIMESTAMP__") || !strcmp(state->word, "__has_embed"))
+        return true;
+    return false;
+}
+
+static bool tu_directive_word(struct zcl_dev_warm_tu_lexer *state)
+{
+    bool next = !state->word_overflow && !strcmp(state->word, "include_next");
+    if (next && !(state->policy & ZCL_DEV_WARM_TU_LEX_SYSTEM)) return false;
+    if (!state->word_overflow &&
+        (!strcmp(state->word, "include") || next)) {
+        state->directive = TU_DIRECTIVE_INCLUDE;
+        state->include_form = TU_INCLUDE_WAIT;
+    } else {
+        state->directive = TU_DIRECTIVE_OTHER;
+    }
     return true;
 }
 
-static bool tu_input_bytes(int fd, const uint8_t expected[32], bool relocate)
+static bool tu_word_finish(struct zcl_dev_warm_tu_lexer *state)
 {
-    unsigned directive = 0;
-    char buf[16384 + 16 + 1];
-    size_t carry = 0;
+    if (!state->word_length) return true;
+    bool ok = state->directive == TU_DIRECTIVE_HASH ?
+        tu_directive_word(state) : !tu_word_forbidden(state);
+    tu_word_reset(state);
+    return ok;
+}
+
+static bool tu_word_append(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (state->word_length >= sizeof(state->word) - 1) {
+        state->word_overflow = true;
+    } else {
+        state->word[state->word_length++] = ch;
+        state->word[state->word_length] = 0;
+    }
+    return state->directive != TU_DIRECTIVE_HASH || state->word_overflow ||
+        (strcmp(state->word, "line") && strcmp(state->word, "embed"));
+}
+
+static void tu_include_start(struct zcl_dev_warm_tu_lexer *state)
+{
+    state->component = 0;
+    state->dots = 0;
+    state->path_length = 0;
+    state->path_first = 0;
+}
+
+static bool tu_include_separator(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if ((state->component == 2 && state->dots == 2) ||
+        !state->path_length || ch == '\\') return false;
+    state->component = 0;
+    state->dots = 0;
+    return true;
+}
+
+static bool tu_include_drive(const struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    char first = state->path_first;
+    bool alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
+    return state->path_length == 1 && ch == ':' && alpha;
+}
+
+static bool tu_include_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (state->policy & ZCL_DEV_WARM_TU_LEX_SYSTEM) return true;
+    if (ch == '/' || ch == '\\') return tu_include_separator(state, ch);
+    if (tu_include_drive(state, ch)) return false;
+    if (!state->path_length) state->path_first = ch;
+    if (state->path_length < 2) ++state->path_length;
+    if (state->component < 3) {
+        ++state->component;
+        state->dots = ch == '.' ? state->dots + 1 : 3;
+    }
+    return true;
+}
+
+static bool tu_include_finish(const struct zcl_dev_warm_tu_lexer *state)
+{
+    return (state->policy & ZCL_DEV_WARM_TU_LEX_SYSTEM) ||
+        state->component != 2 || state->dots != 2;
+}
+
+static bool tu_code_newline(struct zcl_dev_warm_tu_lexer *state)
+{
+    if (!tu_word_finish(state)) return false;
+    state->directive = TU_DIRECTIVE_NONE;
+    state->include_form = TU_INCLUDE_WAIT;
+    state->not_bol = false;
+    return true;
+}
+
+static bool tu_code_hash(struct zcl_dev_warm_tu_lexer *state)
+{
+    if (!tu_word_finish(state)) return false;
+    state->directive = TU_DIRECTIVE_HASH;
+    state->include_form = TU_INCLUDE_WAIT;
+    state->not_bol = true;
+    return true;
+}
+
+static bool tu_code_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (tu_newline(ch)) return tu_code_newline(state);
+    if (tu_space(ch)) return tu_word_finish(state);
+    if (!state->not_bol && ch == '#') return tu_code_hash(state);
+    state->not_bol = true;
+    if (state->directive == TU_DIRECTIVE_HASH && ch >= '0' && ch <= '9') {
+        if (state->policy & ZCL_DEV_WARM_TU_LEX_RELOCATE) return false;
+        state->directive = TU_DIRECTIVE_OTHER;
+    }
+    if (tu_ident(ch)) {
+        if (state->directive == TU_DIRECTIVE_INCLUDE &&
+            state->include_form == TU_INCLUDE_WAIT)
+            state->include_form = TU_INCLUDE_DONE;
+        return tu_word_append(state, ch);
+    }
+    if (state->directive == TU_DIRECTIVE_HASH) state->directive = TU_DIRECTIVE_OTHER;
+    if (state->directive == TU_DIRECTIVE_INCLUDE &&
+        state->include_form == TU_INCLUDE_WAIT)
+        state->include_form = TU_INCLUDE_DONE;
+    return tu_word_finish(state);
+}
+
+static bool tu_lex_byte(struct zcl_dev_warm_tu_lexer *state, char ch);
+
+static bool tu_literal_start(struct zcl_dev_warm_tu_lexer *state, unsigned mode)
+{
+    if (!tu_word_finish(state)) return false;
+    state->not_bol = true;
+    if (state->directive == TU_DIRECTIVE_INCLUDE &&
+        state->include_form == TU_INCLUDE_WAIT) {
+        state->include_form = mode == TU_LEX_STRING ? TU_INCLUDE_QUOTE : TU_INCLUDE_DONE;
+        if (mode == TU_LEX_STRING) tu_include_start(state);
+    } else if (state->directive == TU_DIRECTIVE_HASH) {
+        state->directive = TU_DIRECTIVE_OTHER;
+    }
+    state->mode = mode;
+    return true;
+}
+
+static bool tu_angle_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (ch != '>') return tu_include_byte(state, ch);
+    if (!tu_include_finish(state)) return false;
+    state->include_form = TU_INCLUDE_DONE;
+    state->mode = TU_LEX_CODE;
+    return true;
+}
+
+static bool tu_literal_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (ch == '\\') {
+        state->escaped_mode = state->mode;
+        state->mode = TU_LEX_ESCAPED;
+        return true;
+    }
+    if (tu_newline(ch)) return false;
+    if (state->mode == TU_LEX_ANGLE) return tu_angle_byte(state, ch);
+    bool closing = (state->mode == TU_LEX_STRING && ch == '"') ||
+        (state->mode == TU_LEX_CHAR && ch == '\'');
+    if (closing) {
+        if (state->mode == TU_LEX_STRING && state->include_form == TU_INCLUDE_QUOTE) {
+            if (!tu_include_finish(state)) return false;
+            state->include_form = TU_INCLUDE_DONE;
+        }
+        state->mode = TU_LEX_CODE;
+        return true;
+    }
+    return state->mode != TU_LEX_STRING || state->include_form != TU_INCLUDE_QUOTE ||
+        tu_include_byte(state, ch);
+}
+
+static bool tu_comment_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (ch == '\\') {
+        state->escaped_mode = state->mode;
+        state->mode = TU_LEX_ESCAPED;
+        return true;
+    }
+    if (state->mode == TU_LEX_LINE) {
+        if (!tu_newline(ch)) return true;
+        state->mode = TU_LEX_CODE;
+        return tu_code_newline(state);
+    }
+    if (state->mode == TU_LEX_STAR && ch == '/') {
+        state->mode = TU_LEX_CODE;
+        return true;
+    }
+    state->mode = ch == '*' ? TU_LEX_STAR : TU_LEX_BLOCK;
+    return !tu_newline(ch) || tu_code_newline(state);
+}
+
+static bool tu_escaped_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (tu_newline(ch)) {
+        state->mode = state->escaped_mode;
+        state->continued_cr = ch == '\r';
+        return true;
+    }
+    if (state->escaped_mode == TU_LEX_CODE) return false;
+    if (state->escaped_mode == TU_LEX_STRING) {
+        state->mode = TU_LEX_STRING;
+        return state->include_form != TU_INCLUDE_QUOTE ||
+            (state->policy & ZCL_DEV_WARM_TU_LEX_SYSTEM);
+    }
+    if (state->escaped_mode == TU_LEX_CHAR) {
+        state->mode = TU_LEX_CHAR;
+        return true;
+    }
+    if (state->escaped_mode == TU_LEX_ANGLE &&
+        !(state->policy & ZCL_DEV_WARM_TU_LEX_SYSTEM)) return false;
+    state->mode = state->escaped_mode;
+    return tu_lex_byte(state, ch);
+}
+
+static bool tu_pending_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (state->mode == TU_LEX_SLASH) {
+        if (ch == '/' || ch == '*') {
+            state->mode = ch == '/' ? TU_LEX_LINE : TU_LEX_BLOCK;
+            return true;
+        }
+        state->mode = TU_LEX_CODE;
+        return tu_code_byte(state, '/') && tu_lex_byte(state, ch);
+    }
+    state->mode = TU_LEX_CODE;
+    if (ch == ':' && state->percent_bol) {
+        state->directive = TU_DIRECTIVE_HASH;
+        state->not_bol = true;
+        return true;
+    }
+    return tu_code_byte(state, '%') &&
+        (ch == ':' ? tu_code_byte(state, ch) : tu_lex_byte(state, ch));
+}
+
+static bool tu_code_mode(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (ch == '/' || ch == '%') {
+        if (!tu_word_finish(state)) return false;
+        state->percent_bol = ch == '%' && !state->not_bol &&
+            state->directive == TU_DIRECTIVE_NONE;
+        state->mode = ch == '/' ? TU_LEX_SLASH : TU_LEX_PERCENT;
+        return true;
+    }
+    if (ch == '\\') {
+        state->escaped_mode = TU_LEX_CODE;
+        state->mode = TU_LEX_ESCAPED;
+        return true;
+    }
+    if (ch == '"' || ch == '\'')
+        return tu_literal_start(state, ch == '"' ? TU_LEX_STRING : TU_LEX_CHAR);
+    if (ch == '<' && state->directive == TU_DIRECTIVE_INCLUDE &&
+        state->include_form == TU_INCLUDE_WAIT) {
+        state->not_bol = true;
+        state->include_form = TU_INCLUDE_ANGLE;
+        tu_include_start(state);
+        state->mode = TU_LEX_ANGLE;
+        return true;
+    }
+    return tu_code_byte(state, ch);
+}
+
+static bool tu_lex_byte(struct zcl_dev_warm_tu_lexer *state, char ch)
+{
+    if (state->mode == TU_LEX_ESCAPED) return tu_escaped_byte(state, ch);
+    if (state->mode == TU_LEX_SLASH || state->mode == TU_LEX_PERCENT)
+        return tu_pending_byte(state, ch);
+    if (state->mode == TU_LEX_CODE) return tu_code_mode(state, ch);
+    if (state->mode >= TU_LEX_LINE && state->mode <= TU_LEX_STAR)
+        return tu_comment_byte(state, ch);
+    return tu_literal_byte(state, ch);
+}
+
+bool zcl_dev_warm_tu_lexer_scan(struct zcl_dev_warm_tu_lexer *state,
+    const char *bytes, size_t count, unsigned policy)
+{
+    if (!state || (!bytes && count)) return false;
+    state->policy = policy;
+    for (size_t i = 0; i < count; ++i) {
+        if (state->continued_cr) {
+            state->continued_cr = 0;
+            if (bytes[i] == '\n') continue;
+        }
+        if (!tu_lex_byte(state, bytes[i])) return false;
+    }
+    return true;
+}
+
+bool zcl_dev_warm_tu_lexer_finish(struct zcl_dev_warm_tu_lexer *state)
+{
+    if (!state) return false;
+    if (state->mode == TU_LEX_ESCAPED) return state->escaped_mode == TU_LEX_LINE;
+    if (state->mode == TU_LEX_LINE || state->mode == TU_LEX_SLASH ||
+        state->mode == TU_LEX_PERCENT) return true;
+    return state->mode == TU_LEX_CODE && tu_word_finish(state);
+}
+
+static bool tu_text_safe(const char *bytes, size_t count,
+    struct zcl_dev_warm_tu_lexer *state, bool system_header)
+{
+    unsigned policy = system_header ? ZCL_DEV_WARM_TU_LEX_SYSTEM : 0;
+    return zcl_dev_warm_tu_lexer_scan(state, bytes, count, policy);
+}
+
+static bool tu_input_bytes(int fd, const uint8_t expected[32], bool relocate,
+    bool system_header)
+{
+    struct zcl_dev_warm_tu_lexer safe = {0}, relocation = {0};
+    char buf[16384];
     struct sha3_256_ctx hash;
     sha3_256_init(&hash);
     for (;;) {
-        ssize_t n = read(fd, buf + carry, 16384);
+        ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return false;
         if (!n) break;
-        size_t len = carry + (size_t)n;
-        if (memchr(buf + carry, 0, (size_t)n)) return false;
-        buf[len] = 0;
-        if (!tu_text_safe(buf) ||
-            (relocate && !zcl_dev_warm_tu_source_relocatable(buf + carry, (size_t)n, &directive))) return false;
-        sha3_256_write(&hash, (const uint8_t *)buf + carry, (size_t)n);
-        carry = len < 16 ? len : 16;
-        memmove(buf, buf + len - carry, carry);
+        if (memchr(buf, 0, (size_t)n)) return false;
+        if (!tu_text_safe(buf, (size_t)n, &safe, system_header) ||
+            (relocate && !zcl_dev_warm_tu_source_relocatable(buf, (size_t)n,
+                &relocation, system_header))) return false;
+        sha3_256_write(&hash, (const uint8_t *)buf, (size_t)n);
     }
     uint8_t digest[32];
     sha3_256_finalize(&hash, digest);
-    return zcl_dev_proof_ct_equal(digest, expected, 32);
+    return zcl_dev_proof_ct_equal(digest, expected, 32) &&
+        zcl_dev_warm_tu_lexer_finish(&safe) &&
+        (!relocate || zcl_dev_warm_tu_lexer_finish(&relocation));
 }
 
 static bool tu_input(const char *root, const char *token, const uint8_t expected[32], bool relocate)
 {
     char path[PATH_MAX];
-    const char *name = strncmp(token, "@sys/", 5) == 0 ? token + 4 : token;
+    bool system_header = strncmp(token, "@sys/", 5) == 0;
+    const char *name = system_header ? token + 4 : token;
     if (!tu_path(root, name, path)) return false;
     char *leaf = strrchr(path, '/');
     *leaf++ = 0;
@@ -264,7 +590,7 @@ static bool tu_input(const char *root, const char *token, const uint8_t expected
     int fd = tu_regular(dir, leaf);
     (void)close(dir);
     if (fd < 0) return false;
-    bool ok = tu_input_bytes(fd, expected, relocate);
+    bool ok = tu_input_bytes(fd, expected, relocate, system_header);
     (void)close(fd);
     return ok;
 }
@@ -302,11 +628,18 @@ static bool tu_no_implicit_pch(const char *root, const struct vcs_action_preimag
     return true;
 }
 
+static bool tu_arg_safe(const char *arg)
+{
+    struct zcl_dev_warm_tu_lexer state = {0};
+    return arg && tu_text_safe(arg, strlen(arg), &state, false) &&
+        zcl_dev_warm_tu_lexer_finish(&state);
+}
+
 static bool tu_inputs(const struct zcl_action_root_request *r,
     const struct zcl_action_root_result *observed, bool relocate)
 {
     for (size_t i = 1; i < r->argc; ++i)
-        if (!tu_text_safe(r->argv[i])) return false;
+        if (!tu_arg_safe(r->argv[i])) return false;
     struct vcs_action_preimage_v2_decoded decoded = {0};
     if (!vcs_action_preimage_v2_decode(observed->preimage, observed->preimage_len,
                                         &decoded, NULL, 0)) return false;
