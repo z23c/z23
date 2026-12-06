@@ -337,6 +337,10 @@ static enum rss_trim_release staged_rss_release_cache(void *ctx, int64_t *bytes)
      * atomic reads. */
     if (refold_cadence_active())
         return RSS_TRIM_RELEASE_RETRY;
+    /* Steady profile only: hand unused SQLite page cache of progress,
+     * projection and node.db back so the malloc_trim that follows can
+     * return the pages. A refusal is not fatal; the release is best-effort. */
+    (void)storage_memory_profile_release();
     block_index_projection_t *p = block_index_projection_singleton();
     int64_t n = 0;
     if (p) {

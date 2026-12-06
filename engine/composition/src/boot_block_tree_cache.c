@@ -43,6 +43,8 @@ static bool bbtc_parse_bytes_env(const char *env, uint64_t *out)
 #define BOOT_BLOCK_TREE_CACHE_ENGINE_BYTES (256LL * 1024 * 1024) /* 256 MiB */
 #define BOOT_BLOCK_TREE_CACHE_LOW_BYTES    (64LL * 1024 * 1024)  /* 64 MiB */
 #define BOOT_BLOCK_TREE_CACHE_MEDIUM_BYTES (128LL * 1024 * 1024) /* 128 MiB */
+#define BOOT_BLOCK_TREE_CACHE_TINY_BYTES   (32LL * 1024 * 1024)  /* 32 MiB */
+#define BOOT_BLOCK_TREE_CACHE_TINY_RAM     (4LL * 1024 * 1024 * 1024)
 
 bool boot_block_tree_cache_limits_for_class(enum hw_profile_ram_class cls,
                                             struct boot_block_tree_cache_limits
@@ -63,13 +65,25 @@ bool boot_block_tree_cache_limits_for_class(enum hw_profile_ram_class cls,
     return false;
 }
 
+bool boot_block_tree_cache_limits_for_ram(enum hw_profile_ram_class cls,
+                                          int64_t ram_bytes,
+                                          struct boot_block_tree_cache_limits *out)
+{
+    if (!boot_block_tree_cache_limits_for_class(cls, out))
+        return false;
+    if (cls == HW_PROFILE_RAM_LOW && ram_bytes > 0 &&
+        ram_bytes <= BOOT_BLOCK_TREE_CACHE_TINY_RAM)
+        out->cache_bytes = BOOT_BLOCK_TREE_CACHE_TINY_BYTES;
+    return true;
+}
+
 bool boot_block_tree_cache_limits_apply_class(enum hw_profile_ram_class cls)
 {
     const char *cls_name = cls == HW_PROFILE_RAM_LOW     ? "low"
                            : cls == HW_PROFILE_RAM_MEDIUM ? "medium"
                                                           : "high";
     struct boot_block_tree_cache_limits limits;
-    if (!boot_block_tree_cache_limits_for_class(cls, &limits)) {
+    if (!boot_block_tree_cache_limits_for_ram(cls, hw_profile_ram_bytes(), &limits)) {
         /* HIGH: the 256 MiB engine default stands; report it as such. */
         printf("Block tree cache budget set (ram=%s defaults=engine)\n",
                cls_name);
@@ -115,7 +129,7 @@ size_t boot_block_tree_cache_size_for_class(enum hw_profile_ram_class cls)
                 env);
     }
     struct boot_block_tree_cache_limits limits;
-    if (boot_block_tree_cache_limits_for_class(cls, &limits))
+    if (boot_block_tree_cache_limits_for_ram(cls, hw_profile_ram_bytes(), &limits))
         return (size_t)limits.cache_bytes;
     return (size_t)BOOT_BLOCK_TREE_CACHE_ENGINE_BYTES;
 }

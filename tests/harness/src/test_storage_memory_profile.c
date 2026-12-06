@@ -375,6 +375,38 @@ static int mp_check_node(void)
     return failures;
 }
 
+/* Pure tiny-RAM sizing: known RAM <= 4 GiB drops the steady mmap window and
+ * halves the steady cache; unknown and larger hosts keep the old caps. */
+static int mp_check_tiny(void)
+{
+    int failures = 0;
+    const int64_t gib = 1024LL * 1024 * 1024;
+    const int64_t big_mmap = 512LL * 1024 * 1024;
+    const int64_t big_cache = 256LL * 1024;
+    MP_CHECK("2 GiB steady mmap is off",
+             storage_memory_profile_steady_mmap_for_ram(big_mmap, 2 * gib) == 0);
+    MP_CHECK("4 GiB steady mmap is off",
+             storage_memory_profile_steady_mmap_for_ram(big_mmap, 4 * gib) == 0);
+    MP_CHECK("8 GiB steady mmap keeps 64 MiB",
+             storage_memory_profile_steady_mmap_for_ram(big_mmap, 8 * gib) ==
+             STORAGE_STEADY_MMAP_BYTES);
+    MP_CHECK("unknown RAM keeps 64 MiB mmap",
+             storage_memory_profile_steady_mmap_for_ram(big_mmap, 0) ==
+             STORAGE_STEADY_MMAP_BYTES);
+    MP_CHECK("2 GiB steady cache is 16 MiB",
+             storage_memory_profile_steady_cache_kib_for_ram(big_cache, 2 * gib) ==
+             STORAGE_TINY_STEADY_CACHE_KIB);
+    MP_CHECK("tiny cache never exceeds folding value",
+             storage_memory_profile_steady_cache_kib_for_ram(1024, 2 * gib) == 1024);
+    MP_CHECK("8 GiB steady cache keeps 32 MiB",
+             storage_memory_profile_steady_cache_kib_for_ram(big_cache, 8 * gib) ==
+             STORAGE_STEADY_CACHE_KIB);
+    MP_CHECK("unknown RAM keeps 32 MiB cache",
+             storage_memory_profile_steady_cache_kib_for_ram(big_cache, -1) ==
+             STORAGE_STEADY_CACHE_KIB);
+    return failures;
+}
+
 int test_storage_memory_profile(void);
 int test_storage_memory_profile(void)
 {
@@ -384,6 +416,7 @@ int test_storage_memory_profile(void)
     failures += mp_check_retry_transition();
     failures += mp_check_node();
     failures += mp_check_publication();
+    failures += mp_check_tiny();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "storage_memory_profile", "main");
 
@@ -437,24 +470,28 @@ int test_storage_memory_profile(void)
     failures += mp_check_release(pdb, jdb);
     MP_CHECK("is steady", storage_memory_profile_is_steady());
     MP_CHECK("kernel steady mmap == 64 MiB",
-             mp_pragma(pdb, "PRAGMA mmap_size") == STORAGE_STEADY_MMAP_BYTES);
+             mp_pragma(pdb, "PRAGMA mmap_size") == storage_memory_profile_steady_mmap(2 * STORAGE_STEADY_MMAP_BYTES));
     MP_CHECK("kernel steady cache == min(open, 32 MiB)",
              mp_pragma(pdb, "PRAGMA cache_size") ==
              -storage_memory_profile_steady_cache_kib(-p_cache0));
     MP_CHECK("kernel steady cache <= 32 MiB",
              -mp_pragma(pdb, "PRAGMA cache_size") <= 32LL * 1024);
     MP_CHECK("projection steady mmap == 64 MiB",
-             mp_pragma(jdb, "PRAGMA mmap_size") == STORAGE_STEADY_MMAP_BYTES);
+             mp_pragma(jdb, "PRAGMA mmap_size") == storage_memory_profile_steady_mmap(2 * STORAGE_STEADY_MMAP_BYTES));
     MP_CHECK("projection steady cache == min(open, 32 MiB)",
              mp_pragma(jdb, "PRAGMA cache_size") ==
              -storage_memory_profile_steady_cache_kib(-j_cache0));
     MP_CHECK("combined steady cache budget is 64 MiB",
              -mp_pragma(pdb, "PRAGMA cache_size") -
-             mp_pragma(jdb, "PRAGMA cache_size") == 64LL * 1024);
+             mp_pragma(jdb, "PRAGMA cache_size") == 2 * storage_memory_profile_steady_cache_kib(2 * STORAGE_STEADY_CACHE_KIB));
     MP_CHECK("round trip steady", mp_roundtrip(pdb, jdb, 1));
+    MP_CHECK("steady release succeeds on every open handle", storage_memory_profile_release());
+    MP_CHECK("steady release keeps the steady cap",
+             -mp_pragma(pdb, "PRAGMA cache_size") <= STORAGE_STEADY_CACHE_KIB);
 
     MP_CHECK("switch back to folding", storage_memory_profile_set(false));
     MP_CHECK("is folding", !storage_memory_profile_is_steady());
+    MP_CHECK("release is refused while folding", !storage_memory_profile_release());
     MP_CHECK("kernel folding restored",
              mp_pragma(pdb, "PRAGMA mmap_size") == p_mmap0 &&
              mp_pragma(pdb, "PRAGMA cache_size") == p_cache0);

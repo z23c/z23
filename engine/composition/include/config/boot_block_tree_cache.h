@@ -29,6 +29,12 @@ bool boot_block_tree_cache_limits_for_class(enum hw_profile_ram_class cls,
                                             struct boot_block_tree_cache_limits
                                                 *out);
 
+/* As above, but a LOW host with known RAM <= 4 GiB (a 2 GiB personal box)
+ * gets a 32 MiB cap. ram_bytes <= 0 (unknown) keeps the class value. */
+bool boot_block_tree_cache_limits_for_ram(enum hw_profile_ram_class cls,
+                                          int64_t ram_bytes,
+                                          struct boot_block_tree_cache_limits *out);
+
 /* Sets ZCL_BLOCK_TREE_CACHE_BYTES ONLY when it is absent, so an explicit
  * operator env always wins, then prints the effective-limits style line
  * with the APPLIED value by env readback. HIGH sets nothing and reports

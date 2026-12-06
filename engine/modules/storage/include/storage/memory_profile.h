@@ -60,6 +60,20 @@
 int64_t storage_memory_profile_steady_mmap(int64_t folding_mmap_bytes);
 int64_t storage_memory_profile_steady_cache_kib(int64_t folding_cache_kib);
 
+/* Small-RAM hosts (known RAM <= STORAGE_TINY_RAM_BYTES, e.g. a 2 GiB personal
+ * box) follow the tip with no mmap window and a compact page cache; RAM <= 0
+ * (unknown) and larger hosts keep the caps above. Pure: ram is a parameter. */
+#define STORAGE_TINY_RAM_BYTES        (4LL * 1024 * 1024 * 1024)
+#define STORAGE_TINY_STEADY_CACHE_KIB (16LL * 1024)
+int64_t storage_memory_profile_steady_mmap_for_ram(int64_t folding_mmap_bytes, int64_t ram_bytes);
+int64_t storage_memory_profile_steady_cache_kib_for_ram(int64_t folding_cache_kib, int64_t ram_bytes);
+
+/* Steady-state trim: when the steady profile is active, release unused
+ * SQLite page cache of every open handle (progress, projection, registered
+ * node.db) so a following malloc_trim can return pages. Quiet. Returns false
+ * if not steady or a handle refused; never changes sizing when folding. */
+bool storage_memory_profile_release(void);
+
 enum storage_cache_state { STORAGE_CACHE_CLOSED, STORAGE_CACHE_READY, STORAGE_CACHE_ERROR };
 struct storage_cache_sample { enum storage_cache_state state; int64_t bytes; };
 struct storage_cache_usage { struct storage_cache_sample progress, projection; };

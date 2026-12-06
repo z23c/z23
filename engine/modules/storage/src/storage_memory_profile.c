@@ -6,6 +6,7 @@
 #include "storage/progress_store.h"
 #include "storage/projection_store.h"
 #include "platform/time_compat.h"
+#include "util/hw_profile.h"
 
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -129,16 +130,42 @@ void storage_memory_profile_log_cache(void)
             cache_state_name(usage.projection.state), (long long)usage.projection.bytes);
 }
 
-int64_t storage_memory_profile_steady_mmap(int64_t folding_mmap_bytes)
+int64_t storage_memory_profile_steady_mmap_for_ram(int64_t folding_mmap_bytes,
+                                                   int64_t ram_bytes)
 {
+    if (ram_bytes > 0 && ram_bytes <= STORAGE_TINY_RAM_BYTES) return 0;
     return folding_mmap_bytes < STORAGE_STEADY_MMAP_BYTES
                ? folding_mmap_bytes : STORAGE_STEADY_MMAP_BYTES;
 }
 
+int64_t storage_memory_profile_steady_cache_kib_for_ram(int64_t folding_cache_kib,
+                                                        int64_t ram_bytes)
+{
+    int64_t cap = ram_bytes > 0 && ram_bytes <= STORAGE_TINY_RAM_BYTES
+                      ? STORAGE_TINY_STEADY_CACHE_KIB : STORAGE_STEADY_CACHE_KIB;
+    return folding_cache_kib < cap ? folding_cache_kib : cap;
+}
+
+int64_t storage_memory_profile_steady_mmap(int64_t folding_mmap_bytes)
+{
+    return storage_memory_profile_steady_mmap_for_ram(folding_mmap_bytes,
+                                                      hw_profile_ram_bytes());
+}
+
 int64_t storage_memory_profile_steady_cache_kib(int64_t folding_cache_kib)
 {
-    return folding_cache_kib < STORAGE_STEADY_CACHE_KIB
-               ? folding_cache_kib : STORAGE_STEADY_CACHE_KIB;
+    return storage_memory_profile_steady_cache_kib_for_ram(folding_cache_kib,
+                                                           hw_profile_ram_bytes());
+}
+
+bool storage_memory_profile_release(void)
+{
+    if (!atomic_load(&g_steady)) return false;
+    int64_t mmap = 0, cache_kib = 0;
+    int pr = progress_store_apply_memory_profile(true, &mmap, &cache_kib);
+    int jr = projection_store_apply_memory_profile(true, &mmap, &cache_kib);
+    bool clients_ok = memory_profile_apply_clients(true);
+    return pr >= 0 && jr >= 0 && clients_ok;
 }
 
 bool storage_memory_profile_is_steady(void)
