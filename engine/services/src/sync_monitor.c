@@ -413,22 +413,25 @@ static bool frontier_active_fast_match(const struct block_index *bi,
            (target_height == 0 || !prev || bi->pprev == prev);
 }
 
+struct frontier_map_scan_ctx {
+    int target_height;
+    const struct block_index *prev;
+};
+
+static bool frontier_map_scan_pred(const struct block_index *bi, void *arg)
+{
+    const struct frontier_map_scan_ctx *ctx = arg;
+    return frontier_active_fast_match(bi, ctx->prev, ctx->target_height);
+}
+
 static struct block_index *frontier_map_scan(struct main_state *ms,
                                              int target_height,
                                              const struct block_index *prev)
 {
-    struct block_index *bi = NULL;
-    size_t iter = 0;
-    while (block_map_next(&ms->map_block_index, &iter, NULL, &bi)) {
-        if (bi && bi->nHeight == target_height &&
-            bi->phashBlock && !block_has_any_failure(bi))
-        {
-            if (target_height > 0 && prev && bi->pprev != prev)
-                continue;
-            return bi;
-        }
-    }
-    return NULL;
+    struct frontier_map_scan_ctx ctx = {
+        .target_height = target_height, .prev = prev
+    };
+    return block_height_find(ms, target_height, frontier_map_scan_pred, &ctx);
 }
 
 static struct block_index *find_active_frontier_child(
@@ -1123,6 +1126,12 @@ bool sync_monitor_dump_state_json(struct json_value *out, const char *key)
 }
 
 #ifdef ZCL_TESTING
+struct block_index *sync_monitor_test_frontier_map_scan(
+    struct main_state *ms, int target_height, const struct block_index *prev)
+{
+    return frontier_map_scan(ms, target_height, prev);
+}
+
 void sync_monitor_test_set_refill_phase(void (*hook)(int))
 {
     g_refill_test_phase = hook;

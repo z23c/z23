@@ -17,8 +17,10 @@
 #include "event/event.h"
 #include "framework/condition.h"
 #include "jobs/reducer_frontier.h"
+#include "net/net.h"
 #include "services/quorum_oracle_service.h"
 #include "services/sync_monitor.h"
+#include "sync/sync_planner.h"
 #include "util/blocker.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -35,6 +37,13 @@ void register_block_failed_mask_at_tip(void);
 void block_failed_mask_at_tip_test_reset(void);
 bool block_failed_mask_at_tip_test_detect(void);
 enum condition_remedy_result block_failed_mask_at_tip_test_remedy(void);
+struct block_index *sync_monitor_test_frontier_map_scan(
+    struct main_state *ms, int target_height, const struct block_index *prev);
+struct block_index *body_fetch_missing_have_data_test_find_target_candidate(
+    struct main_state *ms, int target, struct block_index *prev);
+bool reducer_ingest_height_is_contested_for_testing(struct main_state *ms,
+                                                    int height);
+void syncsvc_stall_test_reset(void);
 
 #define BHC_CHECK(name, expr) do {                       \
     printf("block_height_census: %s... ", (name));       \
@@ -404,6 +413,9 @@ static bool bhc_cold_fill_blocks(struct bhc_cold_fixture *f)
         bi->hashBlock.data[4] = 0xA5;
         bi->phashBlock = &bi->hashBlock;
         arith_uint256_set_u64(&bi->nChainWork, i + 1);
+        /* Rejected and duplicate flat rows leave real arenas with holes. */
+        if (i == 17)
+            continue;
         if (!block_map_insert(&f->ms.map_block_index, &bi->hashBlock, bi))
             return false;
     }
@@ -430,7 +442,6 @@ static bool bhc_cold_init(struct bhc_cold_fixture *f)
     f->tip = &f->arena[BHC_COLD_BLOCKS - 1];
     if (!active_chain_move_window_tip(&f->ms.chain_active, f->tip))
         return false;
-    f->arena[1].nHeight = 0;
     f->arena[1].pprev = NULL;
     block_height_census_test_reset();
     block_height_census_test_set_hot_tail(BHC_COLD_HOT_TAIL);
@@ -469,15 +480,16 @@ static bool bhc_cold_scenario_init(struct bhc_cold_fixture *f)
     return bhc_cold_init(f);
 }
 
-static struct block_index *bhc_cold_insert(struct bhc_cold_fixture *f,
-                                           unsigned status)
+static struct block_index *bhc_cold_insert_salt(struct bhc_cold_fixture *f,
+                                                unsigned status, unsigned salt)
 {
     struct uint256 hash;
     memset(&hash, 0, sizeof(hash));
     hash.data[0] = (uint8_t)BHC_COLD_TARGET;
     hash.data[1] = (uint8_t)(BHC_COLD_TARGET >> 8);
     hash.data[2] = (uint8_t)(BHC_COLD_TARGET >> 16);
-    hash.data[4] = 0xB6;
+    hash.data[4] = (uint8_t)salt;
+    hash.data[5] = (uint8_t)(salt >> 8);
     struct block_index *bi =
         chainstate_insert_block_index((struct chainstate *)&f->ms, &hash);
     if (!bi)
@@ -490,6 +502,12 @@ static struct block_index *bhc_cold_insert(struct bhc_cold_fixture *f,
     bi->nTx = 1;
     bi->nChainTx = BHC_COLD_TARGET + 1;
     return bi;
+}
+
+static struct block_index *bhc_cold_insert(struct bhc_cold_fixture *f,
+                                           unsigned status)
+{
+    return bhc_cold_insert_salt(f, status, 0xB6);
 }
 
 static int bhc_cold_case_failed_valid(void)
@@ -631,6 +649,127 @@ static int bhc_cold_case_exception(void)
     return failures;
 }
 
+static int bhc_cold_case_failed_history(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f)) {
+        BHC_CHECK("failed-history protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    for (size_t i = 2; i < 130; i++)
+        f.arena[i].nStatus |= BLOCK_FAILED_VALID;
+    block_height_census_test_reset();
+    block_height_census_test_set_hot_tail(BHC_COLD_HOT_TAIL);
+    block_height_census_test_set_clock(bhc_fake_clock);
+    g_fake_secs += 60;
+    bool built = block_height_find(&f.ms, BHC_COLD_TARGET,
+                                   pred_any, NULL) == NULL;
+    if (!built || !bhc_cold_protect(&f)) {
+        BHC_CHECK("failed-history cold build", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    g_fake_secs += 60;
+    bool quiet = block_height_find(&f.ms, BHC_COLD_TARGET,
+                                   pred_any, NULL) == NULL;
+    BHC_CHECK("PROT_NONE over 64 failed historical entries stay cold",
+              quiet && block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_range(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("range protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = bhc_cold_insert(&f, BLOCK_VALID_TREE);
+    size_t matches = block_height_foreach_range(
+        &f.ms, BHC_COLD_TARGET, BHC_COLD_TARGET + 511, pred_any, NULL);
+    BHC_CHECK("PROT_NONE tip-plus-512 range finds its candidate",
+              bi && matches == 1 && block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_frontier_and_body_fetch(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("frontier/body protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = bhc_cold_insert(&f, BLOCK_VALID_TREE);
+    struct block_index *frontier = sync_monitor_test_frontier_map_scan(
+        &f.ms, BHC_COLD_TARGET, f.tip);
+    struct block_index *body =
+        body_fetch_missing_have_data_test_find_target_candidate(
+            &f.ms, BHC_COLD_TARGET, f.tip);
+    BHC_CHECK("PROT_NONE sync frontier and body candidate lookups",
+              bi && frontier == bi && body == bi &&
+              block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_stall_scan(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("stall-scan protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = bhc_cold_insert(&f, BLOCK_VALID_TREE);
+    f.ms.pindex_best_header = bi;
+    struct p2p_node node;
+    memset(&node, 0, sizeof(node));
+    node.starting_height = BHC_COLD_TARGET + 100;
+    node.state = PEER_HANDSHAKE_COMPLETE;
+    struct sync_stall_recovery recovery;
+    syncsvc_stall_test_reset();
+    bool planned = syncsvc_build_stall_recovery(
+        &recovery, &f.ms, &node, 0, 0, 1000);
+    bool found = planned && recovery.alt_count == 1 &&
+        recovery.entries_at_next == 1 && recovery.alt_heights &&
+        recovery.alt_heights[0] == BHC_COLD_TARGET;
+    syncsvc_free_stall_recovery(&recovery);
+    syncsvc_stall_test_reset();
+    BHC_CHECK("PROT_NONE block-sync stall scan finds descendant",
+              bi && found && block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_contested(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("contested protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *a = bhc_cold_insert(&f, BLOCK_VALID_TREE);
+    struct block_index *b = bhc_cold_insert_salt(
+        &f, BLOCK_VALID_TREE | BLOCK_HAVE_DATA, 0xB7);
+    bool contested = reducer_ingest_height_is_contested_for_testing(
+        &f.ms, BHC_COLD_TARGET);
+    BHC_CHECK("PROT_NONE reducer contested-height census",
+              a && b && contested && block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
 static int bhc_case_protected_cold_span(void)
 {
     int failures = 0;
@@ -639,6 +778,11 @@ static int bhc_case_protected_cold_span(void)
     failures += bhc_cold_case_unreadable();
     failures += bhc_cold_case_next_child();
     failures += bhc_cold_case_exception();
+    failures += bhc_cold_case_failed_history();
+    failures += bhc_cold_case_range();
+    failures += bhc_cold_case_frontier_and_body_fetch();
+    failures += bhc_cold_case_stall_scan();
+    failures += bhc_cold_case_contested();
     return failures;
 }
 #else

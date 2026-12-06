@@ -34,6 +34,14 @@ struct block_index *block_height_find(struct main_state *ms, int height,
  * Returns the number visited, including the entry on which iteration stopped. */
 size_t block_height_foreach(struct main_state *ms, int height,
                             block_height_pred_fn visit, void *ctx);
+/* Visit entries whose live heights are in the inclusive range, in bucket order.
+ * The verified cold span is skipped only when the whole range is above it.
+ * Iteration holds the census mutex across visit(); do not re-enter the census
+ * or acquire cs_main from the callback. Returns the number visited, including
+ * the entry on which iteration stopped. */
+size_t block_height_foreach_range(struct main_state *ms,
+                                  int min_height, int max_height,
+                                  block_height_pred_fn visit, void *ctx);
 
 #ifdef ZCL_TESTING
 #include <stdint.h>

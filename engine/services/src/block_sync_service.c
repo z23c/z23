@@ -18,6 +18,7 @@
 // type of this file is "a planned decision out-struct". Behavior bit-for-bit.
 
 #include "platform/time_compat.h"
+#include "conditions/block_height_census.h"
 #include "sync/sync_planner.h"
 #include "util/pprev_walk.h"
 #include "net/download.h"
@@ -40,6 +41,15 @@
 static int64_t g_last_stall_log = 0;
 static int64_t g_last_stall_reset = 0;
 static int64_t g_last_stale_warn = 0;
+
+#ifdef ZCL_TESTING
+void syncsvc_stall_test_reset(void)
+{
+    g_last_stall_log = 0;
+    g_last_stall_reset = 0;
+    g_last_stale_warn = 0;
+}
+#endif
 
 static bool sync_block_hash_equal(const struct uint256 *a,
                                   const struct uint256 *b)
@@ -597,30 +607,49 @@ static void stall_keep_descendant(
     cand->descendants[pos] = px;
 }
 
+struct stall_scan_ctx {
+    struct sync_stall_recovery *recovery;
+    int our_h;
+    struct block_index *tip;
+    struct stall_candidates *cand;
+    size_t *cand_count;
+    bool *have_data_at;
+};
+
+static bool stall_visit_candidate(const struct block_index *entry, void *arg)
+{
+    struct stall_scan_ctx *scan = arg;
+    struct block_index *px = (struct block_index *)entry;
+    int64_t dh_wide = (int64_t)px->nHeight - scan->our_h;
+    if (dh_wide < 1 || dh_wide > 512) return true;
+    int dh = (int)dh_wide;
+    stall_observe_probe_height(scan->recovery, px, dh, scan->have_data_at);
+    if (scan->tip && !(px->nStatus & BLOCK_FAILED_MASK) &&
+        !(px->nStatus & BLOCK_HAVE_DATA) && px->phashBlock) {
+        if (dh <= STALL_PROBE_WINDOW &&
+            scan->cand->fallback_count[dh - 1] < STALL_ALT_CANDIDATES)
+            scan->cand->fallback[dh - 1][
+                scan->cand->fallback_count[dh - 1]++] = px;
+        stall_keep_descendant(scan->cand, px, scan->tip, scan->our_h,
+                              scan->cand_count);
+    }
+    return true;
+}
+
 static void stall_scan_candidates(
     const struct main_state *ms, struct sync_stall_recovery *recovery,
     int our_h, struct block_index *tip, struct stall_candidates *cand,
     size_t *cand_count, bool have_data_at[STALL_PROBE_WINDOW])
 {
-    {
-        size_t pi = 0;
-        struct block_index *px;
-        while (block_map_next(&ms->map_block_index, &pi, NULL, &px)) {
-            if (!px) continue;
-            int64_t dh_wide = (int64_t)px->nHeight - our_h;
-            if (dh_wide < 1 || dh_wide > 512) continue;
-            int dh = (int)dh_wide;
-            stall_observe_probe_height(recovery, px, dh, have_data_at);
-            if (tip && !(px->nStatus & BLOCK_FAILED_MASK) &&
-                !(px->nStatus & BLOCK_HAVE_DATA) && px->phashBlock) {
-                /* Keep each possible first-gap fallback independently;
-                 * data later in the map can move that gap forward. */
-                if (dh <= STALL_PROBE_WINDOW &&
-                    cand->fallback_count[dh - 1] < STALL_ALT_CANDIDATES)
-                    cand->fallback[dh - 1][cand->fallback_count[dh - 1]++] = px;
-                stall_keep_descendant(cand, px, tip, our_h, cand_count);
-            }
-        }
+    struct stall_scan_ctx scan = {
+        .recovery = recovery, .our_h = our_h, .tip = tip, .cand = cand,
+        .cand_count = cand_count, .have_data_at = have_data_at
+    };
+    if (our_h < INT_MAX) {
+        int max_height = our_h > INT_MAX - 512 ? INT_MAX : our_h + 512;
+        (void)block_height_foreach_range((struct main_state *)ms, our_h + 1,
+                                         max_height, stall_visit_candidate,
+                                         &scan);
     }
     for (int probe = 1; probe <= STALL_PROBE_WINDOW; probe++) {
         if (!have_data_at[probe - 1]) {
@@ -656,12 +685,10 @@ bool syncsvc_build_stall_recovery(struct sync_stall_recovery *recovery,
     recovery->chain_height = our_h;
     recovery->next_height = (int)((int64_t)our_h + 1);
 
-    /* ONE pass over block_map gathers everything the planning below
-     * needs: per-height data presence for the probe window (our_h+1..
-     * our_h+10), the +1 entry counters, and the alt-candidate pool.
-     * The map holds millions of entries at depth — a probe loop of up to
-     * 10 full scans plus two more full scans pins a core and starves every
-     * other map reader when run near a deep tip. */
+    /* One bounded census pass gathers everything the planning below needs:
+     * per-height data presence for the probe window (our_h+1..our_h+10),
+     * the +1 entry counters, and the alt-candidate pool. Its range walker
+     * skips the verified cold span instead of re-faulting the deep arena. */
     bool have_data_at[STALL_PROBE_WINDOW] = {false};
     struct stall_candidates *cand = zcl_calloc(1, sizeof(*cand), "stall cand");
     if (!cand) return true;

@@ -53,8 +53,6 @@ struct census_cold_span {
     const struct block_index *p_hi;
     uintptr_t lo;
     uintptr_t hi;
-    size_t expected_slots;
-    size_t seen_slots;
     int max_height;
     size_t built_size;
     struct block_index *exceptions[CENSUS_COLD_EXCEPTIONS];
@@ -234,7 +232,8 @@ static enum census_cold_mode cold_start(struct main_state *ms, int height,
     const struct block_index *p_hi = active_chain_at(&ms->chain_active, max_height);
     uintptr_t lo = (uintptr_t)p_lo;
     uintptr_t hi = (uintptr_t)p_hi;
-    if (!p_lo || !p_hi || hi <= lo)
+    if (!p_lo || !p_hi || hi <= lo || p_lo->nHeight != 1 ||
+        p_hi->nHeight != max_height)
         return CENSUS_COLD_INACTIVE;
     size_t span = (size_t)(hi - lo);
     size_t bound = ((size_t)max_height + 4096) * sizeof(struct block_index) * 2;
@@ -248,7 +247,6 @@ static enum census_cold_mode cold_start(struct main_state *ms, int height,
     g_cold.p_hi = p_hi;
     g_cold.lo = lo;
     g_cold.hi = hi;
-    g_cold.expected_slots = span / sizeof(struct block_index);
     g_cold.max_height = max_height;
     g_cold.built_size = v->size;
     return CENSUS_COLD_BUILD;
@@ -267,10 +265,8 @@ static void cold_note_exception(enum census_cold_mode mode,
 {
     if (mode != CENSUS_COLD_BUILD || !cold_in_span((uintptr_t)p))
         return;
-    if ((((uintptr_t)p - g_cold.lo) % sizeof(struct block_index)) == 0)
-        g_cold.seen_slots++;
     if (p->nHeight >= 1 && p->nHeight <= g_cold.max_height && p->pprev &&
-        !(block_index_status_load(p) & BLOCK_FAILED_MASK))
+        (int64_t)p->nHeight == (int64_t)p->pprev->nHeight + 1)
         return;
     if (g_cold.n_exceptions >= CENSUS_COLD_EXCEPTIONS) {
         g_cold.n_exceptions = CENSUS_COLD_EXCEPTIONS + 1;
@@ -298,11 +294,12 @@ static void cold_finish(const struct block_map *map, enum census_cold_mode mode,
     if (mode != CENSUS_COLD_BUILD)
         return;
     struct census_map_view v_after;
+    /* Rejected and duplicate flat rows can leave unmapped arena holes. The
+     * complete map walk, not physical slot occupancy, proves map coverage. */
     bool stable = complete &&
         census_map_view_read(map, &v_after) &&
         v_after.buckets == g_cold.build_buckets &&
         v_after.capacity == g_cold.build_capacity &&
-        g_cold.seen_slots == g_cold.expected_slots &&
         g_cold.n_exceptions <= CENSUS_COLD_EXCEPTIONS;
     g_cold.valid = stable;
 }
@@ -527,6 +524,46 @@ size_t block_height_foreach(struct main_state *ms, int height,
             break;
     }
     return matches;
+}
+
+struct census_range_ctx {
+    int min_height;
+    int max_height;
+    block_height_pred_fn visit;
+    void *ctx;
+    size_t matches;
+};
+
+static bool census_range_visit(struct block_index *p, void *ctx)
+{
+    struct census_range_ctx *r = ctx;
+    if (p->nHeight < r->min_height || p->nHeight > r->max_height)
+        return true;
+    r->matches++;
+    return r->visit(p, r->ctx);
+}
+
+size_t block_height_foreach_range(struct main_state *ms,
+                                  int min_height, int max_height,
+                                  block_height_pred_fn visit, void *ctx)
+{
+    if (!ms || !visit || min_height > max_height)
+        return 0;
+    pthread_mutex_lock(&g_mu);
+    struct census_map_view v;
+    if (!census_map_view_read(&ms->map_block_index, &v)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;  // raw-return-ok:no visit is possible without a map view
+    }
+    enum census_cold_mode mode = cold_begin(ms, min_height, &v);
+    struct census_range_ctx r = {
+        .min_height = min_height, .max_height = max_height,
+        .visit = visit, .ctx = ctx
+    };
+    enum census_walk_result wr = census_walk_matching(
+        &ms->map_block_index, mode, census_range_visit, &r);
+    pthread_mutex_unlock(&g_mu);
+    return wr == CENSUS_WALK_ERROR ? 0 : r.matches;
 }
 
 #ifdef ZCL_TESTING

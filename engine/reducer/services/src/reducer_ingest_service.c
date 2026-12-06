@@ -19,6 +19,7 @@
  * return-value reason (same rationale as the parent chain_activation_service.c). */
 
 #include "services/chain_activation_service.h"
+#include "conditions/block_height_census.h"
 #include "services/reducer_ingest_service.h"
 #include "services/reducer_drain.h"
 #include "services/research_rules_gate.h"
@@ -103,25 +104,37 @@ static bool reducer_reason_is_hash_mismatch(const char *reason)
  * AND at least one of those entries already carries BLOCK_HAVE_DATA (i.e. a
  * real body for a competitor is on disk). That is the structural signature of
  * a fork at the height, distinct from a single pinned bodiless/failed orphan.
- * Read-only scan of the in-memory index; safe under the reducer drive. */
+ * Read-only height-census lookup; safe under the reducer drive. */
+struct reducer_contested_ctx {
+    int entries;
+    bool any_have_data;
+};
+
+static bool reducer_contested_visit(const struct block_index *bi, void *arg)
+{
+    struct reducer_contested_ctx *ctx = arg;
+    ctx->entries++;
+    if (bi->nStatus & BLOCK_HAVE_DATA)
+        ctx->any_have_data = true;
+    return ctx->entries <= 1 || !ctx->any_have_data;
+}
+
 static bool reducer_height_is_contested(struct main_state *ms, int height)
 {
     if (!ms)
         return false;
-
-    int entries = 0;
-    bool any_have_data = false;
-    size_t iter = 0;
-    struct block_index *bi = NULL;
-    while (block_map_next(&ms->map_block_index, &iter, NULL, &bi)) {
-        if (!bi || bi->nHeight != height)
-            continue;
-        entries++;
-        if (bi->nStatus & BLOCK_HAVE_DATA)
-            any_have_data = true;
-    }
-    return entries > 1 && any_have_data;
+    struct reducer_contested_ctx ctx = {0};
+    (void)block_height_foreach(ms, height, reducer_contested_visit, &ctx);
+    return ctx.entries > 1 && ctx.any_have_data;
 }
+
+#ifdef ZCL_TESTING
+bool reducer_ingest_height_is_contested_for_testing(struct main_state *ms,
+                                                    int height)
+{
+    return reducer_height_is_contested(ms, height);
+}
+#endif
 
 static void reducer_format_not_finalized_debug(sqlite3 *pdb, int height,
                                                char *debug, size_t debug_size)

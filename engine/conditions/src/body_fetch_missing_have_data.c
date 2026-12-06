@@ -2,6 +2,7 @@
 
 #include "conditions/body_fetch_missing_have_data.h"
 
+#include "conditions/block_height_census.h"
 #include "framework/condition.h"
 #include "jobs/body_fetch_stage.h"
 #include "jobs/reducer_frontier.h"
@@ -69,27 +70,32 @@ static void (*g_before_remedy_queue_fn)(void);
 /* A candidate target-height entry: the exact height, hashed, carrying no
  * recorded failure, and — when a parent height is expected and known —
  * linked to that parent. */
-static bool block_index_is_target_candidate(struct block_index *bi,
+static bool block_index_is_target_candidate(const struct block_index *bi,
                                             int target,
-                                            struct block_index *prev)
+                                            const struct block_index *prev)
 {
     return bi && bi->nHeight == target && bi->phashBlock &&
         !block_has_any_failure(bi) &&
         (target == 0 || !prev || bi->pprev == prev);
 }
 
-/* Fallback scan of the block map: the first entry at the target height that
- * passes the same candidate checks as the active chain. */
+struct target_candidate_ctx {
+    int target;
+    const struct block_index *prev;
+};
+
+static bool target_candidate_pred(const struct block_index *bi, void *arg)
+{
+    const struct target_candidate_ctx *ctx = arg;
+    return block_index_is_target_candidate(bi, ctx->target, ctx->prev);
+}
+
+/* First census entry at the target height passing the active-chain checks. */
 static struct block_index *block_map_find_target_candidate(
     struct main_state *ms, int target, struct block_index *prev)
 {
-    struct block_index *bi = NULL;
-    size_t iter = 0;
-    while (block_map_next(&ms->map_block_index, &iter, NULL, &bi)) {
-        if (block_index_is_target_candidate(bi, target, prev))
-            return bi;
-    }
-    return NULL;
+    struct target_candidate_ctx ctx = { .target = target, .prev = prev };
+    return block_height_find(ms, target, target_candidate_pred, &ctx);
 }
 
 static struct block_index *active_target_index_locked(struct main_state *ms,
@@ -493,6 +499,12 @@ void register_body_fetch_missing_have_data(void)
 #ifdef ZCL_TESTING
 static int64_t bfmhd_test_no_select_idle_height(void) { return -1; } // raw-return-ok:test-stub-no-signal-sentinel
 static bool bfmhd_test_no_select_idle_read_failure(void) { return false; }
+
+struct block_index *body_fetch_missing_have_data_test_find_target_candidate(
+    struct main_state *ms, int target, struct block_index *prev)
+{
+    return block_map_find_target_candidate(ms, target, prev);
+}
 
 void body_fetch_missing_have_data_test_reset(void)
 {
