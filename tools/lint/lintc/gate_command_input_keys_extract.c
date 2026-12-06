@@ -178,21 +178,42 @@ static bool cik_json_writer(const char *hit, size_t n)
            cik_address_argument(open + 1, hit + n);
 }
 
+static regex_t *cik_cached_rx(struct cik_index *x, const char *pattern)
+{
+    struct cik_rx *r;
+    for (size_t i = 0; i < x->nrx; i++)
+        if (strcmp(x->rx[i]->pattern, pattern) == 0)
+            return &x->rx[i]->re;
+    if (x->nrx == x->rcap) {
+        x->rcap = x->rcap ? x->rcap * 2 : 32;
+        x->rx = cik_mem(x->rx, x->rcap * sizeof *x->rx, "cik_rx_cache");
+    }
+    r = cik_mem(NULL, sizeof *r, "cik_rx");
+    r->pattern = cik_dup(pattern, strlen(pattern));
+    if (regcomp(&r->re, pattern, REG_EXTENDED) != 0) {
+        free(r->pattern);
+        free(r);
+        return NULL;
+    }
+    x->rx[x->nrx++] = r;
+    return &r->re;
+}
+
 static void cik_scan_accessors(struct cik_index *x, struct cik_fn *fn,
                                const char *body, const char *code)
 {
     struct cik_buf re = { 0 };
-    regex_t rx;
+    regex_t *rx;
     regmatch_t m;
-    if (!strchr(body, '"'))
+    if (!strchr(body, '"') || !cik_has_word(code, strlen(code), "input", 5))
         return;
     cik_accessor_pattern(code, &re);
-    if (regcomp(&rx, re.p, REG_EXTENDED) != 0) {
+    if (!(rx = cik_cached_rx(x, re.p))) {
         fputs("check_command_input_keys: FATAL — cannot compile the read"
               " pattern; refusing to report a verdict.\n", stderr);
         exit(2);
     }
-    while (cik_rx_next(&rx, body, &m) && m.rm_eo > m.rm_so) {
+    while (cik_rx_next(rx, body, &m) && m.rm_eo > m.rm_so) {
         const char *hit = body + m.rm_so;
         size_t n = (size_t)(m.rm_eo - m.rm_so);
         const char *q = memchr(hit, '"', n);
@@ -200,7 +221,6 @@ static void cik_scan_accessors(struct cik_index *x, struct cik_fn *fn,
             cik_add_key(x, fn, q + 1, (size_t)(hit + n - q) - 2);
         body += m.rm_eo;
     }
-    regfree(&rx);
     cik_buf_free(&re);
 }
 
@@ -222,6 +242,8 @@ static void cik_scan_arrays(struct cik_index *x, struct cik_fn *fn,
                             const char *body, const char *code)
 {
     regmatch_t m;
+    if (!strstr(body, "const char *const "))
+        return;
     while (cik_rx_next(&x->arr_re, body, &m)) {
         const char *hit = body + m.rm_so, *end = body + m.rm_eo;
         const char *name = hit + sizeof "const char *const " - 1;

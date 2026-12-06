@@ -67,6 +67,7 @@ void cik_defs_free(struct cik_defs *d);
 
 /* Everything the C sources say about one function name. */
 struct cik_fn { struct cik_set keys, lits, calls; };
+struct cik_rx { char *pattern; regex_t re; };
 struct cik_index {
     struct cik_dict dict;
     struct cik_fn *fn;
@@ -74,6 +75,8 @@ struct cik_index {
     int *slot;          /* word id -> index into fn, plus one */
     size_t nslot;
     long defs;          /* function definitions seen, duplicates included */
+    struct cik_rx **rx;
+    size_t nrx, rcap;
     regex_t arr_re;
     bool ready;
 };

@@ -83,24 +83,52 @@ static void cik_relay_error(struct lcp_spec spec)
     lcp_buf_free(&buf);
 }
 
-/* git grep -lzF over the tracked .c files for any of the patterns. Returns
- * the exit status of git grep; 127 when it cannot start, 2 when its output
- * could not be kept whole. A recorded signal ends the run here. */
+static bool cik_combined_pattern(const struct cik_list *pats,
+                                 struct cik_buf *out)
+{
+    if (!pats->n)
+        return false;
+    cik_buf_putc(out, '(');
+    for (size_t i = 0; i < pats->n; i++) {
+        size_t n = strlen(pats->v[i]);
+        if (n < 2 || pats->v[i][n - 1] != '(')
+            return false;
+        for (size_t j = 0; j + 1 < n; j++)
+            if (!cik_isid(pats->v[i][j]))
+                return false;
+        if (i)
+            cik_buf_putc(out, '|');
+        cik_buf_put(out, pats->v[i], n - 1);
+    }
+    cik_buf_puts(out, ")\\(");
+    return true;
+}
+
+/* One combined ERE avoids compiling every fixed pattern in every Git worker.
+ * Any non-identifier handler retains the original fixed-string invocation. */
 static int cik_git_grep(void *ctx, const struct cik_list *pats,
                         struct cik_list *out)
 {
-    static char *const head[] = { "git", "grep", "-lzF" };
+    static char *const fixed[] = { "git", "grep", "-lzF" };
+    static char *const combined[] = { "git", "grep", "-lzE", "--threads=1" };
     static char *const tail[] = { "--", "*.c", NULL };
-    char **argv = cik_mem(NULL, (pats->n * 2 + 6) * sizeof *argv, "cik_argv");
+    char **argv = cik_mem(NULL, (pats->n * 2 + 7) * sizeof *argv, "cik_argv");
     struct lcp_spec spec = { .argv = argv, .mode = LCP_OUT,
                              .grace_ms = CIK_GRACE_MS };
     struct lcp_buf buf = { 0 };
+    struct cik_buf pattern = { 0 };
     size_t k = 0;
     int code = 127, rc;
+    bool join = cik_combined_pattern(pats, &pattern);
+    char *const *head = join ? combined : fixed;
     (void)ctx;
-    for (size_t i = 0; i < sizeof head / sizeof head[0]; i++)
+    for (size_t i = 0; i < 3 + (size_t)join; i++)
         argv[k++] = head[i];
-    for (size_t i = 0; i < pats->n; i++) {
+    if (join) {
+        argv[k++] = "-e";
+        argv[k++] = pattern.p;
+    }
+    for (size_t i = 0; !join && i < pats->n; i++) {
         argv[k++] = "-e";
         argv[k++] = pats->v[i];
     }
@@ -113,6 +141,7 @@ static int cik_git_grep(void *ctx, const struct cik_list *pats,
     if (code >= 2 && !lsc_pending())
         cik_relay_error(spec);
     lcp_buf_free(&buf);
+    cik_buf_free(&pattern);
     free(argv);
     return code;
 }

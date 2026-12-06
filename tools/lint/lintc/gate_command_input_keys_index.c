@@ -41,6 +41,12 @@ void cik_index_close(struct cik_index *x)
         cik_set_free(&x->fn[i].lits);
         cik_set_free(&x->fn[i].calls);
     }
+    for (size_t i = 0; i < x->nrx; i++) {
+        regfree(&x->rx[i]->re);
+        free(x->rx[i]->pattern);
+        free(x->rx[i]);
+    }
+    free(x->rx);
     free(x->fn);
     free(x->slot);
     cik_dict_free(&x->dict);

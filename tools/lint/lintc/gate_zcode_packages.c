@@ -3,6 +3,9 @@
  * purpose: gates over the zcode package registry and package standalone-ness.
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -15,6 +18,13 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "platform/clock.h"
+#endif
 #include "base/safe_alloc.h"
 #include "platform/toolchain.h"
 #include "util/spawn.h"
@@ -211,20 +221,141 @@ static int zpr_take_match(char *text, regex_t *re, char v[][RS_PATH], int cap, i
     }
     return 0;
 }
-static int zpr_run_rederive(char *cap, size_t capn)
+static const char k_zpr_check[] =
+    "ZCL_DEPFILE_PROFILES= tools/scripts/zcode_registry_rederive.sh --check";
+static const char k_zpr_selftest[] =
+    "ZCL_DEPFILE_PROFILES= tools/scripts/zcode_registry_rederive.sh --selftest";
+
+static int zpr_replay_capture(const char *s)
+{
+    if (!s[0])
+        return 0;
+    return fprintf(stdout, "%s\n", s) < 0
+        ? die("z23-lint: write failed\n", "") : 0;
+}
+
+static int zpr_run_selftest(char *cap, size_t capn, const char *cmd)
 {
     int code = 0;
-    /* Check rebuilds the native helpers before the real corpus fixture runs. */
-    if (capture_cmd("tools/scripts/zcode_registry_rederive.sh --check", cap, capn, &code)
-        || zpr_replay(cap))
+    if (capture_cmd(cmd, cap, capn, &code) || zpr_replay_capture(cap))
         return 2;
-    if (code != 0) return 1;
-    if (capture_cmd("tools/scripts/zcode_registry_rederive.sh --selftest", cap, capn, &code)
-        || zpr_replay(cap))
-        return 2;
-    if (code != 0) return 1;
-    return 0;
+    return code != 0;
 }
+
+static int zpr_run_serial(char *cap, size_t capn)
+{
+    int code = 0;
+    if (capture_cmd(k_zpr_check, cap, capn, &code) || zpr_replay_capture(cap))
+        return 2;
+    if (code != 0)
+        return 1;
+    return zpr_run_selftest(cap, capn, k_zpr_selftest);
+}
+
+#if !defined(_WIN32)
+static const char k_zpr_st_capture[] =
+    "ZCL_DEPFILE_PROFILES= tools/scripts/zcode_registry_rederive.sh --selftest 2>&1";
+static const char *const k_zpr_tools[] = {
+    "build/bin/zcode-package-registry-check", "build/bin/jsonq"
+};
+struct zpr_shared {
+    int capture_rc, code;
+    char cap[ZCAP];
+};
+
+static bool zpr_parallel_ok(void)
+{
+    const char *s = getenv("ZCL_LINT_JOBS");
+    char *end;
+    long jobs;
+    if (!s || !s[0])
+        return true;
+    errno = 0;
+    jobs = strtol(s, &end, 10);
+    return !errno && !*end && jobs >= 3 && jobs <= 128;
+}
+
+static bool zpr_file_unchanged(const char *path, const struct stat *before,
+                               int64_t started)
+{
+    struct stat after;
+    return before->st_ino && (int64_t)before->st_mtime < started
+        && stat(path, &after) == 0 && before->st_dev == after.st_dev
+        && before->st_ino == after.st_ino && before->st_mode == after.st_mode
+        && before->st_size == after.st_size && before->st_mtime == after.st_mtime;
+}
+
+static bool zpr_tools_unchanged(const struct stat before[2], int64_t started)
+{
+    for (size_t i = 0; i < 2; i++)
+        if (!zpr_file_unchanged(k_zpr_tools[i], &before[i], started))
+            return false;
+    return true;
+}
+
+static int zpr_parallel_result(char *cap, size_t capn, int check_rc,
+                               int check_code, int wait_rc,
+                               const struct zpr_shared *st,
+                               const struct stat before[2], int64_t started)
+{
+    if (check_rc)
+        return 2;
+    if (zpr_replay_capture(cap))
+        return 2;
+    if (check_code != 0)
+        return 1;
+    if (wait_rc)
+        return 2;
+    if (!zpr_tools_unchanged(before, started))
+        return zpr_run_selftest(cap, capn, k_zpr_selftest);
+    if (st->capture_rc || zpr_replay_capture(st->cap))
+        return 2;
+    return st->code != 0;
+}
+
+static int zpr_run_rederive(char *cap, size_t capn)
+{
+    struct stat before[2] = {{0}};
+    struct zpr_shared *st;
+    int64_t started;
+    pid_t pid;
+    int check_code = 0, check_rc, wait_rc, rc;
+    if (!zpr_parallel_ok())
+        return zpr_run_serial(cap, capn);
+    st = mmap(NULL, sizeof *st, PROT_READ | PROT_WRITE,
+              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (st == MAP_FAILED)
+        return zpr_run_serial(cap, capn);
+    for (size_t i = 0; i < 2; i++)
+        (void)stat(k_zpr_tools[i], &before[i]);
+    started = clock_now_wall_ms() / 1000;
+    if (fflush(NULL) != 0) {
+        (void)munmap(st, sizeof *st);
+        return zpr_run_serial(cap, capn);
+    }
+    pid = fork();
+    if (pid < 0) {
+        (void)munmap(st, sizeof *st);
+        return zpr_run_serial(cap, capn);
+    }
+    if (pid == 0) {
+        st->capture_rc = capture_cmd(k_zpr_st_capture, st->cap,
+                                     sizeof st->cap, &st->code);
+        _exit(0);
+    }
+    check_rc = capture_cmd(k_zpr_check, cap, capn, &check_code);
+    wait_rc = lint_narrow_wait_pid(pid, "zcode registry selftest");
+    rc = zpr_parallel_result(cap, capn, check_rc, check_code, wait_rc,
+                             st, before, started);
+    (void)munmap(st, sizeof *st);
+    return rc;
+}
+#else
+static int zpr_run_rederive(char *cap, size_t capn)
+{
+    return zpr_run_serial(cap, capn);
+}
+#endif
 static int zpr_run_pkg_sources(char pkg_src[][RS_PATH], int *ns)
 {
     struct zpkg_row rows[ZPKG_MAX]; int nr = 0;
