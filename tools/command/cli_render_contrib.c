@@ -178,7 +178,7 @@ static void contrib_wrap(struct contrib_buf *b, size_t width,
 static void contrib_field(struct contrib_buf *b, size_t width,
                           const char *label, const char *value)
 {
-    char lead[16];
+    char lead[32];
     if (!value || !value[0])
         return;
     snprintf(lead, sizeof(lead), "%-9s ", label);
@@ -228,6 +228,22 @@ static void contrib_grant_id(char *out, size_t cap, const char *hex)
     out[n] = '\0';
 }
 
+/* Optional GitHub attribution from the JSON result: the handle and the
+ * ready-to-use Co-authored-by trailer. */
+static void contrib_github_fields(struct contrib_buf *b, size_t width,
+                                  const struct json_value *data)
+{
+    char handle[44], shown[46], trailer[300];
+    contrib_clean(handle, sizeof(handle), contrib_str(data, "github"));
+    if (handle[0]) {
+        (void)snprintf(shown, sizeof(shown), "@%s", handle);
+        contrib_field(b, width, "github:", shown);
+    }
+    contrib_clean(trailer, sizeof(trailer), contrib_str(data, "co_authored_by_trailer"));
+    if (trailer[0])
+        contrib_wrap(b, width, "co_authored_by: ", "                ", trailer);
+}
+
 /* Separate rows. A joined " / " lets a short email end a 40-column line on
  * "License-Grant:" and wrap "Apache-2.0". The grant phrase then always
  * starts at column 10, on its own line. */
@@ -253,6 +269,9 @@ static const char *contrib_next_text(const struct json_value *src)
 
 static const char contrib_auto_name[] = "ZCL_CONTRIB_ACCEPT_APACHE_2_0";
 static const char contrib_auto_export[] = "export ZCL_CONTRIB_ACCEPT_APACHE_2_0=1";
+static const char contrib_github_hint[] =
+    "Optional: --github=<handle> with --email=<ID+user@users.noreply.github.com> "
+    "adds GitHub contribution-graph credit.";
 
 static void contrib_auto_hint(struct contrib_buf *b, size_t width)
 {
@@ -281,6 +300,7 @@ static void contrib_consent(struct contrib_buf *b, size_t width,
     contrib_wrap(b, width, NULL, NULL, contrib_str(facts, "pledge"));
     contrib_printf(b, "\n");
     contrib_wrap(b, width, NULL, NULL, contrib_next_text(facts));
+    contrib_wrap(b, width, NULL, NULL, contrib_github_hint);
     contrib_auto_hint(b, width);
     contrib_printf(b, "\n");
     contrib_wrap(b, width, NULL, NULL, "Nothing was written yet.");
@@ -292,6 +312,7 @@ static void contrib_pending(struct contrib_buf *b, size_t width,
     contrib_title_line(b, width, "NOT YET AGREED");
     contrib_wrap(b, width, NULL, NULL, contrib_str(data, "pledge"));
     contrib_wrap(b, width, "next: ", "      ", contrib_next_text(data));
+    contrib_wrap(b, width, NULL, NULL, contrib_github_hint);
     contrib_auto_hint(b, width);
 }
 
@@ -307,6 +328,7 @@ static void contrib_success(struct contrib_buf *b, size_t width,
         contrib_auto_mode(b, width);
     contrib_credit(credit, sizeof(credit), data);
     contrib_field(b, width, "Credit:", credit);
+    contrib_github_fields(b, width, data);
     contrib_grant_id(grant, sizeof(grant), contrib_str(data, "grant_sha256"));
     contrib_field(b, width, "Grant ID:", grant);
     contrib_field(b, width, "Receipt:", contrib_str(data, "receipt_path"));
@@ -389,6 +411,7 @@ static void contrib_submission_card(struct contrib_buf *b, size_t width,
     contrib_field(b, width, "Bundle:", bytes);
     contrib_field(b, width, "SHA256:", contrib_str(data, "bundle_sha256"));
     contrib_field(b, width, "Grant ID:", contrib_str(data, "grant_id"));
+    contrib_field(b, width, "Credit:", contrib_str(data, "credit"));
     contrib_field(b, width, "Post:", contrib_str(data, "post_id"));
     contrib_field(b, width, "Next:", contrib_str(data, "next"));
 }

@@ -112,6 +112,13 @@ static int contrib_refusals(const struct contrib_fixture *fixture)
             {"{\"name\":\"A\\nB\",\"accept_apache_2_0\":true}", "BAD_NAME"},
             {"{\"name\":\"Jane\",\"email\":\"a b@c\",\"accept_apache_2_0\":true}", "BAD_EMAIL"},
             {"{\"name\":\"Jane\",\"email\":null,\"accept_apache_2_0\":true}", "BAD_EMAIL"},
+            {"{\"name\":\"Jane\",\"github\":\"-bad\",\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":\"bad-\",\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":\"a--b\",\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":\"bad/slash\",\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":\"abcdefghijklmnopqrstuvwxyz0123456789abcd\",\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":null,\"accept_apache_2_0\":true}", "BAD_GITHUB"},
+            {"{\"name\":\"Jane\",\"github\":7,\"accept_apache_2_0\":true}", "BAD_GITHUB"},
             {"{\"name\":\"Jane\",\"out\":\"../grant.json\",\"accept_apache_2_0\":true}", "BAD_OUT"},
             {"{\"name\":\"Jane\",\"out\":\"\",\"accept_apache_2_0\":true}", "BAD_OUT"},
         };
@@ -174,11 +181,15 @@ static int contrib_round_trip(struct contrib_fixture *fixture)
         ASSERT(contrib_read_private(fixture->receipt, fixture->raw,
                                     sizeof(fixture->raw), &fixture->len));
         ASSERT(strstr(fixture->raw, "\"seed\"") == NULL);
+        ASSERT(strstr(fixture->raw, "\"github\"") == NULL);
         struct zcl_contrib_grant grant;
         ASSERT(zcl_contrib_grant_verify_json(fixture->raw, fixture->len, &grant) == NULL);
         ASSERT_STR_EQ(grant.grant_text_sha256, PLEDGE_HASH);
+        ASSERT(!grant.github[0]);
         ASSERT_STR_EQ(json_get_str(json_get(data, "sig_alg")), "slh-dsa-shake-128s");
         ASSERT_STR_EQ(json_get_str(json_get(data, "sig_sha256")), grant.sig_sha256);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "co_authored_by_trailer")),
+                      "Co-authored-by: Jane \"JJ\" Doe <jane@example.org>");
         ASSERT(json_get(data, "sig") == NULL);
         struct platform_private_file key;
         ASSERT(platform_private_file_open_observation(fixture->key, &key));
@@ -260,6 +271,7 @@ static int contrib_tamper_matrix(const struct contrib_fixture *fixture)
             {"schema", "GRANT_BAD_SCHEMA"},
             {"name", "GRANT_BAD_HASH"},
             {"email", "GRANT_BAD_HASH"},
+            {"github", "GRANT_BAD_HASH"},
             {"license", "GRANT_BAD_LICENSE"},
             {"dco_version", "GRANT_BAD_DCO"},
             {"irrevocable", "GRANT_NOT_IRREVOCABLE"},
@@ -472,6 +484,8 @@ static bool contrib_fixture_paths(struct contrib_fixture *fixture)
 static int contrib_submit_fixture(const struct contrib_fixture *fixture);
 static int contrib_watch_fixture(void);
 static int contrib_submit_rpc_fixture(const struct contrib_fixture *fixture);
+static int contrib_submit_credit_fixture(const struct contrib_fixture *fixture);
+static int contrib_github_round_trip(struct contrib_fixture *fixture);
 
 int test_fleet_contrib(void)
 {
@@ -510,8 +524,10 @@ int test_fleet_contrib(void)
         failures += contrib_auto_reuse(&fixture);
         failures += contrib_git_default(&fixture, config);
         failures += contrib_round_trip(&fixture);
+        failures += contrib_github_round_trip(&fixture);
         failures += contrib_submit_fixture(&fixture);
         failures += contrib_submit_rpc_fixture(&fixture);
+        failures += contrib_submit_credit_fixture(&fixture);
         failures += contrib_watch_fixture();
         failures += contrib_export(&fixture);
         if (fixture.len) failures += contrib_tamper_matrix(&fixture);
@@ -549,6 +565,70 @@ static bool contrib_write_bundle(const char *path, size_t bytes)
     bool ok = platform_private_file_write_at(&file, data, bytes, 0);
     platform_private_file_close(&file);
     return ok;
+}
+
+static int contrib_github_round_trip(struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    char bundle[4200];
+    int n = snprintf(bundle, sizeof(bundle), "%s/credit.bundle", fixture->root);
+    TEST_CASE("fleet contrib binds an optional --github handle under the signature") {
+        ASSERT(n > 0 && (size_t)n < sizeof(bundle));
+        ASSERT(remove(fixture->receipt) == 0);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "name", "Jane Doe"));
+        ASSERT(json_push_kv_str(&input, "email", "jane@example.org"));
+        ASSERT(json_push_kv_str(&input, "github", "@markisyourfriend"));
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "github")), "markisyourfriend");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "co_authored_by_trailer")),
+                      "Co-authored-by: Jane Doe <jane@example.org>");
+        ASSERT(contrib_read_private(fixture->receipt, fixture->raw,
+                                    sizeof(fixture->raw), &fixture->len));
+        struct zcl_contrib_grant grant;
+        /* Recomputing the sealed payload and signature binds the handle. */
+        ASSERT(zcl_contrib_grant_verify_json(fixture->raw, fixture->len, &grant) == NULL);
+        ASSERT_STR_EQ(grant.github, "markisyourfriend");
+
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "name", "Jane Doe"));
+        ASSERT(json_push_kv_str(&input, "email", "jane@example.org"));
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&answer, "data"), "github")),
+                      "markisyourfriend");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&answer, "data"), "grant_sha256")),
+                      grant.grant_sha256);
+
+        json_set_object(&input);
+        ASSERT(contrib_execute(STATUS, &input, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "github")), "markisyourfriend");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "co_authored_by_trailer")),
+                      "Co-authored-by: Jane Doe <jane@example.org>");
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "file", fixture->receipt));
+        ASSERT(contrib_execute(VERIFY, &input, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "github")), "markisyourfriend");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "co_authored_by_trailer")),
+                      "Co-authored-by: Jane Doe <jane@example.org>");
+
+        ASSERT(contrib_write_bundle(bundle, 64));
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "bundle", bundle));
+        ASSERT(json_push_kv_bool(&input, "dry_run", true));
+        ASSERT(contrib_execute(SUBMIT, &input, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "credit")),
+                      "Jane Doe <jane@example.org> (github: @markisyourfriend)");
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
 }
 
 static int contrib_submit_fixture(const struct contrib_fixture *fixture)
@@ -646,11 +726,34 @@ static int contrib_watch_fixture(void)
     return failures;
 }
 
-static char *contrib_submit_rpc(const char *method, const char *params)
+static int g_submit_offer_calls;
+
+static char *contrib_offer_rpc(const char *params)
 {
-    if (!strcmp(method, "fleet_bundle_offer_checked") && strstr(params, "\"sha256\":\""))
+    static const char root[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *sha = strstr(params, "\"sha256\":\"");
+    if (!sha) return strdup("null");
+    if (++g_submit_offer_calls == 1)
         return strdup("{\"ok\":false,\"code\":\"BUNDLE_CHANGED\",\"message\":\"Digest changed\","
                       "\"retryable\":false,\"mutated\":false}");
+    char body[320];
+    int n = snprintf(body, sizeof(body),
+                     "{\"ok\":true,\"data\":{\"root\":\"%s\",\"sha256\":\"%.64s\","
+                     "\"size\":12289,\"pinned\":true,\"announced\":0}}",
+                     root, sha + strlen("\"sha256\":\""));
+    return n > 0 && (size_t)n < sizeof(body) ? strdup(body) : strdup("null");
+}
+
+static char *contrib_submit_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "fleet_bundle_offer_checked"))
+        return contrib_offer_rpc(params);
+    if (!strcmp(method, "fleet_board") && strstr(params, "\"kind\":\"need\""))
+        return strstr(params, "\\ncredit: Jane Doe <jane@example.org> "
+                              "(github: @markisyourfriend)")
+                   ? strdup("{\"ok\":true,\"id\":\"" REPLY_ID "\"}")
+                   : strdup("null");
     if (strcmp(method, "fleet_board") || !strstr(params, "\"kind\":\"bundle\"") ||
         !strstr(params, "\"room\":\"contrib\"") || !strstr(params, "\"ref\":\"" POST_REF "\""))
         return strdup("null");
@@ -670,6 +773,7 @@ static int contrib_submit_rpc_fixture(const struct contrib_fixture *fixture)
     snprintf(large, sizeof(large), "%s/large.bundle", fixture->root);
     TEST_CASE("submit posts inline bytes and propagates a checked swarm refusal") {
         node_rpc_client_set_test_hook(contrib_submit_rpc);
+        g_submit_offer_calls = 0;
         json_set_object(&input);
         ASSERT(json_push_kv_str(&input, "bundle", small));
         ASSERT(json_push_kv_str(&input, "card", POST_REF));
@@ -682,6 +786,29 @@ static int contrib_submit_rpc_fixture(const struct contrib_fixture *fixture)
         ASSERT(contrib_execute(SUBMIT, &input, &answer));
         ASSERT(contrib_error(&answer, "BUNDLE_CHANGED"));
         ASSERT(!json_get_bool(json_get(json_get(&answer, "error"), "mutated")));
+    } TEST_END
+    node_rpc_client_set_test_hook(NULL);
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static int contrib_submit_credit_fixture(const struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    char large[4200];
+    snprintf(large, sizeof(large), "%s/large.bundle", fixture->root);
+    TEST_CASE("submit offers the verified credit line on the swarm handoff post") {
+        node_rpc_client_set_test_hook(contrib_submit_rpc);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "bundle", large));
+        ASSERT(contrib_execute(SUBMIT, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "transport")), "package_swarm");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "post_id")), REPLY_ID);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "credit")),
+                      "Jane Doe <jane@example.org> (github: @markisyourfriend)");
     } TEST_END
     node_rpc_client_set_test_hook(NULL);
     json_free(&answer);

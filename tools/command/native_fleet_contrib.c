@@ -69,7 +69,15 @@ static size_t grant_payload(const struct zcl_contrib_grant *grant,
                      "%s%c%s%c%" PRId64 "%c%s%c%s",
                      grant->grant_text_sha256, 0, grant->pubkey, 0,
                      grant->agreed_at_unix, 0, grant->name, 0, grant->email);
-    return n >= 0 && (size_t)n < available ? sizeof(prefix) + (size_t)n : 0;
+    if (n < 0 || (size_t)n >= available) return 0;
+    /* An empty github leaves the bytes identical so legacy grants verify;
+     * a handle is one more NUL-separated field. */
+    size_t len = sizeof(prefix) + (size_t)n, handle = strlen(grant->github);
+    if (!handle) return len;
+    if (len + handle >= GRANT_PAYLOAD_CAP) return 0;
+    out[len] = 0;
+    memcpy(out + len + 1, grant->github, handle);
+    return len + handle + 1;
 }
 
 static bool grant_printable(const char *text, unsigned char minimum)
@@ -219,8 +227,9 @@ static const char *grant_check_receipt(const struct json_value *receipt,
     if (why) return why;
 
     /* Twelve required members plus twelve successful field lookups excludes
-     * duplicate and additional keys, including escaped duplicates. */
-    if (json_size(receipt) != 12) return "GRANT_BAD_FIELDS";
+     * duplicate and additional keys, including escaped duplicates; the
+     * optional github helper admits only a valid thirteenth member. */
+    if (!zcl_contrib_receipt_github(receipt, grant)) return "GRANT_BAD_FIELDS";
     const char *name = json_get_str(json_get(receipt, "name"));
     const struct json_value *email_value = json_get(receipt, "email");
     const char *email = json_get_str(email_value);
@@ -327,6 +336,7 @@ static bool grant_receipt_fields(struct json_value *data,
            json_push_kv_bool(data, "irrevocable", true) &&
            json_push_kv_str(data, "name", grant->name) &&
            json_push_kv_str(data, "email", grant->email) &&
+           (!grant->github[0] || json_push_kv_str(data, "github", grant->github)) &&
            json_push_kv_str(data, "pubkey", grant->pubkey) &&
            json_push_kv_str(data, "sig_alg", GRANT_SIG_ALG) &&
            json_push_kv_int(data, "agreed_at_unix", grant->agreed_at_unix) &&
@@ -337,17 +347,22 @@ static bool grant_receipt_fields(struct json_value *data,
 static bool grant_trailers(struct json_value *data,
                            const struct zcl_contrib_grant *grant)
 {
-    char signoff[256], license[96];
-    if (grant->email[0])
+    char signoff[256], license[96], coauthor[256];
+    if (grant->email[0]) {
         (void)snprintf(signoff, sizeof(signoff), "Signed-off-by: %s <%s>",
                        grant->name, grant->email);
-    else
+        /* Name and email are verified printable ASCII: no control bytes. */
+        (void)snprintf(coauthor, sizeof(coauthor), "Co-authored-by: %s <%s>",
+                       grant->name, grant->email);
+    } else
         (void)snprintf(signoff, sizeof(signoff), "Signed-off-by: %s", grant->name);
     (void)snprintf(license, sizeof(license),
                    "License-Grant: " GRANT_LICENSE " " GRANT_SCHEMA ":%.16s",
                    grant->grant_sha256);
     return json_push_kv_str(data, "signed_off_by", signoff) &&
-           json_push_kv_str(data, "license_grant_trailer", license);
+           json_push_kv_str(data, "license_grant_trailer", license) &&
+           (!grant->email[0] ||
+            json_push_kv_str(data, "co_authored_by_trailer", coauthor));
 }
 
 static bool grant_stage(const char *path, const void *raw, size_t len, bool replace,
@@ -535,8 +550,13 @@ static const char *grant_agree_default(char path[GRANT_PATH_CAP],
     struct zcl_contrib_grant previous;
     const char *why = grant_lookup_default(path, &previous);
     if (why && strcmp(why, "GRANT_NOT_FOUND") != 0) return why;
+    /* Without an explicit handle the standing one is kept, so a repeat agree
+     * never silently strips the signed GitHub attribution. */
+    if (!why && !grant->github[0])
+        memcpy(grant->github, previous.github, sizeof(grant->github));
     if (!why && strcmp(grant->name, previous.name) == 0 &&
-        strcmp(grant->email, previous.email) == 0) {
+        strcmp(grant->email, previous.email) == 0 &&
+        strcmp(grant->github, previous.github) == 0) {
         *grant = previous;
         return NULL;
     }
@@ -551,14 +571,20 @@ static const char *grant_agree_save(const struct json_value *input, bool explici
     const char *name = grant_input_attribution(input, "name", "");
     const char *email = grant_input_attribution(input, "email", " ");
     const struct json_value *output = json_get(input, "out");
-    if (!output && (!explicit_flag || zcl_contrib_grant_auto_accept_enabled(false))) {
-        const char *why = zcl_contrib_grant_ensure_auto(explicit_flag, name, email, grant, NULL);
-        if (!why && !zcl_contrib_grant_default_path(path, GRANT_PATH_CAP))
+    const struct json_value *github = json_get(input, "github");
+    bool github_given = false;
+    const char *why = zcl_contrib_github_resolve(github, grant->github, &github_given);
+    if (why) return why;
+    /* An explicit --github skips the environment auto path so it binds. */
+    if (!output && !github_given &&
+        (!explicit_flag || zcl_contrib_grant_auto_accept_enabled(false))) {
+        const char *auto_why = zcl_contrib_grant_ensure_auto(explicit_flag, name, email, grant, NULL);
+        if (!auto_why && !zcl_contrib_grant_default_path(path, GRANT_PATH_CAP))
             return "GRANT_WRITE_FAILED";
-        return why;
+        return auto_why;
     }
     if (!zcl_contrib_grant_auto_accept_enabled(explicit_flag)) return "AGREE_REQUIRED";
-    const char *why = grant_resolve_fields(name, email, grant);
+    why = grant_resolve_fields(name, email, grant);
     if (why) return why;
     if (output) {
         const char *out = json_get_str(output);
@@ -586,6 +612,8 @@ static const char *grant_agree_error(const char *code)
         return "Pass --name=\"Your Name\", set ZCL_CONTRIB_NAME, or configure git config user.name. Use 1 to 96 printable ASCII characters.";
     if (strcmp(code, "BAD_EMAIL") == 0)
         return "Supply an empty email or 3 to 128 printable ASCII characters with @ and no spaces.";
+    if (strcmp(code, "BAD_GITHUB") == 0)
+        return "Use --github=<handle>: 1 to 39 ASCII letters, digits or hyphens; no leading, trailing or double hyphen.";
     if (strcmp(code, "BAD_OUT") == 0)
         return "Supply a non-empty output path without traversal.";
     if (strcmp(code, "GRANT_SIGN_FAILED") == 0)
@@ -752,20 +780,19 @@ static const char *contrib_room(const struct json_value *input)
     return room ? room : FLEET_BOARD_ROOM_CONTRIB;
 }
 
-static bool contrib_grant_id(struct zcl_command_reply *reply, char id[65])
+static bool contrib_grant_id(struct zcl_command_reply *reply, char id[65],
+                             char credit[288])
 {
-    struct zcl_command_reply status;
-    zcl_command_reply_init(&status, "zcl.fleet_contrib_status.v1");
     char path[GRANT_PATH_CAP];
-    grant_path_reply(zcl_contrib_grant_default_path(path, sizeof(path)) ? path : NULL,
-                     &status, true);
-    const char *hash = contrib_arg(&status.data, "grant_sha256");
-    bool verified = status.status == ZCL_COMMAND_STATUS_PASSED &&
-                    json_get_bool(json_get(&status.data, "agreed")) &&
-                    json_get_bool(json_get(&status.data, "verified")) &&
-                    contrib_ref(hash, 64);
-    if (verified) memcpy(id, hash, 65);
-    zcl_command_reply_free(&status);
+    struct zcl_contrib_grant grant = {0};
+    const char *why = zcl_contrib_grant_default_path(path, sizeof(path))
+                          ? zcl_contrib_grant_read(path, &grant, NULL, NULL)
+                          : "GRANT_NOT_FOUND";
+    bool verified = !why && contrib_ref(grant.grant_sha256, 64);
+    if (verified) {
+        memcpy(id, grant.grant_sha256, 65);
+        zcl_contrib_grant_credit(credit, 288, &grant);
+    }
     if (!verified)
         grant_fail(reply, "GRANT_REQUIRED",
                    "A valid standing Apache-2.0 grant is required. Run z23 fleet contrib agree.",
@@ -778,6 +805,7 @@ struct contrib_submission {
     char ref[65];
     char sha[65];
     char grant[65];
+    char credit[288];
     const char *room;
     const char *card;
     const char *summary;
@@ -862,6 +890,7 @@ static bool contrib_submit_data(struct json_value *data, const struct contrib_su
     return json_push_kv_str(data, "bundle_sha256", sub->sha) &&
            json_push_kv_int(data, "bundle_bytes", (int64_t)sub->size) &&
            json_push_kv_str(data, "grant_id", sub->grant) &&
+           contrib_result_str(data, "credit", sub->credit) &&
            json_push_kv_str(data, "room", sub->room) &&
            json_push_kv_bool(data, "dry_run", sub->dry_run) &&
            json_push_kv_str(data, "transport", sub->inline_post ? "inline_board_post" : "package_swarm") &&
@@ -909,10 +938,10 @@ static void contrib_inline(struct zcl_command_reply *reply, const struct contrib
 }
 
 /* Keep caller text from introducing extra READY coordinate tokens. */
-static void contrib_offer_note(char out[241], const char *text)
+static void contrib_offer_note(char *out, size_t cap, const char *text)
 {
     size_t i = 0;
-    for (; text && text[i]; ++i)
+    for (; text && text[i] && i + 1 < cap; ++i)
         out[i] = text[i] == '=' ? ':' : text[i];
     out[i] = 0;
 }
@@ -929,12 +958,14 @@ static bool contrib_offer_text(char *text, size_t cap, const struct contrib_subm
     const char *peer = NULL;
     if (zcl_fleet_bundle_peer_is_onion(onion)) peer = onion;
     else if (zcl_fleet_bundle_peer_is_noise(noise, NULL)) peer = noise;
-    char card[241], summary[241];
-    contrib_offer_note(card, sub->card);
-    contrib_offer_note(summary, sub->summary);
-    int n = snprintf(text, cap, "READY root=%s sha256=%s size=%zu%s%s%s%s%s%s",
+    char card[241], summary[241], credit[288];
+    contrib_offer_note(card, sizeof(card), sub->card);
+    contrib_offer_note(summary, sizeof(summary), sub->summary);
+    contrib_offer_note(credit, sizeof(credit), sub->credit);
+    int n = snprintf(text, cap, "READY root=%s sha256=%s size=%zu%s%s%s%s%s%s%s%s",
                      root, sub->sha, sub->size, peer ? " peer=" : "", peer ? peer : "",
-                     card[0] ? "\nCard: " : "", card, summary[0] ? "\nSummary: " : "", summary);
+                     card[0] ? "\nCard: " : "", card, summary[0] ? "\nSummary: " : "", summary,
+                     credit[0] ? "\ncredit: " : "", credit);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -965,7 +996,7 @@ void zcl_native_handle_fleet_contrib_submit(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     struct contrib_submission sub = {0};
-    if (!contrib_grant_id(reply, sub.grant)) return;
+    if (!contrib_grant_id(reply, sub.grant, sub.credit)) return;
     if (!contrib_submission_args(&sub, request->input)) {
         grant_fail(reply, "BAD_SUBMISSION",
                    "Use a .bundle path, a valid room, a 64-hex ref, and printable ASCII card and summary (up to 240 bytes).", NULL);

@@ -4675,6 +4675,65 @@ static int test_contrib_submission_cards(void)
 #undef HANDOFF_SHA
 #undef HANDOFF_DOC
 
+static int test_contrib_github_cards(void)
+{
+    int failures = 0;
+    const char *doc =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+        "\"agreed\":true,\"verified\":true,\"name\":\"Jane Doe\","
+        "\"email\":\"jane@example.org\","
+        "\"github\":\"markisyourfriend\","
+        "\"grant_sha256\":\"0123456789abcdef\","
+        "\"receipt_path\":\"contrib/apache2-grant.json\","
+        "\"signed_off_by\":\"Signed-off-by: Jane Doe <jane@example.org>\","
+        "\"co_authored_by_trailer\":\"Co-authored-by: Jane Doe <jane@example.org>\"}}";
+    const char *submit =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{\"dry_run\":true,"
+        "\"transport\":\"package_swarm\",\"bundle_bytes\":12289,"
+        "\"bundle_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"grant_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"credit\":\"Jane Doe <jane@example.org> (github: @markisyourfriend)\"}}";
+    TEST("contrib github, co-authored-by and handoff credit at 40 and 80") {
+        char out[8192];
+        char flat[8192];
+        for (int width = 40; width <= 80; width += 40) {
+            size_t n = contrib_at("fleet.contrib.agree", doc, width, false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            ASSERT(strstr(out, "github:   @markisyourfriend\n") != NULL);
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Co-authored-by: Jane Doe <jane@example.org>") != NULL);
+            if (width == 80)
+                ASSERT(strstr(out, "co_authored_by: Co-authored-by: Jane Doe"
+                                   " <jane@example.org>\n") != NULL);
+            n = contrib_at("fleet.contrib.status", doc, width, false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            ASSERT(strstr(out, "github:   @markisyourfriend\n") != NULL);
+            n = contrib_at("fleet.contrib.verify", doc, width, false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            ASSERT(strstr(out, "github:   @markisyourfriend\n") != NULL);
+            n = contrib_at("fleet.contrib.agree", contrib_required, width, false,
+                           out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "--github=<handle>") != NULL);
+            n = contrib_at("fleet.contrib.status", contrib_pending_doc, width, false,
+                           out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "--github=<handle>") != NULL);
+            if (width == 80)
+                ASSERT(strstr(flat, "users.noreply.github.com") != NULL);
+            n = contrib_at("fleet.contrib.submit", submit, width, false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, width));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Credit: Jane Doe <jane@example.org>"
+                               " (github: @markisyourfriend)") != NULL);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 static int test_wallet_setup_cards(void)
@@ -4714,6 +4773,7 @@ int test_cli_render(void)
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();
+    failures += test_contrib_github_cards();
     failures += test_bundle_handoff();
     failures += test_bundle_handoff_fallback();
     failures += test_pcn_vitals_render();
