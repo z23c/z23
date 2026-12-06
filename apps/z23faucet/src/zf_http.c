@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Serve the faucet web interface and HTTP API.
+ */
 #include "zf.h"
 
 #include <stdarg.h>
@@ -403,7 +405,8 @@ static void zf_http_reply(zf_socket client, int code, const char *type, const ch
 static void zf_http_error(zf_socket client, int status, const char *error, const char *extra)
 {
     char escaped[512], body[560];
-    if (!error || !zf_json_escape(error, escaped, sizeof(escaped))) strcpy(escaped, "Request failed.");
+    if (!error || !zf_json_escape(error, escaped, sizeof(escaped)))
+        memcpy(escaped, "Request failed.", sizeof("Request failed."));
     snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", escaped);
     zf_http_reply(client, status, "application/json", body, extra);
 }

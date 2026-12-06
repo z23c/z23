@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+<!-- Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 -->
 
 # Z23 Public Testnet Faucet
 

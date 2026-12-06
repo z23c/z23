@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Issue proof-of-work challenges and verify SHA-256 solutions.
+ */
 #ifdef _WIN32
 #define _CRT_RAND_S
 #endif

@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Provide shared parsing, socket, and timing helpers for the faucet.
+ */
 #include "zf.h"
 
 #include <errno.h>
@@ -67,14 +69,14 @@ bool zf_json_escape(const char *value, char *out, size_t cap)
     return true;
 }
 
-struct zf_cursor { const char *p, *end; };
+struct zf_json_scan { const char *p, *end; };
 
-static void zf_json_ws(struct zf_cursor *c)
+static void zf_json_ws(struct zf_json_scan *c)
 {
     while (c->p < c->end && strchr(" \t\r\n", *c->p) && *c->p) ++c->p;
 }
 
-static bool zf_json_take(struct zf_cursor *c, char ch)
+static bool zf_json_take(struct zf_json_scan *c, char ch)
 {
     zf_json_ws(c);
     if (c->p == c->end || *c->p != ch) return false;
@@ -90,7 +92,7 @@ static int zf_hex_digit(unsigned char ch)
     return -1;
 }
 
-static bool zf_json_hex4(struct zf_cursor *c, unsigned *code)
+static bool zf_json_hex4(struct zf_json_scan *c, unsigned *code)
 {
     if (c->end - c->p < 4) return false;
     *code = 0;
@@ -102,7 +104,7 @@ static bool zf_json_hex4(struct zf_cursor *c, unsigned *code)
     return true;
 }
 
-static bool zf_json_unicode(struct zf_cursor *c, unsigned *code)
+static bool zf_json_unicode(struct zf_json_scan *c, unsigned *code)
 {
     if (!zf_json_hex4(c, code)) return false;
     if (*code < 0xd800 || *code > 0xdfff) return true;
@@ -114,7 +116,7 @@ static bool zf_json_unicode(struct zf_cursor *c, unsigned *code)
     return true;
 }
 
-static bool zf_json_escaped(struct zf_cursor *c, unsigned *code)
+static bool zf_json_escaped(struct zf_json_scan *c, unsigned *code)
 {
     static const char escapes[] = "\"\\/bfnrt";
     static const char decoded[] = "\"\\/\b\f\n\r\t";
@@ -127,7 +129,7 @@ static bool zf_json_escaped(struct zf_cursor *c, unsigned *code)
     return true;
 }
 
-static bool zf_json_utf8_read(struct zf_cursor *c, unsigned *code)
+static bool zf_json_utf8_read(struct zf_json_scan *c, unsigned *code)
 {
     unsigned lead = *code;
     unsigned count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
@@ -157,7 +159,7 @@ static bool zf_json_utf8_write(unsigned code, char **out, size_t *cap)
     return true;
 }
 
-static bool zf_json_scan_string(struct zf_cursor *c, char *out, size_t cap)
+static bool zf_json_scan_string(struct zf_json_scan *c, char *out, size_t cap)
 {
     if (!zf_json_take(c, '"')) return false;
     while (c->p < c->end) {
@@ -182,14 +184,14 @@ static bool zf_digit(char ch)
     return ch >= '0' && ch <= '9';
 }
 
-static bool zf_json_digits(struct zf_cursor *c)
+static bool zf_json_digits(struct zf_json_scan *c)
 {
     const char *start = c->p;
     while (c->p < c->end && zf_digit(*c->p)) ++c->p;
     return c->p != start;
 }
 
-static bool zf_json_scan_number(struct zf_cursor *c)
+static bool zf_json_scan_number(struct zf_json_scan *c)
 {
     if (*c->p == '-') ++c->p;
     if (c->p == c->end) return false;
@@ -207,9 +209,9 @@ static bool zf_json_scan_number(struct zf_cursor *c)
     return true;
 }
 
-static bool zf_json_scan_value(struct zf_cursor *c, unsigned depth, struct zf_json *value);
+static bool zf_json_scan_value(struct zf_json_scan *c, unsigned depth, struct zf_json *value);
 
-static bool zf_json_scan_children(struct zf_cursor *c, bool object, unsigned depth)
+static bool zf_json_scan_children(struct zf_json_scan *c, bool object, unsigned depth)
 {
     char end = object ? '}' : ']';
     ++c->p;
@@ -221,7 +223,7 @@ static bool zf_json_scan_children(struct zf_cursor *c, bool object, unsigned dep
     return zf_json_take(c, end);
 }
 
-static bool zf_json_scan_literal(struct zf_cursor *c, const char *word)
+static bool zf_json_scan_literal(struct zf_json_scan *c, const char *word)
 {
     size_t len = strlen(word);
     if ((size_t)(c->end - c->p) < len || memcmp(c->p, word, len)) return false;
@@ -229,7 +231,7 @@ static bool zf_json_scan_literal(struct zf_cursor *c, const char *word)
     return true;
 }
 
-static bool zf_json_scan_token(struct zf_cursor *c, unsigned depth)
+static bool zf_json_scan_token(struct zf_json_scan *c, unsigned depth)
 {
     switch (*c->p) {
     case '{': return zf_json_scan_children(c, true, depth);
@@ -242,7 +244,7 @@ static bool zf_json_scan_token(struct zf_cursor *c, unsigned depth)
     }
 }
 
-static bool zf_json_scan_value(struct zf_cursor *c, unsigned depth, struct zf_json *value)
+static bool zf_json_scan_value(struct zf_json_scan *c, unsigned depth, struct zf_json *value)
 {
     zf_json_ws(c);
     const char *start = c->p;
@@ -253,11 +255,11 @@ static bool zf_json_scan_value(struct zf_cursor *c, unsigned depth, struct zf_js
 
 bool zf_json_string(struct zf_json value, char *out, size_t cap)
 {
-    struct zf_cursor c = { value.data, value.data + value.len };
+    struct zf_json_scan c = { value.data, value.data + value.len };
     return cap && zf_json_scan_string(&c, out, cap) && c.p == c.end;
 }
 
-static bool zf_json_member(struct zf_cursor *c, const char *key, struct zf_json *value,
+static bool zf_json_member(struct zf_json_scan *c, const char *key, struct zf_json *value,
                            bool *matched)
 {
     zf_json_ws(c);
@@ -271,7 +273,7 @@ static bool zf_json_member(struct zf_cursor *c, const char *key, struct zf_json 
 
 bool zf_json_find(struct zf_json object, const char *key, struct zf_json *value)
 {
-    struct zf_cursor c = { object.data, object.data + object.len };
+    struct zf_json_scan c = { object.data, object.data + object.len };
     bool found = false;
     if (!zf_json_take(&c, '{')) return false;
     do {
@@ -292,7 +294,7 @@ bool zf_json_find(struct zf_json object, const char *key, struct zf_json *value)
 bool zf_json_next(struct zf_json *array, struct zf_json *value)
 {
     if (!array->len) return false;
-    struct zf_cursor c = { array->data, array->data + array->len };
+    struct zf_json_scan c = { array->data, array->data + array->len };
     if (!zf_json_take(&c, '[') && !zf_json_take(&c, ',')) return false;
     if (!zf_json_scan_value(&c, 1, value)) return false;
     *array = (struct zf_json){ c.p, (size_t)(c.end - c.p) };

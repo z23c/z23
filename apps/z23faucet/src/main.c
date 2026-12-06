@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Parse faucet options and manage startup, serving, and shutdown.
+ */
 #include "zf.h"
 
 #include <stdlib.h>

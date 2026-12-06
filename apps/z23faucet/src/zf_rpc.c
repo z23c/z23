@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Use the node's JSON-RPC interface to check the chain and send payouts.
+ */
 #include "zf.h"
 
 #include <errno.h>
@@ -508,7 +510,7 @@ static bool zf_rpc_find_funding(const struct zf_rpc *cfg, enum zf_addr_kind kind
         struct zf_funding funding;
         if (zf_rpc_funding_entry(entry, kind, &funding) &&
             zf_rpc_funding_add(totals, &count, &funding, needed)) {
-            strcpy(source, funding.address);
+            snprintf(source, ZF_ADDRESS_CAP, "%s", funding.address);
             return true;
         }
     }

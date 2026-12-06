@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Exercise faucet validation, rate limits, and local HTTP and RPC fixtures.
+ */
 #include "zf.h"
 
 #include <stdlib.h>
@@ -44,7 +46,7 @@ static void zf_test_addresses(void)
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
         ZF_CHECK(zf_addr_classify(bad[i]) == ZF_ADDR_INVALID);
     char address[ZF_ADDRESS_CAP];
-    strcpy(address, zf_test_sapling);
+    memcpy(address, zf_test_sapling, sizeof(zf_test_sapling));
     address[20] = 'Q';
     ZF_CHECK(zf_addr_classify(address) == ZF_ADDR_INVALID);
     address[20] = '1';
@@ -144,7 +146,7 @@ static void zf_test_rate_tables(void)
     ZF_CHECK(zf_rate_init(&rate, NULL, ZF_DEFAULT_BUDGET, 600, 120, 1000));
     char address[ZF_ADDRESS_CAP], ip[ZF_IP_CAP];
     for (size_t i = 0; i < ZF_RATE_KEYS; ++i) {
-        strcpy(address, zf_test_tm);
+        memcpy(address, zf_test_tm, sizeof(zf_test_tm));
         address[2] = (char)('a' + i / 16);
         address[3] = (char)('a' + i % 16);
         if (address[2] >= 'l') ++address[2];
@@ -413,7 +415,7 @@ static int zf_test_http_status(zf_socket client, char json[1024])
     const char *data = strstr(response, "\r\n\r\n");
     int code = 0;
     if (!data || sscanf(response, "HTTP/1.1 %d", &code) != 1) return 0;
-    strcpy(json, data + 4);
+    snprintf(json, 1024, "%s", data + 4);
     return code;
 }
 
@@ -629,8 +631,8 @@ static void zf_test_pow_routes(void)
     service.monotonic_start = zf_monotonic_ms();
     service.next_probe_ms = INT64_MAX;
     service.expiry.expires_unix = service.time_start + ZF_SECS_PER_DAY;
-    strcpy(service.rpc.host, "127.0.0.1");
-    strcpy(service.rpc.auth, "fixture:test");
+    memcpy(service.rpc.host, "127.0.0.1", sizeof("127.0.0.1"));
+    memcpy(service.rpc.auth, "fixture:test", sizeof("fixture:test"));
     ZF_CHECK(zf_rate_init(&service.rate, NULL, ZF_DEFAULT_BUDGET, 600, 120, service.time_start));
     char json[1024];
     double bits;

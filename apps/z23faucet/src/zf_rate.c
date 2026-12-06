@@ -1,4 +1,6 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: Enforce payout cooldowns and the rolling budget and persist reservations.
+ */
 #include "zf.h"
 
 #include <errno.h>
@@ -77,8 +79,8 @@ static bool zf_rate_index(struct zf_rate *rate, const struct zf_drip *event)
     struct zf_rate_key *addr = zf_rate_key(rate->addresses, event->address, event->at, &ignored);
     struct zf_rate_key *ip = zf_rate_key(rate->ips, event->ip, event->at, &ignored);
     if (!addr || !ip) return false;
-    strcpy(addr->key, event->address);
-    strcpy(ip->key, event->ip);
+    snprintf(addr->key, sizeof(addr->key), "%s", event->address);
+    snprintf(ip->key, sizeof(ip->key), "%s", event->ip);
     addr->until = event->at + rate->address_cooldown;
     ip->until = event->at + rate->ip_cooldown;
     return true;
