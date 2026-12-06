@@ -19,6 +19,7 @@
 #include "dev_git_tree.h"
 #include "dependency_links.h"
 #include "dev_proof_budget.h"
+#include "dev_proof_doc_fastpath.h"
 #include "dev_proof_rootless_cache.h"
 #include "dev_proof_rootless_engine.h"
 #include "dev_proof_rootless_vmmr_skip.h"
@@ -134,6 +135,9 @@ struct proof_paths {
     char phases[PATH_MAX];
     int64_t attempt_worker;
     char warmstart[PATH_MAX];
+    const char *lint_operation;
+    bool doc_fastpath;
+    char doc_candidate_source[65];
 };
 
 /* Warm-start outcome for one generation, carried from generation_prepare()
@@ -1045,8 +1049,6 @@ static bool proof_private_regular(const char *path)
            !S_ISLNK(st.st_mode) && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
-static bool proof_live_private_dir(const char *path);
-
 static bool proof_attempt_id_valid(const char *id)
 {
     if (!id || strlen(id) != 64) return false;
@@ -1094,9 +1096,9 @@ static bool proof_attempt_id_read(const struct proof_paths *paths,
                                   const char *leaf, char id[65])
 {
     char path[PATH_MAX], line[512];
-    if (!proof_live_private_dir(paths->attempts) ||
+    if (!zcl_dev_proof_private_dir(paths->attempts) ||
         snprintf(path, sizeof(path), "%s/%s", paths->attempts, leaf) >= (int)sizeof(path) ||
-        !proof_live_private_dir(path) ||
+        !zcl_dev_proof_private_dir(path) ||
         snprintf(path, sizeof(path), "%s/%s/phases.txt", paths->attempts, leaf) >= (int)sizeof(path) ||
         !proof_private_regular(path)) return false;
     FILE *f = fopen(path, "rb");
@@ -1146,14 +1148,6 @@ static bool proof_live_token_valid(const struct proof_paths *paths, const char *
     return true;
 }
 
-static bool proof_live_private_dir(const char *path)
-{
-    uintptr_t handle;
-    if (!platform_private_directory_open_validated_traverse(path, &handle)) return false;
-    platform_private_directory_close(handle);
-    return true;
-}
-
 static bool proof_live_log_path(const struct proof_paths *paths, const char *token,
                                 char logs[PATH_MAX])
 {
@@ -1161,8 +1155,8 @@ static bool proof_live_log_path(const struct proof_paths *paths, const char *tok
     return proof_live_token_valid(paths, token) &&
         snprintf(attempt, sizeof(attempt), "%s/%s", paths->attempts, token) < (int)sizeof(attempt) &&
         snprintf(logs, PATH_MAX, "%s/logs", attempt) < PATH_MAX &&
-        proof_live_private_dir(paths->attempts) && proof_live_private_dir(attempt) &&
-        proof_live_private_dir(logs);
+        zcl_dev_proof_private_dir(paths->attempts) && zcl_dev_proof_private_dir(attempt) &&
+        zcl_dev_proof_private_dir(logs);
 }
 
 static bool proof_lease_attempt_id(const struct proof_paths *paths, const char *token,
@@ -1514,7 +1508,7 @@ static void proof_passed_attempt_id(const struct proof_paths *paths,
     uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES], hash[32];
     char digest[65], found[65] = {0};
     if (!zcl_dev_proof_receipt_serialize(receipt, wire) ||
-        !proof_live_private_dir(paths->attempts)) return;
+        !zcl_dev_proof_private_dir(paths->attempts)) return;
     hash_text("zcl.dev_proof.attempt_receipt.v1", wire, sizeof(wire), hash);
     zcl_hex_encode(hash, sizeof(hash), digest);
     DIR *dir = opendir(paths->attempts);
@@ -4139,6 +4133,16 @@ static void dp_copy_temp_discard(int output, const char *temporary, int saved)
     if (errno == 0) errno = saved;
 }
 
+static bool dp_clone_or_copy(int input, int output)
+{
+    enum platform_file_clone_result cloned = platform_file_clone_fd(input, output);
+    if (cloned == PLATFORM_FILE_CLONE_REFUSED) {
+        errno = EIO;
+        return false;
+    }
+    return cloned == PLATFORM_FILE_CLONE_CLONED || dp_copy_bytes(input, output);
+}
+
 static bool dependency_copy_stat(const char *source, const char *target,
                                  const struct stat *source_st)
 {
@@ -4146,15 +4150,8 @@ static bool dependency_copy_stat(const char *source, const char *target,
     if (input < 0) return false;
     char temporary[PATH_MAX];
     int output = -1;
-    bool ok = dp_copy_temp_open(target, temporary, &output);
-    enum platform_file_clone_result cloned = PLATFORM_FILE_CLONE_UNAVAILABLE;
-    if (ok) cloned = platform_file_clone_fd(input, output);
-    if (cloned == PLATFORM_FILE_CLONE_REFUSED) {
-        errno = EIO;
-        ok = false;
-    }
-    if (ok && cloned == PLATFORM_FILE_CLONE_UNAVAILABLE)
-        ok = dp_copy_bytes(input, output);
+    bool ok = dp_copy_temp_open(target, temporary, &output) &&
+              dp_clone_or_copy(input, output);
     int saved = errno;
     if (close(input) != 0) ok = false;
     if (output >= 0 && !dp_copy_stamp_close(output, source_st)) ok = false;
@@ -7921,6 +7918,7 @@ static void dp_generation_warm(const struct proof_paths *paths,
 
 static bool dp_generation_dependencies(const char *root,
                                         const char *generation,
+                                        bool vendor_only,
                                         char *why, size_t why_len)
 {
     /* Preserve the complete ignored compiler-input sets that source identity
@@ -7935,7 +7933,8 @@ static bool dp_generation_dependencies(const char *root,
     const struct zcl_dep_row *deps = zcl_dep_rows(&dep_count);
     for (size_t i = 0; i < dep_count; i++) {
         if (!(deps[i].consumers & ZCL_DEP_PROOF) ||
-            !zcl_dep_host_applies(deps[i].host))
+            !zcl_dep_host_applies(deps[i].host) ||
+            (vendor_only && strncmp(deps[i].path, "vendor/", 7) != 0))
             continue;
         if (!dp_generation_dependency(root, generation, deps[i].path, why,
                                       why_len))
@@ -7959,7 +7958,7 @@ bool zcl_dev_proof_test_generation_dependencies(const char *root,
                                                 const char *generation,
                                                 char *why, size_t why_len)
 {
-    return dp_generation_dependencies(root, generation, why, why_len);
+    return dp_generation_dependencies(root, generation, false, why, why_len);
 }
 #endif
 
@@ -8661,7 +8660,8 @@ static bool generation_prepare(const struct proof_paths *paths,
     stage_started_us = platform_time_monotonic_us();
     if (!generation_gitlink_prepare(paths, generation, why, why_len))
         return false;
-    if (!dp_generation_dependencies(paths->root, generation, why, why_len))
+    if (!dp_generation_dependencies(paths->root, generation, paths->doc_fastpath,
+                                    why, why_len))
         return false;
 #if defined(__linux__)
     if (!zcl_dev_rootless_confinement_armed() &&
@@ -8718,7 +8718,8 @@ static bool generation_prepare(const struct proof_paths *paths,
         {.tv_nsec = UTIME_NOW},
     };
     (void)utimensat(AT_FDCWD, generation, taken, AT_SYMLINK_NOFOLLOW);
-    dp_generation_warm(paths, parent, generation, local, warm);
+    if (!paths->doc_fastpath)
+        dp_generation_warm(paths, parent, generation, local, warm);
     /* Last, so it can only ever run against a generation that is stamped
      * and therefore cannot be the thing reclaimed, and so it sits after
      * every statement that can set `why` but the read-only checker start
@@ -8790,60 +8791,9 @@ static struct zcl_dev_proof_budget proof_step_budget(
 #define PROOF_COMPILE_DEFAULT_MS 900000
 #define PROOF_BUNDLE_DEFAULT_MS 1800000
 #define PROOF_PREFLIGHT_DEFAULT_MS 120000
-#define PROOF_LINT_ARGV_CAP 8u
-
-/* Keep ordinary runner diagnostics with this attempt, not its disposable
- * generation. They remain logs, never receipt or cache authority. */
-static bool proof_lint_diagnostics_prepare(const char *logs, char *env,
-                                           size_t env_cap)
-{
-    char path[PATH_MAX];
-    if (!logs || !*logs || !env || !env_cap) return false;
-    int path_n = snprintf(path, sizeof(path), "%s/lint-timing", logs);
-    if (path_n < 0 || (size_t)path_n >= sizeof(path)) return false;
-    int n = snprintf(env, env_cap, "ZCL_LINT_TIMING_DIR=%s", path);
-    if (n < 0 || (size_t)n >= env_cap || !proof_live_private_dir(logs))
-        return false;
-    return platform_private_directory_ensure(path) &&
-           proof_live_private_dir(path);
-}
-
-/* Every exact receipt can authorize publication, regardless of the scratch
- * directory that requested it. Run the same full lint contract everywhere;
- * lint-fast remains the separate edit-feedback target. The lint umbrella's
- * LINT_GATES already includes check-windows-acceptance. Naming that gate as
- * a second Make goal makes it a prerequisite of lint and serializes its
- * cross-links before the parallel gate runner, adding their wall times.
- * `jobs` and `timing_env` must outlive argv. */
-static bool proof_lint_prepare(const char *logs, const char *jobs,
-                               char *timing_env, size_t timing_env_cap,
-                               const char **argv, size_t argv_cap,
-                               int64_t *fallback_ms, const char **targets)
-{
-    if (!jobs || !*jobs || !argv || argv_cap < PROOF_LINT_ARGV_CAP ||
-        !fallback_ms || !targets ||
-        !proof_lint_diagnostics_prepare(logs, timing_env, timing_env_cap))
-        return false;
-    /* The per-TU cache starts empty in this private generation, so its
-     * hashing and result stores are wasted work. Scope the cold setting to
-     * lint: testcache hashes ZCL_ variables, and exporting this lint-only
-     * knob from the shared worker would invalidate unrelated test hits. */
-    argv[0] = "env";
-    argv[1] = "ZCL_LINT_TU_CACHE=0";
-    argv[2] = timing_env;
-    argv[3] = "make";
-    argv[4] = "--no-print-directory";
-    argv[5] = jobs;
-    argv[6] = "lint";
-    argv[7] = NULL;
-    *fallback_ms = PROOF_LINT_LANDING_MS;
-    *targets = "lint";
-    return true;
-}
-
 
 /* True when the lint dimension is running the whole gate set rather than
- * the fast subset. Read off the targets proof_lint_prepare() just produced
+ * the fast subset. Read off the targets zcl_dev_proof_lint_argv_prepare() produced
  * so there is one decision, not two that can drift: only the full set
  * reads built artifacts, so only it needs the admitted executables. */
 static bool proof_lint_targets_are_full(const char *targets)
@@ -10430,6 +10380,7 @@ bool zcl_dev_proof_test_log_account(const char *path,
 struct proof_dimension_run {
     enum zcl_dev_proof_dimension_id id;
     const char *name;
+    const char *receipt_domain;
     struct zcl_dev_proof_dimension *dim;
     bool parse_test;
     char log[PATH_MAX];
@@ -10449,6 +10400,8 @@ static bool dimension_start(const struct proof_paths *paths,
     memset(run, 0, sizeof(*run));
     run->id = id;
     run->name = zcl_dev_proof_dimension_name(id);
+    run->receipt_domain = id == ZCL_DEV_PROOF_LINT && paths->lint_operation
+        ? paths->lint_operation : run->name;
     run->dim = dim;
     run->parse_test = parse_test;
     if (snprintf(run->log, sizeof(run->log), "%s/%s.%s.log", paths->logs,
@@ -10481,7 +10434,7 @@ static bool dimension_finish(const struct proof_paths *paths,
     if (report->rc == 0 &&
         snprintf(key, sizeof(key), "step.%s", run->name) < (int)sizeof(key))
         (void)zcl_dev_proof_timing_note(paths->state, key, report->elapsed_ms);
-    if (!hash_file(run->name, run->log, run->dim->receipt_root)) {
+    if (!hash_file(run->receipt_domain, run->log, run->dim->receipt_root)) {
         proof_why(why, why_len, "child_receipt_hash_failed");
         return false;
     }
@@ -10630,14 +10583,14 @@ bool zcl_dev_proof_test_lint_argv(const char *logs, const char *jobs,
                                   size_t *argc_out, int64_t *fallback_ms,
                                   const char **targets_out)
 {
-    const char *targets = NULL;
+    const char *targets = "lint";
     size_t n = 0;
-    if (!argc_out || !proof_lint_prepare(logs, jobs, timing_env,
-                                         timing_env_cap, argv, argv_cap,
-                                         fallback_ms, &targets))
+    if (!argc_out || !fallback_ms || !zcl_dev_proof_lint_argv_prepare(
+            logs, jobs, timing_env, timing_env_cap, argv, argv_cap, targets))
         return false;
     while (argv[n]) n++;
     *argc_out = n;
+    *fallback_ms = PROOF_LINT_LANDING_MS;
     if (targets_out) *targets_out = targets;
     return true;
 }
@@ -10729,6 +10682,7 @@ static bool dp_generation_docs_tools(const struct proof_paths *paths,
         proof_why(why, why_len, "proof_docs_tools_argv_invalid");
         return false;
     }
+    if (paths && paths->doc_fastpath) argv[3] = "docs-proof-lint-tools";
     if (!paths ||
         snprintf(log_path, sizeof(log_path), "%s/generation-docs-tools.log",
                  paths->logs) >= (int)sizeof(log_path)) {
@@ -12310,30 +12264,26 @@ static bool dp_worker_lint_plan(struct dp_worker *w,
                                 struct zcl_dev_proof_dimension *test,
                                 char *why, size_t why_len)
 {
-    int64_t lint_fallback_ms = PROOF_LINT_LANDING_MS;
-    w->lint_targets = "lint";
+    w->lint_targets = zcl_dev_proof_doc_fastpath_lint_target(
+        w->paths->doc_fastpath, w->plan.docs_only, w->plan.closure_universal,
+        w->plan.consensus_risk, w->plan.sealed_core, test->selected);
     char state[PATH_MAX];
     const char *timing_root =
         zcl_dev_rootless_confinement_armed() && dp_landing_worktree(w->paths->root, state)
         ? w->generation : w->paths->logs;
-    if (!proof_lint_prepare(timing_root, w->make_jobs, w->lint_timing_env,
-                            sizeof(w->lint_timing_env), w->lint_argv,
-                            PROOF_LINT_ARGV_CAP, &lint_fallback_ms,
-                            &w->lint_targets)) {
+    if (!zcl_dev_proof_lint_argv_prepare(timing_root, w->make_jobs,
+            w->lint_timing_env, sizeof(w->lint_timing_env), w->lint_argv,
+            PROOF_LINT_ARGV_CAP, w->lint_targets)) {
         proof_why(why, why_len, "lint_argv_or_diagnostics_unavailable");
         return false;
     }
-    w->lint_budget = proof_step_budget(w->paths, "lint", lint_fallback_ms);
+    w->execution.lint_operation = w->lint_targets;
+    w->lint_budget = proof_step_budget(w->paths, "lint", PROOF_LINT_LANDING_MS);
     if (lint->selected && w->paths->phases[0])
         (void)zcl_dev_proof_phase_note(w->paths->phases, "lint_targets",
                                        w->lint_targets);
     if (!lint->selected) unused_dimension(ZCL_DEV_PROOF_LINT, lint);
     if (!test->selected) unused_dimension(ZCL_DEV_PROOF_TEST, test);
-    /* Only the full gate set reads built artifacts (check-capability-
-     * closure walks the undefined symbols of build/bin/z23-dev, and the
-     * `lint:` umbrella names it and the confined package verifier as its
-     * own prerequisites), so every publishable proof needs the admitted
-     * executables, including a proof with no selected tests. */
     w->lint_reads_artifacts =
         lint->selected && proof_lint_targets_are_full(w->lint_targets);
     return true;
@@ -15069,7 +15019,13 @@ static bool dp_worker_dimensions(struct dp_worker *w, char *why,
     if (!dp_worker_lint_plan(w, lint, test, why, why_len)) return false;
     w->only[0] = 0;
     if (test->selected && !dp_worker_test_env(w, why, why_len)) return false;
-    if (!dp_worker_prefork(w, test->selected != 0, why, why_len)) return false;
+    if (w->paths->doc_fastpath) {
+        if (!zcl_dev_proof_doc_fastpath_cookbook(w->generation, dp_clone_or_copy)) {
+            proof_why(why, why_len, "proof_docs_cookbook_producer_unavailable");
+            return false;
+        }
+        proof_phase_mark(w->phases, "prefork_inputs_and_build");
+    } else if (!dp_worker_prefork(w, test->selected != 0, why, why_len)) return false;
     if (test->selected) dp_worker_test_preflight(w);
     if (test->selected) dp_worker_shadow_probe(w);
     bool passed = dp_worker_dimensions_run(w, lint, test, why, why_len);
@@ -15139,6 +15095,35 @@ static bool dp_worker_publish(struct dp_worker *w, int64_t started_us,
     return true;
 }
 
+static bool dp_worker_qualify_and_plan(struct dp_worker *w, char *why, size_t why_len)
+{
+    const struct proof_paths *paths = w->paths;
+    const char *candidate = w->source_before.source_id;
+    if (paths->doc_candidate_source[0]) {
+        if (strcmp(paths->doc_candidate_source, candidate) != 0) {
+            proof_why(why, why_len, "proof_generation_source_mismatch");
+            return false;
+        }
+    } else if (!zcl_dev_proof_generation_source_qualified(
+                   paths->root, candidate, zcl_build_source_id_sha256(), why, why_len)) {
+        return false;
+    }
+    if (!dp_worker_plan(w, w->changed->files, w->changed->count, true, why, why_len) ||
+        !dp_worker_select(w, why, why_len))
+        return false;
+    if (!paths->doc_fastpath) return true;
+    if (!zcl_dev_proof_doc_fastpath_plan_admit(
+            w->plan.docs_only, w->plan.closure_universal, w->plan.consensus_risk,
+            w->plan.sealed_core, w->receipt.dimensions[ZCL_DEV_PROOF_TEST].selected)) {
+        proof_why(why, why_len, "proof_docs_fastpath_plan_changed");
+        return false;
+    }
+    if (zcl_dev_proof_phase_note(paths->phases, "doc_asset_fastpath", "admitted"))
+        return true;
+    proof_why(why, why_len, "proof_docs_fastpath_admission_note_unwritable");
+    return false;
+}
+
 static bool proof_worker_body(const struct proof_paths *paths,
                               const char *local, const char *base,
                               const char *generation, int64_t started_us,
@@ -15164,21 +15149,16 @@ static bool proof_worker_body(const struct proof_paths *paths,
     w->docs = docs;
     w->warm_compile_mode = "skipped";
     if (!dp_worker_seal_source(w, why, why_len)) goto done;
-    zcl_dev_rootless_warm_bundle(&w->rootless_warm, paths->root, generation, &w->source_before, paths->phases, false);
-    /* The loaded producer owns selection and impact policy. Admitting a
-     * candidate test runner alone cannot qualify that compiled metadata. */
-    if (!zcl_dev_proof_generation_source_qualified(paths->root, w->source_before.source_id,
-            zcl_build_source_id_sha256(), why, why_len)) goto done;
-    if (!dp_worker_plan(w, changed->files, changed->count, true, why, why_len))
-        goto done;
+    if (!paths->doc_fastpath)
+        zcl_dev_rootless_warm_bundle(&w->rootless_warm, paths->root, generation, &w->source_before, paths->phases, false);
+    if (!dp_worker_qualify_and_plan(w, why, why_len)) goto done;
     if (!dp_worker_receipt_identity(w, why, why_len)) goto done;
     if (!dp_worker_build_identity(w, why, why_len)) goto done;
-    if (!dp_worker_select(w, why, why_len)) goto done;
     /* Index writes above are derived files the docs checkers do not read;
      * the dimensions can change their inputs and must wait for the verdict. */
     if (!dp_docs_fresh_settle(docs, paths, why, why_len)) goto done;
     proof_phase_mark(phases, "docs_fresh_join");
-    bool cycle_reused =
+    bool cycle_reused = !paths->doc_fastpath &&
         cycle_proof_reuse(paths, w->source_before.cas_root_sha3,
                           w->receipt.dimensions);
     if (!cycle_reused && !dp_worker_dimensions(w, why, why_len))
@@ -15224,10 +15204,14 @@ static bool proof_original_plan_prepare(const struct proof_paths *paths,
 #endif
         NULL,
     };
+    const char *docs_argv[] = {"make", "--no-print-directory", jobs,
+                             "dev-proof-plan", "docs-proof-tools",
+                             "tools/core_seal", NULL};
     struct zcl_dev_proof_budget budget = proof_step_budget(
         paths, "original-plan", PROOF_COMPILE_DEFAULT_MS);
     struct zcl_dev_proof_step_report report = {0};
-    if (run_step(paths, root, log_path, argv, "original-plan", &budget,
+    if (run_step(paths, root, log_path, paths && paths->doc_fastpath ? docs_argv : argv,
+                 "original-plan", &budget,
                   &report) != 0) {
         if (report.cause == ZCL_DEV_PROOF_KILL_NONE)
             proof_whyf(why, why_len, "proof_original_plan_prepare_exit_%d",
@@ -15259,20 +15243,43 @@ static bool proof_original_plan_prepare(const struct proof_paths *paths,
     return true;
 }
 
-static bool proof_preflight_prepare(const struct proof_paths *paths,
+static bool proof_doc_base_capture(void *ctx, const char *folder,
+    const char *base, char source_id[65])
+{
+    const struct proof_paths *paths = ctx;
+    struct dev_source_record source = {0};
+    bool ok = generation_gitlink_prepare(paths, folder, NULL, 0) &&
+        dp_generation_dependencies(paths->root, folder, true, NULL, 0) &&
+        worktree_exact(folder, base, false, NULL, "docs_base", NULL, NULL, 0) &&
+        zcl_dev_source_identity_capture(folder, &source, NULL, 0) &&
+        worktree_exact(folder, base, false, NULL, "docs_base", NULL, NULL, 0);
+    if (ok) memcpy(source_id, source.source_id, sizeof(source.source_id));
+    return ok;
+}
+
+static bool proof_preflight_prepare(struct proof_paths *paths,
                                     const char *root, const char *local,
+                                    const char *base,
                                     const char *producer_source,
                                     const char *log_path,
                                     char *why, size_t why_len)
 {
-    /* Qualify the loaded policy producer before Make or generation copying.
-     * Git equality cannot substitute for the complete generated/vendor inputs.
-     * The sealed-generation check remains necessary after preparation. */
     int64_t started = platform_time_monotonic_us();
     struct dev_source_record source = {0};
-    if (!zcl_dev_source_identity_capture(root, &source, why, why_len) ||
-        !zcl_dev_proof_producer_source_qualified(source.source_id,
-                                                producer_source, why, why_len))
+    if (!zcl_dev_source_identity_capture(root, &source, why, why_len))
+        return false;
+    if (paths) paths->doc_fastpath =
+        os_proc_self_exe_identity() == OS_PROC_IMAGE_IDENTITY_RUNNING_IMAGE &&
+        zcl_dev_proof_doc_fastpath_preplan(root, base, local);
+    char base_source[65];
+    if (paths && paths->doc_fastpath && proof_source_id_valid(producer_source) &&
+        strcmp(source.source_id, producer_source) != 0 &&
+        zcl_dev_proof_doc_fastpath_base_observe(root, paths->logs, base,
+            proof_doc_base_capture, paths, base_source) &&
+        zcl_dev_proof_doc_fastpath_base_matches(paths->doc_fastpath, base_source, producer_source))
+        memcpy(paths->doc_candidate_source, source.source_id, sizeof(source.source_id));
+    else if (!zcl_dev_proof_producer_source_qualified(
+                 source.source_id, producer_source, why, why_len))
         return false;
     dp_stage_timing_note(paths, "original_source_preflight_ms", started);
     if (!dp_generation_dependency(root, NULL, "build/githooks", why, why_len))
@@ -15286,7 +15293,7 @@ bool zcl_dev_proof_test_preflight_prepare(const char *root, const char *local,
                                          const char *log_path,
                                          char *why, size_t why_len)
 {
-    return proof_preflight_prepare(NULL, root, local, producer_source, log_path,
+    return proof_preflight_prepare(NULL, root, local, NULL, producer_source, log_path,
                                    why, why_len);
 }
 
@@ -15654,7 +15661,7 @@ static bool proof_worker(struct proof_paths *paths,
         proof_why(why, why_len, "proof_original_plan_log_path_invalid");
         return false;
     }
-    if (!proof_preflight_prepare(paths, paths->root, local,
+    if (!proof_preflight_prepare(paths, paths->root, local, base,
                                   zcl_build_source_id_sha256(), prepare_log,
                                   why, why_len))
         return false;

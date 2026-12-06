@@ -463,7 +463,7 @@ ZCL_PROFILE_GOALS := $(if $(strip $(filter-out $(ZCL_GENERATED_HEADER_GOALS),$(M
 # These exact goals build standalone C23 checkers or list game inputs. They consume no node
 # objects, vendor archives, generated view headers, or compile epoch. Mixed
 # goals keep the full parse; the inventory lint still runs its complete census.
-ZCL_INVENTORY_LINT_ONLY := $(if $(filter check-capability-inventory-generated docs-proof-tools lint-docs-proof print-game-closure,$(MAKECMDGOALS)),$(if $(filter-out check-capability-inventory-generated docs-proof-tools lint-docs-proof print-game-closure,$(MAKECMDGOALS)),,1),)
+ZCL_INVENTORY_LINT_ONLY := $(if $(filter check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof print-game-closure,$(MAKECMDGOALS)),$(if $(filter-out check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof print-game-closure,$(MAKECMDGOALS)),,1),)
 ZCL_GAME_INPUT_QUERY_ONLY := $(if $(filter print-game-closure,$(MAKECMDGOALS)),$(if $(filter-out print-game-closure,$(MAKECMDGOALS)),,1),)
 
 # The module recipes compile one TU (or declared island) directly with $(CC),
@@ -473,7 +473,7 @@ ZCL_GAME_INPUT_QUERY_ONLY := $(if $(filter print-game-closure,$(MAKECMDGOALS)),$
 # BUILD_SOURCE_RECORD below), so they deliberately stay out of
 # ZCL_HOTSWAP_LOOP_GOALS above (that set fakes a zero identity). This wider
 # set only gates the depfile-graph import skip.
-ZCL_HOTSWAP_DEPFILE_LEAN_GOALS := $(ZCL_HOTSWAP_LOOP_GOALS) $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) check-capability-inventory-generated docs-proof-tools lint-docs-proof hotswap-module-so \
+ZCL_HOTSWAP_DEPFILE_LEAN_GOALS := $(ZCL_HOTSWAP_LOOP_GOALS) $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof hotswap-module-so \
 	t-hotswap hotswap-test-so $(ZCL_GENERATED_HEADER_GOALS)
 ZCL_HOTSWAP_DEPFILE_LEAN_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(ZCL_HOTSWAP_DEPFILE_LEAN_GOALS),$(MAKECMDGOALS))),,1),))
 
@@ -596,7 +596,7 @@ ZCL_GIT_HOOK_GOALS := git-hook git-hook-selftest install-hooks
 # Keep configured values (including deferred variable references) conservative:
 # the packer links zlib. Mixed node goals still require normal bootstrap.
 ZCL_GUEST_STUB_GOALS := $(if $(strip $(value Z23_GUEST_KERNEL)),,build/gen/guest_kernel_data.c)
-ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe,$(MAKECMDGOALS))),,1),))
+ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe,$(MAKECMDGOALS))),,1),))
 ifneq ($(ZCL_STANDALONE_CLEAN),1)
 ifneq ($(ZCL_WORKTREE_PRIME_ONLY),1)
 ifneq ($(ZCL_PORTABLE_FRONTDOOR_ONLY),1)
@@ -18529,7 +18529,8 @@ endif
 LINT_DOCS_PROOF_SUITE_GATES = $(filter-out check-cookbook,$(LINT_DOCS_PROOF_GATES))
 LINT_DOCS_PROOF_PREREQS = docs-proof-tools tools/core_seal \
     $(BIN_DIR)/z23_bounded_run $(JSONQ_BIN) $(BIN_DIR)/agent_sha3 $(RETRIEVAL_EVAL_BIN)
-.PHONY: lint-docs-proof lint-docs-proof-suite lint-docs-proof-cookbook
+.PHONY: docs-proof-lint-tools lint-docs-proof lint-docs-proof-suite lint-docs-proof-cookbook
+docs-proof-lint-tools: $(LINT_DOCS_PROOF_PREREQS)
 lint-docs-proof: lint-docs-proof-suite lint-docs-proof-cookbook
 	@echo "lint-docs-proof: OK"
 lint-docs-proof-suite lint-docs-proof-cookbook: $(LINT_DOCS_PROOF_PREREQS)

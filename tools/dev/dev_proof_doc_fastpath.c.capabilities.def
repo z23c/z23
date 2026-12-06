@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/dev/dev_proof_doc_fastpath.c", CAP_FS_WRITE, "emits checked-allocation diagnostics through the standard error stream")
+ZCL_MODULE_CAPABILITY("tools/dev/dev_proof_doc_fastpath.c", CAP_FS_READ|CAP_FS_WRITE, "stages a private base worktree and copies the running cookbook executable")
