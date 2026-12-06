@@ -1477,6 +1477,10 @@ static int test_packet_input_recovery(void)
         }
         const char *separate[] = {"packet", "--input", "{\"goal\":\"Inspect\",\"symbols\":[\"dl_hold\"]}"};
         ASSERT(uniform_cli("code", separate, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_OK);
+        ASSERT(strstr(wire, "fn:external:dl_hold") != NULL);
+        const char *missing[] = {"packet", "--input"};
+        ASSERT(uniform_cli("code", missing, 2, wire, sizeof(wire), &rc));
         ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
         ASSERT(strstr(wire, "--input=JSON") != NULL);
         const char *large[] = {"packet", "--input={\"goal\":\"Inspect\",\"symbols\":[\"dl_hold\"],\"max_lines\":420}"};
@@ -1788,6 +1792,11 @@ static int test_flag_key_folds_dash_and_underscore(void)
         ASSERT(strstr(g_format_params, "before-") == NULL);
         char folded_params[sizeof(g_format_params)];
         snprintf(folded_params, sizeof(folded_params), "%s", g_format_params);
+        const char *spaced[] = {"board", "list", "--before-created-at", "5",
+                                "--before-id=abababababababababababababababababababababababababababababababab"};
+        g_format_params[0] = 0;
+        ASSERT(uniform_cli("fleet", spaced, 5, wire, sizeof(wire), &rc));
+        ASSERT_STR_EQ(g_format_params, folded_params);
         g_format_params[0] = '\0';
         ASSERT(uniform_cli("fleet", exact, 4, wire, sizeof(wire), &rc));
         ASSERT(strstr(wire, "BAD_FLAG") == NULL);
@@ -1852,27 +1861,73 @@ static int test_library_profile_and_node_arguments(void)
     zcl_native_bridge_bind_rpc(previous, previous_port);
     return failures;
 }
-static int test_space_separated_value_flag_is_refused_with_hint(void)
+static char *flag_capture_rpc(const char *method, const char *params)
+{
+    (void)method;
+    snprintf(g_format_params, sizeof(g_format_params), "%s", params ? params : "");
+    return strdup("{\"ok\":true,\"posts\":[],\"has_more\":false}");
+}
+
+static int test_space_separated_value_flags(void)
 {
     int failures = 0;
-    TEST_CASE("--key value is refused with the --key=value hint; --key=value is unchanged") {
+    TEST_CASE("spaced and joined inputs bind identically; missing values are refused") {
         char wire[16384];
         int rc = 0;
         const char *spaced[] = {"board", "list", "--kind", "task"};
         const char *joined[] = {"board", "list", "--kind=task"};
-        node_rpc_client_set_test_hook(format_capture_rpc);
+        node_rpc_client_set_test_hook(flag_capture_rpc);
         g_format_params[0] = '\0';
         ASSERT(uniform_cli("fleet", spaced, 4, wire, sizeof(wire), &rc));
-        ASSERT(strstr(wire, "\"code\":\"BAD_FLAG\"") != NULL);
-        ASSERT(strstr(wire, "use --kind=value") != NULL);
-        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
-        ASSERT_EQ(g_format_params[0], '\0');
-        ASSERT(uniform_cli("fleet", joined, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, 0);
         ASSERT(strstr(wire, "BAD_FLAG") == NULL);
         ASSERT(strstr(g_format_params, "\"kind\":\"task\"") != NULL);
+        char spaced_params[sizeof(g_format_params)];
+        snprintf(spaced_params, sizeof(spaced_params), "%s", g_format_params);
+        g_format_params[0] = 0;
+        ASSERT(uniform_cli("fleet", joined, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, 0);
+        ASSERT(strstr(wire, "BAD_FLAG") == NULL);
+        ASSERT(strstr(g_format_params, "\"kind\":\"task\"") != NULL);
+        ASSERT_STR_EQ(g_format_params, spaced_params);
+        const char *missing[] = {"board", "list", "--kind", "--open"};
+        for (int argc = 3; argc <= 4; argc++) {
+            g_format_params[0] = 0;
+            ASSERT(uniform_cli("fleet", missing, argc, wire, sizeof(wire), &rc));
+            ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(wire, "BAD_FLAG") && strstr(wire, "--kind requires a value"));
+            ASSERT_EQ(g_format_params[0], 0);
+        }
+        const char *boolean[] = {"board", "list", "--open"};
+        ASSERT(uniform_cli("fleet", boolean, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, 0);
+        ASSERT(strstr(g_format_params, "\"open\":true") != NULL);
         node_rpc_client_set_test_hook(NULL);
     } TEST_END
     node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
+static int test_enrol_flag_order(void)
+{
+    int failures = 0;
+    TEST_CASE("enrollment binds boolean flags and diagnoses unknown keys") {
+        char wire[16384];
+        int rc = 0;
+        const char *join[] = {"join", "--qr", "badtoken",
+                              "--onion=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"};
+        ASSERT(uniform_cli("fleet", join, 4, wire, sizeof(wire), &rc));
+        ASSERT(strstr(wire, "FLEET_INVITE_INVALID") != NULL);
+        const char *invite[] = {"invite", "--bogus", "laptop"};
+        ASSERT(uniform_cli("fleet", invite, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(strstr(wire, "INVALID_INPUT") && strstr(wire, "bogus"));
+        ASSERT(strstr(wire, "ttl_hours") && !strstr(wire, "TOO_MANY_ARGS"));
+        const char *negative[] = {"invite", "--ttl-hours", "-1"};
+        ASSERT(uniform_cli("fleet", negative, 3, wire, sizeof(wire), &rc));
+        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(strstr(wire, "INVALID_INPUT") && strstr(wire, "ttl_hours"));
+    } TEST_END
     return failures;
 }
 
@@ -5240,7 +5295,8 @@ int test_native_api_contract(void)
     failures += test_flag_key_folds_dash_and_underscore();
     failures += test_double_dash_target_flags_bind_client();
     failures += test_library_profile_and_node_arguments();
-    failures += test_space_separated_value_flag_is_refused_with_hint();
+    failures += test_space_separated_value_flags();
+    failures += test_enrol_flag_order();
     failures += test_raw_native_pipeline_mines_exact_signed_bytes();
     failures += test_app_write_native_e2e();
     failures += test_oprindex_rebuild_requires_witness();

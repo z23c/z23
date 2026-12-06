@@ -15,7 +15,6 @@
 
 #include "json/json.h"
 
-#include <stdarg.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -35,12 +34,6 @@
 
 /* ── output buffer ─────────────────────────────────────────────────── */
 
-struct buf {
-    char *p;
-    size_t cap;
-    size_t len;
-    bool overflow;
-};
 
 static void buf_putn(struct buf *b, const char *s, size_t n)
 {
@@ -66,20 +59,6 @@ static void buf_putc(struct buf *b, char c)
     buf_putn(b, &c, 1);
 }
 
-static void buf_printf(struct buf *b, const char *fmt, ...)
-{
-    if (b->overflow)
-        return;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= b->cap - b->len) {
-        b->overflow = true;
-        return;
-    }
-    b->len += (size_t)n;
-}
 
 /* ── environment ───────────────────────────────────────────────────── */
 
@@ -2954,6 +2933,15 @@ static bool render_volunteer(struct buf *b, const struct zcl_cli_render_env *env
     return true;
 }
 
+static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
+                         const struct json_value *root, const char *command_path)
+{
+    if (b->overflow || b->len > 0)
+        return false;
+    b->len = zcl_cli_render_enrol(root, command_path, env, b->p, b->cap);
+    return b->len > 0;
+}
+
 static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
                           const struct json_value *root, const char *command_path)
 {
@@ -2967,14 +2955,19 @@ static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
         return true;
     }
     if (render_guide_or_wiki(b, env, root, command_path)) return true;
+    if (render_enrol(b, env, root, command_path))
+        return true;
     recipe_fn recipe = recipe_for(command_path);
     if (recipe) {
         recipe(b, env, root);
         return true;
     }
-    if (!tree_render_leaf(command_path)) return false;
-    render_data_tree(b, env, root, command_path);
-    return true;
+    if (tree_render_leaf(command_path)) {
+        render_data_tree(b, env, root, command_path);
+        return true;
+    }
+    b->len = zcl_cli_render_fallback(root, command_path, env, b->p, b->cap);
+    return b->len > 0;
 }
 
 static bool render_document(struct buf *b, const struct zcl_cli_render_env *env,

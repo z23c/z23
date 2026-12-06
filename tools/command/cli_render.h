@@ -15,8 +15,7 @@
  *   width = TIOCGWINSZ, else $COLUMNS, else 80 (clamped 40..240).
  *
  * Every renderer degrades to "return 0" (caller prints the canonical JSON)
- * for any document shape it does not recognize — human mode is strictly
- * opt-in per shape, never a guess.
+ * for unsupported document shapes or insufficient output space.
  *
  * The module allocates nothing: callers pass the output buffer. */
 
@@ -47,8 +46,7 @@ struct zcl_cli_render_env zcl_cli_render_resolve(int fd);
  *   zcl.command_schema.v1  — discover schema              → kv lines
  *   zcl.state_catalog.v2   — statecatalog                 → table
  *   zcl.result.v1 ok=false — any command error envelope   → error block
- *   zcl.result.v1 ok=true  — only when command_path is in the human-render
- *                            leaf allowlist (ops.state, ops.logs) → data tree
+ *   zcl.result.v1 ok=true  - leaf presentation or general terminal summary
  * `command_path` is the resolved registry path (e.g. "ops.state"), may be
  * NULL. Returns bytes written (always < cap, NUL-terminated), or 0 when the
  * shape is not human-rendered — the caller MUST then print the canonical
@@ -99,5 +97,27 @@ size_t zcl_cli_render_bundle_handoff(const struct json_value *root,
                                      const char *command_path,
                                      const struct zcl_cli_render_env *env,
                                      char *out, size_t cap);
+
+/* Render a fleet enrollment card or return 0 if it cannot be shown. */
+size_t zcl_cli_render_enrol(const struct json_value *root,
+                            const char *command_path,
+                            const struct zcl_cli_render_env *env,
+                            char *out, size_t cap);
+
+/* Render a successful result summary or return 0 for canonical JSON. */
+size_t zcl_cli_render_fallback(const struct json_value *root,
+                               const char *command_path,
+                               const struct zcl_cli_render_env *env,
+                               char *out, size_t cap);
+
+/* Bounded output shared by terminal renderer translation units. */
+struct buf {
+    char *p;
+    size_t cap;
+    size_t len;
+    bool overflow;
+};
+
+void buf_printf(struct buf *b, const char *fmt, ...);
 
 #endif /* ZCL_CLI_RENDER_H */

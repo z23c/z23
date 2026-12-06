@@ -599,14 +599,18 @@ static int test_error_ansi_and_unknown_schema_fallback(void)
         ASSERT(strstr(stripped, "error: MISSING_SUBSYSTEM (normalize)")
                != NULL);
 
-        /* An ok=true envelope for a leaf NOT in the tree allowlist must
-         * refuse to render — the canonical JSON is its human form. */
+        /* An otherwise unclaimed result gets a terminal summary. */
         const char *okdoc =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"core.status\","
             "\"ok\":true,\"status\":\"passed\",\"data\":{\"x\":1}}";
         n = zcl_cli_render_doc(okdoc, strlen(okdoc), "core.status", &e,
                                out, sizeof(out));
-        ASSERT(n == 0);
+        ASSERT(n > 0 && out[0] != '{');
+        ASSERT(zcl_cli_render_doc(okdoc, strlen(okdoc), NULL, &e,
+                                  out, sizeof(out)) == 0);
+        const char *unknown = "{\"schema\":\"zcl.unknown.v99\",\"ok\":true}";
+        ASSERT(zcl_cli_render_doc(unknown, strlen(unknown), "core.status", &e,
+                                  out, sizeof(out)) == 0);
 
         /* A human=false environment never renders. */
         e.human = false;
@@ -670,6 +674,82 @@ static int test_result_dispatch_precedence(void)
     return failures;
 }
 
+#define CR_RESULT "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+
+static int test_universal_fallback_render(void)
+{
+    int failures = 0;
+    TEST("fallback renders nested results and sanitizes terminal text") {
+        const char *doc = CR_RESULT
+            "{\"state\":\"good\\u001b\",\"records\":[{\"host\":\"one\\nsecond\"},"
+            "{\"host\":\"two\"}]},\"message\":\"Ready\","
+            "\"next\":[{\"command\":\"fleet.machines\"}]}";
+        struct zcl_cli_render_env env = {.human = true, .width = 40, .max_rows = 1};
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fixture.leaf", &env,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "fixture.leaf\n  Ready\n") != NULL);
+        ASSERT(strstr(out, "good?") && !cr_has_esc(out));
+        ASSERT(strstr(out, "records:") && strstr(out, "[0]"));
+        ASSERT(strstr(out, "second") && strstr(out, "(1 more, --json for full)"));
+        ASSERT(strstr(out, "next: z23 fleet machines") != NULL);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fixture.leaf", &env, out, 8) == 0);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), NULL, &env, out, sizeof(out)) == 0);
+        env.human = false;
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fixture.leaf", &env,
+                                  out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_enrol_cards_render(void)
+{
+    int failures = 0;
+    TEST("enrollment cards preserve commands and safe QR geometry") {
+        static const struct {
+            const char *path;
+            const char *doc;
+            const char *expected;
+        } cases[] = {
+            {"fleet.invite", CR_RESULT "{\"schema\":\"zcl.fleet.invite.v1\","
+             "\"name\":\"desk\",\"join_command\":\"z23 fleet join TOKEN\"}}",
+             "\n  z23 fleet join TOKEN\n"},
+            {"fleet.invite", CR_RESULT "{\"schema\":\"zcl.fleet.invite.v1\","
+             "\"name\":\"desk\",\"qr_ascii\":\"\\u2580\\n\\u2584\"}}",
+             "\xe2\x96\x80\n\xe2\x96\x84\n"},
+            {"fleet.join", CR_RESULT "{\"schema\":\"zcl.fleet.join.v1\","
+             "\"admit_command\":\"z23 fleet admit RECEIPT\","
+             "\"qr_ascii\":\"top\\nbottom\\u001b\"}}",
+             "\n  z23 fleet admit RECEIPT\n"},
+            {"fleet.admit", CR_RESULT "{\"schema\":\"zcl.fleet.admit.v1\","
+             "\"worker_role_granted\":true,\"signing_key_why\":\"no signing key\"}}",
+             "Roles: worker=yes, signer=no\n  Signer: no signing key\n"},
+            {"fleet.machines", CR_RESULT "{\"schema\":\"zcl.fleet.machines.v1\","
+             "\"total\":0,\"machines\":[]}}", "next: z23 fleet invite --name <box>"},
+            {"fleet.machines", CR_RESULT "{\"schema\":\"zcl.fleet.machines.v1\","
+             "\"total\":2,\"truncated\":true,\"next_offset\":1,\"machines\":["
+             "{\"verified\":{\"name\":\"workstation\",\"relay_port\":9876}}]}}",
+             "Next: z23 fleet machines --offset 1"},
+        };
+        const struct zcl_cli_render_env env = {.human = true, .width = 40, .max_rows = 1};
+        char out[4096];
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            ASSERT(zcl_cli_render_doc(cases[i].doc, strlen(cases[i].doc),
+                                      cases[i].path, &env, out, sizeof(out)) > 0);
+            ASSERT(strstr(out, cases[i].expected) != NULL);
+            ASSERT(!cr_has_esc(out) && !strstr(out, "bottom"));
+        }
+        ASSERT(strstr(out, "workstation") && strstr(out, "9876"));
+        const struct zcl_cli_render_env machine = {.human = false};
+        ASSERT(zcl_cli_render_doc(cases[4].doc, strlen(cases[4].doc),
+                                  cases[4].path, &machine, out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef CR_RESULT
 static int test_fleet_landing_screen(void)
 {
     int failures = 0;
@@ -1622,6 +1702,8 @@ static bool cr_bin_fresh(const char **stale_out)
 {
     static const char *const witnesses[] = {
         "tools/command/cli_render.c",
+        "tools/command/cli_render_enrol.c",
+        "tools/command/cli_render_fallback.c",
         "tools/command/native_command.c",
         "engine/entry/main.c",
         "engine/entry/main_cli_modes.c",
@@ -1734,6 +1816,33 @@ static char *const *cr_build_envp(const char *home, const char *x1,
     }
     cr_envp[i] = NULL;
     return cr_envp;
+}
+
+static int test_e2e_fleet_machines_card(const char *home)
+{
+    int failures = 0;
+    TEST("e2e: fleet machines renders a card and preserves explicit JSON") {
+        char *argv[] = {(char *)CR_BIN, (char *)"fleet", (char *)"machines",
+                        NULL, NULL};
+        char out[8192];
+        ASSERT(cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=1", "NO_COLOR=1"),
+                      out, sizeof(out)) == 0);
+        ASSERT(strstr(out, "Fleet machines (0)") && strstr(out, "No machines enrolled"));
+        ASSERT(cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=0", NULL),
+                      out, sizeof(out)) == 0);
+        ASSERT(out[0] == '{' && strstr(out, "zcl.fleet.machines.v1"));
+        argv[3] = (char *)"--json";
+        ASSERT(cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=1", NULL),
+                      out, sizeof(out)) == 0);
+        ASSERT(out[0] == '{' && strstr(out, "zcl.fleet.machines.v1"));
+        argv[3] = (char *)"--format";
+        char *format_argv[] = {argv[0], argv[1], argv[2], argv[3], (char *)"json", NULL};
+        ASSERT(cr_run(format_argv, cr_build_envp(home, "ZCL_HUMAN=1", NULL),
+                      out, sizeof(out)) == 0);
+        ASSERT(out[0] == '{' && strstr(out, "zcl.fleet.machines.v1"));
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static int test_e2e_pipe_byte_identity(const char *home)
@@ -4289,6 +4398,8 @@ int test_cli_render(void)
     failures += test_error_ansi_and_unknown_schema_fallback();
     failures += test_result_dispatch_precedence();
     failures += test_fleet_landing_screen();
+    failures += test_universal_fallback_render();
+    failures += test_enrol_cards_render();
     failures += test_dispatch_fallback_boundaries();
     failures += test_data_tree_render();
     failures += test_guide_tree_render();
@@ -4313,6 +4424,7 @@ int test_cli_render(void)
         char home[PATH_MAX];
         if (test_mkdtemp(home, sizeof(home), "cli_render_home")) {
             failures += test_e2e_pipe_byte_identity(home);
+            failures += test_e2e_fleet_machines_card(home);
             failures += test_e2e_forced_human(home);
             failures += test_e2e_welcome(home);
             failures += test_e2e_start(home);

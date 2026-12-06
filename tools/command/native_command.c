@@ -4635,18 +4635,21 @@ static enum nc_main_flag_result nc_main_apply_flag_group2(
     return NC_FLAG_UNMATCHED;
 }
 
-/* A bare `--name` that is followed by a word, where `name` is a declared
- * value-carrying input key: the caller meant `--name <word>`, which is not a
- * supported spelling. Switches (boolean keys) and `--name=value` never match. */
-static bool nc_main_flag_wants_joined_value(const struct nc_main_state *st,
-                                            const char *flag_key,
-                                            const char *value,
-                                            const char *next_word)
+static bool nc_next_word_is_value(const char *word)
 {
-    if (value || !next_word || nc_is_flag(next_word) ||
-        !nc_main_leaf_declares_key(st, flag_key))
-        return false;
-    return !zcl_command_registry_input_key_is_boolean(st->spec, flag_key);
+    return word && (!nc_is_flag(word) || nc_is_integer(word));
+}
+
+static bool nc_control_flag_takes_value(const char *key)
+{
+    static const char *const controls[] = {
+        "input", "view", "side", "budget-bytes", "max-items",
+        "input-file", "cursor", "field", "format",
+    };
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
+        if (strcmp(key, controls[i]) == 0)
+            return true;
+    return false;
 }
 
 static bool nc_main_target_value_bad(const char *flag_key, const char *value)
@@ -4694,7 +4697,7 @@ typedef enum nc_main_flag_result (*nc_main_flag_group_fn)(
  * leaf's own typed input. `next_word` is the word after it, if any. */
 static enum nc_main_flag_result nc_main_apply_flag(
     struct nc_main_state *st, const char *flag_key, const char *value,
-    const char *next_word, char *why, size_t why_cap)
+    const char *next_word, bool *consumed_next, char *why, size_t why_cap)
 {
     static const nc_main_flag_group_fn groups[] = {
         nc_main_apply_flag_group3, nc_main_apply_flag_group1,
@@ -4703,6 +4706,11 @@ static enum nc_main_flag_result nc_main_apply_flag(
     if (!value && !nc_main_leaf_declares_key(st, flag_key) &&
         zcl_app_front_door_ignores_flag(st->spec, flag_key))
         return NC_FLAG_OK;
+    if (!value && nc_control_flag_takes_value(flag_key) &&
+        nc_next_word_is_value(next_word)) {
+        value = next_word;
+        *consumed_next = true;
+    }
     for (size_t g = 0; g < sizeof(groups) / sizeof(groups[0]); g++) {
         enum nc_main_flag_result r = groups[g](flag_key, value, st, why,
                                                why_cap);
@@ -4713,11 +4721,14 @@ static enum nc_main_flag_result nc_main_apply_flag(
     if (zcl_command_registry_input_key_canonical(st->spec, flag_key, declared,
                                                  sizeof(declared)))
         flag_key = declared; /* --dry-run for dry_run; exact spelling wins */
-    if (nc_main_flag_wants_joined_value(st, flag_key, value, next_word)) {
-        (void)snprintf(why, why_cap,
-                       "--%s takes its value joined with '='; use --%s=value",
-                       flag_key, flag_key);
-        return NC_FLAG_BAD;
+    if (!value && nc_main_leaf_declares_key(st, flag_key) &&
+        !zcl_command_registry_input_key_is_boolean(st->spec, flag_key)) {
+        if (!nc_next_word_is_value(next_word)) {
+            (void)snprintf(why, why_cap, "--%s requires a value", flag_key);
+            return NC_FLAG_BAD;
+        }
+        value = next_word;
+        *consumed_next = true;
     }
     if (!nc_set_host_value(st->spec, &st->flags, flag_key, value)) {
         (void)snprintf(why, why_cap,
@@ -4784,8 +4795,8 @@ static bool nc_main_bare_named_input(const struct nc_main_state *st,
 
 /* One collected word: a flag, a declared `key=value` input, or a bare
  * positional. Returns true on a malformed word (*why carries the text). */
-static bool nc_main_parse_word(struct nc_main_state *st, size_t i, char *why,
-                               size_t why_cap)
+static bool nc_main_parse_word(struct nc_main_state *st, size_t i, bool *consumed_next,
+                               char *why, size_t why_cap)
 {
     const char *w = st->words[i];
     char key[128];
@@ -4794,12 +4805,12 @@ static bool nc_main_parse_word(struct nc_main_state *st, size_t i, char *why,
     if (!nc_is_flag(w)) {
         if (strncmp(w, "field=", 6) != 0 &&
             nc_main_bare_named_input(st, w, key, sizeof(key), &value))
-            return nc_main_apply_flag(st, key, value, NULL, why, why_cap) ==
+            return nc_main_apply_flag(st, key, value, NULL, consumed_next, why, why_cap) ==
                    NC_FLAG_BAD;
         return !nc_main_parse_bare_word(w, st, why, why_cap);
     }
     return !nc_split_flag(w, key, sizeof(key), &value) ||
-           nc_main_apply_flag(st, key, value, next, why, why_cap) ==
+           nc_main_apply_flag(st, key, value, next, consumed_next, why, why_cap) ==
                NC_FLAG_BAD;
 }
 
@@ -4819,9 +4830,12 @@ static bool nc_main_parse_flags(struct nc_main_state *st, int *rc)
     bool flag_error = false;
     char flag_why[160] = "malformed or duplicate option";
     for (size_t i = st->consumed; i < st->count; i++) {
-        flag_error = nc_main_parse_word(st, i, flag_why, sizeof(flag_why));
+        bool consumed_next = false;
+        flag_error = nc_main_parse_word(st, i, &consumed_next, flag_why,
+                                        sizeof(flag_why));
         if (flag_error)
             break;
+        i += consumed_next;
     }
     if (flag_error) {
         json_free(&st->flags);
@@ -5250,15 +5264,25 @@ static bool nc_main_normalize_controls(struct nc_main_state *st, int *rc)
     return true;
 }
 
-/* Chain the four sequential --input preparation steps: read/merge, map
- * positionals, reject unknown keys, then normalize the paging/view
- * controls. Each step's own early-return contract (frees st->input on
- * failure, sets *rc) is unchanged; this only removes the four separate
- * call-sites the caller would otherwise need. */
+static bool nc_main_precheck_flag_keys(struct nc_main_state *st, int *rc)
+{
+    if (!st->npos)
+        return true;
+    for (size_t i = 0; i < st->input.num_children; i++) {
+        const char *key = st->input.keys[i];
+        if (!nc_main_leaf_declares_key(st, key) && strcmp(key, "view") != 0 &&
+            strcmp(key, "cursor") != 0 && strcmp(key, "max_items") != 0)
+            return nc_main_validate_input(st, rc);
+    }
+    return true;
+}
+
 static bool nc_main_prepare_input(struct nc_main_state *st, int *rc,
                                   const struct zcl_native_standalone_runtime *runtime)
 {
     if (!nc_main_build_input(st, rc))
+        return false;
+    if (!nc_main_precheck_flag_keys(st, rc))
         return false;
     if (!nc_main_map_positionals(st, rc))
         return false;
