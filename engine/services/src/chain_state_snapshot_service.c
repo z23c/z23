@@ -136,8 +136,10 @@ void csr_snapshot(struct chain_state_repository *csr,
     /* Introspection must not compete for progress_store_tx_lock with a reducer
      * batch. The canonical coins_kv count is used by commit validation, while
      * this field's public contract is the rebuildable node.db projection. */
-    out->utxo_count = ndb ? node_db_utxo_count(ndb) : -1;
-    out->sql_max_height = csr_internal_sqlite_max_block_height(ndb);
+    (void)node_db_utxo_count_checked(ndb, &out->utxo_count);
+    int64_t sql_max = csr_internal_sqlite_max_block_height(ndb);
+    if (sql_max >= 0)
+        out->sql_max_height = sql_max;
 }
 
 struct zcl_result csr_snapshot_bounded(struct chain_state_repository *csr,
@@ -180,8 +182,12 @@ struct zcl_result csr_snapshot_bounded(struct chain_state_repository *csr,
     struct zcl_result entered = csr_ndb_try_enter(ndb, &ndb_token);
     if (!entered.ok)
         return entered;
-    out->sql_max_height = csr_internal_sqlite_max_block_height(ndb);
+    int64_t sql_max = csr_internal_sqlite_max_block_height(ndb);
     csr_ndb_leave(ndb_token);
+    /* -1 is the empty or unavailable projection, lower values are errors. */
+    if (sql_max < -1)
+        return ZCL_ERR(EIO, "csr_snapshot_bounded: read max block height failed");
+    out->sql_max_height = sql_max;
     return ZCL_OK;
 }
 

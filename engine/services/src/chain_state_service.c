@@ -26,62 +26,64 @@
 #define CSR_DEFAULT_MAX_ORPHAN_ROWS   1000
 #define CSR_DEFAULT_STALE_INDEX_GAP   100
 
-/* ── SQLite helpers ─────────────────────────────────────────────
- * The repository must work even when ndb is NULL (unit tests, early
- * boot phases). All helpers return false / -1 when there is no DB,
- * and the caller treats that as "skip this cross-check". */
+/* SQLite checks distinguish unavailable projections from failed queries.
+ * An absent database is normal in tests and early boot. */
+#define CSR_SQL_UNAVAILABLE (-1)
+#define CSR_SQL_READ_FAILED (-2)
 
 int64_t csr_internal_sqlite_max_block_height(struct node_db *ndb)
 {
     if (!ndb || !ndb->open || !ndb->db)
-        LOG_RETURN(-1, "csr", "ndb not available (null or closed)");
+        return CSR_SQL_UNAVAILABLE;
     sqlite3_stmt *st = NULL;
-    int64_t result = -1;
     if (sqlite3_prepare_v2(ndb->db,
-            "SELECT MAX(height) FROM blocks", -1, &st, NULL) == SQLITE_OK) {
-        if (AR_STEP_ROW_READONLY(st) == SQLITE_ROW &&
-            sqlite3_column_type(st, 0) != SQLITE_NULL) {
-            result = sqlite3_column_int64(st, 0);
-        }
-        sqlite3_finalize(st);
-    }
+            "SELECT MAX(height) FROM blocks", -1, &st, NULL) != SQLITE_OK)
+        LOG_RETURN(CSR_SQL_READ_FAILED, "csr", "prepare max block height failed: %s",
+                   sqlite3_errmsg(ndb->db));
+    int64_t result = CSR_SQL_READ_FAILED;
+    if (AR_STEP_ROW_READONLY(st) == SQLITE_ROW)
+        result = sqlite3_column_type(st, 0) == SQLITE_NULL
+            ? CSR_SQL_UNAVAILABLE : sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
     return result;
 }
 
 /* Look up a block hash in the SQLite blocks table. Returns:
  *    1 = found, *out_height set
  *    0 = not found
- *   -1 = no DB available (caller should skip the cross-check) */
+ *   -1 = no DB available (caller should skip the cross-check)
+ *   -2 = query failed */
 static int csr_sqlite_block_height(struct node_db *ndb,
                                     const struct uint256 *hash,
                                     int64_t *out_height)
 {
-    if (!ndb || !ndb->open || !ndb->db || !hash || !out_height)
-        LOG_ERR("csr", "invalid args (ndb=%p hash=%p out=%p)",
-                (void *)ndb, (void *)hash, (void *)out_height);
+    if (!ndb || !ndb->open || !ndb->db)
+        return CSR_SQL_UNAVAILABLE;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(ndb->db,
             "SELECT height FROM blocks WHERE hash=? LIMIT 1",
             -1, &st, NULL) != SQLITE_OK) {
-        LOG_ERR("csr", "sqlite3_prepare_v2 failed: %s", sqlite3_errmsg(ndb->db));
+        LOG_RETURN(CSR_SQL_READ_FAILED, "csr", "prepare block height failed: %s",
+                   sqlite3_errmsg(ndb->db));
     }
-    sqlite3_bind_blob(st, 1, hash->data, 32, SQLITE_STATIC);
-    int rc = AR_STEP_ROW_READONLY(st);
-    int result;
-    if (rc == SQLITE_ROW) {
+    int rc = sqlite3_bind_blob(st, 1, hash->data, 32, SQLITE_STATIC);
+    if (rc == SQLITE_OK)
+        rc = AR_STEP_ROW_READONLY(st);
+    if (rc == SQLITE_ROW)
         *out_height = sqlite3_column_int64(st, 0);
-        result = 1;
-    } else {
-        result = 0;
-    }
     sqlite3_finalize(st);
-    return result;
+    if (rc == SQLITE_ROW)
+        return 1;
+    if (rc == SQLITE_DONE)
+        return 0;
+    LOG_RETURN(CSR_SQL_READ_FAILED, "csr", "read block height failed: %s",
+               sqlite3_errstr(rc));
 }
 
 int64_t csr_internal_sqlite_utxo_count(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
-        LOG_RETURN(-1, "csr", "ndb not available");
+        return CSR_SQL_UNAVAILABLE;
     /* The CANONICAL coin count is coins_kv (progress.kv, co-committed
      * with the stage cursor) — but only once it is the PROVEN authority
      * (migration stamp + frontier + non-empty, coins_kv.h); a partial
@@ -89,10 +91,15 @@ int64_t csr_internal_sqlite_utxo_count(struct node_db *ndb)
      * node.db mirror count is the fallback. */
     {
         sqlite3 *pdb = progress_store_db();
-        if (pdb && coins_kv_is_proven_authority(pdb, NULL))
-            return coins_kv_count(pdb);
+        if (pdb && coins_kv_is_proven_authority(pdb, NULL)) {
+            int64_t count = coins_kv_count(pdb);
+            return count >= 0 ? count : CSR_SQL_READ_FAILED;
+        }
     }
-    return node_db_utxo_count(ndb);
+    int64_t count;
+    if (!node_db_utxo_count_checked(ndb, &count))
+        LOG_RETURN(CSR_SQL_READ_FAILED, "csr", "read projection UTXO count failed");
+    return count;
 }
 
 static void csr_set_last_persist_locked(struct chain_state_repository *csr,
@@ -306,6 +313,8 @@ static enum csr_result csr_validate_sqlite_tip_height_locked(
      * direct test for the h=60-vs-h=3M class of bug. */
     int64_t sql_h = -1;
     int hf = csr_sqlite_block_height(csr->ndb, new_tip->phashBlock, &sql_h);
+    if (hf == CSR_SQL_READ_FAILED)
+        return CSR_REJECTED_PERSIST;
     if (hf == 1 && sql_h != new_tip->nHeight) {
         return CSR_REJECTED_HASH_MISMATCH;
     }
@@ -317,6 +326,9 @@ static enum csr_result csr_validate_stale_index_locked(
     const struct chain_state_commit *commit)
 {
     struct block_index *new_tip = commit->new_tip;
+    if (csr->max_utxo_orphan_rows == INT64_MAX ||
+        csr_commit_has_rollback_authorization(commit))
+        return CSR_OK;
 
     /* Step 5: SQLite tip vs proposed tip. If SQLite holds blocks far
      * above the proposed tip, this commit is rolling the chain
@@ -336,6 +348,8 @@ static enum csr_result csr_validate_stale_index_locked(
      * sits above it; the disaster shape requires new_tip < active_tip,
      * so allowing new_tip > active_tip cannot reproduce it. */
     int64_t sql_max = csr_internal_sqlite_max_block_height(csr->ndb);
+    if (sql_max == CSR_SQL_READ_FAILED)
+        return CSR_REJECTED_PERSIST;
     if (sql_max >= 0 &&
         sql_max - (int64_t)new_tip->nHeight > csr->stale_index_height_gap) {
         bool forward_from_active_tip = false;
@@ -347,8 +361,9 @@ static enum csr_result csr_validate_stale_index_locked(
 
         if (!forward_from_active_tip) {
             int64_t cur_utxos = csr_internal_sqlite_utxo_count(csr->ndb);
-            if (cur_utxos > csr->max_utxo_orphan_rows &&
-                !csr_commit_has_rollback_authorization(commit)) {
+            if (cur_utxos == CSR_SQL_READ_FAILED)
+                return CSR_REJECTED_PERSIST;
+            if (cur_utxos > csr->max_utxo_orphan_rows) {
                 return CSR_REJECTED_STALE_INDEX;
             }
         }
@@ -365,12 +380,14 @@ static enum csr_result csr_validate_expected_utxo_count_locked(
      * SQLite count differs by more than 50% we refuse. */
     if (commit->expected_utxo_count > 0) {
         int64_t actual = csr_internal_sqlite_utxo_count(csr->ndb);
+        if (actual == CSR_SQL_READ_FAILED)
+            return CSR_REJECTED_PERSIST;
         if (actual >= 0) {
             int64_t diff = actual - commit->expected_utxo_count;
             if (diff < 0) diff = -diff;
             int64_t denom = actual > commit->expected_utxo_count
                 ? actual : commit->expected_utxo_count;
-            if (denom > 0 && diff * 2 > denom) {  /* >50% drift */
+            if (diff > denom / 2) {  /* >50% drift */
                 return CSR_REJECTED_UTXO_DELTA_TOO_BIG;
             }
         }
@@ -388,10 +405,13 @@ static enum csr_result csr_validate_orphan_rows_locked(
      * obviously stale block_index, we refuse to silently orphan a
      * large UTXO set unless the caller explicitly opted into a
      * rollback with a typed policy authorization. */
-    if (csr->chain_active && !csr_commit_has_rollback_authorization(commit)) {
+    if (csr->chain_active && csr->max_utxo_orphan_rows < INT64_MAX &&
+        !csr_commit_has_rollback_authorization(commit)) {
         int cur_h = active_chain_height(csr->chain_active);
         if (cur_h >= 0 && new_tip->nHeight < cur_h) {
             int64_t cur_utxos = csr_internal_sqlite_utxo_count(csr->ndb);
+            if (cur_utxos == CSR_SQL_READ_FAILED)
+                return CSR_REJECTED_PERSIST;
             if (cur_utxos > csr->max_utxo_orphan_rows) {
                 return CSR_REJECTED_UTXO_DELTA_TOO_BIG;
             }

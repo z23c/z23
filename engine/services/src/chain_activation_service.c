@@ -27,6 +27,7 @@
 #include "event/event.h"
 #include "net/snapshot_sync_contract.h"
 #include "core/utiltime.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
@@ -76,10 +77,10 @@ activation_set_behind_blocker(int tip_h, int best_h)
     struct blocker_record rec;
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "%s: tip=%d best_valid_header=%d gap=%d — drive activation of "
+             "%s: tip=%d best_valid_header=%d gap=%" PRId64 " - drive activation of "
              "have-data successors from the local authority",
              activation_behind_reason(), tip_h, best_h,
-             best_h - tip_h);
+             (int64_t)best_h - tip_h);
     if (!blocker_init(&rec, ACTIVATION_BEHIND_BLOCKER_ID,
                       "chain_activation", BLOCKER_TRANSIENT, reason)) {
         LOG_WARN("activation", "blocker_init overflow id=%s",
@@ -107,7 +108,7 @@ bool activation_eval_tip_blocker(int tip_h, int best_h)
 {
     /* best_h == 0 means we have no header chain yet (fresh boot) — not a
      * meaningful "behind" yet; treat as caught up and clear. */
-    if (best_h > 0 && tip_h + 100 < best_h) {
+    if (best_h > 0 && (int64_t)best_h - tip_h > 100) {
         activation_set_behind_blocker(tip_h, best_h);
         return true;
     }
@@ -348,6 +349,20 @@ void activation_should_connect(struct activation_decision *out,
 
 /* ── Execution ─────────────────────────────────────────────────── */
 
+static bool activation_admit_block(struct block *block)
+{
+    if (!block)
+        return true;
+    struct header_admit_msg msg = {
+        .observed_unix = (int64_t)GetTime(),
+        .has_header = true,
+        .header = block->header,
+        .height = -1,
+    };
+    block_get_hash(block, &msg.hash);
+    return mailbox_header_admit_push(&msg);
+}
+
 void activation_request_connect(struct chain_activation_controller *ctl,
                                 enum activation_request_source source,
                                 struct block *pblock,
@@ -421,12 +436,14 @@ void activation_request_connect(struct chain_activation_controller *ctl,
      * point), so we call the non-locking drain helper directly —
      * reducer_kick/reducer_ingest_block lock the mutex and would deadlock
      * here. */
-    bool ok = true;
+    if (!activation_admit_block(pblock)) {
+        activation_set_state(ctl, ACTIVATION_READY, "header_admit_inbox_full");
+        zcl_mutex_unlock(&ctl->mutex);
+        out->result = ACTIVATION_EXEC_FAILED;
+        snprintf(out->reason, sizeof(out->reason), "header admit inbox full");
+        return;
+    }
 
-    /* A non-NULL pblock is admitted to the header inbox so the producer path
-     * can build its block_index, then the stages are driven; a NULL pblock is
-     * a pure cursor-driven kick (the Group-2 path). Group-1 ingest callers
-     * route to reducer_ingest_block directly. */
     /* Mark the synchronous drive so the staged_sync_supervisor yields its
      * 2s stage ticks for the duration — the stages share the active-chain
      * window, which is NOT under the per-stage progress.kv lock, and a
@@ -442,18 +459,6 @@ void activation_request_connect(struct chain_activation_controller *ctl,
      * cursor transaction commits.  Without this scope every event append
      * performs its own fdatasync and dominates checkpoint-tail replay. */
     reducer_enter_batched_body_sync();
-    if (pblock) {
-        struct uint256 block_hash;
-        block_get_hash(pblock, &block_hash);
-        struct header_admit_msg msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.hash = block_hash;
-        msg.observed_unix = (int64_t)GetTime();
-        msg.has_header = true;
-        msg.header = pblock->header;
-        msg.height = -1;
-        (void)mailbox_header_admit_push(&msg);
-    }
     /* Runtime active-chain window extender: walk the visible window UP along the
      * contiguous BLOCK_HAVE_DATA frontier so the body-dependent stages
      * (body_fetch/body_persist/script_validate) can see active_chain_at(cursor+1)
@@ -467,10 +472,6 @@ void activation_request_connect(struct chain_activation_controller *ctl,
             ctl->ms->pindex_best_header, ctl->ms->pindex_best_header->nHeight);
     (void)reducer_drain_to_convergence();
     reducer_exit_batched_body_sync();
-    /* The reducer reports its verdict through the tip advance + the typed
-     * behind-blocker (registered below by activation_eval_tip_blocker) —
-     * there is no hard-failure bool to surface here, so `ok` stays true and
-     * the advance-or-block decision below names any remaining gap. */
 
     struct block_index *tip = active_chain_tip(&ctl->ms->chain_active);
     int tip_h = tip ? tip->nHeight : 0;
@@ -480,13 +481,7 @@ void activation_request_connect(struct chain_activation_controller *ctl,
     ctl->last_tip_height = tip_h;
     ctl->activation_count++;
 
-    /* Transition out of CONNECTING */
-    if (!ok) {
-        activation_set_state(ctl, ACTIVATION_READY, "activation_failed");
-        out->result = ACTIVATION_EXEC_FAILED;
-        snprintf(out->reason, sizeof(out->reason),
-                 "reducer drain failed at h=%d", tip_h);
-    } else {
+    {
         /* Don't declare at_tip if we're far behind the best known
          * header — blocks may not be downloaded yet (nChainTx==0
          * hides them from find_most_work_chain). Stay in READY to
@@ -507,9 +502,9 @@ void activation_request_connect(struct chain_activation_controller *ctl,
             out->new_tip_height = tip_h;
             out->reached_tip = false;
             snprintf(out->reason, sizeof(out->reason),
-                     "BLOCKED %s tip=%d best_valid_header=%d gap=%d",
+                     "BLOCKED %s tip=%d best_valid_header=%d gap=%" PRId64,
                      activation_behind_reason(),
-                     tip_h, best_h, best_h - tip_h);
+                     tip_h, best_h, (int64_t)best_h - tip_h);
         } else {
             /* Genuinely caught up: tip == most-work header tip — the only
              * state where reporting at_tip is honest. */

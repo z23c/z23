@@ -60,6 +60,9 @@ enum csr_result csr_promote_header_tip(
                                                                  current);
     if (advance) {
         *csr->pindex_best_hdr = candidate;
+        uint64_t generation = atomic_load(&csr->header_generation);
+        atomic_store(&csr->header_generation,
+                     generation == UINT64_MAX ? 1 : generation + 1);
         csr->commits_ok++;
     }
     pthread_mutex_unlock(&csr->lock);

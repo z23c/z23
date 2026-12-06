@@ -4,9 +4,14 @@
 
 #include "test/test_core.h"
 #include "services/chain_activation_service.h"
+#include "services/chain_state_service.h"
+#include "services/header_admit_inbox.h"
+#include "models/database.h"
 #include "net/snapshot_sync_contract.h"
 #include "validation/main_state.h"
 #include "util/blocker.h"
+#include <limits.h>
+#include <sqlite3.h>
 #include <string.h>
 
 /* ── Planning tests (pure function, no global state) ───────────── */
@@ -397,6 +402,184 @@ static int test_caught_up_clears_blocker(void) {
     return failures;
 }
 
+static int test_behind_height_limits(void)
+{
+    int failures = 0;
+    TEST("activation gap arithmetic handles extreme heights") {
+        blocker_reset_for_testing();
+        blocker_module_init();
+        ASSERT(!activation_eval_tip_blocker(INT_MAX, INT_MAX));
+        ASSERT(activation_eval_tip_blocker(INT_MIN, INT_MAX));
+        struct blocker_snapshot snaps[BLOCKER_CAP];
+        int n = blocker_snapshot_all(snaps, BLOCKER_CAP);
+        const struct blocker_snapshot *b = find_behind_blocker(snaps, n);
+        ASSERT(b != NULL);
+        ASSERT(strstr(b->reason, "gap=4294967295") != NULL);
+        PASS();
+    } _test_next:;
+    blocker_reset_for_testing();
+    return failures;
+}
+
+static void discard_header_admit(const struct header_admit_msg *msg)
+{
+    (void)msg;
+}
+
+static int test_activation_full_header_inbox(void)
+{
+    int failures = 0;
+    struct main_state ms;
+    main_state_init(&ms);
+    struct chain_activation_controller ctl;
+    activation_controller_init(&ctl, &ms, NULL, NULL, NULL);
+    TEST("activation reports header admission failure when the inbox is full") {
+        snapsync_set_anchor(NULL);
+        struct header_admit_msg msg = {0};
+        ASSERT(mailbox_header_admit_drain(discard_header_admit) == 0);
+        bool filled = true;
+        for (size_t i = 0; i < HEADER_ADMIT_INBOX_CAPACITY; i++)
+            filled &= mailbox_header_admit_push(&msg);
+        ASSERT(filled);
+        ASSERT(activation_set_state(&ctl, ACTIVATION_BOOT_PENDING, "test"));
+        ASSERT(activation_set_state(&ctl, ACTIVATION_READY, "test"));
+        struct activation_exec_outcome out;
+        struct block block = {0};
+        activation_request_connect(&ctl, ACTIVATION_SRC_NEW_BLOCK, &block, &out);
+        ASSERT_EQ(out.result, ACTIVATION_EXEC_FAILED);
+        ASSERT(strstr(out.reason, "header admit inbox") != NULL);
+        ASSERT_EQ(activation_get_state(&ctl), ACTIVATION_READY);
+        PASS();
+    } _test_next:;
+    mailbox_header_admit_drain(discard_header_admit);
+    activation_controller_destroy(&ctl);
+    main_state_free(&ms);
+    return failures;
+}
+
+static int deny_sql_max(void *ctx, int action, const char *arg1,
+                       const char *arg2, const char *db, const char *view)
+{
+    (void)ctx;
+    (void)arg1;
+    (void)db;
+    (void)view;
+    return action == SQLITE_FUNCTION && arg2 && strcmp(arg2, "max") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int interrupt_sql_read(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static int test_csr_block_projection_failures(void)
+{
+    int failures = 0;
+    struct node_db ndb = {.open = true};
+    struct chain_state_repository csr;
+    csr_init(&csr, NULL, NULL, NULL, NULL, &ndb, NULL);
+    struct uint256 hash = {{1}};
+    struct block_index tip = {.phashBlock = &hash};
+    struct chain_state_commit commit = {
+        .new_tip = &tip, .new_coins_best = hash, .reason = "test",
+    };
+    TEST("CSR propagates block projection query failures") {
+        ASSERT_EQ(sqlite3_open(":memory:", &ndb.db), SQLITE_OK);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_PERSIST);
+        ASSERT_EQ(TEST_DB_EXEC(ndb.db, "CREATE TABLE blocks(height INTEGER, hash BLOB)"),
+                  SQLITE_OK);
+        sqlite3_progress_handler(ndb.db, 1, interrupt_sql_read, NULL);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_PERSIST);
+        sqlite3_progress_handler(ndb.db, 0, NULL, NULL);
+        ASSERT_EQ(sqlite3_set_authorizer(ndb.db, deny_sql_max, NULL), SQLITE_OK);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_PERSIST);
+        struct chain_state_view view;
+        ASSERT(!csr_snapshot_bounded(&csr, &view).ok);
+        ASSERT_EQ(view.sql_max_height, -1);
+        ASSERT_EQ(csr.commits_ok, 0);
+        ASSERT_EQ(sqlite3_set_authorizer(ndb.db, NULL, NULL), SQLITE_OK);
+        struct zcl_result snapshot = csr_snapshot_bounded(&csr, &view);
+        ASSERT_RESULT_OK(snapshot);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_OK);
+        ASSERT_EQ(TEST_DB_EXEC(ndb.db, "INSERT INTO blocks(height) VALUES(1000)"),
+                  SQLITE_OK);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_PERSIST);
+        const struct chain_state_rollback_authorization auth = {
+            .source = CSR_ROLLBACK_SOURCE_TEST, .decision = POLICY_ALLOW,
+            .evidence_class = "unit_test", .reason = "test",
+        };
+        commit.rollback_auth = &auth;
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_OK);
+        commit.rollback_auth = NULL;
+        csr_set_max_utxo_orphan_rows(&csr, INT64_MAX);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_OK);
+        PASS();
+    } _test_next:;
+    sqlite3_close(ndb.db);
+    csr_free(&csr);
+    return failures;
+}
+
+static int test_csr_utxo_count_limits(void)
+{
+    int failures = 0;
+    struct node_db ndb = {.open = true};
+    struct chain_state_repository csr;
+    csr_init(&csr, NULL, NULL, NULL, NULL, &ndb, NULL);
+    struct uint256 hash = {{1}};
+    struct block_index tip = {.phashBlock = &hash};
+    struct chain_state_commit commit = {
+        .new_tip = &tip, .new_coins_best = hash, .reason = "test",
+        .expected_utxo_count = INT64_MAX,
+    };
+    TEST("CSR distinguishes a failed UTXO count from zero and handles large drift") {
+        ASSERT_EQ(sqlite3_open(":memory:", &ndb.db), SQLITE_OK);
+        ASSERT_EQ(TEST_DB_EXEC(ndb.db, "CREATE TABLE blocks(height INTEGER, hash BLOB)"),
+                  SQLITE_OK);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_PERSIST);
+        struct chain_state_view view;
+        csr_snapshot(&csr, &view);
+        ASSERT_EQ(view.utxo_count, -1);
+        ASSERT_EQ(TEST_DB_EXEC(ndb.db, "CREATE TABLE utxos(id INTEGER)"), SQLITE_OK);
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_REJECTED_UTXO_DELTA_TOO_BIG);
+        ASSERT_EQ(TEST_DB_EXEC(ndb.db, "INSERT INTO utxos VALUES(1)"), SQLITE_OK);
+        commit.expected_utxo_count = 2;
+        ASSERT_EQ(csr_commit_tip(&csr, &commit), CSR_OK);
+        PASS();
+    } _test_next:;
+    sqlite3_close(ndb.db);
+    csr_free(&csr);
+    return failures;
+}
+
+static int test_csr_promotion_generation(void)
+{
+    int failures = 0;
+    struct uint256 hash = {{1}};
+    struct block_index candidate = {.phashBlock = &hash};
+    struct block_index *header = NULL;
+    struct chain_state_repository csr;
+    csr_init(&csr, NULL, NULL, &header, NULL, NULL, NULL);
+    TEST("CSR header promotion invalidates the generation only when it wins") {
+        uint64_t before = csr_header_generation(&csr);
+        bool promoted;
+        ASSERT_EQ(csr_promote_header_tip(&csr, NULL, &header, &candidate,
+                                         "test", &promoted), CSR_OK);
+        ASSERT(promoted);
+        ASSERT(header == &candidate);
+        ASSERT_EQ(csr_header_generation(&csr), before + 1);
+        ASSERT_EQ(csr_promote_header_tip(&csr, NULL, &header, &candidate,
+                                         "test", &promoted), CSR_OK);
+        ASSERT(!promoted);
+        ASSERT_EQ(csr_header_generation(&csr), before + 1);
+        PASS();
+    } _test_next:;
+    csr_free(&csr);
+    return failures;
+}
+
 /* ── Registration ──────────────────────────────────────────────── */
 
 int test_chain_activation_controller(void) {
@@ -430,5 +613,10 @@ int test_chain_activation_controller(void) {
     /* silent-ready guard: advance-or-named-blocker */
     failures += test_behind_registers_typed_blocker();
     failures += test_caught_up_clears_blocker();
+    failures += test_behind_height_limits();
+    failures += test_activation_full_header_inbox();
+    failures += test_csr_block_projection_failures();
+    failures += test_csr_utxo_count_limits();
+    failures += test_csr_promotion_generation();
     return failures;
 }
