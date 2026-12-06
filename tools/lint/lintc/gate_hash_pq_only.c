@@ -338,11 +338,20 @@ static char *hpq86_clean_step(struct hpq86_input *in, char *line, char *p)
 static void hpq86_clean(struct hpq86_input *in, char *line)
 {
     char *p = line;
+    /* An apostrophe can belong to a pp-number. Keep token-aware scanning
+     * for those lines; otherwise only these three bytes can start syntax
+     * that changes how the cleaner handles the rest of the line. */
+    const bool bulk = strchr(line, '\'') == NULL;
     while (*p) {
         if (in->block)
             p = hpq86_block(in, p);
-        else
+        else {
+            if (bulk)
+                p += strcspn(p, "/<\"");
+            if (!*p)
+                break;
             p = hpq86_clean_step(in, line, p);
+        }
     }
 }
 

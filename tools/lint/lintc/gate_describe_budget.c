@@ -98,6 +98,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -221,7 +224,12 @@ static int db_indent_file(const char *path, FILE *out, const char *prefix)
 
 static int db_mkdtemp(char *buf, size_t cap, const char *tag)
 {
-    if (ovf(snprintf(buf, cap, "%s/%s.XXXXXX", env_or("TMPDIR", "/tmp"),
+#ifdef _WIN32
+    const char *fallback = _P_tmpdir;
+#else
+    const char *fallback = P_tmpdir;
+#endif
+    if (ovf(snprintf(buf, cap, "%s/%s.XXXXXX", env_or("TMPDIR", fallback),
                      tag), cap))
         return 2;
     if (!mkdtemp(buf))
@@ -383,8 +391,7 @@ static int db_obj_paths(const char *dir, size_t idx, char obj[4096],
 
 enum { DB_OBJ_INTERNAL_EXIT = 125 };
 
-static int db_spawn_obj(const char *src, const char *dir, size_t idx,
-                        pid_t *out_pid)
+static int db_spawn_obj(const char *src, const char *dir, size_t idx)
 {
     char obj[4096], outp[4096], errp[4096], cmd[DB_CMD];
     if (db_obj_paths(dir, idx, obj, outp, errp) != 0 ||
@@ -403,18 +410,17 @@ static int db_spawn_obj(const char *src, const char *dir, size_t idx,
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(DB_OBJ_INTERNAL_EXIT);
     }
-    *out_pid = pid;
     return 0;
 }
 
-static int db_reap_obj(pid_t pid)
+static int db_reap_obj(void)
 {
     int st = 0;
     pid_t got;
     do {
-        got = waitpid(pid, &st, 0);
+        got = waitpid(-1, &st, 0);
     } while (got < 0 && errno == EINTR);
-    if (got != pid)
+    if (got < 0)
         return 2;
     if (WIFEXITED(st)) {
         int code = WEXITSTATUS(st);
@@ -461,19 +467,21 @@ static int db_compile_shared_objs(const struct db_srcs *srcs,
     enum { DB_OBJ_JOBS = 8 };
     if (mkdir(obj_dir, 0700) != 0)
         return die("z23-lint: mkdir failed: %s\n", obj_dir);
-    pid_t pids[DB_MAX_SRCS];
     size_t launched = 0, reaped = 0;
     int first_rc = 0, spawn_rc = 0, internal_err = 0;
+    /* Only compiler children run during this phase. Refill slots in
+     * completion order; db_merge_obj_logs still replays in source order. */
     while (launched < srcs->n && spawn_rc == 0) {
-        if (launched - reaped >= DB_OBJ_JOBS)
-            db_note_obj_rc(db_reap_obj(pids[reaped++]), &first_rc, &internal_err);
-        spawn_rc = db_spawn_obj(srcs->path[launched], obj_dir, launched,
-                                &pids[launched]);
+        if (launched - reaped >= DB_OBJ_JOBS) {
+            db_note_obj_rc(db_reap_obj(), &first_rc, &internal_err);
+            ++reaped;
+        }
+        spawn_rc = db_spawn_obj(srcs->path[launched], obj_dir, launched);
         if (spawn_rc == 0)
             launched++;
     }
-    while (reaped < launched)
-        db_note_obj_rc(db_reap_obj(pids[reaped++]), &first_rc, &internal_err);
+    for (; reaped < launched; ++reaped)
+        db_note_obj_rc(db_reap_obj(), &first_rc, &internal_err);
     if (internal_err || spawn_rc != 0)
         return 2;
     int mrc = db_merge_obj_logs(obj_dir, launched, log);

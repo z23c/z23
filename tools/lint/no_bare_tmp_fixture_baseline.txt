@@ -105,7 +105,6 @@ tools/lint/lintc/gate_command_availability_truthful.c 1
 tools/lint/lintc/gate_compile_fixture.c 1
 tools/lint/lintc/gate_controller_private_headers_workers.c 1
 tools/lint/lintc/gate_demoted_store_ratchets.c 1
-tools/lint/lintc/gate_describe_budget.c 1
 tools/lint/lintc/gate_doc_claims_selfcheck.c 1
 tools/lint/lintc/gate_doc_index.c 1
 tools/lint/lintc/gate_fleet_facts_selftest.c 1
