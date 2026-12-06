@@ -4242,14 +4242,12 @@ TEST_PARALLEL_FAST_SRCS = $(TEST_SRCS_NO_MAIN) tests/harness/src/test_parallel.c
 # production: where a POSIX capability genuinely does not exist the shim
 # fails the call (ENOSYS) instead of faking success.
 ZCL_TEST_WINDOWS_COMPAT_FLAGS = $(if $(ZCL_HOST_WINDOWS),-include test/windows_compat.h,)
-# Test profiles drop -Werror, but a non-void function that can fall off its
-# end is never correct and makes a test result undefined, so it stays fatal.
+# Keep missing returns fatal even in warn-only test profiles.
 ZCL_TEST_RETURN_TYPE_GATE = -Werror=return-type
-# ZCL_TEST_WERROR=1 (set by the land proof on its bundle build, see
-# tools/dev/dev_proof.c) puts -Werror back on every test-fast TU, so a compiler
-# warning fails the proof instead of scrolling past. Unset (make t-fast, dev
-# iteration) keeps the warn-only profile. It is part of the compile epoch.
-ZCL_TEST_WERROR_FLAG = $(if $(filter 1,$(ZCL_TEST_WERROR)),-Werror,)
+# Default test-fast builds share the proof's strict compile epoch.
+# ZCL_TEST_WERROR=0 selects a separate warn-only epoch for local scratch work.
+ZCL_TEST_WERROR ?= 1
+ZCL_TEST_WERROR_FLAG = $(if $(filter 0,$(ZCL_TEST_WERROR)),,-Werror)
 # Test-fast defaults to line-level debug info; select 0 for no debug info, 1 for line-level, 2 for full local/type
 # debug information. Public release and other build profiles are unchanged.
 ZCL_TEST_DEBUG_LEVEL ?= 1
@@ -13254,8 +13252,7 @@ endif
 # until the owner's unseal ritual (core/UNSEAL.md) removes them. Every tree
 # that compiles them under -Werror takes the same relief for these two
 # objects alone: the node, the development binary, build-only, and the test
-# trees in their strict profiles (the proof builds test-fast with
-# ZCL_TEST_WERROR=1; the sanitizer trees drop -Werror and need nothing).
+# trees in their strict profiles (including test-fast by default).
 # The diagnostic stays on for every other translation unit.
 ifeq ($(ZCL_CC_IS_CLANG),1)
 $(NODE_C23_OBJ_DIR)/core/modules/net/src/msgprocessor.o: NODE_C23_OBJECT_CFLAGS += -Wno-unused-but-set-global
