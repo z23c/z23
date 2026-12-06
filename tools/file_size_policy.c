@@ -6,11 +6,15 @@
  * ── THE MODEL: one policy, three bands ──────────────────────────────────
  *
  *   TARGET = 800 lines.   Advisory. At or under it, a file is silent.
- *   BUFFER = 801..1500.   ALLOWED. Never fails, needs no baseline entry, and
- *                         produces no churn. This is where a file may live
- *                         and grow while somebody is working on it.
+ *   BUFFER = 801..1500.   ALLOWED. No baseline entry needed.
+ *                         At 1200..1500, non-baselined files get an advisory
+ *                         warning on a passing run. The warning never fails
+ *                         the gate.
  *   LIMIT  = 1500 lines.  HARD. Over it fails, unless the file is carried in
  *                         the shrink-only legacy baseline.
+ *
+ * Refactor and split growing files into cohesive helpers along natural seams.
+ * Preserve readable formatting, blank lines, and clear statements.
  *
  * ── WHY 1500 ────────────────────────────────────────────────────────────
  *
@@ -95,9 +99,11 @@
 
 #define GATE_NAME "check-file-size-ceiling"
 
-/* ── The policy constants. These three numbers ARE the policy. ─────────── */
+/* File-size policy thresholds. */
 #define TARGET_LINES 800
+#define WARN_LINES 1200
 #define LIMIT_LINES  1500
+#define WARN_EXAMPLES 10
 
 #define DEFAULT_BASELINE_PATH "tools/lint/file_size_policy_baseline.txt"
 #define PATH_MAX_LEN 1024
@@ -187,6 +193,12 @@ struct policy_run {
     char **buffer_files;   /* files in the 801..LIMIT band, for --verbose */
     size_t buffer_count;
     size_t buffer_cap;
+
+    struct {
+        const char *path;
+        long loc;
+    } warn_examples[WARN_EXAMPLES];
+    size_t warn_count;
 
     char **over_limit;     /* over LIMIT and NOT baselined -> FAIL */
     size_t over_count;
@@ -461,6 +473,15 @@ static bool skip_directory(const char *name, bool production)
 /* ── The walk. One pass, portable: platform/modules/platform's UTF-8 directory listing
  * backed by dirent on POSIX and FindFirstFileW on Win32. ───────────────── */
 
+static void record_warning(struct policy_run *run, long loc)
+{
+    if (loc < WARN_LINES) return;
+    size_t i = run->warn_count++;
+    if (i >= WARN_EXAMPLES) return;
+    run->warn_examples[i].path = run->buffer_files[run->buffer_count - 1];
+    run->warn_examples[i].loc = loc;
+}
+
 static void classify(struct policy_run *run, const char *rel, long loc)
 {
     struct baseline_row *row = find_row(run, rel);
@@ -481,6 +502,7 @@ static void classify(struct policy_run *run, const char *rel, long loc)
         run->at_target++;
     } else if (loc <= LIMIT_LINES) {
         push_str(&run->buffer_files, &run->buffer_count, &run->buffer_cap, rel);
+        record_warning(run, loc);
     } else {
         push_str(&run->over_limit, &run->over_count, &run->over_cap, rel);
         if (run->over_loc_cap < run->over_cap) {
@@ -641,6 +663,29 @@ static int rewrite_baseline(struct policy_run *run, const char *file)
 
 /* ── Reporting ──────────────────────────────────────────────────────────── */
 
+static void print_refactoring_guidance(void)
+{
+    puts("    Splitting into cohesive helper files along natural seams is "
+         "acceptable and encouraged.");
+    puts("    Never compress formatting, strip blank lines, or pack cryptic "
+         "one-liners to stay under the limit.");
+}
+
+static void report_warnings(const struct policy_run *run)
+{
+    if (run->warn_count == 0) return;
+    printf("\n  WARNING: %zu file(s) approaching the %d-line ceiling "
+           "(advisory)\n", run->warn_count, LIMIT_LINES);
+    size_t shown = run->warn_count < WARN_EXAMPLES ? run->warn_count : WARN_EXAMPLES;
+    for (size_t i = 0; i < shown; i++)
+        printf("    %s: %ld lines\n", run->warn_examples[i].path,
+               run->warn_examples[i].loc);
+    if (shown < run->warn_count)
+        printf("    ... %zu more. Use --verbose to list the full buffer band.\n",
+               run->warn_count - shown);
+    print_refactoring_guidance();
+}
+
 static void report_failures(const struct policy_run *run, const char *baseline,
                             size_t fail_count)
 {
@@ -651,12 +696,11 @@ static void report_failures(const struct policy_run *run, const char *baseline,
         printf("  OVER THE HARD LIMIT: %s\n", run->over_limit[i]);
         printf("    current: %ld lines. Hard limit: %d lines.\n",
                run->over_loc[i], LIMIT_LINES);
-        printf("    Do this: split %s into separate files along its seams,\n",
-               run->over_limit[i]);
-        printf("    each at or under %d lines (the target). Anything up to %d\n",
-               TARGET_LINES, LIMIT_LINES);
-        printf("    lines is fine and needs no paperwork. Do NOT add a line to\n");
-        printf("    %s — that list only shrinks.\n\n", baseline);
+        printf("    Bring this file to %d lines or fewer. Aim for %d lines.\n",
+               LIMIT_LINES, TARGET_LINES);
+        printf("    Do not add a row to %s. That list only shrinks.\n", baseline);
+        print_refactoring_guidance();
+        putchar('\n');
     }
 
     for (size_t i = 0; i < run->row_count; i++) {
@@ -669,7 +713,9 @@ static void report_failures(const struct policy_run *run, const char *baseline,
                    row->path, row->recorded);
             printf("    predates the %d-line limit and is only allowed to get\n",
                    LIMIT_LINES);
-            printf("    smaller; its recorded number may never be raised.\n\n");
+            printf("    smaller; its recorded number may never be raised.\n");
+            print_refactoring_guidance();
+            putchar('\n');
         } else if (row->state == ROW_RETIRED) {
             printf("  STALE BASELINE ROW: %s\n", row->path);
             printf("    current: %ld lines, which is at or under the %d-line\n",
@@ -865,6 +911,7 @@ int main(int argc, char **argv)
            TARGET_LINES + 1, LIMIT_LINES, summary.held + summary.tightenable,
            LIMIT_LINES, run.allowlisted);
 
+    report_warnings(&run);
     print_verbose_buffer_band(&run, verbose);
     print_tightenable_hints(&run, summary.tightenable);
     return 0;

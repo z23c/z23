@@ -279,6 +279,49 @@ static int e1_gate_binary_present(void)
     return 1;
 }
 
+static int e1_advisory_case(int lines, int expected_rc, const char *verdict,
+                            const char *detail)
+{
+    int failures = 0;
+    char scan_dir[PATH_MAX];
+    char baseline[PATH_MAX];
+    char *out = NULL;
+    const bool created = repo_path(scan_dir, sizeof(scan_dir), E1_ISO_SCAN_DIR_REL) == 0 &&
+                         mkdir(scan_dir, 0700) == 0;
+    char name[96];
+    snprintf(name, sizeof(name), "[lint-gate] E1 %d lines: advisory and refactoring guidance", lines);
+    TEST(name) {
+        ASSERT(created);
+        ASSERT(repo_path(baseline, sizeof(baseline), E1_ISO_BASELINE_REL) == 0);
+        ASSERT(write_file(baseline, "") == 0);
+        ASSERT(plant_oversized_file(E1_ISO_LEGACY_REL, lines) == 0);
+        ASSERT(run_gate_script_with_env2(E1_GATE_REL,
+                                         E1_BASELINE_ENV, baseline,
+                                         E1_SCAN_ROOTS_ENV,
+                                         E1_ISO_SCAN_DIR_REL) == expected_rc);
+        ASSERT(lint_gate_capture_output(&out) == 0);
+        ASSERT(out != NULL);
+        ASSERT(strstr(out, verdict) != NULL);
+        ASSERT((strstr(out, "WARNING:") != NULL) == (expected_rc == 0 && detail != NULL));
+        if (detail != NULL) {
+            ASSERT(strstr(out, detail) != NULL);
+            ASSERT(strstr(out, E1_ISO_LEGACY_REL) != NULL);
+            ASSERT(strstr(out, "Splitting into cohesive helper files along natural "
+                               "seams is acceptable and encouraged.") != NULL);
+            ASSERT(strstr(out, "Never compress formatting, strip blank lines, "
+                               "or pack cryptic one-liners to stay under the limit.") != NULL);
+        }
+        PASS();
+    } _test_next:;
+    free(out);
+    if (created) {
+        unlink_rel(E1_ISO_LEGACY_REL);
+        unlink_rel(E1_ISO_BASELINE_REL);
+        (void)rmdir(scan_dir);
+    }
+    return failures;
+}
+
 /* E1 bands — the whole policy in one check, run against the REAL tree.
  *
  *   1. baseline: the tree as committed is clean (exit 0).
@@ -353,6 +396,11 @@ int t_e1_file_size_bands(void)
     } _test_next:;
     free(buffer_out);
     free(over_out);
+    failures += e1_advisory_case(900, 0, "check-file-size-ceiling: PASS", NULL);
+    failures += e1_advisory_case(1250, 0, "check-file-size-ceiling: PASS",
+                                E1_ISO_LEGACY_REL ": 1250 lines");
+    failures += e1_advisory_case(1501, 1, "check-file-size-ceiling: FAIL",
+                                "current: 1501 lines. Hard limit: 1500 lines.");
     return failures;
 }
 
