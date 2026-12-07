@@ -204,6 +204,7 @@ static void ux_me(struct buf *b, const struct json_value *d)
     ux_me_pause(b, d);
     ux_me_cool(b, d);
     zcl_cli_ux_render_me_live(b, d);
+    zcl_cli_ux_render_me_drivers(b, d);
     buf_printf(b,
                "Tip: z23 contrib pause | z23 contrib resume | "
                "z23 contrib stats\n");

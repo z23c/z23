@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * Purpose: human card for zcl.contrib_autopilot.v1, the me live-status
- * line, and the init next_steps list. Untrusted strings go through
- * zcl_cli_ux_san. No filesystem, clock, or process reach.
+ * line, the me drivers rollup, and the init next_steps list. Untrusted
+ * strings go through zcl_cli_ux_san. No filesystem, clock, or process reach.
  */
 
 #include "command/cli_render_contrib_ux_extra.h"
@@ -200,6 +200,82 @@ void zcl_cli_ux_render_me_live(struct buf *b, const struct json_value *doc)
                   json_get_int(json_get(doc, "preflight_caught_total")));
     ux_live_count(b, &seen, "fails",
                   json_get_int(json_get(doc, "consecutive_local_fails")));
+    buf_printf(b, "\n");
+}
+
+/* Printable ASCII only. Control bytes and DEL never reach the card. */
+static int ux_name_ok(const char *s)
+{
+    const unsigned char *p;
+    if (!s || s[0] == '\0')
+        return 0;
+    for (p = (const unsigned char *)s; *p; ++p)
+        if (*p < 0x20 || *p >= 0x7f)
+            return 0;
+    return 1;
+}
+
+static int ux_row_ok(const struct json_value *row)
+{
+    return ux_name_ok(json_get_str(json_get(row, "driver")));
+}
+
+static int ux_valid_n(const struct json_value *arr)
+{
+    size_t i;
+    int n = 0;
+    for (i = 0; i < arr->num_children; i++)
+        if (ux_row_ok(json_at(arr, i)))
+            n++;
+    return n;
+}
+
+static void ux_tok(struct buf *b, int64_t n)
+{
+    if (n >= 1000) {
+        buf_printf(b, ", %lldk tok", (long long)(n / 1000));
+        return;
+    }
+    if (n > 0)
+        buf_printf(b, ", %lld tok", (long long)n);
+}
+
+static void ux_entry(struct buf *b, const struct json_value *row, int gap)
+{
+    if (gap)
+        buf_printf(b, "  ");
+    zcl_cli_ux_san(b, json_get_str(json_get(row, "driver")), 0);
+    buf_printf(b, " %lld (%lld ok",
+               (long long)json_get_int(json_get(row, "runs")),
+               (long long)json_get_int(json_get(row, "succeeded")));
+    ux_tok(b, json_get_int(json_get(row, "tokens")));
+    buf_printf(b, ")");
+}
+
+void zcl_cli_ux_render_me_drivers(struct buf *b, const struct json_value *doc)
+{
+    const struct json_value *arr;
+    size_t i;
+    int shown = 0;
+    int valid;
+    if (!doc)
+        return;
+    arr = json_get(doc, "drivers");
+    if (!arr || arr->type != JSON_ARR || arr->num_children == 0)
+        return;
+    valid = ux_valid_n(arr);
+    if (valid == 0)
+        return;
+    buf_printf(b, "Drivers: ");
+    for (i = 0; i < arr->num_children && shown < 4; i++) {
+        const struct json_value *row = json_at(arr, i);
+        if (!ux_row_ok(row))
+            continue;
+        ux_entry(b, row, shown > 0);
+        shown++;
+    }
+    if (valid > 4)
+        buf_printf(b, "  +%d more", valid - 4);
     buf_printf(b, "\n");
 }
 

@@ -1,7 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * Human cards for the volunteer contrib schemas, including autopilot.
- * Pipes stay JSON.
  * make t-fast-exact ONLY=cli_render
  */
 
@@ -438,6 +437,7 @@ static int ux_case_guards(void)
 int test_cli_render_contrib_ux_cases(void)
 {
     int failures = 0;
+    extern int test_cli_render_contrib_ux_driver_cases(void);
     failures += ux_case_probe();
     failures += ux_case_me();
     failures += ux_case_init();
@@ -445,5 +445,6 @@ int test_cli_render_contrib_ux_cases(void)
     failures += ux_case_next();
     failures += ux_case_pause();
     failures += ux_case_guards();
+    failures += test_cli_render_contrib_ux_driver_cases();
     return failures;
 }
