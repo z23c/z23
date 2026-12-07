@@ -69,6 +69,23 @@ static const char *dstr(const struct json_value *answer, const char *key)
     return json_get_str(json_get(json_get(answer, "data"), key));
 }
 
+static const struct json_value *steps_of(const struct json_value *answer)
+{
+    return json_get(json_get(answer, "data"), "next_steps");
+}
+
+static const char *step_n(const struct json_value *answer, size_t i)
+{
+    return json_get_str(json_at(steps_of(answer), i));
+}
+
+static size_t step_count(const struct json_value *answer)
+{
+    const struct json_value *steps = steps_of(answer);
+    if (!steps) return 0;
+    return steps->num_children;
+}
+
 static int64_t dint(const struct json_value *answer, const char *key)
 {
     return json_get_int(json_get(json_get(answer, "data"), key));
@@ -187,7 +204,13 @@ static int init_create(void)
     };
     static const char *unit_bits[] = {
         "Nice=15", "Restart=always", "RestartSec=15", "NoNewPrivileges=yes",
-        "PrivateTmp=yes", "Type=simple", "WantedBy=default.target"
+        "PrivateTmp=yes", "Type=simple", "WantedBy=default.target",
+        "IOSchedulingClass=idle", "MemoryMax=4G",
+        "EnvironmentFile=-%h/.config/z23/contrib-env",
+        "--board_file=%h/.local/state/z23/contrib/board.json",
+        "--repo_root=%h/z23",
+        "--claimant_pubkey=${Z23_CONTRIB_PUBKEY}",
+        "mode 0600"
     };
     size_t n = 0, i;
     int failures = 0;
@@ -202,6 +225,15 @@ static int init_create(void)
         ASSERT_STR_EQ(dstr(&answer, "handle"), "ada");
         ASSERT_STR_EQ(dstr(&answer, "pinned_maintainer"), PIN);
         ASSERT_STR_EQ(dstr(&answer, "systemd_unit_path"), "");
+        ASSERT_EQ(step_count(&answer), 2);
+        ASSERT(strstr(step_n(&answer, 0), "z23 contrib autopilot --config=") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), cfg) != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--board_file=<board.json>") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--repo_root=.") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--claimant_pubkey=<64-hex>") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--dry_run=true") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "z23 contrib next") == NULL);
+        ASSERT_STR_EQ(step_n(&answer, 1), "z23 contrib me");
         ASSERT_STR_EQ(json_get_str(json_at(json_get(json_get(&answer, "data"), "areas"), 0)),
                       "crypto-tests");
         ASSERT(load_policy(cfg, &policy));
@@ -224,8 +256,16 @@ static int init_create(void)
         ASSERT(zcl_contrib_init_read(unit, raw, sizeof raw, &n, true));
         for (i = 0; i < sizeof unit_bits / sizeof unit_bits[0]; i++)
             ASSERT(strstr(raw, unit_bits[i]) != NULL);
-        ASSERT(strstr(raw, "z23 contrib next --config=") != NULL);
+        ASSERT(strstr(raw, "z23 contrib autopilot --config=") != NULL);
+        ASSERT(strstr(raw, "z23 contrib next") == NULL);
+        ASSERT(strstr(raw, "%%") == NULL);
         ASSERT(strstr(raw, dstr(&answer, "config_path")) != NULL);
+        ASSERT_EQ(step_count(&answer), 3);
+        ASSERT(strstr(step_n(&answer, 2), "systemctl --user link ") != NULL);
+        ASSERT(strstr(step_n(&answer, 2), unit) != NULL);
+        ASSERT(strstr(step_n(&answer, 2),
+                      "systemctl --user enable --now "
+                      "z23-contrib-autopilot.service") != NULL);
     } TEST_END
     json_free(&answer);
     test_rm_rf(dir);
@@ -286,6 +326,69 @@ static int init_reject(void)
                       "claude, agy, ollama, or custom");
     } TEST_END
     json_free(&answer);
+    test_rm_rf(dir);
+    return failures;
+}
+
+static int refuse_unit(const char *out, const char *unit)
+{
+    char raw[4600];
+    struct json_value answer = {0};
+    int n = snprintf(raw, sizeof raw,
+                     "{\"handle\":\"ada\",\"pinned_maintainer\":\"" PIN
+                     "\",\"out\":\"%s\",\"systemd_unit_out\":\"%s\"}",
+                     out, unit);
+    int bad = 0;
+    if (n <= 0 || (size_t)n >= sizeof raw) bad = 1;
+    else if (!exec_raw("contrib.init", raw, &answer)) bad = 1;
+    else if (json_get_bool(json_get(&answer, "ok"))) bad = 1;
+    else if (strcmp(err_code(&answer), "BAD_OUT") != 0) bad = 1;
+    json_free(&answer);
+    return bad;
+}
+
+static int init_token_refuse(void)
+{
+    char dir[4096], cfg[4200], unit[4200];
+    char dollar[4200], semi[4200], pipe[4200], space[4200];
+    char apos[4200], tick[4200], quote[4200], scratch[8192];
+    size_t got = 0;
+    int n;
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_tok")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(unit, sizeof unit, "%s/autopilot.service", dir);
+    TEST_CASE("contrib init refuses shell metacharacters in unit paths") {
+        n = snprintf(dollar, sizeof dollar, "%s/bad$dir/worker.json", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof dollar);
+        ASSERT(refuse_unit(dollar, unit) == 0);
+        n = snprintf(semi, sizeof semi, "%s/unit;x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof semi);
+        ASSERT(refuse_unit(cfg, semi) == 0);
+        n = snprintf(pipe, sizeof pipe, "%s/unit|x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof pipe);
+        ASSERT(refuse_unit(cfg, pipe) == 0);
+        n = snprintf(space, sizeof space, "%s/unit x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof space);
+        ASSERT(refuse_unit(cfg, space) == 0);
+        n = snprintf(apos, sizeof apos, "%s/unit'x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof apos);
+        ASSERT(refuse_unit(cfg, apos) == 0);
+        n = snprintf(tick, sizeof tick, "%s/unit`x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof tick);
+        ASSERT(refuse_unit(cfg, tick) == 0);
+        n = snprintf(quote, sizeof quote, "%s/unit\\u0022x.service", dir);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof quote);
+        ASSERT(refuse_unit(cfg, quote) == 0);
+        ASSERT(!zcl_contrib_init_read(cfg, scratch, sizeof scratch, &got, true));
+    } TEST_END
     test_rm_rf(dir);
     return failures;
 }
@@ -445,6 +548,7 @@ int test_contrib_init(void)
 {
     extern int contrib_autopilot_cases(void);
     extern int contrib_autopilot_cli_cases(void);
-    return init_create() + init_reject() + next_filter() + next_rank() +
-           contrib_autopilot_cases() + contrib_autopilot_cli_cases();
+    return init_create() + init_reject() + init_token_refuse() +
+           next_filter() + next_rank() + contrib_autopilot_cases() +
+           contrib_autopilot_cli_cases();
 }

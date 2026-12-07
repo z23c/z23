@@ -38,17 +38,27 @@ static bool ci_unit_text(const char *config, char *dst, size_t cap, size_t *n_ou
 {
     int n;
     if (!ci_unit_token(config)) return false;
+    /* %%h is systemd's %h (the user home). ${Z23_CONTRIB_PUBKEY} is one
+     * argument, filled from the optional 0600 EnvironmentFile. */
     n = snprintf(dst, cap,
                  "[Unit]\n"
                  "Description=Z23 contributor autopilot\n"
                  "[Service]\n"
                  "Type=simple\n"
-                 "ExecStart=/usr/bin/env z23 contrib next --config=%s\n"
+                 "ExecStart=/usr/bin/env z23 contrib autopilot"
+                 " --config=%s"
+                 " --board_file=%%h/.local/state/z23/contrib/board.json"
+                 " --repo_root=%%h/z23"
+                 " --claimant_pubkey=${Z23_CONTRIB_PUBKEY}\n"
                  "Nice=15\n"
+                 "IOSchedulingClass=idle\n"
+                 "MemoryMax=4G\n"
                  "Restart=always\n"
                  "RestartSec=15\n"
                  "NoNewPrivileges=yes\n"
                  "PrivateTmp=yes\n"
+                 "# Put Z23_CONTRIB_PUBKEY=<64-hex> in this file, mode 0600.\n"
+                 "EnvironmentFile=-%%h/.config/z23/contrib-env\n"
                  "[Install]\n"
                  "WantedBy=default.target\n",
                  config);
@@ -102,7 +112,7 @@ static const char *ci_write_unit(const struct zcl_contrib_init_spec *spec,
                                  const char *cfg, char *unit, char *unit_out,
                                  size_t unit_cap)
 {
-    char text[4600];
+    char text[8192];
     size_t n = 0;
     const char *code;
     if (!ci_unit_text(cfg, text, sizeof text, &n)) return "BAD_OUT";
@@ -163,23 +173,32 @@ static bool ci_push_areas(struct json_value *data,
     return ok;
 }
 
+static bool ci_push_fmt(struct json_value *arr, const char *fmt, const char *arg)
+{
+    char line[ZCL_CONTRIB_INIT_PATH_CAP + 160];
+    int n = snprintf(line, sizeof line, fmt, arg);
+    if (n <= 0 || (size_t)n >= sizeof line) return false;
+    return ci_push_str(arr, line);
+}
+
 static bool ci_steps(struct json_value *data, const char *config, const char *unit)
 {
     struct json_value arr;
-    char line[ZCL_CONTRIB_INIT_PATH_CAP + 128];
-    int n;
     bool ok;
     json_init(&arr);
     json_set_array(&arr);
-    n = snprintf(line, sizeof line, "z23 contrib next --config=%s", config);
-    ok = n > 0 && (size_t)n < sizeof line && ci_push_str(&arr, line);
-    if (ok && unit[0]) {
-        n = snprintf(line, sizeof line,
-                     "systemctl --user link %s && systemctl --user enable --now "
-                     "z23-contrib-autopilot.service",
-                     unit);
-        ok = n > 0 && (size_t)n < sizeof line && ci_push_str(&arr, line);
-    }
+    ok = ci_push_fmt(&arr,
+                     "z23 contrib autopilot --config=%s"
+                     " --board_file=<board.json> --repo_root=."
+                     " --claimant_pubkey=<64-hex> --dry_run=true",
+                     config);
+    if (ok) ok = ci_push_str(&arr, "z23 contrib me");
+    if (ok && unit[0])
+        ok = ci_push_fmt(&arr,
+                         "systemctl --user link %s && "
+                         "systemctl --user enable --now "
+                         "z23-contrib-autopilot.service",
+                         unit);
     if (ok) ok = json_push_kv(data, "next_steps", &arr);
     json_free(&arr);
     return ok;
