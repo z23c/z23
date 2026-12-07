@@ -71,6 +71,7 @@ struct rpc_http_rest_request {
     const char *unix_socket_path;
     int64_t last_event_id;
     int64_t capability_expires_at;
+    const char *if_none_match; /* Borrowed. Empty when the header is absent. */
 };
 
 #define RPC_HTTP_REST_EVENTS "/api/v1/events"
@@ -91,6 +92,7 @@ struct rpc_http_rest_response {
     char *body;               /* Ownership transfers to the HTTP worker. */
     size_t body_len;
     rpc_http_rest_stream_fn stream; /* Synchronous SSE callback after admission. */
+    char etag[48]; /* Quoted strong tag. Empty omits the ETag header. */
 };
 
 typedef bool (*rpc_http_rest_handler_fn)(

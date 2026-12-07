@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern int agent_rest_contrib_jobs_cases(void);
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -399,6 +401,7 @@ int test_agent_rest_contrib_stats(void)
     failures += cs_not_file();
     failures += cs_refresh(dir, file);
     failures += cs_xdg();
+    failures += agent_rest_contrib_jobs_cases();
     set_rpc_warmup_finished();
     return failures;
 }

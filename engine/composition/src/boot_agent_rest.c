@@ -2,6 +2,7 @@
  * purpose: Agent REST discovery, command execution and response rendering. */
 
 #include "config/boot_agent_rest.h"
+#include "config/boot_agent_rest_contrib_jobs.h"
 #include "config/command_catalog.h"
 #include "controllers/rpc_client.h"
 #include "rpc/protocol.h"
@@ -39,6 +40,7 @@ static const struct {
     {API "/contrib/status", "Read contributor status", NULL, NULL},
     {API "/contrib/leaderboard", "Read the public contributor leaderboard", NULL, NULL},
     {API "/contrib/me", "Read one contributor rank and tier progress", NULL, NULL},
+    {API "/contrib/jobs", "List open volunteer contribution jobs", NULL, NULL},
     {API "/contrib/agree", NULL, "Sign a contributor agreement", NULL},
     {API "/contrib/submit", NULL, "Submit a contribution", NULL},
     {API "/auth/mint", NULL, "Mint a Bearer capability over local AF_UNIX peer credentials", NULL},
@@ -600,6 +602,8 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
     if (boot_agent_rest_blocks(req, resp))
         return true;
     if (boot_agent_rest_contrib_stats(req, resp))
+        return true;
+    if (boot_agent_rest_contrib_jobs(req, resp))
         return true;
     if (boot_agent_rest_events(req, resp) || boot_agent_rest_wallet(req, resp))
         return true;

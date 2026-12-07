@@ -51,6 +51,7 @@ struct rest_headers {
     char host[4096];
     char origin[4096];
     char fetch_site[4096];
+    char inm[128];
     int64_t last_event_id;
 };
 
@@ -121,6 +122,14 @@ static bool rest_fields_store(struct rest_headers *headers, const char *name,
     return true;
 }
 
+static bool rest_store_inm(struct rest_headers *headers, const char *value, size_t len)
+{
+    if (len >= sizeof headers->inm)
+        return false;
+    memcpy(headers->inm, value, len + 1);
+    return true;
+}
+
 static bool rest_header_store(struct rest_headers *headers, char *line)
 {
     if (!rpc_http_field_line_valid(line))
@@ -147,6 +156,8 @@ static bool rest_header_store(struct rest_headers *headers, char *line)
         headers->last_event_id = rest_event_id(value);
         return true;
     }
+    if (strcasecmp(line, "If-None-Match") == 0)
+        return rest_store_inm(headers, value, len);
     return rest_fields_store(headers, line, value, len);
 }
 
@@ -428,6 +439,29 @@ static void rest_stream_run(struct rpc_conn *conn, struct rpc_timeout_mgr *timeo
     atomic_fetch_sub(&rest_sse_streams, 1);
 }
 
+static bool rest_write_tagged(const struct rpc_conn *conn,
+                              const struct rpc_http_rest_response *resp)
+{
+    char header[640];
+    const char *type = resp->content_type ? resp->content_type : REST_JSON;
+    const char *text = resp->status_text ? resp->status_text : "OK";
+    int n = snprintf(header, sizeof header,
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "ETag: %s\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        resp->status_code, text, type, resp->body_len, resp->etag);
+    if (n < 0 || (size_t)n >= sizeof header)
+        return false;
+    if (!conn_write_all(conn, header, (size_t)n))
+        return false;
+    if (resp->body_len > 0 && resp->body)
+        return conn_write_all(conn, resp->body, resp->body_len);
+    return true;
+}
+
 static void rest_send(struct rpc_conn *conn, struct rpc_http_rest_response *resp,
                        bool handled, size_t slot)
 {
@@ -437,8 +471,11 @@ static void rest_send(struct rpc_conn *conn, struct rpc_http_rest_response *resp
         rest_response_fallback(resp, handled);
     if (slot != SIZE_MAX)
         rpc_http_idempotency_finish(slot, resp);
-    rpc_conn_send_response_with_type(conn, resp->status_code, resp->status_text,
-        resp->content_type ? resp->content_type : REST_JSON, resp->body, resp->body_len);
+    if (resp->etag[0])
+        (void)rest_write_tagged(conn, resp);
+    else
+        rpc_conn_send_response_with_type(conn, resp->status_code, resp->status_text,
+            resp->content_type ? resp->content_type : REST_JSON, resp->body, resp->body_len);
     if (owned) {
         memory_cleanse(owned, owned_len);
         free(owned);
@@ -566,6 +603,7 @@ void rpc_http_rest_dispatch(
         .via_unix_socket = conn->is_unix_socket,
         .unix_socket_path = socket_path,
         .last_event_id = headers.last_event_id,
+        .if_none_match = headers.inm,
     };
     if (rest_authorize(conn, context, peer, &headers, &req))
         rest_dispatch_body(conn, context, &req, &headers, tmo_slot, span);
