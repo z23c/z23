@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+bool rpc_http_cookie_forbidden(void);
 void rpc_http_auth_configure(const char *rpc_user, const char *rpc_password,
                              const char *datadir, uint16_t port);
 bool rpc_http_auth_check(const char *auth_header);

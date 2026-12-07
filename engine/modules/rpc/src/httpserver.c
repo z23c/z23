@@ -117,10 +117,21 @@ static pthread_t g_worker_threads[RPC_HTTP_WORKERS + RPC_HTTP_FAST_WORKERS];
 static size_t g_workers_started = 0;
 
 static _Atomic bool g_tls_forbidden;
+static _Atomic bool g_cookie_forbidden;
 
 void rpc_http_forbid_tls(bool forbid)
 {
     atomic_store(&g_tls_forbidden, forbid);
+}
+
+void rpc_http_forbid_cookie(bool forbid)
+{
+    atomic_store(&g_cookie_forbidden, forbid);
+}
+
+bool rpc_http_cookie_forbidden(void)
+{
+    return atomic_load(&g_cookie_forbidden);
 }
 
 static char g_tls_bind[PLATFORM_IPV6_ADDRESS_TEXT_SIZE];

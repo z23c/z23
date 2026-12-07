@@ -166,6 +166,7 @@ static bool boot_rpc_http_start(void *ctx)
     /* The RPC TLS listener binds every interface; the loopback listener is the
      * only one a private-listeners node keeps. */
     rpc_http_forbid_tls(svc->app_ctx->private_listeners);
+    rpc_http_forbid_cookie(svc->app_ctx->rpc_no_cookie);
     if (!rpc_http_set_tls_bind(svc->app_ctx->p2p_bind_address))
         LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",
                  svc->app_ctx->p2p_bind_address);
@@ -257,7 +258,7 @@ void boot_configure_frontend_rpc(struct boot_svc_ctx *svc)
 
     char cookie_path[1024], cookie[256] = "";
     snprintf(cookie_path, sizeof(cookie_path), "%s/.cookie", svc->datadir);
-    FILE *cf = fopen(cookie_path, "r");
+    FILE *cf = svc->app_ctx->rpc_no_cookie ? NULL : fopen(cookie_path, "r");
     if (cf) {
         size_t n = fread(cookie, 1, sizeof(cookie) - 1, cf);
         fclose(cf);

@@ -72,6 +72,7 @@ struct app_context {
     int fs_port;
     const char *rpc_user;
     const char *rpc_password;
+    bool rpc_no_cookie;
     bool listen;
     bool tx_index;
     bool checkpoints_enabled;

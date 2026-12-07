@@ -30,6 +30,22 @@ printf 'user = "%s"\n' "$(cat "$DATADIR/.cookie")" |
   curl --config - http://127.0.0.1:18232/api/v1/contrib/status
 ```
 
+## Run without an RPC cookie
+
+Start the node with `z23 start -nocookie` or set `nocookie=1` in the data
+directory's `z23.conf`. The node removes any stale `.cookie` it can unlink
+and skips cookie generation and the rotation thread.
+
+```sh
+curl --unix-socket "$HOME/.zclassic-c23/api.sock" http://localhost/api/v1
+curl http://127.0.0.1:18232/api/v1
+```
+
+For delegated TCP access, mint a [Bearer capability](#delegated-bearer-capabilities)
+over `api.sock`. Legacy JSON-RPC on `POST /` returns 401 unless both
+`-rpcuser` and `-rpcpassword` are explicitly set. Static credentials keep
+Basic auth available without a cookie.
+
 ## Discovery and commands
 
 ```sh

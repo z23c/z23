@@ -176,8 +176,9 @@ static bool rest_literal_host(const char *host)
 static bool rest_tcp_guard(struct rpc_conn *conn, const struct rest_headers *headers,
                            const char *version)
 {
-    bool host_ok = headers->seen_fields & REST_HOST
-        ? rest_literal_host(headers->host) : strcmp(version, "HTTP/1.0") == 0;
+    (void)version;
+    bool host_ok = (headers->seen_fields & REST_HOST) != 0 &&
+                   rest_literal_host(headers->host);
     if (!host_ok) {
         rest_refuse(conn, 421, "Misdirected Request", "DNS_REBINDING_BLOCKED",
                     "Host header must be literal 127.0.0.1 or [::1]");

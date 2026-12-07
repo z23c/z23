@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * flags — the CLOSED catalog of every runtime/build/test flag and Makefile
+ * Node boolean options use Z23_NODE_BOOL_FLAG. Z23_FLAG is the catalog of
+ * every runtime/build/test flag and Makefile
  * variable this tree reads out of its process environment. A name that is
  * not written down here is not a flag: `check-flag-registry` refuses a
  * `getenv("ZCL_...")` call or a shell/Makefile `${ZCL_...}` read whose name
@@ -64,6 +65,11 @@
  * row in the same commit — a row with no remaining read site fails the gate
  * (shrink-only registry).
  */
+
+#ifdef Z23_NODE_BOOL_FLAG
+Z23_NODE_BOOL_FLAG(rpc_no_cookie, "-nocookie", false,
+                   "Disable RPC cookie generation and rotation")
+#endif
 
 Z23_FLAG("ZCL_2NODE_A_BASE", "env_build", "39090", "-",
           "node A port quad base (p2p, rpc, fs, https) for make test-two-node-peer-tip; 39070 stays reserved for the stopwatch peer fixture; first use tools/scripts/two_node_peer_tip.sh:auto")

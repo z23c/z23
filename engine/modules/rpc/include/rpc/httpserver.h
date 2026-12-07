@@ -99,6 +99,10 @@ bool rpc_http_tls_active(void);
  * request. Call before rpc_http_start; the setting holds until changed. */
 void rpc_http_forbid_tls(bool forbid);
 
+/* Disables cookie generation and rotation. Basic auth requires explicit
+ * credentials in this mode. Call before rpc_http_start; holds until changed. */
+void rpc_http_forbid_cookie(bool forbid);
+
 /* Sets the literal IPv4 or IPv6 address the optional TLS listener binds, from
  * -bind. NULL or empty keeps every IPv4 interface. Returns false, changing
  * nothing, when the text is not a literal address. Call before rpc_http_start;

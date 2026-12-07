@@ -28,6 +28,7 @@ static char g_rpc_password_prev[128];
 static char g_cookie_file[1024];
 static char g_rpc_port_file[1024];
 static bool g_auth_required = false;
+static bool g_auth_denied = false;
 static bool g_cookie_mode = false;
 static pthread_mutex_t g_cookie_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_cookie_rotate_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -99,6 +100,7 @@ static bool rpc_auth_password_matches(const unsigned char *decoded, size_t dlen,
 
 bool rpc_http_auth_check(const char *auth_header)
 {
+    if (g_auth_denied) return false;
     if (!g_auth_required) return true;
     if (!auth_header) return false;
 
@@ -238,9 +240,23 @@ int rpc_http_cookie_rotate_sec(void)
     return g_cookie_rotate_sec;
 }
 
+static void rpc_cookie_remove_stale(const char *datadir)
+{
+    char path[sizeof(g_cookie_file)];
+    int len = snprintf(path, sizeof(path), "%s/.cookie", datadir);
+    if (len < 0 || (size_t)len >= sizeof(path)) {
+        fprintf(stderr, "RPC cookie removal failed: data directory path too long\n");
+        return;
+    }
+    if (!platform_private_file_unlink_missing_ok(path))
+        fprintf(stderr, "RPC cookie removal failed: cannot remove %s (errno %d)\n",
+                path, errno);
+}
+
 void rpc_http_auth_configure(const char *rpc_user, const char *rpc_password,
                              const char *datadir, uint16_t port)
 {
+    bool forbid_cookie = rpc_http_cookie_forbidden();
     pthread_mutex_lock(&g_cookie_mutex);
     g_rpc_user[0] = '\0';
     g_rpc_password[0] = '\0';
@@ -248,14 +264,17 @@ void rpc_http_auth_configure(const char *rpc_user, const char *rpc_password,
     g_cookie_file[0] = '\0';
     g_rpc_port_file[0] = '\0';
     g_auth_required = false;
+    g_auth_denied = forbid_cookie && !(rpc_user && rpc_password);
     g_cookie_mode = false;
 
+    if (forbid_cookie && datadir && *datadir)
+        rpc_cookie_remove_stale(datadir);
     if (rpc_user && rpc_password) {
         snprintf(g_rpc_user, sizeof(g_rpc_user), "%s", rpc_user);
         snprintf(g_rpc_password, sizeof(g_rpc_password), "%s",
                  rpc_password);
         g_auth_required = true;
-    } else if (datadir) {
+    } else if (datadir && !forbid_cookie) {
         snprintf(g_rpc_user, sizeof(g_rpc_user), "__cookie__");
         uint64_t r1 = GetRand(UINT64_MAX);
         uint64_t r2 = GetRand(UINT64_MAX);
@@ -331,6 +350,7 @@ void rpc_http_auth_stop(void)
         g_rpc_port_file[0] = '\0';
     }
     g_auth_required = false;
+    g_auth_denied = false;
     g_cookie_mode = false;
     memory_cleanse(g_rpc_user, sizeof(g_rpc_user));
     memory_cleanse(g_rpc_password, sizeof(g_rpc_password));

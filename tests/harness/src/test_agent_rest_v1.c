@@ -13,8 +13,8 @@
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 
-#if !defined(_WIN32)
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/un.h>
 #endif
 
@@ -697,14 +697,81 @@ static int rest_cap_attenuation(struct rest_client *client)
     return failures;
 }
 
-int test_agent_rest_api(void)
+#if !defined(_WIN32)
+static int rest_no_cookie_cap(struct rest_client *client)
+{
+    int failures = 0;
+    char path[108];
+    struct json_value answer = {0};
+    TEST_CASE("nocookie keeps Unix peer credentials and delegated TCP writes") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "principal"), "peercred"));
+        ASSERT_EQ(rest_public(client, "POST", AUTH_MINT,
+            "{\"caps\":[\"commons_write\"],\"path_prefix\":\"/api/v1/board\"}"), 201);
+        ASSERT(rest_parse(client, &answer));
+        const char *token = json_get_str(json_get(&answer, "token"));
+        ASSERT(token && strncmp(token, "zcap1_", 6) == 0);
+        rest_set_bearer(client, token);
+        client->unix_path = NULL;
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 201);
+        ASSERT(strstr(client->body, "\"principal\":\"zcap\""));
+    } TEST_END
+    client->unix_path = NULL;
+    memory_cleanse(client->auth, sizeof(client->auth));
+    json_cleanse_strings(&answer);
+    json_free(&answer);
+    return failures;
+}
+#endif
+
+static int rest_no_cookie(struct rest_client *client, const struct rpc_table *table,
+                          const char *dir)
+{
+    int failures = 0;
+    char path[4096 + sizeof("/.cookie")];
+    snprintf(path, sizeof(path), "%s/.cookie", dir);
+    bool started = false;
+    struct stat info;
+    struct json_value answer = {0};
+    const char *legacy = "{\"method\":\"agent_rest_legacy\",\"params\":[],\"id\":1}";
+    rpc_http_forbid_cookie(true);
+    TEST_CASE("nocookie disables TCP Basic auth and keeps public discovery") {
+        started = rpc_http_start(table, client->port, NULL, NULL, dir);
+        ASSERT(started);
+        ASSERT(stat(path, &info) == -1 && errno == ENOENT);
+        ASSERT_EQ(rest_public(client, "POST", "/", legacy), 401);
+        client->extra_headers = "Authorization: Basic Og==\r\n";
+        ASSERT_EQ(rest_public(client, "POST", "/", legacy), 401);
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 401);
+        client->extra_headers = NULL;
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        ASSERT(rest_parse(client, &answer));
+        ASSERT(rest_string(json_get(&answer, "principal"), "public"));
+        failures += rest_browser_guards(client);
+#if !defined(_WIN32)
+        failures += rest_no_cookie_cap(client);
+#endif
+        rpc_http_cookie_rotate();
+        ASSERT(stat(path, &info) == -1 && errno == ENOENT);
+    } TEST_END
+    client->extra_headers = NULL;
+    if (started) rpc_http_stop();
+    rpc_http_forbid_cookie(false);
+    json_free(&answer);
+    return failures;
+}
+
+int test_agent_rest_v1(void)
 {
     int failures = rest_loopback();
     char dir[4096];
 #if defined(_WIN32)
-    if (!test_mkdtemp(dir, sizeof(dir), "agent_rest_api")) return failures + 1;
+    if (!test_mkdtemp(dir, sizeof(dir), "agent_rest_v1")) return failures + 1;
 #else
-    if (!test_mksockdir(dir, sizeof(dir), "agent_rest_api", sizeof("api.sock") - 1))
+    if (!test_mksockdir(dir, sizeof(dir), "agent_rest_v1", sizeof("api.sock") - 1))
         return failures + 1;
 #endif
 #ifdef _WIN32
@@ -737,6 +804,7 @@ int test_agent_rest_api(void)
         ASSERT(rpc_table_append(&table, &chain));
         set_rpc_warmup_finished();
         rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
+        failures += rest_no_cookie(&client, &table, dir);
 #if !defined(_WIN32)
         ASSERT(rest_stale_socket(dir));
 #endif
