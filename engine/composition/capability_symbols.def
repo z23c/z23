@@ -1102,6 +1102,9 @@ ZCL_CAPABILITY_SYMBOL("llround", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("localtime", CAP_HARMLESS,
     "Formats a time value the caller supplied. Reading the clock is "
     "CAP_CLOCK.")
+ZCL_CAPABILITY_SYMBOL("localtime_r", CAP_HARMLESS,
+    "Reentrant spelling of localtime: formats a time value the caller "
+    "supplied. Reading the clock is CAP_CLOCK.")
 ZCL_CAPABILITY_SYMBOL("log", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("log10", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("log1p", CAP_HARMLESS, "")
