@@ -3899,6 +3899,7 @@ AGENT_IMPACT_RULE("tools/contrib_inbox.c|tools/contrib_inbox_internal.h|tools/co
 /* The shareable volunteer impact card: the pure-ASCII/Markdown formatter
  * and its contract group. */
 AGENT_IMPACT_RULE("tools/command/native_contrib_card.c|tools/command/native_contrib_card.c.capabilities.def|tools/command/native_contrib_card.h|tests/harness/src/test_contrib_card.c|tests/harness/src/test_contrib_card.c.capabilities.def", "contrib_card")
+AGENT_IMPACT_RULE("tools/command/native_contrib_role_market.c|tools/command/native_contrib_role_market.c.capabilities.def|tools/command/native_contrib_role_market.h|tests/harness/src/test_contrib_role_market.c|tests/harness/src/test_contrib_role_market.c.capabilities.def", "contrib_role_market")
 /* Pre-packed volunteer context brief: one owned hunk, its pin, and the
  * focused verify command. */
 AGENT_IMPACT_RULE("tools/command/native_dev_contrib_brief.c|tools/command/native_dev_contrib_brief.c.capabilities.def|tools/command/native_dev_contrib_brief.h|tests/harness/src/test_contrib_brief.c|tests/harness/src/test_contrib_brief.c.capabilities.def", "contrib_brief")
