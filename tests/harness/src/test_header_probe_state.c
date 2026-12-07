@@ -18,6 +18,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int hps_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int hps_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define HPS_CHECK(name, expr) do {                       \
     printf("header_probe_state: %s... ", (name));        \
     if ((expr)) printf("OK\n");                          \
@@ -81,14 +100,14 @@ bool hp_conf_write(struct hp_conf *c, const char *text)
     bool ok = fputs(text, f) >= 0;
     ok = (fclose(f) == 0) && ok;
     ok = ok && chmod(c->path, 0600) == 0;
-    ok = ok && setenv("ZCL_LEGACY_ORACLE_CONF", c->path, 1) == 0;
+    ok = ok && hps_setenv("ZCL_LEGACY_ORACLE_CONF", c->path) == 0;
     c->set = ok;
     return ok;
 }
 
 void hp_conf_drop(struct hp_conf *c)
 {
-    (void)unsetenv("ZCL_LEGACY_ORACLE_CONF");
+    (void)hps_unsetenv("ZCL_LEGACY_ORACLE_CONF");
     if (c->path[0]) (void)unlink(c->path);
     if (c->dir[0]) (void)rmdir(c->dir);
     c->set = false;
@@ -296,7 +315,7 @@ static int hp_state_credential_rules(const struct chain_params *params)
     hp_conf_drop(&conf);
 
     /* The conf now names a missing file: a half-supplied pair is refused. */
-    (void)setenv("ZCL_LEGACY_ORACLE_CONF", "/nonexistent/header_probe.conf", 1);
+    (void)hps_setenv("ZCL_LEGACY_ORACLE_CONF", "/nonexistent/header_probe.conf");
     struct zcl_result r = header_probe_init(&user_only, &dummy, params);
     HPS_CHECK("user only without a conf is refused with code -1",
               !r.ok && r.code == -1 && !header_probe_oracle_configured() &&
@@ -311,7 +330,7 @@ static int hp_state_credential_rules(const struct chain_params *params)
     HPS_CHECK("a full pair needs no conf",
               header_probe_init(&both, &dummy, params).ok &&
               header_probe_oracle_configured());
-    (void)unsetenv("ZCL_LEGACY_ORACLE_CONF");
+    (void)hps_unsetenv("ZCL_LEGACY_ORACLE_CONF");
     header_probe_reset_for_test();
     return failures;
 }

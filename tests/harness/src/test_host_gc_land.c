@@ -40,6 +40,25 @@
 #include <time.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int hgl_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int hgl_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 enum { HGL_PATH = 600, HGL_OUT = 4096, HGL_OLD_HOURS = 300, HGL_COPIES = 5 };
 
 static const char *const hgl_names[HGL_COPIES] = { "held", "fly", "done",
@@ -181,7 +200,7 @@ static bool hgl_state(struct hgl_fix *f)
 {
     char root[HGL_PATH];
     if (!hgl_path(f->xdg, f->tmp, "xdg") || mkdir(f->xdg, 0700) != 0 ||
-        setenv("XDG_STATE_HOME", f->xdg, 1) != 0 ||
+        hgl_setenv("XDG_STATE_HOME", f->xdg) != 0 ||
         !platform_state_root(root, sizeof(root)) ||
         !hgl_path(f->land, root, "land") || !hgl_path(f->pool, root, "land-remote"))
         return false;
@@ -318,8 +337,8 @@ static int hgl_verb_tests(const struct hgl_fix *f)
         (void)snprintf(keep_home, sizeof(keep_home), "%s", saved_home);
     if (saved_proc)
         (void)snprintf(keep_proc, sizeof(keep_proc), "%s", saved_proc);
-    (void)setenv("HOME", f->tmp, 1);
-    (void)setenv("ZCL_HOST_GC_PROC", f->proc, 1);
+    (void)hgl_setenv("HOME", f->tmp);
+    (void)hgl_setenv("ZCL_HOST_GC_PROC", f->proc);
 
     TEST("host gc land: explicit roots alone still leave the pool out") {
         ASSERT(hgl_verb(f, false, &reply));
@@ -348,13 +367,13 @@ static int hgl_verb_tests(const struct hgl_fix *f)
     }
 _test_next:;
     if (saved_home)
-        (void)setenv("HOME", keep_home, 1);
+        (void)hgl_setenv("HOME", keep_home);
     else
-        (void)unsetenv("HOME");
+        (void)hgl_unsetenv("HOME");
     if (saved_proc)
-        (void)setenv("ZCL_HOST_GC_PROC", keep_proc, 1);
+        (void)hgl_setenv("ZCL_HOST_GC_PROC", keep_proc);
     else
-        (void)unsetenv("ZCL_HOST_GC_PROC");
+        (void)hgl_unsetenv("ZCL_HOST_GC_PROC");
     return failures;
 }
 
@@ -477,9 +496,9 @@ int test_host_gc_land(void)
     failures += hgl_torn_tests(&f);
 _test_next:;
     if (saved)
-        (void)setenv("XDG_STATE_HOME", keep, 1);
+        (void)hgl_setenv("XDG_STATE_HOME", keep);
     else
-        (void)unsetenv("XDG_STATE_HOME");
+        (void)hgl_unsetenv("XDG_STATE_HOME");
     if (f.tmp[0])
         (void)test_rm_rf_recursive(f.tmp);
     if (failures == 0)

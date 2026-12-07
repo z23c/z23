@@ -38,6 +38,25 @@
 #include <string.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int wnd_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int wnd_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define WNT_UNIT ((int64_t)100000000)
 #define WNT_NOTE_HEIGHT 100
 #define WNT_TIP 200
@@ -113,13 +132,13 @@ static bool wnt_restore(struct wnt *f)
     if (!mnemonic_from_entropy(entropy, sizeof(entropy), phrase,
                                sizeof(phrase)))
         return false;
-    setenv("ZCL_ALLOW_PLAINTEXT_WALLET", "1", 1);
+    wnd_setenv("ZCL_ALLOW_PLAINTEXT_WALLET", "1");
     struct wallet_recovery_request req = {
         .phrase = phrase, .datadir = f->dir, .dry_run = false };
     struct wallet_recovery_report rep;
     struct zcl_result r = wallet_recovery_run(&req, &rep);
     memory_cleanse(phrase, sizeof(phrase));
-    unsetenv("ZCL_ALLOW_PLAINTEXT_WALLET");
+    wnd_unsetenv("ZCL_ALLOW_PLAINTEXT_WALLET");
     if (!r.ok)
         return false;
     f->tbl = zcl_calloc(1, sizeof(*f->tbl), "wnt_rpc_table");

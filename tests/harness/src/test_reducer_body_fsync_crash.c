@@ -67,6 +67,25 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int rbf_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int rbf_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define BFC_N_COMMITS 12   /* golden target: heights 1..12               */
 #define BFC_KILL_AFTER 10  /* crasher commits 1..10, then dies mid-scope */
 #define BFC_FLUSH_AT 8     /* round flush with interval 8 (the default)  */
@@ -495,7 +514,7 @@ int test_reducer_body_fsync_crash(void);
 int test_reducer_body_fsync_crash(void)
 {
     int failures = 0;
-    setenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL", "8", 1);
+    rbf_setenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL", "8");
 
     char dirG[512], dirA[512], dirB[512];
     test_make_tmpdir(dirG, sizeof(dirG), "bfcrash", "g");
@@ -518,7 +537,7 @@ int test_reducer_body_fsync_crash(void)
      * power loss); the resumer detects + repairs the bounded lag. */
     failures += bfc_crash_cycle(dirB, golden_netdir, true);
 
-    unsetenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL");
+    rbf_unsetenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL");
     SetDataDir("");
     ClearDataDirCache();
     chain_params_select(CHAIN_MAIN);

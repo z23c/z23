@@ -17,6 +17,60 @@
 #include <string.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int sls_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int sls_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *sls_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
+
 #define SLO_CHECK(name_, expr_) do {                                      \
     printf("slo_ledger_summary: %s... ", (name_));                         \
     if (expr_)                                                             \
@@ -78,7 +132,7 @@ static bool with_fixture_path(char *dir, size_t dir_cap,
     if (dir_cap < sizeof("/tmp/z23-slo-test.XXXXXX"))
         return false;
     strcpy(dir, "/tmp/z23-slo-test.XXXXXX");
-    if (!mkdtemp(dir))
+    if (!sls_mkdtemp(dir))
         return false;
     return snprintf(path, path_cap, "%s/uptime-ledger.jsonl", dir) <
            (int)path_cap;
@@ -139,7 +193,7 @@ static bool native_default_invocation_is_bounded(void)
     char dir[64], path[128];
     if (!with_fixture_path(dir, sizeof(dir), path, sizeof(path)))
         return false;
-    if (setenv("ZCL_SLO_LEDGER_DIR", dir, 1) != 0) {
+    if (sls_setenv("ZCL_SLO_LEDGER_DIR", dir) != 0) {
         rmdir(dir);
         return false;
     }
@@ -152,7 +206,7 @@ static bool native_default_invocation_is_bounded(void)
     size_t n = 0;
     bool ok = ops_slo_default_invocation_runs(reg, spec, output,
         sizeof(output), &exit_code, &n);
-    unsetenv("ZCL_SLO_LEDGER_DIR");
+    sls_unsetenv("ZCL_SLO_LEDGER_DIR");
     rmdir(dir);
 
     struct json_value result;

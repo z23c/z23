@@ -13,8 +13,63 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int dpr_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int dpr_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *dpr_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 static bool engine_save_env(struct fixture_env saved[], const char *const names[],
                             size_t count)
@@ -36,25 +91,25 @@ static int check_armed(void)
     int failures = 0;
     if (!engine_save_env(saved, names, 3)) return 1;
     TEST("each rootless engine opt-in independently arms confinement") {
-        for (size_t i = 0; i < 3; ++i) ASSERT_EQ(unsetenv(names[i]), 0);
+        for (size_t i = 0; i < 3; ++i) ASSERT_EQ(dpr_unsetenv(names[i]), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(setenv(names[0], "1", 1), 0);
+        ASSERT_EQ(dpr_setenv(names[0], "1"), 0);
         ASSERT(zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(unsetenv(names[0]), 0);
-        ASSERT_EQ(setenv(names[1], "/fixture/warm", 1), 0);
+        ASSERT_EQ(dpr_unsetenv(names[0]), 0);
+        ASSERT_EQ(dpr_setenv(names[1], "/fixture/warm"), 0);
         ASSERT(zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(unsetenv(names[1]), 0);
-        ASSERT_EQ(setenv(names[2], "/fixture/mmr", 1), 0);
+        ASSERT_EQ(dpr_unsetenv(names[1]), 0);
+        ASSERT_EQ(dpr_setenv(names[2], "/fixture/mmr"), 0);
         ASSERT(zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(unsetenv(names[2]), 0);
-        ASSERT_EQ(setenv(names[0], "0", 1), 0);
+        ASSERT_EQ(dpr_unsetenv(names[2]), 0);
+        ASSERT_EQ(dpr_setenv(names[0], "0"), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(setenv(names[0], "true", 1), 0);
+        ASSERT_EQ(dpr_setenv(names[0], "true"), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(unsetenv(names[0]), 0);
-        ASSERT_EQ(setenv(names[1], "", 1), 0);
+        ASSERT_EQ(dpr_unsetenv(names[0]), 0);
+        ASSERT_EQ(dpr_setenv(names[1], ""), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
-        ASSERT_EQ(setenv(names[2], "", 1), 0);
+        ASSERT_EQ(dpr_setenv(names[2], ""), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
         PASS();
     }
@@ -83,13 +138,13 @@ static bool engine_make_tmpdir(char *base, size_t cap)
     if (getcwd(cwd, sizeof(cwd)) && engine_non_shm_dir(cwd, root) &&
         (mkdir("test-tmp", 0700) == 0 || errno == EEXIST)) {
         int n = snprintf(base, cap, "%s/test-tmp/dev_proof_rootless_engine_XXXXXX", root);
-        if (n >= 0 && (size_t)n < cap && mkdtemp(base) != NULL) return true;
+        if (n >= 0 && (size_t)n < cap && dpr_mkdtemp(base) != NULL) return true;
     }
     if (!engine_non_shm_dir(getenv("TMPDIR"), root) && !engine_non_shm_dir(P_tmpdir, root))
         return false;
     int n = snprintf(base, cap, "%s/z23_dev_proof_rootless_engine_XXXXXX", root);
     if (n < 0 || (size_t)n >= cap) { base[0] = 0; return false; }
-    return mkdtemp(base) != NULL;
+    return dpr_mkdtemp(base) != NULL;
 }
 
 struct engine_fixture {
@@ -299,7 +354,7 @@ static int check_child_zcc_dir(void)
         ASSERT(n > 0 && (size_t)n < sizeof(denied));
         n = snprintf(probe, sizeof(probe), "%s/vendor/probe", expected);
         ASSERT(n > 0 && (size_t)n < sizeof(probe));
-        ASSERT_EQ(setenv("ZCC_DIR", denied, 1), 0);
+        ASSERT_EQ(dpr_setenv("ZCC_DIR", denied), 0);
         if (zcl_dev_proof_rootless_available()) {
             const char *argv[] = {"/bin/sh", "-ec",
                 "LC_ALL=C; export LC_ALL\n"
@@ -369,7 +424,7 @@ static bool landing_rejects_warm_log(const char *root, const char *logs,
 {
     struct zcl_dev_rootless_engine_policy policy;
     char why[256];
-    return setenv("ZCL_DEV_PROOF_WARM_STORE", logs, 1) == 0 &&
+    return dpr_setenv("ZCL_DEV_PROOF_WARM_STORE", logs) == 0 &&
         !zcl_dev_rootless_build_policy(root, logs, root, state, &policy, why, sizeof(why));
 }
 
@@ -432,23 +487,23 @@ static int check_landing_original_plan(bool production_state)
         snprintf(config, sizeof(config), "%s/.config", home);
         snprintf(disk, sizeof(disk), "%s/disk.raw", home);
         snprintf(index, sizeof(index), "%s/.git/worktrees/wt/index", gitdir);
-        ASSERT_EQ(setenv(names[4], "1", 1), 0);
+        ASSERT_EQ(dpr_setenv(names[4], "1"), 0);
         ASSERT(zcl_devloop_process_run(dirs[LAND], git, 5000, &init));
         if (init.exit_code) fprintf(stderr, "%s", init.output);
         ASSERT_EQ(init.exit_code, 0);
-        ASSERT_EQ(setenv("HOME", home, 1), 0);
-        ASSERT_EQ(setenv("XDG_CONFIG_HOME", config, 1), 0);
-        ASSERT_EQ(unsetenv("GIT_CONFIG_GLOBAL"), 0);
+        ASSERT_EQ(dpr_setenv("HOME", home), 0);
+        ASSERT_EQ(dpr_setenv("XDG_CONFIG_HOME", config), 0);
+        ASSERT_EQ(dpr_unsetenv("GIT_CONFIG_GLOBAL"), 0);
         const char *const files[] = {queue, lock, warm, vmmr, disk};
         ASSERT(landing_protected_files(files, sizeof(files) / sizeof(files[0])));
         ASSERT(landing_makefile(source));
-        ASSERT_EQ(setenv(names[0], "1", 1), 0);
-        ASSERT_EQ(setenv(names[2], dirs[VMMR], 1), 0);
-        if (production_state) ASSERT_EQ(setenv(names[3], base, 1), 0);
-        ASSERT_EQ(setenv("ZCL_TEST_FREEBSD_RELEASE_DISK", disk, 1), 0);
+        ASSERT_EQ(dpr_setenv(names[0], "1"), 0);
+        ASSERT_EQ(dpr_setenv(names[2], dirs[VMMR]), 0);
+        if (production_state) ASSERT_EQ(dpr_setenv(names[3], base), 0);
+        ASSERT_EQ(dpr_setenv("ZCL_TEST_FREEBSD_RELEASE_DISK", disk), 0);
         const char *state = dirs[production_state ? PROOF : STATE_DIR];
         ASSERT(landing_rejects_warm_log(gitdir, dirs[LOGS_DIR], state));
-        ASSERT_EQ(setenv(names[1], dirs[WARM], 1), 0);
+        ASSERT_EQ(dpr_setenv(names[1], dirs[WARM]), 0);
         const char *argv[] = {"/bin/sh", "-c",
             "LC_ALL=C; export LC_ALL\n"
             "case $TMPDIR in \"$PWD\"|\"$PWD\"/*) exit 29;; esac\n"
@@ -506,8 +561,8 @@ static int check_exact_child(bool wrapper)
         char why[256], log[PATH_MAX + 64];
         ASSERT(engine_make_tmpdir(base, sizeof(base)));
         ASSERT(engine_fixture_open(&fx, base));
-        ASSERT_EQ(setenv("ZCL_DEV_PROOF_WARM_STORE", fx.protected_dir[1], 1), 0);
-        ASSERT_EQ(setenv("ZCL_DEV_PROOF_VERDICT_MMR", fx.protected_dir[2], 1), 0);
+        ASSERT_EQ(dpr_setenv("ZCL_DEV_PROOF_WARM_STORE", fx.protected_dir[1]), 0);
+        ASSERT_EQ(dpr_setenv("ZCL_DEV_PROOF_VERDICT_MMR", fx.protected_dir[2]), 0);
         ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
         snprintf(log, sizeof(log), "%s/child.log", fx.dir[LOGS]);
         executable = open("/bin/sh", O_RDONLY);
@@ -566,8 +621,8 @@ static int engine_checks_with_private_state(void)
         snprintf(dev, sizeof(dev), "%s/dev", z23);
         snprintf(home, sizeof(home), "%s/home", base);
         if (mkdir(z23, 0700) == 0 && mkdir(dev, 0700) == 0 &&
-            mkdir(home, 0700) == 0 && setenv("HOME", home, 1) == 0 &&
-            setenv("XDG_STATE_HOME", base, 1) == 0) {
+            mkdir(home, 0700) == 0 && dpr_setenv("HOME", home) == 0 &&
+            dpr_setenv("XDG_STATE_HOME", base) == 0) {
             failures = check_armed() + check_policy() + check_exact_child_refusal();
 #if defined(__linux__)
             failures += check_child_temp();
