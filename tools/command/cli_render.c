@@ -3070,6 +3070,15 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
+static bool render_api(struct buf *b, const struct zcl_cli_render_env *env,
+                       const struct json_value *root, const char *command_path)
+{
+    if (b->overflow || b->len > 0)
+        return false;
+    b->len = zcl_cli_render_api(root, command_path, env, b->p, b->cap);
+    return b->len > 0;
+}
+
 size_t zcl_cli_render_wallet_words(const char *phrase, int width, char *out, size_t cap)
 {
     if (!phrase || !out || !cap) return 0;
@@ -3143,6 +3152,8 @@ static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
         return render_wallet_setup(b, env, json_get(root, "data"));
     if (render_guide_or_wiki(b, env, root, command_path)) return true;
     if (render_enrol(b, env, root, command_path))
+        return true;
+    if (render_api(b, env, root, command_path))
         return true;
     recipe_fn recipe = recipe_for(command_path);
     if (recipe) {

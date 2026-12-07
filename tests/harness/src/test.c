@@ -2056,6 +2056,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_log_level();
     *failures += test_operator_ux();
     *failures += test_cli_render();
+    *failures += test_cli_render_rest();
     *failures += test_service_state();
     *failures += test_service_state_driver();
     *failures += test_clock();

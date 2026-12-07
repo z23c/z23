@@ -111,6 +111,15 @@ size_t zcl_cli_render_enrol(const struct json_value *root,
                             const struct zcl_cli_render_env *env,
                             char *out, size_t cap);
 
+/* Render an ops.api (z23 api) reply card for a human terminal: request
+ * line, then the body as readable rows. Returns 0 when the command or
+ * shape is not rendered, or the buffer is short (caller prints the
+ * canonical JSON). */
+size_t zcl_cli_render_api(const struct json_value *root,
+                          const char *command_path,
+                          const struct zcl_cli_render_env *env,
+                          char *out, size_t cap);
+
 /* Render a successful result summary or return 0 for canonical JSON. */
 size_t zcl_cli_render_fallback(const struct json_value *root,
                                const char *command_path,

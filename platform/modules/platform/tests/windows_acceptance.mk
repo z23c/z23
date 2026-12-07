@@ -146,6 +146,7 @@ ZCL_WINDOWS_ACCEPTANCE_cli_render_env_SOURCES := \
 	tools/command/cli_render_bundle_handoff.c \
 	tools/command/cli_render_contrib.c \
     tools/command/cli_render_enrol.c \
+    tools/command/cli_render_api.c \
     tools/command/cli_render_fallback.c \
     tools/command/cli_render_status.c \
 	platform/modules/json/src/json.c \
