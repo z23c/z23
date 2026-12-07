@@ -13,7 +13,7 @@
 
 static const char *const zw_phrase_methods[] = {
     "", "z_getphraseinfo", "z_getrecoveryphrase", "z_restorefromphrase",
-    "walletlock", "walletunlock", "walletencrypt"
+    "walletlock", "walletunlock", "walletencrypt", "backupwallet", "walletbackupnow"
 };
 static const char *const zw_legacy_pass_methods[] = {"walletpassphrase", "encryptwallet"};
 
@@ -415,7 +415,7 @@ enum zw_err zw_rpc_inventory_read(struct zw_rpc *r, const char *method, const ch
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e)
 {
-    if (method_in(method, zw_phrase_methods + ZW_PHRASE_SHOW, ZW_LOCK_ENCRYPT - ZW_PHRASE_SHOW + 1) ||
+    if (method_in(method, zw_phrase_methods + ZW_PHRASE_SHOW, ZW_BACKUP_MANAGED - ZW_PHRASE_SHOW + 1) ||
         method_in(method, zw_legacy_pass_methods, 2)) {
         set_err(e, ZW_ERR_RPC, 0, "Use the wallet's security controls");
         return ZW_ERR_RPC;
@@ -438,29 +438,22 @@ enum zw_err zw_rpc_call_init(struct zw_rpc *r, const char *method, const char *p
     return zw_rpc_call(r, method, params_json, result, e);
 }
 
-static void zw_backup_add_funded(struct zw_backup_coverage *c, const struct zw_balances *b, const char *addr)
+static bool zw_backup_read_info(struct zw_result *out, struct json_value *v)
 {
-    if (!zw_backup_balance(b, addr)) return;
-    for (size_t i = 0; i < c->n; i++)
-        if (!strcmp(c->addresses[i], addr)) return;
-    if (c->n == ZW_BACKUP_FUNDED) c->more = true;
-    else zw_copy(c->addresses[c->n++], sizeof(c->addresses[0]), addr);
-}
-
-static bool zw_backup_read_info(struct zw_result *out, const struct json_value *v, const struct zw_balances *b)
-{
-    const struct json_value *a = json_get(v, "available"), *n = json_get(v, "not_covered");
+    const struct json_value *a = json_get(v, "available");
+    struct json_value *n = json_get_mut(v, "not_covered");
     if (!a || a->type != JSON_BOOL || !n || n->type != JSON_ARR) return false;
     out->phrase_available = json_get_bool(a);
     for (size_t i = 0; i < json_size(n); i++) {
         const char *addr = json_get_str(json_at(n, i));
         if (!addr || !*addr) return false;
-        zw_backup_add_funded(&out->phrase_coverage, b, addr);
     }
+    out->phrase_uncovered = *n;
+    json_init(n);
     return true;
 }
 
-static bool zw_backup_read_result(struct zw_result *out, const struct json_value *v,
+static bool zw_backup_read_result(struct zw_result *out, struct json_value *v,
                                   const struct zw_phrase_job *job)
 {
     if (job->op == ZW_PHRASE_RESTORE) {
@@ -472,7 +465,7 @@ static bool zw_backup_read_result(struct zw_result *out, const struct json_value
     if (!fp || (*fp ? !zw_backup_fingerprint(fp) : job->op != ZW_PHRASE_INFO)) return false;
     zw_copy(out->phrase_fingerprint, sizeof(out->phrase_fingerprint), fp);
     if (job->op == ZW_PHRASE_INFO)
-        return zw_backup_read_info(out, v, &job->balances) && (!out->phrase_available || *fp);
+        return zw_backup_read_info(out, v) && (!out->phrase_available || *fp);
     const char *text = json_get_str(json_get(v, "phrase"));
     if (!text || !*text) return false;
     size_t len = strlen(text);
@@ -481,8 +474,30 @@ static bool zw_backup_read_result(struct zw_result *out, const struct json_value
     return true;
 }
 
+static void zw_backup_file_exchange(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out)
+{
+    bool managed = job->op == ZW_BACKUP_MANAGED;
+    struct json_value v = {0};
+    uint32_t deadline = r->deadline_ms;
+    r->deadline_ms = 60000;
+    out->err = exchange_sensitive(r, zw_phrase_methods[job->op], managed ? "[]" : job->params, &v, &out->rpc, true);
+    r->deadline_ms = deadline;
+    if (out->err == ZW_OK && managed && !json_get_bool(json_get(&v, "ok")))
+        set_err(&out->rpc, out->err = ZW_ERR_RPC, 0, "Check the node's wallet backup settings.");
+    if (out->err == ZW_OK && r->ep.profile == ZW_PROFILE_ZCLASSICD) {
+        const char *path = json_get_str(&v);
+        if (path && *path) zw_copy(out->phrase_text, sizeof(out->phrase_text), path);
+        else out->err = ZW_ERR_BAD_REPLY;
+    }
+    json_free(&v);
+}
+
 static void zw_phrase_exchange(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out)
 {
+    if (job->op >= ZW_BACKUP_FILE) {
+        zw_backup_file_exchange(r, job, out);
+        return;
+    }
     bool restore = job->op == ZW_PHRASE_RESTORE;
     bool lock = job->op >= ZW_LOCK_NOW;
     const char *method = zw_phrase_methods[job->op];

@@ -365,7 +365,7 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
     for (size_t i = 0; i < ZW_SCREEN_ADVANCED; i++) rail_item(t, screen, i);
     if (zw_names_available(m)) rail_item(t, screen, ZW_SCREEN_NAMES);
     if (zw_tokens_available(m)) rail_item(t, screen, ZW_SCREEN_TOKENS);
-    if (m->phrase_supported) rail_item(t, screen, ZW_SCREEN_BACKUP);
+    if (zw_optional_screen_available(m, ZW_SCREEN_BACKUP)) rail_item(t, screen, ZW_SCREEN_BACKUP);
     rail_item(t, screen, ZW_SCREEN_ADVANCED);
     zw_fixed_spacer(t, GUI_A_H, 2);
     gui_end(t);
@@ -420,7 +420,7 @@ bool zw_optional_screen_available(const struct zw_model *m, size_t screen)
 {
     if (screen == ZW_SCREEN_NAMES) return zw_names_available(m);
     if (screen == ZW_SCREEN_TOKENS) return zw_tokens_available(m);
-    if (screen == ZW_SCREEN_BACKUP) return m->phrase_supported;
+    if (screen == ZW_SCREEN_BACKUP) return m->phrase_supported || zw_backup_file_available(m);
     return true;
 }
 
@@ -466,6 +466,7 @@ static void status_label(const struct zw_model *m, int64_t now_s, char *buf, siz
 {
     if (zw_live_warmup(m, buf, cap)) return;
     if (zw_display_connection(m) != ZW_CONN_ONLINE) { zw_copy(buf, cap, offline_label(m)); return; }
+    if (m->node_busy) { zw_copy(buf, cap, zw_node_busy_text); return; }
     if (!m->have_chain) { zw_copy(buf, cap, "Connected"); return; }
     static const char *const labels[] = {
         [ZW_SYNC_HELD] = "Ironwood validation on hold (block %s)",

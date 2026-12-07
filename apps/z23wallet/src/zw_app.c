@@ -126,7 +126,7 @@ static void zw_backup_leave(struct app *a)
         a->phrase.pending = ZW_PHRASE_IDLE;
     }
     zw_backup_erase_words(a);
-    if (a->phrase.pending != ZW_PHRASE_RESTORE) zw_backup_erase_input(a);
+    zw_backup_erase_input(a);
     zw_backup_redraw(a);
 }
 
@@ -137,6 +137,7 @@ static void zw_backup_reset(struct app *a)
     zw_backup_erase_words(a);
     zw_backup_erase_input(a);
     bool visible = a->screen == ZW_SCREEN_BACKUP || a->model.phrase_supported;
+    json_free(&a->phrase.uncovered);
     a->phrase = (struct zw_phrase_view){.info_due = true};
     a->model.phrase_supported = false;
     if (a->model.menu == ZW_MENU_PHRASE || a->model.menu == ZW_MENU_RESTORE) a->model.menu = ZW_MENU_NONE;
@@ -353,6 +354,7 @@ static void enqueue_all(struct app *a)
 static uint32_t poll_delay_ms(const struct app *a)
 {
     const struct zw_model *m = &a->model;
+    if (m->node_busy) return 500;
     if (m->sse_serving && zw_sse_connected(a->sse)) return 15000;
     if (m->auto_boot_warming) return AUTOBOOT_POLL_MS;
     if (m->conn == ZW_CONN_WARMING) return 1000;
@@ -398,6 +400,24 @@ static void poll_tokens(struct app *a)
     enqueue(a, probe ? ZW_Q_TOKEN_INDEX : ZW_Q_TOKENS);
 }
 
+static void poll_node_page(struct app *a)
+{
+    struct zw_model *m = &a->model;
+    if (m->node_blocks_open) {
+        uint32_t batch = m->node_blocks.batch;
+        zw_node_blocks_poll(a->worker, m);
+        if (batch != m->node_blocks.batch) {
+            a->have_key = false;
+            a->model_dirty = true;
+        }
+        return;
+    }
+    uint32_t ticket = m->node_scan.ticket;
+    bool completed = m->node_scan.completed;
+    zw_node_poll(a->worker, m);
+    a->model_dirty |= ticket != m->node_scan.ticket || completed != m->node_scan.completed;
+}
+
 static void page_poll(struct app *a)
 {
     switch (a->screen) {
@@ -408,11 +428,7 @@ static void page_poll(struct app *a)
     case ZW_SCREEN_NAMES:
         if (zw_names_available(&a->model)) enqueue(a, ZW_Q_NAMES);
         break;
-    case ZW_SCREEN_ADVANCED:
-        if (a->model.node_blocks_open) zw_node_blocks_poll(a->worker, &a->model);
-        else zw_node_poll(a->worker, &a->model);
-        a->model_dirty = true;
-        break;
+    case ZW_SCREEN_ADVANCED: poll_node_page(a); break;
     default: break;
     }
 }
@@ -467,13 +483,15 @@ static void wallet_handover(struct app *a)
     zw_q_activity_force();
 }
 
-static void update_wallet_freshness(struct app *a, enum zw_query kind, bool current, bool ok)
+static void update_wallet_freshness(struct app *a, enum zw_query kind, bool current, bool ok, bool changed)
 {
     if (a->model.conn != ZW_CONN_ONLINE) a->bench_wallet_fresh = false;
     else if (current && kind == ZW_Q_WALLET) a->bench_wallet_fresh = ok;
-    if (current && ok && kind == ZW_Q_BALANCES) {
+    if (current && ok && changed && kind == ZW_Q_BALANCES) {
         if (a->ui && a->screen == ZW_SCREEN_HOME) gui_ui_mark_node(a->ui, "h_balances");
         (void)shield_snapshot(a);
+        if (zw_backup_coverage_update(&a->phrase, a->model.bal)) zw_backup_redraw(a);
+        else if (a->screen == ZW_SCREEN_BACKUP && a->phrase.coverage.n) zw_backup_redraw(a);
     }
 }
 
@@ -491,6 +509,7 @@ static void update_connection_view(struct app *a, unsigned lock, enum zw_conn pr
 {
     if (a->model.sse_fields && previous != a->model.conn) a->have_key = false;
     if (lock == zw_lock_bits(&a->model.wallet)) return;
+    if (a->model.phrase_supported) a->phrase.info_due = true;
     if (a->model.wallet.locked) {
         a->phrase.available = false;
         zw_backup_leave(a);
@@ -500,10 +519,16 @@ static void update_connection_view(struct app *a, unsigned lock, enum zw_conn pr
 
 static void sse_refresh_backup(struct app *a, const struct zw_sse_batch *b)
 {
-    if (a->phrase.available == b->phrase_avail && !strcmp(a->phrase.fingerprint, b->fingerprint)) return;
-    if (a->phrase.available || a->phrase.pending == ZW_PHRASE_SHOW) zw_backup_leave(a);
-    a->phrase.available = false;
-    a->phrase.info_due = true;
+    struct zw_phrase_view *p = &a->phrase;
+    bool known = p->sse_known;
+    if (known && p->sse_available == b->phrase_avail && !strcmp(p->sse_fingerprint, b->fingerprint)) return;
+    p->sse_known = true;
+    p->sse_available = b->phrase_avail;
+    zw_copy(p->sse_fingerprint, sizeof(p->sse_fingerprint), b->fingerprint);
+    if (!known && p->available == b->phrase_avail && !strcmp(p->fingerprint, b->fingerprint)) return;
+    if (p->available || p->pending == ZW_PHRASE_SHOW) zw_backup_leave(a);
+    p->available = false;
+    p->info_due = true;
     zw_backup_poll(a);
 }
 
@@ -540,17 +565,14 @@ static void drain_sse(struct app *a)
 
 static void record_successful_query(struct app *a, enum zw_query kind, int64_t previous_height)
 {
-    a->model.last_update_s = wall_s();
+    struct zw_model *m = &a->model;
+    m->last_update_s = wall_s();
+    if (kind == ZW_Q_CHAIN && zw_sync_classify(m, m->now_s) != zw_sync_classify(m, m->last_update_s))
+        a->model_dirty = true;
     if (kind == ZW_Q_CHAIN || kind == ZW_Q_WALLET)
         zw_view_cache_save(wallet_store_dir(a), &a->model, a->last_view_cache);
     if (kind == ZW_Q_WALLET) poll_tokens(a);
-    if (kind == ZW_Q_CHAIN && a->model.node_blocks_open) {
-        uint32_t batch = a->model.node_blocks.batch;
-        zw_node_blocks_poll(a->worker, &a->model);
-        if (batch != a->model.node_blocks.batch) a->have_key = false;
-    }
-    if (kind == ZW_Q_CHAIN && a->screen == ZW_SCREEN_ADVANCED && !a->model.node_blocks_open)
-        page_poll(a);
+    if (kind == ZW_Q_CHAIN && a->screen == ZW_SCREEN_ADVANCED) poll_node_page(a);
     if (kind == ZW_Q_CHAIN && a->model.chain.blocks != previous_height) a->need_wallet = true;
     if (!a->bench_data) {
         a->bench_data = true;
@@ -558,7 +580,7 @@ static void record_successful_query(struct app *a, enum zw_query kind, int64_t p
     }
 }
 
-static void publish_result_change(struct app *a, struct zw_result *r)
+static bool publish_result_change(struct app *a, struct zw_result *r)
 {
     bool filtered = r->act && a->model.av.search[0];
     bool had_names = zw_names_available(&a->model);
@@ -567,7 +589,7 @@ static void publish_result_change(struct app *a, struct zw_result *r)
     enum zw_conn conn = a->model.conn;
     bool changed = zw_model_apply(&a->model, r);
     if (probe) autoboot_probe(a);
-    if (!changed) return;
+    if (!changed) return false;
     update_connection_view(a, lock, conn);
     bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
     if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
@@ -576,6 +598,7 @@ static void publish_result_change(struct app *a, struct zw_result *r)
         if (filtered) zw_activity_search_reset_table(a->ui);
         else gui_ui_mark_node(a->ui, "a_table");
     }
+    return true;
 }
 
 static void resume_payment_uri(struct app *a)
@@ -585,7 +608,7 @@ static void resume_payment_uri(struct app *a)
     if (zw_send_uri_ready(&a->model)) open_uri(a);
 }
 
-static void zw_backup_apply(struct app *a, const struct zw_result *r);
+static void zw_backup_apply(struct app *a, struct zw_result *r);
 
 static bool drain_page_result(struct app *a, struct zw_result *r)
 {
@@ -604,6 +627,7 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
     if (r->kind == ZW_Q_PHRASE) {
         zw_backup_apply(a, r);
         memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
+        zw_result_release(r);
         return true;
     }
     if (r->kind == ZW_Q_TOKENS || r->kind == ZW_Q_TOKEN_INDEX) {
@@ -645,7 +669,7 @@ static void zw_backup_poll(struct app *a)
     zw_backup_queue(a, ZW_PHRASE_INFO, NULL);
 }
 
-static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
+static void zw_backup_apply_info(struct app *a, struct zw_result *r)
 {
     struct zw_phrase_view *p = &a->phrase;
     if (r->err != ZW_OK) {
@@ -664,7 +688,10 @@ static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
     zw_copy(p->fingerprint, sizeof(p->fingerprint), r->phrase_fingerprint);
     p->verified = zw_backup_read_written(wallet_store_dir(a), p->fingerprint);
     p->available = r->phrase_available && !a->model.wallet.locked;
-    p->coverage = r->phrase_coverage;
+    json_free(&p->uncovered);
+    p->uncovered = r->phrase_uncovered;
+    json_init(&r->phrase_uncovered);
+    zw_backup_coverage_update(p, a->model.rcv.fresh ? a->model.bal : NULL);
     a->model.phrase_supported = true;
     if (a->model.menu == ZW_MENU_PHRASE) set_screen(a, ZW_SCREEN_BACKUP);
     zw_backup_redraw(a);
@@ -695,7 +722,6 @@ static void zw_backup_apply_show(struct app *a, const struct zw_result *r)
         zw_backup_read_words(p, r->phrase_text)) return;
     zw_backup_erase_words(a);
     zw_copy(p->message, sizeof(p->message), "The recovery phrase could not be shown.");
-    p->info_due = true;
 }
 
 static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
@@ -710,6 +736,26 @@ static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
     enqueue(a, ZW_Q_WALLET);
     enqueue(a, ZW_Q_BALANCES);
     p->wait_balances = p->info_due = true;
+}
+
+static void zw_backup_file_result(struct app *a, const struct zw_result *r)
+{
+    char *message = a->phrase.file_message;
+    size_t cap = sizeof(a->phrase.file_message);
+    const char *text = "The node did not confirm the backup.";
+    if (r->err == ZW_OK) {
+        text = r->phrase_op == ZW_BACKUP_MANAGED ? "Z23 saved a managed wallet backup." : "Wallet file backup saved.";
+        if (r->phrase_text[0]) {
+            snprintf(message, cap, "Wallet backup saved to %s", r->phrase_text);
+            if (a->screen != ZW_SCREEN_BACKUP) show_msg(a, text);
+            return;
+        }
+    } else if (r->rpc.code == -32601) text = "This node does not support saving a wallet file to that destination.";
+    else if (r->rpc.code == -8) text = "The node rejected the filename or a backup with that name already exists.";
+    else if (r->phrase_op == ZW_BACKUP_MANAGED && r->err == ZW_ERR_RPC)
+        text = "Z23 could not save a managed backup. Check the node's wallet backup settings.";
+    zw_copy(message, cap, text);
+    if (a->screen != ZW_SCREEN_BACKUP) show_msg(a, text);
 }
 
 static bool zw_send_locked_dialog(const struct app *a)
@@ -737,7 +783,7 @@ static void zw_lock_apply(struct app *a, const struct zw_result *r)
     zw_backup_redraw(a);
 }
 
-static void zw_backup_apply(struct app *a, const struct zw_result *r)
+static void zw_backup_apply(struct app *a, struct zw_result *r)
 {
     struct zw_phrase_view *p = &a->phrase;
     if (!a->model.phrase || r->generation != a->model.generation || r->phrase_op != p->pending) return;
@@ -745,16 +791,9 @@ static void zw_backup_apply(struct app *a, const struct zw_result *r)
     if (r->phrase_op == ZW_PHRASE_INFO) zw_backup_apply_info(a, r);
     else if (r->phrase_op == ZW_PHRASE_SHOW) zw_backup_apply_show(a, r);
     else if (r->phrase_op == ZW_PHRASE_RESTORE) zw_backup_apply_restore(a, r);
+    else if (r->phrase_op >= ZW_BACKUP_FILE) zw_backup_file_result(a, r);
     else zw_lock_apply(a, r);
     if (a->screen == ZW_SCREEN_BACKUP || a->model.menu == ZW_MENU_PHRASE) zw_backup_redraw(a);
-}
-
-static bool zw_backup_roster_changed(const struct zw_model *m, const struct zw_balances *next)
-{
-    if (!m->rcv.fresh || !m->bal || m->bal->n != next->n) return true;
-    for (size_t i = 0; i < next->n; i++)
-        if (strcmp(m->bal->rows[i].addr, next->rows[i].addr)) return true;
-    return false;
 }
 
 static void zw_backup_watch_result(struct app *a, const struct zw_result *r)
@@ -762,15 +801,10 @@ static void zw_backup_watch_result(struct app *a, const struct zw_result *r)
     if (!a->model.phrase || r->generation != a->model.generation) return;
     struct zw_phrase_view *p = &a->phrase;
     if (r->kind == ZW_Q_CHAIN && r->err == ZW_OK && !p->probed) p->info_due = true;
-    if (r->kind != ZW_Q_BALANCES) return;
-    p->wait_balances = false;
-    if (!r->bal) return;
-    if ((a->model.phrase_supported || p->pending == ZW_PHRASE_INFO) && zw_backup_roster_changed(&a->model, r->bal))
-        p->info_due = true;
-    if (a->screen == ZW_SCREEN_BACKUP) zw_backup_redraw(a);
+    if (r->kind == ZW_Q_BALANCES) p->wait_balances = false;
 }
 
-static void apply_result_and_handover(struct app *a, struct zw_result *r)
+static bool apply_result_and_handover(struct app *a, struct zw_result *r)
 {
     uint32_t generation = a->model.generation;
     uint16_t port = a->model.port;
@@ -781,11 +815,12 @@ static void apply_result_and_handover(struct app *a, struct zw_result *r)
         zw_sse_set_datadir(a->sse, r->profile == ZW_PROFILE_Z23 ? r->datadir : NULL))
         sse_clear(a);
     zw_backup_watch_result(a, r);
-    publish_result_change(a, r);
+    bool changed = publish_result_change(a, r);
     if (generation != a->model.generation || port != a->model.port || profile != a->model.profile ||
         strcmp(datadir, a->model.datadir)) {
         wallet_handover(a);
     }
+    return changed;
 }
 
 static void drain_result(struct app *a, struct zw_result *r)
@@ -797,8 +832,8 @@ static void drain_result(struct app *a, struct zw_result *r)
     uint32_t generation = a->model.generation;
     bool current = r->generation == generation;
     if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
-    apply_result_and_handover(a, r);
-    update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
+    bool changed = apply_result_and_handover(a, r);
+    update_wallet_freshness(a, kind, current && generation == a->model.generation, ok, changed);
     if (!current || !ok) return;
     resume_payment_uri(a);
     if (kind == ZW_Q_CREATE_ADDRESS && r->additional_private) page_poll(a);
@@ -993,10 +1028,6 @@ static void set_screen(struct app *a, size_t s)
     if (a->screen == ZW_SCREEN_ACTIVITY) zw_activity_search_close(&a->model, a->ui);
     if (a->screen == ZW_SCREEN_BACKUP) zw_backup_leave(a);
     a->screen = s;
-    if (s == ZW_SCREEN_BACKUP) {
-        a->phrase.info_due = true;
-        zw_backup_poll(a);
-    }
     a->model.menu = ZW_MENU_NONE;
     a->model_dirty = true;
     page_poll(a);
@@ -1333,7 +1364,7 @@ static void zw_backup_check_quiz(struct app *a)
     struct zw_phrase_view *p = &a->phrase;
     for (size_t i = 0; i < ZW_BACKUP_CHECKS; i++) {
         if (zw_backup_word_matches(zw_backup_input(a, zw_backup_quiz_ids[i]), p->words[p->asked[i]])) continue;
-        p->check_error = "Those words don't match your phrase \xE2\x80\x94 check your paper and try again.";
+        p->check_error = "That doesn't match. Look at your paper and try again.";
         return;
     }
     if (!zw_backup_save_written(wallet_store_dir(a), p->fingerprint)) {
@@ -1360,14 +1391,71 @@ static void zw_backup_restore(struct app *a)
     if (a->model.menu != ZW_MENU_RESTORE) return;
     set_menu(a, ZW_MENU_NONE);
     char params[ZW_PHRASE_CAP + 4];
-    if (zw_backup_params(zw_backup_input(a, ZW_PHRASE_INPUT), params)) {
+    bool valid = zw_backup_params(zw_backup_input(a, ZW_PHRASE_INPUT), params);
+    zw_backup_erase_input(a);
+    if (valid) {
         zw_backup_erase_words(a);
-        zw_backup_erase_input(a);
         a->phrase.message[0] = 0;
         a->phrase.success = false;
         zw_backup_queue(a, ZW_PHRASE_RESTORE, params);
     } else zw_copy(a->phrase.message, sizeof(a->phrase.message), "Enter 24 words using letters and spaces.");
     memory_cleanse(params, sizeof(params));
+}
+
+static const char *zw_backup_leaf(const char *path)
+{
+    const char *leaf = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    const char *allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    return *leaf && *leaf != '.' && *leaf != '-' && leaf[strspn(leaf, allowed)] == 0 ? leaf : NULL;
+}
+
+static bool zw_backup_file_submit(struct app *a, const char *path)
+{
+    const char *dest = a->model.profile == ZW_PROFILE_ZCLASSICD ? zw_backup_leaf(path) : path;
+    if (!dest || !*dest) return false;
+    struct json_value args = {0};
+    struct json_value item = {0};
+    json_set_array(&args);
+    json_set_str(&item, dest);
+    char params[ZW_PASS_PARAMS_CAP];
+    size_t len = json_get_str(&item) && json_push_back(&args, &item) ? json_write(&args, params, sizeof(params)) : 0;
+    json_free(&item);
+    json_free(&args);
+    if (!len || len >= sizeof(params)) return false;
+    zw_copy(a->phrase.file_message, sizeof(a->phrase.file_message), "Creating wallet backup...");
+    zw_backup_queue(a, ZW_BACKUP_FILE, params);
+    return true;
+}
+
+static void zw_backup_choose_file(struct app *a)
+{
+    zw_backup_leave(a);
+    render(a);
+    if (a->phrase.pending || a->screen != ZW_SCREEN_BACKUP ||
+        !a->model.owner_interactive || !zw_backup_file_available(&a->model)) return;
+    char path[ZW_PATH];
+    enum zw_csv_selection picked = zw_backup_file_dialog(a->win, path);
+    const char *error = NULL;
+    if (picked == ZW_CSV_ERROR) error = "Could not open a wallet backup destination.";
+    if (picked == ZW_CSV_SELECTED && !zw_backup_file_submit(a, path))
+        error = "Use a backup filename with letters, digits, periods, underscores or hyphens.";
+    if (error) zw_copy(a->phrase.file_message, sizeof(a->phrase.file_message), error);
+}
+
+static bool zw_backup_file_action(struct app *a, const char *name)
+{
+    bool managed = !strcmp(name, "managed");
+    if (!managed && strcmp(name, "file")) return false;
+    if (a->phrase.pending || !zw_backup_file_available(&a->model)) return true;
+    if (!managed) zw_backup_choose_file(a);
+    else if (a->model.profile == ZW_PROFILE_Z23) {
+        zw_copy(a->phrase.file_message, sizeof(a->phrase.file_message), "Creating managed backup...");
+        zw_backup_queue(a, ZW_BACKUP_MANAGED, NULL);
+    }
+    zw_backup_redraw(a);
+    return true;
 }
 
 static void zw_backup_page_action(struct app *a, const char *name)
@@ -1391,15 +1479,13 @@ static bool zw_backup_action(struct app *a, const char *name)
     if (!strcmp(name, "menu.phrase")) {
         if (!a->model.phrase_supported) set_menu(a, ZW_MENU_PHRASE);
         else if (a->screen != ZW_SCREEN_BACKUP) set_screen(a, ZW_SCREEN_BACKUP);
-        else {
-            set_menu(a, ZW_MENU_NONE);
-            a->phrase.info_due = true;
-            zw_backup_poll(a);
-        }
+        else set_menu(a, ZW_MENU_NONE);
         return true;
     }
     if (strncmp(name, "phrase.", 7)) return false;
-    if (a->screen == ZW_SCREEN_BACKUP && a->model.phrase_supported) zw_backup_page_action(a, name + 7);
+    if (a->screen != ZW_SCREEN_BACKUP || zw_backup_file_action(a, name + 7) ||
+        !a->model.phrase_supported) return true;
+    zw_backup_page_action(a, name + 7);
     return true;
 }
 
@@ -1925,7 +2011,7 @@ static bool open_window(struct app *a, char *err, size_t cap)
 }
 
 /* While Windows owns the thread in its border-drag loop the main loop below does
- * not run; the backend calls this every ~16 ms and on every size change so the
+ * not run; the backend calls this every ~16 ms and at the end so the
  * window keeps rendering at its live size and the app timers keep firing. */
 static void live_tick(void *user)
 {
@@ -1947,6 +2033,8 @@ static int loop(struct app *a)
         gui_headless_set_hold(a->win, zw_worker_busy(a->worker));
         if (!gui_window_wait(a->win, -1, &ev)) continue;
         handle_event(a, &ev);
+        unsigned burst = 0;
+        while (a->running && burst++ < 64 && gui_window_wait(a->win, 0, &ev)) handle_event(a, &ev);
         render(a);
     }
     return a->exit_code;

@@ -47,6 +47,7 @@ static void move_result(struct zw_result *dst, struct zw_result *src)
     src->act = NULL;
     src->receive_roster = NULL;
     src->name_rows = (struct json_value){0};
+    src->phrase_uncovered = (struct json_value){0};
 }
 
 static void push_result(struct zw_worker *w, struct zw_result *r)
@@ -77,13 +78,14 @@ static void zw_phrase_worker_run(struct zw_worker *w, struct zw_result *res)
     struct zw_phrase_job job = w->phrase;
     uint32_t ticket = w->phrase_ticket;
     memory_cleanse(w->phrase.params, sizeof(w->phrase.params));
-    w->restoring = job.op == ZW_PHRASE_RESTORE;
+    w->restoring = job.op == ZW_PHRASE_RESTORE || job.op >= ZW_BACKUP_FILE;
     zw_mutex_unlock(&w->mu);
     zw_phrase_rpc(w->rpc, &job, res);
     memory_cleanse(job.params, sizeof(job.params));
     zw_mutex_lock(&w->mu);
     w->restoring = false;
     if (ticket == w->phrase_ticket) push_result(w, res);
+    else zw_result_release(res);
     memory_cleanse(res->phrase_text, sizeof(res->phrase_text));
 }
 
@@ -203,10 +205,6 @@ void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phr
         size_t len = strnlen(params, sizeof(w->phrase.params) - 1);
         memcpy(w->phrase.params, params, len);
         w->phrase.params[len] = '\0';
-    }
-    if (op == ZW_PHRASE_INFO) {
-        w->phrase.balances.n = 0;
-        if (m->rcv.fresh && m->bal) w->phrase.balances = *m->bal;
     }
     enqueue_locked(w, ZW_Q_PHRASE, m->generation);
     zw_mutex_unlock(&w->mu);

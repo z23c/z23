@@ -710,33 +710,66 @@ static void test_resize_coalesce(void)
 {
     struct gui_window *w = open_headless(200, 100);
     struct gui_event ev = { .type = GUI_EV_RESIZE };
-    int i;
-    int n = 0;
-    int32_t last_w = 0;
-    for (i = 0; i < 300; i++) {
+    for (int i = 0; i < 255; i++)
+        gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_KEY, .key.key = GUI_KEY_A});
+    for (int i = 0; i < 300; i++) {
         ev.size.w = 100 + i;
         ev.size.h = 80;
         gui_headless_inject(w, &ev);
     }
-    while (gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_RESIZE) {
-        n++;
-        last_w = ev.size.w;
-    }
-    CHECK("a full ring keeps the latest resize", n == 256 && last_w == 399);
+    int keys = 0;
+    while (gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_KEY) keys++;
+    CHECK("a genuinely full ring preserves pending keys and keeps the latest resize",
+          keys == 255 && ev.type == GUI_EV_RESIZE && ev.size.w == 399 && !gui_window_wait(w, 0, &ev));
+    gui_window_close(w);
+}
+
+static void check_motion_coalescing(struct gui_window *w)
+{
+    struct gui_event ev;
+    CHECK("a non-full ring keeps the latest absolute motion",
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_MOUSE_MOVE && ev.move.x == 2);
+    CHECK("a click keeps the motion on either side separate",
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_MOUSE_BUTTON && ev.button.down &&
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_MOUSE_MOVE && ev.move.x == 3);
+    CHECK("a non-full ring keeps the latest relative motion",
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_MOUSE_RELATIVE && ev.rel.dx == 2);
+}
+
+static void check_geometry_coalescing(struct gui_window *w)
+{
+    struct gui_event ev;
+    CHECK("a non-full ring coalesces resizes and keeps the scale event",
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_SCALE && ev.size.scale == 2 && ev.size.w == 240 &&
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_RESIZE && ev.size.w == 240 && ev.size.h == 140);
+    CHECK("tail coalescing preserves key and close events in order",
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_KEY && ev.key.key == GUI_KEY_A &&
+          gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_CLOSE && !gui_window_wait(w, 0, &ev));
+}
+
+static void test_window_coalescing(void)
+{
+    struct gui_window *w = open_headless(200, 100);
+    if (!w) { CHECK("event coalescing fixture opens", false); return; }
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_MOVE, .move.x = 1});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_MOVE, .move.x = 2});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_BUTTON, .button = {.button = 1, .down = true}});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_MOVE, .move.x = 3});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_RELATIVE, .rel.dx = 1});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_MOUSE_RELATIVE, .rel.dx = 2});
+    gui_headless_set_size(w, 220, 120, 2);
+    gui_headless_set_size(w, 240, 140, 2);
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_KEY, .key.key = GUI_KEY_A});
+    gui_headless_inject(w, &(struct gui_event){.type = GUI_EV_CLOSE});
+    check_motion_coalescing(w);
+    check_geometry_coalescing(w);
     gui_window_close(w);
 }
 
 static void test_window_common(void)
 {
     struct gui_window *w = open_headless(200, 100);
-    struct gui_event ev = { .type = GUI_EV_MOUSE_MOVE };
-    for (int i = 0; i < 1000; i++) {
-        ev.move.x = i;
-        gui_headless_inject(w, &ev);
-    }
-    int moves = 0;
-    while (gui_window_wait(w, 0, &ev) && ev.type == GUI_EV_MOUSE_MOVE) moves++;
-    CHECK("event ring coalesces moves when full", moves == 256);
+    struct gui_event ev;
     gui_window_timer_set(w, 2, 50, false);
     gui_window_timer_set(w, 1, 20, false);
     bool order = gui_window_wait(w, 100, &ev) && ev.type == GUI_EV_TIMER && ev.timer.id == 1 &&
@@ -1803,6 +1836,7 @@ int test_gui(void)
     test_table_null_bounds();
     test_tree_bounds();
     test_resize_coalesce();
+    test_window_coalescing();
     test_window_common();
     test_present_geometry();
     test_data_pool_exact();

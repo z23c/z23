@@ -384,6 +384,7 @@ void zw_result_release(struct zw_result *r)
     free(r->tokens);
     r->tokens = NULL;
     json_set_null(&r->name_rows);
+    json_set_null(&r->phrase_uncovered);
     free(r->receive_roster);
     r->receive_roster = NULL;
     r->receive_count = 0;

@@ -99,6 +99,8 @@ static const struct gui_theme_entry k_theme[GS_COUNT] = {
     [GS_INPUT_VALID] = { C_TEXT, C_INSET, C_HERO, 8, 19, T },
     [GS_INPUT_INVALID] = { C_TEXT, C_INSET, C_RED, 8, 19, T },
     [GS_TX_PENDING] = { C_AMBER, C_INSET, 0, 0, 19, T },
+    [GS_STATUS_OK] = { C_HERO, C_PAGE, 0, 0, 17, T },
+    [GS_STATUS_WARN] = { C_AMBER_TEXT, C_PAGE, 0, 0, 17, T },
 };
 
 const struct gui_theme_entry *gui_theme(enum gui_style s)

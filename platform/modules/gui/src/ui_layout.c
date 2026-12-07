@@ -64,7 +64,7 @@ int32_t gui_ui_text_px(const struct gui_ui *ui, enum gui_style st)
  * Byte 1 stands for a middle dot and byte 2 for a filled circle; ui_paint
  * draws both as shapes. Everything else maps to ASCII look-alikes. */
 static const struct { uint32_t cp; const char *ascii; } k_glyph_map[] = {
-    { 0x00A0, " " }, { 0x00B7, "\001" }, { 0x25CF, "\002" }, { 0x2026, "..." },
+    { 0x00A0, " " }, { 0x00B7, "\001" }, { 0x2022, "\001" }, { 0x25CF, "\002" }, { 0x2026, "..." },
     { 0x2014, "-" }, { 0x2699, " " }, { 0x2713, "v" }, { 0x26A0, "!" }, { 0x2192, "->" },
     { 0x2715, "x" }, { 0x25B8, ">" }, { 0x25BE, "v" },
 };

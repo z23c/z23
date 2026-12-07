@@ -32,6 +32,8 @@
 
 struct w32 {
     HWND hwnd;
+    HDC mem_dc;
+    HBITMAP bitmap;
     HBRUSH bg_brush;
     uint32_t bg_color;
     UINT dpi;
@@ -47,6 +49,7 @@ struct w32 {
     bool raw_registered, cursor_hidden, releasing_capture;
     bool modal; /* inside the OS size/move loop */
     bool dpi_changing; /* SetWindowPos sends WM_SIZE synchronously. */
+    bool size_received;
     enum gui_cursor cursor;
 };
 
@@ -237,11 +240,16 @@ static void on_raw_input(struct gui_window *w, LPARAM lp)
 
 static void on_size(struct gui_window *w, WPARAM wp)
 {
-    if (wp == SIZE_MINIMIZED || st(w)->dpi_changing) return;
+    struct w32 *s = st(w);
+    if (wp == SIZE_MINIMIZED || s->dpi_changing) return;
     RECT rc;
-    if (GetClientRect(st(w)->hwnd, &rc))
-        (void)gui_geometry_apply(w, rc.right - rc.left, rc.bottom - rc.top,
-                                 (float)st(w)->dpi / 96.0f);
+    if (!GetClientRect(s->hwnd, &rc)) return;
+    float scale = (float)s->dpi / 96.0f;
+    if (s->gl) (void)gui_geometry_apply(w, rc.right - rc.left, rc.bottom - rc.top, scale);
+    else {
+        gui_geometry_defer(w, rc.right - rc.left, rc.bottom - rc.top, scale);
+        s->size_received = true;
+    }
 }
 
 static void on_dpi(struct gui_window *w, WPARAM wp, LPARAM lp)
@@ -271,11 +279,30 @@ static void init_bmi(BITMAPINFO *bmi, int32_t w, int32_t h)
     bmi->bmiHeader.biCompression = BI_RGB;
 }
 
-static void blit_bmi(const struct gui_window *w, HDC dc, const BITMAPINFO *bmi, struct gui_rect r)
+static uint32_t *w32_resize_frame(struct gui_window *w, int32_t width, int32_t height)
 {
-    if (!w->fb || !gui_rect_clip_frame(&r, w->fb_w, w->fb_h)) return;
-    SetDIBitsToDevice(dc, r.x, r.y, (DWORD)r.w, (DWORD)r.h, r.x, gui_dib_src_y(w->fb_h, &r), 0,
-                      (UINT)w->fb_h, w->fb, bmi, DIB_RGB_COLORS);
+    struct w32 *s = st(w);
+    if (!s->mem_dc) s->mem_dc = CreateCompatibleDC(NULL);
+    if (!s->mem_dc) return NULL;
+    BITMAPINFO bmi;
+    init_bmi(&bmi, width, height);
+    void *bits = NULL;
+    HBITMAP bitmap = CreateDIBSection(s->mem_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bitmap) return NULL;
+    if (!SelectObject(s->mem_dc, bitmap)) {
+        DeleteObject(bitmap);
+        return NULL;
+    }
+    if (s->bitmap) DeleteObject(s->bitmap);
+    s->bitmap = bitmap;
+    memset(bits, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+    return bits;
+}
+
+static bool blit_frame(const struct gui_window *w, HDC dc, struct gui_rect r)
+{
+    if (!gui_rect_clip_frame(&r, w->fb_w, w->fb_h)) return true;
+    return BitBlt(dc, r.x, r.y, r.w, r.h, st(w)->mem_dc, r.x, r.y, SRCCOPY) != 0;
 }
 
 static HCURSOR cursor_handle(enum gui_cursor c)
@@ -306,11 +333,10 @@ static void on_paint(struct gui_window *w, HWND h)
     HDC dc = BeginPaint(h, &ps);
     if (w->surface == GUI_SURFACE_CPU) {
         if (w->fb) {
-            BITMAPINFO bmi;
-            init_bmi(&bmi, w->fb_w, w->fb_h);
-            blit_bmi(w, dc, &bmi, (struct gui_rect){ ps.rcPaint.left, ps.rcPaint.top,
-                ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top });
-            ExcludeClipRect(dc, 0, 0, w->fb_w, w->fb_h);
+            if (blit_frame(w, dc, (struct gui_rect){ ps.rcPaint.left, ps.rcPaint.top,
+                    ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top }))
+                ExcludeClipRect(dc, 0, 0, w->fb_w, w->fb_h);
+            GdiFlush();
         }
         HBRUSH br = bg_brush_of(st(w), gui_theme(GS_SCREEN)->bg);
         if (br) FillRect(dc, &ps.rcPaint, br);
@@ -377,7 +403,7 @@ static LRESULT size_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, bool *h
     case WM_SIZE:
         if (st(w)->dpi_changing) return 0;
         on_size(w, wp);
-        if (st(w)->modal) gui_live_tick(w);
+        if (st(w)->modal && st(w)->gl) gui_live_tick(w);
         return 0;
     case WM_ENTERSIZEMOVE: modal_enter(w, h); return 0;
     case WM_EXITSIZEMOVE: modal_exit(w, h); return 0;
@@ -581,6 +607,8 @@ static bool open_hwnd(struct gui_window *w, const struct gui_window_desc *d,
     return true;
 }
 
+static void w32_close(struct gui_window *w);
+
 static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
                      char *err, size_t cap)
 {
@@ -602,9 +630,7 @@ static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
     }
     if (!open_hwnd(w, d, cls)) {
         gui_win32_err_last(err, cap, "cannot create or place window");
-        if (s->hwnd) DestroyWindow(s->hwnd);
-        free(s);
-        w->be = NULL;
+        w32_close(w);
         return false;
     }
     apply_dark_titlebar(s->hwnd);
@@ -635,6 +661,8 @@ static void w32_close(struct gui_window *w)
     if (s->gl) gui_win32_gl_destroy(w);
     if (s->hwnd) DestroyWindow(s->hwnd);
     if (s->bg_brush) DeleteObject(s->bg_brush);
+    if (s->mem_dc) DeleteDC(s->mem_dc);
+    if (s->bitmap) DeleteObject(s->bitmap);
     free(s);
     w->be = NULL;
 }
@@ -650,9 +678,11 @@ static void pump(void)
 
 static void w32_wait(struct gui_window *w, int32_t ms)
 {
-    if (st(w)->modal) return; /* the OS loop already pumps; never nest a pump inside it */
+    struct w32 *s = st(w);
+    if (s->modal) return; /* the OS loop already pumps; never nest a pump inside it */
+    s->size_received = false;
     pump();
-    if (w->count || atomic_load(&w->wake_pending) || ms == 0) return;
+    if (w->count || s->size_received || atomic_load(&w->wake_pending) || ms == 0) return;
     MsgWaitForMultipleObjectsEx(0, NULL, ms < 0 ? INFINITE : (DWORD)ms,
                                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     pump();
@@ -670,12 +700,13 @@ static bool w32_present(struct gui_window *w, const struct gui_rect *rects, size
     if (!w->fb) return true;
     HDC dc = GetDC(s->hwnd);
     if (!dc) return false;
-    BITMAPINFO bmi;
-    init_bmi(&bmi, w->fb_w, w->fb_h);
-    if (n == 0) blit_bmi(w, dc, &bmi, (struct gui_rect){ 0, 0, w->fb_w, w->fb_h });
-    for (size_t i = 0; i < n; i++) blit_bmi(w, dc, &bmi, rects[i]);
+    bool ok = true;
+    if (n == 0) ok = blit_frame(w, dc, (struct gui_rect){ 0, 0, w->fb_w, w->fb_h });
+    for (size_t i = 0; i < n; i++) ok &= blit_frame(w, dc, rects[i]);
+    /* The next paint writes directly into this DIB. Finish queued GDI reads first. */
+    ok &= GdiFlush() != 0;
     ReleaseDC(s->hwnd, dc);
-    return true;
+    return ok;
 }
 
 static bool w32_clip_set(struct gui_window *w, const char *utf8, size_t len)
@@ -759,13 +790,15 @@ static bool w32_fullscreen(struct gui_window *w, bool on)
         SetWindowPos(s->hwnd, NULL, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     }
+    if (w->geometry_pending)
+        (void)gui_geometry_apply(w, w->pending_w, w->pending_h, w->pending_scale);
     s->fullscreen = on;
     return true;
 }
 
 const struct gui_backend_ops gui_backend_win32 = {
     .open = w32_open, .close = w32_close, .wait_native = w32_wait,
-    .wake = w32_wake, .present = w32_present, .clip_set = w32_clip_set,
+    .wake = w32_wake, .resize_frame = w32_resize_frame, .present = w32_present, .clip_set = w32_clip_set,
     .clip_get = w32_clip_get, .set_title = w32_title, .set_cursor = w32_cursor,
     .set_mouse_mode = w32_mouse_mode, .set_fullscreen = w32_fullscreen,
     .gl_make_current = gui_win32_gl_make_current, .gl_swap = gui_win32_gl_swap,

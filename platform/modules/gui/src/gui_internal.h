@@ -20,6 +20,8 @@ struct gui_backend_ops {
     /* Pump native messages into the ring, blocking at most ms (-1 forever). */
     void (*wait_native)(struct gui_window *w, int32_t ms);
     void (*wake)(struct gui_window *w);
+    /* Optional backend-owned CPU framebuffer, released by close. */
+    uint32_t *(*resize_frame)(struct gui_window *w, int32_t width, int32_t height);
     bool (*present)(struct gui_window *w, const struct gui_rect *r, size_t n);
     bool (*clip_set)(struct gui_window *w, const char *utf8, size_t len);
     size_t (*clip_get)(struct gui_window *w, char *buf, size_t cap);
@@ -108,6 +110,7 @@ void gui_ring_push(struct gui_window *w, const struct gui_event *ev);
 /* Transactional geometry: CPU allocation and ring capacity precede publication.
  * CPU frames are bounded to 256 MiB; GL geometry allocates no CPU frame. */
 bool gui_geometry_apply(struct gui_window *w, int32_t pw, int32_t ph, float scale);
+void gui_geometry_defer(struct gui_window *w, int32_t pw, int32_t ph, float scale);
 /* Virtual clock used by the headless backend. */
 void gui_virtual_clock_set(bool on);
 void gui_virtual_clock_advance(uint64_t ns);

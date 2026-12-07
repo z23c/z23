@@ -268,7 +268,7 @@ struct zw_faucet_job {
 };
 
 enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE,
-                    ZW_LOCK_NOW, ZW_LOCK_UNLOCK, ZW_LOCK_ENCRYPT };
+                    ZW_LOCK_NOW, ZW_LOCK_UNLOCK, ZW_LOCK_ENCRYPT, ZW_BACKUP_FILE, ZW_BACKUP_MANAGED };
 #define ZW_PASS_CAP 512
 #define ZW_PASS_PARAMS_CAP (6 * ZW_PASS_CAP + 16)
 #define ZW_PASS_INPUT "lk_pass"
@@ -355,7 +355,6 @@ struct zw_phrase_job {
     enum zw_profile profile;
     uint16_t port;
     char datadir[ZW_PATH], params[ZW_PASS_PARAMS_CAP];
-    struct zw_balances balances; /* immutable funded roster at probe time */
 };
 
 struct zw_backup_coverage {
@@ -397,7 +396,7 @@ struct zw_result {
     size_t phrase_count;
     char phrase_text[ZW_PHRASE_CAP];
     char phrase_fingerprint[65];
-    struct zw_backup_coverage phrase_coverage;
+    struct json_value phrase_uncovered; /* owned address list from phrase info */
     zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
@@ -473,11 +472,14 @@ void zw_lock_apply_legacy(struct zw_wallet *w, const struct zw_info *info);
 struct zw_phrase_view {
     enum zw_phrase_op pending;
     bool probed, available, verified, info_due, wait_balances, checking, success;
+    bool sse_known, sse_available;
     unsigned restore_words;
     uint8_t asked[ZW_BACKUP_CHECKS];
     char fingerprint[65], words[ZW_BACKUP_WORDS][16];
     const char *check_error;
-    char message[128];
+    char message[128], file_message[ZW_PATH + 40];
+    char sse_fingerprint[65];
+    struct json_value uncovered;
     struct zw_backup_coverage coverage;
 };
 
@@ -487,6 +489,9 @@ bool zw_backup_fingerprint(const char *text);
 bool zw_backup_read_written(const char *dir, const char *fingerprint);
 bool zw_backup_save_written(const char *dir, const char *fingerprint);
 const struct zw_bal_row *zw_backup_balance(const struct zw_balances *b, const char *addr);
+bool zw_backup_coverage_update(struct zw_phrase_view *p, const struct zw_balances *b);
+bool zw_backup_file_available(const struct zw_model *m);
+enum zw_csv_selection zw_backup_file_dialog(struct gui_window *win, char path[ZW_PATH]);
 const char *zw_backup_next_word(const char *s, size_t *n);
 bool zw_backup_reminder(const struct zw_model *m);
 void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m);
@@ -539,7 +544,7 @@ struct zw_model {
     bool node_blocks_open;
     bool node_short_window, node_chart_open;
     enum zw_conn conn;
-    bool auto_boot_warming;
+    bool auto_boot_warming, node_busy;
     enum zw_profile requested; /* --node, for wording before anything answers */
     enum zw_profile launch_profile;
     enum zw_connection_choice connection_choice;
@@ -622,6 +627,7 @@ void zw_node_line(const struct zw_model *m, char *buf, size_t cap);
 void zw_node_about(const struct zw_model *m, char *buf, size_t cap);
 void zw_version_decode(int64_t v, char *buf, size_t cap); /* 2010212 -> v2.1.2-beta13 */
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap);
+extern const char zw_node_busy_text[];
 bool zw_live_warmup(const struct zw_model *m, char *buf, size_t cap);
 size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, size_t cap);
 

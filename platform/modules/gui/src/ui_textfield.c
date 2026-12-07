@@ -115,7 +115,7 @@ static struct gui_input_state *state_of(struct gui_ui *ui, const struct gui_node
 
 static void changed(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
-    if (n->bind[0] && n->ikind != GUI_IN_SECRET) gui_ui_set(ui, n->bind, s->buf);
+    if (n->bind[0] && !(n->flags & GUI_F_SECRET)) gui_ui_set(ui, n->bind, s->buf);
     field_dirty(ui, n->frame);
     ui->caret_on = true;
 }
@@ -177,7 +177,7 @@ bool gui_ui_text_insert(struct gui_ui *ui, struct gui_node *n, uint32_t cp)
         s->anchor = s->caret;
         changed(ui, n, s);
     }
-    if (n->ikind == GUI_IN_SECRET) memory_cleanse(enc, sizeof(enc));
+    if (n->flags & GUI_F_SECRET) memory_cleanse(enc, sizeof(enc));
     return fits;
 }
 
@@ -240,7 +240,7 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
         const char *why = allowed(s, n->ikind, cp) ? PASTE_NO_ROOM : paste_rule(n->ikind);
         if (gui_ui_text_insert(ui, n, cp)) continue;
         memcpy(s->buf, saved, sl + 1);
-        if (n->ikind == GUI_IN_SECRET) memory_cleanse(s->buf + sl + 1, s->cap - sl);
+        if (n->flags & GUI_F_SECRET) memory_cleanse(s->buf + sl + 1, s->cap - sl);
         s->len = sl;
         s->caret = sc;
         s->anchor = sa;
@@ -249,7 +249,7 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
         break;
     }
 done:
-    if (n->ikind == GUI_IN_SECRET) {
+    if (n->flags & GUI_F_SECRET) {
         memory_cleanse(saved, sizeof(saved));
         memory_cleanse(clip, sizeof(clip));
     }
@@ -341,7 +341,7 @@ static bool ctrl_key(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
 {
     size_t a, b;
     sel_range(s, &a, &b);
-    bool secret = n->ikind == GUI_IN_SECRET;
+    bool secret = (n->flags & GUI_F_SECRET) != 0;
     switch (ev->key.key) {
     case GUI_KEY_A: s->anchor = 0; s->caret = s->len; return true;
     case GUI_KEY_C:

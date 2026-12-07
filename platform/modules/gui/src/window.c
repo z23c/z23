@@ -125,7 +125,7 @@ void gui_window_close(struct gui_window *w)
 {
     if (!w) return;
     w->ops->close(w);
-    free(w->fb);
+    if (!w->ops->resize_frame) free(w->fb);
     free(w);
 }
 
@@ -141,22 +141,29 @@ static void ring_full_close(struct gui_window *w, const struct gui_event *ev)
     w->close_pending = true;
 }
 
+static bool ring_coalesce(struct gui_window *w, const struct gui_event *e)
+{
+    if (!w->count) return false;
+    if (e->type != GUI_EV_MOUSE_MOVE && e->type != GUI_EV_MOUSE_RELATIVE &&
+        e->type != GUI_EV_RESIZE) return false;
+    size_t last = (w->head + w->count - 1) % GUI_RING_CAP;
+    if (w->ring[last].type != e->type) return false;
+    /* A scale event and its following resize describe the same geometry. */
+    size_t prev = (last + GUI_RING_CAP - 1) % GUI_RING_CAP;
+    if (e->type == GUI_EV_RESIZE && w->count > 1 && w->ring[prev].type == GUI_EV_SCALE &&
+        w->ring[prev].size.scale == e->size.scale)
+        w->ring[prev].size = e->size;
+    w->ring[last] = *e;
+    return true;
+}
+
 void gui_ring_push(struct gui_window *w, const struct gui_event *ev)
 {
     struct gui_event e = *ev;
     if (!e.time_ns) e.time_ns = gui_now_ns();
+    if (ring_coalesce(w, &e)) return;
     if (w->count == GUI_RING_CAP) {
-        /* Full: coalesce a same-kind tail; preserve geometry pairs when
-         * retaining close requests. Other events may be dropped. */
-        size_t last = (w->head + w->count - 1) % GUI_RING_CAP;
-        if (e.type == GUI_EV_CLOSE) {
-            ring_full_close(w, &e);
-            return;
-        }
-        if ((e.type == GUI_EV_MOUSE_MOVE || e.type == GUI_EV_MOUSE_RELATIVE ||
-              e.type == GUI_EV_RESIZE) &&
-             w->ring[last].type == e.type)
-            w->ring[last] = e;
+        if (e.type == GUI_EV_CLOSE) ring_full_close(w, &e);
         return;
     }
     w->ring[(w->head + w->count) % GUI_RING_CAP] = e;
@@ -178,13 +185,13 @@ static bool geometry_frame(struct gui_window *w, int32_t pw, int32_t ph)
 {
     if (w->surface == GUI_SURFACE_GL) return true;
     if (w->fb && w->fb_w == pw && w->fb_h == ph) return true;
-    uint32_t *fb = zcl_calloc((size_t)pw * (size_t)ph, sizeof *fb,
-                              "gui_framebuffer");
+    uint32_t *fb = w->ops->resize_frame ? w->ops->resize_frame(w, pw, ph) :
+        zcl_calloc((size_t)pw * (size_t)ph, sizeof *fb, "gui_framebuffer");
     if (!fb) {
         fprintf(stderr, "gui: geometry allocation refused for %dx%d\n", pw, ph);
         return false;
     }
-    free(w->fb);
+    if (!w->ops->resize_frame) free(w->fb);
     w->fb = fb;
     w->fb_w = pw;
     w->fb_h = ph;
@@ -222,14 +229,24 @@ static bool geometry_capacity(const struct gui_window *w,
     return w->ring[last].type == GUI_EV_RESIZE && w->ring[prev].type != GUI_EV_SCALE;
 }
 
-bool gui_geometry_apply(struct gui_window *w, int32_t pw, int32_t ph, float scale)
+static void geometry_remember(struct gui_window *w, int32_t pw, int32_t ph, float scale)
 {
-    if (!w || !geometry_valid(w, pw, ph, scale)) return false;
     w->pending_w = pw;
     w->pending_h = ph;
     w->pending_scale = scale;
-    struct gpar_batch batch = geometry_events(w, pw, ph, scale);
     w->geometry_pending = true;
+}
+
+void gui_geometry_defer(struct gui_window *w, int32_t pw, int32_t ph, float scale)
+{
+    if (geometry_valid(w, pw, ph, scale)) geometry_remember(w, pw, ph, scale);
+}
+
+bool gui_geometry_apply(struct gui_window *w, int32_t pw, int32_t ph, float scale)
+{
+    if (!w || !geometry_valid(w, pw, ph, scale)) return false;
+    geometry_remember(w, pw, ph, scale);
+    struct gpar_batch batch = geometry_events(w, pw, ph, scale);
     if (!geometry_capacity(w, &batch)) return false;
     if (!geometry_frame(w, pw, ph)) return false;
     w->w = pw;

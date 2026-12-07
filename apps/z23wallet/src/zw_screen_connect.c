@@ -80,6 +80,8 @@ static void auth_text(const struct zw_model *m, char *buf, size_t cap)
                  "node; check --datadir.", m->datadir[0] ? m->datadir : "the data folder");
 }
 
+const char zw_node_busy_text[] = "Node is busy" ELLIPSIS " retrying";
+
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 {
     if (zw_live_warmup(m, buf, cap)) return;
@@ -93,7 +95,7 @@ void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
         break;
     case ZW_CONN_WARMING: snprintf(buf, cap, "Your node is starting: %s", m->conn_msg); break;
     case ZW_CONN_AUTH: auth_text(m, buf, cap); break;
-    case ZW_CONN_ONLINE: buf[0] = 0; break;
+    case ZW_CONN_ONLINE: zw_copy(buf, cap, m->node_busy ? zw_node_busy_text : ""); break;
     default:
         snprintf(buf, cap, "Your node sent a reply this wallet doesn't understand (%s). Check that "
                  "z23-wallet and the node are from the same release.", m->conn_msg);

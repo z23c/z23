@@ -1388,6 +1388,65 @@ static void test_model_watchdog(void)
     zw_model_free(&m);
 }
 
+static void test_busy_refusals(struct zw_model *m)
+{
+    m->conn = ZW_CONN_ONLINE;
+    struct zw_result reply = {.kind = ZW_Q_CHAIN, .generation = m->generation, .err = ZW_ERR_REFUSED};
+    CHECK("connection refusal is displayed immediately", zw_model_apply(m, &reply) &&
+          m->conn == ZW_CONN_REFUSED && !m->node_busy);
+    m->conn = ZW_CONN_ONLINE;
+    reply.generation = m->generation;
+    reply.err = ZW_ERR_AUTH;
+    CHECK("authentication failure is displayed immediately", zw_model_apply(m, &reply) &&
+          m->conn == ZW_CONN_AUTH && !m->node_busy);
+}
+
+static void test_busy_node(void)
+{
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    m.conn = ZW_CONN_ONLINE;
+    m.have_wallet = m.have_chain = true;
+    m.wallet = (struct zw_wallet){.known = true, .total = 12345};
+    m.chain.blocks = 123;
+    struct zw_result reply = {.kind = ZW_Q_CHAIN, .generation = m.generation, .err = ZW_ERR_TIMEOUT};
+    char text[128];
+    CHECK("one timeout keeps the connected node, height and known balance visible",
+          zw_model_apply(&m, &reply) && m.node_busy && m.conn == ZW_CONN_ONLINE &&
+          m.have_wallet && m.wallet.total == 12345 && m.chain.blocks == 123 && m.generation == reply.generation);
+    zw_connect_text(&m, text, sizeof(text));
+    CHECK("the first timeout shows a calm retry status", !strcmp(text, zw_node_busy_text));
+    reply.err = ZW_OK;
+    reply.chain = m.chain;
+    CHECK("a successful retry clears the busy status", zw_model_apply(&m, &reply) &&
+          !m.node_busy && m.conn == ZW_CONN_ONLINE);
+    reply.err = ZW_ERR_TIMEOUT;
+    CHECK("two consecutive timeouts retire the connection and keep the cached balance",
+          zw_model_apply(&m, &reply) && m.node_busy && zw_model_apply(&m, &reply) &&
+          m.conn == ZW_CONN_REFUSED && !m.node_busy && m.wallet_cached && m.wallet.total == 12345);
+    test_busy_refusals(&m);
+    zw_model_free(&m);
+}
+
+static void test_same_poll(void)
+{
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    const enum zw_query kinds[] = {ZW_Q_CHAIN, ZW_Q_WALLET, ZW_Q_NET, ZW_Q_INFO, ZW_Q_BALANCES};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        struct zw_result r = {.kind = kinds[i], .generation = m.generation, .err = ZW_OK};
+        r.chain.blocks = 10;
+        r.wallet = (struct zw_wallet){.known = true, .total = 12345, .lock_known = true};
+        r.net.connections = 2;
+        r.info.solps = 432;
+        if (r.kind == ZW_Q_BALANCES) r.bal = calloc(1, sizeof(*r.bal));
+        CHECK("the first routine poll value is published", zw_model_apply(&m, &r));
+        if (r.kind == ZW_Q_BALANCES) r.bal = calloc(1, sizeof(*r.bal));
+        CHECK("the same routine poll value does not dirty the model", !zw_model_apply(&m, &r));
+    }
+    zw_model_free(&m);
+}
+
 /* Coalescing, deterministically: the worker is held in a 400 ms getnetworkinfo, so
  * the first CHAIN enqueue is queued and the second finds it still pending. */
 static void test_worker_coalescing(void)
@@ -2196,10 +2255,11 @@ static void check_home_balance_repaint(struct scene *s)
     struct app a = { .ui = s->ui, .screen = ZW_SCREEN_HOME };
     struct gui_rect damage[8];
     (void)gui_ui_take_dirty(s->ui, damage, 8);
-    update_wallet_freshness(&a, ZW_Q_BALANCES, false, true);
-    update_wallet_freshness(&a, ZW_Q_BALANCES, true, false);
-    CHECK("Discarded or failed balance replies leave the table alone", gui_ui_take_dirty(s->ui, damage, 8) == 0);
-    update_wallet_freshness(&a, ZW_Q_BALANCES, true, true);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, false, true, true);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, true, false, true);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, true, true, false);
+    CHECK("Discarded, failed or identical balance replies leave the table alone", gui_ui_take_dirty(s->ui, damage, 8) == 0);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, true, true, true);
     const struct gui_node *table = node_of(s, "h_balances");
     size_t count = gui_ui_take_dirty(s->ui, damage, 8);
     CHECK("A complete balance refresh repaints the address table", count == 1 && table &&
@@ -2453,6 +2513,7 @@ static bool app_case_connect(struct app *a, struct node *n)
     a->model.send = zw_send_new();
     a->worker = zw_worker_start(a->win, &n->opt);
     a->screen = ZW_SCREEN_HOME;
+    a->model_dirty = true;
     return a->win && a->tree && a->ui && a->model.send && a->worker && a->model.bal;
 }
 
@@ -4861,7 +4922,13 @@ static bool zw_backup_test_show(struct app *a)
 {
     bool clicked = chooser_click(a, "phrase_show");
     settle(a);
-    return clicked && gui_tree_find(a->tree, "backup_grid") >= 0;
+    return clicked && a->phrase.words[0][0] && gui_tree_find(a->tree, "backup_grid") >= 0;
+}
+
+static bool zw_backup_test_hidden(struct app *a)
+{
+    return gui_tree_find(a->tree, "backup_grid") < 0 &&
+           gui_tree_find(a->tree, "phrase_show") >= 0;
 }
 
 static bool zw_backup_test_zero(const void *data, size_t len)
@@ -4894,7 +4961,7 @@ static void zw_backup_test_grid(struct app *a)
     for (unsigned i = 1; i <= ZW_BACKUP_WORDS; i++) {
         char id[20], expected[24];
         snprintf(id, sizeof(id), "backup_word%u", i);
-        snprintf(expected, sizeof(expected), "%u. %s", i, i == ZW_BACKUP_WORDS ? "art" : "abandon");
+        snprintf(expected, sizeof(expected), "%2u  %s", i, i == ZW_BACKUP_WORDS ? "art" : "abandon");
         int at = gui_tree_find(a->tree, id);
         if (at < 0) { ordered = false; break; }
         const struct gui_node *n = &a->tree->nodes[at];
@@ -4912,12 +4979,30 @@ static void zw_backup_test_grid(struct app *a)
     CHECK("the numbered phrase cells cannot be copied", private && clipboard_is(a, "prior"));
 }
 
+static void zw_backup_test_layout(struct app *a)
+{
+    gui_headless_set_size(a->win, 1925, 1260, 1.75f);
+    settle(a);
+    int status = gui_tree_find(a->tree, "phrase_status");
+    int card = gui_tree_find(a->tree, "backup_phrase");
+    int restore = gui_tree_find(a->tree, "backup_restore");
+    int files = gui_tree_find(a->tree, "backup_file");
+    CHECK("at 175% DPI Backup matches beta15 plain status, hidden grid, and visible cards",
+          status >= 0 && card >= 0 && restore >= 0 && files >= 0 &&
+          a->tree->nodes[status].style == GS_STATUS_WARN &&
+          strstr(zw_backup_test_text(a, "phrase_status"), "Not written down yet") &&
+          strstr(zw_backup_test_text(a, "phrase_status"), "1 older address with money") &&
+          zw_backup_test_hidden(a));
+    gui_headless_set_size(a->win, 1100, 1050, 1.0f);
+    settle(a);
+}
+
 static void zw_backup_test_reveal(struct app *a, struct node *n)
 {
-    CHECK("opening Backup refreshes the probe without fetching secrets", zw_backup_test_open(a) &&
-          zw_mock_calls(n->mock, "z_getphraseinfo") >= 2 && !zw_mock_calls(n->mock, "z_getrecoveryphrase"));
-    CHECK("the Backup card shows the first 16 hex characters of the fingerprint",
-          !strcmp(zw_backup_test_text(a, "phrase_fingerprint"), "Seed fingerprint: " PHRASE_SHORT_ID));
+    CHECK("opening Backup uses the session's single phrase info query and keeps the grid hidden",
+          zw_backup_test_open(a) && zw_backup_test_hidden(a) &&
+          zw_mock_calls(n->mock, "z_getphraseinfo") == 1 && !zw_mock_calls(n->mock, "z_getrecoveryphrase"));
+    zw_backup_test_layout(a);
     CHECK("Show phrase reveals the numbered words", zw_backup_test_show(a));
     zw_backup_test_grid(a);
     int at = gui_tree_find(a->tree, "backup_word1");
@@ -4928,27 +5013,36 @@ static void zw_backup_test_reveal(struct app *a, struct node *n)
           len && zw_backup_test_zero(a->tree->text + off, len) && zw_backup_test_empty(a));
     zw_backup_redraw(a);
     render(a);
-    CHECK("Hide erases the words and removes the grid",
+    CHECK("Hide erases the words and collapses the grid",
           zw_backup_test_show(a) && chooser_click(a, "phrase_hide") && zw_backup_test_empty(a) &&
-          gui_tree_find(a->tree, "backup_grid") < 0);
+          zw_backup_test_hidden(a));
 }
 
-static void zw_backup_test_leave(struct app *a)
+static void zw_backup_test_leave(struct app *a, struct node *n)
 {
     CHECK("the phrase can be shown again", zw_backup_test_show(a));
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
     press_shortcut(a, GUI_KEY_ESCAPE, 0);
     CHECK("Escape wipes both secrets without leaving Backup", a->screen == ZW_SCREEN_BACKUP &&
-          gui_tree_find(a->tree, "backup_grid") < 0 && zw_backup_test_empty(a));
+          zw_backup_test_hidden(a) && zw_backup_test_empty(a));
     CHECK("the wallet starts an explicit reveal", chooser_click(a, "phrase_show"));
     set_screen(a, ZW_SCREEN_HOME);
     settle(a);
     CHECK("a reveal reply arriving after navigation is discarded", zw_backup_test_empty(a));
-    CHECK("a verified-status check can still start after navigation", chooser_click(a, "backup_open"));
+    CHECK("Backup can reopen from the Home reminder after navigation", chooser_click(a, "backup_open"));
     settle(a);
     CHECK("the user can reveal before leaving Backup again", zw_backup_test_show(a));
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
-    CHECK("switching tabs wipes both secrets", chooser_click(a, "nav_receive") && zw_backup_test_empty(a));
+    CHECK("switching tabs immediately wipes both revealed secrets",
+          chooser_click(a, "nav_receive") && zw_backup_test_empty(a));
+    CHECK("reentering Backup keeps the cached metadata and hides the grid", zw_backup_test_open(a) &&
+          zw_backup_test_hidden(a) && zw_mock_calls(n->mock, "z_getphraseinfo") == 1);
+}
+
+static bool zw_backup_restore_secret_text(struct app *a)
+{
+    int at = gui_tree_find(a->tree, ZW_PHRASE_INPUT);
+    return at >= 0 && a->tree->nodes[at].ikind == GUI_IN_TEXT && (a->tree->nodes[at].flags & GUI_F_SECRET);
 }
 
 static void zw_backup_test_quiz(struct app *a, struct node *n)
@@ -4958,7 +5052,7 @@ static void zw_backup_test_quiz(struct app *a, struct node *n)
         gui_ui_input_set(a->ui, zw_backup_quiz_ids[i], q[i] == 23 ? "  ART " : "  ABANDON  ");
     gui_ui_input_set(a->ui, zw_backup_quiz_ids[1], "paper");
     CHECK("two correct answers cannot verify a phrase", chooser_click(a, "backup_check") &&
-          strstr(zw_backup_test_text(a, "backup_check_error"), "don't match") &&
+          strstr(zw_backup_test_text(a, "backup_check_error"), "doesn't match") &&
           !a->phrase.verified && !zw_backup_read_written(n->dir, PHRASE_ID));
     gui_ui_input_set(a->ui, zw_backup_quiz_ids[1], q[1] == 23 ? "\t ArT \t" : "\t AbAnDoN \t");
     CHECK("three case-insensitive trimmed answers verify and cleanse the phrase and quiz",
@@ -4998,16 +5092,18 @@ static void zw_backup_test_move(struct app *a, struct node *n)
 
 static void zw_backup_test_restore_counter(struct app *a, struct node *n)
 {
-    CHECK("the restore counter starts at zero and Restore is disabled", zw_backup_test_open(a) &&
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "0 / 24 words") && !chooser_click(a, "phrase_restore"));
+    CHECK("the restore counter starts empty and Restore is disabled", zw_backup_test_open(a) &&
+          zw_backup_restore_secret_text(a) &&
+          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Enter 24 words separated by spaces.") &&
+          !chooser_click(a, "phrase_restore"));
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, "abandon art");
     render(a);
     CHECK("the counter updates on input and rejects a short phrase",
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "2 / 24 words") && !chooser_click(a, "phrase_restore"));
+          !strcmp(zw_backup_test_text(a, "backup_word_count"), "2 of 24 words") && !chooser_click(a, "phrase_restore"));
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE " art");
     render(a);
     CHECK("Restore is disabled with more than 24 words",
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "25 / 24 words") && !chooser_click(a, "phrase_restore"));
+          strstr(zw_backup_test_text(a, "backup_word_count"), "25 words") && !chooser_click(a, "phrase_restore"));
     static const char multi[] = "  " PHRASE_FOUR "\n" PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR
                                 "abandon abandon abandon art  ";
     gui_clipboard_set_text(a->win, multi, sizeof(multi) - 1);
@@ -5016,9 +5112,9 @@ static void zw_backup_test_restore_counter(struct app *a, struct node *n)
     press_shortcut(a, GUI_KEY_V, GUI_MOD_CTRL);
     gui_clipboard_set_text(a->win, "", 0);
     CHECK("24 words enable Restore and open a confirmation before any RPC",
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Ready: 24 words") &&
+          !strcmp(zw_backup_test_text(a, "backup_word_count"), "24 words ready") &&
           chooser_click(a, "phrase_restore") && a->model.menu == ZW_MENU_RESTORE &&
-          strstr(zw_backup_test_text(a, "backup_question"), "This triggers a chain rescan") &&
+          strstr(zw_backup_test_text(a, "backup_question"), "rescans the blockchain") &&
           !zw_mock_calls(n->mock, "z_restorefromphrase"));
     CHECK("Cancel returns to the typed draft without restoring", chooser_click(a, "backup_cancel") &&
           a->phrase.restore_words == ZW_BACKUP_WORDS && !zw_mock_calls(n->mock, "z_restorefromphrase"));
@@ -5033,9 +5129,11 @@ static void zw_backup_test_restore(struct app *a, struct node *n)
                "{\"available\":true,\"fingerprint\":\"cafebeef\",\"not_covered\":[\"t3\",\"zs2\"]}");
     unsigned infos = zw_mock_calls(n->mock, "z_getphraseinfo");
     unsigned balances = zw_mock_calls(n->mock, "listunspent");
-    CHECK("confirming starts the rescan and disables another restore", chooser_click(a, "phrase_restore") &&
+    CHECK("confirming scrubs the draft before the rescan and disables another restore",
+          chooser_click(a, "phrase_restore") &&
           chooser_click(a, "backup_confirm") && !chooser_click(a, "phrase_restore") &&
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Restoring and rescanning..."));
+          zw_backup_test_input_zero(a, ZW_PHRASE_INPUT) &&
+          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Restoring... Keep ZClassic open."));
     set_screen(a, ZW_SCREEN_HOME);
     settle(a);
     CHECK("the rescan completes after leaving Backup and sends one normalized argument",
@@ -5078,7 +5176,7 @@ static bool zw_backup_test_connect(struct app *a, struct node *n, const struct c
     n->opt.qa_frames = 1;
     n->opt.backend = GUI_BACKEND_HEADLESS;
     n->opt.width = 1100;
-    n->opt.height = 720;
+    n->opt.height = 1050;
     char err[64];
     if (!open_window(a, err, sizeof(err)) || !prepare_session(a)) return false;
     start_session(a, NULL);
@@ -5100,6 +5198,31 @@ static void zw_backup_test_write_rpc(struct node *n)
                "\",\"not_covered\":[\"zero\",\"" SEND_T1 "\",\"another-empty\"]}");
     write_file(n->dir, "z_getrecoveryphrase.json",
                "{\"phrase\":\"" PHRASE_FIXTURE "\",\"fingerprint\":\"" PHRASE_ID "\"}");
+}
+
+static void zw_backup_test_file(struct app *a, struct node *n, bool legacy)
+{
+    const char *path = "C:\\Backups\\wallet-ux5.dat";
+    const char *wire = legacy ? "\"backupwallet\",\"params\":[\"wallet-ux5.dat\"]" :
+                               "\"backupwallet\",\"params\":[\"C:\\\\Backups\\\\wallet-ux5.dat\"]";
+    n->opt.backend = GUI_BACKEND_AUTO;
+    n->opt.qa_frames = 0;
+    write_file(n->dir, "backupwallet.json", legacy ? "\"C:\\\\Node\\\\backups\\\\wallet-ux5.dat\"" : "null");
+    CHECK("choosing a wallet backup queues the operation and gives immediate status",
+          zw_backup_file_submit(a, path) && a->phrase.pending == ZW_BACKUP_FILE &&
+          !strcmp(a->phrase.file_message, "Creating wallet backup..."));
+    settle(a);
+    CHECK("the worker sends backupwallet to the selected endpoint and reports success",
+          zw_mock_calls(n->mock, "backupwallet") == 1 && zw_mock_saw(n->mock, wire) &&
+          a->phrase.pending == ZW_PHRASE_IDLE && strstr(a->phrase.file_message, "backup saved"));
+    write_file(n->dir, "backupwallet.err", "-8\tfixture duplicate");
+    bool queued = zw_backup_file_submit(a, path);
+    settle(a);
+    CHECK("backup failure gives clear status", queued &&
+          strstr(a->phrase.file_message, "backup with that name already exists"));
+    remove_file(n->dir, "backupwallet.err");
+    n->opt.backend = GUI_BACKEND_HEADLESS;
+    n->opt.qa_frames = 1;
 }
 
 static void zw_backup_test_restart(struct app *a, struct node *n, const struct connection_options *connections)
@@ -5131,7 +5254,8 @@ static void zw_backup_test_beta15(void)
               a.phrase.coverage.n == 1 && !strcmp(a.phrase.coverage.addresses[0], SEND_T1) &&
               strstr(zw_backup_test_text(&a, "backup_reminder_text"), "Write down your 24-word"));
         zw_backup_test_reveal(&a, &n);
-        zw_backup_test_leave(&a);
+        zw_backup_test_leave(&a, &n);
+        zw_backup_test_file(&a, &n, true);
         zw_backup_test_start_quiz(&a, &n);
         zw_backup_test_move(&a, &n);
         zw_backup_test_restart(&a, &n, &connections);
@@ -5142,11 +5266,12 @@ static void zw_backup_test_beta15(void)
 static void zw_backup_test_cap(struct node *n)
 {
     struct zw_phrase_job job = {.op = ZW_PHRASE_INFO, .profile = n->opt.profile, .port = n->port};
+    struct zw_balances balances = {0};
     snprintf(job.datadir, sizeof(job.datadir), "%s", n->dir);
     char reply[2048] = "{\"available\":true,\"fingerprint\":\"" PHRASE_ID "\",\"not_covered\":[\"unfunded\"";
     size_t o = strlen(reply);
     for (unsigned i = 0; i < 40; i++) {
-        struct zw_bal_row *r = &job.balances.rows[job.balances.n++];
+        struct zw_bal_row *r = &balances.rows[balances.n++];
         snprintf(r->addr, sizeof(r->addr), "tfixture%02u", i);
         r->zat = 1;
         o += (size_t)snprintf(reply + o, sizeof(reply) - o, ",\"%s\"", r->addr);
@@ -5155,10 +5280,13 @@ static void zw_backup_test_cap(struct node *n)
     write_file(n->dir, "z_getphraseinfo.json", reply);
     struct zw_result r = {0};
     zw_phrase_rpc(n->rpc, &job, &r);
+    struct zw_phrase_view view = {.uncovered = r.phrase_uncovered};
+    zw_backup_coverage_update(&view, &balances);
     CHECK("coverage keeps only the first 32 unique funded rows and reports overflow", r.err == ZW_OK &&
-          r.phrase_coverage.n == ZW_BACKUP_FUNDED && r.phrase_coverage.more &&
-          !strcmp(r.phrase_coverage.addresses[0], "tfixture00") &&
-          !strcmp(r.phrase_coverage.addresses[ZW_BACKUP_FUNDED - 1], "tfixture31"));
+          view.coverage.n == ZW_BACKUP_FUNDED && view.coverage.more &&
+          !strcmp(view.coverage.addresses[0], "tfixture00") &&
+          !strcmp(view.coverage.addresses[ZW_BACKUP_FUNDED - 1], "tfixture31"));
+    zw_result_release(&r);
 }
 
 static void test_native_lock_methods(struct node *n)
@@ -5358,7 +5486,11 @@ static void zw_backup_test_native(void)
               gui_tree_find(a.tree, "phrase_restore") >= 0 && gui_tree_find(a.tree, "phrase_show") < 0);
         write_file(n.dir, "z_getphraseinfo.json",
                    "{\"available\":true,\"fingerprint\":\"" PHRASE_ID "\",\"not_covered\":[]}");
-        CHECK("opening Backup refreshes availability", zw_backup_test_open(&a) && a.phrase.available);
+        CHECK("reopening Backup leaves cached availability alone", zw_backup_test_open(&a) && !a.phrase.available);
+        refresh_now(&a);
+        settle(&a);
+        CHECK("explicit refresh updates phrase availability", a.phrase.available);
+        zw_backup_test_file(&a, &n, false);
         CHECK("the Z23-compatible fixture can reveal its phrase", zw_backup_test_show(&a));
         gui_ui_input_set(a.ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE);
         const struct gui_event close = {.type = GUI_EV_CLOSE};
@@ -5984,6 +6116,8 @@ int test_z23wallet(void)
     test_hostile_numbers();
     test_model();
     test_model_watchdog();
+    test_busy_node();
+    test_same_poll();
     test_sync_texts();
     test_worker();
     test_shell();

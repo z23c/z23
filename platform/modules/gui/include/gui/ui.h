@@ -50,6 +50,7 @@ enum gui_style {
     GS_ICON_CRIT, GS_WARN_TEXT,
     /* Send: address and amount borders (visual_spec: valid #34c759, invalid #c0392b). */
     GS_INPUT_VALID, GS_INPUT_INVALID, GS_TX_PENDING,
+    GS_STATUS_OK, GS_STATUS_WARN,
     GS_COUNT
 };
 

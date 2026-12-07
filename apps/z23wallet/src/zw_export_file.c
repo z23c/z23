@@ -139,3 +139,24 @@ enum zw_csv_selection zw_export_csv_dialog(struct gui_window *win, struct zw_csv
     return ZW_CSV_ERROR;
 #endif
 }
+
+enum zw_csv_selection zw_backup_file_dialog(struct gui_window *win, char path[ZW_PATH])
+{
+#if defined(_WIN32)
+    HWND owner = GetActiveWindow();
+    if (!owner || GetWindowLongPtrW(owner, GWLP_USERDATA) != (LONG_PTR)win) return ZW_CSV_ERROR;
+    wchar_t selected[ZW_PATH] = L"wallet-backup.dat";
+    OPENFILENAMEW ofn = {
+        .lStructSize = sizeof(ofn), .hwndOwner = owner, .lpstrTitle = L"Backup wallet file",
+        .lpstrDefExt = L"dat", .lpstrFilter = L"Wallet backup (*.dat)\0*.dat\0",
+        .lpstrFile = selected, .nMaxFile = ZW_PATH,
+        .Flags = OFN_EXPLORER | OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT
+    };
+    if (!GetSaveFileNameW(&ofn)) return CommDlgExtendedError() ? ZW_CSV_ERROR : ZW_CSV_CANCELLED;
+    return zw_narrow(selected, path, ZW_PATH, true) ? ZW_CSV_SELECTED : ZW_CSV_ERROR;
+#else
+    (void)win;
+    (void)path;
+    return ZW_CSV_ERROR;
+#endif
+}

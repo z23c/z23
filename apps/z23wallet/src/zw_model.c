@@ -68,6 +68,7 @@ static void retire_endpoint_observations(struct zw_model *m)
  * reply of the stuck request is dropped instead of applied. */
 void zw_model_watchdog(struct zw_model *m, uint16_t port)
 {
+    m->node_busy = false;
     retire_endpoint_observations(m);
     retire_submitted(m);
     if (m->conn == ZW_CONN_STARTING || m->conn == ZW_CONN_ONLINE) {
@@ -398,12 +399,44 @@ static void update_offline_wallet(struct zw_model *m, const struct zw_model *bef
     }
 }
 
+static bool balance_row_equal(const struct zw_bal_row *a, const struct zw_bal_row *b)
+{
+    return a->zat == b->zat && a->confirmed_zat == b->confirmed_zat &&
+           a->unconfirmed == b->unconfirmed && a->kind == b->kind && !strcmp(a->addr, b->addr);
+}
+
+static bool balances_equal(const struct zw_balances *a, const struct zw_balances *b)
+{
+    if (!a || !b) return a == b;
+    if (a->n != b->n || a->more != b->more || a->any_unconfirmed != b->any_unconfirmed) return false;
+    for (size_t i = 0; i < a->n; i++)
+        if (!balance_row_equal(&a->rows[i], &b->rows[i])) return false;
+    return true;
+}
+
+static int peerless_stage(int polls)
+{
+    return polls >= 36 ? 2 : polls >= 3 ? 1 : 0;
+}
+
+static bool tolerate_timeout(const struct zw_model *m, const struct zw_result *r)
+{
+    return r->err == ZW_ERR_TIMEOUT && m->conn == ZW_CONN_ONLINE && !m->node_busy;
+}
+
 static bool apply_connection_result(struct zw_model *m, struct zw_result *r)
 {
     struct zw_model before = *m;
-    if (node_changed(m, r)) retire_network(m);
+    bool handover = node_changed(m, r);
+    if (handover) retire_network(m);
+    else if (tolerate_timeout(m, r)) {
+        m->node_busy = true;
+        zw_result_release(r);
+        return true;
+    }
+    m->node_busy = false;
     bool ok = r->err == ZW_OK;
-    bool bal_changed = r->kind == ZW_Q_BALANCES && ok && r->bal;
+    bool bal_changed = r->kind == ZW_Q_BALANCES && ok && !balances_equal(m->bal, r->bal);
     if (ok || r->port) m->port = r->port;
     if (ok || r->datadir[0]) zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
     zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
@@ -414,6 +447,8 @@ static bool apply_connection_result(struct zw_model *m, struct zw_result *r)
     update_offline_wallet(m, &before);
     zw_result_release(r);
     before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
+    if (peerless_stage(before.peerless_polls) == peerless_stage(m->peerless_polls))
+        before.peerless_polls = m->peerless_polls;
     return bal_changed || memcmp(&before, m, sizeof(*m)) != 0;
 }
 
@@ -610,6 +645,7 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
     return sync_key | k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
            bit(m->menu == ZW_MENU_FILE && zw_model_can_export(m), 24) |
            bit(m->menu == ZW_MENU_FILE && m->exporting, 25) |
+           bit(zw_backup_file_available(m), 26) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |
