@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_verify_sandbox.c", CAP_NONE, "In-memory patch-gate and sandbox-profile proofs over fabricated diffs; no filesystem, network, or process reach")
