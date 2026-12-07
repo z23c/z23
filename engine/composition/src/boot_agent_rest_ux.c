@@ -10,8 +10,11 @@
 #include <string.h>
 
 #define STATUS "/api/v1/status"
+#define HEALTH "/api/v1/health"
 #define WORK "/api/v1/work"
 #define WIKI "/api/v1/wiki"
+static const char rest_health_detail[] =
+    "Chain status unavailable. Retry after node warmup.";
 
 static const char *rest_principal_name(enum rpc_rest_principal principal)
 {
@@ -161,6 +164,92 @@ static bool rest_wiki(const struct rpc_http_rest_request *req,
     return answered;
 }
 
+static int64_t rest_health_count(const struct json_value *value)
+{
+    int64_t count = json_get_int(value);
+    return count > 0 ? count : 0;
+}
+
+static bool rest_health_metrics(const struct rpc_http_rest_request *req,
+                                const struct json_value *chain, struct json_value *out)
+{
+    struct json_value peers = {0};
+    if (chain->type == JSON_OBJ)
+        (void)boot_agent_rest_snapshot_rpc(req, "getconnectioncount", &peers, JSON_INT);
+    bool ok = json_push_kv_int(out, "height", rest_health_count(json_get(chain, "blocks"))) &&
+        json_push_kv_int(out, "headers", rest_health_count(json_get(chain, "headers"))) &&
+        json_push_kv_int(out, "peers", rest_health_count(&peers)) &&
+        json_push_kv_str(out, "network", json_get_str(json_get(chain, "chain")));
+    json_free(&peers);
+    return ok;
+}
+
+static bool rest_health_head(struct json_value *out, bool ok, bool ready, const char *phase)
+{
+    return json_push_kv_bool(out, "ok", ok) &&
+        json_push_kv_bool(out, "ready", ready) &&
+        json_push_kv_str(out, "phase", phase);
+}
+
+/* `phase` borrows `status` until the caller frees it. */
+static const char *rest_health_phase(struct json_value *status, char *warmup,
+                                     bool serving, bool ibd, const struct json_value *chain)
+{
+    json_set_object(status);
+    if (!boot_agent_rest_snapshot_status(status, warmup, serving, ibd, chain))
+        return NULL;
+    return json_get_str(json_get(status, "phase"));
+}
+
+static bool rest_health_unavailable(struct rpc_http_rest_response *resp, const char *phase)
+{
+    struct json_value out = {0};
+    json_set_object(&out);
+    bool ok = rest_health_head(&out, false, false, phase) &&
+        json_push_kv_str(&out, "detail", rest_health_detail);
+    bool answered = ok ? boot_agent_rest_json(resp, 503, &out)
+        : boot_agent_rest_error(resp, 500, "HEALTH_FAILED", "Could not build node health");
+    json_free(&out);
+    return answered;
+}
+
+static bool rest_health_serve(const struct rpc_http_rest_request *req,
+                              struct rpc_http_rest_response *resp,
+                              const struct json_value *chain, const char *phase, bool ready)
+{
+    struct json_value out = {0};
+    json_set_object(&out);
+    bool ok = rest_health_head(&out, true, ready, phase) &&
+        rest_health_metrics(req, chain, &out);
+    bool answered = ok ? boot_agent_rest_json(resp, 200, &out)
+        : boot_agent_rest_error(resp, 500, "HEALTH_FAILED", "Could not build node health");
+    json_free(&out);
+    return answered;
+}
+
+static bool rest_health(const struct rpc_http_rest_request *req,
+                        struct rpc_http_rest_response *resp)
+{
+    struct json_value chain = {0}, status = {0};
+    char phase_buf[256];
+    bool warming = rpc_is_in_warmup(phase_buf, sizeof(phase_buf));
+    bool chain_ok = !warming &&
+        boot_agent_rest_snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
+    bool ibd = !chain_ok || json_get_bool(json_get(&chain, "initialblockdownload"));
+    const char *phase = rest_health_phase(&status, warming ? phase_buf : NULL,
+                                          chain_ok, ibd, &chain);
+    bool answered;
+    if (!phase)
+        answered = boot_agent_rest_error(resp, 500, "HEALTH_FAILED", "Could not build node health");
+    else if (!chain_ok)
+        answered = rest_health_unavailable(resp, phase);
+    else
+        answered = rest_health_serve(req, resp, &chain, phase, !ibd);
+    json_free(&status);
+    json_free(&chain);
+    return answered;
+}
+
 static bool rest_resource(const char *path, const char *base)
 {
     size_t len = strlen(base);
@@ -171,14 +260,17 @@ bool boot_agent_rest_ux(const struct rpc_http_rest_request *req,
                         struct rpc_http_rest_response *resp)
 {
     bool status = strcmp(req->path, STATUS) == 0;
+    bool health = strcmp(req->path, HEALTH) == 0;
     bool work = rest_resource(req->path, WORK);
     bool wiki = rest_resource(req->path, WIKI);
-    if (!status && !work && !wiki)
+    if (!status && !health && !work && !wiki)
         return false;
     if (strcmp(req->method, "GET") != 0)
         return boot_agent_rest_error(resp, 405, "METHOD_NOT_ALLOWED", "Use GET for this route");
     if (!wiki && !(req->caps & RPC_REST_CAP_PUBLIC_READ))
         return boot_agent_rest_require_denied(req, resp, "public_read");
+    if (health)
+        return rest_health(req, resp);
     if (status)
         return rest_status(req, resp);
     if (work && strcmp(req->path, WORK) != 0)

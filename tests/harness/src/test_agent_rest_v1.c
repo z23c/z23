@@ -412,7 +412,8 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 21);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 22);
+        ASSERT(strstr(client->body, "\"GET " REST "/health\""));
         ASSERT(strstr(client->body, "\"GET " SNAPSHOT "\""));
         ASSERT(strstr(client->body, "\"GET " STREAM "\""));
         ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
@@ -1230,6 +1231,76 @@ static int rest_no_cookie(struct rest_client *client, const struct rpc_table *ta
     return failures;
 }
 
+static bool rest_health_clean(const char *body)
+{
+    return !strstr(body, "\"wallet\"") && !strstr(body, "\"seed\"") &&
+        !strstr(body, "\"balance\"") && !strstr(body, "\"phrase\"") &&
+        !strstr(body, "private_");
+}
+
+static int rest_health_ready(struct rest_client *client)
+{
+    int failures = 0;
+    static const char body[] =
+        "{\"ok\":true,\"ready\":true,\"phase\":\"ready\",\"height\":23,"
+        "\"headers\":24,\"peers\":12,\"network\":\"main\"}";
+    TEST_CASE("GET /api/v1/health is ready over api.sock and loopback TCP") {
+#if !defined(_WIN32)
+        char path[108];
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        ASSERT_EQ(rest_public(client, "GET", REST "/health", NULL), 200);
+        ASSERT(strcmp(client->body, body) == 0);
+        ASSERT(rest_health_clean(client->body));
+        client->unix_path = NULL;
+#endif
+        ASSERT_EQ(rest_public(client, "GET", REST "/health", NULL), 200);
+        ASSERT(strcmp(client->body, body) == 0);
+        ASSERT(rest_health_clean(client->body));
+    } TEST_END
+    client->unix_path = NULL;
+    return failures;
+}
+
+static int rest_health_warmup(struct rest_client *client)
+{
+    int failures = 0;
+    static const char body[] =
+        "{\"ok\":false,\"ready\":false,\"phase\":\"Opening database\","
+        "\"detail\":\"Chain status unavailable. Retry after node warmup.\"}";
+    set_rpc_warmup_started("Opening database");
+    TEST_CASE("GET /api/v1/health reports warmup before the node is ready") {
+        ASSERT_EQ(rest_public(client, "GET", REST "/health", NULL), 503);
+        ASSERT(strcmp(client->body, body) == 0);
+        ASSERT(strstr(client->body, "\"ready\":false"));
+        ASSERT(strstr(client->body, "\"phase\":\"Opening database\""));
+    } TEST_END
+    set_rpc_warmup_finished();
+    return failures;
+}
+
+static int rest_health_closed(struct rest_client *client)
+{
+    int failures = 0;
+    TEST_CASE("GET /api/v1/health rejects a foreign Host and a non-GET method") {
+        client->host = "evil.example";
+        ASSERT_EQ(rest_public(client, "GET", REST "/health", NULL), 421);
+        ASSERT(strstr(client->body, "DNS_REBINDING_BLOCKED"));
+        client->host = NULL;
+        ASSERT_EQ(rest_public(client, "POST", REST "/health", "{}"), 405);
+        ASSERT_EQ(rest_public(client, "GET", REST "/openapi.json", NULL), 200);
+        ASSERT(strstr(client->body, "\"/api/v1/health\""));
+    } TEST_END
+    client->host = NULL;
+    return failures;
+}
+
+static int rest_health_probe(struct rest_client *client)
+{
+    return rest_health_ready(client) + rest_health_warmup(client) +
+        rest_health_closed(client);
+}
+
 int test_agent_rest_v1(void)
 {
     int failures = rest_loopback();
@@ -1281,6 +1352,7 @@ int test_agent_rest_v1(void)
         failures += rest_snapshot_tcp(&client);
         failures += rest_snapshot_phrase_fallback(&client);
         failures += rest_snapshot_warmup(&client);
+        failures += rest_health_probe(&client);
         if (rest_ipv6_available()) {
             client.ipv6 = true;
             ASSERT_EQ(rest_public(&client, "GET", REST, NULL), 200);

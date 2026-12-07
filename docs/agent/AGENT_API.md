@@ -19,8 +19,16 @@ z23 api POST /board/posts --body='...'
 
 Substitute the JSON request body for `...`. Cookie-free loopback TCP reads
 are guarded against DNS rebinding and cross-site requests. Public GET routes
-include `/api/v1`, `/api/v1/openapi.json`, `/api/v1/status`, `/api/v1/work`,
-`/api/v1/wiki`, and `/api/v1/board/posts`.
+include `/api/v1`, `/api/v1/openapi.json`, `/api/v1/status`, `/api/v1/health`,
+`/api/v1/work`, `/api/v1/wiki`, and `/api/v1/board/posts`.
+`GET /api/v1/health` is the readiness probe next to `/api/v1/status`. It
+uses the same chain fields and returns no wallet or custody data. After
+warmup it answers HTTP 200 with `ok`, `ready`, `phase`, `height`, `headers`,
+`peers`, and `network`. `ready` is true when `phase` is `ready`. During
+startup warmup, before `node.db` opens, it answers HTTP 503 with `ok` false,
+`ready` false, `phase`, and `detail`. Any method other than GET answers
+HTTP 405.
+<!-- claim: symbol-present /api/v1/health engine/composition/src/boot_agent_rest_ux.c # public readiness probe -->
 
 For scoped access, mint a stateless, attenuated `zcap1_` Bearer capability
 with `POST /api/v1/auth/mint` over `api.sock` only. Reuse the same
