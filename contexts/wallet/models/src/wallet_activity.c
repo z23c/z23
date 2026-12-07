@@ -276,3 +276,25 @@ int db_wallet_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
     sqlite3_finalize(s);
     return rc == SQLITE_ROW || rc == SQLITE_DONE ? (int)n : -1;
 }
+
+/* The spender of a wallet note names a wallet transaction too (zclassicd
+ * answers it from mapWallet). One row is enough to say it exists; the
+ * note rows themselves carry no spend height, so nothing more is read. */
+bool db_wallet_note_spender_exists(struct node_db *ndb,
+                                   const uint8_t spent_txid[32])
+{
+    struct qb q;
+    sqlite3_stmt *s = NULL;
+    if (!ndb || !ndb->open || !spent_txid)
+        return false;
+    qb_select(&q, QB_T_wallet_sapling_notes);
+    qb_select_column(&q, QB_C_wallet_sapling_notes_txid);
+    qb_where_blob(&q, QB_C_wallet_sapling_notes_spent_txid, QB_EQ,
+                  spent_txid, 32);
+    qb_limit(&q, 1);
+    if (!qb_prepare_db(ndb->db, &q, &s))
+        return false; // raw-return-ok:callee-logged
+    int rc = AR_STEP_ROW_READONLY(s);
+    sqlite3_finalize(s);
+    return rc == SQLITE_ROW;
+}

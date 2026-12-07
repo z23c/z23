@@ -8,6 +8,9 @@
 
 #include "controllers/wallet_controller_internal.h"
 #include "base/hex.h"
+#include "models/wallet_activity.h"
+#include "primitives/block.h"
+#include "storage/disk_block_io.h"
 #include "wallet/wallet_public_frame.h"
 
 static bool wallet_detail_append_hex(struct json_value *result, const struct transaction *tx)
@@ -190,6 +193,180 @@ static bool wallet_detail_db_row(struct wallet_rpc_context *ctx, const struct db
     return encoded;
 }
 
+/* -- shielded-only detail (zclassicd gettransaction parity) ----------
+ * A transaction the wallet knows only through its Sapling notes: a note
+ * it received (the txids z_listreceivedbyaddress hands out) or a note row
+ * a transaction spent. zclassicd answers both from mapWallet; without
+ * this fallback every such id failed with "Invalid or non-wallet
+ * transaction id", which apps/z23wallet turned into an "(Unknown)"
+ * Activity row for each shielded receive. */
+
+/* The active-chain facts of one confirmed height: block hash, header time
+ * and confirmations counted from the chain tip, read under cs_main so all
+ * three describe the same chain. False when the wallet holds no chain
+ * state or the height is not on the active chain; confirmations is always
+ * filled, so an unconfirmed note reports 0 like the transparent path. */
+static bool wallet_shielded_chain_facts(struct wallet_rpc_context *ctx,
+                                        int height,
+                                        struct uint256 *block_hash,
+                                        int64_t *block_time,
+                                        int *confirmations)
+{
+    *confirmations = 0;
+    if (!ctx->main_state || height <= 0)
+        return false;
+    bool known = false;
+    zcl_mutex_lock(&ctx->main_state->cs_main);
+    int tip = active_chain_height(&ctx->main_state->chain_active);
+    if (height <= tip)
+        *confirmations = tip - height + 1;
+    const struct block_index *bi =
+        active_chain_at(&ctx->main_state->chain_active, height);
+    if (bi && bi->phashBlock) {
+        *block_hash = *bi->phashBlock;
+        *block_time = block_index_get_time(bi);
+        known = true;
+    }
+    zcl_mutex_unlock(&ctx->main_state->cs_main);
+    return known;
+}
+
+/* The transaction as it sits in the block body the note's height names,
+ * copied out only while that body is still the active chain's, mirroring
+ * rawtx_find_by_wallet_note in transaction_controller_wallet_lookup.c.
+ * Block-index entries are never freed, so reading `bi` after unlocking is
+ * safe. */
+static bool wallet_shielded_block_tx(struct wallet_rpc_context *ctx,
+                                     const struct uint256 *txid, int height,
+                                     struct transaction *tx)
+{
+    if (!ctx->main_state)
+        return false;
+    zcl_mutex_lock(&ctx->main_state->cs_main);
+    struct block_index *bi =
+        active_chain_at(&ctx->main_state->chain_active, height);
+    zcl_mutex_unlock(&ctx->main_state->cs_main);
+    struct block blk;
+    block_init(&blk);
+    bool found = false;
+    if (bi && read_block_from_disk_index(&blk, bi, ctx->datadir)) {
+        struct uint256 body_hash;
+        block_header_get_hash(&blk.header, &body_hash);
+        zcl_mutex_lock(&ctx->main_state->cs_main);
+        struct block_index *active = active_chain_at(
+            &ctx->main_state->chain_active, height);
+        bool still_active = active && active->phashBlock &&
+            uint256_eq(active->phashBlock, &body_hash);
+        zcl_mutex_unlock(&ctx->main_state->cs_main);
+        for (size_t i = 0; still_active && i < blk.num_vtx; i++) {
+            if (uint256_eq(&blk.vtx[i].hash, txid) &&
+                transaction_copy(tx, &blk.vtx[i])) {
+                found = true;
+                break;
+            }
+        }
+    }
+    block_free(&blk);
+    return found;
+}
+
+/* The raw transaction of a shielded-only wallet id: the mempool first,
+ * then the note's block body. False when neither holds readable bytes;
+ * the reply then reports an empty hex string rather than failing the
+ * whole lookup. */
+static bool wallet_shielded_tx_body(struct wallet_rpc_context *ctx,
+                                    const struct uint256 *txid, int height,
+                                    struct transaction *tx)
+{
+    if (ctx->mempool && tx_mempool_lookup(ctx->mempool, txid, tx))
+        return true;
+    if (!ctx->main_state || !ctx->datadir || height <= 0)
+        return false;
+    return wallet_shielded_block_tx(ctx, txid, height, tx);
+}
+
+/* The zclassicd-shaped fields of a shielded-only reply: the transparent
+ * delta is zero and details is empty exactly as zclassicd reports a
+ * transaction whose only wallet relevance is shielded, and
+ * time/timereceived follow the block header time, the one receive clock
+ * a Sapling note records. */
+static void wallet_shielded_detail_fields(struct json_value *result,
+                                          const struct uint256 *txid,
+                                          bool in_block,
+                                          const struct uint256 *block_hash,
+                                          int64_t block_time,
+                                          int confirmations)
+{
+    char hex[65];
+    json_set_object(result);
+    json_push_kv_real(result, "amount", 0.0);
+    json_push_kv_int(result, "confirmations", confirmations);
+    if (in_block) {
+        uint256_get_hex(block_hash, hex);
+        json_push_kv_str(result, "blockhash", hex);
+        json_push_kv_int(result, "blockindex", 0);
+        json_push_kv_int(result, "blocktime", block_time);
+    }
+    uint256_get_hex(txid, hex);
+    json_push_kv_str(result, "txid", hex);
+    json_push_kv_int(result, "time", in_block ? block_time : 0);
+    json_push_kv_int(result, "timereceived", in_block ? block_time : 0);
+    struct json_value details;
+    json_init(&details);
+    json_set_array(&details);
+    json_push_kv(result, "details", &details);
+    json_free(&details);
+}
+
+/* hex: the raw bytes when the mempool or the note's block still holds
+ * them, an empty string when pruned or unreadable. */
+static bool wallet_shielded_detail_hex(struct wallet_rpc_context *ctx,
+                                       const struct uint256 *txid, int height,
+                                       struct json_value *result)
+{
+    struct transaction tx;
+    if (!wallet_shielded_tx_body(ctx, txid, height, &tx))
+        return json_push_kv_str(result, "hex", "");
+    bool ok = wallet_detail_append_hex(result, &tx);
+    transaction_free(&tx);
+    return ok;
+}
+
+/* Build the shielded-only reply. A received note answers from its block
+ * height; a recorded spender has no height, hash or body in the wallet,
+ * so it answers with the fields the wallet can prove and confirmations
+ * unknown-zero, the same posture the transparent path takes for a
+ * mempool transaction. Everything else keeps the exact -5 refusal. */
+static bool wallet_detail_shielded_note(struct wallet_rpc_context *ctx,
+                                        const struct uint256 *txid,
+                                        struct json_value *result)
+{
+    struct db_sapling_note note;
+    memset(&note, 0, sizeof(note));
+    int have_note = wallet_ctx_db_ready(ctx)
+        ? db_wallet_tx_notes(ctx->node_db, txid->data, &note, 1) : 0;
+    struct uint256 block_hash;
+    uint256_set_null(&block_hash);
+    int64_t block_time = 0;
+    int confirmations = 0;
+    int height = 0;
+    bool in_block = false;
+    if (have_note > 0) {
+        height = note.block_height;
+        memory_cleanse(&note, sizeof(note));
+        in_block = wallet_shielded_chain_facts(ctx, height, &block_hash,
+                                               &block_time, &confirmations);
+    } else if (!wallet_ctx_db_ready(ctx) ||
+               !db_wallet_note_spender_exists(ctx->node_db, txid->data)) {
+        json_set_str(result, "Invalid or non-wallet transaction id");
+        LOG_FAIL("wallet", "gettransaction: tx not found in wallet");
+    }
+    wallet_shielded_detail_fields(result, txid, in_block, &block_hash,
+                                  block_time, confirmations);
+    return wallet_shielded_detail_hex(ctx, txid, in_block ? height : 0,
+                                      result);
+}
+
 bool rpc_gettransaction(const struct json_value *params, bool help,
                                  struct json_value *result)
 {
@@ -218,8 +395,10 @@ bool rpc_gettransaction(const struct json_value *params, bool help,
 
     const struct wallet_tx *wtx = wallet_get_tx(ctx->wallet, &txid);
     if (!wtx) {
-        json_set_str(result, "Invalid or non-wallet transaction id");
-        LOG_FAIL("wallet", "gettransaction: tx not found in wallet");
+        /* Not in wallet_transactions (durable or in-memory): the wallet
+         * may still hold it as a Sapling note, which zclassicd answers
+         * from mapWallet. Keeps the exact -5 refusal otherwise. */
+        return wallet_detail_shielded_note(ctx, &txid, result);
     }
 
     json_set_object(result);

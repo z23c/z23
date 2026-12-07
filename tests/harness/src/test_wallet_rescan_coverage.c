@@ -91,6 +91,7 @@
 #include "primitives/block.h"
 #include "bloom/merkle.h"
 #include "script/standard.h"
+#include "support/cleanse.h"
 #include "keys/pubkey.h"
 #include "json/json.h"
 
@@ -3553,6 +3554,358 @@ static bool wrc_v6_read_withdrawal(struct transaction *tx)
     return transaction_v6_decode_prefix(tx, &s, n) && !stream_remaining(&s);
 }
 
+/* -- S. shielded-only gettransaction parity (self-contained) ---------
+ * THE DEFECT: a transaction whose only wallet record is a Sapling note
+ * (every txid z_listreceivedbyaddress hands out) failed gettransaction
+ * with "Invalid or non-wallet transaction id", so apps/z23wallet showed
+ * "(Unknown)"/"-" for every shielded receive. The S fixture drives the
+ * real gettransaction RPC against a note row, a spender row, an unknown
+ * id and an in-memory transparent tx sharing the note's id. */
+#define WRC_S_TIP 3
+#define WRC_S_NOTE_AT 2
+#define WRC_S_TIME 1700001234u
+
+/* One shielded-only body: a single Sapling v4 tx with one all-zero
+ * output, the exact tx whose id the wallet note records. */
+static bool wrc_s_write_shielded_body(const char *datadir,
+                                      struct disk_block_pos *pos,
+                                      struct transaction *tx_out,
+                                      struct uint256 *block_hash)
+{
+    struct block blk;
+    block_init(&blk);
+    blk.header.nVersion = 4;
+    blk.header.nTime = WRC_S_TIME;
+    blk.header.nBits = 0x2000ffffu;
+    blk.num_vtx = 1;
+    blk.vtx = calloc(1, sizeof(*blk.vtx)); /* raw-alloc-ok:test-fixture */
+    bool wrote = false;
+    if (blk.vtx) {
+        struct transaction *t = &blk.vtx[0];
+        transaction_init(t);
+        t->overwintered = true;
+        t->version = 4;
+        t->version_group_id = 0x892F2085u;
+        t->v_shielded_output =
+            calloc(1, sizeof(*t->v_shielded_output)); /* raw-alloc-ok:test-fixture */
+        if (t->v_shielded_output) {
+            t->num_shielded_output = 1;
+            unsigned char msg_start[4] = { 0x24, 0xe9, 0x27, 0x64 };
+            wrote = wrc_set_merkle(&blk) &&
+                write_block_to_disk(&blk, pos, datadir, msg_start) &&
+                transaction_copy(tx_out, t);
+        }
+        if (wrote)
+            block_get_hash(&blk, block_hash);
+    }
+    block_free(&blk);
+    return wrote;
+}
+
+/* A note row whose only required meaning is its txid and height. `tag`
+ * keeps the UNIQUE nullifier distinct between fixture notes: an equal
+ * nullifier would make the second INSERT OR REPLACE drop the first row. */
+static void wrc_s_note_fill(struct db_sapling_note *n,
+                            const uint8_t txid[32], int height,
+                            const uint8_t spent_by[32], uint8_t tag)
+{
+    memset(n, 0, sizeof(*n));
+    memcpy(n->txid, txid, 32);
+    n->output_index = 0;
+    n->value = 50000000;
+    memset(n->rcm, 0x11, 32);
+    memset(n->ivk, 0x22, 32);
+    memset(n->diversifier, 0x33, 11);
+    memset(n->pk_d, 0x44, 32);
+    memset(n->cm, 0x55, 32);
+    memset(n->nullifier, tag, 32);
+    n->block_height = height;
+    if (spent_by) {
+        memcpy(n->spent_txid, spent_by, 32);
+        n->is_spent = true;
+    }
+}
+
+/* Run gettransaction once and leave `result` for the caller to assert. */
+static bool wrc_s_gettx(struct rpc_table *tbl, const char *txid_hex,
+                        struct json_value *result)
+{
+    struct json_value params = {0}, id = {0};
+    json_set_array(&params);
+    json_set_str(&id, txid_hex);
+    bool ok = json_push_back(&params, &id) &&
+        rpc_table_execute(tbl, "gettransaction", &params, result);
+    json_free(&id);
+    json_free(&params);
+    return ok;
+}
+
+static int wrc_s_expect_received(struct rpc_table *tbl, const char *txid_hex,
+                                 const char *block_hex, const char *wire_hex)
+{
+    int failures = 0;
+    struct json_value result;
+    json_init(&result);
+    bool ok = wrc_s_gettx(tbl, txid_hex, &result);
+    const struct json_value *amount = json_get(&result, "amount");
+    const struct json_value *details = json_get(&result, "details");
+    WRC_CHECK("S: a shielded-only note txid resolves, not -5",
+              ok && result.type == JSON_OBJ);
+    WRC_CHECK("S: txid echoes the exact 64-hex id",
+              strcmp(wrc_str(&result, "txid"), txid_hex) == 0);
+    WRC_CHECK("S: amount is zclassicd's transparent delta 0.0",
+              amount && amount->type == JSON_REAL &&
+              json_get_real(amount) == 0.0);
+    WRC_CHECK("S: confirmations counted from the note height",
+              wrc_int(&result, "confirmations") ==
+              WRC_S_TIP - WRC_S_NOTE_AT + 1);
+    WRC_CHECK("S: blockhash is the active block at the note height",
+              strcmp(wrc_str(&result, "blockhash"), block_hex) == 0);
+    WRC_CHECK("S: blockindex is 0 when the position is unknown",
+              wrc_int(&result, "blockindex") == 0);
+    WRC_CHECK("S: blocktime is that height's header time",
+              wrc_int(&result, "blocktime") == (int64_t)WRC_S_TIME);
+    WRC_CHECK("S: time follows the block header time",
+              wrc_int(&result, "time") == (int64_t)WRC_S_TIME);
+    WRC_CHECK("S: timereceived follows the block header time",
+              wrc_int(&result, "timereceived") == (int64_t)WRC_S_TIME);
+    WRC_CHECK("S: details is an empty array",
+              details && details->type == JSON_ARR &&
+              details->num_children == 0);
+    WRC_CHECK("S: hex is the block body wire",
+              strcmp(wrc_str(&result, "hex"), wire_hex) == 0);
+    json_free(&result);
+    return failures;
+}
+
+static int wrc_s_expect_spender(struct rpc_table *tbl,
+                                const char *spend_hex)
+{
+    int failures = 0;
+    struct json_value result;
+    json_init(&result);
+    bool ok = wrc_s_gettx(tbl, spend_hex, &result);
+    const struct json_value *amount = json_get(&result, "amount");
+    WRC_CHECK("S: a recorded spender of a note resolves, not -5",
+              ok && result.type == JSON_OBJ);
+    WRC_CHECK("S: spender txid echoes the exact 64-hex id",
+              strcmp(wrc_str(&result, "txid"), spend_hex) == 0);
+    WRC_CHECK("S: spender amount is the transparent delta 0.0",
+              amount && amount->type == JSON_REAL &&
+              json_get_real(amount) == 0.0);
+    WRC_CHECK("S: spender confirmations are unknown-zero",
+              wrc_int(&result, "confirmations") == 0);
+    WRC_CHECK("S: no blockhash is invented for an unrecorded spend",
+              json_get(&result, "blockhash") == NULL);
+    WRC_CHECK("S: spender time and timereceived are 0",
+              wrc_int(&result, "time") == 0 &&
+              wrc_int(&result, "timereceived") == 0);
+    WRC_CHECK("S: spender hex is empty when the body is unrecorded",
+              strcmp(wrc_str(&result, "hex"), "") == 0);
+    json_free(&result);
+    return failures;
+}
+
+/* The exact wire hex the block-body read path must reproduce. NULL when
+ * the fixture's own serialization fails; the caller then expects "". */
+static char *wrc_s_wire_hex(const struct transaction *tx)
+{
+    char *hex = NULL;
+    struct byte_stream wire;
+    stream_init(&wire, 256);
+    if (wallet_tx_write_wire(tx, &wire) && !wire.error && wire.size > 0) {
+        hex = zcl_malloc(2 * wire.size + 1, "S: wire hex");
+        if (hex)
+            zcl_hex_encode(wire.data, wire.size, hex);
+    }
+    stream_free(&wire);
+    return hex;
+}
+
+static int wrc_s_expect_unknown(struct rpc_table *tbl, const char *unknown_hex)
+{
+    int failures = 0;
+    struct json_value result;
+    json_init(&result);
+    bool ok = wrc_s_gettx(tbl, unknown_hex, &result);
+    WRC_CHECK("S: a genuinely unknown id still refuses -5",
+              !ok && result.type == JSON_STR &&
+              strcmp(json_get_str(&result),
+                     "Invalid or non-wallet transaction id") == 0);
+    json_free(&result);
+    return failures;
+}
+
+/* Transparent precedence: once the same id also lives in the in-memory
+ * wallet, the transparent path answers (no "details" key, its own receive
+ * time) and the shielded fallback stays a fallback. */
+static int wrc_s_expect_precedence(struct rpc_table *tbl, struct wallet *w,
+                                   const struct transaction *shield_tx,
+                                   const char *txid_hex,
+                                   const char *expect_wire)
+{
+    int failures = 0;
+    struct wallet_tx own;
+    memset(&own, 0, sizeof(own));
+    transaction_init(&own.tx);
+    own.time_received = 123;
+    struct json_value result;
+    json_init(&result);
+    bool added = transaction_copy(&own.tx, shield_tx) &&
+        wallet_add_to_wallet(w, &own);
+    bool ok = wrc_s_gettx(tbl, txid_hex, &result);
+    WRC_CHECK("S: an in-memory transparent tx outranks the note row",
+              added && ok && json_get(&result, "details") == NULL &&
+              wrc_int(&result, "time") == 123 &&
+              strcmp(wrc_str(&result, "hex"), expect_wire) == 0);
+    json_free(&result);
+    transaction_free(&own.tx);
+    return failures;
+}
+
+static int wrc_s_detail_shielded(const char *basedir)
+{
+    int failures = 0;
+    char sdir[300];
+    snprintf(sdir, sizeof(sdir), "%s_s", basedir);
+    char blocksdir[360];
+    if (!wrc_g_make_fixture_dirs(sdir, blocksdir, sizeof(blocksdir)))
+        return wrc_expect("S: fixture directory", false);
+
+    struct node_db ndb;
+    char dbpath[380];
+    snprintf(dbpath, sizeof(dbpath), "%s/node.db", sdir);
+    failures += wrc_expect("S: node_db_open", node_db_open(&ndb, dbpath));
+
+    struct disk_block_pos pos;
+    disk_block_pos_init(&pos);
+    struct transaction shield_tx;
+    transaction_init(&shield_tx);
+    struct uint256 block_hash;
+    memset(&block_hash, 0, sizeof(block_hash));
+    failures += wrc_expect("S: shielded-only body written",
+                           wrc_s_write_shielded_body(sdir, &pos, &shield_tx,
+                                                     &block_hash));
+
+    /* A four-entry chain; only the note's height carries the real body
+     * hash and header time, so a wrong-height read cannot pass. */
+    struct block_index idx[WRC_S_TIP + 1];
+    struct block_index *chain[WRC_S_TIP + 1];
+    struct uint256 other_hash;
+    other_hash = block_hash;
+    other_hash.data[0] ^= 1;
+    for (int i = 0; i <= WRC_S_TIP; i++) {
+        block_index_init(&idx[i]);
+        idx[i].nHeight = i;
+        idx[i].nFile = pos.nFile;
+        idx[i].nDataPos = pos.nPos;
+        idx[i].nStatus = BLOCK_HAVE_DATA;
+        idx[i].phashBlock = &other_hash;
+        idx[i].nTime = WRC_S_TIME + (unsigned)(i - WRC_S_NOTE_AT);
+        chain[i] = &idx[i];
+    }
+    idx[WRC_S_NOTE_AT].phashBlock = &block_hash;
+
+    struct main_state ms;
+    main_state_init(&ms);
+    free(ms.chain_active.chain);
+    ms.chain_active.chain = chain;
+    ms.chain_active.height = WRC_S_TIP;
+    ms.chain_active.capacity = WRC_S_TIP + 1;
+
+    struct wallet_sqlite ws;
+    failures += wrc_expect("S: wallet_sqlite_open",
+                           wallet_sqlite_open(&ws, ndb.db));
+
+    /* The wallet records the shielded receive as a note row only: no
+     * wallet_transactions row, exactly the live-parity gap. */
+    struct db_sapling_note note;
+    wrc_s_note_fill(&note, shield_tx.hash.data, WRC_S_NOTE_AT, NULL, 0x66);
+    uint8_t spend_txid[32];
+    memset(spend_txid, 0xDD, 32);
+    struct db_sapling_note spent;
+    uint8_t spent_note_txid[32];
+    memset(spent_note_txid, 0xCC, 32);
+    wrc_s_note_fill(&spent, spent_note_txid, 1, spend_txid, 0x77);
+    failures += wrc_expect("S: note and spender rows saved",
+                           db_sapling_note_save(&ndb, &note) &&
+                           db_sapling_note_save(&ndb, &spent));
+    memory_cleanse(&note, sizeof(note));
+    memory_cleanse(&spent, sizeof(spent));
+
+    struct wallet *w = zcl_calloc(1, sizeof(*w), "S: shielded wallet");
+    struct tx_mempool mempool;
+    tx_mempool_init(&mempool, 0);
+    struct rpc_table wtbl;
+    rpc_table_init(&wtbl);
+    register_wallet_rpc_commands(&wtbl);
+    set_rpc_warmup_finished();
+    bool have_wallet = w != NULL;
+    WRC_CHECK("S: fixture wallet allocated", have_wallet);
+    if (!have_wallet) {
+        wallet_sqlite_close(&ws);
+        node_db_close(&ndb);
+        return failures + 1;
+    }
+    wallet_init(w);
+
+    struct wallet *saved_w = wallet_rpc_wallet();
+    struct main_state *saved_ms = wallet_rpc_main_state();
+    const char *saved_dir = wallet_rpc_datadir();
+    struct wallet_sqlite *saved_ws = wallet_rpc_wallet_db();
+    struct tx_mempool *saved_mp = wallet_rpc_mempool();
+    struct node_db *saved_db = wallet_rpc_node_db();
+
+    rpc_wallet_set_state(w, &ms, sdir, &ws, &mempool, NULL);
+    rpc_wallet_set_node_db(&ndb);
+    rpc_wallet_set_coins_tip(NULL);
+
+    char txid_hex[65], block_hex[65], spend_hex[65], unknown_hex[65];
+    uint256_get_hex(&shield_tx.hash, txid_hex);
+    uint256_get_hex(&block_hash, block_hex);
+    {
+        struct uint256 spend, unknown;
+        memcpy(spend.data, spend_txid, 32);
+        memset(unknown.data, 0xEE, 32);
+        uint256_get_hex(&spend, spend_hex);
+        uint256_get_hex(&unknown, unknown_hex);
+    }
+    char *wire_hex = wrc_s_wire_hex(&shield_tx);
+    const char *expect_wire = wire_hex ? wire_hex : "";
+
+    failures += wrc_s_expect_received(&wtbl, txid_hex, block_hex,
+                                      expect_wire);
+    failures += wrc_s_expect_spender(&wtbl, spend_hex);
+    failures += wrc_s_expect_unknown(&wtbl, unknown_hex);
+    failures += wrc_s_expect_precedence(&wtbl, w, &shield_tx, txid_hex,
+                                        expect_wire);
+
+    rpc_wallet_set_state(saved_w, saved_ms, saved_dir, saved_ws, saved_mp,
+                         NULL);
+    rpc_wallet_set_node_db(saved_db);
+    free(wire_hex);
+    transaction_free(&shield_tx);
+    tx_mempool_free(&mempool);
+    wallet_free(w);
+    free(w);
+    wallet_sqlite_close(&ws);
+    ms.chain_active.chain = NULL;
+    ms.chain_active.capacity = 0;
+    ms.chain_active.height = 0;
+    node_db_close(&ndb);
+#if defined(_WIN32)
+    test_cleanup_tmpdir(blocksdir);
+    test_cleanup_tmpdir(sdir);
+#else
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", sdir);
+        TEST_DISCARD(system(cmd));
+    }
+#endif
+    return failures;
+}
+
 static int wrc_detail_release2(struct wrc_f *f, struct wallet *original)
 {
     int failures = 0;
@@ -4165,6 +4518,7 @@ int test_wallet_rescan_coverage(void)
     failures += wrc_v6_public_withdrawal(datadir);
     failures += wrc_release2_frame_projection(datadir);
     failures += wrc_release2_scan(datadir);
+    failures += wrc_s_detail_shielded(datadir);
 
     /* ── teardown ────────────────────────────────────────────────────── */
     rpc_wallet_set_state(NULL, NULL, NULL, NULL, NULL, NULL);

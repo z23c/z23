@@ -94,4 +94,11 @@ struct db_wallet_note_memo {
 int db_wallet_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
                                 struct db_wallet_note_memo *out, size_t max);
 
+/* Whether any note row records `spent_txid` as the spender of a wallet
+ * note. A closed database or a failed read answers false, the same miss
+ * a failed db_wallet_tx_find reports, so callers keep treating an
+ * unreadable wallet as "not found" rather than erroring the command. */
+bool db_wallet_note_spender_exists(struct node_db *ndb,
+                                   const uint8_t spent_txid[32]);
+
 #endif /* ZCL_DB_MODEL_WALLET_ACTIVITY_H */
