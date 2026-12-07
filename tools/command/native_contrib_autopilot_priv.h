@@ -10,7 +10,7 @@ enum {
     AP_CONT = 100,
     AP_PATH = 1024,
     AP_EV_MAX = 128,
-    /* A newest local_fail younger than this keeps that driver out of auto pick. */
+    /* Non-quota local_fail / driver_fail window. Quota streaks use 2h and 6h. */
     AP_DRIVER_FAILOVER_COOLDOWN_S = 1800
 };
 
@@ -53,16 +53,62 @@ int ap_prepare(const struct zcl_contrib_autopilot_cfg *cfg,
 int ap_pause(struct ap_ctx *c);
 int ap_budget(struct ap_ctx *c);
 int ap_probe(struct ap_ctx *c);
-/* Auto mode skips a driver for AP_DRIVER_FAILOVER_COOLDOWN_S after its newest
- * local_fail. A non-empty driver_override is never replaced. Returns 1 and
- * fills the outs, 0 when no ready driver remains, or -1 for an unknown
- * override. Failure leaves out_id and out_bin untouched. */
+int ap_driver_ready(const struct zcl_contrib_driver_probe *d);
+const struct zcl_contrib_driver_probe *
+ap_driver_row(const struct zcl_contrib_probe_result *pr, const char *id);
+int ap_copy_driver(const struct zcl_contrib_driver_probe *d, char *out_id,
+                   size_t id_cap, char *out_bin, size_t bin_cap);
+/* Seconds the newest local_fail or driver_fail keeps this driver out.
+ * 0 when that newest event is not a failure. One quota, rate_limit, or 429
+ * failure is 1800; two consecutive quota failures are 7200; three or more
+ * are 21600. Any other failure stays at AP_DRIVER_FAILOVER_COOLDOWN_S.
+ * Events may arrive in any timestamp order. */
+int64_t ap_driver_cooldown_s(const struct zcl_contrib_telemetry_event *ev,
+                             size_t n, const char *id);
+/* 1 while the newest failure for id is still inside ap_driver_cooldown_s.
+ * Age is (uint64_t)now - (uint64_t)ts after ts <= now. A future stamp is cold. */
+int ap_driver_cooling(const struct zcl_contrib_telemetry_event *ev, size_t n,
+                      const char *id, int64_t now);
+int ap_driver_cooling_adaptive(const struct zcl_contrib_telemetry_event *ev,
+                               size_t n, const char *id, int64_t now);
+/* 1 when card_id is non-empty and id has local_fail or driver_fail on that
+ * card with age < 86400s. Other cards are unaffected. */
+int ap_driver_card_blocked(const struct zcl_contrib_telemetry_event *ev,
+                           size_t n, const char *card_id, const char *id,
+                           int64_t now_unix);
+/* Tier-fit bonus plus pure-integer efficiency. difficulty is "S", "M", or "L". */
+int64_t ap_driver_score_for_card(const struct zcl_contrib_telemetry_event *ev,
+                                 size_t n, const char *id,
+                                 const char *difficulty);
+/* Auto mode skips a driver while ap_driver_cooling is set. A non-empty
+ * driver_override is never replaced. Returns 1 and fills the outs, 0 when no
+ * ready driver remains, or -1 for an unknown override. Failure leaves out_id
+ * and out_bin untouched. When every ready driver is cooling, the oldest
+ * failure is still used. */
 int ap_pick_driver_from_probe(const struct zcl_contrib_probe_result *pr,
                               const char *driver_override,
                               const struct zcl_contrib_telemetry_event *events,
                               size_t nev, int64_t now_unix,
                               char *out_id, size_t id_cap,
                               char *out_bin, size_t bin_cap);
+/* Card-aware pick. driver_override always wins. A non-empty difficulty ranks
+ * ready drivers that are neither cooling nor blocked on card_id by
+ * tier-fit plus efficiency, tie-broken by probe order. No eligible driver
+ * returns 0. An empty card and empty difficulty delegates to
+ * ap_pick_driver_from_probe. Probe runs before the job is known, so the
+ * tick itself stays on ap_pick_driver_from_probe. */
+int ap_pick_driver_for_card(const struct zcl_contrib_probe_result *pr,
+                            const char *driver_override, const char *card_id,
+                            const char *difficulty,
+                            const struct zcl_contrib_telemetry_event *events,
+                            size_t nev, int64_t now_unix, char *out_id,
+                            size_t id_cap, char *out_bin, size_t bin_cap);
+int zcl_contrib_autopilot_pick_driver_for_card(
+    const struct zcl_contrib_probe_result *pr, const char *driver_override,
+    const char *card_id, const char *difficulty,
+    const struct zcl_contrib_telemetry_event *events, size_t nev,
+    int64_t now_unix, char *out_id, size_t id_cap, char *out_bin,
+    size_t bin_cap);
 int ap_select(struct ap_ctx *c);
 int ap_claim(struct ap_ctx *c);
 int ap_execute(struct ap_ctx *c);

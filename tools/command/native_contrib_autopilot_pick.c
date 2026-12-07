@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: pick a ready driver, cool a recent local_fail, and rank one job. */
+ * Purpose: pick a ready driver, cool a recent failure, and rank one job. */
 #include "command/native_contrib_autopilot_priv.h"
 
 #include "command/native_contrib_driver.h"
@@ -35,7 +35,7 @@ static int ap_probe_pin(struct ap_ctx *c)
     return 1;
 }
 
-static int ap_driver_ready(const struct zcl_contrib_driver_probe *d)
+int ap_driver_ready(const struct zcl_contrib_driver_probe *d)
 {
     if (!d) return 0;
     return d->installed && d->auth_ready && d->resolved_path[0];
@@ -55,17 +55,21 @@ ap_latest_driver_event(const struct zcl_contrib_telemetry_event *ev, size_t n,
     return best;
 }
 
-static int ap_driver_cooling(const struct zcl_contrib_telemetry_event *ev,
-                             int64_t now)
+int ap_driver_cooling(const struct zcl_contrib_telemetry_event *ev, size_t n,
+                      const char *id, int64_t now)
 {
+    int64_t cool;
+    const struct zcl_contrib_telemetry_event *latest;
     uint64_t age;
-    if (!ev || strcmp(ev->outcome, "local_fail") != 0) return 0;
-    if (ev->ts_unix > now) return 0;
-    age = (uint64_t)now - (uint64_t)ev->ts_unix;
-    return age < (uint64_t)AP_DRIVER_FAILOVER_COOLDOWN_S;
+    cool = ap_driver_cooldown_s(ev, n, id);
+    if (cool <= 0) return 0;
+    latest = ap_latest_driver_event(ev, n, id);
+    if (!latest || latest->ts_unix > now) return 0;
+    age = (uint64_t)now - (uint64_t)latest->ts_unix;
+    return age < (uint64_t)cool;
 }
 
-static const struct zcl_contrib_driver_probe *
+const struct zcl_contrib_driver_probe *
 ap_driver_row(const struct zcl_contrib_probe_result *pr, const char *id)
 {
     int i;
@@ -76,7 +80,7 @@ ap_driver_row(const struct zcl_contrib_probe_result *pr, const char *id)
     return NULL;
 }
 
-static int ap_copy_driver(const struct zcl_contrib_driver_probe *d,
+int ap_copy_driver(const struct zcl_contrib_driver_probe *d,
                           char *out_id, size_t id_cap, char *out_bin,
                           size_t bin_cap)
 {
@@ -108,7 +112,7 @@ ap_first_healthy(const struct zcl_contrib_probe_result *pr,
     for (i = 0; i < pr->driver_count && i < 7; i++) {
         const struct zcl_contrib_driver_probe *d = &pr->drivers[i];
         if (!ap_driver_ready(d)) continue;
-        if (ap_driver_cooling(ap_latest_driver_event(ev, n, d->id), now))
+        if (ap_driver_cooling(ev, n, d->id, now))
             continue;
         return d;
     }
@@ -124,7 +128,7 @@ ap_prefer_healthy(const struct zcl_contrib_probe_result *pr,
     if (!pr) return NULL;
     pref = ap_driver_row(pr, pr->preferred_driver);
     if (pref && ap_driver_ready(pref) &&
-        !ap_driver_cooling(ap_latest_driver_event(ev, n, pref->id), now))
+        !ap_driver_cooling(ev, n, pref->id, now))
         return pref;
     return ap_first_healthy(pr, ev, n, now);
 }
@@ -155,7 +159,7 @@ ap_oldest_cooled(const struct zcl_contrib_probe_result *pr,
         const struct zcl_contrib_telemetry_event *latest;
         if (!ap_driver_ready(d)) continue;
         latest = ap_latest_driver_event(ev, n, d->id);
-        if (!latest || !ap_driver_cooling(latest, now)) continue;
+        if (!latest || !ap_driver_cooling(ev, n, d->id, now)) continue;
         if (!ap_fail_beats(pr, d, latest->ts_unix, best, best_ts)) continue;
         best = d;
         best_ts = latest->ts_unix;
