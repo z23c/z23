@@ -19,6 +19,7 @@ pre-v1 and what's still being built.
 | Try, change or share an app | [Install for apps](node/INSTALL_APPS.md), then [the app guide](commons/PLUGIN_APPS.md#try-change-and-share-an-app) |
 | Run a one-file C23 experiment | [C23 lab](dev/LAB.md) |
 | Build and run a node | [Getting started](node/GETTING_STARTED.md) |
+| Separate wallet.db from node.db | [Wallet database separation](node/WALLET_DB_SEPARATION.md) |
 | Diagnose a node problem | [Operator runbook](RUNBOOK.md) or [sync guide](node/SYNC.md) |
 | Publish or reproduce a C23 package | [Commons quickstart](commons/C23_COMMONS_QUICKSTART.md) |
 | Contribute a change | [Contributing](../.github/CONTRIBUTING.md) |
