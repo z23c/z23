@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "base/cleanse.h"
+#include "base/hex.h"
 #include "zw.h"
 #include "zw_send.h"
 
@@ -78,6 +79,12 @@ static void cancel_export(struct app *a);
 static void set_menu(struct app *a, enum zw_menu m);
 static void show_msg(struct app *a, const char *msg);
 static void zw_backup_poll(struct app *a);
+static void send_action(struct app *a, const char *name);
+
+static unsigned zw_lock_bits(const struct zw_wallet *w)
+{
+    return (unsigned)w->lock_known | (unsigned)w->encrypted << 1 | (unsigned)w->locked << 2;
+}
 
 static void zw_backup_redraw(struct app *a)
 {
@@ -138,6 +145,12 @@ static const char *zw_backup_input(struct app *a, const char *id)
 {
     const struct gui_input_state *in = gui_ui_input_find(a->ui, id, false, 0);
     return in ? in->buf : "";
+}
+
+static void zw_lock_clear(struct app *a)
+{
+    gui_ui_input_clear(a->ui, ZW_PASS_INPUT);
+    gui_ui_input_clear(a->ui, ZW_PASS_CONFIRM);
 }
 
 static void zw_backup_sync_count(struct app *a)
@@ -433,6 +446,7 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
+    if (a->model.menu >= ZW_MENU_UNLOCK) set_menu(a, ZW_MENU_NONE);
     a->model.faucet_pending = false;
     a->model.faucet_status[0] = 0;
     zw_backup_reset(a);
@@ -484,9 +498,17 @@ static void publish_result_change(struct app *a, struct zw_result *r)
     bool filtered = r->act && a->model.av.search[0];
     bool had_names = zw_names_available(&a->model);
     bool probe = r->kind == ZW_Q_CHAIN && r->generation == a->model.generation;
+    unsigned lock = zw_lock_bits(&a->model.wallet);
     bool changed = zw_model_apply(&a->model, r);
     if (probe) autoboot_probe(a);
     if (!changed) return;
+    if (lock != zw_lock_bits(&a->model.wallet)) {
+        if (a->model.wallet.locked) {
+            a->phrase.available = false;
+            zw_backup_leave(a);
+        }
+        a->have_key = false;
+    }
     bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
     if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
     a->model_dirty = true;
@@ -581,7 +603,7 @@ static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
     if (!strncmp(a->ui->pressed, "phrase.move.", 12)) a->ui->pressed[0] = 0;
     zw_copy(p->fingerprint, sizeof(p->fingerprint), r->phrase_fingerprint);
     p->verified = zw_backup_read_written(wallet_store_dir(a), p->fingerprint);
-    p->available = r->phrase_available;
+    p->available = r->phrase_available && !a->model.wallet.locked;
     p->coverage = r->phrase_coverage;
     a->model.phrase_supported = true;
     if (a->model.menu == ZW_MENU_PHRASE) set_screen(a, ZW_SCREEN_BACKUP);
@@ -630,6 +652,31 @@ static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
     p->wait_balances = p->info_due = true;
 }
 
+static bool zw_send_locked_dialog(const struct app *a)
+{
+    return a->screen == ZW_SCREEN_SEND && a->model.send &&
+           !strcmp(a->model.send->dlg_body, zw_send_locked_message);
+}
+
+static void zw_lock_refresh(struct app *a)
+{
+    enqueue(a, ZW_Q_WALLET);
+    if (a->model.profile == ZW_PROFILE_ZCLASSICD) enqueue(a, ZW_Q_INFO);
+}
+
+static void zw_lock_apply(struct app *a, const struct zw_result *r)
+{
+    zw_lock_refresh(a);
+    a->phrase.info_due = true;
+    if (r->err == ZW_OK) {
+        set_menu(a, ZW_MENU_NONE);
+        if (r->phrase_op == ZW_LOCK_UNLOCK && zw_send_locked_dialog(a)) send_action(a, "send.close");
+    } else if (r->phrase_op == ZW_LOCK_NOW) show_msg(a, "Could not lock the wallet.");
+    else a->model.lock_error = r->phrase_op == ZW_LOCK_UNLOCK ?
+        "Could not unlock the wallet. Check your passphrase and try again." : "Could not encrypt the wallet.";
+    zw_backup_redraw(a);
+}
+
 static void zw_backup_apply(struct app *a, const struct zw_result *r)
 {
     struct zw_phrase_view *p = &a->phrase;
@@ -637,7 +684,8 @@ static void zw_backup_apply(struct app *a, const struct zw_result *r)
     p->pending = ZW_PHRASE_IDLE;
     if (r->phrase_op == ZW_PHRASE_INFO) zw_backup_apply_info(a, r);
     else if (r->phrase_op == ZW_PHRASE_SHOW) zw_backup_apply_show(a, r);
-    else zw_backup_apply_restore(a, r);
+    else if (r->phrase_op == ZW_PHRASE_RESTORE) zw_backup_apply_restore(a, r);
+    else zw_lock_apply(a, r);
     if (a->screen == ZW_SCREEN_BACKUP || a->model.menu == ZW_MENU_PHRASE) zw_backup_redraw(a);
 }
 
@@ -743,11 +791,17 @@ static void watchdog_fired(struct app *a)
     a->model_dirty = true;
 }
 
-static void show_msg(struct app *a, const char *text)
+static void show_timed_msg(struct app *a, const char *text, uint32_t ms)
 {
     zw_status_message(&a->model, text);
-    gui_window_timer_set(a->win, T_MSG, MSG_MS, false);
+    if (ms) gui_window_timer_set(a->win, T_MSG, ms, false);
+    else gui_window_timer_cancel(a->win, T_MSG);
     a->model_dirty = true;
+}
+
+static void show_msg(struct app *a, const char *text)
+{
+    show_timed_msg(a, text, MSG_MS);
 }
 
 static void copy_text(struct app *a, const char *s, const char *msg)
@@ -769,18 +823,16 @@ static void send_apply(struct app *a, const struct zw_send_out *out)
 {
     if (out->dirty) a->model_dirty = true;
     if (out->msg_set) {
-        zw_status_message(&a->model, out->msg);
+        show_timed_msg(a, out->msg, out->msg_ms);
         a->model.submitted = out->submitted;
         if (out->submitted.txid[0] && !zw_status_tx_current(&a->model)) zw_status_message(&a->model, "");
-        if (out->msg_ms) gui_window_timer_set(a->win, T_MSG, out->msg_ms, false);
-        else gui_window_timer_cancel(a->win, T_MSG); /* the message stays */
-        a->model_dirty = true;
     }
     if (out->refresh) {
         a->need_wallet = true;
         enqueue(a, ZW_Q_WALLET);
         enqueue(a, ZW_Q_BALANCES);
     }
+    if (out->dirty && !a->model.wallet.locked && zw_send_locked_dialog(a)) zw_lock_refresh(a);
     if (out->quit) a->running = false; /* "Close anyway" */
 }
 
@@ -893,7 +945,7 @@ static bool close_guarded(struct app *a)
 
 static void refresh_now(struct app *a)
 {
-    if (a->phrase.pending == ZW_PHRASE_RESTORE) return;
+    if (a->phrase.pending >= ZW_PHRASE_RESTORE) return;
     zw_backup_leave(a);
     zw_worker_phrase_close(a->worker);
     a->phrase.pending = ZW_PHRASE_IDLE;
@@ -930,6 +982,7 @@ static void refresh_now(struct app *a)
 
 static void set_menu(struct app *a, enum zw_menu m)
 {
+    if (a->model.menu >= ZW_MENU_UNLOCK) zw_lock_clear(a);
     a->model.menu = a->model.menu == m ? ZW_MENU_NONE : m;
     a->model_dirty = true;
 }
@@ -944,32 +997,31 @@ static void copy_details(struct app *a)
 
 static void copy_row(struct app *a, int64_t row)
 {
+    char address[100];
+    const char *text, *message;
     switch (a->screen) {
-    case ZW_SCREEN_HOME: {
-        char address[100];
-        if (zw_home_row_address(&a->model, row, address, sizeof(address)))
-            copy_text(a, address, "Address copied to clipboard");
+    case ZW_SCREEN_HOME:
+        if (!zw_home_row_address(&a->model, row, address, sizeof(address))) return;
+        text = address;
+        message = "Address copied to clipboard";
         break;
-    }
-    case ZW_SCREEN_ACTIVITY: {
-        const char *txid = zw_activity_row_txid(&a->model, row);
-        if (txid[0]) copy_text(a, txid, "Transaction id copied to clipboard");
+    case ZW_SCREEN_ACTIVITY:
+        text = zw_activity_row_txid(&a->model, row);
+        message = "Transaction id copied to clipboard";
         break;
-    }
     case ZW_SCREEN_NAMES: {
-        bool has_target;
-        const char *text = zw_name_row_text(&a->model, row, &has_target);
-        if (text && text[0])
-            copy_text(a, text, has_target ? "Address copied to clipboard" : "Name copied to clipboard");
+        bool has_target = false;
+        text = zw_name_row_text(&a->model, row, &has_target);
+        message = has_target ? "Address copied to clipboard" : "Name copied to clipboard";
         break;
     }
-    case ZW_SCREEN_TOKENS: {
-        const char *id = zw_token_row_id(&a->model, row);
-        if (id && id[0]) copy_text(a, id, "Token ID copied to clipboard");
+    case ZW_SCREEN_TOKENS:
+        text = zw_token_row_id(&a->model, row);
+        message = "Token ID copied to clipboard";
         break;
+    default: return;
     }
-    default: break;
-    }
+    if (text && *text) copy_text(a, text, message);
 }
 
 static bool dispatch_row(struct app *a, const struct gui_action *act)
@@ -1039,10 +1091,8 @@ static void open_uri(struct app *a)
     if (zw_send_open_uri(a->model.send, &env)) {
         set_screen(a, ZW_SCREEN_SEND);
         if (a->launch_uri) {
-            struct zw_send_out out;
             zw_send_seed(a->ui, "s_uri_edit", a->launch_uri, ZW_URI_INPUT_CAP);
-            zw_send_action(a->model.send, &env, "send.uri.apply", &out);
-            send_apply(a, &out);
+            send_action(a, "send.uri.apply");
         }
         a->model_dirty = true;
     } else show_msg(a, "Finish the current Send action before opening a payment link.");
@@ -1079,11 +1129,6 @@ static void toggle_custom_fees(struct app *a)
     show_msg(a, s->form.explicit_fee ? "You can edit the network fee on Send." : "Default network fee restored.");
 }
 
-static void toggle_menu(struct app *a, enum zw_menu m)
-{
-    set_menu(a, a->model.menu == m ? ZW_MENU_NONE : m);
-}
-
 static void close_export(struct app *a)
 {
     zw_export_close(&a->export_destination);
@@ -1103,9 +1148,7 @@ static void cancel_export(struct app *a)
 
 static bool export_matches(const struct zw_model *m, const struct zw_result *r)
 {
-    return m->have_chain && !strcmp(m->chain.chain, r->chain.chain) &&
-           m->profile == r->profile && m->port == r->port && !strcmp(m->datadir, r->datadir) &&
-           m->testnet == r->testnet && m->regtest == r->regtest;
+    return m->have_chain && !strcmp(m->chain.chain, r->chain.chain) && zw_result_same_endpoint(m, r);
 }
 
 static void finish_export(struct app *a)
@@ -1158,14 +1201,13 @@ static void start_export(struct app *a)
     }
 }
 
-static void open_address_book(struct app *a, const char *name)
+static void open_address_book(struct app *a)
 {
-    struct zw_send_out out = {0};
-    if (a->screen != ZW_SCREEN_SEND) set_screen(a, ZW_SCREEN_SEND);
+    set_menu(a, ZW_MENU_NONE);
+    set_screen(a, ZW_SCREEN_SEND);
     a->have_key = false;
-    if (!zw_send_menu_book(&a->model, a->tree, a->ui, a->win, a->o, name, &out))
-        a->model_dirty = true;
-    else send_apply(a, &out);
+    render(a);
+    send_action(a, "send.book.1");
 }
 
 /* The input is bounded by ZW_PHRASE_CAP. Accept ASCII words and normalize
@@ -1264,7 +1306,7 @@ static void zw_backup_page_action(struct app *a, const char *name)
     if (!strcmp(name, "hide")) zw_backup_erase_words(a);
     else if (!strncmp(name, "move.", 5)) zw_backup_move(a, name + 5);
     else if (p->pending) return;
-    else if (!strcmp(name, "show") && p->available) {
+    else if (!strcmp(name, "show") && p->available && !a->model.wallet.locked) {
         p->message[0] = 0;
         zw_backup_queue(a, ZW_PHRASE_SHOW, NULL);
     } else if (!strcmp(name, "quiz") && !p->verified && p->words[0][0]) zw_backup_start_quiz(a);
@@ -1291,37 +1333,112 @@ static bool zw_backup_action(struct app *a, const char *name)
     return true;
 }
 
+static void zw_lock_start(struct app *a, enum zw_phrase_op op, const char *pass)
+{
+    if (op != ZW_LOCK_UNLOCK) zw_backup_leave(a);
+    zw_worker_phrase_close(a->worker);
+    a->model.lock_error = NULL;
+    zw_backup_queue(a, op, pass);
+}
+
+static void zw_lock_submit(struct app *a)
+{
+    static const char *const tails[] = {",300]", ",900]", ",3600]"};
+    bool encrypt = a->model.menu == ZW_MENU_ENCRYPT;
+    enum zw_phrase_op op = encrypt ? ZW_LOCK_ENCRYPT : ZW_LOCK_UNLOCK;
+    const struct gui_input_state *input = gui_ui_input_find(a->ui, ZW_PASS_INPUT, false, 0);
+    char params[ZW_PASS_PARAMS_CAP];
+    size_t len = 0;
+    if (op != zw_lock_operation(&a->model))
+        a->model.lock_error = "Wallet state changed. Reopen the dialog.";
+    else if (!input || !input->len) a->model.lock_error = "Enter your passphrase.";
+    else if (encrypt && strcmp(input->buf, zw_backup_input(a, ZW_PASS_CONFIRM)))
+        a->model.lock_error = "The passphrases do not match.";
+    else {
+        const struct json_value pass = {.type = JSON_STR, .val.s = input->buf};
+        params[0] = '[';
+        len = json_write(&pass, params + 1, sizeof(params) - 1);
+    }
+    zw_lock_clear(a);
+    if (len && len <= 6 * ZW_PASS_CAP + 2) {
+        zw_copy(params + 1 + len, sizeof(params) - 1 - len, encrypt ? "]" : tails[a->model.lock_timeout]);
+        zw_lock_start(a, op, params);
+    } else if (len) a->model.lock_error = "Could not encode the passphrase.";
+    memory_cleanse(params, sizeof(params));
+    zw_backup_redraw(a);
+}
+
+static void zw_lock_dialog_action(struct app *a, const char *name)
+{
+    if (!strcmp(name, "lock.cancel")) set_menu(a, ZW_MENU_NONE);
+    else if (!strcmp(name, "lock.submit")) zw_lock_submit(a);
+    else if (name[5] >= '0' && name[5] <= '2' && !name[6]) {
+        a->model.lock_timeout = (unsigned)(name[5] - '0');
+        zw_backup_redraw(a);
+    }
+}
+
+static void zw_lock_action(struct app *a, const char *name)
+{
+    struct zw_model *m = &a->model;
+    if (a->phrase.pending >= ZW_PHRASE_RESTORE) return;
+    if (m->menu >= ZW_MENU_UNLOCK) {
+        zw_lock_dialog_action(a, name);
+        return;
+    }
+    enum zw_phrase_op op = zw_lock_operation(m);
+    if (!op || strcmp(name, zw_lock_actions[op - ZW_LOCK_NOW])) return;
+    if (op == ZW_LOCK_NOW) {
+        set_menu(a, ZW_MENU_NONE);
+        zw_lock_start(a, ZW_LOCK_NOW, "[]");
+    } else {
+        m->lock_timeout = 0;
+        m->lock_error = NULL;
+        set_menu(a, op == ZW_LOCK_UNLOCK ? ZW_MENU_UNLOCK : ZW_MENU_ENCRYPT);
+    }
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
-    for (unsigned i = 0; i < 3; i++) {
-        if (strcmp(name, zw_top_menu_actions[i])) continue;
-        toggle_menu(a, (enum zw_menu)(ZW_MENU_FILE + i));
+    int top = zw_choice(name, zw_top_menu_actions, 3);
+    if (top >= 0) {
+        set_menu(a, (enum zw_menu)(ZW_MENU_FILE + top));
         return true;
     }
-    if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
-    else if (!strcmp(name, "help.shortcuts")) set_menu(a, ZW_MENU_SHORTCUTS);
-    else if (!strncmp(name, "status.", 7)) status_action(a, name);
-    else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
-    else if (!strcmp(name, "menu.uri")) open_uri(a);
-    else if (!strcmp(name, "app.exit")) { zw_backup_reset(a); a->running = false; }
-    else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
-    else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
-    else if (!strcmp(name, "menu.book")) open_address_book(a, name);
-    else return zw_backup_action(a, name);
+    enum { FEES, SHORTCUTS, CLOSE, EMPTY, URI, EXIT, ABOUT, ABOUT_CLOSE, BOOK };
+    static const char *const actions[] = {
+        [FEES] = "menu.customfees", [SHORTCUTS] = "help.shortcuts",
+        [CLOSE] = "menu.close", [EMPTY] = "menu.none", [URI] = "menu.uri", [EXIT] = "app.exit",
+        [ABOUT] = "help.about", [ABOUT_CLOSE] = "about.close", [BOOK] = "menu.book",
+    };
+    switch (zw_choice(name, actions, sizeof(actions) / sizeof(*actions))) {
+    case FEES: toggle_custom_fees(a); break;
+    case SHORTCUTS: set_menu(a, ZW_MENU_SHORTCUTS); break;
+    case CLOSE: case EMPTY: set_menu(a, ZW_MENU_NONE); break;
+    case URI: open_uri(a); break;
+    case EXIT: zw_backup_reset(a); a->running = false; break;
+    case ABOUT: a->model.about_open = true; set_menu(a, ZW_MENU_NONE); break;
+    case ABOUT_CLOSE: a->model.about_open = false; a->model_dirty = true; break;
+    case BOOK: open_address_book(a); break;
+    default:
+        if (strncmp(name, "status.", 7)) return zw_backup_action(a, name);
+        status_action(a, name);
+        break;
+    }
     return true;
 }
 
 static void choose_connection(struct app *a, const char *action)
 {
     if (a->model.menu != ZW_MENU_CONNECTION) return;
-    if (!strcmp(action, "connection.local")) (void)switch_connection(a, ZW_CONNECTION_LOCAL_ZCLASSICD);
-    else if (!strcmp(action, "connection.testnet")) (void)switch_connection(a, ZW_CONNECTION_PUBLIC_TESTNET);
-    else if (!strcmp(action, "connection.return")) (void)switch_connection(a, ZW_CONNECTION_LAUNCH);
-    else if (!strcmp(action, "connection.switch")) {
-        enum zw_connection_choice choice = a->model.connection_choice == ZW_CONNECTION_ALTERNATE ?
-                                           ZW_CONNECTION_LAUNCH : ZW_CONNECTION_ALTERNATE;
-        (void)switch_connection(a, choice);
-    }
+    static const char *const actions[] = {
+        [ZW_CONNECTION_LOCAL_ZCLASSICD] = "connection.local", [ZW_CONNECTION_PUBLIC_TESTNET] = "connection.testnet",
+        [ZW_CONNECTION_LAUNCH] = "connection.return", [ZW_CONNECTION_ALTERNATE] = "connection.switch",
+    };
+    int choice = zw_choice(action, actions, sizeof(actions) / sizeof(*actions));
+    if (choice == ZW_CONNECTION_ALTERNATE && a->model.connection_choice == ZW_CONNECTION_ALTERNATE)
+        choice = ZW_CONNECTION_LAUNCH;
+    if (choice >= 0) (void)switch_connection(a, (enum zw_connection_choice)choice);
 }
 
 static void home_action(struct app *a, const char *name)
@@ -1433,6 +1550,7 @@ static bool dispatch_node(struct app *a, const struct gui_action *act)
 
 static void dispatch(struct app *a, const struct gui_action *act)
 {
+    if (!strncmp(act->name, "lock.", 5)) { zw_lock_action(a, act->name); return; }
     if (dispatch_node(a, act)) return;
     if (!strcmp(act->name, "connection.open")) set_menu(a, ZW_MENU_CONNECTION);
     else if (!strncmp(act->name, "connection.", 11)) choose_connection(a, act->name);
@@ -1460,15 +1578,16 @@ static void write_shot(struct app *a, const char *path)
         return;
     }
     uint8_t h[32];
+    char prefix[17];
     gui_frame_sha3(&f, h);
-    zw_log("shot %s %dx%d sha3=%02x%02x%02x%02x%02x%02x%02x%02x", path, f.width, f.height, h[0],
-           h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    zcl_hex_encode(h, 8, prefix);
+    zw_log("shot %s %dx%d sha3=%s", path, f.width, f.height, prefix);
 }
 
 static bool modal_open(const struct app *a)
 {
     if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION || a->model.menu == ZW_MENU_SHORTCUTS ||
-        a->model.menu == ZW_MENU_PHRASE || a->model.menu == ZW_MENU_RESTORE)
+        a->model.menu >= ZW_MENU_PHRASE)
         return true;
     if (a->screen == ZW_SCREEN_ACTIVITY && a->model.av.dialog != ZW_ACT_DLG_NONE) return true;
     return a->screen == ZW_SCREEN_SEND && a->model.send && zw_send_dialog_title(a->model.send)[0] != 0;
@@ -1491,7 +1610,7 @@ static bool menubar_switch_click(struct app *a, const struct gui_event *ev)
     for (unsigned i = 0; i < 3; i++) {
         int at = gui_tree_find(a->tree, zw_top_menu_ids[i]);
         if (at >= 0 && gui_rect_contains(a->tree->nodes[at].frame, ev->button.x, ev->button.y)) {
-            toggle_menu(a, (enum zw_menu)(ZW_MENU_FILE + i));
+            set_menu(a, (enum zw_menu)(ZW_MENU_FILE + i));
             return true;
         }
     }
@@ -1504,9 +1623,9 @@ static bool menu_key(struct app *a, const struct gui_event *ev)
     if ((k == GUI_KEY_LEFT || k == GUI_KEY_RIGHT) && step_top_menu(a, k == GUI_KEY_RIGHT)) return true;
     if (!(ev->mods & GUI_MOD_ALT)) return false;
     switch (k) {
-    case GUI_KEY_F: toggle_menu(a, ZW_MENU_FILE); return true;
-    case GUI_KEY_E: toggle_menu(a, ZW_MENU_EDIT); return true;
-    case GUI_KEY_H: toggle_menu(a, ZW_MENU_HELP); return true;
+    case GUI_KEY_F: set_menu(a, ZW_MENU_FILE); return true;
+    case GUI_KEY_E: set_menu(a, ZW_MENU_EDIT); return true;
+    case GUI_KEY_H: set_menu(a, ZW_MENU_HELP); return true;
     default: return false;
     }
 }
@@ -1585,7 +1704,7 @@ static void zw_backup_paste(struct app *a)
 
 static bool zw_backup_key(struct app *a, const struct gui_event *ev)
 {
-    if (a->screen != ZW_SCREEN_BACKUP) return false;
+    if (a->screen != ZW_SCREEN_BACKUP || a->model.menu >= ZW_MENU_UNLOCK) return false;
     if (ev->key.key == GUI_KEY_ESCAPE) {
         zw_backup_leave(a);
         set_menu(a, ZW_MENU_NONE);
@@ -1653,7 +1772,11 @@ static void handle_event(struct app *a, const struct gui_event *ev)
 {
     struct gui_action act;
     switch (ev->type) {
-    case GUI_EV_CLOSE: zw_backup_reset(a); a->running = close_guarded(a); return;
+    case GUI_EV_CLOSE:
+        if (a->model.menu >= ZW_MENU_UNLOCK) set_menu(a, ZW_MENU_NONE);
+        zw_backup_reset(a);
+        a->running = close_guarded(a);
+        return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
     case GUI_EV_WAKE: drain(a); send_wake(a); return;
     case GUI_EV_KEY:
@@ -1682,13 +1805,8 @@ static void settle(struct app *a)
     for (int guard = 0; guard < 4000; guard++) {
         gui_headless_set_hold(a->win, zw_worker_busy(a->worker));
         bool got = gui_window_wait(a->win, 0, &ev);
-        if (got) {
-            handle_event(a, &ev);
-            render(a);
-            continue;
-        }
-        if (!zw_worker_busy(a->worker)) break;
-        if (gui_window_wait(a->win, 5, &ev)) {
+        if (!got && !zw_worker_busy(a->worker)) break;
+        if (got || gui_window_wait(a->win, 5, &ev)) {
             handle_event(a, &ev);
             render(a);
         }
@@ -1817,6 +1935,7 @@ static void start_session(struct app *a, const char *store_dir)
 
 static void release_session(struct app *a)
 {
+    zw_lock_clear(a);
     zw_backup_reset(a);
     close_export(a);
     zw_worker_stop(a->worker); /* joins: nothing touches the window after this line */

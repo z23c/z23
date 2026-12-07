@@ -11,7 +11,7 @@ const char *const zw_backup_quiz_ids[ZW_BACKUP_CHECKS] = {"backup_check1", "back
 
 bool zw_backup_fingerprint(const char *text)
 {
-    size_t n = strspn(text, "0123456789abcdefABCDEF");
+    size_t n = zw_hex_span(text);
     return n && n <= 64 && !text[n];
 }
 
@@ -64,8 +64,7 @@ static void zw_backup_grid(struct gui_tree *t, const struct zw_phrase_view *p)
 {
     zw_body_row(t, "backup_grid", 8);
     for (unsigned col = 0; col < 4; col++) {
-        gui_box(t, NULL, GUI_COL, GS_BODY);
-        gui_attr(t, GUI_A_GROW, 1);
+        zw_grow_box(t, NULL, GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GAP, 4);
         for (unsigned row = 0; row < 6; row++) {
             unsigned i = col * 6 + row;
@@ -88,9 +87,8 @@ static void zw_backup_quiz(struct gui_tree *t, const struct zw_phrase_view *p)
     for (unsigned i = 0; i < ZW_BACKUP_CHECKS; i++) {
         char label[16];
         snprintf(label, sizeof(label), "Word #%u", p->asked[i] + 1u);
-        gui_box(t, NULL, GUI_COL, GS_BODY);
+        zw_grow_box(t, NULL, GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GAP, 4);
-        gui_attr(t, GUI_A_GROW, 1);
         gui_text(t, NULL, GS_MUTED, label);
         gui_input(t, zw_backup_quiz_ids[i], GUI_IN_SECRET, NULL, label, 32);
         gui_end(t);
@@ -116,8 +114,9 @@ static void zw_backup_phrase_buttons(struct gui_tree *t, const struct zw_phrase_
     gui_end(t);
 }
 
-static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_phrase_view *p)
+static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_model *m)
 {
+    const struct zw_phrase_view *p = m->phrase;
     zw_group_begin(t, "backup_phrase", "Recovery phrase", 16, 14, false);
     zw_text_wrap(t, NULL, GS_MUTED, "Write these words on paper and keep it safe. Anyone with them can spend your money.");
     const char *status = p->verified ? "Written down and verified" : "Not written down yet";
@@ -130,7 +129,9 @@ static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_phrase_vie
     }
     if (p->checking) zw_backup_quiz(t, p);
     else if (p->words[0][0]) zw_backup_grid(t, p);
-    if (p->available) zw_backup_phrase_buttons(t, p);
+    if (!p->available && zw_lock_operation(m) == ZW_LOCK_UNLOCK)
+        gui_button(t, "backup_unlock", GS_BUTTON, zw_unlock_label, zw_unlock_action);
+    else if (p->available) zw_backup_phrase_buttons(t, p);
     if (p->success) gui_text(t, "backup_verified", GS_PILL_PRIVATE, "Recovery phrase verified and recorded.");
     zw_group_end(t, 16, 12);
 }
@@ -177,11 +178,8 @@ static void zw_backup_restore_card(struct gui_tree *t, const struct zw_phrase_vi
 void zw_screen_backup_build(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_phrase_view *p = m->phrase;
-    gui_box(t, "backup_page", GUI_COL, GS_BODY);
-    gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_GAP, 12);
-    gui_flag(t, GUI_F_SCROLL_Y);
-    zw_backup_phrase_card(t, p);
+    zw_scroll_column(t, "backup_page", GS_BODY, 12);
+    zw_backup_phrase_card(t, m);
     if (zw_backup_has_funds(m)) zw_backup_funded_card(t, m);
     zw_backup_restore_card(t, p);
     if (p->message[0]) {

@@ -194,8 +194,7 @@ static bool journal_of(struct zw_sender *s, const char *opid, struct zw_journal_
 {
     struct json_value r;
     struct zw_rpc_error e;
-    json_init(&r);
-    bool ok = zw_rpc_call(&s->rpc, "z_listsendjournal", "[]", &r, &e) == ZW_OK && zw_flow_journal_find(&r, opid, j);
+    bool ok = zw_rpc_call_init(&s->rpc, "z_listsendjournal", "[]", &r, &e) == ZW_OK && zw_flow_journal_find(&r, opid, j);
     if (e.code == -32601) s->missing_status = "z_listsendjournal";
     json_free(&r);
     return ok;
@@ -207,8 +206,7 @@ static bool queue_of(struct zw_sender *s, const char *opid, struct zw_queue_entr
     struct json_value r;
     struct zw_rpc_error e;
     snprintf(p, sizeof(p), "[[\"%s\"]]", opid);
-    json_init(&r);
-    bool ok = zw_rpc_call(&s->rpc, "z_getoperationstatus", p, &r, &e) == ZW_OK && zw_flow_queue_find(&r, opid, q);
+    bool ok = zw_rpc_call_init(&s->rpc, "z_getoperationstatus", p, &r, &e) == ZW_OK && zw_flow_queue_find(&r, opid, q);
     if (e.code == -32601) s->missing_status = "z_getoperationstatus";
     json_free(&r);
     return ok;
@@ -338,9 +336,8 @@ static void *sender_main(void *arg)
     for (int attempts = 1; !stopping(s); attempts++) {
         struct json_value res;
         struct zw_rpc_error e;
-        json_init(&res);
         s->rpc.deadline_ms = s->z23 ? g_timing.z23_deadline_ms : g_timing.legacy_deadline_ms;
-        enum zw_err err = zw_rpc_call(&s->rpc, "z_sendmany", keyed ? s->keyed : s->plain, &res, &e);
+        enum zw_err err = zw_rpc_call_init(&s->rpc, "z_sendmany", keyed ? s->keyed : s->plain, &res, &e);
         if (err != ZW_OK) {
             json_free(&res);
             if (!on_error(s, err, &e, &keyed, attempts)) break;
@@ -375,8 +372,7 @@ static bool in_block(struct zw_sender *s, const char *txid)
     struct json_value r;
     struct zw_rpc_error e;
     snprintf(p, sizeof(p), "[\"%s\"]", txid);
-    json_init(&r);
-    bool ok = zw_rpc_call(&s->rpc, "gettransaction", p, &r, &e) == ZW_OK && r.type == JSON_OBJ;
+    bool ok = zw_rpc_call_init(&s->rpc, "gettransaction", p, &r, &e) == ZW_OK && r.type == JSON_OBJ;
     const struct json_value *c = ok ? json_get(&r, "confirmations") : NULL;
     const char *t = ok ? str_of(&r, "txid") : NULL, *bh = ok ? str_of(&r, "blockhash") : NULL;
     ok = t && !strcmp(t, txid) && c && c->type == JSON_INT && c->val.i >= 1 && bh && zw_txid_ok(bh);
@@ -389,8 +385,7 @@ static bool in_mempool(struct zw_sender *s, const char *txid)
     struct json_value r;
     struct zw_rpc_error e;
     bool found = false;
-    json_init(&r);
-    if (zw_rpc_call(&s->rpc, "getrawmempool", "[]", &r, &e) == ZW_OK && r.type == JSON_ARR)
+    if (zw_rpc_call_init(&s->rpc, "getrawmempool", "[]", &r, &e) == ZW_OK && r.type == JSON_ARR)
         for (size_t i = 0, n = json_size(&r); i < n && !found; i++) {
             const struct json_value *it = json_at(&r, i);
             found = it && it->type == JSON_STR && !strcmp(json_get_str(it), txid);

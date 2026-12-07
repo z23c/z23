@@ -5,14 +5,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool zw_block_hash_text(const char *s)
-{
-    if (!s || strlen(s) != ZW_BLOCK_HASH - 1) return false;
-    for (size_t i = 0; s[i]; i++)
-        if (!isxdigit((unsigned char)s[i])) return false;
-    return true;
-}
-
 static bool block_selector(const char *text, char selector[ZW_BLOCK_HASH])
 {
     while (isspace((unsigned char)*text)) text++;
@@ -21,7 +13,7 @@ static bool block_selector(const char *text, char selector[ZW_BLOCK_HASH])
     if (!n || n >= ZW_BLOCK_HASH) return false;
     memcpy(selector, text, n);
     selector[n] = 0;
-    if (zw_block_hash_text(selector)) {
+    if (zw_txid_ok(selector)) {
         for (size_t i = 0; i < n; i++) selector[i] = (char)tolower((unsigned char)selector[i]);
         return true;
     }
@@ -44,7 +36,7 @@ static bool block_reply(const struct json_value *v, const char *query, struct zw
 {
     const char *hash = json_get_str(json_get(v, "hash"));
     const struct json_value *tx = json_get(v, "tx");
-    if (!zw_block_hash_text(hash) || !tx || tx->type != JSON_ARR) return false;
+    if (!zw_txid_ok(hash) || !tx || tx->type != JSON_ARR) return false;
     if (!zw_block_json_int(v, "height", &b->height) || !zw_block_json_int(v, "time", &b->timestamp) || !zw_block_json_int(v, "size", &b->bytes))
         return false;
     char height[32], normalized[ZW_BLOCK_HASH];
@@ -54,7 +46,7 @@ static bool block_reply(const struct json_value *v, const char *query, struct zw
     if (!zw_node_read_number(json_get(v, "difficulty"), &b->difficulty)) b->difficulty = -1;
     memcpy(b->hash, hash, sizeof(b->hash));
     const char *previous = json_get_str(json_get(v, "previousblockhash"));
-    if (zw_block_hash_text(previous)) memcpy(b->previous, previous, sizeof(b->previous));
+    if (zw_txid_ok(previous)) memcpy(b->previous, previous, sizeof(b->previous));
     b->txs = json_size(tx);
     return true;
 }
@@ -65,8 +57,7 @@ enum zw_err zw_q_block(struct zw_rpc *rpc, struct zw_result *out)
     if (!block_selector(out->block_query, query)) return ZW_ERR_BAD_REPLY;
     snprintf(params, sizeof(params), "[\"%s\",1]", query);
     struct json_value reply;
-    json_init(&reply);
-    enum zw_err e = zw_rpc_call(rpc, "getblock", params, &reply, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(rpc, "getblock", params, &reply, &out->rpc);
     if (e == ZW_OK && !block_reply(&reply, query, &out->block)) e = ZW_ERR_BAD_REPLY;
     json_free(&reply);
     return e;

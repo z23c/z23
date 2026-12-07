@@ -22,8 +22,7 @@ enum zw_err zw_node_query(struct zw_rpc *rpc, struct zw_result *out)
     char params[64];
     snprintf(params, sizeof(params), "[%d,%lld]", SAMPLE_BLOCKS, (long long)out->sample_height);
     struct json_value rate;
-    json_init(&rate);
-    enum zw_err err = zw_rpc_call(rpc, "getnetworksolps", params, &rate, &out->rpc);
+    enum zw_err err = zw_rpc_call_init(rpc, "getnetworksolps", params, &rate, &out->rpc);
     out->have_node_rate = err == ZW_OK && zw_node_read_number(&rate, &out->node_rate);
     json_free(&rate);
     return err;

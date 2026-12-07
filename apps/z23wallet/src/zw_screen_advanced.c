@@ -16,9 +16,9 @@
 static void label_row(struct gui_tree *t, const char *id, const char *label, const char *bind)
 {
     char rid[GUI_ID_MAX], lid[GUI_ID_MAX], vid[GUI_ID_MAX];
-    snprintf(rid, sizeof(rid), "%.24s_row", id);
-    snprintf(lid, sizeof(lid), "%.24s_lbl", id);
-    snprintf(vid, sizeof(vid), "%.24s_val", id);
+    zw_suffix_id(rid, id, "_row");
+    zw_suffix_id(lid, id, "_lbl");
+    zw_suffix_id(vid, id, "_val");
     gui_box(t, rid, GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     if (label[0] == '@') gui_text_bind(t, lid, GS_MUTED, label + 1);
@@ -50,11 +50,10 @@ static void publish_sample(const struct zw_node_history *h, struct gui_ui *ui)
         return;
     }
     const struct zw_node_point *p = &h->points[h->selected - 1];
-    char age[48], rate[64], label[128];
+    char age[48], rate[64];
     zw_node_format_age(p->age_seconds, age, sizeof(age));
     zw_node_format_rate(p->solps, rate, sizeof(rate));
-    snprintf(label, sizeof(label), "%s · %s", p->age_seconds ? age : "Latest", rate);
-    gui_ui_set(ui, "adv.sample", label);
+    zw_publish_text(ui, "adv.sample", "%s · %s", p->age_seconds ? age : "Latest", rate);
 }
 
 void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
@@ -95,26 +94,22 @@ void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
 
 static void p2p_text(const struct zw_model *m, int64_t peers, struct gui_ui *ui)
 {
-    char t[200];
     unsigned p2p = m->testnet ? 18033u : 8033u;
-    if (m->have_net && m->net.inbound >= 0)
-        snprintf(t, sizeof(t), "P2P: ON " MID " port %u " MID " %lld peers (%lld inbound)", p2p,
+    if (!m->have_net && !m->have_info) gui_ui_set(ui, "adv.p2p", "");
+    else if (m->have_net && m->net.inbound >= 0)
+        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers (%lld inbound)", p2p,
                  (long long)m->net.connections, (long long)m->net.inbound);
     else
-        snprintf(t, sizeof(t), "P2P: ON " MID " port %u " MID " %lld peers", p2p, (long long)peers);
-    gui_ui_set(ui, "adv.p2p", m->have_net || m->have_info ? t : "");
+        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers", p2p, (long long)peers);
 }
 
 static void solps_text(const struct zw_model *m, struct gui_ui *ui)
 {
-    char t[64], b[40];
+    char b[40];
     if (m->have_info && m->info.has_solps) {
         zw_fmt_int(m->info.solps, b, sizeof(b));
-        snprintf(t, sizeof(t), "%s Sol/s", b);
-    } else {
-        snprintf(t, sizeof(t), DASH);
-    }
-    gui_ui_set(ui, "adv.solps", t);
+        zw_publish_text(ui, "adv.solps", "%s Sol/s", b);
+    } else gui_ui_set(ui, "adv.solps", DASH);
 }
 
 void zw_advanced_publish(const struct zw_model *m, struct gui_ui *ui)

@@ -249,10 +249,8 @@ static void pending_lookalike(struct zw_send *s, const struct zw_model *m)
 {
     s->pending_look[0] = 0;
     for (size_t i = 0; i < s->pending.n && !s->pending_look[0]; i++) {
-        const char *a;
-        size_t n = zw_trimmed(s->pending.to[i].addr, &a);
         char addr[ZW_ADDR_MAX];
-        snprintf(addr, sizeof(addr), "%.*s", (int)(n < sizeof(addr) ? n : sizeof(addr) - 1), a);
+        zw_trimmed_copy(s->pending.to[i].addr, addr, sizeof(addr));
         for (size_t k = 0; m->bal && k < m->bal->n && !s->pending_look[0]; k++)
             if (zw_addr_lookalike(addr, m->bal->rows[k].addr))
                 snprintf(s->pending_look, sizeof(s->pending_look), "Check recipient %zu: it starts and ends like "
@@ -305,7 +303,7 @@ static const char k_still_sending[] =
 static bool beta15_lock_refused(struct zw_send *s, const struct zw_send_env *env)
 {
     if (!zw_beta15_locked(env->m, env->now_s)) return false;
-    open_dlg(s, ZW_DLG_INFO, "Wallet locked", "Unlock the wallet in zclassicd, then refresh this window before sending.");
+    open_dlg(s, ZW_DLG_INFO, "Wallet locked", zw_send_locked_message);
     gui_ui_focus(env->ui, "se_ok");
     return true;
 }
@@ -363,9 +361,7 @@ static bool pend_begin(struct zw_send *s, const struct zw_send_env *env, const c
     p->fee = s->pending.fee;
     p->started_s = env->now_s;
     for (size_t i = 0; i < s->pending.n && i < ZW_SEND_RCPT_MAX; i++) {
-        const char *a;
-        size_t n = zw_trimmed(s->pending.to[i].addr, &a);
-        snprintf(p->to[i], sizeof(p->to[i]), "%.*s", (int)(n < sizeof(p->to[i]) ? n : sizeof(p->to[i]) - 1), a);
+        zw_trimmed_copy(s->pending.to[i].addr, p->to[i], sizeof(p->to[i]));
         zw_amount_text(s->pending.to[i].amount, &p->amount[i]);
         p->n = i + 1;
     }
@@ -896,9 +892,7 @@ static enum send_action_code send_action_code(const char *name)
         ZW_SEND_ACTIONS(ACTION)
 #undef ACTION
     };
-    for (unsigned i = 0; i < sizeof(actions) / sizeof(*actions); i++)
-        if (!strcmp(name, actions[i])) return (enum send_action_code)(i + 1);
-    return SEND_ACT_UNKNOWN;
+    return (enum send_action_code)(1 + zw_choice(name, actions, sizeof(actions) / sizeof(*actions)));
 }
 #undef ZW_SEND_ACTIONS
 

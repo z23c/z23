@@ -8,6 +8,8 @@
 
 #include "zw.h"
 #include "zw_node_tiles.h"
+#include "zw_send.h"
+#include "../../z23android/payment_code.h"
 
 /* Digits at s[*i..]: accumulate into *v (bounded by max) and return the count,
  * or -1 on overflow or when more than maxn digits (maxn < 0: unlimited). */
@@ -24,24 +26,39 @@ static int take_digits(const char *s, size_t len, size_t *i, int64_t *v, int64_t
     return n;
 }
 
-bool zw_amount_parse(const char *s, size_t len, int64_t *zat)
+static bool parse_amount(const char *s, size_t len, int64_t *zat, bool form)
 {
     if (!s || !len || len > 32) return false;
     int64_t whole = 0, frac = 0;
     size_t i = 0;
-    int nw = take_digits(s, len, &i, &whole, ZW_MAX_MONEY / 100000000, -1), nf = 0;
+    int nw = take_digits(s, len, &i, &whole, ZW_MAX_MONEY / 100000000, form ? 8 : -1), nf = 0;
     if (nw < 0) return false;
     if (i < len && s[i] == '.') {
         i++;
         nf = take_digits(s, len, &i, &frac, INT64_MAX, 8);
         if (nf < 0) return false;
     }
-    if (i != len || (nw == 0 && nf == 0)) return false;
+    if (i != len || (!form && nw == 0 && nf == 0)) return false;
     for (int k = nf; k < 8; k++) frac *= 10;
     int64_t v = whole * 100000000 + frac;
     if (v > ZW_MAX_MONEY) return false;
     *zat = v;
     return true;
+}
+
+bool zw_amount_parse(const char *s, size_t len, int64_t *zat)
+{
+    return parse_amount(s, len, zat, false);
+}
+
+enum zw_amt zw_amount_text(const char *s, int64_t *zat)
+{
+    const char *text;
+    size_t len = zw_trimmed(s, &text);
+    *zat = 0;
+    if (!len) return ZW_AMT_EMPTY;
+    if (!parse_amount(text, len, zat, true)) return ZW_AMT_BAD;
+    return *zat ? ZW_AMT_OK : ZW_AMT_ZERO;
 }
 
 bool zw_amount_from_json(const struct json_value *v, int64_t *zat)
@@ -69,14 +86,9 @@ static size_t amount_format(int64_t zat, char *buf, size_t cap, const char *unit
     if (!cap) return 0;
     bool neg = zat < 0;
     uint64_t u = neg ? (uint64_t)(-(zat + 1)) + 1u : (uint64_t)zat;
-    uint64_t whole = u / 100000000u, frac = u % 100000000u;
-    char f[16] = "";
-    if (frac) {
-        snprintf(f, sizeof(f), ".%08llu", (unsigned long long)frac);
-        size_t fl = strlen(f);
-        while (fl > 1 && f[fl - 1] == '0') f[--fl] = 0;
-    }
-    int n = snprintf(buf, cap, "%s%llu%s%s", neg && u ? "-" : "", (unsigned long long)whole, f, unit);
+    char amount[32];
+    if (!zapp_zat_format(u, amount, sizeof(amount))) return 0;
+    int n = snprintf(buf, cap, "%s%s%s", neg ? "-" : "", amount, unit);
     return n < 0 ? 0 : (size_t)n;
 }
 

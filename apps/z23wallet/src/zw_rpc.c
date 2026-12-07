@@ -12,8 +12,10 @@
 #include "zw.h"
 
 static const char *const zw_phrase_methods[] = {
-    "", "z_getphraseinfo", "z_getrecoveryphrase", "z_restorefromphrase"
+    "", "z_getphraseinfo", "z_getrecoveryphrase", "z_restorefromphrase",
+    "walletlock", "walletunlock", "walletencrypt"
 };
+static const char *const zw_legacy_pass_methods[] = {"walletpassphrase", "encryptwallet"};
 
 /* Read-only calls permitted on legacy nodes. */
 static const char *const k_legacy_allow[] = {
@@ -25,9 +27,7 @@ static const char *const k_legacy_allow[] = {
 
 static bool method_in(const char *method, const char *const methods[], size_t count)
 {
-    for (size_t i = 0; i < count; i++)
-        if (!strcmp(method, methods[i])) return true;
-    return false;
+    return zw_choice(method, methods, count) >= 0;
 }
 
 static bool common_read(const char *method)
@@ -67,6 +67,11 @@ static void set_err(struct zw_rpc_error *e, enum zw_err kind, int code, const ch
 static bool release2_requested(const struct zw_rpc *r)
 {
     return r->opt && r->opt->profile == ZW_PROFILE_RELEASE2;
+}
+
+bool zw_endpoint_matches(const struct zw_endpoint *ep, enum zw_profile profile, uint16_t port, const char *datadir)
+{
+    return ep->profile == profile && ep->port == port && !strcmp(ep->datadir, datadir);
 }
 
 /* One POST; a 401 re-reads the cookie once, but only when the cookie supplied
@@ -204,9 +209,8 @@ static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_
         set_err(e, ZW_ERR_SEARCHING, 0, "no node found");
         return ZW_ERR_SEARCHING;
     }
-    if (r->send_flow && (r->ep.profile != r->opt->profile || !r->opt->rpcport ||
-                         r->ep.port != r->opt->rpcport || !r->opt->datadir[0] ||
-                         strcmp(r->ep.datadir, r->opt->datadir))) {
+    if (r->send_flow && (!r->opt->rpcport || !r->opt->datadir[0] ||
+                         !zw_endpoint_matches(&r->ep, r->opt->profile, r->opt->rpcport, r->opt->datadir))) {
         zw_endpoint_wipe(&r->ep);
         r->ep.valid = false;
         atomic_store(&r->phase, ZW_PHASE_IDLE);
@@ -223,8 +227,8 @@ static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_
     return ZW_OK;
 }
 
-static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *params_json,
-                            struct json_value *result, struct zw_rpc_error *e)
+static enum zw_err exchange_sensitive(struct zw_rpc *r, const char *method, const char *params_json,
+                                       struct json_value *result, struct zw_rpc_error *e, bool sensitive)
 {
     const char *params = params_json ? params_json : "[]";
     size_t cap = strlen(params) + strlen(method) + 96; /* a send with memos is a few KiB */
@@ -235,16 +239,15 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     }
     int n = snprintf(body, cap, "{\"jsonrpc\":\"1.0\",\"id\":%u,\"method\":\"%s\",\"params\":%s}",
                      (unsigned)++r->next_id, method, params);
-    bool restore = method == zw_phrase_methods[ZW_PHRASE_RESTORE];
-    struct zw_buf reply = {.sensitive = restore || method == zw_phrase_methods[ZW_PHRASE_SHOW]};
+    struct zw_buf reply = {.sensitive = sensitive};
     int status = 0;
     enum zw_err err;
-    if (restore || !strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
+    if ((sensitive && params_json) || !strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
         err = zw_http_post(&r->ep, body, (size_t)n, &reply, r->deadline_ms, &status, &r->phase, r->cancel);
         zw_rpc_progress(r);
         if (err == ZW_OK && status == 401) err = ZW_ERR_AUTH;
     } else err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
-    if (restore) memory_cleanse(body, cap);
+    if (sensitive) memory_cleanse(body, cap);
     free(body);
     if (err == ZW_OK) {
         err = parse_envelope(method, &reply, result, e);
@@ -254,12 +257,17 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     return err;
 }
 
+static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *params_json,
+                            struct json_value *result, struct zw_rpc_error *e)
+{
+    return exchange_sensitive(r, method, params_json, result, e, false);
+}
+
 /* A click binds the read worker's current legacy endpoint. A fresh chain and
  * owned-address list are read before the single issuance request. */
 static bool receive_endpoint(const struct zw_rpc *r, const struct zw_receive_request *req)
 {
-    return r->ep.valid && r->ep.profile == ZW_PROFILE_ZCLASSICD &&
-           r->ep.port == req->port && !strcmp(r->ep.datadir, req->datadir) &&
+    return r->ep.valid && zw_endpoint_matches(&r->ep, ZW_PROFILE_ZCLASSICD, req->port, req->datadir) &&
            r->ep.regtest == req->regtest && (r->ep.testnet || r->ep.regtest) == req->testnet;
 }
 
@@ -312,8 +320,7 @@ static enum zw_err issue_after_chain_check(struct zw_rpc *r, const struct zw_rec
 
 bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result *out)
 {
-    if (!r->ep.valid || r->ep.port != job->port || r->ep.profile != job->profile ||
-        strcmp(r->ep.datadir, job->datadir)) return false;
+    if (!r->ep.valid || !zw_endpoint_matches(&r->ep, job->profile, job->port, job->datadir)) return false;
     if (confirm_receive_chain(r, job->regtest ? "regtest" : "test", &out->rpc) != ZW_OK) return false;
     if (job->address[0]) return true;
     out->transparent_request = out->testnet = true;
@@ -408,9 +415,9 @@ enum zw_err zw_rpc_inventory_read(struct zw_rpc *r, const char *method, const ch
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e)
 {
-    if (!strcmp(method, zw_phrase_methods[ZW_PHRASE_SHOW]) ||
-        !strcmp(method, zw_phrase_methods[ZW_PHRASE_RESTORE])) {
-        set_err(e, ZW_ERR_RPC, 0, "Use the Backup screen");
+    if (method_in(method, zw_phrase_methods + ZW_PHRASE_SHOW, ZW_LOCK_ENCRYPT - ZW_PHRASE_SHOW + 1) ||
+        method_in(method, zw_legacy_pass_methods, 2)) {
+        set_err(e, ZW_ERR_RPC, 0, "Use the wallet's security controls");
         return ZW_ERR_RPC;
     }
     if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
@@ -422,6 +429,13 @@ enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params
     if (!handover) return err;
     zw_log("rpc: Z23 port did not answer; trying zclassicd");
     return rpc_call_once(r, method, params_json, result, e, &handover);
+}
+
+enum zw_err zw_rpc_call_init(struct zw_rpc *r, const char *method, const char *params_json,
+                             struct json_value *result, struct zw_rpc_error *e)
+{
+    json_init(result);
+    return zw_rpc_call(r, method, params_json, result, e);
 }
 
 static void zw_backup_add_funded(struct zw_backup_coverage *c, const struct zw_balances *b, const char *addr)
@@ -467,27 +481,38 @@ static bool zw_backup_read_result(struct zw_result *out, const struct json_value
     return true;
 }
 
+static void zw_phrase_exchange(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out)
+{
+    bool restore = job->op == ZW_PHRASE_RESTORE;
+    bool lock = job->op >= ZW_LOCK_NOW;
+    const char *method = zw_phrase_methods[job->op];
+    if (r->ep.profile == ZW_PROFILE_ZCLASSICD && job->op >= ZW_LOCK_UNLOCK)
+        method = zw_legacy_pass_methods[job->op - ZW_LOCK_UNLOCK];
+    uint32_t deadline = r->deadline_ms;
+    if (restore) r->deadline_ms = 30 * 60 * 1000; /* Beta15 scans from genesis. */
+    struct json_value v = {0};
+    out->err = exchange_sensitive(r, method, job->op >= ZW_PHRASE_RESTORE ? job->params : NULL, lock ? NULL : &v,
+                                   &out->rpc, job->op != ZW_PHRASE_INFO);
+    r->deadline_ms = deadline;
+    if (lock) return;
+    if (out->err == ZW_OK && !zw_backup_read_result(out, &v, job)) out->err = ZW_ERR_BAD_REPLY;
+    if (job->op == ZW_PHRASE_INFO) json_free(&v);
+    else zw_phrase_json_free(&v);
+}
+
 void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out)
 {
     out->kind = ZW_Q_PHRASE;
     out->phrase_op = job->op;
     out->err = ZW_ERR_SEARCHING;
-    if (release2_requested(r) || !zw_rpc_ensure(r) || job->profile != r->ep.profile ||
-        job->port != r->ep.port || strcmp(job->datadir, r->ep.datadir)) {
+    if (job->op >= ZW_LOCK_NOW && !zw_receive_owner_mode(r->opt)) return;
+    if (release2_requested(r) || !zw_rpc_ensure(r) ||
+        !zw_endpoint_matches(&r->ep, job->profile, job->port, job->datadir)) {
         atomic_store(&r->phase, ZW_PHASE_IDLE);
         return;
     }
     out->err = zw_public_testnet(r->opt) ? zw_verify_testnet(r, false, NULL, &out->rpc) : ZW_OK;
-    bool restore = job->op == ZW_PHRASE_RESTORE;
-    uint32_t deadline = r->deadline_ms;
-    if (restore) r->deadline_ms = 30 * 60 * 1000; /* Beta15 scans from genesis. */
-    struct json_value v = {0};
-    if (out->err == ZW_OK)
-        out->err = exchange(r, zw_phrase_methods[job->op], restore ? job->params : NULL, &v, &out->rpc);
-    r->deadline_ms = deadline;
+    if (out->err == ZW_OK) zw_phrase_exchange(r, job, out);
     int phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     (void)after_failure(r, out->err, phase);
-    if (out->err == ZW_OK && !zw_backup_read_result(out, &v, job)) out->err = ZW_ERR_BAD_REPLY;
-    if (job->op == ZW_PHRASE_INFO) json_free(&v);
-    else zw_phrase_json_free(&v);
 }

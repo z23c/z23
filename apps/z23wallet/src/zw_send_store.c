@@ -98,7 +98,7 @@ bool zw_send_store_path(const char *dir, const char *identity, char *out, size_t
 }
 
 #if defined(_WIN32)
-static bool wide(const char *p, wchar_t *w, int cap) { return MultiByteToWideChar(CP_UTF8, 0, p, -1, w, cap) > 0; }
+static bool wide(const char *p, wchar_t *w, int cap) { return zw_widen(p, w, cap, false); }
 #endif
 
 static void make_dir(const char *dir)
@@ -128,8 +128,7 @@ static void make_parents(const char *path)
 static FILE *open_private_new(const char *path)
 {
 #if defined(_WIN32)
-    wchar_t w[1024];
-    return wide(path, w, 1024) ? _wfopen(w, L"wb") : NULL;
+    return zw_fopen_binary(path, 'w');
 #else
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return NULL;
@@ -188,24 +187,42 @@ static void put(FILE *f, const char *k, const char *v)
     fputc('\n', f);
 }
 
+/* Keep the record's text fields and their read bounds in one place. */
+enum record_charset { TEXT_ANY, TEXT_ALNUM, TEXT_TOKEN };
+static const struct {
+    const char *name;
+    uint16_t offset, cap;
+    enum record_charset charset;
+} record_text[] = {
+#define ZW_RECORD_TEXT(field, chars) {#field, offsetof(struct zw_pending, field), sizeof(((struct zw_pending *)0)->field), chars}
+    ZW_RECORD_TEXT(chain, TEXT_ALNUM),
+    ZW_RECORD_TEXT(node, TEXT_ANY),
+    ZW_RECORD_TEXT(endpoint, TEXT_ANY),
+    ZW_RECORD_TEXT(key, TEXT_TOKEN),
+    ZW_RECORD_TEXT(opid, TEXT_TOKEN),
+    ZW_RECORD_TEXT(txid, TEXT_ALNUM),
+    ZW_RECORD_TEXT(from, TEXT_ALNUM),
+    ZW_RECORD_TEXT(reason, TEXT_ANY),
+#undef ZW_RECORD_TEXT
+};
+enum { RECORD_REASON = sizeof(record_text) / sizeof(*record_text) - 1 };
+static_assert(sizeof(struct zw_pending) <= UINT16_MAX);
+
 static void write_record(FILE *f, const struct zw_pending *p)
 {
     char k[16];
     fprintf(f, "%s\nkeyed=%d\nfinished=%d\nstarted=%lld\nfee=%lld\nn=%zu\n", STORE_HEADER, p->keyed ? 1 : 0,
             p->finished ? 1 : 0, (long long)p->started_s, (long long)p->fee, p->n);
-    put(f, "chain", p->chain);
-    put(f, "node", p->node);
-    if (p->endpoint[0]) put(f, "endpoint", p->endpoint);
-    put(f, "key", p->key);
-    put(f, "opid", p->opid);
-    put(f, "txid", p->txid);
-    put(f, "from", p->from);
+    for (size_t i = 0; i < RECORD_REASON; i++) {
+        const char *value = (const char *)p + record_text[i].offset;
+        if (record_text[i].offset != offsetof(struct zw_pending, endpoint) || *value) put(f, record_text[i].name, value);
+    }
     for (size_t i = 0; i < p->n && i < ZW_PENDING_RCPT_MAX; i++) {
         snprintf(k, sizeof(k), "to%zu", i + 1);
         put(f, k, p->to[i]);
         fprintf(f, "amt%zu=%lld\n", i + 1, (long long)p->amount[i]);
     }
-    put(f, "reason", p->reason);
+    put(f, record_text[RECORD_REASON].name, p->reason);
 }
 
 bool zw_pending_save(const struct zw_pending *p, const char *path)
@@ -285,12 +302,6 @@ static bool number_fields(struct zw_pending *p, const char *k, const char *v, bo
     return ok;
 }
 
-static bool chain_field(struct zw_pending *p, const char *v)
-{
-    const char *extra = !strcmp(v, "ironwood-rel2") ? "-" : "";
-    return text_field(p->chain, sizeof(p->chain), v, extra);
-}
-
 /* One "k=v" line; false when the field is unknown or its value is invalid. */
 static bool field(struct zw_pending *p, const char *k, const char *v)
 {
@@ -299,16 +310,17 @@ static bool field(struct zw_pending *p, const char *k, const char *v)
     if (known) return ok;
     int i = rcpt_index(k, "to");
     if (i >= 0) return text_field(p->to[i], sizeof(p->to[0]), v, "");
-    if (!strcmp(k, "chain")) return chain_field(p, v);
-    if (!strcmp(k, "endpoint"))
-        return strlen(v) == 64 && strspn(v, "0123456789abcdef") == 64 &&
-               text_field(p->endpoint, sizeof(p->endpoint), v, NULL);
-    if (!strcmp(k, "node")) return text_field(p->node, sizeof(p->node), v, NULL);
-    if (!strcmp(k, "key")) return text_field(p->key, sizeof(p->key), v, "._:-");
-    if (!strcmp(k, "opid")) return text_field(p->opid, sizeof(p->opid), v, "._:-");
-    if (!strcmp(k, "txid")) return text_field(p->txid, sizeof(p->txid), v, "") && (!v[0] || zw_txid_ok(v));
-    if (!strcmp(k, "from")) return text_field(p->from, sizeof(p->from), v, "");
-    if (!strcmp(k, "reason")) return text_field(p->reason, sizeof(p->reason), v, NULL);
+    for (size_t n = 0; n < sizeof(record_text) / sizeof(*record_text); n++) {
+        if (strcmp(k, record_text[n].name)) continue;
+        static const char *const extras[] = {NULL, "", "._:-"};
+        const char *extra = extras[record_text[n].charset];
+        switch (record_text[n].offset) {
+        case offsetof(struct zw_pending, chain): if (!strcmp(v, "ironwood-rel2")) extra = "-"; break;
+        case offsetof(struct zw_pending, endpoint): if (strspn(v, "0123456789abcdef") != 64 || v[64]) return false; break;
+        case offsetof(struct zw_pending, txid): if (*v && !zw_txid_ok(v)) return false; break;
+        }
+        return text_field((char *)p + record_text[n].offset, record_text[n].cap, v, extra);
+    }
     return false;
 }
 
@@ -483,7 +495,7 @@ void zw_send_other_records(const char *dir, const char *this_path, char *out, si
     HANDLE h = FindFirstFileW(w, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, (int)sizeof(name), NULL, NULL) > 0 &&
+        if (zw_narrow(fd.cFileName, name, sizeof(name), false) &&
             is_record_name(name))
             describe_other(dir, name, this_path, out, cap);
     } while (!out[0] && FindNextFileW(h, &fd));

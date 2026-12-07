@@ -146,51 +146,6 @@ static bool zw_faucet_resolve(const char *host, struct in_addr *address,
     return ok;
 }
 
-static bool zw_faucet_wait(platform_socket_t s, uint64_t deadline, struct zw_cancel *cancel, bool writing)
-{
-    while (!zw_cancelled(cancel)) {
-        uint64_t now = zw_monotonic_ms();
-        if (now >= deadline) break;
-        int slice = deadline - now > 50 ? 50 : (int)(deadline - now);
-        int n = writing ? platform_socket_wait_connected(s, slice) : platform_socket_wait_readable(s, slice);
-        if (n) return n > 0;
-    }
-    return false;
-}
-
-static bool zw_faucet_connect(platform_socket_t s, const struct sockaddr_in *addr,
-                               uint64_t deadline, struct zw_cancel *cancel)
-{
-    if (zw_cancelled(cancel) || zw_monotonic_ms() >= deadline) return false;
-    if (!platform_socket_connect(s, (const struct sockaddr *)addr, sizeof(*addr))) return true;
-    int error;
-    return platform_socket_error_in_progress(platform_socket_last_error()) &&
-           zw_faucet_wait(s, deadline, cancel, true) && !platform_socket_pending_error(s, &error) && !error;
-}
-
-static size_t zw_faucet_exchange(platform_socket_t s, const char *req, char *reply,
-                                 uint64_t deadline, struct zw_cancel *cancel)
-{
-    while (*req && zw_faucet_wait(s, deadline, cancel, true)) {
-        int n = platform_socket_send(s, req, strlen(req));
-        if (n > 0) req += n;
-        else if (n == 0 || !platform_socket_error_would_block(platform_socket_last_error())) return 0;
-    }
-    if (*req) return 0;
-    size_t len = 0;
-    while (zw_faucet_wait(s, deadline, cancel, false)) {
-        int n = platform_socket_receive(s, reply + len, ZW_FAUCET_REPLY + 1 - len);
-        if (!n) { reply[len] = 0; return len; }
-        if (n < 0) {
-            if (platform_socket_error_would_block(platform_socket_last_error())) continue;
-            break;
-        }
-        len += (size_t)n;
-        if (len > ZW_FAUCET_REPLY) break;
-    }
-    return 0;
-}
-
 static bool zw_faucet_status(const struct json_value *v, int status, char *message)
 {
     if (status == 410) memcpy(message, "The 30-day testnet faucet has expired.",
@@ -209,28 +164,26 @@ static bool zw_faucet_status(const struct json_value *v, int status, char *messa
 static bool zw_faucet_http(const char *host, const struct sockaddr_in *addr, const char *body,
                             uint64_t deadline, struct zw_cancel *cancel, struct json_value *v, char *message)
 {
-    char request[544], reply[ZW_FAUCET_REPLY + 1];
+    char request[544];
     snprintf(request, sizeof(request),
              "%s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n"
              "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
              body ? "POST /drip" : "GET /challenge", host, (unsigned)ntohs(addr->sin_port),
              body ? strlen(body) : 0, body ? body : "");
-    platform_socket_t s = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
-    size_t len = 0;
-    if (s != PLATFORM_SOCKET_INVALID) {
-        if (zw_faucet_connect(s, addr, deadline, cancel))
-            len = zw_faucet_exchange(s, request, reply, deadline, cancel);
-        platform_socket_close(s);
-    }
+    struct zw_buf raw = {0};
+    enum zw_err e = zw_http_public(addr, request, ZW_FAUCET_REPLY, deadline, cancel, &raw);
     int status = 0;
-    const char *data = zw_http_reply_body(reply, &len, &status);
-    if (data) json_read(v, data, len);
+    if (e == ZW_OK) {
+        const char *data = zw_http_reply_body(raw.data, &raw.len, &status);
+        if (data) json_read(v, data, raw.len);
+    }
+    zw_buf_free(&raw);
     return zw_faucet_status(v, status, message);
 }
 
 static bool zw_faucet_hex(const char *s, size_t len)
 {
-    return s && strlen(s) == len && strspn(s, "0123456789abcdefABCDEF") == len;
+    return s && zw_hex_span(s) == len && !s[len];
 }
 
 static bool zw_faucet_payload(const struct json_value *v, const char *address, struct zw_cancel *cancel,

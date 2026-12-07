@@ -7,8 +7,10 @@
  * funds guard, the live badge and totals line, and the exact z_sendmany
  * parameters. No node I/O, no floating point, no logging. */
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 
+#include "base/hex.h"
 #include "zw_send.h"
 
 /* ---- SHA-256 (FIPS 180-4), for the base58check checksum only ---- */
@@ -232,35 +234,6 @@ bool zw_addr_lookalike(const char *a, const char *known)
            !memcmp(a + n - ZW_LOOKALIKE_EDGE, known + k - ZW_LOOKALIKE_EDGE, ZW_LOOKALIKE_EDGE);
 }
 
-/* ---- amounts ---- */
-
-/* The digits at t[*i..]: the value of the first nine (no overflow on long
- * input), and in *count how many there were. */
-static int64_t digits(const char *t, size_t n, size_t *i, size_t *count)
-{
-    int64_t v = 0;
-    for (*count = 0; *i < n && t[*i] >= '0' && t[*i] <= '9'; (*i)++, (*count)++)
-        if (*count < 9) v = v * 10 + (t[*i] - '0');
-    return v;
-}
-
-enum zw_amt zw_amount_text(const char *s, int64_t *zat)
-{
-    const char *t;
-    size_t n = zw_trimmed(s, &t), i = 0, nw = 0, nf = 0;
-    *zat = 0;
-    if (!n) return ZW_AMT_EMPTY;
-    int64_t whole = digits(t, n, &i, &nw);
-    if (i < n && t[i] == '.') i++;
-    int64_t frac = digits(t, n, &i, &nf);
-    if (i != n || nw > 8 || nf > 8) return ZW_AMT_BAD;
-    for (size_t k = nf; k < 8; k++) frac *= 10;
-    int64_t v = whole * 100000000 + frac;
-    if (v > ZW_MAX_MONEY) return ZW_AMT_BAD;
-    *zat = v;
-    return v ? ZW_AMT_OK : ZW_AMT_ZERO;
-}
-
 /* ---- QString::trimmed (QChar::isSpace, in UTF-8) ---- */
 
 static bool space3(unsigned cp)
@@ -299,11 +272,14 @@ size_t zw_trimmed(const char *s, const char **start)
     return n;
 }
 
-static void trimmed_copy(const char *s, char *out, size_t cap)
+void zw_trimmed_copy(const char *s, char *out, size_t cap)
 {
     const char *t;
     size_t n = zw_trimmed(s, &t);
-    snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), t);
+    if (!cap) return;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, t, n);
+    out[n] = 0;
 }
 
 /* ---- category, validation, totals, badge ---- */
@@ -313,7 +289,7 @@ enum zw_send_cat zw_send_category(const struct zw_send_plan *p)
     bool any_public = false;
     char a[ZW_ADDR_MAX];
     for (size_t i = 0; i < p->n && !any_public; i++) {
-        trimmed_copy(p->to[i].addr, a, sizeof(a));
+        zw_trimmed_copy(p->to[i].addr, a, sizeof(a));
         any_public = !zw_addr_is_z(a);
     }
     bool from_z = zw_addr_is_z(p->from);
@@ -358,7 +334,7 @@ bool zw_send_address_valid(const char *address, const char *chain)
 static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *err, size_t cap)
 {
     char a[ZW_ADDR_MAX];
-    trimmed_copy(r->addr, a, sizeof(a));
+    zw_trimmed_copy(r->addr, a, sizeof(a));
     if (zw_addr_check(a) == ZW_AT_INVALID) {
         if (!a[0]) zw_copy(err, cap, "Recipient Address is Invalid");
         else snprintf(err, cap, "Recipient Address %.100s%s is Invalid", a, strlen(a) > 100 ? "..." : "");
@@ -371,7 +347,7 @@ static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *er
     int64_t z;
     enum zw_amt k = zw_amount_text(r->amount, &z);
     if (k == ZW_AMT_BAD) {
-        trimmed_copy(r->amount, a, sizeof(a));
+        zw_trimmed_copy(r->amount, a, sizeof(a));
         snprintf(err, cap, "Amount '%s' is invalid!", a);
         return true;
     }
@@ -447,7 +423,7 @@ const char *zw_send_badge(const struct zw_send_plan *p, enum gui_style *style)
     struct zw_send_plan echo = { .n = 0 };
     zw_copy(echo.from, sizeof(echo.from), p->from);
     for (size_t i = 0; i < p->n; i++) {
-        trimmed_copy(p->to[i].addr, echo.to[echo.n].addr, sizeof(echo.to[0].addr));
+        zw_trimmed_copy(p->to[i].addr, echo.to[echo.n].addr, sizeof(echo.to[0].addr));
         if (echo.to[echo.n].addr[0]) echo.n++;
     }
     *style = GS_MUTED;
@@ -482,18 +458,13 @@ const char *zw_send_confirm_title(enum zw_send_cat c)
 
 bool zw_memo_hex(const struct zw_rcpt *r, char *out, size_t cap)
 {
-    static const char hx[] = "0123456789abcdef";
     const char *m, *a;
     size_t n = zw_trimmed(r->memo, &m);
     zw_trimmed(r->addr, &a);
     out[0] = 0;
     if (a[0] != 'z' || !n) return true; /* fillTxJsonParams: z recipients only */
     if (n > ZW_MEMO_MAX || 2 * n + 1 > cap) return false;
-    for (size_t i = 0; i < n; i++) {
-        out[2 * i] = hx[(unsigned char)m[i] >> 4];
-        out[2 * i + 1] = hx[(unsigned char)m[i] & 15];
-    }
-    out[2 * n] = 0;
+    zcl_hex_encode((const uint8_t *)m, n, out);
     return true;
 }
 
@@ -507,32 +478,30 @@ static bool plain_token(const char *s)
 
 struct jbuf { char *p; size_t cap, len; bool ok; };
 
-static void jput(struct jbuf *b, const char *s)
+static void jput(struct jbuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static void jput(struct jbuf *b, const char *fmt, ...)
 {
-    size_t n = strlen(s);
-    if (!b->ok || b->len + n + 1 > b->cap) { b->ok = false; return; }
-    memcpy(b->p + b->len, s, n + 1);
-    b->len += n;
+    if (!b->ok) return;
+    size_t room = b->cap - b->len;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(b->p + b->len, room, fmt, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= room) b->ok = false;
+    else b->len += (size_t)n;
 }
 
 static void put_recipient(struct jbuf *b, const struct zw_rcpt *r)
 {
     char a[ZW_ADDR_MAX], amt[40], memo[2 * ZW_MEMO_MAX + 1];
     int64_t zat = 0;
-    trimmed_copy(r->addr, a, sizeof(a));
+    zw_trimmed_copy(r->addr, a, sizeof(a));
     zw_amount_text(r->amount, &zat);
     zw_decimal(zat, amt, sizeof(amt));
     if (!plain_token(a) || !zw_memo_hex(r, memo, sizeof(memo))) { b->ok = false; return; }
-    jput(b, "{\"address\":\"");
-    jput(b, a);
-    jput(b, "\",\"amount\":\"");
-    jput(b, amt);
-    jput(b, "\"");
-    if (memo[0]) {
-        jput(b, ",\"memo\":\"");
-        jput(b, memo);
-        jput(b, "\"");
-    }
+    jput(b, "{\"address\":\"%s\",\"amount\":\"%s\"", a, amt);
+    if (memo[0]) jput(b, ",\"memo\":\"%s\"", memo);
     jput(b, "}");
 }
 
@@ -541,9 +510,7 @@ bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, si
     struct jbuf b = { out, cap, 0, cap > 0 };
     if (p->fee < 0 || p->fee > ZW_MAX_MONEY) return false;
     if (!plain_token(p->from) || (key && !plain_token(key)) || !p->n) return false;
-    jput(&b, "[\"");
-    jput(&b, p->from);
-    jput(&b, "\",[");
+    jput(&b, "[\"%s\",[", p->from);
     for (size_t i = 0; i < p->n; i++) {
         if (i) jput(&b, ",");
         put_recipient(&b, &p->to[i]);
@@ -552,14 +519,9 @@ bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, si
     if (key || p->explicit_fee || p->fee != ZW_DEFAULT_FEE) {
         char fee[40];
         zw_decimal(p->fee, fee, sizeof(fee));
-        jput(&b, ",1,");
-        jput(&b, fee);
+        jput(&b, ",1,%s", fee);
     }
-    if (key) {
-        jput(&b, ",\"");
-        jput(&b, key);
-        jput(&b, "\"");
-    }
+    if (key) jput(&b, ",\"%s\"", key);
     jput(&b, "]");
     return b.ok;
 }

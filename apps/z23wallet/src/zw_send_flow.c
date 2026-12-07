@@ -48,22 +48,20 @@ static const char k_z23_unknown[] =
 const char *zw_flow_not_understood_text(void) { return k_not_understood; }
 const char *zw_flow_z23_unknown_text(void) { return k_z23_unknown; }
 
+size_t zw_hex_span(const char *s)
+{
+    return strspn(s, "0123456789abcdefABCDEF");
+}
+
 bool zw_txid_ok(const char *s)
 {
-    for (size_t i = 0; i < 64; i++)
-        if (zcl_hex_nibble(s[i], true) < 0) return false;
-    return !s[64];
+    return s && zw_hex_span(s) == 64 && !s[64];
 }
 
 bool zw_opid_ok(const char *s)
 {
-    size_t n = 0;
-    for (; s[n]; n++) {
-        char c = s[n];
-        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || strchr("._:-", c);
-        if (!ok) return false;
-    }
-    return n > 0 && n < 120;
+    size_t n = strspn(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._:-");
+    return n > 0 && n < 120 && !s[n];
 }
 
 const char *zw_flow_text(enum zw_flow_state s)
@@ -133,17 +131,10 @@ uint32_t zw_flow_retry_delay_ms(int attempt, uint32_t base_ms)
 
 /* ---- what the node says about a started operation ---- */
 
-static void copy_field(char *dst, size_t cap, const struct json_value *o, const char *k)
-{
-    const struct json_value *v = o ? json_get(o, k) : NULL;
-    dst[0] = 0;
-    if (v && v->type == JSON_STR) zw_copy(dst, cap, json_get_str(v));
-}
-
 /* A txid field: kept only when it is 64 hex characters. */
 static void copy_txid(char *dst, size_t cap, const struct json_value *o, const char *k)
 {
-    copy_field(dst, cap, o, k);
+    zw_json_copy(dst, cap, o, k);
     if (!zw_txid_ok(dst)) dst[0] = 0;
 }
 
@@ -151,12 +142,12 @@ static void parse_queue_entry(const struct json_value *it, struct zw_queue_entry
 {
     memset(q, 0, sizeof(*q));
     q->present = true;
-    copy_field(q->status, sizeof(q->status), it, "status");
+    zw_json_copy(q->status, sizeof(q->status), it, "status");
     const struct json_value *r = json_get(it, "result");
     if (r && r->type == JSON_OBJ) copy_txid(q->txid, sizeof(q->txid), r, "txid");
     if (!q->txid[0]) copy_txid(q->txid, sizeof(q->txid), it, "txid");
     const struct json_value *e = json_get(it, "error");
-    if (e && e->type == JSON_OBJ) copy_field(q->error, sizeof(q->error), e, "message");
+    if (e && e->type == JSON_OBJ) zw_json_copy(q->error, sizeof(q->error), e, "message");
     q->has_last_error = json_get(it, "last_error") != NULL;
 }
 
@@ -186,7 +177,7 @@ bool zw_flow_journal_find(const struct json_value *reply, const char *opid, stru
     const struct json_value *it = find_by(reply, "opid", opid);
     if (!it) return true;
     j->present = true;
-    copy_field(j->state, sizeof(j->state), it, "state");
+    zw_json_copy(j->state, sizeof(j->state), it, "state");
     copy_txid(j->txid, sizeof(j->txid), it, "txid");
     return true;
 }
@@ -224,22 +215,38 @@ static void resolve_journal(const struct zw_queue_entry *q, const struct zw_jour
     else verdict(v, ZW_FLOW_UNKNOWN, "", NULL); /* a journal state this wallet does not know */
 }
 
-static const char *const k_before_broadcast[] = {
-    "insufficient", "not enough", "no utxo", "no unspent", "could not find", "coinbase", "wallet is locked",
-    "walletpassphrase", "invalid parameter", "invalid amount", "invalid address", "invalid from address",
-    "invalid zaddr", "invalid taddr", "invalid memo", "amount out of range", "too small", "dust", "too many",
-    "too large", "larger than", "failed to build", "failed to sign", "failed to construct", "token-bearing", "zslp",
-    "mint baton",
-};
+static const char send_funds_errors[] = "insufficient\0not enough\0";
+static const char send_confirmed_errors[] = "no utxo\0no unspent\0";
+static const char send_token_errors[] = "token-bearing\0zslp\0mint baton\0";
+static const char send_amount_errors[] = "amount out of range\0invalid amount\0too small\0dust\0";
+
+/* Lists end in an empty string. Both callers use the same bounded ASCII matching. */
+static bool has_any(const char *lower, const char *needles)
+{
+    for (const char *p = needles; *p; p += strlen(p) + 1)
+        if (strstr(lower, p)) return true;
+    return false;
+}
+
+static void lower_error(char *out, size_t cap, const char *raw)
+{
+    size_t i = 0;
+    for (; raw[i] && i + 1 < cap; i++) out[i] = raw[i] >= 'A' && raw[i] <= 'Z' ? (char)(raw[i] + 32) : raw[i];
+    out[i] = 0;
+}
 
 bool zw_flow_error_before_broadcast(const char *raw)
 {
     char e[256];
-    size_t i = 0;
-    for (; raw[i] && i + 1 < sizeof(e); i++) e[i] = raw[i] >= 'A' && raw[i] <= 'Z' ? (char)(raw[i] + 32) : raw[i];
-    e[i] = 0;
-    for (size_t k = 0; e[0] && k < sizeof(k_before_broadcast) / sizeof(k_before_broadcast[0]); k++)
-        if (strstr(e, k_before_broadcast[k])) return true;
+    lower_error(e, sizeof(e), raw);
+    static const char *const rules[] = {
+        send_funds_errors, send_confirmed_errors, send_token_errors, send_amount_errors,
+        "wallet is locked\0walletpassphrase\0could not find\0coinbase\0invalid parameter\0invalid address\0"
+        "invalid from address\0invalid zaddr\0invalid taddr\0invalid memo\0too many\0too large\0"
+        "larger than\0failed to build\0failed to sign\0failed to construct\0",
+    };
+    for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); i++)
+        if (has_any(e, rules[i])) return true;
     return false;
 }
 
@@ -299,9 +306,9 @@ void zw_flow_resolve_check(const struct zw_queue_entry *q, bool journal_known, c
 void zw_flow_z23_state(const struct json_value *body, struct zw_verdict *v)
 {
     char state[32], txid[80], msg[256];
-    copy_field(state, sizeof(state), body, "state");
+    zw_json_copy(state, sizeof(state), body, "state");
     copy_txid(txid, sizeof(txid), body, "txid");
-    copy_field(msg, sizeof(msg), body, "message");
+    zw_json_copy(msg, sizeof(msg), body, "message");
     if (!strcmp(state, "committed")) sent_or_unknown(v, txid);
     else if (!strcmp(state, "in_progress")) verdict(v, ZW_FLOW_SENDING, "", NULL);
     else if (!strcmp(state, "released"))
@@ -314,49 +321,34 @@ void zw_flow_z23_state(const struct json_value *body, struct zw_verdict *v)
 
 /* ---- humaneSendError: the most specific cause first ---- */
 
-struct humane_rule { const char *needles; const char *text; }; /* needles: "|"-separated, lowercase */
+struct humane_rule { const char *needles; const char *text; };
+
+const char zw_send_locked_message[] = "Your wallet is locked. Unlock it to send.";
 
 static const struct humane_rule k_humane[] = {
-    { "token-bearing|zslp|mint baton",
+    { "wallet is locked\0walletpassphrase\0wallet locked\0walletunlock\0", zw_send_locked_message },
+    { send_token_errors,
       "Some of the coins in this wallet carry ZSLP tokens (or a token mint baton). They are protected and were not "
       "spent, because paying with them would destroy the tokens. Use other coins, or send the tokens with a "
       "token-aware wallet." },
-    { "coinbase|must be sent to a single z|to a zaddr|shielding coinbase",
+    { "coinbase\0must be sent to a single z\0to a zaddr\0shielding coinbase\0",
       "Mined (coinbase) ZCL must be sent to exactly one shielded (z) address at a time. Send it to a single "
       "z-address first, then spend normally." },
-    { "no utxo|no unspent",
+    { send_confirmed_errors,
       "These coins aren't confirmed yet. Wait a few minutes for the network to confirm them, then try again." },
-    { "insufficient|not enough",
+    { send_funds_errors,
       "You don't have enough confirmed ZCL to cover this amount plus the network fee. Wait for recent deposits to "
       "confirm, or send a smaller amount." },
-    { "try again|still syncing|downloading blocks|is downloading|loading block index|rescanning",
+    { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0",
       "Your wallet is still catching up with the network. Let it finish syncing, then try sending again." },
-    { "wallet is locked|walletpassphrase",
-      "Your wallet is locked (it is encrypted with a passphrase), and this wallet app has no unlock button. Nothing "
-      "was sent and no funds moved. To send, unlock the node with its walletpassphrase command (for example "
-      "zclassic-cli walletpassphrase <passphrase> 120), then try sending again." },
-    { "amount out of range|invalid amount|too small|dust", "That amount is too small to send. Try a larger amount." },
+    { send_amount_errors, "That amount is too small to send. Try a larger amount." },
 };
-
-static bool has_any(const char *lower, const char *needles)
-{
-    char one[64];
-    for (const char *p = needles; *p;) {
-        size_t n = strcspn(p, "|");
-        snprintf(one, sizeof(one), "%.*s", (int)n, p);
-        if (strstr(lower, one)) return true;
-        p += n + (p[n] == '|');
-    }
-    return false;
-}
 
 const char *zw_flow_humane(const char *raw)
 {
     if (zw_flow_is_flow_text(raw)) return raw;
     char e[400];
-    size_t i = 0;
-    for (; raw[i] && i + 1 < sizeof(e); i++) e[i] = raw[i] >= 'A' && raw[i] <= 'Z' ? (char)(raw[i] + 32) : raw[i];
-    e[i] = 0;
+    lower_error(e, sizeof(e), raw);
     for (size_t r = 0; r < sizeof(k_humane) / sizeof(k_humane[0]); r++)
         if (has_any(e, k_humane[r].needles)) return k_humane[r].text;
     return "Your transaction couldn't be sent. The details are below -- you can try again.";

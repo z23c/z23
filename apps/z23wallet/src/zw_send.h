@@ -65,6 +65,7 @@ struct zw_funds { bool known; int64_t displayed, confirmed; };
 /* Bounded string copy: at most cap - 1 bytes, always terminated. */
 /* QString::trimmed of a field: leading/trailing white space (UTF-8 aware). */
 size_t zw_trimmed(const char *s, const char **start);
+void zw_trimmed_copy(const char *s, char *out, size_t cap);
 /* sendCategoryOf: any recipient that is not a valid z-address makes it public. */
 enum zw_send_cat zw_send_category(const struct zw_send_plan *p);
 /* doSendTxValidations, in beta13's order. False with the first message. */
@@ -120,12 +121,11 @@ void zw_flow_z23_state(const struct json_value *body, struct zw_verdict *v);
 /* A failed operation's error that comes before anything is broadcast
  * (funds, inputs, parameters, locked wallet, building or signing). */
 bool zw_flow_error_before_broadcast(const char *raw);
-/* 64 hex characters: the only txid the wallet shows, copies or links. */
-bool zw_txid_ok(const char *s);
 /* An operation id as the node returns it: 1..119 of [A-Za-z0-9._:-]. */
 bool zw_opid_ok(const char *s);
 /* humaneSendError: a plain headline for a raw node error. */
 const char *zw_flow_humane(const char *raw);
+extern const char zw_send_locked_message[];
 bool zw_flow_is_flow_text(const char *s);
 const char *zw_flow_text(enum zw_flow_state s); /* the fixed text of a state */
 const char *zw_flow_gave_up_text(void);

@@ -106,12 +106,6 @@ static const char *jstr(const struct json_value *o, const char *k)
     return v && v->type == JSON_STR && v->val.s ? v->val.s : "";
 }
 
-static bool flag(const struct json_value *o, const char *k)
-{
-    const struct json_value *v = json_get(o, k);
-    return v && v->type == JSON_BOOL && v->val.b;
-}
-
 /* beta13 confirmationsOf: the node's -1 (neither in a block nor the mempool) is 0. */
 static int64_t confs_of(const struct json_value *o)
 {
@@ -151,8 +145,7 @@ static enum zw_err bad(struct zw_result *out, const char *what)
 static enum zw_err call_arr(struct zw_rpc *r, const char *method, const char *params, struct json_value *v,
                             struct zw_result *out)
 {
-    json_init(v);
-    enum zw_err e = zw_rpc_call(r, method, params, v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, method, params, v, &out->rpc);
     if (e == ZW_OK && v->type != JSON_ARR) {
         json_free(v);
         json_init(v);
@@ -198,19 +191,32 @@ static void classify(struct zw_tx *t, const char *cat)
     else t->kind = ZW_TX_OTHER;
 }
 
+static void tx_row_start(struct zw_tx *t, const struct json_value *e, const char *time_key)
+{
+    memset(t, 0, sizeof(*t));
+    zw_json_copy(t->txid, sizeof(t->txid), e, "txid");
+    t->time = zw_geti(e, time_key, 0);
+}
+
+static bool legacy_tx_amount(const struct json_value *e, int64_t *zat, bool optional_fee)
+{
+    int64_t amount = 0, fee = 0;
+    bool amount_ok = zw_act_signed_amount(json_get(e, "amount"), &amount);
+    const struct json_value *f = json_get(e, "fee");
+    bool fee_ok = optional_fee && (!f || json_is_null(f));
+    if (!fee_ok) fee_ok = zw_act_signed_amount(f, &fee);
+    *zat = amount + fee;
+    return amount_ok && fee_ok;
+}
+
 static bool parse_listed(const struct json_value *e, struct zw_tx *t)
 {
-    if (e->type != JSON_OBJ || !zw_txid_ok(jstr(e, "txid"))) return false;
-    int64_t amount = 0, fee = 0;
-    if (!zw_act_signed_amount(json_get(e, "amount"), &amount)) return false;
-    const struct json_value *f = json_get(e, "fee");
-    if (f && !json_is_null(f) && !zw_act_signed_amount(f, &fee)) return false;
-    memset(t, 0, sizeof(*t));
+    int64_t zat;
+    if (e->type != JSON_OBJ || !zw_txid_ok(jstr(e, "txid")) || !legacy_tx_amount(e, &zat, true)) return false;
+    tx_row_start(t, e, "time");
     classify(t, jstr(e, "category"));
-    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
     cpy(t->addr, sizeof(t->addr), jstr(e, "address")); /* null or missing: shielded */
-    t->time = zw_geti(e, "time", 0);
-    t->zat = amount + fee;
+    t->zat = zat;
     t->confs = confs_of(e);
     t->expired = !strcmp(jstr(e, "status"), "expired");
     return true;
@@ -393,8 +399,7 @@ static enum zw_err lookup_tx(struct job *j, const char *txid, uint64_t stamp, st
     char params[ZW_TXID_MAX + 8];
     snprintf(params, sizeof(params), "[\"%s\"]", txid);
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(j->r, "gettransaction", params, &v, &j->out->rpc);
+    enum zw_err e = zw_rpc_call_init(j->r, "gettransaction", params, &v, &j->out->rpc);
     if (e == ZW_OK && v.type != JSON_OBJ) e = bad(j->out, "gettransaction");
     if (e == ZW_OK) {
         info->time = zw_geti(&v, "time", zw_geti(&v, "blocktime", 0));
@@ -470,7 +475,7 @@ static void sweep_free(struct shielded_sweep *s)
 static bool z_add(struct z_list *l, const char *zaddr, const struct json_value *it, bool strict)
 {
     if (it->type != JSON_OBJ || !zw_txid_ok(jstr(it, "txid"))) return !strict;
-    if (flag(it, "change")) return true; /* change is not a payment to you */
+    if (zw_json_flag(it, "change")) return true; /* change is not a payment to you */
     int64_t zat = 0;
     if (!zw_act_signed_amount(json_get(it, "amount"), &zat)) return !strict;
     if (l->n >= ZW_ACT_MAX) { l->limited = true; return true; }
@@ -652,19 +657,14 @@ static enum zw_err read_store(const char *path, char **buf, size_t *len)
 
 static bool sent_row(const struct json_value *e, struct zw_tx *t)
 {
-    memset(t, 0, sizeof(*t));
+    tx_row_start(t, e, "datetime");
     t->kind = ZW_TX_SENT;
     zw_copy(t->cat, sizeof(t->cat), "send");
-    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
-    cpy(t->addr, sizeof(t->addr), jstr(e, "address"));
-    t->time = zw_geti(e, "datetime", 0);
-    int64_t amount = 0, fee = 0;
-    bool amount_ok = zw_act_signed_amount(json_get(e, "amount"), &amount);
-    bool fee_ok = zw_act_signed_amount(json_get(e, "fee"), &fee);
-    t->zat = amount + fee;
+    const char *addr = jstr(e, "address");
+    cpy(t->addr, sizeof(t->addr), addr);
     t->from_known = true;
     t->from_shielded = jstr(e, "from")[0] == 'z';
-    return amount_ok && fee_ok && strlen(jstr(e, "address")) < sizeof(t->addr);
+    return legacy_tx_amount(e, &t->zat, false) && strlen(addr) < sizeof(t->addr);
 }
 
 /* One store entry: its facts from the node, then its row. */
@@ -742,13 +742,11 @@ static enum zw_err legacy_history(struct job *j, struct zw_activity *act)
 
 static void z23_row(const struct json_value *e, struct zw_tx *t)
 {
-    memset(t, 0, sizeof(*t));
+    tx_row_start(t, e, "time");
     const char *dir = jstr(e, "direction");
     if (!strcmp(dir, "received")) t->kind = ZW_TX_RECEIVED;
     else if (!strcmp(dir, "sent") || !strcmp(dir, "internal")) t->kind = ZW_TX_SENT;
     else { t->kind = ZW_TX_OTHER; snprintf(t->cat, sizeof(t->cat), "%.11s", dir[0] ? dir : "unknown"); }
-    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
-    t->time = zw_geti(e, "time", 0);
     t->zat = zw_geti(e, "net_zat", 0);
     t->confs = confs_of(e);
     const struct json_value *fs = json_get(e, "fully_shielded");
@@ -809,8 +807,7 @@ static enum zw_err z23_detail(struct job *j, struct zw_activity *page, size_t in
     char params[ZW_TXID_MAX + 16];
     snprintf(params, sizeof(params), "[1,\"\",\"%s\"]", row->txid);
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(j->r, "wallethistory", params, &v, &j->out->rpc);
+    enum zw_err e = zw_rpc_call_init(j->r, "wallethistory", params, &v, &j->out->rpc);
     if (e == ZW_OK) e = read_detail(page, row, json_get(&v, "entry"), j->out);
     else if (e == ZW_ERR_RPC && j->out->rpc.code == RPC_METHOD_NOT_FOUND)
         e = bad(j->out, "wallethistory detail unavailable");
@@ -881,7 +878,7 @@ static enum zw_err z23_rows_of(struct native_history *h, const struct json_value
         if (!native_status_valid(it)) return bad(out, "Invalid native transaction status");
         z23_row(it, &t);
         if (!native_id_new(h, t.txid)) return bad(out, "Repeated native history transaction");
-        h->needs_detail[h->page.n] = flag(it, "memo_present");
+        h->needs_detail[h->page.n] = zw_json_flag(it, "memo_present");
         if (!zw_activity_push(&h->page, &t, "")) return ZW_ERR_NOMEM;
     }
     return ZW_OK;
@@ -953,8 +950,7 @@ static enum zw_err z23_page(struct job *j, struct native_history *h)
     char params[CURSOR_MAX + 32];
     snprintf(params, sizeof(params), "[%zu,\"%s\"]", limit, h->cursor);
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(j->r, "wallethistory", params, &v, &j->out->rpc);
+    enum zw_err e = zw_rpc_call_init(j->r, "wallethistory", params, &v, &j->out->rpc);
     const struct json_value *list = e == ZW_OK ? json_get(&v, "entries") : NULL;
     if (e == ZW_OK && !strcmp(jstr(&v, "shielded_state"), "keys_unavailable"))
         h->page.shielded_unavailable = true;
@@ -1102,8 +1098,8 @@ struct export_tip {
 
 static enum zw_err read_export_tip(struct zw_rpc *r, struct zw_result *out, struct export_tip *tip)
 {
-    struct json_value reply = {0};
-    enum zw_err e = zw_rpc_call(r, "getblockchaininfo", "[]", &reply, &out->rpc);
+    struct json_value reply;
+    enum zw_err e = zw_rpc_call_init(r, "getblockchaininfo", "[]", &reply, &out->rpc);
     const char *chain = jstr(&reply, "chain");
     const struct json_value *blocks = json_get(&reply, "blocks");
     if (e == ZW_OK && (!chain[0] || strlen(chain) >= sizeof(tip->chain) ||

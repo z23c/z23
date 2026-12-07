@@ -121,7 +121,7 @@ enum zw_csv_selection zw_export_csv_dialog(struct gui_window *win, struct zw_csv
     wchar_t selected[32768];
     if (!owner || GetWindowLongPtrW(owner, GWLP_USERDATA) != (LONG_PTR)win ||
         !zw_activity_export_name(name, sizeof(name)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, selected, 32768))
+        !zw_widen(name, selected, 32768, true))
         return ZW_CSV_ERROR;
     OPENFILENAMEW ofn = {
         .lStructSize = sizeof(ofn), .hwndOwner = owner, .lpstrTitle = L"Export transactions",
@@ -130,7 +130,7 @@ enum zw_csv_selection zw_export_csv_dialog(struct gui_window *win, struct zw_csv
         .Flags = OFN_EXPLORER | OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT
     };
     if (!GetSaveFileNameW(&ofn)) return CommDlgExtendedError() ? ZW_CSV_ERROR : ZW_CSV_CANCELLED;
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, selected, -1, dst->path, sizeof(dst->path), NULL, NULL))
+    if (!zw_narrow(selected, dst->path, sizeof(dst->path), true))
         return ZW_CSV_ERROR;
     return hold_destination(owner, selected, dst);
 #else

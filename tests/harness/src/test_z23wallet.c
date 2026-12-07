@@ -5157,6 +5157,173 @@ static void zw_backup_test_cap(struct node *n)
           !strcmp(r.phrase_coverage.addresses[ZW_BACKUP_FUNDED - 1], "tfixture31"));
 }
 
+static void test_native_lock_methods(struct node *n)
+{
+    struct zw_phrase_job job = {
+        .op = ZW_LOCK_UNLOCK, .profile = ZW_PROFILE_Z23, .port = n->port,
+        .params = "[\"native fixture pass\",3600]",
+    };
+    zw_copy(job.datadir, sizeof(job.datadir), n->dir);
+    write_file(n->dir, "walletunlock.json", "{\"locked\":false,\"encrypted\":true}");
+    struct zw_result r = {0};
+    zw_phrase_rpc(n->rpc, &job, &r);
+    CHECK("native Z23 uses walletunlock with the selected timeout", r.err == ZW_OK &&
+          zw_mock_saw(n->mock, "\"walletunlock\",\"params\":[\"native fixture pass\",3600]"));
+    zw_copy(job.params, sizeof(job.params), "[\"native fixture pass\"]");
+    job.op = ZW_LOCK_ENCRYPT;
+    write_file(n->dir, "walletencrypt.json", "{\"locked\":true,\"encrypted\":true}");
+    zw_phrase_rpc(n->rpc, &job, &r);
+    memory_cleanse(job.params, sizeof(job.params));
+    CHECK("native Z23 uses walletencrypt with one parameter", r.err == ZW_OK &&
+          zw_mock_saw(n->mock, "\"walletencrypt\",\"params\":[\"native fixture pass\"]"));
+    CHECK("generic wallet reads cannot call the security RPCs",
+          zw_rpc_call(n->rpc, "walletlock", "[]", NULL, &r.rpc) == ZW_ERR_RPC &&
+          !zw_mock_calls(n->mock, "walletlock"));
+}
+
+static void test_native_lock_posture(void)
+{
+    struct node n;
+    if (!node_start(&n, NULL, "lock_native")) {
+        CHECK("native security fixture starts", false);
+        node_stop(&n);
+        return;
+    }
+    n.opt.profile = ZW_PROFILE_Z23;
+    struct zw_wallet w = reported_holdings(&n, "\"spendable_zat\":0,\"encrypted\":true,\"locked\":true");
+    CHECK("native walletsummary reports a locked encrypted wallet", w.lock_known && w.encrypted && w.locked);
+    w = reported_holdings(&n, "\"spendable_zat\":0,\"encrypted\":true,\"locked\":false");
+    CHECK("native walletsummary reports unlocked without extra RPCs",
+          w.lock_known && w.encrypted && !w.locked && zw_mock_request_count(n.mock) == 2);
+    w = reported_holdings(&n, "\"spendable_zat\":0");
+    CHECK("old native summaries leave lock status unknown", !w.lock_known);
+    test_native_lock_methods(&n);
+    node_stop(&n);
+}
+
+static void test_legacy_lock_posture(struct node *n)
+{
+    static const char *const replies[] = {
+        "{\"version\":2010215}",
+        "{\"version\":2010215,\"unlocked_until\":0}",
+        "{\"version\":2010215,\"unlocked_until\":2100000000}",
+    };
+    for (unsigned i = 0; i < sizeof(replies) / sizeof(*replies); i++) {
+        struct zw_result r = {0};
+        write_file(n->dir, "getinfo.json", replies[i]);
+        CHECK("Beta15 lock posture comes from getinfo", zw_query_run(n->rpc, ZW_Q_INFO, &r) == ZW_OK &&
+              r.wallet.lock_known && r.wallet.encrypted == (i != 0) && r.wallet.locked == (i == 1));
+    }
+    CHECK("lock posture does not depend on getwalletinfo", !zw_mock_calls(n->mock, "getwalletinfo"));
+    write_file(n->dir, "getinfo.json", replies[0]);
+}
+
+#define PASS_FIXTURE "mock \"pass\" \\ phrase"
+#define PASS_JSON "mock \\\"pass\\\" \\\\ phrase"
+
+static bool lock_test_open(struct app *a)
+{
+    return chooser_click(a, "menu_file") && chooser_click(a, "mf_lock");
+}
+
+static void test_encrypt_wallet(struct app *a, struct node *n)
+{
+    CHECK("File opens Encrypt wallet with two secret fields", lock_test_open(a) &&
+          a->model.menu == ZW_MENU_ENCRYPT && gui_tree_find(a->tree, ZW_PASS_CONFIRM) >= 0);
+    gui_ui_input_set(a->ui, ZW_PASS_INPUT, PASS_FIXTURE);
+    gui_ui_input_set(a->ui, ZW_PASS_CONFIRM, "different pass");
+    size_t calls = zw_mock_request_count(n->mock);
+    CHECK("mismatched passphrases are rejected and both inputs are wiped", chooser_click(a, "lk_submit") &&
+          gui_tree_find(a->tree, "lk_error") >= 0 && zw_mock_request_count(n->mock) == calls &&
+          zw_backup_test_input_zero(a, ZW_PASS_INPUT) && zw_backup_test_input_zero(a, ZW_PASS_CONFIRM));
+    gui_ui_input_set(a->ui, ZW_PASS_INPUT, PASS_FIXTURE);
+    gui_ui_input_set(a->ui, ZW_PASS_CONFIRM, PASS_FIXTURE);
+    write_file(n->dir, "encryptwallet.json", "null");
+    write_file(n->dir, "getinfo.json", "{\"unlocked_until\":0}");
+    CHECK("confirmation wipes both fields before the reply is applied", chooser_click(a, "lk_submit") &&
+          zw_backup_test_input_zero(a, ZW_PASS_INPUT) && zw_backup_test_input_zero(a, ZW_PASS_CONFIRM));
+    settle(a);
+    CHECK("encryptwallet receives the escaped passphrase once and refreshes the lock state",
+          zw_mock_calls(n->mock, "encryptwallet") == 1 &&
+          zw_mock_saw(n->mock, "\"encryptwallet\",\"params\":[\"" PASS_JSON "\"]") &&
+          a->model.wallet.locked && a->model.menu == ZW_MENU_NONE);
+}
+
+static void test_unlock_wallet(struct app *a, struct node *n)
+{
+    set_screen(a, ZW_SCREEN_SEND);
+    render(a);
+    CHECK("Send opens Unlock wallet in one click", chooser_click(a, "s_unlock") &&
+          a->model.menu == ZW_MENU_UNLOCK && a->model.lock_timeout == 0);
+    write_file(n->dir, "walletpassphrase.err", "-14\tWrong passphrase: " PASS_FIXTURE);
+    gui_ui_input_set(a->ui, ZW_PASS_INPUT, PASS_FIXTURE);
+    CHECK("submitting an unlock immediately wipes its input", chooser_click(a, "lk_submit") &&
+          zw_backup_test_input_zero(a, ZW_PASS_INPUT));
+    settle(a);
+    CHECK("wrong passphrase leaves a safe inline error and the dialog open",
+          a->model.menu == ZW_MENU_UNLOCK && strstr(zw_backup_test_text(a, "lk_error"), "Check your passphrase") &&
+          !strstr(zw_backup_test_text(a, "lk_error"), PASS_FIXTURE) &&
+          zw_mock_saw(n->mock, "\"walletpassphrase\",\"params\":[\"" PASS_JSON "\",300]"));
+    remove_file(n->dir, "walletpassphrase.err");
+    write_file(n->dir, "walletpassphrase.json", "null");
+    write_file(n->dir, "getinfo.json", "{\"unlocked_until\":2100000000}");
+    CHECK("the timeout choice is selectable after a failed attempt", chooser_click(a, "lock.1"));
+    gui_ui_input_set(a->ui, ZW_PASS_INPUT, PASS_FIXTURE);
+    CHECK("retry wipes the passphrase too", chooser_click(a, "lk_submit") && zw_backup_test_input_zero(a, ZW_PASS_INPUT));
+    settle(a);
+    CHECK("the worker sends the chosen timeout and refreshes the unlocked state",
+          zw_mock_saw(n->mock, "\"walletpassphrase\",\"params\":[\"" PASS_JSON "\",900]") &&
+          a->model.wallet.encrypted && !a->model.wallet.locked && a->model.menu == ZW_MENU_NONE &&
+          gui_tree_find(a->tree, "s_unlock") < 0);
+}
+
+static void test_lock_wallet(struct app *a, struct node *n)
+{
+    CHECK("Backup can reveal the recovery phrase before locking", zw_backup_test_open(a) && zw_backup_test_show(a));
+    write_file(n->dir, "walletlock.json", "null");
+    write_file(n->dir, "getinfo.json", "{\"unlocked_until\":0}");
+    write_file(n->dir, "z_getphraseinfo.json",
+               "{\"available\":false,\"fingerprint\":\"" PHRASE_ID "\",\"not_covered\":[]}");
+    CHECK("locking via File immediately wipes the revealed words", lock_test_open(a) && zw_backup_test_empty(a));
+    settle(a);
+    CHECK("walletlock sends an empty array and refreshes locked posture",
+          zw_mock_saw(n->mock, "\"walletlock\",\"params\":[]") && a->model.wallet.locked);
+    CHECK("Backup offers Unlock wallet when the phrase is unavailable",
+          !a->phrase.available && chooser_click(a, "backup_unlock"));
+    gui_ui_input_set(a->ui, ZW_PASS_INPUT, PASS_FIXTURE);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    CHECK("Escape cleanses the unlock input and sends no passphrase", a->model.menu == ZW_MENU_NONE &&
+          zw_backup_test_input_zero(a, ZW_PASS_INPUT) && zw_mock_calls(n->mock, "walletpassphrase") == 2);
+}
+
+static void test_wallet_lock_dialog(void)
+{
+    struct node n;
+    struct app a = {0};
+    const struct connection_options connections = {.launch = &n.opt};
+    bool ready = legacy_start(&n, NULL, "lock_beta15", "rpcuser=u\nrpcpassword=p\n", "u:p");
+    if (ready) {
+        zw_backup_test_write_rpc(&n);
+        remove_file(n.dir, "walletpassphrase.err");
+        test_legacy_lock_posture(&n);
+        ready = zw_backup_test_connect(&a, &n, &connections);
+    }
+    CHECK("Beta15 security fixture opens", ready);
+    if (ready) {
+        /* The window stays headless. Admit simulated owner clicks at the RPC boundary. */
+        n.opt.qa_frames = 0;
+        n.opt.backend = GUI_BACKEND_AUTO;
+        a.model.owner_interactive = true;
+        test_encrypt_wallet(&a, &n);
+        test_unlock_wallet(&a, &n);
+        test_lock_wallet(&a, &n);
+    }
+    app_case_down(&a, &n);
+}
+
+#undef PASS_JSON
+#undef PASS_FIXTURE
+
 static void zw_backup_test_native(void)
 {
     struct node n;
@@ -5679,6 +5846,8 @@ int test_z23wallet(void)
     test_fee_menu();
     zw_backup_test_beta15();
     zw_backup_test_native();
+    test_native_lock_posture();
+    test_wallet_lock_dialog();
     test_node_line_send_wording();
     test_ironwood_addr_kind();
     return g_fail;

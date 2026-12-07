@@ -6,8 +6,10 @@
  * status icon right). Edit's Address book is enabled and names menu.book.
  * Also the group-box helpers every screen uses. */
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 
+#include "gui/dialog.h"
 #include "zw_send.h"
 
 const struct zw_screen_row zw_screens[ZW_SCREEN_COUNT] = {
@@ -45,11 +47,31 @@ void zw_body_row(struct gui_tree *t, const char *id, int gap)
     gui_attr(t, GUI_A_GAP, gap);
 }
 
+void zw_grow_box(struct gui_tree *t, const char *id, enum gui_dir dir, enum gui_style style)
+{
+    gui_box(t, id, dir, style);
+    gui_attr(t, GUI_A_GROW, 1);
+}
+
+void zw_scroll_column(struct gui_tree *t, const char *id, enum gui_style style, int gap)
+{
+    zw_grow_box(t, id, GUI_COL, style);
+    gui_attr(t, GUI_A_GAP, gap);
+    gui_flag(t, GUI_F_SCROLL_Y);
+}
+
 void zw_digit_id(char id[GUI_ID_MAX], const char *first, char digit, size_t index)
 {
     zw_copy(id, GUI_ID_MAX, first);
     char *at = strchr(id, digit);
     if (at) *at = (char)(digit + index);
+}
+
+void zw_suffix_id(char id[GUI_ID_MAX], const char *base, const char *suffix)
+{
+    size_t n = strnlen(base, 24);
+    memcpy(id, base, n);
+    zw_copy(id + n, GUI_ID_MAX - n, suffix);
 }
 
 void zw_button_height(struct gui_tree *t, const char *id, enum gui_style style,
@@ -64,15 +86,13 @@ void zw_group_begin(struct gui_tree *t, const char *id, const char *title, int i
     char sub[GUI_ID_MAX];
     gui_box(t, id, GUI_COL, GS_GROUP);
     if (grow) gui_attr(t, GUI_A_GROW, 1);
-    snprintf(sub, sizeof(sub), "%.24s_title", id);
+    zw_suffix_id(sub, id, "_title");
     gui_text(t, sub, GS_GROUP_TITLE, title);
-    snprintf(sub, sizeof(sub), "%.24s_row", id);
-    gui_box(t, sub, GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GROW, 1);
+    zw_suffix_id(sub, id, "_row");
+    zw_grow_box(t, sub, GUI_ROW, GS_BODY);
     zw_fixed_spacer(t, GUI_A_W, inset_x);
-    snprintf(sub, sizeof(sub), "%.24s_body", id);
-    gui_box(t, sub, GUI_COL, GS_BODY);
-    gui_attr(t, GUI_A_GROW, 1);
+    zw_suffix_id(sub, id, "_body");
+    zw_grow_box(t, sub, GUI_COL, GS_BODY);
     gui_attr(t, GUI_A_GAP, 6);
     zw_fixed_spacer(t, GUI_A_H, inset_top - 6);
 }
@@ -98,6 +118,16 @@ void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style,
     gui_flag(t, GUI_F_WRAP);
 }
 
+void zw_publish_text(struct gui_ui *ui, const char *key, const char *fmt, ...)
+{
+    char text[400] = "";
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    gui_ui_set(ui, key, text);
+}
+
 /* The shared placeholder body the three later screens start from. */
 void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, const char *body)
 {
@@ -114,6 +144,48 @@ void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, c
 
 const char *const zw_top_menu_ids[3] = {"menu_file", "menu_edit", "menu_help"};
 const char *const zw_top_menu_actions[3] = {"menu.file", "menu.edit", "menu.help"};
+const char zw_unlock_label[] = "Unlock wallet";
+const char zw_unlock_action[] = "lock.open.unlock";
+const char *const zw_lock_actions[] = {"lock.now", zw_unlock_action, "lock.open.encrypt"};
+
+static void zw_lock_dialog(struct gui_tree *t, const struct zw_model *m)
+{
+    bool encrypt = m->menu == ZW_MENU_ENCRYPT;
+    bool busy = m->phrase && m->phrase->pending >= ZW_LOCK_NOW;
+    const char *title = encrypt ? "Encrypt wallet" : zw_unlock_label;
+    gui_dialog_open(t, "lk_dialog", title, "lock.cancel", 460);
+    if (busy) {
+        gui_text(t, NULL, GS_MUTED, "Waiting for the node…");
+        gui_dialog_close(t);
+        return;
+    }
+    gui_input(t, ZW_PASS_INPUT, GUI_IN_SECRET, NULL, "Passphrase", ZW_PASS_CAP);
+    if (encrypt) {
+        gui_input(t, ZW_PASS_CONFIRM, GUI_IN_SECRET, NULL, "Confirm passphrase", ZW_PASS_CAP);
+        zw_text_wrap(t, NULL, GS_WARN_TEXT, "If you forget this passphrase, your coins cannot be recovered.");
+    } else {
+        static const char labels[][8] = {"5 min", "15 min", "60 min"};
+        static const char actions[][7] = {"lock.0", "lock.1", "lock.2"};
+        zw_body_row(t, NULL, 8);
+        for (unsigned i = 0; i < 3; i++)
+            gui_button(t, actions[i], i == m->lock_timeout ? GS_BUTTON_PRIMARY : GS_BUTTON, labels[i], actions[i]);
+        gui_end(t);
+    }
+    if (m->lock_error) zw_text_wrap(t, "lk_error", GS_WARN_TEXT, m->lock_error);
+    const struct gui_dialog_button buttons[] = {
+        {"lk_cancel", "Cancel", "lock.cancel", GS_BUTTON_SECONDARY, false, false},
+        {"lk_submit", title, "lock.submit", GS_BUTTON_PRIMARY, true, false},
+    };
+    gui_dialog_buttons(t, "lk_buttons", buttons, 2);
+    gui_dialog_close(t);
+}
+
+static void zw_lock_menu(struct gui_tree *t, const struct zw_model *m)
+{
+    static const char *const labels[] = {"Lock wallet", "Unlock wallet\xE2\x80\xA6", "Encrypt wallet\xE2\x80\xA6"};
+    enum zw_phrase_op op = zw_lock_operation(m);
+    if (op) gui_menu_item(t, "mf_lock", labels[op - ZW_LOCK_NOW], zw_lock_actions[op - ZW_LOCK_NOW], true);
+}
 
 static void menubar(struct gui_tree *t)
 {
@@ -145,8 +217,7 @@ static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
 {
     bool local = m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD;
     bool alternate = m->connection_choice == ZW_CONNECTION_ALTERNATE;
-    gui_dialog(t, "connection", "Wallet connection", "menu.close");
-    gui_attr(t, GUI_A_W, 480);
+    gui_dialog_open(t, "connection", "Wallet connection", "menu.close", 480);
     gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
     zw_text_wrap(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
     zw_text_wrap(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
@@ -175,8 +246,7 @@ static void status_menu(struct gui_tree *t, const struct zw_model *m)
 
 static void shortcuts_dialog(struct gui_tree *t)
 {
-    gui_dialog(t, "shortcuts", "Keyboard shortcuts", "menu.close");
-    gui_attr(t, GUI_A_W, 500);
+    gui_dialog_open(t, "shortcuts", "Keyboard shortcuts", "menu.close", 500);
     static const struct { const char *title, *keys; } groups[] = {
         { "Navigation", "Ctrl+1 to Ctrl+5   Home, Send, Receive, Activity, Advanced\n"
                         "Alt+F/E/H + arrow keys   Navigate menus" },
@@ -201,23 +271,29 @@ static void shortcuts_dialog(struct gui_tree *t)
     gui_end(t);
 }
 
+static void menu_open(struct gui_tree *t, const char *id)
+{
+    gui_dialog(t, id, "", "menu.close");
+}
+
 static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     char label[96];
     switch (m->menu) {
     case ZW_MENU_FILE:
-        gui_dialog(t, "menu_file_pop", "", "menu.close");
+        menu_open(t, "menu_file_pop");
         gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
         gui_menu_item(t, "mf_phrase", "Recovery phrase\xE2\x80\xA6", "menu.phrase",
                       m->conn == ZW_CONN_ONLINE && m->requested != ZW_PROFILE_RELEASE2);
         gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
                       "menu.export", zw_model_can_export(m));
+        zw_lock_menu(t, m);
         gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
         gui_menu_item(t, "mf_exit", "Exit", "app.exit", true);
         gui_end(t);
         break;
     case ZW_MENU_EDIT:
-        gui_dialog(t, "menu_edit_pop", "", "menu.close");
+        menu_open(t, "menu_edit_pop");
         if (screen == ZW_SCREEN_ACTIVITY)
             gui_menu_item(t, "me_find", "Find in Activity", "activity.find", true);
         gui_menu_item(t, "me_book", "Address book", "menu.book", true);
@@ -229,14 +305,14 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
         break;
     case ZW_MENU_CONNECTION: connection_dialog(t, m); break;
     case ZW_MENU_HELP:
-        gui_dialog(t, "menu_help_pop", "", "menu.close");
+        menu_open(t, "menu_help_pop");
         gui_menu_item(t, "mh_about", "About", "help.about", true);
         gui_menu_item(t, "mh_shortcuts", "Keyboard shortcuts", "help.shortcuts", true);
         gui_end(t);
         break;
     case ZW_MENU_SHORTCUTS: shortcuts_dialog(t); break;
     case ZW_MENU_ROW:
-        gui_dialog(t, "h_balances_pop", "", "menu.close");
+        menu_open(t, "h_balances_pop");
         gui_menu_item(t, "mr_copy", "Copy address", "row.copy", true);
         char addr[100] = "";
         zw_home_row_address(m, m->menu_row, addr, sizeof(addr));
@@ -252,8 +328,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
 
 static void about_dialog(struct gui_tree *t)
 {
-    gui_dialog(t, "about", "About Z23 Wallet", "about.close");
-    gui_attr(t, GUI_A_W, 460);
+    gui_dialog_open(t, "about", "About Z23 Wallet", "about.close", 460);
     zw_text_wrap(t, "about_what", GS_BODY, "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
     gui_text_bind(t, "about_version", GS_MUTED, "about.version");
     gui_text_bind(t, "about_node", GS_MUTED, "about.node");
@@ -353,11 +428,9 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_tree_begin(t);
     gui_box(t, "root", GUI_COL, GS_SCREEN);
     menubar(t);
-    gui_box(t, "body", GUI_ROW, GS_SCREEN);
-    gui_attr(t, GUI_A_GROW, 1);
+    zw_grow_box(t, "body", GUI_ROW, GS_SCREEN);
     rail(t, screen, m);
-    gui_box(t, "page", GUI_COL, GS_PAGE);
-    gui_attr(t, GUI_A_GROW, 1);
+    zw_grow_box(t, "page", GUI_COL, GS_PAGE);
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 8);
     network_banner(t, m);
@@ -367,6 +440,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     statusbar(t, m);
     menu_popup(t, m, screen);
     if (m->menu == ZW_MENU_PHRASE || m->menu == ZW_MENU_RESTORE) zw_backup_dialog(t, m);
+    if (m->menu == ZW_MENU_UNLOCK || m->menu == ZW_MENU_ENCRYPT) zw_lock_dialog(t, m);
     if (m->about_open) about_dialog(t);
     if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);
@@ -426,9 +500,9 @@ void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s
     zw_shell_publish(m, ui, now_s);
     zw_connect_text(m, t, sizeof(t));
     gui_ui_set(ui, "connect.text", t);
-    char pm[16] = "";
-    if (m->conn == ZW_CONN_WARMING && m->warm_percent >= 0) snprintf(pm, sizeof(pm), "%d", m->warm_percent * 10);
-    gui_ui_set(ui, "connect.progress", pm);
+    if (m->conn == ZW_CONN_WARMING && m->warm_percent >= 0)
+        zw_publish_text(ui, "connect.progress", "%d", m->warm_percent * 10);
+    else gui_ui_set(ui, "connect.progress", "");
     zw_home_publish(m, ui, now_s);
     zw_receive_publish(m, ui);
     zw_advanced_publish(m, ui);

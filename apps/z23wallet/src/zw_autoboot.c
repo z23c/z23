@@ -12,12 +12,12 @@
 #include <wchar.h>
 static bool boot_utf8(const wchar_t *wide, char out[ZW_PATH])
 {
-    return WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, ZW_PATH, NULL, NULL) > 0;
+    return zw_narrow(wide, out, ZW_PATH, false);
 }
 
 static bool boot_wide(const char *path, wchar_t *out, int cap)
 {
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, cap) > 0;
+    return zw_widen(path, out, cap, true);
 }
 
 static bool boot_image(const wchar_t *path)

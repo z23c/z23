@@ -155,8 +155,7 @@ static enum zw_err record_address(struct zw_result *out, const struct json_value
 static enum zw_err receive_list(struct zw_rpc *r, int required_network, bool keep_roster, struct zw_result *out)
 {
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(r, "z_listaddresses", "[]", &v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, "z_listaddresses", "[]", &v, &out->rpc);
     free(out->receive_roster);
     out->receive_roster = NULL;
     memset(out->receive_addresses, 0, sizeof(out->receive_addresses));
@@ -178,9 +177,9 @@ enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out)
 {
     enum zw_err roster = receive_list(r, -1, true, out);
     if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_ZCLASSICD) {
-        struct json_value addresses = {0};
+        struct json_value addresses;
         struct zw_rpc_error error = {0};
-        enum zw_err e = zw_rpc_call(r, "getaddressesbyaccount", "[\"\"]", &addresses, &error);
+        enum zw_err e = zw_rpc_call_init(r, "getaddressesbyaccount", "[\"\"]", &addresses, &error);
         out->public_list_read = e == ZW_OK && addresses.type == JSON_ARR;
         out->public_address_owned = false;
         for (size_t i = 0; out->public_list_read && i < json_size(&addresses); i++) {

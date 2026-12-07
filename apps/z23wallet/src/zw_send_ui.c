@@ -261,13 +261,11 @@ static void memo_preview(const char *memo, char *out, size_t cap)
 static void view_recipient(const struct zw_send *s, const struct zw_model *m, size_t i, struct zw_send_view *v)
 {
     const struct zw_rcpt *r = &s->form.to[i];
-    const char *a;
-    size_t n = zw_trimmed(r->addr, &a);
     char addr[ZW_ADDR_MAX];
-    snprintf(addr, sizeof(addr), "%.*s", (int)(n < sizeof(addr) ? n : sizeof(addr) - 1), a);
+    zw_trimmed_copy(r->addr, addr, sizeof(addr));
     const char *chain = zw_receive_chain_index(m) >= 0 || m->profile == ZW_PROFILE_ZCLASSICD ?
                         m->chain.chain : NULL;
-    v->addr_state[i] = !n ? ZW_FIELD_EMPTY : zw_send_address_valid(addr, chain) ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
+    v->addr_state[i] = !addr[0] ? ZW_FIELD_EMPTY : zw_send_address_valid(addr, chain) ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
     int64_t z;
     enum zw_amt k = zw_amount_text(r->amount, &z);
     v->amt_state[i] = k == ZW_AMT_EMPTY ? ZW_FIELD_EMPTY : k == ZW_AMT_OK ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
@@ -279,7 +277,7 @@ static void view_recipient(const struct zw_send *s, const struct zw_model *m, si
     memo_preview(r->memo, preview, sizeof(preview));
     snprintf(v->memo_preview[i], sizeof(v->memo_preview[i]), "%s%s",
              v->memo_dropped[i] ? "Not sent: memos only go to z-addresses. Memo: " : "", preview);
-    if (n) view_lookalike(m, addr, v->look[i], sizeof(v->look[i]));
+    if (addr[0]) view_lookalike(m, addr, v->look[i], sizeof(v->look[i]));
 }
 
 static uint32_t fnv(uint32_t h, const void *p, size_t n)

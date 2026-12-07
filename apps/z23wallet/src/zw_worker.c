@@ -39,6 +39,16 @@ struct zw_worker {
     bool stop, busy, started, reset_auth;
 };
 
+static void move_result(struct zw_result *dst, struct zw_result *src)
+{
+    *dst = *src;
+    src->tokens = NULL;
+    src->bal = NULL;
+    src->act = NULL;
+    src->receive_roster = NULL;
+    src->name_rows = (struct json_value){0};
+}
+
 static void push_result(struct zw_worker *w, struct zw_result *r)
 {
     if (w->count == RESULT_CAP) { /* drop the oldest; the model only needs fresh data */
@@ -48,12 +58,7 @@ static void push_result(struct zw_worker *w, struct zw_result *r)
         w->head = (w->head + 1) % RESULT_CAP;
         w->count--;
     }
-    w->ring[(w->head + w->count) % RESULT_CAP] = *r;
-    r->tokens = NULL;
-    r->bal = NULL; /* ownership moved into the ring */
-    r->act = NULL;
-    r->receive_roster = NULL;
-    r->name_rows = (struct json_value){0};
+    move_result(&w->ring[(w->head + w->count) % RESULT_CAP], r);
     w->count++;
 }
 
@@ -312,13 +317,8 @@ size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
     size_t n = w->count < cap ? w->count : cap;
     for (size_t i = 0; i < n; i++) {
         struct zw_result *r = &w->ring[(w->head + i) % RESULT_CAP];
-        out[i] = *r;
+        move_result(&out[i], r);
         if (r->kind == ZW_Q_PHRASE) memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
-        w->ring[(w->head + i) % RESULT_CAP].tokens = NULL;
-        w->ring[(w->head + i) % RESULT_CAP].bal = NULL;
-        w->ring[(w->head + i) % RESULT_CAP].act = NULL;
-        w->ring[(w->head + i) % RESULT_CAP].receive_roster = NULL;
-        w->ring[(w->head + i) % RESULT_CAP].name_rows = (struct json_value){0};
     }
     w->head = (w->head + n) % RESULT_CAP;
     w->count -= n;

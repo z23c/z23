@@ -24,16 +24,14 @@ int64_t zw_geti(const struct json_value *o, const char *k, int64_t dflt)
     return dflt;
 }
 
-static void copy_str(char *dst, size_t cap, const struct json_value *o, const char *k)
+void zw_json_copy(char *dst, size_t cap, const struct json_value *o, const char *k)
 {
-    const struct json_value *v = json_get(o, k);
-    zw_copy(dst, cap, v && v->type == JSON_STR ? json_get_str(v) : "");
+    zw_copy(dst, cap, json_get_str(json_get(o, k)));
 }
 
-static bool json_flag(const struct json_value *r, const char *k)
+bool zw_json_flag(const struct json_value *r, const char *k)
 {
-    const struct json_value *b = json_get(r, k);
-    return b && b->type == JSON_BOOL && b->val.b;
+    return json_get_bool(json_get(r, k));
 }
 
 /* A positive integral RPC count is required before the send screen uses a row. */
@@ -55,8 +53,8 @@ static bool parse_chain(const struct json_value *r, struct zw_chain *c)
     c->have_tip_hash = zcl_hex_decode(json_get_str(json_get(r, "bestblockhash")), c->tip_hash, sizeof(c->tip_hash));
     c->headers = zw_geti(r, "headers", c->blocks);
     c->tiptime = zw_geti(r, "tiptime", zw_geti(r, "mediantime", 0));
-    c->ibd = json_flag(r, "initialblockdownload");
-    copy_str(c->chain, sizeof(c->chain), r, "chain");
+    c->ibd = zw_json_flag(r, "initialblockdownload");
+    zw_json_copy(c->chain, sizeof(c->chain), r, "chain");
     c->application_held = !strcmp(json_get_str(json_get(r, "ironwood_block_application")), "held");
     const struct json_value *p = json_get(r, "verificationprogress");
     double d = p && p->type == JSON_REAL ? p->val.d : p && p->type == JSON_INT ? (double)p->val.i : 0.0;
@@ -74,7 +72,7 @@ static bool parse_net(const struct json_value *r, struct zw_net *n)
     n->inbound = zw_geti(r, "inbound_connections", -1);
     n->outbound = zw_geti(r, "outbound_connections", -1);
     n->version = zw_geti(r, "version", 0);
-    copy_str(n->subversion, sizeof(n->subversion), r, "subversion");
+    zw_json_copy(n->subversion, sizeof(n->subversion), r, "subversion");
     return true;
 }
 
@@ -113,6 +111,14 @@ static enum zw_ownership_coverage ironwood_ownership(const struct json_value *su
     return seen->val.b ? ZW_OWNERSHIP_OBSERVED : ZW_OWNERSHIP_UNOBSERVED;
 }
 
+static void parse_lock(const struct json_value *r, struct zw_wallet *w)
+{
+    const struct json_value *encrypted = json_get(r, "encrypted"), *locked = json_get(r, "locked");
+    w->lock_known = encrypted && encrypted->type == JSON_BOOL && locked && locked->type == JSON_BOOL;
+    w->encrypted = json_get_bool(encrypted);
+    w->locked = json_get_bool(locked);
+}
+
 static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
 {
     if (r->type != JSON_OBJ || !json_get(r, "schema")) return false;
@@ -130,11 +136,10 @@ static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
     native_holdings(r, w);
     w->scanned = zw_geti(r, "scanned_through_height", -1);
     w->behind = zw_geti(r, "blocks_behind", 0);
-    w->current = json_flag(r, "current");
-    w->locked = json_flag(r, "locked");
-    w->encrypted = json_flag(r, "encrypted");
-    w->send_allowed = json_flag(r, "send_allowed");
-    copy_str(w->reason, sizeof(w->reason), r, "send_blocked_reason");
+    w->current = zw_json_flag(r, "current");
+    parse_lock(r, w);
+    w->send_allowed = zw_json_flag(r, "send_allowed");
+    zw_json_copy(w->reason, sizeof(w->reason), r, "send_blocked_reason");
     return true;
 }
 
@@ -177,8 +182,7 @@ static enum zw_err call_parse(struct zw_rpc *r, const char *method, const char *
                               bool (*parse)(const struct json_value *, struct zw_wallet *))
 {
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(r, method, params, &v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, method, params, &v, &out->rpc);
     if (e == ZW_OK && !parse(&v, &out->wallet)) {
         e = ZW_ERR_BAD_REPLY;
         zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
@@ -292,19 +296,13 @@ static void acc_publish(struct bal_acc *acc, struct zw_balances *b)
 static enum zw_err list_into(struct zw_rpc *r, const char *method, struct bal_acc *acc, struct zw_result *out)
 {
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(r, method, "[0]", &v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, method, "[0]", &v, &out->rpc);
     if (e == ZW_OK && !acc_unspent(acc, &v)) {
         e = ZW_ERR_BAD_REPLY;
         zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
     }
     json_free(&v);
     return e;
-}
-
-static bool endpoint_same(const struct zw_rpc *r, enum zw_profile profile, uint16_t port, const char *datadir)
-{
-    return r->ep.profile == profile && r->ep.port == port && !strcmp(r->ep.datadir, datadir);
 }
 
 /* Both lists must answer from one endpoint or nothing is published (no partial or mixed table). */
@@ -317,7 +315,7 @@ static enum zw_err balances_query(struct zw_rpc *r, struct zw_result *out)
     char datadir[ZW_PATH];
     zw_copy(datadir, sizeof(datadir), r->ep.datadir);
     if (e == ZW_OK) e = list_into(r, "z_listunspent", &acc, out);
-    if (e == ZW_OK && !endpoint_same(r, profile, port, datadir)) {
+    if (e == ZW_OK && !zw_endpoint_matches(&r->ep, profile, port, datadir)) {
         e = ZW_ERR_REFUSED;
         out->rpc.kind = e;
         zw_copy(out->rpc.message, sizeof(out->rpc.message), "wallet changed during balance query");
@@ -331,42 +329,47 @@ static enum zw_err balances_query(struct zw_rpc *r, struct zw_result *out)
     return e;
 }
 
+static void read_info(const struct json_value *v, enum zw_profile profile, struct zw_result *out)
+{
+    out->info.connections = zw_geti(v, "connections", 0);
+    out->info.version = zw_geti(v, "version", 0);
+    const struct json_value *until = json_get(v, "unlocked_until");
+    out->info.reports_encryption = until != NULL;
+    out->info.unlocked_until = until && until->type == JSON_INT ? until->val.i : 0;
+    if (profile == ZW_PROFILE_ZCLASSICD) {
+        out->info.lock_known = !until || zw_rpc_int_in_range(until, 0, INT64_MAX);
+        zw_lock_apply_legacy(&out->wallet, &out->info);
+    }
+}
+
 /* getinfo (connections, version) and getnetworksolps; neither is required. */
 static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
 {
     struct json_value v;
-    json_init(&v);
-    enum zw_err e = zw_rpc_call(r, "getinfo", "[]", &v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, "getinfo", "[]", &v, &out->rpc);
     if (e == ZW_OK && v.type != JSON_OBJ) {
         e = ZW_ERR_BAD_REPLY;
         zw_copy(out->rpc.message, sizeof(out->rpc.message), "getinfo");
     }
-    if (e == ZW_OK && v.type == JSON_OBJ) {
-        out->info.connections = zw_geti(&v, "connections", 0);
-        out->info.version = zw_geti(&v, "version", 0);
-        const struct json_value *until = json_get(&v, "unlocked_until");
-        out->info.reports_encryption = until != NULL;
-        out->info.unlocked_until = until && until->type == JSON_INT ? until->val.i : 0;
-    }
+    if (e == ZW_OK) read_info(&v, r->ep.profile, out);
     json_free(&v);
-    json_init(&v);
+    if (e != ZW_OK) return e;
     struct zw_rpc_error se;
-    if (e == ZW_OK && zw_rpc_call(r, "getnetworksolps", "[]", &v, &se) == ZW_OK) {
+    if (zw_rpc_call_init(r, "getnetworksolps", "[]", &v, &se) == ZW_OK) {
         bool real_ok = v.type == JSON_REAL && v.val.d > -9e15 && v.val.d < 9e15; /* untrusted: NaN and huge reals are no number */
         out->info.solps = v.type == JSON_INT ? v.val.i : real_ok ? (int64_t)llround(v.val.d) : 0;
         out->info.has_solps = v.type == JSON_INT || real_ok;
     }
     json_free(&v);
-    if (e == ZW_OK) zw_names_probe(r, &out->info);
-    return e;
+    zw_names_probe(r, &out->info);
+    return ZW_OK;
 }
 
 static enum zw_err simple_query(struct zw_rpc *r, enum zw_query q, struct zw_result *out)
 {
     struct json_value v;
-    json_init(&v);
     const char *method = q == ZW_Q_CHAIN ? "getblockchaininfo" : "getnetworkinfo";
-    enum zw_err e = zw_rpc_call(r, method, "[]", &v, &out->rpc);
+    enum zw_err e = zw_rpc_call_init(r, method, "[]", &v, &out->rpc);
     bool ok = e != ZW_OK || (q == ZW_Q_CHAIN ? parse_chain(&v, &out->chain) : parse_net(&v, &out->net));
     if (!ok) {
         e = ZW_ERR_BAD_REPLY;

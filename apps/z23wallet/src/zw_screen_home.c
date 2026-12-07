@@ -264,21 +264,20 @@ static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
         snprintf(t, sizeof(t), "Last known block %s", v.h);
     else banner_text(m, &v, t, sizeof(t));
     gui_ui_set(ui, "home.banner", t);
-    snprintf(t, sizeof(t), "%d", (int)m->chain.progress_permille);
-    gui_ui_set(ui, "home.sync_progress", v.s == ZW_SYNC_FINDING ? "" : t);
+    if (v.s == ZW_SYNC_FINDING) gui_ui_set(ui, "home.sync_progress", "");
+    else zw_publish_text(ui, "home.sync_progress", "%d", (int)m->chain.progress_permille);
 }
 
 
 static void publish_send_limit(const struct zw_model *m, struct gui_ui *ui)
 {
-    char amount[64], limit[144];
+    char amount[64];
     const struct zw_wallet *w = &m->wallet;
     zw_amount_format_net(w->spendable, amount, sizeof(amount), zw_test_coin_units(m));
     if (w->pending_blocks > 0)
-        snprintf(limit, sizeof(limit), "Single-send limit: %s. Next note threshold in %d block%s.",
+        zw_publish_text(ui, "home.send_limit", "Single-send limit: %s. Next note threshold in %d block%s.",
                  amount, w->pending_blocks, w->pending_blocks == 1 ? "" : "s");
-    else snprintf(limit, sizeof(limit), "Single-send limit: %s", amount);
-    gui_ui_set(ui, "home.send_limit", limit);
+    else zw_publish_text(ui, "home.send_limit", "Single-send limit: %s", amount);
 }
 
 static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *ui)
@@ -309,7 +308,7 @@ static const char *balance_qualifier(const struct zw_model *m, int64_t now_s)
 
 static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
-    char a[64], t[200];
+    char a[64];
     const char *total_label = publish_pool_scope(m, ui);
     enum hero_state hs = hero_state(m, now_s);
     if (hs == HERO_UNAVAILABLE) {
@@ -333,20 +332,18 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     gui_ui_set(ui, "home.private", m->wallet.private_reported >= 0 ? a : DASH);
     if (m->wallet.total >= 0) {
         zw_amount_format_net(m->wallet.total, a, sizeof(a), zw_test_coin_units(m));
-        snprintf(t, sizeof(t), "%s: %s", total_label, a);
-    } else snprintf(t, sizeof(t), "%s unavailable", total_label);
-    gui_ui_set(ui, "home.total", t);
+        zw_publish_text(ui, "home.total", "%s: %s", total_label, a);
+    } else zw_publish_text(ui, "home.total", "%s unavailable", total_label);
     if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
     gui_ui_set(ui, "home.qualifier", balance_qualifier(m, now_s));
 }
 
 void zw_home_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
-    char a[64], t[200];
+    char a[64];
     sync_texts(m, ui, now_s);
     if (zw_faucet_visible(m)) gui_ui_set(ui, "home.faucet_status", m->faucet_status);
     hero_texts(m, ui, now_s);
     zw_amount_format_net(m->wallet.publicf, a, sizeof(a), zw_test_coin_units(m));
-    snprintf(t, sizeof(t), "%s is PUBLIC and visible to everyone.", a);
-    gui_ui_set(ui, "home.fixit", t);
+    zw_publish_text(ui, "home.fixit", "%s is PUBLIC and visible to everyone.", a);
 }

@@ -227,11 +227,11 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
     char sub[GUI_ID_MAX];
     gui_box(t, id, GUI_ROW, GS_GROUP);
     gui_attr(t, GUI_A_GAP, 12);
-    snprintf(sub, sizeof(sub), "%.24s_a", id);
+    zw_suffix_id(sub, id, "_a");
     gui_text(t, sub, st, left);
     gui_attr(t, GUI_A_GROW, 1);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    snprintf(sub, sizeof(sub), "%.24s_v", id);
+    zw_suffix_id(sub, id, "_v");
     gui_text(t, sub, st, right);
     gui_flag(t, GUI_F_RIGHT);
     gui_end(t);
@@ -244,15 +244,15 @@ static void memo_pager(struct gui_tree *t, size_t row, size_t start, size_t end,
     char id[GUI_ID_MAX], action[32], label[64];
     snprintf(id, sizeof(id), "sc_memo_nav%zu", row);
     zw_body_row(t, id, 8);
-    snprintf(id, sizeof(id), "sc_memo_prev%zu", row);
-    snprintf(action, sizeof(action), "send.review.prev.%zu", row);
+    recipient_id(id, "sc_memo_prev1", row - 1);
+    recipient_id(action, "send.review.prev.1", row - 1);
     gui_button(t, id, GS_BUTTON_SECONDARY, "Previous", action);
     if (!start) gui_flag(t, GUI_F_DISABLED);
-    snprintf(id, sizeof(id), "sc_memo_range%zu", row);
+    recipient_id(id, "sc_memo_range1", row - 1);
     snprintf(label, sizeof(label), "Memo bytes %zu-%zu of %zu", start + 1, end, total);
     gui_text(t, id, GS_BODY, label);
-    snprintf(id, sizeof(id), "sc_memo_next%zu", row);
-    snprintf(action, sizeof(action), "send.review.next.%zu", row);
+    recipient_id(id, "sc_memo_next1", row - 1);
+    recipient_id(action, "send.review.next.1", row - 1);
     gui_button(t, id, GS_BUTTON_SECONDARY, "Next", action);
     if (end == total) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
@@ -282,10 +282,10 @@ static void confirm_memo(struct gui_tree *t, size_t row, const char *memo, uint8
     }
     shown[used] = 0;
     if (used != end - start) {
-        snprintf(id, sizeof(id), "sc_memo_key%zu", row);
+        recipient_id(id, "sc_memo_key1", row - 1);
         zw_text_wrap(t, id, GS_MUTED, "Memo uses \\xHH for UTF-8 bytes and \\\\ for a backslash.");
     }
-    snprintf(id, sizeof(id), "sc_memo%zu", row);
+    recipient_id(id, "sc_memo1", row - 1);
     gui_text(t, id, GS_MUTED, shown);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     if (n > ZW_REVIEW_MEMO_BYTES) memo_pager(t, row, start, end, n);
@@ -297,17 +297,15 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
     char id[GUI_ID_MAX], addr[2 * ZW_ADDR_MAX], amt[48];
     int64_t total = s->pending.fee;
     for (size_t i = 0; i < s->pending.n; i++) {
-        const char *a;
-        size_t n = zw_trimmed(s->pending.to[i].addr, &a);
         char trimmed[ZW_ADDR_MAX];
-        snprintf(trimmed, sizeof(trimmed), "%.*s", (int)(n < sizeof(trimmed) ? n : sizeof(trimmed) - 1), a);
+        zw_trimmed_copy(s->pending.to[i].addr, trimmed, sizeof(trimmed));
         int64_t z = 0;
         zw_amount_text(s->pending.to[i].amount, &z);
         total += z;
         if (i != s->review_recipient) continue;
         split_addr(trimmed, addr, sizeof(addr));
         zw_money(z, zw_test_coin_units(m), amt, sizeof(amt));
-        snprintf(id, sizeof(id), "sc_to%zu", i + 1);
+        recipient_id(id, "sc_to1", i);
         amount_row(t, id, addr, amt, GS_BODY);
         if (trimmed[0] == 'z') confirm_memo(t, i + 1, s->pending.to[i].memo, s->memo_page[i]);
     }
@@ -424,15 +422,17 @@ static void yes_no(struct gui_tree *t, const struct zw_send *s, const char *id, 
     gui_msgbox(t, id, s->dlg_title, s->dlg_body, NULL, b, 2, "send.close", 480);
 }
 
-static void failed_dialog(struct gui_tree *t, const struct zw_send *s)
+static void failed_dialog(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
-    const struct gui_dialog_button b[2] = {
+    const struct gui_dialog_button b[] = {
         { "sf_det", s->details_open ? "Hide Details..." : "Show Details...", "send.fail.details",
           GS_BUTTON_SECONDARY, false, false },
         { "sf_ok", "OK", "send.close", GS_BUTTON_PRIMARY, true, false },
+        { "sf_unlock", zw_unlock_label, zw_unlock_action, GS_BUTTON_SECONDARY, false, false },
     };
-    gui_msgbox(t, "s_fail", s->dlg_title, s->dlg_body, s->details_open ? s->dlg_detail : NULL, b, 2, "send.close",
-               520);
+    bool unlock = zw_lock_operation(m) == ZW_LOCK_UNLOCK && !strcmp(s->dlg_body, zw_send_locked_message);
+    gui_msgbox(t, "s_fail", s->dlg_title, s->dlg_body, s->details_open ? s->dlg_detail : NULL, b, 2 + unlock,
+               "send.close", 520);
 }
 
 /* The unknown-outcome box (Close is the default), the "It was not sent"
@@ -463,14 +463,18 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
         "This send moves funds OUT of your private (shielded) balance onto a PUBLIC transparent address. The "
         "amount, the recipient, and the link back to your shielded sender will be permanently visible on the "
         "blockchain.\n\nThis cannot be undone. De-shield anyway?";
-    static const struct gui_dialog_button ok[1] = { { "se_ok", "OK", "send.close", GS_BUTTON_PRIMARY, true, false } };
+    static const struct gui_dialog_button ok[] = {
+        { "se_ok", "OK", "send.close", GS_BUTTON_PRIMARY, true, false },
+        { "se_unlock", zw_unlock_label, zw_unlock_action, GS_BUTTON_SECONDARY, false, false },
+    };
     const struct gui_dialog_button ack[2] = {
         { "sd_yes", "Yes", "send.deshield.yes", GS_BUTTON_DANGER, false, false },
         { "sd_no", "No", "send.close", GS_BUTTON_SECONDARY, true, false },
     };
     switch (s->dlg) {
     case ZW_DLG_ERROR: case ZW_DLG_INFO:
-        gui_msgbox(t, "s_err", s->dlg_title, s->dlg_body, NULL, ok, 1, "send.close", 480);
+        gui_msgbox(t, "s_err", s->dlg_title, s->dlg_body, NULL, ok, 1 + (zw_lock_operation(m) == ZW_LOCK_UNLOCK),
+                   "send.close", 480);
         break;
     case ZW_DLG_SYNC_GATE: yes_no(t, s, "s_gate", "sg_yes", "sg_no", "Yes", "send.gate.yes", GS_BUTTON_AMBER); break;
     case ZW_DLG_DISCARD: yes_no(t, s, "s_disc", "sx_yes", "sx_no", "Yes", "send.discard.yes", GS_BUTTON_SECONDARY); break;
@@ -490,7 +494,7 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
         break;
     }
     case ZW_DLG_MEMO: memo_dialog(t, s); break;
-    case ZW_DLG_FAILED: failed_dialog(t, s); break;
+    case ZW_DLG_FAILED: failed_dialog(t, s, m); break;
     default: unknown_dialogs(t, s); break;
     }
 }
@@ -498,15 +502,13 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
 void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw_send *s)
 {
     const struct zw_send_view *v = &s->view;
-    gui_box(t, "s_page", GUI_COL, GS_PAGE);
-    gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_GAP, 8);
-    gui_flag(t, GUI_F_SCROLL_Y); /* three recipients and their memos outgrow a 720 px window */
+    zw_scroll_column(t, "s_page", GS_PAGE, 8);
     if (v->unknown) unknown_banner(t, s);
     if (v->other[0]) {
         zw_text_wrap(t, "s_other", GS_WARN_TEXT, v->other);
     }
     if (v->card) sent_card(t, s);
+    if (zw_lock_operation(m) == ZW_LOCK_UNLOCK) gui_button(t, "s_unlock", GS_BUTTON, zw_unlock_label, zw_unlock_action);
     if (m->requested == ZW_PROFILE_RELEASE2) {
         zw_text_wrap(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
     } else {

@@ -10,6 +10,7 @@
 
 #include <string.h>
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "gui/backend_contract.h"
 #include "gui_internal.h"
@@ -81,6 +82,7 @@ static size_t clip_copy_wide(const wchar_t *wide, size_t units, char *buf, size_
     int n = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, utf8, bytes, NULL, NULL);
     size_t copied = 0;
     if (n > 0) copied = gpar_clip_copy(buf, cap, utf8, (size_t)n);
+    memory_cleanse(utf8, (size_t)bytes + 1);
     free(utf8);
     return copied;
 }

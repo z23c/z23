@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: ICCCM CLIPBOARD UTF8_STRING selection owner and bounded paste reader. */
 #include "window_x11.h"
+#include "base/cleanse.h"
 #include "gui/backend_contract.h"
 #include <errno.h>
 #include <poll.h>
@@ -81,8 +82,11 @@ static size_t read_property(struct x11_window *x, char *buf, size_t cap)
     int rc = x->api.XGetWindowProperty(x->dpy, x->win, x->property, 0, GUI_CLIP_CAP / 4,
         False, AnyPropertyType, &type, &format, &count, &remaining, &bytes);
     size_t n = 0;
-    if (rc == Success && bytes && type == x->utf8 && format == 8 && !remaining &&
-        count <= GUI_CLIP_CAP) n = gpar_clip_copy(buf, cap, (const char *)bytes, count);
+    if (rc == Success && bytes && format == 8) {
+        if (type == x->utf8 && !remaining && count <= GUI_CLIP_CAP)
+            n = gpar_clip_copy(buf, cap, (const char *)bytes, count);
+        memory_cleanse(bytes, count);
+    }
     if (bytes) x->api.XFree(bytes);
     return n;
 }

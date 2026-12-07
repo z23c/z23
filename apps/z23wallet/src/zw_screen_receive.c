@@ -208,8 +208,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     if (share) {
         zw_body_row(t, "r_share", 14);
         gui_qr(t, "r_qr", "receive.qr", 196, paint_receive_qr);
-        gui_box(t, "r_details", GUI_COL, GS_BODY);
-        gui_attr(t, GUI_A_GROW, 1);
+        zw_grow_box(t, "r_details", GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GAP, 6);
     }
     zw_text_bind_wrap(t, "r_note", GS_MUTED, "receive.note");

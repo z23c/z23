@@ -167,15 +167,18 @@ bool gui_ui_text_insert(struct gui_ui *ui, struct gui_node *n, uint32_t cp)
     size_t el = gui_utf8_encode(cp, enc);
     size_t a, b;
     sel_range(s, &a, &b);
-    if (el > s->cap - (s->len - (b - a))) return false;
-    if (sel_active(s)) delete_range(s, a, b);
-    memmove(s->buf + s->caret + el, s->buf + s->caret, s->len - s->caret + 1);
-    memcpy(s->buf + s->caret, enc, el);
-    s->len += el;
-    s->caret += el;
-    s->anchor = s->caret;
-    changed(ui, n, s);
-    return true;
+    bool fits = el <= s->cap - (s->len - (b - a));
+    if (fits) {
+        if (sel_active(s)) delete_range(s, a, b);
+        memmove(s->buf + s->caret + el, s->buf + s->caret, s->len - s->caret + 1);
+        memcpy(s->buf + s->caret, enc, el);
+        s->len += el;
+        s->caret += el;
+        s->anchor = s->caret;
+        changed(ui, n, s);
+    }
+    if (n->ikind == GUI_IN_SECRET) memory_cleanse(enc, sizeof(enc));
+    return fits;
 }
 
 static bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
@@ -225,7 +228,7 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
     sel_range(s, &a, &b);
     if (s->len - (b - a) + cl > s->cap || s->len >= sizeof(saved)) {
         gui_ui_toast(ui, cl > s->cap ? PASTE_TOO_LONG : PASTE_NO_ROOM, 3000);
-        return;
+        goto done;
     }
     /* A refused paste changes nothing: keep a copy of the state to restore. */
     size_t sl = s->len, sc = s->caret, sa = s->anchor;
@@ -237,12 +240,18 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
         const char *why = allowed(s, n->ikind, cp) ? PASTE_NO_ROOM : paste_rule(n->ikind);
         if (gui_ui_text_insert(ui, n, cp)) continue;
         memcpy(s->buf, saved, sl + 1);
+        if (n->ikind == GUI_IN_SECRET) memory_cleanse(s->buf + sl + 1, s->cap - sl);
         s->len = sl;
         s->caret = sc;
         s->anchor = sa;
         gui_ui_toast(ui, why, 3000);
         changed(ui, n, s);
-        return;
+        break;
+    }
+done:
+    if (n->ikind == GUI_IN_SECRET) {
+        memory_cleanse(saved, sizeof(saved));
+        memory_cleanse(clip, sizeof(clip));
     }
 }
 

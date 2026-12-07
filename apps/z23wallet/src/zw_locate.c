@@ -30,12 +30,24 @@
 #define LEGACY_TESTNET_PORT 18023
 #define CONF_LINE_MAX (ZW_CRED_MAX + 160)
 
+#if defined(_WIN32)
+bool zw_widen(const char *utf8, wchar_t *wide, int cap, bool strict)
+{
+    return MultiByteToWideChar(CP_UTF8, strict ? MB_ERR_INVALID_CHARS : 0, utf8, -1, wide, cap) > 0;
+}
+
+bool zw_narrow(const wchar_t *wide, char *utf8, int cap, bool strict)
+{
+    return WideCharToMultiByte(CP_UTF8, strict ? WC_ERR_INVALID_CHARS : 0, wide, -1, utf8, cap, NULL, NULL) > 0;
+}
+#endif
+
 FILE *zw_fopen_binary(const char *path, char access)
 {
 #if defined(_WIN32)
     wchar_t w[1024];
     wchar_t mode[] = {(wchar_t)access, L'b', 0};
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return NULL;
+    if (!zw_widen(path, w, 1024, false)) return NULL;
     return _wfopen(w, mode);
 #else
     char mode[] = {access, 'b', 0};
@@ -63,7 +75,7 @@ static bool dir_exists(const char *path)
 {
 #if defined(_WIN32)
     wchar_t w[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return false;
+    if (!zw_widen(path, w, 1024, false)) return false;
     DWORD a = GetFileAttributesW(w);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 #else
@@ -78,9 +90,9 @@ const char *zw_env_utf8(const char *name, char *buf, size_t cap)
     buf[0] = 0;
 #if defined(_WIN32)
     wchar_t wn[64], *wv;
-    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 64) <= 0) return buf;
+    if (!zw_widen(name, wn, 64, false)) return buf;
     wv = _wgetenv(wn);
-    if (wv && WideCharToMultiByte(CP_UTF8, 0, wv, -1, buf, (int)cap, NULL, NULL) <= 0) buf[0] = 0;
+    if (wv && !zw_narrow(wv, buf, (int)cap, false)) buf[0] = 0;
 #else
     const char *v = getenv(name);
     if (v && strlen(v) < cap) memcpy(buf, v, strlen(v) + 1);
@@ -438,7 +450,7 @@ static FILE *zw_fopen_regular(const char *path, bool follow_links, bool *absent)
     *absent = false;
 #if defined(_WIN32)
     wchar_t w[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return NULL;
+    if (!zw_widen(path, w, 1024, false)) return NULL;
     HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, follow_links ? 0u : FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h != INVALID_HANDLE_VALUE) return regular_stream(h, follow_links);

@@ -9,9 +9,9 @@ void zw_names_probe(struct zw_rpc *r, struct zw_info *info)
 {
     info->names_enabled = info->names_synced = false;
     if (!r->ep.valid || r->ep.profile != ZW_PROFILE_ZCLASSICD || r->opt->profile == ZW_PROFILE_RELEASE2) return;
-    struct json_value status = {0};
+    struct json_value status;
     struct zw_rpc_error error = {0};
-    if (zw_rpc_call(r, "znam_getindexinfo", "[]", &status, &error) == ZW_OK) {
+    if (zw_rpc_call_init(r, "znam_getindexinfo", "[]", &status, &error) == ZW_OK) {
         info->names_enabled = json_get_bool(json_get(&status, "enabled"));
         info->names_synced = json_get_bool(json_get(&status, "synced"));
     }

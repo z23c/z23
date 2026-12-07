@@ -71,7 +71,7 @@ static bool parse_size(const char *v, struct zw_options *o)
     return true;
 }
 
-static int enum_choice(const char *v, const char *const *choices, size_t count)
+int zw_choice(const char *v, const char *const choices[], size_t count)
 {
     for (size_t i = 0; i < count; i++)
         if (choices[i] && !strcmp(v, choices[i])) return (int)i;
@@ -90,8 +90,8 @@ static bool parse_enum(const char *name, const char *v, struct zw_options *o, ch
     };
     bool node = !strcmp(name, "node");
     const char *choice = node && !strcmp(v, "ironwood-rel2") ? nodes[ZW_PROFILE_RELEASE2] : v;
-    int id = node ? enum_choice(choice, nodes, sizeof(nodes) / sizeof(*nodes)) :
-                    enum_choice(choice, backends, sizeof(backends) / sizeof(*backends));
+    int id = node ? zw_choice(choice, nodes, sizeof(nodes) / sizeof(*nodes)) :
+                    zw_choice(choice, backends, sizeof(backends) / sizeof(*backends));
     if (id < 0) {
         snprintf(err, cap, "--%s=%s is not a valid choice", name, v);
         return false;

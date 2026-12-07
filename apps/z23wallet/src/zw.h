@@ -67,6 +67,7 @@ void zw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- args ---- */
 void zw_copy(char *dst, size_t cap, const char *src);
+int zw_choice(const char *s, const char *const choices[], size_t count);
 bool zw_args_parse(int argc, char **argv, struct zw_options *o, char *err, size_t cap);
 const char *zw_args_help(void);
 
@@ -92,6 +93,10 @@ void zw_fmt_age(int64_t seconds, char *buf, size_t cap); /* "16 s", "3 min", "2 
 FILE *zw_fopen_read(const char *path_utf8);
 FILE *zw_fopen_append_private(const char *path_utf8);
 FILE *zw_fopen_binary(const char *path_utf8, char access);
+#if defined(_WIN32)
+bool zw_widen(const char *utf8, wchar_t *wide, int cap, bool strict);
+bool zw_narrow(const wchar_t *wide, char *utf8, int cap, bool strict);
+#endif
 bool zw_default_testnet_dir(char dir[ZW_PATH]);
 /* Environment variable as UTF-8; empty string when unset or too long. */
 const char *zw_env_utf8(const char *name, char *buf, size_t cap);
@@ -114,6 +119,10 @@ struct zw_locate_report {
     size_t ntried;
 };
 bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep);
+bool zw_endpoint_matches(const struct zw_endpoint *ep, enum zw_profile profile, uint16_t port, const char *datadir);
+size_t zw_hex_span(const char *s);
+/* 64 hex characters: the only txid the wallet shows, copies or links. */
+bool zw_txid_ok(const char *s);
 bool zw_cookie_load(struct zw_endpoint *ep);
 void zw_endpoint_wipe(struct zw_endpoint *ep);
 bool zw_base64(const unsigned char *in, size_t n, char *out, size_t cap);
@@ -133,6 +142,9 @@ const char *zw_phase_name(int phase);
 struct zw_buf { char *data; size_t len, cap; bool sensitive; };
 void zw_buf_free(struct zw_buf *b);
 char *zw_http_reply_body(char *raw, size_t *len, int *status);
+struct sockaddr_in;
+enum zw_err zw_http_public(const struct sockaddr_in *addr, const char *request, size_t limit,
+                           uint64_t deadline, struct zw_cancel *cancel, struct zw_buf *raw);
 /* One request; deadline_ms bounds connect + send + every receive together. */
 enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t len,
                          struct zw_buf *reply, uint32_t deadline_ms, int *http_status,
@@ -169,6 +181,9 @@ bool zw_rpc_unreachable(enum zw_err err, int fail_phase);
 void zw_rpc_progress(struct zw_rpc *r);
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e);
+/* Initialize a fresh result before the call, including on early failures. */
+enum zw_err zw_rpc_call_init(struct zw_rpc *r, const char *method, const char *params_json,
+                             struct json_value *result, struct zw_rpc_error *e);
 
 /* ---- activity rows (lane P3): beta13's TransactionItem, integer zatoshi ---- */
 #define ZW_ACT_MAX 20000u    /* rows kept in memory; the table is virtual on top of them */
@@ -251,7 +266,12 @@ struct zw_faucet_job {
     bool regtest;
 };
 
-enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE };
+enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE,
+                    ZW_LOCK_NOW, ZW_LOCK_UNLOCK, ZW_LOCK_ENCRYPT };
+#define ZW_PASS_CAP 512
+#define ZW_PASS_PARAMS_CAP (6 * ZW_PASS_CAP + 16)
+#define ZW_PASS_INPUT "lk_pass"
+#define ZW_PASS_CONFIRM "lk_confirm"
 #define ZW_PHRASE_CAP 513
 #define ZW_PHRASE_INPUT "phrase_input"
 enum { ZW_BACKUP_WORDS = 24, ZW_BACKUP_CHECKS = 3, ZW_BACKUP_FUNDED = 32 };
@@ -276,7 +296,7 @@ struct zw_chain {
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
 struct zw_info {
     int64_t connections, version, solps, unlocked_until;
-    bool has_solps, reports_encryption, names_enabled, names_synced;
+    bool has_solps, reports_encryption, lock_known, names_enabled, names_synced;
 };
 enum zw_ownership_coverage { ZW_OWNERSHIP_UNKNOWN, ZW_OWNERSHIP_UNOBSERVED, ZW_OWNERSHIP_OBSERVED };
 struct zw_wallet {
@@ -284,7 +304,7 @@ struct zw_wallet {
     int64_t private_reported; /* -1 for an incomplete ownership report */
     int pending_blocks;
     enum zw_ownership_coverage ironwood_ownership;
-    bool send_allowed, current, locked, encrypted, known, legacy;
+    bool send_allowed, current, locked, encrypted, lock_known, known, legacy;
     char reason[112];
 };
 
@@ -305,7 +325,7 @@ struct zw_phrase_job {
     enum zw_phrase_op op;
     enum zw_profile profile;
     uint16_t port;
-    char datadir[ZW_PATH], params[ZW_PHRASE_CAP + 4];
+    char datadir[ZW_PATH], params[ZW_PASS_PARAMS_CAP];
     struct zw_balances balances; /* immutable funded roster at probe time */
 };
 
@@ -365,6 +385,8 @@ struct zw_result {
 };
 
 int64_t zw_geti(const struct json_value *obj, const char *key, int64_t dflt);
+void zw_json_copy(char *dst, size_t cap, const struct json_value *obj, const char *key);
+bool zw_json_flag(const struct json_value *obj, const char *key);
 bool zw_rpc_int_in_range(const struct json_value *v, int64_t min, int64_t max);
 void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_result *out);
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out);
@@ -411,8 +433,13 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW,
-               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE, ZW_MENU_RESTORE };
+               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE, ZW_MENU_RESTORE,
+               ZW_MENU_UNLOCK, ZW_MENU_ENCRYPT };
 extern const char *const zw_top_menu_ids[3], *const zw_top_menu_actions[3];
+extern const char zw_unlock_label[], zw_unlock_action[];
+extern const char *const zw_lock_actions[];
+enum zw_phrase_op zw_lock_operation(const struct zw_model *m);
+void zw_lock_apply_legacy(struct zw_wallet *w, const struct zw_info *info);
 
 struct zw_phrase_view {
     enum zw_phrase_op pending;
@@ -514,6 +541,8 @@ struct zw_model {
     /* view state the screens depend on */
     bool narrow, about_open;
     enum zw_menu menu;
+    unsigned lock_timeout;
+    const char *lock_error;
     bool phrase_supported;
     bool faucet_pending;
     char faucet_status[128];
@@ -575,11 +604,15 @@ void zw_box_inset(struct gui_tree *t, const char *id, enum gui_dir dir,
                   enum gui_style style, int pad, int gap);
 void zw_fixed_spacer(struct gui_tree *t, enum gui_attr axis, int px);
 void zw_body_row(struct gui_tree *t, const char *id, int gap);
+void zw_grow_box(struct gui_tree *t, const char *id, enum gui_dir dir, enum gui_style style);
+void zw_scroll_column(struct gui_tree *t, const char *id, enum gui_style style, int gap);
 void zw_digit_id(char id[GUI_ID_MAX], const char *first, char digit, size_t index);
+void zw_suffix_id(char id[GUI_ID_MAX], const char *base, const char *suffix);
 void zw_button_height(struct gui_tree *t, const char *id, enum gui_style style,
                       const char *text, const char *action, int height);
 void zw_text_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *text);
 void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *binding);
+void zw_publish_text(struct gui_ui *ui, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_send_build(struct gui_tree *t, const struct zw_model *m);

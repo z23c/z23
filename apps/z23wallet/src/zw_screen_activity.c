@@ -12,6 +12,7 @@
 #endif
 
 #include "base/safe_alloc.h"
+#include "gui/dialog.h"
 #include "zw.h"
 
 #define ELLIPSIS "\xE2\x80\xA6"
@@ -347,37 +348,24 @@ void zw_activity_menu(struct gui_tree *t, const struct zw_model *m)
     gui_menu_end(t);
 }
 
-static void details_dialog(struct gui_tree *t)
+static void activity_dialog(struct gui_tree *t, bool memo, bool hex)
 {
-    gui_dialog(t, "txd", "Transaction details", "tx.dlg_close");
-    gui_attr(t, GUI_A_W, 480);
-    gui_text_bind(t, "txd_head", GS_BODY, "activity.d_head");
-    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    gui_text_bind(t, "txd_conf", GS_BODY, "activity.d_conf");
-    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    gui_text_bind(t, "txd_body", GS_BODY, "activity.d_body");
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    zw_body_row(t, "txd_btns", 8);
-    gui_spacer(t, 1);
-    gui_button(t, "txd_copy", GS_BUTTON, "Copy txid", "tx.dlg_copy");
-    gui_button(t, "txd_close", GS_BUTTON_PRIMARY, "Close", "tx.dlg_close");
-    gui_flag(t, GUI_F_DEFAULT);
-    gui_end(t);
-    gui_end(t);
-}
-
-static void memo_dialog(struct gui_tree *t, bool hex)
-{
-    gui_dialog(t, "txm", "Memo", "tx.dlg_close");
-    gui_attr(t, GUI_A_W, 480);
-    if (hex) {
-        zw_text_wrap(t, "txm_note", GS_MUTED, "This memo is not text; it is shown as hex.");
+    gui_dialog_open(t, memo ? "txm" : "txd", memo ? "Memo" : "Transaction details", "tx.dlg_close", 480);
+    if (memo) {
+        if (hex) zw_text_wrap(t, "txm_note", GS_MUTED, "This memo is not text; it is shown as hex.");
+    } else {
+        gui_text_bind(t, "txd_head", GS_BODY, "activity.d_head");
+        gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+        gui_text_bind(t, "txd_conf", GS_BODY, "activity.d_conf");
+        gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     }
-    gui_text_bind(t, "txm_text", GS_BODY, "activity.d_memo");
+    gui_text_bind(t, memo ? "txm_text" : "txd_body", GS_BODY, memo ? "activity.d_memo" : "activity.d_body");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    gui_box(t, "txm_btns", GUI_ROW, GS_BODY);
+    if (memo) gui_box(t, "txm_btns", GUI_ROW, GS_BODY);
+    else zw_body_row(t, "txd_btns", 8);
     gui_spacer(t, 1);
-    gui_button(t, "txm_ok", GS_BUTTON_PRIMARY, "OK", "tx.dlg_close");
+    if (!memo) gui_button(t, "txd_copy", GS_BUTTON, "Copy txid", "tx.dlg_copy");
+    gui_button(t, memo ? "txm_ok" : "txd_close", GS_BUTTON_PRIMARY, memo ? "OK" : "Close", "tx.dlg_close");
     gui_flag(t, GUI_F_DEFAULT);
     gui_end(t);
     gui_end(t);
@@ -387,8 +375,7 @@ void zw_activity_dialogs(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_tx *tx = selected(m);
     if (!tx) return;
-    if (m->av.dialog == ZW_ACT_DLG_DETAILS) details_dialog(t);
-    else if (m->av.dialog == ZW_ACT_DLG_MEMO) memo_dialog(t, tx->memo_hex);
+    if (m->av.dialog != ZW_ACT_DLG_NONE) activity_dialog(t, m->av.dialog == ZW_ACT_DLG_MEMO, tx->memo_hex);
 }
 
 /* Everything the tree's shape depends on beyond the screen: the dialog, the
@@ -413,17 +400,14 @@ uint32_t zw_activity_key_bits(const struct zw_model *m)
 
 static void details_texts(const struct zw_model *m, struct gui_ui *ui, const struct zw_tx *t)
 {
-    char amt[48], buf[ZW_ACT_ADDR + ZW_TXID_MAX + 200], date[48];
+    char amt[48], date[48];
     zw_amount_format_net(t->zat, amt, sizeof(amt), zw_test_coin_units(m));
-    snprintf(buf, sizeof(buf), "%s: %s", zw_tx_type_word(t), amt);
-    gui_ui_set(ui, "activity.d_head", buf);
-    if (t->confs <= 0) zw_copy(buf, sizeof(buf), "Waiting for its first confirmation.");
-    else snprintf(buf, sizeof(buf), "%lld confirmation(s).", (long long)t->confs);
-    gui_ui_set(ui, "activity.d_conf", buf);
+    zw_publish_text(ui, "activity.d_head", "%s: %s", zw_tx_type_word(t), amt);
+    if (t->confs <= 0) gui_ui_set(ui, "activity.d_conf", "Waiting for its first confirmation.");
+    else zw_publish_text(ui, "activity.d_conf", "%lld confirmation(s).", (long long)t->confs);
     zw_tx_date_long(t->time, date, sizeof(date));
-    snprintf(buf, sizeof(buf), "Date: %s\nAddress: %s\nTransaction id: %s", date,
+    zw_publish_text(ui, "activity.d_body", "Date: %s\nAddress: %s\nTransaction id: %s", date,
              display_address(t), t->txid);
-    gui_ui_set(ui, "activity.d_body", buf);
     gui_ui_set(ui, "activity.d_memo", m->av.selected_memo);
 }
 

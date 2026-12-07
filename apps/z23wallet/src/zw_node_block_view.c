@@ -93,11 +93,8 @@ static void lookup_result(struct gui_tree *t, const struct zw_node_blocks *b)
 void zw_node_blocks_build(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_node_blocks *b = &m->node_blocks;
-    gui_box(t, "node_blocks", GUI_COL, GS_BODY);
-    gui_attr(t, GUI_A_GROW, 1);
-    gui_flag(t, GUI_F_SCROLL_Y);
+    zw_scroll_column(t, "node_blocks", GS_BODY, 10);
     gui_attr(t, GUI_A_PAD, 20);
-    gui_attr(t, GUI_A_GAP, 10);
     gui_text(t, "node_blocks_title", GS_BODY, "Latest blocks");
     double spacing = zw_node_block_spacing(m);
     if (spacing > 0) {

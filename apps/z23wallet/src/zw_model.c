@@ -51,6 +51,7 @@ static void retire_submitted(struct zw_model *m)
 
 static void retire_endpoint_observations(struct zw_model *m)
 {
+    m->wallet.lock_known = m->info.lock_known = false;
     m->info.names_enabled = m->info.names_synced = false;
     zw_names_clear(m);
     zw_tokens_clear(m);
@@ -120,10 +121,6 @@ static bool soft_rpc_error(struct zw_model *m, const struct zw_result *r)
 static void apply_error(struct zw_model *m, const struct zw_result *r)
 {
     zw_copy(m->conn_msg, sizeof(m->conn_msg), r->rpc.message);
-    m->port = r->port ? r->port : m->port;
-    zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
-    m->cred_src = r->cred_src;
-    if (r->datadir[0]) zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
     switch (r->err) {
     case ZW_ERR_SEARCHING:
         m->conn = ZW_CONN_NOT_FOUND;
@@ -168,16 +165,34 @@ static void apply_chain(struct zw_model *m, const struct zw_chain *chain)
     if (chain->blocks + 2 >= chain->headers && !chain->ibd && chain->headers > 0) m->ever_synced = true;
 }
 
+void zw_lock_apply_legacy(struct zw_wallet *w, const struct zw_info *info)
+{
+    w->lock_known = info->lock_known;
+    w->encrypted = info->reports_encryption;
+    w->locked = w->encrypted && info->unlocked_until == 0;
+}
+
+enum zw_phrase_op zw_lock_operation(const struct zw_model *m)
+{
+    if (!m->owner_interactive || m->conn != ZW_CONN_ONLINE || !m->wallet.lock_known) return ZW_PHRASE_IDLE;
+    if (!m->wallet.encrypted) return ZW_LOCK_ENCRYPT;
+    return m->wallet.locked ? ZW_LOCK_UNLOCK : ZW_LOCK_NOW;
+}
+
+static void apply_wallet(struct zw_model *m, const struct zw_wallet *w)
+{
+    m->wallet_cached = false;
+    m->wallet = *w;
+    m->have_wallet = true;
+    if (w->legacy) zw_lock_apply_legacy(&m->wallet, &m->info);
+}
+
 static void apply_ok(struct zw_model *m, struct zw_result *r)
 {
     m->conn = ZW_CONN_ONLINE;
     m->fail_count = 0;
-    m->port = r->port;
     m->testnet = r->testnet;
     m->regtest = r->regtest;
-    m->cred_src = r->cred_src;
-    zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
-    zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
     if (r->profile != ZW_PROFILE_AUTO) m->profile = r->profile;
     switch (r->kind) {
     case ZW_Q_CHAIN: apply_chain(m, &r->chain); break;
@@ -186,14 +201,18 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
         m->have_net = true;
         m->peerless_polls = r->net.connections == 0 ? m->peerless_polls + 1 : 0;
         break;
-    case ZW_Q_INFO: m->info = r->info; m->have_info = true; break;
+    case ZW_Q_INFO:
+        m->info = r->info;
+        m->have_info = true;
+        if (r->profile == ZW_PROFILE_ZCLASSICD) zw_lock_apply_legacy(&m->wallet, &m->info);
+        break;
     case ZW_Q_BALANCES:
         free(m->bal);
         m->bal = r->bal;
         r->bal = NULL;
         m->rcv.fresh = m->bal != NULL;
         break;
-    default: m->wallet_cached = false; m->wallet = r->wallet; m->have_wallet = true; break;
+    default: apply_wallet(m, &r->wallet); break;
     }
 }
 
@@ -313,9 +332,14 @@ static bool apply_connection_result(struct zw_model *m, struct zw_result *r)
 {
     struct zw_model before = *m;
     if (node_changed(m, r)) retire_network(m);
-    bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
-    if (r->err != ZW_OK) apply_error(m, r);
-    else apply_ok(m, r);
+    bool ok = r->err == ZW_OK;
+    bool bal_changed = r->kind == ZW_Q_BALANCES && ok && r->bal;
+    if (ok || r->port) m->port = r->port;
+    if (ok || r->datadir[0]) zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
+    zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
+    m->cred_src = r->cred_src;
+    if (ok) apply_ok(m, r);
+    else apply_error(m, r);
     if (!zw_names_available(m) || !m->info.names_synced) zw_names_clear(m);
     update_offline_wallet(m, &before);
     zw_result_release(r);
