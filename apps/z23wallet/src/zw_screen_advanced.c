@@ -92,15 +92,32 @@ void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
     zw_group_end(t, 25, 12);
 }
 
+/* Status or chain events on the Z23 api.sock feed. Quiet models stay unchanged. */
+static bool live_push(const struct zw_model *m)
+{
+    return m->profile == ZW_PROFILE_Z23 &&
+           (m->sse_fields & (ZW_SSE_STATUS | ZW_SSE_CHAIN)) != 0;
+}
+
+static const char *live_mark(const struct zw_model *m, bool alone)
+{
+    if (!live_push(m)) return "";
+    return alone ? "Live push (api.sock)" : " " MID " Live push (api.sock)";
+}
+
 static void p2p_text(const struct zw_model *m, int64_t peers, struct gui_ui *ui)
 {
     unsigned p2p = m->testnet ? 18033u : 8033u;
-    if (!m->have_net && !m->have_info) gui_ui_set(ui, "adv.p2p", "");
-    else if (m->have_net && m->net.inbound >= 0)
-        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers (%lld inbound)", p2p,
-                 (long long)m->net.connections, (long long)m->net.inbound);
+    if (!m->have_net && !m->have_info) {
+        gui_ui_set(ui, "adv.p2p", live_mark(m, true));
+        return;
+    }
+    if (m->have_net && m->net.inbound >= 0)
+        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers (%lld inbound)%s", p2p,
+                 (long long)m->net.connections, (long long)m->net.inbound, live_mark(m, false));
     else
-        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers", p2p, (long long)peers);
+        zw_publish_text(ui, "adv.p2p", "P2P: ON " MID " port %u " MID " %lld peers%s", p2p,
+                 (long long)peers, live_mark(m, false));
 }
 
 static void solps_text(const struct zw_model *m, struct gui_ui *ui)

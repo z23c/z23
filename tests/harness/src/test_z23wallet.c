@@ -6242,6 +6242,71 @@ static void test_sse_socket(void)
     rmdir(dir);
 }
 
+static void test_live_push_line(void)
+{
+    struct zw_model m;
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = t ? gui_ui_new(t) : NULL;
+    const char *line;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    m.conn = ZW_CONN_ONLINE;
+    m.have_info = true;
+    m.info.connections = 3;
+    m.port = 18232;
+    if (!ui) {
+        CHECK("live push fixture allocates", false);
+        gui_tree_free(t);
+        zw_model_free(&m);
+        return;
+    }
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("a quiet node keeps the plain peer line",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 3 peers"));
+    m.sse_fields = ZW_SSE_STATUS;
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("status push names the live api.sock feed",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 3 peers \xC2\xB7 Live push (api.sock)"));
+    m.sse_fields = 0;
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("clearing the push feed removes the live mark",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 3 peers"));
+    m.sse_fields = ZW_SSE_WALLET;
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("a wallet-only event leaves the peer line plain",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 3 peers"));
+    m.have_info = false;
+    m.sse_fields = 0;
+    zw_advanced_publish(&m, ui);
+    CHECK("no peer data stays blank", !strcmp(gui_ui_get(ui, "adv.p2p"), ""));
+    m.sse_fields = ZW_SSE_STATUS | ZW_SSE_CHAIN;
+    zw_advanced_publish(&m, ui);
+    CHECK("live push stands alone before peer data arrives",
+          !strcmp(gui_ui_get(ui, "adv.p2p"), "Live push (api.sock)"));
+    m.profile = ZW_PROFILE_ZCLASSICD;
+    m.have_info = true;
+    m.sse_fields = ZW_SSE_STATUS;
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("a legacy profile keeps the plain peer line",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 3 peers"));
+    m.profile = ZW_PROFILE_Z23;
+    m.have_net = true;
+    m.net.connections = 5;
+    m.net.inbound = 2;
+    m.sse_fields = ZW_SSE_CHAIN;
+    zw_advanced_publish(&m, ui);
+    line = gui_ui_get(ui, "adv.p2p");
+    CHECK("chain push marks the inbound peer line",
+          !strcmp(line, "P2P: ON \xC2\xB7 port 8033 \xC2\xB7 5 peers (2 inbound) \xC2\xB7 Live push (api.sock)"));
+    gui_ui_free(ui);
+    gui_tree_free(t);
+    zw_model_free(&m);
+}
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -6331,5 +6396,6 @@ int test_z23wallet(void)
     test_wallet_lock_dialog();
     test_node_line_send_wording();
     test_ironwood_addr_kind();
+    test_live_push_line();
     return g_fail;
 }

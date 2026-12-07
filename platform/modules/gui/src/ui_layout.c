@@ -546,6 +546,24 @@ bool gui_ui_scroll_wheel(struct gui_ui *ui, struct gui_node *n, float dy)
     return true;
 }
 
+/* Absolute offset for keyboard paging. Wheel and drag keep their own paths. */
+bool gui_ui_scroll_to(struct gui_ui *ui, struct gui_node *n, int32_t offset)
+{
+    struct gui_scroll_state *s;
+    int32_t limit, next;
+    if (!ui || !n) return false;
+    s = gui_ui_scroll_find(ui, n->id);
+    if (!s || s->content_h <= n->frame.h) return false;
+    limit = s->content_h - n->frame.h;
+    next = offset < 0 ? 0 : offset > limit ? limit : offset;
+    if (next == s->offset && s->wheel_fraction == 0) return false;
+    s->offset = next;
+    s->wheel_fraction = 0;
+    arrange_children(ui, n, n->frame, 0);
+    gui_ui_mark_rect(ui, n->frame);
+    return true;
+}
+
 void gui_ui_scroll_place(struct gui_ui *ui, struct gui_node *n, int32_t pointer_y, int32_t grab)
 {
     struct gui_rect track, thumb;

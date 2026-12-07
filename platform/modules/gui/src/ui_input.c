@@ -12,6 +12,7 @@
 /* Shared with ui_layout.c and ui_table.c (ui.h only grows by style tokens). */
 bool gui_ui_is_popup(const struct gui_node *n);
 bool gui_ui_table_menu(struct gui_ui *ui, struct gui_node *n, int32_t x, int32_t y, struct gui_action *out);
+bool gui_ui_scroll_to(struct gui_ui *ui, struct gui_node *n, int32_t offset);
 
 struct gui_ui *gui_ui_new(struct gui_tree *tree)
 {
@@ -299,6 +300,159 @@ static void set_focus(struct gui_ui *ui, const char *id, bool kbd)
 
 void gui_ui_focus(struct gui_ui *ui, const char *id) { set_focus(ui, id, true); }
 
+static void update_hover(struct gui_ui *ui, int32_t x, int32_t y);
+static void table_pointer_at(struct gui_ui *ui, int32_t x, int32_t y);
+
+static bool scroll_overflows(struct gui_ui *ui, const struct gui_node *n)
+{
+    struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
+    return s && s->content_h > n->frame.h;
+}
+
+/* Nearest overflowing scroll box at or above `at`, including `at` itself. */
+static struct gui_node *scroll_ancestor(struct gui_ui *ui, int at)
+{
+    uint16_t i;
+    if (at < 0) return NULL;
+    i = (uint16_t)at;
+    while (i != GUI_NONE) {
+        struct gui_node *n = &ui->tree->nodes[i];
+        if (gui_node_scrolls(n) && scroll_overflows(ui, n)) return n;
+        i = n->parent;
+    }
+    return NULL;
+}
+
+static struct gui_node *scroll_last(struct gui_ui *ui)
+{
+    struct gui_node *found = NULL;
+    for (uint16_t i = 0; i < ui->tree->count; i++) {
+        struct gui_node *n = &ui->tree->nodes[i];
+        if (gui_node_scrolls(n) && scroll_overflows(ui, n)) found = n;
+    }
+    return found;
+}
+
+/* Focused content wins; otherwise the box under the pointer, else the last one. */
+static struct gui_node *active_scroll(struct gui_ui *ui, int focus)
+{
+    struct gui_node *n = scroll_ancestor(ui, focus);
+    int hit;
+    if (n) return n;
+    hit = hit_test(ui, ui->last_mx, ui->last_my, true);
+    n = scroll_ancestor(ui, hit);
+    return n ? n : scroll_last(ui);
+}
+
+static bool page_key(enum gui_key k)
+{
+    return k == GUI_KEY_PAGE_UP || k == GUI_KEY_PAGE_DOWN ||
+           k == GUI_KEY_HOME || k == GUI_KEY_END;
+}
+
+static int32_t page_step(const struct gui_ui *ui, const struct gui_node *n)
+{
+    int32_t step = n->frame.h - gui_px(ui, 48);
+    return step > 1 ? step : 1;
+}
+
+static int32_t page_target(enum gui_key k, int32_t offset, int32_t limit, int32_t step)
+{
+    int64_t next = offset;
+    if (k == GUI_KEY_HOME) next = 0;
+    else if (k == GUI_KEY_END) next = limit;
+    else if (k == GUI_KEY_PAGE_DOWN) next = (int64_t)offset + step;
+    else if (k == GUI_KEY_PAGE_UP) next = (int64_t)offset - step;
+    if (next < 0) return 0;
+    if (next > limit) return limit;
+    return (int32_t)next;
+}
+
+static bool scroll_page(struct gui_ui *ui, enum gui_key k, int focus)
+{
+    struct gui_node *n;
+    struct gui_scroll_state *s;
+    int32_t limit;
+    if (!page_key(k)) return false;
+    n = active_scroll(ui, focus);
+    if (!n) return false;
+    s = gui_ui_scroll_find(ui, n->id);
+    if (!s) return false;
+    limit = s->content_h - n->frame.h;
+    return gui_ui_scroll_to(ui, n, page_target(k, s->offset, limit, page_step(ui, n)));
+}
+
+static bool owns_page_keys(const struct gui_node *n)
+{
+    return n->kind == GUI_INPUT || n->kind == GUI_TABLE;
+}
+
+static void scroll_settled(struct gui_ui *ui, bool moved)
+{
+    if (!moved) return;
+    update_hover(ui, ui->last_mx, ui->last_my);
+    table_pointer_at(ui, ui->last_mx, ui->last_my);
+}
+
+static void maybe_page(struct gui_ui *ui, enum gui_key k, int dialog, int focus)
+{
+    if (dialog >= 0) return;
+    if (focus >= 0 && owns_page_keys(&ui->tree->nodes[focus])) return;
+    scroll_settled(ui, scroll_page(ui, k, focus));
+}
+
+static int32_t fit_margin(int32_t view_h, int32_t node_h, int32_t want)
+{
+    int32_t room;
+    if (node_h + 2 * want <= view_h) return want;
+    room = (view_h - node_h) / 2;
+    return room > 0 ? room : 0;
+}
+
+static int32_t reveal_delta(const struct gui_rect *view, const struct gui_rect *node, int32_t want)
+{
+    int32_t margin, top, bot, node_bot;
+    if (node->h >= view->h) return node->y - view->y;
+    margin = fit_margin(view->h, node->h, want);
+    top = view->y + margin;
+    bot = view->y + view->h - margin;
+    node_bot = node->y + node->h;
+    if (node->y < top) return node->y - top;
+    if (node_bot > bot) return node_bot - bot;
+    return 0;
+}
+
+static void reveal_in(struct gui_ui *ui, struct gui_node *box, const struct gui_node *target)
+{
+    struct gui_scroll_state *s;
+    int64_t next;
+    int32_t delta, limit;
+    if (!scroll_overflows(ui, box)) return;
+    s = gui_ui_scroll_find(ui, box->id);
+    if (!s) return;
+    delta = reveal_delta(&box->frame, &target->frame, gui_px(ui, 12));
+    if (!delta) return;
+    limit = s->content_h - box->frame.h;
+    next = (int64_t)s->offset + delta;
+    if (next < 0) next = 0;
+    if (next > limit) next = limit;
+    if (next == s->offset) return;
+    scroll_settled(ui, gui_ui_scroll_to(ui, box, (int32_t)next));
+}
+
+/* Only a real Tab / Shift+Tab move. Layout and paint never call this. */
+static void reveal_focus(struct gui_ui *ui, int at)
+{
+    uint16_t p;
+    if (at < 0) return;
+    p = ui->tree->nodes[at].parent;
+    while (p != GUI_NONE) {
+        struct gui_node *box = &ui->tree->nodes[p];
+        if (gui_node_scrolls(box)) reveal_in(ui, box, &ui->tree->nodes[at]);
+        p = box->parent;
+    }
+}
+
 static void focus_step(struct gui_ui *ui, bool back)
 {
     const struct gui_tree *t = ui->tree;
@@ -312,7 +466,11 @@ static void focus_step(struct gui_ui *ui, bool back)
             break;
         }
     }
-    if (pick >= 0) set_focus(ui, t->nodes[pick].id, true);
+    if (pick >= 0) {
+        bool moved = strcmp(ui->focus, t->nodes[pick].id) != 0;
+        set_focus(ui, t->nodes[pick].id, true);
+        if (moved) reveal_focus(ui, pick);
+    }
 }
 
 static bool fire(const struct gui_node *n, struct gui_action *out)
@@ -406,8 +564,11 @@ static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_act
     if (f >= 0) {
         ui->kbd_focus = true;
         if (key_on_focus(ui, ev, &ui->tree->nodes[f], out)) return true;
-        if (ui->tree->nodes[f].kind != GUI_BUTTON || k != GUI_KEY_ENTER) return false;
-    }
+        if (ui->tree->nodes[f].kind != GUI_BUTTON || k != GUI_KEY_ENTER) {
+            maybe_page(ui, k, dialog, f);
+            return false;
+        }
+    } else maybe_page(ui, k, dialog, f);
     return k == GUI_KEY_ENTER && fire_default(ui, out);
 }
 
@@ -685,13 +846,26 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
     }
 }
 
+static bool table_row_hot(const struct gui_ui *ui, const char *id)
+{
+    for (size_t i = 0; i < 4; i++) {
+        const struct gui_table_state *st = &ui->tables_st[i];
+        if (st->id[0] && !strcmp(st->id, id) && st->hover >= 0) return true;
+    }
+    return false;
+}
+
 enum gui_cursor gui_ui_cursor(const struct gui_ui *ui)
 {
-    int h = hit_test(ui, ui->last_mx, ui->last_my, false);
+    int h;
+    if (ui->scroll_drag || ui->scroll_hot) return GUI_CURSOR_HAND;
+    h = hit_test(ui, ui->last_mx, ui->last_my, false);
     if (h < 0) return GUI_CURSOR_ARROW;
     switch (ui->tree->nodes[h].kind) {
     case GUI_INPUT: return GUI_CURSOR_IBEAM;
     case GUI_BUTTON: return GUI_CURSOR_HAND;
+    case GUI_TABLE:
+        return table_row_hot(ui, ui->tree->nodes[h].id) ? GUI_CURSOR_HAND : GUI_CURSOR_ARROW;
     default: return GUI_CURSOR_ARROW;
     }
 }

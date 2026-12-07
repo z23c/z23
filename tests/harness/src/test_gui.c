@@ -2016,6 +2016,261 @@ static void test_word_delete_and_popup_nav(void)
     gui_tree_free(t);
 }
 
+static bool frame_inside(struct gui_rect view, struct gui_rect node)
+{
+    int64_t bottom = (int64_t)node.y + node.h;
+    int64_t limit = (int64_t)view.y + view.h;
+    return node.h > 0 && node.y >= view.y && bottom <= limit;
+}
+
+static void test_page_scroll(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    struct gui_action act;
+    bool fired = false;
+    struct gui_scroll_state *scroll;
+    const struct gui_node *vp;
+    int32_t step, max_off;
+    scroll_tree(t);
+    gui_ui_layout(ui, 240, 200);
+    vp = &t->nodes[gui_tree_find(t, "viewport")];
+    scroll = gui_ui_scroll_find(ui, "viewport");
+    CHECK("page scroll has a viewport", scroll != NULL);
+    if (!scroll) {
+        gui_ui_free(ui);
+        gui_tree_free(t);
+        return;
+    }
+    step = vp->frame.h - 48;
+    if (step < 1) step = 1;
+    max_off = scroll->content_h - vp->frame.h;
+    key(ui, GUI_KEY_PAGE_DOWN, 0, &act, &fired);
+    CHECK("page down moves by the viewport minus one notch", scroll->offset == step);
+    key(ui, GUI_KEY_PAGE_DOWN, 0, &act, &fired);
+    CHECK("page down clamps at the bottom", scroll->offset == max_off);
+    key(ui, GUI_KEY_HOME, 0, &act, &fired);
+    CHECK("home returns to the top", scroll->offset == 0);
+    key(ui, GUI_KEY_END, 0, &act, &fired);
+    CHECK("end lands on the bottom", scroll->offset == max_off);
+    key(ui, GUI_KEY_PAGE_UP, 0, &act, &fired);
+    CHECK("page up moves back by one page", scroll->offset == max_off - step);
+    key(ui, GUI_KEY_PAGE_UP, 0, &act, &fired);
+    CHECK("page up clamps at the top", scroll->offset == 0);
+    key(ui, GUI_KEY_PAGE_UP, 0, &act, &fired);
+    CHECK("page up at the top stays put", scroll->offset == 0);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
+static void test_tab_reveal(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    struct gui_action act;
+    bool fired = false;
+    struct gui_scroll_state *scroll;
+    const struct gui_node *vp, *second, *third;
+    int32_t held;
+    uint32_t px[240 * 200];
+    struct gui_surface surface = { .px = px, .w = 240, .h = 200, .stride = 240,
+                                   .clip = { 0, 0, 240, 200 } };
+    scroll_tree(t);
+    gui_ui_layout(ui, 240, 200);
+    vp = &t->nodes[gui_tree_find(t, "viewport")];
+    second = &t->nodes[gui_tree_find(t, "second")];
+    third = &t->nodes[gui_tree_find(t, "third")];
+    scroll = gui_ui_scroll_find(ui, "viewport");
+    CHECK("reveal scroll has a viewport", scroll != NULL);
+    if (!scroll) {
+        gui_ui_free(ui);
+        gui_tree_free(t);
+        return;
+    }
+    key(ui, GUI_KEY_TAB, 0, &act, &fired);
+    CHECK("tab focuses the first button", !strcmp(ui->focus, "first"));
+    CHECK("the first button does not move the page", scroll->offset == 0);
+    key(ui, GUI_KEY_TAB, 0, &act, &fired);
+    CHECK("tab focuses the second button", !strcmp(ui->focus, "second"));
+    CHECK("tab scrolls the page to fit the next button", scroll->offset > 0);
+    CHECK("the second button clears the top margin", second->frame.y >= vp->frame.y + 12);
+    CHECK("the second button clears the bottom margin",
+          (int64_t)second->frame.y + second->frame.h <= (int64_t)vp->frame.y + vp->frame.h - 12);
+    key(ui, GUI_KEY_TAB, 0, &act, &fired);
+    CHECK("tab focuses the third button", !strcmp(ui->focus, "third"));
+    CHECK("the third button is fully on the page", frame_inside(vp->frame, third->frame));
+    key(ui, GUI_KEY_TAB, GUI_MOD_SHIFT, &act, &fired);
+    CHECK("shift-tab returns to the second button", !strcmp(ui->focus, "second"));
+    CHECK("shift-tab keeps the second button on the page", frame_inside(vp->frame, second->frame));
+    key(ui, GUI_KEY_END, 0, &act, &fired);
+    CHECK("end keeps the focused button", !strcmp(ui->focus, "second"));
+    CHECK("end still reaches the bottom", scroll->offset == scroll->content_h - vp->frame.h);
+    held = scroll->offset;
+    gui_ui_layout(ui, 240, 200);
+    CHECK("layout keeps the keyboard offset", scroll->offset == held);
+    gui_ui_paint(ui, &surface, NULL, 0);
+    CHECK("paint keeps the keyboard offset", scroll->offset == held);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
+static size_t nav_rows(void *ctx) { (void)ctx; return 30; }
+
+static void nav_owner_tree(struct gui_tree *t)
+{
+    struct gui_column cols[2] = { { "A", 0, false, true }, { "B", 80, true, false } };
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_input(t, "ed", GUI_IN_TEXT, "", "", 64);
+    gui_table(t, "tbl", "tx", cols, 2);
+    gui_attr(t, GUI_A_H, 120);
+    gui_box(t, "viewport", GUI_COL, GS_PAGE);
+    gui_attr(t, GUI_A_H, 80);
+    gui_attr(t, GUI_A_PAD, 2);
+    gui_attr(t, GUI_A_GAP, 4);
+    gui_flag(t, GUI_F_SCROLL_Y);
+    gui_button(t, "first", GS_BUTTON, "first", "first");
+    gui_attr(t, GUI_A_H, 44);
+    gui_button(t, "second", GS_BUTTON, "second", "second");
+    gui_attr(t, GUI_A_H, 44);
+    gui_button(t, "third", GS_BUTTON, "third", "third");
+    gui_attr(t, GUI_A_H, 44);
+    gui_end(t);
+    gui_end(t);
+    CHECK("nav owner tree builds", gui_tree_end(t, NULL, 0));
+}
+
+static void test_nav_owners(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    static const struct gui_table_source src = { "tx", nav_rows, src_cell, src_sort, NULL };
+    struct gui_action act;
+    bool fired = false;
+    struct gui_scroll_state *scroll;
+    struct gui_table_state *st;
+    const struct gui_node *vp;
+    char got[32];
+    int32_t step, held;
+    gui_ui_table_source(ui, &src);
+    nav_owner_tree(t);
+    gui_ui_layout(ui, 240, 400);
+    vp = &t->nodes[gui_tree_find(t, "viewport")];
+    scroll = gui_ui_scroll_find(ui, "viewport");
+    CHECK("nav owner page scrolls", scroll != NULL);
+    if (!scroll) {
+        gui_ui_free(ui);
+        gui_tree_free(t);
+        return;
+    }
+    step = vp->frame.h - 48;
+    if (step < 1) step = 1;
+    gui_ui_input_set(ui, "ed", "ab");
+    gui_ui_focus(ui, "ed");
+    key(ui, GUI_KEY_END, 0, &act, &fired);
+    text_in(ui, "Z");
+    gui_ui_input_text(ui, "ed", got, sizeof(got));
+    CHECK("end in a field moves the caret", !strcmp(got, "abZ"));
+    CHECK("end in a field leaves the page", scroll->offset == 0);
+    key(ui, GUI_KEY_HOME, 0, &act, &fired);
+    text_in(ui, "Q");
+    gui_ui_input_text(ui, "ed", got, sizeof(got));
+    CHECK("home in a field moves the caret", !strcmp(got, "QabZ"));
+    key(ui, GUI_KEY_PAGE_DOWN, 0, &act, &fired);
+    key(ui, GUI_KEY_PAGE_UP, 0, &act, &fired);
+    CHECK("page keys in a field leave the page", scroll->offset == 0);
+    gui_ui_focus(ui, "first");
+    key(ui, GUI_KEY_PAGE_DOWN, 0, &act, &fired);
+    CHECK("page down on a button scrolls the page", scroll->offset == step);
+    gui_ui_focus(ui, "tbl");
+    st = gui_ui_table_find(ui, "tbl");
+    held = scroll->offset;
+    key(ui, GUI_KEY_PAGE_DOWN, 0, &act, &fired);
+    CHECK("page down on a table keeps the page", scroll->offset == held);
+    CHECK("page down on a table moves the row", st && st->selected >= 0);
+    key(ui, GUI_KEY_HOME, 0, &act, &fired);
+    CHECK("home on a table keeps the page", scroll->offset == held);
+    CHECK("home on a table selects the first row", st && st->selected == 0);
+    key(ui, GUI_KEY_END, 0, &act, &fired);
+    CHECK("end on a table keeps the page", scroll->offset == held);
+    CHECK("end on a table selects the last row", st && st->selected == 29);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
+static size_t cursor_rows(void *ctx) { (void)ctx; return 1; }
+
+static void test_scroll_cursor(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    struct gui_action act;
+    struct gui_rect track = {0}, thumb = {0};
+    struct gui_scroll_state *scroll;
+    const struct gui_node *vp, *first;
+    scroll_tree(t);
+    gui_ui_layout(ui, 240, 200);
+    vp = &t->nodes[gui_tree_find(t, "viewport")];
+    first = &t->nodes[gui_tree_find(t, "first")];
+    scroll = gui_ui_scroll_find(ui, "viewport");
+    CHECK("cursor fixture has a scrollbar",
+          scroll && gui_ui_scroll_bar(ui, vp, &track, &thumb));
+    pointer_move(ui, track.x + track.w / 2, thumb.y + thumb.h / 2);
+    CHECK("a scrollbar hover uses the hand", gui_ui_cursor(ui) == GUI_CURSOR_HAND);
+    pointer_button(ui, track.x + track.w / 2, thumb.y + thumb.h / 2, true, &act);
+    CHECK("a scrollbar drag uses the hand", gui_ui_cursor(ui) == GUI_CURSOR_HAND);
+    pointer_button(ui, track.x + track.w / 2, thumb.y, false, &act);
+    pointer_move(ui, 2, 2);
+    CHECK("empty page space uses the arrow", gui_ui_cursor(ui) == GUI_CURSOR_ARROW);
+    pointer_move(ui, first->frame.x + 8, first->frame.y + first->frame.h / 2);
+    CHECK("a button uses the hand", gui_ui_cursor(ui) == GUI_CURSOR_HAND);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
+static void test_table_cursor(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    static const struct gui_table_source src = { "tx", cursor_rows, src_cell, NULL, NULL };
+    struct gui_column cols[2] = { { "A", 0, false, true }, { "B", 80, true, false } };
+    struct gui_rect row = {0};
+    const struct gui_node *n, *field, *off, *on;
+    gui_ui_table_source(ui, &src);
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_table(t, "tbl", "tx", cols, 2);
+    gui_attr(t, GUI_A_H, 220);
+    gui_input(t, "ed", GUI_IN_TEXT, "", "", 32);
+    gui_button(t, "off", GS_BUTTON, "Off", "off");
+    gui_flag(t, GUI_F_DISABLED);
+    gui_button(t, "on", GS_BUTTON, "On", "on");
+    gui_end(t);
+    CHECK("cursor table builds", gui_tree_end(t, NULL, 0));
+    gui_ui_layout(ui, 420, 360);
+    n = &t->nodes[gui_tree_find(t, "tbl")];
+    field = &t->nodes[gui_tree_find(t, "ed")];
+    off = &t->nodes[gui_tree_find(t, "off")];
+    on = &t->nodes[gui_tree_find(t, "on")];
+    CHECK("the data row has a rectangle", gui_ui_table_row_rect(ui, n, 0, &row));
+    pointer_move(ui, row.x + 6, row.y + row.h / 2);
+    CHECK("a table data row uses the hand", gui_ui_cursor(ui) == GUI_CURSOR_HAND);
+    pointer_move(ui, n->frame.x + 8, n->frame.y + 4);
+    CHECK("the table header uses the arrow", gui_ui_cursor(ui) == GUI_CURSOR_ARROW);
+    pointer_move(ui, row.x + 6, row.y + row.h + 10);
+    CHECK("empty table space uses the arrow", gui_ui_cursor(ui) == GUI_CURSOR_ARROW);
+    pointer_move(ui, 8, on->frame.y + on->frame.h + 8);
+    CHECK("outside the table uses the arrow", gui_ui_cursor(ui) == GUI_CURSOR_ARROW);
+    pointer_move(ui, field->frame.x + 8, field->frame.y + field->frame.h / 2);
+    CHECK("a text field uses the I-beam", gui_ui_cursor(ui) == GUI_CURSOR_IBEAM);
+    pointer_move(ui, off->frame.x + 8, off->frame.y + off->frame.h / 2);
+    CHECK("a disabled button uses the arrow", gui_ui_cursor(ui) == GUI_CURSOR_ARROW);
+    pointer_move(ui, on->frame.x + 8, on->frame.y + on->frame.h / 2);
+    CHECK("an enabled button uses the hand", gui_ui_cursor(ui) == GUI_CURSOR_HAND);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
 int gui_split_tests(void);
 int test_gui(void)
 {
@@ -2026,6 +2281,11 @@ int test_gui(void)
     test_word_delete_and_popup_nav();
     test_vertical_scroll();
     test_scroll_drag();
+    test_page_scroll();
+    test_tab_reveal();
+    test_nav_owners();
+    test_scroll_cursor();
+    test_table_cursor();
     test_wheel_notch();
     test_wheel_small();
     test_cocoa_auto();
