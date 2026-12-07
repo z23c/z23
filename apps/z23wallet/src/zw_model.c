@@ -13,7 +13,6 @@
 #include "zw_node_chart.h"
 #include "zw_send.h"
 
-#define RPC_WARMING (-28)
 #define FRESH_TIP_S 7200
 #define CLOCK_SKEW_S 7200
 
@@ -24,6 +23,7 @@ void zw_model_init(struct zw_model *m, enum zw_profile requested)
     m->requested = requested;
     m->profile = requested;
     m->menu_row = -1;
+    m->warm_percent = -1;
 }
 
 void zw_model_free(struct zw_model *m)
@@ -120,6 +120,16 @@ static bool soft_rpc_error(struct zw_model *m, const struct zw_result *r)
     return true;
 }
 
+static void apply_warming(struct zw_model *m, const struct zw_result *r)
+{
+    if (m->conn != ZW_CONN_WARMING || r->kind == ZW_Q_CHAIN || !m->warm_phase[0]) {
+        zw_copy(m->warm_phase, sizeof(m->warm_phase), r->warmup_phase);
+        m->warm_percent = m->warm_phase[0] ? r->warmup_progress : percent_in(r->rpc.message);
+    }
+    m->conn = ZW_CONN_WARMING;
+    m->fail_count = 0;
+}
+
 static void apply_error(struct zw_model *m, const struct zw_result *r)
 {
     zw_copy(m->conn_msg, sizeof(m->conn_msg), r->rpc.message);
@@ -135,9 +145,7 @@ static void apply_error(struct zw_model *m, const struct zw_result *r)
         break;
     case ZW_ERR_RPC:
         if (r->rpc.code == RPC_WARMING) {
-            m->conn = ZW_CONN_WARMING;
-            m->warm_percent = percent_in(r->rpc.message);
-            m->fail_count = 0;
+            apply_warming(m, r);
             return;
         }
         if (soft_rpc_error(m, r)) return;
@@ -231,7 +239,16 @@ enum zw_conn zw_display_connection(const struct zw_model *m)
 
 int zw_display_progress(const struct zw_model *m)
 {
-    return m->sse_fields & ZW_SSE_STATUS ? m->sse_percent : m->warm_percent;
+    if (zw_display_connection(m) != ZW_CONN_WARMING) return -1;
+    if (m->sse_fields & ZW_SSE_STATUS) return m->sse_percent;
+    return m->warm_phase[0] ? m->warm_percent : -1;
+}
+
+int zw_connect_progress(const struct zw_model *m)
+{
+    int live = zw_display_progress(m);
+    /* Older RPC messages can contain a percentage without a live status feed. */
+    return live < 0 && m->conn == ZW_CONN_WARMING ? m->warm_percent : live;
 }
 
 void zw_lock_apply_legacy(struct zw_wallet *w, const struct zw_info *info)
@@ -373,6 +390,7 @@ static void retire_network(struct zw_model *m)
 {
     retire_endpoint_observations(m);
     retire_submitted(m);
+    m->warm_phase[0] = 0;
     m->generation++;
     m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
     m->wallet_cached = m->ever_synced = false;
@@ -636,7 +654,7 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
     enum zw_conn display = zw_display_connection(m);
     uint32_t k = (uint32_t)display | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
     k |= bit(display != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
-    k |= bit(display == ZW_CONN_WARMING && zw_display_progress(m) >= 0, 17);
+    k |= bit(zw_display_progress(m) >= 0, 17);
     k |= bit(m->profile == ZW_PROFILE_ZCLASSICD, 18);
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
@@ -653,6 +671,7 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_issue(m)) << 34) |
            ((uint64_t)(screen == ZW_SCREEN_HOME && zw_faucet_visible(m)) << 33) |
            ((uint64_t)(screen == ZW_SCREEN_HOME && m->faucet_pending) << 34) |
+           ((uint64_t)(screen == ZW_SCREEN_HOME && zw_connect_progress(m) >= 0) << 44) |
            (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
            node_view_bits(m, screen) | token_view_bits(m, screen);
 }

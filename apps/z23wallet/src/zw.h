@@ -152,6 +152,7 @@ enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t 
                          atomic_int *phase, struct zw_cancel *cancel);
 
 struct zw_rpc_error { int code; enum zw_err kind; char message[160]; };
+#define RPC_WARMING (-28)
 struct zw_rpc {
     struct zw_endpoint ep;
     struct zw_history_cache *history_cache;
@@ -159,6 +160,7 @@ struct zw_rpc {
     struct zw_cancel *cancel; /* may be NULL */
     struct zw_locate_report report;
     bool missing_walletsummary, missing_getwalletsummary, z23_refused;
+    bool chain_has_sse;
     bool may_send;  /* only the Send runner's client may call z_sendmany */
     bool send_flow; /* the Send runner and its "Check again": the send's status reads */
     uint32_t next_id;
@@ -381,6 +383,8 @@ struct zw_result {
     uint32_t generation;
     enum zw_err err;
     struct zw_rpc_error rpc;
+    int warmup_progress;
+    char warmup_phase[160];
     enum zw_profile profile;
     enum zw_cred cred_src;
     struct zw_chain chain;
@@ -411,6 +415,7 @@ struct zw_result {
     bool testnet, regtest; /* testnet includes regtest for display */
     char datadir[ZW_PATH], conf_path[ZW_PATH];
 };
+void zw_http_warmup(struct zw_rpc *rpc, struct zw_result *out);
 
 int64_t zw_geti(const struct json_value *obj, const char *key, int64_t dflt);
 void zw_json_copy(char *dst, size_t cap, const struct json_value *obj, const char *key);
@@ -424,6 +429,7 @@ enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out);
 struct zw_worker;
 struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_options *o);
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation);
+void zw_worker_enqueue_chain(struct zw_worker *w, uint32_t generation, bool has_sse);
 void zw_worker_enqueue_sample(struct zw_worker *w, uint32_t generation, uint32_t ticket, int64_t height);
 bool zw_node_result_current(const struct zw_model *m, const struct zw_result *r);
 bool zw_result_same_endpoint(const struct zw_model *m, const struct zw_result *r);
@@ -570,6 +576,7 @@ struct zw_model {
     int64_t last_update_s;    /* wall clock of the last good reply */
     int64_t now_s;            /* wall clock the view is built for */
     int warm_percent;
+    char warm_phase[160];
     int sse_percent;
     unsigned sse_fields;
     bool sse_serving;
@@ -605,6 +612,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r);
 unsigned zw_model_sse(struct zw_model *m, const struct zw_sse_batch *b);
 enum zw_conn zw_display_connection(const struct zw_model *m);
 int zw_display_progress(const struct zw_model *m);
+int zw_connect_progress(const struct zw_model *m);
 void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s);
 uint32_t zw_backoff_s(int fail_count);
 bool zw_test_coin_units(const struct zw_model *m);
@@ -628,7 +636,6 @@ void zw_node_about(const struct zw_model *m, char *buf, size_t cap);
 void zw_version_decode(int64_t v, char *buf, size_t cap); /* 2010212 -> v2.1.2-beta13 */
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap);
 extern const char zw_node_busy_text[];
-bool zw_live_warmup(const struct zw_model *m, char *buf, size_t cap);
 size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, size_t cap);
 
 /* ---- shell and screens (rows come from zw_screens.def) ---- */

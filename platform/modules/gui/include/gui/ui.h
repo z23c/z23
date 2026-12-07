@@ -199,6 +199,13 @@ struct gui_table_state {
 
 #define GUI_MAX_SPLITS 8u
 #define GUI_SPLIT_INK UINT32_C(0xb8bec7)
+#define GUI_MAX_SCROLLS 8u
+
+struct gui_scroll_state {
+    char id[GUI_ID_MAX];
+    int32_t offset, content_h;
+    double wheel_fraction;
+};
 
 struct gui_split_state {
     char id[GUI_ID_MAX];
@@ -217,6 +224,7 @@ void gui_tab(struct gui_tree *t, const char *id, const char *label,
 struct gui_ui {
     struct gui_tree *tree;
     struct gui_split_state splits[GUI_MAX_SPLITS];
+    struct gui_scroll_state scrolls[GUI_MAX_SCROLLS];
     uint8_t split_capture; /* slot + 1 */
     int32_t split_grab;
     struct gui_data data;
@@ -294,6 +302,9 @@ int32_t gui_contrast_x100(uint32_t a, uint32_t b);
 /* Internals shared between the ui_*.c files. */
 void gui_ui_mark_rect(struct gui_ui *ui, struct gui_rect r);
 void gui_ui_mark_node(struct gui_ui *ui, const char *id);
+bool gui_node_scrolls(const struct gui_node *n);
+struct gui_scroll_state *gui_ui_scroll_find(struct gui_ui *ui, const char *id);
+bool gui_ui_scroll_wheel(struct gui_ui *ui, struct gui_node *n, float dy);
 int32_t gui_px(const struct gui_ui *ui, int32_t logical);
 struct gui_input_state *gui_ui_input_find(struct gui_ui *ui, const char *id,
                                           bool create, size_t cap);

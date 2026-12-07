@@ -338,7 +338,10 @@ static void arm_watchdog(struct app *a)
 
 static void enqueue(struct app *a, enum zw_query q)
 {
-    zw_worker_enqueue(a->worker, q, a->model.generation);
+    if (q == ZW_Q_CHAIN)
+        zw_worker_enqueue_chain(a->worker, a->model.generation,
+                                (a->model.sse_fields & ZW_SSE_STATUS) && zw_sse_connected(a->sse));
+    else zw_worker_enqueue(a->worker, q, a->model.generation);
     arm_watchdog(a);
 }
 

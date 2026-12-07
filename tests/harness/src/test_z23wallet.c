@@ -2553,6 +2553,71 @@ static void view_cache_close(struct app *a)
     if (a->win) gui_window_close(a->win);
 }
 
+static void check_http_warmup_view(const struct app *a)
+{
+    int icon = gui_tree_find(a->tree, "status_icon");
+    int bar = gui_tree_find(a->tree, "c_progress");
+    CHECK("HTTP warmup is amber and shows the current percentage",
+          icon >= 0 && a->tree->nodes[icon].style == GS_ICON_WARN &&
+          !strcmp(gui_ui_get(a->ui, "status.label"), "Starting node \xC2\xB7 65%"));
+    CHECK("Connect shows the live phase and progress bar while automatic polling continues",
+          bar >= 0 && a->tree->nodes[bar].kind == GUI_PROGRESS && gui_tree_find(a->tree, "c_retry") < 0 &&
+          !strcmp(gui_ui_get(a->ui, "connect.progress"), "650") &&
+          !strcmp(gui_ui_get(a->ui, "connect.text"), "Starting Z23: Restoring chain state (65%)"));
+    CHECK("Home reassures the user while the balance loads",
+          !strcmp(gui_ui_get(a->ui, "home.total"), "Starting node (65%)") &&
+          starts(gui_ui_get(a->ui, "home.qualifier"), "Your funds are safe."));
+}
+
+static void check_http_warmup_repoll(struct app *a, const struct node *n)
+{
+    write_file(n->dir, "_api_status.json",
+               "{\"serving\":false,\"phase\":\"Loading wallet\",\"progress_pct\":85}");
+    poll_tick(a);
+    settle(a);
+    CHECK("the next poll updates phase and percentage",
+          zw_display_progress(&a->model) == 85 &&
+          !strcmp(gui_ui_get(a->ui, "connect.text"), "Starting Z23: Loading wallet (85%)"));
+    write_file(n->dir, "_api_status.json",
+               "{\"serving\":false,\"phase\":\"Loading wallet\",\"progress_pct\":101}");
+    poll_tick(a);
+    settle(a);
+    CHECK("out-of-range status preserves the unknown-progress card and summary",
+          zw_display_progress(&a->model) < 0 && gui_tree_find(a->tree, "c_progress") < 0 &&
+          gui_tree_find(a->tree, "c_retry") >= 0 &&
+          !strcmp(gui_ui_get(a->ui, "home.total"), "Balance unavailable until the node is connected"));
+}
+
+static void test_http_warmup(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "http_warmup");
+    CHECK("warmup mock starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    write_file(n.dir, "_all.err", "-28\tLoading block index");
+    write_file(n.dir, "_api_status.json",
+               "{\"serving\":false,\"phase\":\"Restoring chain state\",\"progress_pct\":65}");
+    n.opt.profile = ZW_PROFILE_Z23;
+    n.opt.backend = GUI_BACKEND_HEADLESS;
+    n.opt.width = 1100;
+    n.opt.height = 720;
+    n.opt.qa_frames = 1;
+    struct connection_options connections = {.launch = &n.opt};
+    struct app a;
+    bool started = view_cache_session(&a, &connections, NULL);
+    CHECK("wallet starts against the warming mock", started);
+    if (started) {
+        settle(&a);
+        CHECK("RPC warming fetches live HTTP status when the owner socket is absent",
+              a.model.conn == ZW_CONN_WARMING && zw_display_progress(&a.model) == 65 &&
+              !a.model.sse_fields && zw_mock_calls(n.mock, "/api/v1/status") >= 1);
+        check_http_warmup_view(&a);
+        check_http_warmup_repoll(&a, &n);
+    }
+    view_cache_close(&a);
+    node_stop(&n);
+}
+
 #define BOOT_FIX TMP "/auto boot"
 #if defined(_WIN32)
 #define BOOT_IMAGE "z23.exe"
@@ -6014,7 +6079,7 @@ static void sse_stream_test(struct zw_sse *s, platform_socket_t listener)
     CHECK("SSE shows live boot progress in the model within 250 ms",
           sent == (int)sizeof(warm) - 1 && status && zw_sse_connected(s) &&
           zw_display_connection(&m) == ZW_CONN_WARMING &&
-          !strcmp(label, "Starting Z23 node: Loading block index (65%)"));
+          !strcmp(label, "Starting Z23: Loading block index (65%)"));
     const char live[] = SSE_READY SSE_CHAIN SSE_WALLET SSE_TX;
     sent = platform_socket_send(peer, live, sizeof(live) - 1);
     unsigned refresh = sse_await(s, &m, 15);
@@ -6072,6 +6137,7 @@ int test_z23wallet(void)
     g_fail = 0;
     test_sse_parser();
     test_sse_socket();
+    test_http_warmup();
     zw_faucet_test_units();
     zw_faucet_test_options();
     test_ironwood_connection_banners();

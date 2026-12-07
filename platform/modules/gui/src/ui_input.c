@@ -190,6 +190,8 @@ static bool guisp_pointer_path(const struct gui_tree *t, uint16_t i, int32_t x, 
         if (parent == GUI_NONE) break;
         if (t->nodes[parent].kind == GUI_SPLIT &&
             !gui_rect_contains(t->nodes[i].frame, x, y)) return false;
+        if (gui_node_scrolls(&t->nodes[parent]) &&
+            !gui_rect_contains(t->nodes[parent].frame, x, y)) return false;
         i = parent;
     }
     return true;
@@ -269,12 +271,15 @@ bool gui_ui_context_press(const struct gui_ui *ui, const struct gui_event *ev, c
            gui_rect_contains(t->nodes[at].frame, ev->button.x, ev->button.y);
 }
 
-static int hit_test(const struct gui_ui *ui, int32_t x, int32_t y)
+static int hit_test(const struct gui_ui *ui, int32_t x, int32_t y, bool wheel)
 {
     const struct gui_tree *t = ui->tree;
     int dialog = open_dialog(t), found = -1;
     for (uint16_t i = 0; i < t->count; i++) {
-        if (guisp_available(t, i, dialog) && guisp_pointer_target(ui, i, x, y))
+        const struct gui_node *n = &t->nodes[i];
+        bool viewport = wheel && gui_node_scrolls(n) && gui_rect_contains(n->frame, x, y) &&
+                        guisp_pointer_path(t, i, x, y);
+        if (guisp_available(t, i, dialog) && (viewport || guisp_pointer_target(ui, i, x, y)))
             found = i;
     }
     return found;
@@ -405,20 +410,41 @@ static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_act
     return k == GUI_KEY_ENTER && fire_default(ui, out);
 }
 
-static void on_move(struct gui_ui *ui, int32_t x, int32_t y)
+static void update_hover(struct gui_ui *ui, int32_t x, int32_t y)
 {
     ui->last_mx = x;
     ui->last_my = y;
-    int h = hit_test(ui, x, y);
+    int h = hit_test(ui, x, y, false);
     const char *id = h >= 0 ? ui->tree->nodes[h].id : "";
     if (strcmp(id, ui->hover)) {
         gui_ui_mark_node(ui, ui->hover);
         snprintf(ui->hover, sizeof(ui->hover), "%s", id);
         gui_ui_mark_node(ui, id);
     }
+}
+
+static void on_move(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    update_hover(ui, x, y);
     int p = gui_tree_find(ui->tree, ui->pressed);
     if (p >= 0 && ui->tree->nodes[p].kind == GUI_INPUT)
         gui_ui_input_click(ui, &ui->tree->nodes[p], x, true);
+}
+
+static void on_wheel(struct gui_ui *ui, const struct gui_event *ev)
+{
+    int at = hit_test(ui, ev->wheel.x, ev->wheel.y, true);
+    if (at < 0) return;
+    struct gui_node *n = &ui->tree->nodes[at];
+    if (n->kind == GUI_TABLE) {
+        gui_ui_table_wheel(ui, n, ev->wheel.dy);
+        return;
+    }
+    while (!gui_node_scrolls(n)) {
+        if (n->parent == GUI_NONE || n->kind == GUI_DIALOG) return;
+        n = &ui->tree->nodes[n->parent];
+    }
+    if (gui_ui_scroll_wheel(ui, n, ev->wheel.dy)) update_hover(ui, ev->wheel.x, ev->wheel.y);
 }
 
 /* Right button: a table row asks for its context menu; outside an open
@@ -426,7 +452,7 @@ static void on_move(struct gui_ui *ui, int32_t x, int32_t y)
 static bool on_right_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_action *out)
 {
     if (!ev->button.down) return false;
-    int h = hit_test(ui, ev->button.x, ev->button.y), dialog = open_dialog(ui->tree);
+    int h = hit_test(ui, ev->button.x, ev->button.y, false), dialog = open_dialog(ui->tree);
     if (h < 0) return dialog >= 0 && gui_ui_is_popup(&ui->tree->nodes[dialog]) && fire(&ui->tree->nodes[dialog], out);
     struct gui_node *n = &ui->tree->nodes[h];
     if (n->kind != GUI_TABLE) return false;
@@ -474,7 +500,7 @@ static bool on_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_
     ui->last_my = ev->button.y;
     if (ev->button.button == 2) return on_right_button(ui, ev, out);
     if (ev->button.button != 1) return false;
-    int h = hit_test(ui, ev->button.x, ev->button.y);
+    int h = hit_test(ui, ev->button.x, ev->button.y, false);
     if (ev->button.down) return guisp_primary_down(ui, ev, out, h);
     int p = gui_tree_find(ui->tree, ui->pressed);
     ui->pressed[0] = 0;
@@ -503,12 +529,7 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
     case GUI_EV_TEXT: return guisp_text_event(ui, ev);
     case GUI_EV_MOUSE_MOVE: on_move(ui, ev->move.x, ev->move.y); return false;
     case GUI_EV_MOUSE_BUTTON: return on_button(ui, ev, out);
-    case GUI_EV_MOUSE_WHEEL: {
-        int h = hit_test(ui, ev->wheel.x, ev->wheel.y);
-        if (h >= 0 && ui->tree->nodes[h].kind == GUI_TABLE)
-            gui_ui_table_wheel(ui, &ui->tree->nodes[h], ev->wheel.dy);
-        return false;
-    }
+    case GUI_EV_MOUSE_WHEEL: on_wheel(ui, ev); return false;
     case GUI_EV_FOCUS:
         ui->win_focused = ev->focus.gained;
         if (!ev->focus.gained) {
@@ -529,7 +550,7 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
 
 enum gui_cursor gui_ui_cursor(const struct gui_ui *ui)
 {
-    int h = hit_test(ui, ui->last_mx, ui->last_my);
+    int h = hit_test(ui, ui->last_mx, ui->last_my, false);
     if (h < 0) return GUI_CURSOR_ARROW;
     switch (ui->tree->nodes[h].kind) {
     case GUI_INPUT: return GUI_CURSOR_IBEAM;

@@ -314,6 +314,13 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     enum hero_state hs = hero_state(m, now_s);
     if (hs == HERO_UNAVAILABLE) {
         gui_ui_set(ui, "home.private", DASH);
+        int percent = zw_display_progress(m);
+        if (percent >= 0) {
+            zw_publish_text(ui, "home.total", "Starting node (%d%%)", percent);
+            gui_ui_set(ui, "home.qualifier", "Your funds are safe. Your balance will appear automatically "
+                       "as soon as Z23 finishes starting.");
+            return;
+        }
         if (zw_display_connection(m) == ZW_CONN_ONLINE) {
             gui_ui_set(ui, "home.total", "Wallet balance unavailable");
             bool at_genesis = zw_ironwood_release2_chain(m) && m->chain.reports_genesis &&

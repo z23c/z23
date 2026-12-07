@@ -26,6 +26,7 @@ struct zw_worker {
     struct zw_receive_request receive_request;
     char check_transparent[36];
     uint32_t pending; /* bitmask of queries */
+    bool chain_has_sse;
     uint32_t gens[ZW_Q_FAUCET + 1], phrase_ticket;
     struct zw_phrase_job phrase;
     struct zw_faucet_job faucet;
@@ -111,6 +112,7 @@ static ZW_THREAD_MAIN worker_main(void *arg)
         while (!w->stop && !w->pending) zw_cond_wait(&w->cv, &w->mu, UINT32_MAX);
         if (w->stop) break;
         enum zw_query q = next_job(w);
+        w->rpc->chain_has_sse = w->chain_has_sse;
         uint32_t gen = w->gens[q];
         struct block_request block = {0};
         if (q == ZW_Q_NODE_BLOCK || q == ZW_Q_NODE_LOOKUP) block = w->blocks[q == ZW_Q_NODE_BLOCK];
@@ -253,6 +255,14 @@ bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation
     bool queued = enqueue_locked(w, q, generation);
     zw_mutex_unlock(&w->mu);
     return queued;
+}
+
+void zw_worker_enqueue_chain(struct zw_worker *w, uint32_t generation, bool has_sse)
+{
+    zw_mutex_lock(&w->mu);
+    w->chain_has_sse = has_sse;
+    (void)enqueue_locked(w, ZW_Q_CHAIN, generation);
+    zw_mutex_unlock(&w->mu);
 }
 
 void zw_worker_enqueue_sample(struct zw_worker *w, uint32_t generation, uint32_t ticket, int64_t height)

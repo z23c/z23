@@ -249,6 +249,33 @@ enum zw_err zw_http_public(const struct sockaddr_in *addr, const char *request, 
     return e;
 }
 
+void zw_http_warmup(struct zw_rpc *rpc, struct zw_result *out)
+{
+    uint16_t port = rpc->ep.port;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    char request[96];
+    snprintf(request, sizeof(request), "GET /api/v1/status HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n", (unsigned)port);
+    struct zw_buf raw = {0};
+    uint64_t deadline = zw_monotonic_ms() + 1000;
+    if (zw_http_public(&addr, request, 8192, deadline, rpc->cancel, &raw) == ZW_OK) {
+        int status;
+        char *body = zw_http_reply_body(raw.data, &raw.len, &status);
+        struct json_value v = {0};
+        if (body && status == 503 && json_read(&v, body, raw.len)) {
+            const struct json_value *pct = json_get(&v, "progress_pct");
+            const char *phase = json_get_str(json_get(&v, "phase"));
+            if (*phase && pct && pct->type == JSON_INT && pct->val.i >= 0 && pct->val.i <= 100) {
+                out->warmup_progress = (int)pct->val.i;
+                zw_copy(out->warmup_phase, sizeof(out->warmup_phase), phase);
+            }
+        }
+        json_free(&v);
+    }
+    zw_buf_free(&raw);
+}
+
 enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t len,
                          struct zw_buf *reply, uint32_t deadline_ms, int *http_status,
                          atomic_int *phase, struct zw_cancel *cancel)

@@ -375,6 +375,7 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
 
 static enum gui_style status_icon(const struct zw_model *m)
 {
+    if (zw_display_progress(m) >= 0) return GS_ICON_WARN;
     if (m->sse_fields & ZW_SSE_STATUS)
         return !m->sse_serving || m->sse_peers == 0 ? GS_ICON_WARN : GS_ICON_OK;
     if (m->conn != ZW_CONN_ONLINE)
@@ -464,7 +465,11 @@ static const char *offline_label(const struct zw_model *m)
 
 static void status_label(const struct zw_model *m, int64_t now_s, char *buf, size_t cap)
 {
-    if (zw_live_warmup(m, buf, cap)) return;
+    int percent = zw_display_progress(m);
+    if (percent >= 0) {
+        snprintf(buf, cap, "Starting node \xC2\xB7 %d%%", percent);
+        return;
+    }
     if (zw_display_connection(m) != ZW_CONN_ONLINE) { zw_copy(buf, cap, offline_label(m)); return; }
     if (m->node_busy) { zw_copy(buf, cap, zw_node_busy_text); return; }
     if (!m->have_chain) { zw_copy(buf, cap, "Connected"); return; }
@@ -504,8 +509,8 @@ void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s
     zw_shell_publish(m, ui, now_s);
     zw_connect_text(m, t, sizeof(t));
     gui_ui_set(ui, "connect.text", t);
-    int percent = zw_display_progress(m);
-    if (zw_display_connection(m) == ZW_CONN_WARMING && percent >= 0)
+    int percent = zw_connect_progress(m);
+    if (percent >= 0)
         zw_publish_text(ui, "connect.progress", "%d", percent * 10);
     else gui_ui_set(ui, "connect.progress", "");
     zw_home_publish(m, ui, now_s);

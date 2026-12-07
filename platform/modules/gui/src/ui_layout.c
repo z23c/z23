@@ -351,10 +351,46 @@ static void measure(struct gui_ui *ui, uint16_t i, int32_t avail_w)
 
 static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr);
 
+bool gui_node_scrolls(const struct gui_node *n)
+{
+    return (n->flags & GUI_F_SCROLL_Y) && n->dir == GUI_COL && n->kind == GUI_BOX;
+}
+
+struct gui_scroll_state *gui_ui_scroll_find(struct gui_ui *ui, const char *id)
+{
+    if (!id[0]) return NULL;
+    for (size_t i = 0; i < GUI_MAX_SCROLLS; i++)
+        if (!strcmp(ui->scrolls[i].id, id)) return &ui->scrolls[i];
+    return NULL;
+}
+
+static struct gui_scroll_state *scroll_state(struct gui_ui *ui, const struct gui_node *n)
+{
+    struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
+    if (s || !n->id[0]) return s;
+    for (size_t i = 0; i < GUI_MAX_SCROLLS; i++) {
+        s = &ui->scrolls[i];
+        if (s->id[0]) continue;
+        memcpy(s->id, n->id, sizeof(s->id));
+        return s;
+    }
+    return NULL;
+}
+
+static void scroll_sweep(struct gui_ui *ui)
+{
+    for (size_t i = 0; i < GUI_MAX_SCROLLS; i++) {
+        struct gui_scroll_state *s = &ui->scrolls[i];
+        if (!s->id[0]) continue;
+        int at = gui_tree_find(ui->tree, s->id);
+        if (at < 0 || !gui_node_scrolls(&ui->tree->nodes[at])) *s = (struct gui_scroll_state){0};
+    }
+}
+
 struct flow {
     struct gui_rect in;
     int32_t gap, extra, grow_sum, given, seen_grow, pos;
-    bool col;
+    bool col, natural;
 };
 
 static void flow_totals(const struct gui_ui *ui, const struct gui_node *n, struct flow *f)
@@ -375,7 +411,7 @@ static void flow_totals(const struct gui_ui *ui, const struct gui_node *n, struc
 /* Main-axis size of one child: its natural size, or its share of the slack. */
 static int32_t main_size(struct flow *f, const struct gui_node *ch)
 {
-    if (ch->grow <= 0) return f->col ? ch->nat_h : ch->nat_w;
+    if (f->natural || ch->grow <= 0) return f->col ? ch->nat_h : ch->nat_w;
     f->seen_grow += ch->grow;
     int32_t share = f->seen_grow == f->grow_sum ? f->extra - f->given
                                                 : (int32_t)((int64_t)f->extra * ch->grow / f->grow_sum);
@@ -404,6 +440,41 @@ static struct gui_rect child_rect(const struct gui_node *n, const struct gui_nod
                   : (struct gui_rect){ f->pos, layout_pos((int64_t)f->in.y + off), main, cross };
 }
 
+static int32_t scroll_child_height(struct gui_ui *ui, const struct gui_node *n, uint16_t child, int32_t width)
+{
+    struct gui_node *ch = &ui->tree->nodes[child];
+    if (ch->kind != GUI_TEXT || !(ch->flags & GUI_F_WRAP)) return ch->nat_h;
+    int32_t w = ch->nat_w, h = ch->nat_h;
+    measure(ui, child, cross_size(n, ch, true, width));
+    int32_t wrapped = ch->nat_h;
+    ch->nat_w = w;
+    ch->nat_h = h;
+    return wrapped;
+}
+
+static void scroll_flow(struct gui_ui *ui, const struct gui_node *n, struct flow *f, int32_t pad)
+{
+    int64_t content = 2 * (int64_t)pad;
+    int32_t count = 0;
+    for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
+        if (!visible(&ui->tree->nodes[c])) continue;
+        content += scroll_child_height(ui, n, c, f->in.w);
+        count++;
+    }
+    if (count > 1) content += (int64_t)f->gap * (count - 1);
+    int32_t height = layout_size(content);
+    int32_t max_offset = layout_size((int64_t)height - n->frame.h);
+    f->natural = max_offset > 0;
+    struct gui_scroll_state *s = scroll_state(ui, n);
+    if (!s) return;
+    s->content_h = height;
+    if (s->offset > max_offset || !max_offset) {
+        s->offset = max_offset;
+        s->wheel_fraction = 0;
+    }
+    f->in.y = layout_pos((int64_t)f->in.y - s->offset);
+}
+
 /* Distribute main-axis space and place children. */
 static void arrange_children(struct gui_ui *ui, struct gui_node *n,
                              struct gui_rect box, int32_t top_inset)
@@ -413,7 +484,8 @@ static void arrange_children(struct gui_ui *ui, struct gui_node *n,
                               layout_size((int64_t)box.w - 2 * (int64_t)pad),
                               layout_size((int64_t)box.h - 2 * (int64_t)pad - top_inset) },
                       .gap = gui_px(ui, n->gap), .col = n->dir == GUI_COL };
-    flow_totals(ui, n, &f);
+    if (gui_node_scrolls(n)) scroll_flow(ui, n, &f, pad);
+    if (!f.natural) flow_totals(ui, n, &f);
     f.pos = f.col ? f.in.y : f.in.x;
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
         struct gui_node *ch = &ui->tree->nodes[c];
@@ -428,6 +500,24 @@ static void arrange_children(struct gui_ui *ui, struct gui_node *n,
         arrange(ui, c, fr);
         f.pos = layout_pos((int64_t)f.pos + main + f.gap);
     }
+}
+
+bool gui_ui_scroll_wheel(struct gui_ui *ui, struct gui_node *n, float dy)
+{
+    struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
+    if (!s || !isfinite(dy) || s->content_h <= n->frame.h) return false;
+    int32_t limit = s->content_h - n->frame.h;
+    double value = s->offset + s->wheel_fraction - (double)dy * gui_px(ui, 48);
+    if (value < 0) value = 0;
+    if (value > limit) value = limit;
+    int32_t offset = (int32_t)round(value);
+    s->wheel_fraction = value - offset;
+    if (offset == s->offset) return false;
+    s->offset = offset;
+    /* Only the viewport's layout and pixels change on a wheel event. */
+    arrange_children(ui, n, n->frame, 0);
+    gui_ui_mark_rect(ui, n->frame);
+    return true;
 }
 
 static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr)
@@ -531,6 +621,7 @@ void gui_ui_layout(struct gui_ui *ui, int32_t w, int32_t h)
     ui->w = w;
     ui->h = h;
     gui_split_sync(ui);
+    scroll_sweep(ui);
     if (t->root == GUI_NONE) { gui_split_revalidate(ui); return; }
     measure(ui, t->root, w);
     arrange(ui, t->root, (struct gui_rect){ 0, 0, w, h });

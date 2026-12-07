@@ -13,10 +13,13 @@
 #define DASH "\xE2\x80\x94"
 #define ELLIPSIS "\xE2\x80\xA6"
 
-bool zw_live_warmup(const struct zw_model *m, char *buf, size_t cap)
+static bool live_warmup(const struct zw_model *m, char *buf, size_t cap)
 {
-    if (!(m->sse_fields & ZW_SSE_STATUS) || m->sse_serving) return false;
-    snprintf(buf, cap, "Starting Z23 node: %s (%d%%)", m->sse_phase, m->sse_percent);
+    int percent = zw_display_progress(m);
+    if (percent < 0) return false;
+    const char *phase = m->sse_fields & ZW_SSE_STATUS ? m->sse_phase : m->warm_phase;
+    if (*phase) snprintf(buf, cap, "Starting Z23: %s (%d%%)", phase, percent);
+    else snprintf(buf, cap, "Starting node (%d%%)", percent);
     return true;
 }
 
@@ -84,7 +87,7 @@ const char zw_node_busy_text[] = "Node is busy" ELLIPSIS " retrying";
 
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 {
-    if (zw_live_warmup(m, buf, cap)) return;
+    if (live_warmup(m, buf, cap)) return;
     if (m->auto_boot_warming) { zw_copy(buf, cap, ZW_AUTOBOOT_STATUS); return; }
     switch (m->conn) {
     case ZW_CONN_STARTING: snprintf(buf, cap, "Looking for your node" ELLIPSIS); break;
@@ -106,14 +109,17 @@ void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
 {
     enum zw_conn conn = zw_display_connection(m);
+    bool live = zw_display_progress(m) >= 0;
     zw_box_inset(t, "c_card", GUI_COL, GS_CARD, 16, 12);
     gui_text_bind(t, "c_text", GS_BODY, "connect.text");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    if (conn == ZW_CONN_WARMING && zw_display_progress(m) >= 0) gui_progress(t, "c_progress", "connect.progress");
+    if (zw_connect_progress(m) >= 0) gui_progress(t, "c_progress", "connect.progress");
     if (conn != ZW_CONN_STARTING && !m->auto_boot_warming) {
         zw_body_row(t, "c_btns", 8);
-        gui_button(t, "c_retry", GS_BUTTON_PRIMARY, "Try again", "connect.retry");
-        gui_flag(t, GUI_F_DEFAULT);
+        if (!live) {
+            gui_button(t, "c_retry", GS_BUTTON_PRIMARY, "Try again", "connect.retry");
+            gui_flag(t, GUI_F_DEFAULT);
+        }
         gui_button(t, "c_copy", GS_BUTTON, "Copy details", "connect.copy");
         if (m->requested == ZW_PROFILE_RELEASE2 || m->requested == ZW_PROFILE_TESTNET)
             gui_button(t, "c_connection", GS_BUTTON, "Wallet connection", "connection.open");

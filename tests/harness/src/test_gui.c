@@ -501,6 +501,78 @@ static bool src_cell(void *c, size_t r, size_t col, char *b, size_t cap, enum gu
 static size_t g_sorted_col = 99;
 static void src_sort(void *c, size_t col, bool desc) { (void)c; (void)desc; g_sorted_col = col; }
 
+static void scroll_tree(struct gui_tree *t)
+{
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_spacer(t, 0);
+    gui_attr(t, GUI_A_H, 20);
+    gui_box(t, "viewport", GUI_COL, GS_PAGE);
+    gui_attr(t, GUI_A_H, 90);
+    gui_attr(t, GUI_A_PAD, 2);
+    gui_attr(t, GUI_A_GAP, 4);
+    gui_flag(t, GUI_F_SCROLL_Y);
+    const char *ids[] = {"first", "second", "third"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        gui_button(t, ids[i], GS_BUTTON, ids[i], ids[i]);
+        gui_attr(t, GUI_A_H, 44);
+        gui_attr(t, GUI_A_GROW, 1);
+    }
+    gui_end(t);
+    gui_end(t);
+    CHECK("scroll tree builds", gui_tree_end(t, NULL, 0));
+}
+
+static bool scroll_click(struct gui_ui *ui, int32_t x, int32_t y, struct gui_action *act)
+{
+    struct gui_event e = {.type = GUI_EV_MOUSE_BUTTON, .button = {.x = x, .y = y, .button = 1, .down = true}};
+    (void)gui_ui_event(ui, &e, act);
+    e.button.down = false;
+    return gui_ui_event(ui, &e, act);
+}
+
+static void check_scroll_hits(struct gui_ui *ui)
+{
+    struct gui_action act;
+    struct gui_event move = {.type = GUI_EV_MOUSE_MOVE, .move = {.x = 10, .y = 10}};
+    gui_ui_event(ui, &move, &act);
+    CHECK("scrolled-out button cannot take hover or click",
+          !ui->hover[0] && !scroll_click(ui, 10, 10, &act));
+    move.move.y = 85;
+    gui_ui_event(ui, &move, &act);
+    CHECK("scrolled-in button takes hover and click at its shifted position",
+          !strcmp(ui->hover, "third") && scroll_click(ui, 10, 85, &act) && !strcmp(act.name, "third"));
+}
+
+static void test_vertical_scroll(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    scroll_tree(t);
+    gui_ui_layout(ui, 240, 200);
+    struct gui_scroll_state *scroll = gui_ui_scroll_find(ui, "viewport");
+    const struct gui_node *third = &t->nodes[gui_tree_find(t, "third")];
+    CHECK("scroll content includes natural heights of growers, gaps and padding",
+          scroll && scroll->content_h == 144 && third->frame.h == 44 && third->frame.y == 118);
+    if (scroll) {
+        struct gui_event w = {.type = GUI_EV_MOUSE_WHEEL, .wheel = {232, 60, 0, -1}};
+        struct gui_action act;
+        gui_ui_event(ui, &w, &act);
+        CHECK("one notch over empty viewport space shifts content by 48 pixels",
+              scroll->offset == 48 && third->frame.y == 70);
+        check_scroll_hits(ui);
+        gui_ui_event(ui, &w, &act);
+        CHECK("wheel down clamps at the bottom", scroll->offset == 54);
+        w.wheel = (typeof(w.wheel)){10, 85, 0, 1};
+        gui_ui_event(ui, &w, &act);
+        CHECK("wheel up over a child scrolls its container", scroll->offset == 6);
+        gui_ui_event(ui, &w, &act);
+        CHECK("wheel up clamps at the top", scroll->offset == 0 && third->frame.y == 118);
+    }
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
 static void test_wheel_notch(void)
 {
     struct gui_tree *t = gui_tree_new();
@@ -1805,6 +1877,7 @@ int test_gui(void)
     g_fail += gui_split_tests();
     test_windows_crlf_and_focus_reset();
     test_word_delete_and_popup_nav();
+    test_vertical_scroll();
     test_wheel_notch();
     test_wheel_small();
     test_cocoa_auto();

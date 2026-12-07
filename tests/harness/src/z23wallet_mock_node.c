@@ -392,6 +392,19 @@ static void count_call(struct zw_mock *m, const char *method)
     pthread_mutex_unlock(&m->mu);
 }
 
+static bool reply_api_status(struct zw_mock *m, platform_socket_t c, const char *req)
+{
+    const char get[] = "GET /api/v1/status HTTP/1.1\r\n";
+    if (strncmp(req, get, sizeof(get) - 1)) return false;
+    count_call(m, "/api/v1/status");
+    char path[900], body[8192];
+    snprintf(path, sizeof(path), "%s/_api_status.json", m->dir);
+    if (strstr(req, "Authorization:")) send_reply(c, 400, "");
+    else if (read_file(path, body, sizeof(body))) send_reply(c, 503, body);
+    else send_reply(c, 404, "");
+    return true;
+}
+
 static void serve_one(struct zw_mock *m, platform_socket_t c)
 {
     char req[16384]; /* a send with three memos is about 4 KiB */
@@ -415,6 +428,7 @@ static void serve_one(struct zw_mock *m, platform_socket_t c)
     char *body = strstr(req, "\r\n\r\n");
     if (body && strlen(m->seen) + strlen(body) < SEEN_CAP) strcat(m->seen, body + 4);
     pthread_mutex_unlock(&m->mu);
+    if (reply_api_status(m, c, req)) return;
     if (!authorized(m, req)) { send_reply(c, 401, ""); return; }
     const char *mk = strstr(req, "\"method\":\"");
     char method[64] = "";

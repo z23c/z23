@@ -314,6 +314,12 @@ static HCURSOR cursor_handle(enum gui_cursor c)
     return cache[idx];
 }
 
+static void set_client_cursor(const struct w32 *s)
+{
+    HCURSOR cursor = s->mouse_mode == GUI_MOUSE_NORMAL ? cursor_handle(s->cursor) : NULL;
+    if (GetCursor() != cursor) SetCursor(cursor);
+}
+
 static HBRUSH bg_brush_of(struct w32 *s, uint32_t bg)
 {
     if (!s->bg_brush || s->bg_color != bg) {
@@ -329,6 +335,9 @@ static HBRUSH bg_brush_of(struct w32 *s, uint32_t bg)
  * background instead of leaving whatever the window held. */
 static void on_paint(struct gui_window *w, HWND h)
 {
+    /* The modal timer coalesces resize events. If Windows needs pixels first,
+     * give the app the latest geometry before blitting the old frame. */
+    if (st(w)->modal && w->geometry_pending) gui_live_tick(w);
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     if (w->surface == GUI_SURFACE_CPU) {
@@ -429,7 +438,7 @@ static LRESULT win_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
     case WM_GETMINMAXINFO: on_minmax(w, h, lp); return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) != HTCLIENT) break;
-        SetCursor(st(w)->mouse_mode == GUI_MOUSE_NORMAL ? cursor_handle(st(w)->cursor) : NULL);
+        set_client_cursor(st(w));
         return TRUE;
     case WM_CAPTURECHANGED:
         if (!st(w)->releasing_capture && (HWND)lp != h) cancel_buttons(w);
@@ -736,7 +745,7 @@ static void w32_cursor(struct gui_window *w, enum gui_cursor c)
     RECT rc;
     if (GetCursorPos(&pt) && WindowFromPoint(pt) == s->hwnd &&
         ScreenToClient(s->hwnd, &pt) && GetClientRect(s->hwnd, &rc) && PtInRect(&rc, pt))
-        SetCursor(cursor_handle(c));
+        set_client_cursor(s);
 }
 
 static bool w32_mouse_mode(struct gui_window *w, enum gui_mouse_mode m)

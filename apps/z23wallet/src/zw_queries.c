@@ -376,6 +376,9 @@ static enum zw_err simple_query(struct zw_rpc *r, enum zw_query q, struct zw_res
         zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
     }
     json_free(&v);
+    if (q == ZW_Q_CHAIN && e == ZW_ERR_RPC && out->rpc.code == RPC_WARMING &&
+        r->ep.profile == ZW_PROFILE_Z23 && r->ep.port && !r->chain_has_sse)
+        zw_http_warmup(r, out);
     return e;
 }
 
@@ -397,6 +400,8 @@ void zw_result_release(struct zw_result *r)
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out)
 {
     out->kind = q;
+    out->warmup_progress = -1;
+    out->warmup_phase[0] = 0;
     enum zw_err e;
     switch (q) {
     case ZW_Q_CHAIN:

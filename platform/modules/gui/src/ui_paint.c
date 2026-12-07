@@ -357,10 +357,35 @@ static void guisp_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_nod
     gui_fill_rect(s, p.divider, GUI_SPLIT_INK);
 }
 
+static void paint_scrollbar(struct gui_ui *ui, struct gui_surface *s, struct gui_rect track,
+                            const struct gui_scroll_state *scroll)
+{
+    int32_t w = gui_px(ui, 6);
+    if (track.w < w || track.h <= 0) return;
+    track.x += track.w - w;
+    track.w = w;
+    int32_t thumb_h = (int32_t)((int64_t)track.h * track.h / scroll->content_h);
+    int32_t min_h = gui_px(ui, 16);
+    if (thumb_h < min_h) thumb_h = min_h < track.h ? min_h : track.h;
+    int32_t top = (int32_t)((int64_t)(track.h - thumb_h) * scroll->offset /
+                            (scroll->content_h - track.h));
+    gui_fill_round_rect(s, track, w / 2, RGB(0x22, 0x2a, 0x25));
+    gui_fill_round_rect(s, (struct gui_rect){track.x, track.y + top, w, thumb_h},
+                        w / 2, RGB(0x3a, 0x47, 0x3f));
+}
+
 static void paint_box(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
 {
     paint_box_panel(ui, s, n);
+    bool clipped = gui_node_scrolls(n);
+    const struct gui_scroll_state *scroll = clipped ? gui_ui_scroll_find(ui, n->id) : NULL;
+    if (scroll && scroll->content_h <= n->frame.h) clipped = false;
+    if (clipped && !gui_clip_push(s, n->frame)) return;
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) paint_node(ui, s, c);
+    if (clipped) {
+        if (scroll) paint_scrollbar(ui, s, n->frame, scroll);
+        gui_clip_pop(s);
+    }
 }
 
 static bool paint_node_visible(const struct gui_surface *s, const struct gui_node *n)
