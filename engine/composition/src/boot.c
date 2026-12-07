@@ -16,6 +16,7 @@
 #include "config/boot_cursor_state.h"
 #include "config/boot_datadir_lock.h"
 #include "config/boot_internal.h"
+#include "config/boot_rpc_retry.h"
 #include "config/boot_wallet_pending_restore.h"
 #include "config/boot_wallet_cutover_replay.h"
 #include "config/boot_wallet_cutover_publish.h"
@@ -452,8 +453,6 @@ static bool boot_step_select_chain_and_datadir(struct app_context *ctx)
                  ctx->datadir);
         signal_handler_set_crash_log(crash_path);
     }
-    /* Acquire data directory lock — prevents two instances from
-     * corrupting SQLite / LevelDB by writing concurrently. */
     if (!boot_datadir_lock_acquire(ctx->datadir))
         return false;
     boot_stage_advance_to(BOOT_STAGE_DATADIR_LOCKED);
@@ -1145,19 +1144,15 @@ struct boot_seq {
  * unclean-shutdown probe, disk/IBD guards, crypto + chain state. */
 static bool boot_seq_prologue(struct app_context *ctx, struct boot_seq *s)
 {
-    /* ── Move 5 boot checklist: prologue steps ───────────────────
-     * Each step is a named static above. Failing steps return false
-     * and the process exits non-zero — never partial-init state. */
     int64_t t_sub = s->t_boot_start;
     if (!boot_step_init_observability())
         return false;
-    /* Register the declarative boot-stage boundary records before any
-     * sysinit_run_stage() call below advances the stage machine. */
     boot_sysinit_register_all();
     t_sub = boot_submark("prologue.observability", t_sub);
     if (!boot_ballot_catalog_consent(ctx) ||
         !boot_step_select_chain_and_datadir(ctx) || !boot_ballot_catalog_load(ctx))
         return false;
+    boot_rpc_http_start_early(ctx, &g_rpc_table);
     t_sub = boot_submark("prologue.select_chain", t_sub);
     if (!ctx->mint_anchor && !ctx->ratify_mint_anchor &&
         !ctx->export_consensus_bundle && !ctx->verify_consensus_bundle &&
@@ -1170,8 +1165,6 @@ static bool boot_seq_prologue(struct app_context *ctx, struct boot_seq *s)
     s->params = params;
     boot_postmortem_start(ctx->datadir);
     boot_shutdown_marker_detect_unclean(ctx->datadir);
-    /* Tier-2 fast restart: arm node_db_open's quick_check-skip probe BEFORE
-     * node.db opens (consumes the binding detect_unclean just cached). */
     boot_fast_restart_arm_quick_check_skip_probe();
     t_sub = boot_submark("prologue.postmortem_probe", t_sub);
     boot_step_start_disk_and_ibd_guards(ctx->datadir);
@@ -1179,9 +1172,6 @@ static bool boot_seq_prologue(struct app_context *ctx, struct boot_seq *s)
     if (!boot_step_init_crypto_and_state(ctx, params))
         return false;
     t_sub = boot_submark("prologue.crypto_state", t_sub);
-    /* Timing only: the boot prologue (observability, chain/datadir select,
-     * postmortem, unclean-shutdown detect, disk/IBD guards, crypto+state
-     * init) as a named phase. */
     boot_topmark("prologue", s->t_boot_start);
     return true;
 }
@@ -1193,6 +1183,7 @@ static void (*boot_test_after_node_db_open)(sqlite3 *);
 /* Open and migrate node.db, then start the DB service. */
 static bool boot_seq_open_node_db(struct app_context *ctx)
 {
+    set_rpc_warmup_status("Opening database");
     boot_stale_locks_preflight(ctx->datadir);
     int64_t t_phase = boot_clock_ms();
     boot_node_db_open_step_begin();  /* see boot_node_db_gate.c */
@@ -1476,6 +1467,7 @@ static void boot_wallet_mint_first_keypool(struct app_context *ctx)
 /* Wallet identity, persistence and the WALLET_LOADED boundary. */
 static bool boot_seq_load_wallet(struct app_context *ctx, struct boot_seq *s)
 {
+    set_rpc_warmup_status("Loading wallet");
     if (!boot_wallet_identity_ensure(&g_node_db, s->params->consensus.hashGenesisBlock.data, app_operator_lane_name(ctx->operator_lane))) return false;
     /* Initialize wallet AFTER node.db is open (g_node_db.open=true) and
      * BEFORE the block index load below — the latter is the only
@@ -1517,8 +1509,9 @@ static bool boot_seq_load_wallet(struct app_context *ctx, struct boot_seq *s)
     boot_wallet_mint_first_keypool(ctx);
     printf("Wallet has %zu keys.\n", g_wallet.keystore.num_keys);
     boot_topmark("wallet_load", t_phase);
-    /* WALLET_LOADED: keys read + canary passed, or a keypool was generated. */
     struct zcl_result wr = sysinit_run_stage(BOOT_STAGE_WALLET_LOADED, ctx);
+    if (wr.ok && g_svc.params_thread_started && !atomic_load(&g_params_loaded))
+        set_rpc_warmup_status("Loading Sapling parameters");
     return wr.ok;
 }
 
@@ -3395,6 +3388,7 @@ static bool boot_recover_wallet_projection(void)
 
 static bool boot_seq_start_services(struct app_context *ctx, struct boot_seq *s)
 {
+    set_rpc_warmup_status("Starting services");
     boot_step_backfill_shielded_if_needed(ctx, s->tip);
     /* -mint-anchor is a one-shot offline reducer driver. app_init has already
      * opened storage, restored chain/index state, applied the genesis reset and
@@ -3441,7 +3435,6 @@ static bool boot_seq_start_services(struct app_context *ctx, struct boot_seq *s)
     boot_topmark("p2p_services_start", t_phase);
     boot_topmark("total", s->t_boot_start);
     boot_flight_recorder_finish(&g_node_db);
-    /* Per-scanner O(delta) row counts, next to the timing (see util/boot_scan.h). */
     boot_scan_log_summary("boot-complete");
     if (svc_ok) {
         /* SERVICES_RUNNING boundary: background maintenance services
@@ -3500,10 +3493,6 @@ static bool boot_retry_old_cutover(struct app_context *ctx, struct boot_seq *seq
     return false;
 }
 
-/* Bring the node up: eleven ordered phases, stopping at the first failure.
- * The one-shot verbs (-backfill-nullifiers, -backfill-zslp) finish the boot
- * before services and set boot_seq::done. */
-
 static bool boot_pending_finish(struct app_context *ctx, struct boot_seq *seq,
                                 const struct wallet_cutover_binding *binding)
 {
@@ -3525,7 +3514,9 @@ static bool boot_pending_finish(struct app_context *ctx, struct boot_seq *seq,
 static bool boot_seq_load_chain(struct app_context *ctx, struct boot_seq *seq)
 {
     if (!boot_seq_open_coins_state(ctx, seq)) return false;
+    set_rpc_warmup_status("Loading block index");
     if (!boot_seq_load_block_index(ctx, seq)) return false;
+    set_rpc_warmup_status("Restoring chain state");
     boot_blocktree_cleanup_after_verified(ctx->datadir);
     if (!flysync_island_boot_after_index(ctx, &g_state)) return false;
     if (!boot_seq_reconcile_chain_state(ctx, seq)) return false;
@@ -3539,13 +3530,11 @@ static bool boot_seq_load_chain(struct app_context *ctx, struct boot_seq *seq)
     return boot_seq_resolve_tip(ctx, seq);
 }
 
-bool app_init(struct app_context *ctx)
+static bool boot_init(struct app_context *ctx)
 {
     boot_projection_startup_reset();
     chain_restore_boot_snapshot_begin_boot();
     g_boot_app_ctx = ctx;
-    /* -onlynet=onion must bind BEFORE the first fetch or dial (the boot bundle
-     * fetch runs ahead of app_init_services). */
     netbase_set_onlynet_onion(ctx->onlynet_onion);
     struct boot_seq seq = {
         .t_boot_start = boot_clock_ms(),
@@ -3583,6 +3572,16 @@ bool app_init(struct app_context *ctx)
     if (bound != BOOT_BOUND_DISPATCH_UNARMED || !boot_seq_load_chain(ctx, &seq)) return false;
     if (seq.done) return true;
     return boot_seq_start_services(ctx, &seq);
+}
+
+bool app_init(struct app_context *ctx)
+{
+    if (boot_init(ctx))
+        return true;
+    boot_frontend_async_stop();
+    boot_rpc_retry_disarm(&g_svc.frontend_kernel);
+    boot_rpc_http_stop_if_running();
+    return false;
 }
 /* AS-safe SIGALRM backstop. app_shutdown_svc drives a per-stage stagewatch
  * (util/shutdown_stagewatch.h); a fired per-stage deadline lands here and the

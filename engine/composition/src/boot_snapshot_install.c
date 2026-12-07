@@ -408,7 +408,7 @@ void boot_snapshot_install_require_chain_context(
             "to the validated local header chain; REFUSING unbound state\n");
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                 "load_snapshot_at_own_height missing_main_state");
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 #endif
 }
 
@@ -421,7 +421,7 @@ void boot_snapshot_install_gate_boot(bool progress_open,
                 "snapshot journal cannot be verified; REFUSING to boot\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "progress_store_unavailable");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     bool pending = true;
     if (!boot_snapshot_install_marker_pending(progress_store_db(), &pending)) {
@@ -430,7 +430,7 @@ void boot_snapshot_install_gate_boot(bool progress_open,
                 "possibly partial state\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "snapshot_install_journal_read_failed");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     if (!pending)
         return;
@@ -445,7 +445,7 @@ void boot_snapshot_install_gate_boot(bool progress_open,
                 "fully verify before recovery can resume\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "snapshot_install_pending_loader_mismatch_or_invalid");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 }
 
@@ -470,6 +470,6 @@ void boot_snapshot_install_require_complete(void)
                 "journal; REFUSING normal boot\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "snapshot_install_loader_returned_pending");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 }

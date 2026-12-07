@@ -585,7 +585,9 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp, void *user_ctx)
 {
     (void)user_ctx;
-    return boot_agent_rest_auth_route(req, resp) ||
-        boot_agent_rest_events(req, resp) || boot_agent_rest_wallet(req, resp) ||
-        rest_dispatch(req, resp);
+    if (boot_agent_rest_events(req, resp) || boot_agent_rest_wallet(req, resp))
+        return true;
+    if (strcmp(req->path, API "/status") != 0 && rpc_is_in_warmup(NULL, 0))
+        return boot_agent_rest_error(resp, 503, "WARMUP", "Node startup is in progress");
+    return boot_agent_rest_auth_route(req, resp) || rest_dispatch(req, resp);
 }

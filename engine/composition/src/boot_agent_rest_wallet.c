@@ -40,14 +40,46 @@ static double snapshot_number(const struct json_value *value)
     return isfinite(number) && number > 0 ? number : 0.0;
 }
 
-static bool snapshot_status(struct json_value *out, bool serving, bool ibd,
-                            const struct json_value *chain)
+static int snapshot_warmup_progress(char *phase)
+{
+    static const struct { const char *name; int percent; } stages[] = {
+        {"Opening database", 5},
+        {"Loading wallet", 20},
+        {"Loading Sapling parameters", 40},
+        {"Loading block index", 65},
+        {"Restoring chain state", 85},
+        {"Starting services", 95},
+    };
+    bool visible = false;
+    for (char *p = phase; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126)
+            *p = ' ';
+        visible |= *p != ' ';
+    }
+    if (!visible)
+        memcpy(phase, "starting", sizeof("starting"));
+    for (size_t i = 0; i < sizeof(stages) / sizeof(*stages); ++i)
+        if (strcmp(phase, stages[i].name) == 0)
+            return stages[i].percent;
+    return 10;
+}
+
+bool boot_agent_rest_snapshot_status(struct json_value *out, char *warmup,
+                                     bool serving, bool ibd, const struct json_value *chain)
 {
     double progress = snapshot_number(json_get(chain, "verificationprogress"));
-    int64_t percent = serving ? (!ibd || progress >= 1.0 ? 100 : (int64_t)(progress * 100)) : 0;
-    json_set_object(out);
-    return json_push_kv_bool(out, "serving", serving) &&
-        json_push_kv_str(out, "phase", serving ? (ibd ? "syncing" : "ready") : "starting") &&
+    int percent = 0;
+    const char *phase = "starting";
+    if (warmup) {
+        percent = snapshot_warmup_progress(warmup);
+        phase = warmup;
+    } else if (serving) {
+        phase = ibd ? "syncing" : "ready";
+        percent = !ibd ? 100 : progress >= 0.99 ? 99 : (int)(progress * 100);
+    }
+    return json_push_kv_bool(out, "serving", serving && !warmup) &&
+        json_push_kv_str(out, "phase", phase) &&
         json_push_kv_int(out, "progress_pct", percent);
 }
 
@@ -55,8 +87,10 @@ static bool snapshot_chain(const struct rpc_http_rest_request *req, struct json_
                            const struct json_value *chain, bool ibd)
 {
     struct json_value peers = {0}, rate = {0};
-    (void)boot_agent_rest_snapshot_rpc(req, "getconnectioncount", &peers, JSON_INT);
-    (void)boot_agent_rest_snapshot_rpc(req, "getnetworksolps", &rate, JSON_INT);
+    if (chain->type == JSON_OBJ) {
+        (void)boot_agent_rest_snapshot_rpc(req, "getconnectioncount", &peers, JSON_INT);
+        (void)boot_agent_rest_snapshot_rpc(req, "getnetworksolps", &rate, JSON_INT);
+    }
     json_set_object(out);
     bool ok = json_push_kv_str(out, "chain", json_get_str(json_get(chain, "chain"))) &&
         json_push_kv_int(out, "blocks", snapshot_count(json_get(chain, "blocks"))) &&
@@ -105,12 +139,16 @@ bool boot_agent_rest_snapshot(const struct rpc_http_rest_request *req,
 {
     struct json_value chain = {0}, wallet = {0}, status = {0};
     struct json_value chain_view = {0}, wallet_view = {0};
-    bool chain_ready = boot_agent_rest_snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
+    char phase[256];
+    bool warming = rpc_is_in_warmup(phase, sizeof(phase));
+    bool chain_ready = !warming && boot_agent_rest_snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
     bool serving = chain_ready && (!include_wallet ||
         boot_agent_rest_snapshot_rpc(req, "getwalletinfo", &wallet, JSON_OBJ));
     bool ibd = !chain_ready || json_get_bool(json_get(&chain, "initialblockdownload"));
     json_set_object(out);
-    bool ok = snapshot_status(&status, serving, ibd, &chain) &&
+    json_set_object(&status);
+    bool ok = boot_agent_rest_snapshot_status(&status, warming ? phase : NULL,
+                                              serving, ibd, &chain) &&
         snapshot_chain(req, &chain_view, &chain, ibd) &&
         json_push_kv(out, "status", &status) &&
         json_push_kv(out, "chain", &chain_view) &&

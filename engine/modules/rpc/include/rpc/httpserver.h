@@ -104,6 +104,11 @@ void rpc_http_set_rest_handler(rpc_http_rest_handler_fn handler, void *user_ctx)
 bool rpc_http_start(const struct rpc_table *table, uint16_t port,
                      const char *rpc_user, const char *rpc_password,
                      const char *datadir);
+/* The boot owner serializes local start, deferred start and stop. */
+bool rpc_http_start_local(const struct rpc_table *table, uint16_t port,
+                         const char *rpc_user, const char *rpc_password,
+                         const char *datadir);
+void rpc_http_start_deferred(uint16_t port);
 void rpc_http_stop(void);
 bool rpc_http_is_running(void);
 

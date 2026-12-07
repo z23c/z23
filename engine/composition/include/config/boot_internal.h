@@ -462,6 +462,9 @@ bool boot_profile_has_onion(const struct app_context *ctx);
  * can cycle stop_all -> start_all over the REAL start/stop hooks in
  * isolation. Its start hook clears RPC warmup; its stop hook re-arms it. */
 struct zcl_service_spec boot_frontend_rpc_http_spec(struct boot_svc_ctx *svc);
+void boot_rpc_http_start_early(const struct app_context *app, struct rpc_table *table);
+void boot_rpc_http_stop_if_running(void);
+[[noreturn]] void boot_exit_failure(void);
 
 /* The optional zclassicd v2.1.2-beta6 bootstrap snapshot server
  * (engine/composition/src/boot_beta6_bootstrap.c). Its start hook is a no-op

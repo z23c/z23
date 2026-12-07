@@ -56,31 +56,36 @@ bool boot_agent_rest_access(const struct rpc_http_rest_request *req, struct json
     return ok;
 }
 
+static bool rest_status_chain(struct json_value *out, const struct json_value *chain)
+{
+    static const char *const keys[] = {"chain", "blocks", "headers", "initialblockdownload"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        const struct json_value *value = json_get(chain, keys[i]);
+        if (value && !json_push_kv(out, keys[i], value))
+            return false;
+    }
+    return true;
+}
+
 static bool rest_status(const struct rpc_http_rest_request *req,
                         struct rpc_http_rest_response *resp)
 {
-    static const char *const keys[] = {"chain", "blocks", "headers", "initialblockdownload"};
-    struct json_value params = {0}, chain = {0}, out = {0};
-    json_set_array(&params);
+    struct json_value chain = {0}, out = {0};
+    char phase[256];
+    bool warming = rpc_is_in_warmup(phase, sizeof(phase));
+    bool ready = !warming && boot_agent_rest_snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
+    bool ibd = !ready || json_get_bool(json_get(&chain, "initialblockdownload"));
     json_set_object(&out);
-    bool ready = req->rpc_table &&
-        rpc_table_execute(req->rpc_table, "getblockchaininfo", &params, &chain) &&
-        chain.type == JSON_OBJ;
     bool ok = boot_agent_rest_access(req, &out) &&
+        boot_agent_rest_snapshot_status(&out, warming ? phase : NULL, ready, ibd, &chain) &&
         json_push_kv_bool(&out, "ok", ready) &&
         json_push_kv_str(&out, "api_sock", req->unix_socket_path ? req->unix_socket_path : "");
-    for (size_t i = 0; ready && ok && i < sizeof(keys) / sizeof(*keys); i++) {
-        const struct json_value *value = json_get(&chain, keys[i]);
-        if (value)
-            ok = json_push_kv(&out, keys[i], value);
-    }
-    if (ok && !ready)
-        ok = json_push_kv_str(&out, "message", "Chain status unavailable. Retry after node warmup.");
+    ok = ok && (ready ? rest_status_chain(&out, &chain) :
+        json_push_kv_str(&out, "message", "Chain status unavailable. Retry after node warmup."));
     bool answered = ok ? boot_agent_rest_json(resp, ready ? 200 : 503, &out)
         : boot_agent_rest_error(resp, 500, "STATUS_FAILED", "Could not build node status");
     json_free(&out);
     json_free(&chain);
-    json_free(&params);
     return answered;
 }
 

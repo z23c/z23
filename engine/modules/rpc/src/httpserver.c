@@ -146,8 +146,8 @@ bool rpc_http_set_tls_bind(const char *address)
 }
 
 /* ── TLS state ────────────────────────────────────────────────────── */
-static SSL_CTX *g_tls_ctx = NULL;
-static platform_socket_t g_tls_listen_fd = PLATFORM_SOCKET_INVALID;
+static _Atomic(SSL_CTX *) g_tls_ctx = NULL;
+static _Atomic(platform_socket_t) g_tls_listen_fd = PLATFORM_SOCKET_INVALID;
 /* The TLS listener thread's own copy of g_tls_listen_fd; written just
  * before its spawn, never by rpc_http_stop. */
 static platform_socket_t g_tls_listen_thread_fd = PLATFORM_SOCKET_INVALID;
@@ -841,9 +841,9 @@ static bool rpc_http_setup_request_context(const struct rpc_table *table,
     return true;
 }
 
-bool rpc_http_start(const struct rpc_table *table, uint16_t port,
+static bool rpc_http_start_impl(const struct rpc_table *table, uint16_t port,
                      const char *rpc_user, const char *rpc_password,
-                     const char *datadir)
+                     const char *datadir, bool local_only)
 {
     if (rpc_http_already_started())
         return false;
@@ -858,6 +858,7 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     rpc_http_queue_start(queue_wait_ms);
     if (!rpc_http_setup_request_context(table, rpc_user, rpc_password, datadir))
         goto fail;
+    g_request_context.started_local = local_only;
     rpc_http_start_phase(&phase_timer, "queue_start");
     rpc_http_cap_start();
     rpc_http_auth_configure(rpc_user, rpc_password, datadir, port);
@@ -886,7 +887,8 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     }
     rpc_http_start_phase(&phase_timer, "metrics_setup");
 
-    rpc_http_start_optional_tls(port);
+    if (!local_only)
+        rpc_http_start_optional_tls(port);
     rpc_http_start_phase(&phase_timer, "tls_setup");
     if (g_request_context.rest_handler)
         rpc_loopback_listener_open_v6();
@@ -912,9 +914,10 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     thread_liveness_register(&g_rpc_listen_liveness, "zcl_rpc_listen", 0, 0);
     rpc_http_start_phase(&phase_timer, "listen_thread_spawn");
 
-    rpc_tls_spawn_listener();
-
-    rpc_http_auth_start_rotation();
+    if (!local_only) {
+        rpc_tls_spawn_listener();
+        rpc_http_auth_start_rotation();
+    }
     rpc_http_start_phase(&phase_timer, "tls_listener_and_rotation");
     (void)rpc_http_start_finish_at(&phase_timer, platform_time_monotonic_ms());
     return true;
@@ -922,6 +925,30 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
 fail:
     rpc_http_stop();
     return false;
+}
+
+bool rpc_http_start(const struct rpc_table *table, uint16_t port,
+                    const char *rpc_user, const char *rpc_password,
+                    const char *datadir)
+{
+    return rpc_http_start_impl(table, port, rpc_user, rpc_password, datadir, false);
+}
+
+bool rpc_http_start_local(const struct rpc_table *table, uint16_t port,
+                          const char *rpc_user, const char *rpc_password,
+                          const char *datadir)
+{
+    return rpc_http_start_impl(table, port, rpc_user, rpc_password, datadir, true);
+}
+
+void rpc_http_start_deferred(uint16_t port)
+{
+    rpc_http_start_optional_tls(port);
+    rpc_tls_spawn_listener();
+    if (g_tls_ctx)
+        printf("RPC TLS server listening on %s:%u\n",
+               g_tls_bind[0] ? g_tls_bind : "0.0.0.0", g_tls_port);
+    rpc_http_auth_start_rotation();
 }
 
 void rpc_http_stop(void)

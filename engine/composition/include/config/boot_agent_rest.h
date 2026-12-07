@@ -17,6 +17,9 @@ bool boot_agent_rest_events(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp);
 bool boot_agent_rest_snapshot(const struct rpc_http_rest_request *req,
                              bool include_wallet, struct json_value *out);
+/* Warmup, when supplied, is a mutable phase buffer of at least 256 bytes. */
+bool boot_agent_rest_snapshot_status(struct json_value *out, char *warmup,
+                                     bool serving, bool ibd, const struct json_value *chain);
 bool boot_agent_rest_snapshot_rpc(const struct rpc_http_rest_request *req,
                                  const char *method, struct json_value *out,
                                  enum json_type type);

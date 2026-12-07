@@ -19,6 +19,7 @@
  * tests/harness/src/test_loader_owns_seed_gate.c. */
 
 #include "config/boot.h"          /* struct app_context, the gate declarations */
+#include "config/boot_internal.h"
 #include "config/boot_refusal_reports.h" /* boot_report_seed_oneshot_snapshot_open_failed */
 
 #include "chain/utxo_snapshot_loader.h"  /* uss_open/uss_version/uss_close */
@@ -30,8 +31,6 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>                       /* _exit, EXIT_FAILURE */
-#include <unistd.h>
 
 bool boot_seed_is_shieldless_past_sapling(uint32_t version, int64_t seed_height,
                                           int64_t sapling_activation)
@@ -79,7 +78,7 @@ void boot_seed_refuse_shieldless_or_die(const char *path)
         "load_snapshot_at_own_height shieldless_past_sapling version=%u "
         "seed_h=%lld sapling_activation=%lld",
         ver, (long long)seed_h, (long long)sapling_activation);
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 }
 
 bool boot_seed_oneshot_headers_preflight(const struct app_context *ctx,

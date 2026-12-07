@@ -163,7 +163,7 @@ void boot_refold_snapshot_preflight(const char *path, struct main_state *ms)
         fprintf(stderr, "FATAL: -load-snapshot-at-own-height: empty path\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height empty_path");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     boot_snapshot_install_require_chain_context(ms);
 
@@ -191,19 +191,19 @@ struct uss_handle *boot_refold_snapshot_open_verified(
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height uss_open_failed path=%s err=%s",
                     path, err);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     if (!uss_artifact_sha256(h, artifact_sha256)) {
         uss_close(h);
         fprintf(stderr, "FATAL: snapshot exact artifact hash failed\n");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     if (hdr.height > (uint32_t)INT32_MAX) {
         uss_close(h);
         fprintf(stderr, "FATAL: snapshot height exceeds signed chain range\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot snapshot_height_out_of_range");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     *hdr_out = hdr;
     return h;
@@ -277,7 +277,7 @@ bool boot_refold_snapshot_anchor_bind(struct uss_handle *h,
                     "load_snapshot_at_own_height no_index_block seed_h=%d",
                     seed_h);
         uss_close(h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     if (!boot_snapshot_anchor_hash_matches(bi->hashBlock.data,
                                            hdr->anchor_block_hash)) {
@@ -291,7 +291,7 @@ bool boot_refold_snapshot_anchor_bind(struct uss_handle *h,
                     "load_snapshot_at_own_height anchor_hash_mismatch "
                     "seed_h=%d", seed_h);
         uss_close(h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     fprintf(stderr,
             "[boot] -load-snapshot-at-own-height: anchor hash MATCHES the "
@@ -323,7 +323,7 @@ void boot_refold_snapshot_reopen_check(
                     after_apply_retry ? "after_apply_retry" : "after_verify");
         if (h)
             uss_close(h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 }
 
@@ -340,7 +340,7 @@ void boot_refold_snapshot_load_failed_die(
                 "load_snapshot_at_own_height load_mismatch inserted=%llu "
                 "want=%llu", (unsigned long long)ar->inserted,
                 (unsigned long long)want);
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 }
 
 /* Drop the borrowed have-data above the seed and retract the active tip. */
@@ -424,7 +424,7 @@ void boot_refold_snapshot_applied_height_die(enum boot_applied_step step,
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height applied_height_set_failed "
                     "h=%d", seed_h + 1);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     bool begin = step == BOOT_APPLIED_BEGIN_FAILED;
     fprintf(stderr, "FATAL: -load-snapshot-at-own-height: pre-rebuild "
@@ -434,7 +434,7 @@ void boot_refold_snapshot_applied_height_die(enum boot_applied_step step,
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                 "load_snapshot_at_own_height applied_height_%s_failed",
                 begin ? "begin" : "commit");
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 }
 
 /* Install the embedded Sapling frontier when it verifies; returns true when
@@ -526,7 +526,7 @@ void boot_refold_snapshot_rebuild_sapling_tree(struct node_db *ndb,
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height sapling_tree_rebuild_failed "
                     "rc=%d", appended);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     } else {
         fprintf(stderr,
                 "[boot] -load-snapshot-at-own-height: Sapling commitment "
@@ -544,7 +544,7 @@ void boot_refold_snapshot_cursor_arm_die(int32_t seed_h)
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                 "load_snapshot_at_own_height seed_h=%d cursor arm failed",
                 seed_h);
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 }
 
 /* Seed the tip anchor and clear the install journal. Fatal if either fails. */
@@ -557,12 +557,12 @@ void boot_refold_snapshot_seal_install(sqlite3 *rpdb,
     if (!tip_finalize_stage_seed_anchor(seed_h, hdr->anchor_block_hash, true)) {
         fprintf(stderr, "FATAL: snapshot tip anchor failed h=%d; journal retained\n", seed_h);
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0, "load_snapshot tip_finalize_seed_failed h=%d", seed_h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     if (!boot_snapshot_install_marker_complete(
             rpdb, artifact_sha256, frontier_installed)) {
         fprintf(stderr, "FATAL: snapshot journal clear failed after tip seed h=%d\n", seed_h);
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0, "load_snapshot install_marker_final_clear_failed h=%d", seed_h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 }

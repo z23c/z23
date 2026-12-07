@@ -4,6 +4,7 @@
 #if !defined(_WIN32)
 #include "config/boot.h"
 #include "config/boot_datadir_lock.h"
+#include "config/boot_internal.h"
 #include "config/boot_wallet_cold_prefix.h"
 #include "config/boot_wallet_pending_restore.h"
 #include "config/consensus_state_install_runtime.h"
@@ -209,7 +210,7 @@ enum boot_bound_fresh_result boot_bound_fresh_terminal(struct boot_cutover_env *
     return BOOT_BOUND_FRESH_INSTALLED;
 done:
     if (result != BOOT_BOUND_FRESH_STOPPED) LOG_ERROR("wallet", "bound fresh startup refused");
-    if (w->terminal) _exit(EXIT_FAILURE);
+    if (w->terminal) boot_exit_failure();
     if (!boot_bound_fresh_cleanup(w)) return BOOT_BOUND_FRESH_FAILED;
     return result;
 }
@@ -262,7 +263,7 @@ static bool boot_bound_old_cold_retry_impl(struct boot_cutover_env *env, struct 
              boot_cutover_verify_committed(env, ctx->datadir, binding);
         if (!ok) {
             LOG_ERROR("wallet", "bound old cold-start failed after chain insertion");
-            _exit(EXIT_FAILURE);
+            boot_exit_failure();
         }
         return true;
     }
@@ -333,7 +334,7 @@ enum boot_bound_dispatch_result boot_bound_dispatch(struct boot_cutover_env *env
         return BOOT_BOUND_DISPATCH_FAILED;
     enum boot_bound_fresh_result fresh = boot_bound_fresh_terminal(env, ctx, params, &request, binding);
     if (fresh != BOOT_BOUND_FRESH_INSTALLED) return BOOT_BOUND_DISPATCH_FAILED;
-    if (!boot_cutover_verify_committed(env, ctx->datadir, binding)) _exit(EXIT_FAILURE);
+    if (!boot_cutover_verify_committed(env, ctx->datadir, binding)) boot_exit_failure();
     return BOOT_BOUND_DISPATCH_INSTALLED;
 }
 #else

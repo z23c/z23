@@ -158,29 +158,63 @@ static void boot_rom_seed_stop(void *ctx)
     rom_seed_stop_scan();
 }
 
+static bool boot_rpc_http_bind(const struct app_context *app,
+                               const struct rpc_table *table, const char *datadir, bool early)
+{
+    rpc_http_forbid_tls(app->private_listeners);
+    rpc_http_forbid_cookie(app->rpc_no_cookie);
+    if (!rpc_http_set_tls_bind(app->p2p_bind_address))
+        LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",
+                 app->p2p_bind_address);
+    rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
+    bool (*start)(const struct rpc_table *, uint16_t, const char *, const char *,
+                  const char *) = early ? rpc_http_start_local : rpc_http_start;
+    if (!start(table, (uint16_t)app->rpc_port, app->rpc_user, app->rpc_password,
+               datadir)) {
+        rpc_http_set_rest_handler(NULL, NULL);
+        LOG_FAIL("rpc_http", "Cannot start the RPC server on port %d; check whether another program is using this port",
+                 app->rpc_port);
+    }
+    return true;
+}
+
+static _Atomic bool g_rpc_bound_early;
+
+static bool boot_rpc_offline(const struct app_context *app)
+{
+    return app->no_services || app->mint_anchor || app->full_fold || app->cold_start_seed_oneshot ||
+        app->backfill_nullifiers || app->backfill_zslp ||
+        app->verify_consensus_bundle || app->install_consensus_bundle ||
+        app->export_consensus_bundle || app->ratify_mint_anchor ||
+        app->verify_rom || app->promote_shielded_history;
+}
+
+void boot_rpc_http_start_early(const struct app_context *app, struct rpc_table *table)
+{
+    /* Workers must inherit the late confinement boundary. */
+    if (boot_rpc_offline(app) || app->sandbox_steady || app->confine)
+        return;
+    if (atexit(boot_rpc_http_stop_if_running) != 0) {
+        LOG_WARN("rpc_http", "Could not register early RPC exit cleanup");
+        return;
+    }
+    rpc_table_init(table);
+    set_rpc_warmup_started("Opening database");
+    g_rpc_bound_early = boot_rpc_http_bind(app, table, app->datadir, true);
+}
+
 static bool boot_rpc_http_start(void *ctx)
 {
     struct boot_svc_ctx *svc = ctx;
     if (!svc || !svc->app_ctx)
         return false;
-    /* The RPC TLS listener binds every interface; the loopback listener is the
-     * only one a private-listeners node keeps. */
-    rpc_http_forbid_tls(svc->app_ctx->private_listeners);
-    rpc_http_forbid_cookie(svc->app_ctx->rpc_no_cookie);
-    if (!rpc_http_set_tls_bind(svc->app_ctx->p2p_bind_address))
-        LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",
-                 svc->app_ctx->p2p_bind_address);
-    rpc_http_set_rest_handler(boot_agent_rest_handle, svc);
-    if (!rpc_http_start(svc->rpc_table,
-                        (uint16_t)svc->app_ctx->rpc_port,
-                        svc->app_ctx->rpc_user,
-                        svc->app_ctx->rpc_password,
-                        svc->datadir)) {
-        rpc_http_set_rest_handler(NULL, NULL);
-        LOG_FAIL("rpc_http", "Cannot start the RPC server on port %d; check whether another program is using this port",
-                 svc->app_ctx->rpc_port);
+    if (rpc_http_is_running()) {
+        if (g_rpc_bound_early)
+            rpc_http_start_deferred((uint16_t)svc->app_ctx->rpc_port);
+        g_rpc_bound_early = false;
+    } else if (!boot_rpc_http_bind(svc->app_ctx, svc->rpc_table, svc->datadir, false)) {
+        return false;
     }
-
     /* Readiness follows the listening workers: warmup clears only after bind. */
     set_rpc_warmup_finished();
     boot_projection_warmup_publish_rpc();
@@ -188,11 +222,25 @@ static bool boot_rpc_http_start(void *ctx)
     return true;
 }
 
+void boot_rpc_http_stop_if_running(void)
+{
+    if (rpc_http_is_running())
+        rpc_http_stop();
+    g_rpc_bound_early = false;
+    rpc_http_set_rest_handler(NULL, NULL);
+}
+
+[[noreturn]] void boot_exit_failure(void)
+{
+    if (g_rpc_bound_early)
+        boot_rpc_http_stop_if_running();
+    _exit(EXIT_FAILURE);
+}
+
 static void boot_rpc_http_stop(void *ctx)
 {
     (void)ctx;
-    rpc_http_stop();
-    rpc_http_set_rest_handler(NULL, NULL);
+    boot_rpc_http_stop_if_running();
     /* Symmetry with boot_rpc_http_start's set_rpc_warmup_finished(): the
      * kernel supports stop_all -> start_all, so the warmup flag is re-armed
      * on stop rather than answering RPC as "ready" during re-initialisation. */

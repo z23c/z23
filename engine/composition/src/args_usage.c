@@ -1,123 +1,14 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Node CLI help output (`print_usage_all()`), split out of args.c so
- * option-parsing logic stays well under the file-size ceiling.
+ * Tail of node CLI help output (`args_print_usage_tail()`), split out of
+ * args.c so option-parsing logic stays well under the file-size ceiling.
  */
 
-#include "config/args.h"
-#include "controllers/agent_controller.h"  /* agent_print_native_usage */
+#include "args_network_internal.h"
 #include <stdio.h>
 
-void print_usage_all(const char *prog)
+void args_print_usage_tail(const char *prog)
 {
-    printf("Usage:\n");
-    printf("  %s start [node options]    Run the node in the foreground\n", prog);
-    printf("\nAgent/operator API commands (from agent_contracts.def):\n");
-    agent_print_native_usage(stdout, prog);
-    printf("  %s --agent                 Same compact status\n", prog);
-    printf("  %s dev [branch...]         Native shallow LLM development tree\n", prog);
-    printf("  %s <method> [params...]    RPC client\n\n", prog);
-    printf("Node options:\n");
-    printf("  -datadir=<dir>      Data directory\n");
-    printf("  -paramsdir=<dir>    Params directory\n");
-    printf("  -port=<port>        P2P port (default: 8033)\n");
-    printf("  -bind=<address>     Listen only on one literal IPv4/IPv6 address\n");
-    printf("                      No hostname, port, zone or mapped IPv6; bind failure aborts\n");
-    printf("                      Also confines the HTTPS explorer and redirect, the file service\n");
-    printf("                      and the RPC TLS listener; the RPC plain-text listener stays on 127.0.0.1\n");
-    printf("  -rpcport=<port>     RPC port (default: 18232; 8232 is legacy zclassicd)\n");
-#define Z23_FLAG(...)
-#define Z23_NODE_BOOL_FLAG(field, name, default_value, help) \
-    printf("  %-19s %s\n", name, help);
-#include "../flags.def"
-#undef Z23_NODE_BOOL_FLAG
-#undef Z23_FLAG
-    printf("  -addnode=<ip>       Add peer\n");
-    printf("  -filesync=<host[:port]>  Fetch block files before boot (default port 18034)\n");
-    printf("  -fileservice=<host> Fetch the header seed and state bundle from this peer's\n");
-    printf("                      file service (port 18034), install, then fold to tip\n");
-    printf("  -externalip=<ip[:port]>  Advertise this public P2P endpoint\n");
-    printf("  -gen                Enable mining\n");
-    printf("  -txindex            Transaction index\n");
-    printf("  -noexplorer         Disable heavy explorer projections (default: on)\n");
-    printf("  -par=<n>            Cap verification workers: 0 or absent = automatic,\n");
-    printf("                      1 = serial, 2..16 caps the proof-check pool threads\n");
-    printf("  -tor                Redundant: a build that linked real Tor\n");
-    printf("                      (`--version` prints `tor: full`) starts the\n");
-    printf("                      hidden service and routes dialling through\n");
-    printf("                      Tor with no flag. Still accepted so existing\n");
-    printf("                      units keep booting; REFUSED on a `tor: stub`\n");
-    printf("                      build, which has no Tor to start.\n");
-    printf("  -onlynet=onion      Private review node: no clearnet P2P dials, no DNS or\n");
-    printf("                      fixed clearnet seeds, no clearnet endpoint imported from\n");
-    printf("                      onion directories. Needs real Tor and -bind=127.0.0.1;\n");
-    printf("                      REFUSED with -no-tor, a clearnet -addnode=/-connect=, or\n");
-    printf("                      a `tor: stub` build. Default off.\n");
-    printf("  -private-listeners  Bind only loopback: P2P listens on 127.0.0.1 unless -bind= names\n");
-    printf("                      ::1; the HTTPS explorer, file service, ROM seeding, NAT\n");
-    printf("                      probe, beta6 side listener and RPC TLS listener do not\n");
-    printf("                      start, and /observation.json answers 404. Tor and the\n");
-    printf("                      loopback RPC are unchanged. Default off.\n");
-    printf("  -no-portmap         Turn off only the NAT-PMP/UPnP gateway probe; P2P, Tor\n");
-    printf("                      and every listener still start. ZCL_NO_PORTMAP=1 too.\n");
-    printf("  -walletbroadcast=M  How this wallet's own sends reach the network.\n");
-    printf("                      public (default): announced to all peers.\n");
-    printf("                      private: validated in a private pool and pushed once\n");
-    printf("                      to one outbound onion peer after a random 2-20 s delay;\n");
-    printf("                      held when none is connected, never clearnet. REFUSED\n");
-    printf("                      without -onlynet=onion, or with -externalip.\n");
-    printf("  -walletbackup=0     Do not run the scheduled wallet backup (hourly copies of\n");
-    printf("                      wallet rows). Default on (=1).\n");
-    printf("  -observation=0      /observation.json on the onion answers 404 (hides\n");
-    printf("                      hardware and peer telemetry). Default on (=1).\n");
-    printf("  -no-tor             Turn Tor off: no hidden service, clearnet\n");
-    printf("                      dialling only. REFUSED on a network-serving\n");
-    printf("                      operator lane (-operator-lane=canonical,\n");
-    printf("                      soak or standby) -- losing the onion there is\n");
-    printf("                      an outage, not a local preference.\n");
-    printf("  -allow-tor-stub-dev  Let a `tor: stub` binary boot even though\n");
-    printf("                      Tor was asked for, for offline unit tests\n");
-    printf("                      that need no network. Tor still does not\n");
-    printf("                      start. REFUSED on canonical/soak/standby.\n");
-    printf("  -onion-persist[=0]  When Tor runs, keep a persistent .onion identity\n");
-    printf("                      in <datadir>/tor_data/onion_service instead of a\n");
-    printf("                      fresh ephemeral address every boot. Default: ON\n");
-    printf("                      when Tor is running combined with at least one\n");
-    printf("                      -addnode=<x>.onion peer (a node pinning fleet\n");
-    printf("                      peers by onion needs its own to stay fixed\n");
-    printf("                      too); OFF otherwise. -onion-persist=0 forces\n");
-    printf("                      ephemeral even with pinned onion peers.\n");
-    printf("  -onion-rotate       With -onion-persist: archive the current\n");
-    printf("                      identity and mint a fresh one (logs old+new\n");
-    printf("                      addresses)\n");
-    printf("  -fleetrostergate[=0]  Fleet-scope board relay between roster\n");
-    printf("                      members only (ZRC 0012). Give it to the\n");
-    printf("                      MANAGER (the box whose key is the fleet\n");
-    printf("                      root): that is the fleet-wide opt-in, and it\n");
-    printf("                      publishes each admitted machine's sealed\n");
-    printf("                      line. Members need no flag; they enforce\n");
-    printf("                      once they hold a verified sealed row. =0\n");
-    printf("                      on a member is the local escape (logged).\n");
-    printf("                      Changes take effect within ~10s plus one\n");
-    printf("                      rebuild. Public scope is never gated.\n");
-    printf("  -gui                Launch the WebKit wallet GUI instead of the\n");
-    printf("                      headless node (needs a display; default is\n");
-    printf("                      headless node + REST/onion)\n");
-    printf("  -httpsdomain=<dom>  TLS servername / HTTPS-redirect host for the\n");
-    printf("                      clearnet explorer (optional; defaults to the\n");
-    printf("                      request Host header with a single cert)\n");
-    printf("  -site-home=<path>   Where the clearnet HTTPS root sends browsers\n");
-    printf("                      (default /explorer; script clients still get\n");
-    printf("                      the installer)\n");
-    printf("  -site-start=<path>  Make /start on the clearnet HTTPS port redirect\n");
-    printf("                      to this path (default: /start is not special)\n");
-    printf("  -profile=<name>     Service profile: full, zclassic-only, explorer, onion-node, legacy-compat,\n");
-    printf("                      light (2 GB / 2-core personal node: explorer/store/file service off,\n");
-    printf("                      heavy backfill and telemetry loops skipped, indexing defaulted off)\n");
-    printf("  -operator-lane=<name>  Operator lane: canonical, soak, dev, test,\n");
-    printf("                      copy, standby. canonical, soak and standby\n");
-    printf("                      serve the network, so the Tor escape\n");
-    printf("                      hatches above are refused on them.\n");
     printf("  -utxomirror=auto|off  Derived UTXO mirror policy (default: auto)\n");
     printf("  -bodyhistorybackfill=throttled|off|normal  Below-tip body policy\n");
     printf("                      (default: throttled; forward work always wins)\n");

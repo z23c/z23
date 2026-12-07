@@ -769,6 +769,33 @@ static int rest_stream_tcp(struct rest_client *client)
 }
 
 #if !defined(_WIN32)
+static int rest_stream_warmup(struct rest_client *client)
+{
+    int failures = 0;
+    size_t used = 0;
+    char path[108];
+    platform_socket_t fd = PLATFORM_SOCKET_INVALID;
+    TEST_CASE("One Unix SSE connection streams warmup through readiness") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        set_rpc_warmup_started("Opening database");
+        fd = rest_stream_open(client, "", NULL);
+        ASSERT(fd != PLATFORM_SOCKET_INVALID);
+        ASSERT(rest_stream_read(client, fd, &used, "event: status\ndata: "
+            "{\"serving\":false,\"phase\":\"Opening database\",\"progress_pct\":5}\n\n"));
+        set_rpc_warmup_status("Loading block index");
+        ASSERT(rest_stream_read(client, fd, &used, "event: status\ndata: "
+            "{\"serving\":false,\"phase\":\"Loading block index\",\"progress_pct\":65}\n\n"));
+        set_rpc_warmup_finished();
+        ASSERT(rest_stream_read(client, fd, &used, "event: status\ndata: "
+            "{\"serving\":true,\"phase\":\"ready\",\"progress_pct\":100}\n\n"));
+    } TEST_END
+    if (fd != PLATFORM_SOCKET_INVALID) platform_socket_close(fd);
+    client->unix_path = NULL;
+    set_rpc_warmup_finished();
+    return failures;
+}
+
 static int rest_stream_unix(struct rest_client *client)
 {
     int failures = 0;
@@ -913,17 +940,34 @@ static int rest_snapshot_phrase_fallback(struct rest_client *client)
 static int rest_snapshot_warmup(struct rest_client *client)
 {
     static const char expected[] =
-        "{\"status\":{\"serving\":false,\"phase\":\"starting\",\"progress_pct\":0},"
+        "{\"status\":{\"serving\":false,\"phase\":\"Loading block index\",\"progress_pct\":65},"
         "\"chain\":{\"chain\":\"\",\"blocks\":0,\"headers\":0,\"best_time\":0,"
         "\"ibd\":true,\"peers\":0,\"solps\":0,\"difficulty\":0},"
         "\"wallet\":{\"private_zat\":0,\"transparent_zat\":0,\"pending_zat\":0,\"tx_count\":0,"
         "\"locked\":false,\"scanned_height\":0,\"phrase_avail\":false,\"phrase_fp\":\"\"}}";
     int failures = 0;
-    set_rpc_warmup_started("fixture warmup");
+    set_rpc_warmup_started("Loading block index");
     TEST_CASE("Wallet snapshot has a complete zeroed response during warmup") {
+#if !defined(_WIN32)
+        char path[108];
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        ASSERT_EQ(rest_public(client, "GET", SNAPSHOT, NULL), 200);
+#else
         ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
+#endif
         ASSERT(rest_snapshot_shape(client, expected));
+        ASSERT_EQ(rest_public(client, "GET", REST "/status", NULL), 503);
+        ASSERT(strstr(client->body, "\"serving\":false,\"phase\":\"Loading block index\",\"progress_pct\":65"));
+        client->unix_path = NULL;
+        ASSERT_EQ(rest_json(client, "POST", "/",
+            "{\"method\":\"agent_rest_legacy\",\"params\":[],\"id\":1}"), 200);
+        ASSERT(strstr(client->body, "\"code\":-28"));
+        set_rpc_warmup_started("\t\n");
+        ASSERT_EQ(rest_public(client, "GET", REST "/status", NULL), 503);
+        ASSERT(strstr(client->body, "\"serving\":false,\"phase\":\"starting\",\"progress_pct\":10"));
     } TEST_END
+    client->unix_path = NULL;
     set_rpc_warmup_finished();
     return failures;
 }
@@ -1147,8 +1191,14 @@ static int rest_no_cookie(struct rest_client *client, const struct rpc_table *ta
     const char *legacy = "{\"method\":\"agent_rest_legacy\",\"params\":[],\"id\":1}";
     rpc_http_forbid_cookie(true);
     TEST_CASE("nocookie disables TCP Basic auth and keeps public discovery") {
-        started = rpc_http_start(table, client->port, NULL, NULL, dir);
+        set_rpc_warmup_started("Opening database");
+        started = rpc_http_start_local(table, client->port, NULL, NULL, dir);
         ASSERT(started);
+#if !defined(_WIN32)
+        failures += rest_stream_warmup(client);
+#endif
+        rpc_http_start_deferred(client->port);
+        set_rpc_warmup_finished();
         ASSERT(stat(path, &info) == -1 && errno == ENOENT);
         ASSERT_EQ(rest_public(client, "POST", "/", legacy), 401);
         client->extra_headers = "Authorization: Basic Og==\r\n";
@@ -1174,6 +1224,7 @@ static int rest_no_cookie(struct rest_client *client, const struct rpc_table *ta
     } TEST_END
     client->extra_headers = NULL;
     if (started) rpc_http_stop();
+    set_rpc_warmup_finished();
     rpc_http_forbid_cookie(false);
     json_free(&answer);
     return failures;

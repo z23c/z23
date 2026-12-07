@@ -908,6 +908,7 @@ ZCL_CAPABILITY_SYMBOL("webkit_web_view_run_javascript_finish", CAP_HARMLESS,
 ZCL_CAPABILITY_SYMBOL("webkit_web_view_set_background_color", CAP_HARMLESS,
     "Changes local rendering state.")
 ZCL_CAPABILITY_SYMBOL("abort", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("atexit", CAP_HARMLESS, "Registers a callback in the current process.")
 ZCL_CAPABILITY_SYMBOL("acos", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("ASN1_IA5STRING_free", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("ASN1_IA5STRING_new", CAP_HARMLESS, "")

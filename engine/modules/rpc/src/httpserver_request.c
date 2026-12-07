@@ -138,7 +138,8 @@ static void http_handle_metrics_route(
     char *line,
     size_t line_sz)
 {
-    if (!context->metrics_http_enable) {
+    if (!context->metrics_http_enable ||
+        (context->started_local && rpc_is_in_warmup(NULL, 0))) {
         /* Drain request headers so the socket closes cleanly. */
         if (!http_metrics_read_headers(conn, line, line_sz, NULL, 0))
             return;
@@ -256,6 +257,8 @@ static bool http_handle_events_route(
                                   ws_key, sizeof(ws_key),
                                   ws_auth, sizeof(ws_auth), &is_upgrade))
         return true;
+    if (context->started_local && rpc_is_in_warmup(NULL, 0))
+        return false;
     if (is_upgrade && ws_key[0]) {
         /* Same Basic-auth gate as the JSON-RPC path: the event
          * stream exposes chain/peer/wallet activity, so an
@@ -530,7 +533,7 @@ static void http_dispatch_json_rpc(
         rpc_conn_send_response(conn, 200, "OK", errbuf, elen);
         return;
     }
-    if (context->fast_lane &&
+    if (context->fast_lane && !rpc_is_in_warmup(NULL, 0) &&
         !rpc_http_fastlane_allows(req.method, &req.params)) {
         http_send_lane_refusal(conn);
         json_request_free(&req);

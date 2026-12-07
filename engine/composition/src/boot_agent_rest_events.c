@@ -153,6 +153,7 @@ static bool event_tick(const struct rpc_http_rest_request *req, struct event_sta
     struct json_value snapshot = {0}, rows = {0};
     bool ok = boot_agent_rest_snapshot(req, include_wallet, &snapshot);
     bool have_rows = ok && include_wallet && event_active(state) &&
+        json_get_bool(json_get(json_get(&snapshot, "status"), "serving")) &&
         boot_agent_rest_snapshot_rpc(req, "listtransactions", &rows, JSON_ARR);
     int64_t tip = json_get_int(json_get(json_get(&snapshot, "chain"), "blocks"));
     ok = ok && event_snapshot(state, &snapshot, include_wallet) &&

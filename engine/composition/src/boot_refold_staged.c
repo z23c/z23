@@ -440,7 +440,7 @@ static void boot_anchor_require_proven(sqlite3 *rpdb,
                 "wipe + re-import with the two-step cold-sync recipe",
                 anchor, (long long)got_count,
                 (unsigned long long)cp->utxo_count);
-    _exit(EXIT_FAILURE);
+    boot_exit_failure();
 }
 
 static bool boot_anchor_arm_cursors(sqlite3 *rpdb, int32_t anchor, bool minted)
@@ -522,7 +522,7 @@ void boot_refold_from_anchor_reset(struct node_db *ndb)
                 "checkpoint — cannot anchor the refold\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "refold_from_anchor no_compiled_checkpoint");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     const int32_t anchor = cp->height;
 
@@ -577,7 +577,7 @@ void boot_refold_from_anchor_reset(struct node_db *ndb)
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "check=refold_from_anchor anchor_h=%d cursor arm failed",
                     anchor);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 
     /* (iv) Seed the tip_finalize served-tip prefix AT the anchor (trusted seed —
@@ -1017,7 +1017,7 @@ static void boot_snapshot_resume_finish(
                     "load_snapshot resume_repair_failed applied=%d seed_h=%d",
                     applied, seed_h);
         uss_close(h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     LOG_INFO_IN("boot_load_snapshot_at_own_height_reset", "boot", "[boot] exact assisted receipt + coins authority "
              "resume at h=%d from seed h=%d (stage repair ok)",
@@ -1092,7 +1092,7 @@ static bool boot_own_height_begin_install(const char *datadir, sqlite3 **rpdb, s
                 "open after verified snapshot; cannot seed\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height progress_store_not_open");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 
     /* Interim crash convergence (not atomic): journal before mutation. */
@@ -1102,13 +1102,13 @@ static bool boot_own_height_begin_install(const char *datadir, sqlite3 **rpdb, s
             return true;
         fprintf(stderr, "FATAL: snapshot install marker failed before mutation\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0, "load_snapshot install_marker_begin_failed");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     /* Publish an incomplete-history boundary before destructive coin writes. */
     if (!boot_shielded_prepare_assisted_boundary(*rpdb, seed_h)) {
         fprintf(stderr, "FATAL: snapshot shielded boundary failed h=%d\n", seed_h);
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0, "load_snapshot shielded_boundary_failed h=%d", seed_h);
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
     return false;
 }
@@ -1219,7 +1219,7 @@ retry_authority_store:
                 "coins_kv_reset_for_reseed failed\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "load_snapshot_at_own_height coins_kv_reset_failed");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 
     char err2[256] = {0};
@@ -1418,7 +1418,7 @@ void boot_mint_anchor_reset(struct node_db *ndb, bool fast)
                 "— nothing to mint toward\n");
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "mint_anchor no_compiled_checkpoint");
-        _exit(EXIT_FAILURE);
+        boot_exit_failure();
     }
 
     int32_t resume_through = -1;
@@ -1442,7 +1442,7 @@ void boot_mint_anchor_reset(struct node_db *ndb, bool fast)
                     "refusing to mark or drive a partial producer state\n");
             event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                         "mint_anchor genesis_reset_failed");
-            _exit(EXIT_FAILURE);
+            boot_exit_failure();
         }
         if (!mint_anchor_progress_mark(progress_store_db(), cp)) {
             fprintf(stderr,
@@ -1451,7 +1451,7 @@ void boot_mint_anchor_reset(struct node_db *ndb, bool fast)
                     "anchor mint\n");
             event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                         "mint_anchor resume_marker_persist_failed");
-            _exit(EXIT_FAILURE);
+            boot_exit_failure();
         }
     }
 
