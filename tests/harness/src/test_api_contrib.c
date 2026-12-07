@@ -5,6 +5,7 @@
 
 #include "../../../engine/controllers/src/api_controller_internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -318,7 +319,69 @@ static int ac_case_closed(void)
     json_free(&out);
     return failures;
 }
-
+static bool ac_row(FILE *fp, const char *id, int tokens)
+{
+    return fprintf(fp,
+        "{\"card_id\":\"%s\",\"area\":\"rest-api\",\"difficulty\":\"S\","
+        "\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\","
+        "\"owned_paths\":[\"a.c\"],\"test_group\":\"g\",\"offload_ok\":true,"
+        "\"lease_ttl_s\":300,\"max_attempts\":1,\"est_tokens\":%d,"
+        "\"reserved_for\":\"\",\"summary\":\"x\",\"focus_ranges\":[\"a.c:1\"],"
+        "\"expires_at\":2000000000}\n", id, tokens) > 0;
+}
+static FILE *ac_jobs_fp(void)
+{
+    char file[576];
+    int n = snprintf(file, sizeof file, "%s/contrib/jobs.jsonl", ac_dir);
+    if (!ac_subdir() || n < 0 || (size_t)n >= sizeof file) return NULL;
+    return fopen(file, "wb");
+}
+static int ac_case_tokens(void)
+{
+    int failures = 0;
+    struct json_value out;
+    FILE *fp;
+    bool ok;
+    json_init(&out);
+    TEST_CASE("public jobs sort extreme est_tokens without overflow") {
+        fp = ac_jobs_fp();
+        ASSERT(fp != NULL);
+        ok = ac_row(fp, "tok0", 0) && ac_row(fp, "tok1", 500000);
+        ok = ac_row(fp, "tokx", INT_MAX) && ok;
+        ASSERT(fclose(fp) == 0 && ok);
+        ASSERT(ac_ok("/api/v1/contrib/jobs", &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 2);
+        ASSERT_STR_EQ(ac_card(&out, 0), "tok0");
+        ASSERT_STR_EQ(ac_card(&out, 1), "tok1");
+        ASSERT(strstr((char *)ac_buf, "tokx") == NULL);
+    } TEST_END
+    json_free(&out);
+    return failures;
+}
+static int ac_case_cap(void)
+{
+    int failures = 0;
+    struct json_value out;
+    FILE *fp;
+    int i;
+    bool ok;
+    char id[8];
+    json_init(&out);
+    TEST_CASE("public jobs keep 256 cards when the feed is longer") {
+        fp = ac_jobs_fp();
+        ASSERT(fp != NULL);
+        ok = true;
+        for (i = 0; ok && i < 257; i++)
+            ok = snprintf(id, sizeof id, "j%03d", i) == 4 && ac_row(fp, id, i);
+        ok = ok && ac_row(fp, "j000", 500000);
+        ASSERT(fclose(fp) == 0 && ok);
+        ASSERT(ac_ok("/api/v1/contrib/jobs?limit=1", &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 256);
+        ASSERT_STR_EQ(ac_card(&out, 0), "j001");
+    } TEST_END
+    json_free(&out);
+    return failures;
+}
 #ifndef _WIN32
 static bool ac_link(const char *leaf, const char *text)
 {
@@ -378,6 +441,8 @@ int api_contrib_focused_tests(void)
         failures++;
     }
     failures += ac_case_jobs();
+    failures += ac_case_tokens();
+    failures += ac_case_cap();
     failures += ac_case_symlink();
     failures += ac_case_closed();
     ac_end();

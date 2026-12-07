@@ -303,21 +303,26 @@ static bool acj_take(struct zcl_contrib_job *jobs, size_t *n, const char *p,
         jobs[at] = job;
         return true;
     }
-    if (*n >= API_CONTRIB_JOBS_MAX) return false;
+    /* Past the cap, keep the cards already stored and still refresh them. */
+    if (*n >= API_CONTRIB_JOBS_MAX) return true;
     jobs[*n] = job;
     (*n)++;
     return true;
+}
+
+static int acj_ord(int left, int right)
+{
+    return (left > right) - (left < right);
 }
 
 static int acj_cmp(const void *va, const void *vb)
 {
     const struct zcl_contrib_job *left = va;
     const struct zcl_contrib_job *right = vb;
-    int diff = (int)left->difficulty - (int)right->difficulty;
-    int tokens;
+    int diff = acj_ord((int)left->difficulty, (int)right->difficulty);
     if (diff != 0) return diff;
-    tokens = left->est_tokens - right->est_tokens;
-    if (tokens != 0) return tokens;
+    diff = acj_ord(left->est_tokens, right->est_tokens);
+    if (diff != 0) return diff;
     return strcmp(left->card_id, right->card_id);
 }
 

@@ -18,6 +18,12 @@
 #ifndef S_ISREG
 #define S_ISREG(mode_) (((mode_) & _S_IFMT) == _S_IFREG)
 #endif
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 #endif
 
 static const char ac_json_400[] =
@@ -94,15 +100,11 @@ static bool ac_regular(const char *path, struct stat *st)
     return true;
 }
 
-static enum api_contrib_load_kind ac_read(const char *path, int64_t bytes,
-                                         char **text, size_t *len)
+static enum api_contrib_load_kind ac_slurp(FILE *fp, int64_t bytes, char **text,
+                                          size_t *len)
 {
-    FILE *fp;
     char *buf;
     size_t got = 0;
-    if (bytes < 0) return API_CONTRIB_LOAD_EMPTY;
-    fp = fopen(path, "rb");
-    if (!fp) return API_CONTRIB_LOAD_EMPTY;
     buf = zcl_malloc((size_t)bytes + 1, "api.contrib.file");
     if (!buf) {
         fclose(fp);
@@ -118,6 +120,47 @@ static enum api_contrib_load_kind ac_read(const char *path, int64_t bytes,
     *text = buf;
     *len = (size_t)bytes;
     return API_CONTRIB_LOAD_OK;
+}
+
+#ifndef _WIN32
+static bool ac_opened(int fd, int64_t *bytes)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    if ((unsigned long long)st.st_size > (unsigned long long)API_CONTRIB_FILE_MAX)
+        return false;
+    *bytes = (int64_t)st.st_size;
+    return true;
+}
+
+static FILE *ac_open(const char *path, int64_t *bytes)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    FILE *fp;
+    if (fd < 0) return NULL;
+    if (!ac_opened(fd, bytes)) {
+        close(fd);
+        return NULL;
+    }
+    fp = fdopen(fd, "rb");
+    if (!fp) close(fd);
+    return fp;
+}
+#endif
+
+static enum api_contrib_load_kind ac_read(const char *path, int64_t bytes,
+                                         char **text, size_t *len)
+{
+    FILE *fp;
+    if (bytes < 0) return API_CONTRIB_LOAD_EMPTY;
+#ifdef _WIN32
+    fp = fopen(path, "rb");
+#else
+    fp = ac_open(path, &bytes);
+#endif
+    if (!fp) return API_CONTRIB_LOAD_EMPTY;
+    return ac_slurp(fp, bytes, text, len);
 }
 
 enum api_contrib_load_kind api_contrib_load(const char *path, char **text,
