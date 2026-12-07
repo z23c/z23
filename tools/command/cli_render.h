@@ -128,6 +128,14 @@ size_t zcl_cli_render_board(const struct json_value *root,
                             const struct zcl_cli_render_env *env,
                             char *out, size_t cap);
 
+/* Render a work list or work show card for a human terminal. Returns 0
+ * when the shape is not one of those cards, or the buffer is short
+ * (caller prints the canonical JSON). */
+size_t zcl_cli_render_work(const struct json_value *root,
+                           const char *command_path,
+                           const struct zcl_cli_render_env *env,
+                           char *out, size_t cap);
+
 /* Render a successful result summary or return 0 for canonical JSON. */
 size_t zcl_cli_render_fallback(const struct json_value *root,
                                const char *command_path,

@@ -3078,6 +3078,8 @@ static bool render_api(struct buf *b, const struct zcl_cli_render_env *env,
     b->len = zcl_cli_render_api(root, command_path, env, b->p, b->cap);
     if (b->len == 0)
         b->len = zcl_cli_render_board(root, command_path, env, b->p, b->cap);
+    if (b->len == 0)
+        b->len = zcl_cli_render_work(root, command_path, env, b->p, b->cap);
     return b->len > 0;
 }
 
