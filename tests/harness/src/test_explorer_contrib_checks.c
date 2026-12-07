@@ -88,6 +88,20 @@ static int contrib_bounds(void)
     return 0;
 }
 
+/* Production callers pass 1 MiB (HTTPS_RESPONSE_BUFFER_SIZE in
+ * core/modules/net/src/https_server.c and g_response in
+ * contexts/wallet/views/src/wallet_gui.c). The harness uses the
+ * smaller 256 KiB cap. A short render returns 0 and drops the
+ * closing tag. */
+static int contrib_fits(const uint8_t *buf, size_t n)
+{
+    if (!buf || n == 0 || n >= 256 * 1024 || n < 14)
+        return 0;
+    if (memcmp(buf + n - 14, "</body></html>", 14) != 0)
+        return 0;
+    return contrib_clean((const char *)buf);
+}
+
 static int contrib_page(void)
 {
     static const char *const need[] = {
@@ -110,7 +124,18 @@ static int contrib_page(void)
         "z23 contrib me",
         "data-copy='z23 contrib me'",
         "--systemd_unit_out",
+        "--systemd_timer_out",
+        "--launchd_plist_out",
         "z23-contrib-autopilot.service",
+        "id='cv-copy-link'",
+        "id='cv-areas'",
+        "id='cv-global-areas'",
+        "?key=",
+        "location.search",
+        "URLSearchParams",
+        "by_area",
+        "areas_summary",
+        "No area rows yet",
         "z23 fleet board list --scope=public --room=contrib",
         "~/.local/state/z23/contrib",
         "boardTotals",
@@ -141,9 +166,16 @@ static int contrib_page(void)
         return contrib_fail("status");
     }
     buf[n] = '\0';
-    ok = contrib_has((char *)buf, need,
-                     (int)(sizeof need / sizeof need[0])) &&
-         contrib_clean((char *)buf);
+    ok = contrib_fits(buf, n) &&
+         contrib_has((char *)buf, need,
+                     (int)(sizeof need / sizeof need[0]));
+    if (ok) {
+        size_t body = explorer_view_contrib_page(buf, 256 * 1024);
+        buf[body < 256 * 1024 ? body : 0] = '\0';
+        ok = body == n && contrib_fits(buf, body);
+        if (ok)
+            printf("explorer: contrib html %zu bytes\n", body);
+    }
     free(buf);
     if (!ok)
         return contrib_fail("body");

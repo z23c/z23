@@ -181,11 +181,11 @@ resolution, and the canonical `-datadir` is never touched.
 <!-- claim: symbol-present /api/v1/events engine/controllers/src/api_controller_service_catalog.c # server-sent events -->
 <!-- claim: symbol-present contrib_verdict engine/composition/src/boot_agent_rest_events.c # contribution decision event -->
 <!-- claim: symbol-present /explorer/contrib contexts/explorer/controllers/src/explorer_controller.c # browser board and /contrib redirect -->
-<!-- claim: symbol-present textContent contexts/explorer/views/src/explorer_contrib_view.c # API strings are not inserted as HTML -->
-<!-- claim: symbol-present EventSource contexts/explorer/views/src/explorer_contrib_view.c # local agent-REST verdict stream -->
-<!-- claim: symbol-present 15000 contexts/explorer/views/src/explorer_contrib_view.c # fifteen second poll -->
-<!-- claim: symbol-present open_jobs contexts/explorer/views/src/explorer_contrib_view.c # live open-jobs KPI -->
-<!-- claim: symbol-present total_open contexts/explorer/views/src/explorer_contrib_view.c # jobs response open count -->
+<!-- claim: symbol-present textContent contexts/explorer/views/src/explorer_contrib_view_js.c # API strings are not inserted as HTML -->
+<!-- claim: symbol-present EventSource contexts/explorer/views/src/explorer_contrib_view_js.c # local agent-REST verdict stream -->
+<!-- claim: symbol-present 15000 contexts/explorer/views/src/explorer_contrib_view_js.c # fifteen second poll -->
+<!-- claim: symbol-present open_jobs contexts/explorer/views/src/explorer_contrib_view_js.c # live open-jobs KPI -->
+<!-- claim: symbol-present total_open contexts/explorer/views/src/explorer_contrib_view_js.c # jobs response open count -->
 <!-- claim: symbol-present Z23_CONTRIB_JOBS_FILE engine/controllers/src/api_controller_contrib.c # operator jobs file override -->
 <!-- claim: symbol-present Z23_CONTRIB_VERDICTS_FILE engine/controllers/src/api_controller_contrib.c # operator verdicts file override -->
 <!-- claim: symbol-present O_NOFOLLOW engine/controllers/src/api_controller_contrib.c # symlink-refusing open -->

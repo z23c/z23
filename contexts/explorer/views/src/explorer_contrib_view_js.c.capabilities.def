@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the contrib page script text. */
+ZCL_MODULE_CAPABILITY("contexts/explorer/views/src/explorer_contrib_view_js.c", CAP_NONE, "static script text for the public contrib page; this unit reaches no file, clock, process, or network symbol")
