@@ -251,25 +251,32 @@ bool sapling_keystore_new_address_transactional(
     }
 
     struct zip32_xsk coin;
-    struct sapling_key_entry *entry = &sks->keys[sks->num_keys];
+    /* A local entry has a size the LTO inliner can see. Writing the
+     * keystore slot only after success also keeps a failed derivation
+     * from leaving key material in keys[]. */
+    struct sapling_key_entry derived;
     sapling_derive_coin_key(&sks->master_xsk, sks->coin_type, &coin);
-    bool ok = sapling_derive_account_entry(&coin, sks->next_child_index, entry);
+    bool ok = sapling_derive_account_entry(&coin, sks->next_child_index, &derived);
     memory_cleanse(&coin, sizeof(coin));
     if (!ok) {
+        memory_cleanse(&derived, sizeof(derived));
         zcl_mutex_unlock(&sks->cs);
         return false;
     }
+
+    sks->keys[sks->num_keys] = derived;
     sks->num_keys++;
     sks->next_child_index++;
 
     if (undo_out) {
-        undo_out->child_index = entry->child_index;
+        undo_out->child_index = derived.child_index;
         undo_out->generated_seed = generated_seed;
         undo_out->valid = true;
     }
 
-    memcpy(diversifier_out, entry->diversifier, ZC_DIVERSIFIER_SIZE);
-    memcpy(pk_d_out, entry->pk_d, 32);
+    memcpy(diversifier_out, derived.diversifier, ZC_DIVERSIFIER_SIZE);
+    memcpy(pk_d_out, derived.pk_d, 32);
+    memory_cleanse(&derived, sizeof(derived));
 
     zcl_mutex_unlock(&sks->cs);
     return true;

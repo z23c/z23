@@ -133,8 +133,8 @@ bool sapling_keystore_is_locked(struct sapling_keystore *sks);
  * diversifier (11 bytes) to `diversifier_out` and pk_d (32 bytes) to
  * `pk_d_out`. Holds `sks->cs`. Returns false if the keystore is locked
  * (no seed is generated and none is replaced), full (MAX_SAPLING_KEYS)
- * or address derivation fails; on those paths intermediate key material
- * is cleansed before return. */
+ * or address derivation fails. Derivation fills a local entry that is
+ * cleansed on every exit; the keystore array changes only on success. */
 bool sapling_keystore_new_address(struct sapling_keystore *sks,
                                    uint8_t diversifier_out[ZC_DIVERSIFIER_SIZE],
                                    uint8_t pk_d_out[32]);
