@@ -243,8 +243,9 @@ static bool ic_prefix(const char *path, const char *prefix)
 bool zcl_dev_intake_contrib_restricted(const char *path)
 {
     static const char *const paths[] = {
-        "core/", ".gitmodules", ".githooks/", ".github/", "Makefile",
-        "tools/dev/", "tools/lint/"
+        "core/", "engine/reducer/", "contexts/wallet/", ".gitmodules",
+        ".githooks/", ".github/", ".claude/", "Makefile", "tools/dev/",
+        "tools/lint/", "vendor/"
     };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
         if (ic_prefix(path, paths[i])) return true;
