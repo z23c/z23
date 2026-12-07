@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_telemetry.c", CAP_NONE, "Formats volunteer telemetry JSON in caller memory and composes owner-private 0600 spool, status, and pause files through platform private-file adapters, which own the filesystem reach")

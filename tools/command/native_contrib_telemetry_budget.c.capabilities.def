@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_telemetry_budget.c", CAP_NONE, "Pure in-memory trailing-window budget and circuit-breaker verdict; no filesystem, network, or process reach")
