@@ -451,8 +451,8 @@ Implement the subsystem's dump function and add its descriptor to the relevant
 `diagnostics_dumpers.def` aggregates them. The registry builds its table from
 those descriptors. Follow the existing descriptor macros and cover the new
 surface with its focused test.
-<!-- claim: symbol-present DIAG_LOCAL engine/controllers/include/controllers/diagnostics_dumpers_*.def -->
-<!-- claim: symbol-present DIAG_SERVICE engine/controllers/include/controllers/diagnostics_dumpers_*.def -->
+<!-- claim: symbol-present DIAG_LOCAL engine/controllers/include/controllers/diagnostics_dumpers_sync.def -->
+<!-- claim: symbol-present DIAG_SERVICE engine/controllers/include/controllers/diagnostics_dumpers_sync.def -->
 <!-- claim: symbol-absent DIAG_LOCAL engine/controllers/include/controllers/diagnostics_dumpers.def -->
 
 ---

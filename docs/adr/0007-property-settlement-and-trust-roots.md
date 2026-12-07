@@ -22,8 +22,8 @@ immutable root as the authoritative model already computes it, and each kind
 names the **one existing model that owns its ownership truth** — the third
 column of `METAVERSE_KIND_TABLE`, read back at runtime by
 `metaverse_kind_authority()`.
-<!-- claim: symbol-present METAVERSE_KIND_TABLE contexts/commons/modules/metaverse -->
-<!-- claim: symbol-present metaverse_kind_authority contexts/commons/modules/metaverse -->
+<!-- claim: symbol-present METAVERSE_KIND_TABLE contexts/commons/modules/metaverse/include/metaverse/property_id.h -->
+<!-- claim: symbol-present metaverse_kind_authority contexts/commons/modules/metaverse/include/metaverse/property_id.h -->
 This layer mints no identifier of its own and never becomes an authority; it
 records which authority to ask.
 
@@ -108,7 +108,7 @@ all of them.
 | `contract_swap` | `swap.contract` | `CHAIN_ANCHORED_INCOMPLETE` (see §3) |
 | `character_sheet` | `metaverse.character_sheet` | `CONTENT_ADDRESSED` |
 
-<!-- claim: symbol-present CHAIN_ANCHORED_INCOMPLETE contexts/commons/modules/metaverse -->
+<!-- claim: symbol-present CHAIN_ANCHORED_INCOMPLETE contexts/commons/modules/metaverse/include/metaverse/property_id.h -->
 
 The table above is the prose form of `METAVERSE_KIND_TABLE` in
 `contexts/commons/modules/metaverse/include/metaverse/property_id.h`, whose fourth column carries
@@ -170,7 +170,7 @@ default for `contract_swap` is `CHAIN_ANCHORED_INCOMPLETE`, not
 This composes with the machinery already in `property_view.h`, where
 `METAVERSE_EVIDENCE_CHAIN_VALIDATED_LOCAL` must be *earned* by this node and
 nothing upgrades a grade.
-<!-- claim: symbol-present METAVERSE_EVIDENCE_CHAIN_VALIDATED_LOCAL contexts/commons/modules/metaverse -->
+<!-- claim: symbol-present METAVERSE_EVIDENCE_CHAIN_VALIDATED_LOCAL contexts/commons/modules/metaverse/include/metaverse/property_view.h -->
 
 ### 4. Settlement is orthogonal to evidence, and both are reported
 
@@ -184,7 +184,7 @@ is collapsed into a boolean.
 The same rule already governs freshness: `has_freshness_height` is false for
 every non-chain-anchored authority, because stamping the node's tip height
 beside a claim the tip does not commit is a false freshness claim.
-<!-- claim: symbol-present has_freshness_height contexts/commons/modules/metaverse -->
+<!-- claim: symbol-present has_freshness_height contexts/commons/modules/metaverse/include/metaverse/property_view.h -->
 Settlement class inherits that discipline exactly — a `LOCAL_DECLARATION`
 record never acquires a chain-derived qualifier.
 
@@ -244,7 +244,7 @@ being misquoted.
   `unavailable_reason` instead of a `list`/`show` pair, so their settlement
   class is a declared property of the design before it is an observable
   property of the catalog output.
-  <!-- claim: symbol-present unavailable_reason contexts/commons/modules/metaverse -->
+  <!-- claim: symbol-present unavailable_reason contexts/commons/modules/metaverse/include/metaverse/property_adapter.h -->
 
 ## Open work that would strengthen the claim
 
@@ -258,7 +258,7 @@ Framed as work, not as promises. None of it is scheduled by this ADR.
    part is what turned §3 from a labelling question into a fourth settlement
    class: for `contract_swap` the honest value is *unknown*, permanently, and
    the type had to be able to say so.
-   <!-- claim: symbol-present chainwork contexts/commons/modules/metaverse -->
+   <!-- claim: symbol-present chainwork contexts/commons/modules/metaverse/include/metaverse/property_work.h -->
 2. **A per-kind minimum depth for actions.** Availability of a transfer or
    spend action on a `PROOF_OF_WORK` record could require a depth floor scaled
    to the record's value, rather than treating one confirmation as settled.

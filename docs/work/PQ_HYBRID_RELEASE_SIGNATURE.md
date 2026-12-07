@@ -25,7 +25,7 @@ is the PQ-secure native install path.
 needs a pair pin (an Ed25519-only pin gives RELEASE_PQ_UNPINNED). The fleet
 signer is `ops release sign` (section 10).
 
-<!-- claim: symbol-present zid_hybrid_release_sign contexts/wallet/modules/zid -->
+<!-- claim: symbol-present zid_hybrid_release_sign contexts/wallet/modules/zid/include/zid/zid_hybrid.h -->
 <!-- claim: file-present contexts/wallet/modules/zid/include/zid/zid_hybrid.h -->
 
 ## 1. Overview & goals
