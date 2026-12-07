@@ -221,7 +221,7 @@ static bool rest_public_read(const char *path)
 {
     static const char *const exact[] = {
         "/api/v1", "/api/v1/", "/api/v1/openapi.json", "/api/v1/status",
-        "/api/v1/health",
+        "/api/v1/health", "/api/v1/mempool", "/api/v1/peers",
         "/api/v1/commands", "/api/v1/board/posts", "/api/v1/board/status",
         "/api/v1/work", "/api/v1/wiki", RPC_HTTP_REST_EVENTS,
     };
@@ -493,6 +493,17 @@ static void rest_dispatch_body(struct rpc_conn *conn,
     }
 }
 
+static bool rest_get_only(const char *path)
+{
+    static const char *const paths[] = {
+        RPC_HTTP_REST_EVENTS, "/api/v1/health", "/api/v1/mempool", "/api/v1/peers",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); i++)
+        if (strcmp(path, paths[i]) == 0)
+            return true;
+    return false;
+}
+
 void rpc_http_rest_dispatch(
     struct rpc_conn *conn, const struct rpc_http_request_context *context,
     struct rpc_http_peer_key peer, const char *method, char *path,
@@ -511,8 +522,7 @@ void rpc_http_rest_dispatch(
     char *query = strchr(path, '?');
     if (query)
         *query++ = '\0';
-    if ((strcmp(path, RPC_HTTP_REST_EVENTS) == 0 ||
-         strcmp(path, "/api/v1/health") == 0) && strcmp(method, "GET") != 0) {
+    if (rest_get_only(path) && strcmp(method, "GET") != 0) {
         memory_cleanse(headers.auth, sizeof(headers.auth));
         rest_refuse(conn, 405, "Method Not Allowed", "METHOD_NOT_ALLOWED", "Use GET for this route");
         return;

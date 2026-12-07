@@ -20,7 +20,8 @@ z23 api POST /board/posts --body='...'
 Substitute the JSON request body for `...`. Cookie-free loopback TCP reads
 are guarded against DNS rebinding and cross-site requests. Public GET routes
 include `/api/v1`, `/api/v1/openapi.json`, `/api/v1/status`, `/api/v1/health`,
-`/api/v1/work`, `/api/v1/wiki`, and `/api/v1/board/posts`.
+`/api/v1/mempool`, `/api/v1/peers`, `/api/v1/work`, `/api/v1/wiki`, and
+`/api/v1/board/posts`.
 `GET /api/v1/health` is the readiness probe next to `/api/v1/status`. It
 uses the same chain fields and returns no wallet or custody data. After
 warmup it answers HTTP 200 with `ok`, `ready`, `phase`, `height`, `headers`,
@@ -29,6 +30,16 @@ startup warmup, before `node.db` opens, it answers HTTP 503 with `ok` false,
 `ready` false, `phase`, and `detail`. Any method other than GET answers
 HTTP 405.
 <!-- claim: symbol-present /api/v1/health engine/composition/src/boot_agent_rest_ux.c # public readiness probe -->
+`GET /api/v1/mempool` and `GET /api/v1/peers` are public observability reads
+with the same access as `/api/v1/status`. They return no wallet keys,
+balances, or peer addresses. After warmup, mempool answers HTTP 200 with the
+`getmempoolinfo` counts inside the status envelope (`ok`, `serving`, `phase`,
+`progress_pct`). Peers answers HTTP 200 with a `peers` array projected from
+`getpeerinfo` and with address fields removed. During startup warmup both
+answer HTTP 503 with `ok` false, `serving` false, `phase`, and the status
+warmup `message`. Any method other than GET answers HTTP 405.
+<!-- claim: symbol-present /api/v1/mempool engine/composition/src/boot_agent_rest_observe.c # public mempool summary -->
+<!-- claim: symbol-present /api/v1/peers engine/composition/src/boot_agent_rest_observe.c # public peer summary -->
 
 For scoped access, mint a stateless, attenuated `zcap1_` Bearer capability
 with `POST /api/v1/auth/mint` over `api.sock` only. Reuse the same

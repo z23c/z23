@@ -341,6 +341,28 @@ static bool rest_transactions(const struct json_value *params, bool help,
         json_read(result, changed, sizeof(changed) - 1) : json_read(result, "[]", 2);
 }
 
+static bool rest_mempool_info(const struct json_value *params, bool help,
+                              struct json_value *result)
+{
+    (void)params;
+    static const char info[] =
+        "{\"size\":4,\"bytes\":900,\"added_total\":7,\"removed_direct_total\":1,"
+        "\"removed_for_block_total\":2,\"removed_for_branch_total\":0,\"cleared_total\":0}";
+    return !help && json_read(result, info, sizeof(info) - 1);
+}
+
+static bool rest_peer_info(const struct json_value *params, bool help,
+                           struct json_value *result)
+{
+    (void)params;
+    static const char info[] =
+        "[{\"id\":3,\"addr\":\"203.0.113.9:18054\",\"version\":170015,"
+        "\"inbound\":false,\"subver\":\"/Z23:0.1/\",\"bytessent\":10,\"bytesrecv\":20},"
+        "{\"id\":4,\"addrlocal\":\"127.0.0.1:18054\",\"addrbind\":\"0.0.0.0:18054\","
+        "\"inbound\":true,\"version\":170015}]";
+    return !help && json_read(result, info, sizeof(info) - 1);
+}
+
 static bool rest_peer_count(const struct json_value *params, bool help, struct json_value *result)
 {
     (void)params;
@@ -357,9 +379,12 @@ static bool rest_snapshot_rpc_setup(struct rpc_table *table)
     const struct rpc_command phrase = {"wallet", "z_getphraseinfo", rest_wallet_phrase, true};
     const struct rpc_command peers = {"network", "getconnectioncount", rest_peer_count, true};
     const struct rpc_command txs = {"wallet", "listtransactions", rest_transactions, true};
+    const struct rpc_command mempool = {"blockchain", "getmempoolinfo", rest_mempool_info, true};
+    const struct rpc_command peerinfo = {"network", "getpeerinfo", rest_peer_info, true};
     return rpc_table_append(table, &wallet) && rpc_table_append(table, &balance) &&
         rpc_table_append(table, &phrase) &&
-        rpc_table_append(table, &peers) && rpc_table_append(table, &txs);
+        rpc_table_append(table, &peers) && rpc_table_append(table, &txs) &&
+        rpc_table_append(table, &mempool) && rpc_table_append(table, &peerinfo);
 }
 
 static bool rest_legacy(const struct json_value *params, bool help, struct json_value *result)
@@ -412,8 +437,10 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 22);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 24);
         ASSERT(strstr(client->body, "\"GET " REST "/health\""));
+        ASSERT(strstr(client->body, "\"GET " REST "/mempool\""));
+        ASSERT(strstr(client->body, "\"GET " REST "/peers\""));
         ASSERT(strstr(client->body, "\"GET " SNAPSHOT "\""));
         ASSERT(strstr(client->body, "\"GET " STREAM "\""));
         ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
@@ -1301,6 +1328,117 @@ static int rest_health_probe(struct rest_client *client)
         rest_health_closed(client);
 }
 
+static bool rest_observe_clean(const char *body)
+{
+    return !strstr(body, "\"wallet\"") && !strstr(body, "\"seed\"") &&
+        !strstr(body, "\"balance\"") && !strstr(body, "\"phrase\"") &&
+        !strstr(body, "private_") && !strstr(body, "\"addr\"") &&
+        !strstr(body, "203.0.113.9") && !strstr(body, "127.0.0.1") &&
+        !strstr(body, "0.0.0.0");
+}
+
+static bool rest_observe_ready_body(const struct rest_client *client, const char *fragment)
+{
+    return strstr(client->response, "\r\nContent-Type: application/json") &&
+        strstr(client->body, "\"ok\":true") &&
+        strstr(client->body, "\"serving\":true") &&
+        strstr(client->body, "\"phase\":\"ready\"") &&
+        strstr(client->body, "\"progress_pct\":100") &&
+        strstr(client->body, fragment) && rest_observe_clean(client->body);
+}
+
+static int rest_observe_ready(struct rest_client *client, const char *title,
+                             const char *path, const char *fragment)
+{
+    int failures = 0;
+    TEST_CASE(title) {
+#if !defined(_WIN32)
+        char sock[108];
+        ASSERT(rpc_http_unix_socket_path(sock, sizeof(sock)));
+        client->unix_path = sock;
+        ASSERT_EQ(rest_public(client, "GET", path, NULL), 200);
+        ASSERT(rest_observe_ready_body(client, fragment));
+        client->unix_path = NULL;
+#endif
+        ASSERT_EQ(rest_public(client, "GET", path, NULL), 200);
+        ASSERT(rest_observe_ready_body(client, fragment));
+    } TEST_END
+    client->unix_path = NULL;
+    return failures;
+}
+
+static int rest_mempool_ready(struct rest_client *client)
+{
+    static const char fragment[] = "\"size\":4,\"bytes\":900,\"added_total\":7";
+    return rest_observe_ready(client,
+        "GET /api/v1/mempool is ready over api.sock and loopback TCP",
+        REST "/mempool", fragment);
+}
+
+static int rest_peers_ready(struct rest_client *client)
+{
+    static const char fragment[] =
+        "\"peers\":[{\"id\":3,\"version\":170015,\"inbound\":false,"
+        "\"subver\":\"/Z23:0.1/\",\"bytessent\":10,\"bytesrecv\":20},"
+        "{\"id\":4,\"inbound\":true,\"version\":170015}]";
+    return rest_observe_ready(client,
+        "GET /api/v1/peers is ready over api.sock and loopback TCP",
+        REST "/peers", fragment);
+}
+
+static int rest_observe_warmup(struct rest_client *client, const char *path, const char *name)
+{
+    int failures = 0;
+    set_rpc_warmup_started("Opening database");
+    TEST_CASE(name) {
+        ASSERT_EQ(rest_public(client, "GET", path, NULL), 503);
+        ASSERT(strstr(client->body, "\"ok\":false"));
+        ASSERT(strstr(client->body, "\"serving\":false"));
+        ASSERT(strstr(client->body, "\"phase\":\"Opening database\""));
+        ASSERT(strstr(client->body, "\"progress_pct\":5"));
+        ASSERT(strstr(client->body, "Chain status unavailable. Retry after node warmup."));
+        ASSERT(!strstr(client->body, "\"size\""));
+        ASSERT(!strstr(client->body, "203.0.113.9"));
+        ASSERT(rest_observe_clean(client->body));
+    } TEST_END
+    set_rpc_warmup_finished();
+    return failures;
+}
+
+static int rest_observe_closed(struct rest_client *client, const char *path, const char *name)
+{
+    int failures = 0;
+    TEST_CASE(name) {
+        client->host = "evil.example";
+        ASSERT_EQ(rest_public(client, "GET", path, NULL), 421);
+        ASSERT(strstr(client->body, "DNS_REBINDING_BLOCKED"));
+        client->host = NULL;
+        ASSERT_EQ(rest_public(client, "POST", path, "{}"), 405);
+        ASSERT(strstr(client->body, "METHOD_NOT_ALLOWED"));
+    } TEST_END
+    client->host = NULL;
+    return failures;
+}
+
+static int rest_observe_probe(struct rest_client *client)
+{
+    int failures = rest_mempool_ready(client) + rest_peers_ready(client);
+    failures += rest_observe_warmup(client, REST "/mempool",
+        "GET /api/v1/mempool reports warmup before the node is ready");
+    failures += rest_observe_warmup(client, REST "/peers",
+        "GET /api/v1/peers reports warmup before the node is ready");
+    failures += rest_observe_closed(client, REST "/mempool",
+        "GET /api/v1/mempool rejects a foreign Host and a non-GET method");
+    failures += rest_observe_closed(client, REST "/peers",
+        "GET /api/v1/peers rejects a foreign Host and a non-GET method");
+    TEST_CASE("GET /api/v1/openapi.json lists mempool and peers") {
+        ASSERT_EQ(rest_public(client, "GET", REST "/openapi.json", NULL), 200);
+        ASSERT(strstr(client->body, "\"/api/v1/mempool\""));
+        ASSERT(strstr(client->body, "\"/api/v1/peers\""));
+    } TEST_END
+    return failures;
+}
+
 int test_agent_rest_v1(void)
 {
     int failures = rest_loopback();
@@ -1353,6 +1491,7 @@ int test_agent_rest_v1(void)
         failures += rest_snapshot_phrase_fallback(&client);
         failures += rest_snapshot_warmup(&client);
         failures += rest_health_probe(&client);
+        failures += rest_observe_probe(&client);
         if (rest_ipv6_available()) {
             client.ipv6 = true;
             ASSERT_EQ(rest_public(&client, "GET", REST, NULL), 200);
