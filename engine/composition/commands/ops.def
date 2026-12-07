@@ -1708,6 +1708,37 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_ops_node_restart)
 
+/* The zero-quote native REST client (agent UX). `z23 api` is the bare
+ * alias; the canonical path stays ops.api so the top-level ops menu keeps
+ * its budget. Transport prefers the cookie-free <datadir>/api.sock AF_UNIX
+ * socket (POSIX only) and falls back to loopback TCP, sending auth only
+ * when that transport needs it. */
+ZCL_COMMAND_READY_COMMAND(
+    "ops.api", "ops", "api",
+    "Call the local node's REST API",
+    "One live HTTP exchange with this node's /api/v1 REST API, read at call "
+    "time: the transport actually used (unix_socket when <datadir>/api.sock "
+    "connects, else loopback_tcp on 127.0.0.1:<rpcport>), the HTTP status, "
+    "the method, the effective path, and the response body parsed as JSON "
+    "when it is JSON (raw text otherwise). A path starting with / and not "
+    "/api/v1 is auto-prefixed with /api/v1; the method defaults to GET. The "
+    "unix socket carries no Authorization or Cookie header; TCP sends "
+    "Bearer from Z23_CAP when set, else Basic from <datadir>/.cookie (a "
+    "cookie-free GET retries once with it on a 401). A 2xx answers ok:true; "
+    "any other status fails carrying the HTTP status and the body's error "
+    "fields.",
+    65536, "api,rest,http,client,agent,unix,socket,loopback,cookie",
+    "zcl.ops_api.input.v1", "zcl.ops_api.v1",
+    "method,path,body,idempotency_key,datadir,rpc_port", "method,path",
+    "z23 api GET /status",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_api)
+
 /* Telegram bot access for agents on any fleet host. `z23 telegram <leaf>` is
  * the short spelling of each leaf. The bot token lives in the owner-private
  * ~/.config/z23/telegram.env and never appears in argv, output or logs. */

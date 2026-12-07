@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the ops.api mock-listener tests. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_native_rest_cli.c", CAP_NETWORK|CAP_FS_WRITE, "binds throwaway AF_UNIX and loopback TCP mock listeners, captures the client's requests, and writes a fixture .cookie plus temp directories under the harness temp root; no node datadir is touched")

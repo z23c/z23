@@ -103,17 +103,31 @@ static bool command_registry_fleet_descriptor(
 }
 
 /* Leaf-scoped descriptor specials that predate the general type tables. */
-bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
-    const char *key, struct zcl_command_input_descriptor *out)
+/* The string-or-object leaves: one descriptor admitting either shape of the
+ * same document at one bound. dev.land.check_offer takes its offer JSON as
+ * an object or the verbatim text; ops.api `body` arrives as a JSON object
+ * through --input or as the JSON text through --body. */
+static bool command_registry_object_or_string_descriptor(
+    const struct zcl_command_spec *spec, const char *key,
+    struct zcl_command_input_descriptor *out)
 {
-    if (command_registry_fleet_descriptor(spec, key, out))
-        return true;
-    if (!strcmp(spec->path, "dev.land.check_offer") && !strcmp(key, "offer")) {
+    if ((!strcmp(spec->path, "dev.land.check_offer") && !strcmp(key, "offer")) ||
+        (!strcmp(spec->path, "ops.api") && !strcmp(key, "body"))) {
         out->type = JSON_OBJ;
         out->allows_string = true;
         out->max_bytes = zcl_command_registry_input_str_max(key);
         return true;
     }
+    return false;
+}
+
+bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out)
+{
+    if (command_registry_fleet_descriptor(spec, key, out))
+        return true;
+    if (command_registry_object_or_string_descriptor(spec, key, out))
+        return true;
     if ((!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) ||
         (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
         out->type = JSON_OBJ; return true;
@@ -178,6 +192,14 @@ size_t zcl_command_registry_input_str_max(const char *key)
         return ZCL_COMMAND_MAX_INPUT;
     /* lab.run stdin, lab.test cases text, lab.check either: 64 KiB input. */
     if (strcmp(key, "stdin") == 0 || strcmp(key, "cases") == 0)
+        return 64u * 1024u;
+    /* ops.api `body`: one JSON request body (string form on --body, object
+     * form in --input) for the node REST client, the same 64 KiB the
+     * handler's own ZA_BODY_MAX admits; both spellings of the input must
+     * accept the same document, so the flag and the --input budget share
+     * this one bound. A number, not a tools/ header: this file includes
+     * none under tools/. */
+    if (strcmp(key, "body") == 0)
         return 64u * 1024u;
     /* lab.run, lab.test, lab.live and lab.check `source`: one C23 translation
      * unit as text, the same 256 KiB a file may occupy (tools/command/lab.h

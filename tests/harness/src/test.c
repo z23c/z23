@@ -1457,6 +1457,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_pair_epoch(); }
     { extern int test_telegram(void);
       *failures += test_telegram(); }
+    { extern int test_native_rest_cli(void);
+      *failures += test_native_rest_cli(); }
     { extern int test_device_host_runtime(void);
       *failures += test_device_host_runtime(); }
     { extern int test_native_tunnel_export(void);

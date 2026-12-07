@@ -319,6 +319,7 @@ void zcl_native_handle_ops_slot_activate(const struct zcl_command_request *, str
 void zcl_native_handle_ops_slot_status(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_storage_summary(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_node_restart(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_api(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telegram_status(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telegram_send(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telegram_inbox(const struct zcl_command_request *, struct zcl_command_reply *);

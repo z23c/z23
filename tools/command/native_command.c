@@ -127,6 +127,10 @@ bool zcl_native_command_is_root(const char *word)
         /* `z23 telegram <status|send|inbox|configure>` are bare aliases of the
          * ops.telegram leaves (engine/composition/commands/ops.def). */
         "telegram",
+        /* `z23 api GET /status` is the bare alias of ops.api
+         * (engine/composition/commands/ops.def): the zero-quote native REST
+         * client for the local node's /api/v1 surface. */
+        "api",
         /* Onboarding roots: `z23 join` is the first command a stranger runs
          * after installing, and `z23 update` the one they reach for later.
          * Both are bare aliases of zcode.node.* (engine/composition/commands/zcode.def)
