@@ -16,6 +16,7 @@
 #endif
 
 #include "../../../apps/z23wallet/src/zw.h"
+#include "gui/backend_contract.h"
 #include "platform/private_file.h"
 #include "z23wallet_mock_node.h"
 
@@ -1845,6 +1846,161 @@ static void test_export_enabled(void)
     CHECK("File keeps cancellation available during an export", zw_model_can_export(&m));
 }
 
+static void home_publish(struct zw_model *m, struct gui_tree **tree, struct gui_ui **ui)
+{
+    *tree = gui_tree_new();
+    *ui = gui_ui_new(*tree);
+    m->have_wallet = true;
+    m->wallet.known = true;
+    m->wallet.private_reported = 750000000;
+    m->now_s = NOW_S;
+    zw_home_publish(m, *ui, NOW_S);
+}
+
+static void home_free(struct zw_model *m, struct gui_tree *tree, struct gui_ui *ui)
+{
+    gui_ui_free(ui);
+    gui_tree_free(tree);
+    zw_model_free(m);
+}
+
+static bool qualifier_is(struct gui_ui *ui, const char *want)
+{
+    const char *got = gui_ui_get(ui, "home.qualifier");
+    if (strcmp(got, want)) printf("    home.qualifier: %s\n", got);
+    return !strcmp(got, want);
+}
+
+static void test_cached_balance_dated(void)
+{
+    struct zw_model m;
+    struct gui_tree *tree;
+    struct gui_ui *ui;
+    zw_model_init(&m, ZW_PROFILE_AUTO);
+    m.conn = ZW_CONN_REFUSED;
+    m.wallet_cached = true;
+    m.have_chain = true;
+    m.chain.blocks = 12345;
+    m.chain.tiptime = NOW_S - 16;
+    home_publish(&m, &tree, &ui);
+    CHECK("a cached balance names its block and age",
+          qualifier_is(ui, "Last known balance from block 12,345 (16 s ago). Updates once connected."));
+    home_free(&m, tree, ui);
+}
+
+static void test_cached_balance_future_tip(void)
+{
+    struct zw_model m;
+    struct gui_tree *tree;
+    struct gui_ui *ui;
+    zw_model_init(&m, ZW_PROFILE_AUTO);
+    m.conn = ZW_CONN_REFUSED;
+    m.wallet_cached = true;
+    m.have_chain = true;
+    m.chain.blocks = 12345;
+    m.chain.tiptime = NOW_S + 5;
+    home_publish(&m, &tree, &ui);
+    CHECK("a cached balance with a future tip omits the age",
+          qualifier_is(ui, "Last known balance from block 12,345. Updates once connected."));
+    home_free(&m, tree, ui);
+}
+
+static void test_cached_balance_without_tip(void)
+{
+    struct zw_model m;
+    struct gui_tree *tree;
+    struct gui_ui *ui;
+    const char *generic = "Showing the last balance reported by this node.";
+    zw_model_init(&m, ZW_PROFILE_AUTO);
+    m.conn = ZW_CONN_REFUSED;
+    m.wallet_cached = true;
+    m.have_chain = true;
+    m.chain.blocks = 0;
+    m.chain.tiptime = NOW_S - 16;
+    home_publish(&m, &tree, &ui);
+    CHECK("a cached balance with no block height stays generic", qualifier_is(ui, generic));
+    home_free(&m, tree, ui);
+    zw_model_init(&m, ZW_PROFILE_AUTO);
+    m.conn = ZW_CONN_REFUSED;
+    m.wallet_cached = true;
+    m.have_chain = true;
+    m.chain.blocks = 12345;
+    m.chain.tiptime = 0;
+    home_publish(&m, &tree, &ui);
+    CHECK("a cached balance with no block time stays generic", qualifier_is(ui, generic));
+    home_free(&m, tree, ui);
+}
+
+static void test_held_balance_stays_generic(void)
+{
+    struct zw_model m;
+    struct gui_tree *tree;
+    struct gui_ui *ui;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    m.conn = ZW_CONN_ONLINE;
+    m.have_chain = true;
+    m.chain.application_held = true;
+    m.chain.blocks = 107;
+    m.chain.tiptime = NOW_S - 10;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "ironwood-rel2");
+    home_publish(&m, &tree, &ui);
+    CHECK("a held Ironwood balance stays the last reported value",
+          strstr(gui_ui_get(ui, "home.qualifier"), "last balance reported") != NULL);
+    home_free(&m, tree, ui);
+}
+
+static void test_live_balance_is_provisional(void)
+{
+    struct zw_model m;
+    struct gui_tree *tree;
+    struct gui_ui *ui;
+    zw_model_init(&m, ZW_PROFILE_AUTO);
+    m.conn = ZW_CONN_ONLINE;
+    m.have_chain = true;
+    m.chain.blocks = 100;
+    m.chain.headers = 120;
+    m.chain.tiptime = NOW_S;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
+    home_publish(&m, &tree, &ui);
+    CHECK("a live balance that is still moving says it is not final",
+          qualifier_is(ui, "Updating\xE2\x80\xA6 not final yet"));
+    home_free(&m, tree, ui);
+}
+
+static bool wheel_dy(uint32_t lines, float *dy)
+{
+    struct gui_event e;
+    float scale = gpar_wheel_line_scale(lines);
+    if (!gpar_wheel_event(GPAR_WIN32, 0.0f, 120.0f * scale, false, 4, 8, 0, &e)) return false;
+    *dy = e.wheel.dy;
+    return true;
+}
+
+static void test_wheel_line_scale(void)
+{
+    float dy = 0.0f;
+    CHECK("the Windows default of 3 lines is one notch", gpar_wheel_line_scale(3u) == 1.0f);
+    CHECK("six lines is twice a standard notch", gpar_wheel_line_scale(6u) == 2.0f);
+    CHECK("twelve lines is four standard notches", gpar_wheel_line_scale(12u) == 4.0f);
+    CHECK("one line is one third of a notch", gpar_wheel_line_scale(1u) == 1.0f / 3.0f);
+    CHECK("zero and values above 12 stay one notch",
+          gpar_wheel_line_scale(0u) == 1.0f && gpar_wheel_line_scale(13u) == 1.0f);
+    CHECK("page scroll is two standard notches", gpar_wheel_line_scale(0xffffffffu) == 6.0f);
+    CHECK("six scroll lines make one notch move two rows", wheel_dy(6u, &dy) && dy == 2.0f);
+    CHECK("page scroll makes one notch move six rows", wheel_dy(0xffffffffu, &dy) && dy == 6.0f);
+    CHECK("the default three lines keep one row per notch", wheel_dy(3u, &dy) && dy == 1.0f);
+}
+
+static void test_caption_colors(void)
+{
+    CHECK("the caption color is the screen background",
+          gui_theme(GS_SCREEN)->bg == 0x0f1115u && gpar_colorref(gui_theme(GS_SCREEN)->bg) == 0x0015110fu);
+    CHECK("the title text color is the body foreground",
+          gui_theme(GS_BODY)->fg == 0xe6e6e6u && gpar_colorref(gui_theme(GS_BODY)->fg) == 0x00e6e6e6u);
+    CHECK("the frame color is the card border",
+          gui_theme(GS_CARD)->border == 0x2a2d35u && gpar_colorref(gui_theme(GS_CARD)->border) == 0x00352d2au);
+}
+
 int test_z23wallet_activity(void)
 {
     printf("\n=== z23wallet_activity ===\n");
@@ -1883,5 +2039,12 @@ int test_z23wallet_activity(void)
     test_export_enabled();
     export_units("regtest", true, "1 ZCL");
     export_units("ironwood-rel2", false, "1 ZCT");
+    test_cached_balance_dated();
+    test_cached_balance_future_tip();
+    test_cached_balance_without_tip();
+    test_held_balance_stays_generic();
+    test_live_balance_is_provisional();
+    test_wheel_line_scale();
+    test_caption_colors();
     return g_fail;
 }

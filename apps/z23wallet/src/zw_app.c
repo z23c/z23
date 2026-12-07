@@ -1789,6 +1789,22 @@ static bool menu_key(struct app *a, const struct gui_event *ev)
     }
 }
 
+/* Selectable labels (the private balance, an address, a path) copy through the
+ * GUI after this handler returns false. Confirm them here so the status bar
+ * matches a table copy. */
+static bool copy_selectable(struct app *a)
+{
+    int at = gui_tree_find(a->tree, a->ui->focus);
+    if (at < 0) return false;
+    const struct gui_node *n = &a->tree->nodes[at];
+    if (n->kind != GUI_TEXT || (n->flags & GUI_F_SELECTABLE) == 0) return false;
+    const char *text = n->bind[0] ? gui_ui_get(a->ui, n->bind) : gui_tree_text(a->tree, n);
+    if (!text || !text[0]) return false;
+    copy_text(a, text, !strcmp(n->id, "h_hero_amount") ? "Balance copied to clipboard"
+                                                       : "Copied to clipboard");
+    return true;
+}
+
 static bool copy_key(struct app *a, uint32_t mods)
 {
     if (mods == (GUI_MOD_CTRL | GUI_MOD_SHIFT) && a->screen == ZW_SCREEN_RECEIVE) {
@@ -1800,6 +1816,7 @@ static bool copy_key(struct app *a, uint32_t mods)
         [ZW_SCREEN_NAMES] = "names_table", [ZW_SCREEN_TOKENS] = "tokens_table",
     };
     if (mods != GUI_MOD_CTRL || a->screen >= ZW_SCREEN_COUNT) return false;
+    if (copy_selectable(a)) return true;
     const char *id = table_ids[a->screen];
     if (!id || strcmp(id, a->ui->focus)) return false;
     const struct gui_table_state *table = gui_ui_table_find(a->ui, id);

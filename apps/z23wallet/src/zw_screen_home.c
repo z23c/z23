@@ -300,11 +300,32 @@ static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *u
     return "Reported total";
 }
 
-static const char *balance_qualifier(const struct zw_model *m, int64_t now_s)
+/* Dated only when the cache recorded a real tip. A held Ironwood profile, or a
+ * cache with no height or time, keeps the generic last-balance sentence. */
+static void cached_balance_line(const struct zw_model *m, int64_t now_s, char *buf, size_t cap)
 {
-    if (zw_display_connection(m) != ZW_CONN_ONLINE || m->wallet_cached || zw_sync_classify(m, now_s) == ZW_SYNC_HELD)
-        return "Showing the last balance reported by this node.";
-    return "Updating" ELLIPSIS " not final yet";
+    char height[32];
+    char age[32];
+    zw_fmt_int(m->chain.blocks, height, sizeof(height));
+    if (now_s < m->chain.tiptime) {
+        snprintf(buf, cap, "Last known balance from block %s. Updates once connected.", height);
+        return;
+    }
+    zw_fmt_age(now_s - m->chain.tiptime, age, sizeof(age));
+    snprintf(buf, cap, "Last known balance from block %s (%s ago). Updates once connected.", height, age);
+}
+
+static void balance_qualifier(const struct zw_model *m, int64_t now_s, char *buf, size_t cap)
+{
+    if (m->wallet_cached && m->chain.blocks > 0 && m->chain.tiptime > 0) {
+        cached_balance_line(m, now_s, buf, cap);
+        return;
+    }
+    const char *text = "Updating" ELLIPSIS " not final yet";
+    if (zw_display_connection(m) != ZW_CONN_ONLINE || m->wallet_cached ||
+        zw_sync_classify(m, now_s) == ZW_SYNC_HELD)
+        text = "Showing the last balance reported by this node.";
+    zw_copy(buf, cap, text);
 }
 
 static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
@@ -343,7 +364,9 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
         zw_publish_text(ui, "home.total", "%s: %s", total_label, a);
     } else zw_publish_text(ui, "home.total", "%s unavailable", total_label);
     if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
-    gui_ui_set(ui, "home.qualifier", balance_qualifier(m, now_s));
+    char q[160];
+    balance_qualifier(m, now_s, q, sizeof(q));
+    gui_ui_set(ui, "home.qualifier", q);
 }
 
 void zw_home_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)

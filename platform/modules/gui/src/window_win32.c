@@ -30,6 +30,8 @@
 #define CURSOR_WAIT MAKEINTRESOURCEW(32514)
 #define CURSOR_HAND MAKEINTRESOURCEW(32649)
 
+static_assert(WHEEL_PAGESCROLL == 0xffffffffu, "wheel page sentinel");
+
 struct w32 {
     HWND hwnd;
     HDC mem_dc;
@@ -51,6 +53,7 @@ struct w32 {
     bool dpi_changing; /* SetWindowPos sends WM_SIZE synchronously. */
     bool size_received;
     enum gui_cursor cursor;
+    uint32_t wheel_lines; /* SPI_GETWHEELSCROLLLINES; 3 when the API fails */
 };
 
 static struct w32 *st(const struct gui_window *w) { return (struct w32 *)w->be; }
@@ -94,6 +97,23 @@ static BOOL adjust_frame(RECT *r, DWORD style, DWORD ex_style, UINT dpi)
                   : AdjustWindowRectEx(r, style, FALSE, ex_style);
 }
 
+static COLORREF colorref_of(uint32_t rgb)
+{
+    return (COLORREF)gpar_colorref(rgb);
+}
+
+/* 35/36/34 = DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_BORDER_COLOR.
+ * Windows 10 ignores the attributes. */
+static void paint_caption(dwm_set_attr_fn set_attr, HWND h)
+{
+    COLORREF caption = colorref_of(gui_theme(GS_SCREEN)->bg);
+    COLORREF text = colorref_of(gui_theme(GS_BODY)->fg);
+    COLORREF border = colorref_of(gui_theme(GS_CARD)->border);
+    (void)set_attr(h, 35u, &caption, (DWORD)sizeof(caption));
+    (void)set_attr(h, 36u, &text, (DWORD)sizeof(text));
+    (void)set_attr(h, 34u, &border, (DWORD)sizeof(border));
+}
+
 static void apply_dark_titlebar(HWND h)
 {
     HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -104,8 +124,17 @@ static void apply_dark_titlebar(HWND h)
         /* 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); 19 = Win10 1809-1909. */
         if (FAILED(set_attr(h, 20u, &dark, (DWORD)sizeof(dark))))
             (void)set_attr(h, 19u, &dark, (DWORD)sizeof(dark));
+        paint_caption(set_attr, h);
     }
     FreeLibrary(dwm);
+}
+
+static void refresh_wheel_lines(struct w32 *s)
+{
+    UINT lines = 3;
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0))
+        lines = 3;
+    s->wheel_lines = (uint32_t)lines;
 }
 
 static void make_dpi_aware(void)
@@ -215,11 +244,19 @@ static void cancel_buttons(struct gui_window *w)
     s->clicks = 0;
 }
 
+static float vertical_wheel(const struct w32 *s, float delta)
+{
+    float scale = gpar_wheel_line_scale(s->wheel_lines);
+    return scale == 1.0f ? delta : delta * scale;
+}
+
 static void on_wheel(struct gui_window *w, WPARAM wp, LPARAM lp, bool horizontal)
 {
+    struct w32 *s = st(w);
     POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-    ScreenToClient(st(w)->hwnd, &p);
+    ScreenToClient(s->hwnd, &p);
     float d = (float)GET_WHEEL_DELTA_WPARAM(wp);
+    if (!horizontal) d = vertical_wheel(s, d);
     struct gui_event e;
     if (gpar_wheel_event(GPAR_WIN32, horizontal ? d : 0.0f,
                          horizontal ? 0.0f : d, false, p.x, p.y, cur_mods(), &e))
@@ -444,6 +481,7 @@ static LRESULT win_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
         if (!st(w)->releasing_capture && (HWND)lp != h) cancel_buttons(w);
         return 0;
     case WM_GUI_WAKE: return 0;
+    case WM_SETTINGCHANGE: refresh_wheel_lines(st(w)); break;
     default: break;
     }
     *handled = false;
@@ -642,6 +680,7 @@ static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,
         w32_close(w);
         return false;
     }
+    refresh_wheel_lines(s);
     apply_dark_titlebar(s->hwnd);
     if (s->gl && !gui_win32_gl_create(w, s->hwnd, d->gl, err, cap)) {
         DestroyWindow(s->hwnd);

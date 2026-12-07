@@ -204,6 +204,18 @@ bool gpar_wheel_event(enum gpar_native native, float dx, float dy, bool precise,
     *out = (struct gui_event){.type = GUI_EV_MOUSE_WHEEL, .mods = mods, .wheel = {x, y, dx, dy}};
     return true;
 }
+float gpar_wheel_line_scale(uint32_t lines)
+{
+    if (lines == 0xffffffffu)
+        return 6.0f;
+    if (lines >= 1u && lines <= 12u && lines != 3u)
+        return (float)lines / 3.0f;
+    return 1.0f;
+}
+uint32_t gpar_colorref(uint32_t rgb)
+{
+    return ((rgb & 0xffu) << 16) | (rgb & 0xff00u) | ((rgb >> 16) & 0xffu);
+}
 static bool gpar_click_near(const struct gpar_click *s, const struct gpar_click_policy *p,
                             int32_t x, int32_t y)
 {

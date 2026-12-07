@@ -2189,6 +2189,13 @@ static void test_home_public_funds(void)
     scene_free(&s);
 }
 
+static bool qualifier_is(struct gui_ui *ui, const char *want)
+{
+    const char *got = gui_ui_get(ui, "home.qualifier");
+    if (strcmp(got, want)) printf("    home.qualifier: %s\n", got);
+    return !strcmp(got, want);
+}
+
 static void test_home_states(void)
 {
     struct scene s = {0};
@@ -2209,7 +2216,7 @@ static void test_home_states(void)
     s.m.wallet_cached = true;
     zw_home_publish(&s.m, s.ui, s.m.now_s);
     CHECK("Lost node: the last reported balance is labeled as cached",
-          !strcmp(gui_ui_get(s.ui, "home.qualifier"), "Showing the last balance reported by this node."));
+          qualifier_is(s.ui, "Last known balance from block 1,100,000 (116 days ago). Updates once connected."));
     scene_free(&s);
     memset(&s, 0, sizeof(s));
     model_from(&s.m, "home_unconfirmed", "hunc", ZW_PROFILE_AUTO);
@@ -3106,6 +3113,28 @@ static void check_shortcuts_dialog(struct app *a)
     CHECK("OK closes keyboard shortcuts", chooser_click(a, "shortcuts_ok") && !modal_open(a));
 }
 
+static void check_hero_balance_copy(struct app *a)
+{
+    gui_ui_focus(a->ui, "h_hero_amount");
+    const char *amount = gui_ui_get(a->ui, "home.private");
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("the private balance is present to copy", amount[0] != 0);
+    CHECK("Ctrl+C on the private balance copies it", clipboard_is(a, amount));
+    CHECK("the status bar confirms the balance copy", !strcmp(a->model.msg, "Balance copied to clipboard"));
+}
+
+static void check_receive_text_copy(struct app *a)
+{
+    press_shortcut(a, GUI_KEY_3, GUI_MOD_CTRL);
+    gui_ui_focus(a->ui, "r_address");
+    const char *address = gui_ui_get(a->ui, "receive.address");
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Receive shows an address that can be copied", address[0] != 0);
+    CHECK("Ctrl+C on the receive address copies it", clipboard_is(a, address));
+    CHECK("a selectable address confirms the copy", !strcmp(a->model.msg, "Copied to clipboard"));
+    press_shortcut(a, GUI_KEY_1, GUI_MOD_CTRL);
+}
+
 static void check_shortcut_home_copy(struct app *a)
 {
     char clip[100];
@@ -3173,6 +3202,8 @@ static void test_wallet_shortcuts(void)
         a.model_dirty = true;
         render(&a);
         check_shortcuts_dialog(&a);
+        check_hero_balance_copy(&a);
+        check_receive_text_copy(&a);
         check_shortcut_home_copy(&a);
         check_shortcut_activity_copy(&a);
         check_shortcut_block_lookup(&a);

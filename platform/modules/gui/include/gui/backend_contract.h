@@ -53,6 +53,11 @@ struct gui_event gpar_key_event(enum gpar_native native, uint32_t symbol, uint32
 uint8_t gpar_button(enum gpar_native native, uint32_t button);
 bool gpar_wheel_event(enum gpar_native native, float dx, float dy, bool precise, int32_t x,
                       int32_t y, uint32_t mods, struct gui_event *out);
+/* SPI_GETWHEELSCROLLLINES. 3 (and any value outside 1..12) is one notch.
+ * 0xFFFFFFFF is WHEEL_PAGESCROLL: two standard notches of travel (6.0). */
+float gpar_wheel_line_scale(uint32_t lines);
+/* 0xRRGGBB to COLORREF 0x00BBGGRR. */
+uint32_t gpar_colorref(uint32_t rgb);
 uint8_t gpar_click_count(struct gpar_click *state, const struct gpar_click_policy *policy,
                          uint64_t now, int32_t x, int32_t y, uint8_t button);
 bool gpar_format_valid(const struct gpar_format *format);
