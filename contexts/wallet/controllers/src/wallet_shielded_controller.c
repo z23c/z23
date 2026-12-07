@@ -235,6 +235,72 @@ bool rpc_z_listaddresses(const struct json_value *params, bool help,
     return true;
 }
 
+/* The chain's verdict on one row-unspent note: its nullifier against the
+ * durable consensus spent set, the exact authority walletsummary's note
+ * annotation consults. True only on a definitive spent answer; an unreadable
+ * or incomplete set keeps the note, so a genuinely unspent note is never
+ * dropped from a listing or balance. The row-local spent flag can lag this
+ * set (backfill, rescan, legacy import), which is why the read commands ask
+ * the chain instead of trusting the row alone. */
+static bool wallet_note_spent_on_chain(const struct db_sapling_note *n)
+{
+    bool spent = false;
+    return node_db_sapling_nullifier_is_spent(n->nullifier, &spent) && spent;
+}
+
+/* The address's row-unspent notes: rows whose ivk and diversifier match,
+ * inside the minconf window, that the chain's nullifier authority has not
+ * spent. Mirrors the row selection db_sapling_note_balance_for_diversifier_
+ * minconf performed in SQL and adds the chain spend filter walletsummary
+ * applies, so the two read paths can never disagree. -1 when the rows cannot
+ * be read or the sum overflows. */
+static int64_t wallet_address_notes_balance(struct node_db *ndb,
+                                            const uint8_t ivk[32],
+                                            const uint8_t diversifier[11],
+                                            int tip, int minconf)
+{
+    struct db_sapling_note *notes = NULL;
+    int count = db_sapling_note_list_unspent_alloc(ndb, &notes);
+    if (count < 0)
+        return -1;
+    int64_t total = 0;
+    int64_t max_height = (int64_t)tip - minconf + 1;
+    for (int i = 0; i < count; i++) {
+        const struct db_sapling_note *n = &notes[i];
+        if (memcmp(n->ivk, ivk, 32) != 0 ||
+            memcmp(n->diversifier, diversifier, 11) != 0)
+            continue;
+        if (minconf > 0 && (n->block_height < 1 || n->block_height > max_height))
+            continue;
+        if (wallet_note_spent_on_chain(n))
+            continue;
+        if (n->value > INT64_MAX - total) {
+            free(notes);
+            return -1;
+        }
+        total += n->value;
+    }
+    free(notes);
+    return total;
+}
+
+/* Sum of row-unspent notes the chain's nullifier authority has not spent.
+ * -1 when the total overflows; the caller already failed closed on a row
+ * read error. */
+static int64_t wallet_unspent_notes_balance(struct db_sapling_note *notes,
+                                            int count)
+{
+    int64_t total = 0;
+    for (int i = 0; i < count; i++) {
+        if (wallet_note_spent_on_chain(&notes[i]))
+            continue;
+        if (notes[i].value > INT64_MAX - total)
+            return -1;
+        total += notes[i].value;
+    }
+    return total;
+}
+
 static bool wallet_sapling_address_balance(struct wallet_rpc_context *ctx,
         const uint8_t z_d[11], const uint8_t z_pkd[32], int minconf,
         struct json_value *result)
@@ -243,8 +309,8 @@ static bool wallet_sapling_address_balance(struct wallet_rpc_context *ctx,
      * z_listunspent read it). The in-memory note array is a strict subset
      * post-restart (no load-from-DB path) and its `confirms` field is never
      * populated, so trusting it here under-reported the balance and ignored
-     * minconf. Always derive the per-address balance from the DB with a
-     * minconf-aware query. */
+     * minconf. Always derive the per-address balance from the DB rows with a
+     * minconf-aware and chain-spend-aware filter. */
     if (!wallet_ctx_db_ready(ctx)) return wallet_balance_unavailable(result);
     int64_t balance = 0;
     const struct sapling_key_entry *ske =
@@ -257,8 +323,8 @@ static bool wallet_sapling_address_balance(struct wallet_rpc_context *ctx,
             tip = db_wallet_chain_tip_height(ctx->node_db);
             if (tip < 0) return wallet_balance_unavailable(result);
         }
-        balance = db_sapling_note_balance_for_diversifier_minconf(
-            ctx->node_db, ske->ivk, z_d, tip, minconf);
+        balance = wallet_address_notes_balance(ctx->node_db, ske->ivk, z_d,
+                                               tip, minconf);
         if (balance < 0) return wallet_balance_unavailable(result);
     }
     char buf[32];
@@ -364,6 +430,13 @@ bool rpc_z_listunspent(const struct json_value *params, bool help,
         int verified_height = reducer_frontier_provable_tip_cached();
         for (int i = 0; i < count; i++) {
             struct db_sapling_note *n = &db_notes[i];
+            /* The row flag can lag the chain: a backfill, rescan or legacy
+             * import can leave a spent note's row still unspent. A note whose
+             * nullifier the durable spent set names is not unspent money, so
+             * it never reaches the list; an unreadable set keeps it, exactly
+             * as walletsummary decides the same question. */
+            if (wallet_note_spent_on_chain(n))
+                continue;
             int64_t confirms = n->block_height > 0 && n->block_height <= verified_height
                 ? (int64_t)verified_height - n->block_height + 1 : 0;
             if (confirms < minconf)
@@ -401,19 +474,24 @@ bool rpc_z_listunspent(const struct json_value *params, bool help,
 }
 
 struct wallet_owned_balances {
-    int64_t shielded;
     int64_t encumbered;
+    struct db_sapling_note *notes; /* row-unspent notes; the caller frees */
+    int note_count;
 };
 
+/* Read the wallet's unspent note rows and both encumbered sums in one
+ * snapshot. The rows leave the snapshot unsummed: the chain spend filter
+ * runs after it, outside every node database lock, the same discipline
+ * walletsummary's note annotation keeps. */
 static bool wallet_read_owned_balances(struct node_db *db, void *context)
 {
     struct wallet_owned_balances *balances = context;
-    int64_t shielded = db_sapling_note_balance(db);
+    balances->note_count = db_sapling_note_list_unspent_alloc(db, &balances->notes);
     int64_t t_locked = db_wallet_utxo_encumbered_balance(db);
     int64_t z_locked = db_sapling_note_encumbered_balance(db);
-    if (shielded < 0 || t_locked < 0 || z_locked < 0 || t_locked > INT64_MAX - z_locked)
+    if (balances->note_count < 0 || t_locked < 0 || z_locked < 0 ||
+        t_locked > INT64_MAX - z_locked)
         return false;
-    balances->shielded = shielded;
     balances->encumbered = t_locked + z_locked;
     return true;
 }
@@ -450,13 +528,20 @@ bool rpc_z_gettotalbalance(const struct json_value *params, bool help,
     int64_t t_balance = wallet_transparent_spendable_balance_diagnose(
         ctx, &freshness);
 
-    /* Shielded balance: always from SQLite (authoritative source) */
+    /* Shielded balance: always from SQLite rows (authoritative source),
+     * minus every note the chain's nullifier set has already spent. */
     if (t_balance < 0 || !wallet_ctx_db_ready(ctx)) return wallet_balance_unavailable(result);
-    struct wallet_owned_balances balances;
-    if (!wallet_db_read_snapshot(ctx->node_db, wallet_read_owned_balances, &balances))
+    struct wallet_owned_balances balances = {0};
+    if (!wallet_db_read_snapshot(ctx->node_db, wallet_read_owned_balances, &balances)) {
+        free(balances.notes);
         return wallet_balance_unavailable(result);
-    int64_t z_balance = balances.shielded;
+    }
+    int64_t z_balance = wallet_unspent_notes_balance(balances.notes,
+                                                     balances.note_count);
     int64_t encumbered = balances.encumbered;
+    free(balances.notes);
+    if (z_balance < 0)
+        return wallet_balance_unavailable(result);
 
     /* A reorg can resurrect an outgoing transaction into the mempool. Its
      * inputs remain ours but are deliberately unavailable for a second spend.
@@ -511,7 +596,7 @@ static bool wallet_received_tip(struct wallet_rpc_context *ctx, int minconf,
 
 static void wallet_received_entry_push(struct json_value *result,
                                        const struct db_sapling_note *n,
-                                       int confirms)
+                                       int confirms, bool spent_on_chain)
 {
     struct json_value entry = {0};
     json_init(&entry);
@@ -526,7 +611,10 @@ static void wallet_received_entry_push(struct json_value *result,
     json_push_kv_real(&entry, "amount", strtod(amt, NULL));
     json_push_kv_int(&entry, "confirmations", confirms);
     json_push_kv_bool(&entry, "change", false);
-    json_push_kv_bool(&entry, "spent", n->is_spent);
+    /* Spent is the chain's nullifier verdict, not the row flag alone: the
+     * row can lag a spend a backfill or import recorded only in the durable
+     * spent set, the same divergence z_listunspent and the summary exclude. */
+    json_push_kv_bool(&entry, "spent", n->is_spent || spent_on_chain);
     /* The database memo is zero-padded to the full 512 bytes the memory copy
      * always carried, so the memo fields come out the same. */
     wallet_memo_to_json(&entry, n->memo, 512);
@@ -605,7 +693,8 @@ bool rpc_z_listreceivedbyaddress(const struct json_value *params,
             confirms = 0;
         if (confirms < minconf)
             continue;
-        wallet_received_entry_push(result, n, confirms);
+        bool spent_on_chain = !n->is_spent && wallet_note_spent_on_chain(n);
+        wallet_received_entry_push(result, n, confirms, spent_on_chain);
     }
     free(notes);
     return true;

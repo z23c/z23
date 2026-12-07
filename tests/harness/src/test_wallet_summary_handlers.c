@@ -3,7 +3,11 @@
  * The walletsummary, wallethistory and walletlatestaddress RPC handlers
  * driven end to end over an isolated node.db and progress store: locked boot,
  * failed reads, unknown tip, witness and spent-set state, memo detail and the
- * log lines they write. No wallet file, key, node or network is involved. */
+ * log lines they write. No wallet file, key, node or network is involved.
+ * The z_* read handlers (z_listunspent, z_gettotalbalance, z_getbalance,
+ * z_listreceivedbyaddress) are driven here too: a note row whose nullifier
+ * the durable spent set already names must be excluded from every read,
+ * exactly as walletsummary excludes it, while genuinely unspent notes stay. */
 
 #include "test/test_core.h"
 
@@ -43,6 +47,10 @@
 
 static uint8_t g_ivk[32];
 static uint8_t g_ivk2[32];
+/* A diversifier the Sapling diversifier check accepts, for notes whose
+ * address must round-trip through the keystore's owned-address lookup. */
+static const uint8_t g_valid_div[11] = {0xf1,0x9d,0x9b,0x79,0x7e,0x39,
+                                        0xf3,0x37,0x44,0x58,0x39};
 
 struct rig {
     struct wallet *wallet;
@@ -1000,6 +1008,152 @@ static int test_ironwood_ownership_coverage(void)
     return failures;
 }
 
+/* A note whose row still says unspent while the durable nullifier set
+ * already names it: the exact state a backfill, rescan or legacy import
+ * leaves behind, and the one the live mainnet wallet over-reported 3x. The
+ * z_* read commands must apply the same chain authority the walletsummary
+ * annotation applies, so the spent note reaches no listing or balance while
+ * the genuinely unspent note stays in every one. */
+static bool zsp_put_note(struct node_db *ndb, uint8_t tx, uint32_t idx,
+                         const uint8_t ivk[32], const uint8_t pk_d[32],
+                         int64_t value, int height)
+{
+    uint8_t txid[32], rcm[32], cm[32], nf[32], memo[512];
+    memset(txid, tx, 32);
+    memset(rcm, 0x05, 32);
+    memset(cm, tx, 32);
+    cm[0] = (uint8_t)idx;
+    memset(nf, tx ^ 0x5a, 32);
+    nf[0] = (uint8_t)idx;
+    memset(memo, 0xf6, sizeof(memo));
+    return node_db_sync_sapling_note(ndb, txid, idx, value, rcm, memo, 512,
+                                     ivk, g_valid_div, pk_d, cm, nf, height);
+}
+
+/* The address of the test notes: one valid diversifier and the pk_d the
+ * keystore's first key derives for it, so z_getbalance's owned-address
+ * lookup matches. */
+static bool zsp_address(char *out, size_t cap, const uint8_t pk_d[32])
+{
+    const struct chain_params *cp = chain_params_get();
+    return cp && sapling_encode_payment_address(g_valid_div, pk_d,
+        cp->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS], out, cap);
+}
+
+static int test_z_reads_exclude_chain_spent_notes(void)
+{
+    struct rig r;
+    int failures = 0;
+    TEST_CASE("z reads: a spent nullifier excludes the note, matching summary") {
+        uint8_t pk_d[32], nf[32];
+        char addr[128], hex[65];
+        struct json_value j, p, v;
+        bool ok;
+        ASSERT(rig_open(&r, true));
+        ASSERT(sapling_ivk_to_pkd(g_ivk, g_valid_div, pk_d));
+        ASSERT(zsp_address(addr, sizeof(addr), pk_d));
+        /* 2 ZCL at 250 whose nullifier the chain revealed at 290 while the
+         * row stays unspent; 5 ZCL at 280 genuinely unspent, witness at tip. */
+        ASSERT(zsp_put_note(&r.ndb, 0x81, 0, g_ivk, pk_d, 2 * ZCL1, 250));
+        ASSERT(zsp_put_note(&r.ndb, 0x82, 0, g_ivk, pk_d, 5 * ZCL1, 280));
+        ASSERT(save_witness(&r.ndb, 0x82, TIP));
+        wsh_note_nullifier(0x81, 0, nf);
+        ASSERT(nullifier_kv_add(progress_store_db(), nf,
+                                NULLIFIER_POOL_SAPLING, 290));
+
+        /* z_listunspent lists only the live note, with the zclassicd shape. */
+        uint8_t txid[32];
+        json_init(&p);
+        json_set_array(&p);
+        json_init(&j);
+        ok = rpc_z_listunspent(&p, false, &j);
+        json_free(&p);
+        ASSERT(ok);
+        ASSERT(j.type == JSON_ARR && j.num_children == 1);
+        if (j.num_children == 1) {
+            const struct json_value *e = &j.children[0];
+            memset(txid, 0x82, 32);
+            wallet_txid_hex_le(txid, hex);
+            ASSERT_STR_EQ(json_get_str(json_get(e, "txid")), hex);
+            ASSERT_STR_EQ(json_get_str(json_get(e, "amount")), "5.00000000");
+            ASSERT_EQ(json_get_int(json_get(e, "outindex")), 0);
+            ASSERT_EQ(json_get_int(json_get(e, "block_height")), 280);
+            ASSERT_STR_EQ(json_get_str(json_get(e, "address")), addr);
+        }
+        json_free(&j);
+
+        /* z_gettotalbalance counts the live note as the private balance. */
+        json_init(&p);
+        json_set_array(&p);
+        json_init(&j);
+        ok = rpc_z_gettotalbalance(&p, false, &j);
+        json_free(&p);
+        ASSERT(ok);
+        ASSERT_STR_EQ(json_get_str(json_get(&j, "private")), "5.00000000");
+        ASSERT_STR_EQ(json_get_str(json_get(&j, "total")), "5.00000000");
+        ASSERT_STR_EQ(json_get_str(json_get(&j, "transparent")), "0.00000000");
+        json_free(&j);
+
+        /* z_getbalance for the owning address counts the live note only. */
+        json_init(&p);
+        json_set_array(&p);
+        json_init(&v);
+        json_set_str(&v, addr);
+        json_push_back(&p, &v);
+        json_free(&v);
+        json_init(&v);
+        json_set_int(&v, 1);
+        json_push_back(&p, &v);
+        json_free(&v);
+        json_init(&j);
+        ok = rpc_z_getbalance(&p, false, &j);
+        json_free(&p);
+        ASSERT(ok);
+        ASSERT_STR_EQ(json_get_str(&j), "5.00000000");
+        json_free(&j);
+
+        /* z_listreceivedbyaddress reports the chain's spent verdict. */
+        json_init(&p);
+        json_set_array(&p);
+        json_init(&v);
+        json_set_str(&v, addr);
+        json_push_back(&p, &v);
+        json_free(&v);
+        json_init(&v);
+        json_set_int(&v, 1);
+        json_push_back(&p, &v);
+        json_free(&v);
+        json_init(&j);
+        ok = rpc_z_listreceivedbyaddress(&p, false, &j);
+        json_free(&p);
+        ASSERT(ok);
+        ASSERT(j.type == JSON_ARR && j.num_children == 2);
+        memset(txid, 0x81, 32);
+        wallet_txid_hex_le(txid, hex);
+        for (size_t i = 0; i < j.num_children; i++) {
+            const struct json_value *e = &j.children[i];
+            bool spent = json_get_bool(json_get(e, "spent"));
+            if (strcmp(json_get_str(json_get(e, "txid")), hex) == 0)
+                ASSERT(spent);
+            else
+                ASSERT(!spent);
+        }
+        json_free(&j);
+
+        /* walletsummary already agreed with zclassicd: the spent note is
+         * reconciling, the live one is the whole spendable answer, so every
+         * read surface reports the same money. */
+        call_summary(&j, &ok);
+        ASSERT(ok);
+        ASSERT_EQ(field(&j, "spendable_zat"), 5 * ZCL1);
+        ASSERT_EQ(field(&j, "pending_zat"), 0);
+        ASSERT_EQ(field(&j, "reconciling_notes"), 1);
+        json_free(&j);
+        rig_close(&r);
+    } TEST_END
+    return failures;
+}
+
 static int run_rig_tests(void)
 {
     struct rig r;
@@ -1019,6 +1173,7 @@ static int run_rig_tests(void)
     failures += test_ironwood_ownership_coverage();
     failures += test_unknown_tip();
     failures += test_unlock_window();
+    failures += test_z_reads_exclude_chain_spent_notes();
     failures += test_send_skips_unready_note();
     failures += test_send_spends_one_key();
     failures += test_send_waits_for_depth();
