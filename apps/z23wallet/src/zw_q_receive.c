@@ -44,9 +44,15 @@ static bool receive_wallet_ready(const struct zw_model *m)
            !zw_beta15_locked(m, m->now_s) && !m->rcv.creating;
 }
 
+/* zclassicd and native Z23 can mint a receive address. Ironwood stays read-only. */
+static bool receive_profile_issues(enum zw_profile profile)
+{
+    return profile == ZW_PROFILE_ZCLASSICD || profile == ZW_PROFILE_Z23;
+}
+
 bool zw_receive_can_issue(const struct zw_model *m)
 {
-    return m && m->owner_interactive && m->profile == ZW_PROFILE_ZCLASSICD &&
+    return m && m->owner_interactive && receive_profile_issues(m->profile) &&
            m->conn == ZW_CONN_ONLINE && m->port && m->datadir[0] &&
            receive_wallet_ready(m) && zw_receive_chain_index(m) >= 0 &&
            !strcmp(m->chain.chain, m->regtest ? "regtest" : m->testnet ? "test" : "main");
@@ -173,22 +179,46 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, bool kee
     return e;
 }
 
+static void own_legacy_transparent(struct zw_rpc *r, struct zw_result *out)
+{
+    struct json_value addresses;
+    struct zw_rpc_error error = {0};
+    enum zw_err e = zw_rpc_call_init(r, "getaddressesbyaccount", "[\"\"]", &addresses, &error);
+    out->public_list_read = e == ZW_OK && addresses.type == JSON_ARR;
+    out->public_address_owned = false;
+    for (size_t i = 0; out->public_list_read && i < json_size(&addresses); i++) {
+        const char *address = json_get_str(json_at(&addresses, i));
+        if (!address) out->public_list_read = false;
+        else if (!strcmp(address, out->checked_transparent)) out->public_address_owned = true;
+    }
+    json_free(&addresses);
+}
+
+/* Z23 has no getaddressesbyaccount. validateaddress reports ismine for one address. */
+static void own_native_transparent(struct zw_rpc *r, struct zw_result *out)
+{
+    struct json_value v;
+    struct zw_rpc_error error = {0};
+    char params[48];
+    bool testnet = r->ep.testnet || r->ep.regtest;
+    out->public_list_read = false;
+    out->public_address_owned = false;
+    if (!zw_receive_transparent_valid(out->checked_transparent, testnet)) return;
+    snprintf(params, sizeof(params), "[\"%s\"]", out->checked_transparent);
+    enum zw_err e = zw_rpc_call_init(r, "validateaddress", params, &v, &error);
+    out->public_list_read = e == ZW_OK && v.type == JSON_OBJ;
+    out->public_address_owned = out->public_list_read && json_get_bool(json_get(&v, "isvalid")) &&
+                                json_get_bool(json_get(&v, "ismine"));
+    json_free(&v);
+}
+
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out)
 {
     enum zw_err roster = receive_list(r, -1, true, out);
-    if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_ZCLASSICD) {
-        struct json_value addresses;
-        struct zw_rpc_error error = {0};
-        enum zw_err e = zw_rpc_call_init(r, "getaddressesbyaccount", "[\"\"]", &addresses, &error);
-        out->public_list_read = e == ZW_OK && addresses.type == JSON_ARR;
-        out->public_address_owned = false;
-        for (size_t i = 0; out->public_list_read && i < json_size(&addresses); i++) {
-            const char *address = json_get_str(json_at(&addresses, i));
-            if (!address) out->public_list_read = false;
-            else if (!strcmp(address, out->checked_transparent)) out->public_address_owned = true;
-        }
-        json_free(&addresses);
-    }
+    if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_ZCLASSICD)
+        own_legacy_transparent(r, out);
+    else if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_Z23)
+        own_native_transparent(r, out);
     return roster;
 }
 

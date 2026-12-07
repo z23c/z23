@@ -216,7 +216,7 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
         if (v->nfrom == ZW_FROM_ITEMS) { v->from_more++; continue; }
         zw_decimal(r->zat, d, sizeof(d));
         zw_send_elide(r->addr, 16, el, sizeof(el));
-        snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s(%s %s)", el, d, unit);
+        snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s (%s %s)", el, d, unit);
         zw_copy(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), r->addr);
         if (!strcmp(r->addr, s->form.from)) zw_copy(v->from_label, sizeof(v->from_label), v->from_items[v->nfrom]);
         v->nfrom++;

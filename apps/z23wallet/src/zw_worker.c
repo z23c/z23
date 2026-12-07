@@ -303,6 +303,7 @@ bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, boo
     zw_copy(req->datadir, sizeof(req->datadir), m->datadir);
     zw_copy(req->chain, sizeof(req->chain), m->chain.chain);
     req->port = m->port;
+    req->profile = m->profile;
     req->regtest = m->regtest;
     req->testnet = m->testnet;
     req->transparent = m->rcv.transparent;

@@ -73,6 +73,10 @@ static int g_fail;
 #define SEND_T2 "t1Lz5sUzNoMBWmq8qk1zS4q5A54RgF5e4Ua"
 #define SEND_Z0 "zs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpq6d8g"
 #define SEND_Z1 "zs1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zx3shhc"
+#define ZW_TESTNET_Z "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu"
+#define ZW_TESTNET_Z2 "ztestsapling1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnsjnu4"
+#define ZW_TESTNET_T "tmLRMgaNqwsNhJcQ725cbgiGr2HJ5FSnqV5"
+#define ZW_TESTNET_TPUB "tmDddJvU8KbjorUxUQyQAW6wpduLWnF6ZnG"
 
 static void mkdirs(const char *path)
 {
@@ -4160,6 +4164,326 @@ static void test_receive_expired_click(struct node *n, const struct zw_model *mo
           r.err == ZW_ERR_BAD_REPLY && zw_beta15_locked(&a.model, wall_s()));
 }
 
+static void z23_arm(struct zw_model *m, bool testnet, const char *chain)
+{
+    zw_model_init(m, ZW_PROFILE_Z23);
+    m->owner_interactive = true;
+    m->conn = ZW_CONN_ONLINE;
+    m->port = 18232;
+    snprintf(m->datadir, sizeof(m->datadir), "%s", TMP "/z23-arm");
+    m->have_wallet = true;
+    m->wallet.known = true;
+    m->have_chain = true;
+    m->testnet = testnet;
+    snprintf(m->chain.chain, sizeof(m->chain.chain), "%s", chain);
+    m->rcv.lookup_done = true;
+}
+
+static void z23_roster(struct zw_receive *r, const char *address)
+{
+    zw_receive_forget(r, false);
+    r->lookup_done = true;
+    r->roster = calloc(1, sizeof(*r->roster));
+    if (!r->roster) return;
+    snprintf(r->roster[0], sizeof(r->roster[0]), "%s", address);
+    snprintf(r->selected, sizeof(r->selected), "%s", address);
+    r->count = 1;
+}
+
+static void test_z23_receive_gates(void)
+{
+    struct zw_model m;
+    z23_arm(&m, false, "main");
+    CHECK("native Z23 mainnet can issue and create",
+          zw_receive_can_issue(&m) && zw_receive_can_create(&m));
+    z23_roster(&m.rcv, SEND_Z0);
+    CHECK("native Z23 mainnet can add a private address",
+          zw_receive_can_add_private(&m) && !zw_receive_can_create(&m));
+    m.wallet.locked = true;
+    CHECK("a locked native Z23 wallet cannot issue", !zw_receive_can_issue(&m));
+    m.wallet.locked = false;
+    m.conn = ZW_CONN_REFUSED;
+    CHECK("an offline native Z23 wallet cannot issue", !zw_receive_can_issue(&m));
+    m.conn = ZW_CONN_ONLINE;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "test");
+    CHECK("native Z23 refuses a chain that is not the selected network", !zw_receive_can_issue(&m));
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
+    m.profile = ZW_PROFILE_RELEASE2;
+    CHECK("Ironwood cannot issue a receive address", !zw_receive_can_issue(&m));
+    zw_model_free(&m);
+    z23_arm(&m, true, "test");
+    CHECK("native Z23 testnet can issue and create",
+          zw_receive_can_issue(&m) && zw_receive_can_create(&m));
+    z23_roster(&m.rcv, ZW_TESTNET_Z);
+    CHECK("native Z23 testnet can add a private address",
+          zw_receive_can_add_private(&m) && !zw_receive_can_create(&m));
+    zw_model_free(&m);
+}
+
+static bool z23_ready(struct node *n, struct zw_model *m, const char *tag, bool testnet)
+{
+    memset(n, 0, sizeof(*n));
+    zw_model_init(m, ZW_PROFILE_Z23);
+    if (!node_start(n, NULL, tag)) return false;
+    n->opt.profile = ZW_PROFILE_Z23;
+    n->opt.public_testnet = testnet;
+    write_file(n->dir, "getblockchaininfo.json",
+               testnet ? "{\"chain\":\"test\",\"blocks\":1}" : "{\"chain\":\"main\",\"blocks\":1}");
+    write_file(n->dir, "z_listaddresses.json", "[]");
+    struct zw_result r = {0};
+    bool up = zw_query_run(n->rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    if (up) up = zw_model_apply(m, &r);
+    else zw_result_release(&r);
+    m->owner_interactive = true;
+    m->have_wallet = true;
+    m->wallet.known = true;
+    m->rcv.lookup_done = true;
+    return up && m->profile == ZW_PROFILE_Z23 && m->testnet == testnet &&
+           zw_receive_can_issue(m) && zw_receive_can_create(m);
+}
+
+static void z23_request(struct zw_receive_request *req, const struct zw_model *m)
+{
+    memset(req, 0, sizeof(*req));
+    snprintf(req->datadir, sizeof(req->datadir), "%s", m->datadir);
+    snprintf(req->chain, sizeof(req->chain), "%s", m->chain.chain);
+    req->port = m->port;
+    req->profile = m->profile;
+    req->testnet = m->testnet;
+    req->regtest = m->regtest;
+}
+
+static void test_z23_sapling(struct node *n, struct zw_model *m, const char *address)
+{
+    struct zw_receive_request req;
+    struct zw_result out = { .generation = m->generation };
+    z23_request(&req, m);
+    char body[128];
+    snprintf(body, sizeof(body), "\"%s\"", address);
+    write_file(n->dir, "z_getnewaddress.json", body);
+    m->rcv.creating = true;
+    zw_create_address_run(n->rpc, &req, &out);
+    int net = zw_receive_network_index(req.chain);
+    bool issued = out.err == ZW_OK && out.profile == ZW_PROFILE_Z23 && net >= 0 &&
+                  !strcmp(out.receive_addresses[net], address) &&
+                  zw_mock_saw(n->mock, "\"z_getnewaddress\",\"params\":[\"sapling\"]");
+    if (!issued) zw_result_release(&out);
+    bool shown = issued && zw_model_apply(m, &out) && zw_receive_address(m) &&
+                 !strcmp(zw_receive_address(m), address);
+    CHECK("native Z23 creates a Sapling receive address", shown);
+}
+
+static void test_z23_additional(struct node *n, struct zw_model *m, const char *first, const char *second)
+{
+    char listed[220];
+    snprintf(listed, sizeof(listed), "[\"%s\"]", first);
+    write_file(n->dir, "z_listaddresses.json", listed);
+    struct zw_result roster = { .generation = m->generation };
+    enum zw_err e = zw_query_run(n->rpc, ZW_Q_RECEIVE, &roster);
+    bool refreshed = e == ZW_OK && zw_model_apply(m, &roster);
+    if (e != ZW_OK) zw_result_release(&roster);
+    CHECK("the owned Sapling roster is ready for another address",
+          refreshed && zw_receive_can_add_private(m));
+    struct zw_receive_request req;
+    struct zw_result out = { .generation = m->generation };
+    z23_request(&req, m);
+    snprintf(req.previous_private, sizeof(req.previous_private), "%s", first);
+    char body[128];
+    snprintf(body, sizeof(body), "\"%s\"", second);
+    write_file(n->dir, "z_getnewaddress.json", body);
+    unsigned before = zw_mock_calls(n->mock, "z_getnewaddress");
+    m->rcv.creating = true;
+    zw_create_address_run(n->rpc, &req, &out);
+    int net = zw_receive_network_index(req.chain);
+    bool issued = out.err == ZW_OK && out.profile == ZW_PROFILE_Z23 && net >= 0 &&
+                  !strcmp(out.receive_addresses[net], second) &&
+                  (unsigned)zw_mock_calls(n->mock, "z_getnewaddress") == before + 1;
+    if (!issued) zw_result_release(&out);
+    bool hidden = issued && zw_model_apply(m, &out) && !zw_receive_address(m);
+    CHECK("native Z23 adds a distinct private address", issued && hidden);
+}
+
+static void test_z23_transparent(struct node *n, struct zw_model *m, const char *pub)
+{
+    struct zw_receive_request req;
+    struct zw_result out = { .generation = m->generation };
+    z23_request(&req, m);
+    req.transparent = true;
+    m->rcv.transparent = true;
+    char body[80];
+    snprintf(body, sizeof(body), "\"%s\"", pub);
+    write_file(n->dir, "getnewaddress.json", body);
+    m->rcv.creating = true;
+    zw_create_address_run(n->rpc, &req, &out);
+    bool issued = out.err == ZW_OK && out.profile == ZW_PROFILE_Z23 &&
+                  !strcmp(out.issued_transparent, pub) &&
+                  zw_receive_transparent_valid(pub, m->testnet) &&
+                  zw_mock_saw(n->mock, "\"getnewaddress\",\"params\":[]");
+    if (!issued) zw_result_release(&out);
+    bool shown = issued && zw_model_apply(m, &out) && zw_receive_address(m) &&
+                 !strcmp(zw_receive_address(m), pub);
+    CHECK("native Z23 creates a transparent receive address", shown);
+}
+
+static bool z23_own(struct node *n, struct zw_model *m, const char *pub, const char *body, struct zw_result *out)
+{
+    write_file(n->dir, "z_listaddresses.json", "[]");
+    write_file(n->dir, "validateaddress.json", body);
+    memset(out, 0, sizeof(*out));
+    snprintf(out->checked_transparent, sizeof(out->checked_transparent), "%s", pub);
+    enum zw_err e = zw_q_receive_run(n->rpc, out);
+    out->kind = ZW_Q_RECEIVE;
+    out->err = e;
+    out->generation = m->generation;
+    out->profile = m->profile;
+    out->port = m->port;
+    out->testnet = m->testnet;
+    out->regtest = m->regtest;
+    snprintf(out->datadir, sizeof(out->datadir), "%s", m->datadir);
+    return e == ZW_OK && out->public_list_read;
+}
+
+static void test_z23_own_show(struct node *n, struct zw_model *m, const char *pub)
+{
+    m->rcv.transparent = true;
+    snprintf(m->rcv.transparent_address, sizeof(m->rcv.transparent_address), "%s", pub);
+    struct zw_result out;
+    bool read = z23_own(n, m, pub, "{\"isvalid\":true,\"ismine\":true}", &out);
+    bool owned = read && out.public_address_owned;
+    unsigned legacy = zw_mock_calls(n->mock, "getaddressesbyaccount");
+    bool shown = false;
+    if (read) shown = zw_model_apply(m, &out) && zw_receive_address(m) &&
+                      !strcmp(zw_receive_address(m), pub) && owned && legacy == 0;
+    else zw_result_release(&out);
+    CHECK("Z23 validateaddress ismine shows the transparent address", shown);
+}
+
+static void test_z23_own_hide(struct node *n, struct zw_model *m, const char *pub)
+{
+    m->rcv.transparent = true;
+    m->rcv.transparent_confirmed = true;
+    snprintf(m->rcv.transparent_address, sizeof(m->rcv.transparent_address), "%s", pub);
+    struct zw_result out;
+    bool read = z23_own(n, m, pub, "{\"isvalid\":true,\"ismine\":false}", &out);
+    bool mine = read && out.public_address_owned;
+    bool hidden = false;
+    if (read) hidden = !mine && zw_model_apply(m, &out) && !m->rcv.transparent_address[0] &&
+                       !zw_receive_address(m);
+    else zw_result_release(&out);
+    CHECK("Z23 validateaddress ismine false hides the transparent address", hidden);
+}
+
+static void test_z23_locked(struct node *n, struct zw_model *m, bool transparent)
+{
+    static const char locked[] = "\"Error: wallet is locked - run walletunlock before creating addresses\"";
+    struct zw_receive_request req;
+    struct zw_result out = { .generation = m->generation };
+    z23_request(&req, m);
+    req.transparent = transparent;
+    m->rcv.transparent = transparent;
+    m->rcv.creating = true;
+    if (!transparent) write_file(n->dir, "z_listaddresses.json", "[]");
+    write_file(n->dir, transparent ? "getnewaddress.json" : "z_getnewaddress.json", locked);
+    zw_create_address_run(n->rpc, &req, &out);
+    int net = zw_receive_network_index(req.chain);
+    bool refused = out.err == ZW_ERR_RPC && out.rpc.code == -13 && !out.issued_transparent[0] &&
+                   net >= 0 && !out.receive_addresses[net][0];
+    if (out.err != ZW_ERR_RPC) zw_result_release(&out);
+    bool applied = refused && zw_model_apply(m, &out) && m->rcv.create_locked && !zw_receive_address(m);
+    CHECK(transparent ? "locked Z23 getnewaddress is not an address" :
+                        "locked Z23 z_getnewaddress is not an address", applied);
+}
+
+static void test_z23_issue_network(bool testnet, const char *tag, const char *first, const char *second,
+                                   const char *pub)
+{
+    struct node n;
+    struct zw_model m;
+    bool ready = z23_ready(&n, &m, tag, testnet);
+    CHECK(testnet ? "Z23 testnet can create receive addresses" : "Z23 mainnet can create receive addresses", ready);
+    if (!ready) {
+        zw_model_free(&m);
+        node_stop(&n);
+        return;
+    }
+    test_z23_sapling(&n, &m, first);
+    test_z23_additional(&n, &m, first, second);
+    test_z23_transparent(&n, &m, pub);
+    test_z23_own_show(&n, &m, pub);
+    test_z23_own_hide(&n, &m, pub);
+    test_z23_locked(&n, &m, false);
+    test_z23_locked(&n, &m, true);
+    zw_model_free(&m);
+    node_stop(&n);
+}
+
+static void test_z23_refuse_once(struct node *n, struct zw_receive_request req, const char *label)
+{
+    struct zw_result out = {0};
+    unsigned z = zw_mock_calls(n->mock, "z_getnewaddress");
+    unsigned t = zw_mock_calls(n->mock, "getnewaddress");
+    zw_create_address_run(n->rpc, &req, &out);
+    bool quiet = out.err != ZW_OK && (unsigned)zw_mock_calls(n->mock, "z_getnewaddress") == z &&
+                 (unsigned)zw_mock_calls(n->mock, "getnewaddress") == t;
+    CHECK(label, quiet);
+}
+
+static bool legacy_located(struct node *n, struct zw_model *m, const char *tag)
+{
+    memset(n, 0, sizeof(*n));
+    zw_model_init(m, ZW_PROFILE_ZCLASSICD);
+    if (!legacy_start(n, NULL, tag, "rpcuser=a\nrpcpassword=pw\n", "a:pw")) return false;
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
+    struct zw_result r = {0};
+    bool up = zw_query_run(n->rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    if (up) up = zw_model_apply(m, &r);
+    else zw_result_release(&r);
+    return up && m->profile == ZW_PROFILE_ZCLASSICD;
+}
+
+static void test_z23_profile_pairs(struct node *z23n, const struct zw_model *mz, struct node *leg,
+                                   const struct zw_model *ml)
+{
+    struct zw_receive_request req;
+    z23_request(&req, mz);
+    req.profile = ZW_PROFILE_ZCLASSICD;
+    test_z23_refuse_once(z23n, req, "a zclassicd click cannot mint on a Z23 node");
+    req.profile = ZW_PROFILE_RELEASE2;
+    test_z23_refuse_once(z23n, req, "Ironwood cannot mint on a Z23 node");
+    enum zw_profile saved = z23n->opt.profile;
+    z23n->opt.profile = ZW_PROFILE_RELEASE2;
+    req.profile = ZW_PROFILE_Z23;
+    test_z23_refuse_once(z23n, req, "a read-only Ironwood selection blocks Z23 issuance");
+    z23n->opt.profile = saved;
+    z23_request(&req, ml);
+    req.profile = ZW_PROFILE_Z23;
+    test_z23_refuse_once(leg, req, "a Z23 click cannot mint on zclassicd");
+    req.profile = ZW_PROFILE_RELEASE2;
+    test_z23_refuse_once(leg, req, "Ironwood cannot mint on zclassicd");
+}
+
+static void test_z23_profile_refuse(void)
+{
+    struct node z23n, leg;
+    struct zw_model mz, ml;
+    bool zready = z23_ready(&z23n, &mz, "z23_refuse", false);
+    bool lready = legacy_located(&leg, &ml, "z23_refuse_leg");
+    CHECK("cross-profile fixtures start", zready && lready);
+    if (zready && lready) test_z23_profile_pairs(&z23n, &mz, &leg, &ml);
+    zw_model_free(&mz);
+    zw_model_free(&ml);
+    node_stop(&z23n);
+    node_stop(&leg);
+}
+
+static void test_z23_receive(void)
+{
+    test_z23_receive_gates();
+    test_z23_issue_network(false, "z23rcv_mn", SEND_Z1, SEND_Z0, SEND_T1);
+    test_z23_issue_network(true, "z23rcv_tn", ZW_TESTNET_Z, ZW_TESTNET_Z2, ZW_TESTNET_TPUB);
+    test_z23_profile_refuse();
+}
+
 static void test_receive_create(void)
 {
     struct node n;
@@ -4182,7 +4506,7 @@ static void test_receive_create(void)
     m.owner_interactive = true;
     CHECK("an owner can request the first private address", zw_receive_can_create(&m));
     test_receive_expired_click(&n, &m);
-    struct zw_receive_request req = { .port = n.port };
+    struct zw_receive_request req = { .port = n.port, .profile = ZW_PROFILE_ZCLASSICD };
     snprintf(req.chain, sizeof(req.chain), "main");
     snprintf(req.datadir, sizeof(req.datadir), "%s", m.datadir);
     test_create_boundaries(&n, req);
@@ -5682,9 +6006,6 @@ static void zw_backup_test_native(void)
 #undef PHRASE_FIXTURE
 #undef PHRASE_FOUR
 
-#define ZW_TESTNET_Z "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu"
-#define ZW_TESTNET_T "tmLRMgaNqwsNhJcQ725cbgiGr2HJ5FSnqV5"
-
 static const char *zw_testnet_mock_wallet(struct node *n)
 {
 #if defined(_WIN32)
@@ -6076,9 +6397,6 @@ static void zw_faucet_test_home(void)
     app_case_down(&a, &n);
 }
 
-#undef ZW_TESTNET_T
-#undef ZW_TESTNET_Z
-
 #define SSE_HEADERS "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
 #define SSE_WARM "id: 1\nevent: status\ndata: {\"serving\":false,\"phase\":\"Loading block index\",\"progress_pct\":65}\n\n"
 #define SSE_READY "id: 2\nevent: status\ndata: {\"serving\":true,\"phase\":\"ready\",\"progress_pct\":100}\n\n"
@@ -6325,6 +6643,7 @@ int test_z23wallet(void)
     test_receive_inventory();
     test_create_owner_mode();
     test_receive_create();
+    test_z23_receive();
     test_receive_network_switch();
     test_receive_screen();
     test_locked_transparent_receive();

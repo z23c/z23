@@ -371,6 +371,7 @@ struct zw_receive_request {
     char previous_private[100]; /* selected address when requesting another one */
     uint16_t port;
     bool testnet, regtest, transparent;
+    enum zw_profile profile; /* node kind captured when the owner clicks */
 };
 struct zw_result {
     struct zw_tokens *tokens; /* owned until accepted by the model */

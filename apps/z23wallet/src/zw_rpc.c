@@ -263,11 +263,18 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     return exchange_sensitive(r, method, params_json, result, e, false);
 }
 
-/* A click binds the read worker's current legacy endpoint. A fresh chain and
+static bool receive_profile_ok(enum zw_profile profile)
+{
+    return profile == ZW_PROFILE_ZCLASSICD || profile == ZW_PROFILE_Z23;
+}
+
+/* A click binds the worker's current Z23 or zclassicd endpoint. A profile
+ * change between the click and this call is refused. A fresh chain and
  * owned-address list are read before the single issuance request. */
 static bool receive_endpoint(const struct zw_rpc *r, const struct zw_receive_request *req)
 {
-    return r->ep.valid && zw_endpoint_matches(&r->ep, ZW_PROFILE_ZCLASSICD, req->port, req->datadir) &&
+    return r->ep.valid && receive_profile_ok(req->profile) &&
+           zw_endpoint_matches(&r->ep, req->profile, req->port, req->datadir) &&
            r->ep.regtest == req->regtest && (r->ep.testnet || r->ep.regtest) == req->testnet;
 }
 
@@ -281,6 +288,12 @@ static enum zw_err confirm_receive_chain(struct zw_rpc *r, const char *expected,
     return e;
 }
 
+/* Z23 reports a locked wallet as a success string, not RPC -13. */
+static bool wallet_locked_text(const char *text)
+{
+    return text && strstr(text, "wallet is locked");
+}
+
 static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result *out)
 {
     struct json_value v = {0};
@@ -288,7 +301,10 @@ static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result
     enum zw_err e = exchange(r, transparent ? "getnewaddress" : "z_getnewaddress",
                              transparent ? "[]" : "[\"sapling\"]", &v, &out->rpc);
     const char *addr = json_get_str(&v);
-    if (e == ZW_OK && transparent) {
+    if (e == ZW_OK && wallet_locked_text(addr)) {
+        set_err(&out->rpc, ZW_ERR_RPC, -13, addr);
+        e = ZW_ERR_RPC;
+    } else if (e == ZW_OK && transparent) {
         if (zw_receive_transparent_valid(addr, out->testnet))
             zw_copy(out->issued_transparent, sizeof(out->issued_transparent), addr);
         else e = ZW_ERR_BAD_REPLY;
@@ -332,7 +348,7 @@ bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_re
 void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
 {
     out->kind = ZW_Q_CREATE_ADDRESS;
-    out->profile = ZW_PROFILE_ZCLASSICD;
+    out->profile = r->ep.profile;
     out->port = req->port;
     out->testnet = req->testnet;
     out->regtest = req->regtest;
