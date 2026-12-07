@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_next_scan.c", CAP_NONE, "Offline board scan uses parsed JSON and the contribution schema; this TU references no classified libc symbol")

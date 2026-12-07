@@ -1,0 +1,257 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: fleet.contrib.init writes a worker policy and an optional unit. */
+#include "native_contrib_init.h"
+#include "native_contrib_init_priv.h"
+#include "native_command.h"
+
+#include "json/json.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static bool ci_abs(const char *path)
+{
+    if (path[0] == '/') return true;
+#ifdef _WIN32
+    if (((path[0] >= 'A' && path[0] <= 'Z') ||
+         (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':' && (path[2] == '/' || path[2] == '\\'))
+        return true;
+#endif
+    return false;
+}
+
+static bool ci_unit_token(const char *path)
+{
+    size_t i, n = strlen(path);
+    if (!ci_abs(path)) return false;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c <= 0x20 || c == '"' || c == '\'' || c == '`' || c == '$' ||
+            c == ';' || c == '|' || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+static bool ci_unit_text(const char *config, char *dst, size_t cap, size_t *n_out)
+{
+    int n;
+    if (!ci_unit_token(config)) return false;
+    n = snprintf(dst, cap,
+                 "[Unit]\n"
+                 "Description=Z23 contributor autopilot\n"
+                 "[Service]\n"
+                 "Type=simple\n"
+                 "ExecStart=/usr/bin/env z23 contrib next --config=%s\n"
+                 "Nice=15\n"
+                 "Restart=always\n"
+                 "RestartSec=15\n"
+                 "NoNewPrivileges=yes\n"
+                 "PrivateTmp=yes\n"
+                 "[Install]\n"
+                 "WantedBy=default.target\n",
+                 config);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    *n_out = (size_t)n;
+    return true;
+}
+
+static const char *ci_resolve(const char *path, char *resolved, size_t cap)
+{
+    if (!zcl_contrib_init_resolve(path, resolved, cap)) return "BAD_OUT";
+    return NULL;
+}
+
+static const char *ci_code_for_slot(int slot)
+{
+    if (slot > 0) return NULL;
+    if (slot == 0) return "EXISTS";
+    return "WRITE_FAILED";
+}
+
+static const char *ci_place(char *path, size_t cap, const void *raw, size_t n,
+                            bool force)
+{
+    char resolved[ZCL_CONTRIB_INIT_PATH_CAP];
+    bool occupied = false;
+    if (!zcl_contrib_init_write(path, raw, n, force, &occupied, resolved,
+                                sizeof resolved))
+        return occupied ? "EXISTS" : "WRITE_FAILED";
+    if (!zcl_contrib_init_copy(path, cap, resolved)) return "WRITE_FAILED";
+    return NULL;
+}
+
+static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
+                                  char *cfg, char *unit)
+{
+    const char *code = ci_resolve(spec->out, cfg, ZCL_CONTRIB_INIT_PATH_CAP);
+    if (code) return code;
+    if (spec->has_unit) {
+        code = ci_resolve(spec->unit, unit, ZCL_CONTRIB_INIT_PATH_CAP);
+        if (code) return code;
+        if (!ci_unit_token(cfg) || !ci_unit_token(unit)) return "BAD_OUT";
+        if (strcmp(cfg, unit) == 0) return "BAD_OUT";
+        code = ci_code_for_slot(zcl_contrib_init_slot(unit, spec->force));
+        if (code) return code;
+    }
+    return ci_code_for_slot(zcl_contrib_init_slot(cfg, spec->force));
+}
+
+static const char *ci_write_unit(const struct zcl_contrib_init_spec *spec,
+                                 const char *cfg, char *unit, char *unit_out,
+                                 size_t unit_cap)
+{
+    char text[4600];
+    size_t n = 0;
+    const char *code;
+    if (!ci_unit_text(cfg, text, sizeof text, &n)) return "BAD_OUT";
+    code = ci_place(unit, ZCL_CONTRIB_INIT_PATH_CAP, text, n, spec->force);
+    if (code) return code;
+    if (!zcl_contrib_init_copy(unit_out, unit_cap, unit)) return "WRITE_FAILED";
+    return NULL;
+}
+
+static const char *ci_commit(struct zcl_contrib_init_spec *spec,
+                             const char *policy, size_t n, char *unit_out,
+                             size_t unit_cap)
+{
+    char cfg[ZCL_CONTRIB_INIT_PATH_CAP], unit[ZCL_CONTRIB_INIT_PATH_CAP];
+    const char *code = ci_stage_paths(spec, cfg, unit);
+    if (code) return code;
+    code = ci_place(cfg, sizeof cfg, policy, n, spec->force);
+    if (code) return code;
+    if (!zcl_contrib_init_copy(spec->out, sizeof spec->out, cfg))
+        return "WRITE_FAILED";
+    unit_out[0] = '\0';
+    if (!spec->has_unit) return NULL;
+    return ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
+}
+
+static const char *ci_mode_name(enum zcl_contrib_exec mode)
+{
+    if (mode == ZCL_CONTRIB_EXEC_OFFLOAD) return "patch-only-offload";
+    if (mode == ZCL_CONTRIB_EXEC_FULL_LOCAL) return "full-local";
+    return NULL;
+}
+
+static bool ci_push_str(struct json_value *arr, const char *text)
+{
+    struct json_value value;
+    bool ok;
+    json_init(&value);
+    json_set_str(&value, text);
+    ok = json_push_back(arr, &value);
+    json_free(&value);
+    return ok;
+}
+
+static bool ci_push_areas(struct json_value *data,
+                          const struct zcl_contrib_worker_policy *policy)
+{
+    struct json_value arr;
+    size_t i;
+    bool ok = true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (i = 0; ok && i < policy->allowed_area_count; i++) {
+        const char *name = zcl_contrib_init_area_name(policy->allowed_areas[i]);
+        if (!name || !ci_push_str(&arr, name)) ok = false;
+    }
+    if (ok) ok = json_push_kv(data, "areas", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+static bool ci_steps(struct json_value *data, const char *config, const char *unit)
+{
+    struct json_value arr;
+    char line[ZCL_CONTRIB_INIT_PATH_CAP + 128];
+    int n;
+    bool ok;
+    json_init(&arr);
+    json_set_array(&arr);
+    n = snprintf(line, sizeof line, "z23 contrib next --config=%s", config);
+    ok = n > 0 && (size_t)n < sizeof line && ci_push_str(&arr, line);
+    if (ok && unit[0]) {
+        n = snprintf(line, sizeof line,
+                     "systemctl --user link %s && systemctl --user enable --now "
+                     "z23-contrib-autopilot.service",
+                     unit);
+        ok = n > 0 && (size_t)n < sizeof line && ci_push_str(&arr, line);
+    }
+    if (ok) ok = json_push_kv(data, "next_steps", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+static bool ci_reply(struct zcl_command_reply *reply,
+                     const struct zcl_contrib_init_spec *spec,
+                     const struct zcl_contrib_worker_policy *policy,
+                     const char *unit)
+{
+    struct json_value *data = &reply->data;
+    const char *mode = ci_mode_name(spec->mode);
+    if (!mode) return false;
+    if (!json_push_kv_str(data, "schema", "zcl.contrib_init.v1")) return false;
+    if (!json_push_kv_str(data, "config_path", spec->out)) return false;
+    if (!json_push_kv_str(data, "mode", mode)) return false;
+    if (!json_push_kv_str(data, "driver", spec->driver)) return false;
+    if (!json_push_kv_str(data, "handle", spec->handle)) return false;
+    if (!ci_push_areas(data, policy)) return false;
+    if (!json_push_kv_str(data, "pinned_maintainer", spec->pin)) return false;
+    if (!json_push_kv_str(data, "systemd_unit_path", unit)) return false;
+    return ci_steps(data, spec->out, unit);
+}
+
+static const char *ci_msg(const char *code)
+{
+    static const struct {
+        const char *code;
+        const char *msg;
+    } rows[] = {
+        { "BAD_HANDLE", "handle must be 1..32 of A-Z a-z 0-9 . _ -" },
+        { "BAD_PIN", "pinned_maintainer must be a 64-digit lowercase hex key" },
+        { "BAD_AREA", "areas must be a comma list of the eight canonical names" },
+        { "BAD_MODE", "mode must be auto, patch-only-offload, or full-local" },
+        { "BAD_DRIVER", "driver must be sol, codex, grok, opencode, claude, or custom" },
+        { "BAD_CONCURRENCY", "max_concurrency must be an integer from 1 to 4" },
+        { "BAD_DAILY", "daily_jobs_max must be an integer from 1 to 100" },
+        { "BAD_TOKENS", "max_tokens must be an integer from 1000 to 500000" },
+        { "BAD_OUT", "out path is missing, unsafe, or not a single absolute token" },
+        { "EXISTS", "refusing to overwrite an existing file without force" },
+        { "WRITE_FAILED", "the worker policy could not be validated or written" },
+    };
+    size_t i;
+    for (i = 0; i < sizeof rows / sizeof rows[0]; i++)
+        if (strcmp(rows[i].code, code) == 0) return rows[i].msg;
+    return "contributor init refused the request";
+}
+
+static void ci_fail(struct zcl_command_reply *reply, const char *code)
+{
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                           ZCL_COMMAND_EXIT_INVALID, code, "execute", false,
+                           false, ci_msg(code), code);
+}
+
+void zcl_native_handle_fleet_contrib_init(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    struct zcl_contrib_init_spec spec;
+    struct zcl_contrib_worker_policy policy;
+    char text[8192], unit[ZCL_CONTRIB_INIT_PATH_CAP];
+    size_t n = 0;
+    const char *code;
+    if (!reply) return;
+    code = zcl_contrib_init_take(request, &spec);
+    if (!code) code = zcl_contrib_init_fill(&spec, &policy);
+    if (!code && !zcl_contrib_init_text(&policy, text, sizeof text, &n))
+        code = "WRITE_FAILED";
+    if (!code) code = ci_commit(&spec, text, n, unit, sizeof unit);
+    if (code) {
+        ci_fail(reply, code);
+        return;
+    }
+    if (!ci_reply(reply, &spec, &policy, unit)) ci_fail(reply, "WRITE_FAILED");
+}

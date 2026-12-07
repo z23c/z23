@@ -220,7 +220,22 @@
                    "non-interactive remote command; no embedded NUL") }, \
     { "ops.mesh.device.host.shell", \
       ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 3600), \
-                   "non-interactive deadline in seconds, default 30") }
+                   "non-interactive deadline in seconds, default 30") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(force), \
+                   "overwrite an existing worker policy") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_concurrency, 1, 4), \
+                   "worker jobs allowed in flight") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(daily_jobs_max, 1, 100), \
+                   "worker jobs allowed in one day") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_tokens, 1000, 500000), \
+                   "token budget for one job") }, \
+    { "fleet.contrib.next", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
+                   "leases this worker already holds") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

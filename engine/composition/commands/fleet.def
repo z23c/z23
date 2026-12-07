@@ -1400,3 +1400,34 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_stats)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.init", "fleet.contrib", "contrib.init",
+    "Write a contributor worker policy",
+    "Writes a private worker policy and an optional user service unit.", 8192,
+    "contrib,init,policy",
+    "zcl.contrib_init.input.v1", "zcl.contrib_init.v1",
+    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,force",
+    "handle,pinned_maintainer",
+    "z23 contrib init --handle=ada --pinned_maintainer=<64-hex>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_init)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.next", "fleet.contrib", "contrib.next",
+    "Pick the next contributor job",
+    "Selects one open pinned job and formats a verified brief.", 16384,
+    "contrib,next,job",
+    "zcl.contrib_next.input.v1", "zcl.contrib_next.v1",
+    "config,board_file,claimant_pubkey,active_leases", "config,board_file",
+    "z23 contrib next --config=contrib-worker.json --board_file=board.json",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_next)
