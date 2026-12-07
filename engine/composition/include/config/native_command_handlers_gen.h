@@ -907,6 +907,10 @@ void zcl_native_handle_fleet_contrib_watch(const struct zcl_command_request *, s
 void zcl_native_handle_fleet_contrib_stats(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_init(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_next(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_contrib_probe(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_contrib_me(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_contrib_pause(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_contrib_resume(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_fleet_enrol_dispatch(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_fleet_enrol_dispatch(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_fleet_enrol_dispatch(const struct zcl_command_request *, struct zcl_command_reply *);

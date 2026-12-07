@@ -235,7 +235,37 @@
                    "token budget for one job") }, \
     { "fleet.contrib.next", \
       ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
-                   "leases this worker already holds") }
+                   "leases this worker already holds") }, \
+    { "fleet.contrib.probe", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(versions), \
+                   "when true, probe installed driver versions") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional landed-verdict jsonl") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(key, 64, 64), \
+                   "contributor key, 64 lowercase hex") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "contributor handle") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
+                   "worker policy or budget overlay json") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(immediate), \
+                   "stop at once instead of draining the current card") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reason, 1, 63), \
+                   "printable pause reason") }, \
+    { "fleet.contrib.resume", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

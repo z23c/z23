@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_cli_cases.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "Isolated test-tmp fixtures for contrib probe, scorecard, pause, and resume (mkdtemp, fopen, stat, symlink, unlink, time). Never a live datadir.")

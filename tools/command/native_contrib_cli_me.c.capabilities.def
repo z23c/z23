@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_cli_me.c", CAP_NONE, "Assembles the live scorecard from caller buffers and clock_now_wall_ms. File checks and reads stay in native_contrib_cli.c.")

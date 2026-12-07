@@ -1431,3 +1431,67 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_next)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.probe", "fleet.contrib", "contrib.probe",
+    "Probe this host for volunteer compute",
+    "Reports OS, CPU, RAM, disk, C23 tools, installed drivers, and a recommended mode. Spawns nothing unless versions is true.",
+    16384,
+    "contrib,probe,host",
+    "zcl.contrib_probe.input.v1", "zcl.contrib_probe.v1",
+    "versions", "",
+    "z23 contrib probe",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_probe)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.me", "fleet.contrib", "contrib.me",
+    "Show this volunteer's live scorecard",
+    "Reads local telemetry, the pause sentinel, and optional verdicts. Writes nothing, including when the state directory is absent.",
+    32768,
+    "contrib,me,scorecard",
+    "zcl.contrib_me.input.v1", "zcl.contrib_me.v1",
+    "state_dir,verdicts_file,key,handle,config", "",
+    "z23 contrib me",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_me)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.pause", "fleet.contrib", "contrib.pause",
+    "Pause volunteer compute",
+    "Writes an owner-only pause sentinel so new work waits. immediate stops at once; the default drains the current card.",
+    4096,
+    "contrib,pause",
+    "zcl.contrib_pause.input.v1", "zcl.contrib_pause.v1",
+    "state_dir,immediate,reason", "",
+    "z23 contrib pause",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_pause)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.resume", "fleet.contrib", "contrib.resume",
+    "Resume volunteer compute",
+    "Removes the pause sentinel when it is a regular file. An absent sentinel is already resumed.",
+    4096,
+    "contrib,resume",
+    "zcl.contrib_resume.input.v1", "zcl.contrib_resume.v1",
+    "state_dir", "",
+    "z23 contrib resume",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_resume)

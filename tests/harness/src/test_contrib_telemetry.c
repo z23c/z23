@@ -17,18 +17,10 @@ static char g_dir[128];
             g_fail++;                                                          \
         }                                                                      \
     } while (0)
-static int all2(int a, int b)
-{
-    return a && b;
-}
-static int all3(int a, int b, int c)
-{
-    return a && b && c;
-}
-static int all4(int a, int b, int c, int d)
-{
-    return a && b && c && d;
-}
+/* Sequence left to right. A function call would leave the order unspecified. */
+#define all2(a, b) ((a) && (b))
+#define all3(a, b, c) ((a) && (b) && (c))
+#define all4(a, b, c, d) ((a) && (b) && (c) && (d))
 static void close_fp(FILE *fp)
 {
     if (fp)
@@ -433,6 +425,7 @@ int test_contrib_telemetry(void)
     test_files();
     test_scorecard();
     sweep();
+    extern int contrib_cli_cases(void); g_fail += contrib_cli_cases();
     if (g_fail)
         printf("contrib_telemetry: FAIL (%d)\n", g_fail);
     else
