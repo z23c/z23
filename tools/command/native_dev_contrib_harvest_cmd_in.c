@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: validate dev.fleet.contrib.harvest inputs and load exclude fingerprints. */
 #include "command/native_command.h"
+#include "command/native_dev_contrib_harvest_cmd.h"
 #include "command/native_dev_contrib_harvest_cmd_priv.h"
 
 #include "platform/directory_compat.h"
@@ -174,6 +175,14 @@ int hv_cmd_bind(struct hv_in *in, const struct json_value *input,
                      &in->max_loc, why, "bad_max_loc"))
         return 0;
     return hv_ranges(in, why);
+}
+
+/* Fail-closed repo validation shared with the feeder command: the exact
+ * path-safety checks dev.fleet.contrib.harvest applies to repo_root. */
+int zcl_dev_contrib_harvest_repo_path_ok(const char *repo)
+{
+    if (!hv_path_ok(repo)) return 0;
+    return hv_repo_ok(repo);
 }
 
 static char *hv_read(struct zcl_command_reply *reply, const char *path,

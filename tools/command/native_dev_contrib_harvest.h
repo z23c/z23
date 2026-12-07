@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct json_value;
+
 enum zcl_harvest_signal_kind {
     ZCL_HARVEST_COMPLEXITY_SPLIT = 0,
     ZCL_HARVEST_DOC_CLAIM_DRIFT,
@@ -64,5 +66,14 @@ size_t zcl_harvest_scan(const struct zcl_harvest_options *opts,
  * Returns false when the buffer cannot hold the NUL-terminated document. */
 bool zcl_harvest_format_backlog_json(const struct zcl_harvest_card *cards,
                                      size_t n, char *out, size_t cap);
+
+/* Projects rich scanner bytes (zcl_harvest_format_backlog_json output) onto
+ * the feeder's card keys and stamps lease_ttl_s, so the projected text loads
+ * as a zcl.contrib_backlog.v1 catalog. Writes the NUL-terminated bytes into
+ * text. When backlog is non-NULL it receives the parsed projected document
+ * (the caller owns it after json_init). Returns false when either output
+ * cannot be built. */
+bool zcl_harvest_project_backlog(const char *rich, char *text, size_t cap,
+                                 struct json_value *backlog);
 
 #endif

@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: in-memory JSON projection of harvested cards. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_project.c", CAP_NONE, "Projects a parsed scanner backlog onto feeder card keys in memory; no filesystem, network, or process reach")

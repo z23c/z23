@@ -299,6 +299,11 @@ steps are C23 in this tree.
    The command is `dev.fleet.contrib.feed`. It skips landed cards and
    unexpired open needs, rejects restricted paths, and keeps owned paths
    disjoint. When pinned maintainers are set, only their open needs count.
+   Passing `--harvest_repo=<dir>` (with optional `--max_harvest=<1..64>`)
+   instead of `--backlog_file` harvests that repository in-process and
+   feeds the projected backlog directly, so refreshing a live feed is one
+   native command with no intermediate backlog file. Exactly one of the
+   two sources is accepted.
 3. `zcl_dev_contrib_inspect_diff` checks the unified diff against the
    job's owned paths. The first refusal wins. Empty diffs, oversized
    diffs, symlinks, submodules, executable modes, binary patches, path

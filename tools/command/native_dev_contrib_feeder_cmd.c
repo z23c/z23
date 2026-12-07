@@ -1,7 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: native command dev.fleet.contrib.feed (alias contrib.feed). */
+ * Purpose: native command dev.fleet.contrib.feed (alias contrib.feed).
+ * The backlog catalog comes from backlog_file or, alternatively, from an
+ * in-process harvest of harvest_repo; exactly one source is accepted. */
 #include "command/native_command.h"
 #include "command/native_dev_contrib_feeder.h"
+#include "command/native_dev_contrib_feeder_harvest.h"
 
 #include "platform/clock.h"
 #include "platform/private_file.h"
@@ -72,15 +75,28 @@ static bool feed_opt_i64(const struct json_value *v, int64_t lo, int64_t hi,
     return true;
 }
 
-static bool feed_bind_strs(struct zcl_dev_contrib_feeder_in *req, const char **why,
+static bool feed_bind_strs(struct zcl_dev_contrib_feeder_in *req,
+                           const char **harvest_repo, const char **why,
                            const struct json_value *backlog_v,
+                           const struct json_value *harvest_v,
                            const struct json_value *commit_v,
                            const struct json_value *board_v,
                            const struct json_value *area_v,
                            const struct json_value *pins_v)
 {
-    req->backlog = feed_str(backlog_v, 1, why, "bad_backlog");
-    if (!feed_need(req->backlog, why, "bad_backlog")) return false;
+    const char *backlog = feed_str(backlog_v, 0, why, "bad_backlog");
+    const char *harvest = feed_str(harvest_v, 0, why, "bad_harvest");
+    if (*why) return false;
+    if (backlog && harvest) {
+        *why = "bad_source";
+        return false;
+    }
+    if (!backlog && !harvest) {
+        *why = "bad_backlog";
+        return false;
+    }
+    req->backlog = backlog;
+    *harvest_repo = harvest;
     req->base_commit = feed_str(commit_v, 1, why, "bad_commit");
     if (!feed_need(req->base_commit, why, "bad_commit")) return false;
     req->board = feed_str(board_v, 0, why, "bad_board");
@@ -95,11 +111,14 @@ static bool feed_bind_strs(struct zcl_dev_contrib_feeder_in *req, const char **w
 static bool feed_bind_ints(struct zcl_dev_contrib_feeder_in *req, const char **why,
                            const struct json_value *now_v,
                            const struct json_value *ttl_v,
-                           const struct json_value *target_v)
+                           const struct json_value *target_v,
+                           const struct json_value *max_v,
+                           int64_t *max_harvest)
 {
     int64_t now = 0;
     int64_t ttl = 0;
     int64_t target = 0;
+    int64_t harvest = 0;
     if (!feed_opt_i64(ttl_v, 300, 604800, 86400, &ttl)) {
         *why = "bad_ttl";
         return false;
@@ -112,10 +131,15 @@ static bool feed_bind_ints(struct zcl_dev_contrib_feeder_in *req, const char **w
         *why = "bad_now";
         return false;
     }
+    if (!feed_opt_i64(max_v, 1, 64, 16, &harvest)) {
+        *why = "bad_max_harvest";
+        return false;
+    }
     if (!now_v) now = feed_now_wall();
     req->now = now;
     req->ttl_s = (int)ttl;
     req->target_open = (int)target;
+    *max_harvest = harvest;
     return true;
 }
 
@@ -182,6 +206,7 @@ static int feed_is_output(const char *t)
 {
     if (!strcmp(t, "no_memory")) return 1;
     if (!strcmp(t, "feeder_too_large")) return 1;
+    if (!strcmp(t, "harvest_too_large")) return 1;
     return 0;
 }
 
@@ -210,6 +235,8 @@ static const char *feed_message_file(const char *t)
         return "The feeder file contains an embedded NUL.";
     if (!strcmp(t, "no_memory") || !strcmp(t, "feeder_too_large"))
         return "The feeder could not build the result.";
+    if (!strcmp(t, "harvest_too_large"))
+        return "The feeder could not build the harvested backlog.";
     return "The feeder refused this request.";
 }
 
@@ -231,6 +258,12 @@ static const char *feed_message(const char *t)
         return "backlog_file must be zcl.contrib_backlog.v1 JSON.";
     if (!strcmp(t, "bad_board"))
         return "board_file must be a well-formed board snapshot.";
+    if (!strcmp(t, "bad_source"))
+        return "Provide exactly one of backlog_file or harvest_repo.";
+    if (!strcmp(t, "bad_harvest"))
+        return "harvest_repo must name an existing real directory.";
+    if (!strcmp(t, "bad_max_harvest"))
+        return "max_harvest must be an integer from 1 to 64.";
     return feed_message_file(t);
 }
 
@@ -242,13 +275,19 @@ static void feed_reply_fail(struct zcl_command_reply *reply, const char *token)
 }
 
 static int feed_finish(struct zcl_command_reply *reply,
-                       struct zcl_dev_contrib_feeder_out *out)
+                       struct zcl_dev_contrib_feeder_out *out,
+                       int64_t harvested)
 {
     if (!out->ok) {
         feed_reply_fail(reply, out->error);
         return 0;
     }
     if (!zcl_dev_contrib_feeder_to_json(out, &reply->data)) {
+        feed_reply_fail(reply, "feeder_too_large");
+        return 0;
+    }
+    if (!json_push_kv_int(&reply->data, "harvested_cards", harvested)) {
+        json_set_object(&reply->data);
         feed_reply_fail(reply, "feeder_too_large");
         return 0;
     }
@@ -264,15 +303,21 @@ static int feed_finish(struct zcl_command_reply *reply,
 
 static void feed_dispatch(struct zcl_command_reply *reply,
                           const struct json_value *backlog_v,
+                          const struct json_value *harvest_v,
                           const struct json_value *commit_v,
                           const struct json_value *board_v,
                           const struct json_value *now_v,
                           const struct json_value *ttl_v,
                           const struct json_value *target_v,
+                          const struct json_value *max_v,
                           const struct json_value *area_v,
                           const struct json_value *pins_v)
 {
     const char *why = NULL;
+    const char *harvest_repo = NULL;
+    int64_t max_harvest = 16;
+    int64_t harvested = 0;
+    int harvest_count = 0;
     struct zcl_dev_contrib_feeder_in req;
     struct zcl_dev_contrib_feeder_out *out;
     void *scratch;
@@ -283,15 +328,28 @@ static void feed_dispatch(struct zcl_command_reply *reply,
     size_t scratch_n;
     if (!reply) return;
     memset(&req, 0, sizeof req);
-    if (!feed_bind_strs(&req, &why, backlog_v, commit_v, board_v, area_v, pins_v) ||
-        !feed_bind_ints(&req, &why, now_v, ttl_v, target_v)) {
+    if (!feed_bind_strs(&req, &harvest_repo, &why, backlog_v, harvest_v,
+                        commit_v, board_v, area_v, pins_v) ||
+        !feed_bind_ints(&req, &why, now_v, ttl_v, target_v, max_v,
+                        &max_harvest)) {
         feed_reply_fail(reply, why);
         return;
     }
-    backlog = feed_read(reply, req.backlog, &blen, &why, &k_why_backlog);
-    if (!backlog) {
-        feed_reply_fail(reply, why);
-        return;
+    if (req.backlog) {
+        backlog = feed_read(reply, req.backlog, &blen, &why, &k_why_backlog);
+        if (!backlog) {
+            feed_reply_fail(reply, why);
+            return;
+        }
+    } else {
+        backlog = zcl_dev_contrib_feeder_harvest_text(
+            reply, harvest_repo, (int)max_harvest, &blen, &harvest_count,
+            &why);
+        if (!backlog) {
+            feed_reply_fail(reply, why);
+            return;
+        }
+        harvested = (int64_t)harvest_count;
     }
     req.backlog = backlog;
     req.backlog_len = blen;
@@ -318,7 +376,7 @@ static void feed_dispatch(struct zcl_command_reply *reply,
         feed_reply_fail(reply, out->error[0] ? out->error : "no_memory");
         return;
     }
-    (void)feed_finish(reply, out);
+    (void)feed_finish(reply, out, harvested);
 }
 
 void zcl_native_handle_dev_fleet_contrib_feed(
@@ -328,11 +386,13 @@ void zcl_native_handle_dev_fleet_contrib_feed(
     const struct json_value *input = request ? request->input : NULL;
     feed_dispatch(reply,
                   json_get(input, "backlog_file"),
+                  json_get(input, "harvest_repo"),
                   json_get(input, "base_commit"),
                   json_get(input, "board_file"),
                   json_get(input, "now"),
                   json_get(input, "ttl_s"),
                   json_get(input, "target_open"),
+                  json_get(input, "max_harvest"),
                   json_get(input, "area"),
                   json_get(input, "pinned_maintainers"));
 }

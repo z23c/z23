@@ -14,7 +14,6 @@ enum {
     HV_JSON_MAX = 65536,
     HV_EX_MAX = 128,
     HV_EX_BYTES = 16384,
-    HV_LEASE_S = 1800,
     HV_CARDS = 64
 };
 

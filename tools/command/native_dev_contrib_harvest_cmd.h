@@ -10,4 +10,9 @@ void zcl_native_handle_dev_fleet_contrib_harvest(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);
 
+/* Fail-closed repo_root validation: shape (no control bytes, no ..
+ * component, bounded length) plus a real directory; symlinks and Windows
+ * reparse points are refused by the platform probe. */
+int zcl_dev_contrib_harvest_repo_path_ok(const char *repo);
+
 #endif

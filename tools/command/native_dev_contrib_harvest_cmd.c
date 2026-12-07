@@ -1,8 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: native command dev.fleet.contrib.harvest (alias contrib.harvest).
- * The scanner document carries keys the feeder rejects. This command projects
- * each card onto the feeder's card keys and stamps lease_ttl_s so the bytes
- * written to out load as --backlog_file. */
+ * The scanner document carries keys the feeder rejects; the shared
+ * zcl_harvest_project_backlog() projects each card onto the feeder's card
+ * keys and stamps lease_ttl_s so the bytes written to out load as
+ * --backlog_file. */
 #include "command/native_command.h"
 #include "command/native_dev_contrib_harvest.h"
 #include "command/native_dev_contrib_harvest_cmd.h"
@@ -16,11 +17,6 @@
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
-
-static const char *const k_keep[] = {
-    "card_id", "area", "difficulty", "est_tokens", "owned_paths",
-    "test_group", "focus_ranges", "summary", "offload_ok", "priority"
-};
 
 struct hv_msg {
     const char *token;
@@ -127,69 +123,6 @@ static int hv_write_out(const char *out, const char *bytes, size_t n)
     return hv_stage_store(&st, leaf, bytes, n);
 }
 
-static int hv_copy_key(struct json_value *dst, const struct json_value *src,
-                       const char *key)
-{
-    const struct json_value *v = json_get(src, key);
-    if (!v) return 0;
-    if (!json_push_kv(dst, key, v)) return 0;
-    return 1;
-}
-
-static int hv_project_one(struct json_value *arr, const struct json_value *card)
-{
-    struct json_value obj;
-    size_t i;
-    int ok = 1;
-    json_init(&obj);
-    json_set_object(&obj);
-    for (i = 0; i < sizeof k_keep / sizeof k_keep[0] && ok; i++) {
-        if (!hv_copy_key(&obj, card, k_keep[i])) ok = 0;
-    }
-    if (ok && !json_push_kv_int(&obj, "lease_ttl_s", HV_LEASE_S)) ok = 0;
-    if (ok && !json_push_back(arr, &obj)) ok = 0;
-    json_free(&obj);
-    return ok;
-}
-
-static int hv_project_cards(struct json_value *dst, const struct json_value *src)
-{
-    const struct json_value *cards = json_get(src, "cards");
-    struct json_value arr;
-    size_t i;
-    int ok = 1;
-    if (!cards || cards->type != JSON_ARR) return 0;
-    json_init(&arr);
-    json_set_array(&arr);
-    for (i = 0; i < cards->num_children && ok; i++) {
-        if (!hv_project_one(&arr, &cards->children[i])) ok = 0;
-    }
-    if (ok && !json_push_kv_str(dst, "schema", "zcl.contrib_backlog.v1")) ok = 0;
-    if (ok && !json_push_kv(dst, "cards", &arr)) ok = 0;
-    json_free(&arr);
-    return ok;
-}
-
-static int hv_project(const char *rich, char *text, size_t cap,
-                      struct json_value *backlog)
-{
-    struct json_value src;
-    size_t wrote;
-    int ok;
-    json_init(&src);
-    json_set_object(backlog);
-    if (!json_read(&src, rich, strlen(rich))) {
-        json_free(&src);
-        return 0;
-    }
-    ok = hv_project_cards(backlog, &src);
-    json_free(&src);
-    if (!ok) return 0;
-    wrote = json_write(backlog, text, cap);
-    if (wrote == 0 || wrote >= cap) return 0;
-    return 1;
-}
-
 static int hv_build(struct zcl_command_reply *reply, const struct hv_in *in,
                     const char *const *ex, size_t exn, struct hv_doc *doc,
                     const char **why)
@@ -219,7 +152,8 @@ static int hv_build(struct zcl_command_reply *reply, const struct hv_in *in,
         return 0;
     }
     json_init(&doc->backlog);
-    if (!hv_project(rich, doc->text, HV_JSON_MAX, &doc->backlog)) {
+    if (!zcl_harvest_project_backlog(rich, doc->text, HV_JSON_MAX,
+                                     &doc->backlog)) {
         json_free(&doc->backlog);
         *why = "harvest_too_large";
         return 0;

@@ -1,9 +1,19 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: ordering, quota, and command proofs for the feeder. */
+ * Purpose: ordering, quota, direct-harvest, and command proofs for the
+ *          feeder. */
 #include "test/test_core.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
+#include "platform/directory_compat.h"
 #include "test/contrib_feeder_fix.h"
+
+#include <stdio.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <unistd.h>
+#endif
 
 static int t_order(void)
 {
@@ -200,9 +210,183 @@ static int t_cli(void)
     zcl_command_reply_free(&reply);
     json_free(&in);
     remove(path);
-    rmdir(dir);
+#if defined(_WIN32)
+    (void)_rmdir(dir);
+#else
+    (void)rmdir(dir);
+#endif
     if (bad) printf("t_cli failed\n");
     return bad;
+}
+
+/* Builds the harvest_repo fixture: one C file with an unguarded setenv. */
+static int tf_hv_repo(char *repo, size_t cap)
+{
+    char path[PATH_MAX];
+    int n;
+    if (!test_mkdtemp(repo, cap, "fhv")) return 1;
+    n = snprintf(path, sizeof path, "%s/tools", repo);
+    if (n < 0 || (size_t)n >= sizeof path) return 1;
+    if (!platform_directory_ensure(path, 0700)) return 1;
+    n = snprintf(path, sizeof path, "%s/tools/demo_posix.c", repo);
+    if (n < 0 || (size_t)n >= sizeof path) return 1;
+    return tf_write(path,
+                    "int p(void) {\n    setenv(\"A\", \"B\", 1);\n    return 0;\n}\n");
+}
+
+/* Counts the regular files directly inside dir. -1 when it cannot read. */
+static int tf_hv_files(const char *dir)
+{
+    struct platform_directory_list list = {0};
+    int n = 0;
+    if (!platform_directory_list_regular_sorted(dir, &list)) return -1;
+    n = (int)list.count;
+    platform_directory_list_free(&list);
+    return n;
+}
+
+static int tf_hv_call(struct zcl_command_reply *reply, const char *repo,
+                      const char *backlog, int64_t max_h)
+{
+    struct json_value in;
+    struct zcl_command_request req;
+    const struct zcl_command_spec *spec;
+    zcl_command_reply_init(reply, "zcl.contrib_feeder.v1");
+    json_init(&in);
+    json_set_object(&in);
+    if (backlog) (void)json_push_kv_str(&in, "backlog_file", backlog);
+    if (repo) (void)json_push_kv_str(&in, "harvest_repo", repo);
+    if (max_h > 0) (void)json_push_kv_int(&in, "max_harvest", max_h);
+    (void)json_push_kv_str(&in, "base_commit", H40);
+    (void)json_push_kv_int(&in, "now", 1700000000);
+    memset(&req, 0, sizeof req);
+    spec = zcl_command_registry_find(zcl_command_catalog(),
+                                     "dev.fleet.contrib.feed", NULL);
+    req.spec = spec;
+    req.input = &in;
+    zcl_native_handle_dev_fleet_contrib_feed(&req, reply);
+    json_free(&in);
+    return reply->status == ZCL_COMMAND_STATUS_PASSED ? 1 : 0;
+}
+
+/* One call, no backlog_file: the harvested card is fed straight through. */
+static int tf_hv_reply_shape(const struct json_value *data)
+{
+    const struct json_value *jobs = json_get(data, "jobs");
+    const struct json_value *one = json_at(jobs, 0);
+    const char *card = json_get_str(json_get(one, "card_id"));
+    const char *owned = json_get_str(json_at(json_get(one, "owned_paths"), 0));
+    if (json_get_int(json_get(data, "emitted_count")) != 1) return 1;
+    if (json_get_int(json_get(data, "harvested_cards")) != 1) return 1;
+    if (!jobs || jobs->type != JSON_ARR || jobs->num_children != 1) return 1;
+    if (!card || strncmp(card, "hv-", 3) != 0) return 1;
+    if (!owned || strcmp(owned, "tools/demo_posix.c") != 0) return 1;
+    return 0;
+}
+
+/* One call, no backlog_file, no temp backlog file: the harvested card is
+ * fed straight through and the repo tree is unchanged. */
+static int tf_hv_direct(void)
+{
+    char repo[PATH_MAX];
+    char tools[PATH_MAX];
+    struct zcl_command_reply reply;
+    int passed;
+    int bad = 0;
+    if (tf_hv_repo(repo, sizeof repo)) return 1;
+    if (snprintf(tools, sizeof tools, "%s/tools", repo) < 0) return 1;
+    passed = tf_hv_call(&reply, repo, NULL, 0);
+    if (passed != 1) bad = 1;
+    if (!bad && tf_hv_reply_shape(&reply.data)) bad = 1;
+    /* Zero temp backlog file: the seeded tree still holds exactly one file. */
+    if (!bad && tf_hv_files(tools) != 1) bad = 1;
+    zcl_command_reply_free(&reply);
+    if (bad) printf("tf_hv_direct failed\n");
+    return bad;
+}
+
+/* The missing-backlog refusal keeps its FEEDER_BACKLOG code; the new
+ * source and harvest refusals are FEEDER_INPUT. */
+static const char *tf_hv_code(const char *evidence)
+{
+    if (strcmp(evidence, "bad_backlog") == 0) return "FEEDER_BACKLOG";
+    return "FEEDER_INPUT";
+}
+
+static int tf_hv_refused(const char *repo, const char *backlog, int64_t max_h,
+                         const char *evidence)
+{
+    struct zcl_command_reply reply;
+    int passed;
+    int bad = 0;
+    passed = tf_hv_call(&reply, repo, backlog, max_h);
+    if (passed != 0) bad = 1;
+    if (strcmp(reply.error.code, tf_hv_code(evidence)) != 0) {
+        printf("tf_hv_refused: want=%s got code=%s passed=%d\n",
+               evidence, reply.error.code, passed);
+        bad = 1;
+    }
+    if (strcmp(reply.error.evidence, evidence) != 0) {
+        printf("tf_hv_refused: want=%s got=%s\n",
+               evidence, reply.error.evidence);
+        bad = 1;
+    }
+    zcl_command_reply_free(&reply);
+    return bad;
+}
+
+static int tf_hv_sources(void)
+{
+    char repo[PATH_MAX];
+    char dir[PATH_MAX];
+    char path[PATH_MAX];
+    char card[512];
+    char doc[1024];
+    int bad = 0;
+    if (tf_hv_repo(repo, sizeof repo)) return 1;
+    if (!test_mkdtemp(dir, sizeof dir, "fhvsrc")) return 1;
+    if (tf_card(card, sizeof card, "cli-card", "cli-ux", "S", 10,
+                "tests/cli/cli_card.c"))
+        return 1;
+    if (tf_wrap(doc, sizeof doc, card)) return 1;
+    if (tf_path(path, sizeof path, dir, "backlog.json")) return 1;
+    if (tf_write(path, doc)) return 1;
+    /* Both sources at once is an ambiguous source and fails closed. */
+    bad += tf_hv_refused(repo, path, 0, "bad_source");
+    /* Neither source keeps the old missing-backlog refusal. */
+    bad += tf_hv_refused(NULL, NULL, 0, "bad_backlog");
+    /* An unsafe repo path fails closed before any scan. */
+    bad += tf_hv_refused("../", NULL, 0, "bad_harvest");
+    /* max_harvest outside 1..64 fails closed. */
+    bad += tf_hv_refused(repo, NULL, 65, "bad_max_harvest");
+    remove(path);
+#if defined(_WIN32)
+    (void)_rmdir(dir);
+#else
+    (void)rmdir(dir);
+#endif
+    if (bad) printf("tf_hv_sources failed\n");
+    return bad;
+}
+
+/* A symlinked repo is refused like dev.fleet.contrib.harvest refuses it. */
+static int tf_hv_link(void)
+{
+#if !defined(_WIN32)
+    char repo[PATH_MAX];
+    char link[PATH_MAX];
+    struct stat st;
+    int bad;
+    if (tf_hv_repo(repo, sizeof repo)) return 1;
+    if (snprintf(link, sizeof link, "%s/repo-link", repo) < 0) return 1;
+    if (symlink(repo, link) != 0) return 1;
+    bad = tf_hv_refused(link, NULL, 0, "bad_harvest");
+    if (lstat(link, &st) != 0 || !S_ISLNK(st.st_mode)) bad = 1;
+    if (bad) printf("tf_hv_link failed\n");
+    return bad;
+#else
+    return 0;
+#endif
 }
 
 int contrib_feeder_extra(void)
@@ -213,5 +397,8 @@ int contrib_feeder_extra(void)
     failures += t_order();
     failures += t_target();
     failures += t_cli();
+    failures += tf_hv_direct();
+    failures += tf_hv_sources();
+    failures += tf_hv_link();
     return failures;
 }
