@@ -353,6 +353,8 @@ static void wdb_owner_only_posix(const char *path)
             LOG_WARN("wallet_db", "cannot tighten %s to 0600: %s", full,
                      strerror(errno));
     }
+#else
+    (void)path;
 #endif
 }
 
