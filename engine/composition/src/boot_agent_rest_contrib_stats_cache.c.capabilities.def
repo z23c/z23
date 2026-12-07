@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_agent_rest_contrib_stats_cache.c", CAP_FS_READ|CAP_FS_WRITE, "Reads a regular contributor verdicts file and logs an allocation failure to stderr")

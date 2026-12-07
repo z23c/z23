@@ -15,6 +15,8 @@ bool boot_agent_rest_observe(const struct rpc_http_rest_request *req,
                              struct rpc_http_rest_response *resp);
 bool boot_agent_rest_blocks(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp);
+bool boot_agent_rest_contrib_stats(const struct rpc_http_rest_request *req,
+                                   struct rpc_http_rest_response *resp);
 bool boot_agent_rest_wallet(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp);
 bool boot_agent_rest_events(const struct rpc_http_rest_request *req,
