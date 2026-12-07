@@ -44,6 +44,8 @@ static struct shutdown_clean_binding g_cached_fr;        /* fr_valid=false start
 static struct shutdown_clean_binding g_cached_cdb;       /* cdb_valid=false start */
 /* Facts to bake into the NEXT clean-shutdown marker (set at shutdown). */
 static struct fast_restart_shutdown_facts g_fr_facts;    /* valid=false at start */
+static struct fast_restart_shutdown_facts g_fr_held;
+static bool g_fr_held_active;
 
 static bool boot_shutdown_marker_path(char *out, size_t out_n,
                                       const char *datadir,
@@ -610,6 +612,8 @@ void boot_shutdown_marker_reset_for_test(void)
     memset(&g_cached_cdb, 0, sizeof(g_cached_cdb));
     atomic_store(&g_cdb_probe_consumed, false);
     memset(&g_fr_facts, 0, sizeof(g_fr_facts));
+    memset(&g_fr_held, 0, sizeof(g_fr_held));
+    g_fr_held_active = false;
     g_schema_version = -1;
     atomic_store(&g_quick_check_skipped, false);
     atomic_store(&g_quick_check_deferred, false);
@@ -623,6 +627,39 @@ void boot_shutdown_marker_set_fast_restart_facts(
         g_fr_facts = *facts;
     else
         memset(&g_fr_facts, 0, sizeof(g_fr_facts));
+}
+
+void boot_shutdown_marker_withhold_fast_restart(void)
+{
+    g_fr_held = g_fr_facts;
+    g_fr_held_active = true;
+    g_fr_facts.valid = false;
+}
+
+bool boot_shutdown_marker_commit_fast_restart_count(
+    const char *datadir, bool saved_ok, int64_t saved_rows)
+{
+    if (!g_fr_held_active)
+        return true;
+    struct fast_restart_shutdown_facts held = g_fr_held;
+    g_fr_held_active = false;
+    memset(&g_fr_held, 0, sizeof(g_fr_held));
+    if (!held.valid)
+        return true;
+    if (!datadir || !saved_ok || saved_rows < 0 ||
+        saved_rows != held.block_index_count)
+        return false;
+    /* Rewriting without a clean node.db identity would replace the durability
+     * marker with a weaker one. Leave the withheld marker in place instead. */
+    char node_db_path[1088];
+    struct node_db_file_identity identity;
+    int n = snprintf(node_db_path, sizeof(node_db_path), "%s/node.db", datadir);
+    if (n < 0 || (size_t)n >= sizeof(node_db_path) ||
+        !node_db_file_identity_read(node_db_path, &identity) ||
+        identity.wal_present)
+        return false;
+    g_fr_facts = held;
+    return boot_shutdown_marker_write_clean(datadir);
 }
 
 bool boot_shutdown_marker_peek_fast_restart_binding(

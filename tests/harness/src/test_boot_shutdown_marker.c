@@ -1140,9 +1140,64 @@ static int bsm_check_symlink_marker_refusal(void)
     return failures;
 }
 
+/* The clean marker used to record map_block_index.size before the flat
+ * rewrite. A rewrite that does not land leaves the next boot loading the
+ * older file (3345092) against a receipt of 4075643. The binding is published
+ * only when the saved row count is that captured count. */
+static int bsm_check_fast_restart_count_follows_save(void)
+{
+    int failures = 0;
+    struct bsm_marker_write w;
+    bsm_prepare_marker_datadir(&w);
+    char node_db[600];
+    char text[2048];
+    snprintf(node_db, sizeof(node_db), "%s/node.db", w.dir);
+    uint8_t header[4096] = "SQLite format 3";
+    FILE *f = fopen(node_db, "wb");
+    bool setup = f && fwrite(header, 1, sizeof(header), f) == sizeof(header);
+    if (f)
+        fclose(f);
+
+    boot_shutdown_marker_reset_for_test();
+    struct fast_restart_shutdown_facts facts;
+    memset(&facts, 0, sizeof(facts));
+    facts.valid = true;
+    facts.tip_height = 3345078;
+    facts.coins_best_height = 3345078;
+    facts.block_index_count = 4075643;
+    boot_shutdown_marker_set_fast_restart_facts(&facts);
+    boot_shutdown_marker_withhold_fast_restart();
+    bool wrote = setup && w.dir_private &&
+                 boot_shutdown_marker_write_clean(w.dir);
+    bool read = wrote && bsm_read_file(w.marker, text, sizeof(text));
+    BSM_CHECK("withheld fast-restart binding is absent from the durability marker",
+              read && strstr(text, "fast_restart=1") == NULL);
+
+    bool mismatch = boot_shutdown_marker_commit_fast_restart_count(
+        w.dir, true, 3345092);
+    read = bsm_read_file(w.marker, text, sizeof(text));
+    BSM_CHECK("a different saved row count does not publish fast restart",
+              !mismatch && read && strstr(text, "fast_restart=1") == NULL);
+
+    boot_shutdown_marker_set_fast_restart_facts(&facts);
+    boot_shutdown_marker_withhold_fast_restart();
+    wrote = boot_shutdown_marker_write_clean(w.dir);
+    bool match = wrote && boot_shutdown_marker_commit_fast_restart_count(
+        w.dir, true, 4075643);
+    read = match && bsm_read_file(w.marker, text, sizeof(text));
+    BSM_CHECK("confirmed saved row count publishes that block_index_count",
+              read && strstr(text, "fast_restart=1") != NULL &&
+              strstr(text, "fr_block_index_count=4075643\n") != NULL);
+
+    boot_shutdown_marker_reset_for_test();
+    test_rm_rf_recursive(w.dir);
+    return failures;
+}
+
 int test_boot_shutdown_marker(void)
 {
     int failures = 0;
+    failures += bsm_check_fast_restart_count_follows_save();
     failures += bsm_check_numeric_grammar();
     failures += bsm_check_numeric_limits();
     failures += bsm_check_u32_limits();

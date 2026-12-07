@@ -96,8 +96,10 @@ static int unix_os_code(DWORD code)
     return code != 0 ? (int)code : (int)ERROR_GEN_FAILURE;
 }
 
-/* NTFS rejects CreateFile on an IO_REPARSE_TAG_AF_UNIX point unless both
- * flags are set. A failed open used to unlink the socket bind had created. */
+/* SetSecurityInfo on a CreateFile handle of an IO_REPARSE_TAG_AF_UNIX
+ * point returns ERROR_ACCESS_DENIED. Failing that ACL unlinked the socket
+ * bind had just created, so api_sock stayed empty. SetNamedSecurityInfoA
+ * writes the protected owner DACL Winsock checks at connect. */
 static int unix_owner_acl(const char *path)
 {
     HANDLE token = NULL;
@@ -121,19 +123,15 @@ static int unix_owner_acl(const char *path)
     DWORD acl_err = SetEntriesInAclA(1, &access, NULL, &acl);
     if (acl_err != ERROR_SUCCESS)
         return unix_os_code(acl_err);
-    HANDLE file = CreateFileA(path, WRITE_DAC,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        err = unix_os_code(GetLastError());
-        LocalFree(acl);
-        return err;
+    char named[RPC_HTTP_UNIX_PATH_CAP];
+    size_t len = strlen(path);
+    DWORD sec = ERROR_INVALID_NAME;
+    if (len < sizeof(named)) {
+        memcpy(named, path, len + 1);
+        sec = SetNamedSecurityInfoA(named, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            NULL, NULL, acl, NULL);
     }
-    DWORD sec = SetSecurityInfo(file, SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        NULL, NULL, acl, NULL);
-    CloseHandle(file);
     LocalFree(acl);
     return sec == ERROR_SUCCESS ? 0 : unix_os_code(sec);
 }

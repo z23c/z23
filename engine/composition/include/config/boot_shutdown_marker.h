@@ -139,6 +139,20 @@ struct fast_restart_shutdown_facts {
 void boot_shutdown_marker_set_fast_restart_facts(
     const struct fast_restart_shutdown_facts *facts);
 
+/* Copy the captured facts aside and clear them so the next
+ * boot_shutdown_marker_write_clean stays a durability marker without a
+ * fast-restart binding. The flat rewrite runs after that marker; publishing
+ * map_block_index.size before the rewrite claims a count the next boot will
+ * not load when the rewrite does not replace the previous file. */
+void boot_shutdown_marker_withhold_fast_restart(void);
+
+/* Publish the withheld binding only when `saved_ok` and `saved_rows` is the
+ * captured block_index_count (the file the next boot loads). A failed or
+ * different save leaves the marker without a fast-restart binding. Returns
+ * false only when a captured binding was dropped. Nothing-to-publish is true. */
+bool boot_shutdown_marker_commit_fast_restart_count(
+    const char *datadir, bool saved_ok, int64_t saved_rows);
+
 /* Copy the fast-restart binding parsed from THIS boot's marker (cached by
  * detect_unclean before it unlinked the on-disk file). Returns true iff a
  * complete v3 fast-restart binding was present. Non-consuming (peek): the

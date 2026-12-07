@@ -117,6 +117,9 @@ void boot_join_hodl_history_service(struct boot_svc_ctx *svc);
 
 /* Reducer projection backfill watcher (drives the catchup job forward). */
 #ifdef ZCL_TESTING
+struct active_chain;
+/* Height projection_backfill_chain_tip uses. Lock-free window bound. */
+int boot_projection_backfill_observed_tip(const struct active_chain *chain);
 void boot_projection_test_counts(unsigned *verify, unsigned *scan, unsigned *start);
 int64_t boot_projection_test_marker(void);
 /* Pure projection yield rule. uv_cursor 0 is unbound. hold is the turnstile

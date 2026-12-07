@@ -133,8 +133,15 @@ static void shutdown_wal_passive_timed(block_index_projection_t *bip)
     (void)shutdown_submark("shutdown.wal_passive", t0);
 }
 
-static void shutdown_persist_fast_restart_state(struct boot_svc_ctx *svc)
+struct shutdown_flat_confirm {
+    bool confirmed;
+    int64_t row_count;
+};
+
+static struct shutdown_flat_confirm shutdown_persist_fast_restart_state(
+    struct boot_svc_ctx *svc)
 {
+    struct shutdown_flat_confirm out = {.confirmed = false, .row_count = -1};
     printf("[shutdown] persisting fast restart state\n");
     /* >1 not >1000: persist small reducer chains (regtest generate) too, else the map restores empty and the finalized-tip seed no-op's (getblockcount=0). */
     if (svc->state->map_block_index.size > 1) {
@@ -148,6 +155,10 @@ static void shutdown_persist_fast_restart_state(struct boot_svc_ctx *svc)
         struct zcl_result saved = save_block_index_flat_identity(
             svc->datadir, svc->state, &identity);
         shutdown_flat_save_mark(t_sub);
+        if (saved.ok && identity.row_count <= (uint64_t)INT64_MAX) {
+            out.confirmed = true;
+            out.row_count = (int64_t)identity.row_count;
+        }
         if (bip && covered == UINT64_MAX)
             LOG_WARN("shutdown", "projection catch-up failed; flat saved "
                      "without binding so next boot uses the full scan");
@@ -157,6 +168,7 @@ static void shutdown_persist_fast_restart_state(struct boot_svc_ctx *svc)
         }
     }
     printf("[shutdown] fast restart state persisted\n");
+    return out;
 }
 
 static bool shutdown_flush_coins_to_sqlite(struct boot_svc_ctx *svc,
@@ -732,6 +744,10 @@ void app_shutdown_svc(struct boot_svc_ctx *svc)
     /* Capture while state and progress.kv are still live, after every writer
      * that could move their frontier has been joined. */
     boot_fast_restart_capture_shutdown_facts(svc->state);
+    /* Durability marker stays free of fr_block_index_count until the flat
+     * rewrite below confirms that count. A kill during the rewrite then
+     * cannot leave a clean marker naming a file the next boot will not load. */
+    boot_shutdown_marker_withhold_fast_restart();
     /* runtime-persist holds the final WAL checkpoint + wallet flush + mempool
      * save. Durability-critical: never skipped, only graced. */
     shutdown_stagewatch_enter("runtime-persist", 45, true, true);
@@ -775,7 +791,12 @@ void app_shutdown_svc(struct boot_svc_ctx *svc)
      * the projection binding while staying below systemd's 300 s stop
      * ceiling. */
     shutdown_stagewatch_enter("fast-restart-persist", 120, false, true);
-    shutdown_persist_fast_restart_state(svc);
+    struct shutdown_flat_confirm flat =
+        shutdown_persist_fast_restart_state(svc);
+    if (!boot_shutdown_marker_commit_fast_restart_count(
+            svc->datadir, flat.confirmed, flat.row_count))
+        printf("[shutdown] fast-restart binding withheld: the saved block "
+               "index row count did not match the captured map\n");
     /* Every worker was joined before persistence; destructive release is now
      * ownership-safe and cannot race a timed-out background callback. */
     shutdown_stagewatch_enter("release-resources", 15, false, true);

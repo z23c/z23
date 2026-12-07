@@ -13,8 +13,12 @@
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 
+#include <string.h>
 #include <sys/stat.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#include <afunix.h>
+#else
 #include <sys/un.h>
 #endif
 
@@ -1443,6 +1447,39 @@ static int rest_observe_probe(struct rest_client *client)
 platform_socket_t rpc_http_unix_open(const char *datadir);
 void rpc_http_unix_close(void);
 
+#if defined(_WIN32)
+/* The Windows failure mode: bind succeeds, then the owner ACL is rejected
+ * and the socket file is deleted. A listenable AF_UNIX reparse point is the
+ * proof the protected owner DACL was applied and the file was kept. */
+static int rest_unix_owner_can_connect(const char *path)
+{
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(addr.sun_path))
+        return 1;
+    memcpy(addr.sun_path, path, n + 1);
+    platform_socket_t client =
+        platform_socket_open(AF_UNIX, SOCK_STREAM, 0, true, false);
+    if (client == PLATFORM_SOCKET_INVALID)
+        return 1;
+    int rc = platform_socket_connect(client, (const struct sockaddr *)&addr,
+                                     sizeof(addr));
+    platform_socket_close(client);
+    if (rc != 0)
+        return 1;
+    WIN32_FIND_DATAA data;
+    HANDLE find = FindFirstFileA(path, &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return 1;
+    bool sock = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                data.dwReserved0 == IO_REPARSE_TAG_AF_UNIX;
+    FindClose(find);
+    return sock ? 0 : 1;
+}
+#endif
+
 static int rest_unix_datadir_separator(const char *dir)
 {
     int failures = 0;
@@ -1459,7 +1496,9 @@ static int rest_unix_datadir_separator(const char *dir)
         n = snprintf(expect, sizeof(expect), "%sapi.sock", rooted);
         ASSERT(n > 0 && (size_t)n < sizeof(expect));
         ASSERT(strcmp(path, expect) == 0);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        ASSERT_EQ(rest_unix_owner_can_connect(expect), 0);
+#else
         struct stat info;
         ASSERT_EQ(stat(path, &info), 0);
         ASSERT(S_ISSOCK(info.st_mode));

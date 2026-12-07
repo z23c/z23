@@ -34,6 +34,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include "validation/chainstate.h"
+#include "../../../engine/jobs/src/tip_finalize_log_store.h"
 #include <sqlite3.h>
 
 #include <stdlib.h>
@@ -772,9 +773,62 @@ static int ph_check_sparse_prefix_trylock(void)
     return failures;
 }
 
+static bool ph_seed_tip_finalize_row(sqlite3 *db)
+{
+    if (!db || !ensure_log_schema(db))
+        return false;
+    progress_store_tx_lock();
+    char *sql_err = NULL;
+    int rc = sqlite3_exec(db,
+        "INSERT INTO tip_finalize_log("
+        "height, status, ok, work_delta_high, work_delta_low, "
+        "utxo_size_after, reorg_depth, finalized_at) "
+        "VALUES (4075643, 'ok', 1, 0, 0, 0, 0, 1)",
+        NULL, NULL, &sql_err);
+    if (sql_err)
+        sqlite3_free(sql_err);
+    if (rc != SQLITE_OK)
+        progress_store_tx_unlock();
+    return rc == SQLITE_OK;
+}
+
+/* Live Windows mainnet: op.projection_backfill called active_chain_height(),
+ * which holds progress_store_tx_lock across SELECT MAX on tip_finalize_log.
+ * The backfill tip must stay the cached window (3345078 here) even when an
+ * ok row sits far above it (4075643), and the read must return immediately. */
+static int ph_check_backfill_tip_skips_progress_lock(void)
+{
+    int failures = 0;
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir), "node_db_projection_heal", "tip-lock");
+    struct active_chain chain;
+    active_chain_init(&chain);
+    atomic_store_explicit(&chain.height, 3345078, memory_order_release);
+    /* The store is process-global. A previous group that still holds it
+     * must not be closed or written; the helper is still the cached window. */
+    bool borrowed = progress_store_db() != NULL;
+    bool opened = !borrowed && progress_store_open(dir);
+    bool locked = opened && ph_seed_tip_finalize_row(progress_store_db());
+    int64_t t0 = platform_time_monotonic_us();
+    int tip = boot_projection_backfill_observed_tip(&chain);
+    int64_t dt = platform_time_monotonic_us() - t0;
+    int scanned = locked ? active_chain_height(&chain) : tip;
+    if (locked)
+        progress_store_tx_unlock();
+    bool ok = borrowed ? (tip == 3345078 && dt < 50000)
+                       : (locked && tip == 3345078 && scanned == 4075643 && dt < 50000);
+    PH_CHECK("backfill tip is the cached window, not tip_finalize_log", ok);
+    if (opened)
+        progress_store_close();
+    active_chain_free(&chain);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_node_db_projection_heal(void)
 {
     int failures = 0;
+    failures += ph_check_backfill_tip_skips_progress_lock();
 #ifndef _WIN32
     failures += ph_check_thermal_worker();
 #endif

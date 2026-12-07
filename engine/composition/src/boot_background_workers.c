@@ -401,11 +401,30 @@ static void projection_backfill_idle_sleep(struct boot_svc_ctx *svc)
     }
 }
 
+/* The in-memory window, not finalized authority. active_chain_height()
+ * holds progress_store_tx_lock across SELECT MAX(height) FROM
+ * tip_finalize_log WHERE ok = 1. On a multi-GB progress.kv that scan
+ * occupies the lock for the whole 120s supervisor budget, so
+ * tip_finalize and reducer_frontier report progress_store_busy and this
+ * worker misses its tick. This worker can only index blocks the window
+ * already holds, and the read takes no progress.kv lock. */
+static int projection_backfill_observed_tip(const struct active_chain *chain)
+{
+    return chain ? active_chain_cached_height(chain) : -1;
+}
+
 static int projection_backfill_chain_tip(struct boot_svc_ctx *svc)
 {
-    return svc->state ?
-        active_chain_height(&svc->state->chain_active) : -1;
+    return svc && svc->state ?
+        projection_backfill_observed_tip(&svc->state->chain_active) : -1;
 }
+
+#ifdef ZCL_TESTING
+int boot_projection_backfill_observed_tip(const struct active_chain *chain)
+{
+    return projection_backfill_observed_tip(chain);
+}
+#endif
 
 static int projection_backfill_cursor_height(struct node_db *ndb)
 {
