@@ -515,6 +515,8 @@ static const struct explorer_shortcut_route g_explorer_shortcuts[] = {
     { "/swaps/", "/explorer/swaps" },
     { "/messages", "/explorer/messages" },
     { "/messages/", "/explorer/messages" },
+    { "/contrib", "/explorer/contrib" },
+    { "/contrib/", "/explorer/contrib" },
 };
 
 const char *explorer_canonical_shortcut(const char *path)
@@ -578,6 +580,7 @@ static const struct explorer_exact_route explorer_exact_routes[] = {
     {"/explorer/factoids",serve_factoids}, {"/explorer/names",serve_names},
     {"/explorer/network",serve_network}, {"/explorer/market",serve_market},
     {"/explorer/swaps",serve_swaps}, {"/explorer/messages",serve_messages},
+    {"/explorer/contrib",serve_contrib},
     {"/wallet",explorer_view_wallet_page}
 };
 static bool explorer_exact_dispatch(const char *path,uint8_t *out,size_t cap,size_t *result)

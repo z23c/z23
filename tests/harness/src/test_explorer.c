@@ -41,6 +41,8 @@
 #include <time.h>
 #include <unistd.h>
 
+int test_explorer_contrib(void);
+
 /* Fixture cleanup without a shell: the path is absolute and may contain
  * spaces. A directory that is already gone counts as success, but only when
  * the directory itself is verified absent: the remover can also report
@@ -2793,6 +2795,7 @@ int test_explorer(void)
     failures += ex_case_39();
     failures += ex_case_40();
     failures += ex_case_41();
+    failures += test_explorer_contrib();
     /* Reap the one-shot evidence-maintenance run and the registry-owned hodl
      * refresh worker so no finished thread outlives the group unjoined. */
     chain_evidence_maintain_quiesce();

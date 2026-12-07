@@ -1,0 +1,144 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Contrib dashboard checks for the explorer group.
+ * The file stem is not the entry point: test_explorer() calls
+ * test_explorer_contrib(), so this stays inside ONLY=explorer. */
+
+#include "controllers/explorer_controller.h"
+#include "views/explorer_pages_view.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int contrib_fail(const char *msg)
+{
+    printf("explorer: contrib %s... FAIL\n", msg);
+    return 1;
+}
+
+static int contrib_has(const char *html, const char *const *needles, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (!strstr(html, needles[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static int contrib_clean(const char *html)
+{
+    if (strstr(html, "innerHTML") || strstr(html, "outerHTML") ||
+        strstr(html, "insertAdjacentHTML"))
+        return 0;
+    return 1;
+}
+
+static int contrib_shortcuts(void)
+{
+    const char *a = explorer_canonical_shortcut("/contrib");
+    const char *b = explorer_canonical_shortcut("/contrib/");
+
+    if (!a || !b || strcmp(a, "/explorer/contrib") != 0 ||
+        strcmp(b, "/explorer/contrib") != 0)
+        return contrib_fail("shortcut");
+    printf("explorer: contrib shortcuts... OK\n");
+    return 0;
+}
+
+static int contrib_redirect(void)
+{
+    static const char *const paths[] = {"/contrib", "/contrib/"};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        uint8_t buf[512];
+        size_t n = explorer_handle_request("GET", paths[i], NULL, 0,
+                                           buf, sizeof buf);
+        if (n == 0 || n >= sizeof buf)
+            return contrib_fail("redirect");
+        buf[n] = '\0';
+        if (!strstr((char *)buf, "302 Found") ||
+            !strstr((char *)buf, "Location: /explorer/contrib"))
+            return contrib_fail("redirect");
+    }
+    printf("explorer: contrib redirect... OK\n");
+    return 0;
+}
+
+static int contrib_bounds(void)
+{
+    uint8_t tiny[8];
+
+    memset(tiny, 0x5a, sizeof tiny);
+    if (explorer_view_contrib_page(NULL, 4096) != 0)
+        return contrib_fail("null");
+    if (explorer_view_contrib_page(tiny, 0) != 0)
+        return contrib_fail("zero");
+    if (explorer_view_contrib_page(tiny, sizeof tiny) != 0)
+        return contrib_fail("tiny");
+    if (explorer_handle_request("GET", "/explorer/contrib", NULL, 0,
+                                NULL, 32) != 0)
+        return contrib_fail("null-http");
+    if (explorer_handle_request("GET", "/explorer/contrib", NULL, 0,
+                                tiny, sizeof tiny) != 0)
+        return contrib_fail("tiny-http");
+    printf("explorer: contrib bounds... OK\n");
+    return 0;
+}
+
+static int contrib_page(void)
+{
+    static const char *const need[] = {
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/html",
+        "/api/v1/contrib/leaderboard",
+        "/api/v1/contrib/me",
+        "/api/v1/contrib/jobs",
+        "/api/v1/events",
+        "contrib_verdict",
+        "z23 contrib probe",
+        "z23 contrib init",
+        "z23 contrib autopilot",
+        "patch-only-offload",
+        "local-verify",
+        ">Contrib<",
+        "landed_slices",
+        "owned_paths",
+        "card_id"
+    };
+    uint8_t *buf;
+    size_t n;
+    int ok;
+
+    buf = malloc(256 * 1024);
+    if (!buf)
+        return contrib_fail("malloc");
+    n = explorer_handle_request("GET", "/explorer/contrib", NULL, 0,
+                                buf, 256 * 1024);
+    if (n == 0 || n >= 256 * 1024) {
+        free(buf);
+        return contrib_fail("status");
+    }
+    buf[n] = '\0';
+    ok = contrib_has((char *)buf, need,
+                     (int)(sizeof need / sizeof need[0])) &&
+         contrib_clean((char *)buf);
+    free(buf);
+    if (!ok)
+        return contrib_fail("body");
+    printf("explorer: contrib page... OK\n");
+    return 0;
+}
+
+int test_explorer_contrib(void)
+{
+    int failures = 0;
+
+    failures += contrib_shortcuts();
+    failures += contrib_redirect();
+    failures += contrib_bounds();
+    failures += contrib_page();
+    return failures;
+}

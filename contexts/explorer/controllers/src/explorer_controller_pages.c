@@ -640,3 +640,10 @@ size_t serve_messages(uint8_t *r, size_t max)
 {
     return explorer_view_messages(r, max);
 }
+
+/* Volunteer compute dashboard. Same header shape as serve_events. */
+
+size_t serve_contrib(uint8_t *r, size_t max)
+{
+    return explorer_view_contrib_page(r, max);
+}

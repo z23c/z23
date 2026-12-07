@@ -55,4 +55,8 @@ size_t explorer_view_market(uint8_t *r, size_t max);
 size_t explorer_view_swaps(uint8_t *r, size_t max);
 size_t explorer_view_messages(uint8_t *r, size_t max);
 
+/* Volunteer compute dashboard. Static HTML plus an inline script.
+ * Returns 0 when out is NULL or too small for the full page. */
+size_t explorer_view_contrib_page(uint8_t *r, size_t max);
+
 #endif
