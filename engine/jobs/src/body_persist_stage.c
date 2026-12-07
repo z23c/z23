@@ -26,6 +26,7 @@
 #include "primitives/block.h"
 #include "services/research_block_size.h"
 #include "storage/block_parse_cache.h"
+#include "storage/body_history.h"
 #include "storage/disk_block_io.h"
 #include "jobs/block_header_emit.h"
 #include "storage/progress_store.h"
@@ -281,6 +282,13 @@ static job_result_t requeue_body_for_refetch(struct block_index *bi,
     }
 
     block_index_status_clear_bits(bi, BLOCK_HAVE_DATA);
+    /* objective-node-rss-mb fail-closed invalidation: the height's last
+     * probe answer just went stale (the body it certified is no longer
+     * readable), so it goes back to UNMEASURED and the census (Case A of
+     * bb_plan_pass) re-probes exactly this height. No cs_main is held on
+     * this path (stage_body_index_at is lock-free), so the invalidation's
+     * body_history lock pair nests cleanly. */
+    body_history_invalidate_height(bi->nHeight);
     block_index_emit_status_event(bi, STAGE_NAME, &g_header_event_emit_total,
                                   &g_header_event_emit_fail_total);
     atomic_fetch_add(counter, 1);

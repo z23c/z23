@@ -352,6 +352,23 @@ bool body_history_window_fully_measured(void);
  * known hole would be refused for. */
 enum body_history_status body_history_status_now(void);
 
+/* Retract this boot's probe evidence for ONE height: the runtime
+ * BLOCK_HAVE_DATA clear sites (have_data_unreadable, body_persist_stage's
+ * requeue-for-refetch, stage_repair_row_quarantine) call this the moment a
+ * body is known to have left the disk, so the height goes back to UNMEASURED
+ * (fail-closed UNKNOWN until the census looks again) instead of resting on
+ * a probe answer the clear just made stale.
+ *
+ * Only `measured` is touched, never `held`: `held` is body_coverage's shared
+ * record of disk state, and the next census probe is what corrects it (a
+ * MISSING probe removes the height from `held`; a HAVE probe keeps it). When
+ * a verdict is already published over a window that contains the height, it
+ * is re-evaluated in place (or reset to UNKNOWN when re-evaluation fails), so
+ * body_history_is_proven() and body_history_window_fully_measured() reflect
+ * the invalidation immediately, not one tick later. A negative height is a
+ * no-op. */
+void body_history_invalidate_height(int64_t height);
+
 /* Reset to the pristine UNKNOWN state (test + boot use). */
 void body_history_reset(void);
 

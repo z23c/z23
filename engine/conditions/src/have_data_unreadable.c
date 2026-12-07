@@ -10,6 +10,7 @@
 #include "jobs/reducer_frontier.h"
 #include "jobs/utxo_apply_stage.h"
 #include "services/sync_monitor.h"
+#include "storage/body_history.h"
 #include "storage/disk_block_io.h"
 #include "util/util.h"
 #include "validation/chainstate.h"
@@ -235,9 +236,19 @@ static enum condition_remedy_result remedy_have_data_unreadable(void)
     }
     int file = block_index_file_load(p);
     unsigned pos = block_index_data_pos_load(p);
+    int cleared_h = p->nHeight;
     (void)block_index_status_clear_bits(p, (unsigned)BLOCK_HAVE_DATA);
     block_index_disk_pos_store(p, -1, 0);
     zcl_mutex_unlock(&ms->cs_main);
+    /* objective-node-rss-mb fail-closed invalidation: the height's last
+     * probe answer just went stale, so drop it from this boot's measured
+     * evidence and republish the verdict. The census (Case A of
+     * bb_plan_pass) re-probes exactly the invalidated height instead of
+     * re-faulting the whole cold arena prefix. Outside the cs_main bracket
+     * on purpose: the invalidation takes the body_history lock pair (only
+     * ever nested UNDER cs_main, never around it) and its measured-map
+     * update can allocate; cs_main stays allocation-free. */
+    body_history_invalidate_height(cleared_h);
     LOG_WARN("condition", "[condition:have_data_unreadable] clearing h=%d file=%d pos=%u", target, file, pos);
     event_emitf(EV_BLOCK_REJECTED, 0,
                 "HAVE_DATA_UNREADABLE h=%d file=%d pos=%u",

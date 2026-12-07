@@ -42,6 +42,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 /* ── A synthetic chain the probe can read ───────────────────────── */
 
@@ -1835,6 +1839,244 @@ static int test_bh_backfill_floor_stops_below_birthday(void)
     return failures;
 }
 
+/* -- objective-node-rss-mb: the census must not re-fault cold history ----
+ *
+ * The live-node defect this pins: 3 s after every 5-minute arena re-age
+ * dropped .block_index.arena RSS by ~640 MB, the gap_fill worker's census
+ * re-faulted ALL of it (9,941 minor faults in one catch-up second) because
+ * the only unmeasured height was the new tip block, and the descending
+ * cursor had to walk the whole cold chain to reach it. These tests build
+ * the block_index rows in ONE page-aligned anonymous mapping and
+ * mprotect(PROT_NONE) the cold prefix: any read of a cold row is then a
+ * SIGSEGV, so "zero cold page touches" is enforced by hardware, not by
+ * counters. */
+
+#if defined(__linux__)
+struct bh_mmap_chain {
+    struct block_index *rows;   /* [0..tip] plus one append slot */
+    size_t row_count;
+    size_t map_bytes;
+};
+
+/* Build a full-have-data chain in one anonymous mapping. Rows are NOT
+ * inserted into map_block_index: the census probe resolves heights through
+ * chain_active, and an empty map keeps main_state_free from freeing rows
+ * the mapping owns. */
+static bool bh_mmap_chain_init(struct bh_mmap_chain *c, int64_t tip)
+{
+    memset(c, 0, sizeof(*c));
+    c->row_count = (size_t)tip + 2;
+    c->map_bytes = c->row_count * sizeof(struct block_index);
+    c->rows = mmap(NULL, c->map_bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (c->rows == MAP_FAILED) {
+        c->rows = NULL;
+        return false;
+    }
+    for (int64_t h = 0; h <= tip; h++) {
+        struct block_index *bi = &c->rows[h];
+        block_index_init(bi);
+        bh_fake_hash(&bi->hashBlock, h);
+        bi->phashBlock = &bi->hashBlock;
+        bi->nHeight = (int)h;
+        bi->pprev = h > 0 ? &c->rows[h - 1] : NULL;
+        bi->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+    }
+    return true;
+}
+
+/* Append one more have-data block on top of the built chain. */
+static void bh_mmap_chain_append(struct bh_mmap_chain *c, int64_t h)
+{
+    struct block_index *bi = &c->rows[h];
+    block_index_init(bi);
+    bh_fake_hash(&bi->hashBlock, h);
+    bi->phashBlock = &bi->hashBlock;
+    bi->nHeight = (int)h;
+    bi->pprev = &c->rows[h - 1];
+    bi->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+}
+
+static void bh_mmap_chain_free(struct bh_mmap_chain *c)
+{
+    if (c->rows) {
+        munmap(c->rows, c->map_bytes);
+        c->rows = NULL;
+    }
+}
+
+/* Make every page holding only rows BELOW first_hot_height PROT_NONE.
+ * Whole pages only (page-floor), so no hot row shares a protected page;
+ * the caller's 64-row margin keeps the partially-covered boundary row out
+ * of every window the census is expected to touch. */
+static bool bh_mmap_protect_cold(struct bh_mmap_chain *c,
+                                 int64_t first_hot_height)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    int64_t cold_bytes;
+
+    if (page <= 0 || !c->rows || first_hot_height <= 0)
+        return false;
+    cold_bytes = first_hot_height * (int64_t)sizeof(struct block_index);
+    cold_bytes -= cold_bytes % page;
+    if (cold_bytes <= 0)
+        return false;
+    return mprotect(c->rows, (size_t)cold_bytes, PROT_NONE) == 0;
+}
+
+static bool bh_mmap_unprotect(struct bh_mmap_chain *c)
+{
+    return c->rows &&
+        mprotect(c->rows, c->map_bytes, PROT_READ | PROT_WRITE) == 0;
+}
+
+/* Snapshot the census counters under the one lock that owns them. */
+static struct body_history_census bh_census_snapshot(void)
+{
+    struct body_history_census c;
+    body_history_global_lock();
+    c = *body_history_global_census();
+    body_history_global_unlock();
+    return c;
+}
+
+static int test_bh_tip_advance_touches_zero_cold_pages(void)
+{
+    int failures = 0;
+    TEST("tip advance after a complete sweep probes one height, never cold pages") {
+        const int64_t budget = BODY_HISTORY_CENSUS_BUDGET;
+        const int64_t tip = budget * 3;    /* 12,288 blocks, all HAVE_DATA */
+        struct main_state *ms = calloc(1, sizeof(*ms));
+        ASSERT(ms);
+        main_state_init(ms);
+        struct bh_mmap_chain mc;
+        ASSERT(bh_mmap_chain_init(&mc, tip));
+        ASSERT(active_chain_move_window_tip(&ms->chain_active,
+                                            &mc.rows[tip]));
+        struct download_manager dm;
+        dl_init(&dm);
+        body_history_reset();
+
+        /* Boot: one catch-up burst walks the whole window once and
+         * publishes the proven verdict. */
+        ASSERT(body_backfill_catch_up(ms, &dm, false, NULL, NULL,
+                                      NULL, NULL) > 0);
+        struct body_history_verdict v;
+        ASSERT(body_history_get_verdict(&v));
+        ASSERT(v.status == BODY_HISTORY_COMPLETE);
+        ASSERT(v.missing_count == 0 && v.unmeasured_count == 0);
+        ASSERT(bh_census_snapshot().sweeps_completed == 1);
+
+        /* A new block lands with its body; the chain advances by one. */
+        bh_mmap_chain_append(&mc, tip + 1);
+        ASSERT(active_chain_move_window_tip(&ms->chain_active,
+                                            &mc.rows[tip + 1]));
+
+        /* Hardware enforcement from here to the unprotect: every row
+         * strictly below the hot band (minus a 64-row page margin) is
+         * PROT_NONE, so ANY cold-row read is a SIGSEGV. */
+        const int64_t hot_lo = tip + 1 - budget + 1;
+        ASSERT(bh_mmap_protect_cold(&mc, hot_lo - 64));
+
+        /* ONE pass must heal exactly the new height, and nothing else. */
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 0);
+        struct body_history_census c1 = bh_census_snapshot();
+        ASSERT(c1.last_pass_lo == tip + 1 && c1.last_pass_hi == tip + 1);
+        ASSERT(c1.sweeps_completed == 1);
+        ASSERT(body_history_get_verdict(&v));
+        ASSERT(v.status == BODY_HISTORY_COMPLETE && v.missing_count == 0);
+
+        /* The burst driver has nothing left to do. */
+        ASSERT(body_backfill_catch_up(ms, &dm, false, NULL, NULL,
+                                      NULL, NULL) == 0);
+
+        /* Steady state: ten more ticks re-verify only the hot tip band. */
+        for (int i = 0; i < 10; i++) {
+            ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 0);
+            struct body_history_census cn = bh_census_snapshot();
+            ASSERT(cn.last_pass_lo == hot_lo);
+            ASSERT(cn.last_pass_hi == tip + 1);
+            ASSERT(cn.sweeps_completed == 1);
+            ASSERT(body_history_get_verdict(&v));
+            ASSERT(v.status == BODY_HISTORY_COMPLETE && v.missing_count == 0);
+        }
+        printf("[rss cold pages] tip+1 healed alone, steady band [%lld..%lld], sweeps stayed 1\n",
+               (long long)hot_lo, (long long)(tip + 1));
+
+        ASSERT(bh_mmap_unprotect(&mc));
+        dl_free(&dm);
+        main_state_free(ms);
+        free(ms);
+        bh_mmap_chain_free(&mc);
+        body_history_reset();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bh_invalidate_height_unproves_and_backfills(void)
+{
+    int failures = 0;
+    TEST("invalidating a cold height un-proves immediately and re-probes it") {
+        const int64_t budget = BODY_HISTORY_CENSUS_BUDGET;
+        const int64_t tip = budget * 3;
+        struct main_state *ms = calloc(1, sizeof(*ms));
+        ASSERT(ms);
+        main_state_init(ms);
+        struct bh_mmap_chain mc;
+        ASSERT(bh_mmap_chain_init(&mc, tip));
+        ASSERT(active_chain_move_window_tip(&ms->chain_active,
+                                            &mc.rows[tip]));
+        struct download_manager dm;
+        dl_init(&dm);
+        body_history_reset();
+        ASSERT(body_backfill_catch_up(ms, &dm, false, NULL, NULL,
+                                      NULL, NULL) > 0);
+        ASSERT(body_history_is_proven());
+        ASSERT(body_history_window_fully_measured());
+
+        /* A cold height loses its body on disk: the same event the
+         * have_data_unreadable / body_persist / row-quarantine clear
+         * sites handle. Nothing is mprotected here, so the cold-height
+         * re-probe below is free to touch rows 42..42+budget-1. */
+        mc.rows[42].nStatus &= ~(unsigned int)BLOCK_HAVE_DATA;
+        body_history_invalidate_height(42);
+
+        /* The invalidation is immediate: no census tick needed. */
+        ASSERT(!body_history_is_proven());
+        ASSERT(!body_history_window_fully_measured());
+        struct body_history_verdict v;
+        ASSERT(body_history_get_verdict(&v));
+        ASSERT(v.status == BODY_HISTORY_UNKNOWN && v.unmeasured_count == 1);
+        ASSERT(v.lowest_unmeasured == 42);
+
+        /* The next pass re-probes a budget window STARTING at height 42,
+         * finds the hole, publishes INCOMPLETE and enqueues exactly it. */
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 1);
+        struct body_history_census c1 = bh_census_snapshot();
+        ASSERT(c1.last_pass_lo == 42);
+        ASSERT(c1.last_pass_hi == 42 + budget - 1);
+        ASSERT(body_history_get_verdict(&v));
+        ASSERT(v.status == BODY_HISTORY_INCOMPLETE && v.lowest_missing == 42);
+        ASSERT(dm.queue_len == 1 && dm.queue_heights[0] == 42);
+
+        /* The refetched body lands; one pass republishes COMPLETE. */
+        mc.rows[42].nStatus |= BLOCK_HAVE_DATA;
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 0);
+        ASSERT(body_history_get_verdict(&v));
+        ASSERT(v.status == BODY_HISTORY_COMPLETE && v.missing_count == 0);
+
+        dl_free(&dm);
+        main_state_free(ms);
+        free(ms);
+        bh_mmap_chain_free(&mc);
+        body_history_reset();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 int test_body_history(void)
 {
     int failures = 0;
@@ -1869,5 +2111,9 @@ int test_body_history(void)
     failures += test_bh_fully_measured_is_looked_not_proven();
     failures += test_bh_dump_state_json_separates_the_three();
     failures += test_bh_status_json_carries_policy_and_verdict();
+#if defined(__linux__)
+    failures += test_bh_tip_advance_touches_zero_cold_pages();
+    failures += test_bh_invalidate_height_unproves_and_backfills();
+#endif
     return failures;
 }

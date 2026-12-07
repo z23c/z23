@@ -22,6 +22,7 @@
 #include "validation/chainstate.h"
 #include "chain/chain.h"
 #include "net/download.h"
+#include "services/block_index_loader.h"
 #include "services/body_backfill_service.h"
 #include "storage/body_coverage.h"
 #include "storage/body_history.h"
@@ -697,6 +698,13 @@ static void *gap_fill_thread_main(void *arg)
 {
     (void)arg;
     printf("[gap-fill] service started\n");
+    /* objective-node-rss-mb: once the boot census has positively measured
+     * [0..tip] once, the cold prefix of .block_index.arena is dead weight
+     * until the next walk re-faults it. Age it out immediately instead of
+     * waiting for the paced re-age worker's first 300 s interval, so the
+     * first minutes after boot already run at the steady-state RSS. The
+     * census itself (Cases A/B of bb_plan_pass) never re-faults it after. */
+    bool boot_arena_aged = false;
     gap_fill_supervisor_heartbeat();
     while (!atomic_load(&g_gf.stop_requested)) {
         if (gap_fill_paused()) {
@@ -716,6 +724,11 @@ static void *gap_fill_thread_main(void *arg)
         (void)body_backfill_catch_up(g_gf.ms, g_gf.dm, n > 0,
                                      gap_fill_burst_should_abort, NULL,
                                      gap_fill_burst_heartbeat, NULL);
+        if (!boot_arena_aged && body_history_window_fully_measured()) {
+            (void)block_index_flat_age_arena_pages(
+                g_gf.ms, BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
+            boot_arena_aged = true;
+        }
         pthread_mutex_lock(&g_gf.mu);
         g_gf.stats.passes++;
         if (n > 0) {

@@ -43,6 +43,7 @@
 #include "platform/time_compat.h"
 #include "primitives/block.h"
 #include "services/block_row_verify.h"
+#include "storage/body_history.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 
@@ -104,6 +105,13 @@ static void runtime_row_clear_have_data(struct main_state *ms, int height)
         return;
     if (block_index_status_load(bi) & BLOCK_HAVE_DATA) {
         block_index_status_clear_bits(bi, BLOCK_HAVE_DATA);
+        /* objective-node-rss-mb fail-closed invalidation: the purged row's
+         * height goes back to UNMEASURED so the verdict republishes
+         * fail-closed and the census (Case A of bb_plan_pass) re-probes
+         * exactly this height instead of resting on a stale probe answer.
+         * No cs_main is held here (active_chain_at is lock-free), so the
+         * invalidation's body_history lock pair nests cleanly. */
+        body_history_invalidate_height(bi->nHeight);
         block_index_emit_header_event(bi, "stage_repair_row_quarantine",
                                       NULL, NULL);
     }

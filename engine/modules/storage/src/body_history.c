@@ -640,6 +640,41 @@ enum body_history_status body_history_status_now(void)
     return v.status;
 }
 
+void body_history_invalidate_height(int64_t height)
+{
+    if (height < 0)
+        return;
+    bh_global_init_once();
+
+    body_history_global_lock();
+    /* `measured` only, never `held`. The clear that precedes this call is a
+     * statement about the body, and `held` is corrected by the next census
+     * probe of this height (which the unmeasured state now forces); removing
+     * it here would invent a hole the census has not looked at. Leaving
+     * `held` alone is also what keeps this consistent with the INDETERMINATE
+     * fold path: demote the evidence, never the disk record. */
+    (void)body_coverage_remove(&g_bh_measured, height, height);
+
+    /* Republish over the SAME window the live verdict already claims, so the
+     * at-tip gates refuse the claim immediately. body_history_evaluate reads
+     * body_coverage_global_map(); the global bracket above already holds that
+     * lock in the one discipline this module owns. A failed re-evaluation
+     * resets to UNKNOWN rather than leaving the last good news standing. */
+    if (g_bh_verdict_published && g_bh_verdict.window_lo >= 0 &&
+        g_bh_verdict.window_hi >= g_bh_verdict.window_lo) {
+        struct body_history_verdict updated;
+        if (body_history_evaluate(body_coverage_global_map(),
+                                  &g_bh_measured,
+                                  g_bh_verdict.window_lo,
+                                  g_bh_verdict.window_hi,
+                                  &updated))
+            g_bh_verdict = updated;
+        else
+            bh_verdict_reset(&g_bh_verdict);
+    }
+    body_history_global_unlock();
+}
+
 void body_history_reset(void)
 {
     bh_global_init_once();

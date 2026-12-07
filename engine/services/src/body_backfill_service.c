@@ -432,6 +432,103 @@ static int bb_enqueue_after_census(
                             "lowest_missing", wake, wake_ctx);
 }
 
+/* Case predicates for bb_plan_pass, split out to keep its cyclomatic
+ * complexity under the repo ceiling. */
+
+/* Case A shape: a sweep already completed this boot and a small unmeasured
+ * delta exists (a new tip block, or a height a BLOCK_HAVE_DATA clear site
+ * put back to unmeasured via body_history_invalidate_height()). */
+static bool bb_case_unmeasured_delta(const struct body_history_verdict *pre,
+                                     const struct body_history_census *census)
+{
+    return census->sweeps_completed > 0 && pre->unmeasured_count > 0 &&
+           pre->lowest_unmeasured >= 0;
+}
+
+/* Case B shape: the whole window is positively proven COMPLETE this boot. */
+static bool bb_case_proven_complete(const struct body_history_verdict *pre)
+{
+    return pre->status == BODY_HISTORY_COMPLETE &&
+           pre->missing_count == 0 && pre->unmeasured_count == 0;
+}
+
+/* Plan one census pass: the [lo, hi] window to probe and whether the
+ * descending cursor drives it. Three shapes, in priority order:
+ *
+ *   A. A completed sweep plus an unmeasured delta (new tip block, or an
+ *      invalidated height). Probe a budget window STARTING at the lowest
+ *      unmeasured height. Driving the descending cursor to reach it is the
+ *      objective-node-rss-mb regression: the cursor sits mid-chain in cold
+ *      history, so healing one new tip height re-walked (and re-faulted,
+ *      64 KB page at a time) the whole 640 MB cold prefix of
+ *      .block_index.arena on every ~75 s block.
+ *
+ *   B. The window is 100% proven COMPLETE. Re-verify only the hot tip band
+ *      [tip-BUDGET+1, tip]: the newest ~4,096 rows (~884 KB, well inside
+ *      the arena's 64 MB hot window), zero cold pages.
+ *
+ *   C. Anything else: the initial boot sweep (sweeps_completed == 0), a
+ *      window with positively-missing bodies, or a pre-evaluation that
+ *      could not run, keeps the exact existing descending census_plan
+ *      walk, cursor and all: the shape that hunts for holes the node has
+ *      not named yet.
+ *
+ * Called under body_history_global_lock(); the caller owns the bracket. */
+static bool bb_plan_pass(struct body_history_census *census, int64_t tip_h,
+                         int64_t *lo, int64_t *hi, bool *advance_cursor)
+{
+    struct body_history_verdict pre_v;
+    bool pre_ok;
+
+    if (!census || !lo || !hi || !advance_cursor || tip_h < 0)
+        return false;
+    *advance_cursor = false;
+
+    pre_ok = body_history_evaluate(body_coverage_global_map(),
+                                   body_history_global_measured(),
+                                   0, tip_h, &pre_v);
+
+    if (pre_ok && bb_case_unmeasured_delta(&pre_v, census)) {
+        *lo = pre_v.lowest_unmeasured;
+        *hi = *lo + BODY_HISTORY_CENSUS_BUDGET - 1;
+        if (*hi > tip_h)
+            *hi = tip_h;
+        return true;
+    }
+
+    if (pre_ok && bb_case_proven_complete(&pre_v)) {
+        *lo = tip_h >= BODY_HISTORY_CENSUS_BUDGET
+                  ? tip_h - BODY_HISTORY_CENSUS_BUDGET + 1
+                  : 0;
+        *hi = tip_h;
+        return true;
+    }
+
+    if (!body_history_census_plan(census, 0, tip_h,
+                                  BODY_HISTORY_CENSUS_BUDGET, lo, hi))
+        return false;
+    *advance_cursor = true;
+    return true;
+}
+
+/* Count a pass that probed a targeted window (Case A or B of bb_plan_pass)
+ * WITHOUT driving the descending cursor: the cursor is a sweep position
+ * over cold-prefix evidence, not a work pointer to burn, so only the pass
+ * bookkeeping and the window bounds move. Called under
+ * body_history_global_lock() after a successful fold. Keeping passes++
+ * here (not in the plan step) is what lets body_backfill_catch_up's
+ * passes_now == passes stall guard keep ticking when one burst heals
+ * several unmeasured deltas back-to-back. */
+static void bb_note_fold_without_advance(struct body_history_census *census,
+                                         int64_t lo, int64_t hi, int64_t tip_h)
+{
+    census->passes++;
+    census->last_pass_lo = lo;
+    census->last_pass_hi = hi;
+    census->window_lo = 0;
+    census->window_hi = tip_h;
+}
+
 /* One bounded census pass over [0, tip], plus a rate-limited enqueue of the
  * missing bodies it found. `tip_work_pending` is true when the above-tip
  * pass still has work; the census still RUNS (the report must stay fresh)
@@ -470,11 +567,10 @@ int body_backfill_pass(struct main_state *ms, struct download_manager *dm,
         anchor = bb_durable_anchor(ms, tip_h);
 
     int64_t lo = 0, hi = 0;
+    bool advance_cursor = false;
     body_history_global_lock();
-    bool planned = body_history_census_plan(body_history_global_census(),
-                                            0, (int64_t)tip_h,
-                                            BODY_HISTORY_CENSUS_BUDGET,
-                                            &lo, &hi);
+    bool planned = bb_plan_pass(body_history_global_census(),
+                                (int64_t)tip_h, &lo, &hi, &advance_cursor);
     body_history_global_unlock();
     if (!planned) {
         body_history_publish(NULL);
@@ -515,8 +611,12 @@ int body_backfill_pass(struct main_state *ms, struct download_manager *dm,
                                            body_coverage_global_map(),
                                            body_history_global_measured(),
                                            lo, classes, n, &res);
-    if (folded)
-        body_history_census_advance(census, lo, hi);
+    if (folded) {
+        if (advance_cursor)
+            body_history_census_advance(census, lo, hi);
+        else
+            bb_note_fold_without_advance(census, lo, hi, (int64_t)tip_h);
+    }
     bool evaluated = body_history_evaluate(body_coverage_global_map(),
                                            body_history_global_measured(),
                                            0, (int64_t)tip_h, &verdict);
