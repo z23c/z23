@@ -988,6 +988,15 @@ static bool run_only_slice_gates(const char *only, int *failures)
                *failures);
         return true;
     }
+    if (strcmp(only, "db_boot_resilience") == 0) {
+        printf("[test] ZCL_TEST_ONLY=db_boot_resilience - running the storage"
+               " boot resilience subset\n");
+        { extern int test_db_boot_resilience(void);
+          *failures += test_db_boot_resilience(); }
+        printf("\n=== db_boot_resilience subset complete: %d failure(s) ===\n",
+               *failures);
+        return true;
+    }
     return run_only_projections_and_script(only, failures);
 }
 

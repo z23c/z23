@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_db_boot_resilience.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated temp-datadir SQLite boot, WAL and corruption fixtures (mkdtemp, fopen/fread/fwrite, unlink, rmdir, sqlite3 prepared reads on its own handles); never a live node.db or mesh.db")
