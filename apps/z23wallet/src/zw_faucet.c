@@ -2,7 +2,7 @@
  * Public faucet client. The only wallet data on this connection is the
  * transparent testnet address supplied with the proof. */
 #include <inttypes.h>
-#include <pthread.h>
+#include "zw_thread.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,7 +103,7 @@ static void zw_faucet_dns_release(struct zw_faucet_dns *dns)
     if (atomic_fetch_sub(&dns->refs, 1) == 1) free(dns);
 }
 
-static void *zw_faucet_lookup(void *arg)
+static ZW_THREAD_MAIN zw_faucet_lookup(void *arg)
 {
     struct zw_faucet_dns *dns = arg;
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai;
@@ -117,7 +117,7 @@ static void *zw_faucet_lookup(void *arg)
     atomic_store(&dns->done, true);
     atomic_store(&zw_faucet_resolving, false);
     zw_faucet_dns_release(dns);
-    return NULL;
+    return 0;
 }
 
 static bool zw_faucet_resolve(const char *host, struct in_addr *address,
@@ -126,20 +126,20 @@ static bool zw_faucet_resolve(const char *host, struct in_addr *address,
     if (platform_socket_parse_address(AF_INET, host, address) == 1) return true;
     if (atomic_exchange(&zw_faucet_resolving, true)) return false;
     struct zw_faucet_dns *dns = calloc(1, sizeof(*dns));
-    pthread_t thread;
+    zw_thread thread;
     if (dns) {
         zw_copy(dns->host, sizeof(dns->host), host);
         atomic_init(&dns->refs, 2);
         atomic_init(&dns->done, false);
     }
-    if (!dns || pthread_create(&thread, NULL, zw_faucet_lookup, dns)) {
+    if (!dns || !zw_thread_start(&thread, zw_faucet_lookup, dns)) {
         free(dns);
         atomic_store(&zw_faucet_resolving, false);
         return false;
     }
-    pthread_detach(thread);
+    zw_thread_detach(thread);
     while (!atomic_load(&dns->done) && !zw_cancelled(cancel) && zw_monotonic_ms() < deadline)
-        platform_sleep_ms(10);
+        zw_sleep_ms(10);
     bool ok = atomic_load(&dns->done) && dns->found;
     if (ok) *address = dns->address;
     zw_faucet_dns_release(dns);

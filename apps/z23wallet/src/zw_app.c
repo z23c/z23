@@ -44,6 +44,7 @@ struct app {
     struct zw_phrase_view phrase;
     struct gui_table_source optional_source, tokens_source;
     struct zw_worker *worker, *export_worker;
+    struct zw_sse *sse;
     struct zw_options export_options;
     struct zw_csv_destination export_destination;
     uint32_t export_generation;
@@ -80,6 +81,7 @@ static void set_menu(struct app *a, enum zw_menu m);
 static void show_msg(struct app *a, const char *msg);
 static void zw_backup_poll(struct app *a);
 static void send_action(struct app *a, const char *name);
+static void drain_sse(struct app *a);
 
 static unsigned zw_lock_bits(const struct zw_wallet *w)
 {
@@ -285,6 +287,7 @@ static void layout_wallet(struct app *a, int32_t w, int32_t h, float sc)
 
 static void render(struct app *a)
 {
+    drain_sse(a);
     int32_t w, h;
     float sc;
     gui_window_size(a->win, &w, &h, &sc);
@@ -350,6 +353,7 @@ static void enqueue_all(struct app *a)
 static uint32_t poll_delay_ms(const struct app *a)
 {
     const struct zw_model *m = &a->model;
+    if (m->sse_serving && zw_sse_connected(a->sse)) return 15000;
     if (m->auto_boot_warming) return AUTOBOOT_POLL_MS;
     if (m->conn == ZW_CONN_WARMING) return 1000;
     if (m->conn != ZW_CONN_ONLINE) return zw_backoff_s(m->fail_count) * 1000u;
@@ -374,7 +378,7 @@ static void autoboot_probe(struct app *a)
 {
     if (a->auto_boot_probed) return;
     a->auto_boot_probed = true;
-    if (!a->o || a->auto_booted || !autoboot_offline(a)) return;
+    if (!a->o || a->auto_booted || !autoboot_offline(a) || zw_sse_connected(a->sse)) return;
     if (a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_spawn) return;
     enum zw_profile profile = a->model.requested;
     if (profile != ZW_PROFILE_AUTO && profile != ZW_PROFILE_Z23 && profile != ZW_PROFILE_TESTNET) return;
@@ -473,6 +477,67 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
     }
 }
 
+static void sse_clear(struct app *a)
+{
+    struct zw_model *m = &a->model;
+    if (!m->sse_fields) return;
+    m->sse_fields = 0;
+    m->sse_serving = false;
+    m->wallet_cached = m->conn != ZW_CONN_ONLINE && m->have_wallet;
+    a->model_dirty = true;
+}
+
+static void update_connection_view(struct app *a, unsigned lock, enum zw_conn previous)
+{
+    if (a->model.sse_fields && previous != a->model.conn) a->have_key = false;
+    if (lock == zw_lock_bits(&a->model.wallet)) return;
+    if (a->model.wallet.locked) {
+        a->phrase.available = false;
+        zw_backup_leave(a);
+    }
+    a->have_key = false;
+}
+
+static void sse_refresh_backup(struct app *a, const struct zw_sse_batch *b)
+{
+    if (a->phrase.available == b->phrase_avail && !strcmp(a->phrase.fingerprint, b->fingerprint)) return;
+    if (a->phrase.available || a->phrase.pending == ZW_PHRASE_SHOW) zw_backup_leave(a);
+    a->phrase.available = false;
+    a->phrase.info_due = true;
+    zw_backup_poll(a);
+}
+
+static void drain_sse(struct app *a)
+{
+    if (!a->sse) return;
+    struct zw_model *m = &a->model;
+    struct zw_sse_batch b = {0};
+    zw_sse_take(a->sse, &b);
+    bool was_serving = m->sse_serving;
+    unsigned lock = zw_lock_bits(&m->wallet);
+    unsigned refresh = zw_model_sse(m, &b);
+    if (!zw_sse_connected(a->sse)) sse_clear(a);
+    if (was_serving != m->sse_serving) gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
+    if (b.events) {
+        m->last_update_s = wall_s();
+        a->model_dirty = true;
+    }
+    if (m->sse_serving && (b.events & ZW_SSE_WALLET)) {
+        a->bench_wallet_fresh = true;
+        update_connection_view(a, lock, m->conn);
+        sse_refresh_backup(a, &b);
+    }
+    if (refresh & ZW_SSE_STATUS) {
+        enqueue(a, ZW_Q_CHAIN);
+        enqueue(a, ZW_Q_WALLET);
+    }
+    if (refresh) {
+        enqueue(a, ZW_Q_BALANCES);
+        zw_q_activity_force();
+        zw_q_activity_poll(a->worker, m);
+    }
+}
+
 static void record_successful_query(struct app *a, enum zw_query kind, int64_t previous_height)
 {
     a->model.last_update_s = wall_s();
@@ -499,16 +564,11 @@ static void publish_result_change(struct app *a, struct zw_result *r)
     bool had_names = zw_names_available(&a->model);
     bool probe = r->kind == ZW_Q_CHAIN && r->generation == a->model.generation;
     unsigned lock = zw_lock_bits(&a->model.wallet);
+    enum zw_conn conn = a->model.conn;
     bool changed = zw_model_apply(&a->model, r);
     if (probe) autoboot_probe(a);
     if (!changed) return;
-    if (lock != zw_lock_bits(&a->model.wallet)) {
-        if (a->model.wallet.locked) {
-            a->phrase.available = false;
-            zw_backup_leave(a);
-        }
-        a->have_key = false;
-    }
+    update_connection_view(a, lock, conn);
     bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
     if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
     a->model_dirty = true;
@@ -710,25 +770,34 @@ static void zw_backup_watch_result(struct app *a, const struct zw_result *r)
     if (a->screen == ZW_SCREEN_BACKUP) zw_backup_redraw(a);
 }
 
-static void drain_result(struct app *a, struct zw_result *r)
+static void apply_result_and_handover(struct app *a, struct zw_result *r)
 {
-    if (drain_page_result(a, r)) return;
-    int64_t before = a->model.chain.blocks;
-    bool ok = r->err == ZW_OK;
-    enum zw_query kind = r->kind;
-    bool current = r->generation == a->model.generation;
     uint32_t generation = a->model.generation;
     uint16_t port = a->model.port;
     enum zw_profile profile = a->model.profile;
     char datadir[ZW_PATH];
     zw_copy(datadir, sizeof(datadir), a->model.datadir);
-    if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
+    if (r->generation == generation && r->datadir[0] && r->profile != ZW_PROFILE_AUTO &&
+        zw_sse_set_datadir(a->sse, r->profile == ZW_PROFILE_Z23 ? r->datadir : NULL))
+        sse_clear(a);
     zw_backup_watch_result(a, r);
     publish_result_change(a, r);
     if (generation != a->model.generation || port != a->model.port || profile != a->model.profile ||
         strcmp(datadir, a->model.datadir)) {
         wallet_handover(a);
     }
+}
+
+static void drain_result(struct app *a, struct zw_result *r)
+{
+    if (drain_page_result(a, r)) return;
+    int64_t before = a->model.chain.blocks;
+    bool ok = r->err == ZW_OK;
+    enum zw_query kind = r->kind;
+    uint32_t generation = a->model.generation;
+    bool current = r->generation == generation;
+    if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
+    apply_result_and_handover(a, r);
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
     if (!current || !ok) return;
     resume_payment_uri(a);
@@ -764,7 +833,8 @@ static void drain(struct app *a)
     }
     a->was_online = online;
     zw_backup_poll(a);
-    gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
+    if (total || !a->model.sse_serving)
+        gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
 }
 
 /* R9: the worker made no progress (no node call finished) for 6 s: a stuck worker or a lost
@@ -1929,12 +1999,15 @@ static void start_session(struct app *a, const char *store_dir)
     zw_tokens_source(a->ui, &a->tokens_source, &a->model);
     a->model_dirty = true;
     render(a);
+    if (o->backend != GUI_BACKEND_HEADLESS || o->datadir[0])
+        a->sse = zw_sse_start(a->win, o);
     enqueue_all(a);
     gui_window_timer_set(a->win, T_POLL, POLL_SYNCED_MS, false);
 }
 
 static void release_session(struct app *a)
 {
+    zw_sse_stop(a->sse);
     zw_lock_clear(a);
     zw_backup_reset(a);
     close_export(a);

@@ -37,9 +37,13 @@ static void record_window_title(struct gui_window *win, const char *title)
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
 #if defined(_WIN32)
+#include <afunix.h>
 #include <windows.h>
+typedef SOCKADDR_UN test_sse_addr;
 #else
+#include <sys/un.h>
 #include <unistd.h>
+typedef struct sockaddr_un test_sse_addr;
 #endif
 
 /* From ui_layout.c (not in ui.h). */
@@ -5767,10 +5771,175 @@ static void zw_faucet_test_home(void)
 #undef ZW_TESTNET_T
 #undef ZW_TESTNET_Z
 
+#define SSE_HEADERS "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+#define SSE_WARM "id: 1\nevent: status\ndata: {\"serving\":false,\"phase\":\"Loading block index\",\"progress_pct\":65}\n\n"
+#define SSE_READY "id: 2\nevent: status\ndata: {\"serving\":true,\"phase\":\"ready\",\"progress_pct\":100}\n\n"
+#define SSE_CHAIN "id: 3\nevent: chain\ndata: {\"chain\":\"regtest\",\"blocks\":12,\"headers\":15," \
+                  "\"best_time\":1700000000,\"ibd\":true,\"peers\":2,\"solps\":21.5,\"difficulty\":0.5}\n\n"
+#define SSE_HEX "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define SSE_WALLET "id: 4\nevent: wallet\ndata: {\"private_zat\":408,\"transparent_zat\":29,\"pending_zat\":5," \
+                   "\"tx_count\":3,\"locked\":true,\"scanned_height\":11,\"phrase_avail\":true,\"phrase_fp\":\"" SSE_HEX "\"}\n\n"
+#define SSE_TX "id: 5\nevent: tx\ndata: {\"txid\":\"" SSE_HEX "\",\"height\":12,\"delta_zat\":5," \
+               "\"confs\":1,\"shielded\":true}\n\n"
+
+static void test_sse_warm_parse(struct zw_sse_parser *p, struct zw_sse_batch *b)
+{
+    const char warm[] = SSE_HEADERS ": keepalive\n\n" SSE_WARM;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(warm) - 1; i++) ok &= zw_sse_feed(p, b, warm + i, 1);
+    CHECK("SSE split status and keepalive", ok && b->events == ZW_SSE_STATUS && !b->serving &&
+          b->percent == 65 && !strcmp(b->phase, "Loading block index") && p->last_id == 1);
+}
+
+static void test_sse_delta_parse(struct zw_sse_parser *p, struct zw_sse_batch *b)
+{
+    b->events = 0;
+    const char deltas[] = SSE_READY SSE_CHAIN SSE_WALLET SSE_TX "id: 6\nevent: wallet\ndata: {broken\n\n";
+    CHECK("SSE coalesces ready, chain, wallet and tx across multiple frames",
+          zw_sse_feed(p, b, deltas, sizeof(deltas) - 1) && b->events == 15 && p->last_id == 5 &&
+          b->serving && b->percent == 100 && b->chain.blocks == 12 && b->chain.headers == 15 &&
+          b->chain.tiptime == 1700000000 && b->chain.ibd && b->peers == 2 && b->solps == 21.5 && b->difficulty == 0.5);
+}
+
+static void test_sse_parser(void)
+{
+    struct zw_sse_parser p = {0};
+    struct zw_sse_batch b = {0};
+    test_sse_warm_parse(&p, &b);
+    test_sse_delta_parse(&p, &b);
+    CHECK("SSE preserves zatoshis, scan and phrase metadata past malformed JSON",
+          b.wallet.private_reported == 408 && b.wallet.publicf == 29 && b.wallet.pending == 5 &&
+          b.wallet.scanned == 11 && b.wallet.locked && b.tx_count == 3 && b.phrase_avail &&
+          !strcmp(b.fingerprint, SSE_HEX));
+    p = (struct zw_sse_parser){0};
+    const char busy[] = "HTTP/1.1 503 Service Unavailable\r\n\r\n";
+    CHECK("SSE rejects a 503 handshake", !zw_sse_feed(&p, &b, busy, sizeof(busy) - 1) && !p.headers_done);
+    const struct zw_options legacy = {.profile = ZW_PROFILE_ZCLASSICD, .datadir = TMP "/legacy"};
+    struct zw_sse *disabled = zw_sse_start(NULL, &legacy);
+    CHECK("SSE leaves explicit zclassicd sessions on RPC", disabled == NULL);
+    zw_sse_stop(disabled);
+}
+
+static platform_socket_t sse_accept(platform_socket_t listener)
+{
+    test_sse_addr remote;
+    size_t size = sizeof(remote);
+    return platform_socket_wait_readable(listener, 3000) > 0 ?
+           platform_socket_accept(listener, (struct sockaddr *)&remote, &size) : PLATFORM_SOCKET_INVALID;
+}
+
+static bool sse_request_is(platform_socket_t peer, const char *expected)
+{
+    if (peer == PLATFORM_SOCKET_INVALID) return false;
+    char request[160] = "";
+    size_t used = 0;
+    uint64_t until = zw_monotonic_ms() + 500;
+    while (used < sizeof(request) - 1 && zw_monotonic_ms() < until) {
+        if (platform_socket_wait_readable(peer, 25) <= 0) continue;
+        int n = platform_socket_receive(peer, request + used, sizeof(request) - used - 1);
+        if (n <= 0) return false;
+        used += (size_t)n;
+        request[used] = 0;
+        if (strstr(request, "\r\n\r\n")) return !strcmp(request, expected);
+    }
+    return false;
+}
+
+static unsigned sse_await(struct zw_sse *s, struct zw_model *m, unsigned events)
+{
+    unsigned seen = 0, refresh = 0;
+    uint64_t until = zw_monotonic_ms() + 250;
+    do {
+        struct zw_sse_batch b = {0};
+        zw_sse_take(s, &b);
+        seen |= b.events;
+        refresh |= zw_model_sse(m, &b);
+        if ((seen & events) == events) return refresh | seen << 8;
+        platform_sleep_ms(1); /* real-clock: await the local socket worker. */
+    } while (zw_monotonic_ms() < until);
+    return 0;
+}
+
+static void sse_stream_test(struct zw_sse *s, platform_socket_t listener)
+{
+    const char get[] = "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n";
+    char expected[160];
+    platform_socket_t peer = sse_accept(listener);
+    snprintf(expected, sizeof(expected), "%s\r\n", get);
+    bool request = sse_request_is(peer, expected);
+    CHECK("SSE local AF_UNIX GET has Host and no Cookie or Authorization", request);
+    if (!request) {
+        if (peer != PLATFORM_SOCKET_INVALID) platform_socket_close(peer);
+        return;
+    }
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    const char warm[] = SSE_HEADERS SSE_WARM;
+    int sent = platform_socket_send(peer, warm, sizeof(warm) - 1);
+    unsigned status = sse_await(s, &m, ZW_SSE_STATUS);
+    char label[256];
+    zw_connect_text(&m, label, sizeof(label));
+    CHECK("SSE shows live boot progress in the model within 250 ms",
+          sent == (int)sizeof(warm) - 1 && status && zw_sse_connected(s) &&
+          zw_display_connection(&m) == ZW_CONN_WARMING &&
+          !strcmp(label, "Starting Z23 node: Loading block index (65%)"));
+    const char live[] = SSE_READY SSE_CHAIN SSE_WALLET SSE_TX;
+    sent = platform_socket_send(peer, live, sizeof(live) - 1);
+    unsigned refresh = sse_await(s, &m, 15);
+    CHECK("SSE pushes model updates and all refresh triggers within 250 ms",
+          sent == (int)sizeof(live) - 1 && (refresh & 15) == 15 && m.sse_serving &&
+          m.chain.blocks == 12 && m.chain.headers == 15 && m.sse_peers == 2 &&
+          m.wallet.private_reported == 408 && m.wallet.total == 437 && m.wallet.locked);
+    platform_socket_close(peer);
+    zw_model_free(&m);
+}
+
+static void test_sse_socket(void)
+{
+    char dir[80];
+    snprintf(dir, sizeof(dir), TMP "/sse-%llu", (unsigned long long)zw_monotonic_ms());
+    mkdirs(dir);
+    test_sse_addr addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/api.sock", dir);
+    struct zw_sse *s = zw_sse_start(NULL, NULL);
+    CHECK("SSE starts with no connected socket", s && !zw_sse_connected(s));
+    if (!s) return;
+    zw_sse_set_datadir(s, dir);
+    platform_sleep_ms(100); /* real-clock: let the worker try the absent socket. */
+    struct zw_sse_batch b = {0};
+    zw_sse_take(s, &b);
+    CHECK("SSE silently falls back when api.sock is absent", !b.events && !zw_sse_connected(s));
+    platform_socket_t listener = platform_socket_open(AF_UNIX, SOCK_STREAM, 0, true, false);
+    bool bound = listener != PLATFORM_SOCKET_INVALID &&
+        !platform_socket_bind(listener, (const struct sockaddr *)&addr, sizeof(addr));
+    bool ready = bound && !platform_socket_listen(listener, 2);
+    CHECK("SSE AF_UNIX fixture listens", ready);
+    if (ready) sse_stream_test(s, listener);
+    platform_socket_t peer = ready ? sse_accept(listener) : PLATFORM_SOCKET_INVALID;
+    CHECK("SSE reconnect resumes with the last dispatched event ID",
+          sse_request_is(peer, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n"
+                               "Accept: text/event-stream\r\nLast-Event-ID: 5\r\n\r\n"));
+    if (peer != PLATFORM_SOCKET_INVALID) (void)platform_socket_send(peer, SSE_HEADERS, sizeof(SSE_HEADERS) - 1);
+    uint64_t start = zw_monotonic_ms();
+    zw_sse_stop(s);
+    CHECK("SSE stops a live connection and joins within 250 ms", zw_monotonic_ms() - start < 250);
+    if (peer != PLATFORM_SOCKET_INVALID) {
+        char byte;
+        CHECK("SSE shutdown closes the active socket",
+              platform_socket_wait_readable(peer, 250) > 0 && platform_socket_receive(peer, &byte, 1) == 0);
+        platform_socket_close(peer);
+    }
+    if (listener != PLATFORM_SOCKET_INVALID) platform_socket_close(listener);
+    if (bound) remove(addr.sun_path);
+    rmdir(dir);
+}
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
     g_fail = 0;
+    test_sse_parser();
+    test_sse_socket();
     zw_faucet_test_units();
     zw_faucet_test_options();
     test_ironwood_connection_banners();

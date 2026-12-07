@@ -17,7 +17,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #endif
-#include <pthread.h>
+#include "zw_thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -35,8 +35,8 @@ static struct zw_sender_timing g_timing = { 1000, 5000, 60000, 300000 };
 void zw_sender_set_timing(const struct zw_sender_timing *t) { g_timing = *t; }
 
 struct zw_sender {
-    pthread_t thread;
-    pthread_mutex_t mu;
+    zw_thread thread;
+    zw_mutex mu;
     struct gui_window *win;
     struct zw_options opt; /* a copy, pinned to one node and one profile */
     struct zw_rpc rpc;
@@ -52,9 +52,9 @@ struct zw_sender {
 
 static bool stopping(struct zw_sender *s)
 {
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     bool st = s->stop;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
     return st;
 }
 
@@ -83,7 +83,7 @@ static bool wait_ms(struct zw_sender *s, uint32_t ms)
 static void publish(struct zw_sender *s, enum zw_send_phase ph, const char *opid, const char *txid,
                     const char *text, const char *raw)
 {
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     s->st.phase = ph;
     if (opid) zw_copy(s->st.opid, sizeof(s->st.opid), opid);
     if (txid) zw_copy(s->st.txid, sizeof(s->st.txid), zw_txid_ok(txid) ? txid : "");
@@ -91,15 +91,15 @@ static void publish(struct zw_sender *s, enum zw_send_phase ph, const char *opid
     if (raw) zw_copy(s->st.raw, sizeof(s->st.raw), raw);
     s->st.seq++;
     if (ph == ZW_SP_SENT || ph == ZW_SP_FAILED || ph == ZW_SP_UNKNOWN) s->finished = true;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
     gui_window_wake(s->win);
 }
 
 static void set_keyed(struct zw_sender *s, bool keyed)
 {
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     s->st.keyed = keyed;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
 }
 
 /* The node proved nothing was sent. */
@@ -328,7 +328,7 @@ void zw_q_send_on_block(struct zw_worker *w, const struct zw_model *m)
     zw_worker_enqueue(w, ZW_Q_BALANCES, m->generation);
 }
 
-static void *sender_main(void *arg)
+static ZW_THREAD_MAIN sender_main(void *arg)
 {
     struct zw_sender *s = arg;
     bool keyed = true;
@@ -351,7 +351,7 @@ static void *sender_main(void *arg)
         if (attempts >= ZW_SEND_MAX_ATTEMPTS) { unknown(s, NULL, zw_flow_still_working_text(), NULL); break; }
         if (!wait_ms(s, zw_flow_retry_delay_ms(attempts, g_timing.retry_base_ms))) break;
     }
-    return NULL;
+    return 0;
 }
 
 /* ---- "Check again": status reads only ---- */
@@ -424,28 +424,28 @@ static bool check_operation(struct zw_sender *s, char *txid, size_t cap)
     return false;
 }
 
-static void *check_main(void *arg)
+static ZW_THREAD_MAIN check_main(void *arg)
 {
     struct zw_sender *s = arg;
     char txid[80] = "";
     s->rpc.deadline_ms = 10000;
-    if (check_operation(s, txid, sizeof(txid))) return NULL;
+    if (check_operation(s, txid, sizeof(txid))) return 0;
     if (txid[0] && zw_txid_ok(s->pend.txid) && strcmp(s->pend.txid, txid)) {
         unknown(s, NULL, "The node reports a different transaction ID for this operation. Its outcome is unknown.", NULL);
-        return NULL;
+        return 0;
     }
     if (!txid[0] && zw_txid_ok(s->pend.txid)) zw_copy(txid, sizeof(txid), s->pend.txid);
-    if (left_the_wallet(s, txid)) { publish(s, ZW_SP_SENT, NULL, txid, "", NULL); return NULL; }
+    if (left_the_wallet(s, txid)) { publish(s, ZW_SP_SENT, NULL, txid, "", NULL); return 0; }
     if (s->missing_status) {
         char reason[224];
         missing_status_text(s->missing_status, reason, sizeof(reason));
         unknown(s, txid[0] ? txid : NULL, reason, NULL);
-        return NULL;
+        return 0;
     }
     publish(s, ZW_SP_UNKNOWN, NULL, txid[0] ? txid : NULL,
             "The node has not confirmed this operation or a matching transaction in a block or the mempool. "
             "It may still have been sent.", NULL);
-    return NULL;
+    return 0;
 }
 
 /* ---- lifecycle ---- */
@@ -479,17 +479,18 @@ static void sender_drop(struct zw_sender *s)
     free(s);
 }
 
-static struct zw_sender *sender_run(struct zw_sender *s, void *(*fn)(void *))
+static struct zw_sender *sender_run(struct zw_sender *s, zw_thread_fn fn)
 {
-    pthread_mutex_init(&s->mu, NULL);
-    if (pthread_create(&s->thread, NULL, fn, s) != 0) {
-        zw_log("send: cannot start the send thread");
-        pthread_mutex_destroy(&s->mu);
-        sender_drop(s);
-        return NULL;
+    if (zw_mutex_init(&s->mu)) {
+        if (zw_thread_start(&s->thread, fn, s)) {
+            s->started = true;
+            return s;
+        }
+        zw_mutex_destroy(&s->mu);
     }
-    s->started = true;
-    return s;
+    zw_log("send: cannot start the send thread");
+    sender_drop(s);
+    return NULL;
 }
 
 struct zw_sender *zw_sender_start(struct gui_window *win, const struct zw_options *o, const struct zw_model *m,
@@ -521,31 +522,31 @@ struct zw_sender *zw_sender_check(struct gui_window *win, const struct zw_option
 
 bool zw_sender_poll(struct zw_sender *s, struct zw_send_status *out)
 {
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     bool changed = s->st.seq != s->read_seq;
     *out = s->st;
     s->read_seq = s->st.seq;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
     return changed;
 }
 
 bool zw_sender_finished(struct zw_sender *s)
 {
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     bool f = s->finished;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
     return f;
 }
 
 void zw_sender_free(struct zw_sender *s)
 {
     if (!s) return;
-    pthread_mutex_lock(&s->mu);
+    zw_mutex_lock(&s->mu);
     s->stop = true;
-    pthread_mutex_unlock(&s->mu);
+    zw_mutex_unlock(&s->mu);
     zw_cancel_fire(s->cancel); /* a request in flight ends within one wait slice */
-    pthread_join(s->thread, NULL);
-    pthread_mutex_destroy(&s->mu);
+    zw_thread_join(s->thread);
+    zw_mutex_destroy(&s->mu);
     zw_endpoint_wipe(&s->rpc.ep);
     sender_drop(s);
 }

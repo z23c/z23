@@ -79,10 +79,11 @@ static bool history_refresh_due(const struct zw_model *m, uint64_t now)
  * (sent along) lets the worker answer "unchanged" without a single row. */
 void zw_q_activity_poll(struct zw_worker *w, const struct zw_model *m)
 {
-    if (m->conn != ZW_CONN_ONLINE) return;
+    if (m->conn != ZW_CONN_ONLINE && !m->sse_serving) return;
     uint64_t now = zw_monotonic_ms();
     size_t want = m->av.want ? m->av.want : ZW_ACT_GROW;
-    if (g_inflight && g_generation == m->generation && now - g_enq_ms < INFLIGHT_MS) return;
+    bool push = m->sse_serving && atomic_load(&g_force);
+    if (!push && g_inflight && g_generation == m->generation && now - g_enq_ms < INFLIGHT_MS) return;
     bool partial = m->act && m->act->partial;
     bool fresh = history_refresh_due(m, now);
     if (!(fresh || partial || want != g_want_sent)) return;

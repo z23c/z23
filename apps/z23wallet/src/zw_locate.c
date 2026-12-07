@@ -379,14 +379,14 @@ static void add_unique(char c[6][ZW_PATH], size_t *n, const char *path)
     if (*n < 6) zw_copy(c[(*n)++], ZW_PATH, path);
 }
 
-static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_t *n)
+size_t zw_z23_candidates(const struct zw_options *o, char c[6][ZW_PATH])
 {
+    size_t count = 0, *n = &count;
     char e[ZW_PATH - 48], t[ZW_PATH];
     const char *suffix = zw_public_testnet(o) ? "/testnet3" : "";
-    *n = 0;
     if (o->datadir[0] && o->profile != ZW_PROFILE_TESTNET) add_unique(c, n, o->datadir);
     if (o->profile == ZW_PROFILE_RELEASE2) {
-        if (*n) return;
+        if (*n) return count;
         const char *home = zw_env_utf8("HOME", e, sizeof(e));
 #if defined(_WIN32)
         if (!*home) home = zw_env_utf8("USERPROFILE", e, sizeof(e));
@@ -395,7 +395,7 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
             snprintf(t, sizeof(t), "%s/.zclassic-c23-ironwood-release2", home);
             add_unique(c, n, t);
         }
-        return;
+        return count;
     }
 #if defined(_WIN32)
     if (zw_env_utf8("LOCALAPPDATA", e, sizeof(e))[0]) {
@@ -414,6 +414,7 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
         add_unique(c, n, t);
     }
     if (*suffix && zw_default_testnet_dir(t)) add_unique(c, n, t);
+    return count;
 }
 
 #if defined(_WIN32)
@@ -555,8 +556,7 @@ bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_loc
     ep->valid = zw_locate_testnet_override(o, ep, rep);
     if (!ep->valid && o->profile != ZW_PROFILE_ZCLASSICD) {
         char cand[6][ZW_PATH];
-        size_t n = 0;
-        add_candidates(o, cand, &n);
+        size_t n = zw_z23_candidates(o, cand);
         for (size_t i = 0; i < n && !ep->valid; i++) ep->valid = try_z23(o, cand[i], ep, rep);
     }
     if (!ep->valid && o->profile != ZW_PROFILE_RELEASE2 && o->profile != ZW_PROFILE_Z23)

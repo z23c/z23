@@ -3,7 +3,7 @@
  * UI enqueues coalesced jobs and drains results after a window wake. The
  * worker never touches UI state and never sleeps on its own schedule. It
  * publishes its phase (locate/connect/send/recv) for the UI's watchdog. */
-#include <pthread.h>
+#include "zw_thread.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,9 +18,9 @@ struct block_request { char query[ZW_BLOCK_HASH]; uint32_t ticket; };
 
 struct zw_worker {
     struct block_request blocks[2];
-    pthread_t thread;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    zw_thread thread;
+    zw_mutex mu;
+    zw_cond cv;
     struct gui_window *win;
     struct zw_rpc *rpc;
     struct zw_receive_request receive_request;
@@ -78,10 +78,10 @@ static void zw_phrase_worker_run(struct zw_worker *w, struct zw_result *res)
     uint32_t ticket = w->phrase_ticket;
     memory_cleanse(w->phrase.params, sizeof(w->phrase.params));
     w->restoring = job.op == ZW_PHRASE_RESTORE;
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     zw_phrase_rpc(w->rpc, &job, res);
     memory_cleanse(job.params, sizeof(job.params));
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->restoring = false;
     if (ticket == w->phrase_ticket) push_result(w, res);
     memory_cleanse(res->phrase_text, sizeof(res->phrase_text));
@@ -96,17 +96,17 @@ static void zw_faucet_worker_query(struct zw_worker *w, enum zw_query q,
     else (void)zw_query_run(w->rpc, q, res);
 }
 
-static void *worker_main(void *arg)
+static ZW_THREAD_MAIN worker_main(void *arg)
 {
     struct zw_worker *w = arg;
     struct zw_result *res = zcl_malloc(sizeof(*res), "zw_result");
     if (!res) {
         zw_log("read worker: out of memory; no node data will arrive");
-        return NULL;
+        return 0;
     }
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     for (;;) {
-        while (!w->stop && !w->pending) pthread_cond_wait(&w->cv, &w->mu);
+        while (!w->stop && !w->pending) zw_cond_wait(&w->cv, &w->mu, UINT32_MAX);
         if (w->stop) break;
         enum zw_query q = next_job(w);
         uint32_t gen = w->gens[q];
@@ -132,22 +132,22 @@ static void *worker_main(void *arg)
         if (q == ZW_Q_NODE_SAMPLE) res->sample_height = sample_height;
         if (q == ZW_Q_PHRASE) zw_phrase_worker_run(w, res);
         else {
-            pthread_mutex_unlock(&w->mu);
+            zw_mutex_unlock(&w->mu);
             zw_faucet_worker_query(w, q, &request, res);
-            pthread_mutex_lock(&w->mu);
+            zw_mutex_lock(&w->mu);
             w->fauceting = false;
             push_result(w, res);
         }
         atomic_store(&w->port, (int)w->rpc->ep.port);
         zw_rpc_progress(w->rpc);
         w->busy = false;
-        pthread_mutex_unlock(&w->mu);
+        zw_mutex_unlock(&w->mu);
         gui_window_wake(w->win);
-        pthread_mutex_lock(&w->mu);
+        zw_mutex_lock(&w->mu);
     }
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     free(res);
-    return NULL;
+    return 0;
 }
 
 struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_options *o)
@@ -162,14 +162,16 @@ struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_option
     w->rpc->opt = o;
     w->rpc->cancel = w->cancel;
     w->win = win;
-    pthread_mutex_init(&w->mu, NULL);
-    pthread_cond_init(&w->cv, NULL);
-    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
-        zw_log("cannot start the read worker thread");
-        goto fail;
-    }
+    if (!zw_mutex_init(&w->mu)) goto fail;
+    if (!zw_cond_init(&w->cv)) goto fail_mutex;
+    if (!zw_thread_start(&w->thread, worker_main, w)) goto fail_cond;
     w->started = true;
     return w;
+fail_cond:
+    zw_log("cannot start the read worker thread");
+    zw_cond_destroy(&w->cv);
+fail_mutex:
+    zw_mutex_destroy(&w->mu);
 fail:
     zw_cancel_free(w->cancel);
     free(w->ring);
@@ -186,13 +188,13 @@ static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t genera
     bool coalesced = (w->pending & (1u << q)) != 0;
     w->pending |= 1u << q;
     w->gens[q] = generation;
-    pthread_cond_signal(&w->cv);
+    zw_cond_signal(&w->cv);
     return !coalesced;
 }
 
 void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phrase_op op, const char *params)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->phrase.op = op;
     w->phrase.port = m->port;
     w->phrase.profile = m->profile;
@@ -207,12 +209,12 @@ void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phr
         if (m->rcv.fresh && m->bal) w->phrase.balances = *m->bal;
     }
     enqueue_locked(w, ZW_Q_PHRASE, m->generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 void zw_worker_phrase_close(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->pending &= ~(1u << ZW_Q_PHRASE);
     w->phrase_ticket++;
     memory_cleanse(w->phrase.params, sizeof(w->phrase.params));
@@ -220,13 +222,13 @@ void zw_worker_phrase_close(struct zw_worker *w)
         struct zw_result *r = &w->ring[(w->head + i) % RESULT_CAP];
         if (r->kind == ZW_Q_PHRASE) memory_cleanse(r->phrase_text, sizeof(r->phrase_text));
     }
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
 {
     if (!zw_faucet_visible(m)) return false;
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool ready = !w->fauceting && !(w->pending & (1u << ZW_Q_FAUCET));
     if (ready) {
         w->faucet = (struct zw_faucet_job){.port = m->port, .profile = m->profile, .regtest = m->regtest};
@@ -242,53 +244,53 @@ bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
         }
         enqueue_locked(w, ZW_Q_FAUCET, m->generation);
     }
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return ready;
 }
 
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
     if ((unsigned)q >= ZW_Q_CREATE_ADDRESS) return false;
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool queued = enqueue_locked(w, q, generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return queued;
 }
 
 void zw_worker_enqueue_sample(struct zw_worker *w, uint32_t generation, uint32_t ticket, int64_t height)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->sample_height = height;
     w->sample_ticket = ticket;
     (void)enqueue_locked(w, ZW_Q_NODE_SAMPLE, generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 void zw_worker_enqueue_block(struct zw_worker *w, enum zw_query q, uint32_t generation,
                              uint32_t ticket, const char *query)
 {
     if ((q != ZW_Q_NODE_BLOCK && q != ZW_Q_NODE_LOOKUP) || strlen(query) >= ZW_BLOCK_HASH) return;
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     struct block_request *request = &w->blocks[q == ZW_Q_NODE_BLOCK];
     zw_copy(request->query, sizeof(request->query), query);
     request->ticket = ticket;
     (void)enqueue_locked(w, q, generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 bool zw_worker_drop_node_reads(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool dropped = (w->pending & (1u << ZW_Q_NODE_SAMPLE)) != 0;
     w->pending &= ~((1u << ZW_Q_NODE_SAMPLE) | (1u << ZW_Q_NODE_BLOCK) | (1u << ZW_Q_NODE_LOOKUP));
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return dropped;
 }
 
 bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, bool additional)
 {
     if (!w || !(additional ? zw_receive_can_add_private(m) : zw_receive_can_create(m))) return false;
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     struct zw_receive_request *req = &w->receive_request;
     zw_copy(req->datadir, sizeof(req->datadir), m->datadir);
     zw_copy(req->chain, sizeof(req->chain), m->chain.chain);
@@ -298,22 +300,22 @@ bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, boo
     req->transparent = m->rcv.transparent;
     zw_copy(req->previous_private, sizeof(req->previous_private), additional ? zw_receive_address(m) : "");
     bool queued = enqueue_locked(w, ZW_Q_CREATE_ADDRESS, m->generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return queued;
 }
 
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m)
 {
     if (!w || m->conn != ZW_CONN_ONLINE || zw_receive_chain_index(m) < 0) return;
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     zw_copy(w->check_transparent, sizeof(w->check_transparent), m->rcv.transparent ? m->rcv.transparent_address : "");
     enqueue_locked(w, ZW_Q_RECEIVE, m->generation);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     size_t n = w->count < cap ? w->count : cap;
     for (size_t i = 0; i < n; i++) {
         struct zw_result *r = &w->ring[(w->head + i) % RESULT_CAP];
@@ -322,15 +324,15 @@ size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
     }
     w->head = (w->head + n) % RESULT_CAP;
     w->count -= n;
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return n;
 }
 
 bool zw_worker_busy(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool b = w->busy || w->pending || w->count;
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return b;
 }
 
@@ -346,9 +348,9 @@ void zw_watchdog_line(int phase, uint16_t port, char *buf, size_t cap)
 
 void zw_worker_reset_auth(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->reset_auth = true; /* the next job locates and re-reads the credentials */
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 /* The watchdog's restart: end the request in flight within one wait slice and
@@ -357,18 +359,18 @@ void zw_worker_reset_auth(struct zw_worker *w)
  * the stuck request or nothing. */
 void zw_worker_restart(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->reset_auth = true;
     if (w->busy) zw_cancel_abort(w->cancel);
     zw_rpc_progress(w->rpc);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
 }
 
 bool zw_worker_reset_pending(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool r = w->reset_auth;
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     return r;
 }
 
@@ -376,15 +378,17 @@ void zw_worker_stop(struct zw_worker *w)
 {
     if (!w) return;
     zw_worker_phrase_close(w);
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     w->stop = true;
-    pthread_cond_broadcast(&w->cv);
-    pthread_mutex_unlock(&w->mu);
+    zw_cond_signal(&w->cv);
+    zw_mutex_unlock(&w->mu);
     /* A request in flight is aborted by shutting its socket down, so the join below
      * is bounded by one loopback connect, not by the node. Only after the join may
      * the caller free the window the worker wakes. */
     zw_cancel_fire(w->cancel);
-    pthread_join(w->thread, NULL);
+    zw_thread_join(w->thread);
+    zw_cond_destroy(&w->cv);
+    zw_mutex_destroy(&w->mu);
     zw_activity_cache_free(w->rpc);
     for (size_t i = 0; i < w->count; i++) zw_result_release(&w->ring[(w->head + i) % RESULT_CAP]);
     zw_endpoint_wipe(&w->rpc->ep);
@@ -399,9 +403,9 @@ void zw_worker_stop(struct zw_worker *w)
  * long as every call finishes within the window. */
 uint64_t zw_worker_stall_ms(struct zw_worker *w)
 {
-    pthread_mutex_lock(&w->mu);
+    zw_mutex_lock(&w->mu);
     bool working = !w->restoring && !w->fauceting && (w->busy || w->pending);
-    pthread_mutex_unlock(&w->mu);
+    zw_mutex_unlock(&w->mu);
     if (!working) return 0;
     uint64_t now = zw_monotonic_ms();
     uint64_t last = (uint64_t)atomic_load(&w->rpc->progress_ms);
@@ -412,3 +416,27 @@ uint32_t zw_watchdog_remaining_ms(uint64_t stall_ms, uint32_t limit_ms)
 {
     return stall_ms >= limit_ms ? 0 : limit_ms - (uint32_t)stall_ms;
 }
+
+#if defined(_WIN32)
+void zw_sleep_ms(int ms)
+{
+    if (ms > 0) Sleep((DWORD)ms);
+}
+
+static BOOL CALLBACK load_packed_font(PINIT_ONCE once, PVOID argument, PVOID *context)
+{
+    (void)once;
+    (void)context;
+    void (**load)(void) = argument;
+    (*load)();
+    return TRUE;
+}
+
+/* draw_text.c has one packed-font initializer in the wallet build. */
+int zw_packed_font_once(long *unused, void (*load)(void))
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    (void)unused;
+    return !InitOnceExecuteOnce(&once, load_packed_font, &load, NULL);
+}
+#endif

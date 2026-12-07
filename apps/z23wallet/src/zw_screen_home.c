@@ -24,7 +24,7 @@ static bool known(const struct zw_model *m) { return m->have_wallet && m->wallet
 static enum hero_state hero_state(const struct zw_model *m, int64_t now_s)
 {
     if (!known(m)) return HERO_UNAVAILABLE;
-    if (m->conn != ZW_CONN_ONLINE || m->wallet_cached || !zw_model_synced(m, now_s)) return HERO_WARMING;
+    if (m->wallet_cached || !zw_model_synced(m, now_s)) return HERO_WARMING;
     return HERO_SYNCED;
 }
 
@@ -85,7 +85,8 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 static void sync_row(struct gui_tree *t, const struct zw_model *m)
 {
     enum zw_sync s = zw_sync_classify(m, m->now_s);
-    if (m->conn != ZW_CONN_ONLINE && !(m->conn == ZW_CONN_STARTING && m->wallet_cached)) {
+    enum zw_conn conn = zw_display_connection(m);
+    if (conn != ZW_CONN_ONLINE && !(conn == ZW_CONN_STARTING && m->wallet_cached)) {
         zw_screen_connect_build(t, m);
         return;
     }
@@ -301,7 +302,7 @@ static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *u
 
 static const char *balance_qualifier(const struct zw_model *m, int64_t now_s)
 {
-    if (m->conn != ZW_CONN_ONLINE || m->wallet_cached || zw_sync_classify(m, now_s) == ZW_SYNC_HELD)
+    if (zw_display_connection(m) != ZW_CONN_ONLINE || m->wallet_cached || zw_sync_classify(m, now_s) == ZW_SYNC_HELD)
         return "Showing the last balance reported by this node.";
     return "Updating" ELLIPSIS " not final yet";
 }
@@ -313,7 +314,7 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     enum hero_state hs = hero_state(m, now_s);
     if (hs == HERO_UNAVAILABLE) {
         gui_ui_set(ui, "home.private", DASH);
-        if (m->conn == ZW_CONN_ONLINE) {
+        if (zw_display_connection(m) == ZW_CONN_ONLINE) {
             gui_ui_set(ui, "home.total", "Wallet balance unavailable");
             bool at_genesis = zw_ironwood_release2_chain(m) && m->chain.reports_genesis &&
                               !strcmp(m->wallet.reason, "Chain tip unknown");

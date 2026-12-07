@@ -375,6 +375,8 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
 
 static enum gui_style status_icon(const struct zw_model *m)
 {
+    if (m->sse_fields & ZW_SSE_STATUS)
+        return !m->sse_serving || m->sse_peers == 0 ? GS_ICON_WARN : GS_ICON_OK;
     if (m->conn != ZW_CONN_ONLINE)
         return m->conn == ZW_CONN_STARTING || m->auto_boot_warming ? GS_ICON_WARN : GS_ICON_CRIT;
     bool peerless = m->have_net ? m->net.connections == 0 : m->have_info && m->info.connections == 0;
@@ -462,7 +464,8 @@ static const char *offline_label(const struct zw_model *m)
 
 static void status_label(const struct zw_model *m, int64_t now_s, char *buf, size_t cap)
 {
-    if (m->conn != ZW_CONN_ONLINE) { zw_copy(buf, cap, offline_label(m)); return; }
+    if (zw_live_warmup(m, buf, cap)) return;
+    if (zw_display_connection(m) != ZW_CONN_ONLINE) { zw_copy(buf, cap, offline_label(m)); return; }
     if (!m->have_chain) { zw_copy(buf, cap, "Connected"); return; }
     static const char *const labels[] = {
         [ZW_SYNC_HELD] = "Ironwood validation on hold (block %s)",
@@ -500,8 +503,9 @@ void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s
     zw_shell_publish(m, ui, now_s);
     zw_connect_text(m, t, sizeof(t));
     gui_ui_set(ui, "connect.text", t);
-    if (m->conn == ZW_CONN_WARMING && m->warm_percent >= 0)
-        zw_publish_text(ui, "connect.progress", "%d", m->warm_percent * 10);
+    int percent = zw_display_progress(m);
+    if (zw_display_connection(m) == ZW_CONN_WARMING && percent >= 0)
+        zw_publish_text(ui, "connect.progress", "%d", percent * 10);
     else gui_ui_set(ui, "connect.progress", "");
     zw_home_publish(m, ui, now_s);
     zw_receive_publish(m, ui);

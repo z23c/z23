@@ -142,6 +142,16 @@ $(Z23WALLET_FONT_DIR)/wallet_font_bytes.inc: $(Z23WALLET_DIR)/size/pack_fonts.c 
 	        -pedantic "$<" -o "$$pack" && "$$pack" > "$$tmp" && mv -f "$$tmp" "$@"
 
 $(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: Z23WALLET_CFLAGS += -DGUI_PACKED_INTER -I$(Z23WALLET_FONT_DIR)
+ifneq ($(ZCL_HOST_WINDOWS),)
+# The Windows wallet uses native synchronization, including the packed font's
+# single initializer and the headless backend's idle wait. The golden fixtures
+# keep the full injectable clock and winpthread for their own measurements.
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: Z23WALLET_CFLAGS += -Dpthread_once=zw_packed_font_once
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/window_headless.o: Z23WALLET_CFLAGS += -Dplatform_sleep_ms=zw_sleep_ms
+Z23WALLET_SHIP_OBJS := $(filter-out %/platform/modules/platform/src/clock.o,$(Z23WALLET_OBJS))
+else
+Z23WALLET_SHIP_OBJS := $(Z23WALLET_OBJS)
+endif
 $(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: $(Z23WALLET_FONT_DIR)/wallet_font_bytes.inc
 $(Z23WALLET_OBJ_DIR)/%.o: %.c $(Z23WALLET_HEADERS) $(Z23WALLET_DIR)/z23wallet.mk
 	@mkdir -p $(dir $@)
@@ -164,21 +174,21 @@ endif
 # (z23-wallet.debug, found by debuggers through .gnu_debuglink; z23-wallet.dSYM
 # on macOS) and ships the stripped image: crashes stay diagnosable, the release
 # carries no symbols. A dev link removes a stale debug file of a release link.
-$(Z23WALLET_BIN): $(Z23WALLET_OBJS) $(Z23WALLET_RES)
+$(Z23WALLET_BIN): $(Z23WALLET_SHIP_OBJS) $(Z23WALLET_RES)
 	@rm -f $(Z23WALLET_STAMP_BASE).*
 	@mkdir -p $(dir $@)
 ifneq ($(Z23WALLET_SPLIT_DEBUG),)
-	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@.full
+	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_SHIP_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@.full
 	$(ZCL_OBJCOPY) --only-keep-debug $@.full $(Z23WALLET_DEBUG)
 	$(ZCL_OBJCOPY) --strip-all --add-gnu-debuglink=$(Z23WALLET_DEBUG) $@.full $@
 	@rm -f $@.full
 else ifneq ($(and $(Z23WALLET_DARWIN),$(filter release,$(Z23WALLET_PROFILE))),)
-	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_LIBS) -o $@
+	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_SHIP_OBJS) $(Z23WALLET_LIBS) -o $@
 	dsymutil $@ -o $@.dSYM
 	strip -S $@
 else
 	@rm -rf $(Z23WALLET_DEBUG) $@.dSYM
-	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@
+	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_SHIP_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@
 endif
 	@touch $(Z23WALLET_PROFILE_STAMP)
 

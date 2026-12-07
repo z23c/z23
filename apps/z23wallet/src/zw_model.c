@@ -112,6 +112,7 @@ static bool soft_rpc_error(struct zw_model *m, const struct zw_result *r)
 {
     if (r->kind == ZW_Q_INFO || r->kind == ZW_Q_BALANCES) return true; /* keep the last values */
     if (r->kind != ZW_Q_WALLET) return false;
+    if (m->sse_fields & ZW_SSE_WALLET) return true;
     m->have_wallet = true;
     m->wallet = (struct zw_wallet){0};
     snprintf(m->wallet.reason, sizeof(m->wallet.reason), "%.111s", r->rpc.message);
@@ -165,6 +166,73 @@ static void apply_chain(struct zw_model *m, const struct zw_chain *chain)
     if (chain->blocks + 2 >= chain->headers && !chain->ibd && chain->headers > 0) m->ever_synced = true;
 }
 
+static bool sse_wallet_fields(struct zw_wallet *w, const struct zw_wallet *delta)
+{
+    bool changed = !w->known || w->private_reported != delta->private_reported ||
+                   w->publicf != delta->publicf || w->pending != delta->pending;
+    w->private_reported = delta->private_reported;
+    w->publicf = delta->publicf;
+    w->pending = delta->pending;
+    w->locked = delta->locked;
+    w->scanned = delta->scanned;
+    w->known = true;
+    w->total = w->private_reported + w->publicf;
+    return changed;
+}
+
+static bool sse_chain_fields(struct zw_model *m, const struct zw_sse_batch *b)
+{
+    struct zw_chain chain = m->chain;
+    bool advanced = b->chain.blocks > chain.blocks;
+    chain.have_tip_hash &= b->chain.blocks == chain.blocks && !strcmp(chain.chain, b->chain.chain);
+    chain.blocks = b->chain.blocks;
+    chain.headers = b->chain.headers;
+    chain.tiptime = b->chain.tiptime;
+    chain.ibd = b->chain.ibd;
+    zw_copy(chain.chain, sizeof(chain.chain), b->chain.chain);
+    apply_chain(m, &chain);
+    m->sse_peers = b->peers;
+    m->sse_solps = b->solps;
+    m->sse_difficulty = b->difficulty;
+    return advanced;
+}
+
+unsigned zw_model_sse(struct zw_model *m, const struct zw_sse_batch *b)
+{
+    unsigned refresh = b->events & ZW_SSE_TX;
+    if (b->events & ZW_SSE_STATUS) {
+        if (!m->sse_serving && b->serving) refresh |= ZW_SSE_STATUS;
+        m->sse_serving = b->serving;
+        m->sse_percent = b->percent;
+        zw_copy(m->sse_phase, sizeof(m->sse_phase), b->phase);
+        if (!b->serving) m->sse_fields = 0;
+        m->sse_fields |= ZW_SSE_STATUS;
+    }
+    if (!m->sse_serving) return 0;
+    if ((b->events & ZW_SSE_CHAIN) && sse_chain_fields(m, b)) refresh |= ZW_SSE_CHAIN;
+    if (b->events & ZW_SSE_WALLET) {
+        bool changed = sse_wallet_fields(&m->wallet, &b->wallet);
+        if (changed || m->sse_tx_count != b->tx_count) refresh |= ZW_SSE_WALLET;
+        m->sse_tx_count = b->tx_count;
+        m->have_wallet = true;
+        m->wallet_cached = false;
+    }
+    m->sse_fields |= b->events;
+    if (b->events & ZW_SSE_STATUS) m->chain.progress_permille = m->sse_percent * 10;
+    return refresh;
+}
+
+enum zw_conn zw_display_connection(const struct zw_model *m)
+{
+    if (!(m->sse_fields & ZW_SSE_STATUS)) return m->conn;
+    return m->sse_serving ? ZW_CONN_ONLINE : ZW_CONN_WARMING;
+}
+
+int zw_display_progress(const struct zw_model *m)
+{
+    return m->sse_fields & ZW_SSE_STATUS ? m->sse_percent : m->warm_percent;
+}
+
 void zw_lock_apply_legacy(struct zw_wallet *w, const struct zw_info *info)
 {
     w->lock_known = info->lock_known;
@@ -181,10 +249,12 @@ enum zw_phrase_op zw_lock_operation(const struct zw_model *m)
 
 static void apply_wallet(struct zw_model *m, const struct zw_wallet *w)
 {
+    struct zw_wallet previous = m->wallet;
     m->wallet_cached = false;
     m->wallet = *w;
     m->have_wallet = true;
     if (w->legacy) zw_lock_apply_legacy(&m->wallet, &m->info);
+    else if (m->sse_fields & ZW_SSE_WALLET) sse_wallet_fields(&m->wallet, &previous);
 }
 
 static void apply_ok(struct zw_model *m, struct zw_result *r)
@@ -320,7 +390,7 @@ static void update_offline_wallet(struct zw_model *m, const struct zw_model *bef
 {
     if (m->conn == ZW_CONN_ONLINE) return;
     m->info.names_enabled = m->info.names_synced = false;
-    m->wallet_cached = m->have_wallet;
+    m->wallet_cached = m->have_wallet && !(m->sse_fields & ZW_SSE_WALLET);
     retire_submitted(m);
     if (before->conn == ZW_CONN_ONLINE && before->generation == m->generation) {
         retire_endpoint_observations(m);
@@ -369,6 +439,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
 
 static int64_t peers_of(const struct zw_model *m)
 {
+    if (m->sse_fields & ZW_SSE_CHAIN) return m->sse_peers;
     if (m->have_net) return m->net.connections;
     return m->have_info ? m->info.connections : -1;
 }
@@ -388,7 +459,7 @@ static enum zw_sync chain_sync_progress(const struct zw_model *m, int64_t now_s)
 
 enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
 {
-    if (m->conn != ZW_CONN_ONLINE || !m->have_chain) return ZW_SYNC_CONNECTING;
+    if (zw_display_connection(m) != ZW_CONN_ONLINE || !m->have_chain) return ZW_SYNC_CONNECTING;
     if (m->chain.application_held && zw_ironwood_network_name(m)) return ZW_SYNC_HELD;
     if (!strcmp(m->chain.chain, "regtest")) return ZW_SYNC_LOCAL;
     return chain_sync_progress(m, now_s);
@@ -500,7 +571,7 @@ static uint32_t home_bits(const struct zw_model *m)
 {
     const struct zw_wallet *w = &m->wallet;
     bool known = m->have_wallet && w->known;
-    bool synced = m->conn == ZW_CONN_ONLINE && !m->wallet_cached && zw_model_synced(m, m->now_s);
+    bool synced = !m->wallet_cached && zw_model_synced(m, m->now_s);
     return bit(known, 10) | bit(known && w->total == 0, 11) | bit(known && w->publicf > 10, 12) |
            bit(m->bal && m->bal->any_unconfirmed, 13) | bit(synced, 14) |
            bit(m->have_wallet && m->have_chain, 15);
@@ -527,9 +598,10 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
     /* ZW_MENU_SHORTCUTS uses bit 9 with bits 6-8 clear. Activity borrows
      * bit 9 for an address only with ZW_MENU_TXROW in bits 6-8. */
-    uint32_t k = (uint32_t)m->conn | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
-    k |= bit(m->conn != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
-    k |= bit(m->conn == ZW_CONN_WARMING && m->warm_percent >= 0, 17);
+    enum zw_conn display = zw_display_connection(m);
+    uint32_t k = (uint32_t)display | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
+    k |= bit(display != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
+    k |= bit(display == ZW_CONN_WARMING && zw_display_progress(m) >= 0, 17);
     k |= bit(m->profile == ZW_PROFILE_ZCLASSICD, 18);
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);

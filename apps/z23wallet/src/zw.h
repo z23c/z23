@@ -119,6 +119,7 @@ struct zw_locate_report {
     size_t ntried;
 };
 bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep);
+size_t zw_z23_candidates(const struct zw_options *o, char dirs[6][ZW_PATH]);
 bool zw_endpoint_matches(const struct zw_endpoint *ep, enum zw_profile profile, uint16_t port, const char *datadir);
 size_t zw_hex_span(const char *s);
 /* 64 hex characters: the only txid the wallet shows, copies or links. */
@@ -307,6 +308,34 @@ struct zw_wallet {
     bool send_allowed, current, locked, encrypted, lock_known, known, legacy;
     char reason[112];
 };
+
+enum { ZW_SSE_STATUS = 1, ZW_SSE_CHAIN = 2, ZW_SSE_WALLET = 4, ZW_SSE_TX = 8 };
+struct zw_sse_batch {
+    unsigned events;
+    bool serving, phrase_avail;
+    int percent;
+    char phase[160], fingerprint[65];
+    struct zw_chain chain;
+    int64_t peers, tx_count;
+    double solps, difficulty;
+    struct zw_wallet wallet;
+};
+
+struct zw_sse_parser {
+    uint64_t id, last_id;
+    unsigned event;
+    size_t used;
+    bool headers_done, dropped;
+    char line[1024], data[1024];
+};
+
+bool zw_sse_feed(struct zw_sse_parser *p, struct zw_sse_batch *batch, const char *bytes, size_t len);
+struct zw_sse;
+struct zw_sse *zw_sse_start(struct gui_window *win, const struct zw_options *o);
+bool zw_sse_set_datadir(struct zw_sse *s, const char *dir); /* NULL disables, empty searches defaults. */
+void zw_sse_take(struct zw_sse *s, struct zw_sse_batch *batch);
+bool zw_sse_connected(struct zw_sse *s);
+void zw_sse_stop(struct zw_sse *s);
 
 #define ZW_BAL_MAX 512
 enum zw_addr_kind { ZW_ADDR_SAPLING, ZW_ADDR_SPROUT, ZW_ADDR_PUBLIC };
@@ -536,6 +565,12 @@ struct zw_model {
     int64_t last_update_s;    /* wall clock of the last good reply */
     int64_t now_s;            /* wall clock the view is built for */
     int warm_percent;
+    int sse_percent;
+    unsigned sse_fields;
+    bool sse_serving;
+    char sse_phase[160];
+    int64_t sse_peers, sse_tx_count;
+    double sse_solps, sse_difficulty;
     int peerless_polls;
     bool ever_synced;
     /* view state the screens depend on */
@@ -562,6 +597,9 @@ void zw_model_free(struct zw_model *m);
 void zw_model_watchdog(struct zw_model *m, uint16_t port);
 /* Returns true when the model changed. Takes r->bal either way. */
 bool zw_model_apply(struct zw_model *m, struct zw_result *r);
+unsigned zw_model_sse(struct zw_model *m, const struct zw_sse_batch *b);
+enum zw_conn zw_display_connection(const struct zw_model *m);
+int zw_display_progress(const struct zw_model *m);
 void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s);
 uint32_t zw_backoff_s(int fail_count);
 bool zw_test_coin_units(const struct zw_model *m);
@@ -584,6 +622,7 @@ void zw_node_line(const struct zw_model *m, char *buf, size_t cap);
 void zw_node_about(const struct zw_model *m, char *buf, size_t cap);
 void zw_version_decode(int64_t v, char *buf, size_t cap); /* 2010212 -> v2.1.2-beta13 */
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap);
+bool zw_live_warmup(const struct zw_model *m, char *buf, size_t cap);
 size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, size_t cap);
 
 /* ---- shell and screens (rows come from zw_screens.def) ---- */

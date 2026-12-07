@@ -106,7 +106,10 @@ static void p2p_text(const struct zw_model *m, int64_t peers, struct gui_ui *ui)
 static void solps_text(const struct zw_model *m, struct gui_ui *ui)
 {
     char b[40];
-    if (m->have_info && m->info.has_solps) {
+    if (m->sse_fields & ZW_SSE_CHAIN) {
+        zw_node_format_rate(m->sse_solps, b, sizeof(b));
+        gui_ui_set(ui, "adv.solps", b);
+    } else if (m->have_info && m->info.has_solps) {
         zw_fmt_int(m->info.solps, b, sizeof(b));
         zw_publish_text(ui, "adv.solps", "%s Sol/s", b);
     } else gui_ui_set(ui, "adv.solps", DASH);
@@ -119,9 +122,10 @@ void zw_advanced_publish(const struct zw_model *m, struct gui_ui *ui)
     char t[600], a[40];
     zw_node_line(m, t, sizeof(t));
     gui_ui_set(ui, "adv.node", t);
-    int64_t peers = m->have_info ? m->info.connections : m->net.connections;
+    bool live = m->sse_fields & ZW_SSE_CHAIN;
+    int64_t peers = live ? m->sse_peers : m->have_info ? m->info.connections : m->net.connections;
     zw_fmt_int(peers, a, sizeof(a));
-    gui_ui_set(ui, "adv.connections", m->have_info || m->have_net ? a : "Loading...");
+    gui_ui_set(ui, "adv.connections", live || m->have_info || m->have_net ? a : "Loading...");
     bool syncing = m->have_chain && m->chain.blocks + 2 < m->chain.headers;
     gui_ui_set(ui, "adv.height_label", !m->have_chain ? "Starting\xE2\x80\xA6" : syncing ? "Block height (syncing)"
                                                                                    : "Validated block");
