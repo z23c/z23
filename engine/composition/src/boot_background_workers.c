@@ -36,6 +36,9 @@
 #include "jobs/refold_progress.h"  /* refold_in_progress — suppress projection
                                     * backfill while a mint/refold discards the
                                     * upper tip (see the guard below). */
+#include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_apply_turnstile_seed.h"
+#include "storage/progress_store.h"
 #include "models/block.h"
 #include "event/event.h"
 #include "supervisors/domains.h"
@@ -107,7 +110,11 @@ static bool payment_processor_lane_write(struct node_db *ndb, void *arg)
  * instead of hiding behind a loop counter. A caught-up / mid-refold worker beats
  * a synthetic marker instead, so quiescence at the tip never trips this.
  * Generous vs a healthy-but-slow catchup; the deadline gate still catches a
- * fully dead (non-ticking) thread. */
+ * fully dead (non-ticking) thread. A utxo_apply catch-up, an in-progress
+ * turnstile seed, or a busy progress_store lock is quiescence (synthetic
+ * marker), same as refold and tail fold: the cursor is not expected to move
+ * until that work yields the lock. The 120s deadline and this quiet gate
+ * stay armed for a behind cursor that is not in one of those states. */
 #define PROJECTION_BACKFILL_PROGRESS_QUIET_US       (600LL * 1000000)
 /* At-tip synthetic-beat base: above any plausible height so a beat marker never
  * equals a cursor-height marker (disjoint marker namespaces). */
@@ -405,12 +412,68 @@ static int projection_backfill_cursor_height(struct node_db *ndb)
     return (ndb && ndb->open) ? node_db_sync_get_tip_height(ndb) : -1;
 }
 
+/* Pure yield rule. uv_cursor 0 is an unbound stage (do not treat it as
+ * behind). One block behind (cursor == chain tip) stays eligible. A seed
+ * hold of "body" or "negative_total" does not hold progress_store_tx_lock,
+ * so it does not yield the projection worker. */
+static bool projection_yield_inputs(int chain_tip, uint64_t uv,
+                                    int64_t seeded_through, const char *hold)
+{
+    if (chain_tip < 1)
+        return false;
+    if (uv > 0 && (uint64_t)chain_tip > uv)
+        return true;
+    if (seeded_through < 0 || !hold || strcmp(hold, "none") != 0)
+        return false;
+    return seeded_through < (int64_t)chain_tip - 1;
+}
+
+#ifdef ZCL_TESTING
+bool boot_projection_yields_for_utxo_inputs(int chain_tip, uint64_t uv,
+                                            int64_t seeded_through,
+                                            const char *hold)
+{
+    return projection_yield_inputs(chain_tip, uv, seeded_through, hold);
+}
+#endif
+
+static bool projection_yield_for_utxo(int chain_tip)
+{
+    struct utxo_apply_turnstile_seed_stats seed;
+    utxo_apply_turnstile_seed_stats_get(&seed);
+    return projection_yield_inputs(chain_tip, utxo_apply_stage_cursor(),
+                                   seed.seeded_through, seed.hold);
+}
+
+/* Non-blocking probe. A failed trylock means some other thread owns the
+ * consensus store; this thread must not wait on it. */
+static bool projection_store_contended(void)
+{
+    if (!progress_store_db())
+        return false;
+    if (!progress_store_tx_trylock())
+        return true;
+    progress_store_tx_unlock();
+    return false;
+}
+
+static bool projection_backfill_quiesced(bool refolding, bool tail_folding,
+                                         bool thermal, int chain_tip)
+{
+    return refolding || tail_folding || thermal ||
+           projection_yield_for_utxo(chain_tip) ||
+           projection_store_contended();
+}
+
 static bool projection_backfill_is_behind(bool refolding, bool tail_folding, bool thermal_deferred,
                                           int projection_cursor,
                                           int chain_tip)
 {
-    return !refolding && !tail_folding && !thermal_deferred && projection_cursor >= 0 &&
-           chain_tip >= 0 && projection_cursor < chain_tip;
+    if (projection_backfill_quiesced(refolding, tail_folding, thermal_deferred,
+                                     chain_tip))
+        return false;
+    return projection_cursor >= 0 && chain_tip >= 0 &&
+           projection_cursor < chain_tip;
 }
 
 static bool projection_backfill_cursor_frozen(bool behind,
@@ -509,7 +572,8 @@ static bool projection_backfill_rewind_to_block(struct node_db *ndb,
     if (projection_block_tip >= 0 &&
         projection_tip > projection_block_tip &&
         projection_block_tip < chain_tip &&
-        !sparse_prefix) {
+        !sparse_prefix &&
+        !boot_projection_prefix_probe_busy()) {
         struct block_index *rewind_tip =
             active_chain_at(&svc->state->chain_active,
                             projection_block_tip);
@@ -574,7 +638,8 @@ static bool projection_backfill_start_pending(int projection_tip,
                                               int chain_tip,
                                               bool sparse_tip_pending)
 {
-    return projection_tip < chain_tip && !sparse_tip_pending;
+    return projection_tip < chain_tip && !sparse_tip_pending &&
+           !boot_projection_prefix_probe_busy();
 }
 
 /* SHIELDED_VERIFY_BATCH heights per tick (one tick per idle sleep): paced so
@@ -640,11 +705,24 @@ static bool projection_thermal_wait(struct boot_svc_ctx *svc,
     return true;
 }
 
+/* Same idle as a tail fold: beat already happened, so the 120s deadline
+ * still sees a live thread, and the synthetic marker keeps NO_PROGRESS
+ * from firing while utxo_apply or the progress store owns the tick. */
+static bool projection_backfill_defer_catchup(struct boot_svc_ctx *svc,
+                                              int tip)
+{
+    if (!projection_yield_for_utxo(tip) && !projection_store_contended())
+        return false;
+    projection_backfill_idle_sleep(svc);
+    return true;
+}
+
 static bool projection_defer(struct boot_svc_ctx *svc, struct node_db *ndb,
                              int tip, bool thermal, bool refolding, bool tail)
 {
     return projection_thermal_wait(svc, ndb, tip, thermal) ||
-           projection_backfill_defer_for_fold(svc, refolding, tail);
+           projection_backfill_defer_for_fold(svc, refolding, tail) ||
+           projection_backfill_defer_catchup(svc, tip);
 }
 
 static void *projection_backfill_service_thread(void *arg)
@@ -707,12 +785,13 @@ static void *projection_backfill_service_thread(void *arg)
         boot_reap_catchup_service(svc);
 
         /* Defer derived node.db work while a mint/refold rebuilds the upper
-         * chain or canonical H* is more than one block behind header_tip.
-         * Otherwise its bulk transaction can monopolize the serialized DB
-         * service ahead of the canonical fold. A one-block live edge remains
-         * eligible; the first loop after either fold closes resumes backfill.
-         * Mirrors the ownership guards in node_db_catchup_service.c and
-         * utxo_mirror_sync_service.c. */
+         * chain, canonical H* is more than one block behind header_tip,
+         * utxo_apply is still catching up, or progress_store_tx_lock is
+         * busy. Otherwise this thread blocks in the sparse-prefix probe or
+         * a hole scan and the supervisor records a stall. A one-block live
+         * edge remains eligible; the first loop after the hold ends resumes
+         * backfill. The 120s deadline still applies because the beat above
+         * already ran. */
         if (projection_defer(svc, ndb, chain_tip, thermal_deferred,
                              refolding, tail_folding))
             continue;

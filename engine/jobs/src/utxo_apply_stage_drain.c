@@ -9,6 +9,7 @@
  * H2 batch-commit telemetry (jobs/utxo_apply_batch_commit.h) that turns that
  * COMMIT's wall time into one greppable log line + rolling stats. */
 
+#include "jobs/catchup_cadence.h"
 #include "jobs/utxo_apply_batch_commit.h"
 #include "jobs/utxo_apply_stage.h"
 #include "jobs/utxo_reorg_reconcile.h"
@@ -19,6 +20,7 @@
 #include "utxo_apply_stage_internal.h"
 
 #include "core/utiltime.h"
+#include "platform/time_compat.h"
 #include "storage/coins_ram.h"
 #include "storage/progress_store.h"
 #include "util/stage.h"
@@ -28,6 +30,12 @@
 #include <stdint.h>
 
 #define STAGE_NAME "utxo_apply"
+/* Release progress_store_tx_lock between steps once this much monotonic
+ * time has passed. One step may run longer; further heights wait for the
+ * next drain so reducer_frontier and tip_finalize can take the lock.
+ * ZCL_CATCHUP_DRAIN_BUDGET_MS still ends the batch sooner when it is set.
+ * A zero catch-up budget leaves that env contract unchanged. */
+#define UTXO_APPLY_DRAIN_LOCK_BUDGET_US 1000000LL
 
 /* Opens the outer batch under progress_store_tx_lock and its commit
  * conservation window (invariants a/b/c). Returns true with the lock held
@@ -53,15 +61,26 @@ static bool utxo_apply_drain_batch_open(sqlite3 *batch_db)
     return true;
 }
 
+static bool utxo_apply_drain_lock_spent(int64_t t0, int advanced)
+{
+    if (advanced <= 0)
+        return false;
+    int64_t now = platform_time_monotonic_us();
+    return now > t0 && now - t0 >= UTXO_APPLY_DRAIN_LOCK_BUDGET_US;
+}
+
 static int utxo_apply_drain_steps(int max_steps)
 {
     struct catchup_drain_budget budget = catchup_drain_budget_begin();
+    int64_t t0 = platform_time_monotonic_us();
     int advanced = 0;
     for (int i = 0; i < max_steps; i++) {
         job_result_t r = utxo_apply_stage_step_once();
         if (r != JOB_ADVANCED) break;
         advanced++;
-        if (catchup_drain_budget_due(&budget)) break;
+        if (catchup_drain_budget_due(&budget) ||
+            utxo_apply_drain_lock_spent(t0, advanced))
+            break;
     }
     return advanced;
 }

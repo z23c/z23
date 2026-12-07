@@ -8,7 +8,8 @@
  * rows and nothing is ever checked. After each drain (including idle ticks
  * at tip) this fills the run up to cursor-1 from the block bodies, at most
  * 1024 heights and ~100 ms of reads per call, then writes the slice in one
- * short BEGIN IMMEDIATE txn. It never refuses, holds or delays a block and
+ * BEGIN IMMEDIATE txn capped at ~100 ms so progress_store_tx_lock is not
+ * held for the whole slice. It never refuses, holds or delays a block and
  * touches no table but shielded_pool_totals. */
 
 #ifndef ZCL_JOBS_UTXO_APPLY_TURNSTILE_SEED_H
@@ -24,6 +25,10 @@ struct sqlite3;
 
 #define UA_TURNSTILE_SEED_MAX_ROWS 1024
 #define UA_TURNSTILE_SEED_READ_BUDGET_US 100000
+/* Phase B commits a prefix and drops progress_store_tx_lock once this much
+ * monotonic time has passed, then the next slice continues. The first row
+ * of a slice is always attempted so a slow clock cannot spin on zero writes. */
+#define UA_TURNSTILE_SEED_WRITE_BUDGET_US 100000
 /* Drain-hook re-probe ceiling while held on a missing or unreadable body.
  * Well under the transient blocker TTL, so the hold stays visible. */
 #define UA_TURNSTILE_SEED_BODY_RETRY_US (60LL * 1000000)

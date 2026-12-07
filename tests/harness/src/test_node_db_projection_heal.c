@@ -29,6 +29,10 @@
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "storage/disk_block_io.h"
+#include "storage/progress_store.h"
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include "validation/chainstate.h"
 #include <sqlite3.h>
 
@@ -684,6 +688,90 @@ static int ph_check_thermal_worker(void)
 }
 #endif
 
+struct ph_lock_hold {
+    atomic_bool ready;
+    atomic_bool release;
+};
+
+static void *ph_hold_progress_lock(void *arg)
+{
+    struct ph_lock_hold *hold = arg;
+    progress_store_tx_lock();
+    atomic_store(&hold->ready, true);
+    while (!atomic_load(&hold->release))
+        platform_sleep_ms(1);
+    progress_store_tx_unlock();
+    return NULL;
+}
+
+static int ph_check_yield_rule(void)
+{
+    int failures = 0;
+    PH_CHECK("yield: unbound cursor is not catch-up",
+             !boot_projection_yields_for_utxo_inputs(100, 0, -1, "none"));
+    PH_CHECK("yield: one block behind stays eligible",
+             !boot_projection_yields_for_utxo_inputs(100, 100, -1, "none"));
+    PH_CHECK("yield: two blocks behind defers",
+             boot_projection_yields_for_utxo_inputs(101, 100, -1, "none"));
+    PH_CHECK("yield: turnstile seed behind defers",
+             boot_projection_yields_for_utxo_inputs(3300000, 0, 718338, "none"));
+    PH_CHECK("yield: seed one behind the tip stays eligible",
+             !boot_projection_yields_for_utxo_inputs(100, 0, 99, "none"));
+    PH_CHECK("yield: seed caught up to the tip does not defer",
+             !boot_projection_yields_for_utxo_inputs(100, 0, 100, "none"));
+    PH_CHECK("yield: a body hold does not defer",
+             !boot_projection_yields_for_utxo_inputs(5000, 0, 100, "body"));
+    PH_CHECK("yield: a negative hold does not defer",
+             !boot_projection_yields_for_utxo_inputs(5000, 0, 100,
+                                                    "negative_total"));
+    PH_CHECK("yield: a null hold does not defer",
+             !boot_projection_yields_for_utxo_inputs(5000, 0, 100, NULL));
+    PH_CHECK("yield: tip below 1 does not defer",
+             !boot_projection_yields_for_utxo_inputs(0, 1, 0, "none"));
+    return failures;
+}
+
+static int ph_check_sparse_prefix_trylock(void)
+{
+    int failures = 0;
+    char dir[PATH_MAX];
+    struct ph_lock_hold hold;
+    pthread_t thread;
+    bool opened = false;
+    char *made = test_mkdtemp(dir, sizeof(dir), "projection-yield");
+    atomic_init(&hold.ready, false);
+    atomic_init(&hold.release, false);
+    opened = made && progress_store_open(made);
+    PH_CHECK("sparse prefix: progress store opens", opened);
+    if (opened && pthread_create(&thread, NULL, ph_hold_progress_lock,
+                                 &hold) == 0) {
+        int64_t t0;
+        int64_t waited;
+        bool expected;
+        while (!atomic_load(&hold.ready))
+            platform_sleep_ms(1);
+        t0 = platform_time_monotonic_us();
+        expected = boot_projection_sparse_prefix_is_expected(5, 10);
+        waited = platform_time_monotonic_us() - t0;
+        PH_CHECK("sparse prefix: busy lock is not a negative answer",
+                 !expected && boot_projection_prefix_probe_busy());
+        PH_CHECK("sparse prefix: trylock returns without waiting",
+                 waited < 500000);
+        atomic_store(&hold.release, true);
+        pthread_join(thread, NULL);
+        (void)boot_projection_sparse_prefix_is_expected(5, 10);
+        PH_CHECK("sparse prefix: a free lock clears the busy flag",
+                 !boot_projection_prefix_probe_busy());
+    } else if (opened) {
+        PH_CHECK("sparse prefix: holder thread starts", false);
+    }
+    if (opened)
+        progress_store_close();
+    if (made)
+        test_cleanup_tmpdir(made);
+    return failures;
+}
+
 int test_node_db_projection_heal(void)
 {
     int failures = 0;
@@ -695,6 +783,8 @@ int test_node_db_projection_heal(void)
     failures += ph_check_unwind_deferred_while_fold_busy();
     failures += ph_check_deferred_unwind_skips_the_walk();
     failures += ph_check_finalize_cursor();
+    failures += ph_check_yield_rule();
+    failures += ph_check_sparse_prefix_trylock();
     failures += ph_check_lean_replay_keeps_roots();
     printf("node_db_projection_heal: %d failures\n", failures);
     return failures;

@@ -14,7 +14,9 @@
 #include "jobs/utxo_apply_delta.h"
 #include "jobs/utxo_apply_turnstile.h"
 #include "jobs/utxo_apply_turnstile_seed.h"
+#include "platform/clock.h"
 #include "platform/time_compat.h"
+#include "storage/progress_store.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "storage/shielded_pool_kv.h"
@@ -744,6 +746,56 @@ static int test_seed_ironwood(void)
     return failures;
 }
 
+static int64_t g_sd_write_clock;
+
+static int64_t sd_write_mono(void *user)
+{
+    (void)user;
+    g_sd_write_clock += UA_TURNSTILE_SEED_WRITE_BUDGET_US;
+    return g_sd_write_clock;
+}
+
+static int64_t sd_write_wall(void *user)
+{
+    (void)user;
+    return 1700000000;
+}
+
+static void sd_arm_write_budget(void *user)
+{
+    static struct platform_clock_source src;
+    (void)user;
+    g_sd_write_clock = 0;
+    src.monotonic_us = sd_write_mono;
+    src.wall_unix = sd_write_wall;
+    src.user = NULL;
+    platform_clock_set_source(&src);
+}
+
+/* Phase B must commit a prefix and drop progress_store_tx_lock instead of
+ * writing the whole slice under one lock hold. */
+static int test_seed_write_budget(void)
+{
+    int failures = 0;
+    struct sd_fx fx;
+    bool locked = false;
+    SD_CHECK("write budget: fixture", sd_open(&fx, 10, 10));
+    utxo_apply_turnstile_seed_set_gap_hook_for_test(sd_arm_write_budget, NULL);
+    SD_CHECK("write budget: first slice commits a prefix",
+             sd_run(&fx) && sd_max(&fx) == 0);
+    locked = progress_store_tx_trylock();
+    if (locked)
+        progress_store_tx_unlock();
+    platform_clock_clear_source();
+    SD_CHECK("write budget: progress_store_tx_lock is released", locked);
+    utxo_apply_turnstile_seed_set_gap_hook_for_test(NULL, NULL);
+    SD_CHECK("write budget: the next slice reaches the cursor",
+             sd_run(&fx) && sd_max(&fx) == 9);
+    sd_close(&fx);
+    platform_clock_clear_source();
+    return failures;
+}
+
 int test_utxo_apply_turnstile_seed(void)
 {
     return test_seed_genesis_without_body() +
@@ -753,5 +805,6 @@ int test_utxo_apply_turnstile_seed(void)
            test_seed_negative_total() + test_seed_ironwood() +
            test_seed_body_wait_backoff() +
            test_seed_body_wait_read_failure() +
-           test_seed_mutant_gaps();
+           test_seed_mutant_gaps() +
+           test_seed_write_budget();
 }

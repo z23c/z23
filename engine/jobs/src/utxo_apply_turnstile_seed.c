@@ -265,8 +265,17 @@ static bool seed_ironwood_parent(sqlite3 *db, int64_t k, bool k_found,
     return true;
 }
 
+static bool seed_write_budget_spent(int64_t t0, int wrote)
+{
+    if (wrote <= 0)
+        return false;
+    int64_t now = platform_time_monotonic_us();
+    return now > t0 && now - t0 >= UA_TURNSTILE_SEED_WRITE_BUDGET_US;
+}
+
 /* Write the remembered rows on top of row K's totals. Returns rows written,
- * or -1 on a store failure. A negative total stops before its row. */
+ * or -1 on a store failure. A negative total stops before its row. The
+ * write budget commits a prefix and releases the caller's transaction. */
 static int seed_write_rows(sqlite3 *db, int64_t k, bool k_found, int n)
 {
     int64_t sprout = 0, sapling = 0;
@@ -280,8 +289,11 @@ static int seed_write_rows(sqlite3 *db, int64_t k, bool k_found, int n)
     struct utxo_apply_turnstile_pool ironwood = { 0, true };
     if (!seed_ironwood_parent(db, k, k_found, research, sprout, sapling,
                               &ironwood)) return -1;  // raw-return-ok:unknown Ironwood parent stops migration
+    int64_t t0 = platform_time_monotonic_us();
     int wrote = 0;
     for (int i = 0; i < n; i++) {
+        if (seed_write_budget_spent(t0, wrote))
+            break;
         sprout += g_rows[i].sprout;
         sapling += g_rows[i].sapling;
         if (sprout < 0 || sapling < 0) {

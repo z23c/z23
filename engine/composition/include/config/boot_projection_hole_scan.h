@@ -24,8 +24,12 @@ bool boot_projection_finalize_cursor(struct node_db *ndb,
                                      const struct active_chain *chain,
                                      int *cursor_out);
 
+/* Tries the progress-store lock. A busy store is not "prefix unexpected":
+ * boot_projection_prefix_probe_busy() is then true and callers must not
+ * rewind, repair, or start catchup from the false return. */
 bool boot_projection_sparse_prefix_is_expected(int projection_tip,
                                                int chain_tip);
+bool boot_projection_prefix_probe_busy(void);
 
 /* Run a scan when the startup/hourly cadence is due or a behind-tip cursor has
  * newly frozen. `ran_out` distinguishes "not due" from a completed no-hole

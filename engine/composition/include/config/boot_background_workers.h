@@ -119,6 +119,11 @@ void boot_join_hodl_history_service(struct boot_svc_ctx *svc);
 #ifdef ZCL_TESTING
 void boot_projection_test_counts(unsigned *verify, unsigned *scan, unsigned *start);
 int64_t boot_projection_test_marker(void);
+/* Pure projection yield rule. uv_cursor 0 is unbound. hold is the turnstile
+ * seed hold name ("none", "body", "negative_total") or NULL. */
+bool boot_projection_yields_for_utxo_inputs(int chain_tip, uint64_t uv_cursor,
+                                            int64_t seeded_through,
+                                            const char *hold);
 void boot_watchdog_test_force_stall(struct boot_svc_ctx *svc, int height);
 void boot_watchdog_test_reset_scans(void);
 unsigned boot_watchdog_test_map_scans(void);

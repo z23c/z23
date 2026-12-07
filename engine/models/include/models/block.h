@@ -140,10 +140,16 @@ int db_block_max_height(struct node_db *ndb);
 int db_block_max_height_any_status(struct node_db *ndb);
 /* Find the first missing connected block height in the blocks projection up to
  * max_height. A connected row is status>=3, matching db_block_max_height().
- * Returns true for a successful read; *height_out is -1 when no hole exists. */
+ * Returns true for a finished read; *height_out is -1 when no hole exists.
+ * False means the read did not finish (closed db, query error, or the time
+ * budget). That is not proof of a hole and not proof that none exists. */
 bool db_block_first_missing_connected_height(struct node_db *ndb,
                                              int max_height,
                                              int *height_out);
+#ifdef ZCL_TESTING
+/* Progress-handler opcode interval for the gap scan. 1000 in production. */
+void db_block_gap_scan_test_set_ops(int ops);
+#endif
 int db_block_count(struct node_db *ndb);
 bool db_block_update_sapling_tree_data(struct node_db *ndb,
                                        const uint8_t hash[32],

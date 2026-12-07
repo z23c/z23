@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * SQLite ActiveRecord model tests for ZClassic C23. */
 
+#include "platform/clock.h"
 #include "platform/time_compat.h"
 #include "platform/os_proc.h"
 #include "test/test_core.h"
@@ -1636,6 +1637,47 @@ static void check_sqlite_27_sqlite_block_first_missing_connected_hei(int *failur
     ok = ok && missing == -1;
 
     node_db_close(&ndb);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); (*failures)++; }
+}
+
+static int64_t g_gap_abort_clock;
+
+static int64_t gap_abort_mono(void *user)
+{
+    (void)user;
+    g_gap_abort_clock += 6000000;
+    return g_gap_abort_clock;
+}
+
+static int64_t gap_abort_wall(void *user)
+{
+    (void)user;
+    return 1700000000;
+}
+
+/* A budget abort must not look like a finished "no hole" read. */
+static void check_sqlite_27b_gap_scan_budget_aborts(int *failures)
+{
+    printf("SQLite block gap scan aborts on its time budget... ");
+    struct node_db ndb;
+    bool opened = node_db_open(&ndb, ":memory:");
+    struct platform_clock_source src = {
+        .monotonic_us = gap_abort_mono,
+        .wall_unix = gap_abort_wall,
+        .user = NULL,
+    };
+    g_gap_abort_clock = 0;
+    db_block_gap_scan_test_set_ops(1);
+    platform_clock_set_source(&src);
+    int missing = 7;
+    bool finished = opened &&
+        db_block_first_missing_connected_height(&ndb, 5, &missing);
+    platform_clock_clear_source();
+    db_block_gap_scan_test_set_ops(1000);
+    bool ok = opened && !finished && missing == -1;
+    if (opened)
+        node_db_close(&ndb);
     if (ok) printf("OK\n");
     else { printf("FAIL\n"); (*failures)++; }
 }
@@ -5668,6 +5710,7 @@ int test_sqlite(void) {
 
     /* DB block projection first missing connected height */
     check_sqlite_27_sqlite_block_first_missing_connected_hei(&failures);
+    check_sqlite_27b_gap_scan_budget_aborts(&failures);
 
     /* Projection hole audit cadence + isolated connection. */
     check_sqlite_28_sqlite_projection_hole_scan_uses_canonic(&failures);

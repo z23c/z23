@@ -11,6 +11,7 @@
 #include "bloom/merkle.h"
 #include "chain/chain.h"
 #include "chain/chainparams.h"
+#include "platform/clock.h"
 #include "platform/time_compat.h"
 #include "controllers/agent_security_posture.h"
 #include "core/uint256.h"
@@ -4364,6 +4365,59 @@ static int uv_seal_key_height_cases(void)
     uv_teardown(dir, &ms, &sc);
     return failures;
 }
+static int64_t g_uv_budget_clock;
+static int64_t g_uv_budget_wall;
+
+static int64_t uv_budget_mono(void *user)
+{
+    (void)user;
+    g_uv_budget_clock += 2000000;
+    return g_uv_budget_clock;
+}
+
+static int64_t uv_budget_wall(void *user)
+{
+    (void)user;
+    return g_uv_budget_wall;
+}
+
+/* A multi-height drain must drop progress_store_tx_lock after one second
+ * of steps instead of holding it for the whole batch. */
+static int uv_drain_lock_budget_cases(void)
+{
+    int failures = 0;
+    char dir[256];
+    struct main_state ms;
+    struct synth_chain_uv sc;
+    struct platform_clock_source src = {
+        .monotonic_us = uv_budget_mono,
+        .wall_unix = uv_budget_wall,
+        .user = NULL,
+    };
+    bool free_lock = false;
+    g_uv_budget_clock = 0;
+    g_uv_budget_wall = platform_time_wall_unix();
+    UV_CHECK("lock budget: setup",
+             uv_setup("lock_budget", 3, UV_FAIL_NONE, -1, dir, sizeof(dir),
+                      &ms, &sc) == 0);
+    platform_clock_set_source(&src);
+    int first = utxo_apply_stage_drain(100);
+    free_lock = progress_store_tx_trylock();
+    if (free_lock)
+        progress_store_tx_unlock();
+    platform_clock_clear_source();
+    UV_CHECK("lock budget: one step then yield", first == 1);
+    UV_CHECK("lock budget: progress_store_tx_lock released", free_lock);
+    UV_CHECK("lock budget: cursor held after the slice",
+             utxo_apply_stage_cursor() == 1);
+    UV_CHECK("lock budget: the next drain finishes the chain",
+             utxo_apply_stage_drain(100) == 2);
+    UV_CHECK("lock budget: cursor reaches the tip",
+             utxo_apply_stage_cursor() == 3);
+    uv_teardown(dir, &ms, &sc);
+    return failures;
+}
+
 int test_utxo_apply_stage(void);
 int test_utxo_apply_stage(void)
 {
@@ -4374,6 +4428,7 @@ int test_utxo_apply_stage(void)
     failures += uv_lock_order_cases();
 
     failures += uv_happy_path_cases();
+    failures += uv_drain_lock_budget_cases();
 
     /* lane/stall-taxonomy audit: stage_body_read_hold. proof_validate /
      * script_validate already verified this body's hash+merkle root (they

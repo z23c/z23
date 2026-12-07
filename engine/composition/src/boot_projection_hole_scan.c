@@ -13,7 +13,15 @@
 #include "util/log_macros.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <string.h>
+
+static _Atomic bool g_prefix_probe_busy;
+
+bool boot_projection_prefix_probe_busy(void)
+{
+    return atomic_load(&g_prefix_probe_busy);
+}
 
 /* Interior projection holes are a recovery audit, not a five-second hot-path
  * predicate. Scan once after startup, then hourly while healthy; a newly
@@ -24,13 +32,17 @@
 bool boot_projection_sparse_prefix_is_expected(int projection_tip,
                                                int chain_tip)
 {
+    atomic_store(&g_prefix_probe_busy, false);
     if (projection_tip <= 0 || chain_tip < 0 || projection_tip > chain_tip)
         return false;
     sqlite3 *pdb = progress_store_db();
     if (!pdb)
         return false;
+    if (!progress_store_tx_trylock()) {
+        atomic_store(&g_prefix_probe_busy, true);
+        return false;
+    }
     int32_t applied = -1;
-    progress_store_tx_lock();
     bool ok = coins_kv_is_proven_authority(pdb, &applied);
     progress_store_tx_unlock();
     return ok && applied > projection_tip;
@@ -49,6 +61,11 @@ static bool scan_first_missing_connected(struct node_db *canonical,
 {
     if (height_out)
         *height_out = -1;
+    /* A busy progress store made the sparse-prefix answer inconclusive.
+     * Skip the node.db walk this pass; the scheduler treats false as a
+     * short retry, not as "no hole". */
+    if (boot_projection_prefix_probe_busy())
+        return false;
     if (!canonical || !canonical->open || !canonical->path[0] ||
         !height_out) {
         LOG_ERROR("projection_backfill",
