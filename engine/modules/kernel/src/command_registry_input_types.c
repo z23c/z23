@@ -521,6 +521,14 @@ static bool cr_match_schema_rows(const char *path, const char *key,
     return true;
 }
 
+static int cr_limit_hi(const char *path)
+{
+    if (strcmp(path, "fleet.contrib.watch") == 0 ||
+        strcmp(path, "fleet.contrib.stats") == 0)
+        return 100;
+    return 1000000;
+}
+
 /* `limit` is an integer on every leaf except `fleet.ledger.add`, whose
  * limit is a string the default branch still types. */
 static bool cr_match_leaf_ints(const char *path, const char *key,
@@ -529,7 +537,7 @@ static bool cr_match_leaf_ints(const char *path, const char *key,
     if (cr_match_schema_rows(path, key, value, type_ok))
         return true;
     if (strcmp(key, "limit") == 0 && strcmp(path, "fleet.ledger.add") != 0) {
-        *type_ok = cr_int_range(value, 1, strcmp(path, "fleet.contrib.watch") == 0 ? 100 : 1000000);
+        *type_ok = cr_int_range(value, 1, cr_limit_hi(path));
         return true;
     }
     return false;

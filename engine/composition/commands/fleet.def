@@ -1385,3 +1385,18 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_watch)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.stats", "fleet.contrib", "contrib.stats",
+    "Rank landed contribution impact",
+    "Counts each landed commit once and ranks contributors by landed slices, impact, and first-try rate. Reads one local verdicts file and writes nothing.",
+    65536,
+    "fleet,contrib,stats,leaderboard",
+    "zcl.fleet_contrib_stats.input.v1", "zcl.contrib_stats.v1",
+    "verdicts_file,handle,key,limit", "",
+    "z23 contrib stats",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_stats)

@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * purpose: Human ASCII rendering for fleet contrib agree, status and verify.
+ * purpose: Human ASCII rendering for fleet contrib agree, status, verify, submit, watch and stats.
  * Canonical JSON is unchanged. Unrecognized shapes and short buffers return 0.
  */
 
@@ -388,6 +388,8 @@ static int contrib_which(const char *path)
         return 4;
     if (!strcmp(path, "fleet.contrib.watch") || !strcmp(path, "contrib.watch"))
         return 5;
+    if (!strcmp(path, "fleet.contrib.stats") || !strcmp(path, "contrib.stats"))
+        return 6;
     return 0;
 }
 
@@ -431,9 +433,23 @@ static void contrib_watch_card(struct contrib_buf *b, size_t width,
     contrib_field(b, width, "Next:", contrib_str(data, "next"));
 }
 
+static void contrib_stats_card(struct contrib_buf *b,
+                               const struct json_value *data)
+{
+    const char *screen = json_get_str(json_get(data, "screen"));
+    contrib_printf(b, "LEADERBOARD\nContributors: %lld\n",
+                   (long long)json_get_int(json_get(data, "total_contributors")));
+    if (screen)
+        contrib_printf(b, "%s", screen);
+}
+
 static void contrib_ok_body(struct contrib_buf *b, size_t width, int which,
                             const struct json_value *data)
 {
+    if (which == 6) {
+        contrib_stats_card(b, data);
+        return;
+    }
     if (which == 4) {
         contrib_submission_card(b, width, data);
         return;
