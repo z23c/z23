@@ -23,6 +23,25 @@
 #define GUI_LIBC_FRAGMENT "libc.so"
 #endif
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int wgl_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int wgl_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static uint16_t rd16(const unsigned char *p)
 {
     uint16_t v;
@@ -408,9 +427,9 @@ static int gui_env_save(struct gui_env_slot *slot)
 static void gui_env_restore(const struct gui_env_slot *slot)
 {
     if (slot->had)
-        (void)setenv(slot->key, slot->saved, 1);
+        (void)wgl_setenv(slot->key, slot->saved);
     else
-        unsetenv(slot->key);
+        wgl_unsetenv(slot->key);
 }
 
 /* Wayland opens display "wayland-0" when WAYLAND_DISPLAY is unset. Forcing
@@ -426,18 +445,18 @@ static int run_captured(const char *const argv[], char *buf, size_t cap,
     if (gui_env_save(&display) != 0 || gui_env_save(&wayland) != 0 ||
         gui_env_save(&backend) != 0)
         return -1;
-    if (setenv("LD_DEBUG", "files", 1) != 0 ||
-        setenv("GDK_BACKEND", "x11", 1) != 0) {
-        unsetenv("LD_DEBUG");
+    if (wgl_setenv("LD_DEBUG", "files") != 0 ||
+        wgl_setenv("GDK_BACKEND", "x11") != 0) {
+        wgl_unsetenv("LD_DEBUG");
         gui_env_restore(&display);
         gui_env_restore(&wayland);
         gui_env_restore(&backend);
         return -1;
     }
-    unsetenv("DISPLAY");
-    unsetenv("WAYLAND_DISPLAY");
+    wgl_unsetenv("DISPLAY");
+    wgl_unsetenv("WAYLAND_DISPLAY");
     (void)zcl_spawn_capture_binary_merged(argv, buf, cap, 30000, observed);
-    unsetenv("LD_DEBUG");
+    wgl_unsetenv("LD_DEBUG");
     gui_env_restore(&display);
     gui_env_restore(&wayland);
     gui_env_restore(&backend);

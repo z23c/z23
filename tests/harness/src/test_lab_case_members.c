@@ -5,6 +5,27 @@
 #include "kernel/command_registry.h"
 #include "util/file_tree_ops.h"
 
+#include <stdlib.h>
+
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int lcm_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int lcm_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static char member_directory[512], member_state[600];
 
 static bool member_input(struct json_value *input, const char *cases, unsigned form)
@@ -201,7 +222,7 @@ int test_lab_case_members(void)
     test_fmt_tmpdir(member_directory, sizeof(member_directory), "lab-case-members", "fixture");
     snprintf(member_state, sizeof(member_state), "%s/state", member_directory);
     if (!test_ensure_tmproot() || mkdir(member_directory, 0700) != 0 ||
-        setenv("Z23_LAB_DIR", member_state, 1) != 0)
+        lcm_setenv("Z23_LAB_DIR", member_state) != 0)
         return 1;
     int failures = member_duplicates();
     /* Give each refusal test an uncreated lab state, even on the red parent. */
@@ -209,7 +230,7 @@ int test_lab_case_members(void)
     failures += member_promote();
     (void)zcl_tree_remove(member_state);
     failures += member_controls();
-    (void)unsetenv("Z23_LAB_DIR");
+    (void)lcm_unsetenv("Z23_LAB_DIR");
     (void)zcl_tree_remove(member_directory);
     return failures;
 }

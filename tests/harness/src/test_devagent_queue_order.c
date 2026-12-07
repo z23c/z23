@@ -31,6 +31,25 @@
 #include <unistd.h>
 #endif
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int dqo_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int dqo_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define DQO_PATH "dev.agent.queue"
 #define DQO_PRIORITY_PATH "dev.fleet.queue-reprioritize"
 #define DQO_CANCEL_PATH "dev.fleet.queue-cancel"
@@ -48,15 +67,15 @@ static void dqo_isolate(const char *tag)
     if (g_dqo_had_xdg)
         (void)snprintf(g_dqo_saved_xdg, sizeof(g_dqo_saved_xdg), "%s",
                        getenv("XDG_STATE_HOME"));
-    setenv("XDG_STATE_HOME", g_dqo_state, 1);
+    dqo_setenv("XDG_STATE_HOME", g_dqo_state);
 }
 
 static void dqo_restore(void)
 {
     if (g_dqo_had_xdg)
-        setenv("XDG_STATE_HOME", g_dqo_saved_xdg, 1);
+        dqo_setenv("XDG_STATE_HOME", g_dqo_saved_xdg);
     else
-        unsetenv("XDG_STATE_HOME");
+        dqo_unsetenv("XDG_STATE_HOME");
 }
 
 struct dqo_call {

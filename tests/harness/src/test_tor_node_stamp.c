@@ -14,6 +14,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int tns_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int tns_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static const char k_refusal[] =
     "refusing to package a tor=stub binary: it cannot reach the onion "
     "network; rebuild with make tor-full";
@@ -120,7 +139,7 @@ static int test_tor_stamp_cases(const char *dir)
                         0755) == 0);
         ASSERT(tn_write(noise, "#!/bin/sh\nprintf 'tor: maybe\\n'\n", 0755) == 0);
         ASSERT(tn_write(plain, "not a node\n", 0644) == 0);
-        unsetenv("ZCL_TOR_STUB_REFUSAL");
+        tns_unsetenv("ZCL_TOR_STUB_REFUSAL");
 
         ASSERT(zcl_tor_stamp(full, stamp, sizeof stamp) == 0);
         ASSERT_STR_EQ(stamp, "full");
@@ -219,7 +238,7 @@ static int tn_arm_sha_trap(const char *dir, char *saved, size_t saved_cap)
     n = snprintf(path_env, sizeof path_env, "%s:%s", dir, saved);
     if (!tn_fit(n, sizeof path_env))
         return -1;
-    if (setenv("ZCL_TOR_SPAWN", marker, 1) != 0 || setenv("PATH", path_env, 1) != 0)
+    if (tns_setenv("ZCL_TOR_SPAWN", marker) != 0 || tns_setenv("PATH", path_env) != 0)
         return -1;
     return 0;
 }
@@ -266,9 +285,9 @@ static int test_tor_no_sha256sum(const char *dir)
     if (tn_arm_sha_trap(dir, saved, sizeof saved) != 0)
         return 1;
     rc = zcl_tor_write_stamp_sidecar(node);
-    if (setenv("PATH", saved, 1) != 0)
+    if (tns_setenv("PATH", saved) != 0)
         return 1;
-    unsetenv("ZCL_TOR_SPAWN");
+    tns_unsetenv("ZCL_TOR_SPAWN");
     n = snprintf(marker, sizeof marker, "%s/spawn", dir);
     if (!tn_fit(n, sizeof marker))
         return 1;
@@ -309,9 +328,9 @@ int test_tor_node_stamp(void)
         failures += test_tor_no_sha256sum(dir);
     }
     if (had == 0)
-        unsetenv("ZCL_TOR_STUB_REFUSAL");
+        tns_unsetenv("ZCL_TOR_STUB_REFUSAL");
     else if (had > 0)
-        setenv("ZCL_TOR_STUB_REFUSAL", old, 1);
+        tns_setenv("ZCL_TOR_STUB_REFUSAL", old);
     (void)test_rm_rf_recursive(dir);
     if (failures == 0)
         printf("test_tor_node_stamp: all passed\n");

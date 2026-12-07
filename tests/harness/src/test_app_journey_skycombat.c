@@ -53,6 +53,25 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int ajs_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int ajs_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 struct ajs_world {
     char root[512];
     char source[1200];
@@ -83,11 +102,11 @@ static void ajs_world_restore(const struct ajs_world *w)
     if (w->saved_cwd[0] && chdir(w->saved_cwd) != 0)
         printf("  [could not return to %s]\n", w->saved_cwd);
     if (w->saved_home[0])
-        (void)setenv("HOME", w->saved_home, 1);
+        (void)ajs_setenv("HOME", w->saved_home);
     if (w->had_display)
-        (void)setenv("DISPLAY", w->saved_display, 1);
+        (void)ajs_setenv("DISPLAY", w->saved_display);
     else
-        (void)unsetenv("DISPLAY");
+        (void)ajs_unsetenv("DISPLAY");
 }
 
 static int ajs_a(struct ajs_world *w)
@@ -139,7 +158,7 @@ static bool ajs_cli_prepare(const struct ajs_world *w, char *binary, size_t bcap
     int d = snprintf(datadir, dcap, "-datadir=%s", j->b_datadir);
     if (n <= 0 || (size_t)n >= bcap || d <= 0 || (size_t)d >= dcap ||
         !j->b_copy[0] || strchr(j->b_copy, '/') || !strcmp(j->b_copy, ".") ||
-        !strcmp(j->b_copy, "..") || setenv("HOME", j->b_home, 1) != 0 ||
+        !strcmp(j->b_copy, "..") || ajs_setenv("HOME", j->b_home) != 0 ||
         chdir(j->b_home) != 0) return false;
     return true;
 }
@@ -248,7 +267,8 @@ static bool ajs_env_restore(struct ajs_env env[3], size_t n)
 {
     bool ok = true;
     for (size_t i = 0; i < n; i++) {
-        int rc = env[i].old ? setenv(env[i].name, env[i].old, 1) : unsetenv(env[i].name);
+        int rc = env[i].old ? ajs_setenv(env[i].name, env[i].old)
+                            : ajs_unsetenv(env[i].name);
         if (rc != 0) ok = false;
         free(env[i].old);
     }
@@ -266,7 +286,7 @@ static bool ajs_env_enter(struct ajs_env env[3], const char *home)
         }
     }
     for (size_t i = 0; i < 3; i++) {
-        if (setenv(env[i].name, home, 1) != 0) {
+        if (ajs_setenv(env[i].name, home) != 0) {
             (void)ajs_env_restore(env, 3);
             return false;
         }

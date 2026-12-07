@@ -15,6 +15,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int rgh_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int rgh_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static int rgh_write(const char *path, const char *text, int mode)
 {
     FILE *file = fopen(path, "w");
@@ -119,9 +138,9 @@ static int rgh_call(const char *source, const char *root, const char *native,
             close(saved_err);
         return -1;
     }
-    if (setenv("ZCL_GIT_HOOK_SOURCE_ROOT", source, 1) != 0 ||
-        setenv("ZCL_GIT_HOOK_ROOT", root, 1) != 0 ||
-        setenv("ZCL_GIT_HOOK_NATIVE_BIN", native, 1) != 0)
+    if (rgh_setenv("ZCL_GIT_HOOK_SOURCE_ROOT", source) != 0 ||
+        rgh_setenv("ZCL_GIT_HOOK_ROOT", root) != 0 ||
+        rgh_setenv("ZCL_GIT_HOOK_NATIVE_BIN", native) != 0)
         rc = -1;
     else
         rc = zcl_refresh_git_hooks_if_armed();
@@ -143,9 +162,9 @@ static int rgh_call(const char *source, const char *root, const char *native,
 
 static void rgh_clear_env(void)
 {
-    unsetenv("ZCL_GIT_HOOK_SOURCE_ROOT");
-    unsetenv("ZCL_GIT_HOOK_ROOT");
-    unsetenv("ZCL_GIT_HOOK_NATIVE_BIN");
+    rgh_unsetenv("ZCL_GIT_HOOK_SOURCE_ROOT");
+    rgh_unsetenv("ZCL_GIT_HOOK_ROOT");
+    rgh_unsetenv("ZCL_GIT_HOOK_NATIVE_BIN");
 }
 
 static int test_refresh_git_hooks_cases(const char *source, const char *root)
