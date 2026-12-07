@@ -155,17 +155,35 @@ live reads are in
 `GET /api/v1/contrib/jobs`, and `GET /api/v1/events`
 (`event: contrib_verdict`).
 
+The same reads power the public browser board. `GET /contrib` and
+`GET /contrib/` redirect to `GET /explorer/contrib`. The page is
+same-origin HTML with no CDN. API text is assigned with `textContent`.
+It loads the leaderboard, `GET /api/v1/contrib/me?key=<64-hex>`, and the
+jobs list. On a local agent-REST node it opens `GET /api/v1/events` and
+applies `event: contrib_verdict` at once. When that stream never opens,
+including on a public HTTPS node that does not serve those events, the
+page polls the three reads every 15 seconds.
+
 <!-- claim: symbol-present /api/v1/contrib/leaderboard engine/composition/src/boot_agent_rest_contrib_stats.c # public rank list -->
 <!-- claim: symbol-present /api/v1/contrib/me engine/composition/src/boot_agent_rest_contrib_stats.c # one contributor -->
 <!-- claim: symbol-present /api/v1/contrib/jobs engine/composition/src/boot_agent_rest_contrib_jobs.c # open contribution jobs -->
 <!-- claim: symbol-present /api/v1/events engine/controllers/src/api_controller_service_catalog.c # server-sent events -->
 <!-- claim: symbol-present contrib_verdict engine/composition/src/boot_agent_rest_events.c # contribution decision event -->
+<!-- claim: symbol-present /explorer/contrib contexts/explorer/controllers/src/explorer_controller.c # browser board and /contrib redirect -->
+<!-- claim: symbol-present textContent contexts/explorer/views/src/explorer_contrib_view.c # API strings are not inserted as HTML -->
+<!-- claim: symbol-present EventSource contexts/explorer/views/src/explorer_contrib_view.c # local agent-REST verdict stream -->
+<!-- claim: symbol-present 15000 contexts/explorer/views/src/explorer_contrib_view.c # fifteen second poll -->
 
 1. **Probe the host.** `fleet.contrib.probe` reports the OS, logical CPU
    count, RAM, free disk, `git`, `make`, and a C compiler when `cc`, `gcc`,
    or `clang` resolves. It also looks up seven drivers on `PATH`: `codex`,
    `claude`, `grok`, `opencode`, `agy`, `ollama`, and `custom`. Omit
-   `versions` and the probe spawns nothing. It recommends
+   `versions` and the probe spawns nothing. Login presence is a stat or a
+   non-empty auth variable, and the probe never opens a credential file.
+   Codex checks `~/.codex/auth.json`. Claude checks `~/.claude.json`.
+   Grok checks `~/.grok`. OpenCode checks `~/.config/opencode`.
+   Antigravity (`agy`) checks `~/.gemini`. Ollama is ready when its local
+   binary resolved. It recommends
    `patch-only-offload` when logical cores are under 8, available RAM is
    under 8192 MiB, or no compiler resolves. Otherwise it recommends
    `full-local`.
@@ -177,6 +195,12 @@ live reads are in
 <!-- claim: symbol-present fleet.contrib.probe engine/composition/commands/fleet.def # host probe command -->
 <!-- claim: symbol-present zcl_contrib_recommend_mode tools/command/native_contrib_probe.h # offload under 8 cores or 8192 MiB -->
 <!-- claim: symbol-present zcl_contrib_driver_id_at tools/command/native_contrib_driver.c # seven driver ids -->
+<!-- claim: symbol-present zcl_contrib_probe_auth_present tools/command/native_contrib_probe_auth.c # stat-only login presence -->
+<!-- claim: symbol-present .codex/auth.json tools/command/native_contrib_probe_auth.c # codex login file -->
+<!-- claim: symbol-present .claude.json tools/command/native_contrib_probe_auth.c # claude login file -->
+<!-- claim: symbol-present .grok tools/command/native_contrib_probe_auth.c # grok login directory -->
+<!-- claim: symbol-present .config/opencode tools/command/native_contrib_probe_auth.c # opencode login directory -->
+<!-- claim: symbol-present .gemini tools/command/native_contrib_probe_auth.c # agy login directory -->
 
 2. **Write the private policy once.** `fleet.contrib.init` calls the same
    zero-subprocess probe when `mode` or `driver` is omitted. It stores
@@ -203,29 +227,54 @@ live reads are in
 
 3. **Dry-run the autopilot, then leave it running.** `fleet.contrib.autopilot`
    ticks one pinned worker from the policy and an offline board file.
-   `config`, `board_file`, `repo_root`, and `claimant_pubkey` are required.
-   `claimant_pubkey` is 64 lowercase hex characters. `--dry_run=true` still
+   Omit `config`, `board_file`, `repo_root`, and `claimant_pubkey` and the
+   tick uses fail-closed defaults: `$HOME/.config/z23/contrib-worker.json`,
+   `<state_dir>/board.json`, `.`, and `Z23_CONTRIB_PUBKEY` (64 lowercase
+   hex). An omitted `state_dir` is `$XDG_STATE_HOME/z23/contrib` when that
+   variable is set, otherwise `$HOME/.local/state/z23/contrib`. A missing
+   home, a bad path, or a pubkey that is not 64 lowercase hex refuses the
+   tick. Passing a flag replaces that one default. `--dry_run=true` still
    records local status. It does not start the driver and it does not write
    a bundle. Omit `--dry_run` for a live tick.
 
    ```bash
-   build/bin/z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex> --dry_run=true
-   build/bin/z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex>
+   build/bin/z23 contrib autopilot --dry_run=true
+   build/bin/z23 contrib autopilot
    ```
+
+   `fleet.contrib.init` writes an optional user unit when
+   `systemd_unit_out` is an absolute path. The unit sets `Nice=15`,
+   `IOSchedulingClass=idle`, and `MemoryMax=4G`.
+   `EnvironmentFile=-%h/.config/z23/contrib-env` is optional. Put
+   `Z23_CONTRIB_PUBKEY=<64-hex>` in that file, mode `0600`.
 
 <!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
 <!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
+<!-- claim: symbol-present apc_default_config tools/command/native_contrib_autopilot_load.c # default worker policy path -->
+<!-- claim: symbol-present apc_default_board tools/command/native_contrib_autopilot_load.c # default board.json under state_dir -->
+<!-- claim: symbol-present apc_default_state tools/command/native_contrib_autopilot_load.c # XDG or home state directory -->
+<!-- claim: symbol-present apc_env_pubkey tools/command/native_contrib_autopilot_load.c # claimant from Z23_CONTRIB_PUBKEY -->
+<!-- claim: symbol-present BAD_KEY tools/command/native_contrib_autopilot_cmd.c # refuse a missing or non-hex pubkey -->
+<!-- claim: symbol-present Nice=15 tools/command/native_contrib_init.c # polite user-unit priority -->
+<!-- claim: symbol-present IOSchedulingClass=idle tools/command/native_contrib_init.c # idle IO class -->
+<!-- claim: symbol-present MemoryMax=4G tools/command/native_contrib_init.c # four gigabyte cap -->
+<!-- claim: symbol-present EnvironmentFile=-%%h/.config/z23/contrib-env tools/command/native_contrib_init.c # optional pubkey file -->
 
 4. **Read the scorecard, or stop the loop.** `fleet.contrib.me` reads local
    telemetry, the pause sentinel, and optional verdicts, and writes nothing.
    `fleet.contrib.stats` ranks landed commits from one local verdicts file
-   and writes nothing. `fleet.contrib.pause` writes the pause sentinel. The
-   default drains the current card. `--immediate=true` stops at once.
+   and writes nothing. `--verify=true` also checks each landed row against
+   git: the commit must be an ancestor of `--ref` and must carry the
+   contribution trailers. `--repo_root` is required for that check.
+   Omitting `--ref` selects `origin/main`. On a TTY, a clean check prints
+   `[VERIFIED ON <ref>]`. `fleet.contrib.pause` writes the pause sentinel.
+   The default drains the current card. `--immediate=true` stops at once.
    `fleet.contrib.resume` removes a regular pause sentinel.
 
    ```bash
    build/bin/z23 contrib me
    build/bin/z23 contrib stats
+   build/bin/z23 contrib stats --verify=true --repo_root=. --ref=origin/main
    build/bin/z23 contrib pause
    build/bin/z23 contrib pause --immediate=true
    build/bin/z23 contrib resume
@@ -235,6 +284,10 @@ live reads are in
 <!-- claim: symbol-present fleet.contrib.stats engine/composition/commands/fleet.def # landed-commit rank -->
 <!-- claim: symbol-present fleet.contrib.pause engine/composition/commands/fleet.def # pause sentinel -->
 <!-- claim: symbol-present fleet.contrib.resume engine/composition/commands/fleet.def # clear pause sentinel -->
+<!-- claim: symbol-present zcl_contrib_stats_verify_args tools/command/native_contrib_stats_verify.c # verify flag, repo root, and ref -->
+<!-- claim: symbol-present origin/main tools/command/native_contrib_stats_verify.c # default verify ref -->
+<!-- claim: symbol-present ux_stats_verify tools/command/cli_render_contrib_ux.c # TTY verification line -->
+<!-- claim: symbol-present zcl_contrib_verify_verdicts_file tools/command/native_contrib_verify.h # ancestry and trailer check -->
 
 ## Local cookie-free Agent REST API
 

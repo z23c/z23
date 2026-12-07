@@ -9,7 +9,7 @@ keys you trust. The machine does not accept work from anyone else.
 The wider contribution rules are in [Contributing](../../.github/CONTRIBUTING.md).
 Probe the host, write a private policy, then leave `z23 contrib autopilot`
 running. `z23 contrib me` is the live scorecard. `z23 contrib pause` is the
-kill switch.
+kill switch. The public browser board is `GET /contrib`.
 
 ## Quickstart
 
@@ -17,7 +17,12 @@ kill switch.
    RAM, free disk, `git`, `make`, and a C compiler when `cc`, `gcc`, or
    `clang` resolves. It looks up seven drivers on `PATH`: `codex`, `claude`,
    `grok`, `opencode`, `agy`, `ollama`, and `custom`. Omit `versions` and
-   the probe spawns nothing. `zcl_contrib_recommend_mode` recommends offload
+   the probe spawns nothing. Login presence is a stat or a non-empty auth
+   variable, and the probe never opens a credential file. Codex checks
+   `~/.codex/auth.json`. Claude checks `~/.claude.json`. Grok checks
+   `~/.grok`. OpenCode checks `~/.config/opencode`. Antigravity (`agy`)
+   checks `~/.gemini`. Ollama is ready when its local binary resolved.
+   `zcl_contrib_recommend_mode` recommends offload
    when logical cores are under 8, available RAM is under 8192 MiB, or no
    compiler resolves. The policy words for that choice are
    `patch-only-offload` and `full-local`.
@@ -29,6 +34,12 @@ kill switch.
 <!-- claim: symbol-present fleet.contrib.probe engine/composition/commands/fleet.def # host probe command -->
 <!-- claim: symbol-present zcl_contrib_recommend_mode tools/command/native_contrib_probe.h # offload under 8 cores or 8192 MiB -->
 <!-- claim: symbol-present zcl_contrib_driver_id_at tools/command/native_contrib_driver.c # seven driver ids -->
+<!-- claim: symbol-present zcl_contrib_probe_auth_present tools/command/native_contrib_probe_auth.c # stat-only login presence -->
+<!-- claim: symbol-present .codex/auth.json tools/command/native_contrib_probe_auth.c # codex login file -->
+<!-- claim: symbol-present .claude.json tools/command/native_contrib_probe_auth.c # claude login file -->
+<!-- claim: symbol-present .grok tools/command/native_contrib_probe_auth.c # grok login directory -->
+<!-- claim: symbol-present .config/opencode tools/command/native_contrib_probe_auth.c # opencode login directory -->
+<!-- claim: symbol-present .gemini tools/command/native_contrib_probe_auth.c # agy login directory -->
 
 2. Sign the Apache-2.0 and Developer Certificate of Origin grant once:
 
@@ -45,8 +56,8 @@ kill switch.
    Omitting `areas` allows `crypto-tests`, `codecs-parsers`, and
    `docs-claims`. Omitting `mode` and `driver` selects `auto`. Both call
    `zcl_contrib_probe_host`, which spawns nothing. Mode follows the probe
-   recommendation above. Driver is the first installed driver whose auth
-   variable is set and non-empty, otherwise the first installed driver,
+   recommendation above. Driver is the first installed driver with
+   `auth_ready` login presence, otherwise the first installed driver,
    otherwise `codex`. The init allowlist also accepts `sol`. The host probe
    does not look `sol` up. Pass `force` only when replacing an existing
    policy. When `out` is omitted, the path is
@@ -66,19 +77,38 @@ kill switch.
 <!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
 
 4. Dry-run one autopilot tick, then leave it running. `fleet.contrib.autopilot`
-   reads the policy and an offline board. `config`, `board_file`,
-   `repo_root`, and `claimant_pubkey` are required. `claimant_pubkey` is 64
-   lowercase hex characters. `--dry_run=true` records local status. It does
-   not start the driver and it does not write a bundle. Omit `--dry_run`
-   for a live tick.
+   reads the policy and an offline board. Omit `config`, `board_file`,
+   `repo_root`, and `claimant_pubkey` and the tick uses fail-closed
+   defaults: `$HOME/.config/z23/contrib-worker.json`, `<state_dir>/board.json`,
+   `.`, and `Z23_CONTRIB_PUBKEY` (64 lowercase hex). An omitted `state_dir`
+   is `$XDG_STATE_HOME/z23/contrib` when that variable is set, otherwise
+   `$HOME/.local/state/z23/contrib`. A missing home, a bad path, or a pubkey
+   that is not 64 lowercase hex refuses the tick. Passing a flag replaces
+   that one default. `--dry_run=true` records local status. It does not
+   start the driver and it does not write a bundle. Omit `--dry_run` for a
+   live tick.
 
    ```sh
-   z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex> --dry_run=true
-   z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex>
+   z23 contrib autopilot --dry_run=true
+   z23 contrib autopilot
    ```
+
+   `fleet.contrib.init` writes an optional user unit when `systemd_unit_out`
+   is an absolute path. The unit sets `Nice=15`, `IOSchedulingClass=idle`,
+   and `MemoryMax=4G`. `EnvironmentFile=-%h/.config/z23/contrib-env` is
+   optional. Put `Z23_CONTRIB_PUBKEY=<64-hex>` in that file, mode `0600`.
 
 <!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
 <!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
+<!-- claim: symbol-present apc_default_config tools/command/native_contrib_autopilot_load.c # default worker policy path -->
+<!-- claim: symbol-present apc_default_board tools/command/native_contrib_autopilot_load.c # default board.json under state_dir -->
+<!-- claim: symbol-present apc_default_state tools/command/native_contrib_autopilot_load.c # XDG or home state directory -->
+<!-- claim: symbol-present apc_env_pubkey tools/command/native_contrib_autopilot_load.c # claimant from Z23_CONTRIB_PUBKEY -->
+<!-- claim: symbol-present BAD_KEY tools/command/native_contrib_autopilot_cmd.c # refuse a missing or non-hex pubkey -->
+<!-- claim: symbol-present Nice=15 tools/command/native_contrib_init.c # polite user-unit priority -->
+<!-- claim: symbol-present IOSchedulingClass=idle tools/command/native_contrib_init.c # idle IO class -->
+<!-- claim: symbol-present MemoryMax=4G tools/command/native_contrib_init.c # four gigabyte cap -->
+<!-- claim: symbol-present EnvironmentFile=-%%h/.config/z23/contrib-env tools/command/native_contrib_init.c # optional pubkey file -->
 
 Check the machine, the scorecard, and the kill switch any time:
 
@@ -107,7 +137,8 @@ verified brief.
 <!-- claim: symbol-present fleet.contrib.resume engine/composition/commands/fleet.def # clear pause sentinel -->
 <!-- claim: symbol-present fleet.contrib.next engine/composition/commands/fleet.def # one verified brief -->
 
-On a node that serves the agent API:
+On a node that serves the agent API, and in the browser at `GET /contrib`
+(redirects to `GET /explorer/contrib`):
 
 - `GET /api/v1/contrib/leaderboard` is the public rank list.
 - `GET /api/v1/contrib/me?key=<64-hex>` is one contributor. `key` is 64
@@ -119,19 +150,35 @@ On a node that serves the agent API:
 - `GET /api/v1/events` streams server-sent events. A contribution decision
   is `event: contrib_verdict`.
 
+The explorer page is same-origin HTML with no CDN. API text is assigned
+with `textContent`. A local agent-REST node opens `GET /api/v1/events` and
+applies `event: contrib_verdict` at once. When that stream never opens,
+including on a public HTTPS node that does not serve those events, the
+page polls the three reads every 15 seconds.
+
 <!-- claim: symbol-present /api/v1/contrib/leaderboard engine/composition/src/boot_agent_rest_contrib_stats.c # public rank list -->
 <!-- claim: symbol-present /api/v1/contrib/me engine/composition/src/boot_agent_rest_contrib_stats.c # one contributor -->
 <!-- claim: symbol-present /api/v1/contrib/jobs engine/composition/src/boot_agent_rest_contrib_jobs.c # open contribution jobs -->
 <!-- claim: symbol-present zcl.contrib_jobs_http.v1 engine/composition/src/boot_agent_rest_contrib_jobs.c # jobs response schema -->
 <!-- claim: symbol-present /api/v1/events engine/controllers/src/api_controller_service_catalog.c # server-sent events -->
 <!-- claim: symbol-present contrib_verdict engine/composition/src/boot_agent_rest_events.c # contribution decision event -->
+<!-- claim: symbol-present /explorer/contrib contexts/explorer/controllers/src/explorer_controller.c # browser board and /contrib redirect -->
+<!-- claim: symbol-present textContent contexts/explorer/views/src/explorer_contrib_view.c # API strings are not inserted as HTML -->
+<!-- claim: symbol-present EventSource contexts/explorer/views/src/explorer_contrib_view.c # local agent-REST verdict stream -->
+<!-- claim: symbol-present 15000 contexts/explorer/views/src/explorer_contrib_view.c # fifteen second poll -->
 
 ## AI tools and machine size
 
 `zcl_contrib_probe_host` looks up seven drivers by name on `PATH`:
 `codex`, `claude`, `grok`, `opencode`, `agy`, `ollama`, and `custom`.
 A hit must be a regular file and must not be world-writable. `auth_ready`
-is only whether that driver's auth variable is set and non-empty. The
+is login presence only. `zcl_contrib_probe_auth_present` stats a path or
+tests that an auth variable is non-empty. It never opens a credential
+file and never copies an environment value. Codex stats
+`~/.codex/auth.json` (a non-empty file). Claude stats `~/.claude.json`.
+Grok stats `~/.grok`. OpenCode stats `~/.config/opencode`. Antigravity
+(`agy`) stats `~/.gemini`. Ollama is ready when the local binary resolved.
+A set, non-empty auth variable also counts for the other drivers. The
 probe stores a short tag in `auth_source` (`openai`, `anthropic`, `xai`,
 `opencode`, `gemini`, `ollama`, or `custom`). It does not copy the
 variable's value into the result. A separate `--version` probe keeps
@@ -197,8 +244,14 @@ current card and starts nothing new. `zcl_contrib_pause_clear` resumes.
 ## Impact record and live telemetry
 
 `z23 contrib stats` folds verdict lines and `Z23-Contrib-Key` commit
-trailers. The same 40-hex landed commit is stored once. Tiers come from
-landed slices, distinct areas, and first-try rate:
+trailers. The same 40-hex landed commit is stored once.
+`z23 contrib stats --verify=true --repo_root=. --ref=origin/main` checks
+each landed row against git. The commit must be an ancestor of the ref
+and must carry the contribution trailers. `--repo_root` is required when
+verify is on. Omitting `--ref` selects `origin/main`. The command still
+writes nothing. On a TTY, a clean check prints `[VERIFIED ON <ref>]`. A
+failed ancestry or trailer check prints `[MISMATCH: <n> failed]`. Tiers
+come from landed slices, distinct areas, and first-try rate:
 
 | Tier | Name | Rule |
 |---|---|---|
@@ -217,6 +270,10 @@ The same record is what the leaderboard and `/api/v1/contrib/me` read.
 New verdicts also leave on `/api/v1/events` as `event: contrib_verdict`.
 
 <!-- claim: symbol-present zcl_dev_contrib_format_commit_trailers tools/command/native_dev_contrib_verdict.h # landed commit trailers -->
+<!-- claim: symbol-present zcl_contrib_stats_verify_args tools/command/native_contrib_stats_verify.c # verify flag, repo root, and ref -->
+<!-- claim: symbol-present origin/main tools/command/native_contrib_stats_verify.c # default verify ref -->
+<!-- claim: symbol-present ux_stats_verify tools/command/cli_render_contrib_ux.c # TTY verification line -->
+<!-- claim: symbol-present zcl_contrib_verify_verdicts_file tools/command/native_contrib_verify.h # ancestry and trailer check -->
 
 ## Maintainer card loop
 
