@@ -236,10 +236,18 @@ size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
  * BLOCK_INDEX_ARENA_REAGE_SECONDS elapse. This samples up to 8 cold pages
  * and advises MADV_DONTNEED only when enough are resident in this process
  * again. A successful age or reclaim holds the next pass off for
- * BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS. Returns the advised byte count,
- * or 0 when the prefix is still cold, the cooldown is open, the caller
- * does not own the arena, or the platform cannot advise. */
-#define BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS 10000
+ * BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS. On a busy public mainnet the
+ * connman refaults the ~656 MB cold arena between ticks. Two seconds is
+ * long enough to avoid reclaim thrash and short enough that those pages
+ * do not stay resident for the old ten-second window. Sampling eight
+ * pages is a few tens of microseconds, so the re-age worker polls every
+ * BLOCK_INDEX_ARENA_REFAULT_POLL_SECONDS. Full re-age and its log stay
+ * paced at BLOCK_INDEX_ARENA_REAGE_SECONDS. Returns the advised byte
+ * count, or 0 when the prefix is still cold, the cooldown is open, the
+ * caller does not own the arena, or the platform cannot advise. */
+#define BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS 2000
+/* Sleep between refault samples in the boot re-age worker. */
+#define BLOCK_INDEX_ARENA_REFAULT_POLL_SECONDS 1
 size_t block_index_flat_reclaim_if_refaulted(struct main_state *ms,
                                              int64_t now_ms,
                                              size_t window_bytes);

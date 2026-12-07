@@ -1881,7 +1881,9 @@ static int bil_flat_arena_reage_case(void)
 
 /* Refault reclaim: aging drops the cold prefix, a pprev walk faults it
  * back, and reclaim drops it again without a tip-height change. The
- * cooldown is 10 s. mincore alone stays hot on this MAP_SHARED file, so
+ * cooldown is BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS (2000): a pass
+ * strictly inside that window is a no-op, and a pass at the window
+ * reclaims again. mincore alone stays hot on this MAP_SHARED file, so
  * the decision also requires the page-table present bit. */
 static int bil_flat_arena_refault_reclaim_case(void)
 {
@@ -1931,10 +1933,14 @@ static int bil_flat_arena_refault_reclaim_case(void)
     size_t reclaimed = block_index_flat_reclaim_if_refaulted(
         &ms2, t0 + 15000, window);
     unsigned again = bil_reage_walk(tip);
+    /* One millisecond inside the window must not reclaim; the boundary
+     * itself must. Both offsets are pinned to the 2000 ms contract. */
+    int64_t inside_ms = 1999;
+    int64_t open_ms = 2000;
     size_t cooled = block_index_flat_reclaim_if_refaulted(
-        &ms2, t0 + 15000 + 1000, window);
+        &ms2, t0 + 15000 + inside_ms, window);
     size_t again_cold = block_index_flat_reclaim_if_refaulted(
-        &ms2, t0 + 15000 + 11000, window);
+        &ms2, t0 + 15000 + open_ms, window);
 
     BIL_CHECK("bil: refault reclaim fixture maps a file-backed arena",
               arena_ok && expected_cold > 0 && aged == expected_cold);
@@ -1943,9 +1949,12 @@ static int bil_flat_arena_refault_reclaim_case(void)
               quiet == 0);
     BIL_CHECK("bil: reclaim drops a refaulted cold prefix without a new tip",
               refault_sum != 0 && reclaimed == expected_cold);
-    BIL_CHECK("bil: reclaim inside the 10s cooldown is a no-op",
-              again != 0 && cooled == 0);
-    BIL_CHECK("bil: reclaim after the cooldown drops the cold prefix again",
+    BIL_CHECK("bil: reclaim inside the 2000ms cooldown is a no-op",
+              again != 0 &&
+              inside_ms + 1 == (int64_t)BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS &&
+              cooled == 0);
+    BIL_CHECK("bil: reclaim at the 2000ms cooldown drops the cold prefix again",
+              open_ms == (int64_t)BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS &&
               again_cold == expected_cold);
     BIL_CHECK("bil: refault reclaim leaves entries and pprev links intact",
               bil_test_age_entries_ok(loaded, first, tip, chain_n, &ms, &ms2));

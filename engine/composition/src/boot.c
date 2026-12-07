@@ -994,13 +994,13 @@ static struct zcl_result sr_network_ready(void *ctx)
         return ZCL_ERR(-1, "network boundary reached without a connman");
     return ZCL_OK;
 }
-// supervisor-ok:paced-arena-reage - registry-owned 5 s-tick worker; exits on the shutdown flag and is joined by the registry.
+// supervisor-ok:paced-arena-reage - registry-owned 1 s-tick worker; exits on the shutdown flag and is joined by the registry.
 static _Atomic bool g_arena_reage_worker_live;
 static void *arena_reage_main(void *arg)
 {
     (void)arg;
     while (!thread_registry_shutdown_requested()) {
-        struct timespec ts = { .tv_sec = 5, .tv_nsec = 0 };
+        struct timespec ts = { .tv_sec = BLOCK_INDEX_ARENA_REFAULT_POLL_SECONDS, .tv_nsec = 0 };
         nanosleep(&ts, NULL);
         if (!thread_registry_shutdown_requested())
             (void)block_index_flat_periodic_reage(
@@ -1030,7 +1030,7 @@ static struct zcl_result sr_services_running(void *ctx)
     bool live = false;
     if (atomic_compare_exchange_strong(&g_arena_reage_worker_live, &live,
                                        true) &&
-        // thread-supervision-ok:registry-owned-reage — exits on the shutdown flag and is reaped by the registry join at shutdown; 5 s tick, no locks held.
+        // thread-supervision-ok:registry-owned-reage — exits on the shutdown flag and is reaped by the registry join at shutdown; 1 s tick, no locks held.
         thread_registry_spawn("bil_arena_reage", arena_reage_main, NULL,
                               NULL) != 0) {
         atomic_store(&g_arena_reage_worker_live, false);
