@@ -1666,6 +1666,7 @@ static void run_full_suite_consensus_edges(int *failures)
     *failures += test_dev_platform();
     { extern int test_contrib_harvest(void);
       *failures += test_contrib_harvest(); }
+    { extern int test_contrib_roi_freshness(void); *failures += test_contrib_roi_freshness(); }
     { extern int test_dev_contrib_qualify(void);
       *failures += test_dev_contrib_qualify(); }
     { extern int test_dev_platform_shard_01(void);
