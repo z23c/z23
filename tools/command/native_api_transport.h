@@ -19,6 +19,7 @@
 #define ZA_BODY_MAX (64u * 1024u)
 #define ZA_KEY_MAX 128
 #define ZA_LAST_ID_MAX 64
+#define ZA_EVENT_MAX 32
 #define ZA_WIRE_MAX (2u * 1024u * 1024u)
 #define ZA_IO_MS 10000
 #define ZA_EMIT_MAX 64000u
@@ -26,8 +27,9 @@
 /* One normalized call: method GET, POST or STREAM (uppercase), the
  * effective /api/v1-prefixed path, the serialized POST body (reply
  * scratch, NULL when absent), the optional idempotency token, the
- * target, and the STREAM-only resume token (empty when absent) and
- * event budget (0 when unset; the STREAM half applies its default). */
+ * target, the STREAM-only resume token (empty when absent), the
+ * event budget (0 when unset; the STREAM half applies its default), and
+ * the optional SSE type filter (empty when unset). */
 struct za_call {
     char method[ZA_METHOD_MAX];
     char path[ZA_PATH_MAX];
@@ -37,6 +39,7 @@ struct za_call {
     const char *datadir;
     int port;
     char last_event_id[ZA_LAST_ID_MAX + 1];
+    char event_filter[ZA_EVENT_MAX + 1];
     int max_events;
 };
 
@@ -48,6 +51,7 @@ struct za_http {
     size_t raw_len;
     const char *body;
     size_t body_len;
+    size_t sse_filtered; /* STREAM events dropped by event_filter; else 0 */
 };
 
 /* Dial <datadir>/api.sock (AF_UNIX, POSIX only; on Windows the
@@ -77,18 +81,23 @@ bool za_unix_roundtrip(const struct za_call *c, struct za_http *h,
 bool za_tcp_roundtrip(const struct za_call *c, const char *auth,
                       struct za_http *h, struct zcl_command_reply *reply);
 
-/* The STREAM (Server-Sent Events) half, tools/command/native_api_sse.c.
- * Input contract first: max_events (1..100, default 3) and last_event_id
- * (1..64 printable ASCII bytes) are valid with STREAM only, and every
- * refusal fails the reply before any socket is opened. */
+/* The STREAM (Server-Sent Events) half. Input validation is
+ * tools/command/native_api_sse_input.c; the reader is native_api_sse.c.
+ * max_events (1..100, default 3), last_event_id (1..64 printable ASCII
+ * bytes) and event (1..32 bytes of [a-zA-Z0-9._-]) are valid with STREAM
+ * only. event keeps that SSE type on the client (a frame with no event
+ * field is message) and does not count skipped frames toward max_events.
+ * When event is set and the path does not already name max_events=, the
+ * request omits that query parameter. Every refusal fails the reply
+ * before any socket is opened. */
 bool za_sse_input_set(const struct json_value *in,
                       struct zcl_command_reply *reply, struct za_call *c);
 
 /* One STREAM roundtrip: the unix socket first (cookie-free, POSIX only),
  * loopback TCP with the caller's auth line as the fallback. events is
  * the caller's JSON array, filled with the parsed event objects as they
- * complete; reading stops at max_events events or a clean close. The
- * reply is failed on any transport, wire or parser error. */
+ * complete; reading stops at max_events matching events or a clean close.
+ * The reply is failed on any transport, wire or parser error. */
 bool za_sse_roundtrip(const struct za_call *c, const char *auth,
                       struct za_http *h, struct json_value *events,
                       bool *unix_wire, struct zcl_command_reply *reply);

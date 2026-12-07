@@ -4,9 +4,9 @@
  * before any socket), the auth decision (Z23_CAP bearer, .cookie basic,
  * cookie-free public GET with one 401 retry -- each secret read once and
  * cleansed immediately), and the GET/POST reply emission. The wire
- * mechanics live in native_api_transport.c; the whole STREAM (SSE) path,
- * including its own input contract and emission, lives in
- * native_api_sse.c. */
+ * mechanics live in native_api_transport.c; the STREAM (SSE) wire path
+ * and emission live in native_api_sse.c, and its input contract lives in
+ * native_api_sse_input.c. */
 
 #include "command/native_command.h"
 #include "command/native_api_transport.h"

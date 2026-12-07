@@ -1,18 +1,16 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: ops.api STREAM, the Server-Sent Events half of the local
- * node's cookie-free /api/v1 surface. Owns the STREAM input contract
- * (fail-closed before any socket), the wire request, the incremental
- * read and frame parser, and the zcl.ops_api.v1 reply. Dialers and the
- * HTTP parse live in native_api_transport.c; auth stays in command.c. */
+ * node's cookie-free /api/v1 surface. Owns the wire request, the
+ * incremental read and frame parser, and the zcl.ops_api.v1 reply.
+ * STREAM input validation lives in native_api_sse_input.c. Dialers and
+ * the HTTP parse live in native_api_transport.c; auth stays in command.c. */
 
 #include "command/native_api_transport.h"
 #include "base/cleanse.h"
 #include "json/json.h"
 #include "platform/socket_compat.h"
-#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define ZA_SSE_REQ_MAX 4096
@@ -25,96 +23,6 @@ static void za_fail(struct zcl_command_reply *reply, enum zcl_command_exit code,
                            retryable, false, message, hint);
 }
 
-static bool za_sse_invalid(struct zcl_command_reply *reply, const char *err,
-                           const char *message, const char *hint)
-{
-    za_fail(reply, ZCL_COMMAND_EXIT_INVALID, err, "normalize", false, message,
-            hint);
-    return false;
-}
-
-static bool za_sse_number(const struct json_value *v, int64_t *out)
-{
-    const char *text = v->type == JSON_STR ? json_get_str(v) : NULL;
-    if (!text || !text[0])
-        return false;
-    char *end = NULL;
-    errno = 0;
-    long long n = strtoll(text, &end, 10);
-    if (errno == ERANGE || !end || end == text || *end != '\0')
-        return false;
-    *out = (int64_t)n;
-    return true;
-}
-
-/* max_events: the JSON integer the CLI types, or one bounded decimal
- * string, parsed with strtoll and ERANGE, fail-closed on any residue. */
-static bool za_sse_events_set(const struct json_value *v, struct za_call *c)
-{
-    int64_t n = 0;
-    if (v->type == JSON_INT)
-        n = json_get_int(v);
-    else if (!za_sse_number(v, &n))
-        return false;
-    if (n < 1 || n > 100)
-        return false;
-    c->max_events = (int)n;
-    return true;
-}
-
-/* last_event_id: a single-line ASCII token; a purely numeric token the
- * CLI typed as a JSON integer is rendered back to its decimal form. */
-static bool za_sse_last_id_set(const struct json_value *v, struct za_call *c)
-{
-    char digits[32];
-    const char *id = v->type == JSON_STR ? json_get_str(v) : NULL;
-    if (!id && v->type == JSON_INT) {
-        if (snprintf(digits, sizeof(digits), "%lld",
-                     (long long)json_get_int(v)) >= (int)sizeof(digits))
-            return false;
-        id = digits;
-    }
-    size_t n = id ? strlen(id) : 0;
-    if (n == 0 || n > ZA_LAST_ID_MAX)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)id[i] < 0x21u || (unsigned char)id[i] > 0x7eu)
-            return false;
-    memcpy(c->last_event_id, id, n + 1);
-    return true;
-}
-
-/* The STREAM-only inputs: max_events (an integer 1..100, default 3) and
- * last_event_id (1..64 printable ASCII bytes, no CR, LF or whitespace).
- * Both are refused on GET and POST; every refusal fails the reply before
- * any socket is opened. */
-bool za_sse_input_set(const struct json_value *in,
-                      struct zcl_command_reply *reply, struct za_call *c)
-{
-    bool stream = strcmp(c->method, "STREAM") == 0;
-    const struct json_value *m = in ? json_get(in, "max_events") : NULL;
-    const struct json_value *l = in ? json_get(in, "last_event_id") : NULL;
-    if (m && !stream)
-        return za_sse_invalid(reply, "API_BAD_MAX_EVENTS",
-                              "max_events is only valid with STREAM",
-                              "z23 api STREAM /events --max_events=5");
-    if (l && !stream)
-        return za_sse_invalid(reply, "API_BAD_LAST_EVENT_ID",
-                              "last_event_id is only valid with STREAM",
-                              "z23 api STREAM /events --last_event_id=41");
-    c->max_events = stream ? 3 : 0;
-    if (m && !za_sse_events_set(m, c))
-        return za_sse_invalid(reply, "API_BAD_MAX_EVENTS",
-                              "max_events must be an integer from 1 to 100",
-                              "z23 api STREAM /events --max_events=5");
-    if (l && !za_sse_last_id_set(l, c))
-        return za_sse_invalid(reply, "API_BAD_LAST_EVENT_ID",
-                              "last_event_id must be 1..64 printable ASCII "
-                              "bytes without CR, LF or whitespace",
-                              "z23 api STREAM /events --last_event_id=41");
-    return true;
-}
-
 static size_t za_sse_append(char *out, size_t at, size_t cap, const char *text)
 {
     size_t n = strlen(text);
@@ -124,13 +32,16 @@ static size_t za_sse_append(char *out, size_t at, size_t cap, const char *text)
     return at + n;
 }
 
-/* The request target: the path with max_events appended to its query
- * unless the caller's query already names it. */
+/* The request target. With no event filter, max_events is appended to
+ * the query unless the caller's query already names it. With a filter,
+ * that parameter is left off unless the path already names it, so the
+ * node is not closed before a matching event arrives. */
 static bool za_sse_target(const struct za_call *c, char *out, size_t cap)
 {
     const char *q = strchr(c->path, '?');
     bool named = q && strstr(q, "max_events=") != NULL;
-    int wrote = named
+    bool plain = named || c->event_filter[0] != '\0';
+    int wrote = plain
         ? snprintf(out, cap, "%s", c->path)
         : snprintf(out, cap, "%s%cmax_events=%d", c->path, q ? '&' : '?',
                    c->max_events);
@@ -177,7 +88,8 @@ struct za_sse {
     char *data;
     const char *id;   /* current event's id, NULL when absent */
     const char *name; /* current event's name, NULL when absent */
-    size_t data_len, max_events, pushed;
+    char event_filter[ZA_EVENT_MAX + 1];
+    size_t data_len, max_events, pushed, filtered_out;
     size_t head;    /* body start, 0 until the header block is located */
     size_t line_at; /* start of the pending body line */
     bool has_data;
@@ -207,30 +119,44 @@ static bool za_sse_data(struct za_sse *s, const char *value)
     return true;
 }
 
-/* One blank line: the current event is complete; push it when it carried
- * data (an event without a data line is never dispatched), then reset. */
+/* SSE default type is "message" when the frame has no event field.
+ * An empty filter keeps every event. */
+static bool za_sse_wanted(const struct za_sse *s)
+{
+    const char *name = s->name ? s->name : "message";
+    return !s->event_filter[0] || strcmp(name, s->event_filter) == 0;
+}
+
+/* One blank line: the current event is complete. Push it when it carried
+ * data and matches the filter (an event without a data line is never
+ * dispatched). Skipped events do not count toward the budget. */
 static bool za_sse_dispatch(struct za_sse *s)
 {
     bool ok = true;
     if (s->has_data && s->pushed < s->max_events) {
-        struct json_value ev, val;
-        json_init(&ev);
-        json_set_object(&ev);
-        ok = (s->id ? json_push_kv_str(&ev, "id", s->id) : true) &&
-             json_push_kv_str(&ev, "event", s->name ? s->name : "message");
-        if (ok) {
-            json_init(&val);
-            ok = json_read(&val, s->data, s->data_len)
-                ? json_push_kv(&ev, "data", &val)
-                : json_push_kv_str(&ev, "data", s->data);
-            json_free(&val);
+        if (!za_sse_wanted(s))
+            s->filtered_out++;
+        else {
+            struct json_value ev, val;
+            json_init(&ev);
+            json_set_object(&ev);
+            ok = (s->id ? json_push_kv_str(&ev, "id", s->id) : true) &&
+                 json_push_kv_str(&ev, "event", s->name ? s->name : "message");
+            if (ok) {
+                json_init(&val);
+                ok = json_read(&val, s->data, s->data_len)
+                    ? json_push_kv(&ev, "data", &val)
+                    : json_push_kv_str(&ev, "data", s->data);
+                json_free(&val);
+            }
+            ok = ok && json_push_back(s->events, &ev);
+            json_free(&ev);
+            s->pushed++;
+            if (!ok)
+                za_fail(s->reply, ZCL_COMMAND_EXIT_INTERNAL, "API_INTERNAL",
+                        "parse", false, "one event could not be recorded",
+                        "retry");
         }
-        ok = ok && json_push_back(s->events, &ev);
-        json_free(&ev);
-        s->pushed++;
-        if (!ok)
-            za_fail(s->reply, ZCL_COMMAND_EXIT_INTERNAL, "API_INTERNAL",
-                    "parse", false, "one event could not be recorded", "retry");
     }
     s->id = NULL;
     s->name = NULL;
@@ -369,6 +295,7 @@ static bool za_sse_wire(platform_socket_t fd, const struct za_call *c,
         return false;
     }
     bool ok = za_sse_exchange(fd, req, len, s, h, reply);
+    h->sse_filtered = s->filtered_out;
     memory_cleanse(req, len);
     platform_socket_close(fd);
     return ok;
@@ -386,6 +313,7 @@ bool za_sse_roundtrip(const struct za_call *c, const char *auth,
     s.events = events;
     s.reply = reply;
     s.max_events = (size_t)(c->max_events > 0 ? c->max_events : 3);
+    memcpy(s.event_filter, c->event_filter, sizeof s.event_filter);
     s.data = zcl_reply_alloc(reply, ZA_SSE_DATA_MAX, "ops.api.stream.data");
     if (!s.data) {
         za_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "API_INTERNAL", "alloc", false,
@@ -413,6 +341,19 @@ bool za_sse_roundtrip(const struct za_call *c, const char *auth,
     return za_sse_wire(fd, c, false, auth, &s, h, reply);
 }
 
+/* Filter accounting is present only when the caller set event, so an
+ * unfiltered reply keeps the previous zcl.ops_api.v1 field set. */
+static bool za_sse_emit_filter(struct json_value *data, const struct za_call *c,
+                               const struct za_http *h,
+                               const struct json_value *events)
+{
+    if (!c->event_filter[0])
+        return true;
+    return json_push_kv_str(data, "event_filter", c->event_filter) &&
+           json_push_kv_int(data, "matched", (int64_t)events->num_children) &&
+           json_push_kv_int(data, "filtered_out", (int64_t)h->sse_filtered);
+}
+
 /* The zcl.ops_api.v1 STREAM success reply: body is the parsed event
  * array, and the reply budget check mirrors the GET/POST emission. */
 void za_sse_emit(struct zcl_command_reply *reply, const struct za_call *c,
@@ -427,7 +368,8 @@ void za_sse_emit(struct zcl_command_reply *reply, const struct za_call *c,
               json_push_kv_int(&reply->data, "http_status", h->status) &&
               json_push_kv_str(&reply->data, "method", c->method) &&
               json_push_kv_str(&reply->data, "path", c->path) &&
-              json_push_kv(&reply->data, "body", events);
+              json_push_kv(&reply->data, "body", events) &&
+              za_sse_emit_filter(&reply->data, c, h, events);
     if (!ok) {
         json_free(&reply->data);
         json_init(&reply->data);

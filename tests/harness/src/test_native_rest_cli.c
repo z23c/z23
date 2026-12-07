@@ -51,6 +51,22 @@
                    "id: 41\nevent: status\ndata: {\"height\":12345}\n\n" \
                    "event: chain\r\ndata: {\"blocks\":99}\r\n\r\n" \
                    "event: wallet\ndata: syncing\n\n"
+/* Interleaved status and wallet frames around chain, so a client filter
+ * has to keep reading past events it will not return. */
+#define ZAM_SSE_MIXED "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" \
+                      "Connection: close\r\n\r\n" \
+                      "event: status\ndata: {\"n\":1}\n\n" \
+                      "event: chain\ndata: {\"blocks\":1}\n\n" \
+                      "event: wallet\ndata: {\"n\":1}\n\n" \
+                      "event: chain\ndata: {\"blocks\":2}\n\n" \
+                      "event: status\ndata: {\"n\":2}\n\n" \
+                      "event: chain\ndata: {\"blocks\":3}\n\n"
+/* No event field: the SSE default type is message. */
+#define ZAM_SSE_MESSAGE "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" \
+                        "Connection: close\r\n\r\n" \
+                        ": keepalive\n\n" \
+                        "data: {\"ok\":true}\n\n" \
+                        "event: status\ndata: {\"n\":9}\n\n"
 
 struct zam_server {
     int listener;
@@ -719,7 +735,118 @@ static int zam_case_stream_flags(void)
         ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
         ASSERT_STR_EQ(g_reply.error.code, "API_BAD_LAST_EVENT_ID");
         zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"GET\",\"path\":\"/events\",\"event\":\"chain\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"POST\",\"path\":\"/e\",\"event\":\"chain\",\"body\":\"{}\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"STREAM\",\"path\":\"/events\",\"event\":\"\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"STREAM\",\"path\":\"/events\",\"event\":\"a b\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"STREAM\",\"path\":\"/events\",\"event\":\"a\\r\\nb\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_call("{\"method\":\"STREAM\",\"path\":\"/events\",\"event\":\"a/b\"}"));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
+        char long_ev[40];
+        memset(long_ev, 'a', 33);
+        long_ev[33] = '\0';
+        ASSERT(zam_callf("{\"method\":\"STREAM\",\"path\":\"/events\","
+                         "\"event\":\"%s\"}", long_ev));
+        ASSERT_EQ(g_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(g_reply.error.code, "API_BAD_EVENT");
+        zcl_command_reply_free(&g_reply);
     } TEST_END
+    return failures;
+}
+
+static int zam_case_stream_event(void)
+{
+    int failures = 0;
+    const char *sse[] = {ZAM_SSE_MIXED, ZAM_SSE_MESSAGE, ZAM_SSE_MIXED,
+                         ZAM_SSE_MIXED};
+    const struct json_value *body;
+    zam_script(&g_tcp, AF_INET, sse, 4);
+    if (!zam_listen_tcp(&g_tcp) || !zam_start(&g_tcp)) {
+        printf("ops.api stream-event... FAIL (listener setup)\n");
+        return 1;
+    }
+    unsetenv("Z23_CAP");
+    TEST_CASE("ops.api STREAM event filter skips other types and leaves max_events off the wire") {
+        ASSERT(zam_callf("{\"method\":\"STREAM\",\"path\":\"/events\","
+                         "\"event\":\"chain\",\"max_events\":2,"
+                         "\"datadir\":\"%s\",\"rpc_port\":%u}",
+                         g_dir_plain, g_tcp.port));
+        ASSERT_EQ(g_reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&g_reply.data, "event_filter")), "chain");
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "matched")), 2);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "filtered_out")), 2);
+        body = json_get(&g_reply.data, "body");
+        ASSERT(body != NULL);
+        ASSERT(body->type == JSON_ARR);
+        ASSERT_EQ(body->num_children, 2);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(body, 0), "event")), "chain");
+        ASSERT_EQ(json_get_int(json_get(json_get(json_at(body, 0), "data"), "blocks")), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(body, 1), "event")), "chain");
+        ASSERT_EQ(json_get_int(json_get(json_get(json_at(body, 1), "data"), "blocks")), 2);
+        ASSERT(strncmp(g_tcp.requests[0], "GET /api/v1/events HTTP/1.1\r\n", 29) == 0);
+        ASSERT(strstr(g_tcp.requests[0], "max_events=") == NULL);
+        ASSERT(strstr(g_tcp.requests[0], "Accept: text/event-stream\r\n") != NULL);
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_callf("{\"method\":\"STREAM\",\"path\":\"/events\","
+                         "\"event\":\"message\",\"max_events\":1,"
+                         "\"datadir\":\"%s\",\"rpc_port\":%u}",
+                         g_dir_plain, g_tcp.port));
+        ASSERT_EQ(g_reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "matched")), 1);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "filtered_out")), 0);
+        body = json_get(&g_reply.data, "body");
+        ASSERT(body != NULL);
+        ASSERT_EQ(body->num_children, 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(body, 0), "event")), "message");
+        ASSERT(json_get(json_at(body, 0), "id") == NULL);
+        ASSERT(json_get_bool(json_get(json_get(json_at(body, 0), "data"), "ok")));
+        ASSERT(strncmp(g_tcp.requests[1], "GET /api/v1/events HTTP/1.1\r\n", 29) == 0);
+        ASSERT(strstr(g_tcp.requests[1], "max_events=") == NULL);
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_callf("{\"method\":\"STREAM\",\"path\":\"/events?max_events=7\","
+                         "\"event\":\"chain\",\"max_events\":1,"
+                         "\"datadir\":\"%s\",\"rpc_port\":%u}",
+                         g_dir_plain, g_tcp.port));
+        ASSERT_EQ(g_reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "matched")), 1);
+        body = json_get(&g_reply.data, "body");
+        ASSERT(body != NULL);
+        ASSERT_EQ(body->num_children, 1);
+        ASSERT(strncmp(g_tcp.requests[2],
+                       "GET /api/v1/events?max_events=7 HTTP/1.1\r\n", 42) == 0);
+        zcl_command_reply_free(&g_reply);
+        ASSERT(zam_callf("{\"method\":\"STREAM\",\"path\":\"/events?source=cli\","
+                         "\"event\":\"chain\",\"datadir\":\"%s\",\"rpc_port\":%u}",
+                         g_dir_plain, g_tcp.port));
+        ASSERT_EQ(g_reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "matched")), 3);
+        ASSERT_EQ(json_get_int(json_get(&g_reply.data, "filtered_out")), 3);
+        body = json_get(&g_reply.data, "body");
+        ASSERT(body != NULL);
+        ASSERT_EQ(body->num_children, 3);
+        ASSERT(strncmp(g_tcp.requests[3],
+                       "GET /api/v1/events?source=cli HTTP/1.1\r\n", 40) == 0);
+        ASSERT(strstr(g_tcp.requests[3], "max_events=") == NULL);
+        zcl_command_reply_free(&g_reply);
+    } TEST_END
+    zam_stop(&g_tcp);
     return failures;
 }
 
@@ -759,6 +886,7 @@ int test_native_rest_cli(void)
     failures += zam_case_normalize();
     failures += zam_case_stream_unix();
     failures += zam_case_stream_tcp();
+    failures += zam_case_stream_event();
     rmdir(g_dir_sock);
     rmdir(g_dir_plain);
     return failures;

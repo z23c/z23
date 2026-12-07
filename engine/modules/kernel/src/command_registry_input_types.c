@@ -759,18 +759,59 @@ static bool cr_match_app_inputs(const char *path, const char *key,
            cr_match_tasks(path, key, value, type_ok);
 }
 
-/* ops.api STREAM resume token: a CLI decimal arrives as a JSON integer;
- * any other token stays a string. The handler still rejects whitespace. */
+/* 32 matches ZA_EVENT_MAX in tools/command/native_api_transport.h. This
+ * file includes nothing under tools/. */
+static bool cr_event_char(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static bool cr_event_text(const char *text)
+{
+    size_t n = text ? strlen(text) : 0;
+    if (n == 0 || n > 32u)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (!cr_event_char((unsigned char)text[i]))
+            return false;
+    return true;
+}
+
+/* A CLI decimal arrives as a JSON integer; render it, then check. */
+static bool cr_ops_api_event_ok(const struct json_value *value)
+{
+    char digits[32];
+    const char *text = value->type == JSON_STR ? json_get_str(value) : NULL;
+    if (!text && value->type == JSON_INT) {
+        if (snprintf(digits, sizeof(digits), "%lld",
+                     (long long)json_get_int(value)) >= (int)sizeof(digits))
+            return false;
+        text = digits;
+    }
+    return cr_event_text(text);
+}
+
+/* ops.api STREAM tokens. last_event_id: a CLI decimal arrives as a JSON
+ * integer; any other token stays a string. The handler still rejects
+ * whitespace. event: 1..32 bytes of [a-zA-Z0-9._-], or that same decimal
+ * form. story.why `event` is a different leaf and stays a plain string. */
 static bool cr_match_ops_api_last_id(const char *path, const char *key,
                                      const struct json_value *value,
                                      bool *type_ok)
 {
-    if (strcmp(path, "ops.api") != 0 || strcmp(key, "last_event_id") != 0)
+    if (strcmp(path, "ops.api") != 0)
         return false;
-    if (value->type == JSON_INT)
-        *type_ok = cr_int_range(value, 0, INT64_MAX);
-    else
-        *type_ok = cr_nonempty_str(value, 64u);
+    if (strcmp(key, "last_event_id") == 0) {
+        if (value->type == JSON_INT)
+            *type_ok = cr_int_range(value, 0, INT64_MAX);
+        else
+            *type_ok = cr_nonempty_str(value, 64u);
+        return true;
+    }
+    if (strcmp(key, "event") != 0)
+        return false;
+    *type_ok = cr_ops_api_event_ok(value);
     return true;
 }
 

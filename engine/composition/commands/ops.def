@@ -1733,12 +1733,19 @@ ZCL_COMMAND_READY_COMMAND(
     "ASCII bytes, no whitespace) is given, ignores comment lines, splits "
     "events on blank lines, and answers body as the array of parsed "
     "events (id, event with the message default, data as JSON or text), "
-    "stopping at max_events events or a clean close. max_events, "
-    "last_event_id, body and idempotency_key are refused on the methods "
-    "they do not belong to, before any socket opens.",
+    "stopping at max_events events or a clean close. Optional event "
+    "(1..32 bytes of [a-zA-Z0-9._-], STREAM only) keeps that SSE type; "
+    "a frame with no event field counts as message. Skipped events do "
+    "not count toward max_events. When event is set and the path does "
+    "not already contain max_events=, the client does not append it, "
+    "and counts matching events until max_events, EOF, or the 2 MiB "
+    "cap. With event absent, max_events is appended as before. "
+    "max_events, last_event_id, event, body and idempotency_key are "
+    "refused on the methods they do not belong to, before any socket "
+    "opens.",
     65536, "api,rest,http,stream,sse,client,agent,unix,socket,loopback,cookie",
     "zcl.ops_api.input.v1", "zcl.ops_api.v1",
-    "method,path,body,idempotency_key,datadir,rpc_port,max_events,last_event_id", "method,path",
+    "method,path,body,idempotency_key,datadir,rpc_port,max_events,last_event_id,event", "method,path",
     "z23 api GET /status",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
