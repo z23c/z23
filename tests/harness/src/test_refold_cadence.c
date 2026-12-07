@@ -25,13 +25,33 @@
     else { printf("FAIL\n"); failures++; }                         \
 } while (0)
 
+/* setenv/unsetenv are POSIX. The Windows CRT drops a variable with an empty
+ * _putenv_s value, which cadence_env_int already treats as unset. */
+static void rc_env_set(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    (void)_putenv_s(name, value);
+#else
+    (void)setenv(name, value, 1);
+#endif
+}
+
+static void rc_env_unset(const char *name)
+{
+#if defined(_WIN32)
+    (void)_putenv_s(name, "");
+#else
+    (void)unsetenv(name);
+#endif
+}
+
 /* Force BOTH gates off — the normal live-node state. */
 static void rc_clear_gates(void)
 {
     mint_fold_ceiling_set(MINT_FOLD_NO_CEILING);
     refold_progress_test_set_cached(false);
-    unsetenv("ZCL_REFOLD_DRAIN_BATCH");
-    unsetenv("ZCL_REFOLD_TICK_MS");
+    rc_env_unset("ZCL_REFOLD_DRAIN_BATCH");
+    rc_env_unset("ZCL_REFOLD_TICK_MS");
 }
 
 /* (1) NORMAL live node: the override is inert — batch is the stage default,
@@ -52,14 +72,14 @@ static int case_normal_inert(void)
 
     /* Even with the env knobs SET, an inactive gate keeps the override inert —
      * the env must never leak into the live path. */
-    setenv("ZCL_REFOLD_DRAIN_BATCH", "9999", 1);
-    setenv("ZCL_REFOLD_TICK_MS", "10", 1);
+    rc_env_set("ZCL_REFOLD_DRAIN_BATCH", "9999");
+    rc_env_set("ZCL_REFOLD_TICK_MS", "10");
     RC_CHECK("normal: env ignored when inactive (batch)",
              refold_cadence_drain_batch(100) == 100);
     RC_CHECK("normal: env ignored when inactive (tick)",
              refold_cadence_tick_period_us() == 0);
-    unsetenv("ZCL_REFOLD_DRAIN_BATCH");
-    unsetenv("ZCL_REFOLD_TICK_MS");
+    rc_env_unset("ZCL_REFOLD_DRAIN_BATCH");
+    rc_env_unset("ZCL_REFOLD_TICK_MS");
 
     rc_clear_gates();
     return failures;
@@ -83,16 +103,16 @@ static int case_mint_active(void)
                  (int64_t)REFOLD_CADENCE_DEFAULT_TICK_MS * 1000);
 
     /* Env override. */
-    setenv("ZCL_REFOLD_DRAIN_BATCH", "4000", 1);
-    setenv("ZCL_REFOLD_TICK_MS", "100", 1);
+    rc_env_set("ZCL_REFOLD_DRAIN_BATCH", "4000");
+    rc_env_set("ZCL_REFOLD_TICK_MS", "100");
     RC_CHECK("mint: env batch 4000", refold_cadence_drain_batch(100) == 4000);
     RC_CHECK("mint: env tick 100ms",
              refold_cadence_tick_period_us() == 100 * 1000);
 
     /* Clamps: absurd values are bounded, never returned raw. */
-    setenv("ZCL_REFOLD_DRAIN_BATCH", "0", 1);        /* below floor → clamp to 1 */
+    rc_env_set("ZCL_REFOLD_DRAIN_BATCH", "0");       /* below floor → clamp to 1 */
     RC_CHECK("mint: batch clamp low", refold_cadence_drain_batch(100) == 1);
-    setenv("ZCL_REFOLD_TICK_MS", "999999", 1);       /* above ceiling → 60000 */
+    rc_env_set("ZCL_REFOLD_TICK_MS", "999999");      /* above ceiling → 60000 */
     RC_CHECK("mint: tick clamp high",
              refold_cadence_tick_period_us() == (int64_t)60000 * 1000);
 

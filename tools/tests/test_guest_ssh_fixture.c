@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: Observe fixed SSH launcher arguments and native terminal descriptor setup.
  */
+#ifndef _WIN32
 #ifndef __FreeBSD__
 #define _XOPEN_SOURCE 700
 #endif
@@ -243,12 +244,25 @@ static void run_case(int which)
     check(success,"child result");
     printf("PASS native launcher mode %d\n",mode);
 }
-int main(int argc,char **argv)
+#endif
+
+#ifdef _WIN32
+#include <stdio.h>
+#endif
+
+int main(int argc, char **argv)
 {
+#ifndef _WIN32
     check(argc==2,"fixture directory argument");
     int n=snprintf(alias,sizeof(alias),"%s/p-alias",argv[1]);
     check(n>0 && (size_t)n<sizeof(alias),"alias length");
     for(int i=0;i<=14;i++) run_case(i);
     puts("PASS PTY/FD observer only; SSH execution and guest acceptance not exercised");
     return 0;
+#else
+    (void)argc;
+    (void)argv;
+    fputs("UNOBSERVED: guest SSH fixture unavailable on Windows\n", stderr);
+    return 0;
+#endif
 }
