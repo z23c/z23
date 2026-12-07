@@ -1726,10 +1726,19 @@ ZCL_COMMAND_READY_COMMAND(
     "Bearer from Z23_CAP when set, else Basic from <datadir>/.cookie (a "
     "cookie-free GET retries once with it on a 401). A 2xx answers ok:true; "
     "any other status fails carrying the HTTP status and the body's error "
-    "fields.",
-    65536, "api,rest,http,client,agent,unix,socket,loopback,cookie",
+    "fields. STREAM consumes Server-Sent Events instead: it sends GET with "
+    "Accept: text/event-stream, appends max_events to the query (an "
+    "integer 1..100, default 3; never appended when the query already "
+    "names it), sends Last-Event-ID when last_event_id (1..64 printable "
+    "ASCII bytes, no whitespace) is given, ignores comment lines, splits "
+    "events on blank lines, and answers body as the array of parsed "
+    "events (id, event with the message default, data as JSON or text), "
+    "stopping at max_events events or a clean close. max_events, "
+    "last_event_id, body and idempotency_key are refused on the methods "
+    "they do not belong to, before any socket opens.",
+    65536, "api,rest,http,stream,sse,client,agent,unix,socket,loopback,cookie",
     "zcl.ops_api.input.v1", "zcl.ops_api.v1",
-    "method,path,body,idempotency_key,datadir,rpc_port", "method,path",
+    "method,path,body,idempotency_key,datadir,rpc_port,max_events,last_event_id", "method,path",
     "z23 api GET /status",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,

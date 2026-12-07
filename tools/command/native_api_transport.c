@@ -2,7 +2,9 @@
  * Purpose: ops.api wire transport -- dial <datadir>/api.sock (AF_UNIX,
  * POSIX only) or loopback TCP 127.0.0.1:<port>, build the request, run the
  * bounded exchange, and parse the HTTP answer. The auth policy stays in
- * native_api_command.c; this half only carries what it is handed. */
+ * native_api_command.c; this half only carries what it is handed. The
+ * dialers and the HTTP parse are shared with the STREAM half
+ * (native_api_sse.c) through native_api_transport.h. */
 
 #include "command/native_api_transport.h"
 #include "base/cleanse.h"
@@ -18,11 +20,9 @@
 #include <unistd.h>
 #endif
 
-#define ZA_WIRE_MAX (2u * 1024u * 1024u)
 #define ZA_REQ_MAX (ZA_BODY_MAX + 2048u)
 #define ZA_DATADIR_MAX 480
 #define ZA_CONNECT_MS 2000
-#define ZA_IO_MS 10000
 
 static void za_fail(struct zcl_command_reply *reply, enum zcl_command_exit code,
                     const char *err, const char *phase, bool retryable,
@@ -50,8 +50,9 @@ static platform_socket_t za_dial_done(platform_socket_t fd, int rc)
 }
 
 #if !defined(_WIN32)
-/* AF_UNIX connect; any failure simply falls back to TCP. */
-static platform_socket_t za_dial_unix(const char *datadir)
+/* AF_UNIX connect; any failure simply falls back to TCP. Shared with the
+ * STREAM half through native_api_transport.h. */
+platform_socket_t za_dial_unix(const char *datadir)
 {
     char sock[ZA_DATADIR_MAX + 16];
     struct sockaddr_un addr;
@@ -73,7 +74,8 @@ static platform_socket_t za_dial_unix(const char *datadir)
 }
 #endif
 
-static platform_socket_t za_dial_tcp(int port)
+/* Loopback TCP connect; shared with the STREAM half through the header. */
+platform_socket_t za_dial_tcp(int port)
 {
     struct sockaddr_in addr;
     if (port <= 0)
@@ -138,8 +140,10 @@ static size_t za_request_build(const struct za_call *c, bool unix_wire,
     return at;
 }
 
-/* Strict status-line and header-block parse over the bounded wire bytes. */
-static bool za_parse_http(struct za_http *h)
+/* Strict status-line and header-block parse over the bounded wire bytes.
+ * Shared with the STREAM half, which locates the same header block
+ * incrementally while it reads. */
+bool za_parse_http(struct za_http *h)
 {
     if (h->raw_len < 16 || memcmp(h->raw, "HTTP/1.", 7) != 0 ||
         (h->raw[7] != '0' && h->raw[7] != '1') || h->raw[8] != ' ')

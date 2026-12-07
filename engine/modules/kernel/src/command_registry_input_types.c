@@ -336,6 +336,9 @@ static const struct cr_int_bound *cr_find_int_bound(const char *key)
         { "max_context_bytes", 1, VCS_ZCODE_TASK_MAX_CONTEXT_BYTES },
         { "verbosity", 0, 2 },
         { "max_items", 1, 100 },
+        /* ops.api STREAM: the event budget, the same 1..100 the handler
+         * enforces (and the default 3 it applies when the key is absent). */
+        { "max_events", 1, 100 },
         { "since_secs", 0, 31536000 },
         { "epoch", 0, INT64_MAX },
         { "rpc_port", 0, 65535 },
@@ -756,6 +759,21 @@ static bool cr_match_app_inputs(const char *path, const char *key,
            cr_match_tasks(path, key, value, type_ok);
 }
 
+/* ops.api STREAM resume token: a CLI decimal arrives as a JSON integer;
+ * any other token stays a string. The handler still rejects whitespace. */
+static bool cr_match_ops_api_last_id(const char *path, const char *key,
+                                     const struct json_value *value,
+                                     bool *type_ok)
+{
+    if (strcmp(path, "ops.api") != 0 || strcmp(key, "last_event_id") != 0)
+        return false;
+    if (value->type == JSON_INT)
+        *type_ok = cr_int_range(value, 0, INT64_MAX);
+    else
+        *type_ok = cr_nonempty_str(value, 64u);
+    return true;
+}
+
 static bool cr_match_path_special(const struct zcl_command_spec *spec,
                                   const char *key,
                                   const struct json_value *value,
@@ -784,7 +802,8 @@ static bool cr_match_path_special(const struct zcl_command_spec *spec,
         return true;
     }
     return cr_match_lab_or_ints(path, key, value, type_ok) ||
-           cr_match_canary_started_ts(path, key, value, type_ok);
+           cr_match_canary_started_ts(path, key, value, type_ok) ||
+           cr_match_ops_api_last_id(path, key, value, type_ok);
 }
 
 /* `line` is TWO unrelated inputs that happen to share a name, and this table

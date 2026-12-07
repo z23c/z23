@@ -68,6 +68,15 @@ static const char *const API_NOT_FOUND_DOC =
     "\"http_status\":404,\"method\":\"GET\",\"path\":\"/api/v1/missing\","
     "\"body\":{\"error\":\"not found\"}}}";
 
+/* A STREAM reply: body is the parsed Server-Sent Events array, with an
+ * id-carrying JSON event, an id-less event and a raw-text data payload. */
+static const char *const API_STREAM_DOC =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"ops.api\",\"ok\":true,"
+    "\"data\":{\"schema\":\"zcl.ops_api.v1\",\"transport\":\"unix_socket\","
+    "\"http_status\":200,\"method\":\"STREAM\",\"path\":\"/api/v1/events\","
+    "\"body\":[{\"id\":\"41\",\"event\":\"status\",\"data\":{\"height\":12345}},"
+    "{\"event\":\"chain\",\"data\":\"syncing\"}]}}";
+
 static const char *const API_ERR_DOC =
     "{\"schema\":\"zcl.result.v1\",\"command\":\"ops.api\",\"ok\":false,"
     "\"error\":{\"code\":\"NODE_UNAVAILABLE\",\"message\":\"no node\"}}";
@@ -312,6 +321,39 @@ static int test_api_refusals(void)
     return failures;
 }
 
+/* Test 5: the STREAM card: the SSE event array as indexed sections. */
+static int test_api_stream_card(void)
+{
+    int failures = 0;
+    static const char want[] =
+        "STREAM /api/v1/events  [HTTP 200 via unix_socket]\n"
+        "  [0]:\n"
+        "    id     41\n"
+        "    event  status\n"
+        "    data:\n"
+        "      height  12345\n"
+        "  [1]:\n"
+        "    event  chain\n"
+        "    data   syncing\n";
+    char out[4096];
+
+    TEST("STREAM reply renders the event array as indexed sections") {
+        size_t n = api_card(API_STREAM_DOC, "ops.api", false, 24, out,
+                            sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, want);
+
+        n = api_card(API_STREAM_DOC, "ops.api", true, 24, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mSTREAM\033[0m") != NULL);
+        ASSERT(strstr(out, "\033[32m200\033[0m") != NULL);
+        api_strip_ansi(out);
+        ASSERT_STR_EQ(out, want);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_render_rest(void)
 {
     int failures = 0;
@@ -320,6 +362,7 @@ int test_cli_render_rest(void)
     failures += test_api_alias_bodies();
     failures += test_api_injection_defense();
     failures += test_api_refusals();
+    failures += test_api_stream_card();
     printf("=== cli_render_rest: %d failures ===\n", failures);
     return failures;
 }

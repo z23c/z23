@@ -3,8 +3,10 @@
  * /api/v1 surface. This half owns the policy: input validation (fail-closed
  * before any socket), the auth decision (Z23_CAP bearer, .cookie basic,
  * cookie-free public GET with one 401 retry -- each secret read once and
- * cleansed immediately), and the reply emission. The wire mechanics live in
- * native_api_transport.c. */
+ * cleansed immediately), and the GET/POST reply emission. The wire
+ * mechanics live in native_api_transport.c; the whole STREAM (SSE) path,
+ * including its own input contract and emission, lives in
+ * native_api_sse.c. */
 
 #include "command/native_command.h"
 #include "command/native_api_transport.h"
@@ -23,7 +25,6 @@
 #define ZA_CAP_MAX 256
 #define ZA_DATADIR_MAX 480
 #define ZA_HEADER_MAX 832
-#define ZA_EMIT_MAX 64000u
 
 static void za_fail(struct zcl_command_reply *reply, enum zcl_command_exit code,
                     const char *err, const char *phase, bool retryable,
@@ -46,7 +47,7 @@ static const char *za_str(const struct json_value *in, const char *key)
     return v && v->type == JSON_STR ? json_get_str(v) : NULL;
 }
 
-/* GET is the default; only GET and POST exist, case-insensitively. */
+/* GET is the default; GET, POST and STREAM exist, case-insensitively. */
 static bool za_method_set(struct za_call *c, const char *method)
 {
     if (!method || !method[0]) {
@@ -59,7 +60,8 @@ static bool za_method_set(struct za_call *c, const char *method)
     c->method[i] = '\0';
     if (method[i])
         return false;
-    return strcmp(c->method, "GET") == 0 || strcmp(c->method, "POST") == 0;
+    return strcmp(c->method, "GET") == 0 || strcmp(c->method, "POST") == 0 ||
+           strcmp(c->method, "STREAM") == 0;
 }
 
 /* One request path: leading '/', printable ASCII only (no space, CR, LF or
@@ -155,7 +157,7 @@ static bool za_input_parse(const struct zcl_command_request *request,
     }
     if (!za_method_set(c, method))
         return za_invalid(reply, "API_BAD_METHOD",
-                          "method must be GET or POST (GET is the default)",
+                          "method must be GET, POST or STREAM (GET is the default)",
                           "z23 api POST /board/posts --body='{\"room\":\"contrib\"}'");
     if (!za_path_set(c, path))
         return za_invalid(reply, "API_BAD_PATH",
@@ -167,10 +169,12 @@ static bool za_input_parse(const struct zcl_command_request *request,
         return za_invalid(reply, "API_BAD_IDEMPOTENCY_KEY",
                           "idempotency_key must be 1..128 printable ASCII bytes",
                           "z23 api POST /board/posts --idempotency_key=build-42");
-    if (c->idem && strcmp(c->method, "GET") == 0)
+    if (c->idem && strcmp(c->method, "POST") != 0)
         return za_invalid(reply, "API_KEY_NOT_POST",
                           "idempotency_key is forwarded with POST requests only",
                           "omit idempotency_key or use POST");
+    if (!za_sse_input_set(in, reply, c))
+        return false;
     return za_target_set(in, reply, c);
 }
 
@@ -346,6 +350,26 @@ static bool za_retry_once(struct za_call *c, struct za_http *h, const char *auth
     return ok;
 }
 
+/* STREAM is terminal: the SSE path owns dial, parse and emission, and a
+ * non-2xx answer fails through the same za_http_fail as GET and POST. */
+static bool za_stream_dispatch(struct za_call *c, char *auth, struct za_http *h,
+                               bool *unix_wire, struct zcl_command_reply *reply)
+{
+    struct json_value events;
+    if (strcmp(c->method, "STREAM") != 0)
+        return false;
+    json_init(&events);
+    json_set_array(&events);
+    if (za_sse_roundtrip(c, auth[0] ? auth : NULL, h, &events, unix_wire, reply)) {
+        if (h->status >= 200 && h->status < 300)
+            za_sse_emit(reply, c, h, &events, *unix_wire);
+        else
+            za_http_fail(reply, c, h);
+    }
+    json_free(&events);
+    return true;
+}
+
 void zcl_native_handle_ops_api(const struct zcl_command_request *request,
                                struct zcl_command_reply *reply)
 {
@@ -359,6 +383,8 @@ void zcl_native_handle_ops_api(const struct zcl_command_request *request,
     if (!za_input_parse(request, reply, &c))
         return;
     za_auth_plan(&c, auth);
+    if (za_stream_dispatch(&c, auth, &h, &unix_wire, reply))
+        goto cleanup;
 #if !defined(_WIN32)
     {
         bool dialed = false;
