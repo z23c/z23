@@ -6,6 +6,7 @@
 #include "config/boot_agent_rest.h"
 #include "platform/directory_compat.h"
 #include "../../../engine/controllers/src/api_controller_contrib_internal.h"
+#include "../../../engine/composition/src/boot_agent_rest_contrib_stats_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -331,6 +332,58 @@ static int ar_controller(void)
     return failures;
 }
 
+static int ar_env(void)
+{
+    int failures = 0;
+    struct json_value out;
+    char dir[512], file[640], env_file[640], got[640], saved[4096];
+    char key[65], query[80];
+    int status = 0;
+    struct t_ev fen = t_ev('f', "fen", "cli-ux", 90, 1700000000LL, 1, 10);
+    const char *old;
+    json_init(&out);
+    old = getenv("Z23_CONTRIB_VERDICTS_FILE");
+    saved[0] = '\0';
+    if (old && old[0]) snprintf(saved, sizeof saved, "%s", old);
+    TEST_CASE("Z23_CONTRIB_VERDICTS_FILE wins over an explicit datadir") {
+        struct rpc_http_rest_request req = {0};
+        struct t_ev ada = t_ev('a', "ada", "crypto-tests", 91, 1700000000LL, 1, 10);
+        csf_text[0] = '\0';
+        ASSERT(t_json(csf_text, sizeof csf_text, &ada));
+        ASSERT(ar_place(dir, sizeof dir, file, sizeof file, "contrib_area_env",
+                        csf_text));
+        ASSERT(snprintf(env_file, sizeof env_file, "%s/env-verdicts.jsonl", dir) > 0);
+        csf_text[0] = '\0';
+        ASSERT(t_json(csf_text, sizeof csf_text, &fen));
+        ASSERT(ar_write(env_file, csf_text));
+        req.datadir = dir;
+        ASSERT(ar_putenv("Z23_CONTRIB_VERDICTS_FILE", env_file) == 0);
+        ASSERT(boot_agent_rest_contrib_stats_path(&req, got, sizeof got));
+        ASSERT_STR_EQ(got, env_file);
+        ar_fill(key, 'f');
+        ASSERT(snprintf(query, sizeof query, "key=%s", key) > 0);
+        ASSERT(ar_call(ar_me, query, dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT(json_get_bool(json_get(&out, "known")));
+        ASSERT_STR_EQ(ar_str(json_get(&out, "stats"), "handle"), "fen");
+        ASSERT(ar_call(ar_board, "", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ((int64_t)json_size(json_get(&out, "entries")), 1);
+        ASSERT_STR_EQ(ar_str(ar_row(&out, "entries", 0), "handle"), "fen");
+        ASSERT(ar_putenv("Z23_CONTRIB_VERDICTS_FILE", NULL) == 0);
+        ASSERT(boot_agent_rest_contrib_stats_path(&req, got, sizeof got));
+        ASSERT_STR_EQ(got, file);
+        ASSERT(ar_call(ar_board, "", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ((int64_t)json_size(json_get(&out, "entries")), 1);
+        ASSERT_STR_EQ(ar_str(ar_row(&out, "entries", 0), "handle"), "ada");
+    } TEST_END
+    /* Restore even when a mid-case assertion jumped to the case end. */
+    (void)ar_putenv("Z23_CONTRIB_VERDICTS_FILE", saved[0] ? saved : NULL);
+    json_free(&out);
+    return failures;
+}
+
 int agent_rest_contrib_stats_area_cases(void)
 {
     int failures = 0;
@@ -338,5 +391,6 @@ int agent_rest_contrib_stats_area_cases(void)
     failures += ar_exact();
     failures += ar_unknown();
     failures += ar_controller();
+    failures += ar_env();
     return failures;
 }

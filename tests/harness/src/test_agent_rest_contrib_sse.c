@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: Contributor verdict ring, JSONL tail, and /api/v1/events frames. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "config/boot_agent_rest.h"
@@ -347,8 +348,13 @@ static int test_http_reject(void)
 static int test_http_stream(void)
 {
     int failures = 0;
+    char saved[4096];
+    const char *env_old = getenv("Z23_CONTRIB_VERDICTS_FILE");
+    saved[0] = '\0';
+    if (env_old && env_old[0]) snprintf(saved, sizeof saved, "%s", env_old);
+    (void)unsetenv("Z23_CONTRIB_VERDICTS_FILE");
     TEST("events stream emits contrib_verdict and honors key and after_seq") {
-        char dir[512], nested[576], path[640], line[640];
+        char dir[512], nested[576], path[640], envfile[640], line[640];
         char key_a[65], key_b[65], query[160];
         struct sse_cap cap;
         boot_contrib_sse_test_reset();
@@ -403,8 +409,22 @@ static int test_http_stream(void)
         }
         ASSERT_EQ(run_stream("after_seq=2", dir, 0, &cap, 1, "event: chain\n"), 0);
         ASSERT_EQ(count_occ(cap.buf, "event: contrib_verdict\n"), 0);
+        /* The operator env override wins over the datadir verdicts file. */
+        boot_contrib_sse_test_reset();
+        ASSERT(snprintf(envfile, sizeof envfile, "%s/env.jsonl", nested) > 0);
+        ASSERT(verdict_line(line, sizeof line, "envwin", key_a, "landed"));
+        ASSERT(write_bytes(envfile, line, strlen(line), false));
+        ASSERT(setenv("Z23_CONTRIB_VERDICTS_FILE", envfile, 1) == 0);
+        ASSERT_EQ(run_stream("", dir, 0, &cap, 1, "event: contrib_verdict\n"), 0);
+        ASSERT(strstr(cap.buf, "\"card_id\":\"envwin\""));
+        ASSERT(!strstr(cap.buf, "\"card_id\":\"keep\""));
+        ASSERT(!strstr(cap.buf, "\"card_id\":\"drop\""));
+        ASSERT(unsetenv("Z23_CONTRIB_VERDICTS_FILE") == 0);
         PASS();
     } _test_next:;
+    /* Restore even when a mid-block assertion jumped to the label. */
+    (void)unsetenv("Z23_CONTRIB_VERDICTS_FILE");
+    if (saved[0]) (void)setenv("Z23_CONTRIB_VERDICTS_FILE", saved, 1);
     return failures;
 }
 

@@ -59,8 +59,14 @@ static bool cj_fit(char *dst, size_t cap, const char *fmt, const char *dir)
 bool boot_agent_rest_contrib_jobs_path(const struct rpc_http_rest_request *req,
                                       char *dst, size_t cap)
 {
+    const char *env;
     const char *xdg;
     const char *home;
+    /* Operator override, matching api_controller_contrib.c. An empty
+     * value keeps the datadir, XDG, and HOME resolution below. */
+    env = getenv("Z23_CONTRIB_JOBS_FILE");
+    if (env && env[0])
+        return cj_fit(dst, cap, "%s", env);
     if (req->datadir && req->datadir[0])
         return cj_fit(dst, cap, "%s/contrib/jobs.jsonl", req->datadir);
     xdg = getenv("XDG_STATE_HOME");

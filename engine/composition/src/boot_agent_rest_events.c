@@ -369,9 +369,16 @@ static bool event_contrib(const struct rpc_http_rest_request *req, struct event_
     char path[1024];
     struct boot_contrib_verdict_frame got[8];
     size_t count = 0;
-    if (!state->want_contrib || !req->datadir || !req->datadir[0] || !state->remaining)
+    const char *env = getenv("Z23_CONTRIB_VERDICTS_FILE");
+    int wrote;
+    if (!state->want_contrib || !state->remaining)
         return true;
-    int wrote = snprintf(path, sizeof path, "%s/contrib/verdicts.jsonl", req->datadir);
+    if (env && env[0])
+        wrote = snprintf(path, sizeof path, "%s", env);
+    else if (!req->datadir || !req->datadir[0])
+        return true;
+    else
+        wrote = snprintf(path, sizeof path, "%s/contrib/verdicts.jsonl", req->datadir);
     if (wrote < 0 || (size_t)wrote >= sizeof path)
         return true;
     (void)boot_contrib_sse_poll_verdicts_file(path, NULL);

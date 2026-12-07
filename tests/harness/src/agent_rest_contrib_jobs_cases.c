@@ -1,10 +1,12 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: Open contribution jobs route for Agent REST. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "config/boot_agent_rest.h"
 #include "platform/directory_compat.h"
 #include "rpc/server.h"
+#include "../../../engine/composition/src/boot_agent_rest_contrib_jobs_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -339,6 +341,55 @@ static int cj_closed_link(void)
 }
 #endif
 
+static int cj_env(void)
+{
+    int failures = 0;
+    struct json_value out;
+    char dir[512], file[640], env_file[640], got[640], saved[4096], etag[48];
+    const char *old;
+    int status = 0;
+    json_init(&out);
+    old = getenv("Z23_CONTRIB_JOBS_FILE");
+    saved[0] = '\0';
+    if (old && old[0]) snprintf(saved, sizeof saved, "%s", old);
+    TEST_CASE("Z23_CONTRIB_JOBS_FILE wins over an explicit datadir") {
+        struct rpc_http_rest_request req = {0};
+        ASSERT(cj_place(dir, sizeof dir, file, sizeof file));
+        cj_text[0] = '\0';
+        ASSERT(cj_job(cj_text, sizeof cj_text, "datadir-card", "rest-api", "S", 1,
+                      2000000000LL));
+        ASSERT(cj_write(file, cj_text));
+        ASSERT(snprintf(env_file, sizeof env_file, "%s/env-jobs.jsonl", dir) > 0);
+        cj_text[0] = '\0';
+        ASSERT(cj_job(cj_text, sizeof cj_text, "env-a", "crypto-tests", "S", 1,
+                      2000000000LL));
+        ASSERT(cj_job(cj_text, sizeof cj_text, "env-b", "cli-ux", "S", 2,
+                      2000000000LL));
+        ASSERT(cj_write(env_file, cj_text));
+        req.datadir = dir;
+        ASSERT(setenv("Z23_CONTRIB_JOBS_FILE", env_file, 1) == 0);
+        ASSERT(boot_agent_rest_contrib_jobs_path(&req, got, sizeof got));
+        ASSERT_STR_EQ(got, env_file);
+        ASSERT(cj_call("GET", "", dir, NULL, &out, &status, etag, sizeof etag));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 2);
+        ASSERT_STR_EQ(cj_id(&out, 0), "env-a");
+        ASSERT_STR_EQ(cj_id(&out, 1), "env-b");
+        ASSERT(unsetenv("Z23_CONTRIB_JOBS_FILE") == 0);
+        ASSERT(boot_agent_rest_contrib_jobs_path(&req, got, sizeof got));
+        ASSERT_STR_EQ(got, file);
+        ASSERT(cj_call("GET", "", dir, NULL, &out, &status, etag, sizeof etag));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 1);
+        ASSERT_STR_EQ(cj_id(&out, 0), "datadir-card");
+    } TEST_END
+    /* Restore even when a mid-case assertion jumped to the case end. */
+    (void)unsetenv("Z23_CONTRIB_JOBS_FILE");
+    if (saved[0]) (void)setenv("Z23_CONTRIB_JOBS_FILE", saved, 1);
+    json_free(&out);
+    return failures;
+}
+
 int agent_rest_contrib_jobs_cases(void)
 {
     int failures;
@@ -356,6 +407,7 @@ int agent_rest_contrib_jobs_cases(void)
 #if !defined(_WIN32)
     failures += cj_closed_link();
 #endif
+    failures += cj_env();
     set_rpc_warmup_finished();
     return failures;
 }

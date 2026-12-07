@@ -52,7 +52,13 @@ static bool cs_fit(char *dst, size_t cap, const char *fmt, const char *dir)
 bool boot_agent_rest_contrib_stats_path(const struct rpc_http_rest_request *req,
                                         char *dst, size_t cap)
 {
+    const char *env;
     const char *xdg;
+    /* Operator override, matching api_controller_contrib.c. An empty
+     * value keeps the datadir and XDG resolution below. */
+    env = getenv("Z23_CONTRIB_VERDICTS_FILE");
+    if (env && env[0])
+        return cs_fit(dst, cap, "%s", env);
     if (req->datadir && req->datadir[0])
         return cs_fit(dst, cap, "%s/contrib/verdicts.jsonl", req->datadir);
     xdg = getenv("XDG_STATE_HOME");
