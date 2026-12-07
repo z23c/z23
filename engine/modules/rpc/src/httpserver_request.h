@@ -37,6 +37,13 @@ struct rpc_http_request_context {
 
 struct trace_span;
 
+void rpc_http_cap_start(void);
+void rpc_http_cap_stop(void);
+int rpc_http_idempotency_begin(const struct rpc_http_rest_request *req, const char *key,
+                               struct rpc_http_rest_response *resp, size_t *slot);
+void rpc_http_idempotency_finish(size_t slot, const struct rpc_http_rest_response *resp);
+void rpc_http_idempotency_clear(void);
+
 void rpc_http_rest_dispatch(
     struct rpc_conn *conn, const struct rpc_http_request_context *context,
     struct rpc_http_peer_key peer, const char *method, char *path,

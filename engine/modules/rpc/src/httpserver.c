@@ -849,6 +849,7 @@ bool rpc_http_start(const struct rpc_table *table, uint16_t port,
     if (!rpc_http_setup_request_context(table, rpc_user, rpc_password, datadir))
         goto fail;
     rpc_http_start_phase(&phase_timer, "queue_start");
+    rpc_http_cap_start();
     rpc_http_auth_configure(rpc_user, rpc_password, datadir, port);
     rpc_http_start_phase(&phase_timer, "auth_configure");
     if (!rpc_loopback_listener_open(port))
@@ -960,6 +961,8 @@ void rpc_http_stop(void)
 
     rpc_http_queue_drain();
     rpc_http_auth_stop();
+    rpc_http_cap_stop();
+    rpc_http_idempotency_clear();
     g_request_context = (struct rpc_http_request_context){0};
     free(g_rest_datadir);
     g_rest_datadir = NULL;

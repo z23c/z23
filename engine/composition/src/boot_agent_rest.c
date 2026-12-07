@@ -32,6 +32,8 @@ static const struct {
     {API "/contrib/status", "Read contributor status", NULL, NULL},
     {API "/contrib/agree", NULL, "Sign a contributor agreement", NULL},
     {API "/contrib/submit", NULL, "Submit a contribution", NULL},
+    {API "/auth/mint", NULL, "Mint a Bearer capability over local AF_UNIX peer credentials", NULL},
+    {API "/auth/attenuate", NULL, "Narrow a zcap1_ Bearer capability", NULL},
     {COMMANDS, "List READY commands", NULL, NULL},
     {COMMANDS "/{path}", "Describe a command", "Run a command", "path"},
 };
@@ -94,6 +96,24 @@ bool boot_agent_rest_auth_required(struct rpc_http_rest_response *resp)
 {
     return boot_agent_rest_error(resp, 401, "AUTH_REQUIRED",
         "Write and private routes require local AF_UNIX api.sock or Basic auth");
+}
+
+bool boot_agent_rest_require_denied(const struct rpc_http_rest_request *req,
+    struct rpc_http_rest_response *resp, const char *cap)
+{
+    if (req->principal == RPC_REST_PRINCIPAL_PUBLIC)
+        return boot_agent_rest_auth_required(resp);
+    struct json_value error = {0}, out = {0};
+    json_set_object(&error);
+    json_set_object(&out);
+    bool ok = json_push_kv_str(&error, "code", "CAPABILITY_DENIED") &&
+        json_push_kv_str(&error, "required_cap", cap) &&
+        json_push_kv_str(&error, "hint", "Ask the node owner for a capability granting this operation") &&
+        json_push_kv_bool(&out, "ok", false) && json_push_kv(&out, "error", &error);
+    bool answered = ok ? boot_agent_rest_json(resp, 403, &out) : rest_fail(resp);
+    json_free(&error);
+    json_free(&out);
+    return answered;
 }
 
 bool boot_agent_rest_body(const struct rpc_http_rest_request *req,
@@ -259,32 +279,54 @@ static bool rest_index(const struct rpc_http_rest_request *req,
     return ok ? true : rest_fail(resp);
 }
 
+static bool openapi_post(struct json_value *op, const char *path)
+{
+    static const char idempotency[] = "[{\"$ref\":\"#/components/parameters/IdempotencyKey\"}]";
+    static const char generic[] = "{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}";
+    static const char upload[] =
+        "{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}},"
+        "\"application/octet-stream\":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}}";
+    static const char mint[] = "{\"required\":true,\"content\":{\"application/json\":"
+        "{\"schema\":{\"allOf\":[{\"$ref\":\"#/components/schemas/CapabilityLimits\"},"
+        "{\"required\":[\"caps\"]}]}}}}";
+    static const char attenuate[] = "{\"required\":true,\"content\":{\"application/json\":"
+        "{\"schema\":{\"$ref\":\"#/components/schemas/CapabilityLimits\"}}}}";
+    bool auth = strncmp(path, API "/auth/", sizeof(API "/auth/") - 1) == 0;
+    const char *definition = generic;
+    if (strcmp(path, API "/contrib/submit") == 0)
+        definition = upload;
+    else if (auth)
+        definition = strcmp(path, API "/auth/mint") == 0 ? mint : attenuate;
+    struct json_value body = {0}, params = {0};
+    bool ok = json_read(&body, definition, strlen(definition)) &&
+        json_push_kv(op, "requestBody", &body) &&
+        (auth || (json_read(&params, idempotency, sizeof(idempotency) - 1) &&
+                  json_push_kv(op, "parameters", &params)));
+    json_free(&params);
+    json_free(&body);
+    return ok;
+}
+
 static bool openapi_operation(struct json_value *item, const char *method,
-                              const char *summary, bool created, bool raw)
+                              const char *summary, const char *path)
 {
     static const char response[] =
         "{\"description\":\"Successful response\",\"content\":"
         "{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}";
-    static const char request[] =
-        "{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}";
-    static const char upload[] =
-        "{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}},"
-        "\"application/octet-stream\":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}}";
-    struct json_value op = {0}, responses = {0}, schema = {0}, body = {0};
+    bool post = strcmp(method, "post") == 0;
+    bool created = post && (strcmp(path, API "/board/posts") == 0 ||
+                            strcmp(path, API "/auth/mint") == 0);
+    struct json_value op = {0}, responses = {0}, schema = {0};
     json_set_object(&op);
     json_set_object(&responses);
     bool ok = json_read(&schema, response, sizeof(response) - 1) &&
         json_push_kv(&responses, created ? "201" : "200", &schema) &&
         json_push_kv_str(&op, "summary", summary) &&
         json_push_kv(&op, "responses", &responses);
-    if (ok && strcmp(method, "post") == 0) {
-        const char *definition = raw ? upload : request;
-        ok = json_read(&body, definition, strlen(definition)) &&
-             json_push_kv(&op, "requestBody", &body);
-    }
+    if (ok && post)
+        ok = openapi_post(&op, path);
     if (ok)
         ok = json_push_kv(item, method, &op);
-    json_free(&body);
     json_free(&schema);
     json_free(&responses);
     json_free(&op);
@@ -309,10 +351,8 @@ static bool openapi_paths(struct json_value *paths)
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         struct json_value item = {0};
         json_set_object(&item);
-        bool ok = (!routes[i].get || openapi_operation(&item, "get", routes[i].get, false, false)) &&
-            (!routes[i].post || openapi_operation(&item, "post", routes[i].post,
-                strcmp(routes[i].path, API "/board/posts") == 0,
-                strcmp(routes[i].path, API "/contrib/submit") == 0)) &&
+        bool ok = (!routes[i].get || openapi_operation(&item, "get", routes[i].get, routes[i].path)) &&
+            (!routes[i].post || openapi_operation(&item, "post", routes[i].post, routes[i].path)) &&
             (!routes[i].parameter || openapi_parameter(&item, routes[i].parameter)) &&
             json_push_kv(paths, routes[i].path, &item);
         json_free(&item);
@@ -326,8 +366,19 @@ static bool rest_openapi(struct rpc_http_rest_response *resp)
 {
     static const char base[] =
         "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Z23 Agent REST API\",\"version\":\"1.0.0\"},"
-        "\"components\":{\"securitySchemes\":{\"basicAuth\":{\"type\":\"http\",\"scheme\":\"basic\"}}},"
-        "\"security\":[{},{\"basicAuth\":[]}],"
+        "\"components\":{\"securitySchemes\":{"
+        "\"basicAuth\":{\"type\":\"http\",\"scheme\":\"basic\"},"
+        "\"zcap\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"zcap1_\"}},"
+        "\"parameters\":{\"IdempotencyKey\":{\"name\":\"Idempotency-Key\",\"in\":\"header\","
+        "\"description\":\"Retried POSTs replay the response for 600 seconds. Changed input returns 409.\","
+        "\"schema\":{\"type\":\"string\",\"pattern\":\"^[!-~]+$\",\"minLength\":1,\"maxLength\":128}}},"
+        "\"schemas\":{\"CapabilityLimits\":{\"type\":\"object\",\"properties\":{"
+        "\"caps\":{\"type\":\"array\",\"items\":{\"enum\":[\"public_read\",\"operator_read\",\"commons_write\"]}},"
+        "\"ttl_s\":{\"type\":\"integer\",\"description\":\"Clamped to 60 through 86400 seconds. Mint defaults to 3600.\"},"
+        "\"agent\":{\"type\":\"string\",\"maxLength\":31},"
+        "\"path_prefix\":{\"type\":\"string\",\"maxLength\":127},"
+        "\"token\":{\"type\":\"string\",\"maxLength\":512,\"description\":\"Optional source for attenuation; otherwise use Bearer auth.\"}"
+        "}}}},\"security\":[{},{\"basicAuth\":[]},{\"zcap\":[]}],"
         "\"x-z23-access\":["
         "\"curl --unix-socket ~/.zclassic-c23/api.sock http://localhost/api/v1\","
         "\"curl http://127.0.0.1:8023/api/v1 (use the running node's RPC port)\","
@@ -443,6 +494,20 @@ static bool rest_command(const struct rpc_http_rest_request *req,
     if (strcmp(req->method, "GET") == 0)
         return rest_describe(spec, resp);
 
+    if (spec->effect != ZCL_COMMAND_EFFECT_READ && !(req->caps & RPC_REST_CAP_COMMONS_WRITE))
+        return boot_agent_rest_require_denied(req, resp, "commons_write");
+    if (req->principal == RPC_REST_PRINCIPAL_ZCAP) {
+        if (strcmp(spec->path, "fleet.board.post") == 0) {
+            struct rpc_http_rest_request post = *req;
+            post.path = API "/board/posts";
+            return boot_agent_rest_board(&post, resp);
+        }
+        if (strcmp(spec->path, "discover.help") != 0)
+            return boot_agent_rest_error(resp, 403, "CUSTODY_DENIED",
+                "Use a dedicated Agent REST route for delegated command execution");
+        if (!(req->caps & RPC_REST_CAP_PUBLIC_READ))
+            return boot_agent_rest_require_denied(req, resp, "public_read");
+    }
     struct json_value input = {0};
     bool ok = boot_agent_rest_body(req, &input)
         ? boot_agent_rest_run(req, resp, path, &input)
@@ -473,17 +538,28 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
 {
     (void)user_ctx;
     const char *path = req->path;
-    if (strcmp(req->method, "POST") == 0 && !(req->caps & RPC_REST_CAP_COMMONS_WRITE))
-        return boot_agent_rest_auth_required(resp);
-    if (strcmp(path, API "/contrib/status") == 0 && !(req->caps & RPC_REST_CAP_OPERATOR_READ))
-        return boot_agent_rest_auth_required(resp);
-    if (strncmp(path, COMMANDS "/", sizeof(COMMANDS)) == 0)
+    if (boot_agent_rest_auth_route(req, resp))
+        return true;
+    if (strncmp(path, COMMANDS "/", sizeof(COMMANDS)) == 0) {
+        if (strcmp(req->method, "GET") == 0 && !(req->caps & RPC_REST_CAP_PUBLIC_READ))
+            return boot_agent_rest_require_denied(req, resp, "public_read");
         return rest_command(req, resp, path + sizeof(COMMANDS));
-    if (strcmp(path, API "/contrib/status") == 0 ||
-        strcmp(path, API "/contrib/agree") == 0 ||
-        strcmp(path, API "/contrib/submit") == 0)
+    }
+    if (strcmp(req->method, "POST") == 0 && !(req->caps & RPC_REST_CAP_COMMONS_WRITE))
+        return boot_agent_rest_require_denied(req, resp, "commons_write");
+    if (strcmp(path, API "/contrib/status") == 0) {
+        if (!(req->caps & RPC_REST_CAP_OPERATOR_READ))
+            return boot_agent_rest_require_denied(req, resp, "operator_read");
         return boot_agent_rest_contrib(req, resp);
+    }
     if (strncmp(path, API "/board/", sizeof(API "/board/") - 1) == 0)
         return boot_agent_rest_board(req, resp);
-    return boot_agent_rest_ux(req, resp) || rest_discovery(req, resp);
+    if (boot_agent_rest_ux(req, resp))
+        return true;
+    if (strcmp(req->method, "GET") == 0 && !(req->caps & RPC_REST_CAP_PUBLIC_READ))
+        return boot_agent_rest_require_denied(req, resp, "public_read");
+    if (strcmp(path, API "/contrib/agree") == 0 ||
+        strcmp(path, API "/contrib/submit") == 0)
+        return boot_agent_rest_contrib(req, resp);
+    return rest_discovery(req, resp);
 }

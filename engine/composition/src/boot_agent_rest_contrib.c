@@ -184,7 +184,11 @@ static bool contrib_post(const struct rpc_http_rest_request *req,
         ok = boot_agent_rest_error(resp, 400, "BAD_JSON", "The request body must be a JSON object.");
     else {
         const struct json_value *encoded = submit ? json_get(&input, "bundle_base64") : NULL;
-        if (encoded)
+        if (req->principal == RPC_REST_PRINCIPAL_ZCAP &&
+            (submit ? !encoded : json_get(&input, "out") != NULL))
+            ok = boot_agent_rest_error(resp, 400, "LOCAL_PATH_DENIED",
+                "Upload bundle bytes and use the default grant location");
+        else if (encoded)
             ok = contrib_submit_base64(req, resp, &input, json_get_str(encoded));
         else
             ok = boot_agent_rest_run(req, resp, submit ? CONTRIB_SUBMIT : "fleet.contrib.agree",

@@ -12,6 +12,10 @@ bool boot_agent_rest_ux(const struct rpc_http_rest_request *req,
 bool boot_agent_rest_access(const struct rpc_http_rest_request *req,
                             struct json_value *out);
 bool boot_agent_rest_auth_required(struct rpc_http_rest_response *resp);
+bool boot_agent_rest_require_denied(const struct rpc_http_rest_request *req,
+    struct rpc_http_rest_response *resp, const char *cap);
+bool boot_agent_rest_auth_route(const struct rpc_http_rest_request *req,
+                                struct rpc_http_rest_response *resp);
 bool boot_agent_rest_board(const struct rpc_http_rest_request *req,
                            struct rpc_http_rest_response *resp);
 bool boot_agent_rest_contrib(const struct rpc_http_rest_request *req,

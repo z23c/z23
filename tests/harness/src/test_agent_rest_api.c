@@ -8,6 +8,8 @@
 #include "config/boot_agent_rest.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/directory_compat.h"
+#include "platform/time_compat.h"
+#include <stdatomic.h>
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 
@@ -226,6 +228,7 @@ static bool rest_board_list(const struct json_value *args, struct json_value *re
     return ok;
 }
 
+static atomic_uint board_post_calls;
 static bool rest_board_post(const struct json_value *args, struct json_value *result)
 {
     if (!rest_string(json_get(args, "scope"), "public") ||
@@ -251,7 +254,10 @@ static bool rest_board(const struct json_value *params, bool help, struct json_v
             json_read(result, "{\"posts\":[],\"more\":false}",
                       sizeof("{\"posts\":[],\"more\":false}") - 1);
     if (rest_string(op, "status")) return json_push_kv_int(result, "posts", 3);
-    if (rest_string(op, "post")) return rest_board_post(args, result);
+    if (rest_string(op, "post")) {
+        atomic_fetch_add(&board_post_calls, 1);
+        return rest_board_post(args, result);
+    }
     if (rest_string(op, "show") && rest_string(json_get(args, "id"), FLEET_ID))
         return json_read(result, "{\"ok\":true,\"scope\":\"fleet\",\"text\":\"private fixture\"}",
             sizeof("{\"ok\":true,\"scope\":\"fleet\",\"text\":\"private fixture\"}") - 1);
@@ -318,7 +324,7 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 17);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 19);
         ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
 
         ASSERT_EQ(rest_json(client, "GET", REST "/openapi.json", NULL), 200);
@@ -327,7 +333,12 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(strlen(client->body) < 256u * 1024u);
         const struct json_value *paths = json_get(&answer, "paths");
         ASSERT(json_get(paths, REST "/commands"));
-        ASSERT(json_get(paths, BOARD));
+        ASSERT(json_get(json_get(paths, REST "/auth/mint"), "post"));
+        ASSERT(json_get(json_get(paths, REST "/auth/attenuate"), "post"));
+        const struct json_value *post = json_get(json_get(paths, BOARD), "post");
+        ASSERT(json_size(json_get(post, "parameters")) == 1);
+        const struct json_value *schemes = json_get(json_get(&answer, "components"), "securitySchemes");
+        ASSERT(rest_string(json_get(json_get(schemes, "zcap"), "scheme"), "bearer"));
 
         ASSERT_EQ(rest_json(client, "GET", REST "/commands", NULL), 200);
         ASSERT(rest_parse(client, &answer));
@@ -557,6 +568,135 @@ static int rest_unix_routes(struct rest_client *client)
 }
 #endif
 
+#define AUTH_MINT REST "/auth/mint"
+#define AUTH_ATTENUATE REST "/auth/attenuate"
+#define POST_BODY "{\"room\":\"contrib\",\"text\":\"fixture post\"}"
+
+static void rest_set_bearer(struct rest_client *client, const char *token)
+{
+    snprintf(client->auth, sizeof(client->auth), "Authorization: Bearer %s\r\n", token);
+}
+
+static int rest_retry_routes(struct rest_client *client)
+{
+    int failures = 0;
+    unsigned count = atomic_load(&board_post_calls);
+    char first[512];
+    TEST_CASE("idempotency replays the original board reply and rejects conflicting input") {
+        client->extra_headers = "Idempotency-Key: fixture-post\r\n";
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 201);
+        ASSERT_EQ(atomic_load(&board_post_calls), count + 1);
+        ASSERT(strlen(client->body) < sizeof(first));
+        memcpy(first, client->body, strlen(client->body) + 1);
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 201);
+        ASSERT(strcmp(first, client->body) == 0);
+        ASSERT_EQ(atomic_load(&board_post_calls), count + 1);
+        ASSERT_EQ(rest_json(client, "POST", BOARD, "{}"), 409);
+        ASSERT(strstr(client->body, "IDEMPOTENCY_CONFLICT"));
+        client->extra_headers = "Idempotency-Key: bad key\r\n";
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 400);
+        ASSERT(strstr(client->body, "INVALID_IDEMPOTENCY_KEY"));
+        client->extra_headers = "Idempotency-Key: one\r\nidempotency-key: two\r\n";
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 413);
+        ASSERT(strstr(client->body, "INVALID_FRAMING"));
+        ASSERT_EQ(atomic_load(&board_post_calls), count + 1);
+    } TEST_END
+    client->extra_headers = NULL;
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int rest_cap_routes(struct rest_client *client)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    char path[108], token[RPC_HTTP_CAP_TOKEN_SIZE];
+    char saved[sizeof(client->auth)], narrowed[RPC_HTTP_CAP_TOKEN_SIZE];
+    memcpy(saved, client->auth, sizeof(saved));
+    TEST_CASE("Unix-only mint and TCP Bearer authentication with offline attenuation") {
+        ASSERT_EQ(rest_json(client, "POST", AUTH_MINT, "{}"), 403);
+        ASSERT(strstr(client->body, "PEERCRED_REQUIRED"));
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        ASSERT_EQ(rest_public(client, "POST", AUTH_MINT, "{\"caps\":[\"tx_intent\"]}"), 400);
+        ASSERT(strstr(client->body, "INVALID_CAP"));
+        ASSERT_EQ(rest_public(client, "POST", AUTH_MINT,
+            "{\"caps\":[\"public_read\",\"commons_write\"],\"ttl_s\":3600,"
+            "\"agent\":\"subagent-1\",\"path_prefix\":\"/api/v1/board\"}"), 201);
+        ASSERT(rest_parse(client, &answer));
+        const char *minted = json_get_str(json_get(&answer, "token"));
+        ASSERT(strncmp(minted, "zcap1_", 6) == 0 && strlen(minted) < sizeof(token));
+        memcpy(token, minted, strlen(minted) + 1);
+        rest_set_bearer(client, token);
+        ASSERT_EQ(rest_json(client, "POST", AUTH_MINT, "{}"), 403);
+        ASSERT(strstr(client->body, "PEERCRED_REQUIRED"));
+        client->unix_path = NULL;
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 201);
+        ASSERT(strstr(client->body, "\"principal\":\"zcap\""));
+        failures += rest_retry_routes(client);
+        ASSERT_EQ(rest_json(client, "GET", REST "/contrib/status", NULL), 403);
+        ASSERT(strstr(client->body, "CAPABILITY_DENIED"));
+        ASSERT_EQ(rest_json(client, "GET", REST "/boardroom", NULL), 403);
+        ASSERT_EQ(rest_json(client, "POST", AUTH_ATTENUATE, "{\"caps\":[\"public_read\"]}"), 200);
+        const struct rpc_http_cap limits = {.caps = RPC_REST_CAP_PUBLIC_READ};
+        ASSERT(rpc_http_cap_attenuate(token, &limits, RPC_HTTP_CAP_MASK, narrowed));
+        rest_set_bearer(client, narrowed);
+        ASSERT_EQ(rest_json(client, "GET", BOARD, NULL), 200);
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 403);
+        ASSERT(strstr(client->body, "\"required_cap\":\"commons_write\""));
+        client->unix_path = path;
+        ASSERT_EQ(rest_json(client, "POST", BOARD, POST_BODY), 403);
+        client->unix_path = NULL;
+        size_t last = strlen(narrowed) - 1;
+        narrowed[last] = narrowed[last] == 'a' ? 'b' : 'a';
+        rest_set_bearer(client, narrowed);
+        ASSERT_EQ(rest_json(client, "GET", BOARD, NULL), 401);
+        ASSERT(strstr(client->body, "UNAUTHORIZED"));
+    } TEST_END
+    memcpy(client->auth, saved, sizeof(saved));
+    client->unix_path = NULL;
+    json_cleanse_strings(&answer);
+    json_free(&answer);
+    memory_cleanse(token, sizeof(token));
+    memory_cleanse(narrowed, sizeof(narrowed));
+    memory_cleanse(saved, sizeof(saved));
+    return failures;
+}
+#endif
+
+static int rest_cap_attenuation(struct rest_client *client)
+{
+    int failures = 0;
+    char token[RPC_HTTP_CAP_TOKEN_SIZE], body[768], saved[sizeof(client->auth)];
+    memcpy(saved, client->auth, sizeof(saved));
+    const struct rpc_http_cap expired = {.caps = RPC_REST_CAP_PUBLIC_READ, .expires_at = 1};
+    const struct rpc_http_cap cap = {
+        .caps = RPC_REST_CAP_PUBLIC_READ, .expires_at = platform_time_wall_unix() + 120,
+    };
+    TEST_CASE("HTTP attenuation verifies authentic tokens and expired Bearers fail closed") {
+        ASSERT(rpc_http_cap_mint(&expired, token));
+        rest_set_bearer(client, token);
+        ASSERT_EQ(rest_json(client, "GET", BOARD, NULL), 401);
+        ASSERT(strstr(client->body, "UNAUTHORIZED"));
+        ASSERT(rpc_http_cap_mint(&cap, token));
+        snprintf(body, sizeof(body), "{\"token\":\"%s\",\"path_prefix\":\"/api/v1/board\"}", token);
+        client->extra_headers = "Idempotency-Key: no-auth-cache\r\n";
+        ASSERT_EQ(rest_public(client, "POST", AUTH_ATTENUATE, body), 200);
+        rest_set_bearer(client, token);
+        ASSERT_EQ(rest_json(client, "POST", AUTH_ATTENUATE, "{\"agent\":\"helper\"}"), 200);
+        ASSERT_EQ(rest_json(client, "POST", AUTH_ATTENUATE, "{\"caps\":[\"commons_write\"]}"), 400);
+        ASSERT(strstr(client->body, "INVALID_CAVEAT"));
+        ASSERT_EQ(rest_json(client, "GET", REST "/contrib/status", NULL), 403);
+        ASSERT(strstr(client->body, "\"required_cap\":\"operator_read\""));
+    } TEST_END
+    memcpy(client->auth, saved, sizeof(saved));
+    client->extra_headers = NULL;
+    memory_cleanse(saved, sizeof(saved));
+    memory_cleanse(token, sizeof(token));
+    memory_cleanse(body, sizeof(body));
+    return failures;
+}
+
 int test_agent_rest_api(void)
 {
     int failures = rest_loopback();
@@ -612,8 +752,11 @@ int test_agent_rest_api(void)
         failures += rest_browser_guards(&client);
 #if !defined(_WIN32)
         failures += rest_unix_routes(&client);
+        failures += rest_cap_routes(&client);
 #endif
         failures += rest_command_routes(&client);
+        failures += rest_retry_routes(&client);
+        failures += rest_cap_attenuation(&client);
         failures += rest_board_routes(&client);
         failures += rest_contrib_routes(&client, dir);
     } TEST_END

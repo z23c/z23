@@ -17,6 +17,7 @@ enum rpc_rest_principal {
     RPC_REST_PRINCIPAL_PUBLIC = 0,
     RPC_REST_PRINCIPAL_PEERCRED,
     RPC_REST_PRINCIPAL_LEGACY_COOKIE,
+    RPC_REST_PRINCIPAL_ZCAP,
 };
 
 #define RPC_REST_CAP_PUBLIC_READ   (1ULL << 0)
@@ -24,6 +25,26 @@ enum rpc_rest_principal {
 #define RPC_REST_CAP_COMMONS_WRITE (1ULL << 2)
 #define RPC_REST_CAP_TX_INTENT     (1ULL << 3)
 /* REST never grants ambient custody signing. */
+#define RPC_REST_ZCAP_CAPS (RPC_REST_CAP_PUBLIC_READ | RPC_REST_CAP_OPERATOR_READ | RPC_REST_CAP_COMMONS_WRITE)
+#define RPC_HTTP_CAP_TOKEN_SIZE 513
+
+struct rpc_http_cap {
+    uint64_t caps;
+    int64_t expires_at;
+    char agent_id[32];
+    char path_prefix[128];
+};
+
+enum rpc_http_cap_field {
+    RPC_HTTP_CAP_MASK = 1, RPC_HTTP_CAP_EXP = 2,
+    RPC_HTTP_CAP_AGENT = 4, RPC_HTTP_CAP_PATH = 8,
+};
+
+bool rpc_http_cap_mint(const struct rpc_http_cap *cap, char out[RPC_HTTP_CAP_TOKEN_SIZE]);
+bool rpc_http_cap_attenuate(const char *token, const struct rpc_http_cap *limits,
+                           unsigned fields, char out[RPC_HTTP_CAP_TOKEN_SIZE]);
+bool rpc_http_cap_verify(const char *token, int64_t now, struct rpc_http_cap *cap);
+bool rpc_http_cap_path_matches(const char *prefix, const char *path);
 
 bool rpc_http_unix_socket_path(char *out, size_t cap);
 
@@ -40,6 +61,9 @@ struct rpc_http_rest_request {
     const struct rpc_table *rpc_table;
     const char *datadir;
     enum rpc_rest_principal principal;
+    char agent_id[32];
+    char path_prefix[128];
+    const char *bearer_token; /* Borrowed, only on the attenuation route. */
     uint64_t caps;
     uint32_t peer_uid;
     uint32_t peer_pid;

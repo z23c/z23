@@ -3,6 +3,7 @@
 
 #include "httpserver_request.h"
 #include "httpserver_auth.h"
+#include "platform/time_compat.h"
 #include "support/cleanse.h"
 #include "util/safe_alloc.h"
 #include "util/trace.h"
@@ -28,7 +29,11 @@ struct rest_headers {
     size_t length;
     bool seen_length;
     unsigned seen_fields;
-    char auth[512];
+    char auth[4096];
+    bool accept_key;
+    bool seen_key;
+    bool invalid_key;
+    char key[129];
     char type[256];
     char title[4096];
     char card[4096];
@@ -52,6 +57,24 @@ static void rest_refuse(struct rpc_conn *conn, int status, const char *reason,
 }
 
 /* Field values borrow the line only until the next read. */
+static bool rest_key_store(struct rest_headers *headers, const char *value, size_t len)
+{
+    if (!headers->accept_key)
+        return true;
+    if (headers->seen_key)
+        return false;
+    headers->seen_key = true;
+    headers->invalid_key = !len || len >= sizeof(headers->key);
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char byte = (unsigned char)value[i];
+        if (byte < 0x21 || byte > 0x7e)
+            headers->invalid_key = true;
+    }
+    if (!headers->invalid_key)
+        memcpy(headers->key, value, len + 1);
+    return true;
+}
+
 static bool rest_header_store(struct rest_headers *headers, char *line)
 {
     if (!rpc_http_field_line_valid(line))
@@ -72,6 +95,9 @@ static bool rest_header_store(struct rest_headers *headers, char *line)
     }
     if (strcasecmp(line, "Transfer-Encoding") == 0)
         return false;
+
+    if (strcasecmp(line, "Idempotency-Key") == 0)
+        return rest_key_store(headers, value, len);
 
     const struct { const char *name; char *dest; size_t capacity; } fields[] = {
         {"Authorization", headers->auth, sizeof(headers->auth)},
@@ -120,7 +146,6 @@ static bool rest_authenticate(struct rpc_conn *conn,
 {
     bool ok = context->rest_auth_configured && headers->auth[0] &&
               rpc_http_auth_check(headers->auth);
-    memory_cleanse(headers->auth, sizeof(headers->auth));
     if (!ok) {
         if (context->middleware)
             rpc_http_middleware_record_auth_fail(context->middleware, peer);
@@ -189,12 +214,60 @@ static bool rest_public_read(const char *path)
     return false;
 }
 
+static bool rest_mint_route(const char *path)
+{
+    return strcmp(path, "/api/v1/auth/mint") == 0;
+}
+
+static bool rest_auth_route(const char *path)
+{
+    return rest_mint_route(path) ||
+           strcmp(path, "/api/v1/auth/attenuate") == 0;
+}
+
+static bool rest_bearer(struct rpc_conn *conn,
+                        const struct rpc_http_request_context *context,
+                        struct rpc_http_peer_key peer, const char *token,
+                        struct rpc_http_rest_request *req)
+{
+    struct rpc_http_cap cap;
+    if (!rpc_http_cap_verify(token, platform_time_wall_unix(), &cap)) {
+        if (context->middleware)
+            rpc_http_middleware_record_auth_fail(context->middleware, peer);
+        rest_refuse(conn, 401, "Unauthorized", "UNAUTHORIZED",
+                    "Use a valid, unexpired zcap1_ Bearer capability");
+        return false;
+    }
+    if (context->middleware)
+        rpc_http_middleware_record_success(context->middleware, peer);
+    if (!rest_auth_route(req->path) && !rpc_http_cap_path_matches(cap.path_prefix, req->path)) {
+        static const char body[] =
+            "{\"ok\":false,\"error\":{\"code\":\"CAPABILITY_DENIED\",\""
+            "required_cap\":\"path_prefix\",\"hint\":\"Use a capability scoped to this route\"}}";
+        rpc_conn_send_response_with_type(conn, 403, "Forbidden", REST_JSON, body, sizeof(body) - 1);
+        return false;
+    }
+    req->principal = RPC_REST_PRINCIPAL_ZCAP;
+    req->caps = cap.caps;
+    memcpy(req->agent_id, cap.agent_id, sizeof(req->agent_id));
+    memcpy(req->path_prefix, cap.path_prefix, sizeof(req->path_prefix));
+    if (strcmp(req->path, "/api/v1/auth/attenuate") == 0)
+        req->bearer_token = token;
+    return true;
+}
+
 static bool rest_authorize(struct rpc_conn *conn,
                             const struct rpc_http_request_context *context,
                             struct rpc_http_peer_key peer, struct rest_headers *headers,
                             struct rpc_http_rest_request *req)
 {
+    if (strncasecmp(headers->auth, "Bearer", 6) == 0) {
+        const char *token = headers->auth[6] == ' ' ? headers->auth + 7 : "";
+        return rest_bearer(conn, context, peer, token, req);
+    }
     if (conn->peercred_verified) {
+        if (rest_mint_route(req->path) && (headers->seen_fields & REST_AUTH))
+            return true;
         req->principal = RPC_REST_PRINCIPAL_PEERCRED;
         req->caps = REST_OPERATOR_CAPS;
         return true;
@@ -206,6 +279,8 @@ static bool rest_authorize(struct rpc_conn *conn,
         req->caps = REST_OPERATOR_CAPS;
         return true;
     }
+    if (rest_auth_route(req->path))
+        return true;
     if (strcmp(req->method, "GET") == 0 && rest_public_read(req->path)) {
         req->caps = RPC_REST_CAP_PUBLIC_READ;
         return true;
@@ -243,27 +318,57 @@ static bool rest_admit(struct rpc_conn *conn,
                     "Use GET or POST");
         return false;
     }
+    if (headers->invalid_key) {
+        rest_refuse(conn, 400, "Bad Request", "INVALID_IDEMPOTENCY_KEY",
+                    "Use 1 to 128 visible ASCII characters without whitespace");
+        return false;
+    }
     return conn->peercred_verified || rest_tcp_guard(conn, headers, version);
+}
+
+static void rest_response_fallback(struct rpc_http_rest_response *resp, bool handled)
+{
+    static char missing[] = "{\"ok\":false,\"error\":{\"code\":\"NOT_FOUND\",\""
+        "message\":\"REST route not found\"}}";
+    static char failed[] = "{\"ok\":false,\"error\":{\"code\":\"RESPONSE_FAILED\",\""
+        "message\":\"Could not construct REST response\"}}";
+    resp->status_code = handled ? 500 : 404;
+    resp->status_text = handled ? "Internal Server Error" : "Not Found";
+    resp->body = handled ? failed : missing;
+    resp->body_len = handled ? sizeof(failed) - 1 : sizeof(missing) - 1;
 }
 
 static void rest_invoke(struct rpc_conn *conn,
                         const struct rpc_http_request_context *context,
-                        const struct rpc_http_rest_request *req)
+                        const struct rpc_http_rest_request *req, const char *key)
 {
     struct rpc_http_rest_response resp = {0};
-    if (!context->rest_handler ||
-        !context->rest_handler(req, &resp, context->rest_ctx)) {
-        rest_refuse(conn, 404, "Not Found", "NOT_FOUND", "REST route not found");
-    } else if (!resp.body) {
-        rest_refuse(conn, 500, "Internal Server Error", "RESPONSE_FAILED",
-                    "Could not construct REST response");
-    } else {
-        rpc_conn_send_response_with_type(conn, resp.status_code, resp.status_text,
-            resp.content_type ? resp.content_type : REST_JSON, resp.body, resp.body_len);
+    size_t slot = SIZE_MAX;
+    int replay = *key && !rest_auth_route(req->path)
+        ? rpc_http_idempotency_begin(req, key, &resp, &slot) : 0;
+    if (replay == 409) {
+        rest_refuse(conn, 409, "Conflict", "IDEMPOTENCY_CONFLICT",
+                    "This key already identifies a different request");
+        return;
     }
-    if (resp.body) {
-        memory_cleanse(resp.body, resp.body_len);
-        free(resp.body);
+    if (replay == 503) {
+        rest_refuse(conn, 503, "Service Unavailable", "IDEMPOTENCY_UNAVAILABLE",
+                    "The retry cache is full or this request cannot be replayed yet");
+        return;
+    }
+    bool handled = replay == 200 || (context->rest_handler &&
+        context->rest_handler(req, &resp, context->rest_ctx));
+    char *owned = resp.body;
+    size_t owned_len = resp.body_len;
+    if (!handled || !resp.body)
+        rest_response_fallback(&resp, handled);
+    if (slot != SIZE_MAX)
+        rpc_http_idempotency_finish(slot, &resp);
+    rpc_conn_send_response_with_type(conn, resp.status_code, resp.status_text,
+        resp.content_type ? resp.content_type : REST_JSON, resp.body, resp.body_len);
+    if (owned) {
+        memory_cleanse(owned, owned_len);
+        free(owned);
     }
 }
 
@@ -291,7 +396,7 @@ void rpc_http_rest_dispatch(
     struct rpc_http_peer_key peer, const char *method, char *path,
     const char *version, int tmo_slot, struct trace_span *span)
 {
-    struct rest_headers headers = {0};
+    struct rest_headers headers = {.accept_key = strcmp(method, "POST") == 0};
     bool admitted = rest_admit(conn, context, peer, method, version, &headers);
     if (!admitted || strlen(path) == 1023) {
         memory_cleanse(headers.auth, sizeof(headers.auth));
@@ -320,20 +425,23 @@ void rpc_http_rest_dispatch(
         .via_unix_socket = conn->is_unix_socket,
         .unix_socket_path = socket_path,
     };
-    bool authorized = rest_authorize(conn, context, peer, &headers, &req);
-    memory_cleanse(headers.auth, sizeof(headers.auth));
-    if (!authorized)
+    if (!rest_authorize(conn, context, peer, &headers, &req)) {
+        memory_cleanse(headers.auth, sizeof(headers.auth));
         return;
+    }
     size_t len = strcmp(method, "POST") == 0 ? headers.length : 0;
     char *body = len ? rest_read_body(conn, len) : NULL;
-    if (len && !body)
+    if (len && !body) {
+        memory_cleanse(headers.auth, sizeof(headers.auth));
         return;
+    }
     req.body = body ? body : "";
     req.body_len = len;
     if (tmo_slot >= 0)
         rpc_timeout_set_method(context->timeout, tmo_slot, path);
     trace_attr_str(span, "method", path);
-    rest_invoke(conn, context, &req);
+    rest_invoke(conn, context, &req, headers.key);
+    memory_cleanse(headers.auth, sizeof(headers.auth));
     if (body) {
         memory_cleanse(body, len);
         free(body);

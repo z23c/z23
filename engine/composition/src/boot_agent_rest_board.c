@@ -90,8 +90,14 @@ static bool board_reply(const struct rpc_http_rest_request *req,
     struct json_value result;
     json_init(&result);
     int status = board_rpc(req, input, &result);
-    bool answered = status == 200 ? boot_agent_rest_json(resp, success, &result)
-                                  : board_error(resp, status, &result);
+    bool answered;
+    if (status != 200)
+        answered = board_error(resp, status, &result);
+    else if (success == 201 && req->principal == RPC_REST_PRINCIPAL_ZCAP &&
+             !json_push_kv_str(&result, "principal", "zcap"))
+        answered = boot_agent_rest_error(resp, 500, "RESPONSE_FAILED", "Could not label board response");
+    else
+        answered = boot_agent_rest_json(resp, success, &result);
     json_free(&result);
     return answered;
 }
@@ -209,6 +215,15 @@ static bool board_post(const struct rpc_http_rest_request *req,
     json_init(&input);
     json_set_object(&input);
     bool valid = boot_agent_rest_body(req, &body) && board_post_fields(&body, &input);
+    if (valid && req->agent_id[0]) {
+        struct json_value *agent = json_get_mut(&input, "agent");
+        if (agent) {
+            json_set_str(agent, req->agent_id);
+            valid = agent->type == JSON_STR;
+        } else {
+            valid = json_push_kv_str(&input, "agent", req->agent_id);
+        }
+    }
     bool answered = valid ? board_reply(req, resp, &input, 201)
         : boot_agent_rest_error(resp, 400, "BAD_BODY", "Expected valid board post fields and nonempty text");
     json_free(&input);
@@ -263,7 +278,7 @@ static bool board_exact(const struct rpc_http_rest_request *req,
         answered = board_error(resp, status, &result);
     else if (!(req->caps & RPC_REST_CAP_OPERATOR_READ) &&
              strcmp(json_get_str(json_get(&result, "scope")), "public") != 0)
-        answered = boot_agent_rest_auth_required(resp);
+        answered = boot_agent_rest_require_denied(req, resp, "operator_read");
     else if (!board_visible(view, &result))
         answered = board_missing(resp);
     else
@@ -396,6 +411,17 @@ static bool board_status(const struct rpc_http_rest_request *req,
     return answered;
 }
 
+static bool board_read_denied(const struct rpc_http_rest_request *req,
+                              struct rpc_http_rest_response *resp, const struct json_value *query)
+{
+    const struct json_value *scope = json_get(query, "scope");
+    if (scope && strcmp(json_get_str(scope), "public") != 0)
+        return !(req->caps & RPC_REST_CAP_OPERATOR_READ) &&
+            boot_agent_rest_require_denied(req, resp, "operator_read");
+    return !(req->caps & RPC_REST_CAP_PUBLIC_READ) &&
+        boot_agent_rest_require_denied(req, resp, "public_read");
+}
+
 bool boot_agent_rest_board(const struct rpc_http_rest_request *req,
                            struct rpc_http_rest_response *resp)
 {
@@ -408,18 +434,20 @@ bool boot_agent_rest_board(const struct rpc_http_rest_request *req,
         return board_post(req, resp);
     if (strcmp(req->method, "GET"))
         return boot_agent_rest_error(resp, 405, "METHOD_NOT_ALLOWED", "Unsupported method for this board route");
-    if (status)
-        return req->caps & RPC_REST_CAP_OPERATOR_READ ? board_status(req, resp)
-                                                    : board_public_status(req, resp);
+    if (status) {
+        if (req->caps & RPC_REST_CAP_OPERATOR_READ)
+            return board_status(req, resp);
+        return req->caps & RPC_REST_CAP_PUBLIC_READ ? board_public_status(req, resp)
+            : boot_agent_rest_require_denied(req, resp, "public_read");
+    }
     struct json_value query;
     json_init(&query);
     bool valid = boot_agent_rest_query(req->query, &query);
     bool answered;
     if (!valid)
         answered = boot_agent_rest_error(resp, 400, "BAD_QUERY", "Invalid board query string");
-    else if (!(req->caps & RPC_REST_CAP_OPERATOR_READ) && json_get(&query, "scope") &&
-             strcmp(json_get_str(json_get(&query, "scope")), "public") != 0)
-        answered = boot_agent_rest_auth_required(resp);
+    else if (board_read_denied(req, resp, &query))
+        answered = true;
     else if (posts)
         answered = board_list(req, resp, &query);
     else
