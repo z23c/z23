@@ -26,6 +26,7 @@ struct gui_ui *gui_ui_new(struct gui_tree *tree)
     ui->scale = 1.0f;
     ui->win_focused = true;
     ui->layout_dirty = true;
+    for (size_t i = 0; i < 4; i++) ui->tables_st[i].hover = -1;
     return ui;
 }
 
@@ -410,23 +411,149 @@ static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_act
     return k == GUI_KEY_ENTER && fire_default(ui, out);
 }
 
+static struct gui_node *scroll_node(struct gui_ui *ui, uint8_t slot)
+{
+    int at;
+    struct gui_node *n;
+    if (!slot || slot > GUI_MAX_SCROLLS || !ui->scrolls[slot - 1].id[0]) return NULL;
+    at = gui_tree_find(ui->tree, ui->scrolls[slot - 1].id);
+    if (at < 0) return NULL;
+    n = &ui->tree->nodes[at];
+    return gui_node_scrolls(n) ? n : NULL;
+}
+
+static void scroll_mark(struct gui_ui *ui, uint8_t slot)
+{
+    struct gui_node *n = scroll_node(ui, slot);
+    struct gui_rect track, thumb;
+    if (n && gui_ui_scroll_bar(ui, n, &track, &thumb)) gui_ui_mark_rect(ui, track);
+}
+
+static void scroll_hot_set(struct gui_ui *ui, uint8_t slot)
+{
+    uint8_t old = ui->scroll_hot;
+    if (slot == old) return;
+    ui->scroll_hot = slot;
+    scroll_mark(ui, old);
+    scroll_mark(ui, slot);
+}
+
+static uint8_t scroll_at(struct gui_ui *ui, int32_t x, int32_t y, struct gui_rect *thumb_out)
+{
+    const struct gui_tree *t = ui->tree;
+    int dialog = open_dialog(t);
+    uint8_t found = 0;
+    for (uint16_t i = 0; i < t->count; i++) {
+        const struct gui_node *n = &t->nodes[i];
+        struct gui_rect track, thumb;
+        struct gui_scroll_state *s;
+        if (!gui_node_scrolls(n) || !guisp_available(t, i, dialog)) continue;
+        if (!gui_ui_scroll_bar(ui, n, &track, &thumb) || !gui_rect_contains(track, x, y)) continue;
+        if (!guisp_pointer_path(t, i, x, y)) continue;
+        s = gui_ui_scroll_find(ui, n->id);
+        found = s ? (uint8_t)((s - ui->scrolls) + 1) : 0;
+        if (thumb_out) *thumb_out = thumb;
+    }
+    return found;
+}
+
+static int32_t scroll_grab_for(struct gui_rect thumb, int32_t y)
+{
+    int32_t grab = y - thumb.y;
+    if (grab < 0 || grab >= thumb.h) return thumb.h / 2;
+    return grab;
+}
+
+static bool scroll_press(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    struct gui_rect thumb;
+    struct gui_node *n;
+    uint8_t slot = scroll_at(ui, x, y, &thumb);
+    if (!slot) return false;
+    n = scroll_node(ui, slot);
+    ui->scroll_drag = slot;
+    ui->scroll_grab = scroll_grab_for(thumb, y);
+    scroll_hot_set(ui, slot);
+    if (n) gui_ui_scroll_place(ui, n, y, ui->scroll_grab);
+    gui_ui_table_pointer(ui, NULL, -1);
+    return true;
+}
+
+static void scroll_release(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    uint8_t slot = ui->scroll_drag;
+    ui->scroll_drag = 0;
+    scroll_hot_set(ui, x < 0 && y < 0 ? 0 : scroll_at(ui, x, y, NULL));
+    scroll_mark(ui, slot);
+}
+
+static bool scroll_capture(struct gui_ui *ui, const struct gui_event *ev)
+{
+    struct gui_node *n;
+    if (!ui->scroll_drag) return false;
+    if (ev->type == GUI_EV_FOCUS && !ev->focus.gained) {
+        ui->scroll_drag = 0;
+        return false;
+    }
+    if (ev->type == GUI_EV_MOUSE_BUTTON && ev->button.button == 1 && !ev->button.down) {
+        scroll_release(ui, ev->button.x, ev->button.y);
+        return true;
+    }
+    if (ev->type != GUI_EV_MOUSE_MOVE || (ev->move.x < 0 && ev->move.y < 0))
+        return ev->type == GUI_EV_MOUSE_MOVE;
+    n = scroll_node(ui, ui->scroll_drag);
+    if (n) gui_ui_scroll_place(ui, n, ev->move.y, ui->scroll_grab);
+    return true;
+}
+
+static void scroll_hover(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    if (ui->scroll_drag) return;
+    scroll_hot_set(ui, x < 0 && y < 0 ? 0 : scroll_at(ui, x, y, NULL));
+}
+
+static void hover_mark(struct gui_ui *ui, const char *id)
+{
+    int at = id[0] ? gui_tree_find(ui->tree, id) : -1;
+    if (at < 0 || ui->tree->nodes[at].kind == GUI_TABLE) return;
+    gui_ui_mark_rect(ui, ui->tree->nodes[at].frame);
+}
+
 static void update_hover(struct gui_ui *ui, int32_t x, int32_t y)
 {
+    int h;
+    const char *id;
     ui->last_mx = x;
     ui->last_my = y;
-    int h = hit_test(ui, x, y, false);
-    const char *id = h >= 0 ? ui->tree->nodes[h].id : "";
-    if (strcmp(id, ui->hover)) {
-        gui_ui_mark_node(ui, ui->hover);
-        snprintf(ui->hover, sizeof(ui->hover), "%s", id);
-        gui_ui_mark_node(ui, id);
+    h = ui->scroll_hot || ui->scroll_drag ? -1 : hit_test(ui, x, y, false);
+    id = h >= 0 ? ui->tree->nodes[h].id : "";
+    if (!strcmp(id, ui->hover)) return;
+    hover_mark(ui, ui->hover);
+    snprintf(ui->hover, sizeof(ui->hover), "%s", id);
+    hover_mark(ui, id);
+}
+
+static void table_pointer_at(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    int h;
+    if (ui->scroll_hot || (x < 0 && y < 0)) {
+        gui_ui_table_pointer(ui, NULL, -1);
+        return;
     }
+    h = hit_test(ui, x, y, false);
+    if (h >= 0 && ui->tree->nodes[h].kind == GUI_TABLE)
+        gui_ui_table_pointer(ui, ui->tree->nodes[h].id,
+                             gui_ui_table_row_at(ui, &ui->tree->nodes[h], x, y));
+    else gui_ui_table_pointer(ui, NULL, -1);
 }
 
 static void on_move(struct gui_ui *ui, int32_t x, int32_t y)
 {
+    int p;
+    scroll_hover(ui, x, y);
     update_hover(ui, x, y);
-    int p = gui_tree_find(ui->tree, ui->pressed);
+    table_pointer_at(ui, x, y);
+    p = gui_tree_find(ui->tree, ui->pressed);
     if (p >= 0 && ui->tree->nodes[p].kind == GUI_INPUT)
         gui_ui_input_click(ui, &ui->tree->nodes[p], x, true);
 }
@@ -501,12 +628,30 @@ static bool on_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_
     if (ev->button.button == 2) return on_right_button(ui, ev, out);
     if (ev->button.button != 1) return false;
     int h = hit_test(ui, ev->button.x, ev->button.y, false);
-    if (ev->button.down) return guisp_primary_down(ui, ev, out, h);
+    if (ev->button.down) {
+        if (scroll_press(ui, ev->button.x, ev->button.y)) return false;
+        return guisp_primary_down(ui, ev, out, h);
+    }
     int p = gui_tree_find(ui->tree, ui->pressed);
     ui->pressed[0] = 0;
     if (p < 0) return false;
     gui_ui_mark_rect(ui, ui->tree->nodes[p].frame);
     return h == p && ui->tree->nodes[p].kind == GUI_BUTTON && fire(&ui->tree->nodes[p], out);
+}
+
+static void pointer_release(struct gui_ui *ui)
+{
+    if (ui->pressed[0]) {
+        gui_ui_mark_node(ui, ui->pressed);
+        ui->pressed[0] = 0;
+    }
+    if (ui->hover[0]) {
+        gui_ui_mark_node(ui, ui->hover);
+        ui->hover[0] = 0;
+    }
+    ui->scroll_drag = 0;
+    scroll_hot_set(ui, 0);
+    gui_ui_table_pointer(ui, NULL, -1);
 }
 
 static bool guisp_text_event(struct gui_ui *ui, const struct gui_event *ev)
@@ -524,6 +669,7 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
     out->row = -1;
     if (ui->layout_dirty) gui_ui_layout(ui, ui->w, ui->h);
     if (guisp_capture_event(ui, ev)) return false;
+    if (scroll_capture(ui, ev)) return false;
     switch (ev->type) {
     case GUI_EV_KEY: return on_key(ui, ev, out);
     case GUI_EV_TEXT: return guisp_text_event(ui, ev);
@@ -532,16 +678,7 @@ bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_acti
     case GUI_EV_MOUSE_WHEEL: on_wheel(ui, ev); return false;
     case GUI_EV_FOCUS:
         ui->win_focused = ev->focus.gained;
-        if (!ev->focus.gained) {
-            if (ui->pressed[0]) {
-                gui_ui_mark_node(ui, ui->pressed);
-                ui->pressed[0] = 0;
-            }
-            if (ui->hover[0]) {
-                gui_ui_mark_node(ui, ui->hover);
-                ui->hover[0] = 0;
-            }
-        }
+        if (!ev->focus.gained) pointer_release(ui);
         gui_ui_mark_node(ui, ui->focus);
         return false;
     default: return false;

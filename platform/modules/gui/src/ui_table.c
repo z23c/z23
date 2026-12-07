@@ -124,6 +124,7 @@ struct gui_table_state *gui_ui_table_find(struct gui_ui *ui, const char *id)
     snprintf(free_slot->id, sizeof(free_slot->id), "%s", id);
     free_slot->selected = -1;
     free_slot->sort_col = -1;
+    free_slot->hover = -1;
     return free_slot;
 }
 
@@ -343,6 +344,46 @@ static bool table_contains(const struct gui_node *n, int32_t x, int32_t y)
            (int64_t)y < (int64_t)n->frame.y + n->frame.h;
 }
 
+static void table_hover_mark(struct gui_ui *ui, const char *id, int64_t row)
+{
+    int at;
+    struct gui_rect r;
+    if (row < 0 || !id || !id[0]) return;
+    at = gui_tree_find(ui->tree, id);
+    if (at < 0) return;
+    if (gui_ui_table_row_rect(ui, &ui->tree->nodes[at], row, &r)) gui_ui_mark_rect(ui, r);
+}
+
+void gui_ui_table_pointer(struct gui_ui *ui, const char *id, int64_t row)
+{
+    for (size_t i = 0; i < 4; i++) {
+        struct gui_table_state *st = &ui->tables_st[i];
+        int64_t next = id && st->id[0] && !strcmp(st->id, id) ? row : (int64_t)-1;
+        if (st->hover == next) continue;
+        table_hover_mark(ui, st->id, st->hover);
+        table_hover_mark(ui, st->id, next);
+        st->hover = next;
+    }
+}
+
+int64_t gui_ui_table_row_at(struct gui_ui *ui, struct gui_node *n, int32_t x, int32_t y)
+{
+    const struct gui_table_source *src;
+    struct gui_table_state *st;
+    int64_t hh, rows, scroll, offset;
+    if (!table_valid(ui, n) || !table_contains(n, x, y)) return -1;
+    src = gui_ui_source(ui, n->bind);
+    st = gui_ui_table_find(ui, n->id);
+    if (!src || !st) return -1;
+    hh = head_h(ui);
+    if ((int64_t)y < (int64_t)n->frame.y + hh) return -1;
+    rows = source_rows(src);
+    scroll = bounded_scroll(st->scroll, rows);
+    offset = ((int64_t)y - n->frame.y - hh) / row_h(ui);
+    if (offset >= rows - scroll) return -1;
+    return scroll + offset;
+}
+
 static void sort_at(struct gui_ui *ui, struct gui_node *n,
                     const struct gui_table_source *src, struct gui_table_state *st, int32_t x)
 {
@@ -489,6 +530,7 @@ static void paint_rows(struct gui_ui *ui, struct gui_surface *s, const struct gu
         g.rr = rect64((int64_t)n->frame.x + 1, (int64_t)n->frame.y + head_h(ui) + r * rh, (int64_t)n->frame.w - 2, (int64_t)rh);
         g.selected = row == st->selected;
         if (g.selected) gui_fill_rect(s, g.rr, RGB(0x24, 0x30, 0x47));
+        else if (row == st->hover) gui_fill_rect(s, g.rr, RGB(0x26, 0x29, 0x30));
         for (uint8_t c = 0; c < n->ncols; c++) {
             g.x = cx[c];
             g.w = cw[c];

@@ -119,6 +119,8 @@ struct zw_locate_report {
     size_t ntried;
 };
 bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep);
+/* Default zclassicd datadir has a readable .cookie. File check only. */
+bool zw_zclassicd_local_present(void);
 size_t zw_z23_candidates(const struct zw_options *o, char dirs[6][ZW_PATH]);
 bool zw_endpoint_matches(const struct zw_endpoint *ep, enum zw_profile profile, uint16_t port, const char *datadir);
 size_t zw_hex_span(const char *s);
@@ -559,7 +561,7 @@ struct zw_model {
     uint32_t generation;
     bool owner_interactive;
     bool names_failed;
-    bool have_chain, have_net, have_wallet, have_info, wallet_cached;
+    bool have_chain, have_net, have_wallet, have_info, wallet_cached, local_zclassicd;
     struct zw_chain chain;
     struct zw_net net;
     struct zw_info info;
@@ -665,6 +667,7 @@ void zw_button_height(struct gui_tree *t, const char *id, enum gui_style style,
 void zw_text_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *text);
 void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *binding);
 void zw_publish_text(struct gui_ui *ui, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+bool zw_local_switch_visible(const struct zw_model *m);
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_send_build(struct gui_tree *t, const struct zw_model *m);

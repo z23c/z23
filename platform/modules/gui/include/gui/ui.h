@@ -191,7 +191,7 @@ struct gui_input_state {
 
 struct gui_table_state {
     char id[GUI_ID_MAX];
-    int64_t scroll, selected;
+    int64_t scroll, selected, hover; /* hover -1 = no row */
     int32_t sort_col;
     bool sort_desc;
     int64_t wheel_milli; /* leftover thousandths of a row */
@@ -227,6 +227,8 @@ struct gui_ui {
     struct gui_scroll_state scrolls[GUI_MAX_SCROLLS];
     uint8_t split_capture; /* slot + 1 */
     int32_t split_grab;
+    uint8_t scroll_hot, scroll_drag; /* scroll slot + 1; 0 is none */
+    int32_t scroll_grab;
     struct gui_data data;
     struct gui_input_state inputs[GUI_MAX_INPUTS];
     struct gui_table_state tables_st[4];
@@ -304,6 +306,10 @@ void gui_ui_mark_rect(struct gui_ui *ui, struct gui_rect r);
 void gui_ui_mark_node(struct gui_ui *ui, const char *id);
 bool gui_node_scrolls(const struct gui_node *n);
 struct gui_scroll_state *gui_ui_scroll_find(struct gui_ui *ui, const char *id);
+bool gui_ui_scroll_bar(struct gui_ui *ui, const struct gui_node *n,
+                       struct gui_rect *track, struct gui_rect *thumb);
+void gui_ui_scroll_place(struct gui_ui *ui, struct gui_node *n,
+                         int32_t pointer_y, int32_t grab);
 bool gui_ui_scroll_wheel(struct gui_ui *ui, struct gui_node *n, float dy);
 int32_t gui_px(const struct gui_ui *ui, int32_t logical);
 struct gui_input_state *gui_ui_input_find(struct gui_ui *ui, const char *id,
@@ -319,6 +325,9 @@ bool gui_ui_table_key(struct gui_ui *ui, struct gui_node *n,
 void gui_ui_table_wheel(struct gui_ui *ui, struct gui_node *n, float dy);
 bool gui_ui_table_click(struct gui_ui *ui, struct gui_node *n, int32_t x,
                         int32_t y, struct gui_action *out);
+void gui_ui_table_pointer(struct gui_ui *ui, const char *id, int64_t row);
+int64_t gui_ui_table_row_at(struct gui_ui *ui, struct gui_node *n, int32_t x,
+                            int32_t y);
 void gui_ui_table_paint(struct gui_ui *ui, struct gui_surface *s,
                         struct gui_node *n);
 void gui_ui_input_paint(struct gui_ui *ui, struct gui_surface *s,

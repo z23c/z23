@@ -85,6 +85,12 @@ static void auth_text(const struct zw_model *m, char *buf, size_t cap)
 
 const char zw_node_busy_text[] = "Node is busy" ELLIPSIS " retrying";
 
+bool zw_local_switch_visible(const struct zw_model *m)
+{
+    return m->local_zclassicd && m->requested == ZW_PROFILE_AUTO && m->profile == ZW_PROFILE_Z23 &&
+           zw_display_connection(m) == ZW_CONN_WARMING && zw_display_progress(m) >= 0;
+}
+
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 {
     if (live_warmup(m, buf, cap)) return;
@@ -121,6 +127,8 @@ void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
             gui_flag(t, GUI_F_DEFAULT);
         }
         gui_button(t, "c_copy", GS_BUTTON, "Copy details", "connect.copy");
+        if (zw_local_switch_visible(m))
+            gui_button(t, "c_local", GS_BUTTON_SECONDARY, "Use local zclassicd", "connection.local");
         if (m->requested == ZW_PROFILE_RELEASE2 || m->requested == ZW_PROFILE_TESTNET)
             gui_button(t, "c_connection", GS_BUTTON, "Wallet connection", "connection.open");
         gui_end(t);

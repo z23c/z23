@@ -2469,6 +2469,86 @@ static void run_golden(const struct shot_case *c)
     scene_free(&s);
 }
 
+#if defined(_WIN32)
+#define LOCAL_LEGACY_DIR TMP "/profile/roaming/ZClassic"
+#elif defined(__APPLE__)
+#define LOCAL_LEGACY_DIR TMP "/profile/Library/Application Support/ZClassic"
+#else
+#define LOCAL_LEGACY_DIR TMP "/profile/.zclassic"
+#endif
+
+static void test_local_switch(void)
+{
+    struct scene s = {0};
+    struct zw_result warm;
+    struct zw_model promoted;
+    const struct gui_node *b;
+    uint64_t hidden, shown;
+    hermetic_env();
+    CHECK("a hermetic profile has no local zclassicd", !zw_zclassicd_local_present());
+    mkdirs(LOCAL_LEGACY_DIR);
+    write_file(LOCAL_LEGACY_DIR, ".cookie", "user:pass");
+    CHECK("a zclassicd cookie counts as a local node", zw_zclassicd_local_present());
+    model_from(&s.m, "connect_warming", "ux7local", ZW_PROFILE_AUTO);
+    CHECK("connect remembers the local node once", s.m.local_zclassicd);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("warming without live progress hides Use local zclassicd",
+          !node_of(&s, "c_local") && zw_display_progress(&s.m) < 0);
+    s.m.sse_fields = ZW_SSE_STATUS;
+    s.m.sse_serving = false;
+    s.m.sse_percent = 40;
+    zw_copy(s.m.sse_phase, sizeof(s.m.sse_phase), "Loading block index");
+    s.m.profile = ZW_PROFILE_Z23;
+    s.m.local_zclassicd = false;
+    hidden = zw_structure_key(&s.m, ZW_SCREEN_HOME);
+    s.m.local_zclassicd = true;
+    shown = zw_structure_key(&s.m, ZW_SCREEN_HOME);
+    CHECK("the local switch is its own structure bit", shown == (hidden | ((uint64_t)1 << 46)) && shown != hidden);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    b = node_of(&s, "c_local");
+    CHECK("warming Z23 offers Use local zclassicd",
+          b && !strcmp(gui_tree_text(s.t, b), "Use local zclassicd") &&
+          !strcmp(b->action, "connection.local") && node_of(&s, "c_copy"));
+    s.m.local_zclassicd = false;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("no cookie flag hides the local switch", !node_of(&s, "c_local"));
+    s.m.local_zclassicd = true;
+    s.m.sse_fields = 0;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("dropping live progress hides the local switch again", !node_of(&s, "c_local"));
+    s.m.sse_fields = ZW_SSE_STATUS;
+    s.m.sse_serving = false;
+    s.m.sse_percent = 40;
+    s.m.have_wallet = true;
+    s.m.wallet_cached = true;
+    s.m.wallet.known = true;
+    s.m.wallet.private_reported = 750000000;
+    s.m.wallet.publicf = 0;
+    s.m.wallet.total = 750000000;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("a cached balance stays visible while Z23 warms",
+          !strcmp(gui_ui_get(s.ui, "home.private"), "7.5 ZCL") &&
+          !strcmp(gui_ui_get(s.ui, "home.qualifier"), "Showing the last balance reported by this node."));
+    memset(&warm, 0, sizeof(warm));
+    warm.kind = ZW_Q_CHAIN;
+    warm.err = ZW_ERR_RPC;
+    warm.rpc.code = RPC_WARMING;
+    warm.profile = ZW_PROFILE_Z23;
+    zw_copy(warm.rpc.message, sizeof(warm.rpc.message), "Loading block index... 12%");
+    zw_model_init(&promoted, ZW_PROFILE_AUTO);
+    zw_model_apply(&promoted, &warm);
+    CHECK("a warming Z23 result records the profile", promoted.profile == ZW_PROFILE_Z23);
+    zw_model_free(&promoted);
+    remove_file(LOCAL_LEGACY_DIR, ".cookie");
+#if defined(_WIN32)
+    RemoveDirectoryA(LOCAL_LEGACY_DIR);
+#else
+    rmdir(LOCAL_LEGACY_DIR);
+#endif
+    CHECK("removing the cookie hides the local node", !zw_zclassicd_local_present());
+    scene_free(&s);
+}
+
 static void test_goldens(void)
 {
     static const struct shot_case cases[] = {
@@ -6202,6 +6282,7 @@ int test_z23wallet(void)
     test_wallet_shortcuts();
     test_status_refresh_menu();
     test_submitted_status_menu();
+    test_local_switch();
     test_goldens();
     test_view_cache();
     test_app_review_handover();

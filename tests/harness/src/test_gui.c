@@ -573,6 +573,85 @@ static void test_vertical_scroll(void)
     gui_tree_free(t);
 }
 
+static uint32_t sample_px(const uint32_t *px, int32_t stride, int32_t x, int32_t y)
+{
+    return px[(size_t)y * (size_t)stride + (size_t)x] & 0xffffffu;
+}
+
+static void pointer_move(struct gui_ui *ui, int32_t x, int32_t y)
+{
+    struct gui_action act;
+    struct gui_event e = { .type = GUI_EV_MOUSE_MOVE, .move = { x, y } };
+    gui_ui_event(ui, &e, &act);
+}
+
+static void pointer_button(struct gui_ui *ui, int32_t x, int32_t y, bool down, struct gui_action *act)
+{
+    struct gui_event e = { .type = GUI_EV_MOUSE_BUTTON, .button = { x, y, 1, down, 1 } };
+    gui_ui_event(ui, &e, act);
+}
+
+static void test_scroll_drag(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    struct gui_action act;
+    struct gui_rect track, thumb;
+    struct gui_event focus = { .type = GUI_EV_FOCUS, .focus = { false } };
+    uint32_t px[240 * 200];
+    struct gui_surface surface = { .px = px, .w = 240, .h = 200, .stride = 240,
+                                   .clip = { 0, 0, 240, 200 } };
+    const struct gui_node *vp;
+    struct gui_scroll_state *scroll;
+    int32_t x, y, held;
+    uint32_t ink;
+    scroll_tree(t);
+    gui_ui_layout(ui, 240, 200);
+    vp = &t->nodes[gui_tree_find(t, "viewport")];
+    scroll = gui_ui_scroll_find(ui, "viewport");
+    CHECK("overflowing page has a scrollbar",
+          scroll && gui_ui_scroll_bar(ui, vp, &track, &thumb) && thumb.h < track.h);
+    memset(px, 0, sizeof(px));
+    gui_ui_paint(ui, &surface, NULL, 0);
+    ink = sample_px(px, 240, thumb.x + thumb.w / 2, thumb.y + thumb.h / 2);
+    if (ink != 0x3a473fu) printf("  idle thumb %06x\n", ink);
+    CHECK("idle thumb keeps the resting color", ink == 0x3a473fu);
+    x = track.x + track.w / 2;
+    pointer_move(ui, x, thumb.y + thumb.h / 2);
+    CHECK("hovering the thumb marks the scrollbar", ui->scroll_hot != 0);
+    memset(px, 0, sizeof(px));
+    gui_ui_paint(ui, &surface, NULL, 0);
+    ink = sample_px(px, 240, thumb.x + thumb.w / 2, thumb.y + thumb.h / 2);
+    if (ink != 0x2c6e47u) printf("  hot thumb %06x\n", ink);
+    CHECK("hovered thumb uses the green accent", ink == 0x2c6e47u);
+    pointer_move(ui, track.x - 8, thumb.y + thumb.h / 2);
+    CHECK("leaving the track clears the highlight", ui->scroll_hot == 0);
+    y = vp->frame.y + vp->frame.h - 4;
+    pointer_button(ui, x, y, true, &act);
+    CHECK("a track click scrolls to the bottom without pressing the child",
+          scroll->offset == scroll->content_h - vp->frame.h && !act.name[0] && ui->scroll_drag != 0);
+    held = scroll->offset;
+    pointer_move(ui, -1, -1);
+    CHECK("a leave sentinel during a drag does not jump", scroll->offset == held && ui->scroll_drag != 0);
+    pointer_move(ui, x, vp->frame.y);
+    CHECK("dragging to the top clamps at zero", scroll->offset == 0);
+    pointer_move(ui, x, vp->frame.y + vp->frame.h + 80);
+    CHECK("dragging past the bottom clamps at the maximum",
+          scroll->offset == scroll->content_h - vp->frame.h);
+    pointer_button(ui, x, vp->frame.y + vp->frame.h + 80, false, &act);
+    held = scroll->offset;
+    pointer_move(ui, x, vp->frame.y);
+    CHECK("mouse up ends the drag", ui->scroll_drag == 0 && scroll->offset == held);
+    pointer_button(ui, x, y, true, &act);
+    held = scroll->offset;
+    gui_ui_event(ui, &focus, &act);
+    CHECK("focus loss ends the drag", ui->scroll_drag == 0 && ui->scroll_hot == 0);
+    pointer_move(ui, 8, vp->frame.y);
+    CHECK("moves after focus loss do not scroll", scroll->offset == held && ui->scroll_drag == 0);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
 static void test_wheel_notch(void)
 {
     struct gui_tree *t = gui_tree_new();
@@ -662,6 +741,74 @@ static void test_table(void)
     struct gui_event c = { .type = GUI_EV_MOUSE_BUTTON, .button = { n->frame.x + 20, n->frame.y + 5, 1, true, 1 } };
     gui_ui_event(ui, &c, &act);
     CHECK("header click sorts through the source", g_sorted_col == 0);
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
+bool gui_ui_table_row_rect(struct gui_ui *, const struct gui_node *, int64_t, struct gui_rect *);
+
+static void test_table_hover(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    static const struct gui_table_source src = { "tx", src_rows, src_cell, src_sort, NULL };
+    struct gui_column cols[2] = { { "A", 0, false, true }, { "B", 120, true, false } };
+    struct gui_action act;
+    struct gui_event leave = { .type = GUI_EV_MOUSE_MOVE, .move = { -1, -1 } };
+    struct gui_event focus = { .type = GUI_EV_FOCUS, .focus = { false } };
+    struct gui_rect row0, row1, dirty[8];
+    struct gui_table_state *st;
+    const struct gui_node *n;
+    uint32_t px[500 * 400];
+    struct gui_surface surface = { .px = px, .w = 500, .h = 400, .stride = 500,
+                                   .clip = { 0, 0, 500, 400 } };
+    size_t nd;
+    int32_t x, y0, y1;
+    uint32_t ink;
+    gui_ui_table_source(ui, &src);
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_table(t, "tbl", "tx", cols, 2);
+    gui_attr(t, GUI_A_H, 200);
+    gui_end(t);
+    CHECK("hover table builds", gui_tree_end(t, NULL, 0));
+    gui_ui_layout(ui, 500, 400);
+    n = &t->nodes[gui_tree_find(t, "tbl")];
+    st = gui_ui_table_find(ui, "tbl");
+    CHECK("a new table hover starts clear", st && st->hover == -1);
+    CHECK("the first two rows have rectangles",
+          gui_ui_table_row_rect(ui, n, 0, &row0) && gui_ui_table_row_rect(ui, n, 1, &row1));
+    x = row0.x + 4;
+    y0 = row0.y + row0.h / 2;
+    y1 = row1.y + row1.h / 2;
+    pointer_move(ui, x, y0);
+    CHECK("the pointer row is tracked", st->hover == 0);
+    ui->ndirty = 0;
+    pointer_move(ui, x, y1);
+    nd = gui_ui_take_dirty(ui, dirty, 8);
+    CHECK("only the previous and new rows are dirty",
+          nd == 2 && st->hover == 1 && dirty[0].h < 80 && dirty[1].h < 80 &&
+          dirty[0].h > row0.h && dirty[1].h > row1.h);
+    memset(px, 0, sizeof(px));
+    gui_ui_paint(ui, &surface, NULL, 0);
+    ink = sample_px(px, 500, x, y1);
+    if (ink != 0x262930u) printf("  hover row %06x\n", ink);
+    CHECK("the hovered row is a brighter inset", ink == 0x262930u);
+    st->selected = 1;
+    memset(px, 0, sizeof(px));
+    gui_ui_paint(ui, &surface, NULL, 0);
+    ink = sample_px(px, 500, x, y1);
+    if (ink != 0x243047u) printf("  selected row %06x\n", ink);
+    CHECK("a selected row keeps its selection color", ink == 0x243047u);
+    st->selected = -1;
+    pointer_move(ui, n->frame.x + 20, n->frame.y + 4);
+    CHECK("the header clears the hovered row", st->hover == -1);
+    pointer_move(ui, x, y0);
+    gui_ui_event(ui, &leave, &act);
+    CHECK("leaving the window clears the hovered row", st->hover == -1);
+    pointer_move(ui, x, y1);
+    gui_ui_event(ui, &focus, &act);
+    CHECK("focus loss clears the hovered row", st->hover == -1);
     gui_ui_free(ui);
     gui_tree_free(t);
 }
@@ -1878,6 +2025,7 @@ int test_gui(void)
     test_windows_crlf_and_focus_reset();
     test_word_delete_and_popup_nav();
     test_vertical_scroll();
+    test_scroll_drag();
     test_wheel_notch();
     test_wheel_small();
     test_cocoa_auto();
@@ -1905,6 +2053,7 @@ int test_gui(void)
     test_layout();
     test_focus_and_fields();
     test_table();
+    test_table_hover();
     test_table_bounds();
     test_table_null_bounds();
     test_tree_bounds();

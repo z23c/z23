@@ -566,3 +566,15 @@ bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_loc
                (unsigned)ep->port, cred_name(ep->cred_src));
     return ep->valid;
 }
+
+bool zw_zclassicd_local_present(void)
+{
+    char dir[ZW_PATH], cookie[ZW_PATH + 16];
+    FILE *f;
+    if (!legacy_dir("", false, dir, sizeof(dir), NULL) || !dir_exists(dir)) return false;
+    snprintf(cookie, sizeof(cookie), "%s/.cookie", dir);
+    f = zw_fopen_read(cookie);
+    if (!f) return false;
+    fclose(f);
+    return true;
+}

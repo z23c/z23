@@ -24,6 +24,7 @@ void zw_model_init(struct zw_model *m, enum zw_profile requested)
     m->profile = requested;
     m->menu_row = -1;
     m->warm_percent = -1;
+    m->local_zclassicd = zw_zclassicd_local_present();
 }
 
 void zw_model_free(struct zw_model *m)
@@ -128,6 +129,8 @@ static void apply_warming(struct zw_model *m, const struct zw_result *r)
     }
     m->conn = ZW_CONN_WARMING;
     m->fail_count = 0;
+    if (m->requested == ZW_PROFILE_AUTO && r->profile == ZW_PROFILE_Z23)
+        m->profile = ZW_PROFILE_Z23;
 }
 
 static void apply_error(struct zw_model *m, const struct zw_result *r)
@@ -673,7 +676,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            ((uint64_t)(screen == ZW_SCREEN_HOME && m->faucet_pending) << 34) |
            ((uint64_t)(screen == ZW_SCREEN_HOME && zw_connect_progress(m) >= 0) << 44) |
            (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
-           node_view_bits(m, screen) | token_view_bits(m, screen);
+           node_view_bits(m, screen) | token_view_bits(m, screen) |
+           ((uint64_t)zw_local_switch_visible(m) << 46);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

@@ -364,6 +364,28 @@ struct gui_scroll_state *gui_ui_scroll_find(struct gui_ui *ui, const char *id)
     return NULL;
 }
 
+/* Idle geometry matches the UX-6 thumb: 6 px track, 16 px minimum. */
+bool gui_ui_scroll_bar(struct gui_ui *ui, const struct gui_node *n,
+                       struct gui_rect *track, struct gui_rect *thumb)
+{
+    struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
+    struct gui_rect bar;
+    int32_t w, thumb_h, min_h, top;
+    if (!s || s->content_h <= n->frame.h || n->frame.h <= 0) return false;
+    w = gui_px(ui, 6);
+    if (n->frame.w < w) return false;
+    bar = n->frame;
+    bar.x += bar.w - w;
+    bar.w = w;
+    thumb_h = (int32_t)((int64_t)bar.h * bar.h / s->content_h);
+    min_h = gui_px(ui, 16);
+    if (thumb_h < min_h) thumb_h = min_h < bar.h ? min_h : bar.h;
+    top = (int32_t)((int64_t)(bar.h - thumb_h) * s->offset / (s->content_h - bar.h));
+    if (track) *track = bar;
+    if (thumb) *thumb = (struct gui_rect){ bar.x, bar.y + top, w, thumb_h };
+    return true;
+}
+
 static struct gui_scroll_state *scroll_state(struct gui_ui *ui, const struct gui_node *n)
 {
     struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
@@ -383,7 +405,11 @@ static void scroll_sweep(struct gui_ui *ui)
         struct gui_scroll_state *s = &ui->scrolls[i];
         if (!s->id[0]) continue;
         int at = gui_tree_find(ui->tree, s->id);
-        if (at < 0 || !gui_node_scrolls(&ui->tree->nodes[at])) *s = (struct gui_scroll_state){0};
+        if (at < 0 || !gui_node_scrolls(&ui->tree->nodes[at])) {
+            if (ui->scroll_hot == (uint8_t)(i + 1)) ui->scroll_hot = 0;
+            if (ui->scroll_drag == (uint8_t)(i + 1)) ui->scroll_drag = 0;
+            *s = (struct gui_scroll_state){0};
+        }
     }
 }
 
@@ -518,6 +544,25 @@ bool gui_ui_scroll_wheel(struct gui_ui *ui, struct gui_node *n, float dy)
     arrange_children(ui, n, n->frame, 0);
     gui_ui_mark_rect(ui, n->frame);
     return true;
+}
+
+void gui_ui_scroll_place(struct gui_ui *ui, struct gui_node *n, int32_t pointer_y, int32_t grab)
+{
+    struct gui_rect track, thumb;
+    struct gui_scroll_state *s = gui_ui_scroll_find(ui, n->id);
+    int32_t travel, limit, pos, offset;
+    if (!s || !gui_ui_scroll_bar(ui, n, &track, &thumb)) return;
+    travel = track.h - thumb.h;
+    limit = s->content_h - n->frame.h;
+    pos = pointer_y - grab - track.y;
+    if (pos < 0) pos = 0;
+    if (pos > travel) pos = travel;
+    offset = travel > 0 ? (int32_t)((int64_t)pos * limit / travel) : 0;
+    if (offset == s->offset && s->wheel_fraction == 0) return;
+    s->offset = offset;
+    s->wheel_fraction = 0;
+    arrange_children(ui, n, n->frame, 0);
+    gui_ui_mark_rect(ui, n->frame);
 }
 
 static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr)
