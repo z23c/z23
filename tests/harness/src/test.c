@@ -1262,6 +1262,7 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_engine_escalate(void); *failures += test_engine_escalate(); }
     { extern int test_engine_claude(void); *failures += test_engine_claude(); }
     { extern int test_loop_tick(void); *failures += test_loop_tick(); }
+    { extern int test_contrib_impact_delta(void); *failures += test_contrib_impact_delta(); }
     { extern int test_contrib_inbox(void); *failures += test_contrib_inbox(); }
     { extern int test_contrib_probe(void); *failures += test_contrib_probe(); }
     { extern int test_contrib_init(void); *failures += test_contrib_init(); }
