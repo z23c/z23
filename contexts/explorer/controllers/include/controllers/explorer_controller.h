@@ -19,6 +19,10 @@ void explorer_set_state(struct main_state *ms, struct tx_mempool *mp,
                          struct node_db *ndb, const char *datadir);
 
 void explorer_set_rpc(const char *user, const char *pass, int port);
+typedef int (*explorer_inproc_rpc_fn)(const char *method,
+                                     const char *params_json,
+                                     char *out, size_t out_cap);
+void explorer_set_inproc_rpc(explorer_inproc_rpc_fn fn);
 
 size_t explorer_handle_request(const char *method, const char *path,
                                 const uint8_t *body, size_t body_len,

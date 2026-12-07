@@ -281,12 +281,23 @@ static bool rpc_fits_buffer(int written, size_t cap)
 
 /* ── RPC proxy to local zclassicd ─────────────────────────── */
 
+static _Atomic(explorer_inproc_rpc_fn) g_explorer_inproc_rpc;
+
+void explorer_set_inproc_rpc(explorer_inproc_rpc_fn fn)
+{
+    atomic_store(&g_explorer_inproc_rpc, fn);
+}
+
 int rpc_call(const char *method, const char *params_json,
 	                     char *out, size_t outmax)
 {
     if (!out || outmax == 0)
         LOG_ERR("explorer", "rpc_call(%s): invalid output buffer", method);
     out[0] = '\0';
+
+    explorer_inproc_rpc_fn fn = atomic_load(&g_explorer_inproc_rpc);
+    if (fn)
+        return fn(method, params_json, out, outmax);
 
     /* Credentials absent at call time: send nothing rather than
      * guessable basic-auth. */

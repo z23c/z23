@@ -43,6 +43,7 @@
 #include "net/tor_integration.h"
 #include "util/log_macros.h"
 #include "rpc/httpserver.h"
+#include "rpc/protocol.h"
 #include "chain/chainparams.h"
 #include "keys/key_io.h"
 #include "script/standard.h"
@@ -211,11 +212,41 @@ struct zcl_service_spec boot_frontend_rpc_http_spec(struct boot_svc_ctx *svc)
     };
 }
 
-/* Point the explorer + API cache backends at the local JSON-RPC endpoint,
- * preferring the .cookie credential and falling back to configured user/pass.
- * Also called once directly from app_init_services in boot_services.c. */
+static bool boot_api_inproc_rpc(const char *method, const char *params_json,
+                               char *out, size_t out_cap, void *ctx)
+{
+    struct json_value params = {0}, result = {0}, response = {0}, id = {0};
+    bool rpc_ok = false;
+    if (json_read(&params, params_json, strlen(params_json)) &&
+        params.type == JSON_ARR)
+        rpc_ok = rpc_table_execute(ctx, method, &params, &result);
+    else
+        json_rpc_error_full(&result, RPC_INVALID_PARAMS,
+                            "Expected a JSON array", method);
+
+    json_set_int(&id, 1);
+    bool ok = rpc_http_test_build_response_envelope(rpc_ok, method, &result,
+                                                     &id, &response);
+    if (ok)
+        ok = json_write(&response, out, out_cap) < out_cap;
+    json_free(&response);
+    json_free(&result);
+    json_free(&params);
+    if (!ok)
+        out[0] = '\0';
+    return ok;
+}
+
 void boot_configure_frontend_rpc(struct boot_svc_ctx *svc)
 {
+    if (svc && svc->rpc_table) {
+        api_set_inproc_rpc(boot_api_inproc_rpc, svc->rpc_table);
+        explorer_set_inproc_rpc(api_rpc_call);
+        return;
+    }
+
+    explorer_set_inproc_rpc(NULL);
+    api_set_inproc_rpc(NULL, NULL);
     if (!svc || !svc->app_ctx)
         return;
 

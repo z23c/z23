@@ -24,8 +24,16 @@ void api_set_state(struct main_state *ms, struct tx_mempool *mp,
 void api_set_rpc_backend(const char *rpc_user, const char *rpc_pass,
                           int rpc_port);
 
+/* Return true for a complete NUL-terminated JSON-RPC response, including
+ * RPC error envelopes. Clear the binding before releasing its context. */
+typedef bool (*api_inproc_rpc_fn)(const char *method, const char *params_json,
+                                 char *out, size_t out_cap, void *ctx);
+void api_set_inproc_rpc(api_inproc_rpc_fn fn, void *ctx);
+int api_rpc_call(const char *method, const char *params_json,
+                 char *out, size_t out_cap);
+
 /* Start the background API cache refresh thread.
- * Call after api_set_rpc_backend so caches warm immediately. */
+ * Configure the RPC backend first so caches warm immediately. */
 void api_start_cache(void);
 void api_stop_cache(void);
 

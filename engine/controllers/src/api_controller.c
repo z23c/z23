@@ -1,9 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * REST API controller — fast JSON API for the block explorer.
- * Serves /api routes. All RPC calls happen in a background thread;
- * HTTPS handler threads only serve from cache (api_rpc_call crashes
- * when called from HTTPS handler threads). */
+ * Serves /api routes from cache. Background workers refresh RPC projections. */
 
 #include "platform/time_compat.h"
 #include "platform/socket_compat.h"
@@ -62,13 +60,14 @@
 /* ── State ────────────────────────────────────────────────── */
 
 struct api_context g_api_ctx = {0};
-/* Credentials start absent: boot fills them from the node's .cookie or
- * rpcuser/rpcpassword config, and api_rpc_call refuses to fire when
- * they are still absent — no invented fallback pair. */
+/* Standalone HTTP callers must configure credentials explicitly. */
 struct api_rpc_backend g_api_rpc = {
     .port = ZCLASSICD_RPC_DEFAULT_PORT,
 };
 pthread_mutex_t g_api_worker_generation_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_api_inproc_lock = PTHREAD_RWLOCK_INITIALIZER;
+static api_inproc_rpc_fn g_api_inproc_rpc;
+static void *g_api_inproc_ctx;
 
 #ifdef ZCL_TESTING
 static _Atomic(api_test_rpc_call_fn) g_api_test_rpc_call;
@@ -141,21 +140,17 @@ void api_set_rpc_backend(const char *rpc_user, const char *rpc_pass,
         g_api_rpc.port = rpc_port;
 }
 
-/* ── RPC call to local zclassicd ─────────────────────────── */
-/* ONLY called from the background cache thread, never from
- * HTTPS handler threads (socket ops crash in that context). */
-
-int api_rpc_call(const char *method, const char *params_json,
-                     char *out, size_t outmax)
+void api_set_inproc_rpc(api_inproc_rpc_fn fn, void *ctx)
 {
-#ifdef ZCL_TESTING
-    api_test_rpc_call_fn test_rpc = atomic_load(&g_api_test_rpc_call);
-    if (test_rpc)
-        return test_rpc(method, params_json, out, outmax);
-#endif
+    pthread_rwlock_wrlock(&g_api_inproc_lock);
+    g_api_inproc_rpc = fn;
+    g_api_inproc_ctx = fn ? ctx : NULL;
+    pthread_rwlock_unlock(&g_api_inproc_lock);
+}
 
-    /* Credentials absent (no .cookie, no conf pair at boot): send
-     * nothing rather than guessable basic-auth. */
+static int api_http_rpc_call(const char *method, const char *params_json,
+                             char *out, size_t outmax)
+{
     if (!g_api_rpc.user[0] || !g_api_rpc.pass[0])
         LOG_ERR("api",
                 "api_rpc_call(%s): no node credentials configured; "
@@ -231,6 +226,31 @@ int api_rpc_call(const char *method, const char *params_json,
         return (int)body_len;
     }
     return (int)total;
+}
+
+int api_rpc_call(const char *method, const char *params_json,
+                 char *out, size_t outmax)
+{
+#ifdef ZCL_TESTING
+    api_test_rpc_call_fn test_rpc = atomic_load(&g_api_test_rpc_call);
+    if (test_rpc)
+        return test_rpc(method, params_json, out, outmax);
+#endif
+
+    if (!out || outmax == 0)
+        LOG_ERR("api", "api_rpc_call(%s): invalid output buffer", method);
+    out[0] = '\0';
+
+    /* Hold the binding through dispatch so clearing it drains borrowers. */
+    pthread_rwlock_rdlock(&g_api_inproc_lock);
+    if (g_api_inproc_rpc) {
+        bool ok = g_api_inproc_rpc(method, params_json, out, outmax,
+                                  g_api_inproc_ctx);
+        pthread_rwlock_unlock(&g_api_inproc_lock);
+        return ok ? (int)strlen(out) : -1;
+    }
+    pthread_rwlock_unlock(&g_api_inproc_lock);
+    return api_http_rpc_call(method, params_json, out, outmax);
 }
 
 /* JSON extraction and validation: delegated to shared format_helpers.

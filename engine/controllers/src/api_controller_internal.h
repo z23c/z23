@@ -323,8 +323,6 @@ size_t api_serve_openapi(uint8_t *response, size_t response_max);
 size_t api_serve_unsupported_version(const char *requested_version,
                                      uint8_t *response,
                                      size_t response_max);
-int api_rpc_call(const char *method, const char *params_json,
-             char *out, size_t outmax);
 #ifdef ZCL_TESTING
 typedef int (*api_test_rpc_call_fn)(const char *method,
                                     const char *params_json,
