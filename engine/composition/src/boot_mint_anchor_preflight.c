@@ -128,6 +128,13 @@ static bool windows_projection_index_object(const char *type, const char *table)
            windows_projection_table_allowed(table);
 }
 
+static bool windows_projection_trigger_object(const char *type, const char *name,
+                                              const char *table) {
+    return type && strcmp(type, "trigger") == 0 &&
+           name && strcmp(name, "address_index_save_spend") == 0 &&
+           table && strcmp(table, "address_index") == 0;
+}
+
 static void windows_projection_db_error(char *reason, size_t reason_size, const char *what, sqlite3 *db) {
     if (reason && reason_size)
         snprintf(reason, reason_size,
@@ -149,7 +156,8 @@ static void windows_projection_reject_row(char *reason, size_t reason_size, cons
 static bool windows_projection_row_allowed(const char *type, const char *name, const char *table) {
     bool table_object = windows_projection_table_object(type, name, table);
     bool index_object = windows_projection_index_object(type, table);
-    return table_object || index_object;
+    bool trigger_object = windows_projection_trigger_object(type, name, table);
+    return table_object || index_object || trigger_object;
 }
 
 static bool windows_projection_snapshot_allowed(sqlite3 *db, char *reason,

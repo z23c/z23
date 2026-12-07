@@ -169,8 +169,14 @@ static bool flip_exec_source_script(sqlite3 *db)
         /* Class C — projections that MUST stay in progress.kv */
         "CREATE TABLE address_index(addr BLOB, height INTEGER)",
         "INSERT INTO address_index VALUES(x'01',1)",
+        "CREATE TABLE address_index_checkpoints(height INTEGER PRIMARY KEY, hash BLOB NOT NULL, digest BLOB NOT NULL)",
+        "INSERT INTO address_index_checkpoints VALUES(1,x'aa',x'bb')",
+        "CREATE TABLE address_index_spend_undo(height INTEGER NOT NULL, key BLOB NOT NULL, PRIMARY KEY(height,key)) WITHOUT ROWID",
+        "INSERT INTO address_index_spend_undo VALUES(1,x'cc')",
         "CREATE TABLE txindex(txid BLOB PRIMARY KEY, off INTEGER)",
         "INSERT INTO txindex VALUES(x'02',1)",
+        "CREATE TABLE txindex_checkpoints(height INTEGER PRIMARY KEY, hash BLOB NOT NULL, digest BLOB NOT NULL)",
+        "INSERT INTO txindex_checkpoints VALUES(1,x'dd',x'ee')",
         "CREATE TABLE created_outputs(txid BLOB, vout INTEGER)",
         "INSERT INTO created_outputs VALUES(x'03',0)",
     };
@@ -254,8 +260,14 @@ static int flip_check_populated_split(void)
             flip_count(cpath, "consensus_state_producer_session") == 1);
         CKF("consensus.db does NOT have address_index (projection)",
             !flip_table_exists(cpath, "address_index"));
+        CKF("consensus.db does NOT have address_index_checkpoints (projection)",
+            !flip_table_exists(cpath, "address_index_checkpoints"));
+        CKF("consensus.db does NOT have address_index_spend_undo (projection)",
+            !flip_table_exists(cpath, "address_index_spend_undo"));
         CKF("consensus.db does NOT have txindex (projection)",
             !flip_table_exists(cpath, "txindex"));
+        CKF("consensus.db does NOT have txindex_checkpoints (projection)",
+            !flip_table_exists(cpath, "txindex_checkpoints"));
         /* created_outputs is a kernel-store table (kernel-handle read/write), so
          * it MOVES to consensus.db despite the retention prune being decoupled. */
         CKF("consensus.db HAS created_outputs (kernel-read table)",
@@ -271,7 +283,13 @@ static int flip_check_populated_split(void)
         /* progress.kv keeps ONLY the projections now */
         CKF("progress.kv keeps address_index",
             flip_count(ppath, "address_index") == 1);
+        CKF("progress.kv keeps address_index_checkpoints",
+            flip_count(ppath, "address_index_checkpoints") == 1);
+        CKF("progress.kv keeps address_index_spend_undo",
+            flip_count(ppath, "address_index_spend_undo") == 1);
         CKF("progress.kv keeps txindex", flip_count(ppath, "txindex") == 1);
+        CKF("progress.kv keeps txindex_checkpoints",
+            flip_count(ppath, "txindex_checkpoints") == 1);
         CKF("progress.kv dropped created_outputs (moved to consensus.db)",
             !flip_table_exists(ppath, "created_outputs"));
         CKF("progress.kv dropped coins", !flip_table_exists(ppath, "coins"));

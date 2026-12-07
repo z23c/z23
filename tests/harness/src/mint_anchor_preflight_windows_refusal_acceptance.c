@@ -86,10 +86,16 @@ static bool create_mint_projection_databases(
     struct platform_directory_transaction *transaction, const char *datadir)
 {
     const char *projection_schema =
-        "CREATE TABLE address_index(key BLOB PRIMARY KEY,value BLOB);"
+        "CREATE TABLE address_index(key BLOB PRIMARY KEY,value BLOB,spent_height INTEGER);"
         "CREATE INDEX address_index_value ON address_index(value);"
+        "CREATE TABLE address_index_checkpoints(height INTEGER PRIMARY KEY,hash BLOB NOT NULL,digest BLOB NOT NULL);"
+        "CREATE TABLE address_index_spend_undo(height INTEGER NOT NULL,key BLOB NOT NULL,PRIMARY KEY(height,key)) WITHOUT ROWID;"
+        "CREATE TRIGGER address_index_save_spend AFTER UPDATE OF spent_height ON address_index "
+        "WHEN OLD.spent_height < NEW.spent_height BEGIN "
+        "INSERT INTO address_index_spend_undo VALUES(NEW.spent_height,OLD.key); END;"
         "CREATE TABLE address_index_state(id INTEGER PRIMARY KEY);"
         "CREATE TABLE txindex(key BLOB PRIMARY KEY,value BLOB);"
+        "CREATE TABLE txindex_checkpoints(height INTEGER PRIMARY KEY,hash BLOB NOT NULL,digest BLOB NOT NULL);"
         "CREATE TABLE txindex_state(id INTEGER PRIMARY KEY);";
     return platform_directory_transaction_open(transaction, datadir) &&
            create_private_sqlite(transaction, datadir, "consensus.db", "") &&

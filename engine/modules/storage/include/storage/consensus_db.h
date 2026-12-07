@@ -84,11 +84,14 @@ bool consensus_db_kernel_stats_match(const struct consensus_db_kernel_stats *a,
  * with the flip. Keeping this as the definitive STAY set (rather than an
  * explicit MOVE list) makes the migration completeness-safe: it CANNOT silently
  * miss a kernel table, because "move = every source table not in STAY". */
-#define CONSENSUS_DB_PROJECTION_STAY_COUNT 4
+#define CONSENSUS_DB_PROJECTION_STAY_COUNT 7
 #define CONSENSUS_DB_PROJECTION_STAY_NAMES \
     "address_index",                         \
+    "address_index_checkpoints",             \
+    "address_index_spend_undo",              \
     "address_index_state",                   \
     "txindex",                               \
+    "txindex_checkpoints",                   \
     "txindex_state"
 extern const char *const consensus_db_projection_stay[
     CONSENSUS_DB_PROJECTION_STAY_COUNT];
