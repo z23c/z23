@@ -19,5 +19,8 @@ int apc_load_board(struct zcl_command_reply *reply, const char *path,
 void apc_limits(const struct zcl_contrib_worker_policy *policy,
                 struct zcl_contrib_budget_limits *out);
 int apc_default_state(char *buf, size_t cap);
+int apc_default_config(char *buf, size_t cap);
+int apc_default_board(char *buf, size_t cap, const char *state_dir);
+int apc_env_pubkey(const char **out);
 
 #endif

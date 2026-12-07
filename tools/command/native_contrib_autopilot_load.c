@@ -94,6 +94,16 @@ static int apc_copy_state(char *buf, size_t cap, const char *root,
     return apc_path_ok(buf, 0);
 }
 
+static const char *apc_home(void)
+{
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    if (!home || !home[0] || !apc_path_ok(home, 0)) return NULL;
+    return home;
+}
+
 int apc_default_state(char *buf, size_t cap)
 {
     const char *xdg = getenv("XDG_STATE_HOME");
@@ -103,9 +113,39 @@ int apc_default_state(char *buf, size_t cap)
         if (!apc_path_ok(xdg, 0)) return 0;
         return apc_copy_state(buf, cap, xdg, "z23/contrib");
     }
-    home = getenv("HOME");
-    if (!home || !apc_path_ok(home, 0)) return 0;
+    home = apc_home();
+    if (!home) return 0;
     return apc_copy_state(buf, cap, home, ".local/state/z23/contrib");
+}
+
+int apc_default_config(char *buf, size_t cap)
+{
+    const char *home = apc_home();
+    int n;
+    if (!buf || cap < 64 || !home) return 0;
+    n = snprintf(buf, cap, "%s/.config/z23/contrib-worker.json", home);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return apc_path_ok(buf, 1);
+}
+
+int apc_default_board(char *buf, size_t cap, const char *state_dir)
+{
+    char state[1024];
+    const char *root = state_dir;
+    if (!buf || cap < 64) return 0;
+    if (!root) {
+        if (!apc_default_state(state, sizeof state)) return 0;
+        root = state;
+    }
+    return apc_copy_state(buf, cap, root, "board.json");
+}
+
+int apc_env_pubkey(const char **out)
+{
+    const char *env = getenv("Z23_CONTRIB_PUBKEY");
+    if (!out || !apc_hex64(env)) return 0;
+    *out = env;
+    return 1;
 }
 
 static int apc_targets(const struct cn_post *post, const char *need)

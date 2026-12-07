@@ -27,6 +27,11 @@ struct apc_in {
     int now_set;
 };
 
+struct apc_hold {
+    char config[1024];
+    char board[1024];
+};
+
 static const char *apc_msg(const char *code)
 {
     static const struct {
@@ -37,6 +42,7 @@ static const char *apc_msg(const char *code)
         { "BAD_BOARD", "board_file must be a bounded offline post list" },
         { "BAD_REPO", "repo_root must be a local path without traversal" },
         { "BAD_CLAIMANT", "claimant_pubkey must be 64 lowercase hex characters" },
+        { "BAD_KEY", "Z23_CONTRIB_PUBKEY must be 64 lowercase hex characters" },
         { "BAD_STATE", "state_dir must be a local path without traversal" },
         { "BAD_SCRATCH", "scratch_parent must be a local path without traversal" },
         { "BAD_DRIVER", "driver must be an allowlisted driver id" },
@@ -139,11 +145,46 @@ static int apc_driver_known(const char *id)
 
 static const char *apc_take_req(const struct json_value *input, struct apc_in *out)
 {
-    if (!apc_str(json_get(input, "config"), &out->config)) return "BAD_CONFIG";
-    if (!apc_str(json_get(input, "board_file"), &out->board)) return "BAD_BOARD";
-    if (!apc_str(json_get(input, "repo_root"), &out->repo)) return "BAD_REPO";
-    if (!apc_str(json_get(input, "claimant_pubkey"), &out->claimant))
+    if (!apc_opt(json_get(input, "config"), &out->config)) return "BAD_CONFIG";
+    if (!apc_opt(json_get(input, "board_file"), &out->board)) return "BAD_BOARD";
+    if (!apc_opt(json_get(input, "repo_root"), &out->repo)) return "BAD_REPO";
+    if (!apc_opt(json_get(input, "claimant_pubkey"), &out->claimant))
         return "BAD_CLAIMANT";
+    return NULL;
+}
+
+static const char *apc_one(const char *path, int allow, const char *code)
+{
+    if (path && !apc_path_ok(path, allow)) return code;
+    return NULL;
+}
+
+static const char *apc_paths_given(const struct apc_in *in)
+{
+    const char *code = apc_one(in->config, 1, "BAD_CONFIG");
+    if (!code) code = apc_one(in->board, 1, "BAD_BOARD");
+    if (!code) code = apc_one(in->repo, 1, "BAD_REPO");
+    if (!code) code = apc_one(in->state_dir, 0, "BAD_STATE");
+    if (!code) code = apc_one(in->scratch, 0, "BAD_SCRATCH");
+    if (!code) code = apc_one(in->driver_bin, 1, "BAD_DRIVER_BIN");
+    return code;
+}
+
+static const char *apc_fill(struct apc_in *in, struct apc_hold *hold)
+{
+    if (!in->config) {
+        if (!apc_default_config(hold->config, sizeof hold->config))
+            return "BAD_CONFIG";
+        in->config = hold->config;
+    }
+    if (!in->board) {
+        if (!apc_default_board(hold->board, sizeof hold->board, in->state_dir))
+            return "BAD_BOARD";
+        in->board = hold->board;
+    }
+    if (!in->repo) in->repo = ".";
+    if (in->claimant) return NULL;
+    if (!apc_env_pubkey(&in->claimant)) return "BAD_KEY";
     return NULL;
 }
 
@@ -203,10 +244,14 @@ static const char *apc_clock(struct apc_in *in)
     return NULL;
 }
 
-static const char *apc_take_rest(struct apc_in *in)
+static const char *apc_take_rest(struct apc_in *in, struct apc_hold *hold)
 {
     const char *code;
-    if (!apc_hex64(in->claimant)) return "BAD_CLAIMANT";
+    if (in->claimant && !apc_hex64(in->claimant)) return "BAD_CLAIMANT";
+    code = apc_paths_given(in);
+    if (code) return code;
+    code = apc_fill(in, hold);
+    if (code) return code;
     code = apc_paths(in);
     if (code) return code;
     code = apc_driver_pair(in);
@@ -216,7 +261,7 @@ static const char *apc_take_rest(struct apc_in *in)
 }
 
 static const char *apc_take(const struct zcl_command_request *req,
-                            struct apc_in *out)
+                            struct apc_in *out, struct apc_hold *hold)
 {
     const struct json_value *input;
     const char *code;
@@ -229,7 +274,7 @@ static const char *apc_take(const struct zcl_command_request *req,
     if (code) return code;
     code = apc_take_nums(input, out);
     if (code) return code;
-    return apc_take_rest(out);
+    return apc_take_rest(out, hold);
 }
 
 static const char *apc_text(const char *text)
@@ -375,6 +420,7 @@ void zcl_native_handle_fleet_contrib_autopilot(
     const struct zcl_command_request *req, struct zcl_command_reply *reply)
 {
     struct apc_in in;
+    struct apc_hold hold;
     struct zcl_contrib_worker_policy policy;
     struct zcl_contrib_budget_limits limits;
     struct zcl_contrib_autopilot_cfg cfg;
@@ -385,7 +431,7 @@ void zcl_native_handle_fleet_contrib_autopilot(
     size_t count = 0;
     int ticks = 0;
     if (!reply) return;
-    code = apc_take(req, &in);
+    code = apc_take(req, &in, &hold);
     if (!code)
         code = apc_prepare(reply, &in, state, sizeof state, &policy, &limits,
                            &cands, &count, &cfg);
