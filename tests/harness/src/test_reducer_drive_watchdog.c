@@ -10,6 +10,7 @@
  * gives a nonzero age (threshold 0s trips on any nonzero age).
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "conditions/batch_fsync_slow.h"

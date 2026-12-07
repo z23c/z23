@@ -24,6 +24,7 @@
 /* realpath() needs __USE_MISC; -D_POSIX_C_SOURCE=200809L alone does not declare it. */
 #define _DEFAULT_SOURCE
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_activation.h"

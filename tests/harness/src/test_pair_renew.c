@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: pairing renewal plan/confirm plus authenticated in-band rollover,
  * overlap preservation, typed fail-closed refusal and secret hygiene. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/native_command.h"
 #include "command/native_fleet_objectives.h"
@@ -16,7 +17,9 @@
 #include "util/authority_receipt.h"
 #include "crypto/sha256.h"
 #include <fcntl.h>
+#if !defined(_WIN32)
 #include <poll.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>

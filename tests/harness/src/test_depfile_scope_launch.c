@@ -4,6 +4,7 @@
  * real build so the test observes the arguments and the private directory
  * without compiling the repository. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/fixture_environment.h"
 
@@ -16,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -180,6 +183,11 @@ static bool dsl_linker_env(const char *root, const char *bins, const char *mode)
     return true;
 }
 
+/* The fork rigs are POSIX-only: each forks a child (or a stub make/selector
+ * child) and drives it through fork/waitpid/pipe/dup2/execl/kill, none of
+ * which the Windows CRT provides. Windows keeps the in-process launch tests
+ * (success, make-fails and the work-gone checks), which need no fork. */
+#if !defined(_WIN32)
 static bool dsl_linker_fixture_child(const char *root, const char *bins,
                                      const char *mode, const char *override,
                                      const char *makeflags, int runs,
@@ -237,6 +245,7 @@ static int test_depfile_scope_linker(const char *root, const char *bins)
     } _test_next:;
     return failures;
 }
+#endif /* !defined(_WIN32) */
 
 static bool dsl_selector_script(const char *root)
 {
@@ -273,6 +282,7 @@ static bool dsl_fake_compiler(const char *bins, const char *name, const char *ac
     return n > 0 && n < (int)sizeof body && dsl_write(path, body) == 0;
 }
 
+#if !defined(_WIN32)
 static bool dsl_selector_start(const char *script, int *fd, pid_t *child)
 {
     int fds[2];
@@ -368,6 +378,7 @@ static int test_depfile_scope_compilers(const char *root, const char *bins)
     failures += !fixture_env_restore(&path);
     return failures;
 }
+#endif /* !defined(_WIN32) */
 
 static int test_depfile_scope_success(const char *root, const char *bin_dir)
 {
@@ -420,6 +431,7 @@ static int test_depfile_scope_make_fails(const char *root, const char *bin_dir)
     return failures;
 }
 
+#if !defined(_WIN32)
 static int dsl_ready(pid_t pid, const char *path)
 {
     for (;;) {
@@ -536,6 +548,7 @@ static int test_depfile_scope_signal(const char *root, const char *bin_dir)
     failures += !fixture_env_restore(&path);
     return failures;
 }
+#endif /* !defined(_WIN32) */
 
 static int dsl_work_gone(const char *root)
 {
@@ -576,6 +589,7 @@ int test_depfile_scope_launch(void)
     failures = test_depfile_scope_success(root, bins);
     if (failures == 0 && !dsl_work_gone(root))
         failures = 1;
+#if !defined(_WIN32)
     if (failures == 0)
         failures = test_depfile_scope_linker(root, bins);
     if (failures == 0)
@@ -584,14 +598,17 @@ int test_depfile_scope_launch(void)
         failures = 1;
     if (failures == 0)
         failures = test_depfile_scope_selector_signal(root, bins);
+#endif
     if (failures == 0)
         failures = test_depfile_scope_make_fails(root, bins);
+#if !defined(_WIN32)
     if (failures == 0 && !dsl_work_gone(root))
         failures = 1;
     if (failures == 0)
         failures = test_depfile_scope_signal(root, bins);
     if (failures == 0 && !dsl_work_gone(root))
         failures = 1;
+#endif
     (void)test_rm_rf_recursive(root);
     (void)test_rm_rf_recursive(bins);
     if (failures == 0)

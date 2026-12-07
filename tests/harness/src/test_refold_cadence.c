@@ -8,6 +8,7 @@
  * When either gate is active it applies (and honors its env knobs); clearing
  * the gate restores the inert identity. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "jobs/refold_cadence.h"

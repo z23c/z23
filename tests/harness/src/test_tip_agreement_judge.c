@@ -14,6 +14,7 @@
  * the verdict token and exit code it must produce. A case that must be
  * refused before judging expects an empty token and exit code 2. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_evidence_judge.h"

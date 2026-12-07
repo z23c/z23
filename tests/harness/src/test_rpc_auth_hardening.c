@@ -12,6 +12,7 @@
  *   6. Ban expiry (time-based)
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"

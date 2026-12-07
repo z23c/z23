@@ -2,6 +2,7 @@
  * purpose: Drive both shop hotfork acceptance functions with a stand-in
  *          dev binary. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "reflex_hotfork_shop.h"
