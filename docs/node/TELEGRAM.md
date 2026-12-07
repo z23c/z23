@@ -1,7 +1,7 @@
 # Telegram from z23
 
 `z23 telegram` lets any agent or operator on a fleet host message the owner
-through one Telegram bot and read the owner's replies. Four leaves live under
+through one Telegram bot and read the owner's replies. Five leaves live under
 `ops telegram`; `z23 telegram <leaf>` is the short spelling.
 
 | Command | Does | MCP |
@@ -9,6 +9,7 @@ through one Telegram bot and read the owner's replies. Four leaves live under
 | `telegram status` | checks the credentials file, asks the bot `getMe`, reports the poll lock | read |
 | `telegram send` | sends text to the owner chat | needs `idempotency_key` |
 | `telegram inbox` | takes new direct messages from allowlisted users | read |
+| `telegram watch` | waits until an allowlisted message arrives, or the timeout elapses | read |
 | `telegram configure` | writes the credentials file from stdin | refused (owner authority) |
 
 ## Setup
@@ -85,6 +86,26 @@ z23 telegram inbox --wait_s=30
 - Message text is cut at 3000 bytes (`truncated: true`).
 
 <!-- claim: symbol-present tg_group_wanted tools/command/native_telegram_command.c # optional reliable group filtering -->
+
+## Watch
+
+`telegram watch` holds `poll.lock` for one wait and returns the same
+`zcl.telegram.inbox.v1` batch as `telegram inbox`, plus `timed_out` and
+`polls`.
+
+```sh
+z23 telegram watch --timeout_s=300 --poll_s=30
+```
+
+- `reliable` defaults to true. An unacknowledged pending batch returns
+  immediately, with no `getUpdates` call.
+- `--ack=<receipt>` acknowledges that batch, the same receipt `telegram
+  inbox` accepts, then the watch waits for the next message.
+- Each `getUpdates` long poll uses the smaller of `poll_s` (1..50, default
+  30) and the seconds still left in `timeout_s` (1..3600, default 300).
+- A matching message returns immediately with `timed_out` false and a
+  durable receipt. When `timeout_s` elapses with nothing new, the command
+  succeeds with `count` 0 and `timed_out` true.
 
 ## Transport
 

@@ -1758,7 +1758,7 @@ ZCL_COMMAND_READY_COMMAND(
 /* Telegram bot access for agents on any fleet host. `z23 telegram <leaf>` is
  * the short spelling of each leaf. The bot token lives in the owner-private
  * ~/.config/z23/telegram.env and never appears in argv, output or logs. */
-ZCL_COMMAND_BRANCH("ops.telegram", "ops", "Telegram bot: status, send, inbox, configure",
+ZCL_COMMAND_BRANCH("ops.telegram", "ops", "Telegram bot: status, send, inbox, watch, configure",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.telegram.status", "ops.telegram", "telegram.status",
@@ -1797,6 +1797,19 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE, ZCL_COMMAND_CAP_NONE,
     ZCL_COMMAND_TRAIT_NONE, ZCL_COMMAND_TRANSPORT_NATIVE,
     zcl_native_handle_ops_telegram_inbox)
+ZCL_COMMAND_READY_READ(
+    "ops.telegram.watch", "ops.telegram", "telegram.watch",
+    "Wait until an allowlisted Telegram message arrives",
+    "Holds this host poll lock for one watch. reliable defaults to true: an unacknowledged pending batch returns immediately with no getUpdates call. ack acknowledges that batch first, the same receipt telegram inbox accepts, then the watch waits. Otherwise getUpdates repeats until a matching message arrives, timeout_s elapses, or the Bot API returns a fatal error. timeout_s is a whole number from 1 to 3600 and defaults to 300. poll_s is a whole number from 1 to 50 and defaults to 30. Each getUpdates timeout is the smaller of poll_s and the seconds still left. The reply is zcl.telegram.inbox.v1 plus timed_out and polls. group_chat_id follows telegram inbox. One poller per bot; a second getUpdates consumer is POLLER_CONFLICT.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET, "telegram,watch,inbox,receive,poll,wakeup",
+    "zcl.telegram.watch.input.v1", "zcl.telegram.inbox.v1",
+    "timeout_s,poll_s,reliable,group_chat_id,ack", "",
+    "z23 telegram watch --timeout_s=300 --poll_s=30",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE, ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_NONE, ZCL_COMMAND_TRANSPORT_NATIVE,
+    zcl_native_handle_ops_telegram_watch)
 ZCL_COMMAND_READY_COMMAND(
     "ops.telegram.configure", "ops.telegram", "telegram.configure",
     "Save Telegram credentials from standard input",

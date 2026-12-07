@@ -11,6 +11,7 @@
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "mcp/mcp_policy.h"
+#include "platform/clock.h"
 #include "platform/process_lock.h"
 #include "platform/temp_directory.h"
 #include "domain/encoding/base58.h"
@@ -45,9 +46,14 @@ struct tgt_fake {
     const char *script_body;
     bool fail_transport;
     int next_id;
+    const char *queue[4];
+    int queue_n;
+    int queue_i;
+    bool advance_s;
 };
 
 static struct tgt_fake g_fake;
+static int64_t g_watch_ns;
 static struct zcl_command_reply r;
 static bool clean;
 static char g_root[PLATFORM_TEMP_PATH_MAX];
@@ -59,6 +65,39 @@ static bool tgt_respond(struct tg_response *out, int status, const char *body)
     out->body = strdup(body);
     out->len = strlen(body);
     return out->body != NULL;
+}
+
+static int tgt_body_timeout(const char *body)
+{
+    const char *p = body ? strstr(body, "\"timeout\":") : NULL;
+    int value = 0;
+    if (!p)
+        return 0;
+    p += 10;
+    while (*p >= '0' && *p <= '9') {
+        value = value * 10 + (*p - '0');
+        p++;
+    }
+    return value;
+}
+
+static void tgt_watch_advance(const struct tgt_fake *fake, const char *body)
+{
+    int waited;
+    if (!fake->advance_s)
+        return;
+    waited = tgt_body_timeout(body);
+    if (waited > 0)
+        g_watch_ns += (int64_t)waited * 1000000000LL;
+}
+
+static bool tgt_watch_queued(struct tgt_fake *fake, struct tg_response *out)
+{
+    const char *body;
+    if (fake->queue_i >= fake->queue_n || fake->queue_i >= 4)
+        return false;
+    body = fake->queue[fake->queue_i++];
+    return body && tgt_respond(out, 200, body);
 }
 
 static bool tgt_transport(void *ctx, const char *token, const char *method, const char *body,
@@ -74,6 +113,9 @@ static bool tgt_transport(void *ctx, const char *token, const char *method, cons
     f->calls++;
     if (f->fail_transport)
         return false;
+    tgt_watch_advance(f, body);
+    if (tgt_watch_queued(f, out))
+        return true;
     if (f->script_body) {
         const char *scripted = f->script_body;
         f->script_body = NULL;
@@ -1368,12 +1410,14 @@ static int tgt_registry_cases(void)
     const struct zcl_command_spec *send = zcl_command_registry_find(reg, "telegram.send", NULL);
     const struct zcl_command_spec *config = zcl_command_registry_find(reg, "ops.telegram.configure", NULL);
     const struct zcl_command_spec *inbox = zcl_command_registry_find(reg, "telegram.inbox", NULL);
+    const struct zcl_command_spec *watch = zcl_command_registry_find(reg, "telegram.watch", NULL);
     struct json_value with_key = {0}, without_key = {0}, empty = {0};
     static const char keyed[] = "{\"text\":\"hi\",\"idempotency_key\":\"k1\"}";
     static const char plain[] = "{\"text\":\"hi\"}";
     TEST_CASE("telegram leaves carry the right MCP classification") {
-        ASSERT(send && config && inbox);
+        ASSERT(send && config && inbox && watch);
         ASSERT_STR_EQ(send->path, "ops.telegram.send");
+        ASSERT_STR_EQ(watch->path, "ops.telegram.watch");
         ASSERT(json_read(&with_key, keyed, strlen(keyed)));
         ASSERT(json_read(&without_key, plain, strlen(plain)));
         ASSERT(json_read(&empty, "{}", 2));
@@ -1381,6 +1425,7 @@ static int tgt_registry_cases(void)
         ASSERT(!mcp_policy_allows(send, reg, &without_key, &why));
         ASSERT(!mcp_policy_allows(config, reg, &empty, &why));
         ASSERT(mcp_policy_allows(inbox, reg, &empty, &why));
+        ASSERT(mcp_policy_allows(watch, reg, &empty, &why));
         json_free(&with_key);
         json_free(&without_key);
         json_free(&empty);
@@ -1525,6 +1570,317 @@ static int tgt_curl_case(void)
     return failures;
 }
 
+static const char tgt_watch_empty[] = "{\"ok\":true,\"result\":[]}";
+static const char tgt_watch_hello[] =
+    "{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":{\"message_id\":1,\"date\":1,"
+    "\"text\":\"hello\",\"from\":{\"id\":4242,\"username\":\"owner\"},"
+    "\"chat\":{\"id\":4242,\"type\":\"private\"}}}]}";
+static const char tgt_watch_pong[] =
+    "{\"ok\":true,\"result\":[{\"update_id\":11,\"message\":{\"message_id\":2,\"date\":2,"
+    "\"text\":\"pong\",\"from\":{\"id\":4242,\"username\":\"owner\"},"
+    "\"chat\":{\"id\":4242,\"type\":\"private\"}}}]}";
+
+static int64_t tgt_watch_mono(void *self)
+{
+    (void)self;
+    return g_watch_ns;
+}
+
+static int64_t tgt_watch_wall(void *self)
+{
+    (void)self;
+    return 0;
+}
+
+static const clock_iface_t tgt_watch_clock = {
+    .now_monotonic_ns = tgt_watch_mono,
+    .now_wall_ms = tgt_watch_wall,
+};
+
+struct tgt_watch_env {
+    char saved[PLATFORM_TEMP_PATH_MAX + 32];
+    const clock_iface_t *clock;
+    bool had;
+    bool changed;
+};
+
+static bool tgt_watch_begin(struct tgt_watch_env *env, const char *name)
+{
+    const char *old = getenv("XDG_STATE_HOME");
+    char path[PLATFORM_TEMP_PATH_MAX + 64];
+    env->had = old != NULL;
+    env->changed = false;
+    env->saved[0] = '\0';
+    env->clock = clock_default();
+    g_watch_ns = 0;
+    clock_set_default(&tgt_watch_clock);
+    if (old && snprintf(env->saved, sizeof env->saved, "%s", old) >= (int)sizeof env->saved)
+        return false;
+    if (snprintf(path, sizeof path, "%s/%s", g_root, name) >= (int)sizeof path)
+        return false;
+    if (setenv("XDG_STATE_HOME", path, 1) != 0)
+        return false;
+    env->changed = true;
+    memset(&g_fake, 0, sizeof g_fake);
+    g_fake.advance_s = true;
+    return tgt_write_file(g_env, TGT_ENV_TEXT, 0600);
+}
+
+static void tgt_watch_end(struct tgt_watch_env *env)
+{
+    if (env->clock)
+        clock_set_default(env->clock);
+    g_fake.advance_s = false;
+    g_fake.queue_n = 0;
+    g_fake.queue_i = 0;
+    if (!env->changed)
+        return;
+    if (env->had)
+        (void)setenv("XDG_STATE_HOME", env->saved, 1);
+    else
+        unsetenv("XDG_STATE_HOME");
+}
+
+static bool tgt_watch_int_is(const struct zcl_command_reply *reply, const char *key, int64_t want)
+{
+    const struct json_value *value = json_get(&reply->data, key);
+    return value && value->type == JSON_INT && json_get_int(value) == want;
+}
+
+static bool tgt_watch_bool_is(const struct zcl_command_reply *reply, const char *key, bool want)
+{
+    const struct json_value *value = json_get(&reply->data, key);
+    return value && value->type == JSON_BOOL && json_get_bool(value) == want;
+}
+
+static const char *tgt_watch_text(const struct zcl_command_reply *reply)
+{
+    return json_get_str(json_get(json_at(json_get(&reply->data, "messages"), 0), "text"));
+}
+
+static bool tgt_watch_schema(const struct zcl_command_reply *reply, bool canary_free)
+{
+    const char *schema = json_get_str(json_get(&reply->data, "schema"));
+    return canary_free && reply->status == ZCL_COMMAND_STATUS_PASSED && schema &&
+           !strcmp(schema, "zcl.telegram.inbox.v1");
+}
+
+static bool tgt_watch_copy_receipt(const struct zcl_command_reply *reply, char out[65])
+{
+    const char *text = json_get_str(json_get(&reply->data, "receipt"));
+    if (!text || strlen(text) != 64)
+        return false;
+    memcpy(out, text, 65);
+    return true;
+}
+
+static bool tgt_field_is(const char *body, const char *key, int want)
+{
+    char needle[48];
+    const char *at;
+    if (snprintf(needle, sizeof needle, "\"%s\":%d", key, want) >= (int)sizeof needle)
+        return false;
+    at = strstr(body, needle);
+    if (!at)
+        return false;
+    at += strlen(needle);
+    return *at < '0' || *at > '9';
+}
+
+static bool tgt_watch_no_messages(const struct zcl_command_reply *reply)
+{
+    const struct json_value *messages = json_get(&reply->data, "messages");
+    return messages && messages->type == JSON_ARR && json_size(messages) == 0;
+}
+
+static int tgt_watch_pending_case(void)
+{
+    int failures = 0;
+    struct tgt_watch_env env = {0};
+    char receipt[65];
+    TEST_CASE("telegram watch returns a pending reliable batch with no getUpdates") {
+        ASSERT(tgt_watch_begin(&env, "watch-pending"));
+        tgt_script(200, tgt_watch_hello);
+        ASSERT(tgt_call("ops.telegram.inbox", "{\"reliable\":true,\"wait_s\":0}", &r, &clean));
+        ASSERT(tgt_watch_schema(&r, clean));
+        ASSERT(tgt_watch_int_is(&r, "count", 1));
+        ASSERT(tgt_watch_copy_receipt(&r, receipt));
+        ASSERT_STR_EQ(tgt_watch_text(&r), "hello");
+        json_free(&r.data);
+        ASSERT(tgt_call("ops.telegram.watch", "{}", &r, &clean));
+        ASSERT(tgt_watch_schema(&r, clean));
+        ASSERT_EQ(g_fake.calls, 1);
+        ASSERT(tgt_watch_int_is(&r, "count", 1));
+        ASSERT(tgt_watch_int_is(&r, "polls", 0));
+        ASSERT(tgt_watch_bool_is(&r, "timed_out", false));
+        ASSERT(tgt_watch_int_is(&r, "bot_id", 7777777777LL));
+        ASSERT_STR_EQ(tgt_watch_text(&r), "hello");
+        ASSERT_STR_EQ(json_get_str(json_get(&r.data, "receipt")), receipt);
+    } TEST_END
+    tgt_watch_end(&env);
+    json_free(&r.data);
+    return failures;
+}
+
+static int tgt_watch_poll_case(void)
+{
+    int failures = 0;
+    struct tgt_watch_env env = {0};
+    const char *receipt;
+    TEST_CASE("telegram watch returns on the second poll when the first is empty") {
+        ASSERT(tgt_watch_begin(&env, "watch-poll"));
+        g_fake.queue[0] = tgt_watch_empty;
+        g_fake.queue[1] = tgt_watch_hello;
+        g_fake.queue_n = 2;
+        ASSERT(tgt_call("ops.telegram.watch", "{\"timeout_s\":300,\"poll_s\":30}", &r, &clean));
+        ASSERT(tgt_watch_schema(&r, clean));
+        ASSERT_EQ(g_fake.calls, 2);
+        ASSERT(tgt_field_is(g_fake.body[0], "timeout", 30));
+        ASSERT(tgt_field_is(g_fake.body[1], "timeout", 30));
+        ASSERT(tgt_watch_int_is(&r, "polls", 2));
+        ASSERT(tgt_watch_bool_is(&r, "timed_out", false));
+        ASSERT(tgt_watch_int_is(&r, "count", 1));
+        ASSERT_STR_EQ(tgt_watch_text(&r), "hello");
+        receipt = json_get_str(json_get(&r.data, "receipt"));
+        ASSERT(receipt && strlen(receipt) == 64);
+        ASSERT(tgt_watch_int_is(&r, "bot_id", 7777777777LL));
+    } TEST_END
+    tgt_watch_end(&env);
+    json_free(&r.data);
+    return failures;
+}
+
+static int tgt_watch_timeout_case(void)
+{
+    int failures = 0;
+    struct tgt_watch_env env = {0};
+    TEST_CASE("telegram watch reports timeout when every poll is empty") {
+        ASSERT(tgt_watch_begin(&env, "watch-timeout"));
+        ASSERT(tgt_call("ops.telegram.watch", "{\"timeout_s\":5,\"poll_s\":2}", &r, &clean));
+        ASSERT(tgt_watch_schema(&r, clean));
+        ASSERT_EQ(g_fake.calls, 3);
+        ASSERT(tgt_field_is(g_fake.body[0], "timeout", 2));
+        ASSERT(tgt_field_is(g_fake.body[1], "timeout", 2));
+        ASSERT(tgt_field_is(g_fake.body[2], "timeout", 1));
+        ASSERT(tgt_watch_int_is(&r, "polls", 3));
+        ASSERT(tgt_watch_bool_is(&r, "timed_out", true));
+        ASSERT(tgt_watch_int_is(&r, "count", 0));
+        ASSERT(tgt_watch_no_messages(&r));
+        ASSERT(json_get(&r.data, "receipt") == NULL);
+        ASSERT(tgt_watch_int_is(&r, "bot_id", 7777777777LL));
+    } TEST_END
+    tgt_watch_end(&env);
+    json_free(&r.data);
+    return failures;
+}
+
+static int tgt_watch_ack_case(void)
+{
+    int failures = 0;
+    struct tgt_watch_env env = {0};
+    char receipt[65], ack[96], next[65];
+    TEST_CASE("telegram watch ack clears the pending spool before waiting") {
+        ASSERT(tgt_watch_begin(&env, "watch-ack"));
+        tgt_script(200, tgt_watch_hello);
+        ASSERT(tgt_call("ops.telegram.inbox", "{\"reliable\":true,\"wait_s\":0}", &r, &clean));
+        ASSERT(tgt_watch_copy_receipt(&r, receipt));
+        json_free(&r.data);
+        g_fake.queue[0] = tgt_watch_pong;
+        g_fake.queue_n = 1;
+        ASSERT(snprintf(ack, sizeof ack, "{\"ack\":\"%s\"}", receipt) < (int)sizeof ack);
+        ASSERT(tgt_call("ops.telegram.watch", ack, &r, &clean));
+        ASSERT(tgt_watch_schema(&r, clean));
+        ASSERT_EQ(g_fake.calls, 2);
+        ASSERT(tgt_field_is(g_fake.body[1], "offset", 11));
+        ASSERT(tgt_watch_int_is(&r, "polls", 1));
+        ASSERT(tgt_watch_bool_is(&r, "timed_out", false));
+        ASSERT(tgt_watch_int_is(&r, "count", 1));
+        ASSERT_STR_EQ(tgt_watch_text(&r), "pong");
+        ASSERT(tgt_watch_copy_receipt(&r, next));
+        ASSERT(strcmp(next, receipt) != 0);
+    } TEST_END
+    tgt_watch_end(&env);
+    json_free(&r.data);
+    return failures;
+}
+
+static int tgt_watch_invalid_case(void)
+{
+    int failures = 0;
+    struct tgt_watch_env env = {0};
+    static const char *const registry_bad[] = {
+        "{\"timeout_s\":0}", "{\"timeout_s\":3601}", "{\"poll_s\":0}", "{\"poll_s\":51}",
+        "{\"group_chat_id\":0}", "{\"group_chat_id\":1}"
+    };
+    static const char *const refused[] = {
+        "{\"group_chat_id\":-100124}", "{\"ack\":\"nope\"}"
+    };
+    static const char *const direct_bad[] = {
+        "{\"timeout_s\":0}", "{\"timeout_s\":3601}", "{\"poll_s\":0}", "{\"poll_s\":51}"
+    };
+    static const char *const direct_group[] = {
+        "{\"group_chat_id\":0}", "{\"group_chat_id\":1}"
+    };
+    TEST_CASE("telegram watch rejects bad bounds and inbox options before transport") {
+        ASSERT(tgt_watch_begin(&env, "watch-invalid"));
+        for (size_t i = 0; i < sizeof registry_bad / sizeof registry_bad[0]; i++) {
+            char out[4096];
+            enum zcl_command_exit code;
+            ASSERT(tgt_registry_call("ops.telegram.watch", registry_bad[i], out, sizeof out, &code));
+            ASSERT_EQ(code, ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(out, "\"INVALID_INPUT\"") != NULL);
+        }
+        for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+            char out[4096];
+            enum zcl_command_exit code;
+            ASSERT(tgt_registry_call("ops.telegram.watch", refused[i], out, sizeof out, &code));
+            ASSERT_EQ(code, ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(out, "\"TELEGRAM_BAD_INBOX_OPTIONS\"") != NULL);
+        }
+        for (size_t i = 0; i < sizeof direct_bad / sizeof direct_bad[0]; i++) {
+            ASSERT(tgt_call("ops.telegram.watch", direct_bad[i], &r, &clean));
+            ASSERT(tgt_failed(&r, "INVALID_INPUT"));
+            ASSERT(clean);
+            json_free(&r.data);
+        }
+        for (size_t i = 0; i < sizeof direct_group / sizeof direct_group[0]; i++) {
+            ASSERT(tgt_call("ops.telegram.watch", direct_group[i], &r, &clean));
+            ASSERT(tgt_failed(&r, "TELEGRAM_BAD_INBOX_OPTIONS"));
+            ASSERT(clean);
+            json_free(&r.data);
+        }
+        ASSERT_EQ(g_fake.calls, 0);
+    } TEST_END
+    tgt_watch_end(&env);
+    json_free(&r.data);
+    return failures;
+}
+
+static int tgt_watch_descriptor_case(void)
+{
+    int failures = 0;
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "ops.telegram.watch", NULL);
+    struct zcl_command_input_descriptor d;
+    TEST_CASE("telegram watch descriptors expose timeout poll and inbox types") {
+        ASSERT(spec && zcl_command_registry_input_descriptor(spec, "timeout_s", &d));
+        ASSERT_EQ(d.type, JSON_INT);
+        ASSERT_EQ(d.minimum, 1);
+        ASSERT_EQ(d.maximum, 3600);
+        ASSERT(zcl_command_registry_input_descriptor(spec, "poll_s", &d));
+        ASSERT_EQ(d.type, JSON_INT);
+        ASSERT_EQ(d.minimum, 1);
+        ASSERT_EQ(d.maximum, 50);
+        ASSERT(zcl_command_registry_input_descriptor(spec, "reliable", &d));
+        ASSERT_EQ(d.type, JSON_BOOL);
+        ASSERT(zcl_command_registry_input_descriptor(spec, "group_chat_id", &d));
+        ASSERT_EQ(d.type, JSON_INT);
+        ASSERT_EQ(d.minimum, INT64_MIN);
+        ASSERT_EQ(d.maximum, -1);
+    } TEST_END
+    return failures;
+}
+
 #endif
 
 int test_telegram(void)
@@ -1558,6 +1914,12 @@ int test_telegram(void)
     failures += tgt_status_case() + tgt_case_9() + tgt_case_10() + tgt_registry_cases() + tgt_case_wallet() + tgt_case_testnet_wif();
     failures += tgt_legacy_sent_case();
     failures += tgt_legacy_sent_next_case();
+    failures += tgt_watch_pending_case();
+    failures += tgt_watch_poll_case();
+    failures += tgt_watch_timeout_case();
+    failures += tgt_watch_ack_case();
+    failures += tgt_watch_invalid_case();
+    failures += tgt_watch_descriptor_case();
     failures += tgt_curl_case();
     tg_transport_override(NULL, NULL);
 #endif

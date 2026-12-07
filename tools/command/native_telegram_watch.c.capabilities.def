@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: capability row for ops.telegram.watch. */
+ZCL_MODULE_CAPABILITY("tools/command/native_telegram_watch.c", CAP_NONE, "validates watch bounds and drives the existing telegram poll, lock and state helpers; those sibling units own the credentials file, poll lock, pending spool and curl transport")

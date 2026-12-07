@@ -1,8 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: ops.telegram.status / send / inbox / configure. One bot, one
- * owner chat, text only; the token never reaches argv, output, logs or errors. */
+ * Purpose: ops.telegram.status / send / inbox / configure. Watch lives in
+ * native_telegram_watch.c. One bot, one owner chat, text only; the token
+ * never reaches argv, output, logs or errors. */
 #include "command/native_command.h"
 #include "command/native_telegram.h"
+#include "command/native_telegram_ops.h"
 #include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "base/hex.h"
@@ -29,7 +31,7 @@ static void tg_fail(struct zcl_command_reply *reply, enum zcl_command_exit exit_
                            mutated, message, hint);
 }
 
-static bool tg_load(struct zcl_command_reply *reply, struct tg_config *cfg)
+bool tg_load(struct zcl_command_reply *reply, struct tg_config *cfg)
 {
     char path[TG_PATH_MAX];
     enum tg_load state = tg_credentials_path(path, sizeof(path)) ? tg_credentials_load(path, cfg)
@@ -116,7 +118,7 @@ static void tg_internal(struct zcl_command_reply *reply, const char *phase)
             "the reply could not be built within its bounds", "retry");
 }
 
-static bool tg_poll_lock_path(char *out, size_t cap)
+bool tg_poll_lock_path(char *out, size_t cap)
 {
     char dir[TG_PATH_MAX];
     return tg_state_dir(dir, sizeof(dir)) && snprintf(out, cap, "%s/poll.lock", dir) < (int)cap;
@@ -531,7 +533,7 @@ static bool tg_batch_ack(struct zcl_command_reply *reply, const struct tg_config
 }
 
 /* 1 handled, 0 no batch, -1 refused. The lock is held by the caller. */
-static int tg_batch_existing(struct zcl_command_reply *reply, const struct tg_config *cfg,
+int tg_batch_existing(struct zcl_command_reply *reply, const struct tg_config *cfg,
                              const char *dir, bool reliable, int64_t group, const char *ack)
 {
     char wire[TG_PENDING_MAX];
@@ -587,7 +589,7 @@ static void tg_inbox_finish(struct zcl_command_reply *reply, const struct tg_con
     }
 }
 
-static void tg_inbox_poll(struct zcl_command_reply *reply, const struct tg_config *cfg,
+void tg_inbox_poll(struct zcl_command_reply *reply, const struct tg_config *cfg,
                           const char *dir, int64_t wait_s, bool reliable, int64_t group)
 {
     char body[256];

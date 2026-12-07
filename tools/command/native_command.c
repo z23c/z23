@@ -124,7 +124,7 @@ bool zcl_native_command_is_root(const char *word)
          * commands/ops.def): the build's version, source id and Tor link, one
          * word, no node. A child alias, not a root, so the twelve-root cap holds. */
         "version",
-        /* `z23 telegram <status|send|inbox|configure>` are bare aliases of the
+        /* `z23 telegram <status|send|inbox|watch|configure>` are bare aliases of the
          * ops.telegram leaves (engine/composition/commands/ops.def). */
         "telegram",
         /* `z23 api GET /status` is the bare alias of ops.api

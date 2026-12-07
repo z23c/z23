@@ -1099,17 +1099,36 @@ static bool cr_app_host_descriptor(const struct zcl_command_spec *spec,
     return true;
 }
 
+static bool cr_telegram_inbox_key(const char *key, struct zcl_command_input_descriptor *out)
+{
+    if (!strcmp(key, "reliable")) { out->type = JSON_BOOL; return true; }
+    if (!strcmp(key, "group_chat_id")) {
+        out->type = JSON_INT; out->minimum = INT64_MIN; out->maximum = -1; return true;
+    }
+    return false;
+}
+
+static bool cr_telegram_watch_key(const char *key, struct zcl_command_input_descriptor *out)
+{
+    if (!strcmp(key, "timeout_s")) {
+        out->type = JSON_INT; out->minimum = 1; out->maximum = 3600; return true;
+    }
+    if (!strcmp(key, "poll_s")) {
+        out->type = JSON_INT; out->minimum = 1; out->maximum = 50; return true;
+    }
+    return cr_telegram_inbox_key(key, out);
+}
+
 static bool cr_telegram_descriptor(const struct zcl_command_spec *spec, const char *key,
                                    struct zcl_command_input_descriptor *out)
 {
     if (!strcmp(spec->path, "ops.telegram.send") && !strcmp(key, "reply_to_message_id")) {
         out->type = JSON_INT; out->minimum = 1; out->maximum = INT64_MAX; return true;
     }
-    if (strcmp(spec->path, "ops.telegram.inbox")) return false;
-    if (!strcmp(key, "reliable")) { out->type = JSON_BOOL; return true; }
-    if (!strcmp(key, "group_chat_id")) {
-        out->type = JSON_INT; out->minimum = INT64_MIN; out->maximum = -1; return true;
-    }
+    if (!strcmp(spec->path, "ops.telegram.watch"))
+        return cr_telegram_watch_key(key, out);
+    if (!strcmp(spec->path, "ops.telegram.inbox"))
+        return cr_telegram_inbox_key(key, out);
     return false;
 }
 
