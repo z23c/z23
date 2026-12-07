@@ -1,9 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: pack one owned source hunk into a bounded pure-ASCII brief.
+ * Purpose: pack one owned source hunk and its Top-3 guardrails into a
+ * bounded pure-ASCII brief.
  * Pure C23, no allocation, Win32-portable. Symlinks are refused. */
 #include "command/native_dev_contrib_brief.h"
 
 #include "base/hex.h"
+#include "command/native_contrib_lesson_memory.h"
 #include "command/native_contrib_schema.h"
 #include "sha3/sha3.h"
 
@@ -288,6 +290,26 @@ static bool brief_header(struct brief_w *w,
         "Rules: Pure C23 only, <= 450 LOC/file, M <= 15, pure ASCII, edit only owned_paths; do not run broad repo searches.");
 }
 
+/* Top-3 area and Win32 lessons, at most 540 bytes, before the hunk. */
+static bool brief_guardrails(struct brief_w *w,
+                             const struct zcl_contrib_brief_request *req)
+{
+    struct zcl_contrib_lesson_v1 cat[ZCL_LESSON_COUNT];
+    char guard[544] = {0};
+    size_t got;
+    size_t n = 0;
+    bool is_win32 = req->area &&
+                    strcmp(req->area, "win32-portability") == 0;
+    memset(cat, 0, sizeof cat);
+    got = zcl_contrib_lesson_builtin_catalog(cat, ZCL_LESSON_COUNT);
+    if (got == 0) return false;
+    if (!zcl_contrib_lesson_format_top3(cat, got, req->area, is_win32,
+                                        guard, sizeof guard, &n))
+        return false;
+    if (n == 0 || n > 540) return false;
+    return brief_add(w, guard, n);
+}
+
 static bool brief_emit_line(struct brief_w *w, int num,
                             const unsigned char *p, size_t len)
 {
@@ -360,7 +382,8 @@ bool zcl_dev_contrib_brief_pack(const struct zcl_contrib_brief_request *req,
     w.n = 0;
     w.cap = ZCL_CONTRIB_BRIEF_MAX_BYTES;
     out->text[0] = '\0';
-    if (!brief_header(&w, req, out, focus_s, focus_e)) {
+    if (!brief_header(&w, req, out, focus_s, focus_e) ||
+        !brief_guardrails(&w, req)) {
         memset(out, 0, sizeof *out);
         return brief_err(err, err_cap, "brief_overflow"), false;
     }

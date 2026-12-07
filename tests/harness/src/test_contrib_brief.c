@@ -103,6 +103,25 @@ static int t_ascii(const char *s, size_t n)
     return s[n] == '\0';
 }
 
+/* Printable ASCII plus newlines only: no backtick, no control byte. */
+static int t_plain(const char *s, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '`') return 0;
+        if (c != '\n' && (c < 0x20 || c >= 0x7f)) return 0;
+    }
+    return s[n] == '\0';
+}
+
+static int t_before(const char *text, const char *earlier, const char *later)
+{
+    const char *a = strstr(text, earlier);
+    const char *b = strstr(text, later);
+    return a != NULL && b != NULL && a < b;
+}
+
 static int t_file_sha(const char *path, char hex[65])
 {
     unsigned char buf[8192];
@@ -302,6 +321,68 @@ static int t_cap(void)
         ASSERT(strstr(out.text, "   1: ") != NULL);
         ASSERT(t_ascii(out.text, out.bytes_written));
         ASSERT(t_hex64(out.blob_sha3_hex));
+        ASSERT(t_plain(out.text, out.bytes_written));
+        ASSERT(t_before(out.text, "[GUARDRAIL-3]", "   1: "));
+        ASSERT(out.slice_start_line <= out.slice_end_line);
+        ASSERT(out.slice_end_line < out.total_lines);
+        {
+            char mark[16];
+            char next[16];
+            int mw = snprintf(mark, sizeof mark, "%4d: ", out.slice_end_line);
+            int nw = snprintf(next, sizeof next, "%4d: ",
+                              out.slice_end_line + 1);
+            ASSERT(mw > 0 && (size_t)mw < sizeof mark);
+            ASSERT(nw > 0 && (size_t)nw < sizeof next);
+            ASSERT(strstr(out.text, mark) != NULL);
+            ASSERT(strstr(out.text, next) == NULL);
+        }
+    } TEST_END
+    t_rm(dir);
+    return failures;
+}
+
+static int t_guard(void)
+{
+    int failures = 0;
+    char dir[PATH_MAX];
+    char path[PATH_MAX];
+    struct zcl_contrib_brief_request req;
+    struct zcl_contrib_brief_out out;
+    char err[64];
+    dir[0] = '\0';
+    TEST_CASE("contrib_brief top-3 guardrails") {
+        ASSERT(test_mkdtemp(dir, sizeof dir, "cbrief") != NULL);
+        ASSERT(t_join(path, sizeof path, dir, "src"));
+        ASSERT(t_mkdir(path));
+        ASSERT(t_join(path, sizeof path, dir, "src/rows.c"));
+        ASSERT(t_rows(path));
+        t_req(&req, dir, "src/rows.c");
+        req.area = "win32-portability";
+        ASSERT(zcl_dev_contrib_brief_pack(&req, &out, err, sizeof err));
+        ASSERT(out.bytes_written <= ZCL_CONTRIB_BRIEF_MAX_BYTES);
+        ASSERT_EQ(out.bytes_written, strlen(out.text));
+        ASSERT_EQ(out.text[out.bytes_written], '\0');
+        ASSERT(t_plain(out.text, out.bytes_written));
+        ASSERT(strstr(out.text, "[GUARDRAIL-1] WIN32_POSIX_O_NOFOLLOW:") != NULL);
+        ASSERT(strstr(out.text, "[GUARDRAIL-2] WIN32_ENV_OR_TMP:") != NULL);
+        ASSERT(strstr(out.text, "[GUARDRAIL-3] MINGW_LLP64_PRI64:") != NULL);
+        ASSERT(strstr(out.text, "O_NOFOLLOW") != NULL);
+        ASSERT(strstr(out.text, "PRIu64") != NULL);
+        ASSERT(strstr(out.text, "windows_compat") != NULL);
+        ASSERT(t_before(out.text, "Rules:", "[GUARDRAIL-1]"));
+        ASSERT(t_before(out.text, "[GUARDRAIL-1]", "[GUARDRAIL-2]"));
+        ASSERT(t_before(out.text, "[GUARDRAIL-2]", "[GUARDRAIL-3]"));
+        ASSERT(t_before(out.text, "[GUARDRAIL-3]", "  25: row-025 body\n"));
+        ASSERT_EQ(out.truncated_lines, false);
+        req.area = "docs-claims";
+        ASSERT(zcl_dev_contrib_brief_pack(&req, &out, err, sizeof err));
+        ASSERT(strstr(out.text, "[GUARDRAIL-1] LINT_DOC_CLAIMS:") != NULL);
+        ASSERT(t_before(out.text, "[GUARDRAIL-1] LINT_DOC_CLAIMS:",
+                        "[GUARDRAIL-2]"));
+        ASSERT(t_before(out.text, "[GUARDRAIL-3]", "  25: row-025 body\n"));
+        ASSERT(out.bytes_written <= ZCL_CONTRIB_BRIEF_MAX_BYTES);
+        ASSERT(t_plain(out.text, out.bytes_written));
+        ASSERT_EQ(out.truncated_lines, false);
     } TEST_END
     t_rm(dir);
     return failures;
@@ -314,5 +395,6 @@ int test_contrib_brief(void)
     failures += t_reject();
     failures += t_ansi();
     failures += t_cap();
+    failures += t_guard();
     return failures;
 }
