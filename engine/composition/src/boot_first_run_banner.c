@@ -23,11 +23,13 @@ size_t boot_first_run_banner_text(char *buf, size_t cap, const char *datadir,
                      "Z23 node starting (data in %s).\n"
                      "%s"
                      "Leave this running; in another terminal run: z23 status\n"
+                     "Agent REST API (cookie-free): z23 api GET /status  (socket: %s/api.sock)\n"
                      "Stop with Ctrl-C. Guide: " BANNER_GUIDE_URL "\n",
                      (datadir && datadir[0]) ? datadir : "the default data directory",
                      first_run ? "First run: the first sync takes a while; "
                                  "z23 status shows how far it is.\n"
-                               : "");
+                               : "",
+                     (datadir && datadir[0]) ? datadir : "<datadir>");
     if (n < 0 || (size_t)n >= cap) {
         buf[0] = '\0';
         return 0;
@@ -42,7 +44,7 @@ void boot_first_run_banner_print(const struct app_context *ctx,
         printf("Created data directory: %s\n", ctx->datadir);
     if (!ctx || isatty(STDOUT_FILENO) != 1)
         return;
-    char text[PATH_MAX + 320];
+    char text[PATH_MAX * 2 + 512];
     if (boot_first_run_banner_text(text, sizeof(text), ctx->datadir,
                                    !datadir_existed, true) > 0) {
         fputs(text, stdout);

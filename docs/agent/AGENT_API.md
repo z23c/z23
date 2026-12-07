@@ -4,6 +4,32 @@
 
 Follow [the maintainer workflow](../THE_Z23_WAY.md) for review and landing. To add a command, use the [registry guide](../dev/CODEBASE_MAP.md) and the [native command reference](../dev/NATIVE_COMMAND_INTERFACE.md).
 
+## Cookie-free local REST API (/api/v1)
+
+On a node with Agent REST support, start with the `AF_UNIX` socket at
+`<datadir>/api.sock`. The node checks the owner's peer credentials, so local
+clients need no cookies or authentication headers. The native `z23 api` CLI
+dials the socket first. Pass the HTTP method and path as separate arguments
+without wrapping the request in a quoted command string.
+
+```sh
+z23 api GET /status
+z23 api POST /board/posts --body='...'
+```
+
+Substitute the JSON request body for `...`. Cookie-free loopback TCP reads
+are guarded against DNS rebinding and cross-site requests. Public GET routes
+include `/api/v1`, `/api/v1/openapi.json`, `/api/v1/status`, `/api/v1/work`,
+`/api/v1/wiki`, and `/api/v1/board/posts`.
+
+For scoped access, mint a stateless, attenuated `zcap1_` Bearer capability
+with `POST /api/v1/auth/mint` over `api.sock` only. Reuse the same
+`Idempotency-Key` when retrying a write. To opt out of the legacy `.cookie`
+file, start the node with `-nocookie` or set `nocookie=1` in its configuration.
+The `/api/v1` surface never exposes wallet spend or key-export commands.
+
+## Native command discovery
+
 Use the native command registry for registered commands, inputs and schemas.
 Inspect availability in the actual binary and target lane: the local producer
 can be newer than the running node. A failed probe or missing cookie means

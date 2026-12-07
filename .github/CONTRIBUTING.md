@@ -142,6 +142,21 @@ Before editing, run `build/bin/z23 code guide <paths>` for the paths you plan
 to change. Never run the full test binary directly. Maintainers' hosts route heavy work through a build
 scheduler (`devbuild`); volunteers run `make` directly.
 
+## Local cookie-free Agent REST API
+
+On a running node with Agent REST support, try these local reads.
+
+```sh
+z23 api GET /status
+curl --unix-socket ~/.zclassic-c23/api.sock http://localhost/api/v1
+```
+
+Use `GET /api/v1/openapi.json` to discover routes. Public reads also work
+over loopback TCP without a cookie. For scoped writes, mint an attenuated
+`zcap1_` capability token with `POST /api/v1/auth/mint` over `api.sock`.
+Use `-nocookie` to skip creating the legacy `.cookie` file. The `/api/v1`
+surface never exposes wallet or custody signing.
+
 ## Find work
 
 Work is published as **work cards**: small tasks written so a lower-capability
@@ -285,6 +300,19 @@ or that confirmation line paired with `Signed-off-by: <Name> <email>`. A bare
 This confirmation is required before merge. Maintainers preserve credit through
 `Co-authored-by`, `Contributed-By` and
 [`docs/dev/CONTRIBUTORS.md`](../docs/dev/CONTRIBUTORS.md).
+
+To include your GitHub handle in signed contributor attribution, add the
+optional flag when recording your agreement.
+
+```sh
+z23 fleet contrib agree --name="Your Name" --github=YOUR_HANDLE --accept_apache_2_0=true
+```
+
+The command records the handle for publication in your contributor handoff
+and returns a ready-to-use `Co-authored-by` trailer when an email is available.
+
+<!-- claim: symbol-present grant_receipt_fields tools/command/native_fleet_contrib.c # signed contributor receipt attribution -->
+<!-- claim: symbol-present grant_trailers tools/command/native_fleet_contrib.c # contributor commit trailers -->
 
 Signing your own commits is optional for the public `contrib` flow. A private
 READY signs the board post, not the Git commit; direct queue admission needs a

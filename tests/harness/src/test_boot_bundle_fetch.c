@@ -106,10 +106,16 @@ static int case_first_run_banner(void)
             "First run: the first sync takes a while; z23 status shows how "
             "far it is.\n"
             "Leave this running; in another terminal run: z23 status\n"
+            "Agent REST API (cookie-free): z23 api GET /status  (socket: /d/api.sock)\n"
             "Stop with Ctrl-C. Guide: https://z23.sh/start\n");
         n = boot_first_run_banner_text(b, sizeof(b), "/d", false, true);
         ASSERT(n > 0 && strstr(b, "First run") == NULL);
         ASSERT(strstr(b, "z23 status") != NULL);
+        ASSERT(strstr(b, "z23 api GET /status  (socket: /d/api.sock)") != NULL);
+        n = boot_first_run_banner_text(b, sizeof(b), NULL, true, true);
+        ASSERT(n > 0 && strstr(b, "z23 api GET /status  (socket: <datadir>/api.sock)") != NULL);
+        n = boot_first_run_banner_text(b, sizeof(b), "", true, true);
+        ASSERT(n > 0 && strstr(b, "z23 api GET /status  (socket: <datadir>/api.sock)") != NULL);
         n = boot_first_run_banner_text(b, sizeof(b), "/d", true, false);
         ASSERT(n == 0 && b[0] == '\0');
         ASSERT(boot_first_run_banner_text(b, 8, "/d", true, true) == 0);
