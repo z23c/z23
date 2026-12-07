@@ -846,7 +846,7 @@ static int args_arm_wallet_backup(const char *arg,
 static int args_arm_wallet_db(const char *arg, struct args_arm_state *st)
 {
     if (strncmp(arg, "-walletdb=", 10) != 0) return ARGS_ARM_NOMATCH;
-    enum wallet_db_mode mode;
+    enum wallet_db_mode mode = WALLET_DB_MODE_SHARED;
     if (!wallet_db_mode_parse(arg + 10, &mode).ok) {
         fprintf(stderr, "Invalid option: %s (use -walletdb=shared or "
                         "-walletdb=separate)\n", arg);
