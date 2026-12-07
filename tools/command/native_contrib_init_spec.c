@@ -338,8 +338,10 @@ static const char *ci_paths(const struct json_value *input,
         return "BAD_OUT";
     code = ci_opt_path(input, "systemd_unit_out", spec->unit, &spec->has_unit);
     if (code) return code;
-    return ci_opt_path(input, "systemd_timer_out", spec->timer,
-                       &spec->has_timer);
+    code = ci_opt_path(input, "systemd_timer_out", spec->timer, &spec->has_timer);
+    if (code) return code;
+    return ci_opt_path(input, "launchd_plist_out", spec->plist,
+                       &spec->has_plist);
 }
 
 const char *zcl_contrib_init_take(const struct zcl_command_request *request,

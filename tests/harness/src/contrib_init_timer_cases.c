@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: prove contrib init writes a hardened private systemd user timer. */
+ * Purpose: prove contrib init writes a private timer and a LaunchAgent. */
 #include "test/test_core.h"
 
 #include "command/native_contrib_init.h"
@@ -132,6 +132,7 @@ static int timer_with_unit(void)
         ASSERT_STR_EQ(dstr(&answer, "schema"), "zcl.contrib_init.v1");
         ASSERT_STR_EQ(dstr(&answer, "systemd_unit_path"), unit);
         ASSERT_STR_EQ(dstr(&answer, "systemd_timer_path"), timer);
+        ASSERT_STR_EQ(dstr(&answer, "launchd_plist_path"), "");
         ASSERT(zcl_contrib_init_read(timer, raw, sizeof raw, &n, true));
         ASSERT_EQ(n, strlen(raw));
         for (i = 0; i < sizeof timer_bits / sizeof timer_bits[0]; i++)
@@ -271,8 +272,127 @@ static int timer_unsafe_paths(void)
     return failures;
 }
 
+static int plist_written(void)
+{
+    char dir[4096], cfg[4200], plist[4200], raw[8192], more[4600], again[4600];
+    char expect[4300];
+    struct json_value answer = {0};
+    static const char *bits[] = {
+        "com.z23.contrib.autopilot", "StartInterval", "<integer>300</integer>",
+        "LowPriorityIO", "Nice", "<integer>15</integer>", "RunAtLoad",
+        "<true/>", "ProgramArguments"
+    };
+    size_t n = 0, i;
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_plist")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(plist, sizeof plist, "%s/autopilot.plist", dir);
+    snprintf(expect, sizeof expect, "--config=%s", cfg);
+    TEST_CASE("contrib init writes a private LaunchAgent plist") {
+        ASSERT(init_at(cfg, NULL, &answer));
+        ASSERT_STR_EQ(dstr(&answer, "launchd_plist_path"), "");
+        ASSERT_EQ(step_count(&answer), 2);
+        snprintf(more, sizeof more, ",\"force\":true,\"launchd_plist_out\":\"%s\"",
+                 plist);
+        ASSERT(init_at(cfg, more, &answer));
+        ASSERT_STR_EQ(dstr(&answer, "schema"), "zcl.contrib_init.v1");
+        ASSERT_STR_EQ(dstr(&answer, "launchd_plist_path"), plist);
+        ASSERT_STR_EQ(dstr(&answer, "systemd_unit_path"), "");
+        ASSERT_STR_EQ(dstr(&answer, "systemd_timer_path"), "");
+        ASSERT(zcl_contrib_init_read(plist, raw, sizeof raw, &n, true));
+        ASSERT_EQ(n, strlen(raw));
+        for (i = 0; i < sizeof bits / sizeof bits[0]; i++)
+            ASSERT(strstr(raw, bits[i]) != NULL);
+        ASSERT(strstr(raw, expect) != NULL);
+        ASSERT(strstr(raw, "z23") != NULL);
+        ASSERT_EQ(step_count(&answer), 3);
+        ASSERT(strstr(step_n(&answer, 2), "launchctl load -w ") != NULL);
+        ASSERT(strstr(step_n(&answer, 2), plist) != NULL);
+        snprintf(again, sizeof again, ",\"launchd_plist_out\":\"%s\"", plist);
+        ASSERT(init_at(cfg, again, &answer) == false);
+        ASSERT_STR_EQ(err_code(&answer), "EXISTS");
+    } TEST_END
+    json_free(&answer);
+    test_rm_rf(dir);
+    return failures;
+}
+
+static int plist_unsafe(void)
+{
+    char dir[4096], cfg[4200], unit[4200], timer[4200], plist[4200];
+    char badcfg[4200], target[4200], link[4200], evil[4200];
+    char raw[8192], more[4600];
+    struct json_value answer = {0};
+    size_t n = 0;
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_plist_bad")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(badcfg, sizeof badcfg, "%s/a<b.json", dir);
+    snprintf(unit, sizeof unit, "%s/autopilot.service", dir);
+    snprintf(timer, sizeof timer, "%s/autopilot.timer", dir);
+    snprintf(plist, sizeof plist, "%s/autopilot.plist", dir);
+    snprintf(target, sizeof target, "%s/target.json", dir);
+    snprintf(link, sizeof link, "%s/link.plist", dir);
+    snprintf(evil, sizeof evil, "%s/e.plist", dir);
+    TEST_CASE("unsafe launchd plist paths fail closed without writing") {
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s/sub/../e.plist\"",
+                 dir);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        ASSERT(platform_private_path_absent(evil));
+        ASSERT(platform_private_path_absent(cfg));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s/unit;x.plist\"",
+                 dir);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s/unit$x.plist\"",
+                 dir);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s/unit x.plist\"",
+                 dir);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s/unit<x.plist\"",
+                 dir);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s\"", plist);
+        ASSERT(refused_at(badcfg, more, "BAD_OUT"));
+        ASSERT(platform_private_path_absent(badcfg));
+        ASSERT(platform_private_path_absent(plist));
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s\"", cfg);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more,
+                 ",\"systemd_unit_out\":\"%s\",\"launchd_plist_out\":\"%s\"",
+                 unit, unit);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        snprintf(more, sizeof more,
+                 ",\"systemd_timer_out\":\"%s\",\"launchd_plist_out\":\"%s\"",
+                 timer, timer);
+        ASSERT(refused_at(cfg, more, "BAD_OUT"));
+        ASSERT(platform_private_path_absent(cfg));
+        ASSERT(platform_private_path_absent(unit));
+        ASSERT(platform_private_path_absent(timer));
+#if !defined(_WIN32)
+        ASSERT(put_sentinel(target, "sentinel\n"));
+        ASSERT(symlink(target, link) == 0);
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s\"", link);
+        ASSERT(refused_at(cfg, more, "EXISTS"));
+        snprintf(more, sizeof more,
+                 ",\"force\":true,\"launchd_plist_out\":\"%s\"", link);
+        ASSERT(refused_at(cfg, more, "WRITE_FAILED"));
+        ASSERT(!zcl_contrib_init_read(link, raw, sizeof raw, &n, false));
+        ASSERT(zcl_contrib_init_read(target, raw, sizeof raw, &n, true));
+        ASSERT_STR_EQ(raw, "sentinel\n");
+        ASSERT(platform_private_path_absent(cfg));
+#endif
+        snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s\"", plist);
+        ASSERT(init_at(cfg, more, &answer));
+        ASSERT_STR_EQ(dstr(&answer, "launchd_plist_path"), plist);
+    } TEST_END
+    json_free(&answer);
+    test_rm_rf(dir);
+    return failures;
+}
+
 int contrib_init_timer_cases(void)
 {
     return timer_with_unit() + timer_default_service() + timer_service_names() +
-           timer_unsafe_paths();
+           timer_unsafe_paths() + plist_written() + plist_unsafe();
 }
