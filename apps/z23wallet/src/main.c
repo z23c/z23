@@ -24,6 +24,16 @@ static void safe_dll_search(void)
     (void)SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
+/* Explorer launches without HOME. Give the child the same default Z23
+ * datadir the wallet discovers under USERPROFILE. */
+static void set_node_home(void)
+{
+    if (GetEnvironmentVariableW(L"HOME", NULL, 0)) return;
+    wchar_t home[ZW_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, ZW_PATH);
+    if (n && n < ZW_PATH) (void)SetEnvironmentVariableW(L"HOME", home);
+}
+
 /* Output of --help/--version goes to the parent console when there is one,
  * without clobbering stdout/stderr that a caller already redirected to a pipe
  * or file. The program itself has no console window. */
@@ -84,6 +94,9 @@ int main(int argc, char **argv)
     }
     if (o.help) { fputs(zw_args_help(), stdout); return 0; }
     if (o.version) { puts("z23-wallet " ZW_VERSION " (" ZW_RELEASE_DATE ")"); return 0; }
+#if defined(_WIN32)
+    if (o.backend != GUI_BACKEND_HEADLESS) set_node_home();
+#endif
     zw_log_open(o.log);
     int rc = zw_app_run(&o);
     zw_log_close();

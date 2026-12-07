@@ -98,7 +98,7 @@ static bool choose_row(struct zw_receive *r, const struct gui_ui *ui, const char
         if (strcmp(id, node)) continue;
         const char *shown = gui_ui_get(ui, id);
         if (!zw_receive_roster_has(r, shown)) return false;
-        snprintf(r->selected, sizeof(r->selected), "%s", shown);
+        zw_copy(r->selected, sizeof(r->selected), shown);
         r->choosing = false;
         return true;
     }
@@ -134,8 +134,7 @@ static void inventory_build(struct gui_tree *t, const struct zw_model *m)
         zw_send_elide(addr, 20, text, sizeof(text));
         gui_button(t, id, GS_BUTTON_SECONDARY, text, "receive.select");
     }
-    gui_box(t, "r_pager", GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, "r_pager", 8);
     if (page_count(r) > 1) {
         gui_button(t, "r_prev", GS_BUTTON_SECONDARY, "Previous", "receive.prev");
         if (!r->page) gui_flag(t, GUI_F_DISABLED);
@@ -207,8 +206,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     }
     bool share = zw_receive_address(m) != NULL;
     if (share) {
-        gui_box(t, "r_share", GUI_ROW, GS_BODY);
-        gui_attr(t, GUI_A_GAP, 14);
+        zw_body_row(t, "r_share", 14);
         gui_qr(t, "r_qr", "receive.qr", 196, paint_receive_qr);
         gui_box(t, "r_details", GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GROW, 1);

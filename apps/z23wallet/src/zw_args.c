@@ -29,8 +29,14 @@ const char *zw_args_help(void)
            "  --qa-frames=N       present N frames then exit 0 (self test)\n"
            "  --bench=<file>      write one key=value bench line\n"
            "  --log=<file>        lifecycle log (no secrets)\n"
-           "  --z23=<path>        z23 binary for later write actions\n"
+           "  --z23=<path>        local Z23 executable for auto-start\n"
            "  --version  --help\n";
+}
+
+void zw_copy(char *dst, size_t cap, const char *src)
+{
+    for (; cap > 1 && *src; cap--) *dst++ = *src++;
+    if (cap) *dst = 0;
 }
 
 static bool copy_path(char *dst, const char *v, char *err, size_t cap, const char *name)
@@ -39,7 +45,7 @@ static bool copy_path(char *dst, const char *v, char *err, size_t cap, const cha
         snprintf(err, cap, "%s is too long", name);
         return false;
     }
-    snprintf(dst, ZW_PATH, "%s", v);
+    zw_copy(dst, ZW_PATH, v);
     return true;
 }
 
@@ -65,26 +71,34 @@ static bool parse_size(const char *v, struct zw_options *o)
     return true;
 }
 
+static int enum_choice(const char *v, const char *const *choices, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (choices[i] && !strcmp(v, choices[i])) return (int)i;
+    return -1;
+}
+
 static bool parse_enum(const char *name, const char *v, struct zw_options *o, char *err, size_t cap)
 {
-    bool ok = true;
-    if (!strcmp(name, "node")) {
-        if (!strcmp(v, "auto")) o->profile = ZW_PROFILE_AUTO;
-        else if (!strcmp(v, "z23")) o->profile = ZW_PROFILE_Z23;
-        else if (!strcmp(v, "ironwood-testnet") || !strcmp(v, "ironwood-rel2")) o->profile = ZW_PROFILE_RELEASE2;
-        else if (!strcmp(v, "zclassicd")) o->profile = ZW_PROFILE_ZCLASSICD;
-        else if (!strcmp(v, "testnet")) o->profile = ZW_PROFILE_TESTNET;
-        else ok = false;
-    } else {
-        if (!strcmp(v, "auto")) o->backend = GUI_BACKEND_AUTO;
-        else if (!strcmp(v, "win32")) o->backend = GUI_BACKEND_WIN32;
-        else if (!strcmp(v, "x11")) o->backend = GUI_BACKEND_X11;
-        else if (!strcmp(v, "cocoa")) o->backend = GUI_BACKEND_COCOA;
-        else if (!strcmp(v, "headless")) o->backend = GUI_BACKEND_HEADLESS;
-        else ok = false;
+    static const char *const nodes[] = {
+        [ZW_PROFILE_AUTO] = "auto", [ZW_PROFILE_Z23] = "z23", [ZW_PROFILE_ZCLASSICD] = "zclassicd",
+        [ZW_PROFILE_RELEASE2] = "ironwood-testnet", [ZW_PROFILE_TESTNET] = "testnet",
+    };
+    static const char *const backends[] = {
+        [GUI_BACKEND_AUTO] = "auto", [GUI_BACKEND_WIN32] = "win32", [GUI_BACKEND_X11] = "x11",
+        [GUI_BACKEND_COCOA] = "cocoa", [GUI_BACKEND_HEADLESS] = "headless",
+    };
+    bool node = !strcmp(name, "node");
+    const char *choice = node && !strcmp(v, "ironwood-rel2") ? nodes[ZW_PROFILE_RELEASE2] : v;
+    int id = node ? enum_choice(choice, nodes, sizeof(nodes) / sizeof(*nodes)) :
+                    enum_choice(choice, backends, sizeof(backends) / sizeof(*backends));
+    if (id < 0) {
+        snprintf(err, cap, "--%s=%s is not a valid choice", name, v);
+        return false;
     }
-    if (!ok) snprintf(err, cap, "--%s=%s is not a valid choice", name, v);
-    return ok;
+    if (node) o->profile = (enum zw_profile)id;
+    else o->backend = (enum gui_backend_kind)id;
+    return true;
 }
 
 static bool parse_integer(const char *v, long min, long max, long *out)
@@ -114,16 +128,16 @@ static bool parse_numeric(const char *name, const char *v, struct zw_options *o,
     *known = true;
     if (!strcmp(name, "rpcport")) {
         long p;
-        if (!parse_integer(v, 1, 65535, &p)) { snprintf(err, cap, "--rpcport must be 1..65535"); return false; }
+        if (!parse_integer(v, 1, 65535, &p)) { zw_copy(err, cap, "--rpcport must be 1..65535"); return false; }
         o->rpcport = (uint16_t)p;
         return true;
     }
     if (!strcmp(name, "size")) {
-        if (!parse_size(v, o)) { snprintf(err, cap, "--size must look like 1100x720"); return false; }
+        if (!parse_size(v, o)) { zw_copy(err, cap, "--size must look like 1100x720"); return false; }
         return true;
     }
     if (!strcmp(name, "scale")) {
-        if (!parse_scale(v, o)) { snprintf(err, cap, "--scale must be 0.5..4"); return false; }
+        if (!parse_scale(v, o)) { zw_copy(err, cap, "--scale must be 0.5..4"); return false; }
         return true;
     }
     long n;
@@ -155,7 +169,7 @@ static bool parse_one(const char *name, const char *v, struct zw_options *o, cha
     if (!strcmp(name, "node") || !strcmp(name, "backend")) return parse_enum(name, v, o, err, cap);
     if (!strcmp(name, "faucet")) {
         if (zw_faucet_parse(v, o)) return true;
-        snprintf(err, cap, "Expected --faucet=http://host:port");
+        zw_copy(err, cap, "Expected --faucet=http://host:port");
         return false;
     }
     bool known;

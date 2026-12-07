@@ -46,7 +46,7 @@ enum zw_err zw_names_read(struct zw_rpc *r, struct zw_result *out)
     enum zw_err e = zw_rpc_call(r, "znam_listmine", "[]", &out->name_rows, &out->rpc);
     if (e != ZW_OK || valid_owned_rows(&out->name_rows)) return e;
     out->rpc.kind = ZW_ERR_BAD_REPLY;
-    snprintf(out->rpc.message, sizeof(out->rpc.message), "invalid owned names from znam_listmine");
+    zw_copy(out->rpc.message, sizeof(out->rpc.message), "invalid owned names from znam_listmine");
     return ZW_ERR_BAD_REPLY;
 }
 

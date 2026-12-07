@@ -24,6 +24,21 @@ static const char *wanted(const struct zw_model *m)
     }
 }
 
+size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, size_t cap)
+{
+    if (!cap) return 0;
+    size_t used = 0;
+    buf[0] = 0;
+    for (size_t i = 0; i < m->report.ntried && used < cap; i++) {
+        int n = snprintf(buf + used, cap - used, "%s %s %s\n",
+                         m->report.tried[i].path, dash, m->report.tried[i].reason);
+        if (n < 0) { buf[used] = 0; return cap; }
+        if ((size_t)n >= cap - used) return cap;
+        used += (size_t)n;
+    }
+    return used;
+}
+
 static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
 {
     if (!cap) return;
@@ -37,20 +52,16 @@ static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
         if ((size_t)r >= cap - o) return;
         o += (size_t)r;
     }
-    for (size_t i = 0; i < m->report.ntried; i++) {
-        r = snprintf(buf + o, cap - o, "%s " DASH " %s\n", m->report.tried[i].path,
-                     m->report.tried[i].reason);
-        if (r < 0) { buf[o] = 0; return; }
-        if ((size_t)r >= cap - o) return;
-        o += (size_t)r;
-    }
+    size_t paths = zw_connect_paths(m, DASH, buf + o, cap - o);
+    if (paths >= cap - o) return;
+    o += paths;
     if (m->requested == ZW_PROFILE_RELEASE2)
         snprintf(buf + o, cap - o, "Start your private Ironwood node, then choose Try again. "
                  "For a custom node folder, run z23-wallet --node=ironwood-testnet --datadir=\"<Ironwood data folder>\".");
     else if (m->requested == ZW_PROFILE_TESTNET)
-        snprintf(buf + o, cap - o, "Start your testnet node (-testnet), or choose Wallet connection to switch back.");
+        zw_copy(buf + o, cap - o, "Start your testnet node (-testnet), or choose Wallet connection to switch back.");
     else
-        snprintf(buf + o, cap - o, "Start your node, or run z23-wallet --datadir=<folder>.");
+        zw_copy(buf + o, cap - o, "Start your node, or run z23-wallet --datadir=<folder>.");
 }
 
 static void auth_text(const struct zw_model *m, char *buf, size_t cap)
@@ -64,6 +75,7 @@ static void auth_text(const struct zw_model *m, char *buf, size_t cap)
 
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 {
+    if (m->auto_boot_warming) { zw_copy(buf, cap, ZW_AUTOBOOT_STATUS); return; }
     switch (m->conn) {
     case ZW_CONN_STARTING: snprintf(buf, cap, "Looking for your node" ELLIPSIS); break;
     case ZW_CONN_NOT_FOUND: not_found_text(m, buf, cap); break;
@@ -83,15 +95,12 @@ void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
 
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_box(t, "c_card", GUI_COL, GS_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 12);
+    zw_box_inset(t, "c_card", GUI_COL, GS_CARD, 16, 12);
     gui_text_bind(t, "c_text", GS_BODY, "connect.text");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     if (m->conn == ZW_CONN_WARMING && m->warm_percent >= 0) gui_progress(t, "c_progress", "connect.progress");
-    if (m->conn != ZW_CONN_STARTING) {
-        gui_box(t, "c_btns", GUI_ROW, GS_BODY);
-        gui_attr(t, GUI_A_GAP, 8);
+    if (m->conn != ZW_CONN_STARTING && !m->auto_boot_warming) {
+        zw_body_row(t, "c_btns", 8);
         gui_button(t, "c_retry", GS_BUTTON_PRIMARY, "Try again", "connect.retry");
         gui_flag(t, GUI_F_DEFAULT);
         gui_button(t, "c_copy", GS_BUTTON, "Copy details", "connect.copy");

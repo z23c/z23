@@ -66,8 +66,15 @@ void zw_log_secret(const char *secret); /* any line containing it is dropped */
 void zw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- args ---- */
+void zw_copy(char *dst, size_t cap, const char *src);
 bool zw_args_parse(int argc, char **argv, struct zw_options *o, char *err, size_t cap);
 const char *zw_args_help(void);
+
+/* NULL paths select the running wallet and OS install root. */
+bool zw_autoboot_find(const struct zw_options *o, const char *wallet, const char *root, char out[ZW_PATH]);
+typedef bool (*zw_autoboot_spawn_fn)(char *const argv[]);
+bool zw_autoboot_start(const struct zw_options *o, zw_autoboot_spawn_fn spawn);
+#define ZW_AUTOBOOT_STATUS "Starting Z23 node..."
 
 /* ---- amounts (integer zatoshi) ---- */
 bool zw_amount_parse(const char *s, size_t len, int64_t *zat);
@@ -76,12 +83,16 @@ bool zw_amount_from_json(const struct json_value *v, int64_t *zat);
  * thousands separators; unit appends " ZCL" (" ZCT" when testnet). */
 size_t zw_amount_format(int64_t zat, char *buf, size_t cap, bool unit);
 size_t zw_amount_format_net(int64_t zat, char *buf, size_t cap, bool testnet);
+void zw_decimal(int64_t zat, char *buf, size_t cap);
+void zw_money(int64_t zat, bool testnet, char *buf, size_t cap);
 void zw_fmt_int(int64_t v, char *buf, size_t cap); /* heights: 1,234,567 */
 void zw_fmt_age(int64_t seconds, char *buf, size_t cap); /* "16 s", "3 min", "2 h", "5 days" */
 
 /* ---- locate ---- */
 FILE *zw_fopen_read(const char *path_utf8);
 FILE *zw_fopen_append_private(const char *path_utf8);
+FILE *zw_fopen_binary(const char *path_utf8, char access);
+bool zw_default_testnet_dir(char dir[ZW_PATH]);
 /* Environment variable as UTF-8; empty string when unset or too long. */
 const char *zw_env_utf8(const char *name, char *buf, size_t cap);
 enum zw_cred { ZW_CRED_NONE, ZW_CRED_COOKIE, ZW_CRED_CONF };
@@ -401,6 +412,7 @@ enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FIND
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW,
                ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE, ZW_MENU_RESTORE };
+extern const char *const zw_top_menu_ids[3], *const zw_top_menu_actions[3];
 
 struct zw_phrase_view {
     enum zw_phrase_op pending;
@@ -471,6 +483,7 @@ struct zw_model {
     bool node_blocks_open;
     bool node_short_window, node_chart_open;
     enum zw_conn conn;
+    bool auto_boot_warming;
     enum zw_profile requested; /* --node, for wording before anything answers */
     enum zw_profile launch_profile;
     enum zw_connection_choice connection_choice;
@@ -539,8 +552,10 @@ bool zw_beta15_locked(const struct zw_model *m, int64_t now_s);
 bool zw_model_synced(const struct zw_model *m, int64_t now_s);
 const char *zw_node_kind(const struct zw_model *m); /* "zclassicd" or "Z23" */
 void zw_node_line(const struct zw_model *m, char *buf, size_t cap);
+void zw_node_about(const struct zw_model *m, char *buf, size_t cap);
 void zw_version_decode(int64_t v, char *buf, size_t cap); /* 2010212 -> v2.1.2-beta13 */
 void zw_connect_text(const struct zw_model *m, char *buf, size_t cap);
+size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, size_t cap);
 
 /* ---- shell and screens (rows come from zw_screens.def) ---- */
 enum {
@@ -556,6 +571,13 @@ size_t zw_screen_by_name(const char *name);
 void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen);
 void zw_group_begin(struct gui_tree *t, const char *id, const char *title, int inset_x, int inset_top, bool grow);
 void zw_group_end(struct gui_tree *t, int inset_right, int inset_bottom);
+void zw_box_inset(struct gui_tree *t, const char *id, enum gui_dir dir,
+                  enum gui_style style, int pad, int gap);
+void zw_fixed_spacer(struct gui_tree *t, enum gui_attr axis, int px);
+void zw_body_row(struct gui_tree *t, const char *id, int gap);
+void zw_digit_id(char id[GUI_ID_MAX], const char *first, char digit, size_t index);
+void zw_button_height(struct gui_tree *t, const char *id, enum gui_style style,
+                      const char *text, const char *action, int height);
 void zw_text_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *text);
 void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *binding);
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m);

@@ -30,24 +30,26 @@
 #define LEGACY_TESTNET_PORT 18023
 #define CONF_LINE_MAX (ZW_CRED_MAX + 160)
 
-FILE *zw_fopen_read(const char *path)
+FILE *zw_fopen_binary(const char *path, char access)
 {
 #if defined(_WIN32)
     wchar_t w[1024];
+    wchar_t mode[] = {(wchar_t)access, L'b', 0};
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return NULL;
-    return _wfopen(w, L"rb");
+    return _wfopen(w, mode);
 #else
-    return fopen(path, "rb");
+    char mode[] = {access, 'b', 0};
+    return fopen(path, mode);
 #endif
 }
+
+FILE *zw_fopen_read(const char *path) { return zw_fopen_binary(path, 'r'); }
 
 /* Log files hold lifecycle lines only, but stay owner-only on POSIX (0600). */
 FILE *zw_fopen_append_private(const char *path)
 {
 #if defined(_WIN32)
-    wchar_t w[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return NULL;
-    return _wfopen(w, L"ab");
+    return zw_fopen_binary(path, 'a');
 #else
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd < 0) return NULL;
@@ -110,8 +112,8 @@ static void tried(struct zw_locate_report *rep, const char *path, const char *re
 {
     if (!rep || rep->ntried >= ZW_TRIED_MAX) return;
     struct zw_tried *t = &rep->tried[rep->ntried++];
-    snprintf(t->path, sizeof(t->path), "%s", path);
-    snprintf(t->reason, sizeof(t->reason), "%s", reason);
+    zw_copy(t->path, sizeof(t->path), path);
+    zw_copy(t->reason, sizeof(t->reason), reason);
     zw_log("locate: tried %s -> %s", path, reason);
 }
 
@@ -251,7 +253,7 @@ static bool legacy_dir(const char *override, bool testnet, char *out, size_t cap
     char a[ZW_PATH - 48];
     (void)testnet;
     if (override[0]) {
-        snprintf(out, cap, "%s", override);
+        zw_copy(out, cap, override);
         return true;
     }
 #if defined(_WIN32)
@@ -324,7 +326,7 @@ static bool locate_legacy(const struct zw_options *o, const char *override, stru
         c->testnet = true;
         c->regtest = false;
     }
-    snprintf(ep->datadir, sizeof(ep->datadir), "%s", !testnet && c->datadir[0] ? c->datadir : dir);
+    zw_copy(ep->datadir, sizeof(ep->datadir), !testnet && c->datadir[0] ? c->datadir : dir);
     ep->cookie_dir[0] = 0;
     bool ok = legacy_port_valid(o, c);
     if (!ok) tried(rep, dir, "invalid rpcport: fix config or set --rpcport");
@@ -343,11 +345,26 @@ static bool locate_legacy(const struct zw_options *o, const char *override, stru
 
 /* ---- Z23 ---- */
 
+/* Keep an existing testnet's datadir. On a fresh install use a directory
+ * directly under home, which the node can create with its private ACL. */
+bool zw_default_testnet_dir(char dir[ZW_PATH])
+{
+    char home[ZW_PATH - 32];
+    zw_env_utf8("HOME", home, sizeof(home));
+#if defined(_WIN32)
+    if (!home[0]) zw_env_utf8("USERPROFILE", home, sizeof(home));
+#endif
+    if (!home[0]) return false;
+    snprintf(dir, ZW_PATH, "%s/.zclassic-c23/testnet3", home);
+    if (!dir_exists(dir)) dir[strlen(dir) - (sizeof("/testnet3") - 1)] = '-';
+    return true;
+}
+
 static void add_unique(char c[6][ZW_PATH], size_t *n, const char *path)
 {
     for (size_t i = 0; i < *n; i++)
         if (!strcmp(c[i], path)) return;
-    if (*n < 6) snprintf(c[(*n)++], ZW_PATH, "%s", path);
+    if (*n < 6) zw_copy(c[(*n)++], ZW_PATH, path);
 }
 
 static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_t *n)
@@ -370,10 +387,10 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
     }
 #if defined(_WIN32)
     if (zw_env_utf8("LOCALAPPDATA", e, sizeof(e))[0]) {
-        snprintf(t, sizeof(t), "%s/Z23%s/data%s", e, *suffix ? "Node" : "", suffix);
-        add_unique(c, n, t);
-        snprintf(t, sizeof(t), "%s/Z23%s/data%s", e, *suffix ? "" : "Node", suffix);
-        add_unique(c, n, t);
+        for (unsigned i = 0; i < 2; i++) {
+            snprintf(t, sizeof(t), "%s/Z23%s/data%s", e, (i != 0) != (*suffix != 0) ? "Node" : "", suffix);
+            add_unique(c, n, t);
+        }
     }
     if (zw_env_utf8("USERPROFILE", e, sizeof(e))[0]) {
         snprintf(t, sizeof(t), "%s/.zclassic-c23%s", e, suffix);
@@ -384,6 +401,7 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
         snprintf(t, sizeof(t), "%s/.zclassic-c23%s", e, suffix);
         add_unique(c, n, t);
     }
+    if (*suffix && zw_default_testnet_dir(t)) add_unique(c, n, t);
 }
 
 #if defined(_WIN32)
@@ -518,7 +536,7 @@ static bool zw_locate_testnet_override(const struct zw_options *o, struct zw_end
 
 bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep)
 {
-    snprintf(ep->host, sizeof(ep->host), "127.0.0.1");
+    zw_copy(ep->host, sizeof(ep->host), "127.0.0.1");
     ep->valid = false;
     ep->cred_src = ZW_CRED_NONE;
     if (rep) rep->ntried = 0;

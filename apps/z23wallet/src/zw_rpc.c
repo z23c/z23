@@ -23,17 +23,22 @@ static const char *const k_legacy_allow[] = {
     "gettransaction", "getblock",
 };
 
+static bool method_in(const char *method, const char *const methods[], size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(method, methods[i])) return true;
+    return false;
+}
+
 static bool common_read(const char *method)
 {
-    for (size_t i = 0; i < sizeof(k_legacy_allow) / sizeof(k_legacy_allow[0]); i++)
-        if (!strcmp(method, k_legacy_allow[i])) return true;
-    return false;
+    return method_in(method, k_legacy_allow, sizeof(k_legacy_allow) / sizeof(*k_legacy_allow));
 }
 
 bool zw_rpc_legacy_allowed(const char *method)
 {
-    return common_read(method) || !strcmp(method, "znam_getindexinfo") || !strcmp(method, "znam_listmine") ||
-           !strcmp(method, "zslp_getindexinfo") || !strcmp(method, "zslp_listunspent");
+    static const char *const names[] = {"znam_getindexinfo", "znam_listmine", "zslp_getindexinfo", "zslp_listunspent"};
+    return common_read(method) || method_in(method, names, sizeof(names) / sizeof(*names));
 }
 
 void zw_rpc_progress(struct zw_rpc *r) { atomic_store(&r->progress_ms, (long long)zw_monotonic_ms()); }
@@ -43,9 +48,7 @@ static const char *const k_send_flow[] = { "z_sendmany", "z_getoperationstatus",
 
 bool zw_rpc_send_flow_method(const char *method)
 {
-    for (size_t i = 0; i < sizeof(k_send_flow) / sizeof(k_send_flow[0]); i++)
-        if (!strcmp(method, k_send_flow[i])) return true;
-    return false;
+    return method_in(method, k_send_flow, sizeof(k_send_flow) / sizeof(*k_send_flow));
 }
 
 bool zw_rpc_send_flow_allowed(const char *method, bool may_send, bool send_flow)
@@ -58,7 +61,7 @@ static void set_err(struct zw_rpc_error *e, enum zw_err kind, int code, const ch
 {
     e->kind = kind;
     e->code = code;
-    snprintf(e->message, sizeof(e->message), "%s", msg ? msg : "");
+    zw_copy(e->message, sizeof(e->message), msg ? msg : "");
 }
 
 static bool release2_requested(const struct zw_rpc *r)
@@ -173,9 +176,8 @@ static bool after_failure(struct zw_rpc *r, enum zw_err err, int fail_phase)
 
 static bool release2_read_allowed(const char *method)
 {
-    return common_read(method) || !strcmp(method, "walletsummary") ||
-           !strcmp(method, "wallethistory") || !strcmp(method, "getblockhash") ||
-           !strcmp(method, "zslp_wallet_inventory");
+    static const char *const names[] = {"walletsummary", "wallethistory", "getblockhash", "zslp_wallet_inventory"};
+    return common_read(method) || method_in(method, names, sizeof(names) / sizeof(*names));
 }
 
 /* SEARCHING, a z_sendmany outside the send runner, or the client-side
@@ -280,11 +282,11 @@ static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result
     const char *addr = json_get_str(&v);
     if (e == ZW_OK && transparent) {
         if (zw_receive_transparent_valid(addr, out->testnet))
-            snprintf(out->issued_transparent, sizeof(out->issued_transparent), "%s", addr);
+            zw_copy(out->issued_transparent, sizeof(out->issued_transparent), addr);
         else e = ZW_ERR_BAD_REPLY;
     } else if (e == ZW_OK) {
         if (zw_receive_address_index(addr) == network)
-            snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[0]), "%s", addr);
+            zw_copy(out->receive_addresses[network], sizeof(out->receive_addresses[0]), addr);
         else e = ZW_ERR_BAD_REPLY;
     }
     json_free(&v);
@@ -330,7 +332,7 @@ void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *re
     out->transparent_request = req->transparent;
     out->additional_private = req->previous_private[0] != 0;
     out->issued_transparent[0] = 0;
-    snprintf(out->datadir, sizeof(out->datadir), "%s", req->datadir);
+    zw_copy(out->datadir, sizeof(out->datadir), req->datadir);
     out->err = ZW_ERR_SEARCHING;
     if (!zw_receive_owner_mode(r->opt) || !receive_endpoint(r, req)) return;
     int network = zw_receive_network_index(req->chain);
@@ -428,7 +430,7 @@ static void zw_backup_add_funded(struct zw_backup_coverage *c, const struct zw_b
     for (size_t i = 0; i < c->n; i++)
         if (!strcmp(c->addresses[i], addr)) return;
     if (c->n == ZW_BACKUP_FUNDED) c->more = true;
-    else snprintf(c->addresses[c->n++], sizeof(c->addresses[0]), "%s", addr);
+    else zw_copy(c->addresses[c->n++], sizeof(c->addresses[0]), addr);
 }
 
 static bool zw_backup_read_info(struct zw_result *out, const struct json_value *v, const struct zw_balances *b)
@@ -454,7 +456,7 @@ static bool zw_backup_read_result(struct zw_result *out, const struct json_value
     }
     const char *fp = json_get_str(json_get(v, "fingerprint"));
     if (!fp || (*fp ? !zw_backup_fingerprint(fp) : job->op != ZW_PHRASE_INFO)) return false;
-    snprintf(out->phrase_fingerprint, sizeof(out->phrase_fingerprint), "%s", fp);
+    zw_copy(out->phrase_fingerprint, sizeof(out->phrase_fingerprint), fp);
     if (job->op == ZW_PHRASE_INFO)
         return zw_backup_read_info(out, v, &job->balances) && (!out->phrase_available || *fp);
     const char *text = json_get_str(json_get(v, "phrase"));

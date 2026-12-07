@@ -208,7 +208,7 @@ static void address_cell(const struct zw_tx *t, char *buf, size_t cap, enum gui_
     *style = zw_tx_pill(t, &label);
     const char *text = display_address(t);
     if (label) snprintf(buf, cap, "%s\t%s", label, text);
-    else snprintf(buf, cap, "%s", text);
+    else zw_copy(buf, cap, text);
 }
 
 static bool tx_cell(void *ctx, size_t row, size_t col, char *buf, size_t cap, enum gui_style *style)
@@ -220,7 +220,7 @@ static bool tx_cell(void *ctx, size_t row, size_t col, char *buf, size_t cap, en
     case 0: type_cell(m->act, t, buf, cap); *style = tone(t, GS_BODY); break;
     case 1: address_cell(t, buf, cap, style); break;
     case 2:
-        if (t->time <= 0 && t->confs == 0) snprintf(buf, cap, "Pending");
+        if (t->time <= 0 && t->confs == 0) zw_copy(buf, cap, "Pending");
         else zw_tx_date(t->time, buf, cap);
         *style = tone(t, GS_BODY);
         break;
@@ -255,19 +255,19 @@ static int funded_addresses(const struct zw_balances *bal)
 static void activity_text(const struct zw_model *m, char *out, size_t cap)
 {
     if (!m || m->conn != ZW_CONN_ONLINE) {
-        snprintf(out, cap, "Connect to your node to see payments.");
+        zw_copy(out, cap, "Connect to your node to see payments.");
         return;
     }
     if (!m->have_wallet || !m->wallet.known) {
-        snprintf(out, cap, "Looking up this wallet's payments.");
+        zw_copy(out, cap, "Looking up this wallet's payments.");
         return;
     }
     if (m->wallet.total == 0) {
-        snprintf(out, cap, "No payments yet.");
+        zw_copy(out, cap, "No payments yet.");
         return;
     }
     if (!m->bal) {
-        snprintf(out, cap, "This wallet holds funds. Addresses are still loading.");
+        zw_copy(out, cap, "This wallet holds funds. Addresses are still loading.");
         return;
     }
     snprintf(out, cap, "%d addresses hold funds.", funded_addresses(m->bal));
@@ -297,8 +297,7 @@ static bool show_state_line(const struct zw_model *m)
 
 static void search_bar(struct gui_tree *t)
 {
-    gui_box(t, "a_search_bar", GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, "a_search_bar", 8);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     gui_input(t, "a_search", GUI_IN_TEXT, "", "Find in Activity", ZW_ACT_MEMO_TEXT - 1);
     gui_attr(t, GUI_A_GROW, 1);
@@ -358,8 +357,7 @@ static void details_dialog(struct gui_tree *t)
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "txd_body", GS_BODY, "activity.d_body");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    gui_box(t, "txd_btns", GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, "txd_btns", 8);
     gui_spacer(t, 1);
     gui_button(t, "txd_copy", GS_BUTTON, "Copy txid", "tx.dlg_copy");
     gui_button(t, "txd_close", GS_BUTTON_PRIMARY, "Close", "tx.dlg_close");
@@ -419,7 +417,7 @@ static void details_texts(const struct zw_model *m, struct gui_ui *ui, const str
     zw_amount_format_net(t->zat, amt, sizeof(amt), zw_test_coin_units(m));
     snprintf(buf, sizeof(buf), "%s: %s", zw_tx_type_word(t), amt);
     gui_ui_set(ui, "activity.d_head", buf);
-    if (t->confs <= 0) snprintf(buf, sizeof(buf), "Waiting for its first confirmation.");
+    if (t->confs <= 0) zw_copy(buf, sizeof(buf), "Waiting for its first confirmation.");
     else snprintf(buf, sizeof(buf), "%lld confirmation(s).", (long long)t->confs);
     gui_ui_set(ui, "activity.d_conf", buf);
     zw_tx_date_long(t->time, date, sizeof(date));
@@ -450,9 +448,9 @@ static void search_status(const struct zw_model *m, struct gui_ui *ui)
     size_t total = m->act ? m->act->n : 0, matches = tx_count(m);
     char count[64];
     if (m->av.search[0] && total && !m->act->matches)
-        snprintf(count, sizeof(count), "Search unavailable");
+        zw_copy(count, sizeof(count), "Search unavailable");
     else if (m->av.search[0] && !matches)
-        snprintf(count, sizeof(count), "No matching transactions");
+        zw_copy(count, sizeof(count), "No matching transactions");
     else
         snprintf(count, sizeof(count), "%zu of %zu", matches, total);
     gui_ui_set(ui, "activity.matches", count);
@@ -473,19 +471,19 @@ static void open_for(struct zw_model *m, int64_t row)
     const struct zw_tx *t = tx_at(m, row);
     m->av.selected = t ? *t : (struct zw_tx){0};
     m->av.selected.memo_off = 0; /* the history owns its memo pool */
-    snprintf(m->av.selected_memo, sizeof(m->av.selected_memo), "%s", t ? zw_act_memo(m->act, t) : "");
+    zw_copy(m->av.selected_memo, sizeof(m->av.selected_memo), t ? zw_act_memo(m->act, t) : "");
 }
 
 static void act_copy(struct zw_act_effect *fx, const char *text, const char *msg)
 {
-    snprintf(fx->copy, sizeof(fx->copy), "%s", text);
-    snprintf(fx->msg, sizeof(fx->msg), "%s", msg);
+    zw_copy(fx->copy, sizeof(fx->copy), text);
+    zw_copy(fx->msg, sizeof(fx->msg), msg);
 }
 
 static void act_explorer(const struct zw_model *m, const struct zw_tx *t, struct zw_act_effect *fx)
 {
     if (!zw_mainnet_explorer(m)) {
-        snprintf(fx->msg, sizeof(fx->msg), "No block explorer is available for this network.");
+        zw_copy(fx->msg, sizeof(fx->msg), "No block explorer is available for this network.");
         return;
     }
     char url[sizeof(EXPLORER_TX) + ZW_TXID_MAX];
@@ -506,7 +504,7 @@ static bool menu_pick(struct zw_model *m, const char *name, struct zw_act_effect
     else if (!strcmp(name, "tx.explorer")) act_explorer(m, t, fx);
     else if (!strcmp(name, "tx.memo")) m->av.dialog = ZW_ACT_DLG_MEMO;
     else if (!strcmp(name, "tx.reply") && has_reply(&m->av, reply, sizeof(reply))) {
-        snprintf(m->av.reply, sizeof(m->av.reply), "%s", reply);
+        zw_copy(m->av.reply, sizeof(m->av.reply), reply);
         fx->open_send = true;
     }
     return true;

@@ -36,6 +36,11 @@ static void record_window_title(struct gui_window *win, const char *title)
 #include "platform/private_file.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 /* From ui_layout.c (not in ui.h). */
 int32_t gui_ui_fit_px(const struct gui_ui *ui, const struct gui_node *n, const char *s, size_t len,
@@ -43,6 +48,7 @@ int32_t gui_ui_fit_px(const struct gui_ui *ui, const struct gui_node *n, const c
 int32_t gui_ui_run_width(enum gui_font f, int32_t px, const char *s, size_t len);
 /* From ui_table.c (not in ui.h). */
 bool gui_ui_table_row_rect(struct gui_ui *ui, const struct gui_node *n, int64_t row, struct gui_rect *out);
+void gui_virtual_clock_advance(uint64_t ns);
 
 static int g_fail;
 #define CHECK(name, cond) \
@@ -2480,6 +2486,207 @@ static void view_cache_close(struct app *a)
 {
     release_session(a);
     if (a->win) gui_window_close(a->win);
+}
+
+#define BOOT_FIX TMP "/auto boot"
+#if defined(_WIN32)
+#define BOOT_IMAGE "z23.exe"
+#define BOOT_INSTALL BOOT_FIX "/Z23Node/releases/new"
+#define BOOT_OLDER BOOT_FIX "/Z23Node/releases/old/" BOOT_IMAGE
+#else
+#define BOOT_IMAGE "z23"
+#define BOOT_INSTALL BOOT_FIX "/.local/bin"
+#endif
+#define BOOT_EXPLICIT BOOT_FIX "/explicit " BOOT_IMAGE
+#define BOOT_SIBLING BOOT_FIX "/sibling/" BOOT_IMAGE
+
+/* Windows verifies PE images. Copy the running test executable, which
+ * is only inspected. POSIX tests need a regular executable file. */
+static bool autoboot_fixture_image(const char *path, unsigned age)
+{
+#if defined(_WIN32)
+    wchar_t self[ZW_PATH], to[ZW_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, ZW_PATH);
+    if (!n || n >= ZW_PATH || !MultiByteToWideChar(CP_UTF8, 0, path, -1, to, ZW_PATH) ||
+        !CopyFileW(self, to, FALSE)) return false;
+    HANDLE file = CreateFileW(to, FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    FILETIME modified = {.dwLowDateTime = age * 100000000u, .dwHighDateTime = 31000000u};
+    bool ok = SetFileTime(file, NULL, NULL, &modified);
+    CloseHandle(file);
+    return ok;
+#else
+    (void)age;
+    FILE *f = fopen(path, "wb");
+    return f && fclose(f) == 0 && chmod(path, 0700) == 0;
+#endif
+}
+
+static void test_autoboot_find(void)
+{
+    struct zw_options o = {.z23 = BOOT_EXPLICIT};
+    const char *wallet = BOOT_FIX "/sibling/z23-wallet";
+    char found[ZW_PATH];
+    bool ok = zw_autoboot_find(&o, wallet, BOOT_FIX, found);
+    CHECK("auto-boot discovery prefers an explicit executable", ok && !strcmp(found, BOOT_EXPLICIT));
+    zw_copy(o.z23, sizeof(o.z23), BOOT_FIX "/missing");
+    ok = zw_autoboot_find(&o, wallet, BOOT_FIX, found);
+    CHECK("auto-boot falls back from a missing override to the sibling", ok && !strcmp(found, BOOT_SIBLING));
+    zw_copy(o.z23, sizeof(o.z23), BOOT_FIX);
+    ok = zw_autoboot_find(&o, "", BOOT_FIX, found);
+#if defined(_WIN32)
+    CHECK("auto-boot chooses the newest release executable by modification time",
+          ok && strstr(found, "\\new\\z23.exe"));
+    CHECK("touching the older executable changes which release is selected",
+          autoboot_fixture_image(BOOT_OLDER, 3) && zw_autoboot_find(&o, "", BOOT_FIX, found) &&
+          strstr(found, "\\old\\z23.exe"));
+#else
+    CHECK("auto-boot finds the executable in the user's local bin",
+          ok && !strcmp(found, BOOT_INSTALL "/" BOOT_IMAGE));
+#endif
+    CHECK("auto-boot rejects directories and missing candidates",
+          !zw_autoboot_find(&o, "", BOOT_FIX "/missing", found) && !found[0]);
+}
+
+static unsigned autoboot_spawns;
+static char autoboot_argv[5][ZW_PATH + 9];
+
+static bool record_autoboot(char *const argv[])
+{
+    autoboot_spawns++;
+    memset(autoboot_argv, 0, sizeof(autoboot_argv));
+    for (size_t i = 0; argv[i] && i < sizeof(autoboot_argv) / sizeof(*autoboot_argv); i++)
+        zw_copy(autoboot_argv[i], sizeof(autoboot_argv[i]), argv[i]);
+    return true;
+}
+
+static bool autoboot_case(enum zw_profile profile, enum zw_conn first, bool seam, bool launch)
+{
+    struct zw_options o = {.profile = profile, .backend = GUI_BACKEND_HEADLESS, .z23 = BOOT_EXPLICIT};
+    struct app a = {.o = &o, .auto_boot_spawn = seam ? record_autoboot : NULL};
+    a.model.requested = profile;
+    a.model.conn = first;
+    autoboot_spawns = 0;
+    autoboot_probe(&a);
+    bool first_ok = a.model.auto_boot_warming == launch && a.auto_booted == launch &&
+                    autoboot_spawns == (unsigned)launch;
+    a.model.conn = ZW_CONN_REFUSED;
+    autoboot_probe(&a);
+    a.auto_boot_until = gui_now_ns();
+    autoboot_warm(&a);
+    return first_ok && !a.model.auto_boot_warming && poll_delay_ms(&a) >= 1000 &&
+           autoboot_spawns == (unsigned)launch;
+}
+
+static void test_autoboot_args(void)
+{
+    CHECK("auto launches once after NOT_FOUND", autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_NOT_FOUND, true, true));
+    CHECK("auto-boot mainnet argv contains only the image and Tor",
+          !strcmp(autoboot_argv[0], BOOT_EXPLICIT) && !strcmp(autoboot_argv[1], "-tor") && !autoboot_argv[2][0]);
+    CHECK("z23 launches once after REFUSED", autoboot_case(ZW_PROFILE_Z23, ZW_CONN_REFUSED, true, true));
+    CHECK("testnet launches once after NOT_FOUND", autoboot_case(ZW_PROFILE_TESTNET, ZW_CONN_NOT_FOUND, true, true));
+    CHECK("default testnet argv isolates testnet3 and uses port 18023",
+          !strcmp(autoboot_argv[1], "-testnet") &&
+          starts(autoboot_argv[2], "-datadir=" TMP "/profile/.zclassic-c23") &&
+          strstr(autoboot_argv[2], "testnet3") &&
+          !strcmp(autoboot_argv[3], "-rpcport=18023") && !strcmp(autoboot_argv[4], "-tor"));
+    struct zw_options o = {.public_testnet = true, .rpcport = 19023,
+                           .datadir = BOOT_FIX "/custom dir", .z23 = BOOT_EXPLICIT};
+    CHECK("public testnet passes custom directory and port as separate argv entries",
+          zw_autoboot_start(&o, record_autoboot) && !strcmp(autoboot_argv[1], "-testnet") &&
+          !strcmp(autoboot_argv[2], "-datadir=" BOOT_FIX "/custom dir") &&
+          !strcmp(autoboot_argv[3], "-rpcport=19023") && !strcmp(autoboot_argv[4], "-tor"));
+}
+
+static void test_autoboot_profiles(void)
+{
+    CHECK("auto also launches once after REFUSED", autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_REFUSED, true, true));
+    CHECK("z23 also launches once after NOT_FOUND", autoboot_case(ZW_PROFILE_Z23, ZW_CONN_NOT_FOUND, true, true));
+    CHECK("testnet also launches once after REFUSED", autoboot_case(ZW_PROFILE_TESTNET, ZW_CONN_REFUSED, true, true));
+    CHECK("zclassicd never launches Z23", autoboot_case(ZW_PROFILE_ZCLASSICD, ZW_CONN_REFUSED, true, false));
+    CHECK("Ironwood never launches Z23", autoboot_case(ZW_PROFILE_RELEASE2, ZW_CONN_NOT_FOUND, true, false));
+    CHECK("a first AUTH result disarms launch for the session",
+          autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_AUTH, true, false));
+    CHECK("a first ONLINE result disarms launch for the session",
+          autoboot_case(ZW_PROFILE_Z23, ZW_CONN_ONLINE, true, false));
+    CHECK("headless never launches without an injected callback",
+          autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_NOT_FOUND, false, false));
+}
+
+static void autoboot_warmed_up(struct app *a, struct node *n)
+{
+    CHECK("mock cookie becomes available during the warm window", zw_mock_write_cookie(n->dir, COOKIE));
+    gui_virtual_clock_advance(UINT64_C(500000000));
+    settle(a);
+    CHECK("fast poll connects to the mock node and clears the starting status",
+          a->model.conn == ZW_CONN_ONLINE && !a->model.auto_boot_warming &&
+          starts(gui_ui_get(a->ui, "status.label"), "Connected") && autoboot_spawns == 1);
+    zw_mock_stop(n->mock);
+    n->mock = NULL;
+    poll_tick(a);
+    settle(a);
+    CHECK("a subsequent connection failure never re-spawns",
+          a->model.conn == ZW_CONN_REFUSED && autoboot_spawns == 1 &&
+          !strcmp(gui_ui_get(a->ui, "status.label"), "No Connection"));
+    CHECK("switching connections preserves the session launch guard",
+          switch_connection(a, ZW_CONNECTION_ALTERNATE) && switch_connection(a, ZW_CONNECTION_LAUNCH));
+    settle(a);
+    CHECK("returning to the launch connection never starts a second node",
+          a->auto_booted && autoboot_spawns == 1);
+}
+
+static void test_autoboot_headless(void)
+{
+    struct node n;
+    if (!node_start(&n, "home_synced", "autoboot-worker")) {
+        CHECK("auto-boot mock node starts", false);
+        node_stop(&n);
+        return;
+    }
+    remove_file(n.dir, ".cookie");
+    zw_mock_set_clock_shift(n.mock, wall_s() - NOW_S);
+    n.opt.backend = GUI_BACKEND_HEADLESS;
+    n.opt.profile = ZW_PROFILE_Z23;
+    n.opt.width = 1100;
+    n.opt.height = 720;
+    n.opt.qa_frames = 1;
+    zw_copy(n.opt.z23, sizeof(n.opt.z23), BOOT_EXPLICIT);
+    struct connection_options connections;
+    connection_options_init(&connections, &n.opt);
+    struct app a = {.o = &n.opt, .connections = &connections, .running = true,
+                    .auto_boot_spawn = record_autoboot};
+    char err[64];
+    autoboot_spawns = 0;
+    bool ready = open_window(&a, err, sizeof(err)) && prepare_session(&a);
+    CHECK("auto-boot headless wallet opens", ready);
+    if (ready) {
+        start_session(&a, NULL);
+        settle(&a);
+        CHECK("first offline result starts the node and shows the 500 ms warm state",
+              autoboot_spawns == 1 && a.model.conn == ZW_CONN_NOT_FOUND && poll_delay_ms(&a) == 500 &&
+              !strcmp(gui_ui_get(a.ui, "status.label"), "Starting Z23 node..."));
+        autoboot_warmed_up(&a, &n);
+    }
+    view_cache_close(&a);
+    node_stop(&n);
+}
+
+static void test_autoboot(void)
+{
+    hermetic_env();
+    mkdirs(BOOT_FIX "/sibling");
+    mkdirs(BOOT_INSTALL);
+#if defined(_WIN32)
+    mkdirs(BOOT_FIX "/Z23Node/releases/old");
+    CHECK("auto-boot older release fixture", autoboot_fixture_image(BOOT_OLDER, 1));
+#endif
+    CHECK("auto-boot executable fixtures",
+          autoboot_fixture_image(BOOT_EXPLICIT, 1) && autoboot_fixture_image(BOOT_SIBLING, 1) &&
+          autoboot_fixture_image(BOOT_INSTALL "/" BOOT_IMAGE, 2));
+    test_autoboot_find();
+    test_autoboot_args();
+    test_autoboot_profiles();
+    test_autoboot_headless();
 }
 
 static bool view_cache_file_is(const char *dir, const char *expected)
@@ -5436,6 +5643,7 @@ int test_z23wallet(void)
     test_watchdog_progress();
     test_watchdog_stuck();
     test_connect_refused_fast();
+    test_autoboot();
     test_http_deadline_headless();
     test_hostile_numbers();
     test_model();

@@ -36,8 +36,8 @@ static void say(struct zw_send_out *out, const char *msg, uint32_t ms)
 static void open_dlg(struct zw_send *s, enum zw_send_dlg d, const char *title, const char *body)
 {
     s->dlg = d;
-    snprintf(s->dlg_title, sizeof(s->dlg_title), "%s", title);
-    snprintf(s->dlg_body, sizeof(s->dlg_body), "%s", body);
+    zw_copy(s->dlg_title, sizeof(s->dlg_title), title);
+    zw_copy(s->dlg_body, sizeof(s->dlg_body), body);
     s->dlg_detail[0] = 0;
 }
 
@@ -56,7 +56,7 @@ static void bind_review(struct zw_send *s, const struct zw_model *m)
     s->review_generation = m->generation;
     s->review_profile = m->profile;
     s->review_port = m->port;
-    snprintf(s->review_datadir, sizeof(s->review_datadir), "%s", m->datadir);
+    zw_copy(s->review_datadir, sizeof(s->review_datadir), m->datadir);
 }
 
 bool zw_send_review_current(const struct zw_send *s, const struct zw_model *m)
@@ -108,12 +108,9 @@ static struct zw_funds funds_of(const struct zw_model *m, const char *addr)
 /* removeExtraAddresses: one empty recipient, fee reset, Send all off. */
 void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui)
 {
-    char id[GUI_ID_MAX];
     for (size_t i = 0; i < ZW_SEND_RCPT_MAX; i++) {
-        snprintf(id, sizeof(id), "s_addr%zu", i + 1);
-        gui_ui_input_clear(ui, id);
-        snprintf(id, sizeof(id), "s_amt%zu", i + 1);
-        gui_ui_input_clear(ui, id);
+        gui_ui_input_clear(ui, zw_send_addr_ids[i]);
+        gui_ui_input_clear(ui, zw_send_amt_ids[i]);
         memset(&s->form.to[i], 0, sizeof(s->form.to[i]));
     }
     s->shield_draft = false;
@@ -509,7 +506,7 @@ static void memo_ok(struct zw_send *s, const struct zw_send_env *env)
     char text[ZW_MEMO_EDIT_MAX + 1];
     if (!gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return; /* never a cut memo */
     if (strlen(text) > ZW_MEMO_MAX) return; /* OK is disabled above 512 bytes; the counter is red */
-    snprintf(s->form.to[s->memo_for].memo, sizeof(s->form.to[0].memo), "%s", text);
+    zw_copy(s->form.to[s->memo_for].memo, sizeof(s->form.to[0].memo), text);
     gui_ui_input_clear(env->ui, "s_memo_edit");
     close_dlg(s);
 }
@@ -520,9 +517,9 @@ static void memo_ok(struct zw_send *s, const struct zw_send_env *env)
 static void memo_reply(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
 {
     char reply[ZW_ADDR_MAX] = "", text[ZW_MEMO_EDIT_MAX + 1], next[ZW_MEMO_EDIT_MAX + 160];
-    if (zw_addr_is_z(s->form.from)) snprintf(reply, sizeof(reply), "%s", s->form.from);
+    if (zw_addr_is_z(s->form.from)) zw_copy(reply, sizeof(reply), s->form.from);
     for (size_t i = 0; !reply[0] && env->m->bal && i < env->m->bal->n; i++)
-        if (env->m->bal->rows[i].kind == ZW_ADDR_SAPLING) snprintf(reply, sizeof(reply), "%s", env->m->bal->rows[i].addr);
+        if (env->m->bal->rows[i].kind == ZW_ADDR_SAPLING) zw_copy(reply, sizeof(reply), env->m->bal->rows[i].addr);
     if (!reply[0] || !gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return;
     size_t tl = strlen(text), rl = strlen(reply);
     if (tl >= rl && !strcmp(text + tl - rl, reply)) return;
@@ -652,9 +649,9 @@ void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui)
 {
     char detail[700];
     if (s->st.opid[0]) snprintf(detail, sizeof(detail), "Operation id: %s\n\n%s", s->st.opid, s->st.raw);
-    else snprintf(detail, sizeof(detail), "%s", s->st.raw);
+    else zw_copy(detail, sizeof(detail), s->st.raw);
     open_dlg(s, ZW_DLG_FAILED, "Couldn't send", zw_flow_humane(s->st.text));
-    snprintf(s->dlg_detail, sizeof(s->dlg_detail), "%s", detail);
+    zw_copy(s->dlg_detail, sizeof(s->dlg_detail), detail);
     s->fail_pending = false;
     gui_ui_focus(ui, "sf_ok");
 }
@@ -663,20 +660,20 @@ static void sent_card(struct zw_send *s, const struct zw_model *m, const char *t
 {
     s->card = true;
     s->card_mainnet = !strcmp(s->pend.chain, "main");
-    snprintf(s->card_txid, sizeof(s->card_txid), "%s", zw_txid_ok(txid) ? txid : "");
+    zw_copy(s->card_txid, sizeof(s->card_txid), zw_txid_ok(txid) ? txid : "");
     if (local_net(m)) {
-        snprintf(s->card_title, sizeof(s->card_title), "Transaction created");
-        snprintf(s->card_text, sizeof(s->card_text), "Transaction created on the local test network");
-        snprintf(s->card_info, sizeof(s->card_info), "It will confirm when a block is mined.");
+        zw_copy(s->card_title, sizeof(s->card_title), "Transaction created");
+        zw_copy(s->card_text, sizeof(s->card_text), "Transaction created on the local test network");
+        zw_copy(s->card_info, sizeof(s->card_info), "It will confirm when a block is mined.");
     } else if (peers_of(m) == 0) {
-        snprintf(s->card_title, sizeof(s->card_title), "Transaction created");
-        snprintf(s->card_text, sizeof(s->card_text), "Transaction created, but not sent to the network yet");
+        zw_copy(s->card_title, sizeof(s->card_title), "Transaction created");
+        zw_copy(s->card_text, sizeof(s->card_text), "Transaction created, but not sent to the network yet");
         snprintf(s->card_info, sizeof(s->card_info), "Your node accepted the transaction, but it is not connected to "
                  "any peers right now, so nobody else has seen it. It will be broadcast when the node reconnects "
                  "(keep ZClassic open). Your funds are not lost.");
     } else {
-        snprintf(s->card_title, sizeof(s->card_title), "Sent! Your ZCL is on its way");
-        snprintf(s->card_text, sizeof(s->card_text), "Sent! Your ZCL is on its way");
+        zw_copy(s->card_title, sizeof(s->card_title), "Sent! Your ZCL is on its way");
+        zw_copy(s->card_text, sizeof(s->card_text), "Sent! Your ZCL is on its way");
         snprintf(s->card_info, sizeof(s->card_info), "Your node accepted the transaction and is sharing it with the "
                  "network. It will show as confirmed in your Activity list in a few minutes.");
     }
@@ -701,13 +698,10 @@ static void announce_sent(struct zw_send *s, const struct zw_send_env *env, stru
  * the user has started typing another one. */
 static void restore_form(struct zw_send *s, struct gui_ui *ui)
 {
-    char id[GUI_ID_MAX];
     if (!s->sent_shown || s->form.to[0].addr[0] || s->form.to[0].amount[0]) return;
     for (size_t i = 0; i < s->sent_shown && i < ZW_SEND_RCPT_MAX; i++) {
-        snprintf(id, sizeof(id), "s_addr%zu", i + 1);
-        gui_ui_input_set(ui, id, s->sent_form.to[i].addr);
-        snprintf(id, sizeof(id), "s_amt%zu", i + 1);
-        gui_ui_input_set(ui, id, s->sent_form.to[i].amount);
+        gui_ui_input_set(ui, zw_send_addr_ids[i], s->sent_form.to[i].addr);
+        gui_ui_input_set(ui, zw_send_amt_ids[i], s->sent_form.to[i].amount);
         s->form.to[i] = s->sent_form.to[i];
     }
     s->shown = s->form.n = s->sent_shown;
@@ -859,6 +853,55 @@ void zw_open_tx_explorer(const char *txid, bool mainnet_origin, const struct zw_
 
 /* ---- dispatch ---- */
 
+#define ZW_SEND_ACTIONS(X) \
+    X(REVIEW_NEXT, "send.review.next") \
+    X(REVIEW_PREVIOUS, "send.review.previous") \
+    X(CONFIRM_GO, "send.confirm.go") \
+    X(DESHIELD_YES, "send.deshield.yes") \
+    X(GATE_YES, "send.gate.yes") \
+    X(DISCARD_YES, "send.discard.yes") \
+    X(UNKNOWN_CHECK, "send.unknown.check") \
+    X(UNKNOWN_SHOW, "send.unknown.show") \
+    X(UNKNOWN_ACK, "send.unknown.ack") \
+    X(ACK_YES, "send.ack.yes") \
+    X(QUIT_YES, "send.quit.yes") \
+    X(MEMO_OK, "send.memo.ok") \
+    X(MEMO_REPLY, "send.memo.reply") \
+    X(REVEAL_YES, "send.reveal.yes") \
+    X(REVEAL_NO, "send.reveal.no") \
+    X(FAIL_DETAILS, "send.fail.details") \
+    X(CLOSE, "send.close") \
+    X(CARD_COPY, "send.card.copy") \
+    X(CARD_EXPLORER, "send.card.explorer") \
+    X(CARD_CLOSE, "send.card.close") \
+    X(FROM, "send.from") \
+    X(FROM_CLOSE, "send.from.close") \
+    X(REVIEW, "send.review") \
+    X(CANCEL, "send.cancel") \
+    X(MAX, "send.max") \
+    X(ADD, "send.add") \
+    X(URI_APPLY, "send.uri.apply")
+
+enum send_action_code {
+    SEND_ACT_UNKNOWN,
+#define ACTION(id, text) SEND_ACT_##id,
+    ZW_SEND_ACTIONS(ACTION)
+#undef ACTION
+};
+
+static enum send_action_code send_action_code(const char *name)
+{
+    static const char *const actions[] = {
+#define ACTION(id, text) text,
+        ZW_SEND_ACTIONS(ACTION)
+#undef ACTION
+    };
+    for (unsigned i = 0; i < sizeof(actions) / sizeof(*actions); i++)
+        if (!strcmp(name, actions[i])) return (enum send_action_code)(i + 1);
+    return SEND_ACT_UNKNOWN;
+}
+#undef ZW_SEND_ACTIONS
+
 static size_t index_of(const char *name, const char *prefix, size_t limit)
 {
     size_t n = strlen(prefix);
@@ -871,14 +914,14 @@ static size_t index_of(const char *name, const char *prefix, size_t limit)
 }
 
 /* The steps that lead to a send; each acts only from its own dialog. */
-static bool review_memo_page(struct zw_send *s, const char *action)
+static bool review_memo_page(struct zw_send *s, const char *action, enum send_action_code code)
 {
     if (s->dlg != ZW_DLG_CONFIRM) return false;
-    if (!strcmp(action, "send.review.next")) {
+    if (code == SEND_ACT_REVIEW_NEXT) {
         if ((size_t)s->review_recipient + 1 < s->pending.n) s->review_recipient++;
         return true;
     }
-    if (!strcmp(action, "send.review.previous")) {
+    if (code == SEND_ACT_REVIEW_PREVIOUS) {
         if (s->review_recipient) s->review_recipient--;
         return true;
     }
@@ -906,17 +949,17 @@ static void accept_confirm(struct zw_send *s, const struct zw_send_env *env, str
     }
 }
 
-static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+static bool act_steps(struct zw_send *s, const struct zw_send_env *env, enum send_action_code code, struct zw_send_out *out)
 {
-    if (!strcmp(a, "send.confirm.go") && s->dlg == ZW_DLG_CONFIRM) {
+    if (code == SEND_ACT_CONFIRM_GO && s->dlg == ZW_DLG_CONFIRM) {
         accept_confirm(s, env, out);
-    } else if (!strcmp(a, "send.deshield.yes") && s->dlg == ZW_DLG_DESHIELD) {
+    } else if (code == SEND_ACT_DESHIELD_YES && s->dlg == ZW_DLG_DESHIELD) {
         commit(s, env, out);
-    } else if (!strcmp(a, "send.gate.yes") && s->dlg == ZW_DLG_SYNC_GATE) {
+    } else if (code == SEND_ACT_GATE_YES && s->dlg == ZW_DLG_SYNC_GATE) {
         if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return true; }
         close_dlg(s);
         if (validate_form(s, env)) open_confirm(s, env);
-    } else if (!strcmp(a, "send.discard.yes") && s->dlg == ZW_DLG_DISCARD) {
+    } else if (code == SEND_ACT_DISCARD_YES && s->dlg == ZW_DLG_DISCARD) {
         if (s->uri_draft.addr[0]) fill_uri(s, env);
         else if (s->reply_after_discard) fill_activity_reply(s, env);
         else {
@@ -954,13 +997,13 @@ static void clear_acknowledged(struct zw_send *s, const struct zw_send_env *env,
 
 /* The UNKNOWN OUTCOME state and the close warning. "It was not sent" is a
  * separate, deliberate step (default No) that ends the state. */
-static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, enum send_action_code code, struct zw_send_out *out)
 {
-    if (!strcmp(a, "send.unknown.check")) {
+    if (code == SEND_ACT_UNKNOWN_CHECK) {
         check_again(s, env, out);
-    } else if (!strcmp(a, "send.unknown.show") && zw_send_unknown(s)) {
+    } else if (code == SEND_ACT_UNKNOWN_SHOW && zw_send_unknown(s)) {
         zw_send_show_unknown(s, env);
-    } else if (!strcmp(a, "send.unknown.ack") && can_acknowledge(s)) {
+    } else if (code == SEND_ACT_UNKNOWN_ACK && can_acknowledge(s)) {
         if (s->pend.endpoint[0] && strcmp(s->pend.endpoint, s->bound_endpoint)) {
             say(out, "Reconnect to the original node and RPC port before clearing this payment.", 5000);
             return true;
@@ -969,9 +1012,9 @@ static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, const 
                  "Only continue if you checked your transactions and this payment is not there. If it was sent "
                  "and you send it again, you pay twice.\n\nForget this payment and allow a new one?");
         gui_ui_focus(env->ui, "sk_no");
-    } else if (!strcmp(a, "send.ack.yes") && s->dlg == ZW_DLG_ACK) {
+    } else if (code == SEND_ACT_ACK_YES && s->dlg == ZW_DLG_ACK) {
         clear_acknowledged(s, env, out);
-    } else if (!strcmp(a, "send.quit.yes") && s->dlg == ZW_DLG_QUIT) {
+    } else if (code == SEND_ACT_QUIT_YES && s->dlg == ZW_DLG_QUIT) {
         zw_log("send: closing; %s", s->pend.active ? "the unresolved payment's record stays for the next start"
                                                    : "no payment is pending");
         close_dlg(s);
@@ -982,19 +1025,19 @@ static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, const 
     return true;
 }
 
-static bool act_memo(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+static bool act_memo(struct zw_send *s, const struct zw_send_env *env, enum send_action_code code, struct zw_send_out *out)
 {
     bool memo = s->dlg == ZW_DLG_MEMO;
-    if (!strcmp(a, "send.memo.ok") && memo) {
+    if (code == SEND_ACT_MEMO_OK && memo) {
         memo_ok(s, env);
-    } else if (!strcmp(a, "send.memo.reply") && memo) {
+    } else if (code == SEND_ACT_MEMO_REPLY && memo) {
         if (s->reply_warned) memo_reply(s, env, out);
         else s->reveal_open = true; /* "Reveal your address to the recipient?" first */
-    } else if (!strcmp(a, "send.reveal.yes") && s->reveal_open) {
+    } else if (code == SEND_ACT_REVEAL_YES && s->reveal_open) {
         s->reveal_open = false;
         s->reply_warned = true;
         memo_reply(s, env, out);
-    } else if (!strcmp(a, "send.reveal.no")) {
+    } else if (code == SEND_ACT_REVEAL_NO) {
         s->reveal_open = false;
     } else {
         return false;
@@ -1002,13 +1045,13 @@ static bool act_memo(struct zw_send *s, const struct zw_send_env *env, const cha
     return true;
 }
 
-static bool act_close(struct zw_send *s, const struct zw_send_env *env, const char *a)
+static bool act_close(struct zw_send *s, const struct zw_send_env *env, const char *a, enum send_action_code code)
 {
-    if (!strcmp(a, "send.fail.details")) {
+    if (code == SEND_ACT_FAIL_DETAILS) {
         s->details_open = !s->details_open;
         return true;
     }
-    if (strcmp(a, "send.close") && strncmp(a, "send.close.", 11)) return false;
+    if (code != SEND_ACT_CLOSE && strncmp(a, "send.close.", 11)) return false;
     s->review_bound = false;
     if (s->dlg == ZW_DLG_URI) gui_ui_input_clear(env->ui, "s_uri_edit");
     if (s->dlg == ZW_DLG_MEMO) gui_ui_input_clear(env->ui, "s_memo_edit");
@@ -1017,14 +1060,14 @@ static bool act_close(struct zw_send *s, const struct zw_send_env *env, const ch
     return true;
 }
 
-static bool act_card(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+static bool act_card(struct zw_send *s, const struct zw_send_env *env, enum send_action_code code, struct zw_send_out *out)
 {
-    if (!strcmp(a, "send.card.copy")) {
+    if (code == SEND_ACT_CARD_COPY) {
         bool ok = zw_txid_ok(s->card_txid) && gui_clipboard_set_text(env->win, s->card_txid, strlen(s->card_txid));
         say(out, ok ? "Copied to clipboard" : "Couldn't copy. Try again.", 3000);
-    } else if (!strcmp(a, "send.card.explorer")) {
+    } else if (code == SEND_ACT_CARD_EXPLORER) {
         zw_open_tx_explorer(s->card_txid, s->card && s->card_mainnet, env, out);
-    } else if (!strcmp(a, "send.card.close")) {
+    } else if (code == SEND_ACT_CARD_CLOSE) {
         s->card = false;
     } else {
         return false;
@@ -1077,23 +1120,21 @@ static void act_book(struct zw_send *s, const struct zw_send_env *env, size_t i,
 {
     const struct zw_balances *bal = env->m ? env->m->bal : NULL;
     const char *pick;
-    char id[GUI_ID_MAX];
     if (i >= s->shown) return;
     pick = book_pick(bal, s->form.from, s->form.to[i].addr);
     if (!pick) {
         say(out, "This wallet has no other address to pay.", 3000);
         return;
     }
-    snprintf(id, sizeof(id), "s_addr%zu", i + 1);
-    gui_ui_input_set(env->ui, id, pick);
+    gui_ui_input_set(env->ui, zw_send_addr_ids[i], pick);
     zw_copy(s->form.to[i].addr, sizeof(s->form.to[i].addr), pick);
 }
 
-static bool act_from(struct zw_send *s, const char *a)
+static bool act_from(struct zw_send *s, const char *a, enum send_action_code code)
 {
     size_t i;
-    if (!strcmp(a, "send.from")) s->from_open = !s->from_open;
-    else if (!strcmp(a, "send.from.close")) s->from_open = false;
+    if (code == SEND_ACT_FROM) s->from_open = !s->from_open;
+    else if (code == SEND_ACT_FROM_CLOSE) s->from_open = false;
     else if ((i = index_of(a, "send.from.", ZW_FROM_ITEMS)) < ZW_FROM_ITEMS && s->from_addr[i][0]) {
         zw_send_prefill_from(s, s->from_addr[i]);
         s->from_open = false;
@@ -1103,17 +1144,16 @@ static bool act_from(struct zw_send *s, const char *a)
     return true;
 }
 
-static void act_page(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+static void act_page(struct zw_send *s, const struct zw_send_env *env, const char *a,
+                     enum send_action_code code, struct zw_send_out *out)
 {
     size_t i;
-    if (!strcmp(a, "send.review")) review(s, env);
-    else if (!strcmp(a, "send.cancel")) cancel(s, env);
-    else if (act_from(s, a)) return;
-    else if (!strcmp(a, "send.max")) s->max_on = !s->max_on;
-    else if (!strcmp(a, "send.add") && s->shown < ZW_SEND_RCPT_MAX) {
-        char id[GUI_ID_MAX];
-        snprintf(id, sizeof(id), "s_addr%zu", ++s->shown);
-        gui_ui_focus(env->ui, id);
+    if (code == SEND_ACT_REVIEW) review(s, env);
+    else if (code == SEND_ACT_CANCEL) cancel(s, env);
+    else if (act_from(s, a, code)) return;
+    else if (code == SEND_ACT_MAX) s->max_on = !s->max_on;
+    else if (code == SEND_ACT_ADD && s->shown < ZW_SEND_RCPT_MAX) {
+        gui_ui_focus(env->ui, zw_send_addr_ids[s->shown++]);
     } else if ((i = index_of(a, "send.memo.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX) open_memo(s, env, i);
     else if ((i = index_of(a, "send.book.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX)
         act_book(s, env, i, out);
@@ -1126,10 +1166,11 @@ void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char
     out->dirty = true;
     bool read_only = env->m->requested == ZW_PROFILE_RELEASE2;
     if (read_only) zw_send_cancel_review(s, env->ui);
-    if (s->dlg == ZW_DLG_URI && !strcmp(name, "send.uri.apply")) { apply_uri(s, env, out); return; }
-    if (review_memo_page(s, name) || act_steps(s, env, name, out) || act_unknown(s, env, name, out) || act_memo(s, env, name, out) ||
-        act_close(s, env, name) || act_card(s, env, name, out))
+    enum send_action_code code = send_action_code(name);
+    if (s->dlg == ZW_DLG_URI && code == SEND_ACT_URI_APPLY) { apply_uri(s, env, out); return; }
+    if (review_memo_page(s, name, code) || act_steps(s, env, code, out) || act_unknown(s, env, code, out) || act_memo(s, env, code, out) ||
+        act_close(s, env, name, code) || act_card(s, env, code, out))
         return;
     if (s->dlg != ZW_DLG_NONE || read_only) return;
-    act_page(s, env, name, out);
+    act_page(s, env, name, code, out);
 }

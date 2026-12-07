@@ -99,7 +99,7 @@ bool zw_send_bind(struct zw_send *s, const struct zw_send_env *env)
     }
     if (!can_leave_node(s)) return false;
     if (s->bound[0]) leave_node(s);
-    snprintf(s->bound, sizeof(s->bound), "%s", id);
+    zw_copy(s->bound, sizeof(s->bound), id);
     s->bound_port = m->port;
     zw_copy(s->bound_datadir, sizeof(s->bound_datadir), m->datadir);
     zw_send_endpoint_identity(m, s->bound_endpoint);
@@ -131,13 +131,8 @@ const char *zw_send_dialog_title(const struct zw_send *s)
 
 void zw_send_prefill_from(struct zw_send *s, const char *addr)
 {
-    snprintf(s->form.from, sizeof(s->form.from), "%s", addr);
+    zw_copy(s->form.from, sizeof(s->form.from), addr);
     s->from_user = true;
-}
-
-static void field_id(char *buf, size_t cap, const char *kind, size_t i)
-{
-    snprintf(buf, cap, "s_%s%zu", kind, i + 1);
 }
 
 /* ---- model facts ---- */
@@ -168,19 +163,17 @@ static void default_from(struct zw_send *s, const struct zw_model *m)
             if (!best || r->zat > best->zat) best = r;
         }
     if (!best && m->bal && m->bal->n) best = &m->bal->rows[0];
-    snprintf(s->form.from, sizeof(s->form.from), "%s", best ? best->addr : "");
+    zw_copy(s->form.from, sizeof(s->form.from), best ? best->addr : "");
 }
 
 /* ---- mirroring the fields ---- */
 
 static void read_fields(struct zw_send *s, struct gui_ui *ui)
 {
-    char id[GUI_ID_MAX];
     for (size_t i = 0; i < s->shown; i++) {
-        field_id(id, sizeof(id), "addr", i);
-        if (!gui_ui_input_text(ui, id, s->form.to[i].addr, sizeof(s->form.to[i].addr))) s->form.to[i].addr[0] = 0;
-        field_id(id, sizeof(id), "amt", i);
-        if (!gui_ui_input_text(ui, id, s->form.to[i].amount, sizeof(s->form.to[i].amount)))
+        if (!gui_ui_input_text(ui, zw_send_addr_ids[i], s->form.to[i].addr, sizeof(s->form.to[i].addr)))
+            s->form.to[i].addr[0] = 0;
+        if (!gui_ui_input_text(ui, zw_send_amt_ids[i], s->form.to[i].amount, sizeof(s->form.to[i].amount)))
             s->form.to[i].amount[0] = 0;
     }
     s->form.n = s->shown;
@@ -209,7 +202,7 @@ static void apply_max(struct zw_send *s, const struct zw_send_env *env)
 void zw_send_elide(const char *a, size_t keep, char *out, size_t cap)
 {
     size_t n = strlen(a);
-    if (n <= 2 * keep + 2) snprintf(out, cap, "%s", a);
+    if (n <= 2 * keep + 2) zw_copy(out, cap, a);
     else snprintf(out, cap, "%.*s\xE2\x80\xA6%s", (int)keep, a, a + n - keep);
 }
 
@@ -224,8 +217,8 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
         zw_decimal(r->zat, d, sizeof(d));
         zw_send_elide(r->addr, 16, el, sizeof(el));
         snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s(%s %s)", el, d, unit);
-        snprintf(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), "%s", r->addr);
-        if (!strcmp(r->addr, s->form.from)) snprintf(v->from_label, sizeof(v->from_label), "%s", v->from_items[v->nfrom]);
+        zw_copy(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), r->addr);
+        if (!strcmp(r->addr, s->form.from)) zw_copy(v->from_label, sizeof(v->from_label), v->from_items[v->nfrom]);
         v->nfrom++;
     }
     if (!v->from_label[0] && s->form.from[0]) zw_send_elide(s->form.from, 16, v->from_label, sizeof(v->from_label));
@@ -241,7 +234,7 @@ static void view_avail(const struct zw_send *s, const struct zw_model *m, struct
         zw_amount_format_net(pending, p, sizeof(p), zw_test_coin_units(m));
         snprintf(v->avail, sizeof(v->avail), "%s (+%s confirming)", a, p);
     } else {
-        snprintf(v->avail, sizeof(v->avail), "%s", a);
+        zw_copy(v->avail, sizeof(v->avail), a);
     }
 }
 
@@ -324,11 +317,11 @@ static void make_view(struct zw_send *s, const struct zw_model *m, struct gui_ui
     struct zw_send_view *v = &s->view;
     memset(v, 0, sizeof(*v));
     v->card_explorer = zw_send_card_explorer(s, m);
-    snprintf(v->unit, sizeof(v->unit), "%s", zw_test_coin_units(m) ? "ZCT" : "ZCL");
+    zw_copy(v->unit, sizeof(v->unit), zw_test_coin_units(m) ? "ZCT" : "ZCL");
     enum gui_style bs;
-    snprintf(v->badge, sizeof(v->badge), "%s", zw_send_badge(&s->form, &bs));
+    zw_copy(v->badge, sizeof(v->badge), zw_send_badge(&s->form, &bs));
     v->badge_style = (uint8_t)bs;
-    snprintf(v->other, sizeof(v->other), "%s", s->held_note[0] ? s->held_note : s->other_note);
+    zw_copy(v->other, sizeof(v->other), s->held_note[0] ? s->held_note : s->other_note);
     view_from(s, m, v);
     view_avail(s, m, v);
     zw_send_totals(&s->form, zw_test_coin_units(m), v->totals, sizeof(v->totals));

@@ -115,7 +115,7 @@ static void make_dir(const char *dir)
 static void make_parents(const char *path)
 {
     char d[ZW_PATH];
-    snprintf(d, sizeof(d), "%s", path);
+    zw_copy(d, sizeof(d), path);
     for (char *c = d + 1; *c; c++) {
         if (*c != '/' && *c != '\\') continue;
         char keep = *c;
@@ -158,7 +158,7 @@ static bool replace_file(const char *from, const char *to)
 #else
     if (rename(from, to) != 0) return false;
     char dir[ZW_PATH];
-    snprintf(dir, sizeof(dir), "%s", to);
+    zw_copy(dir, sizeof(dir), to);
     char *slash = strrchr(dir, '/');
     if (slash) slash[slash == dir ? 1 : 0] = 0;
     int fd = open(slash ? dir : ".", O_RDONLY);
@@ -365,7 +365,7 @@ bool zw_pending_load(struct zw_pending *p, const char *path)
     free(text);
     if (!ok) {
         memset(p, 0, sizeof(*p));
-        snprintf(p->reason, sizeof(p->reason), "%s", k_unreadable);
+        zw_copy(p->reason, sizeof(p->reason), k_unreadable);
         zw_log("send: the pending-payment record could not be read; showing it as of unknown outcome");
     }
     p->active = true;
@@ -388,7 +388,7 @@ static bool held_here(const char *path, bool take)
     for (size_t i = 0; i < 4; i++)
         if (!strcmp(g_held[i], path)) return true;
     for (size_t i = 0; take && i < 4; i++)
-        if (!g_held[i][0]) { snprintf(g_held[i], sizeof(g_held[i]), "%s", path); return false; }
+        if (!g_held[i][0]) { zw_copy(g_held[i], sizeof(g_held[i]), path); return false; }
     return false;
 }
 
@@ -653,7 +653,7 @@ void zw_send_open_store(struct zw_send *s, const char *dir)
     char def[ZW_PATH];
     if (!s) return;
     if (!dir) dir = zw_send_store_default(def, sizeof(def)) ? def : "";
-    snprintf(s->store_dir, sizeof(s->store_dir), "%s", dir);
+    zw_copy(s->store_dir, sizeof(s->store_dir), dir);
     s->store_open = true;
     s->form.explicit_fee = read_custom_fees(s);
     if (!dir[0]) zw_log("send: no home folder is known, so the wallet cannot record payments and will not send");

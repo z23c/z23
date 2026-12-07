@@ -131,22 +131,20 @@ static bool is_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 
 static bool is_alnum(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
 /* A txid is 64 hex characters: nothing else is ever pasted into a request. */
-static bool txid_ok(const char *s) { return strlen(s) == 64 && all_chars(s, is_hex); }
-
 /* A z-address (bech32 or base58) is letters and digits, and fits the row. */
 static bool zaddr_ok(const char *s) { return s[0] && strlen(s) < ZW_ACT_ADDR && all_chars(s, is_alnum); }
 
 /* Copies node text into a fixed field, cut at a character boundary. */
 static void cpy(char *dst, size_t cap, const char *src)
 {
-    snprintf(dst, cap, "%s", src);
+    zw_copy(dst, cap, src);
     size_t n = strlen(dst);
     while (n && !gui_utf8_valid(dst, n)) dst[--n] = 0;
 }
 
 static enum zw_err bad(struct zw_result *out, const char *what)
 {
-    snprintf(out->rpc.message, sizeof(out->rpc.message), "%s", what);
+    zw_copy(out->rpc.message, sizeof(out->rpc.message), what);
     return ZW_ERR_BAD_REPLY;
 }
 
@@ -192,7 +190,7 @@ static uint32_t ep_ident(const struct zw_rpc *r)
 
 static void classify(struct zw_tx *t, const char *cat)
 {
-    snprintf(t->cat, sizeof(t->cat), "%s", cat);
+    zw_copy(t->cat, sizeof(t->cat), cat);
     if (strstr(cat, "send") || strstr(cat, "sent")) t->kind = ZW_TX_SENT;
     else if (strstr(cat, "receive")) t->kind = ZW_TX_RECEIVED;
     else if (strstr(cat, "immature")) t->kind = ZW_TX_MATURING;
@@ -202,14 +200,14 @@ static void classify(struct zw_tx *t, const char *cat)
 
 static bool parse_listed(const struct json_value *e, struct zw_tx *t)
 {
-    if (e->type != JSON_OBJ || !txid_ok(jstr(e, "txid"))) return false;
+    if (e->type != JSON_OBJ || !zw_txid_ok(jstr(e, "txid"))) return false;
     int64_t amount = 0, fee = 0;
     if (!zw_act_signed_amount(json_get(e, "amount"), &amount)) return false;
     const struct json_value *f = json_get(e, "fee");
     if (f && !json_is_null(f) && !zw_act_signed_amount(f, &fee)) return false;
     memset(t, 0, sizeof(*t));
     classify(t, jstr(e, "category"));
-    snprintf(t->txid, sizeof(t->txid), "%s", jstr(e, "txid"));
+    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
     cpy(t->addr, sizeof(t->addr), jstr(e, "address")); /* null or missing: shielded */
     t->time = zw_geti(e, "time", 0);
     t->zat = amount + fee;
@@ -410,7 +408,7 @@ static enum zw_err lookup_tx(struct job *j, const char *txid, uint64_t stamp, st
         e = ZW_OK;
     }
     if (e == ZW_OK) {
-        snprintf(info->txid, sizeof(info->txid), "%s", txid);
+        zw_copy(info->txid, sizeof(info->txid), txid);
         info->stamp = stamp;
         info->used = true;
     }
@@ -471,7 +469,7 @@ static void sweep_free(struct shielded_sweep *s)
 
 static bool z_add(struct z_list *l, const char *zaddr, const struct json_value *it, bool strict)
 {
-    if (it->type != JSON_OBJ || !txid_ok(jstr(it, "txid"))) return !strict;
+    if (it->type != JSON_OBJ || !zw_txid_ok(jstr(it, "txid"))) return !strict;
     if (flag(it, "change")) return true; /* change is not a payment to you */
     int64_t zat = 0;
     if (!zw_act_signed_amount(json_get(it, "amount"), &zat)) return !strict;
@@ -485,8 +483,8 @@ static bool z_add(struct z_list *l, const char *zaddr, const struct json_value *
     }
     struct z_recv *z = &l->e[l->n++];
     memset(z, 0, sizeof(*z));
-    snprintf(z->zaddr, sizeof(z->zaddr), "%s", zaddr);
-    snprintf(z->txid, sizeof(z->txid), "%s", jstr(it, "txid"));
+    zw_copy(z->zaddr, sizeof(z->zaddr), zaddr);
+    zw_copy(z->txid, sizeof(z->txid), jstr(it, "txid"));
     z->zat = zat;
     char text[ZW_ACT_MEMO_TEXT];
     if (zw_act_decode_memo(jstr(it, "memo"), text, sizeof(text), &z->memo_hex)) {
@@ -575,8 +573,8 @@ static enum zw_err shielded_rows(struct zw_activity *act, const struct z_list *l
         if (!z->known || (act->more && z->time > 0 && z->time < oldest)) continue;
         struct zw_tx t = { .kind = ZW_TX_RECEIVED, .time = z->time, .zat = z->zat, .confs = z->confs,
                            .expired = z->expired, .memo_hex = z->memo_hex };
-        snprintf(t.txid, sizeof(t.txid), "%s", z->txid);
-        snprintf(t.addr, sizeof(t.addr), "%s", z->zaddr);
+        zw_copy(t.txid, sizeof(t.txid), z->txid);
+        zw_copy(t.addr, sizeof(t.addr), z->zaddr);
         if (!zw_activity_push(act, &t, zw_act_memo(&l->memos, &(struct zw_tx){ .memo_off = z->memo_off }))) return ZW_ERR_NOMEM;
     }
     return ZW_OK;
@@ -656,8 +654,8 @@ static bool sent_row(const struct json_value *e, struct zw_tx *t)
 {
     memset(t, 0, sizeof(*t));
     t->kind = ZW_TX_SENT;
-    snprintf(t->cat, sizeof(t->cat), "send");
-    snprintf(t->txid, sizeof(t->txid), "%s", jstr(e, "txid"));
+    zw_copy(t->cat, sizeof(t->cat), "send");
+    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
     cpy(t->addr, sizeof(t->addr), jstr(e, "address"));
     t->time = zw_geti(e, "datetime", 0);
     int64_t amount = 0, fee = 0;
@@ -675,7 +673,7 @@ static enum zw_err sent_one(struct job *j, struct zw_activity *act, const struct
     struct zw_tx t;
     enum zw_err e = ZW_OK;
     bool unknown = false;
-    if (!it || it->type != JSON_OBJ || !txid_ok(jstr(it, "txid")))
+    if (!it || it->type != JSON_OBJ || !zw_txid_ok(jstr(it, "txid")))
         return j->exporting ? bad(j->out, "Invalid entry in local transaction history") : ZW_OK;
     if (!sent_row(it, &t) && j->exporting) return bad(j->out, "Invalid local payment amount or address");
     const struct tx_info *c = tx_facts(j, t.txid, &unknown, &e);
@@ -749,7 +747,7 @@ static void z23_row(const struct json_value *e, struct zw_tx *t)
     if (!strcmp(dir, "received")) t->kind = ZW_TX_RECEIVED;
     else if (!strcmp(dir, "sent") || !strcmp(dir, "internal")) t->kind = ZW_TX_SENT;
     else { t->kind = ZW_TX_OTHER; snprintf(t->cat, sizeof(t->cat), "%.11s", dir[0] ? dir : "unknown"); }
-    snprintf(t->txid, sizeof(t->txid), "%s", jstr(e, "txid"));
+    zw_copy(t->txid, sizeof(t->txid), jstr(e, "txid"));
     t->time = zw_geti(e, "time", 0);
     t->zat = zw_geti(e, "net_zat", 0);
     t->confs = confs_of(e);
@@ -924,7 +922,7 @@ static bool cursor_matches_tail(const char *next, const struct json_value *list)
         if (height->type != JSON_NULL) return false;
     } else if (height->type != JSON_INT || height->val.i != cursor_height(next)) return false;
     const char *display = jstr(last, "txid");
-    if (!txid_ok(display)) return false;
+    if (!zw_txid_ok(display)) return false;
     const char *wire = strchr(next, ':') + 1;
     for (size_t i = 0; i < 32; i++)
         if (memcmp(wire + 2 * i, display + 2 * (31 - i), 2)) return false;
@@ -943,7 +941,7 @@ static enum zw_err advance_cursor(const struct json_value *v, char *cursor, stru
         return bad(out, "Invalid or nonadvancing wallethistory cursor");
     if (!cursor_matches_tail(next, json_get(v, "entries")))
         return bad(out, "History cursor does not match page boundary");
-    snprintf(cursor, CURSOR_MAX, "%s", next);
+    zw_copy(cursor, CURSOR_MAX, next);
     return ZW_OK;
 }
 

@@ -261,26 +261,6 @@ enum zw_amt zw_amount_text(const char *s, int64_t *zat)
     return v ? ZW_AMT_OK : ZW_AMT_ZERO;
 }
 
-void zw_decimal(int64_t zat, char *buf, size_t cap)
-{
-    bool neg = zat < 0;
-    uint64_t u = neg ? (uint64_t)(-(zat + 1)) + 1u : (uint64_t)zat;
-    char frac[16];
-    snprintf(frac, sizeof(frac), "%08llu", (unsigned long long)(u % 100000000u));
-    size_t fl = strlen(frac);
-    while (fl && frac[fl - 1] == '0') frac[--fl] = 0;
-    snprintf(buf, cap, "%s%llu%s%s", neg && u ? "-" : "", (unsigned long long)(u / 100000000u), fl ? "." : "",
-             frac);
-}
-
-void zw_copy(char *dst, size_t cap, const char *src)
-{
-    if (!cap) return;
-    size_t n = strnlen(src, cap - 1);
-    memcpy(dst, src, n);
-    dst[n] = 0;
-}
-
 /* ---- QString::trimmed (QChar::isSpace, in UTF-8) ---- */
 
 static bool space3(unsigned cp)
@@ -341,13 +321,6 @@ enum zw_send_cat zw_send_category(const struct zw_send_plan *p)
     return from_z ? ZW_CAT_PRIVATE : ZW_CAT_SHIELDING;
 }
 
-void zw_money(int64_t zat, bool testnet, char *buf, size_t cap)
-{
-    char d[40];
-    zw_decimal(zat, d, sizeof(d));
-    snprintf(buf, cap, "%s %s", d, testnet ? "ZCT" : "ZCL");
-}
-
 bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum)
 {
     *sum = 0;
@@ -387,7 +360,7 @@ static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *er
     char a[ZW_ADDR_MAX];
     trimmed_copy(r->addr, a, sizeof(a));
     if (zw_addr_check(a) == ZW_AT_INVALID) {
-        if (!a[0]) snprintf(err, cap, "Recipient Address is Invalid");
+        if (!a[0]) zw_copy(err, cap, "Recipient Address is Invalid");
         else snprintf(err, cap, "Recipient Address %.100s%s is Invalid", a, strlen(a) > 100 ? "..." : "");
         return true;
     }
@@ -403,7 +376,7 @@ static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *er
         return true;
     }
     if (k != ZW_AMT_OK) {
-        snprintf(err, cap, "Enter an amount greater than 0 for each recipient.");
+        zw_copy(err, cap, "Enter an amount greater than 0 for each recipient.");
         return true;
     }
     return false;
@@ -431,11 +404,11 @@ bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bo
                       const char *chain, char *err, size_t cap)
 {
     if (p->fee < 0 || p->fee > ZW_MAX_MONEY) {
-        snprintf(err, cap, "Enter a valid network fee with up to eight decimal places.");
+        zw_copy(err, cap, "Enter a valid network fee with up to eight decimal places.");
         return false;
     }
     if (zw_addr_check(p->from) == ZW_AT_INVALID) {
-        snprintf(err, cap, "From Address is Invalid");
+        zw_copy(err, cap, "From Address is Invalid");
         return false;
     }
     if (chain && !on_payment_network(p->from, zw_receive_network_index(chain))) {
@@ -460,7 +433,7 @@ void zw_send_totals(const struct zw_send_plan *p, bool testnet, char *buf, size_
         if (zw_amount_text(p->to[i].amount, &z) == ZW_AMT_OK) { sum += z; any = true; }
     }
     buf[0] = 0;
-    if (p->fee < 0) { snprintf(buf, cap, "Enter a valid network fee."); return; }
+    if (p->fee < 0) { zw_copy(buf, cap, "Enter a valid network fee."); return; }
     if (!any) return;
     char a[48], f[48], t[48];
     zw_money(sum, testnet, a, sizeof(a));
@@ -472,7 +445,7 @@ void zw_send_totals(const struct zw_send_plan *p, bool testnet, char *buf, size_
 const char *zw_send_badge(const struct zw_send_plan *p, enum gui_style *style)
 {
     struct zw_send_plan echo = { .n = 0 };
-    snprintf(echo.from, sizeof(echo.from), "%s", p->from);
+    zw_copy(echo.from, sizeof(echo.from), p->from);
     for (size_t i = 0; i < p->n; i++) {
         trimmed_copy(p->to[i].addr, echo.to[echo.n].addr, sizeof(echo.to[0].addr));
         if (echo.to[echo.n].addr[0]) echo.n++;

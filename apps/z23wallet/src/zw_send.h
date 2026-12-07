@@ -15,6 +15,8 @@
 #define ZW_URI_INPUT_CAP (ZAPP_PAY_INPUT_MAX + 1) /* distinguish a truncated paste from a usable link */
 
 #define ZW_SEND_RCPT_MAX 3     /* recipient boxes the page shows (the page scrolls) */
+extern const char zw_send_addr_ids[ZW_SEND_RCPT_MAX][8];
+extern const char zw_send_amt_ids[ZW_SEND_RCPT_MAX][7];
 #define ZW_MEMO_MAX 512        /* memo bytes (UTF-8), beta13's memo dialog limit */
 #define ZW_REVIEW_MEMO_BYTES 32 /* bound escaped lines in the confirmation viewport */
 #define ZW_MEMO_EDIT_MAX 1024  /* the memo editor holds more, so the counter can go red (beta13) */
@@ -40,9 +42,7 @@ bool zw_addr_lookalike(const char *addr, const char *known);
 enum zw_amt { ZW_AMT_EMPTY, ZW_AMT_ZERO, ZW_AMT_OK, ZW_AMT_BAD };
 enum zw_amt zw_amount_text(const char *s, int64_t *zat);
 /* Settings::getDecimalString: 8 decimals, trailing zeros and "." stripped. */
-void zw_decimal(int64_t zat, char *buf, size_t cap);
 /* getZCLDisplayFormat: the decimal string and " ZCL" (" ZCT" on testnet). */
-void zw_money(int64_t zat, bool testnet, char *buf, size_t cap);
 
 /* ---- the plan of one send ---- */
 enum zw_send_cat { ZW_CAT_PRIVATE, ZW_CAT_SHIELDING, ZW_CAT_DESHIELD, ZW_CAT_PUBLIC };
@@ -63,7 +63,6 @@ struct zw_send_plan {
 struct zw_funds { bool known; int64_t displayed, confirmed; };
 
 /* Bounded string copy: at most cap - 1 bytes, always terminated. */
-void zw_copy(char *dst, size_t cap, const char *src);
 /* QString::trimmed of a field: leading/trailing white space (UTF-8 aware). */
 size_t zw_trimmed(const char *s, const char **start);
 /* sendCategoryOf: any recipient that is not a valid z-address makes it public. */

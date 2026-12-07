@@ -6,28 +6,29 @@
 #include <stdio.h>
 #include <string.h>
 
-static void zw_block_row_names(unsigned row, char meta[16], char copy[16])
+static_assert(ZW_LATEST_BLOCKS <= 10);
+static const char hash_ids[ZW_LATEST_BLOCKS][9] =
+    {"nb_hash0", "nb_hash1", "nb_hash2", "nb_hash3", "nb_hash4", "nb_hash5"};
+
+static void split_hash(char out[ZW_BLOCK_HASH + 1], const char *hash)
 {
-    snprintf(meta, 16, "nb_age%u", row);
-    snprintf(copy, 16, "block.copy%u", row);
+    snprintf(out, ZW_BLOCK_HASH + 1, "%.32s\n%.32s", hash, hash + 32);
 }
 
 static void block_row(struct gui_tree *t, const struct zw_block *row, unsigned index)
 {
-    char meta[16], copy[16], height[32];
-    zw_block_row_names(index, meta, copy);
+    char id[GUI_ID_MAX], height[32];
     zw_fmt_int(row->height, height, sizeof(height));
-    gui_box(t, NULL, GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 12);
+    zw_body_row(t, NULL, 12);
     gui_text(t, NULL, GS_BODY, height);
-    gui_text_bind(t, meta, GS_MUTED, meta);
+    zw_digit_id(id, "nb_age0", '0', index);
+    gui_text_bind(t, id, GS_MUTED, id);
     gui_attr(t, GUI_A_GROW, 1);
     gui_flag(t, GUI_F_WRAP);
-    gui_button(t, copy, GS_BUTTON_SECONDARY, "Copy hash", copy);
+    zw_digit_id(id, "block.copy0", '0', index);
+    gui_button(t, id, GS_BUTTON_SECONDARY, "Copy hash", id);
     gui_end(t);
-    char hash[20];
-    snprintf(hash, sizeof(hash), "nb_hash%u", index);
-    gui_text_bind(t, hash, GS_MUTED, hash);
+    gui_text_bind(t, hash_ids[index], GS_MUTED, hash_ids[index]);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
 }
 
@@ -37,14 +38,14 @@ bool zw_node_blocks_fit(const struct zw_model *m, struct gui_ui *ui)
     const struct gui_theme_entry *theme = gui_theme(GS_MUTED);
     int32_t px = gui_ui_text_px(ui, GS_MUTED);
     for (size_t i = 0; i < m->node_blocks.count; i++) {
-        char key[20], split[ZW_BLOCK_HASH + 1];
-        snprintf(key, sizeof(key), "nb_hash%u", (unsigned)i);
+        char split[ZW_BLOCK_HASH + 1];
+        const char *key = hash_ids[i];
         int at = gui_tree_find(ui->tree, key);
         if (at < 0) continue;
         const char *hash = m->node_blocks.rows[i].hash;
         int32_t width = ui->tree->nodes[at].frame.w;
         if (gui_text_width(theme->font, px, hash, 64) > width) {
-            snprintf(split, sizeof(split), "%.32s\n%.32s", hash, hash + 32);
+            split_hash(split, hash);
             hash = split;
         }
         changed |= gui_ui_set(ui, key, hash);
@@ -104,8 +105,7 @@ void zw_node_blocks_build(struct gui_tree *t, const struct zw_model *m)
         snprintf(label, sizeof(label), "Average block spacing: %.1f seconds", spacing);
         gui_text(t, NULL, GS_MUTED, label);
     }
-    gui_box(t, NULL, GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, NULL, 8);
     gui_input(t, "node_lookup", GUI_IN_TEXT, "", "Look up a block: height or hash", 96);
     gui_attr(t, GUI_A_GROW, 1);
     gui_button(t, "node_lookup_go", GS_BUTTON_SECONDARY, "Look up", "block.lookup");
@@ -119,15 +119,12 @@ void zw_node_blocks_publish(const struct zw_model *m, struct gui_ui *ui, int64_t
 {
     const struct zw_node_blocks *blocks = &m->node_blocks;
     char lookup[ZW_BLOCK_HASH + 1] = "";
-    if (blocks->have_lookup && zw_node_lookup_visible(blocks)) {
-        const char *hash = blocks->found.hash;
-        snprintf(lookup, sizeof(lookup), "%.32s\n%.32s", hash, hash + 32);
-    }
+    if (blocks->have_lookup && zw_node_lookup_visible(blocks)) split_hash(lookup, blocks->found.hash);
     gui_ui_set(ui, "nb_lookup_hash", lookup);
     for (size_t i = 0; i < m->node_blocks.count; i++) {
         const struct zw_block *r = &m->node_blocks.rows[i];
-        char key[16], copy[16], age[48], bytes[48], text[144];
-        zw_block_row_names((unsigned)i, key, copy);
+        char key[GUI_ID_MAX], age[48], bytes[48], text[144];
+        zw_digit_id(key, "nb_age0", '0', i);
         zw_node_format_age(now_s >= r->timestamp ? now_s - r->timestamp : 0, age, sizeof(age));
         if (r->bytes >= 10240) snprintf(bytes, sizeof(bytes), "%.1f KB", (double)r->bytes / 1024.0);
         else snprintf(bytes, sizeof(bytes), "%" PRId64 " bytes", r->bytes);
@@ -153,12 +150,10 @@ const char *zw_node_block_copy(const struct zw_model *m, const struct gui_ui *ui
         return displayed_hash(gui_ui_get(ui, "nb_lookup_hash"), blocks->found.hash);
     }
     for (size_t i = 0; i < m->node_blocks.count; i++) {
-        char meta[16], copy[16];
-        zw_block_row_names((unsigned)i, meta, copy);
-        if (strcmp(copy, action)) continue;
-        char key[20];
-        snprintf(key, sizeof(key), "nb_hash%u", (unsigned)i);
-        return displayed_hash(gui_ui_get(ui, key), m->node_blocks.rows[i].hash);
+        char id[GUI_ID_MAX];
+        zw_digit_id(id, "block.copy0", '0', i);
+        if (strcmp(id, action)) continue;
+        return displayed_hash(gui_ui_get(ui, hash_ids[i]), blocks->rows[i].hash);
     }
     return NULL;
 }

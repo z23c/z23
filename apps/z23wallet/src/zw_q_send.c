@@ -85,10 +85,10 @@ static void publish(struct zw_sender *s, enum zw_send_phase ph, const char *opid
 {
     pthread_mutex_lock(&s->mu);
     s->st.phase = ph;
-    if (opid) snprintf(s->st.opid, sizeof(s->st.opid), "%s", opid);
-    if (txid) snprintf(s->st.txid, sizeof(s->st.txid), "%s", zw_txid_ok(txid) ? txid : "");
-    if (text) snprintf(s->st.text, sizeof(s->st.text), "%s", text);
-    if (raw) snprintf(s->st.raw, sizeof(s->st.raw), "%s", raw);
+    if (opid) zw_copy(s->st.opid, sizeof(s->st.opid), opid);
+    if (txid) zw_copy(s->st.txid, sizeof(s->st.txid), zw_txid_ok(txid) ? txid : "");
+    if (text) zw_copy(s->st.text, sizeof(s->st.text), text);
+    if (raw) zw_copy(s->st.raw, sizeof(s->st.raw), raw);
     s->st.seq++;
     if (ph == ZW_SP_SENT || ph == ZW_SP_FAILED || ph == ZW_SP_UNKNOWN) s->finished = true;
     pthread_mutex_unlock(&s->mu);
@@ -147,7 +147,7 @@ static enum answer on_answer(struct zw_sender *s, const struct json_value *res, 
             return A_DONE;
         }
         if (zw_opid_ok(v)) {
-            snprintf(opid, cap, "%s", v);
+            zw_copy(opid, cap, v);
             zw_log("send: submitted; polling the operation");
             publish(s, ZW_SP_PROGRESS, v, NULL, ZW_TXT_SENDING, NULL);
             return A_POLL;
@@ -219,8 +219,8 @@ static bool status_conflicts(const struct zw_queue_entry *q, const struct zw_jou
     bool released = j->present && (!strcmp(j->state, "released") || !strcmp(j->state, "expired"));
     bool different = q->txid[0] && j->txid[0] && strcmp(q->txid, j->txid);
     if (different || (released && (q->txid[0] || j->txid[0]))) {
-        if (!different) snprintf(v->txid, sizeof(v->txid), "%s", q->txid[0] ? q->txid : j->txid);
-        snprintf(v->text, sizeof(v->text), "The node returned conflicting payment records. The outcome is unknown.");
+        if (!different) zw_copy(v->txid, sizeof(v->txid), q->txid[0] ? q->txid : j->txid);
+        zw_copy(v->text, sizeof(v->text), "The node returned conflicting payment records. The outcome is unknown.");
         return true;
     }
     return false;
@@ -241,7 +241,7 @@ static bool status_of(struct zw_sender *s, const char *opid, bool keyed, bool un
     bool jk = false;
     if (zw_flow_needs_journal(keyed, &q, unknown_before)) {
         if (!journal_of(s, opid, &j)) {
-            if (zw_txid_ok(q.txid)) snprintf(v->txid, sizeof(v->txid), "%s", q.txid);
+            if (zw_txid_ok(q.txid)) zw_copy(v->txid, sizeof(v->txid), q.txid);
             return false;
         }
         jk = true;
@@ -416,7 +416,7 @@ static bool check_operation(struct zw_sender *s, char *txid, size_t cap)
             unknown(s, !p->txid[0] && v.txid[0] ? v.txid : NULL, v.text, NULL);
             return true;
         }
-        if (zw_txid_ok(v.txid)) snprintf(txid, cap, "%s", v.txid);
+        if (zw_txid_ok(v.txid)) zw_copy(txid, cap, v.txid);
         return false;
     }
 
@@ -425,7 +425,7 @@ static bool check_operation(struct zw_sender *s, char *txid, size_t cap)
         fail(s, v.text);
         return true;
     }
-    if (zw_txid_ok(v.txid)) snprintf(txid, cap, "%s", v.txid);
+    if (zw_txid_ok(v.txid)) zw_copy(txid, cap, v.txid);
     return false;
 }
 
@@ -439,7 +439,7 @@ static void *check_main(void *arg)
         unknown(s, NULL, "The node reports a different transaction ID for this operation. Its outcome is unknown.", NULL);
         return NULL;
     }
-    if (!txid[0] && zw_txid_ok(s->pend.txid)) snprintf(txid, sizeof(txid), "%s", s->pend.txid);
+    if (!txid[0] && zw_txid_ok(s->pend.txid)) zw_copy(txid, sizeof(txid), s->pend.txid);
     if (left_the_wallet(s, txid)) { publish(s, ZW_SP_SENT, NULL, txid, "", NULL); return NULL; }
     if (s->missing_status) {
         char reason[224];
@@ -463,7 +463,7 @@ static struct zw_sender *sender_new(struct gui_window *win, const struct zw_opti
     s->opt.public_testnet = zw_public_testnet(o);
     s->opt.profile = m->profile == ZW_PROFILE_ZCLASSICD ? ZW_PROFILE_ZCLASSICD : ZW_PROFILE_Z23;
     if (m->requested == ZW_PROFILE_RELEASE2) s->opt.profile = ZW_PROFILE_RELEASE2;
-    if (m->datadir[0]) snprintf(s->opt.datadir, sizeof(s->opt.datadir), "%s", m->datadir);
+    if (m->datadir[0]) zw_copy(s->opt.datadir, sizeof(s->opt.datadir), m->datadir);
     if (m->port) s->opt.rpcport = m->port;
     s->z23 = s->opt.profile == ZW_PROFILE_Z23;
     s->cancel = zw_cancel_new();
@@ -506,7 +506,7 @@ struct zw_sender *zw_sender_start(struct gui_window *win, const struct zw_option
     s->plain = zcl_strdup(params_plain, "zw_send_params");
     if (!s->keyed || !s->plain || !s->cancel) { sender_drop(s); return NULL; }
     s->rpc.may_send = s->rpc.send_flow = true;
-    snprintf(s->st.text, sizeof(s->st.text), "%s", ZW_TXT_SENDING);
+    zw_copy(s->st.text, sizeof(s->st.text), ZW_TXT_SENDING);
     return sender_run(s, sender_main);
 }
 
@@ -520,7 +520,7 @@ struct zw_sender *zw_sender_check(struct gui_window *win, const struct zw_option
     s->rpc.may_send = false; /* a check never sends */
     s->rpc.send_flow = true; /* but reads the send's status, journal and the mempool */
     s->st.keyed = p->keyed;
-    snprintf(s->st.text, sizeof(s->st.text), "Checking what happened to this payment...");
+    zw_copy(s->st.text, sizeof(s->st.text), "Checking what happened to this payment...");
     return sender_run(s, check_main);
 }
 

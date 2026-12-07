@@ -145,9 +145,9 @@ static enum zw_err record_address(struct zw_result *out, const struct json_value
         return ZW_ERR_BAD_REPLY;
     if (network >= 0) {
         if (out->receive_roster)
-            snprintf(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), "%s", addr);
+            zw_copy(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), addr);
         if (!out->receive_addresses[network][0])
-            snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[network]), "%s", addr);
+            zw_copy(out->receive_addresses[network], sizeof(out->receive_addresses[network]), addr);
     }
     return ZW_OK;
 }

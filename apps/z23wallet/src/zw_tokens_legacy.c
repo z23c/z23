@@ -84,7 +84,7 @@ enum zw_err zw_legacy_tokens(const struct json_value *v, struct zw_result *out)
     s->outputs = (struct token_output *)(void *)(s->rows + count);
     for (size_t i = 0; i < count; i++) {
         if (!legacy_row(json_at(balances, i), &s->rows[i])) { free(s); return ZW_ERR_BAD_REPLY; }
-        snprintf(s->rows[i].name, sizeof(s->rows[i].name), "%s", s->rows[i].ticker);
+        zw_copy(s->rows[i].name, sizeof(s->rows[i].name), s->rows[i].ticker);
     }
     for (size_t i = 0; i < noutputs; i++) {
         if (!legacy_output(json_at(outputs, i), &s->outputs[i])) { free(s); return ZW_ERR_BAD_REPLY; }
@@ -114,7 +114,7 @@ static bool output_cell(void *ctx, size_t row, size_t col, char *out, size_t cap
     if (m->narrow) {
         if (col > 1) return false;
         if (!col) {
-            snprintf(out, cap, "%s", fields[row % 7]);
+            zw_copy(out, cap, fields[row % 7]);
             *style = GS_MUTED;
             return true;
         }
@@ -125,7 +125,7 @@ static bool output_cell(void *ctx, size_t row, size_t col, char *out, size_t cap
     const char *cells[] = {o->token.ticker[0] ? o->token.ticker : o->token.id, o->baton ? "Mint baton" : "Tokens",
         o->baton ? "—" : o->token.amount, o->address, o->confirmations, o->outpoint, o->protected ? "Yes" : "No"};
     if (!col && !o->token.ticker[0]) snprintf(out, cap, "%.8s...", o->token.id);
-    else snprintf(out, cap, "%s", cells[col]);
+    else zw_copy(out, cap, cells[col]);
     *style = col == 2 ? GS_AMOUNT_MONO : GS_BODY;
     return true;
 }

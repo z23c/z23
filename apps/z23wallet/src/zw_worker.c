@@ -191,7 +191,7 @@ void zw_worker_phrase(struct zw_worker *w, const struct zw_model *m, enum zw_phr
     w->phrase.op = op;
     w->phrase.port = m->port;
     w->phrase.profile = m->profile;
-    snprintf(w->phrase.datadir, sizeof(w->phrase.datadir), "%s", m->datadir);
+    zw_copy(w->phrase.datadir, sizeof(w->phrase.datadir), m->datadir);
     if (params) {
         size_t len = strnlen(params, sizeof(w->phrase.params) - 1);
         memcpy(w->phrase.params, params, len);
@@ -225,7 +225,7 @@ bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
     bool ready = !w->fauceting && !(w->pending & (1u << ZW_Q_FAUCET));
     if (ready) {
         w->faucet = (struct zw_faucet_job){.port = m->port, .profile = m->profile, .regtest = m->regtest};
-        snprintf(w->faucet.datadir, sizeof(w->faucet.datadir), "%s", m->datadir);
+        zw_copy(w->faucet.datadir, sizeof(w->faucet.datadir), m->datadir);
         if (m->bal) {
             for (size_t i = 0; i < m->bal->n; i++) {
                 const char *addr = m->bal->rows[i].addr;
@@ -265,7 +265,7 @@ void zw_worker_enqueue_block(struct zw_worker *w, enum zw_query q, uint32_t gene
     if ((q != ZW_Q_NODE_BLOCK && q != ZW_Q_NODE_LOOKUP) || strlen(query) >= ZW_BLOCK_HASH) return;
     pthread_mutex_lock(&w->mu);
     struct block_request *request = &w->blocks[q == ZW_Q_NODE_BLOCK];
-    snprintf(request->query, sizeof(request->query), "%s", query);
+    zw_copy(request->query, sizeof(request->query), query);
     request->ticket = ticket;
     (void)enqueue_locked(w, q, generation);
     pthread_mutex_unlock(&w->mu);
@@ -285,13 +285,13 @@ bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, boo
     if (!w || !(additional ? zw_receive_can_add_private(m) : zw_receive_can_create(m))) return false;
     pthread_mutex_lock(&w->mu);
     struct zw_receive_request *req = &w->receive_request;
-    snprintf(req->datadir, sizeof(req->datadir), "%s", m->datadir);
-    snprintf(req->chain, sizeof(req->chain), "%s", m->chain.chain);
+    zw_copy(req->datadir, sizeof(req->datadir), m->datadir);
+    zw_copy(req->chain, sizeof(req->chain), m->chain.chain);
     req->port = m->port;
     req->regtest = m->regtest;
     req->testnet = m->testnet;
     req->transparent = m->rcv.transparent;
-    snprintf(req->previous_private, sizeof(req->previous_private), "%s", additional ? zw_receive_address(m) : "");
+    zw_copy(req->previous_private, sizeof(req->previous_private), additional ? zw_receive_address(m) : "");
     bool queued = enqueue_locked(w, ZW_Q_CREATE_ADDRESS, m->generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
@@ -301,8 +301,7 @@ void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m)
 {
     if (!w || m->conn != ZW_CONN_ONLINE || zw_receive_chain_index(m) < 0) return;
     pthread_mutex_lock(&w->mu);
-    snprintf(w->check_transparent, sizeof(w->check_transparent), "%s",
-             m->rcv.transparent ? m->rcv.transparent_address : "");
+    zw_copy(w->check_transparent, sizeof(w->check_transparent), m->rcv.transparent ? m->rcv.transparent_address : "");
     enqueue_locked(w, ZW_Q_RECEIVE, m->generation);
     pthread_mutex_unlock(&w->mu);
 }

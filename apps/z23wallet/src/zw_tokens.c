@@ -28,7 +28,7 @@ static bool zw_token_amount_text(const char *s, int64_t decimals, char out[24])
     if (!n || n > 19 || s[0] == '0' || strspn(s, "0123456789") != n ||
         (n == 19 && strcmp(s, "9223372036854775807") > 0) || decimals < 0 || decimals > 8) return false;
     size_t places = (size_t)decimals;
-    if (!places) snprintf(out, 24, "%s", s);
+    if (!places) zw_copy(out, 24, s);
     else if (n > places) snprintf(out, 24, "%.*s.%s", (int)(n - places), s, s + n - places);
     else {
         memcpy(out, "0.", 2);
@@ -175,7 +175,7 @@ static bool token_cell(void *ctx, size_t row, size_t col, char *out, size_t cap,
     const char *cells[] = {item->ticker, item->name, item->amount};
     *style = col == 2 ? GS_AMOUNT_MONO : GS_BODY;
     if (!col && !item->ticker[0]) snprintf(out, cap, "%.8s...", item->id);
-    else snprintf(out, cap, "%s", cells[col][0] ? cells[col] : "(unnamed token)");
+    else zw_copy(out, cap, cells[col][0] ? cells[col] : "(unnamed token)");
     return true;
 }
 

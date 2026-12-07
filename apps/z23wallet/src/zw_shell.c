@@ -25,6 +25,40 @@ size_t zw_screen_by_name(const char *name)
 
 /* ---- group box: title in the border, then an inset body column ---- */
 
+void zw_box_inset(struct gui_tree *t, const char *id, enum gui_dir dir,
+                  enum gui_style style, int pad, int gap)
+{
+    gui_box(t, id, dir, style);
+    gui_attr(t, GUI_A_PAD, pad);
+    gui_attr(t, GUI_A_GAP, gap);
+}
+
+void zw_fixed_spacer(struct gui_tree *t, enum gui_attr axis, int px)
+{
+    gui_spacer(t, 0);
+    gui_attr(t, axis, px);
+}
+
+void zw_body_row(struct gui_tree *t, const char *id, int gap)
+{
+    gui_box(t, id, GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, gap);
+}
+
+void zw_digit_id(char id[GUI_ID_MAX], const char *first, char digit, size_t index)
+{
+    zw_copy(id, GUI_ID_MAX, first);
+    char *at = strchr(id, digit);
+    if (at) *at = (char)(digit + index);
+}
+
+void zw_button_height(struct gui_tree *t, const char *id, enum gui_style style,
+                      const char *text, const char *action, int height)
+{
+    gui_button(t, id, style, text, action);
+    gui_attr(t, GUI_A_H, height);
+}
+
 void zw_group_begin(struct gui_tree *t, const char *id, const char *title, int inset_x, int inset_top, bool grow)
 {
     char sub[GUI_ID_MAX];
@@ -35,23 +69,19 @@ void zw_group_begin(struct gui_tree *t, const char *id, const char *title, int i
     snprintf(sub, sizeof(sub), "%.24s_row", id);
     gui_box(t, sub, GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_W, inset_x);
+    zw_fixed_spacer(t, GUI_A_W, inset_x);
     snprintf(sub, sizeof(sub), "%.24s_body", id);
     gui_box(t, sub, GUI_COL, GS_BODY);
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_GAP, 6);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_H, inset_top - 6);
+    zw_fixed_spacer(t, GUI_A_H, inset_top - 6);
 }
 
 void zw_group_end(struct gui_tree *t, int inset_right, int inset_bottom)
 {
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_H, inset_bottom - 6);
+    zw_fixed_spacer(t, GUI_A_H, inset_bottom - 6);
     gui_end(t); /* body */
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_W, inset_right);
+    zw_fixed_spacer(t, GUI_A_W, inset_right);
     gui_end(t); /* row */
     gui_end(t); /* group */
 }
@@ -82,34 +112,33 @@ void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, c
 
 /* ---- menu bar and menus ---- */
 
+const char *const zw_top_menu_ids[3] = {"menu_file", "menu_edit", "menu_help"};
+const char *const zw_top_menu_actions[3] = {"menu.file", "menu.edit", "menu.help"};
+
 static void menubar(struct gui_tree *t)
 {
     gui_box(t, "menubar", GUI_ROW, GS_MENUBAR);
     gui_attr(t, GUI_A_H, 31);
     gui_attr(t, GUI_A_GAP, 2);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_W, 2);
-    static const char *const ids[3] = { "menu_file", "menu_edit", "menu_help" };
+    zw_fixed_spacer(t, GUI_A_W, 2);
     static const char *const labels[3] = { "File", "Edit", "Help" };
-    static const char *const acts[3] = { "menu.file", "menu.edit", "menu.help" };
     for (int i = 0; i < 3; i++) {
-        gui_button(t, ids[i], GS_MENUBAR_ITEM, labels[i], acts[i]);
-        gui_attr(t, GUI_A_H, 25);
+        zw_button_height(t, zw_top_menu_ids[i], GS_MENUBAR_ITEM, labels[i], zw_top_menu_actions[i], 25);
     }
     gui_end(t);
 }
 
 static const char *selected_connection(enum zw_profile profile)
 {
-    switch (profile) {
-    case ZW_PROFILE_RELEASE2: return "Selected: IRONWOOD TESTNET (read-only)";
-    case ZW_PROFILE_TESTNET: return "Selected: public ZClassic testnet";
-    case ZW_PROFILE_ZCLASSICD: return "Selected: zclassicd wallet";
-    case ZW_PROFILE_Z23: return "Selected: Z23 node";
-    case ZW_PROFILE_AUTO: return "Selected: automatic node discovery";
-    }
-    return "Selected connection unknown";
+    static const char *const labels[] = {
+        [ZW_PROFILE_AUTO] = "Selected: automatic node discovery",
+        [ZW_PROFILE_Z23] = "Selected: Z23 node",
+        [ZW_PROFILE_ZCLASSICD] = "Selected: zclassicd wallet",
+        [ZW_PROFILE_RELEASE2] = "Selected: IRONWOOD TESTNET (read-only)",
+        [ZW_PROFILE_TESTNET] = "Selected: public ZClassic testnet",
+    };
+    return (unsigned)profile < sizeof(labels) / sizeof(*labels) ? labels[profile] : "Selected connection unknown";
 }
 
 static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
@@ -257,15 +286,13 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
     gui_attr(t, GUI_A_W, 168);
     gui_attr(t, GUI_A_PAD, 8);
     gui_attr(t, GUI_A_GAP, 6);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_H, 2); /* 8 pad + 2 + 6 gap: the first item sits 16 below the top */
+    zw_fixed_spacer(t, GUI_A_H, 2); /* 8 pad + 2 + 6 gap: the first item sits 16 below the top */
     for (size_t i = 0; i < ZW_SCREEN_ADVANCED; i++) rail_item(t, screen, i);
     if (zw_names_available(m)) rail_item(t, screen, ZW_SCREEN_NAMES);
     if (zw_tokens_available(m)) rail_item(t, screen, ZW_SCREEN_TOKENS);
     if (m->phrase_supported) rail_item(t, screen, ZW_SCREEN_BACKUP);
     rail_item(t, screen, ZW_SCREEN_ADVANCED);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_H, 2);
+    zw_fixed_spacer(t, GUI_A_H, 2);
     gui_end(t);
 }
 
@@ -273,7 +300,8 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
 
 static enum gui_style status_icon(const struct zw_model *m)
 {
-    if (m->conn != ZW_CONN_ONLINE) return m->conn == ZW_CONN_STARTING ? GS_ICON_WARN : GS_ICON_CRIT;
+    if (m->conn != ZW_CONN_ONLINE)
+        return m->conn == ZW_CONN_STARTING || m->auto_boot_warming ? GS_ICON_WARN : GS_ICON_CRIT;
     bool peerless = m->have_net ? m->net.connections == 0 : m->have_info && m->info.connections == 0;
     return peerless ? GS_ICON_WARN : GS_ICON_OK;
 }
@@ -284,8 +312,7 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_H, 30);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     gui_attr(t, GUI_A_GAP, 8);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_W, 2);
+    zw_fixed_spacer(t, GUI_A_W, 2);
     if (m->msg[0]) gui_text_bind(t, "status_msg", GS_STATUS_MSG, "status.msg");
     gui_spacer(t, 1);
     if (m->requested == ZW_PROFILE_RELEASE2)
@@ -295,8 +322,7 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_W, 16);
     gui_attr(t, GUI_A_H, 16);
     gui_end(t);
-    gui_spacer(t, 0);
-    gui_attr(t, GUI_A_W, 2);
+    zw_fixed_spacer(t, GUI_A_W, 2);
     gui_end(t);
 }
 
@@ -348,50 +374,49 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
 
 /* ---- bound text: status bar and About ---- */
 
+static const char *offline_label(const struct zw_model *m)
+{
+    if (m->auto_boot_warming) return ZW_AUTOBOOT_STATUS;
+    switch (m->conn) {
+    case ZW_CONN_STARTING:
+        return m->wallet_cached ? "Connecting\xE2\x80\xA6" : "Looking for your node\xE2\x80\xA6";
+    case ZW_CONN_WARMING: return "Starting node";
+    case ZW_CONN_NOT_FOUND: case ZW_CONN_REFUSED: return "No Connection";
+    default: return "Connection needs attention";
+    }
+}
+
 static void status_label(const struct zw_model *m, int64_t now_s, char *buf, size_t cap)
 {
-    char h[32];
-    zw_fmt_int(m->chain.blocks, h, sizeof(h));
-    switch (m->conn) {
-    case ZW_CONN_ONLINE: break;
-    case ZW_CONN_STARTING:
-        snprintf(buf, cap, "%s\xE2\x80\xA6", m->wallet_cached ? "Connecting" : "Looking for your node");
-        return;
-    case ZW_CONN_WARMING: snprintf(buf, cap, "Starting node"); return;
-    case ZW_CONN_NOT_FOUND: case ZW_CONN_REFUSED: snprintf(buf, cap, "No Connection"); return;
-    default: snprintf(buf, cap, "Connection needs attention"); return;
-    }
-    if (!m->have_chain) { snprintf(buf, cap, "Connected"); return; }
-    switch (zw_sync_classify(m, now_s)) {
-    case ZW_SYNC_HELD: snprintf(buf, cap, "Ironwood validation on hold (block %s)", h); break;
-    case ZW_SYNC_SYNCING: snprintf(buf, cap, "Syncing (%lld)", (long long)m->chain.blocks); break;
-    case ZW_SYNC_FINDING: snprintf(buf, cap, "Syncing (block %lld)", (long long)m->chain.blocks); break;
-    case ZW_SYNC_PEERLESS: snprintf(buf, cap, "No peers (block %s)", h); break;
-    case ZW_SYNC_LOCAL: snprintf(buf, cap, "Local test network (block %s)", h); break;
-    case ZW_SYNC_STALE: snprintf(buf, cap, "Waiting for new blocks (%s)", h); break;
-    default:
-        if (m->testnet) snprintf(buf, cap, "Connected (testnet:%lld)", (long long)m->chain.blocks);
-        else snprintf(buf, cap, "Connected (%s)", h);
-        break;
+    if (m->conn != ZW_CONN_ONLINE) { zw_copy(buf, cap, offline_label(m)); return; }
+    if (!m->have_chain) { zw_copy(buf, cap, "Connected"); return; }
+    static const char *const labels[] = {
+        [ZW_SYNC_HELD] = "Ironwood validation on hold (block %s)",
+        [ZW_SYNC_PEERLESS] = "No peers (block %s)",
+        [ZW_SYNC_LOCAL] = "Local test network (block %s)",
+        [ZW_SYNC_STALE] = "Waiting for new blocks (%s)",
+    };
+    enum zw_sync sync = zw_sync_classify(m, now_s);
+    const char *fmt = (unsigned)sync < sizeof(labels) / sizeof(*labels) ? labels[sync] : NULL;
+    if (fmt || (!m->testnet && sync != ZW_SYNC_SYNCING && sync != ZW_SYNC_FINDING)) {
+        char h[32];
+        zw_fmt_int(m->chain.blocks, h, sizeof(h));
+        snprintf(buf, cap, fmt ? fmt : "Connected (%s)", h);
+    } else {
+        fmt = sync == ZW_SYNC_SYNCING ? "Syncing (%lld)" :
+              sync == ZW_SYNC_FINDING ? "Syncing (block %lld)" : "Connected (testnet:%lld)";
+        snprintf(buf, cap, fmt, (long long)m->chain.blocks);
     }
 }
 
 void zw_shell_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
-    char t[300], ver[48];
+    char t[300];
     status_label(m, now_s, t, sizeof(t));
     gui_ui_set(ui, "status.label", t);
     gui_ui_set(ui, "status.msg", m->msg);
     gui_ui_set(ui, "about.version", "Version " ZW_VERSION " (" ZW_RELEASE_DATE ")");
-    if (m->conn != ZW_CONN_ONLINE) {
-        snprintf(t, sizeof(t), "Node: not connected yet");
-    } else if (!strcmp(zw_node_kind(m), "zclassicd")) {
-        zw_version_decode(m->have_info && m->info.version ? m->info.version : m->net.version, ver, sizeof(ver));
-        snprintf(t, sizeof(t), "Node (zclassicd): %s at 127.0.0.1:%u", ver, (unsigned)m->port);
-    } else {
-        snprintf(t, sizeof(t), "Node (Z23): %s at 127.0.0.1:%u", m->net.subversion[0] ? m->net.subversion : "Z23",
-                 (unsigned)m->port);
-    }
+    zw_node_about(m, t, sizeof(t));
     gui_ui_set(ui, "about.node", t);
 }
 

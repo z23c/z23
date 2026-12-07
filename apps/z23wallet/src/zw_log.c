@@ -64,7 +64,7 @@ void zw_log(const char *fmt, ...)
     pthread_mutex_lock(&g_mu);
     for (size_t i = 0; i < MAX_SECRETS; i++)
         if (g_secrets[i][0] && strstr(line, g_secrets[i])) {
-            snprintf(line, sizeof(line), "[line withheld: contained a secret]");
+            zw_copy(line, sizeof(line), "[line withheld: contained a secret]");
             break;
         }
     fprintf(stderr, "z23-wallet: %s\n", line);

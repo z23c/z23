@@ -17,6 +17,8 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 
 #define POLL_SYNCED_MS 10000
 #define POLL_SYNCING_MS 2000
+#define AUTOBOOT_POLL_MS 500
+#define AUTOBOOT_WARM_NS UINT64_C(15000000000)
 #define WALLET_REFRESH_MS 30000
 #define NET_EVERY_POLLS 3
 #define INFO_EVERY_POLLS 6
@@ -45,6 +47,9 @@ struct app {
     struct zw_csv_destination export_destination;
     uint32_t export_generation;
     struct zw_bench bench;
+    zw_autoboot_spawn_fn auto_boot_spawn;
+    uint64_t auto_boot_until;
+    bool auto_boot_probed, auto_booted;
     bool bench_wallet_fresh, uri_requested, uri_bound;
     const char *launch_uri;
     size_t screen;
@@ -332,9 +337,40 @@ static void enqueue_all(struct app *a)
 static uint32_t poll_delay_ms(const struct app *a)
 {
     const struct zw_model *m = &a->model;
+    if (m->auto_boot_warming) return AUTOBOOT_POLL_MS;
     if (m->conn == ZW_CONN_WARMING) return 1000;
     if (m->conn != ZW_CONN_ONLINE) return zw_backoff_s(m->fail_count) * 1000u;
     return m->have_chain && m->chain.blocks + 1 < m->chain.headers ? POLL_SYNCING_MS : POLL_SYNCED_MS;
+}
+
+static bool autoboot_offline(const struct app *a)
+{
+    return a->model.conn == ZW_CONN_NOT_FOUND || a->model.conn == ZW_CONN_REFUSED;
+}
+
+static void autoboot_warm(struct app *a)
+{
+    if (!a->model.auto_boot_warming) return;
+    if (autoboot_offline(a) && gui_now_ns() < a->auto_boot_until) return;
+    a->model.auto_boot_warming = false;
+    a->have_key = false;
+    a->model_dirty = true;
+}
+
+static void autoboot_probe(struct app *a)
+{
+    if (a->auto_boot_probed) return;
+    a->auto_boot_probed = true;
+    if (!a->o || a->auto_booted || !autoboot_offline(a)) return;
+    if (a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_spawn) return;
+    enum zw_profile profile = a->model.requested;
+    if (profile != ZW_PROFILE_AUTO && profile != ZW_PROFILE_Z23 && profile != ZW_PROFILE_TESTNET) return;
+    a->auto_booted = true;
+    if (!zw_autoboot_start(a->o, a->auto_boot_spawn)) return;
+    a->auto_boot_until = gui_now_ns() + AUTOBOOT_WARM_NS;
+    a->model.auto_boot_warming = true;
+    a->have_key = false;
+    a->model_dirty = true;
 }
 
 static void poll_tokens(struct app *a)
@@ -366,6 +402,7 @@ static void page_poll(struct app *a)
 
 static void poll_tick(struct app *a)
 {
+    autoboot_warm(a);
     struct zw_model *m = &a->model;
     enqueue(a, ZW_Q_CHAIN);
     if (m->conn == ZW_CONN_ONLINE) {
@@ -446,7 +483,10 @@ static void publish_result_change(struct app *a, struct zw_result *r)
 {
     bool filtered = r->act && a->model.av.search[0];
     bool had_names = zw_names_available(&a->model);
-    if (!zw_model_apply(&a->model, r)) return;
+    bool probe = r->kind == ZW_Q_CHAIN && r->generation == a->model.generation;
+    bool changed = zw_model_apply(&a->model, r);
+    if (probe) autoboot_probe(a);
+    if (!changed) return;
     bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
     if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
     a->model_dirty = true;
@@ -470,7 +510,7 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
     if (r->kind == ZW_Q_FAUCET) {
         if (r->generation == a->model.generation) {
             a->model.faucet_pending = false;
-            snprintf(a->model.faucet_status, sizeof(a->model.faucet_status), "%s", r->faucet_status);
+            zw_copy(a->model.faucet_status, sizeof(a->model.faucet_status), r->faucet_status);
             a->model_dirty = true;
             if (r->err == ZW_OK) {
                 enqueue(a, ZW_Q_WALLET);
@@ -539,7 +579,7 @@ static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
         p->success = false;
     }
     if (!strncmp(a->ui->pressed, "phrase.move.", 12)) a->ui->pressed[0] = 0;
-    snprintf(p->fingerprint, sizeof(p->fingerprint), "%s", r->phrase_fingerprint);
+    zw_copy(p->fingerprint, sizeof(p->fingerprint), r->phrase_fingerprint);
     p->verified = zw_backup_read_written(wallet_store_dir(a), p->fingerprint);
     p->available = r->phrase_available;
     p->coverage = r->phrase_coverage;
@@ -572,7 +612,7 @@ static void zw_backup_apply_show(struct app *a, const struct zw_result *r)
     if (r->err == ZW_OK && !strcmp(p->fingerprint, r->phrase_fingerprint) &&
         zw_backup_read_words(p, r->phrase_text)) return;
     zw_backup_erase_words(a);
-    snprintf(p->message, sizeof(p->message), "The recovery phrase could not be shown.");
+    zw_copy(p->message, sizeof(p->message), "The recovery phrase could not be shown.");
     p->info_due = true;
 }
 
@@ -582,8 +622,7 @@ static void zw_backup_apply_restore(struct app *a, const struct zw_result *r)
     zw_backup_erase_input(a);
     if (r->err == ZW_OK)
         snprintf(p->message, sizeof(p->message), "Restore finished: %zu address(es) with history found.", r->phrase_count);
-    else snprintf(p->message, sizeof(p->message), "%s",
-                  r->rpc.code == -8 ? "Invalid recovery phrase or checksum." :
+    else zw_copy(p->message, sizeof(p->message), r->rpc.code == -8 ? "Invalid recovery phrase or checksum." :
                   r->rpc.code == -13 ? "Unlock the node's wallet before restoring." : "The node did not confirm the restore.");
     if (a->screen != ZW_SCREEN_BACKUP) show_msg(a, p->message);
     enqueue(a, ZW_Q_WALLET);
@@ -634,7 +673,7 @@ static void drain_result(struct app *a, struct zw_result *r)
     uint16_t port = a->model.port;
     enum zw_profile profile = a->model.profile;
     char datadir[ZW_PATH];
-    snprintf(datadir, sizeof(datadir), "%s", a->model.datadir);
+    zw_copy(datadir, sizeof(datadir), a->model.datadir);
     if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
     zw_backup_watch_result(a, r);
     publish_result_change(a, r);
@@ -659,6 +698,7 @@ static void drain(struct app *a)
     while ((n = zw_worker_drain(a->worker, r, 16)) > 0)
         for (size_t i = 0; i < n; i++, total++) drain_result(a, &r[i]);
     free(r);
+    autoboot_warm(a);
     finish_export(a);
     if (total) { /* a result arrived: the watchdog restarts only if work is still queued */
         gui_window_timer_cancel(a->win, T_WATCHDOG);
@@ -894,26 +934,11 @@ static void set_menu(struct app *a, enum zw_menu m)
     a->model_dirty = true;
 }
 
-static size_t tried_details(const struct zw_model *m, char *buf, size_t cap)
-{
-    if (!cap) return 0;
-    size_t o = 0;
-    buf[0] = 0;
-    for (size_t i = 0; i < m->report.ntried && o < cap - 1; i++) {
-        int r = snprintf(buf + o, cap - o, "%s - %s\n", m->report.tried[i].path,
-                         m->report.tried[i].reason);
-        if (r < 0) { buf[o] = 0; break; }
-        if ((size_t)r >= cap - o) { o = cap - 1; break; }
-        o += (size_t)r;
-    }
-    return o;
-}
-
 static void copy_details(struct app *a)
 {
     char buf[ZW_TRIED_MAX * (ZW_PATH + 64) + 64];
-    size_t o = tried_details(&a->model, buf, sizeof(buf));
-    if (!o) zw_connect_text(&a->model, buf, sizeof(buf));
+    zw_connect_paths(&a->model, "-", buf, sizeof(buf));
+    if (!buf[0]) zw_connect_text(&a->model, buf, sizeof(buf));
     copy_text(a, buf, "Copied to clipboard");
 }
 
@@ -1108,7 +1133,7 @@ static bool launch_export(struct app *a)
     a->export_options.profile = a->model.profile;
     a->export_options.public_testnet = zw_public_testnet(a->o);
     a->export_options.rpcport = a->model.port;
-    snprintf(a->export_options.datadir, sizeof(a->export_options.datadir), "%s", a->model.datadir);
+    zw_copy(a->export_options.datadir, sizeof(a->export_options.datadir), a->model.datadir);
     a->export_generation = a->model.generation;
     a->export_worker = zw_worker_start(a->win, &a->export_options);
     return a->export_worker && zw_worker_enqueue(a->export_worker, ZW_Q_ACTIVITY, a->export_generation);
@@ -1229,7 +1254,7 @@ static void zw_backup_restore(struct app *a)
         a->phrase.message[0] = 0;
         a->phrase.success = false;
         zw_backup_queue(a, ZW_PHRASE_RESTORE, params);
-    } else snprintf(a->phrase.message, sizeof(a->phrase.message), "Enter 24 words using letters and spaces.");
+    } else zw_copy(a->phrase.message, sizeof(a->phrase.message), "Enter 24 words using letters and spaces.");
     memory_cleanse(params, sizeof(params));
 }
 
@@ -1268,10 +1293,12 @@ static bool zw_backup_action(struct app *a, const char *name)
 
 static bool dispatch_menu(struct app *a, const char *name)
 {
-    if (!strcmp(name, "menu.file")) toggle_menu(a, ZW_MENU_FILE);
-    else if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
-    else if (!strcmp(name, "menu.edit")) toggle_menu(a, ZW_MENU_EDIT);
-    else if (!strcmp(name, "menu.help")) toggle_menu(a, ZW_MENU_HELP);
+    for (unsigned i = 0; i < 3; i++) {
+        if (strcmp(name, zw_top_menu_actions[i])) continue;
+        toggle_menu(a, (enum zw_menu)(ZW_MENU_FILE + i));
+        return true;
+    }
+    if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
     else if (!strcmp(name, "help.shortcuts")) set_menu(a, ZW_MENU_SHORTCUTS);
     else if (!strncmp(name, "status.", 7)) status_action(a, name);
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
@@ -1305,7 +1332,7 @@ static void home_action(struct app *a, const char *name)
     else if (!strcmp(name, "home.faucet")) {
         if (a->model.faucet_pending || !zw_worker_faucet(a->worker, &a->model)) return;
         a->model.faucet_pending = true;
-        snprintf(a->model.faucet_status, sizeof(a->model.faucet_status), "Requesting test ZCT…");
+        zw_copy(a->model.faucet_status, sizeof(a->model.faucet_status), "Requesting test ZCT…");
         a->model_dirty = true;
     }
     else if (!strcmp(name, "home.shield")) home_shield(a, NULL);
@@ -1449,28 +1476,22 @@ static bool modal_open(const struct app *a)
 
 static bool step_top_menu(struct app *a, bool right)
 {
-    static const enum zw_menu k_top[3] = { ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP };
-    for (int i = 0; i < 3; i++) {
-        if (a->model.menu == k_top[i]) {
-            set_menu(a, k_top[(i + (right ? 1 : 2)) % 3]);
-            return true;
-        }
-    }
-    return false;
+    static_assert(ZW_MENU_EDIT == ZW_MENU_FILE + 1 && ZW_MENU_HELP == ZW_MENU_FILE + 2);
+    unsigned index = (unsigned)a->model.menu - ZW_MENU_FILE;
+    if (index >= 3) return false;
+    set_menu(a, (enum zw_menu)(ZW_MENU_FILE + (index + (right ? 1 : 2)) % 3));
+    return true;
 }
 
 static bool menubar_switch_click(struct app *a, const struct gui_event *ev)
 {
     if (ev->type != GUI_EV_MOUSE_BUTTON || ev->button.button != 1 || !ev->button.down) return false;
-    if (a->model.menu != ZW_MENU_FILE && a->model.menu != ZW_MENU_EDIT && a->model.menu != ZW_MENU_HELP)
+    if ((unsigned)a->model.menu - ZW_MENU_FILE >= 3)
         return false;
-    static const struct { const char *id; enum zw_menu m; } k_bar[3] = {
-        { "menu_file", ZW_MENU_FILE }, { "menu_edit", ZW_MENU_EDIT }, { "menu_help", ZW_MENU_HELP }
-    };
-    for (int i = 0; i < 3; i++) {
-        int at = gui_tree_find(a->tree, k_bar[i].id);
+    for (unsigned i = 0; i < 3; i++) {
+        int at = gui_tree_find(a->tree, zw_top_menu_ids[i]);
         if (at >= 0 && gui_rect_contains(a->tree->nodes[at].frame, ev->button.x, ev->button.y)) {
-            toggle_menu(a, k_bar[i].m);
+            toggle_menu(a, (enum zw_menu)(ZW_MENU_FILE + i));
             return true;
         }
     }
@@ -1831,6 +1852,9 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     next->running = a->running;
     next->frames = a->frames;
     next->bench = a->bench;
+    next->auto_boot_spawn = a->auto_boot_spawn;
+    next->auto_boot_probed = a->auto_boot_probed;
+    next->auto_booted = a->auto_booted;
     if (!prepare_session(next)) {
         release_session(next);
         free(next);

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "zw.h"
+#include "zw_node_tiles.h"
 
 /* Digits at s[*i..]: accumulate into *v (bounded by max) and return the count,
  * or -1 on overflow or when more than maxn digits (maxn < 0: unlimited). */
@@ -63,7 +64,7 @@ bool zw_amount_from_json(const struct json_value *v, int64_t *zat)
 
 /* Settings::getDecimalString + getZCLDisplayFormat: 8 decimals with trailing
  * zeros (and then a trailing ".") stripped, no grouping, "-0" is "0". */
-size_t zw_amount_format_net(int64_t zat, char *buf, size_t cap, bool testnet)
+static size_t amount_format(int64_t zat, char *buf, size_t cap, const char *unit)
 {
     if (!cap) return 0;
     bool neg = zat < 0;
@@ -75,9 +76,23 @@ size_t zw_amount_format_net(int64_t zat, char *buf, size_t cap, bool testnet)
         size_t fl = strlen(f);
         while (fl > 1 && f[fl - 1] == '0') f[--fl] = 0;
     }
-    int n = snprintf(buf, cap, "%s%llu%s%s", neg && u ? "-" : "", (unsigned long long)whole, f,
-                     testnet ? " ZCT" : " ZCL");
+    int n = snprintf(buf, cap, "%s%llu%s%s", neg && u ? "-" : "", (unsigned long long)whole, f, unit);
     return n < 0 ? 0 : (size_t)n;
+}
+
+size_t zw_amount_format_net(int64_t zat, char *buf, size_t cap, bool testnet)
+{
+    return amount_format(zat, buf, cap, testnet ? " ZCT" : " ZCL");
+}
+
+void zw_decimal(int64_t zat, char *buf, size_t cap)
+{
+    (void)amount_format(zat, buf, cap, "");
+}
+
+void zw_money(int64_t zat, bool testnet, char *buf, size_t cap)
+{
+    (void)zw_amount_format_net(zat, buf, cap, testnet);
 }
 
 size_t zw_amount_format(int64_t zat, char *buf, size_t cap, bool unit)
@@ -92,28 +107,38 @@ size_t zw_amount_format(int64_t zat, char *buf, size_t cap, bool unit)
 
 void zw_fmt_int(int64_t v, char *buf, size_t cap)
 {
-    char d[24], out[40];
+    char out[32];
+    char *p = out + sizeof(out) - 1;
+    *p = 0;
     uint64_t u = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
-    int n = snprintf(d, sizeof(d), "%llu", (unsigned long long)u);
-    size_t o = 0;
-    if (v < 0) out[o++] = '-';
-    for (int i = 0; i < n; i++) {
-        if (i && (n - i) % 3 == 0) out[o++] = ',';
-        out[o++] = d[i];
-    }
-    out[o] = 0;
-    snprintf(buf, cap, "%s", out);
+    unsigned group = 0;
+    do {
+        *--p = (char)('0' + u % 10u);
+        u /= 10u;
+        if (++group == 3 && u) { *--p = ','; group = 0; }
+    } while (u);
+    if (v < 0) *--p = '-';
+    zw_copy(buf, cap, p);
 }
 
 /* SyncState::formatAge. */
-void zw_fmt_age(int64_t s, char *buf, size_t cap)
+static void format_age(int64_t seconds, char *buf, size_t cap, bool node)
 {
-    if (s < 0) s = 0;
-    if (s < 90) snprintf(buf, cap, "%lld s", (long long)s);
-    else if (s < 90 * 60) snprintf(buf, cap, "%lld min", (long long)((s + 30) / 60));
-    else if (s < 36 * 3600) snprintf(buf, cap, "%lld h", (long long)((s + 1800) / 3600));
-    else if (s >= 400 * 86400) {
-        int64_t tenths = (s * 10 + 365 * 86400 / 2) / (365 * 86400);
+    if (seconds < 0) seconds = 0;
+    if (!node && seconds >= 400 * 86400) {
+        const int year = 365 * 86400;
+        int64_t tenths = (seconds / year) * 10 + (seconds % year * 10 + year / 2) / year;
         snprintf(buf, cap, "%lld.%lld years", (long long)(tenths / 10), (long long)(tenths % 10));
-    } else snprintf(buf, cap, "%lld days", (long long)((s + 43200) / 86400));
+        return;
+    }
+    int64_t unit = 1;
+    const char *label = "s";
+    if (seconds >= (node ? 48 : 36) * 3600) { unit = 86400; label = "days"; }
+    else if (seconds >= 5400) { unit = 3600; label = "h"; }
+    else if (seconds >= 90) { unit = 60; label = "min"; }
+    int64_t rounded = seconds / unit + (seconds % unit > (unit - 1) / 2);
+    snprintf(buf, cap, "%lld %s%s", (long long)rounded, label, node ? " ago" : "");
 }
+
+void zw_fmt_age(int64_t seconds, char *buf, size_t cap) { format_age(seconds, buf, cap, false); }
+void zw_node_format_age(int64_t seconds, char *buf, size_t cap) { format_age(seconds, buf, cap, true); }

@@ -19,17 +19,22 @@
 
 typedef BOOL (WINAPI *mem_info_fn)(HANDLE, PROCESS_MEMORY_COUNTERS_EX *, DWORD);
 
-int64_t zw_process_age_ms(void)
+static uint64_t filetime_ticks(FILETIME time)
 {
-    FILETIME c, e, k, u, now;
-    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0;
-    GetSystemTimeAsFileTime(&now);
-    ULARGE_INTEGER a, b;
-    a.LowPart = c.dwLowDateTime; a.HighPart = c.dwHighDateTime;
-    b.LowPart = now.dwLowDateTime; b.HighPart = now.dwHighDateTime;
-    return (int64_t)((b.QuadPart - a.QuadPart) / 10000u);
+    return (uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime;
 }
 
+static int64_t process_ms(bool age)
+{
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return age ? 0 : -1;
+    if (!age) return (int64_t)((filetime_ticks(k) + filetime_ticks(u)) / 10000u);
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return (int64_t)((filetime_ticks(now) - filetime_ticks(c)) / 10000u);
+}
+
+int64_t zw_process_age_ms(void) { return process_ms(true); }
 uint64_t zw_monotonic_ms(void) { return (uint64_t)GetTickCount64(); }
 
 static void memory_kb(long long *rss, long long *priv)
@@ -49,15 +54,7 @@ static void memory_kb(long long *rss, long long *priv)
     }
 }
 
-static long long cpu_ms(void)
-{
-    FILETIME c, e, k, u;
-    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return -1;
-    ULARGE_INTEGER a, b;
-    a.LowPart = k.dwLowDateTime; a.HighPart = k.dwHighDateTime;
-    b.LowPart = u.dwLowDateTime; b.HighPart = u.dwHighDateTime;
-    return (long long)((a.QuadPart + b.QuadPart) / 10000u);
-}
+static long long cpu_ms(void) { return (long long)process_ms(false); }
 
 static long long exe_bytes(void)
 {
@@ -157,12 +154,7 @@ bool zw_bench_write(const char *path, const struct zw_bench *b)
 {
     long long rss, priv;
     memory_kb(&rss, &priv);
-#if defined(_WIN32)
-    wchar_t wp[1024];
-    FILE *out = MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1024) > 0 ? _wfopen(wp, L"wb") : NULL;
-#else
-    FILE *out = fopen(path, "wb");
-#endif
+    FILE *out = zw_fopen_binary(path, 'w');
     if (!out) return false;
     fprintf(out, "first_frame_ms=%lld first_data_ms=%lld rss_kb=%lld private_kb=%lld exe_bytes=%lld "
             "idle_cpu_ms_total=%lld first_balance_ms=%lld\n", (long long)b->first_frame_ms, (long long)b->first_data_ms,

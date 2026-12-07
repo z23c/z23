@@ -42,7 +42,7 @@ On Receive, enter a positive amount to share a payment request by QR or with
 **Copy address** always copies just the address.
 All amounts are
 integer zatoshi from the RPC boundary on. It sends only from the Send page's
-confirm dialog, never exports keys, never starts or stops a node, and it refuses to start when `ZCL_AGENT_SESSION` is set
+confirm dialog, never exports keys, and refuses to start when `ZCL_AGENT_SESSION` is set
 (owner at the keyboard only).
 
 Screenshots are generated, not committed: the golden tests write them to
@@ -106,6 +106,15 @@ node discovery. **Use local zclassicd wallet** selects the existing zclassicd wa
 
 Node discovery records every folder it looks at with the reason it was
 rejected, so a "not found" screen always lists what was searched.
+
+On the first connection attempt, the desktop wallet can start a local Z23
+node if it cannot find or reach one. It looks for `--z23=<path>`, a Z23
+executable beside the wallet, then the newest installed Windows release in
+`%LOCALAPPDATA%\Z23Node\releases` or `~/.local/bin/z23` on POSIX. The node
+runs in the background with Tor and stays running after the wallet closes.
+The wallet checks for a reply twice a second for 15 seconds after launch.
+On a fresh public testnet install, `~/.zclassic-c23-testnet3` keeps node state
+separate from mainnet. An existing `~/.zclassic-c23/testnet3` is reused.
 
 * Z23 (`--node=z23`, and first under auto): `--datadir`, `%LOCALAPPDATA%\Z23\data`
   (`make windows-service-install`), `%LOCALAPPDATA%\Z23Node\data` (the per-user

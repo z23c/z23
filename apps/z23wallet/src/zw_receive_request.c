@@ -19,8 +19,8 @@ static bool make_request(const struct zw_model *m, const char *address, const ch
     if (network < 0 || zw_addr_check(address) == ZW_AT_INVALID ||
         zw_amount_text(amount, &zat) != ZW_AMT_OK || zat > ZW_MAX_MONEY) return false;
     struct zw_rcpt recipient = {0};
-    snprintf(recipient.addr, sizeof(recipient.addr), "%s", address);
-    snprintf(recipient.memo, sizeof(recipient.memo), "%s", memo);
+    zw_copy(recipient.addr, sizeof(recipient.addr), address);
+    zw_copy(recipient.memo, sizeof(recipient.memo), memo);
     char decimal[ZW_AMOUNT_TEXT], hex[2 * ZW_MEMO_MAX + 1];
     zw_decimal(zat, decimal, sizeof(decimal));
     if (!zw_memo_hex(&recipient, hex, sizeof(hex))) return false;

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base/hex.h"
 #include "zw_send.h"
 
 /* ---- the wallet's own wording ---- */
@@ -49,11 +50,9 @@ const char *zw_flow_z23_unknown_text(void) { return k_z23_unknown; }
 
 bool zw_txid_ok(const char *s)
 {
-    size_t n = 0;
-    for (; s[n]; n++)
-        if (!((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f') || (s[n] >= 'A' && s[n] <= 'F')))
-            return false;
-    return n == 64;
+    for (size_t i = 0; i < 64; i++)
+        if (zcl_hex_nibble(s[i], true) < 0) return false;
+    return !s[64];
 }
 
 bool zw_opid_ok(const char *s)
@@ -104,7 +103,7 @@ enum zw_call_class zw_flow_classify(enum zw_err err, const struct zw_rpc_error *
 {
     msg[0] = 0;
     if (err == ZW_ERR_RPC) { /* a JSON-RPC answer: nothing was queued, unless warming */
-        snprintf(msg, cap, "%s", e->message);
+        zw_copy(msg, cap, e->message);
         if (keyed && e->code == -28) return ZW_CALL_AMBIGUOUS;
         /* Only on the first call: after an unanswered keyed call that may be
          * queued, a usage text (an older binary on the same port) must not
@@ -114,11 +113,11 @@ enum zw_call_class zw_flow_classify(enum zw_err err, const struct zw_rpc_error *
         return ZW_CALL_DEFINITIVE;
     }
     if (err == ZW_ERR_AUTH) {
-        snprintf(msg, cap, "The node refused the wallet's credentials (HTTP 401).");
+        zw_copy(msg, cap, "The node refused the wallet's credentials (HTTP 401).");
         return ZW_CALL_DEFINITIVE;
     }
     if (first && (err == ZW_ERR_REFUSED || err == ZW_ERR_SEARCHING)) {
-        snprintf(msg, cap, "There is no connection to the node.");
+        zw_copy(msg, cap, "There is no connection to the node.");
         return ZW_CALL_DEFINITIVE;
     }
     return ZW_CALL_AMBIGUOUS;
@@ -138,7 +137,7 @@ static void copy_field(char *dst, size_t cap, const struct json_value *o, const 
 {
     const struct json_value *v = o ? json_get(o, k) : NULL;
     dst[0] = 0;
-    if (v && v->type == JSON_STR) snprintf(dst, cap, "%s", json_get_str(v));
+    if (v && v->type == JSON_STR) zw_copy(dst, cap, json_get_str(v));
 }
 
 /* A txid field: kept only when it is 64 hex characters. */
@@ -202,8 +201,8 @@ bool zw_flow_needs_journal(bool keyed, const struct zw_queue_entry *q, bool unkn
 static void verdict(struct zw_verdict *v, enum zw_flow_state s, const char *txid, const char *text)
 {
     v->state = s;
-    snprintf(v->txid, sizeof(v->txid), "%s", txid ? txid : "");
-    snprintf(v->text, sizeof(v->text), "%s", text ? text : zw_flow_text(s));
+    zw_copy(v->txid, sizeof(v->txid), txid ? txid : "");
+    zw_copy(v->text, sizeof(v->text), text ? text : zw_flow_text(s));
 }
 
 /* SENT needs a txid the wallet can show; "done" without one is a final

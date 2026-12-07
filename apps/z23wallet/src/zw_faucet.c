@@ -128,7 +128,7 @@ static bool zw_faucet_resolve(const char *host, struct in_addr *address,
     struct zw_faucet_dns *dns = calloc(1, sizeof(*dns));
     pthread_t thread;
     if (dns) {
-        snprintf(dns->host, sizeof(dns->host), "%s", host);
+        zw_copy(dns->host, sizeof(dns->host), host);
         atomic_init(&dns->refs, 2);
         atomic_init(&dns->done, false);
     }
@@ -198,7 +198,7 @@ static bool zw_faucet_status(const struct json_value *v, int status, char *messa
     else if (status == 200 && json_get_bool(json_get(v, "ok"))) return true;
     else {
         const char *error = json_get_str(json_get(v, "error"));
-        snprintf(message, 128, "%s", error && *error ? error :
+        zw_copy(message, 128, error && *error ? error :
                  status == 429 ? "Faucet rate limit reached. Try again later." : "Faucet request failed.");
         for (unsigned char *p = (unsigned char *)message; *p; p++)
             if (*p < 32 || *p > 126) *p = ' ';

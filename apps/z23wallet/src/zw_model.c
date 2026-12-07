@@ -39,7 +39,7 @@ void zw_model_free(struct zw_model *m)
 
 void zw_status_message(struct zw_model *m, const char *text)
 {
-    snprintf(m->msg, sizeof(m->msg), "%s", text);
+    zw_copy(m->msg, sizeof(m->msg), text);
     m->submitted = (struct zw_submitted_tx){0};
     if (m->menu == ZW_MENU_STATUS) m->menu = ZW_MENU_NONE;
 }
@@ -119,11 +119,11 @@ static bool soft_rpc_error(struct zw_model *m, const struct zw_result *r)
 
 static void apply_error(struct zw_model *m, const struct zw_result *r)
 {
-    snprintf(m->conn_msg, sizeof(m->conn_msg), "%s", r->rpc.message);
+    zw_copy(m->conn_msg, sizeof(m->conn_msg), r->rpc.message);
     m->port = r->port ? r->port : m->port;
-    snprintf(m->conf_path, sizeof(m->conf_path), "%s", r->conf_path);
+    zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
     m->cred_src = r->cred_src;
-    if (r->datadir[0]) snprintf(m->datadir, sizeof(m->datadir), "%s", r->datadir);
+    if (r->datadir[0]) zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
     switch (r->err) {
     case ZW_ERR_SEARCHING:
         m->conn = ZW_CONN_NOT_FOUND;
@@ -176,8 +176,8 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
     m->testnet = r->testnet;
     m->regtest = r->regtest;
     m->cred_src = r->cred_src;
-    snprintf(m->datadir, sizeof(m->datadir), "%s", r->datadir);
-    snprintf(m->conf_path, sizeof(m->conf_path), "%s", r->conf_path);
+    zw_copy(m->datadir, sizeof(m->datadir), r->datadir);
+    zw_copy(m->conf_path, sizeof(m->conf_path), r->conf_path);
     if (r->profile != ZW_PROFILE_AUTO) m->profile = r->profile;
     switch (r->kind) {
     case ZW_Q_CHAIN: apply_chain(m, &r->chain); break;
@@ -223,13 +223,13 @@ static bool finish_issuance(struct zw_receive *receive, const struct zw_result *
     receive->create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
     if (receive->create_failed) return true;
     if (r->additional_private) {
-        snprintf(receive->selected, sizeof(receive->selected), "%s", r->receive_addresses[network]);
+        zw_copy(receive->selected, sizeof(receive->selected), r->receive_addresses[network]);
         receive->choosing = false;
         receive->revision++;
         return true;
     }
     if (!r->transparent_request) return false;
-    snprintf(receive->transparent_address, sizeof(receive->transparent_address), "%s", r->issued_transparent);
+    zw_copy(receive->transparent_address, sizeof(receive->transparent_address), r->issued_transparent);
     receive->transparent_confirmed = true;
     return true;
 }
@@ -250,7 +250,7 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
     bool failed = r->err != ZW_OK;
     const char *address = failed ? "" : r->receive_addresses[network];
     bool changed = roster_changed || !m->rcv.lookup_done || m->rcv.lookup_failed != failed || strcmp(m->rcv.listed_z, address);
-    snprintf(m->rcv.listed_z, sizeof(m->rcv.listed_z), "%s", address);
+    zw_copy(m->rcv.listed_z, sizeof(m->rcv.listed_z), address);
     m->rcv.lookup_done = true;
     m->rcv.lookup_failed = failed;
     return changed || public_changed;
@@ -432,25 +432,35 @@ const char *zw_node_kind(const struct zw_model *m)
 /* zclassicd CLIENT_VERSION: major*1e6 + minor*1e4 + revision*100 + build. */
 void zw_version_decode(int64_t v, char *buf, size_t cap)
 {
-    if (v <= 0) { snprintf(buf, cap, "unknown"); return; }
+    if (v <= 0) { zw_copy(buf, cap, "unknown"); return; }
     long long major = v / 1000000, minor = (v / 10000) % 100, rev = (v / 100) % 100, b = v % 100;
-    if (b < 25) snprintf(buf, cap, "v%lld.%lld.%lld-beta%lld", major, minor, rev, b + 1);
-    else if (b < 50) snprintf(buf, cap, "v%lld.%lld.%lld-rc%lld", major, minor, rev, b - 24);
-    else if (b == 50) snprintf(buf, cap, "v%lld.%lld.%lld", major, minor, rev);
-    else snprintf(buf, cap, "v%lld.%lld.%lld-%lld", major, minor, rev, b - 50);
+    if (b == 50) {
+        snprintf(buf, cap, "v%lld.%lld.%lld", major, minor, rev);
+        return;
+    }
+    const char *stage = b < 25 ? "beta" : b < 50 ? "rc" : "";
+    long long number = b < 25 ? b + 1 : b < 50 ? b - 24 : b - 50;
+    snprintf(buf, cap, "v%lld.%lld.%lld-%s%lld", major, minor, rev, stage, number);
 }
 
-void zw_node_line(const struct zw_model *m, char *buf, size_t cap)
+static void node_line(const struct zw_model *m, bool about, char *buf, size_t cap)
 {
-    if (m->conn != ZW_CONN_ONLINE) { snprintf(buf, cap, "Node: not connected yet"); return; }
+    if (m->conn != ZW_CONN_ONLINE) { zw_copy(buf, cap, "Node: not connected yet"); return; }
+    const char *label, *detail;
+    char ver[48];
     if (!strcmp(zw_node_kind(m), "zclassicd")) {
-        char ver[40];
+        label = about ? "Node (zclassicd): " : "Node: zclassicd ";
         zw_version_decode(m->have_info && m->info.version ? m->info.version : m->net.version, ver, sizeof(ver));
-        snprintf(buf, cap, "Node: zclassicd %s at 127.0.0.1:%u", ver, (unsigned)m->port);
+        detail = ver;
     } else {
-        snprintf(buf, cap, "Node: Z23 at 127.0.0.1:%u", (unsigned)m->port);
+        label = about ? "Node (Z23): " : "Node: Z23";
+        detail = about ? (m->net.subversion[0] ? m->net.subversion : "Z23") : "";
     }
+    snprintf(buf, cap, "%s%s at 127.0.0.1:%u", label, detail, (unsigned)m->port);
 }
+
+void zw_node_line(const struct zw_model *m, char *buf, size_t cap) { node_line(m, false, buf, cap); }
+void zw_node_about(const struct zw_model *m, char *buf, size_t cap) { node_line(m, true, buf, cap); }
 
 /* ---- structure key: everything the tree shape depends on ---- */
 

@@ -27,7 +27,7 @@ int64_t zw_geti(const struct json_value *o, const char *k, int64_t dflt)
 static void copy_str(char *dst, size_t cap, const struct json_value *o, const char *k)
 {
     const struct json_value *v = json_get(o, k);
-    snprintf(dst, cap, "%s", v && v->type == JSON_STR ? json_get_str(v) : "");
+    zw_copy(dst, cap, v && v->type == JSON_STR ? json_get_str(v) : "");
 }
 
 static bool json_flag(const struct json_value *r, const char *k)
@@ -181,7 +181,7 @@ static enum zw_err call_parse(struct zw_rpc *r, const char *method, const char *
     enum zw_err e = zw_rpc_call(r, method, params, &v, &out->rpc);
     if (e == ZW_OK && !parse(&v, &out->wallet)) {
         e = ZW_ERR_BAD_REPLY;
-        snprintf(out->rpc.message, sizeof(out->rpc.message), "%s", method);
+        zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
     }
     json_free(&v);
     return e;
@@ -260,7 +260,7 @@ static bool acc_unspent(struct bal_acc *acc, const struct json_value *arr)
             acc->cap = cap;
         }
         struct zw_bal_row *r = &acc->rows[acc->n++];
-        snprintf(r->addr, sizeof(r->addr), "%s", s);
+        zw_copy(r->addr, sizeof(r->addr), s);
         r->zat = zat;
         r->unconfirmed = !has_confirmations(u);
         r->confirmed_zat = confirmed_part(u, zat, r->unconfirmed);
@@ -296,7 +296,7 @@ static enum zw_err list_into(struct zw_rpc *r, const char *method, struct bal_ac
     enum zw_err e = zw_rpc_call(r, method, "[0]", &v, &out->rpc);
     if (e == ZW_OK && !acc_unspent(acc, &v)) {
         e = ZW_ERR_BAD_REPLY;
-        snprintf(out->rpc.message, sizeof(out->rpc.message), "%s", method);
+        zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
     }
     json_free(&v);
     return e;
@@ -315,12 +315,12 @@ static enum zw_err balances_query(struct zw_rpc *r, struct zw_result *out)
     enum zw_profile profile = r->ep.profile;
     uint16_t port = r->ep.port;
     char datadir[ZW_PATH];
-    snprintf(datadir, sizeof(datadir), "%s", r->ep.datadir);
+    zw_copy(datadir, sizeof(datadir), r->ep.datadir);
     if (e == ZW_OK) e = list_into(r, "z_listunspent", &acc, out);
     if (e == ZW_OK && !endpoint_same(r, profile, port, datadir)) {
         e = ZW_ERR_REFUSED;
         out->rpc.kind = e;
-        snprintf(out->rpc.message, sizeof(out->rpc.message), "wallet changed during balance query");
+        zw_copy(out->rpc.message, sizeof(out->rpc.message), "wallet changed during balance query");
     }
     if (e == ZW_OK) {
         out->bal = zcl_calloc(1, sizeof(*out->bal), "zw_balances");
@@ -339,7 +339,7 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
     enum zw_err e = zw_rpc_call(r, "getinfo", "[]", &v, &out->rpc);
     if (e == ZW_OK && v.type != JSON_OBJ) {
         e = ZW_ERR_BAD_REPLY;
-        snprintf(out->rpc.message, sizeof(out->rpc.message), "getinfo");
+        zw_copy(out->rpc.message, sizeof(out->rpc.message), "getinfo");
     }
     if (e == ZW_OK && v.type == JSON_OBJ) {
         out->info.connections = zw_geti(&v, "connections", 0);
@@ -370,7 +370,7 @@ static enum zw_err simple_query(struct zw_rpc *r, enum zw_query q, struct zw_res
     bool ok = e != ZW_OK || (q == ZW_Q_CHAIN ? parse_chain(&v, &out->chain) : parse_net(&v, &out->net));
     if (!ok) {
         e = ZW_ERR_BAD_REPLY;
-        snprintf(out->rpc.message, sizeof(out->rpc.message), "%s", method);
+        zw_copy(out->rpc.message, sizeof(out->rpc.message), method);
     }
     json_free(&v);
     return e;
@@ -415,8 +415,8 @@ enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *ou
     out->regtest = r->ep.regtest;
     out->cred_src = r->ep.cred_src;
     out->report = r->report;
-    snprintf(out->datadir, sizeof(out->datadir), "%s", r->ep.datadir);
-    snprintf(out->conf_path, sizeof(out->conf_path), "%s", r->ep.conf_path);
+    zw_copy(out->datadir, sizeof(out->datadir), r->ep.datadir);
+    zw_copy(out->conf_path, sizeof(out->conf_path), r->ep.conf_path);
     if (out->profile == ZW_PROFILE_AUTO) out->profile = r->ep.profile;
     return e;
 }

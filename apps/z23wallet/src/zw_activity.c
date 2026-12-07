@@ -146,7 +146,7 @@ static void extract_address(const char *s, char *out, size_t cap)
 {
     const char *open = strrchr(s, '('), *close = strrchr(s, ')');
     if (open && close && close > open) snprintf(out, cap, "%.*s", (int)(close - open - 1), open + 1);
-    else snprintf(out, cap, "%s", s);
+    else zw_copy(out, cap, s);
 }
 
 /* PrivacyBadgeDelegate::classify: checksum-free prefix path (a display badge). A
@@ -190,26 +190,24 @@ static bool local_tm(int64_t when, struct tm *out)
 #endif
 }
 
-void zw_tx_date(int64_t when, char *buf, size_t cap)
-{
-    struct tm tmv;
-    if (when <= 0 || !local_tm(when, &tmv)) { snprintf(buf, cap, "-"); return; }
-    snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour,
-             tmv.tm_min);
-}
-
 /* QDateTime::toString(): "ddd MMM d hh:mm:ss yyyy", English names. */
-void zw_tx_date_long(int64_t when, char *buf, size_t cap)
+static void tx_date(int64_t when, char *buf, size_t cap, bool long_form)
 {
-    static const char *const wd[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-    static const char *const mon[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                                         "Nov", "Dec" };
+    static const char wd[7][4] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char mon[12][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                    "Nov", "Dec"};
     struct tm tmv;
-    if (when <= 0 || !local_tm(when, &tmv)) { snprintf(buf, cap, "unknown"); return; }
-    snprintf(buf, cap, "%s %s %d %02d:%02d:%02d %d", wd[tmv.tm_wday % 7], mon[tmv.tm_mon % 12], tmv.tm_mday,
-             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, tmv.tm_year + 1900);
+    if (when <= 0 || !local_tm(when, &tmv)) { zw_copy(buf, cap, long_form ? "unknown" : "-"); return; }
+    if (long_form)
+        snprintf(buf, cap, "%s %s %d %02d:%02d:%02d %d", wd[tmv.tm_wday % 7], mon[tmv.tm_mon % 12], tmv.tm_mday,
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec, tmv.tm_year + 1900);
+    else
+        snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                 tmv.tm_hour, tmv.tm_min);
 }
 
+void zw_tx_date(int64_t when, char *buf, size_t cap) { tx_date(when, buf, cap, false); }
+void zw_tx_date_long(int64_t when, char *buf, size_t cap) { tx_date(when, buf, cap, true); }
 /* ---- memo ---- */
 
 static bool printable_text(const char *s, size_t n)
@@ -280,7 +278,7 @@ bool zw_tx_memo_reply(const char *memo, char *addr, size_t cap)
     memcpy(w, memo + start, n);
     w[n] = 0;
     if (!z_address_shape(w)) return false;
-    snprintf(addr, cap, "%s", w);
+    zw_copy(addr, cap, w);
     return true;
 }
 

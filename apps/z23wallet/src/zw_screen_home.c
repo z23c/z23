@@ -48,7 +48,7 @@ static bool bal_cell(void *ctx, size_t row, size_t col, char *buf, size_t cap, e
 {
     const struct zw_model *m = ctx;
     if (!m->bal || row >= m->bal->n) {
-        if (col == 0 && !m->bal) snprintf(buf, cap, "Loading...");
+        if (col == 0 && !m->bal) zw_copy(buf, cap, "Loading...");
         else if (col == 0) snprintf(buf, cap, "+%zu more", m->bal->more);
         else buf[0] = 0;
         *style = GS_MUTED;
@@ -76,7 +76,7 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 {
     buf[0] = 0;
     if (!m->bal || row < 0 || (size_t)row >= m->bal->n) return false;
-    snprintf(buf, cap, "%s", m->bal->rows[row].addr);
+    zw_copy(buf, cap, m->bal->rows[row].addr);
     return true;
 }
 
@@ -98,9 +98,7 @@ static void sync_row(struct gui_tree *t, const struct zw_model *m)
         gui_end(t);
         return;
     }
-    gui_box(t, "h_banner", GUI_ROW, s == ZW_SYNC_CONNECTING ? GS_BANNER_CONNECTING : GS_BANNER_SYNCING);
-    gui_attr(t, GUI_A_PAD, 10);
-    gui_attr(t, GUI_A_GAP, 10);
+    zw_box_inset(t, "h_banner", GUI_ROW, s == ZW_SYNC_CONNECTING ? GS_BANNER_CONNECTING : GS_BANNER_SYNCING, 10, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     zw_text_bind_wrap(t, "h_banner_text", s == ZW_SYNC_CONNECTING ? GS_BANNER_CONNECTING : GS_BANNER_SYNCING,
                   "home.banner");
@@ -115,9 +113,7 @@ static void sync_row(struct gui_tree *t, const struct zw_model *m)
 static void hero(struct gui_tree *t, const struct zw_model *m)
 {
     enum hero_state hs = hero_state(m, m->now_s);
-    gui_box(t, "h_hero", GUI_COL, GS_HERO_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 4);
+    zw_box_inset(t, "h_hero", GUI_COL, GS_HERO_CARD, 16, 4);
     bool release2 = zw_ironwood_release2_chain(m);
     if (release2) gui_text_bind(t, "h_hero_caption", GS_HERO_CAPTION, "home.caption");
     else gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "PRIVATE BALANCE");
@@ -142,8 +138,7 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
 static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 {
     bool swap = empty_wallet(m); /* total 0: Receive becomes primary and default */
-    gui_box(t, "h_actions", GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, "h_actions", 8);
     gui_button(t, "h_send", swap ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY, "Send", "home.send");
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_H, 50);
@@ -157,8 +152,7 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 
 static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_button(t, "h_faucet", GS_BUTTON_SECONDARY, "Get test ZCT", "home.faucet");
-    gui_attr(t, GUI_A_H, 40);
+    zw_button_height(t, "h_faucet", GS_BUTTON_SECONDARY, "Get test ZCT", "home.faucet", 40);
     if (m->faucet_pending) gui_flag(t, GUI_F_DISABLED);
     zw_text_bind_wrap(t, "h_faucet_status", GS_MUTED, "home.faucet_status");
 }
@@ -170,9 +164,7 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
     if (m->requested != ZW_PROFILE_RELEASE2) quick_actions(t, m);
     if (zw_faucet_visible(m)) zw_faucet_button(t, m);
     if (known(m) && m->wallet.publicf > 10) {
-        gui_box(t, "h_fixit", GUI_COL, GS_CARD_AMBER);
-        gui_attr(t, GUI_A_PAD, 12);
-        gui_attr(t, GUI_A_GAP, 8);
+        zw_box_inset(t, "h_fixit", GUI_COL, GS_CARD_AMBER, 12, 8);
         zw_text_bind_wrap(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
         if (m->requested != ZW_PROFILE_RELEASE2 && !zw_ironwood_network_name(m)) {
             gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
