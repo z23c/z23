@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: Receive address selection, payment requests and the scannable share card. */
 #include <string.h>
+#include "gui/dialog.h"
 #include "zw.h"
 #include "zw_send.h"
 #include "encoding/qr.h"
@@ -124,27 +125,31 @@ static void inventory_build(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_receive *r = &m->rcv;
     char caption[80];
+    /* Tighter than the card gap so Next stays inside the 640px scroll. */
+    gui_box(t, NULL, GUI_COL, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, 6);
     snprintf(caption, sizeof(caption), "Choose a private address (%zu)", r->count);
-    gui_text(t, "r_inventory_title", GS_HERO_CAPTION, caption);
+    gui_text(t, "r_inventory_title", GS_BACKUP_BODY, caption);
     for (size_t i = 0; i < ZW_RECEIVE_PAGE; i++) {
         const char *addr = page_address(r, i);
         if (!addr) break;
         char id[GUI_ID_MAX], text[100];
         row_id(i, id);
         zw_send_elide(addr, 20, text, sizeof(text));
-        gui_button(t, id, GS_BUTTON_SECONDARY, text, "receive.select");
+        gui_button(t, id, GS_BACKUP_BTN, text, "receive.select");
     }
     zw_body_row(t, "r_pager", 8);
     if (page_count(r) > 1) {
-        gui_button(t, "r_prev", GS_BUTTON_SECONDARY, "Previous", "receive.prev");
+        gui_button(t, "r_prev", GS_BACKUP_BTN, "Previous", "receive.prev");
         if (!r->page) gui_flag(t, GUI_F_DISABLED);
         snprintf(caption, sizeof(caption), "Page %zu of %zu", r->page + 1, page_count(r));
-        gui_text(t, "r_page", GS_BODY, caption);
-        gui_button(t, "r_next", GS_BUTTON_SECONDARY, "Next", "receive.next");
+        gui_text(t, "r_page", GS_BACKUP_MUTED, caption);
+        gui_button(t, "r_next", GS_BACKUP_BTN, "Next", "receive.next");
         if (r->page + 1 == page_count(r)) gui_flag(t, GUI_F_DISABLED);
     }
     gui_spacer(t, 1);
-    gui_button(t, "r_back", GS_BUTTON_SECONDARY, "Back", "receive.back");
+    gui_button(t, "r_back", GS_BACKUP_BTN, "Back", "receive.back");
+    gui_end(t);
     gui_end(t);
 }
 
@@ -188,49 +193,119 @@ static void request_controls(struct gui_tree *t, const struct zw_model *m)
 {
     gui_input(t, "r_amount", GUI_IN_AMOUNT, "", zw_test_coin_units(m) ? "Request amount (ZCT)" : "Request amount (ZCL)", 20);
     gui_attr(t, GUI_A_H, 34);
+    gui_last_style(t, GS_BACKUP_INPUT);
     if (!m->rcv.transparent) {
         gui_input(t, "r_memo", GUI_IN_TEXT, "", "Note for the sender (optional)", ZW_MEMO_MAX);
         gui_attr(t, GUI_A_H, 34);
+        gui_last_style(t, GS_BACKUP_INPUT);
     }
     if (m->rcv.request_ready)
-        gui_button(t, "r_copyreq", GS_BUTTON_SECONDARY, "Copy payment request", "receive.copy_request");
+        gui_button(t, "r_copyreq", GS_BUTTON_PRIMARY, "Copy payment request", "receive.copy_request");
+}
+
+static void receive_open(struct gui_tree *t)
+{
+    zw_scroll_column(t, "r_page_wrap", GS_BACKUP_PAGE, 16);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_box(t, "r_group", GUI_COL, GS_BACKUP_CARD);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 12);
+    gui_text(t, NULL, GS_BACKUP_CAPTION, "Receive");
+}
+
+static void receive_close(struct gui_tree *t)
+{
+    gui_end(t);
+    gui_end(t);
+}
+
+static void receive_share_open(struct gui_tree *t)
+{
+    zw_body_row(t, "r_share", 14);
+    gui_qr(t, "r_qr", "receive.qr", 196, paint_receive_qr);
+    zw_grow_box(t, "r_details", GUI_COL, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, 6);
+}
+
+static void receive_privacy(struct gui_tree *t, bool share, bool transparent)
+{
+    if (share) {
+        gui_box(t, "r_privacy_row", GUI_ROW, GS_BACKUP_BODY);
+        gui_attr(t, GUI_A_GAP, 8);
+        gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+        gui_text(t, "r_privacy", transparent ? GS_PILL_PUBLIC : GS_PILL_PRIVATE,
+                 transparent ? "PUBLIC" : "Private");
+        gui_spacer(t, 1);
+        gui_end(t);
+    }
+    zw_text_bind_wrap(t, "r_note", GS_BACKUP_MUTED, "receive.note");
+}
+
+static void receive_share_close(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_button(t, "r_copy", GS_BUTTON_PRIMARY, "Copy address", "receive.copy");
+    request_controls(t, m);
+    gui_end(t);
+    gui_end(t);
+}
+
+static const char *create_label(const struct zw_model *m)
+{
+    return m->rcv.transparent ? "New transparent address" : "Create private address";
+}
+
+static const char *create_action(const struct zw_model *m)
+{
+    return m->rcv.transparent ? "receive.create_public" : "receive.create";
+}
+
+static const char *kind_label(const struct zw_model *m)
+{
+    return m->rcv.transparent ? "Private addresses" : "Transparent addresses";
+}
+
+static const char *kind_action(const struct zw_model *m)
+{
+    return m->rcv.transparent ? "receive.private" : "receive.transparent";
+}
+
+static void receive_actions(struct gui_tree *t, const struct zw_model *m)
+{
+    bool choose = inventory_available(m);
+    bool create = zw_receive_can_create(m);
+    bool add = !create && zw_receive_can_add_private(m);
+    bool kind = zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating);
+    if (!choose && !create && !add && !kind) return;
+    gui_box(t, "r_actions", GUI_ROW, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    if (choose)
+        gui_button(t, "r_choose", GS_BACKUP_BTN, "Choose address", "receive.choose");
+    if (create)
+        gui_button(t, "r_create", GS_BUTTON_PRIMARY, create_label(m), create_action(m));
+    else if (add)
+        gui_button(t, "r_add_private", GS_BACKUP_BTN, "New private address", "receive.add_private");
+    if (kind)
+        gui_button(t, "r_kind", GS_BACKUP_BTN, kind_label(m), kind_action(m));
+    gui_spacer(t, 1);
+    gui_end(t);
 }
 
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
-    zw_group_begin(t, "r_group", "Receive", 26, 17, true);
+    bool share;
+    receive_open(t);
     if (inventory_available(m) && m->rcv.choosing) {
         inventory_build(t, m);
-        zw_group_end(t, 25, 12);
+        receive_close(t);
         return;
     }
-    bool share = zw_receive_address(m) != NULL;
-    if (share) {
-        zw_body_row(t, "r_share", 14);
-        gui_qr(t, "r_qr", "receive.qr", 196, paint_receive_qr);
-        zw_grow_box(t, "r_details", GUI_COL, GS_BODY);
-        gui_attr(t, GUI_A_GAP, 6);
-    }
-    zw_text_bind_wrap(t, "r_note", GS_MUTED, "receive.note");
-    gui_text_bind(t, "r_address", GS_AMOUNT_MONO, "receive.address");
+    share = zw_receive_address(m) != NULL;
+    if (share) receive_share_open(t);
+    receive_privacy(t, share, m->rcv.transparent);
+    gui_text_bind(t, "r_address", GS_BACKUP_BODY, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    if (share) {
-        gui_button(t, "r_copy", GS_BUTTON, "Copy address", "receive.copy");
-        gui_attr(t, GUI_A_W, 128);
-        request_controls(t, m);
-        gui_end(t);
-        gui_end(t);
-    }
-    if (inventory_available(m))
-        gui_button(t, "r_choose", GS_BUTTON_SECONDARY, "Choose address", "receive.choose");
-    if (zw_receive_can_create(m))
-        gui_button(t, "r_create", GS_BUTTON_PRIMARY, m->rcv.transparent ? "New transparent address" :
-                   "Create private address", m->rcv.transparent ? "receive.create_public" : "receive.create");
-    else if (zw_receive_can_add_private(m))
-        gui_button(t, "r_add_private", GS_BUTTON_SECONDARY, "New private address", "receive.add_private");
-    if (zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating))
-        gui_button(t, "r_kind", GS_BUTTON_SECONDARY, m->rcv.transparent ? "Private addresses" :
-                   "Transparent addresses", m->rcv.transparent ? "receive.private" : "receive.transparent");
-    gui_spacer(t, 1);
-    zw_group_end(t, 25, 12);
+    if (share) receive_share_close(t, m);
+    receive_actions(t, m);
+    receive_close(t);
 }

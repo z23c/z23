@@ -4820,6 +4820,72 @@ static void test_receive_inventory(void)
     node_stop(&n);
 }
 
+static bool receive_card_ok(const struct scene *s)
+{
+    const struct gui_node *page = node_of(s, "r_page_wrap");
+    const struct gui_node *card = node_of(s, "r_group");
+    const struct gui_node *cap;
+    if (!page || !card || card->first == GUI_NONE) return false;
+    cap = &s->t->nodes[card->first];
+    return page->style == GS_BACKUP_PAGE && page->pad == 16 && page->gap == 16 &&
+           card->style == GS_BACKUP_CARD && card->pad == 16 && card->gap == 12 &&
+           cap->style == GS_BACKUP_CAPTION && !strcmp(gui_tree_text(s->t, cap), "Receive");
+}
+
+static bool receive_share_ok(const struct scene *s, enum gui_style pill, const char *label)
+{
+    const struct gui_node *addr = node_of(s, "r_address");
+    const struct gui_node *badge = node_of(s, "r_privacy");
+    if (!addr || !badge) return false;
+    return style_is(s, "r_copy", GS_BUTTON_PRIMARY) && style_is(s, "r_amount", GS_BACKUP_INPUT) &&
+           style_is(s, "r_note", GS_BACKUP_MUTED) && addr->style == GS_BACKUP_BODY &&
+           (addr->flags & (GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE)) ==
+               (GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE) &&
+           badge->style == pill && !strcmp(gui_tree_text(s->t, badge), label);
+}
+
+static bool receive_inventory_buttons(const struct scene *s)
+{
+    return style_is(s, "r_private_0", GS_BACKUP_BTN) && style_is(s, "r_private_1", GS_BACKUP_BTN) &&
+           style_is(s, "r_back", GS_BACKUP_BTN) && !node_of(s, "r_copy");
+}
+
+static void test_receive_greenback(void)
+{
+    struct scene s = {0};
+    zw_receive_addr *rows;
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
+    s.m.rcv.request_ready = true;
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("Receive is an elevated Greenback card", receive_card_ok(&s));
+    CHECK("Receive copy is primary, amount is inset, and the private pill is shown",
+          receive_share_ok(&s, GS_PILL_PRIVATE, "Private") && style_is(&s, "r_memo", GS_BACKUP_INPUT) &&
+          style_is(&s, "r_copyreq", GS_BUTTON_PRIMARY));
+    s.m.rcv.transparent = s.m.rcv.transparent_confirmed = true;
+    snprintf(s.m.rcv.transparent_address, sizeof(s.m.rcv.transparent_address), "%s", SEND_T1);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("a transparent receive address shows the public pill",
+          receive_share_ok(&s, GS_PILL_PUBLIC, "PUBLIC") && !node_of(&s, "r_memo"));
+    rows = calloc(2, sizeof(*rows));
+    CHECK("receive roster fixture allocates", rows != NULL);
+    if (rows) {
+        snprintf(rows[0], sizeof(rows[0]), "%s", roster_fixture[1]);
+        snprintf(rows[1], sizeof(rows[1]), "%s", SEND_Z0);
+        s.m.rcv.transparent = s.m.rcv.transparent_confirmed = false;
+        s.m.rcv.roster = rows;
+        s.m.rcv.count = 2;
+        s.m.rcv.lookup_done = true;
+        s.m.rcv.choosing = true;
+        scene_render(&s, ZW_SCREEN_RECEIVE, 640, 480, 1.0f);
+        CHECK("private inventory rows use Greenback buttons", receive_inventory_buttons(&s));
+    }
+    scene_free(&s);
+}
+
 static void test_ironwood_addr_kind(void)
 {
     CHECK("zironsapling1 is classified as Sapling Private",
@@ -6743,6 +6809,7 @@ int test_z23wallet(void)
     test_z23_receive();
     test_receive_network_switch();
     test_receive_screen();
+    test_receive_greenback();
     test_locked_transparent_receive();
     test_bench_host_memory();
     test_amount();

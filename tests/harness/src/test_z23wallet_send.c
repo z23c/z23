@@ -1648,10 +1648,58 @@ static void page_beta15_lock(void)
     page_down(&p);
 }
 
+static bool send_caption(const struct page *p, const char *id, const char *title)
+{
+    int at = gui_tree_find(p->t, id);
+    const struct gui_node *cap;
+    if (at < 0 || p->t->nodes[at].first == GUI_NONE) return false;
+    cap = &p->t->nodes[p->t->nodes[at].first];
+    return cap->style == GS_BACKUP_CAPTION && !strcmp(gui_tree_text(p->t, cap), title);
+}
+
+static bool send_card(const struct page *p, const char *id, const char *title)
+{
+    int at = gui_tree_find(p->t, id);
+    const struct gui_node *n;
+    if (at < 0) return false;
+    n = &p->t->nodes[at];
+    return n->style == GS_BACKUP_CARD && n->pad == 16 && n->gap == 10 && send_caption(p, id, title);
+}
+
+static bool send_cards(const struct page *p)
+{
+    int at = gui_tree_find(p->t, "s_page");
+    int row = gui_tree_find(p->t, "s_r1");
+    const struct gui_node *page, *panel;
+    if (at < 0 || row < 0) return false;
+    page = &p->t->nodes[at];
+    panel = &p->t->nodes[row];
+    return page->style == GS_BACKUP_PAGE && page->pad == 16 && page->gap == 12 &&
+           send_card(p, "s_payfrom", "Pay from") && send_card(p, "s_sendto", "Send To") &&
+           panel->style == GS_BACKUP_ROW && panel->pad == 12 && panel->gap == 8 &&
+           send_caption(p, "s_r1", "Recipient 1");
+}
+
+static bool send_controls(const struct page *p)
+{
+    return node_style(p, "s_addr1", GS_BACKUP_INPUT) && node_style(p, "s_amt1", GS_BACKUP_INPUT) &&
+           node_style(p, "s_fee", GS_BACKUP_INPUT) && node_style(p, "s_from", GS_BACKUP_BTN) &&
+           node_style(p, "s_book1", GS_BACKUP_BTN) && node_style(p, "s_max1", GS_BACKUP_BTN) &&
+           node_style(p, "s_add", GS_BACKUP_BTN) && node_style(p, "s_cancel", GS_BACKUP_BTN) &&
+           node_style(p, "s_review", GS_BUTTON_PRIMARY);
+}
+
+static bool send_greenback(const struct page *p)
+{
+    return send_cards(p) && send_controls(p);
+}
+
 static void sv_page_flow(void)
 {
     struct page p;
     if (!page_up(&p, "send_success", true, 1.0f)) { CHECK("page up", false); page_down(&p); return; }
+    CHECK("Send rests on Greenback cards; valid and invalid borders stay in the checks below",
+          send_greenback(&p));
     struct zw_chain original = p.n.m.chain;
     snprintf(p.n.m.chain.chain, sizeof(p.n.m.chain.chain), "test");
     page_frame(&p, NULL);

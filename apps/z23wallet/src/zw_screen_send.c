@@ -28,13 +28,29 @@ void zw_screen_send_build(struct gui_tree *t, const struct zw_model *m)
 
 static enum gui_style field_style(uint8_t state)
 {
-    return state == ZW_FIELD_VALID ? GS_INPUT_VALID : state == ZW_FIELD_INVALID ? GS_INPUT_INVALID : GS_INPUT;
+    return state == ZW_FIELD_VALID ? GS_INPUT_VALID : state == ZW_FIELD_INVALID ? GS_INPUT_INVALID : GS_BACKUP_INPUT;
 }
 
 static void label(struct gui_tree *t, const char *id, const char *text, int w)
 {
-    gui_text(t, id, GS_BODY, text);
+    gui_text(t, id, GS_BACKUP_MUTED, text);
     if (w) gui_attr(t, GUI_A_W, w);
+}
+
+static void green_card(struct gui_tree *t, const char *id, const char *title, int gap)
+{
+    gui_box(t, id, GUI_COL, GS_BACKUP_CARD);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, gap);
+    gui_text(t, NULL, GS_BACKUP_CAPTION, title);
+}
+
+static void green_panel(struct gui_tree *t, const char *id, const char *title)
+{
+    gui_box(t, id, GUI_COL, GS_BACKUP_ROW);
+    gui_attr(t, GUI_A_PAD, 12);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_text(t, NULL, GS_BACKUP_CAPTION, title);
 }
 
 static void row_begin(struct gui_tree *t, const char *id)
@@ -52,9 +68,9 @@ static void recipient_id(char id[GUI_ID_MAX], const char *first, size_t row)
 
 static void pay_from(struct gui_tree *t, const struct zw_send_view *v)
 {
-    zw_group_begin(t, "s_payfrom", "Pay from", 18, 14, false);
+    green_card(t, "s_payfrom", "Pay from", 10);
     row_begin(t, "s_from_row");
-    gui_button(t, "s_from", GS_BUTTON_SECONDARY, v->nfrom ? v->from_label : "No address holds a balance yet",
+    gui_button(t, "s_from", GS_BACKUP_BTN, v->nfrom ? v->from_label : "No address holds a balance yet",
                "send.from");
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_H, 34);
@@ -62,10 +78,10 @@ static void pay_from(struct gui_tree *t, const struct zw_send_view *v)
     gui_end(t);
     row_begin(t, "s_avail_row");
     label(t, "s_avail_lbl", "Available to send", 0);
-    gui_text(t, "s_avail", GS_AMOUNT, v->avail);
+    gui_text(t, "s_avail", GS_BACKUP_BODY, v->avail);
     gui_spacer(t, 1);
     gui_end(t);
-    zw_group_end(t, 18, 10);
+    gui_end(t);
 }
 
 static void recipient_first_row(struct gui_tree *t, const struct zw_send_view *v, size_t i)
@@ -81,7 +97,7 @@ static void recipient_first_row(struct gui_tree *t, const struct zw_send_view *v
     gui_attr(t, GUI_A_GROW, 1);
     recipient_id(id, "s_book1", i);
     recipient_id(act, "send.book.1", i);
-    zw_button_height(t, id, GS_BUTTON_SECONDARY, "Address Book", act, 34);
+    zw_button_height(t, id, GS_BACKUP_BTN, "Address Book", act, 34);
     gui_end(t);
     if (v->look[i][0]) {
         recipient_id(id, "s_r1_look", i);
@@ -101,40 +117,40 @@ static void recipient_second_row(struct gui_tree *t, const struct zw_send_view *
     gui_attr(t, GUI_A_W, 200);
     if (i == 0 && v->max_on) gui_flag(t, GUI_F_DISABLED); /* read-only while Send all is on */
     recipient_id(id, "s_r1_unit", i);
-    label(t, id, v->unit, 0);
+    gui_text(t, id, GS_BACKUP_BODY, v->unit);
     gui_spacer(t, 1);
     if (i == 0) {
-        zw_button_height(t, "s_max1", v->max_on ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY, "Send all", "send.max", 34);
+        zw_button_height(t, "s_max1", v->max_on ? GS_BUTTON_PRIMARY : GS_BACKUP_BTN, "Send all", "send.max", 34);
     }
     recipient_id(id, "s_memo1", i);
     recipient_id(act, "send.memo.1", i);
-    zw_button_height(t, id, GS_BUTTON_SECONDARY, "Add private note", act, 34);
+    zw_button_height(t, id, GS_BACKUP_BTN, "Add private note", act, 34);
     if (!v->memo_on[i]) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
     if (v->memo_preview[i][0]) {
         recipient_id(id, "s_r1_memo", i);
-        zw_text_wrap(t, id, v->memo_dropped[i] ? GS_WARN_TEXT : GS_BODY, v->memo_preview[i]);
+        zw_text_wrap(t, id, v->memo_dropped[i] ? GS_WARN_TEXT : GS_BACKUP_BODY, v->memo_preview[i]);
     }
 }
 
 static void send_to(struct gui_tree *t, const struct zw_send_view *v)
 {
     char id[GUI_ID_MAX], title[24];
-    zw_group_begin(t, "s_sendto", "Send To", 18, 14, false);
+    green_card(t, "s_sendto", "Send To", 10);
     for (size_t i = 0; i < v->nrcpt; i++) {
         recipient_id(id, "s_r1", i);
         snprintf(title, sizeof(title), "Recipient %zu", i + 1);
-        zw_group_begin(t, id, title, 14, 12, false);
+        green_panel(t, id, title);
         recipient_first_row(t, v, i);
         recipient_second_row(t, v, i);
-        zw_group_end(t, 14, 8);
+        gui_end(t);
     }
     row_begin(t, "s_add_row");
-    zw_button_height(t, "s_add", GS_BUTTON_SECONDARY, "Add Recipient", "send.add", 34);
+    zw_button_height(t, "s_add", GS_BACKUP_BTN, "Add Recipient", "send.add", 34);
     if (!v->can_add) gui_flag(t, GUI_F_DISABLED);
     gui_spacer(t, 1);
     gui_end(t);
-    zw_group_end(t, 18, 10);
+    gui_end(t);
 }
 
 static void fee_and_buttons(struct gui_tree *t, const struct zw_send_view *v)
@@ -142,18 +158,19 @@ static void fee_and_buttons(struct gui_tree *t, const struct zw_send_view *v)
     row_begin(t, "s_fee_row");
     label(t, "s_fee_lbl", "Network fee", 0);
     gui_input(t, "s_fee", GUI_IN_AMOUNT, "", "", ZW_AMOUNT_TEXT - 6);
+    gui_last_style(t, GS_BACKUP_INPUT);
     gui_attr(t, GUI_A_W, 120);
     if (!v->custom_fee) gui_flag(t, GUI_F_DISABLED);
-    label(t, "s_fee_unit", v->unit, 0);
+    gui_text(t, "s_fee_unit", GS_BACKUP_BODY, v->unit);
     gui_spacer(t, 1);
     gui_end(t);
-    gui_text(t, "s_totals", GS_BODY, v->totals);
+    gui_text(t, "s_totals", GS_BACKUP_BODY, v->totals);
     row_begin(t, "s_btns");
     gui_spacer(t, 1);
     zw_button_height(t, "s_review", GS_BUTTON_PRIMARY, "Review and send", "send.review", 38);
     gui_attr(t, GUI_A_W, 170);
     gui_flag(t, GUI_F_DEFAULT); /* opens the checks and the confirm dialog; never sends */
-    zw_button_height(t, "s_cancel", GS_BUTTON_SECONDARY, "Cancel", "send.cancel", 38);
+    zw_button_height(t, "s_cancel", GS_BACKUP_BTN, "Cancel", "send.cancel", 38);
     gui_attr(t, GUI_A_W, 110);
     gui_end(t);
 }
@@ -165,13 +182,13 @@ static void sent_card(struct gui_tree *t, const struct zw_send *s)
     zw_text_wrap(t, "s_card_info", GS_MUTED, s->card_info);
     row_begin(t, "s_card_btns");
     gui_spacer(t, 1);
-    zw_button_height(t, "s_card_copy", GS_BUTTON_SECONDARY, "Copy txid", "send.card.copy", 32);
+    zw_button_height(t, "s_card_copy", GS_BACKUP_BTN, "Copy txid", "send.card.copy", 32);
     if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED); /* only a 64-hex txid is ever kept */
     if (s->view.card_explorer) {
-        zw_button_height(t, "s_card_view", GS_BUTTON_SECONDARY, "View on explorer", "send.card.explorer", 32);
+        zw_button_height(t, "s_card_view", GS_BACKUP_BTN, "View on explorer", "send.card.explorer", 32);
         if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED);
     }
-    zw_button_height(t, "s_card_close", GS_BUTTON_SECONDARY, "Close", "send.card.close", 32);
+    zw_button_height(t, "s_card_close", GS_BACKUP_BTN, "Close", "send.card.close", 32);
     gui_end(t);
     gui_end(t);
 }
@@ -502,7 +519,8 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
 void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw_send *s)
 {
     const struct zw_send_view *v = &s->view;
-    zw_scroll_column(t, "s_page", GS_PAGE, 8);
+    zw_scroll_column(t, "s_page", GS_BACKUP_PAGE, 12);
+    gui_attr(t, GUI_A_PAD, 16);
     if (v->unknown) unknown_banner(t, s);
     if (v->other[0]) {
         zw_text_wrap(t, "s_other", GS_WARN_TEXT, v->other);
@@ -510,7 +528,7 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
     if (v->card) sent_card(t, s);
     if (zw_lock_operation(m) == ZW_LOCK_UNLOCK) gui_button(t, "s_unlock", GS_BUTTON, zw_unlock_label, zw_unlock_action);
     if (m->requested == ZW_PROFILE_RELEASE2) {
-        zw_text_wrap(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
+        zw_text_wrap(t, "s_read_only", GS_BACKUP_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
     } else {
         gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
         pay_from(t, v);
