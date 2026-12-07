@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_probe.c", CAP_FS_READ|CAP_CLOCK, "Host inventory from sysconf, /proc/meminfo, stat, statvfs and time, plus safe PATH lookup. No process spawn in this file")
