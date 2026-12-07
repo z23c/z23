@@ -42,6 +42,7 @@
 #include "config/boot_stale_locks.h"
 #include "config/boot_first_run_banner.h"
 #include "config/boot_wallet_phrase.h"
+#include "config/boot_wallet_db_separate.h"
 #include "boot_timing_marks_internal.h"
 #include "boot_block_index_scan_internal.h"
 #include "support/cleanse.h"
@@ -210,6 +211,11 @@ static struct gen_context g_gen;
 static struct wallet_sqlite g_wallet_sqlite;
 static bool g_wallet_sapling_load_ok;
 static struct node_db g_node_db;
+static struct boot_wallet_db_separate g_wallet_db_separate;
+
+void boot_wallet_db_separate_shutdown(void)
+{ boot_wallet_db_separate_detach(&g_wallet_db_separate, &g_node_db); }
+
 bool boot_wallet_cutover_startup_node_db_matches(const struct node_db *ndb)
 {
     return ndb == &g_node_db && boot_stage_is(BOOT_STAGE_BLOCK_INDEX_LOADED);
@@ -1234,26 +1240,32 @@ bool boot_test_open_node_db(struct app_context *ctx, void (*after_open)(sqlite3 
 }
 #endif
 
-/* Open the wallet persistence layer and refuse (STATE D) if user keys are
- * on disk but the layer will not open. */
+/* Shared mode attaches nothing. Separate mode attaches wallet.db first. */
 static void boot_wallet_open_persistence(struct app_context *ctx,
                                          int64_t *out_key_rows,
                                          bool *out_sqlite_open)
 {
+    char wdb_err[256];
     wallet_init_zeroed(&g_wallet); /* static bss: already zero, do not fault 65 MiB */
     boot_wallet_credential_register_or_die();
-    /* OS-S2: bind the boot cursors to the tip_finalize reorg-rewind chokepoint
-     * so a live reorg clamps them down (next boot re-derives above the fork). */
     if (g_node_db.open)
         boot_cursor_install_reorg_clamp(&g_node_db);
+    wdb_err[0] = '\0';
+    if (!boot_wallet_db_separate_attach(&g_wallet_db_separate, ctx->wallet_db_mode,
+            ctx->datadir, &g_node_db, wdb_err, sizeof(wdb_err))) {
+        boot_error_report(BOOT_ERROR_FATAL, "WALLET_DB_SEPARATE_PREPARE_FAILED",
+            "wallet_load", wdb_err[0] ? wdb_err : "separate wallet.db prepare failed",
+            NULL, 0, "mode=%s", boot_wallet_db_mode_label(ctx->wallet_db_mode));
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+            "wallet_db_separate_prepare_failed mode=%s",
+            boot_wallet_db_mode_label(ctx->wallet_db_mode));
+        exit(1);
+    }
     int64_t pre_open_key_rows = boot_wallet_key_rows_or_exit(&g_node_db);
-    /* Attempt to open — use the rich-error *_r API (Agent 2) so any
-     * prepare failure carries a WSQL_* code + message + source
-     * location we can surface in the abort diagnostic. */
     struct zcl_result wsql_open_r = {0};
     bool sqlite_open = false;
     if (g_node_db.open) {
-        wsql_open_r = wallet_sqlite_open_r(&g_wallet_sqlite, g_node_db.db);
+        wsql_open_r = wallet_sqlite_open_r(&g_wallet_sqlite, node_db_wallet_sqlite(&g_node_db));
         sqlite_open = wsql_open_r.ok;
         if (sqlite_open)
             wallet_lock_note_live_wallet();
@@ -1276,11 +1288,16 @@ static void boot_wallet_open_persistence(struct app_context *ctx,
 }
 
 #ifdef ZCL_TESTING
+static enum wallet_db_mode g_boot_wallet_mode_test;
+void boot_wallet_mode_test_set(enum wallet_db_mode mode)
+{ g_boot_wallet_mode_test = mode; }
 void boot_wallet_open_persistence_test(const char *datadir, int64_t *rows, bool *opened)
 {
-    struct app_context ctx = {.datadir = datadir};
+    struct app_context ctx = {.datadir = datadir, .wallet_db_mode = g_boot_wallet_mode_test};
     boot_wallet_open_persistence(&ctx, rows, opened);
 }
+void boot_wallet_separate_cleanup_test(void)
+{ boot_wallet_db_separate_shutdown(); g_boot_wallet_mode_test = WALLET_DB_MODE_SHARED; }
 #endif
 
 /* STATE C — load keys, keypool, txs, sapling keys, scripts and scan height,
@@ -1339,7 +1356,7 @@ static void boot_wallet_read_persisted_state(struct app_context *ctx,
      * user RPCs. A failure here is STATE E — if keys exist on
      * disk, abort rather than risk a silent overwrite. */
     struct wallet_canary_status cs;
-    int crc = wallet_canary_run(g_node_db.db, &cs);
+    int crc = wallet_canary_run(node_db_wallet_sqlite(&g_node_db), &cs);
     if (crc != WALLET_CANARY_OK) {
         if (pre_open_key_rows > 0) {
             boot_report_wallet_canary_failed(
@@ -1470,32 +1487,13 @@ static bool boot_seq_load_wallet(struct app_context *ctx, struct boot_seq *s)
 {
     set_rpc_warmup_status("Loading wallet");
     if (!boot_wallet_identity_ensure(&g_node_db, s->params->consensus.hashGenesisBlock.data, app_operator_lane_name(ctx->operator_lane))) return false;
-    /* Initialize wallet AFTER node.db is open (g_node_db.open=true) and
-     * BEFORE the block index load below — the latter is the only
-     * ordering -importlegacy actually needs. Persisted wallet state
-     * (keys, sapling keys, scripts, txs, scan height) lives in the
-     * shared node.db tables wallet_keys / wallet_sapling_keys /
-     * wallet_scripts / wallet_seed / wallet_watch_only /
-     * wallet_transactions — there is intentionally no separate
-     * wallet*.db. If this block ran before node.db was open (the prior
-     * ordering bug), g_node_db.open was false, wallet_sqlite_open_r was
-     * never called, every load/flush below silently no-op'd, and an
-     * imported key or trial-decrypted note vanished on restart while the
-     * STATE D/E/F abort guards (all conditioned on g_node_db.open) sat
-     * dead. Opening node.db first makes the persistence layer and its
-     * guards live.
-     *
-     * Wallet persistence boot state machine (per WALLET_PERSISTENCE_PLAN.md §7).
-     *
-     *   STATE A — node.db absent:          generate keypool, flush.
-     *   STATE B — wallet_keys missing:     CREATE (done at DB open), flush.
-     *   STATE C — wallet_keys non-empty, open OK:  load, canary, verify count.
-     *   STATE D — wallet_keys non-empty, open FAILS: ABORT.
-     *   STATE E — canary self-test fails on existing wallet:       ABORT.
-     *   STATE F — loaded keystore count != on-disk row count:      ABORT.
-     *
-     * D/E/F are the paths the pre-fix code took silently, overwriting
-     * the user's wallet with a fresh keypool. Refuse to do that here. */
+    /* Wallet opens only after node.db. Shared mode keeps wallet rows in
+     * node.db. Separate mode attaches wallet.db inside
+     * boot_wallet_open_persistence. STATE D/E/F abort instead of minting
+     * over keys that would not load:
+     *   A absent node.db: mint.  B empty wallet_keys: flush.
+     *   C keys present and open: load, canary, count.
+     *   D keys present and open fails.  E canary fails.  F count mismatch. */
     int64_t t_phase = boot_clock_ms();
     int64_t pre_open_key_rows = 0;
     bool sqlite_open = false;
@@ -3638,8 +3636,9 @@ static void boot_shutdown_offline_internal(bool output_already_durable, bool pre
         fprintf(stderr, "[shutdown] parameter loader join failed; exiting unclean\n");
         _exit(1);
     }
-    if (preserve_pending && (!g_node_db.db || g_node_db.sync_in_batch ||
-        !sqlite3_get_autocommit(g_node_db.db))) {
+    sqlite3 *pending_db = node_db_wallet_sqlite(&g_node_db);
+    if (preserve_pending && (!pending_db || g_node_db.sync_in_batch ||
+        !sqlite3_get_autocommit(pending_db))) {
         fprintf(stderr, "[shutdown] pending wallet database is not quiescent\n");
         _exit(1);
     }
@@ -3658,6 +3657,7 @@ static void boot_shutdown_offline_internal(bool output_already_durable, bool pre
         }
         wallet_sqlite_close(&g_wallet_sqlite);
     }
+    boot_wallet_db_separate_shutdown();
     wallet_free(&g_wallet);
     main_state_free(&g_state);
     sapling_free_params();

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/wallet_db_separation_slice4b_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated temp-datadir fixtures for opt-in wallet.db boot attach and shutdown. Operates only on its own node.db and wallet.db and never a live node")

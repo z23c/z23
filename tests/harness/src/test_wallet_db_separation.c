@@ -411,6 +411,7 @@ int test_wallet_db_separation(void)
     failures += wallet_db_separation_cases();
     failures += wallet_db_separation_slice2_cases();
     failures += wallet_db_separation_slice4a_cases();
+    failures += wallet_db_separation_slice4b_cases();
     printf("=== wallet_db_separation: %d failure(s) ===\n", failures);
     return failures;
 }

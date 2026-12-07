@@ -70,6 +70,8 @@ bool boot_wallet_cutover_replay_context_matches(const struct node_db *ndb,
     const struct wallet_sqlite *ws, const struct wallet *wallet,
     const struct main_state *main);
 bool boot_wallet_allows_coin_repair(void);
+/* After wallet_sqlite_close and before node_db_close. No-op when shared. */
+void boot_wallet_db_separate_shutdown(void);
 struct consensus_state_install_runtime_result;
 struct zcl_result boot_install_startup_bundle(struct node_db *ndb,
     struct main_state *ms, const char *bundle_path, const char *datadir,
@@ -80,7 +82,9 @@ struct zcl_result boot_install_terminal_bundle(struct node_db *ndb,
 #ifdef ZCL_TESTING
 bool boot_wallet_cutover_preflight_test(const char *datadir, bool *pending);
 void boot_wallet_read_persisted_test(const char *datadir);
+void boot_wallet_mode_test_set(enum wallet_db_mode mode);
 void boot_wallet_open_persistence_test(const char *datadir, int64_t *rows, bool *opened);
+void boot_wallet_separate_cleanup_test(void);
 bool boot_chain_tip_resolved_test(void);
 void boot_wallet_cutover_test_slots(struct node_db **ndb, struct wallet_sqlite **ws,
                                     struct wallet **wallet, struct main_state **main);

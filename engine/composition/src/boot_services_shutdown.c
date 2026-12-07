@@ -517,6 +517,7 @@ static bool shutdown_persist_runtime_state(struct boot_svc_ctx *svc,
         }
         wallet_sqlite_close(svc->wallet_sqlite);
     }
+    boot_wallet_db_separate_shutdown();
 
     shutdown_persist_progress_store(&ok);
     if (diagnostics_drained) app_runtime_close_mesh_db();
