@@ -10,6 +10,8 @@
 
 #include <stdio.h>
 #include <string.h>
+
+extern int contrib_harvest_cli_cases(void);
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -437,6 +439,7 @@ int test_contrib_harvest(void)
     failures += hv_quote_round();
     failures += hv_json_bounds();
     failures += hv_regress(root, body);
+    failures += contrib_harvest_cli_cases();
     if (failures == 0)
         printf("test_contrib_harvest: all passed\n");
     else {

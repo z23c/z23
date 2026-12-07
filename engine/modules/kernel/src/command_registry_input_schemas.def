@@ -365,7 +365,28 @@
                    "path of the standalone wallet.db") }, \
     { "core.wallet.db.extract", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
-                   "re-verify parity after extract and remove a mismatch") }
+                   "re-verify parity after extract and remove a mismatch") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
+                   "existing real directory to scan") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(out, 1, 4096), \
+                   "optional private backlog path") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(exclude_file, 1, 4096), \
+                   "newline-separated 64-hex fingerprints") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_cards, 1, 64), \
+                   "maximum harvested cards") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_complexity_m, 2, 100), \
+                   "minimum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_complexity_m, 2, 100), \
+                   "maximum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_file_loc, 50, 5000), \
+                   "maximum lines read from one file") }
 
 /* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
  * in command_registry_input_types.c, after this file ends. */
