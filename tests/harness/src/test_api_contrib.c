@@ -9,14 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 
+bool api_contrib_env_push(void);
+void api_contrib_env_pop(void);
+int api_contrib_env_tests(void);
 #ifndef _WIN32
 #include <unistd.h>
 #endif
-
 static uint8_t ac_buf[65536];
 static struct api_context ac_saved;
 static char ac_dir[512];
-
 static const char ac_key_a[] =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static const char ac_me_msg[] =
@@ -74,7 +75,6 @@ static const char ac_leaked_job[] =
     "\"max_attempts\":1,\"est_tokens\":1,\"reserved_for\":\"\","
     "\"summary\":\"Open volunteer job.\","
     "\"focus_ranges\":[\"schema.c:1-9\"],\"expires_at\":2000000000}\n";
-
 static bool ac_write(const char *path, const char *text)
 {
     FILE *fp = fopen(path, "wb");
@@ -84,7 +84,6 @@ static bool ac_write(const char *path, const char *text)
     got = fwrite(text, 1, n, fp);
     return fclose(fp) == 0 && got == n;
 }
-
 static bool ac_subdir(void)
 {
     char sub[576];
@@ -92,7 +91,6 @@ static bool ac_subdir(void)
     if (n < 0 || (size_t)n >= sizeof sub) return false;
     return platform_directory_ensure(sub, 0700);
 }
-
 static bool ac_place(const char *leaf, const char *text)
 {
     char file[576];
@@ -102,14 +100,12 @@ static bool ac_place(const char *leaf, const char *text)
     if (n < 0 || (size_t)n >= sizeof file) return false;
     return ac_write(file, text);
 }
-
 static const char *ac_call(const char *method, const char *path)
 {
     size_t n = api_handle_request(method, path, NULL, 0, ac_buf, sizeof ac_buf);
     if (n == 0 || n >= sizeof ac_buf) return NULL;
     return api_test_body(ac_buf, n, sizeof ac_buf);
 }
-
 static bool ac_status(const char *method, const char *path, const char *code,
                       struct json_value *out)
 {
@@ -148,7 +144,11 @@ static const char *ac_card(const struct json_value *out, size_t i)
 static bool ac_begin(void)
 {
     ac_saved = g_api_ctx;
-    if (!test_mkdtemp(ac_dir, sizeof ac_dir, "api_contrib")) return false;
+    if (!api_contrib_env_push()) return false;
+    if (!test_mkdtemp(ac_dir, sizeof ac_dir, "api_contrib")) {
+        api_contrib_env_pop();
+        return false;
+    }
     api_set_state(ac_saved.main_state, ac_saved.mempool, ac_saved.coins_tip,
                   ac_saved.node_db, ac_dir);
     return true;
@@ -156,6 +156,7 @@ static bool ac_begin(void)
 
 static void ac_end(void)
 {
+    api_contrib_env_pop();
     api_set_state(ac_saved.main_state, ac_saved.mempool, ac_saved.coins_tip,
                   ac_saved.node_db, ac_saved.datadir);
 }
@@ -398,7 +399,6 @@ static bool ac_link(const char *leaf, const char *text)
     return symlink(realp, linkp) == 0;
 }
 #endif
-
 static int ac_case_symlink(void)
 {
     int failures = 0;
@@ -421,7 +421,6 @@ static int ac_case_symlink(void)
     json_free(&out);
     return failures;
 }
-
 int api_contrib_focused_tests(void)
 {
     int failures = 0;
@@ -445,6 +444,7 @@ int api_contrib_focused_tests(void)
     failures += ac_case_cap();
     failures += ac_case_symlink();
     failures += ac_case_closed();
+    failures += api_contrib_env_tests();
     ac_end();
     return failures;
 }

@@ -41,12 +41,23 @@ static bool ac_fit(char *dst, size_t cap, const char *fmt, const char *dir)
     return false;
 }
 
+/* Operator state files sit outside the canonical datadir. An empty
+ * value keeps the datadir, XDG, and HOME resolution below. */
+static bool ac_env_file(char *dst, size_t cap, const char *name)
+{
+    const char *env = getenv(name);
+    if (!env || !env[0]) return false;
+    (void)ac_fit(dst, cap, "%s", env);
+    return true;
+}
+
 void api_contrib_verdicts_path(char *dst, size_t cap)
 {
     const char *dir = g_api_ctx.datadir;
     const char *xdg;
     if (!dst || cap == 0) return;
     dst[0] = '\0';
+    if (ac_env_file(dst, cap, "Z23_CONTRIB_VERDICTS_FILE")) return;
     if (dir && dir[0]) {
         (void)ac_fit(dst, cap, "%s/contrib/verdicts.jsonl", dir);
         return;
@@ -63,6 +74,7 @@ void api_contrib_jobs_path(char *dst, size_t cap)
     const char *home;
     if (!dst || cap == 0) return;
     dst[0] = '\0';
+    if (ac_env_file(dst, cap, "Z23_CONTRIB_JOBS_FILE")) return;
     if (dir && dir[0]) {
         (void)ac_fit(dst, cap, "%s/contrib/jobs.jsonl", dir);
         return;

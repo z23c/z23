@@ -68,7 +68,7 @@ static const char k_markup[] =
     "<li><h3>3. Autopilot</h3>"
     "<p>z23 contrib autopilot keeps taking the next open card. "
     "z23 contrib init can also write z23-contrib-autopilot.service, "
-    "which runs z23 contrib next.</p>"
+    "which runs z23 contrib autopilot.</p>"
     "<pre><code>z23 contrib autopilot</code></pre>"
     "<button type='button' class='btn secondary' "
     "data-copy='z23 contrib autopilot'>Copy</button></li>"
