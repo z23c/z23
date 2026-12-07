@@ -7,8 +7,6 @@
 #include "command/native_command.h"
 #include "services/device_host_runtime_entry.h"
 #include "platform/os_proc.h"
-#include "platform/clock.h"
-#include "platform/pipe_compat.h"
 #include "json/json.h"
 #include "base/hex.h"
 #include "models/device_pairing.h"
@@ -21,15 +19,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <poll.h>
 #include <signal.h>
-#include <spawn.h>
-extern char **environ;
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 static const char shell_kex_sntrup[] = "sntrup761x25519-sha512@openssh.com";
+static const char shell_kex_mlkem[] = "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com";
 
 /* ssh hands ProxyCommand to "$SHELL -c exec ...", and expands %-tokens in
  * it first, so every interpolated byte is drawn from a set with no shell or
@@ -104,6 +99,18 @@ static bool shell_fits(int written, size_t size)
     return written >= 0 && (size_t)written < size;
 }
 
+/* The interpolated fields both argv shapes share: kex option value, the
+ * ProxyCommand naming this binary's raw client, and user@host. */
+static bool shell_plan_fill(struct zcl_native_host_shell_argv *out, const char *self,
+    const char *user, const char *host, const char *route_input, bool offered)
+{
+    const char *kex = offered ? shell_kex_mlkem : shell_kex_sntrup;
+    return shell_fits(snprintf(out->kex, sizeof(out->kex), "KexAlgorithms=%s", kex), sizeof(out->kex)) &&
+        shell_fits(snprintf(out->proxy, sizeof(out->proxy),
+            "ProxyCommand=%s ops mesh device host client --input-file=%s", self, route_input), sizeof(out->proxy)) &&
+        shell_fits(snprintf(out->destination, sizeof(out->destination), "%s@%s", user, host), sizeof(out->destination));
+}
+
 bool zcl_native_device_host_shell_argv(const char *self, const char *user, const char *host,
     const char *route_input, bool mlkem_offered, struct zcl_native_host_shell_argv *out, const char **refusal)
 {
@@ -111,15 +118,36 @@ bool zcl_native_device_host_shell_argv(const char *self, const char *user, const
     memset(out, 0, sizeof(*out));
     *refusal = shell_refusal(self, user, host, route_input);
     if (*refusal) return false;
-    const char *kex = mlkem_offered ? "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com" : shell_kex_sntrup;
-    bool fits = shell_fits(snprintf(out->kex, sizeof(out->kex), "KexAlgorithms=%s", kex), sizeof(out->kex)) &&
-        shell_fits(snprintf(out->proxy, sizeof(out->proxy),
-            "ProxyCommand=%s ops mesh device host client --input-file=%s", self, route_input), sizeof(out->proxy)) &&
-        shell_fits(snprintf(out->destination, sizeof(out->destination), "%s@%s", user, host), sizeof(out->destination));
-    if (!fits) { memset(out, 0, sizeof(*out)); *refusal = "argument_too_long"; return false; }
+    if (!shell_plan_fill(out, self, user, host, route_input, mlkem_offered)) {
+        memset(out, 0, sizeof(*out)); *refusal = "argument_too_long"; return false;
+    }
     const char *const argv[] = {"ssh", "-o", out->kex, "-o", "StrictHostKeyChecking=yes",
         "-o", "ControlPath=none", "-o", out->proxy, "--", out->destination};
     static_assert(sizeof(argv) / sizeof(argv[0]) <= ZCL_HOST_SHELL_ARGV_MAX, "shell argv bound");
+    for (size_t i = 0; i < sizeof(argv) / sizeof(argv[0]); ++i) out->argv[i] = argv[i];
+    out->argc = sizeof(argv) / sizeof(argv[0]);
+    out->argv[out->argc] = NULL;
+    return true;
+}
+
+bool zcl_native_device_host_ssh_run_argv(const char *self, const char *user, const char *host,
+    const char *route_input, const char *command, bool offered,
+    struct zcl_native_host_shell_argv *out, const char **refusal)
+{
+    if (!out || !refusal) { if (refusal) *refusal = "argument_missing"; return false; }
+    memset(out, 0, sizeof(*out));
+    *refusal = shell_refusal(self, user, host, route_input);
+    if (*refusal) return false;
+    if (!command || !command[0] || strnlen(command, ZCL_HOST_SSH_COMMAND_MAX + 1) > ZCL_HOST_SSH_COMMAND_MAX) {
+        *refusal = "command_refused"; return false;
+    }
+    if (!shell_plan_fill(out, self, user, host, route_input, offered)) {
+        memset(out, 0, sizeof(*out)); *refusal = "argument_too_long"; return false;
+    }
+    const char *const argv[] = {"ssh", "-o", out->kex, "-o", "StrictHostKeyChecking=yes",
+        "-o", "ControlPath=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-T",
+        "-o", out->proxy, "--", out->destination, command};
+    static_assert(sizeof(argv) / sizeof(argv[0]) <= ZCL_HOST_SHELL_ARGV_MAX, "shell exec argv bound");
     for (size_t i = 0; i < sizeof(argv) / sizeof(argv[0]); ++i) out->argv[i] = argv[i];
     out->argc = sizeof(argv) / sizeof(argv[0]);
     out->argv[out->argc] = NULL;
@@ -198,127 +226,9 @@ bool zcl_native_device_host_shell_resolve(const char *path_env, char *out, size_
 #endif
 }
 
-#if defined(__linux__) || defined(__APPLE__)
-static const char shell_kex_mlkem[] = "mlkem768x25519-sha256";
-
-static void shell_kex_lines(char *text, bool *mlkem, bool *sntrup)
-{
-    for (char *line = text; *line;) {
-        char *end = strchr(line, '\n');
-        if (end) *end = '\0';
-        if (!strcmp(line, shell_kex_mlkem)) *mlkem = true;
-        if (!strcmp(line, shell_kex_sntrup)) *sntrup = true;
-        if (!end) break;
-        line = end + 1;
-    }
-}
-
-static bool shell_probe_reaped(pid_t seen, pid_t child)
-{
-    return seen == child || (seen < 0 && errno == ECHILD);
-}
-
-/* Only the probe PID is signalled, after waitpid establishes child custody.
- * Never signal a process group: ssh inherits the invoking CLI's group. */
-static bool shell_probe_reap(pid_t child, bool reaped)
-{
-    if (reaped) return true;
-    int status;
-    pid_t seen = waitpid(child, &status, WNOHANG);
-    if (shell_probe_reaped(seen, child)) return true;
-    if (seen < 0 && errno != EINTR) return false;
-    if (kill(child, SIGKILL) < 0 && errno != ESRCH) return false;
-    int64_t end = clock_now_monotonic_ns() + INT64_C(2000000000);
-    for (unsigned attempt = 0; attempt < 400 && clock_now_monotonic_ns() < end; attempt++) {
-        seen = waitpid(child, &status, WNOHANG);
-        if (shell_probe_reaped(seen, child)) return true;
-        if (seen < 0 && errno != EINTR) return false;
-        (void)poll(NULL, 0, 5);
-    }
-    return false;
-}
-
-static bool shell_probe_spawn(const char *ssh, int read_fd, int write_fd, pid_t *child)
-{
-    posix_spawn_file_actions_t actions;
-    int rc = posix_spawn_file_actions_init(&actions);
-    if (rc != 0) { errno = rc; return false; }
-    rc = posix_spawn_file_actions_addclose(&actions, read_fd);
-    if (rc == 0) rc = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-    if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, write_fd, 1);
-    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, write_fd);
-    if (rc == 0) rc = posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-    char *const argv[] = {(char *)"ssh", (char *)"-Q", (char *)"kex", NULL};
-    if (rc == 0) rc = posix_spawn(child, ssh, &actions, NULL, argv, environ);
-    (void)posix_spawn_file_actions_destroy(&actions);
-    if (rc != 0) { errno = rc; return false; }
-    return true;
-}
-
-struct shell_probe_output { char text[16384]; size_t used; bool eof; };
-static bool shell_probe_read(int fd, struct shell_probe_output *out)
-{
-    ssize_t got = read(fd, out->text + out->used, sizeof(out->text) - 1 - out->used);
-    if (got > 0) {
-        if (memchr(out->text + out->used, 0, (size_t)got)) return false;
-        out->used += (size_t)got;
-        return out->used < sizeof(out->text) - 1;
-    }
-    if (got == 0) { out->eof = true; return true; }
-    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
-}
-
-static bool shell_probe_collect(pid_t child, int fd, struct shell_probe_output *out, bool *reaped)
-{
-    int status = 0;
-    int64_t end = clock_now_monotonic_ns() + INT64_C(2000000000);
-    for (unsigned attempt = 0; attempt < 2000 && clock_now_monotonic_ns() < end; attempt++) {
-        if (!out->eof && !shell_probe_read(fd, out)) return false;
-        if (!*reaped) {
-            pid_t seen = waitpid(child, &status, WNOHANG);
-            if (seen == child) *reaped = true;
-            else if (seen < 0 && errno != EINTR) return false;
-        }
-        if (*reaped && out->eof) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        (void)poll(NULL, 0, 1);
-    }
-    return false;
-}
-#endif
-
-/* Probe output, process completion and failure cleanup all have finite bounds. */
-static bool shell_kex_probe(const char *ssh, bool *mlkem, bool *sntrup)
-{
-    *mlkem = *sntrup = false;
-#if defined(__linux__) || defined(__APPLE__)
-    int pipefd[2];
-    if (platform_pipe_cloexec_nonblock(pipefd) != 0) return false;
-    /* Keep action sources above stdio even when the caller closed stdio. */
-    int output = fcntl(pipefd[1], F_DUPFD_CLOEXEC, 3);
-    close(pipefd[1]);
-    if (output < 0) { close(pipefd[0]); return false; }
-    pid_t child = -1;
-    bool spawned = shell_probe_spawn(ssh, pipefd[0], output, &child);
-    close(output);
-    if (!spawned) { close(pipefd[0]); return false; }
-    struct shell_probe_output out = {0}; bool reaped = false;
-    bool ok = shell_probe_collect(child, pipefd[0], &out, &reaped);
-    close(pipefd[0]);
-    if (!shell_probe_reap(child, reaped)) {
-        fprintf(stderr, "error=HOST_SHELL_PROBE_REAP_FAILED pid=%ld errno=%d\n", (long)child, errno);
-        return false;
-    }
-    if (!ok) return false;
-    shell_kex_lines(out.text, mlkem, sntrup);
-    return true;
-#else
-    (void)ssh; return false;
-#endif
-}
-
 static bool shell_known_keys(const struct json_value *input)
 {
-    static const char *const keys[] = {"user", "host", "route_input", "dry_run"};
+    static const char *const keys[] = {"user", "host", "route_input", "dry_run", "command", "timeout_s"};
     for (size_t i = 0; i < input->num_children; ++i) {
         bool known = false;
         for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
@@ -329,11 +239,44 @@ static bool shell_known_keys(const struct json_value *input)
     return true;
 }
 
-struct shell_request { const char *user, *host, *route; bool dry_run; };
+struct shell_request { const char *user, *host, *route, *command; bool dry_run; int timeout_s; };
 
-static bool shell_input(const struct json_value *input, struct shell_request *out)
+/* The optional non-interactive command: one bounded, non-empty, NUL-free
+ * JSON string. *refusal carries the named detail on false. */
+static bool shell_command_input(const struct json_value *input, struct shell_request *out, const char **refusal)
 {
-    if (!input || input->type != JSON_OBJ || input->num_children < 3 || input->num_children > 4 ||
+    const struct json_value *value = json_get(input, "command");
+    if (!value) return true;
+    const char *text = json_get_str(value);
+    if (value->type != JSON_STR || !text || !text[0] ||
+        strnlen(text, ZCL_HOST_SSH_COMMAND_MAX + 1) > ZCL_HOST_SSH_COMMAND_MAX) {
+        *refusal = "command_refused";
+        return false;
+    }
+    out->command = text;
+    return true;
+}
+
+/* The optional deadline: a whole 1..ZCL_HOST_SSH_TIMEOUT_MAX_S seconds and
+ * only meaningful with a command. */
+static bool shell_timeout_input(const struct json_value *input, struct shell_request *out, const char **refusal)
+{
+    const struct json_value *value = json_get(input, "timeout_s");
+    if (!value) return true;
+    int64_t seconds = json_get_int(value);
+    if (!out->command || value->type != JSON_INT || seconds < 1 || seconds > ZCL_HOST_SSH_TIMEOUT_MAX_S) {
+        *refusal = "timeout_refused";
+        return false;
+    }
+    out->timeout_s = (int)seconds;
+    return true;
+}
+
+static bool shell_input(const struct json_value *input, struct shell_request *out, const char **refusal)
+{
+    memset(out, 0, sizeof(*out));
+    *refusal = NULL;
+    if (!input || input->type != JSON_OBJ || input->num_children < 3 || input->num_children > 6 ||
         !shell_known_keys(input)) return false;
     out->user = json_get_str(json_get(input, "user"));
     out->host = json_get_str(json_get(input, "host"));
@@ -341,6 +284,9 @@ static bool shell_input(const struct json_value *input, struct shell_request *ou
     const struct json_value *dry = json_get(input, "dry_run");
     if (dry && dry->type != JSON_BOOL) return false;
     out->dry_run = dry && json_get_bool(dry);
+    if (!shell_command_input(input, out, refusal)) return false;
+    if (!shell_timeout_input(input, out, refusal)) return false;
+    if (!out->timeout_s) out->timeout_s = ZCL_HOST_SSH_TIMEOUT_DEFAULT_S;
     return out->user && out->host && out->route;
 }
 
@@ -429,38 +375,73 @@ static int shell_refused(const char *refusal)
     return ZCL_COMMAND_EXIT_INVALID;
 }
 
+static int shell_run_interactive(const char *self, const char *ssh, const struct shell_request *request)
+{
+    struct zcl_native_host_shell_argv plan, both;
+    const char *refusal = NULL;
+    bool mlkem = false, sntrup = false;
+    /* Refuse malformed requests before executing even the fixed KEX probe. */
+    if (!zcl_native_device_host_shell_argv(self, request->user, request->host, request->route, false, &plan, &refusal))
+        return shell_refused(refusal);
+    if (!shell_route_valid(request->route)) return shell_refused("route_input_not_a_client_input");
+    /* dry_run executes nothing, so it cannot probe: it reports both shapes. */
+    if (!request->dry_run && (!zcl_native_device_host_ssh_kex_probe(ssh, &mlkem, &sntrup) || !sntrup)) {
+        fprintf(stderr, "error=HOST_SHELL_SSH_KEX_UNAVAILABLE required=%s\n", shell_kex_sntrup);
+        return ZCL_COMMAND_EXIT_BLOCKED;
+    }
+    if (!zcl_native_device_host_shell_argv(self, request->user, request->host, request->route, mlkem, &plan, &refusal))
+        return shell_refused(refusal);
+    if (request->dry_run &&
+        !zcl_native_device_host_shell_argv(self, request->user, request->host, request->route, true, &both, &refusal))
+        return shell_refused(refusal);
+    return request->dry_run ? shell_dry_run(&plan, &both, ssh) : shell_exec(&plan, ssh);
+}
+
+static int shell_run_command(const char *self, const char *ssh, const struct shell_request *request)
+{
+    struct zcl_native_host_shell_argv plan, both;
+    const char *refusal = NULL;
+    bool hybrid = false, pinned = false;
+    /* Refuse malformed requests before executing even the fixed KEX probe. */
+    if (!zcl_native_device_host_ssh_run_argv(self, request->user, request->host, request->route,
+            request->command, false, &plan, &refusal))
+        return shell_refused(refusal);
+    if (!shell_route_valid(request->route)) return shell_refused("route_input_not_a_client_input");
+    /* dry_run executes nothing, so it cannot probe: it reports both shapes. */
+    if (request->dry_run) {
+        if (!zcl_native_device_host_ssh_run_argv(self, request->user, request->host, request->route,
+                request->command, true, &both, &refusal))
+            return shell_refused(refusal);
+        return zcl_native_device_host_ssh_run_dry_run(&plan, &both, ssh, request->timeout_s);
+    }
+    if (!zcl_native_device_host_ssh_kex_probe(ssh, &hybrid, &pinned) || !pinned) {
+        fprintf(stderr, "error=HOST_SHELL_SSH_KEX_UNAVAILABLE required=%s\n", shell_kex_sntrup);
+        return ZCL_COMMAND_EXIT_BLOCKED;
+    }
+    if (!zcl_native_device_host_ssh_run_argv(self, request->user, request->host, request->route,
+            request->command, hybrid, &plan, &refusal))
+        return shell_refused(refusal);
+    return zcl_native_device_host_ssh_run_exec(&plan, ssh, request->user, request->host,
+        request->command, request->timeout_s);
+}
+
 int zcl_native_device_host_shell_run(const struct json_value *input)
 {
     struct shell_request request = {0};
-    if (!shell_input(input, &request)) {
-        fprintf(stderr, "error=HOST_SHELL_INPUT_REFUSED detail=user_host_route_input_and_optional_dry_run\n");
+    const char *refusal = NULL;
+    if (!shell_input(input, &request, &refusal)) {
+        if (refusal) return shell_refused(refusal);
+        fprintf(stderr, "error=HOST_SHELL_INPUT_REFUSED detail=user_host_route_input_and_optional_dry_run_command_timeout_s\n");
         return ZCL_COMMAND_EXIT_INVALID;
     }
     char self[1024], ssh[1100];
     if (!os_proc_exe_path(self, sizeof(self))) {
         fprintf(stderr, "error=HOST_SHELL_SELF_UNRESOLVED\n"); return ZCL_COMMAND_EXIT_BLOCKED;
     }
-    /* One resolution feeds both the probe and the exec, so they cannot
-     * disagree about which ssh is meant. */
     if (!zcl_native_device_host_shell_resolve(getenv("PATH"), ssh, sizeof(ssh))) {
         fprintf(stderr, "error=HOST_SHELL_SSH_UNRESOLVED detail=absolute_path_entries_only\n");
         return ZCL_COMMAND_EXIT_BLOCKED;
     }
-    struct zcl_native_host_shell_argv plan, both; const char *refusal = NULL;
-    bool mlkem = false, sntrup = false;
-    /* Refuse malformed requests before executing even the fixed KEX probe. */
-    if (!zcl_native_device_host_shell_argv(self, request.user, request.host, request.route, false, &plan, &refusal))
-        return shell_refused(refusal);
-    if (!shell_route_valid(request.route)) return shell_refused("route_input_not_a_client_input");
-    /* dry_run executes nothing, so it cannot probe: it reports both shapes. */
-    if (!request.dry_run && (!shell_kex_probe(ssh, &mlkem, &sntrup) || !sntrup)) {
-        fprintf(stderr, "error=HOST_SHELL_SSH_KEX_UNAVAILABLE required=%s\n", shell_kex_sntrup);
-        return ZCL_COMMAND_EXIT_BLOCKED;
-    }
-    if (!zcl_native_device_host_shell_argv(self, request.user, request.host, request.route, mlkem, &plan, &refusal))
-        return shell_refused(refusal);
-    if (request.dry_run &&
-        !zcl_native_device_host_shell_argv(self, request.user, request.host, request.route, true, &both, &refusal))
-        return shell_refused(refusal);
-    return request.dry_run ? shell_dry_run(&plan, &both, ssh) : shell_exec(&plan, ssh);
+    if (request.command) return shell_run_command(self, ssh, &request);
+    return shell_run_interactive(self, ssh, &request);
 }

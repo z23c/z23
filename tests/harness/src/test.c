@@ -1452,6 +1452,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_device_host_psk(); }
     { extern int test_device_host_shell(void);
       *failures += test_device_host_shell(); }
+    { extern int test_device_host_ssh_run(void);
+      *failures += test_device_host_ssh_run(); }
     { extern int test_pair_renew(void);
       *failures += test_pair_renew(); }
     { extern int test_pair_epoch(void);

@@ -210,7 +210,17 @@
                    "package execution deadline in milliseconds") }, \
     { "ops.mesh.device.host.package.run", \
       ZCL_DESC_ROW(ZCL_DESC_INT(cleanup_ms, 1, 10000), \
-                   "package cleanup deadline in milliseconds") }
+                   "package cleanup deadline in milliseconds") }, \
+    /* ops.mesh.device.host.shell: the bounded non-interactive inputs. The
+     * handler re-validates both and owns the command_refused and
+     * timeout_refused details; the default string bound already equals the
+     * 4096-byte command ceiling. */ \
+    { "ops.mesh.device.host.shell", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(command, 1, 4096), \
+                   "non-interactive remote command; no embedded NUL") }, \
+    { "ops.mesh.device.host.shell", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 3600), \
+                   "non-interactive deadline in seconds, default 30") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

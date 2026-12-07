@@ -292,12 +292,21 @@ void zcl_native_device_psk_fingerprint(const uint8_t key[32], char out[17]);
  * fails the cleanup unlink. Zero restores normal behavior. */
 void zcl_native_device_psk_fault_for_test(unsigned mask);
 #endif
-/* ops.mesh.device.host.shell (tools/command/native_device_host_shell.c): a
- * raw pre-boot leaf that execv()s a once-resolved absolute ssh with a FIXED argv whose ProxyCommand is
+/* ops.mesh.device.host.shell (tools/command/native_device_host_shell.c plus
+ * the native_device_host_ssh_run.c companion): a raw pre-boot leaf that
+ * execv()s a once-resolved absolute ssh with a FIXED argv whose ProxyCommand is
  * this binary's `ops mesh device host client --input-file=<route_input>`.
  * Every interpolated value is charset-checked first because ssh runs
- * ProxyCommand through a shell; dry_run prints the argv as JSON instead. */
-#define ZCL_HOST_SHELL_ARGV_MAX 12
+ * ProxyCommand through a shell; dry_run prints the argv as JSON instead.
+ * With the optional bounded command input the leaf turns non-interactive:
+ * the exec companion probes `ssh -Q kex`, spawns ssh with -T and
+ * BatchMode=yes, captures both streams under a timeout, and prints one
+ * zcl.device.host.shell.exec.v1 JSON receipt. */
+#define ZCL_HOST_SHELL_ARGV_MAX 18
+/* Non-interactive input ceilings: the command string and the deadline. */
+#define ZCL_HOST_SSH_COMMAND_MAX 4096u
+#define ZCL_HOST_SSH_TIMEOUT_DEFAULT_S 30
+#define ZCL_HOST_SSH_TIMEOUT_MAX_S 3600
 struct zcl_native_host_shell_argv {
     char kex[96], proxy[2200], destination[300];
     const char *argv[ZCL_HOST_SHELL_ARGV_MAX + 1];
@@ -306,6 +315,12 @@ struct zcl_native_host_shell_argv {
 /* Pure: no probe, no exec. *refusal names the refused field on false. */
 bool zcl_native_device_host_shell_argv(const char *self, const char *user, const char *host,
     const char *route_input, bool mlkem_offered, struct zcl_native_host_shell_argv *out, const char **refusal);
+/* The non-interactive shape: every interactive refusal plus command_refused
+ * (NULL, empty, embedded-NUL or over-length command). The command token is
+ * borrowed from the caller for the plan's lifetime, like every other argv
+ * pointer the plan borrows or buffers. */
+bool zcl_native_device_host_ssh_run_argv(const char *self, const char *user, const char *host,
+    const char *route_input, const char *command, bool offered, struct zcl_native_host_shell_argv *out, const char **refusal);
 /* dry_run report: argv for the sntrup-only shape, argv_mlkem for the shape
  * used when ssh offers mlkem (may be NULL), the resolved executable, and
  * kex_probe:"skipped" because dry_run executes nothing. */
@@ -319,6 +334,23 @@ const char *zcl_native_device_host_shell_route_check(const char *route, uint64_t
 /* Resolve ssh once from a PATH string: the first regular executable file
  * named ssh. Any empty or relative component refuses the whole PATH. */
 bool zcl_native_device_host_shell_resolve(const char *path_env, char *out, size_t capacity);
+/* The kex probe half of the leaf, in native_device_host_shell_exec.c: runs
+ * the once-resolved ssh with `-Q kex` (never on dry_run) and reports which
+ * pinned algorithms it offers. Bounded spawn, capture and reap. */
+bool zcl_native_device_host_ssh_kex_probe(const char *ssh, bool *hybrid, bool *pinned);
+/* Non-interactive dry_run report (native_device_host_shell_exec.c): the
+ * interactive dry-run JSON plus non_interactive and timeout_s. */
+int zcl_native_device_host_ssh_run_dry_run(const struct zcl_native_host_shell_argv *plan,
+    const struct zcl_native_host_shell_argv *alt_plan, const char *ssh, int timeout_s);
+/* Bounded non-interactive execution (native_device_host_shell_exec.c): spawn
+ * the plan's ssh with stdin on /dev/null and separate captured stdout and
+ * stderr pipes, stop at timeout_s seconds by signalling the ssh child only,
+ * reap boundedly, then print the zcl.device.host.shell.exec.v1 receipt with
+ * exit_code, timed_out, duration_ms and both 64 KiB-bounded streams. OK only
+ * when the command exited 0 without timeout; unsupported platforms exit
+ * BLOCKED without executing anything. */
+int zcl_native_device_host_ssh_run_exec(const struct zcl_native_host_shell_argv *plan, const char *ssh,
+    const char *user, const char *host, const char *command, int timeout_s);
 /* Raw entry: validates, resolves ssh, probes `ssh -Q kex` (not on dry_run), then execs. Returns
  * a process exit code only when it does not exec. */
 int zcl_native_device_host_shell_run(const struct json_value *input);
