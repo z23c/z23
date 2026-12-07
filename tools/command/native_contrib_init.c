@@ -149,39 +149,45 @@ static const char *ci_place(char *path, size_t cap, const void *raw, size_t n,
  * outputs, and reserve its slot. A refusal here writes nothing. */
 static const char *ci_stage_extra(const struct zcl_contrib_init_spec *spec,
                                   const char *src, const char *cfg,
-                                  const char *peer, const char *peer2,
+                                  const char *const *peers, size_t peers_n,
                                   char *dst)
 {
+    size_t i;
     const char *code = ci_resolve(src, dst, ZCL_CONTRIB_INIT_PATH_CAP);
     if (code) return code;
     if (!ci_unit_token(cfg) || !ci_unit_token(dst)) return "BAD_OUT";
     if (strcmp(cfg, dst) == 0) return "BAD_OUT";
-    if (peer && strcmp(peer, dst) == 0) return "BAD_OUT";
-    if (peer2 && strcmp(peer2, dst) == 0) return "BAD_OUT";
+    for (i = 0; i < peers_n; i++)
+        if (strcmp(peers[i], dst) == 0) return "BAD_OUT";
     return ci_code_for_slot(zcl_contrib_init_slot(dst, spec->force));
 }
 
 static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
                                   char *cfg, char *unit, char *timer,
-                                  char *plist)
+                                  char *plist, char *wintask)
 {
     const char *code = ci_resolve(spec->out, cfg, ZCL_CONTRIB_INIT_PATH_CAP);
-    const char *unit_peer = NULL;
-    const char *timer_peer = NULL;
+    const char *peers[3];
+    size_t peers_n = 0;
     if (code) return code;
     if (spec->has_unit) {
-        code = ci_stage_extra(spec, spec->unit, cfg, NULL, NULL, unit);
+        code = ci_stage_extra(spec, spec->unit, cfg, peers, peers_n, unit);
         if (code) return code;
-        unit_peer = unit;
+        peers[peers_n++] = unit;
     }
     if (spec->has_timer) {
-        code = ci_stage_extra(spec, spec->timer, cfg, unit_peer, NULL, timer);
+        code = ci_stage_extra(spec, spec->timer, cfg, peers, peers_n, timer);
         if (code) return code;
-        timer_peer = timer;
+        peers[peers_n++] = timer;
     }
     if (spec->has_plist) {
-        code = ci_stage_extra(spec, spec->plist, cfg, unit_peer, timer_peer,
-                              plist);
+        code = ci_stage_extra(spec, spec->plist, cfg, peers, peers_n, plist);
+        if (code) return code;
+        peers[peers_n++] = plist;
+    }
+    if (spec->has_wintask) {
+        code = ci_stage_extra(spec, spec->wintask, cfg, peers, peers_n,
+                              wintask);
         if (code) return code;
     }
     return ci_code_for_slot(zcl_contrib_init_slot(cfg, spec->force));
@@ -219,20 +225,23 @@ static const char *ci_write_timer(const struct zcl_contrib_init_spec *spec,
     return NULL;
 }
 
-static const char *ci_write_plist(const struct zcl_contrib_init_spec *spec,
-                                  const char *cfg, char *plist,
-                                  char *plist_out, size_t plist_cap)
+/* One formatted XML extra (LaunchAgent plist, Windows task XML) through the
+ * same fail-closed staging. */
+typedef bool (*ci_text_fn)(const char *cfg, char *dst, size_t cap,
+                           size_t *n_out);
+
+static const char *ci_write_xml(const struct zcl_contrib_init_spec *spec,
+                                const char *cfg, char *path, ci_text_fn text,
+                                char *out, size_t cap)
 {
-    char text[ZCL_CONTRIB_INIT_PATH_CAP + 1024];
+    char buf[ZCL_CONTRIB_INIT_PATH_CAP + 2048];
     size_t n = 0;
     const char *code;
-    if (!ci_unit_token(cfg) ||
-        !zcl_contrib_init_plist_text(cfg, text, sizeof text, &n))
+    if (!ci_unit_token(cfg) || !text(cfg, buf, sizeof buf, &n))
         return "BAD_OUT";
-    code = ci_place(plist, ZCL_CONTRIB_INIT_PATH_CAP, text, n, spec->force);
+    code = ci_place(path, ZCL_CONTRIB_INIT_PATH_CAP, buf, n, spec->force);
     if (code) return code;
-    if (!zcl_contrib_init_copy(plist_out, plist_cap, plist))
-        return "WRITE_FAILED";
+    if (!zcl_contrib_init_copy(out, cap, path)) return "WRITE_FAILED";
     return NULL;
 }
 
@@ -240,11 +249,13 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
                              const char *policy, size_t n, char *unit_out,
                              size_t unit_cap, char *timer_out,
                              size_t timer_cap, char *plist_out,
-                             size_t plist_cap)
+                             size_t plist_cap, char *wintask_out,
+                             size_t wintask_cap)
 {
     char cfg[ZCL_CONTRIB_INIT_PATH_CAP], unit[ZCL_CONTRIB_INIT_PATH_CAP];
     char timer[ZCL_CONTRIB_INIT_PATH_CAP], plist[ZCL_CONTRIB_INIT_PATH_CAP];
-    const char *code = ci_stage_paths(spec, cfg, unit, timer, plist);
+    char wintask[ZCL_CONTRIB_INIT_PATH_CAP];
+    const char *code = ci_stage_paths(spec, cfg, unit, timer, plist, wintask);
     if (code) return code;
     code = ci_place(cfg, sizeof cfg, policy, n, spec->force);
     if (code) return code;
@@ -253,6 +264,7 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
     unit_out[0] = '\0';
     timer_out[0] = '\0';
     plist_out[0] = '\0';
+    wintask_out[0] = '\0';
     if (spec->has_unit) {
         code = ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
         if (code) return code;
@@ -262,8 +274,14 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
                               timer_out, timer_cap);
         if (code) return code;
     }
-    if (!spec->has_plist) return NULL;
-    return ci_write_plist(spec, cfg, plist, plist_out, plist_cap);
+    if (spec->has_plist) {
+        code = ci_write_xml(spec, cfg, plist, zcl_contrib_init_plist_text,
+                            plist_out, plist_cap);
+        if (code) return code;
+    }
+    if (!spec->has_wintask) return NULL;
+    return ci_write_xml(spec, cfg, wintask, zcl_contrib_init_wintask_text,
+                        wintask_out, wintask_cap);
 }
 
 static const char *ci_mode_name(enum zcl_contrib_exec mode)
@@ -310,7 +328,8 @@ static bool ci_push_fmt(struct json_value *arr, const char *fmt, const char *arg
 }
 
 static bool ci_steps(struct json_value *data, const char *config,
-                     const char *unit, const char *timer, const char *plist)
+                     const char *unit, const char *timer, const char *plist,
+                     const char *wintask)
 {
     struct json_value arr;
     bool ok;
@@ -335,6 +354,10 @@ static bool ci_steps(struct json_value *data, const char *config,
                          ci_basename(timer));
     if (ok && plist[0])
         ok = ci_push_fmt(&arr, "launchctl load -w %s", plist);
+    if (ok && wintask[0])
+        ok = ci_push_fmt(&arr,
+                         "schtasks /Create /TN Z23ContribAutopilot /XML %s",
+                         wintask);
     if (ok) ok = json_push_kv(data, "next_steps", &arr);
     json_free(&arr);
     return ok;
@@ -343,7 +366,8 @@ static bool ci_steps(struct json_value *data, const char *config,
 static bool ci_reply(struct zcl_command_reply *reply,
                      const struct zcl_contrib_init_spec *spec,
                      const struct zcl_contrib_worker_policy *policy,
-                     const char *unit, const char *timer, const char *plist)
+                     const char *unit, const char *timer, const char *plist,
+                     const char *wintask)
 {
     struct json_value *data = &reply->data;
     const char *mode = ci_mode_name(spec->mode);
@@ -358,7 +382,9 @@ static bool ci_reply(struct zcl_command_reply *reply,
     if (!json_push_kv_str(data, "systemd_unit_path", unit)) return false;
     if (!json_push_kv_str(data, "systemd_timer_path", timer)) return false;
     if (!json_push_kv_str(data, "launchd_plist_path", plist)) return false;
-    return ci_steps(data, spec->out, unit, timer, plist);
+    if (!json_push_kv_str(data, "windows_task_xml_path", wintask))
+        return false;
+    return ci_steps(data, spec->out, unit, timer, plist, wintask);
 }
 
 static const char *ci_msg(const char *code)
@@ -401,6 +427,7 @@ void zcl_native_handle_fleet_contrib_init(
     struct zcl_contrib_worker_policy policy;
     char text[8192], unit[ZCL_CONTRIB_INIT_PATH_CAP];
     char timer[ZCL_CONTRIB_INIT_PATH_CAP], plist[ZCL_CONTRIB_INIT_PATH_CAP];
+    char wintask[ZCL_CONTRIB_INIT_PATH_CAP];
     size_t n = 0;
     const char *code;
     if (!reply) return;
@@ -410,11 +437,11 @@ void zcl_native_handle_fleet_contrib_init(
         code = "WRITE_FAILED";
     if (!code)
         code = ci_commit(&spec, text, n, unit, sizeof unit, timer, sizeof timer,
-                         plist, sizeof plist);
+                         plist, sizeof plist, wintask, sizeof wintask);
     if (code) {
         ci_fail(reply, code);
         return;
     }
-    if (!ci_reply(reply, &spec, &policy, unit, timer, plist))
+    if (!ci_reply(reply, &spec, &policy, unit, timer, plist, wintask))
         ci_fail(reply, "WRITE_FAILED");
 }

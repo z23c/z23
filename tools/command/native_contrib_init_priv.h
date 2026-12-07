@@ -25,15 +25,22 @@ struct zcl_contrib_init_spec {
     char unit[ZCL_CONTRIB_INIT_PATH_CAP];
     char timer[ZCL_CONTRIB_INIT_PATH_CAP];
     char plist[ZCL_CONTRIB_INIT_PATH_CAP];
+    char wintask[ZCL_CONTRIB_INIT_PATH_CAP];
     bool force;
     bool has_unit;
     bool has_timer;
     bool has_plist;
+    bool has_wintask;
 };
 
 /* LaunchAgent XML for config. Caller has already rejected an unsafe path. */
 bool zcl_contrib_init_plist_text(const char *config, char *dst, size_t cap,
                                  size_t *n_out);
+
+/* Windows Task Scheduler task XML for config. Caller has already rejected
+ * an unsafe path. */
+bool zcl_contrib_init_wintask_text(const char *config, char *dst, size_t cap,
+                                   size_t *n_out);
 
 bool zcl_contrib_init_copy(char *dst, size_t cap, const char *src);
 bool zcl_contrib_init_resolve(const char *path, char *resolved, size_t cap);
