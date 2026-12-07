@@ -22,6 +22,7 @@ pre-v1 and what's still being built.
 | Diagnose a node problem | [Operator runbook](RUNBOOK.md) or [sync guide](node/SYNC.md) |
 | Publish or reproduce a C23 package | [Commons quickstart](commons/C23_COMMONS_QUICKSTART.md) |
 | Contribute a change | [Contributing](../.github/CONTRIBUTING.md) |
+| Leave a machine contributing | [Volunteer autopilot & live telemetry](agent/VOLUNTEER_AUTOPILOT.md) |
 | Understand the node | [How the node works](node/HOW_THE_NODE_WORKS.md) |
 | Develop on another platform | [Windows](node/WINDOWS.md), [macOS apps](node/MACOS_GUI_QUICKSTART.md), [Android](dev/ANDROID.md) |
 
