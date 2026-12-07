@@ -16,9 +16,11 @@ int ctel_outcome_kind(const char *s)
 {
     static const char *const name[] = {
         "landed", "driver_fail", "net_err", "rejected", "yielded_tie",
-        "preflight_caught", "paused"
+        "preflight_caught", "paused", "submitted", "local_fail", "yielded"
     };
-    static const int kind[] = { 1, 2, 3, 4, 4, 5, 5 };
+    static const int kind[] = { 1, 2, 3, 4, 4, 5, 5, 1, 2, 4 };
+    static_assert(sizeof name / sizeof name[0] == sizeof kind / sizeof kind[0],
+                  "outcome kinds");
     size_t i;
     if (!s)
         return 0;
