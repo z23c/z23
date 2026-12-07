@@ -240,8 +240,7 @@ void zw_activity_sources(struct gui_ui *ui, const struct zw_model *m)
 
 static void state_line(struct gui_tree *t)
 {
-    gui_text_bind(t, "a_state", GS_MUTED, "activity.state");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_bind_wrap(t, "a_state", GS_MUTED, "activity.state");
 }
 
 static int funded_addresses(const struct zw_balances *bal)
@@ -279,8 +278,7 @@ static void build_account_summary(struct gui_tree *t, const struct zw_model *m)
     char line[96];
     activity_text(m, line, sizeof line);
     zw_group_begin(t, "y_group", "Activity", 26, 17, true);
-    gui_text(t, "y_line", GS_MUTED, line);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "y_line", GS_MUTED, line);
     if (m && (m->av.failed || m->conn == ZW_CONN_ONLINE)) state_line(t);
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
@@ -375,8 +373,7 @@ static void memo_dialog(struct gui_tree *t, bool hex)
     gui_dialog(t, "txm", "Memo", "tx.dlg_close");
     gui_attr(t, GUI_A_W, 480);
     if (hex) {
-        gui_text(t, "txm_note", GS_MUTED, "This memo is not text; it is shown as hex.");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "txm_note", GS_MUTED, "This memo is not text; it is shown as hex.");
     }
     gui_text_bind(t, "txm_text", GS_BODY, "activity.d_memo");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);

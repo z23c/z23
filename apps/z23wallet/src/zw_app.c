@@ -37,6 +37,7 @@ struct app {
     struct gui_tree *tree;
     struct gui_ui *ui;
     struct zw_model model;
+    char last_view_cache[ZW_VIEW_CACHE_CAP];
     struct zw_phrase_view phrase;
     struct gui_table_source optional_source, tokens_source;
     struct zw_worker *worker, *export_worker;
@@ -57,6 +58,10 @@ struct app {
 };
 
 static int64_t wall_s(void) { return (int64_t)time(NULL); }
+static const char *wallet_store_dir(const struct app *a)
+{
+    return a->model.send ? a->model.send->store_dir : "";
+}
 static void home_shield(struct app *a, const char *issued);
 static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
@@ -420,6 +425,8 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
 static void record_successful_query(struct app *a, enum zw_query kind, int64_t previous_height)
 {
     a->model.last_update_s = wall_s();
+    if (kind == ZW_Q_CHAIN || kind == ZW_Q_WALLET)
+        zw_view_cache_save(wallet_store_dir(a), &a->model, a->last_view_cache);
     if (kind == ZW_Q_WALLET) poll_tokens(a);
     if (kind == ZW_Q_CHAIN && a->model.node_blocks_open) {
         uint32_t batch = a->model.node_blocks.batch;
@@ -516,11 +523,6 @@ static void zw_backup_poll(struct app *a)
     zw_backup_queue(a, ZW_PHRASE_INFO, NULL);
 }
 
-static const char *zw_backup_store_dir(const struct app *a)
-{
-    return a->model.send ? a->model.send->store_dir : "";
-}
-
 static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
 {
     struct zw_phrase_view *p = &a->phrase;
@@ -538,7 +540,7 @@ static void zw_backup_apply_info(struct app *a, const struct zw_result *r)
     }
     if (!strncmp(a->ui->pressed, "phrase.move.", 12)) a->ui->pressed[0] = 0;
     snprintf(p->fingerprint, sizeof(p->fingerprint), "%s", r->phrase_fingerprint);
-    p->verified = zw_backup_read_written(zw_backup_store_dir(a), p->fingerprint);
+    p->verified = zw_backup_read_written(wallet_store_dir(a), p->fingerprint);
     p->available = r->phrase_available;
     p->coverage = r->phrase_coverage;
     a->model.phrase_supported = true;
@@ -1197,7 +1199,7 @@ static void zw_backup_check_quiz(struct app *a)
         p->check_error = "Those words don't match your phrase \xE2\x80\x94 check your paper and try again.";
         return;
     }
-    if (!zw_backup_save_written(zw_backup_store_dir(a), p->fingerprint)) {
+    if (!zw_backup_save_written(wallet_store_dir(a), p->fingerprint)) {
         p->check_error = "The words matched, but the verification could not be saved. Try again.";
         return;
     }
@@ -1770,15 +1772,17 @@ static bool prepare_session(struct app *a)
     return a->worker != NULL;
 }
 
-static void start_session(struct app *a)
+static void start_session(struct app *a, const char *store_dir)
 {
     const struct zw_options *o = a->o;
     a->model.phrase = &a->phrase;
     a->phrase.info_due = true;
     a->model.send = zw_send_new(); /* NULL: the Send page says it is unavailable */
     a->model.owner_interactive = zw_receive_owner_mode(o);
-    if (!o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0) /* fixture runs record nothing, so never send */
-        zw_send_open_store(a->model.send, NULL);
+    if (store_dir || (!o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0)) {
+        zw_send_open_store(a->model.send, store_dir);
+        zw_view_cache_load(wallet_store_dir(a), &a->model, a->last_view_cache);
+    }
     gui_ui_set_window(a->ui, a->win);
     gui_window_set_live_hook(a->win, live_tick, a);
     zw_home_sources(a->ui, &a->model);
@@ -1844,7 +1848,7 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     release_session(a); /* cancel and join before the new worker receives its first request */
     *a = *next;
     free(next);
-    start_session(a);
+    start_session(a, NULL);
     if (was_exporting) show_msg(a, "Wallet connection changed. Export cancelled.");
     return true;
 }
@@ -1880,7 +1884,7 @@ int zw_app_run(const struct zw_options *o)
     if (!open_window(a, err, sizeof(err))) {
         zw_log("cannot open a window: %s", err);
     } else if (prepare_session(a)) {
-        start_session(a);
+        start_session(a, NULL);
         if (o->payment_uri && o->profile == ZW_PROFILE_RELEASE2)
             show_msg(a, "Ironwood testnet is read-only. Open this payment link in an ordinary wallet.");
         rc = o->script[0] ? run_script(a) : loop(a);

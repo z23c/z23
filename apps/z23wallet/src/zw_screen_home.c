@@ -85,7 +85,7 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 static void sync_row(struct gui_tree *t, const struct zw_model *m)
 {
     enum zw_sync s = zw_sync_classify(m, m->now_s);
-    if (m->conn != ZW_CONN_ONLINE) {
+    if (m->conn != ZW_CONN_ONLINE && !(m->conn == ZW_CONN_STARTING && m->wallet_cached)) {
         zw_screen_connect_build(t, m);
         return;
     }
@@ -102,9 +102,8 @@ static void sync_row(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_PAD, 10);
     gui_attr(t, GUI_A_GAP, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    gui_text_bind(t, "h_banner_text", s == ZW_SYNC_CONNECTING ? GS_BANNER_CONNECTING : GS_BANNER_SYNCING,
+    zw_text_bind_wrap(t, "h_banner_text", s == ZW_SYNC_CONNECTING ? GS_BANNER_CONNECTING : GS_BANNER_SYNCING,
                   "home.banner");
-    gui_flag(t, GUI_F_WRAP);
     gui_attr(t, GUI_A_GROW, 1);
     if (s == ZW_SYNC_SYNCING || s == ZW_SYNC_FINDING) {
         gui_progress(t, "h_sync_bar", "home.sync_progress");
@@ -126,20 +125,16 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
     if (release2) {
-        gui_text_bind(t, "h_ironwood_coverage", GS_HERO_NOTE, "home.ironwood_coverage");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_bind_wrap(t, "h_ironwood_coverage", GS_HERO_NOTE, "home.ironwood_coverage");
     }
     if (zw_home_send_limit_visible(m)) {
-        gui_text_bind(t, "h_send_limit", GS_HERO_NOTE, "home.send_limit");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_bind_wrap(t, "h_send_limit", GS_HERO_NOTE, "home.send_limit");
     }
     if (hs != HERO_SYNCED) {
-        gui_text_bind(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_bind_wrap(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
     }
     if (!release2 && empty_wallet(m)) {
-        gui_text(t, "h_hero_helper", GS_MUTED, "Your private balance " DASH " receive ZCL to get started.");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "h_hero_helper", GS_MUTED, "Your private balance " DASH " receive ZCL to get started.");
     }
     gui_end(t);
 }
@@ -165,8 +160,7 @@ static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
     gui_button(t, "h_faucet", GS_BUTTON_SECONDARY, "Get test ZCT", "home.faucet");
     gui_attr(t, GUI_A_H, 40);
     if (m->faucet_pending) gui_flag(t, GUI_F_DISABLED);
-    gui_text_bind(t, "h_faucet_status", GS_MUTED, "home.faucet_status");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_bind_wrap(t, "h_faucet_status", GS_MUTED, "home.faucet_status");
 }
 
 static void summary(struct gui_tree *t, const struct zw_model *m)
@@ -179,8 +173,7 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
         gui_box(t, "h_fixit", GUI_COL, GS_CARD_AMBER);
         gui_attr(t, GUI_A_PAD, 12);
         gui_attr(t, GUI_A_GAP, 8);
-        gui_text_bind(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_bind_wrap(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
         if (m->requested != ZW_PROFILE_RELEASE2 && !zw_ironwood_network_name(m)) {
             gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
             gui_button(t, "h_shield", GS_BUTTON_AMBER, "Shield my funds", "home.shield");
@@ -275,7 +268,9 @@ static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     zw_fmt_age(v.tip_age, v.age, sizeof(v.age));
     pill_text(&v, t, sizeof(t));
     gui_ui_set(ui, "home.pill", t);
-    banner_text(m, &v, t, sizeof(t));
+    if (m->conn == ZW_CONN_STARTING && m->wallet_cached)
+        snprintf(t, sizeof(t), "Last known block %s", v.h);
+    else banner_text(m, &v, t, sizeof(t));
     gui_ui_set(ui, "home.banner", t);
     snprintf(t, sizeof(t), "%d", (int)m->chain.progress_permille);
     gui_ui_set(ui, "home.sync_progress", v.s == ZW_SYNC_FINDING ? "" : t);

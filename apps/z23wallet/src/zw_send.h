@@ -274,6 +274,10 @@ bool zw_send_store_default(char *dir, size_t cap);
 /* Load owner preferences from dir (NULL: the default). Payment records are
  * loaded by zw_send_bind once the node is known. */
 void zw_send_open_store(struct zw_send *s, const char *dir);
+enum { ZW_VIEW_CACHE_CAP = 192 };
+bool zw_view_cache_network_matches(const struct zw_model *m);
+void zw_view_cache_load(const char *dir, struct zw_model *m, char last[ZW_VIEW_CACHE_CAP]);
+void zw_view_cache_save(const char *dir, const struct zw_model *m, char last[ZW_VIEW_CACHE_CAP]);
 bool zw_send_set_custom_fees(struct zw_send *s, bool enabled);
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui);
 void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env);

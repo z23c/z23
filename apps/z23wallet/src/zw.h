@@ -27,6 +27,11 @@ enum zw_err {
 };
 
 enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD, ZW_PROFILE_RELEASE2, ZW_PROFILE_TESTNET };
+static inline bool zw_profile_testnet(enum zw_profile profile)
+{
+    return profile == ZW_PROFILE_TESTNET || profile == ZW_PROFILE_RELEASE2;
+}
+
 enum zw_connection_choice {
     ZW_CONNECTION_LAUNCH, ZW_CONNECTION_ALTERNATE, ZW_CONNECTION_LOCAL_ZCLASSICD, ZW_CONNECTION_PUBLIC_TESTNET
 };
@@ -551,6 +556,8 @@ size_t zw_screen_by_name(const char *name);
 void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen);
 void zw_group_begin(struct gui_tree *t, const char *id, const char *title, int inset_x, int inset_top, bool grow);
 void zw_group_end(struct gui_tree *t, int inset_right, int inset_bottom);
+void zw_text_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *text);
+void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *binding);
 void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_send_build(struct gui_tree *t, const struct zw_model *m);

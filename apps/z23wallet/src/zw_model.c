@@ -11,6 +11,7 @@
 
 #include "zw.h"
 #include "zw_node_chart.h"
+#include "zw_send.h"
 
 #define RPC_WARMING (-28)
 #define FRESH_TIP_S 7200
@@ -148,6 +149,25 @@ static void apply_error(struct zw_model *m, const struct zw_result *r)
     m->fail_count++;
 }
 
+bool zw_view_cache_network_matches(const struct zw_model *m)
+{
+    return !m->regtest && strcmp(m->chain.chain, "regtest") &&
+           zw_test_coin_units(m) == zw_profile_testnet(m->requested);
+}
+
+static void apply_chain(struct zw_model *m, const struct zw_chain *chain)
+{
+    bool starting_from_disk = !m->have_chain && m->wallet_cached;
+    zw_tokens_tip_changed(m, chain);
+    m->chain = *chain;
+    m->have_chain = true;
+    if (starting_from_disk && !zw_view_cache_network_matches(m)) {
+        m->have_wallet = m->wallet_cached = false;
+        m->wallet = (struct zw_wallet){0};
+    }
+    if (chain->blocks + 2 >= chain->headers && !chain->ibd && chain->headers > 0) m->ever_synced = true;
+}
+
 static void apply_ok(struct zw_model *m, struct zw_result *r)
 {
     m->conn = ZW_CONN_ONLINE;
@@ -160,12 +180,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
     snprintf(m->conf_path, sizeof(m->conf_path), "%s", r->conf_path);
     if (r->profile != ZW_PROFILE_AUTO) m->profile = r->profile;
     switch (r->kind) {
-    case ZW_Q_CHAIN:
-        zw_tokens_tip_changed(m, &r->chain);
-        m->chain = r->chain;
-        m->have_chain = true;
-        if (r->chain.blocks + 2 >= r->chain.headers && !r->chain.ibd && r->chain.headers > 0) m->ever_synced = true;
-        break;
+    case ZW_Q_CHAIN: apply_chain(m, &r->chain); break;
     case ZW_Q_NET:
         m->net = r->net;
         m->have_net = true;

@@ -78,8 +78,7 @@ static void recipient_first_row(struct gui_tree *t, const struct zw_send_view *v
     gui_end(t);
     if (v->look[i][0]) {
         snprintf(id, sizeof(id), "s_r%zu_look", i + 1);
-        gui_text(t, id, GS_WARN_TEXT, v->look[i]);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, id, GS_WARN_TEXT, v->look[i]);
     }
 }
 
@@ -110,8 +109,7 @@ static void recipient_second_row(struct gui_tree *t, const struct zw_send_view *
     gui_end(t);
     if (v->memo_preview[i][0]) {
         snprintf(id, sizeof(id), "s_r%zu_memo", i + 1);
-        gui_text(t, id, v->memo_dropped[i] ? GS_WARN_TEXT : GS_BODY, v->memo_preview[i]);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, id, v->memo_dropped[i] ? GS_WARN_TEXT : GS_BODY, v->memo_preview[i]);
     }
 }
 
@@ -165,8 +163,7 @@ static void sent_card(struct gui_tree *t, const struct zw_send *s)
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 6);
     gui_text(t, "s_card_text", GS_TITLE, s->card_text);
-    gui_text(t, "s_card_info", GS_MUTED, s->card_info);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "s_card_info", GS_MUTED, s->card_info);
     row_begin(t, "s_card_btns");
     gui_spacer(t, 1);
     gui_button(t, "s_card_copy", GS_BUTTON_SECONDARY, "Copy txid", "send.card.copy");
@@ -191,8 +188,7 @@ static void unknown_banner(struct gui_tree *t, const struct zw_send *s)
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 6);
     gui_text(t, "s_unknown_title", GS_TITLE, "Payment may have been sent: outcome unknown");
-    gui_text(t, "s_unknown_text", GS_BODY, s->pend.reason);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "s_unknown_text", GS_BODY, s->pend.reason);
     row_begin(t, "s_unknown_btns");
     gui_spacer(t, 1);
     gui_button(t, "s_unknown_check", GS_BUTTON_PRIMARY, s->view.checking ? "Checking..." : "Check again",
@@ -297,8 +293,7 @@ static void confirm_memo(struct gui_tree *t, size_t row, const char *memo, uint8
     shown[used] = 0;
     if (used != end - start) {
         snprintf(id, sizeof(id), "sc_memo_key%zu", row);
-        gui_text(t, id, GS_MUTED, "Memo uses \\xHH for UTF-8 bytes and \\\\ for a backslash.");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, id, GS_MUTED, "Memo uses \\xHH for UTF-8 bytes and \\\\ for a backslash.");
     }
     snprintf(id, sizeof(id), "sc_memo%zu", row);
     gui_text(t, id, GS_MUTED, shown);
@@ -335,39 +330,32 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
 static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
     if (s->pending.fee != ZW_DEFAULT_FEE) {
-        gui_text(t, "sc_fee_privacy", GS_WARN_TEXT, "Transaction fees are public. A custom fee can make this payment easier to identify.");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "sc_fee_privacy", GS_WARN_TEXT, "Transaction fees are public. A custom fee can make this payment easier to identify.");
     }
     int64_t peers = m->have_net ? m->net.connections : m->info.connections;
     bool local = !strcmp(m->chain.chain, "regtest") || zw_sync_classify(m, m->now_s) == ZW_SYNC_LOCAL;
     if (peers == 0 && !local) {
-        gui_text(t, "sc_nopeers", GS_WARN_TEXT, "zclassicd doesn't seem to have any peers. You might not be "
+        zw_text_wrap(t, "sc_nopeers", GS_WARN_TEXT, "zclassicd doesn't seem to have any peers. You might not be "
                  "connected to the internet, so this Transaction might not work.");
-        gui_flag(t, GUI_F_WRAP);
     }
     if (!zw_model_synced(m, m->now_s)) {
-        gui_text(t, "sc_syncing", GS_WARN_TEXT, "You are sending a transaction while your node is still syncing. "
+        zw_text_wrap(t, "sc_syncing", GS_WARN_TEXT, "You are sending a transaction while your node is still syncing. "
                  "This may not work.");
-        gui_flag(t, GUI_F_WRAP);
     }
     if (s->pending_cat == ZW_CAT_DESHIELD) {
-        gui_text(t, "sc_public", GS_WARN_TEXT, "DE-SHIELD: you are moving funds from a PRIVATE (shielded) address "
+        zw_text_wrap(t, "sc_public", GS_WARN_TEXT, "DE-SHIELD: you are moving funds from a PRIVATE (shielded) address "
                  "to a PUBLIC transparent address. The amount, the recipient, AND the link back to your shielded "
                  "sender become permanently visible to everyone on the blockchain.");
-        gui_flag(t, GUI_F_WRAP);
     } else if (s->pending_cat == ZW_CAT_PUBLIC) {
-        gui_text(t, "sc_public", GS_AMBER_TEXT, "This transaction is PUBLIC: the amount and recipient will be "
+        zw_text_wrap(t, "sc_public", GS_AMBER_TEXT, "This transaction is PUBLIC: the amount and recipient will be "
                  "permanently visible to everyone on the blockchain.");
-        gui_flag(t, GUI_F_WRAP);
     }
     if (s->pending.from[0] == 't') { /* beta13 shields such change by default; this version does not yet */
-        gui_text(t, "sc_change", GS_AMBER_TEXT, "Any change from this transparent address goes back to a PUBLIC "
+        zw_text_wrap(t, "sc_change", GS_AMBER_TEXT, "Any change from this transparent address goes back to a PUBLIC "
                  "transparent address: automatic shielding of change is not in this version yet.");
-        gui_flag(t, GUI_F_WRAP);
     }
     if (s->pending_look[0]) {
-        gui_text(t, "sc_look", GS_WARN_TEXT, s->pending_look);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "sc_look", GS_WARN_TEXT, s->pending_look);
     }
 }
 
@@ -530,13 +518,11 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
     gui_flag(t, GUI_F_SCROLL_Y); /* three recipients and their memos outgrow a 720 px window */
     if (v->unknown) unknown_banner(t, s);
     if (v->other[0]) {
-        gui_text(t, "s_other", GS_WARN_TEXT, v->other);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "s_other", GS_WARN_TEXT, v->other);
     }
     if (v->card) sent_card(t, s);
     if (m->requested == ZW_PROFILE_RELEASE2) {
-        gui_text(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
     } else {
         gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
         pay_from(t, v);

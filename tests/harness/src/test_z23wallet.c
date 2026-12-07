@@ -33,6 +33,7 @@ static void record_window_title(struct gui_window *win, const char *title)
 #include <float.h>
 #include <math.h>
 #include "z23wallet_mock_node.h"
+#include "platform/private_file.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
 
@@ -2465,6 +2466,154 @@ static void app_case_down(struct app *a, struct node *n)
     node_stop(n);
 }
 
+static bool view_cache_session(struct app *a, const struct connection_options *connections,
+                               const char *store_dir)
+{
+    *a = (struct app){.o = connections->launch, .connections = connections, .running = true};
+    char err[64];
+    if (!open_window(a, err, sizeof(err)) || !prepare_session(a)) return false;
+    start_session(a, store_dir);
+    return true;
+}
+
+static void view_cache_close(struct app *a)
+{
+    release_session(a);
+    if (a->win) gui_window_close(a->win);
+}
+
+static bool view_cache_file_is(const char *dir, const char *expected)
+{
+    char path[ZW_PATH], text[ZW_VIEW_CACHE_CAP];
+    snprintf(path, sizeof(path), "%s/view-cache.txt", dir);
+    FILE *f = zw_fopen_read(path);
+    if (!expected || !f) {
+        if (f) fclose(f);
+        return !f && !expected;
+    }
+    size_t n = fread(text, 1, sizeof(text), f);
+    bool match = feof(f) && !ferror(f) && n == strlen(expected) && !memcmp(text, expected, n);
+    return fclose(f) == 0 && match;
+}
+
+static bool view_cache_is_private(const char *dir)
+{
+    char path[ZW_PATH];
+    snprintf(path, sizeof(path), "%s/view-cache.txt", dir);
+    struct platform_private_file f;
+    platform_private_file_init(&f);
+    if (!platform_private_file_open_observation(path, &f)) return false;
+    bool private = platform_private_file_validate_owner_private(&f);
+    platform_private_file_close(&f);
+    return private;
+}
+
+static bool view_cache_ignored(const char *dir, enum zw_profile profile)
+{
+    struct zw_model m;
+    zw_model_init(&m, profile);
+    char last[ZW_VIEW_CACHE_CAP] = "";
+    zw_view_cache_load(dir, &m, last);
+    return m.conn == ZW_CONN_STARTING && !m.have_chain && !m.have_wallet &&
+           !m.wallet_cached && !m.chain.blocks && !*last;
+}
+
+static void test_view_cache_rejected(const char *dir)
+{
+    CHECK("a cache from a different requested profile is ignored", view_cache_ignored(dir, ZW_PROFILE_TESTNET));
+    write_file(dir, "view-cache.txt", "v=1\nprofile=1\nblocks=12345\n");
+    CHECK("a truncated view cache is ignored", view_cache_ignored(dir, ZW_PROFILE_Z23));
+    write_file(dir, "view-cache.txt", "v=1\nprofile=1\nblocks=9223372036854775808\nbest_time=1700000000\n"
+               "private_zat=750000000\ntransparent_zat=200000000\npending_zat=50000000\ntestnet=0\n");
+    CHECK("an overflowing cache integer is ignored", view_cache_ignored(dir, ZW_PROFILE_Z23));
+    write_file(dir, "view-cache.txt", "v=1\nprofile=1\nblocks=12345\nbest_time=1700000000\n"
+               "private_zat=750000000\ntransparent_zat=200000000\npending_zat=50000000\ntestnet=1\n");
+    CHECK("a testnet cache is ignored even with the same mainnet profile", view_cache_ignored(dir, ZW_PROFILE_Z23));
+}
+
+static void view_cache_check_first_frame(const struct app *a)
+{
+    CHECK("Frame 1 shows the cached private balance and height while connecting",
+          a->frames == 1 && a->model.conn == ZW_CONN_STARTING && a->model.wallet_cached &&
+          a->model.have_wallet && !a->model.have_chain &&
+          gui_tree_find(a->tree, "h_banner_text") >= 0 && gui_tree_find(a->tree, "h_hero_amount") >= 0 &&
+          !strcmp(gui_ui_get(a->ui, "home.banner"), "Last known block 12,345") &&
+          !strcmp(gui_ui_get(a->ui, "home.private"), "7.5 ZCL") &&
+          starts(gui_ui_get(a->ui, "status.label"), "Connecting"));
+    CHECK("cached state supplies no spend or address snapshot",
+          !a->model.wallet.send_allowed && !a->model.wallet.spendable && !a->model.bal);
+}
+
+static void view_cache_check_restart(struct app *a, struct node *n, const struct connection_options *connections)
+{
+    write_file(n->dir, "getblockchaininfo.json", "{\"blocks\":12346,\"tiptime\":1700000075,\"chain\":\"main\"}");
+    write_file(n->dir, "walletsummary.json", "{\"schema\":\"fixture\",\"spendable_zat\":800000000,"
+               "\"spendable_total_zat\":800000000,\"pending_zat\":0,\"unready_zat\":0,\"public_zat\":0}");
+    bool started = view_cache_session(a, connections, n->dir);
+    CHECK("the cold view cache session starts", started);
+    if (!started) return;
+    view_cache_check_first_frame(a);
+    settle(a);
+    CHECK("live chain and wallet replace the startup view",
+          a->model.conn == ZW_CONN_ONLINE && a->model.have_chain && !a->model.wallet_cached &&
+          a->model.chain.blocks == 12346 && !strcmp(gui_ui_get(a->ui, "home.private"), "8 ZCL"));
+    zw_mock_set_auth(n->mock, "offline:fixture");
+    enqueue(a, ZW_Q_CHAIN);
+    settle(a);
+    CHECK("an auth error still shows the connection card and error status",
+          a->model.conn == ZW_CONN_AUTH && gui_tree_find(a->tree, "c_card") >= 0 &&
+          !strcmp(gui_ui_get(a->ui, "status.label"), "Connection needs attention"));
+}
+
+static void test_view_cache(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "view_cache");
+    CHECK("the view cache fixture node starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    n.opt.profile = ZW_PROFILE_Z23;
+    n.opt.backend = GUI_BACKEND_HEADLESS;
+    n.opt.width = 1100;
+    n.opt.height = 720;
+    remove_file(n.dir, "view-cache.txt");
+    write_file(n.dir, "getblockchaininfo.json", "{\"blocks\":12345,\"tiptime\":1700000000,\"chain\":\"main\"}");
+    write_file(n.dir, "getnetworkinfo.json", "{\"connections\":1}");
+    write_file(n.dir, "getinfo.json", "{}");
+    write_file(n.dir, "listunspent.json", "[]");
+    write_file(n.dir, "z_listunspent.json", "[]");
+    write_file(n.dir, "walletsummary.json", "{\"schema\":\"fixture\",\"spendable_zat\":700000000,"
+               "\"spendable_total_zat\":700000000,\"pending_zat\":50000000,\"unready_zat\":0,"
+               "\"public_zat\":200000000,\"address\":\"" ZA "\",\"password\":\"" COOKIE "\"}");
+    const struct connection_options connections = {.launch = &n.opt};
+    struct app a;
+    ready = view_cache_session(&a, &connections, n.dir);
+    CHECK("a fresh view cache session starts", ready);
+    if (ready) {
+        CHECK("a fresh Frame 1 shows the existing Connect card",
+              !a.model.wallet_cached && gui_tree_find(a.tree, "c_card") >= 0);
+        settle(&a);
+        const char *expected = "v=1\nprofile=1\nblocks=12345\nbest_time=1700000000\n"
+                               "private_zat=750000000\ntransparent_zat=200000000\npending_zat=50000000\ntestnet=0\n";
+        CHECK("online cache contains exactly the numeric summary, with no credentials or addresses",
+              view_cache_file_is(n.dir, expected));
+        CHECK("the view cache grants private file access", view_cache_is_private(n.dir));
+        remove_file(n.dir, "view-cache.txt");
+        enqueue(&a, ZW_Q_CHAIN);
+        enqueue(&a, ZW_Q_WALLET);
+        settle(&a);
+        CHECK("unchanged polls perform no cache write", view_cache_file_is(n.dir, NULL));
+        write_file(n.dir, "view-cache.txt", expected);
+    }
+    view_cache_close(&a);
+    if (ready) {
+        view_cache_check_restart(&a, &n, &connections);
+        view_cache_close(&a);
+        test_view_cache_rejected(n.dir);
+    }
+    remove_file(n.dir, "view-cache.txt");
+    node_stop(&n);
+}
+
 static bool app_balance_reply(struct app *a)
 {
     if (!a->model.bal) return false;
@@ -4468,7 +4617,7 @@ static void test_beta15_tokens(void)
         bool ready = open_window(&a, err, sizeof(err)) && prepare_session(&a);
         CHECK("Beta15 token fixture starts", ready);
         if (ready) {
-            start_session(&a);
+            start_session(&a, NULL);
             settle(&a);
             check_beta15_token_navigation(&a, &n);
         }
@@ -4721,7 +4870,7 @@ static bool zw_backup_test_connect(struct app *a, struct node *n, const struct c
     n->opt.height = 720;
     char err[64];
     if (!open_window(a, err, sizeof(err)) || !prepare_session(a)) return false;
-    start_session(a);
+    start_session(a, NULL);
     zw_send_open_store(a->model.send, n->dir);
     a->running = true;
     settle(a);
@@ -5310,6 +5459,7 @@ int test_z23wallet(void)
     test_status_refresh_menu();
     test_submitted_status_menu();
     test_goldens();
+    test_view_cache();
     test_app_review_handover();
     test_receive_reconnect();
     test_app_activity_refresh();

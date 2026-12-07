@@ -40,8 +40,7 @@ static void chart_contents(struct gui_tree *t, const struct zw_model *m)
     gui_box(t, NULL, GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GAP, 8);
     gui_button(t, "node_chart_sample", GS_BUTTON_SECONDARY, "Cycle samples", "node.chart.sample");
-    gui_text_bind(t, "node_chart_value", GS_MUTED, "adv.sample");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_bind_wrap(t, "node_chart_value", GS_MUTED, "adv.sample");
     gui_end(t);
 }
 

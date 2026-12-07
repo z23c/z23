@@ -23,7 +23,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "platform/private_file.h"
 #include "zw_send.h"
 
 #if defined(_WIN32)
@@ -71,13 +73,8 @@ void zw_send_endpoint_identity(const struct zw_model *m, char out[65])
     out[0] = 0;
     if (n < 0 || (size_t)n >= sizeof(input)) return;
     uint8_t hash[32];
-    static const char hex[] = "0123456789abcdef";
     zw_sha256((const uint8_t *)input, (size_t)n, hash);
-    for (size_t i = 0; i < sizeof(hash); i++) {
-        out[2 * i] = hex[hash[i] >> 4];
-        out[2 * i + 1] = hex[hash[i] & 15];
-    }
-    out[64] = 0;
+    zcl_hex_encode(hash, sizeof(hash), out);
 }
 
 void zw_send_node_identity(const struct zw_model *m, char *out, size_t cap)
@@ -94,7 +91,7 @@ bool zw_send_store_path(const char *dir, const char *identity, char *out, size_t
     char hex[17];
     if (!dir || !dir[0]) { out[0] = 0; return false; }
     zw_sha256((const uint8_t *)identity, strlen(identity), h);
-    for (size_t i = 0; i < 8; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    zcl_hex_encode(h, 8, hex);
     int n = snprintf(out, cap, "%s/" STORE_PREFIX "%s.txt", dir, hex);
     if (n <= 0 || (size_t)n >= cap) { out[0] = 0; return false; }
     return true;
@@ -500,22 +497,23 @@ void zw_send_other_records(const char *dir, const char *this_path, char *out, si
 #endif
 }
 
-static bool fee_preference_path(const struct zw_send *s, char path[ZW_PATH])
+static bool store_path(const char *dir, const char *file, char path[ZW_PATH])
 {
-    int n = snprintf(path, ZW_PATH, "%s/allow-custom-fees", s->store_dir);
-    return s->store_dir[0] && n > 0 && n < ZW_PATH;
+    if (!*dir) return false;
+    int n = snprintf(path, ZW_PATH, "%s/%s", dir, file);
+    return n > 0 && n < ZW_PATH;
 }
 
 static bool read_custom_fees(const struct zw_send *s)
 {
     char path[ZW_PATH];
-    FILE *f = fee_preference_path(s, path) ? zw_fopen_read(path) : NULL;
+    FILE *f = store_path(s->store_dir, "allow-custom-fees", path) ? zw_fopen_read(path) : NULL;
     if (!f) return false;
     bool enabled = fgetc(f) == '1' && fgetc(f) == EOF && !ferror(f);
     return fclose(f) == 0 && enabled;
 }
 
-static bool zw_backup_write_state(const char *path, const char *text)
+static bool zw_private_write(const char *path, const char *text)
 {
     char tmp[ZW_PATH + 32];
 #if defined(_WIN32)
@@ -525,10 +523,11 @@ static bool zw_backup_write_state(const char *path, const char *text)
 #endif
     snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", path, pid);
     make_parents(path);
-    FILE *f = open_private_new(tmp);
-    if (!f) return false;
-    bool ok = fputs(text, f) != EOF && fflush(f) == 0 && sync_file(f);
-    ok = fclose(f) == 0 && ok;
+    struct platform_private_file f;
+    platform_private_file_init(&f);
+    if (!platform_private_file_create(tmp, &f)) return false;
+    bool ok = platform_private_file_write_at(&f, text, strlen(text), 0) && platform_private_file_flush(&f);
+    platform_private_file_close(&f);
     if (!ok || !replace_file(tmp, path)) { remove_file(tmp); return false; }
     return true;
 }
@@ -536,22 +535,16 @@ static bool zw_backup_write_state(const char *path, const char *text)
 bool zw_send_set_custom_fees(struct zw_send *s, bool enabled)
 {
     char path[ZW_PATH];
-    if (!fee_preference_path(s, path) || !zw_backup_write_state(path, enabled ? "1" : "0")) return false;
+    if (!store_path(s->store_dir, "allow-custom-fees", path) || !zw_private_write(path, enabled ? "1" : "0")) return false;
     s->form.explicit_fee = enabled;
     return true;
-}
-
-static bool zw_backup_state_path(const char *dir, char path[ZW_PATH])
-{
-    int n = snprintf(path, ZW_PATH, "%s/written-phrase.txt", dir);
-    return *dir && n > 0 && n < ZW_PATH;
 }
 
 bool zw_backup_read_written(const char *dir, const char *fingerprint)
 {
     if (!zw_backup_fingerprint(fingerprint)) return false;
     char path[ZW_PATH], text[65];
-    FILE *f = zw_backup_state_path(dir, path) ? zw_fopen_read(path) : NULL;
+    FILE *f = store_path(dir, "written-phrase.txt", path) ? zw_fopen_read(path) : NULL;
     if (!f) return false;
     size_t n = fread(text, 1, sizeof(text), f);
     bool match = !ferror(f) && n == strlen(fingerprint) && !memcmp(text, fingerprint, n);
@@ -561,8 +554,98 @@ bool zw_backup_read_written(const char *dir, const char *fingerprint)
 bool zw_backup_save_written(const char *dir, const char *fingerprint)
 {
     char path[ZW_PATH];
-    return zw_backup_fingerprint(fingerprint) && zw_backup_state_path(dir, path) &&
-           zw_backup_write_state(path, fingerprint);
+    return zw_backup_fingerprint(fingerprint) && store_path(dir, "written-phrase.txt", path) &&
+           zw_private_write(path, fingerprint);
+}
+
+enum { CACHE_VERSION, CACHE_PROFILE, CACHE_BLOCKS, CACHE_TIME, CACHE_PRIVATE,
+       CACHE_PUBLIC, CACHE_PENDING, CACHE_TESTNET, CACHE_FIELDS };
+
+static const char view_cache_keys[] =
+    "v=\0profile=\0blocks=\0best_time=\0private_zat=\0transparent_zat=\0pending_zat=\0testnet=";
+
+static void view_cache_format(char text[ZW_VIEW_CACHE_CAP], const int64_t v[CACHE_FIELDS])
+{
+    const char *key = view_cache_keys;
+    size_t used = 0;
+    for (size_t i = 0; i < CACHE_FIELDS; i++) {
+        int n = snprintf(text + used, ZW_VIEW_CACHE_CAP - used, "%s%lld\n", key, (long long)v[i]);
+        if (n < 0 || (size_t)n >= ZW_VIEW_CACHE_CAP - used) { *text = 0; return; }
+        used += (size_t)n;
+        key += strlen(key) + 1;
+    }
+}
+
+static bool view_cache_parse(const char *text, size_t n, const struct zw_model *m,
+                             int64_t v[CACHE_FIELDS])
+{
+    const char *p = text, *key = view_cache_keys;
+    for (size_t i = 0; i < CACHE_FIELDS; i++) {
+        size_t len = strlen(key);
+        if (strncmp(p, key, len)) return false;
+        p += len;
+        key += len + 1;
+        if (*p < '0' || *p > '9') return false;
+        char *end;
+        errno = 0;
+        v[i] = strtoll(p, &end, 10);
+        if (errno == ERANGE || *end != '\n') return false;
+        p = end + 1;
+    }
+    return p == text + n &&
+           v[CACHE_VERSION] == 1 && v[CACHE_PROFILE] == m->requested &&
+           v[CACHE_TESTNET] == zw_profile_testnet(m->requested) &&
+           v[CACHE_PRIVATE] <= ZW_MAX_MONEY && v[CACHE_PUBLIC] <= ZW_MAX_MONEY - v[CACHE_PRIVATE] &&
+           v[CACHE_PENDING] <= ZW_MAX_MONEY;
+}
+
+void zw_view_cache_load(const char *dir, struct zw_model *m, char last[ZW_VIEW_CACHE_CAP])
+{
+    char path[ZW_PATH];
+    *last = 0;
+    FILE *f = store_path(dir, "view-cache.txt", path) ? zw_fopen_read(path) : NULL;
+    if (!f) return;
+    size_t n = fread(last, 1, ZW_VIEW_CACHE_CAP - 1, f);
+    bool complete = feof(f) && !ferror(f);
+    last[n] = 0;
+    int64_t v[CACHE_FIELDS];
+    if (fclose(f) != 0 || !complete || !view_cache_parse(last, n, m, v)) {
+        *last = 0;
+        return;
+    }
+    /* Seed the display while leaving have_chain and spend authority to RPC. */
+    m->chain.blocks = v[CACHE_BLOCKS];
+    m->chain.tiptime = v[CACHE_TIME];
+    m->testnet = v[CACHE_TESTNET] != 0;
+    m->wallet.known = true;
+    m->wallet.private_reported = v[CACHE_PRIVATE];
+    m->wallet.publicf = v[CACHE_PUBLIC];
+    m->wallet.pending = v[CACHE_PENDING];
+    m->wallet.total = v[CACHE_PRIVATE] + v[CACHE_PUBLIC];
+    m->have_wallet = m->wallet_cached = true;
+}
+
+static bool view_cache_ready(const struct zw_model *m)
+{
+    const struct zw_wallet *w = &m->wallet;
+    return m->conn == ZW_CONN_ONLINE && m->have_chain && m->have_wallet && !m->wallet_cached &&
+           w->known && w->total >= 0 && w->private_reported >= 0 &&
+           w->total - w->private_reported == w->publicf && m->chain.tiptime >= 0 &&
+           zw_view_cache_network_matches(m);
+}
+
+void zw_view_cache_save(const char *dir, const struct zw_model *m, char last[ZW_VIEW_CACHE_CAP])
+{
+    const struct zw_wallet *w = &m->wallet;
+    bool testnet = zw_profile_testnet(m->requested);
+    if (!*dir || !view_cache_ready(m)) return;
+    char text[ZW_VIEW_CACHE_CAP], path[ZW_PATH];
+    const int64_t v[CACHE_FIELDS] = {1, m->requested, m->chain.blocks, m->chain.tiptime,
+                                    w->private_reported, w->publicf, w->pending, testnet};
+    view_cache_format(text, v);
+    if (!*text || !strcmp(text, last) || !store_path(dir, "view-cache.txt", path)) return;
+    if (zw_private_write(path, text)) memcpy(last, text, strlen(text) + 1);
+    else zw_log("wallet: could not save the balance view cache");
 }
 
 void zw_send_open_store(struct zw_send *s, const char *dir)

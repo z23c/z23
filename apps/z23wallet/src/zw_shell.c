@@ -56,6 +56,18 @@ void zw_group_end(struct gui_tree *t, int inset_right, int inset_bottom)
     gui_end(t); /* group */
 }
 
+void zw_text_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *text)
+{
+    gui_text(t, id, style, text);
+    gui_flag(t, GUI_F_WRAP);
+}
+
+void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style, const char *binding)
+{
+    gui_text_bind(t, id, style, binding);
+    gui_flag(t, GUI_F_WRAP);
+}
+
 /* The shared placeholder body the three later screens start from. */
 void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, const char *body)
 {
@@ -63,8 +75,7 @@ void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, c
     snprintf(id, sizeof(id), "%s_group", prefix);
     zw_group_begin(t, id, title, 26, 17, true);
     snprintf(id, sizeof(id), "%s_soon", prefix);
-    gui_text(t, id, GS_MUTED, body);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, id, GS_MUTED, body);
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
 }
@@ -108,10 +119,8 @@ static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
     gui_dialog(t, "connection", "Wallet connection", "menu.close");
     gui_attr(t, GUI_A_W, 480);
     gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
-    gui_text(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
-    gui_flag(t, GUI_F_WRAP);
-    gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
+    zw_text_wrap(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
     if (!local) gui_button(t, "connection_local", GS_BUTTON, "Use local zclassicd wallet", "connection.local");
     if (m->requested != ZW_PROFILE_TESTNET)
         gui_button(t, "connection_testnet", GS_BUTTON, "Use public testnet", "connection.testnet");
@@ -152,8 +161,7 @@ static void shortcuts_dialog(struct gui_tree *t)
         gui_box(t, NULL, GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GAP, 4);
         gui_text(t, NULL, GS_AMOUNT, groups[i].title);
-        gui_text(t, NULL, GS_MUTED, groups[i].keys);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, NULL, GS_MUTED, groups[i].keys);
         gui_end(t);
     }
     gui_box(t, NULL, GUI_ROW, GS_BODY);
@@ -217,8 +225,7 @@ static void about_dialog(struct gui_tree *t)
 {
     gui_dialog(t, "about", "About Z23 Wallet", "about.close");
     gui_attr(t, GUI_A_W, 460);
-    gui_text(t, "about_what", GS_BODY, "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "about_what", GS_BODY, "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
     gui_text_bind(t, "about_version", GS_MUTED, "about.version");
     gui_text_bind(t, "about_node", GS_MUTED, "about.node");
     gui_box(t, "about_btns", GUI_ROW, GS_BODY);
@@ -302,8 +309,7 @@ static void network_banner(struct gui_tree *t, const struct zw_model *m)
     }
     gui_box(t, "ironwood_banner", GUI_ROW, GS_BANNER_INFO);
     gui_attr(t, GUI_A_PAD, 10);
-    gui_text(t, "ironwood_banner_text", GS_BANNER_INFO, label);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "ironwood_banner_text", GS_BANNER_INFO, label);
     gui_end(t);
 }
 
@@ -348,7 +354,9 @@ static void status_label(const struct zw_model *m, int64_t now_s, char *buf, siz
     zw_fmt_int(m->chain.blocks, h, sizeof(h));
     switch (m->conn) {
     case ZW_CONN_ONLINE: break;
-    case ZW_CONN_STARTING: snprintf(buf, cap, "Looking for your node\xE2\x80\xA6"); return;
+    case ZW_CONN_STARTING:
+        snprintf(buf, cap, "%s\xE2\x80\xA6", m->wallet_cached ? "Connecting" : "Looking for your node");
+        return;
     case ZW_CONN_WARMING: snprintf(buf, cap, "Starting node"); return;
     case ZW_CONN_NOT_FOUND: case ZW_CONN_REFUSED: snprintf(buf, cap, "No Connection"); return;
     default: snprintf(buf, cap, "Connection needs attention"); return;

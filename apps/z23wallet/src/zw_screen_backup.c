@@ -52,11 +52,10 @@ void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m)
     gui_box(t, "backup_reminder", GUI_COL, GS_CARD_AMBER);
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 8);
-    gui_text(t, "backup_reminder_text", GS_AMBER_TEXT, m->phrase->verified ?
+    zw_text_wrap(t, "backup_reminder_text", GS_AMBER_TEXT, m->phrase->verified ?
              "Some older addresses hold money that your recovery phrase doesn't cover." :
              "Write down your 24-word recovery phrase. If this computer is lost and you have no backup, "
              "your coins are gone forever.");
-    gui_flag(t, GUI_F_WRAP);
     gui_box(t, NULL, GUI_ROW, GS_BODY);
     gui_button(t, "backup_open", GS_BUTTON_AMBER, "Open Backup", "nav.backup");
     gui_end(t);
@@ -105,8 +104,7 @@ static void zw_backup_quiz(struct gui_tree *t, const struct zw_phrase_view *p)
     gui_button(t, "backup_check", GS_BUTTON_PRIMARY, "Check", "phrase.check");
     gui_end(t);
     if (p->check_error) {
-        gui_text(t, "backup_check_error", GS_WARN_TEXT, p->check_error);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "backup_check_error", GS_WARN_TEXT, p->check_error);
     }
 }
 
@@ -126,12 +124,10 @@ static void zw_backup_phrase_buttons(struct gui_tree *t, const struct zw_phrase_
 static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_phrase_view *p)
 {
     zw_group_begin(t, "backup_phrase", "Recovery phrase", 16, 14, false);
-    gui_text(t, NULL, GS_MUTED, "Write these words on paper and keep it safe. Anyone with them can spend your money.");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, NULL, GS_MUTED, "Write these words on paper and keep it safe. Anyone with them can spend your money.");
     const char *status = p->verified ? "Written down and verified" : "Not written down yet";
     if (!p->available) status = "Recovery phrase unavailable (wallet may be locked or has no HD seed)";
-    gui_text(t, "phrase_status", p->available ? (p->verified ? GS_PILL_PRIVATE : GS_PILL_PUBLIC) : GS_MUTED, status);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "phrase_status", p->available ? (p->verified ? GS_PILL_PRIVATE : GS_PILL_PUBLIC) : GS_MUTED, status);
     if (p->fingerprint[0]) {
         char fp[40];
         snprintf(fp, sizeof(fp), "Seed fingerprint: %.16s", p->fingerprint);
@@ -156,8 +152,7 @@ static void zw_backup_funded_card(struct gui_tree *t, const struct zw_model *m)
         snprintf(action, sizeof(action), "phrase.move.%u", (unsigned)i);
         gui_box(t, NULL, GUI_ROW, GS_BODY);
         gui_attr(t, GUI_A_GAP, 8);
-        gui_text(t, NULL, GS_MUTED, r->addr);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, NULL, GS_MUTED, r->addr);
         gui_attr(t, GUI_A_GROW, 1);
         gui_text(t, NULL, GS_AMOUNT_MONO, amount);
         gui_button(t, action, GS_BUTTON, "Move", action);
@@ -196,8 +191,7 @@ void zw_screen_backup_build(struct gui_tree *t, const struct zw_model *m)
     if (zw_backup_has_funds(m)) zw_backup_funded_card(t, m);
     zw_backup_restore_card(t, p);
     if (p->message[0]) {
-        gui_text(t, "backup_message", GS_BODY, p->message);
-        gui_flag(t, GUI_F_WRAP);
+        zw_text_wrap(t, "backup_message", GS_BODY, p->message);
     }
     gui_end(t);
 }
@@ -210,8 +204,7 @@ void zw_backup_dialog(struct gui_tree *t, const struct zw_model *m)
     const char *message = zw_backup_unsupported;
     if (confirm) message = "Keep existing keys and restore addresses from this 24-word phrase? This triggers a chain rescan.";
     else if (m->phrase && m->phrase->pending == ZW_PHRASE_INFO) message = "Checking recovery phrase support...";
-    gui_text(t, "backup_question", GS_BODY, message);
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_wrap(t, "backup_question", GS_BODY, message);
     gui_box(t, NULL, GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GAP, 8);
     gui_button(t, "backup_cancel", GS_BUTTON, confirm ? "Cancel" : "Close", "menu.close");

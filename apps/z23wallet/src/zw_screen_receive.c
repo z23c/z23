@@ -214,8 +214,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
         gui_attr(t, GUI_A_GROW, 1);
         gui_attr(t, GUI_A_GAP, 6);
     }
-    gui_text_bind(t, "r_note", GS_MUTED, "receive.note");
-    gui_flag(t, GUI_F_WRAP);
+    zw_text_bind_wrap(t, "r_note", GS_MUTED, "receive.note");
     gui_text_bind(t, "r_address", GS_AMOUNT_MONO, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     if (share) {
