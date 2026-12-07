@@ -12,6 +12,7 @@
  * Each case runs against a fresh mkdtemp() scratch checkout.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "devloop.h"
@@ -329,6 +330,17 @@ static bool das_retained_bytes(const char *path)
     }
     return exact && strcmp(bytes, "/* retained source */\n") == 0;
 }
+/* Root ignores mode 0000, so the read denial is injected. Windows has no
+ * euid and mode bits do not stop the owner, so the injection is always on. */
+static int das_root_read_bypass(void)
+{
+#if defined(_WIN32)
+    return 1;
+#else
+    return geteuid() == 0;
+#endif
+}
+
 static int das_refuses_unreadable(void)
 {
     int failures = 0;
@@ -337,14 +349,14 @@ static int das_refuses_unreadable(void)
     if (!das_plant_unreadable(root, path, &before))
         return 1;
     das_denied_reads = 0;
-    das_denied_path = geteuid() == 0 ? path : NULL;
+    das_denied_path = das_root_read_bypass() ? path : NULL;
     size_t n = das_scaffold_json(root, "social", "posts", body, sizeof(body));
     das_denied_path = NULL;
     DAS_CHECK("unreadable source refuses before writing",
               n > 0 && strstr(body, "\"status\":\"refused\"") &&
               strstr(body, "engine/models/src/posts.c could not be read") &&
               strstr(body, "\"written\":0") &&
-              (geteuid() != 0 || das_denied_reads == 1));
+              (!das_root_read_bypass() || das_denied_reads == 1));
     DAS_CHECK("unreadable source retains its inode and permissions",
               stat(path, &after) == 0 && before.st_dev == after.st_dev &&
               before.st_ino == after.st_ino && (after.st_mode & 0777) == 0);

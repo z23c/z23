@@ -25,6 +25,7 @@
  * seam (platform/os_proc.h).
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "util/mem_pressure.h"
 #include "platform/os_proc.h"

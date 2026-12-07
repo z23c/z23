@@ -25,6 +25,7 @@
  * supervisor's A12 fan-out loosening) is pinned here too: identity when
  * inactive, pool-scale x normal (max VH_CATCHUP_STEP_MULT) when active. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "../../../engine/jobs/src/validate_headers_internal.h"

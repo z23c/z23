@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"
@@ -11,8 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static int report(const char *name, bool ok)
 {
@@ -165,9 +168,11 @@ static bool write_file(const char *name, const char *data, size_t length)
     return fclose(f) == 0 && ok;
 }
 
-/* Drives the production argv path in a child so stdout is captured. */
+/* Drives the production argv path in a child so stdout is captured.
+ * Windows has no fork/waitpid; the classify fixtures above still run. */
 static int run_cli(const char *name, char *out, size_t cap)
 {
+#if !defined(_WIN32)
     char path[RR_TMP_MAX + 32], capture[RR_TMP_MAX + 32], flag[RR_TMP_MAX + 48];
     (void)snprintf(path, sizeof(path), "%s/%s", g_dir, name);
     (void)snprintf(capture, sizeof(capture), "%s/out.json", g_dir);
@@ -194,6 +199,12 @@ static int run_cli(const char *name, char *out, size_t cap)
     if (f)
         (void)fclose(f);
     return WEXITSTATUS(status);
+#else
+    (void)name;
+    (void)out;
+    (void)cap;
+    return -1;
+#endif
 }
 
 /* Writes `count` records climbing `slope` blocks per 45 s, drives the real

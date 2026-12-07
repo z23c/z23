@@ -2,6 +2,7 @@
  *
  * Drives zcl_reflex_hotfork_source_bundle with a stand-in dev binary. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "reflex_hotfork_source_bundle.h"

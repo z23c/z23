@@ -3,6 +3,7 @@
  * (tools/command/native_fleet_vitals_read.c) through the registered
  * dispatch: sane numbers, and nothing written to the measured home. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_fleet.h"
