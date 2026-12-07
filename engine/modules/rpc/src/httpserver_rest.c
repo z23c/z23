@@ -223,6 +223,13 @@ static bool rest_tcp_guard(struct rpc_conn *conn, const struct rest_headers *hea
     return true;
 }
 
+static bool rest_blocks_route(const char *path)
+{
+    static const char prefix[] = "/api/v1/blocks/";
+    size_t len = sizeof(prefix) - 1;
+    return path && strncmp(path, prefix, len) == 0 && !strchr(path + len, '/');
+}
+
 static bool rest_public_read(const char *path)
 {
     static const char *const exact[] = {
@@ -234,6 +241,8 @@ static bool rest_public_read(const char *path)
     static const char *const detail[] = {
         "/api/v1/commands/", "/api/v1/board/posts/", "/api/v1/work/", "/api/v1/wiki/",
     };
+    if (rest_blocks_route(path))
+        return true;
     for (size_t i = 0; i < sizeof(exact) / sizeof(*exact); i++)
         if (strcmp(path, exact[i]) == 0)
             return true;
@@ -509,6 +518,8 @@ static bool rest_get_only(const char *path)
     static const char *const paths[] = {
         RPC_HTTP_REST_EVENTS, "/api/v1/health", "/api/v1/mempool", "/api/v1/peers",
     };
+    if (rest_blocks_route(path))
+        return true;
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); i++)
         if (strcmp(path, paths[i]) == 0)
             return true;

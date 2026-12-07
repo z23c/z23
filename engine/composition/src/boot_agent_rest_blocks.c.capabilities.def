@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_agent_rest_blocks.c", CAP_NONE, "Project a public block header summary through fixed read-only RPC methods")

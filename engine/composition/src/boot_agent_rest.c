@@ -24,6 +24,8 @@ static const struct {
     {API "/health", "Read node readiness", NULL, NULL},
     {API "/mempool", "Read public mempool summary", NULL, NULL},
     {API "/peers", "Read public peer summary", NULL, NULL},
+    {API "/blocks/tip", "Read the public chain tip block header", NULL, NULL},
+    {API "/blocks/{id}", "Read a public block header by height or hash", NULL, "id"},
     {RPC_HTTP_REST_EVENTS, "Stream node and authorized wallet deltas", NULL, NULL},
     {BOOT_AGENT_REST_WALLET_SNAPSHOT, "Read private node and wallet snapshot", NULL, NULL},
     {API "/work", "List public work cards", NULL, NULL},
@@ -592,6 +594,8 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
     if (strcmp(req->path, API "/health") == 0)
         return boot_agent_rest_ux(req, resp);
     if (boot_agent_rest_observe(req, resp))
+        return true;
+    if (boot_agent_rest_blocks(req, resp))
         return true;
     if (boot_agent_rest_events(req, resp) || boot_agent_rest_wallet(req, resp))
         return true;
