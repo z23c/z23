@@ -57,6 +57,16 @@ static bool pbi_join(char *out, size_t cap, const char *a, const char *b)
     return n > 0 && (size_t)n < cap;
 }
 
+/* Windows has no setenv; the CRT copy is _putenv_s. */
+static int pbi_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v);
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
 static bool pbi_keys(const struct pbi_env *e, const char *public_key)
 {
     char path[PATH_MAX];
@@ -80,7 +90,7 @@ static bool pbi_env_open(struct pbi_env *e)
         !pbi_join(dot, sizeof(dot), e->home, ".z23") || mkdir(dot, 0700) != 0 ||
         !pbi_join(e->root, sizeof(e->root), dot, "plugins") || mkdir(e->root, 0700) != 0 ||
         !pbi_join(e->dist, sizeof(e->dist), e->base, "dist") ||
-        !pbi_join(key, sizeof(key), e->base, "publisher.key") || setenv("HOME", e->home, 1) != 0)
+        !pbi_join(key, sizeof(key), e->base, "publisher.key") || pbi_setenv("HOME", e->home) != 0)
         return false;
     snprintf(in, sizeof(in), "{\"key\":\"%s\"}", key);
     if (!pbi_call(zcl_native_handle_plugin_keygen, in, &r))
@@ -94,7 +104,7 @@ static bool pbi_env_open(struct pbi_env *e)
 static void pbi_env_close(struct pbi_env *e)
 {
     if (e->old_home[0])
-        (void)setenv("HOME", e->old_home, 1);
+        (void)pbi_setenv("HOME", e->old_home);
     if (e->base[0])
         (void)test_rm_rf_recursive(e->base);
 }

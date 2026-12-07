@@ -20,6 +20,25 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Windows has no setenv/unsetenv; the CRT copy is _putenv_s (empty drops). */
+static int dsl_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v);
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int dsl_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "");
+#else
+    return unsetenv(k);
+#endif
+}
+
 static int dsl_write(const char *path, const char *text)
 {
     FILE *file = fopen(path, "w");
@@ -155,9 +174,9 @@ static int dsl_line_count(const char *path)
 
 static bool dsl_linker_env(const char *root, const char *bins, const char *mode)
 {
-    if (!fixture_path_prepend(bins) || setenv("TMPDIR", root, 1) || setenv("DSL_MODE", mode, 1)) return false;
+    if (!fixture_path_prepend(bins) || dsl_setenv("TMPDIR", root) || dsl_setenv("DSL_MODE", mode)) return false;
     const char *const controls[] = {"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES", "MAKEFILES"};
-    for (size_t i = 0; i < sizeof controls / sizeof controls[0]; ++i) if (unsetenv(controls[i])) return false;
+    for (size_t i = 0; i < sizeof controls / sizeof controls[0]; ++i) if (dsl_unsetenv(controls[i])) return false;
     return true;
 }
 
@@ -171,8 +190,8 @@ static bool dsl_linker_fixture_child(const char *root, const char *bins,
         snprintf(runlog, sizeof runlog, "%s/run.log", root) >= (int)sizeof runlog ||
         snprintf(selector, sizeof selector, "%s/selector.log", root) >= (int)sizeof selector ||
         !dsl_linker_env(root, bins, mode)) return false;
-    if ((override ? setenv("ZCL_DEV_LINKER", override, 1) : unsetenv("ZCL_DEV_LINKER")) != 0) return false;
-    if (makeflags && setenv(makeflags, "-e", 1)) return false;
+    if ((override ? dsl_setenv("ZCL_DEV_LINKER", override) : dsl_unsetenv("ZCL_DEV_LINKER")) != 0) return false;
+    if (makeflags && dsl_setenv(makeflags, "-e")) return false;
     (void)unlink(selector);
     for (int i = 0; i < runs; ++i) if (zcl_depfile_scope_launch(root) != 0) return false;
     return dsl_line_count(selector) == calls && dsl_contains(log, wanted) &&
@@ -298,7 +317,7 @@ static bool dsl_selector_result(const char *root, const char *cc, const char *wa
     char script[512], output[256];
     if (snprintf(script, sizeof script, "%s/tools/dev/dev-linker-select.sh", root) >=
         (int)sizeof script) return false;
-    if (cc ? setenv("CC", cc, 1) : unsetenv("CC")) return false;
+    if (cc ? dsl_setenv("CC", cc) : dsl_unsetenv("CC")) return false;
     int fd, status = 0;
     pid_t child;
     if (!dsl_selector_start(script, &fd, &child)) return false;
@@ -365,7 +384,7 @@ static int test_depfile_scope_success(const char *root, const char *bin_dir)
         ASSERT(n > 0 && n < (int)sizeof run_log);
         ASSERT(dsl_make_ok(bin_dir, root, run_log) == 0);
         ASSERT(fixture_path_prepend(bin_dir));
-        ASSERT(setenv("TMPDIR", root, 1) == 0);
+        ASSERT(dsl_setenv("TMPDIR", root) == 0);
         ASSERT(zcl_depfile_scope_launch(NULL) == 2);
         ASSERT(zcl_depfile_scope_launch("") == 2);
         ASSERT(zcl_depfile_scope_launch(root) == 0);
@@ -392,7 +411,7 @@ static int test_depfile_scope_make_fails(const char *root, const char *bin_dir)
         ASSERT(fixture_env_save(&tmp, "TMPDIR"));
         ASSERT(dsl_make_fail(bin_dir, root) == 0);
         ASSERT(fixture_path_prepend(bin_dir));
-        ASSERT(setenv("TMPDIR", root, 1) == 0);
+        ASSERT(dsl_setenv("TMPDIR", root) == 0);
         ASSERT(zcl_depfile_scope_launch(root) == 3);
         PASS();
     } _test_next:;
@@ -463,7 +482,7 @@ static int test_depfile_scope_selector_signal(const char *root, const char *bins
         child = fork();
         ASSERT(child >= 0);
         if (!child) {
-            if (!dsl_linker_env(root, bins, "sleep") || unsetenv("ZCL_DEV_LINKER")) _exit(125);
+            if (!dsl_linker_env(root, bins, "sleep") || dsl_unsetenv("ZCL_DEV_LINKER")) _exit(125);
             _exit(zcl_depfile_scope_launch(root));
         }
         ASSERT(dsl_ready(child, ready) == 0);
@@ -497,7 +516,7 @@ static int test_depfile_scope_signal(const char *root, const char *bin_dir)
         ASSERT(n > 0 && n < (int)sizeof ready);
         ASSERT(dsl_make_sleep(bin_dir, root, ready) == 0);
         ASSERT(fixture_path_prepend(bin_dir));
-        ASSERT(setenv("TMPDIR", root, 1) == 0);
+        ASSERT(dsl_setenv("TMPDIR", root) == 0);
         pid = fork();
         ASSERT(pid >= 0);
         if (pid == 0)

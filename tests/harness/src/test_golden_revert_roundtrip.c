@@ -47,6 +47,25 @@
 #define PATH_MAX 4096
 #endif
 
+/* Windows has no setenv/unsetenv; the CRT copy is _putenv_s (empty drops). */
+static int gr_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v);
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int gr_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "");
+#else
+    return unsetenv(k);
+#endif
+}
+
 /* ── fake dev_activation ops (happy-path subset of test_dev_activation.c) ── */
 
 struct fake_ctx {
@@ -166,19 +185,19 @@ static void sandbox_enter(struct sandbox *sb, const char *tag)
         snprintf(sb->src, sizeof(sb->src), "%s", srcrel);
     const char *h = getenv("HOME");
     sb->saved_home = h ? strdup(h) : NULL;
-    setenv("HOME", sb->home, 1);
-    setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "0", 1);
+    gr_setenv("HOME", sb->home);
+    gr_setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "0");
 }
 
 static void sandbox_exit(struct sandbox *sb)
 {
     if (sb->saved_home) {
-        setenv("HOME", sb->saved_home, 1);
+        gr_setenv("HOME", sb->saved_home);
         free(sb->saved_home);
     } else {
-        unsetenv("HOME");
+        gr_unsetenv("HOME");
     }
-    unsetenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
+    gr_unsetenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
     test_rm_rf_recursive(sb->home);
     test_rm_rf_recursive(sb->src);
 }
