@@ -9,7 +9,8 @@ keys you trust. The machine does not accept work from anyone else.
 The wider contribution rules are in [Contributing](../../.github/CONTRIBUTING.md).
 Probe the host, write a private policy, then leave `z23 contrib autopilot`
 running. `z23 contrib me` is the live scorecard. `z23 contrib pause` is the
-kill switch. The public browser board is `GET /contrib`.
+kill switch. The public browser board is `GET /contrib`; the public
+dashboard is `https://z23.sh/contrib`.
 
 ## Quickstart
 
@@ -77,7 +78,8 @@ kill switch. The public browser board is `GET /contrib`.
 <!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
 
 4. Dry-run one autopilot tick, then leave it running. `fleet.contrib.autopilot`
-   reads the policy and an offline board. Omit `config`, `board_file`,
+   reads the policy and a board file: an offline snapshot or a live
+   `fleet.board.list` envelope. Omit `config`, `board_file`,
    `repo_root`, and `claimant_pubkey` and the tick uses fail-closed
    defaults: `$HOME/.config/z23/contrib-worker.json`, `<state_dir>/board.json`,
    `.`, and `Z23_CONTRIB_PUBKEY` (64 lowercase hex). An omitted `state_dir`
@@ -93,10 +95,47 @@ kill switch. The public browser board is `GET /contrib`.
    z23 contrib autopilot
    ```
 
-   `fleet.contrib.init` writes an optional user unit when `systemd_unit_out`
-   is an absolute path. The unit sets `Nice=15`, `IOSchedulingClass=idle`,
-   and `MemoryMax=4G`. `EnvironmentFile=-%h/.config/z23/contrib-env` is
-   optional. Put `Z23_CONTRIB_PUBKEY=<64-hex>` in that file, mode `0600`.
+   `fleet.contrib.init` writes an optional user unit when
+   `systemd_unit_out` is an absolute path, and a matching user timer when
+   `systemd_timer_out` is an absolute path. The unit sets `Nice=15`,
+   `IOSchedulingClass=idle`, and `MemoryMax=4G`.
+   `EnvironmentFile=-%h/.config/z23/contrib-env` is optional. Put
+   `Z23_CONTRIB_PUBKEY=<64-hex>` in that file, mode `0600`. The timer
+   fires the unit every 5 minutes: `OnBootSec=2m`, `OnUnitActiveSec=5m`,
+   `RandomizedDelaySec=60s`, and `Persistent=true`. Its `Unit=` name is
+   the written unit's basename when that ends in `.service`, otherwise
+   the standard `z23-contrib-autopilot.service`, so a timer without a
+   unit still arms the default service. The reply names
+   `systemd_unit_path` and `systemd_timer_path`, and `next_steps`
+   carries the enable line. Arm the standard pair in
+   `~/.config/systemd/user/` with one paste:
+
+   ```sh
+   systemctl --user daemon-reload && systemctl --user enable --now z23-contrib-autopilot.timer
+   ```
+
+   The board file is the offline snapshot or a live envelope. A live
+   board is the JSON reply of `fleet.board.list`: schema `zcl.result.v1`
+   with `data_schema` `zcl.fleet_board_list.v1`. A `note`, any other
+   non-contrib kind, or human prose in `text` is skipped; a text string
+   that parses as a JSON object is the post body. Malformed fields,
+   `ok` false, and an offline board with `now <= 0` fail closed. A live
+   board with no clock leaves time to the command: `z23 contrib next`
+   uses the wall clock, and the autopilot keeps its command clock. With
+   `XDG_STATE_HOME` unset, refresh the default board file from a
+   running node:
+
+   ```sh
+   z23 fleet board list --scope=public --room=contrib > "$HOME/.local/state/z23/contrib/board.json"
+   ```
+
+   In auto mode the tick keeps the preferred ready driver while it is
+   healthy. A newest `local_fail` younger than 1800 seconds cools that
+   driver and the next ready healthy driver runs the card. When every
+   ready driver is cooling, the oldest `local_fail` wins and the
+   preferred id breaks the tie. A pinned `--driver` is never replaced. A
+   missing telemetry spool counts as zero events; an unreadable spool
+   fails the tick.
 
 <!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
 <!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
@@ -109,6 +148,18 @@ kill switch. The public browser board is `GET /contrib`.
 <!-- claim: symbol-present IOSchedulingClass=idle tools/command/native_contrib_init.c # idle IO class -->
 <!-- claim: symbol-present MemoryMax=4G tools/command/native_contrib_init.c # four gigabyte cap -->
 <!-- claim: symbol-present EnvironmentFile=-%%h/.config/z23/contrib-env tools/command/native_contrib_init.c # optional pubkey file -->
+<!-- claim: symbol-present systemd_timer_out tools/command/native_contrib_init_spec.c # optional timer output path -->
+<!-- claim: symbol-present systemd_timer_path tools/command/native_contrib_init.c # timer path in the reply -->
+<!-- claim: symbol-present OnBootSec=2m tools/command/native_contrib_init.c # first tick two minutes after boot -->
+<!-- claim: symbol-present OnUnitActiveSec=5m tools/command/native_contrib_init.c # five minute tick interval -->
+<!-- claim: symbol-present RandomizedDelaySec=60s tools/command/native_contrib_init.c # timer jitter -->
+<!-- claim: symbol-present Persistent=true tools/command/native_contrib_init.c # catch up missed ticks -->
+<!-- claim: symbol-present z23-contrib-autopilot.service tools/command/native_contrib_init.c # default timer service -->
+<!-- claim: symbol-present daemon-reload tools/command/native_contrib_init.c # timer enable next step -->
+<!-- claim: symbol-present zcl_contrib_next_is_live tools/command/native_contrib_next_live.c # live board envelope detection -->
+<!-- claim: symbol-present zcl.fleet_board_list.v1 tools/command/native_contrib_next_live.c # live board data schema -->
+<!-- claim: symbol-present ap_pick_driver_from_probe tools/command/native_contrib_autopilot_pick.c # auto driver pick with cooldown -->
+<!-- claim: symbol-present AP_DRIVER_FAILOVER_COOLDOWN_S tools/command/native_contrib_autopilot_priv.h # thirty minute driver cooldown -->
 
 Check the machine, the scorecard, and the kill switch any time:
 
@@ -131,11 +182,21 @@ sentinel when it is a regular file. An absent sentinel is already resumed.
 `fleet.contrib.next` needs the policy file and a board file and formats one
 verified brief.
 
+`fleet.contrib.me` also reads the autopilot `status.json` under the state
+directory and shows its driver, mode, active card, and state. The 24h
+counters count every canonical outcome: `landed`, `submitted`,
+`driver_fail`, `local_fail`, `net_err`, `rejected`, `yielded`,
+`yielded_tie`, `preflight_caught`, and `paused`. A pause sentinel still
+wins, and a symlink status file fails closed.
+
 <!-- claim: symbol-present fleet.contrib.me engine/composition/commands/fleet.def # live volunteer scorecard -->
 <!-- claim: symbol-present fleet.contrib.stats engine/composition/commands/fleet.def # landed-commit rank -->
 <!-- claim: symbol-present fleet.contrib.pause engine/composition/commands/fleet.def # pause sentinel -->
 <!-- claim: symbol-present fleet.contrib.resume engine/composition/commands/fleet.def # clear pause sentinel -->
 <!-- claim: symbol-present fleet.contrib.next engine/composition/commands/fleet.def # one verified brief -->
+<!-- claim: symbol-present status.json tools/command/native_contrib_cli_me_status.c # live autopilot status file -->
+<!-- claim: symbol-present zcl_contrib_telemetry_outcome_kind tools/command/native_contrib_telemetry.h # canonical outcome classes -->
+<!-- claim: symbol-present yielded_tie tools/command/native_contrib_telemetry_json.c # canonical outcome names -->
 
 On a node that serves the agent API, and in the browser at `GET /contrib`
 (redirects to `GET /explorer/contrib`):
@@ -156,6 +217,17 @@ applies `event: contrib_verdict` at once. When that stream never opens,
 including on a public HTTPS node that does not serve those events, the
 page polls the three reads every 15 seconds.
 
+The page also shows a live `open_jobs` total from the jobs list. It
+refreshes on load, on the 15 second poll, and on each `contrib_verdict`
+event.
+
+A public-node operator can serve the jobs and verdicts reads from
+operator state files instead of the datadir ledgers. Set
+`Z23_CONTRIB_JOBS_FILE` or `Z23_CONTRIB_VERDICTS_FILE` to a non-empty
+path and that one regular file is read. The open refuses symlinks. An
+unset or empty value keeps the datadir, `XDG_STATE_HOME`, and `HOME`
+resolution, and the canonical `-datadir` is never touched.
+
 <!-- claim: symbol-present /api/v1/contrib/leaderboard engine/composition/src/boot_agent_rest_contrib_stats.c # public rank list -->
 <!-- claim: symbol-present /api/v1/contrib/me engine/composition/src/boot_agent_rest_contrib_stats.c # one contributor -->
 <!-- claim: symbol-present /api/v1/contrib/jobs engine/composition/src/boot_agent_rest_contrib_jobs.c # open contribution jobs -->
@@ -166,6 +238,11 @@ page polls the three reads every 15 seconds.
 <!-- claim: symbol-present textContent contexts/explorer/views/src/explorer_contrib_view.c # API strings are not inserted as HTML -->
 <!-- claim: symbol-present EventSource contexts/explorer/views/src/explorer_contrib_view.c # local agent-REST verdict stream -->
 <!-- claim: symbol-present 15000 contexts/explorer/views/src/explorer_contrib_view.c # fifteen second poll -->
+<!-- claim: symbol-present open_jobs contexts/explorer/views/src/explorer_contrib_view.c # live open-jobs KPI -->
+<!-- claim: symbol-present total_open contexts/explorer/views/src/explorer_contrib_view.c # jobs response open count -->
+<!-- claim: symbol-present Z23_CONTRIB_JOBS_FILE engine/controllers/src/api_controller_contrib.c # operator jobs file override -->
+<!-- claim: symbol-present Z23_CONTRIB_VERDICTS_FILE engine/controllers/src/api_controller_contrib.c # operator verdicts file override -->
+<!-- claim: symbol-present O_NOFOLLOW engine/controllers/src/api_controller_contrib.c # symlink-refusing open -->
 
 ## AI tools and machine size
 
