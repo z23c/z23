@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: private verdict JSONL fixture. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/dev_contrib_verdict_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Creates a private regular verdicts file under the worktree, appends JSONL, and refuses a symlink; no network or process reach")

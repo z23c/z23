@@ -5,6 +5,8 @@
 
 #include <string.h>
 
+extern int dev_contrib_verdict_cases(void);
+
 static void cq_run(const char *diff, size_t n, const char *own, size_t cap,
                    struct zcl_dev_contrib_qual_report *r)
 {
@@ -403,6 +405,7 @@ int test_dev_contrib_qualify(void)
     failures += t_nul_path();
     failures += t_hunk_marks();
     failures += t_bounds();
+    failures += dev_contrib_verdict_cases();
     if (failures == 0)
         printf("test_dev_contrib_qualify: all passed\n");
     else

@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: private verdict JSONL append. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_verdict.c", CAP_FS_READ|CAP_FS_WRITE, "Appends one verdict JSONL line to a caller-named regular file, refusing symlinks and non-files, and fsyncs the descriptor; no network or process reach")
