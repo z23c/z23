@@ -22,6 +22,7 @@
 #define REST "/api/v1"
 #define BOARD REST "/board/posts"
 #define SNAPSHOT BOOT_AGENT_REST_WALLET_SNAPSHOT
+#define STREAM RPC_HTTP_REST_EVENTS
 #define HELP REST "/commands/discover.help"
 #define UNIQUE_ID "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define MATCH_ID1 "aaaaaaaa00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -268,12 +269,18 @@ static bool rest_board(const struct json_value *params, bool help, struct json_v
     return rest_board_row(result, UNIQUE_ID) && json_push_kv_bool(result, "ok", true);
 }
 
+static atomic_bool rest_stream_delta;
+
 static bool rest_chain(const struct json_value *params, bool help, struct json_value *result)
 {
     (void)params;
     static const char chain[] = "{\"chain\":\"main\",\"blocks\":23,\"headers\":24,"
         "\"tiptime\":1796606000,\"initialblockdownload\":false,\"difficulty\":1.25}";
-    return !help && json_read(result, chain, sizeof(chain) - 1);
+    static const char changed[] = "{\"chain\":\"main\",\"blocks\":25,\"headers\":26,"
+        "\"tiptime\":1796606001,\"initialblockdownload\":false,\"difficulty\":1.25}";
+    return !help && (atomic_load(&rest_stream_delta) ?
+        json_read(result, changed, sizeof(changed) - 1) :
+        json_read(result, chain, sizeof(chain) - 1));
 }
 
 static bool rest_wallet_info(const struct json_value *params, bool help, struct json_value *result)
@@ -290,7 +297,24 @@ static bool rest_wallet_balance(const struct json_value *params, bool help, stru
     (void)params;
     static const char balance[] = "{\"private\":\"12345678.12345679\","
         "\"transparent\":\"0.00000001\"}";
-    return !help && json_read(result, balance, sizeof(balance) - 1);
+    static const char changed[] = "{\"private\":\"12345678.12345679\","
+        "\"transparent\":\"0.00000009\"}";
+    return !help && (atomic_load(&rest_stream_delta) ?
+        json_read(result, changed, sizeof(changed) - 1) :
+        json_read(result, balance, sizeof(balance) - 1));
+}
+
+static bool rest_transactions(const struct json_value *params, bool help,
+                              struct json_value *result)
+{
+    (void)params;
+    static const char changed[] = "[{\"txid\":\"" UNIQUE_ID "\",\"height\":25,"
+        "\"delta_zat\":8,\"confs\":2,\"shielded\":true},"
+        "{\"txid\":\"" MATCH_ID1 "\",\"height\":24,\"amount\":0.00000007,"
+        "\"confirmations\":3}]";
+    if (help) return false;
+    return atomic_load(&rest_stream_delta) ?
+        json_read(result, changed, sizeof(changed) - 1) : json_read(result, "[]", 2);
 }
 
 static bool rest_peer_count(const struct json_value *params, bool help, struct json_value *result)
@@ -307,8 +331,9 @@ static bool rest_snapshot_rpc_setup(struct rpc_table *table)
     const struct rpc_command wallet = {"wallet", "getwalletinfo", rest_wallet_info, true};
     const struct rpc_command balance = {"wallet", "z_gettotalbalance", rest_wallet_balance, true};
     const struct rpc_command peers = {"network", "getconnectioncount", rest_peer_count, true};
+    const struct rpc_command txs = {"wallet", "listtransactions", rest_transactions, true};
     return rpc_table_append(table, &wallet) && rpc_table_append(table, &balance) &&
-        rpc_table_append(table, &peers);
+        rpc_table_append(table, &peers) && rpc_table_append(table, &txs);
 }
 
 static bool rest_legacy(const struct json_value *params, bool help, struct json_value *result)
@@ -361,8 +386,9 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 20);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 21);
         ASSERT(strstr(client->body, "\"GET " SNAPSHOT "\""));
+        ASSERT(strstr(client->body, "\"GET " STREAM "\""));
         ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
 
         ASSERT_EQ(rest_json(client, "GET", REST "/openapi.json", NULL), 200);
@@ -374,6 +400,8 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(json_get(json_get(paths, REST "/auth/mint"), "post"));
         ASSERT(json_get(json_get(paths, REST "/auth/attenuate"), "post"));
         ASSERT(json_get(json_get(paths, SNAPSHOT), "get"));
+        ASSERT(json_get(json_get(paths, STREAM), "get"));
+        ASSERT(strstr(client->body, "\"text/event-stream\""));
         const struct json_value *post = json_get(json_get(paths, BOARD), "post");
         ASSERT(json_size(json_get(post, "parameters")) == 1);
         const struct json_value *schemes = json_get(json_get(&answer, "components"), "securitySchemes");
@@ -628,6 +656,200 @@ static const char snapshot_ready[] =
     "\"ibd\":false,\"peers\":12,\"solps\":0,\"difficulty\":1.25},"
     "\"wallet\":{\"private_zat\":1234567812345679,\"transparent_zat\":1,\"pending_zat\":3,"
     "\"tx_count\":6,\"locked\":true,\"scanned_height\":22,\"phrase_avail\":false,\"phrase_fp\":\"\"}}";
+
+/* SSE has no Content-Length. Read through a bounded marker, retaining every
+ * received byte so split headers and split event frames exercise the listener. */
+static bool rest_stream_read(struct rest_client *client, platform_socket_t fd,
+                             size_t *used, const char *marker)
+{
+    while (*used < client->capacity - 1) {
+        const char *found = strstr(client->response, marker);
+        if (found && (!strstr(marker, "event:") || strstr(found, "\n\n")))
+            return true;
+        int count = platform_socket_receive(fd, client->response + *used,
+                                            client->capacity - 1 - *used);
+        if (count <= 0) return false;
+        *used += (size_t)count;
+        client->response[*used] = '\0';
+    }
+    return false;
+}
+
+static platform_socket_t rest_stream_open(struct rest_client *client,
+                                          const char *query, const char *headers)
+{
+    platform_socket_t fd = rest_connect(client);
+    if (fd == PLATFORM_SOCKET_INVALID) return fd;
+    char request[1024];
+    int n = snprintf(request, sizeof(request),
+        "GET " STREAM "%s HTTP/1.1\r\nHost: %s\r\n%s\r\n",
+        query, client->unix_path ? "localhost" : client->ipv6 ? "[::1]" : "127.0.0.1",
+        headers ? headers : "");
+    client->response[0] = '\0';
+    if (n > 0 && (size_t)n < sizeof(request) &&
+        platform_socket_send_all(fd, request, (size_t)n)) return fd;
+    platform_socket_close(fd);
+    return PLATFORM_SOCKET_INVALID;
+}
+
+static int rest_stream_tcp(struct rest_client *client)
+{
+    int failures = 0;
+    platform_socket_t fd = PLATFORM_SOCKET_INVALID;
+    size_t used = 0;
+    TEST_CASE("Public TCP SSE contains only status and chain and rejects writes and origins") {
+        ASSERT_EQ(rest_public(client, "POST", STREAM, "{}"), 405);
+        client->host = "evil.invalid";
+        ASSERT_EQ(rest_public(client, "GET", STREAM "?max_events=2", NULL), 421);
+        client->host = NULL;
+        client->extra_headers = "Origin: https://example.invalid\r\n";
+        ASSERT_EQ(rest_public(client, "GET", STREAM "?max_events=2", NULL), 403);
+        client->extra_headers = "Sec-Fetch-Site: cross-site\r\n";
+        ASSERT_EQ(rest_public(client, "GET", STREAM "?max_events=2", NULL), 403);
+        client->extra_headers = NULL;
+        fd = rest_stream_open(client, "?max_events=2", NULL);
+        ASSERT(fd != PLATFORM_SOCKET_INVALID);
+        ASSERT(rest_stream_read(client, fd, &used, "event: chain\n"));
+        /* Bounded streams close after their final complete frame. */
+        bool closed = false;
+        while (used < client->capacity - 1) {
+            int n = platform_socket_receive(fd, client->response + used,
+                                            client->capacity - 1 - used);
+            if (n <= 0) {
+                closed = n == 0;
+                break;
+            }
+            used += (size_t)n;
+            client->response[used] = '\0';
+        }
+        ASSERT(strstr(client->response, "HTTP/1.1 200"));
+        ASSERT(strstr(client->response, "Content-Type: text/event-stream"));
+        ASSERT(strstr(client->response, "event: status\n"));
+        ASSERT(strstr(client->response, "event: chain\n"));
+        ASSERT(closed);
+        const char *event = strstr(client->response, "event: ");
+        ASSERT(event);
+        event = strstr(event + 7, "event: ");
+        ASSERT(event && !strstr(event + 7, "event: "));
+        ASSERT(!strstr(client->response, "event: wallet\n"));
+        ASSERT(!strstr(client->response, "event: tx\n"));
+        ASSERT(!strstr(client->response, "private_zat"));
+        ASSERT(!strstr(client->response, "fixture recovery"));
+    } TEST_END
+    client->extra_headers = NULL;
+    client->host = NULL;
+    if (fd != PLATFORM_SOCKET_INVALID) platform_socket_close(fd);
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int rest_stream_unix(struct rest_client *client)
+{
+    int failures = 0;
+    platform_socket_t fd = PLATFORM_SOCKET_INVALID;
+    size_t used = 0;
+    char path[108];
+    TEST_CASE("Cookie-free Unix SSE resumes IDs and emits live chain wallet and transaction deltas") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        fd = rest_stream_open(client, "", "Last-Event-ID: 41\r\n");
+        ASSERT(fd != PLATFORM_SOCKET_INVALID);
+        ASSERT(rest_stream_read(client, fd, &used, "id: 44\nevent: wallet\n"));
+        ASSERT(strstr(client->response, "id: 42\nevent: status\n"));
+        ASSERT(strstr(client->response, "id: 43\nevent: chain\n"));
+        ASSERT(strstr(client->response, "\"private_zat\":1234567812345679"));
+        atomic_store(&rest_stream_delta, true);
+        ASSERT(rest_stream_read(client, fd, &used, "event: tx\n"));
+        ASSERT(rest_stream_read(client, fd, &used, "\"delta_zat\":7"));
+        ASSERT(strstr(client->response, "\"blocks\":25"));
+        ASSERT(strstr(client->response, "\"transparent_zat\":9"));
+        ASSERT(strstr(client->response, "\"delta_zat\":8"));
+        ASSERT(strstr(client->response, "\"confs\":2"));
+        ASSERT(strstr(client->response, "\"shielded\":true"));
+        ASSERT(!strstr(client->response, "fixture recovery"));
+        ASSERT(!strstr(client->response, "fixture key"));
+    } TEST_END
+    if (fd != PLATFORM_SOCKET_INVALID) platform_socket_close(fd);
+    client->unix_path = NULL;
+    atomic_store(&rest_stream_delta, false);
+    return failures;
+}
+#endif
+
+static int rest_stream_capacity(struct rest_client *client)
+{
+    int failures = 0;
+    platform_socket_t streams[3] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID,
+                                    PLATFORM_SOCKET_INVALID};
+    platform_socket_t replacement = PLATFORM_SOCKET_INVALID;
+    TEST_CASE("Three SSE streams preserve a general worker and disconnect releases admission") {
+        for (size_t i = 0; i < 3; ++i) {
+            size_t used = 0;
+            streams[i] = rest_stream_open(client, "", NULL);
+            ASSERT(streams[i] != PLATFORM_SOCKET_INVALID);
+            ASSERT(rest_stream_read(client, streams[i], &used, "event: chain\n"));
+        }
+        ASSERT_EQ(rest_public(client, "GET", STREAM "?max_events=2", NULL), 503);
+        ASSERT(strcmp(client->body,
+            "{\"error\":\"SSE stream limit reached\",\"code\":\"SSE_LIMIT\"}") == 0);
+        ASSERT_EQ(rest_public(client, "GET", REST, NULL), 200);
+        platform_socket_close(streams[0]);
+        streams[0] = PLATFORM_SOCKET_INVALID;
+        int status = 503;
+        for (unsigned attempt = 0; attempt < 40 && status == 503; ++attempt) {
+            platform_sleep_ms(50); /* real-clock: Wait for actual socket EOF to release the worker slot. */
+            size_t used = 0;
+            replacement = rest_stream_open(client, "?max_events=2", NULL);
+            ASSERT(replacement != PLATFORM_SOCKET_INVALID);
+            ASSERT(rest_stream_read(client, replacement, &used, "\r\n\r\n"));
+            ASSERT_EQ(sscanf(client->response, "HTTP/1.1 %d", &status), 1);
+            platform_socket_close(replacement);
+            replacement = PLATFORM_SOCKET_INVALID;
+        }
+        ASSERT_EQ(status, 200);
+    } TEST_END
+    if (replacement != PLATFORM_SOCKET_INVALID) platform_socket_close(replacement);
+    for (size_t i = 0; i < 3; ++i)
+        if (streams[i] != PLATFORM_SOCKET_INVALID) platform_socket_close(streams[i]);
+    return failures;
+}
+
+static int rest_stream_stop(struct rest_client *client)
+{
+    int failures = 0;
+    platform_socket_t stream = PLATFORM_SOCKET_INVALID;
+    bool active = false;
+    for (unsigned attempt = 0; attempt < 40 && !active; ++attempt) {
+        size_t used = 0;
+        stream = rest_stream_open(client, "", NULL);
+        if (stream == PLATFORM_SOCKET_INVALID) break;
+        if (rest_stream_read(client, stream, &used, "\r\n\r\n") &&
+            strstr(client->response, "HTTP/1.1 200")) {
+            active = rest_stream_read(client, stream, &used, "event: chain\n");
+            break;
+        }
+        platform_socket_close(stream);
+        stream = PLATFORM_SOCKET_INVALID;
+        platform_sleep_ms(50); /* real-clock: Wait for actual socket teardown before opening the shutdown fixture. */
+    }
+    int64_t before = platform_time_monotonic_ms();
+    rpc_http_stop();
+    int64_t elapsed = platform_time_monotonic_ms() - before;
+    int count = -1;
+    if (stream != PLATFORM_SOCKET_INVALID) {
+        char remaining[4096];
+        do {
+            count = platform_socket_receive(stream, remaining, sizeof(remaining));
+        } while (count > 0);
+    }
+    TEST_CASE("Stopping the listener promptly interrupts an active SSE stream") {
+        ASSERT(active);
+        ASSERT(elapsed >= 0 && elapsed < 1000); /* real-clock: Bound the real server thread joins. */
+        ASSERT_EQ(count, 0);
+    } TEST_END
+    if (stream != PLATFORM_SOCKET_INVALID) platform_socket_close(stream);
+    return failures;
+}
 
 static int rest_snapshot_tcp(struct rest_client *client)
 {
@@ -892,7 +1114,9 @@ static int rest_no_cookie(struct rest_client *client, const struct rpc_table *ta
         ASSERT(rest_parse(client, &answer));
         ASSERT(rest_string(json_get(&answer, "principal"), "public"));
         failures += rest_browser_guards(client);
+        failures += rest_stream_tcp(client);
 #if !defined(_WIN32)
+        failures += rest_stream_unix(client);
         failures += rest_no_cookie_cap(client);
         failures += rest_snapshot_unix(client);
         failures += rest_snapshot_scope(client, SNAPSHOT, "operator_read", 200);
@@ -977,7 +1201,10 @@ int test_agent_rest_v1(void)
         failures += rest_board_routes(&client);
         failures += rest_contrib_routes(&client, dir);
     } TEST_END
-    if (started) rpc_http_stop();
+    if (started) {
+        failures += rest_stream_capacity(&client);
+        failures += rest_stream_stop(&client);
+    }
 #if !defined(_WIN32)
     char path[sizeof(dir) + sizeof("/api.sock")];
     snprintf(path, sizeof(path), "%s/api.sock", dir);

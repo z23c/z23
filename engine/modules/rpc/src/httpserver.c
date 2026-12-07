@@ -30,7 +30,6 @@
 #include "util/thread_registry.h"
 #include "util/thread_liveness.h"
 
-#define RPC_HTTP_WORKERS 4
 #define RPC_HTTP_FAST_WORKERS 1
 
 /* ── SINGLE-OWNER INVARIANT for accepted sockets ───────────────────

@@ -69,7 +69,20 @@ struct rpc_http_rest_request {
     uint32_t peer_pid;
     bool via_unix_socket;
     const char *unix_socket_path;
+    int64_t last_event_id;
+    int64_t capability_expires_at;
 };
+
+#define RPC_HTTP_REST_EVENTS "/api/v1/events"
+
+struct rpc_http_rest_stream {
+    void *ctx;
+    bool (*alive)(void *ctx);
+    bool (*write)(void *ctx, const char *data, size_t size);
+};
+
+typedef void (*rpc_http_rest_stream_fn)(const struct rpc_http_rest_request *req,
+                                       const struct rpc_http_rest_stream *stream);
 
 struct rpc_http_rest_response {
     int status_code;
@@ -77,6 +90,7 @@ struct rpc_http_rest_response {
     const char *content_type; /* NULL selects JSON with UTF-8. */
     char *body;               /* Ownership transfers to the HTTP worker. */
     size_t body_len;
+    rpc_http_rest_stream_fn stream; /* Synchronous SSE callback after admission. */
 };
 
 typedef bool (*rpc_http_rest_handler_fn)(

@@ -11,6 +11,7 @@
 
 #define HTTP_MAX_BODY_BYTES (10u * 1024u * 1024u)
 #define HTTP_MAX_REQUEST_HEADERS 512
+#define RPC_HTTP_WORKERS 4
 
 enum rpc_http_content_length_status {
     RPC_HTTP_LENGTH_VALID,
@@ -48,7 +49,7 @@ void rpc_http_rest_dispatch(
     struct rpc_conn *conn, const struct rpc_http_request_context *context,
     struct rpc_http_peer_key peer, const char *method, char *path,
     const char *version,
-    int tmo_slot, struct trace_span *span);
+    int *tmo_slot, struct trace_span *span);
 
 void rpc_http_request_handle(
     struct rpc_conn conn,

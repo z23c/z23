@@ -9,11 +9,16 @@
 #include "util/trace.h"
 
 #include <stdio.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #define REST_JSON "application/json; charset=utf-8"
+#define MAX_SSE_STREAMS (RPC_HTTP_WORKERS - 1)
+
+static _Atomic int rest_sse_streams;
 
 enum rest_header_flag {
     REST_AUTH = 1u << 0,
@@ -40,7 +45,17 @@ struct rest_headers {
     char host[4096];
     char origin[4096];
     char fetch_site[4096];
+    int64_t last_event_id;
 };
+
+static int64_t rest_event_id(const char *s)
+{
+    if (!*s || s[strspn(s, "0123456789")])
+        return 0;
+    errno = 0;
+    long long id = strtoll(s, NULL, 10);
+    return errno == ERANGE || id > INT64_MAX ? 0 : (int64_t)id;
+}
 
 static void rest_refuse(struct rpc_conn *conn, int status, const char *reason,
                         const char *code, const char *message)
@@ -75,6 +90,31 @@ static bool rest_key_store(struct rest_headers *headers, const char *value, size
     return true;
 }
 
+static bool rest_fields_store(struct rest_headers *headers, const char *name,
+                              const char *value, size_t len)
+{
+    const struct { const char *name; char *dest; size_t capacity; } fields[] = {
+        {"Authorization", headers->auth, sizeof(headers->auth)},
+        {"Content-Type", headers->type, sizeof(headers->type)},
+        {"X-Z23-Title", headers->title, sizeof(headers->title)},
+        {"X-Z23-Card", headers->card, sizeof(headers->card)},
+        {"Host", headers->host, sizeof(headers->host)},
+        {"Origin", headers->origin, sizeof(headers->origin)},
+        {"Sec-Fetch-Site", headers->fetch_site, sizeof(headers->fetch_site)},
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (strcasecmp(name, fields[i].name) != 0)
+            continue;
+        unsigned flag = 1u << i;
+        if (len >= fields[i].capacity || (headers->seen_fields & flag))
+            return false;
+        headers->seen_fields |= flag;
+        memcpy(fields[i].dest, value, len + 1);
+        break;
+    }
+    return true;
+}
+
 static bool rest_header_store(struct rest_headers *headers, char *line)
 {
     if (!rpc_http_field_line_valid(line))
@@ -95,30 +135,13 @@ static bool rest_header_store(struct rest_headers *headers, char *line)
     }
     if (strcasecmp(line, "Transfer-Encoding") == 0)
         return false;
-
     if (strcasecmp(line, "Idempotency-Key") == 0)
         return rest_key_store(headers, value, len);
-
-    const struct { const char *name; char *dest; size_t capacity; } fields[] = {
-        {"Authorization", headers->auth, sizeof(headers->auth)},
-        {"Content-Type", headers->type, sizeof(headers->type)},
-        {"X-Z23-Title", headers->title, sizeof(headers->title)},
-        {"X-Z23-Card", headers->card, sizeof(headers->card)},
-        {"Host", headers->host, sizeof(headers->host)},
-        {"Origin", headers->origin, sizeof(headers->origin)},
-        {"Sec-Fetch-Site", headers->fetch_site, sizeof(headers->fetch_site)},
-    };
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        if (strcasecmp(line, fields[i].name) != 0)
-            continue;
-        unsigned flag = 1u << i;
-        if (len >= fields[i].capacity || (headers->seen_fields & flag))
-            return false;
-        headers->seen_fields |= flag;
-        memcpy(fields[i].dest, value, len + 1);
-        break;
+    if (strcasecmp(line, "Last-Event-ID") == 0) {
+        headers->last_event_id = rest_event_id(value);
+        return true;
     }
-    return true;
+    return rest_fields_store(headers, line, value, len);
 }
 
 static bool rest_read_headers(struct rpc_conn *conn, struct rest_headers *headers)
@@ -199,7 +222,7 @@ static bool rest_public_read(const char *path)
     static const char *const exact[] = {
         "/api/v1", "/api/v1/", "/api/v1/openapi.json", "/api/v1/status",
         "/api/v1/commands", "/api/v1/board/posts", "/api/v1/board/status",
-        "/api/v1/work", "/api/v1/wiki",
+        "/api/v1/work", "/api/v1/wiki", RPC_HTTP_REST_EVENTS,
     };
     static const char *const detail[] = {
         "/api/v1/commands/", "/api/v1/board/posts/", "/api/v1/work/", "/api/v1/wiki/",
@@ -249,6 +272,7 @@ static bool rest_bearer(struct rpc_conn *conn,
         return false;
     }
     req->principal = RPC_REST_PRINCIPAL_ZCAP;
+    req->capability_expires_at = cap.expires_at;
     req->caps = cap.caps;
     memcpy(req->agent_id, cap.agent_id, sizeof(req->agent_id));
     memcpy(req->path_prefix, cap.path_prefix, sizeof(req->path_prefix));
@@ -339,9 +363,71 @@ static void rest_response_fallback(struct rpc_http_rest_response *resp, bool han
     resp->body_len = handled ? sizeof(failed) - 1 : sizeof(missing) - 1;
 }
 
+static bool rest_stream_alive(void *ctx)
+{
+    return rpc_http_is_running() && !rpc_conn_peer_gone(ctx);
+}
+
+static bool rest_stream_write(void *ctx, const char *data, size_t size)
+{
+    return rpc_http_is_running() && conn_write_all(ctx, data, size);
+}
+
+static bool rest_stream_reserve(void)
+{
+    int count = atomic_load(&rest_sse_streams);
+    while (count < MAX_SSE_STREAMS) {
+        if (atomic_compare_exchange_weak(&rest_sse_streams, &count, count + 1))
+            return true;
+    }
+    return false;
+}
+
+static void rest_stream_run(struct rpc_conn *conn, struct rpc_timeout_mgr *timeout,
+                            int *slot, const struct rpc_http_rest_request *req,
+                            rpc_http_rest_stream_fn run)
+{
+    if (!rest_stream_reserve()) {
+        static const char body[] = "{\"error\":\"SSE stream limit reached\",\"code\":\"SSE_LIMIT\"}";
+        rpc_conn_send_response_with_type(conn, 503, "Service Unavailable",
+                                        REST_JSON, body, sizeof(body) - 1);
+        return;
+    }
+    if (platform_socket_set_nonblocking(conn->fd, true)) {
+        rpc_timeout_unregister(timeout, *slot);
+        *slot = -1;
+        const struct rpc_http_rest_stream stream = {
+            .ctx = conn, .alive = rest_stream_alive, .write = rest_stream_write,
+        };
+        run(req, &stream);
+    } else {
+        rest_refuse(conn, 500, "Internal Server Error", "STREAM_FAILED",
+                    "Could not configure nonblocking stream");
+    }
+    atomic_fetch_sub(&rest_sse_streams, 1);
+}
+
+static void rest_send(struct rpc_conn *conn, struct rpc_http_rest_response *resp,
+                       bool handled, size_t slot)
+{
+    char *owned = resp->body;
+    size_t owned_len = resp->body_len;
+    if (!handled || !resp->body)
+        rest_response_fallback(resp, handled);
+    if (slot != SIZE_MAX)
+        rpc_http_idempotency_finish(slot, resp);
+    rpc_conn_send_response_with_type(conn, resp->status_code, resp->status_text,
+        resp->content_type ? resp->content_type : REST_JSON, resp->body, resp->body_len);
+    if (owned) {
+        memory_cleanse(owned, owned_len);
+        free(owned);
+    }
+}
+
 static void rest_invoke(struct rpc_conn *conn,
                         const struct rpc_http_request_context *context,
-                        const struct rpc_http_rest_request *req, const char *key)
+                        const struct rpc_http_rest_request *req, const char *key,
+                        int *tmo_slot)
 {
     struct rpc_http_rest_response resp = {0};
     size_t slot = SIZE_MAX;
@@ -359,18 +445,10 @@ static void rest_invoke(struct rpc_conn *conn,
     }
     bool handled = replay == 200 || (context->rest_handler &&
         context->rest_handler(req, &resp, context->rest_ctx));
-    char *owned = resp.body;
-    size_t owned_len = resp.body_len;
-    if (!handled || !resp.body)
-        rest_response_fallback(&resp, handled);
-    if (slot != SIZE_MAX)
-        rpc_http_idempotency_finish(slot, &resp);
-    rpc_conn_send_response_with_type(conn, resp.status_code, resp.status_text,
-        resp.content_type ? resp.content_type : REST_JSON, resp.body, resp.body_len);
-    if (owned) {
-        memory_cleanse(owned, owned_len);
-        free(owned);
-    }
+    if (handled && resp.stream && !resp.body && !*key)
+        rest_stream_run(conn, context->timeout, tmo_slot, req, resp.stream);
+    else
+        rest_send(conn, &resp, handled, slot);
 }
 
 static char *rest_read_body(struct rpc_conn *conn, size_t len)
@@ -392,10 +470,32 @@ static char *rest_read_body(struct rpc_conn *conn, size_t len)
     return body;
 }
 
+static void rest_dispatch_body(struct rpc_conn *conn,
+                               const struct rpc_http_request_context *context,
+                               struct rpc_http_rest_request *req,
+                               const struct rest_headers *headers,
+                               int *tmo_slot, struct trace_span *span)
+{
+    size_t len = strcmp(req->method, "POST") == 0 ? headers->length : 0;
+    char *body = len ? rest_read_body(conn, len) : NULL;
+    if (len && !body)
+        return;
+    req->body = body ? body : "";
+    req->body_len = len;
+    if (*tmo_slot >= 0)
+        rpc_timeout_set_method(context->timeout, *tmo_slot, req->path);
+    trace_attr_str(span, "method", req->path);
+    rest_invoke(conn, context, req, headers->key, tmo_slot);
+    if (body) {
+        memory_cleanse(body, len);
+        free(body);
+    }
+}
+
 void rpc_http_rest_dispatch(
     struct rpc_conn *conn, const struct rpc_http_request_context *context,
     struct rpc_http_peer_key peer, const char *method, char *path,
-    const char *version, int tmo_slot, struct trace_span *span)
+    const char *version, int *tmo_slot, struct trace_span *span)
 {
     struct rest_headers headers = {.accept_key = strcmp(method, "POST") == 0};
     bool admitted = rest_admit(conn, context, peer, method, version, &headers);
@@ -410,6 +510,11 @@ void rpc_http_rest_dispatch(
     char *query = strchr(path, '?');
     if (query)
         *query++ = '\0';
+    if (strcmp(path, RPC_HTTP_REST_EVENTS) == 0 && strcmp(method, "GET") != 0) {
+        memory_cleanse(headers.auth, sizeof(headers.auth));
+        rest_refuse(conn, 405, "Method Not Allowed", "METHOD_NOT_ALLOWED", "Use GET for this route");
+        return;
+    }
     char socket_path[RPC_HTTP_UNIX_PATH_CAP];
     (void)rpc_http_unix_socket_path(socket_path, sizeof(socket_path));
     struct rpc_http_rest_request req = {
@@ -425,26 +530,9 @@ void rpc_http_rest_dispatch(
         .peer_pid = conn->peer_pid,
         .via_unix_socket = conn->is_unix_socket,
         .unix_socket_path = socket_path,
+        .last_event_id = headers.last_event_id,
     };
-    if (!rest_authorize(conn, context, peer, &headers, &req)) {
-        memory_cleanse(headers.auth, sizeof(headers.auth));
-        return;
-    }
-    size_t len = strcmp(method, "POST") == 0 ? headers.length : 0;
-    char *body = len ? rest_read_body(conn, len) : NULL;
-    if (len && !body) {
-        memory_cleanse(headers.auth, sizeof(headers.auth));
-        return;
-    }
-    req.body = body ? body : "";
-    req.body_len = len;
-    if (tmo_slot >= 0)
-        rpc_timeout_set_method(context->timeout, tmo_slot, path);
-    trace_attr_str(span, "method", path);
-    rest_invoke(conn, context, &req, headers.key);
+    if (rest_authorize(conn, context, peer, &headers, &req))
+        rest_dispatch_body(conn, context, &req, &headers, tmo_slot, span);
     memory_cleanse(headers.auth, sizeof(headers.auth));
-    if (body) {
-        memory_cleanse(body, len);
-        free(body);
-    }
 }

@@ -13,6 +13,13 @@ bool boot_agent_rest_ux(const struct rpc_http_rest_request *req,
                         struct rpc_http_rest_response *resp);
 bool boot_agent_rest_wallet(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp);
+bool boot_agent_rest_events(const struct rpc_http_rest_request *req,
+                            struct rpc_http_rest_response *resp);
+bool boot_agent_rest_snapshot(const struct rpc_http_rest_request *req,
+                             bool include_wallet, struct json_value *out);
+bool boot_agent_rest_snapshot_rpc(const struct rpc_http_rest_request *req,
+                                 const char *method, struct json_value *out,
+                                 enum json_type type);
 bool boot_agent_rest_access(const struct rpc_http_rest_request *req,
                             struct json_value *out);
 bool boot_agent_rest_auth_required(struct rpc_http_rest_response *resp);

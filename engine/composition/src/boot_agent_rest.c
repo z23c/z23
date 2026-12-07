@@ -21,6 +21,7 @@ static const struct {
 } routes[] = {
     {API, "Discover the REST API", NULL, NULL},
     {API "/status", "Read compact node status", NULL, NULL},
+    {RPC_HTTP_REST_EVENTS, "Stream node and authorized wallet deltas", NULL, NULL},
     {BOOT_AGENT_REST_WALLET_SNAPSHOT, "Read private node and wallet snapshot", NULL, NULL},
     {API "/work", "List public work cards", NULL, NULL},
     {API "/work/{id}", "Read a public work card", NULL, "id"},
@@ -308,33 +309,42 @@ static bool openapi_post(struct json_value *op, const char *path)
     return ok;
 }
 
+static bool openapi_snapshot_security(struct json_value *op)
+{
+    static const char auth[] = "[{\"basicAuth\":[]},{\"zcap\":[]}]";
+    struct json_value security = {0};
+    bool ok = json_read(&security, auth, sizeof(auth) - 1) &&
+        json_push_kv(op, "security", &security) &&
+        json_push_kv_bool(op, "x-z23-owner-unix-socket", true) &&
+        json_push_kv_str(op, "x-z23-required-cap", "operator_read");
+    json_free(&security);
+    return ok;
+}
+
 static bool openapi_operation(struct json_value *item, const char *method,
                               const char *summary, const char *path)
 {
     static const char response[] =
         "{\"description\":\"Successful response\",\"content\":"
         "{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}";
+    static const char event_response[] =
+        "{\"description\":\"Live event stream\",\"content\":"
+        "{\"text/event-stream\":{\"schema\":{\"type\":\"string\"}}}}";
+    const char *definition = strcmp(path, RPC_HTTP_REST_EVENTS) == 0 ? event_response : response;
     bool post = strcmp(method, "post") == 0;
     bool created = post && (strcmp(path, API "/board/posts") == 0 ||
                             strcmp(path, API "/auth/mint") == 0);
     struct json_value op = {0}, responses = {0}, schema = {0};
     json_set_object(&op);
     json_set_object(&responses);
-    bool ok = json_read(&schema, response, sizeof(response) - 1) &&
+    bool ok = json_read(&schema, definition, strlen(definition)) &&
         json_push_kv(&responses, created ? "201" : "200", &schema) &&
         json_push_kv_str(&op, "summary", summary) &&
         json_push_kv(&op, "responses", &responses);
     if (ok && post)
         ok = openapi_post(&op, path);
-    if (ok && strcmp(path, BOOT_AGENT_REST_WALLET_SNAPSHOT) == 0) {
-        static const char auth[] = "[{\"basicAuth\":[]},{\"zcap\":[]}]";
-        struct json_value security = {0};
-        ok = json_read(&security, auth, sizeof(auth) - 1) &&
-            json_push_kv(&op, "security", &security) &&
-            json_push_kv_bool(&op, "x-z23-owner-unix-socket", true) &&
-            json_push_kv_str(&op, "x-z23-required-cap", "operator_read");
-        json_free(&security);
-    }
+    if (ok && strcmp(path, BOOT_AGENT_REST_WALLET_SNAPSHOT) == 0)
+        ok = openapi_snapshot_security(&op);
     if (ok)
         ok = json_push_kv(item, method, &op);
     json_free(&schema);
@@ -576,5 +586,6 @@ bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
 {
     (void)user_ctx;
     return boot_agent_rest_auth_route(req, resp) ||
-        boot_agent_rest_wallet(req, resp) || rest_dispatch(req, resp);
+        boot_agent_rest_events(req, resp) || boot_agent_rest_wallet(req, resp) ||
+        rest_dispatch(req, resp);
 }

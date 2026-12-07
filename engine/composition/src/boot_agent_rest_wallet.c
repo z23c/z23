@@ -7,8 +7,8 @@
 #include <math.h>
 #include <string.h>
 
-static bool snapshot_rpc(const struct rpc_http_rest_request *req, const char *method,
-                         struct json_value *result, enum json_type type)
+bool boot_agent_rest_snapshot_rpc(const struct rpc_http_rest_request *req, const char *method,
+                                 struct json_value *result, enum json_type type)
 {
     struct json_value params = {0};
     json_set_array(&params);
@@ -54,8 +54,8 @@ static bool snapshot_chain(const struct rpc_http_rest_request *req, struct json_
                            const struct json_value *chain, bool ibd)
 {
     struct json_value peers = {0}, rate = {0};
-    (void)snapshot_rpc(req, "getconnectioncount", &peers, JSON_INT);
-    (void)snapshot_rpc(req, "getnetworksolps", &rate, JSON_INT);
+    (void)boot_agent_rest_snapshot_rpc(req, "getconnectioncount", &peers, JSON_INT);
+    (void)boot_agent_rest_snapshot_rpc(req, "getnetworksolps", &rate, JSON_INT);
     json_set_object(out);
     bool ok = json_push_kv_str(out, "chain", json_get_str(json_get(chain, "chain"))) &&
         json_push_kv_int(out, "blocks", snapshot_count(json_get(chain, "blocks"))) &&
@@ -75,7 +75,7 @@ static bool snapshot_wallet(const struct rpc_http_rest_request *req, struct json
 {
     struct json_value balance = {0};
     bool totals = wallet->type == JSON_OBJ &&
-        snapshot_rpc(req, "z_gettotalbalance", &balance, JSON_OBJ);
+        boot_agent_rest_snapshot_rpc(req, "z_gettotalbalance", &balance, JSON_OBJ);
     int64_t transparent = totals ? snapshot_amount(&balance, "transparent") :
         snapshot_amount(wallet, "balance");
     json_set_object(out);
@@ -93,31 +93,28 @@ static bool snapshot_wallet(const struct rpc_http_rest_request *req, struct json
     return ok;
 }
 
-static bool snapshot_response(const struct rpc_http_rest_request *req,
-                              struct rpc_http_rest_response *resp)
+bool boot_agent_rest_snapshot(const struct rpc_http_rest_request *req,
+                             bool include_wallet, struct json_value *out)
 {
     struct json_value chain = {0}, wallet = {0}, status = {0};
-    struct json_value chain_view = {0}, wallet_view = {0}, out = {0};
-    bool chain_ready = snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
-    bool wallet_loaded = chain_ready && snapshot_rpc(req, "getwalletinfo", &wallet, JSON_OBJ);
+    struct json_value chain_view = {0}, wallet_view = {0};
+    bool chain_ready = boot_agent_rest_snapshot_rpc(req, "getblockchaininfo", &chain, JSON_OBJ);
+    bool serving = chain_ready && (!include_wallet ||
+        boot_agent_rest_snapshot_rpc(req, "getwalletinfo", &wallet, JSON_OBJ));
     bool ibd = !chain_ready || json_get_bool(json_get(&chain, "initialblockdownload"));
-    json_set_object(&out);
-    bool ok = snapshot_status(&status, wallet_loaded, ibd, &chain) &&
+    json_set_object(out);
+    bool ok = snapshot_status(&status, serving, ibd, &chain) &&
         snapshot_chain(req, &chain_view, &chain, ibd) &&
-        snapshot_wallet(req, &wallet_view, &wallet) &&
-        json_push_kv(&out, "status", &status) &&
-        json_push_kv(&out, "chain", &chain_view) &&
-        json_push_kv(&out, "wallet", &wallet_view);
-    resp->content_type = "application/json";
-    bool answered = ok ? boot_agent_rest_json(resp, 200, &out) :
-        boot_agent_rest_error(resp, 500, "RESPONSE_FAILED", "Could not build wallet snapshot");
-    json_free(&out);
+        json_push_kv(out, "status", &status) &&
+        json_push_kv(out, "chain", &chain_view) &&
+        (!include_wallet || (snapshot_wallet(req, &wallet_view, &wallet) &&
+                             json_push_kv(out, "wallet", &wallet_view)));
     json_free(&wallet_view);
     json_free(&chain_view);
     json_free(&status);
     json_free(&wallet);
     json_free(&chain);
-    return answered;
+    return ok;
 }
 
 bool boot_agent_rest_wallet(const struct rpc_http_rest_request *req,
@@ -131,5 +128,11 @@ bool boot_agent_rest_wallet(const struct rpc_http_rest_request *req,
         return boot_agent_rest_error(resp, 405, "METHOD_NOT_ALLOWED", "Use GET for this route");
     if (!(req->caps & RPC_REST_CAP_OPERATOR_READ))
         return boot_agent_rest_require_denied(req, resp, "operator_read");
-    return snapshot_response(req, resp);
+    struct json_value out = {0};
+    resp->content_type = "application/json";
+    bool answered = boot_agent_rest_snapshot(req, true, &out)
+        ? boot_agent_rest_json(resp, 200, &out)
+        : boot_agent_rest_error(resp, 500, "RESPONSE_FAILED", "Could not build wallet snapshot");
+    json_free(&out);
+    return answered;
 }

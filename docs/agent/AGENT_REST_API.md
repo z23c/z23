@@ -98,6 +98,34 @@ During startup or when the wallet is absent, the response carries
 `status.serving: false` and zeroed wallet fields as applicable.
 This version reports `phrase_avail: false` and an empty `phrase_fp`.
 
+## Live events
+
+`GET /api/v1/events` returns a `text/event-stream` response. Connect over the
+owner-only socket for wallet updates without cookies.
+<!-- claim: symbol-present boot_agent_rest_events engine/composition/src/boot_agent_rest_events.c # Agent REST SSE route -->
+
+```sh
+z23_curl -N "$api/events"
+curl -N 'http://127.0.0.1:8023/api/v1/events?max_events=2'
+```
+
+Public loopback TCP streams start with `status` and `chain`. The owner-only
+socket, Basic auth, and path-matched `operator_read` Bearer capabilities
+also receive `wallet` and subsequent `tx` events. The first three event
+types use the wallet snapshot field layouts. Transaction events project
+`txid`, `height`, `delta_zat`, `confs`, and `shielded` for new IDs seen in
+the recent `listtransactions` window. The current node RPC supplies
+transparent output rows.
+<!-- claim: symbol-present event_tick engine/composition/src/boot_agent_rest_events.c # snapshot deltas and optional recent history -->
+
+Each connection sends an initial snapshot, followed by changed state and
+idle keepalives. Send `Last-Event-ID` on reconnect to continue numbering
+from that ID plus one. Reconnects begin with a fresh snapshot. Use
+`max_events` to close after a bounded number of events (up to 1000).
+When three streams are active, the server returns HTTP 503 with
+`code: SSE_LIMIT`.
+<!-- claim: symbol-present rest_stream_reserve engine/modules/rpc/src/httpserver_rest.c # SSE leaves one regular HTTP worker available -->
+
 ## Work and wiki
 
 ```sh
@@ -196,7 +224,7 @@ the Unix socket. The request principal is `zcap`. The available grants are:
 | Grant | Access |
 | --- | --- |
 | `public_read` | Public discovery, status, work, board, and wiki reads |
-| `operator_read` | Wallet snapshot, private fleet board and wiki reads, and contributor status |
+| `operator_read` | Wallet snapshot and live wallet events, private fleet board and wiki reads, and contributor status |
 | `commons_write` | Board posts, contributor writes, and delegated mutating commands |
 
 Delegated generic command POSTs support `fleet.board.post` and

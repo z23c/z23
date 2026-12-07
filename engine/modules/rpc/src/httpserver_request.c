@@ -625,7 +625,7 @@ void rpc_http_request_handle(
     if (strcmp(path, "/api/v1") == 0 || strncmp(path, "/api/v1/", 8) == 0 ||
         strncmp(path, "/api/v1?", 8) == 0) {
         rpc_http_rest_dispatch(&conn, context, peer, method, path, version,
-                               tmo_slot, rpc_span);
+                               &tmo_slot, rpc_span);
         goto done;
     }
 
