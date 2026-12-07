@@ -1,7 +1,8 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
- * purpose: Stream fixed read-only node and authorized wallet deltas. */
+ * purpose: Stream fixed read-only node, wallet, and contributor verdict deltas. */
 
 #include "config/boot_agent_rest.h"
+#include "config/boot_agent_rest_contrib_sse.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/time_compat.h"
 
@@ -21,6 +22,15 @@ struct event_state {
     int64_t last_write;
     char previous[3][EVENT_DATA_CAP];
     struct json_value transactions;
+    uint64_t contrib_after;
+    char key[65];
+    bool want_contrib;
+};
+
+struct event_sel {
+    char key[65];
+    uint64_t after_seq;
+    bool contrib;
 };
 
 static bool event_active(const struct event_state *state)
@@ -194,6 +204,188 @@ static bool event_keepalive(struct event_state *state)
     return true;
 }
 
+static bool event_hex64(const char *text)
+{
+    return text && strlen(text) == 64 && strspn(text, "0123456789abcdef") == 64;
+}
+
+static bool event_u64(const char *text, uint64_t *out)
+{
+    uint64_t value = 0;
+    if (!text || !text[0])
+        return false;
+    for (size_t i = 0; text[i]; i++) {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        uint64_t digit = (uint64_t)(text[i] - '0');
+        if (value > (UINT64_MAX - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return true;
+}
+
+static int event_param_count(const char *query, const char *name)
+{
+    size_t nlen = strlen(name);
+    int count = 0;
+    while (query && *query) {
+        size_t len = strcspn(query, "&");
+        const char *eq = memchr(query, '=', len);
+        size_t klen = eq ? (size_t)(eq - query) : len;
+        if (klen == nlen && memcmp(query, name, nlen) == 0)
+            count++;
+        query += len;
+        if (*query)
+            query++;
+    }
+    return count;
+}
+
+static bool event_raw_copy(const char *query, const char *name, char *value, size_t cap)
+{
+    size_t nlen = strlen(name);
+    bool saw = false;
+    value[0] = '\0';
+    while (query && *query) {
+        size_t len = strcspn(query, "&");
+        const char *eq = memchr(query, '=', len);
+        if (eq && (size_t)(eq - query) == nlen && memcmp(query, name, nlen) == 0) {
+            size_t vlen = len - (nlen + 1);
+            if (vlen >= cap)
+                return false;
+            memcpy(value, eq + 1, vlen);
+            value[vlen] = '\0';
+            saw = true;
+        }
+        query += len;
+        if (*query)
+            query++;
+    }
+    return saw;
+}
+
+static bool event_raw_hex_key(const char *query)
+{
+    char value[80];
+    return event_raw_copy(query, "key", value, sizeof value) && event_hex64(value);
+}
+
+static bool event_raw_after(const char *query)
+{
+    char value[32];
+    uint64_t parsed = 0;
+    return event_raw_copy(query, "after_seq", value, sizeof value) &&
+        event_u64(value, &parsed);
+}
+
+static int event_kind(const struct json_value *params, struct event_sel *sel)
+{
+    const char *key = json_get_str(json_get(params, "key"));
+    const char *after = json_get_str(json_get(params, "after_seq"));
+    const char *event = json_get_str(json_get(params, "event"));
+    if (key[0] && !event_hex64(key))
+        return 3;
+    if (after[0] && !event_u64(after, &sel->after_seq))
+        return 4;
+    if (key[0]) {
+        memcpy(sel->key, key, 64);
+        sel->key[64] = '\0';
+    }
+    sel->contrib = event[0] == '\0' || strcmp(event, "contrib_verdict") == 0;
+    return 0;
+}
+
+static int event_problem(const char *query, struct event_sel *sel)
+{
+    struct json_value params = {0};
+    int problem = 0;
+    if (event_param_count(query, "key") > 1 || event_param_count(query, "after_seq") > 1)
+        problem = 1;
+    else if (boot_agent_rest_query(query, &params))
+        problem = event_kind(&params, sel);
+    else if (event_param_count(query, "after_seq") == 1 && !event_raw_after(query))
+        problem = 4;
+    else if (event_param_count(query, "key") == 1 && !event_raw_hex_key(query))
+        problem = 3;
+    json_free(&params);
+    return problem;
+}
+
+static const char *event_problem_text(int problem)
+{
+    if (problem == 1)
+        return "duplicate query parameter";
+    if (problem == 4)
+        return "after_seq must be a non-negative integer";
+    return "key must be 64 lowercase hex characters";
+}
+
+static bool event_rejected(const struct rpc_http_rest_request *req,
+                           struct rpc_http_rest_response *resp)
+{
+    struct event_sel sel = {0};
+    int problem = event_problem(req->query, &sel);
+    if (!problem)
+        return false;
+    return boot_agent_rest_error(resp, 400, "INVALID_QUERY", event_problem_text(problem));
+}
+
+static void event_load_contrib(const struct rpc_http_rest_request *req,
+                               struct event_state *state)
+{
+    struct event_sel sel = {0};
+    sel.after_seq = req->last_event_id > 0 ? (uint64_t)req->last_event_id : 0;
+    sel.contrib = true;
+    if (event_problem(req->query, &sel))
+        return;
+    memcpy(state->key, sel.key, sizeof state->key);
+    state->contrib_after = sel.after_seq;
+    state->want_contrib = sel.contrib;
+}
+
+static bool event_contrib_one(struct event_state *state,
+                              const struct boot_contrib_verdict_frame *frame)
+{
+    char data[1600];
+    char body[1800];
+    if (!boot_contrib_sse_format_data(frame, data, sizeof data))
+        return false;
+    int wrote = snprintf(body, sizeof body,
+        "id: %" PRIu64 "\nevent: contrib_verdict\ndata: %s\n\n", frame->seq, data);
+    if (wrote < 0 || (size_t)wrote >= sizeof body ||
+        !event_write(state, body, (size_t)wrote))
+        return false;
+    if (state->remaining != UINT32_MAX)
+        state->remaining--;
+    state->last_write = platform_time_monotonic_ms();
+    state->contrib_after = frame->seq;
+    return true;
+}
+
+static bool event_contrib(const struct rpc_http_rest_request *req, struct event_state *state)
+{
+    char path[1024];
+    struct boot_contrib_verdict_frame got[8];
+    size_t count = 0;
+    if (!state->want_contrib || !req->datadir || !req->datadir[0] || !state->remaining)
+        return true;
+    int wrote = snprintf(path, sizeof path, "%s/contrib/verdicts.jsonl", req->datadir);
+    if (wrote < 0 || (size_t)wrote >= sizeof path)
+        return true;
+    (void)boot_contrib_sse_poll_verdicts_file(path, NULL);
+    size_t max_out = state->remaining > 8 ? 8 : state->remaining;
+    const char *key = state->key[0] ? state->key : NULL;
+    if (!boot_contrib_sse_drain(state->contrib_after, key, got, max_out, &count))
+        return true;
+    for (size_t i = 0; i < count; i++) {
+        if (!event_contrib_one(state, &got[i]))
+            return false;
+    }
+    return true;
+}
+
 static void event_run(const struct rpc_http_rest_request *req,
                       const struct rpc_http_rest_stream *stream)
 {
@@ -210,9 +402,12 @@ static void event_run(const struct rpc_http_rest_request *req,
     };
     bool include_wallet = req->principal != RPC_REST_PRINCIPAL_PUBLIC &&
         (req->caps & RPC_REST_CAP_OPERATOR_READ);
+    event_load_contrib(req, &state);
     if (event_write(&state, headers, sizeof(headers) - 1)) {
         state.last_write = platform_time_monotonic_ms();
-        while (event_active(&state) && event_tick(req, &state, include_wallet)) {
+        while (event_active(&state)) {
+            if (!event_contrib(req, &state) || !event_tick(req, &state, include_wallet))
+                break;
             if (!event_active(&state) || !event_keepalive(&state))
                 break;
             platform_sleep_ms(EVENT_TICK_MS);
@@ -230,6 +425,8 @@ bool boot_agent_rest_events(const struct rpc_http_rest_request *req,
         return boot_agent_rest_error(resp, 405, "METHOD_NOT_ALLOWED", "Use GET for this route");
     if (!(req->caps & (RPC_REST_CAP_PUBLIC_READ | RPC_REST_CAP_OPERATOR_READ)))
         return boot_agent_rest_require_denied(req, resp, "public_read");
+    if (event_rejected(req, resp))
+        return true;
     resp->stream = event_run;
     return true;
 }

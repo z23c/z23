@@ -2415,6 +2415,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_rpc_auth_hardening();
     *failures += test_agent_rest_v1();
     { extern int test_agent_rest_blocks(void); *failures += test_agent_rest_blocks(); }
+    { extern int test_agent_rest_contrib_sse(void); *failures += test_agent_rest_contrib_sse(); }
     { extern int test_agent_rest_contrib_stats(void); *failures += test_agent_rest_contrib_stats(); }
     *failures += test_disk_block_io();
     *failures += test_msg_handlers();
