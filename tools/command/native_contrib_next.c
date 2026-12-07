@@ -156,17 +156,20 @@ static bool cn_reply_hit(struct zcl_command_reply *reply,
     if (!json_push_kv_int(data, "est_tokens", job->est_tokens)) return false;
     if (!json_push_kv_int(data, "lease_ttl_s", job->lease_ttl_s)) return false;
     if (!json_push_kv_str(data, "brief_prompt", brief)) return false;
-    return cn_counts_push(data, counts);
+    if (!cn_counts_push(data, counts)) return false;
+    return zcl_contrib_next_push_route(data, pick);
 }
 
 static bool cn_reply_miss(struct zcl_command_reply *reply, const char *reason,
-                          const struct cn_counts *counts)
+                          const struct cn_counts *counts,
+                          const struct cn_pick *pick)
 {
     struct json_value *data = &reply->data;
     if (!json_push_kv_str(data, "schema", "zcl.contrib_next.v1")) return false;
     if (!json_push_kv_bool(data, "selected", false)) return false;
     if (!json_push_kv_str(data, "reason", reason)) return false;
-    return cn_counts_push(data, counts);
+    if (!cn_counts_push(data, counts)) return false;
+    return zcl_contrib_next_push_route(data, pick);
 }
 
 static const char *cn_msg(const char *code)
@@ -351,8 +354,9 @@ void zcl_native_handle_fleet_contrib_next(
         return;
     }
     memset(&counts, 0, sizeof counts);
+    memset(&pick, 0, sizeof pick);
     if (args.leases >= policy.max_concurrency) {
-        if (!cn_reply_miss(reply, "at_concurrency_cap", &counts))
+        if (!cn_reply_miss(reply, "at_concurrency_cap", &counts, &pick))
             cn_fail(reply, "BAD_BOARD");
         return;
     }
@@ -362,7 +366,6 @@ void zcl_native_handle_fleet_contrib_next(
         cn_fail(reply, code);
         return;
     }
-    memset(&pick, 0, sizeof pick);
     if (zcl_contrib_next_scan(reply, &policy, posts, n, now, args.claimant,
                               &counts, &pick) < 0) {
         cn_release(&board, &bodies);
@@ -372,8 +375,9 @@ void zcl_native_handle_fleet_contrib_next(
     if (pick.set)
         code = cn_reply_hit(reply, &policy, &pick, &counts) ? NULL : "BAD_BOARD";
     else
-        code = cn_reply_miss(reply, "no_matching_open_jobs", &counts) ? NULL
-                                                                      : "BAD_BOARD";
+        code = cn_reply_miss(reply, "no_matching_open_jobs", &counts, &pick)
+                   ? NULL
+                   : "BAD_BOARD";
     cn_release(&board, &bodies);
     if (code) cn_fail(reply, code);
 }

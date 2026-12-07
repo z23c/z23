@@ -4,6 +4,7 @@
 #define ZCL_NATIVE_CONTRIB_NEXT_PRIV_H
 
 #include "base/hex.h"
+#include "command/native_contrib_area_router.h"
 #include "command/native_contrib_schema.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -38,7 +39,12 @@ struct cn_pick {
     int64_t created_at;
     char need_id[65];
     struct zcl_contrib_job job;
+    struct zcl_contrib_router_choice choice;
 };
+
+/* Additive selection_reason and routing on zcl.contrib_next.v1. */
+bool zcl_contrib_next_push_route(struct json_value *data,
+                                 const struct cn_pick *pick);
 
 static inline bool cn_hex64(const char *text)
 {

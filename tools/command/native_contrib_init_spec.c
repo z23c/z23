@@ -379,6 +379,8 @@ const char *zcl_contrib_init_fill(const struct zcl_contrib_init_spec *spec,
     memcpy(policy->handle, spec->handle, sizeof policy->handle);
     memcpy(policy->pinned_maintainers[0], spec->pin, 65);
     policy->pinned_count = 1;
+    /* A zero mask admits no difficulty. A fresh policy admits S, M and L. */
+    policy->allowed_difficulties = ZCL_CONTRIB_DIFF_BITS_ALL;
     return NULL;
 }
 
