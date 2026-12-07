@@ -5,10 +5,14 @@
 
 #include "rpc/httpserver.h"
 
+#define BOOT_AGENT_REST_WALLET_SNAPSHOT "/api/v1/wallet/snapshot"
+
 bool boot_agent_rest_handle(const struct rpc_http_rest_request *req,
                             struct rpc_http_rest_response *resp, void *user_ctx);
 bool boot_agent_rest_ux(const struct rpc_http_rest_request *req,
                         struct rpc_http_rest_response *resp);
+bool boot_agent_rest_wallet(const struct rpc_http_rest_request *req,
+                            struct rpc_http_rest_response *resp);
 bool boot_agent_rest_access(const struct rpc_http_rest_request *req,
                             struct json_value *out);
 bool boot_agent_rest_auth_required(struct rpc_http_rest_response *resp);

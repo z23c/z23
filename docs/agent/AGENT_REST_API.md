@@ -78,6 +78,26 @@ confirmation requirements still apply.
 Commands that change process-wide chain selection require a separate
 CLI process. RPC calls made by a command execute against the serving node.
 
+## Wallet snapshot
+
+`GET /api/v1/wallet/snapshot` returns a single JSON object with `status`,
+`chain`, and `wallet` for the Windows GUI and local agents.
+
+```sh
+z23_curl "$api/wallet/snapshot"
+```
+
+Use the owner-only socket, loopback Basic auth, or an `operator_read`
+Bearer capability with `path_prefix` set to `/api/v1/wallet/snapshot`
+or `/api/v1/`. Unauthenticated loopback TCP returns 401 with the socket
+hint. The route accepts GET only.
+
+Wallet amounts are integer zatoshis. `pending_zat` is the unconfirmed
+wallet balance, and `scanned_height` is the wallet's scanned-through height.
+During startup or when the wallet is absent, the response carries
+`status.serving: false` and zeroed wallet fields as applicable.
+This version reports `phrase_avail: false` and an empty `phrase_fp`.
+
 ## Work and wiki
 
 ```sh
@@ -176,7 +196,7 @@ the Unix socket. The request principal is `zcap`. The available grants are:
 | Grant | Access |
 | --- | --- |
 | `public_read` | Public discovery, status, work, board, and wiki reads |
-| `operator_read` | Private fleet board and wiki reads and contributor status |
+| `operator_read` | Wallet snapshot, private fleet board and wiki reads, and contributor status |
 | `commons_write` | Board posts, contributor writes, and delegated mutating commands |
 
 Delegated generic command POSTs support `fleet.board.post` and

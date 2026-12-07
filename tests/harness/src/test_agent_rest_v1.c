@@ -21,6 +21,7 @@
 #define FLEET_ID "eeeeeeee00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define REST "/api/v1"
 #define BOARD REST "/board/posts"
+#define SNAPSHOT BOOT_AGENT_REST_WALLET_SNAPSHOT
 #define HELP REST "/commands/discover.help"
 #define UNIQUE_ID "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define MATCH_ID1 "aaaaaaaa00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -270,8 +271,44 @@ static bool rest_board(const struct json_value *params, bool help, struct json_v
 static bool rest_chain(const struct json_value *params, bool help, struct json_value *result)
 {
     (void)params;
-    static const char chain[] = "{\"chain\":\"main\",\"blocks\":23,\"headers\":24}";
+    static const char chain[] = "{\"chain\":\"main\",\"blocks\":23,\"headers\":24,"
+        "\"tiptime\":1796606000,\"initialblockdownload\":false,\"difficulty\":1.25}";
     return !help && json_read(result, chain, sizeof(chain) - 1);
+}
+
+static bool rest_wallet_info(const struct json_value *params, bool help, struct json_value *result)
+{
+    (void)params;
+    static const char info[] = "{\"txcount\":6,\"unconfirmed_balance\":\"0.00000003\","
+        "\"lock\":{\"locked\":true},\"scan\":{\"scanned_through\":22},"
+        "\"seed\":\"fixture recovery words\",\"private_key\":\"fixture key\"}";
+    return !help && json_read(result, info, sizeof(info) - 1);
+}
+
+static bool rest_wallet_balance(const struct json_value *params, bool help, struct json_value *result)
+{
+    (void)params;
+    static const char balance[] = "{\"private\":\"12345678.12345679\","
+        "\"transparent\":\"0.00000001\"}";
+    return !help && json_read(result, balance, sizeof(balance) - 1);
+}
+
+static bool rest_peer_count(const struct json_value *params, bool help, struct json_value *result)
+{
+    (void)params;
+    if (help)
+        return false;
+    json_set_int(result, 12);
+    return true;
+}
+
+static bool rest_snapshot_rpc_setup(struct rpc_table *table)
+{
+    const struct rpc_command wallet = {"wallet", "getwalletinfo", rest_wallet_info, true};
+    const struct rpc_command balance = {"wallet", "z_gettotalbalance", rest_wallet_balance, true};
+    const struct rpc_command peers = {"network", "getconnectioncount", rest_peer_count, true};
+    return rpc_table_append(table, &wallet) && rpc_table_append(table, &balance) &&
+        rpc_table_append(table, &peers);
 }
 
 static bool rest_legacy(const struct json_value *params, bool help, struct json_value *result)
@@ -324,7 +361,8 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 19);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 20);
+        ASSERT(strstr(client->body, "\"GET " SNAPSHOT "\""));
         ASSERT(rest_string(json_get(&answer, "principal"), "legacy_cookie"));
 
         ASSERT_EQ(rest_json(client, "GET", REST "/openapi.json", NULL), 200);
@@ -335,6 +373,7 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(json_get(paths, REST "/commands"));
         ASSERT(json_get(json_get(paths, REST "/auth/mint"), "post"));
         ASSERT(json_get(json_get(paths, REST "/auth/attenuate"), "post"));
+        ASSERT(json_get(json_get(paths, SNAPSHOT), "get"));
         const struct json_value *post = json_get(json_get(paths, BOARD), "post");
         ASSERT(json_size(json_get(post, "parameters")) == 1);
         const struct json_value *schemes = json_get(json_get(&answer, "components"), "securitySchemes");
@@ -577,6 +616,108 @@ static void rest_set_bearer(struct rest_client *client, const char *token)
     snprintf(client->auth, sizeof(client->auth), "Authorization: Bearer %s\r\n", token);
 }
 
+static bool rest_snapshot_shape(struct rest_client *client, const char *expected)
+{
+    return strstr(client->response, "\r\nContent-Type: application/json\r\n") &&
+        strcmp(client->body, expected) == 0;
+}
+
+static const char snapshot_ready[] =
+    "{\"status\":{\"serving\":true,\"phase\":\"ready\",\"progress_pct\":100},"
+    "\"chain\":{\"chain\":\"main\",\"blocks\":23,\"headers\":24,\"best_time\":1796606000,"
+    "\"ibd\":false,\"peers\":12,\"solps\":0,\"difficulty\":1.25},"
+    "\"wallet\":{\"private_zat\":1234567812345679,\"transparent_zat\":1,\"pending_zat\":3,"
+    "\"tx_count\":6,\"locked\":true,\"scanned_height\":22,\"phrase_avail\":false,\"phrase_fp\":\"\"}}";
+
+static int rest_snapshot_tcp(struct rest_client *client)
+{
+    int failures = 0;
+    TEST_CASE("Wallet snapshot is private and read-only on loopback TCP") {
+        ASSERT_EQ(rest_public(client, "GET", SNAPSHOT, NULL), 401);
+        ASSERT(strstr(client->body, "<datadir>/api.sock"));
+        ASSERT(!strstr(client->body, "private_zat"));
+        ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
+        ASSERT(rest_snapshot_shape(client, snapshot_ready));
+        ASSERT_EQ(rest_json(client, "POST", SNAPSHOT, "{}"), 405);
+    } TEST_END
+    return failures;
+}
+
+static int rest_snapshot_warmup(struct rest_client *client)
+{
+    static const char expected[] =
+        "{\"status\":{\"serving\":false,\"phase\":\"starting\",\"progress_pct\":0},"
+        "\"chain\":{\"chain\":\"\",\"blocks\":0,\"headers\":0,\"best_time\":0,"
+        "\"ibd\":true,\"peers\":0,\"solps\":0,\"difficulty\":0},"
+        "\"wallet\":{\"private_zat\":0,\"transparent_zat\":0,\"pending_zat\":0,\"tx_count\":0,"
+        "\"locked\":false,\"scanned_height\":0,\"phrase_avail\":false,\"phrase_fp\":\"\"}}";
+    int failures = 0;
+    set_rpc_warmup_started("fixture warmup");
+    TEST_CASE("Wallet snapshot has a complete zeroed response during warmup") {
+        ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
+        ASSERT(rest_snapshot_shape(client, expected));
+    } TEST_END
+    set_rpc_warmup_finished();
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int rest_snapshot_unix(struct rest_client *client)
+{
+    static const char request[] = "GET " SNAPSHOT " HTTP/1.0\r\n\r\n";
+    int failures = 0;
+    platform_socket_t fd = PLATFORM_SOCKET_INVALID;
+    char path[108];
+    TEST_CASE("Wallet snapshot works over api.sock with zero headers and no cookie") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        fd = rest_connect(client);
+        ASSERT(fd != PLATFORM_SOCKET_INVALID);
+        ASSERT(platform_socket_send_all(fd, request, sizeof(request) - 1));
+        ASSERT_EQ(rest_receive(client, fd), 200);
+        ASSERT(rest_snapshot_shape(client, snapshot_ready));
+    } TEST_END
+    if (fd != PLATFORM_SOCKET_INVALID)
+        platform_socket_close(fd);
+    client->unix_path = NULL;
+    return failures;
+}
+
+static int rest_snapshot_scope(struct rest_client *client, const char *scope,
+                               const char *cap, int expected)
+{
+    int failures = 0;
+    struct json_value answer = {0};
+    char path[108], body[160], saved[sizeof(client->auth)];
+    memcpy(saved, client->auth, sizeof(saved));
+    TEST_CASE("Wallet snapshot enforces Bearer path and read authority") {
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        client->unix_path = path;
+        snprintf(body, sizeof(body), "{\"caps\":[\"%s\"],\"path_prefix\":\"%s\"}", cap, scope);
+        ASSERT_EQ(rest_public(client, "POST", AUTH_MINT, body), 201);
+        ASSERT(rest_parse(client, &answer));
+        const char *token = json_get_str(json_get(&answer, "token"));
+        ASSERT(strncmp(token, "zcap1_", 6) == 0);
+        rest_set_bearer(client, token);
+        client->unix_path = NULL;
+        ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), expected);
+        if (expected == 200) {
+            ASSERT(rest_snapshot_shape(client, snapshot_ready));
+            ASSERT_EQ(rest_json(client, "POST", SNAPSHOT, "{}"), 405);
+        } else {
+            ASSERT(strstr(client->body, "CAPABILITY_DENIED"));
+            ASSERT(!strstr(client->body, "private_zat"));
+        }
+    } TEST_END
+    client->unix_path = NULL;
+    memcpy(client->auth, saved, sizeof(saved));
+    memory_cleanse(saved, sizeof(saved));
+    json_cleanse_strings(&answer);
+    json_free(&answer);
+    return failures;
+}
+#endif
+
 static int rest_retry_routes(struct rest_client *client)
 {
     int failures = 0;
@@ -753,6 +894,11 @@ static int rest_no_cookie(struct rest_client *client, const struct rpc_table *ta
         failures += rest_browser_guards(client);
 #if !defined(_WIN32)
         failures += rest_no_cookie_cap(client);
+        failures += rest_snapshot_unix(client);
+        failures += rest_snapshot_scope(client, SNAPSHOT, "operator_read", 200);
+        failures += rest_snapshot_scope(client, REST "/", "operator_read", 200);
+        failures += rest_snapshot_scope(client, REST "/status", "operator_read", 403);
+        failures += rest_snapshot_scope(client, SNAPSHOT, "public_read", 403);
 #endif
         rpc_http_cookie_rotate();
         ASSERT(stat(path, &info) == -1 && errno == ENOENT);
@@ -802,6 +948,7 @@ int test_agent_rest_v1(void)
         ASSERT(rpc_table_append(&table, &legacy));
         const struct rpc_command chain = {"blockchain", "getblockchaininfo", rest_chain, true};
         ASSERT(rpc_table_append(&table, &chain));
+        ASSERT(rest_snapshot_rpc_setup(&table));
         set_rpc_warmup_finished();
         rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
         failures += rest_no_cookie(&client, &table, dir);
@@ -811,6 +958,8 @@ int test_agent_rest_v1(void)
         started = rpc_http_start(&table, client.port, NULL, NULL, dir);
         ASSERT(started);
         ASSERT(rest_auth(&client, dir));
+        failures += rest_snapshot_tcp(&client);
+        failures += rest_snapshot_warmup(&client);
         if (rest_ipv6_available()) {
             client.ipv6 = true;
             ASSERT_EQ(rest_public(&client, "GET", REST, NULL), 200);
