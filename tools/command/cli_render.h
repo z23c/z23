@@ -136,6 +136,14 @@ size_t zcl_cli_render_work(const struct json_value *root,
                            const struct zcl_cli_render_env *env,
                            char *out, size_t cap);
 
+/* Render fleet.objectives or fleet.goals for a human terminal. Returns 0
+ * for any other command, including fleet.objectives.brief, or when the
+ * buffer is short (caller prints the canonical JSON). */
+size_t zcl_cli_render_fleet(const struct json_value *root,
+                            const char *command_path,
+                            const struct zcl_cli_render_env *env,
+                            char *out, size_t cap);
+
 /* Render a successful result summary or return 0 for canonical JSON. */
 size_t zcl_cli_render_fallback(const struct json_value *root,
                                const char *command_path,
