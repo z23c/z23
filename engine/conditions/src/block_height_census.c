@@ -5,8 +5,10 @@
 
 #include "conditions/block_height_census.h"
 
+#include "base/safe_alloc.h"
 #include "chain/chain.h"
 #include "platform/time_compat.h"
+#include "services/block_index_loader.h"
 #include "util/log_macros.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -19,7 +21,7 @@
 
 #define CENSUS_CAP 32
 #define CENSUS_BUCKET_BATCH 128
-#define CENSUS_COLD_EXCEPTIONS 64
+#define CENSUS_COLD_EXCEPTION_MAX 65536
 #define CENSUS_HOT_TAIL 16384
 /* A census older than this is rebuilt even when nothing visible changed.
  * `nHeight` is written after map insertion and rewritten by header relinks
@@ -55,8 +57,9 @@ struct census_cold_span {
     uintptr_t hi;
     int max_height;
     size_t built_size;
-    struct block_index *exceptions[CENSUS_COLD_EXCEPTIONS];
+    struct block_index **exceptions;
     size_t n_exceptions;
+    size_t exceptions_cap;
     bool valid;
 };
 
@@ -64,12 +67,14 @@ enum census_cold_mode {
     CENSUS_COLD_INACTIVE = 0,
     CENSUS_COLD_ACTIVE,
     CENSUS_COLD_BUILD,
+    CENSUS_COLD_FLAT,
 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 #define CENSUS_SLOTS 4
 static struct census g_census[CENSUS_SLOTS];
 static struct census_cold_span g_cold;
+static struct block_index_flat_cold_span g_flat;
 static unsigned g_next_slot;
 #ifdef ZCL_TESTING
 static unsigned long g_scans;
@@ -203,6 +208,8 @@ static int census_walk_batch(struct census_walk *walk, const struct block_map *m
     }
 }
 
+static void cold_exceptions_release(void);
+
 static bool cold_in_span(uintptr_t addr)
 {
     return addr >= g_cold.lo && addr < g_cold.hi;
@@ -239,6 +246,7 @@ static enum census_cold_mode cold_start(struct main_state *ms, int height,
     size_t bound = ((size_t)max_height + 4096) * sizeof(struct block_index) * 2;
     if (span > bound || (span % sizeof(struct block_index)) != 0)
         return CENSUS_COLD_INACTIVE;
+    cold_exceptions_release();
     memset(&g_cold, 0, sizeof(g_cold));
     g_cold.map = &ms->map_block_index;
     g_cold.build_buckets = v->buckets;
@@ -252,12 +260,59 @@ static enum census_cold_mode cold_start(struct main_state *ms, int height,
     return CENSUS_COLD_BUILD;
 }
 
+static bool flat_cold_begin(struct main_state *ms, int height)
+{
+    struct block_index_flat_cold_span span;
+    if (!block_index_flat_cold_span_view(ms, &span))
+        return false; // raw-return-ok:no boot cold span, fall back to dynamic census span
+    if (!span.valid || height <= span.max_height) {
+        block_index_flat_cold_span_release(&span);
+        return false;
+    }
+    g_flat = span;
+    return true;
+}
+
 static enum census_cold_mode cold_begin(struct main_state *ms, int height,
                                         const struct census_map_view *v)
 {
+    if (flat_cold_begin(ms, height))
+        return CENSUS_COLD_FLAT;
     if (cold_query_active(ms, height, v->size))
         return CENSUS_COLD_ACTIVE;
     return cold_start(ms, height, v);
+}
+
+static void cold_exceptions_release(void)
+{
+    free(g_cold.exceptions);
+    g_cold.exceptions = NULL;
+    g_cold.n_exceptions = 0;
+    g_cold.exceptions_cap = 0;
+}
+
+static bool cold_exception_room(void)
+{
+    if (g_cold.n_exceptions < g_cold.exceptions_cap)
+        return true;
+    if (g_cold.exceptions_cap >= CENSUS_COLD_EXCEPTION_MAX)
+        return false;
+    size_t cap = g_cold.exceptions_cap ? g_cold.exceptions_cap * 2 : 64;
+    if (cap > CENSUS_COLD_EXCEPTION_MAX)
+        cap = CENSUS_COLD_EXCEPTION_MAX;
+    struct block_index **grown = zcl_realloc(
+        g_cold.exceptions, cap * sizeof(*grown), "census cold exceptions");
+    if (!grown)
+        return false;
+    g_cold.exceptions = grown;
+    g_cold.exceptions_cap = cap;
+    return true;
+}
+
+static bool cold_is_consistent(const struct block_index *p)
+{
+    return p->nHeight >= 1 && p->nHeight <= g_cold.max_height && p->pprev &&
+           (int64_t)p->nHeight == (int64_t)p->pprev->nHeight + 1;
 }
 
 static void cold_note_exception(enum census_cold_mode mode,
@@ -265,18 +320,51 @@ static void cold_note_exception(enum census_cold_mode mode,
 {
     if (mode != CENSUS_COLD_BUILD || !cold_in_span((uintptr_t)p))
         return;
-    if (p->nHeight >= 1 && p->nHeight <= g_cold.max_height && p->pprev &&
-        (int64_t)p->nHeight == (int64_t)p->pprev->nHeight + 1)
+    if (cold_is_consistent(p) ||
+        g_cold.n_exceptions > CENSUS_COLD_EXCEPTION_MAX)
         return;
-    if (g_cold.n_exceptions >= CENSUS_COLD_EXCEPTIONS) {
-        g_cold.n_exceptions = CENSUS_COLD_EXCEPTIONS + 1;
+    if (!cold_exception_room()) {
+        g_cold.n_exceptions = CENSUS_COLD_EXCEPTION_MAX + 1;
         return;
     }
     g_cold.exceptions[g_cold.n_exceptions++] = p;
 }
 
+static bool flat_is_exception(const struct block_index *p)
+{
+    size_t lo = 0;
+    size_t hi = g_flat.n_exceptions;
+    struct block_index *const *ex = g_flat.exceptions;
+    uintptr_t want = (uintptr_t)p;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uintptr_t got = (uintptr_t)ex[mid];
+        if (got == want)
+            return true;
+        if (got < want)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return false;
+}
+
+static bool flat_skip(const struct block_index *p)
+{
+    uintptr_t addr = (uintptr_t)p;
+    if (!g_flat.valid || addr < g_flat.lo || addr >= g_flat.hi ||
+        flat_is_exception(p))
+        return false;
+#ifdef ZCL_TESTING
+    g_cold_skips++;
+#endif
+    return true;
+}
+
 static bool cold_skip(enum census_cold_mode mode, const struct block_index *p)
 {
+    if (mode == CENSUS_COLD_FLAT)
+        return flat_skip(p);
     if (mode != CENSUS_COLD_ACTIVE || !cold_in_span((uintptr_t)p))
         return false;
     for (size_t i = 0; i < g_cold.n_exceptions; i++)
@@ -291,6 +379,10 @@ static bool cold_skip(enum census_cold_mode mode, const struct block_index *p)
 static void cold_finish(const struct block_map *map, enum census_cold_mode mode,
                         bool complete)
 {
+    if (mode == CENSUS_COLD_FLAT) {
+        block_index_flat_cold_span_release(&g_flat);
+        return;
+    }
     if (mode != CENSUS_COLD_BUILD)
         return;
     struct census_map_view v_after;
@@ -300,7 +392,7 @@ static void cold_finish(const struct block_map *map, enum census_cold_mode mode,
         census_map_view_read(map, &v_after) &&
         v_after.buckets == g_cold.build_buckets &&
         v_after.capacity == g_cold.build_capacity &&
-        g_cold.n_exceptions <= CENSUS_COLD_EXCEPTIONS;
+        g_cold.n_exceptions <= CENSUS_COLD_EXCEPTION_MAX;
     g_cold.valid = stable;
 }
 
@@ -610,6 +702,7 @@ void block_height_census_test_reset(void)
     g_test_hot_tail = CENSUS_HOT_TAIL;
     for (int i = 0; i < CENSUS_SLOTS; i++)
         g_census[i].valid = false;
+    cold_exceptions_release();
     memset(&g_cold, 0, sizeof(g_cold));
     g_scans = 0;
     g_cold_skips = 0;

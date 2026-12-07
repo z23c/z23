@@ -10,6 +10,7 @@
 
 #include "conditions/block_height_census.h"
 #include "conditions/have_data_unreadable.h"
+#include "services/block_index_loader.h"
 #include "config/boot_background_workers.h"
 #include "config/boot_internal.h"
 #include "core/arith_uint256.h"
@@ -333,6 +334,7 @@ static int bhc_case_sparse_batches(void)
 }
 
 static int bhc_case_protected_cold_span(void);
+static int bhc_case_boot_scan(void);
 
 int test_block_height_census(void)
 {
@@ -345,7 +347,74 @@ int test_block_height_census(void)
     failures += bhc_case_expiry_rescans();
     failures += bhc_case_batch_lock_refusal();
     failures += bhc_case_sparse_batches();
+    failures += bhc_case_boot_scan();
     failures += bhc_case_protected_cold_span();
+    return failures;
+}
+
+static void bhc_seal_entry(struct block_index *bi, int height,
+                           struct block_index *prev, uint32_t tag)
+{
+    block_index_init(bi);
+    bi->nHeight = height;
+    bi->pprev = prev;
+    bi->nStatus = BLOCK_VALID_TREE;
+    bi->hashBlock.data[0] = (uint8_t)tag;
+    bi->hashBlock.data[1] = (uint8_t)(tag >> 8);
+    bi->hashBlock.data[2] = (uint8_t)(tag >> 16);
+    bi->hashBlock.data[3] = (uint8_t)(tag >> 24);
+    bi->hashBlock.data[4] = (uint8_t)height;
+    bi->hashBlock.data[5] = (uint8_t)((unsigned)height >> 8);
+    bi->phashBlock = &bi->hashBlock;
+}
+
+static bool bhc_map_put(struct main_state *ms, struct block_index *bi)
+{
+    return block_map_insert(&ms->map_block_index, &bi->hashBlock, bi);
+}
+
+/* The production scanner, on a tiny arena, with the hot window overridden
+ * so the cold prefix is the first 14 of 16 rows. */
+static int bhc_case_boot_scan(void)
+{
+    int failures = 0;
+    struct main_state ms;
+    main_state_init(&ms);
+    enum { N = 16, EXC = 6, HOT = 2 };
+    struct block_index rows[N];
+    struct block_index *prev = NULL;
+    bool inserted = true;
+    for (int i = 0; i < N; i++) {
+        int h = 0;
+        struct block_index *parent = NULL;
+        if (i >= EXC) {
+            h = i - EXC + 1;
+            parent = (i == EXC) ? &rows[0] : prev;
+            prev = &rows[i];
+        }
+        bhc_seal_entry(&rows[i], h, parent, (uint32_t)i + 1);
+        inserted = inserted && bhc_map_put(&ms, &rows[i]);
+    }
+    size_t bytes = (size_t)N * sizeof(rows[0]);
+    size_t window = (size_t)HOT * sizeof(rows[0]);
+    block_index_flat_cold_span_test_set_window(window);
+    block_index_flat_cold_span_build(&ms, rows, bytes);
+    struct block_index_flat_cold_span span;
+    bool viewed = block_index_flat_cold_span_view(&ms, &span);
+    size_t cold_count = (bytes - window) / sizeof(rows[0]);
+    bool ex_ok = viewed && span.valid && span.n_exceptions == EXC &&
+                 span.lo == (uintptr_t)rows &&
+                 span.hi == (uintptr_t)&rows[cold_count] &&
+                 span.max_height == (N - HOT) - EXC;
+    for (size_t i = 0; ex_ok && i < EXC; i++)
+        ex_ok = span.exceptions[i] == &rows[i];
+    /* Reset while holding the view to verify refcounted lifetime across reload. */
+    block_index_flat_cold_span_test_reset();
+    for (size_t i = 0; ex_ok && i < EXC; i++)
+        ex_ok = span.exceptions[i] == &rows[i];
+    block_index_flat_cold_span_release(&span);
+    main_state_free(&ms);
+    BHC_CHECK("boot scan records every cold exception", inserted && ex_ok);
     return failures;
 }
 
@@ -770,6 +839,221 @@ static int bhc_cold_case_contested(void)
     return failures;
 }
 
+/* Anonymous arena whose cold pages can be sealed with mprotect. main_state
+ * is initialized even when the mapping fails, so destroy is always safe
+ * after open returns. */
+struct bhc_page_arena {
+    struct main_state ms;
+    struct block_index *arena;
+    size_t bytes;
+    size_t page;
+    uintptr_t protect_lo;
+    uintptr_t protect_hi;
+    bool protected;
+};
+
+struct bhc_boot_layout {
+    size_t hist0;
+    int hist_n;
+    int query;
+};
+
+static bool bhc_page_map(struct bhc_page_arena *a, size_t entries)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return false;
+    a->page = (size_t)page;
+    size_t need = entries * sizeof(struct block_index);
+    size_t pages = (need + a->page - 1) / a->page;
+    a->bytes = pages * a->page;
+    a->arena = mmap(NULL, a->bytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a->arena == MAP_FAILED) {
+        a->arena = NULL;
+        return false;
+    }
+    return true;
+}
+
+static bool bhc_page_arena_open(struct bhc_page_arena *a, size_t entries)
+{
+    memset(a, 0, sizeof(*a));
+    main_state_init(&a->ms);
+    return bhc_page_map(a, entries);
+}
+
+static void bhc_page_arena_destroy(struct bhc_page_arena *a)
+{
+    if (a->protected)
+        (void)mprotect((void *)a->protect_lo, a->protect_hi - a->protect_lo,
+                       PROT_READ | PROT_WRITE);
+    block_height_census_test_reset();
+    block_index_flat_cold_span_test_reset();
+    main_state_free(&a->ms);
+    if (a->arena)
+        (void)munmap(a->arena, a->bytes);
+}
+
+static bool bhc_protect_range(struct bhc_page_arena *a, uintptr_t lo,
+                              uintptr_t hi)
+{
+    uintptr_t mask = ~(uintptr_t)(a->page - 1);
+    a->protect_lo = (lo + a->page - 1) & mask;
+    a->protect_hi = hi & mask;
+    if (a->protect_hi <= a->protect_lo)
+        return false;
+    if (mprotect((void *)a->protect_lo, a->protect_hi - a->protect_lo,
+                 PROT_NONE) != 0)
+        return false;
+    a->protected = true;
+    return true;
+}
+
+/* 256 height-0 rows, then a page gap, then historical rows 1..hist_n.
+ * The gap keeps an exception from sharing a page with a sealed row. */
+static bool bhc_boot_open(struct bhc_page_arena *a, struct bhc_boot_layout *lay)
+{
+    memset(a, 0, sizeof(*a));
+    main_state_init(&a->ms);
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return false;
+    size_t stride = sizeof(struct block_index);
+    size_t pg = (size_t)page;
+    size_t exc_bytes = 256u * stride;
+    size_t hist_off = (exc_bytes + pg - 1) & ~(pg - 1);
+    lay->hist0 = (hist_off + stride - 1) / stride;
+    lay->hist_n = (int)(512 + (2 * pg) / stride + 2);
+    lay->query = lay->hist_n + 1;
+    size_t entries = lay->hist0 + (size_t)lay->hist_n + 2;
+    return bhc_page_map(a, entries);
+}
+
+static bool bhc_boot_fill(struct bhc_page_arena *a, size_t hist0, int hist_n,
+                          struct block_index **exc)
+{
+    bool ok = true;
+    for (int i = 0; i < 256; i++) {
+        bhc_seal_entry(&a->arena[i], 0, NULL, 0xE000u + (uint32_t)i);
+        exc[i] = &a->arena[i];
+        ok = ok && bhc_map_put(&a->ms, exc[i]);
+    }
+    struct block_index *prev = exc[0];
+    for (int h = 1; h <= hist_n; h++) {
+        struct block_index *bi = &a->arena[hist0 + (size_t)(h - 1)];
+        bhc_seal_entry(bi, h, prev, 0xC000u + (uint32_t)h);
+        prev = bi;
+        ok = ok && bhc_map_put(&a->ms, bi);
+    }
+    return ok;
+}
+
+static int bhc_cold_case_boot_many(void)
+{
+    int failures = 0;
+    struct bhc_page_arena a;
+    struct bhc_boot_layout lay;
+    if (!bhc_boot_open(&a, &lay)) {
+        BHC_CHECK("boot-span many-exception arena", false);
+        bhc_page_arena_destroy(&a);
+        return 1;
+    }
+    struct block_index *exc[256];
+    bool filled = bhc_boot_fill(&a, lay.hist0, lay.hist_n, exc);
+    uintptr_t hi = (uintptr_t)&a.arena[lay.hist0 + (size_t)lay.hist_n];
+    block_height_census_test_reset();
+    block_index_flat_cold_span_test_reset();
+    g_fake_secs = 8000;
+    block_height_census_test_set_clock(bhc_fake_clock);
+    bool armed = filled && block_index_flat_cold_span_test_set(
+        &a.ms, (uintptr_t)a.arena, hi, lay.hist_n, exc, 256);
+    bool shielded = armed &&
+        bhc_protect_range(&a, (uintptr_t)&a.arena[lay.hist0], hi);
+    unsigned long before = block_height_census_test_cold_skips();
+    struct block_index *miss =
+        block_height_find(&a.ms, lay.query, pred_any, NULL);
+    size_t each = block_height_foreach(&a.ms, lay.query, pred_any, NULL);
+    size_t range = block_height_foreach_range(
+        &a.ms, lay.query, lay.query, pred_any, NULL);
+    unsigned long mid = block_height_census_test_cold_skips();
+    a.arena[1].nHeight = lay.query;
+    g_fake_secs += 60;
+    struct block_index *hit =
+        block_height_find(&a.ms, lay.query, pred_any, NULL);
+    bool ok = shielded && miss == NULL && each == 0 && range == 0 &&
+              mid > before && hit == &a.arena[1];
+    bhc_page_arena_destroy(&a);
+    BHC_CHECK("PROT_NONE boot span skips 256 cold exceptions", ok);
+    return failures;
+}
+
+enum { BHC_DYN_EXC = 128, BHC_DYN_TIP = 512, BHC_DYN_TAIL = 64 };
+
+/* Exceptions sit in the arena between height 1 and height 2, off the
+ * pprev chain, so the dynamic span must remember every one of them. */
+static bool bhc_dyn_link(struct bhc_page_arena *a)
+{
+    size_t chain_after = (size_t)BHC_DYN_EXC + 2;
+    bhc_seal_entry(&a->arena[0], 0, NULL, 1);
+    bhc_seal_entry(&a->arena[1], 1, &a->arena[0], 2);
+    bool ok = bhc_map_put(&a->ms, &a->arena[0]) &&
+              bhc_map_put(&a->ms, &a->arena[1]);
+    for (int i = 0; i < BHC_DYN_EXC; i++) {
+        struct block_index *bi = &a->arena[2 + i];
+        bhc_seal_entry(bi, 0, NULL, 0xD000u + (uint32_t)i);
+        ok = ok && bhc_map_put(&a->ms, bi);
+    }
+    struct block_index *prev = &a->arena[1];
+    for (int h = 2; h <= BHC_DYN_TIP; h++) {
+        struct block_index *bi = &a->arena[chain_after + (size_t)(h - 2)];
+        bhc_seal_entry(bi, h, prev, 0xA000u + (uint32_t)h);
+        prev = bi;
+        ok = ok && bhc_map_put(&a->ms, bi);
+    }
+    return ok && active_chain_move_window_tip(&a->ms.chain_active, prev);
+}
+
+static int bhc_cold_case_dynamic_many(void)
+{
+    int failures = 0;
+    struct bhc_page_arena a;
+    size_t entries = (size_t)BHC_DYN_EXC + (size_t)BHC_DYN_TIP + 2;
+    block_index_flat_cold_span_test_reset();
+    if (!bhc_page_arena_open(&a, entries)) {
+        BHC_CHECK("dynamic many-exception arena", false);
+        bhc_page_arena_destroy(&a);
+        return 1;
+    }
+    bool linked = bhc_dyn_link(&a);
+    /* Reset clears the hot tail; put the short tail back before the build. */
+    block_height_census_test_reset();
+    block_height_census_test_set_hot_tail(BHC_DYN_TAIL);
+    g_fake_secs = 9000;
+    block_height_census_test_set_clock(bhc_fake_clock);
+    int query = BHC_DYN_TIP + 1;
+    bool built = linked &&
+        block_height_find(&a.ms, query, pred_any, NULL) == NULL;
+    size_t chain_after = (size_t)BHC_DYN_EXC + 2;
+    int max_h = BHC_DYN_TIP - BHC_DYN_TAIL;
+    uintptr_t p_hi = (uintptr_t)&a.arena[chain_after + (size_t)(max_h - 2)];
+    bool shielded = built &&
+        bhc_protect_range(&a, (uintptr_t)&a.arena[chain_after], p_hi);
+    g_fake_secs += 60;
+    unsigned long skips = block_height_census_test_cold_skips();
+    bool quiet = shielded &&
+        block_height_find(&a.ms, query, pred_any, NULL) == NULL &&
+        block_height_census_test_cold_skips() > skips;
+    a.arena[2].nHeight = query;
+    g_fake_secs += 60;
+    struct block_index *hit =
+        block_height_find(&a.ms, query, pred_any, NULL);
+    bool ok = quiet && hit == &a.arena[2];
+    bhc_page_arena_destroy(&a);
+    BHC_CHECK("PROT_NONE dynamic span keeps over 100 exceptions", ok);
+    return failures;
+}
+
 static int bhc_case_protected_cold_span(void)
 {
     int failures = 0;
@@ -783,6 +1067,8 @@ static int bhc_case_protected_cold_span(void)
     failures += bhc_cold_case_frontier_and_body_fetch();
     failures += bhc_cold_case_stall_scan();
     failures += bhc_cold_case_contested();
+    failures += bhc_cold_case_boot_many();
+    failures += bhc_cold_case_dynamic_many();
     return failures;
 }
 #else

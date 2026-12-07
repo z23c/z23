@@ -173,6 +173,43 @@ struct zcl_result load_block_index_flat_bounded(const char *datadir, struct main
 size_t block_index_flat_age_arena_pages(struct main_state *ms,
                                         size_t window_bytes);
 
+/* Boot-recorded cold prefix of the canonical file-backed arena. Built once
+ * while those pages are still resident, before MADV_DONTNEED. A later census
+ * of a height above max_height skips every pointer in [lo, hi) that is not
+ * in exceptions, without reading it. exceptions is sorted by address.
+ * valid is false when this process has no canonical cold prefix.
+ * Callers that receive true from block_index_flat_cold_span_view() hold a
+ * reference on the immutable snapshot and must release it via
+ * block_index_flat_cold_span_release(). */
+struct block_index_flat_cold_span {
+    uintptr_t lo;
+    uintptr_t hi;
+    int max_height;
+    struct block_index *const *exceptions;
+    size_t n_exceptions;
+    void *ref_token;
+    bool valid;
+};
+
+bool block_index_flat_cold_span_view(const struct main_state *ms,
+                                     struct block_index_flat_cold_span *out);
+void block_index_flat_cold_span_release(struct block_index_flat_cold_span *span);
+/* Drop any recorded span. The flat loader calls this before a canonical reload. */
+void block_index_flat_cold_span_clear(void);
+/* Scan arena[0, cold_count) once. cold_count is the prefix below the hot
+ * tip window. An allocation failure leaves the span invalid. */
+void block_index_flat_cold_span_build(struct main_state *ms,
+                                     struct block_index *arena,
+                                     size_t arena_bytes);
+#ifdef ZCL_TESTING
+bool block_index_flat_cold_span_test_set(struct main_state *ms,
+    uintptr_t lo, uintptr_t hi, int max_height,
+    struct block_index **exceptions, size_t n_exceptions);
+void block_index_flat_cold_span_test_reset(void);
+/* Nonzero replaces BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES for the next build. */
+void block_index_flat_cold_span_test_set_window(size_t bytes);
+#endif
+
 /* Re-age window the paced entry point below enforces: a pass runs only
  * when at least this many seconds elapsed since the last one. */
 #define BLOCK_INDEX_ARENA_REAGE_SECONDS 300

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/block_index_flat_cold_span.c", CAP_FS_WRITE, "Logs boot-time cold-span diagnostics and checked allocation failures on stderr.")

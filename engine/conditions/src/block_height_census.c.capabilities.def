@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/conditions/src/block_height_census.c", CAP_FS_WRITE, "Checked exception-list growth via zcl_realloc reports allocation failure on stderr.")

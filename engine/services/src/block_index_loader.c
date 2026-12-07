@@ -791,6 +791,9 @@ static void bil_flat_arena_register(struct main_state *ms,
     g_bil_flat_arena_bytes = bytes;
     g_bil_flat_reage_last_ms = 0;
     g_bil_flat_reage_last_height = -1;
+    /* The forward pass just touched every row. Record the cold prefix
+     * while those pages are still resident, before MADV_DONTNEED. */
+    block_index_flat_cold_span_build(ms, arena, bytes);
 }
 
 /* Windowed aging of the canonical file-backed load arena: advise
@@ -1121,6 +1124,7 @@ static struct zcl_result bil_flat_load(const char *datadir, struct main_state *m
         g_bil_flat_arena_owner = NULL;
         g_bil_flat_arena_base = NULL;
         g_bil_flat_arena_bytes = 0;
+        block_index_flat_cold_span_clear();
     }
     FILE *stream;
     size_t file_size;
