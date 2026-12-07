@@ -4774,6 +4774,8 @@ int test_cli_render(void)
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();
     failures += test_contrib_github_cards();
+    { extern int test_cli_render_contrib_ux_cases(void);
+      failures += test_cli_render_contrib_ux_cases(); }
     failures += test_bundle_handoff();
     failures += test_bundle_handoff_fallback();
     failures += test_pcn_vitals_render();

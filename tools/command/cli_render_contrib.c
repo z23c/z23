@@ -5,6 +5,7 @@
  */
 
 #include "command/cli_render.h"
+#include "command/cli_render_contrib_ux.h"
 #include "json/json.h"
 
 #include <stdarg.h>
@@ -496,7 +497,9 @@ size_t zcl_cli_render_contrib(const struct json_value *root,
 {
     struct contrib_buf b;
     int which = contrib_which(command_path);
-    if (!which || !root || !env || !env->human || !out || cap < 2)
+    if (!which)
+        return zcl_cli_render_contrib_ux(root, command_path, env, out, cap);
+    if (!root || !env || !env->human || !out || cap < 2)
         return 0;
     b.p = out;
     b.cap = cap;

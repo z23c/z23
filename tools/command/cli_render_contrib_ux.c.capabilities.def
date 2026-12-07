@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/cli_render_contrib_ux.c", CAP_NONE, "In-memory pure-ASCII volunteer cards over a caller buffer: no filesystem, clock, or process reach")
