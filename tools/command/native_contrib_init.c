@@ -214,7 +214,9 @@ static const char *ci_msg(const char *code)
         { "BAD_PIN", "pinned_maintainer must be a 64-digit lowercase hex key" },
         { "BAD_AREA", "areas must be a comma list of the eight canonical names" },
         { "BAD_MODE", "mode must be auto, patch-only-offload, or full-local" },
-        { "BAD_DRIVER", "driver must be sol, codex, grok, opencode, claude, or custom" },
+        { "BAD_DRIVER",
+          "driver must be auto, sol, codex, grok, opencode, claude, agy, "
+          "ollama, or custom" },
         { "BAD_CONCURRENCY", "max_concurrency must be an integer from 1 to 4" },
         { "BAD_DAILY", "daily_jobs_max must be an integer from 1 to 100" },
         { "BAD_TOKENS", "max_tokens must be an integer from 1000 to 500000" },

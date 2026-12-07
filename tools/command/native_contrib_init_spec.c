@@ -2,10 +2,10 @@
  * Purpose: parse contrib init inputs and build a worker policy document. */
 #include "native_contrib_init_priv.h"
 #include "native_command.h"
+#include "native_contrib_probe.h"
 
 #include "base/hex.h"
 #include "json/json.h"
-#include "platform/logical_cpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,17 +145,46 @@ static bool ci_denied(struct zcl_contrib_worker_policy *policy)
     return true;
 }
 
-static enum zcl_contrib_exec ci_auto_mode(void)
+static const char *const k_drivers[] = {
+    "sol", "codex", "grok", "opencode", "claude", "agy", "ollama", "custom"
+};
+
+/* A static literal. preferred_driver dies with the probe frame. */
+static const char *ci_canon_driver(const char *text)
 {
-    uint32_t n = platform_available_cpu_count();
-    if (n == 0 || n <= 4) return ZCL_CONTRIB_EXEC_OFFLOAD;
-    return ZCL_CONTRIB_EXEC_FULL_LOCAL;
+    size_t i;
+    if (!text || !text[0]) return NULL;
+    for (i = 0; i < sizeof k_drivers / sizeof k_drivers[0]; i++)
+        if (strcmp(k_drivers[i], text) == 0) return k_drivers[i];
+    return NULL;
 }
 
-static bool ci_mode(const char *text, enum zcl_contrib_exec *out)
+static bool ci_is_auto(const char *text)
 {
-    if (!text || strcmp(text, "auto") == 0) {
-        *out = ci_auto_mode();
+    return !text || strcmp(text, "auto") == 0;
+}
+
+static enum zcl_contrib_exec ci_probe_mode(
+    const struct zcl_contrib_probe_result *probe)
+{
+    if (probe->recommended_mode == ZCL_COMPUTE_LOCAL_VERIFY)
+        return ZCL_CONTRIB_EXEC_FULL_LOCAL;
+    return ZCL_CONTRIB_EXEC_OFFLOAD;
+}
+
+static const char *ci_probe_driver(const struct zcl_contrib_probe_result *probe)
+{
+    const char *canon = ci_canon_driver(probe->preferred_driver);
+    return canon ? canon : "codex";
+}
+
+static bool ci_mode(const char *text,
+                    const struct zcl_contrib_probe_result *probe,
+                    enum zcl_contrib_exec *out)
+{
+    if (ci_is_auto(text)) {
+        if (!probe) return false;
+        *out = ci_probe_mode(probe);
         return true;
     }
     if (strcmp(text, "patch-only-offload") == 0) {
@@ -169,22 +198,17 @@ static bool ci_mode(const char *text, enum zcl_contrib_exec *out)
     return false;
 }
 
-static bool ci_driver(const char *text, const char **out)
+static bool ci_driver(const char *text,
+                      const struct zcl_contrib_probe_result *probe,
+                      const char **out)
 {
-    static const char *const names[] = {
-        "sol", "codex", "grok", "opencode", "claude", "custom"
-    };
-    size_t i;
-    if (!text) {
-        *out = "codex";
+    if (ci_is_auto(text)) {
+        if (!probe) return false;
+        *out = ci_probe_driver(probe);
         return true;
     }
-    for (i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (strcmp(names[i], text) == 0) {
-            *out = names[i];
-            return true;
-        }
-    return false;
+    *out = ci_canon_driver(text);
+    return *out != NULL;
 }
 
 static bool ci_i64(const struct json_value *value, int64_t lo, int64_t hi,
@@ -258,15 +282,21 @@ static const char *ci_choices(const struct json_value *input,
 {
     const char *mode = NULL;
     const char *driver = NULL;
+    struct zcl_contrib_probe_result probe;
+    const struct zcl_contrib_probe_result *probed = NULL;
     const struct json_value *areas = json_get(input, "areas");
     const struct json_value *mode_v = json_get(input, "mode");
     const struct json_value *driver_v = json_get(input, "driver");
     spec->areas = NULL;
     if (areas && !ci_str(areas, &spec->areas)) return "BAD_AREA";
     if (mode_v && !ci_str(mode_v, &mode)) return "BAD_MODE";
-    if (!ci_mode(mode, &spec->mode)) return "BAD_MODE";
     if (driver_v && !ci_str(driver_v, &driver)) return "BAD_DRIVER";
-    if (!ci_driver(driver, &spec->driver)) return "BAD_DRIVER";
+    if (ci_is_auto(mode) || ci_is_auto(driver)) {
+        zcl_contrib_probe_host(&probe);
+        probed = &probe;
+    }
+    if (!ci_mode(mode, probed, &spec->mode)) return "BAD_MODE";
+    if (!ci_driver(driver, probed, &spec->driver)) return "BAD_DRIVER";
     return NULL;
 }
 

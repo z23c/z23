@@ -6,7 +6,7 @@
 #include "command/native_contrib_schema.h"
 #include "config/command_catalog.h"
 #include "kernel/command_registry.h"
-#include "platform/logical_cpu.h"
+#include "command/native_contrib_probe.h"
 
 #include <string.h>
 
@@ -98,9 +98,24 @@ static bool load_policy(const char *path, struct zcl_contrib_worker_policy *out)
 
 static enum zcl_contrib_exec auto_exec(void)
 {
-    uint32_t n = platform_available_cpu_count();
-    if (n == 0 || n <= 4) return ZCL_CONTRIB_EXEC_OFFLOAD;
-    return ZCL_CONTRIB_EXEC_FULL_LOCAL;
+    struct zcl_contrib_probe_result probe;
+    zcl_contrib_probe_host(&probe);
+    if (probe.recommended_mode == ZCL_COMPUTE_LOCAL_VERIFY)
+        return ZCL_CONTRIB_EXEC_FULL_LOCAL;
+    return ZCL_CONTRIB_EXEC_OFFLOAD;
+}
+
+static const char *expect_driver(void)
+{
+    struct zcl_contrib_probe_result probe;
+    static const char *const names[] = {
+        "sol", "codex", "grok", "opencode", "claude", "agy", "ollama", "custom"
+    };
+    size_t i;
+    zcl_contrib_probe_host(&probe);
+    for (i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(names[i], probe.preferred_driver) == 0) return names[i];
+    return "codex";
 }
 
 static const char *exec_name(enum zcl_contrib_exec mode)
@@ -183,7 +198,7 @@ static int init_create(void)
         ASSERT(init_at(cfg, NULL, &answer));
         ASSERT_STR_EQ(dstr(&answer, "schema"), "zcl.contrib_init.v1");
         ASSERT_STR_EQ(dstr(&answer, "mode"), exec_name(mode));
-        ASSERT_STR_EQ(dstr(&answer, "driver"), "codex");
+        ASSERT_STR_EQ(dstr(&answer, "driver"), expect_driver());
         ASSERT_STR_EQ(dstr(&answer, "handle"), "ada");
         ASSERT_STR_EQ(dstr(&answer, "pinned_maintainer"), PIN);
         ASSERT_STR_EQ(dstr(&answer, "systemd_unit_path"), "");
@@ -225,7 +240,7 @@ static int init_reject(void)
     int n;
     if (!test_mkdtemp(dir, sizeof dir, "contrib_bad")) return 1;
     snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
-    TEST_CASE("contrib init rejects a bad handle, pin, and area") {
+    TEST_CASE("contrib init rejects bad input and accepts probed drivers") {
         n = snprintf(raw, sizeof raw,
                      "{\"handle\":\"bad handle\",\"pinned_maintainer\":\"" PIN
                      "\",\"out\":\"%s\"}",
@@ -250,6 +265,25 @@ static int init_reject(void)
         ASSERT_STR_EQ(err_code(&answer), "BAD_AREA");
         ASSERT(init_at(cfg, ",\"mode\":\"patch-only-offload\"", &answer));
         ASSERT_STR_EQ(dstr(&answer, "mode"), "patch-only-offload");
+        ASSERT(init_at(cfg, ",\"force\":true,\"driver\":\"agy\"", &answer));
+        ASSERT_STR_EQ(dstr(&answer, "driver"), "agy");
+        ASSERT(init_at(cfg, ",\"force\":true,\"driver\":\"ollama\"", &answer));
+        ASSERT_STR_EQ(dstr(&answer, "driver"), "ollama");
+        ASSERT(init_at(cfg,
+                       ",\"force\":true,\"driver\":\"auto\",\"mode\":\"auto\"",
+                       &answer));
+        ASSERT_STR_EQ(dstr(&answer, "driver"), expect_driver());
+        ASSERT_STR_EQ(dstr(&answer, "mode"), exec_name(auto_exec()));
+        n = snprintf(raw, sizeof raw,
+                     "{\"handle\":\"ada\",\"pinned_maintainer\":\"" PIN
+                     "\",\"driver\":\"nope\",\"out\":\"%s\"}",
+                     cfg);
+        ASSERT(n > 0 && exec_raw("contrib.init", raw, &answer));
+        ASSERT(!json_get_bool(json_get(&answer, "ok")));
+        ASSERT_STR_EQ(err_code(&answer), "BAD_DRIVER");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&answer, "error"), "message")),
+                      "driver must be auto, sol, codex, grok, opencode, "
+                      "claude, agy, ollama, or custom");
     } TEST_END
     json_free(&answer);
     test_rm_rf(dir);
