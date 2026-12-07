@@ -3,6 +3,7 @@
 
 #include "config/boot_agent_rest.h"
 #include "encoding/utilstrencodings.h"
+#include "wallet/wallet_phrase.h"
 
 #include <math.h>
 #include <string.h>
@@ -73,13 +74,18 @@ static bool snapshot_chain(const struct rpc_http_rest_request *req, struct json_
 static bool snapshot_wallet(const struct rpc_http_rest_request *req, struct json_value *out,
                             const struct json_value *wallet)
 {
-    struct json_value balance = {0};
+    struct json_value balance = {0}, phrase = {0};
     bool totals = wallet->type == JSON_OBJ &&
         boot_agent_rest_snapshot_rpc(req, "z_gettotalbalance", &balance, JSON_OBJ);
     int64_t transparent = totals ? snapshot_amount(&balance, "transparent") :
         snapshot_amount(wallet, "balance");
+    if (wallet->type == JSON_OBJ)
+        (void)boot_agent_rest_snapshot_rpc(req, "z_getphraseinfo", &phrase, JSON_OBJ);
+    bool available = json_get_bool(json_get(&phrase, "available"));
+    const char *fingerprint = json_get_str(json_get(&phrase, "fingerprint"));
+    bool valid = available && strlen(fingerprint) == WALLET_PHRASE_FINGERPRINT_SIZE - 1 &&
+        IsHex(fingerprint);
     json_set_object(out);
-    /* This build has no read-only phrase fingerprint source. */
     bool ok = json_push_kv_int(out, "private_zat", snapshot_amount(&balance, "private")) &&
         json_push_kv_int(out, "transparent_zat", transparent) &&
         json_push_kv_int(out, "pending_zat", snapshot_amount(wallet, "unconfirmed_balance")) &&
@@ -87,8 +93,9 @@ static bool snapshot_wallet(const struct rpc_http_rest_request *req, struct json
         json_push_kv_bool(out, "locked", json_get_bool(json_get(json_get(wallet, "lock"), "locked"))) &&
         json_push_kv_int(out, "scanned_height",
             snapshot_count(json_get(json_get(wallet, "scan"), "scanned_through"))) &&
-        json_push_kv_bool(out, "phrase_avail", false) &&
-        json_push_kv_str(out, "phrase_fp", "");
+        json_push_kv_bool(out, "phrase_avail", available) &&
+        json_push_kv_str(out, "phrase_fp", valid ? fingerprint : "");
+    json_free(&phrase);
     json_free(&balance);
     return ok;
 }

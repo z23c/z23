@@ -270,6 +270,10 @@ static bool rest_board(const struct json_value *params, bool help, struct json_v
 }
 
 static atomic_bool rest_stream_delta;
+static atomic_int rest_phrase_mode;
+enum { REST_PHRASE_READY, REST_PHRASE_ERROR, REST_PHRASE_INVALID };
+#define REST_PHRASE_FP "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define REST_PHRASE_FIELDS "\"phrase_avail\":true,\"phrase_fp\":\"" REST_PHRASE_FP "\""
 
 static bool rest_chain(const struct json_value *params, bool help, struct json_value *result)
 {
@@ -304,6 +308,26 @@ static bool rest_wallet_balance(const struct json_value *params, bool help, stru
         json_read(result, balance, sizeof(balance) - 1));
 }
 
+static bool rest_wallet_phrase(const struct json_value *params, bool help,
+                               struct json_value *result)
+{
+    (void)params;
+    if (help || atomic_load(&rest_phrase_mode) == REST_PHRASE_ERROR)
+        return false;
+    json_set_object(result);
+    struct json_value not_covered = {0};
+    json_set_array(&not_covered);
+    bool ok = json_push_kv_bool(result, "available", true) &&
+        json_push_kv_str(result, "fingerprint",
+            atomic_load(&rest_phrase_mode) == REST_PHRASE_INVALID ?
+            "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" :
+            REST_PHRASE_FP) &&
+        json_push_kv(result, "not_covered", &not_covered) &&
+        json_push_kv_str(result, "words", "secret-do-not-leak");
+    json_free(&not_covered);
+    return ok;
+}
+
 static bool rest_transactions(const struct json_value *params, bool help,
                               struct json_value *result)
 {
@@ -330,9 +354,11 @@ static bool rest_snapshot_rpc_setup(struct rpc_table *table)
 {
     const struct rpc_command wallet = {"wallet", "getwalletinfo", rest_wallet_info, true};
     const struct rpc_command balance = {"wallet", "z_gettotalbalance", rest_wallet_balance, true};
+    const struct rpc_command phrase = {"wallet", "z_getphraseinfo", rest_wallet_phrase, true};
     const struct rpc_command peers = {"network", "getconnectioncount", rest_peer_count, true};
     const struct rpc_command txs = {"wallet", "listtransactions", rest_transactions, true};
     return rpc_table_append(table, &wallet) && rpc_table_append(table, &balance) &&
+        rpc_table_append(table, &phrase) &&
         rpc_table_append(table, &peers) && rpc_table_append(table, &txs);
 }
 
@@ -655,7 +681,7 @@ static const char snapshot_ready[] =
     "\"chain\":{\"chain\":\"main\",\"blocks\":23,\"headers\":24,\"best_time\":1796606000,"
     "\"ibd\":false,\"peers\":12,\"solps\":0,\"difficulty\":1.25},"
     "\"wallet\":{\"private_zat\":1234567812345679,\"transparent_zat\":1,\"pending_zat\":3,"
-    "\"tx_count\":6,\"locked\":true,\"scanned_height\":22,\"phrase_avail\":false,\"phrase_fp\":\"\"}}";
+    "\"tx_count\":6,\"locked\":true,\"scanned_height\":22," REST_PHRASE_FIELDS "}}";
 
 /* SSE has no Content-Length. Read through a bounded marker, retaining every
  * received byte so split headers and split event frames exercise the listener. */
@@ -758,6 +784,7 @@ static int rest_stream_unix(struct rest_client *client)
         ASSERT(strstr(client->response, "id: 42\nevent: status\n"));
         ASSERT(strstr(client->response, "id: 43\nevent: chain\n"));
         ASSERT(strstr(client->response, "\"private_zat\":1234567812345679"));
+        ASSERT(strstr(client->response, REST_PHRASE_FIELDS "}\n\n"));
         atomic_store(&rest_stream_delta, true);
         ASSERT(rest_stream_read(client, fd, &used, "event: tx\n"));
         ASSERT(rest_stream_read(client, fd, &used, "\"delta_zat\":7"));
@@ -768,6 +795,7 @@ static int rest_stream_unix(struct rest_client *client)
         ASSERT(strstr(client->response, "\"shielded\":true"));
         ASSERT(!strstr(client->response, "fixture recovery"));
         ASSERT(!strstr(client->response, "fixture key"));
+        ASSERT(!strstr(client->response, "secret-do-not-leak"));
     } TEST_END
     if (fd != PLATFORM_SOCKET_INVALID) platform_socket_close(fd);
     client->unix_path = NULL;
@@ -860,8 +888,25 @@ static int rest_snapshot_tcp(struct rest_client *client)
         ASSERT(!strstr(client->body, "private_zat"));
         ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
         ASSERT(rest_snapshot_shape(client, snapshot_ready));
+        ASSERT(!strstr(client->body, "secret-do-not-leak"));
         ASSERT_EQ(rest_json(client, "POST", SNAPSHOT, "{}"), 405);
     } TEST_END
+    return failures;
+}
+
+static int rest_snapshot_phrase_fallback(struct rest_client *client)
+{
+    int failures = 0;
+    TEST_CASE("Wallet snapshot tolerates phrase RPC failure and rejects a non-hex fingerprint") {
+        atomic_store(&rest_phrase_mode, REST_PHRASE_ERROR);
+        ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
+        ASSERT(strstr(client->body, "\"phrase_avail\":false,\"phrase_fp\":\"\""));
+        atomic_store(&rest_phrase_mode, REST_PHRASE_INVALID);
+        ASSERT_EQ(rest_json(client, "GET", SNAPSHOT, NULL), 200);
+        ASSERT(strstr(client->body, "\"phrase_avail\":true,\"phrase_fp\":\"\""));
+        ASSERT(!strstr(client->body, "secret-do-not-leak"));
+    } TEST_END
+    atomic_store(&rest_phrase_mode, REST_PHRASE_READY);
     return failures;
 }
 
@@ -1183,6 +1228,7 @@ int test_agent_rest_v1(void)
         ASSERT(started);
         ASSERT(rest_auth(&client, dir));
         failures += rest_snapshot_tcp(&client);
+        failures += rest_snapshot_phrase_fallback(&client);
         failures += rest_snapshot_warmup(&client);
         if (rest_ipv6_available()) {
             client.ipv6 = true;

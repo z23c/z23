@@ -96,7 +96,12 @@ Wallet amounts are integer zatoshis. `pending_zat` is the unconfirmed
 wallet balance, and `scanned_height` is the wallet's scanned-through height.
 During startup or when the wallet is absent, the response carries
 `status.serving: false` and zeroed wallet fields as applicable.
-This version reports `phrase_avail: false` and an empty `phrase_fp`.
+The wallet snapshot and wallet event report `phrase_avail` from the read-only
+`z_getphraseinfo` RPC. When available, `phrase_fp` contains the 64-character
+hexadecimal fingerprint if valid. If the RPC is unavailable or fails,
+`phrase_avail` is false and `phrase_fp` is empty. An absent or invalid
+fingerprint also produces an empty `phrase_fp`.
+<!-- claim: symbol-present snapshot_wallet engine/composition/src/boot_agent_rest_wallet.c # wallet projection reads phrase availability and validates its fingerprint -->
 
 ## Live events
 
