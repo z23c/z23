@@ -28,6 +28,9 @@ struct ap_ctx {
     char bundle[AP_PATH];
     char compute_mode[24];
     const struct zcl_contrib_autopilot_candidate *chosen;
+    struct zcl_contrib_probe_result probe;
+    int have_probe;
+    int force_offload;
     int64_t caught;
     int fails;
 };
@@ -95,8 +98,8 @@ int ap_pick_driver_from_probe(const struct zcl_contrib_probe_result *pr,
  * ready drivers that are neither cooling nor blocked on card_id by
  * tier-fit plus efficiency, tie-broken by probe order. No eligible driver
  * returns 0. An empty card and empty difficulty delegates to
- * ap_pick_driver_from_probe. Probe runs before the job is known, so the
- * tick itself stays on ap_pick_driver_from_probe. */
+ * ap_pick_driver_from_probe. The tick probes first, then ap_refine calls
+ * this once the winning card is known and no driver override is set. */
 int ap_pick_driver_for_card(const struct zcl_contrib_probe_result *pr,
                             const char *driver_override, const char *card_id,
                             const char *difficulty,
@@ -110,6 +113,7 @@ int zcl_contrib_autopilot_pick_driver_for_card(
     int64_t now_unix, char *out_id, size_t id_cap, char *out_bin,
     size_t bin_cap);
 int ap_select(struct ap_ctx *c);
+int ap_refine(struct ap_ctx *c);
 int ap_claim(struct ap_ctx *c);
 int ap_execute(struct ap_ctx *c);
 

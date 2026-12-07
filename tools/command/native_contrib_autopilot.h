@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct zcl_contrib_host_snapshot;
+
 enum zcl_contrib_tick_outcome {
     ZCL_AP_TICK_SUBMITTED = 0,     /* job executed, passed preflight, bundle exported */
     ZCL_AP_TICK_IDLE_NO_JOB,       /* no eligible pinned job available */
@@ -20,6 +22,7 @@ enum zcl_contrib_tick_outcome {
     ZCL_AP_TICK_CIRCUIT_BREAKER,   /* >= 5 consecutive local failures; auto-paused */
     ZCL_AP_TICK_NO_DRIVER,         /* no installed/ready AI driver found */
     ZCL_AP_TICK_EXEC_FAILED,       /* driver or local preflight failed (telemetry recorded) */
+    ZCL_AP_TICK_YIELDED,           /* host guard refused before claim; 0 tokens */
     ZCL_AP_TICK_ERROR              /* invalid config/paths */
 };
 
@@ -45,6 +48,11 @@ struct zcl_contrib_autopilot_cfg {
     int timeout_ms;
     int64_t now_unix;
     bool dry_run;                   /* select + tie-break + status, no driver invoke */
+    /* Injected sample wins. Live sampling runs only when use_host_guard is
+     * set and host_snapshot is NULL, so a zeroed test config never touches
+     * the machine. */
+    const struct zcl_contrib_host_snapshot *host_snapshot;
+    bool use_host_guard;
 };
 
 struct zcl_contrib_autopilot_result {
@@ -60,8 +68,9 @@ struct zcl_contrib_autopilot_result {
     char reason[64];
 };
 
-/* Fail-closed 9-state tick. Writes status.json at each gate it enters.
- * Wire telemetry outcomes are submitted, local_fail, and yielded. */
+/* Fail-closed tick. Writes status.json at each gate it enters.
+ * Wire telemetry outcomes are submitted, local_fail, and yielded.
+ * A host-guard refusal returns ZCL_AP_TICK_YIELDED before any driver run. */
 enum zcl_contrib_tick_outcome zcl_contrib_autopilot_tick(
     const struct zcl_contrib_autopilot_cfg *cfg,
     const struct zcl_contrib_autopilot_candidate *candidates,

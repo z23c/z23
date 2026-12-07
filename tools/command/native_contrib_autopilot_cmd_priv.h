@@ -13,7 +13,7 @@ enum { APC_TIMEOUT_MS = 20000 };
 int apc_path_ok(const char *path, int allow_dot);
 int apc_hex64(const char *text);
 int apc_load_policy(struct zcl_command_reply *reply, const char *path,
-                    struct zcl_contrib_worker_policy *out);
+                    struct zcl_contrib_worker_policy *out, int *host_guard);
 int apc_load_board(struct zcl_command_reply *reply, const char *path,
                    struct zcl_contrib_autopilot_candidate **out, size_t *count);
 int apc_board_from_doc(struct zcl_command_reply *reply,

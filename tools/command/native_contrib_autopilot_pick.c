@@ -200,17 +200,25 @@ static int ap_probe_host(struct ap_ctx *c)
     struct zcl_contrib_telemetry_event ev[AP_EV_MAX];
     size_t nev = 0;
     const char *mode;
+    int rc;
     memset(&pr, 0, sizeof pr);
     zcl_contrib_probe_host(&pr);
-    mode = pr.recommended_mode == ZCL_COMPUTE_LOCAL_VERIFY
-               ? "full-local"
-               : "patch-only-offload";
-    ap_put(c->compute_mode, sizeof c->compute_mode, mode);
+    if (!c->force_offload) {
+        mode = pr.recommended_mode == ZCL_COMPUTE_LOCAL_VERIFY
+                   ? "full-local"
+                   : "patch-only-offload";
+        ap_put(c->compute_mode, sizeof c->compute_mode, mode);
+    }
     if (!ap_load_events(c, ev, AP_EV_MAX, &nev)) return -2;
-    return ap_pick_driver_from_probe(&pr, c->cfg->driver_override, ev, nev,
-                                     c->cfg->now_unix, c->driver_id,
-                                     sizeof c->driver_id, c->driver_bin,
-                                     sizeof c->driver_bin);
+    rc = ap_pick_driver_from_probe(&pr, c->cfg->driver_override, ev, nev,
+                                   c->cfg->now_unix, c->driver_id,
+                                   sizeof c->driver_id, c->driver_bin,
+                                   sizeof c->driver_bin);
+    if (rc == 1) {
+        c->probe = pr;
+        c->have_probe = 1;
+    }
+    return rc;
 }
 
 int ap_probe(struct ap_ctx *c)
@@ -265,6 +273,35 @@ static int ap_consider(struct ap_ctx *c,
         *have = 1;
     }
     return 0;
+}
+
+static const char *ap_diff_letter(enum zcl_contrib_difficulty d)
+{
+    if (d == ZCL_CONTRIB_DIFF_S) return "S";
+    if (d == ZCL_CONTRIB_DIFF_M) return "M";
+    if (d == ZCL_CONTRIB_DIFF_L) return "L";
+    return "";
+}
+
+int ap_refine(struct ap_ctx *c)
+{
+    struct zcl_contrib_telemetry_event ev[AP_EV_MAX];
+    size_t nev = 0;
+    const char *over;
+    int rc;
+    if (!c->have_probe || !c->chosen) return AP_CONT;
+    over = c->cfg->driver_override;
+    if (over && over[0]) return AP_CONT;
+    if (!ap_load_events(c, ev, AP_EV_MAX, &nev))
+        return ap_fail(c, "telemetry_read");
+    rc = zcl_contrib_autopilot_pick_driver_for_card(
+        &c->probe, "", c->chosen->job.card_id,
+        ap_diff_letter(c->chosen->job.difficulty), ev, nev, c->cfg->now_unix,
+        c->driver_id, sizeof c->driver_id, c->driver_bin, sizeof c->driver_bin);
+    if (rc < 0) return ap_fail(c, "driver_id");
+    if (rc == 0) return ap_finish_idle(c, "no_driver", ZCL_AP_TICK_NO_DRIVER);
+    ap_put(c->out->driver_used, sizeof c->out->driver_used, c->driver_id);
+    return AP_CONT;
 }
 
 int ap_select(struct ap_ctx *c)

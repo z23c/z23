@@ -331,7 +331,8 @@ static const char *apc_prepare(struct zcl_command_reply *reply,
                                struct zcl_contrib_autopilot_cfg *cfg)
 {
     const char *used;
-    if (!apc_load_policy(reply, in->config, policy)) return "BAD_CONFIG";
+    int guard = 0;
+    if (!apc_load_policy(reply, in->config, policy, &guard)) return "BAD_CONFIG";
     if (in->from_node) {
         if (!apc_load_board_node(reply, cands, count)) return "BAD_BOARD_NODE";
     } else if (!apc_load_board(reply, in->board, cands, count)) {
@@ -341,6 +342,7 @@ static const char *apc_prepare(struct zcl_command_reply *reply,
     if (!used) return "BAD_STATE";
     apc_limits(policy, limits);
     apc_bind(cfg, in, used, policy, limits);
+    cfg->use_host_guard = guard != 0;
     return NULL;
 }
 
@@ -349,7 +351,7 @@ static const char *apc_outcome(enum zcl_contrib_tick_outcome outcome)
     static const char *const names[] = {
         "submitted", "idle_no_job", "yielded_tiebreak", "paused",
         "budget_cooldown", "circuit_breaker", "no_driver", "exec_failed",
-        "error"
+        "yielded", "error"
     };
     static_assert(sizeof names / sizeof names[0] ==
                       (size_t)ZCL_AP_TICK_ERROR + 1,

@@ -46,20 +46,49 @@ int apc_hex64(const char *text)
     return text && zcl_hex_decode_lower(text, raw, 32);
 }
 
+static int apc_quiet_set(const struct json_value *doc)
+{
+    const struct json_value *v = json_get(doc, "quiet_hours_local");
+    const char *text;
+    if (!v || v->type != JSON_STR) return 0;
+    text = json_get_str(v);
+    return text && text[0] ? 1 : 0;
+}
+
+static int apc_load_set(const struct json_value *doc)
+{
+    const struct json_value *v = json_get(doc, "max_host_load_pct");
+    if (!v || v->type != JSON_INT) return 0;
+    return v->val.i > 0;
+}
+
+/* A zeroed or round-tripped test policy emits quiet_hours_local "" and
+ * max_host_load_pct 0. Those stay disarmed so a busy or battery-powered
+ * host cannot change an existing tick. A real worker file with a window
+ * or a positive load cap arms the live sample; battery is then enforced
+ * from the parsed allow_on_battery flag. */
+static int apc_policy_guard(const struct json_value *doc)
+{
+    if (apc_quiet_set(doc)) return 1;
+    return apc_load_set(doc);
+}
+
 int apc_load_policy(struct zcl_command_reply *reply, const char *path,
-                    struct zcl_contrib_worker_policy *out)
+                    struct zcl_contrib_worker_policy *out, int *host_guard)
 {
     char *raw;
     struct json_value doc;
     char err[64];
     size_t n = 0;
     int ok;
+    if (host_guard) *host_guard = 0;
     raw = zcl_reply_alloc(reply, APC_POLICY_CAP, "contrib.autopilot.policy");
     if (!raw) return 0;
     if (!zcl_contrib_init_read(path, raw, APC_POLICY_CAP, &n, true)) return 0;
     json_init(&doc);
     ok = json_read(&doc, raw, n) &&
          zcl_contrib_worker_policy_parse(&doc, out, err, sizeof err);
+    if (ok && host_guard) *host_guard = apc_policy_guard(&doc);
     json_free(&doc);
     return ok;
 }
@@ -148,6 +177,7 @@ static int apc_stop(enum zcl_contrib_tick_outcome outcome)
     case ZCL_AP_TICK_BUDGET_COOLDOWN:
     case ZCL_AP_TICK_IDLE_NO_JOB:
     case ZCL_AP_TICK_NO_DRIVER:
+    case ZCL_AP_TICK_YIELDED:
     case ZCL_AP_TICK_ERROR:
         return 1;
     default:

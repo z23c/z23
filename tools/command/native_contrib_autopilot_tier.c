@@ -1,8 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: quota backoff, per-card failure block, and S/M/L driver fit.
- *          The tick probes a driver before it selects a job, so the live
- *          path stays ap_pick_driver_from_probe. Callers that already know
- *          the card use zcl_contrib_autopilot_pick_driver_for_card. */
+ *          ap_refine calls zcl_contrib_autopilot_pick_driver_for_card after
+ *          the tick has selected a card, unless a driver override is set. */
 #include "command/native_contrib_autopilot_priv.h"
 #include <stdint.h>
 #include <string.h>

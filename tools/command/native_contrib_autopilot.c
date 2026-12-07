@@ -3,6 +3,7 @@
 #include "command/native_contrib_autopilot_priv.h"
 
 #include "base/hex.h"
+#include "command/native_contrib_host_guard.h"
 #include "util/log_macros.h"
 
 #include <string.h>
@@ -143,6 +144,58 @@ static int ap_cool(struct ap_ctx *c, const struct zcl_contrib_budget_verdict *v)
     return ZCL_AP_TICK_BUDGET_COOLDOWN;
 }
 
+static int ap_guard_on(const struct zcl_contrib_autopilot_cfg *cfg)
+{
+    return cfg->use_host_guard || cfg->host_snapshot != NULL;
+}
+
+static void ap_guard_cfg(const struct zcl_contrib_worker_policy *p,
+                         struct zcl_contrib_host_guard_cfg *g)
+{
+    memset(g, 0, sizeof *g);
+    ap_put(g->quiet_hours_local, sizeof g->quiet_hours_local,
+           p->quiet_hours_local);
+    g->allow_on_battery = p->allow_on_battery;
+    g->max_host_load_pct = p->max_host_load_pct;
+    g->want_local_verify = p->execution_mode == ZCL_CONTRIB_EXEC_FULL_LOCAL;
+}
+
+static int ap_guard_snap(const struct zcl_contrib_autopilot_cfg *cfg,
+                         struct zcl_contrib_host_snapshot *snap)
+{
+    if (cfg->host_snapshot) {
+        *snap = *cfg->host_snapshot;
+        return 1;
+    }
+    if (!cfg->use_host_guard) return 0;
+    zcl_contrib_host_guard_sample(cfg->repo_root, snap);
+    return 1;
+}
+
+static int ap_host_yield(struct ap_ctx *c, const char *why)
+{
+    if (!ap_event(c, ZCL_CFSM_IDLE, "yielded", why, 0))
+        return ap_fail(c, "telemetry_append");
+    return ap_finish_idle(c, why, ZCL_AP_TICK_YIELDED);
+}
+
+static int ap_host(struct ap_ctx *c)
+{
+    struct zcl_contrib_host_guard_cfg g;
+    struct zcl_contrib_host_snapshot snap;
+    struct zcl_contrib_host_guard_verdict v;
+    if (!ap_guard_on(c->cfg)) return AP_CONT;
+    if (!ap_guard_snap(c->cfg, &snap)) return AP_CONT;
+    ap_guard_cfg(c->cfg->policy, &g);
+    zcl_contrib_host_guard_eval(&g, &snap, &v);
+    if (!v.allow) return ap_host_yield(c, v.reason);
+    if (v.downgrade_to_offload) {
+        c->force_offload = 1;
+        ap_put(c->compute_mode, sizeof c->compute_mode, "PATCH_ONLY_OFFLOAD");
+    }
+    return AP_CONT;
+}
+
 int ap_budget(struct ap_ctx *c)
 {
     struct zcl_contrib_telemetry_event ev[AP_EV_MAX];
@@ -172,8 +225,10 @@ enum zcl_contrib_tick_outcome zcl_contrib_autopilot_tick(
     }
     oc = ap_pause(&ctx);
     if (oc == AP_CONT) oc = ap_budget(&ctx);
+    if (oc == AP_CONT) oc = ap_host(&ctx);
     if (oc == AP_CONT) oc = ap_probe(&ctx);
     if (oc == AP_CONT) oc = ap_select(&ctx);
+    if (oc == AP_CONT) oc = ap_refine(&ctx);
     if (oc == AP_CONT) oc = ap_claim(&ctx);
     if (oc == AP_CONT) oc = ap_execute(&ctx);
     ctx.out->outcome = (enum zcl_contrib_tick_outcome)oc;
