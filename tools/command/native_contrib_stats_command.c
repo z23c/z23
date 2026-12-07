@@ -2,6 +2,7 @@
  * purpose: Read local contribution verdicts and rank contributor impact. */
 #include "native_contrib_stats.h"
 #include "native_contrib_stats_internal.h"
+#include "native_contrib_stats_verify.h"
 #include "native_command.h"
 
 #include "json/json.h"
@@ -267,8 +268,21 @@ static bool cs_emit_totals(struct json_value *data, const struct cs_view *view)
            json_push_kv_int(data, "skipped_invalid", view->skipped);
 }
 
+static bool cs_emit_verify(struct json_value *data,
+                           const struct zcl_contrib_stats_verify_out *verify)
+{
+    if (!verify) return true;
+    return json_push_kv_bool(data, "verified", true) &&
+           json_push_kv_str(data, "verify_ref", verify->ref) &&
+           json_push_kv_int(data, "verify_checked", verify->checked) &&
+           json_push_kv_int(data, "verify_passed", verify->passed) &&
+           json_push_kv_int(data, "verify_failed", verify->failed) &&
+           json_push_kv_int(data, "verify_unverified", verify->unverified);
+}
+
 static bool cs_publish(struct zcl_command_reply *reply, const struct cs_view *view,
-                       const struct zcl_contrib_stats_row *page, int shown)
+                       const struct zcl_contrib_stats_row *page, int shown,
+                       const struct zcl_contrib_stats_verify_out *verify)
 {
     struct json_value arr;
     char *screen;
@@ -279,11 +293,46 @@ static bool cs_publish(struct zcl_command_reply *reply, const struct cs_view *vi
     if (!screen) { json_free(&arr); return false; }
     zcl_contrib_stats_format_table(page, shown, screen, CS_SCREEN_MAX);
     ok = cs_emit_totals(&reply->data, view) &&
+         cs_emit_verify(&reply->data, verify) &&
          cs_emit_page(&arr, page, shown) &&
          json_push_kv(&reply->data, "contributors", &arr) &&
          json_push_kv_str(&reply->data, "screen", screen);
     json_free(&arr);
     return ok;
+}
+
+static bool cs_verify_args(struct zcl_command_reply *reply,
+                           const struct json_value *in,
+                           struct zcl_contrib_stats_verify_out *out, int *on)
+{
+    int st = zcl_contrib_stats_verify_args(in, out);
+    *on = st == 1;
+    if (st == 0 || st == 1) return true;
+    if (st == 2)
+        cs_fail(reply, "BAD_REPO_ROOT",
+                "repo_root must be a real git directory with no traversal or symlink.",
+                NULL);
+    else if (st == 3)
+        cs_fail(reply, "BAD_REF",
+                "ref must be a safe git ref of at most 128 characters.",
+                NULL);
+    else
+        cs_fail(reply, "VERIFY_FAILED",
+                "Could not verify the verdicts file against that repository.",
+                NULL);
+    return false;
+}
+
+static bool cs_verify_file(struct zcl_command_reply *reply, int on,
+                           const char *path,
+                           struct zcl_contrib_stats_verify_out *out)
+{
+    if (!on) return true;
+    if (zcl_contrib_stats_verify_file(path, out) == 1) return true;
+    cs_fail(reply, "VERIFY_FAILED",
+            "Could not verify the verdicts file against that repository.",
+            path);
+    return false;
 }
 
 static bool cs_alloc(struct zcl_command_reply *reply, int limit,
@@ -299,11 +348,14 @@ void zcl_native_handle_fleet_contrib_stats(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     struct cs_query q;
+    struct zcl_contrib_stats_verify_out verify;
     struct zcl_contrib_stats_ledger *ledger = NULL;
     struct zcl_contrib_stats_row *page = NULL;
     struct cs_view view;
     int shown;
+    int verify_on = 0;
     memset(&q, 0, sizeof q);
+    memset(&verify, 0, sizeof verify);
     if (!request || !reply) return;
     if (!cs_take_path(&q, request->input) || !cs_take_filters(&q, request->input)) {
         cs_fail(reply, "CONTRIB_STATS_BAD_FILTER",
@@ -311,6 +363,7 @@ void zcl_native_handle_fleet_contrib_stats(
                 NULL);
         return;
     }
+    if (!cs_verify_args(reply, request->input, &verify, &verify_on)) return;
     if (!cs_alloc(reply, q.limit, &ledger, &page)) {
         cs_fail(reply, "CONTRIB_STATS_RESULT",
                 "Could not build the contributor stats.", NULL);
@@ -321,9 +374,10 @@ void zcl_native_handle_fleet_contrib_stats(
                 "Could not read the verdicts file.", q.path);
         return;
     }
+    if (!cs_verify_file(reply, verify_on, q.path, &verify)) return;
     cs_tally(ledger, q.handle, q.key, &view);
     shown = cs_select(ledger, q.handle, q.key, q.limit, page);
-    if (!cs_publish(reply, &view, page, shown))
+    if (!cs_publish(reply, &view, page, shown, verify_on ? &verify : NULL))
         cs_fail(reply, "CONTRIB_STATS_RESULT",
                 "Could not build the contributor stats.", NULL);
 }

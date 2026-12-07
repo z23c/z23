@@ -2,7 +2,8 @@
  *
  * Purpose: pure-ASCII human cards for zcl.contrib_probe.v1,
  * zcl.contrib_me.v1, zcl.contrib_init.v1, zcl.contrib_next.v1,
- * zcl.contrib_pause.v1 and zcl.contrib_resume.v1.
+ * zcl.contrib_pause.v1, zcl.contrib_resume.v1 and, when verified,
+ * zcl.contrib_stats.v1.
  * Untrusted strings are filtered to printable ASCII so a JSON field cannot
  * inject an ESC sequence. A short buffer or unknown schema returns 0.
  */
@@ -314,6 +315,25 @@ static void ux_resume(struct buf *b, const struct json_value *d)
     buf_printf(b, "\n");
 }
 
+static void ux_stats_verify(struct buf *b, const struct json_value *d)
+{
+    int64_t failed = json_get_int(json_get(d, "verify_failed"));
+    int64_t passed = json_get_int(json_get(d, "verify_passed"));
+    int64_t checked = json_get_int(json_get(d, "verify_checked"));
+    if (!json_get_bool(json_get(d, "verified")))
+        return;
+    buf_printf(b, "Verification: ");
+    if (failed > 0)
+        buf_printf(b, "[MISMATCH: %lld failed] ", (long long)failed);
+    else {
+        buf_printf(b, "[VERIFIED ON ");
+        ux_san(b, json_get_str(json_get(d, "verify_ref")), 0);
+        buf_printf(b, "] ");
+    }
+    buf_printf(b, "%lld/%lld landed verdicts matched git ancestry & trailers\n",
+               (long long)passed, (long long)checked);
+}
+
 static int ux_kind(const char *schema)
 {
     if (!schema)
@@ -330,6 +350,8 @@ static int ux_kind(const char *schema)
         return 5;
     if (strcmp(schema, "zcl.contrib_resume.v1") == 0)
         return 6;
+    if (strcmp(schema, "zcl.contrib_stats.v1") == 0)
+        return 7;
     return 0;
 }
 
@@ -347,6 +369,8 @@ static void ux_render(struct buf *b, int kind, const struct json_value *doc)
         ux_pause(b, doc);
     else if (kind == 6)
         ux_resume(b, doc);
+    else if (kind == 7)
+        ux_stats_verify(b, doc);
 }
 
 static const struct json_value *ux_doc(const struct json_value *root,

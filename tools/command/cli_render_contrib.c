@@ -434,6 +434,20 @@ static void contrib_watch_card(struct contrib_buf *b, size_t width,
     contrib_field(b, width, "Next:", contrib_str(data, "next"));
 }
 
+static void contrib_stats_verify(struct contrib_buf *b,
+                                 const struct json_value *data)
+{
+    char line[512];
+    struct zcl_cli_render_env env;
+    size_t n;
+    memset(&env, 0, sizeof env);
+    env.human = true;
+    n = zcl_cli_render_contrib_ux(data, "fleet.contrib.stats", &env, line,
+                                  sizeof line);
+    if (n > 0)
+        contrib_printf(b, "%s", line);
+}
+
 static void contrib_stats_card(struct contrib_buf *b,
                                const struct json_value *data)
 {
@@ -442,6 +456,7 @@ static void contrib_stats_card(struct contrib_buf *b,
                    (long long)json_get_int(json_get(data, "total_contributors")));
     if (screen)
         contrib_printf(b, "%s", screen);
+    contrib_stats_verify(b, data);
 }
 
 static void contrib_ok_body(struct contrib_buf *b, size_t width, int which,

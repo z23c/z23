@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_stats_verify_cases.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "Builds a temporary git repository and verdicts file under the harness temp directory, including a symlink refusal, and runs fleet.contrib.stats verify.")

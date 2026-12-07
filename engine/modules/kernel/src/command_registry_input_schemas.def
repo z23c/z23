@@ -301,7 +301,16 @@
                    "select and report without invoking a driver") }, \
     { "fleet.contrib.autopilot", \
       ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
-                   "unix time override for a deterministic tick") }
+                   "unix time override for a deterministic tick") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
+                   "check landed verdicts against git ancestry and trailers") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
+                   "git repository used when verify is true") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(ref, 1, 128), \
+                   "git ref verified verdicts must be ancestors of") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces
