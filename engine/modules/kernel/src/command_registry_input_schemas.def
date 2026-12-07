@@ -278,6 +278,24 @@
     { "fleet.contrib.me", \
       ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
                    "worker policy or budget overlay json") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(format, 1, 16), \
+                   "ascii or markdown; omitted means ascii") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional landed-verdict jsonl") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(key, 64, 64), \
+                   "contributor key, 64 lowercase hex") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "contributor handle") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
+                   "optional worker policy json, read only") }, \
     { "fleet.contrib.pause", \
       ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
                    "volunteer state directory") }, \

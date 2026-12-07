@@ -409,5 +409,9 @@ int test_contrib_card(void)
     failures += t_san_markdown();
     failures += t_san_cells();
     failures += t_buffers();
+    {
+        extern int contrib_card_cmd_cases(void);
+        failures += contrib_card_cmd_cases();
+    }
     return failures;
 }

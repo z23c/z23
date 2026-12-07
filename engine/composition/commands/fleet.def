@@ -1462,6 +1462,21 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_me)
 
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.card", "fleet.contrib", "contrib.card",
+    "Show a shareable volunteer impact card",
+    "Reads optional local verdicts and renders a pure-ASCII or Markdown card with a proof link. Writes nothing, even when state_dir is absent.",
+    16384,
+    "contrib,card,impact",
+    "zcl.contrib_card.input.v1", "zcl.contrib_card.v1",
+    "format,state_dir,verdicts_file,key,handle,config", "",
+    "z23 contrib card",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_card)
+
 ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.pause", "fleet.contrib", "contrib.pause",
     "Pause volunteer compute",

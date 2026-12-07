@@ -2,8 +2,9 @@
  *
  * Purpose: pure-ASCII human cards for zcl.contrib_probe.v1,
  * zcl.contrib_me.v1, zcl.contrib_init.v1, zcl.contrib_next.v1,
- * zcl.contrib_pause.v1, zcl.contrib_resume.v1, zcl.contrib_autopilot.v1
- * and, when verified, zcl.contrib_stats.v1.
+ * zcl.contrib_pause.v1, zcl.contrib_resume.v1, zcl.contrib_autopilot.v1,
+ * zcl.contrib_card.v1 (the card string, newlines kept) and, when
+ * verified, zcl.contrib_stats.v1.
  * Untrusted strings are filtered to printable ASCII so a JSON field cannot
  * inject an ESC sequence. A short buffer or unknown schema returns 0.
  */
@@ -370,6 +371,8 @@ static int ux_kind(const char *schema)
         return 7;
     if (strcmp(schema, "zcl.contrib_autopilot.v1") == 0)
         return 8;
+    if (strcmp(schema, "zcl.contrib_card.v1") == 0)
+        return 9;
     return 0;
 }
 
@@ -391,6 +394,8 @@ static void ux_render(struct buf *b, int kind, const struct json_value *doc)
         ux_stats_verify(b, doc);
     else if (kind == 8)
         zcl_cli_ux_render_autopilot(b, doc);
+    else if (kind == 9)
+        ux_me_card(b, json_get_str(json_get(doc, "card")));
 }
 
 static const struct json_value *ux_doc(const struct json_value *root,
