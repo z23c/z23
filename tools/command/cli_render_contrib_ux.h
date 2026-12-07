@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Human ASCII cards for the volunteer probe, me, init, next, pause and
- * resume documents. Canonical JSON is unchanged. A short buffer, a machine
- * caller, or an unrecognized schema returns 0. */
+ * Human ASCII cards for the volunteer probe, me, init, next, pause,
+ * resume and autopilot documents. Canonical JSON is unchanged. A short
+ * buffer, a machine caller, or an unrecognized schema returns 0. */
 
 #ifndef ZCL_CLI_RENDER_CONTRIB_UX_H
 #define ZCL_CLI_RENDER_CONTRIB_UX_H

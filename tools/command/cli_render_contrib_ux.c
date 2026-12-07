@@ -2,14 +2,15 @@
  *
  * Purpose: pure-ASCII human cards for zcl.contrib_probe.v1,
  * zcl.contrib_me.v1, zcl.contrib_init.v1, zcl.contrib_next.v1,
- * zcl.contrib_pause.v1, zcl.contrib_resume.v1 and, when verified,
- * zcl.contrib_stats.v1.
+ * zcl.contrib_pause.v1, zcl.contrib_resume.v1, zcl.contrib_autopilot.v1
+ * and, when verified, zcl.contrib_stats.v1.
  * Untrusted strings are filtered to printable ASCII so a JSON field cannot
  * inject an ESC sequence. A short buffer or unknown schema returns 0.
  */
 
 #include "command/cli_render.h"
 #include "command/cli_render_contrib_ux.h"
+#include "command/cli_render_contrib_ux_extra.h"
 #include "json/json.h"
 
 #include <stdint.h>
@@ -22,7 +23,7 @@ static size_t ux_refuse(char *out, size_t cap)
     return 0;
 }
 
-static void ux_san(struct buf *b, const char *s, int keep_nl)
+void zcl_cli_ux_san(struct buf *b, const char *s, int keep_nl)
 {
     if (!s)
         return;
@@ -37,6 +38,8 @@ static void ux_san(struct buf *b, const char *s, int keep_nl)
         buf_printf(b, "%c", (c >= 0x20 && c <= 0x7e) ? (char)c : '?');
     }
 }
+
+#define ux_san zcl_cli_ux_san
 
 static const char *ux_yn(const struct json_value *o, const char *key)
 {
@@ -216,7 +219,8 @@ static void ux_init(struct buf *b, const struct json_value *d)
     ux_init_service(b, d);
     buf_printf(b, "Areas: ");
     ux_list(b, json_get(d, "areas"));
-    buf_printf(b, "\nNext: z23 contrib probe && z23 contrib me\n");
+    buf_printf(b, "\n");
+    zcl_cli_ux_render_init_next(b, d);
 }
 
 static int ux_has_text(const struct json_value *v)
@@ -352,6 +356,8 @@ static int ux_kind(const char *schema)
         return 6;
     if (strcmp(schema, "zcl.contrib_stats.v1") == 0)
         return 7;
+    if (strcmp(schema, "zcl.contrib_autopilot.v1") == 0)
+        return 8;
     return 0;
 }
 
@@ -371,6 +377,8 @@ static void ux_render(struct buf *b, int kind, const struct json_value *doc)
         ux_resume(b, doc);
     else if (kind == 7)
         ux_stats_verify(b, doc);
+    else if (kind == 8)
+        zcl_cli_ux_render_autopilot(b, doc);
 }
 
 static const struct json_value *ux_doc(const struct json_value *root,

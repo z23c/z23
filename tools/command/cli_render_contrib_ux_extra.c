@@ -1,0 +1,165 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * Purpose: human card for zcl.contrib_autopilot.v1 and the init next_steps
+ * list. Untrusted strings go through zcl_cli_ux_san. No filesystem, clock,
+ * or process reach.
+ */
+
+#include "command/cli_render_contrib_ux_extra.h"
+#include "json/json.h"
+
+#include <stdint.h>
+#include <string.h>
+
+static int ux_eq(const char *text, const char *want)
+{
+    return text && want && strcmp(text, want) == 0;
+}
+
+static int ux_dry(const struct json_value *d)
+{
+    if (json_get_bool(json_get(d, "dry_run")))
+        return 1;
+    /* The tick reply records a dry run in reason, not a copied flag. */
+    return ux_eq(json_get_str(json_get(d, "reason")), "dry_run");
+}
+
+static int ux_hold(const struct json_value *d)
+{
+    if (json_get_bool(json_get(d, "paused")))
+        return 1;
+    return ux_eq(json_get_str(json_get(d, "outcome")), "paused");
+}
+
+static void ux_tag(struct buf *b, const struct json_value *d)
+{
+    buf_printf(b, "Z23 Volunteer Autopilot ");
+    if (ux_dry(d)) {
+        buf_printf(b, "[DRY RUN]\n");
+        return;
+    }
+    if (ux_hold(d)) {
+        buf_printf(b, "[PAUSED]\n");
+        return;
+    }
+    buf_printf(b, "[");
+    zcl_cli_ux_san(b, json_get_str(json_get(d, "outcome")), 0);
+    buf_printf(b, "]\n");
+}
+
+static void ux_opt(struct buf *b, const char *label, const char *text)
+{
+    if (!text || !text[0])
+        return;
+    buf_printf(b, "%s", label);
+    zcl_cli_ux_san(b, text, 0);
+    buf_printf(b, "\n");
+}
+
+static const char *ux_first(const struct json_value *d, const char *a,
+                            const char *b)
+{
+    const char *text = json_get_str(json_get(d, a));
+    if (text[0])
+        return text;
+    return json_get_str(json_get(d, b));
+}
+
+static const char *ux_mode(const struct json_value *d)
+{
+    const char *mode = json_get_str(json_get(d, "mode"));
+    if (mode[0])
+        return mode;
+    return json_get_str(json_get(d, "final_state"));
+}
+
+static void ux_sha16(struct buf *b, const char *sha)
+{
+    char tmp[17];
+    size_t i = 0;
+    if (!sha)
+        return;
+    while (i < 16 && sha[i]) {
+        tmp[i] = sha[i];
+        i++;
+    }
+    tmp[i] = '\0';
+    zcl_cli_ux_san(b, tmp, 0);
+}
+
+static void ux_bundle(struct buf *b, const struct json_value *d)
+{
+    const char *path = json_get_str(json_get(d, "bundle_path"));
+    const char *sha = json_get_str(json_get(d, "bundle_sha256"));
+    if (!path[0] && !sha[0])
+        return;
+    buf_printf(b, "Bundle: ");
+    if (path[0])
+        zcl_cli_ux_san(b, path, 0);
+    if (sha[0]) {
+        if (path[0])
+            buf_printf(b, " ");
+        ux_sha16(b, sha);
+    }
+    buf_printf(b, "\n");
+}
+
+static void ux_piece(struct buf *b, const char *text, int *any)
+{
+    if (!text || !text[0])
+        return;
+    if (*any)
+        buf_printf(b, ": ");
+    zcl_cli_ux_san(b, text, 0);
+    *any = 1;
+}
+
+static void ux_detail(struct buf *b, const struct json_value *d)
+{
+    const char *code = json_get_str(json_get(d, "error_code"));
+    const char *msg = json_get_str(json_get(d, "error_message"));
+    const char *err = json_get_str(json_get(d, "error"));
+    const char *why = json_get_str(json_get(d, "reason"));
+    int any = 0;
+    if (!code[0] && !msg[0] && !err[0] && !why[0])
+        return;
+    buf_printf(b, "Detail: ");
+    ux_piece(b, code, &any);
+    if (msg[0])
+        ux_piece(b, msg, &any);
+    else if (err[0])
+        ux_piece(b, err, &any);
+    else
+        ux_piece(b, why, &any);
+    buf_printf(b, "\n");
+}
+
+void zcl_cli_ux_render_init_next(struct buf *b, const struct json_value *doc)
+{
+    const struct json_value *steps = json_get(doc, "next_steps");
+    size_t i;
+    if (!steps || steps->type != JSON_ARR || steps->num_children == 0) {
+        buf_printf(b, "Next: z23 contrib probe && z23 contrib me\n");
+        return;
+    }
+    for (i = 0; i < steps->num_children; i++) {
+        buf_printf(b, "Next: ");
+        zcl_cli_ux_san(b, json_get_str(json_at(steps, i)), 0);
+        buf_printf(b, "\n");
+    }
+}
+
+void zcl_cli_ux_render_autopilot(struct buf *b, const struct json_value *doc)
+{
+    ux_tag(b, doc);
+    buf_printf(b, "Ticks: %lld\n",
+               (long long)json_get_int(json_get(doc, "ticks_run")));
+    ux_opt(b, "Card: ", json_get_str(json_get(doc, "card_id")));
+    ux_opt(b, "Driver: ", ux_first(doc, "driver", "driver_used"));
+    ux_opt(b, "Mode: ", ux_mode(doc));
+    ux_bundle(b, doc);
+    ux_detail(b, doc);
+    buf_printf(b,
+               "Tip: z23 contrib me | z23 contrib pause | "
+               "z23 contrib stats\n");
+}

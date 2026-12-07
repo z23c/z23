@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Human cards for the six volunteer contrib schemas. Pipes stay JSON.
+ * Human cards for the volunteer contrib schemas, including autopilot.
+ * Pipes stay JSON.
  * make t-fast-exact ONLY=cli_render
  */
 
@@ -46,6 +47,56 @@ static const char k_init_bare[] =
     "\"mode\":\"auto\",\"driver\":\"grok\","
     "\"config_path\":\"/var/z23/worker.json\","
     "\"systemd_unit_path\":\"\",\"areas\":[\"engine\"]}";
+
+static const char k_init_steps[] =
+    "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
+    "\"mode\":\"auto\",\"driver\":\"grok\","
+    "\"config_path\":\"/var/z23/worker.json\","
+    "\"systemd_unit_path\":\"\",\"areas\":[\"engine\"],"
+    "\"next_steps\":[\"z23 contrib autopilot --dry_run=true\\u001b[31m\","
+    "\"z23 contrib me\"]}";
+
+static const char k_init_empty_steps[] =
+    "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
+    "\"mode\":\"auto\",\"driver\":\"grok\","
+    "\"config_path\":\"/var/z23/worker.json\","
+    "\"systemd_unit_path\":\"\",\"areas\":[\"engine\"],"
+    "\"next_steps\":[]}";
+
+static const char k_auto_dry[] =
+    "{\"schema\":\"zcl.contrib_autopilot.v1\",\"dry_run\":true,"
+    "\"ticks_run\":2,\"outcome\":\"submitted\\u001b[31m\","
+    "\"card_id\":\"card-9\\u001b\",\"driver\":\"grok\\u001b[2J\","
+    "\"mode\":\"offload\",\"bundle_path\":\"/var/z23/b\\u001b.bin\","
+    "\"bundle_sha256\":\"0123456789abcdefDEAD\",\"reason\":\"dry_run\"}";
+
+static const char k_auto_live[] =
+    "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+    "\"schema\":\"zcl.contrib_autopilot.v1\",\"ticks_run\":1,"
+    "\"outcome\":\"submitted\",\"card_id\":\"card-slice\","
+    "\"driver_used\":\"grok\",\"final_state\":\"awaiting_verdict\","
+    "\"bundle_path\":\"/var/z23/out.bundle\","
+    "\"bundle_sha256\":"
+    "\"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\","
+    "\"reason\":\"submitted\"}}";
+
+static const char k_auto_pause[] =
+    "{\"schema\":\"zcl.contrib_autopilot.v1\",\"ticks_run\":1,"
+    "\"outcome\":\"paused\",\"final_state\":\"paused\","
+    "\"reason\":\"operator\\u001b\"}";
+
+static const char k_auto_hold[] =
+    "{\"schema\":\"zcl.contrib_autopilot.v1\",\"paused\":true,"
+    "\"ticks_run\":4,\"outcome\":\"submitted\"}";
+
+static const char k_auto_err[] =
+    "{\"schema\":\"zcl.contrib_autopilot.v1\",\"ticks_run\":3,"
+    "\"outcome\":\"exec_failed\\u001b[31m\","
+    "\"error_code\":\"EXEC\\u001b\","
+    "\"error_message\":\"blew\\u001b[31m up\"}";
+
+static const char k_auto_tip[] =
+    "Tip: z23 contrib me | z23 contrib pause | z23 contrib stats\n";
 
 static const char k_next_hit[] =
     "{\"schema\":\"zcl.contrib_next.v1\",\"selected\":true,"
@@ -175,6 +226,80 @@ static int ux_case_init(void)
         ASSERT(ux_show(k_init_bare, 1, out, sizeof out) > 0);
         ASSERT(strstr(out, "Service:") == NULL);
         ASSERT(strstr(out, "Areas: engine\n") != NULL);
+        ASSERT(strstr(out, "Next: z23 contrib probe && z23 contrib me\n") != NULL);
+        ASSERT(ux_show(k_init_empty_steps, 1, out, sizeof out) > 0);
+        ASSERT(strstr(out, "Next: z23 contrib probe && z23 contrib me\n") != NULL);
+        ASSERT(ux_show(k_init_steps, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT(strstr(out, "Next: z23 contrib autopilot --dry_run=true?[31m\n") != NULL);
+        ASSERT(strstr(out, "Next: z23 contrib me\n") != NULL);
+        ASSERT(strstr(out, "z23 contrib probe && z23 contrib me") == NULL);
+    } TEST_END
+    return failures;
+}
+
+static int ux_case_autopilot(void)
+{
+    int failures = 0;
+    TEST_CASE("contrib autopilot cards cover dry-run, bundle, pause, and errors") {
+        char out[1024];
+        char via[1024];
+        struct json_value root;
+        struct zcl_cli_render_env env;
+        ASSERT(ux_show(k_auto_dry, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT_STR_EQ(out,
+            "Z23 Volunteer Autopilot [DRY RUN]\n"
+            "Ticks: 2\n"
+            "Card: card-9?\n"
+            "Driver: grok?[2J\n"
+            "Mode: offload\n"
+            "Bundle: /var/z23/b?.bin 0123456789abcdef\n"
+            "Detail: dry_run\n"
+            "Tip: z23 contrib me | z23 contrib pause | z23 contrib stats\n");
+        ASSERT(ux_show(k_auto_live, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT_STR_EQ(out,
+            "Z23 Volunteer Autopilot [submitted]\n"
+            "Ticks: 1\n"
+            "Card: card-slice\n"
+            "Driver: grok\n"
+            "Mode: awaiting_verdict\n"
+            "Bundle: /var/z23/out.bundle abcdef0123456789\n"
+            "Detail: submitted\n"
+            "Tip: z23 contrib me | z23 contrib pause | z23 contrib stats\n");
+        memset(&env, 0, sizeof env);
+        env.human = true;
+        env.width = 80;
+        ASSERT(json_read(&root, k_auto_live, strlen(k_auto_live)));
+        ASSERT(zcl_cli_render_contrib(&root, "fleet.contrib.autopilot", &env,
+                                      via, sizeof via) == strlen(out));
+        ASSERT_STR_EQ(via, out);
+        ASSERT(zcl_cli_render_doc(k_auto_live, strlen(k_auto_live),
+                                  "fleet.contrib.autopilot", &env, via,
+                                  sizeof via) == strlen(out));
+        ASSERT_STR_EQ(via, out);
+        json_free(&root);
+        ASSERT(ux_show(k_auto_pause, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT_STR_EQ(out,
+            "Z23 Volunteer Autopilot [PAUSED]\n"
+            "Ticks: 1\n"
+            "Mode: paused\n"
+            "Detail: operator?\n"
+            "Tip: z23 contrib me | z23 contrib pause | z23 contrib stats\n");
+        ASSERT(ux_show(k_auto_hold, 1, out, sizeof out) > 0);
+        ASSERT(strstr(out, "Z23 Volunteer Autopilot [PAUSED]\nTicks: 4\n") == out);
+        ASSERT(strstr(out, k_auto_tip) != NULL);
+        ASSERT(ux_show(k_auto_err, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT_STR_EQ(out,
+            "Z23 Volunteer Autopilot [exec_failed?[31m]\n"
+            "Ticks: 3\n"
+            "Detail: EXEC?: blew?[31m up\n"
+            "Tip: z23 contrib me | z23 contrib pause | z23 contrib stats\n");
+        ASSERT(ux_show(k_auto_dry, 1, out, 16) == 0);
+        ASSERT(out[0] == '\0');
     } TEST_END
     return failures;
 }
@@ -273,6 +398,7 @@ int test_cli_render_contrib_ux_cases(void)
     failures += ux_case_probe();
     failures += ux_case_me();
     failures += ux_case_init();
+    failures += ux_case_autopilot();
     failures += ux_case_next();
     failures += ux_case_pause();
     failures += ux_case_guards();
