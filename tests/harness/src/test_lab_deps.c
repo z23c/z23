@@ -43,6 +43,25 @@ static char g_ld_old_datadir[512];
 #define LD_DEPS "[\"" TPF_COUNT_NAME "\"]"
 #define LD_CASES "[{\"name\":\"count\",\"expect_stdout\":\"count 2\\n\"}]"
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int ld_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int ld_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static bool ld_host_is_linux(void)
 {
 #if defined(__linux__)
@@ -62,7 +81,7 @@ static bool ld_open(void)
         return false;
     snprintf(g_ld_old_datadir, sizeof(g_ld_old_datadir), "%s",
              zcl_native_command_datadir());
-    if (setenv("Z23_LAB_DIR", g_ld_lab, 1) != 0)
+    if (ld_setenv("Z23_LAB_DIR", g_ld_lab) != 0)
         return false;
     zcl_native_bridge_bind_rpc(g_ld_datadir, zcl_native_command_rpc_port());
     return true;
@@ -74,7 +93,7 @@ static void ld_close(void)
                                zcl_native_command_rpc_port());
     (void)zcl_tree_remove(g_ld_lab);
     tpf_rm_rf(g_ld_datadir);
-    (void)unsetenv("Z23_LAB_DIR");
+    (void)ld_unsetenv("Z23_LAB_DIR");
 }
 
 typedef void (*ld_handler)(const struct zcl_command_request *,

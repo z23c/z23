@@ -120,6 +120,16 @@ static int mpc_case_duplicate_keys(void)
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Windows has no setenv; the CRT copy is _putenv_s. */
+static int mpc_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
 #define MPC_BIN "build/bin/z23-dev"
 #define MPC_FIXTURE "build/fixtures/plugin_call_upper"
 #define MPC_OUT 65536
@@ -173,7 +183,7 @@ static bool mpc_env_open(struct mpc_env *e)
         !mpc_join(dot, sizeof(dot), e->home, ".z23") || mkdir(dot, 0700) != 0 ||
         !mpc_join(e->root, sizeof(e->root), dot, "plugins") || mkdir(e->root, 0700) != 0 ||
         !mpc_join(e->dist, sizeof(e->dist), e->base, "dist") ||
-        !mpc_join(key, sizeof(key), e->base, "publisher.key") || setenv("HOME", e->home, 1) != 0)
+        !mpc_join(key, sizeof(key), e->base, "publisher.key") || mpc_setenv("HOME", e->home) != 0)
         return false;
     snprintf(in, sizeof(in), "{\"key\":\"%s\"}", key);
     if (!mpc_call(zcl_native_handle_plugin_keygen, in, &r))
@@ -187,7 +197,7 @@ static bool mpc_env_open(struct mpc_env *e)
 static void mpc_env_close(struct mpc_env *e)
 {
     if (e->old_home[0])
-        (void)setenv("HOME", e->old_home, 1);
+        (void)mpc_setenv("HOME", e->old_home);
     if (e->base[0])
         (void)test_rm_rf_recursive(e->base);
 }

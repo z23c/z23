@@ -20,6 +20,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int dfp_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int dfp_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define FP_OUT_CAP 65536
 #define FP_ORACLE_TIMEOUT_MS 120000
 
@@ -55,24 +74,24 @@ static void fp_pin_env(void)
 {
     size_t n = sizeof(fp_unset_knobs) / sizeof(fp_unset_knobs[0]);
     for (size_t i = 0; i < n; i++)
-        (void)unsetenv(fp_unset_knobs[i]);
-    (void)setenv("LC_ALL", "C", 1);
-    (void)setenv("ZCL_FAST_CHANGED_FILES_ONLY", "1", 1);
-    (void)setenv("ZCL_FAST_CC", "cc", 1);
-    (void)setenv("ZCL_FAST_JOBS", "4", 1);
-    (void)setenv("ZCL_FAST_CACHE", "0", 1);
+        (void)dfp_unsetenv(fp_unset_knobs[i]);
+    (void)dfp_setenv("LC_ALL", "C");
+    (void)dfp_setenv("ZCL_FAST_CHANGED_FILES_ONLY", "1");
+    (void)dfp_setenv("ZCL_FAST_CC", "cc");
+    (void)dfp_setenv("ZCL_FAST_JOBS", "4");
+    (void)dfp_setenv("ZCL_FAST_CACHE", "0");
 }
 
 static void fp_set_hints(const char *changed, const char *file)
 {
     if (changed[0])
-        (void)setenv("ZCL_FAST_CHANGED_FILES", changed, 1);
+        (void)dfp_setenv("ZCL_FAST_CHANGED_FILES", changed);
     else
-        (void)unsetenv("ZCL_FAST_CHANGED_FILES");
+        (void)dfp_unsetenv("ZCL_FAST_CHANGED_FILES");
     if (file && file[0])
-        (void)setenv("ZCL_FAST_CHANGED_FILES_FILE", file, 1);
+        (void)dfp_setenv("ZCL_FAST_CHANGED_FILES_FILE", file);
     else
-        (void)unsetenv("ZCL_FAST_CHANGED_FILES_FILE");
+        (void)dfp_unsetenv("ZCL_FAST_CHANGED_FILES_FILE");
 }
 
 /* Null-safe views over the parsed JSON, so a missing key compares as "". */
@@ -222,7 +241,7 @@ static int fp_refusal_case(const char *knob, const char *value)
 {
     struct zcl_command_reply reply;
     int bad = 0;
-    (void)setenv(knob, value, 1);
+    (void)dfp_setenv(knob, value);
     fp_set_hints("engine/composition/src/args.c", "");
     fp_run_leaf(&reply);
     if (reply.status != ZCL_COMMAND_STATUS_BLOCKED) {
@@ -231,7 +250,7 @@ static int fp_refusal_case(const char *knob, const char *value)
         bad = 1;
     }
     zcl_command_reply_free(&reply);
-    (void)unsetenv(knob);
+    (void)dfp_unsetenv(knob);
     return bad;
 }
 

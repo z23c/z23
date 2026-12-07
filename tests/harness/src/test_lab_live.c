@@ -71,6 +71,25 @@ int test_lab_live(void)
 }
 #else
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int ll_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int ll_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 struct lv_env {
     char base[PATH_MAX], home[PATH_MAX], root[PATH_MAX], dist[PATH_MAX], key[PATH_MAX];
     char old_home[PATH_MAX];
@@ -128,8 +147,8 @@ static bool lv_env_open_ex(struct lv_env *e, bool list_key)
     const char *home = getenv("HOME");
     memset(e, 0, sizeof(*e));
     snprintf(e->old_home, sizeof(e->old_home), "%s", home ? home : "");
-    if (!lv_env_dirs(e, lab) || setenv("HOME", e->home, 1) != 0 ||
-        setenv("Z23_LAB_DIR", lab, 1) != 0)
+    if (!lv_env_dirs(e, lab) || ll_setenv("HOME", e->home) != 0 ||
+        ll_setenv("Z23_LAB_DIR", lab) != 0)
         return false;
     snprintf(in, sizeof(in), "{\"key\":\"%s\"}", e->key);
     if (!lv_call(zcl_native_handle_plugin_keygen, in, &r))
@@ -148,8 +167,8 @@ static bool lv_env_open(struct lv_env *e)
 static void lv_env_close(struct lv_env *e)
 {
     if (e->old_home[0])
-        (void)setenv("HOME", e->old_home, 1);
-    (void)unsetenv("Z23_LAB_DIR");
+        (void)ll_setenv("HOME", e->old_home);
+    (void)ll_unsetenv("Z23_LAB_DIR");
     if (e->base[0])
         (void)test_rm_rf_recursive(e->base);
 }

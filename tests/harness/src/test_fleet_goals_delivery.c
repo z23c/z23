@@ -22,6 +22,25 @@
 #define FGD_AFTER "2026-10-24T00:00:00Z"
 #define FGD_BEFORE "2026-10-23T18:04:59Z"
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int fgd_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int fgd_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 static char fgd_dir[512];
 static int fgd_seq;
 
@@ -64,7 +83,7 @@ static void fgd_meta_begin(void)
     char dir[640];
     (void)snprintf(dir, sizeof(dir), "%s/meta%d", fgd_dir, ++fgd_seq);
     (void)mkdir(dir, 0700);
-    (void)setenv("Z23_AGENT_META_ROOT", dir, 1);
+    (void)fgd_setenv("Z23_AGENT_META_ROOT", dir);
 }
 
 static void fgd_meta(const char *id, const char *label)
@@ -532,7 +551,7 @@ int test_fleet_goals_delivery(void)
     int (*const tests[])(void) = {fgd_t1, fgd_t2, fgd_t3, fgd_t4, fgd_t5, fgd_t6, fgd_t7, fgd_t8, fgd_t9, fgd_t10, fgd_t11, fgd_t12, fgd_t13, fgd_t14};
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
         failures += tests[i]();
-    (void)unsetenv("Z23_AGENT_META_ROOT");
+    (void)fgd_unsetenv("Z23_AGENT_META_ROOT");
     (void)test_rm_rf_recursive(fgd_dir);
     if (failures == 0)
         printf("test_fleet_goals_delivery: all passed\n");
