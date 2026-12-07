@@ -2261,6 +2261,131 @@ int test_dev_land_status_observation(void)
 #endif
 
 #if !defined(_WIN32)
+static bool dlx_excerpt_outcome(const char *land, const char *log)
+{
+    char path[1100], row[1400];
+    (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", land);
+    (void)snprintf(row, sizeof(row), "{\"seq\":1,\"state\":\"failed\","
+                   "\"attempt\":1,\"tip\":\"%040x\",\"log_path\":\"%s\"}\n", 1u, log);
+    return dlx_write(path, row);
+}
+
+static bool dlx_excerpt_large_log(const char *path)
+{
+    FILE *file = fopen(path, "w");
+    if (!file) return false;
+    char line[258];
+    for (size_t i = 0; i < sizeof(line) - 2; i++)
+        line[i] = i % 2 ? '\\' : '"';
+    line[sizeof(line) - 2] = '\n';
+    line[sizeof(line) - 1] = '\0';
+    bool ok = fputs("FAIL outside the tail\n", file) >= 0;
+    for (size_t i = 0; ok && i < 300; i++) ok = fputs(line, file) >= 0;
+    ok = ok && fprintf(file, "%0450u FAIL tail assertion\n", 0u) > 0;
+    for (size_t i = 0; ok && i < 20; i++) ok = fputs(line, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool dlx_excerpt_status_budget(struct json_value *doc, const char *mode,
+                                      size_t budget)
+{
+    struct dlx_call call;
+    char wire[65536];
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    dlx_begin(&call, "status");
+    bool ok = !strcmp(mode, "summary") ||
+              (!strcmp(mode, "tip") ? json_push_kv_str(&call.input, "tip",
+                    "0000000000000000000000000000000000000001")
+                                   : json_push_kv_int(&call.input, "seq", 1));
+    if (ok && !strcmp(mode, "json"))
+        ok = json_push_kv_bool(&call.input, "json", true);
+    if (ok) {
+        json_free(doc);
+        size_t len = zcl_command_registry_execute_json(zcl_command_catalog(),
+            call.request.spec, NULL, &call.input, false, "dev.land.status",
+            NULL, budget, 0, NULL, wire, sizeof(wire), &code);
+        ok = len > 0 && len < sizeof(wire) && json_read(doc, wire, len) &&
+             code == ZCL_COMMAND_EXIT_OK && json_get_bool(json_get(doc, "ok"));
+    }
+    dlx_end(&call);
+    return ok;
+}
+
+static bool dlx_excerpt_status(struct json_value *doc, const char *mode)
+{
+    return dlx_excerpt_status_budget(doc, mode, 0);
+}
+
+static const char *dlx_excerpt_text(const struct json_value *doc)
+{
+    const struct json_value *data = json_get(doc, "data");
+    return dlx_jstr(json_at(json_get(data, "outcomes"), 0), "failure_excerpt");
+}
+
+static int dlx_status_excerpt_case(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    char land[1024], log[1100], secret[1100], other[1100], root[4096];
+    TEST("land: explicit failed status includes only safe bounded log diagnostics") {
+        dlx_isolate("status_excerpt");
+        ASSERT(platform_state_root(root, sizeof(root)));
+        dlx_landdir(land, sizeof(land));
+        (void)snprintf(log, sizeof(log), "%s/logs/land-1-a1.log", land);
+        ASSERT(dlx_write_dep(land, "logs/land-1-a1.log",
+            "checking candidate\n\033[31mFAIL test parity\033[0m\r\n"
+            "\033]0;hidden title\007source.c:7: error: bad assertion\001\n"));
+        ASSERT(dlx_excerpt_outcome(land, log));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc),
+                      "FAIL test parity\nsource.c:7: error: bad assertion");
+        ASSERT(strstr(dlx_jstr(json_get(&doc, "data"), "screen"), dlx_excerpt_text(&doc)));
+        ASSERT(dlx_excerpt_status(&doc, "json"));
+        ASSERT(strstr(dlx_excerpt_text(&doc), "FAIL test parity"));
+        ASSERT(json_get(json_get(&doc, "data"), "screen") == NULL);
+        ASSERT(dlx_excerpt_status(&doc, "summary"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(strstr(dlx_jstr(json_get(&doc, "data"), "screen"), "FAIL test parity") == NULL);
+        ASSERT(dlx_excerpt_status(&doc, "tip"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(dlx_excerpt_large_log(log));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT(strlen(dlx_excerpt_text(&doc)) <= 1200);
+        ASSERT(strstr(dlx_excerpt_text(&doc), "FAIL tail assertion"));
+        ASSERT(strstr(dlx_excerpt_text(&doc), "outside the tail") == NULL);
+        ASSERT(dlx_excerpt_status_budget(&doc, "seq", 2048));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(dlx_write(log, "first line\n\nlast line\n"));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "first line\nlast line");
+        (void)snprintf(secret, sizeof(secret), "%s/secret", land);
+        ASSERT(dlx_write(secret, "FAIL private sentinel\n"));
+        (void)snprintf(other, sizeof(other), "%s/logs/../secret", land);
+        ASSERT(dlx_excerpt_outcome(land, other));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(dlx_excerpt_outcome(land, secret));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(unlink(log) == 0);
+        ASSERT(symlink(secret, log) == 0);
+        ASSERT(dlx_excerpt_outcome(land, log));
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(strstr(dlx_jstr(json_get(&doc, "data"), "screen"), "private sentinel") == NULL);
+        ASSERT(unlink(log) == 0);
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        ASSERT(mkfifo(log, 0600) == 0);
+        ASSERT(dlx_excerpt_status(&doc, "seq"));
+        ASSERT_STR_EQ(dlx_excerpt_text(&doc), "");
+        PASS();
+    } _test_next:;
+    json_free(&doc);
+    dlx_restore();
+    return failures;
+}
+
 /* dev.land.status through the registry executor, the path z23_run takes: the
  * leaf must be READY with a handler in every build (not COMPAT_ONLY), answer
  * ok:true over a fixture state root, and refuse a smuggled mutating verb. */
@@ -2306,7 +2431,7 @@ int test_dev_land_status_registry_run(void)
         json_free(&input);
     }
     dlx_restore();
-    return failures;
+    return failures + dlx_status_excerpt_case();
 }
 #endif
 

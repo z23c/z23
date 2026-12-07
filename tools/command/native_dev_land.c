@@ -6059,12 +6059,175 @@ static size_t dl_status_data_budget(const struct zcl_command_request *req)
     return cap > 1024 ? cap - 1024 : 0;
 }
 
+#if !defined(_WIN32)
+enum { DL_LOG_TAIL = 16384, DL_LOG_LINES = 16 };
+
+static int dl_status_log_open(const struct dl_dirs *d, const char *path)
+{
+    size_t prefix = strlen(d->logs);
+    if (strncmp(path, d->logs, prefix) != 0 || path[prefix] != '/') return -1;
+    const char *name = path + prefix + 1;
+    /* Attempt logs are direct children. Never resolve a ledger-supplied directory. */
+    if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+        return -1;
+    int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+    int land = open(d->land, flags | O_DIRECTORY);
+    if (land < 0) return -1;
+    int logs = openat(land, "logs", flags | O_DIRECTORY);
+    close(land);
+    if (logs < 0) return -1;
+    int fd = openat(logs, name, flags | O_NONBLOCK);
+    close(logs);
+    return fd;
+}
+
+static ssize_t dl_status_log_tail(int fd, char tail[DL_LOG_TAIL + 1], bool *partial)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return -1;
+    off_t start = st.st_size > DL_LOG_TAIL ? st.st_size - DL_LOG_TAIL : 0;
+    *partial = start > 0;
+    return pread(fd, tail, (size_t)(st.st_size - start), start);
+}
+
+static const char *dl_status_terminal_string_end(const char *p, const char *end)
+{
+    while (p < end) {
+        if (*p == '\a') return p + 1;
+        if (*p == '\033' && end - p > 1 && p[1] == '\\') return p + 2;
+        p++;
+    }
+    return p;
+}
+
+static const char *dl_status_csi_end(const char *p, const char *end)
+{
+    while (p < end && *p >= ' ' && *p <= '?') p++;
+    return p < end && *p >= '@' && *p <= '~' ? p + 1 : p;
+}
+
+/* Consume CSI, terminal strings (OSC, DCS, SOS, PM and APC), and short escapes. */
+static const char *dl_status_escape_end(const char *p, const char *end)
+{
+    if (p == end) return p;
+    char kind = *p++;
+    if (kind == '[') return dl_status_csi_end(p, end);
+    if (kind && strchr("]PX^_", kind))
+        return dl_status_terminal_string_end(p, end);
+    if (kind < ' ' || kind > '~') return p - 1;
+    if (kind > '/') return p;
+    while (p < end && *p >= ' ' && *p <= '/') p++;
+    return p < end && *p >= '0' && *p <= '~' ? p + 1 : p;
+}
+
+static void dl_status_log_ascii(char *text, size_t len)
+{
+    char *out = text;
+    const char *end = text + len;
+    for (const char *p = text; p < end;) {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == '\033')
+            p = dl_status_escape_end(p, end);
+        else if (ch == '\n' || (ch >= ' ' && ch <= '~'))
+            *out++ = (char)ch;
+    }
+    *out = '\0';
+}
+
+static const char *dl_status_failure_marker(const char *line)
+{
+    const char *marker = strstr(line, "FAIL");
+    if (!marker) marker = strstr(line, "error:");
+    return marker ? marker : strstr(line, "NEW ");
+}
+
+static char *dl_status_excerpt_start(char *text)
+{
+    char *recent[DL_LOG_LINES];
+    char *marked = NULL;
+    size_t lines = 0;
+    for (char *p = text; *p;) {
+        char *end = strchr(p, '\n');
+        if (end) *end = '\0';
+        if (p[strspn(p, " ")]) {
+            recent[lines % DL_LOG_LINES] = p;
+            if (dl_status_failure_marker(p))
+                marked = lines ? recent[(lines - 1) % DL_LOG_LINES] : p;
+            lines++;
+        }
+        if (!end) break;
+        *end = '\n';
+        p = end + 1;
+    }
+    if (marked) return marked;
+    size_t first = lines > DL_LOG_LINES ? lines - DL_LOG_LINES : 0;
+    return lines ? recent[first % DL_LOG_LINES] : text;
+}
+
+static size_t dl_status_excerpt_lines(char *p, const char *lines[DL_LOG_LINES])
+{
+    size_t count = 0;
+    while (*p && count < DL_LOG_LINES) {
+        char *end = strchr(p, '\n');
+        if (end) *end = '\0';
+        if (p[strspn(p, " ")]) lines[count++] = p;
+        if (!end) break;
+        p = end + 1;
+    }
+    return count;
+}
+
+static void dl_status_excerpt_copy(char *p, char out[DLSC_EXCERPT_MAX + 1])
+{
+    const char *lines[DL_LOG_LINES];
+    size_t count = dl_status_excerpt_lines(p, lines);
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i) out[used++] = '\n';
+        /* Reserve bytes for later lines even when a source line is huge. */
+        size_t left = count - i;
+        size_t cap = (DLSC_EXCERPT_MAX - used - (left - 1)) / left;
+        const char *line = lines[i];
+        const char *marker = dl_status_failure_marker(line);
+        if (marker && (size_t)(marker - line) + 6 > cap)
+            line = marker - cap / 3;
+        size_t len = strlen(line);
+        if (len > cap) len = cap;
+        memcpy(out + used, line, len);
+        used += len;
+    }
+    out[used] = '\0';
+}
+
+static void dl_status_failure_excerpt(const struct dl_dirs *d,
+                                      const struct dlsc_hit *hit,
+                                      char out[DLSC_EXCERPT_MAX + 1])
+{
+    if (!hit->seq || !dlsc_hit_is_listed(hit, &hit->o_row) ||
+        strcmp(hit->o_row.state, "failed") != 0 || !hit->o_row.log_path[0])
+        return;
+    int fd = dl_status_log_open(d, hit->o_row.log_path);
+    if (fd < 0) return;
+    char tail[DL_LOG_TAIL + 1];
+    bool partial = false;
+    ssize_t len = dl_status_log_tail(fd, tail, &partial);
+    close(fd);
+    if (len <= 0) return;
+    char *end = tail + len;
+    char *newline = partial ? memchr(tail, '\n', (size_t)len) : NULL;
+    /* Prefer whole lines, but retain a diagnostic on a single oversized line. */
+    char *start = newline && newline + 1 < end ? newline + 1 : tail;
+    dl_status_log_ascii(start, (size_t)(end - start));
+    dl_status_excerpt_copy(dl_status_excerpt_start(start), out);
+}
+#endif
+
 static bool dl_status_push_screen(struct json_value *data,
                                   const struct dl_status_view *v, long long now,
                                   const struct dl_steer_view *steer,
                                   size_t budget)
 {
-    char screen[16384];
+    char screen[DLSC_SCREEN_CAP];
     size_t used;
     if (!dl_status_screen_header(v->nqueued, v->have_inflight, screen,
                                  sizeof(screen), &used))
@@ -6105,12 +6268,16 @@ static bool dl_status_push_result(struct zcl_command_reply *reply,
         return false;
     if (v->poll)
         return json_write(data, NULL, 0) <= budget;
+    char excerpt[DLSC_EXCERPT_MAX + 1] = {0};
+#if !defined(_WIN32)
+    dl_status_failure_excerpt(d, &v->hit, excerpt);
+#endif
     return dlmr_push_status(data, v->main_red, v->nred) &&
            dlrb_push_status(data, v->rows, v->nrows) &&
            (v->want_json || dl_status_push_screen(data, v, now, &steer, budget)) &&
            dlsc_fit_rows(data, budget, v->rows, v->nrows, v->nqueued,
                          &v->outcomes, v->noutcomes,
-                         dlsc_hit_is_listed(&v->hit, &v->hit.o_row), !v->want_json);
+                         dlsc_hit_is_listed(&v->hit, &v->hit.o_row), !v->want_json, excerpt);
 }
 
 static void dl_status(const struct zcl_command_request *req,

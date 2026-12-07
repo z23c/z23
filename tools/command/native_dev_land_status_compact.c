@@ -120,13 +120,41 @@ static bool dlsc_queue_suffix(struct json_value *out, const struct dl_row *rows,
     return true;
 }
 
+static bool dlsc_push_excerpt(struct json_value *item, struct json_value *screen,
+                              const char *excerpt, size_t *remaining)
+{
+    if (!excerpt[0]) return true;
+    static const char heading[] = "\nFailure excerpt:\n";
+    struct json_value text = {.type = JSON_STR, .val.s = (char *)excerpt};
+    size_t escaped = json_write(&text, NULL, 0);
+    size_t cost = sizeof(",\"failure_excerpt\":") - 1 + escaped;
+    if (screen)
+        cost += sizeof(heading) - 1 + escaped; /* Two newlines offset the string quotes. */
+    if (cost > *remaining) return true;
+    if (!json_push_kv(item, "failure_excerpt", &text)) return false;
+    if (screen) {
+        char joined[DLSC_SCREEN_CAP + sizeof(heading) + DLSC_EXCERPT_MAX];
+        int n = snprintf(joined, sizeof(joined), "%s%s%s", json_get_str(screen),
+                         heading, excerpt);
+        if (n < 0 || (size_t)n >= sizeof(joined)) return false;
+        json_set_str(screen, joined);
+        if (screen->type != JSON_STR) return false;
+    }
+    *remaining -= cost;
+    return true;
+}
+
 static bool dlsc_outcome_suffix(struct json_value *out, const struct json_value *rows,
-                                bool selected, size_t *remaining)
+                                bool selected, size_t *remaining,
+                                struct json_value *screen, const char *excerpt)
 {
     size_t n = json_size(rows), first = n;
     const struct json_value *mine = selected ? json_at(rows, 0) : NULL;
-    if (mine && dlsc_charge_row(mine, false, remaining) && !json_push_back(out, mine))
-        return false;
+    if (mine && dlsc_charge_row(mine, false, remaining)) {
+        if (!json_push_back(out, mine) ||
+            !dlsc_push_excerpt(&out->children[0], screen, excerpt, remaining))
+            return false;
+    }
     while (first > (mine ? 1u : 0u) &&
            dlsc_charge_row(json_at(rows, first - 1), first < n || json_size(out) > 0,
                            remaining))
@@ -151,7 +179,7 @@ static bool dlsc_row_fields(struct json_value *data, size_t queued_count, bool c
 bool dlsc_fit_rows(struct json_value *data, size_t budget,
                    const struct dl_row *rows, size_t nrows, size_t queued_count,
                    const struct json_value *outcomes, size_t outcome_count,
-                   bool selected_outcome, bool compact)
+                   bool selected_outcome, bool compact, const char *excerpt)
 {
     if (!dlsc_row_fields(data, queued_count, compact))
         return false;
@@ -163,7 +191,8 @@ bool dlsc_fit_rows(struct json_value *data, size_t budget,
     if (base > budget || counter > budget - base)
         return false;
     size_t remaining = budget - base - counter;
-    if (!dlsc_outcome_suffix(shown_outcomes, outcomes, selected_outcome, &remaining) ||
+    if (!dlsc_outcome_suffix(shown_outcomes, outcomes, selected_outcome, &remaining,
+                             json_get_mut(data, "screen"), excerpt) ||
         !dlsc_queue_suffix(shown_queue, rows, nrows, &remaining))
         return false;
     json_set_int(json_get_mut(data, "queued_omitted"),

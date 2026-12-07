@@ -16,6 +16,8 @@
 
 #define DLSC_ROWS 3u
 #define DLSC_DETAIL_MAX 200u
+#define DLSC_EXCERPT_MAX 1200u
+#define DLSC_SCREEN_CAP 16384u
 
 /* Index of the first of `n` oldest-first outcome rows the compact form keeps. */
 size_t dlsc_first(size_t n);
@@ -31,7 +33,7 @@ bool dlsc_push_row(struct json_value *arr, const struct dl_row *r);
 bool dlsc_fit_rows(struct json_value *data, size_t budget,
                    const struct dl_row *rows, size_t nrows, size_t queued_count,
                    const struct json_value *outcomes, size_t outcome_count,
-                   bool selected_outcome, bool compact);
+                   bool selected_outcome, bool compact, const char *excerpt);
 
 /* "Did MY submission land?" The caller names its row by seq (what submit
  * returned), else by tip (full or >= 12 hex prefix of the SUBMITTED commit),
