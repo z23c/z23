@@ -40,7 +40,7 @@ bool db_wallet_backup_receipt_save(
         LOG_FAIL("wallet_backup_receipt", "save: receipt is NULL");
 
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "INSERT INTO wallet_backup_receipts("
         "singleton_id,completed_unix,key_count,tables_verified,size_bytes,"
         "file_sha3,backup_path) VALUES(1,?,?,?,?,?,?) "
@@ -68,7 +68,7 @@ bool db_wallet_backup_receipt_find(
         LOG_FAIL("wallet_backup_receipt", "find: invalid arguments");
     memset(out, 0, sizeof(*out));
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT completed_unix,key_count,tables_verified,size_bytes,"
         "file_sha3,backup_path FROM wallet_backup_receipts "
         "WHERE singleton_id=1",

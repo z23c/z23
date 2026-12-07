@@ -289,7 +289,7 @@ bool db_wallet_tx_save(struct node_db *ndb, const struct db_wallet_tx *t)
     wallet_tx_init_hooks();
     struct ar_callbacks *cbs = db_wallet_tx_callbacks();
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "INSERT OR REPLACE INTO wallet_transactions"
         "(txid,raw_tx,block_hash,block_height,time_received,from_me,fee)"
         " VALUES(?,?,?,?,?,?,?)",
@@ -312,10 +312,10 @@ bool db_wallet_tx_save(struct node_db *ndb, const struct db_wallet_tx *t)
 enum db_wallet_tx_presence db_wallet_tx_presence_checked(struct node_db *ndb,
                                                        const uint8_t txid[32])
 {
-    if (!ndb || !ndb->open || !ndb->db || !txid) return DB_WALLET_TX_ERROR;
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !txid) return DB_WALLET_TX_ERROR;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db, "SELECT 1 FROM wallet_transactions WHERE txid=?", -1, &s, NULL) != SQLITE_OK) {
-        LOG_WARN("wallet_tx", "transaction presence prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), "SELECT 1 FROM wallet_transactions WHERE txid=?", -1, &s, NULL) != SQLITE_OK) {
+        LOG_WARN("wallet_tx", "transaction presence prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
         return DB_WALLET_TX_ERROR;
     }
     enum db_wallet_tx_presence result = DB_WALLET_TX_ERROR;
@@ -327,7 +327,7 @@ enum db_wallet_tx_presence db_wallet_tx_presence_checked(struct node_db *ndb,
     }
     if (sqlite3_finalize(s) != SQLITE_OK) result = DB_WALLET_TX_ERROR;
     if (result == DB_WALLET_TX_ERROR)
-        LOG_WARN("wallet_tx", "transaction presence query failed: %s", sqlite3_errmsg(ndb->db));
+        LOG_WARN("wallet_tx", "transaction presence query failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     return result;
 }
 
@@ -342,7 +342,7 @@ bool db_wallet_tx_delete(struct node_db *ndb, const uint8_t txid[32])
 
     /* dependent: :destroy — delete child wallet_utxos */
     sqlite3_stmt *du = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "DELETE FROM wallet_utxos WHERE txid=?", -1, &du, NULL);
     if (du) {
         AR_BIND_BLOB(du, 1, txid, 32);
@@ -351,14 +351,14 @@ bool db_wallet_tx_delete(struct node_db *ndb, const uint8_t txid[32])
     }
 
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_DESTROY(ndb, s, "DELETE FROM wallet_transactions WHERE txid=?",
+    AR_WALLET_ADHOC_DESTROY(ndb, s, "DELETE FROM wallet_transactions WHERE txid=?",
         cbs, &t, AR_BIND_BLOB(s, 1, txid, 32));
 }
 
 int db_wallet_tx_count(struct node_db *ndb)
 {
     if (!ndb->open) return 0;
-    AR_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_transactions");
+    AR_WALLET_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_transactions");
 }
 
 void db_wallet_utxo_free(struct db_wallet_utxo *u)
@@ -374,7 +374,7 @@ int db_wallet_tx_list(struct node_db *ndb, struct db_wallet_tx *out,
 {
     if (!ndb->open || !out || max == 0) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,raw_tx,block_hash,block_height,time_received,from_me,fee"
         " FROM wallet_transactions"
         " ORDER BY time_received DESC, txid DESC"
@@ -393,7 +393,7 @@ int db_wallet_tx_recent_raw(struct node_db *ndb,
 
     if (!ndb || !ndb->open || !out || max == 0)
         return 0;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT raw_tx, block_height "
         "FROM wallet_transactions "
         "WHERE raw_tx IS NOT NULL "
@@ -421,7 +421,7 @@ int db_wallet_tx_list_unconfirmed(struct node_db *ndb,
 
     if (!ndb || !ndb->open || !out || max == 0)
         return 0;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid FROM wallet_transactions "
         "WHERE block_height IS NULL OR block_height = 0 "
         "ORDER BY time_received DESC, txid DESC "
@@ -439,7 +439,7 @@ bool db_wallet_tx_update_block_height(struct node_db *ndb,
 
     if (!ndb || !ndb->open || !txid || block_height <= 0)
         return false;
-    AR_EXEC_CHANGED_BOOL(ndb, s,
+    AR_WALLET_EXEC_CHANGED_BOOL(ndb, s,
         "UPDATE wallet_transactions SET block_height=? WHERE txid=?",
         AR_BIND_INT(s, 1, block_height);
         AR_BIND_BLOB(s, 2, txid, 32));
@@ -505,8 +505,8 @@ enum db_wallet_utxo_cutover_result db_wallet_utxo_cutover_merge(
     struct node_db *ndb, const struct db_wallet_utxo *u,
     struct db_wallet_utxo_cutover_delivery *delivery)
 {
-    if (!ndb || !ndb->open || !ndb->db || !u ||
-        sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_WRITE || u->is_spent ||
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !u ||
+        sqlite3_txn_state(node_db_wallet_sqlite(ndb), "main") != SQLITE_TXN_WRITE || u->is_spent ||
         !db_utxo_cutover_event_room(delivery))
         return DB_UTXO_CUTOVER_ERROR;
     struct ar_callbacks callbacks;
@@ -518,10 +518,10 @@ enum db_wallet_utxo_cutover_result db_wallet_utxo_cutover_merge(
         "VALUES(?,?,?,?,?,?,?) ON CONFLICT(txid,vout) DO UPDATE SET height=excluded.height "
         "WHERE wallet_utxos.value=excluded.value AND wallet_utxos.address_hash=excluded.address_hash "
         "AND wallet_utxos.script=excluded.script AND wallet_utxos.is_coinbase=excluded.is_coinbase";
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK) return DB_UTXO_CUTOVER_ERROR;
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) != SQLITE_OK) return DB_UTXO_CUTOVER_ERROR;
     bool bound = db_utxo_cutover_bind_output(s, u);
     int rc = bound ? AR_STEP_WRITE(s) : SQLITE_ERROR;
-    int changed = sqlite3_changes(ndb->db);
+    int changed = sqlite3_changes(node_db_wallet_sqlite(ndb));
     sqlite3_finalize(s);
     if (rc != SQLITE_DONE) return DB_UTXO_CUTOVER_ERROR;
     if (changed != 1) return DB_UTXO_CUTOVER_CONFLICT;
@@ -534,16 +534,16 @@ enum db_wallet_utxo_cutover_result db_wallet_utxo_cutover_spend(
     struct node_db *ndb, const uint8_t txid[32], uint32_t vout,
     const uint8_t spent_by[32], int vin)
 {
-    if (!ndb || !ndb->open || !ndb->db || !txid || !spent_by || vin < 0 ||
-        !memcmp(spent_by, ZERO_HASH, 32) || sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_WRITE)
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !txid || !spent_by || vin < 0 ||
+        !memcmp(spent_by, ZERO_HASH, 32) || sqlite3_txn_state(node_db_wallet_sqlite(ndb), "main") != SQLITE_TXN_WRITE)
         return DB_UTXO_CUTOVER_ERROR;
     sqlite3_stmt *s = NULL;
     const char *sql = "UPDATE wallet_utxos SET spent_txid=?,spent_vin=? WHERE txid=? AND vout=? "
         "AND (spent_txid IS NULL OR (spent_txid=? AND spent_vin=?))";
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK) return DB_UTXO_CUTOVER_ERROR;
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) != SQLITE_OK) return DB_UTXO_CUTOVER_ERROR;
     bool bound = db_utxo_cutover_bind_spend(s, txid, vout, spent_by, vin);
     int rc = bound ? AR_STEP_WRITE(s) : SQLITE_ERROR;
-    int changed = sqlite3_changes(ndb->db);
+    int changed = sqlite3_changes(node_db_wallet_sqlite(ndb));
     sqlite3_finalize(s);
     return rc != SQLITE_DONE ? DB_UTXO_CUTOVER_ERROR :
         (changed == 1 ? DB_UTXO_CUTOVER_OK : DB_UTXO_CUTOVER_CONFLICT);
@@ -606,8 +606,8 @@ static bool db_utxo_reemit_finish(sqlite3 *db, bool ok)
 bool db_wallet_utxo_reemit_all(struct node_db *ndb)
 {
     event_log_t *log = wallet_projection_event_log();
-    if (!ndb || !ndb->open || !ndb->db || !log) return false;
-    sqlite3 *db = ndb->db;
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !log) return false;
+    sqlite3 *db = node_db_wallet_sqlite(ndb);
     sqlite3_mutex *mu = sqlite3_db_mutex(db);
     if (!mu || sqlite3_mutex_try(mu) != SQLITE_OK) return false;
     bool ok = false;
@@ -732,7 +732,7 @@ static bool db_cutover_validate_existing(struct node_db *ndb, struct wallet *w,
 {
     sqlite3_stmt *s = NULL;
     const char *sql = "SELECT txid,vout,value,address_hash,script,height,is_coinbase,spent_txid,spent_vin FROM wallet_utxos";
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK) return false;
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) != SQLITE_OK) return false;
     int rc; bool ok = true;
     while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW)
         if (!db_cutover_existing_row(s, w, plan, projection)) { ok = false; break; }
@@ -885,9 +885,9 @@ static bool db_cutover_validate_old_spends(struct wallet *w, struct wallet_cutov
 static bool db_cutover_projection_valid(struct node_db *ndb, struct wallet *wallet,
     const struct wallet_cutover_v2_plan *plan, const struct db_wallet_utxo_cutover_projection *projection)
 {
-    return ndb && ndb->open && ndb->db && wallet && plan && projection &&
+    return ndb && ndb->open && node_db_wallet_sqlite(ndb) && wallet && plan && projection &&
         projection->delivery && projection->classify_unconfirmed && projection->reference_coin &&
-        sqlite3_txn_state(ndb->db, "main") == SQLITE_TXN_WRITE && ar_after_commit_depth() == 1;
+        sqlite3_txn_state(node_db_wallet_sqlite(ndb), "main") == SQLITE_TXN_WRITE && ar_after_commit_depth() == 1;
 }
 
 bool db_wallet_utxo_cutover_project(void *ctx, struct node_db *ndb,
@@ -937,7 +937,7 @@ bool db_wallet_utxo_mark_spent(struct node_db *ndb,
     AR_BIND_BLOB(s, 3, txid, 32);
     AR_BIND_INT(s, 4, (int)vout);
     bool ok = AR_STEP_DONE(s);
-    return ok && sqlite3_changes(ndb->db) > 0;
+    return ok && sqlite3_changes(node_db_wallet_sqlite(ndb)) > 0;
 }
 
 bool db_wallet_utxo_find(struct node_db *ndb,
@@ -946,7 +946,7 @@ bool db_wallet_utxo_find(struct node_db *ndb,
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT value,address_hash,script,height,spent_txid,spent_vin,is_coinbase"
         " FROM wallet_utxos WHERE txid=? AND vout=?",
         AR_BIND_BLOB(s, 1, txid, 32);
@@ -998,11 +998,11 @@ int64_t db_wallet_utxo_balance_with_count(struct node_db *ndb, int *utxo_count)
 int64_t db_wallet_utxo_spendable_balance(struct node_db *ndb, int *utxo_count)
 {
     if (utxo_count) *utxo_count = -1;
-    if (!ndb || !ndb->open || !ndb->db) return -1;
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb)) return -1;
     int tip = db_wallet_chain_tip_height(ndb);
     if (tip < 0) return -1;
     sqlite3_stmt *s = NULL;
-    bool ok = sqlite3_prepare_v2(ndb->db,
+    bool ok = sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT COALESCE(SUM(value),0), COUNT(*) FROM wallet_utxos"
         " WHERE spent_txid IS NULL AND (is_coinbase=0 OR height <= ?)",
         -1, &s, NULL) == SQLITE_OK;
@@ -1017,7 +1017,7 @@ int db_wallet_utxo_list_unspent(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase"
         " FROM wallet_utxos WHERE spent_txid IS NULL"
         " ORDER BY value DESC",
@@ -1031,7 +1031,7 @@ int db_wallet_utxo_list_all(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase,"
         "spent_txid,spent_vin"
         " FROM wallet_utxos ORDER BY height ASC",
@@ -1047,14 +1047,14 @@ int db_wallet_utxo_select_coins(struct node_db *ndb, int64_t target,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase"
         " FROM wallet_utxos"
         " WHERE spent_txid IS NULL"
         "   AND (is_coinbase=0 OR height <= ?)"
         " ORDER BY value DESC",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_INT(s, 1, current_height - 100);
     int count = 0;
     int64_t total = 0;
@@ -1085,7 +1085,7 @@ int db_wallet_utxo_select_coins_for_address_above(
 {
     if (!ndb->open || !address_hash) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase"
         " FROM wallet_utxos"
         " WHERE spent_txid IS NULL"
@@ -1094,7 +1094,7 @@ int db_wallet_utxo_select_coins_for_address_above(
         "   AND (is_coinbase=0 OR height <= ?)"
         " ORDER BY value DESC",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, address_hash, 20);
     AR_BIND_INT(s, 2, floor_height);
     AR_BIND_INT(s, 3, floor_height);
@@ -1123,7 +1123,7 @@ int db_wallet_utxo_select_all_for_address(
     if (!ndb || !ndb->open || !address_hash || !out)
         return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase"
         " FROM wallet_utxos"
         " WHERE spent_txid IS NULL"
@@ -1132,7 +1132,7 @@ int db_wallet_utxo_select_all_for_address(
         "   AND (is_coinbase=0 OR height <= ?)"
         " ORDER BY value DESC, txid, vout",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(-1, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(-1, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, address_hash, 20);
     AR_BIND_INT(s, 2, floor_height);
     AR_BIND_INT(s, 3, floor_height);
@@ -1172,13 +1172,13 @@ bool db_wallet_utxo_immature_for_address(struct node_db *ndb,
     if (!ndb || !ndb->open || !address_hash || !value)
         return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT COALESCE(SUM(value),0) FROM wallet_utxos"
         " WHERE spent_txid IS NULL AND address_hash = ?"
         "   AND (? < 0 OR height > ?)"
         "   AND is_coinbase=1 AND height > ?",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(false, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(false, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, address_hash, 20);
     AR_BIND_INT(s, 2, floor_height);
     AR_BIND_INT(s, 3, floor_height);
@@ -1198,7 +1198,7 @@ bool db_wallet_utxo_largest_address(struct node_db *ndb, int current_height,
     if (!ndb || !ndb->open || !address_hash)
         return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT address_hash FROM wallet_utxos"
         " WHERE spent_txid IS NULL"
         "   AND (? < 0 OR height > ?)"
@@ -1206,7 +1206,7 @@ bool db_wallet_utxo_largest_address(struct node_db *ndb, int current_height,
         " GROUP BY address_hash ORDER BY SUM(value) DESC, address_hash"
         " LIMIT 1",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(false, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(false, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_INT(s, 1, floor_height);
     AR_BIND_INT(s, 2, floor_height);
     AR_BIND_INT(s, 3, current_height - 100);
@@ -1230,12 +1230,12 @@ bool db_wallet_utxo_delete(struct node_db *ndb,
     AR_BEGIN_DESTROY(cbs, &u);
 
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s, "DELETE FROM wallet_utxos WHERE txid=? AND vout=?");
+    AR_WALLET_PREPARE_BOOL(ndb, s, "DELETE FROM wallet_utxos WHERE txid=? AND vout=?");
     AR_BIND_BLOB(s, 1, txid, 32);
     AR_BIND_INT(s, 2, (int)vout);
     bool ok = false;
     AR_FINALIZE_STEP_DONE(s, ok);
-    ok = ok && sqlite3_changes(ndb->db) > 0;
+    ok = ok && sqlite3_changes(node_db_wallet_sqlite(ndb)) > 0;
     AR_FINISH_DESTROY(cbs, &u, ok);
 }
 
@@ -1247,7 +1247,7 @@ bool db_wallet_utxo_release_spent_by(struct node_db *ndb,
     for (;;) {
         sqlite3_stmt *s = NULL;
         struct db_wallet_utxo row;
-        AR_PREPARE_BOOL(ndb, s,
+        AR_WALLET_PREPARE_BOOL(ndb, s,
             "SELECT txid,vout,value,address_hash,script,height,is_coinbase,"
             "spent_txid,spent_vin FROM wallet_utxos"
             " WHERE spent_txid=? LIMIT 1");
@@ -1275,7 +1275,7 @@ int db_wallet_utxo_count_for_tx(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_COUNT_BOUND(ndb, s,
+    AR_WALLET_QUERY_COUNT_BOUND(ndb, s,
         "SELECT COUNT(*) FROM wallet_utxos WHERE txid=?",
         AR_BIND_BLOB(s, 1, txid, 32));
 }
@@ -1283,7 +1283,7 @@ int db_wallet_utxo_count_for_tx(struct node_db *ndb,
 bool db_wallet_utxo_delete_all(struct node_db *ndb)
 {
     if (!ndb->open) return false;
-    return node_db_exec(ndb, "DELETE FROM wallet_utxos");
+    return node_db_wallet_exec(ndb, "DELETE FROM wallet_utxos");
 }
 
 bool db_wallet_utxo_replace_all(struct node_db *ndb,
@@ -1298,21 +1298,21 @@ bool db_wallet_utxo_replace_all(struct node_db *ndb,
     if (count > 0 && !rows)
         return false;
 
-    ok = node_db_begin(ndb);
+    ok = node_db_wallet_begin(ndb);
     ok = ok && db_wallet_utxo_delete_all(ndb);
     for (i = 0; ok && i < count; i++)
         ok = db_wallet_utxo_save(ndb, &rows[i]);
     if (!ok) {
-        node_db_rollback(ndb);
+        node_db_wallet_rollback(ndb);
         return false;
     }
-    return node_db_commit(ndb);
+    return node_db_wallet_commit(ndb);
 }
 
 bool db_wallet_tx_delete_all(struct node_db *ndb)
 {
     if (!ndb->open) return false;
-    return node_db_exec(ndb, "DELETE FROM wallet_transactions");
+    return node_db_wallet_exec(ndb, "DELETE FROM wallet_transactions");
 }
 
 /* SaplingNote CRUD lives in sapling_note.c */
@@ -1325,13 +1325,13 @@ int db_wallet_tx_utxos(struct node_db *ndb, const uint8_t txid[32],
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,vout,value,address_hash,script,height,is_coinbase,"
         "spent_txid,spent_vin"
         " FROM wallet_utxos WHERE txid=? ORDER BY vout",
         -1, &s, NULL);
     if (!s)
-        LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+        LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, txid, 32);
     int count = 0;
     while (AR_STEP_ROW(s) && (size_t)count < max) {
@@ -1349,13 +1349,13 @@ int db_wallet_tx_notes(struct node_db *ndb, const uint8_t txid[32],
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
         "cm,nullifier,block_height,source,spent_txid"
         " FROM wallet_sapling_notes WHERE txid=? ORDER BY output_index",
         -1, &s, NULL);
     if (!s)
-        LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+        LOG_RETURN(0, "wallet_tx", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, txid, 32);
     int count = 0;
     while (AR_STEP_ROW(s) && (size_t)count < max) {
@@ -1414,7 +1414,7 @@ static bool wallet_diagnostic_tx_valid(sqlite3_stmt *s)
 
 static bool wallet_diagnostic_db_valid(const struct node_db *ndb)
 {
-    return ndb && ndb->open && ndb->db;
+    return ndb && ndb->open && node_db_wallet_sqlite(ndb);
 }
 
 int db_wallet_tx_list_checked(struct node_db *ndb, struct db_wallet_tx *out,
@@ -1424,7 +1424,7 @@ int db_wallet_tx_list_checked(struct node_db *ndb, struct db_wallet_tx *out,
     if (valid) memset(out, 0, max * sizeof(*out));
     if (!valid || !wallet_diagnostic_db_valid(ndb)) return -1;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT txid,raw_tx,block_hash,block_height,time_received,from_me,fee"
             " FROM wallet_transactions ORDER BY time_received DESC, txid DESC",
             -1, &s, NULL) != SQLITE_OK) {
@@ -1440,7 +1440,7 @@ int db_wallet_tx_list_checked(struct node_db *ndb, struct db_wallet_tx *out,
         db_wallet_tx_read_row(s, 0, &out[count]);
         count++;
         if ((raw_len > 0 && !out[count - 1].raw_tx) ||
-            sqlite3_errcode(ndb->db) == SQLITE_NOMEM) {
+            sqlite3_errcode(node_db_wallet_sqlite(ndb)) == SQLITE_NOMEM) {
             rc = ZCL_STEP_ERROR;
             break;
         }
@@ -1461,7 +1461,7 @@ int db_wallet_utxo_list_all_checked(struct node_db *ndb,
     if (valid) memset(out, 0, max * sizeof(*out));
     if (!valid || !wallet_diagnostic_db_valid(ndb)) return -1;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT txid,vout,value,address_hash,script,height,is_coinbase,"
             "spent_txid,spent_vin FROM wallet_utxos ORDER BY height ASC",
             -1, &s, NULL) != SQLITE_OK) {
@@ -1477,7 +1477,7 @@ int db_wallet_utxo_list_all_checked(struct node_db *ndb,
         read_utxo_spent(s, 7, &out[count]);
         count++;
         if ((out[count - 1].script_len && !out[count - 1].script) ||
-            sqlite3_errcode(ndb->db) == SQLITE_NOMEM) {
+            sqlite3_errcode(node_db_wallet_sqlite(ndb)) == SQLITE_NOMEM) {
             rc = ZCL_STEP_ERROR;
             break;
         }

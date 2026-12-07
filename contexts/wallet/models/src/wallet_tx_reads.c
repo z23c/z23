@@ -29,7 +29,7 @@ enum db_wallet_tx_presence wallet_tx_find_checked(struct node_db *ndb,
                       " FROM wallet_transactions WHERE txid=?";
     struct db_wallet_tx row = {0};
     enum db_wallet_tx_presence result = DB_WALLET_TX_ERROR;
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) == SQLITE_OK &&
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) == SQLITE_OK &&
         sqlite3_bind_blob(s, 1, txid, 32, SQLITE_STATIC) == SQLITE_OK) {
         int rc = AR_STEP_ROW_READONLY(s);
         if (rc == SQLITE_DONE) result = DB_WALLET_TX_ABSENT;
@@ -98,20 +98,21 @@ bool wallet_tx_query_total_and_count(struct node_db *ndb, const char *sql,
 {
     if (total_out) *total_out = -1;
     if (count_out) *count_out = -1;
-    if (!ndb || !ndb->open || !ndb->db || !sql || bind_blob_len > INT_MAX ||
+    sqlite3 *db = node_db_wallet_sqlite(ndb);
+    if (!ndb || !ndb->open || !db || !sql || bind_blob_len > INT_MAX ||
         (bind_blob_len > 0 && !bind_blob)) return false;
     sqlite3_stmt *s = NULL;
-    bool ok = sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK;
     if (ok && bind_blob && bind_blob_len > 0)
         ok = sqlite3_bind_blob(s, 1, bind_blob, (int)bind_blob_len, SQLITE_STATIC) == SQLITE_OK;
     return wallet_tx_finish_balance(s, ok, total_out, count_out);
 }
 
-static int db_wallet_query_max_height(struct node_db *ndb, const char *sql)
+static int db_wallet_query_max_height(sqlite3 *db, const char *sql)
 {
-    if (!ndb || !ndb->open || !ndb->db || !sql) return -1;
+    if (!db || !sql) return -1;
     sqlite3_stmt *s = NULL;
-    bool ok = sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK;
     int height = 0;
     if (ok) ok = ar_step_checked(s, "wallet tip", NULL) == ZCL_STEP_ROW;
     if (ok && sqlite3_column_type(s, 0) != SQLITE_NULL) {
@@ -132,7 +133,7 @@ int64_t db_wallet_tx_total_fees(struct node_db *ndb, int *fee_paying_count)
     sqlite3_stmt *s = NULL;
     int64_t total = 0;
     int count = 0;
-    AR_PREPARE_RET(ndb, s,
+    AR_WALLET_PREPARE_RET(ndb, s,
         "SELECT fee FROM wallet_transactions WHERE from_me = 1 AND fee > 0",
         0);
     while (AR_STEP_ROW(s)) {
@@ -144,34 +145,125 @@ int64_t db_wallet_tx_total_fees(struct node_db *ndb, int *fee_paying_count)
     return total;
 }
 
+/* Read unspent wallet UTXO value/height. A step error is -1, never a short list. */
+static int wallet_activity_read_rows(sqlite3_stmt *s,
+                                     struct db_wallet_activity *out, size_t max)
+{
+    int count = 0;
+    enum zcl_step step = ZCL_STEP_DONE;
+    while ((size_t)count < max &&
+           (step = ar_step_checked(s, "wallet activity", NULL)) == ZCL_STEP_ROW) {
+        memset(&out[count], 0, sizeof(out[count]));
+        out[count].value = sqlite3_column_int64(s, 0);
+        out[count].height = (int)sqlite3_column_int64(s, 1);
+        count++;
+    }
+    return step == ZCL_STEP_ROW || step == ZCL_STEP_DONE ? count : -1;
+}
+
+/* One block time, or 0 when that height has no integer time. Resets `s`. */
+static bool wallet_activity_stamp(sqlite3_stmt *s, struct db_wallet_activity *row)
+{
+    enum zcl_step step;
+    row->time = 0;
+    sqlite3_reset(s);
+    if (sqlite3_bind_int(s, 1, row->height) != SQLITE_OK)
+        return false;
+    step = ar_step_checked(s, "wallet activity time", NULL);
+    if (step == ZCL_STEP_ERROR)
+        return false;
+    if (step == ZCL_STEP_ROW && sqlite3_column_type(s, 0) == SQLITE_INTEGER)
+        row->time = sqlite3_column_int64(s, 0);
+    return true;
+}
+
+/* `blocks` lives on node.db. One prepared lookup, finalized on every path. */
+static int wallet_activity_stamp_all(sqlite3 *chain,
+                                     struct db_wallet_activity *out, int count)
+{
+    sqlite3_stmt *s = NULL;
+    int i = 0;
+    bool ok = chain &&
+        sqlite3_prepare_v2(chain, "SELECT time FROM blocks WHERE height=?",
+                           -1, &s, NULL) == SQLITE_OK && s;
+    while (ok && i < count) {
+        ok = wallet_activity_stamp(s, &out[i]);
+        i++;
+    }
+    if (!ok)
+        LOG_ERROR("wallet_utxo", "block time lookup failed: %s",
+                  chain ? sqlite3_errmsg(chain) : "no chain database");
+    if (sqlite3_finalize(s) != SQLITE_OK) {
+        LOG_ERROR("wallet_utxo", "block time finalize failed");
+        ok = false;
+    }
+    return ok ? count : -1;
+}
+
+/* wallet.db has no chain tables. Read UTXOs there, then times from node.db. */
+static int wallet_utxo_activity_split(struct node_db *ndb,
+                                      struct db_wallet_activity *out, size_t max)
+{
+    sqlite3_stmt *s = NULL;
+    sqlite3 *db = node_db_wallet_sqlite(ndb);
+    int count = -1;
+    const char *sql =
+        "SELECT wu.value, wu.height FROM wallet_utxos wu"
+        " WHERE wu.spent_txid IS NULL"
+        " ORDER BY wu.height DESC LIMIT ?";
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK || !s) {
+        LOG_ERROR("wallet_utxo", "recent activity prepare failed: %s",
+                  db ? sqlite3_errmsg(db) : "no wallet database");
+        sqlite3_finalize(s);
+        return 0;
+    }
+    if (sqlite3_bind_int(s, 1, (int)max) != SQLITE_OK) {
+        LOG_ERROR("wallet_utxo", "recent activity bind failed: %s",
+                  sqlite3_errmsg(db));
+        goto done;
+    }
+    count = wallet_activity_read_rows(s, out, max);
+    if (count > 0)
+        count = wallet_activity_stamp_all(ndb->db, out, count);
+done:
+    if (sqlite3_finalize(s) != SQLITE_OK)
+        count = -1;
+    return count < 0 ? 0 : count;
+}
+
 int db_wallet_utxo_recent_activity(struct node_db *ndb,
                                    struct db_wallet_activity *out, size_t max)
 {
-    if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
-        "SELECT wu.value, wu.height, COALESCE(b.time,0)"
-        " FROM wallet_utxos wu"
-        " LEFT JOIN blocks b ON b.height=wu.height"
-        " WHERE wu.spent_txid IS NULL"
-        " ORDER BY wu.height DESC LIMIT ?",
-        out, max,
-        AR_BIND_INT(s, 1, (int)max),
-        out[count].value = AR_COL_INT(s, 0);
-        out[count].height = (int)AR_COL_INT(s, 1);
-        out[count].time = AR_COL_INT(s, 2));
+    if (!ndb->open) return 0;
+    /* Shared mode keeps the single-database join. blocks is not in wallet.db. */
+    if (!ndb->wallet_db) {
+        AR_WALLET_QUERY_LIST(ndb, s,
+            "SELECT wu.value, wu.height, COALESCE(b.time,0)"
+            " FROM wallet_utxos wu"
+            " LEFT JOIN blocks b ON b.height=wu.height"
+            " WHERE wu.spent_txid IS NULL"
+            " ORDER BY wu.height DESC LIMIT ?",
+            out, max,
+            AR_BIND_INT(s, 1, (int)max),
+            out[count].value = AR_COL_INT(s, 0);
+            out[count].height = (int)AR_COL_INT(s, 1);
+            out[count].time = AR_COL_INT(s, 2));
+    }
+    return wallet_utxo_activity_split(ndb, out, max);
 }
 
 /* Chain-tip and wallet-summary readers for controllers/services. */
 int db_wallet_chain_tip_height(struct node_db *ndb)
 {
-    return db_wallet_query_max_height(ndb, "SELECT MAX(height) FROM blocks");
+    if (!ndb || !ndb->open || !ndb->db) return -1;
+    return db_wallet_query_max_height(ndb->db, "SELECT MAX(height) FROM blocks");
 }
 
 static int wallet_effective_tip_from_chain(struct node_db *ndb, int chain_tip)
 {
     if (chain_tip < 0) return -1;
-    int utxo_tip = db_wallet_query_max_height(ndb,
+    int utxo_tip = db_wallet_query_max_height(node_db_wallet_sqlite(ndb),
         "SELECT MAX(height) FROM wallet_utxos WHERE spent_txid IS NULL");
     if (utxo_tip < 0) return -1;
     return utxo_tip > chain_tip ? utxo_tip : chain_tip;
@@ -313,11 +405,12 @@ enum db_wallet_utxo_iter_result db_wallet_utxo_each_unspent(
     struct node_db *ndb, size_t scratch_limit,
     bool (*visit)(struct db_wallet_utxo *, void *), void *ctx)
 {
-    if (!ndb || !ndb->open || !ndb->db || !visit) {
+    sqlite3 *db = node_db_wallet_sqlite(ndb);
+    if (!ndb || !ndb->open || !db || !visit) {
         LOG_WARN("wallet_tx", "unspent iterator: missing database or visitor");
         return DB_WALLET_UTXO_ITER_READ_ERROR;
     }
-    sqlite3_mutex *mu = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex *mu = sqlite3_db_mutex(db);
     if (!mu) {
         LOG_WARN("wallet_tx", "unspent iterator: database mutex unavailable");
         return DB_WALLET_UTXO_ITER_READ_ERROR;
@@ -325,8 +418,8 @@ enum db_wallet_utxo_iter_result db_wallet_utxo_each_unspent(
     struct wallet_utxo_snapshot snapshot = {.limit = scratch_limit};
     sqlite3_mutex_enter(mu);
     enum db_wallet_utxo_iter_result result = DB_WALLET_UTXO_ITER_READ_ERROR;
-    if (sqlite3_get_autocommit(ndb->db))
-        result = wallet_utxo_snapshot_read(ndb->db, &snapshot);
+    if (sqlite3_get_autocommit(db))
+        result = wallet_utxo_snapshot_read(db, &snapshot);
     else
         LOG_WARN("wallet_tx", "unspent iterator: connection has an active transaction");
     sqlite3_mutex_leave(mu);

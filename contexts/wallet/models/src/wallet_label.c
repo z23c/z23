@@ -68,7 +68,7 @@ bool db_wallet_label_save(struct node_db *ndb, const struct db_wallet_label *l)
 
     cbs = wallet_label_callbacks_ready();
     int64_t now = (int64_t)platform_time_wall_time_t();
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "INSERT OR REPLACE INTO wallet_labels (address,label,updated_at) "
         "VALUES (?,?,?)",
         cbs, "wallet_label", l, db_wallet_label_validate,
@@ -83,7 +83,7 @@ bool db_wallet_label_find(struct node_db *ndb, const char *address,
     sqlite3_stmt *s = NULL;
     if (!ndb || !ndb->open || !address || !address[0] || !out)
         LOG_FAIL("model", "db_wallet_label_find: bad args");
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT address,label,updated_at FROM wallet_labels WHERE address=?",
         AR_BIND_TEXT(s, 1, address),
         AR_READ_STR(s, 0, out->address, sizeof(out->address));
@@ -99,7 +99,7 @@ int db_wallet_label_list_by_label(struct node_db *ndb, const char *label,
         LOG_ERROR("model", "db_wallet_label_list_by_label: bad args");
         return 0;
     }
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT address,label,updated_at FROM wallet_labels "
         "WHERE label=? ORDER BY address",
         out, max,
@@ -117,7 +117,7 @@ int db_wallet_label_list_distinct(struct node_db *ndb,
         LOG_ERROR("model", "db_wallet_label_list_distinct: bad args");
         return 0;
     }
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT DISTINCT label FROM wallet_labels ORDER BY label",
         out, max,
         (void)0,

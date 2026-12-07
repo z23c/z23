@@ -592,7 +592,7 @@ static void boot_wallet_rebuild_if_empty(struct node_db *ndb,
 {
     bool has_utxos = false;
     bool has_keys = false;
-    bool ownership_known = boot_wallet_rebuild_probe(ndb->db, &has_utxos, &has_keys);
+    bool ownership_known = boot_wallet_rebuild_probe(node_db_wallet_sqlite(ndb), &has_utxos, &has_keys);
     if (!ownership_known) {
         fprintf(stderr, "wallet_utxos: rebuild withheld because "
                 "wallet ownership is unknown\n");
@@ -618,13 +618,13 @@ static void boot_wallet_ground_truth_check(struct boot_svc_ctx *svc)
         boot_wallet_rebuild_if_empty(ndb, svc->coins_tip);
         int64_t bal = 0;
         sqlite3_stmt *s = NULL;
-        sqlite3_prepare_v2(ndb->db, "SELECT COALESCE(sum(value),0) FROM wallet_utxos "
+        sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), "SELECT COALESCE(sum(value),0) FROM wallet_utxos "
             "WHERE spent_txid IS NULL", -1, &s, NULL);
         if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
             bal = sqlite3_column_int64(s, 0);
         sqlite3_finalize(s);
         int cnt = 0;
-        sqlite3_prepare_v2(ndb->db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid IS NULL",
+        sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), "SELECT count(*) FROM wallet_utxos WHERE spent_txid IS NULL",
             -1, &s, NULL);
         if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW)
             cnt = sqlite3_column_int(s, 0);

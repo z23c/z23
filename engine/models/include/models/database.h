@@ -32,6 +32,8 @@ struct node_db_status {
 
 struct node_db {
     sqlite3 *db;
+    /* Non-owning. NULL selects db, so a shared node.db stays one connection. */
+    sqlite3 *wallet_db;
     bool open;
     bool board_pq_storage;
     char path[1024];
@@ -129,6 +131,13 @@ struct node_db {
     _Atomic int64_t     oprindex_legacy_retry_at_unix; /* next re-check time */
     struct log_throttle catalog_oprindex_legacy_log;   /* catalog_completeness.c WARN */
 };
+
+/* Wallet statements use the bound wallet.db when one is set, otherwise node.db. */
+static inline sqlite3 *node_db_wallet_sqlite(const struct node_db *ndb)
+{
+    if (!ndb) return NULL;
+    return ndb->wallet_db ? ndb->wallet_db : ndb->db;
+}
 
 /* Open or create the node database at path (e.g. ~/.zclassic-c23/node.db).
  * Runs the BOOT ceremony: PRAGMA quick_check (integrity), schema migration
@@ -294,6 +303,16 @@ bool node_db_begin_immediate(struct node_db *ndb);
  * transaction is NOT committed). Returns false on any failure. */
 bool node_db_commit(struct node_db *ndb);
 bool node_db_rollback(struct node_db *ndb);
+
+/* Bind a non-owning wallet.db, or NULL to return wallet statements to node.db.
+ * Re-prepares only the three cached wallet_utxos statements. A failed prepare
+ * restores the previous handle and those statements. Does not close wallet_db. */
+bool node_db_bind_wallet_db(struct node_db *ndb, sqlite3 *wallet_db);
+/* When wallet_db is NULL these are node_db_exec / begin / commit / rollback. */
+bool node_db_wallet_exec(struct node_db *ndb, const char *sql);
+bool node_db_wallet_begin(struct node_db *ndb);
+bool node_db_wallet_commit(struct node_db *ndb);
+bool node_db_wallet_rollback(struct node_db *ndb);
 
 /* Owner of the handle's explicit transaction, as recorded by node_db_begin*.
  * A raw "BEGIN" through node_db_exec records none. */

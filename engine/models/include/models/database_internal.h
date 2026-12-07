@@ -18,6 +18,14 @@
 #include "util/log_macros.h"
 #include <sqlite3.h>
 
+/* Finalize and re-prepare the three cached wallet_utxos statements on
+ * node_db_wallet_sqlite(ndb). Open calls this before ndb->open is set.
+ * The SQL bytes live in database.c, which already owns the statement cache. */
+extern const char node_db_wallet_utxo_insert_sql[];
+extern const char node_db_wallet_utxo_spend_sql[];
+extern const char node_db_wallet_balance_sql[];
+bool node_db_prepare_wallet_statements(struct node_db *ndb);
+
 struct node_db_file_stat {
     bool is_regular;
     int64_t size;

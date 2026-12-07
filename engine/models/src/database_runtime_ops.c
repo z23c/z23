@@ -7,6 +7,7 @@
 #include "models/database.h"
 #include "models/ar_after_commit.h"
 #include "models/database_internal.h"
+#include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 
 #include <stdatomic.h>
@@ -180,6 +181,128 @@ bool node_db_rollback(struct node_db *ndb)
      * rolled back is not. */
     ar_after_commit_note_rollback();
     return ok;
+}
+
+static void wallet_stmt_drop(sqlite3_stmt **stmt)
+{
+    sqlite3_finalize(*stmt);
+    *stmt = NULL;
+}
+
+static bool wallet_stmt_prep(sqlite3 *db, sqlite3_stmt **stmt,
+                             const char *sql, const char *label)
+{
+    int rc = sqlite3_prepare_v2(db, sql, -1, stmt, NULL);
+    if (rc == SQLITE_OK && *stmt)
+        return true;
+    sqlite3_finalize(*stmt);
+    *stmt = NULL;
+    LOG_FAIL("db", "db: prepare %s: %s", label, sqlite3_errmsg(db));
+}
+
+bool node_db_prepare_wallet_statements(struct node_db *ndb)
+{
+    sqlite3 *db;
+    if (!ndb)
+        LOG_FAIL("db", "wallet statements need a node database");
+    db = node_db_wallet_sqlite(ndb);
+    if (!db)
+        LOG_FAIL("db", "wallet statements need a sqlite handle");
+    wallet_stmt_drop(&ndb->stmt_wallet_utxo_insert);
+    wallet_stmt_drop(&ndb->stmt_wallet_utxo_spend);
+    wallet_stmt_drop(&ndb->stmt_wallet_balance);
+    if (!wallet_stmt_prep(db, &ndb->stmt_wallet_utxo_insert,
+                          node_db_wallet_utxo_insert_sql,
+                          "stmt_wallet_utxo_insert"))
+        return false;
+    if (!wallet_stmt_prep(db, &ndb->stmt_wallet_utxo_spend,
+                          node_db_wallet_utxo_spend_sql,
+                          "stmt_wallet_utxo_spend"))
+        return false;
+    if (!wallet_stmt_prep(db, &ndb->stmt_wallet_balance,
+                          node_db_wallet_balance_sql, "stmt_wallet_balance"))
+        return false;
+    return true;
+}
+
+bool node_db_bind_wallet_db(struct node_db *ndb, sqlite3 *wallet_db)
+{
+    sqlite3 *prev;
+    if (!ndb || !ndb->open)
+        LOG_FAIL("db", "wallet bind refused: node database is not open");
+    prev = ndb->wallet_db;
+    ndb->wallet_db = wallet_db;
+    if (node_db_prepare_wallet_statements(ndb))
+        return true;
+    ndb->wallet_db = prev;
+    if (!node_db_prepare_wallet_statements(ndb))
+        LOG_WARN("db", "wallet bind could not restore cached statements");
+    return false;
+}
+
+bool node_db_wallet_exec(struct node_db *ndb, const char *sql)
+{
+    int rc;
+    if (!ndb || !ndb->open)
+        return false;
+    if (!ndb->wallet_db)
+        return node_db_exec(ndb, sql);
+    rc = ar_exec_write_sql(ndb->wallet_db, sql);
+    if (rc != SQLITE_OK) {
+        LOG_WARN("db", "wallet exec failed: %s", sqlite3_errmsg(ndb->wallet_db));
+        return false;
+    }
+    return true;
+}
+
+bool node_db_wallet_begin(struct node_db *ndb)
+{
+    int rc;
+    if (!ndb || !ndb->wallet_db)
+        return node_db_begin(ndb);
+    if (!ndb->open)
+        LOG_FAIL("db", "wallet begin refused: node database is not open");
+    rc = sqlite3_exec(ndb->wallet_db, "BEGIN TRANSACTION", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        LOG_WARN("db", "wallet begin failed: %s", sqlite3_errmsg(ndb->wallet_db));
+        return false;
+    }
+    ar_after_commit_note_begin();
+    return true;
+}
+
+bool node_db_wallet_commit(struct node_db *ndb)
+{
+    int rc;
+    if (!ndb || !ndb->wallet_db)
+        return node_db_commit(ndb);
+    if (!ndb->open)
+        LOG_FAIL("db", "wallet commit refused: node database is not open");
+    rc = sqlite3_exec(ndb->wallet_db, "COMMIT", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        LOG_WARN("db", "wallet commit failed: %s", sqlite3_errmsg(ndb->wallet_db));
+        ar_after_commit_note_commit(false);
+        return false;
+    }
+    ar_after_commit_note_commit(true);
+    return true;
+}
+
+bool node_db_wallet_rollback(struct node_db *ndb)
+{
+    int rc;
+    if (!ndb || !ndb->wallet_db)
+        return node_db_rollback(ndb);
+    if (!ndb->open)
+        LOG_FAIL("db", "wallet rollback refused: node database is not open");
+    rc = sqlite3_exec(ndb->wallet_db, "ROLLBACK", NULL, NULL, NULL);
+    ar_after_commit_note_rollback();
+    if (rc != SQLITE_OK) {
+        LOG_WARN("db", "wallet rollback failed: %s",
+                 sqlite3_errmsg(ndb->wallet_db));
+        return false;
+    }
+    return true;
 }
 
 #ifdef ZCL_TESTING

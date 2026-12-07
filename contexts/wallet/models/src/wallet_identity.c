@@ -69,7 +69,7 @@ bool wallet_identity_find(struct node_db *ndb, struct wallet_identity_row *out)
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !out)
         LOG_FAIL("wallet_identity", "find: invalid argument");
-    AR_QUERY_ONE_BOOL(ndb, st,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, st,
         "SELECT wallet_instance_id,network_genesis,operator_lane,created_at "
         "FROM wallet_identity WHERE id=1", ;,
         wallet_identity_read(out, st));
@@ -79,7 +79,7 @@ static bool wallet_identity_insert(struct node_db *ndb,
                                    const struct wallet_identity_row *row)
 {
     sqlite3_stmt *st = NULL;
-    AR_ADHOC_SAVE(ndb, st,
+    AR_WALLET_ADHOC_SAVE(ndb, st,
         "INSERT INTO wallet_identity"
         "(id,wallet_instance_id,network_genesis,operator_lane,created_at) "
         "VALUES(1,?,?,?,?)",

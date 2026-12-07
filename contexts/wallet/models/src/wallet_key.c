@@ -77,7 +77,7 @@ bool db_wallet_keys_encrypted_at_rest(struct node_db *ndb, bool *encrypted)
     *encrypted = false;
     for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
         bool found = false;
-        if (!wallet_key_envelope_probe(ndb->db, probes[i], &found))
+        if (!wallet_key_envelope_probe(node_db_wallet_sqlite(ndb), probes[i], &found))
             return false; // raw-return-ok:caller-returns-typed-policy-error
         if (found) {
             *encrypted = true;
@@ -142,7 +142,7 @@ bool db_wallet_key_find(struct node_db *ndb, const uint8_t pubkey_hash[20],
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT pubkey,privkey,compressed,created_at"
         " FROM wallet_keys WHERE pubkey_hash=?",
         AR_BIND_BLOB(s, 1, pubkey_hash, 20),
@@ -168,7 +168,7 @@ bool db_wallet_key_delete(struct node_db *ndb, const uint8_t pubkey_hash[20])
     memset(&k, 0, sizeof(k));
     memcpy(k.pubkey_hash, pubkey_hash, 20);
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_DESTROY(ndb, s, "DELETE FROM wallet_keys WHERE pubkey_hash=?",
+    AR_WALLET_ADHOC_DESTROY(ndb, s, "DELETE FROM wallet_keys WHERE pubkey_hash=?",
         cbs, &k, AR_BIND_BLOB(s, 1, pubkey_hash, 20));
 }
 
@@ -176,7 +176,7 @@ bool db_wallet_key_exists(struct node_db *ndb, const uint8_t pubkey_hash[20])
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_EXISTS(ndb, s,
+    AR_WALLET_QUERY_EXISTS(ndb, s,
         "SELECT 1 FROM wallet_keys WHERE pubkey_hash=?",
         AR_BIND_BLOB(s, 1, pubkey_hash, 20));
 }
@@ -184,7 +184,7 @@ bool db_wallet_key_exists(struct node_db *ndb, const uint8_t pubkey_hash[20])
 int db_wallet_key_count(struct node_db *ndb)
 {
     if (!ndb->open) return 0;
-    AR_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_keys");
+    AR_WALLET_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_keys");
 }
 
 bool db_wallet_key_first_pubkey_hash(struct node_db *ndb, uint8_t out[20])
@@ -192,7 +192,7 @@ bool db_wallet_key_first_pubkey_hash(struct node_db *ndb, uint8_t out[20])
     if (!ndb || !ndb->open || !out)
         return false;
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_WALLET_PREPARE_BOOL(ndb, s,
         "SELECT pubkey_hash FROM wallet_keys LIMIT 1");
     bool ok = false;
     if (AR_STEP_ROW(s)) {
@@ -227,7 +227,7 @@ int db_wallet_key_each(struct node_db *ndb, wallet_key_cb cb, void *ctx)
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_RET(ndb, s,
+    AR_WALLET_PREPARE_RET(ndb, s,
         "SELECT pubkey_hash,pubkey,privkey,compressed,created_at"
         " FROM wallet_keys",
         0);
@@ -268,7 +268,7 @@ bool db_sapling_key_find_by_ivk(struct node_db *ndb, const uint8_t ivk[32],
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT ivk,xsk,xfvk,diversifier,pk_d,child_index,address"
         " FROM wallet_sapling_keys WHERE ivk=?",
         AR_BIND_BLOB(s, 1, ivk, 32),
@@ -279,7 +279,7 @@ bool db_sapling_key_find_by_ivk(struct node_db *ndb, const uint8_t ivk[32],
 int db_sapling_key_count(struct node_db *ndb)
 {
     if (!ndb->open) return 0;
-    AR_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_sapling_keys");
+    AR_WALLET_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_sapling_keys");
 }
 
 #define WALLET_BIRTHDAY_STATE_KEY "wallet_birthday_height"
@@ -533,7 +533,7 @@ bool db_wallet_seed_load(struct node_db *ndb, uint8_t seed[32],
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT seed,next_child FROM wallet_seed WHERE id=1",
         (void)0,
         AR_READ_BLOB(s, 0, seed, 32);
@@ -547,7 +547,7 @@ bool db_wallet_script_save(struct node_db *ndb, const struct db_wallet_script *s
     if (!ndb->open) return false;
     struct ar_callbacks *cbs = db_wallet_script_callbacks();
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "INSERT OR REPLACE INTO wallet_scripts(script_hash,redeem_script)"
         " VALUES(?,?)",
         cbs, "wallet_script", sc, db_wallet_script_validate,
@@ -560,7 +560,7 @@ bool db_wallet_script_find(struct node_db *ndb, const uint8_t script_hash[20],
 {
     if (!ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT redeem_script FROM wallet_scripts WHERE script_hash=?",
         AR_BIND_BLOB(s, 1, script_hash, 20),
         memset(out, 0, sizeof(*out));
@@ -582,12 +582,12 @@ int db_wallet_key_utxos(struct node_db *ndb, const uint8_t pubkey_hash[20],
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,vout,value,script,height,is_coinbase"
         " FROM wallet_utxos WHERE address_hash=?"
         " AND spent_txid IS NULL ORDER BY value DESC LIMIT ?",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(0, "wallet_key", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(0, "wallet_key", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, pubkey_hash, 20);
     AR_BIND_INT(s, 2, (int)max);
     int count = 0;
@@ -613,13 +613,13 @@ int db_sapling_key_notes(struct node_db *ndb, const uint8_t ivk[32],
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,output_index,value,rcm,memo,diversifier,pk_d,"
         "cm,nullifier,block_height,source"
         " FROM wallet_sapling_notes WHERE ivk=?"
         " AND spent_txid IS NULL ORDER BY value DESC LIMIT ?",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(0, "wallet_key", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(0, "wallet_key", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, ivk, 32);
     AR_BIND_INT(s, 2, (int)max);
     int count = 0;
@@ -674,7 +674,7 @@ int db_wallet_key_each_checked(struct node_db *ndb, wallet_key_cb cb, void *ctx)
 {
     if (!ndb || !ndb->open || !ndb->db || !cb) return -1;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT pubkey_hash,pubkey,compressed,created_at"
             " FROM wallet_keys", -1, &s, NULL) != SQLITE_OK) {
         sqlite3_finalize(s);
@@ -710,7 +710,7 @@ int db_wallet_key_utxos_checked(struct node_db *ndb,
     if (valid) memset(out, 0, max * sizeof(*out));
     if (!ndb || !ndb->open || !ndb->db || !pubkey_hash || !valid) return -1;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT txid,vout,value,height,is_coinbase"
             " FROM wallet_utxos WHERE address_hash=?"
             " AND spent_txid IS NULL ORDER BY value DESC", -1, &s, NULL) != SQLITE_OK ||

@@ -7,6 +7,31 @@
 
 /* ── Coins (/wallet/coins) — Full UTXO audit view ──────────── */
 
+/* Read-only sibling wallet.db. A missing file is shared mode: do not create it. */
+static sqlite3 *wv_open_separate_wallet(void)
+{
+    char path[1024];
+    sqlite3 *db = NULL;
+    if (!g_wv_datadir || !g_wv_datadir[0])
+        return NULL;
+    snprintf(path, sizeof(path), "%s/wallet.db", g_wv_datadir);
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return NULL;
+    }
+    return db;
+}
+
+static int wv_coins_wallet_int(sqlite3 *node_db, const char *sql)
+{
+    sqlite3 *wallet = wv_open_separate_wallet();
+    int value = wv_query_int(wallet ? wallet : node_db, sql);
+    if (wallet)
+        sqlite3_close(wallet);
+    return value;
+}
+
 static bool wv_coins_in_range(const struct wallet_view_coin *coins, int n)
 {
     int64_t total = 0;
@@ -79,7 +104,7 @@ size_t serve_coins(uint8_t *r, size_t max) {
         ns = template_render(TMPL_COINS_NOTES_TABLE, nv, 4,
             notes_section, sizeof(notes_section));
     } else {
-        int sapling_keys = wv_query_int(db,
+        int sapling_keys = wv_coins_wallet_int(db,
             "SELECT count(*) FROM wallet_sapling_keys");
         char sk_s[16];
         snprintf(sk_s, sizeof(sk_s), "%d", sapling_keys);
@@ -128,7 +153,7 @@ size_t serve_coins(uint8_t *r, size_t max) {
     snprintf(grand_s, sizeof(grand_s), "%.8f", (double)grand / 1e8);
     snprintf(t_count_s, sizeof(t_count_s), "%d", t_count);
 
-    int speed_utxo_count = wv_query_int(db,
+    int speed_utxo_count = wv_coins_wallet_int(db,
         "SELECT count(*) FROM wallet_utxos WHERE spent_txid IS NULL");
     snprintf(speed_bal_s, sizeof(speed_bal_s), "%.8f",
         (double)speed_bal / 1e8);

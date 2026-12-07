@@ -265,7 +265,7 @@ static bool sapling_note_save_impl(struct node_db *ndb, const struct db_sapling_
     }
 
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_WALLET_PREPARE_BOOL(ndb, s,
         "INSERT OR REPLACE INTO wallet_sapling_notes"
         "(txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,cm,"
         "nullifier,block_height,spent_txid,address,source)"
@@ -338,7 +338,7 @@ static enum sapling_replay_merge_result sapling_replay_lookup(
     sqlite3_stmt *s = NULL;
     const char *sql = "SELECT value,rcm,memo,ivk,diversifier,pk_d,cm,block_height,source "
                       "FROM wallet_sapling_notes WHERE txid=? AND output_index=?";
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) != SQLITE_OK) {
         if (s) sqlite3_finalize(s);
         return SAPLING_REPLAY_MERGE_ERROR;
     }
@@ -357,8 +357,8 @@ static enum sapling_replay_merge_result sapling_replay_lookup(
 enum sapling_replay_merge_result db_sapling_note_merge_replayed(
     struct node_db *ndb, const struct db_sapling_note *note, struct sapling_replay_delivery *delivery)
 {
-    if (!ndb || !ndb->open || !ndb->db || !note || !delivery || note->memo_len > sizeof(note->memo) ||
-        sqlite3_get_autocommit(ndb->db) != 0 || ar_after_commit_depth() == 0)
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !note || !delivery || note->memo_len > sizeof(note->memo) ||
+        sqlite3_get_autocommit(node_db_wallet_sqlite(ndb)) != 0 || ar_after_commit_depth() == 0)
         return SAPLING_REPLAY_MERGE_ERROR;
     enum sapling_replay_merge_result result = sapling_replay_lookup(ndb, note, false);
     if (result == SAPLING_REPLAY_MERGE_EXISTING)
@@ -370,9 +370,9 @@ enum sapling_replay_merge_result db_sapling_note_merge_replayed(
 enum sapling_replay_merge_result db_sapling_note_merge_rescan(
     struct node_db *ndb, const struct db_sapling_note *note)
 {
-    if (!ndb || !ndb->open || !ndb->db || !note ||
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !note ||
         note->memo_len > sizeof(note->memo) ||
-        sqlite3_get_autocommit(ndb->db) || ar_after_commit_depth() == 0)
+        sqlite3_get_autocommit(node_db_wallet_sqlite(ndb)) || ar_after_commit_depth() == 0)
         return SAPLING_REPLAY_MERGE_ERROR;
     enum sapling_replay_merge_result result = sapling_replay_lookup(ndb, note, true);
     if (result == SAPLING_REPLAY_MERGE_INSERTED &&
@@ -390,7 +390,7 @@ enum db_mark_spent_result db_sapling_note_mark_spent(
 
     if (!ndb || !ndb->open || !nullifier || !spent_by)
         return DB_MARK_SPENT_ERROR;
-    AR_PREPARE_RET(ndb, s,
+    AR_WALLET_PREPARE_RET(ndb, s,
         "UPDATE wallet_sapling_notes SET spent_txid=?"
         " WHERE nullifier=?", DB_MARK_SPENT_ERROR);
     if (AR_BIND_BLOB(s, 1, spent_by, 32) != SQLITE_OK ||
@@ -408,7 +408,7 @@ enum db_mark_spent_result db_sapling_note_mark_spent(
          *              (we only track wallet notes). BENIGN — caller skips. */
         if (!ok)
             return DB_MARK_SPENT_ERROR;
-        return sqlite3_changes(ndb->db) > 0
+        return sqlite3_changes(node_db_wallet_sqlite(ndb)) > 0
             ? DB_MARK_SPENT_OK
             : DB_MARK_SPENT_NOT_FOUND;
     }
@@ -423,7 +423,7 @@ enum db_mark_spent_result db_sapling_note_reserve_spend(
 
     if (!ndb || !ndb->open || !nullifier || !spent_by)
         return DB_MARK_SPENT_ERROR;
-    AR_PREPARE_RET(ndb, s,
+    AR_WALLET_PREPARE_RET(ndb, s,
         "UPDATE wallet_sapling_notes SET spent_txid=?"
         " WHERE nullifier=? AND (spent_txid IS NULL OR spent_txid=?)", DB_MARK_SPENT_ERROR);
     if (AR_BIND_BLOB(s, 1, spent_by, 32) != SQLITE_OK ||
@@ -437,7 +437,7 @@ enum db_mark_spent_result db_sapling_note_reserve_spend(
         AR_FINALIZE_STEP_DONE(s, ok);
         if (!ok)
             return DB_MARK_SPENT_ERROR;
-        return sqlite3_changes(ndb->db) > 0
+        return sqlite3_changes(node_db_wallet_sqlite(ndb)) > 0
             ? DB_MARK_SPENT_OK
             : DB_MARK_SPENT_NOT_FOUND;
     }
@@ -449,7 +449,7 @@ bool db_sapling_note_release_reservation(struct node_db *ndb,
     if (!ndb || !ndb->open || !spent_by)
         LOG_FAIL("sapling_note", "release reservation: invalid argument");
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_WALLET_PREPARE_BOOL(ndb, s,
         "UPDATE wallet_sapling_notes SET spent_txid=NULL WHERE spent_txid=?");
     AR_BIND_BLOB(s, 1, spent_by, 32);
     bool ok = false;
@@ -482,11 +482,11 @@ enum db_sapling_note_reservation_state db_sapling_note_reservation_probe(
         return DB_NOTE_RESERVATION_ERROR;
     }
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT spent_txid FROM wallet_sapling_notes "
             "WHERE nullifier=? LIMIT 1", -1, &s, NULL) != SQLITE_OK || !s) {
         LOG_ERROR("sapling_note", "reservation probe prepare failed: %s",
-                  sqlite3_errmsg(ndb->db));
+                  sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
         if (s) sqlite3_finalize(s);
         return DB_NOTE_RESERVATION_ERROR;
     }
@@ -500,7 +500,7 @@ enum db_sapling_note_reservation_state db_sapling_note_reservation_probe(
         state = sapling_reservation_read(s, spending_txid);
     } else {
         LOG_ERROR("sapling_note", "reservation probe query failed: %s",
-                  sqlite3_errmsg(ndb->db));
+                  sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     }
     return sqlite3_finalize(s) == SQLITE_OK ? state : DB_NOTE_RESERVATION_ERROR;
 }
@@ -554,9 +554,9 @@ static int64_t sapling_balance_query(struct node_db *ndb, const char *sql,
                                      const void *second, int second_len,
                                      bool has_number, int64_t number)
 {
-    if (!ndb || !ndb->open || !ndb->db) return -1;
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb)) return -1;
     sqlite3_stmt *s = NULL;
-    bool ok = sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) == SQLITE_OK;
     int pos = 1;
     if (ok && first) {
         int rc = text ? sqlite3_bind_text(s, pos++, first, -1, SQLITE_STATIC)
@@ -624,7 +624,7 @@ int db_sapling_note_list_unspent(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
         "cm,nullifier,block_height,source"
         " FROM wallet_sapling_notes WHERE spent_txid IS NULL"
@@ -637,14 +637,14 @@ int db_sapling_note_list_unspent(struct node_db *ndb,
 int db_sapling_note_count_unspent(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return 0;
-    AR_QUERY_COUNT_SQL(ndb,
+    AR_WALLET_QUERY_COUNT_SQL(ndb,
         "SELECT COUNT(*) FROM wallet_sapling_notes WHERE spent_txid IS NULL");
 }
 
 int db_sapling_note_count_all(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return 0;
-    AR_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_sapling_notes");
+    AR_WALLET_QUERY_COUNT_SQL(ndb, "SELECT COUNT(*) FROM wallet_sapling_notes");
 }
 
 static bool sapling_summary_read(sqlite3_stmt *s, struct db_sapling_witness_summary *out)
@@ -677,7 +677,7 @@ bool db_sapling_note_witness_summary(
     out->tip_height = tip_height;
     if (!ndb || !ndb->open || tip_height < 0)
         return false;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
             "SELECT COUNT(*),"
             " COALESCE(SUM(CASE WHEN witness_data IS NOT NULL"
             " AND length(witness_data)>0 AND witness_height=?"
@@ -707,7 +707,7 @@ int db_sapling_note_count_unspent_view_for_address(struct node_db *ndb,
     if (!ndb || !ndb->open || !address || address[0] == '\0')
         return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_COUNT_BOUND(ndb, s,
+    AR_WALLET_QUERY_COUNT_BOUND(ndb, s,
         "SELECT COUNT(*) FROM wallet_sapling_notes"
         " WHERE spent_txid IS NULL AND source=? AND address=?",
         AR_BIND_TEXT(s, 1, DB_SAPLING_NOTE_SOURCE_VIEW);
@@ -731,12 +731,12 @@ int db_sapling_note_list_unspent_alloc(struct node_db *ndb,
 {
     if (!out) return -1;
     *out = NULL;
-    if (!ndb || !ndb->open || !ndb->db) return -1;
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb)) return -1;
     sqlite3_stmt *s = NULL;
     const char *sql = "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
                       "cm,nullifier,block_height,source FROM wallet_sapling_notes "
                       "WHERE spent_txid IS NULL ORDER BY value DESC";
-    if (sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL) != SQLITE_OK)
     {
         if (s) sqlite3_finalize(s);
         return -1;
@@ -766,7 +766,7 @@ int db_sapling_note_list_unspent_for_ivk(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
         "cm,nullifier,block_height,source"
         " FROM wallet_sapling_notes WHERE spent_txid IS NULL AND ivk=?"
@@ -811,10 +811,10 @@ int db_sapling_note_list_all_checked(struct node_db *ndb,
 {
     bool valid = wallet_checked_output_valid(out, max, sizeof(*out));
     if (valid) memset(out, 0, max * sizeof(*out));
-    if (!ndb || !ndb->open || !ndb->db || !valid)
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !valid)
         return -1;
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(ndb->db,
+    if (sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
         "cm,nullifier,block_height,source,spent_txid"
         " FROM wallet_sapling_notes ORDER BY block_height DESC", -1, &s, NULL) != SQLITE_OK) {
@@ -828,7 +828,7 @@ int db_sapling_note_list_all_checked(struct node_db *ndb,
         db_sapling_note_read_row(s, 0, &out[count]);
         wallet_tx_read_spent_txid(s, 12, &out[count]);
         count++;
-        if (sqlite3_errcode(ndb->db) == SQLITE_NOMEM) { rc = ZCL_STEP_ERROR; break; }
+        if (sqlite3_errcode(node_db_wallet_sqlite(ndb)) == SQLITE_NOMEM) { rc = ZCL_STEP_ERROR; break; }
     }
     int final_rc = sqlite3_finalize(s);
     if (rc != ZCL_STEP_DONE || final_rc != SQLITE_OK) {
@@ -844,7 +844,7 @@ int db_sapling_note_list_all(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,"
         "cm,nullifier,block_height,source,spent_txid"
         " FROM wallet_sapling_notes ORDER BY block_height DESC",
@@ -882,7 +882,7 @@ int db_sapling_note_list_all_analysis(struct node_db *ndb,
 {
     if (!ndb->open) return 0;
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    AR_WALLET_QUERY_LIST(ndb, s,
         "SELECT txid, output_index, value, block_height, spent_txid,"
         " diversifier, pk_d, witness_height"
         " FROM wallet_sapling_notes ORDER BY block_height",
@@ -898,11 +898,11 @@ bool db_sapling_note_save_witness(struct node_db *ndb,
 {
     if (!ndb || !ndb->open || !txid || blob_len > INT_MAX) return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "UPDATE wallet_sapling_notes SET witness_data=?,witness_height=?"
         " WHERE txid=? AND output_index=?",
         -1, &s, NULL);
-    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     bool bound = AR_BIND_BLOB(s, 1, witness_blob, blob_len) == SQLITE_OK &&
                  AR_BIND_INT(s, 2, height) == SQLITE_OK &&
                  AR_BIND_BLOB(s, 3, txid, 32) == SQLITE_OK &&
@@ -917,12 +917,12 @@ bool db_sapling_note_advance_witness_height(struct node_db *ndb,
 {
     if (!ndb || !ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "UPDATE wallet_sapling_notes SET witness_height=?"
         " WHERE spent_txid IS NULL AND witness_data IS NOT NULL"
         " AND witness_height=?",
         -1, &s, NULL);
-    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_INT(s, 1, to_height);
     AR_BIND_INT(s, 2, from_height);
     bool ok = AR_STEP_DONE(s);
@@ -934,12 +934,12 @@ bool db_sapling_note_clear_witnesses_from(struct node_db *ndb, int from_height)
 {
     if (!ndb || !ndb->open) return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "UPDATE wallet_sapling_notes SET witness_data=NULL, witness_height=0"
         " WHERE spent_txid IS NULL AND witness_data IS NOT NULL"
         " AND witness_height>=?",
         -1, &s, NULL);
-    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_INT(s, 1, from_height);
     bool ok = AR_STEP_DONE(s);
     AR_FINALIZE(s);
@@ -951,11 +951,11 @@ bool db_sapling_note_clear_witness(struct node_db *ndb, const uint8_t txid[32],
 {
     if (!ndb || !ndb->open || !txid) return false;
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "UPDATE wallet_sapling_notes SET witness_data=NULL, witness_height=0"
         " WHERE txid=? AND output_index=?",
         -1, &s, NULL);
-    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_FAIL("sapling_note", "prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     AR_BIND_BLOB(s, 1, txid, 32);
     AR_BIND_INT(s, 2, (int)output_index);
     bool ok = AR_STEP_DONE(s);
@@ -996,7 +996,7 @@ static int sapling_next_witness(struct node_db *ndb, int height,
         : "SELECT txid,output_index FROM wallet_sapling_notes"
           " WHERE spent_txid IS NULL AND witness_data IS NOT NULL"
           " AND witness_height>=?1 ORDER BY txid,output_index LIMIT 1";
-    int rc = sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL);
+    int rc = sqlite3_prepare_v2(node_db_wallet_sqlite(ndb), sql, -1, &s, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_int(s, 1, height);
     if (rc == SQLITE_OK && cursor->started)
         rc = sqlite3_bind_blob(s, 2, cursor->txid, 32, SQLITE_TRANSIENT);
@@ -1021,7 +1021,7 @@ static bool sapling_clear_cursor_witness(
     struct node_db *ndb, const struct sapling_witness_cursor *cursor)
 {
     sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s,
+    AR_WALLET_PREPARE_BOOL(ndb, s,
         "UPDATE wallet_sapling_notes SET witness_data=NULL,witness_height=0"
         " WHERE txid=? AND output_index=?");
     bool bound = AR_BIND_BLOB(s, 1, cursor->txid, 32) == SQLITE_OK &&
@@ -1035,7 +1035,7 @@ bool db_sapling_note_clear_witnesses_from_except(
     struct node_db *ndb, int from_height,
     const struct db_wallet_txid_ref *excluded, size_t count)
 {
-    if (!ndb || !ndb->open || !ndb->db || (count && !excluded))
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || (count && !excluded))
         LOG_FAIL("sapling_note", "clear witnesses: invalid exclusions");
     struct sapling_witness_cursor cursor = {0};
     for (;;) {
@@ -1061,7 +1061,7 @@ bool db_sapling_note_save_witness_and_nullifier(
         return false;
     struct db_sapling_note note;
     sqlite3_stmt *read = NULL;
-    AR_PREPARE_BOOL(ndb, read,
+    AR_WALLET_PREPARE_BOOL(ndb, read,
         "SELECT txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,cm,"
         "nullifier,block_height,source FROM wallet_sapling_notes"
         " WHERE txid=? AND output_index=?");
@@ -1077,7 +1077,7 @@ bool db_sapling_note_save_witness_and_nullifier(
 
     struct ar_callbacks *cbs = db_sapling_note_callbacks();
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "UPDATE wallet_sapling_notes SET witness_data=?,witness_height=?,"
         " nullifier=? WHERE txid=? AND output_index=?",
         cbs, "sapling_note", &note, db_sapling_note_validate,
@@ -1107,13 +1107,13 @@ int db_sapling_note_load_witness_checked(struct node_db *ndb,
     if (!ndb || !ndb->open || !txid || !witness_blob_out || !blob_len_out)
         return -1;
     sqlite3_stmt *s = NULL;
-    int prepared = sqlite3_prepare_v2(ndb->db,
+    int prepared = sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT witness_data,witness_height FROM wallet_sapling_notes"
         " WHERE txid=? AND output_index=?",
         -1, &s, NULL);
     if (prepared != SQLITE_OK) {
         sqlite3_finalize(s);
-        LOG_ERR("sapling_note", "witness prepare failed: %s", sqlite3_errmsg(ndb->db));
+        LOG_ERR("sapling_note", "witness prepare failed: %s", sqlite3_errmsg(node_db_wallet_sqlite(ndb)));
     }
     AR_BIND_BLOB(s, 1, txid, 32);
     AR_BIND_INT(s, 2, (int)output_index);
@@ -1153,7 +1153,7 @@ bool db_sapling_note_delete_all(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
         return false;
-    return node_db_exec(ndb, "DELETE FROM wallet_sapling_notes");
+    return node_db_wallet_exec(ndb, "DELETE FROM wallet_sapling_notes");
 }
 
 bool db_sapling_note_delete(struct node_db *ndb, const uint8_t txid[32],
@@ -1167,7 +1167,7 @@ bool db_sapling_note_delete(struct node_db *ndb, const uint8_t txid[32],
     note.output_index = output_index;
     struct ar_callbacks *cbs = db_sapling_note_callbacks();
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_DESTROY(ndb, s,
+    AR_WALLET_ADHOC_DESTROY(ndb, s,
         "DELETE FROM wallet_sapling_notes WHERE txid=? AND output_index=?",
         cbs, &note,
         AR_BIND_BLOB(s, 1, txid, 32);
@@ -1181,7 +1181,7 @@ bool db_sapling_note_delete_for_tx(struct node_db *ndb,
         return false;
     for (;;) {
         sqlite3_stmt *s = NULL;
-        AR_PREPARE_BOOL(ndb, s,
+        AR_WALLET_PREPARE_BOOL(ndb, s,
             "SELECT output_index FROM wallet_sapling_notes"
             " WHERE txid=? LIMIT 1");
         int rc = AR_BIND_BLOB(s, 1, txid, 32);
@@ -1193,7 +1193,7 @@ bool db_sapling_note_delete_for_tx(struct node_db *ndb,
         uint32_t output_index = (uint32_t)AR_COL_INT(s, 0);
         AR_FINALIZE(s);
         if (!db_sapling_note_delete(ndb, txid, output_index) ||
-            sqlite3_changes(ndb->db) == 0)
+            sqlite3_changes(node_db_wallet_sqlite(ndb)) == 0)
             LOG_FAIL("sapling_note", "delete for transaction made no progress");
     }
 }
@@ -1205,7 +1205,7 @@ bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
         LOG_FAIL("sapling_note", "delete for transaction at height: invalid argument");
     for (;;) {
         sqlite3_stmt *s = NULL;
-        AR_PREPARE_BOOL(ndb, s,
+        AR_WALLET_PREPARE_BOOL(ndb, s,
             "SELECT output_index FROM wallet_sapling_notes"
             " WHERE txid=? AND block_height=? LIMIT 1");
         int rc = AR_BIND_BLOB(s, 1, txid, 32);
@@ -1219,7 +1219,7 @@ bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
         AR_FINALIZE(s);
         if (!db_sapling_note_delete(ndb, txid, output_index))
             LOG_FAIL("sapling_note", "delete for transaction at height failed");
-        if (sqlite3_changes(ndb->db) == 0)
+        if (sqlite3_changes(node_db_wallet_sqlite(ndb)) == 0)
             LOG_FAIL("sapling_note", "delete for transaction at height made no progress");
     }
 }
@@ -1258,10 +1258,10 @@ bool db_sapling_note_indices_at_height(struct node_db *ndb,
         LOG_FAIL("sapling_note", "note indices: missing outputs");
     *indices = NULL;
     *count = 0;
-    if (!ndb || !ndb->open || !ndb->db || !txid || height < 0)
+    if (!ndb || !ndb->open || !node_db_wallet_sqlite(ndb) || !txid || height < 0)
         LOG_FAIL("sapling_note", "note indices: invalid arguments");
     sqlite3_stmt *s = NULL;
-    int rc = sqlite3_prepare_v2(ndb->db,
+    int rc = sqlite3_prepare_v2(node_db_wallet_sqlite(ndb),
         "SELECT output_index FROM wallet_sapling_notes"
         " WHERE txid=? AND block_height=? ORDER BY output_index", -1, &s, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(s, 1, txid, 32, SQLITE_STATIC);
@@ -1291,12 +1291,12 @@ bool db_sapling_note_replace_all(struct node_db *ndb,
     if (count > 0 && !rows)
         return false;
 
-    if (!node_db_begin(ndb)) return false;
+    if (!node_db_wallet_begin(ndb)) return false;
     ok = db_sapling_note_delete_all(ndb);
     for (i = 0; ok && i < count; i++)
         ok = db_sapling_note_save(ndb, &rows[i]);
-    if (ok && node_db_commit(ndb)) return true;
-    if (!sqlite3_get_autocommit(ndb->db)) node_db_rollback(ndb);
+    if (ok && node_db_wallet_commit(ndb)) return true;
+    if (!sqlite3_get_autocommit(node_db_wallet_sqlite(ndb))) node_db_wallet_rollback(ndb);
     else ar_after_commit_note_rollback();
     return false;
 }
@@ -1306,7 +1306,7 @@ static bool db_sapling_note_delete_view_rows(struct node_db *ndb)
     if (!ndb || !ndb->open)
         return false;
     sqlite3_stmt *s = NULL;
-    AR_EXEC_BOOL(ndb, s,
+    AR_WALLET_EXEC_BOOL(ndb, s,
         "DELETE FROM wallet_sapling_notes WHERE source=?",
         AR_BIND_TEXT(s, 1, DB_SAPLING_NOTE_SOURCE_VIEW));
 }
@@ -1323,7 +1323,7 @@ bool db_sapling_note_replace_view_rows(struct node_db *ndb,
     if (count > 0 && !rows)
         return false;
 
-    if (!node_db_begin(ndb)) return false;
+    if (!node_db_wallet_begin(ndb)) return false;
     ok = db_sapling_note_delete_view_rows(ndb);
     for (i = 0; ok && i < count; i++) {
         struct db_sapling_note row = rows[i];
@@ -1331,8 +1331,8 @@ bool db_sapling_note_replace_view_rows(struct node_db *ndb,
                  DB_SAPLING_NOTE_SOURCE_VIEW);
         ok = db_sapling_note_save(ndb, &row);
     }
-    if (ok && node_db_commit(ndb)) return true;
-    if (!sqlite3_get_autocommit(ndb->db)) node_db_rollback(ndb);
+    if (ok && node_db_wallet_commit(ndb)) return true;
+    if (!sqlite3_get_autocommit(node_db_wallet_sqlite(ndb))) node_db_wallet_rollback(ndb);
     else ar_after_commit_note_rollback();
     return false;
 }

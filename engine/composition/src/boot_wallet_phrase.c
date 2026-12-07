@@ -498,7 +498,7 @@ static int64_t boot_wallet_table_rows(sqlite3 *db, const char *table)
 int64_t boot_wallet_key_rows_or_exit(struct node_db *ndb)
 {
     int rc = SQLITE_OK;
-    sqlite3 *db = ndb && ndb->open ? ndb->db : NULL;
+    sqlite3 *db = ndb && ndb->open ? node_db_wallet_sqlite(ndb) : NULL;
     int64_t rows = boot_wallet_table_rows_detail(db, "wallet_keys", &rc);
     if (rows < 0) {
         boot_error_report(BOOT_ERROR_FATAL, "WALLET_KEY_COUNT_FAILED", "wallet_load",
@@ -518,7 +518,7 @@ static int64_t boot_wallet_rows_or_risk(sqlite3 *db, const char *table)
 
 int64_t boot_wallet_rows_at_risk(struct node_db *ndb, int64_t key_rows)
 {
-    sqlite3 *db = ndb && ndb->open ? ndb->db : NULL;
+    sqlite3 *db = ndb && ndb->open ? node_db_wallet_sqlite(ndb) : NULL;
     return (key_rows < 0 ? 1 : key_rows) +
            boot_wallet_rows_or_risk(db, "wallet_seed") +
            boot_wallet_rows_or_risk(db, "wallet_sapling_keys");

@@ -40,7 +40,7 @@ static bool wmeta_key_read(struct node_db *ndb,
                            struct wallet_metadata_key_row *row)
 {
     sqlite3_stmt *s = NULL;
-    AR_QUERY_ONE_BOOL(ndb, s,
+    AR_WALLET_QUERY_ONE_BOOL(ndb, s,
         "SELECT id,wrapped_dek FROM wallet_metadata_key WHERE id=1", ;,
         row->id = AR_COL_INT(s, 0);
         int n = AR_COL_BYTES(s, 1);
@@ -56,7 +56,7 @@ static bool wmeta_key_save(struct node_db *ndb,
                            const struct wallet_metadata_key_row *row)
 {
     sqlite3_stmt *s = NULL;
-    AR_ADHOC_SAVE(ndb, s,
+    AR_WALLET_ADHOC_SAVE(ndb, s,
         "INSERT INTO wallet_metadata_key(id,wrapped_dek) VALUES(?,?)",
         db_wallet_metadata_key_callbacks(), "wallet_metadata_key", row,
         wmeta_key_validate,

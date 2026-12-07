@@ -62,6 +62,84 @@ static void wallet_rebuild_candidate(sqlite3_stmt *ins, sqlite3_stmt *sel,
         wallet_rebuild_insert_row(ins, sel, &coin, t);
 }
 
+static bool boot_rebuild_key_rows(sqlite3_stmt *keys, sqlite3_stmt *sel,
+                                  sqlite3_stmt *ins, struct coins_view_cache *coins,
+                                  struct wallet_rebuild_tally *t)
+{
+    const void *hash = sqlite3_column_blob(keys, 0);
+    int step = SQLITE_DONE;
+    if (!hash || sqlite3_column_bytes(keys, 0) != 20)
+        return false;
+    sqlite3_reset(sel);
+    sqlite3_clear_bindings(sel);
+    if (sqlite3_bind_blob(sel, 1, hash, 20, SQLITE_TRANSIENT) != SQLITE_OK)
+        return false;
+    while (!t->failed && (step = AR_STEP_WRITE(sel)) == SQLITE_ROW)
+        wallet_rebuild_candidate(ins, sel, coins, t);
+    return !t->failed && step == SQLITE_DONE;
+}
+
+static bool boot_rebuild_prepare(sqlite3 *wdb, sqlite3 *chain,
+                                 sqlite3_stmt **keys, sqlite3_stmt **sel,
+                                 sqlite3_stmt **ins)
+{
+    if (sqlite3_prepare_v2(wdb, "SELECT pubkey_hash FROM wallet_keys",
+                           -1, keys, NULL) != SQLITE_OK)
+        return false;
+    if (sqlite3_prepare_v2(chain,
+            "SELECT txid, vout, value, address_hash, script "
+            "FROM utxos WHERE address_hash=?1",
+            -1, sel, NULL) != SQLITE_OK)
+        return false;
+    return sqlite3_prepare_v2(wdb,
+        "INSERT OR IGNORE INTO wallet_utxos "
+        "(txid, vout, value, address_hash, script, height, is_coinbase) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        -1, ins, NULL) == SQLITE_OK;
+}
+
+static int boot_wallet_rebuild_separate(struct node_db *ndb,
+                                        struct coins_view_cache *coins,
+                                        int *skipped)
+{
+    struct wallet_rebuild_tally t = {0};
+    sqlite3 *wdb = ndb->wallet_db;
+    sqlite3_stmt *keys = NULL;
+    sqlite3_stmt *sel = NULL;
+    sqlite3_stmt *ins = NULL;
+    int step = SQLITE_DONE;
+    bool ok;
+    if (sqlite3_exec(wdb, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "wallet_utxos: BEGIN failed: %s\n", sqlite3_errmsg(wdb));
+        return -1;
+    }
+    ok = boot_rebuild_prepare(wdb, ndb->db, &keys, &sel, &ins);
+    while (ok && !t.failed && (step = AR_STEP_WRITE(keys)) == SQLITE_ROW)
+        ok = boot_rebuild_key_rows(keys, sel, ins, coins, &t);
+    ok = ok && !t.failed && step == SQLITE_DONE;
+    if (ok && sqlite3_exec(wdb, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        ok = false;
+    if (!ok) {
+        fprintf(stderr, "wallet_utxos: rebuild failed: %s\n", sqlite3_errmsg(wdb));
+        if (sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK)
+            fprintf(stderr, "wallet_utxos: ROLLBACK failed: %s\n",
+                    sqlite3_errmsg(wdb));
+    }
+    sqlite3_finalize(keys);
+    sqlite3_finalize(sel);
+    sqlite3_finalize(ins);
+    if (!ok)
+        return -1;
+    if (t.skipped > 0)
+        LOG_WARN("wallet_utxos", "rebuild skipped %d utxos rows the coins "
+                 "database does not confirm; run rescanwallet to rebuild "
+                 "wallet_utxos from the blocks (this boot rebuild does not "
+                 "run again while the table holds a row)", t.skipped);
+    if (skipped)
+        *skipped = t.skipped;
+    return t.inserted;
+}
+
 static bool wallet_rebuild_run(sqlite3 *db, struct coins_view_cache *coins,
                                struct wallet_rebuild_tally *t)
 {
@@ -99,6 +177,8 @@ int boot_wallet_rebuild_confirmed(struct node_db *ndb,
                  "run again while the table holds a row)");
         return -1;
     }
+    if (ndb->wallet_db)
+        return boot_wallet_rebuild_separate(ndb, coins, skipped);
     if (sqlite3_exec(ndb->db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
         fprintf(stderr, "wallet_utxos: BEGIN failed: %s\n",
                 sqlite3_errmsg(ndb->db));

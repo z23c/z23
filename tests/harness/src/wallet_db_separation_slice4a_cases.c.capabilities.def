@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the wallet_db_separation slice-4A tests. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/wallet_db_separation_slice4a_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated temp-datadir fixtures shared with test_wallet_db_separation.c (node_db_open plus wallet_db_sqlite_open on its own wallet.db); operates only on its own fixture node.db and wallet.db and never a live node")

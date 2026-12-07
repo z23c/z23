@@ -63,4 +63,7 @@ int wallet_db_separation_cases(void);
  * separate-wallet resolver and -walletdb mode parsing. */
 int wallet_db_separation_slice2_cases(void);
 
+/* Slice 4A: dual-handle routing, unbind, fail-closed bind, cross-db rebuild. */
+int wallet_db_separation_slice4a_cases(void);
+
 #endif /* ZCL_TEST_WALLET_DB_SEPARATION_COMMON_H */

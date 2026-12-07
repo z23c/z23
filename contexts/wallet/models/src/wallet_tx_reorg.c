@@ -67,7 +67,7 @@ bool db_wallet_utxo_delete_for_tx(struct node_db *ndb,
         LOG_FAIL("wallet_tx", "delete UTXOs for transaction: invalid argument");
     for (;;) {
         sqlite3_stmt *s = NULL;
-        AR_PREPARE_BOOL(ndb, s,
+        AR_WALLET_PREPARE_BOOL(ndb, s,
             "SELECT vout FROM wallet_utxos WHERE txid=? LIMIT 1");
         int rc = AR_BIND_BLOB(s, 1, txid, 32);
         if (rc == SQLITE_OK) rc = AR_STEP_ROW_READONLY(s);
@@ -89,7 +89,7 @@ bool db_wallet_utxo_delete_for_tx_at_height(struct node_db *ndb,
         LOG_FAIL("wallet_tx", "delete UTXOs for transaction at height: invalid argument");
     for (;;) {
         sqlite3_stmt *s = NULL;
-        AR_PREPARE_BOOL(ndb, s,
+        AR_WALLET_PREPARE_BOOL(ndb, s,
             "SELECT vout FROM wallet_utxos WHERE txid=? AND height=? LIMIT 1");
         int rc = AR_BIND_BLOB(s, 1, txid, 32);
         if (rc == SQLITE_OK) rc = AR_BIND_INT(s, 2, height);

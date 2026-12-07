@@ -63,7 +63,8 @@
 
 /* ── Transaction boundary notifications ────────────────────────────────────
  * Called by node_db_begin / node_db_begin_immediate / node_db_commit /
- * node_db_rollback. Nothing else should call these. */
+ * node_db_rollback, and by node_db_wallet_begin / commit / rollback when a
+ * separate wallet.db is bound. Nothing else should call these. */
 
 /* A transaction opened successfully on this thread. */
 void ar_after_commit_note_begin(void);

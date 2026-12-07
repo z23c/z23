@@ -464,10 +464,114 @@ int db_utxo_repair_missing_heights_from_tx_index(struct node_db *ndb)
     return sqlite3_changes(ndb->db);
 }
 
+static bool utxo_wallet_insert_row(sqlite3_stmt *ins, sqlite3_stmt *sel)
+{
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
+    if (sqlite3_bind_blob(ins, 1, sqlite3_column_blob(sel, 0),
+                          sqlite3_column_bytes(sel, 0), SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int(ins, 2, sqlite3_column_int(sel, 1)) != SQLITE_OK ||
+        sqlite3_bind_int64(ins, 3, sqlite3_column_int64(sel, 2)) != SQLITE_OK ||
+        sqlite3_bind_blob(ins, 4, sqlite3_column_blob(sel, 3),
+                          sqlite3_column_bytes(sel, 3), SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_blob(ins, 5, sqlite3_column_blob(sel, 4),
+                          sqlite3_column_bytes(sel, 4), SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int(ins, 6, sqlite3_column_int(sel, 5)) != SQLITE_OK ||
+        sqlite3_bind_int(ins, 7, sqlite3_column_int(sel, 6)) != SQLITE_OK)
+        return false;
+    return AR_STEP_WRITE(ins) == SQLITE_DONE;
+}
+
+static bool utxo_wallet_copy_hash(sqlite3_stmt *sel, sqlite3_stmt *ins,
+                                  const void *hash)
+{
+    int step = SQLITE_DONE;
+    sqlite3_reset(sel);
+    sqlite3_clear_bindings(sel);
+    if (sqlite3_bind_blob(sel, 1, hash, 20, SQLITE_TRANSIENT) != SQLITE_OK)
+        return false;
+    while ((step = AR_STEP_WRITE(sel)) == SQLITE_ROW) {
+        if (!utxo_wallet_insert_row(ins, sel))
+            return false; /* raw-return-ok:caller logs the failed wallet copy */
+    }
+    return step == SQLITE_DONE;
+}
+
+static bool utxo_wallet_copy_keys(sqlite3_stmt *keys, sqlite3_stmt *sel,
+                                  sqlite3_stmt *ins)
+{
+    int step = SQLITE_DONE;
+    while ((step = AR_STEP_WRITE(keys)) == SQLITE_ROW) {
+        const void *hash = sqlite3_column_blob(keys, 0);
+        if (!hash || sqlite3_column_bytes(keys, 0) != 20)
+            return false;
+        if (!utxo_wallet_copy_hash(sel, ins, hash))
+            return false; /* raw-return-ok:caller logs the failed wallet copy */
+    }
+    return step == SQLITE_DONE;
+}
+
+static bool utxo_wallet_prepare_copy(struct node_db *ndb, sqlite3_stmt **keys,
+                                     sqlite3_stmt **sel, sqlite3_stmt **ins)
+{
+    if (sqlite3_prepare_v2(ndb->wallet_db,
+            "SELECT pubkey_hash FROM wallet_keys", -1, keys, NULL) != SQLITE_OK)
+        return false;
+    if (sqlite3_prepare_v2(ndb->db,
+            "SELECT txid,vout,value,address_hash,script,height,is_coinbase "
+            "FROM utxos WHERE address_hash=?1", -1, sel, NULL) != SQLITE_OK)
+        return false;
+    return sqlite3_prepare_v2(ndb->wallet_db,
+        "INSERT INTO wallet_utxos "
+        "(txid,vout,value,address_hash,script,height,is_coinbase) "
+        "VALUES(?,?,?,?,?,?,?)", -1, ins, NULL) == SQLITE_OK;
+}
+
+static bool utxo_rebuild_address_cache(struct node_db *ndb)
+{
+    return node_db_exec(ndb, "DELETE FROM addresses") &&
+        node_db_exec(ndb,
+        "INSERT OR REPLACE INTO addresses "
+        "(address_hash, script_type, balance, utxo_count, "
+        "first_seen_height, last_seen_height) "
+        "SELECT address_hash, MAX(script_type), SUM(value), count(*), "
+        "MIN(height), MAX(height) "
+        "FROM utxos WHERE address_hash IS NOT NULL "
+        "GROUP BY address_hash");
+}
+
+/* utxos and wallet_keys live in different files. Copy matching rows in C.
+ * The wallet transaction commits only after the node address cache is staged
+ * in the caller's node.db transaction. */
+static bool utxo_rebuild_wallet_separate(struct node_db *ndb)
+{
+    sqlite3_stmt *keys = NULL;
+    sqlite3_stmt *sel = NULL;
+    sqlite3_stmt *ins = NULL;
+    bool ok = false;
+    if (ar_exec_write_sql(ndb->wallet_db, "BEGIN") == SQLITE_OK &&
+        ar_exec_write_sql(ndb->wallet_db, "DELETE FROM wallet_utxos") == SQLITE_OK &&
+        utxo_wallet_prepare_copy(ndb, &keys, &sel, &ins) &&
+        utxo_wallet_copy_keys(keys, sel, ins) &&
+        utxo_rebuild_address_cache(ndb))
+        ok = ar_exec_write_sql(ndb->wallet_db, "COMMIT") == SQLITE_OK;
+    if (!ok)
+        (void)ar_exec_write_sql(ndb->wallet_db, "ROLLBACK");
+    sqlite3_finalize(keys);
+    sqlite3_finalize(sel);
+    sqlite3_finalize(ins);
+    if (!ok)
+        LOG_FAIL("utxo",
+                 "rebuild_wallet_and_address_caches: separate wallet.db failed");
+    return true;
+}
+
 bool db_utxo_rebuild_wallet_and_address_caches_in_txn(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
         LOG_FAIL("utxo", "rebuild_wallet_and_address_caches: db unavailable");
+    if (ndb->wallet_db)
+        return utxo_rebuild_wallet_separate(ndb);
 
     bool ok = true;
     ok = ok && node_db_exec(ndb, "DELETE FROM wallet_utxos");
@@ -532,6 +636,78 @@ static bool addr_refresh_exec(struct node_db *ndb, const char *sql,
     return true;
 }
 
+static bool utxo_wallet_owns_hash(sqlite3 *wdb, const uint8_t hash[20], bool *owns)
+{
+    sqlite3_stmt *s = NULL;
+    int step = SQLITE_MISUSE;
+    bool prepared = sqlite3_prepare_v2(wdb,
+            "SELECT 1 FROM wallet_keys WHERE pubkey_hash=?1",
+            -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_bind_blob(s, 1, hash, 20, SQLITE_STATIC) == SQLITE_OK;
+    if (prepared)
+        step = AR_STEP_WRITE(s);
+    sqlite3_finalize(s);
+    *owns = prepared && step == SQLITE_ROW;
+    return prepared && (step == SQLITE_ROW || step == SQLITE_DONE);
+}
+
+static bool utxo_wallet_delete_hash(sqlite3 *wdb, const uint8_t hash[20])
+{
+    sqlite3_stmt *s = NULL;
+    bool ok = sqlite3_prepare_v2(wdb,
+            "DELETE FROM wallet_utxos WHERE address_hash=?1",
+            -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_bind_blob(s, 1, hash, 20, SQLITE_STATIC) == SQLITE_OK &&
+        AR_STEP_WRITE(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    return ok;
+}
+
+static bool utxo_wallet_copy_address(struct node_db *ndb, const uint8_t hash[20])
+{
+    sqlite3_stmt *sel = NULL;
+    sqlite3_stmt *ins = NULL;
+    bool ok = sqlite3_prepare_v2(ndb->db,
+            "SELECT txid,vout,value,address_hash,script,height,is_coinbase "
+            "FROM utxos WHERE address_hash=?1", -1, &sel, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(ndb->wallet_db,
+            "INSERT INTO wallet_utxos "
+            "(txid,vout,value,address_hash,script,height,is_coinbase) "
+            "VALUES(?,?,?,?,?,?,?)", -1, &ins, NULL) == SQLITE_OK &&
+        utxo_wallet_copy_hash(sel, ins, hash);
+    sqlite3_finalize(sel);
+    sqlite3_finalize(ins);
+    return ok;
+}
+
+static bool utxo_refresh_separate(struct node_db *ndb, const uint8_t hash[20])
+{
+    bool owns = false;
+    bool wrote;
+    if (!addr_refresh_exec(ndb,
+            "DELETE FROM addresses WHERE address_hash=?1", hash))
+        return false;
+    if (!addr_refresh_exec(ndb,
+            "INSERT INTO addresses"
+            " (address_hash,script_type,balance,utxo_count,"
+            "  first_seen_height,last_seen_height)"
+            " SELECT address_hash, MAX(script_type), SUM(value), COUNT(*),"
+            "        MIN(height), MAX(height)"
+            " FROM utxos WHERE address_hash=?1 GROUP BY address_hash",
+            hash))
+        return false;
+    if (ar_exec_write_sql(ndb->wallet_db, "BEGIN") != SQLITE_OK)
+        return false;
+    wrote = utxo_wallet_delete_hash(ndb->wallet_db, hash) &&
+            utxo_wallet_owns_hash(ndb->wallet_db, hash, &owns) &&
+            (!owns || utxo_wallet_copy_address(ndb, hash));
+    if (!wrote || ar_exec_write_sql(ndb->wallet_db, "COMMIT") != SQLITE_OK) {
+        (void)ar_exec_write_sql(ndb->wallet_db, "ROLLBACK");
+        LOG_FAIL("utxo", "refresh_caches_for_address: separate wallet.db failed");
+    }
+    return true;
+}
+
 bool db_utxo_refresh_caches_for_address(struct node_db *ndb,
                                         const uint8_t address_hash[20])
 {
@@ -539,6 +715,8 @@ bool db_utxo_refresh_caches_for_address(struct node_db *ndb,
         LOG_FAIL("utxo", "refresh_caches_for_address: db unavailable");
     if (!address_hash)
         LOG_FAIL("utxo", "refresh_caches_for_address: null address_hash");
+    if (ndb->wallet_db)
+        return utxo_refresh_separate(ndb, address_hash);
 
     /* Re-derive BOTH read models for this one address from the authoritative
      * `utxos` table. Delete-then-insert keeps them exactly consistent with the

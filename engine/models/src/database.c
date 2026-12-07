@@ -327,6 +327,16 @@ void node_db_note_turbo_mode(struct node_db *ndb, bool turbo_mode,
                            op, rc);
 }
 
+/* Same bytes as the historical PREP fragments: no space except where a
+ * fragment itself began with one. */
+const char node_db_wallet_utxo_insert_sql[] =
+    "INSERT OR REPLACE INTO wallet_utxos(txid,vout,value,address_hash,"
+    "script,height,is_coinbase) VALUES(?,?,?,?,?,?,?)";
+const char node_db_wallet_utxo_spend_sql[] =
+    "UPDATE wallet_utxos SET spent_txid=?,spent_vin=? WHERE txid=? AND vout=?";
+const char node_db_wallet_balance_sql[] =
+    "SELECT COALESCE(SUM(value),0) FROM wallet_utxos WHERE spent_txid IS NULL";
+
 static bool prepare_statements(struct node_db *ndb)
 {
     sqlite3 *db = ndb->db;
@@ -432,21 +442,8 @@ static bool prepare_statements(struct node_db *ndb)
          "SELECT " ZCL_MODEL_COLUMNS(TX_INDEX_BY_TXID_FIELDS)
          " FROM transactions WHERE txid=?");
 
-    PREP(stmt_wallet_utxo_insert,
-         "INSERT OR REPLACE INTO wallet_utxos"
-         "(txid,vout,value,address_hash,"
-         "script,height,is_coinbase)"
-         " VALUES(?,?,?,?,?,?,?)");
-
-    PREP(stmt_wallet_utxo_spend,
-         "UPDATE wallet_utxos"
-         " SET spent_txid=?,spent_vin=?"
-         " WHERE txid=? AND vout=?");
-
-    PREP(stmt_wallet_balance,
-         "SELECT COALESCE(SUM(value),0)"
-         " FROM wallet_utxos"
-         " WHERE spent_txid IS NULL");
+    if (!node_db_prepare_wallet_statements(ndb))
+        return false; /* raw-return-ok:prepare logs the sqlite error */
 
     PREP(stmt_nullifier_insert,
          "INSERT OR IGNORE INTO"
@@ -1314,12 +1311,14 @@ void node_db_close(struct node_db *ndb)
         return;
     db_unregister_memory_profile(ndb, true);
     if (!ndb->open) {
+        ndb->wallet_db = NULL;
         node_db_state_destroy(ndb);
         return;
     }
     node_db_note_activity(ndb, "close", SQLITE_OK);
     zcl_db_txn_trace_unregister(ndb->db);
     finalize_statements(ndb);
+    ndb->wallet_db = NULL;
     /* sqlite3_close() returns SQLITE_BUSY if any prepared statement/backup on
      * this handle is un-finalized; a leaked handle keeps its txn + WAL lock
      * alive for the process (an "unreachable silent halt"). Finalize every

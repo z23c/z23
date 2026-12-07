@@ -388,17 +388,23 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
  * Usage:
  *   AR_PREPARE_RET(ndb, s, "SELECT ...", 0);
  */
-#define AR_PREPARE_RET(ndb, stmt, sql, ret) do { \
-    if (sqlite3_prepare_v2((ndb)->db, sql, -1, &(stmt), NULL) != SQLITE_OK || \
+#define AR_PREPARE_RET_DB(db, stmt, sql, ret) do { \
+    if (sqlite3_prepare_v2((db), sql, -1, &(stmt), NULL) != SQLITE_OK || \
         !(stmt)) { \
         fprintf(stderr, "AR_PREPARE_RET failed: %s\n", \
-                sqlite3_errmsg((ndb)->db)); \
+                sqlite3_errmsg((db))); \
         return (ret); \
     } \
 } while (0)
 
+#define AR_PREPARE_RET(ndb, stmt, sql, ret) \
+    AR_PREPARE_RET_DB((ndb)->db, stmt, sql, ret)
+
+#define AR_PREPARE_BOOL_DB(db, stmt, sql) \
+    AR_PREPARE_RET_DB(db, stmt, sql, false)
+
 #define AR_PREPARE_BOOL(ndb, stmt, sql) \
-    AR_PREPARE_RET(ndb, stmt, sql, false)
+    AR_PREPARE_BOOL_DB((ndb)->db, stmt, sql)
 
 /* Standard row-list loop for array outputs.
  * Usage:
@@ -582,18 +588,21 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
 
 /* AR_QUERY_EXISTS(ndb, stmt, sql, bind_code)
  * Returns true when the SELECT yields at least one row. */
-#define AR_QUERY_EXISTS(ndb, stmt, sql, bind_code) do { \
-    AR_PREPARE_BOOL((ndb), (stmt), (sql)); \
+#define AR_QUERY_EXISTS_DB(db, stmt, sql, bind_code) do { \
+    AR_PREPARE_BOOL_DB((db), (stmt), (sql)); \
     bind_code; \
     bool _found = AR_STEP_ROW((stmt)); \
     AR_FINALIZE((stmt)); \
     return _found; \
 } while (0)
 
+#define AR_QUERY_EXISTS(ndb, stmt, sql, bind_code) \
+    AR_QUERY_EXISTS_DB((ndb)->db, stmt, sql, bind_code)
+
 /* AR_QUERY_ONE_BOOL(ndb, stmt, sql, bind_code, row_code)
  * Returns false when no row exists; otherwise runs row_code and returns true. */
-#define AR_QUERY_ONE_BOOL(ndb, stmt, sql, bind_code, row_code) do { \
-    AR_PREPARE_BOOL((ndb), (stmt), (sql)); \
+#define AR_QUERY_ONE_BOOL_DB(db, stmt, sql, bind_code, row_code) do { \
+    AR_PREPARE_BOOL_DB((db), (stmt), (sql)); \
     bind_code; \
     if (!AR_STEP_ROW((stmt))) { \
         AR_FINALIZE((stmt)); \
@@ -603,6 +612,9 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
     AR_FINALIZE((stmt)); \
     return true; \
 } while (0)
+
+#define AR_QUERY_ONE_BOOL(ndb, stmt, sql, bind_code, row_code) \
+    AR_QUERY_ONE_BOOL_DB((ndb)->db, stmt, sql, bind_code, row_code)
 
 /* AR_QUERY_LIST(ndb, stmt, sql, out, max, bind_code, row_code)
  * out: output array
@@ -617,9 +629,9 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
     return count; \
 } while (0)
 
-#define AR_QUERY_COUNT_BOUND(ndb, stmt, sql, bind_code) do { \
+#define AR_QUERY_COUNT_BOUND_DB(db, stmt, sql, bind_code) do { \
     int _count = 0; \
-    AR_PREPARE_RET((ndb), (stmt), (sql), 0); \
+    AR_PREPARE_RET_DB((db), (stmt), (sql), 0); \
     bind_code; \
     if (AR_STEP_ROW((stmt))) \
         _count = (int)AR_COL_INT((stmt), 0); \
@@ -627,15 +639,21 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
     return _count; \
 } while (0)
 
-#define AR_QUERY_INT64_BOUND(ndb, stmt, sql, bind_code) do { \
+#define AR_QUERY_COUNT_BOUND(ndb, stmt, sql, bind_code) \
+    AR_QUERY_COUNT_BOUND_DB((ndb)->db, stmt, sql, bind_code)
+
+#define AR_QUERY_INT64_BOUND_DB(db, stmt, sql, bind_code) do { \
     int64_t _value = 0; \
-    AR_PREPARE_RET((ndb), (stmt), (sql), 0); \
+    AR_PREPARE_RET_DB((db), (stmt), (sql), 0); \
     bind_code; \
     if (AR_STEP_ROW((stmt))) \
         _value = AR_COL_INT((stmt), 0); \
     AR_FINALIZE((stmt)); \
     return _value; \
 } while (0)
+
+#define AR_QUERY_INT64_BOUND(ndb, stmt, sql, bind_code) \
+    AR_QUERY_INT64_BOUND_DB((ndb)->db, stmt, sql, bind_code)
 
 /* AR_EXEC_BOOL(ndb, stmt, sql, bind_code)
  * Use for UPDATE/DELETE/INSERT statements where SQLITE_DONE is sufficient. */
@@ -671,25 +689,102 @@ static inline bool ar_step_done(sqlite3_stmt *stmt)
 /* Reset a cached statement for reuse (no finalize). */
 #define AR_RESET(stmt) sqlite3_reset(stmt)
 
-#define AR_QUERY_COUNT_SQL(ndb, sql) do { \
+#define AR_QUERY_COUNT_SQL_DB(db, sql) do { \
     sqlite3_stmt *_s = NULL; \
     int _count = 0; \
-    AR_PREPARE_RET((ndb), _s, (sql), 0); \
+    AR_PREPARE_RET_DB((db), _s, (sql), 0); \
     if (AR_STEP_ROW(_s)) \
         _count = (int)AR_COL_INT(_s, 0); \
     AR_FINALIZE(_s); \
     return _count; \
 } while (0)
 
-#define AR_QUERY_INT64_SQL(ndb, sql) do { \
+#define AR_QUERY_COUNT_SQL(ndb, sql) \
+    AR_QUERY_COUNT_SQL_DB((ndb)->db, sql)
+
+#define AR_QUERY_INT64_SQL_DB(db, sql) do { \
     sqlite3_stmt *_s = NULL; \
     int64_t _value = 0; \
-    AR_PREPARE_RET((ndb), _s, (sql), 0); \
+    AR_PREPARE_RET_DB((db), _s, (sql), 0); \
     if (AR_STEP_ROW(_s)) \
         _value = AR_COL_INT(_s, 0); \
     AR_FINALIZE(_s); \
     return _value; \
 } while (0)
+
+#define AR_QUERY_INT64_SQL(ndb, sql) \
+    AR_QUERY_INT64_SQL_DB((ndb)->db, sql)
+
+/* Wallet-routed counterparts. Same validation, save, and destroy hooks as the
+ * node.db macros. The sqlite handle is node_db_wallet_sqlite(ndb), which is
+ * ndb->db until a caller binds a separate wallet.db. Callers include
+ * models/database.h before expanding these. */
+#define AR_WALLET_PREPARE_RET(ndb, stmt, sql, ret) \
+    AR_PREPARE_RET_DB(node_db_wallet_sqlite(ndb), stmt, sql, ret)
+
+#define AR_WALLET_PREPARE_BOOL(ndb, stmt, sql) \
+    AR_PREPARE_BOOL_DB(node_db_wallet_sqlite(ndb), stmt, sql)
+
+#define AR_WALLET_ADHOC_SAVE(ndb, stmt, sql, cbs, model_name, record, validate_fn, bind_code) do { \
+    AR_BEGIN_SAVE((cbs), (model_name), (record), (validate_fn)); \
+    AR_WALLET_PREPARE_BOOL((ndb), (stmt), (sql)); \
+    bind_code; \
+    bool _ok = false; \
+    AR_FINALIZE_STEP_DONE((stmt), _ok); \
+    AR_FINISH_SAVE((cbs), (record), _ok); \
+} while (0)
+
+#define AR_WALLET_ADHOC_DESTROY(ndb, stmt, sql, cbs, record, bind_code) do { \
+    AR_BEGIN_DESTROY((cbs), (record)); \
+    AR_WALLET_PREPARE_BOOL((ndb), (stmt), (sql)); \
+    bind_code; \
+    bool _ok = false; \
+    AR_FINALIZE_STEP_DONE((stmt), _ok); \
+    AR_FINISH_DESTROY((cbs), (record), _ok); \
+} while (0)
+
+#define AR_WALLET_QUERY_EXISTS(ndb, stmt, sql, bind_code) \
+    AR_QUERY_EXISTS_DB(node_db_wallet_sqlite(ndb), stmt, sql, bind_code)
+
+#define AR_WALLET_QUERY_ONE_BOOL(ndb, stmt, sql, bind_code, row_code) \
+    AR_QUERY_ONE_BOOL_DB(node_db_wallet_sqlite(ndb), stmt, sql, bind_code, row_code)
+
+#define AR_WALLET_QUERY_LIST(ndb, stmt, sql, out, max, bind_code, row_code) do { \
+    int count = 0; \
+    AR_WALLET_PREPARE_RET((ndb), (stmt), (sql), 0); \
+    bind_code; \
+    AR_LIST_ROWS((stmt), (out), (max), row_code); \
+    AR_FINALIZE((stmt)); \
+    return count; \
+} while (0)
+
+#define AR_WALLET_QUERY_COUNT_BOUND(ndb, stmt, sql, bind_code) \
+    AR_QUERY_COUNT_BOUND_DB(node_db_wallet_sqlite(ndb), stmt, sql, bind_code)
+
+#define AR_WALLET_QUERY_INT64_BOUND(ndb, stmt, sql, bind_code) \
+    AR_QUERY_INT64_BOUND_DB(node_db_wallet_sqlite(ndb), stmt, sql, bind_code)
+
+#define AR_WALLET_EXEC_BOOL(ndb, stmt, sql, bind_code) do { \
+    AR_WALLET_PREPARE_BOOL((ndb), (stmt), (sql)); \
+    bind_code; \
+    bool _ok = false; \
+    AR_FINALIZE_STEP_DONE((stmt), _ok); \
+    return _ok; \
+} while (0)
+
+#define AR_WALLET_EXEC_CHANGED_BOOL(ndb, stmt, sql, bind_code) do { \
+    AR_WALLET_PREPARE_BOOL((ndb), (stmt), (sql)); \
+    bind_code; \
+    bool _ok = false; \
+    AR_FINALIZE_STEP_DONE((stmt), _ok); \
+    return _ok && sqlite3_changes(node_db_wallet_sqlite(ndb)) > 0; \
+} while (0)
+
+#define AR_WALLET_QUERY_COUNT_SQL(ndb, sql) \
+    AR_QUERY_COUNT_SQL_DB(node_db_wallet_sqlite(ndb), sql)
+
+#define AR_WALLET_QUERY_INT64_SQL(ndb, sql) \
+    AR_QUERY_INT64_SQL_DB(node_db_wallet_sqlite(ndb), sql)
 
 /* ── Validate + Save lifecycle macro ──────────────────────────── *
  * Standard lifecycle: before_validate → validate → after_validate →

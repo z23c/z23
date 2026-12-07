@@ -613,7 +613,7 @@ int64_t db_store_received_payment(struct node_db *ndb, const char *pay_addr,
 
     if (!ndb || !ndb->open || !pay_addr || !pay_addr[0])
         return 0;
-    AR_QUERY_INT64_BOUND(ndb, s,
+    AR_WALLET_QUERY_INT64_BOUND(ndb, s,
         "SELECT COALESCE(SUM(value), 0) FROM wallet_sapling_notes "
         "WHERE spent_txid IS NULL AND address = ? "
         "AND block_height IS NOT NULL AND block_height <= ?",
@@ -640,7 +640,7 @@ int64_t db_store_received_payment_for_memo(struct node_db *ndb,
 
     /* Row-scan (memo decode happens in C, not SQL) — same confirmed/unspent
      * filter as db_store_received_payment, then a memo-prefix test per row. */
-    AR_PREPARE_RET(ndb, s,
+    AR_WALLET_PREPARE_RET(ndb, s,
         "SELECT value, memo FROM wallet_sapling_notes "
         "WHERE spent_txid IS NULL AND address = ? "
         "AND block_height IS NOT NULL AND block_height <= ?",
@@ -681,7 +681,7 @@ int64_t db_store_received_payment_taddr(struct node_db *ndb,
      * `is_coinbase = 0` because a coinbase crediting the order address is
      * block subsidy, not a buyer's payment, and excluding it also sidesteps
      * coinbase maturity entirely. */
-    AR_QUERY_INT64_BOUND(ndb, s,
+    AR_WALLET_QUERY_INT64_BOUND(ndb, s,
         "SELECT COALESCE(SUM(value), 0) FROM wallet_utxos "
         "WHERE spent_txid IS NULL AND address_hash = ? "
         "AND is_coinbase = 0 AND height > 0 AND height <= ?",

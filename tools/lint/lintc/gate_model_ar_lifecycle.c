@@ -212,7 +212,8 @@ static int mal_is_save(const char *name)
 static int mal_has_ar(const char *body)
 {
     return strstr(body, "AR_BEGIN_SAVE") || strstr(body, "AR_ADHOC_SAVE")
-        || strstr(body, "AR_CACHED_SAVE") || strstr(body, "ar-lifecycle-ok:");
+        || strstr(body, "AR_CACHED_SAVE") || strstr(body, "AR_WALLET_ADHOC_SAVE")
+        || strstr(body, "ar-lifecycle-ok:");
 }
 
 static int mal_brace_delta(const char *s)
