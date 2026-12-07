@@ -231,17 +231,17 @@ enum {
      * refuses to nest deeper than this, so a legitimate proof can never need
      * more levels than the tree can contain. */
     CI_MERKLE_PROOF_MAX_LEVELS = 32,
-    /* Every sibling record in the whole proof, summed across levels — not a
+    /* Every sibling record in the whole proof, summed across levels -- not a
      * per-level cap. One flat arena keeps a proof one allocation and makes the
-     * bound one number to reason about. 4096 is ~4x the widest path this
-     * repository produces today (tests/harness/src alone contributes ~935). */
-    CI_MERKLE_PROOF_MAX_CHILDREN = 4096,
+     * bound one number to reason about. 8192 restores ~4x headroom over the
+     * widest path this repository produces (tests/harness/src now > 2030). */
+    CI_MERKLE_PROOF_MAX_CHILDREN = 8192,
     /* Same limit the builder enforces on a basename (MERKLE_NAME_MAX): a
      * truncated name would let two distinct siblings hash alike. */
     CI_MERKLE_PROOF_NAME_MAX = 160,
     /* Ceiling for the serialized form; larger than the largest proof the
      * bounds above can express, so encoding never fails for a legal proof. */
-    CI_MERKLE_PROOF_WIRE_MAX = 1048576u,
+    CI_MERKLE_PROOF_WIRE_MAX = 2097152u,
 };
 
 /* What a proof is about, and what each sibling record is. Same numbering the
