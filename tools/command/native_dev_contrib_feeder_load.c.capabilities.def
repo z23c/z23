@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: in-memory backlog and board parsing. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_feeder_load.c", CAP_NONE, "Parses a backlog catalog and an optional board snapshot in memory and reuses the shared restricted-path predicate; no filesystem, network, or process reach")

@@ -309,7 +309,19 @@
     /* fleet.machines: paging offset as an integer. */ \
     { "fleet.machines", \
       ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
-                   "machines rows to skip") }
+                   "machines rows to skip") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(base_commit, 40, 40), \
+                   "lowercase sha1 the jobs are stamped with") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_s, 300, 604800), \
+                   "need lifetime in seconds") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_open, 1, 32), \
+                   "desired count of open needs") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
+                   "unix seconds used as the feeder clock") }
 
 /* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
  * in command_registry_input_types.c, after this file ends. */

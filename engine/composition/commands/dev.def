@@ -3466,6 +3466,34 @@ ZCL_COMMAND_DEV_COMMAND(
     "fleet jobs are a development-lane surface",
     "z23-dev dev fleet job")
 
+/* Volunteer backlog hangs here: the top-level dev menu is at its budget. */
+ZCL_COMMAND_BRANCH("dev.fleet.contrib", "dev.fleet",
+                   "Volunteer jobs",
+                   ZCL_COMMAND_LAYER_DEV)
+
+ZCL_COMMAND_DEV_READ(
+    "dev.fleet.contrib.feed", "dev.fleet.contrib", "contrib.feed",
+    "Emit disjoint volunteer jobs from a backlog",
+    "Reads a zcl.contrib_backlog.v1 catalog and an optional board snapshot. "
+    "Emits up to target_open minus currently open needs. Each job is a "
+    "zcl.contrib_job.v1 packet stamped with base_commit. Restricted paths "
+    "are rejected. Landed cards and unexpired open needs are skipped. Owned "
+    "paths stay disjoint with open needs and with jobs emitted in this pass. "
+    "When pinned_maintainers is set, only those authors' needs count as open. "
+    "Order is priority, then the least-stocked area, then difficulty, then "
+    "card_id.",
+    65536, "fleet,contrib,feed,job,volunteer",
+    "zcl.contrib_feeder.input.v1", "zcl.contrib_feeder.v1",
+    "backlog_file,base_commit,board_file,now,ttl_s,target_open,area,pinned_maintainers",
+    "backlog_file,base_commit",
+    "z23-dev dev fleet contrib feed --backlog_file=backlog.json --base_commit=<40-hex>",
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DEV_ONLY,
+    zcl_native_handle_dev_fleet_contrib_feed,
+    "volunteer job feeding is a development-lane surface",
+    "z23-dev dev fleet contrib feed")
+
 ZCL_COMMAND_DEV_READ(
     "dev.android.plan", "dev.android", "",
     "Check inputs for an unsigned Android package",
