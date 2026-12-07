@@ -116,7 +116,9 @@ static bool rpc_getwalletinfo(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "getwalletinfo\n"
-        "Returns wallet state info.");
+        "Returns wallet state info.\n"
+        "wallet_db_mode is \"separate\" when a physical wallet.db is bound, "
+        "otherwise \"shared\".");
 
     ENSURE_WALLET(result);
     enum wallet_readiness_state readiness = wallet_readiness_get(ctx->wallet).state;
@@ -146,6 +148,12 @@ static bool rpc_getwalletinfo(const struct json_value *params, bool help,
     json_push_kv_bool(result, "balance_available", balance >= 0);
     json_push_kv_str(result, "wallet_readiness", readiness == WALLET_READINESS_READY ? "ready" :
                      readiness == WALLET_READINESS_PENDING ? "pending" : "unknown");
+    /* Live binding, not the boot flag: NULL wallet_db means statements
+     * still run on node.db (shared). A bound handle is separate. */
+    const char *db_mode = "shared";
+    if (ctx->node_db && ctx->node_db->wallet_db != NULL)
+        db_mode = "separate";
+    json_push_kv_str(result, "wallet_db_mode", db_mode);
     format_amount(ctx->wallet->default_fee, fee, sizeof(fee));
     json_push_kv_int(result, "txcount", (int64_t)wallet_history_count());
     json_push_kv_int(result, "keypoolsize", (int64_t)ctx->wallet->key_pool_size);

@@ -17,12 +17,18 @@
 #include "wallet/wallet_sqlite_db.h"
 #include "services/wallet_backup_service.h"
 #include "sha3/sha3.h"
+#include "controllers/wallet_controller.h"
+#include "json/json.h"
+#include "rpc/server.h"
+#include "util/safe_alloc.h"
+#include "wallet/wallet.h"
 
 #include "platform/directory_compat.h"
 
 #include <dirent.h>
 #include <sqlite3.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 bool wds_fixture_init(struct wds_fixture *f, const char *tag)
@@ -323,6 +329,113 @@ static int wds_schema_diff(const char *node_path, const char *wallet_path,
     return 0;
 }
 
+/* Slice 5: getwalletinfo.wallet_db_mode follows the live binding. */
+struct wds_slice5 {
+    struct wds_fixture f;
+    struct node_db ndb;
+    struct wallet_db_sqlite wdb;
+    struct wallet *w;
+    struct rpc_table *tbl;
+};
+
+static bool wds_info_has_legacy(const struct json_value *result)
+{
+    return json_get(result, "balance") &&
+           json_get(result, "unconfirmed_balance") &&
+           json_get(result, "immature_balance") &&
+           json_get(result, "balance_available") &&
+           json_get(result, "wallet_readiness") &&
+           json_get(result, "txcount") &&
+           json_get(result, "keypoolsize") &&
+           json_get(result, "paytxfee") &&
+           json_get(result, "persistence") &&
+           json_get(result, "lock") &&
+           json_get(result, "sapling") &&
+           json_get(result, "scan");
+}
+
+static bool wds_mode_is(struct rpc_table *tbl, const char *want)
+{
+    struct json_value params;
+    struct json_value result;
+    const struct json_value *mode;
+    const char *got;
+    bool ok;
+    json_init(&params);
+    json_set_array(&params);
+    json_init(&result);
+    ok = rpc_table_execute(tbl, "getwalletinfo", &params, &result);
+    mode = ok ? json_get(&result, "wallet_db_mode") : NULL;
+    got = mode ? json_get_str(mode) : NULL;
+    ok = ok && got && strcmp(got, want) == 0 && wds_info_has_legacy(&result);
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static bool wds_slice5_arm(struct wds_slice5 *s)
+{
+    char status[32];
+    s->w = zcl_calloc(1, sizeof(*s->w), "wds_slice5_wallet");
+    s->tbl = zcl_calloc(1, sizeof(*s->tbl), "wds_slice5_rpc");
+    if (!s->w || !s->tbl) {
+        free(s->w);
+        free(s->tbl);
+        s->w = NULL;
+        s->tbl = NULL;
+        return false;
+    }
+    wallet_init(s->w);
+    rpc_table_init(s->tbl);
+    register_wallet_rpc_commands(s->tbl);
+    if (rpc_is_in_warmup(status, sizeof(status)))
+        set_rpc_warmup_finished();
+    rpc_wallet_set_state(s->w, NULL, NULL, NULL, NULL, NULL);
+    rpc_wallet_set_node_db(NULL);
+    return true;
+}
+
+static const char *wds_slice5_steps(struct wds_slice5 *s)
+{
+    if (!wds_mode_is(s->tbl, "shared"))
+        return "unattached";
+    if (!wds_fixture_init(&s->f, "slice5") || !node_db_open(&s->ndb, s->f.dbpath))
+        return "open";
+    rpc_wallet_set_node_db(&s->ndb);
+    if (s->ndb.wallet_db != NULL || !wds_mode_is(s->tbl, "shared"))
+        return "shared";
+    if (!wallet_db_sqlite_open(&s->wdb, s->f.wallet_path, true).ok ||
+        !node_db_bind_wallet_db(&s->ndb, s->wdb.db))
+        return "bind";
+    if (s->ndb.wallet_db == NULL || !wds_mode_is(s->tbl, "separate"))
+        return "separate";
+    if (!node_db_bind_wallet_db(&s->ndb, NULL) || s->ndb.wallet_db != NULL)
+        return "unbind";
+    if (!wds_mode_is(s->tbl, "shared"))
+        return "reverted";
+    return NULL;
+}
+
+static void wds_slice5_clear(struct wds_slice5 *s)
+{
+    rpc_wallet_set_node_db(NULL);
+    rpc_wallet_set_state(NULL, NULL, NULL, NULL, NULL, NULL);
+    if (s->ndb.open && s->ndb.wallet_db)
+        (void)node_db_bind_wallet_db(&s->ndb, NULL);
+    wallet_db_sqlite_close(&s->wdb);
+    if (s->ndb.open)
+        node_db_close(&s->ndb);
+    if (s->w) {
+        wallet_free(s->w);
+        free(s->w);
+        s->w = NULL;
+    }
+    free(s->tbl);
+    s->tbl = NULL;
+    if (s->f.datadir[0])
+        wds_fixture_tear_down(&s->f);
+}
+
 /* -- tests -------------------------------------------------------- */
 
 static int t_catalog_matches_backup_authority(void)
@@ -402,6 +515,26 @@ static int t_extract_verified_and_schema_parity(void)
     return failures;
 }
 
+static int t_slice5_wallet_db_mode(void)
+{
+    int failures = 0;
+    TEST("wallet_db_separation: getwalletinfo wallet_db_mode follows the bind") {
+        struct wds_slice5 s;
+        const char *stage;
+        bool armed;
+        memset(&s, 0, sizeof(s));
+        armed = wds_slice5_arm(&s);
+        stage = armed ? wds_slice5_steps(&s) : "alloc";
+        wds_slice5_clear(&s);
+        if (stage)
+            printf("      slice5 stage: %s\n", stage);
+        ASSERT(armed);
+        ASSERT(stage == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_wallet_db_separation(void)
 {
     printf("\n=== wallet_db_separation tests ===\n");
@@ -412,6 +545,7 @@ int test_wallet_db_separation(void)
     failures += wallet_db_separation_slice2_cases();
     failures += wallet_db_separation_slice4a_cases();
     failures += wallet_db_separation_slice4b_cases();
+    failures += t_slice5_wallet_db_mode();
     printf("=== wallet_db_separation: %d failure(s) ===\n", failures);
     return failures;
 }
