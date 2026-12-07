@@ -248,6 +248,9 @@
     { "fleet.contrib.next", \
       ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
                    "leases this worker already holds") }, \
+    { "fleet.contrib.autopilot,fleet.contrib.next", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(from_node), \
+                   "when true, read public/contrib from the local node") }, \
     { "fleet.contrib.probe", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(versions), \
                    "when true, probe installed driver versions") }, \

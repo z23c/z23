@@ -377,7 +377,8 @@ int contrib_autopilot_cases(void)
     extern int contrib_autopilot_e2e(void);
     extern int contrib_autopilot_failover_cases(void);
     extern int contrib_live_board_cases(void);
+    extern int contrib_from_node_cases(void);
     return t_bad() + t_pause() + t_breaker() + t_budget() + t_yield() + t_rank() +
            contrib_autopilot_e2e() + contrib_autopilot_failover_cases() +
-           contrib_live_board_cases();
+           contrib_live_board_cases() + contrib_from_node_cases();
 }

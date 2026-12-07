@@ -79,7 +79,10 @@ dashboard is `https://z23.sh/contrib`.
 
 4. Dry-run one autopilot tick, then leave it running. `fleet.contrib.autopilot`
    reads the policy and a board file: an offline snapshot or a live
-   `fleet.board.list` envelope. Omit `config`, `board_file`,
+   `fleet.board.list` envelope. Pass `from_node=true` to read the local
+   node's public contrib room through `fleet.board.list` instead of
+   `board_file`. That flag refuses an explicit `board_file` and does not
+   open `<state_dir>/board.json`. Omit `config`, `board_file`,
    `repo_root`, and `claimant_pubkey` and the tick uses fail-closed
    defaults: `$HOME/.config/z23/contrib-worker.json`, `<state_dir>/board.json`,
    `.`, and `Z23_CONTRIB_PUBKEY` (64 lowercase hex). An omitted `state_dir`

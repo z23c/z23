@@ -82,6 +82,13 @@ static inline bool cn_ref_of(const struct json_value *obj, const char **ref)
 bool zcl_contrib_next_posts(const struct json_value *doc, struct cn_post *out,
                             size_t cap, size_t *n_out, int64_t *now,
                             struct json_value *text_bodies);
+/* One public/contrib page from the local node, sealed as a live envelope.
+ * On failure doc is empty and the caller still json_frees it. The board
+ * call may already have failed the reply; the caller overwrites that. */
+int zcl_contrib_board_live_doc(struct zcl_command_reply *reply,
+                               struct json_value *doc);
+/* BAD_BOARD_EXCL and BAD_BOARD_NODE are internal. The wire code is BAD_BOARD. */
+const char *zcl_contrib_board_fail_wire(const char *code);
 bool zcl_contrib_next_is_live(const struct json_value *doc);
 bool zcl_contrib_next_live_posts(const struct json_value *doc,
                                  struct cn_post *out, size_t cap, size_t *n_out,

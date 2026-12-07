@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_from_node_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated worker policy, driver marker, and a decoy board.json. The node is a test RPC hook, never a live datadir")

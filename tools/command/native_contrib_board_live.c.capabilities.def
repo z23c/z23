@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_board_live.c", CAP_NONE, "Builds one fleet.board.list request and parses the reply in process. The node call and its sockets stay in zcl_contrib_board_call")

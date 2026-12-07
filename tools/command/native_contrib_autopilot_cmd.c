@@ -2,6 +2,7 @@
  * Purpose: fleet.contrib.autopilot validates a worker and ticks it. */
 #include "native_contrib_autopilot_cmd.h"
 #include "native_contrib_autopilot_cmd_priv.h"
+#include "native_contrib_next_priv.h"
 
 #include "command/native_contrib_driver.h"
 #include "platform/clock.h"
@@ -23,6 +24,7 @@ struct apc_in {
     const char *model;
     int max_ticks;
     bool dry_run;
+    int from_node;
     int64_t now_unix;
     int now_set;
 };
@@ -40,6 +42,10 @@ static const char *apc_msg(const char *code)
     } rows[] = {
         { "BAD_CONFIG", "config must be a private worker policy that parses" },
         { "BAD_BOARD", "board_file must be a bounded offline post list" },
+        { "BAD_BOARD_EXCL", "from_node and board_file cannot both be set" },
+        { "BAD_BOARD_NODE",
+          "the local node did not return a public contrib board page" },
+        { "BAD_FROM_NODE", "from_node must be a boolean" },
         { "BAD_REPO", "repo_root must be a local path without traversal" },
         { "BAD_CLAIMANT", "claimant_pubkey must be 64 lowercase hex characters" },
         { "BAD_KEY", "Z23_CONTRIB_PUBKEY must be 64 lowercase hex characters" },
@@ -61,10 +67,11 @@ static const char *apc_msg(const char *code)
 
 static void apc_fail(struct zcl_command_reply *reply, const char *code)
 {
-    LOG_WARN("contrib.autopilot", "%s", code);
+    const char *wire = zcl_contrib_board_fail_wire(code);
+    LOG_WARN("contrib.autopilot", "%s", wire);
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
-                           ZCL_COMMAND_EXIT_INVALID, code, "execute", false,
-                           false, apc_msg(code), code);
+                           ZCL_COMMAND_EXIT_INVALID, wire, "execute", false,
+                           false, apc_msg(code), wire);
 }
 
 static int apc_str(const struct json_value *value, const char **out)
@@ -172,12 +179,13 @@ static const char *apc_paths_given(const struct apc_in *in)
 
 static const char *apc_fill(struct apc_in *in, struct apc_hold *hold)
 {
+    if (in->from_node && in->board) return "BAD_BOARD_EXCL";
     if (!in->config) {
         if (!apc_default_config(hold->config, sizeof hold->config))
             return "BAD_CONFIG";
         in->config = hold->config;
     }
-    if (!in->board) {
+    if (!in->from_node && !in->board) {
         if (!apc_default_board(hold->board, sizeof hold->board, in->state_dir))
             return "BAD_BOARD";
         in->board = hold->board;
@@ -211,15 +219,19 @@ static const char *apc_take_nums(const struct json_value *input, struct apc_in *
     if (!apc_i64(json_get(input, "now"), 0, INT64_MAX, 0, &out->now_set,
                  &out->now_unix))
         return "BAD_NOW";
+    bool from_node = false;
     if (!apc_bool(json_get(input, "dry_run"), &out->dry_run))
         return "BAD_DRY_RUN";
+    if (!apc_bool(json_get(input, "from_node"), &from_node))
+        return "BAD_FROM_NODE";
+    out->from_node = from_node ? 1 : 0;
     return NULL;
 }
 
 static const char *apc_paths(const struct apc_in *in)
 {
     if (!apc_path_ok(in->config, 1)) return "BAD_CONFIG";
-    if (!apc_path_ok(in->board, 1)) return "BAD_BOARD";
+    if (!in->from_node && !apc_path_ok(in->board, 1)) return "BAD_BOARD";
     if (!apc_path_ok(in->repo, 1)) return "BAD_REPO";
     if (in->state_dir && !apc_path_ok(in->state_dir, 0)) return "BAD_STATE";
     if (in->scratch && !apc_path_ok(in->scratch, 0)) return "BAD_SCRATCH";
@@ -320,7 +332,11 @@ static const char *apc_prepare(struct zcl_command_reply *reply,
 {
     const char *used;
     if (!apc_load_policy(reply, in->config, policy)) return "BAD_CONFIG";
-    if (!apc_load_board(reply, in->board, cands, count)) return "BAD_BOARD";
+    if (in->from_node) {
+        if (!apc_load_board_node(reply, cands, count)) return "BAD_BOARD_NODE";
+    } else if (!apc_load_board(reply, in->board, cands, count)) {
+        return "BAD_BOARD";
+    }
     used = apc_state_of(in, state, state_cap);
     if (!used) return "BAD_STATE";
     apc_limits(policy, limits);
@@ -340,36 +356,6 @@ static const char *apc_outcome(enum zcl_contrib_tick_outcome outcome)
                   "outcome names");
     if ((unsigned)outcome >= sizeof names / sizeof names[0]) return "error";
     return names[outcome];
-}
-
-static int apc_stop(enum zcl_contrib_tick_outcome outcome)
-{
-    switch (outcome) {
-    case ZCL_AP_TICK_PAUSED:
-    case ZCL_AP_TICK_CIRCUIT_BREAKER:
-    case ZCL_AP_TICK_BUDGET_COOLDOWN:
-    case ZCL_AP_TICK_IDLE_NO_JOB:
-    case ZCL_AP_TICK_NO_DRIVER:
-    case ZCL_AP_TICK_ERROR:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static void apc_run(const struct zcl_contrib_autopilot_cfg *cfg,
-                    const struct zcl_contrib_autopilot_candidate *cands,
-                    size_t count, int max_ticks,
-                    struct zcl_contrib_autopilot_result *last, int *ticks)
-{
-    int i;
-    memset(last, 0, sizeof *last);
-    *ticks = 0;
-    for (i = 0; i < max_ticks; i++) {
-        (void)zcl_contrib_autopilot_tick(cfg, cands, count, last);
-        *ticks = i + 1;
-        if (apc_stop(last->outcome)) return;
-    }
 }
 
 static int apc_reply_head(struct json_value *data, int ticks,

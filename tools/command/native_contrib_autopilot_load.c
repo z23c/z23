@@ -140,6 +140,36 @@ int apc_default_board(char *buf, size_t cap, const char *state_dir)
     return apc_copy_state(buf, cap, root, "board.json");
 }
 
+static int apc_stop(enum zcl_contrib_tick_outcome outcome)
+{
+    switch (outcome) {
+    case ZCL_AP_TICK_PAUSED:
+    case ZCL_AP_TICK_CIRCUIT_BREAKER:
+    case ZCL_AP_TICK_BUDGET_COOLDOWN:
+    case ZCL_AP_TICK_IDLE_NO_JOB:
+    case ZCL_AP_TICK_NO_DRIVER:
+    case ZCL_AP_TICK_ERROR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+void apc_run(const struct zcl_contrib_autopilot_cfg *cfg,
+             const struct zcl_contrib_autopilot_candidate *cands, size_t count,
+             int max_ticks, struct zcl_contrib_autopilot_result *last,
+             int *ticks)
+{
+    int i;
+    memset(last, 0, sizeof *last);
+    *ticks = 0;
+    for (i = 0; i < max_ticks; i++) {
+        (void)zcl_contrib_autopilot_tick(cfg, cands, count, last);
+        *ticks = i + 1;
+        if (apc_stop(last->outcome)) return;
+    }
+}
+
 int apc_env_pubkey(const char **out)
 {
     const char *env = getenv("Z23_CONTRIB_PUBKEY");
@@ -283,30 +313,42 @@ static int apc_board_keep(struct zcl_command_reply *reply,
     return 1;
 }
 
-int apc_load_board(struct zcl_command_reply *reply, const char *path,
-                   struct zcl_contrib_autopilot_candidate **out, size_t *count)
+int apc_board_from_doc(struct zcl_command_reply *reply,
+                       const struct json_value *doc,
+                       struct zcl_contrib_autopilot_candidate **out,
+                       size_t *count)
 {
-    char *raw;
-    struct json_value doc;
     struct json_value bodies;
     struct cn_post posts[ZCL_CONTRIB_NEXT_POSTS_MAX];
     size_t n = 0;
     int64_t board_now = 0;
     int ok = 0;
-    raw = zcl_reply_alloc(reply, APC_BOARD_CAP, "contrib.autopilot.board");
-    if (!raw) return 0;
-    if (!zcl_contrib_init_read(path, raw, APC_BOARD_CAP, &n, false)) return 0;
-    json_init(&doc);
+    if (!reply || !doc || !out || !count) return 0;
     json_init(&bodies);
     json_set_array(&bodies);
     /* board_now == 0 is a live envelope with no clock. Lease time stays the
      * command now (or the wall clock the command already resolved). */
-    if (json_read(&doc, raw, n) &&
-        zcl_contrib_next_posts(&doc, posts, ZCL_CONTRIB_NEXT_POSTS_MAX, &n,
+    if (zcl_contrib_next_posts(doc, posts, ZCL_CONTRIB_NEXT_POSTS_MAX, &n,
                                &board_now, &bodies) &&
         board_now >= 0)
         ok = apc_board_keep(reply, posts, n, out, count);
     json_free(&bodies);
+    return ok;
+}
+
+int apc_load_board(struct zcl_command_reply *reply, const char *path,
+                   struct zcl_contrib_autopilot_candidate **out, size_t *count)
+{
+    char *raw;
+    struct json_value doc;
+    size_t n = 0;
+    int ok = 0;
+    raw = zcl_reply_alloc(reply, APC_BOARD_CAP, "contrib.autopilot.board");
+    if (!raw) return 0;
+    if (!zcl_contrib_init_read(path, raw, APC_BOARD_CAP, &n, false)) return 0;
+    json_init(&doc);
+    if (json_read(&doc, raw, n))
+        ok = apc_board_from_doc(reply, &doc, out, count);
     json_free(&doc);
     return ok;
 }
