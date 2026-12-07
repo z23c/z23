@@ -20,10 +20,30 @@
 
 #define DPOE_KEY "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef01-cafe01"
 
+/* Windows has no setenv/unsetenv. _putenv_s copies the pair; an empty
+ * value drops the name. POSIX keeps setenv(k, v, 1) and unsetenv(k). */
+static int dpoe_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v);
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int dpoe_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "");
+#else
+    return unsetenv(k);
+#endif
+}
+
 static void dpoe_clear_env(void)
 {
-    (void)unsetenv("ZCL_TESTCACHE_STORE_ROOT");
-    (void)unsetenv(ZCL_DEV_OBSERVATION_STORE_ENV);
+    (void)dpoe_unsetenv("ZCL_TESTCACHE_STORE_ROOT");
+    (void)dpoe_unsetenv(ZCL_DEV_OBSERVATION_STORE_ENV);
 }
 
 static int test_dpoe_absent_becomes_private_pair(void)
@@ -97,10 +117,10 @@ static int test_dpoe_unconditional_overwrite(void)
          * have exported a shared store here. The proof must not defer to it:
          * the whole point is that the test dimension no longer depends on
          * what invoked this binary. */
-        ASSERT(setenv("ZCL_TESTCACHE_STORE_ROOT", "/shared/verdict-store",
-                      1) == 0);
-        ASSERT(setenv(ZCL_DEV_OBSERVATION_STORE_ENV, "/shared/observations",
-                      1) == 0);
+        ASSERT(dpoe_setenv("ZCL_TESTCACHE_STORE_ROOT",
+                           "/shared/verdict-store") == 0);
+        ASSERT(dpoe_setenv(ZCL_DEV_OBSERVATION_STORE_ENV,
+                           "/shared/observations") == 0);
 
         char why[160] = {0};
         ASSERT(zcl_dev_proof_test_observation_env_prepare(
@@ -125,10 +145,10 @@ static int test_dpoe_refusal_leaves_env_untouched(void)
     char root[4096];
     test_make_tmpdir(root, sizeof(root), "proof_obs_env", "refuse");
     TEST_CASE("dev_proof_obs_env: invalid pair refuses by name, env untouched") {
-        ASSERT(setenv("ZCL_TESTCACHE_STORE_ROOT", "/sentinel/verdict",
-                      1) == 0);
-        ASSERT(setenv(ZCL_DEV_OBSERVATION_STORE_ENV, "/sentinel/observations",
-                      1) == 0);
+        ASSERT(dpoe_setenv("ZCL_TESTCACHE_STORE_ROOT",
+                           "/sentinel/verdict") == 0);
+        ASSERT(dpoe_setenv(ZCL_DEV_OBSERVATION_STORE_ENV,
+                           "/sentinel/observations") == 0);
 
         char why[160] = {0};
         /* A key containing '/' would escape the per-pair directory. */
@@ -351,7 +371,7 @@ static bool dpoe_cas_fixture_init(struct dpoe_cas_fixture *f, const char *tag)
         if (n < 0 || (size_t)n >= sizeof(f->saved_state)) return false;
     }
     if (mkdir(f->state, 0700) != 0 || mkdir(f->store, 0700) != 0 ||
-        setenv(DPOE_STATE_ENV, f->state, 1) != 0)
+        dpoe_setenv(DPOE_STATE_ENV, f->state) != 0)
         return false;
     f->state_armed = true;
     for (size_t i = 0; i < sizeof(f->key); i++)
@@ -370,8 +390,8 @@ static bool dpoe_cas_fixture_cleanup(struct dpoe_cas_fixture *f)
     bool ok = true;
     if (f->state_armed) {
         int rc = f->had_state
-                     ? setenv(DPOE_STATE_ENV, f->saved_state, 1)
-                     : unsetenv(DPOE_STATE_ENV);
+                     ? dpoe_setenv(DPOE_STATE_ENV, f->saved_state)
+                     : dpoe_unsetenv(DPOE_STATE_ENV);
         if (rc != 0) ok = false;
     }
     if (f->root[0] && test_rm_rf_recursive(f->root) != 0) ok = false;

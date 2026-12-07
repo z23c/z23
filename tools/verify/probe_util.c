@@ -16,6 +16,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
 
 extern char **environ;
 
@@ -226,6 +230,41 @@ static void install_handlers(void)
     g_installed = true;
 }
 
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *pu_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return nullptr;
+    }
+    errno = EEXIST;
+    return nullptr;
+#else
+    return mkdtemp(templ);
+#endif
+}
+
 bool pu_scratch_make(const char *templ, char *out, size_t cap)
 {
     sigset_t set, old;
@@ -236,7 +275,7 @@ bool pu_scratch_make(const char *templ, char *out, size_t cap)
     signal_set(&set);
     sigprocmask(SIG_BLOCK, &set, &old);
     ok = fmt_fits(snprintf(out, cap, "%s", templ), cap) &&
-         mkdtemp(out) != nullptr;
+         pu_mkdtemp(out) != nullptr;
     if (ok) {
         /* mkdtemp keeps the length, and strlen(templ) < PU_PATH_MAX above. */
         memcpy(g_dirs[g_count], out, strlen(out) + 1u);

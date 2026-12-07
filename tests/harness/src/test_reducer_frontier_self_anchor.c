@@ -55,6 +55,26 @@ void reducer_frontier_test_reset_self_derived_anchor(void);
 
 #define TEST_ANCHOR ((int32_t)9182736)
 
+/* Windows has no setenv/unsetenv. _putenv_s copies the pair; an empty
+ * value drops the name. POSIX keeps setenv(k, v, 1) and unsetenv(k). */
+static int rfsa_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v);
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int rfsa_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "");
+#else
+    return unsetenv(k);
+#endif
+}
+
 static bool rfsa_seed_coins(sqlite3 *db)
 {
     for (int i = 0; i < 5; i++) {
@@ -107,7 +127,7 @@ int test_reducer_frontier_self_anchor(void)
 
     char snap_path[400];
     snprintf(snap_path, sizeof(snap_path), "%s/utxo-anchor.snapshot", dir);
-    setenv("ZCL_MINT_ANCHOR_OUT", snap_path, 1);
+    (void)rfsa_setenv("ZCL_MINT_ANCHOR_OUT", snap_path);
     unlink(snap_path);
 
     reducer_frontier_test_reset_self_derived_anchor();
@@ -165,7 +185,7 @@ int test_reducer_frontier_self_anchor(void)
 
     /* Teardown. */
     checkpoints_set_sha3_override_for_test(NULL);
-    unsetenv("ZCL_MINT_ANCHOR_OUT");
+    (void)rfsa_unsetenv("ZCL_MINT_ANCHOR_OUT");
     unlink(snap_path);
     reducer_frontier_test_reset_self_derived_anchor();
     SetDataDir("");
