@@ -9,6 +9,7 @@
 
 #define RGB(r, g, b) (((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
 #define FOCUS_RING RGB(0x34, 0xc7, 0x59)
+#define BACKUP_FOCUS RGB(0x1f, 0x8f, 0x4e)
 #define C_HERO RGB(0x34, 0xc7, 0x59)
 #define C_GREEN RGB(0x1f, 0x7a, 0x1f)
 #define C_AMBER RGB(0xd9, 0x82, 0x2b)
@@ -72,11 +73,11 @@ static void accent_left(struct gui_ui *ui, struct gui_surface *s, struct gui_rec
     gui_clip_pop(s);
 }
 
-static void focus_ring(struct gui_ui *ui, struct gui_surface *s, struct gui_rect fr)
+static void focus_ring(struct gui_ui *ui, struct gui_surface *s, struct gui_rect fr, uint32_t color)
 {
     int32_t t = gui_px(ui, 2), o = t + gui_px(ui, 2);
     struct gui_rect r = { fr.x - o, fr.y - o, fr.w + 2 * o, fr.h + 2 * o };
-    gui_stroke_rect(s, r, t, FOCUS_RING);
+    gui_stroke_rect(s, r, t, color);
 }
 
 /* Pill: badge colour at alpha 38 over the cell, 1 px border, label in the
@@ -108,6 +109,33 @@ static void paint_wrapped(struct gui_surface *s, const struct tline *l, const ch
         ly += l->lh;
         at += k ? k : len;
     }
+}
+
+/* "%2u  word": the index (and the spaces after it) is the dim tile number. */
+static size_t backup_index_end(const char *str, size_t len)
+{
+    size_t i = 0;
+    while (i < len && str[i] == ' ') i++;
+    if (i >= len || str[i] < '0' || str[i] > '9') return 0;
+    while (i < len && str[i] >= '0' && str[i] <= '9') i++;
+    while (i < len && str[i] == ' ') i++;
+    return i < len ? i : 0;
+}
+
+static void paint_backup_word(struct gui_ui *ui, struct gui_surface *s, const struct tline *l,
+                              const char *str, size_t len)
+{
+    size_t cut = backup_index_end(str, len);
+    const struct gui_theme_entry *num = gui_theme(GS_BACKUP_WORD_NUM);
+    int32_t npx = gui_ui_text_px(ui, GS_BACKUP_WORD_NUM), nasc, ndesc, nlh, x = l->x;
+    if (!cut) {
+        gui_ui_run_draw(s, l->th->font, l->px, x, l->y + l->asc, str, len, l->th->fg, l->dot);
+        return;
+    }
+    gui_font_metrics(num->font, npx, &nasc, &ndesc, &nlh);
+    gui_ui_run_draw(s, num->font, npx, x, l->y + (l->lh - nlh) / 2 + nasc, str, cut, num->fg, num->fg);
+    x += gui_ui_run_width(num->font, npx, str, cut);
+    gui_ui_run_draw(s, l->th->font, l->px, x, l->y + l->asc, str + cut, len - cut, l->th->fg, l->dot);
 }
 
 static void paint_single(struct gui_surface *s, const struct tline *l, const struct gui_node *n,
@@ -143,10 +171,14 @@ static void paint_text(struct gui_ui *ui, struct gui_surface *s, struct gui_node
     gui_font_metrics(l.th->font, l.px, &l.asc, &desc, &l.lh);
     l.x = l.fr.x + (n->style == GS_GROUP_TITLE ? gui_px(ui, 14) : 0);
     l.y = l.fr.y;
+    if (n->style == GS_BACKUP_WORD && !(n->flags & GUI_F_WRAP)) {
+        paint_backup_word(ui, s, &l, str, len);
+        return;
+    }
     if ((n->flags & GUI_F_WRAP) && l.fr.w > 0) paint_wrapped(s, &l, str, len);
     else paint_single(s, &l, n, str, len);
     if ((n->flags & GUI_F_SELECTABLE) && is_id(ui->focus, n) && ui->kbd_focus)
-        focus_ring(ui, s, l.fr);
+        focus_ring(ui, s, l.fr, FOCUS_RING);
 }
 
 /* ---- buttons ---- */
@@ -164,6 +196,11 @@ static bool nav_active(enum gui_style st)
 /* Hover and pressed colours from dark.qss, per button family. */
 static void button_disabled(const struct gui_node *n, struct gui_theme_entry *th)
 {
+    if (n->style == GS_BACKUP_BTN) {
+        th->fg = RGB(0x66, 0x70, 0x6a);
+        th->bg = RGB(0x12, 0x17, 0x14);
+        return;
+    }
     bool flat = is_nav(n->style) || n->style == GS_MENU_ITEM;
     if (!flat && n->style != GS_MENUBAR_ITEM) th->bg = RGB(0x1d, 0x20, 0x27);
     th->fg = RGB(0x6b, 0x71, 0x77);
@@ -175,6 +212,7 @@ static void button_hot(enum gui_style st, bool pressed, struct gui_theme_entry *
     switch (st) {
     case GS_BUTTON_PRIMARY: th->bg = th->border = pressed ? RGB(0x1a, 0x6b, 0x1a) : RGB(0x2a, 0x9d, 0x2a); break;
     case GS_BUTTON_AMBER: th->bg = th->border = pressed ? RGB(0xc2, 0x73, 0x1f) : RGB(0xe0, 0x94, 0x44); break;
+    case GS_BACKUP_BTN: th->bg = pressed ? RGB(0x14, 0x1a, 0x16) : RGB(0x1f, 0x26, 0x21); break;
     case GS_MENU_ITEM:
     case GS_MENUBAR_ITEM: th->bg = RGB(0x2a, 0x2e, 0x37); break;
     default:
@@ -238,7 +276,8 @@ static void paint_button(struct gui_ui *ui, struct gui_surface *s, struct gui_no
         x += gui_px(ui, 22);
     }
     gui_ui_run_draw(s, th.font, px, x, n->frame.y + (n->frame.h - lh) / 2 + asc, lbl, len, th.fg, th.fg);
-    if (is_id(ui->focus, n) && ui->kbd_focus) focus_ring(ui, s, n->frame);
+    if (is_id(ui->focus, n) && ui->kbd_focus)
+        focus_ring(ui, s, n->frame, n->style == GS_BACKUP_BTN ? BACKUP_FOCUS : FOCUS_RING);
 }
 
 static void paint_progress(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
@@ -317,6 +356,8 @@ static enum box_paint box_paint_of(enum gui_style st)
         [GS_CARD_WARN] = BP_PANEL, [GS_TOAST] = BP_PANEL, [GS_MENU_POPUP] = BP_PANEL,
         [GS_BANNER_CONNECTING] = BP_PANEL, [GS_BANNER_SYNCING] = BP_PANEL, [GS_BANNER_INFO] = BP_PANEL,
         [GS_ICON_OK] = BP_ICON, [GS_ICON_WARN] = BP_ICON, [GS_ICON_CRIT] = BP_ICON,
+        [GS_BACKUP_PAGE] = BP_FLAT, [GS_BACKUP_CARD] = BP_PANEL,
+        [GS_BACKUP_WORD] = BP_PANEL, [GS_BACKUP_ROW] = BP_PANEL,
     };
     return st < GS_COUNT ? (enum box_paint)k[st] : BP_NONE;
 }

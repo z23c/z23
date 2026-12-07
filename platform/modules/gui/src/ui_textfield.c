@@ -374,12 +374,39 @@ bool gui_ui_text_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_n
     return used;
 }
 
+static enum gui_style input_metric_style(enum gui_style st)
+{
+    return st == GS_BACKUP_INPUT ? GS_BACKUP_INPUT : GS_INPUT;
+}
+
+static const struct gui_theme_entry *input_theme(enum gui_style st)
+{
+    if (st == GS_INPUT_VALID || st == GS_INPUT_INVALID || st == GS_BACKUP_INPUT) return gui_theme(st);
+    return gui_theme(GS_INPUT);
+}
+
+/* Greenback fields: hover, press, disabled and the #1f8f4e focus border. */
+static void backup_field_state(const struct gui_ui *ui, const struct gui_node *n,
+                               struct gui_theme_entry *th, bool focused)
+{
+    if (n->flags & GUI_F_DISABLED) {
+        th->fg = gui_rgb(0x66, 0x70, 0x6a);
+        th->bg = gui_rgb(0x12, 0x17, 0x14);
+    } else if (ui->pressed[0] && !strcmp(ui->pressed, n->id)) {
+        th->bg = gui_rgb(0x14, 0x1a, 0x16);
+    } else if (ui->hover[0] && !strcmp(ui->hover, n->id)) {
+        th->bg = gui_rgb(0x1f, 0x26, 0x21);
+    }
+    if (focused) th->border = gui_rgb(0x1f, 0x8f, 0x4e);
+}
+
 void gui_ui_input_click(struct gui_ui *ui, struct gui_node *n, int32_t x, bool extend)
 {
     struct gui_input_state *s = state_of(ui, n);
     if (!s) return;
-    const struct gui_theme_entry *th = gui_theme(GS_INPUT);
-    int32_t px = gui_ui_text_px(ui, GS_INPUT);
+    enum gui_style st = input_metric_style(n->style);
+    const struct gui_theme_entry *th = gui_theme(st);
+    int32_t px = gui_ui_text_px(ui, st);
     int32_t rel = coord((int64_t)x - n->frame.x - gui_px(ui, 10) + s->scroll_x);
     size_t at = n->ikind == GUI_IN_SECRET
         ? (size_t)0 : gui_text_index_at_x(th->font, px, s->buf, s->len, rel);
@@ -451,12 +478,11 @@ struct ictx {
 static void ictx_init(struct ictx *c, struct gui_ui *ui, const struct gui_node *n)
 {
     /* A validation style only recolours the border; metrics stay GS_INPUT's. */
-    bool v = n->style == GS_INPUT_VALID || n->style == GS_INPUT_INVALID;
-    c->th = gui_theme(v ? n->style : GS_INPUT);
+    c->th = input_theme(n->style);
     c->st = gui_ui_input_find(ui, n->id, false, 0);
     c->txt = c->st ? c->st->buf : "";
     c->len = c->st ? c->st->len : 0;
-    c->px = gui_ui_text_px(ui, GS_INPUT);
+    c->px = gui_ui_text_px(ui, input_metric_style(n->style));
     gui_font_metrics(c->th->font, c->px, &c->asc, &c->desc, &c->lh);
     int32_t padx = gui_px(ui, 10), pady = gui_px(ui, 8);
     c->inner = (struct gui_rect){ coord((int64_t)n->frame.x + padx), coord((int64_t)n->frame.y + pady),
@@ -560,17 +586,23 @@ static void paint_placeholder(struct gui_ui *ui, struct gui_surface *s,
 {
     if (c->len || !ui->tree) return;
     field_text(s, c->th->font, c->px, c->inner.x, (int64_t)c->inner.y + c->asc,
-               gui_tree_text(ui->tree, n), n->text_len, gui_rgb(0x8a, 0x92, 0xa0));
+               gui_tree_text(ui->tree, n), n->text_len,
+               n->style == GS_BACKUP_INPUT ? gui_rgb(0x9a, 0xa5, 0x9d) : gui_rgb(0x8a, 0x92, 0xa0));
 }
 
 void gui_ui_input_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
 {
     if (!ui || !s || !n) return;
     struct ictx c;
+    struct gui_theme_entry th;
     ictx_init(&c, ui, n);
+    th = *c.th;
     bool focused = ui->focus[0] && !strcmp(ui->focus, n->id);
+    if (n->style == GS_BACKUP_INPUT) backup_field_state(ui, n, &th, focused);
+    else if (focused) th.border = ACCENT;
+    c.th = &th;
     int32_t rad = gui_px(ui, c.th->radius);
-    field_round(s, n->frame, rad, focused ? ACCENT : c.th->border);
+    field_round(s, n->frame, rad, c.th->border);
     field_round(s, (struct gui_rect){ coord((int64_t)n->frame.x + 1), coord((int64_t)n->frame.y + 1), coord((int64_t)n->frame.w - 2), coord((int64_t)n->frame.h - 2) }, rad > 0 ? rad - 1 : 0, c.th->bg);
     if (!gui_clip_push(s, c.inner)) return;
     paint_placeholder(ui, s, n, &c);

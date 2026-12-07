@@ -81,13 +81,45 @@ void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+/* Elevated Greenback card: fill, 1 px border, caption inside the top-left. */
+static void zw_backup_card_begin(struct gui_tree *t, const char *id, const char *title)
+{
+    gui_box(t, id, GUI_COL, GS_BACKUP_CARD);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 10);
+    gui_text(t, NULL, GS_BACKUP_CAPTION, title);
+}
+
+static void zw_backup_card_end(struct gui_tree *t)
+{
+    gui_end(t);
+}
+
+static void zw_backup_row(struct gui_tree *t, const char *id, int gap)
+{
+    gui_box(t, id, GUI_ROW, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, gap);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+}
+
+/* gui_input always stamps GS_INPUT; Backup fields opt into the Greenback token. */
+static void zw_backup_field(struct gui_tree *t)
+{
+    struct gui_node *n;
+    if (!t || !t->nodes || !t->count || t->count > GUI_MAX_NODES) return;
+    n = &t->nodes[t->count - 1];
+    if (n->kind == GUI_INPUT) n->style = GS_BACKUP_INPUT;
+}
+
 static void zw_backup_tile(struct gui_tree *t, unsigned i, const char *word)
 {
     char id[20], cell[28];
     snprintf(id, sizeof(id), "backup_word%u", i + 1);
+    /* Harness reads this exact "%2u  %s" span; the painter dims the index. */
     snprintf(cell, sizeof(cell), "%2u  %s", i + 1, word);
-    zw_box_inset(t, NULL, GUI_COL, GS_TABLE, 8, 0);
-    gui_text(t, id, GS_BODY, cell);
+    zw_box_inset(t, NULL, GUI_ROW, GS_BACKUP_WORD, 8, 8);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    gui_text(t, id, GS_BACKUP_WORD, cell);
     gui_flag(t, GUI_F_SECRET);
     gui_end(t);
     memory_cleanse(cell, sizeof(cell));
@@ -95,9 +127,10 @@ static void zw_backup_tile(struct gui_tree *t, unsigned i, const char *word)
 
 static void zw_backup_grid(struct gui_tree *t, const struct zw_phrase_view *p)
 {
-    zw_body_row(t, "backup_grid", 12);
+    gui_box(t, "backup_grid", GUI_ROW, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, 12);
     for (unsigned col = 0; col < 4; col++) {
-        zw_grow_box(t, NULL, GUI_COL, GS_BODY);
+        zw_grow_box(t, NULL, GUI_COL, GS_BACKUP_BODY);
         gui_attr(t, GUI_A_GAP, 8);
         for (unsigned row = 0; row < 6; row++)
             zw_backup_tile(t, col * 6 + row, p->words[col * 6 + row]);
@@ -108,31 +141,31 @@ static void zw_backup_grid(struct gui_tree *t, const struct zw_phrase_view *p)
 
 static void zw_backup_quiz(struct gui_tree *t, const struct zw_phrase_view *p)
 {
-    gui_text(t, NULL, GS_MUTED, "From your paper, type these words:");
-    zw_body_row(t, "backup_quiz", 10);
-    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    gui_text(t, NULL, GS_BACKUP_MUTED, "From your paper, type these words:");
+    zw_backup_row(t, "backup_quiz", 10);
     for (unsigned i = 0; i < ZW_BACKUP_CHECKS; i++) {
         char label[16];
         snprintf(label, sizeof(label), "Word %u", p->asked[i] + 1u);
-        gui_text(t, NULL, GS_BODY, label);
+        gui_text(t, NULL, GS_BACKUP_BODY, label);
         gui_input(t, zw_backup_quiz_ids[i], GUI_IN_SECRET, NULL, label, 32);
         gui_attr(t, GUI_A_W, 140);
+        zw_backup_field(t);
     }
-    gui_button(t, "backup_check", GS_BUTTON, "Check", "phrase.check");
+    gui_button(t, "backup_check", GS_BACKUP_BTN, "Check", "phrase.check");
     gui_spacer(t, 1);
     gui_end(t);
-    if (p->check_error) zw_text_wrap(t, "backup_check_error", GS_STATUS_WARN, p->check_error);
+    if (p->check_error) zw_text_wrap(t, "backup_check_error", GS_BACKUP_WARN, p->check_error);
 }
 
 static void zw_backup_phrase_buttons(struct gui_tree *t, const struct zw_phrase_view *p)
 {
     bool showing = p->words[0][0] != 0;
-    zw_body_row(t, NULL, 8);
-    gui_button(t, showing ? "phrase_hide" : "phrase_show", GS_BUTTON,
+    zw_backup_row(t, NULL, 8);
+    gui_button(t, showing ? "phrase_hide" : "phrase_show", GS_BACKUP_BTN,
                showing ? "Hide phrase" : "Show phrase", showing ? "phrase.hide" : "phrase.show");
     if (!showing && p->pending) gui_flag(t, GUI_F_DISABLED);
     if (showing && !p->checking && !p->verified)
-        gui_button(t, "backup_wrote", GS_BUTTON, "I wrote it down", "phrase.quiz");
+        gui_button(t, "backup_wrote", GS_BACKUP_BTN, "I wrote it down", "phrase.quiz");
     gui_spacer(t, 1);
     gui_end(t);
 }
@@ -141,7 +174,7 @@ static void zw_backup_status(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_phrase_view *p = m->phrase;
     if (!p->available) {
-        zw_text_wrap(t, "phrase_status", GS_MUTED, "This wallet's phrase can't be shown right now.");
+        zw_text_wrap(t, "phrase_status", GS_BACKUP_MUTED, "This wallet's phrase can't be shown right now.");
         return;
     }
     char status[180];
@@ -158,14 +191,14 @@ static void zw_backup_status(struct gui_tree *t, const struct zw_model *m)
     else
         snprintf(status, sizeof(status), "%s \xC2\xB7 %zu%s older addresses with money aren't in it, so keep a wallet.dat copy too.",
                  base, funded, p->coverage.more ? "+" : "");
-    zw_text_wrap(t, "phrase_status", p->verified ? GS_STATUS_OK : GS_STATUS_WARN, status);
+    zw_text_wrap(t, "phrase_status", p->verified ? GS_BACKUP_OK : GS_BACKUP_WARN, status);
 }
 
 static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_phrase_view *p = m->phrase;
-    zw_group_begin(t, "backup_phrase", "Recovery phrase", 16, 14, false);
-    zw_text_wrap(t, NULL, GS_MUTED,
+    zw_backup_card_begin(t, "backup_phrase", "Recovery phrase");
+    zw_text_wrap(t, NULL, GS_BACKUP_MUTED,
                  "24 words that bring back this wallet on any computer. Write them on paper and keep it safe: "
                  "anyone with them can spend your money. They work in the ZClassic wallet only, not in other wallet apps.");
     zw_backup_status(t, m);
@@ -173,77 +206,104 @@ static void zw_backup_phrase_card(struct gui_tree *t, const struct zw_model *m)
     else if (p->available && p->words[0][0]) zw_backup_grid(t, p);
     if (p->available) zw_backup_phrase_buttons(t, p);
     if (!p->available && zw_lock_operation(m) == ZW_LOCK_UNLOCK) {
-        zw_body_row(t, NULL, 8);
-        gui_button(t, "backup_unlock", GS_BUTTON, zw_unlock_label, zw_unlock_action);
+        zw_backup_row(t, NULL, 8);
+        gui_button(t, "backup_unlock", GS_BACKUP_BTN, zw_unlock_label, zw_unlock_action);
         gui_spacer(t, 1);
         gui_end(t);
     }
-    if (p->success) zw_text_wrap(t, "backup_verified", GS_STATUS_OK, "Recovery phrase verified and recorded.");
-    zw_group_end(t, 16, 12);
+    if (p->success) zw_text_wrap(t, "backup_verified", GS_BACKUP_OK, "Recovery phrase verified and recorded.");
+    zw_backup_card_end(t);
+}
+
+static void zw_backup_funded_line(struct gui_tree *t, const struct zw_model *m,
+                                  const struct zw_bal_row *r, unsigned index)
+{
+    char amount[64], action[24];
+    bool pub = r->kind == ZW_ADDR_PUBLIC;
+    zw_amount_format_net(r->zat, amount, sizeof(amount), zw_test_coin_units(m));
+    snprintf(action, sizeof(action), "phrase.move.%u", index);
+    gui_box(t, NULL, GUI_ROW, GS_BACKUP_ROW);
+    gui_attr(t, GUI_A_PAD, 8);
+    gui_attr(t, GUI_A_GAP, 10);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    gui_text(t, NULL, pub ? GS_PILL_PUBLIC : GS_PILL_PRIVATE, pub ? "PUBLIC" : "Private");
+    gui_text(t, NULL, GS_BACKUP_BODY, r->addr);
+    gui_flag(t, GUI_F_ELLIPSIS);
+    gui_attr(t, GUI_A_GROW, 1);
+    gui_text(t, NULL, GS_AMOUNT_MONO, amount);
+    gui_flag(t, GUI_F_RIGHT);
+    gui_button(t, action, GS_BACKUP_BTN, "Move", action);
+    gui_end(t);
 }
 
 static void zw_backup_funded_card(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_backup_coverage *c = &m->phrase->coverage;
-    zw_group_begin(t, "backup_funded", "Not in your phrase", 16, 14, false);
-    zw_text_wrap(t, NULL, GS_MUTED,
+    zw_backup_card_begin(t, "backup_funded", "Not in your phrase");
+    zw_text_wrap(t, NULL, GS_BACKUP_MUTED,
                  "These older addresses hold money but aren't in your phrase. "
                  "Move it to a new address and your phrase covers it.");
-    zw_body_row(t, NULL, 8);
-    gui_text(t, NULL, GS_MUTED, "Address");
+    zw_backup_row(t, NULL, 10);
+    zw_fixed_spacer(t, GUI_A_W, 72);
+    gui_text(t, NULL, GS_BACKUP_MUTED, "Address");
     gui_spacer(t, 1);
-    gui_text(t, NULL, GS_MUTED, "Balance");
-    zw_fixed_spacer(t, GUI_A_W, 64);
+    gui_text(t, NULL, GS_BACKUP_MUTED, "Balance");
+    zw_fixed_spacer(t, GUI_A_W, 72);
     gui_end(t);
     for (size_t i = 0; i < c->n; i++) {
         const struct zw_bal_row *r = zw_backup_balance(m->bal, c->addresses[i]);
         if (!r) continue;
-        char amount[64], action[24];
-        zw_amount_format_net(r->zat, amount, sizeof(amount), zw_test_coin_units(m));
-        snprintf(action, sizeof(action), "phrase.move.%u", (unsigned)i);
-        zw_body_row(t, NULL, 8);
-        gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-        zw_text_wrap(t, NULL, GS_BODY, r->addr);
-        gui_attr(t, GUI_A_GROW, 1);
-        gui_text(t, NULL, GS_AMOUNT_MONO, amount);
-        gui_button(t, action, GS_BUTTON, "Move", action);
-        gui_end(t);
+        zw_backup_funded_line(t, m, r, (unsigned)i);
     }
-    if (c->more) gui_text(t, NULL, GS_MUTED, "Showing up to 32 funded addresses.");
-    zw_group_end(t, 16, 12);
+    if (c->more) gui_text(t, NULL, GS_BACKUP_MUTED, "Showing up to 32 funded addresses.");
+    zw_backup_card_end(t);
+}
+
+static enum gui_style zw_backup_restore_hint(const struct zw_phrase_view *p, char *hint, size_t cap)
+{
+    if (p->pending == ZW_PHRASE_RESTORE) {
+        zw_copy(hint, cap, "Restoring... Keep ZClassic open.");
+        return GS_BACKUP_MUTED;
+    }
+    if (!p->restore_words) {
+        zw_copy(hint, cap, "Enter 24 words separated by spaces.");
+        return GS_BACKUP_MUTED;
+    }
+    if (p->restore_words == ZW_BACKUP_WORDS) {
+        zw_copy(hint, cap, "24 words ready");
+        return GS_BACKUP_OK;
+    }
+    if (p->restore_words > ZW_BACKUP_WORDS) {
+        snprintf(hint, cap, "%u words \xE2\x80\x94 enter 24 words", p->restore_words);
+        return GS_BACKUP_WARN;
+    }
+    snprintf(hint, cap, "%u of 24 words", p->restore_words);
+    return GS_BACKUP_MUTED;
 }
 
 static void zw_backup_restore_card(struct gui_tree *t, const struct zw_phrase_view *p)
 {
     bool busy = p->pending == ZW_PHRASE_RESTORE;
     bool ready = p->restore_words == ZW_BACKUP_WORDS;
-    bool too_many = p->restore_words > ZW_BACKUP_WORDS;
-    zw_group_begin(t, "backup_restore", "Restore from a phrase", 16, 14, false);
-    zw_text_wrap(t, NULL, GS_MUTED,
+    char hint[56];
+    enum gui_style hint_style = zw_backup_restore_hint(p, hint, sizeof(hint));
+    zw_backup_card_begin(t, "backup_restore", "Restore from a phrase");
+    zw_text_wrap(t, NULL, GS_BACKUP_MUTED,
                  "Bring back money from a phrase you wrote down. The addresses already here stay.");
     gui_input(t, ZW_PHRASE_INPUT, GUI_IN_TEXT, NULL, "word1 word2 word3 ...", ZW_PHRASE_CAP - 1);
     gui_attr(t, GUI_A_H, 76);
     gui_flag(t, GUI_F_SECRET);
     if (busy) gui_flag(t, GUI_F_DISABLED);
-    char hint[56];
-    enum gui_style hint_style = GS_MUTED;
-    if (busy) zw_copy(hint, sizeof(hint), "Restoring... Keep ZClassic open.");
-    else if (!p->restore_words) zw_copy(hint, sizeof(hint), "Enter 24 words separated by spaces.");
-    else if (ready) {
-        zw_copy(hint, sizeof(hint), "24 words ready");
-        hint_style = GS_STATUS_OK;
-    } else if (too_many) {
-        snprintf(hint, sizeof(hint), "%u words \xE2\x80\x94 enter 24 words", p->restore_words);
-        hint_style = GS_STATUS_WARN;
-    } else snprintf(hint, sizeof(hint), "%u of 24 words", p->restore_words);
-    zw_body_row(t, NULL, 8);
-    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    zw_backup_field(t);
+    zw_backup_row(t, NULL, 8);
     gui_text(t, "backup_word_count", hint_style, hint);
     gui_spacer(t, 1);
-    gui_button(t, "phrase_restore", ready && !p->pending ? GS_BUTTON_PRIMARY : GS_BUTTON, "Restore", "phrase.restore");
+    gui_button(t, "phrase_restore", ready && !p->pending ? GS_BUTTON_PRIMARY : GS_BACKUP_BTN,
+               "Restore", "phrase.restore");
     if (!ready || p->pending) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
-    zw_group_end(t, 16, 12);
+    if (busy) gui_progress(t, "backup_restore_bar", "backup.restore_progress");
+    zw_backup_card_end(t);
 }
 
 static bool zw_backup_file_ready(const struct zw_model *m)
@@ -265,26 +325,27 @@ bool zw_backup_file_available(const struct zw_model *m)
 static void zw_backup_file_card(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_phrase_view *p = m->phrase;
-    zw_group_begin(t, "backup_file", "Wallet file and keys", 16, 14, false);
-    zw_text_wrap(t, NULL, GS_MUTED,
+    zw_backup_card_begin(t, "backup_file", "Wallet file and keys");
+    zw_text_wrap(t, NULL, GS_BACKUP_MUTED,
                  "A copy of wallet.dat keeps every address, including ones your phrase doesn't cover.");
-    zw_body_row(t, NULL, 8);
-    gui_button(t, "backup_wallet_file", GS_BUTTON, "Save a copy of wallet.dat", "phrase.file");
+    zw_backup_row(t, NULL, 8);
+    gui_button(t, "backup_wallet_file", GS_BACKUP_BTN, "Save a copy of wallet.dat", "phrase.file");
     if (p->pending) gui_flag(t, GUI_F_DISABLED);
     if (m->profile == ZW_PROFILE_Z23) {
-        gui_button(t, "backup_wallet_managed", GS_BUTTON, "Create managed backup", "phrase.managed");
+        gui_button(t, "backup_wallet_managed", GS_BACKUP_BTN, "Create managed backup", "phrase.managed");
         if (p->pending) gui_flag(t, GUI_F_DISABLED);
     }
     gui_spacer(t, 1);
     gui_end(t);
-    if (p->file_message[0]) zw_text_wrap(t, "backup_file_message", GS_BODY, p->file_message);
-    zw_group_end(t, 16, 12);
+    if (p->file_message[0]) zw_text_wrap(t, "backup_file_message", GS_BACKUP_BODY, p->file_message);
+    zw_backup_card_end(t);
 }
 
 void zw_screen_backup_build(struct gui_tree *t, const struct zw_model *m)
 {
     const struct zw_phrase_view *p = m->phrase;
-    zw_scroll_column(t, "backup_page", GS_BODY, 16);
+    zw_scroll_column(t, "backup_page", GS_BACKUP_PAGE, 16);
+    gui_attr(t, GUI_A_PAD, 16);
     if (m->phrase_supported) {
         zw_backup_phrase_card(t, m);
         if (zw_backup_has_funds(m)) zw_backup_funded_card(t, m);
@@ -292,7 +353,7 @@ void zw_screen_backup_build(struct gui_tree *t, const struct zw_model *m)
     }
     if (zw_backup_file_available(m) || (m->phrase_supported && zw_backup_file_ready(m)))
         zw_backup_file_card(t, m);
-    if (p->message[0]) zw_text_wrap(t, "backup_message", GS_BODY, p->message);
+    if (p->message[0]) zw_text_wrap(t, "backup_message", GS_BACKUP_BODY, p->message);
     gui_end(t);
 }
 

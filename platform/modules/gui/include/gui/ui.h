@@ -51,6 +51,10 @@ enum gui_style {
     /* Send: address and amount borders (visual_spec: valid #34c759, invalid #c0392b). */
     GS_INPUT_VALID, GS_INPUT_INVALID, GS_TX_PENDING,
     GS_STATUS_OK, GS_STATUS_WARN,
+    /* Backup page, Beta 15 Greenback. Existing GS_* values stay put. */
+    GS_BACKUP_PAGE, GS_BACKUP_CARD, GS_BACKUP_CAPTION, GS_BACKUP_BODY,
+    GS_BACKUP_MUTED, GS_BACKUP_OK, GS_BACKUP_WARN, GS_BACKUP_WORD,
+    GS_BACKUP_WORD_NUM, GS_BACKUP_ROW, GS_BACKUP_BTN, GS_BACKUP_INPUT,
     GS_COUNT
 };
 

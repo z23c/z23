@@ -5454,6 +5454,83 @@ static bool zw_backup_test_empty(struct app *a)
            zw_backup_test_input_zero(a, zw_backup_quiz_ids[2]);
 }
 
+static bool zw_backup_page_ok(const struct gui_tree *t)
+{
+    int at = gui_tree_find(t, "backup_page");
+    const struct gui_node *n;
+    if (at < 0) return false;
+    n = &t->nodes[at];
+    return n->style == GS_BACKUP_PAGE && n->pad == 16 && n->gap == 16;
+}
+
+static bool zw_backup_card_ok(const struct gui_tree *t, const char *id, const char *title)
+{
+    int at = gui_tree_find(t, id);
+    const struct gui_node *card, *cap;
+    if (at < 0) return false;
+    card = &t->nodes[at];
+    if (card->first == GUI_NONE) return false;
+    cap = &t->nodes[card->first];
+    return card->style == GS_BACKUP_CARD && card->pad == 16 && card->gap == 10 &&
+           cap->style == GS_BACKUP_CAPTION && !strcmp(gui_tree_text(t, cap), title);
+}
+
+static bool zw_backup_word_ok(const struct gui_tree *t, const struct gui_node *n)
+{
+    return n->style == GS_BACKUP_WORD && (n->flags & GUI_F_SECRET) &&
+           n->parent != GUI_NONE && t->nodes[n->parent].style == GS_BACKUP_WORD;
+}
+
+static bool zw_backup_file_btn(const struct gui_tree *t)
+{
+    int at = gui_tree_find(t, "backup_wallet_file");
+    return at >= 0 && t->nodes[at].style == GS_BACKUP_BTN;
+}
+
+static bool zw_backup_quiz_input(const struct app *a)
+{
+    int at = gui_tree_find(a->tree, "backup_check1");
+    const struct gui_node *n;
+    if (at < 0) return false;
+    n = &a->tree->nodes[at];
+    return n->style == GS_BACKUP_INPUT && n->w == 140 && n->ikind == GUI_IN_SECRET;
+}
+
+static bool zw_backup_hint_is(const struct app *a, enum gui_style st)
+{
+    int at = gui_tree_find(a->tree, "backup_word_count");
+    return at >= 0 && a->tree->nodes[at].style == st;
+}
+
+static bool zw_backup_error_warn(const struct app *a)
+{
+    int at = gui_tree_find(a->tree, "backup_check_error");
+    return at >= 0 && a->tree->nodes[at].style == GS_BACKUP_WARN;
+}
+
+static bool zw_backup_verified_ok(const struct app *a)
+{
+    int at = gui_tree_find(a->tree, "backup_verified");
+    return at >= 0 && a->tree->nodes[at].style == GS_BACKUP_OK;
+}
+
+static bool zw_backup_move_row(const struct app *a)
+{
+    int at = gui_tree_find(a->tree, "phrase.move.0");
+    const struct gui_node *btn, *row;
+    uint16_t i;
+    if (at < 0) return false;
+    btn = &a->tree->nodes[at];
+    if (btn->style != GS_BACKUP_BTN || btn->parent == GUI_NONE) return false;
+    row = &a->tree->nodes[btn->parent];
+    if (row->style != GS_BACKUP_ROW) return false;
+    for (i = row->first; i != GUI_NONE; i = a->tree->nodes[i].next)
+        if (a->tree->nodes[i].style == GS_PILL_PUBLIC &&
+            !strcmp(gui_tree_text(a->tree, &a->tree->nodes[i]), "PUBLIC"))
+            return true;
+    return false;
+}
+
 static void zw_backup_test_grid(struct app *a)
 {
     bool ordered = true, private = true;
@@ -5469,6 +5546,7 @@ static void zw_backup_test_grid(struct app *a)
         else if (i % 6 == 1) ordered &= n->frame.y == first.y && n->frame.x > previous.x;
         else ordered &= n->frame.x == previous.x && n->frame.y > previous.y;
         ordered &= !strcmp(expected, gui_tree_text(a->tree, n));
+        ordered &= zw_backup_word_ok(a->tree, n);
         private &= !(n->flags & (GUI_F_FOCUSABLE | GUI_F_SELECTABLE));
         previous = n->frame;
     }
@@ -5489,10 +5567,17 @@ static void zw_backup_test_layout(struct app *a)
     int files = gui_tree_find(a->tree, "backup_file");
     CHECK("at 175% DPI Backup matches beta15 plain status, hidden grid, and visible cards",
           status >= 0 && card >= 0 && restore >= 0 && files >= 0 &&
-          a->tree->nodes[status].style == GS_STATUS_WARN &&
+          a->tree->nodes[status].style == GS_BACKUP_WARN &&
           strstr(zw_backup_test_text(a, "phrase_status"), "Not written down yet") &&
           strstr(zw_backup_test_text(a, "phrase_status"), "1 older address with money") &&
           zw_backup_test_hidden(a));
+    CHECK("Backup is a Greenback page of rounded cards",
+          zw_backup_page_ok(a->tree) &&
+          zw_backup_card_ok(a->tree, "backup_phrase", "Recovery phrase") &&
+          zw_backup_card_ok(a->tree, "backup_funded", "Not in your phrase") &&
+          zw_backup_card_ok(a->tree, "backup_restore", "Restore from a phrase") &&
+          zw_backup_card_ok(a->tree, "backup_file", "Wallet file and keys") &&
+          zw_backup_file_btn(a->tree));
     gui_headless_set_size(a->win, 1100, 1050, 1.0f);
     settle(a);
 }
@@ -5542,7 +5627,9 @@ static void zw_backup_test_leave(struct app *a, struct node *n)
 static bool zw_backup_restore_secret_text(struct app *a)
 {
     int at = gui_tree_find(a->tree, ZW_PHRASE_INPUT);
-    return at >= 0 && a->tree->nodes[at].ikind == GUI_IN_TEXT && (a->tree->nodes[at].flags & GUI_F_SECRET);
+    const struct gui_node *n = at >= 0 ? &a->tree->nodes[at] : NULL;
+    return n && n->ikind == GUI_IN_TEXT && (n->flags & GUI_F_SECRET) &&
+           n->style == GS_BACKUP_INPUT && n->h == 76;
 }
 
 static void zw_backup_test_quiz(struct app *a, struct node *n)
@@ -5554,10 +5641,12 @@ static void zw_backup_test_quiz(struct app *a, struct node *n)
     CHECK("two correct answers cannot verify a phrase", chooser_click(a, "backup_check") &&
           strstr(zw_backup_test_text(a, "backup_check_error"), "doesn't match") &&
           !a->phrase.verified && !zw_backup_read_written(n->dir, PHRASE_ID));
+    CHECK("a wrong write-down answer is the warn tone", zw_backup_error_warn(a));
     gui_ui_input_set(a->ui, zw_backup_quiz_ids[1], q[1] == 23 ? "\t ArT \t" : "\t AbAnDoN \t");
     CHECK("three case-insensitive trimmed answers verify and cleanse the phrase and quiz",
           chooser_click(a, "backup_check") && a->phrase.verified && zw_backup_test_empty(a) &&
-          !strcmp(zw_backup_test_text(a, "backup_verified"), "Recovery phrase verified and recorded."));
+          !strcmp(zw_backup_test_text(a, "backup_verified"), "Recovery phrase verified and recorded.") &&
+          zw_backup_verified_ok(a));
     CHECK("the state file consists of the public fingerprint", zw_backup_read_written(n->dir, PHRASE_ID) &&
           !zw_backup_read_written(n->dir, "cafebeef"));
 }
@@ -5570,6 +5659,7 @@ static void zw_backup_test_start_quiz(struct app *a, struct node *n)
     if (!a->phrase.checking) return;
     const uint8_t *q = a->phrase.asked;
     CHECK("the quiz selects three distinct positions in order", q[0] < q[1] && q[1] < q[2] && q[2] < ZW_BACKUP_WORDS);
+    CHECK("quiz fields are Greenback secret inputs", zw_backup_quiz_input(a));
     zw_backup_test_quiz(a, n);
 }
 
@@ -5580,6 +5670,7 @@ static void zw_backup_test_move(struct app *a, struct node *n)
     CHECK("the verified wallet shows the funded older-address reminder",
           strstr(zw_backup_test_text(a, "backup_reminder_text"), "Some older addresses"));
     CHECK("Move selects the funded legacy address on Send without sending", zw_backup_test_open(a) &&
+          zw_backup_move_row(a) &&
           chooser_click(a, "phrase.move.0") && a->screen == ZW_SCREEN_SEND &&
           !strcmp(a->model.send->form.from, SEND_T1) && !zw_mock_calls(n->mock, "z_sendmany"));
     write_file(n->dir, "listunspent.json", "[]");
@@ -5596,14 +5687,18 @@ static void zw_backup_test_restore_counter(struct app *a, struct node *n)
           zw_backup_restore_secret_text(a) &&
           !strcmp(zw_backup_test_text(a, "backup_word_count"), "Enter 24 words separated by spaces.") &&
           !chooser_click(a, "phrase_restore"));
+    CHECK("an empty restore field is muted and has no busy bar",
+          zw_backup_hint_is(a, GS_BACKUP_MUTED) && gui_tree_find(a->tree, "backup_restore_bar") < 0);
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, "abandon art");
     render(a);
     CHECK("the counter updates on input and rejects a short phrase",
           !strcmp(zw_backup_test_text(a, "backup_word_count"), "2 of 24 words") && !chooser_click(a, "phrase_restore"));
+    CHECK("a short phrase stays muted", zw_backup_hint_is(a, GS_BACKUP_MUTED));
     gui_ui_input_set(a->ui, ZW_PHRASE_INPUT, PHRASE_FIXTURE " art");
     render(a);
     CHECK("Restore is disabled with more than 24 words",
           strstr(zw_backup_test_text(a, "backup_word_count"), "25 words") && !chooser_click(a, "phrase_restore"));
+    CHECK("more than 24 words is the warn tone", zw_backup_hint_is(a, GS_BACKUP_WARN));
     static const char multi[] = "  " PHRASE_FOUR "\n" PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR PHRASE_FOUR
                                 "abandon abandon abandon art  ";
     gui_clipboard_set_text(a->win, multi, sizeof(multi) - 1);
@@ -5611,6 +5706,7 @@ static void zw_backup_test_restore_counter(struct app *a, struct node *n)
     press_shortcut(a, GUI_KEY_A, GUI_MOD_CTRL);
     press_shortcut(a, GUI_KEY_V, GUI_MOD_CTRL);
     gui_clipboard_set_text(a->win, "", 0);
+    CHECK("24 words ready is the ok tone", zw_backup_hint_is(a, GS_BACKUP_OK));
     CHECK("24 words enable Restore and open a confirmation before any RPC",
           !strcmp(zw_backup_test_text(a, "backup_word_count"), "24 words ready") &&
           chooser_click(a, "phrase_restore") && a->model.menu == ZW_MENU_RESTORE &&
@@ -5633,7 +5729,8 @@ static void zw_backup_test_restore(struct app *a, struct node *n)
           chooser_click(a, "phrase_restore") &&
           chooser_click(a, "backup_confirm") && !chooser_click(a, "phrase_restore") &&
           zw_backup_test_input_zero(a, ZW_PHRASE_INPUT) &&
-          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Restoring... Keep ZClassic open."));
+          !strcmp(zw_backup_test_text(a, "backup_word_count"), "Restoring... Keep ZClassic open.") &&
+          gui_tree_find(a->tree, "backup_restore_bar") >= 0);
     set_screen(a, ZW_SCREEN_HOME);
     settle(a);
     CHECK("the rescan completes after leaving Backup and sends one normalized argument",

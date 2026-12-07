@@ -1063,6 +1063,101 @@ static void test_gallery_script(void)
     gui_window_close(w);
 }
 
+static bool backup_surface_tokens(void)
+{
+    const struct gui_theme_entry *page = gui_theme(GS_BACKUP_PAGE);
+    const struct gui_theme_entry *card = gui_theme(GS_BACKUP_CARD);
+    const struct gui_theme_entry *word = gui_theme(GS_BACKUP_WORD);
+    const struct gui_theme_entry *row = gui_theme(GS_BACKUP_ROW);
+    return page->bg == 0x0b0e0cu && page->fg == 0xe8ece9u &&
+           card->bg == 0x121714u && card->border == 0x232b26u && card->radius == 14 &&
+           word->bg == 0x181e1au && word->border == 0x232b26u && word->radius == 8 &&
+           row->bg == 0x181e1au && row->border == 0x232b26u && row->radius == 10;
+}
+
+static bool backup_control_tokens(void)
+{
+    const struct gui_theme_entry *cap = gui_theme(GS_BACKUP_CAPTION);
+    const struct gui_theme_entry *btn = gui_theme(GS_BACKUP_BTN);
+    const struct gui_theme_entry *in = gui_theme(GS_BACKUP_INPUT);
+    const struct gui_theme_entry *num = gui_theme(GS_BACKUP_WORD_NUM);
+    return cap->fg == 0x9aa59du && cap->font == GUI_FONT_STRONG && cap->text_px == 15 &&
+           btn->bg == 0x181e1au && btn->border == 0x2f3a33u && btn->radius == 10 &&
+           btn->font == GUI_FONT_STRONG &&
+           in->bg == 0x181e1au && in->radius == 10 && in->font == GUI_FONT_TEXT &&
+           num->fg == 0x9aa59du && num->bg == 0x181e1au && num->text_px == 15;
+}
+
+static const struct gui_node *backup_node(const struct gui_tree *t, const char *id)
+{
+    int at = t ? gui_tree_find(t, id) : -1;
+    return at >= 0 ? &t->nodes[at] : NULL;
+}
+
+static bool backup_round_ok(const uint32_t *px, int32_t stride, int32_t sw, int32_t sh,
+                            const struct gui_node *n, uint32_t fill)
+{
+    struct gui_rect f;
+    if (!n || !px) return false;
+    f = n->frame;
+    if (f.w < 28 || f.h < 28 || f.x < 0 || f.y < 0) return false;
+    if (f.x >= sw || f.y >= sh || f.x + f.w > sw || f.y + f.h > sh) return false;
+    return sample_px(px, stride, f.x + f.w / 2, f.y) == 0x232b26u &&
+           sample_px(px, stride, f.x + f.w / 2, f.y + f.h / 2) == fill &&
+           sample_px(px, stride, f.x, f.y) == 0x0b0e0cu;
+}
+
+static void backup_greenback_tree(struct gui_tree *t)
+{
+    gui_tree_begin(t);
+    gui_box(t, "page", GUI_COL, GS_BACKUP_PAGE);
+    gui_attr(t, GUI_A_PAD, 8);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_box(t, "card", GUI_COL, GS_BACKUP_CARD);
+    gui_attr(t, GUI_A_H, 48);
+    gui_end(t);
+    gui_box(t, "word", GUI_ROW, GS_BACKUP_WORD);
+    gui_attr(t, GUI_A_H, 40);
+    gui_end(t);
+    gui_box(t, "row", GUI_ROW, GS_BACKUP_ROW);
+    gui_attr(t, GUI_A_H, 40);
+    gui_end(t);
+    gui_end(t);
+    gui_tree_end(t, NULL, 0);
+}
+
+static bool backup_greenback_paint(struct gui_window *w, struct gui_tree *t, struct gui_ui *ui)
+{
+    struct gui_cpu_frame fr = {0};
+    struct gui_surface s;
+    if (!w || !t || !ui || !gui_cpu_acquire(w, &fr) || !fr.pixels) return false;
+    s = gui_surface_from_frame(&fr);
+    gui_ui_paint(ui, &s, NULL, 0);
+    return sample_px(fr.pixels, fr.stride_px, 0, 0) == 0x0b0e0cu &&
+           backup_round_ok(fr.pixels, fr.stride_px, fr.width, fr.height, backup_node(t, "card"), 0x121714u) &&
+           backup_round_ok(fr.pixels, fr.stride_px, fr.width, fr.height, backup_node(t, "word"), 0x181e1au) &&
+           backup_round_ok(fr.pixels, fr.stride_px, fr.width, fr.height, backup_node(t, "row"), 0x181e1au);
+}
+
+static void test_backup_greenback(void)
+{
+    struct gui_window *w = open_headless(320, 220);
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = t ? gui_ui_new(t) : NULL;
+    bool painted = false;
+    if (w && ui) {
+        gui_ui_set_window(ui, w);
+        backup_greenback_tree(t);
+        gui_ui_layout(ui, 320, 220);
+        painted = backup_greenback_paint(w, t, ui);
+    }
+    CHECK("Greenback backup page, card, word and row paint rounded fills",
+          backup_surface_tokens() && backup_control_tokens() && painted);
+    if (ui) gui_ui_free(ui);
+    if (t) gui_tree_free(t);
+    if (w) gui_window_close(w);
+}
+
 static void test_theme(void)
 {
     bool ok = true;
@@ -2325,6 +2420,7 @@ int test_gui(void)
     test_script_and_golden();
     test_gallery_script();
     test_theme();
+    test_backup_greenback();
     test_draw_gallery();
     render_gallery("gallery_idle", 1.0f, false, true);
     render_gallery("gallery_dialog", 1.0f, true, false);
