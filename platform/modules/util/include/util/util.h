@@ -49,6 +49,11 @@ int64_t GetArgInt(const char *arg, int64_t default_val);
  * Returns `default_val` if absent, malformed, or outside the integer range. */
 bool GetBoolArg(const char *arg, bool default_val);
 
+/* Record `arg`=`value` only when argv and z23.conf left it unset. An
+ * existing entry always wins, including an empty value. Returns true
+ * when the default was written. */
+bool SetArgDefault(const char *arg, const char *value);
+
 
 /* Merge settings from the config file at `path` into the argument table.
  * The COMMAND LINE WINS: a key ParseParameters already set is left alone, so

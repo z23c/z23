@@ -273,6 +273,14 @@ void app_context_apply_profile_defaults(struct app_context *ctx)
                             "ZCL_LEGACY_ORACLE_MODE", "off");
     app_profile_env_default(ctx, "-netcrawl",
                             "ZCL_NETWORK_CRAWLER", "0");
+    /* address_index_enabled and txindex_projection_enabled read
+     * GetBoolArg with an omniscience default of true. The light boot
+     * does not start those backfills unless the operator named the flag,
+     * so record that effective off here. An explicit argv or z23.conf
+     * value, including =1, is already in the table and is left alone.
+     * A full boot never reaches this write. */
+    (void)SetArgDefault("-addressindex", "0");
+    (void)SetArgDefault("-txindex", "0");
 }
 
 void app_context_apply_verify_workers(const struct app_context *ctx)

@@ -466,10 +466,12 @@ static void boot_register_core_liveness_and_reducer(
     /* Projection backfills to H*: op_return + zslp_ledger (always on a
      * FULL boot) and -addressindex/-txindex (flag-gated inside their
      * register functions). -profile=light defaults all four OFF -- a
-     * personal node serves a wallet, not a projection backfill -- while
-     * an explicit -addressindex/-txindex still registers, whatever the
-     * argv order, because the register call is skipped only when the
-     * flag is absent. */
+     * personal node serves a wallet, not a projection backfill. The two
+     * index flags are recorded as 0 by app_context_apply_profile_defaults
+     * when the operator did not name them, so the effective GetBoolArg
+     * is what dumpstate reports. An explicit =1 still registers, in
+     * either argv order. A full boot always reaches register(), which
+     * applies the omniscience default. */
     const bool light_backfills =
         svc->app_ctx &&
         svc->app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
@@ -477,9 +479,9 @@ static void boot_register_core_liveness_and_reducer(
         op_return_backfill_register();
         zslp_ledger_backfill_register();
     }
-    if (!light_backfills || GetArg("-addressindex", NULL))
+    if (!light_backfills || GetBoolArg("-addressindex", false))
         address_index_service_register();
-    if (!light_backfills || GetArg("-txindex", NULL))
+    if (!light_backfills || GetBoolArg("-txindex", false))
         txindex_projection_service_register();
     t_clr = boot_mark_step(t_clr, "svc.clr.register_contracts", "svc.clr.build_fabric");
     struct zcl_result build_runtime = build_fabric_runtime_register(svc->app_ctx->build_worker, svc->datadir); if (!build_runtime.ok) LOG_WARN("build_fabric", "%s", build_runtime.message);

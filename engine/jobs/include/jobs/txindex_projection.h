@@ -35,7 +35,9 @@ typedef struct sqlite3 sqlite3;
 /* -txindex gate (matches address_index's -addressindex pattern). Cached after
  * first read. OMNISCIENCE default TRUE: a plain boot builds the tx-location
  * catalog. Opt OUT with -txindex=0, which registers NO service and writes NO
- * projection rows (the legacy node.db tx_index build is a separate mechanism). */
+ * projection rows (the legacy node.db tx_index build is a separate mechanism).
+ * -profile=light records that opt-out when the operator did not name the flag,
+ * so the effective read (and dumpstate) is false on a light boot. */
 bool txindex_projection_enabled(void);
 
 /* Test-only: clear the cached -txindex decision so a test can flip the arg (via

@@ -53,6 +53,9 @@ bool address_index_enabled(void)
      * builds the script-appearance catalog. Opt OUT with -addressindex=0. The
      * backfill is a bounded, supervised, disk-pre-checked, tip-yielding
      * background job (address_index_service.c) — it never wedges tip-follow. */
+    /* The true default is the full-boot omniscience default. -profile=light
+     * writes -addressindex=0 before this is read when the operator did not
+     * name the flag, so a light boot answers false without a second default. */
     if (g_ai_enabled_cache < 0)
         g_ai_enabled_cache = GetBoolArg("-addressindex", true) ? 1 : 0;
     return g_ai_enabled_cache == 1;

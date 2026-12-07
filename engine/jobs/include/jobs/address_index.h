@@ -36,7 +36,9 @@ typedef struct sqlite3 sqlite3;
 
 /* -addressindex gate (matches -txindex's pattern). Cached after first read.
  * OMNISCIENCE default TRUE: a plain boot builds the script-appearance catalog.
- * Opt OUT with -addressindex=0, which registers NO service and writes NO rows. */
+ * Opt OUT with -addressindex=0, which registers NO service and writes NO rows.
+ * -profile=light records that opt-out when the operator did not name the flag,
+ * so the effective read (and dumpstate) is false on a light boot. */
 bool address_index_enabled(void);
 
 /* Test-only: clear the cached -addressindex decision so a test can flip the arg

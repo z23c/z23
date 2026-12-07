@@ -5,6 +5,11 @@
 #include "config/boot.h"
 #include "config/boot_internal.h"   /* boot_profile_has_explorer: -noexplorer/-profile=light gate */
 #include "config/args.h"
+#include "jobs/address_index.h"
+#include "jobs/txindex_projection.h"
+#include "json/json.h"
+#include "services/address_index_service.h"
+#include "services/txindex_projection_service.h"
 #include "config/command_catalog.h"
 #include "command/cli_render.h"
 #include "controllers/observation_site_controller.h"
@@ -1072,6 +1077,38 @@ static bool appctx_env_is(const char *name, const char *want)
     return v != NULL && strcmp(v, want) == 0;
 }
 
+/* dumpstate `enabled` for one projection. A missing field is not "off". */
+static bool appctx_dump_enabled(bool (*dump)(struct json_value *, const char *),
+                                bool *enabled_out)
+{
+    struct json_value out;
+    const struct json_value *field;
+    json_init(&out);
+    bool ok = dump(&out, NULL);
+    field = json_get(&out, "enabled");
+    *enabled_out = field && json_get_bool(field);
+    json_free(&out);
+    return ok && field != NULL;
+}
+
+/* Effective gate and both dumpstate readers, after the profile fold. The
+ * enabled caches survive ParseParameters, so drop them before reading. */
+static bool appctx_projection_enabled_is(bool address_on, bool tx_on)
+{
+    bool address_dump = false;
+    bool tx_dump = false;
+    address_index_enabled_reset_for_test();
+    txindex_projection_enabled_reset_for_test();
+    bool address_fn = address_index_enabled();
+    bool tx_fn = txindex_projection_enabled();
+    bool address_ok = appctx_dump_enabled(address_index_dump_state_json,
+                                          &address_dump);
+    bool tx_ok = appctx_dump_enabled(txindex_dump_state_json, &tx_dump);
+    return address_ok && tx_ok &&
+           address_fn == address_on && address_dump == address_on &&
+           tx_fn == tx_on && tx_dump == tx_on;
+}
+
 /* One case per check family: the failure label is function-scoped, so
  * each TEST block below lives in its own function. */
 
@@ -1088,6 +1125,11 @@ static int appctx_light_defaults_applied(void)
     ok = ok && appctx_env_is("ZCL_LEGACY_ORACLE_MODE", "off");
     ok = ok && appctx_env_is("ZCL_NETWORK_CRAWLER", "0");
     ok = ok && !boot_profile_has_explorer(&ctx);
+    ok = ok && strcmp(GetArg("-addressindex", ""), "0") == 0 &&
+           strcmp(GetArg("-txindex", ""), "0") == 0;
+    ok = ok && !GetBoolArg("-addressindex", true) &&
+           !GetBoolArg("-txindex", true);
+    ok = ok && appctx_projection_enabled_is(false, false);
     APPCTX_CHECK("-profile=light applies the lightweight defaults", ok);
     return failures;
 }
@@ -1106,7 +1148,25 @@ static int appctx_light_leaves_full_untouched(void)
            getenv("ZCL_LEGACY_ORACLE_MODE") == NULL &&
            getenv("ZCL_NETWORK_CRAWLER") == NULL;
     ok = ok && boot_profile_has_explorer(&ctx);
+    ok = ok && GetArg("-addressindex", NULL) == NULL &&
+           GetArg("-txindex", NULL) == NULL;
+    ok = ok && appctx_projection_enabled_is(true, true);
     APPCTX_CHECK("a full boot keeps every default it had today", ok);
+    return failures;
+}
+
+static int appctx_plain_boot_keeps_indexes(void)
+{
+    int failures = 0;
+    char *plain[] = { "z23" };
+    struct app_context ctx;
+    bool plain_ok = appctx_parse_profile(plain, 1, &ctx) == -1 &&
+        ctx.runtime_profile == ZCL_RUNTIME_FULL &&
+        GetArg("-addressindex", NULL) == NULL &&
+        GetArg("-txindex", NULL) == NULL &&
+        appctx_projection_enabled_is(true, true);
+    APPCTX_CHECK("a boot with no -profile keeps both indexes enabled",
+                 plain_ok);
     return failures;
 }
 
@@ -1122,11 +1182,25 @@ static int appctx_light_explicit_flags_win(void)
 
     bool order = appctx_parse_profile(flag_first, 3, &ctx) == -1 &&
         GetBoolArg("-txindex", false) &&
+        appctx_projection_enabled_is(false, true) &&
         appctx_parse_profile(flag_last, 3, &ctx) == -1 &&
         GetBoolArg("-txindex", false) &&
+        appctx_projection_enabled_is(false, true) &&
         ctx.runtime_profile == ZCL_RUNTIME_LIGHT;
     APPCTX_CHECK("an explicit -txindex=1 beats the light default in any "
                  "argv order", order);
+
+    char *addr_first[] = { "z23", "-profile=light", "-addressindex=1" };
+    char *addr_last[] = { "z23", "-addressindex=1", "-profile=light" };
+    char *both[] = { "z23", "-txindex=1", "-profile=light", "-addressindex=1" };
+    bool address_order = appctx_parse_profile(addr_first, 3, &ctx) == -1 &&
+        appctx_projection_enabled_is(true, false) &&
+        appctx_parse_profile(addr_last, 3, &ctx) == -1 &&
+        appctx_projection_enabled_is(true, false) &&
+        appctx_parse_profile(both, 4, &ctx) == -1 &&
+        appctx_projection_enabled_is(true, true);
+    APPCTX_CHECK("an explicit -addressindex=1 beats the light default, "
+                 "and naming both indexes enables both", address_order);
 
     bool kept = appctx_parse_profile(mode, 3, &ctx) == -1 &&
         appctx_env_is("ZCL_BODY_HISTORY_BACKFILL_MODE", "throttled");
@@ -1276,12 +1350,15 @@ static int test_runtime_profile_light_argv(void)
     appctx_env_scrub(&keep);
     failures += appctx_light_defaults_applied();
     failures += appctx_light_leaves_full_untouched();
+    failures += appctx_plain_boot_keeps_indexes();
     failures += appctx_light_explicit_flags_win();
     failures += appctx_noexplorer_gates_predicates();
     appctx_env_restore(&keep);
 
     char *clear[] = { "z23" };
     ParseParameters(1, (const char *const *)clear);
+    address_index_enabled_reset_for_test();
+    txindex_projection_enabled_reset_for_test();
     return failures;
 }
 

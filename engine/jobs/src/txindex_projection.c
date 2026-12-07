@@ -44,6 +44,9 @@ bool txindex_projection_enabled(void)
      * full-chain scan). Opt OUT with -txindex=0. The backfill is a bounded,
      * supervised, disk-pre-checked, tip-yielding background job — it never
      * wedges tip-follow (txindex_projection_service.c). */
+    /* The true default is the full-boot omniscience default. -profile=light
+     * writes -txindex=0 before this is read when the operator did not name
+     * the flag, so a light boot answers false without a second default. */
     if (g_tx_enabled_cache < 0)
         g_tx_enabled_cache = GetBoolArg("-txindex", true) ? 1 : 0;
     return g_tx_enabled_cache == 1;

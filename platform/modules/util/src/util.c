@@ -370,6 +370,22 @@ bool GetBoolArg(const char *arg, bool default_val)
     return default_val;
 }
 
+bool SetArgDefault(const char *arg, const char *value)
+{
+    if (!arg || !arg[0] || !value)
+        return false;
+    if (find_arg(arg) >= 0)
+        return false;
+    if (strlen(arg) >= MAX_ARG_LEN || strlen(value) >= MAX_ARG_LEN)
+        return false;
+    if (g_nargs >= MAX_ARGS)
+        return false;
+    memcpy(g_args[g_nargs].key, arg, strlen(arg) + 1);
+    memcpy(g_args[g_nargs].value, value, strlen(value) + 1);
+    g_nargs++;
+    return true;
+}
+
 
 
 bool LogAcceptCategory(const char *category)

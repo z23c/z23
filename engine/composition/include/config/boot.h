@@ -635,11 +635,13 @@ int app_verify_worker_count(int par_workers);
  *
  * Both run AFTER the whole argv loop (args.c's args_admit_options), so
  * flag order never matters: "-profile=light -txindex=1" and the reverse
- * parse identically. They fold the profile default into the context and
- * the environment the owning services read, and touch NOTHING when the
- * flag they answer to is absent -- a FULL boot is byte-for-byte today.
- * Each knob is only defaulted when the operator named neither its CLI
- * flag nor its env var, so an explicit setting always wins. */
+ * parse identically. They fold the profile default into the context, the
+ * environment, and (for -addressindex/-txindex) the argument table the
+ * owning services read, and touch NOTHING when the flag they answer to
+ * is absent -- a FULL boot is byte-for-byte today. Each knob is only
+ * defaulted when the operator named neither its CLI flag nor its env
+ * var (and, for the two index flags, neither argv nor z23.conf), so an
+ * explicit setting always wins. */
 void app_context_apply_profile_defaults(struct app_context *ctx);
 void app_context_apply_verify_workers(const struct app_context *ctx);
 
