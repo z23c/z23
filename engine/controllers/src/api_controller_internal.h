@@ -523,6 +523,8 @@ size_t api_serve_peers(const char *path, uint8_t *response,
 
 size_t api_serve_events(const char *path, uint8_t *response,
                         size_t response_max);
+size_t api_serve_contrib(const char *path, uint8_t *response,
+                         size_t response_max);
 size_t api_serve_syncstate(uint8_t *response, size_t response_max);
 size_t api_serve_downloadstats(uint8_t *response, size_t response_max);
 size_t api_serve_health(uint8_t *response, size_t response_max);

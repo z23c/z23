@@ -179,6 +179,7 @@ enum api_dynamic_dispatch_kind {
     API_DYN_BUILD_SHOW, API_DYN_BUILD_ACTIONS_INDEX, API_DYN_BUILD_RECEIPT_SHOW,
     API_DYN_MARKET_INDEX,
     API_DYN_COIN_ROOTS_INDEX,
+    API_DYN_CONTRIB,
 };
 
 struct api_dynamic_resource_route {
@@ -271,6 +272,15 @@ static const struct api_dynamic_resource_route k_api_dynamic_resource_routes[] =
       API_DYN_COIN_ROOTS_INDEX },
     { "GET", "/api/market", "market", "index", "zcl.market.index.v1",
       "profile", "market_projection", "", false, API_DYN_MARKET_INDEX },
+    { "GET", "/api/contrib/leaderboard", "contrib", "leaderboard",
+      "zcl.contrib_leaderboard_http.v1", "limit,handle,key",
+      "contrib_ledger", "", false, API_DYN_CONTRIB },
+    { "GET", "/api/contrib/me", "contrib", "me",
+      "zcl.contrib_me_http.v1", "key", "contrib_ledger", "", false,
+      API_DYN_CONTRIB },
+    { "GET", "/api/contrib/jobs", "contrib", "jobs",
+      "zcl.contrib_jobs_http.v1", "area,tier_max,limit",
+      "contrib_ledger", "", false, API_DYN_CONTRIB },
 };
 
 static size_t api_dynamic_resource_route_count_internal(void) {
@@ -735,6 +745,9 @@ static bool api_dyn_group_build(
         return true;
     case API_DYN_MARKET_INDEX:
         *out = api_dyn_market_index(route, path, response, response_max);
+        return true;
+    case API_DYN_CONTRIB:
+        *out = api_serve_contrib(path, response, response_max);
         return true;
     default:
         return false;

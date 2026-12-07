@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/controllers/src/api_controller_contrib_jobs.c",
+    CAP_FS_WRITE,
+    "Checked allocation reports failures to stderr")

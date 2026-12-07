@@ -115,6 +115,7 @@ int test_api(void)
     failures += api_supply_focused_tests();
     failures += api_resource_reads_focused_tests();
     failures += api_access_focused_tests();
+    failures += api_contrib_focused_tests();
 
     /* Reap the one-shot evidence-maintenance thread health reads spawn. */
     chain_evidence_maintain_quiesce();
