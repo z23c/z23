@@ -1439,6 +1439,47 @@ static int rest_observe_probe(struct rest_client *client)
     return failures;
 }
 
+/* Defined in httpserver_unix.c. The public header only publishes the path. */
+platform_socket_t rpc_http_unix_open(const char *datadir);
+void rpc_http_unix_close(void);
+
+static int rest_unix_datadir_separator(const char *dir)
+{
+    int failures = 0;
+    char rooted[4608];
+    char path[108];
+    char expect[4608];
+    platform_socket_t fd = PLATFORM_SOCKET_INVALID;
+    TEST_CASE("rpc_http_unix_open keeps one separator on a trailing-slash datadir") {
+        int n = snprintf(rooted, sizeof(rooted), "%s/", dir);
+        ASSERT(n > 0 && (size_t)n < sizeof(rooted));
+        fd = rpc_http_unix_open(rooted);
+        ASSERT(fd != PLATFORM_SOCKET_INVALID);
+        ASSERT(rpc_http_unix_socket_path(path, sizeof(path)));
+        n = snprintf(expect, sizeof(expect), "%sapi.sock", rooted);
+        ASSERT(n > 0 && (size_t)n < sizeof(expect));
+        ASSERT(strcmp(path, expect) == 0);
+#if !defined(_WIN32)
+        struct stat info;
+        ASSERT_EQ(stat(path, &info), 0);
+        ASSERT(S_ISSOCK(info.st_mode));
+        ASSERT_EQ(info.st_mode & 0777, 0600);
+#endif
+        platform_socket_close(fd);
+        fd = PLATFORM_SOCKET_INVALID;
+        rpc_http_unix_close();
+        ASSERT(!rpc_http_unix_socket_path(path, sizeof(path)));
+#if !defined(_WIN32)
+        ASSERT(lstat(expect, &info) < 0 && errno == ENOENT);
+#endif
+    } TEST_END
+    if (fd != PLATFORM_SOCKET_INVALID) {
+        platform_socket_close(fd);
+        rpc_http_unix_close();
+    }
+    return failures;
+}
+
 int test_agent_rest_v1(void)
 {
     int failures = rest_loopback();
@@ -1481,6 +1522,7 @@ int test_agent_rest_v1(void)
         set_rpc_warmup_finished();
         rpc_http_set_rest_handler(boot_agent_rest_handle, NULL);
         failures += rest_no_cookie(&client, &table, dir);
+        failures += rest_unix_datadir_separator(dir);
 #if !defined(_WIN32)
         ASSERT(rest_stale_socket(dir));
 #endif
