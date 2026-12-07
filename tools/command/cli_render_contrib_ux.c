@@ -211,12 +211,12 @@ static void ux_me(struct buf *b, const struct json_value *d)
 
 static void ux_init_service(struct buf *b, const struct json_value *d)
 {
-    const char *unit = json_get_str(json_get(d, "systemd_unit_path"));
-    const char *timer = json_get_str(json_get(d, "systemd_timer_path"));
-    if (unit[0])
+    if (json_get_str(json_get(d, "systemd_unit_path"))[0])
         ux_kv(b, "Service: ", "systemd_unit_path", d);
-    if (timer[0])
+    if (json_get_str(json_get(d, "systemd_timer_path"))[0])
         ux_kv(b, "Timer: ", "systemd_timer_path", d);
+    if (json_get_str(json_get(d, "launchd_plist_path"))[0])
+        ux_kv(b, "Launchd: ", "launchd_plist_path", d);
 }
 
 static void ux_init(struct buf *b, const struct json_value *d)

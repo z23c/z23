@@ -60,13 +60,14 @@ static const char k_init_timer[] =
     "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\",\"mode\":\"auto\","
     "\"driver\":\"grok\",\"config_path\":\"/var/z23/worker.json\","
     "\"systemd_unit_path\":\"/var/z23/unit.service\","
-    "\"systemd_timer_path\":\"/var/z23/unit.timer\",\"areas\":[\"engine\"]}";
+    "\"systemd_timer_path\":\"/var/z23/unit.timer\",\"areas\":[\"engine\"],"
+    "\"launchd_plist_path\":\"/Library/Launch\\u0001Agents/z23.plist\\u001b\"}";
 
 static const char k_init_bare[] =
     "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
     "\"mode\":\"auto\",\"driver\":\"grok\","
     "\"config_path\":\"/var/z23/worker.json\","
-    "\"systemd_unit_path\":\"\",\"areas\":[\"engine\"]}";
+    "\"systemd_unit_path\":\"\",\"launchd_plist_path\":\"\",\"areas\":[\"engine\"]}";
 
 static const char k_init_steps[] =
     "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
@@ -262,6 +263,7 @@ static int ux_case_init(void)
         ASSERT(ux_show(k_init_bare, 1, out, sizeof out) > 0);
         ASSERT(strstr(out, "Service:") == NULL);
         ASSERT(strstr(out, "Timer:") == NULL);
+        ASSERT(strstr(out, "Launchd:") == NULL);
         ASSERT(strstr(out, "Areas: engine\n") != NULL);
         ASSERT(strstr(out, "Next: z23 contrib probe && z23 contrib me\n") != NULL);
         ASSERT(ux_show(k_init_empty_steps, 1, out, sizeof out) > 0);
@@ -273,8 +275,8 @@ static int ux_case_init(void)
         ASSERT(strstr(out, "z23 contrib probe && z23 contrib me") == NULL);
         ASSERT(ux_show(k_init_timer, 1, out, sizeof out) > 0);
         ASSERT(!ux_bad_byte(out));
-        ASSERT(strstr(out, "Service: /var/z23/unit.service\n"
-                           "Timer: /var/z23/unit.timer\n") != NULL);
+        ASSERT(strstr(out, "Service: /var/z23/unit.service\nTimer: /var/z23/unit.timer\n"
+                           "Launchd: /Library/Launch?Agents/z23.plist?\n") != NULL);
     } TEST_END
     return failures;
 }
