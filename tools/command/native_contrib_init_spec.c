@@ -310,6 +310,7 @@ static const char *ci_limits(const struct json_value *input,
     if (!ci_i64(json_get(input, "max_tokens"), 1000, 500000, 45000, &spec->tokens))
         return "BAD_TOKENS";
     if (!ci_flag(json_get(input, "force"), &spec->force)) return "BAD_OUT";
+    if (!ci_flag(json_get(input, "from_node"), &spec->from_node)) return "BAD_OUT";
     return NULL;
 }
 
@@ -405,5 +406,40 @@ bool zcl_contrib_init_text(const struct zcl_contrib_worker_policy *policy,
     json_free(&back);
     if (!ok) return false;
     *out_n = n;
+    return true;
+}
+
+bool zcl_contrib_init_unit_text(const char *config, bool from_node, char *dst,
+                                size_t cap, size_t *n_out)
+{
+    const char *mid = from_node
+                          ? " --from_node=true"
+                          : " --board_file=%h/.local/state/z23/contrib/board.json";
+    int n;
+    if (!config || !dst || !n_out || cap == 0) return false;
+    /* %%h is systemd's %h. ${Z23_CONTRIB_PUBKEY} is one argument. */
+    n = snprintf(dst, cap,
+                 "[Unit]\n"
+                 "Description=Z23 contributor autopilot\n"
+                 "[Service]\n"
+                 "Type=simple\n"
+                 "ExecStart=/usr/bin/env z23 contrib autopilot"
+                 " --config=%s%s"
+                 " --repo_root=%%h/z23"
+                 " --claimant_pubkey=${Z23_CONTRIB_PUBKEY}\n"
+                 "Nice=15\n"
+                 "IOSchedulingClass=idle\n"
+                 "MemoryMax=4G\n"
+                 "Restart=always\n"
+                 "RestartSec=15\n"
+                 "NoNewPrivileges=yes\n"
+                 "PrivateTmp=yes\n"
+                 "# Put Z23_CONTRIB_PUBKEY=<64-hex> in this file, mode 0600.\n"
+                 "EnvironmentFile=-%%h/.config/z23/contrib-env\n"
+                 "[Install]\n"
+                 "WantedBy=default.target\n",
+                 config, mid);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    *n_out = (size_t)n;
     return true;
 }

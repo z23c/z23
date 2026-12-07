@@ -40,39 +40,6 @@ static bool ci_unit_token(const char *path)
     return true;
 }
 
-static bool ci_unit_text(const char *config, char *dst, size_t cap, size_t *n_out)
-{
-    int n;
-    if (!ci_unit_token(config)) return false;
-    /* %%h is systemd's %h (the user home). ${Z23_CONTRIB_PUBKEY} is one
-     * argument, filled from the optional 0600 EnvironmentFile. */
-    n = snprintf(dst, cap,
-                 "[Unit]\n"
-                 "Description=Z23 contributor autopilot\n"
-                 "[Service]\n"
-                 "Type=simple\n"
-                 "ExecStart=/usr/bin/env z23 contrib autopilot"
-                 " --config=%s"
-                 " --board_file=%%h/.local/state/z23/contrib/board.json"
-                 " --repo_root=%%h/z23"
-                 " --claimant_pubkey=${Z23_CONTRIB_PUBKEY}\n"
-                 "Nice=15\n"
-                 "IOSchedulingClass=idle\n"
-                 "MemoryMax=4G\n"
-                 "Restart=always\n"
-                 "RestartSec=15\n"
-                 "NoNewPrivileges=yes\n"
-                 "PrivateTmp=yes\n"
-                 "# Put Z23_CONTRIB_PUBKEY=<64-hex> in this file, mode 0600.\n"
-                 "EnvironmentFile=-%%h/.config/z23/contrib-env\n"
-                 "[Install]\n"
-                 "WantedBy=default.target\n",
-                 config);
-    if (n <= 0 || (size_t)n >= cap) return false;
-    *n_out = (size_t)n;
-    return true;
-}
-
 static const char *ci_basename(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -167,7 +134,7 @@ static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
                                   char *plist, char *wintask)
 {
     const char *code = ci_resolve(spec->out, cfg, ZCL_CONTRIB_INIT_PATH_CAP);
-    const char *peers[3];
+    const char *peers[3] = {NULL, NULL, NULL};
     size_t peers_n = 0;
     if (code) return code;
     if (spec->has_unit) {
@@ -200,7 +167,9 @@ static const char *ci_write_unit(const struct zcl_contrib_init_spec *spec,
     char text[8192];
     size_t n = 0;
     const char *code;
-    if (!ci_unit_text(cfg, text, sizeof text, &n)) return "BAD_OUT";
+    if (!ci_unit_token(cfg) ||
+        !zcl_contrib_init_unit_text(cfg, spec->from_node, text, sizeof text, &n))
+        return "BAD_OUT";
     code = ci_place(unit, ZCL_CONTRIB_INIT_PATH_CAP, text, n, spec->force);
     if (code) return code;
     if (!zcl_contrib_init_copy(unit_out, unit_cap, unit)) return "WRITE_FAILED";
@@ -227,8 +196,8 @@ static const char *ci_write_timer(const struct zcl_contrib_init_spec *spec,
 
 /* One formatted XML extra (LaunchAgent plist, Windows task XML) through the
  * same fail-closed staging. */
-typedef bool (*ci_text_fn)(const char *cfg, char *dst, size_t cap,
-                           size_t *n_out);
+typedef bool (*ci_text_fn)(const char *cfg, bool from_node, char *dst,
+                           size_t cap, size_t *n_out);
 
 static const char *ci_write_xml(const struct zcl_contrib_init_spec *spec,
                                 const char *cfg, char *path, ci_text_fn text,
@@ -237,7 +206,8 @@ static const char *ci_write_xml(const struct zcl_contrib_init_spec *spec,
     char buf[ZCL_CONTRIB_INIT_PATH_CAP + 2048];
     size_t n = 0;
     const char *code;
-    if (!ci_unit_token(cfg) || !text(cfg, buf, sizeof buf, &n))
+    if (!ci_unit_token(cfg) ||
+        !text(cfg, spec->from_node, buf, sizeof buf, &n))
         return "BAD_OUT";
     code = ci_place(path, ZCL_CONTRIB_INIT_PATH_CAP, buf, n, spec->force);
     if (code) return code;
@@ -327,19 +297,26 @@ static bool ci_push_fmt(struct json_value *arr, const char *fmt, const char *arg
     return ci_push_str(arr, line);
 }
 
+static const char *ci_run_fmt(bool from_node)
+{
+    if (from_node)
+        return "z23 contrib autopilot --config=%s"
+               " --from_node=true --repo_root=."
+               " --claimant_pubkey=<64-hex> --dry_run=true";
+    return "z23 contrib autopilot --config=%s"
+           " --board_file=<board.json> --repo_root=."
+           " --claimant_pubkey=<64-hex> --dry_run=true";
+}
+
 static bool ci_steps(struct json_value *data, const char *config,
                      const char *unit, const char *timer, const char *plist,
-                     const char *wintask)
+                     const char *wintask, bool from_node)
 {
     struct json_value arr;
     bool ok;
     json_init(&arr);
     json_set_array(&arr);
-    ok = ci_push_fmt(&arr,
-                     "z23 contrib autopilot --config=%s"
-                     " --board_file=<board.json> --repo_root=."
-                     " --claimant_pubkey=<64-hex> --dry_run=true",
-                     config);
+    ok = ci_push_fmt(&arr, ci_run_fmt(from_node), config);
     if (ok) ok = ci_push_str(&arr, "z23 contrib me");
     if (ok && unit[0])
         ok = ci_push_fmt(&arr,
@@ -384,7 +361,9 @@ static bool ci_reply(struct zcl_command_reply *reply,
     if (!json_push_kv_str(data, "launchd_plist_path", plist)) return false;
     if (!json_push_kv_str(data, "windows_task_xml_path", wintask))
         return false;
-    return ci_steps(data, spec->out, unit, timer, plist, wintask);
+    if (!json_push_kv_bool(data, "from_node", spec->from_node)) return false;
+    return ci_steps(data, spec->out, unit, timer, plist, wintask,
+                    spec->from_node);
 }
 
 static const char *ci_msg(const char *code)

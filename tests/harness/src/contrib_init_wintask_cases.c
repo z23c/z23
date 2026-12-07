@@ -274,7 +274,158 @@ static int wintask_unsafe(void)
     return failures;
 }
 
+static bool data_flag(const struct json_value *answer, bool *out)
+{
+    const struct json_value *v = json_get(json_get(answer, "data"), "from_node");
+    if (!v || v->type != JSON_BOOL) return false;
+    *out = v->val.b;
+    return true;
+}
+
+static bool loaded(const char *path, char *raw, size_t cap)
+{
+    size_t n = 0;
+    if (!zcl_contrib_init_read(path, raw, cap, &n, true)) return false;
+    return n == strlen(raw);
+}
+
+static int from_node_templates(void)
+{
+    char dir[4096], cfg[4200], unit[4200], plist[4200], task[4200];
+    char raw[8192], more[4600], expect[4600];
+    struct json_value answer = {0};
+    bool flag = true;
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_from_node")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(unit, sizeof unit, "%s/autopilot.service", dir);
+    snprintf(plist, sizeof plist, "%s/autopilot.plist", dir);
+    snprintf(task, sizeof task, "%s/autopilot.xml", dir);
+    TEST_CASE("omitted and false from_node leave every template unchanged") {
+        snprintf(more, sizeof more,
+                 ",\"systemd_unit_out\":\"%s\",\"launchd_plist_out\":\"%s\","
+                 "\"windows_task_xml_out\":\"%s\"",
+                 unit, plist, task);
+        ASSERT(init_at(cfg, more, &answer));
+        ASSERT(data_flag(&answer, &flag));
+        ASSERT(flag == false);
+        ASSERT(strstr(step_n(&answer, 0), "--from_node=true") == NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--board_file=<board.json>") != NULL);
+        ASSERT(loaded(unit, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+        ASSERT(strstr(raw, "--board_file=%h/.local/state/z23/contrib/board.json") != NULL);
+        ASSERT(loaded(plist, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+        ASSERT(strstr(raw, "<string>--config=") != NULL);
+        ASSERT(loaded(task, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+        snprintf(expect, sizeof expect, "contrib autopilot --config=%s", cfg);
+        ASSERT(strstr(raw, expect) != NULL);
+        snprintf(more, sizeof more,
+                 ",\"force\":true,\"from_node\":false,"
+                 "\"systemd_unit_out\":\"%s\",\"launchd_plist_out\":\"%s\","
+                 "\"windows_task_xml_out\":\"%s\"",
+                 unit, plist, task);
+        ASSERT(init_at(cfg, more, &answer));
+        ASSERT(data_flag(&answer, &flag));
+        ASSERT(flag == false);
+        ASSERT(loaded(unit, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+        ASSERT(loaded(plist, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+        ASSERT(loaded(task, raw, sizeof raw));
+        ASSERT(strstr(raw, "--from_node=true") == NULL);
+    } TEST_END
+    json_free(&answer);
+    test_rm_rf(dir);
+    return failures;
+}
+
+static int from_node_on(void)
+{
+    char dir[4096], cfg[4200], unit[4200], plist[4200], task[4200];
+    char raw[8192], more[4600], expect[4600];
+    struct json_value answer = {0};
+    bool flag = false;
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_from_node_on")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(unit, sizeof unit, "%s/autopilot.service", dir);
+    snprintf(plist, sizeof plist, "%s/autopilot.plist", dir);
+    snprintf(task, sizeof task, "%s/autopilot.xml", dir);
+    TEST_CASE("from_node=true stamps every autopilot command") {
+        snprintf(more, sizeof more,
+                 ",\"from_node\":true,"
+                 "\"systemd_unit_out\":\"%s\",\"launchd_plist_out\":\"%s\","
+                 "\"windows_task_xml_out\":\"%s\"",
+                 unit, plist, task);
+        ASSERT(init_at(cfg, more, &answer));
+        ASSERT(data_flag(&answer, &flag));
+        ASSERT(flag == true);
+        ASSERT(strstr(step_n(&answer, 0), "--from_node=true") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "board.json") == NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--repo_root=.") != NULL);
+        ASSERT(strstr(step_n(&answer, 0), "--dry_run=true") != NULL);
+        ASSERT(loaded(unit, raw, sizeof raw));
+        snprintf(expect, sizeof expect,
+                 "ExecStart=/usr/bin/env z23 contrib autopilot --config=%s"
+                 " --from_node=true --repo_root=%%h/z23",
+                 cfg);
+        ASSERT(strstr(raw, expect) != NULL);
+        ASSERT(strstr(raw, "--board_file=") == NULL);
+        ASSERT(loaded(plist, raw, sizeof raw));
+        snprintf(expect, sizeof expect,
+                 "<string>--config=%s</string>\n"
+                 "    <string>--from_node=true</string>",
+                 cfg);
+        ASSERT(strstr(raw, expect) != NULL);
+        ASSERT(loaded(task, raw, sizeof raw));
+        snprintf(expect, sizeof expect,
+                 "<Arguments>contrib autopilot --config=%s"
+                 " --from_node=true</Arguments>",
+                 cfg);
+        ASSERT(strstr(raw, expect) != NULL);
+    } TEST_END
+    json_free(&answer);
+    test_rm_rf(dir);
+    return failures;
+}
+
+static int from_node_refuse(void)
+{
+    char dir[4096], cfg[4200], unit[4200], plist[4200], task[4200], more[4600];
+    int failures = 0;
+    if (!test_mkdtemp(dir, sizeof dir, "contrib_from_node_bad")) return 1;
+    snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
+    snprintf(unit, sizeof unit, "%s/autopilot.service", dir);
+    snprintf(plist, sizeof plist, "%s/autopilot.plist", dir);
+    snprintf(task, sizeof task, "%s/autopilot.xml", dir);
+    TEST_CASE("a non-boolean from_node writes nothing") {
+        snprintf(more, sizeof more,
+                 ",\"from_node\":\"yes\",\"systemd_unit_out\":\"%s\","
+                 "\"launchd_plist_out\":\"%s\",\"windows_task_xml_out\":\"%s\"",
+                 unit, plist, task);
+        ASSERT(refused_at(cfg, more, "INVALID_INPUT"));
+        ASSERT(platform_private_path_absent(cfg));
+        ASSERT(platform_private_path_absent(unit));
+        ASSERT(platform_private_path_absent(plist));
+        ASSERT(platform_private_path_absent(task));
+        snprintf(more, sizeof more,
+                 ",\"from_node\":1,\"systemd_unit_out\":\"%s\","
+                 "\"launchd_plist_out\":\"%s\",\"windows_task_xml_out\":\"%s\"",
+                 unit, plist, task);
+        ASSERT(refused_at(cfg, more, "INVALID_INPUT"));
+        ASSERT(platform_private_path_absent(cfg));
+        ASSERT(platform_private_path_absent(unit));
+        ASSERT(platform_private_path_absent(plist));
+        ASSERT(platform_private_path_absent(task));
+    } TEST_END
+    test_rm_rf(dir);
+    return failures;
+}
+
 int contrib_init_wintask_cases(void)
 {
-    return wintask_written() + wintask_unsafe();
+    return wintask_written() + wintask_unsafe() + from_node_templates() +
+           from_node_on() + from_node_refuse();
 }

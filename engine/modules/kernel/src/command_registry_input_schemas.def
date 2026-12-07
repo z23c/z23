@@ -251,6 +251,9 @@
     { "fleet.contrib.init", \
       ZCL_DESC_ROW(ZCL_DESC_STR(windows_task_xml_out, 1, 4095), \
                    "optional private Windows Task Scheduler XML path") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(from_node), \
+                   "when true, generated autopilot commands pass --from_node=true") }, \
     { "fleet.contrib.next", \
       ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
                    "leases this worker already holds") }, \

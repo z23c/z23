@@ -4,9 +4,10 @@
 
 #include <stdio.h>
 
-bool zcl_contrib_init_wintask_text(const char *config, char *dst, size_t cap,
-                                   size_t *n_out)
+bool zcl_contrib_init_wintask_text(const char *config, bool from_node,
+                                   char *dst, size_t cap, size_t *n_out)
 {
+    const char *extra = from_node ? " --from_node=true" : "";
     int n;
     if (!config || !dst || !n_out || cap == 0) return false;
     /* Pure 7-bit ASCII, Task Scheduler v1.2 schema. The config path is a
@@ -37,11 +38,11 @@ bool zcl_contrib_init_wintask_text(const char *config, char *dst, size_t cap,
                  "  <Actions Context=\"Author\">\n"
                  "    <Exec>\n"
                  "      <Command>z23.exe</Command>\n"
-                 "      <Arguments>contrib autopilot --config=%s</Arguments>\n"
+                 "      <Arguments>contrib autopilot --config=%s%s</Arguments>\n"
                  "    </Exec>\n"
                  "  </Actions>\n"
                  "</Task>\n",
-                 config);
+                 config, extra);
     if (n <= 0 || (size_t)n >= cap) return false;
     *n_out = (size_t)n;
     return true;

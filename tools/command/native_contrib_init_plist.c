@@ -4,9 +4,10 @@
 
 #include <stdio.h>
 
-bool zcl_contrib_init_plist_text(const char *config, char *dst, size_t cap,
-                                 size_t *n_out)
+bool zcl_contrib_init_plist_text(const char *config, bool from_node,
+                                 char *dst, size_t cap, size_t *n_out)
 {
+    const char *extra = from_node ? "    <string>--from_node=true</string>\n" : "";
     int n;
     if (!config || !dst || !n_out || cap == 0) return false;
     n = snprintf(dst, cap,
@@ -23,6 +24,7 @@ bool zcl_contrib_init_plist_text(const char *config, char *dst, size_t cap,
                  "    <string>contrib</string>\n"
                  "    <string>autopilot</string>\n"
                  "    <string>--config=%s</string>\n"
+                 "%s"
                  "  </array>\n"
                  "  <key>StartInterval</key>\n"
                  "  <integer>300</integer>\n"
@@ -34,7 +36,7 @@ bool zcl_contrib_init_plist_text(const char *config, char *dst, size_t cap,
                  "  <integer>15</integer>\n"
                  "</dict>\n"
                  "</plist>\n",
-                 config);
+                 config, extra);
     if (n <= 0 || (size_t)n >= cap) return false;
     *n_out = (size_t)n;
     return true;

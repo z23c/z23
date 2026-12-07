@@ -147,10 +147,10 @@ dashboard is `https://z23.sh/contrib`.
 <!-- claim: symbol-present apc_default_state tools/command/native_contrib_autopilot_load.c # XDG or home state directory -->
 <!-- claim: symbol-present apc_env_pubkey tools/command/native_contrib_autopilot_load.c # claimant from Z23_CONTRIB_PUBKEY -->
 <!-- claim: symbol-present BAD_KEY tools/command/native_contrib_autopilot_cmd.c # refuse a missing or non-hex pubkey -->
-<!-- claim: symbol-present Nice=15 tools/command/native_contrib_init.c # polite user-unit priority -->
-<!-- claim: symbol-present IOSchedulingClass=idle tools/command/native_contrib_init.c # idle IO class -->
-<!-- claim: symbol-present MemoryMax=4G tools/command/native_contrib_init.c # four gigabyte cap -->
-<!-- claim: symbol-present EnvironmentFile=-%%h/.config/z23/contrib-env tools/command/native_contrib_init.c # optional pubkey file -->
+<!-- claim: symbol-present Nice=15 tools/command/native_contrib_init_spec.c # polite user-unit priority -->
+<!-- claim: symbol-present IOSchedulingClass=idle tools/command/native_contrib_init_spec.c # idle IO class -->
+<!-- claim: symbol-present MemoryMax=4G tools/command/native_contrib_init_spec.c # four gigabyte cap -->
+<!-- claim: symbol-present EnvironmentFile=-%%h/.config/z23/contrib-env tools/command/native_contrib_init_spec.c # optional pubkey file -->
 <!-- claim: symbol-present systemd_timer_out tools/command/native_contrib_init_spec.c # optional timer output path -->
 <!-- claim: symbol-present systemd_timer_path tools/command/native_contrib_init.c # timer path in the reply -->
 <!-- claim: symbol-present OnBootSec=2m tools/command/native_contrib_init.c # first tick two minutes after boot -->

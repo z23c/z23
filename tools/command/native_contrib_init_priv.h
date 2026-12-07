@@ -27,20 +27,25 @@ struct zcl_contrib_init_spec {
     char plist[ZCL_CONTRIB_INIT_PATH_CAP];
     char wintask[ZCL_CONTRIB_INIT_PATH_CAP];
     bool force;
+    bool from_node;
     bool has_unit;
     bool has_timer;
     bool has_plist;
     bool has_wintask;
 };
 
+/* systemd user unit. from_node replaces board_file: autopilot refuses both. */
+bool zcl_contrib_init_unit_text(const char *config, bool from_node, char *dst,
+                                size_t cap, size_t *n_out);
+
 /* LaunchAgent XML for config. Caller has already rejected an unsafe path. */
-bool zcl_contrib_init_plist_text(const char *config, char *dst, size_t cap,
-                                 size_t *n_out);
+bool zcl_contrib_init_plist_text(const char *config, bool from_node, char *dst,
+                                 size_t cap, size_t *n_out);
 
 /* Windows Task Scheduler task XML for config. Caller has already rejected
  * an unsafe path. */
-bool zcl_contrib_init_wintask_text(const char *config, char *dst, size_t cap,
-                                   size_t *n_out);
+bool zcl_contrib_init_wintask_text(const char *config, bool from_node,
+                                   char *dst, size_t cap, size_t *n_out);
 
 bool zcl_contrib_init_copy(char *dst, size_t cap, const char *src);
 bool zcl_contrib_init_resolve(const char *path, char *resolved, size_t cap);
