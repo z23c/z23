@@ -7,12 +7,30 @@ and publish a bundle only after that check passes. You pin the maintainer
 keys you trust. The machine does not accept work from anyone else.
 
 The wider contribution rules are in [Contributing](../../.github/CONTRIBUTING.md).
+Probe the host, write a private policy, then leave `z23 contrib autopilot`
+running. `z23 contrib me` is the live scorecard. `z23 contrib pause` is the
+kill switch.
 
 ## Quickstart
 
-Do these two steps once, then leave the machine running.
+1. Probe this host. `fleet.contrib.probe` reports the OS, logical CPU count,
+   RAM, free disk, `git`, `make`, and a C compiler when `cc`, `gcc`, or
+   `clang` resolves. It looks up seven drivers on `PATH`: `codex`, `claude`,
+   `grok`, `opencode`, `agy`, `ollama`, and `custom`. Omit `versions` and
+   the probe spawns nothing. `zcl_contrib_recommend_mode` recommends offload
+   when logical cores are under 8, available RAM is under 8192 MiB, or no
+   compiler resolves. The policy words for that choice are
+   `patch-only-offload` and `full-local`.
 
-1. Sign the Apache-2.0 and Developer Certificate of Origin grant once:
+   ```sh
+   z23 contrib probe
+   ```
+
+<!-- claim: symbol-present fleet.contrib.probe engine/composition/commands/fleet.def # host probe command -->
+<!-- claim: symbol-present zcl_contrib_recommend_mode tools/command/native_contrib_probe.h # offload under 8 cores or 8192 MiB -->
+<!-- claim: symbol-present zcl_contrib_driver_id_at tools/command/native_contrib_driver.c # seven driver ids -->
+
+2. Sign the Apache-2.0 and Developer Certificate of Origin grant once:
 
    ```sh
    z23 fleet contrib agree --accept_apache_2_0=true
@@ -21,36 +39,92 @@ Do these two steps once, then leave the machine running.
    `ZCL_CONTRIB_ACCEPT_APACHE_2_0=1` is the same acceptance. The command is
    `fleet.contrib.agree`.
 
-2. Write a private mode `0600` worker policy. `<you>` is your handle.
+3. Write a private mode `0600` worker policy. `<you>` is your handle.
    `<64-hex>` is the maintainer key, 64 lowercase hex characters. `areas`
-   is a comma list of the eight area names (`docs-claims` is one of them):
+   is a comma list of the eight area names (`docs-claims` is one of them).
+   Omitting `areas` allows `crypto-tests`, `codecs-parsers`, and
+   `docs-claims`. Omitting `mode` and `driver` selects `auto`. Both call
+   `zcl_contrib_probe_host`, which spawns nothing. Mode follows the probe
+   recommendation above. Driver is the first installed driver whose auth
+   variable is set and non-empty, otherwise the first installed driver,
+   otherwise `codex`. The init allowlist also accepts `sol`. The host probe
+   does not look `sol` up. Pass `force` only when replacing an existing
+   policy. When `out` is omitted, the path is
+   `$HOME/.config/z23/contrib-worker.json`. The reply field `next_steps`
+   names one `z23 contrib next --config=<policy>` line.
 
    ```sh
-   z23 contrib init --handle=<you> --pinned_maintainer=<64-hex> --areas=docs-claims
+   z23 contrib init --handle=<you> --pinned_maintainer=<64-hex>
    ```
 
    That command is `fleet.contrib.init`. It writes the policy through the
-   owner-only file helper and does not replace an existing file unless you
-   pass force.
+   owner-only file helper.
 
-Check the machine and the live record any time:
+<!-- claim: symbol-present fleet.contrib.init engine/composition/commands/fleet.def # private worker policy -->
+<!-- claim: symbol-present zcl_contrib_probe_host tools/command/native_contrib_probe.h # zero-subprocess host probe -->
+<!-- claim: symbol-present crypto-tests,codecs-parsers,docs-claims tools/command/native_contrib_init_spec.c # default init areas -->
+<!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
+
+4. Dry-run one autopilot tick, then leave it running. `fleet.contrib.autopilot`
+   reads the policy and an offline board. `config`, `board_file`,
+   `repo_root`, and `claimant_pubkey` are required. `claimant_pubkey` is 64
+   lowercase hex characters. `--dry_run=true` records local status. It does
+   not start the driver and it does not write a bundle. Omit `--dry_run`
+   for a live tick.
+
+   ```sh
+   z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex> --dry_run=true
+   z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex>
+   ```
+
+<!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
+<!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
+
+Check the machine, the scorecard, and the kill switch any time:
 
 ```sh
-z23 contrib next --config=contrib-worker.json --board_file=board.json
+z23 contrib me
 z23 contrib stats
+z23 contrib pause
+z23 contrib pause --immediate=true
+z23 contrib resume
+z23 contrib next --config=<policy> --board_file=<board.json>
 ```
 
-`contrib.next` needs the policy file and a board file. `contrib.stats`
-reads one local verdicts file, counts each landed commit once, and writes
-nothing.
+`fleet.contrib.me` reads local telemetry, the pause sentinel, and optional
+verdicts, and writes nothing, including when the state directory is absent.
+`fleet.contrib.stats` reads one local verdicts file, counts each landed
+commit once, and writes nothing. `fleet.contrib.pause` writes the pause
+sentinel. The default drains the current card and starts nothing new.
+`--immediate=true` stops at once. `fleet.contrib.resume` removes the
+sentinel when it is a regular file. An absent sentinel is already resumed.
+`fleet.contrib.next` needs the policy file and a board file and formats one
+verified brief.
+
+<!-- claim: symbol-present fleet.contrib.me engine/composition/commands/fleet.def # live volunteer scorecard -->
+<!-- claim: symbol-present fleet.contrib.stats engine/composition/commands/fleet.def # landed-commit rank -->
+<!-- claim: symbol-present fleet.contrib.pause engine/composition/commands/fleet.def # pause sentinel -->
+<!-- claim: symbol-present fleet.contrib.resume engine/composition/commands/fleet.def # clear pause sentinel -->
+<!-- claim: symbol-present fleet.contrib.next engine/composition/commands/fleet.def # one verified brief -->
 
 On a node that serves the agent API:
 
 - `GET /api/v1/contrib/leaderboard` is the public rank list.
 - `GET /api/v1/contrib/me?key=<64-hex>` is one contributor. `key` is 64
   lowercase hex characters.
+- `GET /api/v1/contrib/jobs` lists open jobs. The only query keys are
+  `area`, `tier_max` (`0`, `1`, or `2`), and `limit` (`1` through `100`).
+  The defaults are `tier_max` `2` and `limit` `50`. Any other query is
+  HTTP 400.
 - `GET /api/v1/events` streams server-sent events. A contribution decision
   is `event: contrib_verdict`.
+
+<!-- claim: symbol-present /api/v1/contrib/leaderboard engine/composition/src/boot_agent_rest_contrib_stats.c # public rank list -->
+<!-- claim: symbol-present /api/v1/contrib/me engine/composition/src/boot_agent_rest_contrib_stats.c # one contributor -->
+<!-- claim: symbol-present /api/v1/contrib/jobs engine/composition/src/boot_agent_rest_contrib_jobs.c # open contribution jobs -->
+<!-- claim: symbol-present zcl.contrib_jobs_http.v1 engine/composition/src/boot_agent_rest_contrib_jobs.c # jobs response schema -->
+<!-- claim: symbol-present /api/v1/events engine/controllers/src/api_controller_service_catalog.c # server-sent events -->
+<!-- claim: symbol-present contrib_verdict engine/composition/src/boot_agent_rest_events.c # contribution decision event -->
 
 ## AI tools and machine size
 
@@ -72,11 +146,14 @@ from the captured text before that text is kept.
   bundle for a job marked offload-ok.
 - `LOCAL_VERIFY` on any other probed machine.
 
-The policy file uses different words for the same choice:
-`patch-only-offload` or `full-local`. `mode=auto` on init follows the
-available CPU count (offload when that count is 0 or at most 4).
+The policy file stores `patch-only-offload` or `full-local`.
+The probe JSON uses `PATCH_ONLY_OFFLOAD` and `LOCAL_VERIFY` for those
+same choices. `mode=auto` on init follows `zcl_contrib_recommend_mode`
+through `zcl_contrib_probe_host`.
 
 <!-- claim: symbol-present zcl_contrib_recommend_mode tools/command/native_contrib_probe.h # offload versus local verify -->
+<!-- claim: symbol-present PATCH_ONLY_OFFLOAD tools/command/native_contrib_probe_json.c # probe JSON offload name -->
+<!-- claim: symbol-present LOCAL_VERIFY tools/command/native_contrib_probe_json.c # probe JSON local name -->
 
 ## Safety, control, and budgets
 
@@ -146,10 +223,16 @@ New verdicts also leave on `/api/v1/events` as `event: contrib_verdict`.
 Maintainers harvest, feed, check scope, then record a verdict. All four
 steps are C23 in this tree.
 
-1. `zcl_harvest_scan` reads the checkout and emits at most one card per
-   owned path. The signals are complexity split, doc-claim drift,
-   portability hygiene, and coverage gap. The JSON document schema is
-   `zcl.contrib_backlog.v1`.
+1. Harvest a backlog. `zcl_harvest_scan` reads the checkout
+   and emits at most one card per owned path. The signals are complexity
+   split, doc-claim drift, portability hygiene, and coverage gap. The JSON
+   document schema is `zcl.contrib_backlog.v1`. The command is
+   `dev.fleet.contrib.harvest`. When `out` is set, the same bytes go to a
+   new mode `0600` file.
+
+   ```sh
+   z23-dev dev fleet contrib harvest --repo_root=<dir> --out=<backlog.json>
+   ```
 2. Feed disjoint jobs from that backlog:
 
    ```sh
@@ -170,5 +253,6 @@ steps are C23 in this tree.
    The verdict line is the append in the section above.
 
 <!-- claim: symbol-present zcl_harvest_scan tools/command/native_dev_contrib_harvest.h # pure C23 repo-signal harvest -->
+<!-- claim: symbol-present dev.fleet.contrib.harvest engine/composition/commands/dev.def # harvest command -->
 <!-- claim: symbol-present dev.fleet.contrib.feed engine/composition/commands/dev.def # disjoint volunteer job feed -->
 <!-- claim: symbol-present zcl_dev_contrib_inspect_diff tools/command/native_dev_contrib_qualify.h # diff scope guard -->

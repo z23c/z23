@@ -4,6 +4,8 @@
 
 This page covers volunteer contributions, with or without an AI agent.
 Build the CLI below before using it to find area rules and focused tests.
+To leave a machine you control on volunteer jobs, use
+[Set-and-forget volunteer compute (Autopilot)](#set-and-forget-volunteer-compute-autopilot).
 
 ## 60-Second Volunteer Quickstart
 
@@ -141,6 +143,98 @@ make lint                    # defensive-coding gates; must be clean
 Before editing, run `build/bin/z23 code guide <paths>` for the paths you plan
 to change. Never run the full test binary directly. Maintainers' hosts route heavy work through a build
 scheduler (`devbuild`); volunteers run `make` directly.
+
+## Set-and-forget volunteer compute (Autopilot)
+
+Leave one machine you control on the volunteer loop. You pin the maintainer
+keys you trust. The machine takes a job, checks it locally, and publishes a
+bundle only after that check passes. The protocol, the safety rails, and the
+live reads are in
+[Volunteer autopilot](../docs/agent/VOLUNTEER_AUTOPILOT.md):
+`GET /api/v1/contrib/leaderboard`, `GET /api/v1/contrib/me`,
+`GET /api/v1/contrib/jobs`, and `GET /api/v1/events`
+(`event: contrib_verdict`).
+
+<!-- claim: symbol-present /api/v1/contrib/leaderboard engine/composition/src/boot_agent_rest_contrib_stats.c # public rank list -->
+<!-- claim: symbol-present /api/v1/contrib/me engine/composition/src/boot_agent_rest_contrib_stats.c # one contributor -->
+<!-- claim: symbol-present /api/v1/contrib/jobs engine/composition/src/boot_agent_rest_contrib_jobs.c # open contribution jobs -->
+<!-- claim: symbol-present /api/v1/events engine/controllers/src/api_controller_service_catalog.c # server-sent events -->
+<!-- claim: symbol-present contrib_verdict engine/composition/src/boot_agent_rest_events.c # contribution decision event -->
+
+1. **Probe the host.** `fleet.contrib.probe` reports the OS, logical CPU
+   count, RAM, free disk, `git`, `make`, and a C compiler when `cc`, `gcc`,
+   or `clang` resolves. It also looks up seven drivers on `PATH`: `codex`,
+   `claude`, `grok`, `opencode`, `agy`, `ollama`, and `custom`. Omit
+   `versions` and the probe spawns nothing. It recommends
+   `patch-only-offload` when logical cores are under 8, available RAM is
+   under 8192 MiB, or no compiler resolves. Otherwise it recommends
+   `full-local`.
+
+   ```bash
+   build/bin/z23 contrib probe
+   ```
+
+<!-- claim: symbol-present fleet.contrib.probe engine/composition/commands/fleet.def # host probe command -->
+<!-- claim: symbol-present zcl_contrib_recommend_mode tools/command/native_contrib_probe.h # offload under 8 cores or 8192 MiB -->
+<!-- claim: symbol-present zcl_contrib_driver_id_at tools/command/native_contrib_driver.c # seven driver ids -->
+
+2. **Write the private policy once.** `fleet.contrib.init` calls the same
+   zero-subprocess probe when `mode` or `driver` is omitted. It stores
+   `patch-only-offload` or `full-local`, and it stores the preferred
+   installed driver, or `codex` when none is installed. The file is mode
+   `0600`. Pass `force` only when replacing an existing policy. `<name>` is
+   1 to 32 of `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-`. `<64-hex>` is 64
+   lowercase hex characters. Omitting `areas` allows
+   `crypto-tests`, `codecs-parsers`, and `docs-claims`.
+
+   ```bash
+   build/bin/z23 contrib init --handle=<name> --pinned_maintainer=<64-hex>
+   ```
+
+   When `out` is omitted, the policy path is
+   `$HOME/.config/z23/contrib-worker.json`. The reply field `next_steps`
+   names `z23 contrib next --config=<policy>` for one pick.
+
+<!-- claim: symbol-present fleet.contrib.init engine/composition/commands/fleet.def # private worker policy -->
+<!-- claim: symbol-present zcl_contrib_probe_host tools/command/native_contrib_probe.h # zero-subprocess host probe -->
+<!-- claim: symbol-present crypto-tests,codecs-parsers,docs-claims tools/command/native_contrib_init_spec.c # default init areas -->
+<!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
+<!-- claim: symbol-present 0600 platform/modules/platform/src/private_file.c # owner-only create mode -->
+
+3. **Dry-run the autopilot, then leave it running.** `fleet.contrib.autopilot`
+   ticks one pinned worker from the policy and an offline board file.
+   `config`, `board_file`, `repo_root`, and `claimant_pubkey` are required.
+   `claimant_pubkey` is 64 lowercase hex characters. `--dry_run=true` still
+   records local status. It does not start the driver and it does not write
+   a bundle. Omit `--dry_run` for a live tick.
+
+   ```bash
+   build/bin/z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex> --dry_run=true
+   build/bin/z23 contrib autopilot --config=<policy> --board_file=<board.json> --repo_root=. --claimant_pubkey=<64-hex>
+   ```
+
+<!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
+<!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
+
+4. **Read the scorecard, or stop the loop.** `fleet.contrib.me` reads local
+   telemetry, the pause sentinel, and optional verdicts, and writes nothing.
+   `fleet.contrib.stats` ranks landed commits from one local verdicts file
+   and writes nothing. `fleet.contrib.pause` writes the pause sentinel. The
+   default drains the current card. `--immediate=true` stops at once.
+   `fleet.contrib.resume` removes a regular pause sentinel.
+
+   ```bash
+   build/bin/z23 contrib me
+   build/bin/z23 contrib stats
+   build/bin/z23 contrib pause
+   build/bin/z23 contrib pause --immediate=true
+   build/bin/z23 contrib resume
+   ```
+
+<!-- claim: symbol-present fleet.contrib.me engine/composition/commands/fleet.def # live volunteer scorecard -->
+<!-- claim: symbol-present fleet.contrib.stats engine/composition/commands/fleet.def # landed-commit rank -->
+<!-- claim: symbol-present fleet.contrib.pause engine/composition/commands/fleet.def # pause sentinel -->
+<!-- claim: symbol-present fleet.contrib.resume engine/composition/commands/fleet.def # clear pause sentinel -->
 
 ## Local cookie-free Agent REST API
 
