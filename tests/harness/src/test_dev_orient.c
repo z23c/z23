@@ -8,6 +8,7 @@
  * fixture facts tree and asserts a row whose anchor no longer exists FAILS.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

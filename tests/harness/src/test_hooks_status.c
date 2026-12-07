@@ -2,6 +2,7 @@
  *
  * Drives zcl_hooks_status against private git fixtures. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "hooks_status.h"

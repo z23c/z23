@@ -7,6 +7,7 @@
  * re-derivation driver is out of scope (it is the deferred integration); these
  * tests drive the decision + flip logic with a synthetic seam. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "core/uint256.h"
 

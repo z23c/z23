@@ -6,6 +6,7 @@
  * stored rows are signed board notes. The head tests use signed records in
  * isolated state directories. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "base/hex.h"
 #include "command/native_fleet.h"

@@ -16,6 +16,7 @@
  * The repository sets its identity locally, never signs, and runs with hooks
  * disabled, so it does not depend on the host's git configuration. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

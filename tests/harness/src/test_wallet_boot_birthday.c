@@ -21,6 +21,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "chain/chain.h"

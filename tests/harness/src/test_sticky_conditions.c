@@ -10,6 +10,7 @@
  * complement for the rows that cannot be injected from outside the process
  * (binary clock, mounted tmpfs, forced /proc memory readings). */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "conditions/clock_skew_reconcile.h"
