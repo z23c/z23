@@ -909,6 +909,48 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
+ZCL_COMMAND_BRANCH("core.wallet.db", "core.wallet",
+                   "Standalone wallet.db extraction and parity verification",
+                   ZCL_COMMAND_LAYER_CORE)
+ZCL_COMMAND_READY_COMMAND(
+    "core.wallet.db.extract", "core.wallet.db", "wallet.db.extract",
+    "Extract a standalone wallet.db from node.db",
+    "Copies wallet tables and wallet-scoped node_state rows from an "
+    "existing node.db into a new wallet.db. node.db is opened read-only "
+    "and never modified. An existing wallet.db is refused. rows_copied "
+    "counts every copied row, including state rows; tables_extracted "
+    "counts wallet tables and omits the state marker. verify defaults "
+    "to true: a parity mismatch deletes the new wallet.db.", 0,
+    "wallet,db,extract,offline,parity",
+    "zcl.wallet_db_extract.input.v1", "zcl.wallet_db_extract.v1",
+    "datadir,node_db,wallet_db,verify", "",
+    "z23 wallet db extract --input='{\"datadir\":\"$HOME/.zclassic-c23\"}'",
+    ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_WALLET, ZCL_COMMAND_SCOPE_OFFLINE_COPY,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_WALLET_REQUEST, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_core_wallet_db_extract)
+ZCL_COMMAND_READY_READ(
+    "core.wallet.db.verify", "core.wallet.db", "wallet.db.verify",
+    "Verify wallet.db parity against node.db",
+    "Opens both node.db and wallet.db read-only and checks SHA3-256 "
+    "parity. rows_checked counts every compared row, including state "
+    "rows; tables_checked counts wallet tables and omits the state "
+    "marker. A mismatch returns WALLET_DB_PARITY_MISMATCH and writes "
+    "nothing.", 0,
+    "wallet,db,verify,offline,parity",
+    "zcl.wallet_db_verify.input.v1", "zcl.wallet_db_verify.v1",
+    "datadir,node_db,wallet_db", "",
+    "z23 wallet db verify --input='{\"datadir\":\"$HOME/.zclassic-c23\"}'",
+    ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_OFFLINE_COPY,
+    ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_WALLET_REQUEST, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_core_wallet_db_verify)
 ZCL_COMMAND_READY_READ(
     "core.wallet.summary", "core.wallet", "",
     "Spendable, pending and public funds with sync state",

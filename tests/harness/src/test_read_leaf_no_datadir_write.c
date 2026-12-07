@@ -164,6 +164,11 @@ static const struct rlw_leaf g_rlw_leaves[] = {
     { "core.wallet.recovery.status",
       zcl_native_handle_wallet_recovery_status,
       NULL, NULL,               NULL, NULL, NULL },
+    /* Read-only wallet.db parity verifier: opens node.db and wallet.db
+     * strictly SQLITE_OPEN_READONLY and leaves the datadir untouched. */
+    { "core.wallet.db.verify",
+      zcl_native_handle_core_wallet_db_verify,
+      NULL, NULL,               NULL, NULL, NULL },
     /* Fleet roster reads pairing and observation projections through
      * zcl_native_node_db_require_readonly(), so a copied datadir hashes
      * the same afterwards. */

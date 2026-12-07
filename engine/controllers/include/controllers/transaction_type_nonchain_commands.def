@@ -27,6 +27,8 @@ TX_NONCHAIN_COMMAND("core.wallet.backup.now", "wallet_backup",
     "Writes an encrypted local wallet backup; it creates no chain transaction.")
 TX_NONCHAIN_COMMAND("core.wallet.backup.decrypt", "wallet_backup",
     "Decrypts an owner-selected wallet backup locally; it creates no chain transaction.")
+TX_NONCHAIN_COMMAND("core.wallet.db.extract", "wallet_backup",
+    "Extracts local wallet tables into a standalone 0600 wallet.db; it creates no chain transaction.")
 TX_NONCHAIN_COMMAND("core.wallet.restore", "wallet_recovery",
     "Restores local wallet state from a backup; it does not broadcast during restore.")
 TX_NONCHAIN_COMMAND("core.wallet.recovery.restore", "wallet_recovery",

@@ -351,7 +351,21 @@
                    "desired count of open needs") }, \
     { "dev.fleet.contrib.feed", \
       ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
-                   "unix seconds used as the feeder clock") }
+                   "unix seconds used as the feeder clock") }, \
+    /* core.wallet.db: offline extract and parity paths. verify is a
+     * bool only on extract; absent means re-verify and unlink. */ \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(datadir, 1, 495), \
+                   "datadir holding node.db and wallet.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(node_db, 1, 495), \
+                   "path of the source node.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(wallet_db, 1, 495), \
+                   "path of the standalone wallet.db") }, \
+    { "core.wallet.db.extract", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
+                   "re-verify parity after extract and remove a mismatch") }
 
 /* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
  * in command_registry_input_types.c, after this file ends. */
