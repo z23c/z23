@@ -1,30 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: fail-closed scan of an offline contribution board. */
+ * Purpose: fail-closed scan of an offline board or a live list envelope. */
 #include "native_contrib_next_priv.h"
 
 #include <string.h>
 
 enum { CN_CLAIMS_MAX = 32 };
-
-static bool cn_kind(const char *kind)
-{
-    if (strcmp(kind, "need") == 0) return true;
-    if (strcmp(kind, "claim") == 0) return true;
-    if (strcmp(kind, "result") == 0) return true;
-    return false;
-}
-
-static bool cn_ref_of(const struct json_value *obj, const char **ref)
-{
-    const struct json_value *value = json_get(obj, "ref");
-    if (!value) {
-        *ref = "";
-        return true;
-    }
-    if (value->type != JSON_STR || !value->val.s) return false;
-    *ref = value->val.s;
-    return true;
-}
 
 static bool cn_one_post(const struct json_value *obj, struct cn_post *out)
 {
@@ -51,8 +31,8 @@ static bool cn_one_post(const struct json_value *obj, struct cn_post *out)
     return true;
 }
 
-bool zcl_contrib_next_posts(const struct json_value *doc, struct cn_post *out,
-                     size_t cap, size_t *n_out, int64_t *now)
+static bool cn_offline_posts(const struct json_value *doc, struct cn_post *out,
+                             size_t cap, size_t *n_out, int64_t *now)
 {
     const struct json_value *now_v, *posts;
     size_t i, count;
@@ -68,6 +48,25 @@ bool zcl_contrib_next_posts(const struct json_value *doc, struct cn_post *out,
     *n_out = count;
     *now = now_v->val.i;
     return true;
+}
+
+static bool cn_posts_ready(const struct json_value *doc, struct cn_post *out,
+                           size_t *n_out, int64_t *now,
+                           const struct json_value *bodies)
+{
+    if (!doc || doc->type != JSON_OBJ || !out || !n_out || !now) return false;
+    return bodies && bodies->type == JSON_ARR;
+}
+
+bool zcl_contrib_next_posts(const struct json_value *doc, struct cn_post *out,
+                            size_t cap, size_t *n_out, int64_t *now,
+                            struct json_value *text_bodies)
+{
+    if (!cn_posts_ready(doc, out, n_out, now, text_bodies)) return false;
+    if (zcl_contrib_next_is_live(doc))
+        return zcl_contrib_next_live_posts(doc, out, cap, n_out, now,
+                                            text_bodies);
+    return cn_offline_posts(doc, out, cap, n_out, now);
 }
 
 static bool cn_pinned(const struct zcl_contrib_worker_policy *policy,

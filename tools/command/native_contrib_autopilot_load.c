@@ -288,6 +288,7 @@ int apc_load_board(struct zcl_command_reply *reply, const char *path,
 {
     char *raw;
     struct json_value doc;
+    struct json_value bodies;
     struct cn_post posts[ZCL_CONTRIB_NEXT_POSTS_MAX];
     size_t n = 0;
     int64_t board_now = 0;
@@ -296,10 +297,16 @@ int apc_load_board(struct zcl_command_reply *reply, const char *path,
     if (!raw) return 0;
     if (!zcl_contrib_init_read(path, raw, APC_BOARD_CAP, &n, false)) return 0;
     json_init(&doc);
+    json_init(&bodies);
+    json_set_array(&bodies);
+    /* board_now == 0 is a live envelope with no clock. Lease time stays the
+     * command now (or the wall clock the command already resolved). */
     if (json_read(&doc, raw, n) &&
         zcl_contrib_next_posts(&doc, posts, ZCL_CONTRIB_NEXT_POSTS_MAX, &n,
-                               &board_now))
+                               &board_now, &bodies) &&
+        board_now >= 0)
         ok = apc_board_keep(reply, posts, n, out, count);
+    json_free(&bodies);
     json_free(&doc);
     return ok;
 }

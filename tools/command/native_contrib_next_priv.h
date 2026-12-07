@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 enum { ZCL_CONTRIB_NEXT_POSTS_MAX = 128 };
 
@@ -53,8 +54,38 @@ static inline bool cn_req(const struct json_value *value, const char **out)
     return true;
 }
 
+static inline bool cn_kind(const char *kind)
+{
+    if (strcmp(kind, "need") == 0) return true;
+    if (strcmp(kind, "claim") == 0) return true;
+    if (strcmp(kind, "result") == 0) return true;
+    return false;
+}
+
+static inline bool cn_ref_of(const struct json_value *obj, const char **ref)
+{
+    const struct json_value *value = json_get(obj, "ref");
+    if (!value) {
+        *ref = "";
+        return true;
+    }
+    if (value->type != JSON_STR || !value->val.s) return false;
+    *ref = value->val.s;
+    return true;
+}
+
+/* text_bodies is a caller-owned JSON array. Parsed live "text" objects are
+ * copied into it and cn_post.body may point at those children until the
+ * caller json_frees text_bodies. Free it on every path once posts are unused.
+ * Offline snapshots leave the array empty. A live envelope with no positive
+ * "now" sets *now to 0; an offline snapshot with now <= 0 still fails. */
 bool zcl_contrib_next_posts(const struct json_value *doc, struct cn_post *out,
-                            size_t cap, size_t *n_out, int64_t *now);
+                            size_t cap, size_t *n_out, int64_t *now,
+                            struct json_value *text_bodies);
+bool zcl_contrib_next_is_live(const struct json_value *doc);
+bool zcl_contrib_next_live_posts(const struct json_value *doc,
+                                 struct cn_post *out, size_t cap, size_t *n_out,
+                                 int64_t *now, struct json_value *text_bodies);
 int zcl_contrib_next_scan(struct zcl_command_reply *reply,
                           const struct zcl_contrib_worker_policy *policy,
                           const struct cn_post *posts, size_t n, int64_t now,

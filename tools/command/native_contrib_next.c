@@ -4,6 +4,8 @@
 #include "native_contrib_next_priv.h"
 #include "native_command.h"
 
+#include "platform/clock.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -255,12 +257,31 @@ static bool cn_board(struct zcl_command_reply *reply, const char *path,
     return json_read(doc, raw, n);
 }
 
+static void cn_release(struct json_value *board, struct json_value *bodies)
+{
+    json_free(bodies);
+    json_free(board);
+}
+
+/* Offline boards already failed closed when now <= 0. A live envelope may
+ * report no clock; expiry and leases then use the wall clock. */
+static bool cn_resolve_now(int64_t *now)
+{
+    int64_t ms;
+    if (*now > 0) return true;
+    ms = clock_now_wall_ms();
+    if (ms < 1000) return false;
+    *now = ms / 1000;
+    return *now > 0;
+}
+
 void zcl_native_handle_fleet_contrib_next(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     struct cn_args args;
     struct zcl_contrib_worker_policy policy;
     struct json_value board;
+    struct json_value bodies;
     struct cn_post posts[ZCL_CONTRIB_NEXT_POSTS_MAX];
     struct cn_counts counts;
     struct cn_pick pick;
@@ -284,17 +305,20 @@ void zcl_native_handle_fleet_contrib_next(
         return;
     }
     json_init(&board);
+    json_init(&bodies);
+    json_set_array(&bodies);
     if (!cn_board(reply, args.board, &board) ||
         !zcl_contrib_next_posts(&board, posts, ZCL_CONTRIB_NEXT_POSTS_MAX, &n,
-                                &now)) {
-        json_free(&board);
+                                &now, &bodies) ||
+        !cn_resolve_now(&now)) {
+        cn_release(&board, &bodies);
         cn_fail(reply, "BAD_BOARD");
         return;
     }
     memset(&pick, 0, sizeof pick);
     if (zcl_contrib_next_scan(reply, &policy, posts, n, now, args.claimant,
                               &counts, &pick) < 0) {
-        json_free(&board);
+        cn_release(&board, &bodies);
         cn_fail(reply, "BAD_BOARD");
         return;
     }
@@ -303,6 +327,6 @@ void zcl_native_handle_fleet_contrib_next(
     else
         code = cn_reply_miss(reply, "no_matching_open_jobs", &counts) ? NULL
                                                                       : "BAD_BOARD";
-    json_free(&board);
+    cn_release(&board, &bodies);
     if (code) cn_fail(reply, code);
 }
