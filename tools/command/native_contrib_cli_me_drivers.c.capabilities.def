@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_cli_me_drivers.c", CAP_NONE, "Aggregates caller-owned telemetry events into the contrib me drivers array. No file or clock access.")

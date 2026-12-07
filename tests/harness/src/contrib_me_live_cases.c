@@ -2,10 +2,12 @@
  * Autopilot outcomes and live status.json for fleet.contrib.me.
  * Fixtures stay under test-tmp. */
 #include "command/native_contrib_cli.h"
+#include "command/native_contrib_cli_priv.h"
 #include "command/native_contrib_telemetry.h"
 #include "json/json.h"
 #include <errno.h>
 #include "test/windows_compat.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,8 +82,8 @@ static void key_fill(char *dst, char c)
     dst[64] = '\0';
 }
 
-static int put_ev(const char *path, int64_t ts, const char *outcome,
-                  int64_t tokens, int64_t elapsed)
+static int put_ev(const char *path, int64_t ts, const char *driver,
+                  const char *outcome, int64_t tokens, int64_t elapsed)
 {
     struct zcl_contrib_telemetry_event ev;
     memset(&ev, 0, sizeof ev);
@@ -90,7 +92,7 @@ static int put_ev(const char *path, int64_t ts, const char *outcome,
     snprintf(ev.outcome, sizeof ev.outcome, "%s", outcome);
     snprintf(ev.card_id, sizeof ev.card_id, "card");
     snprintf(ev.area, sizeof ev.area, "cli");
-    snprintf(ev.driver, sizeof ev.driver, "grok");
+    snprintf(ev.driver, sizeof ev.driver, "%s", driver);
     ev.turnaround_s = 1;
     ev.tokens_used = tokens;
     ev.elapsed_s = elapsed;
@@ -143,10 +145,10 @@ static void case_outcomes(void)
     const char *card;
     int64_t now = (int64_t)time(NULL);
     CK("out-dir", tmpdir(dir, sizeof dir) && join2(tel, sizeof tel, dir, "telemetry.jsonl"));
-    CK("out-old", put_ev(tel, now - 90000, "submitted", 999, 60));
-    CK("out-sub", put_ev(tel, now - 30, "submitted", 10, 60));
-    CK("out-fail", put_ev(tel, now - 20, "local_fail", 20, 60));
-    CK("out-yield", put_ev(tel, now - 10, "yielded", 30, 60));
+    CK("out-old", put_ev(tel, now - 90000, "grok", "submitted", 999, 60));
+    CK("out-sub", put_ev(tel, now - 30, "grok", "submitted", 10, 60));
+    CK("out-fail", put_ev(tel, now - 20, "grok", "local_fail", 20, 60));
+    CK("out-yield", put_ev(tel, now - 10, "grok", "yielded", 30, 60));
     CK("out-call", call_me(dir, NULL, NULL, &reply));
     data = &reply.data;
     card = jstr(data, "scorecard_ascii");
@@ -266,6 +268,141 @@ static void case_status_link(void)
 #endif
 }
 
+static int row_is(const struct json_value *row, const char *driver,
+                 int64_t runs, int64_t suc, int64_t failed, int64_t yielded,
+                 int64_t tokens, int64_t elapsed)
+{
+    return row && strcmp(jstr(row, "driver"), driver) == 0 &&
+           jint(row, "runs") == runs && jint(row, "succeeded") == suc &&
+           jint(row, "failed") == failed && jint(row, "yielded") == yielded &&
+           jint(row, "tokens") == tokens && jint(row, "elapsed_s") == elapsed;
+}
+
+static void case_drivers_empty(void)
+{
+    char dir[64];
+    struct zcl_command_reply reply;
+    const struct json_value *drivers;
+    CK("drv0-dir", tmpdir(dir, sizeof dir));
+    CK("drv0-call", call_me(dir, NULL, NULL, &reply));
+    drivers = json_get(&reply.data, "drivers");
+    CK("drv0-arr", passed(&reply) && drivers && drivers->type == JSON_ARR &&
+                      drivers->num_children == 0);
+    zcl_command_reply_free(&reply);
+}
+
+static void case_drivers_mix(void)
+{
+    static const struct {
+        const char *driver, *outcome;
+        int64_t tokens, elapsed;
+    } mix[] = {
+        {"grok", "submitted", 10, 5},
+        {"grok", "landed", 20, 7},
+        {"grok", "local_fail", 3, 2},
+        {"grok", "yielded", 1, 1},
+        {"opencode", "submitted", 8, 4},
+        {"opencode", "submitted", 8, 4},
+        {"opencode", "rejected", 2, 3},
+        {"codex", "landed", 100, 50},
+        {"codex", "local_fail", 1, 1},
+        {"codex", "yielded", 1, 1},
+        {"zed", "submitted", 6, 6},
+        {"amy", "submitted", 5, 5},
+        {"", "submitted", 999, 999}
+    };
+    char dir[64], tel[96];
+    struct zcl_command_reply reply;
+    const struct json_value *drivers;
+    int64_t now = (int64_t)time(NULL);
+    size_t i;
+    CK("mix-dir", tmpdir(dir, sizeof dir) &&
+                     join2(tel, sizeof tel, dir, "telemetry.jsonl"));
+    for (i = 0; i < sizeof mix / sizeof mix[0]; i++)
+        CK("mix-put", put_ev(tel, now - 40, mix[i].driver, mix[i].outcome,
+                             mix[i].tokens, mix[i].elapsed));
+    CK("mix-call", call_me(dir, NULL, NULL, &reply));
+    drivers = json_get(&reply.data, "drivers");
+    CK("mix-n", passed(&reply) && drivers && drivers->type == JSON_ARR &&
+                   drivers->num_children == 5);
+    CK("mix-grok", row_is(json_at(drivers, 0), "grok", 4, 2, 1, 1, 34, 15));
+    CK("mix-open", row_is(json_at(drivers, 1), "opencode", 3, 2, 1, 0, 18, 11));
+    CK("mix-codex", row_is(json_at(drivers, 2), "codex", 3, 1, 1, 1, 102, 52));
+    CK("mix-amy", row_is(json_at(drivers, 3), "amy", 1, 1, 0, 0, 5, 5));
+    CK("mix-zed", row_is(json_at(drivers, 4), "zed", 1, 1, 0, 0, 6, 6));
+    zcl_command_reply_free(&reply);
+}
+
+static void fill_ev(struct zcl_contrib_telemetry_event *ev, const char *driver,
+                    const char *outcome, int64_t tokens, int64_t elapsed)
+{
+    memset(ev, 0, sizeof *ev);
+    ev->ts_unix = 1;
+    ev->state = ZCL_CFSM_DONE;
+    snprintf(ev->outcome, sizeof ev->outcome, "%s", outcome);
+    snprintf(ev->driver, sizeof ev->driver, "%s", driver);
+    ev->tokens_used = tokens;
+    ev->elapsed_s = elapsed;
+}
+
+static void case_drivers_skip(void)
+{
+    struct zcl_contrib_telemetry_event ev[6];
+    struct json_value data;
+    const struct json_value *drivers;
+    fill_ev(&ev[0], "grok", "submitted", -5, -3);
+    ev[0].driver[0] = '\n';
+    fill_ev(&ev[1], "", "landed", 9, 9);
+    fill_ev(&ev[2], "grok", "local_fail", -4, 8);
+    fill_ev(&ev[3], "grok", "yielded", 2, -1);
+    fill_ev(&ev[4], "grok", "submitted", INT64_MAX, 1);
+    fill_ev(&ev[5], "grok", "net_err", 4, 0);
+    ev[5].driver[0] = 0x7f;
+    json_init(&data);
+    json_set_object(&data);
+    CK("skip-emit", ccl_me_emit_drivers(&data, ev, 6));
+    drivers = json_get(&data, "drivers");
+    CK("skip-row", drivers && drivers->num_children == 1 &&
+                      row_is(json_at(drivers, 0), "grok", 3, 1, 1, 1,
+                             INT64_MAX, 9));
+    json_free(&data);
+    json_init(&data);
+    json_set_object(&data);
+    CK("skip-nil", ccl_me_emit_drivers(&data, NULL, 4));
+    drivers = json_get(&data, "drivers");
+    CK("skip-empty", drivers && drivers->type == JSON_ARR &&
+                        drivers->num_children == 0);
+    json_free(&data);
+}
+
+static void case_drivers_cap(void)
+{
+    struct zcl_contrib_telemetry_event ev[18];
+    struct json_value data;
+    const struct json_value *drivers;
+    char name[16];
+    int i;
+    int seen = 0;
+    for (i = 0; i < 17; i++) {
+        snprintf(name, sizeof name, "d%02d", i);
+        fill_ev(&ev[i], name, "submitted", 1, 1);
+    }
+    fill_ev(&ev[17], "d00", "landed", 3, 2);
+    json_init(&data);
+    json_set_object(&data);
+    CK("cap-emit", ccl_me_emit_drivers(&data, ev, 18));
+    drivers = json_get(&data, "drivers");
+    CK("cap-n", drivers && drivers->num_children == 16);
+    CK("cap-top", row_is(json_at(drivers, 0), "d00", 2, 2, 0, 0, 4, 3));
+    if (drivers) {
+        for (i = 0; i < (int)drivers->num_children; i++)
+            if (strcmp(jstr(json_at(drivers, (size_t)i), "driver"), "d16") == 0)
+                seen = 1;
+    }
+    CK("cap-drop", seen == 0);
+    json_free(&data);
+}
+
 int contrib_me_live_cases(void)
 {
     g_fail = 0;
@@ -274,6 +411,10 @@ int contrib_me_live_cases(void)
     case_explicit();
     case_bad_status();
     case_status_link();
+    case_drivers_empty();
+    case_drivers_mix();
+    case_drivers_skip();
+    case_drivers_cap();
     if (g_fail) printf("contrib_me_live: FAIL (%d)\n", g_fail);
     else printf("contrib_me_live: OK (0)\n");
     return g_fail;

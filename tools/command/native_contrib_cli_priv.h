@@ -36,4 +36,10 @@ int ccl_me_live_apply(struct zcl_command_reply *reply, const char *dir,
                       struct zcl_contrib_live_status *st, int paused,
                       int have_key, int have_handle);
 
+/* Aggregate ev[0..n_ev) into data["drivers"]. Always emits an array.
+ * Returns 0 on refusal. Temporary JSON values are released on every path. */
+int ccl_me_emit_drivers(struct json_value *data,
+                        const struct zcl_contrib_telemetry_event *ev,
+                        size_t n_ev);
+
 #endif

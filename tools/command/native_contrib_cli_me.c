@@ -423,6 +423,7 @@ static int me_publish(struct zcl_command_reply *reply, const struct ccl_me_pack 
     if (!me_emit_counts(data, &p->st)) return 0;
     if (!me_emit_live(data, &p->st)) return 0;
     if (!me_emit_budget(data, &p->verdict)) return 0;
+    if (!ccl_me_emit_drivers(data, p->ev, p->n_ev)) return 0;
     return json_push_kv_str(data, "scorecard_ascii", p->card);
 }
 
