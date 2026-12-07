@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_brief.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated test-tmp fixtures for the context brief packer, including a refused symlink. Never a live datadir.")
