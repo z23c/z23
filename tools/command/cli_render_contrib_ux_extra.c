@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Purpose: human card for zcl.contrib_autopilot.v1 and the init next_steps
- * list. Untrusted strings go through zcl_cli_ux_san. No filesystem, clock,
- * or process reach.
+ * Purpose: human card for zcl.contrib_autopilot.v1, the me live-status
+ * line, and the init next_steps list. Untrusted strings go through
+ * zcl_cli_ux_san. No filesystem, clock, or process reach.
  */
 
 #include "command/cli_render_contrib_ux_extra.h"
@@ -147,6 +147,60 @@ void zcl_cli_ux_render_init_next(struct buf *b, const struct json_value *doc)
         zcl_cli_ux_san(b, json_get_str(json_at(steps, i)), 0);
         buf_printf(b, "\n");
     }
+}
+
+static void ux_live_field(struct buf *b, int *seen, const char *key,
+                          const char *text)
+{
+    if (!text[0])
+        return;
+    buf_printf(b, "%s%s=", *seen ? "  " : " ", key);
+    zcl_cli_ux_san(b, text, 0);
+    *seen = 1;
+}
+
+static void ux_live_count(struct buf *b, int *seen, const char *key,
+                          int64_t val)
+{
+    if (val <= 0)
+        return;
+    buf_printf(b, "%s%s=%lld", *seen ? "  " : " ", key, (long long)val);
+    *seen = 1;
+}
+
+static int ux_live_on(const struct json_value *d)
+{
+    if (json_get_str(json_get(d, "fsm_state"))[0])
+        return 1;
+    if (json_get_str(json_get(d, "driver"))[0])
+        return 1;
+    if (json_get_str(json_get(d, "compute_mode"))[0])
+        return 1;
+    if (json_get_str(json_get(d, "active_card_id"))[0])
+        return 1;
+    if (json_get_int(json_get(d, "preflight_caught_total")) > 0)
+        return 1;
+    return json_get_int(json_get(d, "consecutive_local_fails")) > 0;
+}
+
+void zcl_cli_ux_render_me_live(struct buf *b, const struct json_value *doc)
+{
+    int seen = 0;
+    if (!ux_live_on(doc))
+        return;
+    buf_printf(b, "Live:");
+    ux_live_field(b, &seen, "state",
+                  json_get_str(json_get(doc, "fsm_state")));
+    ux_live_field(b, &seen, "driver", json_get_str(json_get(doc, "driver")));
+    ux_live_field(b, &seen, "mode",
+                  json_get_str(json_get(doc, "compute_mode")));
+    ux_live_field(b, &seen, "card",
+                  json_get_str(json_get(doc, "active_card_id")));
+    ux_live_count(b, &seen, "preflight",
+                  json_get_int(json_get(doc, "preflight_caught_total")));
+    ux_live_count(b, &seen, "fails",
+                  json_get_int(json_get(doc, "consecutive_local_fails")));
+    buf_printf(b, "\n");
 }
 
 void zcl_cli_ux_render_autopilot(struct buf *b, const struct json_value *doc)

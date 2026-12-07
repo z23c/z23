@@ -35,12 +35,32 @@ static const char k_me[] =
     "\"paused\":true,\"pause_reason\":\"lunch\\u001b\","
     "\"cooldown_s\":15,\"reason\":\"jobs_per_day\"}";
 
+static const char k_me_budget[] =
+    "{\"schema\":\"zcl.contrib_me.v1\",\"budget\":{\"allowed\":false,"
+    "\"cooldown_s\":120,\"reason\":\"jobs_per_day\","
+    "\"engage_circuit_breaker\":true}}";
+
+static const char k_me_live[] =
+    "{\"schema\":\"zcl.contrib_me.v1\",\"fsm_state\":\"executing\\u001b[2J\","
+    "\"driver\":\"grok\\u0001\",\"compute_mode\":\"full-local\","
+    "\"active_card_id\":\"hv-abc\"}";
+
+static const char k_me_counts[] =
+    "{\"schema\":\"zcl.contrib_me.v1\",\"preflight_caught_total\":2,"
+    "\"consecutive_local_fails\":1}";
+
 static const char k_init[] =
     "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
     "\"mode\":\"patch-only-offload\",\"driver\":\"codex\","
     "\"config_path\":\"/var/z23/worker.json\","
     "\"systemd_unit_path\":\"/var/z23/unit.service\","
     "\"areas\":[\"wallet\",\"docs\"]}";
+
+static const char k_init_timer[] =
+    "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\",\"mode\":\"auto\","
+    "\"driver\":\"grok\",\"config_path\":\"/var/z23/worker.json\","
+    "\"systemd_unit_path\":\"/var/z23/unit.service\","
+    "\"systemd_timer_path\":\"/var/z23/unit.timer\",\"areas\":[\"engine\"]}";
 
 static const char k_init_bare[] =
     "{\"schema\":\"zcl.contrib_init.v1\",\"handle\":\"ada\","
@@ -201,9 +221,24 @@ static int ux_case_me(void)
         ASSERT(strstr(out, "Status: PAUSED (lunch?)\n") != NULL);
         ASSERT(strstr(out, "Budget: cooldown 15s (jobs_per_day)\n") != NULL);
         ASSERT(strstr(out, "Tip: z23 contrib pause | z23 contrib resume | z23 contrib stats\n") != NULL);
+        ASSERT(strstr(out, "Live:") == NULL);
+        ASSERT(strstr(out, "[circuit breaker]") == NULL);
         n = ux_show("{\"schema\":\"zcl.contrib_me.v1\"}", 1, out, sizeof out);
         ASSERT(strstr(out, "Tip: z23 contrib pause | z23 contrib resume | z23 contrib stats\n") == out);
         ASSERT(n == strlen(out));
+        ASSERT(ux_show(k_me_budget, 1, out, sizeof out) > 0);
+        ASSERT_STR_EQ(out,
+            "Budget: cooldown 120s (jobs_per_day) [circuit breaker]\n"
+            "Tip: z23 contrib pause | z23 contrib resume | z23 contrib stats\n");
+        ASSERT(ux_show(k_me_live, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT_STR_EQ(out,
+            "Live: state=executing?[2J  driver=grok?  mode=full-local  card=hv-abc\n"
+            "Tip: z23 contrib pause | z23 contrib resume | z23 contrib stats\n");
+        ASSERT(ux_show(k_me_counts, 1, out, sizeof out) > 0);
+        ASSERT_STR_EQ(out,
+            "Live: preflight=2  fails=1\n"
+            "Tip: z23 contrib pause | z23 contrib resume | z23 contrib stats\n");
     } TEST_END
     return failures;
 }
@@ -221,10 +256,12 @@ static int ux_case_init(void)
         ASSERT(strstr(out, "Driver: codex\n") != NULL);
         ASSERT(strstr(out, "Policy: /var/z23/worker.json\n") != NULL);
         ASSERT(strstr(out, "Service: /var/z23/unit.service\n") != NULL);
+        ASSERT(strstr(out, "Timer:") == NULL);
         ASSERT(strstr(out, "Areas: wallet, docs\n") != NULL);
         ASSERT(strstr(out, "Next: z23 contrib probe && z23 contrib me\n") != NULL);
         ASSERT(ux_show(k_init_bare, 1, out, sizeof out) > 0);
         ASSERT(strstr(out, "Service:") == NULL);
+        ASSERT(strstr(out, "Timer:") == NULL);
         ASSERT(strstr(out, "Areas: engine\n") != NULL);
         ASSERT(strstr(out, "Next: z23 contrib probe && z23 contrib me\n") != NULL);
         ASSERT(ux_show(k_init_empty_steps, 1, out, sizeof out) > 0);
@@ -234,6 +271,10 @@ static int ux_case_init(void)
         ASSERT(strstr(out, "Next: z23 contrib autopilot --dry_run=true?[31m\n") != NULL);
         ASSERT(strstr(out, "Next: z23 contrib me\n") != NULL);
         ASSERT(strstr(out, "z23 contrib probe && z23 contrib me") == NULL);
+        ASSERT(ux_show(k_init_timer, 1, out, sizeof out) > 0);
+        ASSERT(!ux_bad_byte(out));
+        ASSERT(strstr(out, "Service: /var/z23/unit.service\n"
+                           "Timer: /var/z23/unit.timer\n") != NULL);
     } TEST_END
     return failures;
 }

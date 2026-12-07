@@ -164,21 +164,28 @@ static void ux_me_pause(struct buf *b, const struct json_value *d)
 
 static void ux_me_cool(struct buf *b, const struct json_value *d)
 {
-    const struct json_value *cd = json_get(d, "cooldown_s");
+    const struct json_value *b_obj = json_get(d, "budget");
+    const struct json_value *src = d;
+    const struct json_value *cd;
     const char *why;
     int64_t n;
+    if (b_obj && b_obj->type == JSON_OBJ)
+        src = b_obj;
+    cd = json_get(src, "cooldown_s");
     if (!cd)
         return;
     n = json_get_int(cd);
     if (n <= 0)
         return;
-    why = json_get_str(json_get(d, "reason"));
+    why = json_get_str(json_get(src, "reason"));
     buf_printf(b, "Budget: cooldown %llds", (long long)n);
     if (why[0]) {
         buf_printf(b, " (");
         ux_san(b, why, 0);
         buf_printf(b, ")");
     }
+    if (json_get_bool(json_get(src, "engage_circuit_breaker")))
+        buf_printf(b, " [circuit breaker]");
     buf_printf(b, "\n");
 }
 
@@ -196,6 +203,7 @@ static void ux_me(struct buf *b, const struct json_value *d)
     ux_me_card(b, json_get_str(json_get(d, "scorecard_ascii")));
     ux_me_pause(b, d);
     ux_me_cool(b, d);
+    zcl_cli_ux_render_me_live(b, d);
     buf_printf(b,
                "Tip: z23 contrib pause | z23 contrib resume | "
                "z23 contrib stats\n");
@@ -204,9 +212,11 @@ static void ux_me(struct buf *b, const struct json_value *d)
 static void ux_init_service(struct buf *b, const struct json_value *d)
 {
     const char *unit = json_get_str(json_get(d, "systemd_unit_path"));
-    if (!unit[0])
-        return;
-    ux_kv(b, "Service: ", "systemd_unit_path", d);
+    const char *timer = json_get_str(json_get(d, "systemd_timer_path"));
+    if (unit[0])
+        ux_kv(b, "Service: ", "systemd_unit_path", d);
+    if (timer[0])
+        ux_kv(b, "Timer: ", "systemd_timer_path", d);
 }
 
 static void ux_init(struct buf *b, const struct json_value *d)
