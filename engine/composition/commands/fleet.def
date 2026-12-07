@@ -1495,3 +1495,21 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_fleet_contrib_resume)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.autopilot", "fleet.contrib", "contrib.autopilot",
+    "Run the contributor autopilot",
+    "Ticks a pinned worker from a local policy and an offline board, then reports the last outcome.",
+    8192,
+    "contrib,autopilot,worker",
+    "zcl.contrib_autopilot.input.v1", "zcl.contrib_autopilot.v1",
+    "config,board_file,repo_root,claimant_pubkey,state_dir,scratch_parent,driver,driver_bin,model,max_ticks,dry_run,now",
+    "config,board_file,repo_root,claimant_pubkey",
+    "z23 contrib autopilot --config=contrib-worker.json --board_file=board.json --repo_root=. --claimant_pubkey=<64-hex>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_autopilot)

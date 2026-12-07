@@ -265,7 +265,43 @@
                    "printable pause reason") }, \
     { "fleet.contrib.resume", \
       ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
-                   "volunteer state directory") }
+                   "volunteer state directory") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 900), \
+                   "private contrib-worker.json path") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(board_file, 1, 900), \
+                   "offline board snapshot path") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 900), \
+                   "local git checkout") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(claimant_pubkey, 64, 64), \
+                   "volunteer pubkey, 64 lowercase hex") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 900), \
+                   "telemetry and bundle directory") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(scratch_parent, 1, 900), \
+                   "parent for detached worktrees") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver, 1, 16), \
+                   "allowlisted driver id override") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver_bin, 1, 900), \
+                   "resolved driver binary override") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(model, 1, 64), \
+                   "model name, never a leading dash") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_ticks, 1, 100), \
+                   "bounded autopilot ticks, default 1") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "select and report without invoking a driver") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
+                   "unix time override for a deterministic tick") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

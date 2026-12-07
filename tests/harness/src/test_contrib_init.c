@@ -410,6 +410,7 @@ static int next_rank(void)
 int test_contrib_init(void)
 {
     extern int contrib_autopilot_cases(void);
+    extern int contrib_autopilot_cli_cases(void);
     return init_create() + init_reject() + next_filter() + next_rank() +
-           contrib_autopilot_cases();
+           contrib_autopilot_cases() + contrib_autopilot_cli_cases();
 }
