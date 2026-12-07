@@ -199,11 +199,15 @@ static bool invite_capability_mask(const struct json_value *in,
 {
     const struct json_value *allow = in ? json_get(in, "allow") : NULL;
     const char *name = allow ? json_get_str(allow) : NULL;
-    if (allow && (!name || strcmp(name, "tunnel") != 0))
-        return invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
+    if (allow && (!name || strcmp(name, "tunnel") != 0)) {
+        (void)invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
+        return false;
+    }
     const struct json_value *drop_value = in ? json_get(in, "drop") : NULL;
-    if (drop_value && drop_value->type != JSON_BOOL)
-        return invite_refuse(out, "INVALID_DROP", "drop must be a boolean.");
+    if (drop_value && drop_value->type != JSON_BOOL) {
+        (void)invite_refuse(out, "INVALID_DROP", "drop must be a boolean.");
+        return false;
+    }
     uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
     if (allow)
         mask |= MESH_PAIRING_CAP_TUNNEL;
@@ -225,9 +229,9 @@ static bool invite_issue(struct boot_svc_ctx *svc, const struct json_value *para
     if (!issuer_endpoint(in ? json_get(in, "endpoint") : NULL, endpoint))
         return invite_refuse(out, "ENDPOINT_REQUIRED",
                              "Supply a reachable numeric or onion endpoint with a port.");
-    uint64_t mask;
+    uint64_t mask = 0;
     if (!invite_capability_mask(in, out, &mask))
-        return false;
+        return true;
     int64_t now = (int64_t)platform_time_wall_time_t();
     uint8_t secret[32], hash[32];
     bool issued = mesh_pairing_owner_invite_create(ndb, nm->identity_pub,
