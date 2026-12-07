@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_harvest_posix_cases.c", CAP_NONE, "In-memory checks of POSIX-guard and windows_compat harvest cards. No filesystem, clock, or process reach")

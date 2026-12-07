@@ -1,0 +1,215 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: POSIX-guard and windows_compat harvest card checks. */
+#include "command/native_dev_contrib_harvest_priv.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int px_scan(const char *path, const char *text, struct zcl_harvest_card *out)
+{
+    struct zcl_hv_acc a;
+    struct zcl_harvest_options o;
+    struct zcl_harvest_card cards[4];
+    memset(&a, 0, sizeof a);
+    memset(&o, 0, sizeof o);
+    memset(cards, 0, sizeof cards);
+    a.cards = cards;
+    a.cap = 4;
+    a.opt = &o;
+    zcl_hv_scan_posix(&a, path, text, strlen(text));
+    if (out && a.n > 0) *out = cards[0];
+    return (int)a.n;
+}
+
+static int px_eq(const char *text, const char *path, int want, const char *sym)
+{
+    struct zcl_harvest_card c;
+    int n = px_scan(path, text, &c);
+    if (n != want) return 1;
+    if (want == 0) return 0;
+    if (!sym || strcmp(c.symbol, sym) != 0) return 1;
+    if (c.signal != ZCL_HARVEST_PORTABILITY_HYGIENE) return 1;
+    return 0;
+}
+
+static int px_fail(int id, const char *text, const char *path, int want,
+                   const char *sym)
+{
+    if (px_eq(text, path, want, sym) == 0) return 0;
+    printf("contrib_harvest_posix_cases: case %d failed\n", id);
+    return 1;
+}
+
+int contrib_harvest_posix_cases(void)
+{
+    int failures = 0;
+    failures += px_fail(1,
+        "#if defined(__linux__)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "linux_defined.c", 0, NULL);
+    failures += px_fail(2,
+        "#ifdef __linux__\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "linux_ifdef.c", 0, NULL);
+    failures += px_fail(3,
+        "#if defined(__unix__)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "unix_defined.c", 0, NULL);
+    failures += px_fail(4,
+        "#ifdef __unix__\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "unix_ifdef.c", 0, NULL);
+    failures += px_fail(5,
+        "#if defined(__APPLE__)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "apple_defined.c", 0, NULL);
+    failures += px_fail(6,
+        "#ifdef __APPLE__\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "apple_ifdef.c", 0, NULL);
+    failures += px_fail(7,
+        "#if defined(__ANDROID__)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "android_defined.c", 0, NULL);
+    failures += px_fail(8,
+        "#ifdef __ANDROID__\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "android_ifdef.c", 0, NULL);
+    failures += px_fail(9,
+        "#if !defined(__linux__)\n"
+        "int stub(void) { return 0; }\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "not_linux_else.c", 0, NULL);
+    failures += px_fail(10,
+        "#ifndef __linux__\n"
+        "int stub(void) { return 0; }\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "ifndef_linux_else.c", 0, NULL);
+    failures += px_fail(11,
+        "#if !defined(__unix__)\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "not_unix_else.c", 0, NULL);
+    failures += px_fail(12,
+        "#ifndef __APPLE__\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "ifndef_apple_else.c", 0, NULL);
+    failures += px_fail(13,
+        "#if !defined(__linux__)\n"
+        "int stub(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "not_linux_body.c", 1, "fork");
+    failures += px_fail(14,
+        "#if defined(__linux__) || defined(_WIN32)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "linux_or_win.c", 1, "fork");
+    failures += px_fail(15,
+        "#if !defined(__linux__) && !defined(__APPLE__)\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "compound_else.c", 1, "fork");
+    failures += px_fail(16,
+        "#if !defined(__linux__) && !defined(__APPLE__)\n"
+        "int f(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "compound_body.c", 1, "fork");
+    failures += px_fail(17,
+        "#include \"test/windows_compat.h\"\n"
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n",
+        "compat_setenv.c", 0, NULL);
+    failures += px_fail(18,
+        "#include \"test/windows_compat.h\"\n"
+        "void f(void) { unsetenv(\"A\"); }\n",
+        "compat_unsetenv.c", 0, NULL);
+    failures += px_fail(19,
+        "#include \"test/windows_compat.h\"\n"
+        "void f(char *t) { mkdtemp(t); }\n",
+        "compat_mkdtemp.c", 0, NULL);
+    failures += px_fail(20,
+        "#include \"test/windows_compat.h\"\n"
+        "void f(char *t) {\n"
+        "    setenv(\"A\", \"B\", 1);\n"
+        "    unsetenv(\"A\");\n"
+        "    mkdtemp(t);\n"
+        "    fork();\n"
+        "}\n",
+        "compat_fork.c", 1, "fork");
+    failures += px_fail(21,
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n",
+        "bare_setenv.c", 1, "setenv");
+    failures += px_fail(22,
+        "void f(void) { unsetenv(\"A\"); }\n",
+        "bare_unsetenv.c", 1, "unsetenv");
+    failures += px_fail(23,
+        "void f(char *t) { mkdtemp(t); }\n",
+        "bare_mkdtemp.c", 1, "mkdtemp");
+    failures += px_fail(24,
+        "void f(void) { fork(); }\n",
+        "bare_fork.c", 1, "fork");
+    failures += px_fail(25,
+        "// #include \"test/windows_compat.h\"\n"
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n",
+        "comment_include.c", 1, "setenv");
+    failures += px_fail(26,
+        "#if defined(__linux__)\n"
+        "#include \"test/windows_compat.h\"\n"
+        "#endif\n"
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n",
+        "guarded_include.c", 1, "setenv");
+    failures += px_fail(27,
+        "#ifndef _WIN32\n"
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n"
+        "#endif\n",
+        "ifndef_win.c", 0, NULL);
+    failures += px_fail(28,
+        "#if !defined(_WIN32)\n"
+        "void f(void) { setenv(\"A\", \"B\", 1); }\n"
+        "#endif\n",
+        "not_win.c", 0, NULL);
+    failures += px_fail(29,
+        "#ifdef _WIN32\n"
+        "#else\n"
+        "void f(void) { fork(); }\n"
+        "#endif\n",
+        "ifdef_win_else.c", 0, NULL);
+    failures += px_fail(30,
+        "#if defined(_WIN32)\n"
+        "void f(void) { fork(); }\n"
+        "#else\n"
+        "void g(void) { setenv(\"A\", \"B\", 1); }\n"
+        "#endif\n",
+        "defined_win_body.c", 1, "fork");
+    failures += px_fail(31,
+        "#if !defined(__linux__)\n"
+        "#if defined(_WIN32)\n"
+        "int w(void) { return 0; }\n"
+        "#else\n"
+        "int o(void) { return 0; }\n"
+        "#endif\n"
+        "#else\n"
+        "int live(void) { fork(); return 0; }\n"
+        "#endif\n",
+        "broker_shape.c", 0, NULL);
+    if (failures)
+        printf("contrib_harvest_posix_cases: %d FAILED\n", failures);
+    else
+        printf("contrib_harvest_posix_cases: all passed\n");
+    return failures;
+}
