@@ -375,6 +375,7 @@ static int t_rank(void)
 int contrib_autopilot_cases(void)
 {
     extern int contrib_autopilot_e2e(void);
+    extern int contrib_autopilot_failover_cases(void);
     return t_bad() + t_pause() + t_breaker() + t_budget() + t_yield() + t_rank() +
-           contrib_autopilot_e2e();
+           contrib_autopilot_e2e() + contrib_autopilot_failover_cases();
 }

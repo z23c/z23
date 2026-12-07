@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: pick a ready driver and the deterministic pinned job for one tick. */
+ * Purpose: pick a ready driver, cool a recent local_fail, and rank one job. */
 #include "command/native_contrib_autopilot_priv.h"
 
 #include "command/native_contrib_driver.h"
@@ -35,27 +35,166 @@ static int ap_probe_pin(struct ap_ctx *c)
     return 1;
 }
 
-static int ap_take_ready(struct ap_ctx *c,
-                         const struct zcl_contrib_probe_result *pr,
-                         const char *id)
+static int ap_driver_ready(const struct zcl_contrib_driver_probe *d)
+{
+    if (!d) return 0;
+    return d->installed && d->auth_ready && d->resolved_path[0];
+}
+
+static const struct zcl_contrib_telemetry_event *
+ap_latest_driver_event(const struct zcl_contrib_telemetry_event *ev, size_t n,
+                       const char *id)
+{
+    const struct zcl_contrib_telemetry_event *best = NULL;
+    size_t i;
+    if (!ev || !id || !id[0]) return NULL;
+    for (i = 0; i < n; i++) {
+        if (strcmp(ev[i].driver, id) != 0) continue;
+        if (!best || ev[i].ts_unix >= best->ts_unix) best = &ev[i];
+    }
+    return best;
+}
+
+static int ap_driver_cooling(const struct zcl_contrib_telemetry_event *ev,
+                             int64_t now)
+{
+    uint64_t age;
+    if (!ev || strcmp(ev->outcome, "local_fail") != 0) return 0;
+    if (ev->ts_unix > now) return 0;
+    age = (uint64_t)now - (uint64_t)ev->ts_unix;
+    return age < (uint64_t)AP_DRIVER_FAILOVER_COOLDOWN_S;
+}
+
+static const struct zcl_contrib_driver_probe *
+ap_driver_row(const struct zcl_contrib_probe_result *pr, const char *id)
 {
     int i;
-    if (!id || !id[0]) return 0;
+    if (!pr || !id || !id[0]) return NULL;
+    for (i = 0; i < pr->driver_count && i < 7; i++) {
+        if (strcmp(pr->drivers[i].id, id) == 0) return &pr->drivers[i];
+    }
+    return NULL;
+}
+
+static int ap_copy_driver(const struct zcl_contrib_driver_probe *d,
+                          char *out_id, size_t id_cap, char *out_bin,
+                          size_t bin_cap)
+{
+    if (!d || !out_id || id_cap < 2 || !out_bin || bin_cap < 2) return 0;
+    if (!d->id[0] || !d->resolved_path[0]) return 0;
+    ap_put(out_id, id_cap, d->id);
+    ap_put(out_bin, bin_cap, d->resolved_path);
+    return 1;
+}
+
+static int ap_pick_override(const struct zcl_contrib_probe_result *pr,
+                            const char *over, char *out_id, size_t id_cap,
+                            char *out_bin, size_t bin_cap)
+{
+    const struct zcl_contrib_driver_probe *d;
+    if (!ap_known_driver(over)) return -1;
+    d = ap_driver_row(pr, over);
+    if (!d || !ap_driver_ready(d)) return 0;
+    return ap_copy_driver(d, out_id, id_cap, out_bin, bin_cap);
+}
+
+static const struct zcl_contrib_driver_probe *
+ap_first_healthy(const struct zcl_contrib_probe_result *pr,
+                 const struct zcl_contrib_telemetry_event *ev, size_t n,
+                 int64_t now)
+{
+    int i;
+    if (!pr) return NULL;
     for (i = 0; i < pr->driver_count && i < 7; i++) {
         const struct zcl_contrib_driver_probe *d = &pr->drivers[i];
-        if (strcmp(d->id, id) != 0) continue;
-        if (!d->installed || !d->auth_ready || !d->resolved_path[0]) return 0;
-        ap_put(c->driver_id, sizeof c->driver_id, d->id);
-        ap_put(c->driver_bin, sizeof c->driver_bin, d->resolved_path);
-        return c->driver_bin[0] ? 1 : 0;
+        if (!ap_driver_ready(d)) continue;
+        if (ap_driver_cooling(ap_latest_driver_event(ev, n, d->id), now))
+            continue;
+        return d;
     }
-    return 0;
+    return NULL;
+}
+
+static const struct zcl_contrib_driver_probe *
+ap_prefer_healthy(const struct zcl_contrib_probe_result *pr,
+                  const struct zcl_contrib_telemetry_event *ev, size_t n,
+                  int64_t now)
+{
+    const struct zcl_contrib_driver_probe *pref;
+    if (!pr) return NULL;
+    pref = ap_driver_row(pr, pr->preferred_driver);
+    if (pref && ap_driver_ready(pref) &&
+        !ap_driver_cooling(ap_latest_driver_event(ev, n, pref->id), now))
+        return pref;
+    return ap_first_healthy(pr, ev, n, now);
+}
+
+static int ap_fail_beats(const struct zcl_contrib_probe_result *pr,
+                         const struct zcl_contrib_driver_probe *cand,
+                         int64_t ts, const struct zcl_contrib_driver_probe *best,
+                         int64_t best_ts)
+{
+    if (!best) return 1;
+    if (ts < best_ts) return 1;
+    if (ts > best_ts) return 0;
+    if (strcmp(cand->id, pr->preferred_driver) != 0) return 0;
+    return strcmp(best->id, pr->preferred_driver) != 0;
+}
+
+static const struct zcl_contrib_driver_probe *
+ap_oldest_cooled(const struct zcl_contrib_probe_result *pr,
+                 const struct zcl_contrib_telemetry_event *ev, size_t n,
+                 int64_t now)
+{
+    const struct zcl_contrib_driver_probe *best = NULL;
+    int64_t best_ts = 0;
+    int i;
+    if (!pr) return NULL;
+    for (i = 0; i < pr->driver_count && i < 7; i++) {
+        const struct zcl_contrib_driver_probe *d = &pr->drivers[i];
+        const struct zcl_contrib_telemetry_event *latest;
+        if (!ap_driver_ready(d)) continue;
+        latest = ap_latest_driver_event(ev, n, d->id);
+        if (!latest || !ap_driver_cooling(latest, now)) continue;
+        if (!ap_fail_beats(pr, d, latest->ts_unix, best, best_ts)) continue;
+        best = d;
+        best_ts = latest->ts_unix;
+    }
+    return best;
+}
+
+static int ap_pick_auto(const struct zcl_contrib_probe_result *pr,
+                        const struct zcl_contrib_telemetry_event *ev, size_t n,
+                        int64_t now, char *out_id, size_t id_cap, char *out_bin,
+                        size_t bin_cap)
+{
+    const struct zcl_contrib_driver_probe *d;
+    if (!pr) return 0;
+    d = ap_prefer_healthy(pr, ev, n, now);
+    if (!d) d = ap_oldest_cooled(pr, ev, n, now);
+    if (!d) return 0;
+    return ap_copy_driver(d, out_id, id_cap, out_bin, bin_cap);
+}
+
+int ap_pick_driver_from_probe(const struct zcl_contrib_probe_result *pr,
+                              const char *driver_override,
+                              const struct zcl_contrib_telemetry_event *events,
+                              size_t nev, int64_t now_unix, char *out_id,
+                              size_t id_cap, char *out_bin, size_t bin_cap)
+{
+    if (driver_override && driver_override[0])
+        return ap_pick_override(pr, driver_override, out_id, id_cap, out_bin,
+                                bin_cap);
+    return ap_pick_auto(pr, events, nev, now_unix, out_id, id_cap, out_bin,
+                        bin_cap);
 }
 
 static int ap_probe_host(struct ap_ctx *c)
 {
     struct zcl_contrib_probe_result pr;
-    const char *want = c->cfg->driver_override;
+    /* Same bounded stack load as ap_budget. A missing spool is zero events. */
+    struct zcl_contrib_telemetry_event ev[AP_EV_MAX];
+    size_t nev = 0;
     const char *mode;
     memset(&pr, 0, sizeof pr);
     zcl_contrib_probe_host(&pr);
@@ -63,11 +202,11 @@ static int ap_probe_host(struct ap_ctx *c)
                ? "full-local"
                : "patch-only-offload";
     ap_put(c->compute_mode, sizeof c->compute_mode, mode);
-    if (want && want[0]) {
-        if (!ap_known_driver(want)) return -1;
-        return ap_take_ready(c, &pr, want);
-    }
-    return ap_take_ready(c, &pr, pr.preferred_driver);
+    if (!ap_load_events(c, ev, AP_EV_MAX, &nev)) return -2;
+    return ap_pick_driver_from_probe(&pr, c->cfg->driver_override, ev, nev,
+                                     c->cfg->now_unix, c->driver_id,
+                                     sizeof c->driver_id, c->driver_bin,
+                                     sizeof c->driver_bin);
 }
 
 int ap_probe(struct ap_ctx *c)
@@ -78,6 +217,7 @@ int ap_probe(struct ap_ctx *c)
     if (!ap_status_write(c)) return ap_fail(c, "status_write");
     pinned = c->cfg->driver_bin_override && c->cfg->driver_bin_override[0];
     rc = pinned ? ap_probe_pin(c) : ap_probe_host(c);
+    if (rc == -2) return ap_fail(c, "telemetry_read");
     if (rc < 0) return ap_fail(c, "driver_id");
     if (rc == 0)
         return ap_finish_idle(c, "no_driver", ZCL_AP_TICK_NO_DRIVER);

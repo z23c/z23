@@ -4,8 +4,15 @@
 #define ZCL_NATIVE_CONTRIB_AUTOPILOT_PRIV_H
 
 #include "command/native_contrib_autopilot.h"
+#include "command/native_contrib_probe.h"
 
-enum { AP_CONT = 100, AP_PATH = 1024, AP_EV_MAX = 128 };
+enum {
+    AP_CONT = 100,
+    AP_PATH = 1024,
+    AP_EV_MAX = 128,
+    /* A newest local_fail younger than this keeps that driver out of auto pick. */
+    AP_DRIVER_FAILOVER_COOLDOWN_S = 1800
+};
 
 struct ap_ctx {
     const struct zcl_contrib_autopilot_cfg *cfg;
@@ -46,6 +53,16 @@ int ap_prepare(const struct zcl_contrib_autopilot_cfg *cfg,
 int ap_pause(struct ap_ctx *c);
 int ap_budget(struct ap_ctx *c);
 int ap_probe(struct ap_ctx *c);
+/* Auto mode skips a driver for AP_DRIVER_FAILOVER_COOLDOWN_S after its newest
+ * local_fail. A non-empty driver_override is never replaced. Returns 1 and
+ * fills the outs, 0 when no ready driver remains, or -1 for an unknown
+ * override. Failure leaves out_id and out_bin untouched. */
+int ap_pick_driver_from_probe(const struct zcl_contrib_probe_result *pr,
+                              const char *driver_override,
+                              const struct zcl_contrib_telemetry_event *events,
+                              size_t nev, int64_t now_unix,
+                              char *out_id, size_t id_cap,
+                              char *out_bin, size_t bin_cap);
 int ap_select(struct ap_ctx *c);
 int ap_claim(struct ap_ctx *c);
 int ap_execute(struct ap_ctx *c);
