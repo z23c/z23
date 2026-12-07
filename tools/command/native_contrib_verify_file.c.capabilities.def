@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_verify_file.c", CAP_NONE, "Reads verdicts JSONL through platform private-file observation and formats zcl.contrib_verify.v1 in the caller buffer. Git and stat stay in native_contrib_verify.c.")

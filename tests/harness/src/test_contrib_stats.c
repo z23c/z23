@@ -417,6 +417,7 @@ static int t_wide(void)
 int test_contrib_stats(void)
 {
     int failures = 0;
+    extern int contrib_verify_cases(void);
     failures += t_jsonl();
     failures += t_git_case();
     failures += t_tiers();
@@ -425,5 +426,6 @@ int test_contrib_stats(void)
     failures += t_table();
     failures += t_nul();
     failures += t_wide();
+    failures += contrib_verify_cases();
     return failures;
 }
