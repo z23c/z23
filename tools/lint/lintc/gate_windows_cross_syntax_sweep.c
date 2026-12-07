@@ -352,7 +352,11 @@ int wcs_screen_argv_selftest(void)
     return 0;
 }
 
-static int screen_source_valid(const char *src)
+/* The exact membership check wcs_screen_file() screens against: a regular
+ * (non-symlink) .c file that is a member of the current source list and
+ * carries no path trickery. Shared with the changed-TU screen collector
+ * (gate_windows_cross_syntax_changed.c) so both filter identically. */
+int wcs_screen_source_valid(const char *src)
 {
     size_t len = strlen(src);
     struct stat st;
@@ -371,7 +375,7 @@ static int screen_source_valid(const char *src)
 /* This is a local partial screen, never a full gate verdict or cache entry. */
 int wcs_screen_file(const char *src)
 {
-    if (!screen_source_valid(src)) {
+    if (!wcs_screen_source_valid(src)) {
         fprintf(stderr, "%s: screen refused: source is not a regular member of the Make-configured source list: %s\n", k_wcs_gate, src);
         return 2;
     }

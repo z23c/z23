@@ -2510,8 +2510,8 @@ print-node-c23-srcs:
 node-c23-srcs-file: $(IRONWOOD_PARAMS_GEN)
 	@mkdir -p "$(dir $(WCS_NODE_C23_SRCS_FILE))"
 	@$(if $(ZCL_MAKE_NO_EXEC),:,set -e; tmp=$$(mktemp "$(WCS_NODE_C23_SRCS_FILE).XXXXXX"); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; $(MAKE) -s ZCL_TARGET=windows-x86_64 BUILD_SOURCE_RECORD='$(BUILD_SOURCE_RECORD)' print-node-c23-srcs > "$$tmp"; test -s "$$tmp"; mv -f "$$tmp" "$(WCS_NODE_C23_SRCS_FILE)")
-check-windows-cross-syntax lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: node-c23-srcs-file
-check-windows-cross-syntax lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: export ZCL_WCS_NODE_C23_SRCS_FILE := $(WCS_NODE_C23_SRCS_FILE)
+check-windows-cross-syntax check-windows-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: node-c23-srcs-file
+check-windows-cross-syntax check-windows-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: export ZCL_WCS_NODE_C23_SRCS_FILE := $(WCS_NODE_C23_SRCS_FILE)
 NODE_C23_OBJS = $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(NODE_C23_SRCS))
 NODE_C23_LINK_RSP = $(NODE_C23_OBJ_DIR)/link-inputs.$(BUILD_INVOCATION_ID).rsp
 # The external package verifier shares the node's exact C23 compile profile
@@ -16654,6 +16654,17 @@ check-windows-acceptance-guard: $(LINTC_TOOL)
 check-windows-cross-syntax: $(LINTC_TOOL) $(GUEST_KERNEL_GEN) $(IRONWOOD_PARAMS_GEN)
 	@echo "══ LINT: Windows cross-syntax (mingw -fsyntax-only over every _WIN32 TU) ══"
 	@./build/bin/z23-lint check-windows-cross-syntax
+
+# Developer fast path for the Windows GUI and node teams: the same mingw
+# compiler and flags as check-windows-cross-syntax, but screening only the
+# .c TUs whose files changed against origin/main (or a given
+# --screen-changed=<git-base>): committed, staged, unstaged and untracked
+# alike, collected through git with no shell interpolation. Partial and
+# non-authoritative: it proves nothing about unchanged TUs, and a changed
+# .h/.def only gets a note because header fanout is the full gate's job.
+# make check-windows-cross-syntax stays the acceptance proof.
+check-windows-changed: $(LINTC_TOOL) $(GUEST_KERNEL_GEN) $(IRONWOOD_PARAMS_GEN)
+	@./build/bin/z23-lint check-windows-cross-syntax --screen-changed
 
 # A platform-only system header may not be included outside a conditional that
 # names that platform. Every gate above needs a cross-compiler; this one needs

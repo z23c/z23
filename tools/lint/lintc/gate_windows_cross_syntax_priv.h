@@ -10,6 +10,7 @@
 #define WCS_PRIV_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/types.h>
 struct dirent;
 struct stat;
@@ -56,6 +57,7 @@ int wcs_compile_kind(const char *log, const char *rc, char *kind,
 /* compile sweep (gate_windows_cross_syntax_sweep.c) */
 int wcs_sweep(void);
 int wcs_screen_file(const char *src);
+int wcs_screen_source_valid(const char *src);
 int wcs_screen_argv_selftest(void);
 int wcs_log_shape(const char *path);
 int wcs_reap_workers(const pid_t *pids, int count);
@@ -66,6 +68,16 @@ int wcs_worker_empty_test(const char *base);
 int wcs_worker_cap_test(const char *base);
 int wcs_finish_src_list(const char *srclist);
 int wcs_plan_order_test(const char *base);
+
+/* changed-TU screen (gate_windows_cross_syntax_changed.c): collect the
+ * .c members of the scan set whose files changed against a git base,
+ * screen them through wcs_screen_file, and report the .h/.def fanout. */
+int wcs_screen_changed(const char *base);
+int wcs_changed_collect(const char *base, char t_list[][WCS_PATH],
+                        int *n_out, int *nhdr_out);
+int wcs_screen_changed_tus(char t_list[][WCS_PATH], int n, int *nscreened,
+                           int *nfail);
+int wcs_changed_header_note(FILE *out, int nhdr);
 int wcs_inc_scope_fixture(void);
 int wcs_inc_dirent_test(const char *base);
 int wcs_inc_walk(const char *dir);

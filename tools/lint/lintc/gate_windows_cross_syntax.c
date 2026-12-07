@@ -1,9 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * purpose: check-windows-cross-syntax sweeps NODE_C23_SRCS from the supplied
- * file or direct Make fallback. Selftest/cache live in their sibling files.
- * Mingw absence is SKIP (0) unless ZCL_REQUIRE_MINGW=1 (exit 2); every other
- * infrastructure failure, including an unreadable supplied list, fails closed.
+ * file or direct Make fallback. Selftest/cache live in their sibling files;
+ * the --screen-changed changed-TU screen lives in
+ * gate_windows_cross_syntax_changed.c. Mingw absence is SKIP (0) unless
+ * ZCL_REQUIRE_MINGW=1 (exit 2); every other infrastructure failure,
+ * including an unreadable supplied list, fails closed.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -864,17 +866,57 @@ static int inc_selftests(void)
 int wcs_selftest_phase(void); /* gate_windows_cross_syntax_selftest.c */
 int wcs_screen_selftest(void);
 
-static int screen_or_sweep(int selftest_only, const char *screen, int rc)
+/* One invocation mode: at most one of screen/changed is set, alongside
+ * the self-test-only flag. */
+struct wcs_mode {
+    int selftest_only;   /* --self-test */
+    const char *screen;  /* --screen-file=FILE */
+    const char *changed; /* --screen-changed[=git-base] */
+};
+
+static int screen_or_sweep(const struct wcs_mode *m, int rc)
 {
-    if (screen && rc == 0) rc = wcs_screen_file(screen);
+    if (rc == 0 && m->screen) rc = wcs_screen_file(m->screen);
+    else if (rc == 0 && m->changed) rc = wcs_screen_changed(m->changed);
     else if (rc == 0) rc = wcs_selftest_phase();
-    if (selftest_only && rc == 0) rc = wcs_screen_selftest();
-    if (!selftest_only && !screen && rc == 0) rc = wcs_sweep();
+    if (m->selftest_only && rc == 0) rc = wcs_screen_selftest();
+    if (rc == 0 && !m->selftest_only && !m->screen && !m->changed)
+        rc = wcs_sweep();
     rap_rm_rf(g_wcs_work);
     return rc;
 }
 
-static int wcs_begin_mode(int selftest_only, const char *screen)
+/* 1 self-test, 2 screen-file (FILE through *base), 3 screen-changed (the
+ * git base through *base, "origin/main" when none was given), 0 no
+ * recognized single-argument mode. */
+static int wcs_arg_mode(const char *arg, const char **base)
+{
+    if (strcmp(arg, "--self-test") == 0) return 1;
+    if (strncmp(arg, "--screen-file=", 14) == 0 && arg[14]) {
+        *base = arg + 14;
+        return 2;
+    }
+    if (strcmp(arg, "--screen-changed") == 0) {
+        *base = "origin/main";
+        return 3;
+    }
+    if (strncmp(arg, "--screen-changed=", 17) == 0 && arg[17]) {
+        *base = arg + 17;
+        return 3;
+    }
+    return 0;
+}
+
+/* The shared pre-screen work: include proofs, plan order, then setup. */
+static int wcs_prepare(int ignore_supplied)
+{
+    int rc = inc_selftests();
+    if (rc == 0) rc = wcs_plan_order_test(g_wcs_work);
+    if (rc == 0) rc = wcs_setup(ignore_supplied);
+    return rc;
+}
+
+static int wcs_begin_any(const struct wcs_mode *m)
 {
     const char *cc = env_or("ZCL_MINGW_CC", "x86_64-w64-mingw32-gcc");
     if (wcs_copy(g_wcs_cc, sizeof g_wcs_cc, cc)) {
@@ -882,12 +924,17 @@ static int wcs_begin_mode(int selftest_only, const char *screen)
                 WCS_PATH);
         return 2;
     }
-    if (screen) printf("Windows cross-syntax: partial, non-authoritative local screen; membership uses current Make configuration\n");
+    if (m->changed)
+        printf("Windows cross-syntax: partial, non-authoritative local "
+               "screen of changed TUs; full check-windows-cross-syntax "
+               "remains authoritative\n");
+    else if (m->screen) printf("Windows cross-syntax: partial, non-authoritative local screen; membership uses current Make configuration\n");
     else printf("══ LINT: Windows cross-syntax (mingw -fsyntax-only over every "
                 "_WIN32 TU) ══\n");
-    if (!selftest_only && wcs_have_cmd(g_wcs_cc) < 0) return 2;
-    if (!selftest_only && wcs_have_cmd(g_wcs_cc) == 0) {
-        if (screen) {
+    int have = m->selftest_only ? 1 : wcs_have_cmd(g_wcs_cc);
+    if (have < 0) return 2;
+    if (have == 0) {
+        if (m->screen || m->changed) {
             fprintf(stderr, "%s: screen refused: compiler unavailable\n", k_wcs_gate);
             return 2;
         }
@@ -914,28 +961,36 @@ static int wcs_begin_mode(int selftest_only, const char *screen)
         fprintf(stderr, "%s: FATAL — mktemp failed.\n", k_wcs_gate);
         return 2;
     }
-    int rc = inc_selftests();
-    if (rc == 0) rc = wcs_plan_order_test(g_wcs_work);
-    if (rc == 0) rc = wcs_setup(screen != NULL);
-    return screen_or_sweep(selftest_only, screen, rc);
+    return screen_or_sweep(m, wcs_prepare(m->screen != NULL));
 }
 
 int wcs_begin(int selftest_only)
 {
-    return wcs_begin_mode(selftest_only, NULL);
+    struct wcs_mode m = { 0, NULL, NULL };
+    m.selftest_only = selftest_only;
+    return wcs_begin_any(&m);
 }
 
 int check_windows_cross_syntax_run(int argc, char **argv)
 {
-    if (argc == 1 && argv[0] && strcmp(argv[0], "--self-test") == 0)
-        return wcs_begin(1);
-    if (argc == 1 && argv[0] && strncmp(argv[0], "--screen-file=", 14) == 0 && argv[0][14])
-        return wcs_begin_mode(0, argv[0] + 14);
-    if (argc != 0) {
-        fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE]\n"
-                "  Run without arguments for the full Windows syntax check, or use --screen-file=FILE for a partial local check of one source file.\n"
-                "  Use --self-test to check the lint tool itself. Choose one mode per run.\n", k_wcs_gate);
-        return 2;
+    if (argc == 0) return wcs_begin(0);
+    if (argc == 1 && argv[0]) {
+        const char *base = NULL;
+        int mode = wcs_arg_mode(argv[0], &base);
+        if (mode == 1) return wcs_begin(1);
+        if (mode == 2) {
+            struct wcs_mode m = { 0, NULL, NULL };
+            m.screen = base;
+            return wcs_begin_any(&m);
+        }
+        if (mode == 3) {
+            struct wcs_mode m = { 0, NULL, NULL };
+            m.changed = base;
+            return wcs_begin_any(&m);
+        }
     }
-    return wcs_begin(0);
+    fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE] [--screen-changed[=git-base]]\n"
+            "  Run without arguments for the full Windows syntax check, or use --screen-file=FILE for a partial local check of one source file.\n"
+            "  Use --screen-changed (git base defaults to origin/main) for a partial local check of the changed source files, or --self-test to check the lint tool itself. Choose one mode per run.\n", k_wcs_gate);
+    return 2;
 }

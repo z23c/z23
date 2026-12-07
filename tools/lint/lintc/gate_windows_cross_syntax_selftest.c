@@ -1169,10 +1169,128 @@ static int screen_fixture(void)
     return bad;
 }
 
+/* --screen-changed fixtures: three member TUs, one of which fails the
+ * screen, in the gate's own work directory. */
+static char g_changed_tus[WCS_TUS][WCS_PATH];
+
+/* Bare-filename sibling of screen_fixture_write: csr_write() needs a
+ * slash to derive a parent directory, and these fixtures live in the
+ * current working directory. */
+static int changed_fixture_write(const char *path, const char *body)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return 1;
+    int rc = fputs(body, f) < 0;
+    if (fclose(f) != 0) rc = 1;
+    return rc;
+}
+
+static int changed_fixture_files(void)
+{
+    return changed_fixture_write("scr_a.c", "int zcl_changed_scr_a(void) { return 1; }\n") != 0 ||
+           changed_fixture_write("scr_b.c", "static int unused(void) { return 1; }\n") != 0 ||
+           changed_fixture_write("scr_c.c", "int zcl_changed_scr_c(void) { return 2; }\n") != 0;
+}
+
+/* One screening-loop case: the exit code and the number of TUs actually
+ * screened (the loop must keep going past a failure). */
+static int changed_screen_case(char tus[][WCS_PATH], int n, int want_rc,
+                               int want_screened)
+{
+    int screened = 0, failed = 0;
+    int rc = wcs_screen_changed_tus(tus, n, &screened, &failed);
+    if (rc != want_rc || screened != want_screened) {
+        printf("FAIL: --self-test -- changed screen loop: rc=%d screened=%d "
+               "failed=%d, wanted rc=%d screened=%d\n", rc, screened, failed,
+               want_rc, want_screened);
+        return 1;
+    }
+    return 0;
+}
+
+/* The header-change note is part of the gate's contract with the
+ * developer; verify it verbatim through a FILE*. */
+static int changed_note_case(void)
+{
+    static const char k_note[] =
+        "note: 2 header/def file(s) changed; run full check-windows-cross-"
+        "syntax to check all dependents\n";
+    FILE *f = lintc_tmpfile();
+    static char line[WCS_LINE];
+    int bad = 0;
+    if (!f) return 1;
+    if (wcs_changed_header_note(f, 0) != 0) bad = 1;
+    if (wcs_changed_header_note(f, 2) != 1) bad = 1;
+    if (fflush(f) != 0 || fseek(f, 0, SEEK_SET) != 0) bad = 1;
+    if (fgets(line, sizeof line, f) == NULL || strcmp(line, k_note) != 0)
+        bad = 1;
+    if (fgets(line, sizeof line, f) != NULL) bad = 1;
+    if (fclose(f) != 0) bad = 1;
+    if (bad) printf("FAIL: --self-test -- changed header note mismatch\n");
+    return bad;
+}
+
+/* The collector against the real repository: an invalid base must be
+ * refused fail closed (never an empty set), a valid base must collect,
+ * and every collected TU must pass the scan-set membership check. Runs
+ * from the repository root, after the fixture restored the cwd. */
+static int changed_git_case(void)
+{
+    int ntus = 0, nhdr = 0;
+    if (wcs_changed_collect("refs/heads/zcl-no-such-ref-wcs-selftest",
+                            g_changed_tus, &ntus, &nhdr) != 2)
+        return sf_fail("an invalid --screen-changed base was not refused");
+    if (wcs_changed_collect("-p", g_changed_tus, &ntus, &nhdr) != 2 ||
+        wcs_changed_collect("--output=/tmp/wcs-selftest-nope",
+                            g_changed_tus, &ntus, &nhdr) != 2)
+        return sf_fail("a flag-like --screen-changed base was not refused");
+    if (wcs_changed_collect("HEAD", g_changed_tus, &ntus, &nhdr) != 0)
+        return sf_fail("a valid --screen-changed base failed to collect");
+    for (int i = 0; i < ntus; i++)
+        if (!wcs_screen_source_valid(g_changed_tus[i]))
+            return sf_fail("a collected TU is not in the current scan set");
+    return 0;
+}
+
+static int changed_fixture(void)
+{
+    int cwd = open(".", O_RDONLY);
+    if (cwd < 0 || chdir(g_wcs_work) != 0) {
+        if (cwd >= 0) close(cwd);
+        return 1;
+    }
+    char saved[3][WCS_PATH];
+    memcpy(saved, g_wcs_src, sizeof saved);
+    int n = g_wcs_nsrc;
+    strcpy(g_wcs_src[0], "scr_a.c");
+    strcpy(g_wcs_src[1], "scr_b.c");
+    strcpy(g_wcs_src[2], "scr_c.c");
+    g_wcs_nsrc = 3;
+    int bad = changed_fixture_files();
+    strcpy(g_changed_tus[0], "scr_a.c");
+    strcpy(g_changed_tus[1], "scr_c.c");
+    bad |= changed_screen_case(g_changed_tus, 2, 0, 2);
+    strcpy(g_changed_tus[0], "scr_b.c");
+    strcpy(g_changed_tus[1], "scr_a.c");
+    strcpy(g_changed_tus[2], "scr_c.c");
+    bad |= changed_screen_case(g_changed_tus, 3, 1, 3);
+    bad |= changed_screen_case(g_changed_tus, 0, 0, 0);
+    memcpy(g_wcs_src, saved, sizeof saved);
+    g_wcs_nsrc = n;
+    if (fchdir(cwd) != 0) bad = 1;
+    if (close(cwd) != 0) bad = 1;
+    if (!bad) bad = changed_note_case();
+    if (!bad) bad = changed_git_case();
+    if (bad)
+        printf("FAIL: --self-test -- changed-TU screen self-test failed\n");
+    return bad;
+}
+
 int wcs_screen_selftest(void)
 {
     if (wcs_have_cmd(g_wcs_cc) != 1) return 0;
-    return wcs_screen_argv_selftest() || screen_fixture();
+    return wcs_screen_argv_selftest() || screen_fixture() ||
+           changed_fixture();
 }
 
 int wcs_selftest_phase(void)
