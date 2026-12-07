@@ -78,6 +78,25 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int prr_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int prr_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define PRR_N_BLOCKS 24
 
 #define PRR_CHECK(name, expr) do {                          \
@@ -422,7 +441,7 @@ static int prr_test_worker_env(void)
     struct fixture_env saved = {0};
     if (!fixture_env_save(&saved, "ZCL_PSC_WORKERS"))
         return 1;
-    PRR_CHECK("unset worker override", unsetenv("ZCL_PSC_WORKERS") == 0);
+    PRR_CHECK("unset worker override", prr_unsetenv("ZCL_PSC_WORKERS") == 0);
     int fallback = psc_audit_default_workers();
     static const struct { const char *text; int want; } cases[] = {
         { "", 0 }, { "1junk", 0 }, { " 1", 0 }, { "\t1", 0 },
@@ -434,7 +453,7 @@ static int prr_test_worker_env(void)
         { "-9223372036854775808", 1 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        PRR_CHECK("set worker override", setenv("ZCL_PSC_WORKERS", cases[i].text, 1) == 0);
+        PRR_CHECK("set worker override", prr_setenv("ZCL_PSC_WORKERS", cases[i].text) == 0);
         int want = cases[i].want ? cases[i].want : fallback;
         PRR_CHECK(cases[i].text, psc_audit_default_workers() == want);
     }

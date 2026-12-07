@@ -40,6 +40,25 @@
 #include <unistd.h>
 #endif
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int bsr_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int bsr_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define BSR_CHECK(name, expr) do {                                       \
     if (expr) { printf("  boot_self_respawn: %s... OK\n", (name)); }      \
     else { printf("  boot_self_respawn: %s... FAIL\n", (name)); failures++; } \
@@ -51,7 +70,7 @@ static void bsr_baseline(void)
     chain_tip_watchdog_test_reset_runtime();  /* clears the respawn latch */
     supervisor_backstop_test_reset();          /* clears its respawn latch */
     sd_notify_reset_for_testing();             /* g_active = 0 -> off systemd */
-    unsetenv("NOTIFY_SOCKET");
+    bsr_unsetenv("NOTIFY_SOCKET");
     boot_self_respawn_set_argv(NULL);          /* no argv captured */
     boot_self_respawn_clear_operator_stop_for_testing(); /* no stop noted */
 }
@@ -257,7 +276,7 @@ int test_boot_self_respawn(void)
     bsr_baseline();
     boot_self_respawn_set_argv(fake_argv);
     chain_tip_watchdog_request_respawn();
-    setenv("NOTIFY_SOCKET", "/tmp/zcl-fake-notify.sock", 1);
+    bsr_setenv("NOTIFY_SOCKET", "/tmp/zcl-fake-notify.sock");
     (void)sd_notify_init();
     if (sd_notify_is_active()) {
         BSR_CHECK("flag + argv but systemd notify active -> NOT armed (systemd owns respawn)",
@@ -268,7 +287,7 @@ int test_boot_self_respawn(void)
                "!sd_notify_is_active())\n");
     }
     sd_notify_reset_for_testing();
-    unsetenv("NOTIFY_SOCKET");
+    bsr_unsetenv("NOTIFY_SOCKET");
 
 #if defined(__linux__)
     {
@@ -297,12 +316,12 @@ int test_boot_self_respawn(void)
     BSR_CHECK("early restart notify path fits sun_path (< 108 bytes)",
               notify_n > 0 && (size_t)notify_n < sizeof(notify_path) &&
               strlen(notify_path) < 108);
-    setenv("NOTIFY_SOCKET", notify_path, 1);
+    bsr_setenv("NOTIFY_SOCKET", notify_path);
     BSR_CHECK("early restart detects systemd before services",
               boot_self_respawn_prepare_early() && sd_notify_is_active() &&
               !boot_self_respawn_armed());
     sd_notify_reset_for_testing();
-    unsetenv("NOTIFY_SOCKET");
+    bsr_unsetenv("NOTIFY_SOCKET");
 #endif
 
     /* ── exec_or_return() when NOT armed must RETURN (not exec, not abort) —

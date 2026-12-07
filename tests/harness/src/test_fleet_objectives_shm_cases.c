@@ -22,6 +22,25 @@
 #include <time.h>
 #include <unistd.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int fos_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int fos_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define FOXS_NOW ((int64_t)1796592000)
 #define FOXS_SMALL_BYTES 8192u
 #define FOXS_PAYLOAD_BYTES 32768u
@@ -107,12 +126,12 @@ static struct zcl_objective_value foxs_measure(const char *root)
     struct zcl_objectives_options options = {.now = FOXS_NOW};
     if (old)
         (void)snprintf(saved, sizeof(saved), "%s", old);
-    (void)setenv(variable, root, 1);
+    (void)fos_setenv(variable, root);
     struct zcl_objective_value value = zcl_objectives_measure(&options, FOXS_ID);
     if (old)
-        (void)setenv(variable, saved, 1);
+        (void)fos_setenv(variable, saved);
     else
-        (void)unsetenv(variable);
+        (void)fos_unsetenv(variable);
     return value;
 }
 

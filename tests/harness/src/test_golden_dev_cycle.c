@@ -50,6 +50,25 @@
 #define PATH_MAX 4096
 #endif
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int gdc_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int gdc_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 /* Write content to <dir>/<rel>, creating parent dirs. */
 static bool gdc_write(const char *dir, const char *rel, const char *content)
 {
@@ -132,7 +151,7 @@ static int t_sealed_refusal(void)
         test_make_tmpdir(dir, sizeof(dir), "golden_dev_cycle", "sealed");
         char *saved_home = getenv("HOME");
         saved_home = saved_home ? strdup(saved_home) : NULL;
-        setenv("HOME", dir, 1);
+        gdc_setenv("HOME", dir);
 
         const char *core[] = {
             "core/consensus/src/check_block.c", "docs/notes.md"
@@ -177,10 +196,10 @@ static int t_sealed_refusal(void)
         ASSERT_EQ(rc2, 3);
 
         if (saved_home) {
-            setenv("HOME", saved_home, 1);
+            gdc_setenv("HOME", saved_home);
             free(saved_home);
         } else {
-            unsetenv("HOME");
+            gdc_unsetenv("HOME");
         }
         test_rm_rf_recursive(dir);
         PASS();
@@ -367,8 +386,8 @@ static int t_strict_timing(void)
         saved_home = saved_home ? strdup(saved_home) : NULL;
         char home_abs[PATH_MAX];
         ASSERT(realpath(rdir, home_abs) != NULL);
-        setenv("HOME", home_abs, 1);
-        setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "0", 1);
+        gdc_setenv("HOME", home_abs);
+        gdc_setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "0");
 
         char gen_root[PATH_MAX], datadir[PATH_MAX], artifact[PATH_MAX];
         snprintf(gen_root, sizeof(gen_root), "%s/lib/gens", home_abs);
@@ -403,12 +422,12 @@ static int t_strict_timing(void)
                activation_ms);
         ASSERT(activation_ms < 3000.0);
 
-        unsetenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
+        gdc_unsetenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
         if (saved_home) {
-            setenv("HOME", saved_home, 1);
+            gdc_setenv("HOME", saved_home);
             free(saved_home);
         } else {
-            unsetenv("HOME");
+            gdc_unsetenv("HOME");
         }
         test_rm_rf_recursive(rdir);
         PASS();

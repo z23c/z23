@@ -29,6 +29,16 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int nmf_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 int network_monitor_fold_sampler_tests(void);
 
 #define NMS_CHECK(cond) do { \
@@ -261,8 +271,8 @@ int network_monitor_fold_sampler_tests(void)
     g_cm.manager.num_nodes = (size_t)used + 1;
     sync_monitor_set_context(&g_cm, &g_dm, &g_ms);
 
-    unsetenv("ZCL_NETMON_INTERVAL_SECS");
-    unsetenv("ZCL_NETMON_RETAIN_ROWS");
+    nmf_unsetenv("ZCL_NETMON_INTERVAL_SECS");
+    nmf_unsetenv("ZCL_NETMON_RETAIN_ROWS");
     struct network_monitor_config cfg = { 30, 100 };
     bool started = network_monitor_start(&cfg, &ndb).ok;
     NMS_CHECK(started);

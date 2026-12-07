@@ -16,6 +16,41 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *zsp_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+  static unsigned seq;
+  static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+  size_t len;
+  if (!templ) {
+    errno = EINVAL;
+    return NULL;
+  }
+  len = strlen(templ);
+  if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  for (int attempt = 0; attempt < 64; attempt++) {
+    unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+    seq++;
+    for (int i = 0; i < 6; i++) {
+      templ[len - 6u + (size_t)i] = digits[v % 36u];
+      v /= 36u;
+    }
+    if (_mkdir(templ) == 0) return templ;
+    if (errno != EEXIST) return NULL;
+  }
+  errno = EEXIST;
+  return NULL;
+#else
+  return mkdtemp(templ);
+#endif
+}
+
 static void policy_value_text(uint8_t out[32], const char *text)
 {
   memset(out, 0, 32);
@@ -228,7 +263,7 @@ static int test_policy_load_is_read_only(void)
         vcs_zcode_sovereignty_policy_create(genesis);
     ASSERT(policy != NULL);
     char datadir[] = "test-tmp/zcode_sovereignty_read_XXXXXX";
-    ASSERT(mkdtemp(datadir) != NULL);
+    ASSERT(zsp_mkdtemp(datadir) != NULL);
     char error[160] = {0};
     ASSERT_EQ(vcs_zcode_sovereignty_policy_load(policy, datadir, error,
                                                 sizeof(error)),

@@ -10,6 +10,25 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int oux_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int oux_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 enum fixture_state {
     FUNDED, UNREACHABLE, TYPED_BLOCKER, SYNCING, PERSISTENCE, MONEY_STALE,
     PLAINTEXT, NO_BACKUP, SPEND_POLICY, LOCKED, EMPTY, NO_PROVER,
@@ -281,10 +300,10 @@ static const struct journey_case journeys[] = {
 
 static bool render_mode(bool human, bool ansi, size_t width)
 {
-    return setenv("ZCL_HUMAN", human ? "1" : "0", 1) == 0 &&
-           (ansi ? unsetenv("NO_COLOR") : setenv("NO_COLOR", "1", 1)) == 0 &&
-           setenv("TERM", "xterm", 1) == 0 &&
-           setenv("COLUMNS", width == 40 ? "40" : "80", 1) == 0;
+    return oux_setenv("ZCL_HUMAN", human ? "1" : "0") == 0 &&
+           (ansi ? oux_unsetenv("NO_COLOR") : oux_setenv("NO_COLOR", "1")) == 0 &&
+           oux_setenv("TERM", "xterm") == 0 &&
+           oux_setenv("COLUMNS", width == 40 ? "40" : "80") == 0;
 }
 
 static bool journey_machine(const struct journey_case *c, char *expected,
@@ -421,7 +440,7 @@ int test_onboarding_ux(void)
         }
     }
     for (size_t i = 0; i < n; i++) {
-        int rc = saved[i] ? setenv(keys[i], saved[i], 1) : unsetenv(keys[i]);
+        int rc = saved[i] ? oux_setenv(keys[i], saved[i]) : oux_unsetenv(keys[i]);
         if (rc != 0)
             failures++;
         free(saved[i]);
