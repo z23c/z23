@@ -63,7 +63,11 @@ dashboard is `https://z23.sh/contrib`.
    does not look `sol` up. Pass `force` only when replacing an existing
    policy. When `out` is omitted, the path is
    `$HOME/.config/z23/contrib-worker.json`. The reply field `next_steps`
-   names one `z23 contrib next --config=<policy>` line.
+   names one `z23 contrib next --config=<policy>` line. Pass
+   `--from_node=true` to stamp that flag into the scheduler templates
+   below, so a local node replaces `board.json`. Pass an absolute
+   `--launchd_plist_out` for a macOS LaunchAgent, or an absolute
+   `--windows_task_xml_out` for a Windows Task Scheduler task.
 
    ```sh
    z23 contrib init --handle=<you> --pinned_maintainer=<64-hex>
@@ -76,6 +80,9 @@ dashboard is `https://z23.sh/contrib`.
 <!-- claim: symbol-present zcl_contrib_probe_host tools/command/native_contrib_probe.h # zero-subprocess host probe -->
 <!-- claim: symbol-present crypto-tests,codecs-parsers,docs-claims tools/command/native_contrib_init_spec.c # default init areas -->
 <!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
+<!-- claim: symbol-present from_node tools/command/native_contrib_init_spec.c # init stamps from_node into templates -->
+<!-- claim: symbol-present launchd_plist_out tools/command/native_contrib_init_spec.c # optional LaunchAgent path -->
+<!-- claim: symbol-present windows_task_xml_out tools/command/native_contrib_init_spec.c # optional Windows task XML -->
 
 4. Dry-run one autopilot tick, then leave it running. `fleet.contrib.autopilot`
    reads the policy and a board file: an offline snapshot or a live
@@ -117,6 +124,28 @@ dashboard is `https://z23.sh/contrib`.
    systemctl --user daemon-reload && systemctl --user enable --now z23-contrib-autopilot.timer
    ```
 
+   On macOS, `launchd_plist_out` writes a LaunchAgent whose label is
+   `com.z23.contrib.autopilot`. It runs at load and every 300 seconds
+   at `Nice` 15. Load it with `launchctl load -w <plist>`.
+
+   ```sh
+   z23 contrib init --handle=<you> --pinned_maintainer=<64-hex> --launchd_plist_out="$HOME/Library/LaunchAgents/com.z23.contrib.autopilot.plist"
+   launchctl load -w "$HOME/Library/LaunchAgents/com.z23.contrib.autopilot.plist"
+   ```
+
+   On Windows, `windows_task_xml_out` writes a Task Scheduler task that
+   runs `z23.exe contrib autopilot` every 5 minutes after logon
+   (`PT5M`) and does not start on battery. Register it with one line:
+
+   ```sh
+   z23 contrib init --handle=<you> --pinned_maintainer=<64-hex> --windows_task_xml_out=C:/z23/z23-contrib-autopilot.xml
+   schtasks /Create /TN Z23ContribAutopilot /XML C:/z23/z23-contrib-autopilot.xml
+   ```
+
+   Add `--from_node=true` to init when a local node is running. The
+   unit, plist, and task then pass `--from_node=true`, and the tick
+   does not open `board.json`.
+
    The board file is the offline snapshot or a live envelope. A live
    board is the JSON reply of `fleet.board.list`: schema `zcl.result.v1`
    with `data_schema` `zcl.fleet_board_list.v1`. A `note`, any other
@@ -139,6 +168,30 @@ dashboard is `https://z23.sh/contrib`.
    preferred id breaks the tie. A pinned `--driver` is never replaced. A
    missing telemetry spool counts as zero events; an unreadable spool
    fails the tick.
+
+   Quota, rate-limit, and HTTP 429 failures extend that cooldown. One
+   such failure still cools the driver for 30 minutes (1800 seconds).
+   Two consecutive quota-class failures cool it for 2 hours (7200
+   seconds). Three or more cool it for 6 hours (21600 seconds). Any
+   other `local_fail` or `driver_fail` stays at 1800 seconds. When the
+   winning card has difficulty `S`, `M`, or `L`, auto mode ranks ready
+   drivers by tier fit plus recent efficiency. `ollama`, `opencode`,
+   and `grok` score highest on `S`. `codex` and `agy` score highest on
+   `M`. `claude` and `custom` score highest on `L`. A pinned
+   `--driver` is never replaced.
+
+   Before a claim, an armed host yield guard samples the machine in
+   under 2 ms. It yields the tick during `quiet_hours_local`, on
+   battery, or above `max_host_load_pct`. A non-empty
+   `quiet_hours_local` (`HH:MM-HH:MM`, local time, start different
+   from end, overnight wrap allowed) or a `max_host_load_pct` from 1
+   to 100 arms the guard. A fresh policy writes an empty window and
+   `max_host_load_pct` 0, so the guard stays off until you set one of
+   those. `allow_on_battery` false yields on battery only while the
+   guard is armed; an unknown battery reading does not block. When
+   the guard is armed and the policy wants local verify, available
+   RAM under 2048 MiB or free disk under 4 GiB downgrades that tick
+   to `PATCH_ONLY_OFFLOAD` instead of yielding.
 
 <!-- claim: symbol-present fleet.contrib.autopilot engine/composition/commands/fleet.def # pinned worker tick -->
 <!-- claim: symbol-present dry_run tools/command/native_contrib_autopilot_cmd.c # boolean dry-run flag -->
@@ -163,6 +216,20 @@ dashboard is `https://z23.sh/contrib`.
 <!-- claim: symbol-present zcl.fleet_board_list.v1 tools/command/native_contrib_next_live.c # live board data schema -->
 <!-- claim: symbol-present ap_pick_driver_from_probe tools/command/native_contrib_autopilot_pick.c # auto driver pick with cooldown -->
 <!-- claim: symbol-present AP_DRIVER_FAILOVER_COOLDOWN_S tools/command/native_contrib_autopilot_priv.h # thirty minute driver cooldown -->
+<!-- claim: symbol-present ap_driver_cooldown_s tools/command/native_contrib_autopilot_priv.h # quota streak cooldown -->
+<!-- claim: symbol-present 7200 tools/command/native_contrib_autopilot_tier.c # two-hour quota cooldown -->
+<!-- claim: symbol-present 21600 tools/command/native_contrib_autopilot_tier.c # six-hour quota cooldown -->
+<!-- claim: symbol-present ap_driver_score_for_card tools/command/native_contrib_autopilot_tier.c # S M L driver tier fit -->
+<!-- claim: symbol-present zcl_contrib_host_guard_sample tools/command/native_contrib_host_guard.h # host sample under 2 ms -->
+<!-- claim: symbol-present quiet_hours_local tools/command/native_contrib_host_guard.h # local yield window -->
+<!-- claim: symbol-present allow_on_battery tools/command/native_contrib_host_guard.h # battery yield flag -->
+<!-- claim: symbol-present max_host_load_pct tools/command/native_contrib_host_guard.h # host load cap -->
+<!-- claim: symbol-present downgrade_patch_only_offload tools/command/native_contrib_host_guard.c # low RAM or disk downgrade -->
+<!-- claim: symbol-present launchctl tools/command/native_contrib_init.c # load the LaunchAgent -->
+<!-- claim: symbol-present com.z23.contrib.autopilot tools/command/native_contrib_init_plist.c # LaunchAgent label -->
+<!-- claim: symbol-present PT5M tools/command/native_contrib_init_wintask.c # five minute task interval -->
+<!-- claim: symbol-present Z23ContribAutopilot tools/command/native_contrib_init.c # schtasks task name -->
+<!-- claim: symbol-present --from_node=true tools/command/native_contrib_init.c # generated autopilot reads the node -->
 
 Check the machine, the scorecard, and the kill switch any time:
 
@@ -173,7 +240,19 @@ z23 contrib pause
 z23 contrib pause --immediate=true
 z23 contrib resume
 z23 contrib next --config=<policy> --board_file=<board.json>
+z23 contrib card
+z23 contrib card --format=markdown
 ```
+
+`z23 contrib next` ranks eligible jobs with a 7-day deficit
+round-robin. Counts use the trailing 7 days (`7 * 86400` seconds).
+`area_weights` sets each area's target share (`weight_bps` from 1 to
+10000). An empty weight list splits that target equally across areas
+that still have an eligible job. `denied_areas` drops those areas
+before ranking. SHA3-256 of the worker key and the card id adds a
+small anti-herd jitter so one card is not taken by every volunteer.
+The reply adds `selection_reason` and a `routing` object with
+`target_bps`, `actual_bps`, `deficit_bps`, and drop counts.
 
 `fleet.contrib.me` reads local telemetry, the pause sentinel, and optional
 verdicts, and writes nothing, including when the state directory is absent.
@@ -190,7 +269,12 @@ directory and shows its driver, mode, active card, and state. The 24h
 counters count every canonical outcome: `landed`, `submitted`,
 `driver_fail`, `local_fail`, `net_err`, `rejected`, `yielded`,
 `yielded_tie`, `preflight_caught`, and `paused`. A pause sentinel still
-wins, and a symlink status file fails closed.
+wins, and a symlink status file fails closed. On a TTY, `z23 contrib me`
+prints `Drivers:` with up to four per-driver run counts.
+`fleet.contrib.card` (`z23 contrib card`) prints a shareable ASCII
+impact card from local verdicts. `--format=markdown` prints Markdown.
+The same 64-hex key is the public profile
+`https://z23.sh/explorer/contrib?key=<64-hex>`.
 
 <!-- claim: symbol-present fleet.contrib.me engine/composition/commands/fleet.def # live volunteer scorecard -->
 <!-- claim: symbol-present fleet.contrib.stats engine/composition/commands/fleet.def # landed-commit rank -->
@@ -200,6 +284,17 @@ wins, and a symlink status file fails closed.
 <!-- claim: symbol-present status.json tools/command/native_contrib_cli_me_status.c # live autopilot status file -->
 <!-- claim: symbol-present zcl_contrib_telemetry_outcome_kind tools/command/native_contrib_telemetry.h # canonical outcome classes -->
 <!-- claim: symbol-present yielded_tie tools/command/native_contrib_telemetry_json.c # canonical outcome names -->
+<!-- claim: symbol-present ROUTER_WINDOW_S tools/command/native_contrib_area_router.c # seven day deficit window -->
+<!-- claim: symbol-present zcl_sha3_256 tools/command/native_contrib_area_router.c # anti-herd dispersion -->
+<!-- claim: symbol-present zcl_contrib_router_pick tools/command/native_contrib_area_router.h # deficit round-robin pick -->
+<!-- claim: symbol-present area_weights tools/command/native_contrib_policy.c # policy area targets -->
+<!-- claim: symbol-present denied_areas tools/command/native_contrib_policy.c # policy areas to skip -->
+<!-- claim: symbol-present selection_reason tools/command/native_contrib_next_route.c # why next picked the card -->
+<!-- claim: symbol-present zcl_contrib_next_push_route tools/command/native_contrib_next_route.c # routing object on next -->
+<!-- claim: symbol-present Drivers: tools/command/cli_render_contrib_ux_extra.c # per-driver line on contrib me -->
+<!-- claim: symbol-present fleet.contrib.card engine/composition/commands/fleet.def # shareable impact card -->
+<!-- claim: symbol-present markdown tools/command/native_contrib_card_cmd.c # markdown card format -->
+<!-- claim: symbol-present /explorer/contrib?key= contexts/explorer/views/src/explorer_contrib_view_js.c # public profile query -->
 
 On a node that serves the agent API, and in the browser at `GET /contrib`
 (redirects to `GET /explorer/contrib`):
@@ -207,7 +302,8 @@ On a node that serves the agent API, and in the browser at `GET /contrib`
 - `GET /api/v1/contrib/leaderboard` is the public rank list.
 - `GET /api/v1/contrib/me?key=<64-hex>` is one contributor. `key` is 64
   lowercase hex characters.
-- `GET /api/v1/contrib/jobs` lists open jobs. The only query keys are
+- `GET /api/v1/contrib/jobs` lists open jobs. The live public feed
+  is `https://z23.sh/api/v1/contrib/jobs`. The only query keys are
   `area`, `tier_max` (`0`, `1`, or `2`), and `limit` (`1` through `100`).
   The defaults are `tier_max` `2` and `limit` `50`. Any other query is
   HTTP 400.

@@ -167,6 +167,9 @@ page polls the three reads every 15 seconds.
 The page also shows a live `open_jobs` total from the jobs list. It
 refreshes on load, on the 15 second poll, and on each `contrib_verdict`
 event. The public dashboard is `https://z23.sh/contrib`.
+The live public job feed is `https://z23.sh/api/v1/contrib/jobs`.
+A shareable profile for one 64-hex key is
+`https://z23.sh/explorer/contrib?key=<64-hex>`.
 
 A public-node operator can serve the jobs and verdicts reads from
 operator state files instead of the datadir ledgers. Set
@@ -233,13 +236,34 @@ resolution, and the canonical `-datadir` is never touched.
 
    When `out` is omitted, the policy path is
    `$HOME/.config/z23/contrib-worker.json`. The reply field `next_steps`
-   names `z23 contrib next --config=<policy>` for one pick.
+   names `z23 contrib next --config=<policy>` for one pick. Pass
+   `--from_node=true` when this machine already runs a node. Init then
+   stamps `--from_node=true` into the generated unit, LaunchAgent, and
+   Windows task, and a tick reads the node instead of `board.json`.
+
+   Optional fields in that JSON steer areas and the host. `denied_areas`
+   is a list of area names to skip. `area_weights` is objects
+   `{"area":"<name>","weight_bps":N}` with `N` from 1 to 10000; an empty
+   list shares open work equally. `quiet_hours_local` is empty or one
+   `HH:MM-HH:MM` local window. A fresh file writes `allow_on_battery`
+   false and `max_host_load_pct` 0 (the load cap stays off until you set
+   1..100). A non-empty window or a positive load cap arms the host
+   yield guard described in
+   [Volunteer autopilot](../docs/agent/VOLUNTEER_AUTOPILOT.md).
 
 <!-- claim: symbol-present fleet.contrib.init engine/composition/commands/fleet.def # private worker policy -->
 <!-- claim: symbol-present zcl_contrib_probe_host tools/command/native_contrib_probe.h # zero-subprocess host probe -->
 <!-- claim: symbol-present crypto-tests,codecs-parsers,docs-claims tools/command/native_contrib_init_spec.c # default init areas -->
 <!-- claim: symbol-present platform_private_file_publish_no_clobber tools/command/native_contrib_init_io.c # owner-only policy write -->
 <!-- claim: symbol-present 0600 platform/modules/platform/src/private_file.c # owner-only create mode -->
+<!-- claim: symbol-present from_node tools/command/native_contrib_init_spec.c # init stamps from_node into templates -->
+<!-- claim: symbol-present --from_node=true tools/command/native_contrib_init.c # generated autopilot reads the node -->
+<!-- claim: symbol-present denied_areas tools/command/native_contrib_policy.c # policy areas to skip -->
+<!-- claim: symbol-present area_weights tools/command/native_contrib_policy.c # policy area targets -->
+<!-- claim: symbol-present weight_bps tools/command/native_contrib_policy_steer.c # weight 1..10000 -->
+<!-- claim: symbol-present quiet_hours_local tools/command/native_contrib_host_guard.h # local yield window -->
+<!-- claim: symbol-present allow_on_battery tools/command/native_contrib_host_guard.h # battery yield flag -->
+<!-- claim: symbol-present max_host_load_pct tools/command/native_contrib_host_guard.h # host load cap -->
 
 3. **Dry-run the autopilot, then leave it running.** `fleet.contrib.autopilot`
    ticks one pinned worker from the policy and a board file.
@@ -276,6 +300,28 @@ resolution, and the canonical `-datadir` is never touched.
    ```bash
    systemctl --user daemon-reload && systemctl --user enable --now z23-contrib-autopilot.timer
    ```
+
+   On macOS, pass an absolute `launchd_plist_out`. The plist label is
+   `com.z23.contrib.autopilot`, it starts at load, and it repeats every
+   300 seconds at `Nice` 15. Load it with one `launchctl` line:
+
+   ```bash
+   build/bin/z23 contrib init --handle=<name> --pinned_maintainer=<64-hex> --launchd_plist_out="$HOME/Library/LaunchAgents/com.z23.contrib.autopilot.plist"
+   launchctl load -w "$HOME/Library/LaunchAgents/com.z23.contrib.autopilot.plist"
+   ```
+
+   On Windows, pass an absolute `windows_task_xml_out`. The task runs
+   `z23.exe contrib autopilot` every 5 minutes after logon (`PT5M`) and
+   does not start on battery. Register it with one `schtasks` line:
+
+   ```bash
+   build/bin/z23 contrib init --handle=<name> --pinned_maintainer=<64-hex> --windows_task_xml_out=C:/z23/z23-contrib-autopilot.xml
+   schtasks /Create /TN Z23ContribAutopilot /XML C:/z23/z23-contrib-autopilot.xml
+   ```
+
+   With a local node, add `--from_node=true` to that init line. The
+   generated Linux unit, macOS plist, and Windows task then pass
+   `--from_node=true`, and the tick does not need `board.json`.
 
    The board file is the offline snapshot or a live envelope. A live
    board is the JSON reply of `fleet.board.list`: schema `zcl.result.v1`
@@ -319,6 +365,12 @@ resolution, and the canonical `-datadir` is never touched.
 <!-- claim: symbol-present Persistent=true tools/command/native_contrib_init.c # catch up missed ticks -->
 <!-- claim: symbol-present z23-contrib-autopilot.service tools/command/native_contrib_init.c # default timer service -->
 <!-- claim: symbol-present daemon-reload tools/command/native_contrib_init.c # timer enable next step -->
+<!-- claim: symbol-present launchd_plist_out tools/command/native_contrib_init_spec.c # optional LaunchAgent path -->
+<!-- claim: symbol-present com.z23.contrib.autopilot tools/command/native_contrib_init_plist.c # LaunchAgent label -->
+<!-- claim: symbol-present launchctl tools/command/native_contrib_init.c # load the LaunchAgent -->
+<!-- claim: symbol-present windows_task_xml_out tools/command/native_contrib_init_spec.c # optional Windows task XML -->
+<!-- claim: symbol-present PT5M tools/command/native_contrib_init_wintask.c # five minute task interval -->
+<!-- claim: symbol-present Z23ContribAutopilot tools/command/native_contrib_init.c # schtasks task name -->
 <!-- claim: symbol-present zcl_contrib_next_is_live tools/command/native_contrib_next_live.c # live board envelope detection -->
 <!-- claim: symbol-present zcl.fleet_board_list.v1 tools/command/native_contrib_next_live.c # live board data schema -->
 <!-- claim: symbol-present ap_pick_driver_from_probe tools/command/native_contrib_autopilot_pick.c # auto driver pick with cooldown -->
@@ -342,8 +394,16 @@ resolution, and the canonical `-datadir` is never touched.
    `yielded_tie`, `preflight_caught`, and `paused`. A pause sentinel
    still wins, and a symlink status file fails closed.
 
+   `z23 contrib me` also prints a `Drivers:` line for up to four AI
+   drivers. `z23 contrib card` prints a shareable ASCII impact card
+   from local verdicts. `--format=markdown` prints the same card as
+   Markdown. Open the public profile at
+   `https://z23.sh/explorer/contrib?key=<64-hex>`.
+
    ```bash
    build/bin/z23 contrib me
+   build/bin/z23 contrib card
+   build/bin/z23 contrib card --format=markdown
    build/bin/z23 contrib stats
    build/bin/z23 contrib stats --verify=true --repo_root=. --ref=origin/main
    build/bin/z23 contrib pause
@@ -362,6 +422,10 @@ resolution, and the canonical `-datadir` is never touched.
 <!-- claim: symbol-present status.json tools/command/native_contrib_cli_me_status.c # live autopilot status file -->
 <!-- claim: symbol-present zcl_contrib_telemetry_outcome_kind tools/command/native_contrib_telemetry.h # canonical outcome classes -->
 <!-- claim: symbol-present yielded_tie tools/command/native_contrib_telemetry_json.c # canonical outcome names -->
+<!-- claim: symbol-present Drivers: tools/command/cli_render_contrib_ux_extra.c # per-driver line on contrib me -->
+<!-- claim: symbol-present fleet.contrib.card engine/composition/commands/fleet.def # shareable impact card -->
+<!-- claim: symbol-present markdown tools/command/native_contrib_card_cmd.c # markdown card format -->
+<!-- claim: symbol-present /explorer/contrib?key= contexts/explorer/views/src/explorer_contrib_view_js.c # public profile query -->
 
 ## Local cookie-free Agent REST API
 
