@@ -2,6 +2,7 @@
  * purpose: Read-only contributor leaderboard and self-rank for Agent REST. */
 #include "config/boot_agent_rest.h"
 #include "boot_agent_rest_contrib_stats_internal.h"
+#include "controllers/api_contrib_breakdowns.h"
 
 #include "base/safe_alloc.h"
 
@@ -225,7 +226,8 @@ static bool cs_board_json(struct json_value *out, const struct zcl_contrib_stats
     ok = cs_emit_matches(&entries, ledger, q, &tot) &&
          json_push_kv_bool(out, "ok", true) &&
          json_push_kv_str(out, "schema", cs_board_schema) &&
-         cs_push_totals(out, &tot) && json_push_kv(out, "entries", &entries);
+         cs_push_totals(out, &tot) && json_push_kv(out, "entries", &entries) &&
+         api_contrib_emit_areas_summary(out, ledger);
     json_free(&entries);
     return ok;
 }
@@ -297,8 +299,13 @@ static bool cs_me_json(struct json_value *out, const struct zcl_contrib_stats_le
     if (!json_push_kv_bool(out, "ok", true) || !json_push_kv_str(out, "schema", cs_me_schema))
         return false;
     row = cs_find(ledger, q->key, &rank);
-    if (!row) return cs_me_new(out, ledger->row_count);
-    return cs_me_known(out, row, rank, ledger->row_count);
+    if (!row) {
+        if (!cs_me_new(out, ledger->row_count)) return false;
+    } else if (!cs_me_known(out, row, rank, ledger->row_count)) {
+        return false;
+    }
+    /* by_area[] and drivers[] stay present (empty) for unknown keys. */
+    return api_contrib_emit_me_breakdowns(out, ledger, q->key);
 }
 
 static bool cs_answer(const struct rpc_http_rest_request *req,

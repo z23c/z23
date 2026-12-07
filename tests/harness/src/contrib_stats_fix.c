@@ -40,7 +40,8 @@ struct t_ev t_ev(char keyc, const char *handle, const char *area,
     struct t_ev e;
     memset(&e, 0, sizeof e);
     e.keyc = keyc; e.handle = handle; e.card = "card-1"; e.area = area;
-    e.status = "landed"; e.sha = sha; e.at = at; e.attempt = attempt; e.turn = turn;
+    e.status = "landed"; e.driver = NULL; e.sha = sha; e.at = at;
+    e.attempt = attempt; e.turn = turn;
     return e;
 }
 bool t_cat(char *line, size_t cap, int *n, const char *fmt, long long v,
@@ -68,6 +69,8 @@ bool t_json(char *dst, size_t cap, const struct t_ev *e)
                  e->assertions, e->defects, e->repros);
     if (n < 0 || (size_t)n >= sizeof line) return false;
     if (e->handle && !t_cat(line, sizeof line, &n, ",\"handle\":\"%s\"", 0, e->handle))
+        return false;
+    if (e->driver && !t_cat(line, sizeof line, &n, ",\"driver\":\"%s\"", 0, e->driver))
         return false;
     if (e->warn_on && !t_cat(line, sizeof line, &n, ",\"warnings_delta\":%lld",
                              e->warnings, NULL))

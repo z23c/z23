@@ -2,6 +2,7 @@
  * purpose: Public contributor leaderboard and self-rank JSON. */
 #include "api_controller_internal.h"
 #include "api_controller_contrib_internal.h"
+#include "controllers/api_contrib_breakdowns.h"
 
 #include "base/safe_alloc.h"
 #include "command/native_contrib_stats.h"
@@ -194,6 +195,7 @@ static bool ac_board_json(struct json_value *out,
     ok = ok && json_push_kv_str(out, "schema", ac_board_schema);
     ok = ok && ac_push_totals(out, &tot);
     ok = ok && json_push_kv(out, "entries", &entries);
+    ok = ok && api_contrib_emit_areas_summary(out, ledger);
     json_free(&entries);
     return ok;
 }
@@ -277,8 +279,10 @@ static bool ac_me_json(struct json_value *out,
     if (head) head = json_push_kv_str(out, "schema", ac_me_schema);
     if (!head) return false;
     row = ac_find(ledger, q->key, &rank);
-    if (row) return ac_me_known(out, row, rank, ledger->row_count);
-    return ac_me_new(out, ledger->row_count);
+    if (row) head = ac_me_known(out, row, rank, ledger->row_count);
+    else head = ac_me_new(out, ledger->row_count);
+    /* by_area[] and drivers[] stay present (empty) for unknown keys. */
+    return head && api_contrib_emit_me_breakdowns(out, ledger, q->key);
 }
 
 static enum api_contrib_load_kind ac_fill(

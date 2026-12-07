@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_stats_breakdown_cases.c", CAP_NONE, "Builds in-memory verdict text with optional driver fields for contributor stats proofs. Opens no file and starts no process.")

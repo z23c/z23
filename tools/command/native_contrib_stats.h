@@ -17,6 +17,7 @@ struct zcl_contrib_stat_event {
     char handle[33];
     char card_id[65];
     char area[24];
+    char driver[16]; /* optional; empty when the verdict line omits it */
     char landed_commit[41];
     int attempt;
     int64_t warnings_delta;

@@ -82,6 +82,28 @@ static bool cs_jint(const struct json_value *obj, const char *key,
     return true;
 }
 
+/* Optional "driver" is attribution metadata, never a line verdict: absent,
+ * null, non-string, control-character, or oversized values sanitize to an
+ * empty field (long names truncate) so legacy lines without a driver still
+ * ingest and a corrupt one never drops a landed slice. */
+static void cs_fill_driver(const struct json_value *obj,
+                           struct zcl_contrib_stat_event *e)
+{
+    const struct json_value *v = json_get(obj, "driver");
+    const char *s;
+    size_t i = 0;
+    e->driver[0] = '\0';
+    if (!v || v->type != JSON_STR) return;
+    s = json_get_str(v);
+    if (!s) return;
+    for (; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return;
+    }
+    for (i = 0; s[i] && i + 1 < sizeof e->driver; i++) e->driver[i] = s[i];
+    e->driver[i] = '\0';
+}
+
 static bool cs_fill_ids(const struct json_value *obj,
                         struct zcl_contrib_stat_event *e)
 {
@@ -90,6 +112,7 @@ static bool cs_fill_ids(const struct json_value *obj,
     if (!cs_jstr_req(obj, "card_id", e->card_id, sizeof e->card_id)) return false;
     if (!cs_jstr_req(obj, "area", e->area, sizeof e->area)) return false;
     if (!cs_jhex(obj, "landed_commit", e->landed_commit, 40)) return false;
+    cs_fill_driver(obj, e);
     return true;
 }
 

@@ -10,7 +10,7 @@
 
 struct t_ev {
     char keyc;
-    const char *handle, *card, *area, *status;
+    const char *handle, *card, *area, *status, *driver;
     unsigned sha;
     long long at, turn, assertions, defects, repros;
     int attempt, warnings, warn_on, upper_key;

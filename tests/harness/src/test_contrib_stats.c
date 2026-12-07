@@ -419,6 +419,7 @@ int test_contrib_stats(void)
     int failures = 0;
     extern int contrib_verify_cases(void);
     extern int contrib_stats_verify_cases(void);
+    extern int contrib_stats_breakdown_cases(void);
     failures += t_jsonl();
     failures += t_git_case();
     failures += t_tiers();
@@ -429,5 +430,6 @@ int test_contrib_stats(void)
     failures += t_wide();
     failures += contrib_verify_cases();
     failures += contrib_stats_verify_cases();
+    failures += contrib_stats_breakdown_cases();
     return failures;
 }
