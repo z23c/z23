@@ -8,9 +8,48 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
 
 #undef NDEBUG
 #include <assert.h>
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *bhg_mkdtemp(char *templ) {
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 static void corrupt(blue_host_gui_facts *facts, char *field) {
     assert(field[0]);
@@ -173,7 +212,7 @@ static void assert_log_records(const char *directory,
 
 static void test_render(const blue_host_gui_facts *facts) {
     char directory[] = "/tmp/zcl-blue-host-gui-XXXXXX";
-    assert(mkdtemp(directory));
+    assert(bhg_mkdtemp(directory));
     const char *names[] = {"light.png", "dark.png", "large.png",
                            "large-dark.png"};
     const bool dark[] = {false, true, false, true};

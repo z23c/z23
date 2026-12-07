@@ -10,10 +10,50 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
 
 #ifndef __ANDROID__
 #error This acceptance test requires Android Bionic.
 #endif
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *caa_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 static atomic_bool release_worker;
 static atomic_bool worker_ready;
@@ -157,7 +197,7 @@ int main(void)
     have_original = true;
     selected = select_cpu(&original);
     CHECK(selected >= 0);
-    CHECK(mkdtemp(root) != NULL);
+    CHECK(caa_mkdtemp(root) != NULL);
     have_fixture = true;
     CHECK(populate_fixture(root, selected));
     cpu_topology_set_sysfs_root_for_testing(root);

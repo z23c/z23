@@ -21,6 +21,17 @@
 
 #define TXID "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+/* Windows has no setenv. _putenv_s copies the pair into the environment;
+ * an empty value drops the name. */
+static int wr_setenv(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
 static int forced_exit;
 static int spawn_error;          /* when set, the next posix_spawn fails with it */
 static atomic_bool stuck_next;   /* when set, the next posix_spawn forks a child that never reaches exec */
@@ -403,8 +414,8 @@ int main(int argc, char **argv)
     char out[256], dir[400];
     struct zapp_runtime r = {0};
     assert(root && root[0] == '/');
-    assert(setenv("ZCL_WALLET_PASSPHRASE", "decoy", 1) == 0 && setenv("ZCL_ALLOW_PLAINTEXT_WALLET", "1", 1) == 0);
-    assert(setenv("ZCL_RECOVERY_PHRASE", "decoy words", 1) == 0 && setenv("ZCL_WALLET_NO_PHRASE_BACKUP", "1", 1) == 0);
+    assert(wr_setenv("ZCL_WALLET_PASSPHRASE", "decoy") == 0 && wr_setenv("ZCL_ALLOW_PLAINTEXT_WALLET", "1") == 0);
+    assert(wr_setenv("ZCL_RECOVERY_PHRASE", "decoy words") == 0 && wr_setenv("ZCL_WALLET_NO_PHRASE_BACKUP", "1") == 0);
     assert(pthread_mutex_init(&r.mutex, NULL) == 0);
     r.startup_auth = zapp_startup_auth_new(); assert(r.startup_auth);
     zapp_nodelog_init(&r.log, NULL, NULL);

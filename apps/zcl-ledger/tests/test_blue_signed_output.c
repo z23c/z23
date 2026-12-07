@@ -10,9 +10,47 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
 
 #undef NDEBUG
 #include <assert.h>
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *bso_mkdtemp(char *templ) {
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 static int fault_directory_fd = -1;
 static bool fail_directory_sync, fail_rollback_unlink;
@@ -154,7 +192,7 @@ static void check_failed_rollback_can_leave_complete_file(
 int main(void) {
     mode_t previous_umask = umask(0077);
     char directory[] = "/tmp/zcl-blue-signed-output-XXXXXX";
-    assert(mkdtemp(directory));
+    assert(bso_mkdtemp(directory));
     char crashed[256], published[256], raced[256], linked[256];
     path_in(crashed, directory, "crashed.bin");
     path_in(published, directory, "published.bin");
