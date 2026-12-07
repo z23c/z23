@@ -780,16 +780,19 @@ static bool rfs_case_drains_halfclosed_loopback(void)
 /* ── Reserved fast lane ───────────────────────────────────────────
  *
  * Every general worker parked inside a blocking method must not stop the
- * lock-free status call from answering. Four "block" requests occupy the
- * four general workers (a condvar handshake proves each entered its
- * handler and none can return), then dumpstate ["status_frontdoor"] must
- * get a full reply while the gate is still closed. dumpstate with any
- * other key is not allowlisted and must wait behind the workers. */
+ * lock-free status call from answering. One "block" request per general
+ * worker (RPC_HTTP_WORKERS of them) occupies the pool (a condvar
+ * handshake proves each entered its handler and none can return), then
+ * dumpstate ["status_frontdoor"] must get a full reply while the gate is
+ * still closed. dumpstate with any other key is not allowlisted and must
+ * wait behind the workers. */
 #if !defined(_WIN32)
 #include <pthread.h>
 #include "../../../engine/modules/rpc/src/httpserver_fastlane.h"
+#include "../../../engine/modules/rpc/src/httpserver_request.h"
+#include "base/safe_alloc.h"
 
-#define RFS_LANE_BLOCKERS 4
+#define RFS_LANE_BLOCKERS RPC_HTTP_WORKERS
 #define RFS_LANE_REPLY_MS 5000  /* real-clock: upper bound on a loopback reply */
 #define RFS_LANE_QUIET_MS 300   /* real-clock: window proving no reply arrives */
 
@@ -828,6 +831,45 @@ static bool rfs_lane_getblockcount(const struct json_value *params, bool help,
 {
     (void)params; (void)help;
     json_set_int(result, RFS_LANE_TIP_HEIGHT);
+    return true;
+}
+
+/* Stands in for the real bounded getblockchaininfo: the provable-tip
+ * atomic plus in-memory chain resolution, no node.db access. */
+static bool rfs_lane_getblockchaininfo(const struct json_value *params,
+                                       bool help, struct json_value *result)
+{
+    (void)params; (void)help;
+    json_set_object(result);
+    return json_push_kv_str(result, "chain", "rest") &&
+           json_push_kv_int(result, "blocks", RFS_LANE_TIP_HEIGHT) &&
+           json_push_kv_bool(result, "initialblockdownload", false);
+}
+
+/* Stands in for the REST status/health reads: answers 200 for exactly
+ * the two fast-lane paths and nothing else (the ownership of resp->body
+ * transfers to the dispatch layer, which frees it after sending). */
+static bool rfs_lane_rest_serve(const struct rpc_http_rest_request *req,
+                                struct rpc_http_rest_response *resp,
+                                void *user_ctx)
+{
+    (void)user_ctx;
+    if (req == NULL || resp == NULL ||
+        (strcmp(req->path, "/api/v1/status") != 0 &&
+         strcmp(req->path, "/api/v1/health") != 0))
+        return false;
+    char body[64];
+    int n = snprintf(body, sizeof(body), "{\"ok\":true,\"path\":\"%s\"}",
+                     req->path);
+    if (n <= 0 || (size_t)n >= sizeof(body))
+        return false;
+    resp->body = zcl_malloc((size_t)n + 1, "rfs rest body");
+    if (!resp->body)
+        return false;
+    memcpy(resp->body, body, (size_t)n + 1);
+    resp->body_len = (size_t)n;
+    resp->status_code = 200;
+    resp->status_text = "OK";
     return true;
 }
 
@@ -870,6 +912,27 @@ static bool rfs_lane_reply_has(int fd, const char *want, int ms)
         n += (size_t)r;
         buf[n] = '\0';
         if (strstr(buf, want) != NULL) return true;
+    }
+    return false;
+}
+
+/* True when a reply containing both markers arrives within ms. The
+ * buffer is local per call, so a probe checks status line and body in
+ * one pass. */
+static bool rfs_lane_reply_all(int fd, const char *first, const char *second,
+                               int ms)
+{
+    char buf[2048];
+    size_t n = 0;
+    buf[0] = '\0';
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    while (n < sizeof(buf) - 1 && poll(&p, 1, ms) > 0) {
+        ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+        buf[n] = '\0';
+        if (strstr(buf, first) != NULL && strstr(buf, second) != NULL)
+            return true;
     }
     return false;
 }
@@ -982,7 +1045,9 @@ static bool rfs_case_fast_lane_allowlist(void)
         { "getblockcount", "[]", true },
         { "getbestblockhash", "[]", true },
         { "getconnectioncount", "[]", true },
+        { "getblockchaininfo", "[]", true },
         { "getblockcount", "[1]", false },
+        { "getblockchaininfo", "[1]", false },
         { "getnetworkinfo", "[]", false },
         { "getblock", "[]", false },
     };
@@ -1124,6 +1189,236 @@ static bool rfs_case_fast_lane_header_nul(void)
            ok ? "OK" : "FAIL");
     return ok;
 }
+
+/* The classifier's REST surface: exactly the two bodyless GET status
+ * reads. Everything else -- events, wallet, peers, POST, longer paths,
+ * and any GET that claims a body -- must stay on the general workers. */
+static bool rfs_case_fast_lane_rest_allowlist(void)
+{
+    static const struct {
+        const char *raw;
+        bool matches;
+    } cases[] = {
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:8023\r\n\r\n", true },
+        { "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n", true },
+        { "GET /api/v1/status?foo=bar HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", true },
+        { "GET /api/v1/health?foo=bar HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", true },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n", true },
+        { "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET /api/v1/wallet/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET /api/v1/peers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "POST /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET /api/v1/status/extra HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET /api/v1/health/extra HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Transfer-Encoding: chunked\r\n\r\n", false },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Content-Length: 1\r\n\r\n", false },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Content-Length: 0\r\nContent-Length: 0\r\n\r\n", false },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Content-Length: abc\r\n\r\n", false },
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "X-Pad: x\nContent-Length: 0\r\n\r\n", false },
+        { "GET /api/v1/status", false },
+        { "HEAD /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+        { "GET  /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", false },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (rpc_http_test_fastlane_peek_matches(cases[i].raw) !=
+            cases[i].matches)
+            ok = false;
+    }
+    printf("frontdoor fast lane REST reads are exactly GET status and "
+           "health... %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+/* Drive the production request handler directly (no listener, no
+ * workers) with a reserved-lane context and report the reply's first
+ * line: the fast lane must refuse metrics, events and every REST path
+ * outside the status reads without ever running them. */
+static bool rfs_lane_boundary_reply(const char *request, const char *expect)
+{
+    platform_socket_t pair[2];
+    if (!platform_socket_pair(pair))
+        return false;
+    bool ok = platform_socket_send_all(pair[0], request, strlen(request));
+    if (ok) {
+        struct rpc_table table;
+        rpc_table_init(&table);
+        const struct rpc_http_request_context context = {
+            .table = &table, .fast_lane = true, .metrics_http_enable = true,
+        };
+        rpc_http_request_handle((struct rpc_conn){.fd = pair[1]}, &context);
+        pair[1] = PLATFORM_SOCKET_INVALID; /* handler closed its end */
+        char response[1024];
+        (void)platform_socket_set_receive_timeout(pair[0], 2000);
+        int received = platform_socket_receive(pair[0], response,
+                                                sizeof(response) - 1);
+        ok = received > 0;
+        if (ok) {
+            response[received] = '\0';
+            ok = strstr(response, expect) == response;
+        }
+    }
+    platform_socket_close(pair[0]);
+    if (pair[1] != PLATFORM_SOCKET_INVALID) platform_socket_close(pair[1]);
+    return ok;
+}
+
+static bool rfs_case_fast_lane_boundary(void)
+{
+    static const struct {
+        const char *request;
+        const char *expect;
+    } cases[] = {
+        { "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 503 Service Unavailable" },
+        { "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 503 Service Unavailable" },
+        { "GET /events?domain=chain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 503 Service Unavailable" },
+        { "GET /api/v1/peers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 503 Service Unavailable" },
+        { "POST /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Content-Length: 0\r\n\r\n",
+          "HTTP/1.1 503 Service Unavailable" },
+        /* The allowlisted read passes the boundary and reaches the REST
+         * layer's own loopback guard (a socketpair is not loopback TCP),
+         * proving the boundary lets exactly the status reads through. */
+        { "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 403 Forbidden" },
+        { "GET /api/v1/health?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+          "HTTP/1.1 403 Forbidden" },
+    };
+    bool ok = true;
+    set_rpc_warmup_finished();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (!rfs_lane_boundary_reply(cases[i].request, cases[i].expect))
+            ok = false;
+    }
+    set_rpc_warmup_started("test");
+    printf("frontdoor fast lane refuses metrics, events and non-status "
+           "REST... %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+/* One bodyless REST probe: connect, send the whole request, return the
+ * fd with the reply pending. */
+static int rfs_lane_rest_connect(uint16_t port, const char *target)
+{
+    int fd = (int)platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", target);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
+        write(fd, req, (size_t)rlen) != rlen) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* The gate statics survive between cases; a fresh saturation run must
+ * start from zero entered blockers and a closed gate. */
+static void rfs_lane_reset_gate(void)
+{
+    pthread_mutex_lock(&rfs_gate_mu);
+    rfs_gate_entered = 0;
+    rfs_gate_open = false;
+    pthread_mutex_unlock(&rfs_gate_mu);
+}
+
+/* The 2026-12-07 Windows P0: park every general worker on a blocking
+ * RPC, then GET /api/v1/status, GET /api/v1/health AND POST
+ * getblockchaininfo must each answer 200 OK through the reserved fast
+ * lane while the gate is still closed; a non-allowlisted REST read
+ * stays queued and is served only after release. */
+static bool rfs_lane_rest_exercise(uint16_t port)
+{
+    int blockers[RFS_LANE_BLOCKERS];
+    bool ok = true;
+    for (int i = 0; i < RFS_LANE_BLOCKERS; i++) {
+        blockers[i] = rfs_lane_connect(port, "block", "[]");
+        RFS_LANE_STEP(blockers[i] >= 0, "connect blocker");
+    }
+    RFS_LANE_STEP(rfs_lane_wait_entered(RFS_LANE_BLOCKERS),
+                  "blockers entered");
+    int status = ok ? rfs_lane_rest_connect(port, "/api/v1/status") : -1;
+    int health = ok ? rfs_lane_rest_connect(port, "/api/v1/health") : -1;
+    RFS_LANE_STEP(status >= 0 && health >= 0, "connect REST reads");
+    RFS_LANE_STEP(rfs_lane_reply_all(status, "HTTP/1.1 200",
+                                     "\"path\":\"/api/v1/status\"",
+                                     RFS_LANE_REPLY_MS), "status reply");
+    RFS_LANE_STEP(rfs_lane_reply_all(health, "HTTP/1.1 200",
+                                     "\"path\":\"/api/v1/health\"",
+                                     RFS_LANE_REPLY_MS), "health reply");
+    int info = ok ? rfs_lane_connect(port, "getblockchaininfo", "[]") : -1;
+    RFS_LANE_STEP(info >= 0, "connect getblockchaininfo");
+    RFS_LANE_STEP(rfs_lane_reply_all(info, "HTTP/1.1 200",
+                                     "\"chain\":\"rest\"",
+                                     RFS_LANE_REPLY_MS),
+                  "getblockchaininfo answered while workers blocked");
+    int other = ok ? rfs_lane_rest_connect(port, "/api/v1/peers") : -1;
+    RFS_LANE_STEP(other >= 0, "connect non-allowlisted REST");
+    RFS_LANE_STEP(!rfs_lane_reply_has(other, "HTTP/1.1",
+                                      RFS_LANE_QUIET_MS),
+                  "non-allowlisted REST stays queued");
+    rfs_lane_open_gate();
+    RFS_LANE_STEP(rfs_lane_reply_has(other, "HTTP/1.1 404",
+                                     RFS_LANE_REPLY_MS),
+                  "queued REST served after release");
+    for (int i = 0; i < RFS_LANE_BLOCKERS; i++) {
+        if (blockers[i] >= 0) close(blockers[i]);
+    }
+    if (status >= 0) close(status);
+    if (health >= 0) close(health);
+    if (info >= 0) close(info);
+    if (other >= 0) close(other);
+    return ok;
+}
+
+static bool rfs_case_fast_lane_rest(void)
+{
+    char rpcdir[512];
+    printf("frontdoor fast lane answers REST status and health while "
+           "workers are blocked... ");
+
+    test_make_tmpdir(rpcdir, sizeof(rpcdir), "rpc_frontdoor", "fastlane_rest");
+    uint16_t port = rfs_free_port();
+    struct rpc_table tbl;
+    rpc_table_init(&tbl);
+    struct rpc_command blk = { "test", "block", rfs_lane_block, true };
+    struct rpc_command gbci = { "test", "getblockchaininfo",
+                                rfs_lane_getblockchaininfo, true };
+    rpc_http_set_rest_handler(rfs_lane_rest_serve, NULL);
+    bool ok = port != 0 && rpc_table_append(&tbl, &blk) &&
+              rpc_table_append(&tbl, &gbci) &&
+              rpc_http_start(&tbl, port, "u", "p", rpcdir);
+    if (ok) {
+        set_rpc_warmup_finished();
+        rfs_lane_reset_gate();
+        ok = rfs_lane_rest_exercise(port);
+        rfs_lane_open_gate();
+        rpc_http_stop();
+        set_rpc_warmup_started("test");
+    }
+    rpc_http_set_rest_handler(NULL, NULL);
+    test_rm_rf(rpcdir);
+    printf(ok ? "OK\n" : "FAIL\n");
+    return ok;
+}
 #endif
 
 /* S674 transport regressions: also runnable without the admission queue. */
@@ -1221,6 +1516,9 @@ int test_rpc_frontdoor_slots(void)
         rfs_case_fast_lane_framing,
         rfs_case_fast_lane_header_nul,
         rfs_case_fast_lane_serves_status,
+        rfs_case_fast_lane_rest_allowlist,
+        rfs_case_fast_lane_boundary,
+        rfs_case_fast_lane_rest,
 #endif
     };
     for (size_t i = 0; i < sizeof(local_cases) / sizeof(local_cases[0]); i++) {
@@ -1229,6 +1527,6 @@ int test_rpc_frontdoor_slots(void)
 
     rpc_http_test_queue_reset(-1);
 
-    printf("\n%d rpc front-door slot tests, %d failed\n", 15, failures);
+    printf("\n%d rpc front-door slot tests, %d failed\n", 18, failures);
     return failures;
 }

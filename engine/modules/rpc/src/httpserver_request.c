@@ -486,6 +486,67 @@ static void http_send_lane_refusal(struct rpc_conn *conn)
     rpc_conn_send_response(conn, 503, "Service Unavailable", errbuf, elen);
 }
 
+/* Reserved-lane execution boundary for the REST tree, mirroring the
+ * JSON-RPC guard in http_dispatch_json_rpc: after warmup the lane runs
+ * only the two bodyless GET status reads. During warmup both reads are
+ * served anyway, and rest_admit keeps refusing everything else, so no
+ * non-allowlisted request can bypass the lane in any state. */
+static bool http_lane_refuses_rest(
+    const struct rpc_http_request_context *context,
+    const char *method, const char *path)
+{
+    return context->fast_lane && !rpc_is_in_warmup(NULL, 0) &&
+           !rpc_http_fastlane_allows_rest(method, path);
+}
+
+/* The GET /metrics and GET /events routes, including their reserved-lane
+ * refusal. Returns true when the request is fully handled (caller exits);
+ * false when it must fall through to the non-POST rejection below,
+ * exactly as the inline branches did. */
+static bool http_handle_get_routes(
+    struct rpc_conn *conn,
+    const struct rpc_http_request_context *context,
+    struct rpc_http_peer_key peer,
+    const char *method,
+    const char *path,
+    platform_socket_t client_fd,
+    char *line,
+    size_t line_sz,
+    bool *fd_transferred)
+{
+    if (strcmp(method, "GET") != 0)
+        return false;
+    /* GET /metrics serves Prometheus text when enabled via
+     * ZCL_METRICS_HTTP_ENABLE=1. Auth required -- same Basic-auth
+     * cookie the wallet endpoints use. Scrapers point
+     * `basic_auth.password_file` at the cookie and authenticate as
+     * `zclassic-cli` does. Rate-limit + ban middleware has already
+     * run for this connection above. The reserved lane never scrapes
+     * metrics: the renderer is not on the lock-free allowlist. */
+    if (strcmp(path, "/metrics") == 0) {
+        if (context->fast_lane) {
+            http_send_lane_refusal(conn);
+            return true;
+        }
+        http_handle_metrics_route(conn, context, peer, line, line_sz);
+        return true;
+    }
+    /* WebSocket event stream at GET /events.
+     * Check for WebSocket upgrade request before rejecting non-POST.
+     * The path may include a query string: /events?domain=chain,peer
+     * The reserved lane never streams events: an SSE/WebSocket stream
+     * would park the one status worker. */
+    if (http_path_is_events(path)) {
+        if (context->fast_lane) {
+            http_send_lane_refusal(conn);
+            return true;
+        }
+        return http_handle_events_route(conn, context, path, client_fd,
+                                        peer, line, line_sz, fd_transferred);
+    }
+    return false;
+}
+
 /* Read the body, parse it, execute the method and write the envelope.
  * Every path in the original flows to the same point just before the
  * single exit, so this is one unconditional call for the caller. */
@@ -627,32 +688,19 @@ void rpc_http_request_handle(
 
     if (strcmp(path, "/api/v1") == 0 || strncmp(path, "/api/v1/", 8) == 0 ||
         strncmp(path, "/api/v1?", 8) == 0) {
+        if (http_lane_refuses_rest(context, method, path)) {
+            http_send_lane_refusal(&conn);
+            goto done;
+        }
         rpc_http_rest_dispatch(&conn, context, peer, method, path, version,
                                &tmo_slot, rpc_span);
         goto done;
     }
 
-    /* GET /metrics serves Prometheus text when enabled via
-     * ZCL_METRICS_HTTP_ENABLE=1. Auth required — same Basic-auth
-     * cookie the wallet endpoints use. Scrapers point
-     * `basic_auth.password_file` at the cookie and authenticate as
-     * `zclassic-cli` does. Rate-limit + ban middleware has already
-     * run for this connection above. */
-    if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
-        http_handle_metrics_route(&conn, context, peer,
-                                  line, sizeof(line));
+    if (http_handle_get_routes(&conn, context, peer, method, path,
+                               client_fd, line, sizeof(line),
+                               &fd_transferred))
         goto done;
-    }
-
-    /* WebSocket event stream at GET /events.
-     * Check for WebSocket upgrade request before rejecting non-POST.
-     * The path may include a query string: /events?domain=chain,peer */
-    if (strcmp(method, "GET") == 0 && http_path_is_events(path)) {
-        if (http_handle_events_route(&conn, context, path, client_fd,
-                                     peer, line, sizeof(line),
-                                     &fd_transferred))
-            goto done;
-    }
 
     size_t content_length = 0;
     if (!http_parse_and_authenticate_post(&conn, context, method, line,

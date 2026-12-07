@@ -12,9 +12,15 @@
 bool rpc_http_fastlane_allows(const char *method,
                               const struct json_value *params);
 
+/* True when (method, path) is one of the two bodyless REST status reads
+ * (GET /api/v1/status or GET /api/v1/health, path before an optional
+ * query string) the reserved lane may serve. Everything else is false. */
+bool rpc_http_fastlane_allows_rest(const char *method, const char *path);
+
 /* True when the connection's already-received bytes hold one complete
- * plain-text POST whose method is allowlisted. Never blocks and never
- * consumes bytes; TLS and incomplete requests report false. */
+ * plain-text allowlisted request: a POST JSON-RPC call, or a bodyless
+ * GET /api/v1/status or GET /api/v1/health read. Never blocks and
+ * never consumes bytes; TLS and incomplete requests report false. */
 bool rpc_http_fastlane_conn_matches(const struct rpc_conn *conn);
 
 #endif

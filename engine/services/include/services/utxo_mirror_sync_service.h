@@ -94,7 +94,7 @@ enum utxo_mirror_quarantine_cause {
 
 /* Operator rebuild as a job on the mirror thread. A wholesale rebuild outlasts
  * the node RPC deadline (10 s client, 10 s server kill) and would pin one of
- * the four RPC workers, so the RPC only REQUESTS it; the mirror thread runs it
+ * the RPC workers, so the RPC only REQUESTS it; the mirror thread runs it
  * between passes and records the typed outcome here for the caller to poll. */
 enum utxo_mirror_job_state {
     UTXO_MIRROR_JOB_IDLE = 0,    /* no job recorded since boot */

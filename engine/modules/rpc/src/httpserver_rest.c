@@ -3,6 +3,7 @@
 
 #include "httpserver_request.h"
 #include "httpserver_auth.h"
+#include "httpserver_fastlane.h"
 #include "platform/time_compat.h"
 #include "support/cleanse.h"
 #include "util/safe_alloc.h"
@@ -16,7 +17,12 @@
 #include <strings.h>
 
 #define REST_JSON "application/json; charset=utf-8"
-#define MAX_SSE_STREAMS (RPC_HTTP_WORKERS - 1)
+/* Pinned at three concurrent SSE streams, the exact cap
+ * test_agent_rest_v1.c's stream-capacity case exercises, independently
+ * of the worker count. RPC_HTTP_WORKERS is 8, so with every stream
+ * open five general workers stay free, plus the reserved fast-lane
+ * worker: status reads never queue behind streams. */
+#define MAX_SSE_STREAMS 3
 
 static _Atomic int rest_sse_streams;
 
@@ -319,7 +325,8 @@ static bool rest_authorize(struct rpc_conn *conn,
 static bool rest_admit(struct rpc_conn *conn,
                        const struct rpc_http_request_context *context,
                        struct rpc_http_peer_key peer, const char *method,
-                       const char *version, struct rest_headers *headers)
+                       const char *path, const char *version,
+                       struct rest_headers *headers)
 {
     if (conn->ssl || (!conn->peercred_verified && !rpc_http_peer_key_is_loopback(peer))) {
         (void)rest_read_headers(conn, NULL);
@@ -327,7 +334,11 @@ static bool rest_admit(struct rpc_conn *conn,
                     "Agent REST API is loopback-only");
         return false;
     }
-    if (context->fast_lane) {
+    if (context->fast_lane && !rpc_http_fastlane_allows_rest(method, path)) {
+        /* The request-level boundary in httpserver_request.c already
+         * refuses non-allowlisted REST after warmup; this check keeps
+         * the refusal fail-closed in every state (warmup included) and
+         * admits only the two lock-free GET status reads. */
         rest_refuse(conn, 503, "Service Unavailable", "RPC_BUSY",
                     "Agent REST API requires a regular RPC worker");
         return false;
@@ -510,7 +521,8 @@ void rpc_http_rest_dispatch(
     const char *version, int *tmo_slot, struct trace_span *span)
 {
     struct rest_headers headers = {.accept_key = strcmp(method, "POST") == 0};
-    bool admitted = rest_admit(conn, context, peer, method, version, &headers);
+    bool admitted = rest_admit(conn, context, peer, method, path, version,
+                               &headers);
     if (!admitted || strlen(path) == 1023) {
         memory_cleanse(headers.auth, sizeof(headers.auth));
         if (admitted)

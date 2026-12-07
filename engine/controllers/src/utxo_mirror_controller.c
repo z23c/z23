@@ -16,7 +16,7 @@
  *   - inside the node (service global set): rebuild directly;
  *   - in the CLI: forward to the node RPC method `utxomirrorrebuild`, which
  *     only REQUESTS the rebuild (it outlasts the 10 s RPC deadline and would
- *     pin one of the four RPC workers) and runs it on the mirror thread; the
+ *     pin one of the RPC workers) and runs it on the mirror thread; the
  *     CLI then polls that job and renders the typed result. It NEVER falls
  *     back to a local run: no answering node is NODE_UNAVAILABLE. */
 

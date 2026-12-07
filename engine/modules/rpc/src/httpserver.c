@@ -194,7 +194,8 @@ static bool rpc_tls_accept(struct rpc_conn *conn, SSL *ssl)
  * slowloris TLS client cannot stall every other TLS RPC connection.
  * Blocking-socket timeouts bound each read/write (5 s) but not the whole
  * handshake: a client dripping one byte every few seconds would hold the
- * worker for hours, and four such clients wedge every general worker. The
+ * worker for hours, and one such client per general worker (all
+ * RPC_HTTP_WORKERS of them) wedges the whole pool. The
  * request watchdog therefore bounds the handshake as a whole, as it does
  * the request that follows. False means the connection is closed. */
 static bool rpc_tls_handshake(struct rpc_conn *conn)

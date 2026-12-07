@@ -11,7 +11,13 @@
 
 #define HTTP_MAX_BODY_BYTES (10u * 1024u * 1024u)
 #define HTTP_MAX_REQUEST_HEADERS 512
-#define RPC_HTTP_WORKERS 4
+/* General request workers. Eight keeps five workers free even when the
+ * three pinned SSE streams (MAX_SSE_STREAMS in httpserver_rest.c) are
+ * all open, and the reserved fast-lane worker answers the lock-free
+ * status reads on top, so parked wallet/node.db calls cannot starve
+ * GET /api/v1/status, GET /api/v1/health or getblockchaininfo (the
+ * 2026-12-07 Windows "No Connection" wedge). */
+#define RPC_HTTP_WORKERS 8
 
 enum rpc_http_content_length_status {
     RPC_HTTP_LENGTH_VALID,

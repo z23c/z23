@@ -395,7 +395,7 @@ static bool registry_probe_reply_render(struct zcl_command_reply *reply,
  *
  * This runs the candidate body, which for a native bridge leaf issues one
  * loopback RPC. In the resident node that is a self-call served by a sibling
- * RPC worker (RPC_HTTP_WORKERS=4) under the client's receive timeout — it
+ * RPC worker (RPC_HTTP_WORKERS=8) under the client's receive timeout -- it
  * cannot wedge the activation path. */
 static bool registry_probe_cb(void *ctx, const char *leaf,
                               zcl_hotswap_handler_fn fn, char *why,
