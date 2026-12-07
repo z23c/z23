@@ -14,7 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
+#include "test/windows_compat.h"
 static const char k_owner[] =
     "int zsb_paths_disjoint(const char *left, const char *right)\n"
     "{\n"

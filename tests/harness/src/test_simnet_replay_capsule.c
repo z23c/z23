@@ -7,11 +7,13 @@
 
 #include "simnet_replay_capsule.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "test/windows_compat.h"
 
 static int src_capture(int argc, char **argv, const char *log, char *got, size_t cap, int *rc)
 {
@@ -214,6 +216,18 @@ static int test_simnet_replay_fail(const char *dir)
     return failures;
 }
 
+static int src_mkfifo(const char *path, unsigned mode)
+{
+#if defined(_WIN32)
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+#else
+    return mkfifo(path, (mode_t)mode);
+#endif
+}
+
 static int test_simnet_replay_file(const char *dir)
 {
     int failures = 0;
@@ -266,7 +280,7 @@ static int test_simnet_replay_file(const char *dir)
         ASSERT(src_capture(4, bad_argv, log, got, sizeof got, &rc) == 0);
         ASSERT(rc == 1);
         ASSERT(strstr(got, "found 1 file(s) but none matched seed_0x<HEX>.tape") != NULL);
-        ASSERT(mkfifo(fifo, 0600) == 0);
+        ASSERT(src_mkfifo(fifo, 0600) == 0);
         ASSERT(src_capture(4, fifo_argv, log, got, sizeof got, &rc) == 0);
         ASSERT(rc == 2);
         ASSERT(strstr(got, "is neither a directory nor a file") != NULL);

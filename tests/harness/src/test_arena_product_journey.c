@@ -4,6 +4,7 @@
  * script that prints the environment the launcher must have set. */
 
 #include "test/test_core.h"
+#include "test/windows_compat.h"
 
 #include "arena_product_journey.h"
 
@@ -12,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 static int apj_stub(const char *dir)
@@ -36,6 +39,7 @@ static int apj_stub(const char *dir)
     return chmod(path, 0755);
 }
 
+#if !defined(_WIN32)
 static int test_arena_product_journey_cases(const char *root)
 {
     int failures = 0;
@@ -92,6 +96,18 @@ static int test_arena_product_journey_cases(const char *root)
     } _test_next:;
     return failures;
 }
+#else
+static int test_arena_product_journey_cases(const char *root)
+{
+    int failures = 0;
+    (void)root;
+    TEST("arena product journey: a null script dir is refused") {
+        ASSERT(zcl_arena_product_journey_launch(NULL) == 2);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
 
 int test_arena_product_journey(void);
 int test_arena_product_journey(void)

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "test/windows_compat.h"
 #include "test/setup_result.h"
 
 #define DBM_SCRATCH_DIR "./test-tmp"

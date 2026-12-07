@@ -39,25 +39,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
-static int hgl_setenv(const char *k, const char *v)
-{
+#include "test/windows_compat.h"
 #if defined(_WIN32)
-    return _putenv_s(k, v) == 0 ? 0 : -1;
-#else
-    return setenv(k, v, 1);
+#include <sys/utime.h>
 #endif
-}
-
-static int hgl_unsetenv(const char *k)
-{
-#if defined(_WIN32)
-    return _putenv_s(k, "") == 0 ? 0 : -1;
-#else
-    return unsetenv(k);
-#endif
-}
 
 enum { HGL_PATH = 600, HGL_OUT = 4096, HGL_OLD_HOURS = 300, HGL_COPIES = 5 };
 
@@ -112,6 +97,19 @@ static bool hgl_write(const char *path, const char *text)
     return fclose(f) == 0;
 }
 
+/* UCRT has no utimensat. utime backdates both stamps in whole seconds. */
+static int hgl_utimens(const char *path, const struct timespec ts[2])
+{
+#if defined(_WIN32)
+    struct _utimbuf b;
+    b.actime = ts[0].tv_sec;
+    b.modtime = ts[1].tv_sec;
+    return _utime(path, &b);
+#else
+    return utimensat(AT_FDCWD, path, ts, 0);
+#endif
+}
+
 static bool hgl_backdate(const char *path)
 {
     struct timespec ts[2];
@@ -122,7 +120,7 @@ static bool hgl_backdate(const char *path)
     ts[0].tv_nsec = 0;
     ts[1].tv_sec = st.st_mtime - (time_t)HGL_OLD_HOURS * 3600;
     ts[1].tv_nsec = 0;
-    return utimensat(AT_FDCWD, path, ts, 0) == 0;
+    return hgl_utimens(path, ts) == 0;
 }
 
 static bool hgl_path(char *out, const char *dir, const char *name)
@@ -200,7 +198,7 @@ static bool hgl_state(struct hgl_fix *f)
 {
     char root[HGL_PATH];
     if (!hgl_path(f->xdg, f->tmp, "xdg") || mkdir(f->xdg, 0700) != 0 ||
-        hgl_setenv("XDG_STATE_HOME", f->xdg) != 0 ||
+        setenv("XDG_STATE_HOME", f->xdg, 1) != 0 ||
         !platform_state_root(root, sizeof(root)) ||
         !hgl_path(f->land, root, "land") || !hgl_path(f->pool, root, "land-remote"))
         return false;
@@ -337,8 +335,8 @@ static int hgl_verb_tests(const struct hgl_fix *f)
         (void)snprintf(keep_home, sizeof(keep_home), "%s", saved_home);
     if (saved_proc)
         (void)snprintf(keep_proc, sizeof(keep_proc), "%s", saved_proc);
-    (void)hgl_setenv("HOME", f->tmp);
-    (void)hgl_setenv("ZCL_HOST_GC_PROC", f->proc);
+    (void)setenv("HOME", f->tmp, 1);
+    (void)setenv("ZCL_HOST_GC_PROC", f->proc, 1);
 
     TEST("host gc land: explicit roots alone still leave the pool out") {
         ASSERT(hgl_verb(f, false, &reply));
@@ -367,13 +365,13 @@ static int hgl_verb_tests(const struct hgl_fix *f)
     }
 _test_next:;
     if (saved_home)
-        (void)hgl_setenv("HOME", keep_home);
+        (void)setenv("HOME", keep_home, 1);
     else
-        (void)hgl_unsetenv("HOME");
+        (void)unsetenv("HOME");
     if (saved_proc)
-        (void)hgl_setenv("ZCL_HOST_GC_PROC", keep_proc);
+        (void)setenv("ZCL_HOST_GC_PROC", keep_proc, 1);
     else
-        (void)hgl_unsetenv("ZCL_HOST_GC_PROC");
+        (void)unsetenv("ZCL_HOST_GC_PROC");
     return failures;
 }
 
@@ -496,9 +494,9 @@ int test_host_gc_land(void)
     failures += hgl_torn_tests(&f);
 _test_next:;
     if (saved)
-        (void)hgl_setenv("XDG_STATE_HOME", keep);
+        (void)setenv("XDG_STATE_HOME", keep, 1);
     else
-        (void)hgl_unsetenv("XDG_STATE_HOME");
+        (void)unsetenv("XDG_STATE_HOME");
     if (f.tmp[0])
         (void)test_rm_rf_recursive(f.tmp);
     if (failures == 0)

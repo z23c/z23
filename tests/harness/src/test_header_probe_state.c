@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "test/windows_compat.h"
 
 /* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
 static int hps_setenv(const char *k, const char *v)

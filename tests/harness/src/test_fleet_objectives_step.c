@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
+#include "test/windows_compat.h"
 #define FST_NOWHERE "/nonexistent/z23-fst"
 #define FST_OBJ "functions_over_complexity_cap"
 

@@ -7,7 +7,7 @@
 #include "dev_proof_budget.h"
 #include "dev_proof_rootless_engine.h"
 #include "devloop.h"
-
+#include "test/windows_compat.h"
 #if defined(__linux__) || defined(__APPLE__)
 #include "test/fixture_environment.h"
 #include <errno.h>
