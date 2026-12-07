@@ -2292,8 +2292,7 @@ $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 		tools/dev/publish_build_alias_main.c tools/dev/publish_build_alias.h \
 		tools/dev/build_epoch_lock_wait.c tools/dev/build_epoch_lock_wait.h
 	@mkdir -p "$(dir $@)"
-	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
-	@set -eu; \
+	@set -eu; tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	ZCL_SOURCE_IDENTITY_SESSION='$(ZCL_SOURCE_IDENTITY_SESSION)' tools/dev/source-identity.sh verify-record "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" >/dev/null; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
