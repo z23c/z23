@@ -67,6 +67,52 @@ static bool ci_unit_text(const char *config, char *dst, size_t cap, size_t *n_ou
     return true;
 }
 
+static const char *ci_basename(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    const char *back = strrchr(path, '\\');
+    const char *sep = slash;
+    if (!sep || (back && back > slash)) sep = back;
+    return sep ? sep + 1 : path;
+}
+
+/* The timer's Unit= name: the written unit's basename when it ends in
+ * .service, otherwise the standard autopilot name. */
+static const char *ci_service_of(const char *unit, char *dst, size_t cap)
+{
+    const char *leaf;
+    size_t n;
+    if (!unit) return "z23-contrib-autopilot.service";
+    leaf = ci_basename(unit);
+    n = strlen(leaf);
+    if (n <= 8 || strcmp(leaf + n - 8, ".service") != 0)
+        return "z23-contrib-autopilot.service";
+    if (!zcl_contrib_init_copy(dst, cap, leaf)) return NULL;
+    return dst;
+}
+
+static bool ci_timer_text(const char *service, char *dst, size_t cap,
+                          size_t *n_out)
+{
+    int n = snprintf(dst, cap,
+                     "[Unit]\n"
+                     "Description=Z23 Volunteer Compute Autopilot Timer\n"
+                     "\n"
+                     "[Timer]\n"
+                     "OnBootSec=2m\n"
+                     "OnUnitActiveSec=5m\n"
+                     "RandomizedDelaySec=60s\n"
+                     "Persistent=true\n"
+                     "Unit=%s\n"
+                     "\n"
+                     "[Install]\n"
+                     "WantedBy=timers.target\n",
+                     service);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    *n_out = (size_t)n;
+    return true;
+}
+
 static const char *ci_resolve(const char *path, char *resolved, size_t cap)
 {
     if (!zcl_contrib_init_resolve(path, resolved, cap)) return "BAD_OUT";
@@ -92,17 +138,33 @@ static const char *ci_place(char *path, size_t cap, const void *raw, size_t n,
     return NULL;
 }
 
+/* Resolve one optional output path (unit or timer), apply the same
+ * fail-closed token checks as the policy output, keep it distinct from the
+ * policy path and the other output, and reserve its slot. */
+static const char *ci_stage_extra(const struct zcl_contrib_init_spec *spec,
+                                  const char *src, const char *cfg,
+                                  const char *peer, char *dst)
+{
+    const char *code = ci_resolve(src, dst, ZCL_CONTRIB_INIT_PATH_CAP);
+    if (code) return code;
+    if (!ci_unit_token(cfg) || !ci_unit_token(dst)) return "BAD_OUT";
+    if (strcmp(cfg, dst) == 0) return "BAD_OUT";
+    if (peer && strcmp(peer, dst) == 0) return "BAD_OUT";
+    return ci_code_for_slot(zcl_contrib_init_slot(dst, spec->force));
+}
+
 static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
-                                  char *cfg, char *unit)
+                                  char *cfg, char *unit, char *timer)
 {
     const char *code = ci_resolve(spec->out, cfg, ZCL_CONTRIB_INIT_PATH_CAP);
     if (code) return code;
     if (spec->has_unit) {
-        code = ci_resolve(spec->unit, unit, ZCL_CONTRIB_INIT_PATH_CAP);
+        code = ci_stage_extra(spec, spec->unit, cfg, NULL, unit);
         if (code) return code;
-        if (!ci_unit_token(cfg) || !ci_unit_token(unit)) return "BAD_OUT";
-        if (strcmp(cfg, unit) == 0) return "BAD_OUT";
-        code = ci_code_for_slot(zcl_contrib_init_slot(unit, spec->force));
+    }
+    if (spec->has_timer) {
+        code = ci_stage_extra(spec, spec->timer, cfg,
+                              spec->has_unit ? unit : NULL, timer);
         if (code) return code;
     }
     return ci_code_for_slot(zcl_contrib_init_slot(cfg, spec->force));
@@ -122,20 +184,46 @@ static const char *ci_write_unit(const struct zcl_contrib_init_spec *spec,
     return NULL;
 }
 
+static const char *ci_write_timer(const struct zcl_contrib_init_spec *spec,
+                                  const char *unit, char *timer,
+                                  char *timer_out, size_t timer_cap)
+{
+    char text[ZCL_CONTRIB_INIT_PATH_CAP + 256];
+    char service[ZCL_CONTRIB_INIT_PATH_CAP];
+    size_t n = 0;
+    const char *code, *service_name;
+    service_name = ci_service_of(unit, service, sizeof service);
+    if (!service_name) return "BAD_OUT";
+    if (!ci_timer_text(service_name, text, sizeof text, &n)) return "BAD_OUT";
+    code = ci_place(timer, ZCL_CONTRIB_INIT_PATH_CAP, text, n, spec->force);
+    if (code) return code;
+    if (!zcl_contrib_init_copy(timer_out, timer_cap, timer))
+        return "WRITE_FAILED";
+    return NULL;
+}
+
 static const char *ci_commit(struct zcl_contrib_init_spec *spec,
                              const char *policy, size_t n, char *unit_out,
-                             size_t unit_cap)
+                             size_t unit_cap, char *timer_out,
+                             size_t timer_cap)
 {
     char cfg[ZCL_CONTRIB_INIT_PATH_CAP], unit[ZCL_CONTRIB_INIT_PATH_CAP];
-    const char *code = ci_stage_paths(spec, cfg, unit);
+    char timer[ZCL_CONTRIB_INIT_PATH_CAP];
+    const char *code = ci_stage_paths(spec, cfg, unit, timer);
     if (code) return code;
     code = ci_place(cfg, sizeof cfg, policy, n, spec->force);
     if (code) return code;
     if (!zcl_contrib_init_copy(spec->out, sizeof spec->out, cfg))
         return "WRITE_FAILED";
     unit_out[0] = '\0';
-    if (!spec->has_unit) return NULL;
-    return ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
+    timer_out[0] = '\0';
+    if (spec->has_unit) {
+        code = ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
+        if (code) return code;
+    }
+    if (!spec->has_timer) return NULL;
+    return ci_write_timer(spec, spec->has_unit ? unit : NULL, timer, timer_out,
+                          timer_cap);
 }
 
 static const char *ci_mode_name(enum zcl_contrib_exec mode)
@@ -181,7 +269,8 @@ static bool ci_push_fmt(struct json_value *arr, const char *fmt, const char *arg
     return ci_push_str(arr, line);
 }
 
-static bool ci_steps(struct json_value *data, const char *config, const char *unit)
+static bool ci_steps(struct json_value *data, const char *config,
+                     const char *unit, const char *timer)
 {
     struct json_value arr;
     bool ok;
@@ -199,6 +288,11 @@ static bool ci_steps(struct json_value *data, const char *config, const char *un
                          "systemctl --user enable --now "
                          "z23-contrib-autopilot.service",
                          unit);
+    if (ok && timer[0])
+        ok = ci_push_fmt(&arr,
+                         "systemctl --user daemon-reload && "
+                         "systemctl --user enable --now %s",
+                         ci_basename(timer));
     if (ok) ok = json_push_kv(data, "next_steps", &arr);
     json_free(&arr);
     return ok;
@@ -207,7 +301,7 @@ static bool ci_steps(struct json_value *data, const char *config, const char *un
 static bool ci_reply(struct zcl_command_reply *reply,
                      const struct zcl_contrib_init_spec *spec,
                      const struct zcl_contrib_worker_policy *policy,
-                     const char *unit)
+                     const char *unit, const char *timer)
 {
     struct json_value *data = &reply->data;
     const char *mode = ci_mode_name(spec->mode);
@@ -220,7 +314,8 @@ static bool ci_reply(struct zcl_command_reply *reply,
     if (!ci_push_areas(data, policy)) return false;
     if (!json_push_kv_str(data, "pinned_maintainer", spec->pin)) return false;
     if (!json_push_kv_str(data, "systemd_unit_path", unit)) return false;
-    return ci_steps(data, spec->out, unit);
+    if (!json_push_kv_str(data, "systemd_timer_path", timer)) return false;
+    return ci_steps(data, spec->out, unit, timer);
 }
 
 static const char *ci_msg(const char *code)
@@ -262,6 +357,7 @@ void zcl_native_handle_fleet_contrib_init(
     struct zcl_contrib_init_spec spec;
     struct zcl_contrib_worker_policy policy;
     char text[8192], unit[ZCL_CONTRIB_INIT_PATH_CAP];
+    char timer[ZCL_CONTRIB_INIT_PATH_CAP];
     size_t n = 0;
     const char *code;
     if (!reply) return;
@@ -269,10 +365,12 @@ void zcl_native_handle_fleet_contrib_init(
     if (!code) code = zcl_contrib_init_fill(&spec, &policy);
     if (!code && !zcl_contrib_init_text(&policy, text, sizeof text, &n))
         code = "WRITE_FAILED";
-    if (!code) code = ci_commit(&spec, text, n, unit, sizeof unit);
+    if (!code)
+        code = ci_commit(&spec, text, n, unit, sizeof unit, timer, sizeof timer);
     if (code) {
         ci_fail(reply, code);
         return;
     }
-    if (!ci_reply(reply, &spec, &policy, unit)) ci_fail(reply, "WRITE_FAILED");
+    if (!ci_reply(reply, &spec, &policy, unit, timer))
+        ci_fail(reply, "WRITE_FAILED");
 }

@@ -23,8 +23,10 @@ struct zcl_contrib_init_spec {
     int64_t tokens;
     char out[ZCL_CONTRIB_INIT_PATH_CAP];
     char unit[ZCL_CONTRIB_INIT_PATH_CAP];
+    char timer[ZCL_CONTRIB_INIT_PATH_CAP];
     bool force;
     bool has_unit;
+    bool has_timer;
 };
 
 bool zcl_contrib_init_copy(char *dst, size_t cap, const char *src);

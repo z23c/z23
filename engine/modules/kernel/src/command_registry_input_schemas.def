@@ -233,6 +233,12 @@
     { "fleet.contrib.init", \
       ZCL_DESC_ROW(ZCL_DESC_INT(max_tokens, 1000, 500000), \
                    "token budget for one job") }, \
+    /* fleet.contrib.init: optional private timer unit path; the handler
+     * re-validates the destination with the same fail-closed checks as
+     * systemd_unit_out. */ \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(systemd_timer_out, 1, 4095), \
+                   "optional private systemd user timer unit path") }, \
     { "fleet.contrib.next", \
       ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
                    "leases this worker already holds") }, \

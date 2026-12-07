@@ -548,7 +548,8 @@ int test_contrib_init(void)
 {
     extern int contrib_autopilot_cases(void);
     extern int contrib_autopilot_cli_cases(void);
+    extern int contrib_init_timer_cases(void);
     return init_create() + init_reject() + init_token_refuse() +
            next_filter() + next_rank() + contrib_autopilot_cases() +
-           contrib_autopilot_cli_cases();
+           contrib_autopilot_cli_cases() + contrib_init_timer_cases();
 }

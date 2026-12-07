@@ -313,23 +313,33 @@ static const char *ci_limits(const struct json_value *input,
     return NULL;
 }
 
+static const char *ci_opt_path(const struct json_value *input, const char *key,
+                               char *dst, bool *present)
+{
+    const char *text = NULL;
+    const struct json_value *value = json_get(input, key);
+    if (value && !ci_str(value, &text)) return "BAD_OUT";
+    *present = text != NULL;
+    if (text && !zcl_contrib_init_copy(dst, ZCL_CONTRIB_INIT_PATH_CAP, text))
+        return "BAD_OUT";
+    return NULL;
+}
+
 static const char *ci_paths(const struct json_value *input,
                             struct zcl_contrib_init_spec *spec)
 {
     const char *out = NULL;
-    const char *unit = NULL;
+    const char *code;
     const struct json_value *out_v = json_get(input, "out");
-    const struct json_value *unit_v = json_get(input, "systemd_unit_out");
     if (out_v && !ci_str(out_v, &out)) return "BAD_OUT";
-    if (unit_v && !ci_str(unit_v, &unit)) return "BAD_OUT";
     if (!out) {
         if (!ci_default_out(spec->out, sizeof spec->out)) return "BAD_OUT";
     } else if (!zcl_contrib_init_copy(spec->out, sizeof spec->out, out))
         return "BAD_OUT";
-    spec->has_unit = unit != NULL;
-    if (unit && !zcl_contrib_init_copy(spec->unit, sizeof spec->unit, unit))
-        return "BAD_OUT";
-    return NULL;
+    code = ci_opt_path(input, "systemd_unit_out", spec->unit, &spec->has_unit);
+    if (code) return code;
+    return ci_opt_path(input, "systemd_timer_out", spec->timer,
+                       &spec->has_timer);
 }
 
 const char *zcl_contrib_init_take(const struct zcl_command_request *request,

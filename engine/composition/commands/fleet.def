@@ -1404,10 +1404,10 @@ ZCL_COMMAND_READY_READ(
 ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.init", "fleet.contrib", "contrib.init",
     "Write a contributor worker policy",
-    "Writes a private worker policy and an optional user service unit.", 8192,
+    "Writes a private worker policy, an optional user service unit, and an optional user timer unit.", 8192,
     "contrib,init,policy",
     "zcl.contrib_init.input.v1", "zcl.contrib_init.v1",
-    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,force",
+    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,systemd_timer_out,force",
     "handle,pinned_maintainer",
     "z23 contrib init --handle=ada --pinned_maintainer=<64-hex>",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
