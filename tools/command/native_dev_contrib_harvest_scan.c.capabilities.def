@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: read-only repo signal scan. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_scan.c", CAP_FS_READ, "Reads a caller-named repository tree and estimates C23 complexity, portability, and doc-claim drift; writes no files and spawns nothing")

@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: in-memory backlog JSON. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_fmt.c", CAP_NONE, "Formats harvested cards as zcl.contrib_backlog.v1 JSON in the caller buffer; no filesystem, network, or process reach")
