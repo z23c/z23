@@ -2,6 +2,7 @@
  * Purpose: match a volunteer worker policy to a job and pick one winner. */
 #include "command/native_contrib_schema.h"
 #include "command/native_contrib_schema_priv.h"
+#include "command/native_contrib_policy_steer.h"
 #include "sha3/sha3.h"
 
 #include <stdint.h>
@@ -11,7 +12,9 @@ static const char *const k_policy_keys[] = {
     "pinned_maintainers", "allowed_areas", "allowed_path_globs",
     "denied_path_globs", "execution_mode", "max_concurrency",
     "max_est_tokens_per_job", "max_walltime_s", "daily_jobs_max", "handle",
-    "include_coauthored_email"
+    "include_coauthored_email", "denied_areas", "area_weights",
+    "allowed_difficulties", "quiet_hours_local", "allow_on_battery",
+    "max_host_load_pct"
 };
 
 static bool policy_lists(const struct json_value *obj,
@@ -77,21 +80,10 @@ bool zcl_contrib_worker_policy_parse(const struct json_value *obj,
     if (!cs_keys(obj, k_policy_keys, nkeys, err, err_cap)) return false;
     if (!policy_lists(obj, &tmp, err, err_cap)) return false;
     if (!policy_caps(obj, &tmp, err, err_cap)) return false;
+    if (!zcl_contrib_policy_parse_steer(obj, &tmp, err, err_cap)) return false;
     *out = tmp;
     if (err && err_cap) err[0] = '\0';
     return true;
-}
-
-static bool policy_emit_areas(struct json_value *o,
-                              const struct zcl_contrib_worker_policy *p)
-{
-    int vals[ZCL_CONTRIB_AREAS_MAX];
-    size_t i;
-    if (p->allowed_area_count > ZCL_CONTRIB_AREAS_MAX) return false;
-    for (i = 0; i < p->allowed_area_count; i++)
-        vals[i] = (int)p->allowed_areas[i];
-    return put_names(o, "allowed_areas", vals, p->allowed_area_count, k_areas,
-                     ZCL_CONTRIB_AREA_COUNT);
 }
 
 static bool policy_emit_head(struct json_value *o,
@@ -105,7 +97,9 @@ static bool policy_emit_head(struct json_value *o,
     if (!put_list(o, "pinned_maintainers", &p->pinned_maintainers[0][0],
                   sizeof p->pinned_maintainers[0], p->pinned_count))
         return false;
-    if (!policy_emit_areas(o, p)) return false;
+    if (!zcl_contrib_policy_emit_area_list(o, "allowed_areas", p->allowed_areas,
+                                          p->allowed_area_count))
+        return false;
     if (!put_list(o, "allowed_path_globs", &p->allowed_path_globs[0][0],
                   sizeof p->allowed_path_globs[0], p->allowed_glob_count))
         return false;
@@ -137,7 +131,8 @@ bool zcl_contrib_worker_policy_to_json(const struct zcl_contrib_worker_policy *p
     if (!p || !out) return false;
     mode = cs_name(p->execution_mode, k_exec, ZCL_CONTRIB_EXEC_COUNT);
     json_set_object(out);
-    if (!policy_emit_head(out, p, mode) || !policy_emit_tail(out, p))
+    if (!policy_emit_head(out, p, mode) || !policy_emit_tail(out, p) ||
+        !zcl_contrib_policy_emit_steer(out, p))
         return emit_fail(out);
     return true;
 }

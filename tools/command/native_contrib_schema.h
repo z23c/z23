@@ -29,6 +29,14 @@ enum zcl_contrib_difficulty {
     ZCL_CONTRIB_DIFF_COUNT
 };
 
+/* Bitmask for worker policy. Omitted JSON means S|M|L. */
+enum {
+    ZCL_CONTRIB_DIFF_BIT_S = 1,
+    ZCL_CONTRIB_DIFF_BIT_M = 2,
+    ZCL_CONTRIB_DIFF_BIT_L = 4,
+    ZCL_CONTRIB_DIFF_BITS_ALL = 7
+};
+
 enum zcl_contrib_exec {
     ZCL_CONTRIB_EXEC_OFFLOAD = 0,
     ZCL_CONTRIB_EXEC_FULL_LOCAL,
@@ -123,6 +131,12 @@ struct zcl_contrib_verdict {
     int warnings_delta;
 };
 
+/* One preferred area. weight_bps is 1..10000. A spec percent N is stored as N*100. */
+struct zcl_contrib_area_weight {
+    char area[24];
+    int weight_bps;
+};
+
 struct zcl_contrib_worker_policy {
     char pinned_maintainers[ZCL_CONTRIB_MAINTAINERS_MAX][65];
     size_t pinned_count;
@@ -139,6 +153,14 @@ struct zcl_contrib_worker_policy {
     int64_t daily_jobs_max;
     char handle[33];
     bool include_coauthored_email;
+    enum zcl_contrib_area denied_areas[ZCL_CONTRIB_AREAS_MAX];
+    size_t denied_area_count;
+    struct zcl_contrib_area_weight area_weights[ZCL_CONTRIB_AREAS_MAX];
+    size_t area_weight_count;
+    int allowed_difficulties;
+    char quiet_hours_local[16];
+    bool allow_on_battery;
+    int max_host_load_pct;
 };
 
 struct zcl_contrib_claim_candidate {
@@ -174,6 +196,13 @@ bool zcl_contrib_worker_policy_parse(const struct json_value *obj,
                                      char *err, size_t err_cap);
 bool zcl_contrib_worker_policy_to_json(const struct zcl_contrib_worker_policy *p,
                                        struct json_value *out);
+
+/* "area:percent,area:percent" or "area,area". Percent is 1..100 and is stored
+ * as weight_bps = percent * 100. A list with no percents gets equal weights
+ * that sum to 10000. Replaces allowed_areas and area_weights only. */
+bool zcl_contrib_policy_parse_area_spec(const char *spec,
+                                        struct zcl_contrib_worker_policy *policy,
+                                        char *err, size_t err_cap);
 
 /* True when the pinned maintainer, area, offload, token budget and every
  * owned path are admitted. reason receives a stable refusal token. */

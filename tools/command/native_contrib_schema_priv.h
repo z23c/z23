@@ -23,6 +23,7 @@ static const char *const k_exec[] = { "patch-only-offload", "full-local" };
 static const char *const k_status[] = { "needs_repair", "rejected", "landed" };
 static const char *const k_review[] = { "approve", "reject", "skipped" };
 
+static_assert(sizeof k_token > 1, "token alphabet");
 static_assert(sizeof k_areas / sizeof k_areas[0] == ZCL_CONTRIB_AREA_COUNT,
               "area table");
 static_assert(sizeof k_diff / sizeof k_diff[0] == ZCL_CONTRIB_DIFF_COUNT,
@@ -388,6 +389,17 @@ static inline bool put_names(struct json_value *obj, const char *key,
     }
     json_free(&arr);
     return true;
+}
+
+static inline int cs_area_index(const char *name, size_t n)
+{
+    size_t i;
+    if (!name) return -1;
+    for (i = 0; i < ZCL_CONTRIB_AREA_COUNT; i++) {
+        if (strlen(k_areas[i]) == n && memcmp(name, k_areas[i], n) == 0)
+            return (int)i;
+    }
+    return -1;
 }
 
 #endif

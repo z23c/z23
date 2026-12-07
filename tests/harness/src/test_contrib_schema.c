@@ -5,6 +5,7 @@
 #include "json/json.h"
 
 extern int contrib_schema_cases(void);
+extern int contrib_area_router_cases(void);
 
 static int g_fail;
 
@@ -229,6 +230,7 @@ int test_contrib_schema(void)
     path_cases();
     null_args();
     g_fail += contrib_schema_cases();
+    g_fail += contrib_area_router_cases();
     printf("contrib_schema: %s (%d)\n", g_fail ? "FAIL" : "OK", g_fail);
     return g_fail;
 }
