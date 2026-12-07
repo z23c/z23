@@ -18,6 +18,13 @@
  * containing non-empty `watchdog` and `headers` sub-objects. */
 
 
+#if defined(_WIN32)
+/* util/sync.h reaches windows.h (and its old winsock.h) before
+ * net/netbase.h includes winsock2.h; including winsock2 first keeps the
+ * socket definitions v2-consistent and the build silent. */
+#include <winsock2.h>
+#endif
+#include "test/windows_compat.h"
 #include "test/syncdiag_rpc_fixture.h"
 #include "services/chain_evidence_authority_service.h"
 #include "net/peer_lifecycle.h"

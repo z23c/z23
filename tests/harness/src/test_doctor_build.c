@@ -4,6 +4,7 @@
  * holds stub tools so each preference (preferred tool, fallback, absent)
  * is the real lookup, not a hardcoded row. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "doctor_build.h"

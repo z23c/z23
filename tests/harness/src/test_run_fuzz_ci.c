@@ -3,6 +3,7 @@
  * Drives zcl_run_fuzz_ci against stand-in harnesses. The stand-ins record
  * the slot, leak mode, and argv the runner actually passes. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "run_fuzz_ci.h"

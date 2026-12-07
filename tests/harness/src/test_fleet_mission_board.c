@@ -6,6 +6,7 @@
  * the bound handler directly, and never asserts on wall time (row timestamps
  * are derived from the same platform clock the leaf reads). */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

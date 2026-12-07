@@ -7,6 +7,7 @@
  * stands in for "the directory of the running executable". The test binary
  * is a release-profile build, so dev.land.check_offer is a COMPAT leaf here. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"
@@ -20,7 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #define NDH_FIXTURE_EXIT 37
@@ -33,6 +36,11 @@ struct ndh_result {
     char err[2048];
 };
 
+/* The handoff rig is POSIX-only: it forks a child that arms the handoff and
+ * runs the real zcl_native_command_main exactly as cli_main does. Windows
+ * keeps the in-process registry test below; fork, waitpid and the cc-built
+ * fixture sibling do not exist there. */
+#if !defined(_WIN32)
 static bool ndh_slurp(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "r");
@@ -132,6 +140,7 @@ static bool ndh_refused_with_new_text(const struct ndh_result *r)
            strstr(r->out, "z23-dev dev land check_offer") &&
            strstr(r->out, "make z23-dev") && !strstr(r->out, "not executable yet");
 }
+#endif
 
 int test_native_dev_handoff(void);
 int test_native_dev_handoff(void)
@@ -145,14 +154,15 @@ int test_native_dev_handoff(void)
         printf("handoff rig setup FAILED\n");
         return 1;
     }
+    const char *const words[] = {"z23", "dev", "land", "check_offer", "--bundle=/x/a b.bundle", "--offer=/x/o.json"};
+    const int count = 6;
+#if !defined(_WIN32)
     char fake[1100];
     (void)snprintf(fake, sizeof(fake), "%s/z23-dev", sibling);
     if (!ndh_build_fixture(sibling, fake)) {
         printf("handoff fixture build FAILED\n");
         return 1;
     }
-    const char *const words[] = {"z23", "dev", "land", "check_offer", "--bundle=/x/a b.bundle", "--offer=/x/o.json"};
-    const int count = 6;
     struct ndh_result r;
 
     TEST("handoff: a trusted z23-dev beside z23 replaces the process, keeps args and exit code") {
@@ -226,6 +236,8 @@ int test_native_dev_handoff(void)
         ASSERT(ndh_refused_with_new_text(&r));
         PASS();
     }
+#endif /* !defined(_WIN32) */
+
     TEST("handoff: registry execution never hands off even with a sibling and an armed CLI") {
         const struct zcl_command_registry *reg = zcl_command_catalog();
         const struct zcl_command_spec *spec =

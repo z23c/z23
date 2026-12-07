@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: tests for bounded non-interactive ssh subprocess execution:
  * exact exec argv, typed input refusals, dry-run report, and capture/timeout. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/native_command.h"
 #include "json/json.h"
