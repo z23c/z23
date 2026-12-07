@@ -231,6 +231,24 @@ void block_index_flat_cold_span_test_set_window(size_t bytes);
 size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
                                     int64_t now_ms, size_t window_bytes);
 
+/* Refault reclaim. A deep pprev walk faults the cold prefix back in, and
+ * paced re-age will not drop it until the tip moves and
+ * BLOCK_INDEX_ARENA_REAGE_SECONDS elapse. This samples up to 8 cold pages
+ * and advises MADV_DONTNEED only when enough are resident in this process
+ * again. A successful age or reclaim holds the next pass off for
+ * BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS. Returns the advised byte count,
+ * or 0 when the prefix is still cold, the cooldown is open, the caller
+ * does not own the arena, or the platform cannot advise. */
+#define BLOCK_INDEX_ARENA_REFAULT_COOLDOWN_MS 10000
+size_t block_index_flat_reclaim_if_refaulted(struct main_state *ms,
+                                             int64_t now_ms,
+                                             size_t window_bytes);
+#ifdef ZCL_TESTING
+/* Re-age baselines return to due-immediately. The refault cooldown
+ * returns to never-ran. */
+void block_index_flat_arena_test_reset(void);
+#endif
+
 /* Maintenance tick and initial boot pass. Requires a valid tip and uses
  * the shared time gate, including after scans at an unchanged tip. */
 size_t block_index_flat_periodic_reage(struct main_state *ms, int tip_height,

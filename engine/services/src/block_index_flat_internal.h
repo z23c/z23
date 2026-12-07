@@ -60,6 +60,15 @@ void block_index_flat_delta_forget(void);
 void block_index_flat_identity_remember(
     const char *datadir, const struct block_index_flat_identity *identity);
 void block_index_flat_identity_forget(void);
+
+/* Canonical file-backed arena registered for the owning main_state.
+ * False when ms is not that owner. */
+bool bil_flat_arena_for_reclaim(const struct main_state *ms, void **base,
+                                size_t *bytes);
+/* A successful cold-prefix age just dropped the pages. Hold refault
+ * reclaim off so the same tick does not advise twice. */
+void bil_flat_reclaim_note_aged(int64_t now_ms);
+void bil_flat_reclaim_clock_reset(void);
 struct zcl_result block_index_flat_write_identity(
     const char *datadir, struct main_state *ms,
     struct block_index_flat_identity *out);

@@ -471,6 +471,9 @@ static const int g_node_confine_allowed[] = {
     __NR_fstatfs, __NR_statfs,
     /* -- memory (malloc arenas + SQLite mmap) -------------------------- */
     __NR_mmap, __NR_munmap, __NR_mprotect, __NR_mremap, __NR_madvise, __NR_brk,
+#ifdef __NR_mincore
+    __NR_mincore,        /* cold-prefix refault reclaim samples residency */
+#endif
     /* -- sync / concurrency -------------------------------------------- */
     __NR_futex,
     /* -- time / random ------------------------------------------------- */
@@ -568,6 +571,9 @@ static const int g_node_confine_serving_allowed[] = {
 #endif
     __NR_fstatfs, __NR_statfs,
     __NR_mmap, __NR_munmap, __NR_mprotect, __NR_mremap, __NR_madvise, __NR_brk,
+#ifdef __NR_mincore
+    __NR_mincore,
+#endif
     __NR_futex,
     __NR_clock_gettime, __NR_gettimeofday, __NR_clock_nanosleep, __NR_nanosleep,
     __NR_getrandom,

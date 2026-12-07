@@ -182,6 +182,12 @@ bool os_proc_cgroup_memory_headroom(uint64_t *out);
 /* Resident set in KiB (Linux: /proc/self/statm), -1 on failure. */
 int64_t os_proc_resident_kib(void);
 
+/* 1 when the page at `page` is present in this process's page tables,
+ * 0 when it is not or the platform cannot say. Linux reads the present
+ * bit in /proc/self/pagemap. mincore() is not this signal: on a MAP_SHARED
+ * file it stays set while the page is only in the page cache. */
+int os_proc_page_mapped(const void *page, size_t page_size);
+
 /* Process age in seconds: system uptime minus this process's start time.
  * -1 on any read/parse failure. */
 int64_t os_proc_uptime_seconds(void);

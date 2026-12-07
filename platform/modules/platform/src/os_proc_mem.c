@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
@@ -497,6 +498,28 @@ bool os_proc_mem_read(struct os_proc_mem *out)
     os_proc_meminfo(&out->sys_total_bytes, &out->sys_avail_bytes);
 
     return out->rss_bytes >= 0;
+#endif
+}
+
+/* Page-table present bit. mincore() on a MAP_SHARED file reports the page
+ * cache, which MADV_DONTNEED does not clear, so RSS decisions read pagemap. */
+int os_proc_page_mapped(const void *page, size_t page_size)
+{
+#if defined(__linux__)
+    if (!page || page_size == 0)
+        return 0;
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    uint64_t ent = 0;
+    off_t off = (off_t)(((uintptr_t)page / page_size) * sizeof ent);
+    ssize_t got = pread(fd, &ent, sizeof ent, off);
+    close(fd);
+    return got == (ssize_t)sizeof ent && (ent >> 63) != 0;
+#else
+    (void)page;
+    (void)page_size;
+    return 0;
 #endif
 }
 

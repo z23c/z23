@@ -45,6 +45,7 @@
 #include "util/blocker.h"
 #include "util/boot_phase.h"
 #include "platform/read_mapping.h"
+#include "platform/time_compat.h"
 #include "platform/private_directory.h"
 #include "support/log_throttle.h"
 #include <sqlite3.h>
@@ -1875,6 +1876,87 @@ static int bil_flat_arena_reage_case(void)
         main_state_free(&ms);
         main_state_free(&ms2);
     }
+    return failures;
+}
+
+/* Refault reclaim: aging drops the cold prefix, a pprev walk faults it
+ * back, and reclaim drops it again without a tip-height change. The
+ * cooldown is 10 s. mincore alone stays hot on this MAP_SHARED file, so
+ * the decision also requires the page-table present bit. */
+static int bil_flat_arena_refault_reclaim_case(void)
+{
+    int failures = 0;
+    const int chain_n = 2000;
+    block_index_flat_arena_test_reset();
+    struct main_state ms;
+    main_state_init(&ms);
+    build_synthetic_chain(&ms, chain_n);
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof tmpdir, "./test-tmp/%d_bil_refault", getpid());
+    mkdir("./test-tmp", 0755);
+    mkdir(tmpdir, 0755);
+    save_block_index_flat(tmpdir, &ms);
+
+    struct main_state ms2;
+    main_state_init(&ms2);
+    bool loaded = load_block_index_flat(tmpdir, &ms2).ok;
+    struct uint256 first_hash = make_test_hash(0);
+    struct uint256 tip_hash = make_test_hash(chain_n - 1);
+    struct block_index *first = loaded
+        ? block_map_find(&ms2.map_block_index, &first_hash) : NULL;
+    struct block_index *tip = loaded
+        ? block_map_find(&ms2.map_block_index, &tip_hash) : NULL;
+    size_t arena_bytes = 0;
+    bool arena_ok = bil_reage_arena_ok(loaded, first, tip, tmpdir,
+                                       (size_t)chain_n, &arena_bytes);
+    long page_l = sysconf(_SC_PAGESIZE);
+    size_t page_size = page_l > 0 ? (size_t)page_l : 4096;
+    size_t window = page_size;
+    size_t expected_cold = 0;
+    if (arena_bytes > window)
+        expected_cold = (arena_bytes - window) / page_size * page_size;
+
+    struct main_state nonowner;
+    main_state_init(&nonowner);
+    size_t foreign = block_index_flat_reclaim_if_refaulted(
+        &nonowner, 0, window);
+    main_state_free(&nonowner);
+
+    size_t aged = block_index_flat_age_arena_pages(&ms2, window);
+    int64_t t0 = platform_time_monotonic_ms();
+    size_t quiet = block_index_flat_reclaim_if_refaulted(
+        &ms2, t0 + 15000, window);
+    unsigned refault_sum = bil_reage_walk(tip);
+    size_t reclaimed = block_index_flat_reclaim_if_refaulted(
+        &ms2, t0 + 15000, window);
+    unsigned again = bil_reage_walk(tip);
+    size_t cooled = block_index_flat_reclaim_if_refaulted(
+        &ms2, t0 + 15000 + 1000, window);
+    size_t again_cold = block_index_flat_reclaim_if_refaulted(
+        &ms2, t0 + 15000 + 11000, window);
+
+    BIL_CHECK("bil: refault reclaim fixture maps a file-backed arena",
+              arena_ok && expected_cold > 0 && aged == expected_cold);
+    BIL_CHECK("bil: a foreign state cannot reclaim the arena", foreign == 0);
+    BIL_CHECK("bil: reclaim does nothing while the cold prefix stays evicted",
+              quiet == 0);
+    BIL_CHECK("bil: reclaim drops a refaulted cold prefix without a new tip",
+              refault_sum != 0 && reclaimed == expected_cold);
+    BIL_CHECK("bil: reclaim inside the 10s cooldown is a no-op",
+              again != 0 && cooled == 0);
+    BIL_CHECK("bil: reclaim after the cooldown drops the cold prefix again",
+              again_cold == expected_cold);
+    BIL_CHECK("bil: refault reclaim leaves entries and pprev links intact",
+              bil_test_age_entries_ok(loaded, first, tip, chain_n, &ms, &ms2));
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/block_index.bin", tmpdir);
+    unlink(path);
+    bil_test_unlink_arena(tmpdir);
+    rmdir(tmpdir);
+    main_state_free(&ms);
+    main_state_free(&ms2);
     return failures;
 }
 #endif
@@ -4729,6 +4811,7 @@ int test_block_index_loader(void)
 #if defined(__linux__)
     failures += bil_flat_arena_age_case();
     failures += bil_flat_arena_reage_case();
+    failures += bil_flat_arena_refault_reclaim_case();
 #endif
 #if defined(ZCL_TESTING) && !defined(_WIN32) && !defined(__APPLE__)
     failures += bil_flat_reservation_cases();

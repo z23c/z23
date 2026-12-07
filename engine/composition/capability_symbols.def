@@ -1118,6 +1118,9 @@ ZCL_CAPABILITY_SYMBOL("memcmp", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("memcpy", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("memmove", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("memset", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("mincore", CAP_HARMLESS,
+    "Reports whether pages of a mapping this process already holds are "
+    "resident. Reads no file and changes no page.")
 ZCL_CAPABILITY_SYMBOL("mlock", CAP_HARMLESS,
     "Pins this process own pages so a secret cannot reach swap. It "
     "protects rather than reaches.")

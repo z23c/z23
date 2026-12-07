@@ -791,11 +791,22 @@ static void bil_flat_arena_register(struct main_state *ms,
     g_bil_flat_arena_bytes = bytes;
     g_bil_flat_reage_last_ms = 0;
     g_bil_flat_reage_last_height = -1;
+    bil_flat_reclaim_clock_reset();
     /* The forward pass just touched every row. Record the cold prefix
      * while those pages are still resident, before MADV_DONTNEED. */
     block_index_flat_cold_span_build(ms, arena, bytes);
 }
 
+bool bil_flat_arena_for_reclaim(const struct main_state *ms, void **base,
+                                size_t *bytes)
+{
+    if (!ms || !base || !bytes || !g_bil_flat_arena_base ||
+        g_bil_flat_arena_owner != ms)
+        return false;
+    *base = g_bil_flat_arena_base;
+    *bytes = g_bil_flat_arena_bytes;
+    return true;
+}
 /* Windowed aging of the canonical file-backed load arena: advise
  * MADV_DONTNEED over the COLD PREFIX below the newest `window_bytes` —
  * the hot tip window, where pprev/pskip walks concentrate — and leave the
@@ -847,6 +858,7 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
              "Block index arena: aged %zu cold bytes below the %zu-byte "
              "tip window",
              cold_bytes, window_bytes);
+    bil_flat_reclaim_note_aged(platform_time_monotonic_ms());
     return cold_bytes;
 #else
     return 0;
@@ -883,6 +895,15 @@ size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
         return 0;
     return block_index_flat_periodic_reage(ms, tip_height, now_ms, window_bytes);
 }
+
+#ifdef ZCL_TESTING
+void block_index_flat_arena_test_reset(void)
+{
+    g_bil_flat_reage_last_ms = 0;
+    g_bil_flat_reage_last_height = -1;
+    bil_flat_reclaim_clock_reset();
+}
+#endif
 
 /* ── File-backed load arena ────────────────────────────────
  *

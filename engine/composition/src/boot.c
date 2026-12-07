@@ -989,10 +989,7 @@ static struct zcl_result sr_network_ready(void *ctx)
     return ZCL_OK;
 }
 // supervisor-ok:paced-arena-reage - registry-owned 5 s-tick worker; exits on the shutdown flag and is joined by the registry.
-/* Deep pprev/pskip walks can re-fault the cold prefix after boot.
- * The worker renews the advice on the loader's elapsed-time cadence. */
 static _Atomic bool g_arena_reage_worker_live;
-
 static void *arena_reage_main(void *arg)
 {
     (void)arg;
@@ -1003,6 +1000,9 @@ static void *arena_reage_main(void *arg)
             (void)block_index_flat_periodic_reage(
                 &g_state, active_chain_height(&g_state.chain_active),
                 boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
+        if (!thread_registry_shutdown_requested())
+            (void)block_index_flat_reclaim_if_refaulted(
+                &g_state, boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
     }
     return NULL;
 }
