@@ -1276,6 +1276,7 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_contrib_brief(void); *failures += test_contrib_brief(); }
     { extern int test_contrib_telemetry(void); *failures += test_contrib_telemetry(); }
     { extern int test_contrib_host_guard(void); *failures += test_contrib_host_guard(); }
+    { extern int test_contrib_propose(void); *failures += test_contrib_propose(); }
     { extern int test_lab_peer(void); *failures += test_lab_peer(); }
     *failures += test_validation();
     { extern int test_consensus_parity(void); *failures += test_consensus_parity(); }
