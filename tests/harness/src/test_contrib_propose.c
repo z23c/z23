@@ -441,9 +441,10 @@ static int format_fail_cases(void)
 
 int test_contrib_propose(void)
 {
+    extern int contrib_propose_cmd_cases(void);
     return roundtrip_cases() + path_reject_cases() +
            identity_reject_cases() + envelope_reject_cases() +
            validate_reject_cases() + endorse_offer_cases() +
            endorse_problem_cases() + endorse_roundtrip_cases() +
-           endorse_reject_cases() + format_fail_cases();
+           endorse_reject_cases() + format_fail_cases() + contrib_propose_cmd_cases();
 }

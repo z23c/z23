@@ -296,6 +296,39 @@
     { "fleet.contrib.card", \
       ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
                    "optional worker policy json, read only") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
+                   "offer or problem; omitted means problem") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(area, 1, 23), \
+                   "one canonical volunteer area") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(paths, 1, 511), \
+                   "comma-separated repo-relative paths, 1 to 4") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(difficulty, 1, 3), \
+                   "S, M, or L; omitted means S") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verify_group, 1, 63), \
+                   "test group of [a-z0-9_]") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(proposer_pubkey, 1, 64), \
+                   "proposer key, 64 lowercase hex") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(proposal_id, 1, 64), \
+                   "id of [a-z0-9._-]; omitted derives prop- plus 12 hex") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(title, 1, 255), \
+                   "printable ASCII title") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(summary, 1, 240), \
+                   "optional printable ASCII note, echoed beside the card") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(est_tokens, 1, 500000), \
+                   "estimate; omitted means 2500") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(created_at, 1, 99999999999), \
+                   "positive unix seconds; required for a valid card") }, \
     { "fleet.contrib.pause", \
       ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
                    "volunteer state directory") }, \

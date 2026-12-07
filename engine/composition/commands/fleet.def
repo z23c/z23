@@ -1477,6 +1477,22 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_card)
 
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.propose", "fleet.contrib", "contrib.propose",
+    "Draft a volunteer improvement card",
+    "Validates offer or problem fields in memory and returns zcl.contrib_proposal.v1 JSON. Defaults kind to problem, difficulty to S, est_tokens to 2500, and derives a proposal id. Requires created_at. Writes nothing.",
+    16384,
+    "contrib,propose,volunteer",
+    "zcl.contrib_propose.input.v1", "zcl.contrib_propose_cmd.v1",
+    "kind,area,paths,difficulty,verify_group,proposer_pubkey,proposal_id,title,summary,est_tokens,created_at",
+    "",
+    "z23 contrib propose --area=cli-ux --paths=docs/a.md",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_propose)
+
 ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.pause", "fleet.contrib", "contrib.pause",
     "Pause volunteer compute",
