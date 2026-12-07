@@ -30,7 +30,7 @@ static int contrib_has(const char *html, const char *const *needles, int n)
 static int contrib_clean(const char *html)
 {
     if (strstr(html, "innerHTML") || strstr(html, "outerHTML") ||
-        strstr(html, "insertAdjacentHTML"))
+        strstr(html, "insertAdjacentHTML") || strstr(html, "document.write"))
         return 0;
     return 1;
 }
@@ -107,6 +107,19 @@ static int contrib_page(void)
         "z23 contrib probe",
         "z23 contrib init",
         "z23 contrib autopilot",
+        "z23 contrib me",
+        "data-copy='z23 contrib me'",
+        "--systemd_unit_out",
+        "z23-contrib-autopilot.service",
+        "z23 fleet board list --scope=public --room=contrib",
+        "~/.local/state/z23/contrib",
+        "boardTotals",
+        "jobsOpenCount",
+        "renderTotals",
+        "total_open",
+        "open_jobs",
+        "loadBoard();loadJobs();loadMe();",
+        "loadBoard();loadJobs();}",
         "patch-only-offload",
         "local-verify",
         ">Contrib<",
