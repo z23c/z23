@@ -247,7 +247,8 @@ static bool rest_public_read(const char *path)
         "/api/v1", "/api/v1/", "/api/v1/openapi.json", "/api/v1/status",
         "/api/v1/health", "/api/v1/mempool", "/api/v1/peers",
         "/api/v1/commands", "/api/v1/board/posts", "/api/v1/board/status",
-        "/api/v1/work", "/api/v1/wiki", RPC_HTTP_REST_EVENTS,
+        "/api/v1/work", "/api/v1/wiki", "/api/v1/contrib/badge.svg",
+        RPC_HTTP_REST_EVENTS,
     };
     static const char *const detail[] = {
         "/api/v1/commands/", "/api/v1/board/posts/", "/api/v1/work/", "/api/v1/wiki/",
@@ -442,17 +443,19 @@ static void rest_stream_run(struct rpc_conn *conn, struct rpc_timeout_mgr *timeo
 static bool rest_write_tagged(const struct rpc_conn *conn,
                               const struct rpc_http_rest_response *resp)
 {
-    char header[640];
+    char header[1024];
     const char *type = resp->content_type ? resp->content_type : REST_JSON;
     const char *text = resp->status_text ? resp->status_text : "OK";
+    const char *extra = resp->extra_headers ? resp->extra_headers : "";
     int n = snprintf(header, sizeof header,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "ETag: %s\r\n"
+        "%s"
         "Connection: close\r\n"
         "\r\n",
-        resp->status_code, text, type, resp->body_len, resp->etag);
+        resp->status_code, text, type, resp->body_len, resp->etag, extra);
     if (n < 0 || (size_t)n >= sizeof header)
         return false;
     if (!conn_write_all(conn, header, (size_t)n))

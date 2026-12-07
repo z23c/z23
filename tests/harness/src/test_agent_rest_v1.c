@@ -441,7 +441,8 @@ static int rest_command_routes(struct rest_client *client)
         ASSERT(rest_string(json_get(&answer, "api"), "z23.agent_rest.v1"));
         ASSERT(rest_string(json_get(&answer, "openapi"), REST "/openapi.json"));
         ASSERT(json_get_int(json_get(&answer, "commands_count")) > 0);
-        ASSERT(json_size(json_get(&answer, "endpoints")) == 29);
+        ASSERT(json_size(json_get(&answer, "endpoints")) == 30);
+        ASSERT(strstr(client->body, "\"GET " REST "/contrib/badge.svg\""));
         ASSERT(strstr(client->body, "\"GET " REST "/health\""));
         ASSERT(strstr(client->body, "\"GET " REST "/mempool\""));
         ASSERT(strstr(client->body, "\"GET " REST "/peers\""));

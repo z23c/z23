@@ -196,6 +196,16 @@ static bool cs_load_locked(const char *path, const struct cs_meta *meta, const c
     return true;
 }
 
+bool boot_agent_rest_contrib_stats_load(const struct rpc_http_rest_request *req,
+                                        struct zcl_contrib_stats_ledger *out)
+{
+    char path[4096];
+    if (!req || !out) return false;
+    path[0] = '\0';
+    if (!boot_agent_rest_contrib_stats_path(req, path, sizeof path)) return false;
+    return boot_agent_rest_contrib_stats_snapshot(path, out);
+}
+
 bool boot_agent_rest_contrib_stats_snapshot(const char *path,
                                             struct zcl_contrib_stats_ledger *out)
 {

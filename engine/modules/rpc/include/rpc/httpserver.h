@@ -93,6 +93,10 @@ struct rpc_http_rest_response {
     size_t body_len;
     rpc_http_rest_stream_fn stream; /* Synchronous SSE callback after admission. */
     char etag[48]; /* Quoted strong tag. Empty omits the ETag header. */
+    /* Optional header lines, each ending in CRLF. NULL omits them.
+     * Callers pass static text only; the transport copies it into the
+     * response bytes and does not take ownership. */
+    const char *extra_headers;
 };
 
 typedef bool (*rpc_http_rest_handler_fn)(
