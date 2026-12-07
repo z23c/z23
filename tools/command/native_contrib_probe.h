@@ -66,6 +66,12 @@ int zcl_contrib_probe_resolve(const char *name, const char *override_path,
  * empty: version probes spawn and are a separate call. */
 void zcl_contrib_probe_host(struct zcl_contrib_probe_result *out);
 
+/* Presence only. Stat a config file or directory, or test that an auth
+ * environment variable is non-empty. Never opens a credential file and
+ * never reads or returns an environment value. installed is the resolved
+ * local binary; ollama is ready when that binary is present. */
+bool zcl_contrib_probe_auth_present(const char *driver_id, bool installed);
+
 /* argv is {resolved_path, "--version", NULL}. timeout_ms <= 0 selects 1500.
  * version receives printable ASCII only. Returns 0 on a finished probe. */
 int zcl_contrib_probe_version(const char *resolved_path, int timeout_ms,

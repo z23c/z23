@@ -310,7 +310,54 @@
                    "git repository used when verify is true") }, \
     { "fleet.contrib.stats", \
       ZCL_DESC_ROW(ZCL_DESC_STR(ref, 1, 128), \
-                   "git ref verified verdicts must be ancestors of") }
+                   "git ref verified verdicts must be ancestors of") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(base_commit, 40, 40), \
+                   "lowercase sha1 the jobs are stamped with") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_s, 300, 604800), \
+                   "need lifetime in seconds") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_open, 1, 32), \
+                   "desired count of open needs") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
+                   "unix seconds used as the feeder clock") }, \
+    /* core.wallet.db: offline extract and parity paths. verify is a
+     * bool only on extract; absent means re-verify and unlink. */ \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(datadir, 1, 495), \
+                   "datadir holding node.db and wallet.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(node_db, 1, 495), \
+                   "path of the source node.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(wallet_db, 1, 495), \
+                   "path of the standalone wallet.db") }, \
+    { "core.wallet.db.extract", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
+                   "re-verify parity after extract and remove a mismatch") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
+                   "existing real directory to scan") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(out, 1, 4096), \
+                   "optional private backlog path") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(exclude_file, 1, 4096), \
+                   "newline-separated 64-hex fingerprints") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_cards, 1, 64), \
+                   "maximum harvested cards") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_complexity_m, 2, 100), \
+                   "minimum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_complexity_m, 2, 100), \
+                   "maximum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_file_loc, 50, 5000), \
+                   "maximum lines read from one file") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces
@@ -384,54 +431,7 @@
     /* fleet.machines: paging offset as an integer. */ \
     { "fleet.machines", \
       ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
-                   "machines rows to skip") }, \
-    { "dev.fleet.contrib.feed", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(base_commit, 40, 40), \
-                   "lowercase sha1 the jobs are stamped with") }, \
-    { "dev.fleet.contrib.feed", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_s, 300, 604800), \
-                   "need lifetime in seconds") }, \
-    { "dev.fleet.contrib.feed", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(target_open, 1, 32), \
-                   "desired count of open needs") }, \
-    { "dev.fleet.contrib.feed", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
-                   "unix seconds used as the feeder clock") }, \
-    /* core.wallet.db: offline extract and parity paths. verify is a
-     * bool only on extract; absent means re-verify and unlink. */ \
-    { "core.wallet.db.extract,core.wallet.db.verify", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(datadir, 1, 495), \
-                   "datadir holding node.db and wallet.db") }, \
-    { "core.wallet.db.extract,core.wallet.db.verify", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(node_db, 1, 495), \
-                   "path of the source node.db") }, \
-    { "core.wallet.db.extract,core.wallet.db.verify", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(wallet_db, 1, 495), \
-                   "path of the standalone wallet.db") }, \
-    { "core.wallet.db.extract", \
-      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
-                   "re-verify parity after extract and remove a mismatch") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
-                   "existing real directory to scan") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(out, 1, 4096), \
-                   "optional private backlog path") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(exclude_file, 1, 4096), \
-                   "newline-separated 64-hex fingerprints") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(max_cards, 1, 64), \
-                   "maximum harvested cards") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(min_complexity_m, 2, 100), \
-                   "minimum function complexity") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(max_complexity_m, 2, 100), \
-                   "maximum function complexity") }, \
-    { "dev.fleet.contrib.harvest", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(max_file_loc, 50, 5000), \
-                   "maximum lines read from one file") }
+                   "machines rows to skip") }
 
 /* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
  * in command_registry_input_types.c, after this file ends. */

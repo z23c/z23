@@ -300,9 +300,7 @@ static int compiler_ok(void)
 
 static void fill_one(struct zcl_contrib_driver_probe *d, const char *id)
 {
-    const char *env = zcl_contrib_driver_auth_env(id);
     const char *tag = zcl_contrib_driver_auth_tag(id);
-    const char *val;
     char path[256];
     memset(d, 0, sizeof *d);
     if (id) snprintf(d->id, sizeof d->id, "%s", id);
@@ -312,8 +310,7 @@ static void fill_one(struct zcl_contrib_driver_probe *d, const char *id)
         d->installed = true;
         snprintf(d->resolved_path, sizeof d->resolved_path, "%s", path);
     }
-    val = env ? getenv(env) : NULL;
-    if (val && val[0]) d->auth_ready = true;
+    d->auth_ready = zcl_contrib_probe_auth_present(id, d->installed);
 }
 
 static void pick_preferred(struct zcl_contrib_probe_result *r)

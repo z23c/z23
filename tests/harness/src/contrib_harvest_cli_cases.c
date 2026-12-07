@@ -415,7 +415,9 @@ int contrib_harvest_cli_cases(void)
     char out[1024];
     char ex[1024];
     int failures = 0;
-    if (cli_reg()) return 1;
+    extern int contrib_harvest_norm_cases(void);
+    failures += contrib_harvest_norm_cases();
+    if (cli_reg()) return failures + 1;
     if (cli_layout(base, sizeof base, repo, sizeof repo, out, sizeof out,
                    ex, sizeof ex))
         return 1;

@@ -432,19 +432,14 @@ static int t_path(void)
 
 #endif
 
-int test_contrib_probe_driver(void)
+int contrib_probe_driver_cases(void)
 {
     int failures = 0;
     extern int contrib_runner_cases(void);
-    failures += t_mode();
-    failures += t_host();
-    failures += t_scrub();
-    failures += t_argv();
-    failures += t_preflight();
+    failures += t_mode() + t_host() + t_scrub() + t_argv();
+    failures += t_preflight() + contrib_runner_cases();
 #ifndef _WIN32
-    failures += t_env();
-    failures += t_path();
+    failures += t_env() + t_path();
 #endif
-    failures += contrib_runner_cases();
     return failures;
 }
