@@ -1,8 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * Purpose: human card for zcl.contrib_autopilot.v1, the me live-status
- * line, the me drivers rollup, and the init next_steps list. Untrusted
- * strings go through zcl_cli_ux_san. No filesystem, clock, or process reach.
+ * line, the me drivers rollup, the init Windows-task and from-node
+ * lines, and the init next_steps list. Untrusted strings go through
+ * zcl_cli_ux_san. No filesystem, clock, or process reach.
  */
 
 #include "command/cli_render_contrib_ux_extra.h"
@@ -132,6 +133,18 @@ static void ux_detail(struct buf *b, const struct json_value *d)
     else
         ux_piece(b, why, &any);
     buf_printf(b, "\n");
+}
+
+void zcl_cli_ux_render_init_host(struct buf *b, const struct json_value *doc)
+{
+    const char *task = json_get_str(json_get(doc, "windows_task_xml_path"));
+    if (task[0]) {
+        buf_printf(b, "WinTask: ");
+        zcl_cli_ux_san(b, task, 0);
+        buf_printf(b, "\n");
+    }
+    if (json_get_bool(json_get(doc, "from_node")))
+        buf_printf(b, "Source:  local node (--from_node=true)\n");
 }
 
 void zcl_cli_ux_render_init_next(struct buf *b, const struct json_value *doc)

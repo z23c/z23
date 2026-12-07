@@ -228,6 +228,7 @@ static void ux_init(struct buf *b, const struct json_value *d)
     ux_kv(b, "Driver: ", "driver", d);
     ux_kv(b, "Policy: ", "config_path", d);
     ux_init_service(b, d);
+    zcl_cli_ux_render_init_host(b, d);
     buf_printf(b, "Areas: ");
     ux_list(b, json_get(d, "areas"));
     buf_printf(b, "\n");

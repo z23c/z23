@@ -12,6 +12,7 @@
 struct json_value;
 
 void zcl_cli_ux_san(struct buf *b, const char *s, int keep_nl);
+void zcl_cli_ux_render_init_host(struct buf *b, const struct json_value *doc);
 void zcl_cli_ux_render_init_next(struct buf *b, const struct json_value *doc);
 void zcl_cli_ux_render_me_live(struct buf *b, const struct json_value *doc);
 void zcl_cli_ux_render_me_drivers(struct buf *b, const struct json_value *doc);
