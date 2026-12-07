@@ -1017,6 +1017,7 @@ static struct zcl_result sr_services_running(void *ctx)
      * fallback arena. Also the paced re-age baseline: the worker above
      * repeats it on an elapsed-time cadence even at an unchanged tip,
      * so later full-chain scans can be followed by another release. */
+    chain_integrity_prime_cold_prefix(&g_state);
     (void)block_index_flat_periodic_reage(
         &g_state, active_chain_height(&g_state.chain_active),
         boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);

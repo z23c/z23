@@ -27,6 +27,7 @@ struct cold_span_record {
     int max_height;
     struct block_index **exceptions;
     size_t n_exceptions;
+    bool cold_nbits_clean;
 };
 
 struct cold_scan_buf {
@@ -112,11 +113,19 @@ static bool cold_linked(const struct block_index *p)
            (int64_t)p->nHeight == (int64_t)p->pprev->nHeight + 1;
 }
 
+static bool cold_nbits_zero(const struct block_index *p)
+{
+    return p->phashBlock && p->nHeight > 0 &&
+           (p->nStatus & BLOCK_HAVE_DATA) != 0 && p->nBits == 0;
+}
+
 static bool cold_consider(struct cold_scan_buf *buf, struct block_index *p,
-                          int *max_height)
+                          int *max_height, bool *nbits_clean)
 {
     if (!p->phashBlock)
         return true;
+    if (cold_nbits_zero(p))
+        *nbits_clean = false;
     if (!cold_linked(p)) {
         if (!cold_grow(buf))
             return false; // raw-return-ok:cold_grow already logged
@@ -129,11 +138,12 @@ static bool cold_consider(struct cold_scan_buf *buf, struct block_index *p,
 }
 
 static bool cold_scan(struct cold_scan_buf *buf, struct block_index *arena,
-                      size_t cold_count, int *max_height)
+                      size_t cold_count, int *max_height, bool *nbits_clean)
 {
     *max_height = 0;
+    *nbits_clean = true;
     for (size_t i = 0; i < cold_count; i++) {
-        if (!cold_consider(buf, &arena[i], max_height))
+        if (!cold_consider(buf, &arena[i], max_height, nbits_clean))
             return false; // raw-return-ok:cold_grow already logged
     }
     return true;
@@ -171,7 +181,8 @@ void block_index_flat_cold_span_build(struct main_state *ms,
         return; // raw-return-ok:prefix shorter than one entry
     struct cold_scan_buf buf = {0};
     int max_height = 0;
-    if (!cold_scan(&buf, arena, cold_count, &max_height)) {
+    bool nbits_clean = true;
+    if (!cold_scan(&buf, arena, cold_count, &max_height, &nbits_clean)) {
         free(buf.items);
         LOG_WARN("block_index_flat",
                  "Block index cold span: exception list allocation failed; "
@@ -188,11 +199,12 @@ void block_index_flat_cold_span_build(struct main_state *ms,
                  "census will scan the arena");
         return;
     }
+    rec->cold_nbits_clean = nbits_clean;
     cold_span_swap(rec);
     LOG_INFO("block_index_flat",
              "Block index cold span: %zu cold entries, max_height=%d, "
-             "exceptions=%zu",
-             cold_count, max_height, buf.count);
+             "exceptions=%zu, nbits_clean=%d",
+             cold_count, max_height, buf.count, nbits_clean ? 1 : 0);
 }
 
 bool block_index_flat_cold_span_view(const struct main_state *ms,
@@ -218,6 +230,7 @@ bool block_index_flat_cold_span_view(const struct main_state *ms,
     out->n_exceptions = rec->n_exceptions;
     out->ref_token = rec;
     out->valid = true;
+    out->cold_nbits_clean = rec->cold_nbits_clean;
     return true;
 }
 
@@ -253,6 +266,7 @@ bool block_index_flat_cold_span_test_set(struct main_state *ms,
         free(copy);
         return false; // raw-return-ok:allocation failure already logged
     }
+    rec->cold_nbits_clean = true;
     cold_span_swap(rec);
     return true;
 }

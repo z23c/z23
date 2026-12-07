@@ -12,7 +12,14 @@
 #include "services/chain_restore_boot_activation.h"
 #include "services/chain_restore_boot_snapshot.h"
 #include "services/chain_restore_executor.h"
+#include "services/block_index_loader.h"
 #include "services/chain_restore_integrity.h"
+#include "util/sync.h"
+#if !defined(_WIN32)
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#endif
 #include "services/chain_restore_disk_repair.h"
 #include "services/chain_restore_planner.h"
 #include "services/chain_restore_repair.h"
@@ -2386,6 +2393,301 @@ static int test_indexed_disk_short_header_and_file_switch(void)
     return failures;
 }
 
+/* Cold-prefix integrity: heights 0..1 live in a page mapping the check must
+ * not read after the boot-time digest is recorded. The tip window stays
+ * outside that mapping and is always walked. */
+struct cri_world {
+    struct main_state ms;
+    struct block_index *cold;
+    struct block_index *hot;
+    size_t cold_bytes;
+    int cold_n;
+    bool mapped;
+};
+
+#if !defined(_WIN32)
+static sigjmp_buf g_cri_jmp;
+static volatile sig_atomic_t g_cri_armed;
+static struct active_chain *g_cri_chain;
+static struct sigaction g_cri_old_segv;
+static struct sigaction g_cri_old_bus;
+
+static void cri_on_fault(int sig)
+{
+    if (g_cri_armed && g_cri_chain)
+        zcl_mutex_unlock(&g_cri_chain->write_lock);
+    if (g_cri_armed)
+        siglongjmp(g_cri_jmp, 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void cri_fault_arm(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cri_on_fault;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &g_cri_old_segv);
+    (void)sigaction(SIGBUS, &sa, &g_cri_old_bus);
+}
+
+static void cri_fault_disarm(void)
+{
+    g_cri_armed = 0;
+    (void)sigaction(SIGSEGV, &g_cri_old_segv, NULL);
+    (void)sigaction(SIGBUS, &g_cri_old_bus, NULL);
+}
+#endif
+
+static void cri_world_init(struct cri_world *w)
+{
+    memset(w, 0, sizeof(*w));
+    main_state_init(&w->ms);
+    chain_integrity_cold_prefix_test_reset();
+    block_index_flat_cold_span_test_reset();
+}
+
+static struct block_index *cri_at(struct cri_world *w, int h)
+{
+    if (h < w->cold_n)
+        return &w->cold[h];
+    return &w->hot[h - w->cold_n];
+}
+
+static void cri_seal(struct block_index *pi, int h, struct block_index *prev)
+{
+    memset(pi, 0, sizeof(*pi));
+    pi->hashBlock.data[0] = (uint8_t)(h & 0xff);
+    pi->hashBlock.data[1] = (uint8_t)((h >> 8) & 0xff);
+    pi->hashBlock.data[2] = (uint8_t)((h >> 16) & 0xff);
+    pi->hashBlock.data[3] = 0xC1;
+    pi->phashBlock = &pi->hashBlock;
+    pi->nHeight = h;
+    pi->nBits = 0x1f07ffffu;
+    pi->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+    pi->nTx = 1;
+    pi->pprev = prev;
+    arith_uint256_set_u64(&pi->nChainWork, (uint64_t)h + 1u);
+}
+
+static bool cri_alloc_cold(struct cri_world *w, int n)
+{
+    size_t need = (size_t)n * sizeof(struct block_index);
+#if !defined(_WIN32)
+    long page = sysconf(_SC_PAGESIZE);
+    size_t bytes;
+    void *mem;
+    if (page <= 0)
+        return false;
+    bytes = (need + (size_t)page - 1) & ~((size_t)page - 1);
+    mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        return false;
+    w->cold = mem;
+    w->cold_bytes = bytes;
+    w->mapped = true;
+#else
+    w->cold = calloc(1, need);
+    if (!w->cold)
+        return false;
+    w->cold_bytes = need;
+#endif
+    w->cold_n = n;
+    return true;
+}
+
+static bool cri_insert_all(struct cri_world *w, int n)
+{
+    struct block_index *prev = NULL;
+    if (!block_map_reserve(&w->ms.map_block_index, (size_t)n + 8))
+        return false;
+    for (int h = 0; h < n; h++) {
+        struct block_index *pi = cri_at(w, h);
+        cri_seal(pi, h, prev);
+        prev = pi;
+        if (!block_map_insert(&w->ms.map_block_index, &pi->hashBlock, pi))
+            return false;
+    }
+    return prev && active_chain_install_tip_slot(&w->ms.chain_active, prev);
+}
+
+static void cri_fill_slots(struct cri_world *w, int n)
+{
+    struct block_index **arr = w->ms.chain_active.chain;
+    for (int h = 0; h < n; h++)
+        arr[h] = cri_at(w, h);
+}
+
+static bool cri_arm_span(struct cri_world *w)
+{
+    uintptr_t lo = (uintptr_t)w->cold;
+    uintptr_t hi = lo + w->cold_bytes;
+    return block_index_flat_cold_span_test_set(&w->ms, lo, hi,
+                                               w->cold_n - 1, NULL, 0);
+}
+
+static bool cri_open(struct cri_world *w, int cold_n, int total)
+{
+    int hot_n = total - cold_n;
+    cri_world_init(w);
+    if (hot_n <= 0 || !cri_alloc_cold(w, cold_n))
+        return false;
+    w->hot = calloc((size_t)hot_n, sizeof(*w->hot));
+    if (!w->hot)
+        return false;
+    if (!cri_insert_all(w, total))
+        return false;
+    cri_fill_slots(w, total);
+    return cri_arm_span(w);
+}
+
+static void cri_world_free(struct cri_world *w)
+{
+#if !defined(_WIN32)
+    if (w->mapped && w->cold)
+        (void)mprotect(w->cold, w->cold_bytes, PROT_READ | PROT_WRITE);
+#endif
+    chain_integrity_cold_prefix_test_reset();
+    block_index_flat_cold_span_test_reset();
+    main_state_free(&w->ms);
+#if !defined(_WIN32)
+    if (w->mapped && w->cold)
+        (void)munmap(w->cold, w->cold_bytes);
+    else
+        free(w->cold);
+#else
+    free(w->cold);
+#endif
+    free(w->hot);
+}
+
+#if !defined(_WIN32)
+static bool cri_protect(struct cri_world *w)
+{
+    if (!w->mapped || !w->cold)
+        return false;
+    return mprotect(w->cold, w->cold_bytes, PROT_NONE) == 0;
+}
+
+static bool cri_check_no_fault(struct cri_world *w,
+                               struct chain_integrity_result *r)
+{
+    volatile sig_atomic_t faulted = 0;
+    g_cri_chain = &w->ms.chain_active;
+    cri_fault_arm();
+    if (sigsetjmp(g_cri_jmp, 1) == 0) {
+        g_cri_armed = 1;
+        chain_integrity_check_post_restore(r, &w->ms);
+        g_cri_armed = 0;
+    } else {
+        g_cri_armed = 0;
+        faulted = 1;
+    }
+    cri_fault_disarm();
+    g_cri_chain = NULL;
+    return faulted == 0;
+}
+#endif
+
+static bool cri_shield_and_check(struct cri_world *w,
+                                 struct chain_integrity_result *again)
+{
+#if !defined(_WIN32)
+    if (!cri_protect(w))
+        return false;
+    return cri_check_no_fault(w, again);
+#else
+    chain_integrity_check_post_restore(again, &w->ms);
+    return true;
+#endif
+}
+
+static int test_integrity_cold_prefix_skips_protected(void)
+{
+    int failures = 0;
+    TEST("chain_integrity: primed cold prefix touches no PROT_NONE page") {
+        struct cri_world w;
+        struct chain_integrity_result primed;
+        struct chain_integrity_result again;
+        bool ok = cri_open(&w, 2, CHAIN_INTEGRITY_TIP_WINDOW + 3);
+        memset(&primed, 0, sizeof(primed));
+        memset(&again, 0, sizeof(again));
+        if (ok) {
+            chain_integrity_check_post_restore(&primed, &w.ms);
+            ok = primed.ok && primed.active_chain_holes == 0 &&
+                 primed.active_chain_mismatches == 0;
+        }
+        if (ok)
+            ok = cri_shield_and_check(&w, &again);
+        if (ok)
+            ok = again.ok && again.zero_nbits_count == 0 &&
+                 again.active_chain_holes == 0 &&
+                 again.active_chain_mismatches == 0;
+        cri_world_free(&w);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_integrity_cold_prefix_pointer_change(void)
+{
+    int failures = 0;
+    TEST("chain_integrity: mutated prefix slot breaks the pointer digest") {
+        struct cri_world w;
+        struct chain_integrity_result primed;
+        struct chain_integrity_result after;
+        struct block_index **arr;
+        bool ok = cri_open(&w, 2, CHAIN_INTEGRITY_TIP_WINDOW + 3);
+        memset(&primed, 0, sizeof(primed));
+        memset(&after, 0, sizeof(after));
+        if (ok) {
+            chain_integrity_check_post_restore(&primed, &w.ms);
+            ok = primed.ok && primed.active_chain_holes == 0;
+        }
+        if (ok) {
+            arr = w.ms.chain_active.chain;
+            arr[1] = NULL;
+            chain_integrity_check_post_restore(&after, &w.ms);
+            ok = after.active_chain_holes > 0;
+        }
+        cri_world_free(&w);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_integrity_hot_zero_nbits_stays_visible(void)
+{
+    int failures = 0;
+    TEST("chain_integrity: hot-window nBits 0 fails while cold pages stay protected") {
+        struct cri_world w;
+        struct chain_integrity_result primed;
+        struct chain_integrity_result after;
+        bool ok = cri_open(&w, 2, CHAIN_INTEGRITY_TIP_WINDOW + 3);
+        memset(&primed, 0, sizeof(primed));
+        memset(&after, 0, sizeof(after));
+        if (ok) {
+            chain_integrity_check_post_restore(&primed, &w.ms);
+            ok = primed.ok;
+        }
+        if (ok) {
+            w.hot[0].nBits = 0;
+            ok = cri_shield_and_check(&w, &after);
+        }
+        if (ok)
+            ok = after.zero_nbits_count == 1 &&
+                 after.first_nbits_zero_height == 2 && after.ok == false;
+        cri_world_free(&w);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_chain_restore_service(void) {
     int failures = 0;
     /* Plan tests */
@@ -2415,6 +2717,9 @@ int test_chain_restore_service(void) {
     failures += test_integrity_anchor_restore_is_benign();
     failures += test_integrity_live_tip_only_chain_is_operational();
     failures += test_integrity_detects_isolated_nbits_zero();
+    failures += test_integrity_cold_prefix_skips_protected();
+    failures += test_integrity_cold_prefix_pointer_change();
+    failures += test_integrity_hot_zero_nbits_stays_visible();
     /* — post-restore repair tests */
     failures += test_rebuild_active_chain_fills_holes_from_block_map();
     failures += test_rebuild_active_chain_relabels_wrong_height_parent();

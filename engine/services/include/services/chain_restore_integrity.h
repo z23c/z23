@@ -61,6 +61,14 @@ struct chain_integrity_result {
 void chain_integrity_check_post_restore(struct chain_integrity_result *out,
                                         const struct main_state *ms);
 
+/* Hash the active-chain prefix below the cold span and remember it while
+ * those arena pages are still resident. Boot calls this immediately before
+ * the first MADV_DONTNEED so a later self-heal can skip the prefix. */
+void chain_integrity_prime_cold_prefix(const struct main_state *ms);
+#ifdef ZCL_TESTING
+void chain_integrity_cold_prefix_test_reset(void);
+#endif
+
 /* Classification of a post-restore integrity result for the boot
  * finalize gate.
  *

@@ -178,6 +178,8 @@ size_t block_index_flat_age_arena_pages(struct main_state *ms,
  * of a height above max_height skips every pointer in [lo, hi) that is not
  * in exceptions, without reading it. exceptions is sorted by address.
  * valid is false when this process has no canonical cold prefix.
+ * cold_nbits_clean is true when every cold entry that has block data also
+ * has nBits != 0, so a later integrity scan can skip [lo, hi) unread.
  * Callers that receive true from block_index_flat_cold_span_view() hold a
  * reference on the immutable snapshot and must release it via
  * block_index_flat_cold_span_release(). */
@@ -189,6 +191,7 @@ struct block_index_flat_cold_span {
     size_t n_exceptions;
     void *ref_token;
     bool valid;
+    bool cold_nbits_clean;
 };
 
 bool block_index_flat_cold_span_view(const struct main_state *ms,
