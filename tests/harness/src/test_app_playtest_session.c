@@ -80,7 +80,7 @@ static struct app_playtest_result *aps_result(void)
     return calloc(1, sizeof(struct app_playtest_result));
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(_WIN32)
 /* The child (and group leader) is gone: no longer our child, and no member
  * of its process group survives. A helper killed with the group stays a
  * zombie member until its new parent (init, or us when we are a subreaper)

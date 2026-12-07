@@ -24,6 +24,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int tj_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int tj_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define TJ_NOW INT64_C(2000000000)
 #define TJ_HEIGHT 3197949
 #define TJ_HASH "00000413d24a748e127ed332680da715e676b9a3d60c2f9d4b0dd592113a8a05"
@@ -331,12 +350,12 @@ static int tj_case_env(void)
     struct zcl_tip_judge_opts o;
     char err[200];
     TEST("ZCL_PARITY_JUDGE_NOW sets the clock; garbage is refused; unset is wall clock") {
-        ASSERT(setenv("ZCL_PARITY_JUDGE_NOW", "2000000000", 1) == 0);
+        ASSERT(tj_setenv("ZCL_PARITY_JUDGE_NOW", "2000000000") == 0);
         ASSERT(zcl_tip_judge_defaults(&o, err, sizeof(err)));
         ASSERT(o.now_set && o.now_unix == TJ_NOW);
-        ASSERT(setenv("ZCL_PARITY_JUDGE_NOW", "12x", 1) == 0);
+        ASSERT(tj_setenv("ZCL_PARITY_JUDGE_NOW", "12x") == 0);
         ASSERT(!zcl_tip_judge_defaults(&o, err, sizeof(err)));
-        ASSERT(unsetenv("ZCL_PARITY_JUDGE_NOW") == 0);
+        ASSERT(tj_unsetenv("ZCL_PARITY_JUDGE_NOW") == 0);
         ASSERT(zcl_tip_judge_defaults(&o, err, sizeof(err)) && !o.now_set);
         PASS();
     } _test_next:;

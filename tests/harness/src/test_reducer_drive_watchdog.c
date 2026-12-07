@@ -37,6 +37,25 @@
 #include <string.h>
 #include <time.h>
 
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int rdw_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int rdw_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
+
 #define RDW_CHECK(name, expr) do { \
     printf("reducer_drive_watchdog: %s... ", (name)); \
     if ((expr)) printf("OK\n"); \
@@ -101,8 +120,8 @@ static bool rdw_batch_fsync_overflow_fails_closed(void)
     char *old_budget_copy = old_budget != NULL ? strdup(old_budget) : NULL;
     bool saved_budget = old_budget == NULL || old_budget_copy != NULL;
     bool env_set = saved_budget &&
-                   setenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US",
-                          "9223372036854775808", 1) == 0;
+                   rdw_setenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US",
+                              "9223372036854775808") == 0;
     condition_engine_reset_for_testing();
     blocker_reset_for_testing();
     batch_fsync_slow_test_reset();
@@ -116,10 +135,10 @@ static bool rdw_batch_fsync_overflow_fails_closed(void)
                     batch_fsync_slow_test_remedy_calls() == 1;
     reducer_body_fsync_test_set_inject_delay_us(0);
     if (old_budget_copy != NULL) {
-        (void)setenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US", old_budget_copy, 1);
+        (void)rdw_setenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US", old_budget_copy);
         free(old_budget_copy);
     } else if (old_budget == NULL) {
-        (void)unsetenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US");
+        (void)rdw_unsetenv("ZCL_BATCH_FSYNC_SLOW_EWMA_US");
     }
     return detected;
 }
@@ -196,7 +215,7 @@ static int rdw_test_r1_cadence(void)
          * exactly 2 flushes. */
         catchup_cadence_test_set_log_head_override(0);
         (void)catchup_cadence_active();
-        setenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL", "3", 1);
+        rdw_setenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL", "3");
         reducer_body_fsync_test_reset();
         reducer_body_fsync_totals_snapshot(&fc0, &ft0);
         all_true = true;
@@ -206,7 +225,7 @@ static int rdw_test_r1_cadence(void)
         RDW_CHECK("R1 cadence: ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL=3 honored "
                   "(6 commits, 2 flushes)",
                   all_true && fc1 - fc0 == 2);
-        unsetenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL");
+        rdw_unsetenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL");
 
         catchup_cadence_test_reset();
         sync_monitor_set_context(NULL, NULL, NULL);

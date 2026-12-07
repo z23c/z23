@@ -14,6 +14,28 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#endif
+
+/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
+static int rhs_setenv(const char *k, const char *v)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, v) == 0 ? 0 : -1;
+#else
+    return setenv(k, v, 1);
+#endif
+}
+
+static int rhs_unsetenv(const char *k)
+{
+#if defined(_WIN32)
+    return _putenv_s(k, "") == 0 ? 0 : -1;
+#else
+    return unsetenv(k);
+#endif
+}
 
 static const char k_status_body[] =
     "int shop_status(void) { return out.gap_count != 5; }\n";
@@ -66,15 +88,15 @@ static void rhs_save(struct rhs_saved *s)
     rhs_keep(s->tmp, sizeof s->tmp, "TMPDIR", &s->has_tmp);
     rhs_keep(s->feedback_token, sizeof s->feedback_token,
              "RHS_FEEDBACK_TOKEN", &s->has_feedback_token);
-    unsetenv("RHS_FEEDBACK_TOKEN");
+    rhs_unsetenv("RHS_FEEDBACK_TOKEN");
 }
 
 static void rhs_putenv(const char *name, const char *value, int has)
 {
     if (has)
-        setenv(name, value, 1);
+        rhs_setenv(name, value);
     else
-        unsetenv(name);
+        rhs_unsetenv(name);
 }
 
 static void rhs_restore_env(const struct rhs_saved *s)
@@ -91,8 +113,13 @@ static void rhs_restore_env(const struct rhs_saved *s)
 
 static int rhs_mkdir(const char *path)
 {
+#if defined(_WIN32)
+    if (_mkdir(path) != 0 && errno != EEXIST)
+        return -1;
+#else
     if (mkdir(path, 0755) != 0 && errno != EEXIST)
         return -1;
+#endif
     return 0;
 }
 
@@ -232,15 +259,15 @@ static int rhs_arm(const char *root, const char *owner_rel, const char *owner_bo
         return -1;
     if (rhs_stub(bin, state) != 0)
         return -1;
-    if (setenv("ZCL_SOURCE_ROOT", root, 1) != 0)
+    if (rhs_setenv("ZCL_SOURCE_ROOT", root) != 0)
         return -1;
-    if (setenv("ZCL_DEV_BIN", bin, 1) != 0)
+    if (rhs_setenv("ZCL_DEV_BIN", bin) != 0)
         return -1;
-    if (setenv("TMPDIR", tmp, 1) != 0)
+    if (rhs_setenv("TMPDIR", tmp) != 0)
         return -1;
-    if (setenv("RHS_STORY", story, 1) != 0)
+    if (rhs_setenv("RHS_STORY", story) != 0)
         return -1;
-    if (setenv(output_env, out, 1) != 0)
+    if (rhs_setenv(output_env, out) != 0)
         return -1;
     return 0;
 }
@@ -313,7 +340,7 @@ static int test_rhs_missing(const char *root)
                        k_status_body, "shop-status-view-contract.v1",
                        "ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT") == 0);
         ASSERT(snprintf(missing, sizeof missing, "%s/bin/absent", root) > 0);
-        ASSERT(setenv("ZCL_DEV_BIN", missing, 1) == 0);
+        ASSERT(rhs_setenv("ZCL_DEV_BIN", missing) == 0);
         rc = rhs_capture(zcl_reflex_hotfork_shop_status, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 2);
         ASSERT(strstr(err, "reflex-hotfork-shop-status-acceptance: missing dev binary: ") == err);
@@ -325,6 +352,7 @@ static int test_rhs_missing(const char *root)
     return failures;
 }
 
+#if !defined(_WIN32)
 static int test_rhs_link(const char *root)
 {
     int failures = 0;
@@ -341,9 +369,9 @@ static int test_rhs_link(const char *root)
         ASSERT(symlink(real_path, owner) == 0);
         ASSERT(snprintf(owner, sizeof owner, "%s/bin/z23-dev", root) > 0);
         ASSERT(rhs_write(owner, "#!/bin/sh\nexit 0\n", 0755) == 0);
-        ASSERT(setenv("ZCL_SOURCE_ROOT", root, 1) == 0);
-        ASSERT(setenv("ZCL_DEV_BIN", owner, 1) == 0);
-        ASSERT(setenv("TMPDIR", root, 1) == 0);
+        ASSERT(rhs_setenv("ZCL_SOURCE_ROOT", root) == 0);
+        ASSERT(rhs_setenv("ZCL_DEV_BIN", owner) == 0);
+        ASSERT(rhs_setenv("TMPDIR", root) == 0);
         rc = rhs_capture(zcl_reflex_hotfork_shop_status, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 2);
         ASSERT(strstr(err, "owner source is not a regular file: ") != NULL);
@@ -352,6 +380,7 @@ static int test_rhs_link(const char *root)
     _test_next:;
     return failures;
 }
+#endif
 
 static int rhs_same(const char *path, const char *body)
 {
@@ -434,7 +463,7 @@ static int test_rhs_zcode(const char *root)
         ASSERT(rhs_arm(root, "tools/command/native_zcode_work_command.c",
                        k_zcode_body, "zcode-work-input-core.v1",
                        "ZCL_REFLEX_ZCODE_WORK_ACCEPTANCE_OUTPUT") == 0);
-        ASSERT(setenv("ZCL_REFLEX_ZCODE_WORK_ACCEPTANCE_OUTPUT", "", 1) == 0);
+        ASSERT(rhs_setenv("ZCL_REFLEX_ZCODE_WORK_ACCEPTANCE_OUTPUT", "") == 0);
         rc = rhs_capture(zcl_reflex_hotfork_zcode_work, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 0);
         ASSERT(strstr(out, "build/dev-loop/reflex-hotfork-zcode-work-acceptance.json") != NULL);
@@ -507,8 +536,8 @@ static int test_rhs_empty_output(const char *root)
         ASSERT(rhs_arm(root, "contexts/market/controllers/src/shop_native_handler.c",
                        k_status_body, "shop-status-view-contract.v1",
                        "ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT") == 0);
-        ASSERT(setenv("ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT", "", 1) == 0);
-        ASSERT(setenv("ZCL_REFLEX_SHOP_REPUTATION_ACCEPTANCE_OUTPUT", "", 1) == 0);
+        ASSERT(rhs_setenv("ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT", "") == 0);
+        ASSERT(rhs_setenv("ZCL_REFLEX_SHOP_REPUTATION_ACCEPTANCE_OUTPUT", "") == 0);
         rc = rhs_capture(zcl_reflex_hotfork_shop_status, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 0);
         ASSERT(strstr(out, "build/dev-loop/reflex-hotfork-shop-status-acceptance.json") != NULL);
@@ -521,7 +550,7 @@ static int test_rhs_empty_output(const char *root)
         ASSERT(rhs_arm(root, "contexts/market/controllers/src/shop_native_reputation.c",
                        k_reputation_body, "shop-reputation-view-contract.v1",
                        "ZCL_REFLEX_SHOP_REPUTATION_ACCEPTANCE_OUTPUT") == 0);
-        ASSERT(setenv("ZCL_REFLEX_SHOP_REPUTATION_ACCEPTANCE_OUTPUT", "", 1) == 0);
+        ASSERT(rhs_setenv("ZCL_REFLEX_SHOP_REPUTATION_ACCEPTANCE_OUTPUT", "") == 0);
         rc = rhs_capture(zcl_reflex_hotfork_shop_reputation, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 0);
         ASSERT(strstr(out, "build/dev-loop/reflex-hotfork-shop-reputation-acceptance.json") != NULL);
@@ -575,7 +604,7 @@ static int test_rhs_numeric_tokens(const char *root)
             ASSERT(rhs_arm(root, "contexts/market/controllers/src/shop_native_handler.c",
                            k_status_body, "shop-status-view-contract.v1",
                            "ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT") == 0);
-            ASSERT(setenv("RHS_FEEDBACK_TOKEN", tokens[i], 1) == 0);
+            ASSERT(rhs_setenv("RHS_FEEDBACK_TOKEN", tokens[i]) == 0);
             int rc = rhs_capture(zcl_reflex_hotfork_shop_status,
                                  out, sizeof out, err, sizeof err);
             ASSERT_EQ(rc, i < 10 ? 2 : 0);
@@ -589,7 +618,7 @@ static int test_rhs_numeric_tokens(const char *root)
         PASS();
     }
     _test_next:;
-    unsetenv("RHS_FEEDBACK_TOKEN");
+    rhs_unsetenv("RHS_FEEDBACK_TOKEN");
     return failures;
 }
 
@@ -602,7 +631,9 @@ int test_reflex_hotfork_shop(void)
     rhs_save(&saved);
     test_make_tmpdir(root, sizeof root, "reflex_hotfork_shop", "root");
     failures += test_rhs_missing(root);
+#if !defined(_WIN32)
     failures += test_rhs_link(root);
+#endif
     failures += test_rhs_status(root);
     failures += test_rhs_reputation(root);
     failures += test_rhs_zcode(root);
@@ -611,7 +642,7 @@ int test_reflex_hotfork_shop(void)
     failures += test_rhs_empty_output(root);
     failures += test_rhs_numeric_tokens(root);
     rhs_restore_env(&saved);
-    unsetenv("RHS_STORY");
+    rhs_unsetenv("RHS_STORY");
     if (failures == 0)
         printf("test_reflex_hotfork_shop: all passed\n");
     else
