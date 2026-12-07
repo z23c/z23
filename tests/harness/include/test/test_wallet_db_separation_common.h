@@ -58,4 +58,9 @@ void wds_pragma_text(sqlite3 *db, const char *sql, char *out, size_t cap);
  * wallet_db_separation_cases.c. */
 int wallet_db_separation_cases(void);
 
+/* The slice-2 case set implemented in
+ * wallet_db_separation_slice2_cases.c: parity verifier, opt-in
+ * separate-wallet resolver and -walletdb mode parsing. */
+int wallet_db_separation_slice2_cases(void);
+
 #endif /* ZCL_TEST_WALLET_DB_SEPARATION_COMMON_H */

@@ -15,6 +15,7 @@
  * boot-site wallet decision folds node context into. Leaf header (only
  * stdint/stddef/stdbool), no config dependency, so no include cycle. */
 #include "wallet/wallet_keystore.h"
+#include "wallet/wallet_sqlite_verify.h"
 #include "services/miner_signal_catalog_pin.h"
 
 enum zcl_runtime_profile {
@@ -266,6 +267,14 @@ struct app_context {
                                   * loopback-only binding. Default OFF. */
     int wallet_broadcast;        /* -walletbroadcast=public|private: 0 public
                                   * (default), 1 private. */
+    enum wallet_db_mode wallet_db_mode;  /* -walletdb=shared|separate: 0
+                                  * shared (default: wallet tables live in
+                                  * node.db, the historical single-file boot
+                                  * unchanged), 1 separate (the standalone
+                                  * custody-hardened wallet.db). Parsed and
+                                  * validated fail-closed at arg parse
+                                  * time; the default shared boot path is
+                                  * never altered. */
     bool wallet_backup_off;      /* -walletbackup=0 : the scheduled wallet backup
                                   * service is not started and no backup
                                   * directory is created. Default OFF (the

@@ -34,6 +34,7 @@ void app_context_defaults(struct app_context *ctx)
     ctx->operator_lane = ZCL_OPERATOR_LANE_UNKNOWN;
     ctx->par_workers = 0;   /* 0 => automatic worker sizing (the default) */
     ctx->full_fold_target = -1;   /* no pin: -full-fold arms at the header tip */
+    ctx->wallet_db_mode = WALLET_DB_MODE_SHARED; /* -walletdb absent: shared */
 }
 
 const char *app_runtime_profile_name(enum zcl_runtime_profile profile)

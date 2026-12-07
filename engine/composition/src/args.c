@@ -24,6 +24,7 @@
 #include "util/hw_profile.h"
 #include "util/log_level.h"
 #include "util/log_macros.h"
+#include "wallet/wallet_sqlite_verify.h"
 #include "args_network_internal.h"
 #include "util/util.h"
 #include "util/clientversion.h"
@@ -95,6 +96,13 @@ void print_usage_all(const char *prog)
     printf("                      without -onlynet=onion, or with -externalip.\n");
     printf("  -walletbackup=0     Do not run the scheduled wallet backup (hourly copies of\n");
     printf("                      wallet rows). Default on (=1).\n");
+    printf("  -walletdb=shared|separate\n");
+    printf("                      Wallet storage placement. shared (default):\n");
+    printf("                      wallet tables stay inside node.db exactly as\n");
+    printf("                      before. separate: the standalone custody-\n");
+    printf("                      hardened wallet.db (verified, never-overwritten\n");
+    printf("                      extraction on first use). Validated fail-closed\n");
+    printf("                      at parse time; the default boot is unchanged.\n");
     printf("  -observation=0      /observation.json on the onion answers 404 (hides\n");
     printf("                      hardware and peer telemetry). Default on (=1).\n");
     printf("  -no-tor             Turn Tor off: no hidden service, clearnet\n");
@@ -831,6 +839,23 @@ static int args_arm_wallet_backup(const char *arg,
     return ARGS_ARM_TAKEN;
 }
 
+/* -walletdb=shared|separate: the physical wallet storage placement.
+ * STRICT opt-in for the standalone wallet.db; the default (flag
+ * absent) is shared and boots byte-for-byte as before. Validated
+ * fail-closed here so a typo never reaches a datadir. */
+static int args_arm_wallet_db(const char *arg, struct args_arm_state *st)
+{
+    if (strncmp(arg, "-walletdb=", 10) != 0) return ARGS_ARM_NOMATCH;
+    enum wallet_db_mode mode;
+    if (!wallet_db_mode_parse(arg + 10, &mode).ok) {
+        fprintf(stderr, "Invalid option: %s (use -walletdb=shared or "
+                        "-walletdb=separate)\n", arg);
+        return 1;
+    }
+    st->ctx->wallet_db_mode = mode;
+    return ARGS_ARM_TAKEN;
+}
+
 static int args_arm_enum_env_modes(const char *arg,
                                    struct args_arm_state *st)
 {
@@ -1195,6 +1220,7 @@ static const args_arm_fn k_args_arms[] = {
     args_arm_tor,
     args_arm_wallet_broadcast,
     args_arm_wallet_backup,
+    args_arm_wallet_db,
     args_arm_enum_env_modes,
     args_arm_profile_lane,
     args_arm_validation_filesync,
@@ -1235,6 +1261,23 @@ int args_resolve_wallet_broadcast(struct app_context *ctx, const char *value)
     return 0;
 }
 
+/* z23.conf reaches here through GetArg: the wallet placement is
+ * resolved fail-closed, and an unset value changes nothing (the
+ * shared default stays in force). */
+int args_resolve_wallet_db_mode(struct app_context *ctx, const char *value)
+{
+    if (!value)
+        return 0;
+    struct zcl_result r = wallet_db_mode_parse(value, &ctx->wallet_db_mode);
+    if (!r.ok) {
+        fprintf(stderr, "Invalid -walletdb=%s (use shared or separate); "
+                        "refusing to start with a wallet placement it "
+                        "cannot honor.\n", value);
+        return 1;
+    }
+    return 0;
+}
+
 int args_private_mode_onion_policy(struct app_context *ctx)
 {
     if (ctx->wallet_broadcast != 1)
@@ -1257,6 +1300,15 @@ static int args_wallet_broadcast_policy(struct app_context *ctx)
     if (args_resolve_wallet_broadcast(ctx, GetArg("-walletbroadcast", NULL)))
         return 1;
     return args_private_mode_onion_policy(ctx);
+}
+
+/* z23.conf reaches here through GetArg: the send mode and the wallet
+ * placement are resolved together, both fail-closed. */
+static int args_wallet_conf_policy(struct app_context *ctx)
+{
+    if (args_wallet_broadcast_policy(ctx))
+        return 1;
+    return args_resolve_wallet_db_mode(ctx, GetArg("-walletdb", NULL));
 }
 
 static void args_apply_buildworker_config(int argc, char **argv,
@@ -1374,7 +1426,7 @@ int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
 #include "../flags.def"
 #undef Z23_NODE_BOOL_FLAG
 #undef Z23_FLAG
-    if (args_wallet_broadcast_policy(ctx))
+    if (args_wallet_conf_policy(ctx))
         return 1;
     if (args_admit_options(ctx) != 0)
         return 1;

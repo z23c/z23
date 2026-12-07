@@ -409,6 +409,7 @@ int test_wallet_db_separation(void)
     failures += t_catalog_matches_backup_authority();
     failures += t_extract_verified_and_schema_parity();
     failures += wallet_db_separation_cases();
+    failures += wallet_db_separation_slice2_cases();
     printf("=== wallet_db_separation: %d failure(s) ===\n", failures);
     return failures;
 }

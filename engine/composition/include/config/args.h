@@ -96,6 +96,12 @@ bool args_should_auto_add_local_peer(bool connect_only, int own_p2p_port,
 /* Resolve -walletbroadcast from argv or z23.conf (NULL when unset). Returns
  * 0, or 1 after printing a refusal for a value the node cannot honor. */
 int args_resolve_wallet_broadcast(struct app_context *ctx, const char *value);
+/* Resolve -walletdb=shared|separate from argv or z23.conf (NULL when
+ * unset: the default shared placement, byte-for-byte the historical
+ * boot). Returns 0, or 1 after printing a refusal for a value the node
+ * cannot honor. Pure and exported so the placement decision is covered
+ * without booting a datadir. */
+int args_resolve_wallet_db_mode(struct app_context *ctx, const char *value);
 /* Private wallet broadcast runs no onion service. Returns 1 after printing a
  * refusal when -onion-persist or -onion-rotate is set; otherwise keeps the
  * persistent-identity default off. */
