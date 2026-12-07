@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_runner.c", CAP_NONE, "Sequences policy, scratch, driver, preflight, and bundle through modules that own filesystem and process reach")

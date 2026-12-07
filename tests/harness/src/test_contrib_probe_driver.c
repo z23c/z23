@@ -435,6 +435,7 @@ static int t_path(void)
 int test_contrib_probe_driver(void)
 {
     int failures = 0;
+    extern int contrib_runner_cases(void);
     failures += t_mode();
     failures += t_host();
     failures += t_scrub();
@@ -444,5 +445,6 @@ int test_contrib_probe_driver(void)
     failures += t_env();
     failures += t_path();
 #endif
+    failures += contrib_runner_cases();
     return failures;
 }

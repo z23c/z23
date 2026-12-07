@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_runner_brief.c", CAP_NONE, "Formats one ASCII volunteer brief in a caller buffer. No filesystem, process, or network reach")
