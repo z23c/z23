@@ -131,6 +131,12 @@ bool zcl_contrib_pause_check(const char *pause_path, bool *immediate_out,
                              char *reason_out, size_t cap);
 bool zcl_contrib_pause_clear(const char *pause_path);
 
+/* Canonical outcome class used by the spool and by `contrib me`.
+ * 0 is unknown and must not be tallied.
+ * 1 landed/submitted, 2 driver_fail/local_fail, 3 net_err,
+ * 4 rejected/yielded_tie/yielded, 5 preflight_caught/paused. */
+int zcl_contrib_telemetry_outcome_kind(const char *outcome);
+
 /* Pure-ASCII live scorecard. Never writes past cap. cap 0 or a NULL out
  * returns 0. Returns the bytes stored, excluding the trailing NUL. */
 size_t zcl_contrib_scorecard_render(const struct zcl_contrib_live_status *st,

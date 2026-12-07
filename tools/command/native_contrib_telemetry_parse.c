@@ -122,7 +122,7 @@ static bool parse_head(const char **p, struct zcl_contrib_telemetry_event *ev)
         return false;
     if (!need_str(p, "outcome", ev->outcome, sizeof ev->outcome, 1))
         return false;
-    return ctel_outcome_kind(ev->outcome) != 0;
+    return zcl_contrib_telemetry_outcome_kind(ev->outcome) != 0;
 }
 
 static bool parse_tail(const char **p, struct zcl_contrib_telemetry_event *ev)

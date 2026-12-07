@@ -12,7 +12,7 @@ struct ctel_jb {
     bool bad;
 };
 
-int ctel_outcome_kind(const char *s)
+int zcl_contrib_telemetry_outcome_kind(const char *s)
 {
     static const char *const name[] = {
         "landed", "driver_fail", "net_err", "rejected", "yielded_tie",
@@ -34,7 +34,7 @@ int ctel_event_ok(const struct zcl_contrib_telemetry_event *ev)
 {
     if (!ev || (unsigned)ev->state >= (unsigned)ZCL_CFSM_COUNT)
         return 0;
-    if (!ctel_outcome_kind(ev->outcome))
+    if (!zcl_contrib_telemetry_outcome_kind(ev->outcome))
         return 0;
     if (ev->ts_unix < 0 || ev->turnaround_s < 0 || ev->tokens_used < 0)
         return 0;

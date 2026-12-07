@@ -41,7 +41,7 @@ static bool ts_in(int64_t ts, int64_t now, int64_t window)
 static void tally_one(struct ctel_tally *t, const struct zcl_contrib_telemetry_event *ev,
                       int64_t now)
 {
-    int kind = ctel_outcome_kind(ev->outcome);
+    int kind = zcl_contrib_telemetry_outcome_kind(ev->outcome);
     if (!kind || ev->ts_unix < 0 || ev->tokens_used < 0 || ev->elapsed_s < 0) {
         t->bad = 1;
         return;

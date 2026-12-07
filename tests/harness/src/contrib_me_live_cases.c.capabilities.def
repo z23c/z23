@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_me_live_cases.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "Isolated test-tmp fixtures for live contrib me telemetry and status.json (mkdtemp, fopen, symlink, unlink, time). Never a live datadir.")

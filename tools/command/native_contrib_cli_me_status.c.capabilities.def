@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_cli_me_status.c", CAP_NONE, "Hydrates volunteer scorecard fields from a caller-owned status object. Path class and the file read stay in native_contrib_cli.c.")

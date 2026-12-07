@@ -52,20 +52,6 @@ static int64_t me_sat_mul(int64_t a, int64_t b)
     return a * b;
 }
 
-static int me_kind(const char *text)
-{
-    static const char *const name[] = {
-        "landed", "driver_fail", "net_err", "rejected", "yielded_tie",
-        "preflight_caught", "paused"
-    };
-    static const int kind[] = { 1, 2, 3, 4, 4, 5, 5 };
-    size_t i;
-    if (!text) return 0;
-    for (i = 0; i < sizeof name / sizeof name[0]; i++)
-        if (strcmp(text, name[i]) == 0) return kind[i];
-    return 0;
-}
-
 static int me_in_win(int64_t ts, int64_t now, int64_t window)
 {
     if (ts < 0 || now < 0 || ts > now) return 0;
@@ -96,7 +82,7 @@ static void me_window(const struct zcl_contrib_telemetry_event *ev, size_t n,
     *subs = 0;
     if (!ev) return;
     for (i = 0; i < n; i++) {
-        int k = me_kind(ev[i].outcome);
+        int k = zcl_contrib_telemetry_outcome_kind(ev[i].outcome);
         if (me_event_bad(&ev[i], k) || !me_in_win(ev[i].ts_unix, now, 86400))
             continue;
         *jobs = me_sat_add(*jobs, 1);
@@ -322,7 +308,7 @@ static void me_card_note(char *card, size_t cap, int paused, const char *why)
         snprintf(card + n, cap - n, "Pause: running\n");
 }
 
-static int me_compute(struct ccl_me_pack *p)
+static int me_compute(struct zcl_command_reply *reply, struct ccl_me_pack *p)
 {
     int64_t now = clock_now_wall_ms() / 1000;
     int64_t jobs = 0, tokens = 0, elapsed = 0, subs = 0;
@@ -334,6 +320,9 @@ static int me_compute(struct ccl_me_pack *p)
     snprintf(p->st.pubkey, sizeof p->st.pubkey, "%s", p->in.key);
     snprintf(p->st.handle, sizeof p->st.handle, "%s", p->in.handle);
     me_rank(&p->st, p->led, p->in.key, p->in.handle);
+    if (ccl_me_live_apply(reply, p->in.state, &p->st, p->paused,
+                          p->in.key[0] != '\0', p->in.handle[0] != '\0') != 0)
+        return 2;
     p->st.jobs_24h = jobs;
     p->st.tokens_24h = tokens;
     p->st.minutes_24h = elapsed / 60;
@@ -365,7 +354,7 @@ static int me_prepare(struct zcl_command_reply *reply, const struct json_value *
     if (err) return err;
     err = me_limits(reply, &p->in, &p->lim);
     if (err) return err;
-    return me_compute(p);
+    return me_compute(reply, p);
 }
 
 static const char *me_word(int paused, int allowed)
@@ -395,6 +384,19 @@ static int me_emit_counts(struct json_value *data,
            json_push_kv_int(data, "rank", st->rank);
 }
 
+static int me_emit_live(struct json_value *data,
+                        const struct zcl_contrib_live_status *st)
+{
+    return json_push_kv_str(data, "fsm_state", zcl_contrib_fsm_name(st->state)) &&
+           json_push_kv_str(data, "driver", st->driver) &&
+           json_push_kv_str(data, "compute_mode", st->compute_mode) &&
+           json_push_kv_str(data, "active_card_id", st->active_card_id) &&
+           json_push_kv_int(data, "preflight_caught_total",
+                            st->preflight_caught_total) &&
+           json_push_kv_int(data, "consecutive_local_fails",
+                            (int64_t)st->consecutive_local_fails);
+}
+
 static int me_emit_budget(struct json_value *data,
                           const struct zcl_contrib_budget_verdict *v)
 {
@@ -419,6 +421,7 @@ static int me_publish(struct zcl_command_reply *reply, const struct ccl_me_pack 
     struct json_value *data = &reply->data;
     if (!me_emit_ids(data, status, p->paused, why, p->n_ev)) return 0;
     if (!me_emit_counts(data, &p->st)) return 0;
+    if (!me_emit_live(data, &p->st)) return 0;
     if (!me_emit_budget(data, &p->verdict)) return 0;
     return json_push_kv_str(data, "scorecard_ascii", p->card);
 }
@@ -439,6 +442,7 @@ void zcl_native_handle_fleet_contrib_me(const struct zcl_command_request *reques
     }
     if (err || !me_publish(reply, &pack))
         ccl_fail(reply, err ? "CONTRIB_ME_UNREADABLE" : "CONTRIB_ME_RESULT",
-                 err ? "Could not read telemetry, the pause sentinel, verdicts, or config. Symlinks are refused."
+                 err ? "Could not read telemetry, live status, the pause sentinel, "
+                       "verdicts, or config. Symlinks are refused."
                      : "Could not build the volunteer scorecard.");
 }

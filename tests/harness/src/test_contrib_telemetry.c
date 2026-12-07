@@ -426,6 +426,7 @@ int test_contrib_telemetry(void)
     test_scorecard();
     sweep();
     extern int contrib_cli_cases(void); g_fail += contrib_cli_cases();
+    extern int contrib_me_live_cases(void); g_fail += contrib_me_live_cases();
     if (g_fail)
         printf("contrib_telemetry: FAIL (%d)\n", g_fail);
     else

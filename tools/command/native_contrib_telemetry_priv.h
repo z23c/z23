@@ -16,7 +16,6 @@ struct ctel_jf {
 
 bool ctel_fail(const char *msg);
 void ctel_copy(char *dst, size_t cap, const char *src);
-int ctel_outcome_kind(const char *s);
 int ctel_event_ok(const struct zcl_contrib_telemetry_event *ev);
 size_t ctel_jf_emit(const struct ctel_jf *rows, size_t n, char *dst, size_t cap);
 size_t ctel_format_event(const struct zcl_contrib_telemetry_event *ev,

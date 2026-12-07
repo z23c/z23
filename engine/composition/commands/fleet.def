@@ -1450,7 +1450,7 @@ ZCL_COMMAND_READY_READ(
 ZCL_COMMAND_READY_READ(
     "fleet.contrib.me", "fleet.contrib", "contrib.me",
     "Show this volunteer's live scorecard",
-    "Reads local telemetry, the pause sentinel, and optional verdicts. Writes nothing, including when the state directory is absent.",
+    "Reads local telemetry, live status.json, the pause sentinel, and optional verdicts. Writes nothing, including when the state directory is absent.",
     32768,
     "contrib,me,scorecard",
     "zcl.contrib_me.input.v1", "zcl.contrib_me.v1",

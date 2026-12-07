@@ -4,6 +4,7 @@
 #define ZCL_NATIVE_CONTRIB_CLI_PRIV_H
 
 #include "native_command.h"
+#include "native_contrib_telemetry.h"
 
 #include <stddef.h>
 
@@ -27,5 +28,12 @@ int ccl_slurp(struct zcl_command_reply *reply, const char *path, char **out,
               size_t *out_len);
 int ccl_key64(const char *text);
 int ccl_reason_ok(const char *text);
+
+/* 0 when status.json is absent or applied. 2 when it is unreadable.
+ * A pause sentinel (paused != 0) keeps ZCL_CFSM_PAUSED. Explicit key and
+ * handle already stored on st are left in place. */
+int ccl_me_live_apply(struct zcl_command_reply *reply, const char *dir,
+                      struct zcl_contrib_live_status *st, int paused,
+                      int have_key, int have_handle);
 
 #endif
