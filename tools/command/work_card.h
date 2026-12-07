@@ -80,6 +80,10 @@ enum work_card_reason work_card_validate(const char *bytes, size_t len,
 /* Stable reason code, for example "CARD_ACCEPTANCE_SHELL"; "OK" for success. */
 const char *work_card_reason_code(enum work_card_reason reason);
 
+/* Lowercase 8..64 hex characters into out. False for NULL, a length
+ * outside that range, or any non-hex byte. */
+bool work_card_hex_prefix(const char *raw, char out[WORK_KEY_HEX + 1]);
+
 /* Lowercase a 64-hex key or id into out; false when s is not exactly that. */
 bool work_card_hex64(const char *s, char out[WORK_KEY_HEX + 1]);
 

@@ -38,7 +38,11 @@ ZCL_COMMAND_READY_READ(
     "Show one work card whole with its claim and result posts",
     "The validated card for one board post id, its derived state, and up to "
     "four claim and four result posts that reference it, each with a "
-    "160-byte text preview and the total count. A post that is not a `need` "
+    "160-byte text preview and the total count. id is 8 to 64 hex "
+    "characters: a unique prefix resolves to the full 64-hex post id, and "
+    "a prefix that matches more than one post is refused as AMBIGUOUS_ID. "
+    "Fewer than 8 characters, more than 64, or a non-hex character is "
+    "BAD_ID. A post that is not a `need` "
     "in room `work` signed by the owner key, or whose card fails validation, "
     "is refused with the reason code.",
     ZCL_COMMAND_LIST_BUDGET,

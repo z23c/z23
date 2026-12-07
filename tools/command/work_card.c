@@ -307,20 +307,30 @@ enum work_card_reason work_card_validate(const char *bytes, size_t len,
     return reason;
 }
 
-bool work_card_hex64(const char *s, char out[WORK_KEY_HEX + 1])
+bool work_card_hex_prefix(const char *raw, char out[WORK_KEY_HEX + 1])
 {
-    if (!s || strlen(s) != WORK_KEY_HEX)
+    size_t n;
+    if (!raw)
         return false;
-    for (size_t i = 0; i < WORK_KEY_HEX; i++) {
-        char c = s[i];
+    n = strlen(raw);
+    if (n < 8 || n > (size_t)WORK_KEY_HEX)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = raw[i];
         if (c >= 'A' && c <= 'F')
             c = (char)(c - 'A' + 'a');
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
             return false;
         out[i] = c;
     }
-    out[WORK_KEY_HEX] = '\0';
+    out[n] = '\0';
     return true;
+}
+
+bool work_card_hex64(const char *s, char out[WORK_KEY_HEX + 1])
+{
+    return s != NULL && strlen(s) == (size_t)WORK_KEY_HEX &&
+           work_card_hex_prefix(s, out);
 }
 
 enum work_owner_status work_owner_resolve(const char *given, const char *pinned,

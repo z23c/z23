@@ -539,6 +539,20 @@ static bool work_show_load(const char *id, const char *owner,
     return ok;
 }
 
+/* The board's own id, not the caller's prefix. Claim and result refs are
+ * full 64-hex post ids, so a shorter lookup key must not be matched. */
+static bool work_show_canonical_id(const struct json_value *post,
+                                   char id[WORK_KEY_HEX + 1],
+                                   struct zcl_command_reply *reply)
+{
+    if (!work_card_hex64(json_get_str(json_get(post, "id")), id)) {
+        work_fail(reply, "BAD_ID", "normalize",
+                  "the board post id is not 64 hex characters");
+        return false;
+    }
+    return true;
+}
+
 static bool work_show_publish(struct zcl_command_reply *reply, const char *id,
                               const char *owner, const char *text,
                               const struct json_value *claims,
@@ -570,17 +584,18 @@ static bool work_show_publish(struct zcl_command_reply *reply, const char *id,
 void zcl_native_handle_work_show(const struct zcl_command_request *request,
                                  struct zcl_command_reply *reply)
 {
-    char id[WORK_KEY_HEX + 1], owner[WORK_KEY_HEX + 1];
+    char prefix[WORK_KEY_HEX + 1], id[WORK_KEY_HEX + 1], owner[WORK_KEY_HEX + 1];
     struct json_value post, claims, results;
     struct work_card card;
     json_init(&post);
     json_init(&claims);
     json_init(&results);
-    if (!work_card_hex64(work_input_str(request, "id"), id)) {
+    if (!work_card_hex_prefix(work_input_str(request, "id"), prefix)) {
         work_fail(reply, "BAD_ID", "normalize",
-                  "usage: work show <id> — id is a 64-character board post id");
+                  "usage: work show <id>; id is 8 to 64 hex characters");
     } else if (work_owner(request, owner, reply) &&
-               work_show_load(id, owner, &post, reply)) {
+               work_show_load(prefix, owner, &post, reply) &&
+               work_show_canonical_id(&post, id, reply)) {
         const char *text = json_get_str(json_get(&post, "text"));
         enum work_card_reason reason =
             work_card_validate(text, strlen(text), &card);

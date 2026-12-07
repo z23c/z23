@@ -6,6 +6,7 @@
 
 #include "test/test_core.h"
 
+#include "base/safe_alloc.h"
 #include "command/cli_render.h"
 #include "command/native_command.h"
 #include "command/work_card.h"
@@ -462,17 +463,24 @@ static bool wc_node_post(struct wc_fixture *f, const char *kind,
     return ok;
 }
 
+/* One keypair derivation for every foreign board post in this file. */
+static void wc_foreign_keys(uint8_t key, uint8_t pk[32], uint8_t sk[32])
+{
+    uint8_t seed[32];
+    memset(seed, 0, sizeof(seed));
+    seed[0] = key;
+    ed25519_keypair(pk, sk, seed);
+}
+
 /* A post signed by a second key, stored through the production ingest path. */
 static bool wc_foreign_post(struct wc_fixture *f, uint8_t kind,
                             const char *text, const char *ref_hex,
                             const char *room, uint8_t key, char id[65])
 {
     static struct fleet_board_post post;
-    uint8_t seed[32], pk[32], sk[32];
+    uint8_t pk[32], sk[32];
     int64_t now = (int64_t)platform_time_wall_time_t();
-    memset(seed, 0, sizeof(seed));
-    seed[0] = key;
-    ed25519_keypair(pk, sk, seed);
+    wc_foreign_keys(key, pk, sk);
     memset(&post, 0, sizeof(post));
     post.kind = kind;
     post.scope = FLEET_BOARD_SCOPE_PUBLIC;
@@ -581,6 +589,114 @@ static bool wc_seed_board(struct wc_fixture *f, struct wc_ids *ids)
 static bool wc_prepare(struct wc_fixture *f, struct wc_ids *ids, const char *tag)
 {
     return wc_open(f, tag) && wc_seed_board(f, ids);
+}
+
+static void wc_copy_prefix(char *dst, const char *src, size_t n, bool upper)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = src[i];
+        if (upper && c >= 'a' && c <= 'f')
+            c = (char)(c - 'a' + 'A');
+        dst[i] = c;
+    }
+    dst[n] = '\0';
+}
+
+static bool wc_show_matches_done(const struct zcl_command_reply *reply,
+                                 const char *full)
+{
+    const char *id = json_get_str(json_get(&reply->data, "id"));
+    const char *state = json_get_str(json_get(&reply->data, "state"));
+    const char *name =
+        json_get_str(json_get(json_get(&reply->data, "card"), "name"));
+    const char *finished = json_get_str(json_get(
+        json_at(json_get(&reply->data, "results"), 0), "text"));
+    const char *claim = json_get_str(json_get(
+        json_at(json_get(&reply->data, "claims"), 0), "text"));
+    if (reply->status != ZCL_COMMAND_STATUS_PASSED)
+        return false;
+    if (strcmp(id, full) != 0 || strcmp(state, "done") != 0)
+        return false;
+    if (strcmp(name, "card-done") != 0 || strcmp(finished, "finished") != 0)
+        return false;
+    if (strcmp(claim, "taking it") != 0)
+        return false;
+    if (json_get_int(json_get(&reply->data, "claim_count")) != 1)
+        return false;
+    return json_get_int(json_get(&reply->data, "result_count")) == 1;
+}
+
+static void wc_prefix_note(struct fleet_board_post *post, const uint8_t pk[32],
+                           unsigned idx, uint64_t created)
+{
+    char text[32];
+    memset(post, 0, sizeof(*post));
+    (void)snprintf(text, sizeof(text), "prefix-note-%u", idx);
+    post->kind = FLEET_BOARD_KIND_NOTE;
+    post->scope = FLEET_BOARD_SCOPE_PUBLIC;
+    post->created_at = created;
+    post->ttl = 3600;
+    memcpy(post->room, "notes", 6);
+    memcpy(post->agent, "volunteer", 10);
+    post->text_len = (uint32_t)strlen(text);
+    memcpy(post->text, text, (size_t)post->text_len + 1);
+    memcpy(post->host_pubkey, pk, 32);
+}
+
+/* Two distinct notes whose ids share an 8-hex prefix. The search hashes
+ * unsigned ids, then the caller signs and stores only the two winners. */
+static bool wc_prefix_collision(const uint8_t pk[32], uint64_t created,
+                                unsigned *idx_a, unsigned *idx_b)
+{
+    const uint32_t slots = 1u << 18;
+    const uint32_t mask = slots - 1u;
+    uint32_t *keys = zcl_calloc(slots, sizeof(uint32_t), "wc_prefix_keys");
+    uint32_t *vals = zcl_calloc(slots, sizeof(uint32_t), "wc_prefix_vals");
+    struct fleet_board_post post;
+    bool found = false;
+    if (!keys || !vals) {
+        free(keys);
+        free(vals);
+        return false;
+    }
+    for (unsigned i = 1; i <= 400000u && !found; i++) {
+        uint8_t id[32];
+        wc_prefix_note(&post, pk, i, created);
+        if (fleet_board_post_compute_id(&post, id) != FLEET_BOARD_OK)
+            break;
+        uint32_t pfx = ((uint32_t)id[0] << 24) | ((uint32_t)id[1] << 16) |
+                       ((uint32_t)id[2] << 8) | (uint32_t)id[3];
+        uint32_t pos = (pfx * 2654435761u) & mask;
+        while (vals[pos] != 0) {
+            if (keys[pos] == pfx) {
+                *idx_a = vals[pos];
+                *idx_b = i;
+                found = true;
+                break;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        if (!found) {
+            keys[pos] = pfx;
+            vals[pos] = i;
+        }
+    }
+    free(keys);
+    free(vals);
+    return found;
+}
+
+static bool wc_ingest_prefix_note(struct wc_fixture *f, const uint8_t sk[32],
+                                  const uint8_t pk[32], unsigned idx,
+                                  uint64_t created, char id_hex[65])
+{
+    struct fleet_board_post post;
+    wc_prefix_note(&post, pk, idx, created);
+    if (fleet_board_post_sign(&post, sk, pk) != FLEET_BOARD_OK)
+        return false;
+    fleet_board_id_to_hex(post.id, id_hex);
+    return db_fleet_board_post_ingest(&f->db, &post, (int64_t)created, NULL) ==
+           FLEET_BOARD_OK;
 }
 
 static int test_work_card_list(void)
@@ -741,6 +857,131 @@ static int test_work_card_show_refusals(void)
         ASSERT(wc_run_owned(&fixture, zcl_native_handle_work_show, "{\"id\":\"xyz\"}",
                       "zcl.work_show.v1", &reply));
         ASSERT_STR_EQ(reply.error.code, "BAD_ID");
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    if (opened)
+        wc_close(&fixture);
+    return failures;
+}
+
+static int test_work_card_hex_prefix(void)
+{
+    int failures = 0;
+    TEST("work card: hex prefix accepts 8..64 and lowercases") {
+        char out[WORK_KEY_HEX + 1];
+        char full[WORK_KEY_HEX + 1];
+        char over[WORK_KEY_HEX + 2];
+        ASSERT(!work_card_hex_prefix(NULL, out));
+        ASSERT(!work_card_hex_prefix("", out));
+        ASSERT(!work_card_hex_prefix("0123456", out));
+        ASSERT(!work_card_hex_prefix("zzzzzzzz", out));
+        ASSERT(work_card_hex_prefix("0123456A", out));
+        ASSERT_STR_EQ(out, "0123456a");
+        memset(full, 'A', WORK_KEY_HEX);
+        full[WORK_KEY_HEX] = '\0';
+        ASSERT(work_card_hex_prefix(full, out));
+        ASSERT_EQ(out[0], 'a');
+        ASSERT_EQ(out[63], 'a');
+        ASSERT_EQ(strlen(out), (size_t)WORK_KEY_HEX);
+        ASSERT(work_card_hex64(full, out));
+        ASSERT(!work_card_hex64("0123456a", out));
+        memset(over, 'b', WORK_KEY_HEX + 1);
+        over[WORK_KEY_HEX + 1] = '\0';
+        ASSERT(!work_card_hex_prefix(over, out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_work_card_show_prefix(void)
+{
+    int failures = 0;
+    struct wc_fixture fixture;
+    struct wc_ids ids;
+    bool opened = false;
+    TEST("work show: unique 8-hex and uppercase 12-hex return the full card") {
+        struct zcl_command_reply reply;
+        char p8[9], p12[13], input[96];
+        opened = true;
+        ASSERT(wc_prepare(&fixture, &ids, "prefix"));
+        wc_copy_prefix(p8, ids.done, 8, false);
+        wc_copy_prefix(p12, ids.done, 12, true);
+        (void)snprintf(input, sizeof(input), "{\"id\":\"%s\"}", p8);
+        ASSERT(wc_run_owned(&fixture, zcl_native_handle_work_show, input,
+                            "zcl.work_show.v1", &reply));
+        ASSERT(wc_show_matches_done(&reply, ids.done));
+        zcl_command_reply_free(&reply);
+        (void)snprintf(input, sizeof(input), "{\"id\":\"%s\"}", p12);
+        ASSERT(wc_run_owned(&fixture, zcl_native_handle_work_show, input,
+                            "zcl.work_show.v1", &reply));
+        ASSERT(wc_show_matches_done(&reply, ids.done));
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    if (opened)
+        wc_close(&fixture);
+    return failures;
+}
+
+static int test_work_card_show_bad_prefix(void)
+{
+    int failures = 0;
+    TEST("work show: 7 hex, 65 hex and non-hex fail closed as BAD_ID") {
+        struct zcl_command_reply reply;
+        char longid[66], input[96];
+        ASSERT(wc_run(zcl_native_handle_work_show, "{\"id\":\"0123456\"}",
+                      "zcl.work_show.v1", &reply));
+        ASSERT_STR_EQ(reply.error.code, "BAD_ID");
+        zcl_command_reply_free(&reply);
+        memset(longid, 'a', 65);
+        longid[65] = '\0';
+        (void)snprintf(input, sizeof(input), "{\"id\":\"%s\"}", longid);
+        ASSERT(wc_run(zcl_native_handle_work_show, input, "zcl.work_show.v1",
+                      &reply));
+        ASSERT_STR_EQ(reply.error.code, "BAD_ID");
+        zcl_command_reply_free(&reply);
+        ASSERT(wc_run(zcl_native_handle_work_show, "{\"id\":\"zzzzzzzz\"}",
+                      "zcl.work_show.v1", &reply));
+        ASSERT_STR_EQ(reply.error.code, "BAD_ID");
+        zcl_command_reply_free(&reply);
+        ASSERT(wc_run(zcl_native_handle_work_show, "{\"id\":\"0123456G\"}",
+                      "zcl.work_show.v1", &reply));
+        ASSERT_STR_EQ(reply.error.code, "BAD_ID");
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_work_card_show_ambiguous(void)
+{
+    int failures = 0;
+    struct wc_fixture fixture;
+    struct wc_ids ids;
+    bool opened = false;
+    TEST("work show: a colliding prefix propagates AMBIGUOUS_ID") {
+        uint8_t pk[32], sk[32];
+        unsigned idx_a = 0, idx_b = 0;
+        char hex_a[65], hex_b[65], p8[9], input[80];
+        struct zcl_command_reply reply;
+        uint64_t created;
+        opened = true;
+        ASSERT(wc_prepare(&fixture, &ids, "ambiguous"));
+        wc_foreign_keys(11, pk, sk);
+        created = (uint64_t)platform_time_wall_time_t();
+        ASSERT(wc_prefix_collision(pk, created, &idx_a, &idx_b));
+        ASSERT(wc_ingest_prefix_note(&fixture, sk, pk, idx_a, created, hex_a));
+        ASSERT(wc_ingest_prefix_note(&fixture, sk, pk, idx_b, created, hex_b));
+        ASSERT(memcmp(hex_a, hex_b, 8) == 0);
+        ASSERT(strcmp(hex_a, hex_b) != 0);
+        memcpy(p8, hex_a, 8);
+        p8[8] = '\0';
+        (void)snprintf(input, sizeof(input), "{\"id\":\"%s\"}", p8);
+        ASSERT(wc_run_owned(&fixture, zcl_native_handle_work_show, input,
+                            "zcl.work_show.v1", &reply));
+        ASSERT_STR_EQ(reply.error.code, "AMBIGUOUS_ID");
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_FAILED);
         zcl_command_reply_free(&reply);
         PASS();
     } _test_next:;
@@ -914,6 +1155,10 @@ int test_work_card(void)
     failures += test_work_card_list_filters();
     failures += test_work_card_show();
     failures += test_work_card_show_refusals();
+    failures += test_work_card_hex_prefix();
+    failures += test_work_card_show_prefix();
+    failures += test_work_card_show_bad_prefix();
+    failures += test_work_card_show_ambiguous();
     failures += test_work_card_crowding();
     failures += test_work_card_catalog();
     return failures;
