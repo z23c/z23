@@ -1288,9 +1288,12 @@ static int changed_fixture(void)
 
 int wcs_screen_selftest(void)
 {
-    if (wcs_have_cmd(g_wcs_cc) != 1) return 0;
-    return wcs_screen_argv_selftest() || screen_fixture() ||
-           changed_fixture();
+    int rc = 0;
+    if (wcs_have_cmd(g_wcs_cc) == 1)
+        rc = wcs_screen_argv_selftest() || screen_fixture() ||
+             changed_fixture();
+    if (rc == 0) rc = wcs_clang_selftest();
+    return rc;
 }
 
 int wcs_selftest_phase(void)

@@ -78,6 +78,14 @@ int wcs_changed_collect(const char *base, char t_list[][WCS_PATH],
 int wcs_screen_changed_tus(char t_list[][WCS_PATH], int n, int *nscreened,
                            int *nfail);
 int wcs_changed_header_note(FILE *out, int nhdr);
+int wcs_flag_add(const char *s);
+int wcs_build_include_flags(void);
+int wcs_load_sources(void);
+
+/* clang -Werror=vla / -Werror=alloca changed-TU screen
+ * (gate_windows_cross_syntax_clang.c). */
+int wcs_clang_changed_run(const char *base);
+int wcs_clang_selftest(void);
 int wcs_inc_scope_fixture(void);
 int wcs_inc_dirent_test(const char *base);
 int wcs_inc_walk(const char *dir);

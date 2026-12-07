@@ -378,6 +378,8 @@ Z23_FLAG("ZCL_CLANG_PORTABILITY_COVERAGE_ALLOWANCE", "env_build", "0", "-",
           "undocumented; first use tools/lint/lintc/gate_clang_portability_scan.c:auto")
 Z23_FLAG("ZCL_CLANG_PORTABILITY_MAKEFILE", "env_build", "Makefile", "-",
           "undocumented; first use tools/lint/lintc/gate_clang_portability_run.c:auto")
+Z23_FLAG("ZCL_CLANG_SCREEN_CC", "env_build", "-", "-",
+          "clang binary override for the changed-TU VLA screen; first use tools/lint/lintc/gate_windows_cross_syntax_clang.c:auto")
 Z23_FLAG("ZCL_CLI", "env_build", "build/bin/zclassic-cli", "-",
           "undocumented; first use tools/lint/lintc/gate_golden_freshness.c:auto")
 Z23_FLAG("ZCL_CLI_RPC_TIMEOUT_SEC", "env_runtime", "-", "-",
@@ -2169,6 +2171,8 @@ Z23_FLAG("ZCL_REPRO_REFERENCE_BIN", "env_build", "-", "-",
           "first use tools/scripts/repro-verify.sh:auto")
 Z23_FLAG("ZCL_REQUIRE_BACKUP_VERIFIED", "env_runtime", "-", "-",
           "undocumented; first use engine/services/src/recovery_policy.c:auto")
+Z23_FLAG("ZCL_REQUIRE_CLANG", "env_build", "0", "-",
+          "1 fails the changed-TU clang VLA screen closed when clang is absent; first use tools/lint/lintc/gate_windows_cross_syntax_clang.c:auto")
 Z23_FLAG("ZCL_REQUIRE_MINGW", "env_build", "0", "-",
           "first use tools/lint/lintc/gate_windows_acceptance_steps.c:auto")
 Z23_FLAG("ZCL_RESULT_DISCARD_SCAN_DIRS_FOR_TEST", "env_build", "-", "-",

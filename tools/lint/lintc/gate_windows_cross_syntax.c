@@ -3,8 +3,9 @@
  * purpose: check-windows-cross-syntax sweeps NODE_C23_SRCS from the supplied
  * file or direct Make fallback. Selftest/cache live in their sibling files;
  * the --screen-changed changed-TU screen lives in
- * gate_windows_cross_syntax_changed.c. Mingw absence is SKIP (0) unless
- * ZCL_REQUIRE_MINGW=1 (exit 2); every other infrastructure failure,
+ * gate_windows_cross_syntax_changed.c. The clang -Werror=vla screen
+ * lives in gate_windows_cross_syntax_clang.c. Mingw absence is SKIP (0)
+ * unless ZCL_REQUIRE_MINGW=1 (exit 2); every other infrastructure failure,
  * including an unreadable supplied list, fails closed.
  */
 #ifndef _GNU_SOURCE
@@ -375,7 +376,7 @@ static const char *const inc_pruned[] = { ".git", ".cache", "build", "test-tmp",
 
 
 /* Appends one compiler flag; fails closed when the table or the flag is full. */
-static int wcs_flag_add(const char *s)
+int wcs_flag_add(const char *s)
 {
     if (g_wcs_nflag >= WCS_FLAGS) {
         fprintf(stderr, "%s: flag table exceeds %d\n", k_wcs_gate, WCS_FLAGS);
@@ -568,6 +569,11 @@ static int build_include_flags(void)
     for (int i = 0; i < nr; i++)
         if (wcs_src_walk(roots[i]) != 0) return 2;
     return 0;
+}
+
+int wcs_build_include_flags(void)
+{
+    return build_include_flags();
 }
 
 /* ── source list ────────────────────────────────────────────────────── */
@@ -784,6 +790,12 @@ static int wcs_setup_sources(int ignore_supplied)
     return 0;
 }
 
+int wcs_load_sources(void)
+{
+    g_wcs_nsrc = 0;
+    return wcs_setup_sources(0);
+}
+
 /* Diagnostics GCC 14 promoted from warnings to errors. The gate compiler can
  * be older than the native Windows one (GCC 13 here), where each is only a
  * warning and the TU still exits 0, so the gate enables them as errors.
@@ -887,8 +899,8 @@ static int screen_or_sweep(const struct wcs_mode *m, int rc)
 }
 
 /* 1 self-test, 2 screen-file (FILE through *base), 3 screen-changed (the
- * git base through *base, "origin/main" when none was given), 0 no
- * recognized single-argument mode. */
+ * git base through *base, "origin/main" when none was given),
+ * 4 screen-clang-changed (same base rule), 0 no recognized mode. */
 static int wcs_arg_mode(const char *arg, const char **base)
 {
     if (strcmp(arg, "--self-test") == 0) return 1;
@@ -903,6 +915,14 @@ static int wcs_arg_mode(const char *arg, const char **base)
     if (strncmp(arg, "--screen-changed=", 17) == 0 && arg[17]) {
         *base = arg + 17;
         return 3;
+    }
+    if (strcmp(arg, "--screen-clang-changed") == 0) {
+        *base = "origin/main";
+        return 4;
+    }
+    if (strncmp(arg, "--screen-clang-changed=", 23) == 0 && arg[23]) {
+        *base = arg + 23;
+        return 4;
     }
     return 0;
 }
@@ -988,9 +1008,10 @@ int check_windows_cross_syntax_run(int argc, char **argv)
             m.changed = base;
             return wcs_begin_any(&m);
         }
+        if (mode == 4) return wcs_clang_changed_run(base);
     }
-    fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE] [--screen-changed[=git-base]]\n"
+    fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE] [--screen-changed[=git-base]] [--screen-clang-changed[=git-base]]\n"
             "  Run without arguments for the full Windows syntax check, or use --screen-file=FILE for a partial local check of one source file.\n"
-            "  Use --screen-changed (git base defaults to origin/main) for a partial local check of the changed source files, or --self-test to check the lint tool itself. Choose one mode per run.\n", k_wcs_gate);
+            "  Use --screen-changed (git base defaults to origin/main) for a partial local check of the changed source files, --screen-clang-changed for a clang -Werror=vla -Werror=alloca screen of those files, or --self-test to check the lint tool itself. Choose one mode per run.\n", k_wcs_gate);
     return 2;
 }

@@ -2510,8 +2510,8 @@ print-node-c23-srcs:
 node-c23-srcs-file: $(IRONWOOD_PARAMS_GEN)
 	@mkdir -p "$(dir $(WCS_NODE_C23_SRCS_FILE))"
 	@$(if $(ZCL_MAKE_NO_EXEC),:,set -e; tmp=$$(mktemp "$(WCS_NODE_C23_SRCS_FILE).XXXXXX"); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; $(MAKE) -s ZCL_TARGET=windows-x86_64 BUILD_SOURCE_RECORD='$(BUILD_SOURCE_RECORD)' print-node-c23-srcs > "$$tmp"; test -s "$$tmp"; mv -f "$$tmp" "$(WCS_NODE_C23_SRCS_FILE)")
-check-windows-cross-syntax check-windows-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: node-c23-srcs-file
-check-windows-cross-syntax check-windows-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: export ZCL_WCS_NODE_C23_SRCS_FILE := $(WCS_NODE_C23_SRCS_FILE)
+check-windows-cross-syntax check-windows-changed check-clang-vla-changed check-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: node-c23-srcs-file
+check-windows-cross-syntax check-windows-changed check-clang-vla-changed check-changed lint lint-fast lint-changed lint-land lint-preflight lint-fast-preflight: export ZCL_WCS_NODE_C23_SRCS_FILE := $(WCS_NODE_C23_SRCS_FILE)
 NODE_C23_OBJS = $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(NODE_C23_SRCS))
 NODE_C23_LINK_RSP = $(NODE_C23_OBJ_DIR)/link-inputs.$(BUILD_INVOCATION_ID).rsp
 # The external package verifier shares the node's exact C23 compile profile
@@ -16665,6 +16665,16 @@ check-windows-cross-syntax: $(LINTC_TOOL) $(GUEST_KERNEL_GEN) $(IRONWOOD_PARAMS_
 # make check-windows-cross-syntax stays the acceptance proof.
 check-windows-changed: $(LINTC_TOOL) $(GUEST_KERNEL_GEN) $(IRONWOOD_PARAMS_GEN)
 	@./build/bin/z23-lint check-windows-cross-syntax --screen-changed
+
+# Developer fast path beside check-windows-changed: clang -fsyntax-only
+# -Werror=vla -Werror=alloca on the same changed NODE_C23_SRCS members.
+# Partial and non-authoritative. SKIP (exit 0) when clang is absent unless
+# ZCL_REQUIRE_CLANG=1. make check-windows-cross-syntax stays the Win32 proof.
+check-clang-vla-changed: $(LINTC_TOOL) $(GUEST_KERNEL_GEN) $(IRONWOOD_PARAMS_GEN)
+	@./build/bin/z23-lint check-windows-cross-syntax --screen-clang-changed
+
+# Both changed-TU screens in one trip: mingw cross-syntax and clang VLA.
+check-changed: check-windows-changed check-clang-vla-changed
 
 # A platform-only system header may not be included outside a conditional that
 # names that platform. Every gate above needs a cross-compiler; this one needs

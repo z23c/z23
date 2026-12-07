@@ -306,9 +306,10 @@ static int cache_producer_sha(char out[WCS_SHA])
     static const char *const files[] = {
         "tools/lint/lintc/gate_windows_cross_syntax_cache.c",
         "tools/lint/lintc/gate_windows_cross_syntax_digest.c",
-        "tools/lint/lintc/gate_windows_cross_syntax_sweep.c"
+        "tools/lint/lintc/gate_windows_cross_syntax_sweep.c",
+        "tools/lint/lintc/gate_windows_cross_syntax_clang.c"
     };
-    char hashes[3 * WCS_SHA], sha[WCS_SHA];
+    char hashes[(sizeof files / sizeof files[0]) * 64], sha[WCS_SHA];
     size_t used = 0;
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
         if (wcs_sha_file(files[i], sha) != 0 || strcmp(sha, "absent") == 0)

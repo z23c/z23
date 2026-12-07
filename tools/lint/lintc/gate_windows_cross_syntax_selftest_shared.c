@@ -418,7 +418,7 @@ int wcs_inc_order_test(const char *base)
 /* One tree: src/shared.h plus SH_UNITS units that include it. */
 static int sh_producers(const char *tree)
 {
-    static const char *const names[] = { "cache", "digest", "sweep" };
+    static const char *const names[] = { "cache", "digest", "sweep", "clang" };
     char path[SH_P];
     shp(path, sizeof path, "%s/tools/lint/lintc", tree);
     if (csr_mkdirs(path) != 0) return 2;
