@@ -6,6 +6,7 @@
  * header_probe_state_tests(), called from test_header_probe(). The conf
  * helpers are shared with the mock-driven cases in test_header_probe.c. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "services/header_probe.h"
 #include "chain/chainparams.h"
@@ -17,7 +18,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "test/windows_compat.h"
 
 /* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
 static int hps_setenv(const char *k, const char *v)

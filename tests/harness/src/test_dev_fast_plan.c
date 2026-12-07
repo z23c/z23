@@ -9,6 +9,7 @@
  * the changed files, selected groups, unmapped changes, compile plan target
  * and recommended command are compared element for element. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

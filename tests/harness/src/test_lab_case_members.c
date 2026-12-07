@@ -1,4 +1,5 @@
 /* Purpose: Reject ambiguous decoded case members before lab work begins. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/lab.h"
 #include "config/command_catalog.h"

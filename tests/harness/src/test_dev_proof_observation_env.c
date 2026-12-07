@@ -6,6 +6,7 @@
  * until all required input closures qualify. These ZCL_TESTING helpers do not
  * add stores or filesystem prerequisites to the default whole-cycle proof. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_proof.h"
@@ -425,6 +426,20 @@ enum dpoe_cas_mutation {
     DPOE_CAS_WIRE_TAMPER,
 };
 
+/* UCRT has no mkfifo. Fail the call (ENOSYS), the same honest outcome as
+ * the symlink shim in test/windows_compat.h. POSIX keeps mkfifo. */
+static int dpoe_mkfifo(const char *path, int mode)
+{
+#if defined(_WIN32)
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+#else
+    return mkfifo(path, (mode_t)mode);
+#endif
+}
+
 static bool dpoe_replace_with_symlink(const char *path,
                                                  const char *backing)
 {
@@ -451,7 +466,7 @@ static bool dpoe_cas_mutate_directory(struct dpoe_cas_fixture *f,
             return dpoe_cas_shard_path(f->store, f->address, path,
                                        sizeof(path)) &&
                    remove(f->object) == 0 && rmdir(path) == 0 &&
-                   mkfifo(path, 0600) == 0;
+                   dpoe_mkfifo(path, 0600) == 0;
         default:
             return false;
     }
@@ -466,7 +481,7 @@ static bool dpoe_cas_mutate(struct dpoe_cas_fixture *f,
             return dpoe_join(other, sizeof(other), f->root, "backing") &&
                    dpoe_replace_with_symlink(f->object, other);
         case DPOE_CAS_FIFO:
-            return remove(f->object) == 0 && mkfifo(f->object, 0600) == 0;
+            return remove(f->object) == 0 && dpoe_mkfifo(f->object, 0600) == 0;
         case DPOE_CAS_VCS_SYMLINK:
         case DPOE_CAS_OBJECTS_SYMLINK:
         case DPOE_CAS_SHARD_SYMLINK:

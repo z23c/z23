@@ -23,6 +23,7 @@
  * still leave the pool out and that the flag adds it beside them.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/host_gc_priv.h"
@@ -39,7 +40,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include "test/windows_compat.h"
 #if defined(_WIN32)
 #include <sys/utime.h>
 #endif

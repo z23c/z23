@@ -8,6 +8,7 @@
  * grade the reader can give: unmeasured, fail, and partial, never pass.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_fleet_goals_delivery.h"
@@ -73,7 +74,13 @@ static void fgd_iso(int64_t t, char *buf, size_t cap)
 {
     time_t tt = (time_t)t;
     struct tm tm;
+#if defined(_WIN32)
+    /* UCRT spells the reentrant UTC conversion gmtime_s, with the
+     * destination first. POSIX keeps gmtime_r. */
+    (void)gmtime_s(&tm, &tt);
+#else
     (void)gmtime_r(&tt, &tm);
+#endif
     (void)strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &tm);
 }
 

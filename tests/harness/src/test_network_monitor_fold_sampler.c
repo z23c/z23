@@ -7,6 +7,7 @@
  * network_monitor_fold_sampler_tests(), called from
  * network_monitor_fold_tests(). */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "chain/chain.h"
