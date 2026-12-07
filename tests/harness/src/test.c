@@ -1773,6 +1773,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_script_interp_overflow_boundary();
     *failures += test_wallet_backup();
     { extern int test_wallet_canary(void); *failures += test_wallet_canary(); }
+    { extern int test_wallet_db_separation(void);
+      *failures += test_wallet_db_separation(); }
     { extern int test_wallet_persistence_cycle(void);
       *failures += test_wallet_persistence_cycle(); }
     { extern int test_wallet_flush_rollback(void);

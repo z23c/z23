@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the standalone wallet.db model. */
+ZCL_MODULE_CAPABILITY("contexts/wallet/modules/wallet/src/wallet_sqlite_db.c", CAP_FS_WRITE, "opens or creates the standalone wallet.db with owner-only 0600 permissions, applies the custody pragmas, and creates its wallet schema through the SQLite paged-file write seam; the destination handle never reaches a second database")

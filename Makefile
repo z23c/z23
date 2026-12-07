@@ -5683,7 +5683,7 @@ t-list: $(TEST_GROUP_LIST_BIN)
 
 # One memorable custody regression command for contributors. Keep the list
 # exact: a substring silently selecting a sibling group is not rollout proof.
-CUSTODY_FOCUSED_TESTS := test_agent_session,test_agent_spend_policy,test_vault_session,test_vault_dispatch,test_transaction_intent,test_metaverse_agent_broker
+CUSTODY_FOCUSED_TESTS := test_agent_session,test_agent_spend_policy,test_vault_session,test_vault_dispatch,test_transaction_intent,test_metaverse_agent_broker,test_wallet_db_separation
 .PHONY: custody-check custody-bind custody-bind-selftest custody-status custody-status-selftest \
 	dev-wallet-credential-setup dev-wallet-credential-status \
 	transaction-micro-lab-wallets-setup transaction-micro-lab-wallets-status \
