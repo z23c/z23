@@ -871,26 +871,175 @@ static bool supply_parse_audit_args(const struct json_value *params,
     return true;
 }
 
+static int supply_resolve_hist_height(struct main_state *ms, int64_t h,
+                                      int32_t tip_height,
+                                      int32_t *out_height,
+                                      struct block_index **out_bi,
+                                      char *why, size_t why_cap)
+{
+    if (h < 0 || h > (int64_t)tip_height) {
+        snprintf(why, why_cap, "Height %" PRId64 " out of range 0..%d",
+                 h, (int)tip_height);
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    struct block_index *bi = active_chain_at(&ms->chain_active, (int)h);
+    if (!bi) {
+        snprintf(why, why_cap, "Block at height %" PRId64 " not in active chain", h);
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    *out_height = (int32_t)h;
+    *out_bi = bi;
+    return 1;
+}
+
+static int supply_resolve_hist_hash(struct main_state *ms, const char *s,
+                                    int32_t tip_height,
+                                    int32_t *out_height,
+                                    struct block_index **out_bi,
+                                    char *why, size_t why_cap)
+{
+    if (!s || !zcl_is_hex_string(s, 64)) {
+        snprintf(why, why_cap,
+                 "Parameter must be audit_blocks (bool), height (int), or 64-char hex blockhash");
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    struct uint256 bh;
+    uint256_set_hex(&bh, s);
+    struct block_index *bi = block_map_find(&ms->map_block_index, &bh);
+    if (!bi || bi->nHeight < 0 || bi->nHeight > tip_height ||
+        active_chain_at(&ms->chain_active, bi->nHeight) != bi) {
+        snprintf(why, why_cap, "Block hash not found on active chain <= tip (%d)",
+                 (int)tip_height);
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    *out_height = bi->nHeight;
+    *out_bi = bi;
+    return 1;
+}
+
+/* Resolve an optional historical target when param 0 is an integer height or
+ * 64-char hex blockhash (never ambiguous with audit_blocks, which is a bool).
+ * Returns: 0 = not a historical query (proceed with tip/audit path),
+ *          1 = resolved to *out_height / *out_bi (may equal tip_height),
+ *         -1 = invalid historical argument (why populated). */
+static int supply_resolve_historical_target(struct main_state *ms,
+                                            const struct json_value *params,
+                                            int32_t tip_height,
+                                            int32_t *out_height,
+                                            struct block_index **out_bi,
+                                            char *why, size_t why_cap)
+{
+    if (!params || params->type != JSON_ARR || params->num_children == 0)
+        return 0;
+    const struct json_value *p0 = json_at(params, 0);
+    if (!p0 || p0->type == JSON_NULL || p0->type == JSON_BOOL)
+        return 0;
+    if (params->num_children > 1) {
+        snprintf(why, why_cap,
+                 "Historical getsupplyinfo takes a single height or blockhash parameter");
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    if (p0->type == JSON_INT)
+        return supply_resolve_hist_height(ms, json_get_int(p0), tip_height,
+                                          out_height, out_bi, why, why_cap);
+    if (p0->type == JSON_STR)
+        return supply_resolve_hist_hash(ms, json_get_str(p0), tip_height,
+                                        out_height, out_bi, why, why_cap);
+    snprintf(why, why_cap,
+             "Parameter must be audit_blocks (bool), height (int), or 64-char hex blockhash");
+    return -1; // raw-return-ok:caller-reports-why
+}
+
+static bool supply_emit_historical_json(sqlite3 *cdb,
+                                        const struct consensus_params *cparams,
+                                        int32_t target_h,
+                                        const struct block_index *target_bi,
+                                        int32_t coins_tip_height,
+                                        struct json_value *result)
+{
+    int64_t scheduled = 0;
+    struct zcl_result sr = supply_scheduled_subsidy_total(target_h, cparams, &scheduled);
+    if (!sr.ok) {
+        json_set_str(result, supply_result_text(&sr, "scheduled subsidy failed"));
+        LOG_FAIL("blockchain", "getsupplyinfo: %s",
+                 supply_result_text(&sr, "scheduled subsidy failed"));
+    }
+
+    struct supply_snapshot_inputs pools;
+    memset(&pools, 0, sizeof(pools));
+    supply_read_pools(cdb, target_h, target_bi, &pools);
+
+    char blk_hex[65] = {0}, sprout_hex[65] = {0}, sapling_hex[65] = {0};
+    if (target_bi && target_bi->phashBlock)
+        uint256_get_hex(target_bi->phashBlock, blk_hex);
+    supply_format_sprout_root(cdb, target_h, sprout_hex);
+    supply_format_sapling_root(target_bi, sapling_hex);
+
+    char sched_zcl[32], sp_zcl[32], sa_zcl[32];
+    supply_format_zcl(scheduled, sched_zcl, sizeof(sched_zcl));
+    supply_format_zcl(pools.sprout_zat, sp_zcl, sizeof(sp_zcl));
+    supply_format_zcl(pools.sapling_zat, sa_zcl, sizeof(sa_zcl));
+
+    json_set_object(result);
+    json_push_kv_int(result, "height", target_h);
+    if (blk_hex[0])
+        json_push_kv_str(result, "bestblock", blk_hex);
+    json_push_kv_bool(result, "historical_query", true);
+    json_push_kv_int(result, "coins_tip_height", coins_tip_height);
+    json_push_kv_int(result, "scheduled_subsidy_zat", scheduled);
+    json_push_kv_str(result, "scheduled_subsidy_zcl", sched_zcl);
+    json_push_kv_int(result, "sprout_zat", pools.sprout_zat);
+    json_push_kv_str(result, "sprout_zcl", sp_zcl);
+    json_push_kv_bool(result, "sprout_monitored", pools.sprout_monitored);
+    if (sprout_hex[0])
+        json_push_kv_str(result, "sprout_root", sprout_hex);
+    json_push_kv_int(result, "sapling_zat", pools.sapling_zat);
+    json_push_kv_str(result, "sapling_zcl", sa_zcl);
+    json_push_kv_bool(result, "sapling_monitored", pools.sapling_monitored);
+    if (sapling_hex[0])
+        json_push_kv_str(result, "sapling_root", sapling_hex);
+    json_push_kv_bool(result, "transparent_at_height_available", false);
+    json_push_kv_str(result, "note",
+                     "Live coins_kv holds the UTXO set at coins_tip_height; "
+                     "query at height==coins_tip_height for transparent UTXOs "
+                     "or use auditsupplyblocks for per-block coinbase/burn "
+                     "provenance.");
+    return true;
+}
+
+static bool supply_parse_or_default_audit(int hist,
+                                          const struct json_value *params,
+                                          int32_t tip_height,
+                                          struct supply_audit_args *sa,
+                                          char *why, size_t why_cap)
+{
+    if (hist > 0) {
+        sa->audit_blocks = false;
+        sa->start_height = 0;
+        sa->end_height = tip_height;
+        return true;
+    }
+    return supply_parse_audit_args(params, tip_height, sa, why, why_cap);
+}
+
 /* getsupplyinfo: exact-to-the-zatoshi full-node monetary supply accounting. */
 bool rpc_getsupplyinfo(const struct json_value *params, bool help,
                        struct json_value *result)
 {
     struct blockchain_context *ctx = blockchain_ctx();
     RPC_HELP(help, result,
-        "getsupplyinfo ( audit_blocks, start_height, end_height )\n"
+        "getsupplyinfo ( audit_blocks|height|blockhash, start_height, end_height )\n"
         "\nReturns an exact-to-the-zatoshi monetary supply balance sheet at "
         "the atomic coins tip: scheduled subsidy, transparent UTXO total, "
         "Sprout/Sapling pool totals, circulating supply, unclaimed/burned gap, "
-        "and conservation status. Pass audit_blocks=true to scan local block "
-        "bodies for provably unspendable outputs and exact unclaimed/burned "
-        "attribution; start_height/end_height (optional integers, requiring "
-        "audit_blocks=true, 0 <= start_height <= end_height <= tip) bound the "
-        "scan to a targeted height window for fast forensic audits, "
-        "defaulting to the full 0..tip range. block_audit also pinpoints "
-        "audit_start_height/audit_end_height, the largest single-block "
-        "under-subsidy shortfall (max_shortfall_height/max_shortfall_zat) "
-        "and the first height with a burned unspendable output "
-        "(first_burn_height).\n");
+        "and conservation status. Pass a single integer height or 64-char hex "
+        "blockhash to inspect exact scheduled subsidy, shielded pool totals, "
+        "and Sprout/Sapling anchor roots at that historical height (or full "
+        "live balance sheet when height equals coins_tip_height). Pass "
+        "audit_blocks=true to scan local block bodies for provably unspendable "
+        "outputs and exact unclaimed/burned attribution; start_height/end_height "
+        "(optional integers, requiring audit_blocks=true, 0 <= start_height <= "
+        "end_height <= tip) bound the scan to a targeted height window.\n");
 
     sqlite3 *cdb = progress_store_db();
     if (!cdb) {
@@ -908,9 +1057,24 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
     char hex[65] = {0};
     blockchain_resolve_coins_tip(ctx->main_state, &tip_height, &tip, hex);
 
-    struct supply_audit_args sa;
+    int32_t target_h = tip_height;
+    struct block_index *target_bi = tip;
     char why[128];
-    if (!supply_parse_audit_args(params, tip_height, &sa, why, sizeof(why))) {
+    int hist = supply_resolve_historical_target(
+        ctx->main_state, params, tip_height, &target_h, &target_bi,
+        why, sizeof(why));
+    if (hist < 0) {
+        json_set_str(result, why);
+        LOG_FAIL("blockchain", "getsupplyinfo: %s", why);
+    }
+    if (hist > 0 && target_h < tip_height) {
+        return supply_emit_historical_json(cdb, &cp->consensus, target_h,
+                                           target_bi, tip_height, result);
+    }
+
+    struct supply_audit_args sa;
+    if (!supply_parse_or_default_audit(hist, params, tip_height, &sa,
+                                       why, sizeof(why))) {
         json_set_str(result, why);
         LOG_FAIL("blockchain", "getsupplyinfo: %s", why);
     }
