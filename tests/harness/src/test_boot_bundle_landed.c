@@ -17,6 +17,7 @@
 #include "test/test_core.h"
 
 #include "config/boot_bundle_fetch.h"
+#include "net/file_service.h"
 #include "net/rom_fetch.h"
 #include "net/rom_seed.h"
 #include "util/thread_registry.h"
@@ -51,14 +52,19 @@ static bool bl_write(const char *path, const uint8_t *buf, size_t size)
     return ok;
 }
 
-static bool bl_registered(void)
+static bool bl_registered_rel(const char *rel)
 {
     struct rom_artifact cat[ROM_SEED_MAX_ARTIFACTS];
     int cn = rom_seed_list(cat, ROM_SEED_MAX_ARTIFACTS);
     for (int i = 0; i < cn; i++)
-        if (strstr(cat[i].filename, BL_NAME) != NULL)
+        if (strcmp(cat[i].filename, rel) == 0)
             return true;
     return false;
+}
+
+static bool bl_registered(void)
+{
+    return bl_registered_rel("bundles/" BL_NAME);
 }
 
 /* Land `size` bytes of fixture as <dir>/bundles/<name>; fill `m` from it. */
@@ -175,11 +181,88 @@ static int bl_case_corrupt_unstamped(void)
     return failures;
 }
 
+static int bl_case_fresh_download_async_and_header_seed_skip(void)
+{
+    int failures = 0;
+    TEST("boot_bundle_landed: fresh download reseeds asynchronously and header "
+         "seeds skip reseed") {
+        rom_seed_reset();
+        rom_seed_set_peer_bps_cap(1ull << 30);
+        rom_seed_set_global_bps_cap(1ull << 30);
+        char sroot[PATH_MAX], croot[PATH_MAX], hroot[PATH_MAX];
+        char *sdir = test_mkdtemp(sroot, sizeof(sroot), "zcl_bbl_srv");
+        char *cdir = test_mkdtemp(croot, sizeof(croot), "zcl_bbl_cli");
+        char *hdir = test_mkdtemp(hroot, sizeof(hroot), "zcl_bbl_hdr");
+        ASSERT(sdir != NULL && cdir != NULL && hdir != NULL);
+
+        size_t size = (size_t)ROM_SEED_CHUNK_SIZE + 4096;
+        uint8_t *content = malloc(size);
+        ASSERT(content != NULL);
+        bl_fill(content, size);
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", sdir, BL_NAME);
+        ASSERT(bl_write(sp, content, size));
+
+        struct rom_artifact art;
+        ASSERT(rom_seed_register(sdir, BL_NAME, NULL, &art) == ROM_REG_OK);
+        struct rom_fetch_manifest m;
+        memset(&m, 0, sizeof(m));
+        m.used = true;
+        snprintf(m.filename, sizeof(m.filename), "%s", BL_NAME);
+        m.size_bytes = art.size_bytes;
+        m.chunk_size = ROM_SEED_CHUNK_SIZE;
+        m.num_chunks = art.num_chunks;
+        memcpy(m.chunk_root, art.chunk_root, 32);
+        memcpy(m.whole_sha3, art.whole_sha3, 32);
+        m.kind = art.kind;
+
+        fs_server_start(sdir, 0, NULL);
+        for (int w = 0; w < 40 && !fs_server_is_running(); w++)
+            platform_sleep_ms(50);
+        ASSERT(fs_server_is_running() && fs_server_get_port() != 0);
+        struct rom_fetch_peer live;
+        memset(&live, 0, sizeof(live));
+        snprintf(live.addr, sizeof(live.addr), "%s", "127.0.0.1");
+        live.port = fs_server_get_port();
+
+        /* (a) Fresh consensus-bundle download returns before reseed finishes. */
+        boot_bundle_fetch_reseed_test_hold(true);
+        ASSERT(boot_bundle_fetch_download(cdir, &live, 1, &m));
+        ASSERT(!bl_registered());
+        boot_bundle_fetch_reseed_test_hold(false);
+        boot_bundle_fetch_reseed_wait();
+        ASSERT(bl_registered());
+
+        /* (b) Header seed skips reseed on both fresh download and warm hit. */
+        rom_seed_reset();
+        ASSERT(rom_seed_register(sdir, BL_NAME, NULL, &art) == ROM_REG_OK);
+        struct rom_fetch_manifest hm = m;
+        hm.kind = ROM_ARTIFACT_HEADER_SEED;
+        ASSERT(boot_bundle_fetch_download(hdir, &live, 1, &hm));
+        boot_bundle_fetch_reseed_wait();
+        ASSERT(!bl_registered());
+        struct rom_fetch_peer dead = bl_dead_peer();
+        ASSERT(boot_bundle_fetch_download(hdir, &dead, 1, &hm));
+        boot_bundle_fetch_reseed_wait();
+        ASSERT(!bl_registered());
+
+        fs_server_stop();
+        free(content);
+        test_rm_rf_recursive(hdir);
+        test_rm_rf_recursive(cdir);
+        test_rm_rf_recursive(sdir);
+        rom_seed_reset();
+    } _test_next:;
+    boot_bundle_fetch_reseed_test_hold(false);
+    return failures;
+}
+
 int test_boot_bundle_landed(void)
 {
     int failures = 0;
     failures += bl_case_offpath_and_stamp();
     failures += bl_case_corrupt_unstamped();
+    failures += bl_case_fresh_download_async_and_header_seed_skip();
     /* Reap the registry-owned reseed workers the cases spawned. */
     boot_bundle_fetch_reseed_wait();
     (void)thread_registry_join_all(5);

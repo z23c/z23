@@ -190,6 +190,19 @@ bool boot_bundle_fetch_should_run(const char *datadir,
  * The rom_seed registration (a second whole-file hash) runs on a tracked
  * background thread; it registers only if the bytes match the manifest's
  * whole-file digest, so a corrupt bundle is never served. */
+/* Header seeds (block_index.bin) are imported into the live header index and
+ * unlinked immediately on the same boot (boot_header_seed_import.c), so
+ * re-hashing them into rom_seed on download or warm-hit is wasted work and
+ * would race with unlink on Windows if run asynchronously. Consensus bundles
+ * reseed on a tracked background worker so Boot 1 does not stall hashing. */
+static void bbf_maybe_reseed_async(const char *datadir,
+                                   const struct rom_fetch_manifest *m)
+{
+    if (!m || m->kind == ROM_ARTIFACT_HEADER_SEED)
+        return;
+    bbf_reseed_landed_async(datadir, m);
+}
+
 static bool bbf_already_landed(const char *datadir, const char *bundles,
                                const struct rom_fetch_manifest *m)
 {
@@ -218,7 +231,7 @@ static bool bbf_already_landed(const char *datadir, const char *bundles,
              "bundle fetch: %s already present and verified (%s), skipping "
              "download", m->filename,
              stamped ? "stamp matches" : "full hash");
-    bbf_reseed_landed_async(datadir, m);
+    bbf_maybe_reseed_async(datadir, m);
     (void)boot_submark("bundle.landed_verify", t0);
     return true;
 }
@@ -404,26 +417,18 @@ bool boot_bundle_fetch_download(const char *datadir,
              "instant-on bundle fetch landed %s/%s (%u chunks, content-verified) "
              "— the autodetect installs it under the CHECKPOINT_ROM authority",
              bundles, m->filename, m->num_chunks);
-    /* Reseed the swarm: register the just-landed, content-verified bundle
-     * with rom_seed IMMEDIATELY so this node starts serving it to other
-     * downloaders within the same boot, with no restart needed — BitTorrent-
-     * style swarm widening with zero operator input.
+    /* Reseed the swarm on a tracked background worker (skipping header seeds,
+     * which boot_header_seed_import unlinks right after import): register the
+     * just-landed, content-verified consensus bundle with rom_seed without
+     * blocking Boot 1 on a second whole-file SHA3 pass.
      *
      * rom_seed_register is pure registry state (a mutex + static tables); it
      * has no dependency on the file-service thread, rom_seed_start_scan, or
-     * any other boot stage having run yet, so it is always safe to call here
-     * — even though, in production, this function runs from
-     * boot_select_state_source, which fires BEFORE boot_rom_seed_start /
-     * fs_server_start (engine/composition/src/boot_auto_install_bundle.c). That ordering
-     * is exactly why this call cannot simply gate on "is the file service
-     * running": at this point in a fresh boot it never is yet. A failure
-     * here (registry full, path overflow) is logged and non-fatal — it never
-     * blocks or fails boot — because rom_seed_scan_datadir now recurses into
-     * <datadir>/bundles/ (net/rom_seed.c) and will register the same file
-     * the next time it runs: this same boot's own rom_seed_start_scan (which
-     * starts moments later, once the frontend services init), or a later
-     * boot if seeding was disabled this run. */
-    bbf_reseed_landed(datadir, m);
+     * any other boot stage having run yet, so it is always safe to run from
+     * the background worker while boot continues. A failure (registry full,
+     * path overflow) is logged and non-fatal because rom_seed_scan_datadir
+     * also recurses into <datadir>/bundles/ on the next scan. */
+    bbf_maybe_reseed_async(datadir, m);
     return true;
 }
 /* ── Production entry: assemble seeds, read the manifest hint, download ──── */

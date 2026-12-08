@@ -649,9 +649,10 @@ static int case_e2e(void)
         snprintf(landed, sizeof(landed), "%s/bundles/%s", cdir, m.filename);
         ASSERT(rom_fetch_verify_file(landed, &m));
 
-        /* The landed bundle is registered with rom_seed immediately, with the
-         * same chunk_root as the source artifact. */
+        /* The landed bundle is registered with rom_seed in the background,
+         * with the same chunk_root as the source artifact. */
         {
+            boot_bundle_fetch_reseed_wait();
             char want[ROM_SEED_NAME_MAX];
             snprintf(want, sizeof(want), "%s/%s", ROM_SEED_BUNDLES_SUBDIR,
                      m.filename);
@@ -731,6 +732,7 @@ static int case_e2e(void)
         /* The production entry point reseeds too (it drives the same
          * boot_bundle_fetch_download core). */
         {
+            boot_bundle_fetch_reseed_wait();
             char want3[ROM_SEED_NAME_MAX];
             snprintf(want3, sizeof(want3), "%s/%s", ROM_SEED_BUNDLES_SUBDIR,
                      m.filename);
@@ -878,6 +880,7 @@ static int case_warm_landed(void)
         snprintf(p3, sizeof(p3), "%s/bundles/%s", c3, m.filename);
         ASSERT(rom_fetch_verify_file(p3, &m));
 
+        boot_bundle_fetch_reseed_wait();
         fs_server_stop();
         free(bad);
         free(content);
@@ -1345,6 +1348,7 @@ static int case_discovery(void)
         ASSERT(auto_p != NULL);
         free(auto_p);
 
+        boot_bundle_fetch_reseed_wait();
         fs_server_stop();
         free(content);
         test_rm_rf_recursive(cdir);
@@ -1425,6 +1429,7 @@ static int case_discovery_outcome_persists(void)
         ASSERT(json_get_int(json_get(&out, "responded_count")) >= 1);
         json_free(&out);
 
+        boot_bundle_fetch_reseed_wait();
         fs_server_stop();
         free(content);
         test_rm_rf_recursive(cdir);
@@ -1719,6 +1724,7 @@ static bool bbf_seeder_start(struct bbf_seeder *s)
 
 static void bbf_seeder_stop(struct bbf_seeder *s)
 {
+    boot_bundle_fetch_reseed_wait();
     fs_server_stop();
     free(s->content);
     s->content = NULL;
@@ -1848,6 +1854,7 @@ static int case_peer_seed_e2e_and_verification(void)
         ASSERT(good_auto != NULL);
         free(good_auto);
 
+        boot_bundle_fetch_reseed_wait();
         test_rm_rf_recursive(cdir);
         test_rm_rf_recursive(bdir);
         test_rm_rf_recursive(fdir);
@@ -1928,6 +1935,7 @@ static int case_peer_seed_stall_is_bounded(void)
         ASSERT(rom_fetch_directory_io_timeout_ms_for_test() ==
                rom_fetch_directory_io_timeout_default_ms_for_test());
 
+        boot_bundle_fetch_reseed_wait();
         platform_socket_close(stall_fd);
         test_rm_rf_recursive(cdir);
         bbf_seeder_stop(&srv);
@@ -2178,6 +2186,7 @@ static int case_poisoned_hint_rediscovers(void)
         ASSERT(strstr(log, "checking download sources") == NULL);
         ASSERT(!bbf_exists(cdir, "bundles/directory.json"));
 
+        boot_bundle_fetch_reseed_wait();
         test_rm_rf_recursive(cdir);
         fs_server_stop();
         test_rm_rf_recursive(sdir);
