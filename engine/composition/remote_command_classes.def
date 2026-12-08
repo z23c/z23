@@ -104,6 +104,8 @@ REMOTE_COMMAND_CLASS("core.status.brief", REMOTE_CLASS_READ_ONLY,
     "lean chain-only status projection; PUBLIC auth, CHAIN_READ only")
 REMOTE_COMMAND_CLASS("core.chain.tip", REMOTE_CLASS_READ_ONLY,
     "current tip height and hash; public chain data already served over P2P")
+REMOTE_COMMAND_CLASS("core.chain.supply", REMOTE_CLASS_READ_ONLY,
+    "exact zatoshi supply balance sheet across scheduled subsidy, transparent UTXOs, and shielded pools")
 REMOTE_COMMAND_CLASS("core.chain.mempool.status", REMOTE_CLASS_READ_ONLY,
     "mempool size and fee posture; a counter, not the transactions")
 REMOTE_COMMAND_CLASS("core.sync.status", REMOTE_CLASS_READ_ONLY,

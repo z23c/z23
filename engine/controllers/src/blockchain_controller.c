@@ -452,6 +452,7 @@ void register_blockchain_rpc_commands(struct rpc_table *t)
         { "blockchain", "getnodepace",       rpc_getnodepace,       true },
         { "blockchain", "getmempoolfeestats", rpc_getmempoolfeestats, true },
         { "blockchain", "gettxoutsetinfo",      rpc_gettxoutsetinfo,      true },
+        { "blockchain", "getsupplyinfo",        rpc_getsupplyinfo,        true },
         /* HODL wave commands in hodl_controller.c */
         { "blockchain", "reindexchainstate",    rpc_reindexchainstate,     false },
         { "blockchain", "importchainstate",     rpc_importchainstate,       false },

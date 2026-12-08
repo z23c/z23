@@ -1944,6 +1944,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_connect_tip_hot_loop_exit();
     *failures += test_self_heal_scan_fallback();
     *failures += test_utxo_audit();
+    { extern int test_supply_accounting(void);
+      *failures += test_supply_accounting(); }
     *failures += test_utxo_parity_service();
     *failures += test_rpc_error_envelope();
     { extern int test_rpc_frontdoor_slots(void);

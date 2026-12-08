@@ -120,6 +120,22 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
 ZCL_COMMAND_READY_READ(
+    "core.chain.supply", "core.chain", "supply",
+    "Account for every zatoshi across transparent and shielded pools",
+    "Exact-to-the-zatoshi monetary supply balance sheet at the node's atomic "
+    "coins tip: scheduled cumulative subsidy, transparent UTXO total, Sprout "
+    "and Sapling pool totals, circulating supply, unclaimed/burned gap, and "
+    "conservation invariant status.", 0,
+    "supply,zatoshi,zat,subsidy,pools,audit,conservation",
+    "zcl.command.empty_input.v1", "zcl.chain_supply.v1", "", "",
+    "z23 core chain supply",
+    ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
+
+ZCL_COMMAND_READY_READ(
     "core.chain.ballot", "core.chain", "",
     "Show the pinned Ironwood ballot round",
     "Read the existing pinned catalog ballot status at the durable provable "

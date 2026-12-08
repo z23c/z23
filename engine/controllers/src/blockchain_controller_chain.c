@@ -37,11 +37,13 @@
 #include "net/connman.h"
 #include "primitives/block.h"
 #include "sapling/incremental_merkle_tree.h"
+#include "services/supply_accounting.h"
 #include "services/utxo_audit_service.h"
 #include "storage/body_history.h"
 #include "storage/block_index_db.h"
 #include "storage/coins_kv.h"
 #include "storage/progress_store.h"
+#include "storage/shielded_pool_kv.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
@@ -583,6 +585,209 @@ bool rpc_gettxoutsetinfo(const struct json_value *params, bool help,
              (long long)(total_amount % ZATOSHI_PER_ZCL));
     json_push_kv_str(result, "total_amount", amt);
 
+    return true;
+}
+
+static void supply_push_zat_and_zcl(struct json_value *obj, const char *zat_key,
+                                    const char *zcl_key, int64_t zat)
+{
+    char fmt[32];
+    supply_format_zcl(zat, fmt, sizeof(fmt));
+    json_push_kv_int(obj, zat_key, zat);
+    json_push_kv_str(obj, zcl_key, fmt);
+}
+
+static void supply_push_block_audit(struct json_value *result,
+                                    const struct supply_report *rep)
+{
+    struct json_value ba = {0};
+    json_set_object(&ba);
+    json_push_kv_int(&ba, "blocks_audited", rep->block_audit.blocks_audited);
+    json_push_kv_int(&ba, "blocks_missing", rep->block_audit.blocks_missing);
+    supply_push_zat_and_zcl(&ba, "coinbase_minted_zat", "coinbase_minted_zcl",
+                            rep->block_audit.coinbase_minted_zat);
+    json_push_kv_int(&ba, "under_subsidy_blocks",
+                     rep->block_audit.under_subsidy_blocks);
+    supply_push_zat_and_zcl(&ba, "under_subsidy_zat", "under_subsidy_zcl",
+                            rep->block_audit.under_subsidy_zat);
+    supply_push_zat_and_zcl(&ba, "burned_unspendable_zat",
+                            "burned_unspendable_zcl",
+                            rep->block_audit.burned_unspendable_zat);
+    json_push_kv_int(&ba, "op_return_outputs",
+                     rep->block_audit.op_return_outputs);
+    json_push_kv_int(&ba, "op_return_nonzero_outputs",
+                     rep->block_audit.op_return_nonzero_outputs);
+    json_push_kv_bool(&ba, "exact_provenance_complete",
+                      rep->exact_provenance_complete);
+    if (rep->exact_provenance_complete) {
+        supply_push_zat_and_zcl(&ba, "unclaimed_coinbase_zat",
+                                "unclaimed_coinbase_zcl",
+                                rep->unclaimed_coinbase_zat);
+        json_push_kv_int(&ba, "residual_zat", rep->residual_zat);
+    }
+    json_push_kv(result, "block_audit", &ba);
+    json_free(&ba);
+}
+
+static void supply_read_pools(sqlite3 *cdb, int32_t tip_height,
+                              const struct block_index *tip,
+                              struct supply_snapshot_inputs *in)
+{
+    int64_t sp = 0, sa = 0;
+    bool found = false;
+    progress_store_tx_lock();
+    bool ok = shielded_pool_kv_get(cdb, (int64_t)tip_height, &sp, &sa, &found);
+    progress_store_tx_unlock();
+    if (ok && found) {
+        in->sprout_monitored = true;
+        in->sprout_zat = sp;
+        in->sapling_monitored = true;
+        in->sapling_zat = sa;
+    } else if (tip) {
+        in->sprout_monitored = tip->has_chain_sprout_value;
+        in->sprout_zat = tip->has_chain_sprout_value ? tip->nChainSproutValue : 0;
+        in->sapling_monitored = tip->has_chain_sapling_value;
+        in->sapling_zat = tip->has_chain_sapling_value ? tip->nChainSaplingValue : 0;
+    }
+}
+
+static void supply_report_to_json(struct json_value *result,
+                                  const struct supply_report *rep,
+                                  const char *bestblock_hex)
+{
+    json_set_object(result);
+    json_push_kv_int(result, "height", rep->height);
+    if (bestblock_hex && bestblock_hex[0])
+        json_push_kv_str(result, "bestblock", bestblock_hex);
+    json_push_kv_int(result, "transactions", rep->transactions);
+    json_push_kv_int(result, "utxo_count", rep->utxo_count);
+    supply_push_zat_and_zcl(result, "scheduled_subsidy_zat",
+                            "scheduled_subsidy_zcl", rep->scheduled_subsidy_zat);
+    supply_push_zat_and_zcl(result, "transparent_zat", "transparent_zcl",
+                            rep->transparent_zat);
+    supply_push_zat_and_zcl(result, "sprout_zat", "sprout_zcl", rep->sprout_zat);
+    json_push_kv_bool(result, "sprout_monitored", rep->sprout_monitored);
+    supply_push_zat_and_zcl(result, "sapling_zat", "sapling_zcl", rep->sapling_zat);
+    json_push_kv_bool(result, "sapling_monitored", rep->sapling_monitored);
+    supply_push_zat_and_zcl(result, "circulating_zat", "circulating_zcl",
+                            rep->circulating_zat);
+    supply_push_zat_and_zcl(result, "unclaimed_and_burned_zat",
+                            "unclaimed_and_burned_zcl",
+                            rep->unclaimed_and_burned_zat);
+    supply_push_zat_and_zcl(result, "overclaimed_zat", "overclaimed_zcl",
+                            rep->overclaimed_zat);
+    json_push_kv_bool(result, "pools_monitored", rep->pools_monitored);
+    json_push_kv_bool(result, "conservation_ok", rep->conservation_ok);
+    json_push_kv_str(result, "equation",
+                     "scheduled_subsidy_zat - unclaimed_and_burned_zat == "
+                     "transparent_zat + sprout_zat + sapling_zat");
+    if (rep->has_block_audit)
+        supply_push_block_audit(result, rep);
+}
+
+static void supply_resolve_coins_tip(struct main_state *ms, int32_t *height_out,
+                                     struct block_index **tip_out,
+                                     char bestblock_hex[65])
+{
+    int32_t tip_height = active_chain_height(&ms->chain_active);
+    struct block_index *tip = active_chain_tip(&ms->chain_active);
+    uint8_t best_hash[32] = {0};
+    bool found = false;
+    int32_t coins_h = -1;
+    if (reducer_frontier_derive_coins_best_now(&coins_h, best_hash, &found) &&
+        coins_h >= 0) {
+        tip_height = coins_h;
+        tip = active_chain_at(&ms->chain_active, (int)coins_h);
+    }
+    bestblock_hex[0] = '\0';
+    if (found) {
+        struct uint256 h;
+        memcpy(h.data, best_hash, 32);
+        uint256_get_hex(&h, bestblock_hex);
+    } else if (tip && tip->phashBlock) {
+        uint256_get_hex(tip->phashBlock, bestblock_hex);
+    }
+    *height_out = tip_height;
+    *tip_out = tip;
+}
+
+static bool supply_parse_audit_flag(const struct json_value *params)
+{
+    if (!params || params->type != JSON_ARR || params->num_children == 0)
+        return false; // raw-return-ok:default-instant-mode
+    return params->children[0].type == JSON_BOOL && params->children[0].val.b;
+}
+
+/* getsupplyinfo: exact-to-the-zatoshi full-node monetary supply accounting. */
+bool rpc_getsupplyinfo(const struct json_value *params, bool help,
+                       struct json_value *result)
+{
+    struct blockchain_context *ctx = blockchain_ctx();
+    RPC_HELP(help, result,
+        "getsupplyinfo ( audit_blocks )\n"
+        "\nReturns an exact-to-the-zatoshi monetary supply balance sheet at "
+        "the atomic coins tip: scheduled subsidy, transparent UTXO total, "
+        "Sprout/Sapling pool totals, circulating supply, unclaimed/burned gap, "
+        "and conservation status. Pass audit_blocks=true to scan local block "
+        "bodies for provably unspendable outputs and exact unclaimed/burned "
+        "attribution.\n");
+
+    sqlite3 *cdb = progress_store_db();
+    if (!cdb) {
+        json_set_str(result, "coins store not available");
+        LOG_FAIL("blockchain", "getsupplyinfo: coins store not available");
+    }
+    const struct chain_params *cp = chain_params_get();
+    if (!cp || !ctx->main_state || !active_chain_tip(&ctx->main_state->chain_active)) {
+        json_set_str(result, "Chain not loaded");
+        LOG_FAIL("blockchain", "getsupplyinfo: chain not loaded or no tip");
+    }
+
+    int32_t tip_height = 0;
+    struct block_index *tip = NULL;
+    char hex[65] = {0};
+    supply_resolve_coins_tip(ctx->main_state, &tip_height, &tip, hex);
+
+    int64_t num_txs = 0, num_txouts = 0, total_amount = 0;
+    if (!coins_kv_setinfo(cdb, &num_txs, &num_txouts, &total_amount)) {
+        json_set_str(result, "coins setinfo failed");
+        LOG_FAIL("blockchain", "getsupplyinfo: coins setinfo failed");
+    }
+
+    struct supply_snapshot_inputs in;
+    memset(&in, 0, sizeof(in));
+    in.height = tip_height;
+    in.transactions = num_txs;
+    in.utxo_count = num_txouts;
+    in.transparent_zat = total_amount;
+    in.params = &cp->consensus;
+    supply_read_pools(cdb, tip_height, tip, &in);
+
+    struct supply_block_audit audit;
+    if (supply_parse_audit_flag(params)) {
+        if (!ctx->datadir || !ctx->datadir[0]) {
+            json_set_str(result, "datadir not available for block supply audit");
+            LOG_FAIL("blockchain", "getsupplyinfo: datadir not available");
+        }
+        struct zcl_result ar = supply_audit_disk_blocks(
+            ctx->main_state, ctx->datadir, &cp->consensus, tip_height, &audit);
+        if (!ar.ok) {
+            json_set_str(result, ar.message[0] ? ar.message : "block supply audit failed");
+            LOG_FAIL("blockchain", "getsupplyinfo: %s",
+                     ar.message[0] ? ar.message : "block supply audit failed");
+        }
+        in.block_audit = &audit;
+    }
+
+    struct supply_report rep;
+    struct zcl_result rr = supply_compute_report(&in, &rep);
+    if (!rr.ok) {
+        json_set_str(result, rr.message[0] ? rr.message : "supply accounting computation failed");
+        LOG_FAIL("blockchain", "getsupplyinfo: %s",
+                 rr.message[0] ? rr.message : "supply_compute_report failed");
+    }
+
+    supply_report_to_json(result, &rep, hex);
     return true;
 }
 

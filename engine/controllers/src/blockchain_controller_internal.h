@@ -76,6 +76,8 @@ bool rpc_getmempoolfeestats(const struct json_value *params, bool help,
                             struct json_value *result);
 bool rpc_gettxoutsetinfo(const struct json_value *params, bool help,
                          struct json_value *result);
+bool rpc_getsupplyinfo(const struct json_value *params, bool help,
+                       struct json_value *result);
 bool rpc_getutxocommitment(const struct json_value *params, bool help,
                            struct json_value *result);
 bool rpc_getutxoaudit(const struct json_value *params, bool help,

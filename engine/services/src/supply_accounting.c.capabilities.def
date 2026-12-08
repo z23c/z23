@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/supply_accounting.c", CAP_NONE, "Read-only monetary supply conservation calculator; delegates on-disk block reads to read_block_from_disk_index.")
