@@ -1475,6 +1475,8 @@ static int case_platform_index(void)
     return failures;
 }
 
+extern int case_pindex_real_crypto(void);
+
 int test_z23_front_door(void)
 {
     int failures = 0;
@@ -1488,6 +1490,7 @@ int test_z23_front_door(void)
     failures += case_attest_arg();
     failures += case_platform();
     failures += case_platform_index();
+    failures += case_pindex_real_crypto();
     failures += case_dns_query();
     failures += case_dns_parse();
     failures += case_shim_pin();
