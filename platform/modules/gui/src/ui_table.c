@@ -11,6 +11,13 @@
 #include "gui/ui.h"
 
 #define RGB(r, g, b) (((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
+#define T_HEAD RGB(0x12, 0x17, 0x14)
+#define T_LINE RGB(0x23, 0x2b, 0x26)
+#define T_HAIR RGB(0x1a, 0x20, 0x1c)
+#define T_HOVER RGB(0x18, 0x1e, 0x1a)
+#define T_SEL RGB(0x16, 0x33, 0x22)
+#define T_DIM RGB(0x9a, 0xa5, 0x9d)
+#define T_HERO RGB(0x5f, 0xd3, 0x8d)
 
 size_t gui_ui_glyph_map(const char *in, size_t len, char *out, size_t cap);
 int32_t gui_ui_run_width(enum gui_font f, int32_t px, const char *s, size_t len);
@@ -436,11 +443,11 @@ static void paint_header(struct gui_ui *ui, struct gui_surface *s, const struct 
     int32_t rad = gui_px(ui, gui_theme(GS_TABLE)->radius) - 1;
     rad = rad < 0 ? 0 : rad > hh / 2 ? hh / 2 : rad;
     table_round(s, rect64((int64_t)n->frame.x + 1, (int64_t)n->frame.y + 1, (int64_t)n->frame.w - 2, (int64_t)hh - 1), rad,
-                        RGB(0x15, 0x17, 0x1c));
+                        T_HEAD);
     gui_fill_rect(s, rect64((int64_t)n->frame.x + 1, (int64_t)n->frame.y + 1 + rad, (int64_t)n->frame.w - 2, (int64_t)hh - 1 - rad),
-                  RGB(0x15, 0x17, 0x1c));
+                  T_HEAD);
     gui_fill_rect(s, rect64((int64_t)n->frame.x + 1, (int64_t)n->frame.y + hh - 1, (int64_t)n->frame.w - 2, (int64_t)1),
-                  RGB(0x2a, 0x2d, 0x35));
+                  T_LINE);
     for (uint8_t c = 0; c < n->ncols; c++) {
         const char *lbl = n->cols[c].label ? n->cols[c].label : "";
         int32_t tw = gui_text_width(GUI_FONT_STRONG, px, lbl, strlen(lbl));
@@ -449,9 +456,9 @@ static void paint_header(struct gui_ui *ui, struct gui_surface *s, const struct 
         if (x > -INT32_MAX / 4 && x < INT32_MAX / 4 &&
             base > -INT32_MAX / 4 && base < INT32_MAX / 4)
             gui_text_draw(s, GUI_FONT_STRONG, px, (int32_t)x, (int32_t)base, lbl, strlen(lbl),
-                      RGB(0x9a, 0xa0, 0xa6));
+                      T_DIM);
         if (st && st->sort_col == c)
-            gui_fill_rect(s, rect64((int64_t)cx[c] + cw[c] - pad - gui_px(ui, 4), (int64_t)n->frame.y + hh / 2 - 1, (int64_t)gui_px(ui, 5), gui_px(ui, 2)), RGB(0x34, 0xc7, 0x59));
+            gui_fill_rect(s, rect64((int64_t)cx[c] + cw[c] - pad - gui_px(ui, 4), (int64_t)n->frame.y + hh / 2 - 1, (int64_t)gui_px(ui, 5), gui_px(ui, 2)), T_HERO);
     }
 }
 
@@ -529,8 +536,9 @@ static void paint_rows(struct gui_ui *ui, struct gui_surface *s, const struct gu
         int64_t row = scroll + r;
         g.rr = rect64((int64_t)n->frame.x + 1, (int64_t)n->frame.y + head_h(ui) + r * rh, (int64_t)n->frame.w - 2, (int64_t)rh);
         g.selected = row == st->selected;
-        if (g.selected) gui_fill_rect(s, g.rr, RGB(0x24, 0x30, 0x47));
-        else if (row == st->hover) gui_fill_rect(s, g.rr, RGB(0x26, 0x29, 0x30));
+        if (g.selected) gui_fill_rect(s, g.rr, T_SEL);
+        else if (row == st->hover) gui_fill_rect(s, g.rr, T_HOVER);
+        gui_fill_rect(s, rect64((int64_t)g.rr.x, (int64_t)g.rr.y + g.rr.h - 1, g.rr.w, 1), T_HAIR);
         for (uint8_t c = 0; c < n->ncols; c++) {
             g.x = cx[c];
             g.w = cw[c];
@@ -559,6 +567,6 @@ void gui_ui_table_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_nod
     paint_rows(ui, s, n, st, cx, cw);
     gui_clip_pop(s);
     if (ui->focus[0] && !strcmp(ui->focus, n->id) && ui->kbd_focus) {
-        table_focus(s, n->frame, gui_px(ui, 2), RGB(0x34, 0xc7, 0x59));
+        table_focus(s, n->frame, gui_px(ui, 2), T_HERO);
     }
 }

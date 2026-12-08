@@ -38,7 +38,7 @@ enum gui_style {
     GS_AMOUNT, GS_BADGE_PRIVATE, GS_BADGE_PUBLIC, GS_BADGE_DANGER, GS_BUTTON,
     GS_BUTTON_PRIMARY, GS_BUTTON_DANGER, GS_INPUT, GS_TABLE, GS_NAV,
     GS_NAV_ACTIVE, GS_STATUS, GS_TOAST, GS_DIALOG,
-    /* ZclWallet beta13 parity tokens (visual_spec sections 1-4). */
+    /* ZclWallet beta15 Greenback tokens (dark.qss). */
     GS_RAIL, GS_NAV_ITEM, GS_NAV_ITEM_ACTIVE, GS_NAV_ADV, GS_NAV_ADV_ACTIVE,
     GS_PAGE, GS_GROUP, GS_GROUP_TITLE, GS_HERO_CARD, GS_HERO_CAPTION,
     GS_HERO_AMOUNT_OK, GS_HERO_AMOUNT_WARM, GS_HERO_TOTAL, GS_HERO_NOTE,
@@ -48,7 +48,7 @@ enum gui_style {
     GS_BANNER_TEXT, GS_MENUBAR, GS_MENUBAR_ITEM, GS_MENU_POPUP, GS_MENU_ITEM,
     GS_STATUSBAR, GS_STATUS_LABEL, GS_STATUS_MSG, GS_ICON_OK, GS_ICON_WARN,
     GS_ICON_CRIT, GS_WARN_TEXT,
-    /* Send: address and amount borders (visual_spec: valid #34c759, invalid #c0392b). */
+    /* Send: address and amount borders (Beta 15: valid #5fd38d, invalid #c0392b). */
     GS_INPUT_VALID, GS_INPUT_INVALID, GS_TX_PENDING,
     GS_STATUS_OK, GS_STATUS_WARN,
     /* Backup page, Beta 15 Greenback. Existing GS_* values stay put. */

@@ -106,7 +106,8 @@ static COLORREF colorref_of(uint32_t rgb)
  * Windows 10 ignores the attributes. */
 static void paint_caption(dwm_set_attr_fn set_attr, HWND h)
 {
-    COLORREF caption = colorref_of(gui_theme(GS_SCREEN)->bg);
+    /* Beta 15 Greenback chrome: #080a09 caption, #e8ece9 text, #232b26 border. */
+    COLORREF caption = colorref_of(gui_theme(GS_RAIL)->bg);
     COLORREF text = colorref_of(gui_theme(GS_BODY)->fg);
     COLORREF border = colorref_of(gui_theme(GS_CARD)->border);
     (void)set_attr(h, 35u, &caption, (DWORD)sizeof(caption));

@@ -1,19 +1,29 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: paint the widget tree from theme tokens, clipped to dirty rects:
- * panels, the beta13 group box (title knocked into the border), accent
- * cards, the nav rail, pills, status icons, buttons and drop-down popups. */
+ * Greenback panels, the nav rail, pills, status icons, buttons and popups. */
 #include <stdlib.h>
 #include <string.h>
 
 #include "gui/ui.h"
 
 #define RGB(r, g, b) (((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
-#define FOCUS_RING RGB(0x34, 0xc7, 0x59)
-#define BACKUP_FOCUS RGB(0x1f, 0x8f, 0x4e)
-#define C_HERO RGB(0x34, 0xc7, 0x59)
-#define C_GREEN RGB(0x1f, 0x7a, 0x1f)
-#define C_AMBER RGB(0xd9, 0x82, 0x2b)
+#define FOCUS_RING RGB(0x5f, 0xd3, 0x8d)
+#define C_HERO RGB(0x5f, 0xd3, 0x8d)
+#define C_GREEN RGB(0x1c, 0x84, 0x47)
+#define C_TEXT RGB(0xe8, 0xec, 0xe9)
 #define C_WHITE RGB(0xff, 0xff, 0xff)
+#define C_RAIL RGB(0x08, 0x0a, 0x09)
+#define C_HOVER RGB(0x1f, 0x26, 0x21)
+#define C_HOVER_LINE RGB(0x3a, 0x47, 0x3f)
+#define C_NAV_HOVER RGB(0x12, 0x17, 0x14)
+#define C_PRESS RGB(0x14, 0x1a, 0x16)
+#define C_PRIMARY_HOT RGB(0x25, 0xa7, 0x5c)
+#define C_PRIMARY_DOWN RGB(0x16, 0x6e, 0x3b)
+#define C_TRACK RGB(0x18, 0x1e, 0x1a)
+#define C_THUMB RGB(0x2a, 0x33, 0x2d)
+#define C_DISABLED_FG RGB(0x66, 0x70, 0x6a)
+#define C_DISABLED_BG RGB(0x12, 0x17, 0x14)
+#define C_DISABLED_LINE RGB(0x2f, 0x3a, 0x33)
 
 size_t gui_ui_glyph_map(const char *in, size_t len, char *out, size_t cap);
 int32_t gui_ui_run_width(enum gui_font f, int32_t px, const char *s, size_t len);
@@ -62,15 +72,6 @@ static void panel(struct gui_ui *ui, struct gui_surface *s, struct gui_rect fr,
     } else {
         gui_fill_round_rect(s, fr, rad, th->bg);
     }
-}
-
-/* A left border of width w that follows the rounded corners. */
-static void accent_left(struct gui_ui *ui, struct gui_surface *s, struct gui_rect fr, int32_t radius,
-                        uint32_t color, int32_t w)
-{
-    if (!gui_clip_push(s, (struct gui_rect){ fr.x, fr.y, gui_px(ui, w), fr.h })) return;
-    gui_fill_round_rect(s, fr, gui_px(ui, radius), color);
-    gui_clip_pop(s);
 }
 
 static void focus_ring(struct gui_ui *ui, struct gui_surface *s, struct gui_rect fr, uint32_t color)
@@ -196,31 +197,37 @@ static bool nav_active(enum gui_style st)
 /* Hover and pressed colours from dark.qss, per button family. */
 static void button_disabled(const struct gui_node *n, struct gui_theme_entry *th)
 {
-    if (n->style == GS_BACKUP_BTN) {
-        th->fg = RGB(0x66, 0x70, 0x6a);
-        th->bg = RGB(0x12, 0x17, 0x14);
-        return;
-    }
     bool flat = is_nav(n->style) || n->style == GS_MENU_ITEM;
-    if (!flat && n->style != GS_MENUBAR_ITEM) th->bg = RGB(0x1d, 0x20, 0x27);
-    th->fg = RGB(0x6b, 0x71, 0x77);
-    th->border = flat ? 0 : RGB(0x23, 0x27, 0x2f);
+    th->fg = C_DISABLED_FG;
+    if (!flat && n->style != GS_MENUBAR_ITEM) {
+        th->bg = C_DISABLED_BG;
+        th->border = C_DISABLED_LINE;
+    } else {
+        th->border = 0;
+    }
 }
 
 static void button_hot(enum gui_style st, bool pressed, struct gui_theme_entry *th)
 {
     switch (st) {
-    case GS_BUTTON_PRIMARY: th->bg = th->border = pressed ? RGB(0x1a, 0x6b, 0x1a) : RGB(0x2a, 0x9d, 0x2a); break;
+    case GS_BUTTON_PRIMARY: th->bg = th->border = pressed ? C_PRIMARY_DOWN : C_PRIMARY_HOT; break;
     case GS_BUTTON_AMBER: th->bg = th->border = pressed ? RGB(0xc2, 0x73, 0x1f) : RGB(0xe0, 0x94, 0x44); break;
-    case GS_BACKUP_BTN: th->bg = pressed ? RGB(0x14, 0x1a, 0x16) : RGB(0x1f, 0x26, 0x21); break;
+    case GS_BACKUP_BTN:
+        th->bg = pressed ? C_PRESS : C_HOVER;
+        th->border = C_HOVER_LINE;
+        break;
     case GS_MENU_ITEM:
-    case GS_MENUBAR_ITEM: th->bg = RGB(0x2a, 0x2e, 0x37); break;
+    case GS_MENUBAR_ITEM:
+        th->bg = C_HOVER;
+        th->border = C_HOVER_LINE;
+        break;
     default:
         if (is_nav(st) && !nav_active(st)) {
-            th->bg = RGB(0x1a, 0x1d, 0x23);
-            th->fg = RGB(0xe6, 0xe6, 0xe6);
+            th->bg = C_NAV_HOVER;
+            th->fg = C_TEXT;
         } else if (!is_nav(st)) {
-            th->bg = pressed ? RGB(0x2a, 0x2e, 0x37) : RGB(0x33, 0x39, 0x45);
+            th->bg = pressed ? C_PRESS : C_HOVER;
+            th->border = C_HOVER_LINE;
         }
         break;
     }
@@ -247,14 +254,114 @@ static void gear(struct gui_ui *ui, struct gui_surface *s, int32_t cx, int32_t c
     gui_fill_circle(s, cx, cy, gui_px(ui, 2), bg);
 }
 
+struct nav_seg { int8_t x0, y0, x1, y1; };
+
+enum nav_glyph {
+    NG_NONE, NG_HOUSE, NG_SEND, NG_RECV, NG_LIST, NG_SHIELD, NG_TAG, NG_COIN, NG_GEAR
+};
+
+static const struct nav_seg k_house[] = {
+    { 2, 7, 8, 2 }, { 8, 2, 14, 7 }, { 4, 7, 4, 14 }, { 4, 14, 12, 14 }, { 12, 14, 12, 7 },
+    { 7, 14, 7, 10 }, { 7, 10, 9, 10 }, { 9, 10, 9, 14 },
+};
+static const struct nav_seg k_send[] = {
+    { 3, 12, 12, 3 }, { 7, 3, 12, 3 }, { 12, 3, 12, 8 },
+};
+static const struct nav_seg k_recv[] = {
+    { 12, 2, 4, 10 }, { 4, 5, 4, 10 }, { 4, 10, 9, 10 }, { 2, 14, 14, 14 },
+};
+static const struct nav_seg k_shield[] = {
+    { 3, 2, 13, 2 }, { 13, 2, 13, 7 }, { 13, 7, 8, 14 }, { 8, 14, 3, 7 }, { 3, 7, 3, 2 },
+    { 8, 6, 8, 10 },
+};
+static const struct nav_seg k_tag[] = {
+    { 3, 4, 12, 4 }, { 12, 4, 14, 8 }, { 14, 8, 12, 12 }, { 12, 12, 3, 12 }, { 3, 12, 3, 4 },
+};
+
+static void stroke2(struct gui_surface *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t c)
+{
+    int32_t dx = x1 - x0, dy = y1 - y0;
+    int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    gui_line(s, x0, y0, x1, y1, c);
+    if (ax >= ay) gui_line(s, x0, y0 + 1, x1, y1 + 1, c);
+    else gui_line(s, x0 + 1, y0, x1 + 1, y1, c);
+}
+
+static void icon_segs(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, uint32_t c,
+                      const struct nav_seg *seg, int n)
+{
+    for (int i = 0; i < n; i++)
+        stroke2(s, x + gui_px(ui, seg[i].x0), y + gui_px(ui, seg[i].y0),
+                x + gui_px(ui, seg[i].x1), y + gui_px(ui, seg[i].y1), c);
+}
+
+static void icon_list(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, uint32_t c)
+{
+    for (int i = 0; i < 3; i++) {
+        int32_t row = y + gui_px(ui, 2 + i * 5), h = gui_px(ui, 2);
+        gui_fill_rect(s, (struct gui_rect){ x + gui_px(ui, 2), row, gui_px(ui, 2), h }, c);
+        gui_fill_rect(s, (struct gui_rect){ x + gui_px(ui, 6), row, gui_px(ui, 8), h }, c);
+    }
+}
+
+static void icon_coin(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, uint32_t c, uint32_t bg)
+{
+    int32_t r = gui_px(ui, 6), t = gui_px(ui, 2);
+    int32_t cx = x + gui_px(ui, 8), cy = y + gui_px(ui, 8);
+    if (t < 1) t = 1;
+    gui_fill_circle(s, cx, cy, r, c);
+    if (r > t) gui_fill_circle(s, cx, cy, r - t, bg);
+}
+
+static bool nav_rail_item(const struct gui_node *n)
+{
+    return n->id[0] == 'n' && !strncmp(n->id, "nav_", 4);
+}
+
+static enum nav_glyph nav_glyph_of(const struct gui_node *n)
+{
+    if (n->style == GS_NAV_ADV || n->style == GS_NAV_ADV_ACTIVE) return NG_GEAR;
+    if (!strcmp(n->id, "nav_home")) return NG_HOUSE;
+    if (!strcmp(n->id, "nav_send")) return NG_SEND;
+    if (!strcmp(n->id, "nav_receive")) return NG_RECV;
+    if (!strcmp(n->id, "nav_activity")) return NG_LIST;
+    if (!strcmp(n->id, "nav_backup")) return NG_SHIELD;
+    if (!strcmp(n->id, "nav_names")) return NG_TAG;
+    if (!strcmp(n->id, "nav_tokens")) return NG_COIN;
+    return NG_NONE;
+}
+
+static void paint_nav_glyph(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, int32_t side,
+                            enum nav_glyph g, uint32_t c, uint32_t bg)
+{
+    switch (g) {
+    case NG_HOUSE: icon_segs(ui, s, x, y, c, k_house, 8); break;
+    case NG_SEND: icon_segs(ui, s, x, y, c, k_send, 3); break;
+    case NG_RECV: icon_segs(ui, s, x, y, c, k_recv, 4); break;
+    case NG_LIST: icon_list(ui, s, x, y, c); break;
+    case NG_SHIELD: icon_segs(ui, s, x, y, c, k_shield, 6); break;
+    case NG_TAG: icon_segs(ui, s, x, y, c, k_tag, 5); break;
+    case NG_COIN: icon_coin(ui, s, x, y, c, bg); break;
+    case NG_GEAR: gear(ui, s, x + side / 2, y + side / 2, c, bg); break;
+    default: break;
+    }
+}
+
 static void paint_nav(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n, struct gui_theme_entry *th)
 {
-    int32_t rad = gui_px(ui, th->radius);
-    gui_fill_round_rect(s, n->frame, rad, th->bg);
-    if (nav_active(n->style)) accent_left(ui, s, n->frame, th->radius, C_GREEN, 3);
-    else if (is_id(ui->hover, n)) accent_left(ui, s, n->frame, th->radius, RGB(0x15, 0x3c, 0x18), 3);
-    if (n->style == GS_NAV_ADV || n->style == GS_NAV_ADV_ACTIVE)
-        gear(ui, s, n->frame.x + gui_px(ui, 22), n->frame.y + n->frame.h / 2, th->fg, th->bg);
+    int32_t side = gui_px(ui, 16);
+    int32_t x = n->frame.x + gui_px(ui, 12);
+    int32_t y = n->frame.y + (n->frame.h - side) / 2;
+    uint32_t ink = nav_active(n->style) ? C_HERO : th->fg;
+    gui_fill_round_rect(s, n->frame, gui_px(ui, th->radius), th->bg);
+    if (!nav_rail_item(n)) return;
+    paint_nav_glyph(ui, s, x, y, side, nav_glyph_of(n), ink, th->bg);
+}
+
+static const char *nav_label(const char *lbl, size_t *len)
+{
+    while (*len && *lbl == ' ') { lbl++; (*len)--; }
+    return lbl;
 }
 
 static void paint_button(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
@@ -271,19 +378,18 @@ static void paint_button(struct gui_ui *ui, struct gui_surface *s, struct gui_no
     const char *lbl = buf;
     int32_t tw = gui_ui_run_width(th.font, px, lbl, len);
     int32_t x = left ? n->frame.x + gui_px(ui, nav ? 16 : 22) : n->frame.x + (n->frame.w - tw) / 2;
-    if (n->style == GS_NAV_ADV || n->style == GS_NAV_ADV_ACTIVE) { /* the gear stands in for U+2699 */
-        while (len && *lbl == ' ') { lbl++; len--; }
-        x += gui_px(ui, 22);
+    if (nav && nav_rail_item(n)) {
+        lbl = nav_label(lbl, &len);
+        x += gui_px(ui, 26);
     }
     gui_ui_run_draw(s, th.font, px, x, n->frame.y + (n->frame.h - lh) / 2 + asc, lbl, len, th.fg, th.fg);
-    if (is_id(ui->focus, n) && ui->kbd_focus)
-        focus_ring(ui, s, n->frame, n->style == GS_BACKUP_BTN ? BACKUP_FOCUS : FOCUS_RING);
+    if (is_id(ui->focus, n) && ui->kbd_focus) focus_ring(ui, s, n->frame, FOCUS_RING);
 }
 
 static void paint_progress(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
 {
     int32_t rad = n->frame.h / 2;
-    gui_fill_round_rect(s, n->frame, rad, RGB(0x1d, 0x20, 0x27));
+    gui_fill_round_rect(s, n->frame, rad, C_TRACK);
     const char *v = gui_ui_get(ui, n->bind);
     int32_t permille = v[0] ? (int32_t)strtol(v, NULL, 10) : -1;
     struct gui_rect bar = n->frame;
@@ -310,8 +416,8 @@ static void paint_icon(struct gui_ui *ui, struct gui_surface *s, const struct gu
             gui_fill_rect(s, (struct gui_rect){ cx - half, f.y + y, 2 * half, 1 }, c);
         }
         int32_t t = gui_px(ui, 2);
-        gui_fill_rect(s, (struct gui_rect){ cx - t / 2, f.y + f.h * 3 / 8, t, f.h * 3 / 8 }, RGB(0x15, 0x17, 0x1c));
-        gui_fill_rect(s, (struct gui_rect){ cx - t / 2, f.y + f.h * 13 / 16, t, t }, RGB(0x15, 0x17, 0x1c));
+        gui_fill_rect(s, (struct gui_rect){ cx - t / 2, f.y + f.h * 3 / 8, t, f.h * 3 / 8 }, C_RAIL);
+        gui_fill_rect(s, (struct gui_rect){ cx - t / 2, f.y + f.h * 13 / 16, t, t }, C_RAIL);
         return;
     }
     gui_fill_circle(s, cx, cy, r, c);
@@ -327,32 +433,20 @@ static void paint_icon(struct gui_ui *ui, struct gui_surface *s, const struct gu
     }
 }
 
-/* Group box: the border starts at the title's middle; the title is knocked out. */
+/* Elevated card across the whole group. The quiet caption is a child. */
 static void paint_group(struct gui_ui *ui, struct gui_surface *s, const struct gui_node *n)
 {
-    const struct gui_theme_entry *th = gui_theme(n->style);
-    const struct gui_node *title = n->first != GUI_NONE ? &ui->tree->nodes[n->first] : NULL;
-    bool has_title = title && title->kind == GUI_TEXT && title->style == GS_GROUP_TITLE;
-    int32_t top = has_title ? title->frame.y + title->frame.h / 2 : n->frame.y;
-    struct gui_rect b = { n->frame.x, top, n->frame.w, n->frame.y + n->frame.h - top };
-    panel(ui, s, b, th);
-    if (!has_title) return;
-    char str[256];
-    const char *raw = gui_tree_text(ui->tree, title);
-    size_t len = gui_ui_glyph_map(raw, strlen(raw), str, sizeof(str));
-    int32_t tw = gui_ui_run_width(gui_theme(GS_GROUP_TITLE)->font, gui_ui_text_px(ui, GS_GROUP_TITLE), str, len);
-    gui_fill_rect(s, (struct gui_rect){ title->frame.x + gui_px(ui, 10), title->frame.y, tw + gui_px(ui, 8),
-                                        title->frame.h }, th->bg);
+    panel(ui, s, n->frame, gui_theme(n->style));
 }
 
-enum box_paint { BP_NONE, BP_FLAT, BP_RAIL, BP_STATUSBAR, BP_GROUP, BP_ACCENT, BP_PANEL, BP_ICON };
+enum box_paint { BP_NONE, BP_FLAT, BP_RAIL, BP_MENUBAR, BP_STATUSBAR, BP_GROUP, BP_PANEL, BP_ICON };
 
 static enum box_paint box_paint_of(enum gui_style st)
 {
     static const uint8_t k[GS_COUNT] = {
-        [GS_SCREEN] = BP_FLAT, [GS_PAGE] = BP_FLAT, [GS_MENUBAR] = BP_FLAT, [GS_NAV] = BP_FLAT,
+        [GS_SCREEN] = BP_FLAT, [GS_PAGE] = BP_FLAT, [GS_MENUBAR] = BP_MENUBAR, [GS_NAV] = BP_FLAT,
         [GS_STATUS] = BP_FLAT, [GS_RAIL] = BP_RAIL, [GS_STATUSBAR] = BP_STATUSBAR, [GS_GROUP] = BP_GROUP,
-        [GS_HERO_CARD] = BP_ACCENT, [GS_CARD_AMBER] = BP_ACCENT, [GS_CARD] = BP_PANEL,
+        [GS_HERO_CARD] = BP_PANEL, [GS_CARD_AMBER] = BP_PANEL, [GS_CARD] = BP_PANEL,
         [GS_CARD_WARN] = BP_PANEL, [GS_TOAST] = BP_PANEL, [GS_MENU_POPUP] = BP_PANEL,
         [GS_BANNER_CONNECTING] = BP_PANEL, [GS_BANNER_SYNCING] = BP_PANEL, [GS_BANNER_INFO] = BP_PANEL,
         [GS_ICON_OK] = BP_ICON, [GS_ICON_WARN] = BP_ICON, [GS_ICON_CRIT] = BP_ICON,
@@ -367,15 +461,13 @@ static void paint_box_panel(struct gui_ui *ui, struct gui_surface *s, const stru
     struct gui_theme_entry th = *gui_theme(n->style);
     struct gui_rect f = n->frame;
     enum box_paint bp = box_paint_of(n->style);
-    if (bp == BP_FLAT || bp == BP_RAIL || bp == BP_STATUSBAR) gui_fill_rect(s, f, th.bg);
+    if (bp == BP_FLAT || bp == BP_RAIL || bp == BP_MENUBAR || bp == BP_STATUSBAR)
+        gui_fill_rect(s, f, th.bg);
     switch (bp) {
     case BP_RAIL: gui_fill_rect(s, (struct gui_rect){ f.x + f.w - 1, f.y, 1, f.h }, th.border); break;
+    case BP_MENUBAR: gui_fill_rect(s, (struct gui_rect){ f.x, f.y + f.h - 1, f.w, 1 }, th.border); break;
     case BP_STATUSBAR: gui_fill_rect(s, (struct gui_rect){ f.x, f.y, f.w, 1 }, th.border); break;
     case BP_GROUP: paint_group(ui, s, n); break;
-    case BP_ACCENT:
-        panel(ui, s, f, &th);
-        accent_left(ui, s, f, th.radius, n->style == GS_HERO_CARD ? C_HERO : C_AMBER, 3);
-        break;
     case BP_PANEL: panel(ui, s, f, &th); break;
     case BP_ICON: paint_icon(ui, s, n); break;
     default: break;
@@ -407,9 +499,8 @@ static void paint_scrollbar(struct gui_ui *ui, struct gui_surface *s, struct gui
     if (!gui_ui_scroll_bar(ui, n, &track, &thumb)) return;
     st = gui_ui_scroll_find(ui, n->id);
     slot = st ? (uint8_t)((st - ui->scrolls) + 1) : 0;
-    ink = slot && (slot == ui->scroll_hot || slot == ui->scroll_drag)
-              ? RGB(0x2c, 0x6e, 0x47) : RGB(0x3a, 0x47, 0x3f);
-    gui_fill_round_rect(s, track, track.w / 2, RGB(0x22, 0x2a, 0x25));
+    ink = slot && (slot == ui->scroll_hot || slot == ui->scroll_drag) ? C_HOVER_LINE : C_THUMB;
+    gui_fill_round_rect(s, track, track.w / 2, C_TRACK);
     gui_fill_round_rect(s, thumb, track.w / 2, ink);
 }
 

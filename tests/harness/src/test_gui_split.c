@@ -512,9 +512,9 @@ static int tab_colors(struct gui_ui *ui, struct gui_surface *s)
                              gui_theme(GS_NAV)->bg) >= 450);
     strcpy(ui->pressed, "tab.b");
     gui_ui_paint(ui, s, NULL, 0);
-    S_CHECK(contains_color(s, b->frame, 0xe6e6e6));
-    S_CHECK(contains_color(s, b->frame, 0x1a1d23));
-    S_CHECK(gui_contrast_x100(0xe6e6e6, 0x1a1d23) >= 450);
+    S_CHECK(contains_color(s, b->frame, 0xe8ece9));
+    S_CHECK(contains_color(s, b->frame, 0x121714));
+    S_CHECK(gui_contrast_x100(0xe8ece9, 0x121714) >= 450);
     ui->pressed[0] = 0;
     b->flags |= GUI_F_DISABLED;
     gui_ui_paint(ui, s, NULL, 0);

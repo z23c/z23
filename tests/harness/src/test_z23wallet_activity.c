@@ -1993,12 +1993,14 @@ static void test_wheel_line_scale(void)
 
 static void test_caption_colors(void)
 {
-    CHECK("the caption color is the screen background",
-          gui_theme(GS_SCREEN)->bg == 0x0f1115u && gpar_colorref(gui_theme(GS_SCREEN)->bg) == 0x0015110fu);
+    CHECK("the caption color is the rail background",
+          gui_theme(GS_RAIL)->bg == 0x080a09u && gpar_colorref(gui_theme(GS_RAIL)->bg) == 0x00090a08u);
+    CHECK("the page canvas is the screen background",
+          gui_theme(GS_SCREEN)->bg == 0x0b0e0cu && gpar_colorref(gui_theme(GS_SCREEN)->bg) == 0x000c0e0bu);
     CHECK("the title text color is the body foreground",
-          gui_theme(GS_BODY)->fg == 0xe6e6e6u && gpar_colorref(gui_theme(GS_BODY)->fg) == 0x00e6e6e6u);
+          gui_theme(GS_BODY)->fg == 0xe8ece9u && gpar_colorref(gui_theme(GS_BODY)->fg) == 0x00e9ece8u);
     CHECK("the frame color is the card border",
-          gui_theme(GS_CARD)->border == 0x2a2d35u && gpar_colorref(gui_theme(GS_CARD)->border) == 0x00352d2au);
+          gui_theme(GS_CARD)->border == 0x232b26u && gpar_colorref(gui_theme(GS_CARD)->border) == 0x00262b23u);
 }
 
 int test_z23wallet_activity(void)

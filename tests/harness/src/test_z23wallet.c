@@ -1868,16 +1868,16 @@ static void test_names_rail(void)
 static void test_shell_rail(const struct scene *s)
 {
     const struct gui_node *rail = node_of(s, "rail");
-    CHECK("[2] rail 168 wide, #0c0e12 with a #2a2d35 border", rail && rail->frame.w == 168 &&
-          gui_theme(GS_RAIL)->bg == 0x0c0e12 && gui_theme(GS_RAIL)->border == 0x2a2d35);
+    CHECK("[2] rail 168 wide, #080a09 with a #161b18 border", rail && rail->frame.w == 168 &&
+          gui_theme(GS_RAIL)->bg == 0x080a09 && gui_theme(GS_RAIL)->border == 0x161b18);
     int32_t top = rail ? rail->frame.y : 0, bottom = rail ? rail->frame.y + rail->frame.h : 0;
     CHECK("[2] items 152x48 at pitch 54, the first 16 below the rail top",
           frame_is(s, "nav_home", 8, top + 16, 152, 48) && frame_is(s, "nav_send", 8, top + 70, 152, 48) &&
           frame_is(s, "nav_receive", 8, top + 124, 152, 48) && frame_is(s, "nav_activity", 8, top + 178, 152, 48));
     CHECK("[2] Advanced is 42 high, 16 above the rail bottom", frame_is(s, "nav_advanced", 8, bottom - 16 - 42, 152, 42));
     CHECK("[3] exactly one rail item is checked (Home)", checked_items(s) == 1 &&
-          style_is(s, "nav_home", GS_NAV_ITEM_ACTIVE) && gui_theme(GS_NAV_ITEM_ACTIVE)->bg == 0x0f2214 &&
-          gui_theme(GS_NAV_ITEM_ACTIVE)->border == 0x1f7a1f);
+          style_is(s, "nav_home", GS_NAV_ITEM_ACTIVE) && gui_theme(GS_NAV_ITEM_ACTIVE)->bg == 0x0f2218 &&
+          gui_theme(GS_NAV_ITEM_ACTIVE)->border == 0);
 }
 
 static void test_shell(void)
@@ -1885,8 +1885,8 @@ static void test_shell(void)
     struct scene s = {0};
     model_from(&s.m, "home_synced", "shell", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("[1] menu bar: File, Edit, Help, 31 high, #0f1115", s.built && frame_is(&s, "menubar", 0, 0, 1100, 31) &&
-          menubar_ok(&s) && gui_theme(GS_MENUBAR)->bg == 0x0f1115);
+    CHECK("[1] menu bar: File, Edit, Help, 31 high, #080a09", s.built && frame_is(&s, "menubar", 0, 0, 1100, 31) &&
+          menubar_ok(&s) && gui_theme(GS_MENUBAR)->bg == 0x080a09);
     test_shell_rail(&s);
     const struct gui_node *icon = node_of(&s, "status_icon");
     CHECK("[4] status bar 30 high with \"Connected (1,234,567)\" and a 16x16 tick",
@@ -1904,7 +1904,7 @@ static bool hero_ok(const struct scene *s)
     if (!title || !cap) return false;
     return !strcmp(gui_tree_text(s->t, title), "Summary") && !strcmp(gui_tree_text(s->t, cap), "PRIVATE BALANCE") &&
            style_is(s, "h_hero", GS_HERO_CARD) && style_is(s, "h_hero_amount", GS_HERO_AMOUNT_OK) &&
-           gui_theme(GS_HERO_AMOUNT_OK)->fg == 0x34c759 && gui_theme(GS_HERO_CARD)->radius == 12;
+           gui_theme(GS_HERO_AMOUNT_OK)->fg == 0x5fd38d && gui_theme(GS_HERO_CARD)->radius == 18;
 }
 
 static bool actions_ok(const struct scene *s)
@@ -2229,7 +2229,7 @@ static void test_home_states(void)
     char cell[128];
     enum gui_style cs = GS_BODY;
     CHECK("[14] unconfirmed warning, the address amount tinted", node_of(&s, "h_unconfirmed") && src &&
-          src->cell(src->ctx, 0, 1, cell, sizeof(cell), &cs) && cs == GS_WARN_TEXT && gui_theme(GS_WARN_TEXT)->fg == 0xe06b5e);
+          src->cell(src->ctx, 0, 1, cell, sizeof(cell), &cs) && cs == GS_WARN_TEXT && gui_theme(GS_WARN_TEXT)->fg == 0xf08a7e);
     scene_free(&s);
 }
 
