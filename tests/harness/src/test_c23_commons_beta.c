@@ -2,18 +2,33 @@
  *
  * Drives zcl_c23_commons_beta with a stand-in make and acceptance script. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "c23_commons_beta.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#define chmod(path, mode) _chmod((path), (mode))
+#define dup(fd) _dup(fd)
+#define dup2(a, b) _dup2((a), (b))
+#define unlink(p) _unlink(p)
+#ifndef STDOUT_FILENO
+#define STDOUT_FILENO 1
+#endif
+#ifndef STDERR_FILENO
+#define STDERR_FILENO 2
+#endif
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 static const char k_make[] =
     "#!/bin/sh\n"

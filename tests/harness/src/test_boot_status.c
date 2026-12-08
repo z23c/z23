@@ -19,6 +19,7 @@
  * Node-free and filesystem-scoped to a private mkdtemp dir, so it runs under
  * the parallel test driver without touching any live datadir. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "util/boot_status.h"
 #include "util/boot_phase.h"
@@ -30,11 +31,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <signal.h>
+#else
+#include <io.h>
+#include "platform/time_compat.h"
 
+static int bs_nanosleep(const struct timespec *req, struct timespec *rem)
+{
+    int ms;
+    (void)rem;
+    if (!req)
+        return -1;
+    ms = (int)req->tv_sec * 1000 + (int)(req->tv_nsec / 1000000L);
+    if (req->tv_nsec % 1000000L)
+        ms++;
+    if (ms < 0)
+        ms = 0;
+    platform_sleep_ms(ms);
+    return 0;
+}
+#define nanosleep(req, rem) bs_nanosleep((req), (rem))
+
+static unsigned bs_sleep_sec(unsigned sec)
+{
+    platform_sleep_ms((int)sec * 1000);
+    return 0;
+}
+#define sleep(sec) bs_sleep_sec((unsigned)(sec))
+#endif
+
+#if !defined(_WIN32)
 /* Run the real caller in a bounded child; the parent's stderr and writer
  * state stay intact even if capture setup or the caller fails. */
 static bool bs_diagnostic_call(const char *dir, bool publish)
@@ -102,6 +132,7 @@ static bool bs_capture_diagnostic(const char *dir, bool publish, char log[2048])
         ok = false;
     return ok;
 }
+#endif /* !defined(_WIN32) */
 
 #define BS_CHECK(name, expr) do {          \
     printf("boot_status: %s... ", (name)); \
@@ -162,6 +193,7 @@ static int bs_source_checks(const char *dir)
     return failures;
 }
 
+#if !defined(_WIN32)
 static int bs_diagnostic_checks(const char *dir)
 {
     int failures = 0;
@@ -188,6 +220,7 @@ static int bs_diagnostic_checks(const char *dir)
              strstr(log, "supply an output snapshot"));
     return failures;
 }
+#endif /* !defined(_WIN32) */
 
 /* The 3-transition probe: a real writer sequence (db_open -> wallet_loaded
  * -> ready, with a measurable hold between transitions) must render exactly
@@ -394,7 +427,9 @@ int test_boot_status(void)
     if (!dir)
         return failures;
 
+#if !defined(_WIN32)
     failures += bs_diagnostic_checks(dir);
+#endif
     failures += bs_source_checks(dir);
 
     {

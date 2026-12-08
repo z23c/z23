@@ -25,20 +25,25 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
 #include "base/safe_alloc.h"
 #include "test/semantic_consumer_fixture.h"
 #include "test/semantic_facts_fixture.h"
 
 #include <fcntl.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#if !defined(_WIN32)
 
 #define SCL_SENSOR "build/bin/z23-clang-manifest"
 #define SCL_ARGV_MAX 32
@@ -267,7 +272,7 @@ static bool scl_unsupported(enum scx_variant v)
     return false;
 }
 
-int test_semantic_consumer_live(void)
+static int scl_tests(void)
 {
     int failures = 0;
     struct scl_run *r = zcl_calloc(1, sizeof(*r), "scl.run");
@@ -300,4 +305,16 @@ int test_semantic_consumer_live(void)
         (void)test_rm_rf_recursive(r->out);
     free(r);
     return failures;
+}
+#else
+static int scl_tests(void)
+{
+    printf("semantic_consumer_live: SKIP (fork/exec sensor lane is POSIX-only)\n");
+    return 0;
+}
+#endif
+
+int test_semantic_consumer_live(void)
+{
+    return scl_tests();
 }

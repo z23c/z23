@@ -38,10 +38,17 @@
  * make t ONLY=reducer_body_fsync_crash
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L  /* dprintf, truncate */
+#endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
 #include "chain/chainparams.h"
 #include "core/serialize.h"     /* stream_init/stream_free */
 #include "jobs/catchup_cadence.h"
@@ -60,30 +67,18 @@
 #include <inttypes.h>
 #include <signal.h>
 #include <sqlite3.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* UCRT has no setenv/unsetenv. _putenv_s copies, and an empty value drops it. */
 static int rbf_setenv(const char *k, const char *v)
 {
-#if defined(_WIN32)
-    return _putenv_s(k, v) == 0 ? 0 : -1;
-#else
     return setenv(k, v, 1);
-#endif
 }
 
 static int rbf_unsetenv(const char *k)
 {
-#if defined(_WIN32)
-    return _putenv_s(k, "") == 0 ? 0 : -1;
-#else
     return unsetenv(k);
-#endif
 }
 
 #define BFC_N_COMMITS 12   /* golden target: heights 1..12               */
@@ -510,8 +505,7 @@ static int bfc_crash_cycle(const char *dir, const char *golden_netdir,
     return failures;
 }
 
-int test_reducer_body_fsync_crash(void);
-int test_reducer_body_fsync_crash(void)
+static int bfc_tests(void)
 {
     int failures = 0;
     rbf_setenv("ZCL_CATCHUP_FSYNC_COMMIT_INTERVAL", "8");
@@ -547,4 +541,16 @@ int test_reducer_body_fsync_crash(void)
 
     printf("=== reducer_body_fsync_crash: %d failures ===\n", failures);
     return failures;
+}
+#else
+static int bfc_tests(void)
+{
+    printf("reducer_body_fsync_crash: SKIP (fork+SIGKILL durability lane is POSIX-only)\n");
+    return 0;
+}
+#endif
+
+int test_reducer_body_fsync_crash(void)
+{
+    return bfc_tests();
 }

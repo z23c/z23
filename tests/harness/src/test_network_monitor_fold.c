@@ -6,6 +6,10 @@
  * observations for the pure fold, a fake connman + one installed chain slot
  * and a temp sqlite file for the real sampler thread. */
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/fixture_environment.h"
 

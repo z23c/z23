@@ -26,6 +26,7 @@
  *     digest; rom_fetch_verify_chunk only compares bytes against the committed
  *     digest, never peer identity, so this is the path a lying peer hits. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "platform/file_sync.h"
 #include "net/rom_journal.h"
@@ -36,12 +37,17 @@
 #include "json/json.h"
 #include "platform/time_compat.h"
 
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#else
+#include <io.h>
+#define unlink(p) _unlink(p)
+#endif
 
 static int test_rom_journal_header_layout(void)
 {

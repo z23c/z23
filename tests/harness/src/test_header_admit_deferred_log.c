@@ -30,10 +30,17 @@
  * make t ONLY=header_admit_deferred_log
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
 #include "chain/chain.h"
 #include "chain/chainparams.h"
 #include "jobs/header_admit_stage.h"
@@ -55,9 +62,6 @@
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -490,8 +494,7 @@ static int hdl_crash_cycle(const char *label, enum hdl_mode mode,
     return failures;
 }
 
-int test_header_admit_deferred_log(void);
-int test_header_admit_deferred_log(void)
+static int hdl_tests(void)
 {
     printf("\n=== header_admit_deferred_log tests ===\n");
     int failures = 0;
@@ -512,4 +515,16 @@ int test_header_admit_deferred_log(void)
                                 HDL_KILL_PRE_FLUSH, HDL_N);
     printf("=== header_admit_deferred_log: %d failures ===\n", failures);
     return failures;
+}
+#else
+static int hdl_tests(void)
+{
+    printf("header_admit_deferred_log: SKIP (fork+SIGKILL durability lane is POSIX-only)\n");
+    return 0;
+}
+#endif
+
+int test_header_admit_deferred_log(void)
+{
+    return hdl_tests();
 }
