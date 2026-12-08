@@ -135,6 +135,13 @@ struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
 struct zcl_result supply_compute_report(const struct supply_snapshot_inputs *in,
                                         struct supply_report *out);
 
+/* Distinguish how conservation_ok was established:
+ *   "audited"       - full 0..height block audit with 0 missing and 0 residual
+ *   "partial_audit" - conservation holds with a partial or incomplete body audit
+ *   "derived"       - conservation holds by scheduled - circulating without audit
+ *   "unverified"    - conservation_ok is false (or NULL report) */
+const char *supply_conservation_mode(const struct supply_report *rep);
+
 /* Format an exact signed zatoshi amount as lossless decimal ZCL
  * ("[-]D.DDDDDDDD"). Never uses floating-point arithmetic. */
 void supply_format_zcl(int64_t zat, char *buf, size_t cap);

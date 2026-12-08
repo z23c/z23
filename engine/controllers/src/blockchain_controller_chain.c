@@ -39,6 +39,7 @@
 #include "sapling/incremental_merkle_tree.h"
 #include "services/supply_accounting.h"
 #include "services/utxo_audit_service.h"
+#include "storage/anchor_kv.h"
 #include "storage/body_history.h"
 #include "storage/block_index_db.h"
 #include "storage/coins_kv.h"
@@ -633,6 +634,13 @@ static void supply_push_block_audit(struct json_value *result,
                          rep->block_audit.first_burn_height);
     json_push_kv_bool(&ba, "exact_provenance_complete",
                       rep->exact_provenance_complete);
+    json_push_kv_bool(&ba, "bodies_missing",
+                      rep->block_audit.blocks_missing > 0);
+    if (rep->block_audit.blocks_missing > 0)
+        json_push_kv_str(&ba, "bodies_missing_note",
+                         "local node lacks block bodies for one or more heights "
+                         "in this range (e.g. snapshot-booted node); full "
+                         "provenance requires local block bodies");
     if (rep->exact_provenance_complete) {
         supply_push_zat_and_zcl(&ba, "unclaimed_coinbase_zat",
                                 "unclaimed_coinbase_zcl",
@@ -673,15 +681,35 @@ static void supply_format_sapling_root(const struct block_index *tip,
         uint256_get_hex(&tip->hashFinalSaplingRoot, hex_out);
 }
 
+static void supply_format_sprout_root(sqlite3 *cdb, int32_t tip_height,
+                                      char hex_out[65])
+{
+    hex_out[0] = '\0';
+    if (!cdb || tip_height < 0)
+        return;
+    struct incremental_merkle_tree tree;
+    struct uint256 root;
+    memset(&root, 0, sizeof(root));
+    progress_store_tx_lock();
+    enum anchor_kv_lookup_result lr = anchor_kv_tree_at_or_below(
+        cdb, ANCHOR_POOL_SPROUT, (int64_t)tip_height, &tree, &root, NULL);
+    progress_store_tx_unlock();
+    if (lr == ANCHOR_KV_FOUND && !uint256_is_null(&root))
+        uint256_get_hex(&root, hex_out);
+}
+
 static void supply_report_to_json(struct json_value *result,
                                   const struct supply_report *rep,
                                   const char *bestblock_hex,
+                                  const char *sprout_root_hex,
                                   const char *sapling_root_hex)
 {
     json_set_object(result);
     json_push_kv_int(result, "height", rep->height);
     if (bestblock_hex && bestblock_hex[0])
         json_push_kv_str(result, "bestblock", bestblock_hex);
+    if (sprout_root_hex && sprout_root_hex[0])
+        json_push_kv_str(result, "sprout_root", sprout_root_hex);
     if (sapling_root_hex && sapling_root_hex[0])
         json_push_kv_str(result, "sapling_root", sapling_root_hex);
     json_push_kv_int(result, "transactions", rep->transactions);
@@ -703,6 +731,20 @@ static void supply_report_to_json(struct json_value *result,
                             rep->overclaimed_zat);
     json_push_kv_bool(result, "pools_monitored", rep->pools_monitored);
     json_push_kv_bool(result, "conservation_ok", rep->conservation_ok);
+    json_push_kv_str(result, "conservation_mode",
+                     supply_conservation_mode(rep));
+    char fp[512];
+    snprintf(fp, sizeof(fp),
+             "h=%d hash=%s sprout=%s sapling=%s utxos=%" PRId64
+             " transparent_zat=%" PRId64 " sprout_zat=%" PRId64
+             " sapling_zat=%" PRId64 " circulating_zat=%" PRId64,
+             (int)rep->height,
+             (bestblock_hex && bestblock_hex[0]) ? bestblock_hex : "-",
+             (sprout_root_hex && sprout_root_hex[0]) ? sprout_root_hex : "-",
+             (sapling_root_hex && sapling_root_hex[0]) ? sapling_root_hex : "-",
+             rep->utxo_count, rep->transparent_zat, rep->sprout_zat,
+             rep->sapling_zat, rep->circulating_zat);
+    json_push_kv_str(result, "state_fingerprint", fp);
     json_push_kv_str(result, "equation",
                      "scheduled_subsidy_zat - unclaimed_and_burned_zat == "
                      "transparent_zat + sprout_zat + sapling_zat");
@@ -915,9 +957,11 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
                  supply_result_text(&rr, "supply accounting computation failed"));
     }
 
+    char sprout_hex[65];
     char sapling_hex[65];
+    supply_format_sprout_root(cdb, tip_height, sprout_hex);
     supply_format_sapling_root(tip, sapling_hex);
-    supply_report_to_json(result, &rep, hex, sapling_hex);
+    supply_report_to_json(result, &rep, hex, sprout_hex, sapling_hex);
     return true;
 }
 

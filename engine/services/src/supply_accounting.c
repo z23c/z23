@@ -284,6 +284,17 @@ struct zcl_result supply_compute_report(const struct supply_snapshot_inputs *in,
     return ZCL_OK;
 }
 
+const char *supply_conservation_mode(const struct supply_report *rep)
+{
+    if (!rep || !rep->conservation_ok)
+        return "unverified";
+    if (rep->exact_provenance_complete)
+        return "audited";
+    if (rep->has_block_audit)
+        return "partial_audit";
+    return "derived";
+}
+
 void supply_format_zcl(int64_t zat, char *buf, size_t cap)
 {
     if (!buf || cap == 0)

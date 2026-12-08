@@ -356,6 +356,8 @@ static void sa_test_height_range_audit(void)
               "partial-range report computes");
     sa_expect(rep.conservation_ok,
               "partial-range balance sheet still conserves");
+    sa_expect(strcmp(supply_conservation_mode(&rep), "partial_audit") == 0,
+              "partial-range audit reports conservation_mode=partial_audit");
     sa_expect(!rep.exact_provenance_complete,
               "partial range audit (1..1) never claims exact provenance");
     sa_expect(rep.block_audit.audit_start_height == 1 &&
@@ -376,9 +378,28 @@ static void sa_test_height_range_audit(void)
     sa_expect(supply_compute_report(&in, &rep).ok, "full 0..1 report computes");
     sa_expect(rep.exact_provenance_complete && rep.residual_zat == 0,
               "full 0..1 audit earns exact provenance with zero residual");
+    sa_expect(strcmp(supply_conservation_mode(&rep), "audited") == 0,
+              "full 0..1 audit reports conservation_mode=audited");
     sa_expect(rep.unclaimed_coinbase_zat == 500 &&
               rep.block_audit.burned_unspendable_zat == 250,
               "full 0..1 audit attributes 500 unclaimed + 250 burned");
+
+    /* Without block_audit: conservation_mode distinguishes derived from audited. */
+    struct supply_report mode_rep;
+    in.block_audit = NULL;
+    sa_expect(supply_compute_report(&in, &mode_rep).ok, "derived report computes");
+    sa_expect(mode_rep.conservation_ok &&
+              strcmp(supply_conservation_mode(&mode_rep), "derived") == 0,
+              "no-audit balance sheet reports conservation_mode=derived");
+    sa_expect(strcmp(supply_conservation_mode(NULL), "unverified") == 0,
+              "NULL report reports conservation_mode=unverified");
+    in.sprout_monitored = false;
+    sa_expect(supply_compute_report(&in, &mode_rep).ok, "unmonitored report computes");
+    sa_expect(!mode_rep.conservation_ok &&
+              strcmp(supply_conservation_mode(&mode_rep), "unverified") == 0,
+              "unverified balance sheet reports conservation_mode=unverified");
+    in.sprout_monitored = true;
+    in.block_audit = &agg;
 
     /* A memset-zeroed accumulator (no init helper) converges to the same
      * span, pinpoint heights and provenance. */

@@ -5190,6 +5190,51 @@ static int test_supply_card_audit_range(void)
     return failures;
 }
 
+static int test_supply_card_mode_and_missing_note(void)
+{
+    int failures = 0;
+    static const char doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+        "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+        "\"height\":3346537,"
+        "\"bestblock\":\"0000009267de\","
+        "\"sprout_root\":\"112233445566\","
+        "\"sapling_root\":\"4eb9a79b0605\","
+        "\"utxo_count\":1341045,"
+        "\"scheduled_subsidy_zat\":1052480742187500,"
+        "\"scheduled_subsidy_zcl\":\"10524807.42187500\","
+        "\"transparent_zat\":1047357437420702,"
+        "\"transparent_zcl\":\"10473574.37420702\","
+        "\"sprout_monitored\":true,\"sprout_zat\":0,\"sprout_zcl\":\"0.00000000\","
+        "\"sapling_monitored\":true,\"sapling_zat\":0,\"sapling_zcl\":\"0.00000000\","
+        "\"circulating_zat\":1047357437420702,"
+        "\"circulating_zcl\":\"10473574.37420702\","
+        "\"unclaimed_and_burned_zat\":5123304766798,"
+        "\"unclaimed_and_burned_zcl\":\"51233.04766798\","
+        "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+        "\"pools_monitored\":true,\"conservation_ok\":true,"
+        "\"conservation_mode\":\"partial_audit\","
+        "\"block_audit\":{\"blocks_audited\":0,\"blocks_missing\":101,"
+        "\"exact_provenance_complete\":false,"
+        "\"bodies_missing\":true,"
+        "\"bodies_missing_note\":\"local node lacks block bodies\","
+        "\"under_subsidy_blocks\":0,\"under_subsidy_zat\":0,"
+        "\"under_subsidy_zcl\":\"0.00000000\","
+        "\"burned_unspendable_zat\":0,\"burned_unspendable_zcl\":\"0.00000000\","
+        "\"op_return_nonzero_outputs\":0}}}";
+    char out[8192];
+
+    TEST("supply card renders conservation_mode, sprout_root, and bodies_missing_note") {
+        size_t n = supply_card(doc, 100, false, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "conservation: VERIFIED (partial_audit))\n") != NULL);
+        ASSERT(strstr(out, "  sprout root: 112233445566\n") != NULL);
+        ASSERT(strstr(out, "  bodies note:         local node lacks block bodies\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_supply_card_refusals(void)
 {
     int failures = 0;
@@ -5251,6 +5296,7 @@ int test_cli_render(void)
     failures += test_supply_card_audit();
     failures += test_supply_card_audit_partial();
     failures += test_supply_card_audit_range();
+    failures += test_supply_card_mode_and_missing_note();
     failures += test_supply_card_refusals();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();

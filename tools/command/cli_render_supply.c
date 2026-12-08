@@ -67,11 +67,13 @@ static int supply_width(const struct zcl_cli_render_env *e)
     return e->width > 0 ? e->width : 80;
 }
 
-/* Header: "Supply Accounting (height N, conservation: VERIFIED|CHECK)". */
+/* Header: "Supply Accounting (height N, conservation: VERIFIED|CHECK[ (mode)])". */
 static void supply_head(struct buf *b, const struct zcl_cli_render_env *e,
                         const struct json_value *d)
 {
     char inner[72];
+    char mode[24];
+    const char *raw_mode = json_get_str(json_get(d, "conservation_mode"));
 
     snprintf(inner, sizeof(inner), " (height %" PRId64 ", conservation: ",
              json_get_int(json_get(d, "height")));
@@ -80,6 +82,10 @@ static void supply_head(struct buf *b, const struct zcl_cli_render_env *e,
     supply_tag(b, e, json_get_bool(json_get(d, "conservation_ok")) ? 32 : 33,
                json_get_bool(json_get(d, "conservation_ok")) ? "VERIFIED"
                                                              : "CHECK");
+    if (raw_mode[0]) {
+        supply_copy(mode, sizeof(mode), raw_mode, sizeof(mode) - 1u);
+        buf_printf(b, " (%s)", mode);
+    }
     buf_printf(b, ")\n");
 }
 
@@ -102,10 +108,13 @@ static void supply_hash_lines(struct buf *b,
                               const struct json_value *d)
 {
     const char *block = json_get_str(json_get(d, "bestblock"));
+    const char *sprout = json_get_str(json_get(d, "sprout_root"));
     const char *root = json_get_str(json_get(d, "sapling_root"));
 
     if (block[0])
         supply_hash_line(b, e, "bestblock:", block);
+    if (sprout[0])
+        supply_hash_line(b, e, "sprout root:", sprout);
     if (root[0])
         supply_hash_line(b, e, "sapling root:", root);
 }
@@ -198,8 +207,10 @@ static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
     const struct json_value *pin_shortfall = json_get(ba,
                                                       "max_shortfall_height");
     const struct json_value *pin_burn = json_get(ba, "first_burn_height");
+    const char *missing_note = json_get_str(json_get(ba, "bodies_missing_note"));
     char zcl[32];
     char tail[32];
+    char note[160];
     int64_t zat = 0;
 
     if (!ba || ba->type != JSON_OBJ)
@@ -212,6 +223,10 @@ static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
                json_get_int(json_get(ba, "blocks_missing")),
                json_get_bool(json_get(ba, "exact_provenance_complete"))
                    ? "complete" : "incomplete");
+    if (missing_note[0]) {
+        supply_copy(note, sizeof(note), missing_note, sizeof(note) - 1u);
+        buf_printf(b, "  %-19s  %s\n", "bodies note:", note);
+    }
     if (span_start && span_end)
         buf_printf(b, "  %-19s  %" PRId64 "..%" PRId64 "\n", "audit range:",
                    json_get_int(span_start), json_get_int(span_end));
