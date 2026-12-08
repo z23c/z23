@@ -108,4 +108,8 @@ void mmb_hash_leaves_x4(const struct mmb_leaf leaves[4], uint8_t out[4][32]);
 uint64_t mmb_leaf_store_extend(struct mmb_leaf_store *store,
                                const void *chain_active, int from_height);
 
+#ifdef ZCL_TESTING
+void mmb_leaf_store_test_set_parallel_min(int min_leaves);
+#endif
+
 #endif

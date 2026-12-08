@@ -6,6 +6,7 @@
  * 3M blocks × 32 bytes = 96 MB on disk, mmap'd for O(1) access. */
 
 #include "models/mmb_leaf_store.h"
+#include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "chain/mmr.h"                  /* MMR_COMMITMENT_INTERVAL boundary */
 #include "crypto/sha3.h"                /* sha3_256_x4 4-way batch hashing */
@@ -17,6 +18,8 @@
 #include "util/log_macros.h"
 #include "validation/chainstate.h"
 #include <limits.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -34,8 +37,19 @@
 #endif
 
 #define MMB_LEAF_BATCH 1024u
+#define MMB_LEAF_PAR_SHARDS 4u
+#define MMB_LEAF_PAR_SLICE 16384u
+#define MMB_LEAF_PAR_MIN 16384
 /* Largest leaf index whose 32 bytes still end inside a signed off_t. */
 #define MMB_LEAF_INDEX_LIMIT ((((uint64_t)INT64_MAX) - 32u) / 32u)
+
+#ifdef ZCL_TESTING
+static int g_mmb_rebuild_parallel_min = MMB_LEAF_PAR_MIN;
+void mmb_leaf_store_test_set_parallel_min(int min_leaves)
+{
+    g_mmb_rebuild_parallel_min = min_leaves > 0 ? min_leaves : MMB_LEAF_PAR_MIN;
+}
+#endif
 
 static void mmb_leaf_store_unmap(struct mmb_leaf_store *store)
 {
@@ -497,12 +511,55 @@ static void mmb_leaf_hash_pending(const struct mmb_leaf pending[4],
     }
 }
 
-/* Append the leaves for heights [from_height, tip] in order, skipping the
- * heights that have no leaf. The run stops at the first leaf that cannot be
- * built or written and keeps every whole leaf before it. */
-static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
-                                           const struct active_chain *chain,
-                                           int from_height, int tip)
+struct mmb_leaf_par_shard {
+    const struct active_chain *chain;
+    const struct coins_kv_boundary_roots *roots;
+    uint8_t *out_buf;
+    size_t out_count;
+    int start_height;
+    int end_height;
+    int err_height;
+    bool roots_loaded;
+};
+
+static void mmb_leaf_par_shard_run(struct mmb_leaf_par_shard *s)
+{
+    struct mmb_leaf pending[4];
+    size_t n_pending = 0;
+    s->out_count = 0;
+    s->err_height = -1;
+    for (uint32_t u = (uint32_t)s->start_height;
+         u <= (uint32_t)s->end_height; u++) {
+        int h = (int)u;
+        int lookup = mmb_leaf_build_cached(s->chain, h, s->roots,
+                                           s->roots_loaded,
+                                           &pending[n_pending]);
+        if (lookup == MMB_LEAF_LOOKUP_ABSENT) continue;
+        if (lookup < 0) {
+            s->err_height = h;
+            break;
+        }
+        n_pending++;
+        if (n_pending < 4) continue;
+        mmb_leaf_hash_pending(pending, n_pending, s->out_buf, &s->out_count);
+        n_pending = 0;
+    }
+    if (n_pending > 0)
+        mmb_leaf_hash_pending(pending, n_pending, s->out_buf, &s->out_count);
+}
+
+static void *mmb_leaf_par_shard_thread(void *arg)
+{
+    mmb_leaf_par_shard_run((struct mmb_leaf_par_shard *)arg);
+    return NULL;
+}
+
+static uint64_t mmb_leaf_store_write_range_serial(
+    struct mmb_leaf_store *store,
+    const struct active_chain *chain,
+    const struct coins_kv_boundary_roots *roots,
+    bool roots_loaded,
+    int from_height, int tip)
 {
     uint64_t count = 0;
     uint8_t batch[MMB_LEAF_BATCH * 32u];
@@ -510,14 +567,10 @@ static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
     size_t used = 0;
     size_t n_pending = 0;
 
-    struct coins_kv_boundary_roots roots = {0};
-    sqlite3 *pdb = progress_store_db();
-    bool roots_loaded = pdb && coins_kv_boundary_roots_load_all(pdb, &roots);
-
     /* uint32_t: at a tip of INT_MAX the last h++ would overflow an int. */
     for (uint32_t u = (uint32_t)from_height; u <= (uint32_t)tip; u++) {
         int h = (int)u;
-        int lookup = mmb_leaf_build_cached(chain, h, &roots, roots_loaded,
+        int lookup = mmb_leaf_build_cached(chain, h, roots, roots_loaded,
                                            &pending[n_pending]);
         if (lookup == MMB_LEAF_LOOKUP_ABSENT) continue;
         if (lookup < 0) {
@@ -546,6 +599,118 @@ static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
         LOG_ERROR("mmb_leaf_store",
                   "append run: last %zu leaves not written to %s",
                   used, store->path);
+    return count;
+}
+
+static bool mmb_leaf_par_flush_shards(struct mmb_leaf_store *store,
+                                      const struct mmb_leaf_par_shard *shards,
+                                      size_t nshards, uint64_t *count)
+{
+    for (size_t i = 0; i < nshards; i++) {
+        if (shards[i].out_count > 0 &&
+            !mmb_leaf_flush(store, shards[i].out_buf, shards[i].out_count,
+                            count)) {
+            LOG_ERROR("mmb_leaf_store",
+                      "append run stopped at h=%d: write failed (%s)",
+                      shards[i].end_height, store->path);
+            return false;
+        }
+        if (shards[i].err_height >= 0) {
+            LOG_ERROR("mmb_leaf_store",
+                      "append run stopped at h=%d: boundary utxo_root "
+                      "unreadable (%s)", shards[i].err_height, store->path);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool mmb_leaf_par_wave(struct mmb_leaf_store *store,
+                              const struct active_chain *chain,
+                              const struct coins_kv_boundary_roots *roots,
+                              bool roots_loaded, uint8_t *wave_buf,
+                              int wave_start, int wave_end, uint64_t *count)
+{
+    int64_t wave_len = (int64_t)wave_end - (int64_t)wave_start + 1;
+    size_t nshards = wave_len >= (int64_t)MMB_LEAF_PAR_SHARDS
+                         ? MMB_LEAF_PAR_SHARDS
+                         : (size_t)wave_len;
+    struct mmb_leaf_par_shard shards[MMB_LEAF_PAR_SHARDS];
+    pthread_t th[MMB_LEAF_PAR_SHARDS];
+    bool started[MMB_LEAF_PAR_SHARDS] = {0};
+
+    for (size_t i = 0; i < nshards; i++) {
+        int64_t s0 = (int64_t)wave_start + (wave_len * (int64_t)i) / (int64_t)nshards;
+        int64_t s1 = (int64_t)wave_start + (wave_len * (int64_t)(i + 1)) / (int64_t)nshards - 1;
+        shards[i] = (struct mmb_leaf_par_shard){
+            .chain = chain,
+            .roots = roots,
+            .out_buf = wave_buf + i * MMB_LEAF_PAR_SLICE * 32u,
+            .start_height = (int)s0,
+            .end_height = (int)s1,
+            .err_height = -1,
+            .roots_loaded = roots_loaded,
+        };
+    }
+    for (size_t i = 1; i < nshards; i++) {
+        /* raw-pthread-ok: bounded short-lived wave shard joined before return */
+        if (pthread_create(&th[i], NULL, mmb_leaf_par_shard_thread,
+                           &shards[i]) == 0)
+            started[i] = true;
+    }
+    mmb_leaf_par_shard_run(&shards[0]);
+    for (size_t i = 1; i < nshards; i++) {
+        if (!started[i])
+            mmb_leaf_par_shard_run(&shards[i]);
+    }
+    for (size_t i = 1; i < nshards; i++) {
+        if (started[i])
+            (void)pthread_join(th[i], NULL);
+    }
+    return mmb_leaf_par_flush_shards(store, shards, nshards, count);
+}
+
+/* Append the leaves for heights [from_height, tip] in order, skipping the
+ * heights that have no leaf. The run stops at the first leaf that cannot be
+ * built or written and keeps every whole leaf before it. */
+static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
+                                           const struct active_chain *chain,
+                                           int from_height, int tip)
+{
+    struct coins_kv_boundary_roots roots = {0};
+    sqlite3 *pdb = progress_store_db();
+    bool roots_loaded = pdb && coins_kv_boundary_roots_load_all(pdb, &roots);
+
+#ifdef ZCL_TESTING
+    int min_par = g_mmb_rebuild_parallel_min;
+#else
+    int min_par = MMB_LEAF_PAR_MIN;
+#endif
+    int64_t total = (int64_t)tip - (int64_t)from_height + 1;
+    uint8_t *wave_buf = NULL;
+    if (total >= (int64_t)min_par)
+        wave_buf = zcl_malloc(MMB_LEAF_PAR_SHARDS * MMB_LEAF_PAR_SLICE * 32u,
+                              "mmb_leaf_wave");
+    uint64_t count = 0;
+    if (!wave_buf) {
+        count = mmb_leaf_store_write_range_serial(store, chain, &roots,
+                                                  roots_loaded, from_height, tip);
+        coins_kv_boundary_roots_free(&roots);
+        return count;
+    }
+
+    int64_t wave_span = (int64_t)MMB_LEAF_PAR_SHARDS * (int64_t)MMB_LEAF_PAR_SLICE;
+    int64_t cur = from_height;
+    while (cur <= (int64_t)tip) {
+        int64_t end = cur + wave_span - 1;
+        if (end > (int64_t)tip)
+            end = (int64_t)tip;
+        if (!mmb_leaf_par_wave(store, chain, &roots, roots_loaded, wave_buf,
+                               (int)cur, (int)end, &count))
+            break;
+        cur = end + 1;
+    }
+    free(wave_buf);
     coins_kv_boundary_roots_free(&roots);
     return count;
 }

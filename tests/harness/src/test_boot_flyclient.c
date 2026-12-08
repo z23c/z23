@@ -1149,6 +1149,49 @@ static int mmb_hash_leaves_x4_checks(void)
     return failures;
 }
 
+static int mmb_parallel_rebuild_checks(void)
+{
+    int failures = 0;
+    enum { CHAIN_N = 80, BOUND_N = 128 };
+    struct mmb_chain_fixture fx, fx_bound;
+    char dir[PATH_MAX], p_ser[PATH_MAX], p_par[PATH_MAX], p_err[PATH_MAX];
+    test_make_tmpdir(dir, sizeof(dir), "mmb_par_rebuild", "dir");
+    bool ready = mmb_chain_fixture_init(&fx, CHAIN_N) &&
+                 mmb_chain_fixture_init(&fx_bound, BOUND_N);
+    BFC_CHECK("mmb parallel rebuild fixtures ready", ready);
+    if (!ready) { test_cleanup_tmpdir(dir); return failures; }
+
+    (void)snprintf(p_ser, sizeof(p_ser), "%s/ser.bin", dir);
+    (void)snprintf(p_par, sizeof(p_par), "%s/par.bin", dir);
+    (void)snprintf(p_err, sizeof(p_err), "%s/err.bin", dir);
+    struct mmb_leaf_store s_ser = {0}, s_par = {0}, s_err = {0};
+
+    mmb_leaf_store_test_set_parallel_min(16384);
+    bool ser_ok = mmb_leaf_store_open(&s_ser, p_ser) &&
+                  mmb_leaf_store_rebuild(&s_ser, &fx.chain) == CHAIN_N;
+    mmb_leaf_store_test_set_parallel_min(16);
+    bool par_ok = mmb_leaf_store_open(&s_par, p_par) &&
+                  mmb_leaf_store_rebuild(&s_par, &fx.chain) == CHAIN_N;
+    bool bytes_eq = ser_ok && par_ok && s_ser.map && s_par.map &&
+                    memcmp(s_ser.map, s_par.map, CHAIN_N * 32u) == 0;
+    BFC_CHECK("mmb parallel 4-shard rebuild matches serial byte-for-byte", bytes_eq);
+
+    /* Without progress_store_db(), h=100 boundary utxo_root fails closed cleanly. */
+    bool err_ok = mmb_leaf_store_open(&s_err, p_err) &&
+                  mmb_leaf_store_rebuild(&s_err, &fx_bound.chain) == 100u;
+    BFC_CHECK("mmb parallel 4-shard rebuild stops cleanly at unreadable boundary root",
+              err_ok);
+
+    mmb_leaf_store_test_set_parallel_min(16384);
+    mmb_leaf_store_close(&s_ser);
+    mmb_leaf_store_close(&s_par);
+    mmb_leaf_store_close(&s_err);
+    mmb_chain_fixture_free(&fx);
+    mmb_chain_fixture_free(&fx_bound);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 static bool boundary_roots_seed_fixture(sqlite3 *db, const uint8_t r100[32],
                                         const uint8_t r200[32],
                                         const uint8_t r300[32])
@@ -1386,6 +1429,7 @@ int test_boot_flyclient(void)
               !boot_compute_utxo_sha3(sha3, &count, NULL));
 
     failures += mmb_hash_leaves_x4_checks();
+    failures += mmb_parallel_rebuild_checks();
     failures += boundary_roots_bulk_checks();
     failures += boot_mmr_defer_staged_checks();
     failures += snapshot_write_checks();
