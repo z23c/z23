@@ -1870,6 +1870,7 @@ static void test_shell_rail_bottom(const struct scene *s, int32_t bottom)
     const struct gui_node *node = node_of(s, "nav_advanced");
     CHECK("[2] Node is 36 high in the bottom group, 12 above the rail pad",
           node && !strcmp(gui_tree_text(s->t, node), "Node") && !node_of(s, "nav_backup") &&
+          frame_is(s, "nav_net_toggle", 12, bottom - 12 - 188, 180, 36) &&
           frame_is(s, "nav_book", 12, bottom - 12 - 150, 180, 36) &&
           frame_is(s, "nav_settings", 12, bottom - 12 - 112, 180, 36) &&
           frame_is(s, "nav_advanced", 12, bottom - 12 - 74, 180, 36) &&
@@ -6516,11 +6517,14 @@ static void zw_testnet_banner_test(struct app *a)
     int bn = gui_tree_find(a->tree, "testnet_banner_text");
     int sw = gui_tree_find(a->tree, "testnet_switch");
     int sub = gui_tree_find(a->tree, "nav_brand_sub");
-    bool shown = bn >= 0 && sw >= 0 && sub >= 0 &&
+    int tog = gui_tree_find(a->tree, "nav_net_toggle");
+    bool shown = bn >= 0 && sw >= 0 && sub >= 0 && tog >= 0 &&
                  strstr(gui_tree_text(a->tree, &a->tree->nodes[bn]), "ZCT") != NULL &&
                  strstr(gui_tree_text(a->tree, &a->tree->nodes[bn]), "NO real value") != NULL &&
+                 !strcmp(gui_tree_text(a->tree, &a->tree->nodes[sw]), "Back to Mainnet") &&
+                 !strcmp(gui_tree_text(a->tree, &a->tree->nodes[tog]), "Back to Mainnet") &&
                  strstr(gui_tree_text(a->tree, &a->tree->nodes[sub]), "TESTNET") != NULL;
-    CHECK("public testnet displays the amber ZCT warning banner, switch button, and rail badge", shown);
+    CHECK("public testnet displays the amber ZCT warning banner, 1-click Back to Mainnet, and rail badge", shown);
 }
 
 static void zw_faucet_test_requests(struct app *a, struct node *n)

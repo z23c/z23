@@ -162,7 +162,9 @@ static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
     gui_box(t, "h_faucet_row", GUI_ROW, GS_AMBER_TEXT);
     gui_attr(t, GUI_A_GAP, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    zw_button_height(t, "h_faucet", GS_BUTTON_AMBER, "Get test ZCT", "home.faucet", 36);
+    zw_button_height(t, "h_faucet", GS_BUTTON_AMBER,
+                     m->faucet_pending ? "Requesting 1 ZCT\xE2\x80\xA6" : "Get test ZCT",
+                     "home.faucet", 36);
     if (m->faucet_pending) gui_flag(t, GUI_F_DISABLED);
     zw_text_bind_wrap(t, "h_faucet_status", GS_AMBER_TEXT, "home.faucet_status");
     gui_attr(t, GUI_A_GROW, 1);

@@ -329,7 +329,7 @@ static enum nav_glyph nav_glyph_of(const struct gui_node *n)
         { "nav_home", NG_HOUSE }, { "nav_send", NG_SEND }, { "nav_receive", NG_RECV },
         { "nav_activity", NG_LIST }, { "nav_backup", NG_SHIELD }, { "nav_names", NG_TAG },
         { "nav_tokens", NG_COIN }, { "nav_advanced", NG_GEAR }, { "nav_book", NG_BOOK },
-        { "nav_settings", NG_SLIDERS }, { "nav_more", NG_DOTS },
+        { "nav_net_toggle", NG_COIN }, { "nav_settings", NG_SLIDERS }, { "nav_more", NG_DOTS },
     };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
         if (!strcmp(n->id, k[i].id)) return k[i].g;

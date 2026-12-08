@@ -527,8 +527,11 @@ static void rail_primary(struct gui_tree *t, size_t screen, const struct zw_mode
 
 static void rail_secondary(struct gui_tree *t, size_t screen, const struct zw_model *m)
 {
+    bool test_net = public_testnet_mode(m);
     gui_box(t, "nav_secondary", GUI_COL, GS_NAV);
     gui_attr(t, GUI_A_GAP, 2);
+    rail_btn(t, "nav_net_toggle", test_net ? "Back to Mainnet" : "Testnet (ZCT)",
+             "connection.toggle", GS_NAV_ADV, 36);
     rail_btn(t, "nav_book", "Address book", "book.open", GS_NAV_ADV, 36);
     if (zw_optional_screen_available(m, ZW_SCREEN_BACKUP))
         rail_screen(t, screen, ZW_SCREEN_BACKUP, GS_NAV_ADV, GS_NAV_ADV_ACTIVE, 36);
@@ -593,7 +596,7 @@ static void testnet_banner(struct gui_tree *t)
                  "Test coins have NO real value.");
     gui_attr(t, GUI_A_GROW, 1);
     zw_button_height(t, "testnet_switch", GS_BUTTON_SECONDARY,
-                     "Switch network", "connection.open", 32);
+                     "Back to Mainnet", "connection.toggle", 32);
     gui_end(t);
 }
 

@@ -29,7 +29,7 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 
 struct connection_options {
     const struct zw_options *launch;
-    struct zw_options alternate, local_zclassicd, public_testnet;
+    struct zw_options alternate, local_zclassicd, public_testnet, mainnet;
 };
 
 struct app {
@@ -60,6 +60,8 @@ struct app {
     bool blinking, have_key, running, need_wallet, was_online, bench_data, model_dirty, watchdog_armed;
     int polls;
     int64_t last_wallet_ns;
+    uint64_t faucet_poll_until;
+    int64_t faucet_start_total;
     int frames;
     int exit_code;
 };
@@ -354,10 +356,27 @@ static void enqueue_all(struct app *a)
     a->last_wallet_ns = (int64_t)gui_now_ns();
 }
 
+static bool faucet_poll_active(const struct app *a)
+{
+    return a->faucet_poll_until && gui_now_ns() < a->faucet_poll_until;
+}
+
+static void faucet_poll_step(struct app *a)
+{
+    if (!faucet_poll_active(a)) return;
+    if (a->faucet_start_total >= 0 && a->model.have_wallet &&
+        a->model.wallet.total > a->faucet_start_total) {
+        a->faucet_poll_until = 0;
+        return;
+    }
+    a->need_wallet = true;
+}
+
 static uint32_t poll_delay_ms(const struct app *a)
 {
     const struct zw_model *m = &a->model;
     if (m->node_busy) return 500;
+    if (faucet_poll_active(a)) return 2000;
     if (m->sse_serving && zw_sse_connected(a->sse)) return 15000;
     if (m->auto_boot_warming) return AUTOBOOT_POLL_MS;
     if (m->conn == ZW_CONN_WARMING) return 1000;
@@ -445,6 +464,7 @@ static void poll_tick(struct app *a)
         int k = a->polls++;
         if (k % NET_EVERY_POLLS == 0 || !m->have_net) enqueue(a, ZW_Q_NET);
         if (k % INFO_EVERY_POLLS == 0 || !m->have_info) enqueue(a, ZW_Q_INFO);
+        faucet_poll_step(a);
         bool stale = (int64_t)gui_now_ns() - a->last_wallet_ns >= (int64_t)WALLET_REFRESH_MS * 1000000;
         if (a->need_wallet || !m->have_wallet || !m->bal || stale) {
             enqueue(a, ZW_Q_WALLET);
@@ -620,10 +640,14 @@ static bool drain_page_result(struct app *a, struct zw_result *r)
         if (r->generation == a->model.generation) {
             a->model.faucet_pending = false;
             zw_copy(a->model.faucet_status, sizeof(a->model.faucet_status), r->faucet_status);
+            show_msg(a, r->faucet_status);
             a->model_dirty = true;
             if (r->err == ZW_OK) {
+                a->faucet_poll_until = gui_now_ns() + UINT64_C(45000000000);
+                a->need_wallet = true;
                 enqueue(a, ZW_Q_WALLET);
                 enqueue(a, ZW_Q_BALANCES);
+                gui_window_timer_set(a->win, T_POLL, 2000, false);
             }
         }
         return true;
@@ -1647,8 +1671,28 @@ static bool connection_from_card(const struct app *a, const char *action)
     return !strcmp(action, "connection.switch") || !strcmp(action, "connection.return");
 }
 
+static void toggle_testnet_connection(struct app *a)
+{
+    bool on_testnet = a->model.requested != ZW_PROFILE_RELEASE2 &&
+                      !zw_ironwood_network_name(&a->model) &&
+                      (a->model.requested == ZW_PROFILE_TESTNET || zw_test_coin_units(&a->model));
+    if (!on_testnet) {
+        (void)switch_connection(a, ZW_CONNECTION_PUBLIC_TESTNET);
+        return;
+    }
+    const struct zw_options *launch = a->connections->launch;
+    bool launch_mainnet = !zw_profile_testnet(launch->profile) && !launch->public_testnet &&
+                          a->model.connection_choice != ZW_CONNECTION_LAUNCH;
+    enum zw_connection_choice back = launch_mainnet ? ZW_CONNECTION_LAUNCH : ZW_CONNECTION_MAINNET;
+    (void)switch_connection(a, back);
+}
+
 static void choose_connection(struct app *a, const char *action)
 {
+    if (!strcmp(action, "connection.toggle")) {
+        toggle_testnet_connection(a);
+        return;
+    }
     if (a->model.menu != ZW_MENU_CONNECTION && !connection_from_card(a, action)) return;
     static const char *const actions[] = {
         [ZW_CONNECTION_LOCAL_ZCLASSICD] = "connection.local", [ZW_CONNECTION_PUBLIC_TESTNET] = "connection.testnet",
@@ -1668,7 +1712,9 @@ static void home_action(struct app *a, const char *name)
     else if (!strcmp(name, "home.faucet")) {
         if (a->model.faucet_pending || !zw_worker_faucet(a->worker, &a->model)) return;
         a->model.faucet_pending = true;
-        zw_copy(a->model.faucet_status, sizeof(a->model.faucet_status), "Requesting test ZCT…");
+        a->faucet_start_total = a->model.have_wallet ? a->model.wallet.total : -1;
+        zw_copy(a->model.faucet_status, sizeof(a->model.faucet_status), "Requesting test ZCT\xE2\x80\xA6");
+        show_msg(a, "Requesting 1 free test ZCT from public faucet\xE2\x80\xA6");
         a->model_dirty = true;
     }
     else if (!strcmp(name, "home.shield")) home_shield(a, NULL);
@@ -2203,6 +2249,18 @@ static void release_session(struct app *a)
     zw_model_free(&a->model);
 }
 
+static const struct zw_options *connection_options_for(const struct connection_options *c,
+                                                       enum zw_connection_choice choice)
+{
+    switch (choice) {
+    case ZW_CONNECTION_LAUNCH: return c->launch;
+    case ZW_CONNECTION_ALTERNATE: return &c->alternate;
+    case ZW_CONNECTION_PUBLIC_TESTNET: return &c->public_testnet;
+    case ZW_CONNECTION_MAINNET: return &c->mainnet;
+    default: return &c->local_zclassicd;
+    }
+}
+
 static bool switch_connection(struct app *a, enum zw_connection_choice choice)
 {
     if (choice == a->model.connection_choice) return false;
@@ -2220,9 +2278,7 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     }
     next->win = a->win;
     next->connections = a->connections;
-    next->o = choice == ZW_CONNECTION_LAUNCH ? a->connections->launch :
-              choice == ZW_CONNECTION_ALTERNATE ? &a->connections->alternate :
-              choice == ZW_CONNECTION_PUBLIC_TESTNET ? &a->connections->public_testnet : &a->connections->local_zclassicd;
+    next->o = connection_options_for(a->connections, choice);
     next->running = a->running;
     next->frames = a->frames;
     next->bench = a->bench;
@@ -2260,10 +2316,13 @@ static void connection_options_init(struct connection_options *options, const st
     options->alternate.profile = launch->profile == ZW_PROFILE_RELEASE2 ? ZW_PROFILE_AUTO : ZW_PROFILE_RELEASE2;
     options->alternate.datadir[0] = 0;
     options->alternate.rpcport = 0;
+    options->alternate.public_testnet = false;
     options->local_zclassicd = options->alternate;
     options->local_zclassicd.profile = ZW_PROFILE_ZCLASSICD;
     options->public_testnet = options->alternate;
     options->public_testnet.profile = ZW_PROFILE_TESTNET;
+    options->mainnet = options->alternate;
+    options->mainnet.profile = ZW_PROFILE_AUTO;
 }
 
 int zw_app_run(const struct zw_options *o)
