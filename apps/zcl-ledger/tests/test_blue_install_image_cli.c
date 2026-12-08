@@ -1,5 +1,18 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void bii_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_install_image_cli: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include <stdbool.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -56,7 +69,7 @@ static void write_unknown_image(const char *path) {
     assert(close(fd) == 0);
 }
 
-int main(int argc, char **argv) {
+static int bii_posix_main(int argc, char **argv) {
     assert(argc == 2);
     char directory[] = "/tmp/zcl-blue-install-image-XXXXXX";
     assert(mkdtemp(directory));
@@ -96,4 +109,17 @@ int main(int argc, char **argv) {
            unlink(fifo) == 0 && unlink(oversize) == 0 &&
            rmdir(directory) == 0);
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    bii_win_refuse();
+    return 1;
+#else
+    return bii_posix_main(argc, argv);
+#endif
 }

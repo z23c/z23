@@ -1,5 +1,18 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void biw_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_install_wallet_0346: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "zsha256/zsha256.h"
 
 #include <fcntl.h>
@@ -73,7 +86,7 @@ static int run_installer(const char *program, bool image_check,
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-int main(int argc, char **argv) {
+static int biw_posix_main(int argc, char **argv) {
     assert(argc == 3);
     uint8_t digest[32];
     hash_file(argv[2], digest);
@@ -92,4 +105,17 @@ int main(int argc, char **argv) {
     assert(!strstr(output, "selected interface"));
     assert(!strstr(output, "The selected interface"));
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    biw_win_refuse();
+    return 1;
+#else
+    return biw_posix_main(argc, argv);
+#endif
 }

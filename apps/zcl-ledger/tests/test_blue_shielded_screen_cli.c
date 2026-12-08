@@ -1,5 +1,18 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void bss_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_shielded_screen_cli: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "zsha256/zsha256.h"
 
 #undef NDEBUG
@@ -150,7 +163,7 @@ static void check_pages(const char *prefix, bool consensus_fixture) {
     }
 }
 
-int main(int argc, char **argv) {
+static int bss_posix_main(int argc, char **argv) {
     assert(argc == 4);
     char directory[] = "/tmp/zcl-blue-screen-XXXXXX";
     assert(mkdtemp(directory));
@@ -168,4 +181,17 @@ int main(int argc, char **argv) {
     assert(unlink(wire) == 0 && rmdir(directory) == 0);
     puts("Blue shielded screen PNG sequences: 165 valid 320x480 images");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    bss_win_refuse();
+    return 1;
+#else
+    return bss_posix_main(argc, argv);
+#endif
 }

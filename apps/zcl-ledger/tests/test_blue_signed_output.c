@@ -1,5 +1,18 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void bso_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_signed_output: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "blue_signed_output.h"
 
 #include <errno.h>
@@ -189,7 +202,7 @@ static void check_failed_rollback_can_leave_complete_file(
     assert(unlink(path) == 0);
 }
 
-int main(void) {
+static int bso_posix_main(void) {
     mode_t previous_umask = umask(0077);
     char directory[] = "/tmp/zcl-blue-signed-output-XXXXXX";
     assert(bso_mkdtemp(directory));
@@ -208,4 +221,15 @@ int main(void) {
     assert(rmdir(directory) == 0);
     (void)umask(previous_umask);
     return 0;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    bso_win_refuse();
+    return 1;
+#else
+    return bso_posix_main();
+#endif
 }
