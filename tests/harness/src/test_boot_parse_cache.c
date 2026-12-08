@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "config/boot_parse_cache.h"

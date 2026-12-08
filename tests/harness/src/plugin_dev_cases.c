@@ -5,6 +5,7 @@
  *          names the failed step. Runs under a temporary HOME; the real
  *          ~/.z23 is never read. */
 
+#include "test/windows_compat.h"
 #include "test/plugin_dev_cases.h"
 #include "test/fixture_environment.h"
 #include "test/test_core.h"
@@ -18,7 +19,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#define chmod(path, mode) _chmod((path), (mode))
+#define unlink(path) _unlink((path))
+#else
 #include <unistd.h>
+#endif
 
 struct pdc_env {
     char base[PATH_MAX], home[PATH_MAX], dir[PATH_MAX], exe[PATH_MAX], root[PATH_MAX];

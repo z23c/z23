@@ -1,15 +1,24 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: spool, budget, pause, and scorecard proofs for volunteer telemetry.
  * Fixtures live under test-tmp. Nothing here touches a live datadir. */
+#include "test/windows_compat.h"
+#include "test/test_core.h"
 #include "command/native_contrib_telemetry.h"
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#define chmod(path, mode) _chmod((path), (mode))
+#define unlink(path) _unlink((path))
+#define fileno(stream) _fileno((stream))
+#define ftruncate(fd, length) _chsize_s((fd), (long long)(length))
+#else
 #include <unistd.h>
+#endif
 static int g_fail;
-static char g_dir[128];
+static char g_dir[PATH_MAX];
 #define CK(name, cond)                                                         \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -54,10 +63,7 @@ static int big_file(const char *path, off_t n)
 }
 static int fixture(void)
 {
-    snprintf(g_dir, sizeof g_dir, "test-tmp/ctel_XXXXXX");
-    if (mkdir("test-tmp", 0700) != 0 && errno != EEXIST)
-        return 0;
-    return mkdtemp(g_dir) != NULL;
+    return test_mkdtemp(g_dir, sizeof g_dir, "ctel") != NULL;
 }
 static void pjoin(char *out, size_t n, const char *leaf)
 {
@@ -119,7 +125,7 @@ static int eval_ok(const struct zcl_contrib_telemetry_event *ev, size_t n,
 }
 static void test_roundtrip(void)
 {
-    char path[160], body[2048];
+    char path[PATH_MAX], body[2048];
     struct zcl_contrib_telemetry_event a, b, got[4];
     size_t n = 99;
     FILE *fp;
@@ -247,7 +253,7 @@ static void test_breaker(void)
 }
 static void test_files(void)
 {
-    char path[160], link[160], rot[160], body[512], again[512];
+    char path[PATH_MAX], link[PATH_MAX], rot[PATH_MAX], body[512], again[512];
     struct zcl_contrib_live_status st;
     struct zcl_contrib_telemetry_event ev, got[2];
     FILE *fp;
@@ -404,7 +410,7 @@ static void sweep(void)
         "events.jsonl", "nul.jsonl", "bad.jsonl", "mode.jsonl", "rot.jsonl",
         "rot.jsonl.1", "status.json", "link.json", "pause.json"
     };
-    char path[160];
+    char path[PATH_MAX];
     size_t i;
     for (i = 0; i < sizeof leaf / sizeof leaf[0]; i++) {
         pjoin(path, sizeof path, leaf[i]);

@@ -2,18 +2,21 @@
  * Purpose: fleet usability of the hash-PSK HOST tunnel: the supervised
  * receiver example unit, the --input-file source it reads, psk.new and the
  * injection-proof ssh argv of host.shell. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "base/hex.h"
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 extern int repo_path(char *out, size_t outsz, const char *rel);
 extern int read_entire_file(const char *path, char **out_buf);

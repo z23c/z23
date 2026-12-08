@@ -10,6 +10,7 @@
  * Isolated XDG_STATE_HOME. No model, network, or live datadir.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

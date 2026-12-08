@@ -17,6 +17,7 @@
  * the writer's ceiling released, tripping the latency bound below (it cannot
  * hang forever: the holder auto-releases at its ceiling). */
 
+#include "test/windows_compat.h"
 #include "controllers/status_frontdoor.h"
 #include "controllers/status_native_helpers.h"
 #include "jobs/reducer_frontier.h"

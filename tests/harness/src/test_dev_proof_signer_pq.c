@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: exercise S62 proof signer identity, trust and crypto policy. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "base/hex.h"
 #include "base/cleanse.h"
