@@ -1279,6 +1279,7 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_contrib_role_market(); }
     { extern int test_contrib_brief(void); *failures += test_contrib_brief(); }
     { extern int test_contrib_lesson_memory(void); *failures += test_contrib_lesson_memory(); }
+    { extern int test_contrib_lesson_store(void); *failures += test_contrib_lesson_store(); }
     { extern int test_contrib_telemetry(void); *failures += test_contrib_telemetry(); }
     { extern int test_contrib_receipt(void); *failures += test_contrib_receipt(); }
     { extern int test_contrib_host_guard(void); *failures += test_contrib_host_guard(); }
