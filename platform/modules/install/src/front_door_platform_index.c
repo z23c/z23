@@ -451,3 +451,106 @@ const char *fd_pindex_err_str(enum fd_pindex_err err)
         return "unknown-index-error";
     return k_names[idx];
 }
+
+static uint64_t pindex_splitmix64(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+size_t fd_pindex_mirror_order(const struct fd_platform_index *idx, uint64_t seed,
+                              size_t order[FD_PINDEX_MAX_MIRRORS])
+{
+    if (!idx || !order || idx->mirror_count == 0 ||
+        idx->mirror_count > FD_PINDEX_MAX_MIRRORS)
+        return 0;
+    size_t n = idx->mirror_count;
+    for (size_t i = 0; i < n; i++)
+        order[i] = i;
+    if (seed == 0 || n < 2)
+        return n;
+    uint64_t st = seed;
+    for (size_t i = n - 1; i > 0; i--) {
+        size_t j = (size_t)(pindex_splitmix64(&st) % (uint64_t)(i + 1u));
+        size_t tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+    }
+    return n;
+}
+
+static enum fd_mirror_outcome pindex_try_one_mirror(
+    const char *url, const char *rel_path, const char *expected_sha256,
+    fd_mirror_fetch_fn fetch_fn, void *fetch_ctx,
+    fd_mirror_sha256_fn hash_fn, void *hash_ctx,
+    uint8_t *buf, size_t cap, size_t *out_len)
+{
+    size_t got_len = 0;
+    enum fd_mirror_outcome rc = fetch_fn(url, rel_path, buf, cap, &got_len, fetch_ctx);
+    if (rc != FD_MIRROR_OK)
+        return rc;
+    if (got_len > cap)
+        return FD_MIRROR_TOO_LARGE;
+    char digest[FD_HEX_LEN + 1];
+    memset(digest, 0, sizeof(digest));
+    hash_fn(buf, got_len, digest, hash_ctx);
+    if (memcmp(digest, expected_sha256, FD_HEX_LEN) != 0)
+        return FD_MIRROR_DIGEST_MISMATCH;
+    *out_len = got_len;
+    return FD_MIRROR_OK;
+}
+
+static bool pindex_mirror_args_ok(const struct fd_platform_index *idx,
+                                  const char *rel_path,
+                                  const char *expected_sha256,
+                                  fd_mirror_fetch_fn fetch_fn,
+                                  fd_mirror_sha256_fn hash_fn,
+                                  const uint8_t *buf, size_t cap)
+{
+    if (!idx || !rel_path || !*rel_path || !fetch_fn || !hash_fn ||
+        !buf || cap == 0 || !expected_sha256)
+        return false;
+    return pindex_hex_nonzero(expected_sha256, strlen(expected_sha256));
+}
+
+bool fd_pindex_mirror_fetch(const struct fd_platform_index *idx, uint64_t seed,
+                            const char *rel_path, const char *expected_sha256,
+                            fd_mirror_fetch_fn fetch_fn, void *fetch_ctx,
+                            fd_mirror_sha256_fn hash_fn, void *hash_ctx,
+                            uint8_t *buf, size_t cap,
+                            struct fd_mirror_result *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (!pindex_mirror_args_ok(idx, rel_path, expected_sha256, fetch_fn,
+                               hash_fn, buf, cap))
+        return false;
+    size_t order[FD_PINDEX_MAX_MIRRORS];
+    size_t n = fd_pindex_mirror_order(idx, seed, order);
+    if (n == 0)
+        return false;
+
+    for (size_t i = 0; i < n; i++) {
+        size_t mi = order[i];
+        size_t got_len = 0;
+        enum fd_mirror_outcome rc = pindex_try_one_mirror(
+            idx->mirrors[mi], rel_path, expected_sha256,
+            fetch_fn, fetch_ctx, hash_fn, hash_ctx, buf, cap, &got_len);
+        if (rc == FD_MIRROR_UNUSED)
+            rc = FD_MIRROR_UNREACHABLE;
+        out->attempts[out->attempts_count].mirror_index = mi;
+        out->attempts[out->attempts_count].outcome = rc;
+        out->attempts_count++;
+        if (rc == FD_MIRROR_OK) {
+            out->accepted = true;
+            out->chosen_mirror = mi;
+            out->body_len = got_len;
+            return true;
+        }
+        memset(buf, 0, cap);
+    }
+    return false;
+}

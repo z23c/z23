@@ -1042,12 +1042,208 @@ static int case_platform_index_refusals(void)
     return failures;
 }
 
+static void mirror_mock_hash(const uint8_t *data, size_t len,
+                             char hex_out[FD_HEX_LEN + 1], void *ctx)
+{
+    (void)ctx;
+    uint64_t lane[4] = {
+        0x243f6a8885a308d3ULL, 0x13198a2e03707344ULL,
+        0xa4093822299f31d0ULL, 0x082efa98ec4e6c89ULL,
+    };
+    for (size_t i = 0; i < len; i++) {
+        size_t k = i & 3u;
+        lane[k] ^= (uint64_t)data[i] + 0x9e3779b97f4a7c15ULL + (uint64_t)i;
+        lane[k] *= 0xbf58476d1ce4e5b9ULL;
+        lane[k] ^= lane[k] >> 31;
+    }
+    (void)snprintf(hex_out, FD_HEX_LEN + 1u, "%016llx%016llx%016llx%016llx",
+                   (unsigned long long)lane[0], (unsigned long long)lane[1],
+                   (unsigned long long)lane[2], (unsigned long long)lane[3]);
+}
+
+struct mirror_mock_slot {
+    const char *url;
+    enum fd_mirror_outcome rc;
+    const uint8_t *body;
+    size_t body_len;
+};
+
+struct mirror_mock_ctx {
+    struct mirror_mock_slot slots[2];
+    const char *want_rel_path;
+};
+
+static enum fd_mirror_outcome mirror_mock_fetch(
+    const char *mirror_url, const char *rel_path,
+    uint8_t *buf, size_t cap, size_t *out_len, void *ctx)
+{
+    const struct mirror_mock_ctx *m = (const struct mirror_mock_ctx *)ctx;
+    if (!m || !rel_path || strcmp(rel_path, m->want_rel_path) != 0)
+        return FD_MIRROR_UNREACHABLE;
+    for (size_t i = 0; i < 2u; i++) {
+        if (strcmp(mirror_url, m->slots[i].url) != 0)
+            continue;
+        if (m->slots[i].rc != FD_MIRROR_OK)
+            return m->slots[i].rc;
+        if (m->slots[i].body_len > cap)
+            return FD_MIRROR_TOO_LARGE;
+        memcpy(buf, m->slots[i].body, m->slots[i].body_len);
+        *out_len = m->slots[i].body_len;
+        return FD_MIRROR_OK;
+    }
+    return FD_MIRROR_UNREACHABLE;
+}
+
+static int case_mirror_failover_primary_and_tamper(const struct fd_platform_index *idx)
+{
+    int failures = 0;
+    const uint8_t good[] = "z23-win64-bootstrap-image-v1";
+    const uint8_t bad[] = "tampered-longer-bootstrap-payload-bytes-0123456789";
+    char want_hex[FD_HEX_LEN + 1];
+    mirror_mock_hash(good, sizeof(good) - 1u, want_hex, NULL);
+
+    struct mirror_mock_ctx down_ctx = {
+        .slots = {
+            { "https://z23.sh", FD_MIRROR_UNREACHABLE, NULL, 0 },
+            { "https://mirror2.z23.example", FD_MIRROR_OK, good, sizeof(good) - 1u },
+        },
+        .want_rel_path = "bootstrap/windows-x86_64",
+    };
+    uint8_t buf[64];
+    struct fd_mirror_result res;
+    bool ok = fd_pindex_mirror_fetch(idx, 0u, "bootstrap/windows-x86_64", want_hex,
+                                     mirror_mock_fetch, &down_ctx,
+                                     mirror_mock_hash, NULL, buf, sizeof(buf), &res);
+    bool down_ok = ok && res.accepted && res.chosen_mirror == 1u &&
+                   res.attempts_count == 2u &&
+                   res.attempts[0].outcome == FD_MIRROR_UNREACHABLE &&
+                   res.attempts[1].outcome == FD_MIRROR_OK &&
+                   res.body_len == sizeof(good) - 1u &&
+                   memcmp(buf, good, res.body_len) == 0;
+    FD_CHECK("unavailable primary mirror fails over to healthy secondary", down_ok);
+
+    struct mirror_mock_ctx tamper_ctx = {
+        .slots = {
+            { "https://z23.sh", FD_MIRROR_OK, bad, sizeof(bad) - 1u },
+            { "https://mirror2.z23.example", FD_MIRROR_OK, good, sizeof(good) - 1u },
+        },
+        .want_rel_path = "bootstrap/windows-x86_64",
+    };
+    memset(buf, 0xaa, sizeof(buf));
+    ok = fd_pindex_mirror_fetch(idx, 0u, "bootstrap/windows-x86_64", want_hex,
+                                mirror_mock_fetch, &tamper_ctx,
+                                mirror_mock_hash, NULL, buf, sizeof(buf), &res);
+    bool tamper_ok = ok && res.accepted && res.chosen_mirror == 1u &&
+                     res.attempts_count == 2u &&
+                     res.attempts[0].outcome == FD_MIRROR_DIGEST_MISMATCH &&
+                     res.attempts[1].outcome == FD_MIRROR_OK &&
+                     memcmp(buf, good, res.body_len) == 0 &&
+                     buf[res.body_len] == 0u;
+    FD_CHECK("tampered primary is rejected and cleared before secondary succeeds", tamper_ok);
+    return failures;
+}
+
+static int case_mirror_failover_refusals(const struct fd_platform_index *idx)
+{
+    int failures = 0;
+    const uint8_t good[] = "z23-win64-bootstrap-image-v1";
+    const uint8_t bad[] = "wrong-bytes";
+    char want_hex[FD_HEX_LEN + 1];
+    mirror_mock_hash(good, sizeof(good) - 1u, want_hex, NULL);
+
+    struct mirror_mock_ctx fail_ctx = {
+        .slots = {
+            { "https://z23.sh", FD_MIRROR_TOO_LARGE, NULL, 0 },
+            { "https://mirror2.z23.example", FD_MIRROR_OK, bad, sizeof(bad) - 1u },
+        },
+        .want_rel_path = "bootstrap/windows-x86_64",
+    };
+    uint8_t buf[64];
+    memset(buf, 0x55, sizeof(buf));
+    struct fd_mirror_result res;
+    bool ok = fd_pindex_mirror_fetch(idx, 0u, "bootstrap/windows-x86_64", want_hex,
+                                     mirror_mock_fetch, &fail_ctx,
+                                     mirror_mock_hash, NULL, buf, sizeof(buf), &res);
+    bool zeroed = true;
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        if (buf[i] != 0u)
+            zeroed = false;
+    }
+    FD_CHECK("all mirrors failing refuses cleanly and zeroes buffer",
+             !ok && !res.accepted && res.attempts_count == 2u &&
+             res.attempts[0].outcome == FD_MIRROR_TOO_LARGE &&
+             res.attempts[1].outcome == FD_MIRROR_DIGEST_MISMATCH && zeroed);
+
+    static const char zero_hex[FD_HEX_LEN + 1] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    FD_CHECK("all-zero expected digest is refused before any fetch",
+             !fd_pindex_mirror_fetch(idx, 0u, "bootstrap/windows-x86_64", zero_hex,
+                                      mirror_mock_fetch, &fail_ctx,
+                                      mirror_mock_hash, NULL, buf, sizeof(buf), &res) &&
+             res.attempts_count == 0u);
+    return failures;
+}
+
+static uint64_t mirror_find_flipped_seed(const struct fd_platform_index *idx)
+{
+    size_t order[FD_PINDEX_MAX_MIRRORS];
+    for (uint64_t s = 1u; s < 64u; s++) {
+        size_t n = fd_pindex_mirror_order(idx, s, order);
+        if (n == 2u && order[0] == 1u && order[1] == 0u)
+            return s;
+    }
+    return 0u;
+}
+
+static int case_mirror_failover_interchangeable(const struct fd_platform_index *idx)
+{
+    int failures = 0;
+    const uint8_t good[] = "z23-win64-bootstrap-image-v1";
+    char want_hex[FD_HEX_LEN + 1];
+    mirror_mock_hash(good, sizeof(good) - 1u, want_hex, NULL);
+
+    uint64_t seed_b = mirror_find_flipped_seed(idx);
+    FD_CHECK("deterministic seed shuffle selects alternate primary mirror",
+             seed_b != 0u);
+
+    struct mirror_mock_ctx both_ctx = {
+        .slots = {
+            { "https://z23.sh", FD_MIRROR_OK, good, sizeof(good) - 1u },
+            { "https://mirror2.z23.example", FD_MIRROR_OK, good, sizeof(good) - 1u },
+        },
+        .want_rel_path = "bootstrap/windows-x86_64",
+    };
+    uint8_t buf_a[64], buf_b[64];
+    struct fd_mirror_result res_a, res_b;
+    bool ok_a = fd_pindex_mirror_fetch(idx, 0u, "bootstrap/windows-x86_64", want_hex,
+                                       mirror_mock_fetch, &both_ctx,
+                                       mirror_mock_hash, NULL, buf_a, sizeof(buf_a), &res_a);
+    bool ok_b = fd_pindex_mirror_fetch(idx, seed_b, "bootstrap/windows-x86_64", want_hex,
+                                       mirror_mock_fetch, &both_ctx,
+                                       mirror_mock_hash, NULL, buf_b, sizeof(buf_b), &res_b);
+    bool mirrors_differ = ok_a && ok_b && res_a.accepted && res_b.accepted &&
+                          res_a.chosen_mirror == 0u && res_b.chosen_mirror == 1u;
+    bool bytes_match = res_a.attempts_count == 1u && res_b.attempts_count == 1u &&
+                       res_a.body_len == res_b.body_len &&
+                       memcmp(buf_a, buf_b, res_a.body_len) == 0;
+    FD_CHECK("unrelated mirrors produce byte-identical accepted artifacts",
+             mirrors_differ && bytes_match);
+    return failures;
+}
+
 static int case_platform_index(void)
 {
     int failures = 0;
     failures += case_platform_index_valid();
     failures += case_platform_index_policy();
     failures += case_platform_index_refusals();
+    struct fd_platform_index idx;
+    enum fd_pindex_err err = FD_PINDEX_OK;
+    if (fd_pindex_parse(k_valid_pindex, sizeof(k_valid_pindex) - 1u, &idx, &err)) {
+        failures += case_mirror_failover_primary_and_tamper(&idx);
+        failures += case_mirror_failover_refusals(&idx);
+        failures += case_mirror_failover_interchangeable(&idx);
+    }
     return failures;
 }
 

@@ -252,4 +252,41 @@ const struct fd_platform_entry *fd_pindex_find_platform(
     const struct fd_platform_index *idx, const char *triple);
 const char *fd_pindex_err_str(enum fd_pindex_err err);
 
+enum fd_mirror_outcome {
+    FD_MIRROR_UNUSED = 0,
+    FD_MIRROR_OK,
+    FD_MIRROR_UNREACHABLE,
+    FD_MIRROR_TOO_LARGE,
+    FD_MIRROR_DIGEST_MISMATCH,
+};
+
+struct fd_mirror_attempt {
+    size_t mirror_index;
+    enum fd_mirror_outcome outcome;
+};
+
+struct fd_mirror_result {
+    bool accepted;
+    size_t chosen_mirror;
+    size_t attempts_count;
+    size_t body_len;
+    struct fd_mirror_attempt attempts[FD_PINDEX_MAX_MIRRORS];
+};
+
+typedef enum fd_mirror_outcome (*fd_mirror_fetch_fn)(
+    const char *mirror_url, const char *rel_path,
+    uint8_t *buf, size_t cap, size_t *out_len, void *ctx);
+
+typedef void (*fd_mirror_sha256_fn)(
+    const uint8_t *data, size_t len, char hex_out[FD_HEX_LEN + 1], void *ctx);
+
+size_t fd_pindex_mirror_order(const struct fd_platform_index *idx, uint64_t seed,
+                              size_t order[FD_PINDEX_MAX_MIRRORS]);
+bool fd_pindex_mirror_fetch(const struct fd_platform_index *idx, uint64_t seed,
+                            const char *rel_path, const char *expected_sha256,
+                            fd_mirror_fetch_fn fetch_fn, void *fetch_ctx,
+                            fd_mirror_sha256_fn hash_fn, void *hash_ctx,
+                            uint8_t *buf, size_t cap,
+                            struct fd_mirror_result *out);
+
 #endif /* ZCL_INSTALL_FRONT_DOOR_H */
