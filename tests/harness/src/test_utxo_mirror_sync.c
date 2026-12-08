@@ -2832,6 +2832,39 @@ static int ums_test_tick_env(void)
 }
 
 int test_utxo_mirror_sync(void);
+static void ums_capture_writer_cache_hook(sqlite3 *db, void *ctx)
+{
+    int64_t *out = ctx;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA cache_size;", -1, &st, NULL) != SQLITE_OK)
+        return;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        *out = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+}
+
+static int ums_test_writer_bulk_cache_size(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, "writer_bulk_cache");
+    UMS_CHECK("writer cache: fixture opens", fx.ok);
+    if (!fx.ok) {
+        ums_fx_close(&fx);
+        return 1;
+    }
+    int64_t observed_cache = 0;
+    utxo_mirror_sync_test_set_writer_hook(ums_capture_writer_cache_hook,
+                                          &observed_cache);
+    UMS_CHECK("writer cache: rebuild succeeds",
+              utxo_mirror_sync_run_once(&fx.svc) == 2);
+    utxo_mirror_sync_test_set_writer_hook(NULL, NULL);
+    UMS_CHECK("writer cache: private rebuild writer uses >= 64 MiB transient cache",
+              observed_cache <= -65536);
+    ums_fx_close(&fx);
+    return failures;
+}
+
 int test_utxo_mirror_sync(void)
 {
     printf("\n=== utxo_mirror_sync tests ===\n");
@@ -2907,6 +2940,7 @@ int test_utxo_mirror_sync(void)
     failures += ums_test_rebuild_now();
     failures += ums_test_containment_suite();
     failures += ums_test_growth_resync();
+    failures += ums_test_writer_bulk_cache_size();
     node_db_close(&ndb);
     test_cleanup_tmpdir(dir);
     return failures;

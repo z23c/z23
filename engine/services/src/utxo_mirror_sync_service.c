@@ -592,6 +592,9 @@ static int mirror_source_open(struct mirror_source *s, bool operator_repair,
         LOG_RETURN(UTXO_MIRROR_REBUILD_ERROR, "utxo_mirror",
                    "rebuild: could not open the progress store snapshot reader");
     sqlite3_busy_timeout(s->db, 5000);
+    /* Transient 64 MiB read cache for the full coins snapshot scan; freed
+     * immediately on mirror_source_close() with zero steady-state RSS cost. */
+    (void)sqlite3_exec(s->db, "PRAGMA cache_size=-65536;", NULL, NULL, NULL);
     /* ONE read snapshot for the frontier AND the scan (frontier read first so
      * WAL pins the snapshot there). */
     int rc = mirror_snapshot_begin(s->db, &s->frontier, operator_repair,
@@ -652,6 +655,11 @@ static int mirror_writer_open(struct mirror_writer *w, const char *path)
         LOG_RETURN(UTXO_MIRROR_REBUILD_ERROR, "utxo_mirror",
                    "rebuild: private node.db writer open failed");
     sqlite3_busy_timeout(w->db.db, MIRROR_WRITER_BUSY_MS);
+    /* Transient 128 MiB page cache for the private rebuild writer (freed on
+     * mirror_writer_close()). Without this, node_db_open_existing_runtime()'s
+     * 2 MiB default cache thrashes ~1.34M UTXO + secondary-index inserts for
+     * ~19s under BEGIN IMMEDIATE. */
+    (void)node_db_exec(&w->db, "PRAGMA cache_size=-131072;");
 #ifdef ZCL_TESTING
     if (g_mirror_writer_hook)
         g_mirror_writer_hook(w->db.db, g_mirror_writer_hook_ctx);
