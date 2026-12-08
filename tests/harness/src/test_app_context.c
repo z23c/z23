@@ -1343,6 +1343,44 @@ static int appctx_par_env_honored(void)
     return failures;
 }
 
+static int appctx_light_profile_from_config(void)
+{
+    int failures = 0;
+    struct app_context ctx;
+    bool show_metrics = false;
+    char *plain[] = { "z23" };
+
+    /* Config-loaded profile=light and par=2 (in args table via SetArgDefault)
+     * must activate ZCL_RUNTIME_LIGHT and apply all light-profile defaults. */
+    appctx_env_clear();
+    ParseParameters(1, (const char *const *)plain);
+    (void)SetArgDefault("-profile", "light");
+    (void)SetArgDefault("-par", "2");
+    app_context_defaults(&ctx);
+    bool conf_ok = args_parse_node_options(1, plain, &ctx, &show_metrics) == -1 &&
+        ctx.runtime_profile == ZCL_RUNTIME_LIGHT &&
+        ctx.no_bg_validation && ctx.no_portmap &&
+        ctx.par_workers == 2 &&
+        appctx_env_is("ZCL_BODY_HISTORY_BACKFILL_MODE", "off") &&
+        appctx_env_is("ZCL_PV_WORKERS", "2") &&
+        !boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("profile=light and par=2 from config apply lightweight defaults",
+                 conf_ok);
+
+    /* Explicit argv -profile=full must still override config profile=light. */
+    appctx_env_clear();
+    char *override[] = { "z23", "-profile=full" };
+    ParseParameters(2, (const char *const *)override);
+    (void)SetArgDefault("-profile", "light");
+    app_context_defaults(&ctx);
+    bool ov_ok = args_parse_node_options(2, override, &ctx, &show_metrics) == -1 &&
+        ctx.runtime_profile == ZCL_RUNTIME_FULL &&
+        boot_profile_has_explorer(&ctx);
+    APPCTX_CHECK("explicit argv -profile=full overrides config profile=light",
+                 ov_ok);
+    return failures;
+}
+
 static int test_runtime_profile_light_argv(void)
 {
     struct appctx_env_save keep;
@@ -1353,6 +1391,7 @@ static int test_runtime_profile_light_argv(void)
     failures += appctx_plain_boot_keeps_indexes();
     failures += appctx_light_explicit_flags_win();
     failures += appctx_noexplorer_gates_predicates();
+    failures += appctx_light_profile_from_config();
     appctx_env_restore(&keep);
 
     char *clear[] = { "z23" };

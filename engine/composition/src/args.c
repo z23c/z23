@@ -498,6 +498,8 @@ struct args_arm_state {
     struct app_context *ctx;
     bool *show_metrics;
     char **argv;              /* argv[0] only, for print_usage() */
+    bool profile_from_argv;
+    bool par_from_argv;
 };
 
 static int args_arm_core_identity(const char *arg,
@@ -621,8 +623,10 @@ static int args_arm_mining_build(const char *arg,
     struct app_context *ctx = st->ctx;
     if (strncmp(arg, "-mineraddress=", 14) == 0) ctx->miner_address = arg+14;
     else if (strncmp(arg, "-genproclimit=", 14) == 0) ctx->gen_threads = atoi(arg+14);
-    else if (strncmp(arg, "-par=", 5) == 0)
+    else if (strncmp(arg, "-par=", 5) == 0) {
         ctx->par_workers = args_parse_par_workers(arg + 5);
+        st->par_from_argv = true;
+    }
     else if (strncmp(arg, "-snapshot=", 10) == 0) ctx->snapshot_dir = arg+10;
     else return ARGS_ARM_NOMATCH;
     return ARGS_ARM_TAKEN;
@@ -913,6 +917,7 @@ static int args_arm_profile_lane(const char *arg,
                               app_runtime_profile_accepted_csv());
             return 1;
         }
+        st->profile_from_argv = true;
     }
     else if (strncmp(arg, "-operator-lane=", 15) == 0) {
         if (!app_operator_lane_parse(arg + 15,
@@ -1345,10 +1350,37 @@ static int args_resolve_private_listeners(struct app_context *ctx)
     return 0;
 }
 
+static int args_apply_profile_par_config(const struct args_arm_state *st)
+{
+    struct app_context *ctx = st->ctx;
+    if (!st->profile_from_argv) {
+        const char *prof = GetArg("-profile", NULL);
+        if (prof && prof[0] &&
+            !app_runtime_profile_parse(prof, &ctx->runtime_profile)) {
+            boot_error_report(BOOT_ERROR_FATAL,
+                              "BOOT_UNKNOWN_RUNTIME_PROFILE", "config",
+                              "profile= in config names a runtime profile "
+                              "this binary does not have",
+                              NULL, 0, "given=%s accepted=%s",
+                              prof, app_runtime_profile_accepted_csv());
+            return 1;
+        }
+    }
+    if (!st->par_from_argv) {
+        const char *par = GetArg("-par", NULL);
+        if (par && par[0])
+            ctx->par_workers = args_parse_par_workers(par);
+    }
+    return 0;
+}
+
 /* Applies the defaults that depend on the whole argv and runs every
  * fail-closed admission check. Returns 0 to continue booting, 1 on a refusal. */
-static int args_admit_options(struct app_context *ctx)
+static int args_admit_options(const struct args_arm_state *st)
 {
+    struct app_context *ctx = st->ctx;
+    if (args_apply_profile_par_config(st) != 0)
+        return 1;
     /* Post-loop so argv order never matters: -profile=light defaults are
      * skipped by any explicit flag/env (app_context.c folds each knob),
      * and -par=N hands its clamped worker count to the pool knobs. */
@@ -1393,7 +1425,7 @@ static int args_admit_options(struct app_context *ctx)
 int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
                             bool *show_metrics)
 {
-    struct args_arm_state st = { ctx, show_metrics, argv };
+    struct args_arm_state st = { ctx, show_metrics, argv, false, false };
     if (args_network_begin(ctx)) return 1;
     if (args_apply_research_defaults(ctx)) return 1;
     args_apply_buildworker_config(argc, argv, ctx);
@@ -1428,7 +1460,7 @@ int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
 #undef Z23_FLAG
     if (args_wallet_conf_policy(ctx))
         return 1;
-    if (args_admit_options(ctx) != 0)
+    if (args_admit_options(&st) != 0)
         return 1;
 
     return -1; /* parsed OK — caller continues booting */
