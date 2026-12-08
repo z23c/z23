@@ -23,6 +23,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	consensus_install_refusal \
 	consensus_state_install_runtime_refusal \
 	consensus_state_publication_cas_refusal \
+	contrib_v3_windows \
 	database_lifetime \
 	datadir_privacy \
 	dev_agent_claim \
@@ -243,6 +244,29 @@ ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_LIBS := \
 ZCL_WINDOWS_ACCEPTANCE_consensus_state_publication_cas_refusal_FLAGS := \
 	-DZCL_TESTING
 ZCL_WINDOWS_ACCEPTANCE_consensus_state_publication_cas_refusal_LIBS := \
+	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+
+# RFC v3 volunteer catalog, policy compile, next-10 rank, Task Scheduler
+# XML, and the 74-column impact receipt, linked as one static exe.
+ZCL_WINDOWS_ACCEPTANCE_contrib_v3_windows_SOURCES := \
+	platform/modules/platform/tests/contrib_v3_windows_windows_acceptance.c \
+	tools/command/native_contrib_mission_catalog.c \
+	tools/command/native_contrib_policy_rank.c \
+	tools/command/native_contrib_policy_sim.c \
+	tools/command/native_contrib_roi_freshness.c \
+	tools/command/native_contrib_init_wintask.c \
+	tools/command/native_contrib_receipt.c \
+	tools/command/cli_render_contrib_ux_extra.c \
+	tools/command/cli_render_contrib_ux.c \
+	tools/command/cli_render_fallback.c \
+	platform/modules/json/src/json.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_contrib_v3_windows_FLAGS := \
+	-Itools -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_contrib_v3_windows_LIBS := \
+	-Wl,--gc-sections -Wl,--exclude-all-symbols \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 ZCL_WINDOWS_ACCEPTANCE_database_lifetime_SOURCES := \
