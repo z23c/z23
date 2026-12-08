@@ -43,13 +43,13 @@ static HANDLE g_datadir_handle = INVALID_HANDLE_VALUE;
 static struct platform_private_file g_pidfile;
 static bool g_pidfile_initialized;
 
-bool boot_datadir_lock_acquire(const char *datadir)
+static bool win_datadir_argument_refused(const char *datadir)
 {
     if (!datadir || !datadir[0]) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_UNSET", BDL_PHASE,
                           "no data directory was resolved", NULL, 0,
                           "datadir=%s", datadir ? "(empty string)" : "(null)");
-        return false;
+        return true;
     }
     if (g_datadir_handle != INVALID_HANDLE_VALUE) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCK_REENTERED",
@@ -57,8 +57,31 @@ bool boot_datadir_lock_acquire(const char *datadir)
                           "this process already holds a datadir lock", NULL, 0,
                           "datadir=%s pid=%lu", datadir,
                           (unsigned long)GetCurrentProcessId());
-        return false;
+        return true;
     }
+    return false;
+}
+
+static bool win_pidfile_open_failed(int n, size_t cap, const char *pidpath)
+{
+    return n <= 0 || (size_t)n >= cap ||
+        !platform_private_file_open_locked_create(pidpath, &g_pidfile);
+}
+
+static bool win_pid_record_failed(HANDLE directory, int length,
+                                  const char *text, size_t cap)
+{
+    return length <= 0 || (size_t)length >= cap ||
+        !platform_private_file_truncate(&g_pidfile, 0) ||
+        !platform_private_file_write_at(&g_pidfile, text, (size_t)length, 0) ||
+        !platform_private_file_flush(&g_pidfile) ||
+        !FlushFileBuffers(directory);
+}
+
+static bool boot_datadir_lock_acquire_platform(const char *datadir)
+{
+    if (win_datadir_argument_refused(datadir))
+        return false;
 
     uintptr_t directory_native = (uintptr_t)INVALID_HANDLE_VALUE;
     if (!platform_private_directory_open_validated(datadir,
@@ -75,8 +98,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
     int n = snprintf(pidpath, sizeof(pidpath), "%s/%s", datadir, BDL_PIDFILE);
     platform_private_file_init(&g_pidfile);
     g_pidfile_initialized = true;
-    if (n <= 0 || (size_t)n >= sizeof(pidpath) ||
-        !platform_private_file_open_locked_create(pidpath, &g_pidfile)) {
+    if (win_pidfile_open_failed(n, sizeof(pidpath), pidpath)) {
         DWORD lock_err = GetLastError();
         platform_private_file_close(&g_pidfile);
         g_pidfile_initialized = false;
@@ -91,11 +113,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
     char text[32];
     int length = snprintf(text, sizeof(text), "%lu\n",
                           (unsigned long)GetCurrentProcessId());
-    if (length <= 0 || (size_t)length >= sizeof(text) ||
-        !platform_private_file_truncate(&g_pidfile, 0) ||
-        !platform_private_file_write_at(&g_pidfile, text, (size_t)length, 0) ||
-        !platform_private_file_flush(&g_pidfile) ||
-        !FlushFileBuffers(directory)) {
+    if (win_pid_record_failed(directory, length, text, sizeof(text))) {
         platform_private_file_close(&g_pidfile);
         g_pidfile_initialized = false;
         platform_private_directory_close(directory_native);
@@ -452,7 +470,7 @@ static int persist_pidfile_record(int fd, int dir_fd)
     return 0;
 }
 
-bool boot_datadir_lock_acquire(const char *datadir)
+static bool posix_datadir_argument_refused(const char *datadir)
 {
     if (!datadir || !*datadir) {
         const struct boot_error_next next[] = {
@@ -466,7 +484,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
                           "single-writer lock cannot be taken",
                           next, 1, "datadir=%s",
                           datadir ? "(empty string)" : "(null)");
-        return false;
+        return true;
     }
     if (g_pidfile_fd >= 0) {
         /* No next[]: this is an internal ordering violation, not an operator
@@ -478,8 +496,25 @@ bool boot_datadir_lock_acquire(const char *datadir)
                           "second call would leak the first descriptor",
                           NULL, 0, "datadir=%s held_fd=%d pid=%ld",
                           datadir, g_pidfile_fd, (long)getpid());
-        return false;
+        return true;
     }
+    return false;
+}
+
+static bool posix_pidfile_private(int stat_rc, const struct stat *st)
+{
+    return stat_rc == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1;
+}
+
+static bool posix_dir_identity(int dir_fd, struct stat *dir_stat)
+{
+    return fstat(dir_fd, dir_stat) == 0 && S_ISDIR(dir_stat->st_mode);
+}
+
+static bool boot_datadir_lock_acquire_platform(const char *datadir)
+{
+    if (posix_datadir_argument_refused(datadir))
+        return false;
 
     int dir_fd = open(datadir,
                       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -500,7 +535,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
 
     struct stat st;
     int stat_rc = fstat(fd, &st);
-    if (stat_rc != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+    if (!posix_pidfile_private(stat_rc, &st)) {
         report_pidfile_not_private(datadir, stat_rc, &st, fd, dir_fd);
         return false;
     }
@@ -536,7 +571,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
     }
 
     struct stat dir_stat;
-    if (fstat(dir_fd, &dir_stat) != 0 || !S_ISDIR(dir_stat.st_mode)) {
+    if (!posix_dir_identity(dir_fd, &dir_stat)) {
         int saved = errno;
         (void)flock(fd, LOCK_UN); close(fd); close(dir_fd);
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_IDENTITY_FAILED",
@@ -594,18 +629,36 @@ void boot_datadir_lock_release(void)
 
 #endif
 
+bool boot_datadir_lock_acquire(const char *datadir)
+{
+    return boot_datadir_lock_acquire_platform(datadir);
+}
+
+#if !defined(_WIN32)
+static bool lock_directory_matches(int directory_fd, struct stat *dir)
+{
+    return directory_fd >= 0 && g_pidfile_fd >= 0 && g_lock_owner == getpid() &&
+        fstat(directory_fd, dir) == 0 && S_ISDIR(dir->st_mode) &&
+        dir->st_dev == g_directory_device && dir->st_ino == g_directory_inode;
+}
+
+static bool lock_pidfile_matches(int directory_fd)
+{
+    struct stat held, named;
+    return fstat(g_pidfile_fd, &held) == 0 && S_ISREG(held.st_mode) &&
+        held.st_nlink == 1 &&
+        fstatat(directory_fd, BDL_PIDFILE, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+}
+#endif
+
 bool boot_datadir_lock_matches_fd(int directory_fd)
 {
 #if defined(_WIN32)
     (void)directory_fd; return false;
 #else
-    struct stat dir, held, named;
-    return directory_fd >= 0 && g_pidfile_fd >= 0 && g_lock_owner == getpid() &&
-           fstat(directory_fd, &dir) == 0 && S_ISDIR(dir.st_mode) &&
-           dir.st_dev == g_directory_device && dir.st_ino == g_directory_inode &&
-           fstat(g_pidfile_fd, &held) == 0 && S_ISREG(held.st_mode) &&
-           held.st_nlink == 1 &&
-           fstatat(directory_fd, BDL_PIDFILE, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-           named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+    struct stat dir;
+    return lock_directory_matches(directory_fd, &dir) &&
+        lock_pidfile_matches(directory_fd);
 #endif
 }

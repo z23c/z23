@@ -31,27 +31,68 @@ const char *vcs_zcode_work_output_result_string(
     return "unknown";
 }
 
+static bool work_output_put_refused(
+    struct vcs_package_store *store, const uint8_t action_root[32],
+    const uint8_t *bytes, const uint8_t package_root[32])
+{
+    return !store || !action_root || !bytes || !package_root;
+}
+
+static bool work_output_put_over_limit(size_t len)
+{
+    return (uint64_t)len + 32u > VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES;
+}
+
+static bool work_output_put_manifest(
+    struct vcs_package_manifest *manifest, const uint8_t action_root[32],
+    const uint8_t *bytes, size_t len, uint8_t package_root[32],
+    uint8_t **wire, size_t *wire_len)
+{
+    return vcs_package_content_add_file(
+            manifest, VCS_ZCODE_WORK_OUTPUT_ACTION_PATH,
+            VCS_PACKAGE_MODE_FILE, action_root, 32) &&
+        vcs_package_content_add_file(
+            manifest, VCS_ZCODE_WORK_OUTPUT_BYTES_PATH,
+            VCS_PACKAGE_MODE_FILE, bytes, len) &&
+        vcs_package_manifest_root(manifest, package_root) &&
+        vcs_package_manifest_serialize(manifest, wire, wire_len);
+}
+
+static bool work_output_put_admitted(
+    enum vcs_package_store_result stored, const uint8_t admitted[32],
+    const uint8_t package_root[32])
+{
+    return stored == VCS_PACKAGE_STORE_OK &&
+        memcmp(admitted, package_root, 32) == 0;
+}
+
+static bool work_output_put_bytes(
+    struct vcs_package_store *store, const uint8_t package_root[32],
+    const uint8_t action_root[32], const uint8_t *bytes, size_t len)
+{
+    return vcs_package_content_put_file(
+            store, package_root, VCS_ZCODE_WORK_OUTPUT_ACTION_PATH,
+            action_root, 32) == VCS_PACKAGE_STORE_OK &&
+        vcs_package_content_put_file(
+            store, package_root, VCS_ZCODE_WORK_OUTPUT_BYTES_PATH,
+            bytes, len) == VCS_PACKAGE_STORE_OK;
+}
+
 enum vcs_zcode_work_output_result vcs_zcode_work_output_put(
     struct vcs_package_store *store, const uint8_t action_root[32],
     const uint8_t *bytes, size_t len, uint8_t package_root[32])
 {
-    if (!store || !action_root || !bytes || !package_root)
+    if (work_output_put_refused(store, action_root, bytes, package_root))
         return VCS_ZCODE_WORK_OUTPUT_NULL;
     if (len == 0) return VCS_ZCODE_WORK_OUTPUT_EMPTY;
-    if ((uint64_t)len + 32u > VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES)
+    if (work_output_put_over_limit(len))
         return VCS_ZCODE_WORK_OUTPUT_LIMIT;
     struct vcs_package_manifest manifest;
     vcs_package_manifest_init(&manifest);
-    bool built = vcs_package_content_add_file(
-            &manifest, VCS_ZCODE_WORK_OUTPUT_ACTION_PATH,
-            VCS_PACKAGE_MODE_FILE, action_root, 32) &&
-        vcs_package_content_add_file(
-            &manifest, VCS_ZCODE_WORK_OUTPUT_BYTES_PATH,
-            VCS_PACKAGE_MODE_FILE, bytes, len);
     uint8_t *wire = NULL;
     size_t wire_len = 0;
-    built = built && vcs_package_manifest_root(&manifest, package_root) &&
-        vcs_package_manifest_serialize(&manifest, &wire, &wire_len);
+    bool built = work_output_put_manifest(
+        &manifest, action_root, bytes, len, package_root, &wire, &wire_len);
     vcs_package_manifest_free(&manifest);
     if (!built) {
         free(wire);
@@ -61,15 +102,8 @@ enum vcs_zcode_work_output_result vcs_zcode_work_output_put(
     enum vcs_package_store_result stored = vcs_package_store_put_manifest(
         store, wire, wire_len, admitted);
     free(wire);
-    if (stored != VCS_PACKAGE_STORE_OK ||
-        memcmp(admitted, package_root, 32) != 0)
-        return VCS_ZCODE_WORK_OUTPUT_STORE;
-    if (vcs_package_content_put_file(
-            store, package_root, VCS_ZCODE_WORK_OUTPUT_ACTION_PATH,
-            action_root, 32) != VCS_PACKAGE_STORE_OK ||
-        vcs_package_content_put_file(
-            store, package_root, VCS_ZCODE_WORK_OUTPUT_BYTES_PATH,
-            bytes, len) != VCS_PACKAGE_STORE_OK)
+    if (!work_output_put_admitted(stored, admitted, package_root) ||
+        !work_output_put_bytes(store, package_root, action_root, bytes, len))
         return VCS_ZCODE_WORK_OUTPUT_STORE;
     return VCS_ZCODE_WORK_OUTPUT_OK;
 }

@@ -57,15 +57,21 @@ vcs_zcode_patronage_simulation_plan_root(
     return VCS_ZCODE_PATRONAGE_FUNDING_OK;
 }
 
+static bool funding_shape_ok(
+    const struct vcs_zcode_patronage_funding_v1 *funding)
+{
+    return funding->schema_version == VCS_ZCODE_PATRONAGE_FUNDING_VERSION &&
+        funding->funding_kind ==
+            VCS_ZCODE_PATRONAGE_FUNDING_FULLY_SIMULATED &&
+        funding->flags == (VCS_ZCODE_PATRONAGE_FUNDING_NO_LIVE_FUNDS |
+                           VCS_ZCODE_PATRONAGE_FUNDING_NO_TRANSACTION_BYTES);
+}
+
 static enum vcs_zcode_patronage_funding_error funding_fields(
     const struct vcs_zcode_patronage_funding_v1 *funding, bool signed_wire)
 {
     if (!funding) return VCS_ZCODE_PATRONAGE_FUNDING_NULL;
-    if (funding->schema_version != VCS_ZCODE_PATRONAGE_FUNDING_VERSION ||
-        funding->funding_kind !=
-            VCS_ZCODE_PATRONAGE_FUNDING_FULLY_SIMULATED ||
-        funding->flags != (VCS_ZCODE_PATRONAGE_FUNDING_NO_LIVE_FUNDS |
-                           VCS_ZCODE_PATRONAGE_FUNDING_NO_TRANSACTION_BYTES))
+    if (!funding_shape_ok(funding))
         return VCS_ZCODE_PATRONAGE_FUNDING_SHAPE;
     const uint8_t *roots[] = {
         funding->network_genesis_root, funding->patronage_intent_root,
@@ -97,7 +103,7 @@ vcs_zcode_patronage_funding_validate(
     return funding_fields(funding, true);
 }
 
-static bool funding_write_fields(
+static bool funding_write_prefix(
     struct zcl_codec_writer *writer,
     const struct vcs_zcode_patronage_funding_v1 *funding)
 {
@@ -107,14 +113,42 @@ static bool funding_write_fields(
         zcl_codec_write_u8(writer, funding->flags) &&
         zcl_codec_write_u32le(writer, 0) &&
         zcl_codec_write_bytes(writer, funding->network_genesis_root, 32) &&
-        zcl_codec_write_bytes(writer, funding->patronage_intent_root, 32) &&
-        zcl_codec_write_bytes(writer, funding->simulation_plan_root, 32) &&
+        zcl_codec_write_bytes(writer, funding->patronage_intent_root, 32);
+}
+
+static bool funding_write_plan(
+    struct zcl_codec_writer *writer,
+    const struct vcs_zcode_patronage_funding_v1 *funding)
+{
+    return zcl_codec_write_bytes(writer, funding->simulation_plan_root, 32) &&
         zcl_codec_write_bytes(writer,
-            funding->funder_contributor_binding_root, 32) &&
-        zcl_codec_write_bytes(writer, funding->funder_zid_pubkey, 32) &&
-        zcl_codec_write_u64le(writer, funding->amount_atoms) &&
-        zcl_codec_write_i64le(writer, funding->created_unix) &&
+            funding->funder_contributor_binding_root, 32);
+}
+
+static bool funding_write_payer(
+    struct zcl_codec_writer *writer,
+    const struct vcs_zcode_patronage_funding_v1 *funding)
+{
+    return zcl_codec_write_bytes(writer, funding->funder_zid_pubkey, 32) &&
+        zcl_codec_write_u64le(writer, funding->amount_atoms);
+}
+
+static bool funding_write_clock(
+    struct zcl_codec_writer *writer,
+    const struct vcs_zcode_patronage_funding_v1 *funding)
+{
+    return zcl_codec_write_i64le(writer, funding->created_unix) &&
         zcl_codec_write_u64le(writer, funding->sequence);
+}
+
+static bool funding_write_fields(
+    struct zcl_codec_writer *writer,
+    const struct vcs_zcode_patronage_funding_v1 *funding)
+{
+    return funding_write_prefix(writer, funding) &&
+        funding_write_plan(writer, funding) &&
+        funding_write_payer(writer, funding) &&
+        funding_write_clock(writer, funding);
 }
 
 static enum vcs_zcode_patronage_funding_error funding_body(
@@ -166,7 +200,7 @@ vcs_zcode_patronage_funding_serialize(
     return error;
 }
 
-static bool funding_read_fields(
+static bool funding_read_prefix(
     struct zcl_codec_reader *reader,
     struct vcs_zcode_patronage_funding_v1 *out,
     uint8_t magic[8], uint32_t *reserved)
@@ -175,18 +209,54 @@ static bool funding_read_fields(
         zcl_codec_read_u16le(reader, &out->schema_version) &&
         zcl_codec_read_u8(reader, &out->funding_kind) &&
         zcl_codec_read_u8(reader, &out->flags) &&
-        zcl_codec_read_u32le(reader, reserved) &&
-        zcl_codec_read_bytes(reader, out->network_genesis_root, 32) &&
-        zcl_codec_read_bytes(reader, out->patronage_intent_root, 32) &&
-        zcl_codec_read_bytes(reader, out->simulation_plan_root, 32) &&
+        zcl_codec_read_u32le(reader, reserved);
+}
+
+static bool funding_read_intent(
+    struct zcl_codec_reader *reader,
+    struct vcs_zcode_patronage_funding_v1 *out)
+{
+    return zcl_codec_read_bytes(reader, out->network_genesis_root, 32) &&
+        zcl_codec_read_bytes(reader, out->patronage_intent_root, 32);
+}
+
+static bool funding_read_plan(
+    struct zcl_codec_reader *reader,
+    struct vcs_zcode_patronage_funding_v1 *out)
+{
+    return zcl_codec_read_bytes(reader, out->simulation_plan_root, 32) &&
         zcl_codec_read_bytes(reader,
-            out->funder_contributor_binding_root, 32) &&
-        zcl_codec_read_bytes(reader, out->funder_zid_pubkey, 32) &&
-        zcl_codec_read_u64le(reader, &out->amount_atoms) &&
+            out->funder_contributor_binding_root, 32);
+}
+
+static bool funding_read_payer(
+    struct zcl_codec_reader *reader,
+    struct vcs_zcode_patronage_funding_v1 *out)
+{
+    return zcl_codec_read_bytes(reader, out->funder_zid_pubkey, 32);
+}
+
+static bool funding_read_tail(
+    struct zcl_codec_reader *reader,
+    struct vcs_zcode_patronage_funding_v1 *out)
+{
+    return zcl_codec_read_u64le(reader, &out->amount_atoms) &&
         zcl_codec_read_i64le(reader, &out->created_unix) &&
         zcl_codec_read_u64le(reader, &out->sequence) &&
         zcl_codec_read_bytes(reader, out->signature, 64) &&
         zcl_codec_reader_finish(reader);
+}
+
+static bool funding_read_fields(
+    struct zcl_codec_reader *reader,
+    struct vcs_zcode_patronage_funding_v1 *out,
+    uint8_t magic[8], uint32_t *reserved)
+{
+    return funding_read_prefix(reader, out, magic, reserved) &&
+        funding_read_intent(reader, out) &&
+        funding_read_plan(reader, out) &&
+        funding_read_payer(reader, out) &&
+        funding_read_tail(reader, out);
 }
 
 enum vcs_zcode_patronage_funding_error vcs_zcode_patronage_funding_parse(

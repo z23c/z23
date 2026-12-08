@@ -24,11 +24,16 @@ static void portfwd_init(struct portfwd_fixture *f)
     *f = (struct portfwd_fixture){.left = {-1, -1}, .right = {-1, -1}};
 }
 
-static void portfwd_cleanup(struct portfwd_fixture *f)
+static void portfwd_free_endpoints(struct portfwd_fixture *f)
 {
     if (f->a && f->b && f->a->peer && !f->a->dead) close_pair(f->a);
     else if (f->a && !f->a->peer && !f->a->dead) { free(f->a); free(f->b); }
     else if (!f->a || !f->b) { free(f->a); free(f->b); }
+}
+
+static void portfwd_cleanup(struct portfwd_fixture *f)
+{
+    portfwd_free_endpoints(f);
     drain_free_list();
     for (int i = 0; i < 2; i++) {
         if (f->left[i] >= 0) close(f->left[i]);
@@ -65,6 +70,12 @@ static int portfwd_pump(int timeout)
 
 #ifdef PORTFWD_MANAGED_INTEREST
 /* Hold upstream completion until after the client request and EOF are read. */
+static bool portfwd_request_held(const struct endpoint *a, const struct endpoint *b)
+{
+    return !a->dead && a->read_eof && b->buf_len == 3 && !b->write_shutdown &&
+        b->connecting;
+}
+
 static bool portfwd_order_exchange(struct portfwd_fixture *f)
 {
     struct endpoint *a = f->a, *b = f->b;
@@ -73,7 +84,7 @@ static bool portfwd_order_exchange(struct portfwd_fixture *f)
     if (write(f->left[0], "abc", 3) != 3 || shutdown(f->left[0], SHUT_WR) < 0)
         return false;
     dispatch_epoll_event(a, EPOLLIN | EPOLLRDHUP);
-    if (a->dead || !a->read_eof || b->buf_len != 3 || b->write_shutdown || !b->connecting)
+    if (!portfwd_request_held(a, b))
         return false;
     dispatch_epoll_event(b, EPOLLOUT);
     if (a->dead || b->connecting || !b->write_shutdown) return false;
@@ -135,14 +146,23 @@ done:
 }
 #endif
 
-static bool portfwd_prepare(struct portfwd_fixture *f)
+static bool portfwd_tune_sockets(struct portfwd_fixture *f)
 {
     int large = 1024 * 1024, small = 4096;
-    if (!portfwd_socketpairs(f)) return false;
-    if (setsockopt(f->left[0], SOL_SOCKET, SO_SNDBUF, &large, sizeof(large)) < 0 ||
-        setsockopt(f->right[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) < 0) return false;
-    f->data = malloc(PORTFWD_SIZE); f->received = malloc(PORTFWD_SIZE);
-    if (!f->data || !f->received || !portfwd_endpoints(f, &f->left[1], &f->right[0]))
+    return setsockopt(f->left[0], SOL_SOCKET, SO_SNDBUF, &large, sizeof(large)) == 0 &&
+        setsockopt(f->right[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0;
+}
+
+static bool portfwd_buffers(struct portfwd_fixture *f)
+{
+    f->data = malloc(PORTFWD_SIZE);
+    f->received = malloc(PORTFWD_SIZE);
+    return f->data && f->received && portfwd_endpoints(f, &f->left[1], &f->right[0]);
+}
+
+static bool portfwd_prepare(struct portfwd_fixture *f)
+{
+    if (!portfwd_socketpairs(f) || !portfwd_tune_sockets(f) || !portfwd_buffers(f))
         return false;
     for (size_t i = 0; i < PORTFWD_SIZE; i++)
         f->data[i] = (unsigned char)(i * 37u + i / 251u);
@@ -173,23 +193,60 @@ static bool portfwd_backpressure(struct portfwd_fixture *f)
     return portfwd_pump(0) == 0;
 }
 
+static ssize_t portfwd_read_chunk(int fd, unsigned char *buf, size_t got,
+                                  size_t cap, unsigned char *extra)
+{
+    if (got < cap) return read(fd, buf + got, cap - got);
+    return read(fd, extra, 1);
+}
+
+static bool portfwd_read_capped(ssize_t n, size_t *got, bool *eof, size_t cap)
+{
+    if (n > 0) {
+        if (*got == cap) return false;
+        *got += (size_t)n;
+        return true;
+    }
+    if (n == 0) { *eof = true; return true; }
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+static bool portfwd_request_complete(const struct portfwd_fixture *f,
+                                     bool eof, size_t got)
+{
+    return eof && got == PORTFWD_SIZE &&
+        !memcmp(f->data, f->received, PORTFWD_SIZE) && !f->a->dead;
+}
+
 static bool portfwd_receive_request(struct portfwd_fixture *f)
 {
     size_t got = 0;
     bool eof = false;
     for (int i = 0; i < 10000 && !eof; i++) {
         unsigned char extra;
-        ssize_t n = read(f->right[1], got < PORTFWD_SIZE ? f->received + got : &extra,
-                         got < PORTFWD_SIZE ? PORTFWD_SIZE - got : 1);
-        if (n > 0) { if (got == PORTFWD_SIZE) return false; got += (size_t)n; }
-        else if (n == 0) eof = true;
-        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+        ssize_t n = portfwd_read_chunk(f->right[1], f->received, got,
+                                       PORTFWD_SIZE, &extra);
+        if (!portfwd_read_capped(n, &got, &eof, PORTFWD_SIZE)) return false;
         if (portfwd_pump(0) < 0) return false;
     }
-    return eof && got == PORTFWD_SIZE && !memcmp(f->data, f->received, PORTFWD_SIZE) && !f->a->dead;
+    return portfwd_request_complete(f, eof, got);
 }
 
 /* A response after seeing request EOF must still cross the reverse path. */
+static bool portfwd_read_soft(ssize_t n, size_t *got, bool *eof)
+{
+    if (n > 0) { *got += (size_t)n; return true; }
+    if (n == 0) { *eof = true; return true; }
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+static bool portfwd_response_done(const struct portfwd_fixture *f,
+                                  bool eof, size_t got)
+{
+    return eof && got == 8 && !memcmp(f->received, "response", 8) &&
+        f->a->dead && f->b->dead;
+}
+
 static bool portfwd_receive_response(struct portfwd_fixture *f)
 {
     size_t got = 0;
@@ -198,12 +255,10 @@ static bool portfwd_receive_response(struct portfwd_fixture *f)
         return false;
     for (int i = 0; i < 10000 && !eof; i++) {
         ssize_t n = read(f->left[0], f->received + got, PORTFWD_SIZE - got);
-        if (n > 0) got += (size_t)n;
-        else if (n == 0) eof = true;
-        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+        if (!portfwd_read_soft(n, &got, &eof)) return false;
         if (portfwd_pump(0) < 0) return false;
     }
-    return eof && got == 8 && !memcmp(f->received, "response", 8) && f->a->dead && f->b->dead;
+    return portfwd_response_done(f, eof, got);
 }
 
 /* Run the real setup script under an isolated HOME and command shims. */
@@ -307,15 +362,18 @@ static bool pf_artifact(struct pf_setup *f, enum pf_case which)
     if (which == PF_DROPIN) return mkdir(f->dropin, 0700) == 0;
     return true;
 }
+static bool pf_configured_kept(const struct pf_setup *f)
+{
+    char override[PATH_MAX];
+    return pf_path(override, sizeof(override), f->dropin, "90-qualified-image.conf") &&
+        pf_same(f->unit, "unit sentinel\n") && pf_mode(f->unit, 0600) &&
+        pf_same(override, "override sentinel\n") && pf_mode(override, 0600) &&
+        pf_same(f->qualified, "qualified sentinel\n") && pf_mode(f->qualified, 0700);
+}
+
 static bool pf_preserved(const struct pf_setup *f, enum pf_case which)
 {
-    if (which == PF_CONFIGURED) {
-        char override[PATH_MAX];
-        return pf_path(override, sizeof(override), f->dropin, "90-qualified-image.conf") &&
-            pf_same(f->unit, "unit sentinel\n") && pf_mode(f->unit, 0600) &&
-            pf_same(override, "override sentinel\n") && pf_mode(override, 0600) &&
-            pf_same(f->qualified, "qualified sentinel\n") && pf_mode(f->qualified, 0700);
-    }
+    if (which == PF_CONFIGURED) return pf_configured_kept(f);
     if (which == PF_ORPHAN) return pf_same(f->legacy, "legacy sentinel\n") && pf_mode(f->legacy, 0700);
     if (which == PF_DANGLING) { struct stat st; return lstat(f->unit, &st) == 0 && S_ISLNK(st.st_mode); }
     if (which == PF_DROPIN) { struct stat st; return lstat(f->dropin, &st) == 0 && S_ISDIR(st.st_mode); }
@@ -331,17 +389,31 @@ static bool pf_fresh_log(const char *path)
     return strstr(text, "compiler\n") && strstr(text, "install\n") &&
         strstr(text, "systemctl\n") && !strstr(text, "blocked-command");
 }
+static const char *pf_case_state(enum pf_case which)
+{
+    if (which == PF_UNKNOWN) return "unknown";
+    if (which == PF_UNAVAILABLE) return "fail";
+    if (which == PF_LOADED) return "loaded";
+    return "not-found";
+}
+
+static bool pf_case_ok(const struct pf_setup *f, enum pf_case which,
+                       int rc, const char *output)
+{
+    if (which == PF_FRESH)
+        return rc == 0 && strstr(output, "ONE privileged step remains") &&
+            access(f->legacy, X_OK) == 0 && access(f->unit, F_OK) == 0 &&
+            pf_fresh_log(f->log);
+    return rc != 0 && strstr(output, "preserved") &&
+        access(f->log, F_OK) != 0 && pf_preserved(f, which);
+}
+
 static bool pf_setup_case(enum pf_case which)
 {
     struct pf_setup f = {0}; char output[4096] = {0};
     if (!pf_setup_init(&f) || !pf_artifact(&f, which)) return false;
-    const char *state = which == PF_UNKNOWN ? "unknown" : which == PF_UNAVAILABLE ? "fail" :
-        which == PF_LOADED ? "loaded" : "not-found";
-    int rc = pf_run(&f, state, output, sizeof(output));
-    bool fresh = which == PF_FRESH;
-    bool ok = fresh ? rc == 0 && strstr(output, "ONE privileged step remains") &&
-        access(f.legacy, X_OK) == 0 && access(f.unit, F_OK) == 0 && pf_fresh_log(f.log) :
-        rc != 0 && strstr(output, "preserved") && access(f.log, F_OK) != 0 && pf_preserved(&f, which);
+    int rc = pf_run(&f, pf_case_state(which), output, sizeof(output));
+    bool ok = pf_case_ok(&f, which, rc, output);
     if (!ok) fprintf(stderr, "portfwd setup case=%d rc=%d output=%s\n", (int)which, rc, output);
     return ok;
 }
@@ -351,6 +423,12 @@ static bool pf_setup_cases(void)
     for (int i = PF_CONFIGURED; i <= PF_FRESH; ++i)
         if (!pf_setup_case((enum pf_case)i)) ok = false;
     return ok;
+}
+
+static bool portfwd_exchange(struct portfwd_fixture *f)
+{
+    return portfwd_prepare(f) && portfwd_backpressure(f) &&
+        portfwd_receive_request(f) && portfwd_receive_response(f);
 }
 
 int test_portfwd(void)
@@ -366,8 +444,7 @@ int test_portfwd(void)
 #ifdef PORTFWD_MANAGED_INTEREST
     if (!portfwd_connect_order() || !portfwd_connect_failure()) goto done;
 #endif
-    if (portfwd_prepare(&f) && portfwd_backpressure(&f) &&
-        portfwd_receive_request(&f) && portfwd_receive_response(&f)) failures = 0;
+    if (portfwd_exchange(&f)) failures = 0;
 done:
     portfwd_cleanup(&f);
     if (g_epfd >= 0) close(g_epfd);
