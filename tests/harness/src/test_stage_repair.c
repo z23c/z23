@@ -1310,6 +1310,41 @@ static int case_clamp_boot_reconcile(void)
 }
 
 
+static int case_load_locked_roundtrip(void)
+{
+    int failures = 0;
+    char dir[256];
+    sqlite3 *db = NULL;
+    bool ok = setup_case("load_locked", dir, sizeof(dir), &db);
+
+    struct block_header h;
+    make_header(&h, 101);
+    struct uint256 hash, wrong;
+    block_header_get_hash(&h, &hash);
+    wrong = hash;
+    wrong.data[0] ^= 0xff;
+
+    ok = ok && stage_repair_header_solution_save(db, 101, &hash, &h);
+
+    struct block_header loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    ok = ok && stage_repair_header_solution_load_locked(db, 101, &hash, &loaded);
+    ok = ok && loaded_header_fields_match(&loaded, &h);
+
+    memset(&loaded, 0, sizeof(loaded));
+    ok = ok && stage_repair_header_solution_load_locked(NULL, 101, &hash, &loaded);
+    ok = ok && loaded_header_fields_match(&loaded, &h);
+
+    ok = ok && !stage_repair_header_solution_load_locked(NULL, 101, &wrong, &loaded);
+    ok = ok && !stage_repair_header_solution_load_locked(NULL, 999, &hash, &loaded);
+    ok = ok && !stage_repair_header_solution_load_locked(NULL, -1, &hash, &loaded);
+    ok = ok && !stage_repair_header_solution_load_locked(NULL, 101, &hash, NULL);
+
+    STR_CHECK("header solution locked load round-trips with explicit and progress db", ok);
+    teardown_case(dir);
+    return failures;
+}
+
 int test_stage_repair(void)
 {
     printf("\n=== stage_repair poison-rewind safety guard tests ===\n");
@@ -1323,6 +1358,7 @@ int test_stage_repair(void)
     failures += case_validate_hash_mismatch_is_repairable();
     failures += case_validate_invalid_solution_not_repairable();
     failures += case_header_roundtrip();
+    failures += case_load_locked_roundtrip();
     failures += case_save_refuses_hash_mismatch();
     failures += case_save_refuses_oversized_solution();
     failures += case_save_refuses_zero_solution();

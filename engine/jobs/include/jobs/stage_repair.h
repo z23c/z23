@@ -128,6 +128,16 @@ bool stage_repair_header_solution_load(struct sqlite3 *db,
                                        const struct uint256 *expected_hash,
                                        struct block_header *out);
 
+/* Blocking-lock counterpart of stage_repair_header_solution_load(). When `db`
+ * is NULL, reads progress_store_db() under progress_store_tx_lock() so callers
+ * on the self-heal/install path never mistake transient reducer lock contention
+ * for a missing staged header. */
+bool stage_repair_header_solution_load_locked(
+    struct sqlite3 *db,
+    int height,
+    const struct uint256 *expected_hash,
+    struct block_header *out);
+
 /* Returns true iff a header-solution row is present at `height` AND — when
  * `expected_hash != NULL` — its stored hash equals expected_hash, i.e. the
  * CORRECT solution for the canonical block at that height is present. Pass NULL

@@ -305,9 +305,17 @@ static enum cbir_window cbir_own_window(struct main_state *ms,
 /* All 28 durable through the pending restore's loader, then proven again. */
 static bool cbir_window_durable(int32_t rung_h, const struct uint256 *own, struct block_header *w)
 {
-    for (int i = 0; i < ISLAND_ANCHOR_WINDOW; i++)
-        if (!node_db_runtime_load_header_by_hash_height(rung_h - i, own[i].data, &w[i]))
+    for (int i = 0; i < ISLAND_ANCHOR_WINDOW; i++) {
+        if (node_db_runtime_load_header_by_hash_height(rung_h - i, own[i].data, &w[i]))
+            continue;
+        /* app_runtime_load_header_by_hash_height uses progress_store_tx_trylock
+         * for subordinate peer serving; fall back to a blocking read of
+         * header_solution_repair so transient reducer lock contention right
+         * after cbir_window_stage() never discards a staged window and re-arms
+         * a redundant 28-header network fetch. */
+        if (!stage_repair_header_solution_load_locked(NULL, rung_h - i, &own[i], &w[i]))
             return false; // raw-return-ok:window-not-yet-staged-is-the-normal-wait
+    }
     struct island_anchor a;
     char why[192];
     if (flysync_island_verify_window(w, ISLAND_ANCHOR_WINDOW, rung_h, &a, why, sizeof(why)))
