@@ -2,6 +2,7 @@
  *
  * Drives zcl_agent_baseline against a private git fixture. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "agent_baseline.h"
@@ -528,6 +529,17 @@ static int test_abl_dirty(const char *repo)
     return failures;
 }
 
+/* UCRT has no geteuid. A non-root id keeps the unreadable-file
+ * assertion, which is the account this fixture grades. POSIX keeps geteuid. */
+static int abt_euid(void)
+{
+#if defined(_WIN32)
+    return 1;
+#else
+    return geteuid();
+#endif
+}
+
 static int test_abl_unreadable(const char *repo)
 {
     struct abt_env saved;
@@ -556,7 +568,7 @@ static int test_abl_unreadable(const char *repo)
         files[1] = rel_after;
         ASSERT(abt_capture(repo, 2, files, log, got, sizeof got, &rc) == 0);
         ASSERT(strstr(got, "baseline_file_count=2\n") != NULL);
-        if (geteuid() == 0) {
+        if (abt_euid() == 0) {
             ASSERT(rc == 0);
             ASSERT(strstr(got, "sha256.locked.txt=") != NULL);
             ASSERT(strstr(got, "sha256.locked.txt=MISSING") == NULL);

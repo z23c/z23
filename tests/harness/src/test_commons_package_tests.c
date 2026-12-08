@@ -9,6 +9,7 @@
  * if any package fails to build or its test exits nonzero. It is the land
  * proof for every package source, header, test and manifest. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev/devloop.h"

@@ -2,6 +2,7 @@
  * purpose: Drive zcl_c23_portable_release_verify and the portable release
  *          orchestrator against a private checkout of stub tools. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "c23_portable_release.h"

@@ -9,6 +9,7 @@
  *
  * make t-fast ONLY=operator_ux (runs from test_operator_ux) */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

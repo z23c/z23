@@ -7,6 +7,7 @@
  * The loopback RPC listener is fixed to 127.0.0.1 by design and is not
  * covered here. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "net/acme_selfsigned.h"

@@ -17,6 +17,7 @@
  * a folded prefix in a handful of rows instead of 3 million. The production
  * floor logic is identical at the real anchor. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "jobs/reducer_frontier.h"

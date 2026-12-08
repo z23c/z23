@@ -11,6 +11,7 @@
  * Fatal severity drives node_health.healthy=false for serving, conditions,
  * remedies, and operator paging. It is not a process-hang signal. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "services/legacy_mirror_sync_service.h"
