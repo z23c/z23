@@ -92,6 +92,7 @@ static bool cr_bool_key(const char *key)
         "route-only",        "explain",
         "shielded_only", "observations_only", "vitals",
         "birthday_at_local_tip", "prepare", "poll", "qr", "drop",
+        "audit_blocks",
     };
     return command_registry_key_in_set(key, keys, sizeof(keys) / sizeof(keys[0])) ||
            command_registry_devagent_input_extra_bool_key(key);
@@ -281,6 +282,7 @@ static const struct cr_int_bound *cr_find_int_bound(const char *key)
         { "after_seq", 0, INT64_MAX },
         { "height", 0, INT64_MAX },
         { "start_height", 0, INT64_MAX },
+        { "end_height", 0, INT64_MAX },
         { "after", 0, INT64_MAX },
         { "after_epoch", 0, INT64_MAX },
         { "facts_offset", 0, 4096 },

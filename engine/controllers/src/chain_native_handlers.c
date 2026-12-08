@@ -344,21 +344,120 @@ char *zcl_native_utxo_audit_body(const struct json_value *args,
     return out;
 }
 
-char *zcl_native_supply_body(const struct json_value *args,
-                             struct zcl_native_body_err *err)
+/* One optional getsupplyinfo height input: absent or JSON null keeps the
+ * default; anything but a non-negative JSON_INT is refused. *have is set
+ * only for a real value. No logging or RPC here: the body owns the
+ * control-flow log and err may be NULL. */
+static bool supply_height_input_ok(const struct json_value *v,
+                                   const char *name, bool *have,
+                                   int64_t *out,
+                                   struct zcl_native_body_err *err)
 {
-    const struct json_value *audit_arg = args ? json_get(args, "audit_blocks") : NULL;
-    if (audit_arg && audit_arg->type != JSON_NULL && audit_arg->type != JSON_BOOL) {
+    *have = false;
+    if (!v || v->type == JSON_NULL)
+        return true;
+    if (v->type != JSON_INT || json_get_int(v) < 0) {
+        if (err) {
+            err->status = ZCL_NATIVE_BODY_INVALID;
+            snprintf(err->message, sizeof(err->message),
+                     "%s must be a non-negative integer", name);
+        }
+        return false;
+    }
+    *have = true;
+    *out = json_get_int(v);
+    return true;
+}
+
+/* audit_blocks input: absent, null, false or true keep the flow going and
+ * set *audit; any other type is refused. */
+static bool supply_audit_flag_ok(const struct json_value *v, bool *audit,
+                                 struct zcl_native_body_err *err)
+{
+    if (v && v->type != JSON_NULL && v->type != JSON_BOOL) {
         if (err) {
             err->status = ZCL_NATIVE_BODY_INVALID;
             snprintf(err->message, sizeof(err->message),
                      "audit_blocks must be a boolean");
         }
-        LOG_NULL("native.chain", "getsupplyinfo: invalid audit_blocks type");
+        return false;
     }
-    bool audit = audit_arg && audit_arg->type == JSON_BOOL && json_get_bool(audit_arg);
-    const char *params = audit ? "[true]" : "[]";
+    *audit = v && v->type == JSON_BOOL && json_get_bool(v);
+    return true;
+}
+
+/* getsupplyinfo's optional inputs, validated: audit_blocks bool plus a
+ * start_height/end_height window that requires audit_blocks=true. */
+struct supply_body_args {
+    bool audit;
+    bool have_start;
+    bool have_end;
+    int64_t start;
+    int64_t end;
+};
+
+/* Validate the supply inputs into *out; on invalid input returns false
+ * with err (ZCL_NATIVE_BODY_INVALID, explanatory message) set when err is
+ * non-NULL. */
+static bool supply_body_args_read(const struct json_value *args,
+                                  struct supply_body_args *out,
+                                  struct zcl_native_body_err *err)
+{
+    out->audit = false;
+    out->have_start = false;
+    out->have_end = false;
+    out->start = 0;
+    out->end = 0;
+    if (!supply_audit_flag_ok(args ? json_get(args, "audit_blocks") : NULL,
+                              &out->audit, err))
+        return false;
+    if (!supply_height_input_ok(args ? json_get(args, "start_height") : NULL,
+                                "start_height", &out->have_start,
+                                &out->start, err) ||
+        !supply_height_input_ok(args ? json_get(args, "end_height") : NULL,
+                                "end_height", &out->have_end, &out->end,
+                                err))
+        return false;
+    if ((out->have_start || out->have_end) && !out->audit) {
+        if (err) {
+            err->status = ZCL_NATIVE_BODY_INVALID;
+            snprintf(err->message, sizeof(err->message),
+                     "start_height and end_height require audit_blocks=true");
+        }
+        return false;
+    }
+    return true;
+}
+
+char *zcl_native_supply_body(const struct json_value *args,
+                             struct zcl_native_body_err *err)
+{
+    struct supply_body_args sp;
+    if (!supply_body_args_read(args, &sp, err))
+        LOG_NULL("native.chain", "getsupplyinfo: invalid audit input");
+    struct rpc_arg_builder p;
+    rpc_arg_builder_init(&p);
+    if (sp.audit) {
+        struct json_value flag;
+        json_init(&flag);
+        json_set_bool(&flag, true);
+        rpc_arg_builder_push_value(&p, &flag);
+        json_free(&flag);
+        if (sp.have_start || sp.have_end) {
+            /* Positional [audit_blocks, start_height, end_height]: a null
+             * placeholder keeps end_height in its slot when only the end
+             * bound is given, so getsupplyinfo applies the 0 default. */
+            if (sp.have_start)
+                rpc_arg_builder_push_int(&p, sp.start);
+            else
+                rpc_arg_builder_push_value(&p, NULL);
+            if (sp.have_end)
+                rpc_arg_builder_push_int(&p, sp.end);
+        }
+    }
+    char *params = rpc_arg_builder_to_json(&p);
     char *out = node_rpc_call("getsupplyinfo", params);
+    free(params);
     if (!out) {
         if (err) {
             err->status = ZCL_NATIVE_BODY_UNAVAILABLE;

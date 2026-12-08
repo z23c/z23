@@ -14,6 +14,7 @@
 #include "util/log_macros.h"
 #include "validation/main_state.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,7 +53,7 @@ struct zcl_result supply_scheduled_subsidy_total(int32_t height,
 }
 
 static bool supply_audit_tx_outputs(const struct transaction *tx, bool is_coinbase,
-                                    int64_t *coinbase_out,
+                                    int32_t height, int64_t *coinbase_out,
                                     struct supply_block_audit *agg)
 {
     for (size_t v = 0; v < tx->num_vout; v++) {
@@ -69,6 +70,8 @@ static bool supply_audit_tx_outputs(const struct transaction *tx, bool is_coinba
             agg->op_return_outputs++;
             if (val > 0) {
                 agg->op_return_nonzero_outputs++;
+                if (agg->first_burn_height < 0 || height < agg->first_burn_height)
+                    agg->first_burn_height = height;
                 if (!supply_add_nonneg(&agg->burned_unspendable_zat, val)) {
                     LOG_WARN(SUPPLY_SUBSYS, "burned sum overflow in supply audit");
                     return false;
@@ -85,6 +88,22 @@ struct zcl_result supply_audit_block(const struct block *blk, int32_t height,
 {
     if (!blk || !params || !agg || height < 0)
         return ZCL_ERR(-1, "invalid block audit arguments (height=%d)", (int)height);
+    /* First audited block: fix the covered span and reset the sentinel
+     * heights, so a caller that memset *agg (sentinels 0, span 0..0) also
+     * converges to exact heights — supply_block_audit_init() is the
+     * sanctioned initializer and makes this a no-op. No counter can be
+     * nonzero before the first audited block, so nothing is lost. */
+    if (agg->blocks_audited == 0) {
+        agg->audit_start_height = height;
+        agg->audit_end_height = height;
+        agg->max_shortfall_height = -1;
+        agg->first_burn_height = -1;
+    } else {
+        if (height < agg->audit_start_height)
+            agg->audit_start_height = height;
+        if (height > agg->audit_end_height)
+            agg->audit_end_height = height;
+    }
     int64_t subsidy = get_block_subsidy((int)height, params);
     if (subsidy < 0) {
         LOG_WARN(SUPPLY_SUBSYS, "invalid subsidy at h=%d", (int)height);
@@ -92,7 +111,8 @@ struct zcl_result supply_audit_block(const struct block *blk, int32_t height,
     }
     int64_t coinbase_out = 0;
     for (size_t i = 0; i < blk->num_vtx; i++) {
-        if (!supply_audit_tx_outputs(&blk->vtx[i], i == 0, &coinbase_out, agg))
+        if (!supply_audit_tx_outputs(&blk->vtx[i], i == 0, height,
+                                     &coinbase_out, agg))
             return ZCL_ERR(-1, "output audit failed at h=%d", (int)height);
     }
     if (!supply_add_nonneg(&agg->coinbase_minted_zat, coinbase_out)) {
@@ -101,25 +121,47 @@ struct zcl_result supply_audit_block(const struct block *blk, int32_t height,
     }
     if (coinbase_out < subsidy) {
         agg->under_subsidy_blocks++;
-        if (!supply_add_nonneg(&agg->under_subsidy_zat, subsidy - coinbase_out)) {
+        int64_t shortfall = subsidy - coinbase_out;
+        if (!supply_add_nonneg(&agg->under_subsidy_zat, shortfall)) {
             LOG_WARN(SUPPLY_SUBSYS, "under-subsidy sum overflow at h=%d", (int)height);
             return ZCL_ERR(-1, "under-subsidy sum overflow at h=%d", (int)height);
+        }
+        /* Strictly greater keeps the earliest height on ties and lets any
+         * real shortfall (always >= 1 zat) beat a zeroed accumulator. */
+        if (shortfall > agg->max_shortfall_zat) {
+            agg->max_shortfall_zat = shortfall;
+            agg->max_shortfall_height = height;
         }
     }
     agg->blocks_audited++;
     return ZCL_OK;
 }
 
-struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
-                                           const char *datadir,
-                                           const struct consensus_params *params,
-                                           int32_t max_height,
-                                           struct supply_block_audit *agg)
+void supply_block_audit_init(struct supply_block_audit *agg)
 {
-    if (!ms || !datadir || !datadir[0] || !params || !agg || max_height < 0)
-        return ZCL_ERR(-1, "invalid disk supply audit arguments");
     memset(agg, 0, sizeof(*agg));
-    for (int64_t h = 0; h <= (int64_t)max_height; h++) {
+    agg->max_shortfall_height = -1;
+    agg->first_burn_height = -1;
+}
+
+struct zcl_result supply_audit_disk_blocks_range(struct main_state *ms,
+                                                 const char *datadir,
+                                                 const struct consensus_params *params,
+                                                 int32_t start_height,
+                                                 int32_t end_height,
+                                                 struct supply_block_audit *agg)
+{
+    /* Range first: an invalid window is refused before any state is read. */
+    if (start_height < 0 || end_height < start_height)
+        return ZCL_ERR(EINVAL,
+                       "invalid supply audit height range (start=%d end=%d)",
+                       (int)start_height, (int)end_height);
+    if (!ms || !datadir || !datadir[0] || !params || !agg)
+        return ZCL_ERR(-1, "invalid disk supply audit arguments");
+    supply_block_audit_init(agg);
+    agg->audit_start_height = start_height;
+    agg->audit_end_height = end_height;
+    for (int64_t h = (int64_t)start_height; h <= (int64_t)end_height; h++) {
         struct block_index *pi = active_chain_at(&ms->chain_active, (int)h);
         struct block blk;
         if (!pi || !read_block_from_disk_index(&blk, pi, datadir)) {
@@ -134,13 +176,29 @@ struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
     return ZCL_OK;
 }
 
+struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
+                                           const char *datadir,
+                                           const struct consensus_params *params,
+                                           int32_t max_height,
+                                           struct supply_block_audit *agg)
+{
+    return supply_audit_disk_blocks_range(ms, datadir, params, 0, max_height,
+                                          agg);
+}
+
 static void supply_reconcile_provenance(struct supply_report *out)
 {
     if (!out->has_block_audit || !out->conservation_ok)
         return;
     int64_t expected_blocks = (int64_t)out->height + 1;
+    /* SAFETY INVARIANT: exact provenance demands the audit cover EVERY
+     * block 0..height — a partial height-range audit (start > 0 or end <
+     * height) can attribute only part of the chain and must never be
+     * reported as complete provenance. */
     if (out->block_audit.blocks_missing == 0 &&
         out->block_audit.blocks_audited == expected_blocks &&
+        out->block_audit.audit_start_height == 0 &&
+        out->block_audit.audit_end_height == out->height &&
         out->block_audit.burned_unspendable_zat >= 0 &&
         out->block_audit.burned_unspendable_zat <= out->unclaimed_and_burned_zat) {
         out->unclaimed_coinbase_zat =

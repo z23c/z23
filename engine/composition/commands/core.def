@@ -127,9 +127,16 @@ ZCL_COMMAND_READY_READ(
     "and Sapling pool totals, Sapling tree root, circulating supply, "
     "unclaimed/burned gap, and conservation invariant status. Pass "
     "audit_blocks=true to scan local block bodies for provably unspendable "
-    "outputs and exact unclaimed/burned attribution.", 0,
-    "supply,zatoshi,zat,subsidy,pools,audit,conservation",
-    "zcl.core_supply.input.v1", "zcl.chain_supply.v1", "audit_blocks", "",
+    "outputs and exact unclaimed/burned attribution; optional start_height "
+    "and end_height integers (requiring audit_blocks=true, "
+    "0 <= start_height <= end_height <= tip) bound the scan to a targeted "
+    "height window for fast forensic audits, defaulting to the full "
+    "0..tip range, with block_audit pinpointing the audited range, the "
+    "largest single-block under-subsidy shortfall and the first burned "
+    "output height.", 0,
+    "supply,zatoshi,zat,subsidy,pools,audit,conservation,range",
+    "zcl.core_supply.input.v1", "zcl.chain_supply.v1",
+    "audit_blocks,start_height,end_height", "",
     "z23 core chain supply --audit_blocks=true",
     ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,

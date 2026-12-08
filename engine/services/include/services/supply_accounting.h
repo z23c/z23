@@ -14,7 +14,10 @@ struct block;
 struct consensus_params;
 struct main_state;
 
-/* Per-block or cumulative block-body audit metrics. */
+/* Per-block or cumulative block-body audit metrics. audit_start_height /
+ * audit_end_height name the height span the accumulator covers; the
+ * sentinel heights max_shortfall_height / first_burn_height are -1 until
+ * an under-subsidy block / burned unspendable output is observed. */
 struct supply_block_audit {
     int64_t blocks_audited;
     int64_t blocks_missing;
@@ -24,7 +27,17 @@ struct supply_block_audit {
     int64_t burned_unspendable_zat;
     int64_t op_return_outputs;
     int64_t op_return_nonzero_outputs;
+    int32_t audit_start_height;
+    int32_t audit_end_height;
+    int32_t max_shortfall_height;
+    int64_t max_shortfall_zat;
+    int32_t first_burn_height;
 };
+
+/* Initialize a block-audit accumulator: zeroed counters, an unset span, and
+ * the -1 sentinel heights. Call before the first supply_audit_block(); the
+ * supply_audit_disk_blocks*() walk initializes *agg itself. */
+void supply_block_audit_init(struct supply_block_audit *agg);
 
 /* Inputs for computing a full-node supply conservation snapshot at `height`. */
 struct supply_snapshot_inputs {
@@ -44,9 +57,14 @@ struct supply_snapshot_inputs {
  * Conservation equation:
  *   scheduled_subsidy_zat - unclaimed_and_burned_zat
  *       == transparent_zat + sprout_zat + sapling_zat
- * When block_audit covers all blocks 0..height with 0 missing blocks:
+ * When block_audit covers EVERY block 0..height with 0 missing blocks
+ * (audit_start_height == 0, audit_end_height == height,
+ * blocks_audited == height + 1, blocks_missing == 0):
  *   unclaimed_and_burned_zat == unclaimed_coinbase_zat + burned_unspendable_zat
- *   residual_zat == 0. */
+ *   residual_zat == 0.
+ * A partial-range audit (audit_start_height > 0 or audit_end_height <
+ * height) never sets exact_provenance_complete: it cannot attribute the
+ * whole chain's unclaimed/burned gap. */
 struct supply_report {
     int32_t height;
     int64_t transactions;
@@ -78,14 +96,35 @@ struct zcl_result supply_scheduled_subsidy_total(int32_t height,
 
 /* Audit one full block for coinbase minted value, under-subsidy shortfall, and
  * provably unspendable outputs (OP_RETURN / oversize scripts). Accumulates
- * into *agg (caller initializes *agg to 0 before the first block). */
+ * into *agg, tracking the largest single-block under-subsidy shortfall
+ * (max_shortfall_height / max_shortfall_zat) and the earliest height with a
+ * non-zero burned unspendable output (first_burn_height). Prefer
+ * supply_block_audit_init() before the first block; a memset-zeroed *agg
+ * also converges to exact heights because the first audited block
+ * establishes the covered span and resets the sentinel fields (no counter
+ * can be nonzero before it). */
 struct zcl_result supply_audit_block(const struct block *blk, int32_t height,
                                      const struct consensus_params *params,
                                      struct supply_block_audit *agg);
 
-/* Walk heights 0..max_height in ms->chain_active, reading available block
- * bodies from datadir and accumulating supply_audit_block() into *agg.
- * Missing block bodies increment agg->blocks_missing without failing. */
+/* Walk heights start_height..end_height in ms->chain_active, reading
+ * available block bodies from datadir and accumulating supply_audit_block()
+ * into *agg (initialized here: requested range recorded, sentinels -1).
+ * Missing block bodies increment agg->blocks_missing without failing. A
+ * partial range (start_height > 0 or end_height below the report height)
+ * must never be presented as full-chain provenance: supply_compute_report()
+ * only marks exact_provenance_complete for a complete 0..height audit.
+ * Refuses an invalid range (start_height < 0 or end_height < start_height)
+ * with EINVAL before touching any state. */
+struct zcl_result supply_audit_disk_blocks_range(struct main_state *ms,
+                                                 const char *datadir,
+                                                 const struct consensus_params *params,
+                                                 int32_t start_height,
+                                                 int32_t end_height,
+                                                 struct supply_block_audit *agg);
+
+/* Walk heights 0..max_height: the full-chain form, kept as a thin wrapper
+ * over supply_audit_disk_blocks_range() so existing callers are unchanged. */
 struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
                                            const char *datadir,
                                            const struct consensus_params *params,

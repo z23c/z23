@@ -13,7 +13,9 @@
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
+#include "test/test_core.h"
 #include "util/safe_alloc.h"
+#include "validation/main_state.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -57,9 +59,11 @@ static void sa_test_mainnet_parity_and_format(void)
               "INT64_MIN ZCL formatting lossless without UB");
 
     struct supply_block_audit audit;
-    memset(&audit, 0, sizeof(audit));
+    supply_block_audit_init(&audit);
     audit.blocks_audited = 3346235;
     audit.blocks_missing = 0;
+    audit.audit_start_height = 0;
+    audit.audit_end_height = 3346234;
     audit.burned_unspendable_zat = 0;
     audit.op_return_outputs = 4482;
 
@@ -135,14 +139,13 @@ static void sa_test_invariant_refusals(void)
               "deeply negative circulating refuses conservation with zeroed gap");
 }
 
-static void sa_test_block_audit_and_catalog(void)
+static void sa_test_block_audit_reconciliation(void)
 {
     chain_params_select(CHAIN_REGTEST);
     const struct chain_params *cp = chain_params_get();
     if (!cp) return;
 
-    struct block blk;
-    block_init(&blk);
+    struct block blk;    block_init(&blk);
     blk.num_vtx = 2;
     blk.vtx = zcl_calloc(2, sizeof(struct transaction), "sa_test_txs");
     sa_expect(blk.vtx != NULL, "alloc test block txs");
@@ -166,7 +169,7 @@ static void sa_test_block_audit_and_catalog(void)
     (void)script_push_op(&blk.vtx[1].vout[1].script_pub_key, OP_RETURN);
 
     struct supply_block_audit agg;
-    memset(&agg, 0, sizeof(agg));
+    supply_block_audit_init(&agg);
     /* Audit genesis (h=0) minting full sub0 + crafted block (h=1). */
     int64_t sub0 = get_block_subsidy(0, &cp->consensus);
     struct block gen;
@@ -185,6 +188,12 @@ static void sa_test_block_audit_and_catalog(void)
     sa_expect(agg.op_return_outputs == 2 && agg.op_return_nonzero_outputs == 1 &&
               agg.burned_unspendable_zat == 250,
               "detected exact 250 zat burned OP_RETURN");
+    sa_expect(agg.audit_start_height == 0 && agg.audit_end_height == 1,
+              "full audit span covers heights 0..1");
+    sa_expect(agg.max_shortfall_height == 1 && agg.max_shortfall_zat == 500,
+              "largest under-subsidy shortfall pinpointed at h=1 (500 zat)");
+    sa_expect(agg.first_burn_height == 1,
+              "first burned unspendable output pinpointed at h=1");
 
     /* Reconcile block 0..1: circulating = sub0 + sub1 - 500 - 250. */
     struct supply_snapshot_inputs in;
@@ -207,7 +216,12 @@ static void sa_test_block_audit_and_catalog(void)
 
     block_free(&blk);
     block_free(&gen);
+}
 
+/* The catalog leaf must declare the audit flag and the range window keys
+ * it reads. */
+static void sa_test_catalog(void)
+{
     const struct zcl_command_spec *spec =
         zcl_command_registry_find(zcl_command_catalog(), "core.chain.supply", NULL);
     sa_expect(spec != NULL, "core.chain.supply registered in command catalog");
@@ -215,14 +229,22 @@ static void sa_test_block_audit_and_catalog(void)
                   strcmp(spec->input_schema, "zcl.core_supply.input.v1") == 0,
               "core.chain.supply declares zcl.core_supply.input.v1");
     sa_expect(spec != NULL && spec->input_keys &&
-                  strcmp(spec->input_keys, "audit_blocks") == 0,
-              "core.chain.supply accepts audit_blocks input key");
+                  strcmp(spec->input_keys,
+                         "audit_blocks,start_height,end_height") == 0,
+              "core.chain.supply accepts audit_blocks,start_height,end_height "
+              "input keys");
+}
+
+/* The native command body must refuse the same malformed inputs the RPC
+ * layer refuses, before any RPC is attempted. */
+static void sa_test_native_body_rejections(void)
+{
+    struct zcl_native_body_err err;
 
     struct json_value bad_args;
     json_init(&bad_args);
     json_set_object(&bad_args);
     json_push_kv_str(&bad_args, "audit_blocks", "yes");
-    struct zcl_native_body_err err;
     memset(&err, 0, sizeof(err));
     char *bad_out = zcl_native_supply_body(&bad_args, &err);
     sa_expect(bad_out == NULL && err.status == ZCL_NATIVE_BODY_INVALID,
@@ -234,6 +256,191 @@ static void sa_test_block_audit_and_catalog(void)
               "zcl_native_supply_body handles null err safely");
     free(bad_out_null_err);
     json_free(&bad_args);
+
+    struct json_value bad_height_args;
+    json_init(&bad_height_args);
+    json_set_object(&bad_height_args);
+    json_push_kv_bool(&bad_height_args, "audit_blocks", true);
+    json_push_kv_str(&bad_height_args, "start_height", "707000");
+    memset(&err, 0, sizeof(err));
+    char *bad_height_out = zcl_native_supply_body(&bad_height_args, &err);
+    sa_expect(bad_height_out == NULL && err.status == ZCL_NATIVE_BODY_INVALID,
+              "zcl_native_supply_body refuses non-int start_height");
+    free(bad_height_out);
+    json_free(&bad_height_args);
+
+    struct json_value bad_end_args;
+    json_init(&bad_end_args);
+    json_set_object(&bad_end_args);
+    json_push_kv_bool(&bad_end_args, "audit_blocks", true);
+    json_push_kv_real(&bad_end_args, "end_height", 707100.5);
+    memset(&err, 0, sizeof(err));
+    char *bad_end_out = zcl_native_supply_body(&bad_end_args, &err);
+    sa_expect(bad_end_out == NULL && err.status == ZCL_NATIVE_BODY_INVALID,
+              "zcl_native_supply_body refuses non-int end_height");
+    free(bad_end_out);
+    json_free(&bad_end_args);
+
+    struct json_value no_audit_args;
+    json_init(&no_audit_args);
+    json_set_object(&no_audit_args);
+    json_push_kv_int(&no_audit_args, "start_height", 707000);
+    memset(&err, 0, sizeof(err));
+    char *no_audit_out = zcl_native_supply_body(&no_audit_args, &err);
+    sa_expect(no_audit_out == NULL && err.status == ZCL_NATIVE_BODY_INVALID,
+              "zcl_native_supply_body refuses start_height without "
+              "audit_blocks=true");
+    free(no_audit_out);
+    json_free(&no_audit_args);
+}
+
+/* Height-range audits: a partial window (1..1) never claims exact
+ * provenance but still pinpoints anomalies; a full genesis-to-tip window
+ * (0..1) does; a memset-zeroed accumulator converges to the same answers. */
+static void sa_test_height_range_audit(void)
+{
+    chain_params_select(CHAIN_REGTEST);
+    const struct chain_params *cp = chain_params_get();
+    if (!cp) return;
+
+    int64_t sub0 = get_block_subsidy(0, &cp->consensus);
+    int64_t sub1 = get_block_subsidy(1, &cp->consensus);
+
+    struct block blk;
+    block_init(&blk);
+    blk.num_vtx = 2;
+    blk.vtx = zcl_calloc(2, sizeof(struct transaction), "sa_range_txs");
+    if (!blk.vtx) return;
+    blk.vtx[0].num_vout = 1;
+    blk.vtx[0].vout = zcl_calloc(1, sizeof(struct tx_out), "sa_range_cb");
+    blk.vtx[0].vout[0].value = sub1 - 500;
+    blk.vtx[1].num_vout = 2;
+    blk.vtx[1].vout = zcl_calloc(2, sizeof(struct tx_out), "sa_range_vout");
+    blk.vtx[1].vout[0].value = 0;
+    script_init(&blk.vtx[1].vout[0].script_pub_key);
+    (void)script_push_op(&blk.vtx[1].vout[0].script_pub_key, OP_RETURN);
+    blk.vtx[1].vout[1].value = 250;
+    script_init(&blk.vtx[1].vout[1].script_pub_key);
+    (void)script_push_op(&blk.vtx[1].vout[1].script_pub_key, OP_RETURN);
+
+    struct block gen;
+    block_init(&gen);
+    gen.num_vtx = 1;
+    gen.vtx = zcl_calloc(1, sizeof(struct transaction), "sa_range_gen");
+    if (!gen.vtx) {
+        block_free(&blk);
+        return;
+    }
+    gen.vtx[0].num_vout = 1;
+    gen.vtx[0].vout = zcl_calloc(1, sizeof(struct tx_out), "sa_range_gvout");
+    gen.vtx[0].vout[0].value = sub0;
+
+    struct supply_snapshot_inputs in;
+    memset(&in, 0, sizeof(in));
+    in.height = 1;
+    in.transparent_zat = sub0 + sub1 - 750;
+    in.sprout_monitored = true;
+    in.sapling_monitored = true;
+    in.params = &cp->consensus;
+
+    /* Partial range audit of height 1 only: conservation still holds, but
+     * exact provenance must be refused — the window skipped genesis. */
+    struct supply_block_audit agg;
+    supply_block_audit_init(&agg);
+    in.block_audit = &agg;
+    sa_expect(supply_audit_block(&blk, 1, &cp->consensus, &agg).ok,
+              "partial-range audit of block 1 succeeds");
+
+    struct supply_report rep;
+    sa_expect(supply_compute_report(&in, &rep).ok,
+              "partial-range report computes");
+    sa_expect(rep.conservation_ok,
+              "partial-range balance sheet still conserves");
+    sa_expect(!rep.exact_provenance_complete,
+              "partial range audit (1..1) never claims exact provenance");
+    sa_expect(rep.block_audit.audit_start_height == 1 &&
+              rep.block_audit.audit_end_height == 1,
+              "partial range recorded as 1..1");
+    sa_expect(rep.block_audit.max_shortfall_height == 1 &&
+              rep.block_audit.max_shortfall_zat == 500,
+              "partial range pinpoints max shortfall at h=1 (500 zat)");
+    sa_expect(rep.block_audit.first_burn_height == 1,
+              "partial range pinpoints first burn at h=1");
+
+    /* Full genesis-to-tip audit 0..1: exact provenance, zero residual. */
+    supply_block_audit_init(&agg);
+    sa_expect(supply_audit_block(&gen, 0, &cp->consensus, &agg).ok,
+              "full audit covers genesis");
+    sa_expect(supply_audit_block(&blk, 1, &cp->consensus, &agg).ok,
+              "full audit covers block 1");
+    sa_expect(supply_compute_report(&in, &rep).ok, "full 0..1 report computes");
+    sa_expect(rep.exact_provenance_complete && rep.residual_zat == 0,
+              "full 0..1 audit earns exact provenance with zero residual");
+    sa_expect(rep.unclaimed_coinbase_zat == 500 &&
+              rep.block_audit.burned_unspendable_zat == 250,
+              "full 0..1 audit attributes 500 unclaimed + 250 burned");
+
+    /* A memset-zeroed accumulator (no init helper) converges to the same
+     * span, pinpoint heights and provenance. */
+    memset(&agg, 0, sizeof(agg));
+    sa_expect(supply_audit_block(&gen, 0, &cp->consensus, &agg).ok,
+              "memset accumulator audits genesis");
+    sa_expect(supply_audit_block(&blk, 1, &cp->consensus, &agg).ok,
+              "memset accumulator audits block 1");
+    sa_expect(agg.audit_start_height == 0 && agg.audit_end_height == 1,
+              "memset accumulator tracks the 0..1 span");
+    sa_expect(agg.max_shortfall_height == 1 && agg.max_shortfall_zat == 500 &&
+              agg.first_burn_height == 1,
+              "memset accumulator pinpoints shortfall and burn heights");
+    sa_expect(supply_compute_report(&in, &rep).ok,
+              "memset accumulator report computes");
+    sa_expect(rep.exact_provenance_complete && rep.residual_zat == 0,
+              "memset 0..1 audit still earns exact provenance");
+
+    block_free(&blk);
+    block_free(&gen);
+}
+
+/* Disk-range audit: invalid windows are refused with EINVAL, and a walk
+ * over an empty isolated datadir reports the requested window verbatim
+ * with every body missing. */
+static void sa_test_disk_range_audit(void)
+{
+    chain_params_select(CHAIN_REGTEST);
+    const struct chain_params *cp = chain_params_get();
+    if (!cp) return;
+
+    struct supply_block_audit agg;
+    struct zcl_result r = supply_audit_disk_blocks_range(
+        NULL, "unused", NULL, -1, 5, &agg);
+    sa_expect(!r.ok && r.code == EINVAL, "negative start_height refused");
+    r = supply_audit_disk_blocks_range(NULL, "unused", NULL, 5, 3, &agg);
+    sa_expect(!r.ok && r.code == EINVAL,
+              "start_height greater than end_height refused");
+
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "supply_range", "missing");
+    struct main_state ms;
+    main_state_init(&ms);
+    r = supply_audit_disk_blocks_range(&ms, dir, &cp->consensus, 1, 1, &agg);
+    sa_expect(r.ok, "missing-body range walk succeeds");
+    sa_expect(agg.blocks_audited == 0 && agg.blocks_missing == 1,
+              "range 1..1 over empty chain counts 1 missing body");
+    sa_expect(agg.audit_start_height == 1 && agg.audit_end_height == 1,
+              "range 1..1 records the requested window");
+    sa_expect(agg.max_shortfall_height == -1 && agg.first_burn_height == -1,
+              "missing bodies leave the pinpoint sentinels at -1");
+
+    /* Legacy full-chain wrapper: 0..1 over the same empty chain. */
+    r = supply_audit_disk_blocks(&ms, dir, &cp->consensus, 1, &agg);
+    sa_expect(r.ok, "legacy wrapper walk succeeds");
+    sa_expect(agg.blocks_audited == 0 && agg.blocks_missing == 2,
+              "legacy wrapper covers heights 0..1");
+    sa_expect(agg.audit_start_height == 0 && agg.audit_end_height == 1,
+              "legacy wrapper records the 0..1 window");
+
+    main_state_free(&ms);
+    test_cleanup_tmpdir(dir);
 }
 
 int test_supply_accounting(void)
@@ -241,7 +448,11 @@ int test_supply_accounting(void)
     g_sa_fails = 0;
     sa_test_mainnet_parity_and_format();
     sa_test_invariant_refusals();
-    sa_test_block_audit_and_catalog();
+    sa_test_block_audit_reconciliation();
+    sa_test_catalog();
+    sa_test_native_body_rejections();
+    sa_test_height_range_audit();
+    sa_test_disk_range_audit();
     chain_params_select(CHAIN_MAIN);
     if (g_sa_fails == 0)
         printf("test_supply_accounting: all passed\n");

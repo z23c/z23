@@ -617,6 +617,20 @@ static void supply_push_block_audit(struct json_value *result,
                      rep->block_audit.op_return_outputs);
     json_push_kv_int(&ba, "op_return_nonzero_outputs",
                      rep->block_audit.op_return_nonzero_outputs);
+    json_push_kv_int(&ba, "audit_start_height",
+                     rep->block_audit.audit_start_height);
+    json_push_kv_int(&ba, "audit_end_height",
+                     rep->block_audit.audit_end_height);
+    if (rep->block_audit.max_shortfall_height >= 0) {
+        json_push_kv_int(&ba, "max_shortfall_height",
+                         rep->block_audit.max_shortfall_height);
+        supply_push_zat_and_zcl(&ba, "max_shortfall_zat",
+                                "max_shortfall_zcl",
+                                rep->block_audit.max_shortfall_zat);
+    }
+    if (rep->block_audit.first_burn_height >= 0)
+        json_push_kv_int(&ba, "first_burn_height",
+                         rep->block_audit.first_burn_height);
     json_push_kv_bool(&ba, "exact_provenance_complete",
                       rep->exact_provenance_complete);
     if (rep->exact_provenance_complete) {
@@ -722,11 +736,97 @@ static void supply_resolve_coins_tip(struct main_state *ms, int32_t *height_out,
     *tip_out = tip;
 }
 
-static bool supply_parse_audit_flag(const struct json_value *params)
+/* getsupplyinfo's optional positional args: ( audit_blocks, start_height,
+ * end_height ). Heights are meaningless without audit_blocks=true and
+ * default to the full 0..tip window. */
+struct supply_audit_args {
+    bool audit_blocks;
+    int32_t start_height;
+    int32_t end_height;
+};
+
+/* The message of a failed service call, or dflt when it is empty. */
+static const char *supply_result_text(const struct zcl_result *r,
+                                       const char *dflt)
 {
-    if (!params || params->type != JSON_ARR || params->num_children == 0)
-        return false; // raw-return-ok:default-instant-mode
-    return params->children[0].type == JSON_BOOL && params->children[0].val.b;
+    return r->message[0] ? r->message : dflt;
+}
+
+/* One optional positional height param: absent or JSON null keeps the
+ * default; present must be a JSON_INT. Returns 0 for absent (default), 1
+ * with *out filled for a value, -1 with why named for a mistyped param. */
+static int supply_height_param(const struct json_value *params, size_t idx,
+                               const char *name, int64_t *out,
+                               char *why, size_t why_cap)
+{
+    if (json_size(params) <= idx)
+        return 0;
+    const struct json_value *v = json_at(params, idx);
+    if (!v || v->type == JSON_NULL)
+        return 0;
+    if (v->type != JSON_INT) {
+        snprintf(why, why_cap, "Parameter %s must be an integer", name);
+        return -1; // raw-return-ok:caller-reports-why
+    }
+    *out = json_get_int(v);
+    return 1;
+}
+
+/* 0 <= start_height <= end_height <= tip, the range the audit accepts. */
+static bool supply_heights_in_range(int64_t start, int64_t end, int64_t tip)
+{
+    return start >= 0 && start <= end && end <= tip;
+}
+
+/* Parse getsupplyinfo's positional params into *out (defaults: no audit,
+ * full 0..tip range). audit_blocks is an optional bool; the heights are
+ * optional JSON ints requiring audit_blocks=true. Writes a refusal reason
+ * into why and returns false on any invalid input. */
+static bool supply_parse_audit_args(const struct json_value *params,
+                                    int32_t tip_height,
+                                    struct supply_audit_args *out,
+                                    char *why, size_t why_cap)
+{
+    out->audit_blocks = false;
+    out->start_height = 0;
+    out->end_height = tip_height;
+    if (why && why_cap)
+        why[0] = '\0';
+    if (!params || params->type != JSON_ARR)
+        return true; // raw-return-ok:no-params-default-window
+    if (params->num_children > 3) {
+        snprintf(why, why_cap, "Expected at most 3 parameter(s), got %zu",
+                 params->num_children);
+        return false;
+    }
+    const struct json_value *ab = json_at(params, 0);
+    if (ab && ab->type != JSON_NULL) {
+        if (ab->type != JSON_BOOL) {
+            snprintf(why, why_cap, "Parameter audit_blocks must be a boolean");
+            return false;
+        }
+        out->audit_blocks = json_get_bool(ab);
+    }
+    int64_t start = 0, end = tip_height;
+    int hs = supply_height_param(params, 1, "start_height", &start, why,
+                                 why_cap);
+    int he = supply_height_param(params, 2, "end_height", &end, why, why_cap);
+    if (hs < 0 || he < 0)
+        return false; // raw-return-ok:why-names-the-param
+    if ((hs > 0 || he > 0) && !out->audit_blocks) {
+        snprintf(why, why_cap,
+                 "start_height and end_height require audit_blocks=true");
+        return false;
+    }
+    if (!supply_heights_in_range(start, end, (int64_t)tip_height)) {
+        snprintf(why, why_cap,
+                 "Expected 0 <= start_height <= end_height <= %d",
+                 (int)tip_height);
+        return false;
+    }
+    out->start_height = (int32_t)start;
+    out->end_height = (int32_t)end;
+    return true;
 }
 
 /* getsupplyinfo: exact-to-the-zatoshi full-node monetary supply accounting. */
@@ -735,13 +835,20 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
 {
     struct blockchain_context *ctx = blockchain_ctx();
     RPC_HELP(help, result,
-        "getsupplyinfo ( audit_blocks )\n"
+        "getsupplyinfo ( audit_blocks, start_height, end_height )\n"
         "\nReturns an exact-to-the-zatoshi monetary supply balance sheet at "
         "the atomic coins tip: scheduled subsidy, transparent UTXO total, "
         "Sprout/Sapling pool totals, circulating supply, unclaimed/burned gap, "
         "and conservation status. Pass audit_blocks=true to scan local block "
         "bodies for provably unspendable outputs and exact unclaimed/burned "
-        "attribution.\n");
+        "attribution; start_height/end_height (optional integers, requiring "
+        "audit_blocks=true, 0 <= start_height <= end_height <= tip) bound the "
+        "scan to a targeted height window for fast forensic audits, "
+        "defaulting to the full 0..tip range. block_audit also pinpoints "
+        "audit_start_height/audit_end_height, the largest single-block "
+        "under-subsidy shortfall (max_shortfall_height/max_shortfall_zat) "
+        "and the first height with a burned unspendable output "
+        "(first_burn_height).\n");
 
     sqlite3 *cdb = progress_store_db();
     if (!cdb) {
@@ -759,6 +866,13 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
     char hex[65] = {0};
     supply_resolve_coins_tip(ctx->main_state, &tip_height, &tip, hex);
 
+    struct supply_audit_args sa;
+    char why[128];
+    if (!supply_parse_audit_args(params, tip_height, &sa, why, sizeof(why))) {
+        json_set_str(result, why);
+        LOG_FAIL("blockchain", "getsupplyinfo: %s", why);
+    }
+
     int64_t num_txs = 0, num_txouts = 0, total_amount = 0;
     if (!coins_kv_setinfo(cdb, &num_txs, &num_txouts, &total_amount)) {
         json_set_str(result, "coins setinfo failed");
@@ -775,17 +889,19 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
     supply_read_pools(cdb, tip_height, tip, &in);
 
     struct supply_block_audit audit;
-    if (supply_parse_audit_flag(params)) {
+    if (sa.audit_blocks) {
         if (!ctx->datadir || !ctx->datadir[0]) {
             json_set_str(result, "datadir not available for block supply audit");
             LOG_FAIL("blockchain", "getsupplyinfo: datadir not available");
         }
-        struct zcl_result ar = supply_audit_disk_blocks(
-            ctx->main_state, ctx->datadir, &cp->consensus, tip_height, &audit);
+        struct zcl_result ar = supply_audit_disk_blocks_range(
+            ctx->main_state, ctx->datadir, &cp->consensus,
+            sa.start_height, sa.end_height, &audit);
         if (!ar.ok) {
-            json_set_str(result, ar.message[0] ? ar.message : "block supply audit failed");
+            json_set_str(result,
+                         supply_result_text(&ar, "block supply audit failed"));
             LOG_FAIL("blockchain", "getsupplyinfo: %s",
-                     ar.message[0] ? ar.message : "block supply audit failed");
+                     supply_result_text(&ar, "block supply audit failed"));
         }
         in.block_audit = &audit;
     }
@@ -793,9 +909,10 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
     struct supply_report rep;
     struct zcl_result rr = supply_compute_report(&in, &rep);
     if (!rr.ok) {
-        json_set_str(result, rr.message[0] ? rr.message : "supply accounting computation failed");
+        json_set_str(result, supply_result_text(
+                     &rr, "supply accounting computation failed"));
         LOG_FAIL("blockchain", "getsupplyinfo: %s",
-                 rr.message[0] ? rr.message : "supply_compute_report failed");
+                 supply_result_text(&rr, "supply accounting computation failed"));
     }
 
     char sapling_hex[65];
