@@ -19,6 +19,7 @@
 
 #include "test/test_core.h"
 
+#include "conditions/checkpoint_bundle_install_ready.h" /* held window walk */
 #include "conditions/checkpoint_header_solution_repair.h"
 
 #include "chain/chain.h"
@@ -425,6 +426,37 @@ static int chsr_case_persist_edges(void)
     return failures;
 }
 
+/* The engine holds the rung window walk for this same target (boot's pre-arm
+ * or the install-ready condition's arm): the remedy must NOT re-arm single
+ * mode — checkpoint_header_fetch_arm resets the core window state — so the
+ * walk's progress survives the round and nothing is persisted by it. */
+static int chsr_case_window_walk_held(void)
+{
+    int failures = 0;
+    struct chsr_fx fx;
+    chsr_fx_open(&fx, "window");
+
+    CHSR_CHECK("window: the boot pre-arm arms the walk for the target",
+               checkpoint_bundle_install_ready_boot_arm_window(CHSR_FX_H,
+                                                               fx.hash.data));
+    checkpoint_header_fetch_offer(&fx.hdr, &fx.hash);
+    CHSR_CHECK("window: the walk captured the offered header (progress 1)",
+               checkpoint_header_fetch_window_progress() == 1 &&
+               !checkpoint_header_fetch_has_capture());
+    CHSR_CHECK("window: remedy skips while the walk is held (no single re-arm)",
+               checkpoint_header_solution_repair_test_remedy() ==
+                   (int)COND_REMEDY_SKIP);
+    CHSR_CHECK("window: the armed walk SURVIVED the remedy round",
+               checkpoint_bundle_window_walk_holds(CHSR_FX_H, fx.hash.data) &&
+               checkpoint_header_fetch_is_armed() &&
+               checkpoint_header_fetch_window_progress() == 1);
+    CHSR_CHECK("window: the waiting round persisted nothing",
+               !chsr_durable(&fx));
+    checkpoint_bundle_install_ready_test_reset();
+    chsr_fx_close(&fx);
+    return failures;
+}
+
 static int chsr_lifecycle_cases(void)
 {
     int failures = 0;
@@ -433,6 +465,7 @@ static int chsr_lifecycle_cases(void)
     failures += chsr_case_remedy_arm();
     failures += chsr_case_engine();
     failures += chsr_case_persist_edges();
+    failures += chsr_case_window_walk_held();
     return failures;
 }
 

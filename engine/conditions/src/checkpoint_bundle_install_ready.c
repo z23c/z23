@@ -43,6 +43,7 @@
 #include "util/thread_registry.h"                      /* thread_registry_request_shutdown */
 #include "validation/main_state.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,16 @@ static bool cbir_episode_may_open(int32_t target_h, const uint8_t target_hash[32
     return true;
 }
 
+/* The staged target's Equihash solution is durably available (the same
+ * predicate this condition's respawn gate and the sibling repair's witness
+ * read). */
+static bool cbir_solution_landed(int32_t target_h, const uint8_t target_hash[32])
+{
+    struct uint256 cp_hash;
+    memcpy(cp_hash.data, target_hash, 32);
+    return checkpoint_header_solution_available(target_h, &cp_hash);
+}
+
 static bool detect_checkpoint_bundle_install_ready(void)
 {
     struct main_state *ms = cbir_main_state();
@@ -155,13 +166,15 @@ static bool detect_checkpoint_bundle_install_ready(void)
      * until checkpoint_header_solution_repair peer-fetches + persists it; arming
      * the install-on-next-boot before then would only burn the bounded install
      * budget (BOOT_INSTALL_BUNDLE_MAX) on a solutionless retriable defer. Wait
-     * for the sibling repair to land it first. */
-    {
-        struct uint256 cp_hash;
-        memcpy(cp_hash.data, target_hash, 32);
-        if (!checkpoint_header_solution_available(target_h, &cp_hash))
-            return false; // raw-return-ok:checkpoint-header-solution-not-yet-backfilled
-    }
+     * for the sibling repair to land it first — EXCEPT while this engine
+     * already holds the rung window walk (boot's pre-arm or this condition's
+     * own arm): the walk's 28 hash-pinned captures include the rung top, so
+     * the episode opens now and urgent() stages the completed window —
+     * persisting the top's solution with the other 27 — on the next tick
+     * instead of after the single-header repair round-trip. */
+    if (!cbir_solution_landed(target_h, target_hash) &&
+        !checkpoint_bundle_window_walk_holds(target_h, target_hash))
+        return false; // raw-return-ok:checkpoint-header-solution-not-yet-backfilled
     /* While the strand holds no episode starts: no attempt is consumed,
      * nothing latches and no operator page is raised for a node that keeps
      * syncing. It arms as on main once the strand stops holding. */
@@ -187,8 +200,75 @@ static _Atomic int g_window_seen;
 static _Atomic int g_window_baseline;       /* progressing() delta baseline */
 static _Atomic int g_window_refusals;
 
+/* The rung (height, hash) of the walk the ENGINE armed — boot's pre-arm or
+ * this condition's own arm. g_window_walk_h < 0: none. Guarded by
+ * g_window_walk_mu so concurrent stall re-arms and reads never race on the
+ * (height, hash) pair. Cleared whenever the walk is consumed or no longer
+ * waited on so a subsequent single-header arm is never misidentified as an
+ * active window walk. The sibling single-header repair reads it so it never
+ * clobbers a held walk with checkpoint_header_fetch_arm (that single-mode arm
+ * clears the core window depth/progress). */
+static pthread_mutex_t g_window_walk_mu = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_window_walk_h = -1;
+static uint8_t g_window_walk_hash[32];
+
 /* The compiled rung and the -flysync / island-fact route test live in
  * checkpoint_rung_install_strand.c, shared with the install-boot refusal. */
+
+/* Record the walk identity; callers arm the core walk first. */
+static void cbir_walk_note(int32_t rung_h, const uint8_t rung_hash[32])
+{
+    pthread_mutex_lock(&g_window_walk_mu);
+    memcpy(g_window_walk_hash, rung_hash, 32);
+    g_window_walk_h = rung_h;
+    pthread_mutex_unlock(&g_window_walk_mu);
+}
+
+static void cbir_walk_clear(void)
+{
+    pthread_mutex_lock(&g_window_walk_mu);
+    g_window_walk_h = -1;
+    memset(g_window_walk_hash, 0, sizeof(g_window_walk_hash));
+    pthread_mutex_unlock(&g_window_walk_mu);
+}
+
+bool checkpoint_bundle_window_walk_holds(int32_t rung_h, const uint8_t hash[32])
+{
+    if (rung_h < 0 || !hash)
+        return false; // raw-return-ok:invalid-args
+    if (!checkpoint_header_fetch_is_armed())
+        return false; // raw-return-ok:walk-consumed-or-disarmed-no-walk-held
+    pthread_mutex_lock(&g_window_walk_mu);
+    bool match = g_window_walk_h == rung_h &&
+                 memcmp(g_window_walk_hash, hash, 32) == 0;
+    pthread_mutex_unlock(&g_window_walk_mu);
+    return match;
+}
+
+/* Boot pre-arm (see the header). Arms the core walk and records it exactly as
+ * cbir_window_arm_if_stalled would, so the stall re-arm, the progressing()
+ * budget refresh and the repair's non-clobber check all treat it as this
+ * condition's own held walk. */
+bool checkpoint_bundle_install_ready_boot_arm_window(int32_t rung_h,
+                                                     const uint8_t rung_hash[32])
+{
+    if (rung_h < 0 || !rung_hash || rung_h + 1 < ISLAND_ANCHOR_WINDOW)
+        return false; // raw-return-ok:invalid-args-mirrors-the-core-arm-guard
+    struct uint256 top;
+    memcpy(top.data, rung_hash, 32);
+    checkpoint_header_fetch_arm_window(rung_h, &top, ISLAND_ANCHOR_WINDOW);
+    cbir_walk_note(rung_h, rung_hash);
+    int64_t now = platform_time_monotonic_ms();
+    atomic_store(&g_window_armed_ms, now);
+    atomic_store(&g_window_moved_ms, now);
+    atomic_store(&g_window_seen, 0);
+    LOG_INFO(CBIR_SUBSYS, "[condition:%s] boot pre-armed the rung window walk "
+             "h=%d (%d headers) — the first connected peer completes it and the "
+             "next install-ready round stages it (the rung top's solution with "
+             "the other 27) instead of waiting out the single-header repair "
+             "round-trips", CBIR_NAME, (int)rung_h, ISLAND_ANCHOR_WINDOW);
+    return true;
+}
 
 /* This node's own header chain at rung..rung-27, top first. The rung row's
  * chainwork must equal the compiled rung chainwork the island root work is
@@ -285,13 +365,15 @@ static void cbir_window_take(int32_t rung_h, const struct uint256 *own)
     int n = checkpoint_header_fetch_take_window(w, CHECKPOINT_HEADER_FETCH_WINDOW_MAX, &top);
     if (n > 0) {
         atomic_store(&g_window_armed_ms, 0);
+        cbir_walk_clear();
         (void)cbir_window_stage(w, n, top, rung_h, own);
     }
     free(w);
 }
 
-/* Arm the walk when this condition holds none or it stalled. The single-header
- * repair has finished: detect requires the rung solution to be durable. */
+/* Arm the walk when this condition holds none or it stalled. With the rung
+ * solution already durable the single-header repair has finished; with a
+ * boot-held walk the episode opened before it landed. */
 static void cbir_window_arm_if_stalled(const struct rom_state_rung *rung)
 {
     int64_t now = platform_time_monotonic_ms();
@@ -306,6 +388,7 @@ static void cbir_window_arm_if_stalled(const struct rom_state_rung *rung)
     struct uint256 top;
     memcpy(top.data, rung->cp.block_hash, 32);
     checkpoint_header_fetch_arm_window(rung->cp.height, &top, ISLAND_ANCHOR_WINDOW);
+    cbir_walk_note(rung->cp.height, rung->cp.block_hash);
     atomic_store(&g_window_armed_ms, now);
     atomic_store(&g_window_moved_ms, now);
     atomic_store(&g_window_seen, 0);
@@ -360,6 +443,7 @@ static enum cbir_window cbir_window_ready(struct main_state *ms, int32_t target_
         /* No longer waiting on a walk: progressing() stops vouching for it,
          * so READY and REFUSED rounds count toward the budget as before. */
         atomic_store(&g_window_armed_ms, 0);
+        cbir_walk_clear();
         blocker_clear(CBIR_WINDOW_BLOCKER_ID);
     }
     return state;
@@ -380,6 +464,29 @@ static enum condition_remedy_result cbir_arm_gate(struct main_state *ms, int32_t
         return COND_REMEDY_OK;
     atomic_store(&g_strand_round, true);
     return COND_REMEDY_SKIP;
+}
+
+/* The remedy's gate sequence. While this engine holds the rung window walk the
+ * arm gate runs FIRST: staging a completed walk persists the rung top's
+ * solution with the other 27 headers, so the gate itself lands the
+ * availability the re-check reads (the fresh cold-start path — no
+ * single-header repair round-trip). Every other route keeps the
+ * sibling-repair solution gate ahead of the arm gate exactly as before, and
+ * every route re-reads it after the gate so no round that staged nothing ever
+ * burns the bounded install budget. */
+static enum condition_remedy_result cbir_remedy_gates(struct main_state *ms,
+                                                      int32_t target_h,
+                                                      const uint8_t target_hash[32])
+{
+    if (!checkpoint_bundle_window_walk_holds(target_h, target_hash) &&
+        !cbir_solution_landed(target_h, target_hash))
+        return COND_REMEDY_SKIP; // raw-return-ok:solution-not-yet-backfilled-do-not-burn-budget
+    enum condition_remedy_result gate = cbir_arm_gate(ms, target_h, target_hash);
+    if (gate != COND_REMEDY_OK)
+        return gate;
+    if (!cbir_solution_landed(target_h, target_hash))
+        return COND_REMEDY_SKIP; // raw-return-ok:staged-window-did-not-land-the-solution
+    return COND_REMEDY_OK;
 }
 
 static enum condition_remedy_result remedy_checkpoint_bundle_install_ready(void)
@@ -405,15 +512,7 @@ static enum condition_remedy_result remedy_checkpoint_bundle_install_ready(void)
         free(bundle);
         return COND_REMEDY_SKIP; // raw-return-ok:precondition-regressed-this-tick
     }
-    {
-        struct uint256 cp_hash;
-        memcpy(cp_hash.data, target_hash, 32);
-        if (!checkpoint_header_solution_available(target_h, &cp_hash)) {
-            free(bundle);
-            return COND_REMEDY_SKIP; // raw-return-ok:solution-not-yet-backfilled-do-not-burn-budget
-        }
-    }
-    enum condition_remedy_result gate = cbir_arm_gate(ms, target_h, target_hash);
+    enum condition_remedy_result gate = cbir_remedy_gates(ms, target_h, target_hash);
     if (gate != COND_REMEDY_OK) {
         free(bundle);
         return gate;
@@ -582,6 +681,7 @@ void checkpoint_bundle_install_ready_test_reset(void)
     atomic_store(&g_window_baseline, 0);
     atomic_store(&g_window_refusals, 0);
     atomic_store(&g_strand_round, false);
+    cbir_walk_clear();
     blocker_clear(CBIR_WINDOW_BLOCKER_ID);
     checkpoint_rung_install_strand_test_reset();
     condition_reset_state(&c_checkpoint_bundle_install_ready);

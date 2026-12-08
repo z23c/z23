@@ -28,6 +28,7 @@
 
 #include "framework/condition.h"
 
+#include "conditions/checkpoint_bundle_install_ready.h" /* held window walk */
 #include "conditions/checkpoint_header_solution_repair.h"
 
 #include "chain/chainparams.h"                         /* chain_params_get */
@@ -290,7 +291,19 @@ static enum condition_remedy_result remedy_checkpoint_header_solution_repair(voi
     }
 
     /* (2) Not yet captured — (re-)arm the bounded getheaders span. The net
-     * thread sends it to a capable peer; the capture arrives on a later tick. */
+     * thread sends it to a capable peer; the capture arrives on a later tick.
+     * UNLESS the engine already holds the rung window walk for this same
+     * target (boot's pre-arm or the install-ready condition's arm): the
+     * walk's 28 hash-pinned captures include this very header, and a
+     * single-mode arm RESETS the walk's core state
+     * (checkpoint_header_fetch_arm clears the window depth/progress), which
+     * is the clobber the fresh cold-start path cannot afford. Wait for the
+     * walk instead: the install-ready condition stages the completed window
+     * — persisting this header's solution with the other 27 — and this
+     * episode clears on that durable fact. */
+    if (checkpoint_bundle_window_walk_holds(tgt.height, cp_hash.data))
+        return COND_REMEDY_SKIP; // raw-return-ok:rung-window-walk-held-it-delivers-this-solution
+
     checkpoint_header_fetch_arm(tgt.height, &cp_hash);
 
     int peers = chsr_peer_count();

@@ -18,10 +18,32 @@
 #ifndef ZCL_CONDITIONS_CHECKPOINT_BUNDLE_INSTALL_READY_H
 #define ZCL_CONDITIONS_CHECKPOINT_BUNDLE_INSTALL_READY_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 void register_checkpoint_bundle_install_ready(void);
 
+/* Boot pre-arm (the fresh cold-start path): arm the 28-header rung window
+ * walk for (rung_h, rung_hash) NOW. Boot calls this when a staged rung
+ * bundle's install deferred on the not-yet-durable window, so the FIRST
+ * connected peer completes the walk in one round trip and this condition
+ * stages it — instead of the node first fetching a stale compiled-checkpoint
+ * single header, refusing it, and re-arming round by round. Records the walk
+ * as this condition's own held walk (a stall re-arms it; the attempt budget
+ * does not latch while it waits) and as the engine-held walk the sibling
+ * single-header repair refuses to clobber. Returns false only for invalid
+ * args. */
+bool checkpoint_bundle_install_ready_boot_arm_window(int32_t rung_h,
+                                                     const uint8_t rung_hash[32]);
+
+/* True while an engine-armed window walk (the boot pre-arm above or this
+ * condition's own arm) is still held by the net fetch for EXACTLY this rung —
+ * in flight, or complete and waiting to be staged. The single-header repair
+ * consults this so its checkpoint_header_fetch_arm() never resets an armed
+ * walk (that single-mode arm clears the core window state). */
+bool checkpoint_bundle_window_walk_holds(int32_t rung_h, const uint8_t hash[32]);
+
 #ifdef ZCL_TESTING
-#include <stdbool.h>
 struct main_state;
 /* Reset all module-static state + the condition's engine state between tests. */
 void checkpoint_bundle_install_ready_test_reset(void);

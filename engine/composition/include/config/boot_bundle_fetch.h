@@ -262,6 +262,10 @@ struct consensus_state_install_runtime_result;
 void boot_auto_install_refusal_for_test(
     const char *datadir, const char *bundle_path,
     const struct consensus_state_install_runtime_result *rr);
+/* Drive boot_auto_install_bundle.c's rung-window boot pre-arm decision (a
+ * staged rung bundle on the window route whose window is not durably stored
+ * arms the 28-header walk) without running the rest of boot_select_state_source. */
+void boot_auto_install_prearm_rung_window_for_test(const char *datadir);
 #endif
 #endif
 

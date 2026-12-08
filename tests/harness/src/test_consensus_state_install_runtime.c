@@ -29,6 +29,7 @@
 #include "conditions/checkpoint_bundle_install_ready.h"
 #include "conditions/checkpoint_header_solution_repair.h"
 #include "config/boot.h"
+#include "config/boot_bundle_fetch.h"          /* rung-window boot pre-arm seam */
 #include "config/boot_internal.h"
 #include "config/boot_wallet_phrase.h"
 #include "config/boot_error.h"

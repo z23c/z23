@@ -32,6 +32,7 @@
 #include "config/boot_consensus_bundle_marker.h"
 #include "config/rom_fetch_orphan_sweep.h"      /* once-per-boot stale-partial sweep */
 #include "net/checkpoint_header_fetch.h"       /* pre-arm compiled-checkpoint capture */
+#include "conditions/checkpoint_bundle_install_ready.h" /* rung-window boot pre-arm */
 #include "conditions/no_state_source.h"        /* LOUD no-state-source signage */
 #include "conditions/checkpoint_rung_install_strand.h" /* strand refusal code */
 #include "jobs/reducer_frontier.h"             /* reducer_frontier_provable_tip_cached */
@@ -836,7 +837,42 @@ static bool auto_install_detected(struct node_db *ndb, struct main_state *ms,
     return installed;
 }
 
+/* Pre-arm the 28-header rung window walk when this boot leaves a staged rung
+ * bundle uninstalled because its window is not durably stored yet — the exact
+ * card W precondition the installer's own deferral refused on
+ * (checkpoint_rung_window_ready_refuses), so the FIRST connected peer
+ * completes the walk in one round trip and checkpoint_bundle_install_ready
+ * stages + installs on it, instead of the node fetching the stale
+ * compiled-checkpoint single header, refusing it and re-arming round by round
+ * (measured 55 s of serialized round-trips on a fresh Wave 3 C3 node). A
+ * staged bundle that is not a rung on the window route — a legacy keystone
+ * bundle — keeps the compiled single-header arm above untouched. */
+static void bss_prearm_rung_window_fetch(bool installed, const char *datadir)
+{
+    if (installed)
+        return; /* an installed bundle needs no window walk */
+    char *bundle = boot_autodetect_consensus_bundle(datadir);
+    if (!bundle)
+        return; /* nothing staged: installed, refused, or none */
+    int32_t rung_h = 0;
+    uint8_t rung_hash[32];
+    bool rung_route = boot_staged_bundle_wait_target(bundle, &rung_h, rung_hash) &&
+                      checkpoint_rung_at(rung_h, rung_hash) &&
+                      checkpoint_rung_window_route();
+    bool window_missing = rung_route &&
+                          checkpoint_rung_window_ready_refuses(bundle, NULL, 0);
+    free(bundle);
+    if (window_missing)
+        (void)checkpoint_bundle_install_ready_boot_arm_window(rung_h, rung_hash);
+}
+
 #ifdef ZCL_TESTING
+void boot_auto_install_prearm_rung_window_for_test(const char *datadir)
+{
+    if (datadir && datadir[0])
+        bss_prearm_rung_window_fetch(false, datadir);
+}
+
 void boot_auto_install_refusal_for_test(
     const char *datadir, const char *bundle_path,
     const struct consensus_state_install_runtime_result *rr)
@@ -915,8 +951,16 @@ bool boot_maybe_auto_install_consensus_bundle(struct node_db *ndb,
         }
     }
 
-    if (!installed)
+    if (!installed) {
         installed = auto_install_detected(ndb, ms, datadir, &installed_height);
+        /* A staged rung bundle this boot DEFERRED (its 28-header window not
+         * durable) pre-arms the window walk NOW, replacing the
+         * compiled-checkpoint single arm from boot_select_state_source — the
+         * first connected peer then completes the walk and the install-ready
+         * condition stages it, instead of the serialized single-header
+         * fetch/refuse/re-arm round-trips. */
+        bss_prearm_rung_window_fetch(installed, datadir);
+    }
 
     /* Post-install repair wiring — first drop any borrowed HAVE_DATA claims
      * the verbatim ladder load admitted (boot_post_install_drop_borrowed_
@@ -1111,7 +1155,9 @@ void boot_select_state_source(struct node_db *ndb, struct main_state *ms,
 
     /* 1b/1c — a complete-state install (durable request OR autodetected bundle)
      * SUPERSEDES the transparent-only from-anchor reset (which leaves shielded
-     * state empty → the anchor_backfill_gap wedge). */
+     * state empty → the anchor_backfill_gap wedge). A deferred rung bundle
+     * pre-arms its window walk inside (boot_maybe_auto_install_consensus_
+     * bundle). */
     out->auto_installed_bundle =
         boot_maybe_auto_install_consensus_bundle(ndb, ms, ctx->datadir,
                                                  !ctx->no_legacy_auto_import);

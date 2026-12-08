@@ -52,7 +52,9 @@ static bool crw_chain(struct crw_fixture *f, int divert)
     return true;
 }
 
-static bool crw_open(struct crw_fixture *f, const char *tag, int divert)
+/* The fixture minus the rung solution: the DEFERRED cold-start state (the
+ * install waits on the window walk, the sibling repair on its target). */
+static bool crw_open_base(struct crw_fixture *f, const char *tag, int divert)
 {
     memset(f, 0, sizeof(*f));
     main_state_init(&f->ms);
@@ -70,10 +72,17 @@ static bool crw_open(struct crw_fixture *f, const char *tag, int divert)
     snprintf(name, sizeof(name), "consensus-state-bundle-%d.sqlite", FSI_RUNG_H);
     checkpoint_bundle_install_ready_test_set_main_state(&f->ms);
     checkpoint_bundle_install_ready_test_set_datadir(f->dir);
-    /* The single-header repair already persisted the rung's own solution. */
     f->ready = mkdir(bundles, 0700) == 0 && csir_touch(bundles, name) && crw_chain(f, divert) &&
-        progress_store_open(f->dir) &&
-        stage_repair_header_solution_save(progress_store_db(), FSI_RUNG_H, &f->is.hash[0], &f->is.w[0]);
+        progress_store_open(f->dir);
+    return f->ready;
+}
+
+static bool crw_open(struct crw_fixture *f, const char *tag, int divert)
+{
+    /* The single-header repair already persisted the rung's own solution. */
+    f->ready = crw_open_base(f, tag, divert) &&
+        stage_repair_header_solution_save(progress_store_db(), FSI_RUNG_H,
+                                          &f->is.hash[0], &f->is.w[0]);
     return f->ready;
 }
 
@@ -295,11 +304,149 @@ static int crw_case_ready_stops_progress(void)
 
 #include "consensus_state_rung_strand_test.h"
 
+/* The boot pre-arm DECISION (the Wave 3 C3 cold-start fix): a staged rung
+ * bundle whose 28-header window is not durable arms the window walk; nothing
+ * staged, a durable window, a non-rung route or a taken-over route arms
+ * nothing (the compiled single-header arm's lane). */
+static int crw_case_boot_prearm_decision(void)
+{
+    int failures = 0;
+    struct crw_fixture f;
+    bool open = crw_open_base(&f, "decide", -1);
+    CSIR_CHECK("prearm: fixture opens (rung solution NOT durable)", open);
+    char bundles[320], name[96];
+    snprintf(bundles, sizeof(bundles), "%s/bundles", f.dir);
+    snprintf(name, sizeof(name), "consensus-state-bundle-%d.sqlite", FSI_RUNG_H);
+
+    /* Positive: rung bundle staged + window not durable -> window walk armed. */
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("prearm: staged rung bundle arms the window walk",
+               open && checkpoint_header_fetch_is_armed() &&
+               checkpoint_bundle_window_walk_holds(FSI_RUNG_H, f.is.hash[0].data));
+    checkpoint_header_fetch_offer(&f.is.w[0], &f.is.hash[0]);
+    CSIR_CHECK("prearm: the armed fetch is a WALK (depth, not one header)",
+               open && checkpoint_header_fetch_window_progress() == 1);
+    checkpoint_bundle_install_ready_test_reset();
+    checkpoint_header_fetch_test_reset();
+
+    /* Nothing staged -> nothing to pre-arm. */
+    char bundle[320];
+    snprintf(bundle, sizeof(bundle), "%s/%s", bundles, name);
+    CSIR_CHECK("prearm: staged bundle removed", unlink(bundle) == 0);
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("prearm: no staged bundle -> no arm",
+               !checkpoint_header_fetch_is_armed());
+    CSIR_CHECK("prearm: bundle re-staged", csir_touch(bundles, name));
+
+    /* Durable window (all 28 stored + verified) -> no walk needed. */
+    bool stored = open;
+    for (int i = 0; stored && i < FSI_W; i++)
+        stored = stage_repair_header_solution_save(progress_store_db(), FSI_RUNG_H - i,
+                                                    &f.is.hash[i], &f.is.w[i]);
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("prearm: durable window -> no walk armed",
+               stored && !checkpoint_header_fetch_is_armed());
+
+    /* -flysync owns the state source -> not the rung window route -> no arm. */
+    flysync_island_set_requested(true);
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("prearm: -flysync route -> no arm",
+               !checkpoint_header_fetch_is_armed());
+    flysync_island_set_requested(false);
+
+    /* A bundle with no baked rung at its height (keystone lane) keeps the
+     * compiled single-header arm: the pre-arm decision touches nothing. */
+    CSIR_CHECK("prearm: rung bundle removed", unlink(bundle) == 0);
+    CSIR_CHECK("prearm: keystone-lane bundle staged",
+               csir_touch(bundles, "consensus-state-bundle-3199990.sqlite"));
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("prearm: keystone-routed bundle -> no window arm",
+               !checkpoint_header_fetch_is_armed() &&
+               !checkpoint_bundle_window_walk_holds(FSI_RUNG_H, f.is.hash[0].data));
+    crw_close(&f);
+    return failures;
+}
+
+/* The cold-start cure end-to-end on the DEFERRED fixture (rung solution never
+ * durable before the walk): the pre-armed walk survives the sibling repair's
+ * round (no single-header clobber), and the completed window is staged + the
+ * install armed URGENTLY — on a tick inside the 30s remedy backoff. */
+static int crw_case_boot_prearm_flow(void)
+{
+    int failures = 0;
+    struct crw_fixture f;
+    bool open = crw_open_base(&f, "flow", -1);
+    CSIR_CHECK("flow: fixture opens (rung solution NOT durable)", open);
+    checkpoint_header_solution_repair_test_set_main_state(&f.ms);
+    checkpoint_header_solution_repair_test_set_datadir(f.dir);
+    checkpoint_header_solution_repair_test_set_peer_count(1);
+
+    boot_auto_install_prearm_rung_window_for_test(f.dir);
+    CSIR_CHECK("flow: boot pre-armed the rung window walk",
+               open && checkpoint_header_fetch_is_armed() &&
+               checkpoint_bundle_window_walk_holds(FSI_RUNG_H, f.is.hash[0].data));
+
+    /* Partial walk progress: the repair round must not clobber it. */
+    for (int i = 0; i < 5; i++)
+        checkpoint_header_fetch_offer(&f.is.w[i], &f.is.hash[i]);
+    CSIR_CHECK("flow: walk progressed 5 of 28",
+               open && checkpoint_header_fetch_window_progress() == 5);
+    CSIR_CHECK("flow: repair remedy skips while the walk is held",
+               checkpoint_header_solution_repair_test_remedy() == (int)COND_REMEDY_SKIP);
+    CSIR_CHECK("flow: the armed walk SURVIVED the repair round (no clobber)",
+               checkpoint_header_fetch_is_armed() &&
+               checkpoint_header_fetch_window_progress() == 5 &&
+               checkpoint_bundle_window_walk_holds(FSI_RUNG_H, f.is.hash[0].data) &&
+               !stage_repair_header_solution_available(progress_store_db(), FSI_RUNG_H,
+                                                       &f.is.hash[0]));
+
+    /* Engine cadence: the episode opens on the held walk with the solution NOT
+     * durable, and the first round waits on the walk (no install armed). */
+    condition_engine_reset_for_testing();
+    register_checkpoint_bundle_install_ready();
+    const int64_t t0 = 1700000000;
+    CSIR_CHECK("flow: engine tick t0 (episode opens on the held walk)",
+               condition_engine_tick_one_at_for_testing(
+                   "checkpoint_bundle_install_ready", t0));
+    struct condition_runtime_snapshot s1;
+    memset(&s1, 0, sizeof(s1));
+    (void)condition_engine_get_registered_snapshot(
+        "checkpoint_bundle_install_ready", &s1);
+    CSIR_CHECK("flow: t0 round waited on the walk, install NOT armed",
+               s1.currently_active && !boot_install_bundle_pending(f.dir) &&
+               blocker_exists("checkpoint_rung_window_pending"));
+
+    /* The walk completes; urgent() fires the remedy on a tick INSIDE the 30s
+     * backoff: the window is staged (all 28 PoW-verified, including the rung
+     * top's solution) and the install armed — with no single-header repair
+     * round-trip ever landing the solution. */
+    for (int i = 5; i < FSI_W; i++)
+        checkpoint_header_fetch_offer(&f.is.w[i], &f.is.hash[i]);
+    CSIR_CHECK("flow: the walk completed (28 of 28)",
+               checkpoint_header_fetch_window_progress() == FSI_W);
+    CSIR_CHECK("flow: engine tick t0+2 (INSIDE the backoff): urgent fired",
+               condition_engine_tick_one_at_for_testing(
+                   "checkpoint_bundle_install_ready", t0 + 2));
+    CSIR_CHECK("flow: the urgent tick staged the window + the rung solution",
+               crw_staged(&f) == FSI_W - 1 &&
+               stage_repair_header_solution_available(progress_store_db(), FSI_RUNG_H,
+                                                      &f.is.hash[0]));
+    CSIR_CHECK("flow: install-on-next-boot armed without a repair round-trip",
+               boot_install_bundle_pending(f.dir) &&
+               !blocker_exists("checkpoint_rung_window_pending"));
+
+    condition_engine_reset_for_testing();
+    checkpoint_header_solution_repair_test_reset();
+    crw_close(&f);
+    return failures;
+}
+
 static int case_rung_window_condition(void)
 {
     return crw_case_stage_then_arm() + crw_case_work_mismatch() + crw_case_fetched_differs() +
            crw_case_equihash() + crw_case_flysync_route() + crw_case_island_route() +
-           crw_case_stored_route() + crw_case_ready_stops_progress() + case_rung_install_strand();
+           crw_case_stored_route() + crw_case_ready_stops_progress() + case_rung_install_strand() +
+           crw_case_boot_prearm_decision() + crw_case_boot_prearm_flow();
 }
 
 #endif /* CONSENSUS_STATE_RUNG_WINDOW_TEST_H */
