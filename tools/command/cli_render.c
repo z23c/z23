@@ -3068,18 +3068,15 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
-/* Shape-keyed success cards (supply, sync status, blockers): any alias
- * producing the schema gets the same card; each returns 0 otherwise. */
+/* Shape-keyed success cards (supply, sync status, validation status,
+ * blockers): any alias producing the schema gets the same card; the
+ * chain lives in cli_render_status.c and returns 0 when none matches. */
 static bool render_card(struct buf *b, const struct zcl_cli_render_env *env,
                         const struct json_value *root)
 {
     if (b->overflow || b->len > 0)
         return false;
-    b->len = zcl_cli_render_supply(root, env, b->p, b->cap);
-    if (b->len == 0)
-        b->len = zcl_cli_render_sync_status(root, env, b->p, b->cap);
-    if (b->len == 0)
-        b->len = zcl_cli_render_blockers(root, env, b->p, b->cap);
+    b->len = zcl_cli_render_core_card(root, env, b->p, b->cap);
     return b->len > 0;
 }
 

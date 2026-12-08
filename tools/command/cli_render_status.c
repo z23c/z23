@@ -4,6 +4,7 @@
  */
 
 #include "command/cli_render.h"
+#include "command/cli_render_priv.h"
 #include "json/json.h"
 
 #include <stdint.h>
@@ -591,9 +592,33 @@ size_t zcl_cli_render_blockers(const struct json_value *root,
 
 /* ── zcl.sync_status.v1 human card ─────────────────────────────────── */
 
-/* The plain-English phase for a sync state name, with '_' turned to ' '
- * for any state this table has not met yet. Writes the phrase into the
- * caller's buffer and returns it so it can be spliced into a headline. */
+/* The plain-English phrase for a state name: the label table first,
+ * then '_' turned to ' ' for any state the table has not met yet.
+ * Writes the phrase into the caller's buffer and returns it so it can
+ * be spliced into a headline. A NULL table uses the fallback alone. */
+static const char *status_state_phrase(char *phrase, size_t cap,
+                                       const struct status_label labels[],
+                                       size_t nlabels, const char *state)
+{
+    if (!state || !*state)
+        state = "unknown";
+    const char *mapped = status_label(labels, nlabels, state, NULL);
+    if (mapped) {
+        (void)snprintf(phrase, cap, "%s", mapped);
+        return phrase;
+    }
+    size_t w = 0;
+    while (state[w] != '\0' && w + 1 < cap) {
+        phrase[w] = state[w] == '_' ? ' '
+            : status_ascii((unsigned char)state[w]);
+        w++;
+    }
+    phrase[w] = '\0';
+    return phrase;
+}
+
+/* The plain-English phase for a sync state name, mapped through the
+ * sync table (see status_state_phrase). */
 static const char *sync_state_phrase(char *phrase, size_t cap,
                                      const char *state)
 {
@@ -613,22 +638,8 @@ static const char *sync_state_phrase(char *phrase, size_t cap,
         {"snapshot_receive", "receiving fast-sync snapshot"},
         {"failed", "failed"},
     };
-    if (!state || !*state)
-        state = "unknown";
-    const char *mapped = status_label(known, sizeof(known) / sizeof(known[0]),
-                                      state, NULL);
-    if (mapped) {
-        (void)snprintf(phrase, cap, "%s", mapped);
-        return phrase;
-    }
-    size_t w = 0;
-    while (state[w] != '\0' && w + 1 < cap) {
-        phrase[w] = state[w] == '_' ? ' '
-            : status_ascii((unsigned char)state[w]);
-        w++;
-    }
-    phrase[w] = '\0';
-    return phrase;
+    return status_state_phrase(phrase, cap, known,
+                               sizeof(known) / sizeof(known[0]), state);
 }
 
 /* "  integrity  ok (reconcile_required, degraded)": the verdict with the
@@ -701,29 +712,234 @@ static void sync_card(struct status_card *card,
                                           : "z23 core sync blockers");
 }
 
-size_t zcl_cli_render_sync_status(const struct json_value *root,
-                                  const struct zcl_cli_render_env *env,
-                                  char *out, size_t cap)
+/* Shared entry for the schema-keyed status cards: machines, wrong
+ * schemas, non-object data and short buffers get 0 without touching
+ * out (the canonical JSON stays the caller's answer); a human TTY gets
+ * the built card, cleared to 0 again if it did not fit. */
+static size_t status_schema_card(const struct json_value *root,
+                                 const struct zcl_cli_render_env *env,
+                                 char *out, size_t cap, const char *schema,
+                                 void (*build)(struct status_card *,
+                                               const struct zcl_cli_render_env *,
+                                               const struct json_value *))
 {
     if (!env || !env->human || !out || cap == 0)
         return 0;
     const struct json_value *data = root && root->type == JSON_OBJ
         ? json_get(root, "data") : NULL;
     if (!data || data->type != JSON_OBJ ||
-        strcmp(json_get_str(json_get(root, "data_schema")),
-               "zcl.sync_status.v1") != 0)
+        strcmp(json_get_str(json_get(root, "data_schema")), schema) != 0)
         return 0;
     size_t width = env->width >= 40 && env->width <= 240
         ? (size_t)env->width : 80;
     struct status_card card = {.out = out, .cap = cap, .width = width,
                                .ok = true};
     out[0] = '\0';
-    sync_card(&card, env, data);
+    build(&card, env, data);
     if (!card.ok) {
         out[0] = '\0';
         return 0;
     }
     return card.len;
+}
+
+size_t zcl_cli_render_sync_status(const struct json_value *root,
+                                  const struct zcl_cli_render_env *env,
+                                  char *out, size_t cap)
+{
+    return status_schema_card(root, env, out, cap, "zcl.sync_status.v1",
+                              sync_card);
+}
+
+/* ── zcl.validation_status.v1 human card ──────────────────────────── */
+
+/* The walk state in plain English. This schema's states are already
+ * words, so no table is needed: only '_' becomes ' '
+ * (not_initialized -> not initialized). */
+static const char *validation_state_phrase(char *phrase, size_t cap,
+                                           const char *state)
+{
+    return status_state_phrase(phrase, cap, NULL, 0, state);
+}
+
+/* percent_x10 clamped to 0..1000, so a corrupt or lying counter can
+ * never push the card past 100.0%. */
+static int validation_percent(const struct json_value *data)
+{
+    int64_t raw = status_int(data, "percent_x10", 0);
+    if (raw < 0)
+        return 0;
+    return raw > 1000 ? 1000 : (int)raw;
+}
+
+/* The headline, honest by construction: "complete (100.0% verified)"
+ * only when the fail-closed predicate agrees, "walk complete (scripts
+ * incomplete)" when the height got there but the scripts did not, and
+ * the live phase with its percentage otherwise. */
+static void validation_headline(struct status_card *card,
+                                const struct zcl_cli_render_env *env,
+                                const char *state, bool incomplete,
+                                int percent)
+{
+    char line[96];
+    if (strcmp(state, "disabled") == 0)
+        (void)snprintf(line, sizeof(line),
+                       "History validation: disabled (-nobgvalidation)");
+    else if (strcmp(state, "complete") == 0 && !incomplete)
+        (void)snprintf(line, sizeof(line),
+                       "History validation: complete (100.0%% verified)");
+    else if (strcmp(state, "complete") == 0)
+        (void)snprintf(line, sizeof(line),
+                       "History validation: walk complete (scripts "
+                       "incomplete)");
+    else {
+        char phrase[40];
+        validation_state_phrase(phrase, sizeof(phrase), state);
+        (void)snprintf(line, sizeof(line),
+                       "History validation: %s (%d.%d%%)", phrase,
+                       percent / 10, percent % 10);
+    }
+    status_put_ascii_fit(card, line, env->ansi);
+}
+
+/* The height row, omitted only for a disabled walk that never moved. */
+static void validation_height_row(struct status_card *card,
+                                  int64_t verified, int64_t chain,
+                                  bool disabled, int percent)
+{
+    if (disabled && verified == 0 && chain == 0)
+        return;
+    char row[64];
+    (void)snprintf(row, sizeof(row), "  height    %lld / %lld (%d.%d%%)",
+                   (long long)verified, (long long)chain, percent / 10,
+                   percent % 10);
+    status_put_ascii_fit(card, row, false);
+}
+
+/* What the walk has actually checked so far, with its speed when it
+ * is moving. */
+static void validation_checked_row(struct status_card *card,
+                                   const struct json_value *data)
+{
+    int64_t sigs = status_int(data, "sigs_verified", 0);
+    int64_t proofs = status_int(data, "proofs_verified", 0);
+    int64_t bps = status_int(data, "blocks_per_sec", 0);
+    char row[128];
+    int w = snprintf(row, sizeof(row),
+                     "  checked   %lld signatures, %lld shielded proofs",
+                     (long long)sigs, (long long)proofs);
+    if (bps > 0 && w > 0 && (size_t)w < sizeof(row))
+        (void)snprintf(row + w, sizeof(row) - (size_t)w, " (%lld blk/s)",
+                       (long long)bps);
+    status_put_ascii_fit(card, row, false);
+}
+
+/* Appends one warning fact, "; "-separated, clamped to the buffer so
+ * the join can never run off the end. */
+static size_t validation_join(char *detail, size_t used, size_t cap,
+                              const char *fact)
+{
+    if (used + 1 >= cap || !fact || !*fact)
+        return used;
+    const char *sep = used > 0 ? "; " : "";
+    int w = snprintf(detail + used, cap - used, "%s%s", sep, fact);
+    if (w <= 0)
+        return used;
+    return used + (size_t)w < cap ? used + (size_t)w : cap - 1;
+}
+
+/* The warning detail: exactly the non-zero facts this schema carries,
+ * never a rounder story. When the service flags the walk incomplete
+ * without exposing a count, that is the fact printed. */
+static void validation_warning_detail(char *detail, size_t cap,
+                                      int64_t skipped, int64_t undo_missing,
+                                      bool below_chain)
+{
+    char fact[64];
+    size_t used = 0;
+    detail[0] = '\0';
+    if (skipped > 0) {
+        (void)snprintf(fact, sizeof(fact),
+                       "%lld tx scripts skipped (missing undo)",
+                       (long long)skipped);
+        used = validation_join(detail, used, cap, fact);
+    }
+    if (undo_missing > 0) {
+        (void)snprintf(fact, sizeof(fact), "%lld blocks missing undo",
+                       (long long)undo_missing);
+        used = validation_join(detail, used, cap, fact);
+    }
+    if (below_chain)
+        used = validation_join(detail, used, cap, "walk below chain height");
+    if (used == 0)
+        (void)validation_join(detail, used, cap,
+                              "validation service reports it incomplete");
+}
+
+/* The fail-closed warning row and its wrapped detail. */
+static void validation_warning_row(struct status_card *card,
+                                   int64_t skipped, int64_t undo_missing,
+                                   bool below_chain)
+{
+    char detail[240], text[260];
+    validation_warning_detail(detail, sizeof(detail), skipped, undo_missing,
+                              below_chain);
+    (void)snprintf(text, sizeof(text), "    %s", detail);
+    status_put_ascii_fit(card, "  warning   verification incomplete", false);
+    status_put_ascii_fit(card, text, false);
+}
+
+/* The whole card. The incomplete predicate is fail-closed: any
+ * restored skip count, any undo-missing block this process saw, or a
+ * walk below chain height keeps the card from claiming completion,
+ * even when the document's own flag forgot to say so. */
+static void validation_card(struct status_card *card,
+                            const struct zcl_cli_render_env *env,
+                            const struct json_value *data)
+{
+    const char *state = status_text(data, "state", "unknown");
+    int64_t skipped = status_int(data, "script_verif_skipped_no_undo", 0);
+    int64_t undo_missing = status_int(data, "undo_missing_blocks", 0);
+    int64_t verified = status_int(data, "verified_height", 0);
+    int64_t chain = status_int(data, "chain_height", 0);
+    bool disabled = strcmp(state, "disabled") == 0;
+    bool incomplete = json_get_bool(json_get(data, "verification_incomplete")) ||
+                      skipped > 0 || undo_missing > 0 ||
+                      (chain > 0 && verified < chain);
+    int percent = validation_percent(data);
+    validation_headline(card, env, state, incomplete, percent);
+    validation_height_row(card, verified, chain, disabled, percent);
+    validation_checked_row(card, data);
+    if (incomplete && !disabled)
+        validation_warning_row(card, skipped, undo_missing,
+                               chain > 0 && verified < chain);
+    status_next(card, disabled || (strcmp(state, "complete") == 0 &&
+                                   !incomplete)
+                       ? "z23 status" : "z23 ops state bg_validation");
+}
+
+size_t zcl_cli_render_validation_status(const struct json_value *root,
+                                        const struct zcl_cli_render_env *env,
+                                        char *out, size_t cap)
+{
+    return status_schema_card(root, env, out, cap,
+                              "zcl.validation_status.v1", validation_card);
+}
+
+/* The shape-keyed success-card chain behind render_card() in
+ * cli_render.c: first matching schema wins, 0 when none does. */
+size_t zcl_cli_render_core_card(const struct json_value *root,
+                                const struct zcl_cli_render_env *env,
+                                char *out, size_t cap)
+{
+    size_t n = zcl_cli_render_supply(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_sync_status(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_validation_status(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_blockers(root, env, out, cap);
+    return n;
 }
 
 size_t zcl_cli_render_status_card(const struct json_value *data,

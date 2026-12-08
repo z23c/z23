@@ -5896,6 +5896,314 @@ static int test_sync_status_card_dispatch(void)
 
 #undef SYNC_DOC
 
+/* ── zcl.validation_status.v1 human card (cli_render_status.c) ────── */
+
+/* Envelope around one zcl.validation_status.v1 data object. */
+#define VALIDATION_DOC(data) \
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"core.sync.validation\"," \
+    "\"ok\":true,\"data_schema\":\"zcl.validation_status.v1\",\"data\":{" data "}}"
+
+/* The reply a fully verified node gives: clean counters, the walk at
+ * chain height, and percent_x10/_page telemetry present so the test
+ * proves none of it reaches the human card. */
+static const char VALIDATION_COMPLETE_DOC[] = VALIDATION_DOC(
+    "\"state\":\"complete\",\"verified_height\":670000,"
+    "\"chain_height\":670000,\"percent_x10\":1000,"
+    "\"sigs_verified\":1234567,\"proofs_verified\":89012,"
+    "\"blocks_per_sec\":0,\"script_verif_skipped_no_undo\":0,"
+    "\"undo_missing_blocks\":0,\"verification_incomplete\":false,"
+    "\"_page\":{\"view\":\"normal\",\"total_fields\":10,\"included\":10,"
+    "\"truncated\":false}");
+
+/* The history this card exists for: the walk reached chain height but
+ * 1983257 transaction scripts were skipped for missing undo data, so
+ * nothing here may claim full verification. */
+static const char VALIDATION_SKIPPED_DOC[] = VALIDATION_DOC(
+    "\"state\":\"complete\",\"verified_height\":669755,"
+    "\"chain_height\":670000,\"percent_x10\":999,"
+    "\"sigs_verified\":2514174,\"proofs_verified\":76423,"
+    "\"blocks_per_sec\":0,\"script_verif_skipped_no_undo\":1983257,"
+    "\"undo_missing_blocks\":0,\"verification_incomplete\":true,"
+    "\"_page\":{\"view\":\"normal\",\"total_fields\":10,\"included\":10,"
+    "\"truncated\":false}");
+
+/* Mid-walk: 42.7% of the chain at 185 blocks per second. */
+static const char VALIDATION_RUNNING_DOC[] = VALIDATION_DOC(
+    "\"state\":\"running\",\"verified_height\":286000,"
+    "\"chain_height\":670000,\"percent_x10\":427,"
+    "\"sigs_verified\":900000,\"proofs_verified\":40000,"
+    "\"blocks_per_sec\":185,\"script_verif_skipped_no_undo\":0,"
+    "\"undo_missing_blocks\":0,\"verification_incomplete\":true");
+
+/* This process watched blocks advance with unverified scripts: the
+ * independent undo_missing_blocks tally is the named fact, next to the
+ * still-short walk. */
+static const char VALIDATION_UNDO_DOC[] = VALIDATION_DOC(
+    "\"state\":\"running\",\"verified_height\":669999,"
+    "\"chain_height\":670000,\"percent_x10\":999,"
+    "\"sigs_verified\":2000000,\"proofs_verified\":90000,"
+    "\"blocks_per_sec\":0,\"script_verif_skipped_no_undo\":0,"
+    "\"undo_missing_blocks\":12,\"verification_incomplete\":true");
+
+/* -nobgvalidation: the walk is off entirely, nothing was checked, and
+ * the card must not pretend anything was. */
+static const char VALIDATION_DISABLED_DOC[] = VALIDATION_DOC(
+    "\"state\":\"disabled\",\"verified_height\":0,\"chain_height\":0,"
+    "\"percent_x10\":0,\"sigs_verified\":0,\"proofs_verified\":0,"
+    "\"blocks_per_sec\":0,\"script_verif_skipped_no_undo\":0,"
+    "\"undo_missing_blocks\":0,\"verification_incomplete\":true");
+
+/* Render doc through the validation card into out; false when the card
+ * refuses (machine output, wrong shape, or a short buffer). */
+static bool validation_card_try(const char *doc, int width, bool ansi,
+                                char *out, size_t cap, size_t *len)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    *len = 0;
+    if (json_read(&root, doc, strlen(doc))) {
+        *len = zcl_cli_render_validation_status(&root, &e, out, cap);
+        json_free(&root);
+    }
+    return *len > 0;
+}
+
+static int test_validation_card_complete(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("validation card: truly complete is calm, honest, telemetry-free") {
+        ASSERT(validation_card_try(VALIDATION_COMPLETE_DOC, 80, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "History validation: complete (100.0% verified)\n"
+                           "  height    670000 / 670000 (100.0%)\n"
+                           "  checked   1234567 signatures, 89012 shielded "
+                           "proofs\n"
+                           "next: z23 status\n");
+        ASSERT(strstr(out, "warning") == NULL);
+        ASSERT(strstr(out, "percent_x10") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        ASSERT(strstr(out, "total_fields") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        ASSERT(validation_card_try(VALIDATION_COMPLETE_DOC, 40, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "History validation: complete (100.0%\nverified)\n")
+               != NULL);
+        ASSERT(strstr(out, "  height    670000 / 670000 (100.0%)\n") != NULL);
+
+        ASSERT(validation_card_try(VALIDATION_COMPLETE_DOC, 80, true, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mHistory validation: complete (100.0% "
+                           "verified)\033[0m\n") != NULL);
+        cr_strip_ansi(out);
+        ASSERT(strstr(out, "next: z23 status\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_validation_card_scripts_incomplete(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("validation card: skipped scripts are named, never overclaimed") {
+        ASSERT(validation_card_try(VALIDATION_SKIPPED_DOC, 80, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "History validation: walk complete (scripts "
+                           "incomplete)\n"
+                           "  height    669755 / 670000 (99.9%)\n"
+                           "  checked   2514174 signatures, 76423 shielded "
+                           "proofs\n"
+                           "  warning   verification incomplete\n"
+                           "    1983257 tx scripts skipped (missing undo); "
+                           "walk below chain height\n"
+                           "next: z23 ops state bg_validation\n");
+        ASSERT(strstr(out, "complete (100.0% verified)") == NULL);
+        ASSERT(strstr(out, "1983257") != NULL);
+        ASSERT(strstr(out, "percent_x10") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+
+        ASSERT(validation_card_try(VALIDATION_SKIPPED_DOC, 40, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "History validation: walk complete\n"
+                           "(scripts incomplete)\n") != NULL);
+        ASSERT(strstr(out, "    1983257 tx scripts skipped (missing\n"
+                           "undo); walk below chain height\n") != NULL);
+        ASSERT(strstr(out, "next: z23 ops state bg_validation\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_validation_card_running(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("validation card: a running walk shows its live pace and gaps") {
+        ASSERT(validation_card_try(VALIDATION_RUNNING_DOC, 80, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "History validation: running (42.7%)\n"
+                           "  height    286000 / 670000 (42.7%)\n"
+                           "  checked   900000 signatures, 40000 shielded "
+                           "proofs (185 blk/s)\n"
+                           "  warning   verification incomplete\n"
+                           "    walk below chain height\n"
+                           "next: z23 ops state bg_validation\n");
+        ASSERT(strstr(out, "42.7%") != NULL);
+        ASSERT(strstr(out, "185 blk/s") != NULL);
+        ASSERT(strstr(out, "percent_x10") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+
+        ASSERT(validation_card_try(VALIDATION_UNDO_DOC, 80, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "History validation: running (99.9%)\n"
+                           "  height    669999 / 670000 (99.9%)\n"
+                           "  checked   2000000 signatures, 90000 shielded "
+                           "proofs\n"
+                           "  warning   verification incomplete\n"
+                           "    12 blocks missing undo; walk below chain "
+                           "height\n"
+                           "next: z23 ops state bg_validation\n");
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(cr_pure_ascii(out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_validation_card_disabled(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("validation card: a disabled walk stays quiet and honest") {
+        ASSERT(validation_card_try(VALIDATION_DISABLED_DOC, 80, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "History validation: disabled (-nobgvalidation)\n"
+                           "  checked   0 signatures, 0 shielded proofs\n"
+                           "next: z23 status\n");
+        ASSERT(strstr(out, "warning") == NULL);
+        ASSERT(strstr(out, "height") == NULL);
+        ASSERT(strstr(out, "percent_x10") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        ASSERT(validation_card_try(VALIDATION_DISABLED_DOC, 40, false, out,
+                                   sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "History validation: disabled\n"
+                           "(-nobgvalidation)\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_validation_card_refusals(void)
+{
+    int failures = 0;
+    char out[512];
+    TEST("validation card declines machines, other shapes, short buffers") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        struct json_value root;
+        ASSERT(json_read(&root, VALIDATION_RUNNING_DOC,
+                        strlen(VALIDATION_RUNNING_DOC)));
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_validation_status(&root, &machine, out,
+                                                 sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_validation_status(NULL, &e, out,
+                                                sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_validation_status(&root, &e, NULL,
+                                                sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_validation_status(&root, &e, out, 0) == 0);
+        ASSERT(zcl_cli_render_validation_status(&root, &e, out, 16) == 0);
+        ASSERT(out[0] == '\0' && strlen(out) < sizeof(out));
+        json_free(&root);
+
+        static const char *const wrong[] = {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.sync_status.v1\",\"data\":{\"state\":"
+            "\"complete\"}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.validation_status.v1\",\"data\":[]}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.validation_status.v1\"}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+            "{\"state\":\"complete\"}}",
+        };
+        for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            ASSERT(json_read(&root, wrong[i], strlen(wrong[i])));
+            memset(out, 'Q', sizeof(out));
+            ASSERT(zcl_cli_render_validation_status(&root, &e, out,
+                                                     sizeof(out)) == 0);
+            ASSERT(out[0] == 'Q');
+            json_free(&root);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_validation_card_dispatch(void)
+{
+    int failures = 0;
+    char out[2048];
+    char direct[2048];
+    size_t n;
+    TEST("validation card renders through zcl_cli_render_doc, human only") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        n = zcl_cli_render_doc(VALIDATION_SKIPPED_DOC,
+                               strlen(VALIDATION_SKIPPED_DOC),
+                               "core.sync.validation", &e, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out) && out[0] != '{');
+        size_t m;
+        ASSERT(validation_card_try(VALIDATION_SKIPPED_DOC, 80, false, direct,
+                                   sizeof(direct), &m));
+        ASSERT(m == n);
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(strstr(out, "walk complete (scripts incomplete)") != NULL);
+        ASSERT(strstr(out, "1983257") != NULL);
+        ASSERT(strstr(out, "\"data_schema\"") == NULL);
+        ASSERT(strstr(out, "percent_x10") == NULL);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_doc(VALIDATION_SKIPPED_DOC,
+                                  strlen(VALIDATION_SKIPPED_DOC),
+                                  "core.sync.validation", &machine, out,
+                                  sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef VALIDATION_DOC
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
@@ -5922,6 +6230,12 @@ int test_cli_render(void)
     failures += test_sync_status_card_unsafe_override();
     failures += test_sync_status_card_refusals();
     failures += test_sync_status_card_dispatch();
+    failures += test_validation_card_complete();
+    failures += test_validation_card_scripts_incomplete();
+    failures += test_validation_card_running();
+    failures += test_validation_card_disabled();
+    failures += test_validation_card_refusals();
+    failures += test_validation_card_dispatch();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

@@ -49,4 +49,27 @@ size_t zcl_cli_render_sync_status(const struct json_value *root,
                                   const struct zcl_cli_render_env *env,
                                   char *out, size_t cap);
 
+/* Render the zcl.validation_status.v1 history-validation card
+ * (`z23 core sync validation`) for a human terminal: one bold headline
+ * that only says "complete (100.0% verified)" when the fail-closed
+ * predicate agrees, the height and checked rows, and — whenever the
+ * walk is short, transactions were skipped for missing undo, or this
+ * process tallied undo-missing blocks — the warning row naming exactly
+ * those non-zero facts, never more. Machine telemetry (percent_x10,
+ * _page descriptors) never appears. Returns bytes written
+ * (NUL-terminated, < cap), or 0 when the document is not a validation
+ * status report, output is for a machine, or the buffer is short — the
+ * caller then prints the canonical JSON. */
+size_t zcl_cli_render_validation_status(const struct json_value *root,
+                                        const struct zcl_cli_render_env *env,
+                                        char *out, size_t cap);
+
+/* The shape-keyed success-card chain behind render_card() in
+ * cli_render.c: supply, sync status, validation status, blockers —
+ * first matching schema wins. Returns the winner's bytes, or 0 when no
+ * shape matches (machine output, wrong schema or a short buffer). */
+size_t zcl_cli_render_core_card(const struct json_value *root,
+                                const struct zcl_cli_render_env *env,
+                                char *out, size_t cap);
+
 #endif /* ZCL_CLI_RENDER_PRIV_H */
