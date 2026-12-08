@@ -7,6 +7,9 @@
 #include "command/release_pindex_crypto.h"
 #include "base/hex.h"
 #include "crypto/sha256.h"
+#include "json/json.h"
+#include "kernel/command_registry.h"
+#include "test/test_core.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -132,6 +135,91 @@ static int rpc_verify_tampers(const struct fd_pindex_pin_set *pins1,
     return failures;
 }
 
+static bool rpc_write_file(const char *path, const char *data, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+    bool ok = fwrite(data, 1u, len, fp) == len;
+    return fclose(fp) == 0 && ok;
+}
+
+static void rpc_run_ops_verify(const char *idx_path, const char *pins_path,
+                               const char *sig_csv, const char *platform,
+                               int64_t min_seq, int64_t now_unix,
+                               struct zcl_command_reply *reply)
+{
+    struct json_value in;
+    json_init(&in);
+    json_set_object(&in);
+    (void)json_push_kv_str(&in, "index_file", idx_path);
+    (void)json_push_kv_str(&in, "pin_file", pins_path);
+    (void)json_push_kv_str(&in, "sig_files", sig_csv);
+    if (platform)
+        (void)json_push_kv_str(&in, "platform", platform);
+    if (min_seq > 0)
+        (void)json_push_kv_int(&in, "min_seq", min_seq);
+    (void)json_push_kv_int(&in, "now_unix", now_unix);
+
+    struct zcl_command_request req;
+    memset(&req, 0, sizeof(req));
+    req.input = &in;
+    zcl_command_reply_init(reply, "zcl.ops_release_index_verify.v1");
+    zcl_native_handle_ops_release_index_verify(&req, reply);
+    json_free(&in);
+}
+
+static int rpc_verify_ops_command(const char *ptxt2,
+                                  const struct fd_pindex_sig sigs[2])
+{
+    int failures = 0;
+    char dir[256], idx_p[320], pins_p[320], s0_p[320], s1_p[320], csv[700];
+    test_make_tmpdir(dir, sizeof(dir), "pindex_ops", "verify");
+    (void)snprintf(idx_p, sizeof(idx_p), "%s/index.txt", dir);
+    (void)snprintf(pins_p, sizeof(pins_p), "%s/pins.txt", dir);
+    (void)snprintf(s0_p, sizeof(s0_p), "%s/s0.sig", dir);
+    (void)snprintf(s1_p, sizeof(s1_p), "%s/s1.sig", dir);
+    (void)snprintf(csv, sizeof(csv), "%s,%s", s0_p, s1_p);
+
+    static char e0[FD_PINDEX_SIG_TEXT_MAX], e1[FD_PINDEX_SIG_TEXT_MAX];
+    size_t l0 = 0, l1 = 0;
+    bool wrote = rpc_write_file(idx_p, k_real_pindex, sizeof(k_real_pindex) - 1u) &&
+                 rpc_write_file(pins_p, ptxt2, strlen(ptxt2)) &&
+                 release_pindex_sig_format(&sigs[0], e0, sizeof(e0), &l0) &&
+                 release_pindex_sig_format(&sigs[1], e1, sizeof(e1), &l1) &&
+                 rpc_write_file(s0_p, e0, l0) &&
+                 rpc_write_file(s1_p, e1, l1);
+    RPC_CHECK("ops.release.index-verify temp fixtures written", wrote);
+    if (!wrote) {
+        test_rm_rf_recursive(dir);
+        return failures;
+    }
+
+    struct zcl_command_reply rep;
+    rpc_run_ops_verify(idx_p, pins_p, csv, "windows-x86_64", 77, 1796800000, &rep);
+    const struct json_value *plat = json_get(&rep.data, "platform");
+    const struct json_value *bsha = plat ? json_get(plat, "bootstrap_sha256") : NULL;
+    RPC_CHECK("ops.release.index-verify passes 2-of-2 and returns windows-x86_64 digests",
+              rep.status == ZCL_COMMAND_STATUS_PASSED &&
+              bsha && bsha->type == JSON_STR && json_get_str(bsha)[0] == '9');
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_verify(idx_p, pins_p, csv, "windows-x86_64", 78, 1796800000, &rep);
+    RPC_CHECK("ops.release.index-verify refuses rollback min_seq",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "INDEX_ROLLBACK") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_verify(idx_p, pins_p, csv, "freebsd-amd64", 77, 1796800000, &rep);
+    RPC_CHECK("ops.release.index-verify refuses missing platform triple",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "PLATFORM_MISSING") == 0);
+    zcl_command_reply_free(&rep);
+
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int case_pindex_real_crypto(void)
 {
     int failures = 0;
@@ -171,5 +259,6 @@ int case_pindex_real_crypto(void)
 
     failures += rpc_verify_quorums(&pins1, &pins2, sigs);
     failures += rpc_verify_tampers(&pins1, &sigs[0]);
+    failures += rpc_verify_ops_command(ptxt2, sigs);
     return failures;
 }

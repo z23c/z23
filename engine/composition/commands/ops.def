@@ -1527,6 +1527,26 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_release_inspect)
 
+ZCL_COMMAND_READY_READ(
+    "ops.release.index-verify", "ops.release", "",
+    "Verify a signed z23-pindex-v1 multi-platform release index",
+    "Reads a canonical z23-pindex-v1 index file, a zrs1 owner pin file, and one "
+    "or more comma-separated detached z23-pindex-sig-v1 signature files. "
+    "Enforces k-of-n distinct pinned signers under FIPS 205 SLH-DSA-SHAKE-128s "
+    "and SHA3-512 binding, checks validity window and optional min_seq rollback "
+    "floor, and optionally resolves one platform triple (linux-x86_64, "
+    "darwin-arm64, windows-x86_64) to its manifest, installer and bootstrap "
+    "SHA-256 digests.",
+    ZCL_COMMAND_RESULT_BUDGET, "release,index,verify,pindex,slhdsa,windows,pin",
+    "zcl.ops_release_index_verify.input.v1", "zcl.ops_release_index_verify.v1",
+    "index_file,pin_file,sig_files,min_seq,platform,now_unix",
+    "index_file,pin_file,sig_files",
+    "z23 ops release index-verify --index_file=<z23-pindex-v1> --pin_file=<z23-release-pins.txt> --sig_files=<sig1[,sig2]> --platform=windows-x86_64",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_release_index_verify)
+
 ZCL_COMMAND_READY_COMMAND(
     "ops.release.sign", "ops.release", "",
     "Sign a release already accepted into main",

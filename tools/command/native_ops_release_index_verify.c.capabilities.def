@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare read-only filesystem capability for ops.release.index-verify. */
+ZCL_MODULE_CAPABILITY("tools/command/native_ops_release_index_verify.c",
+    CAP_FS_READ,
+    "Reads regular z23-pindex-v1, owner pin, and z23-pindex-sig-v1 files to verify multi-platform release indices.")

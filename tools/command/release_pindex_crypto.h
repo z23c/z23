@@ -58,4 +58,11 @@ bool release_pindex_verify_real(const char *index_text, size_t index_len,
                                 enum fd_pindex_auth_err *auth_err,
                                 enum fd_pindex_err *policy_err);
 
+struct zcl_command_request;
+struct zcl_command_reply;
+
+void zcl_native_handle_ops_release_index_verify(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply);
+
 #endif /* ZCL_COMMAND_RELEASE_PINDEX_CRYPTO_H */
