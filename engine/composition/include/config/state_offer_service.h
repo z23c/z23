@@ -148,6 +148,9 @@ void state_offer_service_test_invalidate(void);
 void state_offer_service_test_hold_artifact(int32_t bundle_height);
 /* Run the mint-if-we-hold-something decision against an injected tip. */
 void state_offer_service_test_ensure_identity(int32_t tip);
+void state_offer_service_test_tick_identity(int32_t tip);
+bool state_offer_service_test_refresh_running(void);
+void state_offer_service_test_wait_refresh(void);
 /* True iff this node can sign an offer right now. */
 bool state_offer_service_test_have_identity(void);
 /* How many times the "offerable bundle, no online identity" WARN was emitted. */

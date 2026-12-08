@@ -942,6 +942,91 @@ static int late_registered_bundle_is_offered(void)
     return failures;
 }
 
+static pthread_mutex_t g_async_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_async_gate_cv = PTHREAD_COND_INITIALIZER;
+static bool g_async_gate_entered;
+static bool g_async_gate_release;
+
+static bool blocking_fixture_reader(const char *path, int32_t *out_height,
+                                    uint8_t out_block_hash[32],
+                                    uint8_t out_receipt_id[32])
+{
+    pthread_mutex_lock(&g_async_gate_lock);
+    g_async_gate_entered = true;
+    pthread_cond_broadcast(&g_async_gate_cv);
+    while (!g_async_gate_release)
+        pthread_cond_wait(&g_async_gate_cv, &g_async_gate_lock);
+    pthread_mutex_unlock(&g_async_gate_lock);
+    return cache_fixture_reader(path, out_height, out_block_hash, out_receipt_id);
+}
+
+static bool async_wait_entered(void)
+{
+    pthread_mutex_lock(&g_async_gate_lock);
+    while (!g_async_gate_entered)
+        pthread_cond_wait(&g_async_gate_cv, &g_async_gate_lock);
+    bool ok = g_async_gate_entered;
+    pthread_mutex_unlock(&g_async_gate_lock);
+    return ok;
+}
+
+static void async_release_gate(void)
+{
+    pthread_mutex_lock(&g_async_gate_lock);
+    g_async_gate_release = true;
+    pthread_cond_broadcast(&g_async_gate_cv);
+    pthread_mutex_unlock(&g_async_gate_lock);
+}
+
+static int tick_snapshot_refresh_is_nonblocking(void)
+{
+    int failures = 0;
+    TEST_CASE("peer-link tick offloads bundle manifest refresh off the message thread") {
+        char dir[PATH_MAX], bundles[PATH_MAX];
+        test_make_tmpdir(dir, sizeof(dir), "state_offer_async", "nonblock");
+        snprintf(bundles, sizeof(bundles), "%s/bundles", dir);
+        ASSERT(mkdir(bundles, 0700) == 0);
+        rom_seed_reset();
+        uint8_t content[64 * 1024];
+        gen_bundle_content(content, sizeof(content));
+        ASSERT(write_bundle_file(bundles, "consensus-state-bundle-780.sqlite", content, sizeof(content)));
+        struct rom_artifact art;
+        ASSERT_EQ(rom_seed_register(dir, "bundles/consensus-state-bundle-780.sqlite", NULL, &art), ROM_REG_OK);
+
+        const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
+        ASSERT(cp != NULL);
+        g_cache_reader_height = cp->height;
+        int32_t tip = cp->height + 100000;
+        pthread_mutex_lock(&g_async_gate_lock);
+        g_async_gate_entered = false;
+        g_async_gate_release = false;
+        pthread_mutex_unlock(&g_async_gate_lock);
+        state_offer_service_test_set_manifest_reader(blocking_fixture_reader);
+        state_offer_service_start(dir, NULL);
+        uint32_t base = state_offer_service_test_manifest_opens();
+
+        /* Tick returns immediately while the worker is blocked in manifest open. */
+        state_offer_service_test_tick_identity(tip);
+        ASSERT(async_wait_entered());
+        ASSERT(state_offer_service_test_refresh_running());
+        ASSERT(!state_offer_service_test_have_identity());
+
+        async_release_gate();
+        state_offer_service_test_wait_refresh();
+        ASSERT(!state_offer_service_test_refresh_running());
+
+        /* Next tick reaps the worker and provisions the offering identity. */
+        state_offer_service_test_tick_identity(tip);
+        ASSERT(state_offer_service_test_have_identity());
+        ASSERT_EQ(state_offer_service_test_manifest_opens(), base + 1);
+        state_offer_service_test_set_manifest_reader(NULL);
+        state_offer_service_shutdown();
+        rom_seed_reset();
+        test_rm_rf_recursive(dir);
+    } TEST_END
+    return failures;
+}
+
 static int manifest_cache_skips_unchanged_bundles(void)
 {
     int failures = 0;
@@ -1607,6 +1692,7 @@ int test_state_offer_store(void)
     failures += missing_bundle_file_fails_closed_with_named_log();
     failures += manifest_cache_skips_unchanged_bundles();
     failures += late_registered_bundle_is_offered();
+    failures += tick_snapshot_refresh_is_nonblocking();
     state_offer_store_reset();
     return failures;
 }

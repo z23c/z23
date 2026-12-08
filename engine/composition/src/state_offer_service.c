@@ -20,6 +20,7 @@
 // or stalled transfer is observable rather than a quiet gap.
 
 #include "config/state_offer_service.h"
+#include "state_offer_service_internal.h"
 #include "config/state_offer_fresh_bootstrap.h"
 #include "config/wallet_history_provider.h"
 #include "services/wallet_history_receive.h"
@@ -67,28 +68,10 @@
 #include <sys/stat.h>
 #include <string.h>
 
-#define SOSVC_SUBSYS "state_offer"
-
 /* Rebuild the artifact snapshot at most this often. Opening a bundle's SQLite
  * manifest is not something to do once per handshake, and the set of artifacts
  * a node holds changes on the exporter's cadence, not on a peer's. */
 #define SOSVC_SNAPSHOT_TTL_S 300
-
-/* One artifact this node holds and could offer. Everything except the tip and
- * the signature is stable for the life of the file, so it is cached. */
-struct sosvc_artifact {
-    bool used;
-    int32_t bundle_height;
-    uint8_t header_hash[32];
-    uint8_t content_digest[32];
-    uint8_t chunk_root[32];
-    uint8_t producer_receipt_id[32];
-    uint64_t content_bytes;
-    uint32_t num_chunks;
-    uint32_t chunk_size;
-    uint8_t filename[STATE_OFFER_NAME_MAX];
-    uint16_t filename_len;
-};
 
 static char g_datadir[1024];
 static struct node_db *g_ndb;
@@ -117,6 +100,10 @@ static bool g_fetch_staged;
 static bool g_fallback_raised;
 static struct state_offer_record g_fetch_target;
 static _Atomic bool g_fetch_stopping;
+static pthread_t g_refresh_thread;
+static _Atomic bool g_refresh_running;
+static bool g_refresh_started;
+static _Atomic bool g_refresh_stopping;
 static enum sol_receive_result g_fetch_result;
 static struct { uint32_t done, total; uint64_t bytes, size; bool dirty; } g_fetch_progress;
 static pthread_mutex_t g_history_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -133,16 +120,6 @@ static int64_t sosvc_now_unix(void)
 static int64_t sosvc_now_ms(void)
 {
     return platform_time_monotonic_ms();
-}
-
-/* Equality of two 32-byte digests in time independent of WHERE they differ: a
- * compare that stops at the first differing byte tells the peer that supplied
- * the other digest how far ours matched. Every such compare here uses this. */
-static bool sosvc_digest_eq(const uint8_t a[32], const uint8_t b[32])
-{
-    uint8_t diff[32];
-    for (size_t i = 0; i < 32; i++) diff[i] = (uint8_t)(a[i] ^ b[i]);
-    return zcl_bytes_all_zero(diff, sizeof(diff));
 }
 
 /* This node's MMB peaks digest at its own tip — the accumulator a phase-2
@@ -168,261 +145,12 @@ static bool sosvc_mmb_peaks_digest(uint8_t out[32])
     return false;
 }
 
-#ifdef ZCL_TESTING
-static _Atomic uint32_t g_test_opens;
-static state_offer_service_test_reader_fn g_test_reader;
-#endif
-
-/* Read-only datadir descriptor: the directory capability the install-verify
- * receipt lives in (consensus_state_artifact_evidence_open's datadir_fd
- * contract). Passing -1 hides the receipt this exact binary wrote seconds
- * earlier, so every manifest open re-runs the O(bundle-size) deep verify —
- * the 6.2 s peer-link tick stall measured during IBD catchup. A failed open
- * is only "no receipt" (fail-soft); Windows has no POSIX dirfd, so -1 there. */
-static int sosvc_open_receipt_datadir_fd(void)
-{
-#ifdef _WIN32
-    return -1;
-#else
-    if (!g_datadir[0])
-        return -1;
-    return open(g_datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-#endif
-}
-
-/* Read the height, block hash and mint identity out of one bundle file. This is
- * the only reason the producer touches disk, and why the result is cached. */
-static bool sosvc_read_manifest(const char *path, int32_t *out_height,
-                                uint8_t out_block_hash[32],
-                                uint8_t out_receipt_id[32])
-{
-#ifdef ZCL_TESTING
-    atomic_fetch_add(&g_test_opens, 1);
-    if (g_test_reader)
-        return g_test_reader(path, out_height, out_block_hash, out_receipt_id);
-#endif
-    struct consensus_state_artifact_evidence *evidence = NULL;
-    struct consensus_state_bundle_manifest manifest;
-    memset(&manifest, 0, sizeof(manifest));
-    int dir_fd = sosvc_open_receipt_datadir_fd();
-    struct zcl_result r = consensus_state_artifact_evidence_open_verified(
-        path, dir_fd, &evidence, &manifest, NULL, NULL, NULL);
-#if !defined(_WIN32)
-    if (dir_fd >= 0)
-        (void)close(dir_fd); /* the open is synchronous: all paths below are closed */
-#endif
-    if (evidence)
-        consensus_state_artifact_evidence_free(evidence);
-    if (!r.ok || manifest.height <= 0)
-        return false;
-    *out_height = manifest.height;
-    memcpy(out_block_hash, manifest.block_hash, 32);
-    /* The mint's logical artifact digest: stable for the bundle, distinct
-     * across mints, and the natural dedup key for the same bundle offered by
-     * several peers. */
-    memcpy(out_receipt_id, manifest.artifact_digest, 32);
-    return true;
-}
-
-/* Compose the absolute path rom_seed's own read path resolves for a
- * registered artifact: `g_datadir` + "/" + `filename`. `filename` already
- * carries any "bundles/" prefix rom_seed_register stored it under — a
- * root-scan artifact is a bare basename, while the bundles/ subdir scan and
- * every reseed caller (boot_bundle_fetch.c, bundle_exporter.c) register it as
- * "ROM_SEED_BUNDLES_SUBDIR/<name>" (see net/rom_seed.h) — so no second
- * "bundles/" belongs here; rom_seed_read_chunk (net/rom_seed.c) and
- * platform_positioned_file_open_beneath() resolve the SAME `datadir` + "/" +
- * `filename` shape, and this is the one place in this file that repeats it,
- * so the two paths cannot re-drift. */
-static bool sosvc_artifact_path(char *out, size_t out_sz, const char *filename)
-{
-    if (!g_datadir[0]) return false; /* never started, or a datadir start() refused */
-    int n = snprintf(out, out_sz, "%s/%s", g_datadir, filename);
-    return n > 0 && (size_t)n < out_sz;
-}
-/* The part of stat() that says "this is still the same file, unmodified". */
-struct sosvc_file_id {
-    uint64_t dev;
-    uint64_t ino;
-    int64_t size;
-    int64_t mtime_sec;
-    int64_t mtime_nsec;
-};
-
-static bool sosvc_file_id_read(const char *path, struct sosvc_file_id *id)
-{
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return false;
-    id->dev = (uint64_t)st.st_dev;
-    id->ino = (uint64_t)st.st_ino;
-    id->size = (int64_t)st.st_size;
-    id->mtime_sec = (int64_t)st.st_mtime;
-#ifdef _WIN32
-    id->mtime_nsec = 0;
-#else
-    id->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
-#endif
-    return true;
-}
-
-/* One artifact whose bundle manifest this file already opened and validated.
- * The key is everything that can change while the answer stays the same:
- * the catalog identity rom_seed hashed at registration (filename, whole-file
- * SHA3, size, chunk root) plus the file's own stat identity, so a replaced or
- * rewritten file misses and is validated again. Only successful opens are
- * cached; a failed open is retried on every refresh (it logs, and it is the
- * rare case). Touched only by the single refresher (g_refreshing), never under
- * g_lock. */
-struct sosvc_manifest_cache {
-    bool used;
-    char filename[ROM_SEED_NAME_MAX];
-    uint8_t whole_sha3[32];
-    uint8_t chunk_root[32];
-    uint64_t size_bytes;
-    struct sosvc_file_id id;
-    int32_t height;
-    uint8_t block_hash[32];
-    uint8_t receipt_id[32];
-};
-
-static struct sosvc_manifest_cache g_mcache[STATE_OFFER_MAX_PER_PEER];
-static struct sosvc_manifest_cache g_mcache_next[STATE_OFFER_MAX_PER_PEER];
 static struct sosvc_artifact g_build[STATE_OFFER_MAX_PER_PEER];
 static bool g_refreshing;
 
-static bool sosvc_cache_key_matches(const struct sosvc_manifest_cache *c,
-                                    const struct rom_artifact *a,
-                                    const struct sosvc_file_id *id)
+static bool sosvc_refresh_abort_requested(void)
 {
-    return c->used && strcmp(c->filename, a->filename) == 0 &&
-           sosvc_digest_eq(c->whole_sha3, a->whole_sha3) &&
-           sosvc_digest_eq(c->chunk_root, a->chunk_root) &&
-           c->size_bytes == a->size_bytes && c->id.dev == id->dev &&
-           c->id.ino == id->ino && c->id.size == id->size &&
-           c->id.mtime_sec == id->mtime_sec &&
-           c->id.mtime_nsec == id->mtime_nsec;
-}
-
-static const struct sosvc_manifest_cache *
-sosvc_cache_find(const struct rom_artifact *a, const struct sosvc_file_id *id)
-{
-    for (size_t i = 0; i < STATE_OFFER_MAX_PER_PEER; i++)
-        if (sosvc_cache_key_matches(&g_mcache[i], a, id))
-            return &g_mcache[i];
-    return NULL;
-}
-
-/* Is this registered artifact something the offer path could ever describe? */
-static bool sosvc_artifact_eligible(const struct rom_artifact *a)
-{
-    return a->used && a->kind == ROM_ARTIFACT_CONSENSUS_BUNDLE &&
-           a->chunk_size == ROM_SEED_CHUNK_SIZE && a->num_chunks != 0 &&
-           zcl_path_leaf(a->filename)[0] != '\0' &&
-           strlen(zcl_path_leaf(a->filename)) < STATE_OFFER_NAME_MAX;
-}
-
-enum sosvc_resolve { SOSVC_RESOLVE_FAILED, SOSVC_RESOLVE_CACHED,
-                     SOSVC_RESOLVE_OPENED, SOSVC_RESOLVE_ABORT };
-
-/* Height, block hash and receipt id of one artifact: from the cache when the
- * key still matches, else by opening and validating the bundle. The open is
- * skipped (ABORT) once shutdown has been asked for, so shutdown never waits on
- * a fresh validation. On a cache hit or an open, `*next` is the entry to carry
- * into the next cache generation. */
-static enum sosvc_resolve sosvc_resolve_manifest(
-    const struct rom_artifact *a, const char *path,
-    struct sosvc_manifest_cache *next)
-{
-    struct sosvc_file_id id;
-    bool have_stat = sosvc_file_id_read(path, &id);
-    const struct sosvc_manifest_cache *hit =
-        have_stat ? sosvc_cache_find(a, &id) : NULL;
-    if (hit) {
-        *next = *hit;
-        return SOSVC_RESOLVE_CACHED;
-    }
-    if (thread_registry_shutdown_requested())
-        return SOSVC_RESOLVE_ABORT;
-    memset(next, 0, sizeof(*next));
-    if (!sosvc_read_manifest(path, &next->height, next->block_hash,
-                             next->receipt_id))
-        return SOSVC_RESOLVE_FAILED;
-    next->used = have_stat;
-    snprintf(next->filename, sizeof(next->filename), "%s", a->filename);
-    memcpy(next->whole_sha3, a->whole_sha3, 32);
-    memcpy(next->chunk_root, a->chunk_root, 32);
-    next->size_bytes = a->size_bytes;
-    if (have_stat)
-        next->id = id;
-    return SOSVC_RESOLVE_OPENED;
-}
-
-static void sosvc_fill_artifact(struct sosvc_artifact *s,
-                                const struct rom_artifact *a,
-                                const struct sosvc_manifest_cache *m)
-{
-    memset(s, 0, sizeof(*s));
-    s->used = true;
-    s->bundle_height = m->height;
-    memcpy(s->header_hash, m->block_hash, 32);
-    memcpy(s->content_digest, a->whole_sha3, 32);
-    memcpy(s->chunk_root, a->chunk_root, 32);
-    memcpy(s->producer_receipt_id, m->receipt_id, 32);
-    s->content_bytes = a->size_bytes;
-    s->num_chunks = a->num_chunks;
-    s->chunk_size = a->chunk_size;
-    const char *name = zcl_path_leaf(a->filename);
-    s->filename_len = (uint16_t)strlen(name);
-    memcpy(s->filename, name, s->filename_len);
-}
-
-struct sosvc_refresh_tally {
-    uint32_t built;
-    uint32_t opened;
-    uint32_t cached;
-    bool aborted;
-};
-
-/* Build the offerable set into g_build / g_mcache_next. Takes no lock and may
- * open bundles; only the one refresher (g_refreshing) runs it. */
-static int sosvc_build_snapshot(struct sosvc_refresh_tally *t)
-{
-    static struct rom_artifact artifacts[ROM_SEED_MAX_ARTIFACTS];
-    memset(artifacts, 0, sizeof(artifacts));
-    memset(g_build, 0, sizeof(g_build));
-    memset(g_mcache_next, 0, sizeof(g_mcache_next));
-    int n = rom_seed_list(artifacts, ROM_SEED_MAX_ARTIFACTS);
-    for (int i = 0; i < n && t->built < STATE_OFFER_MAX_PER_PEER; i++) {
-        const struct rom_artifact *a = &artifacts[i];
-        char path[1024];
-        if (!sosvc_artifact_eligible(a) ||
-            !sosvc_artifact_path(path, sizeof(path), a->filename))
-            continue;
-        struct sosvc_manifest_cache *next = &g_mcache_next[t->built];
-        enum sosvc_resolve r = sosvc_resolve_manifest(a, path, next);
-        if (r == SOSVC_RESOLVE_ABORT) {
-            t->aborted = true;
-            break;
-        }
-        if (r == SOSVC_RESOLVE_FAILED) {
-            /* Named, once per refresh (this loop runs on the snapshot TTL,
-             * never per peer) — say the exact path tried so a missing or
-             * unreadable bundle is diagnosable from this one line. */
-            LOG_INFO(SOSVC_SUBSYS,
-                     "holding '%s' but '%s' does not open as a bundle "
-                     "manifest — not offered (a bundle we cannot describe is "
-                     "one we must not advertise)", a->filename, path);
-            continue;
-        }
-        sosvc_fill_artifact(&g_build[t->built], a, next);
-        t->built++;
-        if (r == SOSVC_RESOLVE_CACHED)
-            t->cached++;
-        else
-            t->opened++;
-    }
-    return n;
+    return atomic_load(&g_refresh_stopping);
 }
 
 /* Count changes refresh promptly; same-count replacement waits for the TTL. Caller holds g_lock. */
@@ -432,25 +160,14 @@ static bool sosvc_refresh_due_locked(int registry_count)
            sosvc_now_unix() - g_snapshot_unix >= SOSVC_SNAPSHOT_TTL_S;
 }
 
-/* Rebuild the snapshot WITHOUT holding g_lock while bundles are opened, then
- * take it only to swap the result in. `force` ignores the TTL (test hook). If
- * another refresh is already running this returns at once and the caller keeps
- * using the current snapshot. Called from the peer-link tick only (and the
- * test hook): sosvc_provide, on the same message thread, never refreshes. */
-static void sosvc_refresh_snapshot(bool force)
+/* Run the lock-free bundle open/validation pass and swap the snapshot in.
+ * Caller already claimed g_refreshing = true under g_lock. */
+static void sosvc_run_snapshot_build(void)
 {
-    int registry_count = rom_seed_count();
-    pthread_mutex_lock(&g_lock);
-    if (g_refreshing || (!force && !sosvc_refresh_due_locked(registry_count))) {
-        pthread_mutex_unlock(&g_lock);
-        return;
-    }
-    g_refreshing = true;
-    pthread_mutex_unlock(&g_lock);
-
     int64_t t0 = sosvc_now_ms();
     struct sosvc_refresh_tally t = {0};
-    int n = sosvc_build_snapshot(&t);
+    int n = sosvc_manifest_build_snapshot(g_datadir, sosvc_refresh_abort_requested,
+                                          g_build, &t);
 
     pthread_mutex_lock(&g_lock);
     if (!t.aborted) {
@@ -459,7 +176,7 @@ static void sosvc_refresh_snapshot(bool force)
         g_snapshot_unix = sosvc_now_unix();
         g_snapshot_valid = true;
         g_snapshot_registry_count = n;
-        memcpy(g_mcache, g_mcache_next, sizeof(g_mcache));
+        sosvc_manifest_cache_commit();
     }
     g_refreshing = false;
     pthread_mutex_unlock(&g_lock);
@@ -468,6 +185,70 @@ static void sosvc_refresh_snapshot(bool force)
                  "offerable bundles: %u of %d registered artifacts "
                  "(opened=%u cached=%u, %lld ms)", t.built, n, t.opened,
                  t.cached, (long long)(sosvc_now_ms() - t0));
+}
+
+static void *sosvc_refresh_worker(void *arg)
+{
+    (void)arg;
+    sosvc_run_snapshot_build();
+    atomic_store(&g_refresh_running, false);
+    return NULL;
+}
+
+static void sosvc_reap_refresh_worker(void)
+{
+    if (g_refresh_started && !atomic_load(&g_refresh_running)) {
+        pthread_join(g_refresh_thread, NULL);
+        g_refresh_started = false;
+    }
+}
+
+/* Synchronous refresh (used by test hooks). */
+static void sosvc_refresh_snapshot(bool force)
+{
+    sosvc_reap_refresh_worker();
+    int registry_count = rom_seed_count();
+    pthread_mutex_lock(&g_lock);
+    if (g_refreshing || (!force && !sosvc_refresh_due_locked(registry_count))) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    g_refreshing = true;
+    pthread_mutex_unlock(&g_lock);
+    sosvc_run_snapshot_build();
+}
+
+/* Non-blocking refresh for the peer-link tick: when registered artifacts exist,
+ * bundle manifest opening/SHA3 verification runs on a bounded worker thread so
+ * the P2P message loop never stalls waiting on disk I/O. */
+static void sosvc_refresh_snapshot_async(void)
+{
+    sosvc_reap_refresh_worker();
+    int registry_count = rom_seed_count();
+    pthread_mutex_lock(&g_lock);
+    if (g_refreshing || g_refresh_started || atomic_load(&g_refresh_stopping) ||
+        !sosvc_refresh_due_locked(registry_count)) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    g_refreshing = true;
+    pthread_mutex_unlock(&g_lock);
+
+    if (registry_count <= 0) {
+        sosvc_run_snapshot_build();
+        return;
+    }
+    atomic_store(&g_refresh_running, true);
+    /* raw-pthread-ok:bounded snapshot-refresh worker joined on shutdown */
+    if (pthread_create(&g_refresh_thread, NULL, sosvc_refresh_worker, NULL) != 0) {
+        atomic_store(&g_refresh_running, false);
+        pthread_mutex_lock(&g_lock);
+        g_refreshing = false;
+        pthread_mutex_unlock(&g_lock);
+        LOG_WARN(SOSVC_SUBSYS, "could not start offer snapshot refresh worker");
+        return;
+    }
+    g_refresh_started = true;
 }
 
 /* Does this node hold something it would actually offer at `tip`? Caller holds
@@ -524,11 +305,14 @@ static bool sosvc_identity_gap_open(void)
  * also the ONLY place the artifact snapshot is refreshed (every
  * SOSVC_SNAPSHOT_TTL_S, and cheaply: an unchanged bundle is a cache hit, see
  * sosvc_refresh_snapshot), so the send path never opens a bundle. */
-static void sosvc_ensure_offering_identity(int32_t tip)
+static void sosvc_ensure_offering_identity_impl(int32_t tip, bool async_refresh)
 {
     if (!g_datadir[0] || tip <= 0)
         return;
-    sosvc_refresh_snapshot(false);
+    if (async_refresh)
+        sosvc_refresh_snapshot_async();
+    else
+        sosvc_refresh_snapshot(false);
 
     pthread_mutex_lock(&g_lock);
     bool have = g_have_identity;
@@ -1273,7 +1057,7 @@ void state_offer_service_start(const char *datadir, struct node_db *ndb)
     }
     g_ndb = ndb;
     g_snapshot_valid = false;
-    memset(g_mcache, 0, sizeof(g_mcache));
+    sosvc_manifest_cache_reset();
     g_refreshing = false;
     g_artifact_count = 0;
     g_fetch_started = false;
@@ -1281,6 +1065,9 @@ void state_offer_service_start(const char *datadir, struct node_db *ndb)
     g_fetch_running = false;
     g_fallback_raised = false;
     atomic_store(&g_fetch_stopping, false);
+    g_refresh_started = false;
+    atomic_store(&g_refresh_running, false);
+    atomic_store(&g_refresh_stopping, false);
     g_fetch_result = SOL_RECEIVE_UNAVAILABLE;
     memset(&g_fetch_progress, 0, sizeof(g_fetch_progress));
     if (!state_offer_peer_start(datadir))
@@ -1307,10 +1094,16 @@ void state_offer_service_shutdown(void)
     state_offer_set_provider(NULL, NULL);
     pthread_mutex_lock(&g_lock);
     atomic_store(&g_fetch_stopping, true);
+    atomic_store(&g_refresh_stopping, true);
     sol_client_shutdown();
     pthread_mutex_unlock(&g_lock);
     sosvc_history_cancel();
     state_offer_peer_shutdown();
+    if (g_refresh_started) {
+        pthread_join(g_refresh_thread, NULL);
+        g_refresh_started = false;
+    }
+    atomic_store(&g_refresh_running, false);
     if (g_fetch_started) {
         pthread_join(g_fetch_thread, NULL);
         g_fetch_started = false;
@@ -1374,9 +1167,10 @@ void state_offer_service_tick(void)
     sosvc_drain_progress();
     state_offer_store_note_first_peer(now_ms);
     /* Producer side: make sure a node that HOLDS a bundle can actually say so.
-     * It also refreshes the artifact snapshot every SOSVC_SNAPSHOT_TTL_S (a
-     * cache hit for an unchanged bundle); the identity itself is set once. */
-    sosvc_ensure_offering_identity(reducer_frontier_external_tip_height());
+     * Snapshot manifest opens run asynchronously off the P2P message thread;
+     * the identity itself is set once the snapshot reports an offerable bundle. */
+    sosvc_ensure_offering_identity_impl(reducer_frontier_external_tip_height(),
+                                        true);
 
     if (g_fetch_running)
         return;
@@ -1461,7 +1255,25 @@ void state_offer_service_test_hold_artifact(int32_t bundle_height)
 
 void state_offer_service_test_ensure_identity(int32_t tip)
 {
-    sosvc_ensure_offering_identity(tip);
+    sosvc_ensure_offering_identity_impl(tip, false);
+}
+
+void state_offer_service_test_tick_identity(int32_t tip)
+{
+    sosvc_ensure_offering_identity_impl(tip, true);
+}
+
+bool state_offer_service_test_refresh_running(void)
+{
+    return atomic_load(&g_refresh_running);
+}
+
+void state_offer_service_test_wait_refresh(void)
+{
+    if (g_refresh_started) {
+        pthread_join(g_refresh_thread, NULL);
+        g_refresh_started = false;
+    }
 }
 
 uint32_t state_offer_service_test_identity_gap_warns(void)
@@ -1489,11 +1301,9 @@ uint32_t state_offer_service_test_refresh_and_count(void)
     return n;
 }
 
-void state_offer_service_test_set_manifest_reader(state_offer_service_test_reader_fn fn) { g_test_reader = fn; }
-uint32_t state_offer_service_test_manifest_opens(void) { return atomic_load(&g_test_opens); }
 void state_offer_service_test_expire_ttl(void) { pthread_mutex_lock(&g_lock); g_snapshot_unix = 0; pthread_mutex_unlock(&g_lock); }
 uint32_t state_offer_service_test_provide(struct state_offer_batch_v1 *out, int32_t tip) { uint8_t p[32]; memset(p, 0x5a, sizeof(p)); return out ? sosvc_provide_from_snapshot(out, tip, p) : 0; }
-bool state_offer_service_test_compose_path(const char *f, char *out, size_t sz) { return sosvc_artifact_path(out, sz, f); }
+bool state_offer_service_test_compose_path(const char *f, char *out, size_t sz) { return sosvc_manifest_artifact_path(g_datadir, out, sz, f); }
 void state_offer_service_test_set_fetch_running(bool running) { g_fetch_running = running; }
 bool state_offer_service_test_fetch_running(void) { return g_fetch_running; }
 #endif

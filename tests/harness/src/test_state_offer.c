@@ -1439,19 +1439,28 @@ static int service_never_compares_digests_early(void)
     int failures = 0;
     static char text[262144];
     char path[PATH_MAX];
+    static const char *const files[] = {
+        "engine/composition/src/state_offer_service.c",
+        "engine/composition/src/state_offer_service_manifest.c",
+        "engine/composition/src/state_offer_service_internal.h",
+    };
     TEST_CASE("the service compares 32-byte digests only through its "
               "constant-time helper") {
-        ASSERT(repo_path(path, sizeof(path),
-                         "engine/composition/src/state_offer_service.c") == 0);
-        ASSERT(read_whole_file(path, text, sizeof(text)));
-        /* memcmp( returns at the first byte that differs. (This comment spells
-         * the token out only because the production file may not carry it.) */
-        ASSERT_EQ(text_count(text, "memcmp("), 0u);
+        size_t zero_checks = 0, eq_refs = 0;
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            ASSERT(repo_path(path, sizeof(path), files[i]) == 0);
+            ASSERT(read_whole_file(path, text, sizeof(text)));
+            /* memcmp( returns at the first byte that differs. (This comment spells
+             * the token out only because the production files may not carry it.) */
+            ASSERT_EQ(text_count(text, "memcmp("), 0u);
+            zero_checks += text_count(text, "zcl_bytes_all_zero(diff, sizeof(diff))");
+            eq_refs += text_count(text, "sosvc_digest_eq(");
+        }
         /* The helper reduces through the tree's one branchless all-zero test,
          * and each of the four digest comparisons it replaced still calls it:
          * two in the manifest cache key, two in the bound install request. */
-        ASSERT_EQ(text_count(text, "zcl_bytes_all_zero(diff, sizeof(diff))"), 1u);
-        ASSERT_EQ(text_count(text, "sosvc_digest_eq("), 5u);
+        ASSERT_EQ(zero_checks, 1u);
+        ASSERT_EQ(eq_refs, 5u);
     } TEST_END
     return failures;
 }
