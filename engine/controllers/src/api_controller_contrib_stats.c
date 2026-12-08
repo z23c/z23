@@ -24,7 +24,7 @@ struct ac_board {
 };
 
 struct ac_gate { int next, landed, areas, ftp; };
-struct ac_tot { int count; int64_t landed, assertions, defects; };
+struct ac_tot { int count; int64_t landed, assertions, defects, repros; };
 static bool ac_hex_char(char ch)
 {
     bool digit = ch >= '0' && ch <= '9';
@@ -144,6 +144,15 @@ static bool ac_match(const struct zcl_contrib_stats_row *row,
     return handle_ok && key_ok;
 }
 
+/* Event metrics are ingest-capped at 1e9 over at most ZCL_CS_MAX_EVENTS
+ * events, so matched-row totals cannot reach int64_t bounds; saturating the
+ * repros sum keeps it exact and bounded even if that cap ever moves. */
+static int64_t ac_sat_add(int64_t sum, int64_t add)
+{
+    if (add <= 0) return sum;
+    return sum > INT64_MAX - add ? INT64_MAX : sum + add;
+}
+
 static void ac_tot_add(struct ac_tot *sum,
                        const struct zcl_contrib_stats_row *who)
 {
@@ -151,6 +160,7 @@ static void ac_tot_add(struct ac_tot *sum,
     sum->landed += who->landed_slices;
     sum->assertions += who->assertions_added;
     sum->defects += who->defects_resolved;
+    sum->repros = ac_sat_add(sum->repros, who->commons_repros);
 }
 
 static bool ac_emit_matches(struct json_value *arr,
@@ -174,10 +184,11 @@ static bool ac_emit_matches(struct json_value *arr,
 
 static bool ac_push_totals(struct json_value *dst, const struct ac_tot *sum)
 {
-    return json_push_kv_int(dst, "total_contributors", sum->count) &&
-           json_push_kv_int(dst, "total_landed_slices", sum->landed) &&
-           json_push_kv_int(dst, "total_assertions_added", sum->assertions) &&
-           json_push_kv_int(dst, "total_defects_resolved", sum->defects);
+    bool ok = json_push_kv_int(dst, "total_contributors", sum->count) &&
+              json_push_kv_int(dst, "total_landed_slices", sum->landed) &&
+              json_push_kv_int(dst, "total_assertions_added", sum->assertions) &&
+              json_push_kv_int(dst, "total_defects_resolved", sum->defects);
+    return ok && json_push_kv_int(dst, "total_commons_repros", sum->repros);
 }
 
 static bool ac_board_json(struct json_value *out,

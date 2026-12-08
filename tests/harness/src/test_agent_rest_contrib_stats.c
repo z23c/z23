@@ -5,6 +5,8 @@
 
 #include "config/boot_agent_rest.h"
 #include "platform/directory_compat.h"
+#include "../../../engine/controllers/src/api_controller_contrib_internal.h"
+#include "views/explorer_contrib_view_priv.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,7 +111,9 @@ static bool cs_events(char *text, size_t cap)
     dup = a1;
     dup.assertions = 99;
     bob.assertions = 2;
+    bob.repros = 2;
     c1.assertions = 1;
+    c1.repros = 3;
     c2.assertions = 1;
     c3.assertions = 1;
     text[0] = '\0';
@@ -143,6 +147,7 @@ static int cs_empty(void)
         ASSERT_EQ(cs_num(&out, "total_landed_slices"), 0);
         ASSERT_EQ(cs_num(&out, "total_assertions_added"), 0);
         ASSERT_EQ(cs_num(&out, "total_defects_resolved"), 0);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 0);
         ASSERT_EQ((int64_t)json_size(json_get(&out, "entries")), 0);
         ASSERT(cs_call("HEAD", cs_board, "", dir, &out, &status));
         ASSERT_EQ(status, 200);
@@ -166,6 +171,7 @@ static int cs_board_case(const char *dir)
         ASSERT_EQ(cs_num(&out, "total_landed_slices"), 6);
         ASSERT_EQ(cs_num(&out, "total_assertions_added"), 10);
         ASSERT_EQ(cs_num(&out, "total_defects_resolved"), 1);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 6);
         ASSERT_EQ((int64_t)json_size(json_get(&out, "entries")), 2);
         ASSERT_EQ(cs_num(cs_at(&out, 0), "rank"), 1);
         ASSERT_STR_EQ(json_get_str(json_get(cs_at(&out, 0), "handle")), "cy");
@@ -178,6 +184,7 @@ static int cs_board_case(const char *dir)
         ASSERT_EQ(cs_num(ada, "landed_slices"), 2);
         ASSERT_EQ(cs_num(ada, "assertions_added"), 5);
         ASSERT_EQ(cs_num(ada, "warnings_delta"), 3);
+        ASSERT_EQ(cs_num(ada, "commons_repros"), 1);
         ASSERT_EQ(cs_num(ada, "median_turnaround_s"), 70);
         ASSERT_EQ(cs_num(ada, "areas_distinct"), 2);
         ASSERT_EQ(cs_num(ada, "tier"), 0);
@@ -214,6 +221,7 @@ static int cs_me_case(const char *dir)
         ASSERT_EQ(cs_prog(&out, "first_try_pct_need"), 80);
         stats = json_get(&out, "stats");
         ASSERT_EQ(cs_num(stats, "landed_slices"), 3);
+        ASSERT_EQ(cs_num(stats, "commons_repros"), 3);
         ASSERT_STR_EQ(json_get_str(json_get(stats, "handle")), "cy");
         cs_fill(key, 'e');
         ASSERT(snprintf(query, sizeof query, "key=%s", key) > 0);
@@ -234,6 +242,110 @@ static int cs_me_case(const char *dir)
         ASSERT_EQ(cs_prog(&out, "first_try_pct_need"), 0);
     } TEST_END
     json_free(&out);
+    return failures;
+}
+
+/* total_commons_repros sums commons_repros over the matched rows for every
+ * leaderboard filter, exactly like the landed, assertion, and defect totals. */
+static int cs_repros_case(const char *dir)
+{
+    int failures = 0;
+    struct json_value out;
+    char key[65];
+    char query[96];
+    int status = 0;
+    json_init(&out);
+    TEST_CASE("total_commons_repros sums matched rows under handle and key filters") {
+        ASSERT(cs_call("GET", cs_board, "", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 6);
+        ASSERT_EQ(cs_num(&out, "total_contributors"), 3);
+        ASSERT(cs_call("GET", cs_board, "handle=cy", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 3);
+        ASSERT_EQ(cs_num(&out, "total_contributors"), 1);
+        ASSERT_EQ((int64_t)json_size(json_get(&out, "entries")), 1);
+        ASSERT(cs_call("GET", cs_board, "handle=bob", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 2);
+        ASSERT(cs_call("GET", cs_board, "handle=ada", dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 1);
+        cs_fill(key, 'b');
+        ASSERT(snprintf(query, sizeof query, "key=%s", key) > 0);
+        ASSERT(cs_call("GET", cs_board, query, dir, &out, &status));
+        ASSERT_EQ(status, 200);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 2);
+        ASSERT_EQ(cs_num(&out, "total_assertions_added"), 2);
+    } TEST_END
+    json_free(&out);
+    return failures;
+}
+
+static uint8_t cs_ctl_buf[65536];
+
+static int cs_env_put(const char *name, const char *value)
+{
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "");
+#else
+    if (!value || !value[0]) return unsetenv(name);
+    return setenv(name, value, 1);
+#endif
+}
+
+/* The engine controller surface (api_contrib_serve_stats) serves the same
+ * /api/v1/contrib/leaderboard route; pin its totals to the same fixture. */
+static int cs_controller_totals(const char *file)
+{
+    int failures = 0;
+    struct json_value out;
+    char saved[640];
+    const char *old;
+    const char *body;
+    size_t n;
+    json_init(&out);
+    saved[0] = '\0';
+    old = getenv("Z23_CONTRIB_VERDICTS_FILE");
+    if (old && old[0]) snprintf(saved, sizeof saved, "%s", old);
+    TEST_CASE("controller leaderboard totals include total_commons_repros") {
+        ASSERT_EQ(cs_env_put("Z23_CONTRIB_VERDICTS_FILE", file), 0);
+        n = api_contrib_serve_stats("", false, cs_ctl_buf, sizeof cs_ctl_buf);
+        cs_ctl_buf[n < sizeof cs_ctl_buf ? n : sizeof cs_ctl_buf - 1] = '\0';
+        body = strstr((char *)cs_ctl_buf, "\r\n\r\n");
+        ASSERT(n > 0 && n < sizeof cs_ctl_buf && body != NULL);
+        ASSERT(json_read(&out, body + 4, strlen(body + 4)));
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 6);
+        ASSERT_EQ(cs_num(&out, "total_defects_resolved"), 1);
+        n = api_contrib_serve_stats("handle=cy", false, cs_ctl_buf,
+                                    sizeof cs_ctl_buf);
+        cs_ctl_buf[n < sizeof cs_ctl_buf ? n : sizeof cs_ctl_buf - 1] = '\0';
+        body = strstr((char *)cs_ctl_buf, "\r\n\r\n");
+        ASSERT(n > 0 && n < sizeof cs_ctl_buf && body != NULL);
+        ASSERT(json_read(&out, body + 4, strlen(body + 4)));
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 3);
+        ASSERT_EQ(cs_num(&out, "total_contributors"), 1);
+    } TEST_END
+    /* Restore even when a mid-case assertion jumped to the case end. */
+    (void)cs_env_put("Z23_CONTRIB_VERDICTS_FILE", saved[0] ? saved : NULL);
+    json_free(&out);
+    return failures;
+}
+
+/* The public /explorer/contrib dashboard renders the new total. */
+static int cs_explorer_js(void)
+{
+    int failures = 0;
+    TEST_CASE("explorer contrib JS renders total_commons_repros") {
+        ASSERT(strstr(explorer_contrib_js_a, "total_commons_repros") != NULL);
+        ASSERT(strstr(explorer_contrib_js_a, "'commons repros'") != NULL);
+        ASSERT(strlen(explorer_contrib_js_a) < 4095);
+        ASSERT(strlen(explorer_contrib_js_b) < 4095);
+        ASSERT(strlen(explorer_contrib_js_c) < 4095);
+        ASSERT(strlen(explorer_contrib_js_d) < 4095);
+        ASSERT(strlen(explorer_contrib_js_e) < 4095);
+        ASSERT(strlen(explorer_contrib_js_f) < 4095);
+    } TEST_END
     return failures;
 }
 
@@ -329,25 +441,17 @@ static int cs_refresh(const char *dir, const char *file)
     json_init(&out);
     TEST_CASE("a changed verdicts file is read again") {
         extra.assertions = 1;
+        extra.repros = 4;
         ASSERT(t_json(csf_text, sizeof csf_text, &extra));
         ASSERT(cs_write(file, csf_text));
         ASSERT(cs_call("GET", cs_board, "", dir, &out, &status));
         ASSERT_EQ(status, 200);
         ASSERT_EQ(cs_num(&out, "total_contributors"), 4);
+        ASSERT_EQ(cs_num(&out, "total_commons_repros"), 10);
         ASSERT_EQ(cs_num(cs_at(&out, 0), "landed_slices"), 3);
     } TEST_END
     json_free(&out);
     return failures;
-}
-
-static int cs_putenv(const char *value)
-{
-#ifdef _WIN32
-    return _putenv_s("XDG_STATE_HOME", value ? value : "");
-#else
-    if (!value || !value[0]) return unsetenv("XDG_STATE_HOME");
-    return setenv("XDG_STATE_HOME", value, 1);
-#endif
 }
 
 static int cs_xdg(void)
@@ -377,13 +481,13 @@ static int cs_xdg(void)
         csf_text[0] = '\0';
         ASSERT(t_json(csf_text, sizeof csf_text, &bob));
         ASSERT(cs_write(file, csf_text));
-        ASSERT_EQ(cs_putenv(dir), 0);
+        ASSERT_EQ(cs_env_put("XDG_STATE_HOME", dir), 0);
         ASSERT(cs_call("GET", cs_board, "", NULL, &out, &status));
         ASSERT_EQ(status, 200);
         ASSERT_EQ(cs_num(&out, "total_contributors"), 1);
         ASSERT_STR_EQ(json_get_str(json_get(cs_at(&out, 0), "handle")), "bob");
     } TEST_END
-    ASSERT_EQ(cs_putenv(saved[0] ? saved : NULL), 0);
+    ASSERT_EQ(cs_env_put("XDG_STATE_HOME", saved[0] ? saved : NULL), 0);
     json_free(&out);
     return failures;
 }
@@ -397,7 +501,10 @@ int test_agent_rest_contrib_stats(void)
     failures = cs_empty();
     if (!cs_fixture(dir, sizeof dir, file, sizeof file)) return failures + 1;
     failures += cs_board_case(dir);
+    failures += cs_repros_case(dir);
     failures += cs_me_case(dir);
+    failures += cs_controller_totals(file);
+    failures += cs_explorer_js();
     failures += cs_reject(dir);
     failures += cs_not_file();
     failures += cs_refresh(dir, file);

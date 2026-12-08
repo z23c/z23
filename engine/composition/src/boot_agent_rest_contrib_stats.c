@@ -21,7 +21,7 @@ static const char cs_bad_query[] =
 struct cs_q { int limit; bool me; char handle[33]; char key[65]; };
 struct cs_seen { bool limit, handle, key; };
 struct cs_gate { int next, landed, areas, ftp; };
-struct cs_tot { int count; int64_t landed, assertions, defects; };
+struct cs_tot { int count; int64_t landed, assertions, defects, repros; };
 
 static bool cs_fail(struct rpc_http_rest_response *resp, const char *path)
 {
@@ -182,12 +182,24 @@ static bool cs_match(const struct zcl_contrib_stats_row *row, const struct cs_q 
     return true;
 }
 
+/* Event metrics are ingest-capped at 1e9 over at most ZCL_CS_MAX_EVENTS
+ * events, so matched-row totals cannot reach int64_t bounds; saturating the
+ * repros sum keeps it exact and bounded even if that cap ever moves. */
+static int64_t cs_sat_add(int64_t sum, int64_t add)
+{
+    int64_t room;
+    if (add < 1) return sum;
+    room = INT64_MAX - add;
+    return sum > room ? INT64_MAX : sum + add;
+}
+
 static void cs_tot_add(struct cs_tot *tot, const struct zcl_contrib_stats_row *row)
 {
     tot->count++;
     tot->landed += row->landed_slices;
     tot->assertions += row->assertions_added;
     tot->defects += row->defects_resolved;
+    tot->repros = cs_sat_add(tot->repros, row->commons_repros);
 }
 
 static bool cs_emit_matches(struct json_value *arr, const struct zcl_contrib_stats_ledger *ledger,
@@ -206,12 +218,20 @@ static bool cs_emit_matches(struct json_value *arr, const struct zcl_contrib_sta
     return true;
 }
 
+/* The four aggregate sums; kept beside the count wrapper so both bodies
+ * stay small and separately readable. */
+static bool cs_push_sums(struct json_value *out, const struct cs_tot *tot)
+{
+    return json_push_kv_int(out, "total_landed_slices", tot->landed) &&
+           json_push_kv_int(out, "total_assertions_added", tot->assertions) &&
+           json_push_kv_int(out, "total_defects_resolved", tot->defects) &&
+           json_push_kv_int(out, "total_commons_repros", tot->repros);
+}
+
 static bool cs_push_totals(struct json_value *out, const struct cs_tot *tot)
 {
-    return json_push_kv_int(out, "total_contributors", tot->count) &&
-           json_push_kv_int(out, "total_landed_slices", tot->landed) &&
-           json_push_kv_int(out, "total_assertions_added", tot->assertions) &&
-           json_push_kv_int(out, "total_defects_resolved", tot->defects);
+    if (!json_push_kv_int(out, "total_contributors", tot->count)) return false;
+    return cs_push_sums(out, tot);
 }
 
 static bool cs_board_json(struct json_value *out, const struct zcl_contrib_stats_ledger *ledger,
