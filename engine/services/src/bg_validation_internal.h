@@ -127,4 +127,47 @@ bool bg_validation_verify_shielded_proofs(const struct transaction *tx,
                                           uint32_t branch_id,
                                           int64_t *proofs_out);
 
+/* 0 ok, 1 sighash failed, 2 JoinSplit Ed25519 failed. Logs on failure. */
+int bg_validation_sighash_status(const struct transaction *tx,
+                                 int height, size_t tx_idx,
+                                 uint32_t branch_id,
+                                 struct uint256 *dts);
+
+/* First three missing-PHGR13-VK skips in the process LOG_WARN. */
+void bg_validation_note_phgr_skip(int height, size_t tx_idx, size_t js_idx);
+
+/* Why a block-level shielded pass rejected. desc_idx is the spend,
+ * output, or JoinSplit index inside the transaction. */
+enum bg_block_proof_kind {
+    BG_BLOCK_PROOF_NONE = 0,
+    BG_BLOCK_PROOF_SIGHASH = 1,
+    BG_BLOCK_PROOF_JS_SIG = 2,
+    BG_BLOCK_PROOF_SPROUT_PHGR = 3,
+    BG_BLOCK_PROOF_SPROUT_GROTH = 4,
+    BG_BLOCK_PROOF_SPEND_PREPARE = 5,
+    BG_BLOCK_PROOF_SPEND_PROOF = 6,
+    BG_BLOCK_PROOF_OUTPUT_PREPARE = 7,
+    BG_BLOCK_PROOF_OUTPUT_PROOF = 8,
+    BG_BLOCK_PROOF_BINDING = 9,
+    BG_BLOCK_PROOF_ALLOC = 10
+};
+
+struct bg_block_proof_failure {
+    enum bg_block_proof_kind kind;
+    size_t tx_idx;
+    size_t desc_idx;
+};
+
+struct consensus_params;
+
+/* Block-wide shielded pass. Per transaction it runs the same sighash,
+ * Ed25519, Sapling prepare, and binding-sig checks as
+ * bg_validation_verify_shielded_proofs and fails immediately on those.
+ * Sapling Groth16 and Sprout JoinSplit proofs are flushed once per block.
+ * fail may be NULL. On success *proofs_out gains the accepted proof count. */
+bool bg_validation_verify_block_shielded_proofs(
+    const struct block *block, int height,
+    const struct consensus_params *params, int num_workers,
+    int64_t *proofs_out, struct bg_block_proof_failure *fail);
+
 #endif /* ZCL_BG_VALIDATION_INTERNAL_H */

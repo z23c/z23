@@ -38,11 +38,12 @@
  * nothing; the caller owns the LOG_* call for those. */
 enum bg_proof_rc { BG_PROOF_OK, BG_PROOF_SKIP, BG_PROOF_ALLOC, BG_PROOF_FAIL };
 
-/* Sighash plus the JoinSplit Ed25519 signature; the digest lands in *dts. */
-static bool bg_validation_check_sighash_and_js_sig(const struct transaction *tx,
-                                                   int height, size_t tx_idx,
-                                                   uint32_t branch_id,
-                                                   struct uint256 *dts)
+/* Sighash plus the JoinSplit Ed25519 signature; the digest lands in *dts.
+ * Returns 0, 1 (sighash), or 2 (JoinSplit signature). */
+int bg_validation_sighash_status(const struct transaction *tx,
+                                 int height, size_t tx_idx,
+                                 uint32_t branch_id,
+                                 struct uint256 *dts)
 {
     struct script empty_script = { .size = 0 };
     struct sighash_type ht = { .raw = 1 }; /* SIGHASH_ALL */
@@ -51,7 +52,7 @@ static bool bg_validation_check_sighash_and_js_sig(const struct transaction *tx,
                         branch_id, NULL, dts)) {
         fprintf(stderr, "[bg-valid] sighash FAILED h=%d tx=%zu\n",
                 height, tx_idx);
-        return false;
+        return 1;
     }
 
     /* JoinSplit Ed25519 signature */
@@ -60,10 +61,28 @@ static bool bg_validation_check_sighash_and_js_sig(const struct transaction *tx,
                             32, tx->joinsplit_pubkey.data)) {
             fprintf(stderr, "[bg-valid] Ed25519 JoinSplit sig FAILED "
                     "h=%d tx=%zu\n", height, tx_idx);
-            return false;
+            return 2;
         }
     }
-    return true;
+    return 0;
+}
+
+static bool bg_validation_check_sighash_and_js_sig(const struct transaction *tx,
+                                                   int height, size_t tx_idx,
+                                                   uint32_t branch_id,
+                                                   struct uint256 *dts)
+{
+    return bg_validation_sighash_status(tx, height, tx_idx, branch_id, dts) == 0;
+}
+
+void bg_validation_note_phgr_skip(int height, size_t tx_idx, size_t js_idx)
+{
+    static _Atomic int phgr_warn = 0;
+    if (atomic_load(&phgr_warn) < 3) {
+        atomic_fetch_add(&phgr_warn, 1);
+        LOG_WARN("bg-valid", "SKIPPED h=%d tx=%zu js=%zu "
+                 "(PHGR13 VK not loaded)", height, tx_idx, js_idx);
+    }
 }
 
 /* One Sprout JoinSplit proof. Returns BG_PROOF_SKIP when the PHGR13 VK is not
@@ -225,12 +244,7 @@ bool bg_validation_verify_shielded_proofs(const struct transaction *tx,
         enum bg_proof_rc js_rc =
             bg_validation_verify_joinsplit_proof(tx, j, height, tx_idx);
         if (js_rc == BG_PROOF_SKIP) {
-            static _Atomic int phgr_warn = 0;
-            if (atomic_load(&phgr_warn) < 3) {
-                atomic_fetch_add(&phgr_warn, 1);
-                LOG_WARN("bg-valid", "SKIPPED h=%d tx=%zu js=%zu "
-                         "(PHGR13 VK not loaded)", height, tx_idx, j);
-            }
+            bg_validation_note_phgr_skip(height, tx_idx, j);
             continue;
         }
         if (js_rc != BG_PROOF_OK)

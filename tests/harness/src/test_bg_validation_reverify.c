@@ -26,6 +26,7 @@
 #include "primitives/transaction.h"
 #include "primitives/transaction_v6_decode.h"
 #include "sapling/bn254.h"
+#include "../../../engine/services/src/bg_validation_proofs_batch.h"
 #include "sapling/params_vk_embedded.h"
 #include "services/bg_validation_authority.h"
 #include "services/bg_validation_service.h"
@@ -2441,6 +2442,7 @@ static int test_bg_validation_undo_skip_tally_is_wired(void)
 }
 
 static int test_private_live_reorg_detection(void);
+static int test_bg_validation_block_shielded_batch(void);
 
 int test_bg_validation_reverify(void)
 {
@@ -2490,6 +2492,7 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_catchup_notes_the_validated_tip();
     failures += test_bg_validation_catchup_never_forgives_skips_or_gaps();
     failures += test_bg_validation_catchup_block_failure_stays_unverified();
+    failures += test_bg_validation_block_shielded_batch();
     return failures;
 }
 
@@ -2540,5 +2543,155 @@ static int test_private_live_reorg_detection(void)
         ASSERT(zero && old && sibling && h2 && same && prefix && mismatch && shorter && unavailable && mismatch_restored && ordinary);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+static int test_bg_shielded_transparent_only(const struct consensus_params *cons,
+                                             int height)
+{
+    int failures = 0;
+    TEST("bg_validation: transparent-only block passes block shielded pass with 0 proofs") {
+        struct block blk;
+        block_init(&blk);
+        blk.num_vtx = 1;
+        blk.vtx = zcl_calloc(1, sizeof(*blk.vtx), "bg shielded transparent");
+        ASSERT(blk.vtx != NULL);
+        transaction_init(&blk.vtx[0]);
+        blk.vtx[0].version = 4;
+        int64_t proofs = 7;
+        struct bg_block_proof_failure fail = {0};
+        bool ok = bg_validation_verify_block_shielded_proofs(
+            &blk, height, cons, 4, &proofs, &fail);
+        block_free(&blk);
+        ASSERT(ok && proofs == 7 && fail.kind == BG_BLOCK_PROOF_NONE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_shielded_bad_js_sig(const struct consensus_params *cons,
+                                       int height)
+{
+    int failures = 0;
+    TEST("bg_validation: bad JoinSplit Ed25519 sig attributes BG_BLOCK_PROOF_JS_SIG") {
+        struct block blk;
+        block_init(&blk);
+        blk.num_vtx = 2;
+        blk.vtx = zcl_calloc(2, sizeof(*blk.vtx), "bg shielded bad js sig");
+        ASSERT(blk.vtx != NULL);
+        transaction_init(&blk.vtx[0]);
+        transaction_init(&blk.vtx[1]);
+        blk.vtx[1].version = 4;
+        blk.vtx[1].overwintered = true;
+        blk.vtx[1].version_group_id = SAPLING_VERSION_GROUP_ID;
+        blk.vtx[1].v_joinsplit = zcl_calloc(1, sizeof(struct js_description), "bg js");
+        ASSERT(blk.vtx[1].v_joinsplit != NULL);
+        blk.vtx[1].num_joinsplit = 1;
+        int64_t proofs = 0;
+        struct bg_block_proof_failure fail = {0};
+        bool ok = bg_validation_verify_block_shielded_proofs(
+            &blk, height, cons, 4, &proofs, &fail);
+        block_free(&blk);
+        ASSERT(!ok && fail.kind == BG_BLOCK_PROOF_JS_SIG && fail.tx_idx == 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_shielded_parallel_sprout(int height)
+{
+    int failures = 0;
+    TEST("bg_validation: parallel Sprout flush deterministically attributes earliest bad Groth16 proof") {
+        struct transaction txs[4];
+        bool alloc_ok = true;
+        for (size_t i = 0; i < 4; i++) {
+            transaction_init(&txs[i]);
+            txs[i].version = 4;
+            txs[i].overwintered = true;
+            txs[i].version_group_id = SAPLING_VERSION_GROUP_ID;
+        }
+        struct bg_groth_list spend = {0};
+        struct bg_groth_list output = {0};
+        struct bg_sprout_list sprout = {0};
+        sprout.ref = sprout.fast_ref;
+        sprout.cap = BG_PROOF_FAST;
+        for (size_t i = 1; i < 4; i++) {
+            txs[i].v_joinsplit = zcl_calloc(2, sizeof(struct js_description), "bg js pair");
+            if (!txs[i].v_joinsplit) {
+                alloc_ok = false;
+                break;
+            }
+            txs[i].num_joinsplit = 2;
+            txs[i].v_joinsplit[0].use_groth = (i != 1);
+            txs[i].v_joinsplit[1].use_groth = true;
+            for (size_t j = 0; j < 2; j++) {
+                sprout.ref[sprout.n].tx = &txs[i];
+                sprout.ref[sprout.n].tx_idx = i;
+                sprout.ref[sprout.n].js_idx = j;
+                sprout.n++;
+            }
+        }
+        ASSERT(alloc_ok);
+        int64_t p1 = 0, p4 = 0;
+        struct bg_block_proof_failure f1 = {0}, f4 = {0};
+        bool ok1 = bg_validation_proofs_flush(
+            &spend, &output, &sprout, height, 1, &p1, &f1);
+        bool ok4 = bg_validation_proofs_flush(
+            &spend, &output, &sprout, height, 4, &p4, &f4);
+        for (size_t i = 0; i < 4; i++)
+            transaction_free(&txs[i]);
+        ASSERT(!ok1 && !ok4);
+        ASSERT(f1.kind == f4.kind && f1.tx_idx == f4.tx_idx && f1.desc_idx == f4.desc_idx);
+        ASSERT(f4.tx_idx == 1);
+        if (!sprout_phgr_vk_loaded())
+            ASSERT(f4.kind == BG_BLOCK_PROOF_SPROUT_GROTH && f4.desc_idx == 1);
+        else
+            ASSERT(f4.kind == BG_BLOCK_PROOF_SPROUT_PHGR && f4.desc_idx == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_shielded_bad_sapling_spend(const struct consensus_params *cons,
+                                              int height)
+{
+    int failures = 0;
+    TEST("bg_validation: bad Sapling spend prepare attributes exact tx and spend index") {
+        struct block blk;
+        block_init(&blk);
+        blk.num_vtx = 3;
+        blk.vtx = zcl_calloc(3, sizeof(*blk.vtx), "bg sapling bad spend");
+        ASSERT(blk.vtx != NULL);
+        for (size_t i = 0; i < 3; i++) {
+            transaction_init(&blk.vtx[i]);
+            blk.vtx[i].version = 4;
+            blk.vtx[i].overwintered = true;
+            blk.vtx[i].version_group_id = SAPLING_VERSION_GROUP_ID;
+        }
+        blk.vtx[2].v_shielded_spend = zcl_calloc(1, sizeof(struct spend_description), "bg spend");
+        ASSERT(blk.vtx[2].v_shielded_spend != NULL);
+        blk.vtx[2].num_shielded_spend = 1;
+        int64_t proofs = 0;
+        struct bg_block_proof_failure fail = {0};
+        bool ok = bg_validation_verify_block_shielded_proofs(
+            &blk, height, cons, 4, &proofs, &fail);
+        block_free(&blk);
+        ASSERT(!ok && fail.kind == BG_BLOCK_PROOF_SPEND_PREPARE &&
+               fail.tx_idx == 2 && fail.desc_idx == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_validation_block_shielded_batch(void)
+{
+    chain_params_select(CHAIN_MAIN);
+    const struct chain_params *cp = chain_params_get();
+    const int height = 600000;
+    int failures = 0;
+    failures += test_bg_shielded_transparent_only(&cp->consensus, height);
+    failures += test_bg_shielded_bad_js_sig(&cp->consensus, height);
+    failures += test_bg_shielded_parallel_sprout(height);
+    failures += test_bg_shielded_bad_sapling_spend(&cp->consensus, height);
     return failures;
 }

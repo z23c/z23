@@ -333,6 +333,7 @@ static enum bg_valid_tx_scan_status queue_tx_script_checks(
 static enum bg_valid_tx_scan_status verify_block_tx_proofs(
     const struct block *block,
     const struct block_index *pindex,
+    const struct consensus_params *consensus,
     uint32_t branch_id,
     uint32_t flags,
     const struct block_undo *blockundo,
@@ -345,16 +346,15 @@ static enum bg_valid_tx_scan_status verify_block_tx_proofs(
     int64_t *proofs,
     int64_t *skips)
 {
+    /* 4a. Shielded proofs: one block-wide Sapling batch and a parallel
+     * Sprout pass. Immediate sighash, prepare, and binding failures still
+     * reject before any script is queued. */
+    if (!bg_validation_verify_block_shielded_proofs(
+            block, pindex->nHeight, consensus, num_workers, proofs, NULL))
+        return BG_VALID_TX_SCAN_SHIELDED_FAILED;
+
     for (size_t i = 0; i < block->num_vtx; i++) {
         const struct transaction *tx = &block->vtx[i];
-
-        /* 4a. Shielded proof verification */
-        if (tx->num_joinsplit > 0 || tx->num_shielded_spend > 0 ||
-            tx->num_shielded_output > 0) {
-            if (!bg_validation_verify_shielded_proofs(tx, pindex->nHeight, i,
-                                        branch_id, proofs))
-                return BG_VALID_TX_SCAN_SHIELDED_FAILED;
-        }
 
         /* 4b. Collect script verification items */
         if (transaction_is_coinbase(tx))
@@ -446,7 +446,8 @@ bool bg_validation_validate_block_proofs_deferred(const struct block *block,
             goto out;
     }
 
-    if (verify_block_tx_proofs(block, pindex, branch_id, flags, &blockundo,
+    if (verify_block_tx_proofs(block, pindex, &params->consensus, branch_id,
+                               flags, &blockundo,
                                have_undo, check_items, num_workers,
                                max_script_batch, &check_count, &sigs,
                                &proofs, &skips) != BG_VALID_TX_SCAN_OK)
