@@ -176,6 +176,21 @@ bool consensus_state_artifact_evidence_receipt_digest(
 bool consensus_state_artifact_evidence_file_digest(
     const struct consensus_state_artifact_evidence *evidence,
     uint8_t out[32]);
+/* One revalidation of the pinned bundle, then a copy of every non-NULL
+ * output before the evidence lock is released. NULL outputs are skipped.
+ * A false return copies nothing. Single-field getters stay available and
+ * each still revalidates on its own. */
+bool consensus_state_artifact_evidence_capture_verified(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32],
+    uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32]);
+#ifdef ZCL_TESTING
+/* Entries into the full-file SHA3 helper that begin hashing. Test-only. */
+uint64_t consensus_state_artifact_evidence_digest_passes(void);
+void consensus_state_artifact_evidence_digest_passes_reset(void);
+#endif
 
 /* A read-only iterator over the exact admitted bundle's coins. No pathname
  * reopen, progress-store initialization, receipt write or activation occurs.

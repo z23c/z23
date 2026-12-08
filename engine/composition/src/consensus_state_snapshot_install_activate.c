@@ -834,20 +834,14 @@ static bool activate_admit_bundle(
      * window, including replacement by another valid same-height/hash bundle. */
     if (!zcl_bytes_any_set(
             request->expected_artifact_receipt_digest, 32) ||
-        !consensus_state_artifact_evidence_receipt_digest(
-            evidence, reopened_receipt_digest) ||
+        !consensus_state_artifact_evidence_capture_verified(
+            evidence, manifest, NULL, NULL, reopened_receipt_digest) ||
         memcmp(reopened_receipt_digest,
                request->expected_artifact_receipt_digest, 32) != 0) {
         consensus_state_artifact_evidence_free(evidence);
         return activate_fail(result, CONSENSUS_INSTALL_REFUSED,
                              "reopened bundle is not the exact CAS-admitted "
                              "artifact receipt");
-    }
-
-    if (!consensus_state_artifact_evidence_manifest_copy(evidence, manifest)) {
-        consensus_state_artifact_evidence_free(evidence);
-        return activate_fail(result, CONSENSUS_INSTALL_REFUSED,
-                             "artifact evidence became stale after admission");
     }
 
     /* 2. Caller height/hash assertion (catches selecting the wrong artifact). */

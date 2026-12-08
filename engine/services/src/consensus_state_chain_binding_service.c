@@ -780,10 +780,9 @@ struct zcl_result consensus_state_chain_evidence_build(
      * remains pinned by the caller-owned opaque receipt. */
     struct consensus_state_bundle_manifest manifest_copy;
     uint8_t artifact_receipt_digest[32];
-    if (!consensus_state_artifact_evidence_manifest_copy(
-            request->artifact, &manifest_copy) ||
-        !consensus_state_artifact_evidence_receipt_digest(
-            request->artifact, artifact_receipt_digest))
+    if (!consensus_state_artifact_evidence_capture_verified(
+            request->artifact, &manifest_copy, NULL, NULL,
+            artifact_receipt_digest))
         return ZCL_ERR(-23, "chain evidence: artifact receipt is stale");
     const struct consensus_state_bundle_manifest *manifest = &manifest_copy;
 

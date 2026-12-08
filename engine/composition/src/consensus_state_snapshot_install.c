@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,10 @@
 #endif
 
 #define INSTALL_SUBSYS "consensus_bundle_install"
+
+#ifdef ZCL_TESTING
+static _Atomic uint64_t g_descriptor_file_digest_passes;
+#endif
 
 #ifdef _WIN32
 
@@ -215,6 +220,10 @@ static bool descriptor_file_digest_mode(int fd, const struct stat *identity,
 {
     if (fd < 0 || !identity || !out || identity->st_size < 0)
         return false;
+#ifdef ZCL_TESTING
+    atomic_fetch_add_explicit(&g_descriptor_file_digest_passes, 1,
+                              memory_order_relaxed);
+#endif
     uint8_t buffer[64u * 1024u];
     off_t offset = 0;
     struct sha3_256_ctx ctx;
@@ -240,9 +249,11 @@ static bool descriptor_file_digest_mode(int fd, const struct stat *identity,
 static bool descriptor_file_digest(int fd, const struct stat *identity, uint8_t out[32])
 { return descriptor_file_digest_mode(fd, identity, out, false); }
 
-/* The caller owns an empty private destination; the evidence owns source. */
+/* The caller owns an empty private destination; the evidence owns source.
+ * Identity is checked here so a descriptor change is refused before any byte
+ * is written. The source bytes themselves are hashed in the copy loop. */
 static bool artifact_copy_destination_ready(const struct consensus_state_artifact_evidence *evidence,
-                                            int destination, struct stat *before, uint8_t hash[32])
+                                            int destination, struct stat *before)
 {
     int flags = fcntl(destination, F_GETFL);
     return evidence->artifact_fd >= 0 && evidence->bundle_db &&
@@ -250,21 +261,64 @@ static bool artifact_copy_destination_ready(const struct consensus_state_artifac
         fstat(destination, before) == 0 && S_ISREG(before->st_mode) &&
         before->st_uid == geteuid() && before->st_nlink == 1 && !(before->st_mode & 0077) && before->st_size == 0 &&
         (before->st_dev != evidence->identity.st_dev || before->st_ino != evidence->identity.st_ino) &&
-        descriptor_file_digest_mode(evidence->artifact_fd, &evidence->identity, hash, true) &&
-        memcmp(hash, evidence->file_digest, 32) == 0;
+        descriptor_identity_unchanged(evidence->artifact_fd, &evidence->identity);
+}
+static bool artifact_copy_write_all(int destination, const uint8_t *buffer,
+                                    size_t n, off_t offset)
+{
+    size_t written = 0;
+    while (written < n) {
+        ssize_t part = pwrite(destination, buffer + written, n - written,
+                              offset + (off_t)written);
+        if (part < 0 && errno == EINTR)
+            continue;
+        if (part <= 0)
+            return false;
+        written += (size_t)part;
+    }
+    return true;
+}
+static bool artifact_copy_stream(const struct consensus_state_artifact_evidence *evidence,
+                                 int destination, struct sha3_256_ctx *ctx)
+{
+    uint8_t buffer[65536];
+    off_t offset = 0;
+    while (offset < evidence->identity.st_size) {
+        if (thread_registry_shutdown_requested())
+            return false;
+        off_t left = evidence->identity.st_size - offset;
+        size_t want = left < (off_t)sizeof(buffer) ? (size_t)left : sizeof(buffer);
+        ssize_t n = pread(evidence->artifact_fd, buffer, want, offset);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        if (!artifact_copy_write_all(destination, buffer, (size_t)n, offset))
+            return false;
+        sha3_256_write(ctx, buffer, (size_t)n);
+        offset += n;
+    }
+    return true;
+}
+static bool artifact_copy_stream_matches(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct sha3_256_ctx *ctx)
+{
+    uint8_t source_stream[32];
+    sha3_256_finalize(ctx, source_stream);
+    return memcmp(source_stream, evidence->file_digest, 32) == 0;
 }
 static bool artifact_copy_destination_matches(const struct consensus_state_artifact_evidence *evidence,
-    int destination, const struct stat *before, uint8_t source_hash[32], uint8_t destination_hash[32])
+    int destination, const struct stat *before, uint8_t destination_hash[32])
 {
     struct stat after;
     return fstat(destination, &after) == 0 && S_ISREG(after.st_mode) &&
         before->st_dev == after.st_dev && before->st_ino == after.st_ino &&
         after.st_uid == geteuid() && after.st_nlink == 1 &&
         after.st_size == evidence->identity.st_size &&
+        descriptor_identity_unchanged(evidence->artifact_fd, &evidence->identity) &&
         descriptor_file_digest_mode(destination, &after, destination_hash, true) &&
-        memcmp(destination_hash, evidence->file_digest, 32) == 0 &&
-        descriptor_file_digest_mode(evidence->artifact_fd, &evidence->identity, source_hash, true) &&
-        memcmp(source_hash, evidence->file_digest, 32) == 0;
+        memcmp(destination_hash, evidence->file_digest, 32) == 0;
 }
 static bool artifact_copy_platform_arm(
     const struct consensus_state_artifact_evidence *evidence, int destination)
@@ -272,26 +326,16 @@ static bool artifact_copy_platform_arm(
     if (!evidence || destination < 0) return false;
     zcl_mutex_lock((zcl_mutex_t *)&evidence->mutex);
     struct stat before;
-    uint8_t source_hash[32], destination_hash[32], buffer[65536];
-    bool ok = artifact_copy_destination_ready(evidence, destination, &before, source_hash);
-    off_t offset = 0;
-    while (ok && offset < evidence->identity.st_size) {
-        if (thread_registry_shutdown_requested()) { ok = false; break; }
-        off_t left = evidence->identity.st_size - offset;
-        size_t want = left < (off_t)sizeof(buffer) ? (size_t)left : sizeof(buffer);
-        ssize_t n = pread(evidence->artifact_fd, buffer, want, offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = false; break; }
-        ssize_t written = 0;
-        while (written < n) {
-            ssize_t part = pwrite(destination, buffer + written, (size_t)(n - written), offset + written);
-            if (part < 0 && errno == EINTR) continue;
-            if (part <= 0) { ok = false; break; }
-            written += part;
-        }
-        offset += n;
-    }
-    ok = ok && artifact_copy_destination_matches(evidence, destination, &before, source_hash, destination_hash);
+    uint8_t destination_hash[32];
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    /* Source content is the SHA3 of the bytes written. Destination is hashed
+     * once after the write. Source identity is checked before and after. */
+    bool ok = artifact_copy_destination_ready(evidence, destination, &before) &&
+        artifact_copy_stream(evidence, destination, &ctx) &&
+        artifact_copy_stream_matches(evidence, &ctx) &&
+        artifact_copy_destination_matches(evidence, destination, &before,
+                                          destination_hash);
     zcl_mutex_unlock((zcl_mutex_t *)&evidence->mutex);
     return ok;
 }
@@ -750,6 +794,40 @@ bool consensus_state_artifact_evidence_file_digest(
     return ok;
 }
 
+static void artifact_evidence_capture_outputs(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+    if (manifest_out)
+        *manifest_out = evidence->manifest;
+    if (logical_digest_out)
+        memcpy(logical_digest_out, evidence->manifest.artifact_digest, 32);
+    if (file_digest_out)
+        memcpy(file_digest_out, evidence->file_digest, 32);
+    if (receipt_digest_out)
+        memcpy(receipt_digest_out, evidence->receipt_digest, 32);
+}
+
+static bool artifact_capture_verified_arm(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+    if (!evidence)
+        return false;
+    zcl_mutex_lock((zcl_mutex_t *)&evidence->mutex);
+    bool ok = consensus_state_artifact_evidence_revalidate(evidence);
+    if (ok)
+        artifact_evidence_capture_outputs(evidence, manifest_out,
+                                          logical_digest_out, file_digest_out,
+                                          receipt_digest_out);
+    zcl_mutex_unlock((zcl_mutex_t *)&evidence->mutex);
+    return ok;
+}
+
 bool consensus_state_artifact_evidence_candidate_lease_begin(
     const struct consensus_state_artifact_evidence *evidence,
     struct consensus_state_bundle_manifest *manifest,
@@ -1090,6 +1168,46 @@ bool consensus_state_snapshot_install(
     return ok; /* Always false while activation containment is in force. */
 }
 
+#endif
+
+/* One public definition. Windows never admits evidence. POSIX revalidates
+ * once under the evidence lock and copies every non-NULL output. */
+bool consensus_state_artifact_evidence_capture_verified(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+#ifdef _WIN32
+    (void)evidence;
+    if (manifest_out)
+        memset(manifest_out, 0, sizeof(*manifest_out));
+    if (logical_digest_out)
+        memset(logical_digest_out, 0, 32);
+    if (file_digest_out)
+        memset(file_digest_out, 0, 32);
+    if (receipt_digest_out)
+        memset(receipt_digest_out, 0, 32);
+    return false;
+#else
+    return artifact_capture_verified_arm(evidence, manifest_out,
+                                         logical_digest_out, file_digest_out,
+                                         receipt_digest_out);
+#endif
+}
+
+#ifdef ZCL_TESTING
+uint64_t consensus_state_artifact_evidence_digest_passes(void)
+{
+    return atomic_load_explicit(&g_descriptor_file_digest_passes,
+                                memory_order_relaxed);
+}
+
+void consensus_state_artifact_evidence_digest_passes_reset(void)
+{
+    atomic_store_explicit(&g_descriptor_file_digest_passes, 0,
+                          memory_order_relaxed);
+}
 #endif
 
 /* One explicit public definition; platform policy stays inside the body.

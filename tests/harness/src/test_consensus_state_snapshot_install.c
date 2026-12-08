@@ -6135,6 +6135,177 @@ static int csi_checkpoint_rom_cases(struct csi_fixture *b, const char *dir)
     return failures;
 }
 
+static bool csi_sha3_write_all(int fd, const uint8_t *buf, ssize_t n)
+{
+    ssize_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, (size_t)(n - off));
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        off += w;
+    }
+    return true;
+}
+
+static bool csi_sha3_file_dup(const char *src, const char *dst)
+{
+    int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (in < 0)
+        return false;
+    int out = open(dst, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (out < 0) {
+        close(in);
+        return false;
+    }
+    uint8_t buf[8192];
+    bool ok = true;
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof buf);
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        if (!csi_sha3_write_all(out, buf, n)) { ok = false; break; }
+    }
+    if (close(in)) ok = false;
+    if (close(out)) ok = false;
+    return ok;
+}
+
+static int csi_sha3_capture_case(struct consensus_state_artifact_evidence *ev)
+{
+    int failures = 0;
+    consensus_state_artifact_evidence_digest_passes_reset();
+    struct consensus_state_bundle_manifest captured;
+    uint8_t logical[32], file[32], receipt[32];
+    bool once = consensus_state_artifact_evidence_capture_verified(
+        ev, &captured, logical, file, receipt);
+    uint64_t passes = consensus_state_artifact_evidence_digest_passes();
+    CSI_CHECK("sha3 dedup: capture_verified uses one full-file pass",
+              once && passes == 1);
+    struct consensus_state_bundle_manifest copied;
+    uint8_t logical2[32], file2[32], receipt2[32];
+    bool fields =
+        consensus_state_artifact_evidence_manifest_copy(ev, &copied) &&
+        consensus_state_artifact_evidence_digest(ev, logical2) &&
+        consensus_state_artifact_evidence_file_digest(ev, file2) &&
+        consensus_state_artifact_evidence_receipt_digest(ev, receipt2);
+    CSI_CHECK("sha3 dedup: capture matches manifest and digests",
+              fields && memcmp(&captured, &copied, sizeof captured) == 0 &&
+              memcmp(logical, logical2, 32) == 0 &&
+              memcmp(file, file2, 32) == 0 &&
+              memcmp(receipt, receipt2, 32) == 0 &&
+              memcmp(logical, captured.artifact_digest, 32) == 0);
+    consensus_state_artifact_evidence_digest_passes_reset();
+    bool bare = consensus_state_artifact_evidence_capture_verified(
+        ev, NULL, NULL, NULL, NULL);
+    CSI_CHECK("sha3 dedup: null outputs still take one pass",
+              bare && consensus_state_artifact_evidence_digest_passes() == 1);
+    return failures;
+}
+
+static int csi_sha3_copy_case(struct consensus_state_artifact_evidence *ev,
+                              const uint8_t file_digest[32], const char *dir)
+{
+    int failures = 0;
+    char dest_path[512];
+    snprintf(dest_path, sizeof dest_path, "%s/sha3-copy-dest.sqlite", dir);
+    unlink(dest_path);
+    int dest = open(dest_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    consensus_state_artifact_evidence_digest_passes_reset();
+    bool copied = dest >= 0 &&
+        consensus_state_artifact_evidence_copy_to_fd(ev, dest);
+    uint64_t passes = consensus_state_artifact_evidence_digest_passes();
+    if (dest >= 0) close(dest);
+    CSI_CHECK("sha3 dedup: artifact copy uses one full-file pass",
+              copied && passes == 1);
+    struct consensus_state_artifact_evidence *dest_ev = NULL;
+    uint8_t got[32];
+    bool same = copied && chmod(dest_path, 0400) == 0 &&
+        consensus_state_artifact_evidence_open(dest_path, -1, &dest_ev).ok &&
+        consensus_state_artifact_evidence_file_digest(dest_ev, got) &&
+        memcmp(got, file_digest, 32) == 0;
+    consensus_state_artifact_evidence_close(&dest_ev);
+    CSI_CHECK("sha3 dedup: copied bytes match source file digest", same);
+    char seeded[512];
+    snprintf(seeded, sizeof seeded, "%s/sha3-copy-seeded.sqlite", dir);
+    unlink(seeded);
+    int seeded_fd = open(seeded, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    char junk = 'x';
+    bool seeded_refused = seeded_fd >= 0 && write(seeded_fd, &junk, 1) == 1 &&
+        !consensus_state_artifact_evidence_copy_to_fd(ev, seeded_fd);
+    if (seeded_fd >= 0) close(seeded_fd);
+    CSI_CHECK("sha3 dedup: non-empty destination copy refuses", seeded_refused);
+    char loose[512];
+    snprintf(loose, sizeof loose, "%s/sha3-copy-loose.sqlite", dir);
+    unlink(loose);
+    int loose_fd = open(loose, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    bool loose_refused = loose_fd >= 0 && fchmod(loose_fd, 0644) == 0 &&
+        !consensus_state_artifact_evidence_copy_to_fd(ev, loose_fd);
+    if (loose_fd >= 0) close(loose_fd);
+    CSI_CHECK("sha3 dedup: group-accessible destination copy refuses",
+              loose_refused);
+    unlink(dest_path);
+    unlink(seeded);
+    unlink(loose);
+    return failures;
+}
+
+static int csi_sha3_source_tamper_case(const char *src, const char *dir)
+{
+    int failures = 0;
+    char path[512], dest_path[512];
+    snprintf(path, sizeof path, "%s/sha3-tamper-src.sqlite", dir);
+    snprintf(dest_path, sizeof dest_path, "%s/sha3-tamper-dest.sqlite", dir);
+    unlink(path);
+    unlink(dest_path);
+    bool ready = csi_sha3_file_dup(src, path) && chmod(path, 0400) == 0;
+    struct consensus_state_artifact_evidence *ev = NULL;
+    if (ready)
+        ready = consensus_state_artifact_evidence_open(path, -1, &ev).ok && ev;
+    int writer = -1;
+    if (ready)
+        ready = chmod(path, 0600) == 0 &&
+            (writer = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)) >= 0 &&
+            chmod(path, 0400) == 0;
+    uint8_t original = 0;
+    bool poked = ready && pread(writer, &original, 1, 0) == 1;
+    uint8_t flipped = (uint8_t)(original ^ 1u);
+    if (poked)
+        poked = pwrite(writer, &flipped, 1, 0) == 1;
+    int dest = open(dest_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    bool refused = poked && dest >= 0 &&
+        !consensus_state_artifact_evidence_copy_to_fd(ev, dest);
+    CSI_CHECK("sha3 dedup: tampered source copy refuses", refused);
+    if (writer >= 0 && pwrite(writer, &original, 1, 0) == 1)
+        (void)fsync(writer);
+    if (writer >= 0) close(writer);
+    if (dest >= 0) close(dest);
+    consensus_state_artifact_evidence_close(&ev);
+    unlink(path);
+    unlink(dest_path);
+    return failures;
+}
+
+static int csi_sha3_dedup_cases(struct csi_fixture *f, const char *dir)
+{
+    int failures = 0;
+    CSI_CHECK("sha3 dedup: bundle writes", write_bundle(f, CSI_VALID));
+    struct consensus_state_artifact_evidence *ev = NULL;
+    struct zcl_result opened =
+        consensus_state_artifact_evidence_open(f->path, -1, &ev);
+    CSI_CHECK("sha3 dedup: fixture admits", opened.ok && ev);
+    if (!opened.ok || !ev) return failures;
+    failures += csi_sha3_capture_case(ev);
+    uint8_t file[32];
+    bool have = consensus_state_artifact_evidence_file_digest(ev, file);
+    if (have) failures += csi_sha3_copy_case(ev, file, dir);
+    else CSI_CHECK("sha3 dedup: source file digest", false);
+    consensus_state_artifact_evidence_close(&ev);
+    failures += csi_sha3_source_tamper_case(f->path, dir);
+    return failures;
+}
+
 static int test_consensus_state_snapshot_install_platform_arm(void)
 {
     printf("\n=== consensus_state_snapshot_install ===\n");
@@ -6151,6 +6322,8 @@ static int test_consensus_state_snapshot_install_platform_arm(void)
                   fixture_init(&s->b,s->dir,"b",0x80,60,true)&&
                   fixture_init(&s->inc,s->dir,"inc",0x40,80,false);
     CSI_CHECK("fixtures build",fixtures);
+    if (fixtures)
+        failures += csi_sha3_dedup_cases(&s->b, s->dir);
     CSI_CHECK("generation A active canary seeds",seed_active(s->db,&s->a));
     CSI_CHECK("generation A coherent",active_is(s->db,&s->a));
     failures += csi_install_refusal_and_fault_cases(s);

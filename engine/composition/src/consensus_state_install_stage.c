@@ -55,8 +55,8 @@ static bool cis_admit(int dir, const char *name, const uint8_t whole[32],
     uint8_t got_whole[32], got_logical[32];
     bool ok = cis_named_matches(dir, name, fd) && platform_dirfd_child_path(path, sizeof(path), dir, name) &&
         consensus_state_artifact_evidence_open(path, -1, &copy).ok &&
-        consensus_state_artifact_evidence_file_digest(copy, got_whole) &&
-        consensus_state_artifact_evidence_digest(copy, got_logical) &&
+        consensus_state_artifact_evidence_capture_verified(
+            copy, NULL, got_logical, got_whole, NULL) &&
         !memcmp(whole, got_whole, 32) && !memcmp(logical, got_logical, 32) &&
         cis_named_matches(dir, name, fd) && !fsync(fd);
     if (close(fd)) ok = false;
@@ -115,9 +115,8 @@ static bool cis_prepare_names(const char *datadir, const struct consensus_state_
     char *out, size_t cap, char final[160], char temp[96], uint8_t whole[32], uint8_t logical[32])
 {
     struct consensus_state_bundle_manifest m;
-    if (!consensus_state_artifact_evidence_manifest_copy(source, &m) ||
-        !consensus_state_artifact_evidence_file_digest(source, whole) ||
-        !consensus_state_artifact_evidence_digest(source, logical)) return false;
+    if (!consensus_state_artifact_evidence_capture_verified(
+            source, &m, logical, whole, NULL)) return false;
     if (!cis_names(&m, whole, final, 160, temp, 96)) return false;
     int n = snprintf(out, cap, "%s/bundles/%s", datadir, final);
     if (n < 0 || (size_t)n >= cap) { out[0] = 0; return false; }
@@ -234,7 +233,7 @@ bool consensus_state_stage_evidence_matches(const struct consensus_state_artifac
 {
     uint8_t actual_whole[32], actual_logical[32];
     return artifact && whole && logical &&
-        consensus_state_artifact_evidence_file_digest(artifact, actual_whole) &&
-        consensus_state_artifact_evidence_digest(artifact, actual_logical) &&
+        consensus_state_artifact_evidence_capture_verified(
+            artifact, NULL, actual_logical, actual_whole, NULL) &&
         memcmp(whole, actual_whole, 32) == 0 && memcmp(logical, actual_logical, 32) == 0;
 }

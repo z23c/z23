@@ -483,17 +483,12 @@ static struct zcl_result run_capture_artifact(
     const struct consensus_state_publication_cas_request *request,
     struct consensus_state_publication_cas_inputs *in)
 {
-    /* (a) artifact admission evidence: revalidate the pinned file, then copy
-     * its manifest + logical + receipt (file/inode) identities. */
-    if (!consensus_state_artifact_evidence_revalidate(request->artifact))
+    /* (a) artifact admission evidence: one revalidation, then the manifest
+     * plus logical and receipt (file/inode) identities. */
+    if (!consensus_state_artifact_evidence_capture_verified(
+            request->artifact, &in->manifest, in->artifact_logical_digest,
+            NULL, in->artifact_receipt_digest))
         return ZCL_ERR(-63, "cas run: artifact evidence failed revalidation");
-    if (!consensus_state_artifact_evidence_manifest_copy(
-            request->artifact, &in->manifest) ||
-        !consensus_state_artifact_evidence_digest(
-            request->artifact, in->artifact_logical_digest) ||
-        !consensus_state_artifact_evidence_receipt_digest(
-            request->artifact, in->artifact_receipt_digest))
-        return ZCL_ERR(-64, "cas run: artifact evidence is stale");
     return ZCL_OK;
 }
 
