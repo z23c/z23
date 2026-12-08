@@ -1963,6 +1963,81 @@ static int test_unknown_command_diagnostic_has_typed_shape(void)
     return failures;
 }
 
+static bool explain_text_is_pure_ascii(const char *s)
+{
+    if (!s)
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p >= 0x80)
+            return false;
+    return true;
+}
+
+static void explain_push_blocker(struct json_value *arr, const char *id,
+                                 const char *owner, const char *cls,
+                                 const char *reason, int fires)
+{
+    struct json_value b;
+    json_init(&b);
+    json_set_object(&b);
+    json_push_kv_str(&b, "id", id);
+    json_push_kv_str(&b, "owner", owner);
+    json_push_kv_str(&b, "class", cls);
+    json_push_kv_str(&b, "reason", reason);
+    json_push_kv_int(&b, "fire_count", fires);
+    json_push_back(arr, &b);
+    json_free(&b);
+}
+
+static int test_explain_blockers_ascii_and_optional_partition(void)
+{
+    int failures = 0;
+    TEST("explain blockers is pure ASCII and partitions core vs optional services") {
+        struct json_value opt_only;
+        json_init(&opt_only);
+        json_set_array(&opt_only);
+        explain_push_blocker(&opt_only, "bundle_exporter.degraded",
+                             "bundle_exporter", "dependency",
+                             "bundle export paused", 2);
+        struct explain_inputs in_opt = { .blockers = &opt_only };
+        struct json_value out_opt;
+        json_init(&out_opt);
+        explain_compose_blockers(&in_opt, &out_opt);
+        const char *t_opt = json_get_str(json_get(&out_opt, "text"));
+        bool opt_ok = t_opt != NULL &&
+            explain_text_is_pure_ascii(t_opt) &&
+            strstr(t_opt, "(core=0, optional_service=1)") != NULL &&
+            strstr(t_opt, "[dependency, optional]") != NULL &&
+            strstr(t_opt, "only optional services need attention") != NULL &&
+            json_get_int(json_get(&out_opt, "core_blocker_count")) == 0 &&
+            json_get_int(json_get(&out_opt, "optional_service_blocker_count")) == 1 &&
+            strcmp(json_get_str(json_get(&out_opt, "core_dominant_blocker")), "none") == 0;
+        json_free(&out_opt);
+        ASSERT(opt_ok);
+
+        explain_push_blocker(&opt_only, "chain.tip_behind_header_chain",
+                             "chain_activation", "transient",
+                             "catching up", 1);
+        struct json_value out_mix;
+        json_init(&out_mix);
+        explain_compose_blockers(&in_opt, &out_mix);
+        const char *t_mix = json_get_str(json_get(&out_mix, "text"));
+        bool mix_ok = t_mix != NULL &&
+            explain_text_is_pure_ascii(t_mix) &&
+            strstr(t_mix, "(core=1, optional_service=1)") != NULL &&
+            strstr(t_mix, "dominant core blocker") != NULL &&
+            json_get_int(json_get(&out_mix, "core_blocker_count")) == 1 &&
+            json_get_int(json_get(&out_mix, "optional_service_blocker_count")) == 1 &&
+            strcmp(json_get_str(json_get(&out_mix, "core_dominant_blocker")),
+                   "chain.tip_behind_header_chain") == 0;
+        json_free(&out_mix);
+        json_free(&opt_only);
+        ASSERT(mix_ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_operator_ux(void)
 {
     int failures = 0;
@@ -1970,6 +2045,7 @@ int test_operator_ux(void)
     failures += test_explain_sync_ignores_capability_blocker();
     failures += test_explain_sync_marks_run_ahead_cursors();
     failures += test_explain_topics_and_health();
+    failures += test_explain_blockers_ascii_and_optional_partition();
     failures += test_profile_samples_threads();
     failures += test_producer_status_synthetic();
     failures += test_producer_status_absent();

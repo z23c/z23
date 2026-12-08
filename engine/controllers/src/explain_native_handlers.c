@@ -134,14 +134,14 @@ static void explain_sync_write_blockers(char *t, size_t cap, size_t *len,
 {
     if (b->dom && b->dom_id[0])
         tline(t, cap, len,
-              "  dominant blocker: %s [%s] — %s\n", b->dom_id, b->dom_class,
+              "  dominant blocker: %s [%s] -- %s\n", b->dom_id, b->dom_class,
               b->dom_reason);
     else
         tline(t, cap, len, "  dominant blocker: none\n");
 
     if (b->nh_stage[0] || b->nh_kind[0])
         tline(t, cap, len,
-              "  next-height blocker: %s/%s — %s\n",
+              "  next-height blocker: %s/%s -- %s\n",
               b->nh_stage[0] ? b->nh_stage : "?",
               b->nh_kind[0] ? b->nh_kind : "?",
               b->nh_reason[0] ? b->nh_reason : "");
@@ -197,19 +197,19 @@ static void explain_sync_write_cursors(char *t, size_t cap, size_t *len,
         tline(t, cap, len, "\n");
         if (!marked)
             tline(t, cap, len,
-                  "  run-ahead marking: UNAVAILABLE from this node — these "
+                  "  run-ahead marking: UNAVAILABLE from this node -- these "
                   "cursors cannot be told apart from proven heights here; "
                   "H* above is the only proven height\n");
         else if (nabove > 0)
             tline(t, cap, len,
                   "  * = has consumed heights ABOVE H* (%d cursor(s), up to "
                   "%lld height(s)): unproven work that can sit on a losing "
-                  "fork and be clamped back — never read such a cursor as a "
+                  "fork and be clamped back -- never read such a cursor as a "
                   "better height than H*\n",
                   nabove, (long long)deepest);
         else
             tline(t, cap, len,
-                  "  no cursor is above H* — every stage is within the "
+                  "  no cursor is above H* -- every stage is within the "
                   "verified height\n");
         tline(t, cap, len,
               "  (per-stage step-EWMA rates: run `z23 ops profile`)\n");
@@ -267,7 +267,7 @@ void explain_compose_sync(const struct explain_inputs *in,
     if (h.target < 0)
         action = "wait for headers to validate a sync target, then re-run";
     else if (h.synced)
-        action = "none — node is at the validated tip";
+        action = "none -- node is at the validated tip";
     else if (b.dom && b.dom_id[0] &&
              !json_get_bool(json_get(b.dom, "capability_only")))
         action = "clear the dominant blocker above (see `ops state "
@@ -293,6 +293,56 @@ void explain_compose_sync(const struct explain_inputs *in,
 
 /* ── blockers ──────────────────────────────────────────────────────── */
 
+static void explain_blockers_write_rows(char *t, size_t cap, size_t *len,
+                                        const struct json_value *arr)
+{
+    if (!arr || arr->type != JSON_ARR)
+        return;
+    for (size_t i = 0; i < arr->num_children && i < 8; i++) {
+        const struct json_value *b = &arr->children[i];
+        bool opt = status_blocker_is_optional_service(b);
+        tline(t, cap, len, "  - %s [%s%s] fires=%lld -- %s\n",
+              status_json_str(b, "id", "?"),
+              status_json_str(b, "class", "?"),
+              opt ? ", optional" : "",
+              (long long)status_json_int(b, "fire_count", 0),
+              status_json_str(b, "reason", ""));
+    }
+}
+
+static void explain_blockers_write_header(char *t, size_t cap, size_t *len,
+                                          int total, int64_t core_count,
+                                          int64_t optional_count,
+                                          const struct json_value *dom,
+                                          const char *dom_id)
+{
+    tline(t, cap, len, "explain blockers\n");
+    if (total > 0)
+        tline(t, cap, len,
+              "  active blockers: %d (core=%lld, optional_service=%lld)\n",
+              total, (long long)core_count, (long long)optional_count);
+    else
+        tline(t, cap, len, "  active blockers: 0\n");
+    if (dom && dom_id[0]) {
+        bool opt = status_blocker_is_optional_service(dom);
+        tline(t, cap, len, "  dominant: %s [%s%s] -- %s\n", dom_id,
+              status_json_str(dom, "class", ""), opt ? ", optional" : "",
+              status_json_str(dom, "reason", ""));
+    } else {
+        tline(t, cap, len, "  dominant: none -- nothing is blocked\n");
+    }
+}
+
+static const char *explain_blockers_next_action(const char *dom_id,
+                                                const char *core_dom_id)
+{
+    if (core_dom_id[0])
+        return "address the dominant core blocker's owner subsystem first";
+    if (dom_id[0])
+        return "core chain sync is clear; only optional services need attention";
+    return "none -- no blocker is active";
+}
+
 void explain_compose_blockers(const struct explain_inputs *in,
                               struct json_value *out)
 {
@@ -305,38 +355,30 @@ void explain_compose_blockers(const struct explain_inputs *in,
 
     const struct json_value *arr = in->blockers;
     int total = (arr && arr->type == JSON_ARR) ? (int)arr->num_children : 0;
+    int64_t core_count = 0;
+    int64_t optional_count = 0;
+    status_blocker_partition_counts(arr, &core_count, &optional_count);
     const struct json_value *dom = arr ? status_dominant_blocker(arr) : NULL;
     const char *dom_id = dom ? status_json_str(dom, "id", "") : "";
+    const struct json_value *core_dom =
+        arr ? status_dominant_core_blocker(arr) : NULL;
+    const char *core_dom_id =
+        core_dom ? status_json_str(core_dom, "id", "") : "";
 
-    tline(t, sizeof(t), &len, "explain blockers\n");
-    tline(t, sizeof(t), &len, "  active blockers: %d\n", total);
-    if (dom && dom_id[0])
-        tline(t, sizeof(t), &len,
-              "  dominant: %s [%s] — %s\n", dom_id,
-              status_json_str(dom, "class", ""),
-              status_json_str(dom, "reason", ""));
-    else
-        tline(t, sizeof(t), &len, "  dominant: none — nothing is blocked\n");
-
-    if (arr && arr->type == JSON_ARR) {
-        for (size_t i = 0; i < arr->num_children && i < 8; i++) {
-            const struct json_value *b = &arr->children[i];
-            tline(t, sizeof(t), &len, "  - %s [%s] fires=%lld — %s\n",
-                  status_json_str(b, "id", "?"),
-                  status_json_str(b, "class", "?"),
-                  (long long)status_json_int(b, "fire_count", 0),
-                  status_json_str(b, "reason", ""));
-        }
-    }
+    explain_blockers_write_header(t, sizeof(t), &len, total, core_count,
+                                  optional_count, dom, dom_id);
+    explain_blockers_write_rows(t, sizeof(t), &len, arr);
     tline(t, sizeof(t), &len, "  next action: %s",
-          (dom && dom_id[0])
-              ? "address the dominant blocker's owner subsystem first"
-              : "none — no blocker is active");
+          explain_blockers_next_action(dom_id, core_dom_id));
 
     json_push_kv_str(out, "topic", "blockers");
     json_push_kv_str(out, "text", t);
     json_push_kv_int(out, "active_count", total);
+    json_push_kv_int(out, "core_blocker_count", core_count);
+    json_push_kv_int(out, "optional_service_blocker_count", optional_count);
     json_push_kv_str(out, "dominant_blocker", dom_id[0] ? dom_id : "none");
+    json_push_kv_str(out, "core_dominant_blocker",
+                     core_dom_id[0] ? core_dom_id : "none");
 }
 
 /* ── health ────────────────────────────────────────────────────────── */
@@ -406,11 +448,11 @@ static void explain_health_write_blocker_action(char *t, size_t cap, size_t *len
         ? status_dominant_blocker(in->blockers) : NULL;
     const char *dom_id = dom ? status_json_str(dom, "id", "") : "";
     if (dom && dom_id[0])
-        tline(t, cap, len, "  dominant blocker: %s — %s\n", dom_id,
+        tline(t, cap, len, "  dominant blocker: %s -- %s\n", dom_id,
               status_json_str(dom, "reason", ""));
 
     tline(t, cap, len, "  next action: %s",
-          healthy ? "none — node is healthy"
+          healthy ? "none -- node is healthy"
                   : (unhealthy ? "inspect the failing checks above"
                                : "check `ops state subsystem=blocker`"));
 }
