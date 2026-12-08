@@ -1,18 +1,22 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "blue_chain_tip.h"
 #include "json/json.h"
 
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 static const struct json_value *unique_field(const struct json_value *object,
                                              const char *name) {
@@ -91,6 +95,14 @@ bool blue_chain_tip_same(const blue_chain_tip *first,
         strcmp(first->block_hash, second->block_hash) == 0;
 }
 
+static bool capture_request_valid(const char *rpc_binary,
+                                  const char *method, const char *reply,
+                                  size_t capacity, const size_t *length) {
+    return rpc_binary && rpc_binary[0] == '/' && method && reply &&
+           capacity && length;
+}
+
+#if !defined(_WIN32)
 static int64_t monotonic_ms(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
@@ -138,16 +150,9 @@ static bool finish_child(pid_t child, bool complete, int64_t deadline) {
     return false;
 }
 
-static bool capture_request_valid(const char *rpc_binary,
-                                  const char *method, const char *reply,
-                                  size_t capacity, const size_t *length) {
-    return rpc_binary && rpc_binary[0] == '/' && method && reply &&
-           capacity && length;
-}
-
-bool blue_rpc_capture(const char *rpc_binary, const char *method,
-                      const char *argument, char *reply, size_t capacity,
-                      size_t *length) {
+static bool blue_rpc_capture_posix(const char *rpc_binary, const char *method,
+                                   const char *argument, char *reply,
+                                   size_t capacity, size_t *length) {
     if (!capture_request_valid(rpc_binary, method, reply, capacity, length))
         return false;
     *length = 0;
@@ -183,6 +188,23 @@ bool blue_rpc_capture(const char *rpc_binary, const char *method,
         *length = 0;
     }
     return finished;
+}
+#endif
+
+bool blue_rpc_capture(const char *rpc_binary, const char *method,
+                      const char *argument, char *reply, size_t capacity,
+                      size_t *length) {
+#if defined(_WIN32)
+    (void)argument;
+    if (!capture_request_valid(rpc_binary, method, reply, capacity, length))
+        return false;
+    *length = 0;
+    errno = ENOSYS;
+    return false;
+#else
+    return blue_rpc_capture_posix(rpc_binary, method, argument, reply,
+                                  capacity, length);
+#endif
 }
 
 bool blue_chain_tip_query(const char *rpc_binary, blue_chain_tip *tip) {

@@ -5,6 +5,7 @@
 #endif
 #include "game_host.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,45 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *ght_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 static atomic_bool alive = true;
 bool zapp_relay_client_alive(int fd) { (void)fd; return atomic_load(&alive); }
 bool zapp_auth_random(unsigned char *out, size_t n)
@@ -33,7 +73,7 @@ static void script(const char *path, const char *tag)
 }
 int main(void)
 {
-    char dir[] = "/tmp/z23-game-test-XXXXXX", path[256]; assert(mkdtemp(dir));
+    char dir[] = "/tmp/z23-game-test-XXXXXX", path[256]; assert(ght_mkdtemp(dir));
     snprintf(path, sizeof(path), "%s/game", dir); script(path, "first");
     assert(zapp_game_host_configure(path));
     char token[65], image[65], other_token[65], other_image[65], reply[128];

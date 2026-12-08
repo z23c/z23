@@ -1,4 +1,15 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void bct_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_chain_tip: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include "blue_chain_tip.h"
 #include "blue_utxo.h"
@@ -100,7 +111,7 @@ static void test_forked_holder(const char *rpc_binary) {
     assert(unlink(holder_marker) == 0);
 }
 
-int main(int argc, char **argv) {
+static int bct_posix_main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "getblockchaininfo") == 0) {
         if (getenv("BLUE_CHAIN_TIP_TEST_STALL")) {
             struct timespec delay = {.tv_sec = 9};
@@ -230,4 +241,17 @@ int main(int argc, char **argv) {
     assert(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
     test_forked_holder(argv[0]);
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    bct_win_refuse();
+    return 1;
+#else
+    return bct_posix_main(argc, argv);
+#endif
 }

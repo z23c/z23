@@ -9,8 +9,49 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *zq_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 static void clean_line(char *line, unsigned row)
 {
@@ -159,8 +200,21 @@ static void persistence(const char *dir)
     assert(unlink(path) == 0);
     snprintf(path, sizeof path, "%s/orders.log", dir); assert(unlink(path) == 0);
 }
+static int zq_lstat(const char *path, struct stat *st)
+{
+#if defined(_WIN32)
+    return stat(path, st);
+#else
+    return lstat(path, st);
+#endif
+}
+
 static void git_init(const char *path)
 {
+#if defined(_WIN32)
+    (void)path;
+    assert(0);
+#else
     assert(mkdir(path, 0700) == 0);
     pid_t pid = fork(); assert(pid >= 0);
     if (!pid) {
@@ -173,6 +227,7 @@ static void git_init(const char *path)
     int status; pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     assert(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
 }
 static void remove_fixture(const char *path)
 {
@@ -182,7 +237,7 @@ static void remove_fixture(const char *path)
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         char child[4096]; int n = snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
         assert(n > 0 && (size_t)n < sizeof child);
-        struct stat st; assert(lstat(child, &st) == 0);
+        struct stat st; assert(zq_lstat(child, &st) == 0);
         if (S_ISDIR(st.st_mode)) remove_fixture(child);
         else assert(unlink(child) == 0);
     }
@@ -213,7 +268,7 @@ int main(void)
     abilities(); steering(); progress(); screens();
     const char *root = getenv("TMPDIR"); assert(root && *root);
     char dir[4096]; int n = snprintf(dir, sizeof dir, "%s/z23quest-XXXXXX", root);
-    assert(n > 0 && (size_t)n < sizeof dir); assert(mkdtemp(dir));
+    assert(n > 0 && (size_t)n < sizeof dir); assert(zq_mkdtemp(dir));
     persistence(dir); lanes(dir); assert(rmdir(dir) == 0);
     puts("PASS: deterministic abilities, backward-compatible state, steering, completion, boss HP and drift");
     puts("PASS: all five views have 80-column lines and clean screen text across empty, long and completed orders");
