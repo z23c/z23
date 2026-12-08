@@ -422,6 +422,54 @@ void rpc_blockchain_mmb_catchup(struct main_state *ms)
            (long long)elapsed, mountains);
 }
 
+void rpc_blockchain_mmb_catchup_from_hashes(struct main_state *ms,
+                                            const uint8_t (*hashes)[32],
+                                            uint64_t num_hashes)
+{
+    if (!ms) return;
+    pthread_mutex_lock(&g_mmb_lock);
+    if (!g_mmb_initialized) {
+        pthread_mutex_unlock(&g_mmb_lock);
+        return;
+    }
+    int chain_height = active_chain_height(&ms->chain_active);
+    int mmb_height = (int)g_mmb.num_leaves - 1;
+    if (mmb_height >= chain_height) {
+        pthread_mutex_unlock(&g_mmb_lock);
+        return;
+    }
+    if (!hashes || chain_height < 0 ||
+        num_hashes < (uint64_t)chain_height + 1u) {
+        pthread_mutex_unlock(&g_mmb_lock);
+        rpc_blockchain_mmb_catchup(ms);
+        return;
+    }
+    int start = mmb_height + 1;
+    int64_t t0 = (int64_t)platform_time_wall_time_t();
+    for (int h = start; h <= chain_height; h++) {
+        const struct block_index *bi = active_chain_at(&ms->chain_active, h);
+        if (!bi || !bi->phashBlock)
+            continue;
+        mmb_append_hash(&g_mmb, hashes[h]);
+    }
+    uint32_t mountains = g_mmb.num_mountains;
+    pthread_mutex_unlock(&g_mmb_lock);
+    int64_t elapsed = (int64_t)platform_time_wall_time_t() - t0;
+    printf("MMB catchup (verified leaf store): %d -> %d (%d blocks, %llds, %u peaks)\n",
+           start, chain_height, chain_height - start + 1,
+           (long long)elapsed, mountains);
+}
+
+#ifdef ZCL_TESTING
+void rpc_blockchain_mmb_reset_for_test(void)
+{
+    pthread_mutex_lock(&g_mmb_lock);
+    mmb_init(&g_mmb);
+    g_mmb_initialized = true;
+    pthread_mutex_unlock(&g_mmb_lock);
+}
+#endif
+
 void rpc_blockchain_mmb_save(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return;

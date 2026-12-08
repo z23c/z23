@@ -786,10 +786,10 @@ static void boot_mmr_mmb_catchup(struct boot_svc_ctx *svc, const struct app_cont
     rpc_blockchain_mmr_catchup(svc->state);
     t_mm = boot_mark_step(t_mm, "svc.mmr.catchup", "svc.mmb.init");
     rpc_blockchain_mmb_init_from_state(boot_node_db(svc));
-    t_mm = boot_mark_step(t_mm, "svc.mmb.init", "svc.mmb.catchup");
-    rpc_blockchain_mmb_catchup(svc->state);
-    t_mm = boot_mark_step(t_mm, "svc.mmb.catchup", "svc.mmb.leaf_store");
-    boot_prepare_mmb_leaf_store(svc, ctx->datadir, legacy_chain_rpc_get_mmb_leaf);
+    t_mm = boot_mark_step(t_mm, "svc.mmb.init", "svc.mmb.leaf_store");
+    if (!boot_prepare_mmb_leaf_store_and_catchup(
+            svc, ctx->datadir, legacy_chain_rpc_get_mmb_leaf))
+        rpc_blockchain_mmb_catchup(svc->state);
     t_mm = boot_mark_step(t_mm, "svc.mmb.leaf_store", "svc.commitment_mmr");
     rpc_blockchain_commitment_mmr_init_from_state(boot_node_db(svc));
     boot_bootstrap_commitment_mmr(svc);

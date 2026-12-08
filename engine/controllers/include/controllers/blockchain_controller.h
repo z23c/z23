@@ -60,9 +60,15 @@ bool rpc_blockchain_provable_hash_at(int64_t height, char hex[65]);
 void rpc_blockchain_mmb_append(const struct mmb_leaf *leaf);
 void rpc_blockchain_mmb_init_from_state(struct node_db *ndb);
 void rpc_blockchain_mmb_catchup(struct main_state *ms);
+void rpc_blockchain_mmb_catchup_from_hashes(struct main_state *ms,
+                                            const uint8_t (*hashes)[32],
+                                            uint64_t num_hashes);
 void rpc_blockchain_mmb_save(struct node_db *ndb);
 bool rpc_blockchain_mmb_snapshot(uint8_t root[32], uint64_t *num_leaves,
                                  uint32_t *num_mountains);
+#ifdef ZCL_TESTING
+void rpc_blockchain_mmb_reset_for_test(void);
+#endif
 
 /* Advisory commitment MMR — associates locally recorded UTXO roots with the
  * node's header history every 100 blocks. ZClassic headers do not commit these

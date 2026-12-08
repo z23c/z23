@@ -509,9 +509,21 @@ static void boot_mmb_legacy_finish(int tip, boot_mmb_leaf_loader_fn loader)
 }
 
 
-bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
-                                 const char *datadir,
-                                 boot_mmb_leaf_loader_fn legacy_loader)
+static void boot_mmb_finish_catchup(struct main_state *ms, bool complete)
+{
+    if (complete && g_mmb_leaf_store.open)
+        rpc_blockchain_mmb_catchup_from_hashes(
+            ms, mmb_leaf_store_all(&g_mmb_leaf_store),
+            g_mmb_leaf_store.num_leaves);
+    else
+        rpc_blockchain_mmb_catchup(ms);
+}
+
+static bool boot_prepare_mmb_leaf_store_impl(
+    struct boot_svc_ctx *svc,
+    const char *datadir,
+    boot_mmb_leaf_loader_fn legacy_loader,
+    bool catchup_mmb)
 {
     atomic_store(&g_mmb_leaf_available, false);
     if (!svc || !svc->state || !datadir || !*datadir)
@@ -532,6 +544,8 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
 
     if (!boot_mmb_chain_dense(&svc->state->chain_active)) {
         printf("[FlyClient] MMB leaf proof unavailable: sparse active chain\n");
+        if (catchup_mmb)
+            rpc_blockchain_mmb_catchup(svc->state);
         return true;
     }
 
@@ -539,17 +553,21 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
     if (!mmb_leaf_store_open(&g_mmb_leaf_store, leaf_path))
         LOG_FAIL("boot", "MMB leaf store open failed at '%s'", leaf_path);
     timing = boot_submark("svc.mmb.prepare.open", timing);
-    uint64_t mmb_leaves = 0;
-    rpc_blockchain_mmb_snapshot(NULL, &mmb_leaves, NULL);
+    int tip_h = active_chain_height(&svc->state->chain_active);
+    uint64_t target_leaves = tip_h >= 0 ? (uint64_t)tip_h + 1u : 0u;
+    if (!catchup_mmb)
+        rpc_blockchain_mmb_snapshot(NULL, &target_leaves, NULL);
     (void)boot_reconcile_mmb_leaf_store(&g_mmb_leaf_store,
                                         &svc->state->chain_active,
-                                        mmb_leaves);
+                                        target_leaves);
     timing = boot_submark("svc.mmb.prepare.reconcile", timing);
 
-    boot_mmb_legacy_finish(active_chain_height(&svc->state->chain_active), legacy_loader);
+    boot_mmb_legacy_finish(tip_h, legacy_loader);
     timing = boot_submark("svc.mmb.prepare.legacy", timing);
     bool complete = boot_mmb_validate_and_bind(&svc->state->chain_active);
     (void)boot_submark("svc.mmb.prepare.validate", timing);
+    if (catchup_mmb)
+        boot_mmb_finish_catchup(svc->state, complete);
     printf("[FlyClient] MMB leaf store: %llu hashes, proof %s\n",
            (unsigned long long)g_mmb_leaf_store.num_leaves,
            complete ? "available" : "unavailable");
@@ -560,6 +578,21 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
     printf("[FlyClient] MMB leaf map residency released: %zu bytes\n",
            mmb_leaf_store_release_residency(&g_mmb_leaf_store));
     return g_mmb_leaf_store.open;
+}
+
+bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
+                                 const char *datadir,
+                                 boot_mmb_leaf_loader_fn legacy_loader)
+{
+    return boot_prepare_mmb_leaf_store_impl(svc, datadir, legacy_loader, false);
+}
+
+bool boot_prepare_mmb_leaf_store_and_catchup(
+    struct boot_svc_ctx *svc,
+    const char *datadir,
+    boot_mmb_leaf_loader_fn legacy_loader)
+{
+    return boot_prepare_mmb_leaf_store_impl(svc, datadir, legacy_loader, true);
 }
 
 bool boot_mmr_mmb_should_defer_for_staged_bundle(const char *datadir,

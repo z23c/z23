@@ -59,6 +59,14 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
                                  const char *datadir,
                                  boot_mmb_leaf_loader_fn legacy_loader);
 
+/* Prepare and validate the MMB leaf store first, then feed its verified leaf
+ * hashes directly into g_mmb (before releasing map residency) to avoid a
+ * redundant 3.3M-leaf SHA-256 hashing pass on cold/post-install boot. */
+bool boot_prepare_mmb_leaf_store_and_catchup(
+    struct boot_svc_ctx *svc,
+    const char *datadir,
+    boot_mmb_leaf_loader_fn legacy_loader);
+
 /* Reconcile the open leaf store with the active chain: append only the missing
  * tail when the stored prefix (last leaf and sampled older leaves) matches the
  * chain, otherwise fall back to mmb_leaf_store_rebuild. The target is clamped

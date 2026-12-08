@@ -1257,6 +1257,62 @@ static int boot_mmr_defer_staged_checks(void)
     return failures;
 }
 
+static int mmb_catchup_from_leaf_store_checks(const char *dir)
+{
+    int failures = 0;
+    enum { CHAIN_N = 128 };
+    struct mmb_chain_fixture fx;
+    struct main_state *ms = calloc(1, sizeof(*ms));
+    bool ready = ms && mmb_chain_fixture_init(&fx, CHAIN_N);
+    BFC_CHECK("mmb catchup-from-hashes fixture ready", ready);
+    if (!ready) { free(ms); return failures; }
+
+    active_chain_init(&ms->chain_active);
+    active_chain_move_window_tip(&ms->chain_active, &fx.bi[CHAIN_N - 1]);
+    struct boot_svc_ctx svc = {0};
+    svc.state = ms;
+
+    uint8_t root_ref[32] = {0}, root_fast[32] = {0}, root_fb[32] = {0};
+    uint64_t leaves_ref = 0, leaves_fast = 0, leaves_fb = 0;
+    uint32_t mtn_ref = 0, mtn_fast = 0, mtn_fb = 0;
+
+    rpc_blockchain_mmb_reset_for_test();
+    rpc_blockchain_mmb_catchup(ms);
+    bool ref_ok = rpc_blockchain_mmb_snapshot(root_ref, &leaves_ref, &mtn_ref);
+
+    rpc_blockchain_mmb_reset_for_test();
+    bool fast_prep = boot_prepare_mmb_leaf_store_and_catchup(&svc, dir, NULL);
+    bool fast_ok = rpc_blockchain_mmb_snapshot(root_fast, &leaves_fast, &mtn_fast);
+    BFC_CHECK("mmb catchup from validated leaf store matches full catchup root",
+              ref_ok && fast_prep && fast_ok &&
+              leaves_fast == CHAIN_N && leaves_fast == leaves_ref &&
+              mtn_fast == mtn_ref && memcmp(root_fast, root_ref, 32) == 0);
+
+    rpc_blockchain_mmb_reset_for_test();
+    rpc_blockchain_mmb_catchup_from_hashes(ms, NULL, 0);
+    bool fb_ok = rpc_blockchain_mmb_snapshot(root_fb, &leaves_fb, &mtn_fb);
+    BFC_CHECK("mmb catchup from NULL hashes falls back cleanly",
+              fb_ok && leaves_fb == leaves_ref && mtn_fb == mtn_ref &&
+              memcmp(root_fb, root_ref, 32) == 0);
+
+    rpc_blockchain_mmb_reset_for_test();
+    rpc_blockchain_mmb_catchup_from_hashes(
+        ms, mmb_leaf_store_all(&g_mmb_leaf_store), CHAIN_N - 1);
+    memset(root_fb, 0, sizeof(root_fb));
+    leaves_fb = 0;
+    mtn_fb = 0;
+    bool short_ok = rpc_blockchain_mmb_snapshot(root_fb, &leaves_fb, &mtn_fb);
+    BFC_CHECK("mmb catchup from short hash array falls back cleanly",
+              short_ok && leaves_fb == leaves_ref && mtn_fb == mtn_ref &&
+              memcmp(root_fb, root_ref, 32) == 0);
+
+    mmb_leaf_store_close(&g_mmb_leaf_store);
+    active_chain_free(&ms->chain_active);
+    free(ms);
+    mmb_chain_fixture_free(&fx);
+    return failures;
+}
+
 int test_boot_flyclient(void)
 {
     int failures = 0;
@@ -1294,6 +1350,11 @@ int test_boot_flyclient(void)
     test_make_tmpdir(long_dir, sizeof(long_dir), "boot_flyclient_long", "dir");
     failures += boot_prepare_long_path_checks(long_dir);
     test_cleanup_tmpdir(long_dir);
+
+    char catchup_dir[PATH_MAX];
+    test_make_tmpdir(catchup_dir, sizeof(catchup_dir), "boot_flyclient_mmb", "dir");
+    failures += mmb_catchup_from_leaf_store_checks(catchup_dir);
+    test_cleanup_tmpdir(catchup_dir);
 
     BFC_CHECK("mmb leaf store prepare rejects missing service",
               !boot_prepare_mmb_leaf_store(NULL, NULL, NULL));
