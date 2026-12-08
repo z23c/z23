@@ -325,6 +325,28 @@ static bool engine_denials_logged(const char *log, size_t expected)
     return count == expected;
 }
 
+/* Same four length checks the ZCC_DIR case used inline, in the same order.
+ * The first failure still aborts that case. */
+static int zcc_child_path_buffers(const struct engine_fixture *fx,
+                                  char *log, size_t log_cap,
+                                  char *expected, size_t expected_cap,
+                                  char *denied, size_t denied_cap,
+                                  char *probe, size_t probe_cap)
+{
+    int failures = 0;
+    int n = snprintf(log, log_cap, "%s/zcc.log", fx->dir[LOGS]);
+    ASSERT(n > 0 && (size_t)n < log_cap);
+    n = snprintf(expected, expected_cap, "%s/zcc", fx->dir[SCRATCH]);
+    ASSERT(n > 0 && (size_t)n < expected_cap);
+    n = snprintf(denied, denied_cap, "%s/zcc.denied", fx->dir[STATE]);
+    ASSERT(n > 0 && (size_t)n < denied_cap);
+    n = snprintf(probe, probe_cap, "%s/vendor/probe", expected);
+    ASSERT(n > 0 && (size_t)n < probe_cap);
+    return 0;
+_test_next:;
+    return failures;
+}
+
 /* Rootless live blocker: the worker's ZCC_DIR names protected proof state
  * (<state>/zcc.<pair>), so a confined child's vendor build died creating
  * $ZCC_DIR/vendor there. The confined child must see its compile cache
@@ -346,14 +368,11 @@ static int check_child_zcc_dir(void)
         ASSERT(engine_fixture_open(&fx, base));
         ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
         ASSERT_EQ(strcmp(policy.policy.scratch_rw_dir, fx.dir[SCRATCH]), 0);
-        int n = snprintf(log, sizeof(log), "%s/zcc.log", fx.dir[LOGS]);
-        ASSERT(n > 0 && (size_t)n < sizeof(log));
-        n = snprintf(expected, sizeof(expected), "%s/zcc", fx.dir[SCRATCH]);
-        ASSERT(n > 0 && (size_t)n < sizeof(expected));
-        n = snprintf(denied, sizeof(denied), "%s/zcc.denied", fx.dir[STATE]);
-        ASSERT(n > 0 && (size_t)n < sizeof(denied));
-        n = snprintf(probe, sizeof(probe), "%s/vendor/probe", expected);
-        ASSERT(n > 0 && (size_t)n < sizeof(probe));
+        failures += zcc_child_path_buffers(&fx, log, sizeof(log),
+                                           expected, sizeof(expected),
+                                           denied, sizeof(denied),
+                                           probe, sizeof(probe));
+        if (failures) goto _test_next;
         ASSERT_EQ(dpr_setenv("ZCC_DIR", denied), 0);
         if (zcl_dev_proof_rootless_available()) {
             const char *argv[] = {"/bin/sh", "-ec",
@@ -428,6 +447,33 @@ static bool landing_rejects_warm_log(const char *root, const char *logs,
         !zcl_dev_rootless_build_policy(root, logs, root, state, &policy, why, sizeof(why));
 }
 
+/* Directory leaves the original-plan case creates. Same paths, same order.
+ * The first failed check still aborts that case. */
+enum {
+    Z23, STATE_DIR, LAND, WT, CACHE, PROOF, LOGS_DIR, WARM, VMMR, DIR_COUNT
+};
+
+static int landing_make_tree(bool production_state, const char *base,
+                             char dirs[][PATH_MAX + 80])
+{
+    int failures = 0;
+    const char *const leaves[] = {
+        "z23", production_state ? "dev" : "state",
+        "land", "wt", ".cache", "zcl-dev-proof", "logs", "warm", "vmmr",
+    };
+    const int parents[] = {-1, production_state ? Z23 : -1, STATE_DIR,
+                           LAND, WT, CACHE, PROOF, -1, -1};
+    for (size_t i = 0; i < DIR_COUNT; ++i) {
+        const char *parent = parents[i] < 0 ? base : dirs[parents[i]];
+        int n = snprintf(dirs[i], sizeof(dirs[i]), "%s/%s", parent, leaves[i]);
+        ASSERT(n > 0 && (size_t)n < sizeof(dirs[i]));
+        if (i < WT || i > LOGS_DIR) ASSERT_EQ(mkdir(dirs[i], 0700), 0);
+    }
+    return 0;
+_test_next:;
+    return failures;
+}
+
 static int check_landing_original_plan(bool production_state)
 {
     static const char *const names[] = {
@@ -443,20 +489,9 @@ static int check_landing_original_plan(bool production_state)
     TEST(production_state ? "landing original-plan resolves platform state with checkout-local proof state" :
          "landing original-plan builds in land/wt and Landlock denies protected writes") {
         ASSERT(engine_make_tmpdir(base, sizeof(base)));
-        enum { Z23, STATE_DIR, LAND, WT, CACHE, PROOF, LOGS_DIR, WARM, VMMR, DIR_COUNT };
-        const char *const leaves[] = {
-            "z23", production_state ? "dev" : "state",
-            "land", "wt", ".cache", "zcl-dev-proof", "logs", "warm", "vmmr",
-        };
-        const int parents[] = {-1, production_state ? Z23 : -1, STATE_DIR,
-                               LAND, WT, CACHE, PROOF, -1, -1};
         char dirs[DIR_COUNT][PATH_MAX + 80], log[PATH_MAX + 100];
-        for (size_t i = 0; i < DIR_COUNT; ++i) {
-            const char *parent = parents[i] < 0 ? base : dirs[parents[i]];
-            int n = snprintf(dirs[i], sizeof(dirs[i]), "%s/%s", parent, leaves[i]);
-            ASSERT(n > 0 && (size_t)n < sizeof(dirs[i]));
-            if (i < WT || i > LOGS_DIR) ASSERT_EQ(mkdir(dirs[i], 0700), 0);
-        }
+        failures += landing_make_tree(production_state, base, dirs);
+        if (failures) goto _test_next;
         char queue[PATH_MAX + 100], lock[PATH_MAX + 100], source[PATH_MAX + 100];
         char warm[PATH_MAX + 100], vmmr[PATH_MAX + 100], gitdir[PATH_MAX + 16];
         char home[PATH_MAX + 16], config[PATH_MAX + 40], disk[PATH_MAX + 40];

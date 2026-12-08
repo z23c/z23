@@ -115,16 +115,11 @@ static void torn_fixture_free(struct torn_fixture *f)
  *          and STAYS in CEC_TIP_FOLLOWING (retry-forever symptom),
  *          and the active tip does NOT advance past N.
  */
-static int test_torn_index_wedges_tip_promotion(void)
+/* Step 1: consistent, fully-evidenced tip at height 1 (N). This puts the
+ * controller into state=tip_following, the state the live node was wedged in. */
+static int torn_seed_consistent_tip(struct torn_fixture *f)
 {
     int failures = 0;
-    struct torn_fixture f;
-    if (!torn_fixture_init(&f))
-        return 1;
-
-    /* --- Step 1: establish a consistent, fully-evidenced tip at height 1
-     * (N) via a normal promotion. This is what puts the controller into
-     * state=tip_following — the state the live node was wedged in. --- */
     struct chain_evidence_record n_evidence = {
         .source_class = CEC_SOURCE_CLASS_NATIVE_P2P,
         .publish_state = CEC_PUBLISH_LOCAL_EVIDENCE,
@@ -134,30 +129,29 @@ static int test_torn_index_wedges_tip_promotion(void)
         .block_bytes_hash_checked = true,
     };
     struct chain_evidence_controller_tip_request seed_req = {
-        .new_tip = &f.blocks[1],
+        .new_tip = &f->blocks[1],
         .utxo_max_height = 1,
         .update_header_tip = true,
         .reason = "unit.torn_index_seed",
         .verified = n_evidence,
     };
-    if (chain_evidence_controller_promote_tip(&f.authority, &seed_req)
+    if (chain_evidence_controller_promote_tip(&f->authority, &seed_req)
         != CEC_OK)
         failures++;
-    if (f.authority.state != CEC_TIP_FOLLOWING)
+    if (f->authority.state != CEC_TIP_FOLLOWING)
         failures++;
-    if (active_chain_height(&f.chain) != 1)
+    if (active_chain_height(&f->chain) != 1)
         failures++;
+    return failures;
+}
 
-    /* --- Step 2: torn N+1 (block 2): body on disk, work-link torn. --- */
-    f.blocks[2].nStatus = BLOCK_VALID_TREE | BLOCK_HAVE_DATA;
-    f.blocks[2].nChainTx = 0;                       /* not work-propagated */
-    arith_uint256_set_zero(&f.blocks[2].nChainWork);/* above proj. cursor  */
-
-    /* --- Step 3a: the REAL completeness predicate is NOT-READY. ---
-     * This is the gate chain_evidence_controller_promote_tip consults at
-     * chain_evidence_controller.c:475. With nakamoto_selected_best_work
-     * unset (find_most_work_chain did not select the torn N+1), the
-     * record is incomplete. */
+/* Steps 2-3: torn N+1 (body on disk, work-link torn) is NOT-READY, promote_tip
+ * rejects, the controller stays tip_following, and the tip does not advance.
+ * Writes the torn record the relink step copies. */
+static int torn_reject_incomplete_index(struct torn_fixture *f,
+                                        struct chain_evidence_record *torn_out)
+{
+    int failures = 0;
     struct chain_evidence_record torn = {
         .source_class = CEC_SOURCE_CLASS_NATIVE_P2P,
         .publish_state = CEC_PUBLISH_LOCAL_EVIDENCE,
@@ -166,70 +160,91 @@ static int test_torn_index_wedges_tip_promotion(void)
         .block_bytes_hash_checked = true,  /* bytes=1    (live: =1) */
         .nakamoto_selected_best_work = false, /* nakamoto=0 — the wedge */
     };
-    if (chain_evidence_record_has_block_index_required(&torn))
-        failures++; /* predicate must report NOT-READY for the torn record */
-
-    /* --- Step 3b: promote_tip rejects + stays tip_following + no advance. */
     struct chain_evidence_controller_tip_request req = {
-        .new_tip = &f.blocks[2],
+        .new_tip = &f->blocks[2],
         .utxo_max_height = 1,   /* coins still at N; never ahead of index */
         .update_header_tip = true,
         .reason = "unit.torn_index_promote",
         .verified = torn,
     };
-    enum chain_evidence_controller_result r =
-        chain_evidence_controller_promote_tip(&f.authority, &req);
+    enum chain_evidence_controller_result r;
+
+    f->blocks[2].nStatus = BLOCK_VALID_TREE | BLOCK_HAVE_DATA;
+    f->blocks[2].nChainTx = 0;                        /* not work-propagated */
+    arith_uint256_set_zero(&f->blocks[2].nChainWork); /* above proj. cursor  */
+    *torn_out = torn;
+
+    /* The gate promote_tip consults. nakamoto_selected_best_work is unset
+     * (find_most_work_chain did not select the torn N+1), so the record is
+     * incomplete. */
+    if (chain_evidence_record_has_block_index_required(&torn))
+        failures++; /* predicate must report NOT-READY for the torn record */
+
+    r = chain_evidence_controller_promote_tip(&f->authority, &req);
     if (r != CEC_REJECTED_INCOMPLETE_INDEX_EVIDENCE)
         failures++;
     /* The retry-forever symptom: NOT frozen, stays tip_following. */
-    if (f.authority.state != CEC_TIP_FOLLOWING)
+    if (f->authority.state != CEC_TIP_FOLLOWING)
         failures++;
     /* The tip MUST NOT have advanced past N (height 1). */
-    if (active_chain_height(&f.chain) != 1)
+    if (active_chain_height(&f->chain) != 1)
         failures++;
-    if (f.header_tip != &f.blocks[1])
+    if (f->header_tip != &f->blocks[1])
         failures++;
+    return failures;
+}
 
-    /* =====================================================================
-     * PENDING REPAIR (separate slice). When a future fix relinks the torn
-     * block-index so find_most_work_chain selects N+1, the SAME predicate
-     * and promotion path must FLIP to READY and the tip must advance to
-     * N+1. We assert that flip HERE so the repair is provable and the
-     * class cannot silently regress.
-     *
-     * The repair's observable effect at this seam is exactly one flag:
-     * once the work-link is propagated, the caller can stamp
-     * nakamoto_selected_best_work. We model the post-relink record and
-     * assert the gate opens. (The repair that produces this stamping in
-     * production — work/nChainTx propagation above the projection cursor —
-     * is a separate slice; this pins the gate it must satisfy.)
-     * ===================================================================== */
-    struct chain_evidence_record relinked = torn;
+/* PENDING REPAIR (separate slice). When a future fix relinks the torn
+ * block-index so find_most_work_chain selects N+1, the SAME predicate and
+ * promotion path must FLIP to READY and the tip must advance to N+1. The
+ * repair's observable effect at this seam is exactly one flag:
+ * nakamoto_selected_best_work. The production work/nChainTx propagation
+ * above the projection cursor is a separate slice; this pins the gate. */
+static int torn_accept_relinked_tip(struct torn_fixture *f,
+                                    const struct chain_evidence_record *torn)
+{
+    int failures = 0;
+    struct chain_evidence_record relinked = *torn;
+    struct chain_evidence_controller_tip_request relink_req;
+    enum chain_evidence_controller_result r2;
+
     relinked.nakamoto_selected_best_work = true; /* find_most_work_chain N+1 */
     if (!chain_evidence_record_has_block_index_required(&relinked))
         failures++; /* after relink, the completeness predicate is READY */
 
-    /* And the promotion now succeeds, advancing the tip to N+1. */
     /* Reflect the relinked work into the block_index so csr accepts it. */
-    f.blocks[2].nChainTx = 1;
-    arith_uint256_set_u64(&f.blocks[2].nChainWork, 3);
-    struct chain_evidence_controller_tip_request relink_req = {
-        .new_tip = &f.blocks[2],
+    f->blocks[2].nChainTx = 1;
+    arith_uint256_set_u64(&f->blocks[2].nChainWork, 3);
+    relink_req = (struct chain_evidence_controller_tip_request){
+        .new_tip = &f->blocks[2],
         .utxo_max_height = 1,
         .update_header_tip = true,
         .reason = "unit.torn_index_relinked",
         .verified = relinked,
     };
-    enum chain_evidence_controller_result r2 =
-        chain_evidence_controller_promote_tip(&f.authority, &relink_req);
+    r2 = chain_evidence_controller_promote_tip(&f->authority, &relink_req);
     if (r2 != CEC_OK)
         failures++;
-    if (active_chain_height(&f.chain) != 2)
+    if (active_chain_height(&f->chain) != 2)
         failures++;
-    if (f.header_tip != &f.blocks[2])
+    if (f->header_tip != &f->blocks[2])
         failures++;
-    if (f.authority.state != CEC_TIP_FOLLOWING)
+    if (f->authority.state != CEC_TIP_FOLLOWING)
         failures++;
+    return failures;
+}
+
+static int test_torn_index_wedges_tip_promotion(void)
+{
+    int failures = 0;
+    struct torn_fixture f;
+    struct chain_evidence_record torn;
+    if (!torn_fixture_init(&f))
+        return 1;
+
+    failures += torn_seed_consistent_tip(&f);
+    failures += torn_reject_incomplete_index(&f, &torn);
+    failures += torn_accept_relinked_tip(&f, &torn);
 
     torn_fixture_free(&f);
     return failures;

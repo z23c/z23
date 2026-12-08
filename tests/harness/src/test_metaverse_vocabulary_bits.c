@@ -88,6 +88,33 @@ static unsigned bit_count(uint32_t v)
 
 /* ── 1. one unique bit per action, and no gap readable as a value ───────── */
 
+static void action_bits_scan(uint32_t *seen, bool *every_single_bit,
+                             bool *every_bit_fresh, bool *every_name_present)
+{
+    for (size_t i = 0; i < (size_t)METAVERSE_ACTION_COUNT; i++) {
+        uint32_t bit = metaverse_action_at(i);
+        const char *n;
+        if (bit_count(bit) != 1u) *every_single_bit = false;
+        if (bit & *seen) *every_bit_fresh = false;
+        *seen |= bit;
+        n = metaverse_action_name(bit);
+        if (!n || !n[0]) *every_name_present = false;
+    }
+}
+
+static void action_names_round_trip(bool *round_trips, bool *names_distinct)
+{
+    for (size_t i = 0; i < (size_t)METAVERSE_ACTION_COUNT; i++) {
+        uint32_t bit = metaverse_action_at(i);
+        const char *n = metaverse_action_name(bit);
+        if (!n || metaverse_action_from_name(n) != bit) *round_trips = false;
+        for (size_t j = 0; j < i; j++) {
+            const char *m = metaverse_action_name(metaverse_action_at(j));
+            if (n && m && strcmp(n, m) == 0) *names_distinct = false;
+        }
+    }
+}
+
 static int check_action_bits_unique(void)
 {
     int failures = 0;
@@ -97,14 +124,8 @@ static int check_action_bits_unique(void)
     bool every_bit_fresh = true;
     bool every_name_present = true;
 
-    for (size_t i = 0; i < (size_t)METAVERSE_ACTION_COUNT; i++) {
-        uint32_t bit = metaverse_action_at(i);
-        if (bit_count(bit) != 1u) every_single_bit = false;
-        if (bit & seen) every_bit_fresh = false;
-        seen |= bit;
-        const char *n = metaverse_action_name(bit);
-        if (!n || !n[0]) every_name_present = false;
-    }
+    action_bits_scan(&seen, &every_single_bit, &every_bit_fresh,
+                     &every_name_present);
 
     VB_CHECK("every action carries exactly one bit", every_single_bit);
     VB_CHECK("no two actions share a bit", every_bit_fresh);
@@ -134,15 +155,7 @@ static int check_action_bits_unique(void)
 
     /* Name round-trip, and names distinct across the whole vocabulary. */
     bool round_trips = true, names_distinct = true;
-    for (size_t i = 0; i < (size_t)METAVERSE_ACTION_COUNT; i++) {
-        uint32_t bit = metaverse_action_at(i);
-        const char *n = metaverse_action_name(bit);
-        if (!n || metaverse_action_from_name(n) != bit) round_trips = false;
-        for (size_t j = 0; j < i; j++) {
-            const char *m = metaverse_action_name(metaverse_action_at(j));
-            if (n && m && strcmp(n, m) == 0) names_distinct = false;
-        }
-    }
+    action_names_round_trip(&round_trips, &names_distinct);
     VB_CHECK("every action name round-trips to its own bit", round_trips);
     VB_CHECK("no two actions share a wire name", names_distinct);
     VB_CHECK("an unknown name yields no bit",
