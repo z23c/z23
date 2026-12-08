@@ -105,12 +105,54 @@ static bool sofb_regular_nonempty(const char *datadir, const char *rel)
     return md.size > 0;
 }
 
-/* The root <datadir>/block_index.bin the header-seed importer writes: a
- * NON-EMPTY regular file. A 0-byte root is not a seed (a fresh fetch must
- * still run); neither a directory nor a symlink counts. */
+/* Read the row count from a Z23 flat block_index.bin header (embedded BIIE
+ * envelope at offset 48 or raw ZCLI header at offset 0). Returns true when
+ * the file carries a valid Z23 flat header and writes *count_out. */
+static bool sofb_flat_header_count(const char *path, uint32_t *count_out)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return false; // raw-return-ok:unreadable-root-fails-closed-in-caller
+    uint8_t hdr[56];
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    (void)fclose(fp);
+    uint32_t magic = 0, count = 0;
+    if (n >= 56u && memcmp(hdr, "BIIE", 4) == 0) {
+        memcpy(&magic, hdr + 48, 4);
+        memcpy(&count, hdr + 52, 4);
+    } else if (n >= 8u) {
+        memcpy(&magic, hdr, 4);
+        memcpy(&count, hdr + 4, 4);
+    } else {
+        return false; // raw-return-ok:short-non-flat-file
+    }
+    if (magic != 0x5A434C49u)
+        return false; // raw-return-ok:non-flat-magic
+    *count_out = count;
+    return true;
+}
+
+/* True when the root <datadir>/block_index.bin already holds a complete
+ * header index (at least the baked checkpoint height when it is a Z23 flat
+ * block_index.bin). A 0-byte root is not a seed; a partial pre-offer P2P
+ * crawl saved on shutdown (count < baked checkpoint height) must NOT block
+ * fetching or respawning onto bundles/block_index.bin. An opaque non-empty
+ * file without flat magic fails closed (treated as present). */
 static bool sofb_root_index_present(const char *datadir)
 {
-    return sofb_regular_nonempty(datadir, "block_index.bin");
+    if (!sofb_regular_nonempty(datadir, "block_index.bin"))
+        return false; // raw-return-ok:absent-or-empty-root
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/block_index.bin", datadir);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return true; // raw-return-ok:path-overflow-fails-closed
+    uint32_t count = 0;
+    if (!sofb_flat_header_count(path, &count))
+        return true; // raw-return-ok:opaque-non-empty-root-fails-closed
+    const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
+    if (cp && cp->height > 0 && count < (uint32_t)cp->height)
+        return false; // raw-return-ok:partial-crawl-below-checkpoint
+    return true;
 }
 
 static bool sofb_bundle_fetch_disabled(void)

@@ -28,6 +28,21 @@ static void sofb_expect(bool cond, const char *msg)
     }
 }
 
+static bool sofb_write_flat_hdr(const char *path, uint32_t count)
+{
+    uint8_t hdr[56];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "BIIE", 4);
+    uint32_t magic = 0x5A434C49u;
+    memcpy(hdr + 48, &magic, 4);
+    memcpy(hdr + 52, &count, 4);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr);
+    if (fclose(fp) != 0) return false;
+    return ok;
+}
+
 static bool sofb_touch(const char *path)
 {
     FILE *fp = fopen(path, "wb");
@@ -253,10 +268,21 @@ static void sofb_test_header_seed_respawn(const char *dir, int32_t baked_h)
                 "respawn hook respects failed sibling");
     (void)unlink(failed);
 
-    /* Root block_index.bin (already imported) blocks respawn. */
+    /* Opaque non-empty root block_index.bin fails closed (blocks respawn). */
     sofb_expect(sofb_touch(root), "touch root block_index.bin");
     sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
                 "imported root block_index.bin blocks respawn");
+    (void)unlink(root);
+
+    /* Partial pre-offer flat root (count < checkpoint) must NOT block respawn
+     * or header-seed fetch; full flat root (count >= checkpoint) MUST block. */
+    sofb_expect(sofb_write_flat_hdr(root, 4200u), "write partial flat root");
+    sofb_expect(state_offer_fresh_header_seed_needs_respawn(dir),
+                "partial flat root below checkpoint still allows respawn");
+    sofb_expect(sofb_write_flat_hdr(root, (uint32_t)baked_h + 1u),
+                "write full flat root at checkpoint");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "full flat root at/above checkpoint blocks respawn");
     (void)unlink(root);
 
     /* Sovereign marker blocks respawn. */

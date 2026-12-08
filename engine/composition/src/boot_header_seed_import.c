@@ -185,6 +185,17 @@ static bool hsi_seed_marked_failed(const char *src)
     return true;
 }
 
+static void hsi_clear_respawn_marker(const char *src)
+{
+    char resp[PATH_MAX];
+    int n = snprintf(resp, sizeof(resp), "%s.respawned", src);
+    if (n < 0 || (size_t)n >= sizeof(resp))
+        return;
+    if (unlink(resp) != 0 && errno != ENOENT)
+        LOG_WARN(HSI_SUBSYS, "header-seed import: could not clear respawn "
+                 "marker %s: %s", resp, strerror(errno));
+}
+
 static void hsi_mark_seed_failed(const char *src)
 {
     char failp[PATH_MAX];
@@ -199,6 +210,9 @@ static void hsi_mark_seed_failed(const char *src)
     if (close(fd) != 0)
         LOG_WARN(HSI_SUBSYS, "header-seed import: could not close the "
                  "failed-import record %s: %s; check the disk for errors", failp, strerror(errno));
+    /* The .failed sibling now blocks any retry loop; clear .respawned so a
+     * later operator retry or fresh seed is not permanently wedged. */
+    hsi_clear_respawn_marker(src);
 }
 
 /* Release the NAME of the arena the seed's flat load mapped beside the seed.
@@ -971,6 +985,7 @@ static void hsi_consume_seed(const struct hsi_import *imp)
         LOG_WARN(HSI_SUBSYS, "header-seed import: could not remove the "
                  "imported seed %s (%s); the root index %s already holds the "
                  "bound rows", imp->src, strerror(errno), imp->dst);
+    hsi_clear_respawn_marker(imp->src);
 }
 
 /* Load the seed and decide it: false when it was refused, discarded or the

@@ -989,7 +989,7 @@ static void sosvc_history_receiver_clear(struct wallet_history_receiver *receive
 }
 
 static bool sosvc_history_endpoint(const struct state_offer_record *target,
-    char host[NET_ADDR_STR_MAX + 1], uint16_t *port)
+    bool allow_peer_link, char host[NET_ADDR_STR_MAX + 1], uint16_t *port)
 {
     if (target->onion_port) {
         struct net_addr onion;
@@ -1001,7 +1001,8 @@ static bool sosvc_history_endpoint(const struct state_offer_record *target,
         *port = target->onion_port;
         return true;
     }
-    if (target->peer_link || !zcl_bytes_any_set(target->peer_ip, sizeof(target->peer_ip))) return false;
+    if ((!allow_peer_link && target->peer_link) ||
+        !zcl_bytes_any_set(target->peer_ip, sizeof(target->peer_ip))) return false;
     struct net_addr addr;
     net_addr_init(&addr);
     memcpy(addr.ip, target->peer_ip, sizeof(addr.ip));
@@ -1067,7 +1068,7 @@ static enum sol_receive_result sosvc_history_fetch(const struct state_offer_reco
     char host[NET_ADDR_STR_MAX + 1];
     uint16_t port = 0;
     struct file_manifest manifest;
-    if (!sosvc_history_endpoint(target, host, &port)) return SOL_RECEIVE_UNAVAILABLE;
+    if (!sosvc_history_endpoint(target, false, host, &port)) return SOL_RECEIVE_UNAVAILABLE;
     enum sol_receive_result probed = sosvc_history_probe(host, port, &manifest);
     if (probed != SOL_RECEIVE_OK)
         LOG_WARN(SOSVC_SUBSYS, "history manifest probe failed for snapshot height %d",
@@ -1161,7 +1162,7 @@ static enum sol_receive_result sosvc_stage_landed(const struct state_offer_recor
 {
 #if !defined(_WIN32)
     char hs_host[NET_ADDR_STR_MAX + 1]; uint16_t hs_port = 0;
-    if (!target->onion_port && sosvc_history_endpoint(target, hs_host, &hs_port))
+    if (!target->onion_port && sosvc_history_endpoint(target, true, hs_host, &hs_port))
         (void)state_offer_fresh_fetch_header_seed(g_datadir, hs_host, hs_port);
 #endif
     char parent[1024]; struct wallet_history_receive_result history;
