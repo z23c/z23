@@ -288,6 +288,93 @@ static void status_next(struct status_card *card, const char *cmd)
     status_put(card, "\n", 1);
 }
 
+static const char *status_trust_blocker_copy(const struct json_value *data,
+                                             const char *primary)
+{
+    if (!primary || !*primary)
+        return NULL;
+    bool is_bootstrap = strcmp(primary, "review_required_bootstrap_trust") == 0;
+    bool is_bg = strncmp(primary, "bg_validation.", 14) == 0;
+    if (!is_bootstrap && !is_bg)
+        return NULL;
+    const struct json_value *trust = json_get(data, "trust");
+    const char *summary = trust && trust->type == JSON_OBJ
+        ? status_text(trust, "summary", "") : "";
+    if (*summary)
+        return summary;
+    return is_bootstrap
+        ? "Fast-sync reached tip; full history check is not verified yet."
+        : "Background history verification needs review.";
+}
+
+static void status_attention_summary(struct status_card *card,
+                                     const struct json_value *data,
+                                     const char *reason)
+{
+    static const struct status_label blocker_copy[] = {
+        {"review_required_progress_store_busy",
+         "Node storage is busy; wait a moment and check again."},
+        {"utxo_apply.anchor_backfill_gap",
+         "Shielded history backfill is incomplete and needs review."},
+        {"utxo_apply.nullifier_backfill_gap",
+         "Shielded history backfill is incomplete and needs review."},
+    };
+    if (strcmp(reason, "NODE_TYPED_BLOCKER") != 0) {
+        status_put_ascii_fit(card, status_text(data, "summary", ""), false);
+        return;
+    }
+    const char *primary = status_text(data, "primary_blocker", "");
+    const char *friendly = status_trust_blocker_copy(data, primary);
+    if (!friendly)
+        friendly = status_label(blocker_copy,
+            sizeof(blocker_copy) / sizeof(blocker_copy[0]), primary, NULL);
+    if (friendly) {
+        status_put_ascii_fit(card, friendly, false);
+        return;
+    }
+    if (*primary && strcmp(primary, "none") != 0 &&
+        strcmp(primary, "unknown") != 0) {
+        char line[160];
+        (void)snprintf(line, sizeof(line), "Active blocker: %s", primary);
+        status_put_ascii_fit(card, line, false);
+        return;
+    }
+    status_put_ascii_fit(card, status_text(data, "summary", ""), false);
+}
+
+static void status_verify(struct status_card *card,
+                          const struct json_value *data)
+{
+    static const struct status_label states[] = {
+        {"caught_up", "caught up"}, {"running", "verifying"},
+        {"pending", "pending"}, {"paused", "paused"},
+        {"incomplete", "incomplete"},
+    };
+    const struct json_value *trust = json_get(data, "trust");
+    const struct json_value *hc = trust && trust->type == JSON_OBJ
+        ? json_get(trust, "history_check") : NULL;
+    if (!hc || hc->type != JSON_OBJ)
+        return;
+    const char *state = status_text(hc, "state", "");
+    if (strcmp(state, "verified") == 0) {
+        status_put_ascii_fit(card, "  verify    full history verified", false);
+        return;
+    }
+    int64_t pct = status_int(hc, "percent", -1);
+    if (pct < 0 || pct > 100)
+        return;
+    const char *label = status_label(states, sizeof(states) / sizeof(states[0]),
+                                     state, NULL);
+    char line[96];
+    if (label)
+        (void)snprintf(line, sizeof(line), "  verify    history check %lld%% (%s)",
+                       (long long)pct, label);
+    else
+        (void)snprintf(line, sizeof(line), "  verify    history check %lld%%",
+                       (long long)pct);
+    status_put_ascii_fit(card, line, false);
+}
+
 size_t zcl_cli_render_status_card(const struct json_value *data,
                                   const struct zcl_cli_render_env *env,
                                   const char *no_node_headline,
@@ -304,8 +391,9 @@ size_t zcl_cli_render_status_card(const struct json_value *data,
     status_put_ascii_fit(&card, headline ? headline : "ZClassic node needs attention",
                          env->ansi);
     if (!headline)
-        status_put_ascii_fit(&card, status_text(data, "summary", ""), false);
+        status_attention_summary(&card, data, reason);
     status_sync(&card, data);
+    status_verify(&card, data);
     status_network(&card, data);
     status_wallet(&card, data);
     status_next(&card, no_node_headline ? "z23" :

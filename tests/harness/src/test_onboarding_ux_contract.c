@@ -397,6 +397,61 @@ static int test_narrow_and_amounts(void)
     return failures;
 }
 
+static bool render_status_json(const char *json, size_t len,
+                               size_t width, char *out, size_t cap)
+{
+    struct json_value doc;
+    if (!json_read(&doc, json, len))
+        return false;
+    struct zcl_cli_render_env env = {.human = true, .ansi = false, .width = width};
+    size_t n = zcl_cli_render_status_card(&doc, &env, NULL, out, cap);
+    json_free(&doc);
+    return n > 0;
+}
+
+static int test_attention_and_verify_rows(void)
+{
+    int failures = 0;
+    char out[4096];
+    TEST("bootstrap trust blocker shows plain-English summary and verify row") {
+        static const char json[] =
+            "{\"error_code\":\"NODE_TYPED_BLOCKER\",\"synced\":true,"
+            "\"hstar\":3346934,\"header_height\":3346934,\"peer_count\":12,"
+            "\"tor_state\":\"ready\",\"onion_service_ready\":true,"
+            "\"spendable_zat\":0,\"primary_blocker\":\"review_required_bootstrap_trust\","
+            "\"summary\":\"node is held by an authoritative typed blocker\","
+            "\"next_action\":\"z23 core sync blockers\","
+            "\"trust\":{\"summary\":\"Not ready yet. Chain history not verified on this device yet.\","
+            "\"history_check\":{\"state\":\"caught_up\",\"percent\":99}}}";
+        ASSERT(render_status_json(json, sizeof(json) - 1, 80, out, sizeof(out)));
+        ASSERT(strncmp(out, "ZClassic node needs attention\n", 30) == 0);
+        ASSERT(strstr(out, "Chain history not verified on this device yet.") != NULL);
+        ASSERT(strstr(out, "authoritative typed blocker") == NULL);
+        ASSERT(strstr(out, "  verify    history check 99% (caught up)\n") != NULL);
+        ASSERT(strip_status_sgr(out, 80, false));
+        ASSERT(status_jargon_free(out));
+        ASSERT(render_status_json(json, sizeof(json) - 1, 40, out, sizeof(out)));
+        ASSERT(strip_status_sgr(out, 40, false));
+        PASS();
+    }
+    TEST("generic typed blocker names the blocker and verified history shows verified") {
+        static const char json[] =
+            "{\"error_code\":\"NODE_TYPED_BLOCKER\",\"synced\":true,"
+            "\"hstar\":3346934,\"header_height\":3346934,\"peer_count\":6,"
+            "\"spendable_zat\":0,\"primary_blocker\":\"storage.disk_low\","
+            "\"summary\":\"node is held by an authoritative typed blocker\","
+            "\"next_action\":\"z23 core sync blockers\","
+            "\"trust\":{\"history_check\":{\"state\":\"verified\",\"percent\":100}}}";
+        ASSERT(render_status_json(json, sizeof(json) - 1, 80, out, sizeof(out)));
+        ASSERT(strstr(out, "Active blocker: storage.disk_low\n") != NULL);
+        ASSERT(strstr(out, "  verify    full history verified\n") != NULL);
+        ASSERT(strip_status_sgr(out, 80, false));
+        ASSERT(status_jargon_free(out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_frontdoors(void)
 {
     static const struct {
@@ -433,7 +488,8 @@ int test_onboarding_ux(void)
     int failures = 1;
     if (n == sizeof(keys) / sizeof(keys[0]) &&
         test_mkdtemp(datadir, sizeof(datadir), "onboarding-ux")) {
-        failures = test_journey_cases() + test_narrow_and_amounts() + test_frontdoors();
+        failures = test_journey_cases() + test_narrow_and_amounts() +
+                   test_attention_and_verify_rows() + test_frontdoors();
         if (test_rm_rf_recursive(datadir) != 0) {
             perror("onboarding UX fixture cleanup");
             failures++;
