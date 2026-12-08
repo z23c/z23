@@ -70,6 +70,7 @@ void boot_reorg_observe_for_test(int event, bool relay);
 #include "storage/znam_projection.h"
 #include "storage/wallet_projection.h"
 #include "storage/small_projections.h"
+#include "storage/coins_kv.h"
 #include "storage/progress_store.h"
 #include "services/block_index_loader.h"
 #include "services/reducer_drain.h"
@@ -769,6 +770,19 @@ static void boot_mmr_mmb_catchup(struct boot_svc_ctx *svc, const struct app_cont
     int64_t t_mm = svc_clock_ms();
     rpc_blockchain_mmr_init_from_state(boot_node_db(svc));
     t_mm = boot_mark_step(t_mm, "svc.mmr.init", "svc.mmr.catchup");
+    int64_t coins_n = progress_store_db()
+                          ? coins_kv_count(progress_store_db())
+                          : -1;
+    if (boot_mmr_mmb_should_defer_for_staged_bundle(ctx->datadir, coins_n)) {
+        rpc_blockchain_mmb_init_from_state(boot_node_db(svc));
+        rpc_blockchain_commitment_mmr_init_from_state(boot_node_db(svc));
+        LOG_INFO("boot",
+                 "deferring MMR/MMB catchup and leaf-store build: staged "
+                 "consensus bundle awaiting install on next boot");
+        t_mm = boot_mark_step(t_mm, "svc.mmr.catchup", "svc.mmr_mmb_catchup");
+        (void)t_mm;
+        return;
+    }
     rpc_blockchain_mmr_catchup(svc->state);
     t_mm = boot_mark_step(t_mm, "svc.mmr.catchup", "svc.mmb.init");
     rpc_blockchain_mmb_init_from_state(boot_node_db(svc));

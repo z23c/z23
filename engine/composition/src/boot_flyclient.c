@@ -3,7 +3,9 @@
 #include "config/boot_flyclient.h"
 #include "boot_timing_marks_internal.h"
 
+#include "config/boot_consensus_bundle_marker.h"
 #include "config/boot_internal.h"
+#include "config/consensus_state_install_runtime.h"
 #include "base/serialize_le.h"
 #include "chain/chain.h"
 #include "chain/mmb.h"
@@ -558,4 +560,18 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
     printf("[FlyClient] MMB leaf map residency released: %zu bytes\n",
            mmb_leaf_store_release_residency(&g_mmb_leaf_store));
     return g_mmb_leaf_store.open;
+}
+
+bool boot_mmr_mmb_should_defer_for_staged_bundle(const char *datadir,
+                                                 int64_t coins_count)
+{
+    if (!datadir || !datadir[0] || coins_count != 0)
+        return false; // raw-return-ok:non-fresh-coins-or-missing-datadir
+    if (boot_consensus_bundle_marker_exists(datadir))
+        return false; // raw-return-ok:already-sovereign
+    char *staged = boot_autodetect_consensus_bundle(datadir);
+    if (!staged)
+        return false; // raw-return-ok:no-staged-bundle
+    free(staged);
+    return true;
 }

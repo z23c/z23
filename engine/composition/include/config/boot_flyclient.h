@@ -69,6 +69,12 @@ bool boot_reconcile_mmb_leaf_store(struct mmb_leaf_store *store,
                                    const struct active_chain *chain,
                                    uint64_t mmb_leaves);
 
+/* True when a fresh, non-sovereign node has 0 coins rows and a staged
+ * consensus bundle waiting to install on the next boot, so Boot 1 can defer
+ * the multi-second 3.3M-leaf MMR/MMB catchup until after bundle activation. */
+bool boot_mmr_mmb_should_defer_for_staged_bundle(const char *datadir,
+                                                 int64_t coins_count);
+
 #ifdef __cplusplus
 }
 #endif

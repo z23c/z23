@@ -2,6 +2,7 @@
 
 #include "test/test_core.h"
 
+#include "config/boot_consensus_bundle_marker.h"
 #include "config/boot_flyclient.h"
 #include "config/boot_flight_recorder.h"
 #include "config/boot_snapshot_offer.h"
@@ -1216,6 +1217,46 @@ static int boundary_roots_bulk_checks(void)
     return failures;
 }
 
+static int boot_mmr_defer_staged_checks(void)
+{
+    int failures = 0;
+    char dir[PATH_MAX], bdir[PATH_MAX], bundle[PATH_MAX];
+    test_make_tmpdir(dir, sizeof(dir), "boot_flyclient_defer", "dir");
+    BFC_CHECK("defer rejects NULL datadir",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(NULL, 0));
+    BFC_CHECK("defer rejects empty datadir",
+              !boot_mmr_mmb_should_defer_for_staged_bundle("", 0));
+    BFC_CHECK("defer rejects non-zero coins_count",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(dir, 1));
+    BFC_CHECK("defer rejects negative coins_count",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(dir, -1));
+    BFC_CHECK("defer rejects datadir without staged bundle",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(dir, 0));
+
+    snprintf(bdir, sizeof(bdir), "%s/bundles", dir);
+    snprintf(bundle, sizeof(bundle),
+             "%s/bundles/consensus-state-bundle-3309900.sqlite", dir);
+    (void)mkdir(bdir, 0700);
+    FILE *fp = fopen(bundle, "wb");
+    if (fp) {
+        (void)fputc('x', fp);
+        (void)fclose(fp);
+    }
+    BFC_CHECK("defer allows fresh coins_count=0 with staged bundle",
+              boot_mmr_mmb_should_defer_for_staged_bundle(dir, 0));
+    BFC_CHECK("defer still refuses populated coins_count with staged bundle",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(dir, 5));
+
+    uint8_t digest[32];
+    memset(digest, 0x55, sizeof(digest));
+    (void)boot_consensus_bundle_marker_write(dir, 3309900, digest);
+    BFC_CHECK("defer refuses sovereign datadir even with staged bundle",
+              !boot_mmr_mmb_should_defer_for_staged_bundle(dir, 0));
+
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_boot_flyclient(void)
 {
     int failures = 0;
@@ -1237,6 +1278,7 @@ int test_boot_flyclient(void)
 
     failures += mmb_hash_leaves_x4_checks();
     failures += boundary_roots_bulk_checks();
+    failures += boot_mmr_defer_staged_checks();
     failures += snapshot_write_checks();
     failures += snapshot_output_failure_checks();
     failures += snapshot_refusal_checks();
