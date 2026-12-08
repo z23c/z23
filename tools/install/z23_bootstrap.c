@@ -25,7 +25,19 @@
  * THE JUDGEMENT ITSELF is in platform/modules/install (pure, no I/O, unit-tested by
  * tests/harness/src/test_z23_front_door.c). This file is the transports: platform
  * detection, a UDP DNS TXT datagram, two HTTPS GETs, a SHA-256, and the handoff
- * to install_z23.sh (POSIX) or install_z23.ps1 (Windows). It is compiled
+ * to install_z23.sh (POSIX) or install_z23.ps1 (Windows).
+ *
+ * THE SIGNED PLATFORM INDEX (z23-pindex-v1) is a second mode, activated only
+ * when Z23_RELEASE_INDEX_URL, Z23_RELEASE_INDEX_SIG_URL and
+ * Z23_RELEASE_PINS_FILE are all configured (test overrides: the
+ * Z23_INSTALL_TEST_* twins). There the three pin channels are not consulted:
+ * a FIPS 205 SLH-DSA-SHAKE-128s verified index IS the release authority,
+ * bounded mirrors are tried until one serves the digest the index names, and
+ * the second stage is handed the winning mirror plus the signed manifest
+ * digest. With no index configured, the z23-pin-v1 judgement below runs
+ * exactly as it did before this mode existed.
+ *
+ * It is compiled
  * STRAIGHT FROM SOURCE to an executable with no intermediate object files,
  * for the same reason z23-acme is: it links a TLS client and a CA
  * trust store, and tests/harness/src/test_cold_join_sovereign.c P2 scans every Z23
@@ -39,6 +51,7 @@
 #endif
 
 #include "install/front_door.h"
+#include "command/release_pindex_crypto.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -86,6 +99,10 @@
 #define DNS_TIMEOUT_MS 5000
 #define DNS_MAX_SERVERS 3
 #define DNS_REPLY_MAX 1500
+/* Signed platform-index mode: outer fetch caps. The parser and the PQ
+ * verifier enforce their own exact limits on top of these. */
+#define PINDEX_TEXT_MAX_BYTES (64u * 1024u)
+#define PINDEX_PINS_MAX_BYTES (32u * 1024u)
 
 /* Channel 1 of 3: the pin baked into these bytes, rewritten by the release
  * cutter. The all-zero sentinel means NO RELEASE IS PINNED YET, and it counts
@@ -109,8 +126,8 @@ static const char *const k_work_files[] = {
     "repo.pin", BOOTSTRAP_INSTALLER_FILE
 };
 
-/* Set when any Z23_INSTALL_TEST_* URL override is present. It is the ONLY
- * thing that lets a file:// URL be fetched. */
+/* Set when any Z23_INSTALL_TEST_* override is present (see pdx_any_test_env).
+ * It is the ONLY thing that lets a file:// URL be fetched. */
 static bool g_test_urls = false;
 
 static void bootstrap_os_init(void)
@@ -820,9 +837,11 @@ static int exec_verified_installer_win(const char *installer_path,
     argv_list[n++] = installer_path;
     argv_list[n++] = source;
     argv_list[n++] = manifest;
-    argv_list[n++] = attest[0];
-    argv_list[n++] = attest[1];
-    argv_list[n++] = attest[2];
+    if (attest != NULL) {
+        argv_list[n++] = attest[0];
+        argv_list[n++] = attest[1];
+        argv_list[n++] = attest[2];
+    }
     if (apps)
         argv_list[n++] = "--apps";
     for (size_t i = 0; i < n; i++) {
@@ -848,8 +867,8 @@ static int exec_verified_installer_win(const char *installer_path,
 
 static int run_verified_installer(const char *origin,
                                   const char triple[FD_TRIPLE_MAX],
-                                  const struct fd_agreement *agreement,
-                                  struct fd_attestation att[3],
+                                  const char *manifest_sha256,
+                                  struct fd_attestation *att,
                                   const char *release_source, bool apps)
 {
     char source[TLS_CLIENT_MAX_PATH + 32];
@@ -860,23 +879,33 @@ static int run_verified_installer(const char *origin,
                        triple);
     char manifest[FD_HEX_LEN + 32];
     (void)snprintf(manifest, sizeof manifest, "--manifest-sha256=%s",
-                   agreement->agreed.manifest);
+                   manifest_sha256);
     char attest[3][FD_ATTEST_ARG_MAX];
-    for (size_t i = 0; i < 3; i++) {
-        if (!fd_attest_arg(&att[i], attest[i], sizeof attest[i]))
-            die("could not render the %s attestation for the installer",
-                att[i].origin);
+    if (att != NULL) {
+        for (size_t i = 0; i < 3; i++) {
+            if (!fd_attest_arg(&att[i], attest[i], sizeof attest[i]))
+                die("could not render the %s attestation for the installer",
+                    att[i].origin);
+        }
     }
     char installer_path[BOOTSTRAP_PATH_MAX + 32];
     (void)snprintf(installer_path, sizeof installer_path, "%s%c%s",
                    g_work, BOOTSTRAP_PATH_SEP, BOOTSTRAP_INSTALLER_FILE);
 #if defined(_WIN32)
     return exec_verified_installer_win(installer_path, source, manifest,
-                                       attest, apps);
+                                       att != NULL ? attest : NULL, apps);
 #else
-    char *child_argv[] = { (char *)"bash", installer_path, source, manifest,
-                           attest[0], attest[1], attest[2],
-                           apps ? (char *)"--apps" : NULL, NULL };
+    char *child_argv[9] = {(char *)"bash", installer_path, source, manifest,
+                           NULL, NULL, NULL, NULL, NULL};
+    size_t argv_n = 4;
+    if (att != NULL) {
+        child_argv[argv_n++] = attest[0];
+        child_argv[argv_n++] = attest[1];
+        child_argv[argv_n++] = attest[2];
+    }
+    if (apps)
+        child_argv[argv_n++] = (char *)"--apps";
+    child_argv[argv_n] = NULL;
     const pid_t pid = fork();
     if (pid < 0)
         die("could not start the verified installer");
@@ -896,6 +925,372 @@ static int run_verified_installer(const char *origin,
 #endif
 }
 
+/* -- Signed platform-index mode (z23-pindex-v1) ----------------------------
+ * When a platform index is configured, the PQ-verified index replaces the
+ * three pin channels as the release authority: every refusal below is a
+ * fail-closed refusal, and a mirror can only transport bytes that the
+ * index already named -- never choose them. */
+
+struct pdx_config {
+    const char *index_url;
+    const char *sig_url;
+    const char *pins_file;
+};
+
+/* True when any Z23_INSTALL_TEST_* override this program reads is set. That
+ * is the whole definition of test mode: file:// URLs, the test clock, the
+ * rollback floor, the mirror seed and the mirror map all become reachable. */
+static bool pdx_any_test_env(void)
+{
+    static const char *const names[] = {
+        "Z23_INSTALL_TEST_ORIGIN", "Z23_INSTALL_TEST_PIN_REPO_URL",
+        "Z23_INSTALL_TEST_PIN_DNS", "Z23_INSTALL_TEST_BAKED_PIN",
+        "Z23_INSTALL_TEST_RESOLV_CONF", "Z23_INSTALL_TEST_DNS",
+        "Z23_INSTALL_TEST_UNAME_S", "Z23_INSTALL_TEST_UNAME_M",
+        "Z23_INSTALL_TEST_INDEX_URL", "Z23_INSTALL_TEST_INDEX_SIG_URL",
+        "Z23_INSTALL_TEST_PINS_FILE", "Z23_INSTALL_TEST_NOW_UNIX",
+        "Z23_INSTALL_TEST_MIN_SEQ", "Z23_INSTALL_TEST_MIRROR_SEED",
+        "Z23_INSTALL_TEST_MIRROR_MAP",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const char *v = getenv(names[i]);
+        if (v != NULL && *v != '\0')
+            return true;
+    }
+    return false;
+}
+
+static const char *pdx_env_pair(const char *release_name, const char *test_name)
+{
+    const char *test = getenv(test_name);
+    if (test != NULL && *test != '\0')
+        return test;
+    const char *rel = getenv(release_name);
+    return (rel != NULL && *rel != '\0') ? rel : NULL;
+}
+
+/* The index, its signature and the pinned signing keys are one authority:
+ * a configured index with either companion missing is a refusal, never a
+ * silent fall back to the pin channels. */
+static bool pdx_config_load(struct pdx_config *c)
+{
+    c->index_url = pdx_env_pair("Z23_RELEASE_INDEX_URL",
+                                "Z23_INSTALL_TEST_INDEX_URL");
+    c->sig_url = pdx_env_pair("Z23_RELEASE_INDEX_SIG_URL",
+                              "Z23_INSTALL_TEST_INDEX_SIG_URL");
+    c->pins_file = pdx_env_pair("Z23_RELEASE_PINS_FILE",
+                                "Z23_INSTALL_TEST_PINS_FILE");
+    if (c->index_url == NULL)
+        return false;
+    if (c->sig_url == NULL || c->pins_file == NULL)
+        die("the signed platform-index mode needs the index, its signature "
+            "and the pinned release keys together: set Z23_RELEASE_INDEX_URL, "
+            "Z23_RELEASE_INDEX_SIG_URL and Z23_RELEASE_PINS_FILE");
+    return true;
+}
+
+static bool pdx_parse_u64(const char *s, uint64_t *out)
+{
+    uint64_t v = 0;
+    if (s == NULL || *s == '\0')
+        return false;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        if (v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10u)
+            return false;
+        v = v * 10u + (uint64_t)(*p - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static uint64_t pdx_env_u64(const char *name, const char *what,
+                            uint64_t fallback)
+{
+    uint64_t out = 0;
+    const char *v = getenv(name);
+    if (v == NULL || *v == '\0')
+        return fallback;
+    if (!pdx_parse_u64(v, &out))
+        die("%s must be a decimal number (%s)", what, name);
+    return out;
+}
+
+static uint64_t pdx_now_unix(void)
+{
+    if (g_test_urls) {
+        const char *ov = getenv("Z23_INSTALL_TEST_NOW_UNIX");
+        if (ov != NULL && *ov != '\0')
+            return pdx_env_u64("Z23_INSTALL_TEST_NOW_UNIX", "the test clock",
+                               0);
+    }
+    const int64_t now_ms = clock_now_wall_ms();
+    return now_ms > 0 ? (uint64_t)now_ms / 1000u : 0;
+}
+
+static uint64_t pdx_min_seq(void)
+{
+    if (g_test_urls) {
+        const char *ov = getenv("Z23_INSTALL_TEST_MIN_SEQ");
+        if (ov != NULL && *ov != '\0')
+            return pdx_env_u64("Z23_INSTALL_TEST_MIN_SEQ",
+                               "the test rollback floor", 0);
+    }
+    return pdx_env_u64("Z23_RELEASE_MIN_SEQ", "the release rollback floor", 0);
+}
+
+/* Mirror order seed: the test override is honored exactly (0 means the
+ * index order, deterministically); otherwise wall time xor pid, forced
+ * non-zero so production always shuffles rather than hammering mirror 0. */
+static uint64_t pdx_mirror_seed(void)
+{
+    const char *ov = getenv("Z23_INSTALL_TEST_MIRROR_SEED");
+    if (g_test_urls && ov != NULL && *ov != '\0')
+        return pdx_env_u64("Z23_INSTALL_TEST_MIRROR_SEED",
+                           "the test mirror seed", 0);
+    const uint64_t wall_ms = (uint64_t)clock_now_wall_ms();
+    return (wall_ms ^ ((uint64_t)bootstrap_pid() << 32)) | 1u;
+}
+
+static bool pdx_read_local_file(const char *path, size_t max_bytes,
+                                char **body, size_t *body_len)
+{
+    *body = NULL;
+    *body_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return false;
+    char *buf = zcl_malloc(max_bytes + 1, "z23-bootstrap release-pins");
+    if (buf == NULL) {
+        (void)fclose(f);
+        return false;
+    }
+    errno = 0;
+    const size_t n = fread(buf, 1, max_bytes + 1, f);
+    const int error = fetch_finish(f, path);
+    if (error != 0 || n > max_bytes) {
+        free(buf);
+        errno = error;
+        return false;
+    }
+    buf[n] = '\0';
+    *body = buf;
+    *body_len = n;
+    return true;
+}
+
+/* The pinned release keys are a local file in production and may be a
+ * file:// or https:// URL anywhere the other inputs are URLs. */
+static bool pdx_read_pins(const char *spec, char **body, size_t *body_len)
+{
+    if (strncmp(spec, "https://", 8) == 0 ||
+        strncmp(spec, "file://", 7) == 0)
+        return fetch_bounded(spec, PINDEX_PINS_MAX_BYTES, REPO_PIN_TIMEOUT_MS,
+                             body, body_len);
+    return pdx_read_local_file(spec, PINDEX_PINS_MAX_BYTES, body, body_len);
+}
+
+static void pdx_fetch_inputs(const struct pdx_config *c,
+                             char **index_text, size_t *index_len,
+                             char **sig_text, size_t *sig_len,
+                             char **pins_text, size_t *pins_len)
+{
+    if (!fetch_bounded(c->index_url, PINDEX_TEXT_MAX_BYTES,
+                       REPO_PIN_TIMEOUT_MS, index_text, index_len))
+        die("could not fetch the signed platform index at %s", c->index_url);
+    if (!fetch_bounded(c->sig_url, PINDEX_TEXT_MAX_BYTES, REPO_PIN_TIMEOUT_MS,
+                       sig_text, sig_len))
+        die("could not fetch the platform-index signature at %s", c->sig_url);
+    if (!pdx_read_pins(c->pins_file, pins_text, pins_len))
+        die("could not read the pinned release keys at %s", c->pins_file);
+}
+
+/* Test-only: Z23_INSTALL_TEST_MIRROR_MAP rewrites one exact mirror base URL
+ * to a local directory, as "<mirror-url>=<dir>" entries joined by ';', so
+ * mirror failover runs against local files. Production never reads it: a
+ * production mirror URL always goes to the network as written. */
+static bool pdx_mirror_map_lookup(const char *mirror, char *out, size_t cap)
+{
+    const char *map = getenv("Z23_INSTALL_TEST_MIRROR_MAP");
+    const size_t mlen = strlen(mirror);
+    if (!g_test_urls || map == NULL || *map == '\0')
+        return false;
+    for (const char *p = map; *p != '\0';) {
+        const char *semi = strchr(p, ';');
+        const size_t elen = semi != NULL ? (size_t)(semi - p) : strlen(p);
+        const char *eq = memchr(p, '=', elen);
+        if (eq != NULL && (size_t)(eq - p) == mlen &&
+            memcmp(p, mirror, mlen) == 0) {
+            const size_t vlen = elen - mlen - 1u;
+            if (vlen + 1u > cap)
+                return false;
+            memcpy(out, eq + 1, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        p += elen;
+        if (*p == ';')
+            p++;
+    }
+    return false;
+}
+
+static bool pdx_mirror_fetch_url(const char *mirror, const char *rel_path,
+                                 char *out, size_t cap)
+{
+    char mapped[TLS_CLIENT_MAX_PATH];
+    int n = 0;
+    if (pdx_mirror_map_lookup(mirror, mapped, sizeof mapped))
+        n = snprintf(out, cap, "file://%s/%s", mapped, rel_path);
+    else
+        n = snprintf(out, cap, "%s/%s", mirror, rel_path);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* The transport half of mirror failover; the digest half lives in the pure
+ * module. Unreachable and tampered are both reported, never accepted. */
+static enum fd_mirror_outcome pdx_mirror_fetch_cb(const char *mirror_url,
+                                                  const char *rel_path,
+                                                  uint8_t *buf, size_t cap,
+                                                  size_t *out_len, void *ctx)
+{
+    char url[TLS_CLIENT_MAX_PATH];
+    char *body = NULL;
+    size_t body_len = 0;
+    (void)ctx;
+    *out_len = 0;
+    if (!pdx_mirror_fetch_url(mirror_url, rel_path, url, sizeof url))
+        return FD_MIRROR_UNREACHABLE;
+    if (!fetch_bounded(url, INSTALLER_MAX_BYTES, INSTALLER_TIMEOUT_MS,
+                       &body, &body_len))
+        return FD_MIRROR_UNREACHABLE;
+    if (body_len > cap) {
+        free(body);
+        return FD_MIRROR_TOO_LARGE;
+    }
+    memcpy(buf, body, body_len);
+    *out_len = body_len;
+    free(body);
+    return FD_MIRROR_OK;
+}
+
+static void pdx_sha256_hex_cb(const uint8_t *data, size_t len,
+                              char hex_out[FD_HEX_LEN + 1], void *ctx)
+{
+    (void)ctx;
+    sha256_hex(data, len, hex_out);
+}
+
+static void pdx_mirror_refuse(const struct fd_platform_index *idx,
+                              const struct fd_mirror_result *report)
+{
+    size_t unavailable = 0;
+    size_t tampered = 0;
+    for (size_t i = 0; i < report->attempts_count; i++) {
+        if (report->attempts[i].outcome == FD_MIRROR_DIGEST_MISMATCH)
+            tampered++;
+        else
+            unavailable++;
+    }
+    die("no mirror of release %s served the signed installer: %zu tried, "
+        "%zu unavailable, %zu tampered -- a mirror may transport bytes but "
+        "never choose them", idx->release_id, report->attempts_count,
+        unavailable, tampered);
+}
+
+/* Fetch the installer from bounded mirrors until one serves the digest the
+ * signed index names, then stage and run it with the winning mirror as the
+ * release source. No pin attestations are passed: the signed index IS the
+ * authority that named this manifest digest, and the installer's own
+ * three-channel quorum would demand pin evidence this path deliberately
+ * does not consult. */
+static int pdx_stage_and_run(const struct fd_platform_index *idx,
+                             const struct fd_platform_entry *entry,
+                             const char triple[FD_TRIPLE_MAX], bool apps)
+{
+    /* char* (not uint8_t*) so this file still compiles cleanly when
+     * test_z23_front_door.c includes it under its char* zcl_malloc macro. */
+    char *body = zcl_malloc(INSTALLER_MAX_BYTES,
+                            "z23-bootstrap verified installer");
+    struct fd_mirror_result report;
+    char installer_path[BOOTSTRAP_PATH_MAX + 32];
+    if (body == NULL)
+        die("could not allocate space for the verified installer");
+    if (!fd_pindex_mirror_fetch(idx, pdx_mirror_seed(),
+                                BOOTSTRAP_INSTALLER_FILE,
+                                entry->installer_sha256,
+                                pdx_mirror_fetch_cb, NULL,
+                                pdx_sha256_hex_cb, NULL,
+                                (uint8_t *)body, INSTALLER_MAX_BYTES, &report))
+        pdx_mirror_refuse(idx, &report);
+    const char *mirror = idx->mirrors[report.chosen_mirror];
+    say("verified installer accepted from %s (release %s, %zu mirror(s) tried)",
+        mirror, idx->release_id, report.attempts_count);
+    (void)snprintf(installer_path, sizeof installer_path, "%s%c%s", g_work,
+                   BOOTSTRAP_PATH_SEP, BOOTSTRAP_INSTALLER_FILE);
+    const bool wrote_ok = write_verified_installer_file(
+        installer_path, body, report.body_len);
+    free(body);
+    if (!wrote_ok)
+        die("could not write the verified installer to %s", installer_path);
+    return run_verified_installer(mirror, triple, entry->manifest_sha256,
+                                  NULL, NULL, apps);
+}
+
+static void pdx_verify(const struct pdx_config *c,
+                       struct fd_platform_index *idx)
+{
+    char *index_text = NULL;
+    char *sig_text = NULL;
+    char *pins_text = NULL;
+    size_t index_len = 0, sig_len = 0, pins_len = 0;
+    struct fd_pindex_pin_set pins;
+    struct fd_pindex_sig sig;
+    enum fd_pindex_auth_err aerr = FD_PINDEX_AUTH_OK;
+    enum fd_pindex_err perr = FD_PINDEX_OK;
+    size_t matched = 0;
+
+    pdx_fetch_inputs(c, &index_text, &index_len, &sig_text, &sig_len,
+                     &pins_text, &pins_len);
+    if (!fd_pindex_pins_parse(pins_text, pins_len, &pins, &aerr))
+        die("the pinned release keys at %s are unusable (%s)", c->pins_file,
+            fd_pindex_auth_err_str(aerr));
+    if (!fd_pindex_sig_parse(sig_text, sig_len, &sig, &aerr))
+        die("the platform-index signature at %s is unusable (%s)", c->sig_url,
+            fd_pindex_auth_err_str(aerr));
+    if (!release_pindex_verify_real(index_text, index_len, &pins, &sig, 1u,
+                                    pdx_now_unix(), pdx_min_seq(), idx,
+                                    &matched, &aerr, &perr))
+        die("the signed platform index was refused (%s) -- a PQ-verified "
+            "platform index is the release authority",
+            aerr != FD_PINDEX_AUTH_OK ? fd_pindex_auth_err_str(aerr)
+                                      : fd_pindex_err_str(perr));
+    free(index_text);
+    free(sig_text);
+    free(pins_text);
+}
+
+static int pdx_run(const struct pdx_config *c,
+                   const char triple[FD_TRIPLE_MAX], bool print_pin, bool apps)
+{
+    struct fd_platform_index idx;
+    pdx_verify(c, &idx);
+    const struct fd_platform_entry *entry = fd_pindex_find_platform(&idx, triple);
+    if (entry == NULL)
+        die("release %s (seq %llu) names no platform entry for %s",
+            idx.release_id, (unsigned long long)idx.seq, triple);
+    if (print_pin) {
+        (void)printf("z23-pindex-v1:%s:%llu:%s:%s:%s\n", idx.release_id,
+                     (unsigned long long)idx.seq, triple,
+                     entry->installer_sha256, entry->manifest_sha256);
+        work_cleanup();
+        bootstrap_os_cleanup();
+        return 0;
+    }
+    return pdx_stage_and_run(&idx, entry, triple, apps);
+}
+
 static int bootstrap_main(int argc, char **argv)
 {
     bootstrap_os_init();
@@ -904,7 +1299,8 @@ static int bootstrap_main(int argc, char **argv)
 
     const char *origin = getenv("Z23_INSTALL_TEST_ORIGIN");
     const char *repo_url = getenv("Z23_INSTALL_TEST_PIN_REPO_URL");
-    g_test_urls = (origin && *origin) || (repo_url && *repo_url);
+    g_test_urls = (origin && *origin) || (repo_url && *repo_url) ||
+                  pdx_any_test_env();
     if (!origin || !*origin)
         origin = k_default_origin;
     if (!repo_url || !*repo_url)
@@ -917,6 +1313,14 @@ static int bootstrap_main(int argc, char **argv)
         require_installable_platform(triple);
 
     make_scratch_directory();
+
+    struct pdx_config pc;
+    if (pdx_config_load(&pc)) {
+        const int rc = pdx_run(&pc, triple, print_pin,
+                               mode == BOOTSTRAP_APPS);
+        bootstrap_os_cleanup();
+        return rc;
+    }
 
     struct fd_attestation att[3];
     const char *baked = env_or("Z23_INSTALL_TEST_BAKED_PIN", k_baked_pin);
@@ -941,8 +1345,9 @@ static int bootstrap_main(int argc, char **argv)
 
     stage_verified_installer(origin, &agreement);
     const char *release_source = getenv("Z23_RELEASE_SOURCE");
-    int rc = run_verified_installer(origin, triple, &agreement, att,
-                                    release_source, mode == BOOTSTRAP_APPS);
+    int rc = run_verified_installer(origin, triple, agreement.agreed.manifest,
+                                    att, release_source,
+                                    mode == BOOTSTRAP_APPS);
     bootstrap_os_cleanup();
     return rc;
 }

@@ -8696,18 +8696,32 @@ $(BIN_DIR)/z23-acme$(ZCL_HOST_EXEEXT): $(ACME_WORKER_SRCS) Makefile | $(NODE_VEN
 Z23_BOOTSTRAP_SRCS = \
 	tools/install/z23_bootstrap.c \
 	tools/acme/tls_client.c \
+	tools/command/release_pindex_crypto.c \
 	platform/modules/install/src/front_door_pin.c \
 	platform/modules/install/src/front_door_platform.c \
 	platform/modules/install/src/front_door_platform_index.c \
 	platform/modules/install/src/front_door_pindex_auth.c \
 	platform/modules/install/src/front_door_dns_txt.c \
 	core/modules/crypto/src/sha256.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/slhdsa/src/fors.c \
+	platform/modules/slhdsa/src/hash.c \
+	platform/modules/slhdsa/src/params.c \
+	platform/modules/slhdsa/src/slhdsa.c \
+	platform/modules/slhdsa/src/tree.c \
+	platform/modules/slhdsa/src/wots.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/codec/src/cursor.c \
 	platform/modules/base/src/log_level.c \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/platform/src/clock.c
+# release_pindex_crypto.c (PQ verification of the signed platform index) and
+# its pure SHA3/SLH-DSA/codec/base dependencies carry no OpenSSL, engine or
+# socket symbols, so the bootstrap link line is unchanged beyond them.
 Z23_BOOTSTRAP_INCLUDES = -Iplatform/modules/base/include -Icore/modules/crypto/include \
 	-Iplatform/modules/install/include -Iplatform/modules/platform/include -Iplatform/modules/util/include \
-	-Itools/acme $(ZCL_VENDOR_INC_FLAGS)
+	-Itools -Iplatform/modules/sha3/include -Iplatform/modules/slhdsa/include \
+	-Iplatform/modules/codec/include -Itools/acme $(ZCL_VENDOR_INC_FLAGS)
 Z23_BOOTSTRAP_CFLAGS = -std=c2x -O2 -Wall -Wextra -Werror -pedantic \
 	-D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) $(Z23_BOOTSTRAP_INCLUDES)
 Z23_BOOTSTRAP_LDFLAGS = $(if $(ZCL_CROSS_TRIPLE),-static $(ZCL_WINDOWS_CLANG_LINKER),)
@@ -8735,12 +8749,29 @@ z23-front-door: $(Z23_BOOTSTRAP_BIN)
 # The front-door harness: drives install.sh and z23-bootstrap end to end, and
 # qualifies its own signal handling with --selftest. It is a development gate
 # and ships in no release archive.
+# install_selftest_pindex.c signs real z23-pindex-v1 fixtures (FIPS 205
+# SLH-DSA-SHAKE-128s + SHA3-512) and drives the real bootstrap through mirror
+# failover, so it links the same pure crypto/install sources the bootstrap
+# consumes (plus the pure platform-index parser and PQ authority).
 INSTALL_SELFTEST_SRCS = \
 	tools/install/install_selftest.c \
 	tools/install/install_selftest_fs.c \
 	tools/install/install_selftest_proc.c \
 	tools/install/install_selftest_signals.c \
+	tools/install/install_selftest_pindex.c \
+	tools/command/release_pindex_crypto.c \
+	platform/modules/install/src/front_door_platform_index.c \
+	platform/modules/install/src/front_door_pindex_auth.c \
 	core/modules/crypto/src/sha256.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/slhdsa/src/fors.c \
+	platform/modules/slhdsa/src/hash.c \
+	platform/modules/slhdsa/src/params.c \
+	platform/modules/slhdsa/src/slhdsa.c \
+	platform/modules/slhdsa/src/tree.c \
+	platform/modules/slhdsa/src/wots.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/codec/src/cursor.c \
 	platform/modules/base/src/log_level.c \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/platform/src/clock.c

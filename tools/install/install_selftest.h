@@ -16,6 +16,32 @@
 
 constexpr size_t ISF_HEX_LEN = 64;
 
+/* The shared harness context: paths under the scratch root, the bootstrap
+ * under test, and the digest of the argv-recording installer stub. Defined
+ * in install_selftest.c; install_selftest_pindex.c reads it. */
+struct isf_ctx {
+    const char *repo;
+    const char *root;
+    const char *front_door;
+    const char *bootstrap;
+    const char *boottmp;
+    const char *out, *err, *argv, *curl;
+    const char *good_pin, *other_pin, *zero_pin;
+    char installer_sha[ISF_HEX_LEN + 1];
+    char boot_sha[ISF_HEX_LEN + 1];
+    int rc;
+};
+
+extern struct isf_ctx isf_c;
+
+/* install_selftest.c: shared scratch-relative path and assertion helpers,
+ * also used by install_selftest_pindex.c. */
+char *isf_r(const char *rel);
+void isf_need(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void isf_has(const char *path, const char *text, const char *msg);
+void isf_has_line(const char *path, const char *line, const char *msg);
+void isf_rc_is(int want, const char *msg);
+
 /* A process environment built from KEY=VALUE strings; a later set of the
  * same key replaces the earlier one. */
 struct isf_env {
@@ -78,5 +104,9 @@ bool isf_hold_requested(void);
 int isf_signals_selftest(const char *self);
 int isf_hold_main(const char *self);
 [[noreturn]] void isf_hold_child(const char *mode);
+
+/* install_selftest_pindex.c: signed platform-index (z23-pindex-v1) and
+ * bounded mirror-failover cases against the real bootstrap binary. */
+void isf_case_boot_pindex(void);
 
 #endif

@@ -31,7 +31,9 @@
  * decisions survive a real process, a real fork/exec and a real handoff.
  *
  * Usage: install_selftest [--root REPO]   run the front-door cases
- *        install_selftest --selftest      qualify signal handling and cleanup
+ *        install_selftest --selftest      qualify signal handling and
+ *                                          cleanup, then run the front-door
+ *                                          cases (repo defaults to .)
  *
  * The scratch root is removed on exit and on SIGINT, SIGTERM and SIGHUP.
  * Z23_BOOTSTRAP_BIN overrides the bootstrap under test.
@@ -80,31 +82,18 @@ constexpr char ISF_MOCK_UNAME[] =
     "    *) echo \"${Z23_FD_TEST_UNAME_S:-Linux}\" ;;\n"
     "esac\n";
 
-struct isf_ctx {
-    const char *repo;
-    const char *root;
-    const char *front_door;
-    const char *bootstrap;
-    const char *boottmp;
-    const char *out, *err, *argv, *curl;
-    const char *good_pin, *other_pin, *zero_pin;
-    char installer_sha[ISF_HEX_LEN + 1];
-    char boot_sha[ISF_HEX_LEN + 1];
-    int rc;
-};
+struct isf_ctx isf_c;
 
-static struct isf_ctx isf_c;
-
-static char *isf_r(const char *rel)
+char *isf_r(const char *rel)
 {
     return isf_fmt("%s/%s", isf_c.root, rel);
 }
 
 /* ---- assertions --------------------------------------------------------- */
 
-static void isf_need(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void isf_need(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-static void isf_need(bool ok, const char *fmt, ...)
+void isf_need(bool ok, const char *fmt, ...)
 {
     va_list ap;
     char *msg;
@@ -117,22 +106,22 @@ static void isf_need(bool ok, const char *fmt, ...)
     isf_die("%s", msg);
 }
 
-static void isf_has(const char *path, const char *text, const char *msg)
-{
-    isf_need(isf_file_has(path, text), "%s", msg);
-}
-
 static void isf_lacks(const char *path, const char *text, const char *msg)
 {
     isf_need(!isf_file_has(path, text), "%s", msg);
 }
 
-static void isf_has_line(const char *path, const char *line, const char *msg)
+void isf_has(const char *path, const char *text, const char *msg)
+{
+    isf_need(isf_file_has(path, text), "%s", msg);
+}
+
+void isf_has_line(const char *path, const char *line, const char *msg)
 {
     isf_need(isf_file_has_line(path, line), "%s", msg);
 }
 
-static void isf_rc_is(int want, const char *msg)
+void isf_rc_is(int want, const char *msg)
 {
     isf_need(isf_c.rc == want, "%s (rc=%d)", msg, isf_c.rc);
 }
@@ -800,12 +789,15 @@ static void isf_run_cases(void)
     isf_case_boot_unreachable();
     isf_case_boot_installer_digest();
     isf_case_boot_platform();
+    isf_case_boot_pindex();
     isf_say("front door selftest PASS");
 }
 
 [[noreturn]] static void isf_usage(void)
 {
-    fputs("usage: install_selftest [--root REPO | --selftest]\n", stderr);
+    fputs("usage: install_selftest [--root REPO | --selftest]\n"
+          "  --selftest qualifies signal handling and cleanup first, then\n"
+          "  runs the front-door cases with the repo at the cwd\n", stderr);
     exit(2);
 }
 
@@ -836,8 +828,15 @@ int main(int argc, char **argv)
         isf_make_scratch();
         isf_finish(isf_hold_main(isf_self_path(argv[0])));
     }
-    if (signals)
-        isf_finish(isf_signals_selftest(isf_self_path(argv[0])));
+    /* --selftest qualifies signal handling FIRST, then runs the whole
+     * front-door case list (the check-z23-release-install gate invokes
+     * exactly this, and its contract is the real binary end to end). */
+    if (signals) {
+        const int sig_rc = isf_signals_selftest(isf_self_path(argv[0]));
+        if (sig_rc != 0)
+            isf_finish(sig_rc);
+        isf_cleanup();
+    }
     isf_c.repo = repo;
     isf_prepare();
     isf_run_cases();
