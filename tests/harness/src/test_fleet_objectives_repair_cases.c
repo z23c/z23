@@ -9,6 +9,7 @@
  *          lint loader refuses, and lane labels truncated into an alias.
  *          Called from test_fleet_objectives. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "base/safe_alloc.h"
 
@@ -20,6 +21,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#if defined(_WIN32)
+#include <sys/utime.h>
+#endif
 #include <unistd.h>
 
 /* 2026-10-22T10:00:00Z: the captured clock every case measures from. */
@@ -209,8 +213,15 @@ static bool rpr_mkdir(const char *path) { return mkdir(path, 0700) == 0; }
 
 static bool rpr_set_mtime(const char *path, long sec)
 {
+#if defined(_WIN32)
+    struct _utimbuf tv;
+    tv.actime = (time_t)sec;
+    tv.modtime = (time_t)sec;
+    return _utime(path, &tv) == 0;
+#else
     struct timeval tv[2] = {{sec, 0}, {sec, 0}};
     return utimes(path, tv) == 0;
+#endif
 }
 
 /* One completed proof attempt <dir>/<name>/logs/ in the layout the proof

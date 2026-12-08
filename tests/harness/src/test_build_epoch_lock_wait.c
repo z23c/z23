@@ -4,6 +4,7 @@
  * descriptor and exits must leave the lock held for the parent. A second
  * open of the same file must not acquire it until the parent closes. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "build_epoch_lock_wait.h"
@@ -15,13 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/file.h>
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 static char g_bel_saved[64];
 static int g_bel_had;
-static pid_t g_bel_holder = -1;
 
 #define main bel_cli_main
 #include "../../../tools/dev/build_epoch_lock_wait_main.c"
@@ -69,6 +71,7 @@ static int test_fleet_observe_days(void)
     return failures;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
 static int test_bel_lease_numbers(void)
 {
     int failures = 0;
@@ -89,6 +92,7 @@ static int test_bel_lease_numbers(void)
     } _test_next:;
     return failures;
 }
+#endif
 
 static int test_bel_fd_numbers(const char *root)
 {
@@ -114,6 +118,9 @@ static int test_bel_fd_numbers(const char *root)
     return failures;
 }
 
+#if !defined(_WIN32)
+static pid_t g_bel_holder = -1;
+
 static void bel_holder_stop(void)
 {
     if (g_bel_holder <= 0)
@@ -122,6 +129,7 @@ static void bel_holder_stop(void)
     (void)waitpid(g_bel_holder, NULL, 0);
     g_bel_holder = -1;
 }
+#endif
 
 static void bel_env_clear(void)
 {
@@ -172,6 +180,7 @@ static int bel_capture(const char *tag, int fd, const char *lock,
     return rc;
 }
 
+#if !defined(_WIN32)
 /* 0 when a different open cannot take the lock. */
 static int bel_other_blocked(const char *lock)
 {
@@ -188,6 +197,7 @@ static int bel_other_blocked(const char *lock)
         return -1;
     return WIFEXITED(st) && WEXITSTATUS(st) == 1;
 }
+#endif
 
 static int test_build_epoch_lock_wait_numbers(const char *root)
 {
@@ -220,6 +230,7 @@ static int test_build_epoch_lock_wait_numbers(const char *root)
     return failures;
 }
 
+#if !defined(_WIN32)
 static int test_build_epoch_lock_wait_cases(const char *root)
 {
     int failures = 0;
@@ -365,6 +376,7 @@ static int test_build_epoch_lock_wait_relative(const char *root)
     bel_env_restore();
     return failures;
 }
+#endif
 
 #if defined(__linux__)
 static int test_build_epoch_lock_wait_deleted(const char *root)
@@ -476,12 +488,20 @@ int test_build_epoch_lock_wait(void)
     char root[512];
     int failures;
     test_make_tmpdir(root, sizeof root, "epoch_lock", "root");
+#if !defined(_WIN32)
     failures = test_build_epoch_lock_wait_cases(root);
+#else
+    failures = 0;
+#endif
     failures += test_build_epoch_lock_wait_numbers(root);
+#if defined(__linux__) || defined(__APPLE__)
     failures += test_bel_lease_numbers();
+#endif
     failures += test_bel_fd_numbers(root);
     failures += test_fleet_observe_days();
+#if !defined(_WIN32)
     failures += test_build_epoch_lock_wait_relative(root);
+#endif
 #if defined(__linux__)
     failures += test_build_epoch_lock_wait_deleted(root);
     failures += test_build_epoch_lock_wait_suffix(root);

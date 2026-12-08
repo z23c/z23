@@ -11,6 +11,7 @@
  * refusal: an over-long path argument exits 2 naming the flag before any
  * spawn or open, and help still exits successfully. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "util/spawn.h"
 

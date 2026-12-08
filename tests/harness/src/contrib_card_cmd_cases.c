@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: fleet.contrib.card reads verdicts, writes nothing, and
  * fail-closes on a bad format, key, or path. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/cli_render.h"
 #include "command/cli_render_contrib_ux.h"
@@ -57,10 +58,7 @@ static int write_text(const char *path, const char *text)
 
 static int tmpdir(char *dst, size_t cap)
 {
-    if (mkdir("test-tmp", 0700) != 0 && errno != EEXIST) return 0;
-    if (cap < 32) return 0;
-    snprintf(dst, cap, "test-tmp/ccardXXXXXX");
-    return mkdtemp(dst) != NULL;
+    return test_mkdtemp(dst, cap, "ccard") != NULL;
 }
 
 static int add_line(char *dst, size_t cap, const char *key, const char *handle,
@@ -142,7 +140,7 @@ static int case_zero(void)
 static int case_ranked(void)
 {
     int failures = 0;
-    char dir[64], path[96], body[4096], url[160];
+    char dir[PATH_MAX], path[PATH_MAX], body[4096], url[160];
     struct json_value in;
     struct zcl_command_reply reply;
     const char *card;
@@ -218,7 +216,7 @@ static int case_refuse(void)
 {
     int failures = 0;
     struct json_value in;
-    char dir[64], link[96], escape[] = "../card-cmd-escape";
+    char dir[PATH_MAX], link[PATH_MAX], escape[] = "../card-cmd-escape";
     TEST_CASE("bad format, key, traversal, and symlink fail closed") {
         ASSERT(tmpdir(dir, sizeof dir));
         snprintf(link, sizeof link, "%s/verdicts.link", dir);

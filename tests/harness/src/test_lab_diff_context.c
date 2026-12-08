@@ -1,4 +1,5 @@
 /* Purpose: Preserve exact differing bytes and bounded lab receipt diagnostics. */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/lab.h"
 #include "config/command_catalog.h"

@@ -2,6 +2,7 @@
  * purpose: Drive zcl_agent_clear_stale_reindex against a private dev lane
  *          whose systemctl, date, timeout, and zclassic-cli are stubs. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "agent_clear_stale_reindex.h"
@@ -365,9 +366,10 @@ static int test_acr_marker(const char *root)
         ASSERT_EQ(rc, 1);
         ASSERT(strstr(out, "[agent-clear-stale-reindex] status=refused reason=marker_unreadable") == out);
         ASSERT(chmod(path, 0600) == 0);
-        memset(path, '1', 300);
-        path[300] = '\0';
-        ASSERT(acr_put(dir, "data/auto_reindex_request", path) == 0);
+        char marker[301];
+        memset(marker, '1', 300);
+        marker[300] = '\0';
+        ASSERT(acr_put(dir, "data/auto_reindex_request", marker) == 0);
         rc = acr_drive(dir, "text", 0, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 1);
         ASSERT(strstr(out, "reason=marker_read_failed") != NULL);

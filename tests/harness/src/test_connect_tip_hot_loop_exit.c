@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
+#include "test/windows_compat.h"
 #include "platform/time_compat.h"
 #include "test/test_core.h"
 #include "validation/process_block.h"
@@ -203,13 +204,12 @@ static bool hot_loop_note_failure_counts_and_exits(const char *datadir,
 int test_connect_tip_hot_loop_exit(void)
 {
     int failures = 0;
-    char dir_template[] = "./test-tmp/hot_loop_exit_XXXXXX";
+    char dir_template[PATH_MAX];
     char *datadir;
     char flag_path[512];
     char marker_path[512];
 
-    mkdir("./test-tmp", 0755);
-    datadir = mkdtemp(dir_template);
+    datadir = test_mkdtemp(dir_template, sizeof dir_template, "hot_loop_exit");
     if (!datadir) {
         printf("connect_tip hot-loop exit: FAIL (mkdtemp)\n");
         return 1;
