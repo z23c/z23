@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_contrib_qualify_cmd.c", CAP_FS_WRITE, "Creates temporary diff fixtures and symlink refusal test files inside test_mkdtemp.")

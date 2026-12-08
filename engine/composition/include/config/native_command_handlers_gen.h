@@ -463,6 +463,7 @@ void zcl_native_handle_dev_fleet_contrib_harvest(const struct zcl_command_reques
 void zcl_native_handle_dev_fleet_contrib_digest(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_contrib_verdict(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_contrib_sync(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_dev_fleet_contrib_qualify(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_android_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_android_prepare(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_android_status(const struct zcl_command_request *, struct zcl_command_reply *);

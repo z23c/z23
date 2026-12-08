@@ -555,7 +555,16 @@
                    "private verdicts jsonl path") }, \
     { "dev.fleet.contrib.sync", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
-                   "scan and count without writing") }
+                   "scan and count without writing") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(diff_file, 1, 4095)), \
+                   "regular unified diff file path") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(owned_paths, 1, 4095)), \
+                   "comma-separated owned repo-relative paths or globs") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_added_lines, 1, 20000), \
+                   "maximum allowed added lines, default 2000") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces
