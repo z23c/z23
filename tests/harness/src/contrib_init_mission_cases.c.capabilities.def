@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_init_mission_cases.c", CAP_FS_WRITE, "Harness temp directories via test_mkdtemp; worker and policy files go through platform_private_file")

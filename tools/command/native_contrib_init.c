@@ -131,7 +131,7 @@ static const char *ci_stage_extra(const struct zcl_contrib_init_spec *spec,
 
 static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
                                   char *cfg, char *unit, char *timer,
-                                  char *plist, char *wintask)
+                                  char *plist, char *wintask, char *policy)
 {
     const char *code = ci_resolve(spec->out, cfg, ZCL_CONTRIB_INIT_PATH_CAP);
     const char *peers[3] = {NULL, NULL, NULL};
@@ -157,7 +157,24 @@ static const char *ci_stage_paths(const struct zcl_contrib_init_spec *spec,
                               wintask);
         if (code) return code;
     }
+    if (spec->has_plan)
+        code = ci_stage_extra(spec, spec->policy_out, cfg, peers, peers_n, policy);
+    if (code) return code;
     return ci_code_for_slot(zcl_contrib_init_slot(cfg, spec->force));
+}
+
+static const char *ci_write_plan(struct zcl_contrib_init_spec *spec, char *path)
+{
+    char body[2048];
+    size_t pn = 0;
+    const char *code;
+    if (!spec->has_plan) return NULL;
+    if (!zcl_contrib_init_policy_text(spec, body, sizeof body, &pn))
+        return "WRITE_FAILED";
+    code = ci_place(path, ZCL_CONTRIB_INIT_PATH_CAP, body, pn, spec->force);
+    if (!code && !zcl_contrib_init_copy(spec->policy_out, sizeof spec->policy_out, path))
+        code = "WRITE_FAILED";
+    return code;
 }
 
 static const char *ci_write_unit(const struct zcl_contrib_init_spec *spec,
@@ -224,8 +241,9 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
 {
     char cfg[ZCL_CONTRIB_INIT_PATH_CAP], unit[ZCL_CONTRIB_INIT_PATH_CAP];
     char timer[ZCL_CONTRIB_INIT_PATH_CAP], plist[ZCL_CONTRIB_INIT_PATH_CAP];
-    char wintask[ZCL_CONTRIB_INIT_PATH_CAP];
-    const char *code = ci_stage_paths(spec, cfg, unit, timer, plist, wintask);
+    char wintask[ZCL_CONTRIB_INIT_PATH_CAP], plan_path[ZCL_CONTRIB_INIT_PATH_CAP];
+    const char *code = ci_stage_paths(spec, cfg, unit, timer, plist, wintask,
+                                      plan_path);
     if (code) return code;
     code = ci_place(cfg, sizeof cfg, policy, n, spec->force);
     if (code) return code;
@@ -249,9 +267,12 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
                             plist_out, plist_cap);
         if (code) return code;
     }
-    if (!spec->has_wintask) return NULL;
-    return ci_write_xml(spec, cfg, wintask, zcl_contrib_init_wintask_text,
-                        wintask_out, wintask_cap);
+    if (spec->has_wintask) {
+        code = ci_write_xml(spec, cfg, wintask, zcl_contrib_init_wintask_text,
+                            wintask_out, wintask_cap);
+        if (code) return code;
+    }
+    return ci_write_plan(spec, plan_path);
 }
 
 static const char *ci_mode_name(enum zcl_contrib_exec mode)
@@ -362,6 +383,7 @@ static bool ci_reply(struct zcl_command_reply *reply,
     if (!json_push_kv_str(data, "windows_task_xml_path", wintask))
         return false;
     if (!json_push_kv_bool(data, "from_node", spec->from_node)) return false;
+    if (!zcl_contrib_init_reply_plan(data, spec)) return false;
     return ci_steps(data, spec->out, unit, timer, plist, wintask,
                     spec->from_node);
 }
@@ -389,6 +411,7 @@ static const char *ci_msg(const char *code)
     size_t i;
     for (i = 0; i < sizeof rows / sizeof rows[0]; i++)
         if (strcmp(rows[i].code, code) == 0) return rows[i].msg;
+    { const char *m = zcl_contrib_init_mission_msg(code); if (m) return m; }
     return "contributor init refused the request";
 }
 
@@ -411,6 +434,7 @@ void zcl_native_handle_fleet_contrib_init(
     const char *code;
     if (!reply) return;
     code = zcl_contrib_init_take(request, &spec);
+    if (!code) code = zcl_contrib_init_bind_mission(request, &spec);
     if (!code) code = zcl_contrib_init_fill(&spec, &policy);
     if (!code && !zcl_contrib_init_text(&policy, text, sizeof text, &n))
         code = "WRITE_FAILED";

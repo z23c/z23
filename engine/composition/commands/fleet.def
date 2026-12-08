@@ -1404,10 +1404,10 @@ ZCL_COMMAND_READY_READ(
 ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.init", "fleet.contrib", "contrib.init",
     "Write a contributor worker policy",
-    "Writes a private worker policy, an optional user service unit, an optional user timer unit, an optional LaunchAgent plist, and an optional Windows Task Scheduler XML. from_node appends --from_node=true to those autopilot commands and omits board_file.", 8192,
+    "Writes a private worker policy and optional systemd, LaunchAgent, and Windows task units. from_node adds --from_node=true and omits board_file. mission or preset, not both, also writes policy.json.", 8192,
     "contrib,init,policy",
     "zcl.contrib_init.input.v1", "zcl.contrib_init.v1",
-    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,systemd_timer_out,launchd_plist_out,windows_task_xml_out,force,from_node",
+    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,systemd_timer_out,launchd_plist_out,windows_task_xml_out,force,from_node,mission,preset",
     "handle,pinned_maintainer",
     "z23 contrib init --handle=ada --pinned_maintainer=<64-hex>",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,

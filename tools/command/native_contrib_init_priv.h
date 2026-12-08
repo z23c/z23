@@ -32,6 +32,17 @@ struct zcl_contrib_init_spec {
     bool has_timer;
     bool has_plist;
     bool has_wintask;
+    /* Set only after a mission or preset compiles. policy_out is the
+     * sibling policy.json; the plan fields rebuild that file. */
+    bool has_plan;
+    char policy_out[ZCL_CONTRIB_INIT_PATH_CAP];
+    char plan_preset[33];
+    char plan_mission[200];
+    char plan_tier[16];
+    uint32_t plan_role_mask;
+    uint32_t plan_daily_tokens;
+    uint8_t plan_difficulty;
+    uint16_t plan_weights[ZCL_CONTRIB_AREA_COUNT];
 };
 
 /* systemd user unit. from_node replaces board_file: autopilot refuses both. */
@@ -55,6 +66,15 @@ int zcl_contrib_init_slot(const char *resolved, bool force);
 
 const char *zcl_contrib_init_take(const struct zcl_command_request *request,
                                   struct zcl_contrib_init_spec *spec);
+/* Compile mission or preset before any publish. NULL keeps today's init.
+ * Both keys, or a spec that does not compile, returns a stable code. */
+const char *zcl_contrib_init_bind_mission(const struct zcl_command_request *request,
+                                          struct zcl_contrib_init_spec *spec);
+const char *zcl_contrib_init_mission_msg(const char *code);
+bool zcl_contrib_init_policy_text(const struct zcl_contrib_init_spec *spec,
+                                  char *buf, size_t cap, size_t *n_out);
+bool zcl_contrib_init_reply_plan(struct json_value *data,
+                                 const struct zcl_contrib_init_spec *spec);
 const char *zcl_contrib_init_fill(const struct zcl_contrib_init_spec *spec,
                                   struct zcl_contrib_worker_policy *policy);
 bool zcl_contrib_init_text(const struct zcl_contrib_worker_policy *policy,

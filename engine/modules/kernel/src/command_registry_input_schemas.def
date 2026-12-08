@@ -254,6 +254,12 @@
     { "fleet.contrib.init", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(from_node), \
                    "when true, generated autopilot commands pass --from_node=true") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(mission, 1, 199), \
+                   "id or id:percent list summing to 100") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(preset, 1, 32), \
+                   "cpu-only, night-owl, light-review, balanced, or max-frontier") }, \
     { "fleet.contrib.next", \
       ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
                    "leases this worker already holds") }, \
