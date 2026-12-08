@@ -281,6 +281,12 @@ static const struct api_dynamic_resource_route k_api_dynamic_resource_routes[] =
     { "GET", "/api/contrib/jobs", "contrib", "jobs",
       "zcl.contrib_jobs_http.v1", "area,tier_max,limit",
       "contrib_ledger", "", false, API_DYN_CONTRIB },
+    { "GET", "/api/contrib/missions", "contrib", "missions",
+      "zcl.contrib_missions_http.v1", "", "contrib_ledger", "", false,
+      API_DYN_CONTRIB },
+    { "GET", "/api/contrib/badge.svg", "contrib", "badge",
+      "zcl.contrib_badge_svg.v1", "key,mission", "contrib_ledger", "",
+      false, API_DYN_CONTRIB },
 };
 
 static size_t api_dynamic_resource_route_count_internal(void) {

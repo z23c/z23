@@ -20,6 +20,9 @@ enum api_contrib_load_kind {
     API_CONTRIB_LOAD_OOM = 2
 };
 
+struct zcl_contrib_job;
+struct zcl_contrib_stats_ledger;
+
 typedef bool (*api_contrib_apply_fn)(void *ctx, const char *key,
                                      const char *value);
 
@@ -39,5 +42,13 @@ size_t api_contrib_serve_stats(const char *query, bool me, uint8_t *response,
                                size_t response_max);
 size_t api_serve_contrib_jobs(const char *query, uint8_t *response,
                               size_t response_max);
+enum api_contrib_load_kind api_contrib_jobs_snapshot(
+    struct zcl_contrib_job **jobs, size_t *count);
+enum api_contrib_load_kind api_contrib_ledger_fill(
+    struct zcl_contrib_stats_ledger *ledger);
+size_t api_serve_contrib_missions(const char *query, uint8_t *response,
+                                  size_t response_max);
+size_t api_serve_contrib_badge(const char *query, uint8_t *response,
+                               size_t response_max);
 
 #endif

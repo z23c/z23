@@ -180,5 +180,6 @@ int api_supply_focused_tests(void);
 int api_resource_reads_focused_tests(void);
 int api_access_focused_tests(void);
 int api_contrib_focused_tests(void);
+int api_contrib_missions_focused_tests(void);
 
 #endif /* TEST_API_TEST_FIXTURES_H */

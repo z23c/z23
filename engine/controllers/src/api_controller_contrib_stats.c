@@ -285,7 +285,7 @@ static bool ac_me_json(struct json_value *out,
     return head && api_contrib_emit_me_breakdowns(out, ledger, q->key);
 }
 
-static enum api_contrib_load_kind ac_fill(
+enum api_contrib_load_kind api_contrib_ledger_fill(
     struct zcl_contrib_stats_ledger *ledger)
 {
     char path[API_CONTRIB_PATH_MAX];
@@ -326,7 +326,7 @@ size_t api_contrib_serve_stats(const char *query, bool me, uint8_t *response,
         return api_contrib_reject(response, response_max, ac_bad_query);
     ledger = zcl_malloc(sizeof *ledger, "api.contrib.ledger");
     if (!ledger) return ac_oom(response, response_max);
-    kind = ac_fill(ledger);
+    kind = api_contrib_ledger_fill(ledger);
     if (kind == API_CONTRIB_LOAD_OOM) {
         free(ledger);
         return ac_oom(response, response_max);

@@ -309,6 +309,10 @@ size_t api_serve_contrib(const char *path, uint8_t *response,
         return api_contrib_serve_stats(query, true, response, response_max);
     if (ac_route(path, &query, "/api/contrib/jobs"))
         return api_serve_contrib_jobs(query, response, response_max);
+    if (ac_route(path, &query, "/api/contrib/missions"))
+        return api_serve_contrib_missions(query, response, response_max);
+    if (ac_route(path, &query, "/api/contrib/badge.svg"))
+        return api_serve_contrib_badge(query, response, response_max);
     return api_json_error(response, response_max, JSON_404_HEADERS,
                           "Unknown API endpoint");
 }

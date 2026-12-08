@@ -360,6 +360,26 @@ static int acj_slots(struct zcl_contrib_job **jobs, size_t *count, char *text,
     return 0;
 }
 
+enum api_contrib_load_kind api_contrib_jobs_snapshot(
+    struct zcl_contrib_job **jobs, size_t *count)
+{
+    char path[API_CONTRIB_PATH_MAX];
+    char *text = NULL;
+    size_t len = 0;
+    enum api_contrib_load_kind kind;
+    int slots;
+    if (!jobs || !count) return API_CONTRIB_LOAD_OOM;
+    *jobs = NULL;
+    *count = 0;
+    api_contrib_jobs_path(path, sizeof path);
+    kind = api_contrib_load(path, &text, &len);
+    if (kind == API_CONTRIB_LOAD_OOM) return kind;
+    slots = acj_slots(jobs, count, text, len);
+    free(text);
+    if (slots != 0) return API_CONTRIB_LOAD_OOM;
+    return API_CONTRIB_LOAD_OK;
+}
+
 static size_t acj_fail(uint8_t *response, size_t response_max, const char *msg)
 {
     return api_json_error(response, response_max, JSON_500_HEADERS, msg);
@@ -369,14 +389,11 @@ size_t api_serve_contrib_jobs(const char *query, uint8_t *response,
                               size_t response_max)
 {
     struct ac_jq q;
-    char path[API_CONTRIB_PATH_MAX];
     char etag[API_CONTRIB_ETAG];
-    char *text = NULL;
     struct zcl_contrib_job *jobs = NULL;
     struct json_value out;
-    size_t len = 0, count = 0, n;
+    size_t count = 0, n;
     enum api_contrib_load_kind kind;
-    int loaded;
     bool built;
     memset(&q, 0, sizeof q);
     q.limit = 50;
@@ -384,13 +401,9 @@ size_t api_serve_contrib_jobs(const char *query, uint8_t *response,
     q.area = -1;
     if (!api_contrib_query_walk(query, acj_apply, &q))
         return api_contrib_reject(response, response_max, acj_bad_query);
-    api_contrib_jobs_path(path, sizeof path);
-    kind = api_contrib_load(path, &text, &len);
-    if (kind == API_CONTRIB_LOAD_OOM) return acj_fail(response, response_max,
-                                                     "Out of memory");
-    loaded = acj_slots(&jobs, &count, text, len);
-    free(text);
-    if (loaded != 0) return acj_fail(response, response_max, "Out of memory");
+    kind = api_contrib_jobs_snapshot(&jobs, &count);
+    if (kind == API_CONTRIB_LOAD_OOM)
+        return acj_fail(response, response_max, "Out of memory");
     json_init(&out);
     built = acj_document(&out, jobs, count, &q, acj_now(), etag);
     free(jobs);

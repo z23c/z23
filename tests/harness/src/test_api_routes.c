@@ -569,6 +569,8 @@ static const struct api_route_expect k_api_dynamic_routes[] = {
     { "/api/names/{name}", "names", "show" },
     { "/api/name/{name}", "names", "show" },
     { "/api/service-operations/{operation_id}", "service_operations", "show" },
+    { "/api/contrib/missions", "contrib", "missions" },
+    { "/api/contrib/badge.svg", "contrib", "badge" },
 };
 
 static int api_dynamic_route_metadata_case(void)
@@ -587,7 +589,7 @@ static int api_dynamic_route_metadata_case(void)
         api_mark_matching_route(pattern, resource, action,
                                 k_api_dynamic_routes, nrows, saw);
     }
-    bool ok = count >= 16 && api_every_flag(saw, nrows);
+    bool ok = count == 32 && api_every_flag(saw, nrows);
     if (ok) printf("OK\n");
     else { printf("FAIL\n"); return 1; }
     return 0;
