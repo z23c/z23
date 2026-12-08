@@ -10,6 +10,17 @@
  * Run:   build/bin/bench_fresh_sync
  */
 
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+
+static void bfs_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "bench_fresh_sync: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "platform/time_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -460,7 +471,7 @@ static void report_validation_status(const char *cookie, char *rpc_buf, int bufs
     }
 }
 
-int main(void)
+static int bfs_posix_main(void)
 {
     /* Build datadir path */
     char datadir[256];
@@ -567,4 +578,15 @@ int main(void)
     printf("  Log:     %s\n\n", logfile);
 
     return 0;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    bfs_win_refuse();
+    return 1;
+#else
+    return bfs_posix_main();
+#endif
 }

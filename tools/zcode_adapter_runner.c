@@ -3,6 +3,17 @@
 
 #define _GNU_SOURCE
 
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+
+static void zar_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "zcode_adapter_runner: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "base/cleanse.h"
 #include "platform/os_sandbox.h"
 #include "platform/process_compat.h"
@@ -440,11 +451,24 @@ static int adapter_run_sandboxed(int argc, char **argv)
     return adapter_exec_codex(codex, candidate);
 }
 
-int main(int argc, char **argv)
+static int zar_posix_main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--identity") == 0)
         return adapter_report_identity();
     if (argc == 2 && strcmp(argv[1], "--binding") == 0)
         return adapter_report_binding();
     return adapter_run_sandboxed(argc, argv);
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    zar_win_refuse();
+    return 1;
+#else
+    return zar_posix_main(argc, argv);
+#endif
 }

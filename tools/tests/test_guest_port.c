@@ -5,6 +5,17 @@
 #define _XOPEN_SOURCE 700
 #endif
 #define _DARWIN_C_SOURCE
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+
+static void tgp_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "test_guest_port: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -472,7 +483,7 @@ static void closed_stream(const char *binary,int missing,int duplex)
     closed_stream_result(status,output[0],errors[0],slave,master);
     close(output[0]);close(errors[0]);close(slave);close(master);
 }
-int main(int argc,char **argv)
+static int tgp_posix_main(int argc,char **argv)
 {
     if(argc!=3) fail("fixture arguments");
     absent_t_refusal(argv[1],argv[2]);
@@ -488,4 +499,17 @@ int main(int argc,char **argv)
     pending_tx_eof();
     puts("PASS single/two-port held descriptors, all bytes, backpressure, READY gate/failure, HUP drain, EOF and refusals");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    tgp_win_refuse();
+    return 1;
+#else
+    return tgp_posix_main(argc, argv);
+#endif
 }

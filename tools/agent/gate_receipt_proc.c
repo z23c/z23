@@ -18,21 +18,31 @@
 #include "gate_receipt.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
-constexpr size_t GTR_CHUNK = 65536;
-constexpr long GTR_KILL_GRACE_MS = 5000;
-constexpr long GTR_TICK_MS = 1000;
+#if defined(_WIN32)
+static void gtr_win_refuse(const char *what)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "gate-receipt: %s unavailable on Windows (errno=%d)\n",
+            what, errno);
+}
+#endif
 
 /* ---- exits -------------------------------------------------------------- */
 
@@ -66,6 +76,14 @@ void gtr_fail(const char *fmt, ...)
 
 /* ---- signals and temporary files ---------------------------------------- */
 
+static char *gtr_tmp_files[2];
+static char *gtr_tmp_dir;
+
+#if !defined(_WIN32)
+constexpr size_t GTR_CHUNK = 65536;
+constexpr long GTR_KILL_GRACE_MS = 5000;
+constexpr long GTR_TICK_MS = 1000;
+
 static volatile sig_atomic_t gtr_sig;
 static int gtr_fatal;
 static sigset_t gtr_orig_mask;
@@ -74,9 +92,6 @@ static sigset_t gtr_wait_mask;
 static const int gtr_handled[] = {SIGINT, SIGTERM, SIGHUP};
 static bool gtr_was_ignored[3];
 static struct sigaction gtr_old_pipe;
-
-static char *gtr_tmp_files[2];
-static char *gtr_tmp_dir;
 
 static void gtr_on_signal(int sig)
 {
@@ -87,6 +102,7 @@ static void gtr_on_child(int sig)
 {
     (void)sig;
 }
+#endif
 
 void gtr_track_file(size_t slot, const char *path)
 {
@@ -109,15 +125,24 @@ void gtr_cleanup(void)
 {
     for (size_t i = 0; i < sizeof gtr_tmp_files / sizeof gtr_tmp_files[0]; i++) {
         if (gtr_tmp_files[i] != nullptr)
+#if defined(_WIN32)
+            _unlink(gtr_tmp_files[i]);
+#else
             unlink(gtr_tmp_files[i]);
+#endif
         gtr_tmp_files[i] = nullptr;
     }
     if (gtr_tmp_dir != nullptr)
+#if defined(_WIN32)
+        _rmdir(gtr_tmp_dir);
+#else
         rmdir(gtr_tmp_dir);
+#endif
     gtr_tmp_dir = nullptr;
 }
 
-void gtr_signals_init(void)
+#if !defined(_WIN32)
+static void gtr_signals_init_impl(void)
 {
     struct sigaction act = {.sa_handler = gtr_on_signal};
     struct sigaction ign = {.sa_handler = SIG_IGN};
@@ -180,7 +205,7 @@ static void gtr_child_reset(void)
 }
 
 /* Lets a pending signal run the handler, then blocks again. */
-void gtr_poll(void)
+static void gtr_poll_impl(void)
 {
     sigprocmask(SIG_SETMASK, &gtr_wait_mask, nullptr);
     sigprocmask(SIG_SETMASK, &gtr_main_mask, nullptr);
@@ -189,7 +214,7 @@ void gtr_poll(void)
 }
 
 /* Sleeps up to `ms` with signals deliverable. */
-void gtr_nap(long ms)
+static void gtr_nap_impl(long ms)
 {
     struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
 
@@ -382,7 +407,7 @@ static int gtr_pump(pid_t pid, int rfd, const struct gtr_job *job)
 
 /* Runs a child to completion and returns its exit code. Does not return when
  * a signal arrived: the child is stopped and the wrapper re-raises it. */
-int gtr_run(const struct gtr_job *job)
+static int gtr_run_impl(const struct gtr_job *job)
 {
     int pf[2];
     pid_t pid = gtr_fork(job, pf);
@@ -390,9 +415,10 @@ int gtr_run(const struct gtr_job *job)
 
     if (gtr_fatal != 0)
         gtr_finish_signal(gtr_fatal);
-    gtr_poll();
+    gtr_poll_impl();
     return gtr_exit_code(status);
 }
+#endif
 
 int gtr_write_all(int fd, const char *p, size_t n)
 {
@@ -409,10 +435,11 @@ int gtr_write_all(int fd, const char *p, size_t n)
     return 0;
 }
 
+#if !defined(_WIN32)
 /* Forwards output without ever blocking inside a write the signal could not
  * interrupt: waits for writability with signals deliverable, writes at most
  * PIPE_BUF bytes. Returns -1 once the consumer is gone. */
-int gtr_mirror(int fd, const char *p, size_t n)
+static int gtr_mirror_impl(int fd, const char *p, size_t n)
 {
     while (n > 0 && gtr_sig == 0 && gtr_fatal == 0) {
         fd_set ws;
@@ -437,4 +464,57 @@ int gtr_mirror(int fd, const char *p, size_t n)
         n -= (size_t)w;
     }
     return 0;
+}
+#endif
+
+void gtr_signals_init(void)
+{
+#if defined(_WIN32)
+    gtr_win_refuse("gtr_signals_init");
+#else
+    gtr_signals_init_impl();
+#endif
+}
+
+void gtr_poll(void)
+{
+#if defined(_WIN32)
+    gtr_win_refuse("gtr_poll");
+#else
+    gtr_poll_impl();
+#endif
+}
+
+void gtr_nap(long ms)
+{
+#if defined(_WIN32)
+    (void)ms;
+    gtr_win_refuse("gtr_nap");
+#else
+    gtr_nap_impl(ms);
+#endif
+}
+
+int gtr_run(const struct gtr_job *job)
+{
+#if defined(_WIN32)
+    (void)job;
+    gtr_win_refuse("gtr_run");
+    return 1;
+#else
+    return gtr_run_impl(job);
+#endif
+}
+
+int gtr_mirror(int fd, const char *p, size_t n)
+{
+#if defined(_WIN32)
+    (void)fd;
+    (void)p;
+    (void)n;
+    gtr_win_refuse("gtr_mirror");
+    return -1;
+#else
+    return gtr_mirror_impl(fd, p, n);
+#endif
 }

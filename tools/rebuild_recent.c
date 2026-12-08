@@ -26,6 +26,17 @@
 
 #define _GNU_SOURCE 1
 
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+
+static void rr_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "rebuild_recent: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "platform/time_compat.h"
 #include "storage/blocks_index_legacy_reader.h"
 #include "storage/blocks_mmap_reader.h"
@@ -555,7 +566,7 @@ static void remove_segments(bool out_is_temp, const char *out_path, int NT)
         for (int k=0;k<NT;k++){ char sp[2300]; snprintf(sp,sizeof sp,"%s.%d",out_path,k); unlink(sp); }
 }
 
-int main(int argc, char **argv)
+static int rr_posix_main(int argc, char **argv)
 {
     crc_init();
     crc_selfcheck();
@@ -657,4 +668,17 @@ int main(int argc, char **argv)
     ldb_snapshot_destroy(idx_snap);
     if (out_is_temp) unlink(out_path);
     return ok ? 0 : 1;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    rr_win_refuse();
+    return 1;
+#else
+    return rr_posix_main(argc, argv);
+#endif
 }

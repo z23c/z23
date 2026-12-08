@@ -64,7 +64,12 @@
 #include <strings.h>   /* strncasecmp */
 #include <sys/stat.h>  /* mkdir */
 #include <sys/types.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#else
 #include <unistd.h>    /* getpid */
+#endif
 
 volatile sig_atomic_t g_shutdown_requested = 0;
 
@@ -95,16 +100,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
  * Directory-mode 0700 and per-pid so parallel runs cannot collide. */
 static char g_fuzz_home[64];
 
+static int fuzz_http_mkdir(const char *path)
+{
+#if defined(_WIN32)
+    return _mkdir(path);
+#else
+    return mkdir(path, 0700);
+#endif
+}
+
 static void fuzz_http_isolate_home(void)
 {
+#if defined(_WIN32)
+    snprintf(g_fuzz_home, sizeof(g_fuzz_home), "/tmp/zcl_fuzz_http_home_%d",
+             (int)_getpid());
+#else
     snprintf(g_fuzz_home, sizeof(g_fuzz_home), "/tmp/zcl_fuzz_http_home_%d",
              (int)getpid());
-    if (mkdir(g_fuzz_home, 0700) != 0 && errno != EEXIST) {
+#endif
+    if (fuzz_http_mkdir(g_fuzz_home) != 0 && errno != EEXIST) {
         /* Fall back to a directory that exists and holds no node store, so we
          * still never resolve to the live datadir. */
         snprintf(g_fuzz_home, sizeof(g_fuzz_home), "/nonexistent");
     }
-    setenv("HOME", g_fuzz_home, 1);
+    /* setenv(3) overwrites. _putenv_s does the same on Windows. The
+     * return is ignored, matching the previous POSIX call. */
+#if defined(_WIN32)
+    (void)_putenv_s("HOME", g_fuzz_home);
+#else
+    (void)setenv("HOME", g_fuzz_home, 1);
+#endif
 }
 
 int LLVMFuzzerInitialize(int *argc, char ***argv)
