@@ -145,6 +145,114 @@ static size_t hv_count_repro(const struct zcl_hv_acc *a, size_t *worst_repro)
     return count;
 }
 
+static size_t hv_area_count_nonrepro(const struct zcl_hv_acc *a, const char *area,
+                                     size_t *worst_in_area)
+{
+    size_t i;
+    size_t count = 0;
+    size_t worst = 0;
+    for (i = 0; i < a->n; i++) {
+        if (a->cards[i].signal == ZCL_HARVEST_PACKAGE_REPRO) continue;
+        if (strcmp(a->cards[i].area, area) != 0) continue;
+        if (count == 0 || hv_better(&a->cards[worst], &a->cards[i])) worst = i;
+        count++;
+    }
+    if (worst_in_area) *worst_in_area = worst;
+    return count;
+}
+
+static size_t hv_find_crowded_nonrepro(const struct zcl_hv_acc *a,
+                                       size_t *worst_idx)
+{
+    size_t i;
+    size_t max_n = 0;
+    size_t worst = 0;
+    for (i = 0; i < a->n; i++) {
+        size_t n;
+        if (a->cards[i].signal == ZCL_HARVEST_PACKAGE_REPRO) continue;
+        n = hv_area_count_nonrepro(a, a->cards[i].area, NULL);
+        if (n > max_n || (n == max_n && hv_better(&a->cards[worst], &a->cards[i]))) {
+            max_n = n;
+            worst = i;
+        }
+    }
+    if (worst_idx) *worst_idx = worst;
+    return max_n;
+}
+
+static int hv_find_evict_nonrepro(const struct zcl_hv_acc *a, size_t *victim_idx)
+{
+    size_t i;
+    int found = 0;
+    int worst_pri = 0;
+    size_t max_n = 0;
+    size_t victim = 0;
+    for (i = 0; i < a->n; i++) {
+        int pri;
+        size_t n;
+        if (a->cards[i].signal == ZCL_HARVEST_PACKAGE_REPRO) continue;
+        pri = a->cards[i].priority;
+        n = hv_area_count_nonrepro(a, a->cards[i].area, NULL);
+        if (!found || pri > worst_pri ||
+            (pri == worst_pri &&
+             (n > max_n || (n == max_n && hv_better(&a->cards[victim], &a->cards[i]))))) {
+            found = 1;
+            worst_pri = pri;
+            max_n = n;
+            victim = i;
+        }
+    }
+    if (victim_idx) *victim_idx = victim;
+    return found;
+}
+
+static void hv_replace_nonrepro_balanced(struct zcl_hv_acc *a,
+                                         const struct zcl_harvest_card *c)
+{
+    size_t worst_all = 0;
+    size_t worst_same = 0;
+    size_t worst_crowded = 0;
+    size_t same_n;
+    size_t max_n;
+    if (!hv_find_evict_nonrepro(a, &worst_all)) return;
+    if (c->priority < a->cards[worst_all].priority) {
+        a->cards[worst_all] = *c;
+        return;
+    }
+    same_n = hv_area_count_nonrepro(a, c->area, &worst_same);
+    max_n = hv_find_crowded_nonrepro(a, &worst_crowded);
+    if (same_n + 1 < max_n && c->priority <= a->cards[worst_crowded].priority) {
+        a->cards[worst_crowded] = *c;
+        return;
+    }
+    if (same_n >= max_n && same_n > 0) {
+        if (hv_better(c, &a->cards[worst_same])) a->cards[worst_same] = *c;
+        return;
+    }
+    if (hv_better(c, &a->cards[worst_crowded])) a->cards[worst_crowded] = *c;
+}
+
+static void hv_replace_repro(struct zcl_hv_acc *a,
+                             const struct zcl_harvest_card *c,
+                             size_t repro_n, size_t repro_cap,
+                             size_t worst_repro)
+{
+    size_t i;
+    size_t worst = 0;
+    if (repro_n >= repro_cap && repro_n > 0) {
+        if (hv_better(c, &a->cards[worst_repro])) a->cards[worst_repro] = *c;
+        return;
+    }
+    if (a->cap >= 8) {
+        if (hv_find_evict_nonrepro(a, &worst) && hv_better(c, &a->cards[worst]))
+            a->cards[worst] = *c;
+        return;
+    }
+    for (i = 1; i < a->n; i++)
+        if (hv_better(&a->cards[worst], &a->cards[i])) worst = i;
+    if (hv_better(c, &a->cards[worst])) a->cards[worst] = *c;
+}
+
 static void hv_replace_worst(struct zcl_hv_acc *a, const struct zcl_harvest_card *c)
 {
     size_t i;
@@ -154,13 +262,16 @@ static void hv_replace_worst(struct zcl_hv_acc *a, const struct zcl_harvest_card
     size_t repro_n;
     if (a->n == 0) return;
     repro_n = hv_count_repro(a, &worst_repro);
-    if (c->signal == ZCL_HARVEST_PACKAGE_REPRO && repro_n >= repro_cap &&
-        repro_n > 0) {
-        if (hv_better(c, &a->cards[worst_repro])) a->cards[worst_repro] = *c;
+    if (c->signal == ZCL_HARVEST_PACKAGE_REPRO) {
+        hv_replace_repro(a, c, repro_n, repro_cap, worst_repro);
         return;
     }
-    if (c->signal != ZCL_HARVEST_PACKAGE_REPRO && repro_n > repro_cap) {
+    if (repro_n > repro_cap) {
         a->cards[worst_repro] = *c;
+        return;
+    }
+    if (a->cap >= 8) {
+        hv_replace_nonrepro_balanced(a, c);
         return;
     }
     for (i = 1; i < a->n; i++)

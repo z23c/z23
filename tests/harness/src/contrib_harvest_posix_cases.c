@@ -82,6 +82,52 @@ static int hv_area_cases(void)
     return f;
 }
 
+static int hv_diversity_case(void)
+{
+    struct zcl_harvest_options opt = {0};
+    struct zcl_harvest_card cards[8];
+    struct zcl_hv_acc a = {0};
+    size_t i, win_n = 0, codecs_n = 0, rest_n = 0;
+    a.opt = &opt;
+    a.cards = cards;
+    a.cap = 8;
+    a.min_m = 15;
+    a.max_m = 30;
+    a.max_loc = 400;
+    for (i = 0; i < 12; i++) {
+        char path[64];
+        (void)snprintf(path, sizeof path, "engine/services/src/s%zu.c", i);
+        zcl_hv_emit_complexity(&a, path, "fn", 15, 1, 20);
+    }
+    for (i = 0; i < 3; i++) {
+        char path[64];
+        (void)snprintf(path, sizeof path, "platform/modules/platform/src/p%zu.c", i);
+        zcl_hv_emit_complexity(&a, path, "fn", 15, 1, 20);
+        (void)snprintf(path, sizeof path, "engine/jobs/src/j%zu.c", i);
+        zcl_hv_emit_complexity(&a, path, "fn", 15, 1, 20);
+    }
+    for (i = 12; i < 24; i++) {
+        char path[64];
+        (void)snprintf(path, sizeof path, "engine/services/src/s%zu.c", i);
+        zcl_hv_emit_complexity(&a, path, "fn", 15, 1, 20);
+    }
+    /* Follow with Tier-0 repro cards (cap/4 = 2) and verify scarce areas survive. */
+    zcl_hv_emit_repro(&a, "contexts/commons/packages/p0/zcode-package.json", "p0");
+    zcl_hv_emit_repro(&a, "contexts/commons/packages/p1/zcode-package.json", "p1");
+    zcl_hv_emit_repro(&a, "contexts/commons/packages/p2/zcode-package.json", "p2");
+    for (i = 0; i < a.n; i++) {
+        if (strcmp(cards[i].area, "win32-portability") == 0) win_n++;
+        else if (strcmp(cards[i].area, "codecs-parsers") == 0) codecs_n++;
+        else if (strcmp(cards[i].area, "rest-api") == 0) rest_n++;
+    }
+    if (a.n != 8 || win_n < 2 || codecs_n < 2 || rest_n < 2) {
+        printf("hv_diversity_case FAIL: n=%zu win=%zu codecs=%zu rest=%zu\n",
+               a.n, win_n, codecs_n, rest_n);
+        return 1;
+    }
+    return 0;
+}
+
 int contrib_harvest_posix_cases(void)
 {
     int failures = 0;
@@ -250,6 +296,7 @@ int contrib_harvest_posix_cases(void)
         "#endif\n",
         "broker_shape.c", 0, NULL);
     failures += hv_area_cases();
+    failures += hv_diversity_case();
     if (failures)
         printf("contrib_harvest_posix_cases: %d FAILED\n", failures);
     else
