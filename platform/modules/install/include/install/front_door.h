@@ -289,4 +289,82 @@ bool fd_pindex_mirror_fetch(const struct fd_platform_index *idx, uint64_t seed,
                             uint8_t *buf, size_t cap,
                             struct fd_mirror_result *out);
 
+/* ── External PQ-hybrid release authority over z23-pindex-v1 ────────────────
+ * Reuses the zrs1 Ed25519 + SLH-DSA-SHAKE-128s owner pin-file contract
+ * (platform/packaging/release/z23-release-pins*.txt). Every accepted signature
+ * must pass BOTH Ed25519 and SLH-DSA verification over the canonical index
+ * bytes under FD_PINDEX_SIG_DOMAIN; k-of-n requires k distinct pinned pairs. */
+#define FD_PINDEX_SIG_VERSION "z23-pindex-sig-v1"
+#define FD_PINDEX_SIG_DOMAIN "z23.pindex.v1"
+#define FD_PINDEX_MAX_PINS 16u
+#define FD_PINDEX_ED_PK_LEN 32u
+#define FD_PINDEX_PQ_PK_LEN 32u
+#define FD_PINDEX_ED_SIG_LEN 64u
+#define FD_PINDEX_PQ_SIG_LEN 7856u
+#define FD_PINDEX_PINS_TEXT_MAX 8192u
+#define FD_PINDEX_SIG_TEXT_MAX 16384u
+
+enum fd_pindex_auth_err {
+    FD_PINDEX_AUTH_OK = 0,
+    FD_PINDEX_AUTH_ARGS,
+    FD_PINDEX_AUTH_SYNTAX,
+    FD_PINDEX_AUTH_VERSION,
+    FD_PINDEX_AUTH_BAD_VALUE,
+    FD_PINDEX_AUTH_DUPLICATE,
+    FD_PINDEX_AUTH_EMPTY_PINS,
+    FD_PINDEX_AUTH_BAD_THRESHOLD,
+    FD_PINDEX_AUTH_NON_CANONICAL,
+    FD_PINDEX_AUTH_UNPINNED,
+    FD_PINDEX_AUTH_BAD_ED_SIG,
+    FD_PINDEX_AUTH_BAD_PQ_SIG,
+    FD_PINDEX_AUTH_DUPLICATE_SIGNER,
+    FD_PINDEX_AUTH_THRESHOLD_NOT_MET,
+};
+
+struct fd_pindex_pin_pair {
+    uint8_t ed_pk[FD_PINDEX_ED_PK_LEN];
+    uint8_t pq_pk[FD_PINDEX_PQ_PK_LEN];
+};
+
+struct fd_pindex_pin_set {
+    struct fd_pindex_pin_pair pairs[FD_PINDEX_MAX_PINS];
+    size_t pair_count;
+    size_t threshold;
+    bool require_pq;
+};
+
+struct fd_pindex_sig {
+    uint8_t ed_pk[FD_PINDEX_ED_PK_LEN];
+    uint8_t pq_pk[FD_PINDEX_PQ_PK_LEN];
+    uint8_t ed_sig[FD_PINDEX_ED_SIG_LEN];
+    uint8_t pq_sig[FD_PINDEX_PQ_SIG_LEN];
+};
+
+typedef bool (*fd_pindex_ed_verify_fn)(
+    const char *domain, const uint8_t *msg, size_t msg_len,
+    const uint8_t pk[FD_PINDEX_ED_PK_LEN],
+    const uint8_t sig[FD_PINDEX_ED_SIG_LEN], void *ctx);
+
+typedef bool (*fd_pindex_pq_verify_fn)(
+    const char *domain, const uint8_t *msg, size_t msg_len,
+    const uint8_t pk[FD_PINDEX_PQ_PK_LEN],
+    const uint8_t sig[FD_PINDEX_PQ_SIG_LEN], void *ctx);
+
+bool fd_pindex_pins_parse(const char *text, size_t len,
+                          struct fd_pindex_pin_set *out,
+                          enum fd_pindex_auth_err *err);
+bool fd_pindex_sig_parse(const char *text, size_t len,
+                         struct fd_pindex_sig *out,
+                         enum fd_pindex_auth_err *err);
+bool fd_pindex_verify_authority(const char *index_text, size_t index_len,
+                                const struct fd_pindex_pin_set *pins,
+                                const struct fd_pindex_sig *sigs,
+                                size_t sig_count,
+                                fd_pindex_ed_verify_fn ed_fn, void *ed_ctx,
+                                fd_pindex_pq_verify_fn pq_fn, void *pq_ctx,
+                                struct fd_platform_index *out_index,
+                                size_t *out_matched,
+                                enum fd_pindex_auth_err *err);
+const char *fd_pindex_auth_err_str(enum fd_pindex_auth_err err);
+
 #endif /* ZCL_INSTALL_FRONT_DOOR_H */

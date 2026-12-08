@@ -8699,6 +8699,7 @@ Z23_BOOTSTRAP_SRCS = \
 	platform/modules/install/src/front_door_pin.c \
 	platform/modules/install/src/front_door_platform.c \
 	platform/modules/install/src/front_door_platform_index.c \
+	platform/modules/install/src/front_door_pindex_auth.c \
 	platform/modules/install/src/front_door_dns_txt.c \
 	core/modules/crypto/src/sha256.c \
 	platform/modules/base/src/log_level.c \

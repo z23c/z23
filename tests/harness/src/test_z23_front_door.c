@@ -1231,12 +1231,240 @@ static int case_mirror_failover_interchangeable(const struct fd_platform_index *
     return failures;
 }
 
+static const char k_test_pins_1of2[] =
+    "# Z23 release owner pins (1 of 2)\n"
+    "require-pq\n"
+    "zrs1 0e4c79cc11c6959c2a302d39aaf66f48dc0d822b9de1e318f12de2ebb565228e 0 "
+    "19a3f047a12cbfc06bff585593d046b472fd35f3a6fec2867d3472a31655d6ab\n"
+    "zrs1 81fac4cc413782d9dfb7f157d6ec31d3658c233dd5c5d6c3ebd3f42de2078811 0 "
+    "abd437128286d0740a869089657dd0b18c4fd83cbc680eac783245df41d072ae\n";
+
+static const char k_test_pins_2of2[] =
+    "threshold 2\n"
+    "zrs1 0e4c79cc11c6959c2a302d39aaf66f48dc0d822b9de1e318f12de2ebb565228e 0 "
+    "19a3f047a12cbfc06bff585593d046b472fd35f3a6fec2867d3472a31655d6ab\n"
+    "zrs1 81fac4cc413782d9dfb7f157d6ec31d3658c233dd5c5d6c3ebd3f42de2078811 0 "
+    "abd437128286d0740a869089657dd0b18c4fd83cbc680eac783245df41d072ae\n";
+
+static bool pauth_mock_ed_verify(const char *domain, const uint8_t *msg, size_t msg_len,
+                                 const uint8_t pk[FD_PINDEX_ED_PK_LEN],
+                                 const uint8_t sig[FD_PINDEX_ED_SIG_LEN], void *ctx)
+{
+    (void)ctx;
+    if (!domain || strcmp(domain, FD_PINDEX_SIG_DOMAIN) != 0 || msg_len == 0)
+        return false;
+    return sig[0] == (uint8_t)(pk[0] ^ msg[0]) && sig[1] == (uint8_t)(msg_len & 0xffu);
+}
+
+static bool pauth_mock_pq_verify(const char *domain, const uint8_t *msg, size_t msg_len,
+                                 const uint8_t pk[FD_PINDEX_PQ_PK_LEN],
+                                 const uint8_t sig[FD_PINDEX_PQ_SIG_LEN], void *ctx)
+{
+    (void)ctx;
+    if (!domain || strcmp(domain, FD_PINDEX_SIG_DOMAIN) != 0 || msg_len == 0)
+        return false;
+    return sig[0] == (uint8_t)(pk[0] ^ msg[msg_len - 1u]) &&
+           sig[FD_PINDEX_PQ_SIG_LEN - 1u] == (uint8_t)(pk[31] ^ 0xa5u);
+}
+
+static void pauth_make_valid_sig(const struct fd_pindex_pin_pair *pair,
+                                 const char *msg, size_t msg_len,
+                                 struct fd_pindex_sig *out)
+{
+    memset(out, 0, sizeof(*out));
+    memcpy(out->ed_pk, pair->ed_pk, FD_PINDEX_ED_PK_LEN);
+    memcpy(out->pq_pk, pair->pq_pk, FD_PINDEX_PQ_PK_LEN);
+    out->ed_sig[0] = (uint8_t)(pair->ed_pk[0] ^ (uint8_t)msg[0]);
+    out->ed_sig[1] = (uint8_t)(msg_len & 0xffu);
+    out->ed_sig[63] = 0x11u;
+    out->pq_sig[0] = (uint8_t)(pair->pq_pk[0] ^ (uint8_t)msg[msg_len - 1u]);
+    out->pq_sig[FD_PINDEX_PQ_SIG_LEN - 1u] = (uint8_t)(pair->pq_pk[31] ^ 0xa5u);
+}
+
+static int case_pindex_pins_parse(void)
+{
+    int failures = 0;
+    struct fd_pindex_pin_set p1, p2, bad_p;
+    enum fd_pindex_auth_err err = FD_PINDEX_AUTH_OK;
+    bool ok1 = fd_pindex_pins_parse(k_test_pins_1of2, sizeof(k_test_pins_1of2) - 1u, &p1, &err);
+    FD_CHECK("1-of-2 zrs1 pin file parses with require_pq and threshold 1",
+             ok1 && err == FD_PINDEX_AUTH_OK && p1.pair_count == 2u &&
+             p1.threshold == 1u && p1.require_pq);
+    bool ok2 = fd_pindex_pins_parse(k_test_pins_2of2, sizeof(k_test_pins_2of2) - 1u, &p2, &err);
+    FD_CHECK("2-of-2 threshold zrs1 pin file parses cleanly",
+             ok2 && err == FD_PINDEX_AUTH_OK && p2.pair_count == 2u && p2.threshold == 2u);
+
+    static const char bare_ed[] =
+        "0e4c79cc11c6959c2a302d39aaf66f48dc0d822b9de1e318f12de2ebb565228e\n";
+    FD_CHECK("bare non-PQ key line is refused",
+             !fd_pindex_pins_parse(bare_ed, sizeof(bare_ed) - 1u, &bad_p, &err) &&
+             err == FD_PINDEX_AUTH_SYNTAX);
+    static const char over_t[] =
+        "threshold 3\n"
+        "zrs1 0e4c79cc11c6959c2a302d39aaf66f48dc0d822b9de1e318f12de2ebb565228e 0 "
+        "19a3f047a12cbfc06bff585593d046b472fd35f3a6fec2867d3472a31655d6ab\n";
+    FD_CHECK("threshold exceeding pair count is refused",
+             !fd_pindex_pins_parse(over_t, sizeof(over_t) - 1u, &bad_p, &err) &&
+             err == FD_PINDEX_AUTH_BAD_THRESHOLD);
+    return failures;
+}
+
+static int case_pindex_sig_parse(void)
+{
+    int failures = 0;
+    enum fd_pindex_auth_err err = FD_PINDEX_AUTH_OK;
+    static char sig_text[FD_PINDEX_SIG_TEXT_MAX];
+    size_t off = (size_t)snprintf(
+        sig_text, sizeof(sig_text),
+        "z23-pindex-sig-v1\nparam=0\n"
+        "ed_pk=0e4c79cc11c6959c2a302d39aaf66f48dc0d822b9de1e318f12de2ebb565228e\n"
+        "pq_pk=19a3f047a12cbfc06bff585593d046b472fd35f3a6fec2867d3472a31655d6ab\n"
+        "ed_sig=");
+    memset(sig_text + off, 'a', FD_PINDEX_ED_SIG_LEN * 2u);
+    off += FD_PINDEX_ED_SIG_LEN * 2u;
+    memcpy(sig_text + off, "\npq_sig=", 8u);
+    off += 8u;
+    memset(sig_text + off, 'b', FD_PINDEX_PQ_SIG_LEN * 2u);
+    off += FD_PINDEX_PQ_SIG_LEN * 2u;
+    sig_text[off++] = '\n';
+    sig_text[off] = '\0';
+
+    struct fd_pindex_sig parsed_sig;
+    bool sig_ok = fd_pindex_sig_parse(sig_text, off, &parsed_sig, &err);
+    FD_CHECK("detached z23-pindex-sig-v1 parses full 7856-byte SLH-DSA sig",
+             sig_ok && err == FD_PINDEX_AUTH_OK && parsed_sig.ed_pk[0] == 0x0eu &&
+             parsed_sig.pq_sig[0] == 0xbbu &&
+             parsed_sig.pq_sig[FD_PINDEX_PQ_SIG_LEN - 1u] == 0xbbu);
+    sig_text[0] = 'x';
+    FD_CHECK("wrong signature version is refused",
+             !fd_pindex_sig_parse(sig_text, off, &parsed_sig, &err) &&
+             err == FD_PINDEX_AUTH_VERSION);
+
+    static const char empty_line_sig[] = "z23-pindex-sig-v1\n\nparam=0\n";
+    FD_CHECK("empty line in signature envelope sets syntax error",
+             !fd_pindex_sig_parse(empty_line_sig, sizeof(empty_line_sig) - 1u,
+                                  &parsed_sig, &err) &&
+             err == FD_PINDEX_AUTH_SYNTAX);
+    return failures;
+}
+
+static int case_pindex_pins_and_sig_parse(void)
+{
+    return case_pindex_pins_parse() + case_pindex_sig_parse();
+}
+
+static int case_pindex_authority_verify(void)
+{
+    int failures = 0;
+    struct fd_pindex_pin_set p1, p2;
+    enum fd_pindex_auth_err err = FD_PINDEX_AUTH_OK;
+    bool ok = fd_pindex_pins_parse(k_test_pins_1of2, sizeof(k_test_pins_1of2) - 1u, &p1, &err) &&
+              fd_pindex_pins_parse(k_test_pins_2of2, sizeof(k_test_pins_2of2) - 1u, &p2, &err);
+    FD_CHECK("authority pin fixtures ready", ok);
+    if (!ok)
+        return failures;
+
+    const size_t ilen = sizeof(k_valid_pindex) - 1u;
+    struct fd_pindex_sig sigs[2];
+    pauth_make_valid_sig(&p1.pairs[0], k_valid_pindex, ilen, &sigs[0]);
+    pauth_make_valid_sig(&p1.pairs[1], k_valid_pindex, ilen, &sigs[1]);
+
+    struct fd_platform_index out_idx;
+    size_t matched = 0;
+    bool v1 = fd_pindex_verify_authority(k_valid_pindex, ilen, &p1, &sigs[0], 1u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL,
+                                         &out_idx, &matched, &err);
+    FD_CHECK("1-of-2 PQ-hybrid authority accepts single pinned pair",
+             v1 && err == FD_PINDEX_AUTH_OK && matched == 1u && out_idx.seq == 42u);
+
+    bool v2 = fd_pindex_verify_authority(k_valid_pindex, ilen, &p2, sigs, 2u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL,
+                                         &out_idx, &matched, &err);
+    FD_CHECK("2-of-2 PQ-hybrid authority accepts two distinct pinned pairs",
+             v2 && err == FD_PINDEX_AUTH_OK && matched == 2u);
+
+    bool v_short = !fd_pindex_verify_authority(k_valid_pindex, ilen, &p2, &sigs[0], 1u,
+                                               pauth_mock_ed_verify, NULL,
+                                               pauth_mock_pq_verify, NULL,
+                                               &out_idx, &matched, &err);
+    FD_CHECK("2-of-2 authority refuses single signer as threshold-not-met",
+             v_short && err == FD_PINDEX_AUTH_THRESHOLD_NOT_MET);
+
+    struct fd_pindex_sig dup[2] = { sigs[0], sigs[0] };
+    bool v_dup = !fd_pindex_verify_authority(k_valid_pindex, ilen, &p2, dup, 2u,
+                                             pauth_mock_ed_verify, NULL,
+                                             pauth_mock_pq_verify, NULL,
+                                             &out_idx, &matched, &err);
+    FD_CHECK("duplicate cosigner cannot satisfy threshold 2",
+             v_dup && err == FD_PINDEX_AUTH_DUPLICATE_SIGNER);
+    return failures;
+}
+
+static int case_pindex_authority_refusals(void)
+{
+    int failures = 0;
+    struct fd_pindex_pin_set p1;
+    enum fd_pindex_auth_err err = FD_PINDEX_AUTH_OK;
+    if (!fd_pindex_pins_parse(k_test_pins_1of2, sizeof(k_test_pins_1of2) - 1u, &p1, &err))
+        return 1;
+
+    const size_t ilen = sizeof(k_valid_pindex) - 1u;
+    struct fd_pindex_sig sig;
+    pauth_make_valid_sig(&p1.pairs[0], k_valid_pindex, ilen, &sig);
+
+    struct fd_pindex_sig bad_ed = sig;
+    bad_ed.ed_sig[0] ^= 0xffu;
+    FD_CHECK("bad Ed25519 signature refused under AND rule",
+             !fd_pindex_verify_authority(k_valid_pindex, ilen, &p1, &bad_ed, 1u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL, NULL, NULL, &err) &&
+             err == FD_PINDEX_AUTH_BAD_ED_SIG);
+
+    struct fd_pindex_sig bad_pq = sig;
+    bad_pq.pq_sig[0] ^= 0xffu;
+    FD_CHECK("bad SLH-DSA signature refused under AND rule",
+             !fd_pindex_verify_authority(k_valid_pindex, ilen, &p1, &bad_pq, 1u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL, NULL, NULL, &err) &&
+             err == FD_PINDEX_AUTH_BAD_PQ_SIG);
+
+    struct fd_pindex_sig unpinned = sig;
+    unpinned.pq_pk[0] ^= 0x01u;
+    FD_CHECK("unpinned key pair refused before signature acceptance",
+             !fd_pindex_verify_authority(k_valid_pindex, ilen, &p1, &unpinned, 1u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL, NULL, NULL, &err) &&
+             err == FD_PINDEX_AUTH_UNPINNED);
+
+    static const char non_canon[] =
+        "z23-pindex-v1\nseq=42\nrelease=z23-080072adc6\nissued=1796700000\nexpires=1799300000\n"
+        "mirror=https://z23.sh\nplatform=windows-x86_64:"
+        "7777777777777777777777777777777777777777777777777777777777777777:"
+        "8888888888888888888888888888888888888888888888888888888888888888:"
+        "9999999999999999999999999999999999999999999999999999999999999999\n";
+    FD_CHECK("non-canonical field ordering in index is refused",
+             !fd_pindex_verify_authority(non_canon, sizeof(non_canon) - 1u, &p1, &sig, 1u,
+                                         pauth_mock_ed_verify, NULL,
+                                         pauth_mock_pq_verify, NULL, NULL, NULL, &err) &&
+             err == FD_PINDEX_AUTH_NON_CANONICAL);
+
+    FD_CHECK("authority error strings map cleanly",
+             strcmp(fd_pindex_auth_err_str(FD_PINDEX_AUTH_BAD_PQ_SIG),
+                    "bad-slhdsa-signature") == 0);
+    return failures;
+}
+
 static int case_platform_index(void)
 {
     int failures = 0;
     failures += case_platform_index_valid();
     failures += case_platform_index_policy();
     failures += case_platform_index_refusals();
+    failures += case_pindex_pins_and_sig_parse();
+    failures += case_pindex_authority_verify();
+    failures += case_pindex_authority_refusals();
     struct fd_platform_index idx;
     enum fd_pindex_err err = FD_PINDEX_OK;
     if (fd_pindex_parse(k_valid_pindex, sizeof(k_valid_pindex) - 1u, &idx, &err)) {
