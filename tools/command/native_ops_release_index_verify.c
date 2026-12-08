@@ -22,21 +22,24 @@
 #define OIV_MAX_SIGS 8u
 #define OIV_PATH_MAX 1024u
 
-static void oiv_fail(struct zcl_command_reply *reply, int exit_code,
-                     const char *code, const char *phase,
-                     const char *msg, const char *evidence)
+void release_pindex_cmd_fail(struct zcl_command_reply *reply, int exit_code,
+                             const char *code, const char *phase,
+                             const char *msg, const char *evidence)
 {
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, exit_code, code,
                            phase, false, false, msg, evidence);
 }
 
-static const char *oiv_str(const struct zcl_command_request *req,
-                           const char *key)
+const char *release_pindex_cmd_str(const struct zcl_command_request *req,
+                                   const char *key)
 {
     const struct json_value *v = req && req->input ? json_get(req->input, key) : NULL;
     const char *s = v && v->type == JSON_STR ? json_get_str(v) : NULL;
     return s && s[0] ? s : NULL;
 }
+
+#define oiv_fail release_pindex_cmd_fail
+#define oiv_str release_pindex_cmd_str
 
 static bool oiv_opt_u64(const struct zcl_command_request *req, const char *key,
                         uint64_t *out, bool *present)

@@ -61,7 +61,17 @@ bool release_pindex_verify_real(const char *index_text, size_t index_len,
 struct zcl_command_request;
 struct zcl_command_reply;
 
+void release_pindex_cmd_fail(struct zcl_command_reply *reply, int exit_code,
+                             const char *code, const char *phase,
+                             const char *msg, const char *evidence);
+const char *release_pindex_cmd_str(const struct zcl_command_request *req,
+                                   const char *key);
+
 void zcl_native_handle_ops_release_index_verify(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply);
+
+void zcl_native_handle_ops_release_index_sign(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);
 

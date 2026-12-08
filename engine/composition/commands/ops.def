@@ -1548,6 +1548,27 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_release_index_verify)
 
 ZCL_COMMAND_READY_COMMAND(
+    "ops.release.index-sign", "ops.release", "",
+    "Sign a canonical z23-pindex-v1 release index with SLH-DSA-SHAKE-128s",
+    "On POSIX, reads a canonical z23-pindex-v1 index file and an owner-only "
+    "0600/0400 96-hex SLH-DSA-SHAKE-128s seed file, binds pair_key_id (64 "
+    "lowercase hex) via SHA3-512, signs under FIPS 205 context z23.pindex.v1, "
+    "and writes a detached z23-pindex-sig-v1 file to out_file without "
+    "overwriting an existing file. Wipes all secret material before return.",
+    ZCL_COMMAND_RESULT_BUDGET, "release,index,sign,pindex,slhdsa,windows,pin",
+    "zcl.ops_release_index_sign.input.v1", "zcl.ops_release_index_sign.v1",
+    "index_file,pair_key_id,pq_seed_file,out_file",
+    "index_file,pair_key_id,pq_seed_file,out_file",
+    "z23 ops release index-sign --index_file=<z23-pindex-v1> --pair_key_id=<64hex> --pq_seed_file=<0600 seed> --out_file=<sig>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_release_index_sign)
+
+ZCL_COMMAND_READY_COMMAND(
     "ops.release.sign", "ops.release", "",
     "Sign a release already accepted into main",
     "Signs the release in release_dir as a ZRS1 v2 hybrid doc (Ed25519 + "

@@ -13,6 +13,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 #define RPC_CHECK(label, cond)                                            \
     do {                                                                  \
@@ -220,6 +223,84 @@ static int rpc_verify_ops_command(const char *ptxt2,
     return failures;
 }
 
+#if !defined(_WIN32)
+static void rpc_run_ops_sign(const char *idx_path, const char *key_id_hex,
+                             const char *seed_path, const char *out_path,
+                             struct zcl_command_reply *reply)
+{
+    struct json_value in;
+    json_init(&in);
+    json_set_object(&in);
+    (void)json_push_kv_str(&in, "index_file", idx_path);
+    (void)json_push_kv_str(&in, "pair_key_id", key_id_hex);
+    (void)json_push_kv_str(&in, "pq_seed_file", seed_path);
+    (void)json_push_kv_str(&in, "out_file", out_path);
+
+    struct zcl_command_request req;
+    memset(&req, 0, sizeof(req));
+    req.input = &in;
+    zcl_command_reply_init(reply, "zcl.ops_release_index_sign.v1");
+    zcl_native_handle_ops_release_index_sign(&req, reply);
+    json_free(&in);
+}
+
+static int rpc_verify_ops_sign_roundtrip(const uint8_t ed0[32], const uint8_t pq0[48])
+{
+    int failures = 0;
+    char dir[256], idx_p[320], seed_p[320], sig_p[320], pins_p[320];
+    test_make_tmpdir(dir, sizeof(dir), "pindex_ops", "sign");
+    (void)snprintf(idx_p, sizeof(idx_p), "%s/index.txt", dir);
+    (void)snprintf(seed_p, sizeof(seed_p), "%s/pq.seed", dir);
+    (void)snprintf(sig_p, sizeof(sig_p), "%s/out.sig", dir);
+    (void)snprintf(pins_p, sizeof(pins_p), "%s/pins.txt", dir);
+
+    char key_hex[65], seed_hex[97];
+    zcl_hex_encode(ed0, 32u, key_hex);
+    zcl_hex_encode(pq0, 48u, seed_hex);
+    bool wrote = rpc_write_file(idx_p, k_real_pindex, sizeof(k_real_pindex) - 1u) &&
+                 rpc_write_file(seed_p, seed_hex, 96u);
+    RPC_CHECK("ops.release.index-sign fixtures written", wrote);
+    if (!wrote) {
+        test_rm_rf_recursive(dir);
+        return failures;
+    }
+
+    (void)chmod(seed_p, 0644);
+    struct zcl_command_reply rep;
+    rpc_run_ops_sign(idx_p, key_hex, seed_p, sig_p, &rep);
+    RPC_CHECK("ops.release.index-sign refuses 0644 world-readable seed file",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "SEED_PERMISSIONS") == 0);
+    zcl_command_reply_free(&rep);
+
+    (void)chmod(seed_p, 0600);
+    rpc_run_ops_sign(idx_p, key_hex, seed_p, sig_p, &rep);
+    const struct json_value *pin_v = json_get(&rep.data, "pin_line");
+    const char *pin_line = pin_v && pin_v->type == JSON_STR ? json_get_str(pin_v) : NULL;
+    RPC_CHECK("ops.release.index-sign signs canonical index with 0600 seed",
+              rep.status == ZCL_COMMAND_STATUS_PASSED && pin_line != NULL);
+    char pins_body[256] = {0};
+    if (pin_line)
+        (void)snprintf(pins_body, sizeof(pins_body), "require-pq\n%s\n", pin_line);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_sign(idx_p, key_hex, seed_p, sig_p, &rep);
+    RPC_CHECK("ops.release.index-sign refuses overwriting existing out_file",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "SIG_EXISTS") == 0);
+    zcl_command_reply_free(&rep);
+
+    if (pins_body[0] && rpc_write_file(pins_p, pins_body, strlen(pins_body))) {
+        rpc_run_ops_verify(idx_p, pins_p, sig_p, "windows-x86_64", 77, 1796800000, &rep);
+        RPC_CHECK("signature written by ops.release.index-sign verifies via ops.release.index-verify",
+                  rep.status == ZCL_COMMAND_STATUS_PASSED);
+        zcl_command_reply_free(&rep);
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+#endif
+
 int case_pindex_real_crypto(void)
 {
     int failures = 0;
@@ -260,5 +341,8 @@ int case_pindex_real_crypto(void)
     failures += rpc_verify_quorums(&pins1, &pins2, sigs);
     failures += rpc_verify_tampers(&pins1, &sigs[0]);
     failures += rpc_verify_ops_command(ptxt2, sigs);
+#if !defined(_WIN32)
+    failures += rpc_verify_ops_sign_roundtrip(ed0, pq0);
+#endif
     return failures;
 }
