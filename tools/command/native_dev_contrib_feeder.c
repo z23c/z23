@@ -164,15 +164,24 @@ static bool feed_better(const struct feed_mem *m, int ia, int ib)
     return strcmp(a->job.card_id, b->job.card_id) < 0;
 }
 
-static int feed_pick(const struct feed_mem *m)
+static int feed_area_cap(int target_open)
+{
+    if (target_open < 8) return target_open;
+    return target_open / 3;
+}
+
+static int feed_pick(const struct feed_mem *m, int area_cap)
 {
     int i;
     int best = -1;
+    int fallback = -1;
     for (i = 0; i < m->ncards; i++) {
         if (m->cards[i].klass != FEED_POOL) continue;
+        if (fallback < 0 || feed_better(m, i, fallback)) fallback = i;
+        if (m->areas[m->cards[i].job.area] >= area_cap) continue;
         if (best < 0 || feed_better(m, i, best)) best = i;
     }
-    return best;
+    return best >= 0 ? best : fallback;
 }
 
 static bool feed_hit_posts(const struct feed_mem *m, const char *path, int64_t now)
@@ -211,10 +220,11 @@ static void feed_select(struct feed_mem *m, struct zcl_dev_contrib_feeder_out *o
 {
     int need = out->target_open - out->currently_open;
     int guard = m->ncards + 1;
+    int area_cap = feed_area_cap(out->target_open);
     if (need <= 0) return;
     feed_seed_areas(m, out->now);
     while (out->emitted_count < need && guard > 0) {
-        int pick = feed_pick(m);
+        int pick = feed_pick(m, area_cap);
         guard--;
         if (pick < 0) return;
         if (feed_card_conflict(m, &m->cards[pick], out)) {

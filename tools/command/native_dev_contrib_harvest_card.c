@@ -101,10 +101,44 @@ static int hv_excluded(const struct zcl_hv_acc *a, const char *fp)
     return 0;
 }
 
+static size_t hv_repro_cap(size_t cap)
+{
+    if (cap < 8) return cap;
+    return cap / 4;
+}
+
+static size_t hv_count_repro(const struct zcl_hv_acc *a, size_t *worst_repro)
+{
+    size_t i;
+    size_t count = 0;
+    size_t worst = 0;
+    for (i = 0; i < a->n; i++) {
+        if (a->cards[i].signal != ZCL_HARVEST_PACKAGE_REPRO) continue;
+        if (count == 0 || hv_better(&a->cards[worst], &a->cards[i])) worst = i;
+        count++;
+    }
+    if (worst_repro) *worst_repro = worst;
+    return count;
+}
+
 static void hv_replace_worst(struct zcl_hv_acc *a, const struct zcl_harvest_card *c)
 {
     size_t i;
     size_t worst = 0;
+    size_t worst_repro = 0;
+    size_t repro_cap = hv_repro_cap(a->cap);
+    size_t repro_n;
+    if (a->n == 0) return;
+    repro_n = hv_count_repro(a, &worst_repro);
+    if (c->signal == ZCL_HARVEST_PACKAGE_REPRO && repro_n >= repro_cap &&
+        repro_n > 0) {
+        if (hv_better(c, &a->cards[worst_repro])) a->cards[worst_repro] = *c;
+        return;
+    }
+    if (c->signal != ZCL_HARVEST_PACKAGE_REPRO && repro_n > repro_cap) {
+        a->cards[worst_repro] = *c;
+        return;
+    }
     for (i = 1; i < a->n; i++)
         if (hv_better(&a->cards[worst], &a->cards[i])) worst = i;
     if (hv_better(c, &a->cards[worst])) a->cards[worst] = *c;

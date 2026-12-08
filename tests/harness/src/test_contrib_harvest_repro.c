@@ -265,6 +265,58 @@ static int hr_links(const char *root)
 #endif
 }
 
+static int hr_seed_complex(const char *root, int idx)
+{
+    char rel[128];
+    char body[1024];
+    int used = 0;
+    int i;
+    if (snprintf(rel, sizeof rel, "tools/mix_complex_%02d.c", idx) < 0) return 1;
+    used = snprintf(body, sizeof body, "int fn_%02d(int x) {\n", idx);
+    for (i = 0; i < 18 && used > 0 && (size_t)used < sizeof body; i++)
+        used += snprintf(body + used, sizeof body - (size_t)used,
+                         "    if (x == %d) return %d;\n", i, i);
+    snprintf(body + used, sizeof body - (size_t)used, "    return 0;\n}\n");
+    return hr_put(root, rel, body);
+}
+
+static int hr_seed_pkg(const char *root, int idx)
+{
+    char dir[128], rel[160], body[128];
+    snprintf(dir, sizeof dir, "contexts/commons/packages/pkg%02d", idx);
+    snprintf(rel, sizeof rel, "%s/zcode-package.json", dir);
+    snprintf(body, sizeof body, "{\"schema\":1,\"name\":\"pkg%02d\"}\n", idx);
+    return hr_dir(root, dir) || hr_put(root, rel, body);
+}
+
+static int hr_balance(void)
+{
+    char root[512];
+    struct zcl_harvest_card cards[12];
+    struct zcl_harvest_options o;
+    size_t n;
+    size_t repro_n = 0;
+    size_t other_n = 0;
+    int i;
+    if (!test_mkdtemp(root, sizeof root, "hvbal")) return 1;
+    if (hr_dir(root, "contexts") || hr_dir(root, "contexts/commons") ||
+        hr_dir(root, "contexts/commons/packages") || hr_dir(root, "tools"))
+        return 1;
+    for (i = 0; i < 12; i++)
+        if (hr_seed_pkg(root, i)) return 1;
+    for (i = 0; i < 9; i++)
+        if (hr_seed_complex(root, i)) return 1;
+    memset(&o, 0, sizeof o);
+    o.repo_root = root;
+    n = zcl_harvest_scan(&o, cards, 12);
+    if (n != 12) return 1;
+    for (i = 0; i < (int)n; i++) {
+        if (cards[i].signal == ZCL_HARVEST_PACKAGE_REPRO) repro_n++;
+        else other_n++;
+    }
+    return !(repro_n == 3 && other_n == 9);
+}
+
 int contrib_harvest_repro_cases(void)
 {
     char root[512];
@@ -287,6 +339,7 @@ int contrib_harvest_repro_cases(void)
         bad += 1;
     }
     bad += hr_links(root);
+    bad += hr_balance();
     if (bad) printf("contrib_harvest_repro_cases: %d FAILED\n", bad);
     else printf("contrib_harvest_repro_cases: all passed\n");
     return bad;
