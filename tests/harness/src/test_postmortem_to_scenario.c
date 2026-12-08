@@ -9,6 +9,7 @@
  * and in test_chaos_harness.c is link-safe.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "sim/postmortem.h"
 #include "sim/seed_tape.h"
@@ -19,13 +20,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #define POSTMORTEM_TO_SCENARIO_NO_MAIN
 #include "../../../tools/postmortem_to_scenario.c"
 
 #define CHAOS_NO_MAIN
 #include "../../../tools/sim/chaos.c"
+
+#if defined(_WIN32)
+#include <process.h>
+#define getpid() _getpid()
+#endif
 
 #define P2S_CHECK(name, expr) do { \
     printf("postmortem_to_scenario: %s... ", (name)); \

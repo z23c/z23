@@ -22,6 +22,7 @@
  * sockets, no threads except the one deliberate contention case below.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "net/peer_scoring.h"
 #include "net/net.h"

@@ -49,19 +49,31 @@
  *   PAIR_WATCH_ONION_WAIT, PAIR_WATCH_RPC_WAIT, PAIR_WATCH_POLL
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <sys/stat.h>
 #include <signal.h>
-#include <unistd.h>
 #include <errno.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
 #include <fcntl.h>
+#else
+#include <io.h>
+#define dup(fd) _dup(fd)
+#define dup2(from, to) _dup2((from), (to))
+#define fileno(fp) _fileno(fp)
+#define unlink(path) _unlink(path)
+#define ftruncate(fd, len) _chsize_s((fd), (long long)(len))
+#endif
 
+#if !defined(_WIN32)
 extern int repo_path(char *out, size_t outsz, const char *rel);
 extern pid_t fork_with_retry(void);
 extern void lint_gate_loadavg(char *out, size_t outsz);
+#endif
 
 static int64_t opw_now_ns(void)
 {
@@ -70,6 +82,7 @@ static int64_t opw_now_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+#if !defined(_WIN32)
 /* Named verdicts meaning the Tor/network exercise did not complete inside
  * its own deadline windows: a box/network fact, mapped UNOBSERVED, never
  * FAIL and never SKIP. */
@@ -146,7 +159,9 @@ static char *opw_tail_lines(const char *path, int max_lines)
     if (!buf) buf = strdup("(empty output)");
     return buf;
 }
+#endif /* !_WIN32 */
 
+#if !defined(_WIN32)
 /* Child side of the fork: detach into its own process group, point stdout
  * and stderr at out_path, hand the script its throwaway PAIR_PROBE_FILE
  * ledger, and exec. Never returns: an exec failure falls through to
@@ -166,6 +181,7 @@ static void opw_child_exec_script(const char *script_abs,
     execl(script_abs, script_abs, (char *)NULL);
     _exit(127);
 }
+#endif /* !_WIN32 */
 
 /* Output growth is progress: when out_path's size changed since the last
  * poll, record the new size and refresh the last-progress timestamp. */
@@ -271,6 +287,7 @@ int test_onion_pair_watch_progress(void)
     return ok ? 0 : 1;
 }
 
+#if !defined(_WIN32)
 /* Wedge recovery for a child that went silent: SIGTERM its process group,
  * allow a 50 x 100ms grace window for it to die, then SIGKILL and block
  * until it is reaped. *rc receives the wait status on whichever path reaps
@@ -342,12 +359,12 @@ done:
     if (WIFEXITED(rc)) return WEXITSTATUS(rc);
     return -1;
 }
+#endif /* !_WIN32 */
 
 int test_onion_pair_watch_live(void);
 
 int test_onion_pair_watch_live(void)
 {
-    int failures = 0;
     printf("\n=== onion_pair_watch live two-node Tor pairing ===\n");
     printf("onion_pair_watch_live: ");
 
@@ -357,6 +374,11 @@ int test_onion_pair_watch_live(void)
         return 0;
     }
 
+#if defined(_WIN32)
+    printf("UNOBSERVED (live fork/exec pairing needs POSIX process control)\n");
+    return 0;
+#else
+    int failures = 0;
     char script[PATH_MAX];
     if (repo_path(script, sizeof(script), "tools/scripts/onion_pair_watch.sh") != 0) {
         printf("FAIL (could not resolve script path)\n");
@@ -412,4 +434,5 @@ int test_onion_pair_watch_live(void)
     if (system(rmcmd) != 0) { /* diagnostic only */ }
 
     return failures;
+#endif
 }

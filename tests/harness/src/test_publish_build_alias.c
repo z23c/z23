@@ -4,16 +4,25 @@
  * session tool records check then verify. A failing verify must leave the
  * previous alias in place and remove the publication temporary. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "publish_build_alias.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#else
+#include <io.h>
+#define dup(fd) _dup(fd)
+#define dup2(from, to) _dup2((from), (to))
+#define chmod(path, mode) _chmod((path), (mode))
+#define access(path, mode) _access((path), (mode))
+#endif
 
 static const char k_source[] =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

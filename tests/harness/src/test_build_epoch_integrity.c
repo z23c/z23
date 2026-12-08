@@ -6,18 +6,28 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/host_tool_capture.h"
 
 #include "build_epoch_integrity.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#else
+#include <io.h>
+#define dup(fd) _dup(fd)
+#define dup2(from, to) _dup2((from), (to))
+#define chmod(path, mode) _chmod((path), (mode))
+#define unlink(path) _unlink(path)
+#define access(path, mode) _access((path), (mode))
+#endif
 
 /* Private copies permit boundary tests without launching build probes. */
 #if !defined(_WIN32)

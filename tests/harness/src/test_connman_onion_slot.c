@@ -6,6 +6,7 @@
  * dial and no outbound onion peer exists, and releases it on failure; onion
  * rows are never gossiped in a legacy addr message. */
 
+#include "test/windows_compat.h"
 #include "platform/time_compat.h"
 #include "test/test_core.h"
 #include "net/addrman.h"

@@ -9,6 +9,7 @@
  *      connman instances sharing a datadir — proves known-good peers survive
  *      a restart. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "net/connman.h"
 
@@ -18,7 +19,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <io.h>
+#define unlink(path) _unlink(path)
+#endif
 
 #define NBOOT_CHECK(name, expr) do {                                  \
     printf("net_bootstrap: %s... ", (name));                          \

@@ -3,15 +3,22 @@
  * Drives zcl_zcode_async_proof_perf_selftest against the shipped report
  * script and against a stub that cannot account the synthetic logs. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "zcode_async_proof_perf_selftest.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#else
+#include <io.h>
+#define dup(fd) _dup(fd)
+#define dup2(from, to) _dup2((from), (to))
+#endif
 
 static const char k_pass[] =
     "proof-perf-report-selftest: PASS (boundary, missing, zero, retries, "
