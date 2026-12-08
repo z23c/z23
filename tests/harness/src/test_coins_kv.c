@@ -445,6 +445,11 @@ static int ck_case_dump_utxos_pages(sqlite3 *ddb)
     bool p1_sorted = p1.count == 2 && p1.entries[0].vout == 0 && p1.entries[0].is_coinbase &&
                      p1.entries[1].vout == 1 && !p1.entries[1].is_coinbase;
     CK_CHECK("dump page 1 sorted (a.0, a.1)", p1_sorted);
+    uint8_t expect_sc[4] = { 0x76, 0xa9, 0x14, 0x01 };
+    bool p1_script = p1.count == 2 && p1.entries[0].script_len == 4 &&
+                     p1.entries[0].script &&
+                     memcmp(p1.entries[0].script, expect_sc, 4) == 0;
+    CK_CHECK("dump page 1 carries script_pubkey bytes", p1_script);
 
     f.has_after = true;
     memcpy(f.after_txid, p1.last_txid, 32);
@@ -515,6 +520,21 @@ static int ck_case_dump_utxos(void)
 
     failures += ck_case_dump_utxos_pages(ddb);
     failures += ck_case_dump_utxos_filters(ddb, &b);
+
+    /* Verify non-blocking pinned WAL view reads consistent rows. */
+    struct coins_kv_wal_view pv;
+    CK_CHECK("pinned WAL view opens on disk db", coins_kv_wal_view_open(&pv));
+    if (pv.db) {
+        struct coins_kv_dump_filter pf;
+        struct coins_kv_dump_page ppage;
+        memset(&pf, 0, sizeof(pf));
+        pf.limit = 10;
+        struct zcl_result prr = coins_kv_dump_utxos(pv.db, &pf, &ppage);
+        CK_CHECK("pinned WAL view dumps all 4 seeded utxos",
+                 prr.ok && ppage.count == 4 && !ppage.truncated);
+        coins_kv_dump_page_free(&ppage);
+        coins_kv_wal_view_close(&pv);
+    }
 
     struct coins_kv_dump_filter f;
     struct coins_kv_dump_page pp;

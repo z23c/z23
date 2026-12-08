@@ -5,6 +5,8 @@
 #include "storage/coins_kv_dump.h"
 
 #include "core/uint256.h"
+#include "storage/coins_ram.h"
+#include "storage/progress_store.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -16,12 +18,63 @@
 
 #define CKV_DUMP_SUBSYS "coins_kv_dump"
 
+static void ckv_free_entries(struct coins_kv_dump_entry *entries, size_t count)
+{
+    if (!entries)
+        return;
+    for (size_t i = 0; i < count; i++)
+        free(entries[i].script);
+    free(entries);
+}
+
 void coins_kv_dump_page_free(struct coins_kv_dump_page *page)
 {
     if (!page)
         return;
-    free(page->entries);
+    ckv_free_entries(page->entries, page->count);
     memset(page, 0, sizeof(*page));
+}
+
+bool coins_kv_wal_view_open(struct coins_kv_wal_view *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (!coins_ram_active()) {
+        sqlite3 *rdb = progress_store_open_reader();
+        if (rdb) {
+            if (sqlite3_exec(rdb, "PRAGMA query_only=ON; BEGIN;",
+                             NULL, NULL, NULL) == SQLITE_OK) {
+                out->db = rdb;
+                out->owned = true;
+                return true;
+            }
+            (void)sqlite3_close(rdb);
+        }
+    }
+    progress_store_tx_lock();
+    sqlite3 *db = progress_store_db();
+    if (!db) {
+        progress_store_tx_unlock();
+        return false;
+    }
+    out->db = db;
+    out->owned = false;
+    return true;
+}
+
+void coins_kv_wal_view_close(struct coins_kv_wal_view *view)
+{
+    if (!view || !view->db)
+        return;
+    if (view->owned) {
+        if (sqlite3_exec(view->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+            (void)sqlite3_exec(view->db, "ROLLBACK;", NULL, NULL, NULL);
+        (void)sqlite3_close(view->db);
+    } else {
+        progress_store_tx_unlock();
+    }
+    memset(view, 0, sizeof(*view));
 }
 
 static bool ckv_normalize_prefix(const char *raw, char out[65], size_t *len_out)
@@ -75,7 +128,7 @@ static sqlite3_stmt *ckv_prepare_dump_stmt(sqlite3 *db,
                                            const struct coins_kv_dump_filter *f)
 {
     const char *sql =
-        "SELECT txid, vout, value, height, is_coinbase FROM coins "
+        "SELECT txid, vout, value, height, is_coinbase, script FROM coins "
         "WHERE (?1 = 0 OR (txid > ?2 OR (txid = ?2 AND vout > ?3))) "
         "  AND (?4 = 0 OR height >= ?5) "
         "  AND (?6 = 0 OR height <= ?7) "
@@ -117,6 +170,7 @@ static bool ckv_row_matches_prefix(const uint8_t txid[32],
 
 static bool ckv_read_row(sqlite3_stmt *st, struct coins_kv_dump_entry *e)
 {
+    memset(e, 0, sizeof(*e));
     const void *blob = sqlite3_column_blob(st, 0);
     int blen = sqlite3_column_bytes(st, 0);
     int64_t vout = sqlite3_column_int64(st, 1);
@@ -127,6 +181,16 @@ static bool ckv_read_row(sqlite3_stmt *st, struct coins_kv_dump_entry *e)
     e->value = sqlite3_column_int64(st, 2);
     e->height = sqlite3_column_int(st, 3);
     e->is_coinbase = sqlite3_column_int(st, 4) != 0;
+    const void *sc = sqlite3_column_blob(st, 5);
+    int slen = sqlite3_column_bytes(st, 5);
+    if (sc && slen > 0) {
+        uint8_t *copy = zcl_malloc((size_t)slen, "coins_kv_dump_script");
+        if (!copy)
+            return false; // raw-return-ok:script-alloc-failed
+        memcpy(copy, sc, (size_t)slen);
+        e->script = copy;
+        e->script_len = (size_t)slen;
+    }
     return true;
 }
 
@@ -164,12 +228,15 @@ struct zcl_result coins_kv_dump_utxos(sqlite3 *db,
         struct coins_kv_dump_entry row;
         if (!ckv_read_row(st, &row)) {
             sqlite3_finalize(st);
-            free(buf);
+            ckv_free_entries(buf, count);
             return ZCL_ERR(-1, "corrupt row in coins table");
         }
-        if (!ckv_row_matches_prefix(row.txid, prefix, prefix_len))
+        if (!ckv_row_matches_prefix(row.txid, prefix, prefix_len)) {
+            free(row.script);
             continue;
+        }
         if (count == (size_t)limit) {
+            free(row.script);
             truncated = true;
             rc = SQLITE_DONE;
             break;
@@ -178,12 +245,12 @@ struct zcl_result coins_kv_dump_utxos(sqlite3 *db,
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) {
-        free(buf);
+        ckv_free_entries(buf, count);
         LOG_WARN(CKV_DUMP_SUBSYS, "coins dump step failed: rc=%d", rc);
         return ZCL_ERR(-1, "coins dump query failed");
     }
     if (count == 0) {
-        free(buf);
+        ckv_free_entries(buf, count);
         return ZCL_OK;
     }
     out->entries = buf;

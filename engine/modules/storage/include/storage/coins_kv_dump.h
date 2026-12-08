@@ -36,6 +36,8 @@ struct coins_kv_dump_entry {
     int64_t value;              /* exact zatoshi */
     int32_t height;
     bool is_coinbase;
+    uint8_t *script;            /* heap copy owned by page; NULL when len == 0 */
+    size_t script_len;
 };
 
 struct coins_kv_dump_page {
@@ -45,6 +47,20 @@ struct coins_kv_dump_page {
     uint8_t last_txid[32];      /* valid iff count > 0 */
     uint32_t last_vout;         /* valid iff count > 0 */
 };
+
+/* Non-blocking pinned WAL view over progress_store (coins.db).
+ * When the in-RAM overlay is inactive and an independent WAL reader can be
+ * opened, owns a dedicated query_only SQLite handle in a deferred BEGIN
+ * transaction so long scans (e.g. getstatefingerprint, dumputxoset) never
+ * hold progress_store_tx_lock(). Falls back to locking progress_store_db()
+ * when the in-RAM overlay is active or no reader path exists (e.g. tests). */
+struct coins_kv_wal_view {
+    struct sqlite3 *db;
+    bool owned;
+};
+
+bool coins_kv_wal_view_open(struct coins_kv_wal_view *out);
+void coins_kv_wal_view_close(struct coins_kv_wal_view *view);
 
 /* Query live UTXOs from `coins` in deterministic PRIMARY KEY (txid, vout)
  * order. Refuses NULL args, invalid height ranges, or non-hex txid_prefix. */

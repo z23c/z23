@@ -20,12 +20,14 @@
 #include "storage/progress_store.h"
 #include "storage/shielded_pool_kv.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
 #include "validation/main_state.h"
 
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Caller holds progress_store_tx_lock(). */
@@ -126,6 +128,35 @@ static void parity_emit_fingerprint_json(const struct parity_fp_snapshot *s,
     json_push_kv_str(result, "line", line);
 }
 
+static void parity_resolve_tip_on_view(struct main_state *ms,
+                                       const struct coins_kv_wal_view *v,
+                                       int32_t *height_out,
+                                       struct block_index **tip_out,
+                                       char best_hex[65])
+{
+    if (!v->owned) {
+        blockchain_resolve_coins_tip(ms, height_out, tip_out, best_hex);
+        return;
+    }
+    int32_t coins_h = -1;
+    bool found = false;
+    best_hex[0] = '\0';
+    if (coins_kv_get_applied_height(v->db, &coins_h, &found) && found &&
+        coins_h >= 0) {
+        struct block_index *tip = active_chain_at(&ms->chain_active, (int)coins_h);
+        *height_out = coins_h;
+        *tip_out = tip;
+        if (tip && tip->phashBlock)
+            uint256_get_hex(tip->phashBlock, best_hex);
+        return;
+    }
+    struct block_index *fallback = active_chain_tip(&ms->chain_active);
+    *height_out = active_chain_height(&ms->chain_active);
+    *tip_out = fallback;
+    if (fallback && fallback->phashBlock)
+        uint256_get_hex(fallback->phashBlock, best_hex);
+}
+
 bool rpc_getstatefingerprint(const struct json_value *params, bool help,
                              struct json_value *result)
 {
@@ -136,40 +167,46 @@ bool rpc_getstatefingerprint(const struct json_value *params, bool help,
         "\nReturns a one-line cryptographic state fingerprint at the atomic "
         "coins tip: height, block hash, Sprout and Sapling roots, UTXO count, "
         "transparent total, shielded pool totals, and the canonical SHA3-256 "
-        "hash over the sorted UTXO set.\n");
+        "hash over the sorted UTXO set.\n"
+        "\nCanonical utxo_set_hash layout (ordered by txid_internal ASC, vout ASC):\n"
+        "  SHA3-256 over concatenation of per-UTXO records:\n"
+        "  txid_internal(32) || vout_le(4) || value_le(8) || script_len_le(4) ||\n"
+        "  script(var) || height_le(4) || is_coinbase(1)\n");
 
-    struct sqlite3 *cdb = progress_store_db();
-    if (!cdb) {
-        json_set_str(result, "coins store not available");
-        LOG_FAIL("blockchain", "getstatefingerprint: coins store not available");
-    }
     if (!ctx->main_state || !active_chain_tip(&ctx->main_state->chain_active)) {
         json_set_str(result, "Chain not loaded");
         LOG_FAIL("blockchain", "getstatefingerprint: chain not loaded");
+    }
+
+    struct coins_kv_wal_view view;
+    if (!coins_kv_wal_view_open(&view)) {
+        json_set_str(result, "coins store not available");
+        LOG_FAIL("blockchain", "getstatefingerprint: coins store not available");
     }
 
     struct parity_fp_snapshot snap;
     memset(&snap, 0, sizeof(snap));
     struct block_index *tip = NULL;
 
-    /* Capture tip, UTXO stats, UTXO SHA3 commitment, and shielded roots under
-     * one progress_store_tx_lock() scope so the fingerprint cannot be torn
-     * across concurrent reducer block advances. */
-    progress_store_tx_lock();
-    blockchain_resolve_coins_tip(ctx->main_state, &snap.tip_height, &tip,
-                                 snap.best_hex);
-    bool setinfo_ok = coins_kv_setinfo(cdb, &snap.num_txs, &snap.num_txouts,
-                                       &snap.transparent_zat);
-    bool commit_ok = setinfo_ok && (coins_kv_commitment(cdb, snap.sha3_hash) == 0);
+    /* Pinned WAL read snapshot when available (no write-lock contention during
+     * the full UTXO SHA3 scan); falls back to progress_store_tx_lock() under
+     * the in-RAM overlay or in-memory test DB. */
+    parity_resolve_tip_on_view(ctx->main_state, &view, &snap.tip_height,
+                               &tip, snap.best_hex);
+    bool setinfo_ok = coins_kv_setinfo(view.db, &snap.num_txs,
+                                       &snap.num_txouts, &snap.transparent_zat);
+    bool commit_ok = setinfo_ok &&
+                     (coins_kv_commitment(view.db, snap.sha3_hash) == 0);
     if (commit_ok) {
-        parity_format_sprout_root_locked(cdb, snap.tip_height, snap.sprout_hex);
+        parity_format_sprout_root_locked(view.db, snap.tip_height,
+                                         snap.sprout_hex);
         if (tip && !uint256_is_null(&tip->hashFinalSaplingRoot))
             uint256_get_hex(&tip->hashFinalSaplingRoot, snap.sapling_hex);
-        parity_read_pools_locked(cdb, snap.tip_height, tip,
+        parity_read_pools_locked(view.db, snap.tip_height, tip,
                                  &snap.sp_ok, &snap.sp_zat,
                                  &snap.sa_ok, &snap.sa_zat);
     }
-    progress_store_tx_unlock();
+    coins_kv_wal_view_close(&view);
 
     if (!setinfo_ok) {
         json_set_str(result, "coins setinfo failed");
@@ -273,6 +310,30 @@ static bool parity_parse_dump_args(const struct json_value *params,
     return parity_parse_cursor(params, f, why, why_cap);
 }
 
+static void parity_push_script_hex(struct json_value *row,
+                                   const uint8_t *script, size_t len)
+{
+    if (!script || len == 0) {
+        json_push_kv_str(row, "script_pubkey", "");
+        return;
+    }
+    if (len <= 127u) {
+        char stack_hex[256];
+        HexStr(script, len, false, stack_hex, sizeof(stack_hex));
+        json_push_kv_str(row, "script_pubkey", stack_hex);
+        return;
+    }
+    size_t cap = len * 2u + 1u;
+    char *heap_hex = zcl_malloc(cap, "parity_script_hex");
+    if (!heap_hex) {
+        json_push_kv_str(row, "script_pubkey", "");
+        return;
+    }
+    HexStr(script, len, false, heap_hex, cap);
+    json_push_kv_str(row, "script_pubkey", heap_hex);
+    free(heap_hex);
+}
+
 bool rpc_dumputxoset(const struct json_value *params, bool help,
                      struct json_value *result)
 {
@@ -284,11 +345,6 @@ bool rpc_dumputxoset(const struct json_value *params, bool help,
         "txid_prefix, with bounded keyset pagination (default limit=1000, "
         "max=10000; pass after_txid and after_vout together to resume).\n");
 
-    struct sqlite3 *cdb = progress_store_db();
-    if (!cdb) {
-        json_set_str(result, "coins store not available");
-        LOG_FAIL("blockchain", "dumputxoset: coins store not available");
-    }
     if (!ctx->main_state || !active_chain_tip(&ctx->main_state->chain_active)) {
         json_set_str(result, "Chain not loaded");
         LOG_FAIL("blockchain", "dumputxoset: chain not loaded");
@@ -301,14 +357,20 @@ bool rpc_dumputxoset(const struct json_value *params, bool help,
         LOG_FAIL("blockchain", "dumputxoset: %s", why);
     }
 
+    struct coins_kv_wal_view view;
+    if (!coins_kv_wal_view_open(&view)) {
+        json_set_str(result, "coins store not available");
+        LOG_FAIL("blockchain", "dumputxoset: coins store not available");
+    }
+
     int32_t tip_height = 0;
     struct block_index *tip = NULL;
     char best_hex[65] = {0};
     struct coins_kv_dump_page page;
-    progress_store_tx_lock();
-    blockchain_resolve_coins_tip(ctx->main_state, &tip_height, &tip, best_hex);
-    struct zcl_result dr = coins_kv_dump_utxos(cdb, &filter, &page);
-    progress_store_tx_unlock();
+    parity_resolve_tip_on_view(ctx->main_state, &view, &tip_height, &tip,
+                               best_hex);
+    struct zcl_result dr = coins_kv_dump_utxos(view.db, &filter, &page);
+    coins_kv_wal_view_close(&view);
     if (!dr.ok) {
         json_set_str(result, dr.message[0] ? dr.message : "utxo dump failed");
         LOG_FAIL("blockchain", "dumputxoset: %s",
@@ -350,6 +412,7 @@ bool rpc_dumputxoset(const struct json_value *params, bool help,
         json_push_kv_int(&row, "value_zat", e->value);
         json_push_kv_int(&row, "height", e->height);
         json_push_kv_bool(&row, "coinbase", e->is_coinbase);
+        parity_push_script_hex(&row, e->script, e->script_len);
         json_push_back(&arr, &row);
         json_free(&row);
     }
