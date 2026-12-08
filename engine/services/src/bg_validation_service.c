@@ -289,6 +289,12 @@ static uint64_t bg_validation_applied_next(void)
     return found ? next : UINT64_MAX;
 }
 
+static void bg_validation_sleep_stop_ms(const struct bg_validation_service *svc, unsigned total_ms)
+{
+    for (unsigned s = 0; s < total_ms && !atomic_load(&svc->stop_requested); s += 100)
+        platform_sleep_ms(total_ms - s < 100 ? total_ms - s : 100);
+}
+
 /* One stop-responsive, heartbeating second of waiting on the fold. The
  * reason is logged on the first wait at a height and then once a minute, so
  * a wedged reducer is named without flooding the log. */
@@ -302,8 +308,7 @@ static void bg_validation_fold_backoff(struct bg_validation_service *svc,
                  h, reason, *waits);
     (*waits)++;
     bg_validation_supervisor_heartbeat(svc);
-    if (!atomic_load(&svc->stop_requested))
-        platform_sleep_ms(1000);
+    bg_validation_sleep_stop_ms(svc, 1000);
 }
 
 /* Wait until the reducer has applied `h`. `*applied_next` caches the last
@@ -713,12 +718,6 @@ enum bg_validation_reverify_next bg_validation_reverify_take_outcome(
  * (bit-rot / miscompile / memory corruption). A single re-verify FAIL raises a
  * PERMANENT blocker and stops the loop; otherwise it advances reverify_passes
  * forever. Wakes promptly on stop_requested. */
-static void bg_validation_wait_for_sample(struct bg_validation_service *svc)
-{
-    for (int i = 0; i < BG_REVERIFY_IDLE_SECS && !atomic_load(&svc->stop_requested); i++)
-        platform_sleep_ms(1000);
-}
-
 static bool bg_validation_sampled_reverify_loop(
     struct bg_validation_service *svc, int chain_height,
     const char *datadir, const struct chain_params *params, int num_workers,
@@ -747,7 +746,7 @@ static bool bg_validation_sampled_reverify_loop(
                 return true;
             }
             cycle++;
-            platform_sleep_ms(1000);
+            bg_validation_sleep_stop_ms(svc, 1000);
             continue;
         }
         if (bg_validation_reverify_heal_authority(svc, external_seeded, &published,
@@ -758,7 +757,7 @@ static bool bg_validation_sampled_reverify_loop(
         int ceiling = bg_validation_reverify_ceiling(ms, chain_height);
         int h = 0;
         if (ceiling < lo || !bg_validation_reverify_draw(svc, lo, ceiling, &h)) {
-            bg_validation_wait_for_sample(svc);
+            bg_validation_sleep_stop_ms(svc, (unsigned)BG_REVERIFY_IDLE_SECS * 1000u);
             continue;
         }
 
@@ -798,7 +797,7 @@ static bool bg_validation_sampled_reverify_loop(
         }
 
         /* Idle between samples; wake promptly on stop. */
-        bg_validation_wait_for_sample(svc);
+        bg_validation_sleep_stop_ms(svc, (unsigned)BG_REVERIFY_IDLE_SECS * 1000u);
         sched_yield();
     }
     atomic_store(&svc->progress.reverify_active, false);
@@ -1172,7 +1171,7 @@ static int bg_validation_wait_for_forward_extent(struct bg_validation_service *s
             return height;
         atomic_store(&svc->progress.state, BG_VALIDATION_RUNNING);
         bg_validation_supervisor_heartbeat(svc);
-        platform_sleep_ms(1000);
+        bg_validation_sleep_stop_ms(svc, 1000);
     }
     return -1; // raw-return-ok:stop-requested-is-normal-shutdown
 }

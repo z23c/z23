@@ -1350,14 +1350,14 @@ static void *utxo_mirror_sync_thread(void *arg)
         (void)utxo_mirror_sync_run_once(svc);
         mirror_supervisor_heartbeat(svc);
 
-        /* Interruptible sleep: 500 ms ticks so shutdown is prompt. */
+        /* Interruptible sleep: 100 ms ticks so shutdown is prompt. */
         int64_t total_ms = (int64_t)svc->tick_seconds * 1000;
         int64_t slept = 0;
         while (slept < total_ms) {
             if (atomic_load(&svc->stop_requested)) break;
-            platform_sleep_ms(500);
-            slept += 500;
-            if (utxo_mirror_rebuild_job_service(svc))
+            platform_sleep_ms(100);
+            slept += 100;
+            if (slept % 500 == 0 && utxo_mirror_rebuild_job_service(svc))
                 mirror_supervisor_heartbeat(svc);
         }
     }

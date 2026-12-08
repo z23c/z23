@@ -64,6 +64,7 @@
 #include "platform/allocator_compat.h"
 #include "platform/directory_compat.h"
 #include "platform/environment_compat.h"
+#include "platform/time_compat.h"
 /* The fleet role checker the two signed-bytes ingress points ask. It lives
  * in tools/dev with the role catalog and the signed grant store, and it
  * ships in every profile, not just dev builds: a released node that never
@@ -1002,7 +1003,10 @@ static void main_run_service_loop(const struct app_context *ctx,
            !thread_registry_shutdown_requested() &&
            app_is_running()) {
         fleet_tip_poll_tick();
-        sleep(1);
+        for (int i = 0; i < 10 && !g_shutdown_requested &&
+                        !thread_registry_shutdown_requested() &&
+                        app_is_running(); i++)
+            platform_sleep_ms(100);
     }
     if (thread_registry_shutdown_requested())
         g_shutdown_requested = 1;

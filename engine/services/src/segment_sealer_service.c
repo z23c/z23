@@ -367,8 +367,8 @@ static void *segment_sealer_thread(void *arg)
         int slept = 0;
         while (slept < total_ms) {
             if (atomic_load(&svc->stop_requested)) break;
-            platform_sleep_ms(500);
-            slept += 500;
+            platform_sleep_ms(100);
+            slept += 100;
         }
     }
     atomic_store(&svc->state, 2);
