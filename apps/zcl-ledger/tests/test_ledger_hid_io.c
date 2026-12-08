@@ -1,5 +1,10 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
+#include <stdio.h>
+#if !defined(_WIN32)
 #include "ledger_hid.h"
 
 #undef NDEBUG
@@ -123,7 +128,7 @@ static void test_multipart_deadline(int mode, int timeout_ms,
     }
 }
 
-int main(void) {
+static int ledger_hid_io_main(void) {
     test_reply(0, true);
     test_reply(1, false);
     test_reply(2, false);
@@ -131,4 +136,16 @@ int main(void) {
     test_multipart_deadline(3, 1000, true);
     test_multipart_deadline(4, 100, false);
     return 0;
+}
+#endif
+
+int main(void) {
+#if defined(_WIN32)
+    errno = ENOSYS;
+    fprintf(stderr, "test_ledger_hid_io: unavailable on Windows (errno=%d)\n",
+            errno);
+    return 1;
+#else
+    return ledger_hid_io_main();
+#endif
 }

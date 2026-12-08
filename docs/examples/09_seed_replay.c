@@ -47,14 +47,18 @@
  * through the exact same sequence that led to the fault.
  */
 
+#if !defined(_WIN32)
+#define _DEFAULT_SOURCE
+#endif
+#include <errno.h>
+#include <stdio.h>
+#if !defined(_WIN32)
 #include "sim/seed_tape.h"
 #include "sim/postmortem.h"
 #include "platform/rng.h"
 
 #include <assert.h>
-#include <errno.h>
 #include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -181,7 +185,7 @@ static int verify_reloaded_tape(const char *label, seed_tape_t *rep,
     return failures;
 }
 
-int main(void)
+static int seed_replay_main(void)
 {
     printf("=== 09_seed_replay: record a seed tape, snapshot it two ways, "
            "prove bit-identical replay ===\n\n");
@@ -281,6 +285,18 @@ int main(void)
           "original process produced — this fixture capsule replays its "
           "recorded tape, no live process needed ===\n");
     return 0;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    errno = ENOSYS;
+    fprintf(stderr, "09_seed_replay: unavailable on Windows (errno=%d)\n", errno);
+    return 1;
+#else
+    return seed_replay_main();
+#endif
 }
 
 /* Production counterpart:

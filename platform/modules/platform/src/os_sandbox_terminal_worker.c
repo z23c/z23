@@ -8,6 +8,9 @@
  * os_sandbox_linux.c); the portable stub carries the same entry points. */
 
 #define _GNU_SOURCE
+/* Linux node link only. Windows and other hosts take these entry points
+ * from os_sandbox_stub.c, so fork stays in this arm. */
+#if !defined(_WIN32) && defined(__linux__)
 #include "platform/os_sandbox.h"
 
 #include <stddef.h>
@@ -407,3 +410,6 @@ int os_sandbox_pidns_enter_clean(int close_fd)
 {
     return pidns_enter(close_fd, true);
 }
+#else
+typedef int zcl_os_sandbox_terminal_worker_non_linux_t;
+#endif

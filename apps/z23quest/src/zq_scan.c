@@ -1,22 +1,27 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "zq_types.h"
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static const char *const areas[5] = {
     "z23.sh", "post quantum", "Apple", "apps", "tests"
 };
 
+#if !defined(_WIN32)
 static bool join_path(char *out, size_t cap, const char *root, const char *leaf)
 {
     int n = snprintf(out, cap, "%s/%s", root, leaf);
@@ -134,7 +139,7 @@ static void scan_repo(struct zq_scan *s, const char *repo)
     for (unsigned i = 0; i < 5; ++i) s->progress[i] = coverage(repo, indicators[i]);
 }
 
-void zq_scan_host(struct zq_scan *s, const char *repo, const char *lanes, bool demo)
+static void zq_scan_host_posix(struct zq_scan *s, const char *repo, const char *lanes, bool demo)
 {
     memset(s, 0, sizeof(*s));
     if (demo) {
@@ -166,6 +171,20 @@ void zq_scan_host(struct zq_scan *s, const char *repo, const char *lanes, bool d
     if (cpu > 0 && (unsigned long)cpu <= UINT_MAX) s->cpu = (unsigned)cpu;
     scan_repo(s, repo);
     scan_lanes(s, lanes);
+}
+#endif
+
+void zq_scan_host(struct zq_scan *s, const char *repo, const char *lanes, bool demo)
+{
+#if defined(_WIN32)
+    (void)repo;
+    (void)lanes;
+    (void)demo;
+    memset(s, 0, sizeof(*s));
+    errno = ENOSYS;
+#else
+    zq_scan_host_posix(s, repo, lanes, demo);
+#endif
 }
 
 void zq_next(struct zq_scan *scan, const struct zq_state *state)

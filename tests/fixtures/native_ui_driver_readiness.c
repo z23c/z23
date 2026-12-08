@@ -1,13 +1,16 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: Exercise real X11 capture readiness through the maintained UI driver. */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
+#include <stdio.h>
+#if !defined(_WIN32)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <stdbool.h>
-#include <errno.h>
 #include <sys/wait.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -383,7 +386,7 @@ static bool nur_destroy_cases(void)
     do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
     return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 77;
 }
-int main(int argc, char **argv)
+static int nur_posix_main(int argc, char **argv)
 {
     if (argc != 2 || !nur_mode_parse(argv[1])) return 2;
     char title[96], option[112];
@@ -410,4 +413,20 @@ int main(int argc, char **argv)
     if (nur.owner) XCloseDisplay(nur.owner);
     if (ok && nur.mode == NUR_UNCHANGED) ok = nur_destroy_cases();
     return ok ? 0 : 1;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    errno = ENOSYS;
+    fprintf(stderr,
+            "native_ui_driver_readiness: unavailable on Windows (errno=%d)\n",
+            errno);
+    return 1;
+#else
+    return nur_posix_main(argc, argv);
+#endif
 }
