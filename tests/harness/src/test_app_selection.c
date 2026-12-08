@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "command/app_selection.h"
 #include "command/native_app_launch.h"
@@ -8,11 +9,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sched.h>
+
+#if defined(_WIN32)
+/* POSIX truncate(2) lives in <unistd.h>, which this TU includes only off
+ * Windows. Resize through the CRT so the previous-record case still runs. */
+static int sel_truncate(const char *path, off_t length)
+{
+    int fd = open(path, O_RDWR);
+    int rc;
+    if (fd < 0) return -1;
+    rc = _chsize(fd, (long)length);
+    if (close(fd) != 0) return -1;
+    return rc;
+}
+#define truncate(path, length) sel_truncate((path), (length))
+#endif
 
 static void sel_fixture(struct app_selection *s, const char *dir)
 {
@@ -24,6 +42,7 @@ static void sel_fixture(struct app_selection *s, const char *dir)
                         s->env, s->dependencies, s->record, s->image};
     for (size_t i = 0; i < 8; ++i) memset(roots[i], (int)i + 1, 32);
 }
+#if !defined(_WIN32)
 static int sel_child(const char *dir, const struct app_selection *s, int gate, int slot)
 {
     char byte;
@@ -56,6 +75,7 @@ static bool sel_race(const char *dir, const struct app_selection *s)
     bool done_b = second > 0 && sel_wait(second, &b);
     return sent && done_a && done_b && ((a == 0 && b == 1) || (a == 1 && b == 0));
 }
+#endif /* !_WIN32 */
 struct sel_thread { const char *dir; struct app_selection selection; atomic_bool *go; enum app_selection_result result; };
 static void *sel_first_thread(void *opaque)
 {
@@ -136,9 +156,11 @@ static int sel_persistence(char dir[512], struct app_selection *fixture)
                !strcmp(loaded.datadir, input.datadir) && !memcmp(loaded.version, input.version, 32) &&
                !memcmp(loaded.image, input.image, 32));
         ASSERT(app_selection_save(dir, 0, &input, &saved) == APP_SELECTION_STALE);
+#if !defined(_WIN32)
         ASSERT(sel_race(dir, &input));
         ASSERT(app_selection_load(dir, input.app, &loaded) == APP_SELECTION_OK && loaded.revision == 2);
         ASSERT(loaded.version[0] == 11 || loaded.version[0] == 12);
+#endif
         *fixture = input;
         PASS();
     } _test_next:;
@@ -170,6 +192,7 @@ static int sel_invalid(const char *dir, struct app_selection input)
             bad = input; memset(bad.image, 0, sizeof(bad.image));
             ASSERT(app_selection_save(dir, 3, &bad, &saved) == APP_SELECTION_INVALID);
             (void)snprintf(file, sizeof(file), "%s/skycombat.selection", dir);
+#if !defined(_WIN32)
             char alias[600];
             (void)snprintf(alias, sizeof(alias), "%s/other.selection", dir);
             ASSERT(link(file, alias) == 0);
@@ -177,6 +200,7 @@ static int sel_invalid(const char *dir, struct app_selection input)
             struct app_selection zero = {0};
             ASSERT(!memcmp(&loaded, &zero, sizeof(loaded)));
             ASSERT(unlink(alias) == 0);
+#endif
             int fd = open(file, O_WRONLY);
             ASSERT(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0);
             ASSERT(app_selection_load(dir, input.app, &loaded) == APP_SELECTION_INVALID);
@@ -220,7 +244,9 @@ static int sel_route_persistence(const char *dir)
         ASSERT(sel_route_files(dir));
         ASSERT(app_selection_load(dir, input.app, &out) == APP_SELECTION_OK);
         ASSERT(!strcmp(out.app, input.app) && out.revision == 1);
+#if !defined(_WIN32)
         ASSERT(sel_race(dir, &input));
+#endif
         ASSERT(app_selection_load(dir, "skycombat", &out) == APP_SELECTION_OK && out.revision == 1);
         ASSERT(app_selection_routes_load(dir, &routes) == APP_SELECTION_OK && routes.count == 1);
         ASSERT(!strcmp(routes.names[0], input.app));
@@ -294,12 +320,14 @@ static int sel_previous(void)
         off_t v1_size = (st.st_size - 40) / 2;
         ASSERT(truncate(path, v1_size) == 0); /* v1 current-only record */
         ASSERT(app_selection_load_previous(dir, a.app, &prior) == APP_SELECTION_ABSENT);
+#if !defined(_WIN32)
         {
             char alias[600]; (void)snprintf(alias, sizeof(alias), "%s/other.selection", dir);
             ASSERT(link(path, alias) == 0);
             ASSERT(app_selection_load_previous(dir, "other", &prior) == APP_SELECTION_INVALID);
             ASSERT(unlink(alias) == 0);
         }
+#endif
         {
             int legacy = open(path, O_RDWR); char byte;
             ASSERT(legacy >= 0 && pread(legacy, &byte, 1, 0) == 1);

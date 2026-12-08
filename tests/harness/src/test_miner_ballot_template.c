@@ -18,11 +18,14 @@
 #include "primitives/transaction.h"
 #include "primitives/transaction_v6_decode.h"
 #include "validation/main_constants.h"
+#include "test/windows_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define BT_CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "miner_ballot_template line %d: %s\n", __LINE__, #x); \
@@ -133,6 +136,7 @@ static bool bt_fit_size_matches(size_t limit, size_t bound)
     return limit <= 200000 || bound > 200000;
 }
 
+#if !defined(_WIN32)
 static int bt_tip_binding_child(void)
 {
     int failures = 0;
@@ -164,6 +168,7 @@ static int bt_tip_binding_child(void)
 done:
     return failures;
 }
+#endif /* !_WIN32 */
 
 static int bt_tip_refusal(void)
 {
@@ -179,12 +184,14 @@ static int bt_tip_refusal(void)
     BT_CHECK(!research_tip_deposit_refusal(unavailable, NULL));
     BT_CHECK(research_tip_deposit_frozen(unavailable, &deposit));
     /* Installation is once per process; a child leaves the parent's binding intact. */
+#if !defined(_WIN32)
     pid_t child = fork();
     BT_CHECK(child >= 0);
     if (child == 0) _exit(bt_tip_binding_child() ? 1 : 0);
     int status = 0;
     BT_CHECK(waitpid(child, &status, 0) == child);
     BT_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
 done:
     return failures;
 }

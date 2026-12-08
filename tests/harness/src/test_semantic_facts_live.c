@@ -33,6 +33,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "base/safe_alloc.h"
@@ -49,8 +50,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#if !defined(_WIN32)
 
 #define SFL_SENSOR "build/bin/z23-clang-manifest"
 #define SFL_ARGV_MAX 40
@@ -514,8 +519,14 @@ static int sfl_t_snapshot(struct sfl_run *r)
     return failures;
 }
 
+#endif /* !_WIN32 */
+
 int test_semantic_facts_live(void)
 {
+#if defined(_WIN32)
+    printf("semantic_facts_live: SKIP (live sensor needs POSIX fork)\n");
+    return 0;
+#else
     int failures = 0;
     struct sfl_run r = {0};
     struct stat sb;
@@ -537,4 +548,5 @@ int test_semantic_facts_live(void)
     if (failures == 0)
         (void)test_rm_rf_recursive(r.out);
     return failures;
+#endif
 }

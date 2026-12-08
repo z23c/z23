@@ -10,6 +10,7 @@
  *     pid inside the window is suppressed.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "platform/os_proc.h"
 #include "event/alerts.h"
@@ -24,8 +25,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define FWRITER_CHECK(name, expr) do { \
     printf("node_db_foreign_writer: %s... ", (name)); \
@@ -81,6 +84,7 @@ static void writer_fixture_remove(const struct writer_fixture *fx)
     rmdir(fx->dir);
 }
 
+#if !defined(_WIN32)
 /* Child: open `path` with `flags`, report readiness on `ready_fd`, then block
  * until the parent closes `hold_fd`. Never returns. */
 static void writer_child_hold(const char *path, int flags, int ready_fd,
@@ -97,6 +101,7 @@ static void writer_child_hold(const char *path, int flags, int ready_fd,
     }
     _exit(fd >= 0 ? 0 : 3);
 }
+#endif /* !_WIN32 */
 
 struct writer_child {
     pid_t pid;
@@ -107,6 +112,12 @@ struct writer_child {
 static bool writer_child_spawn(struct writer_child *c, const char *path,
                                int flags)
 {
+#if defined(_WIN32)
+    (void)c;
+    (void)path;
+    (void)flags;
+    return false;
+#else
     int ready[2], hold[2];
     if (pipe(ready) != 0)
         return false;
@@ -131,6 +142,7 @@ static bool writer_child_spawn(struct writer_child *c, const char *path,
                   status == 'r';
     close(ready[0]);
     return opened;
+#endif
 }
 
 static void writer_child_release(struct writer_child *c)
@@ -138,11 +150,13 @@ static void writer_child_release(struct writer_child *c)
     if (c->hold_wr >= 0)
         close(c->hold_wr);
     c->hold_wr = -1;
+#if !defined(_WIN32)
     if (c->pid > 0) {
         int st = 0;
         while (waitpid(c->pid, &st, 0) < 0 && errno == EINTR)
             ;
     }
+#endif
     c->pid = 0;
 }
 
