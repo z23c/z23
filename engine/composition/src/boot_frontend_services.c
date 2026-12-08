@@ -338,6 +338,21 @@ void boot_configure_frontend_rpc(struct boot_svc_ctx *svc)
     explorer_set_rpc(NULL, NULL, svc->app_ctx->rpc_port);
 }
 
+/* PURE defer decision for the API cache start, declared in
+ * config/boot_internal.h and unit-tested in
+ * tests/harness/src/test_api_controller_supervision.c. See the header
+ * comment for the full contract: classic IBD (best header more than 1000
+ * blocks ahead of the chain tip) OR a fresh mainnet-style genesis boot
+ * (chain at/below 0 while the proof-validation defer height is positive),
+ * which regtest/testnet never see because their defer height is 0. */
+bool boot_api_cache_should_defer(int chain_tip_h, int best_header_h,
+                                 int deferred_below_h)
+{
+    if (best_header_h - chain_tip_h > 1000)
+        return true;
+    return chain_tip_h <= 0 && deferred_below_h > 0;
+}
+
 static bool boot_api_cache_start(void *ctx)
 {
     struct boot_svc_ctx *svc = ctx;
@@ -347,10 +362,13 @@ static bool boot_api_cache_start(void *ctx)
     int chain_tip_h = active_chain_height(&svc->state->chain_active);
     int best_header = svc->state->pindex_best_header ?
         svc->state->pindex_best_header->nHeight : chain_tip_h;
-    if (best_header - chain_tip_h > 1000) {
-        printf("API cache refresh deferred during IBD "
-               "(chain=%d, headers=%d, behind=%d)\n",
-               chain_tip_h, best_header, best_header - chain_tip_h);
+    if (boot_api_cache_should_defer(chain_tip_h, best_header,
+                                    g_deferred_proof_validation_below_height)) {
+        printf("API cache refresh deferred during IBD or fresh genesis "
+               "(chain=%d, headers=%d, behind=%d, defer_proofs_below=%d); "
+               "the first /api request starts it lazily\n",
+               chain_tip_h, best_header, best_header - chain_tip_h,
+               g_deferred_proof_validation_below_height);
         return true;
     }
 

@@ -9,6 +9,7 @@
 
 #include "test/test_core.h"
 
+#include "config/boot_internal.h"
 #include "controllers/api_controller.h"
 #include "controllers/operator_needed_policy.h"
 #include "models/hodl_wave.h"
@@ -131,6 +132,48 @@ static bool stop_restart_rearms_supervision_ok(void)
     return ok;
 }
 
+/* boot_api_cache_should_defer (engine/composition/src/boot_frontend_services.c)
+ * is the pure defer decision the api_cache start hook consults. On a fresh
+ * cold-start Boot 1 the old inline check (best_header - chain_tip_h > 1000)
+ * saw 0 - 0 == 0 and started api_start_cache() plus the Explorer background
+ * Stats/Tokens/Factoids pre-warm threads against an empty tip-0 node.db
+ * right before the bundle respawn. The genesis clause closes that hole on
+ * mainnet-style chains (positive proof-validation defer height) while
+ * regtest/testnet (defer height 0) keep starting the cache at tip 0. */
+static bool api_cache_genesis_defer_decision_ok(void)
+{
+    bool ok = true;
+    /* Mainnet fresh genesis: defer height is the latest mainnet checkpoint
+     * (positive). The old code started the cache exactly here. */
+    ok = ok && boot_api_cache_should_defer(0, 0, 3100000);
+    /* Mainnet cold boot before headers arrive (tip 0, best header 0) and
+     * after they do: classic IBD, more than 1000 behind. */
+    ok = ok && boot_api_cache_should_defer(0, 3309900, 3100000);
+    ok = ok && boot_api_cache_should_defer(3309800, 3346900, 3100000);
+    /* Mainnet booted at/near tip (Boot 4 boots at h=3309900): starts. */
+    ok = ok && !boot_api_cache_should_defer(3346900, 3346900, 3100000);
+    ok = ok && !boot_api_cache_should_defer(3346900, 3346950, 3100000);
+    /* IBD boundary: exactly 1000 behind still starts; 1001 defers. */
+    ok = ok && !boot_api_cache_should_defer(3345900, 3346900, 3100000);
+    ok = ok && boot_api_cache_should_defer(3345899, 3346900, 3100000);
+    /* Regtest/testnet genesis: single height-0 checkpoint keeps the defer
+     * height at 0, so a test node genuinely at chain_tip_h == 0 with
+     * best_header == 0 still starts the cache. */
+    ok = ok && !boot_api_cache_should_defer(0, 0, 0);
+    /* A regtest node can still fall behind in headers: the IBD rule alone
+     * defers it, with no help from the genesis clause. */
+    ok = ok && boot_api_cache_should_defer(10, 2000, 0);
+    /* Defer disabled (-deferproofvalidationbelow=0) or a zeroed test
+     * context: no genesis defer, matching test_listener_bind's frontend
+     * kernel run at tip 0 with the sentinel at -1. */
+    ok = ok && !boot_api_cache_should_defer(0, 0, -1);
+    /* An empty (never-loaded) chain reports height -1: mainnet-style
+     * defers, regtest-style starts. */
+    ok = ok && boot_api_cache_should_defer(-1, -1, 3100000);
+    ok = ok && !boot_api_cache_should_defer(-1, -1, 0);
+    return ok;
+}
+
 /* Copy the active blockers named in `ids` out of the process-wide registry, so
  * the checks below see only what they raised. */
 static int pick_blockers(const char *const *ids, int n_ids,
@@ -227,6 +270,10 @@ int api_controller_supervision_focused_tests(void)
     bool cache_thread_ok = cache_refresh_thread_supervision_ok();
     ACS_CHECK("api cache-refresh thread registered + names blocker on stall",
               cache_thread_ok);
+
+    bool defer_ok = api_cache_genesis_defer_decision_ok();
+    ACS_CHECK("api cache defers mainnet genesis/IBD, starts regtest genesis and tip",
+              defer_ok);
 
     /* ── Lookup-worker thread ─────────────────────────────────────── */
     {

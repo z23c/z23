@@ -534,6 +534,22 @@ bool boot_genesis_seed_withheld_for_header_seed(struct main_state *ms,
 void boot_seed_fresh_genesis(struct main_state *ms, const struct chain_params *params,
                              const char *datadir);
 
+/* PURE defer decision for the explorer API cache start hook
+ * (boot_api_cache_start), extracted so the policy is testable without a
+ * booted node. True (defer) when the chain is more than 1000 blocks behind
+ * the best header (classic IBD), OR when the node sits at/below genesis
+ * (chain_tip_h <= 0; an empty chain reports -1) on a chain whose
+ * proof-validation defer height is positive: a fresh mainnet-style cold
+ * boot whose API cache would pre-warm against an empty tip-0 node.db right
+ * before the bundle respawn. deferred_below_h is
+ * g_deferred_proof_validation_below_height: the latest checkpoint height on
+ * mainnet (positive), 0 on regtest/testnet (single height-0 checkpoint) and
+ * -1 when disabled, so regtest/testnet nodes genuinely at tip 0 keep
+ * starting the cache. A deferred boot still starts the cache lazily on the
+ * first /api request (api_handle_request -> ensure_cache_thread). */
+bool boot_api_cache_should_defer(int chain_tip_h, int best_header_h,
+                                 int deferred_below_h);
+
 /* Point explorer + API-cache RPC backends at the local JSON-RPC endpoint.
  * Called by the frontend api_cache / https_explorer starts and once directly
  * from app_init_services (boot_services.c). */
