@@ -91,7 +91,10 @@ static bool local_net(const struct zw_model *m)
 bool zw_send_syncing(const struct zw_model *m, int64_t now_s)
 {
     if (!zw_model_synced(m, now_s)) return true;
-    return m->profile == ZW_PROFILE_Z23 && m->have_wallet && m->wallet.known && !m->wallet.current;
+    if (m->profile != ZW_PROFILE_Z23 || !m->have_wallet || !m->wallet.known || m->wallet.current)
+        return false;
+    return !(m->testnet && m->wallet.send_allowed && m->wallet.behind <= 0 &&
+             m->wallet.scanned >= m->chain.blocks);
 }
 static struct zw_funds funds_of(const struct zw_model *m, const char *addr)
 {
