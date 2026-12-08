@@ -20,6 +20,7 @@
  */
 
 #include "config/boot_internal.h"
+#include "config/consensus_state_install_runtime.h"
 #include "config/boot_background_workers.h"
 #include "config/boot_mesh_pairing.h"
 #include "config/boot_msg_callbacks.h"
@@ -651,6 +652,19 @@ static void boot_miner_stop(void *ctx)
     struct boot_svc_ctx *svc = ctx;
     if (svc && svc->gen && svc->gen->running)
         gen_stop(svc->gen);
+}
+
+bool boot_onion_tor_should_start_early(const struct app_context *app)
+{
+    if (!app || app->no_services || !app->datadir || !app->datadir[0])
+        return false;
+    /* Offline bundle install-on-next-boot respawns before services start;
+     * starting Tor early wastes offline-worker-drain time and churns an
+     * unused descriptor. If install defers or fails and boot continues into
+     * app_init_services(), boot_onion_tor_start() still starts Tor normally. */
+    if (boot_install_bundle_pending(app->datadir))
+        return false;
+    return true;
 }
 
 bool boot_onion_tor_start_early(const struct app_context *app)

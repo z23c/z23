@@ -577,7 +577,10 @@ void boot_frontend_async_test_body(bool (*body)(struct boot_svc_ctx *));
 
 /* Start embedded Tor as soon as the datadir and wallet are up, so HSDir
  * descriptor upload runs in parallel with block-index hydrate. Non-blocking
- * and idempotent: the later frontend kernel start is a no-op if this ran. */
+ * and idempotent: the later frontend kernel start is a no-op if this ran.
+ * boot_onion_tor_should_start_early() defers early startup when no_services
+ * is set or an offline install-on-next-boot bundle request is pending. */
+bool boot_onion_tor_should_start_early(const struct app_context *ctx);
 bool boot_onion_tor_start_early(const struct app_context *ctx);
 
 /* Thin boot_svc_ctx-to-job wrappers stay in boot_services.c beside the

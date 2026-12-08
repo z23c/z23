@@ -1524,7 +1524,7 @@ static bool boot_step_open_progress_store(struct app_context *ctx)
     int64_t t_step = boot_clock_ms();
     int64_t t = t_step;
     /* Upload the onion descriptor in parallel with block-index hydration. */
-    if (!ctx->no_services) (void)boot_onion_tor_start_early(ctx);
+    if (boot_onion_tor_should_start_early(ctx)) (void)boot_onion_tor_start_early(ctx);
     t = boot_submark("progress.tor_start_early", t);
     /* Keep staged-sync cursors in progress.kv, independent of node.db. */
     bool progress_open = progress_store_open(ctx->datadir);

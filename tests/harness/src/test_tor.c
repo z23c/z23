@@ -15,6 +15,7 @@
 #include "net/netbase.h"
 #include "util/log_rotate.h"
 #include "config/boot_internal.h"
+#include "config/consensus_state_install_runtime.h"
 #include "platform/time_compat.h"
 #include "platform/clock.h"
 #include "util/thread_registry.h"
@@ -177,6 +178,50 @@ static int test_boot_onion_early_skips_only_when_told(void)
     }
 
     printf("OK\n");
+    remove_tree(tmpdir);
+    return failures;
+}
+
+static int test_boot_onion_early_defers_for_pending_install(void)
+{
+    int failures = 0;
+    printf("test_boot_onion_early_defers_for_pending_install: ");
+    char tmpdir[512];
+    test_make_tmpdir(tmpdir, sizeof(tmpdir), "tor", "installdefer");
+    struct app_context ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.datadir = tmpdir;
+    if (boot_onion_tor_should_start_early(NULL) ||
+        !boot_onion_tor_should_start_early(&ctx)) {
+        printf("FAIL (null/clean)\n");
+        failures++;
+    }
+    ctx.no_services = true;
+    if (boot_onion_tor_should_start_early(&ctx)) {
+        printf("FAIL (no_services)\n");
+        failures++;
+    }
+    ctx.no_services = false;
+    ctx.datadir = "";
+    if (boot_onion_tor_should_start_early(&ctx)) {
+        printf("FAIL (empty datadir)\n");
+        failures++;
+    }
+    ctx.datadir = tmpdir;
+    char bundle[640];
+    snprintf(bundle, sizeof(bundle), "%s/consensus-state-bundle-3309900.sqlite", tmpdir);
+    if (boot_install_bundle_request(tmpdir, bundle) > 0) {
+        if (boot_onion_tor_should_start_early(&ctx)) {
+            printf("FAIL (did not defer for pending install)\n");
+            failures++;
+        }
+        boot_install_bundle_clear(tmpdir);
+        if (!boot_onion_tor_should_start_early(&ctx)) {
+            printf("FAIL (did not resume after clear)\n");
+            failures++;
+        }
+    }
+    if (failures == 0) printf("OK\n");
     remove_tree(tmpdir);
     return failures;
 }
@@ -2802,6 +2847,7 @@ int test_tor(void)
     failures += test_tor_requested_without_start();
     failures += test_tor_stop_when_not_running();
     failures += test_boot_onion_early_skips_only_when_told();
+    failures += test_boot_onion_early_defers_for_pending_install();
 
     /* torrc generation — bootstrap port derivation */
     failures += test_tor_write_torrc_bootstrap_port();
