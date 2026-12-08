@@ -19,6 +19,7 @@
  *
  * Hermetic: temp datadirs only, no child processes, no node boot. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "config/boot_cold_start.h"
 
@@ -76,16 +77,21 @@ static enum cold_start_result fake_run_stage(const struct cold_start_plan *plan,
     return COLD_START_OK; /* success => driver writes the success receipt */
 }
 
-static bool made_tmp(char *dir /* size >= 32 */)
+/* test_mkdtemp writes "<tmproot>/zcl_coldstart_XXXXXX", where tmproot is
+ * ZCL_TEST_TMPROOT or "<cwd>/test-tmp". The receipt path adds
+ * "/coldstart/<stage>.receipt", so the directory buffer is CSD_DIR_CAP
+ * and the receipt buffer is CSD_PATH_CAP. */
+enum { CSD_DIR_CAP = 512, CSD_PATH_CAP = 640 };
+
+static bool made_tmp(char *dir, size_t n)
 {
-    strcpy(dir, "/tmp/zcl_coldstart_XXXXXX");
-    return mkdtemp(dir) != NULL;
+    return test_mkdtemp(dir, n, "zcl_coldstart") != NULL;
 }
 
 /* rm -rf on a small, known coldstart tree (receipts + dir). */
 static void cleanup_tree(const char *datadir)
 {
-    char p[512];
+    char p[CSD_PATH_CAP];
     const enum cold_start_stage prep[] = { COLD_START_STAGE_HEADERS,
                                            COLD_START_STAGE_SEED,
                                            COLD_START_STAGE_BUNDLE };
@@ -125,12 +131,12 @@ static bool check_plan_stage_names_and_params(void)
 /* Scenario (b) checks: receipt write/read round-trip incl. refusals. */
 static bool check_receipt_round_trip(void)
 {
-    char dir[64];
-    bool ok = made_tmp(dir);
+    char dir[CSD_DIR_CAP];
+    bool ok = made_tmp(dir, sizeof dir);
     if (ok) {
         ok &= cold_start_receipt_write(dir, COLD_START_STAGE_HEADERS,
                                        "/home/.zclassic", false, NULL);
-        char rpath[512], tmp[600];
+        char rpath[CSD_PATH_CAP], tmp[CSD_PATH_CAP + 8];
         ok &= cold_start_receipt_path(dir, COLD_START_STAGE_HEADERS, rpath,
                                       sizeof(rpath)) > 0;
         /* The receipt exists; the temp file does NOT (atomic rename). */
@@ -168,7 +174,7 @@ static bool check_receipt_round_trip(void)
                           "the canonical lane";
         ok &= cold_start_receipt_write(dir, COLD_START_STAGE_SEED,
                                        "/seed.snap", true, why);
-        char seedr[512];
+        char seedr[CSD_PATH_CAP];
         ok &= cold_start_receipt_path(dir, COLD_START_STAGE_SEED, seedr,
                                       sizeof(seedr)) > 0;
         ok &= file_contains(seedr, "outcome=refused\n");
@@ -191,8 +197,8 @@ static bool check_receipt_round_trip(void)
 /* Scenario (c) checks: plan_next resume decision from receipts. */
 static bool check_plan_next_resume_decision(void)
 {
-    char dir[64];
-    bool ok = made_tmp(dir);
+    char dir[CSD_DIR_CAP];
+    bool ok = made_tmp(dir, sizeof dir);
     if (ok) {
         struct cold_start_plan plan = {
             .datadir = dir, .header_source = "/src",
@@ -221,8 +227,8 @@ static bool check_plan_next_resume_decision(void)
 /* Scenario (d) checks: drive order, bundle skip, resume after kill. */
 static bool check_drive_order_and_resume_after_kill(void)
 {
-    char dir[64];
-    bool ok = made_tmp(dir);
+    char dir[CSD_DIR_CAP];
+    bool ok = made_tmp(dir, sizeof dir);
     if (ok) {
         struct cold_start_plan plan = {
             .datadir = dir, .header_source = "/src",
@@ -248,7 +254,7 @@ static bool check_drive_order_and_resume_after_kill(void)
 
         /* Simulate a KILL after stage 1: keep only the HEADERS receipt,
          * remove the SEED receipt as if the process died mid-seed. */
-        char seedr[512];
+        char seedr[CSD_PATH_CAP];
         ok &= cold_start_receipt_path(dir, COLD_START_STAGE_SEED, seedr,
                                       sizeof(seedr)) > 0;
         unlink(seedr);
@@ -279,8 +285,8 @@ static bool check_drive_order_and_resume_after_kill(void)
 /* Scenario (e) checks: transient failure halts without a receipt. */
 static bool check_drive_transient_failure_halt(void)
 {
-    char dir[64];
-    bool ok = made_tmp(dir);
+    char dir[CSD_DIR_CAP];
+    bool ok = made_tmp(dir, sizeof dir);
     if (ok) {
         struct cold_start_plan plan = {
             .datadir = dir, .header_source = "/src",
@@ -327,8 +333,8 @@ static bool check_drive_transient_failure_halt(void)
 /* Scenario (f) checks: refusal receipt is sticky + re-armed on change. */
 static bool check_drive_sticky_refusal(void)
 {
-    char dir[64];
-    bool ok = made_tmp(dir);
+    char dir[CSD_DIR_CAP];
+    bool ok = made_tmp(dir, sizeof dir);
     if (ok) {
         struct cold_start_plan plan = {
             .datadir = dir, .header_source = "/src",

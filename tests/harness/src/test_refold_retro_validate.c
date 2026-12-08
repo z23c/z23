@@ -16,6 +16,7 @@
  */
 
 #define _GNU_SOURCE
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "chain/checkpoints.h"

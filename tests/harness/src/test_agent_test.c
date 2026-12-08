@@ -21,22 +21,32 @@
  *     found path is exercised directly, exit code + JSON schema checked)
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "controllers/agent_test_controller.h"
 #include "json/json.h"
 #include "platform/os_proc.h"
+#include "platform/time_compat.h"
 #include "util/spawn.h"
 
 #include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
+/* UCRT spells the mode update _chmod. POSIX keeps chmod. */
+#if defined(_WIN32)
+#include <io.h>
+#define chmod(path, mode) _chmod((path), (mode))
+#endif
 
 #define AT_CHECK(name, expr) do { \
     printf("%s... ", (name)); \
@@ -263,8 +273,12 @@ static int test_at_rpc_launch_and_poll(void)
         const char *state = res ? json_get_str(json_get(res, "state")) : "";
         if (strcmp(state, "done") == 0) { saw_done = true; break; }
         json_free(&dump);
+#if defined(_WIN32)
+        platform_sleep_ms(20); /* real-clock: pre-existing bounded poll loop, seeded when check_no_real_clock_test_deadline.sh was introduced */
+#else
         struct timespec ts = { 0, 20 * 1000 * 1000 };
         nanosleep(&ts, NULL); /* real-clock: pre-existing bounded poll loop, seeded when check_no_real_clock_test_deadline.sh was introduced */
+#endif
     }
     AT_CHECK("poll observed state==done within budget", saw_done);
     if (saw_done) {
@@ -456,6 +470,11 @@ static int test_at_dumper_refusals(void)
     return failures;
 }
 
+/* The queued-write refusal runs in a child so RLIMIT_FSIZE can fail the
+ * status write without killing this process. UCRT has no fork and no
+ * RLIMIT_FSIZE, so that child stays on POSIX. The assertions below are
+ * unchanged on Linux. */
+#if !defined(_WIN32)
 static bool at_queued_write_fixture(const char *path, const char *text)
 {
     FILE *f = fopen(path, "w");
@@ -547,6 +566,7 @@ static int test_at_queued_write_refusals(void)
     AT_CHECK("queued refusal fixture cleanup", test_rm_rf_recursive(work) == 0);
     return failures;
 }
+#endif
 
 int test_agent_test(void)
 {
@@ -557,7 +577,9 @@ int test_agent_test(void)
     failures += test_at_real_script_scenario_not_found();
     failures += test_at_real_group_selector();
     failures += test_at_dumper_refusals();
+#if !defined(_WIN32)
     failures += test_at_queued_write_refusals();
+#endif
     printf("[test_agent_test] %d failure(s)\n", failures);
     return failures;
 }

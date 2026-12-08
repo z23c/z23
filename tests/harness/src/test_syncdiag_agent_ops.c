@@ -15,6 +15,7 @@
  * turn and reports one OK/FAIL line per scenario.
  */
 
+#include "test/windows_compat.h"
 #include "test/syncdiag_rpc_fixture.h"
 #include "test/test_syncdiag_agent_ops_priv.h"
 
@@ -42,14 +43,13 @@ static void sd_agent_ops_ctx_free(struct sd_agent_ops_ctx *ctx)
  * torn down once the last dependent scenario (agentliveness, which also
  * reads background_quality_status) has run — matching the lifetime the
  * original single function gave it. */
-static bool sd_quality_fixture_setup(struct sd_quality_fixture *fx)
+static bool sd_quality_fixture_setup(struct sd_quality_fixture *fx,
+                                     char *root, size_t root_n)
 {
     const char *old_quality_env = getenv("ZCL_QUALITY_STATE_DIR");
     fx->env_was_set = old_quality_env != NULL;
     bool env_saved = true;
-    memcpy(fx->tmp, "/tmp/zcl_quality_rpc_XXXXXX",
-          sizeof "/tmp/zcl_quality_rpc_XXXXXX");
-    fx->root = mkdtemp(fx->tmp);
+    fx->root = test_mkdtemp(root, root_n, "zcl_quality_rpc");
     fx->ok = fx->root != NULL;
     if (fx->env_was_set) {
         int n = snprintf(fx->env_buf, sizeof fx->env_buf, "%s",
@@ -99,7 +99,7 @@ static void sd_quality_fixture_teardown(const struct sd_quality_fixture *fx)
     if (fx->ok) {
         unlink(fx->fuzz_file);
         rmdir(fx->status_dir);
-        rmdir(fx->tmp);
+        rmdir(fx->root);
     }
 }
 
@@ -146,8 +146,10 @@ int syncdiag_cases_agent_ops(void)
               sd_lanes_scenario(&ctx), &failures);
 
     struct sd_quality_fixture fx;
+    char quality_root[512];
     memset(&fx, 0, sizeof fx);
-    bool fixture_ok = sd_quality_fixture_setup(&fx);
+    bool fixture_ok = sd_quality_fixture_setup(&fx, quality_root,
+                                               sizeof quality_root);
 
     sd_report("api: agentbuild reports loop, indexing, benchmark, cache, "
               "history, and background-quality sections... ",

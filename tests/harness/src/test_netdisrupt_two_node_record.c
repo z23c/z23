@@ -2,6 +2,7 @@
  *
  * Drives zcl_netdisrupt_two_node_record against a stand-in drill. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "netdisrupt_two_node_record.h"
@@ -12,6 +13,14 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* UCRT spells these _dup, _dup2 and _chmod. POSIX keeps the unsuffixed calls. */
+#if defined(_WIN32)
+#include <io.h>
+#define dup(fd) _dup(fd)
+#define dup2(from, to) _dup2((from), (to))
+#define chmod(path, mode) _chmod((path), (mode))
+#endif
 
 static int ndt_capture(const char *repo, const char *drill, const char *hist,
                        const char *log, char *got, size_t cap, int *rc)

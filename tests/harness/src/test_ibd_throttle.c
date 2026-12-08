@@ -7,6 +7,7 @@
  * rate 10000/s) so blocking tests finish in well under a second.
  */
 
+#include "test/windows_compat.h"
 #include "platform/time_compat.h"
 #include "platform/barrier.h"
 #include "test/test_core.h"
