@@ -61,15 +61,9 @@ static bool walk_nt_functions(walk_nt_create_file_fn *create_file,
     return true;
 }
 
-static bool walk_utf8_root(const char *path, wchar_t out[32768])
+static bool walk_utf8_prefix(const wchar_t *plain, int count,
+                             wchar_t out[32768])
 {
-    if (!path || !path[0]) return false;
-    wchar_t plain[32768];
-    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                                    plain, 32768);
-    if (count <= 0) return false;
-    for (int i = 0; i < count - 1; ++i)
-        if (plain[i] == L'/') plain[i] = L'\\';
     if (wcsncmp(plain, L"\\\\?\\", 4) == 0) {
         wmemcpy(out, plain, (size_t)count);
         return true;
@@ -88,6 +82,18 @@ static bool walk_utf8_root(const char *path, wchar_t out[32768])
     }
     wmemcpy(out, plain, (size_t)count);
     return true;
+}
+
+static bool walk_utf8_root(const char *path, wchar_t out[32768])
+{
+    if (!path || !path[0]) return false;
+    wchar_t plain[32768];
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                    plain, 32768);
+    if (count <= 0) return false;
+    for (int i = 0; i < count - 1; ++i)
+        if (plain[i] == L'/') plain[i] = L'\\';
+    return walk_utf8_prefix(plain, count, out);
 }
 
 static HANDLE walk_open_child(HANDLE parent, const char *name,
@@ -172,6 +178,28 @@ static void walk_names_sort(char **names, size_t count)
         qsort(names, count, sizeof(*names), walk_name_compare);
 }
 
+static bool walk_windows_dot(const wchar_t *name, int chars)
+{
+    return (chars == 1 && name[0] == L'.') ||
+        (chars == 2 && name[0] == L'.' && name[1] == L'.');
+}
+
+static bool walk_windows_batch(unsigned char *buffer, char ***names,
+                               size_t *count)
+{
+    FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer;
+    for (;;) {
+        int chars = (int)(entry->FileNameLength / sizeof(wchar_t));
+        if (!walk_windows_dot(entry->FileName, chars) &&
+            !walk_append_name(names, count, entry->FileName, chars))
+            return false;
+        if (!entry->NextEntryOffset) break;
+        entry = (FILE_ID_BOTH_DIR_INFO *)
+            ((unsigned char *)entry + entry->NextEntryOffset);
+    }
+    return true;
+}
+
 static bool walk_windows_names(HANDLE directory,
     walk_nt_query_directory_file_fn query_directory, char ***names, size_t *count)
 {
@@ -185,21 +213,7 @@ static bool walk_windows_names(HANDLE directory,
         restart = false;
         if ((ULONG)result == 0x80000006u) break;
         if (result < 0 || status.Information == 0) { ok = false; break; }
-        FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer;
-        for (;;) {
-            int chars = (int)(entry->FileNameLength / sizeof(wchar_t));
-            bool dot = (chars == 1 && entry->FileName[0] == L'.') ||
-                (chars == 2 && entry->FileName[0] == L'.' &&
-                 entry->FileName[1] == L'.');
-            if (!dot && !walk_append_name(names, count, entry->FileName, chars)) {
-                ok = false;
-                break;
-            }
-            if (!entry->NextEntryOffset) break;
-            entry = (FILE_ID_BOTH_DIR_INFO *)
-                ((unsigned char *)entry + entry->NextEntryOffset);
-        }
-        if (!ok) break;
+        if (!walk_windows_batch(buffer, names, count)) { ok = false; break; }
     }
     return ok;
 }
@@ -448,6 +462,22 @@ bool vcs_walk_tracked(const char *repo_root, vcs_walk_cb cb, void *user)
 #endif
 }
 
+static bool blob_hash_bytes(struct platform_positioned_file *file,
+                            uint64_t size, struct sha3_256_ctx *ctx)
+{
+    unsigned char buf[65536];
+    uint64_t offset = 0;
+    while (offset < size) {
+        size_t want = size - offset > sizeof(buf)
+                          ? sizeof(buf) : (size_t)(size - offset);
+        int64_t r = platform_positioned_file_read(file, buf, want, offset);
+        if (r <= 0) return false;
+        sha3_256_write(ctx, buf, (size_t)r);
+        offset += (uint64_t)r;
+    }
+    return offset == size;
+}
+
 bool vcs_blob_hash_file(const char *repo_root, const char *relpath,
                         uint8_t out[32])
 {
@@ -467,20 +497,7 @@ bool vcs_blob_hash_file(const char *repo_root, const char *relpath,
     sha3_256_init(&ctx);
     sha3_256_write(&ctx, &tag, 1);
 
-    unsigned char buf[65536];
-    uint64_t offset = 0;
-    bool ok = true;
-    while (offset < before.size) {
-        size_t want = before.size - offset > sizeof(buf)
-                          ? sizeof(buf) : (size_t)(before.size - offset);
-        int64_t r = platform_positioned_file_read(&file, buf, want, offset);
-        if (r <= 0) { ok = false; break; }
-        if (r == 0)
-            break;
-        sha3_256_write(&ctx, buf, (size_t)r);
-        offset += (uint64_t)r;
-    }
-    ok = ok && offset == before.size &&
+    bool ok = blob_hash_bytes(&file, before.size, &ctx) &&
          platform_positioned_file_snapshot(&file, &after) &&
          blob_snapshot_same(&before, &after);
     platform_positioned_file_close(&file);

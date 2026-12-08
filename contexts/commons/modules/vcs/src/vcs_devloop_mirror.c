@@ -45,21 +45,31 @@ static bool mirror_receipt_oid_padding_clear(
     return true;
 }
 
+static bool mirror_receipt_roots_set(
+    const struct vcs_devloop_mirror_receipt *receipt)
+{
+    return zcl_bytes_any_set(receipt->job_root, 32) &&
+        zcl_bytes_any_set(receipt->vcs_commit_root, 32) &&
+        zcl_bytes_any_set(receipt->source_identity_sha256, 32) &&
+        zcl_bytes_any_set(receipt->proof_receipt_root, 32) &&
+        zcl_bytes_any_set(receipt->release_root, 32) &&
+        zcl_bytes_any_set(receipt->workspace_root, 32) &&
+        zcl_bytes_any_set(receipt->provider_record_root, 32);
+}
+
+static bool mirror_receipt_oid_len_rejected(uint8_t git_oid_len)
+{
+    return git_oid_len != 0 && git_oid_len != 20 && git_oid_len != 32;
+}
+
 static bool mirror_receipt_serialize(
     const struct vcs_devloop_mirror_receipt *receipt,
     uint8_t wire[VCS_DEVLOOP_MIRROR_WIRE_BYTES])
 {
     if (!receipt || !wire ||
         receipt->version != VCS_DEVLOOP_MIRROR_RECEIPT_VERSION ||
-        !zcl_bytes_any_set(receipt->job_root, 32) ||
-        !zcl_bytes_any_set(receipt->vcs_commit_root, 32) ||
-        !zcl_bytes_any_set(receipt->source_identity_sha256, 32) ||
-        !zcl_bytes_any_set(receipt->proof_receipt_root, 32) ||
-        !zcl_bytes_any_set(receipt->release_root, 32) ||
-        !zcl_bytes_any_set(receipt->workspace_root, 32) ||
-        !zcl_bytes_any_set(receipt->provider_record_root, 32) ||
-        (receipt->git_oid_len != 0 && receipt->git_oid_len != 20 &&
-         receipt->git_oid_len != 32) ||
+        !mirror_receipt_roots_set(receipt) ||
+        mirror_receipt_oid_len_rejected(receipt->git_oid_len) ||
         !mirror_receipt_oid_padding_clear(receipt))
         return false;
     size_t off = 0;

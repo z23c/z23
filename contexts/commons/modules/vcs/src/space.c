@@ -158,6 +158,45 @@ enum vcs_space_result vcs_service_descriptor_encode(
   return *wire_len == needed ? VCS_SPACE_OK : VCS_SPACE_ERR_SIZE;
 }
 
+static enum vcs_space_result service_decode_preamble(
+    struct vcs_service_descriptor_v1 *out, const uint8_t *wire,
+    size_t wire_len, size_t *off)
+{
+  if (wire_len < 45u || wire_len > VCS_SERVICE_DESCRIPTOR_WIRE_MAX)
+    return VCS_SPACE_ERR_SIZE;
+  if (memcmp(wire, service_magic, sizeof(service_magic)) != 0)
+    return VCS_SPACE_ERR_MAGIC;
+  *off = sizeof(service_magic);
+  out->schema_version = zcl_read_u16_le(wire + *off);
+  *off += 2;
+  memcpy(out->protocol_root, wire + *off, 32);
+  *off += 32;
+  out->read_verbs = wire[(*off)++];
+  out->object_count = wire[(*off)++];
+  return VCS_SPACE_OK;
+}
+
+/* exact: the roots must end the wire. Otherwise one byte must remain after them. */
+static enum vcs_space_result service_root_bound(uint8_t count,
+                                                uint8_t maximum, size_t off,
+                                                size_t wire_len, bool exact)
+{
+  size_t end = off + (size_t)count * 32u;
+  bool bad = exact ? end != wire_len : end + 1u > wire_len;
+  if (count > maximum || bad)
+    return count > maximum ? VCS_SPACE_ERR_LIMIT : VCS_SPACE_ERR_SIZE;
+  return VCS_SPACE_OK;
+}
+
+static void service_copy_roots(uint8_t roots[][32], uint8_t count,
+                               const uint8_t *wire, size_t *off)
+{
+  for (size_t i = 0; i < count; i++) {
+    memcpy(roots[i], wire + *off, 32);
+    *off += 32;
+  }
+}
+
 enum vcs_space_result vcs_service_descriptor_decode(
     struct vcs_service_descriptor_v1 *out, const uint8_t *wire,
     size_t wire_len)
@@ -165,41 +204,29 @@ enum vcs_space_result vcs_service_descriptor_decode(
   if (!out || !wire)
     return VCS_SPACE_ERR_NULL;
   memset(out, 0, sizeof(*out));
-  if (wire_len < 45u || wire_len > VCS_SERVICE_DESCRIPTOR_WIRE_MAX)
-    return VCS_SPACE_ERR_SIZE;
-  if (memcmp(wire, service_magic, sizeof(service_magic)) != 0)
-    return VCS_SPACE_ERR_MAGIC;
-  size_t off = sizeof(service_magic);
-  out->schema_version = zcl_read_u16_le(wire + off);
-  off += 2;
-  memcpy(out->protocol_root, wire + off, 32);
-  off += 32;
-  out->read_verbs = wire[off++];
-  out->object_count = wire[off++];
-  if (out->object_count > VCS_SERVICE_OBJECT_MAX ||
-      off + (size_t)out->object_count * 32u + 1u > wire_len) {
-    enum vcs_space_result error =
-        out->object_count > VCS_SERVICE_OBJECT_MAX
-            ? VCS_SPACE_ERR_LIMIT : VCS_SPACE_ERR_SIZE;
+  size_t off = 0;
+  enum vcs_space_result checked =
+      service_decode_preamble(out, wire, wire_len, &off);
+  if (checked != VCS_SPACE_OK)
+    return checked;
+  checked = service_root_bound(out->object_count, VCS_SERVICE_OBJECT_MAX,
+                               off, wire_len, false);
+  if (checked != VCS_SPACE_OK) {
     memset(out, 0, sizeof(*out));
-    return error;
+    return checked;
   }
-  for (size_t i = 0; i < out->object_count; i++) {
-    memcpy(out->object_roots[i], wire + off, 32);
-    off += 32;
-  }
+  service_copy_roots(out->object_roots, out->object_count, wire, &off);
   out->capability_count = wire[off++];
-  if (out->capability_count > VCS_SERVICE_CAPABILITY_MAX ||
-      off + (size_t)out->capability_count * 32u != wire_len) {
+  checked = service_root_bound(out->capability_count,
+                               VCS_SERVICE_CAPABILITY_MAX, off, wire_len,
+                               true);
+  if (checked != VCS_SPACE_OK) {
     memset(out, 0, sizeof(*out));
-    return out->capability_count > VCS_SERVICE_CAPABILITY_MAX
-               ? VCS_SPACE_ERR_LIMIT : VCS_SPACE_ERR_SIZE;
+    return checked;
   }
-  for (size_t i = 0; i < out->capability_count; i++) {
-    memcpy(out->capability_roots[i], wire + off, 32);
-    off += 32;
-  }
-  enum vcs_space_result checked = vcs_service_descriptor_validate(out);
+  service_copy_roots(out->capability_roots, out->capability_count, wire,
+                     &off);
+  checked = vcs_service_descriptor_validate(out);
   if (checked != VCS_SPACE_OK)
     memset(out, 0, sizeof(*out));
   return checked;

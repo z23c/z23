@@ -6,6 +6,22 @@
 
 /* ---------- IPv4 --------------------------------------------------- */
 
+static int parse_v4_octet(const char *s, size_t len, size_t *i, unsigned *v_out) {
+  unsigned v = 0;
+  size_t digits = 0;
+  size_t start = *i;
+  while (*i < len && s[*i] >= '0' && s[*i] <= '9') {
+    v = v * 10 + (unsigned)(s[*i] - '0');
+    if (v > 255) return 0;
+    (*i)++;
+    digits++;
+  }
+  if (digits == 0 || digits > 3) return 0;
+  if (digits > 1 && s[start] == '0') return 0; /* leading zero */
+  *v_out = v;
+  return 1;
+}
+
 static int parse_v4_impl(const char *s, size_t len, zcidr_v4 *out,
                          size_t *consumed) {
   size_t i = 0;
@@ -13,15 +29,7 @@ static int parse_v4_impl(const char *s, size_t len, zcidr_v4 *out,
   zcidr_v4 r;
   for (part = 0; part < 4; part++) {
     unsigned v = 0;
-    size_t digits = 0;
-    while (i < len && s[i] >= '0' && s[i] <= '9') {
-      v = v * 10 + (unsigned)(s[i] - '0');
-      if (v > 255) return 0;
-      i++;
-      digits++;
-    }
-    if (digits == 0 || digits > 3) return 0;
-    if (digits > 1 && s[i - digits] == '0') return 0; /* leading zero */
+    if (!parse_v4_octet(s, len, &i, &v)) return 0;
     r.b[part] = (uint8_t)v;
     if (part < 3) {
       if (i >= len || s[i] != '.') return 0;
@@ -156,36 +164,48 @@ static int parse_prefix(const char *s, size_t len, unsigned max,
   return 1;
 }
 
-int zcidr_parse(const char *s, size_t len, zcidr *out) {
+static int find_one_slash(const char *s, size_t len, const char **slash_out) {
   const char *slash = NULL;
   size_t i;
+  for (i = 0; i < len; i++) {
+    if (s[i] != '/') continue;
+    if (slash) return 0;
+    slash = s + i;
+  }
+  *slash_out = slash;
+  return 1;
+}
+
+static int parse_address(const char *s, size_t alen, zcidr *r) {
+  if (alen == 0) return 0;
+  if (parse_v4_impl(s, alen, &r->v4, NULL)) {
+    r->is_v6 = 0;
+    return 1;
+  }
+  if (zcidr_parse_v6(s, alen, &r->v6)) {
+    r->is_v6 = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int apply_prefix(const char *s, size_t len, const char *slash, zcidr *r) {
+  if (!slash) return 1;
+  unsigned max = r->is_v6 ? 128u : 32u;
+  if (!parse_prefix(slash + 1, len - (size_t)(slash - s) - 1, max, &r->prefix))
+    return 0;
+  r->has_prefix = 1;
+  return 1;
+}
+
+int zcidr_parse(const char *s, size_t len, zcidr *out) {
+  const char *slash = NULL;
   zcidr r;
   if (!s || !out || len == 0) return 0;
-  for (i = 0; i < len; i++) {
-    if (s[i] == '/') {
-      if (slash) return 0;
-      slash = s + i;
-    }
-  }
+  if (!find_one_slash(s, len, &slash)) return 0;
   memset(&r, 0, sizeof r);
-  {
-    size_t alen = slash ? (size_t)(slash - s) : len;
-    if (alen == 0) return 0;
-    if (parse_v4_impl(s, alen, &r.v4, NULL)) {
-      r.is_v6 = 0;
-    } else if (zcidr_parse_v6(s, alen, &r.v6)) {
-      r.is_v6 = 1;
-    } else {
-      return 0;
-    }
-  }
-  if (slash) {
-    unsigned max = r.is_v6 ? 128u : 32u;
-    if (!parse_prefix(slash + 1, len - (size_t)(slash - s) - 1, max,
-                      &r.prefix))
-      return 0;
-    r.has_prefix = 1;
-  }
+  if (!parse_address(s, slash ? (size_t)(slash - s) : len, &r)) return 0;
+  if (!apply_prefix(s, len, slash, &r)) return 0;
   *out = r;
   return 1;
 }
@@ -300,6 +320,40 @@ size_t zcidr_format_v4(const zcidr_v4 *a, char *out, size_t cap) {
   return fmt_done(&f);
 }
 
+/* Left-most longest run of zero groups. Runs shorter than 2 do not compress. */
+static void v6_zero_run(const uint16_t g[8], int *best_start, int *best_len) {
+  int i;
+  *best_start = -1;
+  *best_len = 0;
+  for (i = 0; i < 8;) {
+    if (g[i] == 0) {
+      int j = i;
+      while (j < 8 && g[j] == 0) j++;
+      if (j - i > *best_len) {
+        *best_start = i;
+        *best_len = j - i;
+      }
+      i = j;
+    } else {
+      i++;
+    }
+  }
+  if (*best_len < 2) *best_start = -1;
+}
+
+static void v6_emit(fmtr *f, const uint16_t g[8], int best_start, int best_len) {
+  int i;
+  for (i = 0; i < 8; i++) {
+    if (i == best_start) {
+      emit(f, "::");
+      i += best_len - 1;
+      continue;
+    }
+    if (i > 0 && i != best_start + best_len) emit(f, ":");
+    emit_hex(f, g[i]);
+  }
+}
+
 size_t zcidr_format_v6(const zcidr_v6 *a, char *out, size_t cap) {
   uint16_t g[8];
   int i;
@@ -310,30 +364,8 @@ size_t zcidr_format_v6(const zcidr_v6 *a, char *out, size_t cap) {
     return 0;
   }
   for (i = 0; i < 8; i++) g[i] = (uint16_t)((a->b[i * 2] << 8) | a->b[i * 2 + 1]);
-  /* find the left-most longest run of zero groups (length >= 2) */
-  for (i = 0; i < 8;) {
-    if (g[i] == 0) {
-      int j = i;
-      while (j < 8 && g[j] == 0) j++;
-      if (j - i > best_len) {
-        best_start = i;
-        best_len = j - i;
-      }
-      i = j;
-    } else {
-      i++;
-    }
-  }
-  if (best_len < 2) best_start = -1;
-  for (i = 0; i < 8; i++) {
-    if (i == best_start) {
-      emit(&f, "::");
-      i += best_len - 1;
-      continue;
-    }
-    if (i > 0 && i != best_start + best_len) emit(&f, ":");
-    emit_hex(&f, g[i]);
-  }
+  v6_zero_run(g, &best_start, &best_len);
+  v6_emit(&f, g, best_start, best_len);
   return fmt_done(&f);
 }
 
