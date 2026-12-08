@@ -248,6 +248,7 @@ static bool rest_public_read(const char *path)
         "/api/v1/health", "/api/v1/mempool", "/api/v1/peers",
         "/api/v1/commands", "/api/v1/board/posts", "/api/v1/board/status",
         "/api/v1/work", "/api/v1/wiki", "/api/v1/contrib/badge.svg",
+        "/api/v1/contrib/missions",
         RPC_HTTP_REST_EVENTS,
     };
     static const char *const detail[] = {

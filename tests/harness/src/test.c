@@ -2436,6 +2436,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     { extern int test_agent_rest_contrib_sse(void); *failures += test_agent_rest_contrib_sse(); }
     { extern int test_agent_rest_contrib_stats(void); *failures += test_agent_rest_contrib_stats(); }
     { extern int test_agent_rest_contrib_badge(void); *failures += test_agent_rest_contrib_badge(); }
+    { extern int test_agent_rest_contrib_missions(void); *failures += test_agent_rest_contrib_missions(); }
     *failures += test_disk_block_io();
     *failures += test_msg_handlers();
     *failures += test_process_headers_adversarial();
