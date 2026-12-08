@@ -9,6 +9,7 @@
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #include "platform/os_sandbox.h"
+#include "platform/time_compat.h"
 #include "util/thread_liveness.h"
 #include "util/thread_registry.h"
 #include "util/time_authority.h"
@@ -39,6 +40,8 @@ struct entry {
 
 static struct entry    g_entries[HEALTH_REGISTRY_CAP];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_wake_cond = PTHREAD_COND_INITIALIZER;
 
 static _Atomic bool    g_running = false;
 static _Atomic bool    g_started = false;
@@ -58,7 +61,10 @@ static _Atomic uint64_t g_sweep_count = 0;
 void health_set_check_interval_ms(int ms)
 {
     if (ms < 1) ms = 1;
+    pthread_mutex_lock(&g_wake_mu);
     atomic_store(&g_check_interval_ms, ms);
+    pthread_cond_broadcast(&g_wake_cond);
+    pthread_mutex_unlock(&g_wake_mu);
 }
 
 static size_t name_sequence_width(unsigned char lead)
@@ -307,11 +313,19 @@ static void *sweeper_thread(void *arg)
         thread_liveness_beat(&g_sweep_child,
                              (int64_t)atomic_fetch_add(&g_sweep_count, 1) + 1);
         int interval_ms = atomic_load(&g_check_interval_ms);
-        struct timespec ts = {
-            .tv_sec  = interval_ms / 1000,
-            .tv_nsec = (long)(interval_ms % 1000) * 1000000L,
-        };
-        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&g_wake_mu);
+        if (atomic_load(&g_running)) {
+            struct timespec deadline;
+            platform_time_realtime_timespec(&deadline);
+            deadline.tv_sec += interval_ms / 1000;
+            deadline.tv_nsec += (long)(interval_ms % 1000) * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec += 1;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            (void)pthread_cond_timedwait(&g_wake_cond, &g_wake_mu, &deadline);
+        }
+        pthread_mutex_unlock(&g_wake_mu);
     }
     /* Abnormal-exit signal for the supervisor's die-vs-stall decision. A
      * graceful stop marks the child complete first, so this is ignored there. */
@@ -356,7 +370,10 @@ void health_stop(void)
     if (!atomic_compare_exchange_strong(&g_started, &expected, false))
         return; /* not running */
     thread_liveness_stop_begin(&g_sweep_child);   /* no more auto-restart */
+    pthread_mutex_lock(&g_wake_mu);
     atomic_store(&g_running, false);              /* signal the loop to exit */
+    pthread_cond_broadcast(&g_wake_cond);
+    pthread_mutex_unlock(&g_wake_mu);
     thread_liveness_stop_finish(&g_sweep_child);  /* join current tid + retire */
 }
 

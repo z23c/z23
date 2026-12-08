@@ -707,6 +707,24 @@ static int heartbeat_normalized_names(void)
     return failures;
 }
 
+static int test_heartbeat_stop_wakes_immediately(void)
+{
+    int failures = 0;
+    TEST("heartbeat: health_stop wakes sweeper without waiting out interval") {
+        health_reset_for_test();
+        health_set_check_interval_ms(10000);
+        HEALTH_ASSERT(health_start());
+        HEALTH_ASSERT(sleep_ms(20));
+        int64_t t0 = monotonic_us();
+        health_stop();
+        int64_t elapsed_us = monotonic_us() - t0;
+        HEALTH_ASSERT(elapsed_us < 1000000);
+        health_reset_for_test();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_heartbeat(void)
 {
     int failures = 0;
@@ -721,5 +739,6 @@ int test_heartbeat(void)
     failures += test_heartbeat_resets_freshness();
     failures += test_heartbeat_edge_triggered_stall();
     failures += test_heartbeat_periodic_tick();
+    failures += test_heartbeat_stop_wakes_immediately();
     return failures;
 }
