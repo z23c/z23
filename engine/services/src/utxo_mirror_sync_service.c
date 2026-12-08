@@ -655,17 +655,20 @@ static int mirror_writer_open(struct mirror_writer *w, const char *path)
         LOG_RETURN(UTXO_MIRROR_REBUILD_ERROR, "utxo_mirror",
                    "rebuild: private node.db writer open failed");
     sqlite3_busy_timeout(w->db.db, MIRROR_WRITER_BUSY_MS);
-    /* Transient 128 MiB page cache for the private rebuild writer (freed on
-     * mirror_writer_close()). Without this, node_db_open_existing_runtime()'s
-     * 2 MiB default cache thrashes ~1.34M UTXO + secondary-index inserts for
-     * ~19s under BEGIN IMMEDIATE. */
+    /* Transient 128 MiB page cache + in-memory temp sorter for the private
+     * rebuild writer (freed on mirror_writer_close()). Without this,
+     * node_db_open_existing_runtime()'s 2 MiB default cache thrashes ~1.34M
+     * UTXO + secondary-index inserts under BEGIN IMMEDIATE. */
     (void)node_db_exec(&w->db, "PRAGMA cache_size=-131072;");
+    (void)node_db_exec(&w->db, "PRAGMA temp_store=MEMORY;");
 #ifdef ZCL_TESTING
     if (g_mirror_writer_hook)
         g_mirror_writer_hook(w->db.db, g_mirror_writer_hook_ctx);
 #endif
-    /* Plain transaction — NO ibd_turbo_mode: turbo DROPS the utxos secondary
-     * indexes the explorer relies on. */
+    /* Plain transaction — secondary indexes on utxos are dropped AFTER
+     * DELETE FROM utxos and recreated BEFORE COMMIT inside this same atomic
+     * WAL transaction so readers never observe missing indexes and any
+     * rollback restores them atomically. */
     if (sqlite3_prepare_v2(w->db.db,
             "INSERT OR REPLACE INTO utxos"
             "(txid,vout,value,script,script_type,"
@@ -716,6 +719,8 @@ static int64_t mirror_rebuild_stage(struct mirror_writer *w,
     st->written = 0;
     bool ok = node_db_exec(&w->db, "DELETE FROM utxos");
     if (ok)
+        ok = node_db_set_utxo_secondary_indexes(&w->db, false);
+    if (ok)
         ok = mirror_rebuild_scan(&w->db, src->db, src->sel, stop, &st->uc,
                                  &st->src_sha, &st->written, &stopped);
     bool closed = mirror_source_close(src);
@@ -737,6 +742,12 @@ static int mirror_rebuild_persist(struct node_db *ndb, struct mirror_stage *st,
     int verdict = mirror_rebuild_verified(ndb, &st->src_sha, expected_count);
     if (verdict != 0)
         return verdict;
+    if (!node_db_set_utxo_secondary_indexes(ndb, true)) {
+        LOG_WARN("utxo_mirror",
+                 "rebuild: recreating utxos secondary indexes failed at frontier=%d",
+                 frontier);
+        return UTXO_MIRROR_REBUILD_ERROR;
+    }
     /* Height-stamp the freshly rebuilt checkpoint: `frontier` is an exact
      * covering height, letting utxo_mirror_delta_apply take over incrementally. */
     if (!utxo_commitment_save_checkpoint_at_height(ndb->db, &st->uc, frontier)) {
@@ -1375,38 +1386,6 @@ static void *utxo_mirror_sync_thread(void *arg)
 }
 
 /* ── Public API ────────────────────────────────────────────── */
-
-void utxo_mirror_sync_init(struct utxo_mirror_sync_service *svc,
-                           struct node_db *ndb)
-{
-    memset(svc, 0, sizeof(*svc));
-    svc->ndb = ndb;
-    atomic_store(&svc->thread_started, false);
-    svc->ready = false;
-    pthread_mutex_init(&svc->ready_mutex, NULL);
-    pthread_cond_init(&svc->ready_cond, NULL);
-    atomic_store(&svc->stop_requested, false);
-    pthread_mutex_init(&svc->job_mutex, NULL);
-    atomic_store(&svc->state, UTXO_MIRROR_SYNC_IDLE);
-    atomic_store(&svc->mirror_health, UTXO_MIRROR_HEALTHY);
-    atomic_store(&svc->quarantine_cause_state, UTXO_MIRROR_CAUSE_UNKNOWN);
-    atomic_store(&svc->rebuilds_run, 0);
-    atomic_store(&svc->delta_passes_run, 0);
-    atomic_store(&svc->delta_rows_changed, 0);
-    atomic_store(&svc->quarantines_total, 0);
-    atomic_store(&svc->rows_written, 0);
-    atomic_store(&svc->last_mirror_height, 0);
-    atomic_store(&svc->last_frontier, 0);
-    atomic_store(&svc->last_pass_unix, 0);
-    atomic_store(&svc->last_error_unix, 0);
-    atomic_store(&svc->last_quarantine_unix, 0);
-
-    int tick = UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS;
-    const char *env = getenv("ZCL_UTXO_MIRROR_TICK_SECONDS");
-    if (env && strspn(env, "+0123456789"))
-        tick = zcl_env_positive_int("ZCL_UTXO_MIRROR_TICK_SECONDS", tick);
-    svc->tick_seconds = tick;
-}
 
 struct zcl_result utxo_mirror_sync_start(struct utxo_mirror_sync_service *svc)
 {

@@ -5,6 +5,8 @@
 #include "services/utxo_mirror_sync_service.h"
 #include "support/log_throttle.h"
 #include "util/log_macros.h"
+#include "util/parse_num.h"
+#include <stdlib.h>
 #include <string.h>
 
 #define MIRROR_REWIND_WINDOW_MS INT64_C(60000)
@@ -113,4 +115,36 @@ int utxo_mirror_rebuild_job_service(struct utxo_mirror_sync_service *svc)
     svc->job.state = UTXO_MIRROR_JOB_DONE;
     pthread_mutex_unlock(&svc->job_mutex);
     return 1;
+}
+
+void utxo_mirror_sync_init(struct utxo_mirror_sync_service *svc,
+                           struct node_db *ndb)
+{
+    memset(svc, 0, sizeof(*svc));
+    svc->ndb = ndb;
+    atomic_store(&svc->thread_started, false);
+    svc->ready = false;
+    pthread_mutex_init(&svc->ready_mutex, NULL);
+    pthread_cond_init(&svc->ready_cond, NULL);
+    atomic_store(&svc->stop_requested, false);
+    pthread_mutex_init(&svc->job_mutex, NULL);
+    atomic_store(&svc->state, UTXO_MIRROR_SYNC_IDLE);
+    atomic_store(&svc->mirror_health, UTXO_MIRROR_HEALTHY);
+    atomic_store(&svc->quarantine_cause_state, UTXO_MIRROR_CAUSE_UNKNOWN);
+    atomic_store(&svc->rebuilds_run, 0);
+    atomic_store(&svc->delta_passes_run, 0);
+    atomic_store(&svc->delta_rows_changed, 0);
+    atomic_store(&svc->quarantines_total, 0);
+    atomic_store(&svc->rows_written, 0);
+    atomic_store(&svc->last_mirror_height, 0);
+    atomic_store(&svc->last_frontier, 0);
+    atomic_store(&svc->last_pass_unix, 0);
+    atomic_store(&svc->last_error_unix, 0);
+    atomic_store(&svc->last_quarantine_unix, 0);
+
+    int tick = UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS;
+    const char *env = getenv("ZCL_UTXO_MIRROR_TICK_SECONDS");
+    if (env && strspn(env, "+0123456789"))
+        tick = zcl_env_positive_int("ZCL_UTXO_MIRROR_TICK_SECONDS", tick);
+    svc->tick_seconds = tick;
 }

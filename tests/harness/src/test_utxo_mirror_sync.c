@@ -2843,6 +2843,23 @@ static void ums_capture_writer_cache_hook(sqlite3 *db, void *ctx)
     sqlite3_finalize(st);
 }
 
+static int ums_count_utxo_secondary_indexes(sqlite3 *db)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='utxos' AND name IN ("
+            "'idx_utxo_address','idx_utxo_value',"
+            "'idx_utxo_height','idx_utxo_height_value')",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    int count = -1;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        count = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return count;
+}
+
 static int ums_test_writer_bulk_cache_size(void)
 {
     int failures = 0;
@@ -2861,6 +2878,17 @@ static int ums_test_writer_bulk_cache_size(void)
     utxo_mirror_sync_test_set_writer_hook(NULL, NULL);
     UMS_CHECK("writer cache: private rebuild writer uses >= 64 MiB transient cache",
               observed_cache <= -65536);
+    UMS_CHECK("writer cache: all 4 utxos secondary indexes intact after rebuild",
+              ums_count_utxo_secondary_indexes(fx.ndb.db) == 4);
+
+    /* A staged tamper fault triggers AFTER DROP INDEX + scan and must roll
+     * back DROP INDEX atomically so all 4 secondary indexes remain intact. */
+    utxo_mirror_sync_test_set_writer_hook(ums_tamper_hook, NULL);
+    UMS_CHECK("writer cache: staged tamper aborts operator rebuild",
+              utxo_mirror_rebuild_now(&fx.svc) < 0);
+    utxo_mirror_sync_test_set_writer_hook(NULL, NULL);
+    UMS_CHECK("writer cache: all 4 utxos secondary indexes restored on rollback",
+              ums_count_utxo_secondary_indexes(fx.ndb.db) == 4);
     ums_fx_close(&fx);
     return failures;
 }

@@ -418,6 +418,13 @@ int node_db_synchronous_level(struct node_db *ndb);
  * either way. */
 bool node_db_normal_mode(struct node_db *ndb);
 
+/* Drop (present=false) or recreate (present=true) ONLY the secondary indexes
+ * on `utxos` (keeping the primary key intact). Intended for use inside a
+ * single atomic BEGIN IMMEDIATE ... COMMIT bulk-rebuild transaction so
+ * rollback restores indexes atomically and concurrent WAL readers never
+ * observe missing indexes. */
+bool node_db_set_utxo_secondary_indexes(struct node_db *ndb, bool present);
+
 /* WAL checkpoint (TRUNCATE, falling back to PASSIVE when a lock refuses the
  * exclusive moment TRUNCATE needs). Call after large bulk operations.
  *

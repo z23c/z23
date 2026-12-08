@@ -2846,7 +2846,7 @@ Z23_FLAG("ZCL_UTXO_LADDER_OBSERVE_ONLY", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_UTXO_MIRROR_MODE", "env_runtime", "-", "-",
           "set by -utxomirror=auto|off: off skips starting the derived UTXO mirror sync service, so node.db carries no explorer mirror of the coin set (default auto starts it); first use engine/composition/src/boot_runtime_sync_services.c:auto")
 Z23_FLAG("ZCL_UTXO_MIRROR_TICK_SECONDS", "env_runtime", "-", "-",
-          "undocumented; first use engine/services/src/utxo_mirror_sync_service.c:auto")
+          "undocumented; first use engine/services/src/utxo_mirror_rewind.c:auto")
 Z23_FLAG("ZCL_VCS_SHA1_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_vcs_sha1_fence.c:auto")
 Z23_FLAG("ZCL_VENDOR_OFFLINE", "env_build", "0", "-",

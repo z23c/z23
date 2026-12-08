@@ -236,6 +236,23 @@ static const char *const DB_CREATE_INDEXES[] = {
         " ON op_returns(is_slp) WHERE is_slp = 1",
 };
 #define NUM_DB_INDEXES (sizeof(DB_DROP_INDEXES) / sizeof(DB_DROP_INDEXES[0]))
+#define NUM_UTXO_SECONDARY_INDEXES 4u
+_Static_assert(NUM_UTXO_SECONDARY_INDEXES <= NUM_DB_INDEXES,
+               "utxo secondary index slice must fit DB_DROP_INDEXES");
+
+bool node_db_set_utxo_secondary_indexes(struct node_db *ndb, bool present)
+{
+    if (!ndb || !ndb->open)
+        return false;
+    const char *const *stmts = present ? DB_CREATE_INDEXES : DB_DROP_INDEXES;
+    const char *tag = present ? "create_utxo_secondary_indexes"
+                              : "drop_utxo_secondary_indexes";
+    for (size_t i = 0; i < NUM_UTXO_SECONDARY_INDEXES; i++) {
+        if (db_exec_checked(ndb->db, stmts[i], tag) != SQLITE_OK)
+            return false;
+    }
+    return true;
+}
 
 bool node_db_drop_indexes(struct node_db *ndb)
 {
