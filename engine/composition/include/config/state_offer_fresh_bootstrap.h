@@ -21,9 +21,15 @@ bool state_offer_fresh_may_arm_without_history(const char *datadir,
                                                struct node_db *ndb,
                                                int32_t bundle_height);
 
-/* Best-effort P2P-discovered header-seed fetch: when bundles/block_index.bin is
- * absent on a fresh node, probe host:port's RLS directory and download a
- * content-verified block_index.bin into <datadir>/bundles/. Non-fatal. */
+/* Best-effort P2P-discovered header-seed fetch. Skips the download (true, no
+ * network I/O) when a seed is already local: the non-empty root
+ * <datadir>/block_index.bin boot_header_seed_import writes after importing
+ * (and consuming) the staged copy, or the staged
+ * <datadir>/bundles/block_index.bin itself. A datadir holding the
+ * consensus-bundle-installed marker is skipped fail-closed (false, no network
+ * I/O): installed state is never re-seeded. Otherwise probe host:port's RLS
+ * directory and download a content-verified block_index.bin into
+ * <datadir>/bundles/. Non-fatal. */
 bool state_offer_fresh_fetch_header_seed(const char *datadir,
                                          const char *host, uint16_t port);
 

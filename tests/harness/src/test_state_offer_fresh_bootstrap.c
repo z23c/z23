@@ -6,6 +6,7 @@
 #include "chain/checkpoints.h"
 #include "models/database.h"
 #include "models/wallet_tx.h"
+#include "net/rom_fetch.h"
 #include "test/test_core.h"
 
 #include <stdio.h>
@@ -38,7 +39,8 @@ static void sofb_rm_tree(const char *dir)
     char p[512];
     const char *files[] = {
         "wallet.dat", "wallet.db", "wallets/wallet.dat", "wallets/wallet.db",
-        "bundles/block_index.bin", BOOT_CONSENSUS_BUNDLE_MARKER_NAME,
+        "bundles/block_index.bin", "block_index.bin",
+        BOOT_CONSENSUS_BUNDLE_MARKER_NAME,
         "node.db", "node.db-wal", "node.db-shm"
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -137,6 +139,59 @@ static void sofb_test_heights_and_guards(const char *dir, int32_t baked_h)
     sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 18034), "marker blocks seed fetch");
 }
 
+/* The 576 MB duplicate-download regression: boot_bundle_fetch lands
+ * bundles/block_index.bin, boot_header_seed_import imports it into the root
+ * <datadir>/block_index.bin and consumes the staged copy, and the fetch used
+ * to re-download the whole artifact because it only looked under bundles/.
+ * The rom_fetch dial counters prove a skip made no network attempt at all;
+ * port 1 on loopback refuses immediately, so a bug that fetches fails fast
+ * and shows up as a dial. */
+static void sofb_test_header_seed_skip(const char *dir, int32_t baked_h)
+{
+    char p[512];
+    snprintf(p, sizeof(p), "%s/block_index.bin", dir);
+
+    /* A 0-byte root is not a seed: the fetch path still runs and dials. */
+    FILE *fp = fopen(p, "wb");
+    sofb_expect(fp != NULL, "create empty root block_index.bin");
+    if (fp)
+        (void)fclose(fp);
+    rom_fetch_dial_count_reset_for_test();
+    sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 1),
+                "empty root block_index.bin does not skip the fetch");
+    sofb_expect(rom_fetch_dial_count_for_test() +
+                rom_fetch_dial_fail_count_for_test() > 0,
+                "empty root block_index.bin still dials the peer");
+
+    /* A non-empty root short-circuits true immediately, with no dial. */
+    sofb_expect(sofb_touch(p), "touch non-empty root block_index.bin");
+    rom_fetch_dial_count_reset_for_test();
+    sofb_expect(state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 1),
+                "non-empty root block_index.bin short-circuits true");
+    sofb_expect(rom_fetch_dial_count_for_test() == 0,
+                "non-empty root skip performs no successful dial");
+    sofb_expect(rom_fetch_dial_fail_count_for_test() == 0,
+                "non-empty root skip performs no failed dial");
+    (void)unlink(p);
+
+    /* Installed state is never re-seeded: the marker skips fail-closed
+     * with no network I/O either. */
+    uint8_t digest[32];
+    memset(digest, 0x42, sizeof(digest));
+    sofb_expect(boot_consensus_bundle_marker_write(dir, baked_h, digest),
+                "write sovereign marker for header-seed skip test");
+    rom_fetch_dial_count_reset_for_test();
+    sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 1),
+                "marker skips the header-seed fetch");
+    sofb_expect(rom_fetch_dial_count_for_test() == 0,
+                "marker skip performs no successful dial");
+    sofb_expect(rom_fetch_dial_fail_count_for_test() == 0,
+                "marker skip performs no failed dial");
+    snprintf(p, sizeof(p), "%s/%s", dir,
+             BOOT_CONSENSUS_BUNDLE_MARKER_NAME);
+    (void)unlink(p);
+}
+
 int test_state_offer_fresh_bootstrap(void)
 {
     g_sofb_fails = 0;
@@ -151,6 +206,7 @@ int test_state_offer_fresh_bootstrap(void)
 
     sofb_test_wallet_files(dir, (int32_t)cp->height);
     sofb_test_node_db_custody(dir, (int32_t)cp->height);
+    sofb_test_header_seed_skip(dir, (int32_t)cp->height);
     sofb_test_heights_and_guards(dir, (int32_t)cp->height);
 
     sofb_rm_tree(dir);

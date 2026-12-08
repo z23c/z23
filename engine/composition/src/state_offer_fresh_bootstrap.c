@@ -76,15 +76,48 @@ bool state_offer_fresh_may_arm_without_history(const char *datadir,
     return state_offer_fresh_wallet_absent(datadir, ndb);
 }
 
+/* The root <datadir>/block_index.bin the header-seed importer writes: a
+ * NON-EMPTY regular file. A 0-byte root is not a seed (a fresh fetch must
+ * still run); neither a directory nor a symlink counts. */
+static bool sofb_root_index_present(const char *datadir)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/block_index.bin", datadir);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return false; // raw-return-ok:path-overflow-fails-closed
+    struct platform_file_metadata md;
+    if (platform_file_metadata_read(path, &md) != PLATFORM_FILE_METADATA_OK)
+        return false; // raw-return-ok:root-index-absent-or-not-regular
+    return md.size > 0;
+}
+
 bool state_offer_fresh_fetch_header_seed(const char *datadir,
                                          const char *host, uint16_t port)
 {
     if (!datadir || !datadir[0] || !host || !host[0] || port == 0)
         return false; // raw-return-ok:invalid-endpoint
-    if (boot_consensus_bundle_marker_exists(datadir))
+    if (boot_consensus_bundle_marker_exists(datadir)) {
+        LOG_INFO(SOFB_SUBSYS,
+                 "consensus bundle already installed; header-seed fetch skipped");
         return false; // raw-return-ok:already-sovereign
-    if (!sofb_file_missing(datadir, "bundles/block_index.bin"))
+    }
+    /* Skip the download when a seed is already local: the root index
+     * boot_header_seed_import wrote after importing (and consuming) the
+     * staged copy, or the staged copy itself. Without the root check a node
+     * that already imported the 576 MB block_index.bin re-downloaded the
+     * whole artifact over RLS a second time. */
+    if (sofb_root_index_present(datadir)) {
+        LOG_INFO(SOFB_SUBSYS,
+                 "root block_index.bin already present; "
+                 "header-seed download skipped");
         return true;
+    }
+    if (!sofb_file_missing(datadir, "bundles/block_index.bin")) {
+        LOG_INFO(SOFB_SUBSYS,
+                 "staged bundles/block_index.bin already present; "
+                 "header-seed download skipped");
+        return true;
+    }
 
     char *body = zcl_malloc(SOFB_DIR_JSON_MAX + 1, "sofb_dir_json");
     if (!body) {
