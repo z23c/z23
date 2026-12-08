@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_sync_bind.c", CAP_FS_READ, "lstat of the repository root and its .git entry before git log. No process spawn.")

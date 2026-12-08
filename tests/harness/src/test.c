@@ -1676,6 +1676,8 @@ static void run_full_suite_consensus_edges(int *failures)
       *failures += test_dev_contrib_qualify(); }
     { extern int test_dev_contrib_verdict_cmd(void);
       *failures += test_dev_contrib_verdict_cmd(); }
+    { extern int test_dev_contrib_sync_cmd(void);
+      *failures += test_dev_contrib_sync_cmd(); }
     { extern int test_dev_platform_shard_01(void);
       extern int test_dev_platform_shard_02(void);
       extern int test_dev_platform_shard_03(void);

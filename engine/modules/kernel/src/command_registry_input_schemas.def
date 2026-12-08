@@ -540,7 +540,22 @@
                    "decision unix time, default now") }, \
     { "dev.fleet.contrib.verdict", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
-                   "validate and render without writing") }
+                   "validate and render without writing") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(repo_root, 1, 4095)), \
+                   "git repository to read") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(ref, 1, 128), \
+                   "git ref, default origin/main") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_commits, 1, 500), \
+                   "maximum commits to scan, default 200") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "private verdicts jsonl path") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "scan and count without writing") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

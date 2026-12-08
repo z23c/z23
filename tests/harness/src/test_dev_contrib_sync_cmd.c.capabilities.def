@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_contrib_sync_cmd.c", CAP_FS_READ|CAP_FS_WRITE, "Builds a temporary git fixture and a private verdicts log, including a symlink, and checks dev.fleet.contrib.sync.")
