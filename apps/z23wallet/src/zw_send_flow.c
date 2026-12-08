@@ -341,6 +341,8 @@ static const struct humane_rule k_humane[] = {
       "confirm, or send a smaller amount." },
     { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0",
       "Your wallet is still catching up with the network. Let it finish syncing, then try sending again." },
+    { "proving\0params_not_initialized\0sapling params\0",
+      "Shielded proving parameters are not loaded on this node yet. Restart the node with Sapling params." },
     { send_amount_errors, "That amount is too small to send. Try a larger amount." },
 };
 

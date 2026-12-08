@@ -1060,6 +1060,15 @@ static void home_shield_create(struct app *a, bool allow_create)
     show_lock_or(a, "Could not prepare shielding.");
 }
 
+static void open_shield_send(struct app *a, bool review)
+{
+    set_screen(a, ZW_SCREEN_SEND);
+    if (!review || !a->win || !a->ui || !a->tree) return;
+    a->have_key = false;
+    render(a);
+    send_action(a, "send.review");
+}
+
 static void home_shield(struct app *a, const char *issued)
 {
     enum shield_state prev = a->shield_state;
@@ -1082,7 +1091,7 @@ static void home_shield(struct app *a, const char *issued)
     case ZW_SHIELD_WAIT: show_msg(a, "ZClassic is still getting ready. Try again in a moment."); break;
     case ZW_SHIELD_CREATE: home_shield_create(a, prev != SHIELD_DONE_CREATE); break;
     case ZW_SHIELD_BUSY: show_msg(a, "Finish or clear your current payment first."); break;
-    default: set_screen(a, ZW_SCREEN_SEND); break;
+    default: open_shield_send(a, c == ZW_SHIELD_READY); break;
     }
 }
 

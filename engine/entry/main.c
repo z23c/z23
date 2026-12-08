@@ -553,6 +553,37 @@ static bool main_dispatch_gui_mode(int argc, char **argv, int *rc)
     return true;
 }
 
+static const char *main_home_dir(void)
+{
+    const char *home = getenv("HOME");
+#if defined(_WIN32)
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    return (home && home[0]) ? home : NULL;
+}
+
+static void main_default_params_dir(const char *home, char *paramsdir,
+                                    size_t paramsdir_size)
+{
+    if (home)
+        snprintf(paramsdir, paramsdir_size, "%s/.zcash-params", home);
+    else
+        snprintf(paramsdir, paramsdir_size, ".zcash-params");
+#if defined(_WIN32)
+    char probe[1024];
+    snprintf(probe, sizeof(probe), "%s/sapling-spend.params", paramsdir);
+    if (access(probe, R_OK) != 0) {
+        const char *appdata = getenv("APPDATA");
+        if (appdata && appdata[0]) {
+            snprintf(probe, sizeof(probe),
+                     "%s/ZcashParams/sapling-spend.params", appdata);
+            if (access(probe, R_OK) == 0)
+                snprintf(paramsdir, paramsdir_size, "%s/ZcashParams", appdata);
+        }
+    }
+#endif
+}
+
 /* Node-mode context defaults. The datadir/params-dir buffers stay owned by
  * main() — ctx keeps borrowed pointers into them for the whole process
  * lifetime, so they must outlive this call. */
@@ -562,14 +593,12 @@ static void main_init_node_context(struct app_context *ctx,
 {
     app_context_defaults(ctx);
 
-    const char *home = getenv("HOME");
-    if (home) {
+    const char *home = main_home_dir();
+    if (home)
         snprintf(datadir, datadir_size, "%s/.zclassic-c23", home);
-        snprintf(paramsdir, paramsdir_size, "%s/.zcash-params", home);
-    } else {
+    else
         snprintf(datadir, datadir_size, ".zclassic-c23");
-        snprintf(paramsdir, paramsdir_size, ".zcash-params");
-    }
+    main_default_params_dir(home, paramsdir, paramsdir_size);
     ctx->datadir = datadir;
     ctx->params_dir = paramsdir;
     const char *env_lane = getenv("ZCL_OPERATOR_LANE");
