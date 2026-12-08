@@ -260,7 +260,8 @@ static const char *const k_verdict_keys[] = {
     "build_rc", "test_rc", "lint_fast_rc", "win32_rc", "qual_elapsed_s",
     "review_verdict", "reviewer_model", "landed_commit", "land_seq",
     "turnaround_s", "assertions_added", "defects_resolved", "commons_repros",
-    "warnings_delta"
+    "warnings_delta", "schema", "contributor_key", "handle", "area",
+    "landed_at", "driver", "decided_at_unix", "reason_code", "outcome"
 };
 
 static bool verdict_rcs(const struct json_value *obj,

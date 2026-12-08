@@ -379,6 +379,18 @@ bool zcl_dev_contrib_append_verdict_jsonl(
         return false;
     return cv_store(verdicts_path, line, err, err_cap);
 }
+bool zcl_dev_contrib_append_raw_jsonl(const char *path, const char *line,
+                                      char *err, size_t err_cap) {
+    size_t n, i;
+    if (!path || path[0] == '\0' || !line) return cv_fail(err, err_cap, "bad_args");
+    n = strlen(line);
+    if (n < 2 || n >= 8192 || line[n - 1] != '\n')
+        return cv_fail(err, err_cap, "jsonl_bytes");
+    for (i = 0; i + 1 < n; i++)
+        if (line[i] == '\n' || line[i] == '\r' || line[i] == '\0')
+            return cv_fail(err, err_cap, "jsonl_bytes");
+    return cv_store(path, line, err, err_cap);
+}
 static size_t cv_sanitize(const char *src, char *dst, size_t cap) {
     size_t n = 0, i;
     if (!src || cap == 0) return 0;

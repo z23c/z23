@@ -483,7 +483,64 @@
                    "unix seconds, 0 means the current time") }, \
     { "dev.fleet.contrib.digest", \
       ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
-                   "directory holding contrib-verdicts.jsonl and jobs.jsonl") }
+                   "directory holding contrib-verdicts.jsonl and jobs.jsonl") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "private verdicts jsonl path") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(card_id, 1, 63)), \
+                   "volunteer card id") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(area, 6, 17)), \
+                   "canonical contribution area") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(contributor_key, 64, 64)), \
+                   "64 lowercase hex contributor key") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "display handle, default first 8 key hex") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(status, 6, 12), \
+                   "landed, needs_repair, or rejected") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(landed_commit, 40, 40), \
+                   "40 lowercase hex commit, required when landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(land_seq, 1, INT64_MAX), \
+                   "positive land sequence, required when landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(attempt, 1, 5), \
+                   "attempt number, default 1") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(turnaround_s, 0, INT64_MAX), \
+                   "seconds from claim to decision, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(assertions_added, 0, 1000000000), \
+                   "assertions added, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(defects_resolved, 0, 1000000000), \
+                   "defects resolved, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(commons_repros, 0, 1000000000), \
+                   "commons reproductions, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(warnings_delta, -1000000000, 1000000000), \
+                   "warning delta, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reviewer_model, 1, 64), \
+                   "reviewer token") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver, 1, 64), \
+                   "printable driver name") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reason_code, 1, 64), \
+                   "reason token, required unless landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(decided_at_unix, 1, INT64_MAX), \
+                   "decision unix time, default now") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "validate and render without writing") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces

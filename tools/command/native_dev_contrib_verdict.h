@@ -49,6 +49,12 @@ bool zcl_dev_contrib_append_verdict_jsonl(
     int64_t decided_at_unix, const char *reason_code,
     char *err, size_t err_cap);
 
+/* Append one already-formed JSONL record (one object, trailing newline,
+ * no embedded newline). Same private regular-file rules as the publisher. */
+bool zcl_dev_contrib_append_raw_jsonl(const char *verdicts_path,
+                                      const char *line,
+                                      char *err, size_t err_cap);
+
 /* LANDED only. reviewer_trailer overrides reviewer_model when non-empty.
  * Both are sanitized to token characters; an empty result omits the line. */
 bool zcl_dev_contrib_format_commit_trailers(

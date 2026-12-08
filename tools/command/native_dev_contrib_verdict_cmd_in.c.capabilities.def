@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: verdict field checks. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_verdict_cmd_in.c", CAP_NONE, "Checks verdict fields in memory and reads the process environment for the default log path. No file or network reach.")
