@@ -33,4 +33,20 @@ bool state_offer_fresh_may_arm_without_history(const char *datadir,
 bool state_offer_fresh_fetch_header_seed(const char *datadir,
                                          const char *host, uint16_t port);
 
+/* True iff a staged, non-empty <datadir>/bundles/block_index.bin is waiting
+ * for boot_header_seed_import to consume it on respawn (no sovereign marker,
+ * no imported root <datadir>/block_index.bin yet, and no .failed sibling). */
+bool state_offer_fresh_header_seed_needs_respawn(const char *datadir);
+
+/* Request a supervised respawn when a staged P2P-discovered header seed
+ * (<datadir>/bundles/block_index.bin) landed alongside a bundle above the
+ * current tip so boot_header_seed_import consumes it immediately instead of
+ * crawling P2P headers for hours. Returns true iff respawn was requested. */
+bool state_offer_fresh_maybe_respawn_for_header_seed(const char *datadir,
+                                                     int32_t bundle_height);
+
+#ifdef ZCL_TESTING
+void state_offer_fresh_test_set_suppress_seed_respawn(bool suppress);
+#endif
+
 #endif

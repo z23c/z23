@@ -6,21 +6,36 @@
 #include "chain/checkpoints.h"
 #include "config/boot_bundle_fetch.h"
 #include "config/boot_consensus_bundle_marker.h"
+#include "config/flysync_island.h"
+#include "event/event.h"
+#include "jobs/reducer_frontier.h"
+#include "jobs/refold_progress.h"
 #include "models/database.h"
 #include "models/wallet_key.h"
 #include "models/wallet_tx.h"
 #include "net/rom_fetch.h"
 #include "platform/file_metadata.h"
+#include "services/chain_tip_watchdog.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
+#include "util/thread_registry.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SOFB_SUBSYS "state_offer"
 #define SOFB_DIR_JSON_MAX (64u * 1024u)
+
+#ifdef ZCL_TESTING
+static _Atomic bool g_sofb_test_suppress_respawn;
+void state_offer_fresh_test_set_suppress_seed_respawn(bool suppress)
+{
+    atomic_store(&g_sofb_test_suppress_respawn, suppress);
+}
+#endif
 
 static bool sofb_file_missing(const char *datadir, const char *rel)
 {
@@ -76,19 +91,104 @@ bool state_offer_fresh_may_arm_without_history(const char *datadir,
     return state_offer_fresh_wallet_absent(datadir, ndb);
 }
 
+/* A non-empty regular file at <datadir>/<rel>. A 0-byte file, directory, or
+ * symlink does not qualify. */
+static bool sofb_regular_nonempty(const char *datadir, const char *rel)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", datadir, rel);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return false; // raw-return-ok:path-overflow-fails-closed
+    struct platform_file_metadata md;
+    if (platform_file_metadata_read(path, &md) != PLATFORM_FILE_METADATA_OK)
+        return false; // raw-return-ok:file-absent-or-not-regular
+    return md.size > 0;
+}
+
 /* The root <datadir>/block_index.bin the header-seed importer writes: a
  * NON-EMPTY regular file. A 0-byte root is not a seed (a fresh fetch must
  * still run); neither a directory nor a symlink counts. */
 static bool sofb_root_index_present(const char *datadir)
 {
+    return sofb_regular_nonempty(datadir, "block_index.bin");
+}
+
+static bool sofb_bundle_fetch_disabled(void)
+{
+    const char *v = getenv("ZCL_NO_BUNDLE_FETCH");
+    return v != NULL && v[0] != '\0';
+}
+
+/* One-shot durable sibling marker written before requesting a header-seed
+ * respawn so a skipped or rejected import can never trigger a respawn loop. */
+static bool sofb_mark_header_seed_respawned(const char *datadir)
+{
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/block_index.bin", datadir);
+    int n = snprintf(path, sizeof(path), "%s/bundles/block_index.bin.respawned",
+                     datadir);
     if (n <= 0 || (size_t)n >= sizeof(path))
         return false; // raw-return-ok:path-overflow-fails-closed
-    struct platform_file_metadata md;
-    if (platform_file_metadata_read(path, &md) != PLATFORM_FILE_METADATA_OK)
-        return false; // raw-return-ok:root-index-absent-or-not-regular
-    return md.size > 0;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        LOG_WARN(SOFB_SUBSYS,
+                 "could not write header-seed respawn marker %s; skipping respawn",
+                 path);
+        return false;
+    }
+    bool ok = fputc('1', fp) != EOF;
+    if (fclose(fp) != 0)
+        ok = false;
+    if (!ok)
+        LOG_WARN(SOFB_SUBSYS,
+                 "failed to flush header-seed respawn marker %s; skipping respawn",
+                 path);
+    return ok;
+}
+
+bool state_offer_fresh_header_seed_needs_respawn(const char *datadir)
+{
+    if (!datadir || !datadir[0])
+        return false; // raw-return-ok:missing-datadir-fails-closed
+    if (sofb_bundle_fetch_disabled() || flysync_island_requested())
+        return false; // raw-return-ok:header-seed-import-disabled-this-mode
+    if (boot_consensus_bundle_marker_exists(datadir))
+        return false; // raw-return-ok:already-sovereign
+    if (sofb_root_index_present(datadir))
+        return false; // raw-return-ok:header-seed-already-imported
+    if (!sofb_regular_nonempty(datadir, "bundles/block_index.bin"))
+        return false; // raw-return-ok:no-staged-header-seed
+    if (!sofb_file_missing(datadir, "bundles/block_index.bin.failed"))
+        return false; // raw-return-ok:staged-header-seed-previously-failed
+    if (!sofb_file_missing(datadir, "bundles/block_index.bin.respawned"))
+        return false; // raw-return-ok:one-shot-header-seed-respawn-already-used
+    return true;
+}
+
+bool state_offer_fresh_maybe_respawn_for_header_seed(const char *datadir,
+                                                     int32_t bundle_height)
+{
+    if (bundle_height <= 0 || refold_in_progress() ||
+        reducer_frontier_external_tip_height() >= bundle_height ||
+        !state_offer_fresh_header_seed_needs_respawn(datadir))
+        return false; // raw-return-ok:header-seed-respawn-not-needed
+    if (!sofb_mark_header_seed_respawned(datadir))
+        return false; // raw-return-ok:marker-write-failed-logged-above
+    LOG_WARN(SOFB_SUBSYS,
+             "P2P-discovered header seed bundles/block_index.bin and bundle "
+             "(h=%d) landed on a fresh node; requesting a one-shot supervised "
+             "respawn so boot_header_seed_import consumes the seed immediately",
+             (int)bundle_height);
+    event_emitf(EV_RECOVERY_ACTION, 0,
+                "action=state_offer_header_seed_respawn height=%d",
+                (int)bundle_height);
+#ifdef ZCL_TESTING
+    if (!atomic_load(&g_sofb_test_suppress_respawn))
+#endif
+    {
+        chain_tip_watchdog_request_respawn();
+        thread_registry_request_shutdown();
+    }
+    return true;
 }
 
 bool state_offer_fresh_fetch_header_seed(const char *datadir,

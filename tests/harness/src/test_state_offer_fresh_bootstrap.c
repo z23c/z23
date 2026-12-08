@@ -39,7 +39,8 @@ static void sofb_rm_tree(const char *dir)
     char p[512];
     const char *files[] = {
         "wallet.dat", "wallet.db", "wallets/wallet.dat", "wallets/wallet.db",
-        "bundles/block_index.bin", "block_index.bin",
+        "bundles/block_index.bin", "bundles/block_index.bin.failed",
+        "bundles/block_index.bin.respawned", "block_index.bin",
         BOOT_CONSENSUS_BUNDLE_MARKER_NAME,
         "node.db", "node.db-wal", "node.db-shm"
     };
@@ -192,6 +193,83 @@ static void sofb_test_header_seed_skip(const char *dir, int32_t baked_h)
     (void)unlink(p);
 }
 
+static void sofb_test_header_seed_respawn(const char *dir, int32_t baked_h)
+{
+    char bdir[512], staged[512], failed[512], respawned[512], root[512], marker[512];
+    snprintf(bdir, sizeof(bdir), "%s/bundles", dir);
+    snprintf(staged, sizeof(staged), "%s/bundles/block_index.bin", dir);
+    snprintf(failed, sizeof(failed), "%s/bundles/block_index.bin.failed", dir);
+    snprintf(respawned, sizeof(respawned), "%s/bundles/block_index.bin.respawned", dir);
+    snprintf(root, sizeof(root), "%s/block_index.bin", dir);
+    snprintf(marker, sizeof(marker), "%s/%s", dir, BOOT_CONSENSUS_BUNDLE_MARKER_NAME);
+    (void)mkdir(bdir, 0700);
+    (void)unlink(staged);
+    (void)unlink(failed);
+    (void)unlink(respawned);
+    (void)unlink(root);
+    (void)unlink(marker);
+
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(NULL),
+                "null datadir needs no respawn");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(""),
+                "empty datadir needs no respawn");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "absent staged seed needs no respawn");
+
+    /* 0-byte staged seed must not trigger respawn. */
+    FILE *fp = fopen(staged, "wb");
+    sofb_expect(fp != NULL, "create empty staged block_index.bin");
+    if (fp) (void)fclose(fp);
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "empty staged seed does not trigger respawn");
+
+    /* Non-empty staged seed without root, .failed, or .respawned triggers respawn. */
+    sofb_expect(sofb_touch(staged), "touch non-empty staged block_index.bin");
+    sofb_expect(state_offer_fresh_header_seed_needs_respawn(dir),
+                "non-empty staged seed triggers respawn");
+
+    /* Verify respawn hook rejects non-positive heights and is strictly one-shot. */
+    state_offer_fresh_test_set_suppress_seed_respawn(true);
+    sofb_expect(!state_offer_fresh_maybe_respawn_for_header_seed(dir, 0),
+                "zero bundle height does not trigger respawn");
+    sofb_expect(!state_offer_fresh_maybe_respawn_for_header_seed(dir, -1),
+                "negative bundle height does not trigger respawn");
+    sofb_expect(state_offer_fresh_maybe_respawn_for_header_seed(dir, baked_h),
+                "staged seed with baked height triggers one-shot supervised respawn");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "one-shot .respawned marker prevents second respawn");
+    sofb_expect(!state_offer_fresh_maybe_respawn_for_header_seed(dir, baked_h),
+                "second call is refused by .respawned marker (no respawn loop)");
+    (void)unlink(respawned);
+
+    /* .failed sibling blocks respawn (never-stuck). */
+    sofb_expect(sofb_touch(failed), "touch bundles/block_index.bin.failed");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "failed sibling blocks respawn");
+    sofb_expect(!state_offer_fresh_maybe_respawn_for_header_seed(dir, baked_h),
+                "respawn hook respects failed sibling");
+    (void)unlink(failed);
+
+    /* Root block_index.bin (already imported) blocks respawn. */
+    sofb_expect(sofb_touch(root), "touch root block_index.bin");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "imported root block_index.bin blocks respawn");
+    (void)unlink(root);
+
+    /* Sovereign marker blocks respawn. */
+    uint8_t digest[32];
+    memset(digest, 0x42, sizeof(digest));
+    sofb_expect(boot_consensus_bundle_marker_write(dir, baked_h, digest),
+                "write marker for respawn test");
+    sofb_expect(!state_offer_fresh_header_seed_needs_respawn(dir),
+                "sovereign marker blocks respawn");
+    (void)unlink(marker);
+
+    state_offer_fresh_test_set_suppress_seed_respawn(false);
+    (void)unlink(staged);
+    (void)rmdir(bdir);
+}
+
 int test_state_offer_fresh_bootstrap(void)
 {
     g_sofb_fails = 0;
@@ -207,6 +285,7 @@ int test_state_offer_fresh_bootstrap(void)
     sofb_test_wallet_files(dir, (int32_t)cp->height);
     sofb_test_node_db_custody(dir, (int32_t)cp->height);
     sofb_test_header_seed_skip(dir, (int32_t)cp->height);
+    sofb_test_header_seed_respawn(dir, (int32_t)cp->height);
     sofb_test_heights_and_guards(dir, (int32_t)cp->height);
 
     sofb_rm_tree(dir);

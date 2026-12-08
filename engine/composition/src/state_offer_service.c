@@ -1226,7 +1226,12 @@ static void sosvc_finish_fetch(void)
     pthread_join(g_fetch_thread, NULL);
     g_fetch_started = false;
     sosvc_log_fetch("ended", &g_fetch_target, sosvc_receive_name(g_fetch_result));
-    if (g_fetch_result == SOL_RECEIVE_OK) g_fetch_staged = true;
+    if (g_fetch_result == SOL_RECEIVE_OK) {
+        g_fetch_staged = true;
+        if (!atomic_load(&g_fetch_stopping))
+            (void)state_offer_fresh_maybe_respawn_for_header_seed(
+                g_datadir, g_fetch_target.offer.bundle_height);
+    }
     if (g_fetch_result == SOL_RECEIVE_BAD_DATA) {
         if (g_fetch_target.peer_link)
             state_offer_store_note_link_bad(g_fetch_target.offer.content_digest, g_fetch_target.peer_id);
