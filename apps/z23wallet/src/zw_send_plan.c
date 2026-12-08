@@ -428,30 +428,31 @@ const char *zw_send_badge(const struct zw_send_plan *p, enum gui_style *style)
     }
     *style = GS_MUTED;
     if (!echo.n || !p->from[0]) return "Enter who you are paying to see whether this send is private";
-    switch (zw_send_category(&echo)) {
-    case ZW_CAT_PRIVATE:
-        *style = GS_BADGE_PRIVATE;
-        return "\xE2\x97\x8F Private \xE2\x80\x94 only you and the recipient can see this";
-    case ZW_CAT_SHIELDING:
-        *style = GS_BADGE_PRIVATE;
-        return "\xE2\x97\x8F Shielding \xE2\x80\x94 this becomes private";
-    case ZW_CAT_PUBLIC:
-        *style = GS_BADGE_PUBLIC;
-        return "\xE2\x97\x8F Public \xE2\x80\x94 the amount and recipient are visible to everyone";
-    default:
-        *style = GS_BADGE_DANGER;
-        return "\xE2\x97\x8F De-shield \xE2\x80\x94 this leaves your private balance and becomes public forever";
-    }
+    static const uint8_t k_styles[4] = {
+        [ZW_CAT_PRIVATE] = GS_BADGE_PRIVATE, [ZW_CAT_SHIELDING] = GS_BADGE_PRIVATE,
+        [ZW_CAT_DESHIELD] = GS_BADGE_DANGER, [ZW_CAT_PUBLIC] = GS_BADGE_PUBLIC
+    };
+    static const char *const k_labels[4] = {
+        [ZW_CAT_PRIVATE] = "\xE2\x97\x8F Private \xE2\x80\x94 only you and the recipient can see this",
+        [ZW_CAT_SHIELDING] = "\xE2\x97\x8F Shielding \xE2\x80\x94 this becomes private",
+        [ZW_CAT_DESHIELD] = "\xE2\x97\x8F De-shield \xE2\x80\x94 this leaves your private balance and becomes public forever",
+        [ZW_CAT_PUBLIC] = "\xE2\x97\x8F Public \xE2\x80\x94 the amount and recipient are visible to everyone"
+    };
+    enum zw_send_cat cat = zw_send_category(&echo);
+    size_t idx = (unsigned)cat < 4 ? (size_t)cat : ZW_CAT_DESHIELD;
+    *style = (enum gui_style)k_styles[idx];
+    return k_labels[idx];
 }
 
 const char *zw_send_confirm_title(enum zw_send_cat c)
 {
-    switch (c) {
-    case ZW_CAT_PRIVATE: return "Confirm private transaction";
-    case ZW_CAT_SHIELDING: return "Confirm shielding transaction";
-    case ZW_CAT_PUBLIC: return "Confirm public transaction";
-    default: return "Confirm DE-SHIELD (public) transaction";
-    }
+    static const char *const k_titles[4] = {
+        [ZW_CAT_PRIVATE] = "Confirm private transaction",
+        [ZW_CAT_SHIELDING] = "Confirm shielding transaction",
+        [ZW_CAT_DESHIELD] = "Confirm DE-SHIELD (public) transaction",
+        [ZW_CAT_PUBLIC] = "Confirm public transaction"
+    };
+    return k_titles[(unsigned)c < 4 ? c : ZW_CAT_DESHIELD];
 }
 
 /* ---- z_sendmany parameters ---- */
@@ -492,7 +493,7 @@ static void jput(struct jbuf *b, const char *fmt, ...)
     else b->len += (size_t)n;
 }
 
-static void put_recipient(struct jbuf *b, const struct zw_rcpt *r)
+static void put_recipient(struct jbuf *b, const struct zw_rcpt *r, bool z23)
 {
     char a[ZW_ADDR_MAX], amt[40], memo[2 * ZW_MEMO_MAX + 1];
     int64_t zat = 0;
@@ -501,11 +502,11 @@ static void put_recipient(struct jbuf *b, const struct zw_rcpt *r)
     zw_decimal(zat, amt, sizeof(amt));
     if (!plain_token(a) || !zw_memo_hex(r, memo, sizeof(memo))) { b->ok = false; return; }
     jput(b, "{\"address\":\"%s\",\"amount\":\"%s\"", a, amt);
-    if (memo[0]) jput(b, ",\"memo\":\"%s\"", memo);
+    if (memo[0]) jput(b, ",\"%s\":\"%s\"", z23 ? "memo_hex" : "memo", memo);
     jput(b, "}");
 }
 
-bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, size_t cap)
+bool zw_send_params_for(const struct zw_send_plan *p, const char *key, bool z23, char *out, size_t cap)
 {
     struct jbuf b = { out, cap, 0, cap > 0 };
     if (p->fee < 0 || p->fee > ZW_MAX_MONEY) return false;
@@ -513,7 +514,7 @@ bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, si
     jput(&b, "[\"%s\",[", p->from);
     for (size_t i = 0; i < p->n; i++) {
         if (i) jput(&b, ",");
-        put_recipient(&b, &p->to[i]);
+        put_recipient(&b, &p->to[i], z23);
     }
     jput(&b, "]");
     if (key || p->explicit_fee || p->fee != ZW_DEFAULT_FEE) {
@@ -524,4 +525,9 @@ bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, si
     if (key) jput(&b, ",\"%s\"", key);
     jput(&b, "]");
     return b.ok;
+}
+
+bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, size_t cap)
+{
+    return zw_send_params_for(p, key, false, out, cap);
 }

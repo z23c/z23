@@ -334,7 +334,7 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
 
 static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
-    if (s->pending.fee != ZW_DEFAULT_FEE) {
+    if (s->pending.fee != zw_send_default_fee(m)) {
         zw_text_wrap(t, "sc_fee_privacy", GS_WARN_TEXT, "Transaction fees are public. A custom fee can make this payment easier to identify.");
     }
     int64_t peers = m->have_net ? m->net.connections : m->info.connections;

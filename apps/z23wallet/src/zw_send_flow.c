@@ -44,6 +44,8 @@ static const char k_not_understood[] =
 static const char k_z23_unknown[] =
     "The node built this payment but cannot yet say whether it reached the network, so it may have been sent. "
     "The node will not send it twice, and neither will this wallet: check your transactions before sending again.";
+static const char k_fee_changed[] =
+    "The wallet fee changed since you reviewed this payment. Nothing was sent.";
 
 const char *zw_flow_not_understood_text(void) { return k_not_understood; }
 const char *zw_flow_z23_unknown_text(void) { return k_z23_unknown; }
@@ -66,14 +68,12 @@ bool zw_opid_ok(const char *s)
 
 const char *zw_flow_text(enum zw_flow_state s)
 {
-    switch (s) {
-    case ZW_FLOW_SENDING: return ZW_TXT_SENDING;
-    case ZW_FLOW_UNKNOWN: return ZW_TXT_UNKNOWN;
-    case ZW_FLOW_EXPIRED: return k_expired;
-    case ZW_FLOW_LOST: return k_lost;
-    case ZW_FLOW_FAILED: return k_interrupted;
-    default: return "";
-    }
+    static const char *const k_state[] = {
+        [ZW_FLOW_SENDING] = ZW_TXT_SENDING, [ZW_FLOW_SENT] = "",
+        [ZW_FLOW_UNKNOWN] = ZW_TXT_UNKNOWN, [ZW_FLOW_EXPIRED] = k_expired,
+        [ZW_FLOW_FAILED] = k_interrupted, [ZW_FLOW_LOST] = k_lost
+    };
+    return (unsigned)s < sizeof(k_state) / sizeof(*k_state) ? k_state[s] : "";
 }
 
 const char *zw_flow_gave_up_text(void) { return k_gave_up; }
@@ -88,10 +88,13 @@ void zw_flow_retry_refused(const char *reason, char *buf, size_t cap)
 
 bool zw_flow_is_flow_text(const char *s)
 {
-    return !strcmp(s, ZW_TXT_UNKNOWN) || !strcmp(s, k_expired) || !strcmp(s, k_lost) ||
-           !strcmp(s, k_interrupted) || !strcmp(s, k_gave_up) || !strcmp(s, k_old_node) ||
-           !strcmp(s, k_not_understood) || !strcmp(s, k_z23_unknown) ||
-           !strncmp(s, k_refused_prefix, strlen(k_refused_prefix));
+    static const char *const k_texts[] = {
+        ZW_TXT_UNKNOWN, k_expired, k_lost, k_interrupted, k_gave_up,
+        k_old_node, k_not_understood, k_z23_unknown, k_fee_changed
+    };
+    for (size_t i = 0; i < sizeof(k_texts) / sizeof(*k_texts); i++)
+        if (!strcmp(s, k_texts[i])) return true;
+    return !strncmp(s, k_refused_prefix, strlen(k_refused_prefix));
 }
 
 /* ---- classifying the answer to z_sendmany itself ---- */
@@ -314,7 +317,7 @@ void zw_flow_z23_state(const struct json_value *body, struct zw_verdict *v)
     else if (!strcmp(state, "released"))
         verdict(v, ZW_FLOW_FAILED, "", msg[0] ? msg : "The node refused the send before recording it. Nothing was sent.");
     else if (!strcmp(state, "fee_changed"))
-        verdict(v, ZW_FLOW_FAILED, "", "The wallet fee changed since you reviewed this payment. Nothing was sent.");
+        verdict(v, ZW_FLOW_FAILED, "", k_fee_changed);
     else if (!strcmp(state, "outcome_unknown")) verdict(v, ZW_FLOW_UNKNOWN, txid, k_z23_unknown);
     else verdict(v, ZW_FLOW_UNKNOWN, txid, k_not_understood); /* key_conflict, or a state this wallet does not know */
 }
@@ -339,10 +342,13 @@ static const struct humane_rule k_humane[] = {
     { send_funds_errors,
       "You don't have enough confirmed ZCL to cover this amount plus the network fee. Wait for recent deposits to "
       "confirm, or send a smaller amount." },
-    { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0",
+    { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0"
+      "witness\0reconcil\0chain tip\0",
       "Your wallet is still catching up with the network. Let it finish syncing, then try sending again." },
     { "proving\0params_not_initialized\0sapling params\0",
-      "Shielded proving parameters are not loaded on this node yet. Restart the node with Sapling params." },
+      "Sapling proving params are not loaded yet. Restart the node with Sapling params." },
+    { "fee changed\0paytxfee\0", k_fee_changed },
+    { "view-only\0", "This address is view-only and cannot spend funds." },
     { send_amount_errors, "That amount is too small to send. Try a larger amount." },
 };
 

@@ -51,6 +51,7 @@ enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_sen
     const char *to = shield_target(&m->rcv, issued);
     if (!to[0]) return ZW_SHIELD_CREATE;
     if (zw_addr_check(to) != ZW_AT_SAPLING) return ZW_SHIELD_WAIT;
+    s->default_fee = zw_send_default_fee(m);
     zw_send_clear_form(s, env->ui);
     zw_send_prefill_from(s, from);
     zw_copy(s->form.to[0].addr, sizeof(s->form.to[0].addr), to);

@@ -301,8 +301,8 @@ struct zw_chain {
 };
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
 struct zw_info {
-    int64_t connections, version, solps, unlocked_until;
-    bool has_solps, reports_encryption, lock_known, names_enabled, names_synced;
+    int64_t connections, version, solps, unlocked_until, paytxfee;
+    bool has_solps, has_paytxfee, reports_encryption, lock_known, names_enabled, names_synced;
 };
 enum zw_ownership_coverage { ZW_OWNERSHIP_UNKNOWN, ZW_OWNERSHIP_UNOBSERVED, ZW_OWNERSHIP_OBSERVED };
 struct zw_wallet {

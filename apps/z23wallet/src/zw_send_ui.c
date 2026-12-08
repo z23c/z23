@@ -18,7 +18,8 @@ struct zw_send *zw_send_new(void)
     if (!s) return NULL;
     s->shown = 1;
     s->form.n = 1;
-    s->form.fee = ZW_DEFAULT_FEE;
+    s->default_fee = ZW_DEFAULT_FEE;
+    s->form.fee = s->default_fee;
     s->lock = -1;
     return s;
 }
@@ -27,8 +28,7 @@ void zw_send_free(struct zw_send *s)
 {
     if (!s) return;
     if (zw_send_busy(s)) /* a payment is only ever sent after its record is on disk */
-        zw_log("send: WARNING: the wallet is closing while a payment is being sent; its record stays and the "
-               "next start shows it as of unknown outcome");
+        zw_log("send: WARNING: closing mid-send; record kept as unknown");
     zw_sender_free(s->runner);
     zw_sender_free(s->checker);
     zw_send_lock_drop(&s->lock, s->store);
@@ -42,7 +42,7 @@ void zw_send_free(struct zw_send *s)
  * node's record and is shown again when the wallet is back on it. */
 static void leave_node(struct zw_send *s)
 {
-    if (s->pend.active) zw_log("send: the node changed; the unresolved payment stays recorded for its own node");
+    if (s->pend.active) zw_log("send: node changed; unresolved record stays with its node");
     memset(&s->pend, 0, sizeof(s->pend));
     if (s->dlg == ZW_DLG_UNKNOWN || s->dlg == ZW_DLG_ACK || s->dlg == ZW_DLG_QUIT) {
         s->dlg = ZW_DLG_NONE;
@@ -61,7 +61,7 @@ static void hold_node(struct zw_send *s)
     snprintf(s->held_note, sizeof(s->held_note), "The wallet is now connected to another node. The payment being "
              "sent stays with the node it went through, and this page moves to the new node once that payment "
              "has finished.");
-    zw_log("send: the node changed while a payment is being sent; its record stays bound to its own node");
+    zw_log("send: node changed mid-send; record stays bound to its node");
 }
 
 /* Take the node's lock; a second window on the same node may only look. */
@@ -70,8 +70,8 @@ static void lock_node(struct zw_send *s)
     bool elsewhere = false;
     if (zw_send_lock_take(s->store, &s->lock, &elsewhere)) return;
     s->locked_out = elsewhere;
-    zw_log(elsewhere ? "send: another wallet window holds this node's payment record; this one will not send"
-                     : "send: cannot create the payment record lock; sending stops if the record cannot be written");
+    zw_log(elsewhere ? "send: another window holds payment record; read-only here"
+                     : "send: cannot lock payment record; send blocked if unsaved");
 }
 
 static bool can_leave_node(struct zw_send *s)
@@ -106,7 +106,7 @@ bool zw_send_bind(struct zw_send *s, const struct zw_send_env *env)
     if (!zw_send_store_path(s->store_dir, id, s->store, sizeof(s->store))) return false;
     lock_node(s);
     zw_send_other_records(s->store_dir, s->store, s->other_note, sizeof(s->other_note));
-    if (s->other_note[0]) zw_log("send: a payment record of another node is kept and left alone");
+    if (s->other_note[0]) zw_log("send: other node's payment record kept untouched");
     struct zw_pending p;
     if (!zw_pending_load(&p, s->store)) return false;
     s->pend = p;
@@ -352,10 +352,15 @@ void zw_send_seed(struct gui_ui *ui, const char *id, const char *text, size_t ca
     gui_ui_mark_node(ui, id);
 }
 
+int64_t zw_send_default_fee(const struct zw_model *m)
+{
+    return m && m->info.has_paytxfee && m->info.paytxfee > 0 ? m->info.paytxfee : ZW_DEFAULT_FEE;
+}
+
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui)
 {
     char text[ZW_AMOUNT_TEXT];
-    s->form.fee = ZW_DEFAULT_FEE;
+    s->form.fee = s->default_fee;
     zw_decimal(s->form.fee, text, sizeof(text));
     zw_send_seed(ui, "s_fee", text, ZW_AMOUNT_TEXT - 6);
 }
@@ -374,6 +379,7 @@ static void sync_fee(struct zw_send *s, struct gui_ui *ui)
 
 void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env)
 {
+    s->default_fee = zw_send_default_fee(env->m);
     sync_fee(s, env->ui);
     apply_max(s, env);
 }

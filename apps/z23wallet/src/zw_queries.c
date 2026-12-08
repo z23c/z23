@@ -342,6 +342,20 @@ static void read_info(const struct json_value *v, enum zw_profile profile, struc
     }
 }
 
+static void read_z23_fee(struct zw_rpc *r, struct zw_info *info)
+{
+    if (r->ep.profile != ZW_PROFILE_Z23) return;
+    struct json_value v;
+    struct zw_rpc_error se;
+    int64_t fee = 0;
+    if (zw_rpc_call_init(r, "getwalletinfo", "[]", &v, &se) == ZW_OK &&
+        v.type == JSON_OBJ && coin_amount_key(&v, "paytxfee", &fee) && fee > 0) {
+        info->paytxfee = fee;
+        info->has_paytxfee = true;
+    }
+    json_free(&v);
+}
+
 /* getinfo (connections, version) and getnetworksolps; neither is required. */
 static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
 {
@@ -361,6 +375,7 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
         out->info.has_solps = v.type == JSON_INT || real_ok;
     }
     json_free(&v);
+    read_z23_fee(r, &out->info);
     zw_names_probe(r, &out->info);
     return ZW_OK;
 }

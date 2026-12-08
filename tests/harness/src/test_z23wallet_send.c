@@ -247,6 +247,14 @@ static void sv_params(void)
     plan1(&p, Z0, Z1, "0.001", "  hi \xC3\xA9\n");
     CHECK("memo: the trimmed UTF-8 as lowercase hex", zw_send_params(&p, NULL, out, sizeof(out)) &&
           !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" Z1 "\",\"amount\":\"0.001\",\"memo\":\"686920c3a9\"}]]"));
+    p.fee = 100;
+    CHECK("Z23 params use memo_hex and node paytxfee", zw_send_params_for(&p, "zq-KEY", true, out, sizeof(out)) &&
+          !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" Z1 "\",\"amount\":\"0.001\",\"memo_hex\":\"686920c3a9\"}],1,0.000001,\"zq-KEY\"]"));
+    struct zw_model fm = {0};
+    bool fee_fallback = zw_send_default_fee(&fm) == ZW_DEFAULT_FEE;
+    fm.info.has_paytxfee = true;
+    fm.info.paytxfee = 100;
+    CHECK("default fee follows node paytxfee when reported", fee_fallback && zw_send_default_fee(&fm) == 100);
     char big[ZW_MEMO_MAX + 2];
     memset(big, 'm', ZW_MEMO_MAX);
     big[ZW_MEMO_MAX] = 0;
@@ -357,6 +365,16 @@ static void sv_flow_unknown(void)
           zw_flow_is_flow_text(zw_flow_not_understood_text()) &&
           !strstr(zw_flow_humane(zw_flow_not_understood_text()), "try again"));
     CHECK("txids: 64 hex only", zw_txid_ok(TX) && !zw_txid_ok("x y") && !zw_txid_ok("") && !zw_txid_ok(TX "0"));
+}
+
+static void sv_flow_humane(void)
+{
+    struct zw_verdict v;
+    z23_state("{\"state\":\"fee_changed\"}", &v);
+    CHECK("humane error preserves fee_changed, proving, and view-only explanations",
+          zw_flow_is_flow_text(v.text) && !strcmp(zw_flow_humane(v.text), v.text) &&
+          strstr(zw_flow_humane("Shielded proving unavailable (backend=native, status=params_not_initialized)"), "Sapling params") &&
+          strstr(zw_flow_humane("view-only balance synced from zclassicd"), "view-only"));
 }
 
 /* "Check again" on a stored record: only positive proof is "not sent". */
@@ -2497,6 +2515,7 @@ int test_z23wallet_send(void)
     sv_params();
     sv_flow();
     sv_flow_unknown();
+    sv_flow_humane();
     sv_flow_check();
     sv_store();
     sv_allowlist();

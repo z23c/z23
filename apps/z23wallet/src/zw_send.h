@@ -76,6 +76,7 @@ bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum);
 /* z_sendmany params as beta13 sends them: [from,[{address,amount,memo}]] and,
  * with an explicit fee or key, append minconf 1 and the fee, then the key if present. */
 bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, size_t cap);
+bool zw_send_params_for(const struct zw_send_plan *p, const char *key, bool z23, char *out, size_t cap);
 /* The memo of recipient i as hex of its trimmed UTF-8; empty when none is sent. */
 bool zw_memo_hex(const struct zw_rcpt *r, char *out, size_t cap);
 /* "You'll send A + F fee = T", or "" when no amount is entered. */
@@ -215,6 +216,7 @@ struct zw_send_view {
 };
 struct zw_send {
     struct zw_send_plan form;   /* mirror of the page's fields */
+    int64_t default_fee;        /* node-reported default fee (fallback ZW_DEFAULT_FEE) */
     size_t shown;               /* recipient boxes on the page */
     bool from_user, from_open, max_on, reveal_open, reply_warned, details_open, fail_pending;
     enum zw_send_dlg dlg;
@@ -278,6 +280,7 @@ bool zw_view_cache_network_matches(const struct zw_model *m);
 void zw_view_cache_load(const char *dir, struct zw_model *m, char last[ZW_VIEW_CACHE_CAP]);
 void zw_view_cache_save(const char *dir, const struct zw_model *m, char last[ZW_VIEW_CACHE_CAP]);
 bool zw_send_set_custom_fees(struct zw_send *s, bool enabled);
+int64_t zw_send_default_fee(const struct zw_model *m);
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui);
 void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env);
 /* The node a payment goes through: profile, chain and data folder (or port). */
