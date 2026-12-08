@@ -59,12 +59,18 @@ struct supply_snapshot_inputs {
  *       == transparent_zat + sprout_zat + sapling_zat
  * When block_audit covers EVERY block 0..height with 0 missing blocks
  * (audit_start_height == 0, audit_end_height == height,
- * blocks_audited == height + 1, blocks_missing == 0):
- *   unclaimed_and_burned_zat == unclaimed_coinbase_zat + burned_unspendable_zat
- *   residual_zat == 0.
- * A partial-range audit (audit_start_height > 0 or audit_end_height <
- * height) never sets exact_provenance_complete: it cannot attribute the
- * whole chain's unclaimed/burned gap. */
+ * blocks_audited == height + 1, blocks_missing == 0), full_chain_audited is
+ * set and the measured coinbase shortfalls + OP_RETURN burns are reconciled
+ * against the derived gap WITHOUT algebraic tautology:
+ *   unclaimed_coinbase_zat = block_audit.under_subsidy_zat
+ *   residual_zat = unclaimed_and_burned_zat
+ *                  - (unclaimed_coinbase_zat + block_audit.burned_unspendable_zat)
+ *   exact_provenance_complete = (residual_zat == 0)
+ * A positive residual_zat indicates unattributed gap (such as unclaimed
+ * transaction fees or non-OP_RETURN unspendable outputs that a block-body
+ * scan cannot observe without input UTXO values); a negative residual_zat
+ * indicates an accounting mismatch. A partial-range audit never sets
+ * full_chain_audited or exact_provenance_complete. */
 struct supply_report {
     int32_t height;
     int64_t transactions;
@@ -82,6 +88,7 @@ struct supply_report {
     bool conservation_ok;
     bool has_block_audit;
     struct supply_block_audit block_audit;
+    bool full_chain_audited;
     bool exact_provenance_complete;
     int64_t unclaimed_coinbase_zat;
     int64_t residual_zat;

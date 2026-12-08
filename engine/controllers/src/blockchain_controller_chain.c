@@ -641,11 +641,20 @@ static void supply_push_block_audit(struct json_value *result,
                          "local node lacks block bodies for one or more heights "
                          "in this range (e.g. snapshot-booted node); full "
                          "provenance requires local block bodies");
-    if (rep->exact_provenance_complete) {
+    if (rep->full_chain_audited) {
         supply_push_zat_and_zcl(&ba, "unclaimed_coinbase_zat",
                                 "unclaimed_coinbase_zcl",
                                 rep->unclaimed_coinbase_zat);
         json_push_kv_int(&ba, "residual_zat", rep->residual_zat);
+        if (rep->residual_zat > 0)
+            json_push_kv_str(&ba, "residual_note",
+                             "unattributed supply gap (unclaimed transaction "
+                             "fees or non-OP_RETURN unspendable outputs; "
+                             "block-body scan cannot resolve input values)");
+        else if (rep->residual_zat < 0)
+            json_push_kv_str(&ba, "residual_note",
+                             "measured subsidy shortfalls plus OP_RETURN burns "
+                             "exceed total supply gap");
     }
     json_push_kv(result, "block_audit", &ba);
     json_free(&ba);

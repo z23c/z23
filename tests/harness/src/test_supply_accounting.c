@@ -64,6 +64,7 @@ static void sa_test_mainnet_parity_and_format(void)
     audit.blocks_missing = 0;
     audit.audit_start_height = 0;
     audit.audit_end_height = 3346234;
+    audit.under_subsidy_zat = 40611646266LL;
     audit.burned_unspendable_zat = 0;
     audit.op_return_outputs = 4482;
 
@@ -86,10 +87,33 @@ static void sa_test_mainnet_parity_and_format(void)
     sa_expect(rep.overclaimed_zat == 0, "zero overclaimed zatoshi");
     sa_expect(rep.unclaimed_and_burned_zat == 40611646266LL,
               "exact 406.11646266 ZCL unclaimed gap");
-    sa_expect(rep.exact_provenance_complete, "full block provenance complete");
+    sa_expect(rep.full_chain_audited && rep.exact_provenance_complete,
+              "full block provenance complete when measured shortfall matches gap");
     sa_expect(rep.unclaimed_coinbase_zat == 40611646266LL,
               "exact unclaimed coinbase attribution");
     sa_expect(rep.residual_zat == 0, "zero residual zatoshi");
+    sa_expect(strcmp(supply_conservation_mode(&rep), "audited") == 0,
+              "exact match reports conservation_mode=audited");
+
+    /* Non-tautology proof: if measured under_subsidy_zat + burned is LESS than
+     * unclaimed_and_burned_zat (e.g. 500 zat of unclaimed fees), residual_zat
+     * must expose +500 zat and exact_provenance_complete must be FALSE. */
+    audit.under_subsidy_zat = 40611646266LL - 500LL;
+    sa_expect(supply_compute_report(&in, &rep).ok, "partial attribution computes");
+    sa_expect(rep.full_chain_audited && !rep.exact_provenance_complete,
+              "unattributed residual refuses exact_provenance_complete");
+    sa_expect(rep.unclaimed_coinbase_zat == 40611646266LL - 500LL,
+              "unclaimed_coinbase_zat reports measured under_subsidy_zat");
+    sa_expect(rep.residual_zat == 500LL, "positive residual exposes +500 zat gap");
+    sa_expect(strcmp(supply_conservation_mode(&rep), "partial_audit") == 0,
+              "non-zero residual downgrades conservation_mode to partial_audit");
+
+    /* Negative residual proof: measured > gap must expose negative residual. */
+    audit.under_subsidy_zat = 40611646266LL + 250LL;
+    sa_expect(supply_compute_report(&in, &rep).ok, "negative residual computes");
+    sa_expect(rep.full_chain_audited && !rep.exact_provenance_complete,
+              "negative residual refuses exact_provenance_complete");
+    sa_expect(rep.residual_zat == -250LL, "negative residual exposes -250 zat");
 }
 
 static void sa_test_invariant_refusals(void)

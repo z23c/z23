@@ -295,22 +295,24 @@ static void supply_reconcile_provenance(struct supply_report *out)
         return;
     int64_t expected_blocks = (int64_t)out->height + 1;
     /* SAFETY INVARIANT: exact provenance demands the audit cover EVERY
-     * block 0..height — a partial height-range audit (start > 0 or end <
-     * height) can attribute only part of the chain and must never be
-     * reported as complete provenance. */
-    if (out->block_audit.blocks_missing == 0 &&
-        out->block_audit.blocks_audited == expected_blocks &&
-        out->block_audit.audit_start_height == 0 &&
-        out->block_audit.audit_end_height == out->height &&
-        out->block_audit.burned_unspendable_zat >= 0 &&
-        out->block_audit.burned_unspendable_zat <= out->unclaimed_and_burned_zat) {
-        out->unclaimed_coinbase_zat =
-            out->unclaimed_and_burned_zat - out->block_audit.burned_unspendable_zat;
-        out->residual_zat = out->scheduled_subsidy_zat -
-            (out->circulating_zat + out->unclaimed_coinbase_zat +
-             out->block_audit.burned_unspendable_zat);
-        out->exact_provenance_complete = (out->residual_zat == 0);
-    }
+     * block 0..height with zero missing bodies AND that the independently
+     * measured under-subsidy coinbases plus OP_RETURN burns account for
+     * every zatoshi of unclaimed_and_burned_zat without residual. Never
+     * derive unclaimed_coinbase_zat by subtracting burned from the gap. */
+    if (out->block_audit.blocks_missing != 0 ||
+        out->block_audit.blocks_audited != expected_blocks ||
+        out->block_audit.audit_start_height != 0 ||
+        out->block_audit.audit_end_height != out->height)
+        return;
+    int64_t under = out->block_audit.under_subsidy_zat;
+    int64_t burned = out->block_audit.burned_unspendable_zat;
+    if (under < 0 || burned < 0 || under > INT64_MAX - burned)
+        return;
+    int64_t measured_removed = under + burned;
+    out->full_chain_audited = true;
+    out->unclaimed_coinbase_zat = under;
+    out->residual_zat = out->unclaimed_and_burned_zat - measured_removed;
+    out->exact_provenance_complete = (out->residual_zat == 0);
 }
 
 static bool supply_sum_circulating(int64_t transparent, int64_t sprout,

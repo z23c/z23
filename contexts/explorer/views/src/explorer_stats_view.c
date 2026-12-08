@@ -345,6 +345,7 @@ struct supply_audit {
     int64_t unclaimed_and_burned_zat;
     int64_t utxo_count;
     bool conservation_ok;
+    char conservation_mode[24];
 };
 
 /* Parse the getsupplyinfo result object into out. Every exact field must
@@ -378,6 +379,11 @@ static bool stats_supply_parse_result(const struct json_value *res,
     if (!con || con->type != JSON_BOOL)
         return false; // raw-return-ok:fallback-to-scheduled-supply
     out->conservation_ok = con->val.b;
+    const struct json_value *mode = json_get(res, "conservation_mode");
+    const char *ms = (mode && mode->type == JSON_STR && mode->val.s && mode->val.s[0])
+                         ? mode->val.s
+                         : (out->conservation_ok ? "derived" : "unverified");
+    snprintf(out->conservation_mode, sizeof(out->conservation_mode), "%s", ms);
     return true;
 }
 
@@ -403,9 +409,22 @@ static bool stats_supply_audit_fetch(struct supply_audit *out)
     return ok;
 }
 
+static const char *stats_supply_badge(const struct supply_audit *sa)
+{
+    if (!sa->conservation_ok)
+        return "<span style='color:#ff9933;font-weight:700'>CHECK</span>";
+    if (strcmp(sa->conservation_mode, "audited") == 0)
+        return "<span style='color:#33ff99;font-weight:700'>VERIFIED (audited)</span>";
+    if (strcmp(sa->conservation_mode, "partial_audit") == 0)
+        return "<span style='color:#33ff99;font-weight:700'>VERIFIED (partial audit)</span>";
+    return "<span style='color:#33ff99;font-weight:700'>VERIFIED (derived)</span>";
+}
+
 /* Render the Exact Supply Audit section. Every amount is an exact
  * zatoshi integer from the node's coins store, formatted to 8 decimals;
- * the conservation badge reflects the node's own conservation check. */
+ * the conservation badge reflects the node's own conservation check and
+ * conservation_mode so derived conservation is never blurred with a full
+ * block-body audit. */
 static size_t emit_supply_audit(uint8_t *r, size_t max, size_t off,
                                 const struct supply_audit *sa)
 {
@@ -443,9 +462,7 @@ static size_t emit_supply_audit(uint8_t *r, size_t max, size_t off,
         "<div class='val amount'>%s ZCL</div>"
         "</div></div>",
         circ, sched,
-        sa->conservation_ok
-            ? "<span style='color:#33ff99;font-weight:700'>VERIFIED</span>"
-            : "<span style='color:#ff9933;font-weight:700'>CHECK</span>",
+        stats_supply_badge(sa),
         trans, sa->utxo_count,
         sprout, sapling, gap);
     return off;

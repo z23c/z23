@@ -192,6 +192,20 @@ static void supply_rows(struct buf *b, const struct zcl_cli_render_env *e,
     supply_row(b, e, "Overclaimed:", zcl, zat, NULL);
 }
 
+static void supply_audit_residual(struct buf *b, const struct json_value *ba)
+{
+    const char *res_note = json_get_str(json_get(ba, "residual_note"));
+    char note[160];
+
+    if (json_get(ba, "residual_zat"))
+        buf_printf(b, "  %-19s  %" PRId64 " zat\n", "residual:",
+                   json_get_int(json_get(ba, "residual_zat")));
+    if (res_note[0]) {
+        supply_copy(note, sizeof(note), res_note, sizeof(note) - 1u);
+        buf_printf(b, "  %-19s  %s\n", "residual note:", note);
+    }
+}
+
 /* The --audit_blocks=true provenance breakdown. Exact-provenance-only
  * fields (unclaimed coinbase, residual) render only when present. So do
  * the Phase 3 range and pinpoints: the audited height span (when both
@@ -250,9 +264,7 @@ static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
                    json_get_int(pin_burn));
     buf_printf(b, "  %-19s  %" PRId64 " outputs\n", "op_return nonzero:",
                json_get_int(json_get(ba, "op_return_nonzero_outputs")));
-    if (json_get(ba, "residual_zat"))
-        buf_printf(b, "  %-19s  %" PRId64 " zat\n", "residual:",
-                   json_get_int(json_get(ba, "residual_zat")));
+    supply_audit_residual(b, ba);
 }
 
 size_t zcl_cli_render_supply(const struct json_value *root,
