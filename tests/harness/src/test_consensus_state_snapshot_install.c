@@ -6287,10 +6287,51 @@ static int csi_sha3_source_tamper_case(const char *src, const char *dir)
     return failures;
 }
 
+static int csi_sha3_open_verified_case(const char *path, const char *dir)
+{
+    int failures = 0;
+    struct consensus_state_artifact_evidence *ev = NULL;
+    struct consensus_state_bundle_manifest opened_m, captured_m;
+    uint8_t opened_l[32], opened_f[32], opened_r[32];
+    uint8_t captured_l[32], captured_f[32], captured_r[32];
+    consensus_state_artifact_evidence_digest_passes_reset();
+    struct zcl_result r = consensus_state_artifact_evidence_open_verified(
+        path, -1, &ev, &opened_m, opened_l, opened_f, opened_r);
+    uint64_t passes = consensus_state_artifact_evidence_digest_passes();
+    CSI_CHECK("sha3 dedup: open_verified uses only open's two passes",
+              r.ok && ev != NULL && passes == 2);
+    if (r.ok && ev) {
+        bool cap = consensus_state_artifact_evidence_capture_verified(
+            ev, &captured_m, captured_l, captured_f, captured_r);
+        CSI_CHECK("sha3 dedup: open_verified outputs match capture_verified",
+                  cap && memcmp(&opened_m, &captured_m, sizeof opened_m) == 0 &&
+                  memcmp(opened_l, captured_l, 32) == 0 &&
+                  memcmp(opened_f, captured_f, 32) == 0 &&
+                  memcmp(opened_r, captured_r, 32) == 0);
+        consensus_state_artifact_evidence_close(&ev);
+    }
+    char missing[512];
+    snprintf(missing, sizeof missing, "%s/does-not-exist.sqlite", dir);
+    memset(&opened_m, 0x5a, sizeof opened_m);
+    memset(opened_l, 0x5a, 32);
+    memset(opened_f, 0x5a, 32);
+    memset(opened_r, 0x5a, 32);
+    struct zcl_result miss = consensus_state_artifact_evidence_open_verified(
+        missing, -1, &ev, &opened_m, opened_l, opened_f, opened_r);
+    uint8_t zero32[32] = {0};
+    CSI_CHECK("sha3 dedup: failed open_verified zeroes outputs",
+              !miss.ok && ev == NULL && opened_m.height == 0 &&
+              memcmp(opened_l, zero32, 32) == 0 &&
+              memcmp(opened_f, zero32, 32) == 0 &&
+              memcmp(opened_r, zero32, 32) == 0);
+    return failures;
+}
+
 static int csi_sha3_dedup_cases(struct csi_fixture *f, const char *dir)
 {
     int failures = 0;
     CSI_CHECK("sha3 dedup: bundle writes", write_bundle(f, CSI_VALID));
+    failures += csi_sha3_open_verified_case(f->path, dir);
     struct consensus_state_artifact_evidence *ev = NULL;
     struct zcl_result opened =
         consensus_state_artifact_evidence_open(f->path, -1, &ev);

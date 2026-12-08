@@ -496,12 +496,13 @@ static struct zcl_result run_capture_chain(
     const struct consensus_state_publication_cas_request *request,
     struct consensus_state_publication_cas_inputs *in)
 {
-    /* (b) selected-chain evidence: bind it to THIS artifact + lane and copy
-     * its opaque digest. */
+    /* (b) selected-chain evidence: bind it to the artifact receipt digest just
+     * revalidated by run_capture_artifact (post-decision revalidation still
+     * checks request->artifact before persistence). */
     in->chain_evidence_present = true;
     in->chain_bound_to_artifact =
-        consensus_state_chain_evidence_matches_artifact(
-            request->chain_evidence, request->artifact,
+        consensus_state_chain_evidence_matches_receipt(
+            request->chain_evidence, in->artifact_receipt_digest,
             request->target_lane);
     in->checkpoint_authority_used =
         consensus_state_chain_evidence_used_checkpoint_authority(

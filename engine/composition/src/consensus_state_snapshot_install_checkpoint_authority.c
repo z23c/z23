@@ -88,18 +88,23 @@ void consensus_state_snapshot_install_activate_test_set_independent_authority(
  * stand in for one. */
 static bool activate_receipt_authority_available(
     const struct consensus_state_artifact_evidence *evidence, int datadir_fd,
-    const struct consensus_state_bundle_manifest *manifest)
+    const struct consensus_state_bundle_manifest *manifest,
+    const uint8_t *verified_file_digest)
 {
 #ifdef ZCL_TESTING
     if (atomic_load(&g_activate_test_independent_authority))
         return true;
 #endif
     uint8_t bundle_file_digest[32];
-    if (!consensus_state_artifact_evidence_file_digest(evidence,
-                                                       bundle_file_digest))
-        return false;
+    const uint8_t *digest = verified_file_digest;
+    if (!digest) {
+        if (!consensus_state_artifact_evidence_file_digest(evidence,
+                                                           bundle_file_digest))
+            return false;
+        digest = bundle_file_digest;
+    }
     return consensus_state_replay_receipt_authority_available(
-        manifest, bundle_file_digest, datadir_fd);
+        manifest, digest, datadir_fd);
 }
 
 /* CHECKPOINT_CONTENT verdict for a receipt-less activation. */
@@ -335,9 +340,10 @@ activate_resolve_content_authority(
 }
 
 enum consensus_state_activate_authority
-consensus_state_activate_resolve_authority(
+consensus_state_activate_resolve_authority_verified(
     const struct consensus_state_artifact_evidence *evidence, int datadir_fd,
     const struct consensus_state_bundle_manifest *manifest,
+    const uint8_t *verified_file_digest,
     const struct consensus_state_activate_request *request,
     char *contained_reason, size_t reason_cap)
 {
@@ -347,10 +353,23 @@ consensus_state_activate_resolve_authority(
         return CONSENSUS_STATE_ACTIVATE_AUTHORITY_NONE;
     if (!activate_manifest_version_valid(manifest))
         return CONSENSUS_STATE_ACTIVATE_AUTHORITY_NONE;
-    if (activate_receipt_authority_available(evidence, datadir_fd, manifest))
+    if (activate_receipt_authority_available(evidence, datadir_fd, manifest,
+                                             verified_file_digest))
         return CONSENSUS_STATE_ACTIVATE_AUTHORITY_RECEIPT;
     return activate_resolve_content_authority(manifest, request,
                                               contained_reason, reason_cap);
+}
+
+enum consensus_state_activate_authority
+consensus_state_activate_resolve_authority(
+    const struct consensus_state_artifact_evidence *evidence, int datadir_fd,
+    const struct consensus_state_bundle_manifest *manifest,
+    const struct consensus_state_activate_request *request,
+    char *contained_reason, size_t reason_cap)
+{
+    return consensus_state_activate_resolve_authority_verified(
+        evidence, datadir_fd, manifest, NULL, request, contained_reason,
+        reason_cap);
 }
 
 #ifdef ZCL_TESTING

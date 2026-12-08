@@ -815,18 +815,19 @@ static bool activate_admit_bundle(
     struct consensus_state_activate_result *result,
     struct consensus_state_artifact_evidence **evidence_out,
     struct consensus_state_bundle_manifest *manifest,
+    uint8_t reopened_file_digest[32],
     uint8_t reopened_receipt_digest[32])
 {
-    /* 1. Admit + validate the immutable bundle (recomputes UTXO root/count/
-     *    supply, verifies every anchor tree->root, and the nullifier digest). */
+    /* 1. Admit + validate the immutable bundle and return the manifest and
+     *    digests just verified at open (no redundant immediate rehash). */
+    *evidence_out = NULL;
     struct consensus_state_artifact_evidence *evidence = NULL;
-    struct zcl_result admitted =
-        consensus_state_artifact_evidence_open(
-            request->bundle_path, request->datadir_fd, &evidence);
+    struct zcl_result admitted = consensus_state_artifact_evidence_open_verified(
+        request->bundle_path, request->datadir_fd, &evidence, manifest, NULL,
+        reopened_file_digest, reopened_receipt_digest);
     if (!admitted.ok)
         return activate_fail(result, CONSENSUS_INSTALL_REFUSED,
                              "bundle admission failed: %s", admitted.message);
-    *evidence_out = evidence;
 
     /* The pathname is only a locator. Authority comes from the exact artifact
      * receipt persisted by the publication CAS (logical digest + whole-file
@@ -834,8 +835,6 @@ static bool activate_admit_bundle(
      * window, including replacement by another valid same-height/hash bundle. */
     if (!zcl_bytes_any_set(
             request->expected_artifact_receipt_digest, 32) ||
-        !consensus_state_artifact_evidence_capture_verified(
-            evidence, manifest, NULL, NULL, reopened_receipt_digest) ||
         memcmp(reopened_receipt_digest,
                request->expected_artifact_receipt_digest, 32) != 0) {
         consensus_state_artifact_evidence_free(evidence);
@@ -852,6 +851,7 @@ static bool activate_admit_bundle(
                              "bundle height/hash does not match caller "
                              "assertion");
     }
+    *evidence_out = evidence;
     return true;
 }
 
@@ -902,6 +902,7 @@ static enum consensus_state_install_stamp_kind activate_install_stamp_kind(
 static bool activate_resolve_tier(
     struct consensus_state_artifact_evidence *evidence,
     const struct consensus_state_bundle_manifest *manifest,
+    const uint8_t reopened_file_digest[32],
     const struct consensus_state_activate_request *request,
     struct consensus_state_activate_result *result,
     enum consensus_state_activate_authority *authority_out)
@@ -909,9 +910,9 @@ static bool activate_resolve_tier(
     /* 3b. Fail-closed ignition whitelist (contract: header + authority.c). */
     char contained_reason[192];
     enum consensus_state_activate_authority authority =
-        consensus_state_activate_resolve_authority(
-            evidence, request->datadir_fd, manifest, request,
-            contained_reason, sizeof(contained_reason));
+        consensus_state_activate_resolve_authority_verified(
+            evidence, request->datadir_fd, manifest, reopened_file_digest,
+            request, contained_reason, sizeof(contained_reason));
     if (authority != CONSENSUS_STATE_ACTIVATE_AUTHORITY_RECEIPT &&
         authority != CONSENSUS_STATE_ACTIVATE_AUTHORITY_CHECKPOINT_ROM &&
         authority != CONSENSUS_STATE_ACTIVATE_AUTHORITY_CHECKPOINT_CONTENT &&
@@ -1203,9 +1204,10 @@ bool consensus_state_snapshot_install_activate(
 
     struct consensus_state_artifact_evidence *evidence = NULL;
     struct consensus_state_bundle_manifest manifest;
+    uint8_t reopened_file_digest[32];
     uint8_t reopened_receipt_digest[32];
     if (!activate_admit_bundle(request, result, &evidence, &manifest,
-                               reopened_receipt_digest))
+                               reopened_file_digest, reopened_receipt_digest))
         return false; // raw-return-ok:logged-by-activate_fail
 
     struct consensus_state_publication_decision_record admitted_decision;
@@ -1220,8 +1222,8 @@ bool consensus_state_snapshot_install_activate(
 
     enum consensus_state_activate_authority authority =
         CONSENSUS_STATE_ACTIVATE_AUTHORITY_ASSISTED;
-    if (!activate_resolve_tier(evidence, &manifest, request, result,
-                               &authority)) {
+    if (!activate_resolve_tier(evidence, &manifest, reopened_file_digest,
+                               request, result, &authority)) {
         consensus_state_artifact_evidence_free(evidence);
         return false; // raw-return-ok:logged-by-activate_fail
     }

@@ -133,6 +133,17 @@ struct consensus_state_candidate_result {
 struct zcl_result consensus_state_artifact_evidence_open(
     const char *bundle_path, int receipt_datadir_fd,
     struct consensus_state_artifact_evidence **out);
+/* Same strict admission/validation as consensus_state_artifact_evidence_open,
+ * also returning the manifest and digests that open just validated (avoiding an
+ * immediate back-to-back full-file SHA3 rehash on the next line). NULL output
+ * pointers are skipped; non-NULL outputs are zeroed on error. */
+struct zcl_result consensus_state_artifact_evidence_open_verified(
+    const char *bundle_path, int receipt_datadir_fd,
+    struct consensus_state_artifact_evidence **out,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32],
+    uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32]);
 /* Additive checked ownership release. Quiesce callers/waiters first; paired
  * private leases must end on their acquiring thread. Active leases/iterators
  * or a BUSY SQLite close return false and preserve *owner for cleanup retry.

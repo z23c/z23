@@ -202,24 +202,18 @@ static bool sosvc_read_manifest(const char *path, int32_t *out_height,
         return g_test_reader(path, out_height, out_block_hash, out_receipt_id);
 #endif
     struct consensus_state_artifact_evidence *evidence = NULL;
+    struct consensus_state_bundle_manifest manifest;
+    memset(&manifest, 0, sizeof(manifest));
     int dir_fd = sosvc_open_receipt_datadir_fd();
-    struct zcl_result r =
-        consensus_state_artifact_evidence_open(path, dir_fd, &evidence);
+    struct zcl_result r = consensus_state_artifact_evidence_open_verified(
+        path, dir_fd, &evidence, &manifest, NULL, NULL, NULL);
 #if !defined(_WIN32)
     if (dir_fd >= 0)
         (void)close(dir_fd); /* the open is synchronous: all paths below are closed */
 #endif
-    if (!r.ok || !evidence) {
-        if (evidence)
-            consensus_state_artifact_evidence_free(evidence);
-        return false;
-    }
-    struct consensus_state_bundle_manifest manifest;
-    memset(&manifest, 0, sizeof(manifest));
-    bool ok = consensus_state_artifact_evidence_manifest_copy(evidence,
-                                                              &manifest);
-    consensus_state_artifact_evidence_free(evidence);
-    if (!ok || manifest.height <= 0)
+    if (evidence)
+        consensus_state_artifact_evidence_free(evidence);
+    if (!r.ok || manifest.height <= 0)
         return false;
     *out_height = manifest.height;
     memcpy(out_block_hash, manifest.block_hash, 32);

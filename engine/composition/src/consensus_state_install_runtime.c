@@ -706,15 +706,16 @@ static struct zcl_result icb_install_admit_receipt(
     struct consensus_state_source_receipt *receipt,
     struct consensus_state_install_runtime_result *out)
 {
-    /* (2) Admit + strictly validate the immutable bundle. */
-    struct zcl_result admitted =
-        consensus_state_artifact_evidence_open(bundle_path, dir_fd, artifact);
+    /* (2) Admit + strictly validate the immutable bundle and retain the
+     *     manifest/digests just verified at open (no redundant rehash). */
+    uint8_t got_logical[32], got_whole[32];
+    struct zcl_result admitted = consensus_state_artifact_evidence_open_verified(
+        bundle_path, dir_fd, artifact, manifest, got_logical, got_whole, NULL);
     if (!admitted.ok)
         return ZCL_ERR(admitted.code, "bundle admission/validation failed: %s",
                        admitted.message);
-    if (!consensus_state_artifact_evidence_manifest_copy(*artifact, manifest))
-        return ZCL_ERR(-1, "artifact evidence became stale after admission");
-    if (whole && !consensus_state_stage_evidence_matches(*artifact, whole, logical))
+    if (whole && (!logical || memcmp(whole, got_whole, 32) != 0 ||
+                  memcmp(logical, got_logical, 32) != 0))
         return ZCL_ERR(-1, "retained bundle differs from the admitted source");
     struct zcl_result rc = terminal ? icb_terminal_prepare(terminal, datadir, ms, manifest) : ZCL_OK;
     if (!rc.ok) return rc;

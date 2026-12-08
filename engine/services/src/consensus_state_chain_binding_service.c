@@ -825,6 +825,18 @@ void consensus_state_chain_evidence_free(
     free(evidence);
 }
 
+bool consensus_state_chain_evidence_matches_receipt(
+    const struct consensus_state_chain_evidence *evidence,
+    const uint8_t artifact_receipt_digest[32],
+    enum consensus_state_target_lane target_lane)
+{
+    if (!evidence || !artifact_receipt_digest || !target_lane_name(target_lane))
+        return false; // raw-return-ok:pure-predicate
+    return memcmp(evidence->artifact_receipt_digest,
+                  artifact_receipt_digest, 32) == 0 &&
+        evidence->target_lane == target_lane;
+}
+
 bool consensus_state_chain_evidence_matches_artifact(
     const struct consensus_state_chain_evidence *evidence,
     const struct consensus_state_artifact_evidence *artifact,
@@ -834,10 +846,9 @@ bool consensus_state_chain_evidence_matches_artifact(
     if (!evidence || !artifact || !target_lane_name(target_lane) ||
         !consensus_state_artifact_evidence_receipt_digest(
             artifact, artifact_receipt_digest))
-        return false;
-    return memcmp(evidence->artifact_receipt_digest,
-                  artifact_receipt_digest, 32) == 0 &&
-        evidence->target_lane == target_lane;
+        return false; // raw-return-ok:pure-predicate
+    return consensus_state_chain_evidence_matches_receipt(
+        evidence, artifact_receipt_digest, target_lane);
 }
 
 bool consensus_state_chain_evidence_digest(

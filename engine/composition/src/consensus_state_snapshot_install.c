@@ -95,6 +95,26 @@ struct zcl_result consensus_state_artifact_evidence_open(
                    "SQLite admission and atomic generation activation");
 }
 
+struct zcl_result consensus_state_artifact_evidence_open_verified(
+    const char *bundle_path, int receipt_datadir_fd,
+    struct consensus_state_artifact_evidence **out,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32],
+    uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+    if (manifest_out)
+        memset(manifest_out, 0, sizeof(*manifest_out));
+    if (logical_digest_out)
+        memset(logical_digest_out, 0, 32);
+    if (file_digest_out)
+        memset(file_digest_out, 0, 32);
+    if (receipt_digest_out)
+        memset(receipt_digest_out, 0, 32);
+    return consensus_state_artifact_evidence_open(bundle_path,
+                                                  receipt_datadir_fd, out);
+}
+
 void consensus_state_artifact_evidence_free(
     struct consensus_state_artifact_evidence *evidence)
 {
@@ -693,12 +713,52 @@ static struct zcl_result artifact_evidence_open_impl(
     return ZCL_OK;
 }
 
+static void artifact_evidence_capture_outputs(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32]);
+
+static void artifact_evidence_zero_outputs(
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+    if (manifest_out)
+        memset(manifest_out, 0, sizeof(*manifest_out));
+    if (logical_digest_out)
+        memset(logical_digest_out, 0, 32);
+    if (file_digest_out)
+        memset(file_digest_out, 0, 32);
+    if (receipt_digest_out)
+        memset(receipt_digest_out, 0, 32);
+}
+
 struct zcl_result consensus_state_artifact_evidence_open(
     const char *bundle_path, int receipt_datadir_fd,
     struct consensus_state_artifact_evidence **out)
 {
     return artifact_evidence_open_impl(bundle_path, receipt_datadir_fd,
                                        CONSENSUS_INSTALL_FAIL_NONE, NULL, out);
+}
+
+struct zcl_result consensus_state_artifact_evidence_open_verified(
+    const char *bundle_path, int receipt_datadir_fd,
+    struct consensus_state_artifact_evidence **out,
+    struct consensus_state_bundle_manifest *manifest_out,
+    uint8_t logical_digest_out[32], uint8_t file_digest_out[32],
+    uint8_t receipt_digest_out[32])
+{
+    artifact_evidence_zero_outputs(manifest_out, logical_digest_out,
+                                   file_digest_out, receipt_digest_out);
+    struct zcl_result r = artifact_evidence_open_impl(
+        bundle_path, receipt_datadir_fd, CONSENSUS_INSTALL_FAIL_NONE, NULL,
+        out);
+    if (r.ok && out && *out)
+        artifact_evidence_capture_outputs(*out, manifest_out,
+                                          logical_digest_out, file_digest_out,
+                                          receipt_digest_out);
+    return r;
 }
 
 void consensus_state_artifact_evidence_free(

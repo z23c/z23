@@ -124,4 +124,14 @@ consensus_state_activate_resolve_authority(
     const struct consensus_state_activate_request *request,
     char *contained_reason, size_t reason_cap);
 
+/* Same resolution using an already-revalidated whole-file digest when non-NULL
+ * (avoids an extra full-file SHA3 pass immediately after open_verified). */
+enum consensus_state_activate_authority
+consensus_state_activate_resolve_authority_verified(
+    const struct consensus_state_artifact_evidence *evidence, int datadir_fd,
+    const struct consensus_state_bundle_manifest *manifest,
+    const uint8_t *verified_file_digest,
+    const struct consensus_state_activate_request *request,
+    char *contained_reason, size_t reason_cap);
+
 #endif /* ZCL_CONSENSUS_STATE_SNAPSHOT_INSTALL_INTERNAL_H */
