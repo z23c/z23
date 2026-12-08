@@ -232,7 +232,10 @@ static int t_bad(void)
     return failures;
 }
 
+extern int contrib_digest_cmd_cases(void);
+
 int test_contrib_digest(void)
 {
-    return t_empty() + t_window() + t_areas() + t_trunc() + t_bad();
+    return t_empty() + t_window() + t_areas() + t_trunc() + t_bad() +
+           contrib_digest_cmd_cases();
 }

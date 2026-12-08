@@ -438,7 +438,22 @@
                    "maximum function complexity") }, \
     { "dev.fleet.contrib.harvest", \
       ZCL_DESC_ROW(ZCL_DESC_INT(max_file_loc, 50, 5000), \
-                   "maximum lines read from one file") }
+                   "maximum lines read from one file") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional verdicts jsonl path") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(jobs_file, 1, 4095), \
+                   "optional jobs jsonl path") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(days, 1, 90), \
+                   "window length in days, default 7") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now_unix, 0, INT64_MAX), \
+                   "unix seconds, 0 means the current time") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "directory holding contrib-verdicts.jsonl and jobs.jsonl") }
 
 #define CR_INPUT_MATCH_BOUNDS \
     /* core.wallet.security.unlock: the timeout the unlock arm enforces
