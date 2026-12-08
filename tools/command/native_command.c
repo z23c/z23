@@ -113,6 +113,8 @@ bool zcl_native_command_is_root(const char *word)
         "wiki",
         /* `z23 card [show <id>]` are bare aliases of work.list / work.show. */
         "card",
+        /* `z23 supply` is a bare alias of core.chain.supply (core.def). */
+        "supply",
         /* Operator-UX convenience roots: bare aliases of ops.explain /
          * ops.profile so `z23 explain sync` / `z23 profile`
          * work without the `ops` prefix (each leaf carries the matching

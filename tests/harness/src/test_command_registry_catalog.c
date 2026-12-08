@@ -4673,6 +4673,14 @@ static int test_card_alias_resolves_to_work(void)
         ASSERT_STR_EQ(s->path, "work.show");
         ASSERT(alias);
         ASSERT_EQ(consumed, (size_t)2);
+        ASSERT(zcl_native_command_is_root("supply"));
+        const char *supply_words[] = { "supply", "--audit_blocks=true" };
+        s = zcl_command_registry_resolve_words(
+            reg, supply_words, 2, &consumed, &alias, invoked, sizeof(invoked));
+        ASSERT(s != NULL);
+        ASSERT_STR_EQ(s->path, "core.chain.supply");
+        ASSERT(alias);
+        ASSERT_EQ(consumed, (size_t)1);
         PASS();
     } _test_next:;
     return failures;
