@@ -28,7 +28,6 @@ enum {
     ACM_REVIEW = 1u << ZCL_CONTRIB_AREA_REVIEW_AUDIT
 };
 static const char acm_schema[] = "zcl.contrib_missions_http.v1";
-static const char acm_join_all[] = "z23 contrib init --from_node=true";
 static const char acm_bad_mission[] = "This route takes no query parameters.";
 static const char acm_bad_badge[] =
     "Use one 64-character lowercase hex key or one catalog mission slug.";
@@ -108,15 +107,11 @@ static int acm_landed(const struct zcl_contrib_stats_ledger *ledger,
     }
     return n;
 }
-static bool acm_join(char *dst, size_t cap, const char *primary)
+static bool acm_join(char *dst, size_t cap, const char *id)
 {
     int wrote;
-    if (primary && primary[0] != '\0')
-        wrote = snprintf(dst, cap,
-                         "z23 contrib init --from_node=true --areas=%s",
-                         primary);
-    else
-        wrote = snprintf(dst, cap, "%s", acm_join_all);
+    if (!dst || !id || id[0] == '\0') return false;
+    wrote = snprintf(dst, cap, "z23 contrib init --mission=%s", id);
     return wrote > 0 && (size_t)wrote < cap;
 }
 static bool acm_push(struct json_value *arr, const struct acm_spec *spec,
@@ -131,7 +126,7 @@ static bool acm_push(struct json_value *arr, const struct acm_spec *spec,
     wrote = snprintf(badge, sizeof badge,
                      "/api/v1/contrib/badge.svg?mission=%s", spec->id);
     if (wrote < 1 || (size_t)wrote >= sizeof badge) ok = false;
-    if (ok) ok = acm_join(join, sizeof join, spec->primary);
+    if (ok) ok = acm_join(join, sizeof join, spec->id);
     if (ok) ok = json_push_kv_str(&obj, "mission_id", spec->id);
     if (ok) ok = json_push_kv_str(&obj, "title", spec->title);
     if (ok) ok = json_push_kv_str(&obj, "primary_area", spec->primary);

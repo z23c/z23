@@ -35,7 +35,6 @@ static const char cm_route_path[] = "/api/v1/contrib/missions";
 static const char cm_schema[] = "zcl.contrib_missions_http.v1";
 static const char cm_cache[] = "Cache-Control: public, max-age=120\r\n";
 static const char cm_bad_query[] = "This route takes no query parameters.";
-static const char cm_join_all[] = "z23 contrib init --from_node=true";
 static const char *const cm_areas[] = {
     "crypto-tests", "codecs-parsers", "commons-packages", "cli-ux",
     "rest-api", "docs-claims", "win32-portability", "review-audit"
@@ -136,17 +135,11 @@ static int cm_landed_sum(const struct zcl_contrib_stats_ledger *ledger,
     return count;
 }
 
-static bool cm_join(char *dst, size_t cap, const char *primary)
+static bool cm_join(char *dst, size_t cap, const char *id)
 {
     int n;
-    size_t len;
-    if (!primary || primary[0] == '\0') {
-        len = strlen(cm_join_all);
-        if (len >= cap) return false;
-        memcpy(dst, cm_join_all, len + 1);
-        return true;
-    }
-    n = snprintf(dst, cap, "z23 contrib init --from_node=true --areas=%s", primary);
+    if (!dst || !id || id[0] == '\0') return false;
+    n = snprintf(dst, cap, "z23 contrib init --mission=%s", id);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -168,7 +161,7 @@ static bool cm_emit(struct json_value *arr, const struct cm_spec *spec,
     json_init(&obj);
     json_set_object(&obj);
     ok = cm_badge(badge, sizeof badge, spec->id) &&
-         cm_join(join, sizeof join, spec->primary) &&
+         cm_join(join, sizeof join, spec->id) &&
          json_push_kv_str(&obj, "mission_id", spec->id) &&
          json_push_kv_str(&obj, "title", spec->title) &&
          json_push_kv_str(&obj, "primary_area", spec->primary) &&

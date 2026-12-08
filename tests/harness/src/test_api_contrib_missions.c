@@ -132,6 +132,23 @@ static const struct json_value *am_mission(const struct json_value *root,
     return NULL;
 }
 
+/* Same seven commands as GET /api/v1/contrib/missions. */
+static bool am_joins(const struct json_value *root)
+{
+    int i;
+    for (i = 0; i < 7; i++) {
+        char expect[64];
+        const struct json_value *one = am_mission(root, am_ids[i]);
+        const char *got;
+        int wrote = snprintf(expect, sizeof expect,
+                             "z23 contrib init --mission=%s", am_ids[i]);
+        if (!one || !am_fit(wrote, sizeof expect)) return false;
+        got = json_get_str(json_get(one, "join_cmd"));
+        if (!got || strcmp(got, expect) != 0) return false;
+    }
+    return true;
+}
+
 static bool am_read(size_t n, struct json_value *out)
 {
     const char *body = api_test_body(am_buf, n, sizeof am_buf);
@@ -168,6 +185,7 @@ static int am_absent(void)
             ASSERT_EQ(json_get_int(json_get(one, "landed_slices")), 0);
             ASSERT_EQ(json_get_int(json_get(one, "progress_bps")), 0);
         }
+        ASSERT(am_joins(&out));
     } TEST_END
     json_free(&out);
     return failures;
@@ -208,14 +226,14 @@ static int am_live(const char *jobs_path, const char *verd_path)
         ASSERT_EQ(json_get_int(json_get(cpu, "open_cards")), 2);
         ASSERT_EQ(json_get_int(json_get(cpu, "landed_slices")), 1);
         ASSERT_EQ(json_get_int(json_get(cpu, "progress_bps")), 3333);
-        ASSERT_STR_EQ(json_get_str(json_get(cpu, "join_cmd")),
-                      "z23 contrib init --from_node=true");
+        ASSERT(am_joins(&out));
         n = am_get("/api/v1/contrib/missions");
         ASSERT(am_status(n, "200 OK"));
         ASSERT(am_read(n, &out));
         ASSERT_STR_EQ(json_get_str(json_get(&out, "schema")),
                       "zcl.contrib_missions_http.v1");
         ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 1);
+        ASSERT(am_joins(&out));
     } TEST_END
     json_free(&out);
     return failures;
