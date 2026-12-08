@@ -54,6 +54,40 @@ static struct zcl_result pr_capture(
     return ZCL_OK;
 }
 
+/* Last matching path wins, matching the original scan. */
+static const struct vcs_package_build_output *pr_find_output(
+    const struct vcs_package_build_receipt *receipt, const char *output)
+{
+    const struct vcs_package_build_output *selected = NULL;
+    for (size_t i = 0; i < receipt->output_count; ++i)
+        if (strcmp(receipt->outputs[i].path, output) == 0)
+            selected = &receipt->outputs[i];
+    return selected;
+}
+
+static struct zcl_result pr_capture_installed(
+    const char *datadir, const uint8_t package_root[32], const char *output,
+    const struct vcs_package_build_output *selected,
+    struct package_resident_artifact *out)
+{
+    struct package_lifecycle_programs *programs =
+        zcl_calloc(1, sizeof(*programs), "package.resident.programs");
+    if (!programs)
+        return ZCL_ERR(-1, "resident-output-allocation: installed program projection");
+    struct zcl_result result = package_lifecycle_installed_programs(
+        datadir, package_root, programs);
+    if (result.ok) {
+        int n = snprintf(out->locator, sizeof(out->locator), "%s/%s",
+                         programs->install_dir, output);
+        if (n < 0 || (size_t)n >= sizeof(out->locator))
+            result = ZCL_ERR(-1, "resident-locator-bound: installed path is too long");
+        else
+            result = pr_capture(out->locator, selected, &out->accepted);
+    }
+    free(programs);
+    return result;
+}
+
 static struct zcl_result pr_read_output(
     const char *datadir, const uint8_t package_root[32],
     const uint8_t receipt_id[32], const char *output,
@@ -71,26 +105,11 @@ static struct zcl_result pr_read_output(
     if (memcmp(receipt->package_root, package_root, 32) != 0 ||
         !vcs_package_build_installable(receipt))
         return ZCL_ERR(-1, "resident-receipt-refused: package or build verdict differs");
-    const struct vcs_package_build_output *selected = NULL;
-    for (size_t i = 0; i < receipt->output_count; ++i)
-        if (strcmp(receipt->outputs[i].path, output) == 0)
-            selected = &receipt->outputs[i];
+    const struct vcs_package_build_output *selected = pr_find_output(receipt, output);
     if (!selected || strncmp(output, "bin/", 4) != 0)
         return ZCL_ERR(-1, "resident-output-refused: select an exact installed program");
-    struct package_lifecycle_programs *programs = zcl_calloc(1, sizeof(*programs), "package.resident.programs");
-    if (!programs)
-        return ZCL_ERR(-1, "resident-output-allocation: installed program projection");
-    struct zcl_result result = package_lifecycle_installed_programs(
-        datadir, package_root, programs);
-    if (result.ok) {
-        int n = snprintf(out->locator, sizeof(out->locator), "%s/%s",
-                         programs->install_dir, output);
-        if (n < 0 || (size_t)n >= sizeof(out->locator))
-            result = ZCL_ERR(-1, "resident-locator-bound: installed path is too long");
-        else
-            result = pr_capture(out->locator, selected, &out->accepted);
-    }
-    free(programs);
+    struct zcl_result result = pr_capture_installed(
+        datadir, package_root, output, selected, out);
     if (!result.ok) return result;
     memcpy(out->package_root, package_root, 32);
     memcpy(out->receipt_id, receipt_id, 32);

@@ -154,6 +154,71 @@ static bool adc_lines(struct zcl_command_reply *reply,
     return ok;
 }
 
+#if !defined(_WIN32)
+static bool adc_job_prepare(const char *datadir, char *anchor, size_t anchor_cap,
+                            uint8_t random[18], char token[33],
+                            struct an_scratch *scratch,
+                            struct zcl_command_reply *reply)
+{
+    if (!app_receive_profile_validate(datadir, anchor, anchor_cap, reply)) return false;
+    if (!rng_host_fill(random, 18)) {
+        zcl_package_copy_fail(reply, "NETWORK_UNAVAILABLE", false,
+                              "cannot prepare a private connection", ADC_COMMAND);
+        return false;
+    }
+    zcl_hex_encode(random, 16, token);
+    if (!an_scratch_create(scratch, anchor, token)) {
+        bool clean = scratch->created && an_scratch_cleanup(scratch, true);
+        if (!scratch->created) {
+            if (scratch->root >= 0) close(scratch->root);
+            if (scratch->parent >= 0) close(scratch->parent);
+        }
+        zcl_package_copy_fail(reply, "TEMP_UNAVAILABLE", scratch->created && !clean,
+                              "cannot safely prepare a private connection", ADC_COMMAND);
+        return false;
+    }
+    return true;
+}
+
+static bool adc_job_invoke(const struct app_network_job_args *args,
+                           struct app_network_job_result *result)
+{
+#if defined(ZCL_TESTING)
+    return zcl_test_app_discover_job
+        ? zcl_test_app_discover_job(zcl_test_app_discover_job_context, args, result)
+        : app_network_job_run(args, result);
+#else
+    return app_network_job_run(args, result);
+#endif
+}
+
+static bool adc_job_finish(struct an_scratch *scratch,
+                           struct app_network_job_result *result, bool ran,
+                           unsigned timeout_ms, struct zcl_command_reply *reply)
+{
+    bool clean = an_scratch_cleanup(scratch, true);
+    /* Discover never keeps carrier bytes: the listing stores nothing and an
+     * ingested offer hands over only the verified frame. */
+    free(result->bytes); result->bytes = NULL; result->len = 0;
+    if (!clean) {
+        zcl_package_copy_fail(reply, "TEMP_CLEANUP_FAILED", true,
+                              "private connection cleanup could not be confirmed", ADC_COMMAND);
+        return false;
+    }
+    if (result->error != APP_NETWORK_OK || (ran && !result->protocol_valid)) {
+        adc_fail_network(reply, result->error);
+        if (app_network_tor_deadline(result, timeout_ms)) {
+            (void)snprintf(reply->error.message, sizeof(reply->error.message),
+                "Tor did not become ready before the connection timed out.");
+            (void)snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+                "Check connectivity and try discovery again.");
+        }
+        return false;
+    }
+    return true;
+}
+#endif
+
 /* One owned scratch round trip; the child is reaped before cleanup. The
  * sandboxed worker machinery is POSIX-only: on Windows the command fails
  * closed as unavailable rather than compiling a path it cannot honor —
@@ -172,58 +237,17 @@ static bool adc_job(const char *datadir, const char *mode, const char *url,
     char anchor[ADC_PATH];
     uint8_t random[18];
     char token[33];
-    if (!app_receive_profile_validate(datadir, anchor, sizeof(anchor), reply)) return false;
-    if (!rng_host_fill(random, sizeof(random))) {
-        zcl_package_copy_fail(reply, "NETWORK_UNAVAILABLE", false,
-                              "cannot prepare a private connection", ADC_COMMAND);
-        return false;
-    }
-    zcl_hex_encode(random, 16, token);
     struct an_scratch scratch;
-    if (!an_scratch_create(&scratch, anchor, token)) {
-        bool clean = scratch.created && an_scratch_cleanup(&scratch, true);
-        if (!scratch.created) {
-            if (scratch.root >= 0) close(scratch.root);
-            if (scratch.parent >= 0) close(scratch.parent);
-        }
-        zcl_package_copy_fail(reply, "TEMP_UNAVAILABLE", scratch.created && !clean,
-                              "cannot safely prepare a private connection", ADC_COMMAND);
+    if (!adc_job_prepare(datadir, anchor, sizeof(anchor), random, token, &scratch, reply))
         return false;
-    }
     unsigned port = 1024u + ((((unsigned)random[16] << 8) | random[17]) %
                              (53569u - 1024u + 1u));
     struct app_network_job_args args = {.mode = mode, .url = url,
         .scratch = scratch.path, .scratch_dev = (uint64_t)scratch.dev,
         .scratch_ino = (uint64_t)scratch.ino, .bootstrap_port = port,
         .timeout_ms = ADC_TIMEOUT_MS, .network = zcl_native_command_network()};
-    bool ran;
-#if defined(ZCL_TESTING)
-    ran = zcl_test_app_discover_job
-        ? zcl_test_app_discover_job(zcl_test_app_discover_job_context, &args, result)
-        : app_network_job_run(&args, result);
-#else
-    ran = app_network_job_run(&args, result);
-#endif
-    bool clean = an_scratch_cleanup(&scratch, true);
-    /* Discover never keeps carrier bytes: the listing stores nothing and an
-     * ingested offer hands over only the verified frame. */
-    free(result->bytes); result->bytes = NULL; result->len = 0;
-    if (!clean) {
-        zcl_package_copy_fail(reply, "TEMP_CLEANUP_FAILED", true,
-                              "private connection cleanup could not be confirmed", ADC_COMMAND);
-        return false;
-    }
-    if (result->error != APP_NETWORK_OK || (ran && !result->protocol_valid)) {
-        adc_fail_network(reply, result->error);
-        if (app_network_tor_deadline(result, args.timeout_ms)) {
-            (void)snprintf(reply->error.message, sizeof(reply->error.message),
-                "Tor did not become ready before the connection timed out.");
-            (void)snprintf(reply->error.next_action, sizeof(reply->error.next_action),
-                "Check connectivity and try discovery again.");
-        }
-        return false;
-    }
-    return true;
+    return adc_job_finish(&scratch, result, adc_job_invoke(&args, result),
+                          args.timeout_ms, reply);
 #endif
 }
 
@@ -260,6 +284,13 @@ static bool adc_ingest_call(const char *frame, struct json_value *body,
     return true;
 }
 
+static bool adc_board_accepted(const struct json_value *ok, const char *id,
+                               const struct json_value *stored, const char *expected)
+{
+    return ok && ok->type == JSON_BOOL && json_get_bool(ok) && id &&
+        !strcmp(id, expected) && stored && stored->type == JSON_BOOL;
+}
+
 /* The node's ingest chain answers; a refusal stores nothing and is final. */
 static bool adc_ingest(const char *frame, const char *expected_id, bool *stored,
                        struct zcl_command_reply *reply)
@@ -270,8 +301,7 @@ static bool adc_ingest(const char *frame, const char *expected_id, bool *stored,
     const struct json_value *ok = json_get(&body, "ok");
     const char *id = json_get_str(json_get(&body, "id"));
     const struct json_value *stored_value = json_get(&body, "stored");
-    bool accepted = ok && ok->type == JSON_BOOL && json_get_bool(ok) &&
-        id && !strcmp(id, expected_id) && stored_value && stored_value->type == JSON_BOOL;
+    bool accepted = adc_board_accepted(ok, id, stored_value, expected_id);
     if (accepted) {
         *stored = json_get_bool(stored_value);
     } else if (ok && ok->type == JSON_BOOL && !json_get_bool(ok)) {
@@ -294,6 +324,25 @@ static bool adc_exact_url(const struct app_network_link *link, const char *offer
 {
     int n = snprintf(url, cap, "http://%s/board/apps/v1/%s", link->onion, offer);
     return n > 0 && (size_t)n < cap;
+}
+
+static bool adc_offer_data(struct zcl_command_reply *reply, const char *offer,
+                           const struct zcl_app_offer_row *row, bool stored,
+                           const char *datadir)
+{
+    char next[4900];
+    bool hinted = zcl_app_hint(next, sizeof(next), datadir,
+        "get %s --root=%s --publisher=%s --offer=%s", row->offer.name,
+        row->offer.root, row->offer.publisher, offer);
+    bool ok = json_push_kv_str(&reply->data, "offer_id", offer) &&
+        json_push_kv_str(&reply->data, "name", row->offer.name) &&
+        json_push_kv_str(&reply->data, "root", row->offer.root) &&
+        json_push_kv_str(&reply->data, "publisher", row->offer.publisher) &&
+        json_push_kv_bool(&reply->data, "ingested", true) &&
+        json_push_kv_bool(&reply->data, "stored", stored);
+    if (hinted) ok = json_push_kv_str(&reply->data, "next", next) && ok;
+    if (!ok) zcl_package_copy_fail(reply, "ALLOC", stored, "cannot describe the ingested offer", ADC_COMMAND);
+    return ok;
 }
 
 /* --offer: fetch the one signed post frame (the worker verifies it, and the
@@ -327,19 +376,7 @@ static bool adc_offer(struct zcl_command_reply *reply,
     }
     bool stored = false;
     if (!adc_ingest(result.frame, offer, &stored, reply)) return false;
-    char next[4900];
-    bool hinted = zcl_app_hint(next, sizeof(next), datadir,
-        "get %s --root=%s --publisher=%s --offer=%s", row.offer.name,
-        row.offer.root, row.offer.publisher, offer);
-    bool ok = json_push_kv_str(&reply->data, "offer_id", offer) &&
-        json_push_kv_str(&reply->data, "name", row.offer.name) &&
-        json_push_kv_str(&reply->data, "root", row.offer.root) &&
-        json_push_kv_str(&reply->data, "publisher", row.offer.publisher) &&
-        json_push_kv_bool(&reply->data, "ingested", true) &&
-        json_push_kv_bool(&reply->data, "stored", stored);
-    if (hinted) ok = json_push_kv_str(&reply->data, "next", next) && ok;
-    if (!ok) zcl_package_copy_fail(reply, "ALLOC", stored, "cannot describe the ingested offer", ADC_COMMAND);
-    return ok;
+    return adc_offer_data(reply, offer, &row, stored, datadir);
 }
 
 /* No --offer: the room listing. Stores nothing anywhere. */
@@ -368,6 +405,30 @@ static bool adc_list(struct zcl_command_reply *reply,
     return json_push_kv_str(&reply->data, "source", link->onion);
 }
 
+static bool adc_reject_link(const char *text, const char *offer,
+                            struct app_network_link *link,
+                            struct zcl_command_reply *reply)
+{
+    if (!text || !text[0] || !app_network_link_parse(text, link)) {
+        zcl_package_copy_fail(reply, "BAD_INPUT", false,
+            "give a 62-char v3 onion, host:port, or the http://…/board/apps/v1[/id] link",
+            ADC_COMMAND);
+        return true;
+    }
+    if (offer && (!adc_hex_id(offer) || (link->exact && strcmp(link->post_id, offer)))) {
+        zcl_package_copy_fail(reply, "BAD_INPUT", false,
+                              "offer must be a 64-hex post id matching any exact link", ADC_COMMAND);
+        return true;
+    }
+    if (link->port) {
+        zcl_package_copy_fail(reply, "BAD_INPUT", false,
+            "the board fetch dials the endpoint's default port; a host:port endpoint is refused",
+            ADC_COMMAND);
+        return true;
+    }
+    return false;
+}
+
 void zcl_native_handle_app_discover(const struct zcl_command_request *request,
                                     struct zcl_command_reply *reply)
 {
@@ -377,23 +438,7 @@ void zcl_native_handle_app_discover(const struct zcl_command_request *request,
     const struct json_value *yes = input ? json_get(input, "yes") : NULL;
     bool confirmed = yes && yes->type == JSON_BOOL && json_get_bool(yes);
     struct app_network_link link;
-    if (!text || !text[0] || !app_network_link_parse(text, &link)) {
-        zcl_package_copy_fail(reply, "BAD_INPUT", false,
-            "give a 62-char v3 onion, host:port, or the http://…/board/apps/v1[/id] link",
-            ADC_COMMAND);
-        return;
-    }
-    if (offer && (!adc_hex_id(offer) || (link.exact && strcmp(link.post_id, offer)))) {
-        zcl_package_copy_fail(reply, "BAD_INPUT", false,
-                              "offer must be a 64-hex post id matching any exact link", ADC_COMMAND);
-        return;
-    }
-    if (link.port) {
-        zcl_package_copy_fail(reply, "BAD_INPUT", false,
-            "the board fetch dials the endpoint's default port; a host:port endpoint is refused",
-            ADC_COMMAND);
-        return;
-    }
+    if (adc_reject_link(text, offer, &link, reply)) return;
     const char *datadir = zcl_package_copy_datadir(input, reply, ADC_COMMAND);
     if (!datadir) return;
     if (offer) adc_offer(reply, &link, offer, confirmed, datadir);

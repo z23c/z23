@@ -257,6 +257,23 @@ static enum rvemu_stop exec_system(struct rvemu_hart *h, uint32_t i, uint64_t *n
     return exec_csr(h, i);
 }
 
+/* ALU, system, atomic, and floating-point opcodes. Anything else is the
+ * original default: F and D, or ILLEGAL. */
+static enum rvemu_stop exec_insn_operate(struct rvemu_hart *h, struct rvemu_mem *m,
+                                         uint32_t i, uint64_t *next)
+{
+    switch (i & 0x7fu) {
+    case OP_IMM: return exec_op_imm(h, i);
+    case OP_IMM32: return exec_op_imm32(h, i);
+    case OP_REG: return exec_op(h, i, 0);
+    case OP_REG32: return exec_op(h, i, 1);
+    case OP_MISC_MEM: return exec_misc_mem(h, i);
+    case OP_SYSTEM: return exec_system(h, i, next);
+    case OP_AMO: return rvemu_exec_amo(h, m, i);
+    default: return rvemu_fpu_exec(h, m, i);
+    }
+}
+
 static enum rvemu_stop exec_insn(struct rvemu_hart *h, struct rvemu_mem *m,
                                  uint32_t i, unsigned len, uint64_t *next)
 {
@@ -268,14 +285,7 @@ static enum rvemu_stop exec_insn(struct rvemu_hart *h, struct rvemu_mem *m,
     case OP_BRANCH: return exec_branch(h, i, next);
     case OP_LOAD: return exec_load(h, m, i);
     case OP_STORE: return exec_store(h, m, i);
-    case OP_IMM: return exec_op_imm(h, i);
-    case OP_IMM32: return exec_op_imm32(h, i);
-    case OP_REG: return exec_op(h, i, 0);
-    case OP_REG32: return exec_op(h, i, 1);
-    case OP_MISC_MEM: return exec_misc_mem(h, i);
-    case OP_SYSTEM: return exec_system(h, i, next);
-    case OP_AMO: return rvemu_exec_amo(h, m, i);
-    default: return rvemu_fpu_exec(h, m, i); /* F and D opcodes, else ILLEGAL */
+    default: return exec_insn_operate(h, m, i, next);
     }
 }
 

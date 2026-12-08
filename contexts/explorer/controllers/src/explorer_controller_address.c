@@ -43,22 +43,39 @@ struct explorer_mirror_stamp {
     int64_t next_height;
 };
 
+/* Same short-circuit order as the original first refusal in explorer_mirror_stamp. */
+static bool explorer_mirror_service_ready(struct node_db *ndb,
+    struct utxo_mirror_sync_service *svc, uint64_t *generation)
+{
+    return svc && svc->ndb == ndb && atomic_load(&svc->thread_started) &&
+        atomic_load(&svc->state) == UTXO_MIRROR_SYNC_RUNNING &&
+        atomic_load(&svc->mirror_health) == UTXO_MIRROR_HEALTHY &&
+        utxo_mirror_sync_audit_snapshot(generation);
+}
+
+/* Height, frontier, and pass are already loaded. The second snapshot and the
+ * repeated running/healthy reads stay after those loads. */
+static bool explorer_mirror_service_stable(struct utxo_mirror_sync_service *svc,
+    int64_t next, int64_t frontier, int64_t pass, uint64_t before, uint64_t *after)
+{
+    return next > 0 && next == frontier && pass > 0 &&
+        utxo_mirror_sync_audit_snapshot(after) && before == *after &&
+        g_utxo_mirror_sync == svc &&
+        atomic_load(&svc->state) == UTXO_MIRROR_SYNC_RUNNING &&
+        atomic_load(&svc->mirror_health) == UTXO_MIRROR_HEALTHY;
+}
+
 /* Health and counters are observations, not a lock on future chain changes. */
 static bool explorer_mirror_stamp(struct node_db *ndb, struct explorer_mirror_stamp *stamp)
 {
     struct utxo_mirror_sync_service *svc = g_utxo_mirror_sync;
     uint64_t before, after;
-    if (!svc || svc->ndb != ndb || !atomic_load(&svc->thread_started) ||
-        atomic_load(&svc->state) != UTXO_MIRROR_SYNC_RUNNING ||
-        atomic_load(&svc->mirror_health) != UTXO_MIRROR_HEALTHY ||
-        !utxo_mirror_sync_audit_snapshot(&before)) return false;
+    if (!explorer_mirror_service_ready(ndb, svc, &before)) return false;
     int64_t next = atomic_load(&svc->last_mirror_height);
     int64_t frontier = atomic_load(&svc->last_frontier);
     int64_t pass = atomic_load(&svc->last_pass_unix);
-    if (next <= 0 || next != frontier || pass <= 0 ||
-        !utxo_mirror_sync_audit_snapshot(&after) || before != after ||
-        g_utxo_mirror_sync != svc || atomic_load(&svc->state) != UTXO_MIRROR_SYNC_RUNNING ||
-        atomic_load(&svc->mirror_health) != UTXO_MIRROR_HEALTHY) return false;
+    if (!explorer_mirror_service_stable(svc, next, frontier, pass, before, &after))
+        return false; // raw-return-ok:mirror-predicate-caller-refuses-stamp
     *stamp = (struct explorer_mirror_stamp){.service = svc, .generation = after, .next_height = next};
     return true;
 }
