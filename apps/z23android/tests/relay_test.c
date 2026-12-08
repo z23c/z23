@@ -1,5 +1,16 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void relay_test_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "relay_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "bridge_auth.h"
 #include "relay.h"
 #include "json/json.h"
@@ -343,7 +354,7 @@ static void persistent_cases(const char *dir, const char *path)
     rotate_token(dir, path, token_path, port);
     assert(!zapp_relay_rotate());
 }
-int main(int argc, char **argv)
+static int relay_test_main(int argc, char **argv)
 {
     assert(argc == 2);
     signal(SIGABRT, reap_child); signal(SIGALRM, reap_child); alarm(60);
@@ -351,4 +362,17 @@ int main(int argc, char **argv)
     ephemeral_cases(argv[1], path);
     persistent_cases(argv[1], path);
     puts("relay tests passed"); return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    relay_test_win_refuse();
+    return 1;
+#else
+    return relay_test_main(argc, argv);
+#endif
 }

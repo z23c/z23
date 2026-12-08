@@ -1,5 +1,16 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void wallet_run_test_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "wallet_run_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "operations.h"
 #include "startup_auth.h"
 #include "setup_state.h"
@@ -407,7 +418,7 @@ static void pending_start_gate_tests(struct zapp_runtime *r)
 
 }
 
-int main(int argc, char **argv)
+static int wallet_run_test_main(int argc, char **argv)
 {
     if (argc > 1) return fake_node(argc, argv);
     const char *root = getenv("ZAPP_TEST_DIR");
@@ -484,4 +495,17 @@ int main(int argc, char **argv)
     zapp_startup_auth_free(r.startup_auth); pthread_mutex_destroy(&r.mutex);
     puts("wallet_run_test: ok");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    wallet_run_test_win_refuse();
+    return 1;
+#else
+    return wallet_run_test_main(argc, argv);
+#endif
 }

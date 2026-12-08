@@ -3,6 +3,17 @@
 #define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void rvm_public_fixtures_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_rvmachine_public_fixtures: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -306,7 +317,7 @@ static void bootstrap_controls(void)
         printf("PASS bootstrap %s\n", cases[i].arg);
     }
 }
-int main(void)
+static int rvm_public_fixtures_main(void)
 {
     struct child_pipes descendant = launch(false, "--harness-descendant", FIXTURE_OK);
     finish(descendant, 0);
@@ -319,4 +330,15 @@ int main(void)
     puts("PASS public port T/P/CLOSE and refusals");
     bootstrap_controls();
     return 0;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    rvm_public_fixtures_win_refuse();
+    return 1;
+#else
+    return rvm_public_fixtures_main();
+#endif
 }

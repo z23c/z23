@@ -1,6 +1,17 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: zpool test suite.  Exits nonzero on the first failure. */
 #define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void zpool_test_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_zpool: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "zpool/zpool.h"
 
 #include <stdio.h>
@@ -453,7 +464,7 @@ static void test_cli_numeric_signs(void) {
   CHECK(errno != ERANGE);
 }
 
-int main(void) {
+static int zpool_test_main(void) {
   test_cli_numeric_signs();
   test_cli_capacity();
   test_cli_bounds();
@@ -474,4 +485,15 @@ int main(void) {
   }
   puts("test_zpool: all tests passed");
   return 0;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    zpool_test_win_refuse();
+    return 1;
+#else
+    return zpool_test_main();
+#endif
 }
