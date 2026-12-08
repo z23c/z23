@@ -7,6 +7,26 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+struct zcl_fri_run;
+struct zcl_fri_trace;
+
+static void frr_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("fixed_result_image_run: unavailable on Windows\n", stderr);
+    fputs("The image runner is a POSIX process check and cannot run on Windows.\n",
+          stderr);
+}
+#else
 #include "fixed_result_image.h"
 
 #include "base/safe_alloc.h"
@@ -43,7 +63,7 @@ static void frr_child(const struct zcl_fri_run *r)
     _exit(127);
 }
 
-bool zcl_fri_run_wait(const struct zcl_fri_run *r, int *exit_code)
+static bool frr_run_wait_posix(const struct zcl_fri_run *r, int *exit_code)
 {
     *exit_code = -1;
     pid_t pid = fork();
@@ -98,13 +118,13 @@ static const char *frr_strace_path(void)
     return frr_strace_buf;
 }
 
-bool zcl_fri_strace_available(void)
+static bool frr_strace_available_posix(void)
 {
     return frr_strace_path() != NULL;
 }
 
-bool zcl_fri_trace_run(const struct zcl_fri_run *r, const char *trace_dir,
-                       int *exit_code)
+static bool frr_trace_run_posix(const struct zcl_fri_run *r, const char *trace_dir,
+                               int *exit_code)
 {
     const char *strace = frr_strace_path();
     char out[PATH_MAX];
@@ -123,7 +143,7 @@ bool zcl_fri_trace_run(const struct zcl_fri_run *r, const char *trace_dir,
     struct zcl_fri_run traced = *r;
     traced.argv = argv;
     traced.path = strace;
-    return zcl_fri_run_wait(&traced, exit_code);
+    return frr_run_wait_posix(&traced, exit_code);
 }
 
 /* ── strace line parser ──────────────────────────────────────────────── */
@@ -317,8 +337,8 @@ static bool frr_pend(const struct frr_call *c, char pending[512])
     return n > 0 && n < 512;
 }
 
-bool zcl_fri_trace_parse_line(struct zcl_fri_trace *t, const char *line,
-                              const char *cwd, char pending[512])
+static bool frr_trace_parse_line_posix(struct zcl_fri_trace *t, const char *line,
+                                      const char *cwd, char pending[512])
 {
     if (!line[0] || strncmp(line, "+++", 3) == 0 || strncmp(line, "---", 3) == 0)
         return true;
@@ -351,7 +371,7 @@ static bool frr_parse_file(struct zcl_fri_trace *t, const char *path,
     while (ok && (n = getline(&line, &cap, f)) > 0) {
         if (line[n - 1] != '\n') { ok = frr_fail(t, ZCL_FRI_WHY_TRACE, line); break; }
         line[n - 1] = '\0';
-        ok = zcl_fri_trace_parse_line(t, line, cwd, pending);
+        ok = frr_trace_parse_line_posix(t, line, cwd, pending);
     }
     if (ok && (ferror(f) || pending[0])) ok = frr_fail(t, ZCL_FRI_WHY_TRACE, path);
     free(line);
@@ -359,8 +379,8 @@ static bool frr_parse_file(struct zcl_fri_trace *t, const char *path,
     return ok;
 }
 
-bool zcl_fri_trace_parse_dir(struct zcl_fri_trace *t, const char *dir,
-                             const char *cwd)
+static bool frr_trace_parse_dir_posix(struct zcl_fri_trace *t, const char *dir,
+                                     const char *cwd)
 {
     DIR *d = opendir(dir);
     if (!d) return frr_fail(t, ZCL_FRI_WHY_TRACE, dir);
@@ -379,9 +399,85 @@ bool zcl_fri_trace_parse_dir(struct zcl_fri_trace *t, const char *dir,
     return ok && (files > 0 || frr_fail(t, ZCL_FRI_WHY_TRACE, dir));
 }
 
-void zcl_fri_trace_free(struct zcl_fri_trace *t)
+static void frr_trace_free_posix(struct zcl_fri_trace *t)
 {
     for (size_t i = 0; i < t->count; i++) free(t->v[i].path);
     free(t->v);
     memset(t, 0, sizeof(*t));
+}
+#endif
+
+bool zcl_fri_run_wait(const struct zcl_fri_run *r, int *exit_code)
+{
+#if defined(_WIN32)
+    (void)r;
+    *exit_code = -1;
+    frr_win_refuse();
+    return false;
+#else
+    return frr_run_wait_posix(r, exit_code);
+#endif
+}
+
+bool zcl_fri_strace_available(void)
+{
+#if defined(_WIN32)
+    frr_win_refuse();
+    return false;
+#else
+    return frr_strace_available_posix();
+#endif
+}
+
+bool zcl_fri_trace_run(const struct zcl_fri_run *r, const char *trace_dir,
+                       int *exit_code)
+{
+#if defined(_WIN32)
+    (void)r;
+    (void)trace_dir;
+    *exit_code = -1;
+    frr_win_refuse();
+    return false;
+#else
+    return frr_trace_run_posix(r, trace_dir, exit_code);
+#endif
+}
+
+bool zcl_fri_trace_parse_line(struct zcl_fri_trace *t, const char *line,
+                              const char *cwd, char pending[512])
+{
+#if defined(_WIN32)
+    (void)t;
+    (void)line;
+    (void)cwd;
+    (void)pending;
+    frr_win_refuse();
+    return false;
+#else
+    return frr_trace_parse_line_posix(t, line, cwd, pending);
+#endif
+}
+
+bool zcl_fri_trace_parse_dir(struct zcl_fri_trace *t, const char *dir,
+                             const char *cwd)
+{
+#if defined(_WIN32)
+    (void)t;
+    (void)dir;
+    (void)cwd;
+    frr_win_refuse();
+    return false;
+#else
+    return frr_trace_parse_dir_posix(t, dir, cwd);
+#endif
+}
+
+void zcl_fri_trace_free(struct zcl_fri_trace *t)
+{
+#if defined(_WIN32)
+    (void)t;
+    frr_win_refuse();
+#else
+    frr_trace_free_posix(t);
+#endif
 }

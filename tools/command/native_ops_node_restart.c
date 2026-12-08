@@ -69,11 +69,13 @@
 #define NR_PLATFORM "this platform"
 #endif
 
-#ifdef NR_PLATFORM
+#if defined(_WIN32) || defined(__APPLE__) || !defined(__linux__)
+#include <errno.h>
 static void nr_handle(const struct zcl_command_request *request,
                       struct zcl_command_reply *reply)
 {
     (void)request;
+    errno = ENOSYS;
     if (reply)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_FAILED, "UNSUPPORTED",
@@ -594,7 +596,7 @@ static void nr_handle(const struct zcl_command_request *request,
         nr_run(unit, wait_s, reply);
 }
 
-#endif /* NR_PLATFORM */
+#endif /* unsupported platform: Windows, macOS, or not Linux */
 
 /* One public entry; each platform arm above supplies its own static nr_handle. */
 void zcl_native_handle_ops_node_restart(const struct zcl_command_request *request,

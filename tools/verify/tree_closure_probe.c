@@ -3,7 +3,25 @@
  * Self-test for tools/verify/tree_closure.c and fixed_result_closure.c.
  * Run from the repository root through tools/verify/tree_closure_probe.sh,
  * which passes its own name as argv[1]. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+
+static void tcp_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("tree_closure_probe: unavailable on Windows\n", stderr);
+    fputs("The tree closure probe is a POSIX process check and cannot run on Windows.\n",
+          stderr);
+}
+#else
 #include "sha3/sha3.h"
 
 #include <ctype.h>
@@ -505,7 +523,7 @@ static void tcp_make_work(void)
     if (getenv("TREE_CLOSURE_PROBE_READY")) fputs("ready\n", stderr);
 }
 
-int main(int argc, char **argv)
+static int tcp_posix_main(int argc, char **argv)
 {
     g_name = argc > 1 ? argv[1] : "tree_closure_probe";
     bool ok = argc == 4 && !strcmp(argv[2], "/usr/bin/gcc") &&
@@ -534,4 +552,17 @@ int main(int argc, char **argv)
          "gcc_driver_invocations=4 actual_compiles=3 "
          "proof_launches_avoided=0 attestation_eligible=0");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    tcp_win_refuse();
+    return 2;
+#else
+    return tcp_posix_main(argc, argv);
+#endif
 }
