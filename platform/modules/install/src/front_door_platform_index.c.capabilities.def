@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare zero-I/O capability for pure platform-index parser/judge. */
+ZCL_MODULE_CAPABILITY("platform/modules/install/src/front_door_platform_index.c",
+    CAP_NONE,
+    "Pure in-memory z23-pindex-v1 parser, canonical formatter, and policy judge; reaches no file, clock, process, or network symbol.")

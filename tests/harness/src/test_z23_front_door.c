@@ -930,6 +930,127 @@ static int case_fetch_errors(void)
 #endif
     return failures;
 }
+static const char k_valid_pindex[] =
+    "z23-pindex-v1\n"
+    "release=z23-080072adc6\n"
+    "seq=42\n"
+    "issued=1796700000\n"
+    "expires=1799300000\n"
+    "mirror=https://z23.sh\n"
+    "mirror=https://mirror2.z23.example\n"
+    "platform=linux-x86_64:"
+    "1111111111111111111111111111111111111111111111111111111111111111:"
+    "2222222222222222222222222222222222222222222222222222222222222222:"
+    "3333333333333333333333333333333333333333333333333333333333333333\n"
+    "platform=darwin-arm64:"
+    "4444444444444444444444444444444444444444444444444444444444444444:"
+    "5555555555555555555555555555555555555555555555555555555555555555:"
+    "6666666666666666666666666666666666666666666666666666666666666666\n"
+    "platform=windows-x86_64:"
+    "7777777777777777777777777777777777777777777777777777777777777777:"
+    "8888888888888888888888888888888888888888888888888888888888888888:"
+    "9999999999999999999999999999999999999999999999999999999999999999\n";
+
+static int case_platform_index_format(const struct fd_platform_index *idx)
+{
+    int failures = 0;
+    enum fd_pindex_err err = FD_PINDEX_OK;
+    char out[FD_PINDEX_TEXT_MAX];
+    size_t written = 0;
+    bool formatted = fd_pindex_format(idx, out, sizeof(out), &written, &err);
+    FD_CHECK("canonical format round-trips byte-for-byte",
+             formatted && err == FD_PINDEX_OK &&
+             written == sizeof(k_valid_pindex) - 1u &&
+             memcmp(out, k_valid_pindex, written) == 0);
+    bool short_refused = !fd_pindex_format(idx, out, 32u, &written, &err);
+    FD_CHECK("short buffer refuses formatting",
+             short_refused && err == FD_PINDEX_ERR_TOO_LARGE);
+    return failures;
+}
+
+static int case_platform_index_valid(void)
+{
+    int failures = 0;
+    struct fd_platform_index idx;
+    enum fd_pindex_err err = FD_PINDEX_OK;
+    bool parsed = fd_pindex_parse(k_valid_pindex, sizeof(k_valid_pindex) - 1u, &idx, &err);
+    bool meta_ok = parsed && err == FD_PINDEX_OK &&
+                   strcmp(idx.release_id, "z23-080072adc6") == 0 &&
+                   idx.seq == 42u && idx.mirror_count == 2u && idx.platform_count == 3u;
+    FD_CHECK("multi-platform index parses cleanly", meta_ok);
+
+    const struct fd_platform_entry *win = fd_pindex_find_platform(&idx, "windows-x86_64");
+    const struct fd_platform_entry *lin = fd_pindex_find_platform(&idx, "linux-x86_64");
+    const struct fd_platform_entry *mac = fd_pindex_find_platform(&idx, "darwin-arm64");
+    bool entries_ok = win != NULL && lin != NULL && mac != NULL &&
+                      win->manifest_sha256[0] == '7' &&
+                      win->installer_sha256[0] == '8' &&
+                      win->bootstrap_sha256[0] == '9';
+    FD_CHECK("platform lookup resolves linux, darwin, windows and refuses unknown",
+             entries_ok && fd_pindex_find_platform(&idx, "freebsd-amd64") == NULL);
+    failures += case_platform_index_format(&idx);
+    return failures;
+}
+
+static int case_platform_index_policy(void)
+{
+    int failures = 0;
+    struct fd_platform_index idx;
+    enum fd_pindex_err err = FD_PINDEX_OK;
+    bool ok = fd_pindex_parse(k_valid_pindex, sizeof(k_valid_pindex) - 1u, &idx, &err);
+    FD_CHECK("policy accepts valid window and monotonic seq",
+             ok && fd_pindex_check_policy(&idx, 1796800000u, 42u, &err) &&
+             err == FD_PINDEX_OK);
+    FD_CHECK("policy refuses expired index",
+             ok && !fd_pindex_check_policy(&idx, 1799300001u, 42u, &err) &&
+             err == FD_PINDEX_ERR_EXPIRED);
+    FD_CHECK("policy refuses rollback seq",
+             ok && !fd_pindex_check_policy(&idx, 1796800000u, 43u, &err) &&
+             err == FD_PINDEX_ERR_ROLLBACK);
+    FD_CHECK("error string table covers all codes",
+             strcmp(fd_pindex_err_str(FD_PINDEX_ERR_ROLLBACK), "index-rollback-refused") == 0 &&
+             strcmp(fd_pindex_err_str(FD_PINDEX_ERR_EXPIRED), "index-expired") == 0);
+    return failures;
+}
+
+static int case_platform_index_refusals(void)
+{
+    int failures = 0;
+    static const struct { const char *name; const char *body; enum fd_pindex_err want; } bad[] = {
+        { "wrong version refused", "z23-pindex-v2\nrelease=r1\nseq=1\nissued=1\nexpires=2\nmirror=https://z23.sh\nplatform=windows-x86_64:1111111111111111111111111111111111111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\n", FD_PINDEX_ERR_VERSION },
+        { "http mirror refused", "z23-pindex-v1\nrelease=r1\nseq=1\nissued=1\nexpires=2\nmirror=http://z23.sh\nplatform=windows-x86_64:1111111111111111111111111111111111111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\n", FD_PINDEX_ERR_BAD_VALUE },
+        { "all-zero digest refused", "z23-pindex-v1\nrelease=r1\nseq=1\nissued=1\nexpires=2\nmirror=https://z23.sh\nplatform=windows-x86_64:0000000000000000000000000000000000000000000000000000000000000000:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\n", FD_PINDEX_ERR_BAD_VALUE },
+        { "duplicate platform refused", "z23-pindex-v1\nrelease=r1\nseq=1\nissued=1\nexpires=2\nmirror=https://z23.sh\nplatform=windows-x86_64:1111111111111111111111111111111111111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\nplatform=windows-x86_64:4444444444444444444444444444444444444444444444444444444444444444:5555555555555555555555555555555555555555555555555555555555555555:6666666666666666666666666666666666666666666666666666666666666666\n", FD_PINDEX_ERR_DUPLICATE },
+        { "reversed window refused", "z23-pindex-v1\nrelease=r1\nseq=1\nissued=200\nexpires=200\nmirror=https://z23.sh\nplatform=windows-x86_64:1111111111111111111111111111111111111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\n", FD_PINDEX_ERR_BAD_VALUE },
+        { "missing mirrors refused", "z23-pindex-v1\nrelease=r1\nseq=1\nissued=1\nexpires=2\nplatform=windows-x86_64:1111111111111111111111111111111111111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222:3333333333333333333333333333333333333333333333333333333333333333\n", FD_PINDEX_ERR_MISSING },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct fd_platform_index tmp;
+        enum fd_pindex_err berr = FD_PINDEX_OK;
+        FD_CHECK(bad[i].name,
+                 !fd_pindex_parse(bad[i].body, strlen(bad[i].body), &tmp, &berr) &&
+                 berr == bad[i].want && tmp.platform_count == 0);
+    }
+    struct fd_platform_index idx;
+    enum fd_pindex_err err = FD_PINDEX_OK;
+    char with_nul[sizeof(k_valid_pindex)];
+    memcpy(with_nul, k_valid_pindex, sizeof(k_valid_pindex));
+    with_nul[20] = '\0';
+    FD_CHECK("embedded NUL refused",
+             !fd_pindex_parse(with_nul, sizeof(k_valid_pindex) - 1u, &idx, &err) &&
+             err == FD_PINDEX_ERR_SYNTAX);
+    return failures;
+}
+
+static int case_platform_index(void)
+{
+    int failures = 0;
+    failures += case_platform_index_valid();
+    failures += case_platform_index_policy();
+    failures += case_platform_index_refusals();
+    return failures;
+}
+
 int test_z23_front_door(void)
 {
     int failures = 0;
@@ -942,6 +1063,7 @@ int test_z23_front_door(void)
     failures += case_unreachable_list_overflow();
     failures += case_attest_arg();
     failures += case_platform();
+    failures += case_platform_index();
     failures += case_dns_query();
     failures += case_dns_parse();
     failures += case_shim_pin();

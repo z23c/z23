@@ -194,4 +194,62 @@ enum fd_dns_status {
 enum fd_dns_status fd_dns_txt_parse(const unsigned char *msg, size_t len,
                                     uint16_t id, struct fd_dns_txt *out);
 
+/* ── Multi-platform release index (z23-pindex-v1) ─────────────────────────
+ * Unlike z23-pin-v1 (single manifest digest), a platform index binds per-triple
+ * release-manifest, second-stage installer, and front-door bootstrap SHA-256
+ * digests together with immutable release identity, monotonic rollback floor,
+ * validity window (issued_at < expires_at), and interchangeable HTTPS mirrors.
+ * Canonical wire text is line-oriented key=value ASCII ending in LF. */
+#define FD_PINDEX_VERSION "z23-pindex-v1"
+#define FD_PINDEX_RELEASE_MAX 64u
+#define FD_PINDEX_URL_MAX 192u
+#define FD_PINDEX_MAX_PLATFORMS 8u
+#define FD_PINDEX_MAX_MIRRORS 8u
+#define FD_PINDEX_TEXT_MAX 4096u
+
+enum fd_pindex_err {
+    FD_PINDEX_OK = 0,
+    FD_PINDEX_ERR_ARGS,
+    FD_PINDEX_ERR_TOO_LARGE,
+    FD_PINDEX_ERR_VERSION,
+    FD_PINDEX_ERR_SYNTAX,
+    FD_PINDEX_ERR_DUPLICATE,
+    FD_PINDEX_ERR_MISSING,
+    FD_PINDEX_ERR_BAD_VALUE,
+    FD_PINDEX_ERR_LIMIT,
+    FD_PINDEX_ERR_EXPIRED,
+    FD_PINDEX_ERR_ROLLBACK,
+    FD_PINDEX_ERR_PLATFORM_MISSING,
+};
+
+struct fd_platform_entry {
+    char triple[FD_TRIPLE_MAX];
+    char manifest_sha256[FD_HEX_LEN + 1];
+    char installer_sha256[FD_HEX_LEN + 1];
+    char bootstrap_sha256[FD_HEX_LEN + 1];
+};
+
+struct fd_platform_index {
+    char release_id[FD_PINDEX_RELEASE_MAX];
+    uint64_t seq;
+    uint64_t issued_at;
+    uint64_t expires_at;
+    struct fd_platform_entry platforms[FD_PINDEX_MAX_PLATFORMS];
+    size_t platform_count;
+    char mirrors[FD_PINDEX_MAX_MIRRORS][FD_PINDEX_URL_MAX];
+    size_t mirror_count;
+};
+
+bool fd_pindex_parse(const char *text, size_t len,
+                     struct fd_platform_index *out, enum fd_pindex_err *err);
+bool fd_pindex_format(const struct fd_platform_index *idx,
+                      char *out, size_t cap, size_t *written,
+                      enum fd_pindex_err *err);
+bool fd_pindex_check_policy(const struct fd_platform_index *idx,
+                            uint64_t now_unix, uint64_t min_seq,
+                            enum fd_pindex_err *err);
+const struct fd_platform_entry *fd_pindex_find_platform(
+    const struct fd_platform_index *idx, const char *triple);
+const char *fd_pindex_err_str(enum fd_pindex_err err);
+
 #endif /* ZCL_INSTALL_FRONT_DOOR_H */
