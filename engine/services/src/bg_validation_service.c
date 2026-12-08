@@ -1072,21 +1072,10 @@ static void bg_validation_save_checkpoint(struct bg_validation_service *svc,
         save_skips(&svc->progress_store, total_skips);
         save_progress(&svc->progress_store, h);
 
-        /* Bound peak RSS. Every block here churns large transient
-         * heap — a per-block undo buffer (up to MAX_UNDO_READ = 4 MB),
-         * the script_check_item array, and a fully-deserialized block
-         * (hundreds of small tx/vin/vout/joinsplit allocations) — all
-         * freed before the next iteration. The PER-BLOCK footprint is
-         * already bounded, but glibc keeps freed chunks in its arenas
-         * instead of returning them to the OS, so RESIDENT memory
-         * stair-steps upward as the walk deepens (~1.5 GB -> 2.4 GB+
-         * over millions of blocks) and never falls back. malloc_trim
-         * hands the retained pages back to the kernel, flattening peak
-         * RSS. This is purely memory discipline — it does not change
-         * what gets verified. Same idiom fast_sync.c uses after its
-         * bulk UTXO serialization. Called once per SAVE_INTERVAL
-         * (1000 blocks) so the cost is negligible vs. the per-block
-         * crypto. */
+        /* Bound peak RSS. glibc keeps freed chunks in its arenas, so
+         * resident memory stair-steps over a long walk. malloc_trim
+         * returns those pages once per SAVE_INTERVAL. This does not
+         * change what gets verified. */
         platform_allocator_release_free_pages();
     }
 }
@@ -1211,7 +1200,7 @@ static struct bg_walk_start bg_validation_campaign_start(
     return bg_validation_walk_start(svc, external_seeded, seed_floor);
 }
 
-static void *bg_validation_thread(void *arg)
+static void *bg_validation_thread_run(void *arg)
 {
     struct bg_validation_service *svc = arg;
     struct main_state *ms = svc->ms;
@@ -1354,6 +1343,13 @@ restart_private_walk: ;
     }
     bg_validation_supervisor_done();
     return NULL;
+}
+
+static void *bg_validation_thread(void *arg)
+{
+    void *rc = bg_validation_thread_run(arg);
+    bg_validation_undo_cache_reset();
+    return rc;
 }
 
 /* ── Public API ──────────────────────────────────────────────── */

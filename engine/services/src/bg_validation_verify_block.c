@@ -33,137 +33,28 @@
 #include "validation/main_constants.h"
 #include "consensus/upgrades.h"
 #include "consensus/validation.h"
-#include "storage/disk_block_io.h"
 #include "coins/undo.h"
 #include "script/interpreter.h"
 #include "script/script_flags.h"
-#include "platform/positioned_file.h"
-#include "jobs/utxo_apply_delta_undo.h"
 #include "services/undo_rev_index.h"
-#include "storage/progress_store.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* ── Read undo data for a block ──────────────────────────────── */
-
-/* Maximum bytes to read for a single block's undo data.
- * Typical blocks need <1MB; even dust-attack blocks fit in 4MB.
- * This caps memory per-block without rejecting large rev files. */
-#define MAX_UNDO_READ  (4 * 1024 * 1024)
-
-/* `*out_of_memory` is set only when the read buffer could not be allocated;
- * every other failure, a bad record included, is missing undo. */
-static bool read_block_undo(struct block_undo *undo, const struct block_index *pindex,
-                            const char *datadir, bool *out_of_memory)
-{
-    block_undo_init(undo);
-
-    struct disk_block_pos undo_pos = { .nFile = -1, .nPos = 0 };
-    if (!block_index_undo_pos_snapshot(pindex, &undo_pos, NULL)) return false; // raw-return-ok:missing-undo-is-counted-as-script-skip
-
-    if (undo_pos.nPos == 0) LOG_FAIL("bg_validation", "read_block_undo: undo pos is 0 for file %d", undo_pos.nFile);
-
-    char path[512];
-    get_block_pos_filename(path, sizeof(path), datadir, &undo_pos, "rev");
-
-    struct platform_positioned_file file;
-    platform_positioned_file_init(&file);
-    if (!platform_positioned_file_open(&file, path))
-        LOG_FAIL("bg_validation", "read_block_undo: cannot open %s", path);
-
-    uint64_t file_size = 0;
-    if (!platform_positioned_file_size(&file, &file_size) || file_size == 0) {
-        platform_positioned_file_close(&file);
-        LOG_FAIL("bg_validation", "read_block_undo: size failed or empty file %s", path);
-    }
-
-    /* Read from undo_pos.nPos, capped at MAX_UNDO_READ.
-     * The deserializer is stream-based and stops when done — we don't
-     * need to read to EOF. This keeps memory bounded per block. */
-    uint64_t offset = undo_pos.nPos;
-    if (offset >= file_size) {
-        platform_positioned_file_close(&file);
-        LOG_FAIL("bg_validation", "read_block_undo: no data available at pos %u in %s",
-                 undo_pos.nPos, path);
-    }
-    uint64_t available = file_size - offset;
-    size_t read_len = available < MAX_UNDO_READ
-        ? (size_t)available : MAX_UNDO_READ;
-
-    uint8_t *buf = zcl_malloc(read_len, "bg_valid undo buf");
-    if (!buf) {
-        *out_of_memory = true;
-        platform_positioned_file_close(&file);
-        LOG_FAIL("bg_validation", "read_block_undo: malloc failed for %zu bytes", read_len);
-    }
-
-    int64_t nread = platform_positioned_file_read(&file, buf, read_len,
-                                                  offset);
-    platform_positioned_file_close(&file);
-
-    if (nread <= 0) {
-        free(buf);
-        LOG_FAIL("bg_validation", "read_block_undo: positioned read returned %lld for %s",
-                 (long long)nread, path);
-    }
-
-    struct byte_stream s;
-    stream_init_from_data(&s, buf, (size_t)nread);
-    bool ok = block_undo_deserialize(undo, &s);
-    free(buf);
-    return ok;
-}
 
 /* ── Undo from the reducer's own inverse-delta record ───────────
  *
  * A block this node connected itself has no rev record: the utxo_apply stage
  * keeps its spent-coin pre-images in `utxo_apply_delta` instead, co-committed
- * with the coins and the stage cursor (jobs/utxo_apply_delta_undo.h). That
- * row is read through an independent read-only connection so the walk never
- * waits behind a reducer batch; if the reader is unavailable or busy, the
- * singleton answers under its lock. A row for another block hash, or one that
- * does not name exactly this block's prevouts, yields no undo and the block's
- * transparent txs stay counted as unverified. */
-static _Atomic uint64_t g_undo_from_delta_blocks = 0;
-
-uint64_t bg_validation_undo_from_delta_blocks(void)
-{
-    return atomic_load(&g_undo_from_delta_blocks);
-}
-
-static bool read_delta_undo(struct block_undo *undo, const struct block *block,
-                            const struct block_index *pindex)
-{
-    block_undo_init(undo);
-    const struct uint256 *hash = pindex->phashBlock;
-    if (!hash)
-        LOG_FAIL("bg_validation", "read_delta_undo: h=%d has no block hash",
-                 pindex->nHeight);
-
-    enum utxo_apply_delta_undo_status st = UTXO_DELTA_UNDO_ERROR;
-    sqlite3 *reader = progress_store_open_reader();
-    if (reader) {
-        st = utxo_apply_delta_block_undo_load(reader, pindex->nHeight, hash,
-                                              block, undo);
-        sqlite3_close(reader);
-    }
-    if (st == UTXO_DELTA_UNDO_ERROR) {
-        progress_store_tx_lock();
-        sqlite3 *db = progress_store_db();
-        st = db ? utxo_apply_delta_block_undo_load(db, pindex->nHeight, hash,
-                                                   block, undo)
-                : UTXO_DELTA_UNDO_ABSENT;
-        progress_store_tx_unlock();
-    }
-    if (st != UTXO_DELTA_UNDO_FOUND)
-        return false; // raw-return-ok:missing-undo-is-counted-as-script-skip
-    atomic_fetch_add(&g_undo_from_delta_blocks, 1);
-    return true;
-}
+ * with the coins and the stage cursor (jobs/utxo_apply_delta_undo.h). The
+ * reader lives in bg_validation_undo_cache.c: one read-only connection per
+ * walk thread, reopened when the datadir changes or SQLite errors, with the
+ * singleton under its lock as the fallback. A row for another block hash, or
+ * one that does not name exactly this block's prevouts, yields no undo and
+ * the block's transparent txs stay counted as unverified. */
 
 /* ── Undo located by scanning the zclassicd rev files ───────────
  *
@@ -227,11 +118,13 @@ static bool read_undo_rev_or_delta(struct block_undo *undo,
                                    const struct chain_params *params,
                                    bool *out_of_memory, bool *deferred)
 {
-    if (read_block_undo(undo, pindex, datadir, out_of_memory))
+    if (bg_validation_read_block_undo(undo, pindex, datadir,
+                                     params ? params->pchMessageStart : NULL,
+                                     out_of_memory))
         return true;
     /* A torn rev parse may leave partial allocations behind. */
     block_undo_free(undo);
-    if (read_delta_undo(undo, block, pindex))
+    if (bg_validation_read_delta_undo(undo, block, pindex))
         return true;
     block_undo_free(undo);
     return read_rev_scan_undo(undo, block, pindex, datadir, params, deferred);

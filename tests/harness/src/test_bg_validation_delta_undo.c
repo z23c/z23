@@ -1430,6 +1430,9 @@ static int test_delta_undo_kill9(const struct chain_params *cp)
 }
 #endif
 
+int test_bg_validation_undo_cache_cases(void);
+void bg_validation_undo_cache_reset(void);
+
 int test_bg_validation_delta_undo(void)
 {
     printf("\n=== bg_validation delta undo ===\n");
@@ -1444,6 +1447,8 @@ int test_bg_validation_delta_undo(void)
     }
     failures += test_delta_undo_forward_record(cp);
     failures += test_delta_undo_kill9(cp);
+    failures += test_bg_validation_undo_cache_cases();
+    bg_validation_undo_cache_reset();
     chain_params_select(CHAIN_MAIN);
     return failures;
 }
