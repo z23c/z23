@@ -471,7 +471,7 @@ enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FIND
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_MORE, ZW_MENU_ROW,
                ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS, ZW_MENU_PHRASE, ZW_MENU_RESTORE,
-               ZW_MENU_UNLOCK, ZW_MENU_ENCRYPT };
+               ZW_MENU_UNLOCK, ZW_MENU_ENCRYPT, ZW_MENU_BOOK };
 extern const char *const zw_top_menu_ids[3], *const zw_top_menu_actions[3];
 extern const char zw_unlock_label[], zw_unlock_action[];
 extern const char *const zw_lock_actions[];

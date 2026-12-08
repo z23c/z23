@@ -13,6 +13,10 @@
 #define DASH "\xE2\x80\x94"
 #define ELLIPSIS "\xE2\x80\xA6"
 
+static const char k_ironwood_down[] =
+    "No local Ironwood testnet node is answering at 127.0.0.1:%u. "
+    "Start a local Ironwood node, or return to your regular wallet.";
+
 static bool live_warmup(const struct zw_model *m, char *buf, size_t cap)
 {
     int percent = zw_display_progress(m);
@@ -49,6 +53,14 @@ size_t zw_connect_paths(const struct zw_model *m, const char *dash, char *buf, s
     return used;
 }
 
+static void ironwood_not_found_tail(const struct zw_model *m, char *buf, size_t cap)
+{
+    int n = snprintf(buf, cap, k_ironwood_down, (unsigned)m->port);
+    if (n < 0 || (size_t)n >= cap) return;
+    snprintf(buf + n, cap - (size_t)n,
+             " For a custom node folder, run z23-wallet --node=ironwood-testnet --datadir=\"<Ironwood data folder>\".");
+}
+
 static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
 {
     if (!cap) return;
@@ -65,9 +77,7 @@ static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
     size_t paths = zw_connect_paths(m, DASH, buf + o, cap - o);
     if (paths >= cap - o) return;
     o += paths;
-    if (m->requested == ZW_PROFILE_RELEASE2)
-        snprintf(buf + o, cap - o, "Start your private Ironwood node, then choose Try again. "
-                 "For a custom node folder, run z23-wallet --node=ironwood-testnet --datadir=\"<Ironwood data folder>\".");
+    if (m->requested == ZW_PROFILE_RELEASE2) ironwood_not_found_tail(m, buf + o, cap - o);
     else if (m->requested == ZW_PROFILE_TESTNET)
         zw_copy(buf + o, cap - o, "Start your testnet node (-testnet), or choose Wallet connection to switch back.");
     else
@@ -85,6 +95,12 @@ static void auth_text(const struct zw_model *m, char *buf, size_t cap)
 
 const char zw_node_busy_text[] = "Node is busy" ELLIPSIS " retrying";
 
+static bool ironwood_offline(const struct zw_model *m, enum zw_conn conn)
+{
+    return m->requested == ZW_PROFILE_RELEASE2 &&
+           (conn == ZW_CONN_NOT_FOUND || conn == ZW_CONN_REFUSED);
+}
+
 bool zw_local_switch_visible(const struct zw_model *m)
 {
     return m->local_zclassicd && m->requested == ZW_PROFILE_AUTO && m->profile == ZW_PROFILE_Z23 &&
@@ -99,8 +115,11 @@ void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
     case ZW_CONN_STARTING: snprintf(buf, cap, "Looking for your node" ELLIPSIS); break;
     case ZW_CONN_NOT_FOUND: not_found_text(m, buf, cap); break;
     case ZW_CONN_REFUSED:
-        snprintf(buf, cap, "Your node at 127.0.0.1:%u isn't answering. Retrying in %u s.", (unsigned)m->port,
-                 zw_backoff_s(m->fail_count));
+        if (m->requested == ZW_PROFILE_RELEASE2)
+            snprintf(buf, cap, k_ironwood_down, (unsigned)m->port);
+        else
+            snprintf(buf, cap, "Your node at 127.0.0.1:%u isn't answering. Retrying in %u s.", (unsigned)m->port,
+                     zw_backoff_s(m->fail_count));
         break;
     case ZW_CONN_WARMING: snprintf(buf, cap, "Your node is starting: %s", m->conn_msg); break;
     case ZW_CONN_AUTH: auth_text(m, buf, cap); break;
@@ -122,9 +141,15 @@ void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
     if (zw_connect_progress(m) >= 0) gui_progress(t, "c_progress", "connect.progress");
     if (conn != ZW_CONN_STARTING && !m->auto_boot_warming) {
         zw_body_row(t, "c_btns", 8);
-        if (!live) {
-            gui_button(t, "c_retry", GS_BUTTON_PRIMARY, "Try again", "connect.retry");
+        bool iw_off = ironwood_offline(m, conn);
+        if (iw_off) {
+            gui_button(t, "c_return", GS_BUTTON_PRIMARY, "Return to your wallet",
+                       m->launch_profile == ZW_PROFILE_RELEASE2 ? "connection.switch" : "connection.return");
             gui_flag(t, GUI_F_DEFAULT);
+        }
+        if (!live) {
+            gui_button(t, "c_retry", iw_off ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY, "Try again", "connect.retry");
+            if (!iw_off) gui_flag(t, GUI_F_DEFAULT);
         }
         gui_button(t, "c_copy", GS_BUTTON, "Copy details", "connect.copy");
         if (zw_local_switch_visible(m))

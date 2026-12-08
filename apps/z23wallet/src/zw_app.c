@@ -596,6 +596,7 @@ static bool publish_result_change(struct app *a, struct zw_result *r)
     update_connection_view(a, lock, conn);
     bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
     if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
+    if (r->kind == ZW_Q_BALANCES && a->model.menu == ZW_MENU_BOOK) a->have_key = false;
     a->model_dirty = true;
     if (a->ui && r->kind == ZW_Q_ACTIVITY && a->screen == ZW_SCREEN_ACTIVITY) {
         if (filtered) zw_activity_search_reset_table(a->ui);
@@ -1084,9 +1085,14 @@ static void refresh_now(struct app *a)
     enqueue_all(a);
 }
 
+static bool menu_locks(enum zw_menu menu)
+{
+    return menu == ZW_MENU_UNLOCK || menu == ZW_MENU_ENCRYPT;
+}
+
 static void set_menu(struct app *a, enum zw_menu m)
 {
-    if (a->model.menu >= ZW_MENU_UNLOCK) zw_lock_clear(a);
+    if (menu_locks(a->model.menu)) zw_lock_clear(a);
     a->model.menu = a->model.menu == m ? ZW_MENU_NONE : m;
     a->model_dirty = true;
 }
@@ -1542,7 +1548,7 @@ static void zw_lock_action(struct app *a, const char *name)
 {
     struct zw_model *m = &a->model;
     if (a->phrase.pending >= ZW_PHRASE_RESTORE) return;
-    if (m->menu >= ZW_MENU_UNLOCK) {
+    if (menu_locks(m->menu)) {
         zw_lock_dialog_action(a, name);
         return;
     }
@@ -1558,8 +1564,51 @@ static void zw_lock_action(struct app *a, const char *name)
     }
 }
 
+static int book_slot(const char *name, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    if (strncmp(name, prefix, n) || name[n] < '0' || name[n] > '7' || name[n + 1]) return -1;
+    return (int)(name[n] - '0');
+}
+
+static bool book_row_ok(const struct zw_model *m, int slot)
+{
+    return slot >= 0 && m->bal && (size_t)slot < m->bal->n && m->bal->rows[slot].addr[0];
+}
+
+static void book_copy(struct app *a, int slot)
+{
+    if (!book_row_ok(&a->model, slot)) return;
+    copy_text(a, a->model.bal->rows[slot].addr, "Address copied to clipboard");
+}
+
+static void book_fill_send(struct app *a, const char *addr)
+{
+    struct zw_send_env env;
+    if (!a->model.send || a->model.requested == ZW_PROFILE_RELEASE2) return;
+    set_menu(a, ZW_MENU_NONE);
+    set_screen(a, ZW_SCREEN_SEND);
+    a->have_key = false;
+    render(a);
+    env = send_env(a);
+    zw_send_sync(a->model.send, &env);
+    gui_ui_input_set(a->ui, zw_send_addr_ids[0], addr);
+    zw_copy(a->model.send->form.to[0].addr, sizeof(a->model.send->form.to[0].addr), addr);
+}
+
+static void book_action(struct app *a, const char *name)
+{
+    int slot;
+    if (!strcmp(name, "book.open")) { set_menu(a, ZW_MENU_BOOK); return; }
+    slot = book_slot(name, "book.copy.");
+    if (slot >= 0) { book_copy(a, slot); return; }
+    slot = book_slot(name, "book.send.");
+    if (slot >= 0 && book_row_ok(&a->model, slot)) book_fill_send(a, a->model.bal->rows[slot].addr);
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
+    if (!strncmp(name, "book.", 5)) { book_action(a, name); return true; }
     if (!strcmp(name, "menu.more")) {
         set_menu(a, ZW_MENU_MORE);
         return true;
@@ -1592,9 +1641,15 @@ static bool dispatch_menu(struct app *a, const char *name)
     return true;
 }
 
+static bool connection_from_card(const struct app *a, const char *action)
+{
+    if (gui_tree_find(a->tree, "c_return") < 0) return false;
+    return !strcmp(action, "connection.switch") || !strcmp(action, "connection.return");
+}
+
 static void choose_connection(struct app *a, const char *action)
 {
-    if (a->model.menu != ZW_MENU_CONNECTION) return;
+    if (a->model.menu != ZW_MENU_CONNECTION && !connection_from_card(a, action)) return;
     static const char *const actions[] = {
         [ZW_CONNECTION_LOCAL_ZCLASSICD] = "connection.local", [ZW_CONNECTION_PUBLIC_TESTNET] = "connection.testnet",
         [ZW_CONNECTION_LAUNCH] = "connection.return", [ZW_CONNECTION_ALTERNATE] = "connection.switch",
@@ -1718,13 +1773,19 @@ static bool dispatch_node(struct app *a, const struct gui_action *act)
     return true;
 }
 
+static void dispatch_nav(struct app *a, const char *name)
+{
+    if (a->model.menu == ZW_MENU_BOOK) set_menu(a, ZW_MENU_NONE);
+    set_screen(a, zw_screen_by_name(name + 4));
+}
+
 static void dispatch(struct app *a, const struct gui_action *act)
 {
     if (!strncmp(act->name, "lock.", 5)) { zw_lock_action(a, act->name); return; }
     if (dispatch_node(a, act)) return;
     if (!strcmp(act->name, "connection.open")) set_menu(a, ZW_MENU_CONNECTION);
     else if (!strncmp(act->name, "connection.", 11)) choose_connection(a, act->name);
-    else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
+    else if (!strncmp(act->name, "nav.", 4)) dispatch_nav(a, act->name);
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (!strcmp(act->name, "menu.export")) start_export(a);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
@@ -1767,6 +1828,7 @@ static bool step_top_menu(struct app *a, bool right)
 {
     static_assert(ZW_MENU_EDIT == ZW_MENU_FILE + 1 && ZW_MENU_HELP == ZW_MENU_FILE + 2);
     static_assert(ZW_MENU_MORE > ZW_MENU_HELP && ZW_MENU_MORE < ZW_MENU_PHRASE && ZW_MENU_MORE < ZW_MENU_UNLOCK);
+    static_assert(ZW_MENU_BOOK > ZW_MENU_ENCRYPT && ZW_MENU_BOOK < 16);
     unsigned index = (unsigned)a->model.menu - ZW_MENU_FILE;
     if (index >= 3) return false;
     set_menu(a, (enum zw_menu)(ZW_MENU_FILE + (index + (right ? 1 : 2)) % 3));

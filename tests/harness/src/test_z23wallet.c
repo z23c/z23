@@ -6817,6 +6817,149 @@ static void test_live_push_line(void)
     zw_model_free(&m);
 }
 
+static bool menu_beside_rail(struct scene *s, enum zw_menu menu, const char *id)
+{
+    const struct gui_node *rail, *pop;
+    s->m.menu = menu;
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    rail = node_of(s, "rail");
+    pop = node_of(s, id);
+    return rail && pop && pop->frame.w > 0 && pop->frame.x >= rail->frame.x + rail->frame.w + 8;
+}
+
+static void test_ux15_menus(void)
+{
+    struct scene s = {0};
+    const struct gui_node *pop, *rail, *book;
+    model_from(&s.m, "home_synced", "ux15menu", ZW_PROFILE_AUTO);
+    CHECK("More opens to the right of the rail", menu_beside_rail(&s, ZW_MENU_MORE, "menu_more_pop"));
+    CHECK("File opens to the right of the rail", menu_beside_rail(&s, ZW_MENU_FILE, "menu_file_pop"));
+    CHECK("Edit opens to the right of the rail", menu_beside_rail(&s, ZW_MENU_EDIT, "menu_edit_pop"));
+    book = node_of(&s, "me_book");
+    CHECK("Edit Address book still names menu.book", book && !strcmp(book->action, "menu.book"));
+    CHECK("Help opens to the right of the rail", menu_beside_rail(&s, ZW_MENU_HELP, "menu_help_pop"));
+    s.m.menu = ZW_MENU_ROW;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    pop = node_of(&s, "h_balances_pop");
+    rail = node_of(&s, "rail");
+    CHECK("a balance row menu keeps its table anchor",
+          pop && rail && pop->frame.x != rail->frame.x + rail->frame.w + 8);
+    scene_free(&s);
+}
+
+static const char *book_fixture_addr(struct app *a)
+{
+    struct zw_bal_row *row;
+    if (!a->model.bal) return NULL;
+    if (!a->model.bal->n) {
+        a->model.bal->n = 1;
+        row = &a->model.bal->rows[0];
+        zw_copy(row->addr, sizeof(row->addr), SEND_Z0);
+        row->zat = 100000000;
+        row->kind = ZW_ADDR_SAPLING;
+    }
+    return a->model.bal->rows[0].addr[0] ? a->model.bal->rows[0].addr : NULL;
+}
+
+static bool book_opened(struct app *a)
+{
+    return chooser_click(a, "nav_book") && a->screen == ZW_SCREEN_HOME &&
+           gui_tree_find(a->tree, "book_dialog") >= 0 && gui_tree_find(a->tree, "book.copy.0") >= 0 &&
+           gui_tree_find(a->tree, "book.send.0") >= 0;
+}
+
+static bool book_copied(struct app *a, const char *addr)
+{
+    return chooser_click(a, "book.copy.0") && clipboard_is(a, addr) &&
+           !strcmp(a->model.msg, "Address copied to clipboard");
+}
+
+static bool book_sent(struct app *a, const char *addr)
+{
+    char got[128] = "";
+    if (!chooser_click(a, "book.send.0") || a->screen != ZW_SCREEN_SEND) return false;
+    if (gui_tree_find(a->tree, "book_dialog") >= 0) return false;
+    if (!gui_ui_input_text(a->ui, "s_addr1", got, sizeof(got)) || strcmp(got, addr)) return false;
+    return !strcmp(a->model.send->form.to[0].addr, addr);
+}
+
+static void test_ux15_book(void)
+{
+    struct app a;
+    struct node n;
+    const char *addr;
+    if (!app_case_up(&a, &n, "ux15book")) { CHECK("address book fixture opens", false); return; }
+    addr = book_fixture_addr(&a);
+    if (!addr) { CHECK("address book fixture has a balance row", false); app_case_down(&a, &n); return; }
+    render(&a);
+    CHECK("Address book opens from the rail without jumping to Send", book_opened(&a));
+    CHECK("Copy puts the full address on the clipboard", book_copied(&a, addr));
+    CHECK("Send to fills Recipient 1 and closes the book", book_sent(&a, addr));
+    app_case_down(&a, &n);
+}
+
+static void test_ux15_book_readonly(void)
+{
+    struct scene s = {0};
+    struct zw_balances *b = calloc(1, sizeof(*b));
+    if (!b) { CHECK("address book readonly fixture", false); return; }
+    b->n = 1;
+    snprintf(b->rows[0].addr, sizeof(b->rows[0].addr), "%s", SEND_Z0);
+    b->rows[0].zat = 100000000;
+    b->rows[0].kind = ZW_ADDR_SAPLING;
+    zw_model_init(&s.m, ZW_PROFILE_RELEASE2);
+    s.m.bal = b;
+    s.m.menu = ZW_MENU_BOOK;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("Ironwood address book can copy but not send",
+          node_of(&s, "book_dialog") && node_of(&s, "book.copy.0") && !node_of(&s, "book.send.0"));
+    scene_free(&s);
+}
+
+static void test_ux15_connect(void)
+{
+    struct scene s = {0};
+    const struct gui_node *sw, *local, *back;
+    zw_model_init(&s.m, ZW_PROFILE_AUTO);
+    s.m.menu = ZW_MENU_CONNECTION;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    sw = node_of(&s, "connection_switch");
+    local = node_of(&s, "connection_local");
+    CHECK("Ironwood is not the primary action on a normal launch",
+          sw && local && sw->style != GS_BUTTON_PRIMARY && local->style == GS_BUTTON_PRIMARY &&
+          strstr(gui_tree_text(s.t, sw), "28123"));
+    s.m.connection_choice = ZW_CONNECTION_ALTERNATE;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    sw = node_of(&s, "connection_switch");
+    CHECK("returning from Ironwood is the primary action",
+          sw && sw->style == GS_BUTTON_PRIMARY &&
+          !strcmp(gui_tree_text(s.t, sw), "Return to launch settings") && !node_of(&s, "connection_return"));
+    s.m.menu = ZW_MENU_NONE;
+    s.m.requested = ZW_PROFILE_RELEASE2;
+    s.m.conn = ZW_CONN_REFUSED;
+    s.m.port = 28123;
+    s.m.launch_profile = ZW_PROFILE_AUTO;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    back = node_of(&s, "c_return");
+    CHECK("offline Ironwood offers a one-click return to the launch wallet",
+          back && back->style == GS_BUTTON_PRIMARY && !strcmp(back->action, "connection.return") &&
+          strstr(gui_ui_get(s.ui, "connect.text"), "28123") && node_of(&s, "c_retry"));
+    s.m.launch_profile = ZW_PROFILE_RELEASE2;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    back = node_of(&s, "c_return");
+    CHECK("an Ironwood launch returns through automatic node discovery",
+          back && !strcmp(back->action, "connection.switch"));
+    scene_free(&s);
+}
+
+static void test_ux15(void)
+{
+    test_ux15_menus();
+    test_ux15_book();
+    test_ux15_book_readonly();
+    test_ux15_connect();
+}
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -6875,6 +7018,7 @@ int test_z23wallet(void)
     test_sync_texts();
     test_worker();
     test_shell();
+    test_ux15();
     test_names_rail();
     test_native_tokens();
     test_beta15_tokens();

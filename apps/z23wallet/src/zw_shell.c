@@ -2,8 +2,8 @@
  * Purpose: the window shell, as beta15 lays it out: no menu bar (Alt+F/E/H
  * still open File, Edit and Help), a 204px branded navigation rail, the
  * page, and the status bar. More gathers the old menu actions. Edit's
- * Address book stays enabled and names menu.book. Also the group-box
- * helpers every screen uses. */
+ * Address book stays enabled and names menu.book. The rail Address book
+ * opens the address book dialog. Also the group-box helpers every screen uses. */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -198,22 +198,74 @@ static const char *selected_connection(enum zw_profile profile)
     return (unsigned)profile < sizeof(labels) / sizeof(*labels) ? labels[profile] : "Selected connection unknown";
 }
 
-static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
+static bool connection_away(const struct zw_model *m)
+{
+    return m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD ||
+           m->connection_choice == ZW_CONNECTION_ALTERNATE ||
+           m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET;
+}
+
+static void connection_status(struct gui_tree *t, const struct zw_model *m)
+{
+    zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 0);
+    gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
+    gui_end(t);
+}
+
+static void connection_network(struct gui_tree *t, const struct zw_model *m)
 {
     bool local = m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD;
     bool alternate = m->connection_choice == ZW_CONNECTION_ALTERNATE;
-    gui_dialog_open(t, "connection", "Wallet connection", "menu.close", 480);
-    gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
-    zw_text_wrap(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
-    zw_text_wrap(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
-    if (!local) gui_button(t, "connection_local", GS_BUTTON, "Use local zclassicd wallet", "connection.local");
+    bool away = connection_away(m);
+    gui_box(t, NULL, GUI_COL, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    if (away) {
+        if (alternate)
+            zw_button_height(t, "connection_switch", GS_BUTTON_PRIMARY, "Return to launch settings",
+                             "connection.switch", 40);
+        else
+            zw_button_height(t, "connection_return", GS_BUTTON_PRIMARY, "Return to launch settings",
+                             "connection.return", 40);
+    }
+    if (!local)
+        zw_button_height(t, "connection_local", away ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY,
+                         "Use local zclassicd wallet", "connection.local", 40);
     if (m->requested != ZW_PROFILE_TESTNET)
-        gui_button(t, "connection_testnet", GS_BUTTON, "Use public testnet", "connection.testnet");
-    const char *other = m->launch_profile == ZW_PROFILE_RELEASE2 ? "Find a local node automatically" : "Try Ironwood testnet";
-    gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, alternate ? "Return to launch settings" : other, "connection.switch");
-    if (local || m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET)
-        gui_button(t, "connection_return", GS_BUTTON, "Return to launch settings", "connection.return");
-    gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");
+        zw_button_height(t, "connection_testnet", GS_BUTTON_SECONDARY, "Use public testnet", "connection.testnet", 40);
+    gui_end(t);
+}
+
+static void connection_lab(struct gui_tree *t, const struct zw_model *m)
+{
+    bool release2 = m->launch_profile == ZW_PROFILE_RELEASE2;
+    zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 6);
+    gui_text(t, NULL, GS_BACKUP_CAPTION, "Developer lab (read-only)");
+    zw_text_wrap(t, "connection_info", GS_BACKUP_MUTED,
+                 "Ironwood testnet needs a separate local Ironwood node running on 127.0.0.1:28123. "
+                 "Sending and Sapling migration are unavailable.");
+    if (m->connection_choice != ZW_CONNECTION_ALTERNATE)
+        zw_button_height(t, "connection_switch", release2 ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY,
+                         release2 ? "Find a local node automatically" : "Try Ironwood testnet (local port 28123)",
+                         "connection.switch", 40);
+    gui_end(t);
+}
+
+static void connection_footer(struct gui_tree *t)
+{
+    gui_box(t, NULL, GUI_ROW, GS_BODY);
+    gui_spacer(t, 1);
+    zw_button_height(t, "connection_cancel", GS_BUTTON_SECONDARY, "Cancel", "menu.close", 36);
+    gui_end(t);
+}
+
+static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_dialog_open(t, "connection", "Wallet connection", "menu.close", 520);
+    connection_status(t, m);
+    connection_network(t, m);
+    connection_lab(t, m);
+    zw_text_wrap(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
+    connection_footer(t);
     gui_end(t);
 }
 
@@ -233,19 +285,21 @@ static void shortcuts_dialog(struct gui_tree *t)
 {
     gui_dialog_open(t, "shortcuts", "Keyboard shortcuts", "menu.close", 500);
     static const struct { const char *title, *keys; } groups[] = {
-        { "Navigation", "Ctrl+1 to Ctrl+5   Home, Send, Receive, Activity, Advanced\n"
-                        "Alt+F/E/H + arrow keys   Navigate menus" },
-        { "Actions", "F5 / Ctrl+R   Refresh\nCtrl+F   Find in Activity\n"
-                     "Ctrl+E   Export CSV\nCtrl+L   Open Block Lookup\nFile > Recovery phrase" },
+        { "Navigation", "Ctrl+1 to Ctrl+4   Home, Send, Receive, Activity\n"
+                        "Ctrl+5   Node   |   Ctrl+8   Backup\n"
+                        "Alt+F / E / H   Open menu popups" },
+        { "Actions", "F5 / Ctrl+R   Refresh\n"
+                     "Ctrl+F   Find in Activity   |   Ctrl+E   Export CSV\n"
+                     "Ctrl+L   Latest blocks and lookup\n"
+                     "More > Recovery phrase" },
         { "Copy & Edit", "Ctrl+C   Copy selected address, name target, ID, or text\n"
                          "Ctrl+Shift+C   Copy address on Receive\n"
                          "Ctrl+Backspace / Ctrl+Delete   Delete a word\nEsc   Close or clear" },
     };
     for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
-        gui_box(t, NULL, GUI_COL, GS_BODY);
-        gui_attr(t, GUI_A_GAP, 4);
+        zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 4);
         gui_text(t, NULL, GS_AMOUNT, groups[i].title);
-        zw_text_wrap(t, NULL, GS_MUTED, groups[i].keys);
+        zw_text_wrap(t, NULL, GS_BACKUP_MUTED, groups[i].keys);
         gui_end(t);
     }
     gui_box(t, NULL, GUI_ROW, GS_BODY);
@@ -295,6 +349,66 @@ static void menu_file(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+static void book_row(struct gui_tree *t, const struct zw_model *m, unsigned i)
+{
+    const struct zw_bal_row *r = &m->bal->rows[i];
+    char id[GUI_ID_MAX], elided[48], amount[48];
+    bool pub = r->kind == ZW_ADDR_PUBLIC;
+    zw_box_inset(t, NULL, GUI_ROW, GS_BACKUP_ROW, 10, 8);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    gui_text(t, NULL, pub ? GS_PILL_PUBLIC : GS_PILL_PRIVATE, pub ? "PUBLIC" : "Private");
+    zw_send_elide(r->addr, 8, elided, sizeof(elided));
+    gui_text(t, NULL, GS_BODY, elided);
+    gui_attr(t, GUI_A_GROW, 1);
+    zw_amount_format_net(r->zat, amount, sizeof(amount), zw_test_coin_units(m));
+    gui_text(t, NULL, GS_AMOUNT, amount);
+    gui_flag(t, GUI_F_RIGHT);
+    snprintf(id, sizeof(id), "book.copy.%u", i);
+    zw_button_height(t, id, GS_BACKUP_BTN, "Copy", id, 30);
+    if (m->requested != ZW_PROFILE_RELEASE2) {
+        snprintf(id, sizeof(id), "book.send.%u", i);
+        zw_button_height(t, id, GS_BUTTON_SECONDARY, "Send to", id, 30);
+    }
+    gui_end(t);
+}
+
+static void book_list(struct gui_tree *t, const struct zw_model *m)
+{
+    unsigned n = m->bal ? (unsigned)m->bal->n : 0;
+    if (n > 8) n = 8;
+    if (!n) {
+        zw_text_wrap(t, "book_empty", GS_MUTED,
+                     "No addresses with balance yet. Open Receive to view or create a receiving address.");
+        gui_button(t, "book_open_receive", GS_BUTTON_SECONDARY, "Open Receive", "nav.receive");
+        return;
+    }
+    gui_box(t, "book_rows", GUI_COL, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_flag(t, GUI_F_SCROLL_Y);
+    if (n > 4) gui_attr(t, GUI_A_H, 340);
+    for (unsigned i = 0; i < n; i++) book_row(t, m, i);
+    gui_end(t);
+}
+
+static void book_footer(struct gui_tree *t)
+{
+    gui_box(t, "book_footer", GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_button(t, "book_receive", GS_BUTTON_SECONDARY, "Open Receive", "nav.receive");
+    gui_spacer(t, 1);
+    zw_button_height(t, "book_close", GS_BUTTON_PRIMARY, "Close", "menu.close", 36);
+    gui_flag(t, GUI_F_DEFAULT);
+    gui_end(t);
+}
+
+static void book_dialog(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_dialog_open(t, "book_dialog", "Address book", "menu.close", 660);
+    book_list(t, m);
+    book_footer(t);
+    gui_end(t);
+}
+
 static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     char label[96];
@@ -331,6 +445,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
         break;
     case ZW_MENU_TXROW: zw_activity_menu(t, m); break;
     case ZW_MENU_STATUS: status_menu(t, m); break;
+    case ZW_MENU_BOOK: book_dialog(t, m); break;
     default: break;
     }
 }
@@ -339,8 +454,10 @@ static void about_dialog(struct gui_tree *t)
 {
     gui_dialog_open(t, "about", "About Z23 Wallet", "about.close", 460);
     zw_text_wrap(t, "about_what", GS_BODY, "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
+    zw_box_inset(t, "about_info", GUI_COL, GS_BACKUP_ROW, 12, 4);
     gui_text_bind(t, "about_version", GS_MUTED, "about.version");
     gui_text_bind(t, "about_node", GS_MUTED, "about.node");
+    gui_end(t);
     gui_box(t, "about_btns", GUI_ROW, GS_BODY);
     gui_spacer(t, 1);
     gui_button(t, "about_ok", GS_BUTTON_PRIMARY, "OK", "about.close");
@@ -400,7 +517,7 @@ static void rail_secondary(struct gui_tree *t, size_t screen, const struct zw_mo
 {
     gui_box(t, "nav_secondary", GUI_COL, GS_NAV);
     gui_attr(t, GUI_A_GAP, 2);
-    rail_btn(t, "nav_book", "Address book", "menu.book", GS_NAV_ADV, 36);
+    rail_btn(t, "nav_book", "Address book", "book.open", GS_NAV_ADV, 36);
     if (zw_optional_screen_available(m, ZW_SCREEN_BACKUP))
         rail_screen(t, screen, ZW_SCREEN_BACKUP, GS_NAV_ADV, GS_NAV_ADV_ACTIVE, 36);
     rail_btn(t, "nav_settings", "Settings", "connection.open", GS_NAV_ADV, 36);

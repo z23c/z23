@@ -110,7 +110,6 @@ void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
     zw_grow_box(t, "n_page", GUI_COL, GS_PAGE);
     gui_attr(t, GUI_A_GAP, 12);
     if (m->node_blocks_open && online) {
-        gui_button(t, "a_blocks_back", GS_BUTTON_SECONDARY, "Back to node details", "block.back");
         zw_node_blocks_build(t, m);
         gui_end(t);
         return;

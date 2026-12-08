@@ -655,10 +655,22 @@ static bool export_menu(const struct zw_model *m)
     return m->menu == ZW_MENU_FILE || m->menu == ZW_MENU_MORE;
 }
 
+/* Address-book rows use free bits 29, 45 and 47. Bit 46 stays the local-switch bit. */
+static uint64_t book_shape(const struct zw_model *m)
+{
+    unsigned n;
+    if (m->menu != ZW_MENU_BOOK) return 0;
+    n = m->bal ? (unsigned)m->bal->n : 0;
+    if (n > 7) n = 7;
+    return ((uint64_t)(n & 1u) << 29) | ((uint64_t)((n >> 1) & 1u) << 45) |
+           ((uint64_t)((n >> 2) & 1u) << 47);
+}
+
 uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
     /* Menu uses bits 6-9. STATUS is bit 9 alone. Activity ORs bit 9 only
-     * while TXROW already sets bits 6-8, so the two shapes stay distinct. */
+     * while TXROW already sets bits 6-8, so the two shapes stay distinct.
+     * Address book row count uses bits 29, 45 and 47. */
     enum zw_conn display = zw_display_connection(m);
     bool file_menu = export_menu(m);
     uint32_t k = (uint32_t)display | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
@@ -683,7 +695,7 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            ((uint64_t)(screen == ZW_SCREEN_HOME && zw_connect_progress(m) >= 0) << 44) |
            (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
            node_view_bits(m, screen) | token_view_bits(m, screen) |
-           ((uint64_t)zw_local_switch_visible(m) << 46);
+           ((uint64_t)zw_local_switch_visible(m) << 46) | book_shape(m);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

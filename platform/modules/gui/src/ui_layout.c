@@ -65,7 +65,7 @@ int32_t gui_ui_text_px(const struct gui_ui *ui, enum gui_style st)
  * draws both as shapes. Everything else maps to ASCII look-alikes. */
 static const struct { uint32_t cp; const char *ascii; } k_glyph_map[] = {
     { 0x00A0, " " }, { 0x00B7, "\001" }, { 0x2022, "\001" }, { 0x25CF, "\002" }, { 0x2026, "..." },
-    { 0x2014, "-" }, { 0x2699, " " }, { 0x2713, "v" }, { 0x26A0, "!" }, { 0x2192, "->" },
+    { 0x2014, "-" }, { 0x2699, " " }, { 0x2713, "v" }, { 0x26A0, "!" }, { 0x2190, "<-" }, { 0x2192, "->" },
     { 0x2715, "x" }, { 0x25B8, ">" }, { 0x25BE, "v" },
 };
 
@@ -603,6 +603,48 @@ static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr)
 
 /* ---- dialogs and drop-down popups ---- */
 
+/* File, Edit, Help and More have no menu bar. Open them beside the rail. */
+static bool rail_menu_id(const char *id)
+{
+    return !strcmp(id, "menu_more_pop") || !strcmp(id, "menu_file_pop") ||
+           !strcmp(id, "menu_edit_pop") || !strcmp(id, "menu_help_pop");
+}
+
+static bool popup_base_missing(const struct gui_ui *ui, const char *pop_id)
+{
+    char id[GUI_ID_MAX];
+    size_t n = strlen(pop_id);
+    if (n >= sizeof(id)) return false;
+    memcpy(id, pop_id, n + 1);
+    if (n > 4 && !strcmp(id + n - 4, "_pop")) id[n - 4] = 0;
+    return gui_tree_find(ui->tree, id) < 0;
+}
+
+static void rail_menu_clamp(int32_t *y, int32_t h, int32_t span, int32_t margin)
+{
+    int32_t limit = span - h - margin;
+    if (*y < margin) *y = margin;
+    if (*y > limit) *y = limit;
+    if (*y < margin) *y = margin;
+}
+
+static bool rail_menu_place(struct gui_ui *ui, const struct gui_node *n, int32_t h, int32_t *x, int32_t *y)
+{
+    int rail, more;
+    const struct gui_node *anchor;
+    int32_t margin;
+    if (!rail_menu_id(n->id) || !popup_base_missing(ui, n->id)) return false;
+    rail = gui_tree_find(ui->tree, "rail");
+    if (rail < 0) return false;
+    more = gui_tree_find(ui->tree, "nav_more");
+    anchor = more >= 0 ? &ui->tree->nodes[more] : &ui->tree->nodes[rail];
+    margin = gui_px(ui, 8);
+    *x = layout_pos((int64_t)ui->tree->nodes[rail].frame.x + ui->tree->nodes[rail].frame.w + margin);
+    *y = layout_pos((int64_t)anchor->frame.y + anchor->frame.h - h);
+    rail_menu_clamp(y, h, ui->h, margin);
+    return true;
+}
+
 /* "<anchor>_pop" opens under <anchor>, or under the selected row of a table. */
 static struct gui_rect popup_anchor(struct gui_ui *ui, const struct gui_node *n)
 {
@@ -631,10 +673,14 @@ static void layout_popup(struct gui_ui *ui, uint16_t i)
     if (!n->pad) n->pad = 4;
     measure_box(ui, n, 0);
     int32_t w = layout_size(n->w ? gui_px(ui, n->w) : n->nat_w), h = n->nat_h;
-    struct gui_rect a = popup_anchor(ui, n);
-    int32_t x = a.x, y = layout_pos((int64_t)a.y + a.h);
-    if ((int64_t)x + w > ui->w) x = layout_pos((int64_t)ui->w - w);
-    if ((int64_t)y + h > ui->h) y = layout_pos((int64_t)a.y - h > 0 ? (int64_t)a.y - h : (int64_t)ui->h - h);
+    int32_t x = 0, y = 0;
+    if (!rail_menu_place(ui, n, h, &x, &y)) {
+        struct gui_rect a = popup_anchor(ui, n);
+        x = a.x;
+        y = layout_pos((int64_t)a.y + a.h);
+        if ((int64_t)x + w > ui->w) x = layout_pos((int64_t)ui->w - w);
+        if ((int64_t)y + h > ui->h) y = layout_pos((int64_t)a.y - h > 0 ? (int64_t)a.y - h : (int64_t)ui->h - h);
+    }
     n->frame = layout_frame((struct gui_rect){ x < 0 ? 0 : x, y < 0 ? 0 : y, w, h });
     arrange_children(ui, n, n->frame, 0);
     int32_t pad = gui_px(ui, n->pad);
