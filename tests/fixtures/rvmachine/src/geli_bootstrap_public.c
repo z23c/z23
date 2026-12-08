@@ -1,5 +1,16 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Fixed PUBLIC bootstrap fixture. Never accepts private credential material. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void gb_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "geli_bootstrap_public: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #if !defined(__FreeBSD__)
 #if !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE 1
@@ -364,7 +375,7 @@ static bool gb_arguments_valid(int argc, bool control, bool wrong_key, bool init
              !gb_output(STDOUT_FILENO) || !gb_output(STDERR_FILENO));
 }
 
-int main(int argc, char **argv)
+static int gb_main(int argc, char **argv)
 {
     unsigned mode = gb_mode(argc, argv);
     bool control = mode != 0;
@@ -391,4 +402,17 @@ int main(int argc, char **argv)
         return gb_postreap_control(child, reaped, timely, status, cleanup_end);
     return gb_finish(mode, control, initial_prepare, ok, delivered, eof_closed,
                      reaped, timely, status, child, cleanup_end);
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    gb_win_refuse();
+    return 1;
+#else
+    return gb_main(argc, argv);
+#endif
 }

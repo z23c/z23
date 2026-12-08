@@ -23,6 +23,17 @@
  *   APS_STUB_HUGE      the first step answers with a 13 MiB reply frame
  * The header is the REAL struct resident_result_header, so the wire bytes
  * cannot drift from the parent side. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void apc_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "app_playtest_stub_child: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "platform/resident_launch.h"
 
 #include <errno.h>
@@ -164,7 +175,7 @@ static bool apc_reply(const char *nonce, const char *request, unsigned *frame)
     return n > 0 && (size_t)n < sizeof(reply) && apc_send(nonce, reply, (size_t)n);
 }
 
-int main(int argc, char **argv)
+static int apc_main(int argc, char **argv)
 {
     if (!apc_args(argc, argv))
         return 2;
@@ -182,4 +193,17 @@ int main(int argc, char **argv)
         if (got < 0 || !apc_reply(nonce, request, &frame))
             return 6;
     }
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    apc_win_refuse();
+    return 1;
+#else
+    return apc_main(argc, argv);
+#endif
 }

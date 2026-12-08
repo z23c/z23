@@ -1,5 +1,16 @@
 /* Real-display agent acceptance fixture. Run under z23_bounded_run and Xvfb.
  * Linux-only private child pipes; the outer runner bounds the complete tree. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void sac_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "skycombat_agent_client: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include "json/json.h"
 #include "zbase64/zbase64.h"
@@ -412,7 +423,7 @@ static bool finish_child(struct client *client, bool ok)
     return ok && reaped;
 }
 
-int main(int argc, char **argv)
+static int sac_main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--check-png") == 0)
         return check_png_controls(argv[2]);
@@ -430,4 +441,17 @@ int main(int argc, char **argv)
     if (close(client.directory) != 0) ok = false;
     fprintf(stderr, "skycombat agent acceptance: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    sac_win_refuse();
+    return 1;
+#else
+    return sac_main(argc, argv);
+#endif
 }

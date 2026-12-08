@@ -1,5 +1,16 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: Exercise failure handling of the test-only semantic session client. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void fs_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "fuzz_session_responder: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdbool.h>
@@ -37,7 +48,7 @@ static int fs_valid(bool extra)
     if (write(STDOUT_FILENO, reply, n) != (ssize_t)n) return 2;
     for (;;) pause();
 }
-int main(void)
+static int fs_main(void)
 {
     FILE *mode_file = fopen("mode", "r"); char mode[32], request[4096];
     if (!mode_file || !fgets(mode, sizeof(mode), mode_file)) return 2;
@@ -53,4 +64,15 @@ int main(void)
     if (!strcmp(mode, "extra")) { fputs("{}\n{}\n", stdout); fflush(stdout); return 0; }
     if (!strcmp(mode, "refuse")) { fputs("{\"seq\":1,\"ok\":false}\n", stdout); fflush(stdout); return 0; }
     return 2;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    fs_win_refuse();
+    return 1;
+#else
+    return fs_main();
+#endif
 }
