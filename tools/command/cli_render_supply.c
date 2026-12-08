@@ -184,12 +184,22 @@ static void supply_rows(struct buf *b, const struct zcl_cli_render_env *e,
 }
 
 /* The --audit_blocks=true provenance breakdown. Exact-provenance-only
- * fields (unclaimed coinbase, residual) render only when present. */
+ * fields (unclaimed coinbase, residual) render only when present. So do
+ * the Phase 3 range and pinpoints: the audited height span (when both
+ * endpoints are reported) and the max-shortfall / first-burn heights,
+ * whose -1 sentinels never reach the JSON. Older replies without these
+ * keys render exactly as they did before. */
 static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
                          const struct json_value *d)
 {
     const struct json_value *ba = json_get(d, "block_audit");
+    const struct json_value *span_start = json_get(ba, "audit_start_height");
+    const struct json_value *span_end = json_get(ba, "audit_end_height");
+    const struct json_value *pin_shortfall = json_get(ba,
+                                                      "max_shortfall_height");
+    const struct json_value *pin_burn = json_get(ba, "first_burn_height");
     char zcl[32];
+    char tail[32];
     int64_t zat = 0;
 
     if (!ba || ba->type != JSON_OBJ)
@@ -202,6 +212,9 @@ static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
                json_get_int(json_get(ba, "blocks_missing")),
                json_get_bool(json_get(ba, "exact_provenance_complete"))
                    ? "complete" : "incomplete");
+    if (span_start && span_end)
+        buf_printf(b, "  %-19s  %" PRId64 "..%" PRId64 "\n", "audit range:",
+                   json_get_int(span_start), json_get_int(span_end));
     if (json_get(ba, "unclaimed_coinbase_zcl")) {
         supply_pair(ba, "unclaimed_coinbase", zcl, sizeof(zcl), &zat);
         supply_row(b, e, "unclaimed coinbase:", zcl, zat, NULL);
@@ -209,8 +222,17 @@ static void supply_audit(struct buf *b, const struct zcl_cli_render_env *e,
     supply_pair(ba, "under_subsidy", zcl, sizeof(zcl), &zat);
     buf_printf(b, "  %-19s  %" PRId64 " blocks (%s ZCL)\n", "under subsidy:",
                json_get_int(json_get(ba, "under_subsidy_blocks")), zcl);
+    if (pin_shortfall && json_get_int(pin_shortfall) >= 0) {
+        supply_pair(ba, "max_shortfall", zcl, sizeof(zcl), &zat);
+        snprintf(tail, sizeof(tail), " @ h=%" PRId64,
+                 json_get_int(pin_shortfall));
+        supply_row(b, e, "max shortfall:", zcl, zat, tail);
+    }
     supply_pair(ba, "burned_unspendable", zcl, sizeof(zcl), &zat);
     supply_row(b, e, "burned unspendable:", zcl, zat, NULL);
+    if (pin_burn && json_get_int(pin_burn) >= 0)
+        buf_printf(b, "  %-19s  %" PRId64 "\n", "first burn height:",
+                   json_get_int(pin_burn));
     buf_printf(b, "  %-19s  %" PRId64 " outputs\n", "op_return nonzero:",
                json_get_int(json_get(ba, "op_return_nonzero_outputs")));
     if (json_get(ba, "residual_zat"))

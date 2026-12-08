@@ -5043,6 +5043,153 @@ static int test_supply_card_audit_partial(void)
     return failures;
 }
 
+/* ── Supply Accounting Phase 3: audited span + sentinel pinpoints ──── */
+
+/* Shared balance prefix for the Phase 3 fixtures: a conserved 707100-tip
+ * snapshot (subsidy - unclaimed/burned == transparent + sprout + sapling).
+ * The block_audit below covers only heights 707000..707100, so it can
+ * never claim exact provenance. */
+static const char SUPPLY_RANGE_HEAD[] =
+    "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+    "\"command\":\"core.chain.supply\","
+    "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+    "\"height\":707100,\"utxo_count\":12345,"
+    "\"scheduled_subsidy_zat\":10000250000000,"
+    "\"scheduled_subsidy_zcl\":\"100002.50000000\","
+    "\"transparent_zat\":9999000000000,\"transparent_zcl\":\"99990.00000000\","
+    "\"sprout_zat\":1200000000,\"sprout_zcl\":\"120.00000000\","
+    "\"sprout_monitored\":true,"
+    "\"sapling_zat\":1000000000,\"sapling_zcl\":\"100.00000000\","
+    "\"sapling_monitored\":true,"
+    "\"circulating_zat\":10000200000000,"
+    "\"circulating_zcl\":\"100002.00000000\","
+    "\"unclaimed_and_burned_zat\":50000000,"
+    "\"unclaimed_and_burned_zcl\":\"0.50000000\","
+    "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+    "\"conservation_ok\":true,";
+
+/* Pre-Phase 3 block_audit core: the legacy keys only. */
+static const char SUPPLY_AUDIT_CORE[] =
+    "\"block_audit\":{\"blocks_audited\":101,\"blocks_missing\":0,"
+    "\"under_subsidy_blocks\":3,\"under_subsidy_zat\":120000000,"
+    "\"under_subsidy_zcl\":\"1.20000000\","
+    "\"burned_unspendable_zat\":30000000,"
+    "\"burned_unspendable_zcl\":\"0.30000000\","
+    "\"op_return_outputs\":7,\"op_return_nonzero_outputs\":1,";
+
+static const char SUPPLY_AUDIT_END[] =
+    "\"exact_provenance_complete\":false}}}";
+
+/* Phase 3 keys exactly as supply_push_block_audit emits them for a
+ * partial range: both span endpoints, the largest single-block
+ * under-subsidy shortfall and the earliest burn. */
+static const char SUPPLY_AUDIT_RANGE_KEYS[] =
+    "\"audit_start_height\":707000,\"audit_end_height\":707100,"
+    "\"max_shortfall_height\":707042,"
+    "\"max_shortfall_zat\":50000000,\"max_shortfall_zcl\":\"0.50000000\","
+    "\"first_burn_height\":707055,";
+
+/* Hand-written or half-upgraded replies: one span endpoint only, and
+ * both sentinel heights still at -1. */
+static const char SUPPLY_AUDIT_SENTINEL_KEYS[] =
+    "\"audit_start_height\":707000,"
+    "\"max_shortfall_height\":-1,\"first_burn_height\":-1,";
+
+static int test_supply_card_audit_range(void)
+{
+    int failures = 0;
+    char range_doc[2048];
+    char legacy_doc[2048];
+    char sentinel_doc[2048];
+    char plain[8192];
+    char out[8192];
+    int len;
+    size_t n;
+
+    len = snprintf(range_doc, sizeof(range_doc), "%s%s%s%s",
+                   SUPPLY_RANGE_HEAD, SUPPLY_AUDIT_CORE,
+                   SUPPLY_AUDIT_RANGE_KEYS, SUPPLY_AUDIT_END);
+    ASSERT(len > 0 && (size_t)len < sizeof(range_doc));
+    len = snprintf(legacy_doc, sizeof(legacy_doc), "%s%s%s",
+                   SUPPLY_RANGE_HEAD, SUPPLY_AUDIT_CORE, SUPPLY_AUDIT_END);
+    ASSERT(len > 0 && (size_t)len < sizeof(legacy_doc));
+    len = snprintf(sentinel_doc, sizeof(sentinel_doc), "%s%s%s%s",
+                   SUPPLY_RANGE_HEAD, SUPPLY_AUDIT_CORE,
+                   SUPPLY_AUDIT_SENTINEL_KEYS, SUPPLY_AUDIT_END);
+    ASSERT(len > 0 && (size_t)len < sizeof(sentinel_doc));
+
+    TEST("partial range audit renders span, max shortfall, first burn") {
+        static const char want[] =
+            "\nProvenance Audit\n"
+            "  blocks audited:      101 (0 missing), exact provenance: incomplete\n"
+            "  audit range:         707000..707100\n"
+            "  under subsidy:       3 blocks (1.20000000 ZCL)\n"
+            "  max shortfall:       0.50000000 ZCL (50000000 zat @ h=707042)\n"
+            "  burned unspendable:  0.30000000 ZCL (30000000 zat)\n"
+            "  first burn height:   707055\n"
+            "  op_return nonzero:   1 outputs\n";
+        n = supply_card(range_doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        /* the audit is the final section: its rows are the output tail */
+        ASSERT(n >= sizeof(want) - 1u);
+        ASSERT(strcmp(out + n - (sizeof(want) - 1u), want) == 0);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(strstr(out, "exact provenance: incomplete") != NULL);
+
+        n = supply_card(range_doc, 80, true, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mProvenance Audit\033[0m") != NULL);
+        snprintf(plain, sizeof(plain), "%s", out);
+        cr_strip_ansi(plain);
+        n = supply_card(range_doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT_STR_EQ(plain, out);
+        PASS();
+    }
+    TEST("legacy audit without Phase 3 keys renders the old rows only") {
+        n = supply_card(legacy_doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "blocks audited:") != NULL);
+        ASSERT(strstr(out, "under subsidy:       3 blocks") != NULL);
+        ASSERT(strstr(out, "burned unspendable:  0.30000000 ZCL") != NULL);
+        ASSERT(strstr(out, "audit range") == NULL);
+        ASSERT(strstr(out, "max shortfall") == NULL);
+        ASSERT(strstr(out, "first burn height") == NULL);
+        ASSERT(strstr(out, "h=") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    }
+    TEST("negative sentinels and a lone endpoint print nothing new") {
+        n = supply_card(legacy_doc, 80, false, plain, sizeof(plain));
+        ASSERT(n > 0 && n == strlen(plain));
+        n = supply_card(sentinel_doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, plain);
+        ASSERT(strstr(out, "-1") == NULL);
+        ASSERT(strstr(out, "audit range") == NULL);
+        ASSERT(strstr(out, "max shortfall") == NULL);
+        ASSERT(strstr(out, "first burn height") == NULL);
+        PASS();
+    }
+    TEST("narrow width wraps the max shortfall row at the value column") {
+        static const char wrapped[] =
+            "  max shortfall:       0.50000000 ZCL\n"
+            "                       (50000000 zat @ h=707042)\n";
+        n = supply_card(range_doc, 60, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, wrapped) != NULL);
+        ASSERT(strstr(out, "  max shortfall:       0.50000000 ZCL "
+                           "(50000000 zat @ h=707042)\n") == NULL);
+        /* the wrapped pair respects the width; the short span and burn
+         * pin rows stay whole single lines */
+        ASSERT(cr_max_line_width(wrapped) <= 60);
+        ASSERT(strstr(out, "  audit range:         707000..707100\n") != NULL);
+        ASSERT(strstr(out, "  first burn height:   707055\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_supply_card_refusals(void)
 {
     int failures = 0;
@@ -5103,6 +5250,7 @@ int test_cli_render(void)
     failures += test_supply_card_unmonitored();
     failures += test_supply_card_audit();
     failures += test_supply_card_audit_partial();
+    failures += test_supply_card_audit_range();
     failures += test_supply_card_refusals();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
