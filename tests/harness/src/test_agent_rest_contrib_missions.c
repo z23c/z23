@@ -67,7 +67,7 @@ static const struct cm_expect cm_live[] = {
     {"zero-warnings", "Zero warnings", "commons-packages",
      "z23 contrib init --mission=zero-warnings", 1, 2, 6666},
     {"cpu-verifier", "CPU verifier", "",
-     "z23 contrib init --mission=cpu-verifier", 9, 9, 5000},
+     "z23 contrib init --mission=cpu-verifier", 3, 2, 4000},
     {"independent-reviewer", "Independent reviewer", "",
      "z23 contrib init --mission=independent-reviewer", 9, 9, 5000},
 };
@@ -152,7 +152,7 @@ static bool cm_write(const char *path, const char *text)
 }
 
 static bool cm_job_line(char *dst, size_t cap, const char *id,
-                        enum zcl_contrib_area area, int64_t expires)
+                        enum zcl_contrib_area area, int est_tokens, int64_t expires)
 {
     struct zcl_contrib_job job;
     struct json_value doc;
@@ -169,7 +169,7 @@ static bool cm_job_line(char *dst, size_t cap, const char *id,
     job.offload_ok = true;
     job.lease_ttl_s = 600;
     job.max_attempts = 2;
-    job.est_tokens = 100;
+    job.est_tokens = est_tokens;
     memcpy(job.summary, "Mission card.", 14);
     job.expires_at = expires;
     json_init(&doc);
@@ -183,46 +183,54 @@ static bool cm_job_line(char *dst, size_t cap, const char *id,
 }
 
 static bool cm_add_job(char *dst, size_t cap, const char *id,
-                       enum zcl_contrib_area area, int64_t expires)
+                       enum zcl_contrib_area area, int est_tokens, int64_t expires)
 {
     char line[1024];
-    if (!cm_job_line(line, sizeof line, id, area, expires)) return false;
+    if (!cm_job_line(line, sizeof line, id, area, est_tokens, expires))
+        return false;
     return t_add(dst, cap, line);
 }
 
-static bool cm_add_verdict(char *dst, size_t cap, const char *area, unsigned sha)
+static bool cm_add_verdict(char *dst, size_t cap, const char *area, unsigned sha,
+                           long long repros)
 {
     struct t_ev ev = t_ev('a', "ada", area, sha, 1700000000LL, 1, 40);
+    ev.repros = repros;
     return t_json(dst, cap, &ev);
 }
 
+/* Three live Tier-0 cards (cod-a, rst-a, pkg-a: est_tokens 0) among six
+ * live AI cards (est_tokens 1..100), plus one expired card of each kind
+ * (win-x AI, cpu-x Tier-0). Two of the nine landed events reproduced on
+ * pure CPU (commons_repros > 0). */
 static bool cm_jobs_text(char *dst, size_t cap)
 {
     dst[0] = '\0';
-    return cm_add_job(dst, cap, "win-a", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 2000000000LL) &&
-           cm_add_job(dst, cap, "win-b", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 2000000000LL) &&
-           cm_add_job(dst, cap, "win-x", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 1) &&
-           cm_add_job(dst, cap, "cod-a", ZCL_CONTRIB_AREA_CODECS_PARSERS, 2000000000LL) &&
-           cm_add_job(dst, cap, "cry-a", ZCL_CONTRIB_AREA_CRYPTO_TESTS, 2000000000LL) &&
-           cm_add_job(dst, cap, "cli-a", ZCL_CONTRIB_AREA_CLI_UX, 2000000000LL) &&
-           cm_add_job(dst, cap, "rst-a", ZCL_CONTRIB_AREA_REST_API, 2000000000LL) &&
-           cm_add_job(dst, cap, "doc-a", ZCL_CONTRIB_AREA_DOCS_CLAIMS, 2000000000LL) &&
-           cm_add_job(dst, cap, "pkg-a", ZCL_CONTRIB_AREA_COMMONS_PACKAGES, 2000000000LL) &&
-           cm_add_job(dst, cap, "rev-a", ZCL_CONTRIB_AREA_REVIEW_AUDIT, 2000000000LL);
+    return cm_add_job(dst, cap, "win-a", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 100, 2000000000LL) &&
+           cm_add_job(dst, cap, "win-b", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 100, 2000000000LL) &&
+           cm_add_job(dst, cap, "win-x", ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 100, 1) &&
+           cm_add_job(dst, cap, "cod-a", ZCL_CONTRIB_AREA_CODECS_PARSERS, 0, 2000000000LL) &&
+           cm_add_job(dst, cap, "cry-a", ZCL_CONTRIB_AREA_CRYPTO_TESTS, 1, 2000000000LL) &&
+           cm_add_job(dst, cap, "cli-a", ZCL_CONTRIB_AREA_CLI_UX, 100, 2000000000LL) &&
+           cm_add_job(dst, cap, "rst-a", ZCL_CONTRIB_AREA_REST_API, 0, 2000000000LL) &&
+           cm_add_job(dst, cap, "doc-a", ZCL_CONTRIB_AREA_DOCS_CLAIMS, 100, 2000000000LL) &&
+           cm_add_job(dst, cap, "pkg-a", ZCL_CONTRIB_AREA_COMMONS_PACKAGES, 0, 2000000000LL) &&
+           cm_add_job(dst, cap, "rev-a", ZCL_CONTRIB_AREA_REVIEW_AUDIT, 100, 2000000000LL) &&
+           cm_add_job(dst, cap, "cpu-x", ZCL_CONTRIB_AREA_CODECS_PARSERS, 0, 1);
 }
 
 static bool cm_verdicts_text(char *dst, size_t cap)
 {
     dst[0] = '\0';
-    return cm_add_verdict(dst, cap, "win32-portability", 1) &&
-           cm_add_verdict(dst, cap, "win32-portability", 2) &&
-           cm_add_verdict(dst, cap, "codecs-parsers", 3) &&
-           cm_add_verdict(dst, cap, "crypto-tests", 4) &&
-           cm_add_verdict(dst, cap, "cli-ux", 5) &&
-           cm_add_verdict(dst, cap, "docs-claims", 6) &&
-           cm_add_verdict(dst, cap, "commons-packages", 7) &&
-           cm_add_verdict(dst, cap, "commons-packages", 8) &&
-           cm_add_verdict(dst, cap, "review-audit", 9);
+    return cm_add_verdict(dst, cap, "win32-portability", 1, 0) &&
+           cm_add_verdict(dst, cap, "win32-portability", 2, 0) &&
+           cm_add_verdict(dst, cap, "codecs-parsers", 3, 2) &&
+           cm_add_verdict(dst, cap, "crypto-tests", 4, 0) &&
+           cm_add_verdict(dst, cap, "cli-ux", 5, 0) &&
+           cm_add_verdict(dst, cap, "docs-claims", 6, 0) &&
+           cm_add_verdict(dst, cap, "commons-packages", 7, 1) &&
+           cm_add_verdict(dst, cap, "commons-packages", 8, 0) &&
+           cm_add_verdict(dst, cap, "review-audit", 9, 0);
 }
 
 static bool cm_etag_ok(const char *etag)
@@ -282,9 +290,21 @@ static bool cm_one(const struct json_value *doc, const struct cm_expect *want, s
     return cm_str_eq(json_get_str(json_get(one, "join_cmd")), want->join);
 }
 
+static bool cm_doc_head(const struct json_value *doc, int total_open,
+                        int tier0_open, int total_landed, size_t nrows)
+{
+    return json_get_bool(json_get(doc, "ok")) &&
+           cm_str_eq(json_get_str(json_get(doc, "schema")),
+                     "zcl.contrib_missions_http.v1") &&
+           json_get_int(json_get(doc, "total_open")) == total_open &&
+           json_get_int(json_get(doc, "tier0_open")) == tier0_open &&
+           json_get_int(json_get(doc, "total_landed")) == total_landed &&
+           json_size(json_get(doc, "missions")) == nrows;
+}
+
 static bool cm_doc(const struct cm_hit *hit, struct json_value *doc,
                    const struct cm_expect *rows, size_t nrows,
-                   int total_open, int total_landed)
+                   int total_open, int tier0_open, int total_landed)
 {
     size_t i;
     if (hit->status != 200 || !hit->body || hit->len == 0) return false;
@@ -293,13 +313,8 @@ static bool cm_doc(const struct cm_hit *hit, struct json_value *doc,
         return false;
     json_init(doc);
     if (!json_read(doc, hit->body, hit->len)) return false;
-    if (!json_get_bool(json_get(doc, "ok"))) return false;
-    if (!cm_str_eq(json_get_str(json_get(doc, "schema")),
-                   "zcl.contrib_missions_http.v1"))
+    if (!cm_doc_head(doc, total_open, tier0_open, total_landed, nrows))
         return false;
-    if (json_get_int(json_get(doc, "total_open")) != total_open) return false;
-    if (json_get_int(json_get(doc, "total_landed")) != total_landed) return false;
-    if (json_size(json_get(doc, "missions")) != nrows) return false;
     for (i = 0; i < nrows; i++)
         if (!cm_one(doc, &rows[i], i)) return false;
     return true;
@@ -314,7 +329,7 @@ static int cm_absent(const char *dir)
     json_init(&doc);
     TEST_CASE("absent jobs and verdicts return seven zero missions") {
         ASSERT(cm_call("GET", "", NULL, dir, &hit));
-        ASSERT(cm_doc(&hit, &doc, cm_zero, 7, 0, 0));
+        ASSERT(cm_doc(&hit, &doc, cm_zero, 7, 0, 0, 0));
     } TEST_END
     json_free(&doc);
     cm_hit_free(&hit);
@@ -342,7 +357,44 @@ static int cm_populated(const char *dir, const char *jobs_path, const char *verd
     TEST_CASE("populated jobs and verdicts report exact mission progress") {
         ASSERT_EQ(cm_place(jobs_path, verdicts_path), 0);
         ASSERT(cm_call("GET", NULL, NULL, dir, &hit));
-        ASSERT(cm_doc(&hit, &doc, cm_live, 7, 9, 9));
+        ASSERT(cm_doc(&hit, &doc, cm_live, 7, 9, 3, 9));
+    } TEST_END
+    json_free(&doc);
+    cm_hit_free(&hit);
+    return failures;
+}
+
+/* cpu-verifier tracks only Tier-0 cards: live jobs with est_tokens == 0.
+ * Expired cards (win-x AI, cpu-x Tier-0) leave both totals, and the
+ * independent reviewer still spans every live job. */
+static int cm_tier0(const char *dir, const char *jobs_path,
+                    const char *verdicts_path)
+{
+    int failures = 0;
+    struct cm_hit hit;
+    struct json_value doc;
+    const struct json_value *cpu;
+    const struct json_value *rev;
+    int tier0_open;
+    int total_open;
+    memset(&hit, 0, sizeof hit);
+    json_init(&doc);
+    TEST_CASE("cpu-verifier counts only Tier-0 zero-token live jobs") {
+        ASSERT_EQ(cm_place(jobs_path, verdicts_path), 0);
+        ASSERT(cm_call("GET", NULL, NULL, dir, &hit));
+        ASSERT(hit.status == 200 && hit.body && hit.len > 0);
+        ASSERT(json_read(&doc, hit.body, hit.len));
+        total_open = json_get_int(json_get(&doc, "total_open"));
+        tier0_open = json_get_int(json_get(&doc, "tier0_open"));
+        ASSERT_EQ(total_open, 9);
+        ASSERT_EQ(tier0_open, 3);
+        cpu = cm_find(&doc, "cpu-verifier");
+        rev = cm_find(&doc, "independent-reviewer");
+        ASSERT(cpu && rev);
+        ASSERT_EQ(json_get_int(json_get(cpu, "open_cards")), tier0_open);
+        ASSERT_EQ(json_get_int(json_get(rev, "open_cards")), total_open);
+        ASSERT_EQ(json_get_int(json_get(cpu, "landed_slices")), 2);
+        ASSERT_EQ(json_get_int(json_get(rev, "landed_slices")), 9);
     } TEST_END
     json_free(&doc);
     cm_hit_free(&hit);
@@ -372,13 +424,14 @@ static int cm_etag(const char *dir, const char *jobs_path, const char *verdicts_
         memcpy(etag, first.etag, strlen(first.etag) + 1);
         ASSERT(cm_jobs_text(jobs, sizeof jobs));
         ASSERT(cm_job_line(extra_job, sizeof extra_job, "win-c",
-                           ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 2000000000LL));
+                           ZCL_CONTRIB_AREA_WIN32_PORTABILITY, 100,
+                           2000000000LL));
         ASSERT(t_add(jobs, sizeof jobs, extra_job));
         ASSERT(cm_write(jobs_path, jobs));
         {
             char verdicts[8192];
             ASSERT(cm_verdicts_text(verdicts, sizeof verdicts));
-            ASSERT(cm_add_verdict(verdicts, sizeof verdicts, "win32-portability", 11));
+            ASSERT(cm_add_verdict(verdicts, sizeof verdicts, "win32-portability", 11, 0));
             ASSERT(cm_write(verdicts_path, verdicts));
         }
         ASSERT(cm_call("GET", "", etag, dir, &third));
@@ -441,6 +494,7 @@ int test_agent_rest_contrib_missions(void)
     else {
         failures += cm_absent(absent_dir);
         failures += cm_populated(live_dir, jobs_path, verdicts_path);
+        failures += cm_tier0(live_dir, jobs_path, verdicts_path);
         failures += cm_etag(etag_dir, etag_jobs, etag_verdicts);
         failures += cm_reject(absent_dir);
     }

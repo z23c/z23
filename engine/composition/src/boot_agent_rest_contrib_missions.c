@@ -44,14 +44,16 @@ static const struct cm_spec {
     const char *title;
     const char *primary;
     unsigned mask;
+    bool tier0_only;
 } cm_specs[CM_N] = {
-    {"windows-exe", "Windows executable", "win32-portability", CM_WIN32},
-    {"fresh-sync-2x", "Fresh sync twice as fast", "codecs-parsers", CM_CODECS | CM_CRYPTO},
-    {"fortress-node", "Fortress node", "review-audit", CM_REVIEW},
-    {"volunteer-ux", "Volunteer experience", "cli-ux", CM_CLI | CM_REST | CM_DOCS},
-    {"zero-warnings", "Zero warnings", "commons-packages", CM_COMMONS},
-    {"cpu-verifier", "CPU verifier", "", 0},
-    {"independent-reviewer", "Independent reviewer", "", 0},
+    {"windows-exe", "Windows executable", "win32-portability", CM_WIN32, false},
+    {"fresh-sync-2x", "Fresh sync twice as fast", "codecs-parsers",
+     CM_CODECS | CM_CRYPTO, false},
+    {"fortress-node", "Fortress node", "review-audit", CM_REVIEW, false},
+    {"volunteer-ux", "Volunteer experience", "cli-ux", CM_CLI | CM_REST | CM_DOCS, false},
+    {"zero-warnings", "Zero warnings", "commons-packages", CM_COMMONS, false},
+    {"cpu-verifier", "CPU verifier", "", 0, true},
+    {"independent-reviewer", "Independent reviewer", "", 0, false},
 };
 static_assert(sizeof cm_areas / sizeof cm_areas[0] == ZCL_CONTRIB_AREA_COUNT, "areas");
 static_assert(sizeof cm_specs / sizeof cm_specs[0] == CM_N, "missions");
@@ -91,9 +93,14 @@ static int cm_live(const struct zcl_contrib_job *job, int64_t now)
     return 1;
 }
 
-static int cm_job_hit(const struct zcl_contrib_job *job, unsigned mask)
+/* Tier-0 is the pure-CPU mission: a zero est_tokens estimate means the
+ * card needs no AI tokens, so tier0 specs match every area but only those
+ * jobs; other specs match by area mask. */
+static int cm_job_hit(const struct zcl_contrib_job *job, unsigned mask,
+                      bool tier0)
 {
     unsigned area;
+    if (tier0) return job->est_tokens == 0;
     if (mask == 0) return 1;
     area = (unsigned)job->area;
     if (area >= (unsigned)ZCL_CONTRIB_AREA_COUNT) return 0;
@@ -101,35 +108,41 @@ static int cm_job_hit(const struct zcl_contrib_job *job, unsigned mask)
 }
 
 static int cm_open_sum(const struct zcl_contrib_job *jobs, size_t n,
-                       unsigned mask, int64_t now)
+                       unsigned mask, bool tier0, int64_t now)
 {
     size_t i;
     int count = 0;
     for (i = 0; i < n; i++) {
-        if (!cm_live(&jobs[i], now) || !cm_job_hit(&jobs[i], mask)) continue;
+        if (!cm_live(&jobs[i], now) ||
+            !cm_job_hit(&jobs[i], mask, tier0)) continue;
         count++;
     }
     return count;
 }
 
-static int cm_event_hit(const char *area, unsigned mask)
+/* A Tier-0 landed slice reproduced work on pure CPU: commons_repros > 0.
+ * Commons package reproduction is the canonical Tier-0 card, so those
+ * events carry repros; any area that reproduced counts as well. */
+static int cm_event_hit(const struct zcl_contrib_stat_event *ev,
+                        unsigned mask, bool tier0)
 {
     int bit;
+    if (tier0) return ev->commons_repros > 0;
     if (mask == 0) return 1;
-    bit = cm_area_bit(area);
+    bit = cm_area_bit(ev->area);
     if (bit < 0) return 0;
     return (mask & (1u << (unsigned)bit)) != 0;
 }
 
 static int cm_landed_sum(const struct zcl_contrib_stats_ledger *ledger,
-                         unsigned mask)
+                         unsigned mask, bool tier0)
 {
     int i;
     int count = 0;
     if (!ledger) return 0;
-    if (mask == 0) return ledger->total_landed;
+    if (mask == 0 && !tier0) return ledger->total_landed;
     for (i = 0; i < ledger->event_count; i++) {
-        if (!cm_event_hit(ledger->events[i].area, mask)) continue;
+        if (!cm_event_hit(&ledger->events[i], mask, tier0)) continue;
         count++;
     }
     return count;
@@ -211,14 +224,17 @@ static bool cm_fill(struct json_value *out, const struct zcl_contrib_job *jobs,
     json_init(&arr);
     json_set_array(&arr);
     for (i = 0; ok && i < CM_N; i++) {
-        int open_n = cm_open_sum(jobs, n, cm_specs[i].mask, now);
-        int landed = cm_landed_sum(ledger, cm_specs[i].mask);
+        int open_n = cm_open_sum(jobs, n, cm_specs[i].mask,
+                                 cm_specs[i].tier0_only, now);
+        int landed = cm_landed_sum(ledger, cm_specs[i].mask,
+                                   cm_specs[i].tier0_only);
         ok = cm_emit(&arr, &cm_specs[i], open_n, landed);
     }
     json_set_object(out);
     ok = ok && json_push_kv_bool(out, "ok", true) &&
          json_push_kv_str(out, "schema", cm_schema) &&
-         json_push_kv_int(out, "total_open", cm_open_sum(jobs, n, 0, now)) &&
+         json_push_kv_int(out, "total_open", cm_open_sum(jobs, n, 0, false, now)) &&
+         json_push_kv_int(out, "tier0_open", cm_open_sum(jobs, n, 0, true, now)) &&
          json_push_kv_int(out, "total_landed", ledger->total_landed) &&
          json_push_kv(out, "missions", &arr) && cm_hash(out, etag);
     json_free(&arr);
