@@ -7,6 +7,7 @@
  * unknown executed name), the refusal when the runner policy has no names,
  * the exact-set diagnostics and the suggestion fallback. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/test_home_isolation.h"
 #include "command/native_command.h"
@@ -18,8 +19,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <stdlib.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #define TGL_T_OUT 16384
 

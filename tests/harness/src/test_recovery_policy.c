@@ -9,6 +9,7 @@
  * the prompt hook with a mock function.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "services/recovery_policy.h"
 #include "event/event.h"
@@ -17,7 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 /* Ack paths are per-process so concurrent copies of the suite do not unlink
  * each other's files. */

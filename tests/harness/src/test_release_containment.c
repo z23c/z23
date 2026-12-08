@@ -3,6 +3,7 @@
  * Drives zcl_release_invoke: the refusal, a real archive check, and the
  * fail-closed verify errors. gpg is a PATH stub; openssl and tar are real. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "release_containment.h"
@@ -12,8 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static const char k_rc_refuse[] =
     "REFUSING: stable release build/package/sign/publish is contained.\n"
@@ -42,10 +47,20 @@ static int rc_put(const char *path, const char *text)
     return 0;
 }
 
+/* Linux system/pclose report a wait status. UCRT returns the exit code. */
+static int rc_exited_zero(int status)
+{
+#if defined(_WIN32)
+    return status == 0;
+#else
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
 static int rc_command(const char *cmd)
 {
     int status = system(cmd);
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return rc_exited_zero(status);
 }
 
 static char *rc_dup(const char *text)
@@ -75,7 +90,7 @@ static int rc_digest(const char *archive, char *out, size_t cap)
         return -1;
     }
     status = pclose(pipe);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    if (!rc_exited_zero(status))
         return -1;
     for (tok = strtok(line, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n"))
         last = tok;

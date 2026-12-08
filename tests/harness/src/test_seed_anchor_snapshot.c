@@ -3,6 +3,7 @@
  * Drives zcl_seed_anchor_snapshot: skip, stage, same-size keep, and
  * copy/rename failures. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "seed_anchor_snapshot.h"
@@ -13,7 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 static int sa_fit(int n, size_t cap)
 {

@@ -20,13 +20,19 @@
  * simnet_trace.h library functions in isolation.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #define CHAOS_NO_MAIN
 #include "../../../tools/sim/chaos.c"
@@ -158,15 +164,18 @@ int test_simnet_trace(void)
     printf("\n=== simnet_trace tests ===\n");
     int failures = 0;
 
-    char trace_dir_tmpl[160];
-    int n = snprintf(trace_dir_tmpl, sizeof(trace_dir_tmpl),
-                     "/tmp/zcl_simnet_trace_dir_%d_XXXXXX", (int)getpid());
+    /* test_mkdtemp writes "<tmproot>/zcl_simnet_trace_dir_XXXXXX". The
+     * trace path adds "/simnet_trace.jsonl", and the scenario body embeds
+     * that directory, so both buffers sit above the directory cap. */
+    char trace_dir_tmpl[512];
+    char *made_dir = test_mkdtemp(trace_dir_tmpl, sizeof(trace_dir_tmpl),
+                                  "zcl_simnet_trace_dir");
     TRACE_CHECK("trace dir template built",
-                n > 0 && (size_t)n < sizeof(trace_dir_tmpl));
-    char *made_dir = mkdtemp(trace_dir_tmpl);
+                made_dir != NULL &&
+                strstr(made_dir, "zcl_simnet_trace_dir") != NULL);
     TRACE_CHECK("trace temp dir created", made_dir != NULL);
 
-    char trace_path[256];
+    char trace_path[640];
     snprintf(trace_path, sizeof(trace_path), "%s/simnet_trace.jsonl",
              made_dir ? made_dir : "/nonexistent");
 
@@ -178,7 +187,7 @@ int test_simnet_trace(void)
      * unspent coinbase UTXOs at chain height (simnet's base height) + 2 —
      * SIM_CHAIN_BASE_HEIGHT (100) + 1 (first mint) + 1 (second mint) = 101 —
      * once the whole cluster reconverges. */
-    char scenario_body[1024];
+    char scenario_body[2048];
     snprintf(scenario_body, sizeof(scenario_body),
         "seed 0x1234abcd\n"
         "mode simnet\n"

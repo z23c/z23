@@ -3,6 +3,13 @@
  * classifier, and the wallet route gate.
  */
 
+#if defined(_WIN32)
+/* api_test_fixtures.h reaches net/netbase.h, which includes winsock2.h.
+ * windows_compat.h pulls in the CRT headers that include windows.h, so
+ * winsock2 must come first or MinGW warns and -Werror stops the TU. */
+#include <winsock2.h>
+#endif
+#include "test/windows_compat.h"
 #include "test/api_test_fixtures.h"
 
 /* Fixture cleanup without a shell: the path is absolute and may contain

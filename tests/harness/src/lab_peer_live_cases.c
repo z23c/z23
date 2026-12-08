@@ -23,6 +23,7 @@
  * build of the offered commit) and a signer on the dev binary's signers.allow.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "util/spawn.h"
 
@@ -30,7 +31,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 static const char LV_BIN[] = "build/bin/z23-lab-peer";
 static const char LV_FAKE[] = "build/bin/lab-peer-fake";

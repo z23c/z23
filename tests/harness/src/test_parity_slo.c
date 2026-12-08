@@ -22,6 +22,7 @@
  *      ring buffer the mirror's comparator writes one row to per tick).
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/fixture_environment.h"
 
@@ -39,7 +40,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #define PS_CHECK(name, expr) do { \
     printf("  parity_slo: %s... ", (name)); \
