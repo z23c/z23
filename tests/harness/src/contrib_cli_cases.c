@@ -1,5 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0.
  * Direct proofs for contrib probe, me, pause, and resume. Fixtures stay under test-tmp. */
+#include "test/windows_compat.h"
+#include "test/test_core.h"
 #include "command/native_contrib_cli.h"
 #include "command/native_contrib_telemetry.h"
 #include "config/command_catalog.h"
@@ -95,10 +97,7 @@ static int is_link(const char *path)
 }
 static int tmpdir(char *dst, size_t cap)
 {
-    if (mkdir("test-tmp", 0700) != 0 && errno != EEXIST) return 0;
-    if (cap < 24) return 0;
-    snprintf(dst, cap, "test-tmp/ccliXXXXXX");
-    return mkdtemp(dst) != NULL;
+    return test_mkdtemp(dst, cap, "ccli") != NULL;
 }
 static int write_text(const char *path, const char *text)
 {
@@ -173,7 +172,7 @@ static void case_zero(void)
     struct zcl_command_reply reply;
     const struct json_value *data;
     const char *card;
-    char parent[64], dir[96];
+    char parent[4096], dir[4096];
     CK("zero-parent", tmpdir(parent, sizeof parent) &&
                           join2(dir, sizeof dir, parent, "missing"));
     obj(&in);
@@ -254,7 +253,7 @@ static void case_pause_link(const char *dir, const char *path)
 }
 static void case_pause(void)
 {
-    char dir[64], path[96];
+    char dir[4096], path[4096];
     struct zcl_command_reply reply;
     const char *card;
     CK("pause-dir", tmpdir(dir, sizeof dir) &&
@@ -311,7 +310,7 @@ static int verdict_add(char *dst, size_t cap, const char *key, const char *handl
 }
 static void case_rank(void)
 {
-    char dir[64], tel[96], verd[96], cfg[96], key_a[65], key_b[65], body[4096];
+    char dir[4096], tel[4096], verd[4096], cfg[4096], key_a[65], key_b[65], body[4096];
     struct json_value in;
     struct zcl_command_reply reply;
     const struct json_value *data, *budget;
@@ -355,7 +354,7 @@ static void case_rank(void)
 }
 static void case_refuse(void)
 {
-    char dir[64], tel[96], pause[96];
+    char dir[4096], tel[4096], pause[4096];
     struct json_value in;
     struct zcl_command_reply reply;
     CK("ref-dir", tmpdir(dir, sizeof dir) &&

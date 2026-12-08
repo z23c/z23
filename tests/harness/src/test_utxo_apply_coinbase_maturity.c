@@ -32,6 +32,7 @@
  * ok==false). The global flag is restored to its default (off) at the end.
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "chain/chain.h"

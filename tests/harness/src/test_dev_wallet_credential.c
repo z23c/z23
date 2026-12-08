@@ -4,6 +4,7 @@
  * PATH and XDG_DATA_HOME points at a temp directory, so the operator's
  * Secret Service and user systemd are never touched. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_wallet_credential.h"

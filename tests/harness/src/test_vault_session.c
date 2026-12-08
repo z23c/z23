@@ -26,6 +26,7 @@
  * test_agent_spend_policy.c uses. */
 
 #define _GNU_SOURCE
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"

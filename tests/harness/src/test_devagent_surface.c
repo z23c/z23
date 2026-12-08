@@ -24,6 +24,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "command/native_devagent.h"

@@ -19,6 +19,7 @@
  * make t ONLY=no_state_source
  */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "chain/chain.h"                       /* block_index_init */

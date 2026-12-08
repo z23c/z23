@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 /* Each case runs in a separate process: shutdown flags are process-global. */
+#include "test/windows_compat.h"
 #include "devloop.h"
 #include "net/connman.h"
 #include "net/onion_stream.h"
