@@ -1,4 +1,15 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void bwr_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_blue_wallet_review_cli: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include "zsha256/zsha256.h"
 #include "blue_utxo.h"
@@ -300,7 +311,7 @@ static void cleanup_files(const cli_case *test, const char *directory) {
     assert(rmdir(directory) == 0);
 }
 
-int main(int argc, char **argv) {
+static int bwr_posix_main(int argc, char **argv) {
     assert(argc == 5);
     char directory[] = "/tmp/zcl-wallet-review-cli-XXXXXX";
     assert(mkdtemp(directory));
@@ -343,4 +354,17 @@ int main(int argc, char **argv) {
     check_previous_versions(&test, base, length);
     cleanup_files(&test, directory);
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    bwr_win_refuse();
+    return 1;
+#else
+    return bwr_posix_main(argc, argv);
+#endif
 }

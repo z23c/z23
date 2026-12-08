@@ -26,6 +26,17 @@
  *                  both answer EPERM (confined), the first code that
  *                  succeeded when they do not (unconfined red twin)
  */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void rcc_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "resident_confined_child: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -215,7 +226,7 @@ static int rcc_misc(const char *verb, const char *arg, int *handled)
     return 0;
 }
 
-int main(int argc, char **argv)
+static int rcc_posix_main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     const char *verb = argv[1];
@@ -233,4 +244,17 @@ int main(int argc, char **argv)
     int code = rcc_misc(verb, arg, &handled);
     if (handled) return code;
     return 2;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    rcc_win_refuse();
+    return 1;
+#else
+    return rcc_posix_main(argc, argv);
+#endif
 }

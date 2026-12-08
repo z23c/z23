@@ -1,4 +1,15 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void txr_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "test_zcl_tx_review_cli: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 
 #undef NDEBUG
@@ -74,7 +85,7 @@ static void check_png(const char *path) {
     assert(fclose(png) == 0 && unlink(path) == 0);
 }
 
-int main(int argc, char **argv) {
+static int txr_posix_main(int argc, char **argv) {
     assert(argc == 4);
     char path[] = "/tmp/zcl-review-cli-XXXXXX";
     int file = mkstemp(path);
@@ -123,4 +134,17 @@ int main(int argc, char **argv) {
     assert(strcmp(output, "{\"ok\":false,\"error\":\"file_read_failed\"}\n") == 0);
     assert(unlink(path) == 0);
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    txr_win_refuse();
+    return 1;
+#else
+    return txr_posix_main(argc, argv);
+#endif
 }

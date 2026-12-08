@@ -1,4 +1,15 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void qrw_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr,
+            "qr_window_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "quirc.h"
 #include <assert.h>
 #include <signal.h>
@@ -126,7 +137,7 @@ static void timeout_cases(const char *program, const char *file)
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         assert(!dump(program, "x", 1, file, bad[i]));
 }
-int main(int argc, char **argv)
+static int qrw_posix_main(int argc, char **argv)
 {
     if (argc != 3) return 2;
     signal(SIGPIPE, SIG_IGN);
@@ -149,4 +160,17 @@ int main(int argc, char **argv)
     assert(!dump(program, big, 2333, file, "0"));
     puts("qr window dump tests passed");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    qrw_win_refuse();
+    return 1;
+#else
+    return qrw_posix_main(argc, argv);
+#endif
 }
