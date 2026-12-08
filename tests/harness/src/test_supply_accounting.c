@@ -6,7 +6,9 @@
 #include "chain/chainparams.h"
 #include "chain/subsidy.h"
 #include "config/command_catalog.h"
+#include "controllers/chain_native_handlers.h"
 #include "core/amount.h"
+#include "json/json.h"
 #include "kernel/command_registry.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
@@ -209,6 +211,29 @@ static void sa_test_block_audit_and_catalog(void)
     const struct zcl_command_spec *spec =
         zcl_command_registry_find(zcl_command_catalog(), "core.chain.supply", NULL);
     sa_expect(spec != NULL, "core.chain.supply registered in command catalog");
+    sa_expect(spec != NULL && spec->input_schema &&
+                  strcmp(spec->input_schema, "zcl.core_supply.input.v1") == 0,
+              "core.chain.supply declares zcl.core_supply.input.v1");
+    sa_expect(spec != NULL && spec->input_keys &&
+                  strcmp(spec->input_keys, "audit_blocks") == 0,
+              "core.chain.supply accepts audit_blocks input key");
+
+    struct json_value bad_args;
+    json_init(&bad_args);
+    json_set_object(&bad_args);
+    json_push_kv_str(&bad_args, "audit_blocks", "yes");
+    struct zcl_native_body_err err;
+    memset(&err, 0, sizeof(err));
+    char *bad_out = zcl_native_supply_body(&bad_args, &err);
+    sa_expect(bad_out == NULL && err.status == ZCL_NATIVE_BODY_INVALID,
+              "zcl_native_supply_body refuses non-bool audit_blocks");
+    free(bad_out);
+    /* Null err pointer must remain safe on invalid input. */
+    char *bad_out_null_err = zcl_native_supply_body(&bad_args, NULL);
+    sa_expect(bad_out_null_err == NULL,
+              "zcl_native_supply_body handles null err safely");
+    free(bad_out_null_err);
+    json_free(&bad_args);
 }
 
 int test_supply_accounting(void)

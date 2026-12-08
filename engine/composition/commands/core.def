@@ -124,11 +124,13 @@ ZCL_COMMAND_READY_READ(
     "Account for every zatoshi across transparent and shielded pools",
     "Exact-to-the-zatoshi monetary supply balance sheet at the node's atomic "
     "coins tip: scheduled cumulative subsidy, transparent UTXO total, Sprout "
-    "and Sapling pool totals, circulating supply, unclaimed/burned gap, and "
-    "conservation invariant status.", 0,
+    "and Sapling pool totals, Sapling tree root, circulating supply, "
+    "unclaimed/burned gap, and conservation invariant status. Pass "
+    "audit_blocks=true to scan local block bodies for provably unspendable "
+    "outputs and exact unclaimed/burned attribution.", 0,
     "supply,zatoshi,zat,subsidy,pools,audit,conservation",
-    "zcl.command.empty_input.v1", "zcl.chain_supply.v1", "", "",
-    "z23 core chain supply",
+    "zcl.core_supply.input.v1", "zcl.chain_supply.v1", "audit_blocks", "",
+    "z23 core chain supply --audit_blocks=true",
     ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,

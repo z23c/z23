@@ -344,6 +344,32 @@ char *zcl_native_utxo_audit_body(const struct json_value *args,
     return out;
 }
 
+char *zcl_native_supply_body(const struct json_value *args,
+                             struct zcl_native_body_err *err)
+{
+    const struct json_value *audit_arg = args ? json_get(args, "audit_blocks") : NULL;
+    if (audit_arg && audit_arg->type != JSON_NULL && audit_arg->type != JSON_BOOL) {
+        if (err) {
+            err->status = ZCL_NATIVE_BODY_INVALID;
+            snprintf(err->message, sizeof(err->message),
+                     "audit_blocks must be a boolean");
+        }
+        LOG_NULL("native.chain", "getsupplyinfo: invalid audit_blocks type");
+    }
+    bool audit = audit_arg && audit_arg->type == JSON_BOOL && json_get_bool(audit_arg);
+    const char *params = audit ? "[true]" : "[]";
+    char *out = node_rpc_call("getsupplyinfo", params);
+    if (!out) {
+        if (err) {
+            err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
+            snprintf(err->message, sizeof(err->message),
+                     "RPC %s returned null", "getsupplyinfo");
+        }
+        LOG_NULL("native.chain", "RPC %s returned null", "getsupplyinfo");
+    }
+    return out;
+}
+
 /* ── Tier-1 hot-swap: native.leaves generation entrypoint ──────
  * Dev-only (compiled only under -DZCL_HOTSWAP_GEN, a generation .so build;
  * expands to nothing in the node/release TU — see ZCL_HOTSWAP_EXPORT_LEAVES

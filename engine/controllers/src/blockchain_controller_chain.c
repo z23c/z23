@@ -651,14 +651,25 @@ static void supply_read_pools(sqlite3 *cdb, int32_t tip_height,
     }
 }
 
+static void supply_format_sapling_root(const struct block_index *tip,
+                                       char hex_out[65])
+{
+    hex_out[0] = '\0';
+    if (tip && !uint256_is_null(&tip->hashFinalSaplingRoot))
+        uint256_get_hex(&tip->hashFinalSaplingRoot, hex_out);
+}
+
 static void supply_report_to_json(struct json_value *result,
                                   const struct supply_report *rep,
-                                  const char *bestblock_hex)
+                                  const char *bestblock_hex,
+                                  const char *sapling_root_hex)
 {
     json_set_object(result);
     json_push_kv_int(result, "height", rep->height);
     if (bestblock_hex && bestblock_hex[0])
         json_push_kv_str(result, "bestblock", bestblock_hex);
+    if (sapling_root_hex && sapling_root_hex[0])
+        json_push_kv_str(result, "sapling_root", sapling_root_hex);
     json_push_kv_int(result, "transactions", rep->transactions);
     json_push_kv_int(result, "utxo_count", rep->utxo_count);
     supply_push_zat_and_zcl(result, "scheduled_subsidy_zat",
@@ -787,7 +798,9 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
                  rr.message[0] ? rr.message : "supply_compute_report failed");
     }
 
-    supply_report_to_json(result, &rep, hex);
+    char sapling_hex[65];
+    supply_format_sapling_root(tip, sapling_hex);
+    supply_report_to_json(result, &rep, hex, sapling_hex);
     return true;
 }
 
