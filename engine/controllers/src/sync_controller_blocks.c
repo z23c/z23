@@ -193,52 +193,46 @@ static bool sync_save_advanced_witnesses(
     return ok;
 }
 
-static void sync_mark_notes_with_witness(struct node_db *ndb,
-                                         struct db_sapling_note *wnotes,
-                                         int nw, bool *has_witness)
-{
-    for (int i = 0; i < nw; i++) {
-        uint8_t *wblob = NULL;
-        size_t wlen = 0;
-        int wh = 0;
-        has_witness[i] = db_sapling_note_load_witness(ndb,
-            wnotes[i].txid, wnotes[i].output_index,
-            &wblob, &wlen, &wh) && wblob;
-        if (wblob) free(wblob);
-    }
-}
-
-static void sync_deserialize_note_witnesses(
+/* One SELECT per note. has_witness stays set when a blob exists at another
+ * height so that note does not receive a second initial witness. Only a
+ * blob saved at expect_height is appended. */
+static void sync_load_one_note_witness(
     struct node_db *ndb, struct incremental_merkle_tree *tree,
-    struct db_sapling_note *wnotes, int nw, const bool *has_witness,
+    const struct db_sapling_note *note, bool *has_witness,
     struct incremental_witness *witnesses, int *witness_idx,
-    int *num_with_witness, int expect_height)
+    int *num_with_witness, int note_index, int expect_height)
 {
-    for (int i = 0; i < nw; i++) {
-        if (!has_witness[i]) continue;
-        uint8_t *wblob = NULL;
-        size_t wlen = 0;
-        int wh = 0;
-        if (!db_sapling_note_load_witness(ndb,
-                wnotes[i].txid, wnotes[i].output_index,
-                &wblob, &wlen, &wh) || !wblob)
-            continue;
-        if (wh != expect_height) {
-            /* Saved at another height by another path; appending this block
-             * would corrupt it. */
-            free(wblob);
-            continue;
-        }
+    uint8_t *wblob = NULL;
+    size_t wlen = 0;
+    int wh = 0;
+    bool loaded = db_sapling_note_load_witness(ndb, note->txid,
+        note->output_index, &wblob, &wlen, &wh) && wblob;
+    *has_witness = loaded;
+    if (!loaded)
+        return;
+    if (wh == expect_height) {
         struct byte_stream ws;
         stream_init_from_data(&ws, wblob, wlen);
         if (incremental_witness_deserialize(&witnesses[*num_with_witness],
                 &ws, SAPLING_INCREMENTAL_MERKLE_TREE_DEPTH,
                 tree->combine, tree->uncommitted)) {
-            witness_idx[*num_with_witness] = i;
+            witness_idx[*num_with_witness] = note_index;
             (*num_with_witness)++;
         }
-        free(wblob);
     }
+    free(wblob);
+}
+
+static void sync_load_note_witnesses(
+    struct node_db *ndb, struct incremental_merkle_tree *tree,
+    struct db_sapling_note *wnotes, int nw, bool *has_witness,
+    struct incremental_witness *witnesses, int *witness_idx,
+    int *num_with_witness, int expect_height)
+{
+    for (int i = 0; i < nw; i++)
+        sync_load_one_note_witness(ndb, tree, &wnotes[i], &has_witness[i],
+                                   witnesses, witness_idx, num_with_witness,
+                                   i, expect_height);
 }
 
 static bool sync_append_block_outputs(
@@ -355,9 +349,7 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
         free(wnotes);
         LOG_FAIL("sync", "advance_wallet_witnesses: has_witness calloc failed (%d notes)", nw);
     }
-    sync_mark_notes_with_witness(ndb, wnotes, nw, has_witness);
-
-    /* Deserialize existing witnesses for advancement */
+    /* Deserialize existing witnesses for advancement. One load per note. */
     struct incremental_witness *witnesses = NULL;
     int num_with_witness = 0;
     int *witness_idx = NULL; /* maps witness array -> wnotes index */
@@ -369,9 +361,9 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
             free(has_witness); free(wnotes);
             LOG_FAIL("sync", "advance_wallet_witnesses: witness array calloc failed (%d notes)", nw);
         }
-        sync_deserialize_note_witnesses(ndb, tree, wnotes, nw, has_witness,
-                                        witnesses, witness_idx,
-                                        &num_with_witness, height - 1);
+        sync_load_note_witnesses(ndb, tree, wnotes, nw, has_witness,
+                                 witnesses, witness_idx,
+                                 &num_with_witness, height - 1);
     }
 
     bool ok = true;

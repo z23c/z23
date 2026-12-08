@@ -27,6 +27,7 @@
 #include "consensus/params.h"
 #include "core/serialize.h"
 #include "models/database.h"
+#include "models/wallet_tx.h"
 #include "sapling/incremental_merkle_tree.h"
 #include "storage/anchor_kv.h"
 #include "storage/progress_store.h"
@@ -218,4 +219,102 @@ void catchup_sapling_tree_persist_dirty(struct node_db *ndb,
         LOG_WARN("catchup", "catchup: could not persist Sapling tree at "
                  "h=%lld", (long long)ct->height);
     stream_free(&ts);
+}
+
+#ifdef ZCL_TESTING
+static int g_height_flushes;
+static int g_tree_flushes;
+static void (*g_commit_hook)(struct node_db *, int);
+
+void catchup_witness_defer_test_reset(void)
+{
+    g_height_flushes = 0;
+    g_tree_flushes = 0;
+    g_commit_hook = NULL;
+}
+
+void catchup_witness_defer_test_on_commit(void (*hook)(struct node_db *, int))
+{
+    g_commit_hook = hook;
+}
+
+int catchup_witness_defer_test_height_flushes(void) { return g_height_flushes; }
+int catchup_witness_defer_test_tree_flushes(void) { return g_tree_flushes; }
+#endif
+
+void catchup_witness_defer_note_commit(struct node_db *ndb, int height)
+{
+#ifdef ZCL_TESTING
+    if (g_commit_hook)
+        g_commit_hook(ndb, height);
+#else
+    (void)ndb;
+    (void)height;
+#endif
+}
+
+/* One UPDATE for every empty block since the previous flush. from_height is
+ * the witness_height still stored; to_height is the last empty block. */
+bool catchup_witness_defer_flush_height(struct node_db *ndb,
+                                        struct catchup_witness_defer *defer)
+{
+    if (!defer->height_pending)
+        return true;
+    if (!db_sapling_note_advance_witness_height(ndb, defer->from_height,
+                                                defer->to_height))
+        return false;
+    defer->height_pending = false;
+#ifdef ZCL_TESTING
+    g_height_flushes++;
+#endif
+    return true;
+}
+
+/* Record one more empty block. A gap flushes the run that ended earlier so
+ * a skipped height is not crossed, matching advance(h - 1, h) matching
+ * nothing when the stored height is older than h - 1. */
+bool catchup_witness_defer_note_empty(struct node_db *ndb,
+                                      struct catchup_witness_defer *defer,
+                                      int height)
+{
+    if (defer->height_pending && defer->to_height != height - 1 &&
+        !catchup_witness_defer_flush_height(ndb, defer))
+        return false;
+    if (defer->height_pending) {
+        defer->to_height = height;
+        return true;
+    }
+    defer->height_pending = true;
+    defer->from_height = height - 1;
+    defer->to_height = height;
+    return true;
+}
+
+static bool catchup_witness_defer_flush_tree(struct node_db *ndb,
+                                             struct catchup_sapling_tree *ct,
+                                             struct catchup_witness_defer *defer)
+{
+    if (!defer->tree_pending)
+        return true;
+    struct byte_stream ts;
+    stream_init(&ts, 4096);
+    bool ok = incremental_tree_serialize(&ct->tree, &ts) &&
+              sapling_tree_persist_pair_in_open_tx(ndb, ts.data, ts.size,
+                                                   ct->height);
+    stream_free(&ts);
+    if (!ok)
+        return false;
+    defer->tree_pending = false;
+#ifdef ZCL_TESTING
+    g_tree_flushes++;
+#endif
+    return true;
+}
+
+bool catchup_witness_defer_flush(struct node_db *ndb,
+                                 struct catchup_sapling_tree *ct,
+                                 struct catchup_witness_defer *defer)
+{
+    return catchup_witness_defer_flush_height(ndb, defer) &&
+           catchup_witness_defer_flush_tree(ndb, ct, defer);
 }

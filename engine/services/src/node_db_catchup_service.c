@@ -85,10 +85,10 @@ bool node_db_sync_wallet_tx_checked(struct node_db *ndb,
                                     bool *is_ours_out,
                                     bool *success_out);
 
-bool advance_wallet_witnesses(struct node_db *ndb,
-                              const struct block *blk,
-                              struct incremental_merkle_tree *tree,
-                              int height, struct wallet *wallet);
+bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
+                                 struct incremental_merkle_tree *tree,
+                                 int height, struct wallet *wallet,
+                                 bool persist_tree);
 
 /* ── "A catchup walk is running" ──────────────────────────────────────
  *
@@ -422,8 +422,10 @@ enum catchup_frame_check catchup_frame_check(
 }
 
 /* Wallet scan of one block. On a failure *tx_i / *spend_i name the
- * offending transaction / spend for the caller's log line. */
-static enum catchup_wallet_scan catchup_scan_wallet_block_with_pool(
+ * offending transaction / spend for the caller's log line. The caller
+ * owns `parallel` for the whole pass so the trial pool is not created
+ * and joined on every shielded block. */
+enum catchup_wallet_scan catchup_scan_wallet_block_with_pool(
     struct node_db *ndb, struct block *blk, struct wallet *w, int h,
     int *wallet_hits, size_t *tx_i, size_t *spend_i,
     struct catchup_parallel_state *parallel)
@@ -478,12 +480,37 @@ int catchup_count_wallet_keys(const struct wallet *w)
     return wallet_keys;
 }
 
-/* Append block h to the persisted tree only when the tree covers h-1; an
- * already-covered or non-adjacent height is left to whoever owns the tree. */
+static unsigned catchup_block_shielded_mask(const struct block *blk)
+{
+    unsigned mask = 0;
+    for (size_t i = 0; i < blk->num_vtx && mask != 3u; i++) {
+        if (blk->vtx[i].num_shielded_output > 0)
+            mask |= 1u;
+        if (blk->vtx[i].num_shielded_spend > 0)
+            mask |= 2u;
+    }
+    return mask;
+}
+
+/* Flush a deferred witness-height run before this block's wallet scan
+ * marks a note spent or its outputs rewrite witness blobs. */
+bool catchup_witness_defer_before_block(struct node_db *ndb,
+                                        const struct block *blk,
+                                        struct catchup_witness_defer *defer)
+{
+    if (catchup_block_shielded_mask(blk) == 0)
+        return true;
+    return catchup_witness_defer_flush_height(ndb, defer);
+}
+
+/* Append block h to the in-memory tree only when the tree covers h-1.
+ * persist_tree stays false: the batch writes the tree pair once, before
+ * commit. Live tip blocks still use advance_wallet_witnesses(). */
 bool catchup_tree_step(struct node_db *ndb, const struct active_chain *chain,
                               const struct block *blk,
                               struct catchup_sapling_tree *ct, int h,
-                              struct wallet *w)
+                              struct wallet *w,
+                              struct catchup_witness_defer *defer)
 {
     bool may = catchup_sapling_tree_prepare(ct, chain, h);
     catchup_sapling_tree_persist_dirty(ndb, ct);
@@ -491,9 +518,14 @@ bool catchup_tree_step(struct node_db *ndb, const struct active_chain *chain,
         catchup_sapling_tree_note_skipped(ct, h);
         return true;
     }
-    if (!advance_wallet_witnesses(ndb, blk, &ct->tree, h, w))
+    if ((catchup_block_shielded_mask(blk) & 1u) == 0) {
+        if (!catchup_witness_defer_note_empty(ndb, defer, h))
+            return false; // raw-return-ok:caller logs the failed height
+    } else if (!sync_advance_witnesses_core(ndb, blk, &ct->tree, h, w, false)) {
         return false; // raw-return-ok:caller logs the failed height
+    }
     catchup_sapling_tree_note_advanced(ct, h);
+    defer->tree_pending = true;
     return true;
 }
 
@@ -541,12 +573,18 @@ bool catchup_set_batch_tip(struct node_db *ndb,
  * caller still owns an open transaction to roll back. */
 bool catchup_cycle_batch(struct node_db *ndb, int h, int indexed,
                                 const struct block_index *tip, int tip_h,
-                                struct catchup_batch *b)
+                                struct catchup_batch *b,
+                                struct catchup_sapling_tree *ct,
+                                struct catchup_witness_defer *defer)
 {
     int64_t now = node_db_catchup_lock_guard_now_ms();
     if (!node_db_catchup_lock_guard_batch_due(now - b->t_start))
         return true;
     bool rows = indexed != b->indexed_at_start;
+    if (!catchup_witness_defer_flush(ndb, ct, defer)) {
+        LOG_WARN("catchup", "catchup: witness/tree flush failed at timed batch height %d", h);
+        return false;
+    }
     if (rows && !catchup_set_batch_tip(ndb, tip, tip_h, &b->busy_snapshot))
         return false;
     if (!node_db_commit(ndb)) {
@@ -565,6 +603,7 @@ bool catchup_cycle_batch(struct node_db *ndb, int h, int indexed,
     b->indexed_at_start = indexed;
     if (rows)
         b->last_committed_height = tip_h;
+    catchup_witness_defer_note_commit(ndb, rows ? tip_h : b->last_committed_height);
     node_db_catchup_lock_guard_yield_to_writers(catchup_db_service(ndb),
                                                 !b->bulk_mode);
     if (!catchup_reopen_batch_txn(ndb, h, &b->busy_snapshot)) {

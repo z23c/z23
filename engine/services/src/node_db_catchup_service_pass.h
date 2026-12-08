@@ -78,20 +78,32 @@ struct zcl_result catchup_map_if_needed(
     const char *datadir, int nfile);
 enum catchup_frame_check catchup_frame_check(const struct block *blk,
                                             const struct block_index *pindex);
+struct catchup_parallel_state;
+struct catchup_witness_defer;
 enum catchup_wallet_scan catchup_scan_wallet_block(
     struct node_db *ndb, struct block *blk, struct wallet *w, int h,
     int *wallet_hits, size_t *tx_i, size_t *spend_i);
+enum catchup_wallet_scan catchup_scan_wallet_block_with_pool(
+    struct node_db *ndb, struct block *blk, struct wallet *w, int h,
+    int *wallet_hits, size_t *tx_i, size_t *spend_i,
+    struct catchup_parallel_state *parallel);
 int catchup_count_wallet_keys(const struct wallet *w);
+bool catchup_witness_defer_before_block(struct node_db *ndb,
+                                        const struct block *blk,
+                                        struct catchup_witness_defer *defer);
 bool catchup_tree_step(struct node_db *ndb, const struct active_chain *chain,
                        const struct block *blk,
                        struct catchup_sapling_tree *ct, int h,
-                       struct wallet *w);
+                       struct wallet *w,
+                       struct catchup_witness_defer *defer);
 bool catchup_set_batch_tip(struct node_db *ndb,
                            const struct block_index *pindex, int h,
                            bool *busy_snapshot);
 bool catchup_cycle_batch(struct node_db *ndb, int h, int indexed,
                          const struct block_index *tip, int tip_h,
-                         struct catchup_batch *b);
+                         struct catchup_batch *b,
+                         struct catchup_sapling_tree *ct,
+                         struct catchup_witness_defer *defer);
 void catchup_abort_pass(bool *restore_ok);
 bool catchup_reopen_batch_txn(struct node_db *ndb, int h,
                               bool *busy_snapshot_out);

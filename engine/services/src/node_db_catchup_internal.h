@@ -122,6 +122,35 @@ void catchup_sapling_tree_note_skipped(struct catchup_sapling_tree *ct, int h);
 void catchup_sapling_tree_persist_dirty(struct node_db *ndb,
                                         struct catchup_sapling_tree *ct);
 
+/* Witness-height and Sapling-tree writes the catchup batch defers.
+ * Empty blocks only move witness_height; the batch flushes one UPDATE
+ * for a contiguous run, and one tree/height pair, before every commit.
+ * A run ends before a block with Sapling outputs or spends so the rows
+ * committed at that boundary match the per-block advance. */
+struct catchup_witness_defer {
+    bool height_pending;
+    int from_height;
+    int to_height;
+    bool tree_pending;
+};
+
+bool catchup_witness_defer_flush_height(struct node_db *ndb,
+                                        struct catchup_witness_defer *defer);
+bool catchup_witness_defer_note_empty(struct node_db *ndb,
+                                      struct catchup_witness_defer *defer,
+                                      int height);
+bool catchup_witness_defer_flush(struct node_db *ndb,
+                                 struct catchup_sapling_tree *ct,
+                                 struct catchup_witness_defer *defer);
+void catchup_witness_defer_note_commit(struct node_db *ndb, int height);
+#ifdef ZCL_TESTING
+void catchup_witness_defer_test_reset(void);
+void catchup_witness_defer_test_on_commit(void (*hook)(struct node_db *ndb,
+                                                       int height));
+int catchup_witness_defer_test_height_flushes(void);
+int catchup_witness_defer_test_tree_flushes(void);
+#endif
+
 /* Reorg rewind with the cursor already read (node_db_catchup_fork_rewind.c); the
  * public wrapper is node_db_catchup_service_rewind_stale_fork. Returns 1 when
  * the cursor was rewound, 0 when there was nothing to rewind (or the rewind

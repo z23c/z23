@@ -116,6 +116,8 @@ struct catchup_pass {
     int cached_file;
     struct node_db_catchup_block_mapping cached_mapping;
     struct catchup_sapling_tree sapling_tree;
+    struct catchup_witness_defer witness_defer;
+    struct catchup_parallel_state parallel;
     struct catchup_holes holes;
     uint8_t prev_receipt[32];
     bool receipt_valid;
@@ -293,7 +295,8 @@ static enum catchup_step catchup_walk_locate(struct catchup_pass *ps, int h,
     node_db_catchup_lock_guard_test_height_delay();
 #endif
     if (!catchup_cycle_batch(ps->ndb, h, ps->indexed, ps->last_indexed_tip,
-                             ps->last_indexed_height, &ps->cb))
+                             ps->last_indexed_height, &ps->cb,
+                             &ps->sapling_tree, &ps->witness_defer))
         return CATCHUP_STEP_FAIL;
     catchup_pump_watchdog(h);
     const struct block_index *pindex = active_chain_at(ps->chain, h);
@@ -337,6 +340,39 @@ static enum catchup_step catchup_walk_locate(struct catchup_pass *ps, int h,
     return CATCHUP_STEP_GO;
 }
 
+/* Decode and hash-bind one block frame; record lean holes on mismatch. */
+static enum catchup_step catchup_decode_and_bind_frame(
+    struct catchup_pass *ps, const struct block_index *pindex,
+    int h, struct block *blk)
+{
+    size_t remaining = ps->cached_mapping.mapping.size -
+                       (size_t)pindex->nDataPos;
+    struct byte_stream s;
+    stream_init_from_data(&s, ps->cached_mapping.mapping.data +
+                              (size_t)pindex->nDataPos,
+                          remaining);
+    if (!block_deserialize(blk, &s)) {
+        if (catchup_hole_suspicious(&ps->holes, h))
+            LOG_INFO_IN("node_db_catchup_service_run", "catchup",
+                        "catchup: undecodable block frame at height %d -- recording lean hole", h);
+        return CATCHUP_STEP_NEXT;
+    }
+    enum catchup_frame_check frame = catchup_frame_check(blk, pindex);
+    if (frame == CATCHUP_FRAME_HASH_MISMATCH) {
+        if (catchup_hole_suspicious(&ps->holes, h))
+            LOG_INFO_IN("node_db_catchup_service_run", "catchup",
+                        "catchup: frame hash mismatch at height %d -- recording lean hole", h);
+        return CATCHUP_STEP_NEXT;
+    }
+    if (frame == CATCHUP_FRAME_NO_INDEX_HASH) {
+        if (catchup_hole_suspicious(&ps->holes, h))
+            LOG_INFO_IN("node_db_catchup_service_run", "catchup",
+                        "catchup: block index missing its hash at height %d -- recording lean hole", h);
+        return CATCHUP_STEP_NEXT;
+    }
+    return CATCHUP_STEP_GO;
+}
+
 /* Decode and hash-bind the frame, then lean index, wallet scan and tree step. */
 static enum catchup_step catchup_walk_block(struct catchup_pass *ps,
                                             const struct block_index *pindex,
@@ -346,46 +382,11 @@ static enum catchup_step catchup_walk_block(struct catchup_pass *ps,
     struct block blk;
     block_init(&blk);
 
-    size_t remaining = ps->cached_mapping.mapping.size -
-                       (size_t)pindex->nDataPos;
-    struct byte_stream s;
-    stream_init_from_data(&s, ps->cached_mapping.mapping.data +
-                              (size_t)pindex->nDataPos,
-                          remaining);
-    if (!block_deserialize(&blk, &s)) {
+    enum catchup_step frame_step =
+        catchup_decode_and_bind_frame(ps, pindex, h, &blk);
+    if (frame_step != CATCHUP_STEP_GO) {
         block_free(&blk);
-        if (catchup_hole_suspicious(&ps->holes, h))
-            LOG_INFO_IN("node_db_catchup_service_run", "catchup", "catchup: undecodable block frame at "
-                        "height %d \u2014 recording lean hole", h);
-        return CATCHUP_STEP_NEXT;
-    }
-
-    /* Garbage at a wrong offset can still PARSE as a block; the lean
-     * index must never hold a row whose hash disagrees with the
-     * block index (the live h=6131 frame parsed, then poisoned
-     * db_block_save with nonsense). Hash-bind every frame to its
-     * index entry; a mismatch is a lean hole like any other
-     * unreadable frame. */
-    enum catchup_frame_check frame = catchup_frame_check(&blk, pindex);
-    if (frame == CATCHUP_FRAME_HASH_MISMATCH) {
-        block_free(&blk);
-        if (catchup_hole_suspicious(&ps->holes, h))
-            LOG_INFO_IN("node_db_catchup_service_run", "catchup", "catchup: frame hash mismatch at "
-                        "height %d \u2014 recording lean hole", h);
-        return CATCHUP_STEP_NEXT;
-    }
-    if (frame == CATCHUP_FRAME_NO_INDEX_HASH) {
-        /* A torn index (e.g. cp -a of a running node) can carry an
-         * active-chain slot with BLOCK_HAVE_DATA yet no phashBlock. Its
-         * frame cannot be hash-bound to an identity and every downstream
-         * write keys off pindex->phashBlock->data; record it as a
-         * suspicious lean hole (never advanced over quietly) instead of
-         * dereferencing NULL in sync_block_lean. */
-        block_free(&blk);
-        if (catchup_hole_suspicious(&ps->holes, h))
-            LOG_INFO_IN("node_db_catchup_service_run", "catchup", "catchup: block index missing its hash "
-                        "at height %d \u2014 recording lean hole", h);
-        return CATCHUP_STEP_NEXT;
+        return frame_step;
     }
 
     uint8_t this_receipt[32];
@@ -402,8 +403,14 @@ static enum catchup_step catchup_walk_block(struct catchup_pass *ps,
 
     size_t i = 0;
     size_t si = 0;
-    enum catchup_wallet_scan scan = catchup_scan_wallet_block(
-        ps->ndb, &blk, ps->w, h, &ps->wallet_hits, &i, &si);
+    if (!catchup_witness_defer_before_block(ps->ndb, &blk, &ps->witness_defer)) {
+        LOG_WARN_IN("node_db_catchup_service_run", "catchup",
+                    "catchup: witness height flush failed at height %d", h);
+        block_free(&blk);
+        return CATCHUP_STEP_FAIL;
+    }
+    enum catchup_wallet_scan scan = catchup_scan_wallet_block_with_pool(
+        ps->ndb, &blk, ps->w, h, &ps->wallet_hits, &i, &si, &ps->parallel);
     if (scan == CATCHUP_WALLET_TX_FAILED)
         LOG_WARN_IN("node_db_catchup_service_run", "catchup", "catchup: wallet tx sync failed at height %d " "(tx=%d)", h, (int)i);
     if (scan == CATCHUP_WALLET_DECRYPT_FAILED)
@@ -416,7 +423,8 @@ static enum catchup_step catchup_walk_block(struct catchup_pass *ps,
     }
 
     /* Advance Sapling tree + wallet witnesses */
-    if (!catchup_tree_step(ps->ndb, ps->chain, &blk, &ps->sapling_tree, h, ps->w)) {
+    if (!catchup_tree_step(ps->ndb, ps->chain, &blk, &ps->sapling_tree, h, ps->w,
+                           &ps->witness_defer)) {
         LOG_WARN_IN("node_db_catchup_service_run", "catchup", "catchup: witness/tree advance failed at height %d", h);
         block_free(&blk);
         return CATCHUP_STEP_FAIL;
@@ -451,6 +459,9 @@ static enum catchup_step catchup_walk_post(struct catchup_pass *ps,
 
     if (!node_db_catchup_batch_due(ps->indexed, ps->batch_size, ps->cb.t_start))
         return CATCHUP_STEP_NEXT;
+    if (!catchup_witness_defer_flush(ps->ndb, &ps->sapling_tree,
+                                     &ps->witness_defer))
+        return CATCHUP_STEP_FAIL;
     if (!catchup_set_batch_tip(ps->ndb, pindex, h, &ps->cb.busy_snapshot))
         return CATCHUP_STEP_FAIL;
     if (!node_db_commit(ps->ndb)) {
@@ -463,6 +474,7 @@ static enum catchup_step catchup_walk_post(struct catchup_pass *ps,
     node_db_catchup_lock_guard_note_batch_commit();
     ps->cb.tx_open = false;
     ps->cb.last_committed_height = h;
+    catchup_witness_defer_note_commit(ps->ndb, h);
     catchup_batch_committed(ps->ndb, ps->cb.bulk_mode, &ps->sapling_tree,
                             pindex, h, ps->indexed, ps->total,
                             ps->wallet_hits, ps->t_start);
@@ -485,6 +497,7 @@ static enum catchup_step catchup_walk_post(struct catchup_pass *ps,
 /* After the walk: unmap, snapshot the busy state, roll back a failure. */
 static void catchup_close_abort(struct catchup_pass *ps)
 {
+    node_db_catchup_parallel_free(&ps->parallel);
     node_db_catchup_block_mapping_close(&ps->cached_mapping);
 
     catchup_capture_busy_snapshot(ps->ndb, ps->failed, &ps->cb);
@@ -548,7 +561,20 @@ static void catchup_final_commit(struct catchup_pass *ps)
 {
     if (!ps->cb.tx_open || ps->failed)
         return;
+    if (!catchup_witness_defer_flush(ps->ndb, &ps->sapling_tree,
+                                     &ps->witness_defer)) {
+        LOG_WARN_IN("node_db_catchup_service_run", "catchup",
+                    "catchup: witness/tree flush failed before final commit");
+        if (!node_db_rollback(ps->ndb))
+            LOG_WARN_IN("node_db_catchup_service_run", "catchup",
+                        "catchup: rollback failed after final flush");
+        ps->cb.tx_open = false;
+        ps->failed = true;
+        ps->last_indexed_height = ps->cb.last_committed_height;
+        return;
+    }
     if (node_db_commit(ps->ndb)) {
+        catchup_witness_defer_note_commit(ps->ndb, ps->last_indexed_height);
         catchup_final_commit_done(&ps->cb, ps->last_indexed_height,
                                   ps->last_indexed_tip, &ps->sapling_tree);
         return;
@@ -713,10 +739,14 @@ int node_db_catchup_service_run_origin(struct node_db *ndb, bool background,
 
     catchup_pass_init(&ps, ndb, chain, w, datadir, db_tip, chain_tip);
     enum catchup_open opened = catchup_open_pass(&ps);
-    if (opened == CATCHUP_OPEN_YIELD)
+    if (opened == CATCHUP_OPEN_YIELD) {
+        node_db_catchup_parallel_free(&ps.parallel);
         return 0;
-    if (opened == CATCHUP_OPEN_FAILED)
+    }
+    if (opened == CATCHUP_OPEN_FAILED) {
+        node_db_catchup_parallel_free(&ps.parallel);
         return -1; // raw-return-ok:logged-above
+    }
 
     catchup_walk_heights(&ps);
 

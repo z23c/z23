@@ -1371,6 +1371,77 @@ static int ndc_check_resumed_matches_continuous(struct ndc_fix_ctx *fx)
     return failures;
 }
 
+static int g_defer_commit_calls;
+static int g_defer_commit_mismatch;
+
+static void ndc_defer_commit_hook(struct node_db *ndb, int height)
+{
+    int64_t tree_h = -1;
+    g_defer_commit_calls++;
+    if (!node_db_state_get_int(ndb, "sapling_tree_rebuild_height", &tree_h) ||
+        tree_h != (int64_t)height)
+        g_defer_commit_mismatch++;
+}
+
+static bool ndc_seed_empty_sapling_tree_h0(struct node_db *ndb)
+{
+    struct incremental_merkle_tree tree;
+    sapling_tree_init(&tree);
+    struct byte_stream ts;
+    stream_init(&ts, 256);
+    bool ok = incremental_tree_serialize(&tree, &ts) &&
+              node_db_state_set(ndb, "sapling_tree", ts.data, ts.size) &&
+              node_db_state_set_int(ndb, "sapling_tree_rebuild_height", 0);
+    stream_free(&ts);
+    return ok;
+}
+
+/* Empty-Sapling block runs coalesce witness-height UPDATEs and Sapling
+ * tree persists to once per committed batch, while keeping the persisted
+ * tree height exact at every commit boundary. */
+static int ndc_run_witness_defer_case(struct ndc_fix_ctx *fx,
+                                      const char *tag, int batch_size,
+                                      int want_flushes, bool exact_commits)
+{
+    int failures = 0;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/defer_%s.db", fx->dirF, tag);
+    node_db_catchup_lock_guard_test_reset();
+    if (batch_size > 0)
+        node_db_catchup_lock_guard_test_set_batch_size(batch_size);
+    catchup_witness_defer_test_reset();
+    g_defer_commit_calls = 0;
+    g_defer_commit_mismatch = 0;
+    catchup_witness_defer_test_on_commit(ndc_defer_commit_hook);
+    struct node_db ndb;
+    bool opened = fx->sixth && node_db_open(&ndb, path);
+    bool seeded = opened && ndc_seed_genesis(&ndb) &&
+                  ndc_seed_empty_sapling_tree_h0(&ndb);
+    NDC_CHECK("defer fixture seeded", seeded);
+    int res = seeded ? node_db_catchup_service_run(&ndb, &fx->ac, NULL, fx->dirF) : -1;
+    int64_t tree_h = -1;
+    bool got_h = seeded && node_db_state_get_int(&ndb, "sapling_tree_rebuild_height", &tree_h);
+    bool commits_ok = exact_commits ? (g_defer_commit_calls == want_flushes)
+                                    : (g_defer_commit_calls >= want_flushes);
+    NDC_CHECK("defer walk indexed all blocks and persisted exact tree height",
+              res == NDC_FIX_N + 1 && got_h && tree_h == NDC_FIX_N + 1);
+    NDC_CHECK("defer walk coalesced height and tree flushes at commit boundaries",
+              catchup_witness_defer_test_height_flushes() == want_flushes &&
+              catchup_witness_defer_test_tree_flushes() == want_flushes &&
+              commits_ok && g_defer_commit_mismatch == 0);
+    if (opened)
+        node_db_close(&ndb);
+    catchup_witness_defer_test_reset();
+    node_db_catchup_lock_guard_test_reset();
+    return failures;
+}
+
+static int ndc_check_witness_defer_coalescing(struct ndc_fix_ctx *fx)
+{
+    return ndc_run_witness_defer_case(fx, "one_batch", 0, 1, true) +
+           ndc_run_witness_defer_case(fx, "cap2", 2, 3, false);
+}
+
 /* Writers get through while a walk runs.
  *
  * The walk runs as one db-worker job. A detached state writer (own
@@ -7699,6 +7770,7 @@ int test_node_db_catchup_service(void)
     failures += ndc_append_sixth_block(&fx);
     failures += ndc_check_parked_then_half_open(&fx);
     failures += ndc_check_resumed_matches_continuous(&fx);
+    failures += ndc_check_witness_defer_coalescing(&fx);
     failures += ndc_release_five_block_fixture(&fx);
 
     NDC_CHECK("block mapping fixture is removed", test_rm_rf_recursive(dir) == 0);
