@@ -1020,11 +1020,13 @@ static bool mirror_sync_pass_suspended(
  * silently returned -1, which defeated BOTH guards above on every tick
  * (both require header_tip > 0) and reproduced exactly the rebuild
  * storm they exist to prevent. */
-static bool mirror_sync_far_from_tip(int32_t frontier)
+static bool mirror_sync_far_from_tip(int32_t frontier, bool mirror_has_rows)
 {
     int64_t header_tip = csr_header_height(csr_instance());
-    if (header_tip > 0 &&
-        (int64_t)frontier + UTXO_MIRROR_SYNC_NEAR_TIP_BLOCKS < header_tip)
+    int64_t near_blocks = mirror_has_rows
+        ? UTXO_MIRROR_SYNC_NEAR_TIP_BLOCKS
+        : UTXO_MIRROR_SYNC_INITIAL_NEAR_TIP_BLOCKS;
+    if (header_tip > 0 && (int64_t)frontier + near_blocks < header_tip)
         return true;
     /* Symmetric guard: also defer when the header chain is BEHIND the coins
      * frontier. A snapshot-bundle seed jumps coins_kv to seed_h while P2P
@@ -1194,7 +1196,7 @@ int64_t utxo_mirror_sync_run_once(struct utxo_mirror_sync_service *svc)
 
     /* Catch-up deferral must not hide a rewind: the frontier may rebound
      * before the next pass, making a stale mirror look like forward drift. */
-    if (mirror_sync_far_from_tip(frontier)) {
+    if (mirror_sync_far_from_tip(frontier, state.mirror_has_rows)) {
         atomic_store(&svc->last_pass_unix, platform_time_wall_unix());
         return 0;
     }

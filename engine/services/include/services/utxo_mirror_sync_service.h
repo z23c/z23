@@ -68,6 +68,7 @@ struct utxo_commitment;
  * first near-tip pass rebuilds it once. Fail-open: if the header tip is
  * unknown the gate no-ops and the pre-existing every-tick behavior stands. */
 #define UTXO_MIRROR_SYNC_NEAR_TIP_BLOCKS 200
+#define UTXO_MIRROR_SYNC_INITIAL_NEAR_TIP_BLOCKS 2
 
 /* ── Status ────────────────────────────────────────────────── */
 

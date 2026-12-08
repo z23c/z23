@@ -2386,6 +2386,54 @@ static int ums_test_header_deferred_rewind(void)
     return failures;
 }
 
+static int ums_test_initial_rebuild_defers_near_tip(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, "initial_defer_near_tip");
+    if (!fx.ok) {
+        ums_fx_close(&fx);
+        return 1;
+    }
+    struct chain_state_repository *csr = csr_instance();
+    bool was_init = csr->initialized;
+    struct block_index **was_slot = csr->pindex_best_hdr;
+    struct block_index bi;
+    memset(&bi, 0, sizeof(bi));
+    struct block_index *slot = &bi;
+    csr->pindex_best_hdr = &slot;
+    csr->initialized = true;
+
+    /* Frontier=102, header_tip=150 (48 blocks behind, inside 200 but outside 2):
+     * empty initial mirror must defer so fresh catchup reaches tip first. */
+    bi.nHeight = 150;
+    UMS_CHECK("initial rebuild defers 48 blocks below header tip",
+              utxo_mirror_sync_run_once(&fx.svc) == 0 &&
+              db_utxo_count(&fx.ndb) == 0);
+
+    /* Within UTXO_MIRROR_SYNC_INITIAL_NEAR_TIP_BLOCKS (102 + 2 >= 104): builds. */
+    bi.nHeight = 104;
+    UMS_CHECK("initial rebuild runs within initial near-tip window",
+              utxo_mirror_sync_run_once(&fx.svc) == 2 &&
+              db_utxo_count(&fx.ndb) == 2);
+
+    /* Once populated, delta sync still runs 48 blocks below header tip (<= 200). */
+    UMS_CHECK("populated delta setup",
+              ums_write_empty_delta_row(fx.pdb, 102) &&
+              ums_set_frontier(fx.pdb, 103));
+    bi.nHeight = 150;
+    int64_t cur = -1;
+    UMS_CHECK("populated mirror still syncs within 200-block window",
+              utxo_mirror_sync_run_once(&fx.svc) == 0 &&
+              node_db_state_get_int(&fx.ndb, UTXO_MIRROR_SYNC_CURSOR_KEY, &cur) &&
+              cur == 103);
+
+    csr->initialized = was_init;
+    csr->pindex_best_hdr = was_slot;
+    ums_fx_close(&fx);
+    return failures;
+}
+
 static bool ums_branch_hash_is(struct node_db *ndb, uint8_t branch)
 {
     uint8_t got[32], expected[32];
@@ -2847,6 +2895,7 @@ int test_utxo_mirror_sync(void)
     failures += ums_test_stop_abort_rebuild();
     failures += ums_test_snapshot_race();
     failures += ums_test_header_deferred_rewind();
+    failures += ums_test_initial_rebuild_defers_near_tip();
     failures += ums_test_branch_replacement();
     failures += ums_test_unstamped_stale_coin();
     failures += ums_test_unstamped_frontier_history(false);
