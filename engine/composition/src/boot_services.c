@@ -765,6 +765,12 @@ static void boot_bootstrap_commitment_mmr(struct boot_svc_ctx *svc)
     }
 }
 
+static void *boot_mmr_catchup_worker(void *arg)
+{
+    rpc_blockchain_mmr_catchup((struct main_state *)arg);
+    return NULL;
+}
+
 static void boot_mmr_mmb_catchup(struct boot_svc_ctx *svc, const struct app_context *ctx)
 {
     int64_t t_mm = svc_clock_ms();
@@ -783,13 +789,21 @@ static void boot_mmr_mmb_catchup(struct boot_svc_ctx *svc, const struct app_cont
         (void)t_mm;
         return;
     }
-    rpc_blockchain_mmr_catchup(svc->state);
+    /* MMR catchup reads only the immutable single-threaded boot chain_active
+     * and writes only g_mmr; overlap it with MMB init + leaf-store build/catchup
+     * and join before commitment MMR setup (synchronous fallback if spawn fails). */
+    pthread_t mmr_thread;
+    bool mmr_started = false;
+    if (!boot_start_thread_service(
+            &mmr_thread, &mmr_started, boot_mmr_catchup_worker, svc->state))
+        rpc_blockchain_mmr_catchup(svc->state);
     t_mm = boot_mark_step(t_mm, "svc.mmr.catchup", "svc.mmb.init");
     rpc_blockchain_mmb_init_from_state(boot_node_db(svc));
     t_mm = boot_mark_step(t_mm, "svc.mmb.init", "svc.mmb.leaf_store");
     if (!boot_prepare_mmb_leaf_store_and_catchup(
             svc, ctx->datadir, legacy_chain_rpc_get_mmb_leaf))
         rpc_blockchain_mmb_catchup(svc->state);
+    boot_join_thread_service_named(&mmr_thread, &mmr_started, "boot_mmr_catchup", 120);
     t_mm = boot_mark_step(t_mm, "svc.mmb.leaf_store", "svc.commitment_mmr");
     rpc_blockchain_commitment_mmr_init_from_state(boot_node_db(svc));
     boot_bootstrap_commitment_mmr(svc);
