@@ -58,6 +58,7 @@
 
 #include <errno.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <pthread.h>
@@ -172,6 +173,23 @@ static _Atomic uint32_t g_test_opens;
 static state_offer_service_test_reader_fn g_test_reader;
 #endif
 
+/* Read-only datadir descriptor: the directory capability the install-verify
+ * receipt lives in (consensus_state_artifact_evidence_open's datadir_fd
+ * contract). Passing -1 hides the receipt this exact binary wrote seconds
+ * earlier, so every manifest open re-runs the O(bundle-size) deep verify —
+ * the 6.2 s peer-link tick stall measured during IBD catchup. A failed open
+ * is only "no receipt" (fail-soft); Windows has no POSIX dirfd, so -1 there. */
+static int sosvc_open_receipt_datadir_fd(void)
+{
+#ifdef _WIN32
+    return -1;
+#else
+    if (!g_datadir[0])
+        return -1;
+    return open(g_datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+}
+
 /* Read the height, block hash and mint identity out of one bundle file. This is
  * the only reason the producer touches disk, and why the result is cached. */
 static bool sosvc_read_manifest(const char *path, int32_t *out_height,
@@ -184,8 +202,13 @@ static bool sosvc_read_manifest(const char *path, int32_t *out_height,
         return g_test_reader(path, out_height, out_block_hash, out_receipt_id);
 #endif
     struct consensus_state_artifact_evidence *evidence = NULL;
+    int dir_fd = sosvc_open_receipt_datadir_fd();
     struct zcl_result r =
-        consensus_state_artifact_evidence_open(path, -1, &evidence);
+        consensus_state_artifact_evidence_open(path, dir_fd, &evidence);
+#if !defined(_WIN32)
+    if (dir_fd >= 0)
+        (void)close(dir_fd); /* the open is synchronous: all paths below are closed */
+#endif
     if (!r.ok || !evidence) {
         if (evidence)
             consensus_state_artifact_evidence_free(evidence);

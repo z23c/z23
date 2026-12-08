@@ -15,16 +15,23 @@
 #include "base/bytes.h"
 #include "base/log_level.h"
 #include "chain/checkpoints.h"
+#include "coins/utxo_commitment.h"
+#include "config/consensus_state_bundle_validate.h"
 #include "config/consensus_state_install_runtime.h"
+#include "config/consensus_state_install_verify_receipt.h"
+#include "config/consensus_state_producer_receipt.h"
 #include "config/state_offer_service.h"
 #include "config/state_offer_store.h"
+#include "core/serialize.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "net/rom_fetch.h"
 #include "net/rom_seed.h"
 #include "net/state_offer.h"
 #include "platform/clock.h"
+#include "sapling/incremental_merkle_tree.h"
 #include "services/wallet_history_receive.h"
+#include "storage/consensus_state_bundle_codec.h"
 
 #if !defined(_WIN32)
 /* The tree locator the lint-gate family owns (test_make_lint_gates.c). The
@@ -1448,6 +1455,507 @@ static int service_never_compares_digests_early(void)
     } TEST_END
     return failures;
 }
+
+/* ── install-verify receipt at the manifest-open seam ──────────────────────
+ * sosvc_read_manifest is the only reason the offer producer opens a bundle,
+ * and it runs on the peer-link tick. It used to pass receipt_datadir_fd=-1
+ * to consensus_state_artifact_evidence_open(), so the receipt this exact
+ * binary had written seconds earlier was invisible to it and every refresh
+ * re-ran the O(bundle-size) deep verify — measured at 6.2 s on the tick
+ * during fresh-node IBD catchup. This drives the REAL manifest read (no
+ * test reader) over a fully valid fixture bundle and asserts both sides of
+ * the datadir_fd contract through the deep-scan counter the install receipt
+ * tests already use: the first open fully verifies and stores the receipt
+ * under the datadir; a re-open of the same bytes honors it without
+ * re-entering the deep scan; removing the receipt falls back to the full
+ * verify (fail-soft); and the datadir descriptor is closed on every path. */
+
+/* Deterministic 64-hex source identity so the receipt's verifier-epoch key
+ * does not depend on this build's baked worktree identity. */
+#define IVR_EPOCH_SOURCE_ID \
+    "ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44ee44"
+
+struct ivr_coin {
+    uint8_t txid[32]; uint32_t vout; int64_t value; int32_t height;
+    bool coinbase; uint8_t script[3];
+};
+
+struct ivr_bundle {
+    struct consensus_state_source_receipt receipt;
+    struct consensus_state_bundle_manifest manifest;
+    struct consensus_state_bundle_proof_summary
+        proofs[CONSENSUS_STATE_BUNDLE_PROOF_COUNT];
+    struct ivr_coin coins[2];
+    struct byte_stream trees[2];
+    uint8_t anchor_roots[2][32];
+    uint8_t nfs[2][32];
+};
+
+/* Same coin shape the install fixture seeds (see
+ * test_consensus_state_snapshot_install.c fixture_init): ordered txids,
+ * supply under MAX_MONEY, heights at and below the bundle height. */
+static void ivr_coin_fill(struct ivr_coin *c, size_t i, int32_t height,
+                          uint8_t seed)
+{
+    for (size_t j = 0; j < 32; j++)
+        c->txid[j] = (uint8_t)(seed + i * 64u + j);
+    c->vout = (uint32_t)i;
+    c->value = 1000 + seed + (int64_t)i;
+    c->height = height - (int32_t)i;
+    c->coinbase = i == 0;
+    c->script[0] = 0x51;
+    c->script[1] = seed;
+    c->script[2] = (uint8_t)i;
+}
+
+/* The 8 canonical proof rows plus the manifest digest that commits them;
+ * header_admit's component digest IS the receipt's chain corpus digest. */
+static void ivr_fill_proofs(struct ivr_bundle *b, int32_t height, uint8_t seed)
+{
+    static const char *const names[CONSENSUS_STATE_BUNDLE_PROOF_COUNT] = {
+        "header_admit", "validate_headers", "body_fetch", "body_persist",
+        "script_validate", "proof_validate", "utxo_apply", "tip_finalize",
+    };
+    static const bool hash_bound[CONSENSUS_STATE_BUNDLE_PROOF_COUNT] = {
+        true, true, true, false, true, true, true, false,
+    };
+    for (size_t i = 0; i < CONSENSUS_STATE_BUNDLE_PROOF_COUNT; i++) {
+        struct consensus_state_bundle_proof_summary *p = &b->proofs[i];
+        snprintf(p->component, sizeof(p->component), "%s", names[i]);
+        p->cursor = i == CONSENSUS_STATE_BUNDLE_PROOF_COUNT - 1
+                        ? (uint64_t)height
+                        : (uint64_t)height + 1;
+        p->first_height = 0;
+        p->last_height = height;
+        p->row_count = (uint64_t)height + 1;
+        p->hash_bound_count = hash_bound[i] ? p->row_count : 0;
+        for (size_t j = 0; j < 32; j++)
+            p->component_digest[j] = (uint8_t)(seed + 13u * i + j + 1u);
+    }
+    memcpy(b->proofs[0].component_digest, b->receipt.chain_corpus_digest, 32);
+    consensus_state_bundle_proof_manifest_digest(
+        b->proofs, CONSENSUS_STATE_BUNDLE_PROOF_COUNT,
+        b->manifest.proof_manifest_digest);
+}
+
+/* Fill every digest of a minimal but fully valid v1 bundle — 2 coins, one
+ * tip anchor per pool, 2 nullifiers, the proof manifest and a v2 source
+ * receipt — through the same public codec helpers the validator recomputes
+ * them with, so admission matches by construction. */
+static bool ivr_bundle_fill(struct ivr_bundle *b, int32_t height, uint8_t seed)
+{
+    memset(b, 0, sizeof(*b));
+    struct consensus_state_source_receipt *rc = &b->receipt;
+    rc->schema_version = CONSENSUS_STATE_SOURCE_RECEIPT_V2;
+    rc->source_clean = true;
+    rc->validation_profile = CONSENSUS_STATE_VALIDATION_FULL;
+    rc->fold_cursor = height + 1;
+    for (size_t i = 0; i < 32; i++) {
+        b->manifest.block_hash[i] = (uint8_t)(seed + i + 1u);
+        rc->source_tree_root[i] = (uint8_t)(seed + i + 5u);
+        rc->running_binary_digest[i] = (uint8_t)(seed + i + 37u);
+        rc->toolchain_digest[i] = (uint8_t)(seed + i + 69u);
+        rc->build_inputs_digest[i] = (uint8_t)(seed + i + 101u);
+        rc->chain_corpus_digest[i] = (uint8_t)(seed + i + 133u);
+    }
+    consensus_state_source_epoch_digest(rc, rc->source_epoch_digest);
+    consensus_state_source_receipt_digest(rc, rc->receipt_digest);
+
+    struct consensus_state_bundle_manifest *m = &b->manifest;
+    m->format_version = CONSENSUS_STATE_BUNDLE_V1;
+    m->height = height;
+    m->history_complete = true;
+    m->source_clean = true;
+    m->validation_profile = CONSENSUS_STATE_VALIDATION_FULL;
+    m->activation_boundary = 0;
+    m->anchor_count = 2;
+    m->nullifier_count = 2;
+    m->utxo_count = 2;
+    m->sprout_source_cursor = 0;
+    m->sapling_source_cursor = 0;
+    m->nullifier_source_cursor = 0;
+    m->source_fold_cursor = height + 1;
+    memcpy(m->source_digest, rc->receipt_digest, 32);
+    ivr_fill_proofs(b, height, seed);
+
+    struct sha3_256_ctx c;
+    sha3_256_init(&c);
+    m->total_supply = 0;
+    for (size_t i = 0; i < 2; i++) {
+        ivr_coin_fill(&b->coins[i], i, height, seed);
+        utxo_commitment_sha3_write_record(
+            &c, b->coins[i].txid, b->coins[i].vout, b->coins[i].value,
+            b->coins[i].script, sizeof(b->coins[i].script),
+            (uint32_t)b->coins[i].height, b->coins[i].coinbase ? 1 : 0);
+        m->total_supply += b->coins[i].value;
+    }
+    sha3_256_finalize(&c, m->utxo_root);
+
+    consensus_state_bundle_anchor_digest_begin(&c);
+    struct incremental_merkle_tree tree;
+    struct uint256 leaf, root;
+    for (size_t j = 0; j < 32; j++)
+        leaf.data[j] = (uint8_t)(seed ^ (uint8_t)(j * 3u + 7u));
+    for (int pool = 0; pool <= 1; pool++) {
+        if (pool == 0)
+            sprout_tree_init(&tree);
+        else
+            sapling_tree_init(&tree);
+        incremental_tree_append(&tree, &leaf);
+        stream_init(&b->trees[pool], 128);
+        if (!incremental_tree_serialize(&tree, &b->trees[pool]))
+            return false;
+        incremental_tree_root(&tree, &root);
+        memcpy(b->anchor_roots[pool], root.data, 32);
+        consensus_state_bundle_anchor_digest_row(
+            &c, (uint8_t)pool, b->anchor_roots[pool], (uint64_t)height,
+            b->trees[pool].data, (uint32_t)b->trees[pool].size);
+    }
+    sha3_256_finalize(&c, m->anchor_digest);
+    memcpy(m->sprout_frontier_root, b->anchor_roots[0], 32);
+    memcpy(m->sapling_frontier_root, b->anchor_roots[1], 32);
+    m->sprout_frontier_height = height;
+    m->sapling_frontier_height = height;
+
+    consensus_state_bundle_nullifier_digest_begin(&c);
+    for (int pool = 0; pool <= 1; pool++) {
+        for (size_t j = 0; j < 32; j++)
+            b->nfs[pool][j] = (uint8_t)(seed + pool * 48u + j + 9u);
+        consensus_state_bundle_nullifier_digest_row(
+            &c, (uint8_t)pool, b->nfs[pool],
+            (uint64_t)(height - 2 + pool));
+    }
+    sha3_256_finalize(&c, m->nullifier_digest);
+
+    consensus_state_bundle_artifact_digest(m, m->artifact_digest);
+    return true;
+}
+
+/* Step one prepared fixture row and free its statement: the shared tail of
+ * every insert below. */
+static bool ivr_step_final(sqlite3_stmt *st)
+{
+    bool ok = sqlite3_step(st) == SQLITE_DONE; // raw-sql-ok:test-fixture-seeding
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static bool ivr_insert_meta(sqlite3 *db,
+                            const struct consensus_state_bundle_manifest *m)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO bundle_meta VALUES("
+        "1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        -1, &st, NULL) != SQLITE_OK)
+        return false;
+    int i = 1;
+    sqlite3_bind_text(st, i++, CONSENSUS_STATE_BUNDLE_SCHEMA, -1,
+                      SQLITE_STATIC);
+    sqlite3_bind_int(st, i++, m->height);
+    sqlite3_bind_blob(st, i++, m->block_hash, 32, SQLITE_STATIC);
+    sqlite3_bind_int(st, i++, m->history_complete);
+    sqlite3_bind_int(st, i++, m->source_clean);
+    sqlite3_bind_int(st, i++, m->validation_profile);
+    sqlite3_bind_int64(st, i++, m->activation_boundary);
+    sqlite3_bind_blob(st, i++, m->utxo_root, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, (sqlite3_int64)m->utxo_count);
+    sqlite3_bind_int64(st, i++, m->total_supply);
+    sqlite3_bind_blob(st, i++, m->anchor_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, (sqlite3_int64)m->anchor_count);
+    sqlite3_bind_blob(st, i++, m->sprout_frontier_root, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, m->sprout_frontier_height);
+    sqlite3_bind_blob(st, i++, m->sapling_frontier_root, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, m->sapling_frontier_height);
+    sqlite3_bind_blob(st, i++, m->nullifier_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, (sqlite3_int64)m->nullifier_count);
+    sqlite3_bind_int64(st, i++, m->sprout_source_cursor);
+    sqlite3_bind_int64(st, i++, m->sapling_source_cursor);
+    sqlite3_bind_int64(st, i++, m->nullifier_source_cursor);
+    sqlite3_bind_int64(st, i++, m->source_fold_cursor);
+    sqlite3_bind_blob(st, i++, m->proof_manifest_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, m->source_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, m->artifact_digest, 32, SQLITE_STATIC);
+    return ivr_step_final(st);
+}
+
+static bool ivr_insert_source_receipt(
+    sqlite3 *db, const struct consensus_state_source_receipt *rc)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO source_receipt VALUES("
+        "1,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &st, NULL) != SQLITE_OK)
+        return false;
+    int i = 1;
+    sqlite3_bind_text(st, i++, CONSENSUS_STATE_SOURCE_RECEIPT_SCHEMA, -1,
+                      SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->source_epoch_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->source_tree_root, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->running_binary_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->toolchain_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->build_inputs_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, i++, rc->chain_corpus_digest, 32, SQLITE_STATIC);
+    sqlite3_bind_int(st, i++, rc->source_clean);
+    sqlite3_bind_int(st, i++, rc->validation_profile);
+    sqlite3_bind_text(st, i++, "", 0, SQLITE_STATIC);
+    sqlite3_bind_int64(st, i++, rc->fold_cursor);
+    sqlite3_bind_blob(st, i++, rc->receipt_digest, 32, SQLITE_STATIC);
+    return ivr_step_final(st);
+}
+
+static bool ivr_insert_proofs(sqlite3 *db, const struct ivr_bundle *b)
+{
+    for (size_t row = 0; row < CONSENSUS_STATE_BUNDLE_PROOF_COUNT; row++) {
+        const struct consensus_state_bundle_proof_summary *p = &b->proofs[row];
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "INSERT INTO bundle_proof VALUES("
+            "?,?,?,?,?,?,?,?)", -1, &st, NULL) != SQLITE_OK)
+            return false;
+        sqlite3_bind_int(st, 1, (int)row);
+        sqlite3_bind_text(st, 2, p->component, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)p->cursor);
+        sqlite3_bind_int64(st, 4, p->first_height);
+        sqlite3_bind_int64(st, 5, p->last_height);
+        sqlite3_bind_int64(st, 6, (sqlite3_int64)p->row_count);
+        sqlite3_bind_int64(st, 7, (sqlite3_int64)p->hash_bound_count);
+        sqlite3_bind_blob(st, 8, p->component_digest, 32, SQLITE_STATIC);
+        if (!ivr_step_final(st))
+            return false;
+    }
+    return true;
+}
+
+static bool ivr_insert_coins(sqlite3 *db, const struct ivr_bundle *b)
+{
+    for (size_t i = 0; i < 2; i++) {
+        const struct ivr_coin *coin = &b->coins[i];
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "INSERT INTO coins VALUES(?,?,?,?,?,?)",
+            -1, &st, NULL) != SQLITE_OK)
+            return false;
+        sqlite3_bind_blob(st, 1, coin->txid, 32, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, coin->vout);
+        sqlite3_bind_int64(st, 3, coin->value);
+        sqlite3_bind_blob(st, 4, coin->script, sizeof(coin->script),
+                          SQLITE_STATIC);
+        sqlite3_bind_int(st, 5, coin->height);
+        sqlite3_bind_int(st, 6, coin->coinbase ? 1 : 0);
+        if (!ivr_step_final(st))
+            return false;
+    }
+    return true;
+}
+
+/* Per-pool rows for anchors (4 columns, tree blob) or nullifiers (3
+ * columns) — one row each, the same order the digests absorbed them in. */
+static bool ivr_insert_pool_rows(sqlite3 *db, const char *sql,
+                                 const struct ivr_bundle *b, bool anchors)
+{
+    for (int pool = 0; pool <= 1; pool++) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+            return false;
+        sqlite3_bind_int(st, 1, pool);
+        sqlite3_bind_blob(st, 2, anchors ? b->anchor_roots[pool]
+                                         : b->nfs[pool], 32, SQLITE_STATIC);
+        sqlite3_bind_int(st, 3, anchors
+                                 ? b->manifest.height
+                                 : b->manifest.height - 2 + pool);
+        if (anchors)
+            sqlite3_bind_blob(st, 4, b->trees[pool].data,
+                              (int)b->trees[pool].size, SQLITE_STATIC);
+        if (!ivr_step_final(st))
+            return false;
+    }
+    return true;
+}
+
+/* Write the filled bundle as the v1 SQLite file the pinned open expects:
+ * canonical schema, then the rows whose digests ivr_bundle_fill derived.
+ * chmod 0400 makes it immutable the way immutable_regular_file_open
+ * demands; sqlite3_close removes any journal sidecars first. */
+static bool ivr_bundle_write(const struct ivr_bundle *b, const char *path)
+{
+    static const char ddl[] =
+        "CREATE TABLE bundle_meta("
+        "singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+        "schema TEXT NOT NULL,height INTEGER NOT NULL,block_hash BLOB NOT NULL,"
+        "history_complete INTEGER NOT NULL,source_clean INTEGER NOT NULL,"
+        "validation_profile INTEGER NOT NULL,activation_boundary INTEGER NOT NULL,"
+        "utxo_root BLOB NOT NULL,utxo_count INTEGER NOT NULL,"
+        "total_supply INTEGER NOT NULL,anchor_digest BLOB NOT NULL,"
+        "anchor_count INTEGER NOT NULL,sprout_frontier_root BLOB NOT NULL,"
+        "sprout_frontier_height INTEGER NOT NULL,"
+        "sapling_frontier_root BLOB NOT NULL,"
+        "sapling_frontier_height INTEGER NOT NULL,"
+        "nullifier_digest BLOB NOT NULL,nullifier_count INTEGER NOT NULL,"
+        "sprout_source_cursor INTEGER NOT NULL,"
+        "sapling_source_cursor INTEGER NOT NULL,"
+        "nullifier_source_cursor INTEGER NOT NULL,"
+        "source_fold_cursor INTEGER NOT NULL,"
+        "proof_manifest_digest BLOB NOT NULL,source_digest BLOB NOT NULL,"
+        "artifact_digest BLOB NOT NULL);"
+        "CREATE TABLE source_receipt("
+        "singleton INTEGER PRIMARY KEY CHECK(singleton=1),schema TEXT NOT NULL,"
+        "source_epoch_digest BLOB NOT NULL,source_tree_root BLOB NOT NULL,"
+        "running_binary_digest BLOB NOT NULL,toolchain_digest BLOB NOT NULL,"
+        "build_inputs_digest BLOB NOT NULL,chain_corpus_digest BLOB NOT NULL,"
+        "source_clean INTEGER NOT NULL,validation_profile INTEGER NOT NULL,"
+        "producer_commit TEXT NOT NULL,fold_cursor INTEGER NOT NULL,"
+        "receipt_digest BLOB NOT NULL);"
+        "CREATE TABLE bundle_proof("
+        "ordinal INTEGER PRIMARY KEY,component TEXT NOT NULL UNIQUE,"
+        "cursor INTEGER NOT NULL,first_height INTEGER NOT NULL,"
+        "last_height INTEGER NOT NULL,row_count INTEGER NOT NULL,"
+        "hash_bound_count INTEGER NOT NULL,component_digest BLOB NOT NULL);"
+        "CREATE TABLE coins("
+        "txid BLOB NOT NULL,vout INTEGER NOT NULL,value INTEGER NOT NULL,"
+        "script BLOB NOT NULL,height INTEGER NOT NULL,is_coinbase INTEGER NOT NULL,"
+        "PRIMARY KEY(txid,vout)) WITHOUT ROWID;"
+        "CREATE TABLE anchors("
+        "pool INTEGER NOT NULL CHECK(pool IN(0,1)),"
+        "anchor BLOB NOT NULL,height INTEGER NOT NULL,"
+        "tree BLOB NOT NULL,PRIMARY KEY(pool,anchor),"
+        "UNIQUE(pool,height)) WITHOUT ROWID;"
+        "CREATE TABLE nullifiers("
+        "pool INTEGER NOT NULL CHECK(pool IN(0,1)),nf BLOB NOT NULL,"
+        "height INTEGER NOT NULL,PRIMARY KEY(pool,nf)) WITHOUT ROWID;";
+    sqlite3 *db = NULL;
+    bool ok = sqlite3_open(path, &db) == SQLITE_OK &&
+        TEST_DB_EXEC(db, ddl) == SQLITE_OK &&
+        ivr_insert_meta(db, &b->manifest) &&
+        ivr_insert_source_receipt(db, &b->receipt) &&
+        ivr_insert_proofs(db, b) &&
+        ivr_insert_coins(db, b) &&
+        ivr_insert_pool_rows(db, "INSERT INTO anchors VALUES(?,?,?,?)", b,
+                             true) &&
+        ivr_insert_pool_rows(db, "INSERT INTO nullifiers VALUES(?,?,?)", b,
+                             false);
+    ok = ok && sqlite3_close(db) == SQLITE_OK;
+    return ok && chmod(path, 0400) == 0;
+}
+
+/* Shift a file's mtime so the service's manifest cache misses and the next
+ * refresh really re-opens the bundle. Owner-set timestamps need no write
+ * permission, so this works on the read-only fixture too. */
+static bool ivr_bump_mtime(const char *path, int seconds)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return false;
+    struct timespec ts[2] = {st.st_atim, st.st_mtim};
+    ts[1].tv_sec += seconds;
+    return utimensat(AT_FDCWD, path, ts, 0) == 0;
+}
+
+#if defined(__linux__)
+/* Snapshot of this process's open-descriptor count: the leak oracle for the
+ * manifest read's datadir descriptor. */
+static int ivr_count_open_fds(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir)
+        return -1;
+    int n = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL)
+        if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9')
+            n++;
+    closedir(dir);
+    return n;
+}
+#endif
+
+static int manifest_read_honors_install_verify_receipt(void)
+{
+    int failures = 0;
+    char dir[256], bundles[300], path[512], receipt_path[512];
+    struct ivr_bundle bundle;
+    bool started = false;
+    dir[0] = bundles[0] = path[0] = receipt_path[0] = '\0';
+    memset(&bundle, 0, sizeof(bundle));
+    TEST_CASE("the manifest read lends the datadir capability: the first "
+              "open fully verifies and writes install-verify-receipt.v1, a "
+              "re-open of the same bytes honors it without re-entering the "
+              "deep scan, a removed receipt falls back to the full verify, "
+              "and the descriptor never leaks") {
+        struct rom_artifact artifact;
+        const uint32_t opens0 = state_offer_service_test_manifest_opens();
+
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_receipt") != NULL);
+        ASSERT(snprintf(bundles, sizeof(bundles), "%s/bundles", dir) <
+               (int)sizeof(bundles));
+        ASSERT(mkdir(bundles, 0700) == 0);
+        ASSERT(snprintf(path, sizeof(path),
+                        "%s/consensus-state-bundle-44.sqlite", bundles) <
+               (int)sizeof(path));
+        ASSERT(snprintf(receipt_path, sizeof(receipt_path), "%s/%s", dir,
+                        CONSENSUS_STATE_INSTALL_VERIFY_RECEIPT_NAME) <
+               (int)sizeof(receipt_path));
+
+        ASSERT(ivr_bundle_fill(&bundle, 44, 0x30));
+        ASSERT(ivr_bundle_write(&bundle, path));
+        rom_seed_reset();
+        ASSERT_EQ(rom_seed_register(dir,
+                                    "bundles/consensus-state-bundle-44.sqlite",
+                                    NULL, &artifact), ROM_REG_OK);
+        /* Pin a deterministic verifier epoch so the receipt's key does not
+         * depend on this build's baked identity, and run the REAL manifest
+         * open (no test reader) so the datadir capability is exercised. */
+        consensus_state_producer_receipt_test_set_identity(
+            IVR_EPOCH_SOURCE_ID, true);
+        state_offer_service_test_set_manifest_reader(NULL);
+        state_offer_service_start(dir, NULL);
+        started = true;
+        consensus_state_bundle_validate_deep_scan_calls_reset_for_test();
+#if defined(__linux__)
+        int fds_before = ivr_count_open_fds();
+        ASSERT(fds_before >= 0);
+#endif
+
+        /* (1) No receipt yet: the real open fully verifies (deep scan 1) and
+         * the service stores the receipt under the datadir it was given. */
+        ASSERT_EQ(state_offer_service_test_refresh_and_count(), 1u);
+        ASSERT_EQ(consensus_state_bundle_validate_deep_scan_calls_for_test(),
+                  1u);
+        ASSERT_EQ(state_offer_service_test_manifest_opens(), opens0 + 1u);
+        ASSERT(access(receipt_path, R_OK) == 0);
+
+        /* (2) Same bytes, same epoch: the receipt is honored, so the deep
+         * scan is NOT re-entered — the regression this pins is the 6.2 s
+         * peer-link tick stall a -1 datadir_fd used to cause. The cache bust
+         * (mtime) forces a genuine re-open, not a cached answer. */
+        ASSERT(ivr_bump_mtime(path, 10));
+        ASSERT_EQ(state_offer_service_test_refresh_and_count(), 1u);
+        ASSERT_EQ(consensus_state_bundle_validate_deep_scan_calls_for_test(),
+                  1u);
+        ASSERT_EQ(state_offer_service_test_manifest_opens(), opens0 + 2u);
+
+        /* (3) Receipt removed: fail-soft back to the full verify, which then
+         * re-stores the receipt for the next open. */
+        ASSERT(unlink(receipt_path) == 0);
+        ASSERT(ivr_bump_mtime(path, 20));
+        ASSERT_EQ(state_offer_service_test_refresh_and_count(), 1u);
+        ASSERT_EQ(consensus_state_bundle_validate_deep_scan_calls_for_test(),
+                  2u);
+        ASSERT(access(receipt_path, R_OK) == 0);
+#if defined(__linux__)
+        ASSERT_EQ(ivr_count_open_fds(), fds_before);
+#endif
+    } TEST_END
+    /* Runs on success and after any ASSERT failure too (_test_next resumes
+     * here): restore every process-global seam this test borrowed.
+     * stream_free is a no-op on a never-initialized (zeroed) stream, so the
+     * partial-fixture path cannot leak either. */
+    state_offer_service_test_set_manifest_reader(NULL);
+    if (started)
+        state_offer_service_shutdown();
+    consensus_state_producer_receipt_test_set_identity(NULL, false);
+    rom_seed_reset();
+    stream_free(&bundle.trees[0]);
+    stream_free(&bundle.trees[1]);
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
 #endif /* !_WIN32 */
 
 int test_state_offer(void)
@@ -1476,6 +1984,7 @@ int test_state_offer(void)
     failures += behind_clock_signs_nothing();
 #if !defined(_WIN32)
     failures += service_never_compares_digests_early();
+    failures += manifest_read_honors_install_verify_receipt();
 #endif
     return failures;
 }
