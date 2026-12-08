@@ -5285,6 +5285,341 @@ static int test_supply_card_refusals(void)
     return failures;
 }
 
+/* ── zcl.blockers.v1 human card (cli_render_status.c) ──────────────── */
+
+/* Envelope around one zcl.blockers.v1 data object. */
+#define BLOCKERS_DOC(data) \
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"core.sync.blockers\"," \
+    "\"ok\":true,\"data_schema\":\"zcl.blockers.v1\",\"data\":{" data "}}"
+
+static const char BLOCKERS_NONE_DOC[] =
+    BLOCKERS_DOC("\"blockers\":[],\"active_count\":0,"
+                 "\"escape_dispatched_total\":0,\"rate_limit_ms\":250,"
+                 "\"execution_locus\":\"target_node\"");
+
+/* Two optional-service notices (explorer, naming): the core partition is
+ * zero and both reasons carry trim-relevant padding. */
+static const char BLOCKERS_OPTIONAL_DOC[] =
+    BLOCKERS_DOC("\"blockers\":["
+                 "{\"id\":\"explorer.index_lag\",\"owner\":\"explorer\","
+                 "\"class\":\"dependency\",\"age_us\":1680000000,"
+                 "\"reason\":\"Explorer room has not finished its initial "
+                 "index build.\"},"
+                 "{\"id\":\"naming.name_scan\",\"owner\":\"naming\","
+                 "\"class\":\"resource\",\"age_us\":7200000000,"
+                 "\"reason\":\"  Name history scan is waiting for spare disk "
+                 "I/O.  \"}],"
+                 "\"active_count\":2,\"escape_dispatched_total\":4,"
+                 "\"rate_limit_ms\":250,\"execution_locus\":\"target_node\"");
+
+/* One core blocker (hostile control byte in the reason) plus the explorer
+ * notice from the optional fixture. */
+static const char BLOCKERS_MIXED_DOC[] =
+    BLOCKERS_DOC("\"blockers\":["
+                 "{\"id\":\"headers_download_gap\",\"owner\":\"net\","
+                 "\"class\":\"resource\",\"age_us\":300000000,"
+                 "\"reason\":\"Peer set is \\u001b[31mbehind; waiting for "
+                 "headers.\"},"
+                 "{\"id\":\"explorer.index_lag\",\"owner\":\"explorer\","
+                 "\"class\":\"dependency\",\"age_us\":1680000000,"
+                 "\"reason\":\"Explorer room has not finished its initial "
+                 "index build.\"}],"
+                 "\"active_count\":2");
+
+static size_t blockers_card(const char *doc, int width, bool ansi,
+                            char *out, size_t cap)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    size_t n;
+
+    if (!json_read(&root, doc, strlen(doc)))
+        return 0;
+    n = zcl_cli_render_blockers(&root, &e, out, cap);
+    json_free(&root);
+    return n;
+}
+
+static int test_blockers_card_none(void)
+{
+    int failures = 0;
+    char out[1024];
+    TEST("blockers card: none active is three calm lines") {
+        size_t n = blockers_card(BLOCKERS_NONE_DOC, 80, false, out,
+                                 sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "Node blockers: none active\n"
+                           "Core chain sync and services are clear.\n"
+                           "next: z23 status\n");
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+        ASSERT(strstr(out, "explain") == NULL);
+
+        n = blockers_card(BLOCKERS_NONE_DOC, 80, true, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mNode blockers: none active\033[0m\n")
+               != NULL);
+        cr_strip_ansi(out);
+        ASSERT(strstr(out, "Core chain sync and services are clear.\n")
+               != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_optional(void)
+{
+    int failures = 0;
+    char out[2048];
+    TEST("blockers card: optional-only notices keep the core clear") {
+        size_t n = blockers_card(BLOCKERS_OPTIONAL_DOC, 80, false, out,
+                                 sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Node blockers (2 active: 0 core, 2 optional)\n")
+               != NULL);
+        ASSERT(strstr(out, "Core chain sync is clear; only optional services "
+                           "have notices.\n") != NULL);
+        ASSERT(strstr(out, "  [optional] explorer.index_lag (dependency, "
+                           "28m)\n") != NULL);
+        ASSERT(strstr(out, "    Explorer room has not finished its initial "
+                           "index build.\n") != NULL);
+        ASSERT(strstr(out, "  [optional] naming.name_scan (resource, 2h)\n")
+               != NULL);
+        ASSERT(strstr(out, "    Name history scan is waiting for spare disk "
+                           "I/O.\n") != NULL);
+        ASSERT(strstr(out, "next: z23 explain blockers\n") != NULL);
+        ASSERT(strstr(out, "[core]") == NULL);
+        ASSERT(strstr(out, "\"blockers\"") == NULL);
+        ASSERT(strstr(out, "  \n") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        n = blockers_card(BLOCKERS_OPTIONAL_DOC, 40, false, out,
+                          sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "  [optional] explorer.index_lag\n") != NULL);
+        ASSERT(strstr(out, "(dependency, 28m)") != NULL);
+        ASSERT(strstr(out, "    Explorer room has not finished its\n")
+               != NULL);
+        ASSERT(strstr(out, "initial index build.\n") != NULL);
+        /* The wide row wraps at the last space inside 40 columns; the
+         * collapsed text still carries it word for word. */
+        char flat[2048];
+        cr_collapse_ws(flat, sizeof(flat), out);
+        ASSERT(strstr(flat, "[optional] naming.name_scan (resource, 2h)")
+               != NULL);
+        ASSERT(strstr(out, "spare disk I/O.\n") != NULL);
+        ASSERT(strstr(out, "next: z23 explain blockers\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_mixed(void)
+{
+    int failures = 0;
+    char out[2048];
+    TEST("blockers card: core and optional rows partition honestly") {
+        size_t n = blockers_card(BLOCKERS_MIXED_DOC, 80, false, out,
+                                 sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Node blockers (2 active: 1 core, 1 optional)\n")
+               != NULL);
+        ASSERT(strstr(out, "Core chain or node health needs attention.\n")
+               != NULL);
+        ASSERT(strstr(out, "  [core] headers_download_gap (resource, 5m)\n")
+               != NULL);
+        ASSERT(strstr(out, "    Peer set is ?[31mbehind; waiting for "
+                           "headers.\n") != NULL);
+        ASSERT(strstr(out, "  [optional] explorer.index_lag (dependency, "
+                           "28m)\n") != NULL);
+        ASSERT(strstr(out, "next: z23 explain blockers\n") != NULL);
+        ASSERT(!cr_has_esc(out));
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+
+        n = blockers_card(BLOCKERS_MIXED_DOC, 40, false, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "  [core] headers_download_gap") != NULL);
+        char flat[2048];
+        cr_collapse_ws(flat, sizeof(flat), out);
+        ASSERT(strstr(flat, "[core] headers_download_gap (resource, 5m)")
+               != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_ages(void)
+{
+    int failures = 0;
+    TEST("blockers card: age_us renders <1s, s, m, h, d, or nothing") {
+        static const char doc[] =
+            BLOCKERS_DOC("\"blockers\":["
+                "{\"id\":\"age_fresh\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":500000,\"reason\":\"r\"},"
+                "{\"id\":\"age_seconds\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":59000000,\"reason\":\"r\"},"
+                "{\"id\":\"age_minutes\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":1680000000,\"reason\":\"r\"},"
+                "{\"id\":\"age_hours\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":8280000000,\"reason\":\"r\"},"
+                "{\"id\":\"age_days\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":172800000000,\"reason\":\"r\"},"
+                "{\"id\":\"age_unknown\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"reason\":\"r\"},"
+                "{\"id\":\"age_negative\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":-5,\"reason\":\"r\"}],"
+                "\"active_count\":7");
+        char out[2048];
+        size_t n = blockers_card(doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Node blockers (7 active: 7 core, 0 optional)\n")
+               != NULL);
+        ASSERT(strstr(out, "  [core] age_fresh (transient, <1s)\n") != NULL);
+        ASSERT(strstr(out, "  [core] age_seconds (transient, 59s)\n")
+               != NULL);
+        ASSERT(strstr(out, "  [core] age_minutes (transient, 28m)\n")
+               != NULL);
+        ASSERT(strstr(out, "  [core] age_hours (transient, 2h)\n") != NULL);
+        ASSERT(strstr(out, "  [core] age_days (transient, 2d)\n") != NULL);
+        ASSERT(strstr(out, "  [core] age_unknown (transient)\n") != NULL);
+        ASSERT(strstr(out, "  [core] age_negative (transient)\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_more(void)
+{
+    int failures = 0;
+    TEST("blockers card: eight rows, then the --json more footer") {
+        char doc[3072];
+        size_t len = (size_t)snprintf(doc, sizeof(doc),
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"core.sync.blockers\","
+            "\"ok\":true,\"data_schema\":\"zcl.blockers.v1\",\"data\":{"
+            "\"blockers\":[");
+        for (int i = 0; i < 10; i++)
+            len += (size_t)snprintf(doc + len, sizeof(doc) - len,
+                "%s{\"id\":\"stall_%c\",\"owner\":\"net\","
+                "\"class\":\"transient\",\"age_us\":%d,\"reason\":\"waiting\"}",
+                i ? "," : "", 'a' + i, 1000000 + i);
+        len += (size_t)snprintf(doc + len, sizeof(doc) - len,
+                                "],\"active_count\":10}}");
+        ASSERT(len > 0 && len < sizeof(doc));
+        char out[4096];
+        size_t n = blockers_card(doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Node blockers (10 active: 10 core, 0 optional)\n")
+               != NULL);
+        ASSERT(strstr(out, "  [core] stall_h (transient, 1s)\n") != NULL);
+        ASSERT(strstr(out, "  ... and 2 more (run z23 core sync blockers "
+                           "--json)\n") != NULL);
+        ASSERT(strstr(out, "stall_i") == NULL);
+        ASSERT(strstr(out, "stall_j") == NULL);
+        ASSERT(strstr(out, "next: z23 explain blockers\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+
+        /* blockers_omitted counts rows the registry list itself dropped. */
+        static const char omitted[] =
+            BLOCKERS_DOC("\"blockers\":["
+                "{\"id\":\"stall_a\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":1000000,\"reason\":\"waiting\"},"
+                "{\"id\":\"stall_b\",\"owner\":\"net\",\"class\":"
+                "\"transient\",\"age_us\":1000000,\"reason\":\"waiting\"}],"
+                "\"active_count\":5,\"blockers_omitted\":3");
+        n = blockers_card(omitted, 80, false, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "  [core] stall_b (transient, 1s)\n") != NULL);
+        ASSERT(strstr(out, "  ... and 3 more (run z23 core sync blockers "
+                           "--json)\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_refusals(void)
+{
+    int failures = 0;
+    char out[512];
+    TEST("blockers card declines machines, other shapes and short buffers") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        struct json_value root;
+        ASSERT(json_read(&root, BLOCKERS_NONE_DOC, strlen(BLOCKERS_NONE_DOC)));
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_blockers(&root, &machine, out, sizeof(out))
+               == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_blockers(NULL, &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_blockers(&root, &e, NULL, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_blockers(&root, &e, out, 0) == 0);
+        ASSERT(zcl_cli_render_blockers(&root, &e, out, 16) == 0);
+        ASSERT(out[0] == '\0' && strlen(out) < sizeof(out));
+        json_free(&root);
+
+        static const char *const wrong[] = {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.chain_tip.v1\",\"data\":{\"height\":1}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.blockers.v1\",\"data\":[]}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.blockers.v1\"}",
+        };
+        for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            ASSERT(json_read(&root, wrong[i], strlen(wrong[i])));
+            memset(out, 'Q', sizeof(out));
+            ASSERT(zcl_cli_render_blockers(&root, &e, out, sizeof(out))
+                   == 0);
+            ASSERT(out[0] == 'Q');
+            json_free(&root);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_blockers_card_dispatch(void)
+{
+    int failures = 0;
+    char out[2048];
+    char direct[2048];
+    TEST("blockers card renders through zcl_cli_render_doc for a human only") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        size_t n = zcl_cli_render_doc(BLOCKERS_OPTIONAL_DOC,
+                                      strlen(BLOCKERS_OPTIONAL_DOC),
+                                      "core.sync.blockers", &e, out,
+                                      sizeof(out));
+        ASSERT(n > 0 && n == strlen(out) && out[0] != '{');
+        ASSERT(blockers_card(BLOCKERS_OPTIONAL_DOC, 80, false, direct,
+                             sizeof(direct)) == n);
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(strstr(out, "Node blockers (2 active: 0 core, 2 optional)")
+               != NULL);
+        ASSERT(strstr(out, "\"data_schema\"") == NULL);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_doc(BLOCKERS_OPTIONAL_DOC,
+                                  strlen(BLOCKERS_OPTIONAL_DOC),
+                                  "core.sync.blockers", &machine, out,
+                                  sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef BLOCKERS_DOC
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
@@ -5298,6 +5633,13 @@ int test_cli_render(void)
     failures += test_supply_card_audit_range();
     failures += test_supply_card_mode_and_missing_note();
     failures += test_supply_card_refusals();
+    failures += test_blockers_card_none();
+    failures += test_blockers_card_optional();
+    failures += test_blockers_card_mixed();
+    failures += test_blockers_card_ages();
+    failures += test_blockers_card_more();
+    failures += test_blockers_card_refusals();
+    failures += test_blockers_card_dispatch();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

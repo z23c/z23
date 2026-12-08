@@ -35,7 +35,6 @@
 
 /* ── output buffer ─────────────────────────────────────────────────── */
 
-
 static void buf_putn(struct buf *b, const char *s, size_t n)
 {
     if (b->overflow)
@@ -59,7 +58,6 @@ static void buf_putc(struct buf *b, char c)
 {
     buf_putn(b, &c, 1);
 }
-
 
 /* ── environment ───────────────────────────────────────────────────── */
 
@@ -3071,15 +3069,17 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
-/* The zcl.chain_supply.v1 balance sheet card (z23 supply). Shape-keyed,
- * so the command path is irrelevant: any alias that produces the schema
- * gets the same card. */
-static bool render_supply(struct buf *b, const struct zcl_cli_render_env *env,
-                          const struct json_value *root)
+/* Shape-keyed success cards (supply's zcl.chain_supply.v1, core sync
+ * blockers' zcl.blockers.v1): the command path is irrelevant, any alias
+ * producing the schema gets the same card. Each card returns 0 otherwise. */
+static bool render_card(struct buf *b, const struct zcl_cli_render_env *env,
+                        const struct json_value *root)
 {
     if (b->overflow || b->len > 0)
         return false;
     b->len = zcl_cli_render_supply(root, env, b->p, b->cap);
+    if (b->len == 0)
+        b->len = zcl_cli_render_blockers(root, env, b->p, b->cap);
     return b->len > 0;
 }
 
@@ -3172,7 +3172,7 @@ static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
     if (render_guide_or_wiki(b, env, root, command_path)) return true;
     if (render_enrol(b, env, root, command_path))
         return true;
-    if (render_supply(b, env, root))
+    if (render_card(b, env, root))
         return true;
     if (render_api(b, env, root, command_path))
         return true;

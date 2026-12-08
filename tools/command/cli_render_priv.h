@@ -25,4 +25,15 @@ size_t zcl_cli_render_supply(const struct json_value *root,
                              const struct zcl_cli_render_env *env,
                              char *out, size_t cap);
 
+/* Render the zcl.blockers.v1 blocker registry (`z23 core sync blockers`)
+ * for a human terminal: bold headline with the core/optional partition,
+ * up to eight blocker rows with class and human age, each reason wrapped
+ * and sanitized to pure ASCII, then the one next command. Returns bytes
+ * written (NUL-terminated, < cap), or 0 when the document is not a
+ * blockers report, output is for a machine, or the buffer is short — the
+ * caller then prints the canonical JSON. */
+size_t zcl_cli_render_blockers(const struct json_value *root,
+                               const struct zcl_cli_render_env *env,
+                               char *out, size_t cap);
+
 #endif /* ZCL_CLI_RENDER_PRIV_H */

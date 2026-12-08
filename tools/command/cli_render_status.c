@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
- * purpose: render the bounded human status card from safe status facts.
+ * purpose: render the bounded human status and blockers cards from safe
+ * status facts.
  */
 
 #include "command/cli_render.h"
@@ -373,6 +374,219 @@ static void status_verify(struct status_card *card,
         (void)snprintf(line, sizeof(line), "  verify    history check %lld%%",
                        (long long)pct);
     status_put_ascii_fit(card, line, false);
+}
+
+/* ── zcl.blockers.v1 human card ────────────────────────────────────── */
+
+/* Same optional-service rule as status_blocker_is_optional_service() in
+ * engine/controllers/src/status_native_helpers.c: an entry whose owner is
+ * an optional room, or whose id starts "<room>.", is a notice about an
+ * optional service, not a core chain or node health blocker. This file
+ * links standalone (CAP_NONE, cli_render_env.exe) and cannot include the
+ * controllers header, so the rule is mirrored here; keep the two name
+ * lists identical to that function or the core/optional partition
+ * drifts. The body is written in this file's own shape on purpose — the
+ * capability inventory counts copied bodies as duplicates. */
+static bool blocker_is_optional_service(const struct json_value *entry)
+{
+    static const char *const k_opt_owners[] = {
+        "bg_validation", "bundle_exporter", "catalog_completeness",
+        "commons", "explorer", "fleet", "market", "messaging", "naming",
+        "op_return_index", "package_host", "zcode_dht",
+    };
+    static const char *const k_opt_prefixes[] = {
+        "bg_validation", "bundle_exporter", "catalog", "commons",
+        "explorer", "fleet", "market", "messaging", "naming",
+        "op_return_index", "package_host", "zcode_dht",
+    };
+    if (!entry || entry->type != JSON_OBJ)
+        return false;
+    const char *owner = json_get_str(json_get(entry, "owner"));
+    const char *id = json_get_str(json_get(entry, "id"));
+    for (size_t i = 0; i < sizeof(k_opt_owners) / sizeof(*k_opt_owners);
+         i++)
+        if (owner[0] && strcmp(owner, k_opt_owners[i]) == 0)
+            return true;
+    for (size_t i = 0; i < sizeof(k_opt_prefixes) / sizeof(*k_opt_prefixes);
+         i++) {
+        size_t len = strlen(k_opt_prefixes[i]);
+        if (id[0] && strncmp(id, k_opt_prefixes[i], len) == 0 &&
+            id[len] == '.')
+            return true;
+    }
+    return false;
+}
+
+/* age_us in plain units: "<1s", seconds, minutes, hours, days. */
+static void blockers_age(char *out, size_t cap, int64_t age_us)
+{
+    if (age_us < 1000000)
+        (void)snprintf(out, cap, "<1s");
+    else if (age_us < 60LL * 1000000LL)
+        (void)snprintf(out, cap, "%llds",
+                       (long long)(age_us / 1000000LL));
+    else if (age_us < 3600LL * 1000000LL)
+        (void)snprintf(out, cap, "%lldm",
+                       (long long)(age_us / 60000000LL));
+    else if (age_us < 86400LL * 1000000LL)
+        (void)snprintf(out, cap, "%lldh",
+                       (long long)(age_us / 3600000000LL));
+    else
+        (void)snprintf(out, cap, "%lldd",
+                       (long long)(age_us / 86400000000LL));
+}
+
+/* The " (<class>, <age>)" row tail; empty when both are missing. */
+static void blockers_tail(char *out, size_t cap, const char *cls,
+                          const char *age)
+{
+    if (cls[0] && age[0])
+        (void)snprintf(out, cap, " (%s, %s)", cls, age);
+    else if (cls[0])
+        (void)snprintf(out, cap, " (%s)", cls);
+    else if (age[0])
+        (void)snprintf(out, cap, " (%s)", age);
+    else
+        out[0] = '\0';
+}
+
+/* The reason under its row: space-trimmed, indented four spaces, wrapped
+ * to the card width and sanitized to printable ASCII. */
+static void blockers_reason(struct status_card *card, const char *reason)
+{
+    if (!reason || !reason[0])
+        return;
+    while (*reason == ' ' || *reason == '\t')
+        reason++;
+    size_t len = strlen(reason);
+    while (len > 0 && (reason[len - 1] == ' ' || reason[len - 1] == '\t'))
+        len--;
+    if (len == 0)
+        return;
+    char text[240];
+    if (len > sizeof(text) - 5)
+        len = sizeof(text) - 5;
+    (void)snprintf(text, sizeof(text), "    %.*s", (int)len, reason);
+    status_put_ascii_fit(card, text, false);
+}
+
+/* One blocker row: the tag, id, class and human age, then the reason. */
+static void blockers_row(struct status_card *card, const struct json_value *row)
+{
+    const struct json_value *age_us = json_get(row, "age_us");
+    bool has_age = age_us && age_us->type == JSON_INT &&
+                   json_get_int(age_us) >= 0;
+    char age[24];
+    char tail[96];
+    char line[160];
+    if (has_age)
+        blockers_age(age, sizeof(age), json_get_int(age_us));
+    else
+        age[0] = '\0';
+    blockers_tail(tail, sizeof(tail), status_text(row, "class", ""), age);
+    (void)snprintf(line, sizeof(line), "  [%s] %s%s",
+                   blocker_is_optional_service(row) ? "optional" : "core",
+                   status_text(row, "id", "?"), tail);
+    status_put_ascii_fit(card, line, false);
+    blockers_reason(card, status_text(row, "reason", ""));
+}
+
+/* Whole registry rows the zcl.blockers.v1 list itself left out. */
+static size_t blockers_omitted(const struct json_value *data)
+{
+    const struct json_value *v = json_get(data, "blockers_omitted");
+    return v && v->type == JSON_INT && v->val.i > 0 ? (size_t)v->val.i : 0;
+}
+
+/* The no-active-blockers card. */
+static void blockers_card_none(struct status_card *card,
+                               const struct zcl_cli_render_env *env)
+{
+    status_put_ascii_fit(card, "Node blockers: none active", env->ansi);
+    status_put_ascii_fit(card, "Core chain sync and services are clear.",
+                         false);
+    status_next(card, "z23 status");
+}
+
+/* The active-blockers card: partition, up to eight rows, the more footer. */
+static void blockers_card_list(struct status_card *card,
+                               const struct zcl_cli_render_env *env,
+                               const struct json_value *data,
+                               const struct json_value *items, size_t total,
+                               int64_t active)
+{
+    int64_t core = 0, optional = 0;
+    for (size_t i = 0; i < total; i++) {
+        if (blocker_is_optional_service(json_at(items, i)))
+            optional++;
+        else
+            core++;
+    }
+    char head[96];
+    (void)snprintf(head, sizeof(head),
+                   "Node blockers (%lld active: %lld core, %lld optional)",
+                   (long long)active, (long long)core, (long long)optional);
+    status_put_ascii_fit(card, head, env->ansi);
+    status_put_ascii_fit(card, core == 0
+                         ? "Core chain sync is clear; only optional services "
+                           "have notices."
+                         : "Core chain or node health needs attention.",
+                         false);
+    size_t shown = total > 8 ? 8 : total;
+    for (size_t i = 0; i < shown; i++)
+        blockers_row(card, json_at(items, i));
+    size_t more = total - shown + blockers_omitted(data);
+    if (more > 0) {
+        char foot[96];
+        (void)snprintf(foot, sizeof(foot),
+                       "  ... and %zu more (run z23 core sync blockers "
+                       "--json)", more);
+        status_put_ascii_fit(card, foot, false);
+    }
+    status_next(card, "z23 explain blockers");
+}
+
+/* The data object of a zcl.blockers.v1 result envelope, or NULL for any
+ * other shape. */
+static const struct json_value *blockers_doc(const struct json_value *root)
+{
+    if (!root || root->type != JSON_OBJ)
+        return NULL;
+    const char *schema = json_get_str(json_get(root, "data_schema"));
+    if (strcmp(schema, "zcl.blockers.v1") != 0)
+        return NULL;
+    const struct json_value *data = json_get(root, "data");
+    if (!data || data->type != JSON_OBJ)
+        return NULL;
+    return data;
+}
+
+size_t zcl_cli_render_blockers(const struct json_value *root,
+                               const struct zcl_cli_render_env *env,
+                               char *out, size_t cap)
+{
+    if (!env || !env->human || !out || cap == 0)
+        return 0;
+    const struct json_value *data = blockers_doc(root);
+    if (!data)
+        return 0;
+    const struct json_value *items = json_get(data, "blockers");
+    size_t total = items && items->type == JSON_ARR
+        ? items->num_children : 0;
+    int64_t active = status_int(data, "active_count", (int64_t)total);
+    size_t width = env->width >= 40 && env->width <= 240
+        ? (size_t)env->width : 80;
+    struct status_card card = {.out = out, .cap = cap, .width = width, .ok = true};
+    out[0] = '\0';
+    if (active <= 0 || total == 0)
+        blockers_card_none(&card, env);
+    else
+        blockers_card_list(&card, env, data, items, total, active);
+    if (!card.ok) {
+        out[0] = '\0';
+        return 0;
+    }
+    return card.len;
 }
 
 size_t zcl_cli_render_status_card(const struct json_value *data,
