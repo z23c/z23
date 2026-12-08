@@ -1,4 +1,14 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void z23_android_bridge_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("z23android_bridge_refuse=unavailable_on_windows\n", stderr);
+    fputs("The Android Codex bridge launches a POSIX process and cannot run on Windows.\n", stderr);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include "relay.h"
 #include "json/json.h"
@@ -366,7 +376,7 @@ static const char *parse_prompt(char *line, char *answer, struct json_value *inp
     const char *prompt = json_get_str(json_get(input, "prompt"));
     return prompt && prompt[0] && strlen(prompt) <= INPUT_CAP ? prompt : NULL;
 }
-int main(int argc, char **argv)
+static int bridge_main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && !strcmp(argv[1], "--serve")) return zapp_relay_run(argv[2], relay_answer);
@@ -385,4 +395,17 @@ done:
     if (size < LINE_CAP) { fwrite(wire, 1, size, stdout); putchar('\n'); }
     free(wire); free(answer); free(line); json_free(&output); json_free(&input);
     return ok ? 0 : 1;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    z23_android_bridge_win_refuse();
+    return 2;
+#else
+    return bridge_main(argc, argv);
+#endif
 }

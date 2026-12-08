@@ -35,6 +35,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_proof.h"
@@ -44,7 +45,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
-#if defined(__linux__) || defined(__APPLE__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -215,7 +216,7 @@ static int test_dps_mac_child_descriptors(void)
 }
 #endif
 
-#if defined(__linux__) || defined(__APPLE__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(_WIN32)
 static bool dps_read_phase(const char *path, char *body, size_t cap)
 {
     FILE *fp = fopen(path, "r");
@@ -278,7 +279,7 @@ int test_dev_proof_stress_env(void)
     int failures = 0;
     failures += test_dps_absent_becomes_present();
     failures += test_dps_unconditional_overwrite();
-#if defined(__linux__) || defined(__APPLE__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(_WIN32)
     failures += test_dps_step_cpu();
 #endif
 #if defined(__linux__) && defined(__x86_64__)

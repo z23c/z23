@@ -4,6 +4,7 @@
 #if defined(__linux__) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "dev_proof.h"
 #include "dev_proof_rootless_cache.h"
@@ -15,8 +16,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#include <sys/wait.h>
+#endif
 
 #define HV_ID "1111111111111111111111111111111111111111111111111111111111111111"
 #define HV_EPOCH "obj/epochs/" HV_ID
@@ -413,6 +416,7 @@ _test_next:
 
 static int hv_test_landlock(struct hv_fixture *f)
 {
+#if !defined(_WIN32)
     unsigned failures = 0;
     struct zcl_dev_rootless_engine_policy engine;
     char path[4096], bytes[65536], why[256];
@@ -446,6 +450,12 @@ static int hv_test_landlock(struct hv_fixture *f)
     }
 _test_next:
     return (int)failures;
+#else
+    (void)f;
+    fprintf(stderr, "SKIP warm TU harvest Landlock tamper case: "
+        "confinement unavailable\n");
+    return 0;
+#endif
 }
 
 static bool hv_flip_first_byte(const char *path)
