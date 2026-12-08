@@ -148,6 +148,7 @@ bool condition_register(const struct condition *cond);
 bool condition_engine_has_registered(const char *name);
 bool condition_engine_get_registered_snapshot(
     const char *name, struct condition_runtime_snapshot *out);
+bool condition_engine_has_urgent(void);
 void condition_engine_tick(void);
 
 /* Per-condition progress hook. Invoked by condition_engine_tick() once after

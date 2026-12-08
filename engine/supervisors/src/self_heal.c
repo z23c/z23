@@ -233,9 +233,14 @@ static void *self_heal_worker_main(void *arg)
             blocker_clear("self_heal.worker_wedged");
         atomic_store(&g_phase, "idle");
 
-        /* Sleep in short slices so stop/shutdown is responsive. */
-        for (int i = 0; i < SELF_HEAL_PERIOD_SECS * 10 && !self_heal_stopping(); i++)
+        /* Sleep in short slices so stop/shutdown and urgent conditions
+         * (e.g. a completed checkpoint rung window awaiting respawn) wake
+         * within 100 ms instead of waiting through the full 5 s period. */
+        for (int i = 0; i < SELF_HEAL_PERIOD_SECS * 10 && !self_heal_stopping(); i++) {
             self_heal_sleep_slice();
+            if (!node_pace_hold_recovery() && condition_engine_has_urgent())
+                break;
+        }
     }
 
     supervisor_worker_exited(id);

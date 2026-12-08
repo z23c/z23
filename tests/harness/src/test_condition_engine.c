@@ -4,6 +4,7 @@
 
 #include "conditions/condition_registry.h"
 #include "event/event.h"
+#include "platform/time_compat.h"
 #include "framework/condition.h"
 #include "json/json.h"
 
@@ -573,6 +574,86 @@ static bool ce_for_each_unresolved_critical_visits_names(
     return ok;
 }
 
+static int g_ce_urg_seq;
+static int g_ce_urg_normal_ord;
+static int g_ce_urg_fast_ord;
+static bool g_ce_urg_flag;
+
+static bool ce_urg_is_urgent(void) { return g_ce_urg_flag; }
+static bool ce_urg_normal_detect(void)
+{
+    g_ce_urg_normal_ord = ++g_ce_urg_seq;
+    return false;
+}
+static bool ce_urg_fast_detect(void)
+{
+    g_ce_urg_fast_ord = ++g_ce_urg_seq;
+    return true;
+}
+static enum condition_remedy_result ce_urg_fast_remedy(void)
+{
+    return COND_REMEDY_SKIP;
+}
+static bool ce_urg_fast_witness(int64_t target)
+{
+    (void)target;
+    return false;
+}
+
+static bool ce_urgent_priority_and_has_urgent(void)
+{
+    static struct condition c_normal = {
+        .name = "ce_urg_normal",
+        .severity = COND_WARN,
+        .poll_secs = 1,
+        .backoff_secs = 0,
+        .max_attempts = 2,
+        .detect = ce_urg_normal_detect,
+        .remedy = ce_urg_fast_remedy,
+        .witness = ce_urg_fast_witness,
+        .witness_window_secs = 30,
+    };
+    static struct condition c_urgent = {
+        .name = "ce_urg_fast",
+        .severity = COND_WARN,
+        .poll_secs = 5,
+        .backoff_secs = 30,
+        .max_attempts = 2,
+        .detect = ce_urg_fast_detect,
+        .remedy = ce_urg_fast_remedy,
+        .witness = ce_urg_fast_witness,
+        .urgent = ce_urg_is_urgent,
+        .witness_window_secs = 30,
+    };
+    reset_fixture();
+    condition_reset_state(&c_normal);
+    condition_reset_state(&c_urgent);
+    g_ce_urg_seq = 0;
+    g_ce_urg_normal_ord = 0;
+    g_ce_urg_fast_ord = 0;
+    g_ce_urg_flag = false;
+
+    if (!condition_register(&c_normal) || !condition_register(&c_urgent))
+        return false;
+    if (condition_engine_has_urgent())
+        return false;
+    /* Simulate an inactive condition that polled 1 s ago (poll_secs = 5):
+     * urgent() becoming true must wake AND bypass poll_secs so detect() runs
+     * immediately and stamps last_poll_unix = now (no 10 Hz wakeup spin). */
+    atomic_store(&c_urgent.state.last_poll_unix, platform_time_wall_unix() - 1);
+    g_ce_urg_flag = true;
+    if (!condition_engine_has_urgent())
+        return false;
+
+    condition_engine_tick();
+    /* Urgent condition registered second must dispatch BEFORE normal first. */
+    bool order_ok = g_ce_urg_fast_ord == 1 && g_ce_urg_normal_ord == 2;
+    /* Same wall second after ticking: has_urgent must return false (no spin). */
+    bool no_spin = !condition_engine_has_urgent();
+    g_ce_urg_flag = false;
+    return order_ok && no_spin;
+}
+
 int test_condition_engine(void)
 {
     printf("\n=== condition engine tests ===\n");
@@ -834,6 +915,9 @@ int test_condition_engine(void)
                                                       &c_visit_warn);
     CE_CHECK("unresolved-critical visitor names only CRITICAL conditions and "
              "matches the scoped count", ok);
+
+    ok = ce_urgent_priority_and_has_urgent();
+    CE_CHECK("urgent conditions dispatch first and rate-limit wakeups", ok);
 
     reset_fixture();
     return failures;

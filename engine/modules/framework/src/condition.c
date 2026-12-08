@@ -418,16 +418,26 @@ static bool condition_over_age_budget(const struct condition *cond,
     return first_detect != 0 && now - first_detect >= age_budget;
 }
 
+static bool condition_should_skip_poll(const struct condition *cond,
+                                       struct condition_state *s, bool active,
+                                       int poll_secs, int64_t now)
+{
+    bool urgent_now = cond->urgent && cond->urgent();
+    int64_t last_poll = atomic_load(&s->last_poll_unix);
+    if (!active && !urgent_now && last_poll != 0 && now - last_poll < poll_secs)
+        return true;
+    if (!active || urgent_now)
+        atomic_store(&s->last_poll_unix, now);
+    return false;
+}
+
 static void condition_tick_one(const struct condition *cond, int64_t now)
 {
     struct condition_state *s = (struct condition_state *)&cond->state;
     int poll_secs = cond->poll_secs > 0 ? cond->poll_secs : 1;
-    int64_t last_poll = atomic_load(&s->last_poll_unix);
     bool active = atomic_load(&s->currently_active);
-    if (!active && last_poll != 0 && now - last_poll < poll_secs)
+    if (condition_should_skip_poll(cond, s, active, poll_secs, now))
         return;
-    if (!active)
-        atomic_store(&s->last_poll_unix, now);
 
     int64_t target = atomic_load(&s->target_at_detect);
     bool detected = cond->detect();
@@ -503,31 +513,77 @@ void condition_engine_set_skip_filter(condition_skip_fn fn)
     atomic_store(&g_skip_filter, fn);
 }
 
+static int condition_snapshot_registered(
+    const struct condition *out[CONDITION_MAX_REGISTRY])
+{
+    pthread_mutex_lock(&g_condition_mu);
+    int count = g_condition_count;
+    for (int i = 0; i < count; i++)
+        out[i] = g_conditions[i];
+    pthread_mutex_unlock(&g_condition_mu);
+    return count;
+}
+
+static void condition_dispatch_one(const struct condition *cond,
+                                   condition_skip_fn skip,
+                                   void (*hook)(void), int64_t now)
+{
+    if (!skip || !skip(cond)) {
+        condition_credit_held_time(cond, now);
+        condition_tick_one(cond, now);
+    } else {
+        condition_note_held(cond, now);
+    }
+    /* Refresh the runner's heartbeat between conditions so a long pass
+     * over many heavy detect()/remedy() probes never lapses the runner's
+     * stall deadline — only a single remedy that never returns can. */
+    if (hook)
+        hook();
+}
+
+bool condition_engine_has_urgent(void)
+{
+    const struct condition *snapshot[CONDITION_MAX_REGISTRY];
+    int count = condition_snapshot_registered(snapshot);
+    int64_t now = platform_time_wall_unix();
+    condition_skip_fn skip = atomic_load(&g_skip_filter);
+    for (int i = 0; i < count; i++) {
+        const struct condition *cond = snapshot[i];
+        if (!cond->urgent || (skip && skip(cond)))
+            continue;
+        const struct condition_state *s = &cond->state;
+        int max_attempts = cond->max_attempts > 0 ? cond->max_attempts : 1;
+        if (atomic_load(&s->attempts) >= max_attempts)
+            continue;
+        if (atomic_load(&s->last_poll_unix) >= now)
+            continue;
+        if (cond->urgent())
+            return true;
+    }
+    return false;
+}
+
 void condition_engine_tick(void)
 {
     const struct condition *snapshot[CONDITION_MAX_REGISTRY];
-    int count;
-    pthread_mutex_lock(&g_condition_mu);
-    count = g_condition_count;
-    for (int i = 0; i < count; i++)
-        snapshot[i] = g_conditions[i];
-    pthread_mutex_unlock(&g_condition_mu);
+    bool ran[CONDITION_MAX_REGISTRY] = {0};
+    int count = condition_snapshot_registered(snapshot);
 
     int64_t now = platform_time_wall_unix();
     void (*hook)(void) = atomic_load(&g_progress_hook);
     condition_skip_fn skip = atomic_load(&g_skip_filter);
+    /* Pass 1: dispatch urgent conditions (e.g. a completed checkpoint rung
+     * window awaiting respawn) ahead of slow non-urgent probes. */
     for (int i = 0; i < count; i++) {
-        if (!skip || !skip(snapshot[i])) {
-            condition_credit_held_time(snapshot[i], now);
-            condition_tick_one(snapshot[i], now);
-        } else {
-            condition_note_held(snapshot[i], now);
+        if (snapshot[i]->urgent && snapshot[i]->urgent()) {
+            ran[i] = true;
+            condition_dispatch_one(snapshot[i], skip, hook, now);
         }
-        /* Refresh the runner's heartbeat between conditions so a long pass
-         * over many heavy detect()/remedy() probes never lapses the runner's
-         * stall deadline — only a single remedy that never returns can. */
-        if (hook)
-            hook();
+    }
+    /* Pass 2: dispatch remaining conditions in registration order. */
+    for (int i = 0; i < count; i++) {
+        if (!ran[i])
+            condition_dispatch_one(snapshot[i], skip, hook, now);
     }
 }
 
