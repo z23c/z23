@@ -94,7 +94,7 @@ static const struct gui_theme_entry k_theme[GS_COUNT] = {
     [GS_MENU_ITEM] = { C_TEXT, C_MENU, 0, 6, 20, T },
     [GS_STATUSBAR] = { C_DIM, C_RAIL, C_RAIL_LINE, 0, 16, T },
     [GS_STATUS_LABEL] = { C_TEXT, C_RAIL, 0, 0, 16, T },
-    [GS_STATUS_MSG] = { C_DIM, C_RAIL, 0, 0, 16, T },
+    [GS_STATUS_MSG] = { C_TEXT, C_RAIL, 0, 0, 16, B },
     /* Icons are vector shapes, not text: the shape colour is in .border. */
     [GS_ICON_OK] = { C_RAIL, C_RAIL, C_HERO, 0, 16, T },
     [GS_ICON_WARN] = { C_RAIL, C_RAIL, C_AMBER, 0, 16, T },

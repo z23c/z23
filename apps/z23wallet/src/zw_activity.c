@@ -379,7 +379,7 @@ bool zw_activity_csv_write(struct platform_private_file *file, const struct zw_m
     uint64_t offset = 0;
     for (size_t i = 0; i < a->n; i++) {
         struct csv_out o = { buf, sizeof(buf), 0, false };
-        csv_row(&o, a, &a->rows[i], m->testnet);
+        csv_row(&o, a, &a->rows[i], zw_test_coin_units(m));
         if (o.full) return false;
         if (o.len > sizeof(batch) - used) {
             if (!platform_private_file_write_at(file, batch, used, offset)) return false;

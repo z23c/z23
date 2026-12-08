@@ -340,8 +340,8 @@ static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const 
     int64_t peers = m->have_net ? m->net.connections : m->info.connections;
     bool local = !strcmp(m->chain.chain, "regtest") || zw_sync_classify(m, m->now_s) == ZW_SYNC_LOCAL;
     if (peers == 0 && !local) {
-        zw_text_wrap(t, "sc_nopeers", GS_WARN_TEXT, "zclassicd doesn't seem to have any peers. You might not be "
-                 "connected to the internet, so this Transaction might not work.");
+        zw_text_wrap(t, "sc_nopeers", GS_WARN_TEXT, "Your node doesn't seem to have any peers. You might not be "
+                 "connected to the internet, so this transaction might not work.");
     }
     if (!zw_model_synced(m, m->now_s)) {
         zw_text_wrap(t, "sc_syncing", GS_WARN_TEXT, "You are sending a transaction while your node is still syncing. "

@@ -14,7 +14,7 @@
 #include "zw.h"
 #include "zw_send.h"
 
-enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
+enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG, T_TOAST };
 
 #define POLL_SYNCED_MS 10000
 #define POLL_SYNCING_MS 2000
@@ -24,8 +24,10 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 #define NET_EVERY_POLLS 3
 #define INFO_EVERY_POLLS 6
 #define WATCHDOG_MS 6000
-#define MSG_MS 3000
+#define MSG_MS 6000
 #define NARROW_CONTENT_PX 820
+
+enum shield_state { SHIELD_IDLE, SHIELD_WAIT_LIST, SHIELD_WAIT_CREATE, SHIELD_DONE_CREATE };
 
 struct connection_options {
     const struct zw_options *launch;
@@ -58,10 +60,12 @@ struct app {
     uint64_t key;
     uint32_t send_key, receive_generation;
     bool blinking, have_key, running, need_wallet, was_online, bench_data, model_dirty, watchdog_armed;
+    enum shield_state shield_state;
     int polls;
     int64_t last_wallet_ns;
     uint64_t faucet_poll_until;
     int64_t faucet_start_total;
+    uint64_t toast_until;
     int frames;
     int exit_code;
 };
@@ -288,9 +292,20 @@ static void layout_wallet(struct app *a, int32_t w, int32_t h, float sc)
     if (a->model.node_blocks_open && zw_node_blocks_fit(&a->model, a->ui)) gui_ui_layout(a->ui, w, h);
 }
 
+static void show_lock_or(struct app *a, const char *fallback)
+{
+    show_msg(a, (a->model.wallet.locked || zw_beta15_locked(&a->model, wall_s()))
+                ? "Unlock your wallet first." : fallback);
+}
+
 static void render(struct app *a)
 {
     drain_sse(a);
+    gui_ui_tick(a->ui);
+    if (a->ui->toast[0] && a->toast_until != a->ui->toast_until_ns) {
+        a->toast_until = a->ui->toast_until_ns;
+        gui_window_timer_set(a->win, T_TOAST, 3050, false);
+    }
     int32_t w, h;
     float sc;
     gui_window_size(a->win, &w, &h, &sc);
@@ -356,12 +371,12 @@ static void enqueue_all(struct app *a)
     a->last_wallet_ns = (int64_t)gui_now_ns();
 }
 
-static bool faucet_poll_active(const struct app *a)
+static inline bool faucet_poll_active(const struct app *a)
 {
     return a->faucet_poll_until && gui_now_ns() < a->faucet_poll_until;
 }
 
-static void faucet_poll_step(struct app *a)
+static inline void faucet_poll_step(struct app *a)
 {
     if (!faucet_poll_active(a)) return;
     if (a->faucet_start_total >= 0 && a->model.have_wallet &&
@@ -490,6 +505,7 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 static void wallet_handover(struct app *a)
 {
     if (a->model.menu >= ZW_MENU_UNLOCK) set_menu(a, ZW_MENU_NONE);
+    a->shield_state = SHIELD_IDLE;
     a->model.faucet_pending = false;
     a->model.faucet_status[0] = 0;
     zw_backup_reset(a);
@@ -851,6 +867,21 @@ static bool apply_result_and_handover(struct app *a, struct zw_result *r)
     return changed;
 }
 
+static inline void resume_home_shield(struct app *a, enum zw_query kind, bool ok)
+{
+    enum shield_state st = a->shield_state;
+    if (st != SHIELD_WAIT_LIST && st != SHIELD_WAIT_CREATE) return;
+    if (st == SHIELD_WAIT_LIST && kind != ZW_Q_BALANCES && kind != ZW_Q_RECEIVE) return;
+    if (st == SHIELD_WAIT_CREATE && kind != ZW_Q_CREATE_ADDRESS) return;
+    a->shield_state = st == SHIELD_WAIT_CREATE ? SHIELD_DONE_CREATE : SHIELD_IDLE;
+    if (ok) {
+        home_shield(a, NULL);
+        return;
+    }
+    a->shield_state = SHIELD_IDLE;
+    show_lock_or(a, "Could not prepare shielding.");
+}
+
 static void drain_result(struct app *a, struct zw_result *r)
 {
     if (drain_page_result(a, r)) return;
@@ -862,6 +893,7 @@ static void drain_result(struct app *a, struct zw_result *r)
     if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
     bool changed = apply_result_and_handover(a, r);
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok, changed);
+    if (current && generation == a->model.generation) resume_home_shield(a, kind, ok);
     if (!current || !ok) return;
     resume_payment_uri(a);
     if (kind == ZW_Q_CREATE_ADDRESS && r->additional_private) page_poll(a);
@@ -1005,30 +1037,52 @@ static bool shield_snapshot(struct app *a)
     return list != NULL;
 }
 
+static bool start_create_address(struct app *a, bool additional)
+{
+    a->model.now_s = wall_s();
+    if (!zw_worker_create_address(a->worker, &a->model, additional)) return false;
+    if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
+    a->model.rcv.creating = true;
+    a->model.rcv.create_failed = false;
+    a->model_dirty = true;
+    return true;
+}
+
+static void home_shield_create(struct app *a, bool allow_create)
+{
+    a->model.rcv.transparent = false;
+    a->model.now_s = wall_s();
+    if (allow_create && zw_receive_can_create(&a->model) && start_create_address(a, false)) {
+        a->shield_state = SHIELD_WAIT_CREATE;
+        show_msg(a, "Creating a private address\xE2\x80\xA6");
+        return;
+    }
+    show_lock_or(a, "Could not prepare shielding.");
+}
+
 static void home_shield(struct app *a, const char *issued)
 {
+    enum shield_state prev = a->shield_state;
+    a->shield_state = SHIELD_IDLE;
     (void)shield_snapshot(a);
     struct zw_send_env env = send_env(a);
-    switch (zw_send_home_shield(a->model.send, &env, issued)) {
-    case ZW_SHIELD_UNAVAILABLE:
-        show_msg(a, "Sapling deposits are unavailable here on Ironwood testnet.");
-        break;
-    case ZW_SHIELD_READ:
-        enqueue(a, ZW_Q_BALANCES);
-        show_msg(a, "Loading your shielded addresses. Try shielding again in a moment.");
-        break;
-    case ZW_SHIELD_WAIT:
-        show_msg(a, "ZClassic is still getting ready. Try shielding again in a moment.");
-        break;
-    case ZW_SHIELD_CREATE:
-        show_msg(a, "Shielding needs a Sapling address in the wallet.");
-        break;
-    case ZW_SHIELD_BUSY:
-        show_msg(a, "Finish or clear your existing payment before preparing a shielding draft.");
-        break;
-    default:
-        set_screen(a, ZW_SCREEN_SEND);
-        break;
+    enum zw_shield_choice c = zw_send_home_shield(a->model.send, &env, issued);
+    if (c == ZW_SHIELD_CREATE && !issued && a->model.rcv.lookup_done &&
+        zw_addr_check(a->model.rcv.listed_z) == ZW_AT_SAPLING)
+        c = zw_send_home_shield(a->model.send, &env, a->model.rcv.listed_z);
+    if (c == ZW_SHIELD_READ || (c == ZW_SHIELD_CREATE && !a->model.rcv.lookup_done)) {
+        a->shield_state = SHIELD_WAIT_LIST;
+        if (c == ZW_SHIELD_READ) enqueue(a, ZW_Q_BALANCES);
+        zw_q_receive_poll(a->worker, &a->model);
+        show_msg(a, "Preparing shielding\xE2\x80\xA6");
+        return;
+    }
+    switch (c) {
+    case ZW_SHIELD_UNAVAILABLE: show_msg(a, "Sapling deposits are unavailable on Ironwood."); break;
+    case ZW_SHIELD_WAIT: show_msg(a, "ZClassic is still getting ready. Try again in a moment."); break;
+    case ZW_SHIELD_CREATE: home_shield_create(a, prev != SHIELD_DONE_CREATE); break;
+    case ZW_SHIELD_BUSY: show_msg(a, "Finish or clear your current payment first."); break;
+    default: set_screen(a, ZW_SCREEN_SEND); break;
     }
 }
 
@@ -1048,9 +1102,10 @@ static void set_screen(struct app *a, size_t s)
     if (s >= ZW_SCREEN_COUNT || s == a->screen) return;
     if (!zw_optional_screen_available(&a->model, s)) return;
     if (s == ZW_SCREEN_ADVANCED && a->model.conn != ZW_CONN_ONLINE) { /* the rail check snaps back */
-        show_msg(a, "Advanced (node stats) opens once you're connected to a node.");
+        show_msg(a, "Connect to a node to view Node stats.");
         return;
     }
+    a->shield_state = SHIELD_IDLE;
     if (a->screen == ZW_SCREEN_ADVANCED) close_node_views(a);
     if (a->screen == ZW_SCREEN_SEND) zw_send_cancel_review(a->model.send, a->ui);
     if (a->screen == ZW_SCREEN_ACTIVITY) zw_activity_search_close(&a->model, a->ui);
@@ -1065,6 +1120,8 @@ static void set_screen(struct app *a, size_t s)
  * the Send page asks first (a second close closes). */
 static bool close_guarded(struct app *a)
 {
+    set_menu(a, ZW_MENU_NONE);
+    zw_backup_reset(a);
     struct zw_send_env env = send_env(a);
     if (!zw_send_close_requested(a->model.send, &env)) return false;
     set_screen(a, ZW_SCREEN_SEND);
@@ -1082,6 +1139,7 @@ static void refresh_now(struct app *a)
     a->phrase.wait_balances = true;
     cancel_export(a);
     a->model.generation++;
+    a->shield_state = SHIELD_IDLE;
     if (a->model.faucet_pending) {
         a->model.faucet_pending = false;
         a->model.faucet_status[0] = 0;
@@ -1332,16 +1390,21 @@ static void start_export(struct app *a)
         show_msg(a, "Could not start transaction export.");
     } else {
         a->model.exporting = true;
-        show_msg(a, "Reading transaction history. Use File to cancel export.");
+        show_msg(a, "Reading transaction history. Open More to cancel export.");
     }
 }
 
-static void open_address_book(struct app *a)
+static void open_send_ready(struct app *a)
 {
     set_menu(a, ZW_MENU_NONE);
     set_screen(a, ZW_SCREEN_SEND);
     a->have_key = false;
     render(a);
+}
+
+static void open_address_book(struct app *a)
+{
+    open_send_ready(a);
     send_action(a, "send.book.1");
 }
 
@@ -1449,15 +1512,15 @@ static bool zw_backup_file_submit(struct app *a, const char *path)
 {
     const char *dest = a->model.profile == ZW_PROFILE_ZCLASSICD ? zw_backup_leaf(path) : path;
     if (!dest || !*dest) return false;
-    struct json_value args = {0};
-    struct json_value item = {0};
-    json_set_array(&args);
-    json_set_str(&item, dest);
+    char copy[ZW_PATH];
+    zw_copy(copy, sizeof(copy), dest);
+    const struct json_value item = {.type = JSON_STR, .val.s = copy};
     char params[ZW_PASS_PARAMS_CAP];
-    size_t len = json_get_str(&item) && json_push_back(&args, &item) ? json_write(&args, params, sizeof(params)) : 0;
-    json_free(&item);
-    json_free(&args);
-    if (!len || len >= sizeof(params)) return false;
+    params[0] = '[';
+    size_t len = json_write(&item, params + 1, sizeof(params) - 2);
+    if (!len || len + 2 >= sizeof(params)) return false;
+    params[1 + len] = ']';
+    params[2 + len] = 0;
     zw_copy(a->phrase.file_message, sizeof(a->phrase.file_message), "Creating wallet backup...");
     zw_backup_queue(a, ZW_BACKUP_FILE, params);
     return true;
@@ -1610,10 +1673,7 @@ static void book_fill_send(struct app *a, const char *addr)
 {
     struct zw_send_env env;
     if (!a->model.send || a->model.requested == ZW_PROFILE_RELEASE2) return;
-    set_menu(a, ZW_MENU_NONE);
-    set_screen(a, ZW_SCREEN_SEND);
-    a->have_key = false;
-    render(a);
+    open_send_ready(a);
     env = send_env(a);
     zw_send_sync(a->model.send, &env);
     gui_ui_input_set(a->ui, zw_send_addr_ids[0], addr);
@@ -1653,7 +1713,7 @@ static bool dispatch_menu(struct app *a, const char *name)
     case SHORTCUTS: set_menu(a, ZW_MENU_SHORTCUTS); break;
     case CLOSE: case EMPTY: set_menu(a, ZW_MENU_NONE); break;
     case URI: open_uri(a); break;
-    case EXIT: zw_backup_reset(a); a->running = false; break;
+    case EXIT: a->running = close_guarded(a); break;
     case ABOUT: a->model.about_open = true; set_menu(a, ZW_MENU_NONE); break;
     case ABOUT_CLOSE: a->model.about_open = false; a->model_dirty = true; break;
     case BOOK: open_address_book(a); break;
@@ -1665,13 +1725,14 @@ static bool dispatch_menu(struct app *a, const char *name)
     return true;
 }
 
-static bool connection_from_card(const struct app *a, const char *action)
+static inline bool connection_from_card(const struct app *a, const char *action)
 {
+    if (gui_tree_find(a->tree, "c_local") >= 0 && !strcmp(action, "connection.local")) return true;
     if (gui_tree_find(a->tree, "c_return") < 0) return false;
     return !strcmp(action, "connection.switch") || !strcmp(action, "connection.return");
 }
 
-static void toggle_testnet_connection(struct app *a)
+static inline void toggle_testnet_connection(struct app *a)
 {
     bool on_testnet = a->model.requested != ZW_PROFILE_RELEASE2 &&
                       !zw_ironwood_network_name(&a->model) &&
@@ -1730,7 +1791,10 @@ static bool receive_switch_ready(const struct app *a, bool transparent)
 static void receive_mode(struct app *a, bool transparent)
 {
     if (!receive_switch_ready(a, transparent) || a->model.rcv.creating) return;
-    if (transparent && !zw_receive_can_issue(&a->model)) return;
+    if (transparent && !zw_receive_can_issue(&a->model)) {
+        show_lock_or(a, "Connect to your node first.");
+        return;
+    }
     a->model.rcv.transparent = transparent;
     a->model.rcv.create_failed = false;
     a->model.rcv.revision++;
@@ -1747,13 +1811,7 @@ static void create_receive_address(struct app *a, const char *name)
             gui_tree_find(a->tree, "r_add_private") < 0) return;
     } else if (strcmp(name, a->model.rcv.transparent ? "receive.create_public" : "receive.create") ||
                gui_tree_find(a->tree, "r_create") < 0) return;
-    a->model.now_s = wall_s();
-    if (zw_worker_create_address(a->worker, &a->model, additional)) {
-        if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
-        a->model.rcv.creating = true;
-        a->model.rcv.create_failed = false;
-        a->model_dirty = true;
-    }
+    (void)start_create_address(a, additional);
 }
 
 static void receive_action(struct app *a, const struct gui_action *action)
@@ -1981,7 +2039,9 @@ static bool lookup_enter(const struct app *a, const struct gui_event *ev)
 static void zw_backup_paste(struct app *a)
 {
     const char *id = a->ui->focus;
-    struct gui_input_state *in = gui_ui_input_find(a->ui, id, false, 0);
+    int at = gui_tree_find(a->tree, id);
+    struct gui_input_state *in = at >= 0 && a->tree->nodes[at].kind == GUI_INPUT
+        ? gui_ui_input_find(a->ui, id, true, (size_t)a->tree->nodes[at].max_bytes) : NULL;
     if (!in || in->cap >= ZW_PHRASE_CAP) return;
     char clip[ZW_PHRASE_CAP + 4], text[ZW_PHRASE_CAP];
     size_t n = gui_clipboard_get_text(a->win, clip, sizeof(clip));
@@ -2049,6 +2109,7 @@ static void on_timer(struct app *a, uint32_t id)
     case T_BLINK: gui_ui_blink(a->ui); break;
     case T_MSG: zw_status_message(&a->model, ""); a->model_dirty = true; break;
     case T_WATCHDOG: watchdog_fired(a); break;
+    case T_TOAST: gui_ui_tick(a->ui); break;
     case T_SHOT:
         write_shot(a, a->o->shot);
         if (a->o->exit_after_shot || a->exit_code) a->running = false;
@@ -2069,8 +2130,6 @@ static void handle_event(struct app *a, const struct gui_event *ev)
     struct gui_action act;
     switch (ev->type) {
     case GUI_EV_CLOSE:
-        if (a->model.menu >= ZW_MENU_UNLOCK) set_menu(a, ZW_MENU_NONE);
-        zw_backup_reset(a);
         a->running = close_guarded(a);
         return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
@@ -2249,7 +2308,7 @@ static void release_session(struct app *a)
     zw_model_free(&a->model);
 }
 
-static const struct zw_options *connection_options_for(const struct connection_options *c,
+static inline const struct zw_options *connection_options_for(const struct connection_options *c,
                                                        enum zw_connection_choice choice)
 {
     switch (choice) {
@@ -2298,6 +2357,7 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     gui_window_timer_cancel(a->win, T_WATCHDOG);
     gui_window_timer_cancel(a->win, T_MSG);
     gui_window_timer_cancel(a->win, T_BLINK);
+    gui_window_timer_cancel(a->win, T_TOAST);
     bool was_exporting = a->model.exporting;
     release_session(a); /* cancel and join before the new worker receives its first request */
     *a = *next;

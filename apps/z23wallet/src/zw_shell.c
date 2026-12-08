@@ -205,7 +205,7 @@ static bool connection_away(const struct zw_model *m)
            m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET;
 }
 
-static void connection_status(struct gui_tree *t, const struct zw_model *m)
+static inline void connection_status(struct gui_tree *t, const struct zw_model *m)
 {
     zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 0);
     gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
@@ -219,14 +219,10 @@ static void connection_network(struct gui_tree *t, const struct zw_model *m)
     bool away = connection_away(m);
     gui_box(t, NULL, GUI_COL, GS_BODY);
     gui_attr(t, GUI_A_GAP, 8);
-    if (away) {
-        if (alternate)
-            zw_button_height(t, "connection_switch", GS_BUTTON_PRIMARY, "Return to launch settings",
-                             "connection.switch", 40);
-        else
-            zw_button_height(t, "connection_return", GS_BUTTON_PRIMARY, "Return to launch settings",
-                             "connection.return", 40);
-    }
+    if (away)
+        zw_button_height(t, alternate ? "connection_switch" : "connection_return",
+                         GS_BUTTON_PRIMARY, "Return to launch settings",
+                         alternate ? "connection.switch" : "connection.return", 40);
     if (!local)
         zw_button_height(t, "connection_local", away ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY,
                          "Use local zclassicd wallet", "connection.local", 40);
@@ -242,12 +238,20 @@ static void connection_lab(struct gui_tree *t, const struct zw_model *m)
     zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 6);
     gui_text(t, NULL, GS_BACKUP_CAPTION, "Developer lab (read-only)");
     zw_text_wrap(t, "connection_info", GS_BACKUP_MUTED,
-                 "Ironwood testnet needs a separate local Ironwood node running on 127.0.0.1:28123. "
-                 "Sending and Sapling migration are unavailable.");
+                 "Requires a local Ironwood node on 127.0.0.1:28123 (read-only; sending unavailable).");
     if (m->connection_choice != ZW_CONNECTION_ALTERNATE)
         zw_button_height(t, "connection_switch", release2 ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY,
                          release2 ? "Find a local node automatically" : "Try Ironwood testnet (local port 28123)",
                          "connection.switch", 40);
+    gui_end(t);
+}
+
+static void dialog_ok_row(struct gui_tree *t, const char *id, const char *label, const char *action, enum gui_style st)
+{
+    gui_box(t, NULL, GUI_ROW, GS_BODY);
+    gui_spacer(t, 1);
+    gui_button(t, id, st, label, action);
+    if (st == GS_BUTTON_PRIMARY) gui_flag(t, GUI_F_DEFAULT);
     gui_end(t);
 }
 
@@ -286,16 +290,15 @@ static void shortcuts_dialog(struct gui_tree *t)
 {
     gui_dialog_open(t, "shortcuts", "Keyboard shortcuts", "menu.close", 500);
     static const struct { const char *title, *keys; } groups[] = {
-        { "Navigation", "Ctrl+1 to Ctrl+4   Home, Send, Receive, Activity\n"
-                        "Ctrl+5   Node   |   Ctrl+8   Backup\n"
+        { "Navigation", "Ctrl+1-4   Home, Send, Receive, Activity\n"
+                        "Ctrl+5   Node  |  Ctrl+8   Backup\n"
                         "Alt+F / E / H   Open menu popups" },
-        { "Actions", "F5 / Ctrl+R   Refresh\n"
-                     "Ctrl+F   Find in Activity   |   Ctrl+E   Export CSV\n"
-                     "Ctrl+L   Latest blocks and lookup\n"
+        { "Actions", "F5 / Ctrl+R   Refresh  |  Ctrl+F   Find\n"
+                     "Ctrl+E   Export CSV  |  Ctrl+L   Blocks\n"
                      "More > Recovery phrase" },
-        { "Copy & Edit", "Ctrl+C   Copy selected address, name target, ID, or text\n"
+        { "Copy & Edit", "Ctrl+C   Copy selected item or text\n"
                          "Ctrl+Shift+C   Copy address on Receive\n"
-                         "Ctrl+Backspace / Ctrl+Delete   Delete a word\nEsc   Close or clear" },
+                         "Ctrl+Backspace / Delete   Delete word\nEsc   Close or clear" },
     };
     for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
         zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 4);
@@ -303,11 +306,7 @@ static void shortcuts_dialog(struct gui_tree *t)
         zw_text_wrap(t, NULL, GS_BACKUP_MUTED, groups[i].keys);
         gui_end(t);
     }
-    gui_box(t, NULL, GUI_ROW, GS_BODY);
-    gui_spacer(t, 1);
-    gui_button(t, "shortcuts_ok", GS_BUTTON_PRIMARY, "OK", "menu.close");
-    gui_flag(t, GUI_F_DEFAULT);
-    gui_end(t);
+    dialog_ok_row(t, "shortcuts_ok", "OK", "menu.close", GS_BUTTON_PRIMARY);
     gui_end(t);
 }
 
@@ -316,22 +315,41 @@ static void menu_open(struct gui_tree *t, const char *id)
     gui_dialog(t, id, "", "menu.close");
 }
 
-static void menu_more(struct gui_tree *t, const struct zw_model *m, size_t screen)
+static void menu_file_items(struct gui_tree *t, const struct zw_model *m)
 {
-    menu_open(t, "menu_more_pop");
     gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
-    gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
-                  "menu.export", zw_model_can_export(m));
     gui_menu_item(t, "mf_phrase", "Recovery phrase\xE2\x80\xA6", "menu.phrase",
                   m->conn == ZW_CONN_ONLINE && m->requested != ZW_PROFILE_RELEASE2);
+    gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
+                  "menu.export", zw_model_can_export(m));
     zw_lock_menu(t, m);
+}
+
+static void menu_edit_items(struct gui_tree *t, const struct zw_model *m, size_t screen, bool full)
+{
     if (screen == ZW_SCREEN_ACTIVITY)
         gui_menu_item(t, "me_find", "Find in Activity", "activity.find", true);
+    if (full) {
+        gui_menu_item(t, "me_book", "Address book", "menu.book", true);
+        gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
+    }
     if (m->send && m->owner_interactive)
         gui_menu_item(t, "me_fees", m->send->form.explicit_fee ? "Use default network fee" : "Allow custom fees",
                       "menu.customfees", true);
-    gui_menu_item(t, "mh_shortcuts", "Keyboard shortcuts", "help.shortcuts", true);
+}
+
+static void menu_help_items(struct gui_tree *t)
+{
     gui_menu_item(t, "mh_about", "About", "help.about", true);
+    gui_menu_item(t, "mh_shortcuts", "Keyboard shortcuts", "help.shortcuts", true);
+}
+
+static void menu_more(struct gui_tree *t, const struct zw_model *m, size_t screen)
+{
+    menu_open(t, "menu_more_pop");
+    menu_file_items(t, m);
+    menu_edit_items(t, m, screen, false);
+    menu_help_items(t);
     gui_menu_item(t, "mf_exit", "Exit", "app.exit", true);
     gui_end(t);
 }
@@ -339,12 +357,7 @@ static void menu_more(struct gui_tree *t, const struct zw_model *m, size_t scree
 static void menu_file(struct gui_tree *t, const struct zw_model *m)
 {
     menu_open(t, "menu_file_pop");
-    gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
-    gui_menu_item(t, "mf_phrase", "Recovery phrase\xE2\x80\xA6", "menu.phrase",
-                  m->conn == ZW_CONN_ONLINE && m->requested != ZW_PROFILE_RELEASE2);
-    gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
-                  "menu.export", zw_model_can_export(m));
-    zw_lock_menu(t, m);
+    menu_file_items(t, m);
     gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
     gui_menu_item(t, "mf_exit", "Exit", "app.exit", true);
     gui_end(t);
@@ -379,8 +392,7 @@ static void book_list(struct gui_tree *t, const struct zw_model *m)
     if (n > 8) n = 8;
     if (!n) {
         zw_text_wrap(t, "book_empty", GS_MUTED,
-                     "No addresses with balance yet. Open Receive to view or create a receiving address.");
-        gui_button(t, "book_open_receive", GS_BUTTON_SECONDARY, "Open Receive", "nav.receive");
+                     "No funded addresses yet. Open Receive to view or create one.");
         return;
     }
     gui_box(t, "book_rows", GUI_COL, GS_BODY);
@@ -391,7 +403,7 @@ static void book_list(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
-static void book_footer(struct gui_tree *t)
+static inline void book_footer(struct gui_tree *t)
 {
     gui_box(t, "book_footer", GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GAP, 8);
@@ -417,21 +429,14 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
     case ZW_MENU_FILE: menu_file(t, m); break;
     case ZW_MENU_EDIT:
         menu_open(t, "menu_edit_pop");
-        if (screen == ZW_SCREEN_ACTIVITY)
-            gui_menu_item(t, "me_find", "Find in Activity", "activity.find", true);
-        gui_menu_item(t, "me_book", "Address book", "menu.book", true);
-        gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
-        if (m->send && m->owner_interactive)
-            gui_menu_item(t, "me_fees", m->send->form.explicit_fee ? "Use default network fee" : "Allow custom fees",
-                          "menu.customfees", true);
+        menu_edit_items(t, m, screen, true);
         gui_end(t);
         break;
     case ZW_MENU_MORE: menu_more(t, m, screen); break;
     case ZW_MENU_CONNECTION: connection_dialog(t, m); break;
     case ZW_MENU_HELP:
         menu_open(t, "menu_help_pop");
-        gui_menu_item(t, "mh_about", "About", "help.about", true);
-        gui_menu_item(t, "mh_shortcuts", "Keyboard shortcuts", "help.shortcuts", true);
+        menu_help_items(t);
         gui_end(t);
         break;
     case ZW_MENU_SHORTCUTS: shortcuts_dialog(t); break;
@@ -451,7 +456,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
     }
 }
 
-static bool public_testnet_mode(const struct zw_model *m)
+static inline bool public_testnet_mode(const struct zw_model *m)
 {
     if (m->requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(m)) return false;
     return m->requested == ZW_PROFILE_TESTNET || zw_test_coin_units(m);
@@ -468,11 +473,7 @@ static void about_dialog(struct gui_tree *t, const struct zw_model *m)
     gui_text_bind(t, "about_version", GS_MUTED, "about.version");
     gui_text_bind(t, "about_node", GS_MUTED, "about.node");
     gui_end(t);
-    gui_box(t, "about_btns", GUI_ROW, GS_BODY);
-    gui_spacer(t, 1);
-    gui_button(t, "about_ok", GS_BUTTON_PRIMARY, "OK", "about.close");
-    gui_flag(t, GUI_F_DEFAULT);
-    gui_end(t);
+    dialog_ok_row(t, "about_ok", "OK", "about.close", GS_BUTTON_PRIMARY);
     gui_end(t);
 }
 
@@ -574,8 +575,13 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     gui_attr(t, GUI_A_GAP, 8);
     zw_fixed_spacer(t, GUI_A_W, 2);
-    if (m->msg[0]) gui_text_bind(t, "status_msg", GS_STATUS_MSG, "status.msg");
-    gui_spacer(t, 1);
+    if (m->msg[0]) {
+        gui_text_bind(t, "status_msg", GS_STATUS_MSG, "status.msg");
+        gui_flag(t, GUI_F_ELLIPSIS);
+        gui_attr(t, GUI_A_GROW, 1);
+    } else {
+        gui_spacer(t, 1);
+    }
     if (m->requested == ZW_PROFILE_RELEASE2)
         gui_text(t, "status_release2", GS_STATUS_LABEL, "Selected: Ironwood testnet (read-only)");
     gui_text_bind(t, "status_label", GS_STATUS_LABEL, "status.label");
@@ -587,13 +593,12 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
-static void testnet_banner(struct gui_tree *t)
+static inline void testnet_banner(struct gui_tree *t)
 {
     zw_box_inset(t, "testnet_banner", GUI_ROW, GS_BANNER_SYNCING, 10, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     zw_text_wrap(t, "testnet_banner_text", GS_BANNER_SYNCING,
-                 "TESTNET WARNING \xE2\x80\x94 You are on public testnet (ZCT). "
-                 "Test coins have NO real value.");
+                 "TESTNET WARNING \xE2\x80\x94 Public testnet (ZCT). Test coins have NO real value.");
     gui_attr(t, GUI_A_GROW, 1);
     zw_button_height(t, "testnet_switch", GS_BUTTON_SECONDARY,
                      "Back to Mainnet", "connection.toggle", 32);

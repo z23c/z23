@@ -152,6 +152,7 @@ static void zw_backup_quiz(struct gui_tree *t, const struct zw_phrase_view *p)
         zw_backup_field(t);
     }
     gui_button(t, "backup_check", GS_BACKUP_BTN, "Check", "phrase.check");
+    gui_flag(t, GUI_F_DEFAULT);
     gui_spacer(t, 1);
     gui_end(t);
     if (p->check_error) zw_text_wrap(t, "backup_check_error", GS_BACKUP_WARN, p->check_error);

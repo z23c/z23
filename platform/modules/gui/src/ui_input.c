@@ -101,20 +101,24 @@ size_t gui_ui_take_dirty(struct gui_ui *ui, struct gui_rect *out, size_t cap)
     return n;
 }
 
+static void toast_mark_dirty(struct gui_ui *ui)
+{
+    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, dirty_clamp((int64_t)ui->h - gui_px(ui, 110)),
+                                            dirty_clamp((int64_t)ui->w - ui->w / 3), gui_px(ui, 110) });
+}
+
 void gui_ui_toast(struct gui_ui *ui, const char *utf8, uint32_t ms)
 {
     snprintf(ui->toast, sizeof(ui->toast), "%s", utf8 ? utf8 : "");
     ui->toast_until_ns = gui_now_ns() + (uint64_t)ms * 1000000ull;
-    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, dirty_clamp((int64_t)ui->h - gui_px(ui, 110)), dirty_clamp((int64_t)ui->w - ui->w / 3),
-                                            gui_px(ui, 110) });
+    toast_mark_dirty(ui);
 }
 
 bool gui_ui_tick(struct gui_ui *ui)
 {
     if (!ui->toast[0] || gui_now_ns() < ui->toast_until_ns) return false;
     ui->toast[0] = 0;
-    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, dirty_clamp((int64_t)ui->h - gui_px(ui, 110)), dirty_clamp((int64_t)ui->w - ui->w / 3),
-                                            gui_px(ui, 110) });
+    toast_mark_dirty(ui);
     return true;
 }
 

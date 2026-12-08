@@ -157,8 +157,7 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 {
     zw_box_inset(t, "h_faucet_card", GUI_COL, GS_CARD_AMBER, 12, 8);
-    zw_text_wrap(t, "h_faucet_title", GS_AMBER_TEXT,
-                 "Public testnet faucet \xE2\x80\x94 free ZCT (no real value)");
+    zw_text_wrap(t, "h_faucet_title", GS_AMBER_TEXT, "Public testnet faucet (free ZCT)");
     gui_box(t, "h_faucet_row", GUI_ROW, GS_AMBER_TEXT);
     gui_attr(t, GUI_A_GAP, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
@@ -174,9 +173,12 @@ static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 
 static void summary(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_box(t, "h_summary", GUI_COL, GS_PAGE);
-    if (!m->narrow) gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_GAP, 12);
+    if (!m->narrow) {
+        zw_scroll_column(t, "h_summary", GS_PAGE, 12);
+    } else {
+        gui_box(t, "h_summary", GUI_COL, GS_PAGE);
+        gui_attr(t, GUI_A_GAP, 12);
+    }
     hero(t, m);
     if (m->requested != ZW_PROFILE_RELEASE2) quick_actions(t, m);
     if (zw_faucet_visible(m)) zw_faucet_button(t, m);
@@ -201,10 +203,8 @@ static void balances(struct gui_tree *t)
 {
     static const struct gui_column cols[2] = { { "Address", 0, false, false },
                                                { "Amount", GUI_COL_FIT, true, false } };
-    gui_box(t, "h_addrs", GUI_COL, GS_CARD);
+    zw_box_inset(t, "h_addrs", GUI_COL, GS_CARD, 16, 8);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 8);
     gui_text(t, "h_addrs_title", GS_BACKUP_CAPTION, "Address Balances");
     gui_table(t, "h_balances", "home.balances", cols, 2);
     gui_attr(t, GUI_A_GROW, 1);
@@ -217,6 +217,7 @@ void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m)
     gui_box(t, "h_groups", m->narrow ? GUI_COL : GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_GAP, 16);
+    if (m->narrow) gui_flag(t, GUI_F_SCROLL_Y);
     summary(t, m);
     balances(t);
     gui_end(t);

@@ -516,7 +516,13 @@ static void memo_reply(struct zw_send *s, const struct zw_send_env *env, struct 
     if (zw_addr_is_z(s->form.from)) zw_copy(reply, sizeof(reply), s->form.from);
     for (size_t i = 0; !reply[0] && env->m->bal && i < env->m->bal->n; i++)
         if (env->m->bal->rows[i].kind == ZW_ADDR_SAPLING) zw_copy(reply, sizeof(reply), env->m->bal->rows[i].addr);
-    if (!reply[0] || !gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return;
+    if (!reply[0] && zw_addr_is_z(env->m->rcv.listed_z))
+        zw_copy(reply, sizeof(reply), env->m->rcv.listed_z);
+    if (!reply[0]) {
+        say(out, "No private reply address yet.", 6000);
+        return;
+    }
+    if (!gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return;
     size_t tl = strlen(text), rl = strlen(reply);
     if (tl >= rl && !strcmp(text + tl - rl, reply)) return;
     int n = snprintf(next, sizeof(next), "%s\nReply to:\n%s", text, reply);
@@ -1074,7 +1080,7 @@ static bool act_card(struct zw_send *s, const struct zw_send_env *env, enum send
 /* cancelButton: typed input asks first (default No); an empty form clears. */
 static void cancel(struct zw_send *s, const struct zw_send_env *env)
 {
-    if (s->form.to[0].addr[0] || s->form.to[0].amount[0]) {
+    if (has_recipients(s)) {
         ask_discard(s, env);
     } else {
         zw_send_clear_form(s, env->ui);
@@ -1083,10 +1089,10 @@ static void cancel(struct zw_send *s, const struct zw_send_env *env)
 
 /* A balance row the recipient box can take: present, checksum-valid, not the
  * pay-from address, and not the text already in the box. */
-static bool book_row_pays(const struct zw_bal_row *r, const char *from, const char *cur)
+static bool addr_can_pay(const char *addr, const char *from, const char *cur)
 {
-    return r->addr[0] && zw_addr_check(r->addr) != ZW_AT_INVALID &&
-           strcmp(r->addr, from) != 0 && strcmp(r->addr, cur) != 0;
+    return addr[0] && zw_addr_check(addr) != ZW_AT_INVALID &&
+           strcmp(addr, from) != 0 && strcmp(addr, cur) != 0;
 }
 
 /* The next balance row after cur. Text that is not one of those rows starts
@@ -1106,7 +1112,7 @@ static const char *book_pick(const struct zw_balances *bal, const char *from, co
     for (k = 0; k < n; k++) {
         at = begin + k;
         if (at >= n) at -= n;
-        if (book_row_pays(&bal->rows[at], from, cur)) return bal->rows[at].addr;
+        if (addr_can_pay(bal->rows[at].addr, from, cur)) return bal->rows[at].addr;
     }
     return NULL;
 }
@@ -1118,8 +1124,10 @@ static void act_book(struct zw_send *s, const struct zw_send_env *env, size_t i,
     const char *pick;
     if (i >= s->shown) return;
     pick = book_pick(bal, s->form.from, s->form.to[i].addr);
+    if (!pick && env->m && addr_can_pay(env->m->rcv.listed_z, s->form.from, s->form.to[i].addr))
+        pick = env->m->rcv.listed_z;
     if (!pick) {
-        say(out, "This wallet has no other address to pay.", 3000);
+        say(out, "This wallet has no other address to pay.", 6000);
         return;
     }
     gui_ui_input_set(env->ui, zw_send_addr_ids[i], pick);
