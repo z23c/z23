@@ -8,17 +8,68 @@
  * only after that announcement, then requires that the harness died of the
  * first signal, left no scratch behind and reaped its child.
  */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#else
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "install_selftest.h"
+
+#if defined(_WIN32)
+static void iss_win_refuse(const char *what)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "install_selftest: %s unavailable on Windows (errno=%d)\n",
+            what, errno);
+}
+#endif
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+__attribute__((unused)) static char *iss_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len = 0;
+    if (!templ) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return nullptr;
+    }
+    errno = EEXIST;
+    return nullptr;
+#else
+    return mkdtemp(templ);
+#endif
+}
 
 constexpr char ISF_HOLD_ENV[] = "Z23_INSTALL_SELFTEST_HOLD";
 constexpr char ISF_READY_ENV[] = "Z23_INSTALL_SELFTEST_READY_FD";
@@ -38,12 +89,13 @@ bool isf_hold_requested(void)
     return getenv(ISF_HOLD_ENV) != nullptr;
 }
 
+#if !defined(_WIN32)
 /* ---- the harness under test --------------------------------------------- */
 
 /* The held child: says it is running, then waits to be signalled. A
  * "stubborn" child ignores the signals the harness forwards, so only
  * SIGKILL ends it. */
-void isf_hold_child(const char *mode)
+[[noreturn]] static void isf_hold_child_impl(const char *mode)
 {
     const char *fd_text = getenv(ISF_READY_ENV);
     char line[32];
@@ -64,7 +116,7 @@ void isf_hold_child(const char *mode)
         pause();
 }
 
-int isf_hold_main(const char *self)
+static int isf_hold_main_impl(const char *self)
 {
     char *argv[] = {(char *)self, (char *)"--hold-child", (char *)getenv(ISF_HOLD_ENV), nullptr};
     struct isf_job job = {.path = self, .argv = argv};
@@ -159,7 +211,7 @@ static void isf_run_sigcase(const char *self, const char *scratch, const struct 
     isf_say("PASS %s", c->name);
 }
 
-int isf_signals_selftest(const char *self)
+static int isf_signals_selftest_impl(const char *self)
 {
     static const struct isf_sigcase cases[] = {
         {"SIGINT once reaches the child and removes scratch", "polite", SIGINT, 1},
@@ -169,11 +221,45 @@ int isf_signals_selftest(const char *self)
     const char *tmp = getenv("TMPDIR");
     char *scratch = isf_fmt("%s/z23-front-door-signals.XXXXXX", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp");
 
-    if (mkdtemp(scratch) == nullptr)
+    if (iss_mkdtemp(scratch) == nullptr)
         isf_die("mkdtemp failed: %s", strerror(errno));
     isf_set_root(scratch);
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         isf_run_sigcase(self, scratch, &cases[i]);
     isf_say("signal selftest PASS");
     return 0;
+}
+#endif
+
+[[noreturn]] void isf_hold_child(const char *mode)
+{
+#if defined(_WIN32)
+    (void)mode;
+    iss_win_refuse("isf_hold_child");
+    exit(1);
+#else
+    isf_hold_child_impl(mode);
+#endif
+}
+
+int isf_hold_main(const char *self)
+{
+#if defined(_WIN32)
+    (void)self;
+    iss_win_refuse("isf_hold_main");
+    return 1;
+#else
+    return isf_hold_main_impl(self);
+#endif
+}
+
+int isf_signals_selftest(const char *self)
+{
+#if defined(_WIN32)
+    (void)self;
+    iss_win_refuse("isf_signals_selftest");
+    return 1;
+#else
+    return isf_signals_selftest_impl(self);
+#endif
 }

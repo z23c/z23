@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Verify vendor locks reject a writable native ACL without repairing it. */
-#if defined(__MSYS__)
+#if defined(__MSYS__) && !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #include <windows.h>
 #include <aclapi.h>
@@ -95,10 +95,24 @@ static int vendor_lock_acl_test(int argc, char **argv)
 }
 #endif
 #include <stdio.h>
+#if defined(_WIN32)
+#include <errno.h>
+static void vla_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "vendor_lock_acl_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#endif
 int main(int argc, char **argv)
 {
-#if defined(__MSYS__)
+#if defined(__MSYS__) && !defined(_WIN32)
     return vendor_lock_acl_test(argc, argv);
+#elif defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    vla_win_refuse();
+    return 1;
 #else
     (void)argc;
     (void)argv;

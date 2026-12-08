@@ -9,8 +9,8 @@
  * the scratch root with signals blocked, restores the default disposition
  * and re-raises the signal. A further signal during the wait is absorbed.
  */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
-
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -22,21 +22,40 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#else
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#endif
 
 #include "install_selftest.h"
 
+#if defined(_WIN32)
+static void isf_win_refuse(const char *what)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "install_selftest: %s unavailable on Windows (errno=%d)\n",
+            what, errno);
+}
+#endif
+
+static char *isf_root;
+
+#if !defined(_WIN32)
 extern char **environ;
 
 constexpr long ISF_KILL_GRACE_MS = 5000;
 constexpr long ISF_TICK_MS = 1000;
 
 static volatile sig_atomic_t isf_sig;
-static char *isf_root;
 static sigset_t isf_orig_mask;
 static sigset_t isf_main_mask;
 static sigset_t isf_wait_mask;
 static const int isf_handled[] = {SIGINT, SIGTERM, SIGHUP};
 static bool isf_was_ignored[3];
+#endif
 
 /* ---- exits and messages ------------------------------------------------- */
 
@@ -85,6 +104,7 @@ void isf_die(const char *fmt, ...)
 
 /* ---- signals ------------------------------------------------------------ */
 
+#if !defined(_WIN32)
 static void isf_on_signal(int sig)
 {
     isf_sig = sig;
@@ -95,7 +115,7 @@ static void isf_on_child(int sig)
     (void)sig;
 }
 
-void isf_signals_init(void)
+static void isf_signals_init_impl(void)
 {
     struct sigaction act = {.sa_handler = isf_on_signal};
     sigset_t block;
@@ -154,7 +174,7 @@ static void isf_child_reset(bool all)
 }
 
 /* Lets a pending signal run the handler, then blocks again. */
-void isf_poll(void)
+static void isf_poll_impl(void)
 {
     sigprocmask(SIG_SETMASK, &isf_wait_mask, nullptr);
     sigprocmask(SIG_SETMASK, &isf_main_mask, nullptr);
@@ -170,14 +190,14 @@ static void isf_sleep_deliverable(long ms)
 }
 
 /* Sleeps up to `ms` with signals deliverable. */
-void isf_nap(long ms)
+static void isf_nap_impl(long ms)
 {
     isf_sleep_deliverable(ms);
     if (isf_sig != 0)
         isf_finish_signal((int)isf_sig);
 }
 
-long isf_now_ms(void)
+static long isf_now_ms_impl(void)
 {
     struct timespec ts;
 
@@ -186,7 +206,7 @@ long isf_now_ms(void)
 }
 
 /* Waits up to `timeout_ms` for `fd` to become readable. */
-bool isf_wait_readable(int fd, long timeout_ms)
+static bool isf_wait_readable_impl(int fd, long timeout_ms)
 {
     long end = isf_now_ms() + timeout_ms;
 
@@ -245,7 +265,7 @@ static void isf_child_redirect(int target, const char *path)
 
 /* Signals are blocked here, across fork, so no signal is lost between the
  * fork and the child's reset. */
-pid_t isf_spawn(const struct isf_job *job)
+static pid_t isf_spawn_impl(const struct isf_job *job)
 {
     pid_t pid = fork();
 
@@ -307,7 +327,7 @@ static long isf_wait_timeout(struct isf_wait *w)
 /* Waits for `pid` and returns its wait status. A signal received meanwhile
  * is forwarded to it; once it is reaped the harness cleans up and re-raises
  * that signal instead of returning. */
-int isf_wait_status(pid_t pid)
+static int isf_wait_status_impl(pid_t pid)
 {
     struct isf_wait w = {.pid = pid};
 
@@ -327,11 +347,95 @@ int isf_wait_status(pid_t pid)
 
 /* The exit status of the child, 128 + signal when it was killed, as a shell
  * reports it. */
-int isf_run(const struct isf_job *job)
+static int isf_run_impl(const struct isf_job *job)
 {
     int status = isf_wait_status(isf_spawn(job));
 
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+}
+#endif
+
+void isf_signals_init(void)
+{
+#if defined(_WIN32)
+    isf_win_refuse("isf_signals_init");
+#else
+    isf_signals_init_impl();
+#endif
+}
+
+void isf_poll(void)
+{
+#if defined(_WIN32)
+    isf_win_refuse("isf_poll");
+#else
+    isf_poll_impl();
+#endif
+}
+
+void isf_nap(long ms)
+{
+#if defined(_WIN32)
+    (void)ms;
+    isf_win_refuse("isf_nap");
+#else
+    isf_nap_impl(ms);
+#endif
+}
+
+long isf_now_ms(void)
+{
+#if defined(_WIN32)
+    isf_win_refuse("isf_now_ms");
+    return 0;
+#else
+    return isf_now_ms_impl();
+#endif
+}
+
+bool isf_wait_readable(int fd, long timeout_ms)
+{
+#if defined(_WIN32)
+    (void)fd;
+    (void)timeout_ms;
+    isf_win_refuse("isf_wait_readable");
+    return false;
+#else
+    return isf_wait_readable_impl(fd, timeout_ms);
+#endif
+}
+
+pid_t isf_spawn(const struct isf_job *job)
+{
+#if defined(_WIN32)
+    (void)job;
+    isf_win_refuse("isf_spawn");
+    return (pid_t)-1;
+#else
+    return isf_spawn_impl(job);
+#endif
+}
+
+int isf_wait_status(pid_t pid)
+{
+#if defined(_WIN32)
+    (void)pid;
+    isf_win_refuse("isf_wait_status");
+    return -1;
+#else
+    return isf_wait_status_impl(pid);
+#endif
+}
+
+int isf_run(const struct isf_job *job)
+{
+#if defined(_WIN32)
+    (void)job;
+    isf_win_refuse("isf_run");
+    return 1;
+#else
+    return isf_run_impl(job);
+#endif
 }

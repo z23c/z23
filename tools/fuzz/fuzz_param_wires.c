@@ -21,6 +21,7 @@
 #include "services/beta6_bootstrap.h"
 #include "util/sync.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,6 +31,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
 
 volatile sig_atomic_t g_shutdown_requested = 0;
 
@@ -112,10 +117,66 @@ static bool write_in(const char *dir, const char *name, uint64_t size,
     return write_marked(path, size, out);
 }
 
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *fpw_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len = 0;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
+
+static int fpw_mkdir(const char *path)
+{
+#if defined(_WIN32)
+    return _mkdir(path);
+#else
+    return mkdir(path, 0700);
+#endif
+}
+
+static int fpw_symlink(const char *target, const char *linkpath)
+{
+#if defined(_WIN32)
+    (void)target;
+    (void)linkpath;
+    errno = ENOSYS;
+    return -1;
+#else
+    return symlink(target, linkpath);
+#endif
+}
+
 static bool make_dir(const char *parent, const char *name, char *out, size_t cap)
 {
     snprintf(out, cap, "%s/%s", parent, name);
-    return mkdir(out, 0700) == 0;
+    return fpw_mkdir(out) == 0;
 }
 
 static bool build_snapshot_tree(void)
@@ -164,7 +225,7 @@ static void cleanup_fixture(void)
 static bool build_fixture(void)
 {
     snprintf(g_base, sizeof(g_base), "/tmp/zcl_fuzz_param_wires_XXXXXX");
-    if (!mkdtemp(g_base))
+    if (!fpw_mkdtemp(g_base))
         return false;
     atexit(cleanup_fixture);
     if (!make_dir(g_base, "rf", g_rf_dir, sizeof(g_rf_dir)) ||
@@ -173,7 +234,7 @@ static bool build_fixture(void)
     char link_path[256];
     snprintf(link_path, sizeof(link_path), "%s/link.bin", g_rf_dir);
     if (!write_in(g_rf_dir, "f.bin", FUZZ_PW_SPARSE_SIZE, &g_rf) ||
-        symlink("f.bin", link_path) != 0)
+        fpw_symlink("f.bin", link_path) != 0)
         return false;
     if (!write_in(g_params_dir, "sapling-output.params", FUZZ_PW_OUT_SIZE,
                   &g_params[0]) ||
