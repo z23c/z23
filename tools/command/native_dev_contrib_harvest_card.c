@@ -26,6 +26,7 @@ const char *zcl_harvest_signal_name(enum zcl_harvest_signal_kind kind)
     if (kind == ZCL_HARVEST_PORTABILITY_HYGIENE)
         return "ZCL_HARVEST_PORTABILITY_HYGIENE";
     if (kind == ZCL_HARVEST_COVERAGE_GAP) return "ZCL_HARVEST_COVERAGE_GAP";
+    if (kind == ZCL_HARVEST_PACKAGE_REPRO) return "ZCL_HARVEST_PACKAGE_REPRO";
     return "ZCL_HARVEST_COMPLEXITY_SPLIT";
 }
 
@@ -34,6 +35,7 @@ const char *zcl_harvest_signal_key(enum zcl_harvest_signal_kind kind)
     if (kind == ZCL_HARVEST_DOC_CLAIM_DRIFT) return "doc_claim_drift";
     if (kind == ZCL_HARVEST_PORTABILITY_HYGIENE) return "portability_hygiene";
     if (kind == ZCL_HARVEST_COVERAGE_GAP) return "coverage_gap";
+    if (kind == ZCL_HARVEST_PACKAGE_REPRO) return "package_repro";
     return "complexity_split";
 }
 
@@ -170,6 +172,19 @@ void zcl_hv_emit_posix(struct zcl_hv_acc *a, const char *path, const char *sym,
              "S", 15, 500, line, 1);
     if (!hv_focus(c.focus_range, sizeof c.focus_range, path, line, line)) return;
     snprintf(c.summary, sizeof c.summary, "Guard POSIX %s in %s", sym, path);
+    hv_finish(a, &c);
+}
+
+void zcl_hv_emit_repro(struct zcl_hv_acc *a, const char *path, const char *pkg)
+{
+    struct zcl_harvest_card c;
+    int n;
+    hv_stamp(&c, ZCL_HARVEST_PACKAGE_REPRO, path, pkg, "commons-packages",
+             "S", 20, 0, 0, 1);
+    if (!hv_focus(c.focus_range, sizeof c.focus_range, path, 1, 1)) return;
+    n = snprintf(c.summary, sizeof c.summary,
+                 "Reproduce Commons package %s (Tier-0 CPU, 0 AI tokens)", pkg);
+    if (n < 0 || (size_t)n >= sizeof c.summary) return;
     hv_finish(a, &c);
 }
 

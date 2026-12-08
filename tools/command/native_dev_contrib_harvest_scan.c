@@ -54,7 +54,7 @@ static int hv_span(const char *p, size_t *i)
     return 1;
 }
 
-static int hv_rel_safe(const char *p)
+int hv_rel_safe(const char *p)
 {
     size_t i = 0;
     if (!p || p[0] == '\0' || p[0] == '/' || p[0] == '\\') return 0;
@@ -267,6 +267,7 @@ size_t zcl_harvest_scan(const struct zcl_harvest_options *opts,
     }
     memset(cards, 0, sizeof(*cards) * a.cap);
     hv_walk(&a, "", 0);
+    zcl_hv_scan_repro(&a);
     zcl_hv_sort(a.cards, a.n);
     n = a.n;
     zcl_frame_free(&fr);

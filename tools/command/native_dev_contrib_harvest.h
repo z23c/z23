@@ -13,7 +13,8 @@ enum zcl_harvest_signal_kind {
     ZCL_HARVEST_COMPLEXITY_SPLIT = 0,
     ZCL_HARVEST_DOC_CLAIM_DRIFT,
     ZCL_HARVEST_PORTABILITY_HYGIENE,
-    ZCL_HARVEST_COVERAGE_GAP
+    ZCL_HARVEST_COVERAGE_GAP,
+    ZCL_HARVEST_PACKAGE_REPRO
 };
 
 /* fingerprint is lowercase hex SHA3-256 of
@@ -53,7 +54,7 @@ struct zcl_harvest_options {
 const char *zcl_harvest_signal_name(enum zcl_harvest_signal_kind kind);
 
 /* Short JSON token: complexity_split, doc_claim_drift, portability_hygiene,
- * coverage_gap. Unknown values return "coverage_gap". */
+ * coverage_gap, package_repro. Unknown values return "coverage_gap". */
 const char *zcl_harvest_signal_key(enum zcl_harvest_signal_kind kind);
 
 /* Writes at most max_cards cards, one per owned path, sorted by

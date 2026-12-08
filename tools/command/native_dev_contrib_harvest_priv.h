@@ -24,7 +24,10 @@ void zcl_hv_emit_doc(struct zcl_hv_acc *acc, const char *path, const char *sym,
                      const char *target, int line);
 void zcl_hv_emit_posix(struct zcl_hv_acc *acc, const char *path, const char *sym,
                        int line);
+void zcl_hv_emit_repro(struct zcl_hv_acc *acc, const char *path, const char *pkg);
+int hv_rel_safe(const char *p);
 int zcl_hv_target_exists(const struct zcl_hv_acc *acc, const char *rel);
+void zcl_hv_scan_repro(struct zcl_hv_acc *acc);
 void zcl_hv_scan_functions(struct zcl_hv_acc *acc, const char *path,
                            const char *text, size_t n);
 void zcl_hv_scan_posix(struct zcl_hv_acc *acc, const char *path,

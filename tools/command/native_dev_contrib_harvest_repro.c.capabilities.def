@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: read-only Commons package manifest scan. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_repro.c", CAP_FS_READ, "Lists contexts/commons/packages and opens only a real zcode-package.json; writes no files and spawns nothing")

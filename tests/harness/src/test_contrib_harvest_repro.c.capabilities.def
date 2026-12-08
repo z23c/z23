@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: isolated harvest fixture for Tier-0 CPU cards. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_harvest_repro.c", CAP_FS_READ|CAP_FS_WRITE, "Builds an isolated package manifest, refuses a symlink manifest, and checks feeder plus cpu-only policy ranking; writes only under the harness temp directory")

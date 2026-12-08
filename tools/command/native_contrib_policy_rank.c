@@ -75,7 +75,6 @@ static bool ps_job_take(const struct json_value *root,
     if (!ps_opt_u32(root, "land_bps", &land, 100000u)) return false;
     if (!ps_opt_u32(root, "est_tokens", &tokens, 500000u)) return false;
     if (!ps_opt_u32(root, "contention_bps", &cont, 30000u)) return false;
-    if (tokens == 0) return false;
     memcpy(job->card_id, id_s, strlen(id_s) + 1);
     job->area = (enum zcl_contrib_area)area;
     job->difficulty = (enum zcl_contrib_difficulty)diff;
@@ -83,6 +82,8 @@ static bool ps_job_take(const struct json_value *root,
     job->land_bps = land;
     job->est_tokens = tokens;
     job->contention_bps = cont;
+    /* Schema allows 0. A zero estimate is a Tier-0 pure-CPU job. */
+    if (tokens == 0) job->role_bit = ZCL_CONTRIB_ROLE_BUILD_VERIFY;
     return true;
 }
 
