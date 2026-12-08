@@ -1259,7 +1259,8 @@ ZCL_COMMAND_READY_READ(
     8192,
     "stopwatch,judge,cold,start,c3,ledger,evidence",
     "zcl.ops_stopwatch_judge.input.v1", "zcl.stopwatch_judge.v1",
-    "history,max_age_secs,expect_artifact_sha256,slo_ledger,now", "history",
+    "history,max_age_secs,expect_artifact_sha256,slo_ledger,max_peak_rss_bytes,now",
+    "history",
     "z23 ops stopwatch judge --history=$HOME/.local/state/"
     "zclassic23-c3-stopwatch/history.jsonl",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,

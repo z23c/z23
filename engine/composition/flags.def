@@ -2495,6 +2495,8 @@ Z23_FLAG("ZCL_STOPWATCH_JUDGE_ARGS", "make_var", "-", "-",
           "Flags for the stopwatch judge leaf in the c3 and netdisrupt report targets, e.g. --max_age_secs=3600; first use Makefile:auto")
 Z23_FLAG("ZCL_STOPWATCH_JUDGE_NOW", "env_build", "-", "-",
           "undocumented; first use tools/command/native_stopwatch_judge.c:auto")
+Z23_FLAG("ZCL_STOPWATCH_MAX_PEAK_RSS_BYTES", "env_build", "0", "-",
+          "Optional peak RSS cap in bytes enforced by ops stopwatch judge (0 disables); first use tools/command/native_stopwatch_judge.c:auto")
 Z23_FLAG("ZCL_STOPWATCH_ORACLE_LAG_BUDGET", "env_build", "2000", "-",
           "undocumented; first use tools/command/native_stopwatch_judge.c:auto")
 Z23_FLAG("ZCL_STOPWATCH_ORACLE_MAX_AGE_SECS", "env_build", "3600", "-",

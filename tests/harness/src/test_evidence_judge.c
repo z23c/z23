@@ -1113,6 +1113,90 @@ static int ejt_case_sw_oracle_path(void)
     return failures;
 }
 
+static int ejt_case_sw_peak_rss_budget(void)
+{
+    int failures = 0;
+    const int64_t budget = 1610612736LL; /* 1.5 GiB */
+    TEST("stopwatch: peak_rss_bytes budget enforces RSS_OVER_BUDGET and INCOMPLETE") {
+        char hist[PATH_MAX];
+        ejt_path(hist, sizeof(hist), "sw-rss-ok.jsonl");
+        ASSERT(ejt_write(hist,
+            "{\"ts\":2000000000,\"verdict\":\"pass\",\"final_network_tip\":3100000,"
+            "\"peak_rss_bytes\":1400000000}\n", "wb"));
+        struct zcl_stopwatch_judge_opts o = {
+            .history = hist, .max_age_secs = 86400,
+            .checkpoint_height = 3056758, .oracle_lag_budget = 2000,
+            .oracle_max_age_secs = 3600, .max_peak_rss_bytes = budget,
+            .now_unix = EJT_NOW,
+        };
+        ASSERT(zcl_stopwatch_judge(&o, &g_res));
+        ASSERT(ejt_is("PASS", 0) && ejt_has("last_run_verdict_pass_age_0s"));
+
+        ASSERT(ejt_write(hist,
+            "{\"ts\":2000000000,\"verdict\":\"pass\",\"final_network_tip\":3100000,"
+            "\"peak_rss_bytes\":1700000000}\n", "wb"));
+        ASSERT(zcl_stopwatch_judge(&o, &g_res));
+        ASSERT(ejt_is("RSS_OVER_BUDGET", 1) &&
+               ejt_has("peak_rss_1700000000_gt_budget_1610612736"));
+
+        ASSERT(ejt_write(hist,
+            "{\"ts\":2000000000,\"verdict\":\"pass\",\"final_network_tip\":3100000}\n",
+            "wb"));
+        ASSERT(zcl_stopwatch_judge(&o, &g_res));
+        ASSERT(ejt_is("INCOMPLETE", 1) &&
+               ejt_has("missing_or_invalid_peak_rss_bytes"));
+
+        ASSERT(ejt_write(hist,
+            "{\"ts\":2000000000,\"verdict\":\"pass\",\"final_network_tip\":3100000,"
+            "\"peak_rss_bytes\":1000,\"peak_rss_bytes\":2000}\n", "wb"));
+        ASSERT(zcl_stopwatch_judge(&o, &g_res));
+        ASSERT(ejt_is("STALE", 2) && ejt_has("ambiguous_last_row"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ejt_case_sw_peak_rss_handler(void)
+{
+    int failures = 0;
+    const int64_t budget = 1610612736LL; /* 1.5 GiB */
+    TEST("stopwatch: native handler honors max_peak_rss_bytes and refuses negative") {
+        char hist[PATH_MAX];
+        ejt_path(hist, sizeof(hist), "sw-rss-cmd.jsonl");
+        ASSERT(ejt_write(hist,
+            "{\"ts\":2000000000,\"verdict\":\"pass\",\"final_network_tip\":3100000,"
+            "\"peak_rss_bytes\":1700000000}\n", "wb"));
+        struct json_value input = {0};
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "history", hist));
+        ASSERT(json_push_kv_int(&input, "now", EJT_NOW));
+        ASSERT(json_push_kv_int(&input, "max_peak_rss_bytes", budget));
+        struct zcl_command_request req = {.input = &input};
+        struct zcl_command_reply reply;
+        zcl_native_handle_ops_stopwatch_judge(&req, &reply);
+        const struct json_value *v = json_get(&reply.data, "verdict");
+        bool over = v && v->type == JSON_STR &&
+                    strcmp(json_get_str(v), "RSS_OVER_BUDGET") == 0;
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+        ASSERT(over);
+
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "history", hist));
+        ASSERT(json_push_kv_int(&input, "now", EJT_NOW));
+        ASSERT(json_push_kv_int(&input, "max_peak_rss_bytes", -1));
+        req.input = &input;
+        zcl_native_handle_ops_stopwatch_judge(&req, &reply);
+        bool rejected = reply.exit_code == ZCL_COMMAND_EXIT_INVALID;
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+        ASSERT(rejected);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_evidence_judge(void);
 int test_evidence_judge(void)
 {
@@ -1132,6 +1216,8 @@ int test_evidence_judge(void)
     failures += ejt_case_sw_signed_age_boundaries();
     failures += ejt_case_sw_oracle_distance_boundaries();
     failures += ejt_case_sw_oracle_path();
+    failures += ejt_case_sw_peak_rss_budget();
+    failures += ejt_case_sw_peak_rss_handler();
     failures += ejt_case_sw_streaks();
     failures += ejt_case_sw_skip_classes();
     failures += ejt_case_soak_verdicts();

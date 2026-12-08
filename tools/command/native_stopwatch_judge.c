@@ -90,7 +90,8 @@ static enum sw_tail sw_last_row(const char *path, struct json_value *row)
 static bool sw_unambiguous(const struct json_value *row)
 {
     static const char *const fields[] = {
-        "ts", "verdict", "artifact_dir", "node_bin_sha256", "final_network_tip", "result_class"
+        "ts", "verdict", "artifact_dir", "node_bin_sha256",
+        "final_network_tip", "result_class", "peak_rss_bytes"
     };
     for (size_t j = 0; j < sizeof fields / sizeof fields[0]; j++) {
         unsigned count = 0;
@@ -287,6 +288,28 @@ static bool sw_gate_fixture(const struct zcl_stopwatch_judge_opts *o, int64_t no
     return true;
 }
 
+static bool sw_gate_rss(const struct zcl_stopwatch_judge_opts *o,
+                        const struct json_value *row, const char *artifact,
+                        struct zcl_judge_result *out)
+{
+    char reason[ZCL_JUDGE_REASON_MAX];
+    if (o->max_peak_rss_bytes <= 0)
+        return true;
+    const struct json_value *rss = json_get(row, "peak_rss_bytes");
+    if (!rss || rss->type != JSON_INT || rss->val.i <= 0) {
+        sw_emit(out, 1, "INCOMPLETE", "missing_or_invalid_peak_rss_bytes", "",
+                artifact);
+        return false;
+    }
+    if (rss->val.i > o->max_peak_rss_bytes) {
+        (void)snprintf(reason, sizeof(reason), "peak_rss_%lld_gt_budget_%lld",
+                       (long long)rss->val.i, (long long)o->max_peak_rss_bytes);
+        sw_emit(out, 1, "RSS_OVER_BUDGET", reason, "", artifact);
+        return false;
+    }
+    return true;
+}
+
 static void sw_judge_pass(const struct zcl_stopwatch_judge_opts *o, int64_t now,
                           int64_t age, const struct json_value *row, const char *artifact,
                           struct zcl_judge_result *out)
@@ -296,6 +319,8 @@ static void sw_judge_pass(const struct zcl_stopwatch_judge_opts *o, int64_t now,
     if (!sw_gate_fixture(o, now, row, artifact, &ledger, out))
         return;
     if (bound && !sw_qualify(o, row, artifact, out))
+        return;
+    if (!sw_gate_rss(o, row, artifact, out))
         return;
     (void)snprintf(reason, sizeof(reason), "last_run_verdict_pass_age_%llds",
                    (long long)age);
@@ -412,8 +437,13 @@ bool zcl_stopwatch_judge_defaults(struct zcl_stopwatch_judge_opts *opts,
     if (!sw_env("ZCL_STOPWATCH_CHECKPOINT_HEIGHT", getenv("ZCL_STOPWATCH_CHECKPOINT_HEIGHT"), &opts->checkpoint_height, err, err_cap) ||
         !sw_env("ZCL_STOPWATCH_ORACLE_LAG_BUDGET", getenv("ZCL_STOPWATCH_ORACLE_LAG_BUDGET"), &opts->oracle_lag_budget, err, err_cap) ||
         !sw_env("ZCL_STOPWATCH_ORACLE_MAX_AGE_SECS", getenv("ZCL_STOPWATCH_ORACLE_MAX_AGE_SECS"), &opts->oracle_max_age_secs, err, err_cap) ||
+        !sw_env("ZCL_STOPWATCH_MAX_PEAK_RSS_BYTES", getenv("ZCL_STOPWATCH_MAX_PEAK_RSS_BYTES"), &opts->max_peak_rss_bytes, err, err_cap) ||
         !sw_env("ZCL_STOPWATCH_JUDGE_NOW", getenv("ZCL_STOPWATCH_JUDGE_NOW"), &opts->now_unix, err, err_cap))
         return false;
+    if (opts->max_peak_rss_bytes < 0) {
+        (void)snprintf(err, err_cap, "ZCL_STOPWATCH_MAX_PEAK_RSS_BYTES must be non-negative");
+        return false;
+    }
     if (!ledger) {
         ledger = getenv("ZCL_STOPWATCH_SLO_LEDGER");
         if (ledger && !ledger[0]) ledger = NULL;

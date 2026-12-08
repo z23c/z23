@@ -63,6 +63,7 @@ struct zcl_stopwatch_judge_opts {
     int64_t checkpoint_height;   /* ZCL_STOPWATCH_CHECKPOINT_HEIGHT */
     int64_t oracle_lag_budget;   /* ZCL_STOPWATCH_ORACLE_LAG_BUDGET */
     int64_t oracle_max_age_secs; /* ZCL_STOPWATCH_ORACLE_MAX_AGE_SECS */
+    int64_t max_peak_rss_bytes;  /* 0 = disabled; else refuse peak_rss_bytes > cap */
     int64_t now_unix;            /* 0 = wall clock */
 };
 

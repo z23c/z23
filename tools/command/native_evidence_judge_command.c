@@ -155,14 +155,16 @@ void zcl_native_handle_ops_stopwatch_judge(
         return;
     }
     judge_set_int(request, "max_age_secs", &opts.max_age_secs);
+    judge_set_int(request, "max_peak_rss_bytes", &opts.max_peak_rss_bytes);
     judge_set_int(request, "now", &opts.now_unix);
     opts.history = history;
     opts.expect_sha256 = sha;
-    if (!history || opts.max_age_secs < 0 || (sha && !judge_sha_ok(sha))) {
+    if (!history || opts.max_age_secs < 0 || opts.max_peak_rss_bytes < 0 ||
+        (sha && !judge_sha_ok(sha))) {
         judge_invalid(reply,
-                      "history is required, max_age_secs must be non-negative "
-                      "and expect_artifact_sha256 must be 64 lowercase hex "
-                      "digits",
+                      "history is required, max_age_secs and max_peak_rss_bytes "
+                      "must be non-negative and expect_artifact_sha256 must be "
+                      "64 lowercase hex digits",
                       "");
         return;
     }
