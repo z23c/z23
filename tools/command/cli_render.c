@@ -12,6 +12,7 @@
  * writes into the caller's buffer through struct buf. */
 
 #include "command/cli_render.h"
+#include "command/cli_render_priv.h"
 
 #include "json/json.h"
 
@@ -3070,6 +3071,18 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
+/* The zcl.chain_supply.v1 balance sheet card (z23 supply). Shape-keyed,
+ * so the command path is irrelevant: any alias that produces the schema
+ * gets the same card. */
+static bool render_supply(struct buf *b, const struct zcl_cli_render_env *env,
+                          const struct json_value *root)
+{
+    if (b->overflow || b->len > 0)
+        return false;
+    b->len = zcl_cli_render_supply(root, env, b->p, b->cap);
+    return b->len > 0;
+}
+
 static bool render_api(struct buf *b, const struct zcl_cli_render_env *env,
                        const struct json_value *root, const char *command_path)
 {
@@ -3158,6 +3171,8 @@ static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
         return render_wallet_setup(b, env, json_get(root, "data"));
     if (render_guide_or_wiki(b, env, root, command_path)) return true;
     if (render_enrol(b, env, root, command_path))
+        return true;
+    if (render_supply(b, env, root))
         return true;
     if (render_api(b, env, root, command_path))
         return true;

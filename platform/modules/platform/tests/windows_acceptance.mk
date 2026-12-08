@@ -151,6 +151,7 @@ ZCL_WINDOWS_ACCEPTANCE_cli_render_env_SOURCES := \
     tools/command/cli_render_enrol.c \
     tools/command/cli_render_api.c \
     tools/command/cli_render_board.c \
+    tools/command/cli_render_supply.c \
     tools/command/cli_render_work.c \
     tools/command/cli_render_fleet.c \
     tools/command/cli_render_fallback.c \

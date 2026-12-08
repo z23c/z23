@@ -30,6 +30,7 @@
 #include "test/test_core.h"
 
 #include "command/cli_render.h"
+#include "command/cli_render_priv.h"
 #include "command/lab_exec.h"
 #include "command/native_command.h"
 #include "command/native_app_compose.h"
@@ -4766,10 +4767,343 @@ static int test_wallet_setup_cards(void)
     return failures;
 }
 
+/* ── zcl.chain_supply.v1 balance sheet card (cli_render_supply.c) ──── */
+
+/* conservation_ok=true, both pools monitored, both roots present. The
+ * zat arithmetic is self-consistent (subsidy - unclaimed = pool sum). */
+static const char *const SUPPLY_VERIFIED_DOC =
+    "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"command\":\"core.chain.supply\","
+    "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+    "\"height\":123456,"
+    "\"bestblock\":\"00000c0f8dd1bbefe12c73e8a35a4b6f3c1d2b7f3a6e9f4f8b0f7a2c1e8c9b7d\","
+    "\"sapling_root\":\"56e8f9a01234567890abcdef1234567890abcdef1234567890abcdef12345678\","
+    "\"transactions\":2345,\"utxo_count\":12345,"
+    "\"scheduled_subsidy_zat\":154320000000000,"
+    "\"scheduled_subsidy_zcl\":\"1543200.00000000\","
+    "\"transparent_zat\":100000000000000,\"transparent_zcl\":\"1000000.00000000\","
+    "\"sprout_zat\":1200000000000,\"sprout_zcl\":\"12000.00000000\","
+    "\"sprout_monitored\":true,"
+    "\"sapling_zat\":1000000000000,\"sapling_zcl\":\"10000.00000000\","
+    "\"sapling_monitored\":true,"
+    "\"circulating_zat\":102320000000000,\"circulating_zcl\":\"1023200.00000000\","
+    "\"unclaimed_and_burned_zat\":52000000000000,"
+    "\"unclaimed_and_burned_zcl\":\"52000.00000000\","
+    "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+    "\"pools_monitored\":true,\"conservation_ok\":true,"
+    "\"equation\":\"scheduled_subsidy_zat - unclaimed_and_burned_zat == "
+    "transparent_zat + sprout_zat + sapling_zat\","
+    "\"_page\":{\"total\":1,\"returned\":1}}}";
+
+static const char SUPPLY_VERIFIED_WANT[] =
+    "Supply Accounting (height 123456, conservation: VERIFIED)\n"
+    "  bestblock: 00000c0f8dd1bbefe12c73e8a35a4b6f3c1d2b7f3a6e9f4f8b0f7a2c1e8c9b7d\n"
+    "  sapling root: 56e8f9a01234567890abcdef1234567890abcdef1234567890abcdef12345678\n"
+    "  Scheduled subsidy:   1543200.00000000 ZCL (154320000000000 zat)\n"
+    "  Circulating supply:  1023200.00000000 ZCL (102320000000000 zat)\n"
+    "  Transparent UTXOs:   1000000.00000000 ZCL (100000000000000 zat, 12345 UTXOs)\n"
+    "  Sprout pool:         12000.00000000 ZCL (1200000000000 zat)\n"
+    "  Sapling pool:        10000.00000000 ZCL (1000000000000 zat)\n"
+    "  Unclaimed / burned:  52000.00000000 ZCL (52000000000000 zat)\n"
+    "  Overclaimed:         0.00000000 ZCL (0 zat)\n";
+
+static size_t supply_card(const char *doc, int width, bool ansi,
+                          char *out, size_t cap)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    size_t n;
+
+    if (!json_read(&root, doc, strlen(doc)))
+        return 0;
+    n = zcl_cli_render_supply(&root, &e, out, cap);
+    json_free(&root);
+    return n;
+}
+
+static int test_supply_card_verified(void)
+{
+    int failures = 0;
+    char out[8192];
+    char stripped[8192];
+    size_t n;
+
+    TEST("supply card renders the verified balance sheet, exact amounts") {
+        n = supply_card(SUPPLY_VERIFIED_DOC, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, SUPPLY_VERIFIED_WANT);
+        ASSERT(strchr(out, '\033') == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        /* every zatoshi present, no pagination noise */
+        ASSERT(strstr(out, "(154320000000000 zat)") &&
+               strstr(out, "12345 UTXOs)") && strstr(out, "(0 zat)"));
+        ASSERT(strstr(out, "_page") == NULL && strstr(out, "total") == NULL);
+
+        n = supply_card(SUPPLY_VERIFIED_DOC, 80, true, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mSupply Accounting\033[0m") != NULL);
+        ASSERT(strstr(out, "\033[32mVERIFIED\033[0m") != NULL);
+        ASSERT(strstr(out, "\033[2mbestblock:\033[0m") != NULL);
+        strcpy(stripped, out);
+        cr_strip_ansi(stripped);
+        ASSERT_STR_EQ(stripped, SUPPLY_VERIFIED_WANT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_dispatch(void)
+{
+    int failures = 0;
+    char out[8192];
+    char direct[8192];
+    struct zcl_cli_render_env e = cr_env(80, false);
+    struct zcl_cli_render_env machine = cr_env(80, false);
+    size_t n;
+
+    TEST("supply card reaches the card through zcl_cli_render_doc") {
+        n = zcl_cli_render_doc(SUPPLY_VERIFIED_DOC, strlen(SUPPLY_VERIFIED_DOC),
+                               "core.chain.supply", &e, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(supply_card(SUPPLY_VERIFIED_DOC, 80, false, direct,
+                           sizeof(direct)) == n);
+        ASSERT_STR_EQ(out, direct);
+
+        machine.human = false;
+        memset(out, 'Q', sizeof(out));
+        n = zcl_cli_render_doc(SUPPLY_VERIFIED_DOC, strlen(SUPPLY_VERIFIED_DOC),
+                               "core.chain.supply", &machine, out,
+                               sizeof(out));
+        ASSERT(n == 0);
+        ASSERT(out[0] == 'Q');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_wrap(void)
+{
+    int failures = 0;
+    char out[8192];
+    size_t n;
+
+    TEST("supply card wraps exact amounts instead of truncating them") {
+        n = supply_card(SUPPLY_VERIFIED_DOC, 60, false, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(cr_ascii_lines_within(out, 60));
+        ASSERT(strstr(out, "  Transparent UTXOs:   1000000.00000000 ZCL\n"
+                           "                       (100000000000000 zat, "
+                           "12345 UTXOs)\n") != NULL);
+        ASSERT(strstr(out, "(1200000000000 zat)") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_unmonitored(void)
+{
+    int failures = 0;
+    static const char doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+        "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+        "\"height\":130,"
+        "\"bestblock\":\"00120f0f8dd1bbefe12c73e8a35a4b6f3c1d2b7f3a6e9f4f8b0f7a2c1e8c9b7d\","
+        "\"transactions\":7,\"utxo_count\":300,"
+        "\"scheduled_subsidy_zat\":162500000000,"
+        "\"scheduled_subsidy_zcl\":\"1625.00000000\","
+        "\"transparent_zat\":160000000000,\"transparent_zcl\":\"1600.00000000\","
+        "\"sprout_zat\":0,\"sprout_zcl\":\"0.00000000\",\"sprout_monitored\":false,"
+        "\"sapling_zat\":0,\"sapling_zcl\":\"0.00000000\","
+        "\"sapling_monitored\":false,"
+        "\"circulating_zat\":160000000000,\"circulating_zcl\":\"1600.00000000\","
+        "\"unclaimed_and_burned_zat\":2500000000,"
+        "\"unclaimed_and_burned_zcl\":\"25.00000000\","
+        "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+        "\"pools_monitored\":false,\"conservation_ok\":false}}";
+    static const char want[] =
+        "Supply Accounting (height 130, conservation: CHECK)\n"
+        "  bestblock: 00120f0f8dd1bbefe12c73e8a35a4b6f3c1d2b7f3a6e9f4f8b0f7a2c1e8c9b7d\n"
+        "  Scheduled subsidy:   1625.00000000 ZCL (162500000000 zat)\n"
+        "  Circulating supply:  1600.00000000 ZCL (160000000000 zat)\n"
+        "  Transparent UTXOs:   1600.00000000 ZCL (160000000000 zat, 300 UTXOs)\n"
+        "  Sprout pool:         (unmonitored)\n"
+        "  Sapling pool:        (unmonitored)\n"
+        "  Unclaimed / burned:  25.00000000 ZCL (2500000000 zat)\n"
+        "  Overclaimed:         0.00000000 ZCL (0 zat)\n";
+    char out[8192];
+    size_t n;
+
+    TEST("supply card shows CHECK and (unmonitored) pools, no root line") {
+        n = supply_card(doc, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, want);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(strstr(out, "sapling root") == NULL);
+
+        n = supply_card(doc, 80, true, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[33mCHECK\033[0m") != NULL);
+        ASSERT(strstr(out, "\033[32mVERIFIED\033[0m") == NULL);
+        cr_strip_ansi(out);
+        ASSERT_STR_EQ(out, want);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_audit(void)
+{
+    int failures = 0;
+    static const char complete[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+        "\"command\":\"core.chain.supply\","
+        "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+        "\"height\":123456,"
+        "\"bestblock\":\"00000c0f8dd1bbefe12c73e8a35a4b6f3c1d2b7f3a6e9f4f8b0f7a2c1e8c9b7d\","
+        "\"utxo_count\":12345,"
+        "\"scheduled_subsidy_zat\":154320000000000,"
+        "\"scheduled_subsidy_zcl\":\"1543200.00000000\","
+        "\"transparent_zat\":100000000000000,\"transparent_zcl\":\"1000000.00000000\","
+        "\"sprout_zat\":1200000000000,\"sprout_zcl\":\"12000.00000000\","
+        "\"sprout_monitored\":true,"
+        "\"sapling_zat\":1000000000000,\"sapling_zcl\":\"10000.00000000\","
+        "\"sapling_monitored\":true,"
+        "\"circulating_zat\":102320000000000,\"circulating_zcl\":\"1023200.00000000\","
+        "\"unclaimed_and_burned_zat\":52000000000000,"
+        "\"unclaimed_and_burned_zcl\":\"52000.00000000\","
+        "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+        "\"conservation_ok\":true,"
+        "\"block_audit\":{\"blocks_audited\":130,\"blocks_missing\":2,"
+        "\"coinbase_minted_zat\":154320000000000,"
+        "\"coinbase_minted_zcl\":\"1543200.00000000\","
+        "\"under_subsidy_blocks\":1,\"under_subsidy_zat\":5000000000,"
+        "\"under_subsidy_zcl\":\"50.00000000\","
+        "\"burned_unspendable_zat\":3000000000,"
+        "\"burned_unspendable_zcl\":\"30.00000000\","
+        "\"op_return_outputs\":7,\"op_return_nonzero_outputs\":1,"
+        "\"exact_provenance_complete\":true,"
+        "\"unclaimed_coinbase_zat\":2000000000,"
+        "\"unclaimed_coinbase_zcl\":\"20.00000000\","
+        "\"residual_zat\":0}}}";
+    static const char audit_want[] =
+        "\nProvenance Audit\n"
+        "  blocks audited:      130 (2 missing), exact provenance: complete\n"
+        "  unclaimed coinbase:  20.00000000 ZCL (2000000000 zat)\n"
+        "  under subsidy:       1 blocks (50.00000000 ZCL)\n"
+        "  burned unspendable:  30.00000000 ZCL (3000000000 zat)\n"
+        "  op_return nonzero:   1 outputs\n"
+        "  residual:            0 zat";
+    char out[8192];
+    size_t n;
+
+    TEST("supply card renders the full block audit provenance") {
+        n = supply_card(complete, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(strstr(out, audit_want) != NULL);
+        ASSERT(strstr(out, "unclaimed coinbase:  20.00000000 ZCL"
+                           " (2000000000 zat)") != NULL);
+        ASSERT(strstr(out, "residual:            0 zat") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_audit_partial(void)
+{
+    int failures = 0;
+    static const char incomplete[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+        "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{"
+        "\"height\":9,\"utxo_count\":1,"
+        "\"scheduled_subsidy_zat\":0,\"scheduled_subsidy_zcl\":\"0.00000000\","
+        "\"transparent_zat\":0,\"transparent_zcl\":\"0.00000000\","
+        "\"sprout_zat\":0,\"sprout_zcl\":\"0.00000000\",\"sprout_monitored\":true,"
+        "\"sapling_zat\":0,\"sapling_zcl\":\"0.00000000\",\"sapling_monitored\":true,"
+        "\"circulating_zat\":0,\"circulating_zcl\":\"0.00000000\","
+        "\"unclaimed_and_burned_zat\":0,\"unclaimed_and_burned_zcl\":\"0.00000000\","
+        "\"overclaimed_zat\":0,\"overclaimed_zcl\":\"0.00000000\","
+        "\"conservation_ok\":true,"
+        "\"block_audit\":{\"blocks_audited\":40,\"blocks_missing\":3,"
+        "\"under_subsidy_blocks\":0,\"under_subsidy_zat\":0,"
+        "\"under_subsidy_zcl\":\"0.00000000\","
+        "\"burned_unspendable_zat\":0,\"burned_unspendable_zcl\":\"0.00000000\","
+        "\"op_return_outputs\":0,\"op_return_nonzero_outputs\":0,"
+        "\"exact_provenance_complete\":false}}}";
+    char out[8192];
+    size_t n;
+
+    TEST("incomplete provenance hides coinbase and residual rows") {
+        n = supply_card(incomplete, 80, false, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "exact provenance: incomplete") != NULL);
+        ASSERT(strstr(out, "unclaimed coinbase") == NULL);
+        ASSERT(strstr(out, "residual") == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_supply_card_refusals(void)
+{
+    int failures = 0;
+    static const char wrong[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+        "\"data_schema\":\"zcl.chain_tip.v1\",\"data\":{\"height\":1}}";
+    char out[8192];
+    char small[16];
+    struct json_value root;
+    size_t n;
+
+    TEST("machines, wrong shapes, nulls and a tiny buffer return 0") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+
+        machine.human = false;
+        ASSERT(zcl_cli_render_supply(NULL, &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_supply(NULL, NULL, out, sizeof(out)) == 0);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(json_read(&root, SUPPLY_VERIFIED_DOC,
+                         strlen(SUPPLY_VERIFIED_DOC)));
+        ASSERT(zcl_cli_render_supply(&root, &machine, out, sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_supply(&root, &e, NULL, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_supply(&root, &e, out, 0) == 0);
+        ASSERT(out[0] == 'Q');
+        json_free(&root);
+
+        memset(out, 'Q', sizeof(out));
+        ASSERT(json_read(&root, wrong, strlen(wrong)));
+        n = zcl_cli_render_supply(&root, &e, out, sizeof(out));
+        ASSERT(n == 0);
+        ASSERT(out[0] == 'Q');
+        json_free(&root);
+
+        memset(small, 'X', sizeof(small));
+        ASSERT(json_read(&root, SUPPLY_VERIFIED_DOC,
+                         strlen(SUPPLY_VERIFIED_DOC)));
+        n = zcl_cli_render_supply(&root, &e, small, sizeof(small));
+        ASSERT(n == 0);
+        /* A refused render still leaves a usable NUL-terminated buffer
+         * (vsnprintf may have written display bytes within cap). */
+        ASSERT(small[0] == '\0');
+        ASSERT(strlen(small) < sizeof(small));
+        json_free(&root);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
     failures += test_wallet_setup_cards();
+    failures += test_supply_card_verified();
+    failures += test_supply_card_dispatch();
+    failures += test_supply_card_wrap();
+    failures += test_supply_card_unmonitored();
+    failures += test_supply_card_audit();
+    failures += test_supply_card_audit_partial();
+    failures += test_supply_card_refusals();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

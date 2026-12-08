@@ -1,0 +1,28 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * cli_render_priv — declarations shared between the cli_render dispatch
+ * core (cli_render.c) and the terminal card modules split out of it.
+ * Not for code outside tools/command/: the public face of the
+ * presentation layer stays cli_render.h.
+ */
+
+#ifndef ZCL_CLI_RENDER_PRIV_H
+#define ZCL_CLI_RENDER_PRIV_H
+
+#include <stddef.h>
+
+struct json_value;
+struct zcl_cli_render_env;
+
+/* Render the zcl.chain_supply.v1 monetary balance sheet (`z23 supply`,
+ * `z23 core chain supply`) for a human terminal: header with conservation
+ * badge, bestblock / sapling root lines, the exact-zatoshi account table
+ * and, when the document carries one, the Provenance Audit section from
+ * --audit_blocks=true. Returns bytes written (NUL-terminated, < cap), or 0
+ * when the document is not a supply report, output is for a machine, or
+ * the buffer is short — the caller then prints the canonical JSON. */
+size_t zcl_cli_render_supply(const struct json_value *root,
+                             const struct zcl_cli_render_env *env,
+                             char *out, size_t cap);
+
+#endif /* ZCL_CLI_RENDER_PRIV_H */
