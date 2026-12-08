@@ -1,0 +1,160 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: Focused unit tests for fresh walletless compiled-checkpoint
+ * eligibility and P2P-discovered header-seed prechecks. */
+#include "config/state_offer_fresh_bootstrap.h"
+#include "config/boot_consensus_bundle_marker.h"
+#include "chain/checkpoints.h"
+#include "models/database.h"
+#include "models/wallet_tx.h"
+#include "test/test_core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+static int g_sofb_fails = 0;
+
+static void sofb_expect(bool cond, const char *msg)
+{
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        g_sofb_fails++;
+    }
+}
+
+static bool sofb_touch(const char *path)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fputc('x', fp) != EOF;
+    if (fclose(fp) != 0) return false;
+    return ok;
+}
+
+static void sofb_rm_tree(const char *dir)
+{
+    char p[512];
+    const char *files[] = {
+        "wallet.dat", "wallet.db", "wallets/wallet.dat", "wallets/wallet.db",
+        "bundles/block_index.bin", BOOT_CONSENSUS_BUNDLE_MARKER_NAME,
+        "node.db", "node.db-wal", "node.db-shm"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
+        (void)unlink(p);
+    }
+    snprintf(p, sizeof(p), "%s/wallets", dir); (void)rmdir(p);
+    snprintf(p, sizeof(p), "%s/bundles", dir); (void)rmdir(p);
+    (void)rmdir(dir);
+}
+
+static void sofb_test_wallet_files(const char *dir, int32_t baked_h)
+{
+    char p[512];
+    const char *blocked[] = { "wallet.dat", "wallet.db", "wallets/wallet.dat", "wallets/wallet.db" };
+    snprintf(p, sizeof(p), "%s/wallets", dir);
+    sofb_expect(mkdir(p, 0700) == 0, "mkdir wallets");
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, blocked[i]);
+        sofb_expect(sofb_touch(p), "touch wallet file");
+        sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, baked_h),
+                    "wallet file blocks walletless install");
+        (void)unlink(p);
+    }
+    sofb_expect(state_offer_fresh_may_arm_without_history(dir, NULL, baked_h),
+                "removing wallet files restores eligibility");
+}
+
+static void sofb_test_node_db_custody(const char *dir, int32_t baked_h)
+{
+    char db_path[512], wdb_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/node.db", dir);
+    snprintf(wdb_path, sizeof(wdb_path), "%s/wallet.db", dir);
+
+    struct node_db ndb;
+    memset(&ndb, 0, sizeof(ndb));
+    sofb_expect(node_db_open(&ndb, db_path), "open empty node_db");
+    sofb_expect(state_offer_fresh_may_arm_without_history(dir, &ndb, baked_h),
+                "open empty node_db allows baked checkpoint");
+
+    /* Unattached wallet.db must still block even when shared node.db is open. */
+    sofb_expect(sofb_touch(wdb_path), "touch unattached wallet.db");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, &ndb, baked_h),
+                "unattached wallet.db blocks shared-mode node_db");
+    (void)unlink(wdb_path);
+
+    /* Non-zero wallet tx in node_db must block walletless install. */
+    struct db_wallet_tx wtx;
+    memset(&wtx, 0, sizeof(wtx));
+    memset(wtx.txid, 0x33, sizeof(wtx.txid));
+    uint8_t raw[4] = { 1, 0, 0, 0 };
+    wtx.raw_tx = raw;
+    wtx.raw_tx_len = sizeof(raw);
+    wtx.block_height = -1;
+    wtx.time_received = 1700000000;
+    sofb_expect(db_wallet_tx_save(&ndb, &wtx), "save wallet tx");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, &ndb, baked_h),
+                "non-zero wallet tx count blocks walletless install");
+
+    node_db_close(&ndb);
+    /* Closed/NULL ndb with node.db present on disk must fail closed. */
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, baked_h),
+                "node.db on disk with NULL ndb fails closed");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, &ndb, baked_h),
+                "node.db on disk with closed ndb fails closed");
+    (void)unlink(db_path);
+}
+
+static void sofb_test_heights_and_guards(const char *dir, int32_t baked_h)
+{
+    char p[512];
+    sofb_expect(!state_offer_fresh_may_arm_without_history(NULL, NULL, baked_h), "null datadir refused");
+    sofb_expect(!state_offer_fresh_may_arm_without_history("", NULL, baked_h), "empty datadir refused");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, 0), "zero height refused");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, -1), "negative height refused");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, baked_h + 1), "unbaked height refused");
+    sofb_expect(state_offer_fresh_may_arm_without_history(dir, NULL, baked_h), "baked height accepted");
+    if (get_baked_rom_state_checkpoint_at_height(3309900) != NULL)
+        sofb_expect(state_offer_fresh_may_arm_without_history(dir, NULL, 3309900), "rung 3309900 accepted");
+
+    sofb_expect(!state_offer_fresh_fetch_header_seed(NULL, "127.0.0.1", 18034), "null datadir rejected");
+    sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "", 18034), "empty host rejected");
+    sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 0), "port 0 rejected");
+
+    snprintf(p, sizeof(p), "%s/bundles", dir);
+    sofb_expect(mkdir(p, 0700) == 0, "mkdir bundles");
+    snprintf(p, sizeof(p), "%s/bundles/block_index.bin", dir);
+    sofb_expect(sofb_touch(p), "touch bundles/block_index.bin");
+    sofb_expect(state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 18034),
+                "existing bundles/block_index.bin short-circuits true");
+
+    uint8_t digest[32];
+    memset(digest, 0x42, sizeof(digest));
+    sofb_expect(boot_consensus_bundle_marker_write(dir, baked_h, digest), "write sovereign marker");
+    sofb_expect(!state_offer_fresh_may_arm_without_history(dir, NULL, baked_h), "marker blocks arm");
+    sofb_expect(!state_offer_fresh_fetch_header_seed(dir, "127.0.0.1", 18034), "marker blocks seed fetch");
+}
+
+int test_state_offer_fresh_bootstrap(void)
+{
+    g_sofb_fails = 0;
+    const struct rom_state_checkpoint *cp = get_rom_state_checkpoint();
+    sofb_expect(cp != NULL && cp->height > 0, "baked ROM checkpoint present");
+    if (!cp || cp->height <= 0) return 1;
+
+    char dir[256];
+    sofb_expect(test_mkdtemp(dir, sizeof(dir), "z23_sofb_test") != NULL,
+                "test_mkdtemp fresh bootstrap test dir");
+    if (!dir[0]) return 1;
+
+    sofb_test_wallet_files(dir, (int32_t)cp->height);
+    sofb_test_node_db_custody(dir, (int32_t)cp->height);
+    sofb_test_heights_and_guards(dir, (int32_t)cp->height);
+
+    sofb_rm_tree(dir);
+    if (g_sofb_fails == 0)
+        printf("test_state_offer_fresh_bootstrap: all passed\n");
+    return g_sofb_fails;
+}

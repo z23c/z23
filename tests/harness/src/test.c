@@ -1516,6 +1516,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_state_offer(); }
     { extern int test_state_offer_store(void);
       *failures += test_state_offer_store(); }
+    { extern int test_state_offer_fresh_bootstrap(void);
+      *failures += test_state_offer_fresh_bootstrap(); }
     { extern int test_stale_offers_only(void);
       *failures += test_stale_offers_only(); }
     { extern int test_mesh_private_object_proto(void);

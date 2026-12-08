@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_state_offer_fresh_bootstrap.c", CAP_FS_WRITE, "Creates an isolated temp datadir to test fresh walletless checkpoint install guards and header-seed short-circuits.")

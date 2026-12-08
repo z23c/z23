@@ -20,6 +20,7 @@
 // or stalled transfer is observable rather than a quiet gap.
 
 #include "config/state_offer_service.h"
+#include "config/state_offer_fresh_bootstrap.h"
 #include "config/wallet_history_provider.h"
 #include "services/wallet_history_receive.h"
 #include "services/disk_monitor.h"
@@ -1084,7 +1085,6 @@ static bool sosvc_arm_bound(const char *landed, const struct state_offer_v1 *off
     return (armed == BOOT_BUNDLE_ARM_CREATED || armed == BOOT_BUNDLE_ARM_EXISTING) && matches;
 }
 
-#ifdef ZCL_TESTING
 static bool sosvc_arm_landed(const char *landed, const struct state_offer_v1 *offer)
 {
     int legacy = 0; uint64_t created = 0, observed = 0;
@@ -1095,6 +1095,7 @@ static bool sosvc_arm_landed(const char *landed, const struct state_offer_v1 *of
         sosvc_restart_publish(offer, observed);
     return true;
 }
+#ifdef ZCL_TESTING
 bool state_offer_service_test_arm_landed(const char *landed, const struct state_offer_v1 *offer)
 {
     return sosvc_arm_landed(landed, offer);
@@ -1139,6 +1140,30 @@ bool state_offer_service_test_reuse_landed(const char *out_dir, const struct rom
 }
 #endif
 
+static enum sol_receive_result sosvc_stage_landed(const struct state_offer_record *target, const char *landed)
+{
+#if !defined(_WIN32)
+    char hs_host[NET_ADDR_STR_MAX + 1]; uint16_t hs_port = 0;
+    if (!target->onion_port && sosvc_history_endpoint(target, hs_host, &hs_port))
+        (void)state_offer_fresh_fetch_header_seed(g_datadir, hs_host, hs_port);
+#endif
+    char parent[1024]; struct wallet_history_receive_result history;
+    wallet_history_receive_result_init(&history);
+    enum sol_receive_result r = sosvc_history_parent(parent, sizeof(parent)) ?
+        sosvc_history_fetch(target, parent, &history) : SOL_RECEIVE_LOCAL_IO;
+    if (r == SOL_RECEIVE_OK && !atomic_load(&g_fetch_stopping) &&
+        !sosvc_arm_bound(landed, &target->offer, parent, &history)) {
+        LOG_WARN(SOSVC_SUBSYS, "verified history and bundle staged but bound install request could not be armed");
+        r = SOL_RECEIVE_LOCAL_IO;
+    } else if (r == SOL_RECEIVE_UNAVAILABLE && !atomic_load(&g_fetch_stopping) &&
+               state_offer_fresh_may_arm_without_history(g_datadir, g_ndb, target->offer.bundle_height)) {
+        LOG_INFO(SOSVC_SUBSYS, "history unavailable on fresh walletless node; arming baked checkpoint h=%d",
+                 (int)target->offer.bundle_height);
+        r = sosvc_arm_landed(landed, &target->offer) ? SOL_RECEIVE_OK : SOL_RECEIVE_LOCAL_IO;
+    }
+    wallet_history_receive_result_close(&history);
+    return r;
+}
 static void *sosvc_fetch_main(void *arg)
 {
     (void)arg;
@@ -1150,19 +1175,8 @@ static void *sosvc_fetch_main(void *arg)
         if (sosvc_bundles(out_dir, sizeof(out_dir)))
             r = sosvc_fetch_bundle(&target, &m, out_dir, landed, sizeof(landed));
     }
-    if (r == SOL_RECEIVE_OK && !atomic_load(&g_fetch_stopping)) {
-        char parent[1024];
-        struct wallet_history_receive_result history;
-        wallet_history_receive_result_init(&history);
-        r = sosvc_history_parent(parent, sizeof(parent)) ?
-            sosvc_history_fetch(&target, parent, &history) : SOL_RECEIVE_LOCAL_IO;
-        if (r == SOL_RECEIVE_OK && !atomic_load(&g_fetch_stopping) &&
-            !sosvc_arm_bound(landed, &target.offer, parent, &history)) {
-            LOG_WARN(SOSVC_SUBSYS, "verified history and bundle staged but bound install request could not be armed");
-            r = SOL_RECEIVE_LOCAL_IO;
-        }
-        wallet_history_receive_result_close(&history);
-    }
+    if (r == SOL_RECEIVE_OK && !atomic_load(&g_fetch_stopping))
+        r = sosvc_stage_landed(&target, landed);
     g_fetch_result = r;
     atomic_store(&g_fetch_running, false);
     return NULL;
@@ -1452,45 +1466,11 @@ uint32_t state_offer_service_test_refresh_and_count(void)
     return n;
 }
 
-void state_offer_service_test_set_manifest_reader(
-    state_offer_service_test_reader_fn fn)
-{
-    g_test_reader = fn;
-}
-
-uint32_t state_offer_service_test_manifest_opens(void)
-{
-    return atomic_load(&g_test_opens);
-}
-
-void state_offer_service_test_expire_ttl(void)
-{
-    pthread_mutex_lock(&g_lock);
-    g_snapshot_unix = 0;
-    pthread_mutex_unlock(&g_lock);
-}
-
-uint32_t state_offer_service_test_provide(struct state_offer_batch_v1 *out,
-                                          int32_t tip)
-{
-    uint8_t peaks[32];
-    memset(peaks, 0x5a, sizeof(peaks));
-    return out ? sosvc_provide_from_snapshot(out, tip, peaks) : 0;
-}
-
-bool state_offer_service_test_compose_path(const char *filename, char *out,
-                                           size_t out_sz)
-{
-    return sosvc_artifact_path(out, out_sz, filename);
-}
-
-void state_offer_service_test_set_fetch_running(bool running)
-{
-    g_fetch_running = running;
-}
-
-bool state_offer_service_test_fetch_running(void)
-{
-    return g_fetch_running;
-}
+void state_offer_service_test_set_manifest_reader(state_offer_service_test_reader_fn fn) { g_test_reader = fn; }
+uint32_t state_offer_service_test_manifest_opens(void) { return atomic_load(&g_test_opens); }
+void state_offer_service_test_expire_ttl(void) { pthread_mutex_lock(&g_lock); g_snapshot_unix = 0; pthread_mutex_unlock(&g_lock); }
+uint32_t state_offer_service_test_provide(struct state_offer_batch_v1 *out, int32_t tip) { uint8_t p[32]; memset(p, 0x5a, sizeof(p)); return out ? sosvc_provide_from_snapshot(out, tip, p) : 0; }
+bool state_offer_service_test_compose_path(const char *f, char *out, size_t sz) { return sosvc_artifact_path(out, sz, f); }
+void state_offer_service_test_set_fetch_running(bool running) { g_fetch_running = running; }
+bool state_offer_service_test_fetch_running(void) { return g_fetch_running; }
 #endif

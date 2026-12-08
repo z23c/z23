@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/state_offer_fresh_bootstrap.c", CAP_FS_WRITE, "Checks wallet absence through platform_file_shape_read and node_db key/tx counts, and delegates P2P-discovered header-seed probing and verified download to rom_fetch_get_directory and boot_bundle_fetch_download.")
