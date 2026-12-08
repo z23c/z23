@@ -91,10 +91,24 @@ static const char *frontdoor_push_peers(struct json_value *out)
     return NULL;
 }
 
+static void frontdoor_push_optional_obj(struct json_value *out, const char *key,
+                                        const struct json_value *src)
+{
+    struct json_value copy;
+    json_init(&copy);
+    if (src)
+        json_copy(&copy, src);
+    else
+        json_set_null(&copy);
+    json_push_kv(out, key, &copy);
+    json_free(&copy);
+}
+
 /* Compose the blocker member from the in-memory registry (never a DB read) and
- * surface the dominant blocker + active count at the top level, matching the
- * legacy body's contract. */
-static void frontdoor_push_blockers(struct json_value *out)
+ * surface both the full dominant blocker and the core-vs-optional-service
+ * partition, matching the legacy body's contract while keeping optional/
+ * background service notices distinct from core chain/wallet blockers. */
+static int64_t frontdoor_push_blockers(struct json_value *out)
 {
     struct json_value bl;
     json_init(&bl);
@@ -106,21 +120,22 @@ static void frontdoor_push_blockers(struct json_value *out)
     json_push_kv_int(out, "active_blocker_count", active_count);
 
     const struct json_value *entries = json_get(&bl, "blockers");
-    const struct json_value *dominant =
-        (entries && entries->type == JSON_ARR)
-            ? status_dominant_blocker(entries)
-            : NULL;
-    struct json_value dom;
-    json_init(&dom);
-    if (dominant)
-        json_copy(&dom, dominant);
-    else
-        json_set_null(&dom);
-    json_push_kv(out, "dominant_blocker", &dom);
-    json_free(&dom);
+    const struct json_value *arr =
+        (entries && entries->type == JSON_ARR) ? entries : NULL;
+    int64_t core_count = 0;
+    int64_t optional_count = 0;
+    status_blocker_partition_counts(arr, &core_count, &optional_count);
+    json_push_kv_int(out, "core_blocker_count", core_count);
+    json_push_kv_int(out, "optional_service_blocker_count", optional_count);
+
+    frontdoor_push_optional_obj(out, "dominant_blocker",
+                                arr ? status_dominant_blocker(arr) : NULL);
+    frontdoor_push_optional_obj(out, "core_dominant_blocker",
+                                arr ? status_dominant_core_blocker(arr) : NULL);
 
     json_push_kv(out, "blockers", &bl);
     json_free(&bl);
+    return core_count;
 }
 
 bool status_frontdoor_dump_state_json(struct json_value *out, const char *key)
@@ -177,8 +192,14 @@ bool status_frontdoor_dump_state_json(struct json_value *out, const char *key)
         json_push_kv_int(out, "restart_bundle_bytes", (int64_t)hint.bytes);
     }
 
-    /* Blockers (in-memory registry). */
-    frontdoor_push_blockers(out);
+    /* Blockers (in-memory registry) + core-vs-optional-service rollup. */
+    int64_t core_blockers = frontdoor_push_blockers(out);
+    const struct json_value *gap_v = json_get(out, "sync_gap");
+    bool sync_near_tip = !have_peer_height ||
+                         (gap_v && gap_v->type == JSON_INT &&
+                          json_get_int(gap_v) <= 2);
+    json_push_kv_bool(out, "core_chain_healthy",
+                      published && sync_near_tip && core_blockers == 0);
 
     /* Honest observability rollup: never a green ok over a dark member. */
     json_push_kv_bool(out, "all_members_fresh", json_size(&degraded) == 0);

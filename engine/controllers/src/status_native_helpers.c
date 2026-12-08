@@ -479,14 +479,86 @@ bool status_push_str_verified(struct json_value *obj, const char *key,
     return ok;
 }
 
-const struct json_value *status_dominant_blocker(
-    const struct json_value *blockers)
+static bool status_str_in_list(const char *s, const char *const *list, size_t n)
+{
+    if (!s || !s[0])
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(s, list[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool status_id_has_prefix(const char *id, const char *const *list,
+                                 size_t n)
+{
+    if (!id || !id[0])
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        size_t len = strlen(list[i]);
+        if (strncmp(id, list[i], len) == 0 && id[len] == '.')
+            return true;
+    }
+    return false;
+}
+
+/* Optional/background feature rooms whose degraded posture must remain visible
+ * to operators without making an everyday user's synced core node/wallet look
+ * broken. Consensus, sync, reducer, wallet, custody, storage, and P2P blockers
+ * are NEVER listed here. */
+bool status_blocker_is_optional_service(const struct json_value *entry)
+{
+    static const char *const k_opt_owners[] = {
+        "bg_validation",
+        "bundle_exporter",
+        "catalog_completeness",
+        "commons",
+        "explorer",
+        "fleet",
+        "market",
+        "messaging",
+        "naming",
+        "op_return_index",
+        "package_host",
+        "zcode_dht",
+    };
+    static const char *const k_opt_prefixes[] = {
+        "bg_validation",
+        "bundle_exporter",
+        "catalog",
+        "commons",
+        "explorer",
+        "fleet",
+        "market",
+        "messaging",
+        "naming",
+        "op_return_index",
+        "package_host",
+        "zcode_dht",
+    };
+    if (!entry || entry->type != JSON_OBJ)
+        return false;
+    const char *owner = json_get_str(json_get(entry, "owner"));
+    if (status_str_in_list(owner, k_opt_owners,
+                           sizeof(k_opt_owners) / sizeof(k_opt_owners[0])))
+        return true;
+    const char *id = json_get_str(json_get(entry, "id"));
+    return status_id_has_prefix(id, k_opt_prefixes,
+                                sizeof(k_opt_prefixes) /
+                                    sizeof(k_opt_prefixes[0]));
+}
+
+static const struct json_value *status_dominant_blocker_filtered(
+    const struct json_value *blockers, bool core_only)
 {
     const struct json_value *dominant = NULL;
     int dominant_prio = -1;
     for (size_t i = 0; blockers && i < json_size(blockers); i++) {
         const struct json_value *candidate = json_at(blockers, i);
         if (!candidate || candidate->type != JSON_OBJ)
+            continue;
+        if (core_only && status_blocker_is_optional_service(candidate))
             continue;
         int prio = status_blocker_causal_priority(candidate);
         if (!dominant || prio > dominant_prio ||
@@ -498,6 +570,39 @@ const struct json_value *status_dominant_blocker(
         }
     }
     return dominant;
+}
+
+const struct json_value *status_dominant_blocker(
+    const struct json_value *blockers)
+{
+    return status_dominant_blocker_filtered(blockers, false);
+}
+
+const struct json_value *status_dominant_core_blocker(
+    const struct json_value *blockers)
+{
+    return status_dominant_blocker_filtered(blockers, true);
+}
+
+void status_blocker_partition_counts(const struct json_value *blockers,
+                                     int64_t *core_count_out,
+                                     int64_t *optional_count_out)
+{
+    int64_t core_count = 0;
+    int64_t opt_count = 0;
+    for (size_t i = 0; blockers && i < json_size(blockers); i++) {
+        const struct json_value *entry = json_at(blockers, i);
+        if (!entry || entry->type != JSON_OBJ)
+            continue;
+        if (status_blocker_is_optional_service(entry))
+            opt_count++;
+        else
+            core_count++;
+    }
+    if (core_count_out)
+        *core_count_out = core_count;
+    if (optional_count_out)
+        *optional_count_out = opt_count;
 }
 
 /* The active and escaped totals agree with the entry count and are sane. */

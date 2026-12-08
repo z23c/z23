@@ -69,6 +69,33 @@ static void *lock_holder_main(void *arg)
     return NULL;
 }
 
+static int check_body_blockers_shape(const struct json_value *body,
+                                     const char *ctx)
+{
+    int fails = 0;
+#define REQ(cond, what)                                                    \
+    do {                                                                   \
+        if (!(cond)) {                                                      \
+            printf("  FAIL [%s]: missing/invalid %s\n", ctx, what);        \
+            fails++;                                                        \
+        }                                                                  \
+    } while (0)
+
+    const struct json_value *blockers = json_get(body, "blockers");
+    REQ(blockers && blockers->type == JSON_OBJ, "blockers");
+    const struct json_value *active = json_get(body, "active_blocker_count");
+    REQ(active && active->type == JSON_INT, "active_blocker_count");
+    const struct json_value *core_bl = json_get(body, "core_blocker_count");
+    REQ(core_bl && core_bl->type == JSON_INT, "core_blocker_count");
+    const struct json_value *opt_bl =
+        json_get(body, "optional_service_blocker_count");
+    REQ(opt_bl && opt_bl->type == JSON_INT, "optional_service_blocker_count");
+    const struct json_value *core_ok = json_get(body, "core_chain_healthy");
+    REQ(core_ok && core_ok->type == JSON_BOOL, "core_chain_healthy");
+#undef REQ
+    return fails;
+}
+
 /* Assert the composed body carries the load-bearing labeled members. Returns
  * the number of failed checks. */
 static int check_body_shape(const struct json_value *body, const char *ctx)
@@ -100,10 +127,7 @@ static int check_body_shape(const struct json_value *body, const char *ctx)
         REQ(reason && reason->type == JSON_STR, "connections.warning_reason");
     }
 
-    const struct json_value *blockers = json_get(body, "blockers");
-    REQ(blockers && blockers->type == JSON_OBJ, "blockers");
-    const struct json_value *active = json_get(body, "active_blocker_count");
-    REQ(active && active->type == JSON_INT, "active_blocker_count");
+    fails += check_body_blockers_shape(body, ctx);
 
     const struct json_value *degraded = json_get(body, "degraded");
     REQ(degraded && degraded->type == JSON_ARR, "degraded[]");
@@ -385,6 +409,59 @@ static int test_status_helper_bounds(void)
     return failures;
 }
 
+static bool frontdoor_push_owned_blocker(struct json_value *arr, const char *id,
+                                         const char *owner, const char *cls,
+                                         bool capability_only, int64_t age_us)
+{
+    struct json_value row;
+    json_init(&row);
+    json_set_object(&row);
+    bool ok = json_push_kv_str(&row, "id", id) &&
+              json_push_kv_str(&row, "owner", owner) &&
+              json_push_kv_str(&row, "class", cls) &&
+              json_push_kv_int(&row, "age_us", age_us) &&
+              json_push_kv_bool(&row, "capability_only", capability_only) &&
+              json_push_back(arr, &row);
+    json_free(&row);
+    return ok;
+}
+
+static int test_optional_service_blocker_separation(void)
+{
+    printf("status_frontdoor: separates optional-service blockers from core... ");
+    struct json_value rows;
+    json_init(&rows);
+    json_set_array(&rows);
+    bool ok = frontdoor_push_owned_blocker(
+                  &rows, "zcode_dht.own_delegation_expired", "zcode_dht",
+                  "dependency", false, 9000000) &&
+              frontdoor_push_owned_blocker(
+                  &rows, "op_return_index.partial_coverage", "op_return_index",
+                  "dependency", false, 8000000) &&
+              frontdoor_push_owned_blocker(
+                  &rows, "bundle_exporter.degraded", "bundle_exporter",
+                  "dependency", false, 7000000) &&
+              frontdoor_push_owned_blocker(
+                  &rows, "bg_validation.full_history_unproven", "bg_validation",
+                  "dependency", false, 6000000);
+    int64_t core_n = -1, opt_n = -1;
+    status_blocker_partition_counts(&rows, &core_n, &opt_n);
+    ok = ok && core_n == 0 && opt_n == 4 &&
+         status_dominant_blocker(&rows) != NULL &&
+         status_dominant_core_blocker(&rows) == NULL;
+
+    ok = ok && frontdoor_push_owned_blocker(
+                   &rows, "sync.peer_wait", "sync", "transient", false, 50);
+    status_blocker_partition_counts(&rows, &core_n, &opt_n);
+    const struct json_value *core_dom = status_dominant_core_blocker(&rows);
+    ok = ok && core_n == 1 && opt_n == 4 && core_dom != NULL &&
+         strcmp(json_get_str(json_get(core_dom, "id")), "sync.peer_wait") == 0;
+
+    json_free(&rows);
+    printf(ok ? "OK\n" : "FAIL\n");
+    return ok ? 0 : 1;
+}
+
 int test_status_frontdoor(void);
 int test_status_frontdoor(void)
 {
@@ -397,5 +474,6 @@ int test_status_frontdoor(void)
     failures += test_peer_survey_counts_sync_states_as_ready();
     failures += test_peer_survey_heights();
     failures += test_dominant_blocker_skips_capability_only();
+    failures += test_optional_service_blocker_separation();
     return failures;
 }

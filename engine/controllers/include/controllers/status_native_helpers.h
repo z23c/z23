@@ -84,6 +84,12 @@ bool status_push_str_verified(struct json_value *obj, const char *key,
                               const char *value);
 const struct json_value *status_dominant_blocker(
     const struct json_value *blockers);
+bool status_blocker_is_optional_service(const struct json_value *entry);
+const struct json_value *status_dominant_core_blocker(
+    const struct json_value *blockers);
+void status_blocker_partition_counts(const struct json_value *blockers,
+                                     int64_t *core_count_out,
+                                     int64_t *optional_count_out);
 bool status_blocker_counts_match(const struct json_value *state,
                                  const struct json_value *entries);
 bool status_build_blocker_summary(const char *raw, bool include_entries,
