@@ -18,9 +18,11 @@
 #include "models/utxo.h"
 #include "net/snapshot_sync_contract.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct mmb_leaf_store g_mmb_leaf_store = {0};
@@ -337,59 +339,45 @@ bool boot_reconcile_mmb_leaf_store(struct mmb_leaf_store *store,
     return true;
 }
 
-/* A prior sparse rebuild may have compacted arbitrary holes; samples cannot
- * prove the height-indexed prefix. Compare every leaf before offering it. */
-static bool boot_mmb_copy_leaf(const struct active_chain *chain, int height,
-                               const struct block_index **prev, struct mmb_leaf *leaf)
+#define BOOT_MMB_VERIFY_CHUNK 256u
+
+/* Copy up to BOOT_MMB_VERIFY_CHUNK contiguous leaves under ONE write_lock
+ * acquisition instead of taking the mutex once per block (3.35M times). */
+static size_t boot_mmb_copy_chunk(const struct active_chain *chain,
+                                  int64_t start_height, int tip,
+                                  const struct block_index **prev,
+                                  const struct coins_kv_boundary_roots *roots,
+                                  bool have_roots,
+                                  struct mmb_leaf out[BOOT_MMB_VERIFY_CHUNK])
 {
     struct active_chain *c = (struct active_chain *)chain;
+    size_t want = (size_t)((int64_t)tip - start_height + 1);
+    if (want > BOOT_MMB_VERIFY_CHUNK)
+        want = BOOT_MMB_VERIFY_CHUNK;
+
     zcl_mutex_lock(&c->write_lock);
-    const struct block_index *p = active_chain_at(chain, height);
-    bool ok = p && p->phashBlock && p->nHeight == height &&
-              (height == 0 || p->pprev == *prev);
-    if (ok) {
-        uint8_t zero[32] = {0};
-        mmb_leaf_from_block(leaf, p->phashBlock->data, p->nHeight, p->nTime,
+    size_t copied = 0;
+    for (size_t i = 0; i < want; i++) {
+        int h = (int)(start_height + (int64_t)i);
+        const struct block_index *p = active_chain_at(chain, h);
+        if (!p || !p->phashBlock || p->nHeight != h ||
+            (h > 0 && p->pprev != *prev)) {
+            copied = 0;
+            break;
+        }
+        uint8_t utxo_root[32] = {0};
+        if (have_roots && h > 0 && h % MMR_COMMITMENT_INTERVAL == 0) {
+            if (!coins_kv_boundary_roots_find(roots, h, utxo_root))
+                memset(utxo_root, 0, sizeof(utxo_root));
+        }
+        mmb_leaf_from_block(&out[i], p->phashBlock->data, p->nHeight, p->nTime,
                             p->nBits, p->hashFinalSaplingRoot.data,
-                            (const uint8_t *)p->nChainWork.pn, zero);
+                            (const uint8_t *)p->nChainWork.pn, utxo_root);
         *prev = p;
+        copied++;
     }
     zcl_mutex_unlock(&c->write_lock);
-    return ok;
-}
-
-static bool boot_mmb_boundary_root(int64_t height, struct mmb_leaf *leaf)
-{
-    sqlite3 *db = progress_store_db();
-    if (!db || height <= 0 || height % MMR_COMMITMENT_INTERVAL != 0) return true;
-    bool found = false;
-    if (!coins_kv_boundary_root_get(db, (int32_t)height, leaf->utxo_root, &found)) return false;
-    if (!found) memset(leaf->utxo_root, 0, sizeof(leaf->utxo_root));
-    return true;
-}
-
-
-/* Same preimage as mmb_hash_leaf; the large fixture compares every output
- * with the sealed scalar implementation. */
-static void boot_mmb_hash_leaf4(const struct mmb_leaf leaves[4],
-                                uint8_t out[4][32])
-{
-    uint8_t preimages[4][1 + MMB_LEAF_PREIMAGE_SIZE];
-    const uint8_t *msgs[4];
-    size_t lens[4];
-    for (size_t lane = 0; lane < 4; lane++) {
-        preimages[lane][0] = MMB_TAG_LEAF;
-        memcpy(preimages[lane] + 1, leaves[lane].block_hash, 32);
-        zcl_write_u32_le(preimages[lane] + 33, leaves[lane].height);
-        zcl_write_u32_le(preimages[lane] + 37, leaves[lane].timestamp);
-        zcl_write_u32_le(preimages[lane] + 41, leaves[lane].nBits);
-        memcpy(preimages[lane] + 45, leaves[lane].sapling_root, 32);
-        memcpy(preimages[lane] + 77, leaves[lane].chain_work, 32);
-        memcpy(preimages[lane] + 109, leaves[lane].utxo_root, 32);
-        msgs[lane] = preimages[lane];
-        lens[lane] = sizeof(preimages[lane]);
-    }
-    sha3_256_x4(msgs, lens, out);
+    return copied;
 }
 
 static bool boot_mmb_batch_matches(const struct mmb_leaf leaves[4],
@@ -399,7 +387,7 @@ static bool boot_mmb_batch_matches(const struct mmb_leaf leaves[4],
 {
     uint8_t expected[4][32];
     if (lanes == 4) {
-        boot_mmb_hash_leaf4(leaves, expected);
+        mmb_hash_leaves_x4(leaves, expected);
     } else {
         for (size_t lane = 0; lane < lanes; lane++)
             mmb_hash_leaf(&leaves[lane], expected[lane]);
@@ -414,32 +402,65 @@ static bool boot_mmb_batch_matches(const struct mmb_leaf leaves[4],
     return true;
 }
 
+static bool boot_mmb_verify_chunk(const struct mmb_leaf_store *store,
+                                  const struct mmb_leaf *leaves, size_t n,
+                                  int64_t start_height, int tip,
+                                  const uint8_t frontier[32])
+{
+    size_t idx = 0;
+    while (idx < n) {
+        size_t lanes = n - idx >= 4u ? 4u : n - idx;
+        const uint8_t *stored[4];
+        for (size_t l = 0; l < lanes; l++) {
+            stored[l] = mmb_leaf_store_get(
+                store, (uint64_t)(start_height + (int64_t)(idx + l)));
+            if (!stored[l])
+                return false;
+        }
+        if (!boot_mmb_batch_matches(leaves + idx, stored, lanes,
+                                    start_height + (int64_t)idx, tip, frontier))
+            return false;
+        idx += lanes;
+    }
+    return true;
+}
+
 static bool boot_mmb_store_matches_chain(const struct mmb_leaf_store *store,
                                          const struct active_chain *chain, int tip,
                                          const uint8_t frontier[32])
 {
     if (!store || !store->open || tip < 0 || store->num_leaves != (uint64_t)tip + 1)
         return false;
+    struct coins_kv_boundary_roots roots = {0};
+    sqlite3 *pdb = progress_store_db();
+    bool have_roots = false;
+    if (pdb) {
+        if (!coins_kv_boundary_roots_load_all(pdb, &roots))
+            return false;
+        have_roots = true;
+    }
+    struct mmb_leaf *chunk = zcl_calloc(BOOT_MMB_VERIFY_CHUNK, sizeof(*chunk),
+                                        "boot_mmb_verify_chunk");
+    if (!chunk) {
+        coins_kv_boundary_roots_free(&roots);
+        return false;
+    }
     const struct block_index *prev = NULL;
     int64_t height = 0;
+    bool ok = true;
     while (height <= tip) {
-        struct mmb_leaf leaves[4];
-        const uint8_t *stored[4];
-        size_t lanes = 0;
-        while (lanes < 4 && height <= tip) {
-            stored[lanes] = mmb_leaf_store_get(store, (uint64_t)height);
-            if (!stored[lanes] ||
-                !boot_mmb_copy_leaf(chain, (int)height, &prev, &leaves[lanes]) ||
-                !boot_mmb_boundary_root(height, &leaves[lanes]))
-                return false;
-            lanes++;
-            height++;
+        size_t n = boot_mmb_copy_chunk(chain, height, tip, &prev, &roots,
+                                       have_roots, chunk);
+        if (n == 0 ||
+            !boot_mmb_verify_chunk(store, chunk, n, height, tip, frontier)) {
+            ok = false;
+            break;
         }
-        if (!boot_mmb_batch_matches(leaves, stored, lanes,
-                                    height - (int64_t)lanes, tip, frontier))
-            return false;
+        height += (int64_t)n;
     }
-    return true;
+    free(chunk);
+    coins_kv_boundary_roots_free(&roots);
+    return ok;
 }
 
 static bool boot_mmb_validate_and_bind(const struct active_chain *chain)

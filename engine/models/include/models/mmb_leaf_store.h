@@ -97,6 +97,10 @@ uint64_t mmb_leaf_store_rebuild(struct mmb_leaf_store *store,
 bool mmb_leaf_store_hash_at(const void *chain_active, int height,
                             uint8_t out[32]);
 
+/* Hash 4 rich MMB leaves simultaneously via sha3_256_x4. Produces byte-identical
+ * digests to calling mmb_hash_leaf() four times. */
+void mmb_hash_leaves_x4(const struct mmb_leaf leaves[4], uint8_t out[4][32]);
+
 /* Append leaves for heights [from_height, tip] to a store whose existing
  * content is a valid prefix. Returns the number of leaves appended. Heights
  * without a leaf are skipped; the run stops at the first leaf that cannot be

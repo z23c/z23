@@ -6,7 +6,9 @@
  * 3M blocks × 32 bytes = 96 MB on disk, mmap'd for O(1) access. */
 
 #include "models/mmb_leaf_store.h"
+#include "base/serialize_le.h"
 #include "chain/mmr.h"                  /* MMR_COMMITMENT_INTERVAL boundary */
+#include "crypto/sha3.h"                /* sha3_256_x4 4-way batch hashing */
 #include "storage/coins_kv.h"           /* boundary utxo_root read */
 #include "storage/progress_store.h"     /* progress_store_db() handle */
 #include "platform/time_compat.h"
@@ -31,7 +33,7 @@
 #define ZCL_LEAF_STORE_OPEN_FLAGS (O_RDWR | O_CREAT)
 #endif
 
-#define MMB_LEAF_BATCH 128u
+#define MMB_LEAF_BATCH 1024u
 /* Largest leaf index whose 32 bytes still end inside a signed off_t. */
 #define MMB_LEAF_INDEX_LIMIT ((((uint64_t)INT64_MAX) - 32u) / 32u)
 
@@ -431,6 +433,70 @@ static bool mmb_leaf_flush(struct mmb_leaf_store *store, const uint8_t *bytes,
     return false;
 }
 
+void mmb_hash_leaves_x4(const struct mmb_leaf leaves[4], uint8_t out[4][32])
+{
+    uint8_t preimages[4][1 + MMB_LEAF_PREIMAGE_SIZE];
+    const uint8_t *msgs[4];
+    size_t lens[4];
+    for (size_t lane = 0; lane < 4; lane++) {
+        preimages[lane][0] = MMB_TAG_LEAF;
+        memcpy(preimages[lane] + 1, leaves[lane].block_hash, 32);
+        zcl_write_u32_le(preimages[lane] + 33, leaves[lane].height);
+        zcl_write_u32_le(preimages[lane] + 37, leaves[lane].timestamp);
+        zcl_write_u32_le(preimages[lane] + 41, leaves[lane].nBits);
+        memcpy(preimages[lane] + 45, leaves[lane].sapling_root, 32);
+        memcpy(preimages[lane] + 77, leaves[lane].chain_work, 32);
+        memcpy(preimages[lane] + 109, leaves[lane].utxo_root, 32);
+        msgs[lane] = preimages[lane];
+        lens[lane] = sizeof(preimages[lane]);
+    }
+    sha3_256_x4(msgs, lens, out);
+}
+
+static int mmb_leaf_build_cached(const struct active_chain *chain, int height,
+                                 const struct coins_kv_boundary_roots *roots,
+                                 bool roots_loaded, struct mmb_leaf *out)
+{
+    if (!chain || !out || height < 0)
+        return MMB_LEAF_LOOKUP_ABSENT;
+    const struct block_index *bi = active_chain_at(chain, height);
+    if (!bi || !bi->phashBlock || bi->nHeight != height)
+        return MMB_LEAF_LOOKUP_ABSENT;
+
+    uint8_t utxo_root[32] = {0};
+    if (bi->nHeight > 0 && bi->nHeight % MMR_COMMITMENT_INTERVAL == 0) {
+        if (!roots_loaded) {
+            LOG_ERROR("mmb_leaf_store",
+                      "boundary utxo_root for height %d cannot be read",
+                      bi->nHeight);
+            return MMB_LEAF_LOOKUP_ERROR;
+        }
+        if (!coins_kv_boundary_roots_find(roots, bi->nHeight, utxo_root))
+            memset(utxo_root, 0, sizeof(utxo_root));
+    }
+    mmb_leaf_from_block(out, bi->phashBlock->data, bi->nHeight, bi->nTime,
+                        bi->nBits, bi->hashFinalSaplingRoot.data,
+                        (const uint8_t *)bi->nChainWork.pn, utxo_root);
+    return MMB_LEAF_LOOKUP_OK;
+}
+
+static void mmb_leaf_hash_pending(const struct mmb_leaf pending[4],
+                                  size_t n_pending, uint8_t *batch,
+                                  size_t *used)
+{
+    if (n_pending == 4) {
+        uint8_t hashes[4][32];
+        mmb_hash_leaves_x4(pending, hashes);
+        memcpy(batch + (*used) * 32u, hashes, 4u * 32u);
+        *used += 4u;
+        return;
+    }
+    for (size_t i = 0; i < n_pending; i++) {
+        mmb_hash_leaf(&pending[i], batch + (*used) * 32u);
+        (*used)++;
+    }
+}
+
 /* Append the leaves for heights [from_height, tip] in order, skipping the
  * heights that have no leaf. The run stops at the first leaf that cannot be
  * built or written and keeps every whole leaf before it. */
@@ -440,11 +506,19 @@ static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
 {
     uint64_t count = 0;
     uint8_t batch[MMB_LEAF_BATCH * 32u];
+    struct mmb_leaf pending[4];
     size_t used = 0;
+    size_t n_pending = 0;
+
+    struct coins_kv_boundary_roots roots = {0};
+    sqlite3 *pdb = progress_store_db();
+    bool roots_loaded = pdb && coins_kv_boundary_roots_load_all(pdb, &roots);
+
     /* uint32_t: at a tip of INT_MAX the last h++ would overflow an int. */
     for (uint32_t u = (uint32_t)from_height; u <= (uint32_t)tip; u++) {
         int h = (int)u;
-        int lookup = mmb_leaf_lookup(chain, h, batch + used * 32u);
+        int lookup = mmb_leaf_build_cached(chain, h, &roots, roots_loaded,
+                                           &pending[n_pending]);
         if (lookup == MMB_LEAF_LOOKUP_ABSENT) continue;
         if (lookup < 0) {
             LOG_ERROR("mmb_leaf_store",
@@ -452,7 +526,10 @@ static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
                       "unreadable (%s)", h, store->path);
             break;
         }
-        used++;
+        n_pending++;
+        if (n_pending < 4) continue;
+        mmb_leaf_hash_pending(pending, n_pending, batch, &used);
+        n_pending = 0;
         if (used < MMB_LEAF_BATCH) continue;
         bool flushed = mmb_leaf_flush(store, batch, used, &count);
         used = 0;
@@ -463,10 +540,13 @@ static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
             break;
         }
     }
+    if (n_pending > 0)
+        mmb_leaf_hash_pending(pending, n_pending, batch, &used);
     if (used && !mmb_leaf_flush(store, batch, used, &count))
         LOG_ERROR("mmb_leaf_store",
                   "append run: last %zu leaves not written to %s",
                   used, store->path);
+    coins_kv_boundary_roots_free(&roots);
     return count;
 }
 

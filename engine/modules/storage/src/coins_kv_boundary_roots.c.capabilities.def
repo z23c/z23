@@ -1,0 +1,6 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare read-only SQLite range-scan and logging capabilities. */
+ZCL_MODULE_CAPABILITY("engine/modules/storage/src/coins_kv_boundary_roots.c",
+    CAP_FS_READ|CAP_FS_WRITE,
+    "Runs a read-only SQLite range scan over progress_meta; generic SQLite "
+    "APIs and allocation logging are classified CAP_FS_READ|CAP_FS_WRITE.")

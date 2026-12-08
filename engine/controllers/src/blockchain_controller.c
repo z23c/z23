@@ -23,6 +23,7 @@
 #include "core/uint256.h"
 #include "json/json.h"
 #include "models/database.h"
+#include "models/mmb_leaf_store.h"
 #include "primitives/block.h"
 #include "storage/coins_kv.h"           /* boundary utxo_root read */
 #include "storage/progress_store.h"     /* progress_store_db() handle */
@@ -258,6 +259,21 @@ void rpc_blockchain_mmb_init_from_state(struct node_db *ndb)
     pthread_mutex_unlock(&g_mmb_lock);
 }
 
+static void mmb_catchup_flush_batch(struct mmb *m,
+                                    const struct mmb_leaf batch[4],
+                                    size_t n_batch)
+{
+    if (n_batch == 4) {
+        uint8_t hashes[4][32];
+        mmb_hash_leaves_x4(batch, hashes);
+        for (size_t i = 0; i < 4; i++)
+            mmb_append_hash(m, hashes[i]);
+        return;
+    }
+    for (size_t i = 0; i < n_batch; i++)
+        mmb_append(m, &batch[i]);
+}
+
 void rpc_blockchain_mmb_catchup(struct main_state *ms)
 {
     if (!ms) return;
@@ -276,35 +292,41 @@ void rpc_blockchain_mmb_catchup(struct main_state *ms)
 
     int start = mmb_height + 1;
     int64_t t0 = (int64_t)platform_time_wall_time_t();
+    struct coins_kv_boundary_roots roots = {0};
     sqlite3 *pdb = progress_store_db();
+    bool roots_loaded = pdb && coins_kv_boundary_roots_load_all(pdb, &roots);
+
+    struct mmb_leaf batch[4];
+    size_t n_batch = 0;
     for (int h = start; h <= chain_height; h++) {
         const struct block_index *bi = active_chain_at(&ms->chain_active, h);
-        if (bi && bi->phashBlock) {
-            /* At a 100-block boundary, read the utxo_root the live connect path
-             * recorded so the catch-up leaf hash is byte-identical to it. The
-             * boundary root is NOT recoverable from the leaf store (it keeps
-             * only 32-byte hashes), so it MUST come from the persisted table; a
-             * missing entry falls back to the zero sentinel — that height's
-             * leaf is then the pre-keystone hash until a forward pass stamps it
-             * (the keystone binding for that boundary is simply absent, never
-             * forged). */
-            uint8_t utxo_root[32] = {0};
-            if (pdb && bi->nHeight > 0 &&
-                bi->nHeight % MMR_COMMITMENT_INTERVAL == 0) {
-                bool found = false;
-                coins_kv_boundary_root_get(pdb, bi->nHeight, utxo_root, &found);
-                if (!found) memset(utxo_root, 0, 32);
-            }
-            struct mmb_leaf leaf;
-            mmb_leaf_from_block(&leaf,
-                bi->phashBlock->data,
-                bi->nHeight, bi->nTime, bi->nBits,
-                bi->hashFinalSaplingRoot.data,
-                (const uint8_t *)bi->nChainWork.pn,
-                utxo_root);
-            mmb_append(&g_mmb, &leaf);
+        if (!bi || !bi->phashBlock)
+            continue;
+        /* At a 100-block boundary, read the utxo_root the live connect path
+         * recorded so the catch-up leaf hash is byte-identical to it. A
+         * missing entry falls back to the zero sentinel — that height's leaf
+         * is then the pre-keystone hash until a forward pass stamps it. */
+        uint8_t utxo_root[32] = {0};
+        if (roots_loaded && bi->nHeight > 0 &&
+            bi->nHeight % MMR_COMMITMENT_INTERVAL == 0) {
+            if (!coins_kv_boundary_roots_find(&roots, bi->nHeight, utxo_root))
+                memset(utxo_root, 0, 32);
+        }
+        mmb_leaf_from_block(&batch[n_batch],
+            bi->phashBlock->data,
+            bi->nHeight, bi->nTime, bi->nBits,
+            bi->hashFinalSaplingRoot.data,
+            (const uint8_t *)bi->nChainWork.pn,
+            utxo_root);
+        n_batch++;
+        if (n_batch == 4) {
+            mmb_catchup_flush_batch(&g_mmb, batch, n_batch);
+            n_batch = 0;
         }
     }
+    if (n_batch > 0)
+        mmb_catchup_flush_batch(&g_mmb, batch, n_batch);
+    coins_kv_boundary_roots_free(&roots);
     uint32_t mountains = g_mmb.num_mountains;
     pthread_mutex_unlock(&g_mmb_lock);
     int64_t elapsed = (int64_t)platform_time_wall_time_t() - t0;

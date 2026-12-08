@@ -311,6 +311,27 @@ bool coins_kv_boundary_root_set_in_tx(struct sqlite3 *db, int32_t height,
 bool coins_kv_boundary_root_get(struct sqlite3 *db, int32_t height,
                                 uint8_t out_utxo_root[32], bool *found);
 
+/* Bulk snapshot of all persisted "mmb_utxo_root:<height>" boundary roots,
+ * sorted ascending by height. Avoids tens of thousands of per-boundary
+ * sqlite3_prepare_v2/step/finalize calls during MMB catchup, rebuild, and
+ * startup verification. Returns false on NULL arguments, SQLite read error,
+ * or allocation failure (out is left empty). */
+struct coins_kv_boundary_root_entry {
+    int32_t height;
+    uint8_t root[32];
+};
+
+struct coins_kv_boundary_roots {
+    struct coins_kv_boundary_root_entry *entries;
+    size_t count;
+};
+
+bool coins_kv_boundary_roots_load_all(struct sqlite3 *db,
+                                      struct coins_kv_boundary_roots *out);
+void coins_kv_boundary_roots_free(struct coins_kv_boundary_roots *roots);
+bool coins_kv_boundary_roots_find(const struct coins_kv_boundary_roots *roots,
+                                  int32_t height, uint8_t out_utxo_root[32]);
+
 /* Block-bound boundary record ("coin_root_v2:<height>", 64 bytes: block hash,
  * then coins_kv_commitment). Written by tip_finalize only when the applied
  * frontier equals height + 1, so the root is the coin set after exactly that

@@ -17,6 +17,7 @@
 #include "validation/chainstate.h"
 #include "test/mmb_chain_fixture.h"
 #include "crypto/sha3.h"
+#include "storage/coins_kv.h"
 #include "storage/progress_store.h"
 #ifndef _WIN32
 #include <pthread.h>
@@ -1123,6 +1124,98 @@ static int boot_flyclient_sparse_checks(const char *dir)
 }
 #endif
 
+static int mmb_hash_leaves_x4_checks(void)
+{
+    int failures = 0;
+    struct mmb_leaf leaves[4];
+    uint8_t got[4][32], want[4][32];
+    for (size_t i = 0; i < 4; i++) {
+        uint8_t bh[32], sr[32], cw[32], ur[32];
+        memset(bh, (int)(0x10 + i), 32);
+        memset(sr, (int)(0x20 + i), 32);
+        memset(cw, (int)(0x30 + i), 32);
+        memset(ur, (int)(i == 2 ? 0x42 : 0x00), 32);
+        mmb_leaf_from_block(&leaves[i], bh, (uint32_t)(100 * i),
+                            (uint32_t)(1700000000u + i), 0x1d00ffffu,
+                            sr, cw, ur);
+        mmb_hash_leaf(&leaves[i], want[i]);
+    }
+    mmb_hash_leaves_x4(leaves, got);
+    bool match = true;
+    for (size_t i = 0; i < 4; i++)
+        match = match && memcmp(got[i], want[i], 32) == 0;
+    BFC_CHECK("mmb_hash_leaves_x4 matches scalar mmb_hash_leaf", match);
+    return failures;
+}
+
+static bool boundary_roots_seed_fixture(sqlite3 *db, const uint8_t r100[32],
+                                        const uint8_t r200[32],
+                                        const uint8_t r300[32])
+{
+    bool ok = coins_kv_boundary_root_set(db, 300, r300);
+    ok = ok && coins_kv_boundary_root_set(db, 100, r100);
+    ok = ok && coins_kv_boundary_root_set(db, 200, r200);
+    ok = ok && progress_meta_set(db, "mmb_utxo_root:bad", r100, 32);
+    ok = ok && progress_meta_set(db, "mmb_utxo_root:0100", r200, 32);
+    ok = ok && progress_meta_set(db, "mmb_utxo_root:400", r100, 16);
+    ok = ok && progress_meta_set(db, "other_key", r100, 32);
+    return ok;
+}
+
+static bool boundary_roots_match_expected(
+    const struct coins_kv_boundary_roots *roots, const uint8_t r100[32],
+    const uint8_t r200[32], const uint8_t r300[32])
+{
+    uint8_t got[32];
+    if (roots->count != 3)
+        return false;
+    if (!coins_kv_boundary_roots_find(roots, 100, got) || memcmp(got, r100, 32) != 0)
+        return false;
+    if (!coins_kv_boundary_roots_find(roots, 200, got) || memcmp(got, r200, 32) != 0)
+        return false;
+    if (!coins_kv_boundary_roots_find(roots, 300, got) || memcmp(got, r300, 32) != 0)
+        return false;
+    return !coins_kv_boundary_roots_find(roots, 0, got) &&
+           !coins_kv_boundary_roots_find(roots, 150, got) &&
+           !coins_kv_boundary_roots_find(roots, 400, got) &&
+           !coins_kv_boundary_roots_find(roots, -1, got);
+}
+
+static int boundary_roots_bulk_checks(void)
+{
+    int failures = 0;
+    struct coins_kv_boundary_roots roots;
+    uint8_t dummy[32] = {0};
+    BFC_CHECK("boundary_roots load rejects NULL db",
+              !coins_kv_boundary_roots_load_all(NULL, &roots));
+    BFC_CHECK("boundary_roots find rejects NULL roots",
+              !coins_kv_boundary_roots_find(NULL, 100, dummy));
+
+    char bdir[256];
+    test_make_tmpdir(bdir, sizeof(bdir), "boot_flyclient_br", "db");
+    bool opened = progress_store_open(bdir);
+    BFC_CHECK("boundary_roots tmp progress_store opens", opened);
+    if (!opened) {
+        test_cleanup_tmpdir(bdir);
+        return failures;
+    }
+    sqlite3 *db = progress_store_db();
+    uint8_t r100[32], r200[32], r300[32];
+    memset(r100, 0x11, 32);
+    memset(r200, 0x22, 32);
+    memset(r300, 0x33, 32);
+    BFC_CHECK("boundary_roots fixture rows written",
+              boundary_roots_seed_fixture(db, r100, r200, r300));
+
+    bool loaded = coins_kv_boundary_roots_load_all(db, &roots);
+    BFC_CHECK("boundary_roots bulk load finds exact 3 sorted roots",
+              loaded && boundary_roots_match_expected(&roots, r100, r200, r300));
+    coins_kv_boundary_roots_free(&roots);
+    progress_store_close();
+    test_cleanup_tmpdir(bdir);
+    return failures;
+}
+
 int test_boot_flyclient(void)
 {
     int failures = 0;
@@ -1142,6 +1235,8 @@ int test_boot_flyclient(void)
     BFC_CHECK("utxo sha3 provider rejects missing context",
               !boot_compute_utxo_sha3(sha3, &count, NULL));
 
+    failures += mmb_hash_leaves_x4_checks();
+    failures += boundary_roots_bulk_checks();
     failures += snapshot_write_checks();
     failures += snapshot_output_failure_checks();
     failures += snapshot_refusal_checks();
