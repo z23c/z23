@@ -333,6 +333,7 @@ static bool boot_cutover_load_chain_binding(struct boot_cutover_env *e, struct a
     const struct chain_params *params, struct block_index **tip,
     const struct wallet_cutover_binding *expected)
 {
+    bool completed_route = expected != NULL;
     if (!boot_pending_bind_storage(e, ctx)) return false;
     struct zcl_result loaded = boot_try_rebuild_block_index_from_projection(
         e->state, params, 0, false);
@@ -340,19 +341,20 @@ static bool boot_cutover_load_chain_binding(struct boot_cutover_env *e, struct a
     struct boot_derived_coins_best coins;
     if (!boot_derive_coins_best(&coins) || !coins.hash_found || coins.height < 0)
         return false;
+    const struct wallet_cutover_binding *active_binding = expected;
     struct wallet_cutover_binding pending;
-    if (!expected) {
+    if (!active_binding) {
         if (wallet_sqlite_cutover_read(e->wallet_db, &pending) != WALLET_CUTOVER_PENDING) return false;
-        expected = &pending;
+        active_binding = &pending;
     }
     struct uint256 installed_hash;
-    memcpy(installed_hash.data, expected->target_hash, sizeof(installed_hash.data));
+    memcpy(installed_hash.data, active_binding->target_hash, sizeof(installed_hash.data));
     struct uint256 hash;
     memcpy(hash.data, coins.hash, sizeof(hash.data));
-    (void)boot_pending_island_prepare(e->state, expected, coins.height, &hash);
+    (void)boot_pending_island_prepare(e->state, active_binding, coins.height, &hash);
     enum boot_pending_restore_result restored = boot_wallet_pending_restore(
         e->state, csr_instance(), coins.height, &hash,
-        expected->target_height, &installed_hash);
+        active_binding->target_height, &installed_hash);
     if (restored != BOOT_PENDING_RESTORE_OK) {
         LOG_ERROR("wallet", "pending wallet chain restore refused: %d (coins tip h=%d is %s the %zu-entry "
                   "block index rebuilt from the projection)", (int)restored, coins.height, block_map_find(
@@ -360,6 +362,8 @@ static bool boot_cutover_load_chain_binding(struct boot_cutover_env *e, struct a
         return false;
     }
     *tip = active_chain_tip(&e->state->chain_active);
+    if (!completed_route)
+        (void)boot_pending_island_note_partial_projection(active_binding, *tip);
     if (!e->gate_index(ctx, true)) return false;
     set_sapling_checkpoint_datadir(ctx->datadir);
     if (!sapling_checkpoint_path()) return false;

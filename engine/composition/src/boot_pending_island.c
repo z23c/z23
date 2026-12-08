@@ -37,6 +37,12 @@
 #define BPI_SUBSYS "wallet"
 
 static bool g_bpi_active;
+/* True when the projection-only pending boot restored a tip that is NOT
+ * contiguously linked to genesis (e.g. a seeded-header rung tail in
+ * block_index_projection without 0..rung-N). Like an in-memory island, it
+ * completes the wallet cutover and hands off to one clean restart onto the
+ * full flat block_index.bin instead of launching services on a partial map. */
+static bool g_bpi_partial_projection;
 /* Set only by boot_pending_island_restart_due, which boot_pending_finish
  * reaches after the existing replay returned BOOT_PENDING_COMPLETE. */
 static bool g_bpi_completed;
@@ -131,47 +137,96 @@ enum boot_pending_island_result boot_pending_island_prepare(struct main_state *m
     return r;
 }
 
+static bool bpi_tip_reaches_genesis(const struct block_index *tip)
+{
+    const struct block_index *p = tip;
+    while (p && p->nHeight > 0) {
+        if (!p->pprev || p->pprev->nHeight != p->nHeight - 1)
+            return false; // raw-return-ok:unrooted-projection-chain
+        p = p->pprev;
+    }
+    return p && p->nHeight == 0;
+}
+
+bool boot_pending_island_note_partial_projection(
+    const struct wallet_cutover_binding *binding, const struct block_index *tip)
+{
+    if (!binding || !tip || tip->nHeight <= 0 || g_bpi_active)
+        return false; // raw-return-ok:already-handled-or-genesis
+    if (flysync_island_phase() != FLYSYNC_OFF || flysync_island_requested())
+        return false; // raw-return-ok:flysync-intentionally-serves-island
+    if (bpi_tip_reaches_genesis(tip))
+        return false; // raw-return-ok:projection-contiguous-to-genesis
+    g_bpi_partial_projection = true;
+    LOG_WARN(BPI_SUBSYS,
+             "pending cutover: projection-rebuilt index for h=%d does not link "
+             "to genesis; will restart onto the full flat block index after "
+             "replay completes",
+             (int)tip->nHeight);
+    return true;
+}
+
 bool boot_pending_island_active(void) { return g_bpi_active; }
 
-/* An in-memory island never serves: after the replay completes the cutover the
- * caller arms the restart handoff instead of starting services, and the next
- * boot loads the full flat index. */
+/* An in-memory island or unrooted partial projection never serves: after the
+ * replay completes the cutover the caller arms the restart handoff instead of
+ * starting services, and the next boot loads the full flat index. */
 bool boot_pending_island_restart_due(const struct wallet_cutover_binding *binding)
 {
-    if (!g_bpi_active || !binding) return false;
+    if ((!g_bpi_active && !g_bpi_partial_projection) || !binding)
+        return false; // raw-return-ok:no-handoff-required
     g_bpi_completed = true;
     g_bpi_completed_binding = *binding;
-    LOG_WARN(BPI_SUBSYS, "wallet cutover to h=%d completed on the in-memory rung window; restarting "
-             "once so the node boots on its full block index", (int)binding->target_height);
+    LOG_WARN(BPI_SUBSYS, "wallet cutover to h=%d completed on %s; restarting "
+             "once so the node boots on its full block index",
+             (int)binding->target_height,
+             g_bpi_active ? "the in-memory rung window"
+                          : "a partial projection index");
+    return true;
+}
+
+static bool bpi_completed_record_valid(struct wallet_sqlite *wallet_db,
+                                       const struct wallet_cutover_binding *binding)
+{
+    struct wallet_cutover_binding completed;
+    enum wallet_cutover_observation_status obs =
+        wallet_sqlite_cutover_observe_completed(wallet_db, &completed);
+    if (!binding->history_identity_present) {
+        if (obs != WALLET_CUTOVER_OBS_ABSENT) {
+            LOG_ERROR(BPI_SUBSYS, "pending island: restart refused: a legacy completion leaves no completion "
+                      "record, but one is present or unreadable");
+            return false;
+        }
+        return true;
+    }
+    if (obs != WALLET_CUTOVER_OBS_FOUND ||
+        !wallet_cutover_binding_equal(&completed, binding)) {
+        LOG_ERROR(BPI_SUBSYS, "pending island: restart refused: bound completion record missing or mismatched");
+        return false;
+    }
     return true;
 }
 
 /* The restart handoff after completion. This process must itself have seen
  * the existing replay complete this exact binding, and the PENDING record must
- * be retired. A legacy completion writes no completion record (only a bound
- * binding gets one: wallet_sqlite_cutover.c wsql_cutover_record_completed,
- * wallet_sqlite_scan_state.c wss_authority_completed), and this route is
- * legacy only, so the observation must be ABSENT; anything else refuses. */
+ * be retired. */
 bool boot_pending_island_handoff_ready(struct boot_cutover_env *e,
                                        const struct wallet_cutover_binding *binding)
 {
-    if (!g_bpi_active || !g_bpi_completed || !e || !e->wallet_db || !binding) return false;
+    if ((!g_bpi_active && !g_bpi_partial_projection) || !g_bpi_completed ||
+        !e || !e->wallet_db || !binding)
+        return false; // raw-return-ok:handoff-not-armed
     if (!wallet_cutover_binding_equal(&g_bpi_completed_binding, binding)) {
         LOG_ERROR(BPI_SUBSYS, "pending island: restart refused: the binding differs from the one this "
                   "boot completed");
         return false;
     }
-    struct wallet_cutover_binding record, completed;
+    struct wallet_cutover_binding record;
     if (wallet_sqlite_cutover_read(e->wallet_db, &record) != WALLET_CUTOVER_ABSENT) {
         LOG_ERROR(BPI_SUBSYS, "pending island: restart refused: the wallet cutover record is not retired");
         return false;
     }
-    if (wallet_sqlite_cutover_observe_completed(e->wallet_db, &completed) != WALLET_CUTOVER_OBS_ABSENT) {
-        LOG_ERROR(BPI_SUBSYS, "pending island: restart refused: a legacy completion leaves no completion "
-                  "record, but one is present or unreadable");
-        return false;
-    }
-    return true;
+    return bpi_completed_record_valid(e->wallet_db, binding);
 }
 
 #ifdef ZCL_TESTING
@@ -179,6 +234,7 @@ void boot_pending_island_test_reset(void)
 {
     if (g_bpi_active) island_anchor_unregister();
     g_bpi_active = false;
+    g_bpi_partial_projection = false;
     g_bpi_completed = false;
     memset(&g_bpi_completed_binding, 0, sizeof(g_bpi_completed_binding));
 }

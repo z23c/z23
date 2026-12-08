@@ -333,6 +333,57 @@ static int nw_pending_island_registers(struct nw_pending_restore_fixture *f, str
     return failures;
 }
 
+/* A projection-only cutover boot whose tip is present in the projection tail
+ * (e.g. rung-11..rung) without contiguous ancestry to genesis must still hand
+ * off to a full flat-index boot instead of starting services on a partial map. */
+static int nw_pending_partial_projection_handoff(struct nw_pending_restore_fixture *f,
+    const struct wallet_cutover_binding *b)
+{
+    int failures = 0;
+    struct wallet_sqlite ws = {0};
+    bool wallet = wallet_sqlite_open_r(&ws, f->replay.ndb.db).ok;
+    struct boot_cutover_env env = {.wallet_db = &ws};
+    boot_pending_island_test_reset();
+
+    struct block_index gen = {0}, h1 = {0}, h2 = {0};
+    gen.nHeight = 0;
+    h1.nHeight = 1; h1.pprev = &gen;
+    h2.nHeight = 2; h2.pprev = &h1;
+    NW_CHECK("partial projection: contiguous genesis-linked chain triggers no extra restart",
+        wallet && !boot_pending_island_note_partial_projection(b, &h2) &&
+        !boot_pending_island_restart_due(b));
+
+    struct block_index tail_root = {0}, tail_tip = {0};
+    tail_root.nHeight = NW_ISLAND_H - 1;
+    tail_tip.nHeight = NW_ISLAND_H;
+    tail_tip.pprev = &tail_root;
+    flysync_island_set_requested(true);
+    NW_CHECK("partial projection: FlySync request suppresses full-index restart handoff",
+        !boot_pending_island_note_partial_projection(b, &tail_tip) &&
+        !boot_pending_island_restart_due(b));
+    flysync_island_set_requested(false);
+    NW_CHECK("partial projection: unrooted projection tail arms full-index restart handoff",
+        boot_pending_island_note_partial_projection(b, &tail_tip) &&
+        !boot_pending_island_active() &&
+        !boot_pending_island_handoff_ready(&env, b) &&
+        boot_pending_island_restart_due(b) &&
+        boot_pending_island_handoff_ready(&env, b));
+
+    struct wallet_cutover_binding bound = *b;
+    bound.history_identity_present = true;
+    boot_pending_island_test_reset();
+    NW_CHECK("partial projection: bound completion without completed record is refused",
+        boot_pending_island_note_partial_projection(&bound, &tail_tip) &&
+        boot_pending_island_restart_due(&bound) &&
+        !boot_pending_island_handoff_ready(&env, &bound));
+
+    boot_pending_island_test_reset();
+    NW_CHECK("partial projection: reset clears partial-projection restart handoff",
+        !boot_pending_island_restart_due(b) && !boot_pending_island_handoff_ready(&env, b));
+    if (wallet) wallet_sqlite_close(&ws);
+    return failures;
+}
+
 /* The measured fresh-node state: a legacy pending cutover to a baked rung whose
  * coins tip the projection-only index lacks. */
 static int nw_pending_island_case(void)
@@ -359,6 +410,7 @@ static int nw_pending_island_case(void)
     failures += nw_pending_island_skips(&f, &is, &b, &coins, map_before);
     failures += nw_pending_island_refusals(&f, &is, &b, &coins, map_before);
     failures += nw_pending_island_registers(&f, &is, &b, &coins);
+    failures += nw_pending_partial_projection_handoff(&f, &b);
     nw_island_overrides(NULL);
     flysync_island_test_reset();
     nw_pending_restore_close(&f);

@@ -155,9 +155,12 @@ enum boot_pending_island_result { BOOT_PENDING_ISLAND_SKIPPED, BOOT_PENDING_ISLA
     BOOT_PENDING_ISLAND_REFUSED };
 enum boot_pending_island_result boot_pending_island_prepare(struct main_state *ms,
     const struct wallet_cutover_binding *binding, int32_t coins_height, const struct uint256 *coins_hash);
+bool boot_pending_island_note_partial_projection(
+    const struct wallet_cutover_binding *binding, const struct block_index *tip);
 bool boot_pending_island_active(void);
 /* After BOOT_PENDING_COMPLETE: true when this process holds an in-memory
- * island, which must never start services; the caller arms the restart. */
+ * island or a partial unrooted projection index, which must never start
+ * services; the caller arms the restart onto the full flat block index. */
 bool boot_pending_island_restart_due(const struct wallet_cutover_binding *binding);
 bool boot_pending_island_handoff_ready(struct boot_cutover_env *env,
                                        const struct wallet_cutover_binding *binding);
