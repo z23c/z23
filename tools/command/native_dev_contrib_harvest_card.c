@@ -46,14 +46,38 @@ static const char *hv_diff_m(int m)
     return "L";
 }
 
+static const struct {
+    const char *pre;
+    const char *area;
+} hv_area_map[] = {
+    {"docs/", "docs-claims"},
+    {"platform/modules/sha3/", "crypto-tests"},
+    {"platform/modules/mlkem/", "crypto-tests"},
+    {"platform/modules/slhdsa/", "crypto-tests"},
+    {"platform/modules/codec/", "codecs-parsers"},
+    {"platform/modules/encoding/", "codecs-parsers"},
+    {"platform/modules/json/", "codecs-parsers"},
+    {"platform/modules/blobmerkle/", "codecs-parsers"},
+    {"platform/modules/mmb/", "codecs-parsers"},
+    {"engine/jobs/", "codecs-parsers"},
+    {"engine/modules/storage/", "codecs-parsers"},
+    {"engine/modules/chainlog/", "codecs-parsers"},
+    {"platform/", "win32-portability"},
+    {"contexts/commons/", "commons-packages"},
+    {"tools/", "cli-ux"},
+    {"apps/", "cli-ux"},
+    {"engine/", "rest-api"},
+};
+
 static const char *hv_area(const char *path)
 {
-    if (strncmp(path, "docs/", 5) == 0) return "docs-claims";
-    if (strncmp(path, "platform/", 9) == 0) return "win32-portability";
-    if (strncmp(path, "contexts/commons/", 17) == 0) return "commons-packages";
-    if (strncmp(path, "tools/", 6) == 0 || strncmp(path, "apps/", 5) == 0)
-        return "cli-ux";
-    if (strncmp(path, "engine/", 7) == 0) return "rest-api";
+    size_t i;
+    if (!path) return "review-audit";
+    for (i = 0; i < sizeof hv_area_map / sizeof hv_area_map[0]; i++) {
+        size_t n = strlen(hv_area_map[i].pre);
+        if (strncmp(path, hv_area_map[i].pre, n) == 0)
+            return hv_area_map[i].area;
+    }
     return "review-audit";
 }
 

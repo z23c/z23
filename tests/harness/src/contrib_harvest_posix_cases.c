@@ -40,6 +40,48 @@ static int px_fail(int id, const char *text, const char *path, int want,
     return 1;
 }
 
+static int hv_area_case(const char *path, const char *want)
+{
+    struct zcl_hv_acc a;
+    struct zcl_harvest_options o;
+    struct zcl_harvest_card cards[2];
+    memset(&a, 0, sizeof a);
+    memset(&o, 0, sizeof o);
+    memset(cards, 0, sizeof cards);
+    a.cards = cards;
+    a.cap = 2;
+    a.opt = &o;
+    a.min_m = 15;
+    a.max_m = 30;
+    a.max_loc = 400;
+    zcl_hv_emit_complexity(&a, path, "demo", 16, 1, 20);
+    if (a.n != 1 || strcmp(cards[0].area, want) != 0) {
+        printf("contrib_harvest_area: %s got '%s' want '%s'\n",
+               path, a.n ? cards[0].area : "(none)", want);
+        return 1;
+    }
+    return 0;
+}
+
+static int hv_area_cases(void)
+{
+    int f = 0;
+    f += hv_area_case("docs/README.md", "docs-claims");
+    f += hv_area_case("platform/modules/sha3/src/sha3.c", "crypto-tests");
+    f += hv_area_case("platform/modules/mlkem/src/kem.c", "crypto-tests");
+    f += hv_area_case("platform/modules/codec/src/codec.c", "codecs-parsers");
+    f += hv_area_case("platform/modules/mmb/src/mmb.c", "codecs-parsers");
+    f += hv_area_case("engine/jobs/src/utxo_apply_stage.c", "codecs-parsers");
+    f += hv_area_case("engine/modules/storage/src/coins_kv.c", "codecs-parsers");
+    f += hv_area_case("platform/modules/platform/src/os_proc.c",
+                      "win32-portability");
+    f += hv_area_case("contexts/commons/src/pkg.c", "commons-packages");
+    f += hv_area_case("tools/command/demo.c", "cli-ux");
+    f += hv_area_case("engine/controllers/src/api.c", "rest-api");
+    f += hv_area_case("cognition/modules/foo.c", "review-audit");
+    return f;
+}
+
 int contrib_harvest_posix_cases(void)
 {
     int failures = 0;
@@ -207,6 +249,7 @@ int contrib_harvest_posix_cases(void)
         "int live(void) { fork(); return 0; }\n"
         "#endif\n",
         "broker_shape.c", 0, NULL);
+    failures += hv_area_cases();
     if (failures)
         printf("contrib_harvest_posix_cases: %d FAILED\n", failures);
     else
