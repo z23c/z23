@@ -30,6 +30,7 @@ bool boot_mmb_leaf_store_available(const struct active_chain *chain);
 #ifdef ZCL_TESTING
 bool boot_mmb_leaf_store_test_verify(const struct active_chain *chain);
 void boot_mmb_test_height_hook(void (*hook)(void));
+void boot_mmb_test_set_parallel_min(int min_tip);
 #endif
 
 bool boot_build_flyclient_proof(struct fc_response *resp,

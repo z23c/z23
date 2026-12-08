@@ -1313,6 +1313,59 @@ static int mmb_catchup_from_leaf_store_checks(const char *dir)
     return failures;
 }
 
+static int mmb_parallel_verify_checks(const char *dir)
+{
+    int failures = 0;
+    enum { CHAIN_N = 80 };
+    struct mmb_chain_fixture fx;
+    bool ready = mmb_chain_fixture_init(&fx, CHAIN_N);
+    BFC_CHECK("mmb parallel verify fixture ready", ready);
+    if (!ready) return failures;
+
+    char path[PATH_MAX];
+    int pn = snprintf(path, sizeof(path), "%s/mmb_parallel_leaves.bin", dir);
+    bool opened = pn > 0 && (size_t)pn < sizeof(path) &&
+                  mmb_leaf_store_open(&g_mmb_leaf_store, path);
+    bool built = opened &&
+                 mmb_leaf_store_rebuild(&g_mmb_leaf_store, &fx.chain) == CHAIN_N;
+    boot_mmb_test_set_parallel_min(16);
+    BFC_CHECK("mmb parallel 4-shard verify accepts valid chain",
+              built && boot_mmb_leaf_store_test_verify(&fx.chain));
+
+    /* Corrupt one leaf in each shard (0, 20, 40, 79) and verify rejection. */
+    static const uint64_t probe_idx[4] = { 0u, 20u, 40u, CHAIN_N - 1u };
+    bool all_caught = built;
+    for (size_t i = 0; i < 4u && all_caught; i++) {
+        uint8_t saved[32], bad[32];
+        const uint8_t *cur = mmb_leaf_store_get(&g_mmb_leaf_store, probe_idx[i]);
+        if (!cur) { all_caught = false; break; }
+        memcpy(saved, cur, 32);
+        memcpy(bad, cur, 32);
+        bad[0] ^= 0x80u;
+        bool wrote = mmb_leaf_store_write_at(&g_mmb_leaf_store, probe_idx[i], bad) &&
+                     mmb_leaf_store_remap(&g_mmb_leaf_store);
+        bool rejected = wrote && !boot_mmb_leaf_store_test_verify(&fx.chain);
+        bool restored = mmb_leaf_store_write_at(&g_mmb_leaf_store, probe_idx[i], saved) &&
+                        mmb_leaf_store_remap(&g_mmb_leaf_store);
+        all_caught = rejected && restored;
+    }
+    BFC_CHECK("mmb parallel 4-shard verify rejects corrupted leaf in every shard",
+              all_caught && boot_mmb_leaf_store_test_verify(&fx.chain));
+
+    /* Break pprev right at a shard boundary (height 20) and verify rejection. */
+    struct block_index *saved_prev = fx.bi[20].pprev;
+    fx.bi[20].pprev = &fx.bi[18];
+    bool boundary_rejected = !boot_mmb_leaf_store_test_verify(&fx.chain);
+    fx.bi[20].pprev = saved_prev;
+    BFC_CHECK("mmb parallel 4-shard verify rejects broken pprev at shard boundary",
+              boundary_rejected && boot_mmb_leaf_store_test_verify(&fx.chain));
+
+    boot_mmb_test_set_parallel_min(16384);
+    mmb_leaf_store_close(&g_mmb_leaf_store);
+    mmb_chain_fixture_free(&fx);
+    return failures;
+}
+
 int test_boot_flyclient(void)
 {
     int failures = 0;
@@ -1354,6 +1407,7 @@ int test_boot_flyclient(void)
     char catchup_dir[PATH_MAX];
     test_make_tmpdir(catchup_dir, sizeof(catchup_dir), "boot_flyclient_mmb", "dir");
     failures += mmb_catchup_from_leaf_store_checks(catchup_dir);
+    failures += mmb_parallel_verify_checks(catchup_dir);
     test_cleanup_tmpdir(catchup_dir);
 
     BFC_CHECK("mmb leaf store prepare rejects missing service",

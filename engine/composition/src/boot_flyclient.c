@@ -3,6 +3,7 @@
 #include "config/boot_flyclient.h"
 #include "boot_timing_marks_internal.h"
 
+#include "config/boot_background_workers.h"
 #include "config/boot_consensus_bundle_marker.h"
 #include "config/boot_internal.h"
 #include "config/consensus_state_install_runtime.h"
@@ -38,9 +39,14 @@ static uint64_t g_mmb_count;
 
 #ifdef ZCL_TESTING
 static void (*g_mmb_height_hook)(void);
+static int g_mmb_verify_parallel_min = 16384;
 void boot_mmb_test_height_hook(void (*hook)(void))
 {
     g_mmb_height_hook = hook;
+}
+void boot_mmb_test_set_parallel_min(int min_tip)
+{
+    g_mmb_verify_parallel_min = min_tip > 0 ? min_tip : 16384;
 }
 #endif
 
@@ -341,7 +347,9 @@ bool boot_reconcile_mmb_leaf_store(struct mmb_leaf_store *store,
     return true;
 }
 
-#define BOOT_MMB_VERIFY_CHUNK 256u
+#define BOOT_MMB_VERIFY_CHUNK 1024u
+#define BOOT_MMB_VERIFY_SHARDS 4u
+#define BOOT_MMB_VERIFY_PARALLEL_MIN 16384
 
 /* Copy up to BOOT_MMB_VERIFY_CHUNK contiguous leaves under ONE write_lock
  * acquisition instead of taking the mutex once per block (3.35M times). */
@@ -427,6 +435,82 @@ static bool boot_mmb_verify_chunk(const struct mmb_leaf_store *store,
     return true;
 }
 
+struct boot_mmb_verify_shard {
+    const struct mmb_leaf_store *store;
+    const struct active_chain *chain;
+    const struct coins_kv_boundary_roots *roots;
+    const uint8_t *frontier;
+    _Atomic bool *failed;
+    int64_t start_height;
+    int64_t end_height;
+    int tip;
+    bool have_roots;
+};
+
+static bool boot_mmb_verify_shard_seed_prev(const struct active_chain *chain,
+                                            int64_t start_height,
+                                            const struct block_index **prev_out)
+{
+    if (start_height <= 0) {
+        *prev_out = NULL;
+        return true;
+    }
+    struct active_chain *c = (struct active_chain *)chain;
+    zcl_mutex_lock(&c->write_lock);
+    const struct block_index *p = active_chain_at(chain, (int)(start_height - 1));
+    bool ok = p && p->phashBlock && p->nHeight == start_height - 1;
+    zcl_mutex_unlock(&c->write_lock);
+    *prev_out = ok ? p : NULL;
+    return ok;
+}
+
+static void boot_mmb_verify_shard_run(struct boot_mmb_verify_shard *s)
+{
+    struct mmb_leaf *chunk = zcl_calloc(BOOT_MMB_VERIFY_CHUNK, sizeof(*chunk),
+                                        "boot_mmb_verify_chunk");
+    if (!chunk) {
+        atomic_store(s->failed, true);
+        return;
+    }
+    const struct block_index *prev = NULL;
+    if (!boot_mmb_verify_shard_seed_prev(s->chain, s->start_height, &prev)) {
+        atomic_store(s->failed, true);
+        free(chunk);
+        return;
+    }
+    int64_t height = s->start_height;
+    while (height <= s->end_height && !atomic_load(s->failed)) {
+        size_t n = boot_mmb_copy_chunk(s->chain, height, (int)s->end_height,
+                                       &prev, s->roots, s->have_roots, chunk);
+        if (n == 0 ||
+            !boot_mmb_verify_chunk(s->store, chunk, n, height, s->tip,
+                                   s->frontier)) {
+            atomic_store(s->failed, true);
+            break;
+        }
+        height += (int64_t)n;
+    }
+    free(chunk);
+}
+
+static void *boot_mmb_verify_shard_thread(void *arg)
+{
+    boot_mmb_verify_shard_run((struct boot_mmb_verify_shard *)arg);
+    return NULL;
+}
+
+static size_t boot_mmb_verify_shard_count(int tip)
+{
+#ifdef ZCL_TESTING
+    int min_tip = g_mmb_verify_parallel_min;
+#else
+    int min_tip = BOOT_MMB_VERIFY_PARALLEL_MIN;
+#endif
+    if (tip < min_tip || (uint64_t)tip + 1u < BOOT_MMB_VERIFY_SHARDS)
+        return 1u;
+    return BOOT_MMB_VERIFY_SHARDS;
+}
+
 static bool boot_mmb_store_matches_chain(const struct mmb_leaf_store *store,
                                          const struct active_chain *chain, int tip,
                                          const uint8_t frontier[32])
@@ -441,28 +525,43 @@ static bool boot_mmb_store_matches_chain(const struct mmb_leaf_store *store,
             return false;
         have_roots = true;
     }
-    struct mmb_leaf *chunk = zcl_calloc(BOOT_MMB_VERIFY_CHUNK, sizeof(*chunk),
-                                        "boot_mmb_verify_chunk");
-    if (!chunk) {
-        coins_kv_boundary_roots_free(&roots);
-        return false;
+
+    size_t shard_count = boot_mmb_verify_shard_count(tip);
+    struct boot_mmb_verify_shard shards[BOOT_MMB_VERIFY_SHARDS];
+    pthread_t threads[BOOT_MMB_VERIFY_SHARDS];
+    bool started[BOOT_MMB_VERIFY_SHARDS] = {0};
+    _Atomic bool failed = false;
+    int64_t total = (int64_t)tip + 1;
+
+    for (size_t i = 0; i < shard_count; i++) {
+        shards[i] = (struct boot_mmb_verify_shard){
+            .store = store,
+            .chain = chain,
+            .roots = &roots,
+            .frontier = frontier,
+            .failed = &failed,
+            .start_height = (total * (int64_t)i) / (int64_t)shard_count,
+            .end_height = (total * (int64_t)(i + 1)) / (int64_t)shard_count - 1,
+            .tip = tip,
+            .have_roots = have_roots,
+        };
     }
-    const struct block_index *prev = NULL;
-    int64_t height = 0;
-    bool ok = true;
-    while (height <= tip) {
-        size_t n = boot_mmb_copy_chunk(chain, height, tip, &prev, &roots,
-                                       have_roots, chunk);
-        if (n == 0 ||
-            !boot_mmb_verify_chunk(store, chunk, n, height, tip, frontier)) {
-            ok = false;
-            break;
-        }
-        height += (int64_t)n;
+    for (size_t i = 1; i < shard_count; i++)
+        (void)boot_start_thread_service(&threads[i], &started[i],
+                                        boot_mmb_verify_shard_thread,
+                                        &shards[i]);
+
+    boot_mmb_verify_shard_run(&shards[0]);
+    for (size_t i = 1; i < shard_count; i++) {
+        if (!started[i])
+            boot_mmb_verify_shard_run(&shards[i]);
     }
-    free(chunk);
+    for (size_t i = 1; i < shard_count; i++)
+        boot_join_thread_service_named(&threads[i], &started[i],
+                                       "mmb_verify_shard", 120);
+
     coins_kv_boundary_roots_free(&roots);
-    return ok;
+    return !atomic_load(&failed);
 }
 
 static bool boot_mmb_validate_and_bind(const struct active_chain *chain)
