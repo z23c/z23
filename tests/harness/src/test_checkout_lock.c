@@ -7,19 +7,23 @@
  */
 
 #include "test/test_core.h"
+#include "test/windows_compat.h"
 
 #include "checkout_lock.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
+#if !defined(_WIN32)
 static char g_cl_saved_held[32];
 static int g_cl_had_held;
 static pid_t g_cl_holder = -1;
@@ -187,6 +191,29 @@ static int test_checkout_lock_cases(const char *root)
     cl_env_restore();
     return failures;
 }
+#else
+static int test_checkout_lock_cases(const char *root)
+{
+    int failures = 0;
+    char lock[512];
+    const char *probe[] = {"checkout-lock", NULL};
+    (void)snprintf(lock, sizeof lock, "%s/checkout.lock", root);
+    TEST("checkout lock: missing command and host refusal") {
+        int rc_a;
+        int rc_b;
+        rc_a = zcl_checkout_lock_run("foreground", lock, NULL, -1);
+        rc_b = zcl_checkout_lock_run("foreground", lock, NULL, -1);
+        ASSERT(rc_a == 2);
+        ASSERT(rc_b == rc_a);
+        rc_a = zcl_checkout_lock_run("foreground", lock, probe, -1);
+        rc_b = zcl_checkout_lock_run("foreground", lock, probe, -1);
+        ASSERT(rc_a == 2);
+        ASSERT(rc_b == rc_a);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
 
 int test_checkout_lock(void);
 int test_checkout_lock(void)

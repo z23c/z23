@@ -4,15 +4,19 @@
  * acceptance script that prints the environment the launcher must have set. */
 
 #include "test/test_core.h"
+#include "test/windows_compat.h"
 
 #include "sovereign_source_network.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
+#if !defined(_WIN32)
 static int ssn_stub(const char *dir)
 {
     char path[512];
@@ -31,19 +35,24 @@ static int ssn_stub(const char *dir)
         return -1;
     return 0;
 }
+#endif
 
 static int test_sovereign_source_network_cases(const char *root)
 {
     int failures = 0;
+#if defined(_WIN32)
+    (void)root;
+#endif
     TEST("sovereign source network: sets the publication hook and execs acceptance") {
+        ASSERT(zcl_sovereign_source_network_launch(NULL) == 2);
+        ASSERT(zcl_sovereign_source_network_launch("") == 2);
+#if !defined(_WIN32)
         int pipefd[2];
         pid_t pid;
         char got[1024];
         char hook[512];
         ssize_t n;
         int status = 0;
-        ASSERT(zcl_sovereign_source_network_launch(NULL) == 2);
-        ASSERT(zcl_sovereign_source_network_launch("") == 2);
         ASSERT(ssn_stub(root) == 0);
         ASSERT(pipe(pipefd) == 0);
         pid = fork();
@@ -78,6 +87,7 @@ static int test_sovereign_source_network_cases(const char *root)
                        "%s/sovereign_source_network_hook.sh", root);
         ASSERT(strstr(got, "1\n") == got);
         ASSERT(strstr(got, hook) != NULL);
+#endif
         PASS();
     } _test_next:;
     return failures;

@@ -3,6 +3,7 @@
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
+#include "test/windows_compat.h"
 #include "test/semantic_fuzz_session.h"
 #include "semantic_fuzz_case_priv.h"
 #include "base/hex.h"
@@ -10,20 +11,23 @@
 #include "platform/clock.h"
 #include "vcs/semantic_manifest.h"
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#define SFZ_SESSION_REQUEST_MAX (256u * 1024u)
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
+#endif
+#define SFZ_SESSION_REQUEST_MAX (256u * 1024u)
 
+#if !defined(_WIN32)
 static bool ss_pipe(int fd[2])
 {
     if (pipe(fd)) return false;
@@ -107,9 +111,12 @@ static int ss_reap(pid_t pid, int64_t duration)
     }
     return now > 0 ? 0 : -1;
 }
+#endif
+
 bool sfz_session_start(struct sfz_session *s, const struct sfz_session *peers, const char *binary, const char *cwd,
                        const char *const *env, const char *log, int64_t deadline, int outcome_fd)
 {
+#if !defined(_WIN32)
     int in[2], out[2], owner[2], ack[2];
     if (!ss_pipe(in)) return false;
     if (!ss_pipe(out)) { close(in[0]); close(in[1]); return false; }
@@ -130,9 +137,21 @@ bool sfz_session_start(struct sfz_session *s, const struct sfz_session *peers, c
     char ready = 0;
     bool ok = ss_wait(ack[0], POLLIN, deadline) && read(ack[0], &ready, 1) == 1 && ready == '1';
     close(ack[0]); if (!ok) (void)sfz_session_stop(s); return ok;
+#else
+    (void)s;
+    (void)peers;
+    (void)binary;
+    (void)cwd;
+    (void)env;
+    (void)log;
+    (void)deadline;
+    (void)outcome_fd;
+    return false;
+#endif
 }
 bool sfz_session_stop(struct sfz_session *s)
 {
+#if !defined(_WIN32)
     if (s->pid <= 0) return true;
     if (s->input >= 0) close(s->input);
     if (s->output >= 0) close(s->output);
@@ -142,7 +161,12 @@ bool sfz_session_stop(struct sfz_session *s)
     if (reaped == 0) { (void)kill(-s->pid, SIGKILL); (void)kill(s->pid, SIGKILL); reaped = ss_reap(s->pid, 2000000000); }
     if (reaped != 1) { fprintf(stderr, "sfz session: guard unreaped pid=%ld\n", (long)s->pid); return false; }
     s->pid = 0; s->busy = false; return true;
+#else
+    (void)s;
+    return true;
+#endif
 }
+#if !defined(_WIN32)
 static bool ss_wait(int fd, short events, int64_t deadline)
 {
     for (;;) {
@@ -220,8 +244,11 @@ static bool ss_validate(const char *line, const char *source, const char *out, u
         ss_string(json_get(&v, "written"), "cold") && ss_string(json_get(&v, "trust"), "cold") && ss_manifest(&v, out);
     json_free(&v); return ok;
 }
+#endif
+
 bool sfz_session_exchange(struct sfz_session *s, const char *const *argv, unsigned seq, int64_t deadline)
 {
+#if !defined(_WIN32)
     char request[SFZ_SESSION_REQUEST_MAX], reply[16384]; size_t used = 0;
     for (size_t i = 1; argv[i]; ++i) {
         size_t n = strlen(argv[i]);
@@ -238,4 +265,11 @@ bool sfz_session_exchange(struct sfz_session *s, const char *const *argv, unsign
         fputs("sfz session: response frame or manifest identity invalid\n", stderr); return false;
     }
     return true;
+#else
+    (void)s;
+    (void)argv;
+    (void)seq;
+    (void)deadline;
+    return false;
+#endif
 }
