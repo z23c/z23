@@ -31,6 +31,7 @@
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"                    /* zcl_malloc */
+#include "util/workpool.h"                      /* 2-thread cold-start fetch */
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -1163,6 +1164,157 @@ static bool bbf_fetch_ranked_bundles(const char *datadir,
     }
     return false;
 }
+/* ── Parallel cold-start fetch: header seed + ranked bundle ─────────────── */
+/* Boot 1 on a fresh node wants BOTH artifacts at once (block_index.bin and
+ * the consensus-state bundle; ~1 GB combined on mainnet) and each one's
+ * per-chunk SHA3-256 verification is CPU-bound, so fetching them serially
+ * costs the sum of both walls. When both are wanted they now run on a
+ * 2-thread workpool. Concurrency audit (every helper both jobs call):
+ *   - Job inputs (datadir, disc, peers, discovered_live) are set before the
+ *     pool starts and only read while jobs run; each job writes exactly its
+ *     own `ok` verdict. `disc` is read-only in both jobs
+ *     (bbf_fetch_ranked_bundles already takes it const).
+ *   - Every download owns its state per call: struct bbf_progress (and its
+ *     last_log_ms timestamp) lives on boot_bundle_fetch_download's own
+ *     stack, one instance per call; the chunk-digest buffer is a per-call
+ *     heap allocation; the ROM drivers keep per-job atomics plus a per-job
+ *     callback mutex, and bbf_progress_log passes only values. No helper
+ *     mutates a static on this path: bbf_log_network_skip's `logged` and
+ *     the g_bbf_* seams are consulted by the gates, which run before the
+ *     pool starts and are never re-read by the jobs.
+ *   - Destination paths never overlap: the header job touches only
+ *     <bundles>/block_index.bin{,.part,.part.journal,.verified} while the
+ *     bundle job touches only <bundles>/consensus-state-bundle-<h>.sqlite
+ *     (same suffix family). directory.json is written by discovery (before
+ *     the pool starts) and by the bundle job alone; the header job never
+ *     writes it. platform_private_directory_ensure(bundles) is idempotent
+ *     under concurrent callers (mkdir EEXIST + open/validate/fchmod).
+ *   - Cross-call shared state that does exist is synchronized: the
+ *     rom_fetch status record, the peer-depriorization table, the thread
+ *     registry, the boot flight recorder, the reseed pending counter and
+ *     the rom_seed registry each hold their own mutex (or atomics), and
+ *     every one is already reached concurrently by each download's own
+ *     internal worker threads; the log emitter writes one flockfile'd line
+ *     per call; zcl_malloc/zcl_calloc wrap libc.
+ *   - The workpool drops REMAINING items when a callback returns false, so
+ *     bbf_fetch_job_cb ALWAYS returns true and records its verdict in
+ *     job->ok instead: a miss on one artifact never cancels the other. */
+struct bbf_fetch_job {
+    const char *datadir;
+    const struct bbf_discovery *disc;
+    bool discovered_live;
+    const struct rom_fetch_peer *peers;  /* full seed set (fallback) */
+    size_t np;
+    bool header;                         /* true: header-seed job */
+    bool ok;                             /* this job's verdict */
+};
+
+static void bbf_fetch_job_init(struct bbf_fetch_job *job, const char *datadir,
+                               const struct bbf_discovery *disc,
+                               bool discovered_live,
+                               const struct rom_fetch_peer *peers, size_t np,
+                               bool header)
+{
+    job->datadir = datadir;
+    job->disc = disc;
+    job->discovered_live = discovered_live;
+    job->peers = peers;
+    job->np = np;
+    job->header = header;
+    job->ok = false;
+}
+
+/* Header-seed job body: narrow the rotation to the seeds that advertised
+ * the header seed (a live discovery) and download it. */
+static bool bbf_header_job(struct bbf_fetch_job *job)
+{
+    const struct rom_fetch_peer *header_peers = job->peers;
+    size_t header_np = job->np;
+    bbf_narrow_seeds(job->discovered_live, job->disc->header_peers,
+                     job->disc->header_peer_count, &header_peers, &header_np);
+    return boot_bundle_fetch_download(job->datadir, header_peers, header_np,
+                                      &job->disc->header_seed);
+}
+
+/* Workpool callback: runs one job and records its verdict. ALWAYS returns
+ * true -- a false return would drop the other artifact's not-yet-started
+ * download, and a miss on one must never cancel the other. */
+static bool bbf_fetch_job_cb(void *item)
+{
+    struct bbf_fetch_job *job = item;
+    job->ok = job->header
+                  ? bbf_header_job(job)
+                  : bbf_fetch_ranked_bundles(job->datadir, job->disc,
+                                             job->discovered_live,
+                                             job->peers, job->np);
+    return true;
+}
+
+/* Run both jobs at once on a 2-thread workpool. A pool that cannot start
+ * (its queue allocation or a worker thread is refused) falls back to the
+ * exact sequential order the serial path always used -- header seed first,
+ * because the bundle install defers on the header chain. */
+static void bbf_run_both_jobs(struct bbf_fetch_job jobs[2])
+{
+    struct workpool wp;
+    if (workpool_init(&wp, 2, 2, bbf_fetch_job_cb)) {
+        LOG_INFO(BBF_SUBSYS, "instant-on: header seed + consensus bundle "
+                 "downloads run in parallel (2-thread pool)");
+        void *items[2] = { &jobs[0], &jobs[1] };
+        workpool_submit(&wp, items, 2);
+        (void)workpool_wait(&wp); /* per-job verdicts; callbacks never fail */
+        workpool_destroy(&wp);
+        return;
+    }
+    LOG_WARN(BBF_SUBSYS, "instant-on: could not start the 2-thread download "
+             "pool -- fetching the header seed and bundle sequentially");
+    (void)bbf_fetch_job_cb(&jobs[0]);
+    (void)bbf_fetch_job_cb(&jobs[1]);
+}
+
+/* Header-seed outcome narration, shared by every execution path so the
+ * operator story is identical whether the job ran in the pool or alone. */
+static void bbf_report_header_outcome(bool ok)
+{
+    if (ok)
+        LOG_INFO(BBF_SUBSYS,
+                 "instant-on: header-chain seed landed — the "
+                 "in-process import climbs the header frontier (no serial "
+                 "P2P header crawl before install)");
+    else
+        LOG_WARN(BBF_SUBSYS, "instant-on: header-chain seed fetch did not "
+                 "complete — header chain falls back to P2P sync");
+}
+
+/* Execute the downloads this boot wants. Both wanted: both at once on a
+ * 2-thread workpool (see struct bbf_fetch_job's audit). One wanted: the
+ * same job body runs inline, unchanged from the serial path. Returns true
+ * iff any artifact landed this boot. */
+static bool bbf_fetch_artifacts(const char *datadir,
+                                const struct bbf_discovery *disc,
+                                bool discovered_live,
+                                const struct rom_fetch_peer *peers, size_t np,
+                                bool header_needed, bool bundle_needed)
+{
+    bool header_job = header_needed && disc->have_header_seed;
+    if (!header_job && !bundle_needed)
+        return false;
+    struct bbf_fetch_job jobs[2];
+    bbf_fetch_job_init(&jobs[0], datadir, disc, discovered_live, peers, np,
+                       true);
+    bbf_fetch_job_init(&jobs[1], datadir, disc, discovered_live, peers, np,
+                       false);
+    if (header_job && bundle_needed)
+        bbf_run_both_jobs(jobs);
+    else if (header_job)
+        jobs[0].ok = bbf_header_job(&jobs[0]);
+    else
+        jobs[1].ok = bbf_fetch_ranked_bundles(datadir, disc, discovered_live,
+                                              peers, np);
+    if (header_job)
+        bbf_report_header_outcome(jobs[0].ok);
+    return jobs[0].ok || jobs[1].ok;
+}
 /* True when `name` is a bare file name: non-empty, no separator, not "." or
  * "..". The name is only compared, never joined into a path. */
 static bool bbf_bare_name(const char *name)
@@ -1253,33 +1405,17 @@ bool boot_bundle_fetch_maybe(const char *datadir, const struct app_context *ctx,
             return false; /* fail-open: normal P2P IBD is the path */
         discovered_live = true;
     }
-    /* Headers FIRST: the bundle install DEFERS on the header chain reaching the
-     * checkpoint (checkpoint_bundle_install_ready), so the header seed is on the
-     * critical path — download it before the (larger) bundle so the in-process
-     * import that follows can climb pindex_best_header this boot. Both rides the
-     * same content-verified swarm path; a header-seed miss is non-fatal (the
-     * chain still arrives via P2P, just slower). */
-    bool any = false;
-    if (header_needed && disc.have_header_seed) {
-        const struct rom_fetch_peer *header_peers = peers;
-        size_t header_np = np;
-        bbf_narrow_seeds(discovered_live, disc.header_peers,
-                         disc.header_peer_count, &header_peers, &header_np);
-        if (boot_bundle_fetch_download(datadir, header_peers, header_np,
-                                       &disc.header_seed)) {
-            any = true;
-            LOG_INFO(BBF_SUBSYS, "instant-on: header-chain seed landed — the "
-                     "in-process import climbs the header frontier (no serial "
-                     "P2P header crawl before install)");
-        } else {
-            LOG_WARN(BBF_SUBSYS, "instant-on: header-chain seed fetch did not "
-                     "complete — header chain falls back to P2P sync");
-        }
-    }
-    if (bundle_needed &&
-        bbf_fetch_ranked_bundles(datadir, &disc, discovered_live, peers, np))
-        any = true;
-    return any;
+    /* Headers FIRST when only one runs, because the bundle install DEFERS
+     * on the header chain reaching the checkpoint (checkpoint_bundle_install_
+     * ready) — the header seed is on the critical path. When BOTH artifacts
+     * are wanted, their downloads run concurrently on a 2-thread workpool
+     * (see struct bbf_fetch_job's audit): each is CPU-bound SHA3 chunk
+     * verification, so overlapping them cuts the cold-start Boot 1 wall
+     * without changing either job's bytes, verification, or fallback. Both
+     * ride the same content-verified swarm path; a header-seed miss is
+     * non-fatal (the chain still arrives via P2P, just slower). */
+    return bbf_fetch_artifacts(datadir, &disc, discovered_live, peers, np,
+                               header_needed, bundle_needed);
 }
 #ifdef ZCL_TESTING
 /* Test surface: the pure baked-facts cross-check and quorum decision (see

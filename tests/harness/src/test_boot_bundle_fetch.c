@@ -19,6 +19,10 @@
  *       is REFUSED, nothing lands, and the autodetect finds nothing (no install).
  *   (d) the production entry (boot_bundle_fetch_maybe): a directory.json hint +
  *       an -fileservice peer drives the same land-in-bundles/ result.
+ *   (g) cold-start Boot 1: the header seed and the consensus bundle are
+ *       wanted at once and download in parallel on a 2-thread workpool; a
+ *       miss on one artifact never cancels the other, and a pool that
+ *       cannot start falls back to the sequential fetch.
  *
  * Fixtures live under mkdtemp() dirs, never a real datadir. The synthetic bundle
  * is SQLite-magic content, not a real consensus-state bundle, so install fails closed. */
@@ -2406,6 +2410,325 @@ static int case_nongenuine_refusals_touch_nothing(void)
     return failures;
 }
 
+/* ── (g) Cold-start Boot 1: both artifacts, in parallel ─────────────────── */
+
+/* A loopback seeder serving BOTH a consensus bundle and a header seed
+ * (block_index.bin), so a fresh client wants both artifacts at once and
+ * boot_bundle_fetch_maybe takes the 2-thread workpool path. */
+struct bbf_both_seeder {
+    char     dir[256];
+    uint8_t *bundle_content;
+    uint8_t *seed_content;
+    size_t   size;
+    struct rom_artifact bundle;
+    struct rom_artifact seed;
+    uint16_t port;
+};
+
+/* Distinct deterministic bytes for the header-seed artifact: identical
+ * content would give both artifacts the same content-addressed chunk root
+ * and blur which job landed which file. No magic is required for this
+ * kind; the size band is the serve-side guard. */
+static void bbf_gen_seed_content(uint8_t *buf, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        buf[i] = (uint8_t)((i * 251u + 33u) & 0xffu);
+}
+
+static bool bbf_both_seeder_start(struct bbf_both_seeder *s)
+{
+    memset(s, 0, sizeof(*s));
+    rom_seed_reset();
+    rom_seed_set_peer_bps_cap(1ull << 30);
+    rom_seed_set_global_bps_cap(1ull << 30);
+    test_make_tmpdir(s->dir, sizeof(s->dir), "bbf_par_srv", "ok");
+    s->size = (size_t)ROM_SEED_CHUNK_SIZE + 4096;
+    s->bundle_content = malloc(s->size);
+    s->seed_content = malloc(s->size);
+    if (!s->bundle_content || !s->seed_content)
+        return false;
+    bbf_gen_content(s->bundle_content, s->size);
+    bbf_gen_seed_content(s->seed_content, s->size);
+    if (!bbf_write_file(s->dir, "consensus-state-bundle-3056758.sqlite",
+                        s->bundle_content, s->size) ||
+        !bbf_write_file(s->dir, "block_index.bin", s->seed_content, s->size))
+        return false;
+    if (rom_seed_register(s->dir, "consensus-state-bundle-3056758.sqlite",
+                          NULL, &s->bundle) != ROM_REG_OK)
+        return false;
+    if (rom_seed_register(s->dir, "block_index.bin", NULL, &s->seed) !=
+        ROM_REG_OK)
+        return false;
+    fs_server_start(s->dir, 0, NULL);
+    for (int w = 0; w < 40 && !fs_server_is_running(); w++)
+        platform_sleep_ms(50);
+    s->port = fs_server_is_running() ? fs_server_get_port() : 0;
+    return s->port != 0;
+}
+
+static void bbf_both_seeder_stop(struct bbf_both_seeder *s)
+{
+    boot_bundle_fetch_reseed_wait();
+    fs_server_stop();
+    free(s->bundle_content);
+    free(s->seed_content);
+    s->bundle_content = NULL;
+    s->seed_content = NULL;
+    char b[1024], h[1024];
+    snprintf(b, sizeof(b), "%s/consensus-state-bundle-3056758.sqlite", s->dir);
+    snprintf(h, sizeof(h), "%s/block_index.bin", s->dir);
+    unlink(b);
+    unlink(h);
+    test_rm_rf_recursive(s->dir);
+    rom_seed_reset();
+}
+
+/* One /directory.json artifact entry for `a` (whole-file digest `whole`,
+ * advertised `height`) carrying an explicit kind token. */
+static bool bbf_kind_entry_json(char *out, size_t cap,
+                                const struct rom_artifact *a,
+                                const uint8_t whole[32], int64_t height,
+                                const char *kind)
+{
+    char digest_hex[65], whole_hex[65];
+    HexStr(a->chunk_root, 32, false, digest_hex, sizeof(digest_hex));
+    HexStr(whole, 32, false, whole_hex, sizeof(whole_hex));
+    int n = snprintf(out, cap,
+                     "{\"kind\":\"%s\",\"digest\":\"%s\",\"whole_sha3\":"
+                     "\"%s\",\"size\":%llu,\"chunk_size\":%u,\"chunks\":%u,"
+                     "\"height\":%lld}",
+                     kind, digest_hex, whole_hex,
+                     (unsigned long long)a->size_bytes, a->chunk_size,
+                     a->num_chunks, (long long)height);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Write <datadir>/bundles/directory.json advertising BOTH artifacts. The
+ * header seed's committed whole digest is bit-flipped when `corrupt_seed`
+ * is set; its chunk root stays true, so every chunk still verifies
+ * per-chunk and only the final whole-file proof fails (the deterministic
+ * "one artifact misses" shape). */
+static bool bbf_both_hint(const char *datadir,
+                          const struct bbf_both_seeder *s, bool corrupt_seed)
+{
+    char b[512];
+    snprintf(b, sizeof(b), "%s/bundles", datadir);
+    if (mkdir(b, 0700) != 0)
+        return false;
+    char b_obj[640], s_obj[640];
+    if (!bbf_kind_entry_json(b_obj, sizeof(b_obj), &s->bundle,
+                             s->bundle.whole_sha3, 3056758,
+                             "consensus_bundle"))
+        return false;
+    uint8_t whole[32];
+    memcpy(whole, s->seed.whole_sha3, 32);
+    if (corrupt_seed)
+        whole[0] ^= 0x01;
+    if (!bbf_kind_entry_json(s_obj, sizeof(s_obj), &s->seed, whole, 0,
+                             "header_seed"))
+        return false;
+    char json[1400];
+    int n = snprintf(json, sizeof(json), "{\"count\":0,\"artifacts\":[%s,%s]}",
+                     b_obj, s_obj);
+    if (n <= 0 || (size_t)n >= sizeof(json))
+        return false;
+    return bbf_write_file(b, "directory.json", (const uint8_t *)json,
+                          strlen(json));
+}
+
+/* Read <datadir>/bundles/directory.json back as text (the committed
+ * manifests the production path itself would re-read). */
+static bool bbf_hint_body(const char *datadir, char *out, size_t cap)
+{
+    char p[1024];
+    int n = snprintf(p, sizeof(p), "%s/bundles/directory.json", datadir);
+    if (n <= 0 || (size_t)n >= sizeof(p))
+        return false;
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return false;
+    size_t got = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[got] = '\0';
+    return got > 0;
+}
+
+/* Both artifacts landed and match their committed manifests. */
+static bool bbf_both_landed_verified(const char *cdir)
+{
+    char body[4096];
+    if (!bbf_hint_body(cdir, body, sizeof(body)))
+        return false;
+    struct rom_fetch_manifest hm, bm;
+    memset(&hm, 0, sizeof(hm));
+    memset(&bm, 0, sizeof(bm));
+    if (!boot_bundle_pick_header_seed_manifest(body, &hm) ||
+        strcmp(hm.filename, "block_index.bin") != 0)
+        return false;
+    if (!boot_bundle_pick_manifest(body, &bm))
+        return false;
+    char seed_path[1024], bundle_path[1200];
+    snprintf(seed_path, sizeof(seed_path), "%s/bundles/block_index.bin", cdir);
+    snprintf(bundle_path, sizeof(bundle_path), "%s/bundles/%s", cdir,
+             bm.filename);
+    return rom_fetch_verify_file(seed_path, &hm) &&
+           rom_fetch_verify_file(bundle_path, &bm);
+}
+
+/* (a) Both wanted -> the 2-thread workpool path: both land. */
+static int case_parallel_both_fetches(void)
+{
+    int failures = 0;
+    static char log[131072];
+    TEST("boot_bundle_fetch: cold-start Boot 1 downloads the header seed and "
+         "the bundle in parallel and lands both") {
+        struct bbf_both_seeder srv;
+        boot_bundle_fetch_disarm_peer_seeds();
+        ASSERT(bbf_both_seeder_start(&srv));
+
+        char cdir[256];
+        test_make_tmpdir(cdir, sizeof(cdir), "bbf_par_ok", "ok");
+        ASSERT(bbf_both_hint(cdir, &srv, false));
+
+        struct app_context ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.datadir = cdir;
+        char peer_hp[64];
+        snprintf(peer_hp, sizeof(peer_hp), "127.0.0.1:%u",
+                 (unsigned)srv.port);
+        ctx.file_service_peer = peer_hp;
+        ctx.connect_only = true;
+
+        bool landed = false;
+        ASSERT(bbf_capture_maybe(cdir, &ctx, &landed, log, sizeof(log)));
+        ASSERT(landed);
+
+        /* The parallel branch ran (and did not fall back). */
+        ASSERT(strstr(log, "run in parallel") != NULL);
+        ASSERT(strstr(log, "sequentially") == NULL);
+        ASSERT(strstr(log, "header-chain seed landed") != NULL);
+
+        /* BOTH artifacts landed, content-verified against the hint. */
+        ASSERT(bbf_both_landed_verified(cdir));
+        ASSERT(bbf_exists(cdir, "bundles/block_index.bin"));
+        char *auto_p = boot_autodetect_consensus_bundle(cdir);
+        ASSERT(auto_p != NULL);
+        free(auto_p);
+
+        test_rm_rf_recursive(cdir);
+        bbf_both_seeder_stop(&srv);
+    } _test_next:;
+    boot_bundle_fetch_disarm_peer_seeds();
+    return failures;
+}
+
+/* (b) A header-seed miss (committed whole-digest mismatch) in the parallel
+ * fetch never cancels the bundle job running beside it: the pool callback
+ * must always return true and record its verdict in the job instead. */
+static int case_parallel_miss_isolation(void)
+{
+    int failures = 0;
+    static char log[131072];
+    TEST("boot_bundle_fetch: a header-seed miss in the parallel fetch does "
+         "not cancel the bundle download") {
+        struct bbf_both_seeder srv;
+        boot_bundle_fetch_disarm_peer_seeds();
+        ASSERT(bbf_both_seeder_start(&srv));
+
+        char cdir[256];
+        test_make_tmpdir(cdir, sizeof(cdir), "bbf_par_miss", "ok");
+        ASSERT(bbf_both_hint(cdir, &srv, true));
+
+        struct app_context ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.datadir = cdir;
+        char peer_hp[64];
+        snprintf(peer_hp, sizeof(peer_hp), "127.0.0.1:%u",
+                 (unsigned)srv.port);
+        ctx.file_service_peer = peer_hp;
+        ctx.connect_only = true;
+
+        bool landed = false;
+        ASSERT(bbf_capture_maybe(cdir, &ctx, &landed, log, sizeof(log)));
+
+        /* The parallel branch ran; the header job MISSED (nothing landed
+         * under its name) while the bundle job still landed. */
+        ASSERT(landed);
+        ASSERT(strstr(log, "run in parallel") != NULL);
+        ASSERT(strstr(log, "header-chain seed fetch did not complete") != NULL);
+        ASSERT(!bbf_exists(cdir, "bundles/block_index.bin"));
+
+        char body[4096];
+        ASSERT(bbf_hint_body(cdir, body, sizeof(body)));
+        struct rom_fetch_manifest bm;
+        memset(&bm, 0, sizeof(bm));
+        ASSERT(boot_bundle_pick_manifest(body, &bm));
+        char bundle_path[1200];
+        snprintf(bundle_path, sizeof(bundle_path), "%s/bundles/%s", cdir,
+                 bm.filename);
+        ASSERT(rom_fetch_verify_file(bundle_path, &bm));
+        ASSERT(!boot_consensus_bundle_marker_exists(cdir));
+
+        test_rm_rf_recursive(cdir);
+        bbf_both_seeder_stop(&srv);
+    } _test_next:;
+    boot_bundle_fetch_disarm_peer_seeds();
+    return failures;
+}
+
+/* (c) A pool that cannot start (its queue allocation is refused) falls
+ * back to the exact sequential order and still lands both artifacts. */
+static int case_parallel_pool_fallback(void)
+{
+    int failures = 0;
+    static char log[131072];
+    TEST("boot_bundle_fetch: a workpool that cannot start falls back to the "
+         "sequential fetch and still lands both artifacts") {
+        struct bbf_both_seeder srv;
+        boot_bundle_fetch_disarm_peer_seeds();
+        ASSERT(bbf_both_seeder_start(&srv));
+
+        char cdir[256];
+        test_make_tmpdir(cdir, sizeof(cdir), "bbf_par_fb", "ok");
+        ASSERT(bbf_both_hint(cdir, &srv, false));
+
+        struct app_context ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.datadir = cdir;
+        char peer_hp[64];
+        snprintf(peer_hp, sizeof(peer_hp), "127.0.0.1:%u",
+                 (unsigned)srv.port);
+        ctx.file_service_peer = peer_hp;
+        ctx.connect_only = true;
+
+        zcl_alloc_fault_fail_nth("workpool_items", 1u);
+        bool landed = false;
+        bool captured = bbf_capture_maybe(cdir, &ctx, &landed, log,
+                                          sizeof(log));
+        bool fault_fired = zcl_alloc_fault_armed_label() == NULL;
+        zcl_alloc_fault_clear();
+        ASSERT(captured);
+        ASSERT(fault_fired);
+        ASSERT(landed);
+
+        /* The fallback branch ran: sequential, header seed first. */
+        ASSERT(strstr(log, "sequentially") != NULL);
+        ASSERT(strstr(log, "run in parallel") == NULL);
+        const char *hs = strstr(log, "checking download sources for "
+                                     "block_index.bin");
+        const char *bd = strstr(log, "checking download sources for "
+                                     "consensus-state-bundle-3056758.sqlite");
+        ASSERT(hs != NULL && bd != NULL && hs < bd);
+
+        ASSERT(bbf_both_landed_verified(cdir));
+
+        test_rm_rf_recursive(cdir);
+        bbf_both_seeder_stop(&srv);
+    } _test_next:;
+    boot_bundle_fetch_disarm_peer_seeds();
+    return failures;
+}
+
 int test_boot_bundle_fetch(void)
 {
     printf("\n=== boot_bundle_fetch ===\n");
@@ -2435,6 +2758,9 @@ int test_boot_bundle_fetch(void)
     failures += case_disk_space_gate();
     failures += case_nongenuine_refusals_touch_nothing();
     failures += case_poisoned_hint_rediscovers();
+    failures += case_parallel_both_fetches();
+    failures += case_parallel_miss_isolation();
+    failures += case_parallel_pool_fallback();
     /* Reap the registry-owned reseed workers the cases spawned. */
     boot_bundle_fetch_reseed_wait();
     (void)thread_registry_join_all(5);
