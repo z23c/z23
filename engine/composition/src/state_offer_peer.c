@@ -215,6 +215,18 @@ static int64_t late_advert_now(void)
     return now;
 }
 
+static bool late_advert_within_retry(int slot, int64_t now)
+{
+    return discovery[slot].advertised && now >= discovery[slot].advert_ms &&
+        now - discovery[slot].advert_ms < PEER_DISCOVERY_RETRY_MS;
+}
+
+static bool late_advert_same_batch(int slot, uint16_t port, const uint8_t *digest)
+{
+    return discovery[slot].advertised && discovery[slot].advert_port == port &&
+        memcmp(discovery[slot].advert_digest, digest, 32) == 0;
+}
+
 /* A newly available provider batch can be observed up to one second later.
  * Already-advertised sessions recheck at most every 30 seconds; a failed
  * queue attempt does not update the last successful identity or time. */
@@ -228,14 +240,12 @@ static void late_advertise(struct msg_processor *mp, struct p2p_node *node)
     size_t size = refresh_offer_wire(platform_time_monotonic_ms());
     if (!size) { discovery[slot].advertised = false; return; }
     int64_t now = late_advert_now();
-    if (discovery[slot].advertised && now >= discovery[slot].advert_ms &&
-        now - discovery[slot].advert_ms < PEER_DISCOVERY_RETRY_MS) return;
+    if (late_advert_within_retry(slot, now)) return;
     const uint8_t *batch = offer_wire;
     struct sha3_256_ctx hash; uint8_t digest[32];
     sha3_256_init(&hash); sha3_256_write(&hash, (const uint8_t *)&port, sizeof(port));
     sha3_256_write(&hash, batch, size); sha3_256_finalize(&hash, digest);
-    if (discovery[slot].advertised && discovery[slot].advert_port == port &&
-        memcmp(discovery[slot].advert_digest, digest, sizeof(digest)) == 0) {
+    if (late_advert_same_batch(slot, port, digest)) {
         discovery[slot].advert_ms = now;
         return;
     }
@@ -308,6 +318,28 @@ static void purge_gone_offers(struct p2p_node **nodes, size_t held)
     }
     (void)state_offer_store_purge_gone_link_peers(live, n);
 }
+static void pump_clear_held_serving(uint64_t *serving, size_t serving_count,
+    struct p2p_node **nodes, size_t held, bool known)
+{
+    for (size_t i = 0; i < serving_count; ++i)
+        if (!known || peer_held(nodes, held, serving[i])) serving[i] = 0;
+}
+
+static void pump_release_nodes(struct net_manager *nm, struct p2p_node **nodes,
+    size_t held)
+{
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i < held; ++i)
+        p2p_node_release(nodes[i]);
+    zcl_mutex_unlock(&nm->cs_nodes);
+}
+
+static void pump_drop_gone_serving(const uint64_t *serving, size_t serving_count)
+{
+    for (size_t i = 0; i < serving_count; ++i)
+        if (serving[i]) state_offer_link_server_drop(serving[i]);
+}
+
 /* Drain every eligible connection, then release client and server state for
  * connections that are gone. A failed snapshot proves nothing is gone. */
 void state_offer_peer_pump(struct msg_processor *mp)
@@ -322,16 +354,11 @@ void state_offer_peer_pump(struct msg_processor *mp)
     for (size_t i = 0; i < held; ++i) drain(mp, nodes[i]);
     bool known = nodes || !count;
     bool drop_receiving = receiving && known && !peer_held(nodes, held, receiving);
-    for (size_t i = 0; i < serving_count; ++i)
-        if (!known || peer_held(nodes, held, serving[i])) serving[i] = 0;
+    pump_clear_held_serving(serving, serving_count, nodes, held, known);
     if (known) purge_gone_offers(nodes, held);
-    zcl_mutex_lock(&nm->cs_nodes);
-    for (size_t i = 0; i < held; ++i)
-        p2p_node_release(nodes[i]);
-    zcl_mutex_unlock(&nm->cs_nodes);
+    pump_release_nodes(nm, nodes, held);
     if (drop_receiving) sol_client_drop(receiving);
-    for (size_t i = 0; i < serving_count; ++i)
-        if (serving[i]) state_offer_link_server_drop(serving[i]);
+    pump_drop_gone_serving(serving, serving_count);
     free(nodes);
     state_offer_link_server_tick();
 }

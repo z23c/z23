@@ -31,6 +31,27 @@
 
 static bool stop_now(void *opaque) { (void)opaque; return true; }
 
+static int directory_watcher_probe_create(const char *path)
+{
+#if defined(_WIN32)
+    HANDLE f=CreateFileA(path,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE) return 1; DWORD wrote=0; (void)WriteFile(f,"x",1,&wrote,NULL); CloseHandle(f);
+#else
+    int f=open(path,O_CREAT|O_EXCL|O_WRONLY,0600); if(f<0) return 1; TEST_DISCARD(write(f,"x",1)); close(f);
+#endif
+    return 0;
+}
+
+static int directory_watcher_probe_replace(const char *from, const char *to)
+{
+#if defined(_WIN32)
+    if(!MoveFileA(from,to)||!DeleteFileA(to)) return 1;
+#else
+    if(rename(from,to)||unlink(to)) return 1;
+#endif
+    return 0;
+}
+
 static int directory_watcher_probe(const char *root)
 {
     char first[1200], second[1200];
@@ -39,18 +60,9 @@ static int directory_watcher_probe(const char *root)
     struct platform_directory_watcher watcher; platform_directory_watcher_init(&watcher);
     if(!platform_directory_watcher_open(&watcher,root) ||
        platform_directory_watcher_wait(&watcher,10,stop_now,NULL)!=PLATFORM_DIRECTORY_WATCH_STOPPED) return 1;
-#if defined(_WIN32)
-    HANDLE f=CreateFileA(first,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
-    if(f==INVALID_HANDLE_VALUE) return 1; DWORD wrote=0; (void)WriteFile(f,"x",1,&wrote,NULL); CloseHandle(f);
-#else
-    int f=open(first,O_CREAT|O_EXCL|O_WRONLY,0600); if(f<0) return 1;  TEST_DISCARD(write(f,"x",1)); close(f);
-#endif
+    if(directory_watcher_probe_create(first)) return 1;
     if(platform_directory_watcher_wait(&watcher,2000,NULL,NULL)!=PLATFORM_DIRECTORY_WATCH_CHANGED) return 1;
-#if defined(_WIN32)
-    if(!MoveFileA(first,second)||!DeleteFileA(second)) return 1;
-#else
-    if(rename(first,second)||unlink(second)) return 1;
-#endif
+    if(directory_watcher_probe_replace(first,second)) return 1;
     if(platform_directory_watcher_wait(&watcher,2000,NULL,NULL)!=PLATFORM_DIRECTORY_WATCH_CHANGED) return 1;
     platform_directory_watcher_close(&watcher);
 #if defined(_WIN32)
@@ -92,6 +104,16 @@ static void watcher_observation(const char *label, bool ok)
     printf("directory_watcher: %s... %s\n", label, ok ? "OK" : "FAIL");
 }
 
+static bool directory_watcher_access_replaced(
+    struct platform_directory_watcher *watcher, const char *child,
+    const char *retired, const char *document)
+{
+    return rename(child, retired) == 0 && mkdir(child, 0700) == 0 &&
+        watcher_write(document) &&
+        platform_directory_watcher_wait(watcher, 2000, NULL, NULL) ==
+            PLATFORM_DIRECTORY_WATCH_CHANGED;
+}
+
 static int directory_watcher_access_replace(const char *root)
 {
     char child[1200], retired[1200], document[1200];
@@ -106,10 +128,8 @@ static int directory_watcher_access_replace(const char *root)
         platform_directory_watcher_wait(&watcher, 2000, NULL, NULL) ==
             PLATFORM_DIRECTORY_WATCH_CHANGED;
     watcher_observation("document access change observed", ok);
-    ok = ok && rename(child, retired) == 0 && mkdir(child, 0700) == 0 &&
-        watcher_write(document) &&
-        platform_directory_watcher_wait(&watcher, 2000, NULL, NULL) ==
-            PLATFORM_DIRECTORY_WATCH_CHANGED;
+    ok = ok && directory_watcher_access_replaced(
+        &watcher, child, retired, document);
     watcher_observation("replaced nested document directory observed", ok);
     ok = ok && platform_directory_watcher_wait(&watcher, 50, NULL, NULL) ==
         PLATFORM_DIRECTORY_WATCH_TIMEOUT && watcher_write(document) &&
@@ -143,6 +163,25 @@ static int directory_watcher_child_reused_fd(
     return preserved ? 0 : 6;
 }
 
+static pid_t directory_watcher_reap(pid_t child, int *status)
+{
+    pid_t waited = -1;
+    if (child > 0) {
+        do { waited = waitpid(child, status, 0); }
+        while (waited < 0 && errno == EINTR);
+    }
+    return waited;
+}
+
+static bool directory_watcher_parent_idle(pid_t child, pid_t waited, int status,
+    struct platform_directory_watcher *watcher)
+{
+    return child > 0 && waited == child && WIFEXITED(status) &&
+        WEXITSTATUS(status) == 0 &&
+        platform_directory_watcher_wait(watcher, 0, NULL, NULL) ==
+            PLATFORM_DIRECTORY_WATCH_TIMEOUT;
+}
+
 static int directory_watcher_fork_reused_fd(const char *root)
 {
     struct platform_directory_watcher watcher;
@@ -155,15 +194,8 @@ static int directory_watcher_fork_reused_fd(const char *root)
     if (child == 0)
         _exit(directory_watcher_child_reused_fd(&watcher, expected_kq));
     int status = 0;
-    pid_t waited = -1;
-    if (child > 0) {
-        do { waited = waitpid(child, &status, 0); }
-        while (waited < 0 && errno == EINTR);
-    }
-    bool ok = child > 0 && waited == child && WIFEXITED(status) &&
-        WEXITSTATUS(status) == 0 &&
-        platform_directory_watcher_wait(&watcher, 0, NULL, NULL) ==
-            PLATFORM_DIRECTORY_WATCH_TIMEOUT;
+    pid_t waited = directory_watcher_reap(child, &status);
+    bool ok = directory_watcher_parent_idle(child, waited, status, &watcher);
     char document[1200];
     (void)snprintf(document, sizeof(document), "%s/after-fork", root);
     ok = ok && watcher_write(document) &&

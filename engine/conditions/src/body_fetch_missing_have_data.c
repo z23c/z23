@@ -135,6 +135,17 @@ static bool best_target_has_data(sqlite3 *db, struct main_state *ms,
     return *resolved && state == BODY_FETCH_EXACT_HAVE_DATA;
 }
 
+static bool best_header_identity_matches(enum bfmhd_target_route route,
+    struct block_index *bi, struct block_index *resolved,
+    const struct uint256 *expected_hash)
+{
+    if (route != BFMHD_TARGET_BEST_HEADER)
+        return true;
+    return bi == resolved && bi && bi->phashBlock &&
+        !block_has_any_failure(bi) &&
+        uint256_eq(bi->phashBlock, expected_hash);
+}
+
 static bool target_has_readable_data(
     sqlite3 *db, struct main_state *ms, int target,
     enum bfmhd_target_route route,
@@ -159,10 +170,7 @@ static bool target_has_readable_data(
     } else {
         bi = active_target_for_hash_locked(ms, target, expected_hash);
     }
-    if (route == BFMHD_TARGET_BEST_HEADER &&
-        (bi != resolved || !bi || !bi->phashBlock ||
-         block_has_any_failure(bi) ||
-         !uint256_eq(bi->phashBlock, expected_hash)))
+    if (!best_header_identity_matches(route, bi, resolved, expected_hash))
         bi = NULL;
     if (bi && (bi->nStatus & BLOCK_HAVE_DATA)) {
         char datadir[2048];
@@ -372,34 +380,66 @@ static bool target_converged_or_busy(sqlite3 *db, struct main_state *ms,
     return converged || busy;
 }
 
-static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
+static bool remedy_capture_usable(int *target, enum bfmhd_target_route *route)
 {
-    int target = atomic_load(&g_target_at_detect);
-    enum bfmhd_target_route route =
-        (enum bfmhd_target_route)atomic_load(&g_target_route);
-    if (target < 0 || route == BFMHD_TARGET_NONE ||
-        !atomic_load(&g_target_hash_valid))
-        return COND_REMEDY_SKIP;
+    *target = atomic_load(&g_target_at_detect);
+    *route = (enum bfmhd_target_route)atomic_load(&g_target_route);
+    return *target >= 0 && *route != BFMHD_TARGET_NONE &&
+        atomic_load(&g_target_hash_valid);
+}
 
-    /* Re-prove detect's exact identity before asking the shared queue path.
-     * A concurrent best-header switch is safe but belongs to the next detect
-     * tick, never to this captured remedy. */
-    struct main_state *ms = sync_monitor_main_state();
-    if (!ms)
-        return COND_REMEDY_FAILED;
-    bool still_exact = false;
+/* Re-prove detect's exact identity before asking the shared queue path.
+ * A concurrent best-header switch is safe but belongs to the next detect
+ * tick, never to this captured remedy. */
+static bool remedy_identity_still_exact(struct main_state *ms, int target,
+    enum bfmhd_target_route route)
+{
     if (route == BFMHD_TARGET_BEST_HEADER) {
         enum body_fetch_exact_authority_state state =
             BODY_FETCH_EXACT_BEST_ABSENT;
-        still_exact = body_fetch_exact_authority_resolve(
+        return body_fetch_exact_authority_resolve(
             progress_store_db(), ms, target, &g_target_hash, &state) != NULL;
-    } else {
-        zcl_mutex_lock(&ms->cs_main);
-        still_exact = active_target_for_hash_locked(
-            ms, target, &g_target_hash) != NULL;
-        zcl_mutex_unlock(&ms->cs_main);
     }
-    if (!still_exact)
+    zcl_mutex_lock(&ms->cs_main);
+    bool exact = active_target_for_hash_locked(ms, target, &g_target_hash) != NULL;
+    zcl_mutex_unlock(&ms->cs_main);
+    return exact;
+}
+
+static struct zcl_result remedy_queue_checked(int target,
+    enum bfmhd_target_route route, bool *queued)
+{
+    if (route == BFMHD_TARGET_BEST_HEADER)
+        return sync_monitor_queue_best_header_body_checked(
+            target, &g_target_hash,
+            "condition:body_fetch_missing_have_data untracked frontier",
+            queued);
+    return sync_monitor_queue_active_frontier_body_checked(
+        target, "condition:body_fetch_missing_have_data mid-chain", queued);
+}
+
+static void remedy_log_outcome(int target, enum bfmhd_target_route route,
+    bool queued)
+{
+    LOG_WARN("condition",
+             "[condition:body_fetch_missing_have_data] %s h=%d route=%s",
+             queued ? "queued" : "skipped (body already present, nothing "
+                                 "queued)",
+             target, route == BFMHD_TARGET_BEST_HEADER ? "untracked_frontier"
+                                                       : "active_read_failure");
+}
+
+static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
+{
+    int target;
+    enum bfmhd_target_route route;
+    if (!remedy_capture_usable(&target, &route))
+        return COND_REMEDY_SKIP;
+
+    struct main_state *ms = sync_monitor_main_state();
+    if (!ms)
+        return COND_REMEDY_FAILED;
+    if (!remedy_identity_still_exact(ms, target, route))
         return COND_REMEDY_SKIP;
 
     /* Body receipt and this Condition run concurrently. Close the
@@ -424,14 +464,7 @@ static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
         return COND_REMEDY_SKIP;
     atomic_fetch_add(&g_remedy_calls, 1);
     bool queued = false;
-    struct zcl_result r = route == BFMHD_TARGET_BEST_HEADER
-        ? sync_monitor_queue_best_header_body_checked(
-              target, &g_target_hash,
-              "condition:body_fetch_missing_have_data untracked frontier",
-              &queued)
-        : sync_monitor_queue_active_frontier_body_checked(
-              target, "condition:body_fetch_missing_have_data mid-chain",
-              &queued);
+    struct zcl_result r = remedy_queue_checked(target, route, &queued);
     if (!r.ok) {
         LOG_WARN("condition",
                  "[condition:body_fetch_missing_have_data] queue failed "
@@ -441,12 +474,7 @@ static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
     }
 
     atomic_store(&g_last_queued, queued);
-    LOG_WARN("condition",
-             "[condition:body_fetch_missing_have_data] %s h=%d route=%s",
-             queued ? "queued" : "skipped (body already present, nothing "
-                                 "queued)",
-             target, route == BFMHD_TARGET_BEST_HEADER ? "untracked_frontier"
-                                                       : "active_read_failure");
+    remedy_log_outcome(target, route, queued);
     return COND_REMEDY_OK;
 }
 

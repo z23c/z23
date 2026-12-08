@@ -43,6 +43,9 @@ static bool provider_decimal(const char *text, uint64_t *out)
     return value > 0;
 }
 
+static bool provider_budget_unspecified(const char *parent, const char *rows,
+    const char *bytes, const char *free_bytes)
+{ return !parent && !rows && !bytes && !free_bytes; }
 enum wallet_history_provider_config_result wallet_history_provider_parse_budget(
     const char *parent, const char *rows, const char *bytes, const char *free_bytes,
     struct wallet_history_provider_budget *out)
@@ -50,7 +53,7 @@ enum wallet_history_provider_config_result wallet_history_provider_parse_budget(
     if (!out)
         return WALLET_HISTORY_PROVIDER_INVALID;
     memset(out, 0, sizeof(*out));
-    if (!parent && !rows && !bytes && !free_bytes)
+    if (provider_budget_unspecified(parent, rows, bytes, free_bytes))
         return WALLET_HISTORY_PROVIDER_DISABLED;
     uint64_t r, b, f;
     if (!parent || parent[0] != '/' || !parent[1] ||
@@ -90,6 +93,9 @@ bool wallet_history_provider_served_covers_for_test(int32_t served, int32_t requ
 }
 #endif
 
+static bool provider_endpoint_still_served(const struct chain_frontier_snapshot *before,
+    const struct chain_frontier_snapshot *after, int32_t height)
+{ return provider_served_covers(before, height) && provider_served_covers(after, height); }
 static bool provider_endpoint(const struct wallet_history_provider_request *r)
 {
     struct chain_frontier_snapshot before, after;
@@ -111,8 +117,7 @@ static bool provider_endpoint(const struct wallet_history_provider_request *r)
     ok = ok && chain_frontier_snapshot_consistent(&before) &&
          chain_frontier_snapshot_consistent(&after) &&
          chain_frontier_snapshot_equal(&before, &after) &&
-         provider_served_covers(&before, r->endpoint_height) &&
-         provider_served_covers(&after, r->endpoint_height);
+         provider_endpoint_still_served(&before, &after, r->endpoint_height);
     progress_store_tx_unlock();
     return ok;
 }
@@ -374,6 +379,14 @@ static bool provider_materialize(const struct wallet_history_provider_request *r
     return ok;
 }
 
+static bool provider_prepare_admitted(const struct wallet_history_provider_request *r,
+    struct consensus_state_artifact_evidence **evidence,
+    struct platform_directory_transaction *parent)
+{
+    return provider_evidence(r, evidence) && provider_endpoint(r) &&
+        platform_directory_transaction_open(parent, r->private_parent) &&
+        wallet_history_export_parent_outside_source(r->source_datadir, parent).ok;
+}
 bool wallet_history_provider_prepare(const struct wallet_history_provider_request *r,
                                      struct fs_history_generation *out)
 {
@@ -382,9 +395,7 @@ bool wallet_history_provider_prepare(const struct wallet_history_provider_reques
     struct platform_directory_transaction parent, root;
     platform_directory_transaction_init(&parent);
     platform_directory_transaction_init(&root);
-    bool ok = provider_evidence(r, &evidence) && provider_endpoint(r) &&
-        platform_directory_transaction_open(&parent, r->private_parent) &&
-        wallet_history_export_parent_outside_source(r->source_datadir, &parent).ok;
+    bool ok = provider_prepare_admitted(r, &evidence, &parent);
     struct wallet_history_export_result result = {0};
     if (ok) ok = provider_materialize(r, evidence, &parent, &root, &result);
     if (ok)
@@ -450,31 +461,31 @@ static bool provider_cancelled(void *context)
     return thread_registry_shutdown_requested();
 }
 
+static bool provider_bundle_accepted(const char *path, const struct rom_artifact *art,
+    struct consensus_state_bundle_manifest *manifest, uint8_t digest[32])
+{
+    struct consensus_state_artifact_evidence *evidence = NULL;
+    struct zcl_result opened = consensus_state_artifact_evidence_open(path, -1, &evidence);
+    bool ok = opened.ok && evidence &&
+        consensus_state_artifact_evidence_manifest_copy(evidence, manifest) &&
+        consensus_state_artifact_evidence_file_digest(evidence, digest) &&
+        manifest->history_complete && manifest->source_clean &&
+        manifest->validation_profile == CONSENSUS_STATE_VALIDATION_FULL &&
+        memcmp(digest, art->whole_sha3, 32) == 0;
+    if (evidence && !consensus_state_artifact_evidence_close(&evidence)) ok = false;
+    return ok;
+}
 static bool provider_candidate(const char *datadir, struct main_state *main,
                                const struct rom_artifact *art,
                                struct provider_binding *candidate)
 {
-    if (!art->used || art->kind != ROM_ARTIFACT_CONSENSUS_BUNDLE)
-        return false;
+    if (!art->used || art->kind != ROM_ARTIFACT_CONSENSUS_BUNDLE) return false;
     int n = snprintf(candidate->snapshot, sizeof(candidate->snapshot), "%s/%s",
                      datadir, art->filename);
-    if (n <= 0 || (size_t)n >= sizeof(candidate->snapshot))
-        return false;
-    struct consensus_state_artifact_evidence *evidence = NULL;
-    struct zcl_result opened = consensus_state_artifact_evidence_open(
-        candidate->snapshot, -1, &evidence);
+    if (n <= 0 || (size_t)n >= sizeof(candidate->snapshot)) return false;
     struct consensus_state_bundle_manifest manifest;
     uint8_t digest[32];
-    bool ok = opened.ok && evidence &&
-        consensus_state_artifact_evidence_manifest_copy(evidence, &manifest) &&
-        consensus_state_artifact_evidence_file_digest(evidence, digest) &&
-        manifest.history_complete && manifest.source_clean &&
-        manifest.validation_profile == CONSENSUS_STATE_VALIDATION_FULL &&
-        memcmp(digest, art->whole_sha3, 32) == 0;
-    if (evidence && !consensus_state_artifact_evidence_close(&evidence))
-        ok = false;
-    if (!ok)
-        return false;
+    if (!provider_bundle_accepted(candidate->snapshot, art, &manifest, digest)) return false;
     candidate->request.main = main;
     candidate->request.endpoint_height = manifest.height;
     memcpy(candidate->request.endpoint_hash, manifest.block_hash, 32);
@@ -562,13 +573,19 @@ bool wallet_history_provider_attempt_for_test(bool *attempted)
 }
 #endif
 
+static bool provider_run_bounds(struct main_state *main, const char *datadir,
+    const struct wallet_history_provider_budget *budget)
+{
+    return main && datadir && budget && budget->private_parent &&
+        strlen(datadir) < sizeof(g_provider_binding.source) &&
+        strlen(budget->private_parent) < sizeof(g_provider_binding.parent);
+}
+
 bool wallet_history_provider_run_selected(struct main_state *main,
     const char *datadir, const struct wallet_history_provider_budget *budget,
     uint16_t port, const char *bind_address)
 {
-    if (!main || !datadir || !budget || !budget->private_parent ||
-        strlen(datadir) >= sizeof(g_provider_binding.source) ||
-        strlen(budget->private_parent) >= sizeof(g_provider_binding.parent))
+    if (!provider_run_bounds(main, datadir, budget))
         return false;
     pthread_mutex_lock(&g_provider_lock);
     bool first_attempt = provider_take_attempt(&g_provider_attempted);
