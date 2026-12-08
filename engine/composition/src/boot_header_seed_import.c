@@ -248,6 +248,30 @@ static bool hsi_root_probe(const char *datadir, char *dst, size_t dst_size,
     return true;
 }
 
+bool boot_header_seed_respawn_handoff_allows(const char *datadir,
+                                             const struct main_state *ms)
+{
+    if (!datadir || !datadir[0] || !ms)
+        return false;
+    if (boot_consensus_bundle_marker_exists(datadir))
+        return false;
+    char marker[HSI_LOADER_PATH_MAX];
+    int n = snprintf(marker, sizeof(marker),
+                     "%s/bundles/block_index.bin.respawned", datadir);
+    if (n < 0 || (size_t)n >= sizeof(marker))
+        return false;
+    struct stat st;
+    if (stat(marker, &st) != 0 || !S_ISREG(st.st_mode))
+        return false;
+    size_t rows = block_map_count(&ms->map_block_index);
+    const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
+    if (cp && cp->height > 0 && rows >= (size_t)cp->height)
+        return false;
+    if (hsi_index_has_local_body(ms) || hsi_tip_above_genesis(ms))
+        return false;
+    return true;
+}
+
 /* May the seed land on this datadir? Logs one INFO line naming the reason
  * whenever it may not. */
 static bool hsi_seed_may_land(const char *datadir, const struct main_state *ms,
@@ -265,6 +289,14 @@ static bool hsi_seed_may_land(const char *datadir, const struct main_state *ms,
         boot_header_seed_index_verdict(ms, root_present);
     if (boot_header_seed_index_verdict_allows(v))
         return true;
+    if (v == BOOT_HEADER_SEED_INDEX_POPULATED &&
+        boot_header_seed_respawn_handoff_allows(datadir, ms)) {
+        LOG_INFO(HSI_SUBSYS,
+                 "header-seed import: honoring one-shot respawn handoff over "
+                 "%zu header-only rows (tip at genesis, no local bodies)",
+                 existing);
+        return true;
+    }
     if (v == BOOT_HEADER_SEED_INDEX_POPULATED && !root_present) {
         LOG_INFO(HSI_SUBSYS,
                  "header-seed import skipped: header index already populated "

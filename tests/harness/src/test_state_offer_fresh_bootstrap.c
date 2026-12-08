@@ -3,11 +3,14 @@
  * eligibility and P2P-discovered header-seed prechecks. */
 #include "config/state_offer_fresh_bootstrap.h"
 #include "config/boot_consensus_bundle_marker.h"
+#include "config/boot_header_seed_import.h"
 #include "chain/checkpoints.h"
 #include "models/database.h"
 #include "models/wallet_tx.h"
 #include "net/rom_fetch.h"
 #include "test/test_core.h"
+#include "validation/chainstate.h"
+#include "validation/main_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -270,6 +273,78 @@ static void sofb_test_header_seed_respawn(const char *dir, int32_t baked_h)
     (void)rmdir(bdir);
 }
 
+static struct block_index *sofb_seed_header_only_rows(struct main_state *ms, int count)
+{
+    struct block_index *prev = NULL;
+    for (int h = 0; h < count; h++) {
+        struct uint256 hash;
+        memset(&hash, 0, sizeof(hash));
+        hash.data[0] = (uint8_t)(h & 0xFF);
+        hash.data[1] = (uint8_t)((h >> 8) & 0xFF);
+        hash.data[4] = 0x5F;
+        struct block_index *pi =
+            chainstate_insert_block_index((struct chainstate *)ms, &hash);
+        if (!pi)
+            return NULL;
+        pi->nHeight = h;
+        pi->pprev = prev;
+        pi->nStatus = h == 0 ? (unsigned int)(BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA)
+                             : (unsigned int)BLOCK_VALID_TREE;
+        prev = pi;
+    }
+    return prev;
+}
+
+static void sofb_test_respawn_handoff_partial_crawl(const char *dir, int32_t baked_h)
+{
+    char bdir[320], respawned[360], marker[320];
+    snprintf(bdir, sizeof(bdir), "%s/bundles", dir);
+    snprintf(respawned, sizeof(respawned), "%s/bundles/block_index.bin.respawned", dir);
+    snprintf(marker, sizeof(marker), "%s/consensus-bundle-installed.marker", dir);
+    (void)mkdir(bdir, 0700);
+    (void)unlink(respawned);
+    (void)unlink(marker);
+
+    struct main_state ms;
+    main_state_init(&ms);
+    struct block_index *top = sofb_seed_header_only_rows(&ms, 1025);
+    sofb_expect(top != NULL, "seeded 1025 header-only rows");
+    sofb_expect(boot_header_seed_index_verdict(&ms, true) == BOOT_HEADER_SEED_INDEX_POPULATED,
+                "1025 rows still classified POPULATED");
+    sofb_expect(!boot_header_seed_respawn_handoff_allows(NULL, &ms),
+                "handoff refuses NULL datadir");
+    sofb_expect(!boot_header_seed_respawn_handoff_allows(dir, &ms),
+                "handoff refused without .respawned marker");
+
+    sofb_expect(sofb_touch(respawned), "touch .respawned handoff marker");
+    sofb_expect(boot_header_seed_respawn_handoff_allows(dir, &ms),
+                "handoff allows 1025 header-only rows with .respawned marker");
+
+    /* Any local body data above genesis blocks the handoff. */
+    (void)block_index_status_fetch_or(top, (unsigned int)BLOCK_HAVE_DATA);
+    sofb_expect(!boot_header_seed_respawn_handoff_allows(dir, &ms),
+                "handoff refused when a row above genesis has BLOCK_HAVE_DATA");
+    block_index_status_clear_bits(top, (unsigned int)BLOCK_HAVE_DATA);
+
+    /* Sovereign install marker blocks the handoff. */
+    uint8_t digest[32];
+    memset(digest, 0x33, sizeof(digest));
+    sofb_expect(boot_consensus_bundle_marker_write(dir, baked_h, digest),
+                "write sovereign marker for handoff test");
+    sofb_expect(!boot_header_seed_respawn_handoff_allows(dir, &ms),
+                "handoff refused when sovereign marker exists");
+    (void)unlink(marker);
+
+    /* Active chain tip above genesis blocks the handoff. */
+    sofb_expect(active_chain_move_window_tip(&ms.chain_active, top),
+                "advance active tip for handoff test");
+    sofb_expect(!boot_header_seed_respawn_handoff_allows(dir, &ms),
+                "handoff refused when active chain tip is above genesis");
+    (void)unlink(respawned);
+    (void)rmdir(bdir);
+    main_state_free(&ms);
+}
+
 int test_state_offer_fresh_bootstrap(void)
 {
     g_sofb_fails = 0;
@@ -286,6 +361,7 @@ int test_state_offer_fresh_bootstrap(void)
     sofb_test_node_db_custody(dir, (int32_t)cp->height);
     sofb_test_header_seed_skip(dir, (int32_t)cp->height);
     sofb_test_header_seed_respawn(dir, (int32_t)cp->height);
+    sofb_test_respawn_handoff_partial_crawl(dir, (int32_t)cp->height);
     sofb_test_heights_and_guards(dir, (int32_t)cp->height);
 
     sofb_rm_tree(dir);

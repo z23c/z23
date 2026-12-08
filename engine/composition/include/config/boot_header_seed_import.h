@@ -87,6 +87,16 @@ boot_header_seed_index_verdict(const struct main_state *ms, bool root_present);
 /* True iff the verdict lets the seed land (FRESH or STUB). */
 bool boot_header_seed_index_verdict_allows(enum boot_header_seed_index_verdict v);
 
+/* True iff a one-shot header-seed respawn handoff (.respawned marker written
+ * by state_offer_fresh_maybe_respawn_for_header_seed) authorizes importing
+ * bundles/block_index.bin over a partial P2P header-only trickle (>1024 rows)
+ * that arrived while the seed downloaded over WAN. Fails closed on sovereign
+ * install marker, missing .respawned marker, any local block body above
+ * genesis, active tip above genesis, or row count already at/above the baked
+ * checkpoint height. */
+bool boot_header_seed_respawn_handoff_allows(const char *datadir,
+                                             const struct main_state *ms);
+
 /* One fixed sentence naming why the verdict was reached (for the INFO lines). */
 const char *
 boot_header_seed_index_verdict_reason(enum boot_header_seed_index_verdict v);
