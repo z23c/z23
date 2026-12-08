@@ -1,13 +1,22 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
+#endif
 #include "game_host.h"
+#include <errno.h>
+#if defined(_WIN32)
+static void gh_win_refuse(void)
+{
+    errno = ENOSYS;
+}
+#endif
+#if !defined(_WIN32)
 #include "relay.h"
 #include "bridge_auth.h"
 #include "zsha256/zsha256.h"
-#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -155,7 +164,7 @@ static bool exchange_locked(int client, const char *request, char *reply, size_t
     if (child <= 0 || !length || length > 4096 || strchr(request, '\n') || cap < 2 || now < 0) return false;
     return send_request(client, request, length, deadline) && receive_reply(client, reply, cap, deadline);
 }
-bool zapp_game_host_configure(const char *path)
+static bool zapp_game_host_configure_posix(const char *path)
 {
     if (!path || path[0] != '/' || strlen(path) >= sizeof(game_path) || access(path, X_OK)) return false;
     pthread_mutex_lock(&lock);
@@ -206,7 +215,7 @@ static bool start_watchdog(void)
     if (pthread_create(&thread, NULL, watchdog, id)) { free(id); return false; }
     pthread_detach(thread); return true;
 }
-bool zapp_game_host_start(int client, char token[65], char image[65], char *reply, size_t cap)
+static bool zapp_game_host_start_posix(int client, char token[65], char image[65], char *reply, size_t cap)
 {
     if (!token || !image || !reply || !cap) return false;
     pthread_mutex_lock(&lock);
@@ -225,7 +234,7 @@ bool zapp_game_host_start(int client, char token[65], char image[65], char *repl
     pthread_mutex_unlock(&lock);
     return ok;
 }
-bool zapp_game_host_call(int client, const char *token, const char *request, char image[65], char *reply, size_t cap)
+static bool zapp_game_host_call_posix(int client, const char *token, const char *request, char image[65], char *reply, size_t cap)
 {
     if (!token || !request || !image || !reply || !cap) return false;
     pthread_mutex_lock(&lock);
@@ -236,7 +245,7 @@ bool zapp_game_host_call(int client, const char *token, const char *request, cha
     pthread_mutex_unlock(&lock);
     return ok;
 }
-bool zapp_game_host_close(const char *token)
+static bool zapp_game_host_close_posix(const char *token)
 {
     pthread_mutex_lock(&lock);
     bool ok = token && session_token[0] && !strcmp(token, session_token);
@@ -244,4 +253,67 @@ bool zapp_game_host_close(const char *token)
     pthread_mutex_unlock(&lock);
     return ok;
 }
-void zapp_game_host_shutdown(void) { pthread_mutex_lock(&lock); stop_locked(); pthread_mutex_unlock(&lock); }
+static void zapp_game_host_shutdown_posix(void) { pthread_mutex_lock(&lock); stop_locked(); pthread_mutex_unlock(&lock); }
+#endif
+
+bool zapp_game_host_configure(const char *path)
+{
+#if defined(_WIN32)
+    (void)path;
+    gh_win_refuse();
+    return false;
+#else
+    return zapp_game_host_configure_posix(path);
+#endif
+}
+
+bool zapp_game_host_start(int client, char token[65], char image[65], char *reply, size_t cap)
+{
+#if defined(_WIN32)
+    (void)client;
+    (void)token;
+    (void)image;
+    (void)reply;
+    (void)cap;
+    gh_win_refuse();
+    return false;
+#else
+    return zapp_game_host_start_posix(client, token, image, reply, cap);
+#endif
+}
+
+bool zapp_game_host_call(int client, const char *token, const char *request, char image[65], char *reply, size_t cap)
+{
+#if defined(_WIN32)
+    (void)client;
+    (void)token;
+    (void)request;
+    (void)image;
+    (void)reply;
+    (void)cap;
+    gh_win_refuse();
+    return false;
+#else
+    return zapp_game_host_call_posix(client, token, request, image, reply, cap);
+#endif
+}
+
+bool zapp_game_host_close(const char *token)
+{
+#if defined(_WIN32)
+    (void)token;
+    gh_win_refuse();
+    return false;
+#else
+    return zapp_game_host_close_posix(token);
+#endif
+}
+
+void zapp_game_host_shutdown(void)
+{
+#if defined(_WIN32)
+    gh_win_refuse();
+#else
+    zapp_game_host_shutdown_posix();
+#endif
+}

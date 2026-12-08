@@ -1,11 +1,20 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if !defined(_WIN32)
 #define _GNU_SOURCE
+#endif
 #include "host.h"
+#include <errno.h>
+#if defined(_WIN32)
+static void hh_win_refuse(void)
+{
+    errno = ENOSYS;
+}
+#endif
+#if !defined(_WIN32)
 #include "http.h"
 #include "pairing.h"
 #include "relay.h"
 #include "base/cleanse.h"
-#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -80,7 +89,7 @@ static bool alive(pid_t pid)
     int status;
     return pid > 0 && waitpid(pid, &status, WNOHANG) == 0;
 }
-bool zapp_host_start(const char *exe, const char *models, const char *dir,
+static bool zapp_host_start_posix(const char *exe, const char *models, const char *dir,
                      uint16_t base_port, struct zapp_host_servers *s)
 {
     for (int i = 0; i < ZAPP_HOST_SERVERS; i++) s->pid[i] = -1;
@@ -104,7 +113,7 @@ fail:
     zapp_host_stop(s);
     return false;
 }
-void zapp_host_stop(struct zapp_host_servers *s)
+static void zapp_host_stop_posix(struct zapp_host_servers *s)
 {
     for (int i = 0; i < ZAPP_HOST_SERVERS; i++) {
         if (s->pid[i] <= 0) continue;
@@ -125,7 +134,7 @@ static bool read_all(int fd, unsigned char *buf, size_t n)
     }
     return true;
 }
-bool zapp_host_read_file(const char *path, size_t cap, unsigned char **bytes, size_t *size)
+static bool zapp_host_read_file_posix(const char *path, size_t cap, unsigned char **bytes, size_t *size)
 {
     *bytes = NULL; *size = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -170,7 +179,7 @@ static bool run_adb(const char *adb, char *const argv[], const char *input)
     while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
-bool zapp_host_route(const char *adb, const char *serial, uint16_t port)
+static bool zapp_host_route_posix(const char *adb, const char *serial, uint16_t port)
 {
     char route[16];
     snprintf(route, sizeof(route), "tcp:%u", port);
@@ -214,7 +223,7 @@ static bool spawn_qr_window(const char *program, const char *code, const char *d
     memory_cleanse(payload, sizeof(payload));
     return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
-bool zapp_host_offer_pairing(const char *adb, const char *serial, const char *app, uint16_t port,
+static bool zapp_host_offer_pairing_posix(const char *adb, const char *serial, const char *app, uint16_t port,
                              const char *dir, const char *qr_window, bool pair_file)
 {
     char path[1024], command[2048];
@@ -245,4 +254,76 @@ bool zapp_host_offer_pairing(const char *adb, const char *serial, const char *ap
     memory_cleanse(command, sizeof(command));
     if (descriptor) { memory_cleanse(descriptor, size); free(descriptor); }
     return ok;
+}
+#endif
+
+bool zapp_host_start(const char *exe, const char *models, const char *dir,
+                     uint16_t base_port, struct zapp_host_servers *servers)
+{
+#if defined(_WIN32)
+    (void)exe;
+    (void)models;
+    (void)dir;
+    (void)base_port;
+    (void)servers;
+    hh_win_refuse();
+    return false;
+#else
+    return zapp_host_start_posix(exe, models, dir, base_port, servers);
+#endif
+}
+
+void zapp_host_stop(struct zapp_host_servers *servers)
+{
+#if defined(_WIN32)
+    (void)servers;
+    hh_win_refuse();
+#else
+    zapp_host_stop_posix(servers);
+#endif
+}
+
+bool zapp_host_read_file(const char *path, size_t cap, unsigned char **bytes, size_t *size)
+{
+#if defined(_WIN32)
+    (void)path;
+    (void)cap;
+    (void)bytes;
+    (void)size;
+    hh_win_refuse();
+    return false;
+#else
+    return zapp_host_read_file_posix(path, cap, bytes, size);
+#endif
+}
+
+bool zapp_host_route(const char *adb, const char *serial, uint16_t port)
+{
+#if defined(_WIN32)
+    (void)adb;
+    (void)serial;
+    (void)port;
+    hh_win_refuse();
+    return false;
+#else
+    return zapp_host_route_posix(adb, serial, port);
+#endif
+}
+
+bool zapp_host_offer_pairing(const char *adb, const char *serial, const char *app, uint16_t port,
+                             const char *directory, const char *qr_window, bool pair_file)
+{
+#if defined(_WIN32)
+    (void)adb;
+    (void)serial;
+    (void)app;
+    (void)port;
+    (void)directory;
+    (void)qr_window;
+    (void)pair_file;
+    hh_win_refuse();
+    return false;
+#else
+    return zapp_host_offer_pairing_posix(adb, serial, app, port, directory, qr_window, pair_file);
+#endif
 }

@@ -1,5 +1,17 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if !defined(_WIN32)
 #define _GNU_SOURCE
+#endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void dt_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "direct_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #include "operations.h"
 #include "rpc.h"
 #include <arpa/inet.h>
@@ -277,7 +289,7 @@ static void fallback_cases(struct zapp_runtime *r, const char *directory, const 
     assert(zapp_operation_run(r, "status", out, sizeof(out)) && strstr(out, "\"peers\":9") && log_lines(log) == lines);
 }
 
-int main(int argc, char **argv)
+static int dt_posix_main(int argc, char **argv)
 {
     if (argc > 1) return cli_child(argc, argv);
     char directory[512], log[1024], file[1024];
@@ -307,4 +319,17 @@ int main(int argc, char **argv)
     assert(unlink(log) == 0 && rmdir(directory) == 0);
     puts("direct query tests passed");
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    dt_win_refuse();
+    return 1;
+#else
+    return dt_posix_main(argc, argv);
+#endif
 }

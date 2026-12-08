@@ -1,6 +1,16 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#if !defined(_WIN32)
 #define _GNU_SOURCE
+#endif
 #include "fleet_probe.h"
+#include <errno.h>
+#if defined(_WIN32)
+static void fp_win_refuse(void)
+{
+    errno = ENOSYS;
+}
+#endif
+#if !defined(_WIN32)
 #include "private.h"
 #include "zutf8/zutf8.h"
 #include <ctype.h>
@@ -53,7 +63,7 @@ static bool host_entry(const char *p, const char *eq, const char *end, struct za
     memcpy(host->destination, eq + 1, dest); host->destination[dest] = 0;
     return true;
 }
-bool zapp_fleet_hosts_parse(const char *spec, struct zapp_fleet_host *hosts, size_t cap, size_t *count)
+static bool zapp_fleet_hosts_parse_posix(const char *spec, struct zapp_fleet_host *hosts, size_t cap, size_t *count)
 {
     if (!count) return false;
     *count = 0;
@@ -197,7 +207,7 @@ static bool push_onion(struct json_value *row, const char *output)
     onion_peer(pages, ONION_PAGES, peer, sizeof(peer));
     return !peer[0] || json_push_kv_str(row, "onion", peer);
 }
-bool zapp_fleet_row(const char *label, const char *output, int64_t elapsed_ms, struct json_value *row)
+static bool zapp_fleet_row_posix(const char *label, const char *output, int64_t elapsed_ms, struct json_value *row)
 {
     char status[512] = "", value[160] = "", uptime[256] = "", disk[32] = "";
     output_value(output, "status", status, sizeof(status));
@@ -286,7 +296,7 @@ static bool probe_rows(struct probe *p, const struct zapp_fleet_host *hosts, siz
     }
     return ok;
 }
-bool zapp_fleet_probe(const struct zapp_fleet_host *hosts, size_t count, int timeout_ms,
+static bool zapp_fleet_probe_posix(const struct zapp_fleet_host *hosts, size_t count, int timeout_ms,
                       char *out, size_t cap)
 {
     if (!hosts || !count || count > PROBE_HOSTS || timeout_ms <= 0 || !out || !cap) return false;
@@ -326,7 +336,7 @@ static const char *blockers_error(const struct json_value *doc, bool parsed, con
     if (!parsed) return "The host's sync problem report could not be read. Try checking this host again.";
     return message[0] && strlen(message) < 400 ? message : "The host reported no blocker list. Try checking this host again for sync problems.";
 }
-bool zapp_fleet_blockers_summary(const char *label, const char *output, char *out, size_t cap)
+static bool zapp_fleet_blockers_summary_posix(const char *label, const char *output, char *out, size_t cap)
 {
     struct json_value doc = {0}, root = {0}, list = {0};
     bool parsed = output && zutf8_validate(output) && json_read(&doc, output, strlen(output));
@@ -341,7 +351,7 @@ bool zapp_fleet_blockers_summary(const char *label, const char *output, char *ou
     json_cleanse_strings(&doc); json_free(&doc); json_free(&list); json_free(&root);
     return ok;
 }
-bool zapp_fleet_run(const struct zapp_fleet_host *host, const char *command, int timeout_ms,
+static bool zapp_fleet_run_posix(const struct zapp_fleet_host *host, const char *command, int timeout_ms,
                     char *out, size_t cap)
 {
     if (!host || !command || timeout_ms <= 0 || !out || !cap) return false;
@@ -357,7 +367,7 @@ bool zapp_fleet_run(const struct zapp_fleet_host *host, const char *command, int
     free(p);
     return ok;
 }
-bool zapp_fleet_blockers(const struct zapp_fleet_host *host, int timeout_ms, char *out, size_t cap)
+static bool zapp_fleet_blockers_posix(const struct zapp_fleet_host *host, int timeout_ms, char *out, size_t cap)
 {
     if (!host || timeout_ms <= 0) return false;
     char *output = malloc(PROBE_BYTES);
@@ -370,7 +380,7 @@ const char zapp_fleet_tool_guide[] = "The fleet rows never list a host's blocker
     "blockers or problems, or why it is blocked, "
     "call host_blockers for that host before answering. Only an operator on that host can clear its "
     "blockers; no control in this app clears them, so never suggest one for a blocker.";
-bool zapp_fleet_tool_schema(const struct zapp_fleet_host *hosts, size_t count, struct json_value *schema)
+static bool zapp_fleet_tool_schema_posix(const struct zapp_fleet_host *hosts, size_t count, struct json_value *schema)
 {
     char labels[PROBE_HOSTS * 20] = "", text[2048];
     size_t used = 0;
@@ -383,7 +393,7 @@ bool zapp_fleet_tool_schema(const struct zapp_fleet_host *hosts, size_t count, s
         "\"required\":[\"host\"]}}}]", labels);
     return count && n > 0 && (size_t)n < sizeof(text) && json_read(schema, text, (size_t)n);
 }
-const struct zapp_fleet_host *zapp_fleet_tool_host(const struct zapp_fleet_host *hosts, size_t count,
+static const struct zapp_fleet_host *zapp_fleet_tool_host_posix(const struct zapp_fleet_host *hosts, size_t count,
                                                    const char *name, const char *arguments)
 {
     struct json_value args = {0};
@@ -414,14 +424,14 @@ static bool mentions_label(const char *text, const char *label)
     snprintf(spoken, sizeof(spoken), "%.*s %s", (int)(n - 1), label, digits[label[n - 1] - '0']);
     return mentions(text, spaced) || mentions(text, spoken);
 }
-const char *zapp_prompt_question(const char *prompt)
+static const char *zapp_prompt_question_posix(const char *prompt)
 {
     const char *question = prompt;
     for (const char *at = prompt ? strstr(prompt, "Question: ") : NULL; at; at = strstr(at + 1, "Question: "))
         question = at + 10;
     return question;
 }
-bool zapp_fleet_tool_wanted(const struct zapp_fleet_host *hosts, size_t count, const char *prompt,
+static bool zapp_fleet_tool_wanted_posix(const struct zapp_fleet_host *hosts, size_t count, const char *prompt,
                             char *name, size_t name_cap, char *arguments, size_t arguments_cap)
 {
     static const char *const asks[] = {"blocker", "blocked", "blocking", "wrong", "problem", "issue", "stuck",
@@ -435,4 +445,150 @@ bool zapp_fleet_tool_wanted(const struct zapp_fleet_host *hosts, size_t count, c
         if (mentions_label(question, hosts[i].label)) named = &hosts[i];
     return named && snprintf(name, name_cap, "host_blockers") < (int)name_cap &&
         snprintf(arguments, arguments_cap, "{\"host\":\"%s\"}", named->label) < (int)arguments_cap;
+}
+#endif
+
+bool zapp_fleet_hosts_parse(const char *spec, struct zapp_fleet_host *hosts, size_t cap, size_t *count)
+{
+#if defined(_WIN32)
+    (void)spec;
+    (void)hosts;
+    (void)cap;
+    if (count) *count = 0;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_hosts_parse_posix(spec, hosts, cap, count);
+#endif
+}
+
+bool zapp_fleet_row(const char *label, const char *output, int64_t elapsed_ms, struct json_value *row)
+{
+#if defined(_WIN32)
+    (void)label;
+    (void)output;
+    (void)elapsed_ms;
+    (void)row;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_row_posix(label, output, elapsed_ms, row);
+#endif
+}
+
+bool zapp_fleet_probe(const struct zapp_fleet_host *hosts, size_t count, int timeout_ms,
+                      char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)hosts;
+    (void)count;
+    (void)timeout_ms;
+    (void)out;
+    (void)cap;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_probe_posix(hosts, count, timeout_ms, out, cap);
+#endif
+}
+
+bool zapp_fleet_blockers_summary(const char *label, const char *output, char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)label;
+    (void)output;
+    (void)out;
+    (void)cap;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_blockers_summary_posix(label, output, out, cap);
+#endif
+}
+
+bool zapp_fleet_run(const struct zapp_fleet_host *host, const char *command, int timeout_ms,
+                    char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)host;
+    (void)command;
+    (void)timeout_ms;
+    (void)out;
+    (void)cap;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_run_posix(host, command, timeout_ms, out, cap);
+#endif
+}
+
+bool zapp_fleet_blockers(const struct zapp_fleet_host *host, int timeout_ms, char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)host;
+    (void)timeout_ms;
+    (void)out;
+    (void)cap;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_blockers_posix(host, timeout_ms, out, cap);
+#endif
+}
+
+bool zapp_fleet_tool_schema(const struct zapp_fleet_host *hosts, size_t count, struct json_value *schema)
+{
+#if defined(_WIN32)
+    (void)hosts;
+    (void)count;
+    (void)schema;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_tool_schema_posix(hosts, count, schema);
+#endif
+}
+
+const struct zapp_fleet_host *zapp_fleet_tool_host(const struct zapp_fleet_host *hosts, size_t count,
+                                                   const char *name, const char *arguments)
+{
+#if defined(_WIN32)
+    (void)hosts;
+    (void)count;
+    (void)name;
+    (void)arguments;
+    fp_win_refuse();
+    return NULL;
+#else
+    return zapp_fleet_tool_host_posix(hosts, count, name, arguments);
+#endif
+}
+
+const char *zapp_prompt_question(const char *prompt)
+{
+#if defined(_WIN32)
+    (void)prompt;
+    fp_win_refuse();
+    return NULL;
+#else
+    return zapp_prompt_question_posix(prompt);
+#endif
+}
+
+bool zapp_fleet_tool_wanted(const struct zapp_fleet_host *hosts, size_t count, const char *prompt,
+                            char *name, size_t name_cap, char *arguments, size_t arguments_cap)
+{
+#if defined(_WIN32)
+    (void)hosts;
+    (void)count;
+    (void)prompt;
+    (void)name;
+    (void)name_cap;
+    (void)arguments;
+    (void)arguments_cap;
+    fp_win_refuse();
+    return false;
+#else
+    return zapp_fleet_tool_wanted_posix(hosts, count, prompt, name, name_cap, arguments, arguments_cap);
+#endif
 }
