@@ -5620,6 +5620,282 @@ static int test_blockers_card_dispatch(void)
 
 #undef BLOCKERS_DOC
 
+/* ── zcl.sync_status.v1 human card (cli_render_status.c) ───────────── */
+
+/* Envelope around one zcl.sync_status.v1 data object. */
+#define SYNC_DOC(data) \
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"core.sync.status\"," \
+    "\"ok\":true,\"data_schema\":\"zcl.sync_status.v1\",\"data\":{" data "}}"
+
+/* The at-tip reply a healthy node gives: clean integrity, no replay,
+ * and all the machine telemetry (state_id, last_check_unix, _page)
+ * present so the test proves none of it reaches the human card. */
+static const char SYNC_AT_TIP_DOC[] = SYNC_DOC(
+    "\"state\":\"at_tip\",\"state_id\":5,"
+    "\"utxo_replay_active\":false,\"utxo_replay_height\":0,"
+    "\"block_index_integrity\":{\"verdict\":\"ok\",\"action\":\"none\","
+    "\"degraded\":false,\"unsafe_override\":false,"
+    "\"last_check_unix\":1796763023},"
+    "\"_page\":{\"view\":\"normal\",\"total_fields\":5,\"included\":5,"
+    "\"truncated\":false}");
+
+/* Mid-IBD with the UTXO replay running: the phase must be plain English
+ * and the replay row must carry the height. */
+static const char SYNC_REPLAY_DOC[] = SYNC_DOC(
+    "\"state\":\"blocks_download\",\"state_id\":3,"
+    "\"utxo_replay_active\":true,\"utxo_replay_height\":123456,"
+    "\"block_index_integrity\":{\"verdict\":\"ok\",\"action\":\"none\","
+    "\"degraded\":false,\"unsafe_override\":false,"
+    "\"last_check_unix\":1796763023}");
+
+/* At tip but the block index needs reconcile: the headline must name the
+ * degradation and the next line must point at the blockers card. */
+static const char SYNC_DEGRADED_DOC[] = SYNC_DOC(
+    "\"state\":\"at_tip\",\"state_id\":5,"
+    "\"utxo_replay_active\":false,\"utxo_replay_height\":0,"
+    "\"block_index_integrity\":{\"verdict\":\"hash_mismatch\","
+    "\"action\":\"reconcile_required\",\"degraded\":true,"
+    "\"unsafe_override\":false,\"last_check_unix\":1796763023,"
+    "\"reason\":\"Block index hash does not match its sidecar after a "
+    "hard shutdown; reconcile required before trusting the tip.\"}");
+
+/* An operator forced past a failed integrity check: the same degraded
+ * contract, flagged through unsafe_override alone. */
+static const char SYNC_UNSAFE_DOC[] = SYNC_DOC(
+    "\"state\":\"headers_download\",\"state_id\":2,"
+    "\"utxo_replay_active\":false,\"utxo_replay_height\":0,"
+    "\"block_index_integrity\":{\"verdict\":\"tip_height_mismatch\","
+    "\"action\":\"override\",\"degraded\":false,"
+    "\"unsafe_override\":true,\"last_check_unix\":1796763023,"
+    "\"reason\":\"Tip height forced past mismatch by operator override.\"}");
+
+/* Render doc through the sync status card into out; false when the card
+ * refuses (machine output, wrong shape, or a short buffer). */
+static bool sync_card_try(const char *doc, int width, bool ansi,
+                          char *out, size_t cap, size_t *len)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    *len = 0;
+    if (json_read(&root, doc, strlen(doc))) {
+        *len = zcl_cli_render_sync_status(&root, &e, out, cap);
+        json_free(&root);
+    }
+    return *len > 0;
+}
+
+static int test_sync_status_card_at_tip(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("sync status card: at tip is three calm lines, no telemetry") {
+        ASSERT(sync_card_try(SYNC_AT_TIP_DOC, 80, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "Chain sync: caught up (at tip)\n"
+                           "  integrity  ok\n"
+                           "next: z23 status\n");
+        ASSERT(strstr(out, "state_id") == NULL);
+        ASSERT(strstr(out, "last_check_unix") == NULL);
+        ASSERT(strstr(out, "1796763023") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        ASSERT(strstr(out, "total_fields") == NULL);
+        ASSERT(strstr(out, "replay") == NULL);
+        ASSERT(strstr(out, "utxo_replay") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        ASSERT(sync_card_try(SYNC_AT_TIP_DOC, 40, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "Chain sync: caught up (at tip)\n") != NULL);
+        ASSERT(strstr(out, "  integrity  ok\n") != NULL);
+
+        ASSERT(sync_card_try(SYNC_AT_TIP_DOC, 80, true, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mChain sync: caught up (at tip)\033[0m\n")
+               != NULL);
+        cr_strip_ansi(out);
+        ASSERT(strstr(out, "next: z23 status\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sync_status_card_syncing(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("sync status card: syncing shows the phase and the live replay") {
+        ASSERT(sync_card_try(SYNC_REPLAY_DOC, 80, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "Chain sync: syncing blocks\n"
+                           "  integrity  ok\n"
+                           "  replay     active at height 123456\n"
+                           "next: z23 core sync blockers\n");
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(strstr(out, "state_id") == NULL);
+
+        ASSERT(sync_card_try(SYNC_REPLAY_DOC, 40, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "  replay     active at height 123456\n")
+               != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sync_status_card_degraded(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("sync status card: degradation is named and points at blockers") {
+        ASSERT(sync_card_try(SYNC_DEGRADED_DOC, 80, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Chain sync: at tip (integrity degraded)\n")
+               != NULL);
+        ASSERT(strstr(out, "  integrity  hash_mismatch (reconcile_required, "
+                           "degraded)\n") != NULL);
+        ASSERT(strstr(out, "    Block index hash does not match its sidecar "
+                           "after a hard shutdown; reconcile\n") != NULL);
+        ASSERT(strstr(out, "required before trusting the tip.\n") != NULL);
+        ASSERT(strstr(out, "next: z23 core sync blockers\n") != NULL);
+        ASSERT(strstr(out, "last_check_unix") == NULL);
+        ASSERT(strstr(out, "1796763023") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+
+        ASSERT(sync_card_try(SYNC_DEGRADED_DOC, 40, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "Chain sync: at tip (integrity degraded)\n")
+               != NULL);
+        ASSERT(strstr(out, "  integrity  hash_mismatch\n") != NULL);
+        ASSERT(strstr(out, "(reconcile_required, degraded)\n") != NULL);
+        char flat[2048];
+        cr_collapse_ws(flat, sizeof(flat), out);
+        ASSERT(strstr(flat, "Block index hash does not match its sidecar "
+                            "after a hard shutdown; reconcile required "
+                            "before trusting the tip.") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sync_status_card_unsafe_override(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("sync status card: an unsafe override counts as degraded") {
+        ASSERT(sync_card_try(SYNC_UNSAFE_DOC, 80, false, out,
+                             sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Chain sync: downloading headers\n") != NULL);
+        ASSERT(strstr(out, "  integrity  tip_height_mismatch (override, "
+                           "degraded)\n") != NULL);
+        ASSERT(strstr(out, "    Tip height forced past mismatch by operator "
+                           "override.\n") != NULL);
+        ASSERT(strstr(out, "next: z23 core sync blockers\n") != NULL);
+        ASSERT(strstr(out, "replay") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sync_status_card_refusals(void)
+{
+    int failures = 0;
+    char out[512];
+    TEST("sync status card declines machines, other shapes, short buffers") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        struct json_value root;
+        ASSERT(json_read(&root, SYNC_AT_TIP_DOC, strlen(SYNC_AT_TIP_DOC)));
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_sync_status(&root, &machine, out,
+                                          sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_sync_status(NULL, &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_sync_status(&root, &e, NULL,
+                                          sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_sync_status(&root, &e, out, 0) == 0);
+        ASSERT(zcl_cli_render_sync_status(&root, &e, out, 16) == 0);
+        ASSERT(out[0] == '\0' && strlen(out) < sizeof(out));
+        json_free(&root);
+
+        static const char *const wrong[] = {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.blockers.v1\",\"data\":{\"state\":"
+            "\"at_tip\"}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.sync_status.v1\",\"data\":[]}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.sync_status.v1\"}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+            "{\"state\":\"at_tip\"}}",
+        };
+        for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            ASSERT(json_read(&root, wrong[i], strlen(wrong[i])));
+            memset(out, 'Q', sizeof(out));
+            ASSERT(zcl_cli_render_sync_status(&root, &e, out,
+                                              sizeof(out)) == 0);
+            ASSERT(out[0] == 'Q');
+            json_free(&root);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sync_status_card_dispatch(void)
+{
+    int failures = 0;
+    char out[2048];
+    char direct[2048];
+    size_t n;
+    TEST("sync status card renders through zcl_cli_render_doc, human only") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        n = zcl_cli_render_doc(SYNC_REPLAY_DOC, strlen(SYNC_REPLAY_DOC),
+                               "core.sync.status", &e, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out) && out[0] != '{');
+        size_t m;
+        ASSERT(sync_card_try(SYNC_REPLAY_DOC, 80, false, direct,
+                             sizeof(direct), &m));
+        ASSERT(m == n);
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(strstr(out, "Chain sync: syncing blocks\n") != NULL);
+        ASSERT(strstr(out, "\"data_schema\"") == NULL);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_doc(SYNC_REPLAY_DOC, strlen(SYNC_REPLAY_DOC),
+                                  "core.sync.status", &machine, out,
+                                  sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef SYNC_DOC
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
@@ -5640,6 +5916,12 @@ int test_cli_render(void)
     failures += test_blockers_card_more();
     failures += test_blockers_card_refusals();
     failures += test_blockers_card_dispatch();
+    failures += test_sync_status_card_at_tip();
+    failures += test_sync_status_card_syncing();
+    failures += test_sync_status_card_degraded();
+    failures += test_sync_status_card_unsafe_override();
+    failures += test_sync_status_card_refusals();
+    failures += test_sync_status_card_dispatch();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

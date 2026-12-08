@@ -13,7 +13,6 @@
 
 #include "command/cli_render.h"
 #include "command/cli_render_priv.h"
-
 #include "json/json.h"
 
 #include <errno.h>
@@ -3069,15 +3068,16 @@ static bool render_enrol(struct buf *b, const struct zcl_cli_render_env *env,
     return b->len > 0;
 }
 
-/* Shape-keyed success cards (supply's zcl.chain_supply.v1, core sync
- * blockers' zcl.blockers.v1): the command path is irrelevant, any alias
- * producing the schema gets the same card. Each card returns 0 otherwise. */
+/* Shape-keyed success cards (supply, sync status, blockers): any alias
+ * producing the schema gets the same card; each returns 0 otherwise. */
 static bool render_card(struct buf *b, const struct zcl_cli_render_env *env,
                         const struct json_value *root)
 {
     if (b->overflow || b->len > 0)
         return false;
     b->len = zcl_cli_render_supply(root, env, b->p, b->cap);
+    if (b->len == 0)
+        b->len = zcl_cli_render_sync_status(root, env, b->p, b->cap);
     if (b->len == 0)
         b->len = zcl_cli_render_blockers(root, env, b->p, b->cap);
     return b->len > 0;

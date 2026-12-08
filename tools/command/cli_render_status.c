@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
- * purpose: render the bounded human status and blockers cards from safe
- * status facts.
+ * purpose: render the bounded human status, sync status and blockers
+ * cards from safe status facts.
  */
 
 #include "command/cli_render.h"
@@ -582,6 +582,143 @@ size_t zcl_cli_render_blockers(const struct json_value *root,
         blockers_card_none(&card, env);
     else
         blockers_card_list(&card, env, data, items, total, active);
+    if (!card.ok) {
+        out[0] = '\0';
+        return 0;
+    }
+    return card.len;
+}
+
+/* ── zcl.sync_status.v1 human card ─────────────────────────────────── */
+
+/* The plain-English phase for a sync state name, with '_' turned to ' '
+ * for any state this table has not met yet. Writes the phrase into the
+ * caller's buffer and returns it so it can be spliced into a headline. */
+static const char *sync_state_phrase(char *phrase, size_t cap,
+                                     const char *state)
+{
+    static const struct status_label known[] = {
+        {"idle", "waiting"},
+        {"finding_peers", "finding peers"},
+        {"headers_download", "downloading headers"},
+        {"headers_sync", "downloading headers"},
+        {"blocks_download", "syncing blocks"},
+        {"blocks_sync", "syncing blocks"},
+        {"syncing", "syncing blocks"},
+        {"connecting_blocks", "verifying blocks"},
+        {"catching_up", "catching up"},
+        {"stalled", "stalled"},
+        {"reorg", "updating best chain"},
+        {"reorg_recovery", "recovering from a reorg"},
+        {"snapshot_receive", "receiving fast-sync snapshot"},
+        {"failed", "failed"},
+    };
+    if (!state || !*state)
+        state = "unknown";
+    const char *mapped = status_label(known, sizeof(known) / sizeof(known[0]),
+                                      state, NULL);
+    if (mapped) {
+        (void)snprintf(phrase, cap, "%s", mapped);
+        return phrase;
+    }
+    size_t w = 0;
+    while (state[w] != '\0' && w + 1 < cap) {
+        phrase[w] = state[w] == '_' ? ' '
+            : status_ascii((unsigned char)state[w]);
+        w++;
+    }
+    phrase[w] = '\0';
+    return phrase;
+}
+
+/* "  integrity  ok (reconcile_required, degraded)": the verdict with the
+ * recovery action and the degraded tag, then the reason wrapped under
+ * the row. The raw facts a node operator wants (state_id, raw unix
+ * timestamps, the _page descriptor) are not everyday-user copy and never
+ * reach this card. */
+static void sync_integrity_row(struct status_card *card,
+                               const struct json_value *integ)
+{
+    const char *verdict = status_text(integ, "verdict", "unknown");
+    const char *action = status_text(integ, "action", "");
+    bool flagged = json_get_bool(json_get(integ, "degraded")) ||
+                   json_get_bool(json_get(integ, "unsafe_override"));
+    char tail[40] = "";
+    if (*action != '\0' && strcmp(action, "none") != 0)
+        (void)snprintf(tail, sizeof(tail), "%s", action);
+    if (flagged)
+        (void)snprintf(tail + strlen(tail), sizeof(tail) - strlen(tail),
+                       "%sdegraded", tail[0] != '\0' ? ", " : "");
+    char row[112];
+    if (tail[0] != '\0')
+        (void)snprintf(row, sizeof(row), "  integrity  %s (%s)", verdict,
+                       tail);
+    else
+        (void)snprintf(row, sizeof(row), "  integrity  %s", verdict);
+    status_put_ascii_fit(card, row, false);
+    blockers_reason(card, status_text(integ, "reason", ""));
+}
+
+/* The UTXO replay row, shown only while a replay is actually running so
+ * a quiet replay adds no noise to the card. */
+static void sync_replay_row(struct status_card *card,
+                            const struct json_value *data)
+{
+    if (!json_get_bool(json_get(data, "utxo_replay_active")))
+        return;
+    char row[64];
+    (void)snprintf(row, sizeof(row), "  replay     active at height %lld",
+                   (long long)status_int(data, "utxo_replay_height", 0));
+    status_put_ascii_fit(card, row, false);
+}
+
+/* The whole card: one bold headline naming the phase in plain English,
+ * the integrity and replay rows, one next command. Caught up at tip with
+ * nothing degraded points at the friendly status card; anything else
+ * points at the blockers that explain why. */
+static void sync_card(struct status_card *card,
+                      const struct zcl_cli_render_env *env,
+                      const struct json_value *data)
+{
+    const struct json_value *integ = json_get(data, "block_index_integrity");
+    bool tracked = integ && integ->type == JSON_OBJ;
+    bool degraded = tracked &&
+                    (json_get_bool(json_get(integ, "degraded")) ||
+                     json_get_bool(json_get(integ, "unsafe_override")));
+    const char *state = status_text(data, "state", "unknown");
+    bool at_tip = strcmp(state, "at_tip") == 0;
+
+    char phrase[64], line[96];
+    const char *phase = at_tip
+        ? (degraded ? "at tip (integrity degraded)" : "caught up (at tip)")
+        : sync_state_phrase(phrase, sizeof(phrase), state);
+    (void)snprintf(line, sizeof(line), "Chain sync: %s", phase);
+    status_put_ascii_fit(card, line, env->ansi);
+    if (tracked)
+        sync_integrity_row(card, integ);
+    sync_replay_row(card, data);
+    status_next(card, at_tip && !degraded ? "z23 status"
+                                          : "z23 core sync blockers");
+}
+
+size_t zcl_cli_render_sync_status(const struct json_value *root,
+                                  const struct zcl_cli_render_env *env,
+                                  char *out, size_t cap)
+{
+    if (!env || !env->human || !out || cap == 0)
+        return 0;
+    const struct json_value *data = root && root->type == JSON_OBJ
+        ? json_get(root, "data") : NULL;
+    if (!data || data->type != JSON_OBJ ||
+        strcmp(json_get_str(json_get(root, "data_schema")),
+               "zcl.sync_status.v1") != 0)
+        return 0;
+    size_t width = env->width >= 40 && env->width <= 240
+        ? (size_t)env->width : 80;
+    struct status_card card = {.out = out, .cap = cap, .width = width,
+                               .ok = true};
+    out[0] = '\0';
+    sync_card(&card, env, data);
     if (!card.ok) {
         out[0] = '\0';
         return 0;

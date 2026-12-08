@@ -36,4 +36,17 @@ size_t zcl_cli_render_blockers(const struct json_value *root,
                                const struct zcl_cli_render_env *env,
                                char *out, size_t cap);
 
+/* Render the zcl.sync_status.v1 sync phase card (`z23 core sync status`)
+ * for a human terminal: one bold plain-English headline (caught up at
+ * tip, or the friendly phase), the block-index integrity row with its
+ * wrapped reason, the UTXO replay row only while a replay is running,
+ * then the one next command. Node telemetry (state_id, raw unix
+ * timestamps, _page descriptors) never appears. Returns bytes written
+ * (NUL-terminated, < cap), or 0 when the document is not a sync status
+ * report, output is for a machine, or the buffer is short — the caller
+ * then prints the canonical JSON. */
+size_t zcl_cli_render_sync_status(const struct json_value *root,
+                                  const struct zcl_cli_render_env *env,
+                                  char *out, size_t cap);
+
 #endif /* ZCL_CLI_RENDER_PRIV_H */
