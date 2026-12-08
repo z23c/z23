@@ -1548,6 +1548,32 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_release_index_verify)
 
 ZCL_COMMAND_READY_COMMAND(
+    "ops.release.index-build", "ops.release", "",
+    "Build and write a canonical z23-pindex-v1 multi-platform release index",
+    "On POSIX, assembles release identity (release_id, seq, issued, expires), "
+    "1..8 https:// mirror base URLs, and 1..8 platform tuples "
+    "<triple>:<bootstrap_sha256>:<installer_sha256>:<manifest_sha256> from "
+    "request input, validates them through the single canonical authority "
+    "(fd_pindex_format in front_door_platform_index.c: non-zero 64-hex "
+    "digests, unique triples, unique https:// mirrors, release_id charset, "
+    "seq > 0, expires > issued), round-trip parses the formatted text with "
+    "fd_pindex_parse, and writes it to out_file without overwriting an "
+    "existing file (INDEX_EXISTS). The reply reports the SHA-256 of the "
+    "written bytes. Windows refuses with UNSUPPORTED_PLATFORM.",
+    ZCL_COMMAND_RESULT_BUDGET, "release,index,build,pindex,canonical,windows",
+    "zcl.ops_release_index_build.input.v1", "zcl.release_index_build.v1",
+    "release_id,seq,issued,expires,mirrors,platforms,out_file",
+    "release_id,seq,issued,expires,mirrors,platforms,out_file",
+    "z23 ops release index-build --release_id=2026-12-08-r1 --seq=77 --issued=1796700000 --expires=1799300000 --mirrors=https://z23.sh,https://mirror2.z23.example --platforms=linux-x86_64:<64hex>:<64hex>:<64hex> --out_file=<z23-pindex-v1>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_ops_release_index_build)
+
+ZCL_COMMAND_READY_COMMAND(
     "ops.release.index-sign", "ops.release", "",
     "Sign a canonical z23-pindex-v1 release index with SLH-DSA-SHAKE-128s",
     "On POSIX, reads a canonical z23-pindex-v1 index file and an owner-only "

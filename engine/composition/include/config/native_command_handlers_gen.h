@@ -317,6 +317,7 @@ void zcl_native_handle_ops_mesh_device_host_bench(const struct zcl_command_reque
 void zcl_native_handle_ops_mesh_device_host_runtime(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_release_inspect(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_release_index_verify(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_release_index_build(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_release_index_sign(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_release_sign(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_slot_install(const struct zcl_command_request *, struct zcl_command_reply *);

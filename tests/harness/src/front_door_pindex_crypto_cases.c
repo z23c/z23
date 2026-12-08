@@ -15,6 +15,7 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define RPC_CHECK(label, cond)                                            \
@@ -299,6 +300,236 @@ static int rpc_verify_ops_sign_roundtrip(const uint8_t ed0[32], const uint8_t pq
     test_rm_rf_recursive(dir);
     return failures;
 }
+
+/* Platform tuples as index-build takes them:
+ * <triple>:<bootstrap_sha256>:<installer_sha256>:<manifest_sha256>, chosen so
+ * the canonical text fd_pindex_format emits is exactly k_real_pindex (whose
+ * platform lines read <triple>:<manifest>:<installer>:<bootstrap>). */
+static const char k_build_platforms[] =
+    "linux-x86_64:"
+    "3333333333333333333333333333333333333333333333333333333333333333:"
+    "2222222222222222222222222222222222222222222222222222222222222222:"
+    "1111111111111111111111111111111111111111111111111111111111111111,"
+    "windows-x86_64:"
+    "9999999999999999999999999999999999999999999999999999999999999999:"
+    "8888888888888888888888888888888888888888888888888888888888888888:"
+    "7777777777777777777777777777777777777777777777777777777777777777";
+
+static const char k_build_zero_digest[] =
+    "linux-x86_64:"
+    "0000000000000000000000000000000000000000000000000000000000000000:"
+    "2222222222222222222222222222222222222222222222222222222222222222:"
+    "1111111111111111111111111111111111111111111111111111111111111111";
+
+static const char k_build_short_tuple[] =
+    "linux-x86_64:"
+    "2222222222222222222222222222222222222222222222222222222222222222:"
+    "1111111111111111111111111111111111111111111111111111111111111111";
+
+static bool rpc_json_int_is(const struct json_value *obj, const char *key,
+                            int64_t want)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    return v && v->type == JSON_INT && json_get_int(v) == want;
+}
+
+static bool rpc_json_str_is(const struct json_value *obj, const char *key,
+                            const char *want)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    return v && v->type == JSON_STR && strcmp(json_get_str(v), want) == 0;
+}
+
+static void rpc_run_ops_build(const char *release_id, int64_t seq,
+                              const char *issued, const char *expires,
+                              const char *mirrors, const char *platforms,
+                              const char *out_file,
+                              struct zcl_command_reply *reply)
+{
+    struct json_value in;
+    json_init(&in);
+    json_set_object(&in);
+    (void)json_push_kv_str(&in, "release_id", release_id);
+    (void)json_push_kv_int(&in, "seq", seq);
+    (void)json_push_kv_str(&in, "issued", issued);
+    (void)json_push_kv_str(&in, "expires", expires);
+    (void)json_push_kv_str(&in, "mirrors", mirrors);
+    (void)json_push_kv_str(&in, "platforms", platforms);
+    (void)json_push_kv_str(&in, "out_file", out_file);
+
+    struct zcl_command_request req;
+    memset(&req, 0, sizeof(req));
+    req.input = &in;
+    zcl_command_reply_init(reply, "zcl.release_index_build.v1");
+    zcl_native_handle_ops_release_index_build(&req, reply);
+    json_free(&in);
+}
+
+static bool rpc_build_reply_ok(const struct zcl_command_reply *rep,
+                               const char *out_file, const char *sha_hex)
+{
+    return rep->status == ZCL_COMMAND_STATUS_PASSED &&
+           rpc_json_str_is(&rep->data, "schema", "zcl.release_index_build.v1") &&
+           rpc_json_str_is(&rep->data, "out_file", out_file) &&
+           rpc_json_str_is(&rep->data, "release_id", "z23-real-crypto-1") &&
+           rpc_json_int_is(&rep->data, "seq", 77) &&
+           rpc_json_int_is(&rep->data, "mirror_count", 2) &&
+           rpc_json_int_is(&rep->data, "platform_count", 2) &&
+           rpc_json_int_is(&rep->data, "bytes",
+                           (int64_t)(sizeof(k_real_pindex) - 1u)) &&
+           rpc_json_str_is(&rep->data, "index_sha256", sha_hex);
+}
+
+/* The digest order the verify reply reports must match the tuple order
+ * index-build accepted: bootstrap 3s, installer 2s, manifest 1s. */
+static bool rpc_platform_digests_ordered(const struct json_value *plat)
+{
+    const struct json_value *m = json_get(plat, "manifest_sha256");
+    const struct json_value *i = json_get(plat, "installer_sha256");
+    const struct json_value *b = json_get(plat, "bootstrap_sha256");
+    return m && m->type == JSON_STR && json_get_str(m)[0] == '1' &&
+           i && i->type == JSON_STR && json_get_str(i)[0] == '2' &&
+           b && b->type == JSON_STR && json_get_str(b)[0] == '3';
+}
+
+static int rpc_verify_ops_build_pipeline(const uint8_t ed0[32],
+                                         const uint8_t pq0[48])
+{
+    int failures = 0;
+    char dir[256], idx_p[320], seed_p[320], sig_p[320], sig2_p[320], pins_p[320];
+    test_make_tmpdir(dir, sizeof(dir), "pindex_ops", "build");
+    (void)snprintf(idx_p, sizeof(idx_p), "%s/index.txt", dir);
+    (void)snprintf(seed_p, sizeof(seed_p), "%s/pq.seed", dir);
+    (void)snprintf(sig_p, sizeof(sig_p), "%s/out.sig", dir);
+    (void)snprintf(sig2_p, sizeof(sig2_p), "%s/direct.sig", dir);
+    (void)snprintf(pins_p, sizeof(pins_p), "%s/pins.txt", dir);
+
+    char key_hex[65], seed_hex[97], expect_sha[FD_HEX_LEN + 1];
+    zcl_hex_encode(ed0, 32u, key_hex);
+    zcl_hex_encode(pq0, 48u, seed_hex);
+    /* Expected digest of the canonical text, fed through the streaming API
+     * in two writes so it also proves the one-shot digest in the handler. */
+    const size_t ilen = sizeof(k_real_pindex) - 1u;
+    struct sha256_ctx ctx;
+    uint8_t digest[SHA256_OUTPUT_SIZE];
+    sha256_init(&ctx);
+    sha256_write(&ctx, (const unsigned char *)k_real_pindex, ilen / 2u);
+    sha256_write(&ctx, (const unsigned char *)k_real_pindex + ilen / 2u,
+                 ilen - ilen / 2u);
+    sha256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, SHA256_OUTPUT_SIZE, expect_sha);
+
+    bool wrote = rpc_write_file(seed_p, seed_hex, 96u);
+    RPC_CHECK("ops.release.index-build fixtures written", wrote);
+    if (!wrote) {
+        test_rm_rf_recursive(dir);
+        return failures;
+    }
+    (void)chmod(seed_p, 0600);
+
+    struct zcl_command_reply rep;
+    rpc_run_ops_build("z23-real-crypto-1", 77, "1796700000", "1799300000",
+                      "https://z23.sh,https://mirror2.z23.example",
+                      k_build_platforms, idx_p, &rep);
+    RPC_CHECK("ops.release.index-build writes the exact canonical index bytes",
+              rpc_build_reply_ok(&rep, idx_p, expect_sha));
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_build("z23-real-crypto-1", 77, "1796700000", "1799300000",
+                      "https://z23.sh,https://mirror2.z23.example",
+                      k_build_platforms, idx_p, &rep);
+    RPC_CHECK("ops.release.index-build refuses overwriting an existing out_file",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "INDEX_EXISTS") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_sign(idx_p, key_hex, seed_p, sig_p, &rep);
+    const struct json_value *pin_v = json_get(&rep.data, "pin_line");
+    const char *pin_line = pin_v && pin_v->type == JSON_STR ? json_get_str(pin_v) : NULL;
+    RPC_CHECK("ops.release.index-sign signs the built index file",
+              rep.status == ZCL_COMMAND_STATUS_PASSED && pin_line != NULL);
+    char pins_body[256] = {0};
+    if (pin_line)
+        (void)snprintf(pins_body, sizeof(pins_body), "require-pq\n%s\n", pin_line);
+    zcl_command_reply_free(&rep);
+    bool pins_written = pins_body[0] != 0 &&
+                        rpc_write_file(pins_p, pins_body, strlen(pins_body));
+    RPC_CHECK("owner pin file for the built index is written", pins_written);
+    if (pins_written) {
+        rpc_run_ops_verify(idx_p, pins_p, sig_p, "linux-x86_64", 77, 1796800000, &rep);
+        RPC_CHECK("ops.release.index-verify resolves the built and signed index",
+                  rep.status == ZCL_COMMAND_STATUS_PASSED &&
+                  rpc_platform_digests_ordered(json_get(&rep.data, "platform")));
+        zcl_command_reply_free(&rep);
+    }
+
+    /* A signature made directly over k_real_pindex can only verify the file
+     * on disk if index-build wrote those exact bytes. */
+    static struct fd_pindex_sig sig_direct;
+    static char sig_text[FD_PINDEX_SIG_TEXT_MAX];
+    size_t sig_len = 0;
+    bool direct_ok = release_pindex_sign_pq(k_real_pindex, ilen, ed0, pq0, &sig_direct) &&
+                     release_pindex_sig_format(&sig_direct, sig_text,
+                                               sizeof(sig_text), &sig_len) &&
+                     rpc_write_file(sig2_p, sig_text, sig_len);
+    RPC_CHECK("direct signature over the canonical text is prepared", direct_ok);
+    if (direct_ok) {
+        rpc_run_ops_verify(idx_p, pins_p, sig2_p, "windows-x86_64", 77, 1796800000, &rep);
+        RPC_CHECK("built index file is byte-identical to the signed canonical text",
+                  rep.status == ZCL_COMMAND_STATUS_PASSED);
+        zcl_command_reply_free(&rep);
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int rpc_verify_ops_build_refusals(void)
+{
+    int failures = 0;
+    char dir[256], bad_p[320];
+    test_make_tmpdir(dir, sizeof(dir), "pindex_ops", "buildref");
+    (void)snprintf(bad_p, sizeof(bad_p), "%s/bad.txt", dir);
+
+    struct zcl_command_reply rep;
+    rpc_run_ops_build("z23-ref-1", 5, "1796700000", "1799300000",
+                      "http://z23.sh", k_build_platforms, bad_p, &rep);
+    RPC_CHECK("non-https mirror is refused by the canonical authority",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "INDEX_INVALID") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_build("z23-ref-1", 5, "1796700000", "1799300000",
+                      "https://z23.sh", k_build_zero_digest, bad_p, &rep);
+    RPC_CHECK("all-zero platform digest is refused by the canonical authority",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "INDEX_INVALID") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_build("z23-ref-1", 5, "1796700000", "1799300000",
+                      "https://z23.sh", k_build_short_tuple, bad_p, &rep);
+    RPC_CHECK("malformed platform tuple is refused before the authority",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "BAD_PLATFORM") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_build("z23-ref-1", 5, "1796700000", "1796700000",
+                      "https://z23.sh", k_build_platforms, bad_p, &rep);
+    RPC_CHECK("expires not after issued is refused by the canonical authority",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "INDEX_INVALID") == 0);
+    zcl_command_reply_free(&rep);
+
+    rpc_run_ops_build("z23-ref-1", -1, "1796700000", "1799300000",
+                      "https://z23.sh", k_build_platforms, bad_p, &rep);
+    RPC_CHECK("negative seq is refused as a bad integer input",
+              rep.status == ZCL_COMMAND_STATUS_FAILED &&
+              strcmp(rep.error.code, "BAD_INPUT") == 0);
+    zcl_command_reply_free(&rep);
+
+    RPC_CHECK("refused builds write no out_file", access(bad_p, F_OK) != 0);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
 #endif
 
 int case_pindex_real_crypto(void)
@@ -343,6 +574,8 @@ int case_pindex_real_crypto(void)
     failures += rpc_verify_ops_command(ptxt2, sigs);
 #if !defined(_WIN32)
     failures += rpc_verify_ops_sign_roundtrip(ed0, pq0);
+    failures += rpc_verify_ops_build_pipeline(ed0, pq0);
+    failures += rpc_verify_ops_build_refusals();
 #endif
     char win_x64[FD_TRIPLE_MAX], win_arm[FD_TRIPLE_MAX];
     fd_platform_triple("Windows", "AMD64", win_x64);

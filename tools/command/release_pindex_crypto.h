@@ -71,6 +71,10 @@ void zcl_native_handle_ops_release_index_verify(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);
 
+void zcl_native_handle_ops_release_index_build(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply);
+
 void zcl_native_handle_ops_release_index_sign(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);
