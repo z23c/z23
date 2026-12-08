@@ -4,16 +4,18 @@
  * The published image must match the identity line's SHA-256. */
 
 #include "test/test_core.h"
+#include "test/windows_compat.h"
 
 #include "z23kernel_build.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -327,10 +329,15 @@ static int test_z23kernel_build_cases(const char *dir)
     } _test_next:;
     return failures;
 }
+#endif /* !_WIN32 */
 
 int test_z23kernel_build(void);
 int test_z23kernel_build(void)
 {
+#if defined(_WIN32)
+    printf("test_z23kernel_build: skip (POSIX process spawn unavailable)\n");
+    return 0;
+#else
     char dir[1024];
     int failures;
     test_make_tmpdir(dir, sizeof dir, "z23kernel_build", "root");
@@ -342,4 +349,5 @@ int test_z23kernel_build(void)
     else
         printf("test_z23kernel_build: %d FAILED\n", failures);
     return failures;
+#endif
 }

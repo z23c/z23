@@ -7,6 +7,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_proof_budget.h"
@@ -15,6 +16,7 @@
 #include "lint_gate_selftests.h"
 #endif
 
+#if !defined(_WIN32)
 #if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
 #include <fcntl.h>
@@ -412,6 +414,7 @@ static int watched_exec_bad_policy(const struct proof_fixture *fx)
     return watched_exec(fx, argv, &policy);
 }
 #endif
+#endif /* !_WIN32 */
 
 int test_dev_proof_rootless_confinement(void)
 {

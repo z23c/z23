@@ -36,7 +36,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
+#include "test/windows_compat.h"
 
 /* A trivially-answerable method, so "RPC answers correctly" is a real
  * dispatch through rpc_table_execute() (which is where the warmup gate

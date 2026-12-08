@@ -22,6 +22,7 @@
 #define _GNU_SOURCE  /* fork, mmap — must precede every include */
 
 #include "test/test_core.h"
+#include "test/windows_compat.h"
 
 #include <stdio.h>
 
@@ -50,16 +51,7 @@
 #include <unistd.h>
 #endif
 
-#if !defined(__linux__) || defined(__ANDROID__)
-
-static int test_terminal_worker_sandbox_platform_arm(void)
-{
-    printf("\n=== terminal worker sandbox tests ===\n");
-    printf("terminal_worker_sandbox: SKIP (Linux confinement backend unavailable on this platform)\n");
-    return 0;
-}
-
-#else
+#if defined(__linux__) && !defined(__ANDROID__)
 
 #define FBSH_BIN "build/bin/fbsh"
 
@@ -688,6 +680,15 @@ static int test_terminal_worker_sandbox_platform_arm(void)
 
     printf("terminal_worker_sandbox: %d failures\n", failures);
     return failures;
+}
+
+#else
+
+static int test_terminal_worker_sandbox_platform_arm(void)
+{
+    printf("\n=== terminal worker sandbox tests ===\n");
+    printf("terminal_worker_sandbox: SKIP (Linux confinement backend unavailable on this platform)\n");
+    return 0;
 }
 
 #endif /* Linux confinement backend */
