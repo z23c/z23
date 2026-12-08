@@ -144,6 +144,97 @@ static int case_second_check_no_double_start(void)
     return failures;
 }
 
+/* The formatter is pure: each happy path is a host pick plus a port shape. */
+static int case_format_url_picks_clickable_host(void)
+{
+    int failures = 0;
+    char url[128];
+
+    TEST_CASE("https_explorer_format_url: picks the host a user can click")
+    {
+        struct zcl_result r;
+        r = https_explorer_format_url(NULL, NULL, 8443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://127.0.0.1:8443/explorer");
+        /* A wildcard bind is not clickable; local loopback is. */
+        r = https_explorer_format_url(NULL, "0.0.0.0", 8443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://127.0.0.1:8443/explorer");
+        r = https_explorer_format_url(NULL, "::", 8443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://127.0.0.1:8443/explorer");
+        /* A bare IPv6 literal gains brackets so the URL stays parseable. */
+        r = https_explorer_format_url(NULL, "::1", 8443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://[::1]:8443/explorer");
+        /* Port 443 is the scheme default: no explicit port in the URL. */
+        r = https_explorer_format_url("z23.sh", NULL, 443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://z23.sh/explorer");
+        r = https_explorer_format_url("z23.sh", NULL, 8443, url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://z23.sh:8443/explorer");
+        /* The explicit hostname wins over the bind address. */
+        r = https_explorer_format_url("node.example", "127.0.0.1", 8443,
+                                      url, sizeof url);
+        ASSERT_RESULT_OK(r);
+        ASSERT_STR_EQ(url, "https://node.example:8443/explorer");
+    }
+    TEST_END
+    return failures;
+}
+
+static int case_format_url_refuses_bad_inputs(void)
+{
+    int failures = 0;
+    char url[128];
+    char short_url[8];
+
+    TEST_CASE("https_explorer_format_url: refuses bad inputs fail-closed")
+    {
+        struct zcl_result r;
+        r = https_explorer_format_url(NULL, NULL, 0, url, sizeof url);
+        ASSERT(!r.ok);
+        ASSERT(r.message[0] != '\0');
+        ASSERT_EQ(url[0], '\0');
+        r = https_explorer_format_url(NULL, NULL, 70000, url, sizeof url);
+        ASSERT(!r.ok);
+        ASSERT_EQ(url[0], '\0');
+        /* No usable buffer: still refused, nothing written. */
+        ASSERT(!https_explorer_format_url(NULL, NULL, 8443, NULL,
+                                          sizeof url).ok);
+        ASSERT(!https_explorer_format_url(NULL, NULL, 8443, url, 0).ok);
+        /* A truncated URL is emptied, never served half-written. */
+        r = https_explorer_format_url("z23.sh", NULL, 8443, short_url,
+                                      sizeof short_url);
+        ASSERT(!r.ok);
+        ASSERT_EQ(short_url[0], '\0');
+    }
+    TEST_END
+    return failures;
+}
+
+/* The deferred check announces the Explorer URL with the same helper the
+ * boot path uses; the banner runs on a successful start without
+ * disturbing the start bookkeeping. */
+static int case_check_announces_explorer_url(void)
+{
+    int failures = 0;
+
+    TEST_CASE("https_deferred_start: check announces the Explorer URL")
+    {
+        ASSERT(https_deferred_start_set("/d/fullchain.pem", "/d/privkey.pem",
+                                        "node.example", 20443, 20080,
+                                        "0.0.0.0").ok);
+        https_deferred_start_check();
+        ASSERT_EQ(g_starts, 4);
+        ASSERT_EQ(g_https_port, 20443);
+        ASSERT(!pending_now());
+    }
+    TEST_END
+    return failures;
+}
+
 int test_https_deferred_start(void)
 {
     int failures = 0;
@@ -154,11 +245,14 @@ int test_https_deferred_start(void)
     /* Drain any queued state so the cases start from "not pending". */
     https_deferred_start_check();
 
+    failures += case_format_url_picks_clickable_host();
+    failures += case_format_url_refuses_bad_inputs();
     failures += case_set_keeps_ports_pending();
     failures += case_bad_ports_refused();
     failures += case_check_uses_stored_ports();
     failures += case_check_when_not_pending();
     failures += case_second_check_no_double_start();
+    failures += case_check_announces_explorer_url();
 
     https_deferred_start_set_starter_for_testing(NULL);
     return failures;

@@ -90,17 +90,97 @@ struct zcl_result https_deferred_start_pending(bool *pending)
     return ZCL_OK;
 }
 
+/* An everyday user cannot click a wildcard or empty listen address. */
+static bool host_is_clickable(const char *host)
+{
+    return host && host[0] && strcmp(host, "0.0.0.0") != 0 &&
+           strcmp(host, "::") != 0 && strcmp(host, "*") != 0;
+}
+
+/* Pick the host a browser can open: the explicit hostname, else the bind
+ * address, else local loopback. A chosen IPv6 literal that is not already
+ * bracketed is copied into bracketed with brackets so the URL stays
+ * parseable; anything without a colon is used as-is. Returns NULL only
+ * when that bracketed copy does not fit. */
+static const char *explorer_host_pick(const char *hostname,
+                                      const char *bind_address,
+                                      char *bracketed, size_t bracketed_cap)
+{
+    const char *host = host_is_clickable(hostname) ? hostname
+        : host_is_clickable(bind_address) ? bind_address
+        : "127.0.0.1";
+    if (strchr(host, ':') && host[0] != '[') {
+        int bn = snprintf(bracketed, bracketed_cap, "[%s]", host);
+        if (bn < 0 || (size_t)bn >= bracketed_cap)
+            return NULL;
+        return bracketed;
+    }
+    return host;
+}
+
+struct zcl_result https_explorer_format_url(const char *hostname,
+                                            const char *bind_address,
+                                            int https_port, char *out,
+                                            size_t cap)
+{
+    if (!out || cap == 0)
+        return ZCL_ERR(-1, "explorer URL needs a non-NULL buffer with room "
+                       "for the URL");
+    if (!port_in_range(https_port)) {
+        out[0] = '\0';
+        return ZCL_ERR(-1, "explorer URL needs https_port in 1..65535 "
+                       "(got %d)", https_port);
+    }
+    /* 2 brackets over the 256-byte hostname ceiling covers any stored host. */
+    char bracketed[259];
+    const char *host = explorer_host_pick(hostname, bind_address, bracketed,
+                                          sizeof bracketed);
+    if (!host) {
+        out[0] = '\0';
+        return ZCL_ERR(-1, "explorer URL host does not fit its bracket "
+                       "buffer");
+    }
+    int n = https_port == 443
+        ? snprintf(out, cap, "https://%s/explorer", host)
+        : snprintf(out, cap, "https://%s:%d/explorer", host, https_port);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return ZCL_ERR(-1, "explorer URL does not fit in %zu bytes", cap);
+    }
+    return ZCL_OK;
+}
+
+void https_explorer_announce_ready(const char *hostname,
+                                   const char *bind_address, int https_port)
+{
+    char url[512];
+    struct zcl_result r = https_explorer_format_url(hostname, bind_address,
+                                                    https_port, url,
+                                                    sizeof url);
+    if (!r.ok) {
+        LOG_ERROR(DEFERRED_TAG, "%s", r.message);
+        return;
+    }
+    printf("Explorer UI: %s\n", url);
+    LOG_INFO(DEFERRED_TAG, "Explorer UI ready at %s", url);
+}
+
 void https_deferred_start_check(void)
 {
     if (!atomic_load(&g_deferred_pending) || https_server_is_running())
         return;
     atomic_store(&g_deferred_pending, false);
     printf("HTTPS: starting deferred server (node synced)\n");
-    if (!start_with_stored_ports(g_deferred_cert, g_deferred_key,
-                                 g_deferred_host[0] ? g_deferred_host : NULL,
-                                 g_deferred_https_port,
-                                 g_deferred_http_port,
-                                 g_deferred_bind)) {
+    if (start_with_stored_ports(g_deferred_cert, g_deferred_key,
+                                g_deferred_host[0] ? g_deferred_host : NULL,
+                                g_deferred_https_port,
+                                g_deferred_http_port,
+                                g_deferred_bind)) {
+        https_explorer_announce_ready(
+            g_deferred_host[0] ? g_deferred_host : NULL,
+            g_deferred_bind[0] ? g_deferred_bind : NULL,
+            g_deferred_https_port);
+    } else {
         LOG_ERROR(DEFERRED_TAG, "deferred HTTPS start failed on port %d",
                   g_deferred_https_port);
     }

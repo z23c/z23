@@ -536,10 +536,13 @@ static void boot_https_explorer_listen_or_defer(struct boot_svc_ctx *svc,
     bool near_tip = (best_header - chain_tip_h < 1000) &&
                     (chain_tip_h > g_deferred_proof_validation_below_height - 10000);
     if (near_tip) {
-        https_server_start_on_port(serve_cert, serve_key, https_domain,
-                                   svc->app_ctx->https_port,
-                                   svc->app_ctx->https_port - 363,
-                                   svc->app_ctx->p2p_bind_address);
+        if (https_server_start_on_port(serve_cert, serve_key, https_domain,
+                                       svc->app_ctx->https_port,
+                                       svc->app_ctx->https_port - 363,
+                                       svc->app_ctx->p2p_bind_address))
+            https_explorer_announce_ready(https_domain,
+                                          svc->app_ctx->p2p_bind_address,
+                                          svc->app_ctx->https_port);
     } else {
         printf("HTTPS: deferred during IBD (chain=%d, headers=%d, "
                "behind=%d). Will start when near tip.\n",

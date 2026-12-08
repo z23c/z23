@@ -8,6 +8,7 @@
 #include "base/result.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef bool (*https_deferred_start_fn)(const char *cert_path,
                                         const char *key_path,
@@ -32,6 +33,23 @@ void https_deferred_start_check(void);
 /* Writes true to *pending while a deferred start is queued and has not yet
  * fired. Fails (non-ok, *pending untouched) only when pending is NULL. */
 struct zcl_result https_deferred_start_pending(bool *pending);
+
+/* Canonical Explorer URL formatter. Writes "https://<host>/explorer" (port
+ * 443) or "https://<host>:<https_port>/explorer" into out and returns ZCL_OK.
+ * The clickable host is hostname when it names an address a browser can
+ * open, else bind_address (a bare IPv6 literal gains brackets), else
+ * 127.0.0.1. Empties out and returns a non-ok result when out is NULL, cap
+ * is 0, https_port is outside 1..65535, or the URL does not fit in cap. */
+struct zcl_result https_explorer_format_url(const char *hostname,
+                                            const char *bind_address,
+                                            int https_port, char *out,
+                                            size_t cap);
+
+/* One everyday-user stdout line for an Explorer that just started
+ * listening: "Explorer UI: <url>". Silently skips the banner when the
+ * formatter refuses the inputs. */
+void https_explorer_announce_ready(const char *hostname,
+                                   const char *bind_address, int https_port);
 
 #ifdef ZCL_TESTING
 /* Replace the start call (tests record arguments without binding sockets).
