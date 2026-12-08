@@ -3,6 +3,15 @@
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void cs_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "cc_snapshot: unavailable on Windows (errno=%d)\n", errno);
+}
+#else
 #define CM_CC_SNAPSHOT_MAX 64u
 #include "../../../tools/sensors/clang_manifest_cc.c"
 
@@ -51,7 +60,7 @@ static bool cs_changes(const char *a, const char *d, struct cm_cc_snapshot *s)
         cs_write(a, 65, 'z') && cs_digest(a, s) && cs_hit(d, s) &&
         cs_total(s) <= 64;
 }
-int main(void)
+static int cs_main(void)
 {
     char dir[PATH_MAX - 16], a[PATH_MAX], b[PATH_MAX], c[PATH_MAX], d[PATH_MAX], absent[PATH_MAX];
     const char *tmp = getenv("TMPDIR");
@@ -65,4 +74,15 @@ int main(void)
     (void)unlink(a); (void)unlink(b); (void)unlink(c); (void)unlink(d); (void)rmdir(dir);
     puts(ok ? "cc snapshot fixture PASS" : "cc snapshot fixture FAIL");
     return ok ? 0 : 1;
+}
+#endif
+
+int main(void)
+{
+#if defined(_WIN32)
+    cs_win_refuse();
+    return 1;
+#else
+    return cs_main();
+#endif
 }

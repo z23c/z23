@@ -37,6 +37,9 @@
 #define _GNU_SOURCE /* MAP_ANONYMOUS */
 #endif
 
+#if defined(_WIN32)
+typedef int zcl_reflex_fixture_win_unavailable_t;
+#else
 #include "hotswap/hotfork_capsule.h"
 #include "reflex_runner_fixture.h"
 
@@ -321,4 +324,5 @@ const struct zcl_hotfork_capsule_v1 zcl_hotfork_capsule_v1 = {
     .story_fixture_root = ZCL_REFLEX_FIXTURE_FIXTURE_ROOT,
     .run_story = fixture_story,
 };
+#endif
 #endif

@@ -10,6 +10,15 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void pot_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "run_parity_oracle_selftest: unavailable on Windows (errno=%d)\n", errno);
+}
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -242,7 +251,7 @@ static void pot_case_truncated(const char *oracle, const char *root,
     pot_remove_fixture(dir);
 }
 
-int main(int argc, char **argv)
+static int pot_main(int argc, char **argv)
 {
     if (argc != 4) {
         fprintf(stderr, "usage: %s <driver> <scratch-dir> <oracle>\n", argv[0]);
@@ -277,4 +286,17 @@ int main(int argc, char **argv)
     puts(g_failures ? "run_parity_oracle_selftest: FAILED"
                     : "run_parity_oracle_selftest: ALL CASES OK");
     return g_failures != 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    pot_win_refuse();
+    return 1;
+#else
+    return pot_main(argc, argv);
+#endif
 }

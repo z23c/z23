@@ -34,6 +34,15 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void po_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "run_parity_oracle: unavailable on Windows (errno=%d)\n", errno);
+}
+#else
 #include <errno.h>
 #include <stdbool.h>
 #include <limits.h>
@@ -301,7 +310,7 @@ static int po_finish(int rc)
     return 128 + sig;
 }
 
-int main(int argc, char **argv)
+static int po_main(int argc, char **argv)
 {
     const char *mode = po_arg_or(argc, argv, 1, "check");
     const char *n = po_arg_or(argc, argv, 2, "30");
@@ -315,4 +324,17 @@ int main(int argc, char **argv)
     int rc = po_compile(&p, g_bin, false);
     if (rc == 0) rc = po_dispatch(&p, mode, n);
     return po_finish(rc);
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    po_win_refuse();
+    return 1;
+#else
+    return po_main(argc, argv);
+#endif
 }
