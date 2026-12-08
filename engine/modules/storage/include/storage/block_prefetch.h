@@ -53,7 +53,7 @@
 struct block_prefetch_config {
     bool   enabled;   /* master switch — default OFF (see header rationale) */
     size_t max_bytes; /* raw-body LRU byte budget; 0 ⇒ page-cache warm only.
-                       * Default ~64 MiB. */
+                       * Default 16 MiB. */
     int    window;    /* heights warmed ahead per pass (default 32) */
     int    lead;      /* warm starting at cursor+lead (default = window, i.e.
                        * one full batch ahead so the CURRENT batch's fold
@@ -105,14 +105,36 @@ uint64_t block_prefetch_warmed(void);        /* blocking pread issued to warm */
 uint64_t block_prefetch_nowait_misses(void); /* RWF_NOWAIT reported not-resident */
 size_t   block_prefetch_lru_bytes(void);     /* raw bytes currently retained */
 size_t   block_prefetch_lru_count(void);     /* entries currently retained */
+uint64_t block_prefetch_lru_hits(void);      /* get/take delivered a body */
+uint64_t block_prefetch_lru_misses(void);    /* get/take found nothing */
 
-/* Optional fast path: copy a retained raw body for `pos` into `buf`. Returns
- * bytes copied on an LRU hit, -1 on a miss or when buflen is too small. A
- * reader may consult this before a disk read; not wired into the hot read path
- * (documented seam) so the LRU is presently a measured-capacity structure, not
- * yet a fold fast path. Thread-safe. */
+/* Datadir the active LRU was armed with. Empty after stop. The buffer is
+ * stable until the next start or stop; do not keep the pointer across those. */
+const char *block_prefetch_datadir(void);
+
+/* Copy the newest retained raw payload for `pos` into `buf`. Returns bytes
+ * copied on a hit, -1 on a miss or when buflen is too small. Does not remove
+ * the entry. This copy is the active worker's cache and is not datadir-scoped;
+ * production disk reads use block_prefetch_lru_take(). Thread-safe. */
 ssize_t block_prefetch_lru_get(const struct disk_block_pos *pos,
                                uint8_t *buf, size_t buflen);
+
+/* Pop the newest retained raw payload for `pos` when `datadir` matches the
+ * active worker datadir. On success `*out_buf` is a malloc'd buffer the caller
+ * frees, and `*out_len` is its size. A datadir mismatch, a miss, or bad args
+ * returns false and leaves the cache unchanged. O(1) under the LRU lock. */
+bool block_prefetch_lru_take(const char *datadir, struct disk_block_pos pos,
+                             uint8_t **out_buf, size_t *out_len);
+
+#if defined(ZCL_TESTING)
+/* Arm the LRU without spawning the worker. Test-only. */
+void block_prefetch_test_arm(const char *datadir, size_t max_bytes);
+/* Insert one body. True when the live count grows by one. */
+bool block_prefetch_test_store(const struct disk_block_pos *pos,
+                               const uint8_t *bytes, uint32_t len);
+uint32_t block_prefetch_test_key_hash(int nFile, unsigned nPos);
+unsigned block_prefetch_test_hash_slots(void);
+#endif
 
 /* Diagnostics registry dumper (CLAUDE.md "Adding state introspection").
  * `out` is caller-initialized; `key` is unused. Reentrant-safe. */

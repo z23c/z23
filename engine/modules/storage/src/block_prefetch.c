@@ -11,11 +11,10 @@
  * cache (optionally retaining the raw bytes in a bounded LRU).
  *
  * Thread model: the worker stores and the pressure sink shrinks the LRU,
- * guarded by g_lru_mu so cross-thread readers — block_prefetch_lru_get, the
- * dumper — see a consistent snapshot. Only the worker advances the frontier.
- * Stats are plain atomics. The
- * worker never blocks the fold; the fold never calls into the worker on its
- * hot path. */
+ * guarded by g_lru_mu so cross-thread readers — block_prefetch_lru_get,
+ * block_prefetch_lru_take, the dumper — see a consistent snapshot. Lookup is
+ * an open-addressed map beside the FIFO ring. Only the worker advances the
+ * frontier. Stats are plain atomics. The worker never blocks the fold. */
 
 #if defined(__linux__)
 #define _GNU_SOURCE
@@ -82,19 +81,108 @@ static _Atomic uint64_t g_resolve_gaps = 0;
 static _Atomic uint64_t g_read_fails = 0;
 static _Atomic uint64_t g_passes = 0;
 static _Atomic int64_t  g_start_us = 0;
+static _Atomic uint64_t g_lru_hits = 0;
+static _Atomic uint64_t g_lru_misses = 0;
 
-/* ── Bounded raw-body LRU (worker writes; readers under g_lru_mu) ───────── */
+/* ── Bounded raw-body LRU (worker writes; readers under g_lru_mu) ─────────
+ * Storage is a fixed table. Live entries form a FIFO (oldest .. newest) so
+ * eviction order matches the previous ring. An open-addressed map, twice the
+ * entry cap, holds the newest slot of each (nFile, nPos) key. Duplicate keys
+ * stay on a side chain so an older copy survives until it is the FIFO victim
+ * or an explicit take. Hash cells store entry_index+1; 0 is empty. */
+#define BP_LRU_HASH_SLOTS 16384
+
 struct bp_lru_entry {
     int          nFile;
     unsigned int nPos;
     uint32_t     len;
     uint8_t     *bytes;
+    int          older;
+    int          newer;
+    int          same_older;
+    int          same_newer;
+    int          hash_slot;
 };
 static pthread_mutex_t g_lru_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct bp_lru_entry g_lru[BP_LRU_MAX_ENTRIES];
-static int    g_lru_head = 0;   /* next insert slot (ring) */
+static int    g_hash[BP_LRU_HASH_SLOTS];
+static int    g_free_stack[BP_LRU_MAX_ENTRIES];
+static int    g_free_top = 0;
+static int    g_oldest = -1;
+static int    g_newest = -1;
 static int    g_lru_count = 0;
 static size_t g_lru_bytes = 0;
+static char   g_lru_datadir[2048];
+
+static uint32_t bp_key_hash(int nFile, unsigned nPos)
+{
+    uint32_t h = (uint32_t)nFile * 0x9E3779B1u;
+    h ^= nPos + 0x9E3779B9u + (h << 6) + (h >> 2);
+    h ^= h >> 16;
+    return h;
+}
+
+/* True when the probe from `home` to `cur` did not pass through `hole`, so
+ * the occupant must stay put during backward-shift deletion. */
+static bool bp_hole_blocks(uint32_t home, int hole, int cur)
+{
+    uint32_t h = (uint32_t)hole;
+    uint32_t c = (uint32_t)cur;
+    if (h <= c)
+        return h < home && home <= c;
+    return h < home || home <= c;
+}
+
+static void bp_hash_remove_at(int hole)
+{
+    uint32_t mask = BP_LRU_HASH_SLOTS - 1u;
+    int guard = 0;
+    while (guard++ < BP_LRU_HASH_SLOTS) {
+        g_hash[hole] = 0;
+        int cur = hole;
+        bool moved = false;
+        while (guard++ < BP_LRU_HASH_SLOTS) {
+            cur = (cur + 1) & (int)mask;
+            int packed = g_hash[cur];
+            if (packed == 0)
+                return;
+            int idx = packed - 1;
+            uint32_t home = bp_key_hash(g_lru[idx].nFile, g_lru[idx].nPos) & mask;
+            if (!bp_hole_blocks(home, hole, cur)) {
+                g_hash[hole] = packed;
+                g_lru[idx].hash_slot = hole;
+                hole = cur;
+                moved = true;
+                break;
+            }
+        }
+        if (!moved)
+            return;
+    }
+}
+
+/* Match slot, or the empty slot where a new key would be inserted. */
+static int bp_hash_lookup(int nFile, unsigned nPos, int *out_idx)
+{
+    uint32_t mask = BP_LRU_HASH_SLOTS - 1u;
+    uint32_t slot = bp_key_hash(nFile, nPos) & mask;
+    for (int n = 0; n < BP_LRU_HASH_SLOTS; n++) {
+        int packed = g_hash[slot];
+        if (packed == 0) {
+            *out_idx = -1;
+            return (int)slot;
+        }
+        int idx = packed - 1;
+        if (g_lru[idx].bytes && g_lru[idx].nFile == nFile &&
+            g_lru[idx].nPos == nPos) {
+            *out_idx = idx;
+            return (int)slot;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    *out_idx = -1;
+    return -1;
+}
 
 static void bp_lru_clear_locked(void)
 {
@@ -102,24 +190,104 @@ static void bp_lru_clear_locked(void)
         free(g_lru[i].bytes);
         g_lru[i].bytes = NULL;
         g_lru[i].len = 0;
+        g_lru[i].nFile = 0;
+        g_lru[i].nPos = 0;
+        g_lru[i].older = -1;
+        g_lru[i].newer = -1;
+        g_lru[i].same_older = -1;
+        g_lru[i].same_newer = -1;
+        g_lru[i].hash_slot = -1;
+        g_free_stack[i] = i;
     }
-    g_lru_head = 0;
+    memset(g_hash, 0, sizeof(g_hash));
+    g_free_top = BP_LRU_MAX_ENTRIES;
+    g_oldest = -1;
+    g_newest = -1;
     g_lru_count = 0;
     g_lru_bytes = 0;
+    g_lru_datadir[0] = '\0';
 }
 
-/* Evict the oldest entry (ring FIFO). Caller holds g_lru_mu. */
+static void bp_fifo_push_newest(int idx)
+{
+    g_lru[idx].older = g_newest;
+    g_lru[idx].newer = -1;
+    if (g_newest >= 0)
+        g_lru[g_newest].newer = idx;
+    else
+        g_oldest = idx;
+    g_newest = idx;
+}
+
+static void bp_fifo_unlink(int idx)
+{
+    struct bp_lru_entry *e = &g_lru[idx];
+    if (e->older >= 0)
+        g_lru[e->older].newer = e->newer;
+    else
+        g_oldest = e->newer;
+    if (e->newer >= 0)
+        g_lru[e->newer].older = e->older;
+    else
+        g_newest = e->older;
+    e->older = -1;
+    e->newer = -1;
+}
+
+static void bp_release_slot(int idx)
+{
+    struct bp_lru_entry *e = &g_lru[idx];
+    e->nFile = 0;
+    e->nPos = 0;
+    e->len = 0;
+    e->bytes = NULL;
+    e->older = -1;
+    e->newer = -1;
+    e->same_older = -1;
+    e->same_newer = -1;
+    e->hash_slot = -1;
+    if (g_free_top < BP_LRU_MAX_ENTRIES)
+        g_free_stack[g_free_top++] = idx;
+}
+
+/* Drop `idx` from the key chain. The newest slot is the hash occupant. */
+static void bp_detach_key_locked(int idx)
+{
+    struct bp_lru_entry *e = &g_lru[idx];
+    int older = e->same_older;
+    int newer = e->same_newer;
+    if (newer >= 0)
+        g_lru[newer].same_older = older;
+    if (older >= 0)
+        g_lru[older].same_newer = newer;
+    if (newer < 0 && e->hash_slot >= 0) {
+        if (older >= 0) {
+            g_hash[e->hash_slot] = older + 1;
+            g_lru[older].hash_slot = e->hash_slot;
+        } else {
+            bp_hash_remove_at(e->hash_slot);
+        }
+    }
+    e->same_older = -1;
+    e->same_newer = -1;
+    e->hash_slot = -1;
+}
+
+/* Evict the oldest entry (FIFO). Caller holds g_lru_mu. */
 static void bp_lru_evict_oldest_locked(void)
 {
-    if (g_lru_count == 0)
+    if (g_lru_count == 0 || g_oldest < 0)
         return;
-    int oldest = (g_lru_head - g_lru_count + BP_LRU_MAX_ENTRIES) % BP_LRU_MAX_ENTRIES;
-    if (g_lru[oldest].bytes) {
-        g_lru_bytes -= g_lru[oldest].len;
-        free(g_lru[oldest].bytes);
-        g_lru[oldest].bytes = NULL;
-        g_lru[oldest].len = 0;
+    int idx = g_oldest;
+    struct bp_lru_entry *e = &g_lru[idx];
+    if (e->bytes) {
+        g_lru_bytes -= e->len;
+        free(e->bytes);
+        e->bytes = NULL;
     }
+    bp_detach_key_locked(idx);
+    bp_fifo_unlink(idx);
+    bp_release_slot(idx);
     g_lru_count--;
 }
 
@@ -146,9 +314,25 @@ static struct mem_pressure_sink g_bp_pressure_sink = {
     .shrink = bp_pressure_shrink,
 };
 
+static void bp_index_locked(int idx, int nFile, unsigned nPos)
+{
+    int existing = -1;
+    int slot = bp_hash_lookup(nFile, nPos, &existing);
+    struct bp_lru_entry *e = &g_lru[idx];
+    e->same_newer = -1;
+    e->same_older = existing;
+    e->hash_slot = slot;
+    if (existing >= 0) {
+        g_lru[existing].same_newer = idx;
+        g_lru[existing].hash_slot = -1;
+    }
+    if (slot >= 0)
+        g_hash[slot] = idx + 1;
+}
+
 /* Retain a copy of `bytes[0..len)` for `pos`, evicting oldest entries until it
  * fits inside the byte budget. No-op when the budget is 0 or a single body
- * already exceeds it. Worker-only writer. */
+ * already exceeds it. Worker-only writer (tests call it under ZCL_TESTING). */
 static void bp_lru_store(const struct disk_block_pos *pos,
                          const uint8_t *bytes, uint32_t len)
 {
@@ -160,41 +344,100 @@ static void bp_lru_store(const struct disk_block_pos *pos,
     memcpy(copy, bytes, len);
 
     pthread_mutex_lock(&g_lru_mu);
-    while ((g_lru_count == BP_LRU_MAX_ENTRIES) ||
-           (g_lru_bytes + len > g_cfg.max_bytes && g_lru_count > 0))
+    while (g_lru_count == BP_LRU_MAX_ENTRIES ||
+           (g_lru_bytes + (size_t)len > g_cfg.max_bytes && g_lru_count > 0))
         bp_lru_evict_oldest_locked();
-    struct bp_lru_entry *e = &g_lru[g_lru_head];
-    free(e->bytes); /* defensive: slot should already be empty */
+    if (g_free_top <= 0) {
+        pthread_mutex_unlock(&g_lru_mu);
+        free(copy);
+        return;
+    }
+    int idx = g_free_stack[--g_free_top];
+    struct bp_lru_entry *e = &g_lru[idx];
     e->nFile = pos->nFile;
     e->nPos = pos->nPos;
     e->len = len;
     e->bytes = copy;
-    g_lru_head = (g_lru_head + 1) % BP_LRU_MAX_ENTRIES;
+    bp_fifo_push_newest(idx);
+    bp_index_locked(idx, pos->nFile, pos->nPos);
     g_lru_count++;
     g_lru_bytes += len;
     pthread_mutex_unlock(&g_lru_mu);
 }
 
+static bool bp_datadir_ok(const char *datadir)
+{
+    return datadir && g_lru_datadir[0] != '\0' &&
+           strcmp(datadir, g_lru_datadir) == 0;
+}
+
+static void bp_note_hit(void)
+{
+    atomic_fetch_add(&g_lru_hits, 1);
+}
+
+static void bp_note_miss(void)
+{
+    atomic_fetch_add(&g_lru_misses, 1);
+}
+
 ssize_t block_prefetch_lru_get(const struct disk_block_pos *pos,
                                uint8_t *buf, size_t buflen)
 {
-    if (!pos || !buf)
+    if (!pos || !buf) {
+        bp_note_miss();
         return -1; // raw-return-ok:bad args to an optional best-effort fast path
+    }
     ssize_t out = -1;
     pthread_mutex_lock(&g_lru_mu);
-    for (int i = 0; i < g_lru_count; i++) {
-        int idx = (g_lru_head - 1 - i + BP_LRU_MAX_ENTRIES) % BP_LRU_MAX_ENTRIES;
-        struct bp_lru_entry *e = &g_lru[idx];
-        if (e->bytes && e->nFile == pos->nFile && e->nPos == pos->nPos) {
-            if (buflen >= e->len) {
-                memcpy(buf, e->bytes, e->len);
-                out = (ssize_t)e->len;
-            }
-            break;
-        }
+    int idx = -1;
+    (void)bp_hash_lookup(pos->nFile, pos->nPos, &idx);
+    if (idx >= 0 && buflen >= g_lru[idx].len) {
+        memcpy(buf, g_lru[idx].bytes, g_lru[idx].len);
+        out = (ssize_t)g_lru[idx].len;
     }
     pthread_mutex_unlock(&g_lru_mu);
+    if (out >= 0)
+        bp_note_hit();
+    else
+        bp_note_miss();
     return out;
+}
+
+bool block_prefetch_lru_take(const char *datadir, struct disk_block_pos pos,
+                             uint8_t **out_buf, size_t *out_len)
+{
+    if (!out_buf || !out_len) {
+        bp_note_miss();
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0;
+    pthread_mutex_lock(&g_lru_mu);
+    int idx = -1;
+    if (bp_datadir_ok(datadir))
+        (void)bp_hash_lookup(pos.nFile, pos.nPos, &idx);
+    uint8_t *owned = NULL;
+    size_t owned_len = 0;
+    if (idx >= 0 && g_lru[idx].bytes) {
+        owned = g_lru[idx].bytes;
+        owned_len = g_lru[idx].len;
+        g_lru[idx].bytes = NULL;
+        g_lru_bytes -= owned_len;
+        bp_detach_key_locked(idx);
+        bp_fifo_unlink(idx);
+        bp_release_slot(idx);
+        g_lru_count--;
+    }
+    pthread_mutex_unlock(&g_lru_mu);
+    if (!owned) {
+        bp_note_miss();
+        return false;
+    }
+    *out_buf = owned;
+    *out_len = owned_len;
+    bp_note_hit();
+    return true;
 }
 
 /* ── Frame geometry ─────────────────────────────────────────────────────
@@ -423,7 +666,7 @@ void block_prefetch_config_default(struct block_prefetch_config *cfg)
     if (!cfg)
         return;
     cfg->enabled = false;              /* default OFF (see header) */
-    cfg->max_bytes = 64u * 1024u * 1024u;
+    cfg->max_bytes = 16u * 1024u * 1024u;
     cfg->window = 32;
     cfg->lead = 0;                     /* 0 ⇒ derive lead = window at run time */
     cfg->force_warm = false;
@@ -471,9 +714,12 @@ bool block_prefetch_start(const char *datadir,
     atomic_store(&g_resolve_gaps, 0);
     atomic_store(&g_read_fails, 0);
     atomic_store(&g_passes, 0);
+    atomic_store(&g_lru_hits, 0);
+    atomic_store(&g_lru_misses, 0);
     atomic_store(&g_start_us, platform_time_monotonic_us());
     pthread_mutex_lock(&g_lru_mu);
     bp_lru_clear_locked();
+    snprintf(g_lru_datadir, sizeof(g_lru_datadir), "%s", g_datadir);
     pthread_mutex_unlock(&g_lru_mu);
     pthread_mutex_unlock(&g_mu);
 
@@ -569,6 +815,54 @@ bool block_prefetch_running(void)
 uint64_t block_prefetch_warm_hits(void)     { return atomic_load(&g_warm_hits); }
 uint64_t block_prefetch_warmed(void)        { return atomic_load(&g_warmed); }
 uint64_t block_prefetch_nowait_misses(void) { return atomic_load(&g_nowait_misses); }
+uint64_t block_prefetch_lru_hits(void)      { return atomic_load(&g_lru_hits); }
+uint64_t block_prefetch_lru_misses(void)    { return atomic_load(&g_lru_misses); }
+
+const char *block_prefetch_datadir(void)
+{
+    return g_lru_datadir;
+}
+
+#if defined(ZCL_TESTING)
+void block_prefetch_test_arm(const char *datadir, size_t max_bytes)
+{
+    (void)mem_pressure_register_sink(&g_bp_pressure_sink);
+    pthread_mutex_lock(&g_mu);
+    g_cfg.enabled = true;
+    g_cfg.max_bytes = max_bytes;
+    g_cfg.window = 32;
+    g_cfg.lead = 0;
+    g_cfg.force_warm = true;
+    snprintf(g_datadir, sizeof(g_datadir), "%s", datadir ? datadir : "");
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_lru_mu);
+    bp_lru_clear_locked();
+    snprintf(g_lru_datadir, sizeof(g_lru_datadir), "%s", g_datadir);
+    pthread_mutex_unlock(&g_lru_mu);
+    atomic_store(&g_lru_hits, 0);
+    atomic_store(&g_lru_misses, 0);
+}
+
+bool block_prefetch_test_store(const struct disk_block_pos *pos,
+                               const uint8_t *bytes, uint32_t len)
+{
+    if (!pos || !bytes || len == 0)
+        return false;
+    size_t before = block_prefetch_lru_count();
+    bp_lru_store(pos, bytes, len);
+    return block_prefetch_lru_count() == before + 1u;
+}
+
+uint32_t block_prefetch_test_key_hash(int nFile, unsigned nPos)
+{
+    return bp_key_hash(nFile, nPos);
+}
+
+unsigned block_prefetch_test_hash_slots(void)
+{
+    return BP_LRU_HASH_SLOTS;
+}
+#endif
 
 size_t block_prefetch_lru_bytes(void)
 {
@@ -630,6 +924,8 @@ bool block_prefetch_dump_state_json(struct json_value *out, const char *key)
     json_push_kv_int(out, "passes", (int64_t)passes);
     json_push_kv_int(out, "lru_bytes", (int64_t)lru_bytes);
     json_push_kv_int(out, "lru_count", (int64_t)lru_count);
+    json_push_kv_int(out, "lru_hits", (int64_t)atomic_load(&g_lru_hits));
+    json_push_kv_int(out, "lru_misses", (int64_t)atomic_load(&g_lru_misses));
 
     uint64_t probed = hits + nowait;
     double resident_rate = probed > 0 ? (double)hits / (double)probed : 0.0;

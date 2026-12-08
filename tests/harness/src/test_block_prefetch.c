@@ -33,12 +33,34 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#else
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
+
+static int bpt_pid(void)
+{
+#if defined(_WIN32)
+    return _getpid();
+#else
+    return (int)getpid();
+#endif
+}
+
+static void bpt_mkdir(const char *path)
+{
+#if defined(_WIN32)
+    (void)_mkdir(path);
+#else
+    (void)mkdir(path, 0755);
+#endif
+}
 
 #define BPT_NBLOCKS 12
 
@@ -196,6 +218,7 @@ static int t_disabled_noop(void)
 
     TEST_CASE("disabled config: start is a no-op, nothing runs") {
         ASSERT(cfg.enabled == false);           /* default OFF */
+        ASSERT(cfg.max_bytes == 16u * 1024u * 1024u);
         bool ok = block_prefetch_start(dir, &cfg, bpt_cursor, &ctx,
                                        bpt_pos, &ctx);
         ASSERT(ok);                              /* benign success */
@@ -540,6 +563,238 @@ static int t_pressure_shrink(int count)
     return failures;
 }
 
+static void bpt_make_at(const char *dir)
+{
+    bpt_mkdir("./test-tmp");
+    bpt_mkdir(dir);
+    char blocks[512];
+    snprintf(blocks, sizeof(blocks), "%s/blocks", dir);
+    bpt_mkdir(blocks);
+}
+
+/* Colliding keys, FIFO eviction, and pressure shrink share one armed table. */
+static int t_lru_o1_index(void)
+{
+    int failures = 0;
+    block_prefetch_stop();
+    mem_pressure_reset_for_testing();
+
+    TEST_CASE("lru index: collisions, eviction, pressure, json counters") {
+        block_prefetch_test_arm("datadir-a", 64u * 1024u);
+        unsigned slots = block_prefetch_test_hash_slots();
+        uint32_t target = block_prefetch_test_key_hash(0, 0) % slots;
+        unsigned keys[3] = {0, 0, 0};
+        int found = 0;
+        for (unsigned p = 1; found < 3 && p < 2000000u; p++) {
+            if ((block_prefetch_test_key_hash(7, p) % slots) == target)
+                keys[found++] = p;
+        }
+        ASSERT(found == 3);
+
+        uint8_t body[3][8];
+        struct disk_block_pos pos[3];
+        for (int i = 0; i < 3; i++) {
+            memset(body[i], (uint8_t)(0x10 + i), sizeof(body[i]));
+            disk_block_pos_init(&pos[i]);
+            pos[i].nFile = 7;
+            pos[i].nPos = keys[i];
+            ASSERT(block_prefetch_test_store(&pos[i], body[i], 8));
+        }
+        uint8_t got[8];
+        for (int i = 0; i < 3; i++) {
+            ASSERT(block_prefetch_lru_get(&pos[i], got, sizeof(got)) == 8);
+            ASSERT(memcmp(got, body[i], 8) == 0);
+        }
+        uint8_t *owned = NULL;
+        size_t owned_len = 0;
+        ASSERT(!block_prefetch_lru_take("other-datadir", pos[0], &owned, &owned_len));
+        ASSERT(owned == NULL);
+        ASSERT(block_prefetch_lru_count() == 3);
+        ASSERT(block_prefetch_lru_take("datadir-a", pos[1], &owned, &owned_len));
+        ASSERT(owned_len == 8 && memcmp(owned, body[1], 8) == 0);
+        free(owned);
+        ASSERT(block_prefetch_lru_get(&pos[1], got, sizeof(got)) == -1);
+        ASSERT(block_prefetch_lru_get(&pos[0], got, sizeof(got)) == 8);
+        ASSERT(block_prefetch_lru_get(&pos[2], got, sizeof(got)) == 8);
+
+        uint8_t older_b[4] = {1, 2, 3, 4};
+        uint8_t newer_b[4] = {5, 6, 7, 8};
+        struct disk_block_pos dup;
+        disk_block_pos_init(&dup);
+        dup.nFile = 3;
+        dup.nPos = 99;
+        ASSERT(block_prefetch_test_store(&dup, older_b, 4));
+        ASSERT(block_prefetch_test_store(&dup, newer_b, 4));
+        ASSERT(block_prefetch_lru_get(&dup, got, sizeof(got)) == 4);
+        ASSERT(memcmp(got, newer_b, 4) == 0);
+        ASSERT(block_prefetch_lru_take("datadir-a", dup, &owned, &owned_len));
+        ASSERT(owned_len == 4 && memcmp(owned, newer_b, 4) == 0);
+        free(owned);
+        ASSERT(block_prefetch_lru_get(&dup, got, sizeof(got)) == 4);
+        ASSERT(memcmp(got, older_b, 4) == 0);
+
+        block_prefetch_test_arm("datadir-a", 24);
+        uint8_t chunk[16];
+        memset(chunk, 0xab, sizeof(chunk));
+        struct disk_block_pos a, b;
+        disk_block_pos_init(&a);
+        disk_block_pos_init(&b);
+        a.nFile = 1;
+        a.nPos = 10;
+        b.nFile = 1;
+        b.nPos = 20;
+        ASSERT(block_prefetch_test_store(&a, chunk, 16));
+        ASSERT(!block_prefetch_test_store(&b, chunk, 16));
+        ASSERT(block_prefetch_lru_count() == 1);
+        ASSERT(block_prefetch_lru_bytes() == 16);
+        ASSERT(block_prefetch_lru_get(&a, chunk, sizeof(chunk)) == -1);
+        ASSERT(block_prefetch_lru_get(&b, chunk, sizeof(chunk)) == 16);
+
+        block_prefetch_test_arm("datadir-a", 4096);
+        struct disk_block_pos many[4];
+        uint8_t piece[32];
+        memset(piece, 0xcd, sizeof(piece));
+        for (int i = 0; i < 4; i++) {
+            disk_block_pos_init(&many[i]);
+            many[i].nFile = 4;
+            many[i].nPos = (unsigned)(100 + i);
+            piece[0] = (uint8_t)i;
+            ASSERT(block_prefetch_test_store(&many[i], piece, 32));
+        }
+        ASSERT(block_prefetch_lru_count() == 4);
+        bpt_pressure_tick(800);
+        ASSERT(mem_pressure_current() == MEM_HIGH);
+        ASSERT(block_prefetch_lru_count() == 2);
+        ASSERT(block_prefetch_lru_get(&many[0], piece, sizeof(piece)) == -1);
+        ASSERT(block_prefetch_lru_get(&many[1], piece, sizeof(piece)) == -1);
+        ASSERT(block_prefetch_lru_get(&many[2], piece, sizeof(piece)) == 32);
+        ASSERT(block_prefetch_lru_get(&many[3], piece, sizeof(piece)) == 32);
+        bpt_pressure_tick(950);
+        ASSERT(mem_pressure_current() == MEM_CRITICAL);
+        ASSERT(block_prefetch_lru_count() == 0);
+        ASSERT(block_prefetch_lru_bytes() == 0);
+
+        struct json_value v;
+        json_init(&v);
+        ASSERT(block_prefetch_dump_state_json(&v, NULL));
+        const struct json_value *hits = json_get(&v, "lru_hits");
+        const struct json_value *misses = json_get(&v, "lru_misses");
+        ASSERT(hits && json_get_int(hits) == (int64_t)block_prefetch_lru_hits());
+        ASSERT(misses && json_get_int(misses) == (int64_t)block_prefetch_lru_misses());
+        ASSERT(json_get_int(hits) > 0);
+        ASSERT(json_get_int(misses) > 0);
+        json_free(&v);
+    } TEST_END
+
+    block_prefetch_test_arm("", 0);
+    mem_pressure_reset_for_testing();
+    os_proc_mem_set_override(NULL);
+    return failures;
+}
+
+/* Profiled read returns the cached body with the blk file renamed away, and
+ * a different datadir cannot observe those bytes. */
+static int t_lru_read_hit(void)
+{
+    int failures = 0;
+    block_prefetch_stop();
+    char dir_a[256], dir_b[256];
+    snprintf(dir_a, sizeof(dir_a), "./test-tmp/%d_bp_hit_a", bpt_pid());
+    snprintf(dir_b, sizeof(dir_b), "./test-tmp/%d_bp_hit_b", bpt_pid());
+    bpt_make_at(dir_a);
+    bpt_make_at(dir_b);
+
+    TEST_CASE("profiled read: lru hit matches disk bytes and rejects other datadir") {
+        struct bpt_ctx ctx = { .n = 2, .gap_at = -1, .bad_file_at = -1 };
+        disk_block_pos_init(&ctx.pos[0]);
+        disk_block_pos_init(&ctx.pos[1]);
+        ASSERT(bpt_write_block(dir_a, &ctx.pos[0], 1111));
+        ASSERT(bpt_write_block(dir_a, &ctx.pos[1], 1112));
+        struct disk_block_pos bpos;
+        disk_block_pos_init(&bpos);
+        ASSERT(bpt_write_block(dir_b, &bpos, 2222));
+        ASSERT(ctx.pos[0].nFile == bpos.nFile);
+        ASSERT(ctx.pos[0].nPos == bpos.nPos);
+
+        struct block_prefetch_config cfg = bpt_cfg(4u * 1024u * 1024u);
+        cfg.force_warm = true;
+        cfg.window = 4;
+        atomic_store(&ctx.cursor, 0);
+        ASSERT(block_prefetch_start(dir_a, &cfg, bpt_cursor, &ctx, bpt_pos, &ctx));
+        ASSERT(bpt_wait_retained(2));
+        ASSERT(strcmp(block_prefetch_datadir(), dir_a) == 0);
+
+        uint64_t misses = block_prefetch_lru_misses();
+        struct block foreign;
+        block_init(&foreign);
+        ASSERT(read_block_from_disk_pread_profiled(&foreign, &bpos, dir_b, NULL, NULL));
+        ASSERT(foreign.header.nTime == 2222);
+        ASSERT(block_prefetch_lru_count() == 2);
+        ASSERT(block_prefetch_lru_misses() == misses + 1);
+        block_free(&foreign);
+
+        uint8_t *toss = NULL;
+        size_t toss_len = 0;
+        ASSERT(block_prefetch_lru_take(dir_a, ctx.pos[1], &toss, &toss_len));
+        free(toss);
+        uint8_t garbage[8];
+        memset(garbage, 0xff, sizeof(garbage));
+        ASSERT(block_prefetch_test_store(&ctx.pos[1], garbage, sizeof(garbage)));
+        struct block fallback;
+        block_init(&fallback);
+        ASSERT(read_block_from_disk_pread_profiled(&fallback, &ctx.pos[1], dir_a,
+                                                  NULL, NULL));
+        ASSERT(fallback.header.nTime == 1112);
+        block_free(&fallback);
+
+        uint8_t raw[8192];
+        ssize_t raw_len = block_prefetch_lru_get(&ctx.pos[0], raw, sizeof(raw));
+        ASSERT(raw_len > 0);
+        char path[512], aside[560];
+        ASSERT(get_block_pos_filename(path, sizeof(path), dir_a, &ctx.pos[0], "blk"));
+        snprintf(aside, sizeof(aside), "%s.aside", path);
+        ASSERT(rename(path, aside) == 0);
+
+        uint64_t hits = block_prefetch_lru_hits();
+        struct block loaded;
+        block_init(&loaded);
+        ASSERT(read_block_from_disk_pread_profiled(&loaded, &ctx.pos[0], dir_a,
+                                                  NULL, NULL));
+        ASSERT(block_prefetch_lru_hits() == hits + 1);
+        struct byte_stream in;
+        stream_init_from_data(&in, raw, (size_t)raw_len);
+        struct block cached;
+        block_init(&cached);
+        ASSERT(block_deserialize(&cached, &in));
+        ASSERT(memcmp(&cached.header, &loaded.header, sizeof(cached.header)) == 0);
+        ASSERT(cached.num_vtx == loaded.num_vtx);
+        ASSERT(loaded.header.nTime == 1111);
+        stream_free(&in);
+        block_free(&cached);
+        block_free(&loaded);
+
+        struct block again;
+        block_init(&again);
+        ASSERT(!read_block_from_disk_pread_profiled(&again, &ctx.pos[0], dir_a,
+                                                   NULL, NULL));
+        block_free(&again);
+
+        struct json_value v;
+        json_init(&v);
+        ASSERT(block_prefetch_dump_state_json(&v, NULL));
+        ASSERT(json_get(&v, "lru_hits") != NULL);
+        ASSERT(json_get(&v, "lru_misses") != NULL);
+        json_free(&v);
+        block_prefetch_stop();
+    } TEST_END
+
+    block_prefetch_stop();
+    disk_block_io_close_cache();
+    bpt_cleanup(dir_a);
+    bpt_cleanup(dir_b);
+    return failures;
+}
+
 int test_block_prefetch(void);
 int test_block_prefetch(void)
 {
@@ -553,6 +808,8 @@ int test_block_prefetch(void)
     failures += t_profile_frames();
     failures += t_pressure_shrink(11);
     failures += t_pressure_shrink(1);
+    failures += t_lru_o1_index();
+    failures += t_lru_read_hit();
     block_prefetch_stop();        /* leave no worker running for sibling groups */
     return failures;
 }

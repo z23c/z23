@@ -4,6 +4,7 @@
  * Distributed under the MIT software license, see the accompanying
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 #include "storage/disk_block_io.h"
+#include "storage/block_prefetch.h"
 #include "chain/chainparams.h"
 #include "validation/main_constants.h"
 #include "disk_block_io_internal.h"
@@ -1070,6 +1071,43 @@ bool read_block_from_disk_pread(struct block *b,
     return read_block_from_disk_pread_profiled(b, pos, datadir, NULL, NULL);
 }
 
+/* Serve a prefetched raw payload when the worker's datadir matches. A hit
+ * that fails to deserialize is dropped and the caller reads the blk file. */
+static bool read_block_prefetch_hit(struct block *b,
+                                    const struct disk_block_pos *pos,
+                                    const char *datadir,
+                                    uint64_t *read_us_out,
+                                    uint64_t *parse_us_out)
+{
+    if (!b || !pos)
+        return false;
+    block_init(b);
+    if (!block_prefetch_running())
+        return false;
+    int64_t read_started = platform_time_monotonic_us();
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!block_prefetch_lru_take(datadir, *pos, &buf, &len) || !buf)
+        return false;
+    int64_t read_us = platform_time_monotonic_us() - read_started;
+    int64_t parse_started = platform_time_monotonic_us();
+    struct byte_stream s;
+    stream_init_from_data(&s, buf, len);
+    bool ok = block_deserialize(b, &s);
+    stream_free(&s);
+    free(buf);
+    if (!ok) {
+        block_free(b);
+        block_init(b);
+        return false;
+    }
+    if (read_us_out)
+        *read_us_out = (uint64_t)read_us;
+    if (parse_us_out)
+        *parse_us_out = (uint64_t)(platform_time_monotonic_us() - parse_started);
+    return true;
+}
+
 static int open_block_pread_fd(const char *datadir,
                                const struct disk_block_pos *pos, bool *fd_cached)
 {
@@ -1105,6 +1143,8 @@ bool read_block_from_disk_pread_profiled(struct block *b,
 {
     int64_t read_started = platform_time_monotonic_us();
     block_init(b);
+    if (read_block_prefetch_hit(b, pos, datadir, read_us_out, parse_us_out))
+        return true;
     bool fd_cached = false;
     int fd = open_block_pread_fd(datadir, pos, &fd_cached);
     if (fd < 0) return false;
