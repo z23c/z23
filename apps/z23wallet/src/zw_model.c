@@ -650,11 +650,17 @@ static uint64_t token_view_bits(const struct zw_model *m, size_t screen)
            (screen == ZW_SCREEN_TOKENS ? (uint64_t)m->tokens_revision << 49 : 0);
 }
 
+static bool export_menu(const struct zw_model *m)
+{
+    return m->menu == ZW_MENU_FILE || m->menu == ZW_MENU_MORE;
+}
+
 uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
-    /* ZW_MENU_SHORTCUTS uses bit 9 with bits 6-8 clear. Activity borrows
-     * bit 9 for an address only with ZW_MENU_TXROW in bits 6-8. */
+    /* Menu uses bits 6-9. STATUS is bit 9 alone. Activity ORs bit 9 only
+     * while TXROW already sets bits 6-8, so the two shapes stay distinct. */
     enum zw_conn display = zw_display_connection(m);
+    bool file_menu = export_menu(m);
     uint32_t k = (uint32_t)display | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
     k |= bit(display != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
     k |= bit(zw_display_progress(m) >= 0, 17);
@@ -664,8 +670,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
     uint64_t sync_key = (uint64_t)zw_sync_classify(m, m->now_s) << 40;
     if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
     return sync_key | k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
-           bit(m->menu == ZW_MENU_FILE && zw_model_can_export(m), 24) |
-           bit(m->menu == ZW_MENU_FILE && m->exporting, 25) |
+           bit(file_menu && zw_model_can_export(m), 24) |
+           bit(file_menu && m->exporting, 25) |
            bit(zw_backup_file_available(m), 26) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |

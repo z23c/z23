@@ -210,7 +210,6 @@ static void receive_open(struct gui_tree *t)
     gui_box(t, "r_group", GUI_COL, GS_BACKUP_CARD);
     gui_attr(t, GUI_A_PAD, 16);
     gui_attr(t, GUI_A_GAP, 12);
-    gui_text(t, NULL, GS_BACKUP_CAPTION, "Receive");
 }
 
 static void receive_close(struct gui_tree *t)
@@ -227,85 +226,96 @@ static void receive_share_open(struct gui_tree *t)
     gui_attr(t, GUI_A_GAP, 6);
 }
 
-static void receive_privacy(struct gui_tree *t, bool share, bool transparent)
+static bool receive_profile_tabs(const struct zw_model *m)
 {
-    if (share) {
-        gui_box(t, "r_privacy_row", GUI_ROW, GS_BACKUP_BODY);
-        gui_attr(t, GUI_A_GAP, 8);
-        gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-        gui_text(t, "r_privacy", transparent ? GS_PILL_PUBLIC : GS_PILL_PRIVATE,
-                 transparent ? "PUBLIC" : "Private");
-        gui_spacer(t, 1);
-        gui_end(t);
-    }
-    zw_text_bind_wrap(t, "r_note", GS_BACKUP_MUTED, "receive.note");
+    return m->profile == ZW_PROFILE_ZCLASSICD || m->profile == ZW_PROFILE_Z23;
 }
 
-static void receive_share_close(struct gui_tree *t, const struct zw_model *m)
+static void receive_tab(struct gui_tree *t, const char *id, const char *label, const char *action, bool on)
 {
-    gui_button(t, "r_copy", GS_BUTTON_PRIMARY, "Copy address", "receive.copy");
-    request_controls(t, m);
-    gui_end(t);
-    gui_end(t);
+    gui_button(t, id, on ? GS_BUTTON_PRIMARY : GS_BACKUP_BTN, label, action);
 }
 
-static const char *create_label(const struct zw_model *m)
+static void receive_header(struct gui_tree *t, const struct zw_model *m, bool pill)
 {
-    return m->rcv.transparent ? "New transparent address" : "Create private address";
-}
-
-static const char *create_action(const struct zw_model *m)
-{
-    return m->rcv.transparent ? "receive.create_public" : "receive.create";
-}
-
-static const char *kind_label(const struct zw_model *m)
-{
-    return m->rcv.transparent ? "Private addresses" : "Transparent addresses";
-}
-
-static const char *kind_action(const struct zw_model *m)
-{
-    return m->rcv.transparent ? "receive.private" : "receive.transparent";
-}
-
-static void receive_actions(struct gui_tree *t, const struct zw_model *m)
-{
-    bool choose = inventory_available(m);
-    bool create = zw_receive_can_create(m);
-    bool add = !create && zw_receive_can_add_private(m);
-    bool kind = zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating);
-    if (!choose && !create && !add && !kind) return;
-    gui_box(t, "r_actions", GUI_ROW, GS_BACKUP_BODY);
+    bool pub = m->rcv.transparent;
+    gui_box(t, "r_head", GUI_ROW, GS_BACKUP_BODY);
     gui_attr(t, GUI_A_GAP, 8);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    if (choose)
-        gui_button(t, "r_choose", GS_BACKUP_BTN, "Choose address", "receive.choose");
-    if (create)
-        gui_button(t, "r_create", GS_BUTTON_PRIMARY, create_label(m), create_action(m));
-    else if (add)
-        gui_button(t, "r_add_private", GS_BACKUP_BTN, "New private address", "receive.add_private");
-    if (kind)
-        gui_button(t, "r_kind", GS_BACKUP_BTN, kind_label(m), kind_action(m));
+    if (receive_profile_tabs(m)) {
+        receive_tab(t, "r_tab_private", "Private", "receive.private", !pub);
+        receive_tab(t, "r_tab_transparent", "Transparent", "receive.transparent", pub);
+    }
     gui_spacer(t, 1);
+    if (pill)
+        gui_text(t, "r_privacy", pub ? GS_PILL_PUBLIC : GS_PILL_PRIVATE, pub ? "PUBLIC" : "Private");
     gui_end(t);
+}
+
+static void receive_new(struct gui_tree *t, const struct zw_model *m)
+{
+    if (zw_receive_can_create(m))
+        gui_button(t, "r_create", GS_BACKUP_BTN, "New address",
+                   m->rcv.transparent ? "receive.create_public" : "receive.create");
+    else if (zw_receive_can_add_private(m))
+        gui_button(t, "r_add_private", GS_BACKUP_BTN, "New address", "receive.add_private");
+}
+
+static void receive_action_open(struct gui_tree *t, bool stack)
+{
+    gui_box(t, "r_actions", stack ? GUI_COL : GUI_ROW, GS_BACKUP_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+}
+
+static void receive_actions(struct gui_tree *t, const struct zw_model *m, bool share)
+{
+    bool choose = inventory_available(m);
+    bool kind = !receive_profile_tabs(m) && (zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating));
+    bool create = zw_receive_can_create(m) || zw_receive_can_add_private(m);
+    if (!share && !choose && !create && !kind) return;
+    /* Beside the QR the row is clipped at 640px, so a narrow window stacks it. */
+    receive_action_open(t, m->narrow);
+    if (share) gui_button(t, "r_copy", GS_BUTTON_PRIMARY, "Copy address", "receive.copy");
+    receive_new(t, m);
+    if (choose) gui_button(t, "r_choose", GS_BACKUP_BTN, "Choose address", "receive.choose");
+    if (kind)
+        gui_button(t, "r_kind", GS_BACKUP_BTN,
+                   m->rcv.transparent ? "Private addresses" : "Transparent addresses",
+                   m->rcv.transparent ? "receive.private" : "receive.transparent");
+    if (!m->narrow) gui_spacer(t, 1);
+    gui_end(t);
+}
+
+static void receive_note_line(struct gui_tree *t)
+{
+    zw_text_bind_wrap(t, "r_note", GS_BACKUP_MUTED, "receive.note");
 }
 
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
-    bool share;
+    bool choosing = inventory_available(m) && m->rcv.choosing;
+    bool share = !choosing && zw_receive_address(m) != NULL;
+    bool wide_actions = share && !m->narrow;
     receive_open(t);
-    if (inventory_available(m) && m->rcv.choosing) {
+    if (choosing) {
         inventory_build(t, m);
         receive_close(t);
         return;
     }
-    share = zw_receive_address(m) != NULL;
+    receive_header(t, m, share);
     if (share) receive_share_open(t);
-    receive_privacy(t, share, m->rcv.transparent);
     gui_text_bind(t, "r_address", GS_BACKUP_BODY, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    if (share) receive_share_close(t, m);
-    receive_actions(t, m);
+    if (wide_actions) receive_actions(t, m, share);
+    if (share) {
+        request_controls(t, m);
+        receive_note_line(t);
+        gui_end(t);
+        gui_end(t);
+    } else {
+        receive_note_line(t);
+    }
+    if (!wide_actions) receive_actions(t, m, share);
     receive_close(t);
 }

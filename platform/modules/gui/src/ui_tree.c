@@ -434,7 +434,8 @@ static const char *const k_style[GS_COUNT] = { "screen", "card", "card_warn",
     "input_valid", "input_invalid", "tx_pending", "status_ok", "status_warn",
     "backup_page", "backup_card", "backup_caption", "backup_body",
     "backup_muted", "backup_ok", "backup_warn", "backup_word",
-    "backup_word_num", "backup_row", "backup_btn", "backup_input" };
+    "backup_word_num", "backup_row", "backup_btn", "backup_input",
+    "brand_name", "brand_sub", "kpi", "kpi_ok" };
 static const char *const k_align[] = { "stretch", "start", "center", "end" };
 static const char *const k_ikind[] = { "text", "amount", "address", "memo", "secret" };
 static const struct { uint16_t f; const char *n; } k_flags[] = {

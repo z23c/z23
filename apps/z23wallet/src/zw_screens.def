@@ -2,12 +2,12 @@
  * Purpose: the one table of z23-wallet screens, in rail order. Each row is
  * ZW_SCREEN(ID, "name", "rail label", build function); the rail, the screen
  * enum, keyboard shortcuts and the action names "nav.<name>" come from here.
- * The rail draws Advanced after the other items. */
+ * Node sits in the rail's bottom group. Screen order is the shortcut order. */
 ZW_SCREEN(HOME, "home", "Home", zw_screen_home_build)
 ZW_SCREEN(SEND, "send", "Send", zw_screen_send_build)
 ZW_SCREEN(RECEIVE, "receive", "Receive", zw_screen_receive_build)
 ZW_SCREEN(ACTIVITY, "activity", "Activity", zw_screen_activity_build)
-ZW_SCREEN(ADVANCED, "advanced", "\xE2\x9A\x99  Advanced", zw_screen_advanced_build)
+ZW_SCREEN(ADVANCED, "advanced", "Node", zw_screen_advanced_build)
 ZW_SCREEN(NAMES, "names", "Names", zw_screen_names_build)
 ZW_SCREEN(TOKENS, "tokens", "Tokens", zw_screen_tokens_build)
 ZW_SCREEN(BACKUP, "backup", "Backup", zw_screen_backup_build)

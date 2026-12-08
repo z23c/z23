@@ -257,7 +257,8 @@ static void gear(struct gui_ui *ui, struct gui_surface *s, int32_t cx, int32_t c
 struct nav_seg { int8_t x0, y0, x1, y1; };
 
 enum nav_glyph {
-    NG_NONE, NG_HOUSE, NG_SEND, NG_RECV, NG_LIST, NG_SHIELD, NG_TAG, NG_COIN, NG_GEAR
+    NG_NONE, NG_HOUSE, NG_SEND, NG_RECV, NG_LIST, NG_SHIELD, NG_TAG, NG_COIN, NG_GEAR,
+    NG_BOOK, NG_SLIDERS, NG_DOTS
 };
 
 static const struct nav_seg k_house[] = {
@@ -276,6 +277,10 @@ static const struct nav_seg k_shield[] = {
 };
 static const struct nav_seg k_tag[] = {
     { 3, 4, 12, 4 }, { 12, 4, 14, 8 }, { 14, 8, 12, 12 }, { 12, 12, 3, 12 }, { 3, 12, 3, 4 },
+};
+static const struct nav_seg k_book[] = {
+    { 2, 4, 8, 3 }, { 8, 3, 14, 4 }, { 2, 4, 2, 13 }, { 14, 4, 14, 13 },
+    { 2, 13, 8, 14 }, { 8, 14, 14, 13 }, { 8, 3, 8, 14 },
 };
 
 static void stroke2(struct gui_surface *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t c)
@@ -320,15 +325,32 @@ static bool nav_rail_item(const struct gui_node *n)
 
 static enum nav_glyph nav_glyph_of(const struct gui_node *n)
 {
-    if (n->style == GS_NAV_ADV || n->style == GS_NAV_ADV_ACTIVE) return NG_GEAR;
-    if (!strcmp(n->id, "nav_home")) return NG_HOUSE;
-    if (!strcmp(n->id, "nav_send")) return NG_SEND;
-    if (!strcmp(n->id, "nav_receive")) return NG_RECV;
-    if (!strcmp(n->id, "nav_activity")) return NG_LIST;
-    if (!strcmp(n->id, "nav_backup")) return NG_SHIELD;
-    if (!strcmp(n->id, "nav_names")) return NG_TAG;
-    if (!strcmp(n->id, "nav_tokens")) return NG_COIN;
+    static const struct { const char *id; enum nav_glyph g; } k[] = {
+        { "nav_home", NG_HOUSE }, { "nav_send", NG_SEND }, { "nav_receive", NG_RECV },
+        { "nav_activity", NG_LIST }, { "nav_backup", NG_SHIELD }, { "nav_names", NG_TAG },
+        { "nav_tokens", NG_COIN }, { "nav_advanced", NG_GEAR }, { "nav_book", NG_BOOK },
+        { "nav_settings", NG_SLIDERS }, { "nav_more", NG_DOTS },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        if (!strcmp(n->id, k[i].id)) return k[i].g;
     return NG_NONE;
+}
+
+static void icon_sliders(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, uint32_t c)
+{
+    static const int8_t knob[3] = { 4, 11, 7 };
+    for (int i = 0; i < 3; i++) {
+        int32_t row = y + gui_px(ui, 3 + i * 5);
+        gui_fill_rect(s, (struct gui_rect){ x + gui_px(ui, 2), row, gui_px(ui, 12), gui_px(ui, 2) }, c);
+        gui_fill_circle(s, x + gui_px(ui, knob[i]), row + gui_px(ui, 1), gui_px(ui, 2), c);
+    }
+}
+
+static void icon_dots(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, uint32_t c)
+{
+    int32_t cy = y + gui_px(ui, 8), r = gui_px(ui, 1) + 1;
+    for (int i = 0; i < 3; i++)
+        gui_fill_circle(s, x + gui_px(ui, 3 + i * 5), cy, r, c);
 }
 
 static void paint_nav_glyph(struct gui_ui *ui, struct gui_surface *s, int32_t x, int32_t y, int32_t side,
@@ -343,6 +365,9 @@ static void paint_nav_glyph(struct gui_ui *ui, struct gui_surface *s, int32_t x,
     case NG_TAG: icon_segs(ui, s, x, y, c, k_tag, 5); break;
     case NG_COIN: icon_coin(ui, s, x, y, c, bg); break;
     case NG_GEAR: gear(ui, s, x + side / 2, y + side / 2, c, bg); break;
+    case NG_BOOK: icon_segs(ui, s, x, y, c, k_book, 7); break;
+    case NG_SLIDERS: icon_sliders(ui, s, x, y, c); break;
+    case NG_DOTS: icon_dots(ui, s, x, y, c); break;
     default: break;
     }
 }
@@ -405,9 +430,25 @@ static void paint_progress(struct gui_ui *ui, struct gui_surface *s, struct gui_
 
 /* ---- boxes ---- */
 
+static void paint_brand_z(struct gui_ui *ui, struct gui_surface *s, struct gui_rect f)
+{
+    int32_t cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+    int32_t r = (f.w < f.h ? f.w : f.h) / 2, m = r * 2 / 5;
+    if (m < 2) m = 2;
+    gui_fill_circle(s, cx, cy, r, C_GREEN);
+    stroke2(s, cx - m, cy - m, cx + m, cy - m, C_WHITE);
+    stroke2(s, cx + m, cy - m, cx - m, cy + m, C_WHITE);
+    stroke2(s, cx - m, cy + m, cx + m, cy + m, C_WHITE);
+    (void)ui;
+}
+
 static void paint_icon(struct gui_ui *ui, struct gui_surface *s, const struct gui_node *n)
 {
     struct gui_rect f = n->frame;
+    if (is_id("nav_brand_mark", n)) {
+        paint_brand_z(ui, s, f);
+        return;
+    }
     uint32_t c = gui_theme(n->style)->border;
     int32_t cx = f.x + f.w / 2, cy = f.y + f.h / 2, r = (f.w < f.h ? f.w : f.h) / 2;
     if (n->style == GS_ICON_WARN) { /* triangle with "!" */
@@ -439,6 +480,61 @@ static void paint_group(struct gui_ui *ui, struct gui_surface *s, const struct g
     panel(ui, s, n->frame, gui_theme(n->style));
 }
 
+static uint32_t lerp_ch(uint32_t a, uint32_t b, int32_t t, int32_t n, int s)
+{
+    int32_t av = (int32_t)((a >> s) & 255), bv = (int32_t)((b >> s) & 255);
+    return (uint32_t)(av + (bv - av) * t / n) << s;
+}
+
+static uint32_t lerp_rgb(uint32_t a, uint32_t b, int32_t t, int32_t n)
+{
+    if (n < 1) n = 1;
+    return lerp_ch(a, b, t, n, 16) | lerp_ch(a, b, t, n, 8) | lerp_ch(a, b, t, n, 0);
+}
+
+static int32_t isqrt_i(int32_t v)
+{
+    int32_t r = 0, bit = 1 << 14;
+    while (bit) {
+        int32_t t = r + bit;
+        if ((int64_t)t * t <= v) r = t;
+        bit >>= 1;
+    }
+    return r;
+}
+
+static int32_t corner_inset(int32_t d, int32_t rad)
+{
+    int32_t dd, inside;
+    if (d >= rad || rad <= 0) return 0;
+    dd = rad - d;
+    inside = rad * rad - dd * dd;
+    return rad - isqrt_i(inside < 0 ? 0 : inside);
+}
+
+static void fill_sheen(struct gui_surface *s, struct gui_rect in, int32_t rad, uint32_t top, uint32_t bot)
+{
+    int32_t span = in.h > 1 ? in.h - 1 : 1;
+    for (int32_t y = 0; y < in.h; y++) {
+        int32_t edge = y < rad ? y : in.h - 1 - y;
+        int32_t inset = edge < rad ? corner_inset(edge, rad) : 0;
+        if (in.w <= 2 * inset) continue;
+        gui_fill_rect(s, (struct gui_rect){ in.x + inset, in.y + y, in.w - 2 * inset, 1 },
+                      lerp_rgb(top, bot, y, span));
+    }
+}
+
+static void paint_hero_card(struct gui_ui *ui, struct gui_surface *s, const struct gui_node *n)
+{
+    struct gui_theme_entry th = *gui_theme(n->style);
+    struct gui_rect fr = n->frame, in;
+    int32_t rad = gui_px(ui, th.radius);
+    gui_fill_round_rect(s, fr, rad, th.border);
+    in = (struct gui_rect){ fr.x + 1, fr.y + 1, fr.w - 2, fr.h - 2 };
+    if (in.w < 2 || in.h < 2) return;
+    fill_sheen(s, in, rad > 0 ? rad - 1 : 0, RGB(0x14, 0x26, 0x1b), RGB(0x12, 0x17, 0x14));
+}
+
 enum box_paint { BP_NONE, BP_FLAT, BP_RAIL, BP_MENUBAR, BP_STATUSBAR, BP_GROUP, BP_PANEL, BP_ICON };
 
 static enum box_paint box_paint_of(enum gui_style st)
@@ -468,7 +564,10 @@ static void paint_box_panel(struct gui_ui *ui, struct gui_surface *s, const stru
     case BP_MENUBAR: gui_fill_rect(s, (struct gui_rect){ f.x, f.y + f.h - 1, f.w, 1 }, th.border); break;
     case BP_STATUSBAR: gui_fill_rect(s, (struct gui_rect){ f.x, f.y, f.w, 1 }, th.border); break;
     case BP_GROUP: paint_group(ui, s, n); break;
-    case BP_PANEL: panel(ui, s, f, &th); break;
+    case BP_PANEL:
+        if (n->style == GS_HERO_CARD) paint_hero_card(ui, s, n);
+        else panel(ui, s, f, &th);
+        break;
     case BP_ICON: paint_icon(ui, s, n); break;
     default: break;
     }

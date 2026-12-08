@@ -118,6 +118,10 @@ static const struct gui_theme_entry k_theme[GS_COUNT] = {
     [GS_BACKUP_ROW] = { C_TEXT, C_INSET, C_LINE, 10, 16, T },
     [GS_BACKUP_BTN] = { C_TEXT, C_INSET, C_CTRL, 10, 16, B },
     [GS_BACKUP_INPUT] = { C_TEXT, C_INSET, C_CTRL, 10, 16, T },
+    [GS_BRAND_NAME] = { C_WHITE, C_RAIL, 0, 0, 19, B },
+    [GS_BRAND_SUB] = { C_DIM, C_RAIL, 0, 0, 13, T },
+    [GS_KPI] = { C_TEXT, C_CARD, 0, 0, 22, B },
+    [GS_KPI_OK] = { C_HERO, C_CARD, 0, 0, 22, B },
 };
 
 const struct gui_theme_entry *gui_theme(enum gui_style s)

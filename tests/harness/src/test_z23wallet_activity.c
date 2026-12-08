@@ -350,7 +350,7 @@ static void scene_render(struct scene *s, int32_t w, int32_t h, float scale)
     gui_headless_set_size(s->win, (int32_t)((float)w * scale), (int32_t)((float)h * scale), scale);
     gui_ui_set_scale(s->ui, scale);
     s->m.now_s = NOW_S;
-    s->m.narrow = w - 168 - 24 < 820;
+    s->m.narrow = w - 204 - 40 < 820;
     zw_shell_build(s->t, &s->m, ZW_SCREEN_ACTIVITY);
     char terr[96] = "";
     s->built = gui_tree_end(s->t, terr, sizeof(terr));

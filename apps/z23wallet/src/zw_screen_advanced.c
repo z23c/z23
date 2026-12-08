@@ -1,8 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: Advanced (beta13's node-stats page, formerly "Node"): the node
- * line naming its kind and port, Connections, Block height, Network
- * solution rate, the P2P line and the diagnostics copy button. The data
- * folder line is selectable so a click can copy it. */
+ * Purpose: Node, as beta15 draws it: three metric cards, the hashrate
+ * chart card, then the node line, P2P, data folder and action row. The
+ * data folder line is selectable so a click can copy it. */
 #include <stdio.h>
 #include <string.h>
 
@@ -12,21 +11,6 @@
 
 #define MID "\xC2\xB7"
 #define DASH "\xE2\x80\x94"
-
-static void label_row(struct gui_tree *t, const char *id, const char *label, const char *bind)
-{
-    char rid[GUI_ID_MAX], lid[GUI_ID_MAX], vid[GUI_ID_MAX];
-    zw_suffix_id(rid, id, "_row");
-    zw_suffix_id(lid, id, "_lbl");
-    zw_suffix_id(vid, id, "_val");
-    gui_box(t, rid, GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    if (label[0] == '@') gui_text_bind(t, lid, GS_MUTED, label + 1);
-    else gui_text(t, lid, GS_MUTED, label);
-    gui_spacer(t, 1);
-    gui_text_bind(t, vid, GS_AMOUNT, bind);
-    gui_end(t);
-}
 
 static void chart_contents(struct gui_tree *t, const struct zw_model *m)
 {
@@ -56,40 +40,90 @@ static void publish_sample(const struct zw_node_history *h, struct gui_ui *ui)
     zw_publish_text(ui, "adv.sample", "%s · %s", p->age_seconds ? age : "Latest", rate);
 }
 
-void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
+static void kpi_card(struct gui_tree *t, const char *id, const char *cap, const char *cap_bind,
+                     const char *val_bind, enum gui_style val_style)
 {
-    bool compact = m->narrow || m->node_short_window;
-    zw_group_begin(t, "a_node", "Node", 26, 17, true);
-    if (m->node_blocks_open && m->conn == ZW_CONN_ONLINE) {
-        gui_button(t, "a_blocks_back", GS_BUTTON_SECONDARY, "Back to node details", "block.back");
-        zw_node_blocks_build(t, m);
-        zw_group_end(t, 25, 12);
-        return;
-    }
-    if (compact && m->node_chart_open && m->conn == ZW_CONN_ONLINE) {
+    char cid[GUI_ID_MAX], vid[GUI_ID_MAX];
+    gui_box(t, id, GUI_COL, GS_CARD);
+    gui_attr(t, GUI_A_GROW, 1);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 4);
+    zw_suffix_id(cid, id, "_cap");
+    if (cap_bind) gui_text_bind(t, cid, GS_BACKUP_CAPTION, cap_bind);
+    else gui_text(t, cid, GS_BACKUP_CAPTION, cap);
+    zw_suffix_id(vid, id, "_val");
+    gui_text_bind(t, vid, val_style, val_bind);
+    gui_end(t);
+}
+
+static void node_tiles(struct gui_tree *t)
+{
+    gui_box(t, "n_tiles", GUI_ROW, GS_PAGE);
+    gui_attr(t, GUI_A_GAP, 12);
+    kpi_card(t, "n_height", NULL, "adv.height_label", "adv.height", GS_KPI_OK);
+    kpi_card(t, "n_conns", "Connections", NULL, "adv.connections", GS_KPI);
+    kpi_card(t, "n_solps", "Network solution rate", NULL, "adv.solps", GS_KPI);
+    gui_end(t);
+}
+
+static void chart_card(struct gui_tree *t, const struct zw_model *m, bool back)
+{
+    gui_box(t, "n_chart_card", GUI_COL, GS_CARD);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 8);
+    if (back) {
+        gui_attr(t, GUI_A_GROW, 1);
         gui_button(t, "a_chart_back", GS_BUTTON_SECONDARY, "Back to node details", "node.chart.back");
-        chart_contents(t, m);
-        zw_group_end(t, 25, 12);
-        return;
     }
+    chart_contents(t, m);
+    gui_end(t);
+}
+
+static void node_detail(struct gui_tree *t, const struct zw_model *m, bool compact)
+{
+    bool online = m->conn == ZW_CONN_ONLINE;
+    gui_box(t, "n_group", GUI_COL, GS_CARD);
+    gui_attr(t, GUI_A_GROW, 1);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 8);
     gui_text_bind(t, "a_nodeline", GS_BODY, "adv.node");
     gui_flag(t, GUI_F_ELLIPSIS);
-    label_row(t, "a_conn", "Connections", "adv.connections");
-    label_row(t, "a_height", "@adv.height_label", "adv.height");
-    label_row(t, "a_solps", "Network solution rate", "adv.solps");
     gui_text_bind(t, "a_p2p", GS_MUTED, "adv.p2p");
     gui_text_bind(t, "a_datadir", GS_MUTED, "adv.datadir");
     gui_flag(t, GUI_F_ELLIPSIS | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_box(t, "a_btns", GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
     gui_button(t, "a_copy", GS_BUTTON_SECONDARY, "Copy diagnostics", "node.copy");
-    if (compact && m->conn == ZW_CONN_ONLINE && m->node_scan.started)
+    if (compact && online && m->node_scan.started)
         gui_button(t, "a_chart", GS_BUTTON_SECONDARY, "Hashrate history", "node.chart.open");
-    gui_end(t);
-    if (m->conn == ZW_CONN_ONLINE && m->chain.have_tip_hash)
+    if (online && m->chain.have_tip_hash)
         gui_button(t, "a_blocks", GS_BUTTON_SECONDARY, "Latest blocks and lookup", "block.open");
-    if (!compact && m->conn == ZW_CONN_ONLINE && m->node_scan.started) chart_contents(t, m);
+    gui_end(t);
     gui_spacer(t, 1);
-    zw_group_end(t, 25, 12);
+    gui_end(t);
+}
+
+void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
+{
+    bool compact = m->narrow || m->node_short_window;
+    bool online = m->conn == ZW_CONN_ONLINE;
+    zw_grow_box(t, "n_page", GUI_COL, GS_PAGE);
+    gui_attr(t, GUI_A_GAP, 12);
+    if (m->node_blocks_open && online) {
+        gui_button(t, "a_blocks_back", GS_BUTTON_SECONDARY, "Back to node details", "block.back");
+        zw_node_blocks_build(t, m);
+        gui_end(t);
+        return;
+    }
+    if (compact && m->node_chart_open && online) {
+        chart_card(t, m, true);
+        gui_end(t);
+        return;
+    }
+    node_tiles(t);
+    if (!compact && online && m->node_scan.started) chart_card(t, m, false);
+    node_detail(t, m, compact);
+    gui_end(t);
 }
 
 /* Status or chain events on the Z23 api.sock feed. Quiet models stay unchanged. */

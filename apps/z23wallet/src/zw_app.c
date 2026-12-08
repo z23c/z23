@@ -225,7 +225,7 @@ static bool rebuild(struct app *a)
 /* Groups stack when the page is narrower than 820 logical px. */
 static void update_narrow(struct app *a, int32_t w, float sc)
 {
-    int32_t content = (int32_t)((float)w / (sc > 0.0f ? sc : 1.0f)) - 168 - 24;
+    int32_t content = (int32_t)((float)w / (sc > 0.0f ? sc : 1.0f)) - 204 - 40;
     bool narrow = content < NARROW_CONTENT_PX;
     if (narrow != a->model.narrow) {
         a->model.narrow = narrow;
@@ -1223,7 +1223,8 @@ static void status_action(struct app *a, const char *name)
 static void toggle_custom_fees(struct app *a)
 {
     struct zw_send *s = a->model.send;
-    if (a->model.menu != ZW_MENU_EDIT || !a->model.owner_interactive || !s || s->dlg != ZW_DLG_NONE) return;
+    if ((a->model.menu != ZW_MENU_EDIT && a->model.menu != ZW_MENU_MORE) ||
+        !a->model.owner_interactive || !s || s->dlg != ZW_DLG_NONE) return;
     set_menu(a, ZW_MENU_NONE);
     if (!zw_send_set_custom_fees(s, !s->form.explicit_fee)) {
         show_msg(a, "Could not save the custom fee preference.");
@@ -1559,6 +1560,10 @@ static void zw_lock_action(struct app *a, const char *name)
 
 static bool dispatch_menu(struct app *a, const char *name)
 {
+    if (!strcmp(name, "menu.more")) {
+        set_menu(a, ZW_MENU_MORE);
+        return true;
+    }
     int top = zw_choice(name, zw_top_menu_actions, 3);
     if (top >= 0) {
         set_menu(a, (enum zw_menu)(ZW_MENU_FILE + top));
@@ -1615,10 +1620,16 @@ static void home_action(struct app *a, const char *name)
     else zw_log("unhandled action %s", name);
 }
 
+static bool receive_switch_ready(const struct app *a, bool transparent)
+{
+    const char *tab = transparent ? "r_tab_transparent" : "r_tab_private";
+    return gui_tree_find(a->tree, tab) >= 0 || gui_tree_find(a->tree, "r_kind") >= 0;
+}
+
 static void receive_mode(struct app *a, bool transparent)
 {
-    if (gui_tree_find(a->tree, "r_kind") < 0 || a->model.rcv.creating ||
-        (transparent && !zw_receive_can_issue(&a->model))) return;
+    if (!receive_switch_ready(a, transparent) || a->model.rcv.creating) return;
+    if (transparent && !zw_receive_can_issue(&a->model)) return;
     a->model.rcv.transparent = transparent;
     a->model.rcv.create_failed = false;
     a->model.rcv.revision++;
@@ -1755,6 +1766,7 @@ static bool modal_open(const struct app *a)
 static bool step_top_menu(struct app *a, bool right)
 {
     static_assert(ZW_MENU_EDIT == ZW_MENU_FILE + 1 && ZW_MENU_HELP == ZW_MENU_FILE + 2);
+    static_assert(ZW_MENU_MORE > ZW_MENU_HELP && ZW_MENU_MORE < ZW_MENU_PHRASE && ZW_MENU_MORE < ZW_MENU_UNLOCK);
     unsigned index = (unsigned)a->model.menu - ZW_MENU_FILE;
     if (index >= 3) return false;
     set_menu(a, (enum zw_menu)(ZW_MENU_FILE + (index + (right ? 1 : 2)) % 3));
@@ -2066,8 +2078,8 @@ static void log_exit(const struct app *a)
 {
     zw_log("exit: screen=%s conn=%d node=%s status=\"%s\"", zw_screens[a->screen].name, (int)a->model.conn,
            zw_node_kind(&a->model), gui_ui_get(a->ui, "status.label"));
-    static const char *const ids[] = { "menubar", "rail", "nav_home", "h_summary", "h_hero", "h_send",
-                                       "h_addrs", "h_balances", "statusbar", "status_label" };
+    static const char *const ids[] = { "rail", "nav_brand", "nav_more", "nav_home", "h_summary", "h_hero",
+                                       "h_send", "h_addrs", "h_balances", "statusbar", "status_label" };
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         int at = gui_tree_find(a->tree, ids[i]);
         if (at < 0) continue;

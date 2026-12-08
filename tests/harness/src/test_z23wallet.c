@@ -1687,7 +1687,7 @@ static void scene_render(struct scene *s, size_t screen, int32_t w, int32_t h, f
     gui_headless_set_size(s->win, (int32_t)((float)w * scale), (int32_t)((float)h * scale), scale);
     gui_ui_set_scale(s->ui, scale);
     s->m.now_s = NOW_S;
-    s->m.narrow = w - 168 - 24 < 820;
+    s->m.narrow = w - 204 - 40 < 820;
     zw_shell_build(s->t, &s->m, screen);
     char terr[96] = "";
     s->built = gui_tree_end(s->t, terr, sizeof(terr));
@@ -1730,14 +1730,6 @@ static bool style_is(const struct scene *s, const char *id, enum gui_style st)
 {
     const struct gui_node *n = node_of(s, id);
     return n && n->style == st;
-}
-
-static bool menubar_ok(const struct scene *s)
-{
-    const struct gui_node *f = node_of(s, "menu_file"), *e = node_of(s, "menu_edit"), *h = node_of(s, "menu_help");
-    if (!f || !e || !h) return false;
-    return !strcmp(gui_tree_text(s->t, f), "File") && !strcmp(gui_tree_text(s->t, e), "Edit") &&
-           !strcmp(gui_tree_text(s->t, h), "Help");
 }
 
 static int checked_items(const struct scene *s)
@@ -1865,19 +1857,42 @@ static void test_names_rail(void)
     node_stop(&n);
 }
 
-static void test_shell_rail(const struct scene *s)
+static bool brand_ok(const struct scene *s)
 {
-    const struct gui_node *rail = node_of(s, "rail");
-    CHECK("[2] rail 168 wide, #080a09 with a #161b18 border", rail && rail->frame.w == 168 &&
-          gui_theme(GS_RAIL)->bg == 0x080a09 && gui_theme(GS_RAIL)->border == 0x161b18);
-    int32_t top = rail ? rail->frame.y : 0, bottom = rail ? rail->frame.y + rail->frame.h : 0;
-    CHECK("[2] items 152x48 at pitch 54, the first 16 below the rail top",
-          frame_is(s, "nav_home", 8, top + 16, 152, 48) && frame_is(s, "nav_send", 8, top + 70, 152, 48) &&
-          frame_is(s, "nav_receive", 8, top + 124, 152, 48) && frame_is(s, "nav_activity", 8, top + 178, 152, 48));
-    CHECK("[2] Advanced is 42 high, 16 above the rail bottom", frame_is(s, "nav_advanced", 8, bottom - 16 - 42, 152, 42));
+    const struct gui_node *name = node_of(s, "nav_brand_name"), *sub = node_of(s, "nav_brand_sub");
+    return name && sub && !strcmp(gui_tree_text(s->t, name), "ZClassic") &&
+           !strcmp(gui_tree_text(s->t, sub), "Your money.") && name->style == GS_BRAND_NAME &&
+           sub->style == GS_BRAND_SUB && style_is(s, "nav_brand_mark", GS_ICON_OK);
+}
+
+static void test_shell_rail_bottom(const struct scene *s, int32_t bottom)
+{
+    const struct gui_node *node = node_of(s, "nav_advanced");
+    CHECK("[2] Node is 36 high in the bottom group, 12 above the rail pad",
+          node && !strcmp(gui_tree_text(s->t, node), "Node") && !node_of(s, "nav_backup") &&
+          frame_is(s, "nav_book", 12, bottom - 12 - 150, 180, 36) &&
+          frame_is(s, "nav_settings", 12, bottom - 12 - 112, 180, 36) &&
+          frame_is(s, "nav_advanced", 12, bottom - 12 - 74, 180, 36) &&
+          frame_is(s, "nav_more", 12, bottom - 12 - 36, 180, 36));
     CHECK("[3] exactly one rail item is checked (Home)", checked_items(s) == 1 &&
           style_is(s, "nav_home", GS_NAV_ITEM_ACTIVE) && gui_theme(GS_NAV_ITEM_ACTIVE)->bg == 0x0f2218 &&
           gui_theme(GS_NAV_ITEM_ACTIVE)->border == 0);
+}
+
+static void test_shell_rail(const struct scene *s)
+{
+    const struct gui_node *rail = node_of(s, "rail");
+    CHECK("[2] rail 204 wide, #080a09 with a #161b18 border, no menu bar", rail && rail->frame.w == 204 &&
+          rail->frame.y == 0 && !node_of(s, "menubar") &&
+          gui_theme(GS_RAIL)->bg == 0x080a09 && gui_theme(GS_RAIL)->border == 0x161b18);
+    int32_t top = rail ? rail->frame.y : 0, bottom = rail ? rail->frame.y + rail->frame.h : 0;
+    CHECK("[2] brand mark and ZClassic / Your money. head the rail",
+          frame_is(s, "nav_brand", 12, top + 12, 180, 52) && frame_is(s, "nav_brand_mark", 18, top + 21, 34, 34) &&
+          brand_ok(s));
+    CHECK("[2] primary items 180x42 at pitch 46",
+          frame_is(s, "nav_home", 12, top + 66, 180, 42) && frame_is(s, "nav_send", 12, top + 112, 180, 42) &&
+          frame_is(s, "nav_receive", 12, top + 158, 180, 42) && frame_is(s, "nav_activity", 12, top + 204, 180, 42));
+    test_shell_rail_bottom(s, bottom);
 }
 
 static void test_shell(void)
@@ -1885,8 +1900,8 @@ static void test_shell(void)
     struct scene s = {0};
     model_from(&s.m, "home_synced", "shell", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("[1] menu bar: File, Edit, Help, 31 high, #080a09", s.built && frame_is(&s, "menubar", 0, 0, 1100, 31) &&
-          menubar_ok(&s) && gui_theme(GS_MENUBAR)->bg == 0x080a09);
+    CHECK("[1] frameless shell: rail and page start at y = 0", s.built && !node_of(&s, "menubar") &&
+          frame_is(&s, "rail", 0, 0, 204, 690));
     test_shell_rail(&s);
     const struct gui_node *icon = node_of(&s, "status_icon");
     CHECK("[4] status bar 30 high with \"Connected (1,234,567)\" and a 16x16 tick",
@@ -1900,9 +1915,9 @@ static void test_shell(void)
 
 static bool hero_ok(const struct scene *s)
 {
-    const struct gui_node *title = node_of(s, "h_summary_title"), *cap = node_of(s, "h_hero_caption");
-    if (!title || !cap) return false;
-    return !strcmp(gui_tree_text(s->t, title), "Summary") && !strcmp(gui_tree_text(s->t, cap), "PRIVATE BALANCE") &&
+    const struct gui_node *sum = node_of(s, "h_summary"), *cap = node_of(s, "h_hero_caption");
+    if (!sum || !cap || node_of(s, "h_summary_title")) return false;
+    return sum->style == GS_PAGE && !strcmp(gui_tree_text(s->t, cap), "Private balance") &&
            style_is(s, "h_hero", GS_HERO_CARD) && style_is(s, "h_hero_amount", GS_HERO_AMOUNT_OK) &&
            gui_theme(GS_HERO_AMOUNT_OK)->fg == 0x5fd38d && gui_theme(GS_HERO_CARD)->radius == 18;
 }
@@ -1911,9 +1926,9 @@ static bool actions_ok(const struct scene *s)
 {
     const struct gui_node *send = node_of(s, "h_send"), *recv = node_of(s, "h_receive"), *hero = node_of(s, "h_hero");
     if (!send || !recv || !hero) return false;
-    return send->style == GS_BUTTON_PRIMARY && recv->style == GS_BUTTON_SECONDARY && send->frame.h == 50 &&
-           recv->frame.h == 50 && recv->frame.x - (send->frame.x + send->frame.w) == 8 &&
-           abs(send->frame.w - recv->frame.w) <= 1 && send->frame.y - (hero->frame.y + hero->frame.h) == 6;
+    return send->style == GS_BUTTON_PRIMARY && recv->style == GS_BUTTON_SECONDARY && send->frame.h == 46 &&
+           recv->frame.h == 46 && recv->frame.x - (send->frame.x + send->frame.w) == 10 &&
+           abs(send->frame.w - recv->frame.w) <= 1 && send->frame.y - (hero->frame.y + hero->frame.h) == 12;
 }
 
 static bool table_ok(const struct scene *s)
@@ -1934,9 +1949,9 @@ static void test_home_synced(void)
     struct scene s = {0};
     model_from(&s.m, "home_synced", "hsync", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("[7] Summary group; hero caption, green amount and Total line", hero_ok(&s) &&
+    CHECK("[7] borderless summary; hero caption, green amount and Total line", hero_ok(&s) &&
           !strcmp(gui_ui_get(s.ui, "home.private"), "12.5 ZCL") && !strcmp(gui_ui_get(s.ui, "home.total"), "Total: 12.5 ZCL"));
-    CHECK("[10] Send primary, Receive secondary, 50 high, gap 8, equal widths, 6 below the hero", actions_ok(&s));
+    CHECK("[10] Send primary, Receive secondary, 46 high, gap 10, equal widths, 12 below the hero", actions_ok(&s));
     CHECK("[12] Address Balances: Address centred / Amount right, pill + address, mono amount", table_ok(&s));
     CHECK("[11] no fix-it card without public funds", !node_of(&s, "h_fixit"));
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
@@ -2007,7 +2022,7 @@ static void test_pool_reports(struct node *n, struct scene *s)
           release_key != zw_structure_key(&s->m, ZW_SCREEN_HOME));
     scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     CHECK("original Ironwood retains its private balance presentation",
-          !node_of(s, "h_ironwood_coverage") && !strcmp(gui_ui_get(s->ui, "home.caption"), "PRIVATE BALANCE"));
+          !node_of(s, "h_ironwood_coverage") && !strcmp(gui_ui_get(s->ui, "home.caption"), "Private balance"));
 }
 
 static void check_genesis_wallet(struct node *n, struct scene *s)
@@ -2287,11 +2302,11 @@ static void test_home_layout(void)
     check_home_balance_repaint(&s);
     const struct gui_node *a = node_of(&s, "h_summary"), *b = node_of(&s, "h_addrs");
     CHECK("[17] wide: the groups sit side by side with equal widths", a && b && a->frame.y == b->frame.y &&
-          abs(a->frame.w - b->frame.w) <= 1 && b->frame.x - (a->frame.x + a->frame.w) == 7);
+          abs(a->frame.w - b->frame.w) <= 1 && b->frame.x - (a->frame.x + a->frame.w) == 16);
     scene_render(&s, ZW_SCREEN_HOME, 640, 720, 1.0f);
     a = node_of(&s, "h_summary");
     b = node_of(&s, "h_addrs");
-    CHECK("[17] under 820 px of content the groups stack, Summary first", a && b && a->frame.x == b->frame.x &&
+    CHECK("[17] under 820 px of content the columns stack, summary first", a && b && a->frame.x == b->frame.x &&
           b->frame.y > a->frame.y);
     s.m.wallet.private_reported = s.m.wallet.spendable = INT64_C(2099999999999999);
     s.m.wallet.total = s.m.wallet.spendable;
@@ -3112,6 +3127,18 @@ static void check_shortcuts_dialog(struct app *a)
     CHECK("the shortcuts modal blocks Ctrl+L", a->screen == ZW_SCREEN_HOME);
     press_shortcut(a, GUI_KEY_ESCAPE, 0);
     CHECK("Escape closes keyboard shortcuts", !modal_open(a) && gui_tree_find(a->tree, "shortcuts") < 0);
+    press_shortcut(a, GUI_KEY_F, GUI_MOD_ALT);
+    CHECK("Alt+F opens File", gui_tree_find(a->tree, "menu_file_pop") >= 0 &&
+          gui_tree_find(a->tree, "mf_uri") >= 0 && gui_tree_find(a->tree, "mf_exit") >= 0);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    press_shortcut(a, GUI_KEY_E, GUI_MOD_ALT);
+    CHECK("Alt+E opens Edit", gui_tree_find(a->tree, "menu_edit_pop") >= 0 &&
+          gui_tree_find(a->tree, "me_book") >= 0 && gui_tree_find(a->tree, "me_settings") >= 0);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    press_shortcut(a, GUI_KEY_H, GUI_MOD_ALT);
+    CHECK("Alt+H opens Help", gui_tree_find(a->tree, "menu_help_pop") >= 0 &&
+          gui_tree_find(a->tree, "mh_about") >= 0 && gui_tree_find(a->tree, "mh_shortcuts") >= 0);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
     press_shortcut(a, GUI_KEY_H, GUI_MOD_ALT);
     CHECK("Help opens keyboard shortcuts", chooser_click(a, "mh_shortcuts") && modal_open(a));
     CHECK("OK closes keyboard shortcuts", chooser_click(a, "shortcuts_ok") && !modal_open(a));
@@ -3219,8 +3246,8 @@ static void check_payment_link_menu(struct app *a)
 {
     a->model_dirty = true;
     render(a);
-    CHECK("File opens the Pay zclassic URI editor by click",
-          chooser_click(a, "menu_file") && chooser_click(a, "mf_uri") &&
+    CHECK("More opens the Pay zclassic URI editor by click",
+          chooser_click(a, "nav_more") && chooser_click(a, "mf_uri") &&
           a->screen == ZW_SCREEN_SEND && a->model.send->dlg == ZW_DLG_URI);
     static const char uri[] = "zclassic:" SEND_Z0 "?msg=4869";
     gui_clipboard_set_text(a->win, uri, sizeof(uri) - 1);
@@ -3275,11 +3302,11 @@ static void test_fee_menu(void)
     a.model.owner_interactive = true;
     a.model_dirty = true;
     render(&a);
-    CHECK("Edit enables the owner's custom fee", chooser_click(&a, "menu_edit") && chooser_click(&a, "me_fees") &&
+    CHECK("More enables the owner's custom fee", chooser_click(&a, "nav_more") && chooser_click(&a, "me_fees") &&
           a.model.send->form.explicit_fee && a.model.menu == ZW_MENU_NONE);
     dispatch(&a, &(struct gui_action){ .name = "menu.customfees" });
     CHECK("stale action outside Edit preserves the preference", a.model.send->form.explicit_fee);
-    CHECK("Edit restores the default fee", chooser_click(&a, "menu_edit") && chooser_click(&a, "me_fees") &&
+    CHECK("More restores the default fee", chooser_click(&a, "nav_more") && chooser_click(&a, "me_fees") &&
           !a.model.send->form.explicit_fee && a.model.send->form.fee == ZW_DEFAULT_FEE);
     app_case_down(&a, &n);
 }
@@ -3493,13 +3520,13 @@ static void chooser_wrong_network(struct app *a, struct node *research)
 
 static bool click_connection(struct app *a, const char *button)
 {
-    return chooser_click(a, "menu_edit") && chooser_click(a, "me_settings") && chooser_click(a, button);
+    return chooser_click(a, "nav_settings") && chooser_click(a, button);
 }
 
 static void chooser_local_round_trip(struct app *a, const struct node *local)
 {
     const struct zw_options *launch = a->o;
-    CHECK("Edit opens the existing local zclassicd wallet by click", click_connection(a, "connection_local"));
+    CHECK("Settings opens the existing local zclassicd wallet by click", click_connection(a, "connection_local"));
     CHECK("the local preset clears the launch folder and port before discovery",
           a->o->profile == ZW_PROFILE_ZCLASSICD && !a->o->datadir[0] && !a->o->rpcport && !a->model.have_wallet);
     settle(a);
@@ -3844,7 +3871,7 @@ static void check_receive_to_send(struct app *a)
           gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(SEND_Z0) && !strcmp(clip, SEND_Z0));
     CHECK("Copy payment request matches the scanned payload byte for byte", chooser_click(a, "r_copyreq") &&
           gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(want) && !strcmp(clip, want));
-    CHECK("the payment link editor opens from the Receive screen", chooser_click(a, "menu_file") &&
+    CHECK("the payment link editor opens from the Receive screen", chooser_click(a, "nav_more") &&
           chooser_click(a, "mf_uri") && a->model.send->dlg == ZW_DLG_URI);
     struct gui_event paste = {.type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = {GUI_KEY_V, 0, true, false}};
     struct gui_action action;
@@ -4829,7 +4856,8 @@ static bool receive_card_ok(const struct scene *s)
     cap = &s->t->nodes[card->first];
     return page->style == GS_BACKUP_PAGE && page->pad == 16 && page->gap == 16 &&
            card->style == GS_BACKUP_CARD && card->pad == 16 && card->gap == 12 &&
-           cap->style == GS_BACKUP_CAPTION && !strcmp(gui_tree_text(s->t, cap), "Receive");
+           !strcmp(cap->id, "r_head") && style_is(s, "r_tab_private", GS_BUTTON_PRIMARY) &&
+           style_is(s, "r_tab_transparent", GS_BACKUP_BTN) && node_of(s, "r_privacy");
 }
 
 static bool receive_share_ok(const struct scene *s, enum gui_style pill, const char *label)
@@ -4869,7 +4897,8 @@ static void test_receive_greenback(void)
     snprintf(s.m.rcv.transparent_address, sizeof(s.m.rcv.transparent_address), "%s", SEND_T1);
     scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
     CHECK("a transparent receive address shows the public pill",
-          receive_share_ok(&s, GS_PILL_PUBLIC, "PUBLIC") && !node_of(&s, "r_memo"));
+          receive_share_ok(&s, GS_PILL_PUBLIC, "PUBLIC") && !node_of(&s, "r_memo") &&
+          style_is(&s, "r_tab_transparent", GS_BUTTON_PRIMARY) && style_is(&s, "r_tab_private", GS_BACKUP_BTN));
     rows = calloc(2, sizeof(*rows));
     CHECK("receive roster fixture allocates", rows != NULL);
     if (rows) {
@@ -5479,7 +5508,7 @@ static const char *zw_backup_test_text(struct app *a, const char *id)
 
 static bool zw_backup_test_open(struct app *a)
 {
-    bool opened = chooser_click(a, "menu_file") && chooser_click(a, "mf_phrase");
+    bool opened = chooser_click(a, "nav_more") && chooser_click(a, "mf_phrase");
     settle(a);
     return opened && a->screen == ZW_SCREEN_BACKUP;
 }
@@ -6018,7 +6047,7 @@ static void test_legacy_lock_posture(struct node *n)
 
 static bool lock_test_open(struct app *a)
 {
-    return chooser_click(a, "menu_file") && chooser_click(a, "mf_lock");
+    return chooser_click(a, "nav_more") && chooser_click(a, "mf_lock");
 }
 
 static void test_encrypt_wallet(struct app *a, struct node *n)
@@ -6136,7 +6165,7 @@ static void zw_backup_test_native(void)
           !a.model.phrase_supported && zw_mock_calls(n.mock, "z_getphraseinfo") == 1 &&
           gui_tree_find(a.tree, "nav_backup") < 0 && gui_tree_find(a.tree, "backup_reminder") < 0);
     if (ready) {
-        CHECK("File opens the unsupported dialog on Z23", chooser_click(&a, "menu_file") && chooser_click(&a, "mf_phrase"));
+        CHECK("More opens the unsupported dialog on Z23", chooser_click(&a, "nav_more") && chooser_click(&a, "mf_phrase"));
         CHECK("unsupported Z23 nodes explain why Backup is unavailable",
               !strcmp(zw_backup_test_text(&a, "backup_question"), zw_backup_unsupported));
         press_shortcut(&a, GUI_KEY_ESCAPE, 0);

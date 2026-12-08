@@ -1,11 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: Home, as beta13 draws it: the sync row (quiet pill when synced,
- * a coloured banner otherwise, the Connect card before the node answers),
- * the Summary group (private-balance hero with auto-fitting amount, Total,
- * qualifier/helper, Send/Receive, the amber fix-it card, the unconfirmed
- * warning) and the Address Balances group (pill, elided address, right-
- * aligned amount per address). A click focuses the private balance so it
- * can be copied. Groups stack under 820 px of content. */
+ * Purpose: Home, as beta15 draws it: the sync row, a borderless summary
+ * column (private-balance hero, Send/Receive, the backup reminder, the
+ * amber fix-it card, the unconfirmed warning) and the Address Balances
+ * card. A click focuses the private balance so it can be copied. The
+ * columns stack under 820 px of content. */
 #include <stdio.h>
 #include <string.h>
 
@@ -114,10 +112,10 @@ static void sync_row(struct gui_tree *t, const struct zw_model *m)
 static void hero(struct gui_tree *t, const struct zw_model *m)
 {
     enum hero_state hs = hero_state(m, m->now_s);
-    zw_box_inset(t, "h_hero", GUI_COL, GS_HERO_CARD, 16, 4);
+    zw_box_inset(t, "h_hero", GUI_COL, GS_HERO_CARD, 20, 6);
     bool release2 = zw_ironwood_release2_chain(m);
     if (release2) gui_text_bind(t, "h_hero_caption", GS_HERO_CAPTION, "home.caption");
-    else gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "PRIVATE BALANCE");
+    else gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "Private balance");
     gui_text_bind(t, "h_hero_amount", hs == HERO_SYNCED ? GS_HERO_AMOUNT_OK : GS_HERO_AMOUNT_WARM, "home.private");
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
@@ -139,14 +137,14 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
 static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 {
     bool swap = empty_wallet(m); /* total 0: Receive becomes primary and default */
-    zw_body_row(t, "h_actions", 8);
+    zw_body_row(t, "h_actions", 10);
     gui_button(t, "h_send", swap ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY, "Send", "home.send");
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_H, 50);
+    gui_attr(t, GUI_A_H, 46);
     if (!swap) gui_flag(t, GUI_F_DEFAULT);
     gui_button(t, "h_receive", swap ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY, "Receive", "home.receive");
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_H, 50);
+    gui_attr(t, GUI_A_H, 46);
     if (swap) gui_flag(t, GUI_F_DEFAULT);
     gui_end(t);
 }
@@ -160,10 +158,13 @@ static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 
 static void summary(struct gui_tree *t, const struct zw_model *m)
 {
-    zw_group_begin(t, "h_summary", "Summary", 26, 17, !m->narrow); /* stacked: natural height */
+    gui_box(t, "h_summary", GUI_COL, GS_PAGE);
+    if (!m->narrow) gui_attr(t, GUI_A_GROW, 1);
+    gui_attr(t, GUI_A_GAP, 12);
     hero(t, m);
     if (m->requested != ZW_PROFILE_RELEASE2) quick_actions(t, m);
     if (zw_faucet_visible(m)) zw_faucet_button(t, m);
+    if (zw_backup_reminder(m)) zw_backup_reminder_build(t, m);
     if (known(m) && m->wallet.publicf > 10) {
         zw_box_inset(t, "h_fixit", GUI_COL, GS_CARD_AMBER, 12, 8);
         zw_text_bind_wrap(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
@@ -177,26 +178,29 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
     if (m->bal && m->bal->any_unconfirmed)
         gui_text(t, "h_unconfirmed", GS_WARN_TEXT, "Some transactions are not yet confirmed");
     gui_spacer(t, 1);
-    zw_group_end(t, 25, 12);
+    gui_end(t);
 }
 
 static void balances(struct gui_tree *t)
 {
     static const struct gui_column cols[2] = { { "Address", 0, false, false },
                                                { "Amount", GUI_COL_FIT, true, false } };
-    zw_group_begin(t, "h_addrs", "Address Balances", 15, 14, true);
+    gui_box(t, "h_addrs", GUI_COL, GS_CARD);
+    gui_attr(t, GUI_A_GROW, 1);
+    gui_attr(t, GUI_A_PAD, 16);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_text(t, "h_addrs_title", GS_BACKUP_CAPTION, "Address Balances");
     gui_table(t, "h_balances", "home.balances", cols, 2);
     gui_attr(t, GUI_A_GROW, 1);
-    zw_group_end(t, 15, 15);
+    gui_end(t);
 }
 
 void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m)
 {
     sync_row(t, m);
-    if (zw_backup_reminder(m)) zw_backup_reminder_build(t, m);
     gui_box(t, "h_groups", m->narrow ? GUI_COL : GUI_ROW, GS_BODY);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_GAP, 7);
+    gui_attr(t, GUI_A_GAP, 16);
     summary(t, m);
     balances(t);
     gui_end(t);
@@ -284,7 +288,7 @@ static void publish_send_limit(const struct zw_model *m, struct gui_ui *ui)
 static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *ui)
 {
     if (!zw_ironwood_release2_chain(m)) {
-        gui_ui_set(ui, "home.caption", "PRIVATE BALANCE");
+        gui_ui_set(ui, "home.caption", "Private balance");
         return "Total";
     }
     enum zw_ownership_coverage coverage = m->wallet_cached ? ZW_OWNERSHIP_UNKNOWN : m->wallet.ironwood_ownership;
