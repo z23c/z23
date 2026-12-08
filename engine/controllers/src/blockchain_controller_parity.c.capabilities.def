@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_parity.c", CAP_NONE, "Read-only parity RPCs delegating storage reads to coins_kv, anchor_kv, and shielded_pool_kv.")

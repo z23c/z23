@@ -752,9 +752,9 @@ static void supply_report_to_json(struct json_value *result,
         supply_push_block_audit(result, rep);
 }
 
-static void supply_resolve_coins_tip(struct main_state *ms, int32_t *height_out,
-                                     struct block_index **tip_out,
-                                     char bestblock_hex[65])
+void blockchain_resolve_coins_tip(struct main_state *ms, int32_t *height_out,
+                                  struct block_index **tip_out,
+                                  char bestblock_hex[65])
 {
     int32_t tip_height = active_chain_height(&ms->chain_active);
     struct block_index *tip = active_chain_tip(&ms->chain_active);
@@ -906,7 +906,7 @@ bool rpc_getsupplyinfo(const struct json_value *params, bool help,
     int32_t tip_height = 0;
     struct block_index *tip = NULL;
     char hex[65] = {0};
-    supply_resolve_coins_tip(ctx->main_state, &tip_height, &tip, hex);
+    blockchain_resolve_coins_tip(ctx->main_state, &tip_height, &tip, hex);
 
     struct supply_audit_args sa;
     char why[128];

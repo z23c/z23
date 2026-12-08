@@ -13,6 +13,7 @@
 #include "primitives/transaction.h"
 #include "script/script.h"
 #include "storage/coins_kv.h"
+#include "storage/coins_kv_dump.h"
 #include "storage/progress_store.h"
 
 #include <sqlite3.h>
@@ -432,6 +433,105 @@ static bool ck_get_coins_t1_fields_exact(const struct coins *c,
         && memcmp(c->vout[1].script_pub_key.data, sc1, sc1_len) == 0;
 }
 
+static int ck_case_dump_utxos_pages(sqlite3 *ddb)
+{
+    int failures = 0;
+    struct coins_kv_dump_filter f;
+    memset(&f, 0, sizeof(f));
+    f.limit = 2;
+    struct coins_kv_dump_page p1;
+    struct zcl_result r1 = coins_kv_dump_utxos(ddb, &f, &p1);
+    CK_CHECK("dump page 1 ok", r1.ok && p1.count == 2 && p1.truncated);
+    bool p1_sorted = p1.count == 2 && p1.entries[0].vout == 0 && p1.entries[0].is_coinbase &&
+                     p1.entries[1].vout == 1 && !p1.entries[1].is_coinbase;
+    CK_CHECK("dump page 1 sorted (a.0, a.1)", p1_sorted);
+
+    f.has_after = true;
+    memcpy(f.after_txid, p1.last_txid, 32);
+    f.after_vout = p1.last_vout;
+    struct coins_kv_dump_page p2;
+    struct zcl_result r2 = coins_kv_dump_utxos(ddb, &f, &p2);
+    CK_CHECK("dump page 2 ok", r2.ok && p2.count == 2 && !p2.truncated);
+    bool p2_vals = p2.count == 2 && p2.entries[0].value == 3000 && p2.entries[1].value == 4000;
+    CK_CHECK("dump page 2 values (3000, 4000)", p2_vals);
+    coins_kv_dump_page_free(&p1);
+    coins_kv_dump_page_free(&p2);
+    return failures;
+}
+
+static int ck_case_dump_utxos_filters(sqlite3 *ddb, const struct uint256 *b)
+{
+    int failures = 0;
+    struct coins_kv_dump_filter f;
+    memset(&f, 0, sizeof(f));
+    f.has_min_height = true; f.min_height = 15;
+    f.has_max_height = true; f.max_height = 25;
+    struct coins_kv_dump_page ph;
+    struct zcl_result rh = coins_kv_dump_utxos(ddb, &f, &ph);
+    bool h_ok = rh.ok && ph.count == 1 && !ph.truncated &&
+                ph.entries[0].height == 20 && ph.entries[0].value == 3000;
+    CK_CHECK("dump height range ok", h_ok);
+    coins_kv_dump_page_free(&ph);
+
+    char bhex[65], bpfx[7];
+    uint256_get_hex(b, bhex);
+    for (size_t i = 0; i < 6; i++)
+        bpfx[i] = (bhex[i] >= 'a' && bhex[i] <= 'f') ? (char)(bhex[i] - 'a' + 'A') : bhex[i];
+    bpfx[6] = '\0';
+    memset(&f, 0, sizeof(f));
+    f.txid_prefix = bpfx;
+    struct coins_kv_dump_page pp;
+    struct zcl_result rp = coins_kv_dump_utxos(ddb, &f, &pp);
+    CK_CHECK("dump uppercase txid_prefix ok", rp.ok && pp.count == 1 && pp.entries[0].value == 3000);
+    coins_kv_dump_page_free(&pp);
+
+    memset(&f, 0, sizeof(f));
+    f.has_min_height = true; f.min_height = 500;
+    f.limit = COINS_KV_DUMP_MAX_LIMIT + 500u;
+    struct coins_kv_dump_page pe;
+    struct zcl_result re = coins_kv_dump_utxos(ddb, &f, &pe);
+    CK_CHECK("dump empty page ok", re.ok && pe.count == 0 && !pe.truncated && pe.entries == NULL);
+    coins_kv_dump_page_free(&pe);
+    return failures;
+}
+
+static int ck_case_dump_utxos(void)
+{
+    int failures = 0;
+    char ddir[256];
+    CK_CHECK("dump test mkdtemp", test_mkdtemp(ddir, sizeof(ddir), "ckv_dump") != NULL);
+    if (!ddir[0] || !progress_store_open(ddir))
+        return failures + 1;
+    sqlite3 *ddb = progress_store_db();
+    CK_CHECK("dump ensure schema", coins_kv_ensure_schema(ddb));
+    struct uint256 a = ck_txid(0x10), b = ck_txid(0x20), c = ck_txid(0x30);
+    b.data[31] = 0xab; b.data[30] = 0xcd;
+    uint8_t s[4] = { 0x76, 0xa9, 0x14, 0x01 };
+    bool seeded = coins_kv_add(ddb, a.data, 0, 1000, 10, true, s, sizeof(s)) &&
+                  coins_kv_add(ddb, a.data, 1, 2000, 10, false, s, sizeof(s)) &&
+                  coins_kv_add(ddb, b.data, 0, 3000, 20, false, s, sizeof(s)) &&
+                  coins_kv_add(ddb, c.data, 0, 4000, 30, false, s, sizeof(s));
+    CK_CHECK("dump seed 4 utxos", seeded);
+
+    failures += ck_case_dump_utxos_pages(ddb);
+    failures += ck_case_dump_utxos_filters(ddb, &b);
+
+    struct coins_kv_dump_filter f;
+    struct coins_kv_dump_page pp;
+    memset(&f, 0, sizeof(f));
+    f.txid_prefix = "zzzz";
+    CK_CHECK("dump non-hex prefix refused", !coins_kv_dump_utxos(ddb, &f, &pp).ok);
+    memset(&f, 0, sizeof(f));
+    f.has_min_height = true; f.min_height = -1;
+    CK_CHECK("dump negative min_height refused", !coins_kv_dump_utxos(ddb, &f, &pp).ok);
+    memset(&f, 0, sizeof(f));
+    f.has_min_height = true; f.min_height = 30;
+    f.has_max_height = true; f.max_height = 10;
+    CK_CHECK("dump inverted height range refused", !coins_kv_dump_utxos(ddb, &f, &pp).ok);
+    progress_store_close();
+    return failures;
+}
+
 int test_coins_kv(void);
 int test_coins_kv(void)
 {
@@ -557,6 +657,9 @@ int test_coins_kv(void)
 
     /* refused seed creates no file; good seed still works. */
     failures += ck_case_seed_refusal_no_create();
+
+    /* sorted UTXO dump: height filter, txid prefix filter, and cursor pagination. */
+    failures += ck_case_dump_utxos();
 
     return failures;
 }
