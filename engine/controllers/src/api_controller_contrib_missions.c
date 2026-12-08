@@ -31,19 +31,24 @@ static const char acm_schema[] = "zcl.contrib_missions_http.v1";
 static const char acm_bad_mission[] = "This route takes no query parameters.";
 static const char acm_bad_badge[] =
     "Use one 64-character lowercase hex key or one catalog mission slug.";
+/* tier0_only cards count pure-CPU work only: live jobs with est_tokens 0
+ * and landed verdict events with commons_repros above zero. */
 static const struct acm_spec {
     const char *id, *title, *primary;
     unsigned mask;
+    bool tier0_only;
 } acm_specs[ACM_N] = {
-    {"windows-exe", "Windows executable", "win32-portability", ACM_WIN32},
+    {"windows-exe", "Windows executable", "win32-portability", ACM_WIN32,
+     false},
     {"fresh-sync-2x", "Fresh sync twice as fast", "codecs-parsers",
-     ACM_CODECS | ACM_CRYPTO},
-    {"fortress-node", "Fortress node", "review-audit", ACM_REVIEW},
+     ACM_CODECS | ACM_CRYPTO, false},
+    {"fortress-node", "Fortress node", "review-audit", ACM_REVIEW, false},
     {"volunteer-ux", "Volunteer experience", "cli-ux",
-     ACM_CLI | ACM_REST | ACM_DOCS},
-    {"zero-warnings", "Zero warnings", "commons-packages", ACM_COMMONS},
-    {"cpu-verifier", "CPU verifier", "", 0},
-    {"independent-reviewer", "Independent reviewer", "", 0},
+     ACM_CLI | ACM_REST | ACM_DOCS, false},
+    {"zero-warnings", "Zero warnings", "commons-packages", ACM_COMMONS,
+     false},
+    {"cpu-verifier", "CPU verifier", "", 0, true},
+    {"independent-reviewer", "Independent reviewer", "", 0, false},
 };
 struct acm_pick { int kind, mission; char key[65]; };
 struct acm_out { char mem[1600]; size_t used; };
@@ -69,7 +74,7 @@ static bool acm_job_in(const struct zcl_contrib_job *job, unsigned mask)
     return (mask & (1u << area)) != 0u;
 }
 static int acm_open(const struct zcl_contrib_job *jobs, size_t count,
-                    unsigned mask, int64_t now)
+                    unsigned mask, bool tier0, int64_t now)
 {
     size_t i = 0;
     int n = 0;
@@ -77,7 +82,8 @@ static int acm_open(const struct zcl_contrib_job *jobs, size_t count,
     while (i < count) {
         const struct zcl_contrib_job *job = &jobs[i];
         int fresh = job->expires_at <= 0 || job->expires_at >= now;
-        if (fresh && acm_job_in(job, mask)) n++;
+        bool pure = !tier0 || job->est_tokens == 0;
+        if (fresh && pure && acm_job_in(job, mask)) n++;
         i++;
     }
     return n;
@@ -95,14 +101,17 @@ static int acm_bit(const char *area)
     return -1; /* raw-return-ok:unknown-area */
 }
 static int acm_landed(const struct zcl_contrib_stats_ledger *ledger,
-                      unsigned mask)
+                      unsigned mask, bool tier0)
 {
     int i = 0, n = 0;
     if (!ledger) return 0;
-    if (mask == 0) return ledger->total_landed;
+    if (mask == 0 && !tier0) return ledger->total_landed;
     while (i < ledger->event_count) {
-        int bit = acm_bit(ledger->events[i].area);
-        if (bit >= 0 && (mask & (1u << (unsigned)bit)) != 0u) n++;
+        const struct zcl_contrib_stat_event *ev = &ledger->events[i];
+        int bit = acm_bit(ev->area);
+        bool hit = mask == 0 || (bit >= 0 &&
+                                 (mask & (1u << (unsigned)bit)) != 0u);
+        if (hit && (!tier0 || ev->commons_repros > 0)) n++;
         i++;
     }
     return n;
@@ -159,21 +168,25 @@ static bool acm_document(struct json_value *out,
     struct json_value arr;
     char raw[8192];
     size_t need;
-    int i = 0, open_all;
+    int i = 0, open_all, open_t0;
     bool ok = true;
     json_init(&arr);
     json_set_array(&arr);
     while (ok && i < ACM_N) {
         ok = acm_push(&arr, &acm_specs[i],
-                      acm_open(jobs, count, acm_specs[i].mask, now),
-                      acm_landed(ledger, acm_specs[i].mask));
+                      acm_open(jobs, count, acm_specs[i].mask,
+                               acm_specs[i].tier0_only, now),
+                      acm_landed(ledger, acm_specs[i].mask,
+                                 acm_specs[i].tier0_only));
         i++;
     }
-    open_all = acm_open(jobs, count, 0, now);
+    open_all = acm_open(jobs, count, 0, false, now);
+    open_t0 = acm_open(jobs, count, 0, true, now);
     json_set_object(out);
     if (ok) ok = json_push_kv_bool(out, "ok", true);
     if (ok) ok = json_push_kv_str(out, "schema", acm_schema);
     if (ok) ok = json_push_kv_int(out, "total_open", open_all);
+    if (ok) ok = json_push_kv_int(out, "tier0_open", open_t0);
     if (ok) ok = json_push_kv_int(out, "total_landed", ledger->total_landed);
     if (ok) ok = json_push_kv(out, "missions", &arr);
     json_free(&arr);

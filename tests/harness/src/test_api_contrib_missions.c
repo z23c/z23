@@ -19,8 +19,11 @@ static const char am_key[] =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static const char am_other[] =
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static const char am_cpu[] =
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 static const char am_upper[] =
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+/* Two AI jobs, two live Tier-0 pure-CPU jobs, one expired Tier-0 job. */
 static const char am_jobs[] =
     "{\"card_id\":\"win-card\",\"area\":\"win32-portability\",\"difficulty\":\"S\","
     "\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\","
@@ -33,14 +36,46 @@ static const char am_jobs[] =
     "\"owned_paths\":[\"a.c\"],\"test_group\":\"g\",\"offload_ok\":true,"
     "\"lease_ttl_s\":900,\"max_attempts\":1,\"est_tokens\":2,"
     "\"reserved_for\":\"\",\"summary\":\"Open volunteer job.\","
-    "\"focus_ranges\":[\"a.c:1\"],\"expires_at\":2000000000}\n";
+    "\"focus_ranges\":[\"a.c:1\"],\"expires_at\":2000000000}\n"
+    "{\"card_id\":\"t0-card-a\",\"area\":\"crypto-tests\",\"difficulty\":\"S\","
+    "\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\","
+    "\"owned_paths\":[\"a.c\"],\"test_group\":\"g\",\"offload_ok\":true,"
+    "\"lease_ttl_s\":900,\"max_attempts\":1,\"est_tokens\":0,"
+    "\"reserved_for\":\"\",\"summary\":\"Open volunteer job.\","
+    "\"focus_ranges\":[\"a.c:1\"],\"expires_at\":2000000000}\n"
+    "{\"card_id\":\"t0-card-b\",\"area\":\"codecs-parsers\",\"difficulty\":\"S\","
+    "\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\","
+    "\"owned_paths\":[\"a.c\"],\"test_group\":\"g\",\"offload_ok\":true,"
+    "\"lease_ttl_s\":900,\"max_attempts\":1,\"est_tokens\":0,"
+    "\"reserved_for\":\"\",\"summary\":\"Open volunteer job.\","
+    "\"focus_ranges\":[\"a.c:1\"],\"expires_at\":2000000000}\n"
+    "{\"card_id\":\"t0-stale\",\"area\":\"review-audit\",\"difficulty\":\"S\","
+    "\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\","
+    "\"owned_paths\":[\"a.c\"],\"test_group\":\"g\",\"offload_ok\":true,"
+    "\"lease_ttl_s\":900,\"max_attempts\":1,\"est_tokens\":0,"
+    "\"reserved_for\":\"\",\"summary\":\"Expired volunteer job.\","
+    "\"focus_ranges\":[\"a.c:1\"],\"expires_at\":1000}\n";
+/* One non-repro landed verdict from am_key, one repro and one non-repro
+ * landed verdict from am_cpu. */
 static const char am_verd[] =
     "{\"schema\":\"zcl.contrib_verdict.v1\",\"status\":\"landed\","
     "\"contributor_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
     "\"handle\":\"ada\",\"card_id\":\"win-card\",\"area\":\"win32-portability\","
     "\"landed_commit\":\"0123456789abcdef0123456789abcdef01234567\","
     "\"landed_at\":1700000000,\"attempt\":1,\"turnaround_s\":10,"
-    "\"assertions_added\":7,\"defects_resolved\":0,\"commons_repros\":0}\n";
+    "\"assertions_added\":7,\"defects_resolved\":0,\"commons_repros\":0}\n"
+    "{\"schema\":\"zcl.contrib_verdict.v1\",\"status\":\"landed\","
+    "\"contributor_key\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\","
+    "\"handle\":\"cpu\",\"card_id\":\"t0-card-a\",\"area\":\"crypto-tests\","
+    "\"landed_commit\":\"1123456789abcdef0123456789abcdef01234567\","
+    "\"landed_at\":1700000001,\"attempt\":1,\"turnaround_s\":9,"
+    "\"assertions_added\":2,\"defects_resolved\":0,\"commons_repros\":3}\n"
+    "{\"schema\":\"zcl.contrib_verdict.v1\",\"status\":\"landed\","
+    "\"contributor_key\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\","
+    "\"handle\":\"cpu\",\"card_id\":\"t0-card-b\",\"area\":\"codecs-parsers\","
+    "\"landed_commit\":\"2123456789abcdef0123456789abcdef01234567\","
+    "\"landed_at\":1700000002,\"attempt\":1,\"turnaround_s\":8,"
+    "\"assertions_added\":5,\"defects_resolved\":0,\"commons_repros\":0}\n";
 static const char *const am_ids[] = {
     "windows-exe", "fresh-sync-2x", "fortress-node", "volunteer-ux",
     "zero-warnings", "cpu-verifier", "independent-reviewer"
@@ -176,6 +211,7 @@ static int am_absent(void)
         ASSERT_STR_EQ(json_get_str(json_get(&out, "schema")),
                       "zcl.contrib_missions_http.v1");
         ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 0);
+        ASSERT_EQ(json_get_int(json_get(&out, "tier0_open")), 0);
         ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 0);
         ASSERT_EQ(json_size(json_get(&out, "missions")), 7);
         for (i = 0; i < 7; i++) {
@@ -196,7 +232,9 @@ static int am_live(const char *jobs_path, const char *verd_path)
     struct json_value out;
     const struct json_value *win;
     const struct json_value *fresh;
+    const struct json_value *fortress;
     const struct json_value *cpu;
+    const struct json_value *reviewer;
     size_t n;
     int failures = 0;
     json_init(&out);
@@ -206,12 +244,15 @@ static int am_live(const char *jobs_path, const char *verd_path)
         n = am_call("/api/contrib/missions");
         ASSERT(am_status(n, "200 OK"));
         ASSERT(am_read(n, &out));
-        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 2);
-        ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 1);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 4);
+        ASSERT_EQ(json_get_int(json_get(&out, "tier0_open")), 2);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 3);
         win = am_mission(&out, "windows-exe");
         fresh = am_mission(&out, "fresh-sync-2x");
+        fortress = am_mission(&out, "fortress-node");
         cpu = am_mission(&out, "cpu-verifier");
-        ASSERT(win && fresh && cpu);
+        reviewer = am_mission(&out, "independent-reviewer");
+        ASSERT(win && fresh && fortress && cpu && reviewer);
         ASSERT_STR_EQ(json_get_str(json_get(win, "title")), "Windows executable");
         ASSERT_STR_EQ(json_get_str(json_get(win, "primary_area")),
                       "win32-portability");
@@ -220,19 +261,30 @@ static int am_live(const char *jobs_path, const char *verd_path)
         ASSERT_EQ(json_get_int(json_get(win, "progress_bps")), 5000);
         ASSERT_STR_EQ(json_get_str(json_get(win, "badge_url")),
                       "/api/v1/contrib/badge.svg?mission=windows-exe");
-        ASSERT_EQ(json_get_int(json_get(fresh, "open_cards")), 1);
-        ASSERT_EQ(json_get_int(json_get(fresh, "landed_slices")), 0);
-        ASSERT_EQ(json_get_int(json_get(fresh, "progress_bps")), 0);
+        ASSERT_EQ(json_get_int(json_get(fresh, "open_cards")), 3);
+        ASSERT_EQ(json_get_int(json_get(fresh, "landed_slices")), 2);
+        ASSERT_EQ(json_get_int(json_get(fresh, "progress_bps")), 4000);
+        ASSERT_EQ(json_get_int(json_get(fortress, "open_cards")), 0);
         ASSERT_EQ(json_get_int(json_get(cpu, "open_cards")), 2);
         ASSERT_EQ(json_get_int(json_get(cpu, "landed_slices")), 1);
         ASSERT_EQ(json_get_int(json_get(cpu, "progress_bps")), 3333);
+        ASSERT_EQ(json_get_int(json_get(reviewer, "open_cards")), 4);
+        ASSERT_EQ(json_get_int(json_get(reviewer, "landed_slices")), 3);
+        /* cpu-verifier mirrors tier0_open; independent-reviewer mirrors
+         * total_open; the expired Tier-0 card stays out of every count. */
+        ASSERT_EQ(json_get_int(json_get(cpu, "open_cards")),
+                  json_get_int(json_get(&out, "tier0_open")));
+        ASSERT_EQ(json_get_int(json_get(reviewer, "open_cards")),
+                  json_get_int(json_get(&out, "total_open")));
         ASSERT(am_joins(&out));
         n = am_get("/api/v1/contrib/missions");
         ASSERT(am_status(n, "200 OK"));
         ASSERT(am_read(n, &out));
         ASSERT_STR_EQ(json_get_str(json_get(&out, "schema")),
                       "zcl.contrib_missions_http.v1");
-        ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 1);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_open")), 4);
+        ASSERT_EQ(json_get_int(json_get(&out, "tier0_open")), 2);
+        ASSERT_EQ(json_get_int(json_get(&out, "total_landed")), 3);
         ASSERT(am_joins(&out));
     } TEST_END
     json_free(&out);
@@ -273,7 +325,7 @@ static int am_badge_ok(const char *jobs_path, const char *verd_path)
         ASSERT(am_hdr("ETag: \""));
         ASSERT(am_hdr("<svg"));
         ASSERT(am_hdr("Z23 Mission: windows-exe"));
-        ASSERT(am_hdr("1 landed slices"));
+        ASSERT(am_hdr("3 landed slices"));
         ASSERT(!am_hdr(am_key));
         n = snprintf(path, sizeof path, "/api/contrib/badge.svg?key=%s", am_key);
         ASSERT(n > 0 && (size_t)n < sizeof path);
@@ -290,6 +342,12 @@ static int am_badge_ok(const char *jobs_path, const char *verd_path)
         ASSERT(am_hdr("ready to contribute"));
         ASSERT(am_hdr("Z23 Verified"));
         ASSERT(!am_hdr(am_other));
+        n = snprintf(path, sizeof path, "/api/v1/contrib/badge.svg?key=%s", am_cpu);
+        ASSERT(n > 0 && (size_t)n < sizeof path);
+        n = am_get(path);
+        ASSERT(am_status(n, "200 OK"));
+        ASSERT(am_hdr("2 landed &#183; 7 assertions"));
+        ASSERT(!am_hdr(am_cpu));
     } TEST_END
     return failures;
 }
