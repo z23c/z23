@@ -1259,6 +1259,7 @@ restart_private_walk: ;
     atomic_store(&svc->progress.script_verif_skipped_no_undo, total_skips);
 
     for (int h = start_height; h <= chain_height; h++) {
+        disk_block_io_read_fd_cache_enter();
         if (atomic_load(&svc->stop_requested))
             break;
         bg_validation_supervisor_heartbeat(svc);
@@ -1295,6 +1296,7 @@ restart_private_walk: ;
             continue;
         }
         if (step == BG_VALIDATION_STEP_FAILED) {
+            disk_block_io_read_fd_cache_exit();
             bg_validation_supervisor_done();
             return NULL;
         }
@@ -1328,6 +1330,7 @@ restart_private_walk: ;
         if (h % 100 == 0)
             sched_yield();
     }
+    disk_block_io_read_fd_cache_exit();
 
     if (bg_validation_pause_if_incomplete(svc, coverage_complete, total_skips,
                                           external_seeded))

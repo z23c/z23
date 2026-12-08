@@ -279,6 +279,8 @@ bool bg_validation_read_body_resilient(
         failures++;
         block_free(block);
         block_init(block);
+        /* A peer may replace blk*.dat during this wait. Drop a scoped read fd. */
+        disk_block_io_read_fd_cache_exit();
         bg_validation_note_body_read_failure(svc, height, index,
                                              &expected_hash, failures, &pace);
     }

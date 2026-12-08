@@ -8,6 +8,7 @@
 #include "chain/chainparams.h"
 #include "validation/main_constants.h"
 #include "disk_block_io_internal.h"
+#include "block_file_magic.h"
 #include "core/serialize.h"
 #include "core/hash.h"
 #include "util/log_macros.h"
@@ -232,12 +233,36 @@ static bool ensure_directory(const char *path)
     return platform_directory_ensure(path, 0755);
 }
 
+/* Deferred-sync append cache. The blocks/ path is remembered only while
+ * g_deferred_sync is set, so a batch does not stat the directory per block.
+ * g_append_slot holds one append FILE* keyed by datadir, nFile, device and
+ * inode. Both are closed from disk_block_io_set_deferred_sync(false),
+ * disk_block_io_close_cache*(), a sync error, and any failed write. */
+static bool g_deferred_sync;
+static char g_blocks_dir_verified[4096];
+static struct {
+    FILE *file;
+    int nfile;
+    uint64_t device;
+    uint64_t inode;
+    char datadir[4096];
+} g_append_slot;
+
 static bool ensure_blocks_directory(const char *datadir)
 {
     if (!datadir || !datadir[0]) return false;
     char path[4096];
     int n = snprintf(path, sizeof(path), "%s/blocks", datadir);
-    return n >= 0 && (size_t)n < sizeof(path) && ensure_directory(path);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    if (g_deferred_sync && g_blocks_dir_verified[0] &&
+        strcmp(path, g_blocks_dir_verified) == 0)
+        return true;
+    if (!ensure_directory(path)) return false;
+    if (g_deferred_sync)
+        memcpy(g_blocks_dir_verified, path, (size_t)n + 1);
+    else
+        g_blocks_dir_verified[0] = '\0';
+    return true;
 }
 
 /* A hardlinked blk file may have a live foreign appender. Warn once per file;
@@ -392,7 +417,6 @@ static char  g_cached_prefix[8] = {0};
  * bodies) so overflow is unreachable in practice; it still falls back to an
  * inline sync rather than dropping a file on the floor. */
 #define DEFERRED_MAX_FILES 64
-static bool g_deferred_sync = false;
 static char g_pending_paths[DEFERRED_MAX_FILES][4096];
 static int  g_pending_count = 0;
 
@@ -411,9 +435,41 @@ static bool deferred_record_pending_locked(const char *path)
     return true;
 }
 
+static void append_slot_close_file(void)
+{
+    if (g_append_slot.file) {
+        (void)fflush(g_append_slot.file);
+        fclose(g_append_slot.file);
+    }
+    g_append_slot.file = NULL;
+    g_append_slot.nfile = -1;
+    g_append_slot.device = 0;
+    g_append_slot.inode = 0;
+    g_append_slot.datadir[0] = '\0';
+}
+
+static void append_slot_invalidate(void)
+{
+    append_slot_close_file();
+    g_blocks_dir_verified[0] = '\0';
+}
+
+/* Drop the slot pointer without closing. The caller fclose's `file`. */
+static void append_slot_release(FILE *file)
+{
+    if (!file || file != g_append_slot.file) return;
+    g_append_slot.file = NULL;
+    g_append_slot.nfile = -1;
+    g_append_slot.device = 0;
+    g_append_slot.inode = 0;
+    g_append_slot.datadir[0] = '\0';
+}
+
 void disk_block_io_set_deferred_sync(bool enabled)
 {
     pthread_mutex_lock(&g_file_cache_mutex);
+    if (!enabled)
+        append_slot_invalidate();
     g_deferred_sync = enabled;
     pthread_mutex_unlock(&g_file_cache_mutex);
 }
@@ -457,6 +513,8 @@ bool disk_block_io_sync_pending(void)
         }
     }
     g_pending_count = keep;
+    if (!all_ok)
+        append_slot_close_file();
     pthread_mutex_unlock(&g_file_cache_mutex);
     return all_ok;
 }
@@ -486,6 +544,7 @@ static void disk_block_io_close_cache_locked(void)
         g_cached_file = NULL;
         g_cached_nfile = -1;
     }
+    append_slot_invalidate();
 }
 
 void disk_block_io_close_cache(void)
@@ -616,6 +675,52 @@ static bool ensure_append_block_pos(struct disk_block_pos *pos,
         choose_append_block_pos(pos, block_size, datadir, g_deferred_sync);
 }
 
+/* fstat the cached append FILE* and refuse it unless it is still the same
+ * lone regular file. On refusal the slot is closed and the caller opens. */
+static bool append_slot_identity(FILE *file, struct stat *opened,
+                                 unsigned long *links)
+{
+    struct platform_file_metadata id = {0};
+    if (platform_file_metadata_read_fd(fileno(file), &id) !=
+            PLATFORM_FILE_METADATA_OK ||
+        id.device != g_append_slot.device || id.inode != g_append_slot.inode ||
+        id.links != 1 || id.size > UINT32_MAX)
+        return false;
+    memset(opened, 0, sizeof(*opened));
+    opened->st_mode = S_IFREG;
+    opened->st_size = (off_t)id.size;
+    *links = 1;
+    return true;
+}
+
+/* Reuse the deferred append FILE* when this datadir still names it and the
+ * next record fits in the same blk file. Caller holds g_file_cache_mutex. */
+static bool append_pos_from_slot(struct disk_block_pos *pos, uint32_t block_size,
+                                 const char *datadir, struct stat *opened,
+                                 unsigned long *links)
+{
+    FILE *file = g_append_slot.file;
+    uint64_t end = 0;
+    if (!g_deferred_sync || !file) return false;
+    if (strcmp(g_append_slot.datadir, datadir) != 0) {
+        append_slot_close_file();
+        return false;
+    }
+    if (!append_slot_identity(file, opened, links)) {
+        append_slot_close_file();
+        return false;
+    }
+    end = (uint64_t)opened->st_size;
+    if (end + (uint64_t)block_size + 8u > 0x8000000u ||
+        fseek(file, (long)end, SEEK_SET) != 0) {
+        append_slot_close_file();
+        return false;
+    }
+    pos->nFile = g_append_slot.nfile;
+    pos->nPos = (unsigned int)end;
+    return true;
+}
+
 /* An opened blk file is writable only as a lone regular file: a hardlinked
  * blk file may have a live foreign appender. Always fills opened_out and
  * links_out so the caller can log exactly what it refused. */
@@ -730,20 +835,45 @@ static enum block_sync_result flush_and_sync_block_file(FILE *file,
     return BLOCK_SYNC_OK;
 }
 
+/* Remember a deferred append FILE* after a successful flush. The caller
+ * fclose's on refusal so a file that fails the identity check is not cached. */
+static bool append_slot_adopt(FILE *file, const char *datadir, int nfile)
+{
+    struct platform_file_metadata id = {0};
+    size_t n = datadir ? strlen(datadir) : 0;
+    if (!file || n == 0 || n >= sizeof(g_append_slot.datadir)) return false;
+    if (platform_file_metadata_read_fd(fileno(file), &id) !=
+            PLATFORM_FILE_METADATA_OK || id.links != 1)
+        return false;
+    g_append_slot.file = file;
+    g_append_slot.nfile = nfile;
+    g_append_slot.device = id.device;
+    g_append_slot.inode = id.inode;
+    memcpy(g_append_slot.datadir, datadir, n + 1);
+    return true;
+}
+
 /* Only record position AFTER data is confirmed on disk.
- * If we crash before this, caller retries from scratch — safe. */
+ * If we crash before this, caller retries from scratch — safe.
+ * Deferred appends keep the FILE* open; every other write closes it. */
 static void finish_block_write(struct disk_block_pos *pos, long data_pos,
                                const char *datadir, struct byte_stream *s,
                                FILE *file, bool append_allocated)
 {
     pos->nPos = (unsigned int)data_pos;
-    if (append_allocated && g_deferred_sync)
+    if (append_allocated && g_deferred_sync) {
         append_hint_record(datadir, pos->nFile,
                            (uint64_t)data_pos + (uint64_t)s->size);
-    else
+        if (g_append_slot.file != file) {
+            append_slot_close_file();
+            if (!append_slot_adopt(file, datadir, pos->nFile))
+                fclose(file);
+        }
+    } else {
         append_hint_invalidate();
-
-    fclose(file);
+        append_slot_release(file);
+        fclose(file);
+    }
     pthread_mutex_unlock(&g_file_cache_mutex);
     stream_free(s);
 }
@@ -753,6 +883,7 @@ static void finish_block_write(struct disk_block_pos *pos, long data_pos,
 static void rollback_block_tail(FILE *file, long start, int64_t original_size)
 {
     append_hint_invalidate();
+    append_slot_release(file);
     int fd = dup(fileno(file));
     (void)fflush(file);
     (void)fclose(file); /* no buffered bytes can be emitted after truncation */
@@ -784,29 +915,36 @@ static bool write_block_stream(struct byte_stream *s, struct disk_block_pos *pos
      * stale cached FILE* handle. */
     pthread_mutex_lock(&g_file_cache_mutex);
     bool append_allocated = pos->nFile < 0;
-    if (!ensure_append_block_pos(pos, nSize, datadir, append_allocated)) {
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: append position allocation failed");
-    }
-
-    FILE *file = open_block_file(datadir, pos, false);
-    if (!file) {
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: open_block_file failed for file=%d", pos->nFile);
-    }
-
     struct stat opened = {0};
     unsigned long opened_links = 0;
-    if (!opened_blk_file_is_safe(file, datadir, pos, &opened, &opened_links)) {
-        fclose(file);
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io",
-                 "write_block: refusing unsafe file=%d regular=%d nlink=%lu",
-                 pos->nFile, S_ISREG(opened.st_mode),
-                 opened_links);
+    FILE *file = NULL;
+    if (append_allocated &&
+        append_pos_from_slot(pos, nSize, datadir, &opened, &opened_links)) {
+        drop_cached_handle_for_write(pos, "blk");
+        file = g_append_slot.file;
+    }
+    if (!file) {
+        if (!ensure_append_block_pos(pos, nSize, datadir, append_allocated)) {
+            pthread_mutex_unlock(&g_file_cache_mutex);
+            stream_free(s);
+            LOG_FAIL("disk_block_io", "write_block: append position allocation failed");
+        }
+        append_slot_close_file();
+        file = open_block_file(datadir, pos, false);
+        if (!file) {
+            pthread_mutex_unlock(&g_file_cache_mutex);
+            stream_free(s);
+            LOG_FAIL("disk_block_io", "write_block: open_block_file failed for file=%d", pos->nFile);
+        }
+        if (!opened_blk_file_is_safe(file, datadir, pos, &opened, &opened_links)) {
+            fclose(file);
+            pthread_mutex_unlock(&g_file_cache_mutex);
+            stream_free(s);
+            LOG_FAIL("disk_block_io",
+                     "write_block: refusing unsafe file=%d regular=%d nlink=%lu",
+                     pos->nFile, S_ISREG(opened.st_mode),
+                     opened_links);
+        }
     }
 
     long start = ftell(file);
@@ -971,12 +1109,12 @@ ssize_t disk_block_pread(const char *datadir, const struct disk_block_pos *pos,
  * pthread_key destructor closes the fd when the owning thread exits.
  *
  * The cache is OPT-IN, scoped by disk_block_io_read_fd_cache_enter()/exit()
- * around the reducer's forward-fold drain. There blk*.dat files are strictly
- * append-only and never unlinked/recreated (body_fetch already wrote them; no
- * writer runs on the drive thread during the read loop), so a path-keyed fd is
- * safe. Outside that scope every reader (import, tests that rewrite a blk path,
- * bg_validation, RPC) keeps the stateless open/close so a replaced file at a
- * reused path can never be read through a stale fd. */
+ * around the reducer's forward-fold drain and the background validator's
+ * forward walk. There blk*.dat files are append-only. The validator exits the
+ * cache before a body-repair wait, because that wait can replace a blk file.
+ * Outside that scope every reader (import, tests that rewrite a blk path,
+ * RPC) keeps the stateless open/close so a replaced file at a reused path
+ * can never be read through a stale fd. */
 struct read_fd_cache {
     int  fd;
     char path[4096];
@@ -1135,6 +1273,53 @@ static int open_block_pread_fd(const char *datadir,
     return fd;
 }
 
+/* Magic + size check shared with disk_block_locate_payload, plus the bound
+ * that the whole record is already in the speculative read. */
+static bool disk_block_fast_frame(const unsigned char *buf, int64_t nread,
+                                  uint32_t *block_size)
+{
+    uint32_t sz = 0;
+    if (nread < 8) return false;
+    memcpy(&sz, buf + 4, 4);
+    if (!block_file_magic_matches(buf, block_file_profile_magic()) || sz == 0 ||
+        sz > 2000000u || 8u + (size_t)sz > (size_t)nread)
+        return false;
+    *block_size = sz;
+    return true;
+}
+
+/* The headers chaos test fails the "read_block_pread_buf" allocation. A
+ * stack hit must not hide that fault: peek without consuming it and let the
+ * malloc path run. Production leaves the hook clear. */
+static bool disk_block_pread_alloc_fault_armed(void)
+{
+    const char *armed = zcl_alloc_fault_armed_label();
+    return armed && strcmp(armed, "read_block_pread_buf") == 0;
+}
+
+/* Deserialize a record that arrived in one pread. Closes a caller-owned fd
+ * when the frame is accepted. Returns false so the caller uses the malloc path. */
+static bool disk_block_read_fast_buf(int fd, bool fd_cached, struct block *b,
+                                    const unsigned char *fast_buf, int64_t nread,
+                                    int64_t read_started, uint64_t *read_us_out,
+                                    uint64_t *parse_us_out, bool *ok)
+{
+    uint32_t block_size = 0;
+    struct byte_stream stream;
+    int64_t parse_started = 0;
+    if (!disk_block_fast_frame(fast_buf, nread, &block_size)) return false;
+    if (!fd_cached) close(fd);
+    if (read_us_out)
+        *read_us_out = (uint64_t)(platform_time_monotonic_us() - read_started);
+    parse_started = platform_time_monotonic_us();
+    stream_init_from_data(&stream, fast_buf + 8, block_size);
+    *ok = block_deserialize(b, &stream);
+    stream_free(&stream);
+    if (parse_us_out)
+        *parse_us_out = (uint64_t)(platform_time_monotonic_us() - parse_started);
+    return true;
+}
+
 bool read_block_from_disk_pread_profiled(struct block *b,
                                          const struct disk_block_pos *pos,
                                          const char *datadir,
@@ -1148,6 +1333,19 @@ bool read_block_from_disk_pread_profiled(struct block *b,
     bool fd_cached = false;
     int fd = open_block_pread_fd(datadir, pos, &fd_cached);
     if (fd < 0) return false;
+
+    /* One pread of the frame plus up to 65528 payload bytes. Larger blocks,
+     * short reads, and a frame that sits AT pos fall through to locate+malloc. */
+    if (pos->nPos >= 8 && !disk_block_pread_alloc_fault_armed()) {
+        unsigned char fast_buf[65536];
+        int64_t nread = platform_positioned_read(fd, fast_buf, sizeof(fast_buf),
+                                                (uint64_t)pos->nPos - 8u);
+        bool fast_ok = false;
+        if (disk_block_read_fast_buf(fd, fd_cached, b, fast_buf, nread,
+                                     read_started, read_us_out, parse_us_out,
+                                     &fast_ok))
+            return fast_ok;
+    }
 
     uint32_t payload_pos = pos->nPos;
     size_t bufsize = 2000000u;

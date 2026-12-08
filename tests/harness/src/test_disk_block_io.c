@@ -9,7 +9,9 @@
 #include "primitives/transaction_v6_decode.h"
 #include "chain/chainparams.h"
 #include "primitives/block.h"
+#include "script/script.h"
 #include "core/serialize.h"
+#include "platform/time_compat.h"
 #include "config/boot_internal.h"
 #include "services/block_index_loader.h"
 #include "services/chain_restore_disk_repair.h"
@@ -22,6 +24,7 @@
 #include <unistd.h>
 
 #if !defined(_WIN32)
+#include <dirent.h>
 /* Only this thread's exact fixture path and first rb+ open fail. */
 static _Thread_local const char *dbio_fault_path;
 static _Thread_local int dbio_open_error, dbio_open_hits;
@@ -1725,6 +1728,331 @@ static int test_s290_torn_tail(void)
     return ok ? 0 : 1;
 }
 
+/* Seven max-size scripts: serialized payload is past the 64 KB stack read. */
+static bool build_wide_block(struct block *b, uint32_t ntime)
+{
+    unsigned char pad[MAX_SCRIPT_SIZE];
+    int i;
+    block_init(b);
+    b->header.nVersion = 4;
+    b->header.nTime = ntime;
+    b->header.nBits = 0x2000ffff;
+    b->num_vtx = 1;
+    b->vtx = calloc(1, sizeof(struct transaction)); // raw-alloc-ok:test-fixture
+    if (!b->vtx) return false;
+    transaction_init(&b->vtx[0]);
+    if (!transaction_alloc(&b->vtx[0], 1, 7)) {
+        block_free(b);
+        block_init(b);
+        return false;
+    }
+    b->vtx[0].vin[0].sequence = 0xffffffff;
+    memset(pad, 0x51, sizeof(pad));
+    for (i = 0; i < 7; i++) {
+        pad[0] = (unsigned char)i;
+        b->vtx[0].vout[i].value = 10 * COIN;
+        script_set(&b->vtx[0].vout[i].script_pub_key, pad, sizeof(pad));
+    }
+    return true;
+}
+
+static bool read_ntime(const char *dir, const struct disk_block_pos *pos,
+                       uint32_t ntime)
+{
+    struct block b;
+    bool ok;
+    block_init(&b);
+    ok = read_block_from_disk_pread(&b, pos, dir) && b.header.nTime == ntime;
+    block_free(&b);
+    return ok;
+}
+
+static bool recreate_empty(const char *path)
+{
+    FILE *f;
+    if (unlink(path) != 0) return false;
+    f = fopen(path, "wb");
+    if (!f) return false;
+    return fclose(f) == 0;
+}
+
+/* Three small records (single-pread path) and one wide record (malloc path). */
+static bool write_mix(const char *dir, bool deferred, struct disk_block_pos pos[4])
+{
+    struct block wide;
+    bool ok = true;
+    int i;
+    if (deferred) disk_block_io_set_deferred_sync(true);
+    for (i = 0; i < 3 && ok; i++) {
+        disk_block_pos_init(&pos[i]);
+        ok = write_test_block(dir, &pos[i], 5100u + (uint32_t)i);
+    }
+    block_init(&wide);
+    if (ok) ok = build_wide_block(&wide, 5999);
+    if (ok) {
+        disk_block_pos_init(&pos[3]);
+        ok = write_block_to_disk(&wide, &pos[3], dir, TEST_MSG_START);
+    }
+    block_free(&wide);
+    if (deferred) {
+        ok = disk_block_io_sync_pending() && ok;
+        disk_block_io_set_deferred_sync(false);
+    }
+    return ok;
+}
+
+static bool read_mix(const char *dir, const struct disk_block_pos pos[4])
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        if (!read_ntime(dir, &pos[i], 5100u + (uint32_t)i)) return false;
+    return read_ntime(dir, &pos[3], 5999);
+}
+
+static int test_deferred_fast_read_bytes(void)
+{
+    int failures = 0;
+    char imm[256], def[256], path_imm[512], path_def[512];
+    struct disk_block_pos pi[4], pd[4];
+    struct disk_block_pos file0 = {.nFile = 0, .nPos = 0};
+    unsigned char *bi = NULL, *bd = NULL;
+    long ni = -1, nd = -1;
+    make_deferred_sync_dirs(imm, sizeof(imm), def, sizeof(def));
+
+    TEST("deferred append cache: small and wide blocks match immediate bytes") {
+        if (!write_mix(imm, false, pi) || !write_mix(def, true, pd) ||
+            !read_mix(def, pd) || !read_mix(imm, pi)) {
+            printf("FAIL (write or readback)\n");
+            failures++; goto _test_next;
+        }
+        get_block_pos_filename(path_imm, sizeof(path_imm), imm, &file0, "blk");
+        get_block_pos_filename(path_def, sizeof(path_def), def, &file0, "blk");
+        ni = slurp_file(path_imm, &bi);
+        nd = slurp_file(path_def, &bd);
+        if (!slurped_files_identical(ni, nd, bi, bd) || nd <= 65536) {
+            printf("FAIL (bytes imm=%ld def=%ld)\n", ni, nd);
+            failures++; goto _test_next;
+        }
+        printf("OK\n");
+    }
+_test_next:
+    free(bi);
+    free(bd);
+    disk_block_io_set_deferred_sync(false);
+    disk_block_io_close_cache();
+    cleanup_test_dir(imm);
+    cleanup_test_dir(def);
+    return failures;
+}
+
+static bool cache_drop_sequence(const char *dir_a, const char *dir_b)
+{
+    struct disk_block_pos a, b, again;
+    char path[512];
+    disk_block_io_set_deferred_sync(true);
+    disk_block_pos_init(&a);
+    disk_block_pos_init(&b);
+    if (!write_test_block(dir_a, &a, 6101) || !write_test_block(dir_b, &b, 6102))
+        return false;
+    if (!read_ntime(dir_a, &a, 6101) || !read_ntime(dir_b, &b, 6102))
+        return false;
+    disk_block_io_close_cache();
+    if (!get_block_pos_filename(path, sizeof(path), dir_a, &a, "blk") ||
+        !recreate_empty(path))
+        return false;
+    disk_block_pos_init(&again);
+    if (!write_test_block(dir_a, &again, 6103) || !read_ntime(dir_a, &again, 6103))
+        return false;
+    disk_block_io_set_deferred_sync(false);
+    if (!recreate_empty(path)) return false;
+    disk_block_io_set_deferred_sync(true);
+    disk_block_pos_init(&again);
+    if (!write_test_block(dir_a, &again, 6104) || !read_ntime(dir_a, &again, 6104))
+        return false;
+    disk_block_io_set_deferred_sync(false);
+    return true;
+}
+
+static bool deferred_rollback_then_write(const char *dir)
+{
+    struct disk_block_pos pos;
+    char path[512];
+    struct stat before, after;
+    bool refused;
+    disk_block_io_set_deferred_sync(true);
+    disk_block_pos_init(&pos);
+    if (!write_test_block(dir, &pos, 6201)) return false;
+    if (!get_block_pos_filename(path, sizeof(path), dir, &pos, "blk")) return false;
+    if (stat(path, &before) != 0) return false;
+    disk_block_pos_init(&pos);
+    disk_block_io_test_set_partial_write(true);
+    refused = !write_test_block(dir, &pos, 6202);
+    disk_block_io_test_set_partial_write(false);
+    if (!refused || stat(path, &after) != 0 || before.st_size != after.st_size)
+        return false;
+    disk_block_pos_init(&pos);
+    if (!write_test_block(dir, &pos, 6203)) return false;
+    disk_block_io_set_deferred_sync(false);
+    return read_ntime(dir, &pos, 6203);
+}
+
+#if !defined(_WIN32)
+/* Open descriptors whose target path contains `needle`. -1 if /proc is unreadable. */
+static int count_fds_named(const char *needle)
+{
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *ent;
+    int n = 0;
+    if (!d) return -1;
+    while ((ent = readdir(d)) != NULL) {
+        char linkpath[64], target[4096];
+        ssize_t got;
+        if (ent->d_name[0] == '.') continue;
+        snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%s", ent->d_name);
+        got = readlink(linkpath, target, sizeof(target) - 1);
+        if (got < 0) continue;
+        target[got] = '\0';
+        if (strstr(target, needle)) n++;
+    }
+    closedir(d);
+    return n;
+}
+#endif
+
+static bool rotation_closes_cached_file(const char *dir)
+{
+#if defined(_WIN32)
+    (void)dir;
+    return true;
+#else
+    struct disk_block_pos first, second;
+    char path[512], alias[512];
+    disk_block_io_set_deferred_sync(true);
+    disk_block_pos_init(&first);
+    if (!write_test_block(dir, &first, 6301)) return false;
+    if (!get_block_pos_filename(path, sizeof(path), dir, &first, "blk"))
+        return false;
+    snprintf(alias, sizeof(alias), "%s/alias.dat", dir);
+    if (link(path, alias) != 0) return false;
+    disk_block_pos_init(&second);
+    if (!write_test_block(dir, &second, 6302) || second.nFile != first.nFile + 1)
+        return false;
+    /* The old blk file's append FILE* is closed; only the rotated file stays open. */
+    if (count_fds_named(path) != 0) return false;
+    if (!recreate_empty(path)) return false;
+    disk_block_io_set_deferred_sync(false);
+    return read_ntime(dir, &second, 6302);
+#endif
+}
+
+static void make_tagged_test_dir(char *buf, size_t len, const char *tag)
+{
+    char blocks[512];
+    snprintf(buf, len, "./test-tmp/%d_disk_io_%s", (int)getpid(), tag);
+#if defined(_WIN32)
+    (void)mkdir("./test-tmp");
+    (void)mkdir(buf);
+    snprintf(blocks, sizeof(blocks), "%s/blocks", buf);
+    (void)mkdir(blocks);
+#else
+    (void)mkdir("./test-tmp", 0755);
+    (void)mkdir(buf, 0755);
+    snprintf(blocks, sizeof(blocks), "%s/blocks", buf);
+    (void)mkdir(blocks, 0755);
+#endif
+}
+
+static int test_append_cache_invalidation(void)
+{
+    int failures = 0;
+    char dir_a[256], dir_b[256], dir_c[256], dir_d[256];
+    make_deferred_sync_dirs(dir_a, sizeof(dir_a), dir_b, sizeof(dir_b));
+    make_tagged_test_dir(dir_c, sizeof(dir_c), "roll");
+    make_tagged_test_dir(dir_d, sizeof(dir_d), "rot");
+
+    TEST("deferred append cache closes on switch, rollback, rotation, and off") {
+        if (!cache_drop_sequence(dir_a, dir_b) ||
+            !deferred_rollback_then_write(dir_c) ||
+            !rotation_closes_cached_file(dir_d)) {
+            printf("FAIL (cached append FILE* stayed live or wrote stale bytes)\n");
+            failures++; goto _test_next;
+        }
+        printf("OK\n");
+    }
+_test_next:
+    disk_block_io_test_set_partial_write(false);
+    (void)disk_block_io_sync_pending();
+    disk_block_io_set_deferred_sync(false);
+    disk_block_io_close_cache();
+    cleanup_test_dir(dir_a);
+    cleanup_test_dir(dir_b);
+    cleanup_test_dir(dir_c);
+    cleanup_test_dir(dir_d);
+    return failures;
+}
+
+#define FAST_BENCH_BLOCKS 5000
+
+static bool bench_write_blocks(const char *dir, struct disk_block_pos *pos,
+                               struct block *b)
+{
+    int i;
+    for (i = 0; i < FAST_BENCH_BLOCKS; i++) {
+        b->header.nTime = 700000u + (uint32_t)i;
+        disk_block_pos_init(&pos[i]);
+        if (!write_block_to_disk(b, &pos[i], dir, TEST_MSG_START)) return false;
+    }
+    return true;
+}
+
+static bool bench_read_blocks(const char *dir, const struct disk_block_pos *pos)
+{
+    int i;
+    for (i = 0; i < FAST_BENCH_BLOCKS; i++)
+        if (!read_ntime(dir, &pos[i], 700000u + (uint32_t)i)) return false;
+    return true;
+}
+
+static int test_fastpath_bench(void)
+{
+    int failures = 0;
+    char dir[256];
+    struct disk_block_pos *pos = NULL;
+    struct block b;
+    bool built = false;
+    make_test_dir(dir, sizeof(dir));
+
+    TEST("deferred append + single-pread readback: 5000 blocks") {
+        int64_t t0, ms;
+        pos = calloc((size_t)FAST_BENCH_BLOCKS, sizeof(*pos)); // raw-alloc-ok:test-fixture
+        if (!pos) {
+            printf("FAIL (alloc)\n");
+            failures++; goto _test_next;
+        }
+        build_test_block(&b, 0);
+        built = true;
+        disk_block_io_set_deferred_sync(true);
+        disk_block_io_read_fd_cache_enter();
+        t0 = platform_time_monotonic_us();
+        if (!bench_write_blocks(dir, pos, &b) || !disk_block_io_sync_pending() ||
+            !bench_read_blocks(dir, pos)) {
+            printf("FAIL (write or readback)\n");
+            failures++; goto _test_next;
+        }
+        ms = (platform_time_monotonic_us() - t0) / 1000;
+        printf("OK (%lld ms write+sync+readback)\n", (long long)ms);
+    }
+_test_next:
+    disk_block_io_read_fd_cache_exit();
+    (void)disk_block_io_sync_pending();
+    disk_block_io_set_deferred_sync(false);
+    disk_block_io_close_cache();
+    if (built) block_free(&b);
+    free(pos);
+    cleanup_test_dir(dir);
+    return failures;
+}
+
 int test_disk_block_io(void)
 {
     printf("\n=== disk_block_io (pread thread safety) ===\n");
@@ -1760,6 +2088,9 @@ int test_disk_block_io(void)
     failures += test_append_quarantines_hardlinked_tail();
     failures += test_explicit_write_refuses_hardlinked_file();
     failures += test_deferred_sync_byte_identical();
+    failures += test_deferred_fast_read_bytes();
+    failures += test_append_cache_invalidation();
+    failures += test_fastpath_bench();
     failures += test_scoped_read_fd_cache();
     const unsigned char test_magic[4] = {0xfa, 0x1a, 0xf9, 0xbf};
     const unsigned char regtest_magic[4] = {0xaa, 0xe8, 0x3f, 0x5f};
