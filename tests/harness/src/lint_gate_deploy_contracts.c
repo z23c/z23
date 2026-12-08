@@ -709,7 +709,7 @@ int t_agent_fast_ci_contract(void)
         ASSERT(strstr(buf, "BUILD_MUTATION") != NULL);
         ASSERT(strstr(buf, "BUILD_COMPILER_ID") != NULL);
         ASSERT(strstr(buf, "compile-epoch-object.sh") != NULL);
-        ASSERT(strstr(buf, "publish-build-alias$(ZCL_HOST_EXEEXT)") != NULL);
+        ASSERT(strstr(buf, "publish-build-alias$(ZCL_BUILD_EXEEXT)") != NULL);
         ASSERT(strstr(buf, "check-build-epoch-integrity: $(LINTC_TOOL)") != NULL);
         ASSERT(strstr(buf, "COV_CFLAGS = $(filter-out -flto -flto=%")
                != NULL);

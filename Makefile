@@ -164,6 +164,8 @@ ZCL_OBJCOPY := $(ZCL_ANDROID_BIN)/llvm-objcopy
 ZCL_STRIP_TOOL := $(ZCL_ANDROID_BIN)/llvm-strip
 endif
 
+ZCL_BUILD_WINDOWS := $(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),1,)
+ZCL_BUILD_EXEEXT := $(if $(ZCL_BUILD_WINDOWS),.exe,)
 ZCL_HOST_WINDOWS := $(if $(filter MINGW% MSYS%,$(ZCL_HOST_OS)),1,)
 ifneq ($(ZCL_HOST_WINDOWS),)
 # A native Windows build uses the MSYS2 gcc, unchanged. A CROSS build cannot:
@@ -2205,7 +2207,7 @@ NODE_C23_LIBS = $(NODE_SECP_ARCHIVE) $(ZCL_VENDOR_LIB)/libsqlite3.a \
 # re-verifies the exact source record after compiling.
 BUILD_EPOCH_KEY_TOOL = tools/dev/build-epoch-key.sh
 BUILD_EPOCH_OBJECT_TOOL = tools/dev/compile-epoch-object.sh
-BUILD_EPOCH_PUBLISH_BIN = $(BIN_DIR)/publish-build-alias$(ZCL_HOST_EXEEXT)
+BUILD_EPOCH_PUBLISH_BIN = $(BIN_DIR)/publish-build-alias$(ZCL_BUILD_EXEEXT)
 BUILD_EPOCH_PUBLISH_TOOL = $(BUILD_EPOCH_PUBLISH_BIN)
 BUILD_EPOCH_SESSION_TOOL = tools/dev/build-epoch-session.sh
 LINK_INPUTS_BIN = $(BIN_DIR)/link-inputs$(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),.exe,)
@@ -2252,13 +2254,13 @@ endif
 # side; every other caller blocks. The tool is host cc and its own recipe
 # is not wrapped in this lock, or the first locked build would deadlock.
 # See tools/dev/checkout_lock.c.
-BUILD_EPOCH_LOCK_WAIT_BIN = $(BIN_DIR)/build-epoch-lock-wait$(ZCL_HOST_EXEEXT)
-CHECKOUT_LOCK_BIN = $(BIN_DIR)/checkout-lock$(ZCL_HOST_EXEEXT)
+BUILD_EPOCH_LOCK_WAIT_BIN = $(BIN_DIR)/build-epoch-lock-wait$(ZCL_BUILD_EXEEXT)
+CHECKOUT_LOCK_BIN = $(BIN_DIR)/checkout-lock$(ZCL_BUILD_EXEEXT)
 # The recipe execs the tool in this checkout, not $(BIN_DIR). A `make -n`
 # dry run still executes a recipe that contains $(MAKE), and it does not
 # build this prerequisite first. The depfile probe points BIN_DIR at an
 # empty scratch and would otherwise fail to find the tool.
-CHECKOUT_LOCK_TOOL = $(Z23_MAKEFILE_DIR)/build/bin/checkout-lock$(ZCL_HOST_EXEEXT)
+CHECKOUT_LOCK_TOOL = $(Z23_MAKEFILE_DIR)/build/bin/checkout-lock$(ZCL_BUILD_EXEEXT)
 CHECKOUT_LOCK = $(BUILD_DIR)/.checkout.lock
 CHECKOUT_LOCK_MODE = $(if $(filter 1,$(ZCL_DEV_WATCH_LANE)),watcher,foreground)
 test-parallel-active test-parallel-fast-active test-parallel \
@@ -6031,7 +6033,7 @@ check-package-capabilities: $(BIN_DIR)/z23-lint
 check-package-anatomy: $(LINTC_TOOL) $(BIN_DIR)/z23_bounded_run
 	@./build/bin/z23-lint check-package-anatomy --selftest
 	@./build/bin/z23-lint check-package-anatomy
-ifeq ($(ZCL_HOST_WINDOWS),1)
+ifeq ($(ZCL_BUILD_WINDOWS),1)
 Z23_BOUNDED_RUN_PLATFORM_FLAGS = -D_WIN32_WINNT=0x0A00 \
 	-DWIN32_LEAN_AND_MEAN -municode
 else
@@ -6040,7 +6042,7 @@ endif
 $(BIN_DIR)/z23_bounded_run: tools/dev/z23_bounded_run.c tools/dev/windows_tool_argv.h \
 		platform/modules/base/src/safe_alloc.c
 	@mkdir -p $(dir $@)
-	$(if $(ZCL_HOST_WINDOWS),$(or $(HOST_CC),cc),$(CC)) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
+	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/base/include \
 	    $(Z23_BOUNDED_RUN_PLATFORM_FLAGS) -o $@ $(filter %.c,$^)
 

@@ -59,7 +59,7 @@ int64_t ms_monotonic_ms(void)
     return clock_now_monotonic_ns() / 1000000;
 }
 
-bool muse_session_command_id(char out[MUSE_COMMAND_ID_MAX])
+static bool muse_session_command_id_arm(char out[MUSE_COMMAND_ID_MAX])
 {
     uint8_t rnd[10];
     /* The platform wall seam reports a failed CLOCK_REALTIME read as 0
@@ -359,17 +359,17 @@ bool ms_send_raw(struct muse_session *s, const char *frame)
         ms_write_all(s, "\n", 1);
 }
 
-const char *muse_session_last_error(const struct muse_session *s)
+static const char *muse_session_last_error_arm(const struct muse_session *s)
 {
     return s ? s->err : "no session";
 }
 
-const char *muse_session_last_kind(const struct muse_session *s)
+static const char *muse_session_last_kind_arm(const struct muse_session *s)
 {
     return s ? s->kind : "internal";
 }
 
-bool muse_session_last_retryable(const struct muse_session *s)
+static bool muse_session_last_retryable_arm(const struct muse_session *s)
 {
     return s ? s->retryable : false;
 }
@@ -979,7 +979,7 @@ static bool ms_start_set_model(struct muse_session *s,
     return ok;
 }
 
-int muse_session_start(struct muse_session *s, const char *command_id,
+static int muse_session_start_arm(struct muse_session *s, const char *command_id,
     const char *workspace_root, const struct muse_session_policy *policy,
     char session_id[MUSE_SESSION_ID_MAX],
     char provider_out[64], char model_out[128])
@@ -1026,7 +1026,7 @@ static char *ms_turn_params(struct muse_session *s, const char *command_id,
     return ms_render_params(s, &params, ok);
 }
 
-int muse_session_turn(struct muse_session *s, const char *command_id,
+static int muse_session_turn_arm(struct muse_session *s, const char *command_id,
     const char *session_id, const char *prompt,
     char turn_id[MUSE_TURN_ID_MAX])
 {
@@ -1059,14 +1059,7 @@ int muse_session_turn(struct muse_session *s, const char *command_id,
 }
 
 
-void muse_turn_outcome_free(struct muse_turn_outcome *out)
-{
-    if (!out) return;
-    free(out->text);
-    out->text = NULL;
-}
-
-pid_t muse_session_host_pid(const struct muse_session *s)
+static pid_t muse_session_host_pid_arm(const struct muse_session *s)
 {
     return s ? s->child : -1;
 }
@@ -1074,6 +1067,7 @@ pid_t muse_session_host_pid(const struct muse_session *s)
 #else
 
 #include <stdio.h>
+#include <stdlib.h>
 
 struct muse_session *muse_session_open(const char *serve_argv0,
     const struct muse_session_limits *limits, char err[MUSE_ERROR_MAX])
@@ -1091,10 +1085,115 @@ static void muse_session_close_arm(struct muse_session *s)
     (void)s;
 }
 
+static const char *muse_session_last_error_arm(const struct muse_session *s)
+{
+    (void)s;
+    return "muse session refused: no Windows host transport";
+}
+
+static const char *muse_session_last_kind_arm(const struct muse_session *s)
+{
+    (void)s;
+    return "unsupported";
+}
+
+static bool muse_session_last_retryable_arm(const struct muse_session *s)
+{
+    (void)s;
+    return false;
+}
+
+static bool muse_session_command_id_arm(char out[MUSE_COMMAND_ID_MAX])
+{
+    (void)out;
+    return false;
+}
+
+static int muse_session_start_arm(struct muse_session *s, const char *command_id,
+    const char *workspace_root, const struct muse_session_policy *policy,
+    char session_id[MUSE_SESSION_ID_MAX],
+    char provider_out[64], char model_out[128])
+{
+    (void)s;
+    (void)command_id;
+    (void)workspace_root;
+    (void)policy;
+    (void)session_id;
+    (void)provider_out;
+    (void)model_out;
+    return -1;
+}
+
+static int muse_session_turn_arm(struct muse_session *s, const char *command_id,
+    const char *session_id, const char *prompt,
+    char turn_id[MUSE_TURN_ID_MAX])
+{
+    (void)s;
+    (void)command_id;
+    (void)session_id;
+    (void)prompt;
+    (void)turn_id;
+    return -1;
+}
+
+static pid_t muse_session_host_pid_arm(const struct muse_session *s)
+{
+    (void)s;
+    return (pid_t)-1;
+}
+
 #endif /* !_WIN32 */
 
-/* One public definition; each platform arm above supplies the body. */
+/* One public definition per symbol; each platform arm above supplies the body. */
 void muse_session_close(struct muse_session *s)
 {
     muse_session_close_arm(s);
+}
+
+const char *muse_session_last_error(const struct muse_session *s)
+{
+    return muse_session_last_error_arm(s);
+}
+
+const char *muse_session_last_kind(const struct muse_session *s)
+{
+    return muse_session_last_kind_arm(s);
+}
+
+bool muse_session_last_retryable(const struct muse_session *s)
+{
+    return muse_session_last_retryable_arm(s);
+}
+
+bool muse_session_command_id(char out[MUSE_COMMAND_ID_MAX])
+{
+    return muse_session_command_id_arm(out);
+}
+
+int muse_session_start(struct muse_session *s, const char *command_id,
+    const char *workspace_root, const struct muse_session_policy *policy,
+    char session_id[MUSE_SESSION_ID_MAX],
+    char provider_out[64], char model_out[128])
+{
+    return muse_session_start_arm(s, command_id, workspace_root, policy,
+                                  session_id, provider_out, model_out);
+}
+
+int muse_session_turn(struct muse_session *s, const char *command_id,
+    const char *session_id, const char *prompt,
+    char turn_id[MUSE_TURN_ID_MAX])
+{
+    return muse_session_turn_arm(s, command_id, session_id, prompt, turn_id);
+}
+
+void muse_turn_outcome_free(struct muse_turn_outcome *out)
+{
+    if (!out) return;
+    free(out->text);
+    out->text = NULL;
+}
+
+pid_t muse_session_host_pid(const struct muse_session *s)
+{
+    return muse_session_host_pid_arm(s);
 }

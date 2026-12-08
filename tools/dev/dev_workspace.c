@@ -1753,9 +1753,11 @@ enum zcl_devloop_state_lookup zcl_devloop_cycle_state_read(
     return cycle_state_read_finish(result, epoch, epoch_out, why, why_len);
 }
 
+#if !defined(_WIN32)
 /* Set only around wait_after's reads: a waiter must never queue behind a
  * sealer that holds the cycle lock across journal fsyncs. */
 static _Thread_local bool g_read_after_try_lock;
+#endif
 
 #if !defined(_WIN32)
 static int cycle_lock_try_shared(int dirfd, bool *busy)
@@ -2273,11 +2275,15 @@ static enum zcl_devloop_state_lookup cycle_state_try_read_after(
     const char *repo_root, int64_t after_epoch, char *out, size_t out_len,
     size_t *len_out, int64_t *epoch_out, char *why, size_t why_len)
 {
+#if !defined(_WIN32)
     g_read_after_try_lock = true;
+#endif
     enum zcl_devloop_state_lookup result = zcl_devloop_cycle_state_read_after(
         repo_root, after_epoch, out, out_len, len_out, epoch_out, why,
         why_len);
+#if !defined(_WIN32)
     g_read_after_try_lock = false;
+#endif
     return result;
 }
 

@@ -97,7 +97,9 @@ static _Atomic bool g_integrity_pending;
 static _Atomic bool g_integrity_verified;
 static _Atomic bool g_integrity_failed;
 static int64_t g_integrity_started_ms;   /* under g_lock */
+#ifndef _WIN32
 static projection_quick_check_defer_probe_fn g_defer_probe;
+#endif
 
 /* What this open will do about integrity, decided once. */
 enum projection_integrity_plan {
@@ -408,9 +410,13 @@ void projection_store_set_quick_check_defer_probe(
     /* Taken under the open/close mutex so the probe cannot change while an
      * open is deciding; the READER runs inside projection_store_open with
      * that same mutex already held, and must not re-take it. */
+#ifndef _WIN32
     pthread_mutex_lock(&g_lock);
     g_defer_probe = fn;
     pthread_mutex_unlock(&g_lock);
+#else
+    (void)fn;
+#endif
 }
 
 /* Decide, once per open, what to do about integrity. Call with g_lock held.

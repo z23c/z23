@@ -72,11 +72,13 @@
  * lives above the split and has exactly one definition; either side absent
  * fails CLOSED. See the block above bx_recover_session for why this is the
  * whole safety argument. */
+#if !defined(_WIN32) || defined(ZCL_TESTING)
 static inline bool bx_epoch_adoptable(const uint8_t *stamped,
                                       const uint8_t *current)
 {
     return stamped && current && memcmp(stamped, current, 32) == 0;
 }
+#endif
 #if defined(_WIN32)
 /* Native Windows export/retention stays fail-closed until the snapshot writer,
  * durable installation, and pruning transaction have passed the Windows

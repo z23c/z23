@@ -636,7 +636,7 @@ static int ms_drain(struct ms_wait_state *w, char *line, int64_t deadline)
     }
 }
 
-int muse_session_wait(struct muse_session *s, const char *session_id,
+static int muse_session_wait_arm(struct muse_session *s, const char *session_id,
     const char *turn_id, const struct muse_session_policy *policy,
     struct muse_turn_outcome *out)
 {
@@ -681,7 +681,7 @@ int muse_session_wait(struct muse_session *s, const char *session_id,
     return rc;
 }
 
-int muse_session_cancel(struct muse_session *s, const char *command_id,
+static int muse_session_cancel_arm(struct muse_session *s, const char *command_id,
     const char *session_id, const char *turn_id)
 {
     if (!s || !command_id || !session_id) return -1;
@@ -714,4 +714,42 @@ int muse_session_cancel(struct muse_session *s, const char *command_id,
     return ok ? 0 : -1;
 }
 
+#else
+
+static int muse_session_wait_arm(struct muse_session *s, const char *session_id,
+    const char *turn_id, const struct muse_session_policy *policy,
+    struct muse_turn_outcome *out)
+{
+    (void)s;
+    (void)session_id;
+    (void)turn_id;
+    (void)policy;
+    (void)out;
+    return -1;
+}
+
+static int muse_session_cancel_arm(struct muse_session *s, const char *command_id,
+    const char *session_id, const char *turn_id)
+{
+    (void)s;
+    (void)command_id;
+    (void)session_id;
+    (void)turn_id;
+    return -1;
+}
+
 #endif /* !_WIN32 */
+
+/* One public definition per symbol; each platform arm above supplies the body. */
+int muse_session_wait(struct muse_session *s, const char *session_id,
+    const char *turn_id, const struct muse_session_policy *policy,
+    struct muse_turn_outcome *out)
+{
+    return muse_session_wait_arm(s, session_id, turn_id, policy, out);
+}
+
+int muse_session_cancel(struct muse_session *s, const char *command_id,
+    const char *session_id, const char *turn_id)
+{
+    return muse_session_cancel_arm(s, command_id, session_id, turn_id);
+}
