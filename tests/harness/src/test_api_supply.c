@@ -5,7 +5,141 @@
 
 #include "test/api_test_fixtures.h"
 
+size_t compute_supply(uint8_t *r, size_t max);
 size_t compute_supply_legacy(uint8_t *r, size_t max);
+
+static int supply_exact_rpc(const char *method, const char *params,
+                            char *out, size_t max)
+{
+    (void)params;
+    if (strcmp(method, "getsupplyinfo") == 0) {
+        return snprintf(
+            out, max,
+            "{\"result\":{"
+            "\"height\":3346234,"
+            "\"bestblock\":\"0000000123456789abcdef\","
+            "\"transactions\":4500000,"
+            "\"utxo_count\":1342557,"
+            "\"scheduled_subsidy_zat\":1052468906250000,"
+            "\"scheduled_subsidy_zcl\":\"10524689.06250000\","
+            "\"transparent_zat\":1047346854488661,"
+            "\"transparent_zcl\":\"10473468.54488661\","
+            "\"sprout_zat\":3600000000000,"
+            "\"sprout_zcl\":\"36000.00000000\","
+            "\"sprout_monitored\":true,"
+            "\"sapling_zat\":1481440115073,"
+            "\"sapling_zcl\":\"14814.40115073\","
+            "\"sapling_monitored\":true,"
+            "\"circulating_zat\":1052428294603734,"
+            "\"circulating_zcl\":\"10524282.94603734\","
+            "\"unclaimed_and_burned_zat\":40611646266,"
+            "\"unclaimed_and_burned_zcl\":\"406.11646266\","
+            "\"overclaimed_zat\":0,"
+            "\"overclaimed_zcl\":\"0.00000000\","
+            "\"pools_monitored\":true,"
+            "\"conservation_ok\":true,"
+            "\"equation\":\"scheduled_subsidy_zat - unclaimed_and_burned_zat == transparent_zat + sprout_zat + sapling_zat\""
+            "},\"error\":null}");
+    }
+    return -1;
+}
+
+static int supply_rpc_err_fallback(const char *method, const char *params,
+                                   char *out, size_t max)
+{
+    (void)params;
+    if (strcmp(method, "getsupplyinfo") == 0)
+        return snprintf(out, max, "{\"result\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+    if (strcmp(method, "getblockcount") == 0)
+        return snprintf(out, max, "{\"result\":100}");
+    return -1;
+}
+
+static int supply_rpc_malformed_fallback(const char *method, const char *params,
+                                         char *out, size_t max)
+{
+    (void)params;
+    if (strcmp(method, "getsupplyinfo") == 0)
+        return snprintf(out, max, "{\"result\":{\"height\":100,\"scheduled_subsidy_zat\":125000000000}}");
+    if (strcmp(method, "getblockcount") == 0)
+        return snprintf(out, max, "{\"result\":100}");
+    return -1;
+}
+
+static bool supply_expect_exact_fields(const struct json_value *root)
+{
+    bool ok = strcmp(json_get_str(json_get(root, "schema")), "zcl.supply.v1") == 0;
+    ok &= (json_get_int(json_get(root, "height")) == 3346234);
+    ok &= (json_get_int(json_get(root, "supply_zatoshi")) == 1052468906250000LL);
+    ok &= json_get_bool(json_get(root, "exact_accounting"));
+    ok &= json_get_bool(json_get(root, "conservation_ok"));
+    ok &= json_get_bool(json_get(root, "pools_monitored"));
+    ok &= (json_get_int(json_get(root, "utxo_count")) == 1342557);
+    ok &= (json_get_int(json_get(root, "transparent_zat")) == 1047346854488661LL);
+    ok &= (json_get_int(json_get(root, "circulating_zat")) == 1052428294603734LL);
+    ok &= (json_get_int(json_get(root, "unclaimed_and_burned_zat")) == 40611646266LL);
+    ok &= (strcmp(json_get_str(json_get(root, "unclaimed_and_burned_zcl")),
+                  "406.11646266") == 0);
+    ok &= (strcmp(json_get_str(json_get(root, "bestblock")),
+                  "0000000123456789abcdef") == 0);
+    return ok;
+}
+
+static int check_compute_supply_exact(void)
+{
+    int failures = 0;
+    uint8_t resp[4096];
+    printf("api: compute_supply exposes exact zatoshi conservation fields... ");
+    api_test_set_rpc_call(supply_exact_rpc);
+    size_t n = compute_supply(resp, sizeof(resp));
+    api_test_set_rpc_call(NULL);
+    const char *body = api_test_body(resp, n, sizeof(resp));
+    struct json_value root;
+    json_init(&root);
+    bool ok = n > 0 && n < sizeof(resp) && body &&
+              json_read(&root, body, strlen(body));
+    if (ok)
+        ok = supply_expect_exact_fields(&root);
+    json_free(&root);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
+    return failures;
+}
+
+static int check_compute_supply_fallback(void)
+{
+    int failures = 0;
+    uint8_t resp[4096];
+    printf("api: compute_supply falls back cleanly on RPC error or partial payload... ");
+    bool ok = true;
+    api_test_rpc_call_fn fns[2] = {
+        supply_rpc_err_fallback,
+        supply_rpc_malformed_fallback,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        api_test_set_rpc_call(fns[i]);
+        size_t n = compute_supply(resp, sizeof(resp));
+        api_test_set_rpc_call(NULL);
+        const char *body = api_test_body(resp, n, sizeof(resp));
+        struct json_value root;
+        json_init(&root);
+        bool parsed = n > 0 && body && json_read(&root, body, strlen(body));
+        ok &= parsed;
+        if (parsed) {
+            ok &= (strcmp(json_get_str(json_get(&root, "schema")), "zcl.supply.v1") == 0);
+            ok &= (json_get_int(json_get(&root, "height")) == 100);
+            ok &= (json_get_int(json_get(&root, "supply_zatoshi")) == 125000000000LL);
+            ok &= !json_get_bool(json_get(&root, "exact_accounting"));
+            ok &= (json_get(&root, "conservation_ok") == NULL);
+        }
+        json_free(&root);
+    }
+    ok &= (compute_supply(NULL, sizeof(resp)) == 0);
+    ok &= (compute_supply(resp, 0) == 0);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
+    return failures;
+}
 
 static int supply_bounds_rpc(const char *method, const char *params,
                              char *out, size_t max)
@@ -248,6 +382,8 @@ int api_supply_focused_tests(void)
     failures += check_supply_monotonicity_and_ceiling();
     failures += check_era_increment_and_zcl_conversion();
     failures += check_supply_route_responses();
+    failures += check_compute_supply_exact();
+    failures += check_compute_supply_fallback();
     failures += check_legacy_supply_bounds();
 
     return failures;

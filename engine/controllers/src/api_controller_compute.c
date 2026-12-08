@@ -288,18 +288,115 @@ size_t compute_stats(uint8_t *r, size_t max)
     json_free(&body);
     return n;
 }
-size_t compute_supply(uint8_t *r, size_t max)
+static void supply_copy_rpc_fields(struct json_value *body,
+                                   const struct json_value *res)
+{
+    static const char *const k_str_fields[] = {
+        "bestblock", "sapling_root",
+        "scheduled_subsidy_zcl", "transparent_zcl",
+        "sprout_zcl", "sapling_zcl", "circulating_zcl",
+        "unclaimed_and_burned_zcl", "overclaimed_zcl",
+        "equation",
+    };
+    static const char *const k_int_fields[] = {
+        "transactions", "utxo_count",
+        "scheduled_subsidy_zat", "transparent_zat",
+        "sprout_zat", "sapling_zat", "circulating_zat",
+        "unclaimed_and_burned_zat", "overclaimed_zat",
+    };
+    static const char *const k_bool_fields[] = {
+        "sprout_monitored", "sapling_monitored",
+        "pools_monitored", "conservation_ok",
+    };
+    for (size_t i = 0; i < sizeof(k_str_fields) / sizeof(k_str_fields[0]); i++) {
+        const struct json_value *v = json_get(res, k_str_fields[i]);
+        if (v && v->type == JSON_STR && v->val.s)
+            json_push_kv_str(body, k_str_fields[i], v->val.s);
+    }
+    for (size_t i = 0; i < sizeof(k_int_fields) / sizeof(k_int_fields[0]); i++) {
+        const struct json_value *v = json_get(res, k_int_fields[i]);
+        if (v && v->type == JSON_INT)
+            json_push_kv_int(body, k_int_fields[i], v->val.i);
+    }
+    for (size_t i = 0; i < sizeof(k_bool_fields) / sizeof(k_bool_fields[0]); i++) {
+        const struct json_value *v = json_get(res, k_bool_fields[i]);
+        if (v && v->type == JSON_BOOL)
+            json_push_kv_bool(body, k_bool_fields[i], v->val.b);
+    }
+}
+
+static bool supply_rpc_result_valid(const struct json_value *res,
+                                    int64_t *height_out,
+                                    int64_t *sched_out)
+{
+    if (!res || res->type != JSON_OBJ)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    const struct json_value *h = json_get(res, "height");
+    const struct json_value *sched = json_get(res, "scheduled_subsidy_zat");
+    const struct json_value *circ = json_get(res, "circulating_zat");
+    if (!h || h->type != JSON_INT || h->val.i < 0)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    if (!sched || sched->type != JSON_INT || !circ || circ->type != JSON_INT)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    *height_out = h->val.i;
+    *sched_out = sched->val.i;
+    return true;
+}
+
+static bool supply_try_exact_rpc(struct json_value *fields_out,
+                                 int64_t *height_out,
+                                 int64_t *supply_sat_out)
 {
     char buf[8192];
+    int n = api_rpc_call("getsupplyinfo", "[]", buf, sizeof(buf));
+    if (n <= 0)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    buf[sizeof(buf) - 1] = '\0';
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : strlen(buf);
+    struct json_value rpc;
+    json_init(&rpc);
+    if (!json_read(&rpc, buf, len)) {
+        json_free(&rpc);
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    }
+    const struct json_value *err = json_get(&rpc, "error");
+    const struct json_value *res = json_get(&rpc, "result");
+    if ((err && err->type != JSON_NULL) ||
+        !supply_rpc_result_valid(res, height_out, supply_sat_out)) {
+        json_free(&rpc);
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    }
+    supply_copy_rpc_fields(fields_out, res);
+    json_free(&rpc);
+    return true;
+}
 
-    if (api_rpc_call("getblockcount", "[]", buf, sizeof(buf)) <= 0)
-        return api_json_error(r, max, JSON_500_HEADERS, "RPC unavailable");
+size_t compute_supply(uint8_t *r, size_t max)
+{
+    if (!r || max == 0)
+        return 0;
 
-    int64_t height = zcl_json_int(buf, "result");
-    if (height < 0)
-        return api_json_error(r, max, JSON_500_HEADERS, "Cannot get height");
+    int64_t height = -1;
+    int64_t supply_sat = 0;
+    struct json_value exact_fields;
+    json_init(&exact_fields);
+    json_set_object(&exact_fields);
+    bool exact = supply_try_exact_rpc(&exact_fields, &height, &supply_sat);
 
-    int64_t supply_sat = zcl_total_supply_zatoshi(height);
+    if (!exact) {
+        char buf[8192];
+        if (api_rpc_call("getblockcount", "[]", buf, sizeof(buf)) <= 0) {
+            json_free(&exact_fields);
+            return api_json_error(r, max, JSON_500_HEADERS, "RPC unavailable");
+        }
+        height = zcl_json_int(buf, "result");
+        if (height < 0) {
+            json_free(&exact_fields);
+            return api_json_error(r, max, JSON_500_HEADERS, "Cannot get height");
+        }
+        supply_sat = zcl_total_supply_zatoshi(height);
+    }
+
     double supply = (double)supply_sat / (double)ZATOSHI_PER_ZCL;
 
     struct json_value body;
@@ -310,6 +407,12 @@ size_t compute_supply(uint8_t *r, size_t max)
     json_push_kv_int(&body, "height", height);
     json_push_kv_int(&body, "supply_zatoshi", supply_sat);
     json_push_kv_real(&body, "supply", supply);
+    json_push_kv_bool(&body, "exact_accounting", exact);
+    if (exact) {
+        for (size_t i = 0; i < exact_fields.num_children; i++)
+            json_push_kv(&body, exact_fields.keys[i], &exact_fields.children[i]);
+    }
+    json_free(&exact_fields);
 
     size_t n = api_json_ok(r, max, &body);
     json_free(&body);
