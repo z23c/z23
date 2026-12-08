@@ -40,6 +40,19 @@ static bool dlmr_copy_name(const char *p, bool dash, char *out, size_t cap)
 /* test rows read "test <group>: FAIL at ..." or "test <group>: exit code=";
  * lint rows carry "FAIL check-<gate>" on their first line. Anything else
  * (compile errors, rebase, push, worktree rows) names no group. */
+static bool dlmr_lint_group(const char *detail, char *out, size_t cap)
+{
+    size_t line = strcspn(detail, "\n");
+    const char *at = detail;
+    while ((at = strstr(at, "FAIL check-")) != NULL &&
+           (size_t)(at - detail) < line) {
+        if (dlmr_copy_name(at + 5, true, out, cap))
+            return true;
+        at += 5;
+    }
+    return false;
+}
+
 bool dlmr_group_of(const char *dimension, const char *detail, char *out,
                    size_t cap)
 {
@@ -52,16 +65,8 @@ bool dlmr_group_of(const char *dimension, const char *detail, char *out,
             return false;
         return dlmr_copy_name(detail + 5, false, out, cap);
     }
-    if (strcmp(dimension, "lint") == 0) {
-        size_t line = strcspn(detail, "\n");
-        const char *at = detail;
-        while ((at = strstr(at, "FAIL check-")) != NULL &&
-               (size_t)(at - detail) < line) {
-            if (dlmr_copy_name(at + 5, true, out, cap))
-                return true;
-            at += 5;
-        }
-    }
+    if (strcmp(dimension, "lint") == 0)
+        return dlmr_lint_group(detail, out, cap);
     return false;
 }
 
@@ -73,10 +78,18 @@ static bool dlmr_path_char(char c)
 /* A source-looking token: a known extension, not absolute, not under a
  * scratch or build tree, and not the shared baseline file every complexity
  * failure points at in its fix hint. */
-static bool dlmr_site_path(const char *p, size_t n)
+static bool dlmr_site_ext(const char *p, size_t n, size_t dot)
 {
     static const char *const ext[] = {"c", "h", "sh", "md", "txt", "mk", "def",
                                       "json", "jsonl", "sql", "s"};
+    for (size_t k = 0; k < sizeof(ext) / sizeof(ext[0]); k++)
+        if (strlen(ext[k]) == n - dot && memcmp(p + dot, ext[k], n - dot) == 0)
+            return true;
+    return false;
+}
+
+static bool dlmr_site_path(const char *p, size_t n)
+{
     size_t dot = n;
     if (n < 3 || p[0] == '/' || p[0] == '.' || strncmp(p, "build/", 6) == 0)
         return false;
@@ -87,10 +100,7 @@ static bool dlmr_site_path(const char *p, size_t n)
         dot--;
     if (dot == 0)
         return false;
-    for (size_t k = 0; k < sizeof(ext) / sizeof(ext[0]); k++)
-        if (strlen(ext[k]) == n - dot && memcmp(p + dot, ext[k], n - dot) == 0)
-            return true;
-    return false;
+    return dlmr_site_ext(p, n, dot);
 }
 
 /* The end of the verdict text: before the log path, child tag or truncation
@@ -313,32 +323,46 @@ size_t dlmr_suspects(const struct dlmr_window *w, struct dlmr_suspect *out,
     return n;
 }
 
+static bool dlmr_took(size_t cap, size_t used, int w, size_t *used_out)
+{
+    if (w < 0 || (size_t)w >= cap - used)
+        return false;
+    *used_out = used + (size_t)w;
+    return true;
+}
+
+static bool dlmr_line_rows(const struct dlmr_suspect *s, char *out, size_t cap,
+                           size_t *used)
+{
+    for (size_t i = 0; i < s->nrows; i++) {
+        int w = snprintf(out + *used, cap - *used, "%s%lld", i ? ", " : "",
+                         s->rows[i]);
+        if (!dlmr_took(cap, *used, w, used))
+            return false;
+    }
+    return true;
+}
+
 size_t dlmr_line(const struct dlmr_suspect *s, char *out, size_t cap)
 {
-    size_t used;
+    size_t used = 0;
     int w;
     if (!s || !out || cap == 0)
         return 0;
     w = snprintf(out, cap, "main may %s red for %s: rows ",
                  s->cleared ? "have been" : "be", s->group);
-    if (w < 0 || (size_t)w >= cap)
+    if (!dlmr_took(cap, 0, w, &used))
         return 0;
-    used = (size_t)w;
-    for (size_t i = 0; i < s->nrows; i++) {
-        w = snprintf(out + used, cap - used, "%s%lld", i ? ", " : "",
-                     s->rows[i]);
-        if (w < 0 || (size_t)w >= cap - used)
-            return 0;
-        used += (size_t)w;
-    }
+    if (!dlmr_line_rows(s, out, cap, &used))
+        return 0;
     w = snprintf(out + used, cap - used, " failed it%s; %s",
                  s->total > s->nrows ? " (and others)" : "",
                  s->cleared
                      ? "a landing followed, check whether it repaired main before resubmitting"
                      : "check main before resubmitting");
-    if (w < 0 || (size_t)w >= cap - used)
+    if (!dlmr_took(cap, used, w, &used))
         return 0;
-    return used + (size_t)w;
+    return used;
 }
 
 static void dlmr_hint_for(const struct dlmr_suspect *sus, size_t n,
@@ -374,6 +398,49 @@ void dlmr_row_was_suspect(const struct dlmr_suspect *sus, size_t n,
     dlmr_hint_for(sus, n, seq, tip, true, out, cap);
 }
 
+static bool dlmr_push_rows(struct json_value *rows, const struct dlmr_suspect *s)
+{
+    bool ok = true;
+    for (size_t k = 0; k < s->nrows; k++) {
+        struct json_value v;
+        json_init(&v);
+        json_set_int(&v, s->rows[k]);
+        ok = ok && json_push_back(rows, &v);
+        json_free(&v);
+    }
+    return ok;
+}
+
+static bool dlmr_push_fields(struct json_value *item, struct json_value *rows,
+                             const struct dlmr_suspect *s, const char *line)
+{
+    return json_push_kv_str(item, "dimension", s->dimension) &&
+           json_push_kv_str(item, "group", s->group) &&
+           json_push_kv_int(item, "first_seq", s->first_seq) &&
+           json_push_kv_int(item, "failures", (long long)s->total) &&
+           json_push_kv(item, "rows", rows) &&
+           json_push_kv_str(item, "hint", line);
+}
+
+static bool dlmr_push_one(struct json_value *list, const struct dlmr_suspect *s)
+{
+    struct json_value item, rows;
+    char line[256];
+    bool ok;
+    json_init(&item);
+    json_set_object(&item);
+    json_init(&rows);
+    json_set_array(&rows);
+    ok = dlmr_push_rows(&rows, s);
+    if (dlmr_line(s, line, sizeof(line)) == 0)
+        line[0] = 0;
+    ok = ok && dlmr_push_fields(&item, &rows, s, line) &&
+         json_push_back(list, &item);
+    json_free(&rows);
+    json_free(&item);
+    return ok;
+}
+
 bool dlmr_push_status(struct json_value *data, const struct dlmr_suspect *sus,
                       size_t n)
 {
@@ -382,32 +449,9 @@ bool dlmr_push_status(struct json_value *data, const struct dlmr_suspect *sus,
     json_init(&list);
     json_set_array(&list);
     for (size_t i = 0; ok && i < n; i++) {
-        struct json_value item, rows;
-        char line[256];
         if (sus[i].cleared)
             continue;
-        json_init(&item);
-        json_set_object(&item);
-        json_init(&rows);
-        json_set_array(&rows);
-        for (size_t k = 0; k < sus[i].nrows; k++) {
-            struct json_value v;
-            json_init(&v);
-            json_set_int(&v, sus[i].rows[k]);
-            ok = ok && json_push_back(&rows, &v);
-            json_free(&v);
-        }
-        if (dlmr_line(&sus[i], line, sizeof(line)) == 0)
-            line[0] = 0;
-        ok = ok && json_push_kv_str(&item, "dimension", sus[i].dimension) &&
-             json_push_kv_str(&item, "group", sus[i].group) &&
-             json_push_kv_int(&item, "first_seq", sus[i].first_seq) &&
-             json_push_kv_int(&item, "failures", (long long)sus[i].total) &&
-             json_push_kv(&item, "rows", &rows) &&
-             json_push_kv_str(&item, "hint", line) &&
-             json_push_back(&list, &item);
-        json_free(&rows);
-        json_free(&item);
+        ok = dlmr_push_one(&list, &sus[i]);
     }
     ok = ok && json_push_kv(data, "main_red", &list);
     json_free(&list);

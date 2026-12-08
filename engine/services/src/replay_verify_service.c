@@ -65,6 +65,23 @@ struct sweep_state {
 static void note_first_fail(struct replay_verify_report *r,
                             uint32_t height, const char *reason);
 
+static void sweep_research_deposit(struct sweep_state *st, uint32_t height,
+                                   const struct block *blk,
+                                   const struct research_rules_state *rules,
+                                   struct zcl_result *result)
+{
+    size_t offender;
+    if (!result->ok || !rules->active[RESEARCH_RULE_DEPOSIT_FREEZE])
+        return;
+    offender = research_rules_deposit_violation(blk);
+    if (offender == SIZE_MAX)
+        *result = ZCL_ERR(RESEARCH_RULES_UNAVAILABLE, "research block body unavailable");
+    else if (offender) {
+        st->report->deposit_failures++;
+        note_first_fail(st->report, height, "research-deposit-freeze");
+    }
+}
+
 static bool sweep_research(struct sweep_state *st, uint32_t height,
                            const struct block *blk)
 {
@@ -83,15 +100,7 @@ static bool sweep_research(struct sweep_state *st, uint32_t height,
             st->report->size_failures++;
             note_first_fail(st->report, height, "block-size");
         }
-        if (result.ok && rules.active[RESEARCH_RULE_DEPOSIT_FREEZE]) {
-            size_t offender = research_rules_deposit_violation(blk);
-            if (offender == SIZE_MAX)
-                result = ZCL_ERR(RESEARCH_RULES_UNAVAILABLE, "research block body unavailable");
-            else if (offender) {
-                st->report->deposit_failures++;
-                note_first_fail(st->report, height, "research-deposit-freeze");
-            }
-        }
+        sweep_research_deposit(st, height, blk, &rules, &result);
     }
     if (result.ok) return true;
     st->local_failed = true;
@@ -168,6 +177,44 @@ static bool sweep_finish_research(struct sweep_state *st, uint32_t height,
     return sweep_connect_research(st, height, hash, blk);
 }
 
+/* check_block folds PoW and merkle into one verdict. An out-of-memory
+ * check has no verdict and stops the sweep; a consensus reject is counted
+ * and the sweep continues. Returns false only for the operational stop. */
+static bool sweep_block_verdict(struct sweep_state *st, struct block *blk,
+                                uint32_t height)
+{
+    struct replay_verify_report *r = st->report;
+    struct validation_state vstate;
+    uint64_t alloc_failures;
+    bool block_ok;
+    const char *why;
+
+    validation_state_init(&vstate);
+    alloc_failures = zcl_alloc_failure_count();
+    block_ok = check_block(blk, &vstate, st->params,
+                           /*check_pow=*/true,
+                           /*check_merkle_root=*/true,
+                           /*check_size_limits=*/false);
+    if (!block_ok && (validation_state_is_error(&vstate) ||
+                      zcl_alloc_failure_count() != alloc_failures)) {
+        st->local_failed = true;
+        st->local_height = height;
+        return false;
+    }
+    if (!block_ok) {
+        why = vstate.reject_reason;
+        if (strcmp(why, "bad-txnmrklroot") == 0 ||
+            strcmp(why, "bad-txns-duplicate") == 0) {
+            r->merkle_failures++;
+            note_first_fail(r, height, "merkle");
+        } else {
+            r->pow_failures++;
+            note_first_fail(r, height, "pow");
+        }
+    }
+    return true;
+}
+
 /* iter_from callback: one block, in active-chain order. Returns true to
  * keep iterating, false to stop. A consensus-level failure does NOT stop
  * the sweep (we want full counts); only an operational parse failure or
@@ -216,43 +263,11 @@ static bool sweep_cb(uint32_t height,
         note_first_fail(r, height, "hash");
     }
 
-    /* (1) equihash solution, (2) difficulty target, (4) merkle root —
-     * all via the canonical consensus helper. check_size_limits is left
-     * off: we are proving PoW + integrity, not contextual block policy. */
-    struct validation_state vstate;
-    validation_state_init(&vstate);
-    uint64_t alloc_failures = zcl_alloc_failure_count();
-    bool block_ok = check_block(&blk, &vstate, st->params,
-                                /*check_pow=*/true,
-                                /*check_merkle_root=*/true,
-                                /*check_size_limits=*/false);
-
-    /* A check that ran out of memory has no verdict on the block: nothing is
-     * counted against it. Like a parse failure, it stops the sweep and surfaces
-     * as a non-OK run, so a short sweep cannot read as a clean one. */
-    if (!block_ok && (validation_state_is_error(&vstate) ||
-                      zcl_alloc_failure_count() != alloc_failures)) {
+    /* (1) equihash solution, (2) difficulty target, (4) merkle root.
+     * A check that ran out of memory has no verdict: stop the sweep. */
+    if (!sweep_block_verdict(st, &blk, height)) {
         block_free(&blk);
-        st->local_failed = true;
-        st->local_height = height;
-        return false; /* stop iteration */
-    }
-
-    if (!block_ok) {
-        /* check_block folds PoW (equihash + high-hash) and merkle into one
-         * verdict. Attribute the failure to the right counter via the
-         * reject reason it set. "bad-txnmrklroot" / "bad-txns-duplicate"
-         * are merkle; everything else under check_pow ("invalid-solution",
-         * "high-hash") is PoW. */
-        const char *why = vstate.reject_reason;
-        if (strcmp(why, "bad-txnmrklroot") == 0 ||
-            strcmp(why, "bad-txns-duplicate") == 0) {
-            r->merkle_failures++;
-            note_first_fail(r, height, "merkle");
-        } else {
-            r->pow_failures++;
-            note_first_fail(r, height, "pow");
-        }
+        return false;
     }
 
     /* (3) prev-block linkage: each block's hashPrevBlock must equal the
@@ -287,11 +302,13 @@ static bool sweep_cb(uint32_t height,
     return true;
 }
 
-struct zcl_result replay_verify_run_port(struct block_log_port *port,
-                                         uint32_t start_height,
-                                         uint64_t max_blocks,
-                                         struct replay_verify_report *out)
+static struct zcl_result replay_verify_prepare(
+    struct block_log_port *port, uint32_t start_height, uint64_t max_blocks,
+    struct replay_verify_report *out, const struct chain_params **params_out)
 {
+    const struct chain_params *params;
+    uint32_t tip;
+
     if (!port || !port->iter_from || !port->tip_height)
         return ZCL_ERR(-1, "replay_verify_run_port: port is NULL/incomplete");
     if (!out)
@@ -303,11 +320,11 @@ struct zcl_result replay_verify_run_port(struct block_log_port *port,
     out->first_fail_reason = NULL;
     out->start_height      = start_height;
 
-    const struct chain_params *params = chain_params_get();
+    params = chain_params_get();
     if (!params)
         return ZCL_ERR(-2, "replay_verify_run_port: chain params not selected");
 
-    uint32_t tip = port->tip_height(port->self);
+    tip = port->tip_height(port->self);
     out->tip_height = tip;
 
     if (tip == UINT32_MAX)
@@ -325,6 +342,19 @@ struct zcl_result replay_verify_run_port(struct block_log_port *port,
         uint64_t end = (uint64_t)start_height + max_blocks - 1;
         out->end_height = (end > tip) ? tip : (uint32_t)end;
     }
+    *params_out = params;
+    return ZCL_OK;
+}
+
+struct zcl_result replay_verify_run_port(struct block_log_port *port,
+                                         uint32_t start_height,
+                                         uint64_t max_blocks,
+                                         struct replay_verify_report *out)
+{
+    const struct chain_params *params = NULL;
+    struct zcl_result prep = replay_verify_prepare(port, start_height,
+                                                   max_blocks, out, &params);
+    if (!prep.ok) return prep;
 
     struct sweep_state st = {
         .report       = out,

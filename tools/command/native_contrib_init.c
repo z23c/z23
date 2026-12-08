@@ -232,6 +232,37 @@ static const char *ci_write_xml(const struct zcl_contrib_init_spec *spec,
     return NULL;
 }
 
+static const char *ci_commit_extras(const struct zcl_contrib_init_spec *spec,
+                                    const char *cfg, char *unit, char *timer,
+                                    char *plist, char *wintask,
+                                    char *unit_out, size_t unit_cap,
+                                    char *timer_out, size_t timer_cap,
+                                    char *plist_out, size_t plist_cap,
+                                    char *wintask_out, size_t wintask_cap)
+{
+    const char *code = NULL;
+    if (spec->has_unit) {
+        code = ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
+        if (code) return code;
+    }
+    if (spec->has_timer) {
+        code = ci_write_timer(spec, spec->has_unit ? unit : NULL, timer,
+                              timer_out, timer_cap);
+        if (code) return code;
+    }
+    if (spec->has_plist) {
+        code = ci_write_xml(spec, cfg, plist, zcl_contrib_init_plist_text,
+                            plist_out, plist_cap);
+        if (code) return code;
+    }
+    if (spec->has_wintask) {
+        code = ci_write_xml(spec, cfg, wintask, zcl_contrib_init_wintask_text,
+                            wintask_out, wintask_cap);
+        if (code) return code;
+    }
+    return NULL;
+}
+
 static const char *ci_commit(struct zcl_contrib_init_spec *spec,
                              const char *policy, size_t n, char *unit_out,
                              size_t unit_cap, char *timer_out,
@@ -253,25 +284,10 @@ static const char *ci_commit(struct zcl_contrib_init_spec *spec,
     timer_out[0] = '\0';
     plist_out[0] = '\0';
     wintask_out[0] = '\0';
-    if (spec->has_unit) {
-        code = ci_write_unit(spec, cfg, unit, unit_out, unit_cap);
-        if (code) return code;
-    }
-    if (spec->has_timer) {
-        code = ci_write_timer(spec, spec->has_unit ? unit : NULL, timer,
-                              timer_out, timer_cap);
-        if (code) return code;
-    }
-    if (spec->has_plist) {
-        code = ci_write_xml(spec, cfg, plist, zcl_contrib_init_plist_text,
-                            plist_out, plist_cap);
-        if (code) return code;
-    }
-    if (spec->has_wintask) {
-        code = ci_write_xml(spec, cfg, wintask, zcl_contrib_init_wintask_text,
-                            wintask_out, wintask_cap);
-        if (code) return code;
-    }
+    code = ci_commit_extras(spec, cfg, unit, timer, plist, wintask,
+                            unit_out, unit_cap, timer_out, timer_cap,
+                            plist_out, plist_cap, wintask_out, wintask_cap);
+    if (code) return code;
     return ci_write_plan(spec, plan_path);
 }
 
@@ -361,6 +377,30 @@ static bool ci_steps(struct json_value *data, const char *config,
     return ok;
 }
 
+static bool ci_reply_identity(struct json_value *data,
+                              const struct zcl_contrib_init_spec *spec,
+                              const char *mode)
+{
+    if (!json_push_kv_str(data, "schema", "zcl.contrib_init.v1")) return false;
+    if (!json_push_kv_str(data, "config_path", spec->out)) return false;
+    if (!json_push_kv_str(data, "mode", mode)) return false;
+    if (!json_push_kv_str(data, "driver", spec->driver)) return false;
+    if (!json_push_kv_str(data, "handle", spec->handle)) return false;
+    return true;
+}
+
+static bool ci_reply_paths(struct json_value *data, const char *unit,
+                           const char *timer, const char *plist,
+                           const char *wintask)
+{
+    if (!json_push_kv_str(data, "systemd_unit_path", unit)) return false;
+    if (!json_push_kv_str(data, "systemd_timer_path", timer)) return false;
+    if (!json_push_kv_str(data, "launchd_plist_path", plist)) return false;
+    if (!json_push_kv_str(data, "windows_task_xml_path", wintask))
+        return false;
+    return true;
+}
+
 static bool ci_reply(struct zcl_command_reply *reply,
                      const struct zcl_contrib_init_spec *spec,
                      const struct zcl_contrib_worker_policy *policy,
@@ -370,18 +410,10 @@ static bool ci_reply(struct zcl_command_reply *reply,
     struct json_value *data = &reply->data;
     const char *mode = ci_mode_name(spec->mode);
     if (!mode) return false;
-    if (!json_push_kv_str(data, "schema", "zcl.contrib_init.v1")) return false;
-    if (!json_push_kv_str(data, "config_path", spec->out)) return false;
-    if (!json_push_kv_str(data, "mode", mode)) return false;
-    if (!json_push_kv_str(data, "driver", spec->driver)) return false;
-    if (!json_push_kv_str(data, "handle", spec->handle)) return false;
+    if (!ci_reply_identity(data, spec, mode)) return false;
     if (!ci_push_areas(data, policy)) return false;
     if (!json_push_kv_str(data, "pinned_maintainer", spec->pin)) return false;
-    if (!json_push_kv_str(data, "systemd_unit_path", unit)) return false;
-    if (!json_push_kv_str(data, "systemd_timer_path", timer)) return false;
-    if (!json_push_kv_str(data, "launchd_plist_path", plist)) return false;
-    if (!json_push_kv_str(data, "windows_task_xml_path", wintask))
-        return false;
+    if (!ci_reply_paths(data, unit, timer, plist, wintask)) return false;
     if (!json_push_kv_bool(data, "from_node", spec->from_node)) return false;
     if (!zcl_contrib_init_reply_plan(data, spec)) return false;
     return ci_steps(data, spec->out, unit, timer, plist, wintask,
