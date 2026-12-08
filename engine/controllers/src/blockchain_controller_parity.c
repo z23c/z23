@@ -7,6 +7,7 @@
 #include "controllers/strong_params.h"
 
 #include "chain/chain.h"
+#include "chain/chainparams.h"
 #include "core/uint256.h"
 #include "encoding/utilstrencodings.h"
 #include "json/json.h"
@@ -355,5 +356,139 @@ bool rpc_dumputxoset(const struct json_value *params, bool help,
     json_push_kv(result, "utxos", &arr);
     json_free(&arr);
     coins_kv_dump_page_free(&page);
+    return true;
+}
+
+struct parity_audit_emit_ctx {
+    struct json_value *arr;
+    uint64_t emitted;
+};
+
+static bool parity_audit_emit_row(const struct supply_block_row *r, void *vctx)
+{
+    struct parity_audit_emit_ctx *ec = vctx;
+    struct json_value row;
+    json_init(&row);
+    json_set_object(&row);
+    json_push_kv_int(&row, "height", r->height);
+    json_push_kv_bool(&row, "body_present", r->body_present);
+    json_push_kv_int(&row, "subsidy_zat", r->subsidy_zat);
+    json_push_kv_int(&row, "coinbase_minted_zat", r->coinbase_minted_zat);
+    json_push_kv_int(&row, "fees_claimed_zat", r->fees_claimed_zat);
+    json_push_kv_int(&row, "unclaimed_subsidy_zat", r->unclaimed_subsidy_zat);
+    json_push_kv_int(&row, "burned_unspendable_zat", r->burned_unspendable_zat);
+    json_push_kv_int(&row, "burned_outputs", (int64_t)r->burned_outputs);
+    json_push_back(ec->arr, &row);
+    json_free(&row);
+    ec->emitted++;
+    return true;
+}
+
+static bool parity_parse_audit_args(const struct json_value *params,
+                                    int32_t tip_height,
+                                    int32_t *start_out, int32_t *end_out,
+                                    bool *only_anomalies_out,
+                                    char *why, size_t why_cap)
+{
+    *only_anomalies_out = false;
+    int32_t sh = 0, eh = 0;
+    int hs = parity_opt_i32(params, 0, "start_height", &sh, why, why_cap);
+    if (hs <= 0) {
+        if (hs == 0)
+            snprintf(why, why_cap, "start_height is required (non-negative integer)");
+        return false;
+    }
+    int he = parity_opt_i32(params, 1, "end_height", &eh, why, why_cap);
+    if (he < 0)
+        return false;
+    if (he == 0)
+        eh = sh;
+    if (eh < sh || eh > tip_height) {
+        snprintf(why, why_cap,
+                 "height range must satisfy 0 <= start_height <= end_height <= tip (%d)",
+                 (int)tip_height);
+        return false;
+    }
+    if (json_size(params) > 2) {
+        const struct json_value *oa = json_at(params, 2);
+        if (oa && oa->type != JSON_NULL) {
+            if (oa->type != JSON_BOOL) {
+                snprintf(why, why_cap, "only_anomalies must be a boolean");
+                return false;
+            }
+            *only_anomalies_out = json_get_bool(oa);
+        }
+    }
+    *start_out = sh;
+    *end_out = eh;
+    return true;
+}
+
+bool rpc_auditsupplyblocks(const struct json_value *params, bool help,
+                           struct json_value *result)
+{
+    struct blockchain_context *ctx = blockchain_ctx();
+    RPC_HELP(help, result,
+        "auditsupplyblocks start_height ( end_height only_anomalies )\n"
+        "\nPer-block monetary supply audit across start_height..end_height "
+        "(up to 10000 blocks per call). Returns subsidy_zat, coinbase_minted_zat, "
+        "fees_claimed_zat, unclaimed_subsidy_zat, burned_unspendable_zat, and "
+        "body_present per block, plus a clear bodies_missing_note when a "
+        "snapshot/pruned node lacks historical block bodies.\n");
+
+    if (!ctx->main_state || !active_chain_tip(&ctx->main_state->chain_active)) {
+        json_set_str(result, "Chain not loaded");
+        LOG_FAIL("blockchain", "auditsupplyblocks: chain not loaded");
+    }
+    const struct chain_params *cp = chain_params_get();
+    if (!cp || !ctx->datadir || !ctx->datadir[0]) {
+        json_set_str(result, "chain params or datadir unavailable");
+        LOG_FAIL("blockchain", "auditsupplyblocks: chain params or datadir unavailable");
+    }
+
+    int32_t tip_height = active_chain_height(&ctx->main_state->chain_active);
+    int32_t sh = 0, eh = 0;
+    bool only_anomalies = false;
+    char why[128] = {0};
+    if (!parity_parse_audit_args(params, tip_height, &sh, &eh,
+                                 &only_anomalies, why, sizeof(why))) {
+        json_set_str(result, why);
+        LOG_FAIL("blockchain", "auditsupplyblocks: %s", why);
+    }
+
+    struct json_value arr;
+    json_init(&arr);
+    json_set_array(&arr);
+    struct parity_audit_emit_ctx ec = { .arr = &arr, .emitted = 0 };
+    struct supply_block_audit agg;
+    struct zcl_result ar = supply_audit_disk_blocks_each(
+        ctx->main_state, ctx->datadir, &cp->consensus,
+        sh, eh, only_anomalies, parity_audit_emit_row, &ec, &agg);
+    if (!ar.ok) {
+        json_free(&arr);
+        json_set_str(result, ar.message[0] ? ar.message : "block audit failed");
+        LOG_FAIL("blockchain", "auditsupplyblocks: %s",
+                 ar.message[0] ? ar.message : "block audit failed");
+    }
+
+    json_set_object(result);
+    json_push_kv_int(result, "start_height", sh);
+    json_push_kv_int(result, "end_height", eh);
+    json_push_kv_bool(result, "only_anomalies", only_anomalies);
+    json_push_kv_int(result, "blocks_audited", (int64_t)agg.blocks_audited);
+    json_push_kv_int(result, "blocks_missing", (int64_t)agg.blocks_missing);
+    json_push_kv_bool(result, "bodies_missing", agg.blocks_missing > 0);
+    if (agg.blocks_missing > 0) {
+        json_push_kv_str(result, "bodies_missing_note",
+                         "Snapshot or pruned nodes do not store historical "
+                         "block bodies on disk; only locally stored blocks "
+                         "were audited.");
+    }
+    json_push_kv_int(result, "coinbase_minted_zat", agg.coinbase_minted_zat);
+    json_push_kv_int(result, "under_subsidy_zat", agg.under_subsidy_zat);
+    json_push_kv_int(result, "burned_unspendable_zat", agg.burned_unspendable_zat);
+    json_push_kv_int(result, "count", (int64_t)ec.emitted);
+    json_push_kv(result, "blocks", &arr);
+    json_free(&arr);
     return true;
 }

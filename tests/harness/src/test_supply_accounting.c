@@ -464,6 +464,115 @@ static void sa_test_disk_range_audit(void)
     test_cleanup_tmpdir(dir);
 }
 
+struct sa_rows_cap {
+    struct supply_block_row rows[8];
+    size_t count;
+};
+
+static bool sa_capture_row(const struct supply_block_row *row, void *ctx)
+{
+    struct sa_rows_cap *cap = ctx;
+    if (cap->count < 8)
+        cap->rows[cap->count++] = *row;
+    return true;
+}
+
+static bool sa_build_row_block(struct block *blk, int64_t coinbase_val,
+                               int64_t burn_val, bool with_burn)
+{
+    block_init(blk);
+    size_t ntx = with_burn ? 2u : 1u;
+    blk->vtx = zcl_calloc(ntx, sizeof(struct transaction), "sa_row_txs");
+    if (!blk->vtx) return false;
+    blk->num_vtx = ntx;
+    blk->vtx[0].vout = zcl_calloc(1, sizeof(struct tx_out), "sa_row_cb");
+    if (!blk->vtx[0].vout) { block_free(blk); return false; }
+    blk->vtx[0].num_vout = 1;
+    blk->vtx[0].vout[0].value = coinbase_val;
+    if (with_burn) {
+        blk->vtx[1].vout = zcl_calloc(1, sizeof(struct tx_out), "sa_row_burn");
+        if (!blk->vtx[1].vout) { block_free(blk); return false; }
+        blk->vtx[1].num_vout = 1;
+        blk->vtx[1].vout[0].value = burn_val;
+        script_init(&blk->vtx[1].vout[0].script_pub_key);
+        (void)script_push_op(&blk->vtx[1].vout[0].script_pub_key, OP_RETURN);
+    }
+    return true;
+}
+
+static bool sa_abort_cb(const struct supply_block_row *row, void *ctx)
+{
+    (void)row;
+    (void)ctx;
+    return false;
+}
+
+static void sa_test_per_block_single_rows(const struct consensus_params *cp)
+{
+    int64_t sub1 = get_block_subsidy(1, cp);
+
+    /* Fee-claiming block: coinbase = subsidy + 1234 -> fees_claimed=1234, unclaimed=0. */
+    struct block b_fee;
+    sa_expect(sa_build_row_block(&b_fee, sub1 + 1234, 0, false), "build fee block");
+    struct supply_block_row row;
+    sa_expect(supply_audit_block_row(&b_fee, 1, cp, &row).ok,
+              "fee block per-block row audits");
+    bool fee_ok = row.body_present && row.height == 1 && row.subsidy_zat == sub1 &&
+                  row.coinbase_minted_zat == sub1 + 1234 &&
+                  row.fees_claimed_zat == 1234 && row.unclaimed_subsidy_zat == 0 &&
+                  row.burned_unspendable_zat == 0;
+    sa_expect(fee_ok, "fee block row reports exact fees_claimed and zero unclaimed");
+    block_free(&b_fee);
+
+    /* Under-subsidy + OP_RETURN burn block. */
+    struct block b_anom;
+    sa_expect(sa_build_row_block(&b_anom, sub1 - 500, 250, true), "build anomaly block");
+    sa_expect(supply_audit_block_row(&b_anom, 1, cp, &row).ok,
+              "anomaly block per-block row audits");
+    bool anom_ok = row.fees_claimed_zat == 0 && row.unclaimed_subsidy_zat == 500 &&
+                   row.burned_unspendable_zat == 250 && row.burned_outputs == 1;
+    sa_expect(anom_ok, "anomaly block row reports exact unclaimed + burned + burned_outputs");
+    block_free(&b_anom);
+}
+
+static void sa_test_per_block_rows(void)
+{
+    chain_params_select(CHAIN_REGTEST);
+    const struct chain_params *cp = chain_params_get();
+    if (!cp) return;
+    sa_test_per_block_single_rows(&cp->consensus);
+
+    /* Oversized (>SUPPLY_AUDIT_ROWS_MAX) and inverted windows refused with EINVAL. */
+    struct supply_block_audit agg;
+    struct main_state ms;
+    main_state_init(&ms);
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "supply_rows", "missing");
+    struct zcl_result r = supply_audit_disk_blocks_each(
+        &ms, dir, &cp->consensus, 0, (int32_t)SUPPLY_AUDIT_ROWS_MAX,
+        false, NULL, NULL, &agg);
+    sa_expect(!r.ok && r.code == EINVAL,
+              "window of SUPPLY_AUDIT_ROWS_MAX+1 blocks refused with EINVAL");
+    r = supply_audit_disk_blocks_each(
+        &ms, dir, &cp->consensus, 5, 2, false, NULL, NULL, &agg);
+    sa_expect(!r.ok && r.code == EINVAL,
+              "inverted window start>end refused with EINVAL");
+
+    struct sa_rows_cap cap = { .count = 0 };
+    r = supply_audit_disk_blocks_each(
+        &ms, dir, &cp->consensus, 1, 2, true, sa_capture_row, &cap, &agg);
+    bool miss_ok = r.ok && agg.blocks_missing == 2 && cap.count == 2 &&
+                   !cap.rows[0].body_present && cap.rows[0].height == 1 &&
+                   !cap.rows[1].body_present && cap.rows[1].height == 2;
+    sa_expect(miss_ok, "only_anomalies emits missing-body rows with body_present=false");
+
+    r = supply_audit_disk_blocks_each(
+        &ms, dir, &cp->consensus, 1, 2, false, sa_abort_cb, NULL, &agg);
+    sa_expect(!r.ok, "callback returning false aborts per-block audit");
+    main_state_free(&ms);
+    test_cleanup_tmpdir(dir);
+}
+
 int test_supply_accounting(void)
 {
     g_sa_fails = 0;
@@ -474,6 +583,7 @@ int test_supply_accounting(void)
     sa_test_native_body_rejections();
     sa_test_height_range_audit();
     sa_test_disk_range_audit();
+    sa_test_per_block_rows();
     chain_params_select(CHAIN_MAIN);
     if (g_sa_fails == 0)
         printf("test_supply_accounting: all passed\n");

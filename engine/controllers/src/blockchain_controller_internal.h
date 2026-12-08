@@ -86,6 +86,8 @@ bool rpc_getstatefingerprint(const struct json_value *params, bool help,
                              struct json_value *result);
 bool rpc_dumputxoset(const struct json_value *params, bool help,
                      struct json_value *result);
+bool rpc_auditsupplyblocks(const struct json_value *params, bool help,
+                           struct json_value *result);
 bool rpc_getutxocommitment(const struct json_value *params, bool help,
                            struct json_value *result);
 bool rpc_getutxoaudit(const struct json_value *params, bool help,

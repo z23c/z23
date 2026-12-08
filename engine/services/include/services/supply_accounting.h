@@ -131,6 +131,42 @@ struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
                                            int32_t max_height,
                                            struct supply_block_audit *agg);
 
+/* Maximum number of blocks walked in one bounded per-block audit call. */
+#define SUPPLY_AUDIT_ROWS_MAX 10000u
+
+/* Per-block monetary supply breakdown for cross-node parity diffing. */
+struct supply_block_row {
+    int32_t height;
+    bool body_present;
+    int64_t subsidy_zat;
+    int64_t coinbase_minted_zat;
+    int64_t fees_claimed_zat;        /* max(0, coinbase_minted - subsidy) */
+    int64_t unclaimed_subsidy_zat;   /* max(0, subsidy - coinbase_minted) */
+    int64_t burned_unspendable_zat;
+    uint64_t burned_outputs;
+};
+
+typedef bool (*supply_block_row_cb)(const struct supply_block_row *row,
+                                    void *ctx);
+
+/* Compute the exact per-block supply row for one in-memory block. */
+struct zcl_result supply_audit_block_row(const struct block *blk,
+                                         int32_t height,
+                                         const struct consensus_params *params,
+                                         struct supply_block_row *out);
+
+/* Walk heights start_height..end_height (at most SUPPLY_AUDIT_ROWS_MAX blocks),
+ * emitting per-block rows via `cb` (optionally filtered to anomalies: missing
+ * body, unclaimed subsidy > 0, or burned unspendable > 0) and accumulating
+ * totals into `agg`. Zero heap allocation; refuses invalid or oversized ranges
+ * with EINVAL. */
+struct zcl_result supply_audit_disk_blocks_each(
+    struct main_state *ms, const char *datadir,
+    const struct consensus_params *params,
+    int32_t start_height, int32_t end_height, bool only_anomalies,
+    supply_block_row_cb cb, void *cb_ctx,
+    struct supply_block_audit *agg);
+
 /* Compute the full monetary supply accounting report from live inputs. */
 struct zcl_result supply_compute_report(const struct supply_snapshot_inputs *in,
                                         struct supply_report *out);

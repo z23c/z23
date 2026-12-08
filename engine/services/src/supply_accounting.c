@@ -15,6 +15,7 @@
 #include "validation/main_state.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -184,6 +185,108 @@ struct zcl_result supply_audit_disk_blocks(struct main_state *ms,
 {
     return supply_audit_disk_blocks_range(ms, datadir, params, 0, max_height,
                                           agg);
+}
+
+struct zcl_result supply_audit_block_row(const struct block *blk,
+                                         int32_t height,
+                                         const struct consensus_params *params,
+                                         struct supply_block_row *out)
+{
+    if (!blk || !params || !out || height < 0)
+        return ZCL_ERR(EINVAL, "invalid per-block audit arguments (height=%d)",
+                       (int)height);
+    memset(out, 0, sizeof(*out));
+    int64_t subsidy = get_block_subsidy((int)height, params);
+    if (subsidy < 0)
+        return ZCL_ERR(-1, "invalid subsidy at h=%d", (int)height);
+
+    struct supply_block_audit one;
+    supply_block_audit_init(&one);
+    struct zcl_result r = supply_audit_block(blk, height, params, &one);
+    if (!r.ok)
+        return r;
+
+    out->height = height;
+    out->body_present = true;
+    out->subsidy_zat = subsidy;
+    out->coinbase_minted_zat = one.coinbase_minted_zat;
+    out->fees_claimed_zat = one.coinbase_minted_zat > subsidy
+                                ? one.coinbase_minted_zat - subsidy
+                                : 0;
+    out->unclaimed_subsidy_zat = one.under_subsidy_zat;
+    out->burned_unspendable_zat = one.burned_unspendable_zat;
+    out->burned_outputs = one.op_return_nonzero_outputs > 0
+                              ? (uint64_t)one.op_return_nonzero_outputs
+                              : 0u;
+    return ZCL_OK;
+}
+
+static bool supply_row_is_anomaly(const struct supply_block_row *row)
+{
+    return !row->body_present || row->unclaimed_subsidy_zat > 0 ||
+           row->burned_unspendable_zat > 0;
+}
+
+static struct zcl_result supply_audit_one_disk_row(
+    struct main_state *ms, const char *datadir,
+    const struct consensus_params *params, int32_t height,
+    struct supply_block_audit *agg, struct supply_block_row *row)
+{
+    memset(row, 0, sizeof(*row));
+    row->height = height;
+    row->subsidy_zat = get_block_subsidy((int)height, params);
+    if (row->subsidy_zat < 0)
+        return ZCL_ERR(-1, "invalid subsidy at h=%d", (int)height);
+
+    struct block_index *pi = active_chain_at(&ms->chain_active, (int)height);
+    struct block blk;
+    if (!pi || !read_block_from_disk_index(&blk, pi, datadir)) {
+        agg->blocks_missing++;
+        return ZCL_OK;
+    }
+    struct zcl_result r = supply_audit_block_row(&blk, height, params, row);
+    if (r.ok)
+        r = supply_audit_block(&blk, height, params, agg);
+    block_free(&blk);
+    return r;
+}
+
+struct zcl_result supply_audit_disk_blocks_each(
+    struct main_state *ms, const char *datadir,
+    const struct consensus_params *params,
+    int32_t start_height, int32_t end_height, bool only_anomalies,
+    supply_block_row_cb cb, void *cb_ctx,
+    struct supply_block_audit *agg)
+{
+    if (start_height < 0 || end_height < start_height)
+        return ZCL_ERR(EINVAL,
+                       "invalid supply audit height range (start=%d end=%d)",
+                       (int)start_height, (int)end_height);
+    int64_t span = (int64_t)end_height - (int64_t)start_height + 1;
+    if (span > (int64_t)SUPPLY_AUDIT_ROWS_MAX)
+        return ZCL_ERR(EINVAL,
+                       "supply audit window %" PRId64 " exceeds max %u blocks "
+                       "per call; paginate by start_height..end_height",
+                       span, (unsigned)SUPPLY_AUDIT_ROWS_MAX);
+    if (!ms || !datadir || !datadir[0] || !params || !agg)
+        return ZCL_ERR(EINVAL, "invalid per-block disk supply audit arguments");
+
+    supply_block_audit_init(agg);
+    agg->audit_start_height = start_height;
+    agg->audit_end_height = end_height;
+    for (int64_t h = (int64_t)start_height; h <= (int64_t)end_height; h++) {
+        struct supply_block_row row;
+        struct zcl_result r = supply_audit_one_disk_row(
+            ms, datadir, params, (int32_t)h, agg, &row);
+        if (!r.ok)
+            return r;
+        if (cb && (!only_anomalies || supply_row_is_anomaly(&row))) {
+            if (!cb(&row, cb_ctx))
+                return ZCL_ERR(-1, "per-block supply audit callback aborted at h=%d",
+                               (int)h);
+        }
+    }
+    return ZCL_OK;
 }
 
 static void supply_reconcile_provenance(struct supply_report *out)
