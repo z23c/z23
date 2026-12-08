@@ -21,6 +21,7 @@
 #include "chain/mmr.h"
 #include "chain/mmb.h"
 #include "core/uint256.h"
+#include "crypto/sha3.h"
 #include "json/json.h"
 #include "models/database.h"
 #include "models/mmb_leaf_store.h"
@@ -142,6 +143,79 @@ void rpc_blockchain_mmr_init_from_state(struct node_db *ndb)
     pthread_mutex_unlock(&g_mmr_lock);
 }
 
+static void mmr_hash_leaves4(const uint8_t in[4][32], uint8_t out[4][32])
+{
+    uint8_t pre[4][33];
+    const uint8_t *msgs[4];
+    size_t lens[4];
+    for (size_t i = 0; i < 4; i++) {
+        pre[i][0] = MMR_TAG_LEAF;
+        memcpy(pre[i] + 1, in[i], 32);
+        msgs[i] = pre[i];
+        lens[i] = 33;
+    }
+    sha3_256_x4(msgs, lens, out);
+}
+
+static void mmr_hash_internal4(const uint8_t in[8][32], uint8_t out[4][32])
+{
+    uint8_t pre[4][65];
+    const uint8_t *msgs[4];
+    size_t lens[4];
+    for (size_t i = 0; i < 4; i++) {
+        pre[i][0] = MMR_TAG_INTERNAL;
+        memcpy(pre[i] + 1, in[i * 2u], 32);
+        memcpy(pre[i] + 33, in[i * 2u + 1u], 32);
+        msgs[i] = pre[i];
+        lens[i] = 65;
+    }
+    sha3_256_x4(msgs, lens, out);
+}
+
+void rpc_blockchain_mmr_append_batch16(struct mmr *m,
+                                       const uint8_t block_hashes[16][32])
+{
+    if (!m || !block_hashes)
+        return;
+    if ((m->num_leaves & 15u) != 0 || m->num_peaks >= MMR_MAX_PEAKS) {
+        for (size_t i = 0; i < 16; i++)
+            mmr_append(m, block_hashes[i]);
+        return;
+    }
+
+    uint8_t l0[16][32];
+    for (size_t q = 0; q < 4; q++)
+        mmr_hash_leaves4(&block_hashes[q * 4u], &l0[q * 4u]);
+
+    uint8_t l1[8][32];
+    mmr_hash_internal4(&l0[0], &l1[0]);
+    mmr_hash_internal4(&l0[8], &l1[4]);
+
+    uint8_t l2[4][32];
+    mmr_hash_internal4(&l1[0], &l2[0]);
+
+    uint8_t l3_a[32], l3_b[32], h[32];
+    mmr_hash_internal(l2[0], l2[1], l3_a);
+    mmr_hash_internal(l2[2], l2[3], l3_b);
+    mmr_hash_internal(l3_a, l3_b, h);
+
+    /* Identical carry-merge rule to mmr_append(): with num_leaves 16-aligned,
+     * the 16-leaf subtree has height 4 and merges with existing peaks of
+     * height 4, 5, ... whenever the corresponding bit in (num_leaves+16)>>4
+     * rolls over to 0. */
+    uint64_t n = (m->num_leaves + 16u) >> 4;
+    while ((n & 1u) == 0 && m->num_peaks > 0) {
+        uint8_t parent[32];
+        mmr_hash_internal(m->peaks[m->num_peaks - 1], h, parent);
+        memcpy(h, parent, 32);
+        m->num_peaks--;
+        n >>= 1;
+    }
+    memcpy(m->peaks[m->num_peaks], h, 32);
+    m->num_peaks++;
+    m->num_leaves += 16u;
+}
+
 void rpc_blockchain_mmr_catchup(struct main_state *ms)
 {
     if (!ms) return;
@@ -160,11 +234,24 @@ void rpc_blockchain_mmr_catchup(struct main_state *ms)
 
     int start = mmr_height + 1;
     int64_t t0 = (int64_t)platform_time_wall_time_t();
+    uint8_t batch[16][32];
+    size_t n_batch = 0;
     for (int h = start; h <= chain_height; h++) {
         const struct block_index *bi = active_chain_at(&ms->chain_active, h);
-        if (bi && bi->phashBlock)
+        if (!bi || !bi->phashBlock)
+            continue;
+        if (n_batch == 0 && (g_mmr.num_leaves & 15u) != 0) {
             mmr_append(&g_mmr, bi->phashBlock->data);
+            continue;
+        }
+        memcpy(batch[n_batch++], bi->phashBlock->data, 32);
+        if (n_batch == 16) {
+            rpc_blockchain_mmr_append_batch16(&g_mmr, batch);
+            n_batch = 0;
+        }
     }
+    for (size_t i = 0; i < n_batch; i++)
+        mmr_append(&g_mmr, batch[i]);
     uint64_t leaves = g_mmr.num_leaves;
     pthread_mutex_unlock(&g_mmr_lock);
     int64_t elapsed = (int64_t)platform_time_wall_time_t() - t0;

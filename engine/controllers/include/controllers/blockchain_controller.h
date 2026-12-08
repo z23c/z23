@@ -29,6 +29,11 @@ void register_blockchain_rpc_commands(struct rpc_table *t);
 /* MMR (Merkle Mountain Range) — append block hashes for power node sync */
 struct mmr;
 void rpc_blockchain_mmr_append(const uint8_t block_hash[32]);
+/* Append 16 consecutive block hashes into `m` using 4-way sha3_256_x4 when
+ * `m->num_leaves` is 16-aligned; falls back to scalar mmr_append otherwise.
+ * Produces peaks and root byte-identical to 16 calls to mmr_append(). */
+void rpc_blockchain_mmr_append_batch16(struct mmr *m,
+                                       const uint8_t block_hashes[16][32]);
 void rpc_blockchain_mmr_init_from_state(struct node_db *ndb);
 void rpc_blockchain_mmr_catchup(struct main_state *ms);
 void rpc_blockchain_mmr_save(struct node_db *ndb);

@@ -3,6 +3,7 @@
 
 #include "test/test_core.h"
 #include "chain/mmr.h"
+#include "controllers/blockchain_controller.h"
 #include "coins/utxo_commitment.h"
 #include "crypto/sha3.h"
 #include <string.h>
@@ -549,6 +550,63 @@ static void test_mmr_commitment_hash_exact(int *failures)
 }
 
 
+static bool mmr_equal_state(const struct mmr *a, const struct mmr *b)
+{
+    if (a->num_leaves != b->num_leaves || a->num_peaks != b->num_peaks)
+        return false;
+    for (uint32_t i = 0; i < a->num_peaks; i++) {
+        if (memcmp(a->peaks[i], b->peaks[i], 32) != 0)
+            return false;
+    }
+    uint8_t ra[32], rb[32];
+    mmr_root(a, ra);
+    mmr_root(b, rb);
+    return memcmp(ra, rb, 32) == 0;
+}
+
+static void test_mmr_batch16_parity(int *failures)
+{
+    printf("mmr: batch16 4-way SIMD matches scalar mmr_append (0..515 + unaligned)... ");
+    struct mmr ref, fast;
+    mmr_init(&ref);
+    mmr_init(&fast);
+    bool ok = true;
+    uint8_t batch[16][32];
+    for (uint32_t blk = 0; blk < 515 && ok; blk += 16) {
+        size_t n = (515u - blk) < 16u ? (size_t)(515u - blk) : 16u;
+        for (size_t i = 0; i < n; i++) {
+            memset(batch[i], 0, 32);
+            batch[i][0] = (uint8_t)((blk + i) & 0xFFu);
+            batch[i][1] = (uint8_t)(((blk + i) >> 8) & 0xFFu);
+            batch[i][31] = 0xA5;
+            mmr_append(&ref, batch[i]);
+        }
+        if (n == 16) {
+            rpc_blockchain_mmr_append_batch16(&fast, batch);
+        } else {
+            for (size_t i = 0; i < n; i++)
+                mmr_append(&fast, batch[i]);
+        }
+        ok = mmr_equal_state(&ref, &fast);
+    }
+    /* Unaligned fallback: starting at 3 leaves still matches scalar exactly. */
+    mmr_init(&ref);
+    mmr_init(&fast);
+    for (uint8_t i = 0; i < 3; i++) {
+        uint8_t h[32];
+        memset(h, (int)(0x40 + i), 32);
+        mmr_append(&ref, h);
+        mmr_append(&fast, h);
+    }
+    for (size_t i = 0; i < 16; i++) {
+        memset(batch[i], (int)(0x80 + i), 32);
+        mmr_append(&ref, batch[i]);
+    }
+    rpc_blockchain_mmr_append_batch16(&fast, batch);
+    ok = ok && mmr_equal_state(&ref, &fast);
+    if (ok) printf("OK\n"); else { printf("FAIL\n"); (*failures)++; }
+}
+
 int test_mmr(void)
 {
     int failures = 0;
@@ -567,6 +625,7 @@ int test_mmr(void)
     test_mmr_deserialize_limits(&failures);
     test_mmr_deserialize_decoding(&failures);
     test_mmr_commitment_hash_exact(&failures);
+    test_mmr_batch16_parity(&failures);
 
     printf("mmr: commitment interval constant defined... ");
     {
