@@ -1024,6 +1024,86 @@ static int test_status_brief_body_schema_skew_tolerance(void)
     return failures;
 }
 
+/* The agent document's OPTIONAL explorer_url member: a non-empty https URL
+ * copies into the brief; absent or plain-http stays omitted and never fails
+ * the strict validator (an older node keeps validating 100%). */
+static int test_status_brief_body_explorer_url_member(void)
+{
+    int failures = 0;
+    TEST("zcl_native_status_brief_body: optional explorer_url copies through "
+         "only as https; absent or plain-http stays omitted and still validates") {
+        node_rpc_client_set_test_hook(status_body_mock_rpc);
+        static const char head[] =
+            "{\"schema\":\"zcl.public_status.v3\","
+            "\"partial_result\":false,"
+            "\"served_height\":1980120,\"served_height_known\":true,"
+            "\"header_height\":1980120,\"header_height_known\":true,"
+            "\"peer_best_height\":1980120,\"peer_best_height_known\":true,"
+            "\"target_height\":1980120,\"target_height_known\":true,"
+            "\"gap\":0,\"chain_evidence_consistent\":true,\"serving\":true,"
+            "\"sync_state\":\"synced\",\"healthy\":true,"
+            "\"primary_blocker\":\"none\",\"peers\":{\"total\":8},"
+            "\"first_call\":{\"schema\":\"zcl.first_call_contract.v1\","
+            "\"budget_ms\":250,\"partial_result\":false,"
+            "\"budget_exceeded\":false},"
+            "\"conditions\":{\"schema\":\"zcl.condition_engine_summary.v2\","
+            "\"active_count\":0},"
+            "\"resources\":{\"schema\":\"zcl.node_resources.v1\","
+            "\"rss_mb\":64},"
+            "\"reducer\":{\"tip_advance_age_seconds\":2},"
+            "\"security_posture\":{\"schema\":\"zcl.security_posture.v1\","
+            "\"anchor_backfill_gap\":false,\"nullifier_backfill_gap\":false}";
+        char doc[1024];
+        struct zcl_native_body_err err = {0};
+        struct json_value data;
+        char *body = NULL;
+        const char *url = NULL;
+
+        (void)snprintf(doc, sizeof doc, "%s,\"explorer_url\":"
+                                     "\"https://node.example:21443/explorer\"}",
+                       head);
+        g_status_body_rpc_fixture = doc;
+        body = zcl_native_status_brief_body(NULL, &err);
+        ASSERT(body != NULL);
+        json_init(&data);
+        ASSERT(json_read(&data, body, strlen(body)) && data.type == JSON_OBJ);
+        url = json_get_str(json_get(&data, "explorer_url"));
+        ASSERT(url != NULL);
+        ASSERT_STR_EQ(url, "https://node.example:21443/explorer");
+        json_free(&data);
+        free(body);
+
+        (void)snprintf(doc, sizeof doc, "%s}", head);
+        g_status_body_rpc_fixture = doc;
+        err = (struct zcl_native_body_err){0};
+        body = zcl_native_status_brief_body(NULL, &err);
+        ASSERT(body != NULL);
+        json_init(&data);
+        ASSERT(json_read(&data, body, strlen(body)) && data.type == JSON_OBJ);
+        ASSERT(json_get(&data, "explorer_url") == NULL);
+        json_free(&data);
+        free(body);
+
+        (void)snprintf(doc, sizeof doc, "%s,\"explorer_url\":"
+                                     "\"http://node.example:21443/explorer\"}",
+                       head);
+        g_status_body_rpc_fixture = doc;
+        err = (struct zcl_native_body_err){0};
+        body = zcl_native_status_brief_body(NULL, &err);
+        ASSERT(body != NULL);
+        json_init(&data);
+        ASSERT(json_read(&data, body, strlen(body)) && data.type == JSON_OBJ);
+        ASSERT(json_get(&data, "explorer_url") == NULL);
+        json_free(&data);
+        free(body);
+
+        PASS();
+    } _test_next:;
+    g_status_body_rpc_fixture = NULL;
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
 static int test_status_brief_body_front_door_deadline(void)
 {
     int failures = 0;
@@ -5306,6 +5386,7 @@ int test_native_api_contract(void)
     failures += test_status_frontdoor_preserves_rpc_error();
     failures += test_status_full_advertised_height();
     failures += test_status_brief_body_schema_skew_tolerance();
+    failures += test_status_brief_body_explorer_url_member();
     failures += test_status_brief_body_front_door_deadline();
     failures += test_vault_proof_commit_uses_long_rpc_deadline();
     failures += test_partial_rpc_reply_names_the_timeout();

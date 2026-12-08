@@ -1817,6 +1817,120 @@ static int test_status_answered_brief_ignores_frontdoor(void)
     return failures;
 }
 
+/* ── Explorer URL: the journey re-exports it on both paths ────────────── */
+
+/* Compose a journey from one brief JSON string and copy the emitted
+ * explorer_url into url_out (empty when the body omits the member).
+ * Returns false when composition or parsing failed. The copy is required:
+ * json strings point into the parsed document, which is freed here. */
+static bool ux_journey_explorer_url(const char *brief, char *url_out,
+                                    size_t cap)
+{
+    url_out[0] = '\0';
+    struct zcl_native_body_err err = {0};
+    const struct zcl_status_journey_sources src = {.brief = brief};
+    char *body = zcl_native_status_journey_compose(&src, &err);
+    struct json_value d;
+    json_init(&d);
+    bool ok = body && json_read(&d, body, strlen(body)) && d.type == JSON_OBJ;
+    if (ok) {
+        const struct json_value *v = json_get(&d, "explorer_url");
+        const char *url = v && v->type == JSON_STR ? json_get_str(v) : NULL;
+        if (url && url[0])
+            (void)snprintf(url_out, cap, "%s", url);
+    }
+    json_free(&d);
+    free(body);
+    return ok;
+}
+
+/* The healthy compose path forwards the brief's explorer_url exactly when
+ * it is a non-empty https URL; absent, empty and plain-http all stay
+ * omitted so the journey never re-exports a link the CLI card would refuse. */
+static int test_status_journey_forwards_explorer_url(void)
+{
+    int failures = 0;
+    TEST("journey: explorer_url forwarded from brief only for non-empty https") {
+        static const char head[] =
+            "{\"hstar\":100,\"header_height\":100,\"gap\":0,\"peer_count\":8,"
+            "\"healthy\":true,\"tip_follow\":true,\"wallet_view_ready\":true,"
+            "\"wallet_spend_allowed\":true,\"sync_state\":\"synced\","
+            "\"primary_blocker\":\"none\"";
+        char brief[512];
+        char url[256];
+
+        (void)snprintf(brief, sizeof brief, "%s}", head);
+        ASSERT(ux_journey_explorer_url(brief, url, sizeof url));
+        ASSERT_EQ(url[0], '\0');
+
+        (void)snprintf(brief, sizeof brief,
+                       "%s,\"explorer_url\":\"https://node.example:21443/explorer\"}",
+                       head);
+        ASSERT(ux_journey_explorer_url(brief, url, sizeof url));
+        ASSERT_STR_EQ(url, "https://node.example:21443/explorer");
+
+        (void)snprintf(brief, sizeof brief, "%s,\"explorer_url\":\"\"}", head);
+        ASSERT(ux_journey_explorer_url(brief, url, sizeof url));
+        ASSERT_EQ(url[0], '\0');
+
+        (void)snprintf(brief, sizeof brief,
+                       "%s,\"explorer_url\":\"http://node.example:21443/explorer\"}",
+                       head);
+        ASSERT(ux_journey_explorer_url(brief, url, sizeof url));
+        ASSERT_EQ(url[0], '\0');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* The busy-lane fallback reads the reserved front door's reply: its
+ * explorer_url (re-probed live by the node) is forwarded under the same
+ * https-only rule and omitted when the front door carries none. */
+static int test_status_busy_frontdoor_explorer_url(void)
+{
+    int failures = 0;
+    TEST("busy lane: front-door explorer_url forwarded when https, omitted otherwise") {
+        char fd[1024], line[1024];
+        struct json_value d;
+
+        (void)snprintf(fd, sizeof fd,
+            "{\"state\":{\"schema\":\"zcl.status_frontdoor.v1\","
+            "\"provable_tip\":3320884,\"provable_tip_published\":true,"
+            "\"sync_gap_known\":false,"
+            "\"connections\":{\"available\":true,\"stale\":false,"
+            "\"age_seconds\":1,\"total\":8},"
+            "\"explorer_url\":\"https://node.example:21443/explorer\"}}");
+        ASSERT(ux_run_journey(ux_busy_reply, fd, line, sizeof(line), &d));
+        const char *url = json_get_str(json_get(&d, "explorer_url"));
+        ASSERT(url != NULL);
+        ASSERT_STR_EQ(url, "https://node.example:21443/explorer");
+        json_free(&d);
+
+        (void)snprintf(fd, sizeof fd,
+            "{\"state\":{\"schema\":\"zcl.status_frontdoor.v1\","
+            "\"provable_tip\":3320884,\"provable_tip_published\":true,"
+            "\"sync_gap_known\":false,"
+            "\"connections\":{\"available\":true,\"stale\":false,"
+            "\"age_seconds\":1,\"total\":8}}}");
+        ASSERT(ux_run_journey(ux_busy_reply, fd, line, sizeof(line), &d));
+        ASSERT(json_get(&d, "explorer_url") == NULL);
+        json_free(&d);
+
+        (void)snprintf(fd, sizeof fd,
+            "{\"state\":{\"schema\":\"zcl.status_frontdoor.v1\","
+            "\"provable_tip\":3320884,\"provable_tip_published\":true,"
+            "\"sync_gap_known\":false,"
+            "\"connections\":{\"available\":true,\"stale\":false,"
+            "\"age_seconds\":1,\"total\":8},"
+            "\"explorer_url\":\"http://node.example:21443/explorer\"}}");
+        ASSERT(ux_run_journey(ux_busy_reply, fd, line, sizeof(line), &d));
+        ASSERT(json_get(&d, "explorer_url") == NULL);
+        json_free(&d);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── CLI UX contract: next-command hint ──────────────────────────────── */
 
 static int test_next_command_prioritizes_blocker_over_gap(void)
@@ -2074,6 +2188,8 @@ int test_operator_ux(void)
     failures += test_status_truncated_brief_uses_frontdoor();
     failures += test_status_refused_node_skips_frontdoor();
     failures += test_status_answered_brief_ignores_frontdoor();
+    failures += test_status_journey_forwards_explorer_url();
+    failures += test_status_busy_frontdoor_explorer_url();
     failures += test_status_no_node_headline();
     failures += test_status_cli_no_node_headline();
     failures += test_next_command_prioritizes_blocker_over_gap();

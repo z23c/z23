@@ -33,6 +33,7 @@
 #include "platform/time_compat.h"
 #include "rpc/server.h"
 #include "services/block_source_policy.h"
+#include "services/https_deferred_start.h"
 #include "services/legacy_mirror_sync_service.h"
 #include "services/node_health_service.h"
 #include "services/invariant_sentinel.h"
@@ -765,6 +766,23 @@ static void agent_summary_pick_gap_reason(
     }
 }
 
+/* The live web Explorer URL: present ONLY while the HTTPS listener is
+ * actually running (https_explorer_current_url re-probes it live, so a
+ * stopped Explorer can never serve a stale URL). A stopped listener
+ * simply omits the member — fail-closed, zero change to the existing
+ * schema — and the probe is a mutex-held fixed-size buffer copy, so it
+ * stays inside this path's cheap-first-call budget. Kept a helper so
+ * rpc_agent_summary stays under the complexity cap. */
+static void agent_push_explorer_url(struct json_value *result)
+{
+    char url[512];
+    bool active = false;
+    struct zcl_result r = https_explorer_current_url(url, sizeof url,
+                                                      &active);
+    if (r.ok && active && url[0])
+        json_push_kv_str(result, "explorer_url", url);
+}
+
 bool rpc_agent_summary(const struct json_value *params, bool help,
                        struct json_value *result)
 {
@@ -963,5 +981,6 @@ bool rpc_agent_summary(const struct json_value *params, bool help,
     agent_push_trust_tier_json(result, "trust_tier"); /* OPTIONAL, see .h */
     agent_summary_push_detail_json(
         result, &health, first_call_budget.partial_result);
+    agent_push_explorer_url(result);
     return true;
 }

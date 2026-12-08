@@ -327,6 +327,21 @@ static void status_brief_trust_tier_read(const struct json_value *agent,
                                            &out->verified_known);
 }
 
+/* The agent's live web Explorer URL, OPTIONAL: present only while the node's
+ * HTTPS listener is really running (see https_explorer_current_url in the
+ * agent producer). Copied into the brief only when it is a non-empty string
+ * starting with "https://" — anything else (absent, empty, plain http) is
+ * ignored and the member is omitted. NEVER part of the strict SCHECK()
+ * chain, so an older node without the member keeps validating 100% and no
+ * schema bump is needed. Returns a pointer into the source document. */
+static const char *status_brief_explorer_url_read(
+    const struct json_value *agent)
+{
+    const char *url = agent && agent->type == JSON_OBJ
+        ? json_get_str(json_get(agent, "explorer_url")) : NULL;
+    return url && url[0] && strncmp(url, "https://", 8) == 0 ? url : NULL;
+}
+
 struct status_brief_fields {
     int64_t served_height; bool served_known;
     int64_t header_height; bool header_known;
@@ -344,6 +359,11 @@ struct status_brief_fields {
     struct status_brief_blocker_registry registry;
     struct status_brief_trust_tier trust_tier;
     struct status_brief_readiness_facts readiness;
+    /* The agent's live web Explorer URL, NULL when the member is absent,
+     * empty or not an https URL. Points into the source `agent` document;
+     * OPTIONAL on the read side so an older node predating it keeps
+     * validating 100% and the brief simply omits it. */
+    const char *explorer_url;
     /* NULL on the strict-v2 path; the mismatched schema string on the
      * degraded schema-skew path — adds `partial_result`/`schema_skew` to
      * the emitted body so the operator/AI can tell "old/new but fine"
@@ -451,6 +471,8 @@ static char *status_brief_compose_body(const struct status_brief_fields *f,
                              f->tip_age_known, f->tip_advance_age_seconds);
     status_push_trust_tier_fields(&root, &f->trust_tier);
     status_push_readiness_fields(&root, &f->readiness);
+    if (f->explorer_url)
+        json_push_kv_str(&root, "explorer_url", f->explorer_url);
     if (f->schema_skew) {
         json_push_kv_bool(&root, "partial_result", true);
         json_push_kv_str(&root, "schema_skew", f->schema_skew);
@@ -525,6 +547,7 @@ static char *status_brief_build_schema_skew_body(
     status_brief_trust_tier_read(agent, json_get(agent, "security_posture"),
                                  &f.trust_tier);
     status_brief_readiness_facts_read(agent, &f.readiness);
+    f.explorer_url = status_brief_explorer_url_read(agent);
     f.schema_skew = schema;
 
     return status_brief_compose_body(&f, err);
@@ -1018,6 +1041,10 @@ char *zcl_native_status_brief_body_within(long deadline_ms,
     /* v3 facts, OPTIONAL: a strictly-valid v2 document omits all five and
      * still produces a complete brief — that is the retained v2 reader. */
     status_brief_readiness_facts_read(&agent, &f.readiness);
+    /* The live Explorer URL, OPTIONAL the same way: an older node (or a
+     * stopped HTTPS listener) omits the member and the brief stays exactly
+     * the document it produced before. */
+    f.explorer_url = status_brief_explorer_url_read(&agent);
 
     char *out = status_brief_compose_body(&f, err);
     json_free(&agent);

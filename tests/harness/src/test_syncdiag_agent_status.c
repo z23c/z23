@@ -6,6 +6,7 @@
 #include "test/syncdiag_rpc_fixture.h"
 #include "test/test_block_map.h"
 #include "controllers/event_operator_snapshot_controller.h"
+#include "services/https_deferred_start.h"
 
 static bool operator_posture_fields_match(const struct json_value *out,
                                           bool expected, bool review)
@@ -1398,6 +1399,67 @@ static int syncdiag_cases_agent_status_capability_warning(void)
     return failures;
 }
 
+/* Explorer-URL probes for the agent summary: both states without binding
+ * sockets (https_explorer_set_running_probe_for_testing). */
+static bool syncdiag_explorer_probe_running(void) { return true; }
+static bool syncdiag_explorer_probe_stopped(void) { return false; }
+
+/* The agent summary carries the Explorer URL ONLY while the HTTPS listener
+ * is actually running: a live probe plus an announced URL emits
+ * explorer_url; the same announced URL with a stopped probe must omit the
+ * member entirely (fail-closed — no stale URL, zero schema change for a
+ * stopped Explorer). State is restored so later cases start clean. */
+static int syncdiag_cases_agent_status_explorer_url(void)
+{
+    int failures = 0;
+
+    /* announce_ready prints its one banner line first so this case's own
+     * "api: ... OK" verdict line stays intact. */
+    https_explorer_clear_ready();
+    https_explorer_announce_ready("node.example", NULL, 21443);
+    printf("api: agent summary carries the Explorer URL only while it runs... ");
+    {
+        struct rpc_table tbl;
+        rpc_table_init(&tbl);
+        register_event_rpc_commands(&tbl);
+        if (rpc_is_in_warmup(NULL, 0))
+            set_rpc_warmup_finished();
+
+        bool ok = true;
+        struct json_value params;
+        json_init(&params);
+        json_set_array(&params);
+
+        struct json_value running;
+        json_init(&running);
+        https_explorer_set_running_probe_for_testing(
+            syncdiag_explorer_probe_running);
+        ok = ok && rpc_table_execute(&tbl, "agent", &params, &running);
+        ok = ok && running.type == JSON_OBJ;
+        const char *url = json_get_str(json_get(&running, "explorer_url"));
+        ok = ok && url && strcmp(url, "https://node.example:21443/explorer") == 0;
+        json_free(&running);
+
+        struct json_value stopped;
+        json_init(&stopped);
+        https_explorer_set_running_probe_for_testing(
+            syncdiag_explorer_probe_stopped);
+        ok = ok && rpc_table_execute(&tbl, "agent", &params, &stopped);
+        ok = ok && stopped.type == JSON_OBJ;
+        ok = ok && json_get(&stopped, "explorer_url") == NULL;
+        ok = ok && strcmp(json_get_str(json_get(&stopped, "schema")),
+                          "zcl.public_status.v3") == 0;
+        json_free(&stopped);
+
+        json_free(&params);
+        https_explorer_set_running_probe_for_testing(NULL);
+        https_explorer_clear_ready();
+        if (ok) printf("OK\n");
+        else    { printf("FAIL\n"); failures++; }
+    }
+    return failures;
+}
+
 int syncdiag_cases_agent_status(void)
 {
     int failures = 0;
@@ -1412,6 +1474,7 @@ int syncdiag_cases_agent_status(void)
     failures += syncdiag_cases_agent_status_edge_states();
     failures += syncdiag_cases_agent_status_capability_blocker();
     failures += syncdiag_cases_agent_status_capability_warning();
+    failures += syncdiag_cases_agent_status_explorer_url();
 
     return failures;
 }

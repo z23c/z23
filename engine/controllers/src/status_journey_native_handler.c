@@ -178,6 +178,15 @@ static bool journey_is_obj(const struct json_value *v)
     return v && v->type == JSON_OBJ;
 }
 
+/* The one Explorer URL the journey may re-export: a non-empty https://
+ * string. Anything else (absent, empty, plain http) is omitted, never
+ * faked — the CLI card refuses non-https links the same way, so a journey
+ * that forwarded one would render nothing and lie in the JSON. */
+static const char *journey_explorer_url(const char *url)
+{
+    return url && url[0] && strncmp(url, "https://", 8) == 0 ? url : NULL;
+}
+
 /* Every fact the journey verdict and rendering read, parsed once from the
  * five status sources. String facts point into the parsed JSON, which
  * outlives the rendering. */
@@ -195,6 +204,9 @@ struct journey_facts {
     int64_t history_missing;
     /* The brief's zcl.status_trust.v1 object, NULL on an older node. */
     const struct json_value *trust;
+    /* The brief's live web Explorer URL, NULL when the member is absent,
+     * empty or not an https URL. Points into the parsed brief. */
+    const char *explorer_url;
     bool wallet_fields, persistence_healthy, encrypted, unlocked;
     bool prover_ready, checkpoint_healthy, witness_ready;
     const char *witness_state;
@@ -229,6 +241,8 @@ static void journey_read_chain(struct journey_facts *f,
     f->primary_blocker = json_get_str(json_get(brief, "primary_blocker"));
     const struct json_value *trust = json_get(brief, "trust");
     f->trust = journey_is_obj(trust) ? trust : NULL;
+    f->explorer_url = journey_explorer_url(
+        json_get_str(json_get(brief, "explorer_url")));
     /* Payment readiness follows the authoritative served frontier, not the
      * background archive FSM.  A node may keep fetching historical bodies
      * in blocks_download while H* has zero network gap and tip_follow=true. */
@@ -400,6 +414,8 @@ static void journey_render_chain(struct json_value *out,
     journey_render_history(out, f);
     if (f->trust)
         (void)json_push_kv(out, "trust", f->trust);
+    if (f->explorer_url)
+        (void)json_push_kv_str(out, "explorer_url", f->explorer_url);
 }
 
 static void journey_render_money(struct json_value *out,
@@ -619,6 +635,12 @@ static void journey_render_degraded_chain(struct json_value *out,
     status_push_int_if_known(out, "tip_height", tip_known, tip);
     /* The front door labels peers, not the tip: no tip age exists to report. */
     journey_push_unknown(out, "tip_age_s");
+    /* The live Explorer URL the front door re-probed (a stopped listener
+     * never carries one); same https-only rule as the healthy path. */
+    const char *explorer_url = journey_explorer_url(
+        json_get_str(json_get(st, "explorer_url")));
+    if (explorer_url)
+        (void)json_push_kv_str(out, "explorer_url", explorer_url);
 }
 
 static void journey_render_degraded_wallet(struct json_value *out)
