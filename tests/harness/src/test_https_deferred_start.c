@@ -1,7 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * test_https_deferred_start: the engine-owned deferred HTTPS start keeps the
- * configured ports. The start call is injected, so no socket is bound.
+ * configured ports, and the Explorer URL it publishes is the one URL
+ * `z23 status` may claim — only while the HTTPS listener actually runs. The
+ * start call and the running probe are injected, so no socket is bound.
  * Precondition: no HTTPS server is running in this test process. */
 
 #include "test/test_core.h"
@@ -38,6 +40,14 @@ static bool pending_now(void)
     bool pending = false;
     struct zcl_result q = https_deferred_start_pending(&pending);
     return q.ok && pending;
+}
+
+/* Test seam state for the running probe: current_url must prove BOTH the
+ * running and the not-running answer without binding a socket. */
+static bool g_probe_running;
+static bool running_probe(void)
+{
+    return g_probe_running;
 }
 
 /* Each case is its own function: TEST_CASE labels are function-scoped. */
@@ -235,15 +245,137 @@ static int case_check_announces_explorer_url(void)
     return failures;
 }
 
+/* A stopped listener never answers a URL, even after announce_ready
+ * recorded one: the live running check, not the recording, decides. */
+static int case_current_url_inactive_when_not_running(void)
+{
+    int failures = 0;
+    char url[512];
+    bool active = true;
+
+    TEST_CASE("https_explorer_current_url: not running means no URL")
+    {
+        https_explorer_clear_ready();
+        https_explorer_announce_ready("node.example", NULL, 21443);
+        g_probe_running = false;
+        struct zcl_result r = https_explorer_current_url(url, sizeof url,
+                                                          &active);
+        ASSERT_RESULT_OK(r);
+        ASSERT(!active);
+        ASSERT_EQ(url[0], '\0');
+        https_explorer_clear_ready();
+    }
+    TEST_END
+    return failures;
+}
+
+/* Running plus an announced URL answers that exact URL. */
+static int case_current_url_active_with_announced_url(void)
+{
+    int failures = 0;
+    char url[512];
+    bool active = false;
+
+    TEST_CASE("https_explorer_current_url: running serves the announced URL")
+    {
+        https_explorer_clear_ready();
+        https_explorer_announce_ready("node.example", NULL, 21443);
+        g_probe_running = true;
+        struct zcl_result r = https_explorer_current_url(url, sizeof url,
+                                                          &active);
+        ASSERT_RESULT_OK(r);
+        ASSERT(active);
+        ASSERT_STR_EQ(url, "https://node.example:21443/explorer");
+        https_explorer_clear_ready();
+    }
+    TEST_END
+    return failures;
+}
+
+/* clear_ready forgets the recording: still running, but the announced URL
+ * is gone — the answer becomes the fallback (or nothing), never the
+ * cleared URL. */
+static int case_current_url_clear_ready(void)
+{
+    int failures = 0;
+    char url[512];
+    bool active = false;
+
+    TEST_CASE("https_explorer_clear_ready: clears the announced URL")
+    {
+        https_explorer_clear_ready();
+        https_explorer_announce_ready("node.example", NULL, 22443);
+        g_probe_running = true;
+        struct zcl_result r = https_explorer_current_url(url, sizeof url,
+                                                          &active);
+        ASSERT_RESULT_OK(r);
+        ASSERT(active);
+        ASSERT_STR_EQ(url, "https://node.example:22443/explorer");
+
+        https_explorer_clear_ready();
+        active = true;
+        url[0] = 'x';
+        r = https_explorer_current_url(url, sizeof url, &active);
+        ASSERT_RESULT_OK(r);
+        ASSERT(strcmp(url, "https://node.example:22443/explorer") != 0);
+        if (active)
+            /* Nothing announced and (by this file's precondition) no
+             * listener bound: the live-port fallback, default 8443. */
+            ASSERT_STR_EQ(url, "https://127.0.0.1:8443/explorer");
+        else
+            ASSERT_EQ(url[0], '\0');
+        https_explorer_clear_ready();
+    }
+    TEST_END
+    return failures;
+}
+
+/* NULL arguments and a too-short buffer are refused fail-closed. */
+static int case_current_url_refuses_bad_inputs(void)
+{
+    int failures = 0;
+    char url[512];
+    char tiny[8];
+    bool active = true;
+
+    TEST_CASE("https_explorer_current_url: refuses bad inputs fail-closed")
+    {
+        https_explorer_clear_ready();
+        https_explorer_announce_ready("node.example", NULL, 21443);
+        g_probe_running = true;
+
+        struct zcl_result r = https_explorer_current_url(NULL, sizeof url,
+                                                          &active);
+        ASSERT(!r.ok);
+        ASSERT(!active);
+        r = https_explorer_current_url(url, 0, &active);
+        ASSERT(!r.ok);
+        ASSERT(!active);
+        r = https_explorer_current_url(url, sizeof url, NULL);
+        ASSERT(!r.ok);
+
+        r = https_explorer_current_url(tiny, sizeof tiny, &active);
+        ASSERT(!r.ok);
+        ASSERT(!active);
+        ASSERT_EQ(tiny[0], '\0');
+        https_explorer_clear_ready();
+    }
+    TEST_END
+    return failures;
+}
+
 int test_https_deferred_start(void)
 {
     int failures = 0;
 
     https_deferred_start_set_starter_for_testing(record_start);
+    https_explorer_set_running_probe_for_testing(running_probe);
     g_starts = 0;
+    g_probe_running = false;
 
     /* Drain any queued state so the cases start from "not pending". */
     https_deferred_start_check();
+    https_explorer_clear_ready();
 
     failures += case_format_url_picks_clickable_host();
     failures += case_format_url_refuses_bad_inputs();
@@ -253,7 +385,13 @@ int test_https_deferred_start(void)
     failures += case_check_when_not_pending();
     failures += case_second_check_no_double_start();
     failures += case_check_announces_explorer_url();
+    failures += case_current_url_inactive_when_not_running();
+    failures += case_current_url_active_with_announced_url();
+    failures += case_current_url_clear_ready();
+    failures += case_current_url_refuses_bad_inputs();
 
     https_deferred_start_set_starter_for_testing(NULL);
+    https_explorer_set_running_probe_for_testing(NULL);
+    https_explorer_clear_ready();
     return failures;
 }

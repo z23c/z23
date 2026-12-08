@@ -47,14 +47,37 @@ struct zcl_result https_explorer_format_url(const char *hostname,
 
 /* One everyday-user stdout line for an Explorer that just started
  * listening: "Explorer UI: <url>". Silently skips the banner when the
- * formatter refuses the inputs. */
+ * formatter refuses the inputs. On success this also records the URL as
+ * the one announced Explorer URL (see https_explorer_current_url). */
 void https_explorer_announce_ready(const char *hostname,
                                    const char *bind_address, int https_port);
+
+/* Forget the URL recorded by the last https_explorer_announce_ready.
+ * https_explorer_current_url re-checks the listener live, so a stopped
+ * server reports inactive regardless; this clears the recorded copy so a
+ * fresh process or a test starts from a clean slate. */
+void https_explorer_clear_ready(void);
+
+/* The one Explorer URL `z23 status` may show: the URL the last successful
+ * start announced, but ONLY while the HTTPS listener is actually running.
+ * Writes the URL into out and sets *active true (ZCL_OK) exactly in that
+ * state. When the listener is not running it returns ZCL_OK with *active
+ * false and out emptied — no URL is claimed, the caller must omit the
+ * member. When the server runs with nothing announced yet, it formats the
+ * URL from the live bound port (8443 when none is published). Fails
+ * closed (non-ok, *active false, out emptied) when out is NULL, cap is 0,
+ * active is NULL, or the URL does not fit in cap. */
+struct zcl_result https_explorer_current_url(char *out, size_t cap,
+                                             bool *active);
 
 #ifdef ZCL_TESTING
 /* Replace the start call (tests record arguments without binding sockets).
  * NULL restores https_server_start_on_port. */
 void https_deferred_start_set_starter_for_testing(https_deferred_start_fn fn);
+/* Replace the running probe https_explorer_current_url consults (tests
+ * drive both running states without binding sockets). NULL restores
+ * https_server_is_running. */
+void https_explorer_set_running_probe_for_testing(bool (*fn)(void));
 #endif
 
 #endif

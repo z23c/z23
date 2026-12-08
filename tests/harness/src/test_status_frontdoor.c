@@ -21,6 +21,7 @@
 #include "controllers/status_frontdoor.h"
 #include "controllers/status_native_helpers.h"
 #include "jobs/reducer_frontier.h"
+#include "services/https_deferred_start.h"
 #include "storage/progress_store.h"
 
 #include "json/json.h"
@@ -151,6 +152,59 @@ static int test_basic_shape(void)
     }
     failures += check_body_shape(&body, "basic");
     json_free(&body);
+    if (failures == 0)
+        printf("OK\n");
+    return failures;
+}
+
+/* Test seam state for the Explorer running probe: the member must be
+ * provable in BOTH listener states without binding a socket. */
+static bool fd_explorer_running;
+static bool fd_explorer_probe(void)
+{
+    return fd_explorer_running;
+}
+
+/* The Explorer URL member is live-gated: it carries the announced URL only
+ * while the HTTPS listener actually runs, and is absent the moment it does
+ * not — a stopped Explorer must never leave a stale URL in the body. */
+static int test_explorer_url_member(void)
+{
+    int failures = 0;
+    printf("status_frontdoor: explorer_url only while the listener runs... ");
+
+    https_explorer_set_running_probe_for_testing(fd_explorer_probe);
+    https_explorer_clear_ready();
+    https_explorer_announce_ready("node.example", NULL, 18443);
+
+    fd_explorer_running = true;
+    struct json_value body;
+    json_init(&body);
+    bool ok = status_frontdoor_dump_state_json(&body, NULL);
+    const struct json_value *url = ok ? json_get(&body, "explorer_url") : NULL;
+    if (!ok || !url || url->type != JSON_STR ||
+        strcmp(json_get_str(url), "https://node.example:18443/explorer") != 0) {
+        printf("FAIL (running: explorer_url is %s)\n",
+               url ? json_get_str(url) : "missing");
+        failures++;
+    }
+    json_free(&body);
+
+    fd_explorer_running = false;
+    json_init(&body);
+    ok = status_frontdoor_dump_state_json(&body, NULL);
+    url = ok ? json_get(&body, "explorer_url") : NULL;
+    if (!ok || url != NULL) {
+        printf("FAIL (stopped: explorer_url is %s)\n",
+               url ? json_get_str(url) : "unexpectedly present");
+        failures++;
+    }
+    json_free(&body);
+
+    /* Leave the process clean for every group that runs after this one. */
+    https_explorer_set_running_probe_for_testing(NULL);
+    https_explorer_clear_ready();
+
     if (failures == 0)
         printf("OK\n");
     return failures;
@@ -470,6 +524,7 @@ int test_status_frontdoor(void)
     failures += test_status_helper_bounds();
     failures += test_status_deadline_decimal();
     failures += test_basic_shape();
+    failures += test_explorer_url_member();
     failures += test_completes_under_held_lock();
     failures += test_peer_survey_counts_sync_states_as_ready();
     failures += test_peer_survey_heights();

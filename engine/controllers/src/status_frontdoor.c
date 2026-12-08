@@ -7,7 +7,10 @@
  *   - reducer_frontier_provable_tip_cached() / _floor()  — plain atomics;
  *   - agent_peer_snapshot_collect()                       — trylock + seqlock
  *                                                           cache, never blocks;
- *   - blocker_dump_state_json()                           — in-memory registry.
+ *   - blocker_dump_state_json()                           — in-memory registry;
+ *   - https_explorer_current_url()                         — a 512-byte mutex
+ *                                                           copy, never held
+ *                                                           across a call.
  * It takes NO progress_store_tx_lock and runs no COUNT(*), so the front door
  * stays answerable exactly when the reducer owns the write lock (the "RPC-dark
  * under load" defect the old 12-call body created). check_dumper_never_blocks
@@ -19,6 +22,7 @@
 #include "config/state_offer_service.h"
 #include "base/hex.h"
 
+#include "services/https_deferred_start.h"
 #include "services/operator_peer_snapshot_service.h"
 #include "jobs/reducer_frontier.h"
 #include "util/blocker.h"
@@ -138,6 +142,21 @@ static int64_t frontdoor_push_blockers(struct json_value *out)
     return core_count;
 }
 
+/* The Explorer URL the operator can actually open, but ONLY while the HTTPS
+ * listener is really running; a stopped Explorer is simply absent from the
+ * body, never a stale URL. Kept a helper (not inlined into the dumper body)
+ * for the same reason as the members above: the dumper body stays small and
+ * readable, and nothing here touches a blocking primitive — the mutex inside
+ * https_explorer_current_url is held only for a fixed-size buffer copy. */
+static void frontdoor_push_explorer_url(struct json_value *out)
+{
+    char url[512];
+    bool active = false;
+    struct zcl_result r = https_explorer_current_url(url, sizeof url, &active);
+    if (r.ok && active && url[0])
+        json_push_kv_str(out, "explorer_url", url);
+}
+
 bool status_frontdoor_dump_state_json(struct json_value *out, const char *key)
 {
     (void)key;
@@ -200,6 +219,9 @@ bool status_frontdoor_dump_state_json(struct json_value *out, const char *key)
                           json_get_int(gap_v) <= 2);
     json_push_kv_bool(out, "core_chain_healthy",
                       published && sync_near_tip && core_blockers == 0);
+
+    /* Explorer URL — omitted when the HTTPS listener is not running. */
+    frontdoor_push_explorer_url(out);
 
     /* Honest observability rollup: never a green ok over a dark member. */
     json_push_kv_bool(out, "all_members_fresh", json_size(&degraded) == 0);

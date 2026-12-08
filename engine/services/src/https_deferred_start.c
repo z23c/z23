@@ -7,6 +7,7 @@
 #include "net/https_server.h"
 #include "util/log_macros.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +23,16 @@ static char g_deferred_bind[64];
 static _Atomic bool g_deferred_pending = false;
 
 static https_deferred_start_fn g_starter = NULL;
+
+/* The one announced Explorer URL, the canonical source `z23 status` reads.
+ * g_url_mu is held only for fixed-size buffer copies (never across a call
+ * or a return), so a status read never waits on anything but a memcpy. */
+static char g_announced_explorer_url[512];
+static pthread_mutex_t g_url_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Test seam for the running check; NULL in production, where
+ * https_server_is_running() is consulted directly. */
+static bool (*g_running_probe)(void) = NULL;
 
 static bool port_in_range(int port)
 {
@@ -161,8 +172,69 @@ void https_explorer_announce_ready(const char *hostname,
         LOG_ERROR(DEFERRED_TAG, "%s", r.message);
         return;
     }
+    /* Record BEFORE the banner so the URL is visible to a status read the
+     * moment the operator sees the line. Same 512-byte budget as url, so
+     * the copy cannot truncate. */
+    pthread_mutex_lock(&g_url_mu);
+    snprintf(g_announced_explorer_url, sizeof g_announced_explorer_url,
+             "%s", url);
+    pthread_mutex_unlock(&g_url_mu);
     printf("Explorer UI: %s\n", url);
     LOG_INFO(DEFERRED_TAG, "Explorer UI ready at %s", url);
+}
+
+void https_explorer_clear_ready(void)
+{
+    pthread_mutex_lock(&g_url_mu);
+    g_announced_explorer_url[0] = '\0';
+    pthread_mutex_unlock(&g_url_mu);
+}
+
+struct zcl_result https_explorer_current_url(char *out, size_t cap,
+                                             bool *active)
+{
+    if (!out || cap == 0 || !active) {
+        if (active)
+            *active = false;
+        if (out && cap > 0)
+            out[0] = '\0';
+        return ZCL_ERR(-1, "explorer URL query needs a non-NULL out buffer "
+                       "with room and a non-NULL active flag");
+    }
+    *active = false;
+    out[0] = '\0';
+
+    bool running = g_running_probe ? g_running_probe()
+                                   : https_server_is_running();
+    if (!running)
+        return ZCL_OK;
+
+    /* Copy under the mutex, decide after the unlock: no hidden return and
+     * no branch can ever run with the lock held. */
+    char announced[sizeof g_announced_explorer_url];
+    pthread_mutex_lock(&g_url_mu);
+    memcpy(announced, g_announced_explorer_url, sizeof announced);
+    pthread_mutex_unlock(&g_url_mu);
+
+    if (announced[0] != '\0') {
+        size_t need = strlen(announced);
+        if (need >= cap)
+            return ZCL_ERR(-1, "announced explorer URL does not fit in %zu "
+                           "bytes", cap);
+        memcpy(out, announced, need + 1);
+        *active = true;
+        return ZCL_OK;
+    }
+
+    /* Server running with nothing announced yet (an outside start): fall
+     * back to the live bound port, else the usual 8443. The formatter
+     * empties out on refusal, so *active stays false — fail-closed. */
+    int port = https_server_port();
+    struct zcl_result r = https_explorer_format_url(
+        NULL, NULL, port > 0 ? port : 8443, out, cap);
+    if (r.ok)
+        *active = true;
+    return r;
 }
 
 void https_deferred_start_check(void)
@@ -190,5 +262,10 @@ void https_deferred_start_check(void)
 void https_deferred_start_set_starter_for_testing(https_deferred_start_fn fn)
 {
     g_starter = fn;
+}
+
+void https_explorer_set_running_probe_for_testing(bool (*fn)(void))
+{
+    g_running_probe = fn;
 }
 #endif
