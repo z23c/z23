@@ -25,11 +25,20 @@
 #include <inttypes.h>
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
+#include "json/json.h"
 
 /* Data structs (stats_ctx/shielded_stats/stats_chart_data), the
  * stats_q_i64 alias, and the section emitters live in
  * views/explorer_stats_internal.h + explorer_stats_sections.c
  * (shared stats-view internals). */
+
+/* JSON-RPC seam for the exact supply audit below: rpc_call is defined in
+ * the explorer controller family (explorer_controller.c) and declared in
+ * its private explorer_controller_internal.h. Views must not add another
+ * family's *_internal.h include (that baseline is shrink-only debt), so
+ * this prototype mirrors the controller declaration exactly. */
+int rpc_call(const char *method, const char *params_json,
+             char *out, size_t outmax);
 
 /* Generate CSS for tab sections — each section needs unique IDs */
 static void stats_tab_css(char *r, size_t max, size_t *off,
@@ -316,6 +325,132 @@ static void render_tabbed_chart(char *r, size_t max, size_t *off,
     APPEND(*off, r, max, "</div>");
 }
 
+/* -- Exact Supply Audit (getsupplyinfo) ---------------------------
+ *
+ * The node's getsupplyinfo RPC returns the exact-to-the-zatoshi monetary
+ * balance sheet. Its *_zcl fields are decimal renderings of the exact
+ * *_zat integers; this view validates the integers and formats them
+ * locally, so the page carries one authoritative number per pool. When
+ * the RPC cannot serve the full field set (offline explorer, RPC proxy
+ * down, partial payload) the fetch fails and the existing
+ * scheduled-supply display stays untouched: zero regression on offline
+ * and stub renders. */
+
+struct supply_audit {
+    int64_t scheduled_subsidy_zat;
+    int64_t circulating_zat;
+    int64_t transparent_zat;
+    int64_t sprout_zat;
+    int64_t sapling_zat;
+    int64_t unclaimed_and_burned_zat;
+    int64_t utxo_count;
+    bool conservation_ok;
+};
+
+/* Parse the getsupplyinfo result object into out. Every exact field must
+ * be present with the right type; anything short is a refusal, not a
+ * partial sheet. */
+static bool stats_supply_parse_result(const struct json_value *res,
+                                      struct supply_audit *out)
+{
+    static const char *const k_keys[] = {
+        "scheduled_subsidy_zat", "circulating_zat", "transparent_zat",
+        "sprout_zat", "sapling_zat", "unclaimed_and_burned_zat",
+        "utxo_count",
+    };
+    int64_t *const dsts[] = {
+        &out->scheduled_subsidy_zat, &out->circulating_zat,
+        &out->transparent_zat, &out->sprout_zat, &out->sapling_zat,
+        &out->unclaimed_and_burned_zat, &out->utxo_count,
+    };
+    static_assert(sizeof(k_keys) / sizeof(k_keys[0]) ==
+                      sizeof(dsts) / sizeof(dsts[0]),
+                  "getsupplyinfo key and destination tables must match");
+    if (!res || res->type != JSON_OBJ)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    for (size_t i = 0; i < sizeof(k_keys) / sizeof(k_keys[0]); i++) {
+        const struct json_value *v = json_get(res, k_keys[i]);
+        if (!v || v->type != JSON_INT)
+            return false; // raw-return-ok:fallback-to-scheduled-supply
+        *dsts[i] = v->val.i;
+    }
+    const struct json_value *con = json_get(res, "conservation_ok");
+    if (!con || con->type != JSON_BOOL)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    out->conservation_ok = con->val.b;
+    return true;
+}
+
+/* Fetch the exact supply sheet over JSON-RPC (instant mode: no block-body
+ * audit). Returns false with *out zeroed whenever the node cannot serve
+ * the complete exact field set. */
+static bool stats_supply_audit_fetch(struct supply_audit *out)
+{
+    memset(out, 0, sizeof(*out));
+    char buf[8192];
+    int n = rpc_call("getsupplyinfo", "[]", buf, sizeof(buf));
+    if (n <= 0)
+        return false; // raw-return-ok:fallback-to-scheduled-supply
+    buf[sizeof(buf) - 1] = '\0';
+    size_t len = (size_t)n < sizeof(buf) - 1 ? (size_t)n : strlen(buf);
+
+    struct json_value rpc;
+    json_init(&rpc);
+    bool parsed = json_read(&rpc, buf, len);
+    bool ok = parsed && json_is_null(json_get(&rpc, "error")) &&
+              stats_supply_parse_result(json_get(&rpc, "result"), out);
+    json_free(&rpc);
+    return ok;
+}
+
+/* Render the Exact Supply Audit section. Every amount is an exact
+ * zatoshi integer from the node's coins store, formatted to 8 decimals;
+ * the conservation badge reflects the node's own conservation check. */
+static size_t emit_supply_audit(uint8_t *r, size_t max, size_t off,
+                                const struct supply_audit *sa)
+{
+    char sched[32], circ[32], trans[32], sprout[32], sapling[32], gap[32];
+    zcl_format_zcl(sched, sizeof(sched), sa->scheduled_subsidy_zat);
+    zcl_format_zcl(circ, sizeof(circ), sa->circulating_zat);
+    zcl_format_zcl(trans, sizeof(trans), sa->transparent_zat);
+    zcl_format_zcl(sprout, sizeof(sprout), sa->sprout_zat);
+    zcl_format_zcl(sapling, sizeof(sapling), sa->sapling_zat);
+    zcl_format_zcl(gap, sizeof(gap), sa->unclaimed_and_burned_zat);
+
+    APPEND(off, r, max,
+        "<h2>Exact Supply Audit</h2>"
+        "<p style='color:#888;margin:-4px 0 12px;font-size:14px'>"
+        "Exact-to-the-zatoshi monetary conservation from this node's coins "
+        "store and shielded pool accounting. Scheduled subsidy minus the "
+        "unclaimed/burned gap equals the transparent + Sprout + Sapling "
+        "pools; their sum is the circulating supply.</p>"
+        "<div class='stats-row'>"
+        "<div class='stat'><div class='num'>%s ZCL</div>"
+        "<div class='lbl'>Circulating Supply (exact)</div></div>"
+        "<div class='stat'><div class='num'>%s ZCL</div>"
+        "<div class='lbl'>Scheduled Subsidy (exact)</div></div>"
+        "<div class='stat'><div class='num'>%s</div>"
+        "<div class='lbl'>Conservation Check</div></div>"
+        "</div>"
+        "<div class='card'><div class='grid'>"
+        "<div class='label'>Transparent UTXO Pool</div>"
+        "<div class='val amount'>%s ZCL &mdash; %" PRId64 " UTXOs</div>"
+        "<div class='label'>Sprout Shielded Pool</div>"
+        "<div class='val amount'>%s ZCL</div>"
+        "<div class='label'>Sapling Shielded Pool</div>"
+        "<div class='val amount'>%s ZCL</div>"
+        "<div class='label'>Unclaimed / Burned Gap</div>"
+        "<div class='val amount'>%s ZCL</div>"
+        "</div></div>",
+        circ, sched,
+        sa->conservation_ok
+            ? "<span style='color:#33ff99;font-weight:700'>VERIFIED</span>"
+            : "<span style='color:#ff9933;font-weight:700'>CHECK</span>",
+        trans, sa->utxo_count,
+        sprout, sapling, gap);
+    return off;
+}
+
 static size_t explorer_stats_build_verified_summary(uint8_t *r, size_t max,
                                                     sqlite3 *db)
 {
@@ -353,7 +488,19 @@ static size_t explorer_stats_build_verified_summary(uint8_t *r, size_t max,
         "<div class='stat'><div class='num'>%s ZCL</div><div class='lbl'>Transparent UTXO Value</div></div>"
         "<div class='stat'><div class='num'>%" PRId64 "</div><div class='lbl'>Dust UTXOs</div></div>"
         "<div class='stat'><div class='num'>%" PRId64 "</div><div class='lbl'>Nonzero Addresses</div></div>"
-        "</div>"
+        "</div>",
+        chain_height, supply_str, utxo_count,
+        utxo_str, dust, nonzero_addresses);
+
+    /* While the projection backfills, the exact node-side sheet is the
+     * most trustworthy supply number on this page: show it when the RPC
+     * serves the complete field set, keep the scheduled display above
+     * otherwise. */
+    struct supply_audit audit;
+    if (stats_supply_audit_fetch(&audit))
+        off = emit_supply_audit(r, max, off, &audit);
+
+    APPEND(off, (char *)r, max,
         "<h2>Index Coverage</h2>"
         "<table class='txlist'>"
         "<tr><th>Table</th><th>Rows</th></tr>"
@@ -369,8 +516,6 @@ static size_t explorer_stats_build_verified_summary(uint8_t *r, size_t max,
         "Check back after that finishes to see these charts."
         "</p>"
         EXPLORER_FOOTER,
-        chain_height, supply_str, utxo_count,
-        utxo_str, dust, nonzero_addresses,
         block_rows, tx_rows, utxo_count, addresses);
     return off;
 }
@@ -722,6 +867,15 @@ size_t explorer_stats_build(uint8_t *r, size_t buf_max, const char *datadir)
     off = emit_stats_header(r, max, off, &ctx);
     off = emit_section_1_network(r, max, off, &ctx);
     off = emit_section_1b_economy(r, max, off, &ctx);
+
+    /* Exact Supply Audit: rendered only when getsupplyinfo serves the
+     * complete exact field set. Otherwise the scheduled-supply display
+     * in the sections above remains the page's supply source, so
+     * offline and stub renders are unchanged. */
+    struct supply_audit audit;
+    if (stats_supply_audit_fetch(&audit))
+        off = emit_supply_audit(r, max, off, &audit);
+
     off = emit_section_2_chain_history(r, max, off, &ctx);
     off = emit_section_3_block_records(r, max, off, &ctx);
 

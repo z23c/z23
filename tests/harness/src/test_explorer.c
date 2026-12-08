@@ -276,6 +276,262 @@ static int ex_shielded_sign_witness(void)
     return failures;
 }
 
+/* ── Exact Supply Audit section (getsupplyinfo on the stats page) ── */
+
+/* Inproc getsupplyinfo stub modes. */
+enum {
+    EX_SUPPLY_RPC_DEAD,     /* transport failure: rpc_call returns -1 */
+    EX_SUPPLY_RPC_EXACT,    /* full exact sheet, conservation holds */
+    EX_SUPPLY_RPC_CHECK,    /* full exact sheet, conservation broken */
+    EX_SUPPLY_RPC_ERROR,    /* JSON-RPC error envelope */
+    EX_SUPPLY_RPC_PARTIAL,  /* result object missing exact fields */
+};
+static int ex_supply_rpc_mode = EX_SUPPLY_RPC_DEAD;
+
+/* Full exact sheet: every zatoshi value is conservation-consistent
+ * (scheduled - unclaimed == transparent + sprout + sapling == circulating). */
+static const char ex_supply_exact_json[] =
+    "{\"result\":{"
+    "\"height\":3346234,"
+    "\"transactions\":4500000,"
+    "\"utxo_count\":1342557,"
+    "\"scheduled_subsidy_zat\":1052468906250000,"
+    "\"scheduled_subsidy_zcl\":\"10524689.06250000\","
+    "\"transparent_zat\":1047346854488661,"
+    "\"transparent_zcl\":\"10473468.54488661\","
+    "\"sprout_zat\":3600000000000,"
+    "\"sprout_zcl\":\"36000.00000000\","
+    "\"sapling_zat\":1481440115073,"
+    "\"sapling_zcl\":\"14814.40115073\","
+    "\"circulating_zat\":1052428294603734,"
+    "\"circulating_zcl\":\"10524282.94603734\","
+    "\"unclaimed_and_burned_zat\":40611646266,"
+    "\"unclaimed_and_burned_zcl\":\"406.11646266\","
+    "\"pools_monitored\":true,"
+    "\"conservation_ok\":true,"
+    "\"equation\":\"scheduled_subsidy_zat - unclaimed_and_burned_zat == transparent_zat + sprout_zat + sapling_zat\""
+    "},\"error\":null}";
+
+/* Exact sheet with a broken conservation identity: the badge must drop
+ * from VERIFIED to CHECK instead of masking the disagreement. */
+static const char ex_supply_check_json[] =
+    "{\"result\":{"
+    "\"height\":100,"
+    "\"utxo_count\":42,"
+    "\"scheduled_subsidy_zat\":100000000000,"
+    "\"scheduled_subsidy_zcl\":\"1000.00000000\","
+    "\"transparent_zat\":90000000000,"
+    "\"transparent_zcl\":\"900.00000000\","
+    "\"sprout_zat\":5000000000,"
+    "\"sprout_zcl\":\"50.00000000\","
+    "\"sapling_zat\":0,"
+    "\"sapling_zcl\":\"0.00000000\","
+    "\"circulating_zat\":95000000000,"
+    "\"circulating_zcl\":\"950.00000000\","
+    "\"unclaimed_and_burned_zat\":60000000000,"
+    "\"unclaimed_and_burned_zcl\":\"600.00000000\","
+    "\"pools_monitored\":true,"
+    "\"conservation_ok\":false"
+    "},\"error\":null}";
+
+static int ex_supply_rpc_stub(const char *method, const char *params,
+                              char *out, size_t max)
+{
+    (void)params;
+    if (strcmp(method, "getsupplyinfo") != 0)
+        return -1;
+    switch (ex_supply_rpc_mode) {
+    case EX_SUPPLY_RPC_EXACT:
+        return snprintf(out, max, "%s", ex_supply_exact_json);
+    case EX_SUPPLY_RPC_CHECK:
+        return snprintf(out, max, "%s", ex_supply_check_json);
+    case EX_SUPPLY_RPC_ERROR:
+        return snprintf(out, max, "%s",
+            "{\"result\":null,\"error\":{\"code\":-32601,"
+            "\"message\":\"Method not found\"}}");
+    case EX_SUPPLY_RPC_PARTIAL:
+        return snprintf(out, max, "%s",
+            "{\"result\":{\"height\":100,"
+            "\"scheduled_subsidy_zat\":125000000000},\"error\":null}");
+    default:
+        return -1;
+    }
+}
+
+/* Seed a stats fixture whose block history is usable (deep-stats render)
+ * or unusable (duplicate height forces the verified-summary render). */
+static bool ex_supply_seed_dir(const char *dir, bool duplicate_height)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    sqlite3 *db = NULL;
+    int64_t incoming = 0, outgoing = 0;
+    bool ok = sqlite3_open(path, &db) == SQLITE_OK;
+    if (ok) ok = ex_shielded_seed(db, &incoming, &outgoing);
+    if (ok && duplicate_height)
+        ok = sqlite3_exec(db,
+            "INSERT INTO blocks VALUES(0,zeroblob(32),1478403829,3,1,"
+            "520617983,0,0)",
+            NULL, NULL, NULL) == SQLITE_OK;
+    if (db) sqlite3_close(db);
+    return ok;
+}
+
+/* Build the stats page with the stub bound for the duration of the
+ * build, then restore the process-wide inproc hook to NULL. */
+static size_t ex_supply_build_page(uint8_t *out, size_t cap, const char *dir)
+{
+    explorer_set_inproc_rpc(ex_supply_rpc_stub);
+    size_t n = explorer_stats_build(out, cap, dir);
+    explorer_set_inproc_rpc(NULL);
+    ex_supply_rpc_mode = EX_SUPPLY_RPC_DEAD;
+    return n;
+}
+
+static int ex_supply_page_marks(const char *page, size_t n, bool seeded,
+                                const char *const marks[], size_t count)
+{
+    int failures = 0;
+    bool base = seeded && page && n > 0 && n < 1048576;
+    if (!base) {
+        printf("explorer: supply audit fixture setup... FAIL\n");
+        return 1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        bool ok = strstr(page, marks[i]) != NULL;
+        printf("explorer: supply audit page has %s... %s\n",
+               marks[i], ok ? "OK" : "FAIL");
+        if (!ok) failures++;
+    }
+    return failures;
+}
+
+static int ex_supply_audit_exact(void)
+{
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "explorer", "supply_exact");
+    bool seeded = ex_supply_seed_dir(dir, false);
+    uint8_t *out = malloc(1048576); // raw-alloc-ok:test-fixture
+    ex_supply_rpc_mode = EX_SUPPLY_RPC_EXACT;
+    size_t n = out ? ex_supply_build_page(out, 1048575, dir) : 0;
+    if (out) out[n < 1048576 ? n : 1048575] = 0;
+    static const char *const marks[] = {
+        "<h2>Exact Supply Audit</h2>",
+        "Circulating Supply (exact)",
+        "10524282.94603734 ZCL",
+        "Scheduled Subsidy (exact)",
+        "10524689.06250000 ZCL",
+        "10473468.54488661 ZCL",
+        "1342557 UTXOs",
+        "36000.00000000 ZCL",
+        "14814.40115073 ZCL",
+        "406.11646266 ZCL",
+        "VERIFIED",
+        "Sapling Pool (Modern Privacy)", /* audit displaces nothing */
+    };
+    int failures = ex_supply_page_marks(out ? (char *)out : NULL, n, seeded,
+                                        marks, sizeof(marks) / sizeof(marks[0]));
+    bool no_check = out && strstr((char *)out, "CHECK") == NULL;
+    printf("explorer: supply audit shows no CHECK badge... %s\n",
+           no_check ? "OK" : "FAIL");
+    if (!no_check) failures++;
+    free(out);
+    if (!fixture_rm_ok(dir)) failures++;
+    return failures;
+}
+
+static int ex_supply_audit_check_badge(void)
+{
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "explorer", "supply_check");
+    bool seeded = ex_supply_seed_dir(dir, false);
+    uint8_t *out = malloc(1048576); // raw-alloc-ok:test-fixture
+    ex_supply_rpc_mode = EX_SUPPLY_RPC_CHECK;
+    size_t n = out ? ex_supply_build_page(out, 1048575, dir) : 0;
+    if (out) out[n < 1048576 ? n : 1048575] = 0;
+    static const char *const marks[] = {
+        "<h2>Exact Supply Audit</h2>",
+        "950.00000000 ZCL",
+        "900.00000000 ZCL",
+        "600.00000000 ZCL",
+        "CHECK",
+    };
+    int failures = ex_supply_page_marks(out ? (char *)out : NULL, n, seeded,
+                                        marks, sizeof(marks) / sizeof(marks[0]));
+    bool no_verified = out && strstr((char *)out, "VERIFIED") == NULL;
+    printf("explorer: broken conservation drops VERIFIED... %s\n",
+           no_verified ? "OK" : "FAIL");
+    if (!no_verified) failures++;
+    free(out);
+    if (!fixture_rm_ok(dir)) failures++;
+    return failures;
+}
+
+/* Fallback contract: no audit markup anywhere on the page, while the
+ * scheduled-supply display and the economy section still render. */
+static bool ex_supply_fallback_page_ok(const char *page, size_t n)
+{
+    return page && n > 0 && n < 1048576 &&
+           strstr(page, "Exact Supply Audit") == NULL &&
+           strstr(page, "VERIFIED") == NULL &&
+           strstr(page, "CHECK") == NULL &&
+           strstr(page, "Circulating Supply (ZCL)") != NULL &&
+           strstr(page, "Economy &amp; Emission") != NULL;
+}
+
+static int ex_supply_audit_fallback_case(int mode, const char *label)
+{
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "explorer", "supply_fallback");
+    bool seeded = ex_supply_seed_dir(dir, false);
+    uint8_t *out = malloc(1048576); // raw-alloc-ok:test-fixture
+    ex_supply_rpc_mode = mode;
+    size_t n = out ? ex_supply_build_page(out, 1048575, dir) : 0;
+    if (out) out[n < 1048576 ? n : 1048575] = 0;
+    bool ok = seeded && out &&
+              ex_supply_fallback_page_ok((const char *)out, n);
+    printf("explorer: supply audit %s falls back to scheduled supply... %s\n",
+           label, ok ? "OK" : "FAIL");
+    free(out);
+    int failures = ok ? 0 : 1;
+    if (!fixture_rm_ok(dir)) failures++;
+    return failures;
+}
+
+static int ex_supply_audit_fallback(void)
+{
+    return ex_supply_audit_fallback_case(EX_SUPPLY_RPC_ERROR, "RPC error") +
+           ex_supply_audit_fallback_case(EX_SUPPLY_RPC_PARTIAL, "partial payload") +
+           ex_supply_audit_fallback_case(EX_SUPPLY_RPC_DEAD, "dead transport");
+}
+
+static int ex_supply_audit_summary(void)
+{
+    /* Duplicate height makes the projection unusable: the page renders
+     * the verified summary, which still carries the exact audit when the
+     * node serves it (and the scheduled Consensus Supply either way). */
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "explorer", "supply_summary");
+    bool seeded = ex_supply_seed_dir(dir, true);
+    uint8_t *out = malloc(1048576); // raw-alloc-ok:test-fixture
+    ex_supply_rpc_mode = EX_SUPPLY_RPC_EXACT;
+    size_t n = out ? ex_supply_build_page(out, 1048575, dir) : 0;
+    if (out) out[n < 1048576 ? n : 1048575] = 0;
+    static const char *const marks[] = {
+        "ZClassic Stats",
+        "Consensus Supply",
+        "<h2>Exact Supply Audit</h2>",
+        "10524282.94603734 ZCL",
+        "VERIFIED",
+    };
+    int failures = ex_supply_page_marks(out ? (char *)out : NULL, n, seeded,
+                                        marks, sizeof(marks) / sizeof(marks[0]));
+    free(out);
+    if (!fixture_rm_ok(dir)) failures++;
+    return failures;
+}
+
+
 static const char ex_favicon_header[] =
     "HTTP/1.1 200 OK\r\n"
     "Content-Type: image/png\r\n"
@@ -2746,6 +3002,10 @@ int test_explorer(void)
     failures += ex_svg_chart_boundaries();
     failures += ex_mirror_address_availability();
     failures += ex_shielded_sign_witness();
+    failures += ex_supply_audit_exact();
+    failures += ex_supply_audit_check_badge();
+    failures += ex_supply_audit_fallback();
+    failures += ex_supply_audit_summary();
     failures += ex_favicon_boundaries();
     failures += ex_route_precedence_witness();
     failures += ex_route_native_chain_witness();
