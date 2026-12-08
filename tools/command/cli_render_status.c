@@ -939,13 +939,102 @@ size_t zcl_cli_render_validation_status(const struct json_value *root,
                               "zcl.validation_status.v1", validation_card);
 }
 
+/* ── zcl.chain_tip.v1 human card ──────────────────────────────────── */
+
+/* age_seconds in the microseconds blockers_age formats, clamped so the
+ * scaling cannot overflow a signed int64. */
+static int64_t tip_age_us(int64_t seconds)
+{
+    if (seconds > INT64_MAX / 1000000)
+        return INT64_MAX;
+    return seconds * 1000000;
+}
+
+/* The " (1m ago)" headline tail, empty when the tip's age is unknown
+ * (the field is absent, null, or negative behind a skewed clock). */
+static void tip_age_tail(char *out, size_t cap, int64_t age_seconds)
+{
+    out[0] = '\0';
+    if (age_seconds < 0)
+        return;
+    char age[24];
+    blockers_age(age, sizeof(age), tip_age_us(age_seconds));
+    (void)snprintf(out, cap, " (%s ago)", age);
+}
+
+/* Line 1: the tip height, with the age tail when the age is known. */
+static void tip_headline(struct status_card *card,
+                         const struct zcl_cli_render_env *env,
+                         int64_t height, const char *tail)
+{
+    char line[96];
+    (void)snprintf(line, sizeof(line), "Chain tip: block %lld%s",
+                   (long long)height, tail);
+    status_put_ascii_fit(card, line, env->ansi);
+}
+
+/* The tip hash row: the full 64-hex block identity, wrapped to the card
+ * width by the row fitter instead of truncated. */
+static void tip_hash_row(struct status_card *card, const char *hash)
+{
+    char row[96];
+    (void)snprintf(row, sizeof(row), "  hash      %s", hash);
+    status_put_ascii_fit(card, row, false);
+}
+
+/* The difficulty row, printed as carried (real or whole number) and
+ * omitted when the document has none worth showing. */
+static void tip_difficulty_row(struct status_card *card,
+                               const struct json_value *v)
+{
+    char row[64];
+    if (v && v->type == JSON_REAL && v->val.d > 0.0)
+        (void)snprintf(row, sizeof(row), "  difficulty %.2f", v->val.d);
+    else if (v && v->type == JSON_INT && v->val.i > 0)
+        (void)snprintf(row, sizeof(row), "  difficulty %lld",
+                       (long long)v->val.i);
+    else
+        return;
+    status_put_ascii_fit(card, row, false);
+}
+
+/* The whole card: one bold headline with the tip's human age, the
+ * wrapped full hash, the difficulty when present, then the one next
+ * command. The raw facts a node operator wants (unix time, decimal
+ * bits, chain-work hex, _page telemetry) are machine copy and never
+ * reach the human card. */
+static void chain_tip_card(struct status_card *card,
+                           const struct zcl_cli_render_env *env,
+                           const struct json_value *data)
+{
+    const struct json_value *age = json_get(data, "age_seconds");
+    int64_t age_seconds = age && age->type == JSON_INT ? age->val.i : -1;
+    char tail[32];
+    tip_age_tail(tail, sizeof(tail), age_seconds);
+    tip_headline(card, env, status_int(data, "height", 0), tail);
+    tip_hash_row(card, status_text(data, "hash", "?"));
+    tip_difficulty_row(card, json_get(data, "difficulty"));
+    status_next(card, "z23 status");
+}
+
+size_t zcl_cli_render_chain_tip(const struct json_value *root,
+                                const struct zcl_cli_render_env *env,
+                                char *out, size_t cap)
+{
+    return status_schema_card(root, env, out, cap, "zcl.chain_tip.v1",
+                              chain_tip_card);
+}
+
 /* The shape-keyed success-card chain behind render_card() in
- * cli_render.c: first matching schema wins, 0 when none does. */
+ * cli_render.c: supply, chain tip, sync status, validation status,
+ * blockers — first matching schema wins, 0 when none does. */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap)
 {
     size_t n = zcl_cli_render_supply(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_chain_tip(root, env, out, cap);
     if (n == 0)
         n = zcl_cli_render_sync_status(root, env, out, cap);
     if (n == 0)

@@ -6351,6 +6351,239 @@ static int test_validation_card_dispatch(void)
 
 #undef VALIDATION_DOC
 
+/* ── zcl.chain_tip.v1 human card (cli_render_status.c) ────────────── */
+
+/* Envelope around one zcl.chain_tip.v1 data object. */
+#define TIP_DOC(data) \
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"core.chain.tip\"," \
+    "\"ok\":true,\"data_schema\":\"zcl.chain_tip.v1\",\"data\":{" data "}}"
+
+/* The live reply a healthy node gives: every machine fact the RPC
+ * carries (raw unix time, decimal bits, chain-work hex, the _page
+ * descriptor) is present so the test proves none of it reaches the
+ * human card. */
+static const char TIP_HEALTHY_DOC[] = TIP_DOC(
+    "\"height\":3347104,"
+    "\"hash\":\"000000009e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b"
+    "6c7d8e9f0a1b2c3d4e5f6a7b\","
+    "\"time\":1796769546,\"age_seconds\":90,"
+    "\"work\":\"0000000000000000000000000000000000000000000000000e6a2f9a1b\","
+    "\"bits\":504131527,\"difficulty\":164.67,"
+    "\"_page\":{\"view\":\"normal\",\"total_fields\":7,\"included\":7,"
+    "\"truncated\":false}");
+
+/* Render doc through the chain tip card into out; false when the card
+ * refuses (machine output, wrong shape, or a short buffer). */
+static bool tip_card_try(const char *doc, int width, bool ansi,
+                         char *out, size_t cap, size_t *len)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    *len = 0;
+    if (json_read(&root, doc, strlen(doc))) {
+        *len = zcl_cli_render_chain_tip(&root, &e, out, cap);
+        json_free(&root);
+    }
+    return *len > 0;
+}
+
+static int test_chain_tip_card_healthy(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("chain tip card: healthy tip is one headline and clean rows") {
+        ASSERT(tip_card_try(TIP_HEALTHY_DOC, 80, false, out, sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, "Chain tip: block 3347104 (1m ago)\n"
+                           "  hash      000000009e1f2a3b4c5d6e7f"
+                           "8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d"
+                           "4e5f6a7b\n"
+                           "  difficulty 164.67\n"
+                           "next: z23 status\n");
+        /* every machine fact in the document stays off the card */
+        ASSERT(strstr(out, "time") == NULL);
+        ASSERT(strstr(out, "1796769546") == NULL);
+        ASSERT(strstr(out, "bits") == NULL);
+        ASSERT(strstr(out, "504131527") == NULL);
+        ASSERT(strstr(out, "work") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        ASSERT(strstr(out, "total_fields") == NULL);
+        ASSERT(strstr(out, "truncated") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        /* 40 columns: the same card, the full hash wrapped 40/24 */
+        ASSERT(tip_card_try(TIP_HEALTHY_DOC, 40, false, out, sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "Chain tip: block 3347104 (1m ago)\n") != NULL);
+        ASSERT(strstr(out, "  hash     \n") != NULL);
+        ASSERT(strstr(out, "000000009e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b\n")
+               != NULL);
+        ASSERT(strstr(out, "6c7d8e9f0a1b2c3d4e5f6a7b\n") != NULL);
+        ASSERT(strstr(out, "000000009e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b"
+                           "6c7d8e9f0a1b2c3d4e5f6a7b") == NULL);
+        ASSERT(strstr(out, "  difficulty 164.67\n") != NULL);
+        ASSERT(strstr(out, "next: z23 status\n") != NULL);
+
+        /* bold headline on an ANSI terminal; the fact rows stay plain */
+        ASSERT(tip_card_try(TIP_HEALTHY_DOC, 80, true, out, sizeof(out), &n));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mChain tip: block 3347104 (1m ago)\033[0m\n")
+               != NULL);
+        cr_strip_ansi(out);
+        ASSERT(strstr(out, "  difficulty 164.67\n") != NULL);
+        ASSERT(strstr(out, "next: z23 status\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_chain_tip_card_ages(void)
+{
+    int failures = 0;
+    TEST("chain tip card: age renders <1s, 45s, 2h, 3d, or nothing") {
+        static const struct { const char *doc, *headline; } cases[] = {
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":0"),
+             "Chain tip: block 10 (<1s ago)\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":45"),
+             "Chain tip: block 10 (45s ago)\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":7200"),
+             "Chain tip: block 10 (2h ago)\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":259200"),
+             "Chain tip: block 10 (3d ago)\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\""),
+             "Chain tip: block 10\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":-5"),
+             "Chain tip: block 10\n"},
+            {TIP_DOC("\"height\":10,\"hash\":\"00\",\"age_seconds\":null"),
+             "Chain tip: block 10\n"},
+        };
+        char out[512];
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            size_t n;
+            ASSERT(tip_card_try(cases[i].doc, 80, false, out, sizeof(out), &n));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, cases[i].headline) != NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, 80));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_chain_tip_card_difficulty(void)
+{
+    int failures = 0;
+    TEST("chain tip card: difficulty prints real or whole, or nothing") {
+        static const struct { const char *doc, *row; } cases[] = {
+            {TIP_DOC("\"height\":1,\"hash\":\"00\",\"difficulty\":164.67"),
+             "  difficulty 164.67\n"},
+            {TIP_DOC("\"height\":1,\"hash\":\"00\",\"difficulty\":7"),
+             "  difficulty 7\n"},
+            {TIP_DOC("\"height\":1,\"hash\":\"00\",\"difficulty\":0"),
+             NULL},
+            {TIP_DOC("\"height\":1,\"hash\":\"00\",\"difficulty\":-2.5"),
+             NULL},
+            {TIP_DOC("\"height\":1,\"hash\":\"00\""),
+             NULL},
+        };
+        char out[512];
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            size_t n;
+            ASSERT(tip_card_try(cases[i].doc, 80, false, out, sizeof(out), &n));
+            ASSERT(n > 0 && n == strlen(out));
+            if (cases[i].row)
+                ASSERT(strstr(out, cases[i].row) != NULL);
+            else
+                ASSERT(strstr(out, "difficulty") == NULL);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_chain_tip_card_refusals(void)
+{
+    int failures = 0;
+    char out[512];
+    TEST("chain tip card declines machines, other shapes, short buffers") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        struct json_value root;
+        ASSERT(json_read(&root, TIP_HEALTHY_DOC, strlen(TIP_HEALTHY_DOC)));
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_chain_tip(&root, &machine, out, sizeof(out))
+               == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_chain_tip(NULL, &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_chain_tip(&root, &e, NULL, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_chain_tip(&root, &e, out, 0) == 0);
+        ASSERT(zcl_cli_render_chain_tip(&root, &e, out, 16) == 0);
+        ASSERT(out[0] == '\0' && strlen(out) < sizeof(out));
+        json_free(&root);
+
+        static const char *const wrong[] = {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.chain_supply.v1\",\"data\":{\"height\":1}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.chain_tip.v1\",\"data\":[]}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.chain_tip.v1\"}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+            "{\"height\":1}}",
+        };
+        for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            ASSERT(json_read(&root, wrong[i], strlen(wrong[i])));
+            memset(out, 'Q', sizeof(out));
+            ASSERT(zcl_cli_render_chain_tip(&root, &e, out, sizeof(out))
+                   == 0);
+            ASSERT(out[0] == 'Q');
+            json_free(&root);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_chain_tip_card_dispatch(void)
+{
+    int failures = 0;
+    char out[2048];
+    char direct[2048];
+    size_t n;
+    TEST("chain tip card renders through zcl_cli_render_doc, human only") {
+        struct zcl_cli_render_env e = cr_env(80, false);
+        struct zcl_cli_render_env machine = cr_env(80, false);
+        machine.human = false;
+        n = zcl_cli_render_doc(TIP_HEALTHY_DOC, strlen(TIP_HEALTHY_DOC),
+                               "core.chain.tip", &e, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out) && out[0] != '{');
+        size_t m;
+        ASSERT(tip_card_try(TIP_HEALTHY_DOC, 80, false, direct,
+                            sizeof(direct), &m));
+        ASSERT(m == n);
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(strstr(out, "Chain tip: block 3347104 (1m ago)\n") != NULL);
+        ASSERT(strstr(out, "\"data_schema\"") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_doc(TIP_HEALTHY_DOC, strlen(TIP_HEALTHY_DOC),
+                                  "core.chain.tip", &machine, out,
+                                  sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef TIP_DOC
+
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
@@ -6386,6 +6619,11 @@ int test_cli_render(void)
     failures += test_validation_card_disabled();
     failures += test_validation_card_refusals();
     failures += test_validation_card_dispatch();
+    failures += test_chain_tip_card_healthy();
+    failures += test_chain_tip_card_ages();
+    failures += test_chain_tip_card_difficulty();
+    failures += test_chain_tip_card_refusals();
+    failures += test_chain_tip_card_dispatch();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
     failures += test_contrib_submission_cards();

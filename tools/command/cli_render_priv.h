@@ -64,10 +64,24 @@ size_t zcl_cli_render_validation_status(const struct json_value *root,
                                         const struct zcl_cli_render_env *env,
                                         char *out, size_t cap);
 
+/* Render the zcl.chain_tip.v1 chain-tip card (`z23 core chain tip`) for
+ * a human terminal: one bold headline naming the height with the tip's
+ * human age (<1s, 45s, 2h, 3d), the full 64-hex block hash wrapped to
+ * the terminal width, the difficulty when the document carries one,
+ * then the one next command. Machine telemetry (raw unix time, decimal
+ * bits, chain-work hex, _page descriptors) never appears. Returns bytes
+ * written (NUL-terminated, < cap), or 0 when the document is not a
+ * chain-tip report, output is for a machine, or the buffer is short —
+ * the caller then prints the canonical JSON. */
+size_t zcl_cli_render_chain_tip(const struct json_value *root,
+                                const struct zcl_cli_render_env *env,
+                                char *out, size_t cap);
+
 /* The shape-keyed success-card chain behind render_card() in
- * cli_render.c: supply, sync status, validation status, blockers —
- * first matching schema wins. Returns the winner's bytes, or 0 when no
- * shape matches (machine output, wrong schema or a short buffer). */
+ * cli_render.c: supply, chain tip, sync status, validation status,
+ * blockers — first matching schema wins. Returns the winner's bytes, or
+ * 0 when no shape matches (machine output, wrong schema or a short
+ * buffer). */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);
