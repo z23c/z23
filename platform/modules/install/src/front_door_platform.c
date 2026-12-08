@@ -50,9 +50,12 @@ void fd_platform_triple(const char *sysname, const char *machine,
         os = "linux";
     else if (strcmp(os, "Darwin") == 0)
         os = "darwin";
+    else if (strcmp(os, "Windows") == 0)
+        os = "windows";
 
-    /* amd64 and x86_64 are the same machine under two kernels' spelling, and
-     * every publisher names it x86_64, so that one alias is folded.
+    /* amd64, AMD64 and x86_64 are the same machine under two kernels' spelling,
+     * and every publisher names it x86_64, so that alias is folded. ARM64
+     * lowercases to arm64 to match install.ps1 and build_release.sh.
      *
      * arm64 is NOT folded into aarch64, and that is the whole point. The
      * artifact vocabulary is the machine's own: `uname -m` says arm64 on
@@ -63,8 +66,11 @@ void fd_platform_triple(const char *sysname, const char *machine,
      * Mac runtime is published, every Mac would be told "no runtime is
      * published for darwin-aarch64; published: darwin-arm64" — a refusal
      * naming a machine that does not exist, for a machine we DO ship. */
-    if (strcmp(cpu, "x86_64") == 0 || strcmp(cpu, "amd64") == 0)
+    if (strcmp(cpu, "x86_64") == 0 || strcmp(cpu, "amd64") == 0 ||
+        strcmp(cpu, "AMD64") == 0)
         cpu = "x86_64";
+    else if (strcmp(cpu, "ARM64") == 0)
+        cpu = "arm64";
 
     const int want = snprintf(out, FD_TRIPLE_MAX, "%s-%s", os, cpu);
     if (want < 0 || want >= FD_TRIPLE_MAX) {

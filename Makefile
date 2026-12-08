@@ -8707,17 +8707,18 @@ Z23_BOOTSTRAP_SRCS = \
 	platform/modules/platform/src/clock.c
 Z23_BOOTSTRAP_INCLUDES = -Iplatform/modules/base/include -Icore/modules/crypto/include \
 	-Iplatform/modules/install/include -Iplatform/modules/platform/include -Iplatform/modules/util/include \
-	-Itools/acme -Ivendor/include
+	-Itools/acme $(ZCL_VENDOR_INC_FLAGS)
 Z23_BOOTSTRAP_CFLAGS = -std=c2x -O2 -Wall -Wextra -Werror -pedantic \
 	-D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) $(Z23_BOOTSTRAP_INCLUDES)
+Z23_BOOTSTRAP_LDFLAGS = $(if $(ZCL_CROSS_TRIPLE),-static $(ZCL_WINDOWS_CLANG_LINKER),)
 Z23_BOOTSTRAP_BIN = $(BIN_DIR)/z23-bootstrap$(ZCL_HOST_EXEEXT)
 
 .PHONY: z23-bootstrap
 z23-bootstrap: $(Z23_BOOTSTRAP_BIN)
 $(Z23_BOOTSTRAP_BIN): $(Z23_BOOTSTRAP_SRCS) Makefile | $(NODE_VENDOR_LIBS)
 	@mkdir -p $(dir $@)
-	$(CC) $(Z23_BOOTSTRAP_CFLAGS) -o $@ $(Z23_BOOTSTRAP_SRCS) \
-		vendor/lib/libssl.a vendor/lib/libcrypto.a \
+	$(CC) $(Z23_BOOTSTRAP_CFLAGS) $(Z23_BOOTSTRAP_LDFLAGS) -o $@ $(Z23_BOOTSTRAP_SRCS) \
+		$(ZCL_VENDOR_LIB)/libssl.a $(ZCL_VENDOR_LIB)/libcrypto.a \
 		$(if $(ZCL_HOST_WINDOWS),-l:libwinpthread.a,-lpthread) -lm \
 		$(ZCL_PLATFORM_NODE_LIBS)
 

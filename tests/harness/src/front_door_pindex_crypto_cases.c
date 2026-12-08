@@ -344,5 +344,11 @@ int case_pindex_real_crypto(void)
 #if !defined(_WIN32)
     failures += rpc_verify_ops_sign_roundtrip(ed0, pq0);
 #endif
+    char win_x64[FD_TRIPLE_MAX], win_arm[FD_TRIPLE_MAX];
+    fd_platform_triple("Windows", "AMD64", win_x64);
+    fd_platform_triple("Windows", "ARM64", win_arm);
+    RPC_CHECK("Windows AMD64/ARM64 platform triples match install.ps1",
+              strcmp(win_x64, "windows-x86_64") == 0 &&
+              strcmp(win_arm, "windows-arm64") == 0);
     return failures;
 }
