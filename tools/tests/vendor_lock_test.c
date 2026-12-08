@@ -1,5 +1,15 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Exercise vendor lock serialization and process-group death recovery. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void vlt_win_refuse(void)
+{
+    errno = ENOSYS;
+    fprintf(stderr, "vendor_lock_test: unavailable on Windows (errno=%d)\n",
+            errno);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <poll.h>
@@ -91,7 +101,7 @@ cleanup:
     return result;
 }
 
-int main(int argc, char **argv)
+static int vlt_main(int argc, char **argv)
 {
     if (argc != 3) return failure("expected helper and private lock path");
     int holder_pipe[2], waiter_pipe[2];
@@ -103,4 +113,17 @@ int main(int argc, char **argv)
     close(holder_pipe[0]); close(holder_pipe[1]);
     close(waiter_pipe[0]); close(waiter_pipe[1]);
     return result;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    vlt_win_refuse();
+    return 1;
+#else
+    return vlt_main(argc, argv);
+#endif
 }

@@ -2,6 +2,16 @@
  * Root-owned fixed-result launcher preflight over the test_fast profile and
  * pins v2 (z23verify.fixed_result.v2). No observation is issued by
  * this binary until the separate worker/ACK and publisher protocol qualifies. */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void frl_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("fixed_result_launcher_refuse=unavailable_on_windows\n", stderr);
+    fputs("The verification launcher is a POSIX process-tree check and cannot run on Windows.\n", stderr);
+}
+#else
 #define _GNU_SOURCE
 #include "base/hex.h"
 #include "platform/os_proc.h"
@@ -507,7 +517,7 @@ static int pins_encode(int count, char **hex)
                ? 0 : refuse("pins_write_failed");
 }
 
-int main(int argc, char **argv)
+static int frl_main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "source-content") == 0)
         return source_content(argc - 2, argv + 2);
@@ -524,4 +534,17 @@ int main(int argc, char **argv)
     if (reason != NULL) return refuse(reason);
     puts("pinned_material_ok=1 attest_eligible=0");
     return refuse("isolation_unqualified");
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    frl_win_refuse();
+    return 2;
+#else
+    return frl_main(argc, argv);
+#endif
 }

@@ -1,5 +1,17 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0.
  * purpose: Helpers for the unprivileged verifier probes; see probe_util.h. */
+#if defined(_WIN32)
+#include "verify/probe_util.h"
+
+#include <errno.h>
+#include <stdio.h>
+
+static void pu_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("probe_util: unavailable on Windows\n", stderr);
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "verify/probe_util.h"
@@ -23,7 +35,7 @@
 
 extern char **environ;
 
-void pu_argv_add(struct pu_argv *a, const char *arg)
+static void pu_argv_add_posix(struct pu_argv *a, const char *arg)
 {
     if (a->n >= PU_ARGV_MAX) {
         fputs("probe_util: argument vector full. "
@@ -34,7 +46,7 @@ void pu_argv_add(struct pu_argv *a, const char *arg)
     a->v[a->n] = nullptr;
 }
 
-void pu_argv_addv(struct pu_argv *a, const char *const *args)
+static void pu_argv_addv_posix(struct pu_argv *a, const char *const *args)
 {
     for (; *args; ++args) pu_argv_add(a, *args);
 }
@@ -46,7 +58,7 @@ static bool redirect(posix_spawn_file_actions_t *fa, int fd, const char *path)
                O_WRONLY | O_CREAT | O_TRUNC, 0666) == 0;
 }
 
-const char *pu_at(const char *dir, const char *name)
+static const char *pu_at_posix(const char *dir, const char *name)
 {
     static char slot[8][PU_PATH_MAX];
     static unsigned next;
@@ -60,7 +72,7 @@ const char *pu_at(const char *dir, const char *name)
     return p;
 }
 
-bool pu_read(const char *path, char *buf, size_t cap, size_t *len, bool trim)
+static bool pu_read_posix(const char *path, char *buf, size_t cap, size_t *len, bool trim)
 {
     FILE *f = fopen(path, "rb");
     pu_poll_signal();
@@ -75,7 +87,7 @@ bool pu_read(const char *path, char *buf, size_t cap, size_t *len, bool trim)
     return ok;
 }
 
-bool pu_has_line(const char *path, const char *line)
+static bool pu_has_line_posix(const char *path, const char *line)
 {
     FILE *f = fopen(path, "r");
     char *buf = nullptr;
@@ -93,7 +105,7 @@ bool pu_has_line(const char *path, const char *line)
     return found;
 }
 
-bool pu_same_file(const char *a, const char *b)
+static bool pu_same_file_posix(const char *a, const char *b)
 {
     FILE *fa = fopen(a, "rb");
     FILE *fb = fopen(b, "rb");
@@ -111,7 +123,7 @@ bool pu_same_file(const char *a, const char *b)
     return same;
 }
 
-bool pu_copy(const char *src, const char *dst)
+static bool pu_copy_posix(const char *src, const char *dst)
 {
     FILE *in = fopen(src, "rb");
     FILE *out = in ? fopen(dst, "wb") : nullptr;
@@ -130,7 +142,7 @@ bool pu_copy(const char *src, const char *dst)
 
 static bool fmt_fits(int r, size_t cap) { return r >= 0 && (size_t)r < cap; }
 
-bool pu_mkdirs(const char *path)
+static bool pu_mkdirs_posix(const char *path)
 {
     char buf[PU_PATH_MAX];
     if (!fmt_fits(snprintf(buf, sizeof buf, "%s", path), sizeof buf))
@@ -169,7 +181,7 @@ static int remove_entry(const char *p, const struct stat *sb, int type,
     return remove(p);
 }
 
-void pu_scratch_remove(const char *path)
+static void pu_scratch_remove_posix(const char *path)
 {
     nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
@@ -210,7 +222,7 @@ static void die_by_signal(int sig)
     _exit(128 + sig);
 }
 
-void pu_poll_signal(void)
+static void pu_poll_signal_posix(void)
 {
     if (g_sig) die_by_signal(g_sig);
 }
@@ -265,7 +277,7 @@ static char *pu_mkdtemp(char *templ)
 #endif
 }
 
-bool pu_scratch_make(const char *templ, char *out, size_t cap)
+static bool pu_scratch_make_posix(const char *templ, char *out, size_t cap)
 {
     sigset_t set, old;
     bool ok = strlen(templ) < cap && strlen(templ) < PU_PATH_MAX &&
@@ -338,7 +350,7 @@ static int wait_child(pid_t pid, const sigset_t *old)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-int pu_run(const struct pu_argv *a, const char *out_path, const char *err_path)
+static int pu_run_posix(const struct pu_argv *a, const char *out_path, const char *err_path)
 {
     posix_spawn_file_actions_t fa;
     sigset_t block, old;
@@ -359,7 +371,7 @@ int pu_run(const struct pu_argv *a, const char *out_path, const char *err_path)
     return rc;
 }
 
-bool pu_repo_root(char *out, size_t cap)
+static bool pu_repo_root_posix(char *out, size_t cap)
 {
     char tmp[PU_PATH_MAX], file[PU_PATH_MAX + 8u];
     struct pu_argv a = {.n = 0};
@@ -374,7 +386,7 @@ bool pu_repo_root(char *out, size_t cap)
     return ok;
 }
 
-long long pu_now_ns(void)
+static long long pu_now_ns_posix(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts); // platform-ok:standalone probe has no platform clock link
@@ -490,7 +502,7 @@ static bool running_child_case(int sig, bool twice)
            stat(dir, &st) != 0 && kill((pid_t)helper, 0) != 0;
 }
 
-int pu_selftest(void)
+static int pu_selftest_posix(void)
 {
     char dir[PU_PATH_MAX];
     bool ok = end_case(0) && end_case(SIGTERM) && end_case(SIGINT) &&
@@ -510,4 +522,179 @@ int pu_selftest(void)
     ok = ok && stat(dir, &st) != 0;
     puts(ok ? "probe_util_selftest=PASS" : "probe_util_selftest=FAIL");
     return ok ? 0 : 1;
+}
+#endif
+
+void pu_argv_add(struct pu_argv *a, const char *arg)
+{
+#if defined(_WIN32)
+    (void)a;
+    (void)arg;
+    pu_win_refuse();
+#else
+    pu_argv_add_posix(a, arg);
+#endif
+}
+
+void pu_argv_addv(struct pu_argv *a, const char *const *args)
+{
+#if defined(_WIN32)
+    (void)a;
+    (void)args;
+    pu_win_refuse();
+#else
+    pu_argv_addv_posix(a, args);
+#endif
+}
+
+int pu_run(const struct pu_argv *a, const char *out_path, const char *err_path)
+{
+#if defined(_WIN32)
+    (void)a;
+    (void)out_path;
+    (void)err_path;
+    pu_win_refuse();
+    return -1;
+#else
+    return pu_run_posix(a, out_path, err_path);
+#endif
+}
+
+const char *pu_at(const char *dir, const char *name)
+{
+#if defined(_WIN32)
+    (void)dir;
+    (void)name;
+    pu_win_refuse();
+    return "";
+#else
+    return pu_at_posix(dir, name);
+#endif
+}
+
+bool pu_read(const char *path, char *buf, size_t cap, size_t *len, bool trim)
+{
+#if defined(_WIN32)
+    (void)path;
+    (void)buf;
+    (void)cap;
+    (void)len;
+    (void)trim;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_read_posix(path, buf, cap, len, trim);
+#endif
+}
+
+bool pu_has_line(const char *path, const char *line)
+{
+#if defined(_WIN32)
+    (void)path;
+    (void)line;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_has_line_posix(path, line);
+#endif
+}
+
+bool pu_same_file(const char *a, const char *b)
+{
+#if defined(_WIN32)
+    (void)a;
+    (void)b;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_same_file_posix(a, b);
+#endif
+}
+
+bool pu_copy(const char *src, const char *dst)
+{
+#if defined(_WIN32)
+    (void)src;
+    (void)dst;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_copy_posix(src, dst);
+#endif
+}
+
+bool pu_mkdirs(const char *path)
+{
+#if defined(_WIN32)
+    (void)path;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_mkdirs_posix(path);
+#endif
+}
+
+bool pu_scratch_make(const char *templ, char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)templ;
+    (void)out;
+    (void)cap;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_scratch_make_posix(templ, out, cap);
+#endif
+}
+
+void pu_scratch_remove(const char *path)
+{
+#if defined(_WIN32)
+    (void)path;
+    pu_win_refuse();
+#else
+    pu_scratch_remove_posix(path);
+#endif
+}
+
+bool pu_repo_root(char *out, size_t cap)
+{
+#if defined(_WIN32)
+    (void)out;
+    (void)cap;
+    pu_win_refuse();
+    return false;
+#else
+    return pu_repo_root_posix(out, cap);
+#endif
+}
+
+void pu_poll_signal(void)
+{
+#if defined(_WIN32)
+    return;
+#else
+    pu_poll_signal_posix();
+#endif
+}
+
+long long pu_now_ns(void)
+{
+#if defined(_WIN32)
+    pu_win_refuse();
+    return 0;
+#else
+    return pu_now_ns_posix();
+#endif
+}
+
+int pu_selftest(void)
+{
+#if defined(_WIN32)
+    pu_win_refuse();
+    puts("probe_util_selftest=FAIL");
+    return 1;
+#else
+    return pu_selftest_posix();
+#endif
 }
