@@ -377,6 +377,19 @@ static void status_verify(struct status_card *card,
     status_put_ascii_fit(card, line, false);
 }
 
+/* Clickable web Explorer URL the running node advertises. Local or public,
+ * https only: anything absent, empty or plain http is omitted so the row
+ * never shows a link the browser would warn about. */
+static void status_web(struct status_card *card, const struct json_value *data)
+{
+    const char *url = status_text(data, "explorer_url", "");
+    if (!url || !*url || strncmp(url, "https://", 8) != 0)
+        return;
+    char line[288];
+    (void)snprintf(line, sizeof(line), "  web       %s", url);
+    status_put_ascii_fit(card, line, false);
+}
+
 /* ── zcl.blockers.v1 human card ────────────────────────────────────── */
 
 /* Same optional-service rule as status_blocker_is_optional_service() in
@@ -961,6 +974,8 @@ size_t zcl_cli_render_status_card(const struct json_value *data,
         status_attention_summary(&card, data, reason);
     status_sync(&card, data);
     status_verify(&card, data);
+    if (!no_node_headline)
+        status_web(&card, data);
     status_network(&card, data);
     status_wallet(&card, data);
     status_next(&card, no_node_headline ? "z23" :

@@ -5896,6 +5896,153 @@ static int test_sync_status_card_dispatch(void)
 
 #undef SYNC_DOC
 
+/* ── everyday status card web row (cli_render_status.c) ───────────── */
+
+/* A live, synced node: one row per card section, so every row position is
+ * asserted. The url argument appends the explorer_url field the node
+ * advertises, or nothing when it does not. */
+#define STATUS_WEB_DOC(url) \
+    "{\"synced\":true,\"can_send\":true," \
+    "\"hstar\":3346934,\"header_height\":3346934,\"peer_count\":8," \
+    "\"tor_state\":\"ready\",\"onion_service_ready\":true," \
+    "\"spendable_zat\":1234567890," \
+    "\"trust\":{\"history_check\":{\"state\":\"verified\",\"percent\":100}}," \
+    "\"next_action\":\"z23 core status brief\"" url "}"
+
+static const char STATUS_WEB_LOCAL_DOC[] =
+    STATUS_WEB_DOC(",\"explorer_url\":\"https://127.0.0.1:8443/explorer\"");
+static const char STATUS_WEB_PUBLIC_DOC[] =
+    STATUS_WEB_DOC(",\"explorer_url\":\"https://z23.sh/explorer\"");
+static const char STATUS_WEB_NONE_DOC[] = STATUS_WEB_DOC("");
+static const char STATUS_WEB_EMPTY_DOC[] =
+    STATUS_WEB_DOC(",\"explorer_url\":\"\"");
+static const char STATUS_WEB_HTTP_DOC[] =
+    STATUS_WEB_DOC(",\"explorer_url\":\"http://127.0.0.1:8332/explorer\"");
+
+/* The card a node with no usable explorer_url renders: the docs with an
+ * absent, empty or plain-http URL must stay byte-identical to it. */
+static const char STATUS_WEB_BASE_CARD[] =
+    "ZClassic node synced and ready\n"
+    "  sync      [####################] 100.0%  block 3,346,934 of 3,346,934\n"
+    "  verify    full history verified\n"
+    "  network   8 peers connected, Tor onion ready\n"
+    "  balance   12.34567890 ZCL spendable\n"
+    "next: z23 core status brief\n";
+
+/* Render doc through the everyday status card into out; false when the
+ * card refuses (wrong shape or a short buffer). */
+static bool status_card_try(const char *doc, int width, bool ansi,
+                            char *out, size_t cap, size_t *len)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    struct json_value root;
+    *len = 0;
+    if (json_read(&root, doc, strlen(doc))) {
+        *len = zcl_cli_render_status_card(&root, &e, NULL, out, cap);
+        json_free(&root);
+    }
+    return *len > 0;
+}
+
+static int test_status_card_web_row(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("status card: explorer_url gets a clickable web row after verify") {
+        ASSERT(status_card_try(STATUS_WEB_LOCAL_DOC, 80, false, out,
+                               sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out,
+            "ZClassic node synced and ready\n"
+            "  sync      [####################] 100.0%  block 3,346,934 of 3,346,934\n"
+            "  verify    full history verified\n"
+            "  web       https://127.0.0.1:8443/explorer\n"
+            "  network   8 peers connected, Tor onion ready\n"
+            "  balance   12.34567890 ZCL spendable\n"
+            "next: z23 core status brief\n");
+        const char *verify = strstr(out, "  verify    full history verified\n");
+        const char *web =
+            strstr(out, "  web       https://127.0.0.1:8443/explorer\n");
+        const char *wallet = strstr(out, "  balance   12.34567890 ZCL spendable\n");
+        const char *next = strstr(out, "next: ");
+        ASSERT(verify != NULL && web != NULL && wallet != NULL && next != NULL);
+        ASSERT(verify < web && web < wallet && web < next);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(!cr_has_esc(out));
+
+        /* Narrow terminal: the row wraps and the URL stays whole. */
+        ASSERT(status_card_try(STATUS_WEB_LOCAL_DOC, 40, false, out,
+                               sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "https://127.0.0.1:8443/explorer\n") != NULL);
+
+        ASSERT(status_card_try(STATUS_WEB_PUBLIC_DOC, 80, false, out,
+                               sizeof(out), &n));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out,
+            "ZClassic node synced and ready\n"
+            "  sync      [####################] 100.0%  block 3,346,934 of 3,346,934\n"
+            "  verify    full history verified\n"
+            "  web       https://z23.sh/explorer\n"
+            "  network   8 peers connected, Tor onion ready\n"
+            "  balance   12.34567890 ZCL spendable\n"
+            "next: z23 core status brief\n");
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_status_card_web_fail_closed(void)
+{
+    int failures = 0;
+    char out[2048];
+    size_t n;
+    TEST("status card: absent, empty or plain-http explorer_url adds no row") {
+        const char *const docs[] = {
+            STATUS_WEB_NONE_DOC, STATUS_WEB_EMPTY_DOC, STATUS_WEB_HTTP_DOC,
+        };
+        for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+            ASSERT(status_card_try(docs[i], 80, false, out, sizeof(out), &n));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT_STR_EQ(out, STATUS_WEB_BASE_CARD);
+            ASSERT(strstr(out, "  web ") == NULL);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_status_card_web_no_node(void)
+{
+    int failures = 0;
+    char out[2048];
+    TEST("status card: the no-node card never advertises a web row") {
+        struct json_value root;
+        ASSERT(json_read(&root, STATUS_WEB_LOCAL_DOC,
+                         strlen(STATUS_WEB_LOCAL_DOC)));
+        struct zcl_cli_render_env e = cr_env(80, false);
+        size_t n = zcl_cli_render_status_card(&root, &e,
+                                              "No node answered on 127.0.0.1:8232.",
+                                              out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "No node answered on 127.0.0.1:8232.\n") != NULL);
+        ASSERT(strstr(out, "  web ") == NULL);
+        ASSERT(strstr(out, "https://127.0.0.1:8443/explorer") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        json_free(&root);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef STATUS_WEB_DOC
+
 /* ── zcl.validation_status.v1 human card (cli_render_status.c) ────── */
 
 /* Envelope around one zcl.validation_status.v1 data object. */
@@ -6230,6 +6377,9 @@ int test_cli_render(void)
     failures += test_sync_status_card_unsafe_override();
     failures += test_sync_status_card_refusals();
     failures += test_sync_status_card_dispatch();
+    failures += test_status_card_web_row();
+    failures += test_status_card_web_fail_closed();
+    failures += test_status_card_web_no_node();
     failures += test_validation_card_complete();
     failures += test_validation_card_scripts_incomplete();
     failures += test_validation_card_running();
