@@ -14,6 +14,17 @@
  * Names are checked with isalnum in the default C locale; the tool never
  * calls setlocale.
  */
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void fx_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("z23-fx: unavailable on Windows\n", stderr);
+    fputs("The fleet runner is a POSIX process check and cannot run on Windows.\n",
+          stderr);
+}
+#else
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -448,7 +459,7 @@ static int print_all(const struct fx_cfg *c, const size_t *idx, size_t n,
     return 0;
 }
 
-int main(int ac, char **av)
+static int fx_posix_main(int ac, char **av)
 {
     struct fx_args args = {0};
     static struct fx_cfg cfg;
@@ -481,4 +492,17 @@ int main(int ac, char **av)
         return run_single(&a);
     }
     return run_parallel(&cfg, idx, n, control, args.cmd);
+}
+#endif
+
+int main(int ac, char **av)
+{
+#if defined(_WIN32)
+    (void)ac;
+    (void)av;
+    fx_win_refuse();
+    return 2;
+#else
+    return fx_posix_main(ac, av);
+#endif
 }

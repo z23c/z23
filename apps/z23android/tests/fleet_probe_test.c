@@ -2,11 +2,62 @@
 #define _GNU_SOURCE
 #include "fleet_probe.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <process.h>
+#endif
+
+/* mkdtemp(3) is POSIX-only. Windows fills the same trailing XXXXXX
+ * template and creates it with _mkdir, which fails if the name exists.
+ * POSIX returns mkdtemp(templ) unchanged. */
+static char *fp_mkdtemp(char *templ)
+{
+#if defined(_WIN32)
+    static unsigned seq;
+    static const char digits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t len;
+    if (!templ) {
+        errno = EINVAL;
+        return NULL;
+    }
+    len = strlen(templ);
+    if (len < 6u || memcmp(templ + (len - 6u), "XXXXXX", 6u) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned v = (unsigned)_getpid() * 747796405u + seq * 2891336453u;
+        seq++;
+        for (int i = 0; i < 6; i++) {
+            templ[len - 6u + (size_t)i] = digits[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(templ) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+#else
+    return mkdtemp(templ);
+#endif
+}
+
+/* Windows has no setenv. _putenv_s copies the pair into the environment.
+ * POSIX overwrites an existing value, matching setenv(name, value, 1). */
+static int fp_setenv(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
 
 bool zapp_relay_stopping(void) { return false; }
 static void check_parse(void)
@@ -230,11 +281,11 @@ static void check_wanted(void)
 static void check_runner(void)
 {
     char directory[] = "/tmp/z23-fleet-runner.XXXXXX", script[256], original[4096];
-    assert(mkdtemp(directory));
+    assert(fp_mkdtemp(directory));
     const char *environment = getenv("PATH");
     snprintf(original, sizeof(original), "%s", environment ? environment : "/usr/bin:/bin");
     snprintf(script, sizeof(script), "%s/ssh", directory);
-    assert(setenv("PATH", directory, 1) == 0);
+    assert(fp_setenv("PATH", directory) == 0);
     FILE *file = fopen(script, "w");
     assert(file);
     assert(fputs("#!/bin/sh\nprintf '{\"ok\":true}'\n", file) >= 0);
@@ -248,7 +299,7 @@ static void check_runner(void)
     assert(fputs("#!/bin/sh\nprintf '{\"ok\":true}\\0ignored'\n", file) >= 0);
     assert(fclose(file) == 0);
     assert(!zapp_fleet_run(&host, "ignored", 1000, output, sizeof(output)));
-    assert(setenv("PATH", original, 1) == 0);
+    assert(fp_setenv("PATH", original) == 0);
     assert(unlink(script) == 0);
     assert(rmdir(directory) == 0);
 }

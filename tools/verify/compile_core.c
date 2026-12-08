@@ -5,10 +5,21 @@
  * HISTORICAL: the GCC 13/14 direct-source probe core, retired by
  * z23verify.fixed_result.v2; no v2 consumer accepts its output. Kept only
  * because real_tu_probe.sh still runs it. */
-#define _POSIX_C_SOURCE 200809L
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
+#if defined(_WIN32)
+#include <errno.h>
+#include <stdio.h>
+static void cc_win_refuse(void)
+{
+    errno = ENOSYS;
+    fputs("compile_core_refuse=unavailable_on_windows\n", stderr);
+    fputs("The compile check is a POSIX process check and cannot run on Windows.\n",
+          stderr);
+}
+#else
+#define _POSIX_C_SOURCE 200809L
 #include "base/hex.h"
 #include "sha3/sha3.h"
 
@@ -146,6 +157,13 @@ struct compile_context {
     char pp_err[PATH_MAX], compile_err[PATH_MAX];
 };
 
+static bool cc_claim_hashes_ok(const struct request *r)
+{
+    if (!valid_hash(r->driver_claim)) return false;
+    if (!valid_hash(r->source_claim)) return false;
+    return valid_hash(r->pp_claim);
+}
+
 static const char *parse_request(int argc, char **argv, struct request *r)
 {
     if (argc != 8 || strcmp(argv[1], "compile") != 0)
@@ -153,8 +171,7 @@ static const char *parse_request(int argc, char **argv, struct request *r)
     *r = (struct request){argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]};
     if (strcmp(r->standard, "-std=c23") != 0 &&
         strcmp(r->standard, "-std=c2x") != 0) return "standard_unsupported";
-    if (!valid_hash(r->driver_claim) || !valid_hash(r->source_claim) ||
-        !valid_hash(r->pp_claim)) return "hash_malformed";
+    if (!cc_claim_hashes_ok(r)) return "hash_malformed";
     if (r->compiler[0] != '/' || r->outdir[0] != '/')
         return "path_not_absolute";
     if (strcmp(r->compiler, "/usr/bin/gcc") != 0)
@@ -178,12 +195,19 @@ static bool output_dir_owned_safely(const char *outdir)
            st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
+static bool cc_request_paths(const struct request *r, struct compile_context *c,
+                             char source[PATH_MAX])
+{
+    if (!realpath(r->compiler, c->driver)) return false;
+    if (!realpath(".", c->cwd)) return false;
+    return realpath(SOURCE, source) != NULL;
+}
+
 static const char *prepare_context(const struct request *r,
                                     struct compile_context *c)
 {
     char source[PATH_MAX];
-    if (!realpath(r->compiler, c->driver) || !realpath(".", c->cwd) ||
-        !realpath(SOURCE, source)) return "path_unresolved";
+    if (!cc_request_paths(r, c, source)) return "path_unresolved";
     if (!trusted_driver_path(c->driver)) return "compiler_ownership_unsafe";
     char expected_source[PATH_MAX];
     if (!path_join(expected_source, c->cwd, SOURCE) ||
@@ -276,7 +300,7 @@ static const char *emit_observation(const struct request *r,
     return NULL;
 }
 
-int main(int argc, char **argv)
+static int cc_posix_main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "hash") == 0) {
         char hash[65];
@@ -293,4 +317,17 @@ int main(int argc, char **argv)
     if (!why) why = emit_observation(&r, &c);
     if (why) return refuse(why);
     return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    cc_win_refuse();
+    return 2;
+#else
+    return cc_posix_main(argc, argv);
+#endif
 }
