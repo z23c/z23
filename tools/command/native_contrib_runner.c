@@ -206,6 +206,14 @@ static enum zcl_contrib_run_status shield(
     return mark_ok(out);
 }
 
+static const char *driver_note(const struct zcl_contrib_capture *cap)
+{
+    if (!cap) return "driver exited non-zero";
+    if (cap->err_len > 0 && cap->err_buf[0] != '\0') return cap->err_buf;
+    if (cap->out_len > 0 && cap->out_buf[0] != '\0') return cap->out_buf;
+    return "driver exited non-zero";
+}
+
 static enum zcl_contrib_run_status one_attempt(
     const struct zcl_contrib_run_request *req, struct zcl_contrib_run_result *out,
     const struct zcl_cr_paths *paths, const char *driver, int timeout, int ntry)
@@ -243,7 +251,7 @@ static enum zcl_contrib_run_status one_attempt(
                             "driver timed out");
     if (cap.exit_code != 0)
         return zcl_cr_stamp(out, ZCL_CONTRIB_RUN_DRIVER_FAILED, "driver_exit",
-                            "driver exited non-zero");
+                            driver_note(&cap));
     return shield(req, out, paths);
 }
 

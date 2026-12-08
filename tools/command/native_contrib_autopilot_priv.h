@@ -5,6 +5,7 @@
 
 #include "command/native_contrib_autopilot.h"
 #include "command/native_contrib_probe.h"
+#include "command/native_contrib_runner.h"
 
 enum {
     AP_CONT = 100,
@@ -116,5 +117,10 @@ int ap_select(struct ap_ctx *c);
 int ap_refine(struct ap_ctx *c);
 int ap_claim(struct ap_ctx *c);
 int ap_execute(struct ap_ctx *c);
+const char *ap_area_name(enum zcl_contrib_area area);
+void ap_feedback_guardrails(struct ap_ctx *c);
+void ap_feedback_on_fail(struct ap_ctx *c,
+                         const struct zcl_contrib_run_result *res);
+void ap_feedback_on_success(struct ap_ctx *c);
 
 #endif

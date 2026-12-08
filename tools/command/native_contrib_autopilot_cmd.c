@@ -2,6 +2,7 @@
  * Purpose: fleet.contrib.autopilot validates a worker and ticks it. */
 #include "native_contrib_autopilot_cmd.h"
 #include "native_contrib_autopilot_cmd_priv.h"
+#include "native_contrib_autopilot_feedback.h"
 #include "native_contrib_next_priv.h"
 
 #include "command/native_contrib_driver.h"
@@ -346,64 +347,6 @@ static const char *apc_prepare(struct zcl_command_reply *reply,
     return NULL;
 }
 
-static const char *apc_outcome(enum zcl_contrib_tick_outcome outcome)
-{
-    static const char *const names[] = {
-        "submitted", "idle_no_job", "yielded_tiebreak", "paused",
-        "budget_cooldown", "circuit_breaker", "no_driver", "exec_failed",
-        "yielded", "error"
-    };
-    static_assert(sizeof names / sizeof names[0] ==
-                      (size_t)ZCL_AP_TICK_ERROR + 1,
-                  "outcome names");
-    if ((unsigned)outcome >= sizeof names / sizeof names[0]) return "error";
-    return names[outcome];
-}
-
-static int apc_reply_head(struct json_value *data, int ticks,
-                          const struct zcl_contrib_autopilot_result *result)
-{
-    if (!json_push_kv_str(data, "schema", "zcl.contrib_autopilot.v1")) return 0;
-    if (!json_push_kv_int(data, "ticks_run", ticks)) return 0;
-    if (!json_push_kv_str(data, "outcome", apc_outcome(result->outcome)))
-        return 0;
-    if (!json_push_kv_str(data, "final_state",
-                          zcl_contrib_fsm_name(result->final_state)))
-        return 0;
-    if (!json_push_kv_str(data, "card_id", result->card_id)) return 0;
-    if (!json_push_kv_str(data, "driver_used", result->driver_used)) return 0;
-    return 1;
-}
-
-static int apc_reply_tail(struct json_value *data,
-                          const struct zcl_contrib_autopilot_result *result)
-{
-    if (!json_push_kv_str(data, "bundle_path", result->bundle_path)) return 0;
-    if (!json_push_kv_str(data, "bundle_sha256", result->bundle_sha256))
-        return 0;
-    if (!json_push_kv_int(data, "attempts_used", result->attempts_used))
-        return 0;
-    if (!json_push_kv_bool(data, "preflight_repaired", result->preflight_repaired))
-        return 0;
-    if (!json_push_kv_int(data, "cooldown_s", result->cooldown_s)) return 0;
-    if (!json_push_kv_str(data, "reason", result->reason)) return 0;
-    return 1;
-}
-
-static int apc_emit(struct zcl_command_reply *reply, int ticks,
-                    const struct zcl_contrib_autopilot_result *result)
-{
-    if (!apc_reply_head(&reply->data, ticks, result)) return 0;
-    return apc_reply_tail(&reply->data, result);
-}
-
-static void apc_clear_data(struct zcl_command_reply *reply)
-{
-    json_free(&reply->data);
-    json_init(&reply->data);
-    json_set_object(&reply->data);
-}
-
 void zcl_native_handle_fleet_contrib_autopilot(
     const struct zcl_command_request *req, struct zcl_command_reply *reply)
 {
@@ -428,8 +371,8 @@ void zcl_native_handle_fleet_contrib_autopilot(
         return;
     }
     apc_run(&cfg, cands, count, in.max_ticks, &got, &ticks);
-    if (!apc_emit(reply, ticks, &got)) {
-        apc_clear_data(reply);
+    if (!ap_feedback_emit(reply, ticks, &got)) {
+        ap_feedback_reset(reply);
         apc_fail(reply, "BAD_REPLY");
     }
 }

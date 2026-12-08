@@ -151,7 +151,7 @@ static_assert(sizeof k_ap_areas / sizeof k_ap_areas[0] ==
                   (size_t)ZCL_CONTRIB_AREA_COUNT,
               "area names");
 
-static const char *ap_area(enum zcl_contrib_area area)
+const char *ap_area_name(enum zcl_contrib_area area)
 {
     if ((unsigned)area >= (unsigned)ZCL_CONTRIB_AREA_COUNT) return "";
     return k_ap_areas[area];
@@ -167,7 +167,7 @@ int ap_event(struct ap_ctx *c, enum zcl_contrib_fsm_state st,
     ap_put(ev.outcome, sizeof ev.outcome, outcome);
     if (c->chosen) {
         ap_put(ev.card_id, sizeof ev.card_id, c->chosen->job.card_id);
-        ap_put(ev.area, sizeof ev.area, ap_area(c->chosen->job.area));
+        ap_put(ev.area, sizeof ev.area, ap_area_name(c->chosen->job.area));
     }
     ap_put(ev.driver, sizeof ev.driver, c->driver_id);
     ev.tokens_used = tokens < 0 ? 0 : tokens;
@@ -229,6 +229,7 @@ static int ap_dry(struct ap_ctx *c)
     ap_put(c->out->reason, sizeof c->out->reason, "dry_run");
     c->out->attempts_used = 0;
     c->out->preflight_repaired = false;
+    ap_feedback_on_success(c);
     return ZCL_AP_TICK_SUBMITTED;
 }
 
@@ -290,9 +291,13 @@ static int ap_record(struct ap_ctx *c, enum zcl_contrib_run_status st,
     c->out->attempts_used = res->attempts_used;
     c->out->preflight_repaired = res->preflight_repaired;
     ap_put(c->out->reason, sizeof c->out->reason, why);
-    if (!ok) return ZCL_AP_TICK_EXEC_FAILED;
+    if (!ok) {
+        ap_feedback_on_fail(c, res);
+        return ZCL_AP_TICK_EXEC_FAILED;
+    }
     ap_put(c->out->bundle_path, sizeof c->out->bundle_path, c->bundle);
     ap_put(c->out->bundle_sha256, sizeof c->out->bundle_sha256, res->bundle_sha256);
+    ap_feedback_on_success(c);
     return ZCL_AP_TICK_SUBMITTED;
 }
 
@@ -302,6 +307,7 @@ int ap_execute(struct ap_ctx *c)
     struct zcl_contrib_run_result res;
     char leaf[80];
     if (!c->chosen) return ap_fail(c, "no_selection");
+    ap_feedback_guardrails(c);
     if (c->cfg->dry_run) return ap_dry(c);
     if (ap_bundle_leaf(c, leaf, sizeof leaf) != 0) return ap_fail(c, "bad_bundle");
     ap_status_fill(c, ZCL_CFSM_EXECUTING);

@@ -66,6 +66,15 @@ struct zcl_contrib_autopilot_result {
     bool preflight_repaired;
     int64_t cooldown_s;
     char reason[64];
+    /* Top-3 guardrail block for the picked card's area. Empty when
+     * lessons.jsonl is absent or has no row for that area. */
+    char guardrails[544];
+    /* True only when this tick appended a fingerprinted lesson. */
+    bool lesson_recorded;
+    /* 74-column ASCII receipt and Markdown badge. Empty unless the tick
+     * submitted and the contributor pubkey is 64 lowercase hex. */
+    char receipt_ascii[4096];
+    char badge_markdown[320];
 };
 
 /* Fail-closed tick. Writes status.json at each gate it enters.
