@@ -8,9 +8,11 @@
 #include "chain/mmr.h"                        /* MMR_COMMITMENT_INTERVAL */
 #include "event/event.h"                       /* EV_UTXO_DRIFT_DETECTED */
 #include "models/utxo_root_ladder_verify.h"
+#include "platform/time_compat.h"
 #include "storage/progress_store.h"            /* progress_store_db() */
 #include "util/blocker.h"
 #include "util/log_macros.h"
+#include "util/log_throttle.h"
 
 #include "utxo_apply_log_store.h"              /* utxo_apply_log_insert (H* cap) */
 
@@ -20,6 +22,9 @@
 #include <stdlib.h>
 
 #define UTXO_LADDER_BLOCKER_ID "utxo_ladder_mismatch"
+#define UTXO_LADDER_UNVERIFIED_LOG_KEEPALIVE_SECS 60
+
+static struct log_throttle g_utxo_ladder_unverified_throttle = LOG_THROTTLE_INIT;
 
 /* Count DIVERGENT rungs; on the first one, record its height. Leaves
  * *first_divergent_height untouched when nothing diverged (caller seeds -1). */
@@ -127,9 +132,15 @@ utxo_root_ladder_tripwire_report(sqlite3 *db,
     utxo_ladder_read_coverage_pair(results, n, &compared, &total);
 
     if (!results || n == 0) {
-        LOG_INFO("utxo_ladder",
-                "UNVERIFIED: no ladder rungs examined this call (n=%zu) — "
-                "nothing to compare yet; NOT a HEALTHY verdict", n);
+        uint64_t reps = 0;
+        if (log_throttle_should_emit(&g_utxo_ladder_unverified_throttle, 0u,
+                                     platform_time_wall_unix(),
+                                     UTXO_LADDER_UNVERIFIED_LOG_KEEPALIVE_SECS,
+                                     &reps))
+            LOG_INFO("utxo_ladder",
+                    "UNVERIFIED: no ladder rungs examined this call (n=%zu) -- "
+                    "nothing to compare yet; NOT a HEALTHY verdict (%llu suppressed)",
+                    n, (unsigned long long)reps);
         return UTXO_ROOT_LADDER_TRIPWIRE_UNVERIFIED;
     }
 
@@ -144,15 +155,23 @@ utxo_root_ladder_tripwire_report(sqlite3 *db,
              * byte-compared this call (COVERAGE == 0). This is exactly the
              * shape that let the shipped ladder (count==1, its one rung
              * absent from this node's own boundary-root store) read as
-             * HEALTHY before this fix. Report UNVERIFIED instead — purely
+             * HEALTHY before this fix. Report UNVERIFIED instead -- purely
              * a reporting distinction: no blocker, no cap, same (zero)
              * side effects as HEALTHY, E13-neutral. */
-            LOG_INFO("utxo_ladder",
-                    "UNVERIFIED: compared=0 of total=%zu locked rung(s) — "
-                    "no comparison has actually happened on this node yet; "
-                    "NOT a HEALTHY verdict", total);
+            uint64_t reps = 0;
+            uint64_t key = (uint64_t)total + 1u;
+            if (log_throttle_should_emit(&g_utxo_ladder_unverified_throttle, key,
+                                         platform_time_wall_unix(),
+                                         UTXO_LADDER_UNVERIFIED_LOG_KEEPALIVE_SECS,
+                                         &reps))
+                LOG_INFO("utxo_ladder",
+                        "UNVERIFIED: compared=0 of total=%zu locked rung(s) -- "
+                        "no comparison has actually happened on this node yet; "
+                        "NOT a HEALTHY verdict (%llu suppressed)",
+                        total, (unsigned long long)reps);
             return UTXO_ROOT_LADDER_TRIPWIRE_UNVERIFIED;
         }
+        log_throttle_reset(&g_utxo_ladder_unverified_throttle);
         return UTXO_ROOT_LADDER_TRIPWIRE_HEALTHY;  /* >=1 rung genuinely
             * found + compared (compared > 0) and none of them diverged */
     }
