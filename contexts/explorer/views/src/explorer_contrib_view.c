@@ -99,6 +99,18 @@ static const char k_markup[] =
     "</ol>";
 static const char k_markup_b[] =
     "<p id='cv-copy-status' class='muted'></p>"
+    "<section id='cv-missions'>"
+    "<h2>Active Z23 Engineering Missions</h2>"
+    "<style>"
+    "#cv-missions .cv-bar{height:8px;background:#d8dee6;"
+    "border-radius:4px;overflow:hidden;max-width:28rem}"
+    "#cv-missions .cv-bar>div{height:8px;background:#1f7a4d}"
+    "#cv-missions article{margin:0 0 1rem}"
+    "#cv-me-badge:not([hidden]){display:block;margin:.5rem 0;max-width:100%}"
+    "</style>"
+    "<p id='cv-missions-status' class='muted'>loading</p>"
+    "<div id='cv-missions-list'></div>"
+    "</section>"
     "<h2>Live verdicts</h2>"
     "<p id='cv-sse-status' class='muted'>connecting</p>"
     "<ul id='cv-ticker'></ul>"
@@ -126,7 +138,11 @@ static const char k_markup_b[] =
     "Remember this key in this browser</label>"
     "</form>"
     "<p id='cv-me-status' class='muted'></p>"
-    "<dl id='cv-me'></dl>"
+    "<dl id='cv-me'>"
+    "<img id='cv-me-badge' alt='Z23 Verified Contributor Badge' hidden>"
+    "<button type='button' class='btn secondary' id='cv-copy-badge'>"
+    "Copy Badge Markdown</button>"
+    "</dl>"
     "<h3>Driver breakdown</h3>"
     "<ul id='cv-drivers'></ul>"
     "<h3>Area impact</h3>"
@@ -166,7 +182,8 @@ static const char *const k_js[] = {
     explorer_contrib_js_b,
     explorer_contrib_js_c,
     explorer_contrib_js_d,
-    explorer_contrib_js_e
+    explorer_contrib_js_e,
+    explorer_contrib_js_f
 };
 
 size_t explorer_view_contrib_page(uint8_t *r, size_t max)

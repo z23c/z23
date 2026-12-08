@@ -12,5 +12,6 @@ extern const char explorer_contrib_js_b[];
 extern const char explorer_contrib_js_c[];
 extern const char explorer_contrib_js_d[];
 extern const char explorer_contrib_js_e[];
+extern const char explorer_contrib_js_f[];
 
 #endif
