@@ -231,7 +231,8 @@ static void connection_network(struct gui_tree *t, const struct zw_model *m)
         zw_button_height(t, "connection_local", away ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY,
                          "Use local zclassicd wallet", "connection.local", 40);
     if (m->requested != ZW_PROFILE_TESTNET)
-        zw_button_height(t, "connection_testnet", GS_BUTTON_SECONDARY, "Use public testnet", "connection.testnet", 40);
+        zw_button_height(t, "connection_testnet", GS_BUTTON_SECONDARY,
+                         "Use public testnet (free ZCT)", "connection.testnet", 40);
     gui_end(t);
 }
 
@@ -450,10 +451,19 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
     }
 }
 
-static void about_dialog(struct gui_tree *t)
+static bool public_testnet_mode(const struct zw_model *m)
+{
+    if (m->requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(m)) return false;
+    return m->requested == ZW_PROFILE_TESTNET || zw_test_coin_units(m);
+}
+
+static void about_dialog(struct gui_tree *t, const struct zw_model *m)
 {
     gui_dialog_open(t, "about", "About Z23 Wallet", "about.close", 460);
-    zw_text_wrap(t, "about_what", GS_BODY, "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
+    zw_text_wrap(t, "about_what", GS_BODY,
+                 public_testnet_mode(m)
+                     ? "Z23 Wallet \xE2\x80\x94 ZClassic Testnet (ZCT test coins, no real value)"
+                     : "Z23 Wallet \xE2\x80\x94 a lightweight wallet window for ZClassic (ZCL)");
     zw_box_inset(t, "about_info", GUI_COL, GS_BACKUP_ROW, 12, 4);
     gui_text_bind(t, "about_version", GS_MUTED, "about.version");
     gui_text_bind(t, "about_node", GS_MUTED, "about.node");
@@ -484,10 +494,11 @@ static void rail_screen(struct gui_tree *t, size_t screen, size_t i, enum gui_st
     rail_btn(t, id, zw_screens[i].label, act, i == screen ? on : idle, h);
 }
 
-static void rail_brand(struct gui_tree *t)
+static void rail_brand(struct gui_tree *t, const struct zw_model *m)
 {
+    bool test_net = public_testnet_mode(m);
     gui_box(t, "nav_brand", GUI_ROW, GS_NAV);
-    gui_attr(t, GUI_A_H, 52);
+    gui_attr(t, GUI_A_H, test_net ? 60 : 52);
     gui_attr(t, GUI_A_PAD, 6);
     gui_attr(t, GUI_A_GAP, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
@@ -497,7 +508,8 @@ static void rail_brand(struct gui_tree *t)
     gui_end(t);
     gui_box(t, "nav_brand_col", GUI_COL, GS_NAV);
     gui_text(t, "nav_brand_name", GS_BRAND_NAME, "ZClassic");
-    gui_text(t, "nav_brand_sub", GS_BRAND_SUB, "Your money.");
+    gui_text(t, "nav_brand_sub", test_net ? GS_PILL_PUBLIC : GS_BRAND_SUB,
+             test_net ? "TESTNET ZCT" : "Your money.");
     gui_end(t);
     gui_end(t);
 }
@@ -532,7 +544,7 @@ static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
     gui_attr(t, GUI_A_W, 204);
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 2);
-    rail_brand(t);
+    rail_brand(t, m);
     rail_primary(t, screen, m);
     gui_spacer(t, 1);
     rail_secondary(t, screen, m);
@@ -572,8 +584,25 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+static void testnet_banner(struct gui_tree *t)
+{
+    zw_box_inset(t, "testnet_banner", GUI_ROW, GS_BANNER_SYNCING, 10, 10);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    zw_text_wrap(t, "testnet_banner_text", GS_BANNER_SYNCING,
+                 "TESTNET WARNING \xE2\x80\x94 You are on public testnet (ZCT). "
+                 "Test coins have NO real value.");
+    gui_attr(t, GUI_A_GROW, 1);
+    zw_button_height(t, "testnet_switch", GS_BUTTON_SECONDARY,
+                     "Switch network", "connection.open", 32);
+    gui_end(t);
+}
+
 static void network_banner(struct gui_tree *t, const struct zw_model *m)
 {
+    if (public_testnet_mode(m)) {
+        testnet_banner(t);
+        return;
+    }
     const char *label = "Selected: IRONWOOD TESTNET  |  Read-only";
     if (m->requested != ZW_PROFILE_RELEASE2) {
         if (m->conn != ZW_CONN_ONLINE || !zw_ironwood_network_name(m)) return;
@@ -618,7 +647,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     menu_popup(t, m, screen);
     if (m->menu == ZW_MENU_PHRASE || m->menu == ZW_MENU_RESTORE) zw_backup_dialog(t, m);
     if (m->menu == ZW_MENU_UNLOCK || m->menu == ZW_MENU_ENCRYPT) zw_lock_dialog(t, m);
-    if (m->about_open) about_dialog(t);
+    if (m->about_open) about_dialog(t, m);
     if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);
 }

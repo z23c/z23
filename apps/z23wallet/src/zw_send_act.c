@@ -668,8 +668,10 @@ static void sent_card(struct zw_send *s, const struct zw_model *m, const char *t
                  "any peers right now, so nobody else has seen it. It will be broadcast when the node reconnects "
                  "(keep ZClassic open). Your funds are not lost.");
     } else {
-        zw_copy(s->card_title, sizeof(s->card_title), "Sent! Your ZCL is on its way");
-        zw_copy(s->card_text, sizeof(s->card_text), "Sent! Your ZCL is on its way");
+        const char *sent = zw_test_coin_units(m) ? "Sent! Your ZCT is on its way"
+                                                 : "Sent! Your ZCL is on its way";
+        zw_copy(s->card_title, sizeof(s->card_title), sent);
+        zw_copy(s->card_text, sizeof(s->card_text), sent);
         snprintf(s->card_info, sizeof(s->card_info), "Your node accepted the transaction and is sharing it with the "
                  "network. It will show as confirmed in your Activity list in a few minutes.");
     }

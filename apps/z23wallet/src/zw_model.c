@@ -647,7 +647,7 @@ static uint64_t node_view_bits(const struct zw_model *m, size_t screen)
 static uint64_t token_view_bits(const struct zw_model *m, size_t screen)
 {
     return ((uint64_t)zw_tokens_available(m) << 48) |
-           (screen == ZW_SCREEN_TOKENS ? (uint64_t)m->tokens_revision << 49 : 0);
+           (screen == ZW_SCREEN_TOKENS ? (uint64_t)(m->tokens_revision & 0x3fffu) << 49 : 0);
 }
 
 static bool export_menu(const struct zw_model *m)
@@ -670,7 +670,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
     /* Menu uses bits 6-9. STATUS is bit 9 alone. Activity ORs bit 9 only
      * while TXROW already sets bits 6-8, so the two shapes stay distinct.
-     * Address book row count uses bits 29, 45 and 47. */
+     * Address book row count uses bits 29, 45 and 47. Public testnet
+     * selection uses bit 63 (tokens_revision is masked to 14 bits: 49..62). */
     enum zw_conn display = zw_display_connection(m);
     bool file_menu = export_menu(m);
     uint32_t k = (uint32_t)display | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
@@ -695,7 +696,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            ((uint64_t)(screen == ZW_SCREEN_HOME && zw_connect_progress(m) >= 0) << 44) |
            (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
            node_view_bits(m, screen) | token_view_bits(m, screen) |
-           ((uint64_t)zw_local_switch_visible(m) << 46) | book_shape(m);
+           ((uint64_t)zw_local_switch_visible(m) << 46) |
+           ((uint64_t)(m->requested == ZW_PROFILE_TESTNET) << 63) | book_shape(m);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

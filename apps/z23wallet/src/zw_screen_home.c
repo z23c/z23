@@ -129,7 +129,12 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
         zw_text_bind_wrap(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
     }
     if (!release2 && empty_wallet(m)) {
-        zw_text_wrap(t, "h_hero_helper", GS_MUTED, "Your private balance " DASH " receive ZCL to get started.");
+        const char *helper = zw_faucet_visible(m)
+            ? "Your private balance " DASH " get free test ZCT below or receive ZCT to get started."
+            : zw_test_coin_units(m)
+                ? "Your private balance " DASH " receive ZCT to get started."
+                : "Your private balance " DASH " receive ZCL to get started.";
+        zw_text_wrap(t, "h_hero_helper", GS_MUTED, helper);
     }
     gui_end(t);
 }
@@ -151,9 +156,18 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 
 static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 {
-    zw_button_height(t, "h_faucet", GS_BUTTON_SECONDARY, "Get test ZCT", "home.faucet", 40);
+    zw_box_inset(t, "h_faucet_card", GUI_COL, GS_CARD_AMBER, 12, 8);
+    zw_text_wrap(t, "h_faucet_title", GS_AMBER_TEXT,
+                 "Public testnet faucet \xE2\x80\x94 free ZCT (no real value)");
+    gui_box(t, "h_faucet_row", GUI_ROW, GS_AMBER_TEXT);
+    gui_attr(t, GUI_A_GAP, 10);
+    gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
+    zw_button_height(t, "h_faucet", GS_BUTTON_AMBER, "Get test ZCT", "home.faucet", 36);
     if (m->faucet_pending) gui_flag(t, GUI_F_DISABLED);
-    zw_text_bind_wrap(t, "h_faucet_status", GS_MUTED, "home.faucet_status");
+    zw_text_bind_wrap(t, "h_faucet_status", GS_AMBER_TEXT, "home.faucet_status");
+    gui_attr(t, GUI_A_GROW, 1);
+    gui_end(t);
+    gui_end(t);
 }
 
 static void summary(struct gui_tree *t, const struct zw_model *m)

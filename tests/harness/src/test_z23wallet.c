@@ -6511,8 +6511,21 @@ static bool zw_faucet_test_click(struct app *a, const char *message)
     return pending && !a->model.faucet_pending && shown && !strcmp(shown, message);
 }
 
+static void zw_testnet_banner_test(struct app *a)
+{
+    int bn = gui_tree_find(a->tree, "testnet_banner_text");
+    int sw = gui_tree_find(a->tree, "testnet_switch");
+    int sub = gui_tree_find(a->tree, "nav_brand_sub");
+    bool shown = bn >= 0 && sw >= 0 && sub >= 0 &&
+                 strstr(gui_tree_text(a->tree, &a->tree->nodes[bn]), "ZCT") != NULL &&
+                 strstr(gui_tree_text(a->tree, &a->tree->nodes[bn]), "NO real value") != NULL &&
+                 strstr(gui_tree_text(a->tree, &a->tree->nodes[sub]), "TESTNET") != NULL;
+    CHECK("public testnet displays the amber ZCT warning banner, switch button, and rail badge", shown);
+}
+
 static void zw_faucet_test_requests(struct app *a, struct node *n)
 {
+    zw_testnet_banner_test(a);
     int at = gui_tree_find(a->tree, "h_faucet");
     CHECK("Home shows Get test ZCT when connected to public testnet",
           zw_faucet_visible(&a->model) && at >= 0 &&
