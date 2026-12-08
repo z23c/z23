@@ -146,6 +146,7 @@ static void os_proc_status_mem_read(FILE *f, struct os_proc_mem *out)
 {
     struct status_slot { const char *label; int64_t *value; bool seen; } slots[] = {
         {"VmRSS:", &out->rss_bytes, false},
+        {"VmHWM:", &out->peak_rss_bytes, false},
         {"VmSize:", &out->vsize_bytes, false},
         {"VmSwap:", &out->swap_bytes, false},
         {"RssAnon:", &out->rss_anon_bytes, false},
@@ -422,6 +423,7 @@ bool os_proc_mem_read(struct os_proc_mem *out)
         return true;
     }
 
+    out->peak_rss_bytes = -1;
     out->rss_anon_bytes = -1;
     out->rss_file_bytes = -1;
     out->rss_shmem_bytes = -1;
@@ -434,6 +436,7 @@ bool os_proc_mem_read(struct os_proc_mem *out)
                               sizeof(counters)))
         return false;
     out->rss_bytes = (int64_t)counters.WorkingSetSize;
+    out->peak_rss_bytes = (int64_t)counters.PeakWorkingSetSize;
     out->vsize_bytes = (int64_t)counters.PagefileUsage;
     out->swap_bytes = -1;
     out->cgroup_current = -1;
@@ -755,6 +758,94 @@ bool os_proc_cgroup_memory_headroom(uint64_t *out)
         !os_proc_cgroup_contains_pid(leaf, (uint64_t)getpid())) return false;
     *out = headroom;
     return true;
+#else
+    return false;
+#endif
+}
+
+#if defined(__linux__) || defined(ZCL_TESTING)
+static bool os_proc_io_line_bytes(const char *line, const char *label,
+                                  int64_t *bytes_out)
+{
+    size_t len = strlen(label);
+    if (strncmp(line, label, len) != 0)
+        return false; // raw-return-ok:label-mismatch
+    const char *p = line + len;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p < '0' || *p > '9')
+        return false; // raw-return-ok:malformed-io-value
+    char *end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(p, &end, 10);
+    if (end == p || errno == ERANGE || val > (unsigned long long)INT64_MAX)
+        return false; // raw-return-ok:io-value-overflow
+    *bytes_out = (int64_t)val;
+    return true;
+}
+
+static bool os_proc_io_parse_file(FILE *f, struct os_proc_io *out)
+{
+    if (!out)
+        return false;
+    out->read_bytes = -1;
+    out->write_bytes = -1;
+    if (!f)
+        return false;
+    bool got_read = false, got_write = false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (!got_read && os_proc_io_line_bytes(line, "read_bytes:", &out->read_bytes))
+            got_read = true;
+        else if (!got_write && os_proc_io_line_bytes(line, "write_bytes:", &out->write_bytes))
+            got_write = true;
+        if (got_read && got_write)
+            break;
+    }
+    return got_read || got_write;
+}
+#endif
+
+#ifdef ZCL_TESTING
+bool os_proc_io_parse_for_test(FILE *f, struct os_proc_io *out)
+{
+    return os_proc_io_parse_file(f, out);
+}
+#endif
+
+bool os_proc_io_read(struct os_proc_io *out)
+{
+    if (!out)
+        return false;
+    out->read_bytes = -1;
+    out->write_bytes = -1;
+#if defined(_WIN32)
+    IO_COUNTERS ioc;
+    memset(&ioc, 0, sizeof(ioc));
+    if (!GetProcessIoCounters(GetCurrentProcess(), &ioc))
+        return false;
+    out->read_bytes = ioc.ReadTransferCount <= (ULONGLONG)INT64_MAX
+        ? (int64_t)ioc.ReadTransferCount : INT64_MAX;
+    out->write_bytes = ioc.WriteTransferCount <= (ULONGLONG)INT64_MAX
+        ? (int64_t)ioc.WriteTransferCount : INT64_MAX;
+    return true;
+#elif defined(__APPLE__)
+    struct rusage_info_v2 usage;
+    memset(&usage, 0, sizeof(usage));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&usage) != 0)
+        return false;
+    out->read_bytes = usage.ri_diskio_bytesread <= (uint64_t)INT64_MAX
+        ? (int64_t)usage.ri_diskio_bytesread : INT64_MAX;
+    out->write_bytes = usage.ri_diskio_byteswritten <= (uint64_t)INT64_MAX
+        ? (int64_t)usage.ri_diskio_byteswritten : INT64_MAX;
+    return true;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/io", "r");
+    if (!f)
+        return false;
+    bool ok = os_proc_io_parse_file(f, out);
+    fclose(f);
+    return ok;
 #else
     return false;
 #endif

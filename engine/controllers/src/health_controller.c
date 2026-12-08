@@ -14,6 +14,8 @@
 #include "net/p2p_game.h"
 #include "net/msgprocessor.h"
 #include "json/json.h"
+#include "platform/os_proc.h"
+#include "sync/sync_state.h"
 #include <string.h>
 #include <time.h>
 #include "util/log_macros.h"
@@ -760,6 +762,59 @@ bool api_getservicehealth(struct json_value *result)
     return rpc_getservicehealth(NULL, false, result);
 }
 
+static bool rpc_getsynctelemetry(const struct json_value *params, bool help,
+                                 struct json_value *result)
+{
+    (void)params;
+    RPC_HELP(help, result,
+        "getsynctelemetry\n"
+        "\nReturns one-call sync benchmark telemetry: current sync phase, "
+        "seconds in phase, process uptime, provable/header/network heights, "
+        "peer count, current and peak RSS bytes, and cumulative storage "
+        "read/write bytes.\n");
+
+    struct health_context *ctx = &g_health_ctx;
+    enum sync_state st = sync_get_state();
+    int tip_h = ctx->main_state ? reducer_frontier_provable_tip_cached() : -1;
+    int header_h = (ctx->main_state && ctx->main_state->pindex_best_header)
+        ? ctx->main_state->pindex_best_header->nHeight : -1;
+    int peer_count = 0;
+    int net_height = -1;
+    if (ctx->connman) {
+        zcl_mutex_lock(&ctx->connman->manager.cs_nodes);
+        peer_count = (int)ctx->connman->manager.num_nodes;
+        for (size_t i = 0; i < ctx->connman->manager.num_nodes; i++) {
+            struct p2p_node *n = ctx->connman->manager.nodes[i];
+            if (n && n->starting_height > net_height)
+                net_height = n->starting_height;
+        }
+        zcl_mutex_unlock(&ctx->connman->manager.cs_nodes);
+    }
+
+    struct os_proc_mem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.rss_bytes = -1;
+    mem.peak_rss_bytes = -1;
+    (void)os_proc_mem_read(&mem);
+    struct os_proc_io io = { .read_bytes = -1, .write_bytes = -1 };
+    (void)os_proc_io_read(&io);
+
+    json_set_object(result);
+    json_push_kv_str(result, "phase", sync_state_name(st));
+    json_push_kv_int(result, "phase_seconds", sync_get_state_duration());
+    json_push_kv_int(result, "phase_entry_height", sync_get_state_entry_height());
+    json_push_kv_int(result, "uptime_seconds", os_proc_uptime_seconds());
+    json_push_kv_int(result, "height", tip_h);
+    json_push_kv_int(result, "header_height", header_h);
+    json_push_kv_int(result, "network_height", net_height);
+    json_push_kv_int(result, "peers", peer_count);
+    json_push_kv_int(result, "rss_bytes", mem.rss_bytes);
+    json_push_kv_int(result, "peak_rss_bytes", mem.peak_rss_bytes);
+    json_push_kv_int(result, "disk_read_bytes", io.read_bytes);
+    json_push_kv_int(result, "disk_write_bytes", io.write_bytes);
+    return true;
+}
+
 /* ── Registration ────────────────────────────────────────────── */
 
 void register_health_rpc_commands(struct rpc_table *t)
@@ -769,6 +824,7 @@ void register_health_rpc_commands(struct rpc_table *t)
         { "control", "getservicehealth",  rpc_getservicehealth,  true },
         { "control", "getsyncwatchdog",   rpc_getsyncwatchdog,   true },
         { "control", "getsyncdiag",       rpc_getsyncdiag,       true },
+        { "control", "getsynctelemetry",  rpc_getsynctelemetry,  true },
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
         rpc_table_must_append(t, &cmds[i]);

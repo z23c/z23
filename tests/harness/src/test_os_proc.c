@@ -1279,6 +1279,107 @@ static int os_proc_boot_id_checks(void)
     return failures;
 }
 
+#if defined(ZCL_TESTING)
+static bool os_proc_io_parse_str_for_test(const char *txt, struct os_proc_io *out)
+{
+    FILE *f = tmpfile();
+    if (!f) return false;
+    size_t n = strlen(txt);
+    if (n > 0) fwrite(txt, 1, n, f);
+    rewind(f);
+    bool ok = os_proc_io_parse_for_test(f, out);
+    fclose(f);
+    return ok;
+}
+#endif
+
+static int os_proc_peak_rss_fixture_checks(void)
+{
+    int failures = 0;
+#if defined(ZCL_TESTING)
+    static const char status_txt[] =
+        "Name:\tz23\n"
+        "VmHWM:\t   65536 kB\n"
+        "VmRSS:\t   32768 kB\n"
+        "VmSize:\t  131072 kB\n";
+    FILE *sf = tmpfile();
+    if (!sf) {
+        printf("  FAIL: tmpfile for status fixture\n");
+        return 1;
+    }
+    fwrite(status_txt, 1, sizeof(status_txt) - 1, sf);
+    rewind(sf);
+    struct os_proc_mem sm;
+    memset(&sm, 0, sizeof(sm));
+    os_proc_status_mem_read_for_test(sf, &sm);
+    fclose(sf);
+    if (sm.peak_rss_bytes != 65536LL * 1024LL || sm.rss_bytes != 32768LL * 1024LL) {
+        printf("  FAIL: VmHWM/VmRSS parse mismatch peak=%lld rss=%lld\n",
+               (long long)sm.peak_rss_bytes, (long long)sm.rss_bytes);
+        failures++;
+    }
+#endif
+    return failures;
+}
+
+static int os_proc_io_fixture_checks(void)
+{
+    int failures = os_proc_peak_rss_fixture_checks();
+#if defined(ZCL_TESTING)
+    struct os_proc_io io;
+    bool ok = os_proc_io_parse_str_for_test(
+        "rchar: 123456\nwchar: 654321\nread_bytes: 4096000\nwrite_bytes: 8192000\n", &io);
+    if (!ok || io.read_bytes != 4096000 || io.write_bytes != 8192000) {
+        printf("  FAIL: io parse mismatch ok=%d r=%lld w=%lld\n",
+               ok ? 1 : 0, (long long)io.read_bytes, (long long)io.write_bytes);
+        failures++;
+    }
+    if (os_proc_io_parse_for_test(NULL, &io) || io.read_bytes != -1 || io.write_bytes != -1) {
+        printf("  FAIL: NULL io stream must fail closed with -1\n");
+        failures++;
+    }
+    ok = os_proc_io_parse_str_for_test("read_bytes: 512\n", &io);
+    if (!ok || io.read_bytes != 512 || io.write_bytes != -1) {
+        printf("  FAIL: single-counter io stream mismatch ok=%d r=%lld w=%lld\n",
+               ok ? 1 : 0, (long long)io.read_bytes, (long long)io.write_bytes);
+        failures++;
+    }
+    if (os_proc_io_parse_str_for_test(
+            "read_bytes: -5\nwrite_bytes: 99999999999999999999999999\n", &io)) {
+        printf("  FAIL: negative/overflow io counters must be rejected\n");
+        failures++;
+    }
+#endif
+    return failures;
+}
+
+static int os_proc_io_and_peak_rss_checks(void)
+{
+    int failures = os_proc_io_fixture_checks();
+#if defined(__linux__)
+    struct os_proc_mem live_m;
+    memset(&live_m, 0, sizeof(live_m));
+    if (!os_proc_mem_read(&live_m) || live_m.peak_rss_bytes < live_m.rss_bytes ||
+        live_m.peak_rss_bytes <= 0) {
+        printf("  FAIL: live Linux peak_rss_bytes invalid peak=%lld rss=%lld\n",
+               (long long)live_m.peak_rss_bytes, (long long)live_m.rss_bytes);
+        failures++;
+    }
+    struct os_proc_io live_io;
+    if (os_proc_io_read(&live_io)) {
+        if (live_io.read_bytes < 0 || live_io.write_bytes < 0) {
+            printf("  FAIL: live Linux os_proc_io_read negative r=%lld w=%lld\n",
+                   (long long)live_io.read_bytes, (long long)live_io.write_bytes);
+            failures++;
+        }
+    } else if (live_io.read_bytes != -1 || live_io.write_bytes != -1) {
+        printf("  FAIL: unavailable os_proc_io_read must fail closed to -1\n");
+        failures++;
+    }
+#endif
+    return failures;
+}
+
 int test_os_proc(void);
 int test_os_proc(void)
 {
@@ -1315,6 +1416,7 @@ int test_os_proc(void)
     failures += os_proc_thread_work_counter_checks();
     failures += os_proc_numeric_parser_checks();
     failures += os_proc_arena_cap_default_checks();
+    failures += os_proc_io_and_peak_rss_checks();
 
     /* Final defensive reset so later tests in the same process never see a
      * stuck override. */

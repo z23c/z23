@@ -113,6 +113,7 @@ struct os_proc_cgroup_mem_stat {
 /* Fields are -1 when unreadable or unavailable on the host. */
 struct os_proc_mem {
     int64_t rss_bytes;         /* VmRSS */
+    int64_t peak_rss_bytes;    /* VmHWM on Linux / PeakWorkingSetSize on Windows, -1 if unavailable */
     int64_t rss_anon_bytes;    /* RssAnon */
     int64_t rss_file_bytes;    /* RssFile */
     int64_t rss_shmem_bytes;   /* RssShmem */
@@ -154,6 +155,21 @@ const char *os_proc_environment_string(enum os_proc_environment environment);
  * failure without failing the whole call. When a test override is
  * installed, returns a copy of it and always true. */
 bool os_proc_mem_read(struct os_proc_mem *out);
+
+/* Cumulative process storage I/O byte counters (-1 when unavailable). */
+struct os_proc_io {
+    int64_t read_bytes;
+    int64_t write_bytes;
+};
+
+/* Fill `out` with cumulative process storage I/O byte counters
+ * (Linux: /proc/self/io read_bytes/write_bytes; Windows: GetProcessIoCounters;
+ * Darwin: proc_pid_rusage). Returns true iff at least one counter was read. */
+bool os_proc_io_read(struct os_proc_io *out);
+
+#ifdef ZCL_TESTING
+bool os_proc_io_parse_for_test(FILE *f, struct os_proc_io *out);
+#endif
 
 /* Current process RSS components in bytes. Unavailable fields are -1. */
 struct os_proc_rss {
