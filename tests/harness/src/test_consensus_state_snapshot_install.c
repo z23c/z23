@@ -3633,6 +3633,21 @@ static int artifact_checked_close_leased_iterator(
     if (it) consensus_state_artifact_coins_abort(it);
     return failures;
 }
+static bool artifact_verified_lease_matches(
+    const struct consensus_state_artifact_evidence *ev,
+    const struct consensus_state_bundle_manifest *manifest,
+    const uint8_t receipt[32], sqlite3 *db)
+{
+    struct consensus_state_bundle_manifest vm;
+    uint8_t vr[32];
+    sqlite3 *vdb = NULL;
+    if (!consensus_state_artifact_evidence_candidate_lease_begin_verified(
+            ev, &vm, vr, &vdb))
+        return false;
+    return vdb == db && vm.height == manifest->height &&
+           memcmp(vr, receipt, 32) == 0;
+}
+
 static int artifact_checked_close_leases(const char *path)
 {
     int failures = 0;
@@ -3643,8 +3658,9 @@ static int artifact_checked_close_leases(const char *path)
     struct consensus_state_bundle_manifest manifest;
     uint8_t receipt[32]; sqlite3 *db = NULL;
     bool first = consensus_state_artifact_evidence_candidate_lease_begin(ev, &manifest, receipt, &db);
-    bool second = first && consensus_state_artifact_evidence_candidate_lease_begin(ev, &manifest, receipt, &db);
-    CSI_CHECK("checked close nested private leases acquired", first && second && db);
+    bool second = first && artifact_verified_lease_matches(ev, &manifest, receipt, db);
+    CSI_CHECK("checked close nested private leases acquired (including verified lease)",
+              first && second && db);
     failures += artifact_checked_close_leased_iterator(ev, second);
     if (second) consensus_state_artifact_evidence_candidate_lease_end(ev);
     if (first) {

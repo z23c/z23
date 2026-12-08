@@ -182,6 +182,15 @@ bool consensus_state_artifact_evidence_candidate_lease_begin(
     return false;
 }
 
+static bool candidate_lease_begin_verified_platform_arm(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest,
+    uint8_t receipt_digest[32], sqlite3 **db)
+{
+    return consensus_state_artifact_evidence_candidate_lease_begin(
+        evidence, manifest, receipt_digest, db);
+}
+
 void consensus_state_artifact_evidence_candidate_lease_end(
     const struct consensus_state_artifact_evidence *evidence)
 {
@@ -888,17 +897,21 @@ static bool artifact_capture_verified_arm(
     return ok;
 }
 
-bool consensus_state_artifact_evidence_candidate_lease_begin(
+static bool candidate_lease_begin_impl(
     const struct consensus_state_artifact_evidence *evidence,
     struct consensus_state_bundle_manifest *manifest,
-    uint8_t receipt_digest[32], sqlite3 **db)
+    uint8_t receipt_digest[32], sqlite3 **db, bool full_rehash)
 {
     if (!evidence || !manifest || !receipt_digest || !db)
         return false;
     *db = NULL;
     zcl_mutex_lock((zcl_mutex_t *)&evidence->mutex);
-    if (evidence->candidate_leases == UINT_MAX || !evidence->bundle_db ||
-        !consensus_state_artifact_evidence_revalidate(evidence)) {
+    bool intact = evidence->artifact_fd >= 0 && evidence->bundle_db &&
+        (full_rehash
+             ? consensus_state_artifact_evidence_revalidate(evidence)
+             : descriptor_identity_unchanged(evidence->artifact_fd,
+                                             &evidence->identity));
+    if (evidence->candidate_leases == UINT_MAX || !intact) {
         LOG_WARN(INSTALL_SUBSYS,
                  "artifact evidence lease refused: stale evidence");
         zcl_mutex_unlock((zcl_mutex_t *)&evidence->mutex);
@@ -909,6 +922,24 @@ bool consensus_state_artifact_evidence_candidate_lease_begin(
     memcpy(receipt_digest, evidence->receipt_digest, 32);
     *db = evidence->bundle_db;
     return true;
+}
+
+bool consensus_state_artifact_evidence_candidate_lease_begin(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest,
+    uint8_t receipt_digest[32], sqlite3 **db)
+{
+    return candidate_lease_begin_impl(evidence, manifest, receipt_digest, db,
+                                      true);
+}
+
+static bool candidate_lease_begin_verified_platform_arm(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest,
+    uint8_t receipt_digest[32], sqlite3 **db)
+{
+    return candidate_lease_begin_impl(evidence, manifest, receipt_digest, db,
+                                      false);
 }
 
 void consensus_state_artifact_evidence_candidate_lease_end(
@@ -1320,4 +1351,13 @@ bool consensus_state_artifact_evidence_snapshot(
     struct platform_positioned_file_snapshot *out)
 {
     return artifact_snapshot_platform_arm(evidence, out);
+}
+
+bool consensus_state_artifact_evidence_candidate_lease_begin_verified(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest,
+    uint8_t receipt_digest[32], sqlite3 **db)
+{
+    return candidate_lease_begin_verified_platform_arm(
+        evidence, manifest, receipt_digest, db);
 }

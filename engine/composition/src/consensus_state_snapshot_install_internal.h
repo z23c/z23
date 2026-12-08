@@ -25,6 +25,14 @@ bool consensus_state_artifact_evidence_candidate_lease_begin(
     const struct consensus_state_artifact_evidence *evidence,
     struct consensus_state_bundle_manifest *manifest,
     uint8_t receipt_digest[32], sqlite3 **db);
+/* Same serialized read-transaction lease when the caller just verified the
+ * pinned evidence via open_verified() and performs a full post-stream
+ * revalidate() + destination commitment check before COMMIT: checks pinned
+ * descriptor identity (fstat) without re-hashing the whole file up front. */
+bool consensus_state_artifact_evidence_candidate_lease_begin_verified(
+    const struct consensus_state_artifact_evidence *evidence,
+    struct consensus_state_bundle_manifest *manifest,
+    uint8_t receipt_digest[32], sqlite3 **db);
 void consensus_state_artifact_evidence_candidate_lease_end(
     const struct consensus_state_artifact_evidence *evidence);
 

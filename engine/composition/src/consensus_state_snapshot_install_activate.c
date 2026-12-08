@@ -931,7 +931,10 @@ static bool activate_lease_bundle(
     sqlite3 **bundle_db)
 {
     uint8_t receipt_digest[32];
-    if (!consensus_state_artifact_evidence_candidate_lease_begin(
+    /* Evidence was just whole-file hashed in activate_admit_bundle(); check
+     * descriptor identity here, then re-hash the full file after streaming
+     * completes in activate_cutover_body(). */
+    if (!consensus_state_artifact_evidence_candidate_lease_begin_verified(
             evidence, leased_manifest, receipt_digest, bundle_db))
         return activate_fail(result, CONSENSUS_INSTALL_REFUSED,
                              "artifact evidence lease refused (stale)");
@@ -1058,10 +1061,10 @@ static bool activate_cutover_body(
         return false; // raw-return-ok:logged-by-activate_fail
     if (!activate_verify_pools(progress_db, leased_manifest, result))
         return false; // raw-return-ok:logged-by-activate_fail
-    if (!consensus_state_artifact_evidence_revalidate(evidence))
-        return activate_fail(result, CONSENSUS_INSTALL_REFUSED,
-                           "artifact evidence changed before activation "
-                           "commit");
+    /* No reads from bundle_db occurred after the full post-stream revalidation
+     * and destination commitment verification above, so a second immediate
+     * whole-file SHA3 pass over the bundle is redundant. */
+    (void)evidence;
     return true;
 }
 
