@@ -2349,6 +2349,68 @@ static int test_dl_assign_to_peer_history_lane_limits(void)
     return failures;
 }
 
+static int test_dl_prune_forward_through_preserves_forks_and_history(void)
+{
+    int failures = 0;
+    TEST("dl_peek_forward_through + dl_remove_queued_hashes prune held forward only") {
+        test_dl_force_sync_idle();
+        struct download_manager dm;
+        dl_init(&dm);
+
+        struct uint256 h_low_active = make_hash16(100);
+        struct uint256 h_low_fork = make_hash16(101);
+        struct uint256 h_mid_active = make_hash16(150);
+        struct uint256 h_above = make_hash16(205);
+        struct uint256 h_unknown = make_hash16(206);
+        struct uint256 h_hist = make_hash16(50);
+
+        struct uint256 fwd_hashes[5] = {
+            h_low_active, h_low_fork, h_mid_active, h_above, h_unknown
+        };
+        int32_t fwd_heights[5] = { 100, 100, 150, 205, -1 };
+        int32_t hist_h = 50;
+        ASSERT(dl_queue_blocks(&dm, fwd_hashes, fwd_heights, 5) == 5);
+        ASSERT(dl_queue_blocks_class(&dm, &h_hist, &hist_h, 1,
+                                     DL_WORK_HISTORY) == 1);
+
+        struct uint256 peek[8];
+        size_t n = dl_peek_forward_through(&dm, 200, peek, 8);
+        ASSERT(n == 3);
+        ASSERT(uint256_eq(&peek[0], &h_low_active));
+        ASSERT(uint256_eq(&peek[1], &h_low_fork));
+        ASSERT(uint256_eq(&peek[2], &h_mid_active));
+
+        /* Prune active-chain entries only; competing fork at h=100, h=205,
+         * unknown-height forward, and DL_WORK_HISTORY must all stay queued. */
+        struct uint256 to_prune[2] = { h_low_active, h_mid_active };
+        uint64_t gen_before = dm.queue_generation;
+        ASSERT(dl_remove_queued_hashes(&dm, to_prune, 2) == 2);
+        ASSERT(dm.queue_generation != gen_before);
+        ASSERT(dm.queue_len == 4);
+
+        /* Removing an absent hash is a no-op and does not bump generation. */
+        uint64_t gen_after = dm.queue_generation;
+        ASSERT(dl_remove_queued_hashes(&dm, &h_low_active, 1) == 0);
+        ASSERT(dm.queue_generation == gen_after);
+
+        /* Next assign yields fork@100, above@205, unknown@-1, then history@50. */
+        struct uint256 out[8];
+        ASSERT(dl_assign_to_peer(&dm, 7, out, 8) == 4);
+        ASSERT(uint256_eq(&out[0], &h_low_fork));
+        ASSERT(uint256_eq(&out[1], &h_above));
+        ASSERT(uint256_eq(&out[2], &h_unknown));
+        ASSERT(uint256_eq(&out[3], &h_hist));
+
+        /* Pruned hash was also removed from qset so a later reorg can re-add it. */
+        int32_t re_h = 100;
+        ASSERT(dl_queue_blocks(&dm, &h_low_active, &re_h, 1) == 1);
+
+        dl_free(&dm);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_download(void)
 {
     int failures = 0;
@@ -2403,6 +2465,7 @@ int test_download(void)
     failures += test_dl_assign_to_peer_loopback_and_score_limits();
     failures += test_dl_assign_to_peer_global_window_clamp();
     failures += test_dl_assign_to_peer_history_lane_limits();
+    failures += test_dl_prune_forward_through_preserves_forks_and_history();
     failures += test_gap_fill_registers_supervisor_contract();
     return failures;
 }

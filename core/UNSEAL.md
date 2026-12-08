@@ -1410,3 +1410,7 @@ later lane flips it HARD.
 - 2026-12-02T00:49:01Z — REASON: Repin core/modules/crypto zclassic23/sha3 dependency root (sha3 pins zclassic23/base, whose root moved when base gained base/frame.h and frame.c, the scoped allocator the reply scratch frame is built on, with its marks); metadata only, no consensus predicate change; run by the r1-review lead, GLM 5.4, under the owner code-fearlessly direction, the case of 15820ad4c5 and 7bace9caa6
   old ROOT: 1eb3b61bd67f5f260539d4bc02c97820e1cb9b8016e6203af3d3935500448ac5
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-08T18:56:07Z — REASON: Owner-approved 2026-12-08T18:29:56Z: prune already-connected or have-data DL_WORK_FORWARD entries from P2P download queue before getdata assignment to eliminate 10s 31k-block tail re-download flood (zero consensus predicate changes)
+  old ROOT: d097388e5cb2b8eb0ea76f6b9fef97c9a539a388201774de24285e2319923bb3
+  by: owner unseal ritual (make core-unseal)

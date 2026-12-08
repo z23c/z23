@@ -1408,3 +1408,48 @@ bool process_block_msg(struct msg_processor *mp, struct p2p_node *node,
     block_free(&blk);
     return true;
 }
+
+static bool msg_blocks_index_already_held(struct main_state *ms,
+                                          const struct uint256 *hash)
+{
+    struct block_index *bi = block_map_find(&ms->map_block_index, hash);
+    if (!bi)
+        return false;
+    if ((block_index_status_load(bi) & BLOCK_HAVE_DATA) != 0)
+        return true;
+    return bi->nHeight >= 0 &&
+           active_chain_at(&ms->chain_active, bi->nHeight) == bi;
+}
+
+/* Drain stale DL_WORK_FORWARD queue entries at or below our_height that
+ * already have local block data or are already connected on chain_active
+ * (e.g. blocks downloaded and folded by the file-service block swarm while
+ * P2P headers were queued). Competing fork blocks without local data stay
+ * queued; DL_WORK_HISTORY backfill entries are untouched. */
+size_t msg_blocks_prune_held_forward(struct msg_processor *mp,
+                                     struct download_manager *dm,
+                                     int32_t our_height)
+{
+    if (!mp || !mp->main_state || !dm || our_height <= 0)
+        return 0;
+    size_t total_pruned = 0;
+    struct uint256 peek[1024];
+    struct uint256 prune[1024];
+    for (int pass = 0; pass < 64; pass++) {
+        size_t peek_n = dl_peek_forward_through(dm, our_height, peek, 1024);
+        if (peek_n == 0)
+            break;
+        size_t prune_n = 0;
+        for (size_t i = 0; i < peek_n; i++) {
+            if (msg_blocks_index_already_held(mp->main_state, &peek[i]))
+                prune[prune_n++] = peek[i];
+        }
+        if (prune_n == 0)
+            break;
+        size_t removed = dl_remove_queued_hashes(dm, prune, prune_n);
+        total_pruned += removed;
+        if (removed == 0)
+            break;
+    }
+    return total_pruned;
+}

@@ -2417,9 +2417,9 @@ static void msg_send_assign_blocks(struct msg_processor *mp,
 {
     struct uint256 assign_hashes[DL_WINDOW_SIZE];
     struct sync_block_batch batch;
-    /* our_height for the behind-peer gate (sibling scope; recompute
-     * the same way as the sync block above, msgprocessor.c:1330). */
     int our_height = msg_get_height(mp);
+    if (our_height > 0)
+        (void)msg_blocks_prune_held_forward(mp, dm, our_height);
     /* Request no more bodies than the intake ring can still absorb:
      * the surplus is received, destroyed, and re-requested on a 15 s
      * timeout. dl_inflight is read BEFORE assignment on purpose. */

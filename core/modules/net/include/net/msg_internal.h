@@ -505,6 +505,9 @@ bool msg_processor_enqueue_p2p_block(struct msg_processor *mp,
                                      struct validation_state *out);
 bool msg_blocks_should_mark_seen(const struct active_chain *chain,
                                   const struct block_index *bi);
+size_t msg_blocks_prune_held_forward(struct msg_processor *mp,
+                                     struct download_manager *dm,
+                                     int32_t our_height);
 bool msg_blocks_should_echo_source_header(const struct p2p_node *peer,
                                           int source_peer_id);
 bool msg_processor_snapshot_active(const struct msg_processor *mp);

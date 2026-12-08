@@ -132,3 +132,113 @@ void dl_qset_clear(struct download_manager *dm)
     dm->qset_live = 0;
     dm->qset_tombs = 0;
 }
+
+static bool dl_entry_is_forward_through(const struct download_manager *dm,
+                                        size_t idx, int32_t max_height)
+{
+    return dm->queue_classes[idx] == DL_WORK_FORWARD &&
+           dm->queue_heights[idx] >= 0 &&
+           dm->queue_heights[idx] <= max_height;
+}
+
+size_t dl_peek_forward_through(struct download_manager *dm,
+                               int32_t max_height,
+                               struct uint256 *out_hashes,
+                               size_t max_out)
+{
+    if (!dm || max_height < 0 || !out_hashes || max_out == 0)
+        return 0;
+    zcl_mutex_lock(&dm->cs);
+    size_t n = 0;
+    while (n < max_out && n < dm->queue_len &&
+           dl_entry_is_forward_through(dm, n, max_height)) {
+        out_hashes[n] = dm->queue[n];
+        n++;
+    }
+    zcl_mutex_unlock(&dm->cs);
+    return n;
+}
+
+static void dl_queue_move_slot(struct download_manager *dm,
+                               size_t dst, size_t src)
+{
+    dm->queue[dst] = dm->queue[src];
+    dm->queue_heights[dst] = dm->queue_heights[src];
+    dm->queue_avoid_peers[dst] = dm->queue_avoid_peers[src];
+    dm->queue_avoid_until[dst] = dm->queue_avoid_until[src];
+    dm->queue_classes[dst] = dm->queue_classes[src];
+}
+
+static bool dl_hash_in_list(const struct uint256 *target,
+                            const struct uint256 *list, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (uint256_eq(target, &list[i]))
+            return true;
+    }
+    return false;
+}
+
+static size_t dl_remove_via_qset(struct download_manager *dm,
+                                 const struct uint256 *hashes, size_t count)
+{
+    size_t qset_removed = 0;
+    for (size_t j = 0; j < count; j++) {
+        size_t before = dm->qset_live;
+        dl_qset_remove(dm, &hashes[j]);
+        if (dm->qset_live < before)
+            qset_removed++;
+    }
+    if (qset_removed == 0)
+        return 0;
+    size_t removed = 0;
+    size_t w = 0;
+    for (size_t i = 0; i < dm->queue_len; i++) {
+        if (!dl_qset_contains(dm, &dm->queue[i])) {
+            removed++;
+            continue;
+        }
+        if (w != i)
+            dl_queue_move_slot(dm, w, i);
+        w++;
+    }
+    dm->queue_len = w;
+    return removed;
+}
+
+static size_t dl_remove_via_scan(struct download_manager *dm,
+                                 const struct uint256 *hashes, size_t count)
+{
+    size_t removed = 0;
+    size_t w = 0;
+    for (size_t i = 0; i < dm->queue_len; i++) {
+        if (dl_hash_in_list(&dm->queue[i], hashes, count)) {
+            removed++;
+            continue;
+        }
+        if (w != i)
+            dl_queue_move_slot(dm, w, i);
+        w++;
+    }
+    dm->queue_len = w;
+    return removed;
+}
+
+size_t dl_remove_queued_hashes(struct download_manager *dm,
+                               const struct uint256 *hashes,
+                               size_t count)
+{
+    if (!dm || !hashes || count == 0)
+        return 0;
+    zcl_mutex_lock(&dm->cs);
+    size_t removed = (dm->qset && dm->qset_slots > 0)
+        ? dl_remove_via_qset(dm, hashes, count)
+        : dl_remove_via_scan(dm, hashes, count);
+    if (removed > 0) {
+        dm->queue_generation++;
+        if (dm->queue_generation == 0)
+            dm->queue_generation = 1;
+    }
+    zcl_mutex_unlock(&dm->cs);
+    return removed;
+}

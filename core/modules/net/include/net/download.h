@@ -453,6 +453,22 @@ size_t dl_queue_blocks_class(struct download_manager *dm,
 void dl_queue_priority(struct download_manager *dm,
                        const struct uint256 *hash, int32_t height);
 
+/* Copy up to max_out queued DL_WORK_FORWARD hashes whose height is known and
+ * <= max_height. O(1) when the queue front is already above max_height.
+ * Caller-safe outside dm->cs so callers can inspect block_index without lock
+ * inversion. */
+size_t dl_peek_forward_through(struct download_manager *dm,
+                               int32_t max_height,
+                               struct uint256 *out_hashes,
+                               size_t max_out);
+
+/* Remove matching queued hashes (and their qset entries) in one compaction
+ * pass, advancing queue_generation when at least one entry is removed. Never
+ * touches in-flight slots. */
+size_t dl_remove_queued_hashes(struct download_manager *dm,
+                               const struct uint256 *hashes,
+                               size_t count);
+
 /* Assign queued blocks to a peer. Returns number assigned.
  * Respects dl_get_max_in_flight_per_peer() (or DL_MAX_IN_FLIGHT_PER_LOOPBACK
  * for peers flagged via dl_set_peer_loopback) and dl_get_max_in_flight_total().
