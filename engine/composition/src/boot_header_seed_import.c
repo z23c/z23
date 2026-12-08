@@ -516,12 +516,36 @@ static bool hsi_seed_may_stay(struct main_state *ms, int *ckpt_height)
                                            ckpt_height);
 }
 
-/* True when `p` is the anchor block's row or one of its ancestors. */
-static bool hsi_bound_by(struct block_index *anchor,
-                         const struct block_index *p)
+/* True when `p` is a non-resident seed row still present in the header map. */
+static bool hsi_is_mapped_seed_row(struct main_state *ms,
+                                   const struct hsi_resident *res,
+                                   const struct block_index *p)
 {
-    return p->nHeight <= anchor->nHeight &&
-           block_index_get_ancestor(anchor, p->nHeight) == p;
+    return !hsi_is_resident(res, p) &&
+           block_map_find(&ms->map_block_index, &p->hashBlock) == p;
+}
+
+/* Walk anchor's pprev chain in O(H) time. When `rows` is NULL, only count
+ * bound non-resident seed rows; otherwise store up to `cap` of them. Strictly
+ * decreasing heights bound the walk to anchor->nHeight + 1 steps even on a
+ * malformed link. */
+static size_t hsi_walk_bound_seed_rows(struct main_state *ms,
+                                       const struct hsi_resident *res,
+                                       struct block_index *anchor,
+                                       struct block_index **rows, size_t cap)
+{
+    size_t keep = 0;
+    int prev_h = anchor->nHeight + 1;
+    for (struct block_index *p = anchor; p && p->nHeight >= 0 &&
+         p->nHeight < prev_h; p = p->pprev) {
+        prev_h = p->nHeight;
+        if (!hsi_is_mapped_seed_row(ms, res, p))
+            continue;
+        if (rows && keep < cap)
+            rows[keep] = p;
+        keep++;
+    }
+    return keep;
 }
 
 /* True when the chain ending at `row` holds block hash `hash` at height h. */
@@ -607,43 +631,47 @@ struct hsi_bind {
     size_t removed;
 };
 
-/* Collect into `rows` (in place over the snapshot) the seed rows the anchor
- * block binds; returns how many. */
-static size_t hsi_collect_bound_rows(struct block_index **rows, size_t n,
-                                     const struct hsi_resident *res,
-                                     struct block_index *anchor)
-{
-    size_t keep = 0;
-    for (size_t i = 0; i < n; i++) {
-        struct block_index *p = rows[i];
-        if (p && !hsi_is_resident(res, p) && hsi_bound_by(anchor, p))
-            rows[keep++] = p;
-    }
-    return keep;
-}
-
 /* Keep from the seed only what a compiled block hash binds: the anchor block
  * (hsi_bind_anchor) and its ancestors. A seed row above the anchor, or one
  * not on the anchor block's chain, is bound by no compiled hash (the flat
  * seed carries no Equihash solutions and its stored hashes are checked only
  * against their own targets), so it leaves the map before anything is
  * clamped, saved or published; headers above the anchor arrive by P2P header
- * sync with full validation. Resident rows are never touched. Every seed row
- * is taken out (hsi_forget_seed_rows keeps resident lookups intact) and the
- * bound ones are inserted again, since emptying only some seed buckets could
- * cut the probe path of a kept one. False when the snapshot or a re-insert
- * fails; the caller then drops the seed whole. */
+ * sync with full validation. Resident rows are never touched.
+ *
+ * Walking anchor->pprev visits every bound seed row in O(H) time instead of
+ * scanning the map with O(H log H) skip-list walks. When every seed row in
+ * the map is already on anchor's chain (keep == seed_total), nothing leaves
+ * the map so both the full-map wipe and the O(H) re-insert pass are skipped.
+ * Otherwise every seed row is taken out (hsi_forget_seed_rows keeps resident
+ * lookups intact) and the bound ones are inserted again, since emptying only
+ * some seed buckets could cut the probe path of a kept one. False when the
+ * row list or a re-insert fails; the caller then drops the seed whole. */
 static bool hsi_bind_seed_to_anchor(struct main_state *ms,
                                     const struct hsi_resident *res,
                                     struct block_index *anchor,
                                     struct hsi_bind *out)
 {
     out->kept = out->removed = 0;
-    struct block_index **rows = NULL;
-    size_t n = 0;
-    if (!block_map_snapshot_indices(&ms->map_block_index, &rows, &n))
+    if (!anchor || anchor->nHeight < 0)
         return false;
-    size_t keep = hsi_collect_bound_rows(rows, n, res, anchor);
+    size_t keep = hsi_walk_bound_seed_rows(ms, res, anchor, NULL, 0);
+    size_t total = block_map_count(&ms->map_block_index);
+    size_t seed_total = total >= res->count ? total - res->count : 0;
+    if (keep == seed_total) {
+        out->kept = keep;
+        out->removed = 0;
+        return true;
+    }
+    struct block_index **rows = NULL;
+    if (keep > 0) {
+        rows = zcl_malloc(keep * sizeof(*rows), "hsi_bound_rows");
+        if (!rows)
+            return false;
+        size_t got = hsi_walk_bound_seed_rows(ms, res, anchor, rows, keep);
+        if (got < keep)
+            keep = got;
+    }
     size_t seed_rows = hsi_forget_seed_rows(ms, res);
     bool ok = true;
     for (size_t i = 0; i < keep; i++)
@@ -651,7 +679,7 @@ static bool hsi_bind_seed_to_anchor(struct main_state *ms,
                               rows[i]) && ok;
     free(rows);
     out->kept = keep;
-    out->removed = seed_rows - keep;
+    out->removed = seed_rows >= keep ? seed_rows - keep : 0;
     return ok;
 }
 

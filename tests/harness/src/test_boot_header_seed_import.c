@@ -2298,6 +2298,34 @@ static int case_kill_after_stub_root_removed(void)
     return failures;
 }
 
+static int case_large_chain_bind_linear_scale(void)
+{
+    int failures = 0;
+    TEST("boot_header_seed: O(H) bind handles 10k-row exact-match fast path and pruned-fork path") {
+        struct hsi_bound_out exact;
+        ASSERT(hsi_bound_run(10000, 0, 0, false, &exact));
+        ASSERT(exact.result);
+        ASSERT(exact.best_is_cp);
+        ASSERT(exact.now.rows == 10001);
+        ASSERT(exact.now.max_height == 10000);
+        ASSERT(exact.now.foreign == 0);
+        ASSERT(exact.disk.loaded);
+        ASSERT(exact.disk.rows == 10001);
+
+        struct hsi_bound_out pruned;
+        ASSERT(hsi_bound_run(10000, 200, 100, true, &pruned));
+        ASSERT(pruned.result);
+        ASSERT(pruned.best_is_cp);
+        ASSERT(pruned.fork_intact);
+        ASSERT(pruned.now.rows == 10004);
+        ASSERT(pruned.now.max_height == 10000);
+        ASSERT(pruned.now.foreign == 0);
+        ASSERT(pruned.disk.loaded);
+        ASSERT(pruned.disk.rows == 10004);
+    } _test_next:;
+    return failures;
+}
+
 static int hsi_bind_tests(void)
 {
     int failures = 0;
@@ -2313,6 +2341,7 @@ static int hsi_bind_tests(void)
     failures += case_rejected_seed_keeps_stub_bytes();
     failures += case_kill_mid_root_save_recovers();
     failures += case_kill_after_stub_root_removed();
+    failures += case_large_chain_bind_linear_scale();
     return failures;
 }
 
