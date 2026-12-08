@@ -267,7 +267,8 @@ static bool feed_load_backlog(struct feed_mem *m,
         return feed_fail(out, "bad_backlog");
     cards = json_get(&m->doc, "cards");
     if (!cards || cards->type != JSON_ARR) return feed_fail(out, "bad_backlog");
-    if (cards->num_children > FEED_CARDS_MAX) return feed_fail(out, "bad_backlog");
+    if (cards->num_children > FEED_CARDS_MAX)
+        return feed_fail(out, "backlog_too_many");
     for (i = 0; i < cards->num_children; i++)
         if (!feed_one_card(m, &cards->children[i], out))
             return feed_fail(out, "no_memory");

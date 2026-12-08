@@ -11,6 +11,7 @@
 #include "test/contrib_feeder_fix.h"
 
 int contrib_feeder_extra(void);
+int contrib_feeder_card_cap(void);
 
 static int t_emit(void)
 {
@@ -305,6 +306,7 @@ int test_contrib_feeder(void)
     failures += t_lock();
     failures += t_pins();
     failures += contrib_feeder_extra();
+    failures += contrib_feeder_card_cap();
     if (failures == 0) printf("test_contrib_feeder: all passed\n");
     else printf("test_contrib_feeder: %d FAILED\n", failures);
     return failures;

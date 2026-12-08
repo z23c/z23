@@ -9,9 +9,12 @@
 
 #include <string.h>
 
-/* The harvest command's scanner budget: HV_JSON_MAX bytes of scanner JSON
- * and HV_CARDS cards per pass. */
-enum { FH_JSON_MAX = 65536, FH_CARDS = 64 };
+/* FH_CARDS matches FEED_CARDS_MAX and the CLI max_harvest ceiling.
+ * Sixty-four cards filled to every zcl_harvest_card field are about 99 KiB
+ * unescaped and about 175 KiB when every string byte is a two-character
+ * JSON escape. 256 KiB holds both the rich scanner document and the
+ * projected feeder document so a full pass does not truncate. */
+enum { FH_JSON_MAX = 262144, FH_CARDS = 64 };
 
 static void fh_why(const char **why, const char *token)
 {

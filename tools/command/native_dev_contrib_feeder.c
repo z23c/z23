@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+static_assert(FEED_CARDS_MAX == 64, "feeder card cap matches harvest and CLI");
 static_assert(sizeof(struct feed_mem) < 1024u * 1024u, "feeder scratch");
 
 size_t zcl_dev_contrib_feeder_scratch_size(void)

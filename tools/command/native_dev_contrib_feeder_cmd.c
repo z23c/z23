@@ -197,6 +197,7 @@ static int feed_is_board(const char *t)
 static int feed_is_backlog(const char *t)
 {
     if (!strcmp(t, "bad_backlog")) return 1;
+    if (!strcmp(t, "backlog_too_many")) return 1;
     if (!strcmp(t, "backlog_unreadable")) return 1;
     if (!strcmp(t, "backlog_too_large")) return 1;
     return 0;
@@ -256,6 +257,8 @@ static const char *feed_message(const char *t)
         return "pinned_maintainers must be comma-separated 64-hex pubkeys.";
     if (!strcmp(t, "bad_backlog"))
         return "backlog_file must be zcl.contrib_backlog.v1 JSON.";
+    if (!strcmp(t, "backlog_too_many"))
+        return "A backlog holds at most 64 cards.";
     if (!strcmp(t, "bad_board"))
         return "board_file must be a well-formed board snapshot.";
     if (!strcmp(t, "bad_source"))

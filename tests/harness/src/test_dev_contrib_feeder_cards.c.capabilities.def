@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: 64-card feeder proofs and one temp harvest repo. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_contrib_feeder_cards.c", CAP_FS_READ|CAP_FS_WRITE, "Writes a temp backlog and a one-file harvest fixture under the harness temp directory; no live datadir, network, or process")

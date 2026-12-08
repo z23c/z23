@@ -12,7 +12,8 @@
 #include <string.h>
 
 enum {
-    FEED_CARDS_MAX = 40,
+    /* Matches FH_CARDS and the dev.fleet.contrib.feed max_harvest schema. */
+    FEED_CARDS_MAX = 64,
     FEED_POSTS_MAX = 48,
     FEED_PINS_MAX = 8,
     FEED_VERIFY = 16384
@@ -47,6 +48,9 @@ struct feed_post {
     char paths[ZCL_CONTRIB_PATHS_MAX][ZCL_CONTRIB_PATH_MAX + 1];
 };
 
+/* Caller-owned scratch from zcl_dev_contrib_feeder_scratch_size: the command
+ * allocates it with zcl_reply_alloc and tests use the heap. It is not a
+ * stack local; cards[64] plus posts is several hundred KiB. */
 struct feed_mem {
     struct json_value doc;
     int ncards;
