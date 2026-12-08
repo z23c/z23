@@ -2428,6 +2428,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_wallet_view_port();
     *failures += test_bg_hash_verify_store_port();
     *failures += test_bg_validation_store_port();
+    { extern int test_bg_validation_script_pool(void);
+      *failures += test_bg_validation_script_pool(); }
     *failures += test_zslp_store_port();
     { extern int test_zswap_quote(void); *failures += test_zswap_quote(); }
     { extern int test_zswap_yardsale(void); *failures += test_zswap_yardsale(); }
