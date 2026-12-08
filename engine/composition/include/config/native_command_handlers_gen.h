@@ -915,6 +915,7 @@ void zcl_native_handle_fleet_contrib_probe(const struct zcl_command_request *, s
 void zcl_native_handle_fleet_contrib_me(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_card(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_propose(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_contrib_policy(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_pause(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_resume(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_contrib_autopilot(const struct zcl_command_request *, struct zcl_command_reply *);

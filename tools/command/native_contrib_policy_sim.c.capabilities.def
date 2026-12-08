@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_policy_sim.c", CAP_NONE, "Compiles mission weights and ranks at most ten cards in caller memory. No filesystem, network, or process reach.")

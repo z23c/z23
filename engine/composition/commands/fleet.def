@@ -1494,6 +1494,24 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_propose)
 
 ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.policy", "fleet.contrib", "contrib.policy",
+    "Show or set the volunteer mission policy",
+    "Returns compiled area weights in basis points, the role mask, the daily token budget, and paused. simulate adds at most ten cards with card_id, area, difficulty, roi_score, and reason. show, simulate, and dry_run write nothing.",
+    16384,
+    "contrib,policy,mission",
+    "zcl.fleet_contrib_policy.input.v1", "zcl.fleet_contrib_policy.v1",
+    "action,preset,mission,deny,role_tier,state_dir,jobs_file,dry_run",
+    "",
+    "z23 contrib policy --preset=cpu-only",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_policy)
+
+ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.pause", "fleet.contrib", "contrib.pause",
     "Pause volunteer compute",
     "Writes an owner-only pause sentinel so new work waits. immediate stops at once; the default drains the current card.",

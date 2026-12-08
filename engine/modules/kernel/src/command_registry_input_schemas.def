@@ -329,6 +329,30 @@
     { "fleet.contrib.propose", \
       ZCL_DESC_ROW(ZCL_DESC_INT(created_at, 1, 99999999999), \
                    "positive unix seconds; required for a valid card") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(action, 1, 16), \
+                   "show, preset, mission, pause, resume, or simulate") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(preset, 1, 32), \
+                   "cpu-only, night-owl, light-review, balanced, or max-frontier") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(mission, 1, 199), \
+                   "mission id or id:percent list summing to 100") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(deny, 1, 160), \
+                   "comma-separated areas excluded from the blend") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(role_tier, 1, 16), \
+                   "cpu, fast, frontier, or all") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "private contrib state directory") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(jobs_file, 1, 4095), \
+                   "open jobs jsonl used by simulate") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "preview a preset or mission without writing") }, \
     { "fleet.contrib.pause", \
       ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
                    "volunteer state directory") }, \
