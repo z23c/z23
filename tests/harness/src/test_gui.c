@@ -1081,11 +1081,11 @@ static bool backup_control_tokens(void)
     const struct gui_theme_entry *btn = gui_theme(GS_BACKUP_BTN);
     const struct gui_theme_entry *in = gui_theme(GS_BACKUP_INPUT);
     const struct gui_theme_entry *num = gui_theme(GS_BACKUP_WORD_NUM);
-    return cap->fg == 0x9aa59du && cap->font == GUI_FONT_STRONG && cap->text_px == 15 &&
+    return cap->fg == 0x9aa59du && cap->font == GUI_FONT_STRONG && cap->text_px == 16 &&
            btn->bg == 0x181e1au && btn->border == 0x2f3a33u && btn->radius == 10 &&
            btn->font == GUI_FONT_STRONG &&
            in->bg == 0x181e1au && in->radius == 10 && in->font == GUI_FONT_TEXT &&
-           num->fg == 0x9aa59du && num->bg == 0x181e1au && num->text_px == 15;
+           num->fg == 0x9aa59du && num->bg == 0x181e1au && num->text_px == 16;
 }
 
 static const struct gui_node *backup_node(const struct gui_tree *t, const char *id)

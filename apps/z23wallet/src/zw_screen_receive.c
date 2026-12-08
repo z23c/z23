@@ -304,6 +304,9 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
         return;
     }
     receive_header(t, m, share);
+    /* Narrow windows place stacked actions above the share row so both actions
+     * and the QR code stay visible without scrolling at 640x480. */
+    if (share && !wide_actions) receive_actions(t, m, share);
     if (share) receive_share_open(t);
     gui_text_bind(t, "r_address", GS_BACKUP_BODY, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
@@ -315,7 +318,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
         gui_end(t);
     } else {
         receive_note_line(t);
+        receive_actions(t, m, share);
     }
-    if (!wide_actions) receive_actions(t, m, share);
     receive_close(t);
 }

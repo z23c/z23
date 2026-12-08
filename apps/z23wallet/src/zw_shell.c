@@ -403,7 +403,7 @@ static void book_footer(struct gui_tree *t)
 
 static void book_dialog(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_dialog_open(t, "book_dialog", "Address book", "menu.close", 660);
+    gui_dialog_open(t, "book_dialog", "Address book", "menu.close", 680);
     book_list(t, m);
     book_footer(t);
     gui_end(t);

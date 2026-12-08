@@ -430,15 +430,60 @@ static void paint_progress(struct gui_ui *ui, struct gui_surface *s, struct gui_
 
 /* ---- boxes ---- */
 
+/* Iconic orange ZClassic ring + slanted Z + white right-arc mark (Beta 15 zcl-mark). */
+#define C_BRAND_ORANGE RGB(0xe8, 0x70, 0x20)
+
+static bool brand_z_white_arc(float u, float v, float r2)
+{
+    return u > 0.42f && v >= -0.64f && v <= 0.64f &&
+           r2 >= 0.78f * 0.78f && r2 <= 0.91f * 0.91f;
+}
+
+static bool brand_z_glyph(float u, float v)
+{
+    float diag = -0.50f * v;
+    if (v >= -0.45f && v <= -0.22f && u <= diag - 0.10f) return true;
+    if (v >= -0.45f && v <= 0.45f && u >= diag - 0.01f && u <= diag + 0.25f) return true;
+    return v >= 0.22f && v <= 0.45f && u >= diag - 0.01f;
+}
+
+static uint32_t brand_z_sample(float u, float v)
+{
+    float r2 = u * u + v * v;
+    if (r2 > 0.96f * 0.96f) return C_RAIL;
+    if (r2 >= 0.74f * 0.74f) return brand_z_white_arc(u, v, r2) ? C_WHITE : C_BRAND_ORANGE;
+    return brand_z_glyph(u, v) ? C_BRAND_ORANGE : C_RAIL;
+}
+
+static uint32_t brand_z_pixel(float x, float y, float cx, float cy, float inv)
+{
+    uint32_t sr = 0, sg = 0, sb = 0;
+    for (int sy = 0; sy < 2; sy++) {
+        for (int sx = 0; sx < 2; sx++) {
+            float u = (x + 0.25f + 0.5f * (float)sx - cx) * inv;
+            float v = (y + 0.25f + 0.5f * (float)sy - cy) * inv;
+            uint32_t c = brand_z_sample(u, v);
+            sr += (c >> 16) & 0xffu;
+            sg += (c >> 8) & 0xffu;
+            sb += c & 0xffu;
+        }
+    }
+    return RGB(sr >> 2, sg >> 2, sb >> 2);
+}
+
 static void paint_brand_z(struct gui_ui *ui, struct gui_surface *s, struct gui_rect f)
 {
-    int32_t cx = f.x + f.w / 2, cy = f.y + f.h / 2;
-    int32_t r = (f.w < f.h ? f.w : f.h) / 2, m = r * 2 / 5;
-    if (m < 2) m = 2;
-    gui_fill_circle(s, cx, cy, r, C_GREEN);
-    stroke2(s, cx - m, cy - m, cx + m, cy - m, C_WHITE);
-    stroke2(s, cx + m, cy - m, cx - m, cy + m, C_WHITE);
-    stroke2(s, cx - m, cy + m, cx + m, cy + m, C_WHITE);
+    int32_t side = f.w < f.h ? f.w : f.h;
+    if (side <= 0) return;
+    float cx = (float)f.x + (float)f.w * 0.5f;
+    float cy = (float)f.y + (float)f.h * 0.5f;
+    float inv = 2.0f / (float)side;
+    for (int32_t y = f.y; y < f.y + f.h; y++) {
+        for (int32_t x = f.x; x < f.x + f.w; x++) {
+            uint32_t c = brand_z_pixel((float)x, (float)y, cx, cy, inv);
+            if (c != C_RAIL) gui_fill_rect(s, (struct gui_rect){ x, y, 1, 1 }, c);
+        }
+    }
     (void)ui;
 }
 
