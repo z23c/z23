@@ -97,6 +97,12 @@ struct mempool_backend_guard {
 };
 bool mempool_install_backend_guard(const struct mempool_backend_guard *guard);
 
+struct transaction_v6_prevout;
+typedef bool (*mempool_ironwood_verifier_fn)(
+    const struct transaction *tx, uint32_t branch_id,
+    const struct transaction_v6_prevout *prevouts, size_t prevout_count);
+bool mempool_install_ironwood_verifier(mempool_ironwood_verifier_fn fn);
+
 enum mempool_accept_result accept_to_mempool(
     struct tx_mempool *pool,
     struct coins_view_cache *coins_tip,

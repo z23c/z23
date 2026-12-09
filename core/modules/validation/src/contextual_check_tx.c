@@ -168,6 +168,16 @@ static bool contextual_check_shielded_sighash(
          tx->num_shielded_output > 0))
     {
         uint32_t branch_id = consensus_current_epoch_branch_id(nHeight, params);
+        if (tx->version == IRONWOOD_TX_VERSION) {
+            const struct chain_research_descriptor *rel2 =
+                chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+            const struct chain_research_descriptor *reh =
+                chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+            if (rel2 && rel2->chain && params == &rel2->chain->consensus && rel2->release)
+                branch_id = rel2->release->signing_branch_id;
+            else if (reh && reh->chain && params == &reh->chain->consensus)
+                branch_id = UINT32_C(0x37a5165b);
+        }
         struct script empty_script;
         empty_script.size = 0;
         struct sighash_type ht;

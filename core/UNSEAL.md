@@ -1418,3 +1418,15 @@ later lane flips it HARD.
 - 2026-12-09T06:51:18Z — REASON: Add native Ironwood Bech32m address HRP (ziron) and ironwood-rel2 public fixed seeds (74.50.74.102:28133, 205.209.104.118:28133); no consensus predicate change; owner-authorized 2026-12-09
   old ROOT: 0b09e582a69d4f0c327610913cbc0baf3ccbf943e82f2e15e0d9d47db32e9ba7
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T11:20:36Z — REASON: Allow ironwood-rel2 v6 transactions in mempool relay: pass v6 prevouts and release2 signing_branch_id in accept_to_mempool.c and contextual_check_tx.c (research chains only; zero mainnet/consensus predicate change)
+  old ROOT: a53eb6abbf787f033247873bc19651d6adbfca2163d8b274613661ba81a72a2e
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T11:55:08Z — REASON: Add fail-closed v6 Ironwood bundle verifier hook to accept_to_mempool
+  old ROOT: e921fb1fbf58690066670ad181318d8f42d54ee106b873b9d2b8dc839b5ba791
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T12:15:25Z — REASON: Fix verify_v6_ironwood_bundle call placement after transparent script loop in accept_to_mempool.c
+  old ROOT: bc4fee73a332fb884341b4daf1143d695243b1e7a6f840adc0fa487b4cdaa486
+  by: owner unseal ritual (make core-unseal)

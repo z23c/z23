@@ -36,7 +36,7 @@
 
 /* Root node digest over the whole sealed set (dirpath ""). */
 #define ZCL_CORE_SEAL_TREE \
-    "834f1c695b6682e309a89ae06711e4dda1c59ab70edea856558ab39708a88370"
+    "957626296c618e8cb3925ea3d7141ce478d5b20bc440ae6693c3b7d1df1b88e9"
 
 /* SECTION lines in core/MANIFEST.sha3 at generation time. */
 #define ZCL_CORE_SEAL_SECTION_COUNT 80u
@@ -45,7 +45,7 @@
  * hotswap/hotswap_module.h defines it as an initializer element. */
 #define ZCL_CORE_SEAL_SECTION_ROWS \
     ZCL_HOTSWAP_SECTION_ROW("core", \
-        "2e0fb8d98bec925d4e28a858fbcbaa82d80f0ec496c2c6ed9f083a07f150d7c9") \
+        "9872d9ab8c76948606d950197edd30c24c4164094f81770b5d6605e96c61a605") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams", \
         "d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/include", \
@@ -73,7 +73,7 @@
     ZCL_HOTSWAP_SECTION_ROW("core/math/src", \
         "cfeba0aebadac6794f529db4032697318e1bc77b2d9d16683689d084d473aa44") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules", \
-        "4f72da0f34b70c15691d5d3a54286b96fa8a056af1911e1253c773c0339f142a") \
+        "936702001c59efc6c3b2a31cdbbabb5b72127e9832083fd1375eed89c6368dc1") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom", \
         "20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom/include", \
@@ -189,13 +189,13 @@
     ZCL_HOTSWAP_SECTION_ROW("core/modules/sync/src", \
         "8ed9847d2112c410cdcb5d83dc9eb68b344490493904928bb50ac72b636056b2") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/validation", \
-        "d3a15fcbdc87bef5ba777f03d8777159290acb97bfa0da3f251e975836907a77") \
+        "1f1f847a8e88b65d8ebed0566a4848265fe754dd34b8c9146b6d751829b4d570") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/validation/include", \
-        "108cdc1731e908da0013344177caf389edcf5aa1a0abd9b10c339eea1c50dd5a") \
+        "8fb7052a1abc9b6852e43391726b5afff186c2a9588c5e1f6623ee0e7bd2a58e") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/validation/include/validation", \
-        "a0806fcd253c175850177d9b4b0064840645c7a5e92ab0a09b7e5783b8ecb401") \
+        "c22cb423f023949da16fc3509a4555471cb640315a8eefa2f77ff4fc870ccfd3") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/validation/src", \
-        "144208647c1c9dd1a7bcd61a4098588f3aac18f69a0389570a021f1e9e618e9c") \
+        "b2353437f5efbd6ce99696f0e4454789fe4b3c1a728e13a85e712355f5879e9f") \
     ZCL_HOTSWAP_SECTION_ROW("core/params", \
         "9b023bcd18300a51052f45e69609bb741b2832e3ce6e6a02fd21a12ea94647c0") \
     ZCL_HOTSWAP_SECTION_ROW("core/params/include", \

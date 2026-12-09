@@ -23,6 +23,8 @@
 #include "storage/progress_store.h"
 #include "util/boot_phase.h"
 #include "validation/accept_to_mempool.h"
+#include "services/ironwood_verification_setup.h"
+#include "validation/ironwood_bundle_auth.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -43,13 +45,24 @@ static void boot_mempool_guard_acquire(void)
     progress_store_tx_lock();
 }
 
+static bool boot_verify_ironwood_bundle(const struct transaction *tx,
+                                        uint32_t branch_id,
+                                        const struct transaction_v6_prevout *prevouts,
+                                        size_t prevout_count)
+{
+    return ironwood_bundle_authenticate_checked(
+        tx, branch_id, prevouts, prevout_count,
+        ironwood_postnu63_verification_setup()).ok;
+}
+
 bool boot_install_mempool_backend_guard(void)
 {
     static const struct mempool_backend_guard guard = {
         .acquire = boot_mempool_guard_acquire,
         .release = progress_store_tx_unlock,
     };
-    return mempool_install_backend_guard(&guard);
+    return mempool_install_backend_guard(&guard) &&
+           mempool_install_ironwood_verifier(boot_verify_ironwood_bundle);
 }
 
 static bool boot_mempool_limits_start(void *ctx)

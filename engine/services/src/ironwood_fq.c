@@ -247,3 +247,82 @@ struct zcl_result ironwood_pallas_encode_jacobian(const struct pallas_point *poi
     memory_cleanse(&s, sizeof s);
     return r;
 }
+
+static void fq_pow_limbs(struct pallas_fq *out, const struct pallas_fq *base,
+                         const uint64_t exp[4])
+{
+    struct pallas_fq res = {{1, 0, 0, 0}}, acc = *base;
+    for (int w = 0; w < 4; ++w) {
+        uint64_t bits = exp[w];
+        for (int b = 0; b < 64; ++b) {
+            if ((bits >> b) & 1u) pallas_fq_mul(&res, &res, &acc);
+            pallas_fq_mul(&acc, &acc, &acc);
+        }
+    }
+    *out = res;
+}
+
+struct zcl_result pallas_fq_invert(struct pallas_fq *out, const struct pallas_fq *a)
+{
+    if (!out || !a) return ZCL_ERR(-1, "pallas_fq_invert: null argument");
+    if (pallas_fq_is_zero(a)) return ZCL_ERR(-1, "pallas_fq_invert: zero element");
+    /* q - 2 = 0x40000000000000000000000000000000224698fc0994a8dd8c46eb20ffffffff */
+    static const uint64_t q_minus_2[4] = {
+        0x8c46eb20ffffffffULL, 0x224698fc0994a8ddULL,
+        0x0000000000000000ULL, 0x4000000000000000ULL
+    };
+    fq_pow_limbs(out, a, q_minus_2);
+    return ZCL_OK;
+}
+
+static bool fq_eq(const struct pallas_fq *a, const struct pallas_fq *b)
+{
+    return ((a->limb[0] ^ b->limb[0]) | (a->limb[1] ^ b->limb[1]) |
+            (a->limb[2] ^ b->limb[2]) | (a->limb[3] ^ b->limb[3])) == 0;
+}
+
+static bool fq_is_one(const struct pallas_fq *a)
+{
+    static const struct pallas_fq one = {{1, 0, 0, 0}};
+    return fq_eq(a, &one);
+}
+
+struct zcl_result pallas_fq_sqrt(struct pallas_fq *out, const struct pallas_fq *a)
+{
+    if (!out || !a) return ZCL_ERR(-1, "pallas_fq_sqrt: non-residue");
+    if (pallas_fq_is_zero(a)) { memset(out, 0, sizeof *out); return ZCL_OK; }
+    /* q - 1 = 2^32 * T, where T = (q - 1) >> 32, and (T + 1) / 2 */
+    static const uint64_t t_exp[4] = {
+        0x0994a8dd8c46eb21ULL, 0x00000000224698fcULL,
+        0x0000000000000000ULL, 0x0000000040000000ULL
+    };
+    static const uint64_t t_plus_1_half[4] = {
+        0x04ca546ec6237591ULL, 0x0000000011234c7eULL,
+        0x0000000000000000ULL, 0x0000000020000000ULL
+    };
+    struct pallas_fq five = {{5, 0, 0, 0}}, c, r, t;
+    fq_pow_limbs(&c, &five, t_exp);
+    fq_pow_limbs(&r, a, t_plus_1_half);
+    fq_pow_limbs(&t, a, t_exp);
+    unsigned m = 32u;
+    while (!fq_is_one(&t)) {
+        struct pallas_fq tmp = t;
+        unsigned i = 0;
+        while (!fq_is_one(&tmp) && i < m) {
+            pallas_fq_mul(&tmp, &tmp, &tmp);
+            i++;
+        }
+        if (i == m) return ZCL_ERR(-1, "pallas_fq_sqrt: non-residue");
+        struct pallas_fq b = c;
+        for (unsigned j = 0; j + 1 < m - i; ++j) pallas_fq_mul(&b, &b, &b);
+        pallas_fq_mul(&r, &r, &b);
+        pallas_fq_mul(&c, &b, &b);
+        pallas_fq_mul(&t, &t, &c);
+        m = i;
+    }
+    struct pallas_fq check;
+    pallas_fq_mul(&check, &r, &r);
+    if (!fq_eq(&check, a)) return ZCL_ERR(-1, "pallas_fq_sqrt: non-residue");
+    *out = r;
+    return ZCL_OK;
+}

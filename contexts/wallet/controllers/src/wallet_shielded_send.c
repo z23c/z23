@@ -1088,6 +1088,11 @@ static bool z_sendmany_run(const struct json_value *params, bool help,
         return false; // raw-return-ok:callee-logs-except-ENSURE_WALLET-reply-silent-as-before
     }
 
+    if (wallet_ironwood_should_handle_send(ctx, from_addr, recipients)) {
+        return wallet_ironwood_z_sendmany(ctx, chain_params_get(), from_addr,
+                                          recipients, params, prepared, result, spend_floor);
+    }
+
     /* Is the from address transparent or Sapling? Decided against the active
      * chain's HRP (wallet_addr_is_sapling), not a mainnet literal. */
     /* The literal "account" names the wallet account: the send selects from

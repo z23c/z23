@@ -450,3 +450,10 @@ struct zcl_result ironwood_witness_deserialize(const uint8_t *data, size_t len,
     *out = tmp;
     return ZCL_OK;
 }
+
+void ironwood_poseidon_p128_params(struct pallas_fp rc[64][3], struct pallas_fp mds[3][3])
+{
+    pthread_once(&g_poseidon_once, poseidon_init_impl);
+    if (rc) memcpy(rc, g_poseidon.rc, sizeof g_poseidon.rc);
+    if (mds) memcpy(mds, g_poseidon.mds, sizeof g_poseidon.mds);
+}

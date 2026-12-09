@@ -232,4 +232,6 @@ bool wallet_ironwood_summary_fold(struct wallet_rpc_context *ctx,
                                   int tip_height, struct wallet_summary *sum,
                                   bool *observed_out);
 
+bool wallet_ironwood_should_handle_send(struct wallet_rpc_context *ctx, const char *from_addr, const struct json_value *recipients);
+bool wallet_ironwood_z_sendmany(struct wallet_rpc_context *ctx, const struct chain_params *cp, const char *from_addr, const struct json_value *recipients, const struct json_value *params, struct wallet_tx *prepared, struct json_value *result, int32_t spend_floor);
 #endif /* ZCL_CONTROLLERS_WALLET_SHIELDED_INTERNAL_H */

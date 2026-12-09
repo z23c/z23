@@ -97,4 +97,6 @@ struct zcl_result wallet_ironwood_address_balance(struct node_db *ndb,
                                                   wallet_ironwood_nf_spent_fn nf_spent_fn,
                                                   int64_t *balance_out);
 
+struct zcl_result wallet_ironwood_unseal_key(struct node_db *ndb, const uint8_t note_ivk[32], uint8_t sk_out[32], bool *is_internal_out);
+struct zcl_result wallet_ironwood_internal_change(struct node_db *ndb, struct wallet *w, uint8_t d_out[11], uint8_t pk_d_out[32], uint8_t ovk_out[32]);
 #endif /* ZCL_SERVICES_WALLET_IRONWOOD_SERVICE_H */

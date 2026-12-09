@@ -51,6 +51,6 @@
 
 /* SHA3-256 ROOT of core/MANIFEST.sha3 at generation time. */
 #define ZCL_CORE_SEAL_ROOT \
-    "a53eb6abbf787f033247873bc19651d6adbfca2163d8b274613661ba81a72a2e"
+    "304e7a718c193492a7b2426e8c8c0466ec5378345dfef32d198030fec6ab1522"
 
 #endif /* ZCL_HOTSWAP_CORE_SEAL_ROOT_H */

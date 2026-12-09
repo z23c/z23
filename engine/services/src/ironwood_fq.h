@@ -17,6 +17,8 @@ void pallas_fq_sub(struct pallas_fq *out, const struct pallas_fq *a, const struc
 void pallas_fq_neg(struct pallas_fq *out, const struct pallas_fq *a);
 void pallas_fq_mul(struct pallas_fq *out, const struct pallas_fq *a, const struct pallas_fq *b);
 uint64_t pallas_fq_is_zero(const struct pallas_fq *a);
+struct zcl_result pallas_fq_invert(struct pallas_fq *out, const struct pallas_fq *a);
+struct zcl_result pallas_fq_sqrt(struct pallas_fq *out, const struct pallas_fq *a);
 void pallas_fq_reduce_wide(struct pallas_fq *out, const uint8_t wide[64]);
 void pallas_fp_reduce_wide(struct pallas_fp *out, const uint8_t wide[64]);
 

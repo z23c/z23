@@ -25,6 +25,7 @@
 #include "chain/chainparams.h"
 #include "script/interpreter.h"
 #include "script/script_flags.h"
+#include "primitives/transaction_v6_wire.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
@@ -33,6 +34,33 @@
 #include <stdatomic.h>
 
 static _Atomic(const struct mempool_backend_guard *) g_backend_guard;
+static _Atomic(mempool_ironwood_verifier_fn) g_ironwood_verifier;
+
+bool mempool_install_ironwood_verifier(mempool_ironwood_verifier_fn fn)
+{
+    if (!fn) return false;
+    mempool_ironwood_verifier_fn expected = NULL;
+    return atomic_compare_exchange_strong(&g_ironwood_verifier, &expected, fn) ||
+           expected == fn;
+}
+
+static bool verify_v6_ironwood_bundle(const struct transaction *tx,
+                                      uint32_t branch_id,
+                                      const struct transaction_v6_prevout *prevs,
+                                      size_t prev_count)
+{
+    if (tx->version != IRONWOOD_TX_VERSION)
+        return true;
+    if (!tx->v6_wire.data || tx->v6_wire.size == 0)
+        return false;
+    struct v6_wire_view v6v;
+    if (v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &v6v) != V6_WIRE_OK)
+        return false;
+    if (v6v.ironwood.count == 0)
+        return true;
+    mempool_ironwood_verifier_fn fn = atomic_load(&g_ironwood_verifier);
+    return fn && fn(tx, branch_id, prevs, prev_count);
+}
 
 bool mempool_install_backend_guard(const struct mempool_backend_guard *guard)
 {
@@ -84,6 +112,20 @@ static bool mempool_research_chain(const struct chain_params *params)
            (release2 && params == release2->chain);
 }
 
+static uint32_t mempool_tx_branch_id(const struct chain_params *params,
+                                     const struct transaction *tx,
+                                     int next_height)
+{
+    if (tx && tx->version == IRONWOOD_TX_VERSION && mempool_research_chain(params)) {
+        const struct chain_research_descriptor *release2 =
+            chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+        if (release2 && params == release2->chain && release2->release)
+            return release2->release->signing_branch_id;
+        return UINT32_C(0x37a5165b);
+    }
+    return consensus_current_epoch_branch_id(next_height, &params->consensus);
+}
+
 /* Verify every transparent input's scriptSig against its prevout's
  * scriptPubKey. Mirrors the per-input check in connect_block.c exactly
  * (same flags, same branch id, same precomputed sighash data) so a tx
@@ -106,6 +148,18 @@ static bool verify_tx_inputs_scripts(struct coins_view_cache *view,
     struct precomputed_tx_data txdata;
     precompute_tx_data(tx, &txdata);
 
+    struct transaction_v6_prevout *v6_prevs = NULL;
+    if (tx->version == IRONWOOD_TX_VERSION && tx->num_vin > 0) {
+        v6_prevs = zcl_calloc(tx->num_vin, sizeof *v6_prevs, "mp_v6_prevs");
+        if (!v6_prevs) return false;
+        for (size_t k = 0; k < tx->num_vin; k++) {
+            const struct tx_out *po = coins_view_cache_get_output_for(view, &tx->vin[k]);
+            if (!po) { free(v6_prevs); *missing_inputs = true; return false; }
+            v6_prevs[k] = (struct transaction_v6_prevout){
+                .amount = po->value, .script = po->script_pub_key.data,
+                .script_size = po->script_pub_key.size };
+        }
+    }
     for (size_t j = 0; j < tx->num_vin; j++) {
         const struct tx_out *prev_out =
             coins_view_cache_get_output_for(view, &tx->vin[j]);
@@ -114,22 +168,28 @@ static bool verify_tx_inputs_scripts(struct coins_view_cache *view,
              * stay defensive: treat as orphan rather than a script
              * failure so an honest race doesn't earn a ban-score. */
             *missing_inputs = true;
+            free(v6_prevs);
             return false;
         }
 
         struct tx_sig_checker tsc;
-        tx_sig_checker_init(&tsc, tx, (unsigned int)j, prev_out->value,
-                            branch_id, &txdata);
+        tx_sig_checker_init_full(&tsc, tx, (unsigned int)j, prev_out->value,
+                                 branch_id, &txdata, v6_prevs,
+                                 v6_prevs ? tx->num_vin : 0);
         struct sig_checker checker = tx_make_sig_checker(&tsc);
 
         ScriptError serror = SCRIPT_ERR_OK;
         if (!verify_script(&tx->vin[j].script_sig,
                            &prev_out->script_pub_key,
                            flags, &checker, branch_id, &serror)) {
+            free(v6_prevs);
             return false;
         }
     }
-    return true;
+    bool iw_ok = verify_v6_ironwood_bundle(tx, branch_id, v6_prevs,
+                                           v6_prevs ? tx->num_vin : 0);
+    free(v6_prevs);
+    return iw_ok;
 }
 
 /* When detail_out has room, write an empty string, then reject bad
@@ -422,7 +482,7 @@ enum mempool_accept_result accept_to_mempool_detailed(
     mempool_accept_snapshot_tip(main_state, &tip_height, &lock_time_cutoff);
     int next_height = tip_height + 1;
     uint32_t branch_id =
-        consensus_current_epoch_branch_id(next_height, &params->consensus);
+        mempool_tx_branch_id(params, tx, next_height);
 
     /* Match zclassicd CheckFinalTx: mempool transactions must already be
      * final for the next block, using tip median-time-past for time locks.

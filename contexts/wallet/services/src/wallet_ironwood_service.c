@@ -675,3 +675,106 @@ struct zcl_result wallet_ironwood_address_balance(struct node_db *ndb,
     *balance_out = total;
     return ZCL_OK;
 }
+/* Append to wallet_ironwood_service.c */
+static bool iw_row_matches_ivk(const struct db_ironwood_key *k,
+                               const uint8_t note_ivk[32],
+                               bool *is_internal_out)
+{
+    if (memcmp(k->ivk, note_ivk, 32) == 0) {
+        *is_internal_out = false;
+        return true;
+    }
+    struct ironwood_fvk fvk;
+    memcpy(fvk.ak, k->ak, 32);
+    memcpy(fvk.nk, k->nk, 32);
+    memcpy(fvk.rivk, k->rivk, 32);
+    uint8_t int_ivk[32], tmp_dk[32], tmp_ovk[32];
+    bool ok = ironwood_fvk_derive_internal(&fvk, int_ivk, tmp_dk, tmp_ovk).ok &&
+              memcmp(int_ivk, note_ivk, 32) == 0;
+    memory_cleanse(&fvk, sizeof fvk);
+    memory_cleanse(int_ivk, sizeof int_ivk);
+    memory_cleanse(tmp_dk, sizeof tmp_dk);
+    memory_cleanse(tmp_ovk, sizeof tmp_ovk);
+    if (ok) *is_internal_out = true;
+    return ok;
+}
+
+static struct zcl_result iw_unwrap_sk(const struct db_ironwood_key *k, uint8_t sk_out[32])
+{
+    if (k->sk_len == 32 && memcmp(k->sk, "WKS1", 4) != 0) {
+        memcpy(sk_out, k->sk, 32);
+        return ZCL_OK;
+    }
+    const char *pass = wallet_lock_effective_passphrase();
+    if (!pass)
+        return ZCL_ERR(-1, "wallet_ironwood: wallet is locked; unlock before spending");
+    size_t plen = 0;
+    uint8_t buf[DB_IRONWOOD_SK_MAX];
+    bool ok = wks_decrypt(k->sk, k->sk_len, pass, buf, sizeof buf, &plen) && plen == 32;
+    if (ok) memcpy(sk_out, buf, 32);
+    memory_cleanse(buf, sizeof buf);
+    return ok ? ZCL_OK : ZCL_ERR(-1, "wallet_ironwood: failed to decrypt spending key");
+}
+
+struct zcl_result wallet_ironwood_unseal_key(struct node_db *ndb,
+                                             const uint8_t note_ivk[32],
+                                             uint8_t sk_out[32],
+                                             bool *is_internal_out)
+{
+    if (!ndb || !ndb->open || !note_ivk || !sk_out || !is_internal_out)
+        return ZCL_ERR(-1, "wallet_ironwood_unseal_key: invalid arguments");
+    struct zcl_result guard = wallet_lock_spend_guard(); if (!guard.ok)
+        return ZCL_ERR(-1, "wallet_ironwood: wallet is locked");
+    struct db_ironwood_key *keys = NULL;
+    int n = db_ironwood_key_list_all(ndb, &keys);
+    if (n <= 0 || !keys) {
+        free(keys);
+        return ZCL_ERR(-1, "wallet_ironwood: no Ironwood spending key in wallet");
+    }
+    struct zcl_result r = ZCL_ERR(-1, "wallet_ironwood: matching spending key not found");
+    for (int i = 0; i < n; i++) {
+        bool is_int = false;
+        if (!iw_row_matches_ivk(&keys[i], note_ivk, &is_int)) continue;
+        r = iw_unwrap_sk(&keys[i], sk_out);
+        if (r.ok) *is_internal_out = is_int;
+        break;
+    }
+    memory_cleanse(keys, (size_t)n * sizeof *keys);
+    free(keys);
+    return r;
+}
+
+struct zcl_result wallet_ironwood_internal_change(struct node_db *ndb,
+                                                  struct wallet *w,
+                                                  uint8_t d_out[11],
+                                                  uint8_t pk_d_out[32],
+                                                  uint8_t ovk_out[32])
+{
+    if (!ndb || !ndb->open || !d_out || !pk_d_out || !ovk_out)
+        return ZCL_ERR(-1, "wallet_ironwood_internal_change: invalid arguments");
+    struct db_ironwood_key acct = {0};
+    struct zcl_result r = wallet_ironwood_ensure_account(ndb, w, &acct);
+    if (!r.ok) return r;
+    struct ironwood_fvk fvk;
+    memcpy(fvk.ak, acct.ak, 32);
+    memcpy(fvk.nk, acct.nk, 32);
+    memcpy(fvk.rivk, acct.rivk, 32);
+    uint8_t int_ivk[32], int_dk[32], int_ovk[32];
+    r = ironwood_fvk_derive_internal(&fvk, int_ivk, int_dk, int_ovk);
+    uint64_t div_idx = 0;
+    if (r.ok && !db_ironwood_key_reserve_diversifier(ndb, acct.ivk, &div_idx))
+        r = ZCL_ERR(-1, "wallet_ironwood_internal_change: failed to reserve diversifier");
+    struct ironwood_payment_address pa = {0};
+    if (r.ok) r = ironwood_address_derive(int_dk, int_ivk, div_idx, &pa);
+    if (r.ok) {
+        memcpy(d_out, pa.d, 11);
+        memcpy(pk_d_out, pa.pk_d, 32);
+        memcpy(ovk_out, int_ovk, 32);
+    }
+    memory_cleanse(&acct, sizeof acct);
+    memory_cleanse(&fvk, sizeof fvk);
+    memory_cleanse(int_ivk, sizeof int_ivk);
+    memory_cleanse(int_dk, sizeof int_dk);
+    memory_cleanse(int_ovk, sizeof int_ovk);
+    return r;
+}
