@@ -30,7 +30,11 @@
  * THE SIGNED PLATFORM INDEX (z23-pindex-v1) is a second mode, activated only
  * when Z23_RELEASE_INDEX_URL, Z23_RELEASE_INDEX_SIG_URL and
  * Z23_RELEASE_PINS_FILE are all configured (test overrides: the
- * Z23_INSTALL_TEST_* twins). There the three pin channels are not consulted:
+ * Z23_INSTALL_TEST_* twins). Z23_RELEASE_INDEX_SIG_URL names one
+ * comma-separated list of up to FD_PINDEX_MAX_PINS signature envelope URLs,
+ * and the release authority is the threshold-k distinct-signer quorum over
+ * every envelope in that list; a single URL is the list of one. There the
+ * three pin channels are not consulted:
  * a FIPS 205 SLH-DSA-SHAKE-128s verified index IS the release authority,
  * bounded mirrors are tried until one serves the digest the index names, and
  * the second stage is handed the winning mirror plus the signed manifest
@@ -53,6 +57,7 @@
 #include "install/front_door.h"
 #include "command/release_pindex_crypto.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha256.h"
@@ -1093,17 +1098,112 @@ static bool pdx_read_pins(const char *spec, char **body, size_t *body_len)
 
 static void pdx_fetch_inputs(const struct pdx_config *c,
                              char **index_text, size_t *index_len,
-                             char **sig_text, size_t *sig_len,
                              char **pins_text, size_t *pins_len)
 {
     if (!fetch_bounded(c->index_url, PINDEX_TEXT_MAX_BYTES,
                        REPO_PIN_TIMEOUT_MS, index_text, index_len))
         die("could not fetch the signed platform index at %s", c->index_url);
-    if (!fetch_bounded(c->sig_url, PINDEX_TEXT_MAX_BYTES, REPO_PIN_TIMEOUT_MS,
-                       sig_text, sig_len))
-        die("could not fetch the platform-index signature at %s", c->sig_url);
     if (!pdx_read_pins(c->pins_file, pins_text, pins_len))
         die("could not read the pinned release keys at %s", c->pins_file);
+}
+
+/* -- The signature channel: one k-of-n list of envelopes ------------------
+ * The sig URL setting names one comma-separated list of signature envelope
+ * URLs, up to FD_PINDEX_MAX_PINS of them, because the release authority is
+ * the threshold-k distinct-signer quorum fd_pindex_verify_authority()
+ * enforces over every envelope named here -- never just the first. A single
+ * URL is the list of one, so a one-envelope configuration keeps working
+ * exactly as it did before the quorum was wired through. */
+
+struct pdx_sig_list {
+    char *owned;                         /* heap copy, commas become NULs */
+    const char *url[FD_PINDEX_MAX_PINS]; /* trimmed, NUL-terminated entries */
+    struct fd_pindex_sig *items;         /* parsed envelopes (each ~8 KiB) */
+    size_t count;
+};
+
+/* Split the owned copy in place into trimmed NUL-terminated URL entries,
+ * trimming ASCII spaces and tabs. An empty entry -- a leading, trailing or
+ * doubled comma -- and a list longer than FD_PINDEX_MAX_PINS are both
+ * fail-closed: the quorum counts one envelope per named entry, so every
+ * entry must name one usable URL. */
+static bool pdx_sig_list_split(char *owned,
+                               const char *url[FD_PINDEX_MAX_PINS],
+                               size_t *count)
+{
+    char *p = owned;
+    size_t n = 0;
+    for (;;) {
+        char *comma = strchr(p, ',');
+        char *end = comma != NULL ? comma : p + strlen(p);
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        while (p < end && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p == end || n == FD_PINDEX_MAX_PINS)
+            return false;
+        *end = '\0';
+        url[n++] = p;
+        if (comma == NULL) {
+            *count = n;
+            return true;
+        }
+        p = comma + 1;
+    }
+}
+
+/* Fetch and parse one signature envelope. Any failure is a refusal naming
+ * the URL, never a silent skip: the quorum must count exactly the
+ * envelopes the configuration named. */
+static void pdx_fetch_sig(const char *url, struct fd_pindex_sig *out)
+{
+    char *text = NULL;
+    size_t len = 0;
+    enum fd_pindex_auth_err aerr = FD_PINDEX_AUTH_OK;
+    if (!fetch_bounded(url, PINDEX_TEXT_MAX_BYTES, REPO_PIN_TIMEOUT_MS,
+                       &text, &len))
+        die("could not fetch the platform-index signature at %s", url);
+    const bool ok = fd_pindex_sig_parse(text, len, out, &aerr);
+    free(text);
+    if (!ok)
+        die("the platform-index signature at %s is unusable (%s)", url,
+            fd_pindex_auth_err_str(aerr));
+}
+
+/* Load the whole signature channel. The envelopes live in a bounded heap
+ * array because each fd_pindex_sig carries a 7856-byte SLH-DSA signature
+ * (a 16-entry list is ~128 KiB, far past any sane stack budget). */
+static void pdx_sig_list_load(const char *sig_url, struct pdx_sig_list *out)
+{
+    const size_t cap = strlen(sig_url) + 1u;
+    memset(out, 0, sizeof *out);
+    out->owned = zcl_malloc(cap, "z23-bootstrap sig URL list");
+    if (out->owned == NULL)
+        die("could not allocate space for the signature URL list");
+    memcpy(out->owned, sig_url, cap);
+    if (!pdx_sig_list_split(out->owned, out->url, &out->count))
+        die("the platform-index signature URL list at %s is unusable: every "
+            "comma-separated entry must be one non-empty URL and at most %u "
+            "entries are allowed -- the k-of-n distinct-signer quorum "
+            "counts one signature envelope per named URL",
+            sig_url, (unsigned)FD_PINDEX_MAX_PINS);
+    out->items = zcl_calloc(out->count, sizeof *out->items,
+                            "z23-bootstrap pindex signatures");
+    if (out->items == NULL)
+        die("could not allocate space for %zu platform-index signature(s)",
+            out->count);
+    for (size_t i = 0; i < out->count; i++)
+        pdx_fetch_sig(out->url[i], &out->items[i]);
+}
+
+static void pdx_sig_list_free(struct pdx_sig_list *list)
+{
+    if (list->items != NULL) {
+        memory_cleanse(list->items, list->count * sizeof *list->items);
+        free(list->items);
+    }
+    free(list->owned);
+    memset(list, 0, sizeof *list);
 }
 
 /* Test-only: Z23_INSTALL_TEST_MIRROR_MAP rewrites one exact mirror base URL
@@ -1242,32 +1342,31 @@ static void pdx_verify(const struct pdx_config *c,
                        struct fd_platform_index *idx)
 {
     char *index_text = NULL;
-    char *sig_text = NULL;
     char *pins_text = NULL;
-    size_t index_len = 0, sig_len = 0, pins_len = 0;
+    size_t index_len = 0, pins_len = 0;
     struct fd_pindex_pin_set pins;
-    struct fd_pindex_sig sig;
+    struct pdx_sig_list sigs;
     enum fd_pindex_auth_err aerr = FD_PINDEX_AUTH_OK;
     enum fd_pindex_err perr = FD_PINDEX_OK;
     size_t matched = 0;
 
-    pdx_fetch_inputs(c, &index_text, &index_len, &sig_text, &sig_len,
-                     &pins_text, &pins_len);
+    pdx_fetch_inputs(c, &index_text, &index_len, &pins_text, &pins_len);
     if (!fd_pindex_pins_parse(pins_text, pins_len, &pins, &aerr))
         die("the pinned release keys at %s are unusable (%s)", c->pins_file,
             fd_pindex_auth_err_str(aerr));
-    if (!fd_pindex_sig_parse(sig_text, sig_len, &sig, &aerr))
-        die("the platform-index signature at %s is unusable (%s)", c->sig_url,
-            fd_pindex_auth_err_str(aerr));
-    if (!release_pindex_verify_real(index_text, index_len, &pins, &sig, 1u,
-                                    pdx_now_unix(), pdx_min_seq(), idx,
-                                    &matched, &aerr, &perr))
+    pdx_sig_list_load(c->sig_url, &sigs);
+    if (!release_pindex_verify_real(index_text, index_len, &pins, sigs.items,
+                                    sigs.count, pdx_now_unix(), pdx_min_seq(),
+                                    idx, &matched, &aerr, &perr))
         die("the signed platform index was refused (%s) -- a PQ-verified "
             "platform index is the release authority",
             aerr != FD_PINDEX_AUTH_OK ? fd_pindex_auth_err_str(aerr)
                                       : fd_pindex_err_str(perr));
+    say("platform index verified by %zu distinct pinned signer(s) of %zu "
+        "(threshold %zu) from %zu named signature envelope(s)",
+        matched, pins.pair_count, pins.threshold, sigs.count);
+    pdx_sig_list_free(&sigs);
     free(index_text);
-    free(sig_text);
     free(pins_text);
 }
 

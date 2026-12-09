@@ -153,8 +153,10 @@ The end-to-end proof drives the real bootstrap binary:
 FIPS 205 signer and covers the unavailable-primary fallback, the
 tampered-primary refusal, all-mirrors-tampered refusal, identical installed
 bytes from two unrelated mirrors, the tampered-index, bad-signature, expiry
-and rollback refusals, and the fail-closed partial configuration; it runs
-inside the `check-z23-release-install` lint gate.
+and rollback refusals, the fail-closed partial configuration, and the k-of-n
+signature channel: a 2-of-3 distinct-key quorum pass, a below-threshold
+refusal and a duplicate-key replay refusal, all over a comma-separated
+signature URL list; it runs inside the `check-z23-release-install` lint gate.
 `tests/harness/src/front_door_pindex_crypto_cases.c` (in the `z23_front_door`
 group) proves the signature envelope round-trip, k-of-n quorum verification,
 single-bit tamper refusal on both the key binding and the SLH-DSA signature,
@@ -224,11 +226,19 @@ a git repository.
    mirrors, then the index and its signatures, and only then update
    front-door pointers.
 
-One boundary is current and named: `z23-bootstrap` fetches one signature
-envelope, so the pin file it reads carries the signer set with no `threshold`
-line; the k-of-n quorum is enforced by `ops release index-verify` in the
-release pipeline before anything is published. Fetching and checking k
-envelopes in the bootstrap is future work.
+That receiving-side boundary is closed: `z23-bootstrap` now accepts a
+comma-separated list of signature URLs (up to `FD_PINDEX_MAX_PINS`) in
+`Z23_RELEASE_INDEX_SIG_URL`, fetches and parses every named envelope, and
+enforces the `threshold K` distinct-key quorum through
+`fd_pindex_verify_authority()` before any mirror is fetched or the installer
+runs — a single URL stays the list of one, and
+`tools/install/install_selftest_pindex.c` proves the 2-of-3 pass, the
+below-threshold refusal and the duplicate-key replay refusal against the real
+binary. No publication sentinel or physical Windows/Mac blocker moves: the
+checked-in shims still refuse on the all-zero digest, and publication still
+waits on the gates below.
+<!-- claim: symbol-present pdx_sig_list_load tools/install/z23_bootstrap.c # the bootstrap fetches the comma-separated k-of-n signature envelope list -->
+<!-- claim: symbol-present isf_case_pindex_quorum_pass tools/install/install_selftest_pindex.c # the real-binary k-of-n quorum selftest cases exist -->
 
 ### Planned key rotation (dual-pin overlap)
 
