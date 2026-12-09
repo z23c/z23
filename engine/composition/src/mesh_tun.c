@@ -277,7 +277,8 @@ void mesh_tun_get_stats(struct mesh_tun_stats *out)
     if (!out)
         return;
     memset(out, 0, sizeof(*out));
-    mesh_tun_dev_snapshot(&out->mode, &out->configured, &out->mtu, out->ifname,
+    mesh_tun_dev_snapshot(&out->mode, &out->configured, &out->ipv4_ready,
+                          &out->ipv6_ready, &out->mtu, out->ifname,
                           out->reason);
     out->inbound_ok = atomic_load_explicit(&g_tun_in_ok, memory_order_relaxed);
     out->inbound_refused =

@@ -42,6 +42,8 @@ enum mesh_tun_mode {
 struct mesh_tun_stats {
     enum mesh_tun_mode mode;
     bool configured;
+    bool ipv4_ready;
+    bool ipv6_ready;
     uint16_t mtu;
     char ifname[MESH_TUN_IFNAME_MAX];
     char reason[MESH_TUN_REASON_MAX];
@@ -52,6 +54,13 @@ struct mesh_tun_stats {
     uint64_t outbound_refused;
     uint64_t bytes_in;
     uint64_t bytes_out;
+};
+
+struct mesh_tun_observed_if {
+    bool is_up;
+    uint16_t mtu;
+    bool has_ipv4;
+    bool has_ipv6;
 };
 
 typedef void (*mesh_tun_inbound_sink_fn)(const uint8_t peer_static[32],
@@ -67,13 +76,17 @@ void mesh_tun_shutdown(void);
 /* Attempt to open /dev/net/tun (Linux only) with IFF_TUN | IFF_NO_PI.
  * When `local_ip` is non-NULL, validates that it lies inside 100.64.0.0/10
  * and fd7a:23::/32, checks that no other active Linux interface or non-default
- * route already owns an overlapping 100.64.0.0/10 prefix, and configures MTU,
- * overlay IPv4 (/10), overlay IPv6 (/32) and IFF_UP directly via Linux ioctl
- * (never installing a default or LAN route). On prefix overlap, closes the fd
- * before bringing the interface up and degrades cleanly to
- * MESH_TUN_MODE_SOCKS5_ONLY without modifying existing VPN, default, or LAN
- * routes. On EPERM/EACCES, keeps an operator-preconfigured IFF_UP interface
- * active; otherwise closes the fd and degrades gracefully to
+ * route already owns an overlapping 100.64.0.0/10 or fd7a:23::/32 prefix
+ * (failing closed when route/interface inspection is unavailable or
+ * uncertain), and configures MTU, overlay IPv4 (/10), overlay IPv6 (/32)
+ * and IFF_UP directly via Linux ioctl (never installing a default or LAN
+ * route). On prefix overlap, closes the fd before bringing the interface up
+ * and degrades cleanly to MESH_TUN_MODE_SOCKS5_ONLY without modifying existing
+ * VPN, default, or LAN routes. On EPERM/EACCES, inspects the operator-owned
+ * interface read-only and admits it only when IFF_UP, observed MTU is within
+ * 1280..MESH_OVERLAY_MTU, and at least one exact overlay address matches,
+ * reporting observed MTU and truthful per-family readiness without mutating
+ * the device; otherwise closes the fd and degrades gracefully to
  * MESH_TUN_MODE_SOCKS5_ONLY with a clear explanation in reason_out. */
 enum mesh_tun_mode mesh_tun_open_configured(
     const char *ifname_opt, const struct mesh_overlay_ip *local_ip,
@@ -106,12 +119,16 @@ void mesh_tun_get_stats(struct mesh_tun_stats *out);
 struct mesh_tun_test_if_ops {
     int (*check_v4_conflict)(void *ctx, const char *ifname, char *conflict_out,
                              size_t conflict_cap);
+    int (*check_v6_conflict)(void *ctx, const char *ifname, char *conflict_out,
+                             size_t conflict_cap);
     int (*configure_v4)(void *ctx, const char *ifname, const uint8_t ipv4[4],
                         const uint8_t netmask[4], uint16_t mtu);
     int (*configure_v6)(void *ctx, const char *ifname, const uint8_t ipv6[16],
                         uint32_t prefix_len);
     int (*set_up)(void *ctx, const char *ifname);
-    int (*is_up)(void *ctx, const char *ifname, bool *up_out);
+    int (*inspect_if)(void *ctx, const char *ifname,
+                      const struct mesh_overlay_ip *local_ip,
+                      struct mesh_tun_observed_if *obs_out);
     int (*set_down)(void *ctx, const char *ifname);
     void *ctx;
 };
@@ -121,6 +138,9 @@ void mesh_tun_test_reset(void);
 void mesh_tun_test_set_local_pubkey(const uint8_t pubkey[32]);
 int mesh_tun_test_route_line_check(const char *line, const char *self_ifname,
                                    char *conflict_out, size_t conflict_cap);
+int mesh_tun_test_v6_route_line_check(const char *line,
+                                      const char *self_ifname,
+                                      char *conflict_out, size_t conflict_cap);
 enum mesh_tun_mode mesh_tun_test_open_path(const char *dev_path,
                                            const char *ifname_opt,
                                            char *actual_out, size_t actual_cap,

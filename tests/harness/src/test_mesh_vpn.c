@@ -340,10 +340,14 @@ struct tun_mock_if {
     int v4_err;
     int v6_err;
     int up_err;
-    bool pre_up;
+    int inspect_err;
+    struct mesh_tun_observed_if obs;
     int conflict_rc;
     const char *conflict_iface;
+    int v6_conflict_rc;
+    const char *v6_conflict_iface;
     unsigned conflict_calls;
+    unsigned v6_conflict_calls;
     unsigned v4_calls;
     unsigned v6_calls;
     unsigned up_calls;
@@ -368,6 +372,26 @@ static int mock_check_v4_conflict(void *ctx, const char *ifname,
     }
     if (m->conflict_iface && m->conflict_iface[0]) {
         (void)snprintf(conflict_out, conflict_cap, "%s", m->conflict_iface);
+        return 1;
+    }
+    if (conflict_out && conflict_cap > 0)
+        conflict_out[0] = '\0';
+    return 0;
+}
+
+static int mock_check_v6_conflict(void *ctx, const char *ifname,
+                                  char *conflict_out, size_t conflict_cap)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->v6_conflict_calls++;
+    if (m->v6_conflict_rc < 0) {
+        if (conflict_out && conflict_cap > 0)
+            conflict_out[0] = '\0';
+        return m->v6_conflict_rc;
+    }
+    if (m->v6_conflict_iface && m->v6_conflict_iface[0]) {
+        (void)snprintf(conflict_out, conflict_cap, "%s", m->v6_conflict_iface);
         return 1;
     }
     if (conflict_out && conflict_cap > 0)
@@ -406,11 +430,16 @@ static int mock_set_up(void *ctx, const char *ifname)
     return m->up_err;
 }
 
-static int mock_is_up(void *ctx, const char *ifname, bool *up_out)
+static int mock_inspect_if(void *ctx, const char *ifname,
+                           const struct mesh_overlay_ip *local_ip,
+                           struct mesh_tun_observed_if *obs_out)
 {
     struct tun_mock_if *m = ctx;
     (void)ifname;
-    *up_out = m->pre_up;
+    (void)local_ip;
+    if (m->inspect_err != 0)
+        return m->inspect_err;
+    *obs_out = m->obs;
     return 0;
 }
 
@@ -430,14 +459,15 @@ static int run_tun_config_tests(void)
     struct mesh_overlay_ip good_ip;
     ASSERT(mesh_overlay_derive_ip(key, &good_ip));
 
-    TEST("mesh vpn tun config: overlay-only IP/MTU/UP, teardown, and EPERM fallback") {
+    TEST("mesh vpn tun config: overlay-only IP/MTU/UP, per-family readiness, and conflict refusal") {
         struct tun_mock_if mock;
         struct mesh_tun_test_if_ops ops = {
             .check_v4_conflict = mock_check_v4_conflict,
+            .check_v6_conflict = mock_check_v6_conflict,
             .configure_v4 = mock_cfg_v4,
             .configure_v6 = mock_cfg_v6,
             .set_up = mock_set_up,
-            .is_up = mock_is_up,
+            .inspect_if = mock_inspect_if,
             .set_down = mock_set_down,
             .ctx = &mock,
         };
@@ -456,7 +486,7 @@ static int run_tun_config_tests(void)
         ASSERT_EQ(mock.v4_calls, 0u);
         ASSERT_EQ(mock.up_calls, 0u);
 
-        /* 2. Valid overlay IP configures /10 + /32 + MTU 1400 + UP and tears down on close. */
+        /* 2. Valid overlay IP configures /10 + /32 + MTU 1380 + UP and reports both families ready. */
         memset(&mock, 0, sizeof(mock));
         ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
                                                  actual, sizeof(actual), reason,
@@ -474,38 +504,32 @@ static int run_tun_config_tests(void)
         ASSERT_EQ(mock.last_v6_prefix, 32u);
         mesh_tun_get_stats(&st);
         ASSERT(st.configured);
+        ASSERT(st.ipv4_ready);
+        ASSERT(st.ipv6_ready);
         ASSERT_EQ(st.mtu, (uint16_t)MESH_OVERLAY_MTU);
         mesh_tun_close_device();
         ASSERT_EQ(mock.down_calls, 1u);
         mesh_tun_get_stats(&st);
         ASSERT_EQ(st.mode, MESH_TUN_MODE_OFF);
         ASSERT(!st.configured);
+        ASSERT(!st.ipv4_ready);
+        ASSERT(!st.ipv6_ready);
         ASSERT_EQ(st.mtu, (uint16_t)0);
 
-        /* 3. EPERM on non-UP TUN degrades cleanly to socks5_only. */
+        /* 2b. Managed IPv4-only fallback when IPv6 ioctl fails truthfully sets ipv6_ready=false. */
         memset(&mock, 0, sizeof(mock));
-        mock.v4_err = EPERM;
-        mock.pre_up = false;
-        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
-                                                 actual, sizeof(actual), reason,
-                                                 sizeof(reason)),
-                  MESH_TUN_MODE_SOCKS5_ONLY);
-        ASSERT_EQ(mock.down_calls, 0u);
-
-        /* 4. EPERM on operator-preconfigured IFF_UP TUN stays ACTIVE without teardown. */
-        memset(&mock, 0, sizeof(mock));
-        mock.v4_err = EPERM;
-        mock.pre_up = true;
+        mock.v6_err = EAFNOSUPPORT;
         ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
                                                  actual, sizeof(actual), reason,
                                                  sizeof(reason)),
                   MESH_TUN_MODE_ACTIVE);
         mesh_tun_get_stats(&st);
-        ASSERT(!st.configured);
+        ASSERT(st.configured);
+        ASSERT(st.ipv4_ready);
+        ASSERT(!st.ipv6_ready);
         mesh_tun_close_device();
-        ASSERT_EQ(mock.down_calls, 0u);
 
-        /* 5. Overlapping CGNAT IPv4 prefix refuses TUN non-disruptively before ioctls. */
+        /* 3. Overlapping CGNAT IPv4 prefix refuses TUN non-disruptively before ioctls. */
         memset(&mock, 0, sizeof(mock));
         mock.conflict_iface = "ts0";
         ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
@@ -523,24 +547,161 @@ static int run_tun_config_tests(void)
         mesh_tun_get_stats(&st);
         ASSERT_EQ(st.mode, MESH_TUN_MODE_SOCKS5_ONLY);
         ASSERT(!st.configured);
+        ASSERT(!st.ipv4_ready);
+        ASSERT(!st.ipv6_ready);
 
-        /* 6. Unavailable or uncertain overlap probe fails closed before ioctls. */
+        /* 4. Unavailable IPv4 overlap probe fails closed before ioctls. */
         memset(&mock, 0, sizeof(mock));
         mock.conflict_rc = -1;
         ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
                                                  actual, sizeof(actual), reason,
                                                  sizeof(reason)),
                   MESH_TUN_MODE_SOCKS5_ONLY);
-        ASSERT_EQ(mock.conflict_calls, 1u);
+        ASSERT_EQ(mock.v4_calls, 0u);
+        ASSERT(strstr(reason, "unavailable or uncertain") != NULL);
+
+        /* 5. Overlapping IPv6 ULA prefix and unavailable IPv6 probe fail closed before ioctls. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v6_conflict_iface = "ts6";
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.v6_conflict_calls, 1u);
         ASSERT_EQ(mock.v4_calls, 0u);
         ASSERT_EQ(mock.v6_calls, 0u);
         ASSERT_EQ(mock.up_calls, 0u);
         ASSERT_EQ(mock.down_calls, 0u);
-        ASSERT_STR_EQ(actual, "");
-        ASSERT(strstr(reason, "unavailable or uncertain") != NULL);
+        ASSERT(strstr(reason, "ts6") != NULL);
+        ASSERT(strstr(reason, "fd7a:23::/32") != NULL);
+
+        memset(&mock, 0, sizeof(mock));
+        mock.v6_conflict_rc = -1;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.v4_calls, 0u);
+        ASSERT(strstr(reason, "IPv6 overlap check unavailable") != NULL);
+        PASS();
+    } _test_next:;
+    mesh_tun_close_device();
+    return failures;
+}
+
+static int run_tun_preconfigured_tests(void)
+{
+    int failures = 0;
+    uint8_t key[32];
+    memset(key, 0x42, sizeof(key));
+    struct mesh_overlay_ip good_ip;
+    ASSERT(mesh_overlay_derive_ip(key, &good_ip));
+
+    TEST("mesh vpn tun preconfigured fallback: requires observed overlay addr + valid MTU, never mutates operator device") {
+        struct tun_mock_if mock;
+        struct mesh_tun_test_if_ops ops = {
+            .check_v4_conflict = mock_check_v4_conflict,
+            .check_v6_conflict = mock_check_v6_conflict,
+            .configure_v4 = mock_cfg_v4,
+            .configure_v6 = mock_cfg_v6,
+            .set_up = mock_set_up,
+            .inspect_if = mock_inspect_if,
+            .set_down = mock_set_down,
+            .ctx = &mock,
+        };
+        char actual[MESH_TUN_IFNAME_MAX], reason[MESH_TUN_REASON_MAX];
+        struct mesh_tun_stats st;
+
+        /* 1. EPERM on non-UP TUN degrades cleanly without touching device. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.obs.is_up = false;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 2. EPERM on IFF_UP TUN missing exact local overlay address refuses fail-closed. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.obs = (struct mesh_tun_observed_if){
+            .is_up = true, .mtu = 1380u, .has_ipv4 = false, .has_ipv6 = false,
+        };
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT(strstr(reason, "missing exact local overlay address") != NULL);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 3. EPERM on IFF_UP TUN with oversized MTU 1500 or undersized MTU 576 refuses. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.obs = (struct mesh_tun_observed_if){
+            .is_up = true, .mtu = 1500u, .has_ipv4 = true, .has_ipv6 = true,
+        };
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT(strstr(reason, "out of supported range") != NULL);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        mock.obs.mtu = 576u;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 4. EPERM when inspect probe fails degrades fail-closed without mutation. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.inspect_err = EIO;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 5. EPERM on valid preconfigured IPv4-only TUN reports exact observed MTU 1280 and per-family truth. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.obs = (struct mesh_tun_observed_if){
+            .is_up = true, .mtu = 1280u, .has_ipv4 = true, .has_ipv6 = false,
+        };
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_ACTIVE);
         mesh_tun_get_stats(&st);
-        ASSERT_EQ(st.mode, MESH_TUN_MODE_SOCKS5_ONLY);
         ASSERT(!st.configured);
+        ASSERT_EQ(st.mtu, (uint16_t)1280u);
+        ASSERT(st.ipv4_ready);
+        ASSERT(!st.ipv6_ready);
+        ASSERT(strstr(st.reason, "ipv4=ready ipv6=absent mtu=1280") != NULL);
+        mesh_tun_close_device();
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 6. EPERM on valid preconfigured dual-stack TUN reports observed MTU 1380 and both families ready. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.obs = (struct mesh_tun_observed_if){
+            .is_up = true, .mtu = 1380u, .has_ipv4 = true, .has_ipv6 = true,
+        };
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_ACTIVE);
+        mesh_tun_get_stats(&st);
+        ASSERT(!st.configured);
+        ASSERT_EQ(st.mtu, (uint16_t)1380u);
+        ASSERT(st.ipv4_ready);
+        ASSERT(st.ipv6_ready);
+        ASSERT(strstr(st.reason, "ipv4=ready ipv6=ready mtu=1380") != NULL);
+        mesh_tun_close_device();
+        ASSERT_EQ(mock.down_calls, 0u);
         PASS();
     } _test_next:;
     mesh_tun_close_device();
@@ -598,6 +759,65 @@ static int run_tun_route_conflict_tests(void)
     return failures;
 }
 
+static int run_tun_v6_route_conflict_tests(void)
+{
+    int failures = 0;
+    TEST("mesh vpn tun IPv6 route conflict parser: ignores default/LAN/self/down/reject, flags fd7a:23::/32 overlap and malformed rows") {
+        char hit[MESH_TUN_IFNAME_MAX];
+        /* Default ::/0, LAN 2001:db8:1::/64, link-local fe80::/64, adjacent fd7a:24::/32, reject, down, and self -> 0. */
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db80001000000000000000000fe 00000400 00000001 00000000 00000003 vethA\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "20010db8000100000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 vethA\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0024000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 other0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00200201 lo\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000000 ts6\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 z23tun0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        /* Exact /32, narrower /48, and broader /8 (fd00::/8) -> 1 with iface name. */
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 ts6\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "ts6");
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023abcd00000000000000000000 30 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 wg6\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "wg6");
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 ula0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "ula0");
+        /* Malformed or invalid prefix len (> 128) -> -1 (fail-closed). */
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check("bad v6 row\n", "z23tun0",
+                                                    hit, sizeof(hit)),
+                  -1);
+        ASSERT_EQ(mesh_tun_test_v6_route_line_check(
+                      "fd7a0023000000000000000000000000 81 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 ts6\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  -1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -605,7 +825,9 @@ int test_mesh_vpn(void)
     failures += mesh_vpn_socks5_cases();
     failures += run_stream_vpn_tests();
     failures += run_tun_config_tests();
+    failures += run_tun_preconfigured_tests();
     failures += run_tun_route_conflict_tests();
+    failures += run_tun_v6_route_conflict_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }
