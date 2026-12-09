@@ -339,14 +339,25 @@ enum zf_addr_kind zf_addr_classify(const char *addr)
 {
     static const char base58[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     static const char bech32[] = "023456789acdefghjklmnpqrstuvwxyz";
-    static const char prefix[] = "ztestsapling1";
+    static const char sapling_prefix[] = "ztestsapling1";
+    static const char iron_sapling_prefix[] = "zironsapling1";
     if (!addr) return ZF_ADDR_INVALID;
     size_t len = strlen(addr);
-    if (len >= 33 && len <= 36 && (!strncmp(addr, "tm", 2) || !strncmp(addr, "t2", 2)) &&
-        strspn(addr, base58) == len) return ZF_ADDR_TRANSPARENT;
-    if (len >= 78 && len <= 96 && !strncmp(addr, prefix, sizeof(prefix) - 1) &&
-        strspn(addr + sizeof(prefix) - 1, bech32) == len - (sizeof(prefix) - 1))
-        return ZF_ADDR_SAPLING;
+    if (strspn(addr, base58) == len) {
+        if (len >= 33 && len <= 36 && (!strncmp(addr, "tm", 2) || !strncmp(addr, "t2", 2)))
+            return ZF_ADDR_TRANSPARENT;
+        if (len == 38 && !strncmp(addr, "N3ty", 4))
+            return ZF_ADDR_TRANSPARENT;
+    }
+    if (len >= 78 && len <= 96) {
+        size_t plen = 0;
+        if (!strncmp(addr, sapling_prefix, sizeof(sapling_prefix) - 1))
+            plen = sizeof(sapling_prefix) - 1;
+        else if (!strncmp(addr, iron_sapling_prefix, sizeof(iron_sapling_prefix) - 1))
+            plen = sizeof(iron_sapling_prefix) - 1;
+        if (plen && strspn(addr + plen, bech32) == len - plen)
+            return ZF_ADDR_SAPLING;
+    }
     return ZF_ADDR_INVALID;
 }
 

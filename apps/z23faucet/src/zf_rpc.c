@@ -419,7 +419,8 @@ enum zf_rpc_code zf_rpc_call(const struct zf_rpc *cfg, const char *method, const
 
 bool zf_chain_is_safe_testnet(const char *chain)
 {
-    return chain && (!strcmp(chain, "test") || !strcmp(chain, "regtest"));
+    return chain && (!strcmp(chain, "test") || !strcmp(chain, "regtest") ||
+                     !strcmp(chain, "ironwood-rel2"));
 }
 
 static bool zf_rpc_check_chain(const struct zf_rpc *cfg, char chain[16], int64_t *blocks,
@@ -428,7 +429,7 @@ static bool zf_rpc_check_chain(const struct zf_rpc *cfg, char chain[16], int64_t
     char info[8192];
     if (zf_rpc_call(cfg, "getblockchaininfo", "[]", info, sizeof(info), err_msg) != ZF_RPC_OK) return false;
     if (!zf_json_find_string(info, "chain", chain, 16) || !zf_chain_is_safe_testnet(chain)) {
-        *err_msg = "Unsafe node chain. Only test and regtest are accepted.";
+        *err_msg = "Unsafe node chain. Only test, regtest, and ironwood-rel2 are accepted.";
         return false;
     }
     double value;
