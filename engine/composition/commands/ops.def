@@ -1080,6 +1080,32 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_host_jobs)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.host.policy", "ops.host", "",
+    "Show or change this machine's host compute policy",
+    "The machine owner's admission policy for compute jobs other machines "
+    "place here through dev.fleet.job. show returns the persisted policy "
+    "(defaults when no file exists) plus the live running-job count. set "
+    "updates the named fields: max_concurrent_jobs (0..64, 0 refuses every "
+    "remote job), max_load_pct (10..100), min_ram_mib, quiet_hours "
+    "(HH:MM-HH:MM or none) and allowed_tasks (a CSV of task names; none "
+    "restores the default set). pause and resume switch paused. The file "
+    "is written atomically with 0600 under the platform state root. A "
+    "receiver enforces the policy once the file exists: paused, task "
+    "allowlist and concurrent capacity, then the quiet-hours, battery, "
+    "load and RAM floors evaluated by the shared host guard.",
+    4096, "host,policy,compute,admission,capacity,quiet-hours",
+    "zcl.host_compute_policy.input.v1", "zcl.host_compute_policy.v1",
+    "action,max_concurrent_jobs,max_load_pct,min_ram_mib,quiet_hours,allowed_tasks", "",
+    "z23 ops host policy --action=show",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ | ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_ops_host_policy)
 
 ZCL_COMMAND_BRANCH("ops.host.legacy", "ops.host", "Manage reference zclassicd nodes",
                    ZCL_COMMAND_LAYER_OPS)

@@ -73,6 +73,17 @@
     { "dev.loop.job.wait", \
       ZCL_DESC_ROW(ZCL_DESC_INT(tail_lines, 1, 1000000), \
                    "job log tail lines to report") }, \
+    /* ops.host.policy: the receiver compute policy bounds (the handler
+     * re-validates; quiet_hours and allowed_tasks are bounded strings). */ \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_concurrent_jobs, 0, 64), \
+                   "concurrent remote jobs this machine admits; 0 refuses all") }, \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_load_pct, 10, 100), \
+                   "whole-machine load percentage ceiling for admission") }, \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_ram_mib, 0, 1048576), \
+                   "available RAM floor in MiB for admission") }, \
     /* dev.android.status: same bounded wait shape. */ \
     { "dev.android.status", \
       ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1000000), \

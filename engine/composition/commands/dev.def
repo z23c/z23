@@ -3434,10 +3434,16 @@ ZCL_COMMAND_DEV_READ(
 /* Typed fleet jobs use SSH machine authorization and local job admission. */
 ZCL_COMMAND_DEV_COMMAND(
     "dev.fleet.job", "dev.fleet", "",
-    "Start, observe or place a typed development job on an SSH peer",
+    "Start, observe, cancel or place a typed development job on an SSH peer",
     "Accepts build, dev-bin, lint, lint-fast-preflight or a registered test "
     "group. Authorized receivers validate workspace and HEAD and use local "
-    "admission. no_cache:true skips test cache. operation=place is read-only: "
+    "admission; a receiver whose host compute policy file exists "
+    "(ops.host.policy) refuses a start with the policy's typed code when "
+    "paused, at capacity, the task is denied or the host guard yields. "
+    "no_cache:true skips test cache. operation=cancel stops the named job "
+    "(local, or dispatched over ssh; the tunnel carrier does not carry "
+    "cancel) and returns cancelled or already_finished. "
+    "operation=place is read-only: "
     "candidates=roster reads live roster vitals; else candidates (1..16 "
     "fleet.vitals.table JSON rows: peer/label, optional peer_binary/slot, "
     "reachable, spare_cores_centi on routed rows, jobs_running/queued, "
@@ -3453,7 +3459,7 @@ ZCL_COMMAND_DEV_COMMAND(
     "tunnel start) verifies commit content (BUNDLE_MISMATCH); receipt binds "
     "transport, task and group. "
     "Results are observations, not source-identity proof receipts.", 8192,
-    "fleet,job,build,test,lint,place", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
+    "fleet,job,build,test,lint,place,cancel", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
     "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch,require_gpu,min_vram_mb,include_local,transport,bundle_sha256", "",
     "z23-dev dev fleet job --operation=start --task=lint --cwd=/worktree --expected_head=<sha>",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
@@ -3696,6 +3702,30 @@ ZCL_COMMAND_DEV_COMMAND(
     zcl_native_handle_dev_job_exec,
     "the job child is a development-lane surface",
     "z23-dev dev loop job exec")
+
+ZCL_COMMAND_DEV_COMMAND(
+    "dev.loop.job.cancel", "dev.loop", "",
+    "Cancel a started job and mark it cancelled",
+    "Stops a job dev.loop.job.start launched. Reads the job handle and pid "
+    "pointer, terminates the job's whole process session (SIGTERM, a "
+    "bounded wait, then a SIGKILL tail; never this process's own session), "
+    "then appends the terminal cancelled=true and rc=-15 lines to the job "
+    "log so dev.loop.job.wait observes the cancellation immediately. A job "
+    "that already finished returns already_finished true with its exit "
+    "code and changes nothing.", 2048,
+    "job,cancel,stop,terminate", "zcl.dev_job_cancel_input.v1",
+    "zcl.dev_job.v1", "job_id", "",
+    "z23-dev dev loop job cancel --job_id=<id>",
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_MODE_SYNC, ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ | ZCL_COMMAND_CAP_DEV_STATE_WRITE |
+        ZCL_COMMAND_CAP_PROCESS_EXEC,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DEV_ONLY,
+    zcl_native_handle_dev_loop_job_cancel,
+    "job cancellation is a development-lane surface",
+    "z23-dev dev loop job cancel")
 
 /* ── dev.test.fast_plan ────────────────────────────────────────────────────
  * Native plan-json of tools/agent_fast_ci.sh (tools/command/native_dev_fast_plan.c).

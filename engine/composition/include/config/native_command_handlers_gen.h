@@ -291,6 +291,7 @@ void zcl_native_handle_utxo_mirror_rebuild(const struct zcl_command_request *, s
 void zcl_native_handle_ops_host_gc(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_host_build(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_host_jobs(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_host_policy(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_host_legacy_status(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_host_legacy_seed(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_host_slo_probe(const struct zcl_command_request *, struct zcl_command_reply *);
@@ -475,6 +476,7 @@ void zcl_native_handle_dev_android_verify(const struct zcl_command_request *, st
 void zcl_native_handle_dev_job_start(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_job_wait(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_job_exec(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_dev_loop_job_cancel(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fast_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_factory(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_loop_measure(const struct zcl_command_request *, struct zcl_command_reply *);

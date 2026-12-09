@@ -4,7 +4,9 @@
  * the read-only place ranking of candidate machines. */
 #include "command/native_command.h"
 #include "command/native_dev_job.h"
+#include "command/native_host_compute_policy.h"
 #include "command/native_pair_common.h"
+#include "command/native_contrib_host_guard.h"
 #include "base/hex.h"
 #include "config/command_catalog.h"
 #include "native_dev_fleet_job.h"
@@ -173,11 +175,46 @@ static bool fj_bundle_matches(const char *cwd, const char *head, const char *bun
     return !*bundle || (zcl_fleet_job_bundle_digest(cwd, head, digest) && !strcmp(digest, bundle));
 }
 
+/* The receiver-side compute policy gate: a machine whose owner wrote a
+ * host compute policy file (ops.host.policy) admits an incoming start
+ * only under it -- paused, task allowlist, concurrent capacity, then the
+ * shared host guard's quiet-hours, battery, load and RAM floors. With no
+ * policy file the machine keeps its pre-policy behavior; an unreadable
+ * one refuses (fail closed). */
+static bool fj_policy_gate(const char *task, struct zcl_command_reply *reply)
+{
+    struct zcl_host_compute_policy pol;
+    struct zcl_host_compute_snapshot snap;
+    struct zcl_contrib_host_snapshot guard;
+    char code[40], msg[ZCL_HOST_POLICY_MSG_MAX];
+    bool exists = false;
+    if (!zcl_host_compute_policy_load(&pol, &exists)) {
+        fj_fail(reply, "POLICY_UNREADABLE",
+                "the host compute policy file is unreadable");
+        return false;
+    }
+    if (!exists)
+        return true;
+    zcl_contrib_host_guard_sample(NULL, &guard);
+    snap.running_jobs = zcl_host_compute_running_jobs();
+    snap.local_minute_of_day = guard.local_minute_of_day;
+    snap.on_battery = guard.on_battery;
+    snap.host_load_pct = guard.host_load_pct;
+    snap.ram_avail_mb = guard.ram_avail_mb;
+    snap.disk_free_gb = guard.disk_free_gb;
+    if (zcl_host_compute_admit(&pol, &snap, task, code, sizeof code,
+                               msg, sizeof msg))
+        return true;
+    fj_fail(reply, code, msg);
+    return false;
+}
+
 static void fj_local_start(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply, const char *cwd,
                            const char *head, const char *task, const char *group, bool no_cache)
 {
     const char *bundle = fj_str(request->input, "bundle_sha256");
+    if (!fj_policy_gate(task, reply)) return;
     if (!fj_check_source(cwd, head)) { fj_fail(reply, "SOURCE_MISMATCH", "HEAD differs or tracked files are dirty"); return; }
     if (!fj_bundle_matches(cwd, head, bundle)) {
         fj_fail(reply, "BUNDLE_MISMATCH", "the source bundle digest does not match this checkout at the expected head"); return;
@@ -213,6 +250,8 @@ static bool fj_remote_state(const char *op, const char *state)
 {
     if (!strcmp(op, "start"))
         return !strcmp(state, "started") || !strcmp(state, "attached");
+    if (!strcmp(op, "cancel"))
+        return !strcmp(state, "cancelled") || !strcmp(state, "already_finished");
     return !strcmp(state, "running") || !strcmp(state, "passed") ||
            !strcmp(state, "failed") || !strcmp(state, "lost");
 }
@@ -315,6 +354,7 @@ static bool fj_dispatch_valid(const char *peer, const char *slot, const char *op
 {
     if (!*peer || !fj_peer_valid(peer, slot)) return false;
     if (!strcmp(op, "wait")) return !no_cache && fj_wait_valid(id, timeout);
+    if (!strcmp(op, "cancel")) return !no_cache && fj_token(id, 64);
     return !strcmp(op, "start") && fj_start_valid(cwd, head, task, group) &&
            (!no_cache || !strcmp(task, "test"));
 }
@@ -376,6 +416,9 @@ static void fj_remote(struct zcl_command_reply *reply, const char *peer,
         snprintf(t, sizeof t, "--timeout_s=%lld", (long long)timeout);
         argv[n++] = j;
         argv[n++] = t;
+    } else if (!strcmp(op, "cancel")) {
+        snprintf(j, sizeof j, "--job_id=%s", id);
+        argv[n++] = j;
     } else {
         snprintf(b, sizeof b, "--cwd=%s", cwd);
         snprintf(c, sizeof c, "--expected_head=%s", head);
@@ -1130,8 +1173,9 @@ static bool fj_operation_valid(const struct json_value *input, const char *op,
     if (json_get(input, "no_cache") && (strcmp(op, "start") || strcmp(task, "test"))) {
         fj_fail(reply, "INVALID_INPUT", "no_cache is only valid when starting a test"); return false;
     }
-    if (strcmp(op, "start") && strcmp(op, "wait") && strcmp(op, "place")) {
-        fj_fail(reply, "INVALID_INPUT", "operation must be start, wait or place"); return false;
+    if (strcmp(op, "start") && strcmp(op, "wait") && strcmp(op, "cancel") &&
+        strcmp(op, "place")) {
+        fj_fail(reply, "INVALID_INPUT", "operation must be start, wait, cancel or place"); return false;
     }
     return true;
 }
@@ -1169,6 +1213,39 @@ static void fj_handle_wait(const struct zcl_command_request *request,
     else fj_remote(reply, peer, slot, "wait", "", "", "", "", id, timeout, false, NULL);
 }
 
+/* A typed cancel rides the local dev.loop.job.cancel contract; a remote
+ * one is dispatched over ssh (the tunnel carrier does not carry cancel). */
+static void fj_local_cancel(const struct zcl_command_request *request,
+                            struct zcl_command_reply *reply, const char *id)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    if (!json_push_kv_str(&input, "job_id", id)) {
+        json_free(&input);
+        fj_fail(reply, "JOB_INPUT_FAILED", "could not construct cancel");
+        return;
+    }
+    fj_job_invoke(request, &input, reply, "dev.loop.job.cancel",
+                  zcl_native_handle_dev_loop_job_cancel);
+    json_free(&input);
+}
+
+static void fj_handle_cancel(const struct zcl_command_request *request,
+                             struct zcl_command_reply *reply, const char *peer,
+                             const char *slot, bool tunnel)
+{
+    const char *id = fj_str(request->input, "job_id");
+    if (!fj_token(id, 64)) { fj_fail(reply, "INVALID_INPUT", "invalid job id"); return; }
+    if (tunnel) {
+        fj_fail(reply, "INVALID_INPUT",
+                "cancel is dispatched over ssh; the tunnel carrier does not carry it");
+        return;
+    }
+    if (!*peer) { fj_local_cancel(request, reply, id); return; }
+    fj_remote(reply, peer, slot, "cancel", "", "", "", "", id, 60, false, NULL);
+}
+
 void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *request,
                                      struct zcl_command_reply *reply)
 {
@@ -1183,5 +1260,6 @@ void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *request,
     if (!strcmp(op, "place")) { fj_place(request, reply); return; }
     if (!automatic && !fj_peer_valid(peer, slot)) { fj_fail(reply, "INVALID_INPUT", "invalid peer or executable path"); return; }
     if (!strcmp(op, "wait")) { fj_handle_wait(request, reply, peer, slot, tunnel); return; }
+    if (!strcmp(op, "cancel")) { fj_handle_cancel(request, reply, peer, slot, tunnel); return; }
     fj_start(request, reply, peer, slot, task, automatic);
 }
