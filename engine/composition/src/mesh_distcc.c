@@ -13,6 +13,7 @@
 #include <string.h>
 
 #define DISTCC_TAG "mesh.distcc"
+#define MESH_DISTCC_WAKE_CREDIT_MIN (uint32_t)(64u * 1024u)
 
 static struct boot_svc_ctx *g_distcc_svc = NULL;
 static bool g_distcc_registered = false;
@@ -122,6 +123,20 @@ static bool distcc_buf_append(struct mesh_distcc_session *s,
     return true;
 }
 
+static void distcc_update_credit_wake(struct mesh_stream *st, size_t sent,
+                                      size_t len, bool send_failed)
+{
+    if (sent >= len || st->ended || send_failed || st->send_credit > 0) {
+        mesh_stream_arm_credit_wake(st, 0);
+        return;
+    }
+    size_t rem = len - sent;
+    uint32_t wake_min = (rem < MESH_DISTCC_WAKE_CREDIT_MIN)
+                            ? (uint32_t)rem
+                            : MESH_DISTCC_WAKE_CREDIT_MIN;
+    mesh_stream_arm_credit_wake(st, wake_min);
+}
+
 void mesh_distcc_flush_outbound(struct mesh_stream *st,
                                 struct mesh_distcc_session *s,
                                 bool close_when_done)
@@ -134,15 +149,17 @@ void mesh_distcc_flush_outbound(struct mesh_stream *st,
     size_t sent = s->out_sent;
     zcl_mutex_unlock(&s->mu);
 
+    bool send_failed = false;
     while (sent < len && st->send_credit > 0 && !st->ended) {
-        size_t rem = len - sent;
-        size_t chunk = rem;
+        size_t chunk = len - sent;
         if (chunk > MESH_DISTCC_CHUNK_MAX)
             chunk = MESH_DISTCC_CHUNK_MAX;
         if (chunk > st->send_credit)
             chunk = st->send_credit;
-        if (!mesh_stream_send(st, buf + sent, chunk))
+        if (!mesh_stream_send(st, buf + sent, chunk)) {
+            send_failed = true;
             break;
+        }
         sent += chunk;
     }
 
@@ -150,6 +167,8 @@ void mesh_distcc_flush_outbound(struct mesh_stream *st,
     s->out_sent = sent;
     bool finished = (sent >= len);
     zcl_mutex_unlock(&s->mu);
+
+    distcc_update_credit_wake(st, sent, len, send_failed);
 
     if (finished && close_when_done && !st->ended) {
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);

@@ -323,6 +323,7 @@ static void *mdw_thread_main(void *arg)
         (void)mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
                                              NULL, 0, &wire, &wire_len);
 
+    bool wake_stream = false;
     zcl_mutex_lock(&s->mu);
     if (!s->stream_gone && wire) {
         free(s->out_buf);
@@ -330,10 +331,13 @@ static void *mdw_thread_main(void *arg)
         s->out_len = wire_len;
         s->out_sent = 0;
         s->response_ready = true;
+        wake_stream = true;
         wire = NULL;
     }
     zcl_mutex_unlock(&s->mu);
     free(wire);
+    if (wake_stream)
+        mesh_stream_request_tick();
 
     zcl_mutex_lock(&g_worker_mu);
     if (g_inflight > 0)

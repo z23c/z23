@@ -9,6 +9,7 @@
 // crosses the wire. Drop/refusal logging happens at the frame edge.
 
 #include "config/mesh_stream.h"
+#include "mesh_stream_internal.h"
 #include "boot_mesh_status_internal.h"
 
 #include "config/boot_internal.h"
@@ -37,7 +38,7 @@
 static zcl_mutex_t g_stream_lock;
 static _Atomic int g_stream_lock_state;
 static struct boot_svc_ctx *g_stream_svc; /* borrowed; set by wire() */
-static supervisor_child_id g_stream_child = SUPERVISOR_INVALID_ID;
+static _Atomic supervisor_child_id g_stream_child = SUPERVISOR_INVALID_ID;
 static struct liveness_contract g_stream_contract;
 
 static struct mesh_stream_service g_services[MESH_STREAM_SERVICES_MAX];
@@ -87,35 +88,6 @@ static void stream_lock(void)
         }
     }
     zcl_mutex_lock(&g_stream_lock);
-}
-
-/* One stable token per refusal, indexed by the enum. A value the table
- * does not name reads as "stream_malformed". */
-static const char *const g_refusal_tokens[] = {
-    [MESH_STREAM_OK] = "stream_ok",
-    [MESH_STREAM_REFUSED_LINK_NOT_NOISE] = "stream_link_not_noise",
-    [MESH_STREAM_REFUSED_PEER_UNPAIRED] = "stream_peer_unpaired",
-    [MESH_STREAM_REFUSED_SERVICE_UNKNOWN] = "stream_service_unknown",
-    [MESH_STREAM_REFUSED_CAP] = "stream_cap",
-    [MESH_STREAM_REFUSED_CREDIT_EXCEEDED] = "stream_credit_exceeded",
-    [MESH_STREAM_REFUSED_MALFORMED] = "stream_malformed",
-    [MESH_STREAM_REFUSED_ID_PARITY] = "stream_id_parity",
-    [MESH_STREAM_REFUSED_ID_IN_USE] = "stream_id_in_use",
-    [MESH_STREAM_REFUSED_RATE] = "stream_open_rate",
-    [MESH_STREAM_REFUSED_UNAVAILABLE] = "stream_unavailable",
-    [MESH_STREAM_REFUSED_PEER_NOT_CONNECTED] = "stream_peer_not_connected",
-    [MESH_STREAM_ENDED_IDLE] = "stream_idle_timeout",
-    [MESH_STREAM_ENDED_SESSION_LOST] = "stream_session_lost",
-    [MESH_STREAM_ENDED_SHUTDOWN] = "stream_shutdown",
-    [MESH_STREAM_CLOSED_BY_SERVICE] = "stream_closed_by_service",
-};
-
-const char *mesh_stream_refusal_string(enum mesh_stream_refusal reason)
-{
-    size_t count = sizeof(g_refusal_tokens) / sizeof(g_refusal_tokens[0]);
-    if ((size_t)reason < count && g_refusal_tokens[reason])
-        return g_refusal_tokens[reason];
-    return "stream_malformed";
 }
 
 /* ── Service registry (locked) ───────────────────────────────────────── */
@@ -720,6 +692,7 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
     st->send_credit -= (uint32_t)payload_len;
     st->bytes_sent += payload_len;
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
+    mesh_stream_note_credit_send_locked(st);
     return true;
 }
 
@@ -761,6 +734,7 @@ static void stream_close_locked(struct mesh_stream *st,
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;
+    mesh_stream_clear_credit_wake_locked(st);
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
     atomic_fetch_add(&g_streams_ended, 1);
     struct boot_svc_ctx *svc = g_stream_svc;
@@ -776,6 +750,13 @@ static void stream_close_locked(struct mesh_stream *st,
         g_service_used[st->service] ? &g_services[st->service] : NULL;
     if (service && service->on_close)
         service->on_close(st, reason, payload, payload_len, service->ctx);
+}
+
+void mesh_stream_request_tick(void)
+{
+    supervisor_child_id child = atomic_load(&g_stream_child);
+    if (child != SUPERVISOR_INVALID_ID)
+        supervisor_request_tick(child);
 }
 
 void mesh_stream_close(struct mesh_stream *st, enum mesh_stream_refusal reason,
@@ -1161,7 +1142,10 @@ static void stream_receive_window(const struct noise_transport_snapshot *snap,
     st->send_credit += credit;
     st->peer_answered = true;
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
+    bool wake_pump = mesh_stream_wake_on_credit_locked(st);
     zcl_mutex_unlock(&g_stream_lock);
+    if (wake_pump)
+        mesh_stream_request_tick();
 }
 
 static void stream_receive_close(const struct noise_transport_snapshot *snap,
@@ -1194,6 +1178,7 @@ static void stream_receive_close(const struct noise_transport_snapshot *snap,
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;
+    mesh_stream_clear_credit_wake_locked(st);
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
     atomic_fetch_add(&g_streams_ended, 1);
     const struct mesh_stream_service *service =
@@ -1325,8 +1310,11 @@ static void stream_pump_tick(struct liveness_contract *contract)
             any_live = true;
         stream_tick_slot_locked(st, now);
     }
-    if (!any_live)
-        supervisor_progress_idle(g_stream_child);
+    if (!any_live) {
+        supervisor_child_id child = atomic_load(&g_stream_child);
+        if (child != SUPERVISOR_INVALID_ID)
+            supervisor_progress_idle(child);
+    }
     zcl_mutex_unlock(&g_stream_lock);
 }
 
@@ -1335,7 +1323,7 @@ static void stream_pump_tick(struct liveness_contract *contract)
 void mesh_stream_wire(struct boot_svc_ctx *svc)
 {
     stream_lock();
-    if (g_stream_child != SUPERVISOR_INVALID_ID || g_stream_svc) {
+    if (atomic_load(&g_stream_child) != SUPERVISOR_INVALID_ID || g_stream_svc) {
         zcl_mutex_unlock(&g_stream_lock);
         LOG_ERROR("net.mesh_stream", "wire: already wired");
         return;
@@ -1349,27 +1337,28 @@ void mesh_stream_wire(struct boot_svc_ctx *svc)
     liveness_contract_init(&g_stream_contract, "net.mesh_stream_pump");
     g_stream_contract.on_tick = stream_pump_tick;
     supervisor_domains_init();
-    g_stream_child = supervisor_register_in_domain(g_net_sup,
-                                                   &g_stream_contract);
-    if (g_stream_child == SUPERVISOR_INVALID_ID) {
+    supervisor_child_id child = supervisor_register_in_domain(
+        g_net_sup, &g_stream_contract);
+    if (child == SUPERVISOR_INVALID_ID) {
         LOG_ERROR("net.mesh_stream", "pump supervisor register failed");
         return;
     }
-    supervisor_set_period(g_stream_child, 1);
+    atomic_store(&g_stream_child, child);
+    supervisor_set_period(child, 1);
     /* 100 ms cadence: keyboard/screen latency a human tolerates, still
      * far under any stall deadline. */
     g_stream_contract.period_us = 100000;
     supervisor_request_min_tick_ms(100);
-    supervisor_set_deadline(g_stream_child, 30);
-    supervisor_set_progress_exempt(g_stream_child,
+    supervisor_set_deadline(child, 30);
+    supervisor_set_progress_exempt(child,
                                    "paired peers may never open a stream");
 }
 
 void mesh_stream_shutdown(void)
 {
     stream_lock();
-    supervisor_child_id child = g_stream_child;
-    g_stream_child = SUPERVISOR_INVALID_ID;
+    supervisor_child_id child =
+        atomic_exchange(&g_stream_child, SUPERVISOR_INVALID_ID);
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         if (g_streams[i].used)
             stream_close_locked(&g_streams[i], MESH_STREAM_ENDED_SHUTDOWN,
@@ -1393,6 +1382,7 @@ void mesh_stream_test_reset(void)
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         mesh_stream_release(&g_streams[i]);
     stream_open_rate_clear_locked();
+    mesh_stream_wake_test_reset();
     zcl_mutex_unlock(&g_stream_lock);
 }
 

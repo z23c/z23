@@ -160,6 +160,8 @@ struct stream_test_visit {
     bool ended;
     enum mesh_stream_refusal end_reason;
     uint32_t send_credit;
+    uint32_t credit_wake_min;
+    uint32_t credit_wake_samples;
     size_t live;
 };
 
@@ -211,6 +213,17 @@ static bool stream_test_release_visit(struct mesh_stream *st, void *ctx)
     return false;
 }
 
+static bool stream_test_arm_wake_visit(struct mesh_stream *st, void *ctx)
+{
+    struct stream_test_visit *v = ctx;
+    if (!stream_test_match(st, v))
+        return true;
+    v->found = true;
+    mesh_stream_arm_credit_wake(st, v->credit);
+    v->credit_wake_min = st->credit_wake_min;
+    return false;
+}
+
 static bool stream_test_read_visit(struct mesh_stream *st, void *ctx)
 {
     struct stream_test_visit *v = ctx;
@@ -221,6 +234,8 @@ static bool stream_test_read_visit(struct mesh_stream *st, void *ctx)
     v->ended = st->ended;
     v->end_reason = st->end_reason;
     v->send_credit = st->send_credit;
+    v->credit_wake_min = st->credit_wake_min;
+    v->credit_wake_samples = st->credit_wake_samples;
     return true;
 }
 
@@ -246,6 +261,128 @@ static bool stream_test_grant(uint64_t id, bool initiator, uint32_t credit)
     v.credit = credit;
     mesh_stream_visit(STREAM_TEST_ECHO, stream_test_grant_visit, &v);
     return v.found && v.ok;
+}
+
+static uint32_t stream_test_arm_wake(uint64_t id, bool initiator,
+                                     uint32_t min_credit)
+{
+    struct stream_test_visit v;
+    memset(&v, 0, sizeof(v));
+    v.id = id;
+    v.local_initiator = initiator;
+    v.credit = min_credit;
+    mesh_stream_visit(STREAM_TEST_ECHO, stream_test_arm_wake_visit, &v);
+    return v.credit_wake_min;
+}
+
+static size_t stream_test_window_frame(uint64_t id, uint32_t credit,
+                                       uint8_t *out, size_t cap)
+{
+    if (cap < MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 4u)
+        return 0;
+    memcpy(out, MESH_STREAM_FRAME_PREFIX, MESH_STREAM_FRAME_PREFIX_LEN);
+    size_t pos = MESH_STREAM_FRAME_PREFIX_LEN;
+    out[pos++] = (uint8_t)MESH_STREAM_KIND_WINDOW;
+    for (int i = 0; i < 8; i++)
+        out[pos++] = (uint8_t)((id >> (i * 8)) & 0xffu);
+    for (int i = 0; i < 4; i++)
+        out[pos++] = (uint8_t)((credit >> (i * 8)) & 0xffu);
+    return pos;
+}
+
+static int stream_test_case_credit_wake_bounded(
+    struct mesh_term_fixture *f, struct p2p_node *a,
+    struct send_segment *a_queue, struct msg_processor *mp,
+    struct p2p_node *b, struct send_segment *b_queue)
+{
+    int failures = 0;
+    TEST("mesh stream: credit wake is one-shot, drip-proof, route-bound, and "
+         "preserves credit ceiling") {
+        mesh_loop_discard(a, a_queue, f->res_term);
+        mesh_loop_discard(b, b_queue, f->term_peer.ini);
+        mesh_stream_test_reset();
+        stream_test_counters_reset();
+        uint64_t id = UINT64_MAX;
+        ASSERT_EQ(mesh_stream_open(STREAM_TEST_ECHO, f->resp_noise_pub,
+                                   STREAM_TEST_WINDOW, NULL, 0, NULL, &id),
+                  MESH_STREAM_OK);
+        ASSERT_EQ(mesh_loop_pump(a, a_queue, f->res_term, mp, b), (size_t)1);
+
+        memset(g_big, 'w', sizeof(g_big));
+        ASSERT(stream_test_send(id, true, g_big, sizeof(g_big)));
+        ASSERT_EQ(mesh_loop_pump(a, a_queue, f->res_term, mp, b), (size_t)1);
+
+        /* Unarmed stream: WINDOW_UPDATE never wakes. */
+        ASSERT(stream_test_grant(id, false, 16u));
+        ASSERT_EQ(mesh_loop_pump(b, b_queue, f->term_peer.ini, mp, a),
+                  (size_t)1);
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(0));
+
+        /* Spend 16 bytes, arm one-shot wake at 64 bytes. */
+        ASSERT(stream_test_send(id, true, g_big, 16u));
+        ASSERT_EQ(mesh_loop_pump(a, a_queue, f->res_term, mp, b), (size_t)1);
+        ASSERT_EQ(stream_test_arm_wake(id, true, 64u), 64u);
+
+        /* 63x 1-byte grants: sub-threshold drip must not spin or wake. */
+        for (uint32_t i = 0; i < 63u; i++) {
+            ASSERT(stream_test_grant(id, false, 1u));
+            ASSERT_EQ(mesh_loop_pump(b, b_queue, f->term_peer.ini, mp, a),
+                      (size_t)1);
+        }
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(0));
+
+        /* Wrong-route WINDOW_UPDATE (different peer static): dropped, 0 wakes. */
+        uint8_t wrong_peer[32];
+        memset(wrong_peer, 0x5a, sizeof(wrong_peer));
+        uint8_t wframe[64];
+        size_t wlen = stream_test_window_frame(id, 128u, wframe, sizeof(wframe));
+        ASSERT(wlen > 0);
+        ASSERT(mesh_stream_test_frame_as(mp, a, wrong_peer, wframe, wlen));
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(0));
+
+        /* 64th byte crosses threshold: exactly 1 wake, auto-disarmed. */
+        ASSERT(stream_test_grant(id, false, 1u));
+        ASSERT_EQ(mesh_loop_pump(b, b_queue, f->term_peer.ini, mp, a),
+                  (size_t)1);
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(1));
+
+        /* Next send records credit-arrival to send delay sample once. */
+        ASSERT(stream_test_send(id, true, g_big, 32u));
+        ASSERT_EQ(mesh_loop_pump(a, a_queue, f->res_term, mp, b), (size_t)1);
+        struct stream_test_visit v;
+        memset(&v, 0, sizeof(v));
+        v.id = id;
+        v.local_initiator = true;
+        mesh_stream_visit(STREAM_TEST_ECHO, stream_test_read_visit, &v);
+        ASSERT(v.found && !v.ended);
+        ASSERT_EQ(v.credit_wake_samples, 1u);
+
+        /* 20 extra grants while disarmed: strictly one-shot, still 1 wake. */
+        for (uint32_t i = 0; i < 20u; i++) {
+            ASSERT(stream_test_grant(id, false, 16u));
+            ASSERT_EQ(mesh_loop_pump(b, b_queue, f->term_peer.ini, mp, a),
+                      (size_t)1);
+        }
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(1));
+
+        /* Overflowing WINDOW frame closes stream with 0 additional wakes. */
+        ASSERT_EQ(stream_test_arm_wake(id, true, 1024u), 1024u);
+        size_t bad_len = stream_test_window_frame(
+            id, MESH_STREAM_INITIAL_WINDOW, wframe, sizeof(wframe));
+        ASSERT(bad_len > 0);
+        ASSERT(mesh_stream_frame(mp, a, wframe, bad_len, NULL));
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(1));
+        memset(&v, 0, sizeof(v));
+        v.id = id;
+        v.local_initiator = true;
+        mesh_stream_visit(STREAM_TEST_ECHO, stream_test_read_visit, &v);
+        ASSERT(v.found && v.ended);
+        ASSERT_EQ(v.end_reason, MESH_STREAM_REFUSED_CREDIT_EXCEEDED);
+        ASSERT_EQ(v.credit_wake_min, 0u);
+        PASS();
+    }
+_test_next:
+    return failures;
 }
 
 /* ── Many peers on one loopback link ─────────────────────────────────── */
@@ -1700,6 +1837,8 @@ int test_mesh_stream(void)
     failures += stream_test_case_verdicts_leave_room(&f, a, a_queue, &mp, b,
                                                      b_queue);
     failures += stream_test_case_multi_session(dir, &nm, &mp);
+    failures += stream_test_case_credit_wake_bounded(&f, a, a_queue, &mp, b,
+                                                     b_queue);
 
 _test_next:
     clock_reset_default();

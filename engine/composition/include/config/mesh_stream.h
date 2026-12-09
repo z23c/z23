@@ -164,6 +164,13 @@ struct mesh_stream {
     uint64_t connection_generation;
     uint32_t send_credit; /* bytes this node may still send */
     uint32_t recv_credit; /* bytes the peer may still send */
+    /* 0 = disarmed; >0 = one-shot supervisor wake once send_credit reaches
+     * this threshold. Cleared on trigger, close, or release. */
+    uint32_t credit_wake_min;
+    int64_t credit_wake_armed_ns;
+    uint32_t credit_wake_samples;
+    uint64_t credit_wake_delay_sum_us;
+    uint64_t credit_wake_delay_max_us;
     uint64_t bytes_sent;
     uint64_t bytes_received;
     int64_t opened_unix;
@@ -263,6 +270,17 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
  * Callable only under the lane lock. */
 bool mesh_stream_grant(struct mesh_stream *st, uint32_t credit);
 
+/* Arm or disarm a one-shot supervisor pump wake when `send_credit` reaches
+ * `min_credit` (pass 0 to disarm). Only arms while `send_credit < min_credit`,
+ * and clears automatically on trigger, close, or release so repeated peer
+ * WINDOW frames cannot spin the supervisor. Callable only under the lane lock. */
+void mesh_stream_arm_credit_wake(struct mesh_stream *st, uint32_t min_credit);
+
+/* Edge-triggered scheduling hint waking the supervised stream pump on its
+ * existing runner thread (never runs on the caller). Safe from worker or I/O
+ * threads; must not be called while holding the stream lane lock. */
+void mesh_stream_request_tick(void);
+
 /* End the stream by name, with an optional service payload. on_close runs
  * once, the CLOSE frame goes out, and the stream becomes half-closed: no
  * frame passes, but the slot lingers so the verdict stays readable until
@@ -311,6 +329,7 @@ bool mesh_stream_test_frame_as(struct msg_processor *mp, struct p2p_node *node,
 struct boot_svc_ctx *mesh_stream_test_context(void);
 void mesh_stream_test_bind(struct boot_svc_ctx *svc);
 void mesh_stream_test_pump_tick(void);
+uint64_t mesh_stream_test_credit_wakes(void);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_STREAM_H */
