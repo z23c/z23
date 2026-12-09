@@ -123,7 +123,7 @@ struct zcl_result ironwood_halo2_commit_nonidentity(
     if (!r.ok) return r;
     vesta_point_from_affine(&w_pt, &basis->w);
     for (unsigned attempt = 0; attempt < 16u; ++attempt) {
-        struct pallas_fp blind;
+        struct pallas_fp blind = {0};
         r = ironwood_halo2_rng_fp(rng, &blind);
         if (!r.ok) return r;
         struct vesta_point b_pt, acc;
