@@ -868,6 +868,12 @@ Z23_FLAG("ZCL_DISCARD_GATE_FILE_FLOOR", "env_build", "1", "-",
           "undocumented; first use tools/lint/lintc/gate_discarded_status.c:auto")
 Z23_FLAG("ZCL_DISCARD_GATE_SCAN_GLOB", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_discarded_status.c:auto")
+Z23_FLAG("ZCL_DISTCC", "env_build", "0", "-",
+          "Opt-in distributed C23 compilation in tools/zcc.c (disabled under ZCC_VERIFIED); first use tools/zcc.c:auto")
+Z23_FLAG("ZCL_DISTCC_SOCK", "env_build", "-", "-",
+          "Owner-private AF_UNIX socket path for local zcc distributed compile bridge; first use tools/zcc.c:auto")
+Z23_FLAG("ZCL_DISTCC_VERBOSE", "env_build", "0", "-",
+          "Emit concise remote compile and local fallback lines in tools/zcc.c; first use tools/zcc.c:auto")
 Z23_FLAG("ZCL_DOC_CLAIMS_GATE_CPU", "env_build", "180", "-",
           "CPU-seconds limit (RLIMIT_CPU) for each gate-passes claim; first use tools/lint/lintc/gate_doc_claims.c:auto")
 Z23_FLAG("ZCL_DOC_CLAIMS_GATE_TIMEOUT", "env_build", "1200", "-",

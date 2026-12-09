@@ -132,6 +132,11 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#endif
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #define ZCC_HAVE_RUSAGE 1
@@ -435,7 +440,8 @@ static bool child_env_excluded(const char *entry)
     if (orchestration_env(entry)) return true;
     static const char *const controls[] = {
         "ZCC_DIR=", "ZCC_LOG=", "ZCC_MAX_MB=", "ZCC_STRICT=",
-        "ZCC_AUDIT=", "ZCC_DISABLE=", "ZCC_DISPATCH_TIMING=", "ZCC_OBSERVE_LEDGER="
+        "ZCC_AUDIT=", "ZCC_DISABLE=", "ZCC_DISPATCH_TIMING=", "ZCC_OBSERVE_LEDGER=",
+        "ZCL_DISTCC=", "ZCL_DISTCC_SOCK=", "ZCL_DISTCC_VERBOSE="
     };
     for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
         if (strncmp(entry, controls[i], strlen(controls[i])) == 0)
@@ -6217,6 +6223,367 @@ static bool audit_read_cached(const struct cache *c, const char *ckey,
     return ok;
 }
 
+#if !defined(_WIN32)
+#define ZCC_DISTCC_REQ_HDR_LEN 116u
+#define ZCC_DISTCC_RESP_HDR_LEN 200u
+#define ZCC_DISTCC_MAX_FLAGS 8192u
+#define ZCC_DISTCC_MAX_PREPROC (16u * 1024u * 1024u)
+#define ZCC_DISTCC_MAX_OBJECT (16u * 1024u * 1024u)
+#define ZCC_DISTCC_MAX_STDERR (256u * 1024u)
+
+static bool zcc_distcc_verbose(void)
+{
+    const char *v = getenv("ZCL_DISTCC_VERBOSE");
+    return v && strcmp(v, "1") == 0;
+}
+
+static bool zcc_distcc_read_exact(int fd, unsigned char *buf, size_t len)
+{
+    for (size_t off = 0; off < len; ) {
+        ssize_t n = recv(fd, buf + off, len - off, MSG_WAITALL);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool zcc_distcc_object_magic_ok(const unsigned char *b, size_t len)
+{
+#if defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+    static const unsigned char want_cpu[4] = { 0x0cu, 0x00u, 0x00u, 0x01u };
+#elif defined(__x86_64__)
+    static const unsigned char want_cpu[4] = { 0x07u, 0x00u, 0x00u, 0x01u };
+#else
+    (void)b;
+    (void)len;
+    return false;
+#endif
+    static const unsigned char want_magic[4] = { 0xcfu, 0xfau, 0xedu, 0xfeu };
+    static const unsigned char want_type[4] = { 0x01u, 0x00u, 0x00u, 0x00u };
+    return len >= 16u && memcmp(b, want_magic, 4) == 0 &&
+           memcmp(b + 4, want_cpu, 4) == 0 &&
+           memcmp(b + 12, want_type, 4) == 0;
+#else
+#if defined(__aarch64__)
+    static const unsigned char want_rel[4] = { 1u, 0u, 183u, 0u };
+#elif defined(__x86_64__)
+    static const unsigned char want_rel[4] = { 1u, 0u, 62u, 0u };
+#else
+    (void)b;
+    (void)len;
+    return false;
+#endif
+    static const unsigned char want_elf[7] = {
+        0x7fu, 'E', 'L', 'F', 2u, 1u, 1u
+    };
+    return len >= 20u && memcmp(b, want_elf, 7) == 0 &&
+           memcmp(b + 16, want_rel, 4) == 0;
+#endif
+}
+
+static bool zcc_distcc_flag_forbids(const char *a)
+{
+    static const char *const exact[] = {
+        "-E", "-S", "-M", "-MM", "-", "-flto", "-x", "-include", "-imacros",
+        "--coverage", "-ftest-coverage",
+    };
+    static const char *const prefix[] = {
+        "-flto=", "-save-temps", "-fprofile", "-fplugin", "-specs",
+        "-Wa,", "-Wp,", "-Wl,", "-B", "--sysroot", "-isysroot", "@",
+    };
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++)
+        if (strcmp(a, exact[i]) == 0)
+            return true;
+    for (size_t i = 0; i < sizeof(prefix) / sizeof(prefix[0]); i++)
+        if (strncmp(a, prefix[i], strlen(prefix[i])) == 0)
+            return true;
+    return false;
+}
+
+static int zcc_distcc_flag_skip(const char *a)
+{
+    static const char *const with_val[] = {
+        "-o", "-MF", "-MT", "-MQ", "-I", "-isystem", "-iquote", "-idirafter",
+        "-D", "-U",
+    };
+    static const char *const solo[] = {
+        "-c", "-MD", "-MMD", "-MP", "-MG",
+    };
+    for (size_t i = 0; i < sizeof(with_val) / sizeof(with_val[0]); i++)
+        if (strcmp(a, with_val[i]) == 0)
+            return 2;
+    for (size_t i = 0; i < sizeof(solo) / sizeof(solo[0]); i++)
+        if (strcmp(a, solo[i]) == 0)
+            return 1;
+    if ((a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U') && a[2]) ||
+        strncmp(a, "-MF", 3) == 0 || strncmp(a, "-MT", 3) == 0 ||
+        strncmp(a, "-MQ", 3) == 0)
+        return 1;
+    return 0;
+}
+
+static bool zcc_distcc_plan_ok(const struct plan *pl)
+{
+    return pl->src_n == 1 && pl->blob_n == 0 && pl->rsp_n == 0 &&
+           pl->out_path && strcmp(pl->out_path, "-") != 0;
+}
+
+static bool zcc_distcc_append_flag(const char *a, char *out, size_t cap,
+                                   size_t *len_io, size_t *count_io)
+{
+    size_t alen = strlen(a);
+    if (a[0] != '-' || *count_io >= 96u || alen == 0 ||
+        *len_io + alen + 1u >= cap)
+        return false;
+    memcpy(out + *len_io, a, alen);
+    out[*len_io + alen] = '\n';
+    *len_io += alen + 1u;
+    (*count_io)++;
+    return true;
+}
+
+static bool zcc_distcc_collect_flags(const struct plan *pl, char *out,
+                                     size_t cap, size_t *len_out)
+{
+    if (!zcc_distcc_plan_ok(pl))
+        return false;
+    bool have_c = false;
+    size_t len = 0;
+    size_t count = 0;
+    for (int i = 1; i < pl->argc; i++) {
+        if (i == pl->out_idx || i == pl->src[0])
+            continue;
+        const char *a = pl->argv[i];
+        if (strcmp(a, "-c") == 0)
+            have_c = true;
+        if (zcc_distcc_flag_forbids(a))
+            return false;
+        int skip = zcc_distcc_flag_skip(a);
+        if (skip > 0) {
+            i += (skip == 2) ? 1 : 0;
+            continue;
+        }
+        if (!zcc_distcc_append_flag(a, out, cap, &len, &count))
+            return false;
+    }
+    if (!have_c)
+        return false;
+    out[len] = '\0';
+    *len_out = len;
+    return true;
+}
+
+static void zcc_distcc_append_dep_args(const struct plan *pl, char **argv,
+                                       int *np)
+{
+    if (!pl->want_dep || !pl->dep_path)
+        return;
+    if (pl->dep_idx < 0 && pl->dep_inline_idx < 0) {
+        argv[(*np)++] = (char *)"-MF";
+        argv[(*np)++] = (char *)pl->dep_path;
+    }
+    if (pl->mt_idx < 0 && pl->mt_inline_idx < 0 && pl->out_path) {
+        argv[(*np)++] = (char *)"-MT";
+        argv[(*np)++] = (char *)pl->out_path;
+    }
+}
+
+static bool zcc_distcc_preprocess(const struct cache *c, const struct plan *pl,
+                                  struct buf *out)
+{
+    char **argv = zcl_calloc((size_t)pl->argc + 7u, sizeof(*argv),
+                             "zcc distcc -E argv");
+    if (!argv)
+        return false;
+    int n = 0;
+    argv[n++] = pl->argv[0];
+    for (int i = 1; i < pl->argc; i++) {
+        if (i == pl->out_idx || strcmp(pl->argv[i], "-c") == 0 ||
+            strcmp(pl->argv[i], "-o") == 0)
+            continue;
+        argv[n++] = pl->argv[i];
+    }
+    zcc_distcc_append_dep_args(pl, argv, &n);
+    argv[n++] = (char *)"-E";
+    argv[n] = NULL;
+    char pp_path[PATH_MAX];
+    snprintf(pp_path, sizeof(pp_path), "%.3000s/distpp.%d", c->tmp,
+             (int)getpid());
+    int rc = run_argv(argv, pp_path, "/dev/null");
+    free(argv);
+    if (rc != 0) {
+        unlink(pp_path);
+        return false;
+    }
+    bool ok = read_file(pp_path, out);
+    unlink(pp_path);
+    return ok && out->len > 0 && out->len <= ZCC_DISTCC_MAX_PREPROC;
+}
+
+static int zcc_distcc_connect(const char *sock_path)
+{
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(sock_path) >= sizeof(addr.sun_path))
+        return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool zcc_distcc_verify_resp(const unsigned char hdr[ZCC_DISTCC_RESP_HDR_LEN],
+                                   const unsigned char *obj, size_t obj_len,
+                                   const unsigned char *err, size_t err_len)
+{
+    unsigned char d_obj[32], d_err[32];
+    zcl_sha3_256(obj, obj_len, d_obj);
+    zcl_sha3_256(err_len ? err : (const unsigned char *)"", err_len, d_err);
+    return memcmp(d_obj, hdr + 40, 32) == 0 &&
+           memcmp(d_err, hdr + 72, 32) == 0 &&
+           zcc_distcc_object_magic_ok(obj, obj_len);
+}
+
+static bool zcc_distcc_send_req(int fd, const char *flags, size_t flags_len,
+                                const struct buf *preproc)
+{
+    unsigned char req_hdr[ZCC_DISTCC_REQ_HDR_LEN];
+    memset(req_hdr, 0, sizeof(req_hdr));
+    memcpy(req_hdr, "Z23CC01", 8);
+    zcl_write_u32_le(req_hdr + 8, 1u);
+    zcl_write_u32_le(req_hdr + 12, (uint32_t)flags_len);
+    zcl_write_u32_le(req_hdr + 16, (uint32_t)preproc->len);
+    zcl_sha3_256(flags_len ? (const unsigned char *)flags
+                           : (const unsigned char *)"",
+                 flags_len, req_hdr + 52);
+    zcl_sha3_256(preproc->p, preproc->len, req_hdr + 84);
+    if (!write_all(fd, req_hdr, sizeof(req_hdr)))
+        return false;
+    if (flags_len > 0 && !write_all(fd, (const unsigned char *)flags, flags_len))
+        return false;
+    return write_all(fd, preproc->p, preproc->len);
+}
+
+static bool zcc_distcc_resp_hdr_ok(const unsigned char hdr[ZCC_DISTCC_RESP_HDR_LEN],
+                                   uint32_t *obj_len, uint32_t *err_len,
+                                   uint64_t *elapsed)
+{
+    if (memcmp(hdr, "Z23CO01", 8) != 0 || zcl_read_u32_le(hdr + 8) != 1u ||
+        zcl_read_u32_le(hdr + 12) != 0u ||
+        (int32_t)zcl_read_u32_le(hdr + 16) != 0)
+        return false;
+    uint32_t olen = zcl_read_u32_le(hdr + 32);
+    uint32_t elen = zcl_read_u32_le(hdr + 36);
+    if (olen == 0 || olen > ZCC_DISTCC_MAX_OBJECT || elen > ZCC_DISTCC_MAX_STDERR)
+        return false;
+    *obj_len = olen;
+    *err_len = elen;
+    *elapsed = zcl_read_u64_le(hdr + 20);
+    return true;
+}
+
+static bool zcc_distcc_recv_resp(int fd, struct buf *obj_out,
+                                 struct buf *err_out, uint64_t *elapsed_out)
+{
+    unsigned char hdr[ZCC_DISTCC_RESP_HDR_LEN];
+    uint32_t obj_len = 0, err_len = 0;
+    uint64_t elapsed = 0;
+    if (!zcc_distcc_read_exact(fd, hdr, sizeof(hdr)) ||
+        !zcc_distcc_resp_hdr_ok(hdr, &obj_len, &err_len, &elapsed))
+        return false;
+    if (!buf_reserve(obj_out, obj_len) ||
+        !zcc_distcc_read_exact(fd, obj_out->p, obj_len))
+        return false;
+    if (err_len > 0 && (!buf_reserve(err_out, err_len) ||
+                        !zcc_distcc_read_exact(fd, err_out->p, err_len)))
+        return false;
+    obj_out->len = obj_len;
+    err_out->len = err_len;
+    if (!zcc_distcc_verify_resp(hdr, obj_out->p, obj_out->len,
+                                err_out->p, err_out->len))
+        return false;
+    *elapsed_out = elapsed;
+    return true;
+}
+
+static bool zcc_distcc_rpc(const char *sock_path, const char *flags,
+                           size_t flags_len, const struct buf *preproc,
+                           struct buf *obj_out, struct buf *err_out,
+                           uint64_t *elapsed_out)
+{
+    int fd = zcc_distcc_connect(sock_path);
+    if (fd < 0)
+        return false;
+    bool ok = zcc_distcc_send_req(fd, flags, flags_len, preproc) &&
+              zcc_distcc_recv_resp(fd, obj_out, err_out, elapsed_out);
+    close(fd);
+    return ok;
+}
+
+static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
+                                   const char *errfile)
+{
+    /* Hard trust guard: verified builds never dispatch remotely. */
+    if (getenv("ZCC_VERIFIED") != NULL)
+        return false;
+    const char *en = getenv("ZCL_DISTCC");
+    const char *sock = getenv("ZCL_DISTCC_SOCK");
+    if (!en || strcmp(en, "1") != 0 || !sock || !sock[0])
+        return false;
+    char flags[ZCC_DISTCC_MAX_FLAGS];
+    size_t flags_len = 0;
+    if (!zcc_distcc_collect_flags(pl, flags, sizeof(flags), &flags_len))
+        return false;
+    struct buf preproc = { 0 };
+    if (!zcc_distcc_preprocess(c, pl, &preproc)) {
+        buf_free(&preproc);
+        return false;
+    }
+    struct buf obj = { 0 }, err = { 0 };
+    uint64_t elapsed_ms = 0;
+    bool ok = zcc_distcc_rpc(sock, flags, flags_len, &preproc,
+                             &obj, &err, &elapsed_ms);
+    buf_free(&preproc);
+    if (ok) {
+        ok = write_buf_dest(&obj, pl->out_path, 0644);
+        if (ok && err.len > 0)
+            (void)write_buf_dest(&err, errfile, 0600);
+    }
+    if (zcc_distcc_verbose()) {
+        if (ok)
+            fprintf(stderr, "zcc: distcc remote ok %s (%zu bytes, %llu ms)\n",
+                    pl->out_path, obj.len, (unsigned long long)elapsed_ms);
+        else
+            fprintf(stderr, "zcc: distcc fallback local %s\n", pl->out_path);
+    }
+    buf_free(&obj);
+    buf_free(&err);
+    return ok;
+}
+#else
+static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
+                                   const char *errfile)
+{
+    (void)c;
+    (void)pl;
+    (void)errfile;
+    return false;
+}
+#endif
+
 /* Miss (or audit): run the real compiler, capturing stderr so a later
  * hit can reproduce the warnings the developer would have seen. */
 static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
@@ -6231,7 +6598,9 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
     struct buf cached_before = { 0 };
     bool had_cached = audit && audit_read_cached(c, ckey, &cached_before);
 
-    int rc = run_argv(cc_argv, NULL, errfile);
+    int rc = (!audit && zcc_distcc_try_compile(c, pl, errfile))
+             ? 0
+             : run_argv(cc_argv, NULL, errfile);
 
     struct buf errbytes = { 0 };
     if (read_file(errfile, &errbytes) && errbytes.len > 0)

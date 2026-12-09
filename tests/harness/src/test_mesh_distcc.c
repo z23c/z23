@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: unit and integration tests for distributed C23 compilation
  * wire framing, earliest-completion offload scheduler, quarantine table,
- * and "c23cc" mesh stream service. */
+ * ZCC_VERIFIED guard, and "c23cc" mesh stream service. */
 
 #include "test/test_core.h"
 
@@ -11,9 +11,17 @@
 #include "sha3/sha3.h"
 #include "vcs/dist_compile_wire.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 extern int mesh_distcc_test_service_cases(void);
 
@@ -213,6 +221,102 @@ _test_next:
     return failures;
 }
 
+#if !defined(_WIN32)
+static bool distcc_ipc_count_handler(const struct vcs_dist_wire_req *req,
+                                     uint8_t **resp_wire_out,
+                                     size_t *resp_wire_len_out,
+                                     void *ctx)
+{
+    (void)req;
+    (void)resp_wire_out;
+    (void)resp_wire_len_out;
+    atomic_int *hits = ctx;
+    atomic_fetch_add(hits, 1);
+    /* Returning false sends HOST_BUSY so zcc exercises transparent fallback. */
+    return false;
+}
+
+static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
+                          const char *sock_path, bool verified,
+                          const char *src_path, const char *out_path)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        (void)setenv("ZCC_DIR", cache_dir, 1);
+        (void)setenv("ZCL_DISTCC", "1", 1);
+        (void)setenv("ZCL_DISTCC_SOCK", sock_path, 1);
+        if (verified)
+            (void)setenv("ZCC_VERIFIED", "1", 1);
+        else
+            (void)unsetenv("ZCC_VERIFIED");
+        (void)unsetenv("ZCC_DISABLE");
+        (void)unsetenv("ZCC_AUDIT");
+        execl(zcc_bin, zcc_bin, "cc", "-std=c23", "-O2",
+              "-c", src_path, "-o", out_path, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool distcc_write_small_src(const char *path)
+{
+    static const char k_src[] =
+        "int zcc_verified_guard_fn(int x) { return x + 19; }\n";
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    ssize_t w = write(fd, k_src, sizeof(k_src) - 1u);
+    return close(fd) == 0 && w == (ssize_t)(sizeof(k_src) - 1u);
+}
+
+static int distcc_test_zcc_verified_guard(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc zcc: ZCC_VERIFIED=1 strictly disables ZCL_DISTCC=1") {
+        const char *zcc_bin = "build/bin/zcc";
+        ASSERT(access(zcc_bin, X_OK) == 0);
+        char dir[256], sock[280], cache1[280], cache2[280];
+        char src[280], obj1[280], obj2[280];
+        test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "zcc_guard");
+        snprintf(sock, sizeof(sock), "%s/distcc.sock", dir);
+        snprintf(cache1, sizeof(cache1), "%s/c1", dir);
+        snprintf(cache2, sizeof(cache2), "%s/c2", dir);
+        snprintf(src, sizeof(src), "%s/unit.c", dir);
+        snprintf(obj1, sizeof(obj1), "%s/unit_verified.o", dir);
+        snprintf(obj2, sizeof(obj2), "%s/unit_distcc.o", dir);
+        ASSERT(distcc_write_small_src(src));
+
+        atomic_int hits = 0;
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_count_handler, &hits));
+
+        /* Under ZCC_VERIFIED=1, zcc MUST NEVER contact distcc.sock. */
+        ASSERT_EQ(distcc_run_zcc(zcc_bin, cache1, sock, true, src, obj1), 0);
+        ASSERT_EQ(atomic_load(&hits), 0);
+        struct stat st;
+        ASSERT(stat(obj1, &st) == 0 && st.st_size > 0);
+
+        /* Without ZCC_VERIFIED, ZCL_DISTCC=1 contacts distcc.sock and falls
+         * back transparently to local cc when the daemon replies HOST_BUSY. */
+        ASSERT_EQ(distcc_run_zcc(zcc_bin, cache2, sock, false, src, obj2), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+        ASSERT(stat(obj2, &st) == 0 && st.st_size > 0);
+
+        mesh_distcc_ipc_stop();
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_stop();
+    return failures;
+}
+#endif
+
 int test_mesh_distcc(void)
 {
     int failures = 0;
@@ -220,6 +324,9 @@ int test_mesh_distcc(void)
     failures += distcc_test_wire_req();
     failures += distcc_test_wire_resp();
     failures += distcc_test_scheduler_and_quarantine();
+#if !defined(_WIN32)
+    failures += distcc_test_zcc_verified_guard();
+#endif
     failures += mesh_distcc_test_service_cases();
     if (failures)
         printf("  mesh_distcc: %d FAILURES\n", failures);
