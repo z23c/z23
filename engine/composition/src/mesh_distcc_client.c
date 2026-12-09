@@ -306,14 +306,13 @@ static void mdc_ipc_handle_conn(int fd)
     } else {
         if (mdc_fp_is_zero(req.toolchain_fp))
             (void)mesh_distcc_local_toolchain_fp(req.toolchain_fp);
-        if (g_ipc_handler) {
-            if (!g_ipc_handler(&req, &resp, &rlen, g_ipc_handler_ctx))
-                (void)mesh_distcc_encode_status_resp(
-                    VCS_DIST_STATUS_HOST_BUSY, -1, 0, NULL, 0, &resp, &rlen);
-        } else {
+        mesh_distcc_ipc_handler_fn fn =
+            g_ipc_handler ? g_ipc_handler : mesh_distcc_daemon_ipc_handler;
+        void *hctx =
+            g_ipc_handler ? g_ipc_handler_ctx : mesh_distcc_service_ctx();
+        if (!fn(&req, &resp, &rlen, hctx))
             (void)mesh_distcc_encode_status_resp(
                 VCS_DIST_STATUS_HOST_BUSY, -1, 0, NULL, 0, &resp, &rlen);
-        }
     }
     if (resp && rlen > 0)
         (void)mdc_fd_io_exact(fd, resp, rlen, true);

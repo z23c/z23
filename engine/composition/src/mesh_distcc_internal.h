@@ -99,4 +99,12 @@ struct boot_svc_ctx *mesh_distcc_service_ctx(void);
 void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
                                    const uint8_t toolchain_fp[32]);
 
+/* Daemon IPC bridge startup and peer-dispatch handler
+ * (mesh_distcc_ipc_dispatch.c). */
+void mesh_distcc_ipc_daemon_start(struct boot_svc_ctx *svc);
+bool mesh_distcc_daemon_ipc_handler(const struct vcs_dist_wire_req *req,
+                                    uint8_t **resp_wire_out,
+                                    size_t *resp_wire_len_out,
+                                    void *ctx);
+
 #endif /* ZCL_MESH_DISTCC_INTERNAL_H */

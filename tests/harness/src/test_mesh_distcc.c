@@ -7,7 +7,10 @@
 
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
+#include "config/boot_internal.h"
 #include "config/mesh_distcc.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
 #include "sha3/sha3.h"
 #include "vcs/dist_compile_wire.h"
 
@@ -24,6 +27,7 @@
 #endif
 
 extern int mesh_distcc_test_service_cases(void);
+extern int mesh_distcc_test_ipc_cases(void);
 
 static int distcc_test_wire_req(void)
 {
@@ -311,8 +315,27 @@ static int distcc_test_zcc_verified_guard(void)
         mesh_distcc_ipc_stop();
         PASS();
     }
+
+    TEST("mesh_distcc ipc: overlong datadir skips distcc.sock without failing wire") {
+        struct boot_svc_ctx svc = {0};
+        struct msg_processor mp = {0};
+        struct net_manager nm = { .noise_enabled = true };
+        char long_dir[140], short_dir[96], probe_sock[128];
+        memset(long_dir, 'a', sizeof(long_dir) - 1u);
+        long_dir[0] = '/';
+        long_dir[sizeof(long_dir) - 1u] = '\0';
+        mp.net_mgr = &nm;
+        svc.msg_processor = &mp;
+        svc.datadir = long_dir;
+        mesh_distcc_wire(&svc);
+        test_make_tmpdir(short_dir, sizeof(short_dir), "distcc", "long");
+        snprintf(probe_sock, sizeof(probe_sock), "%s/probe.sock", short_dir);
+        ASSERT(mesh_distcc_ipc_start(probe_sock, NULL, NULL));
+        mesh_distcc_shutdown();
+        PASS();
+    }
 _test_next:
-    mesh_distcc_ipc_stop();
+    mesh_distcc_shutdown();
     return failures;
 }
 #endif
@@ -328,6 +351,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_zcc_verified_guard();
 #endif
     failures += mesh_distcc_test_service_cases();
+    failures += mesh_distcc_test_ipc_cases();
     if (failures)
         printf("  mesh_distcc: %d FAILURES\n", failures);
     else

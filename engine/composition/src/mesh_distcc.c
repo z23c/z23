@@ -399,7 +399,9 @@ void mesh_distcc_wire(struct boot_svc_ctx *svc)
     if (!distcc_register_service()) {
         g_distcc_svc = NULL;
         LOG_ERROR(DISTCC_TAG, "c23cc service registration failed");
+        return;
     }
+    mesh_distcc_ipc_daemon_start(svc);
 }
 
 void mesh_distcc_shutdown(void)
