@@ -81,6 +81,7 @@ void mesh_distcc_test_clear_toolchain_fp(void);
 void mesh_distcc_test_set_verifier_path(const char *path);
 void mesh_distcc_test_tick(void);
 bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
+void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_DISTCC_H */

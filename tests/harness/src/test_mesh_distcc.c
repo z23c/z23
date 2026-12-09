@@ -28,6 +28,7 @@
 
 extern int mesh_distcc_test_service_cases(void);
 extern int mesh_distcc_test_ipc_cases(void);
+extern int mesh_distcc_test_ipc_hardening_cases(void);
 
 static int distcc_test_wire_req(void)
 {
@@ -352,6 +353,7 @@ int test_mesh_distcc(void)
 #endif
     failures += mesh_distcc_test_service_cases();
     failures += mesh_distcc_test_ipc_cases();
+    failures += mesh_distcc_test_ipc_hardening_cases();
     if (failures)
         printf("  mesh_distcc: %d FAILURES\n", failures);
     else

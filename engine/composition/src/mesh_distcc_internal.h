@@ -47,6 +47,7 @@ struct mesh_distcc_session {
     bool response_ready;
     bool stream_gone;
     bool client_done;
+    bool cancelled;
     enum mesh_stream_refusal close_reason;
     uint64_t stream_id;
 };
@@ -94,14 +95,28 @@ void mesh_distcc_flush_outbound(struct mesh_stream *st,
                                 struct mesh_distcc_session *s,
                                 bool close_when_done);
 
-/* Service context accessor and quarantine recording (mesh_distcc.c / client). */
+/* Service context accessor, active-client cancel, and quarantine
+ * (mesh_distcc.c / mesh_distcc_client.c). */
 struct boot_svc_ctx *mesh_distcc_service_ctx(void);
 void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
                                    const uint8_t toolchain_fp[32]);
+void mesh_distcc_client_cancel_inflight(void);
 
-/* Daemon IPC bridge startup and peer-dispatch handler
+/* IPC server stop flag (mesh_distcc_ipc_server.c). */
+bool mesh_distcc_ipc_is_stopping(void);
+
+/* Daemon IPC bridge startup and bounded-deadline peer dispatcher
  * (mesh_distcc_ipc_dispatch.c). */
 void mesh_distcc_ipc_daemon_start(struct boot_svc_ctx *svc);
+void mesh_distcc_ipc_cooldown_reset(void);
+uint32_t mesh_distcc_ipc_total_budget_ms(void);
+uint32_t mesh_distcc_ipc_peer_timeout_ms(void);
+bool mesh_distcc_daemon_ipc_dispatch_until(
+    const struct vcs_dist_wire_req *req,
+    int64_t deadline_ms,
+    uint8_t **resp_wire_out,
+    size_t *resp_wire_len_out,
+    void *ctx);
 bool mesh_distcc_daemon_ipc_handler(const struct vcs_dist_wire_req *req,
                                     uint8_t **resp_wire_out,
                                     size_t *resp_wire_len_out,
