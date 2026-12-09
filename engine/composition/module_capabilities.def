@@ -696,6 +696,7 @@ ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_owner.c", CAP_NON
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_refresh.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_plugins.c", CAP_FS_READ, "stats the plugin store and lists installed generations on the refresh tick, off the P2P path")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_requester.c", CAP_NONE, "")
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_compute.c", CAP_FS_READ, "pure access(X_OK) PATH probes for the C23 toolchain and local AI CLIs at most once per 5 s; load, RAM and core facts come through the platform os_proc/hw_profile seams and no subprocess is ever spawned")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_terminal.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_terminal_client.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_terminal_input.c", CAP_NONE, "")

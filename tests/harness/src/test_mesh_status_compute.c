@@ -1,0 +1,385 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: Registered mesh_status_compute group. Proves the compute block
+ * of the ZMSTAT capsule: the shed-first append against the 4096-byte
+ * budget, the bounded-TTL cache, the allowlisted machines-row projection
+ * (untrusted fields dropped or bounded), and the compute line. */
+
+#include "test/test_core.h"
+#include "command/cli_render.h"
+#include "config/boot_mesh_status.h"
+#include "config/boot_mesh_status_compute.h"
+#include "base/hex.h"
+#include "crypto/sha3.h"
+#include "json/json.h"
+#include "models/database.h"
+#include "models/mesh_machine_observation.h"
+#include "models/mesh_pairing.h"
+#include "platform/private_directory.h"
+#include "platform/time_compat.h"
+
+#include <stdio.h>
+#include <string.h>
+#define MSC_NOW INT64_C(2500)
+#define MSC_ID_A "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define MSC_ID_B "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+static const char msc_good_compute[] =
+    "{\"arch\":\"linux-x86_64\",\"cpu_cores\":32,\"load1_centi\":150,"
+    "\"spare_cores_centi\":2850,\"ram_total_mib\":64224,"
+    "\"ram_avail_mib\":80896,\"c23_ready\":true,"
+    "\"ai_drivers\":[\"opencode\",\"agy\"]}";
+/* A fixed advertisement every assertion can pin exactly. */
+static void msc_fill(struct mesh_status_compute *c)
+{
+    memset(c, 0, sizeof(*c));
+    snprintf(c->arch, sizeof(c->arch), "linux-x86_64");
+    c->cpu_cores = 32;
+    c->load1_centi = 150;
+    c->spare_cores_centi = 2850;
+    c->ram_total_mib = 64224;
+    c->ram_avail_mib = 80896;
+    c->c23_ready = true;
+    c->ai_count = 2;
+    snprintf(c->ai_drivers[0], sizeof(c->ai_drivers[0]), "opencode");
+    snprintf(c->ai_drivers[1], sizeof(c->ai_drivers[1]), "agy");
+}
+/* Identity base padded to `pad` bytes (caller owns the buffer), then the
+ * compute block appended; the caller reads the base back for compares. */
+static bool msc_capsule(const struct mesh_status_compute *c, char *base,
+                        size_t base_cap, size_t pad,
+                        uint8_t out[MESH_STATUS_CAPSULE_MAX + 1],
+                        size_t *len)
+{
+    int n = snprintf(base, base_cap,
+                     "{\"schema\":\"zcl.machine_mesh_identity.v1\","
+                     "\"machine\":\"m1\",\"pad\":\"%*s\"}", (int)pad, "");
+    if (n <= 0 || (size_t)n >= base_cap ||
+        !mesh_status_capsule_with_compute(base, (size_t)n, c, out, len))
+        return false;
+    out[*len] = '\0';
+    return true;
+}
+/* Signed-receipt observation fixture (same shape the wire tests use). */
+static bool msc_observation(const struct db_mesh_pairing *pairing,
+                            const char *capsule,
+                            struct db_mesh_machine_observation *out)
+{
+    uint8_t seed[32];
+    memset(seed, 0xb1, 32);
+    struct mesh_status_receipt_v1 receipt = {
+        .version = MESH_STATUS_PROTO_VERSION,
+        .flags = MESH_STATUS_PROTO_FLAGS_NONE,
+        .status = MESH_STATUS_RECEIPT_OK,
+        .connection_generation = 1,
+        .observed_unix = (uint64_t)(MSC_NOW - 5),
+        .expires_unix = (uint64_t)(MSC_NOW + 25),
+        .capsule_len = (uint16_t)strlen(capsule),
+    };
+    memset(receipt.request_id, 0xa1, 32);
+    memset(receipt.request_root, 0xa2, 32);
+    memcpy(receipt.network_genesis, pairing->network_genesis, 32);
+    memcpy(receipt.responder_master_pubkey, pairing->peer_master_pubkey, 32);
+    memcpy(receipt.responder_noise_static, pairing->peer_noise_pubkey, 32);
+    if (!zcl_hex_decode_lower(pairing->pairing_id, receipt.pairing_id, 32))
+        return false;
+    static const uint8_t k_pub[32] = {
+        0x47, 0x21, 0xb5, 0xb6, 0x32, 0x27, 0x2e, 0x65,
+        0xa6, 0x8d, 0xda, 0x7a, 0xc2, 0x5b, 0x41, 0x85,
+        0xf8, 0xb0, 0x19, 0x16, 0xdb, 0x18, 0x5c, 0x14,
+        0x28, 0x7d, 0xb9, 0x2e, 0x2b, 0x77, 0x0f, 0xae,
+    };
+    memcpy(receipt.responder_online_pubkey, k_pub, 32);
+    memset(receipt.transcript_hash, 0xa3, 32);
+    memcpy(receipt.capsule, capsule, receipt.capsule_len);
+    if (mesh_status_capsule_v1_root(receipt.capsule, receipt.capsule_len,
+                                    receipt.capsule_root) !=
+            MESH_STATUS_PROTO_OK ||
+        mesh_status_receipt_v1_sign(&receipt, seed) != MESH_STATUS_PROTO_OK)
+        return false;
+    memset(out, 0, sizeof(*out));
+    memcpy(out->pairing_id, pairing->pairing_id, sizeof(out->pairing_id));
+    if (mesh_status_receipt_v1_encode(&receipt, out->receipt_wire,
+                                      sizeof(out->receipt_wire),
+                                      &out->receipt_len) !=
+            MESH_STATUS_PROTO_OK ||
+        mesh_status_receipt_v1_root(&receipt, out->receipt_root) !=
+            MESH_STATUS_PROTO_OK)
+        return false;
+    out->status = receipt.status;
+    out->observed_unix = MSC_NOW - 5;
+    out->expires_unix = MSC_NOW + 25;
+    out->received_unix = MSC_NOW - 4;
+    return true;
+}
+/* One pairing row + one fresh observation carrying `capsule`, rendered. */
+static bool msc_render(const char *dir, const char *capsule,
+                       struct json_value *doc)
+{
+    struct node_db ndb;
+    struct db_mesh_pairing row = {
+        .auth_mode = MESH_PAIR_AUTH_OWNER_KEY,
+        .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+        .delegation_sequence = 1,
+        .paired_at = MSC_NOW - 100,
+        .expires_at = MSC_NOW + 2500,
+    };
+    struct db_mesh_machine_observation observation;
+    uint8_t noise[32], master[32];
+    char path[320];
+    memset(&ndb, 0, sizeof(ndb));
+    memset(noise, 0x22, 32);
+    memset(master, 0x51, 32);
+    sha3_256(noise, 32, row.network_genesis);
+    memcpy(row.peer_master_pubkey, master, 32);
+    memcpy(row.peer_noise_pubkey, noise, 32);
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    bool ok = node_db_open(&ndb, path) &&
+              mesh_pairing_id_derive(row.network_genesis, master, noise,
+                                     row.pairing_id) &&
+              db_mesh_pairing_insert(&ndb, &row) &&
+              msc_observation(&row, capsule, &observation) &&
+              db_mesh_machine_observation_save(&ndb, &observation);
+    if (ok)
+        boot_mesh_status_machines_test_render(&ndb, MSC_NOW, doc);
+    if (ndb.open)
+        node_db_close(&ndb);
+    return ok;
+}
+/* A canonical zcl.mesh.machines.v1 document: one Desk row carrying the
+ * given compute JSON (or none) and one Old-laptop row without it. */
+static size_t msc_cli_doc(const char *compute, char *out, size_t cap)
+{
+    int n = snprintf(out, cap,
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"ops.mesh.machines\","
+        "\"ok\":true,\"data_schema\":\"zcl.mesh.machines.v1\",\"data\":{"
+        "\"observed_at\":2000,\"total\":2,\"returned\":2,"
+        "\"truncated\":false,\"machines\":["
+        "{\"pairing_id\":\""MSC_ID_A"\",\"label\":\"Desk\","
+        "\"auth_mode\":\"owner_key\",\"pairing_state\":\"active\","
+        "\"observation_state\":\"unknown\"%s%s},"
+        "{\"pairing_id\":\""MSC_ID_B"\",\"label\":\"Old laptop\","
+        "\"auth_mode\":\"zid_chain\",\"pairing_state\":\"active\","
+        "\"observation_state\":\"unknown\"}]}}",
+        compute ? ",\"compute\":" : "", compute ? compute : "");
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+/* Pure ASCII, and every line within `width` display columns. */
+static bool msc_ascii_within(const char *out, size_t width)
+{
+    size_t cur = 0;
+    for (const unsigned char *p = (const unsigned char *)out; *p; p++) {
+        if (*p == '\n') {
+            if (cur > width)
+                return false;
+            cur = 0;
+            continue;
+        }
+        if (*p < 0x20 || *p > 0x7e)
+            return false;
+        cur++;
+    }
+    return cur <= width;
+}
+/* The full block at pad 0, then the shed boundary, then the refusal. */
+static int msc_case_capsule(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: capsule block carries and sheds the facts") {
+        struct mesh_status_compute c;
+        msc_fill(&c);
+        char base[MESH_STATUS_CAPSULE_MAX + 64];
+        uint8_t out[MESH_STATUS_CAPSULE_MAX + 1];
+        size_t len = 0;
+        ASSERT(msc_capsule(&c, base, sizeof(base), 0, out, &len));
+        struct json_value doc;
+        ASSERT(json_read(&doc, (const char *)out, len));
+        ASSERT_STR_EQ(json_get_str(json_get(&doc, "schema")),
+                      "zcl.machine_mesh_identity.v1");
+        const struct json_value *compute = json_get(&doc, "compute");
+        ASSERT(compute && compute->type == JSON_OBJ);
+        ASSERT_STR_EQ(json_get_str(json_get(compute, "arch")),
+                      "linux-x86_64");
+        ASSERT_EQ(json_get_int(json_get(compute, "cpu_cores")), 32);
+        ASSERT_EQ(json_get_int(json_get(compute, "spare_cores_centi")), 2850);
+        ASSERT_EQ(json_get_int(json_get(compute, "ram_avail_mib")), 80896);
+        ASSERT(json_get_bool(json_get(compute, "c23_ready")));
+        const struct json_value *ai = json_get(compute, "ai_drivers");
+        ASSERT_STR_EQ(json_get_str(json_at(ai, 1)), "agy");
+        ASSERT(!json_get_bool(json_get(compute, "ai_truncated")));
+        json_free(&doc);
+        /* Squeeze the identity toward the cap (the base stays within it):
+         * AI rows shed from the end with ai_truncated=true; once even zero
+         * rows do not fit, the capsule is the base byte for byte. */
+        bool saw_shed = false, saw_bare = false;
+        for (size_t pad = 3600; pad + 128 < MESH_STATUS_CAPSULE_MAX; pad++) {
+            ASSERT(msc_capsule(&c, base, sizeof(base), pad, out, &len));
+            ASSERT(len <= MESH_STATUS_CAPSULE_MAX);
+            ASSERT(json_read(&doc, (const char *)out, len));
+            compute = json_get(&doc, "compute");
+            ai = json_get(compute, "ai_drivers");
+            if (compute) {
+                bool shed = json_get_bool(json_get(compute, "ai_truncated"));
+                if (shed)
+                    saw_shed = true;
+                ASSERT(shed ? json_size(ai) <= 1u : json_size(ai) == 2u);
+            } else {
+                ASSERT(len == strlen(base) && memcmp(out, base, len) == 0);
+                saw_bare = true;
+            }
+            json_free(&doc);
+        }
+        ASSERT(saw_shed && saw_bare);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+static int msc_case_cache(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: TTL cache serves memory, expiry re-probes") {
+        struct mesh_status_compute forced, got;
+        msc_fill(&forced);
+        snprintf(forced.arch, sizeof(forced.arch), "zz-probe");
+        int64_t now = platform_time_monotonic_ms();
+        mesh_status_compute_cache_set(&forced, now);
+        mesh_status_compute_snapshot(&got);
+        ASSERT(memcmp(&got, &forced, sizeof(got)) == 0);
+        mesh_status_compute_cache_set(&forced, now - 6000);
+        mesh_status_compute_snapshot(&got);
+        ASSERT(memcmp(&got, &forced, sizeof(got)) != 0);
+        ASSERT(strcmp(got.arch, "zz-probe") != 0);
+        mesh_status_compute_cache_reset();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+static int msc_case_rpc(const char *good, const char *hostile,
+                        const char *absent, const char *nonobject)
+{
+    int failures = 0;
+    TEST("mesh status compute: machines rows project the allowlist only") {
+        static const char hostile_capsule[] =
+            "{\"schema\":\"zcl.machine_mesh_identity.v1\","
+            "\"compute\":{\"arch\":\"Bad Arch;;\",\"cpu_cores\":-5,"
+            "\"load1_centi\":\"x\",\"spare_cores_centi\":99999999999,"
+            "\"ram_total_mib\":99999999999,\"ram_avail_mib\":false,"
+            "\"c23_ready\":\"yes\",\"ai_drivers\":[\"ok\","
+            "\"Bad Driver\",\"curl\",\"wget\",\"ssh\",\"docker\","
+            "\"podman\",\"jq\",\"git\",\"extra\"]}}";
+        char good_capsule[256];
+        ASSERT(snprintf(good_capsule, sizeof(good_capsule),
+                        "{\"schema\":\"zcl.machine_mesh_identity.v1\","
+                        "\"compute\":%s}", msc_good_compute) > 0);
+        struct json_value doc;
+        json_init(&doc);
+        ASSERT(msc_render(good, good_capsule, &doc));
+        const struct json_value *machines = json_get(&doc, "machines");
+        const struct json_value *compute =
+            json_get(json_at(machines, 0), "compute");
+        ASSERT(compute && compute->type == JSON_OBJ);
+        ASSERT_STR_EQ(json_get_str(json_get(compute, "arch")),
+                      "linux-x86_64");
+        ASSERT_EQ(json_get_int(json_get(compute, "cpu_cores")), 32);
+        ASSERT(json_get_bool(json_get(compute, "c23_ready")));
+        const struct json_value *ai = json_get(compute, "ai_drivers");
+        ASSERT(ai && json_size(ai) == 2);
+        json_free(&doc);
+        json_init(&doc);
+        ASSERT(msc_render(hostile, hostile_capsule, &doc));
+        machines = json_get(&doc, "machines");
+        compute = json_get(json_at(machines, 0), "compute");
+        ASSERT(compute && compute->type == JSON_OBJ);
+        ASSERT(!json_get(compute, "arch") && !json_get(compute, "cpu_cores"));
+        ASSERT(!json_get(compute, "load1_centi") &&
+               !json_get(compute, "spare_cores_centi"));
+        ASSERT(!json_get(compute, "ram_total_mib") &&
+               !json_get(compute, "ram_avail_mib") &&
+               !json_get(compute, "c23_ready"));
+        ai = json_get(compute, "ai_drivers");
+        ASSERT(ai && json_size(ai) == 8);
+        ASSERT_STR_EQ(json_get_str(json_at(ai, 0)), "ok");
+        ASSERT_STR_EQ(json_get_str(json_at(ai, 7)), "git");
+        json_free(&doc);
+        /* A missing or non-object compute member adds none to its row. */
+        static const char *const bare[] = {"{}", "{\"compute\":\"nope\"}"};
+        for (size_t i = 0; i < 2; i++) {
+            json_init(&doc);
+            ASSERT(msc_render(i ? nonobject : absent, bare[i], &doc));
+            machines = json_get(&doc, "machines");
+            ASSERT(json_get(json_at(machines, 0), "compute") == NULL);
+            json_free(&doc);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+static int msc_rpc_run(void)
+{
+    char root[256], dir[4][320];
+    static const char *const leaf[4] = {"good", "hostile", "absent", "bare"};
+    test_make_tmpdir(root, sizeof(root), "mesh_status_compute", "rpc");
+    bool ready = true;
+    for (int i = 0; i < 4; i++) {
+        snprintf(dir[i], sizeof(dir[i]), "%s/%s", root, leaf[i]);
+        ready = ready && platform_private_directory_create(dir[i]);
+    }
+    int failures = 1;
+    if (ready)
+        failures = msc_case_rpc(dir[0], dir[1], dir[2], dir[3]);
+    test_rm_rf_recursive(root);
+    return failures;
+}
+static int msc_case_cli(void)
+{
+    static const char hostile_compute[] =
+        "{\"arch\":\"li\\u0001nux\",\"cpu_cores\":8,"
+        "\"spare_cores_centi\":750,\"ram_avail_mib\":300,"
+        "\"c23_ready\":true,\"ai_drivers\":[\"co\\u0001dex\"]}";
+    int failures = 0;
+    TEST("mesh status compute: machines card renders the compute line") {
+        char doc[1024], out[8192];
+        struct zcl_cli_render_env env = {0};
+        env.human = true;
+        env.max_rows = 8;
+        size_t doc_len = msc_cli_doc(msc_good_compute, doc, sizeof(doc));
+        ASSERT(doc_len > 0);
+        for (int width = 40; width <= 80; width += 40) {
+            env.width = width;
+            size_t n = zcl_cli_render_doc(doc, doc_len, "machines", &env,
+                                          out, sizeof(out));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, "32 cores") && strstr(out, "opencode, agy"));
+            ASSERT(msc_ascii_within(out, (size_t)width));
+        }
+        /* Wide enough to stay on one line: the full advertisement. */
+        env.width = 120;
+        ASSERT(zcl_cli_render_doc(doc, doc_len, "machines", &env, out,
+                                  sizeof(out)) > 0);
+        ASSERT(strstr(out, "  compute   32 cores (28.50 free), "
+                           "79 GiB RAM free, C23 ready, "
+                           "AI: opencode, agy") != NULL);
+        /* Exactly one machine advertised: the other carries no line. */
+        const char *line = strstr(out, "\n  compute");
+        ASSERT(line && strstr(line + 1, "\n  compute") == NULL &&
+               strstr(out, "Old laptop"));
+        /* Hostile text is sanitized to pure ASCII before printing. */
+        doc_len = msc_cli_doc(hostile_compute, doc, sizeof(doc));
+        ASSERT(doc_len > 0);
+        ASSERT(zcl_cli_render_doc(doc, doc_len, "machines", &env, out,
+                                  sizeof(out)) > 0);
+        ASSERT(strstr(out, "8 cores (7.50 free), 300 MiB RAM free") != NULL);
+        ASSERT(msc_ascii_within(out, 240));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+int test_mesh_status_compute(void)
+{
+    int failures = 0;
+    failures += msc_case_capsule();
+    failures += msc_case_cache();
+    failures += msc_rpc_run();
+    failures += msc_case_cli();
+    printf("=== mesh_status_compute: %d failures ===\n", failures);
+    return failures;
+}

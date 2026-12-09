@@ -9,6 +9,7 @@
 
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_route.h"
+#include "config/boot_mesh_status_compute.h"
 #include "boot_mesh_invite_private.h"
 #include "boot_mesh_status_internal.h"
 
@@ -921,9 +922,24 @@ static bool mesh_render_capsule(uint8_t out[MESH_STATUS_CAPSULE_MAX],
         LOG_ERROR("net.mesh_status", "capsule serialization truncated");
         return false;
     }
-    /* Opt-in plugins block (-meshstatusplugins): off is exactly the identity
-     * render; on copies a cached snapshot, never touching the store here. */
-    mesh_status_capsule_finish(buffer, needed, out, out_len);
+    /* Live compute advertisement: the TTL-cached snapshot (a probe at most
+     * once per 5 s, never a fresh one per receipt) rides inside this same
+     * capsule, so a paired peer reads cores/RAM/C23/AI facts with exactly
+     * the receipt's signature and freshness. Shed first: when the byte
+     * budget is tight the compute block yields -- here, and again in
+     * capsule_finish -- never the identity/chain/sync facts. */
+    struct mesh_status_compute compute;
+    mesh_status_compute_snapshot(&compute);
+    uint8_t with_compute[MESH_STATUS_CAPSULE_MAX];
+    size_t with_compute_len = 0;
+    if (!mesh_status_capsule_with_compute(buffer, needed, &compute,
+                                          with_compute, &with_compute_len))
+        return false;
+    /* Opt-in plugins block (-meshstatusplugins): off is exactly the
+     * identity render; on copies a cached snapshot, never touching the
+     * store here. */
+    mesh_status_capsule_finish((const char *)with_compute,
+                               with_compute_len, out, out_len);
     return true;
 }
 

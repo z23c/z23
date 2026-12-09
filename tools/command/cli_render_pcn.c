@@ -1478,6 +1478,86 @@ static void pcn_machine_facts(char *out, size_t cap,
     }
 }
 
+/* Append one compute fact (comma-separated) to the line under construction. */
+static void pcn_compute_fact(char *out, size_t cap, const char *fact)
+{
+    size_t used = strlen(out);
+    if (fact[0])
+        (void)snprintf(out + used, cap - used, "%s%s",
+                       used ? ", " : "", fact);
+}
+
+/* Sanitized AI driver names, comma-separated; 0 when there are none. */
+static size_t pcn_compute_ai(const struct json_value *compute, char *out,
+                             size_t cap)
+{
+    const struct json_value *drivers = json_get(compute, "ai_drivers");
+    if (!drivers || drivers->type != JSON_ARR || cap == 0)
+        return 0;
+    out[0] = '\0';
+    size_t used = 0, shown = 0;
+    for (size_t i = 0; i < json_size(drivers) && shown < 8; i++) {
+        const struct json_value *entry = json_at(drivers, i);
+        const char *text = entry && entry->type == JSON_STR
+                               ? json_get_str(entry) : NULL;
+        char clean[PCN_CELL_CAP];
+        pcn_clean(clean, sizeof(clean), text);
+        if (!clean[0])
+            continue;
+        int n = snprintf(out + used, cap - used, "%s%s",
+                         shown ? ", " : "", clean);
+        if (n < 0 || (size_t)n >= cap - used)
+            break;
+        used += (size_t)n;
+        shown++;
+    }
+    return shown ? used : 0;
+}
+
+/* One machine's advertised compute summary: a concise pure-ASCII line
+ * ("32 cores (28.5 free), 79 GiB RAM free, C23 ready, AI: opencode"), a
+ * fact at a time, omitted entirely when the row carries no compute member
+ * or nothing renderable. Untrusted text is sanitized before printing. */
+static void pcn_machine_compute(struct pcn_buf *b, size_t width,
+                                const struct json_value *row)
+{
+    const struct json_value *compute = json_get(row, "compute");
+    if (!compute || compute->type != JSON_OBJ)
+        return;
+    char facts[384], fact[192], ai[192];
+    facts[0] = '\0';
+    int64_t cores = 0, spare = 0, ram = 0;
+    if (pcn_int(compute, "cpu_cores", &cores) && cores > 0) {
+        if (pcn_int(compute, "spare_cores_centi", &spare) && spare >= 0) {
+            char number[48];
+            pcn_centi(number, sizeof(number), spare);
+            (void)snprintf(fact, sizeof(fact), "%lld cores (%s free)",
+                           (long long)cores, number);
+        } else {
+            (void)snprintf(fact, sizeof(fact), "%lld cores",
+                           (long long)cores);
+        }
+        pcn_compute_fact(facts, sizeof(facts), fact);
+    }
+    if (pcn_int(compute, "ram_avail_mib", &ram) && ram > 0) {
+        if (ram >= 1024)
+            (void)snprintf(fact, sizeof(fact), "%lld GiB RAM free",
+                           (long long)((ram + 512) / 1024));
+        else
+            (void)snprintf(fact, sizeof(fact), "%lld MiB RAM free",
+                           (long long)ram);
+        pcn_compute_fact(facts, sizeof(facts), fact);
+    }
+    if (json_get_bool(json_get(compute, "c23_ready")))
+        pcn_compute_fact(facts, sizeof(facts), "C23 ready");
+    if (pcn_compute_ai(compute, ai, sizeof(ai)) > 0) {
+        (void)snprintf(fact, sizeof(fact), "AI: %s", ai);
+        pcn_compute_fact(facts, sizeof(facts), fact);
+    }
+    if (facts[0])
+        pcn_doctor_wrap(b, "  compute   ", "            ", facts, width);
+}
+
 static bool pcn_machine_row(struct pcn_buf *b, size_t width, size_t index,
                             const struct json_value *data,
                             const struct json_value *row)
@@ -1500,6 +1580,7 @@ static bool pcn_machine_row(struct pcn_buf *b, size_t width, size_t index,
     pcn_machine_facts(facts, sizeof(facts), row);
     if (facts[0])
         pcn_doctor_wrap(b, "   ", "   ", facts, width);
+    pcn_machine_compute(b, width, row);
     return !b->overflow;
 }
 

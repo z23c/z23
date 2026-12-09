@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_mesh_status_compute.c", CAP_NONE, "Pure in-memory capsule/projection/render contract tests over fabricated snapshots and canonical JSON documents plus an isolated datadir-backed node.db fixture; no network, wallet or peer state is touched")

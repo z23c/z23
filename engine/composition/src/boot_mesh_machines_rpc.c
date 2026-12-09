@@ -15,6 +15,7 @@
  * Fingerprints only — no raw public key crosses the surface. */
 
 #include "config/boot_mesh_machines.h"
+#include "config/boot_mesh_status_compute.h"
 #include "boot_rpc_json_helpers.h"
 
 #include "config/runtime.h"
@@ -112,6 +113,111 @@ static void mesh_machine_capsule_facts(struct json_value *item,
         json_push_kv_str(item, "tor_state", state);
 }
 
+/* A projected compute token (arch, AI driver name): non-empty, short, and
+ * restricted to the producer's clean vocabulary. Anything else is dropped. */
+static bool mesh_machine_compute_token(const char *text, size_t max)
+{
+    size_t length = text ? strlen(text) : 0;
+    if (length == 0 || length > max)
+        return false;
+    for (size_t i = 0; i < length; i++) {
+        char c = text[i];
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+            c != '_' && c != '-' && c != '.')
+            return false;
+    }
+    return true;
+}
+
+/* One bounded non-negative integer, copied only when present, typed and
+ * inside the allowlisted ceiling. */
+static bool mesh_machine_compute_int(const struct json_value *compute,
+                                     const char *key, int64_t bound,
+                                     struct json_value *clean)
+{
+    const struct json_value *value = json_get(compute, key);
+    if (!value || value->type != JSON_INT)
+        return true; /* absent is not malformed */
+    int64_t number = json_get_int(value);
+    if (number < 0 || number > bound)
+        return true; /* out-of-range fact is dropped, not clamped */
+    return json_push_kv_int(clean, key, number);
+}
+
+static bool mesh_machine_compute_scalars(const struct json_value *compute,
+                                         struct json_value *clean)
+{
+    bool ok = true;
+    const struct json_value *arch = json_get(compute, "arch");
+    const char *text = arch && arch->type == JSON_STR
+                           ? json_get_str(arch) : NULL;
+    if (mesh_machine_compute_token(text, MESH_STATUS_COMPUTE_ARCH_LEN))
+        ok = json_push_kv_str(clean, "arch", text);
+    ok = ok && mesh_machine_compute_int(compute, "cpu_cores", 10240, clean) &&
+         mesh_machine_compute_int(compute, "load1_centi", 10000000, clean) &&
+         mesh_machine_compute_int(compute, "spare_cores_centi",
+                                  10000000, clean) &&
+         mesh_machine_compute_int(compute, "ram_total_mib",
+                                  16 * 1024 * 1024, clean) &&
+         mesh_machine_compute_int(compute, "ram_avail_mib",
+                                  16 * 1024 * 1024, clean);
+    const struct json_value *c23 = json_get(compute, "c23_ready");
+    if (ok && c23 && c23->type == JSON_BOOL)
+        ok = json_push_kv_bool(clean, "c23_ready", json_get_bool(c23));
+    return ok;
+}
+
+/* Bounded, token-clean AI driver names; malformed entries are dropped and
+ * the list stops at the allowlisted cap. */
+static bool mesh_machine_compute_ai(const struct json_value *compute,
+                                    struct json_value *clean)
+{
+    const struct json_value *drivers = json_get(compute, "ai_drivers");
+    if (!drivers || drivers->type != JSON_ARR)
+        return true; /* absent is not malformed */
+    struct json_value list;
+    json_init(&list);
+    json_set_array(&list);
+    bool ok = true;
+    size_t taken = 0;
+    for (size_t i = 0; ok && i < json_size(drivers); i++) {
+        const struct json_value *entry = json_at(drivers, i);
+        const char *text = entry && entry->type == JSON_STR
+                               ? json_get_str(entry) : NULL;
+        if (!mesh_machine_compute_token(text, MESH_STATUS_COMPUTE_AI_LEN))
+            continue;
+        if (++taken > MESH_STATUS_COMPUTE_AI_MAX)
+            break;
+        struct json_value row;
+        json_init(&row);
+        json_set_str(&row, text);
+        ok = json_push_back(&list, &row);
+        json_free(&row);
+    }
+    ok = ok && json_push_kv(clean, "ai_drivers", &list);
+    json_free(&list);
+    return ok;
+}
+
+/* Project the peer's advertised compute summary, allowlisted and sanitized,
+ * as one "compute" member of the row. Untrusted or malformed fields are
+ * dropped individually; a block with nothing left to say adds no member. */
+static void mesh_machine_compute_json(struct json_value *item,
+                                      const struct json_value *capsule)
+{
+    const struct json_value *compute = json_get(capsule, "compute");
+    if (!compute || compute->type != JSON_OBJ)
+        return;
+    struct json_value clean;
+    json_init(&clean);
+    json_set_object(&clean);
+    bool ok = mesh_machine_compute_scalars(compute, &clean) &&
+              mesh_machine_compute_ai(compute, &clean);
+    if (ok && json_size(&clean) > 0)
+        (void)json_push_kv(item, "compute", &clean);
+    json_free(&clean);
+}
+
 /* Project allowlisted status facts and the peer's mind row from the stored
  * receipt. Tip height, peer count and Tor state are copied only when present
  * and typed; this helper never projects an address or raw key bytes.
@@ -141,6 +247,7 @@ static void mesh_machine_mind_json(
         return;
     }
     mesh_machine_capsule_facts(item, &capsule);
+    mesh_machine_compute_json(item, &capsule);
     struct zcl_mind_peer peer;
     if (zcl_mind_capsule_parse(&capsule, &peer)) {
         json_push_kv_str(item, "mind_index_root", peer.index_root);
