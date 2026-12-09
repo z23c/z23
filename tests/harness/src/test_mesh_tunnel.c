@@ -1569,7 +1569,8 @@ _test_next:
 
 int test_mesh_tunnel(void)
 {
-    int failures = tunnel_allow_text_cases();
+    extern int mesh_tunnel_schema_cases(void);
+    int failures = tunnel_allow_text_cases() + mesh_tunnel_schema_cases();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_tunnel", "loopback");
     struct mesh_term_fixture f;

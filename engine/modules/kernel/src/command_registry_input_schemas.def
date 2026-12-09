@@ -65,6 +65,20 @@
     { "dev.fleet.job", \
       ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 230), \
                    "bounded wait for the job in seconds") }, \
+    /* dev.fleet.tunnel.{open,close,allow,deny}: TCP port and tunnel id
+     * inputs as integers; bounds match native_dev_fleet_tunnel.c. */ \
+    { "dev.fleet.tunnel.open", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(remote_port, 1, 65535), \
+                   "target loopback TCP port on the paired peer (1..65535)") }, \
+    { "dev.fleet.tunnel.open", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(local_port, 0, 65535), \
+                   "local 127.0.0.1 listen port (0 picks an ephemeral port)") }, \
+    { "dev.fleet.tunnel.close", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(tunnel_id, 1, INT64_MAX), \
+                   "positive tunnel identifier returned by open or list") }, \
+    { "dev.fleet.tunnel.allow,dev.fleet.tunnel.deny", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(port, 1, 65535), \
+                   "loopback TCP port to allow or deny (1..65535)") }, \
     /* dev.fleet.fanout: LPT fanout workload inputs and public-node floor. */ \
     { "dev.fleet.fanout", \
       ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
