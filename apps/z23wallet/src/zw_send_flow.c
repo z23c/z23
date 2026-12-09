@@ -335,12 +335,12 @@ static const struct humane_rule k_humane[] = {
       "spent, because paying with them would destroy the tokens. Use other coins, or send the tokens with a "
       "token-aware wallet." },
     { "coinbase\0must be sent to a single z\0to a zaddr\0shielding coinbase\0",
-      "Mined (coinbase) ZCL must be sent to exactly one shielded (z) address at a time. Send it to a single "
+      "Mined (coinbase) coins must be sent to exactly one shielded (z) address at a time. Send it to a single "
       "z-address first, then spend normally." },
     { send_confirmed_errors,
       "These coins aren't confirmed yet. Wait a few minutes for the network to confirm them, then try again." },
     { send_funds_errors,
-      "You don't have enough confirmed ZCL to cover this amount plus the network fee. Wait for recent deposits to "
+      "You don't have enough confirmed funds to cover this amount plus the network fee. Wait for recent deposits to "
       "confirm, or send a smaller amount." },
     { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0"
       "witness\0reconcil\0chain tip\0",

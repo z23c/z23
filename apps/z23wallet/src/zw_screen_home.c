@@ -258,7 +258,7 @@ static void banner_text(const struct zw_model *m, const struct sync_view *v, cha
                  v->h, behind ? " " MID " " : "",
                  behind ? v->age : "", behind ? " behind" : "");
         break;
-    case ZW_SYNC_FINDING: snprintf(t, cap, "Syncing blockchain " DASH " finding the latest blocks" ELLIPSIS); break;
+    case ZW_SYNC_FINDING: zw_copy(t, cap, "Syncing blockchain " DASH " finding the latest blocks" ELLIPSIS); break;
     case ZW_SYNC_STALE:
         snprintf(t, cap, "Waiting for new blocks\nLast block %s ago " DASH " if this stays, check your "
                  "computer's date and time", v->age);
@@ -268,7 +268,7 @@ static void banner_text(const struct zw_model *m, const struct sync_view *v, cha
         snprintf(t, cap, "Your computer's date or time looks wrong\nWallet is up to date at block %s, but block "
                  "times look off. Please correct the clock in your system settings.", v->h);
         break;
-    default: snprintf(t, cap, "Connecting to your ZClassic node" ELLIPSIS); break;
+    default: zw_copy(t, cap, "Connecting to your ZClassic node" ELLIPSIS); break;
     }
 }
 

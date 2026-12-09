@@ -295,7 +295,7 @@ static void sv_flow(void)
     CHECK("an unkeyed send the node forgot is 'lost', with a next step", v.state == ZW_FLOW_LOST &&
           strstr(v.text, "Check your transactions before sending again"));
     CHECK("humane errors: insufficient, locked, coinbase", strstr(zw_flow_humane("Insufficient funds"), "enough "
-          "confirmed ZCL") && strstr(zw_flow_humane("Error: Please enter the wallet passphrase with "
+          "confirmed funds") && strstr(zw_flow_humane("Error: Please enter the wallet passphrase with "
           "walletpassphrase first."), "locked") && strstr(zw_flow_humane("Coinbase funds can only be sent to a zaddr"),
           "Mined (coinbase)"));
     CHECK("the usage text after an unanswered keyed call is not 'the node does not take the key'",
@@ -582,7 +582,7 @@ static void sv_runner_cases(void)
           st.phase == ZW_SP_UNKNOWN && !strcmp(st.txid, TX) && !strcmp(st.text, zw_flow_z23_unknown_text()) &&
           c.sends == 1);
     done = runner_case("send_insufficient", true, &st, &c);
-    CHECK("insufficient funds: the humane text", done && strstr(st.raw, "Insufficient shielded funds") && strstr(zw_flow_humane(st.text), "enough confirmed ZCL"));
+    CHECK("insufficient funds: the humane text", done && strstr(st.raw, "Insufficient shielded funds") && strstr(zw_flow_humane(st.text), "enough confirmed funds"));
     done = runner_case("send_success", true, &st, &c);
     CHECK("the operation id is reported", done && !strcmp(st.opid, OPID));
     done = runner_case("send_op_failed", true, &st, &c);
@@ -2502,6 +2502,23 @@ static void page_custom_fees(void)
     page_down(&p);
 }
 
+static void sv_ux23_spendable_and_fee(void)
+{
+    struct zw_model m = { .have_wallet = true, .wallet = { .known = true, .spendable = 0, .pending_blocks = 2 } };
+    struct zw_bal_row zr = { .kind = ZW_ADDR_SAPLING, .zat = 599999900, .confirmed_zat = 599999900 };
+    struct zw_bal_row tr = { .kind = ZW_ADDR_PUBLIC, .zat = 599999900, .confirmed_zat = 599999900 };
+    CHECK("Z23 shielded row spendable is capped by walletsummary.spendable while public rows stay unchanged",
+          zw_row_spendable(&m, &zr) == 0 && zw_row_spendable(&m, &tr) == 599999900);
+    struct zw_send_plan p;
+    plan1(&p, Z0, T1, "5.999999", NULL);
+    p.fee = 100;
+    struct zw_funds f = { .known = true, .displayed = 599999900, .confirmed = 599999900 };
+    char err[400];
+    bool exact_hint = !zw_send_validate(&p, &f, false, true, NULL, err, sizeof(err)) &&
+                      strstr(err, "Click Send all to subtract the fee.") != NULL;
+    CHECK("entering exact full balance hints to click Send all to subtract the fee", exact_hint);
+}
+
 int test_z23wallet_send(void)
 {
     printf("\n=== z23wallet_send ===\n");
@@ -2516,6 +2533,7 @@ int test_z23wallet_send(void)
     sv_flow();
     sv_flow_unknown();
     sv_flow_humane();
+    sv_ux23_spendable_and_fee();
     sv_flow_check();
     sv_store();
     sv_allowlist();

@@ -281,6 +281,8 @@ void zw_view_cache_load(const char *dir, struct zw_model *m, char last[ZW_VIEW_C
 void zw_view_cache_save(const char *dir, const struct zw_model *m, char last[ZW_VIEW_CACHE_CAP]);
 bool zw_send_set_custom_fees(struct zw_send *s, bool enabled);
 int64_t zw_send_default_fee(const struct zw_model *m);
+const struct zw_bal_row *zw_send_bal_row(const struct zw_model *m, const char *addr);
+int64_t zw_row_spendable(const struct zw_model *m, const struct zw_bal_row *r);
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui);
 void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env);
 /* The node a payment goes through: profile, chain and data folder (or port). */

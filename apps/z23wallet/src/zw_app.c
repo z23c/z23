@@ -996,6 +996,7 @@ static void send_apply(struct app *a, const struct zw_send_out *out)
         a->need_wallet = true;
         enqueue(a, ZW_Q_WALLET);
         enqueue(a, ZW_Q_BALANCES);
+        zw_q_activity_force();
     }
     if (out->dirty && !a->model.wallet.locked && zw_send_locked_dialog(a)) zw_lock_refresh(a);
     if (out->quit) a->running = false; /* "Close anyway" */

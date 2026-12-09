@@ -332,7 +332,14 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
     amount_row(t, "sc_total", "Total", amt, GS_AMOUNT);
 }
 
-static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
+static bool has_t_change(const struct zw_model *m, const struct zw_send_plan *p, int64_t sum)
+{
+    if (p->from[0] != 't') return false;
+    const struct zw_bal_row *r = zw_send_bal_row(m, p->from);
+    return !r || r->confirmed_zat > sum + p->fee;
+}
+
+static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m, int64_t sum)
 {
     if (s->pending.fee != zw_send_default_fee(m)) {
         zw_text_wrap(t, "sc_fee_privacy", GS_WARN_TEXT, "Transaction fees are public. A custom fee can make this payment easier to identify.");
@@ -355,9 +362,9 @@ static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const 
         zw_text_wrap(t, "sc_public", GS_AMBER_TEXT, "This transaction is PUBLIC: the amount and recipient will be "
                  "permanently visible to everyone on the blockchain.");
     }
-    if (s->pending.from[0] == 't') { /* beta13 shields such change by default; this version does not yet */
-        zw_text_wrap(t, "sc_change", GS_AMBER_TEXT, "Any change from this transparent address goes back to a PUBLIC "
-                 "transparent address: automatic shielding of change is not in this version yet.");
+    if (has_t_change(m, &s->pending, sum)) { /* beta13 shields such change by default; this version does not yet */
+        zw_text_wrap(t, "sc_change", GS_AMBER_TEXT,
+                     "Any change from this transparent address returns to a PUBLIC transparent address.");
     }
     if (s->pending_look[0]) {
         zw_text_wrap(t, "sc_look", GS_WARN_TEXT, s->pending_look);
@@ -368,7 +375,7 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
 {
     static const char *const badges[4] = { "PRIVATE  z \xE2\x86\x92 z", "SHIELDING  t \xE2\x86\x92 z",
                                            "DE-SHIELD  z \xE2\x86\x92 t", "PUBLIC  t \xE2\x86\x92 t" };
-    static const enum gui_style tones[4] = { GS_BADGE_PRIVATE, GS_DIALOG, GS_BADGE_DANGER, GS_BADGE_PUBLIC };
+    static const enum gui_style tones[4] = { GS_BADGE_PRIVATE, GS_BADGE_PRIVATE, GS_BADGE_DANGER, GS_BADGE_PUBLIC };
     char from[2 * ZW_ADDR_MAX], amount[64], send[96];
     int64_t sum = 0;
     zw_send_amounts(&s->pending, &sum);
@@ -381,13 +388,16 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
     gui_text(t, "sc_from_addr", GS_BODY, from);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     zw_group_end(t, 12, 8);
-    char to[64] = "To";
-    if (s->pending.n > 1)
-        snprintf(to, sizeof(to), "To - recipient %u of %zu", (unsigned)s->review_recipient + 1, s->pending.n);
+    const char *to = "To";
+    char to_buf[48];
+    if (s->pending.n > 1) {
+        snprintf(to_buf, sizeof(to_buf), "To - recipient %u of %zu", (unsigned)s->review_recipient + 1, s->pending.n);
+        to = to_buf;
+    }
     zw_group_begin(t, "sc_tobox", to, 12, 12, false);
     confirm_rows(t, s, m);
     zw_group_end(t, 12, 8);
-    confirm_warnings(t, s, m);
+    confirm_warnings(t, s, m, sum);
     bool next = (size_t)s->review_recipient + 1 < s->pending.n;
     const struct gui_dialog_button b[3] = {
         { "sc_cancel", "Cancel", "send.close", GS_BUTTON_SECONDARY, true, false },
@@ -484,7 +494,7 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
         { "se_ok", "OK", "send.close", GS_BUTTON_PRIMARY, true, false },
         { "se_unlock", zw_unlock_label, zw_unlock_action, GS_BUTTON_SECONDARY, false, false },
     };
-    const struct gui_dialog_button ack[2] = {
+    static const struct gui_dialog_button ack[2] = {
         { "sd_yes", "Yes", "send.deshield.yes", GS_BUTTON_DANGER, false, false },
         { "sd_no", "No", "send.close", GS_BUTTON_SECONDARY, true, false },
     };
@@ -502,7 +512,7 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
     case ZW_DLG_URI: {
         gui_dialog_open(t, "s_uri", "Paste ZClassic URI", "send.close.uri", 560);
         gui_input(t, "s_uri_edit", GUI_IN_TEXT, "", "zclassic:address?amount=1", ZW_URI_INPUT_CAP);
-        const struct gui_dialog_button buttons[] = {
+        static const struct gui_dialog_button buttons[] = {
             { "su_cancel", "Cancel", "send.close.uri", GS_BUTTON_SECONDARY, false, false },
             { "su_apply", "Open in Send", "send.uri.apply", GS_BUTTON_PRIMARY, true, false }
         };

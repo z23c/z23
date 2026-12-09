@@ -232,12 +232,12 @@ bool zw_pending_save(const struct zw_pending *p, const char *path)
     make_parents(path);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = open_private_new(tmp);
-    if (!f) { zw_log("send: cannot write the pending-payment record (errno %d)", errno); return false; }
+    if (!f) { zw_log("send: record write failed (errno %d)", errno); return false; }
     write_record(f, p);
     bool ok = !ferror(f) && fflush(f) == 0 && sync_file(f);
     ok = fclose(f) == 0 && ok;
     ok = ok && replace_file(tmp, path);
-    if (!ok) { remove_file(tmp); zw_log("send: cannot save the pending-payment record"); }
+    if (!ok) { remove_file(tmp); zw_log("send: record save failed"); }
     return ok;
 }
 
@@ -378,13 +378,13 @@ bool zw_pending_load(struct zw_pending *p, const char *path)
     if (!ok) {
         memset(p, 0, sizeof(*p));
         zw_copy(p->reason, sizeof(p->reason), k_unreadable);
-        zw_log("send: the pending-payment record could not be read; showing it as of unknown outcome");
+        zw_log("send: unreadable record; treating as unknown");
     }
     p->active = true;
     p->finished = true; /* whatever ran it has stopped */
     if (!p->reason[0])
-        snprintf(p->reason, sizeof(p->reason), "The wallet closed before it knew what happened to this payment. "
-                 "It may have been sent: check your transactions before sending again.");
+        zw_copy(p->reason, sizeof(p->reason), "The wallet closed before it knew what happened to this payment. "
+                "It may have been sent: check your transactions before sending again.");
     return true;
 }
 
@@ -668,5 +668,5 @@ void zw_send_open_store(struct zw_send *s, const char *dir)
     zw_copy(s->store_dir, sizeof(s->store_dir), dir);
     s->store_open = true;
     s->form.explicit_fee = read_custom_fees(s);
-    if (!dir[0]) zw_log("send: no home folder is known, so the wallet cannot record payments and will not send");
+    if (!dir[0]) zw_log("send: no state dir; sending disabled");
 }

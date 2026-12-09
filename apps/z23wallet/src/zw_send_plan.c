@@ -359,9 +359,10 @@ static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *er
 }
 
 /* The three-way guard of doSendTxValidations, in integer zatoshi. */
-static bool funds_error(int64_t total, const struct zw_funds *f, bool testnet, char *err, size_t cap)
+static bool funds_error(int64_t sum, int64_t fee, const struct zw_funds *f, bool testnet, char *err, size_t cap)
 {
     char a[48], b[48];
+    int64_t total = sum + fee;
     if (f->confirmed >= total) return false;
     if (f->displayed >= total) {
         zw_money(total > f->confirmed ? total - f->confirmed : 0, testnet, a, sizeof(a));
@@ -372,7 +373,7 @@ static bool funds_error(int64_t total, const struct zw_funds *f, bool testnet, c
     zw_money(total, testnet, a, sizeof(a));
     zw_money(f->displayed, testnet, b, sizeof(b));
     snprintf(err, cap, "Not enough funds. You're trying to send %s (including the fee), but this address only "
-             "holds %s.", a, b);
+             "holds %s.%s", a, b, sum <= f->displayed ? " Click Send all to subtract the fee." : "");
     return true;
 }
 
@@ -394,7 +395,7 @@ bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bo
     for (size_t i = 0; i < p->n; i++)
         if (recipient_error(&p->to[i], chain, err, cap)) return false;
     int64_t sum = 0;
-    if (!syncing && f && f->known && zw_send_amounts(p, &sum) && funds_error(sum + p->fee, f, testnet, err, cap))
+    if (!syncing && f && f->known && zw_send_amounts(p, &sum) && funds_error(sum, p->fee, f, testnet, err, cap))
         return false;
     err[0] = 0;
     return true;

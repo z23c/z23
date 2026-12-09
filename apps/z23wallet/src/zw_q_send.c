@@ -112,7 +112,7 @@ static void fail(struct zw_sender *s, const char *text)
 /* The payment may have been sent: the page must not offer it again. */
 static void unknown(struct zw_sender *s, const char *txid, const char *text, const char *raw)
 {
-    zw_log("send: outcome unknown; the wallet will not send it again");
+    zw_log("send: outcome unknown");
     publish(s, ZW_SP_UNKNOWN, NULL, txid, text, raw ? raw : text);
 }
 
@@ -174,7 +174,7 @@ static bool on_error(struct zw_sender *s, enum zw_err err, const struct zw_rpc_e
         }
         return false;
     case ZW_CALL_KEY_UNSUPPORTED: /* first call only (zw_flow_classify) */
-        zw_log("send: the node does not take a send key; sending without one");
+        zw_log("send: unkeyed fallback");
         *keyed = false;
         set_keyed(s, false);
         return true;
@@ -183,7 +183,7 @@ static bool on_error(struct zw_sender *s, enum zw_err err, const struct zw_rpc_e
     }
     if (!*keyed) { unknown(s, NULL, zw_flow_old_node_text(), NULL); return false; }
     if (attempts >= ZW_SEND_MAX_ATTEMPTS) { unknown(s, NULL, zw_flow_gave_up_text(), NULL); return false; }
-    zw_log("send: no answer from the node (attempt %d); asking again with the same key", attempts);
+    zw_log("send: retry attempt %d", attempts);
     publish(s, ZW_SP_PROGRESS, NULL, NULL, ZW_TXT_UNKNOWN, NULL);
     return wait_ms(s, zw_flow_retry_delay_ms(attempts, g_timing.retry_base_ms));
 }
@@ -293,7 +293,7 @@ static bool poll_once(struct zw_sender *s, const char *opid, bool keyed, bool *w
         return true;
     }
     if (v.state == ZW_FLOW_SENT) {
-        zw_log("send: the operation finished and the transaction was sent");
+        zw_log("send: operation sent");
         publish(s, ZW_SP_SENT, NULL, v.txid, "", NULL);
     } else if (v.state == ZW_FLOW_FAILED || v.state == ZW_FLOW_EXPIRED) {
         fail(s, v.text);

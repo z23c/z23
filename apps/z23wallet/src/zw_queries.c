@@ -172,9 +172,9 @@ static bool parse_legacy_total(const struct json_value *r, struct zw_wallet *w)
     w->legacy = true;
     w->current = true;
     w->scanned = -1;
-    snprintf(w->reason, sizeof(w->reason),
-             "Sending through zclassicd isn't supported here. Use the ZClassic wallet, "
-             "or connect to a Z23 node.");
+    zw_copy(w->reason, sizeof(w->reason),
+            "Sending through zclassicd isn't supported here. Use the ZClassic wallet, "
+            "or connect to a Z23 node.");
     return true;
 }
 

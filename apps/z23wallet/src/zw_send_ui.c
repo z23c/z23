@@ -58,9 +58,9 @@ static void leave_node(struct zw_send *s)
 static void hold_node(struct zw_send *s)
 {
     if (s->held_note[0]) return;
-    snprintf(s->held_note, sizeof(s->held_note), "The wallet is now connected to another node. The payment being "
-             "sent stays with the node it went through, and this page moves to the new node once that payment "
-             "has finished.");
+    zw_copy(s->held_note, sizeof(s->held_note), "The wallet is now connected to another node. The payment being "
+            "sent stays with the node it went through, and this page moves to the new node once that payment "
+            "has finished.");
     zw_log("send: node changed mid-send; record stays bound to its node");
 }
 
@@ -77,8 +77,8 @@ static void lock_node(struct zw_send *s)
 static bool can_leave_node(struct zw_send *s)
 {
     if (s->pending_save_failed && s->pend.active) {
-        snprintf(s->held_note, sizeof(s->held_note), "Copy the payment identifiers before changing nodes. "
-                 "The latest payment record could not be saved.");
+        zw_copy(s->held_note, sizeof(s->held_note), "Copy the payment identifiers before changing nodes. "
+                "The latest payment record could not be saved.");
         if (!zw_pending_save(&s->pend, s->store)) return false;
         s->pending_save_failed = false;
     }
@@ -137,19 +137,28 @@ void zw_send_prefill_from(struct zw_send *s, const char *addr)
 
 /* ---- model facts ---- */
 
-static const struct zw_bal_row *row_of(const struct zw_model *m, const char *addr)
+const struct zw_bal_row *zw_send_bal_row(const struct zw_model *m, const char *addr)
 {
     for (size_t i = 0; m->bal && i < m->bal->n; i++)
         if (!strcmp(m->bal->rows[i].addr, addr)) return &m->bal->rows[i];
     return NULL;
 }
 
+int64_t zw_row_spendable(const struct zw_model *m, const struct zw_bal_row *r)
+{
+    if (!r) return 0;
+    int64_t spend = r->confirmed_zat;
+    if (r->kind != ZW_ADDR_PUBLIC && m && !m->wallet.legacy && m->have_wallet &&
+        m->wallet.known && spend > m->wallet.spendable)
+        spend = m->wallet.spendable;
+    return spend;
+}
+
 /* spendableOrFallback: the confirmed spendable part once the unspent lists
- * are loaded, else the displayed total. */
+ * are loaded, capped by Z23 walletsummary.spendable for shielded rows. */
 static int64_t spendable_of(const struct zw_model *m, const char *addr)
 {
-    const struct zw_bal_row *r = row_of(m, addr);
-    return r ? r->confirmed_zat : 0;
+    return zw_row_spendable(m, zw_send_bal_row(m, addr));
 }
 
 /* setDefaultPayFrom: the z-address with the most, else the t-address with the most. */
@@ -226,13 +235,17 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
 
 static void view_avail(const struct zw_send *s, const struct zw_model *m, struct zw_send_view *v)
 {
-    const struct zw_bal_row *r = row_of(m, s->form.from);
-    int64_t spend = r ? r->confirmed_zat : 0, pending = r ? r->zat - r->confirmed_zat : 0;
+    const struct zw_bal_row *r = zw_send_bal_row(m, s->form.from);
+    int64_t spend = zw_row_spendable(m, r), pending = r ? r->zat - spend : 0;
     char a[48], p[48];
     zw_amount_format_net(spend, a, sizeof(a), zw_test_coin_units(m));
     if (pending > 0) {
         zw_amount_format_net(pending, p, sizeof(p), zw_test_coin_units(m));
-        snprintf(v->avail, sizeof(v->avail), "%s (+%s confirming)", a, p);
+        int b = r && r->kind != ZW_ADDR_PUBLIC ? m->wallet.pending_blocks : 0;
+        if (b > 0)
+            snprintf(v->avail, sizeof(v->avail), "%s (+%s confirming, %d %s)", a, p, b, b == 1 ? "block" : "blocks");
+        else
+            snprintf(v->avail, sizeof(v->avail), "%s (+%s confirming)", a, p);
     } else {
         zw_copy(v->avail, sizeof(v->avail), a);
     }
@@ -389,13 +402,13 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     if (!s) return false;
     uint32_t old = s->key;
     if (!zw_send_review_current(s, env->m)) zw_send_cancel_review(s, env->ui);
-    if (s->shield_draft && env->m->bal && !row_of(env->m, s->form.from)) {
+    if (s->shield_draft && env->m->bal && !zw_send_bal_row(env->m, s->form.from)) {
         zw_send_clear_form(s, env->ui);
         s->from_user = false;
     }
     zw_send_bind(s, env);
     read_fields(s, env->ui);
-    if (s->from_user && env->m->bal && !row_of(env->m, s->form.from)) s->from_user = false;
+    if (s->from_user && env->m->bal && !zw_send_bal_row(env->m, s->form.from)) s->from_user = false;
     if (!s->from_user) default_from(s, env->m);
     zw_send_sync_fee(s, env);
     if (s->fail_pending && s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
