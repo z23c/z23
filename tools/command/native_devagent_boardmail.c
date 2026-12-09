@@ -142,8 +142,11 @@
 #define BM_RECEIPT "z23.mail.v1"
 #define BM_STATE_FILE "boardmail.state"
 #define BM_REFS_FILE "boardmail.refs"
-/* Owner decision: a carried row lives a week on the board. */
+/* Owner decision: a carried row lives a week on the board. Presence
+ * heartbeats are only live for a minute, so they carry a 15-minute TTL to stay
+ * far below the per-key resident quota and skip stale heartbeats cleanly. */
 #define BM_TTL_S (7LL * 24 * 60 * 60)
+#define BM_PRESENCE_TTL_S (15LL * 60)
 /* The board's own signed text ceiling for a note (FLEET_BOARD_TEXT_MAX). */
 #define BM_TEXT_MAX ZCL_BOARDMAIL_TEXT_MAX
 #define BM_AGENT_MAX 64u
@@ -721,7 +724,7 @@ enum bm_post { BM_POST_DONE, BM_POST_SKIP, BM_POST_RETRY };
 
 static void bm_log_post_retry(const struct bm_row *r, enum bm_rpc rc,
                               enum bm_post verdict, const char *code,
-                              long long export_offset)
+                              const char *message, long long export_offset)
 {
     if (rc == BM_RPC_DOWN) {
         int port = node_rpc_client_port();
@@ -730,6 +733,10 @@ static void bm_log_post_retry(const struct bm_row *r, enum bm_rpc rc,
                  "cursor held rpcport=%d; read-only next: fleet board "
                  "status on this receiver's selected datadir, rpcport=%d",
                  r->ref, r->seq, export_offset, port, port);
+    } else if (message && message[0]) {
+        LOG_WARN(BM_LOG, "board post for ref=%s seq=%lld %s: %s (%s)", r->ref,
+                 r->seq, verdict == BM_POST_SKIP ? "refused" : "deferred",
+                 code, message);
     } else {
         LOG_WARN(BM_LOG, "board post for ref=%s seq=%lld %s: %s", r->ref,
                  r->seq, verdict == BM_POST_SKIP ? "refused" : "deferred",
@@ -760,13 +767,14 @@ static bool bm_refusal_final(const char *code)
  * signed post, so it changes neither the post id nor who may read it. */
 static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                                 long long now, const char *push_to,
-                                long long export_offset)
+                                bool presence, long long export_offset)
 {
     struct json_value in, out;
     long long created = bm_ts_unix(r->ts);
+    long long ttl = presence ? BM_PRESENCE_TTL_S : BM_TTL_S;
     enum bm_rpc rc;
     enum bm_post verdict;
-    if (created <= 0 || created + BM_TTL_S <= now) {
+    if (created <= 0 || created + ttl <= now) {
         LOG_WARN(BM_LOG, "row ref=%s seq=%lld is past its board ttl; "
                  "not carried late", r->ref, r->seq);
         return BM_POST_SKIP;
@@ -787,7 +795,7 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                            strlen(r->from) <= BM_AGENT_MAX ? r->from : "");
     (void)json_push_kv_str(&in, "receipt", BM_RECEIPT);
     (void)json_push_kv_int(&in, "created_at", created);
-    (void)json_push_kv_int(&in, "ttl", BM_TTL_S);
+    (void)json_push_kv_int(&in, "ttl", ttl);
     if (push_to)
         (void)json_push_kv_str(&in, "push_to", push_to);
     rc = bm_call(&in, &out);
@@ -796,7 +804,8 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                   ? BM_POST_SKIP
                   : BM_POST_RETRY;
     if (verdict != BM_POST_DONE)
-        bm_log_post_retry(r, rc, verdict, bm_str(&out, "code"), export_offset);
+        bm_log_post_retry(r, rc, verdict, bm_str(&out, "code"),
+                          bm_str(&out, "message"), export_offset);
     json_free(&in);
     json_free(&out);
     return verdict;
@@ -1053,7 +1062,7 @@ static bool bm_export_line(const struct zcl_boardmail_ctx *c,
     }
     switch (bm_post_row(line, &r, (long long)platform_time_wall_time_t(),
                         presence ? NULL : bm_push_to(ro, peer, push_to),
-                        export_offset)) {
+                        presence, export_offset)) {
     case BM_POST_DONE:
         st->board_out++;
         if (record)

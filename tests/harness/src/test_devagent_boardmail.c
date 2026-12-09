@@ -1060,6 +1060,7 @@ static int bmx_t_presence(void)
         ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 1);
         ASSERT_EQ(g_bmx_node[BMX_A].post_calls, 1u);
         ASSERT(bmx_verified_presence(&g_bmx_node[BMX_A].p[0], BMX_A));
+        ASSERT_EQ(g_bmx_node[BMX_A].p[0].ttl, 900LL);
         ASSERT_STR_EQ(g_bmx_node[BMX_A].p[0].push_to, "-");
         json_init(&row);
         ASSERT(json_read(&row, g_bmx_node[BMX_A].p[0].text,
@@ -3644,6 +3645,81 @@ _test_next:;
     return failures;
 }
 
+static int bmx_t_presence_ttl_and_stale_skip(void)
+{
+    int failures = 0;
+    TEST("boardmail: stale presence skips at 900s while real mail keeps 7d ttl") {
+        struct rcv_beat_stats st;
+        char ts_stale[32], ts_mail[32], stale_line[1024], mail_row[4096],
+             mail_line[4200];
+        long long now = (long long)platform_time_wall_time_t();
+        bool saw_stale = false, saw_real = false, saw_fresh_presence = false;
+        ASSERT(bmx_setup("presence_ttl"));
+        bmx_use(BMX_B);
+        ASSERT(bmx_grant("chatgpt", "node-a", NULL, 0));
+        bmx_ts(now - 1800, ts_stale, sizeof(ts_stale));
+        (void)snprintf(stale_line, sizeof(stale_line),
+                       "{\"seq\":9001,\"ts\":\"%s\",\"from\":\"node-a\","
+                       "\"to\":\"*\",\"kind\":\"note\",\"body\":"
+                       "\"presence.v1; host=a; session=s-old; pid=1; "
+                       "started=%s; role=s-old; observed=%s; "
+                       "task=dev.agent.receive; phase=active; "
+                       "source=native-receiver; head=UNKNOWN; "
+                       "progress=UNKNOWN; blockers=UNKNOWN\","
+                       "\"ref\":\"presence-stale-old\"}\n",
+                       ts_stale, ts_stale, ts_stale);
+        bmx_ts(now - 7200, ts_mail, sizeof(ts_mail));
+        bmx_row(mail_row, sizeof(mail_row), ts_mail, "job-real-7d",
+                "Real mail survives 2h delay.");
+        (void)snprintf(mail_line, sizeof(mail_line), "%s\n", mail_row);
+        bmx_use(BMX_A);
+        ASSERT(bmx_mail("node-a", "node-a", "note", "prime", "prime"));
+        ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", stale_line, "ab"));
+        ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", mail_line, "ab"));
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        /* Real mail + live presence posted; stale presence skipped. */
+        ASSERT_EQ(st.board_out, 2);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 2);
+        for (size_t i = 0; i < g_bmx_node[BMX_A].n; i++) {
+            const struct bmx_post *p = &g_bmx_node[BMX_A].p[i];
+            if (strstr(p->text, "presence-stale-old"))
+                saw_stale = true;
+            if (strstr(p->text, "job-real-7d")) {
+                saw_real = true;
+                ASSERT_EQ(p->ttl, 7LL * 24 * 60 * 60);
+            }
+            if (bmx_verified_presence(p, BMX_A)) {
+                saw_fresh_presence = true;
+                ASSERT_EQ(p->ttl, 900LL);
+            }
+        }
+        ASSERT(!saw_stale);
+        ASSERT(saw_real);
+        ASSERT(saw_fresh_presence);
+        /* Transient board outage holds cursor and recovers without duplicate delivery. */
+        g_bmx_node[BMX_A].down = true;
+        ASSERT(bmx_mail("chatgpt", "node-b", "directive", "job-retry-ttl",
+                        "Retry after transient refusal."));
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT(st.board_deferred >= 1);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 2);
+        g_bmx_node[BMX_A].down = false;
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(st.board_deferred, 0);
+        ASSERT_EQ(st.board_out, 1);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 3);
+        ASSERT_EQ(g_bmx_node[BMX_A].p[2].ttl, 7LL * 24 * 60 * 60);
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(st.board_out, 0);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 3);
+        bmx_teardown();
+        PASS();
+    }
+_test_next:;
+    bmx_teardown();
+    return failures;
+}
+
 #endif /* !defined(_WIN32) */
 
 int test_devagent_boardmail(void)
@@ -3662,6 +3738,7 @@ int test_devagent_boardmail(void)
     failures += bmx_t_receive_board_arrival();
     failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();
+    failures += bmx_t_presence_ttl_and_stale_skip();
     failures += bmx_t_round_trip();
     failures += bmx_t_unbound_operator();
     failures += bmx_t_regossip();
