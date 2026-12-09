@@ -1,0 +1,102 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: internal shared structures and helpers across mesh_distcc.c,
+ * mesh_distcc_worker.c, and mesh_distcc_client.c. */
+#ifndef ZCL_MESH_DISTCC_INTERNAL_H
+#define ZCL_MESH_DISTCC_INTERNAL_H
+
+#include "config/mesh_distcc.h"
+#include "config/mesh_stream.h"
+#include "platform/time_compat.h"
+#include "util/sync.h"
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Keep each DATA frame well below both MESH_STREAM_PAYLOAD_MAX (65280) and
+ * the loopback test harness ceiling MESH_LOOP_WIRE_MAX (16384). */
+#define MESH_DISTCC_CHUNK_MAX 12288u
+#define MESH_DISTCC_COMPILE_TIMEOUT_MS 60000
+
+enum mesh_distcc_role {
+    MESH_DISTCC_ROLE_SERVER = 0,
+    MESH_DISTCC_ROLE_CLIENT = 1,
+};
+
+struct mesh_distcc_session {
+    enum mesh_distcc_role role;
+    zcl_mutex_t mu;
+    zcl_cond_t cv;
+    uint32_t refcount;
+
+    /* Inbound stream reassembly buffer (request on server, response on client). */
+    uint8_t *in_buf;
+    size_t in_len;
+    size_t in_cap;
+    size_t in_expected;
+    bool in_header_checked;
+
+    /* Outbound stream send buffer (response on server, request on client). */
+    uint8_t *out_buf;
+    size_t out_len;
+    size_t out_sent;
+
+    /* Lifecycle state. */
+    bool worker_started;
+    bool response_ready;
+    bool stream_gone;
+    bool client_done;
+    enum mesh_stream_refusal close_reason;
+    uint64_t stream_id;
+};
+
+/* Portable timed wait on zcl_cond_t (returns false on timeout). */
+static inline bool mesh_distcc_cond_wait_ms(zcl_cond_t *cv, zcl_mutex_t *mu,
+                                            uint32_t wait_ms)
+{
+#if defined(_WIN32)
+    return SleepConditionVariableCS(cv, mu, (DWORD)wait_ms) != 0;
+#else
+    struct timespec dl;
+    if (platform_time_realtime_timespec(&dl) != 0)
+        return false;
+    int64_t add_ns = (int64_t)wait_ms * INT64_C(1000000);
+    int64_t total_ns = (int64_t)dl.tv_nsec + (add_ns % INT64_C(1000000000));
+    dl.tv_sec += (time_t)(add_ns / INT64_C(1000000000)) +
+                 (time_t)(total_ns / INT64_C(1000000000));
+    dl.tv_nsec = (long)(total_ns % INT64_C(1000000000));
+    return pthread_cond_timedwait(cv, mu, &dl) == 0;
+#endif
+}
+
+struct mesh_distcc_session *mesh_distcc_session_new(enum mesh_distcc_role role,
+                                                    uint32_t initial_refs);
+void mesh_distcc_session_unref(struct mesh_distcc_session *s);
+
+/* Allocate and encode a small refusal/status response into s->out_buf. */
+bool mesh_distcc_encode_status_resp(enum vcs_dist_wire_status status,
+                                    int32_t exit_code,
+                                    uint64_t elapsed_ms,
+                                    const uint8_t *err_bytes,
+                                    size_t err_len,
+                                    uint8_t **wire_out,
+                                    size_t *wire_len_out);
+
+/* Worker subsystem (mesh_distcc_worker.c). */
+void mesh_distcc_worker_init(void);
+void mesh_distcc_worker_shutdown(void);
+bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s);
+bool mesh_distcc_worker_wait_idle(uint32_t timeout_ms);
+
+/* Stream-drain helper shared by service and client callbacks. */
+void mesh_distcc_flush_outbound(struct mesh_stream *st,
+                                struct mesh_distcc_session *s,
+                                bool close_when_done);
+
+/* Service context accessor and quarantine recording (mesh_distcc.c / client). */
+struct boot_svc_ctx *mesh_distcc_service_ctx(void);
+void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
+                                   const uint8_t toolchain_fp[32]);
+
+#endif /* ZCL_MESH_DISTCC_INTERNAL_H */

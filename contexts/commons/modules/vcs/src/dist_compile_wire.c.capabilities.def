@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Pure in-memory distributed-compile wire codec, scheduler, and quarantine table. */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/dist_compile_wire.c", CAP_NONE, "")

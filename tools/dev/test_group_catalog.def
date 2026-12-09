@@ -1189,6 +1189,9 @@ ZCL_TEST_GROUP(vcs_accept)
 /* Distributed C23 compilation foundation: toolchain fingerprint,
  * fail-closed flag allowlist, cache key, receipt digest. */
 ZCL_TEST_GROUP(dist_compile)
+/* Distributed C23 compilation mesh stream service ("c23cc"), raw v1 wire
+ * protocol, earliest-completion scheduler, and zcc ZCC_VERIFIED guard. */
+ZCL_TEST_GROUP(mesh_distcc)
 /* The receiver's own re-derivation of a package capability claim: what a
  * node that never met the publisher can check for itself. */
 ZCL_TEST_GROUP(package_capability_claim)

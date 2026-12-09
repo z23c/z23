@@ -278,6 +278,7 @@ ZCL_PACKAGE_VERIFIER_NEED("test_zcode_dev_objects")
 ZCL_PACKAGE_VERIFIER_NEED("test_fastobj_carrier")
 ZCL_PACKAGE_VERIFIER_NEED("test_zcode_swarm_net")
 ZCL_PACKAGE_VERIFIER_NEED("test_zcode_swarm_net_shard_01")
+ZCL_PACKAGE_VERIFIER_NEED("test_mesh_distcc")
 #undef ZCL_PACKAGE_VERIFIER_NEED
 #endif
 

@@ -1,0 +1,86 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: "c23cc" mesh stream service, outbound remote compile client,
+ * and local Unix-domain IPC bridge for distributed C23 compilation. */
+#ifndef ZCL_CONFIG_MESH_DISTCC_H
+#define ZCL_CONFIG_MESH_DISTCC_H
+
+#include "vcs/dist_compile_wire.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct boot_svc_ctx;
+
+#define MESH_DISTCC_SERVICE_NAME "c23cc"
+#define MESH_DISTCC_MAX_INFLIGHT 4u
+
+/* Owned result from mesh_distcc_compile_remote. Call
+ * mesh_distcc_remote_result_free() to release heap buffers. */
+struct mesh_distcc_remote_result {
+    bool transport_ok;
+    enum vcs_dist_wire_status status;
+    int32_t exit_code;
+    uint64_t elapsed_ms;
+    uint32_t confinement_mask;
+    uint8_t object_sha3[32];
+    uint8_t stderr_sha3[32];
+    uint8_t *obj_bytes;
+    size_t obj_len;
+    uint8_t *stderr_bytes;
+    size_t stderr_len;
+    char error[128];
+};
+
+void mesh_distcc_remote_result_free(struct mesh_distcc_remote_result *res);
+
+/* Register/unregister the "c23cc" mesh stream service (gated by
+ * MESH_PAIRING_CAP_TERMINAL_EXEC). */
+void mesh_distcc_wire(struct boot_svc_ctx *svc);
+void mesh_distcc_shutdown(void);
+
+/* Compute (and cache) this host's path-free vcs_dist_toolchain_fingerprint.
+ * Returns false on unsupported platforms (e.g. Windows) or probe failure. */
+bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32]);
+
+/* Open a "c23cc" stream to an established Noise peer, stream a raw v1
+ * compile request, and wait up to timeout_ms for the decoded response.
+ * Fails immediately on disconnect, refusal, or malformed response so
+ * callers can fall back to local compilation. Automatically records
+ * VCS_DIST_STATUS_TOOLCHAIN_MISMATCH in the shared quarantine table. */
+bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
+                                const struct vcs_dist_wire_req *req,
+                                uint32_t timeout_ms,
+                                struct mesh_distcc_remote_result *out);
+
+/* Shared peer+toolchain quarantine queries (thread-safe). */
+bool mesh_distcc_peer_is_quarantined(const uint8_t peer_id[32],
+                                     const uint8_t toolchain_fp[32]);
+void mesh_distcc_quarantine_reset(void);
+
+/* Optional custom handler for the local Unix socket IPC bridge. When NULL,
+ * the bridge selects a connected remote peer or returns HOST_BUSY. */
+typedef bool (*mesh_distcc_ipc_handler_fn)(
+    const struct vcs_dist_wire_req *req,
+    uint8_t **resp_wire_out,
+    size_t *resp_wire_len_out,
+    void *ctx);
+
+/* Start/stop the POSIX-only owner-private (0600, same-UID) Unix socket
+ * listener that tools/zcc.c connects to under ZCL_DISTCC=1. No-op
+ * returning false on Windows. */
+bool mesh_distcc_ipc_start(const char *sock_path,
+                           mesh_distcc_ipc_handler_fn handler,
+                           void *handler_ctx);
+void mesh_distcc_ipc_stop(void);
+
+#ifdef ZCL_TESTING
+bool mesh_distcc_test_bind(struct boot_svc_ctx *svc);
+void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32]);
+void mesh_distcc_test_clear_toolchain_fp(void);
+void mesh_distcc_test_set_verifier_path(const char *path);
+void mesh_distcc_test_tick(void);
+bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
+#endif
+
+#endif /* ZCL_CONFIG_MESH_DISTCC_H */

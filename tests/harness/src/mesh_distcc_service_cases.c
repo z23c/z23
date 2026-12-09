@@ -1,0 +1,436 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: loopback mesh stream tests for the "c23cc" distributed C23
+ * compile service (capability gate, refusals, and real confined TU parity). */
+
+#include "test/test_core.h"
+
+#include "config/boot_internal.h"
+#include "config/mesh_distcc.h"
+#include "config/mesh_stream.h"
+#include "config/runtime.h"
+#include "test/mesh_stream_fixture.h"
+#include "test/mesh_stream_loopback.h"
+#include "test/mesh_term_fixture.h"
+
+#include "base/safe_alloc.h"
+#include "base/serialize_le.h"
+#include "chain/chainparams.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
+#include "net/noise_transport.h"
+#include "sha3/sha3.h"
+#include "util/spawn.h"
+#include "vcs/dist_compile_wire.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+struct distcc_loop_env {
+    struct mesh_term_fixture f;
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *a;
+    struct p2p_node *b;
+    struct p2p_node *nodes[2];
+    struct send_segment *a_queue;
+    struct send_segment *b_queue;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    bool open;
+};
+
+static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir)
+{
+    memset(e, 0, sizeof(*e));
+    if (!mesh_term_fixture_open(&e->f, dir))
+        return false;
+    e->open = true;
+    zcl_mutex_init(&e->nm.cs_nodes);
+    zcl_mutex_init(&e->nm.cs_last_node_id);
+    struct net_address addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.svc.port = 18033;
+    e->a = p2p_node_create(&e->nm, ZCL_INVALID_SOCKET, &addr, "dc-a", false);
+    e->b = p2p_node_create(&e->nm, ZCL_INVALID_SOCKET, &addr, "dc-b", true);
+    if (!e->a || !e->b)
+        return false;
+    e->a->transport = e->f.term_peer.ini;
+    e->b->transport = e->f.res_term;
+    e->a->state = PEER_HANDSHAKE_COMPLETE;
+    e->b->state = PEER_HANDSHAKE_COMPLETE;
+    e->nodes[0] = e->a;
+    e->nodes[1] = e->b;
+    e->nm.nodes = e->nodes;
+    e->nm.num_nodes = 2;
+    e->nm.noise_enabled = true;
+    e->a_queue = mesh_loop_sentinel(e->a);
+    e->b_queue = mesh_loop_sentinel(e->b);
+    if (!e->a_queue || !e->b_queue)
+        return false;
+    e->mp.net_mgr = &e->nm;
+    e->mp.params = chain_params_get();
+    if (!e->mp.params)
+        return false;
+    e->svc.msg_processor = &e->mp;
+    e->dbsvc.node_db = &e->f.ndb;
+    e->dbsvc.started = true;
+    e->runtime.db_service = &e->dbsvc;
+    e->svc.runtime = e->runtime;
+    if (!mesh_term_pair_row(&e->f, &e->f.term_peer,
+                            MESH_PAIRING_CAP_STATUS_READ |
+                            MESH_PAIRING_CAP_TERMINAL_EXEC,
+                            INT64_C(1), INT64_C(4102444800)))
+        return false;
+    if (!mesh_term_pair_row(&e->f, &e->f.status_peer,
+                            MESH_PAIRING_CAP_STATUS_READ,
+                            INT64_C(1), INT64_C(4102444800)))
+        return false;
+    mesh_stream_test_reset();
+    return mesh_distcc_test_bind(&e->svc);
+}
+
+static void distcc_loop_close(struct distcc_loop_env *e)
+{
+    mesh_distcc_shutdown();
+    mesh_stream_test_bind(NULL);
+    mesh_stream_test_reset();
+    app_runtime_set_current(NULL);
+    if (e->a && e->a_queue)
+        mesh_loop_free_queue(e->a, e->a_queue);
+    if (e->b && e->b_queue)
+        mesh_loop_free_queue(e->b, e->b_queue);
+    free(e->a_queue);
+    free(e->b_queue);
+    if (e->a) p2p_node_release(e->a);
+    if (e->b) p2p_node_release(e->b);
+    if (e->open) {
+        zcl_mutex_destroy(&e->nm.cs_nodes);
+        zcl_mutex_destroy(&e->nm.cs_last_node_id);
+        mesh_term_fixture_close(&e->f);
+    }
+}
+
+static bool distcc_acc_append(uint8_t **acc, size_t *acc_len, size_t *acc_cap,
+                              const uint8_t *data, size_t plen)
+{
+    if (*acc_len + plen > *acc_cap) {
+        size_t ncap = *acc_cap ? *acc_cap * 2u : 4096u;
+        while (ncap < *acc_len + plen)
+            ncap *= 2u;
+        uint8_t *nb = zcl_realloc(*acc, ncap, "distcc_test_acc");
+        if (!nb)
+            return false;
+        *acc = nb;
+        *acc_cap = ncap;
+    }
+    memcpy(*acc + *acc_len, data, plen);
+    *acc_len += plen;
+    return true;
+}
+
+static bool distcc_collect_reply(struct distcc_loop_env *e,
+                                 uint8_t **resp_out, size_t *resp_len_out)
+{
+    uint8_t *acc = NULL;
+    size_t acc_len = 0, acc_cap = 0;
+    const size_t data_hdr = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
+    for (int round = 0; round < 64; round++) {
+        mesh_distcc_test_tick();
+        bool more = false, saw_close = false;
+        for (;;) {
+            uint8_t ans[MESH_LOOP_WIRE_MAX];
+            size_t alen = mesh_loop_take(e->b, e->b_queue, e->f.term_peer.ini,
+                                         ans, sizeof(ans), &more);
+            if (!more)
+                break;
+            uint8_t kind = 0;
+            uint64_t sid = 0;
+            if (!mesh_stream_test_read_header(ans, alen, &kind, &sid))
+                continue;
+            if (kind == MESH_STREAM_KIND_DATA && alen >= data_hdr) {
+                if (!distcc_acc_append(&acc, &acc_len, &acc_cap,
+                                       ans + data_hdr, alen - data_hdr)) {
+                    free(acc);
+                    return false;
+                }
+            } else if (kind == MESH_STREAM_KIND_CLOSE) {
+                saw_close = true;
+            }
+        }
+        if (saw_close)
+            break;
+    }
+    *resp_out = acc;
+    *resp_len_out = acc_len;
+    return acc != NULL && acc_len >= VCS_DIST_WIRE_RESP_HDR_LEN;
+}
+
+static bool distcc_send_wire_and_collect(struct distcc_loop_env *e,
+                                         uint64_t stream_id,
+                                         const uint8_t *req_wire,
+                                         size_t req_len,
+                                         uint8_t **resp_out,
+                                         size_t *resp_len_out)
+{
+    mesh_loop_discard(e->b, e->b_queue, e->f.term_peer.ini);
+    uint8_t frame[MESH_LOOP_WIRE_MAX];
+    size_t flen = mesh_stream_test_open_frame(
+        stream_id, MESH_STREAM_INITIAL_WINDOW, MESH_DISTCC_SERVICE_NAME,
+        NULL, 0, frame, sizeof(frame));
+    if (flen == 0 || !mesh_stream_frame(&e->mp, e->b, frame, flen, &e->svc))
+        return false;
+
+    for (size_t off = 0; off < req_len; ) {
+        size_t chunk = req_len - off;
+        if (chunk > 8192u)
+            chunk = 8192u;
+        flen = mesh_stream_test_data_frame(stream_id, req_wire + off, chunk,
+                                           frame, sizeof(frame));
+        if (flen == 0 || !mesh_stream_frame(&e->mp, e->b, frame, flen, &e->svc))
+            return false;
+        off += chunk;
+    }
+    return mesh_distcc_test_wait_idle(30000u) &&
+           distcc_collect_reply(e, resp_out, resp_len_out);
+}
+
+#if !defined(_WIN32)
+static bool distcc_read_file_all(const char *path, uint8_t **out, size_t *len)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0)
+        return false;
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = zcl_malloc(sz, "distcc_test_read");
+    if (!buf)
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        free(buf);
+        return false;
+    }
+    size_t got = fread(buf, 1, sz, f);
+    bool ok = !ferror(f) && fclose(f) == 0 && got == sz;
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    *out = buf;
+    *len = sz;
+    return true;
+}
+
+static bool distcc_write_file_all(const char *path, const uint8_t *buf,
+                                  size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return close(fd) == 0;
+}
+#endif
+
+static int distcc_test_refusals(struct distcc_loop_env *e)
+{
+    int failures = 0;
+    uint8_t host_fp[32];
+    memset(host_fp, 0x33, sizeof(host_fp));
+    mesh_distcc_test_set_toolchain_fp(host_fp);
+
+    TEST("mesh_distcc: peer without TERMINAL_EXEC is refused on c23cc OPEN") {
+        uint8_t frame[MESH_LOOP_WIRE_MAX];
+        size_t flen = mesh_stream_test_open_frame(
+            2, MESH_STREAM_INITIAL_WINDOW, MESH_DISTCC_SERVICE_NAME,
+            NULL, 0, frame, sizeof(frame));
+        ASSERT(flen > 0);
+        ASSERT(mesh_stream_test_frame_as(&e->mp, e->b,
+                                         e->f.status_peer.noise_pub,
+                                         frame, flen));
+        uint8_t ans[MESH_LOOP_WIRE_MAX];
+        bool more = false;
+        size_t alen = mesh_loop_take(e->b, e->b_queue, e->f.term_peer.ini,
+                                     ans, sizeof(ans), &more);
+        ASSERT(more && alen > MESH_STREAM_FRAME_PREFIX_LEN + 9u);
+        uint8_t kind = 0;
+        ASSERT(mesh_stream_test_read_header(ans, alen, &kind, NULL));
+        ASSERT_EQ(kind, MESH_STREAM_KIND_CLOSE);
+        ASSERT_EQ(ans[MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u],
+                  MESH_STREAM_REFUSED_PEER_UNPAIRED);
+        PASS();
+    }
+
+    TEST("mesh_distcc: toolchain mismatch returns TOOLCHAIN_MISMATCH") {
+        const char *fl = "-std=c23\n-O2\n";
+        const char *pp = "# 1 \"u.c\"\nint f(void){return 7;}\n";
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memset(req.toolchain_fp, 0x99, 32);
+        req.flags_len = (uint32_t)strlen(fl);
+        req.preproc_len = (uint32_t)strlen(pp);
+        req.flags_bytes = (const uint8_t *)fl;
+        req.preproc_bytes = (const uint8_t *)pp;
+        uint8_t wire[512];
+        size_t wlen = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 4, wire, wlen, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_TOOLCHAIN_MISMATCH);
+        free(rbuf);
+        PASS();
+    }
+
+    TEST("mesh_distcc: disallowed flag returns DISALLOWED_FLAGS") {
+        const char *fl = "-std=c23\n-I/etc\n";
+        const char *pp = "# 1 \"u.c\"\nint f(void){return 7;}\n";
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memcpy(req.toolchain_fp, host_fp, 32);
+        req.flags_len = (uint32_t)strlen(fl);
+        req.preproc_len = (uint32_t)strlen(pp);
+        req.flags_bytes = (const uint8_t *)fl;
+        req.preproc_bytes = (const uint8_t *)pp;
+        uint8_t wire[512];
+        size_t wlen = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 6, wire, wlen, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_DISALLOWED_FLAGS);
+        free(rbuf);
+        PASS();
+    }
+
+    TEST("mesh_distcc: oversized header returns OVERSIZED immediately") {
+        uint8_t bad_hdr[VCS_DIST_WIRE_REQ_HDR_LEN];
+        memset(bad_hdr, 0, sizeof(bad_hdr));
+        memcpy(bad_hdr, VCS_DIST_WIRE_REQ_MAGIC, VCS_DIST_WIRE_MAGIC_LEN);
+        zcl_write_u32_le(bad_hdr + 8, VCS_DIST_WIRE_VERSION);
+        zcl_write_u32_le(bad_hdr + 12, 4u);
+        zcl_write_u32_le(bad_hdr + 16, VCS_DIST_WIRE_MAX_PREPROC + 1u);
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 8, bad_hdr, sizeof(bad_hdr),
+                                            &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OVERSIZED);
+        free(rbuf);
+        PASS();
+    }
+
+_test_next:
+    mesh_distcc_test_clear_toolchain_fp();
+    return failures;
+}
+
+static int distcc_test_confined_parity(struct distcc_loop_env *e,
+                                       const char *dir)
+{
+    int failures = 0;
+#if defined(_WIN32)
+    (void)e;
+    (void)dir;
+#else
+    TEST("mesh_distcc: confined c23cc TU compile matches local cc bit-for-bit") {
+        uint8_t local_fp[32];
+        ASSERT(mesh_distcc_local_toolchain_fp(local_fp));
+        static const char k_flags[] =
+            "-std=c23\n-O2\n-g0\n-fno-ident\n-frandom-seed=z23_distcc_parity\n";
+        static const char k_tu[] =
+            "# 1 \"parity_unit.c\"\n"
+            "int z23_distcc_add(int a, int b) { return (a * 3) + b + 42; }\n";
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memcpy(req.toolchain_fp, local_fp, 32);
+        req.flags_len = (uint32_t)strlen(k_flags);
+        req.preproc_len = (uint32_t)strlen(k_tu);
+        req.flags_bytes = (const uint8_t *)k_flags;
+        req.preproc_bytes = (const uint8_t *)k_tu;
+        uint8_t wire[1024];
+        size_t wlen = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
+
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 10, wire, wlen, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.exit_code, 0);
+        ASSERT(resp.confinement_mask != 0);
+        ASSERT(resp.obj_len > 20u);
+
+        char local_i[320], local_o[320];
+        snprintf(local_i, sizeof(local_i), "%s/parity_local.i", dir);
+        snprintf(local_o, sizeof(local_o), "%s/parity_local.o", dir);
+        ASSERT(distcc_write_file_all(local_i, (const uint8_t *)k_tu,
+                                     strlen(k_tu)));
+        const char *cc_argv[] = {
+            "/usr/bin/cc", "-x", "cpp-output", "-std=c23", "-O2", "-g0",
+            "-fno-ident", "-frandom-seed=z23_distcc_parity",
+            "-c", local_i, "-o", local_o, NULL
+        };
+        char out_txt[256];
+        ASSERT_EQ(zcl_spawn_capture(cc_argv, out_txt, sizeof(out_txt), 15000),
+                  0);
+        uint8_t *local_bytes = NULL;
+        size_t local_len = 0;
+        ASSERT(distcc_read_file_all(local_o, &local_bytes, &local_len));
+        ASSERT_EQ(resp.obj_len, (uint32_t)local_len);
+        ASSERT(memcmp(resp.obj_bytes, local_bytes, local_len) == 0);
+
+        uint8_t local_sha3[32];
+        zcl_sha3_256(local_bytes, local_len, local_sha3);
+        ASSERT(memcmp(resp.object_sha3, local_sha3, 32) == 0);
+        free(local_bytes);
+        free(rbuf);
+        PASS();
+    }
+_test_next:
+#endif
+    return failures;
+}
+
+int mesh_distcc_test_service_cases(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "service");
+    struct distcc_loop_env env;
+    if (!distcc_loop_open(&env, dir)) {
+        printf("  mesh_distcc: loopback fixture setup... FAIL\n");
+        distcc_loop_close(&env);
+        return 1;
+    }
+    failures += distcc_test_refusals(&env);
+    failures += distcc_test_confined_parity(&env, dir);
+    distcc_loop_close(&env);
+    return failures;
+}
