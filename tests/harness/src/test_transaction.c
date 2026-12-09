@@ -1655,6 +1655,37 @@ static int test_tx_v6_model_allocation_failures(void)
     return ok ? 0 : 1;
 }
 
+static bool tx_v6_wire_block_roundtrip(const struct transaction *tx,
+                                       const struct byte_stream *wire)
+{
+    struct byte_stream tx_wire;
+    stream_init(&tx_wire, wire->size);
+    bool ok = transaction_serialize_size(tx) == wire->size &&
+        transaction_serialize_wire(tx, &tx_wire) &&
+        tx_wire.size == wire->size && !memcmp(tx_wire.data, wire->data, wire->size);
+    stream_free(&tx_wire);
+    struct block blk;
+    block_init(&blk);
+    blk.vtx = (struct transaction *)tx;
+    blk.num_vtx = 1;
+    struct byte_stream blk_wire;
+    stream_init(&blk_wire, wire->size + 128);
+    struct block blk_dec;
+    block_init(&blk_dec);
+    if (ok && block_serialize_wire(&blk, &blk_wire)) {
+        struct byte_stream bin;
+        stream_init_from_data(&bin, blk_wire.data, blk_wire.size);
+        ok = block_deserialize(&blk_dec, &bin) &&
+            blk_dec.num_vtx == 1 && blk_dec.vtx[0].v6_wire.size == wire->size &&
+            !memcmp(blk_dec.vtx[0].v6_wire.data, wire->data, wire->size);
+    } else {
+        ok = false;
+    }
+    block_free(&blk_dec);
+    stream_free(&blk_wire);
+    return ok;
+}
+
 static bool tx_v6_ironwood_balance_case(int64_t balance, int64_t expected_out,
                                         int64_t expected_in)
 {
@@ -1671,7 +1702,8 @@ static bool tx_v6_ironwood_balance_case(int64_t balance, int64_t expected_out,
     bool copied = transaction_copy(&copy, &tx);
     ok = copied && copy.ironwood_value_balance == balance &&
         copy.v6_wire.data != tx.v6_wire.data &&
-        !memcmp(copy.v6_wire.data, tx.v6_wire.data, wire.size) && ok;
+        !memcmp(copy.v6_wire.data, tx.v6_wire.data, wire.size) &&
+        tx_v6_wire_block_roundtrip(&tx, &wire) && ok;
     transaction_free(&copy);
     transaction_free(&tx);
     ok = tx.ironwood_value_balance == 0 && ok;

@@ -83,7 +83,7 @@ uint8_t *serialize_tx(const struct transaction *tx,
 {
     struct byte_stream s;
     stream_init(&s, 512);
-    transaction_serialize(tx, &s);
+    transaction_serialize_wire(tx, &s);
     *out_len = s.size;
     return s.data;
 }

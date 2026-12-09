@@ -289,7 +289,7 @@ static bool tx_try_stem(struct msg_processor *mp, struct p2p_node *node,
                         !sp->disconnect) {
                         struct byte_stream bs;
                         stream_init(&bs, 512);
-                        if (transaction_serialize(tx, &bs)) {
+                        if (transaction_serialize_wire(tx, &bs)) {
                             p2p_node_begin_message(
                                 sp, "tx",
                                 mp->params->pchMessageStart);

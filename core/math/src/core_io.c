@@ -320,7 +320,7 @@ size_t encode_hex_tx(const struct transaction *tx, char *out, size_t out_size)
 {
     struct byte_stream s;
     stream_init(&s, 256);
-    transaction_serialize(tx, &s);
+    transaction_serialize_wire(tx, &s);
     size_t hex_len = s.size * 2;
     if (out_size > 0) {
         size_t to_encode = s.size;

@@ -1430,3 +1430,15 @@ later lane flips it HARD.
 - 2026-12-09T12:15:25Z — REASON: Fix verify_v6_ironwood_bundle call placement after transparent script loop in accept_to_mempool.c
   old ROOT: bc4fee73a332fb884341b4daf1143d695243b1e7a6f840adc0fa487b4cdaa486
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T12:59:28Z — REASON: Add transaction_serialize_wire, block_serialize_wire, and Ironwood value_in support for v6 P2P relay, compact blocks, mining, and unshield accounting on ironwood-rel2 (zero behavior change for mainnet/testnet3/regtest)
+  old ROOT: 304e7a718c193492a7b2426e8c8c0466ec5378345dfef32d198030fec6ab1522
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T13:03:59Z — REASON: Use MAX_BLOCK_SIZE (already in primitives/block.h) for compact_blocks v6 tx decode bound
+  old ROOT: 74085d9123192caf7e5f0024e6f879fc8bfe1b76402c4bbe3b11a2a19e40defa
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T13:27:34Z — REASON: Fix miner.c CYC/FLAG_DAYS line pin and switch snapshot block serving to block_serialize_wire for v6 symmetry
+  old ROOT: af9cc6d5e102aae089524a075183201508da2b6fe4a07a63a2f19f3ca1a17ffa
+  by: owner unseal ritual (make core-unseal)

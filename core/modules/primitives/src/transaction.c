@@ -5,6 +5,7 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "primitives/transaction.h"
+#include "primitives/transaction_v6_wire.h"
 #include "core/hash.h"
 #include "core/serialize.h"
 #include <stdlib.h>
@@ -674,6 +675,26 @@ bool transaction_serialize(const struct transaction *tx, struct byte_stream *s)
     return true;
 }
 
+static bool tx_is_v6_wire_frame(const struct transaction *tx)
+{
+    return tx && tx->overwintered && tx->version == IRONWOOD_TX_VERSION &&
+           tx->version_group_id == IRONWOOD_VERSION_GROUP_ID &&
+           tx->v6_wire.data && tx->v6_wire.size > 0;
+}
+
+bool transaction_serialize_wire(const struct transaction *tx, struct byte_stream *s)
+{
+    if (!tx || !s)
+        return false;
+    if (tx_is_v6_wire_frame(tx)) {
+        struct v6_wire_view view;
+        if (v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &view) != V6_WIRE_OK)
+            return false;
+        return stream_write_bytes(s, tx->v6_wire.data, tx->v6_wire.size);
+    }
+    return transaction_serialize(tx, s);
+}
+
 /* Read the header, failing a short read or an unrecognized overwintered version. */
 static bool tx_deserialize_header(struct transaction *tx, struct byte_stream *s,
                                   bool *is_overwinter_v3, bool *is_sapling_v4)
@@ -944,6 +965,8 @@ bool transaction_deserialize(struct transaction *tx, struct byte_stream *s)
 
 size_t transaction_serialize_size(const struct transaction *tx)
 {
+    if (tx_is_v6_wire_frame(tx))
+        return tx->v6_wire.size;
     struct byte_stream s;
     stream_init(&s, 4096);
     transaction_serialize(tx, &s);

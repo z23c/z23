@@ -113,6 +113,11 @@ static int mining_v6_render_case(struct transaction *tx, const uint8_t *wire, si
     MT_CHECK("select private profile for funded v6 template", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
     MT_CHECK("unbound parent refuses v6 mining even on private profile",
         !rpc_mining_test_v6_parent_allowed(&block, chain_params_get(), &parent));
+    const struct chain_research_descriptor *rel2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    MT_CHECK("ironwood-rel2 allows v6 mining when release branch is bound",
+        rel2 && rel2->release && rel2->release->signing_branch_id != 0 &&
+        rpc_mining_test_v6_parent_allowed(&block, rel2->chain, &parent));
     zcl_hex_encode(wire, wire_len, expected);
     bool rendered = rpc_mining_test_template_data(tx, &entry, &hash);
     struct uint256 expected_id;

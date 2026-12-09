@@ -305,6 +305,12 @@ bool js_description_deserialize(struct js_description *jsd, bool use_groth, stru
  * Appends to `s`; returns false on the first stream failure. */
 bool transaction_serialize(const struct transaction *tx, struct byte_stream *s);
 
+/* Write canonical wire bytes for both legacy (v1-v4) and validated v6 Ironwood
+ * transactions. Legacy transactions delegate directly to transaction_serialize;
+ * overwintered v6 Ironwood transactions emit their parse-validated v6_wire
+ * bytes without weakening transaction_serialize's refusal of opaque frames. */
+bool transaction_serialize_wire(const struct transaction *tx, struct byte_stream *s);
+
 /* Inverse of transaction_serialize, decoding the same version-gated layout.
  * DESERIALIZATION INVARIANTS (consensus, must-never-fork) — each rejected
  * with a logged failure (returns false): an overwintered tx whose

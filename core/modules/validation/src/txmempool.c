@@ -40,7 +40,7 @@ void mempool_entry_init(struct mempool_entry *e, const struct transaction *tx,
 
     struct byte_stream s;
     stream_init(&s, 512);
-    transaction_serialize(&e->tx, &s);
+    transaction_serialize_wire(&e->tx, &s);
     e->tx_size = s.size;
     stream_free(&s);
 

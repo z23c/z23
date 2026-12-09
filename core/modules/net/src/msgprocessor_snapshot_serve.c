@@ -541,7 +541,7 @@ static bool block_payload_append_block(struct byte_stream *payloads,
 {
     struct byte_stream raw;
     stream_init(&raw, 4096);
-    bool ok = block_serialize(blk, &raw) &&
+    bool ok = block_serialize_wire(blk, &raw) &&
               raw.size <= BLOCK_PIECE_MAX_BLOCK_BYTES;
     if (ok) {
         size_t len_prefix = block_payload_compact_size_len(raw.size);

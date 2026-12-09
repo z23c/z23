@@ -8,7 +8,15 @@
 
 #include "net/compact_blocks.h"
 #include "net/msg_bounds_guard.h"
+#include "primitives/transaction_v6_decode.h"
 #include "core/hash.h"
+
+static bool cb_deserialize_tx(struct transaction *tx, struct byte_stream *s)
+{
+    if (transaction_v6_decode_is_prefix(s))
+        return transaction_v6_decode_prefix(tx, s, MAX_BLOCK_SIZE);
+    return transaction_deserialize(tx, s);
+}
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 #include <string.h>
@@ -589,7 +597,7 @@ bool compact_block_msg_serialize(const struct compact_block_msg *cb,
         uint64_t diff = (i == 0) ? abs : (abs - last_abs - 1);
         if (!stream_write_compact_size(s, diff))
             LOG_FAIL("compact", "failed to write prefilled diff index %zu", i);
-        if (!transaction_serialize(&cb->prefilled[i].tx, s))
+        if (!transaction_serialize_wire(&cb->prefilled[i].tx, s))
             LOG_FAIL("compact", "failed to serialize prefilled tx %zu", i);
         last_abs = abs;
     }
@@ -650,7 +658,7 @@ static enum cb_status cb_read_prefilled(struct compact_block_msg *cb,
             }
             cb->prefilled[i].index = (uint16_t)abs_idx;
             transaction_init(&cb->prefilled[i].tx);
-            if (!transaction_deserialize(&cb->prefilled[i].tx, s)) {
+            if (!cb_deserialize_tx(&cb->prefilled[i].tx, s)) {
                 compact_block_msg_free(cb);
                 return CB_ST_TX;
             }
@@ -781,7 +789,7 @@ bool block_txn_response_serialize(const struct block_txn_response *resp,
     if (!stream_write_compact_size(s, resp->num_txs))
         LOG_FAIL("compact", "failed to write tx count");
     for (size_t i = 0; i < resp->num_txs; i++) {
-        if (!transaction_serialize(&resp->txs[i], s))
+        if (!transaction_serialize_wire(&resp->txs[i], s))
             LOG_FAIL("compact", "failed to serialize blocktxn tx %zu", i);
     }
     return true;
@@ -810,7 +818,7 @@ bool block_txn_response_deserialize(struct block_txn_response *resp,
 
         for (size_t i = 0; i < (size_t)count; i++) {
             transaction_init(&resp->txs[i]);
-            if (!transaction_deserialize(&resp->txs[i], s)) {
+            if (!cb_deserialize_tx(&resp->txs[i], s)) {
                 block_txn_response_free(resp);
                 LOG_FAIL("compact", "failed to deserialize blocktxn tx %zu", i);
             }

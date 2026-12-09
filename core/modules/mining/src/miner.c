@@ -52,6 +52,9 @@ void block_template_init(struct block_template *bt)
     bt->num_entries = 0;
 }
 
+static bool miner_tx_size_and_fee(struct coins_view_cache *coins_tip,
+                                  const struct transaction *tx,
+                                  uint64_t *tx_size, int64_t *tx_fee);
 void block_template_free(struct block_template *bt)
 {
     block_free(&bt->block);
@@ -117,7 +120,10 @@ static struct block_template *create_new_block_locked(
         if (transaction_is_coinbase(tx))
             continue;
 
-        uint64_t tx_size = 250;
+        uint64_t tx_size = 0;
+        int64_t tx_fee = 0;
+        if (!miner_tx_size_and_fee(coins_tip, tx, &tx_size, &tx_fee))
+            continue;
         /* Cap the block we BUILD at the mining policy size (200KB, matching
          * zclassicd's miner), not the 2MB consensus reject limit. */
         if (block_size + tx_size >= DEFAULT_BLOCK_MAX_SIZE)
@@ -127,13 +133,6 @@ static struct block_template *create_new_block_locked(
             tx, SCRIPT_VERIFY_P2SH);
         if (blk_sig_ops + tx_sigops >= MAX_BLOCK_SIGOPS)
             continue;
-
-        if (!coins_view_cache_have_inputs(coins_tip, tx))
-            continue;
-
-        int64_t value_in = coins_view_cache_get_value_in(coins_tip, tx);
-        int64_t value_out = transaction_get_value_out(tx);
-        int64_t tx_fee = value_in - value_out;
 
         size_t idx = bt->block.num_vtx;
         transaction_init(&bt->block.vtx[idx]);
@@ -147,6 +146,7 @@ static struct block_template *create_new_block_locked(
         blk_sig_ops += tx_sigops;
         block_size += tx_size;
     }
+
 
     /* Create coinbase transaction. Allocation is an adapter concern
      * (lives here); shaping (scriptSig, vout value, version/group_id
@@ -200,8 +200,22 @@ static struct block_template *create_new_block_locked(
                                                   &bt->block.header, &params->consensus);
 
     block_compute_merkle_root(&bt->block);
-
     return bt;
+}
+
+static bool miner_tx_size_and_fee(struct coins_view_cache *coins_tip,
+                                  const struct transaction *tx,
+                                  uint64_t *tx_size, int64_t *tx_fee)
+{
+    if (!coins_view_cache_have_inputs(coins_tip, tx))
+        return false;
+    int64_t value_in = coins_view_cache_get_value_in(coins_tip, tx);
+    int64_t value_out = transaction_get_value_out(tx);
+    if (value_in < 0 || value_out < 0 || value_in < value_out)
+        return false;
+    *tx_size = tx->v6_wire.size ? (uint64_t)tx->v6_wire.size : 250;
+    *tx_fee = value_in - value_out;
+    return true;
 }
 
 struct block_template *create_new_block(const struct script *coinbase_script,

@@ -90,6 +90,16 @@ bool block_serialize(const struct block *b, struct byte_stream *s)
     return true;
 }
 
+bool block_serialize_wire(const struct block *b, struct byte_stream *s)
+{
+    if (!block_header_serialize(&b->header, s)) return false;
+    if (!stream_write_compact_size(s, b->num_vtx)) return false;
+    for (size_t i = 0; i < b->num_vtx; i++) {
+        if (!transaction_serialize_wire(&b->vtx[i], s)) return false;
+    }
+    return true;
+}
+
 bool block_deserialize(struct block *b, struct byte_stream *s)
 {
     if (!block_header_deserialize(&b->header, s)) return false;

@@ -71,21 +71,26 @@ struct mining_template_parent {
     struct research_tip_rules rules;
 };
 
-static bool mining_template_v6_allowed(const struct block *block)
+static bool mining_template_v6_allowed(const struct block *block,
+                                       const struct chain_params *cp)
 {
-    /* This release descriptor does not bind a v6 signing domain. Even an
-     * active rule cannot authorize work until that independent binding exists. */
     if (!block || (block->num_vtx && !block->vtx)) return false;
+    const struct chain_research_descriptor *rel2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    bool rel2_v6_active = rel2 && cp && cp == rel2->chain &&
+                          rel2->release && rel2->release->signing_branch_id != 0;
     for (size_t i = 0; i < block->num_vtx; i++)
         if (research_template_is_v6(&block->vtx[i]))
-            return false;
+            return rel2_v6_active;
     return true;
 }
 
-static bool mining_template_v6_gate(bool ok, const struct block *block, const char **reason)
+static bool mining_template_v6_gate(bool ok, const struct block *block,
+                                    const struct chain_params *cp,
+                                    const char **reason)
 {
     if (!ok) return false;
-    if (mining_template_v6_allowed(block)) return true;
+    if (mining_template_v6_allowed(block, cp)) return true;
     *reason = "V6 mining is not active for the selected parent";
     return false;
 }
@@ -94,9 +99,8 @@ static bool mining_template_v6_gate(bool ok, const struct block *block, const ch
 bool rpc_mining_test_v6_parent_allowed(const struct block *block,
     const struct chain_params *params, const struct block_index *parent)
 {
-    (void)params;
     (void)parent;
-    return mining_template_v6_allowed(block);
+    return mining_template_v6_allowed(block, params);
 }
 #endif
 
@@ -171,7 +175,7 @@ static struct block_template *mining_create_template(const struct script *script
         bound->size_limit = research_block_size_limit_for(cp, &state);
         bound->ballot_limit = research_ballot_template_limit(cp, &state);
     }
-    ok = mining_template_v6_gate(ok, &tmpl->block, reason);
+    ok = mining_template_v6_gate(ok, &tmpl->block, cp, reason);
     if (ok) ok = mining_finish_template(tmpl, cp, bound->height, &parent_root,
                                          genesis, reserve_ballot, bound, reason);
     if (ok) return tmpl;

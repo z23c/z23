@@ -149,6 +149,11 @@ static inline void block_free(struct block *b)
  * field/tx, leaving `s` partially written. */
 bool block_serialize(const struct block *b, struct byte_stream *s);
 
+/* Full block wire form including validated v6 Ironwood transactions via
+ * transaction_serialize_wire. Legacy v1-v4 transactions serialize identically
+ * to block_serialize. */
+bool block_serialize_wire(const struct block *b, struct byte_stream *s);
+
 /* Inverse of block_serialize. DESERIALIZATION INVARIANT: the compact-size
  * transaction count is rejected with a logged failure (returns false) when
  * it exceeds MAX_BLOCK_TRANSACTIONS (50000), bounding the vtx allocation.

@@ -1087,7 +1087,7 @@ static enum wpr_push_result wpr_serialize(struct wpr *r,
     bool found = tx_mempool_lookup(&r->pool, txid, &tx);
     bool copied = zcl_alloc_failure_count() == allocation_epoch &&
                   wpr_txid_equal(&tx.hash, txid);
-    bool serialized = found && copied && !bs->error && transaction_serialize(&tx, bs);
+    bool serialized = found && copied && !bs->error && transaction_serialize_wire(&tx, bs);
     transaction_free(&tx);
     if (!found)
         return WPR_PUSH_NO_TX;

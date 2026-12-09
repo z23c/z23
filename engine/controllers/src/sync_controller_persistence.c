@@ -8,7 +8,9 @@
 #include "sync_controller_internal.h"
 
 #include "models/mempool_entry.h"
+#include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "primitives/transaction_v6_decode.h"
 #include "validation/accept_to_mempool.h"
 #include "validation/txmempool.h"
 #include "util/log_macros.h"
@@ -123,7 +125,11 @@ static void mempool_load_cb(const struct db_mempool_entry *e, void *ctx)
 
     struct byte_stream s;
     stream_init_from_data(&s, e->raw_tx, e->raw_tx_len);
-    if (!transaction_deserialize(&tx, &s)) {
+    bool decoded = transaction_v6_decode_is_prefix(&s)
+        ? (transaction_v6_decode_prefix(&tx, &s, MAX_BLOCK_SIZE) &&
+           !stream_remaining(&s))
+        : transaction_deserialize(&tx, &s);
+    if (!decoded) {
         transaction_free(&tx);
         return;
     }

@@ -534,6 +534,14 @@ int64_t coins_view_cache_get_value_in(struct coins_view_cache *c,
         if (!MoneyRange(value))
             return -1;
     }
+    /* Ironwood value balance: positive = value FROM Ironwood pool */
+    if (tx->ironwood_value_balance > 0) {
+        if (!MoneyRange(tx->ironwood_value_balance))
+            return -1;
+        value += tx->ironwood_value_balance;
+        if (!MoneyRange(value))
+            return -1;
+    }
     /* JoinSplit vpub_new: value FROM Sprout pool */
     for (size_t i = 0; i < tx->num_joinsplit; i++) {
         value += tx->v_joinsplit[i].vpub_new;

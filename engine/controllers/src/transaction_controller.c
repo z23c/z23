@@ -293,7 +293,7 @@ static bool rpc_tx_complete_wire(const struct transaction *tx, size_t length)
     if (!length || length % 2) return false;
     struct byte_stream wire;
     stream_init(&wire, length / 2);
-    bool ok = !wire.error && transaction_serialize(tx, &wire) &&
+    bool ok = !wire.error && transaction_serialize_wire(tx, &wire) &&
               !wire.error && wire.size == length / 2;
     stream_free(&wire);
     return ok;

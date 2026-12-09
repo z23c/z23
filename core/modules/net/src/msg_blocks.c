@@ -252,14 +252,15 @@ static bool msg_getdata_serve_tx(struct msg_processor *mp,
     if (tx_mempool_lookup(mp->mempool, &inv->hash, &tx)) {
         struct byte_stream tx_data;
         stream_init(&tx_data, 512);
-        transaction_serialize(&tx, &tx_data);
-
-        p2p_node_begin_message(node, "tx",
-                               mp->params->pchMessageStart);
-        p2p_node_write_message_data(node, tx_data.data, tx_data.size);
-        p2p_node_end_message(node);
+        if (transaction_serialize_wire(&tx, &tx_data) &&
+            !tx_data.error && tx_data.size > 0) {
+            p2p_node_begin_message(node, "tx",
+                                   mp->params->pchMessageStart);
+            p2p_node_write_message_data(node, tx_data.data, tx_data.size);
+            p2p_node_end_message(node);
+            sent = true;
+        }
         stream_free(&tx_data);
-        sent = true;
     }
     transaction_free(&tx);
     return sent;
@@ -292,7 +293,7 @@ static bool msg_getdata_serve_block(struct msg_processor *mp,
         } else {
             struct byte_stream blk_data;
             stream_init(&blk_data, 1024 * 1024);
-            if (block_serialize(&blk, &blk_data)) {
+            if (block_serialize_wire(&blk, &blk_data)) {
                 p2p_node_begin_message(node, "block",
                                        mp->params->pchMessageStart);
                 p2p_node_write_message_data(node, blk_data.data,
