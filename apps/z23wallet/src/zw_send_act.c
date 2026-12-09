@@ -99,6 +99,9 @@ bool zw_send_syncing(const struct zw_model *m, int64_t now_s)
     if (!zw_model_synced(m, now_s)) return true;
     if (m->profile != ZW_PROFILE_Z23 || !m->have_wallet || !m->wallet.known || m->wallet.current)
         return false;
+    if (zw_ironwood_release2_chain(m) && m->wallet.send_allowed && m->wallet.behind <= 0 &&
+        m->wallet.ironwood_ownership == ZW_OWNERSHIP_OBSERVED)
+        return false;
     return !(m->testnet && m->wallet.send_allowed && m->wallet.behind <= 0 &&
              m->wallet.scanned >= m->chain.blocks);
 }
@@ -296,6 +299,7 @@ static bool validate_form(struct zw_send *s, const struct zw_send_env *env)
         }
         chain = env->m->chain.chain;
     }
+    else if (zw_ironwood_release2_chain(env->m)) chain = env->m->chain.chain;
     bool syncing = zw_send_syncing(env->m, env->now_s);
     if (max_funds_blocked(s, env, &f, syncing)) return false;
     if (zw_send_validate(&s->form, &f, syncing, zw_test_coin_units(env->m), chain, err, sizeof(err)))

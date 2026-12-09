@@ -4942,6 +4942,35 @@ static void test_ironwood_shielded_addrs(void)
           zw_send_address_valid(iw_sap, "ironwood-rel2") && zw_receive_address_index(iw_sap) < 0);
 }
 
+static void test_ironwood_sync_and_sender(void)
+{
+    struct zw_model m = {0};
+    m.conn = ZW_CONN_ONLINE;
+    m.profile = ZW_PROFILE_Z23;
+    m.requested = ZW_PROFILE_RELEASE2;
+    m.testnet = true;
+    m.have_chain = m.have_wallet = m.have_net = true;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "ironwood-rel2");
+    m.chain.blocks = m.chain.headers = 1266;
+    m.chain.tiptime = NOW_S - 30;
+    m.net.connections = 2;
+    m.wallet.known = m.wallet.send_allowed = true;
+    m.wallet.current = false;
+    m.wallet.scanned = -1;
+    m.wallet.behind = 0;
+    m.wallet.ironwood_ownership = ZW_OWNERSHIP_OBSERVED;
+    CHECK("synced ironwood-rel2 with deferred Sapling scan is not reported as syncing",
+          !zw_send_syncing(&m, NOW_S));
+    m.wallet.behind = 1;
+    CHECK("ironwood-rel2 still reports syncing when blocks_behind > 0", zw_send_syncing(&m, NOW_S));
+    m.wallet.behind = 0;
+    m.wallet.ironwood_ownership = ZW_OWNERSHIP_UNOBSERVED;
+    CHECK("ironwood-rel2 still reports syncing without observed Ironwood ownership", zw_send_syncing(&m, NOW_S));
+    m.wallet.ironwood_ownership = ZW_OWNERSHIP_OBSERVED;
+    CHECK("ironwood-rel2 rejects legacy ztestsapling1 recipient address",
+          !zw_send_address_valid("ztestsapling1pl3mn4u2gllcsr8rw0k5ahw9qjqynr5avjnknrkr532fd2seqkrzy53qg2k80a4p8xzkwqedwwn", "ironwood-rel2"));
+}
+
 static void test_ironwood_addr_kind(void)
 {
     static const char iw_t[] = "N3tyusCY88JysF13Q9W7xAtEo9Sgk5hhQT3zfB";
@@ -4950,6 +4979,7 @@ static void test_ironwood_addr_kind(void)
           zw_receive_transparent_valid(iw_t, true) && !zw_receive_transparent_valid(iw_t, false) &&
           zw_send_address_valid(iw_t, "ironwood-rel2"));
     test_ironwood_shielded_addrs();
+    test_ironwood_sync_and_sender();
     CHECK("zs, ztestsapling, zregtestsapling, zc, t1 kinds stay intact",
           zw_addr_kind_of("zs1abc") == ZW_ADDR_SAPLING &&
           zw_addr_kind_of("ztestsapling1abc") == ZW_ADDR_SAPLING &&

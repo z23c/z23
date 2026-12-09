@@ -460,7 +460,7 @@ static struct zw_sender *sender_new(struct gui_window *win, const struct zw_opti
     if (m->requested == ZW_PROFILE_RELEASE2) s->opt.profile = ZW_PROFILE_RELEASE2;
     if (m->datadir[0]) zw_copy(s->opt.datadir, sizeof(s->opt.datadir), m->datadir);
     if (m->port) s->opt.rpcport = m->port;
-    s->z23 = s->opt.profile == ZW_PROFILE_Z23;
+    s->z23 = s->opt.profile != ZW_PROFILE_ZCLASSICD;
     s->cancel = zw_cancel_new();
     s->win = win;
     s->rpc.opt = &s->opt;
