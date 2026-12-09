@@ -181,6 +181,12 @@ void zcl_native_handle_dev_job_exec(const struct zcl_command_request *request,
                                "input.job_id");
         return;
     }
+#if !defined(_WIN32)
+    /* Start a dedicated session before writing <job>/pid so
+     * dev.loop.job.cancel's sid == pid guard matches this detached
+     * exec child and terminates its entire process tree. */
+    (void)setsid();
+#endif
     rc = zcl_dev_job_exec_run(id);
     if (rc < 0) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,

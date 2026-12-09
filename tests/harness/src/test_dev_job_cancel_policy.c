@@ -411,6 +411,74 @@ static int dc_fleet_gate_and_cancel(void)
     return failures;
 }
 
+static bool dc_exec_launch_double_fork(const char *id)
+{
+    pid_t mid = fork();
+    if (mid < 0)
+        return false;
+    if (mid == 0) {
+        (void)setsid();
+        pid_t gc = fork();
+        if (gc == 0) {
+            struct zcl_dev_job_hooks dh = {
+                .primary_checkout = g_repo,
+                .runner_direct = true,
+            };
+            zcl_dev_job_set_hooks(&dh);
+            struct dc_call ex;
+            dc_begin(&ex);
+            (void)json_push_kv_str(&ex.input, "job_id", id);
+            zcl_native_handle_dev_job_exec(&ex.request, &ex.reply);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    (void)waitpid(mid, NULL, 0);
+    return true;
+}
+
+static int dc_exec_setsid_cancel(void)
+{
+    int failures = 0;
+    struct dc_call c, w;
+    struct zcl_dev_job_hooks h = {
+        .primary_checkout = g_repo,
+        .launch = dc_exec_launch_double_fork,
+    };
+    struct json_value arr = {0}, s = {0};
+    TEST("dev.loop.job.exec: grandchild establishes sid==pid so cancel kills it") {
+        zcl_dev_job_set_hooks(&h);
+        dc_begin(&c);
+        (void)json_push_kv_str(&c.input, "cwd", g_repo);
+        (void)json_push_kv_bool(&c.input, "dedupe", false);
+        json_set_array(&arr);
+        json_set_str(&s, "make"); (void)json_push_back(&arr, &s);
+        json_set_str(&s, "--eval=all:;@sleep 30"); (void)json_push_back(&arr, &s);
+        json_set_str(&s, "all"); (void)json_push_back(&arr, &s);
+        json_free(&s);
+        (void)json_push_kv(&c.input, "argv", &arr);
+        json_free(&arr);
+        zcl_native_handle_dev_job_start(&c.request, &c.reply);
+        ASSERT(dc_ok(&c));
+        const char *id = dc_str(&c, "job_id");
+        long pid = dc_int(&c, "pid");
+        ASSERT(id[0] && pid > 1);
+        ASSERT_EQ((long)getsid((pid_t)pid), pid);
+        dc_begin(&w);
+        (void)json_push_kv_str(&w.input, "job_id", id);
+        zcl_native_handle_dev_loop_job_cancel(&w.request, &w.reply);
+        ASSERT(dc_ok(&w) && dc_bool(&w, "cancelled") && dc_int(&w, "rc") == -15);
+        dc_end(&w);
+        ASSERT(zcl_devloop_process_session_members((int64_t)pid, 0) == 0);
+        ASSERT(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+        dc_end(&c);
+        zcl_dev_job_set_hooks(&g_hooks);
+        PASS();
+    } _test_next:;
+    zcl_dev_job_set_hooks(&g_hooks);
+    return failures;
+}
+
 int test_dev_job_cancel_policy(void)
 {
     int failures = 0;
@@ -419,6 +487,7 @@ int test_dev_job_cancel_policy(void)
     failures += dc_policy_handler();
     failures += dc_cancel_real_session();
     failures += dc_fleet_gate_and_cancel();
+    failures += dc_exec_setsid_cancel();
     dc_restore();
     printf("dev_job_cancel_policy: %s\n", failures ? "FAIL" : "PASS");
     return failures;

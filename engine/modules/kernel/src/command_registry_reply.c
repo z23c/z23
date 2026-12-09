@@ -331,13 +331,23 @@ static bool ordinary_self_link_valid(const struct zcl_command_spec *spec,
         supervisor_next_valid(spec, input, data) || android_job_next_valid(spec, input, data);
 }
 
+static bool fleet_job_next_transport_ok(const struct json_value *input,
+                                        const struct json_value *data)
+{
+    const struct json_value *dtr = json_get(data, "transport");
+    bool is_tunnel = dtr && dtr->type == JSON_STR && !strcmp(json_get_str(dtr), "tunnel");
+    if (!is_tunnel) return input->num_children == 4;
+    return input->num_children == 5 &&
+           source_next_text(input, "transport", data, "transport");
+}
+
 /* A peer job may only wait on the exact live handle just observed. */
 static bool fleet_job_next_valid(const struct json_value *input, const struct json_value *data)
 {
     const struct json_value *state = json_get(data, "state");
     const struct json_value *op = json_get(input, "operation");
     if (!state || state->type != JSON_STR || !op || op->type != JSON_STR ||
-        strcmp(json_get_str(op), "wait") || input->num_children != 4) return false;
+        strcmp(json_get_str(op), "wait") || !fleet_job_next_transport_ok(input, data)) return false;
     const char *s = json_get_str(state);
     if (strcmp(s, "started") && strcmp(s, "attached") && strcmp(s, "running")) return false;
     return source_next_text(input, "job_id", data, "job_id") &&
