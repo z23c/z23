@@ -192,7 +192,7 @@ static void conf_str(char *dst, size_t cap, bool *seen, const char *v)
     if (*seen) return;
     *seen = true;
     if (strlen(v) < cap) memcpy(dst, v, strlen(v) + 1);
-    else zw_log("locate: a zclassic.conf value is longer than %u bytes; ignored", (unsigned)(cap - 1));
+    else zw_log("locate: conf value >%u B; ignored", (unsigned)(cap - 1));
 }
 
 static void conf_network_flag(const char *key, const char *value, struct conf *c)

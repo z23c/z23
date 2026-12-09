@@ -387,7 +387,7 @@ static bool pend_clear(struct zw_send *s)
     if (!zw_pending_erase(s->store)) {
         s->pend.active = s->pend.finished = true;
         zw_copy(s->pend.reason, sizeof(s->pend.reason), "The wallet could not clear the saved payment record.");
-        zw_log("send: could not clear payment record");
+        zw_log("send: clear record failed");
         return false;
     }
     memset(&s->pend, 0, sizeof(s->pend));
@@ -423,13 +423,13 @@ static const char *record_blocked(struct zw_send *s)
 static bool commit_allowed(struct zw_send *s)
 {
     if (unresolved(s)) {
-        zw_log("send: second confirm while unresolved; ignored");
+        zw_log("send: duplicate confirm ignored");
         open_dlg(s, ZW_DLG_INFO, "A payment is still being sent", k_still_sending);
         return false;
     }
     const char *blocked = record_blocked(s);
     if (!blocked) return true;
-    zw_log("send: cannot record payment; aborted");
+    zw_log("send: record aborted");
     open_dlg(s, ZW_DLG_ERROR, "Couldn't send", blocked);
     return false;
 }
@@ -438,7 +438,7 @@ static bool start_runner(struct zw_send *s, const struct zw_send_env *env, const
                          const char *plain)
 {
     if (!pend_begin(s, env, key)) { /* on disk before the first byte goes out, or nothing goes out */
-        zw_log("send: payment record write failed");
+        zw_log("send: record write failed");
         open_dlg(s, ZW_DLG_ERROR, "Couldn't send", "");
         snprintf(s->dlg_body, sizeof(s->dlg_body), "The wallet keeps a record of every payment on disk before it sends it, so that "
                  "a closed window or a crash can never lead to paying twice. It could not write that record to "
@@ -475,7 +475,7 @@ static void commit(struct zw_send *s, const struct zw_send_env *env, struct zw_s
         open_dlg(s, ZW_DLG_ERROR, "Couldn't send", "The wallet could not prepare this payment (out of memory or "
                  "no secure random numbers). Nothing was sent.");
     if (!ok) return;
-    zw_log("send: confirmed by the user; sending");
+    zw_log("send: confirmed");
     s->sent_form = s->form; /* put back if the node proves it was not sent */
     s->sent_shown = s->shown;
     zw_send_clear_form(s, env->ui);
@@ -490,6 +490,10 @@ static void open_memo(struct zw_send *s, const struct zw_send_env *env, size_t i
     const char *a;
     zw_trimmed(s->form.to[i].addr, &a);
     if (a[0] != 'z') {
+        if (s->form.to[i].memo[0]) {
+            s->form.to[i].memo[0] = 0;
+            return;
+        }
         ok_dlg(s, env->ui, ZW_DLG_ERROR, "Memos can only be used with z-addresses", "");
         snprintf(s->dlg_body, sizeof(s->dlg_body), "The memo field can only be used with a z-address.\n%.128s\ndoesn't look like "
                  "a z-address", s->form.to[i].addr);
@@ -787,13 +791,13 @@ static void checker_wake(struct zw_send *s, const struct zw_send_env *env, struc
     zw_sender_free(s->checker);
     s->checker = NULL;
     if (c.phase == ZW_SP_SENT) {
-        zw_log("send: check confirmed sent");
+        zw_log("send: check sent");
         if (s->dlg == ZW_DLG_UNKNOWN || s->dlg == ZW_DLG_ACK || s->dlg == ZW_DLG_QUIT) close_dlg(s);
         announce_sent(s, env, out, c.txid);
         return;
     }
     if (c.phase == ZW_SP_FAILED) {
-        zw_log("send: node proved not sent");
+        zw_log("send: not sent");
         pend_clear(s);
         open_dlg(s, ZW_DLG_INFO, "This payment was not sent", c.text);
         gui_ui_focus(env->ui, "se_ok");
@@ -819,8 +823,7 @@ bool zw_send_close_requested(struct zw_send *s, const struct zw_send_env *env)
 {
     if (!s || s->dlg == ZW_DLG_QUIT) return false; /* asked twice: close */
     if (!unresolved(s)) return false;
-    zw_log("send: close requested while a payment is %s; asking first",
-           s->pend.finished ? "of unknown outcome" : "being sent");
+    zw_log("send: close requested (%s)", s->pend.finished ? "unknown" : "sending");
     quit_dialog(s, env);
     return true;
 }
@@ -996,7 +999,7 @@ static void clear_acknowledged(struct zw_send *s, const struct zw_send_env *env,
         say(out, "Reconnect to the original node and RPC port before clearing this payment.", 5000);
         return;
     }
-    zw_log("send: user cleared unknown payment");
+    zw_log("send: unknown cleared");
     if (!pend_clear(s)) {
         zw_send_show_unknown(s, env);
         return;
@@ -1024,8 +1027,7 @@ static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, enum s
     } else if (code == SEND_ACT_ACK_YES && s->dlg == ZW_DLG_ACK) {
         clear_acknowledged(s, env, out);
     } else if (code == SEND_ACT_QUIT_YES && s->dlg == ZW_DLG_QUIT) {
-        zw_log("send: closing; %s", s->pend.active ? "the unresolved payment's record stays for the next start"
-                                                   : "no payment is pending");
+        zw_log("send: closing (%s)", s->pend.active ? "record kept" : "idle");
         close_dlg(s);
         out->quit = true;
     } else {
@@ -1157,6 +1159,22 @@ static bool act_from(struct zw_send *s, const char *a, enum send_action_code cod
     return true;
 }
 
+static void remove_rcpt(struct zw_send *s, const struct zw_send_env *env, size_t i)
+{
+    if (s->shown <= 1 || i >= s->shown) return;
+    for (size_t k = i; k + 1 < s->shown; k++) {
+        s->form.to[k] = s->form.to[k + 1];
+        zw_send_seed(env->ui, zw_send_addr_ids[k], s->form.to[k].addr, ZW_PAY_TO_MAX);
+        zw_send_seed(env->ui, zw_send_amt_ids[k], s->form.to[k].amount, ZW_AMOUNT_TEXT);
+    }
+    size_t last = --s->shown;
+    memset(&s->form.to[last], 0, sizeof(s->form.to[last]));
+    gui_ui_input_clear(env->ui, zw_send_addr_ids[last]);
+    gui_ui_input_clear(env->ui, zw_send_amt_ids[last]);
+    s->form.n = s->shown;
+    gui_ui_focus(env->ui, zw_send_addr_ids[i < s->shown ? i : s->shown - 1]);
+}
+
 static void act_page(struct zw_send *s, const struct zw_send_env *env, const char *a,
                      enum send_action_code code, struct zw_send_out *out)
 {
@@ -1167,7 +1185,8 @@ static void act_page(struct zw_send *s, const struct zw_send_env *env, const cha
     else if (code == SEND_ACT_MAX) s->max_on = !s->max_on;
     else if (code == SEND_ACT_ADD && s->shown < ZW_SEND_RCPT_MAX) {
         gui_ui_focus(env->ui, zw_send_addr_ids[s->shown++]);
-    } else if ((i = index_of(a, "send.memo.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX) open_memo(s, env, i);
+    } else if ((i = index_of(a, "send.remove.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX) remove_rcpt(s, env, i);
+    else if ((i = index_of(a, "send.memo.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX) open_memo(s, env, i);
     else if ((i = index_of(a, "send.book.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX)
         act_book(s, env, i, out);
 }

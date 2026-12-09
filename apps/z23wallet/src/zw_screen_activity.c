@@ -178,6 +178,13 @@ static void search_open(struct zw_model *m, struct gui_ui *ui)
     gui_ui_focus(ui, "a_search");
 }
 
+static void search_close_focus(struct zw_model *m, struct gui_ui *ui)
+{
+    m->menu = ZW_MENU_NONE;
+    zw_activity_search_close(m, ui);
+    gui_ui_focus(ui, gui_tree_find(ui->tree, "a_table") >= 0 ? "a_table" : "nav_activity");
+}
+
 bool zw_activity_search_key(struct zw_model *m, struct gui_ui *ui, const struct gui_event *ev)
 {
     if (ev->type != GUI_EV_KEY || !ev->key.down) return false;
@@ -186,9 +193,7 @@ bool zw_activity_search_key(struct zw_model *m, struct gui_ui *ui, const struct 
         return true;
     }
     if (ev->key.key != GUI_KEY_ESCAPE || !m->av.search_open) return false;
-    m->menu = ZW_MENU_NONE;
-    zw_activity_search_close(m, ui);
-    gui_ui_focus(ui, gui_tree_find(ui->tree, "a_table") >= 0 ? "a_table" : "nav_activity");
+    search_close_focus(m, ui);
     return true;
 }
 
@@ -199,6 +204,8 @@ bool zw_activity_search_action(struct zw_model *m, struct gui_ui *ui, const char
         gui_ui_input_clear(ui, "a_search");
         zw_activity_search_sync(m, ui);
         gui_ui_focus(ui, "a_search");
+    } else if (m->av.search_open && !strcmp(name, "activity.close")) {
+        search_close_focus(m, ui);
     } else return false;
     return true;
 }
@@ -304,6 +311,7 @@ static void search_bar(struct gui_tree *t)
     gui_attr(t, GUI_A_GROW, 1);
     gui_text_bind(t, "a_matches", GS_MUTED, "activity.matches");
     gui_button(t, "a_clear", GS_BUTTON, "Clear", "activity.clear");
+    gui_button(t, "a_close", GS_BUTTON, "Close", "activity.close");
     gui_end(t);
 }
 
@@ -430,14 +438,13 @@ static void search_status(const struct zw_model *m, struct gui_ui *ui)
 {
     if (!m->av.search_open) return;
     size_t total = m->act ? m->act->n : 0, matches = tx_count(m);
-    char count[64];
     if (m->av.search[0] && total && !m->act->matches)
-        zw_copy(count, sizeof(count), "Search unavailable");
+        gui_ui_set(ui, "activity.matches", "Search unavailable");
     else if (m->av.search[0] && !matches)
-        zw_copy(count, sizeof(count), "No matching transactions");
+        gui_ui_set(ui, "activity.matches", "No matching transactions");
     else
-        snprintf(count, sizeof(count), "%zu of %zu", matches, total);
-    gui_ui_set(ui, "activity.matches", count);
+        zw_publish_text(ui, "activity.matches", "%llu of %llu",
+                        (unsigned long long)matches, (unsigned long long)total);
 }
 
 void zw_activity_publish(const struct zw_model *m, struct gui_ui *ui)

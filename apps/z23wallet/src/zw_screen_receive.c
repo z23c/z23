@@ -199,17 +199,20 @@ static void request_controls(struct gui_tree *t, const struct zw_model *m)
         gui_attr(t, GUI_A_H, 34);
         gui_last_style(t, GS_BACKUP_INPUT);
     }
-    if (m->rcv.request_ready)
+    if (m->rcv.request_ready) {
+        zw_body_row(t, "r_req_btns", 8);
         gui_button(t, "r_copyreq", GS_BUTTON_PRIMARY, "Copy payment request", "receive.copy_request");
+        gui_button(t, "r_clearreq", GS_BACKUP_BTN, "Clear", "receive.clear_request");
+        gui_spacer(t, 1);
+        gui_end(t);
+    }
 }
 
 static void receive_open(struct gui_tree *t)
 {
     zw_scroll_column(t, "r_page_wrap", GS_BACKUP_PAGE, 16);
     gui_attr(t, GUI_A_PAD, 16);
-    gui_box(t, "r_group", GUI_COL, GS_BACKUP_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 12);
+    zw_box_inset(t, "r_group", GUI_COL, GS_BACKUP_CARD, 16, 12);
 }
 
 static void receive_close(struct gui_tree *t)

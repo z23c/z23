@@ -69,10 +69,10 @@ static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
     if ((size_t)r >= cap) return;
     size_t o = (size_t)r;
     if (m->report.ntried == 0) {
-        r = snprintf(buf + o, cap - o, "No folder could be searched.\n");
-        if (r < 0) { buf[o] = 0; return; }
-        if ((size_t)r >= cap - o) return;
-        o += (size_t)r;
+        static const char k_no_dir[] = "No folder could be searched.\n";
+        zw_copy(buf + o, cap - o, k_no_dir);
+        if (sizeof(k_no_dir) - 1 >= cap - o) return;
+        o += sizeof(k_no_dir) - 1;
     }
     size_t paths = zw_connect_paths(m, DASH, buf + o, cap - o);
     if (paths >= cap - o) return;
@@ -112,7 +112,7 @@ void zw_connect_text(const struct zw_model *m, char *buf, size_t cap)
     if (live_warmup(m, buf, cap)) return;
     if (m->auto_boot_warming) { zw_copy(buf, cap, ZW_AUTOBOOT_STATUS); return; }
     switch (m->conn) {
-    case ZW_CONN_STARTING: snprintf(buf, cap, "Looking for your node" ELLIPSIS); break;
+    case ZW_CONN_STARTING: zw_copy(buf, cap, "Looking for your node" ELLIPSIS); break;
     case ZW_CONN_NOT_FOUND: not_found_text(m, buf, cap); break;
     case ZW_CONN_REFUSED:
         if (m->requested == ZW_PROFILE_RELEASE2)

@@ -378,7 +378,7 @@ bool zw_pending_load(struct zw_pending *p, const char *path)
     if (!ok) {
         memset(p, 0, sizeof(*p));
         zw_copy(p->reason, sizeof(p->reason), k_unreadable);
-        zw_log("send: unreadable record; treating as unknown");
+        zw_log("send: unreadable record");
     }
     p->active = true;
     p->finished = true; /* whatever ran it has stopped */
@@ -657,7 +657,7 @@ void zw_view_cache_save(const char *dir, const struct zw_model *m, char last[ZW_
     view_cache_format(text, v);
     if (!*text || !strcmp(text, last) || !store_path(dir, "view-cache.txt", path)) return;
     if (zw_private_write(path, text)) memcpy(last, text, strlen(text) + 1);
-    else zw_log("wallet: could not save the balance view cache");
+    else zw_log("wallet: cache save failed");
 }
 
 void zw_send_open_store(struct zw_send *s, const char *dir)
@@ -668,5 +668,5 @@ void zw_send_open_store(struct zw_send *s, const char *dir)
     zw_copy(s->store_dir, sizeof(s->store_dir), dir);
     s->store_open = true;
     s->form.explicit_fee = read_custom_fees(s);
-    if (!dir[0]) zw_log("send: no state dir; sending disabled");
+    if (!dir[0]) zw_log("send: no state dir");
 }

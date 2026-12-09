@@ -104,7 +104,7 @@ static ZW_THREAD_MAIN worker_main(void *arg)
     struct zw_worker *w = arg;
     struct zw_result *res = zcl_malloc(sizeof(*res), "zw_result");
     if (!res) {
-        zw_log("read worker: out of memory; no node data will arrive");
+        zw_log("worker: out of memory");
         return 0;
     }
     zw_mutex_lock(&w->mu);
@@ -172,7 +172,7 @@ struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_option
     w->started = true;
     return w;
 fail_cond:
-    zw_log("cannot start the read worker thread");
+    zw_log("worker: thread start failed");
     zw_cond_destroy(&w->cv);
 fail_mutex:
     zw_mutex_destroy(&w->mu);

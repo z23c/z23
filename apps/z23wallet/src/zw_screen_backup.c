@@ -84,9 +84,7 @@ void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m)
 /* Elevated Greenback card: fill, 1 px border, caption inside the top-left. */
 static void zw_backup_card_begin(struct gui_tree *t, const char *id, const char *title)
 {
-    gui_box(t, id, GUI_COL, GS_BACKUP_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 10);
+    zw_box_inset(t, id, GUI_COL, GS_BACKUP_CARD, 16, 10);
     gui_text(t, NULL, GS_BACKUP_CAPTION, title);
 }
 
@@ -165,6 +163,8 @@ static void zw_backup_phrase_buttons(struct gui_tree *t, const struct zw_phrase_
     gui_button(t, showing ? "phrase_hide" : "phrase_show", GS_BACKUP_BTN,
                showing ? "Hide phrase" : "Show phrase", showing ? "phrase.hide" : "phrase.show");
     if (!showing && p->pending) gui_flag(t, GUI_F_DISABLED);
+    if (showing && p->checking)
+        gui_button(t, "backup_back", GS_BACKUP_BTN, "Back to phrase", "phrase.back");
     if (showing && !p->checking && !p->verified)
         gui_button(t, "backup_wrote", GS_BACKUP_BTN, "I wrote it down", "phrase.quiz");
     gui_spacer(t, 1);
@@ -183,15 +183,14 @@ static void zw_backup_status(struct gui_tree *t, const struct zw_model *m)
     size_t uncovered = json_size(&p->uncovered);
     size_t funded = p->coverage.n;
     if (!uncovered) zw_copy(status, sizeof(status), base);
-    else if (!m->rcv.fresh)
-        snprintf(status, sizeof(status), "%s \xC2\xB7 Older addresses aren't in it, so keep a wallet.dat copy too.", base);
-    else if (!funded)
-        snprintf(status, sizeof(status), "%s \xC2\xB7 Older addresses aren't in it; none of them holds money.", base);
-    else if (funded == 1 && !p->coverage.more)
-        snprintf(status, sizeof(status), "%s \xC2\xB7 1 older address with money isn't in it, so keep a wallet.dat copy too.", base);
-    else
-        snprintf(status, sizeof(status), "%s \xC2\xB7 %zu%s older addresses with money aren't in it, so keep a wallet.dat copy too.",
-                 base, funded, p->coverage.more ? "+" : "");
+    else if (!m->rcv.fresh || !funded)
+        snprintf(status, sizeof(status), "%s \xC2\xB7 Older addresses aren't in it%s", base,
+                 !m->rcv.fresh ? ", so keep a wallet.dat copy too." : "; none of them holds money.");
+    else {
+        bool one = funded == 1 && !p->coverage.more;
+        snprintf(status, sizeof(status), "%s \xC2\xB7 %zu%s older address%s with money %s in it, so keep a wallet.dat copy too.",
+                 base, funded, p->coverage.more ? "+" : "", one ? "" : "es", one ? "isn't" : "aren't");
+    }
     zw_text_wrap(t, "phrase_status", p->verified ? GS_BACKUP_OK : GS_BACKUP_WARN, status);
 }
 
@@ -223,9 +222,7 @@ static void zw_backup_funded_line(struct gui_tree *t, const struct zw_model *m,
     bool pub = r->kind == ZW_ADDR_PUBLIC;
     zw_amount_format_net(r->zat, amount, sizeof(amount), zw_test_coin_units(m));
     snprintf(action, sizeof(action), "phrase.move.%u", index);
-    gui_box(t, NULL, GUI_ROW, GS_BACKUP_ROW);
-    gui_attr(t, GUI_A_PAD, 8);
-    gui_attr(t, GUI_A_GAP, 10);
+    zw_box_inset(t, NULL, GUI_ROW, GS_BACKUP_ROW, 8, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     gui_text(t, NULL, pub ? GS_PILL_PUBLIC : GS_PILL_PRIVATE, pub ? "PUBLIC" : "Private");
     gui_text(t, NULL, GS_BACKUP_BODY, r->addr);

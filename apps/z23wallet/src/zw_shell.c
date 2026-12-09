@@ -119,7 +119,7 @@ void zw_text_bind_wrap(struct gui_tree *t, const char *id, enum gui_style style,
 
 void zw_publish_text(struct gui_ui *ui, const char *key, const char *fmt, ...)
 {
-    char text[400] = "";
+    char text[600] = "";
     va_list args;
     va_start(args, fmt);
     vsnprintf(text, sizeof(text), fmt, args);
@@ -131,9 +131,9 @@ void zw_publish_text(struct gui_ui *ui, const char *key, const char *fmt, ...)
 void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, const char *body)
 {
     char id[GUI_ID_MAX];
-    snprintf(id, sizeof(id), "%s_group", prefix);
+    zw_suffix_id(id, prefix, "_group");
     zw_group_begin(t, id, title, 26, 17, true);
-    snprintf(id, sizeof(id), "%s_soon", prefix);
+    zw_suffix_id(id, prefix, "_soon");
     zw_text_wrap(t, id, GS_MUTED, body);
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);

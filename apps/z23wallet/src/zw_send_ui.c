@@ -28,7 +28,7 @@ void zw_send_free(struct zw_send *s)
 {
     if (!s) return;
     if (zw_send_busy(s)) /* a payment is only ever sent after its record is on disk */
-        zw_log("send: WARNING: closing mid-send; record kept as unknown");
+        zw_log("send: closing mid-send");
     zw_sender_free(s->runner);
     zw_sender_free(s->checker);
     zw_send_lock_drop(&s->lock, s->store);
@@ -42,7 +42,7 @@ void zw_send_free(struct zw_send *s)
  * node's record and is shown again when the wallet is back on it. */
 static void leave_node(struct zw_send *s)
 {
-    if (s->pend.active) zw_log("send: node changed; unresolved record stays with its node");
+    if (s->pend.active) zw_log("send: node changed; record kept");
     memset(&s->pend, 0, sizeof(s->pend));
     if (s->dlg == ZW_DLG_UNKNOWN || s->dlg == ZW_DLG_ACK || s->dlg == ZW_DLG_QUIT) {
         s->dlg = ZW_DLG_NONE;
@@ -61,7 +61,7 @@ static void hold_node(struct zw_send *s)
     zw_copy(s->held_note, sizeof(s->held_note), "The wallet is now connected to another node. The payment being "
             "sent stays with the node it went through, and this page moves to the new node once that payment "
             "has finished.");
-    zw_log("send: node changed mid-send; record stays bound to its node");
+    zw_log("send: node changed mid-send");
 }
 
 /* Take the node's lock; a second window on the same node may only look. */
@@ -70,8 +70,7 @@ static void lock_node(struct zw_send *s)
     bool elsewhere = false;
     if (zw_send_lock_take(s->store, &s->lock, &elsewhere)) return;
     s->locked_out = elsewhere;
-    zw_log(elsewhere ? "send: another window holds payment record; read-only here"
-                     : "send: cannot lock payment record; send blocked if unsaved");
+    zw_log(elsewhere ? "send: record locked elsewhere" : "send: record lock failed");
 }
 
 static bool can_leave_node(struct zw_send *s)
@@ -106,7 +105,7 @@ bool zw_send_bind(struct zw_send *s, const struct zw_send_env *env)
     if (!zw_send_store_path(s->store_dir, id, s->store, sizeof(s->store))) return false;
     lock_node(s);
     zw_send_other_records(s->store_dir, s->store, s->other_note, sizeof(s->other_note));
-    if (s->other_note[0]) zw_log("send: other node's payment record kept untouched");
+    if (s->other_note[0]) zw_log("send: other node record kept");
     struct zw_pending p;
     if (!zw_pending_load(&p, s->store)) return false;
     s->pend = p;
@@ -114,7 +113,7 @@ bool zw_send_bind(struct zw_send *s, const struct zw_send_env *env)
         zw_send_unknown_text(s, zw_test_coin_units(m));
         s->focus_unknown = true;
     }
-    zw_log("send: a payment of unknown outcome through this node waits on the Send page");
+    zw_log("send: unknown payment pending");
     return true;
 }
 

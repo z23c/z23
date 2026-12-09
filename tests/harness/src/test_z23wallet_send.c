@@ -1800,6 +1800,35 @@ static void page_review_handover(void)
     page_down(&p);
 }
 
+static void page_ux24_remove_and_memo(struct page *p)
+{
+    CHECK("memo button switches to Edit private note once saved",
+          !strcmp(node_label(p, "s_memo1"), "Edit private note"));
+    type(p, "s_addr1", T1);
+    CHECK("orphaned memo on t-address enables Clear note and clears on click",
+          !node_disabled(p, "s_memo1") && !strcmp(node_label(p, "s_memo1"), "Clear note"));
+    act(p, "send.memo.1", NULL);
+    CHECK("Clear note removes orphaned memo and disables memo button",
+          !zw_send_form(p->s)->to[0].memo[0] && node_disabled(p, "s_memo1"));
+    type(p, "s_addr1", Z1);
+    act(p, "send.add", NULL);
+    act(p, "send.add", NULL);
+    type(p, "s_addr2", T1);
+    type(p, "s_amt2", "0.5");
+    type(p, "s_addr3", Z1);
+    type(p, "s_amt3", "0.25");
+    CHECK("multi-recipient shows Remove buttons",
+          p->s->view.nrcpt == 3 && has_node(p, "s_rm1") && has_node(p, "s_rm2") && has_node(p, "s_rm3"));
+    act(p, "send.remove.2", NULL);
+    CHECK("removing middle recipient shifts row 3 into row 2 and preserves row 1",
+          p->s->view.nrcpt == 2 && !strcmp(zw_send_form(p->s)->to[0].addr, Z1) &&
+          !strcmp(zw_send_form(p->s)->to[0].amount, "1") &&
+          !strcmp(zw_send_form(p->s)->to[1].addr, Z1) && !strcmp(zw_send_form(p->s)->to[1].amount, "0.25"));
+    act(p, "send.remove.2", NULL);
+    CHECK("removing last extra recipient returns to 1 row with no Remove button",
+          p->s->view.nrcpt == 1 && !has_node(p, "s_rm1") && !strcmp(zw_send_form(p->s)->to[0].addr, Z1));
+}
+
 /* Syncing: the gate, a memo, a second recipient, Discard, a look-alike. */
 static void page_syncing(struct page *p)
 {
@@ -1816,6 +1845,7 @@ static void page_syncing(struct page *p)
     act(p, "send.memo.ok", "send_memo_preview");
     CHECK("memo for a z-address: kept and previewed",
           !strcmp(zw_send_form(p->s)->to[0].memo, "thanks for lunch") && has_node(p, "s_r1_memo"));
+    page_ux24_remove_and_memo(p);
     act(p, "send.add", NULL);
     CHECK("Add Recipient adds a second box", has_node(p, "s_addr2") && p->s->view.nrcpt == 2);
     act(p, "send.cancel", "send_discard");

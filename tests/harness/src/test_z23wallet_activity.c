@@ -721,6 +721,10 @@ static void search_edit_checks(struct scene *s)
     CHECK("Clear keeps the bar open and returns focus to its input",
           zw_activity_search_action(&s->m, s->ui, "activity.clear") && s->m.av.search_open &&
           search_count(s) == 11 && !strcmp(s->ui->focus, "a_search"));
+    CHECK("Close button dismisses the search bar by mouse",
+          node_of(s, "a_close") && zw_activity_search_action(&s->m, s->ui, "activity.close") &&
+          !s->m.av.search_open && zw_activity_search_action(&s->m, s->ui, "activity.find") &&
+          s->m.av.search_open);
 }
 
 static void search_details(struct scene *s)

@@ -105,7 +105,7 @@ static void set_keyed(struct zw_sender *s, bool keyed)
 /* The node proved nothing was sent. */
 static void fail(struct zw_sender *s, const char *text)
 {
-    zw_log("send: not sent; the page explains it");
+    zw_log("send: failed");
     publish(s, ZW_SP_FAILED, NULL, NULL, text, text);
 }
 
@@ -126,7 +126,7 @@ static enum answer on_z23_state(struct zw_sender *s, const struct json_value *re
     zw_flow_z23_state(res, &v);
     switch (v.state) {
     case ZW_FLOW_SENT:
-        zw_log("send: the node committed the transaction");
+        zw_log("send: committed");
         publish(s, ZW_SP_SENT, NULL, v.txid, "", NULL);
         return A_DONE;
     case ZW_FLOW_SENDING:
@@ -142,13 +142,13 @@ static enum answer on_answer(struct zw_sender *s, const struct json_value *res, 
     if (res->type == JSON_STR) {
         const char *v = json_get_str(res);
         if (zw_txid_ok(v)) { /* a node that sends synchronously and returns the txid */
-            zw_log("send: the node returned the transaction");
+            zw_log("send: txid returned");
             publish(s, ZW_SP_SENT, NULL, v, "", NULL);
             return A_DONE;
         }
         if (zw_opid_ok(v)) {
             zw_copy(opid, cap, v);
-            zw_log("send: submitted; polling the operation");
+            zw_log("send: polling op");
             publish(s, ZW_SP_PROGRESS, v, NULL, ZW_TXT_SENDING, NULL);
             return A_POLL;
         }
@@ -488,7 +488,7 @@ static struct zw_sender *sender_run(struct zw_sender *s, zw_thread_fn fn)
         }
         zw_mutex_destroy(&s->mu);
     }
-    zw_log("send: cannot start the send thread");
+    zw_log("send: thread start failed");
     sender_drop(s);
     return NULL;
 }

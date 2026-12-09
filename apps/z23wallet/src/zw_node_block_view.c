@@ -24,9 +24,8 @@ static void block_row(struct gui_tree *t, const struct zw_block *row, unsigned i
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
     gui_text(t, NULL, GS_AMOUNT, height);
     zw_digit_id(id, "nb_age0", '0', index);
-    gui_text_bind(t, id, GS_BACKUP_MUTED, id);
+    zw_text_bind_wrap(t, id, GS_BACKUP_MUTED, id);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_flag(t, GUI_F_WRAP);
     zw_digit_id(id, "block.copy0", '0', index);
     zw_button_height(t, id, GS_BACKUP_BTN, "Copy hash", id, 30);
     gui_end(t);
@@ -145,13 +144,13 @@ void zw_node_blocks_publish(const struct zw_model *m, struct gui_ui *ui, int64_t
     gui_ui_set(ui, "nb_lookup_hash", lookup);
     for (size_t i = 0; i < m->node_blocks.count; i++) {
         const struct zw_block *r = &m->node_blocks.rows[i];
-        char key[GUI_ID_MAX], age[48], bytes[48], text[144];
+        char key[GUI_ID_MAX], age[48], bytes[48];
         zw_digit_id(key, "nb_age0", '0', i);
         zw_node_format_age(now_s >= r->timestamp ? now_s - r->timestamp : 0, age, sizeof(age));
         if (r->bytes >= 10240) snprintf(bytes, sizeof(bytes), "%.1f KB", (double)r->bytes / 1024.0);
         else snprintf(bytes, sizeof(bytes), "%" PRId64 " bytes", r->bytes);
-        snprintf(text, sizeof(text), "%s · %zu %s · %s", age, r->txs, r->txs == 1 ? "transaction" : "transactions", bytes);
-        gui_ui_set(ui, key, text);
+        zw_publish_text(ui, key, "%s · %llu %s · %s", age, (unsigned long long)r->txs,
+                        r->txs == 1 ? "transaction" : "transactions", bytes);
     }
 }
 

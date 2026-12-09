@@ -44,10 +44,8 @@ static void kpi_card(struct gui_tree *t, const char *id, const char *cap, const 
                      const char *val_bind, enum gui_style val_style)
 {
     char cid[GUI_ID_MAX], vid[GUI_ID_MAX];
-    gui_box(t, id, GUI_COL, GS_CARD);
+    zw_box_inset(t, id, GUI_COL, GS_CARD, 16, 4);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 4);
     zw_suffix_id(cid, id, "_cap");
     if (cap_bind) gui_text_bind(t, cid, GS_BACKUP_CAPTION, cap_bind);
     else gui_text(t, cid, GS_BACKUP_CAPTION, cap);
@@ -68,9 +66,7 @@ static void node_tiles(struct gui_tree *t)
 
 static void chart_card(struct gui_tree *t, const struct zw_model *m, bool back)
 {
-    gui_box(t, "n_chart_card", GUI_COL, GS_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_box_inset(t, "n_chart_card", GUI_COL, GS_CARD, 16, 8);
     if (back) {
         gui_attr(t, GUI_A_GROW, 1);
         gui_button(t, "a_chart_back", GS_BUTTON_SECONDARY, "Back to node details", "node.chart.back");
@@ -82,17 +78,14 @@ static void chart_card(struct gui_tree *t, const struct zw_model *m, bool back)
 static void node_detail(struct gui_tree *t, const struct zw_model *m, bool compact)
 {
     bool online = m->conn == ZW_CONN_ONLINE;
-    gui_box(t, "n_group", GUI_COL, GS_CARD);
+    zw_box_inset(t, "n_group", GUI_COL, GS_CARD, 16, 8);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, 8);
     gui_text_bind(t, "a_nodeline", GS_BODY, "adv.node");
     gui_flag(t, GUI_F_ELLIPSIS);
     gui_text_bind(t, "a_p2p", GS_MUTED, "adv.p2p");
     gui_text_bind(t, "a_datadir", GS_MUTED, "adv.datadir");
     gui_flag(t, GUI_F_ELLIPSIS | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    gui_box(t, "a_btns", GUI_ROW, GS_BODY);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_body_row(t, "a_btns", 8);
     gui_button(t, "a_copy", GS_BUTTON_SECONDARY, "Copy diagnostics", "node.copy");
     if (compact && online && m->node_scan.started)
         gui_button(t, "a_chart", GS_BUTTON_SECONDARY, "Hashrate history", "node.chart.open");
@@ -183,6 +176,6 @@ void zw_advanced_publish(const struct zw_model *m, struct gui_ui *ui)
     gui_ui_set(ui, "adv.height", m->have_chain ? a : "Loading...");
     solps_text(m, ui);
     p2p_text(m, peers, ui);
-    snprintf(t, sizeof(t), "Data folder: %s", m->datadir);
-    gui_ui_set(ui, "adv.datadir", m->datadir[0] ? t : "");
+    if (m->datadir[0]) zw_publish_text(ui, "adv.datadir", "Data folder: %s", m->datadir);
+    else gui_ui_set(ui, "adv.datadir", "");
 }

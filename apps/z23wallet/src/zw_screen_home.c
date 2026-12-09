@@ -143,13 +143,11 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 {
     bool swap = empty_wallet(m); /* total 0: Receive becomes primary and default */
     zw_body_row(t, "h_actions", 10);
-    gui_button(t, "h_send", swap ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY, "Send", "home.send");
+    zw_button_height(t, "h_send", swap ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY, "Send", "home.send", 46);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_H, 46);
     if (!swap) gui_flag(t, GUI_F_DEFAULT);
-    gui_button(t, "h_receive", swap ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY, "Receive", "home.receive");
+    zw_button_height(t, "h_receive", swap ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY, "Receive", "home.receive", 46);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_H, 46);
     if (swap) gui_flag(t, GUI_F_DEFAULT);
     gui_end(t);
 }

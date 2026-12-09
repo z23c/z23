@@ -52,7 +52,7 @@ bool zw_activity_export_selected(const struct zw_model *report, const char *path
         /* A successful rename closes the staged handle before the final
          * directory barrier. Retire only an uncommitted stage. */
         if (stage.file.native != UINTPTR_MAX) (void)platform_private_staging_retire(&stage);
-        zw_log("could not complete atomic file publication");
+        zw_log("atomic publish failed");
     }
     platform_private_staging_close(&stage);
     return ok;

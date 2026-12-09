@@ -39,17 +39,7 @@ static void label(struct gui_tree *t, const char *id, const char *text, int w)
 
 static void green_card(struct gui_tree *t, const char *id, const char *title, int gap)
 {
-    gui_box(t, id, GUI_COL, GS_BACKUP_CARD);
-    gui_attr(t, GUI_A_PAD, 16);
-    gui_attr(t, GUI_A_GAP, gap);
-    gui_text(t, NULL, GS_BACKUP_CAPTION, title);
-}
-
-static void green_panel(struct gui_tree *t, const char *id, const char *title)
-{
-    gui_box(t, id, GUI_COL, GS_BACKUP_ROW);
-    gui_attr(t, GUI_A_PAD, 12);
-    gui_attr(t, GUI_A_GAP, 8);
+    zw_box_inset(t, id, GUI_COL, GS_BACKUP_CARD, 16, gap);
     gui_text(t, NULL, GS_BACKUP_CAPTION, title);
 }
 
@@ -70,10 +60,9 @@ static void pay_from(struct gui_tree *t, const struct zw_send_view *v)
 {
     green_card(t, "s_payfrom", "Pay from", 10);
     row_begin(t, "s_from_row");
-    gui_button(t, "s_from", GS_BACKUP_BTN, v->nfrom ? v->from_label : "No address holds a balance yet",
-               "send.from");
+    zw_button_height(t, "s_from", GS_BACKUP_BTN, v->nfrom ? v->from_label : "No address holds a balance yet",
+                     "send.from", 34);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_attr(t, GUI_A_H, 34);
     if (!v->nfrom) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
     row_begin(t, "s_avail_row");
@@ -124,8 +113,11 @@ static void recipient_second_row(struct gui_tree *t, const struct zw_send_view *
     }
     recipient_id(id, "s_memo1", i);
     recipient_id(act, "send.memo.1", i);
-    zw_button_height(t, id, GS_BACKUP_BTN, "Add private note", act, 34);
-    if (!v->memo_on[i]) gui_flag(t, GUI_F_DISABLED);
+    const char *mlbl = v->memo_dropped[i] ? "Clear note"
+                     : (v->memo_on[i] && v->memo_preview[i][0]) ? "Edit private note"
+                     : "Add private note";
+    zw_button_height(t, id, GS_BACKUP_BTN, mlbl, act, 34);
+    if (!v->memo_on[i] && !v->memo_dropped[i]) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
     if (v->memo_preview[i][0]) {
         recipient_id(id, "s_r1_memo", i);
@@ -133,18 +125,33 @@ static void recipient_second_row(struct gui_tree *t, const struct zw_send_view *
     }
 }
 
+static void recipient_panel(struct gui_tree *t, const struct zw_send_view *v, size_t i)
+{
+    char id[GUI_ID_MAX], act[GUI_ID_MAX], title[GUI_ID_MAX];
+    recipient_id(id, "s_r1", i);
+    recipient_id(title, "Recipient 1", i);
+    zw_box_inset(t, id, GUI_COL, GS_BACKUP_ROW, 12, 8);
+    if (v->nrcpt > 1) {
+        recipient_id(id, "s_r1_hdr", i);
+        row_begin(t, id);
+        gui_text(t, NULL, GS_BACKUP_CAPTION, title);
+        gui_spacer(t, 1);
+        recipient_id(id, "s_rm1", i);
+        recipient_id(act, "send.remove.1", i);
+        zw_button_height(t, id, GS_BACKUP_BTN, "Remove", act, 28);
+        gui_end(t);
+    } else {
+        gui_text(t, NULL, GS_BACKUP_CAPTION, title);
+    }
+    recipient_first_row(t, v, i);
+    recipient_second_row(t, v, i);
+    gui_end(t);
+}
+
 static void send_to(struct gui_tree *t, const struct zw_send_view *v)
 {
-    char id[GUI_ID_MAX], title[24];
     green_card(t, "s_sendto", "Send To", 10);
-    for (size_t i = 0; i < v->nrcpt; i++) {
-        recipient_id(id, "s_r1", i);
-        snprintf(title, sizeof(title), "Recipient %zu", i + 1);
-        green_panel(t, id, title);
-        recipient_first_row(t, v, i);
-        recipient_second_row(t, v, i);
-        gui_end(t);
-    }
+    for (size_t i = 0; i < v->nrcpt; i++) recipient_panel(t, v, i);
     row_begin(t, "s_add_row");
     zw_button_height(t, "s_add", GS_BACKUP_BTN, "Add Recipient", "send.add", 34);
     if (!v->can_add) gui_flag(t, GUI_F_DISABLED);
@@ -259,7 +266,7 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
 static void memo_pager(struct gui_tree *t, size_t row, size_t start, size_t end, size_t total)
 {
     char id[GUI_ID_MAX], action[32], label[64];
-    snprintf(id, sizeof(id), "sc_memo_nav%zu", row);
+    recipient_id(id, "sc_memo_nav1", row - 1);
     zw_body_row(t, id, 8);
     recipient_id(id, "sc_memo_prev1", row - 1);
     recipient_id(action, "send.review.prev.1", row - 1);
@@ -421,11 +428,14 @@ static void memo_dialog(struct gui_tree *t, const struct zw_send *s)
     snprintf(count, sizeof(count), "%u / %d", (unsigned)s->view.memo_len, ZW_MEMO_MAX); /* memoDialog's counter */
     gui_text(t, "sm_count", over ? GS_WARN_TEXT : GS_MUTED, count);
     gui_flag(t, GUI_F_RIGHT);
-    const struct gui_dialog_button b[3] = {
+    static const struct gui_dialog_button base[3] = {
         { "sm_reply", "Include Reply Address", "send.memo.reply", GS_BUTTON_SECONDARY, false, false },
-        { "sm_ok", "OK", "send.memo.ok", GS_BUTTON_PRIMARY, false, over },
+        { "sm_ok", "OK", "send.memo.ok", GS_BUTTON_PRIMARY, false, false },
         { "sm_cancel", "Cancel", "send.close.memo", GS_BUTTON_SECONDARY, false, false },
     };
+    struct gui_dialog_button b[3];
+    memcpy(b, base, sizeof(b));
+    b[1].disabled = over;
     gui_dialog_buttons(t, "sm_btns", b, 3);
     gui_dialog_close(t);
     if (!s->reveal_open) return;

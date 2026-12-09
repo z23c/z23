@@ -110,13 +110,18 @@ static void zw_backup_erase_tree(struct gui_tree *t)
     }
 }
 
+static void zw_backup_clear_quiz(struct app *a)
+{
+    for (size_t i = 0; i < ZW_BACKUP_CHECKS; i++) gui_ui_input_clear(a->ui, zw_backup_quiz_ids[i]);
+    a->phrase.checking = false;
+    a->phrase.check_error = NULL;
+}
+
 static void zw_backup_erase_words(struct app *a)
 {
     if (a->phrase.words[0][0]) zw_backup_erase_tree(a->tree);
     memory_cleanse(a->phrase.words, sizeof(a->phrase.words));
-    for (size_t i = 0; i < ZW_BACKUP_CHECKS; i++) gui_ui_input_clear(a->ui, zw_backup_quiz_ids[i]);
-    a->phrase.checking = false;
-    a->phrase.check_error = NULL;
+    zw_backup_clear_quiz(a);
 }
 
 static void zw_backup_erase_input(struct app *a)
@@ -1565,6 +1570,16 @@ static bool zw_backup_file_action(struct app *a, const char *name)
     return true;
 }
 
+static bool zw_backup_quiz_action(struct app *a, const char *name)
+{
+    struct zw_phrase_view *p = &a->phrase;
+    if (!strcmp(name, "quiz") && !p->verified && p->words[0][0]) zw_backup_start_quiz(a);
+    else if (!strcmp(name, "back") && p->checking) zw_backup_clear_quiz(a);
+    else if (!strcmp(name, "check") && p->checking) zw_backup_check_quiz(a);
+    else return false;
+    return true;
+}
+
 static void zw_backup_page_action(struct app *a, const char *name)
 {
     struct zw_phrase_view *p = &a->phrase;
@@ -1574,9 +1589,8 @@ static void zw_backup_page_action(struct app *a, const char *name)
     else if (!strcmp(name, "show") && p->available && !a->model.wallet.locked) {
         p->message[0] = 0;
         zw_backup_queue(a, ZW_PHRASE_SHOW, NULL);
-    } else if (!strcmp(name, "quiz") && !p->verified && p->words[0][0]) zw_backup_start_quiz(a);
-    else if (!strcmp(name, "check") && p->checking) zw_backup_check_quiz(a);
-    else if (!strcmp(name, "restore") && p->restore_words == ZW_BACKUP_WORDS) set_menu(a, ZW_MENU_RESTORE);
+    } else if (zw_backup_quiz_action(a, name)) {
+    } else if (!strcmp(name, "restore") && p->restore_words == ZW_BACKUP_WORDS) set_menu(a, ZW_MENU_RESTORE);
     else if (!strcmp(name, "confirm")) zw_backup_restore(a);
     zw_backup_redraw(a);
 }
@@ -1835,6 +1849,11 @@ static void receive_action(struct app *a, const struct gui_action *action)
             copy_text(a, gui_ui_get(a->ui, "receive.qr"), "Payment request copied to clipboard");
         return;
     }
+    if (!strcmp(name, "receive.clear_request")) {
+        zw_receive_request_clear(a->ui);
+        sync_receive_request(a);
+        return;
+    }
     if (!strcmp(name, "receive.transparent") || !strcmp(name, "receive.private")) {
         receive_mode(a, !strcmp(name, "receive.transparent"));
         return;
@@ -2090,6 +2109,30 @@ static bool zw_backup_key(struct app *a, const struct gui_event *ev)
     return false;
 }
 
+static bool escape_subview(struct app *a, enum gui_key k)
+{
+    if (k != GUI_KEY_ESCAPE) return false;
+    if (a->screen == ZW_SCREEN_RECEIVE && a->model.rcv.choosing) {
+        a->model.rcv.choosing = false;
+        a->model.rcv.revision++;
+    } else if (a->screen == ZW_SCREEN_ADVANCED && (a->model.node_blocks_open || a->model.node_chart_open)) {
+        close_node_views(a);
+        a->have_key = false;
+    } else {
+        return false;
+    }
+    a->model_dirty = true;
+    return true;
+}
+
+static void nav_key(struct app *a, const struct gui_event *ev)
+{
+    enum gui_key k = ev->key.key;
+    if (k == GUI_KEY_F5 || ((ev->mods & GUI_MOD_CTRL) && k == GUI_KEY_R)) refresh_now(a);
+    else if ((ev->mods & GUI_MOD_CTRL) && k >= GUI_KEY_1 && k < GUI_KEY_1 + ZW_SCREEN_COUNT)
+        set_screen(a, (size_t)(k - GUI_KEY_1));
+}
+
 static bool on_key(struct app *a, const struct gui_event *ev)
 {
     if (!ev->key.down) return false;
@@ -2103,12 +2146,10 @@ static bool on_key(struct app *a, const struct gui_event *ev)
         a->model_dirty = true;
         return true;
     }
-    enum gui_key k = ev->key.key;
+    if (escape_subview(a, ev->key.key)) return true;
     if (menu_key(a, ev)) return false;
     if (shortcut_key(a, ev)) return true;
-    if (k == GUI_KEY_F5 || ((ev->mods & GUI_MOD_CTRL) && k == GUI_KEY_R)) refresh_now(a);
-    else if ((ev->mods & GUI_MOD_CTRL) && k >= GUI_KEY_1 && k < GUI_KEY_1 + ZW_SCREEN_COUNT)
-        set_screen(a, (size_t)(k - GUI_KEY_1));
+    nav_key(a, ev);
     return false;
 }
 
@@ -2419,7 +2460,7 @@ int zw_app_run(const struct zw_options *o)
         log_exit(a);
         gui_window_set_live_hook(a->win, NULL, NULL);
     } else {
-        zw_log("cannot start (out of memory or thread failure)");
+        zw_log("start failed");
     }
     release_session(a);
     if (a->win) gui_window_close(a->win);
