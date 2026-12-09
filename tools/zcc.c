@@ -6558,9 +6558,8 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                              &obj, &err, &elapsed_ms);
     buf_free(&preproc);
     if (ok) {
-        ok = write_buf_dest(&obj, pl->out_path, 0644);
-        if (ok && err.len > 0)
-            (void)write_buf_dest(&err, errfile, 0600);
+        ok = write_buf_dest(&obj, pl->out_path, 0644) &&
+             write_buf_dest(&err, errfile, 0600);
     }
     if (zcc_distcc_verbose()) {
         if (ok)

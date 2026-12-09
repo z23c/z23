@@ -327,9 +327,9 @@ static pid_t ipc_spawn_zcc(const struct distcc_ipc_paths *p,
     _exit(127);
 }
 
-static bool ipc_run_zcc_remote_ok(struct distcc_ipc_env *e,
-                                  const struct distcc_ipc_paths *p,
-                                  const char *cache_dir)
+static bool ipc_run_zcc_checked(struct distcc_ipc_env *e,
+                                const struct distcc_ipc_paths *p,
+                                const char *cache_dir, bool expect_remote)
 {
     pid_t pid = ipc_spawn_zcc(p, cache_dir);
     if (pid < 0) return false;
@@ -348,10 +348,10 @@ static bool ipc_run_zcc_remote_ok(struct distcc_ipc_env *e,
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
     uint8_t *err_txt = NULL;
     size_t err_len = 0;
-    bool ok = ipc_read_file_all(p->err, &err_txt, &err_len) &&
-              strstr((const char *)err_txt, "zcc: distcc remote ok") != NULL;
+    bool saw = ipc_read_file_all(p->err, &err_txt, &err_len) &&
+               strstr((const char *)err_txt, "zcc: distcc remote ok") != NULL;
     free(err_txt);
-    return ok;
+    return expect_remote ? saw : !saw;
 }
 
 static int ipc_test_e2e_parity(struct distcc_ipc_env *e,
@@ -361,22 +361,24 @@ static int ipc_test_e2e_parity(struct distcc_ipc_env *e,
     char local_obj[160], cache[160];
     snprintf(local_obj, sizeof(local_obj), "%s/ipc_local.o", p->dir);
     snprintf(cache, sizeof(cache), "%s/zcc_c0", p->dir);
-    TEST("mesh_distcc ipc: live distcc.sock remote compile matches cc bit-for-bit with -MD -MF") {
+    TEST("mesh_distcc ipc: live distcc.sock remote compile populates L1 zcc cache and matches cc bit-for-bit") {
         struct stat st;
         ASSERT(stat(p->sock, &st) == 0 && (st.st_mode & 0777) == 0600);
         ASSERT(ipc_write_file_all(
             p->src,
             "int z23_ipc_e2e_fn(int a, int b) { return (a * 7) - b + 13; }\n"));
         size_t frames_before = e->noise_frames;
-        ASSERT(ipc_run_zcc_remote_ok(e, p, cache));
-        ASSERT(e->noise_frames > frames_before);
-
+        ASSERT(ipc_run_zcc_checked(e, p, cache, true));
+        size_t frames_after = e->noise_frames;
+        ASSERT(frames_after > frames_before);
+        /* Repeat with same L1 cache: must hit locally with zero Noise frames. */
+        ASSERT(ipc_run_zcc_checked(e, p, cache, false));
+        ASSERT_EQ(e->noise_frames, frames_after);
         uint8_t *dep_txt = NULL, *rem_b = NULL, *loc_b = NULL;
         size_t dep_len = 0, rem_n = 0, loc_n = 0;
         ASSERT(ipc_read_file_all(p->dep, &dep_txt, &dep_len));
         ASSERT(dep_len > 0 && strstr((const char *)dep_txt, "ipc_unit.c"));
         free(dep_txt);
-
         const char *cc_argv[] = {
             "/usr/bin/cc", "-std=c23", "-O2", "-g0", "-fno-ident",
             "-frandom-seed=z23_distcc_ipc_e2e", "-c", p->src, "-o", local_obj,
@@ -386,10 +388,8 @@ static int ipc_test_e2e_parity(struct distcc_ipc_env *e,
         ASSERT_EQ(zcl_spawn_capture(cc_argv, out_txt, sizeof(out_txt), 15000), 0);
         ASSERT(ipc_read_file_all(p->obj, &rem_b, &rem_n));
         ASSERT(ipc_read_file_all(local_obj, &loc_b, &loc_n));
-        ASSERT(rem_n > 20u && rem_n == loc_n);
-        ASSERT(memcmp(rem_b, loc_b, rem_n) == 0);
-        free(rem_b);
-        free(loc_b);
+        ASSERT(rem_n > 20u && rem_n == loc_n && memcmp(rem_b, loc_b, rem_n) == 0);
+        free(rem_b); free(loc_b);
         PASS();
     }
 _test_next:
@@ -408,13 +408,13 @@ static int ipc_test_quarantine_failover(struct distcc_ipc_env *e,
         mesh_distcc_quarantine_reset();
         for (int i = 0; i < 3 && e->bad_open_hits == 0; i++) {
             snprintf(cache, sizeof(cache), "%s/zcc_q%d", p->dir, i);
-            ASSERT(ipc_run_zcc_remote_ok(e, p, cache));
+            ASSERT(ipc_run_zcc_checked(e, p, cache, true));
         }
         ASSERT_EQ(e->bad_open_hits, (size_t)1);
         ASSERT(mesh_distcc_peer_is_quarantined(e->bad_pub, local_fp));
         for (int i = 0; i < 3; i++) {
             snprintf(cache, sizeof(cache), "%s/zcc_r%d", p->dir, i);
-            ASSERT(ipc_run_zcc_remote_ok(e, p, cache));
+            ASSERT(ipc_run_zcc_checked(e, p, cache, true));
         }
         ASSERT_EQ(e->bad_open_hits, (size_t)1);
         PASS();
