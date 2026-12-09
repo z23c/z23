@@ -1414,3 +1414,7 @@ later lane flips it HARD.
 - 2026-12-08T18:56:07Z — REASON: Owner-approved 2026-12-08T18:29:56Z: prune already-connected or have-data DL_WORK_FORWARD entries from P2P download queue before getdata assignment to eliminate 10s 31k-block tail re-download flood (zero consensus predicate changes)
   old ROOT: d097388e5cb2b8eb0ea76f6b9fef97c9a539a388201774de24285e2319923bb3
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T06:51:18Z — REASON: Add native Ironwood Bech32m address HRP (ziron) and ironwood-rel2 public fixed seeds (74.50.74.102:28133, 205.209.104.118:28133); no consensus predicate change; owner-authorized 2026-12-09
+  old ROOT: 0b09e582a69d4f0c327610913cbc0baf3ccbf943e82f2e15e0d9d47db32e9ba7
+  by: owner unseal ritual (make core-unseal)

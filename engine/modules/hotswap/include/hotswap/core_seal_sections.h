@@ -36,7 +36,7 @@
 
 /* Root node digest over the whole sealed set (dirpath ""). */
 #define ZCL_CORE_SEAL_TREE \
-    "d94db86220b6b8f532e66c754afec89d9a22eb38403c494fc3a1b02a1c642865"
+    "834f1c695b6682e309a89ae06711e4dda1c59ab70edea856558ab39708a88370"
 
 /* SECTION lines in core/MANIFEST.sha3 at generation time. */
 #define ZCL_CORE_SEAL_SECTION_COUNT 80u
@@ -45,15 +45,15 @@
  * hotswap/hotswap_module.h defines it as an initializer element. */
 #define ZCL_CORE_SEAL_SECTION_ROWS \
     ZCL_HOTSWAP_SECTION_ROW("core", \
-        "0bd9fe5b458b243036d10b01761f276f15ff5630789f8e39c650073f138a6a0c") \
+        "2e0fb8d98bec925d4e28a858fbcbaa82d80f0ec496c2c6ed9f083a07f150d7c9") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams", \
-        "6565a4b7492551349aad33da89396d47ede50a1e1622dcdf3d187229b9b2c671") \
+        "d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/include", \
-        "50a053c9d097ea6dd68675fd1465110fd0c145bbc1bf13072cae711efe7ca3c5") \
+        "499af18db2d9e93d98d5226e893798ab87c5439800c009ffe7d4667c7c7ba44b") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/include/chain", \
-        "15075d7e46c78ed29d871858007cad3175ecfe872580337687123ce9f62afbaf") \
+        "411011054a43fd314f25c8e8ecc6959934a184a61cb067d60886594a76fc79b8") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/src", \
-        "757ab226baa143a3a129135937d928693842c3d0417749cb86afd2b52788b964") \
+        "fd55123f6c69e7ee05fc271338a3663f3ec852eefe13a72e60cc3f04533b902f") \
     ZCL_HOTSWAP_SECTION_ROW("core/consensus", \
         "d5657df6f1f1c2a1c0617131201e157b24312262d014934f625d3780dfd1e476") \
     ZCL_HOTSWAP_SECTION_ROW("core/consensus/include", \

@@ -790,6 +790,7 @@ static void init_research_params(void)
     };
     for (size_t i = 0; i < BECH32_MAX_TYPES; i++)
         snprintf(p->bech32HRPs[i], sizeof p->bech32HRPs[i], "%s", hrps[i]);
+    snprintf(p->ironwoodAddressHRP, sizeof p->ironwoodAddressHRP, "%s", "ziron");
     researchDescriptor = (struct chain_research_descriptor){
         CHAIN_RESEARCH_IRONWOOD, p, ResearchBaseParams(), researchGenesis, sizeof researchGenesis, NULL
     };
@@ -800,6 +801,19 @@ static void init_research_params(void)
     /* SHA3-256 of Z23/Ironwood/private-testnet/2026-11-29/release-2/transport/v1. */
     memcpy(r->pchMessageStart, (const uint8_t[]){0x82, 0xcb, 0x0b, 0x93}, 4);
     r->nDefaultPort = 28133;
+    static const uint8_t rel2_fixed_ip4[][4] = {
+        { 74, 50, 74,102},  /* :28133 open 2026-12-09 (z23-r1) */
+        {205,209,104,118},  /* :28133 open 2026-12-09 (z23-r2) */
+    };
+    for (size_t i = 0; i < sizeof(rel2_fixed_ip4) / sizeof(rel2_fixed_ip4[0]); i++) {
+        struct seed_spec6 *s = &r->vFixedSeeds[r->nFixedSeeds];
+        memset(s, 0, sizeof(*s));
+        s->addr[10] = 0xFF;
+        s->addr[11] = 0xFF;
+        memcpy(s->addr + 12, rel2_fixed_ip4[i], 4);
+        s->port = (uint16_t)r->nDefaultPort;
+        r->nFixedSeeds++;
+    }
     r->consensus.vUpgrades[UPGRADE_OVERWINTER].nActivationHeight = NETWORK_UPGRADE_ALWAYS_ACTIVE;
     r->consensus.vUpgrades[UPGRADE_SAPLING].nActivationHeight = NETWORK_UPGRADE_ALWAYS_ACTIVE;
 #ifdef IRONWOOD_BRANCH_ID

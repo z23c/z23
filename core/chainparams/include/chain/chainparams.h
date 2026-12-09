@@ -68,6 +68,7 @@ struct chain_params {
     size_t base58PrefixLengths[B58_MAX_TYPES];
 
     char bech32HRPs[BECH32_MAX_TYPES][MAX_BECH32_HRP_LEN];
+    char ironwoodAddressHRP[MAX_BECH32_HRP_LEN];
 
     char strNetworkID[16];
     char strCurrencyUnits[8];
