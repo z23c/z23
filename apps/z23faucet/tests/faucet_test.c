@@ -17,6 +17,8 @@ static const char zf_test_t2[] = "t2111111111111111111111111111111111";
 static const char zf_test_iron_t[] = "N3tyusCY88JysF13Q9W7xAtEo9Sgk5hhQT3zfB";
 static const char zf_test_sapling[] =
     "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+static const char zf_test_iron[] =
+    "ziron1atsuvqeuagmcdj89sflj82pgtqp3pl5n0fl2mxjz7cqrkx0ahlamk7x2709szvj6ggsncm7dn73";
 static const char zf_test_iron_sapling[] =
     "zironsapling1l8eg2eecn8nem2zns5t9k403arhjskg7kx0zy54ng64zx6sycwyanckv9w686zks5frgv2gfpcu";
 static const char zf_test_txid[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -39,6 +41,7 @@ static void zf_test_addresses(void)
     ZF_CHECK(zf_addr_classify(zf_test_t2) == ZF_ADDR_TRANSPARENT);
     ZF_CHECK(zf_addr_classify(zf_test_iron_t) == ZF_ADDR_TRANSPARENT);
     ZF_CHECK(zf_addr_classify(zf_test_sapling) == ZF_ADDR_SAPLING);
+    ZF_CHECK(zf_addr_classify(zf_test_iron) == ZF_ADDR_SAPLING);
     ZF_CHECK(zf_addr_classify(zf_test_iron_sapling) == ZF_ADDR_SAPLING);
     const char *bad[] = {
         NULL, "", "tm1", "t111111111111111111111111111111111", "t311111111111111111111111111111111",

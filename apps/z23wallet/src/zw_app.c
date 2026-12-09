@@ -1083,7 +1083,9 @@ static void home_shield(struct app *a, const char *issued)
     struct zw_send_env env = send_env(a);
     enum zw_shield_choice c = zw_send_home_shield(a->model.send, &env, issued);
     if (c == ZW_SHIELD_CREATE && !issued && a->model.rcv.lookup_done &&
-        zw_addr_check(a->model.rcv.listed_z) == ZW_AT_SAPLING)
+        zw_addr_check(a->model.rcv.listed_z) == ZW_AT_SAPLING &&
+        (zw_receive_chain_index(&a->model) < 0 ||
+         zw_receive_address_index(a->model.rcv.listed_z) == zw_receive_chain_index(&a->model)))
         c = zw_send_home_shield(a->model.send, &env, a->model.rcv.listed_z);
     if (c == ZW_SHIELD_READ || (c == ZW_SHIELD_CREATE && !a->model.rcv.lookup_done)) {
         a->shield_state = SHIELD_WAIT_LIST;

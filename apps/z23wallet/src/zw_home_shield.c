@@ -18,14 +18,17 @@ const char *zw_shield_source(const struct zw_balances *bal)
     return confirmed ? confirmed->addr : shown->addr;
 }
 
-static const char *shield_target(const struct zw_receive *rc, const char *issued)
+static const char *shield_target(const struct zw_model *m, const char *issued)
 {
     if (issued) return issued;
-    for (size_t i = 0; i < rc->list->n; ++i) {
-        const char *addr = rc->list->rows[i].addr;
-        if (zw_addr_check(addr) == ZW_AT_SAPLING) return addr;
+    int net = zw_receive_chain_index(m);
+    for (size_t i = 0; i < m->rcv.list->n; ++i) {
+        const char *addr = m->rcv.list->rows[i].addr;
+        if (zw_addr_check(addr) == ZW_AT_SAPLING &&
+            (net < 0 || zw_receive_address_index(addr) == net))
+            return addr;
     }
-    return rc->fresh_z;
+    return net < 0 || zw_receive_address_index(m->rcv.fresh_z) == net ? m->rcv.fresh_z : "";
 }
 
 static bool payment_occupied(const struct zw_send *s)
@@ -48,7 +51,7 @@ enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_sen
     const char *from = zw_shield_source(m->bal);
     if (!from) return ZW_SHIELD_EMPTY;
     if (!m->rcv.list) return ZW_SHIELD_READ;
-    const char *to = shield_target(&m->rcv, issued);
+    const char *to = shield_target(m, issued);
     if (!to[0]) return ZW_SHIELD_CREATE;
     if (zw_addr_check(to) != ZW_AT_SAPLING) return ZW_SHIELD_WAIT;
     s->default_fee = zw_send_default_fee(m);

@@ -289,7 +289,7 @@ static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result
     struct json_value v = {0};
     bool transparent = out->transparent_request;
     enum zw_err e = exchange(r, transparent ? "getnewaddress" : "z_getnewaddress",
-                             transparent ? "[]" : "[\"sapling\"]", &v, &out->rpc);
+                             transparent || network == 3 ? "[]" : "[\"sapling\"]", &v, &out->rpc);
     const char *addr = json_get_str(&v);
     if (e == ZW_OK && wallet_locked_text(addr)) {
         set_err(&out->rpc, ZW_ERR_RPC, -13, addr);

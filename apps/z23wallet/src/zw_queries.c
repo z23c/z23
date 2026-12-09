@@ -223,7 +223,7 @@ enum zw_addr_kind zw_addr_kind_of(const char *a)
 {
     if (a[0] != 'z') return ZW_ADDR_PUBLIC;
     if (!strncmp(a, "zs", 2) || !strncmp(a, "ztestsapling", 12) || !strncmp(a, "zregtestsapling", 15) ||
-        !strncmp(a, "zironsapling1", sizeof("zironsapling1") - 1))
+        !strncmp(a, "ziron1", 6) || !strncmp(a, "zironsapling1", sizeof("zironsapling1") - 1))
         return ZW_ADDR_SAPLING;
     return ZW_ADDR_SPROUT;
 }

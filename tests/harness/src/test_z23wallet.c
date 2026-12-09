@@ -4914,18 +4914,33 @@ static void test_receive_greenback(void)
     scene_free(&s);
 }
 
+static void test_ironwood_shielded_addrs(void)
+{
+    static const char iw_z[] =
+        "ziron1atsuvqeuagmcdj89sflj82pgtqp3pl5n0fl2mxjz7cqrkx0ahlamk7x2709szvj6ggsncm7dn73";
+    static const char iw_sap[] =
+        "zironsapling1l8eg2eecn8nem2zns5t9k403arhjskg7kx0zy54ng64zx6sycwyanckv9w686zks5frgv2gfpcu";
+    char iw_bad[sizeof(iw_z)];
+    memcpy(iw_bad, iw_z, sizeof(iw_z));
+    iw_bad[20] = iw_bad[20] == 'q' ? 'p' : 'q';
+    CHECK("ziron1 Bech32m passes validation and tamper fails",
+          zw_addr_kind_of(iw_z) == ZW_ADDR_SAPLING && zw_addr_check(iw_z) == ZW_AT_SAPLING &&
+          zw_addr_is_z(iw_z) && zw_addr_check(iw_bad) == ZW_AT_INVALID &&
+          zw_send_address_valid(iw_z, "ironwood-rel2") &&
+          zw_receive_address_index(iw_z) == zw_receive_network_index("ironwood-rel2"));
+    CHECK("legacy zironsapling1 validates for spend but is skipped for primary Receive",
+          zw_addr_kind_of(iw_sap) == ZW_ADDR_SAPLING && zw_addr_check(iw_sap) == ZW_AT_SAPLING &&
+          zw_send_address_valid(iw_sap, "ironwood-rel2") && zw_receive_address_index(iw_sap) < 0);
+}
+
 static void test_ironwood_addr_kind(void)
 {
     static const char iw_t[] = "N3tyusCY88JysF13Q9W7xAtEo9Sgk5hhQT3zfB";
-    static const char iw_z[] =
-        "zironsapling1l8eg2eecn8nem2zns5t9k403arhjskg7kx0zy54ng64zx6sycwyanckv9w686zks5frgv2gfpcu";
-    CHECK("zironsapling1 is classified as Sapling Private",
-          zw_addr_kind_of("zironsapling1qqqqqqqqqqqqqqqqqqqq") == ZW_ADDR_SAPLING);
-    CHECK("Ironwood transparent and shielded addresses pass full checksum validation",
+    CHECK("Ironwood transparent address validates cleanly",
           zw_addr_check(iw_t) == ZW_AT_TRANSPARENT && zw_addr_is_t(iw_t) &&
           zw_receive_transparent_valid(iw_t, true) && !zw_receive_transparent_valid(iw_t, false) &&
-          zw_addr_check(iw_z) == ZW_AT_SAPLING && zw_addr_is_z(iw_z) &&
-          zw_receive_address_index(iw_z) == zw_receive_network_index("ironwood-rel2"));
+          zw_send_address_valid(iw_t, "ironwood-rel2"));
+    test_ironwood_shielded_addrs();
     CHECK("zs, ztestsapling, zregtestsapling, zc, t1 kinds stay intact",
           zw_addr_kind_of("zs1abc") == ZW_ADDR_SAPLING &&
           zw_addr_kind_of("ztestsapling1abc") == ZW_ADDR_SAPLING &&

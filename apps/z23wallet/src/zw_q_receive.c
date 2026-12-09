@@ -9,7 +9,7 @@
 
 static const struct { const char *chain, *prefix; } networks[] = {
     {"main", "zs1"}, {"test", "ztestsapling1"}, {"regtest", "zregtestsapling1"},
-    {"ironwood-rel2", "zironsapling1"}
+    {"ironwood-rel2", "ziron1"}
 };
 static_assert(sizeof(networks) / sizeof(networks[0]) == ZW_RECEIVE_NETWORKS);
 
@@ -151,6 +151,9 @@ static enum zw_err record_address(struct zw_result *out, const struct json_value
 {
     const char *addr = json_get_str(item);
     int network = zw_receive_address_index(addr);
+    if (required_network == 3 && network < 0 &&
+        addr && !strncmp(addr, "zironsapling1", 13) && zw_addr_check(addr) == ZW_AT_SAPLING)
+        return ZW_OK;
     if (required_network >= 0 && network != required_network && zw_addr_check(addr) != ZW_AT_SPROUT)
         return ZW_ERR_BAD_REPLY;
     if (network >= 0) {

@@ -64,7 +64,7 @@ static const char zf_page_style[] =
     "<div><dt>Peers</dt><dd id=peers>—</dd></div><div><dt>Balance</dt><dd id=balance>—</dd></div>"
     "<div><dt>Drip size</dt><dd id=drip>—</dd></div></dl></section>"
     "<section><form id=form><label for=address>Testnet address</label>"
-    "<input id=address name=address placeholder='tm…, N3ty…, or zironsapling1…' maxlength=96 required "
+    "<input id=address name=address placeholder='tm…, N3ty…, or ziron1…' maxlength=96 required "
     "autocomplete=off autocapitalize=off spellcheck=false>"
     "<button id=request disabled>Request Testnet ZCT</button></form><p id=message role=status></p></section>"
     "<section><h2>Recent drips</h2><ul id=recent><li class=muted>No drips yet.</li></ul></section></main>";
@@ -601,7 +601,7 @@ static void zf_drip_route(struct zf_service *service, zf_socket client, const st
     char address[ZF_ADDRESS_CAP];
     if (!zf_http_extract_address(req->body, address, sizeof(address)) ||
         zf_addr_classify(address) == ZF_ADDR_INVALID) {
-        zf_http_error(client, 400, "Enter a transparent or Sapling testnet address.", NULL);
+        zf_http_error(client, 400, "Enter a transparent or shielded testnet address.", NULL);
         return;
     }
     if (!zf_drip_proof(service, client, req->body, address)) return;

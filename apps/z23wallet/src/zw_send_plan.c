@@ -119,7 +119,7 @@ static size_t bech32_sep(const char *a, size_t n)
     return lower && upper ? 0 : sep;
 }
 
-static bool bech32_ok(const char *a, size_t n)
+static bool bech32_check(const char *a, size_t n, uint32_t expected)
 {
     static const char charset[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     size_t sep = bech32_sep(a, n);
@@ -133,7 +133,7 @@ static bool bech32_ok(const char *a, size_t n)
         if (!p || !*p) return false;
         chk = bech32_step(chk, (uint32_t)(p - charset));
     }
-    return chk == 1;
+    return chk == expected;
 }
 
 static int b58_digit(char c)
@@ -227,9 +227,12 @@ enum zw_addr_type zw_addr_check(const char *a)
     if (!a) return ZW_AT_INVALID;
     size_t n = strnlen(a, ZW_ADDR_MAX);
     if (n >= ZW_ADDR_MAX) return ZW_AT_INVALID;
+    if (starts_ci(a, "ziron1"))
+        return n == 81 && alnum_from(a, 5, n) && bech32_sep(a, n) == 5 &&
+               bech32_check(a, n, 0x2bc830a3u) ? ZW_AT_SAPLING : ZW_AT_INVALID;
     if (starts_ci(a, "zs") || starts_ci(a, "ztestsapling") ||
         starts_ci(a, "zironsapling") || starts_ci(a, "zregtestsapling"))
-        return sapling_shape(a, n) && bech32_ok(a, n) ? ZW_AT_SAPLING : ZW_AT_INVALID;
+        return sapling_shape(a, n) && bech32_check(a, n, 1u) ? ZW_AT_SAPLING : ZW_AT_INVALID;
     return base58_type(a, n);
 }
 
@@ -321,9 +324,22 @@ bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum)
 
 /* beta15 chainparams: transparent and Sprout test/regtest versions coincide.
  * Call after the regular address/checksum validation. */
+static bool on_ironwood_network(const char *address)
+{
+    if (starts_ci(address, "ziron1"))
+        return bech32_sep(address, strlen(address)) + 1 == 6;
+    if (starts_ci(address, "zironsapling1"))
+        return bech32_sep(address, strlen(address)) + 1 == 13;
+    uint8_t raw[96];
+    size_t n = b58_decode(address, strlen(address), raw, sizeof(raw));
+    return n == 28 && raw[0] == 0x23 && raw[1] == 0x49 && raw[2] == 0x52 &&
+           (raw[3] == 0x10 || raw[3] == 0x11);
+}
+
 static bool on_payment_network(const char *address, int network)
 {
     static const char *const hrp[] = {"zs1", "ztestsapling1", "zregtestsapling1"};
+    if (network == 3) return on_ironwood_network(address);
     if (network < 0 || (size_t)network >= sizeof(hrp) / sizeof(hrp[0])) return false;
     if (starts_ci(address, hrp[network]))
         return bech32_sep(address, strlen(address)) + 1 == strlen(hrp[network]);

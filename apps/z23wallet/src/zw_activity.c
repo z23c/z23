@@ -260,6 +260,8 @@ static bool z_address_shape(const char *s)
     size_t n = strlen(s);
     if (s[0] != 'z' || strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789") != n) return false;
     if (!strncmp(s, "zs", 2)) return n == 78;
+    if (!strncmp(s, "ziron1", 6)) return n == 81;
+    if (!strncmp(s, "zironsapling1", 13)) return n == 88;
     if (!strncmp(s, "ztestsapling", 12) || !strncmp(s, "zregtestsapling", 15)) return n > 80;
     return n == 95;
 }

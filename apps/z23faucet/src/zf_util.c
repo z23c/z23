@@ -335,12 +335,19 @@ bool zf_json_find_bool(const char *json, const char *key, bool *out)
     return true;
 }
 
+static bool zf_is_shielded_addr(const char *addr, size_t len)
+{
+    static const char bech32[] = "023456789acdefghjklmnpqrstuvwxyz";
+    size_t plen = 0;
+    if (len == 81 && !strncmp(addr, "ziron1", 6)) plen = 6;
+    else if (len >= 78 && len <= 96 && !strncmp(addr, "ztestsapling1", 13)) plen = 13;
+    else if (len >= 78 && len <= 96 && !strncmp(addr, "zironsapling1", 13)) plen = 13;
+    return plen > 0 && strspn(addr + plen, bech32) == len - plen;
+}
+
 enum zf_addr_kind zf_addr_classify(const char *addr)
 {
     static const char base58[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    static const char bech32[] = "023456789acdefghjklmnpqrstuvwxyz";
-    static const char sapling_prefix[] = "ztestsapling1";
-    static const char iron_sapling_prefix[] = "zironsapling1";
     if (!addr) return ZF_ADDR_INVALID;
     size_t len = strlen(addr);
     if (strspn(addr, base58) == len) {
@@ -349,16 +356,7 @@ enum zf_addr_kind zf_addr_classify(const char *addr)
         if (len == 38 && !strncmp(addr, "N3ty", 4))
             return ZF_ADDR_TRANSPARENT;
     }
-    if (len >= 78 && len <= 96) {
-        size_t plen = 0;
-        if (!strncmp(addr, sapling_prefix, sizeof(sapling_prefix) - 1))
-            plen = sizeof(sapling_prefix) - 1;
-        else if (!strncmp(addr, iron_sapling_prefix, sizeof(iron_sapling_prefix) - 1))
-            plen = sizeof(iron_sapling_prefix) - 1;
-        if (plen && strspn(addr + plen, bech32) == len - plen)
-            return ZF_ADDR_SAPLING;
-    }
-    return ZF_ADDR_INVALID;
+    return zf_is_shielded_addr(addr, len) ? ZF_ADDR_SAPLING : ZF_ADDR_INVALID;
 }
 
 bool zf_parse_u64(const char *text, uint64_t limit, uint64_t *out)
