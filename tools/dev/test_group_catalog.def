@@ -1183,6 +1183,9 @@ ZCL_TEST_GROUP(package_release_pq)
 ZCL_TEST_GROUP(vcs_core)
 ZCL_TEST_GROUP(vcs_release)
 ZCL_TEST_GROUP(vcs_accept)
+/* Distributed C23 compilation foundation: toolchain fingerprint,
+ * fail-closed flag allowlist, cache key, receipt digest. */
+ZCL_TEST_GROUP(dist_compile)
 /* The receiver's own re-derivation of a package capability claim: what a
  * node that never met the publisher can check for itself. */
 ZCL_TEST_GROUP(package_capability_claim)

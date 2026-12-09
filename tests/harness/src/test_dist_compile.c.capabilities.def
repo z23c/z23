@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Pure in-memory distributed-compile identity checks. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dist_compile.c", CAP_NONE, "")

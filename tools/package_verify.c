@@ -125,6 +125,7 @@ static int pv_main_windows(void)
 #include "vcs/package_attest.h"
 #include "vcs/build_action.h"
 #include "vcs/build_artifact_manifest.h"
+#include "vcs/dist_compile.h"
 #include "vcs/package_build.h"
 #include "vcs/fastobj.h"
 #include "vcs/package_manifest.h"
@@ -299,6 +300,10 @@ static void pv_usage(FILE *out)
         "           --require-full-isolation\n"
         "   or: z23-package-verify --zbuild-input=<abs>/unit.i\n"
         "           --zbuild-output=<abs>/unit.o --require-full-isolation\n"
+        "   or: z23-package-verify --zbuild-tu-input=<abs>/unit.i\n"
+        "           --zbuild-tu-flags=<abs>/flags.txt\n"
+        "           --zbuild-tu-output=<abs>/unit.o\n"
+        "           [--zbuild-tu-compiler=/usr/bin/cc] --require-full-isolation\n"
         "   or: z23-package-verify --zbuild-test-input=<abs>/test.bin\n"
         "           --zbuild-test-output=<abs>/test.evidence.v1\n"
         "           --require-full-isolation\n"
@@ -3549,19 +3554,20 @@ static int pv_zbuild_compile_run(const char *const cc_argv[],
                                  const struct os_sandbox_rlimits *limits,
                                  const struct os_sandbox_path_rule *rules,
                                  size_t n_rules, const char *const env[],
-                                 const char *output)
+                                 const char *output, const char *err_key)
 {
     struct pv_run run = pv_run_child(PV_PROCESS_COMPILER, cc_argv, build_dir, limits, true,
                                      rules, n_rules, env,
                                      PV_COMPILE_TIMEOUT_MS);
-    int wedged = pv_report_process_failure(&run, "zbuild-error", true);
+    int wedged = pv_report_process_failure(&run, err_key, true);
     if (wedged) {
         (void)unlink(output);
         return wedged;
     }
     if (!run.launched || run.timed_out || run.sandbox_fail || !run.exited ||
         run.exit_code != 0) {
-        fprintf(stdout, "zbuild-error=%s exit=%d signal=%d diagnostics=%.512s\n",
+        fprintf(stdout, "%s=%s exit=%d signal=%d diagnostics=%.512s\n",
+                err_key,
                 run.timed_out ? "timeout" :
                 run.sandbox_fail ? "sandbox" : "compile",
                 run.exit_code, run.term_signal, run.stderr_buf);
@@ -3684,7 +3690,7 @@ static int pv_zbuild_compile_mode(int argc, char **argv)
         return 5;
     }
     rc = pv_zbuild_compile_run(cc_argv, build_dir, &limits, rules, n_rules,
-                              env, output);
+                               env, output, "zbuild-error");
     if (rc)
         return rc;
     struct stat output_st;
@@ -3707,6 +3713,345 @@ static int pv_zbuild_compile_mode(int argc, char **argv)
     fprintf(stdout, format,
             VCS_BUILD_COMPILER_V1, (long long)output_st.st_size,
             input_sha3_hex);
+    return 0;
+}
+
+/* -- Distributed single-TU compile mode (--zbuild-tu-*) ----------------
+ * One preprocessed C23 translation unit plus one ALLOWLISTED newline-
+ * separated flag file in, one native relocatable object out. The flag
+ * file is parsed by vcs_dist_flags_parse_file_buf and every flag must
+ * pass the fail-closed vcs/dist_compile.h allowlist, so no unvalidated
+ * byte ever reaches the compiler argv. Execution uses the SAME
+ * confinement as the fixed --zbuild-input action: Landlock + seccomp +
+ * rlimits + network=0 on Linux, Seatbelt on macOS, scrubbed environment. */
+
+/* Compiler drivers this mode may run: absolute system paths only, the
+ * same surface the fixed zbuild action uses and the child's /usr grant
+ * covers. Anything else is refused before a child exists. */
+static bool pv_zbuild_tu_compiler_ok(const char *cc)
+{
+    static const char *const allowed[] = {
+        "/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang",
+    };
+    for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
+        if (strcmp(cc, allowed[i]) == 0)
+            return true;
+    return false;
+}
+
+static bool pv_zbuild_tu_suffix(const char *path, const char *suffix)
+{
+    size_t plen = strlen(path), slen = strlen(suffix);
+    return plen >= slen && strcmp(path + plen - slen, suffix) == 0;
+}
+
+/* Shape guard for the three value-bearing arguments: all present, all
+ * absolute, .i input, .o output. */
+static bool pv_zbuild_tu_args_shaped(const char *input_arg,
+                                     const char *flags_arg,
+                                     const char *output_arg)
+{
+    return input_arg != NULL && flags_arg != NULL && output_arg != NULL &&
+        input_arg[0] == '/' && flags_arg[0] == '/' &&
+        output_arg[0] == '/' &&
+        pv_zbuild_tu_suffix(input_arg, ".i") &&
+        pv_zbuild_tu_suffix(output_arg, ".o");
+}
+
+/* Absolute .i input, absolute .o output, absolute flags file, and the
+ * full-isolation opt-in are all mandatory. 0 on success. */
+static int pv_zbuild_tu_parse_args(int argc, char **argv,
+                                   const char **input_arg,
+                                   const char **flags_arg,
+                                   const char **output_arg,
+                                   const char **compiler_arg)
+{
+    bool require_full = false;
+    *input_arg = NULL;
+    *flags_arg = NULL;
+    *output_arg = NULL;
+    *compiler_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--zbuild-tu-input=", 18) == 0)
+            *input_arg = argv[i] + 18;
+        else if (strncmp(argv[i], "--zbuild-tu-flags=", 18) == 0)
+            *flags_arg = argv[i] + 18;
+        else if (strncmp(argv[i], "--zbuild-tu-output=", 19) == 0)
+            *output_arg = argv[i] + 19;
+        else if (strncmp(argv[i], "--zbuild-tu-compiler=", 21) == 0)
+            *compiler_arg = argv[i] + 21;
+        else if (strcmp(argv[i], "--require-full-isolation") == 0)
+            require_full = true;
+        else {
+            fprintf(stdout, "zbuild-tu-error=unexpected-argument\n");
+            return 2;
+        }
+    }
+    if (!require_full || !pv_zbuild_tu_args_shaped(*input_arg, *flags_arg,
+                                                   *output_arg)) {
+        fprintf(stdout,
+                "zbuild-tu-error=absolute-input-flags-output-and-full-isolation-required\n");
+        return 2;
+    }
+    if (*compiler_arg && !pv_zbuild_tu_compiler_ok(*compiler_arg)) {
+        fprintf(stdout, "zbuild-tu-error=compiler-not-allowed\n");
+        return 2;
+    }
+    return 0;
+}
+
+/* Copy the parent directory (no trailing slash) of path into dir. */
+static int pv_zbuild_tu_dir_of(const char *path, char dir[4096])
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || (size_t)(slash - path) >= 4096)
+        return 2;
+    memcpy(dir, path, (size_t)(slash - path));
+    dir[slash - path] = '\0';
+    return 0;
+}
+
+/* A real regular file with a nonzero, bounded size. */
+static bool pv_zbuild_tu_regular_bounded(const char *path, uint64_t max)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size > 0 && (uint64_t)st.st_size <= max;
+}
+
+/* Resolve the three paths: input and flags must be real bounded regular
+ * files, the output's parent directory must be real, and the output
+ * itself must not exist yet. 0 on success. */
+static int pv_zbuild_tu_resolve(const char *input_arg,
+                                const char *flags_arg,
+                                const char *output_arg,
+                                char input[4096], char flags_path[4096],
+                                char output[4200], char input_dir[4096],
+                                char output_dir[4096])
+{
+    if (!realpath(input_arg, input) ||
+        !pv_zbuild_tu_regular_bounded(input, VCS_BUILD_ARTIFACT_MAX_BYTES)) {
+        fprintf(stdout, "zbuild-tu-error=input-invalid-or-oversize\n");
+        return 3;
+    }
+    if (!realpath(flags_arg, flags_path) ||
+        !pv_zbuild_tu_regular_bounded(flags_path, VCS_DIST_FLAGS_TEXT_MAX)) {
+        fprintf(stdout, "zbuild-tu-error=flags-invalid-or-oversize\n");
+        return 3;
+    }
+    char out_parent[4096];
+    if (pv_zbuild_tu_dir_of(output_arg, out_parent) != 0 ||
+        !realpath(out_parent, output_dir) ||
+        pv_zbuild_tu_dir_of(input, input_dir) != 0) {
+        fprintf(stdout, "zbuild-tu-error=output-parent-unavailable\n");
+        return 3;
+    }
+    int n = snprintf(output, 4200, "%s/%s", output_dir,
+                     strrchr(output_arg, '/') + 1);
+    struct stat out_existing;
+    if (n <= 0 || (size_t)n >= 4200 || lstat(output, &out_existing) == 0) {
+        fprintf(stdout, "zbuild-tu-error=output-must-not-exist\n");
+        return 3;
+    }
+    return 0;
+}
+
+/* Read the bounded flag file and validate every line through the
+ * allowlist before anything spawns. 0 on success. */
+static int pv_zbuild_tu_load_flags(const char *flags_path,
+                                   char rows[][VCS_DIST_FLAG_MAX_LEN],
+                                   size_t *count, uint8_t flags_sha3[32])
+{
+    char buf[VCS_DIST_FLAGS_TEXT_MAX + 1];
+    FILE *f = fopen(flags_path, "rb");
+    if (!f) {
+        fprintf(stdout, "zbuild-tu-error=flags-unreadable\n");
+        return 3;
+    }
+    size_t len = fread(buf, 1, sizeof buf, f);
+    bool clean = !ferror(f);
+    if (fclose(f) != 0)
+        clean = false;
+    if (!clean ||
+        !vcs_dist_flags_parse_file_buf(buf, len, rows, count, flags_sha3)) {
+        fprintf(stdout, "zbuild-tu-error=flags-not-allowlisted\n");
+        return 2;
+    }
+    return 0;
+}
+
+#if defined(__APPLE__)
+static bool pv_macho_relocatable_host(const uint8_t h[16])
+{
+    /* Thin Mach-O 64-bit little-endian MH_OBJECT for this host's CPU type:
+     * CPU_TYPE_ARM64 (0x0100000c) on arm64, CPU_TYPE_X86_64 (0x01000007)
+     * on x86_64. */
+#if defined(__aarch64__) || defined(__arm64__)
+    const uint8_t cpu_lo = 0x0c;
+#elif defined(__x86_64__)
+    const uint8_t cpu_lo = 0x07;
+#else
+    return false;
+#endif
+    return h[0] == 0xcf && h[1] == 0xfa && h[2] == 0xed && h[3] == 0xfe &&
+           h[4] == cpu_lo && h[5] == 0x00 && h[6] == 0x00 && h[7] == 0x01 &&
+           h[12] == 0x01 && h[13] == 0x00 && h[14] == 0x00 && h[15] == 0x00;
+}
+#else
+static bool pv_elf_relocatable_host(const uint8_t h[20])
+{
+    /* ELF64 little-endian ET_REL matching this host's e_machine:
+     * EM_X86_64 (62) on x86_64, EM_AARCH64 (183) on aarch64. */
+#if defined(__aarch64__)
+    const uint8_t em_lo = 183;
+#elif defined(__x86_64__)
+    const uint8_t em_lo = 62;
+#else
+    return false;
+#endif
+    return h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' &&
+           h[4] == 2 && h[5] == 1 && h[6] == 1 &&
+           h[16] == 1 && h[17] == 0 && h[18] == em_lo && h[19] == 0;
+}
+#endif
+
+/* The emitted output must be a genuine native RELOCATABLE object -- ELF64
+ * ET_REL for this host architecture on Linux, thin Mach-O MH_OBJECT for
+ * this host CPU on macOS -- never an executable, archive or arbitrary
+ * bytes wearing the .o name. */
+static bool pv_zbuild_tu_object_ok(const char *path)
+{
+#if defined(__APPLE__)
+    uint8_t h[16];
+#else
+    uint8_t h[20];
+#endif
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    size_t got = fread(h, 1, sizeof h, f);
+    bool ok = fclose(f) == 0 && got == sizeof h &&
+#if defined(__APPLE__)
+        pv_macho_relocatable_host(h);
+#else
+        pv_elf_relocatable_host(h);
+#endif
+    return ok;
+}
+
+/* Shape, relocatable magic and read-only mode of the emitted object. */
+static int pv_zbuild_tu_verify_output(const char *output,
+                                      struct stat *output_st)
+{
+    if (stat(output, output_st) != 0 || !S_ISREG(output_st->st_mode) ||
+        output_st->st_size <= 0 ||
+        (uint64_t)output_st->st_size > VCS_BUILD_ARTIFACT_MAX_BYTES ||
+        !pv_zbuild_tu_object_ok(output)) {
+        fprintf(stdout,
+                "zbuild-tu-error=output-not-a-relocatable-object\n");
+        (void)unlink(output);
+        return 5;
+    }
+    if (chmod(output, 0400) != 0) {
+        (void)unlink(output);
+        return 5;
+    }
+    return 0;
+}
+
+static int pv_zbuild_tu_mode(int argc, char **argv)
+{
+    const char *input_arg = NULL, *flags_arg = NULL, *output_arg = NULL;
+    const char *compiler_arg = NULL;
+    int rc = pv_zbuild_tu_parse_args(argc, argv, &input_arg, &flags_arg,
+                                     &output_arg, &compiler_arg);
+    if (rc)
+        return rc;
+    char input[4096], flags_path[4096], output[4200];
+    char input_dir[4096], output_dir[4096];
+    rc = pv_zbuild_tu_resolve(input_arg, flags_arg, output_arg, input,
+                              flags_path, output, input_dir, output_dir);
+    if (rc)
+        return rc;
+    char flag_rows[VCS_DIST_MAX_FLAGS][VCS_DIST_FLAG_MAX_LEN];
+    size_t flag_count = 0;
+    uint8_t flags_sha3[32];
+    rc = pv_zbuild_tu_load_flags(flags_path, flag_rows, &flag_count,
+                                 flags_sha3);
+    if (rc)
+        return rc;
+    if (os_sandbox_package_confinement() ==
+        OS_SANDBOX_PACKAGE_CONFINEMENT_NONE) {
+#if defined(__APPLE__)
+        fprintf(stdout, "zbuild-tu-error=seatbelt-unavailable\n");
+#else
+        fprintf(stdout, "zbuild-tu-error=landlock-unavailable\n");
+#endif
+        return 4;
+    }
+    /* Same grant shape as the fixed zbuild action: the .i source tree is
+     * read-only input, the output dir is the build surface, and the host
+     * toolchain roots come with it. The flags file never enters the
+     * child's world -- it was validated and absorbed into argv here. */
+    struct os_sandbox_path_rule rules[PV_CHILD_GRANT_BASE_CAP];
+    size_t n_rules = pv_child_grants(input_dir, output_dir, NULL, 0, rules,
+                                     PV_CHILD_GRANT_BASE_CAP);
+    if (n_rules == 0) {
+        fprintf(stdout, "zbuild-tu-error=grant-construction-failed\n");
+        return 5;
+    }
+    const struct os_sandbox_rlimits limits = {
+        .as_bytes = UINT64_C(2048) * 1024u * 1024u,
+        .cpu_seconds = 120,
+        .nproc = PV_ZBUILD_COMPILE_NPROC,
+        .fsize_bytes = PV_COMPILE_FSIZE_BYTES,
+        .nofile = PV_ZBUILD_COMPILE_NOFILE,
+        .core_bytes = 0,
+    };
+    const char *const env[] = {
+        "TMPDIR=.", "LANG=C", "TZ=UTC", "SOURCE_DATE_EPOCH=0", NULL,
+    };
+    const char *cc_argv[8 + VCS_DIST_MAX_FLAGS];
+    size_t n = 0;
+    cc_argv[n++] = compiler_arg ? compiler_arg : VCS_BUILD_COMPILER_V1;
+    cc_argv[n++] = "-x";
+    cc_argv[n++] = "cpp-output";
+    for (size_t i = 0; i < flag_count; i++)
+        cc_argv[n++] = flag_rows[i];
+    cc_argv[n++] = "-c";
+    cc_argv[n++] = input;
+    cc_argv[n++] = "-o";
+    cc_argv[n++] = output;
+    cc_argv[n] = NULL;
+    rc = pv_zbuild_compile_run(cc_argv, output_dir, &limits, rules, n_rules,
+                               env, output, "zbuild-tu-error");
+    if (rc)
+        return rc;
+    struct stat output_st;
+    rc = pv_zbuild_tu_verify_output(output, &output_st);
+    if (rc)
+        return rc;
+    uint8_t object_sha3[32];
+    uint64_t object_bytes = 0;
+    if (!pv_sha3_file(output, object_sha3, &object_bytes)) {
+        (void)unlink(output);
+        return 5;
+    }
+    char object_hex[65], flags_hex[65];
+    zcl_hex_encode(object_sha3, 32, object_hex);
+    zcl_hex_encode(flags_sha3, 32, flags_hex);
+    static const char format[] =
+#if defined(__APPLE__)
+            "zbuild-tu-ok=1 seatbelt=1 rlimits=1 network=0 "
+#else
+            "zbuild-tu-ok=1 landlock=1 seccomp=1 rlimits=1 network=0 "
+#endif
+            "compiler=%s flags=%llu flags_sha3=%s bytes=%lld "
+            "object_sha3=%s\n";
+    fprintf(stdout, format,
+            compiler_arg ? compiler_arg : VCS_BUILD_COMPILER_V1,
+            (unsigned long long)flag_count, flags_hex,
+            (long long)output_st.st_size, object_hex);
     return 0;
 }
 
@@ -4397,6 +4742,25 @@ static int pv_app_preview_mode(int argc, char **argv)
 
 #include "package_verify_fix_admit.h"
 
+/* The fixed --zbuild-* modes in dispatch order: fuzz, test, one exact
+ * compile, and the distributed single-TU compile. */
+static int pv_zbuild_fixed_modes(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++)
+        if (strncmp(argv[i], "--zbuild-fuzz-input=", 20) == 0)
+            return pv_zbuild_fuzz_mode(argc, argv);
+    for (int i = 1; i < argc; i++)
+        if (strncmp(argv[i], "--zbuild-test-input=", 20) == 0)
+            return pv_zbuild_test_mode(argc, argv);
+    for (int i = 1; i < argc; i++)
+        if (strncmp(argv[i], "--zbuild-input=", 15) == 0)
+            return pv_zbuild_compile_mode(argc, argv);
+    for (int i = 1; i < argc; i++)
+        if (strncmp(argv[i], "--zbuild-tu-input=", 18) == 0)
+            return pv_zbuild_tu_mode(argc, argv);
+    return PV_CONTINUE;
+}
+
 static int pv_main_dispatch_fixed_modes(int argc, char **argv)
 {
     if (argc > 1 && (strcmp(argv[1], "--fix-admit-compile") == 0 ||
@@ -4409,15 +4773,9 @@ static int pv_main_dispatch_fixed_modes(int argc, char **argv)
     }
     if (argc > 1 && strncmp(argv[1], "--app-preview=", 14) == 0)
         return pv_app_preview_mode(argc, argv);
-    for (int i = 1; i < argc; i++)
-        if (strncmp(argv[i], "--zbuild-fuzz-input=", 20) == 0)
-            return pv_zbuild_fuzz_mode(argc, argv);
-    for (int i = 1; i < argc; i++)
-        if (strncmp(argv[i], "--zbuild-test-input=", 20) == 0)
-            return pv_zbuild_test_mode(argc, argv);
-    for (int i = 1; i < argc; i++)
-        if (strncmp(argv[i], "--zbuild-input=", 15) == 0)
-            return pv_zbuild_compile_mode(argc, argv);
+    int zbuild = pv_zbuild_fixed_modes(argc, argv);
+    if (zbuild != PV_CONTINUE)
+        return zbuild;
     return PV_CONTINUE;
 }
 
