@@ -2014,20 +2014,195 @@ static bool gw_check_ro_authorize(void)
            gw_post_form_status("/oauth/authorize", form, gw_self_origin()) == 400;
 }
 
+static bool gw_approve_code(const char *cid, const char *scope_q, char code_out[33])
+{
+    char url[1024], page[128], form[1024];
+    int st = 0;
+    int sn = snprintf(url, sizeof(url),
+                      "/oauth/authorize?response_type=code&client_id=%s"
+                      "&redirect_uri=https://client.test/cb&scope=%s"
+                      "&state=ce1&code_challenge=%s&code_challenge_method=S256",
+                      cid, scope_q, GW_OAUTH_CHALLENGE);
+    if (sn <= 0 || (size_t)sn >= sizeof(url)) return false;
+    char *b = gw_get(url, &st);
+    bool ok = b != NULL && st == 200 && gw_csrf_of(b, page, sizeof(page));
+    free(b);
+    if (!ok) return false;
+    sn = snprintf(form, sizeof(form),
+                  "response_type=code&client_id=%s&redirect_uri=https://client.test/cb"
+                  "&scope=%s&state=ce1&code_challenge=%s&code_challenge_method=S256"
+                  "&csrf=%s&owner_key=gw-test-owner-key&approve=1",
+                  cid, scope_q, GW_OAUTH_CHALLENGE, page);
+    if (sn <= 0 || (size_t)sn >= sizeof(form)) return false;
+    char *loc = gw_post_location("/oauth/authorize", form, gw_self_origin());
+    const char *cp = loc ? strstr(loc, "code=") : NULL;
+    ok = cp != NULL && strlen(cp + 5) >= 32;
+    if (ok) {
+        memcpy(code_out, cp + 5, 32);
+        code_out[32] = '\0';
+    }
+    free(loc);
+    return ok;
+}
+
+static bool gw_redeem_code(const char *cid, const char *code, int want_st,
+                           const char *want_body, char tok_out[33])
+{
+    char form[1024];
+    int st = 0;
+    int sn = snprintf(form, sizeof(form),
+                      "grant_type=authorization_code&code=%s"
+                      "&redirect_uri=https://client.test/cb&client_id=%s"
+                      "&code_verifier=%s",
+                      code, cid, GW_OAUTH_VERIFIER);
+    if (sn <= 0 || (size_t)sn >= sizeof(form)) return false;
+    char *b = gw_post("/oauth/token", form, &st);
+    bool ok = b != NULL && st == want_st && gw_body_has(b, want_body);
+    if (ok && tok_out)
+        ok = gw_body_hex(b, "access_token", tok_out);
+    if (ok && !tok_out)
+        ok = !gw_body_has(b, "\"access_token\"");
+    free(b);
+    return ok;
+}
+
+static bool gw_check_rpc_ceiling_denied(const char *rpc_body, const char *bearer)
+{
+    int st = 0;
+    char *b = bearer ? gw_post_auth("/steer", rpc_body, bearer, &st)
+                     : gw_post("/steer", rpc_body, &st);
+    bool ok = b != NULL && st == 200 &&
+              gw_body_has(b, "\"code\":-32003") &&
+              gw_body_has(b, "FLEET_GW_ALLOWED_SCOPES");
+    free(b);
+    return ok;
+}
+
+static bool gw_check_ro_rpc_denied_cases(const char *grant_wide)
+{
+    char arg_grant_rpc[512];
+    int sn = snprintf(arg_grant_rpc, sizeof(arg_grant_rpc),
+                      "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\","
+                      "\"params\":{\"name\":\"steer_send\",\"arguments\":"
+                      "{\"grant\":\"%s\",\"items\":[]}}}",
+                      grant_wide);
+    if (sn <= 0 || (size_t)sn >= sizeof(arg_grant_rpc)) return false;
+    if (!gw_check_rpc_ceiling_denied(
+            "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"steer_send\",\"arguments\":{\"items\":[]}}}",
+            grant_wide))
+        return false;
+    if (!gw_check_rpc_ceiling_denied(arg_grant_rpc, NULL))
+        return false;
+    if (!gw_check_rpc_ceiling_denied(
+            "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"steer_brief\",\"arguments\":"
+            "{\"offer_host\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}}",
+            grant_wide))
+        return false;
+    if (!gw_check_rpc_ceiling_denied(
+            "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"steer_deliver\",\"arguments\":{}}}",
+            grant_wide))
+        return false;
+    return gw_check_rpc_ceiling_denied(
+        "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"wiki_write\",\"arguments\":{}}}",
+        grant_wide);
+}
+
+static bool gw_check_ro_rpc_allowed_cases(const char *grant_wide, const char *grant_ro)
+{
+    int st = 0;
+    char *b = gw_post_auth("/steer",
+                           "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\","
+                           "\"params\":{\"name\":\"steer_brief\",\"arguments\":{}}}",
+                           grant_wide, &st);
+    bool ok = b != NULL && st == 200 && gw_body_has(b, "\"isError\":false");
+    free(b);
+    if (!ok) return false;
+    b = gw_post_auth("/steer",
+                     "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"steer_brief\",\"arguments\":{}}}",
+                     grant_ro, &st);
+    ok = b != NULL && st == 200 && gw_body_has(b, "\"isError\":false");
+    free(b);
+    if (!ok) return false;
+    b = gw_post_auth("/steer",
+                     "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"steer_evidence\",\"arguments\":"
+                     "{\"type\":\"mail\",\"ref\":\"nonexistent-ro-check\"}}}",
+                     grant_ro, &st);
+    ok = b != NULL && st == 200 && !gw_body_has(b, "\"code\":-32003") &&
+         gw_body_has(b, "\"result\"");
+    free(b);
+    return ok;
+}
+
+static bool gw_check_default_send_unblocked(const char *grant_wide)
+{
+    int st = 0;
+    char *b = gw_post_auth("/steer",
+                           "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"tools/call\","
+                           "\"params\":{\"name\":\"steer_send\",\"arguments\":{\"items\":[]}}}",
+                           grant_wide, &st);
+    bool ok = b != NULL && st == 200 && !gw_body_has(b, "\"code\":-32003") &&
+              gw_body_has(b, "\"result\"");
+    free(b);
+    return ok;
+}
+
+static bool gw_mint_pre_ceiling_fixtures(char cid[33], char code_wide[33],
+                                         char code_ro[33], char grant_wide[33])
+{
+    char code_pre[33];
+    int st = 0;
+    char *b = gw_post("/oauth/register",
+                      "{\"redirect_uris\":[\"https://client.test/cb\"]}", &st);
+    bool ok = b != NULL && st == 201 && gw_body_hex(b, "client_id", cid);
+    free(b);
+    if (!ok) return false;
+    return gw_approve_code(cid, "brief%20send%20evidence", code_pre) &&
+           gw_redeem_code(cid, code_pre, 200, "\"scope\":\"brief send evidence\"",
+                          grant_wide) &&
+           gw_approve_code(cid, "brief%20send%20evidence", code_wide) &&
+           gw_approve_code(cid, "brief%20evidence", code_ro) &&
+           gw_check_default_send_unblocked(grant_wide);
+}
+
+static bool gw_check_ro_ceiling_active(const char *cid, const char *code_wide,
+                                       const char *code_ro, const char *grant_wide)
+{
+    char grant_ro[33];
+    return gw_check_ro_discovery() &&
+           gw_check_ro_authorize() &&
+           gw_redeem_code(cid, code_wide, 400, "\"error\":\"invalid_scope\"", NULL) &&
+           gw_redeem_code(cid, code_ro, 200, "\"scope\":\"brief evidence\"", grant_ro) &&
+           gw_check_ro_rpc_denied_cases(grant_wide) &&
+           gw_check_ro_rpc_allowed_cases(grant_wide, grant_ro);
+}
+
 static int gw_t_oauth_allowed_scopes(void)
 {
     int failures = 0;
-    TEST("gateway: FLEET_GW_ALLOWED_SCOPES narrows discovery, challenge and authorize") {
+    TEST("gateway: FLEET_GW_ALLOWED_SCOPES enforces runtime ceiling on codes and RPC") {
         const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
         const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char cid[33], code_wide[33], code_ro[33], grant_wide[33], grant_after[33];
+        ASSERT(gw_mint_pre_ceiling_fixtures(cid, code_wide, code_ro, grant_wide));
         gw_stop();
         setenv("FLEET_GW_ALLOWED_SCOPES", "brief bogus", 1);
         ASSERT(!gw_spawn(bin, node, g_gw_state));
         gw_stop();
         setenv("FLEET_GW_ALLOWED_SCOPES", "brief evidence", 1);
         ASSERT(gw_spawn(bin, node, g_gw_state));
-        ASSERT(gw_check_ro_discovery());
-        ASSERT(gw_check_ro_authorize());
+        ASSERT(gw_check_ro_ceiling_active(cid, code_wide, code_ro, grant_wide));
+        gw_stop();
+        unsetenv("FLEET_GW_ALLOWED_SCOPES");
+        ASSERT(gw_spawn(bin, node, g_gw_state));
+        ASSERT(gw_redeem_code(cid, code_wide, 200, "\"scope\":\"brief send evidence\"",
+                              grant_after));
+        ASSERT(gw_check_default_send_unblocked(grant_wide));
         PASS();
     }
 _test_next:;

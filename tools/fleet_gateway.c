@@ -284,10 +284,11 @@ struct gw_config {
     /* Operator-configured redirect allowlist (space/comma separated
      * origins or origin+path prefixes). Empty admits loopback only. */
     char redirect_allow[1024];
-    /* Operator-configured OAuth scope ceiling (FLEET_GW_ALLOWED_SCOPES).
-     * Unset admits the closed vocabulary and preserves default discovery
-     * and challenge strings; set narrows discovery, challenge and authorize
-     * fail-closed to that exact subset (e.g. "brief evidence" for read-only). */
+    /* Operator-configured runtime scope ceiling (FLEET_GW_ALLOWED_SCOPES).
+     * Unset admits the closed vocabulary and preserves default discovery,
+     * challenge, token redemption and RPC behavior; set narrows discovery,
+     * challenge, authorize, token redemption and RPC dispatch fail-closed to
+     * that exact subset (e.g. "brief evidence" for read-only). */
     unsigned allowed_scopes;
     unsigned advertised_scopes;
     char challenge_scopes[96];
@@ -407,9 +408,17 @@ static void gw_config_bounds(struct gw_config *c)
 static const char *const gw_scope_vocab[] = {"brief", "send", "evidence",
                                              "terminate", "deliver", "wiki-write"};
 enum {
+    GW_SCOPE_BRIEF = 1u << 0,
+    GW_SCOPE_SEND = 1u << 1,
+    GW_SCOPE_EVIDENCE = 1u << 2,
+    GW_SCOPE_TERMINATE = 1u << 3,
+    GW_SCOPE_DELIVER = 1u << 4,
+    GW_SCOPE_WIKI_WRITE = 1u << 5,
     GW_SCOPE_N = 6,
     GW_SCOPE_ALL_MASK = (1u << GW_SCOPE_N) - 1u,
-    GW_SCOPE_ADVERTISED_DEFAULT = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5)
+    GW_SCOPE_ADVERTISED_DEFAULT =
+        GW_SCOPE_BRIEF | GW_SCOPE_SEND | GW_SCOPE_EVIDENCE |
+        GW_SCOPE_DELIVER | GW_SCOPE_WIKI_WRITE
 };
 
 static int gw_scope_index(const char *tok)
@@ -2048,11 +2057,71 @@ static int gw_brief_cursor_map(const struct gw_tool *t, const struct json_value 
     return gw_brief_cursor_doc(args, json_get_str(token), mapped) ? 1 : -3;
 }
 
+static bool gw_send_has_disposition(const struct json_value *args)
+{
+    const struct json_value *items = args && args->type == JSON_OBJ
+                                         ? json_get(args, "items")
+                                         : NULL;
+    if (!items || items->type != JSON_ARR)
+        return false;
+    for (size_t i = 0; i < items->num_children; i++) {
+        const struct json_value *it = &items->children[i];
+        if (it->type == JSON_OBJ && json_get(it, "disposition"))
+            return true;
+    }
+    return false;
+}
+
+static unsigned gw_tool_base_scope(const struct gw_tool *t)
+{
+    static const struct {
+        const char *verb;
+        unsigned scope;
+    } map[] = {
+        {"brief", GW_SCOPE_BRIEF},
+        {"send", GW_SCOPE_SEND},
+        {"evidence", GW_SCOPE_EVIDENCE},
+        {"wiki-find", GW_SCOPE_EVIDENCE},
+        {"wiki-read", GW_SCOPE_EVIDENCE},
+        {"deliver", GW_SCOPE_DELIVER},
+        {"wiki-write", GW_SCOPE_WIKI_WRITE},
+        {"mailbox", GW_SCOPE_BRIEF},
+        {"vitals", GW_SCOPE_BRIEF},
+        {"apps-catalog", GW_SCOPE_BRIEF},
+    };
+    if (!t || !t->verb)
+        return GW_SCOPE_ALL_MASK;
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+        if (strcmp(t->verb, map[i].verb) == 0)
+            return map[i].scope;
+    return gw_tool_path(t) ? GW_SCOPE_BRIEF : GW_SCOPE_ALL_MASK;
+}
+
+static unsigned gw_tool_required_scopes(const struct gw_tool *t,
+                                        const struct json_value *args)
+{
+    unsigned mask = gw_tool_base_scope(t);
+    if (mask == GW_SCOPE_BRIEF && t && t->verb && strcmp(t->verb, "brief") == 0 &&
+        args && args->type == JSON_OBJ && json_get(args, "offer_host"))
+        mask |= GW_SCOPE_SEND;
+    if (mask == GW_SCOPE_SEND && gw_send_has_disposition(args))
+        mask |= GW_SCOPE_EVIDENCE;
+    return mask;
+}
+
+static bool gw_tool_scope_allowed(const struct gw_tool *t,
+                                  const struct json_value *args,
+                                  unsigned allowed_scopes)
+{
+    return (gw_tool_required_scopes(t, args) & ~allowed_scopes) == 0;
+}
+
 static void gw_reply_tool_call(struct gw_buf *b, const struct json_value *id,
                                const struct json_value *params,
                                const struct gw_call_plan *pl,
-                               const char *node, const char *bearer,
-                               bool bearer_bad, bool *challenge)
+                               const char *node, unsigned allowed_scopes,
+                               const char *bearer, bool bearer_bad,
+                               bool *challenge)
 {
     const struct gw_tool *t;
     const char *name, *carry = NULL;
@@ -2072,6 +2141,11 @@ static void gw_reply_tool_call(struct gw_buf *b, const struct json_value *id,
     if (!gw_credential(b, id, bearer, bearer_bad, args, pl->args_obj, &carry,
                        challenge))
         return;
+    if (!gw_tool_scope_allowed(t, args, allowed_scopes)) {
+        gw_rpc_error(b, id, -32003,
+                     "scope denied by gateway FLEET_GW_ALLOWED_SCOPES ceiling");
+        return;
+    }
     if (gw_tool_path(t)) {
         /* A read-only leaf outside fleet steer: the same credential rule,
          * then a gateway-built input and node-side brief admission. */
@@ -2140,8 +2214,9 @@ static bool gw_rpc_pretree(struct gw_buf *b, const char *body, size_t len,
 }
 
 static void gw_dispatch_rpc(struct gw_buf *b, const char *body,
-                            const char *node, const char *bearer,
-                            bool bearer_bad, bool *challenge)
+                            const char *node, unsigned allowed_scopes,
+                            const char *bearer, bool bearer_bad,
+                            bool *challenge)
 {
     struct json_value req;
     const struct json_value *v;
@@ -2190,8 +2265,8 @@ static void gw_dispatch_rpc(struct gw_buf *b, const char *body,
     else if (strcmp(method, "tools/list") == 0)
         gw_reply_tools_list(b, id);
     else if (strcmp(method, "tools/call") == 0)
-        gw_reply_tool_call(b, id, params, &plan, node, bearer, bearer_bad,
-                           challenge);
+        gw_reply_tool_call(b, id, params, &plan, node, allowed_scopes, bearer,
+                           bearer_bad, challenge);
     else if (strcmp(method, "ping") == 0) {
         gw_buf_str(b, "{\"jsonrpc\":\"2.0\",\"id\":");
         gw_json_write(b, id);
@@ -3504,11 +3579,18 @@ static void gw_state_escape(const char *state, char *esc, size_t cap)
     esc[o] = '\0';
 }
 
-/* Redeem one code: validate, single-use mark, hand out grant+scopes.
- * False after answering the typed error. */
+static bool gw_code_scopes_allowed(const char *cscopes, unsigned allowed)
+{
+    unsigned mask = 0;
+    return gw_scope_mask(cscopes, true, &mask) && (mask & ~allowed) == 0;
+}
+
+/* Redeem one code: validate, enforce runtime scope ceiling, single-use mark,
+ * hand out grant+scopes. False after answering the typed error. */
 static bool gw_token_redeem(int fd, const char *body, const char *dir,
-                            char *grant, size_t grantcap, char *scopes,
-                            size_t scopescap, long long *gexp)
+                            unsigned allowed_scopes, char *grant,
+                            size_t grantcap, char *scopes, size_t scopescap,
+                            long long *gexp)
 {
     char code[80], redir[512], client[80], verifier[512];
     char cclient[80], credir[512], challenge[64], cscopes[64];
@@ -3529,6 +3611,10 @@ static bool gw_token_redeem(int fd, const char *body, const char *dir,
     if (used || now >= expires || strcmp(cclient, client) != 0 ||
         strcmp(credir, redir) != 0 || !gw_pkce_ok(verifier, challenge)) {
         gw_oauth_error(fd, "invalid_grant");
+        return false;
+    }
+    if (!gw_code_scopes_allowed(cscopes, allowed_scopes)) {
+        gw_oauth_error(fd, "invalid_scope");
         return false;
     }
     if (snprintf(path, sizeof(path), "%s/oauth_codes.jsonl", dir) < 0) {
@@ -3559,7 +3645,6 @@ static void gw_oauth_token(int fd, const struct gw_http *h,
     long long gexp, now;
     struct gw_buf b;
     const char *body = h->body ? h->body : "";
-    (void)cfg;
     memset(&b, 0, sizeof(b));
     if (!gw_form_get(body, "grant_type", grant_type, sizeof(grant_type)) ||
         strcmp(grant_type, "authorization_code") != 0) {
@@ -3570,8 +3655,8 @@ static void gw_oauth_token(int fd, const struct gw_http *h,
         gw_oauth_error(fd, "server_error");
         return;
     }
-    if (!gw_token_redeem(fd, body, dir, grant, sizeof(grant), scopes,
-                         sizeof(scopes), &gexp))
+    if (!gw_token_redeem(fd, body, dir, cfg->allowed_scopes, grant,
+                         sizeof(grant), scopes, sizeof(scopes), &gexp))
         return;
     now = clock_now_wall_ms() / 1000LL;
     gw_buf_str(&b, "{\"access_token\":\"");
@@ -3795,8 +3880,8 @@ static void gw_serve(int fd, const struct gw_config *cfg)
     if (strcmp(h.method, "POST") == 0 && strcmp(h.path, "/steer") == 0) {
         bool challenge = false;
         gw_dispatch_rpc(&body, h.body ? h.body : "", cfg->node,
-                        h.auth_present ? h.auth : NULL, h.auth_bad,
-                        &challenge);
+                        cfg->allowed_scopes, h.auth_present ? h.auth : NULL,
+                        h.auth_bad, &challenge);
         free(h.body);
         if (challenge) {
             gw_reply_challenge(fd, cfg, &body);
