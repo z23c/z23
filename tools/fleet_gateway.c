@@ -284,6 +284,14 @@ struct gw_config {
     /* Operator-configured redirect allowlist (space/comma separated
      * origins or origin+path prefixes). Empty admits loopback only. */
     char redirect_allow[1024];
+    /* Operator-configured OAuth scope ceiling (FLEET_GW_ALLOWED_SCOPES).
+     * Unset admits the closed vocabulary and preserves default discovery
+     * and challenge strings; set narrows discovery, challenge and authorize
+     * fail-closed to that exact subset (e.g. "brief evidence" for read-only). */
+    unsigned allowed_scopes;
+    unsigned advertised_scopes;
+    char challenge_scopes[96];
+    bool scopes_valid;
     long io_timeout_ms;
     long max_children;
     /* Per-process CSRF key, drawn once before the first fork so every
@@ -396,6 +404,90 @@ static void gw_config_bounds(struct gw_config *c)
     c->csrf_ready = gw_rand_bytes(c->csrf_key, sizeof(c->csrf_key));
 }
 
+static const char *const gw_scope_vocab[] = {"brief", "send", "evidence",
+                                             "terminate", "deliver", "wiki-write"};
+enum {
+    GW_SCOPE_N = 6,
+    GW_SCOPE_ALL_MASK = (1u << GW_SCOPE_N) - 1u,
+    GW_SCOPE_ADVERTISED_DEFAULT = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5)
+};
+
+static int gw_scope_index(const char *tok)
+{
+    for (int i = 0; i < GW_SCOPE_N; i++)
+        if (strcmp(tok, gw_scope_vocab[i]) == 0)
+            return i;
+    return -1;
+}
+
+static bool gw_scope_mask(const char *scope, bool allow_comma, unsigned *mask_out)
+{
+    char copy[128];
+    const char *delims = allow_comma ? " ,\t" : " ";
+    unsigned mask = 0;
+    char *tok;
+    if (!scope || !scope[0] || strlen(scope) >= sizeof(copy))
+        return false;
+    memcpy(copy, scope, strlen(scope) + 1);
+    tok = strtok(copy, delims);
+    while (tok) {
+        int idx = gw_scope_index(tok);
+        if (idx < 0)
+            return false;
+        mask |= (1u << (unsigned)idx);
+        tok = strtok(NULL, delims);
+    }
+    if (mask == 0)
+        return false;
+    *mask_out = mask;
+    return true;
+}
+
+static bool gw_scope_format(unsigned mask, char sep, char *out, size_t cap)
+{
+    size_t o = 0;
+    bool any = false;
+    for (unsigned i = 0; i < GW_SCOPE_N; i++) {
+        size_t len;
+        if (!(mask & (1u << i)))
+            continue;
+        len = strlen(gw_scope_vocab[i]);
+        if (o + len + 2 > cap)
+            return false;
+        if (any)
+            out[o++] = sep;
+        memcpy(out + o, gw_scope_vocab[i], len);
+        o += len;
+        any = true;
+    }
+    if (!any)
+        return false;
+    out[o] = '\0';
+    return true;
+}
+
+static void gw_config_scopes(struct gw_config *c)
+{
+    const char *v = getenv("FLEET_GW_ALLOWED_SCOPES");
+    unsigned mask = 0;
+    if (!v || !v[0]) {
+        c->allowed_scopes = GW_SCOPE_ALL_MASK;
+        c->advertised_scopes = GW_SCOPE_ADVERTISED_DEFAULT;
+        snprintf(c->challenge_scopes, sizeof(c->challenge_scopes), "%s",
+                 "brief send evidence");
+        c->scopes_valid = true;
+        return;
+    }
+    if (!gw_scope_mask(v, true, &mask) ||
+        !gw_scope_format(mask, ' ', c->challenge_scopes, sizeof(c->challenge_scopes))) {
+        c->scopes_valid = false;
+        return;
+    }
+    c->allowed_scopes = mask;
+    c->advertised_scopes = mask;
+    c->scopes_valid = true;
+}
+
 static void gw_config(struct gw_config *c)
 {
     const char *v;
@@ -414,6 +506,7 @@ static void gw_config(struct gw_config *c)
     v = getenv("FLEET_GW_OWNER_KEY");
     if (v && v[0] && strlen(v) < sizeof(c->owner_key))
         memcpy(c->owner_key, v, strlen(v) + 1);
+    gw_config_scopes(c);
     gw_config_bounds(c);
     gw_config_node(c);
 }
@@ -2398,49 +2491,29 @@ static bool gw_code_find(const char *dir, const char *code, char *grant,
     return found;
 }
 
-/* Closed vocabulary; accepting wiki-write does not widen existing grants. */
-static bool gw_scope_comma(const char *scope, char *out, size_t cap)
+/* Closed vocabulary filtered by the operator's allowed-scope mask. */
+static bool gw_scope_comma_allowed(const char *scope, unsigned allowed,
+                                   char *out, size_t cap)
 {
-    static const char *const vocab[] = {"brief", "send", "evidence",
-                                        "terminate", "deliver", "wiki-write"};
-    enum { GW_SCOPE_N = 6 };
-    char copy[128];
-    bool seen[GW_SCOPE_N] = {false};
-    char *tok;
-    size_t o = 0, i;
-    bool any = false;
-    if (!scope || !scope[0] || strlen(scope) >= sizeof(copy))
+    unsigned mask = 0;
+    if (!gw_scope_mask(scope, false, &mask) || (mask & ~allowed) != 0)
         return false;
-    memcpy(copy, scope, strlen(scope) + 1);
-    tok = strtok(copy, " ");
-    while (tok) {
-        bool known = false;
-        for (i = 0; i < GW_SCOPE_N; i++) {
-            if (strcmp(tok, vocab[i]) == 0) {
-                seen[i] = true;
-                known = true;
-                break;
-            }
-        }
-        if (!known)
-            return false;
-        tok = strtok(NULL, " ");
-    }
-    for (i = 0; i < GW_SCOPE_N; i++) {
-        if (!seen[i])
+    return gw_scope_format(mask, ',', out, cap);
+}
+
+static void gw_buf_scope_array(struct gw_buf *b, unsigned mask)
+{
+    bool any = false;
+    gw_buf_str(b, "[");
+    for (unsigned i = 0; i < GW_SCOPE_N; i++) {
+        if (!(mask & (1u << i)))
             continue;
-        if (o + strlen(vocab[i]) + 2 > cap)
-            return false;
         if (any)
-            out[o++] = ',';
-        memcpy(out + o, vocab[i], strlen(vocab[i]));
-        o += strlen(vocab[i]);
+            gw_buf_str(b, ",");
+        gw_buf_json_str(b, gw_scope_vocab[i]);
         any = true;
     }
-    if (!any)
-        return false;
-    out[o] = '\0';
-    return true;
+    gw_buf_str(b, "]");
 }
 
 /* ── fail-closed rate windows ───────────────────────────────────────────
@@ -2801,8 +2874,9 @@ static void gw_oauth_wellknown(int fd, const struct gw_config *cfg,
         gw_buf_json_str(&b, url);
         gw_buf_str(&b, ",\"authorization_servers\":[");
         gw_buf_json_str(&b, issuer);
-        gw_buf_str(&b, "],\"scopes_supported\":[\"brief\",\"send\","
-                      "\"evidence\",\"deliver\",\"wiki-write\"],\"bearer_methods_supported\":[\"header\"]}");
+        gw_buf_str(&b, "],\"scopes_supported\":");
+        gw_buf_scope_array(&b, cfg->advertised_scopes);
+        gw_buf_str(&b, ",\"bearer_methods_supported\":[\"header\"]}");
     } else {
         gw_buf_str(&b, "\"issuer\":");
         gw_buf_json_str(&b, issuer);
@@ -2822,8 +2896,9 @@ static void gw_oauth_wellknown(int fd, const struct gw_config *cfg,
                       "\"grant_types_supported\":[\"authorization_code\"],"
                       "\"token_endpoint_auth_methods_supported\":[\"none\"],"
                       "\"code_challenge_methods_supported\":[\"S256\"],"
-                      "\"scopes_supported\":[\"brief\",\"send\",\"evidence\","
-                      "\"deliver\",\"wiki-write\"]}");
+                      "\"scopes_supported\":");
+        gw_buf_scope_array(&b, cfg->advertised_scopes);
+        gw_buf_str(&b, "}");
     }
     if (!b.oom && b.p)
         gw_reply(fd, 200, "application/json", b.p, b.len);
@@ -3143,7 +3218,7 @@ static bool gw_authz_parse(const char *src, const char *dir,
     if (!gw_client_find(dir, out->client, out->redirect))
         return false;
     if (!gw_form_get(src, "scope", out->scope, sizeof(out->scope)) ||
-        !gw_scope_comma(out->scope, comma, commacap))
+        !gw_scope_comma_allowed(out->scope, cfg->allowed_scopes, comma, commacap))
         return false;
     (void)gw_form_get(src, "state", out->state, sizeof(out->state));
     {
@@ -3610,7 +3685,9 @@ static void gw_reply_challenge(int fd, const struct gw_config *cfg,
                          "resource_metadata=\"");
         gw_buf_str(&out, issuer);
         gw_buf_str(&out, "/.well-known/oauth-protected-resource\", "
-                         "scope=\"brief send evidence\"\r\n"
+                         "scope=\"");
+        gw_buf_str(&out, cfg->challenge_scopes);
+        gw_buf_str(&out, "\"\r\n"
                          "Content-Type: application/json\r\n"
                          "Content-Length: ");
         gw_buf_str(&out, n);
@@ -3837,6 +3914,10 @@ int main(int argc, char **argv)
     signal(SIGCHLD, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
     gw_config(&cfg);
+    if (!cfg.scopes_valid) {
+        fputs("z23-fleet-gateway: invalid FLEET_GW_ALLOWED_SCOPES\n", stderr);
+        return 1;
+    }
     if (!cfg.csrf_ready) {
         fputs("z23-fleet-gateway: no CSPRNG for the approval nonce key\n",
               stderr);

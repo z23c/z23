@@ -1947,6 +1947,98 @@ static bool gw_grant_row_has(const char *id, const char *needle)
     return hit;
 }
 
+static bool gw_check_ro_discovery(void)
+{
+    int st = 0;
+    char *b = gw_get("/.well-known/oauth-protected-resource", &st);
+    bool ok = b != NULL && st == 200 &&
+              gw_body_has(b, "\"scopes_supported\":[\"brief\",\"evidence\"]") &&
+              !gw_body_has(b, "\"send\"");
+    free(b);
+    if (!ok) return false;
+    b = gw_get("/.well-known/oauth-authorization-server", &st);
+    ok = b != NULL && st == 200 &&
+         gw_body_has(b, "\"scopes_supported\":[\"brief\",\"evidence\"]") &&
+         !gw_body_has(b, "\"send\"") && !gw_body_has(b, "\"wiki-write\"");
+    free(b);
+    if (!ok) return false;
+    b = gw_post("/steer",
+                "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"steer_brief\",\"arguments\":{}}}",
+                &st);
+    ok = b != NULL && st == 401 &&
+         strstr(g_gw_last_head, "scope=\"brief evidence\"") != NULL &&
+         strstr(g_gw_last_head, "send") == NULL;
+    free(b);
+    return ok;
+}
+
+static bool gw_check_ro_authz_get(const char *cid, const char *scope_q,
+                                  int want_st, const char *want_body)
+{
+    char url[1024];
+    int st = 0;
+    int sn = snprintf(url, sizeof(url),
+                      "/oauth/authorize?response_type=code&client_id=%s"
+                      "&redirect_uri=https://client.test/cb"
+                      "&scope=%s&state=ro1&code_challenge=%s"
+                      "&code_challenge_method=S256",
+                      cid, scope_q, GW_OAUTH_CHALLENGE);
+    if (sn <= 0 || (size_t)sn >= sizeof(url)) return false;
+    char *b = gw_get(url, &st);
+    bool ok = b != NULL && st == want_st && gw_body_has(b, want_body);
+    free(b);
+    return ok;
+}
+
+static bool gw_check_ro_authorize(void)
+{
+    char cid[33], form[1024];
+    int st = 0, sn;
+    char *b = gw_post("/oauth/register",
+                      "{\"redirect_uris\":[\"https://client.test/cb\"]}", &st);
+    bool ok = b != NULL && st == 201 && gw_body_hex(b, "client_id", cid);
+    free(b);
+    if (!ok) return false;
+    if (!gw_check_ro_authz_get(cid, "brief%20evidence", 200, "Z23 Fleet sign-in"))
+        return false;
+    if (!gw_check_ro_authz_get(cid, "brief%20send%20evidence", 400, "invalid_request"))
+        return false;
+    sn = snprintf(form, sizeof(form),
+                  "response_type=code&client_id=%s"
+                  "&redirect_uri=https://client.test/cb"
+                  "&scope=brief+send&state=ro3&code_challenge=%s"
+                  "&code_challenge_method=S256&csrf=deadbeef&owner_key=gw-test-owner-key&approve=1",
+                  cid, GW_OAUTH_CHALLENGE);
+    return sn > 0 && (size_t)sn < sizeof(form) &&
+           gw_post_form_status("/oauth/authorize", form, gw_self_origin()) == 400;
+}
+
+static int gw_t_oauth_allowed_scopes(void)
+{
+    int failures = 0;
+    TEST("gateway: FLEET_GW_ALLOWED_SCOPES narrows discovery, challenge and authorize") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        gw_stop();
+        setenv("FLEET_GW_ALLOWED_SCOPES", "brief bogus", 1);
+        ASSERT(!gw_spawn(bin, node, g_gw_state));
+        gw_stop();
+        setenv("FLEET_GW_ALLOWED_SCOPES", "brief evidence", 1);
+        ASSERT(gw_spawn(bin, node, g_gw_state));
+        ASSERT(gw_check_ro_discovery());
+        ASSERT(gw_check_ro_authorize());
+        PASS();
+    }
+_test_next:;
+    gw_stop();
+    unsetenv("FLEET_GW_ALLOWED_SCOPES");
+    if (!gw_spawn(gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT),
+                  gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT), g_gw_state))
+        failures++;
+    return failures;
+}
+
 static int gw_t_oauth(void)
 {
     int failures = 0;
@@ -2247,6 +2339,7 @@ static int gw_t_oauth(void)
         PASS();
     }
 _test_next:;
+    failures += gw_t_oauth_allowed_scopes();
     return failures;
 }
 
