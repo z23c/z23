@@ -105,6 +105,48 @@ size_t zcl_cli_render_wallet_status(const struct json_value *root,
                                     const struct zcl_cli_render_env *env,
                                     char *out, size_t cap);
 
+/* Render the zcl.wallet_summary.v1 wallet summary card (`z23 core
+ * wallet summary`) for a human terminal: one bold headline that says
+ * "balance unavailable" while the balance cannot be trusted, names the
+ * wallet readiness with the send-block or lock summary otherwise, the
+ * private row (spendable with its non-zero pending, unready and sending
+ * tails), the public row (with its non-zero immature tail), the
+ * shielded row (state with reconciling-note and key counts), the sync
+ * row, and the sanitized send-block reason while the wallet_spend
+ * guard refuses, then the one next command. Machine telemetry (raw
+ * *_zat integers, pending confirmation internals, _page descriptors)
+ * never appears. Returns bytes written (NUL-terminated, < cap), or 0
+ * when the document is not a summary report, output is for a machine,
+ * or the buffer is short - the caller then prints the canonical JSON. */
+size_t zcl_cli_render_wallet_summary(const struct json_value *root,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap);
+
+/* Render the zcl.wallet_audit.v1 wallet audit card (`z23 core wallet
+ * audit`) for a human terminal: one bold headline that only says
+ * "clean" when the summary object is present with zero phantom UTXOs,
+ * a zero phantom balance and a zero discrepancy, and says "discrepancy
+ * detected" for every other shape of evidence, the total row (true
+ * total with its public and shielded parts), the counting row, the
+ * phantom warning row only while the facts disagree, up to four
+ * chain-verified address rows with a "... more" pointer, then the one
+ * next command. Machine telemetry (the per-UTXO lists, _page
+ * descriptors) never appears. Returns bytes written (NUL-terminated,
+ * < cap), or 0 when the document is not an audit report, output is for
+ * a machine, or the buffer is short - the caller then prints the
+ * canonical JSON. */
+size_t zcl_cli_render_wallet_audit(const struct json_value *root,
+                                   const struct zcl_cli_render_env *env,
+                                   char *out, size_t cap);
+
+/* The wallet-card chain behind zcl_cli_render_core_card(): balance,
+ * status, summary, audit -- first matching schema wins. Returns the
+ * winner's bytes, or 0 when no wallet shape matches (machine output,
+ * wrong schema or a short buffer). */
+size_t zcl_cli_render_wallet_card(const struct json_value *root,
+                                  const struct zcl_cli_render_env *env,
+                                  char *out, size_t cap);
+
 /* Render the zcl.network_status.v1 peer card (`z23 core network status`)
  * for a human terminal: one bold headline with the connection split
  * (peer singular at one connection), the client-protocol row, the
@@ -151,10 +193,10 @@ size_t zcl_cli_render_mempool_status(const struct json_value *root,
 
 /* The shape-keyed success-card chain behind render_card() in
  * cli_render.c: supply, chain tip, sync status, validation status,
- * blockers, wallet balance, wallet status, network status, onion
- * status, mempool status -- first matching schema wins. Returns the
- * winner's bytes, or 0 when no shape matches (machine output, wrong
- * schema or a short buffer). */
+ * blockers, the wallet cards (balance, status, summary, audit),
+ * network status, onion status, mempool status -- first matching
+ * schema wins. Returns the winner's bytes, or 0 when no shape matches
+ * (machine output, wrong schema or a short buffer). */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);

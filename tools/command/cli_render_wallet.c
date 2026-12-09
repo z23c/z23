@@ -1,12 +1,16 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * purpose: Human terminal cards for `z23 core wallet balance` and
- * `z23 core wallet status` (zcl.wallet_balance.v1, zcl.wallet_status.v1).
+ * purpose: Human terminal cards for `z23 core wallet balance`,
+ * `z23 core wallet status`, `z23 core wallet summary` and
+ * `z23 core wallet audit` (zcl.wallet_balance.v1, zcl.wallet_status.v1,
+ * zcl.wallet_summary.v1, zcl.wallet_audit.v1), plus the wallet-card
+ * dispatcher zcl_cli_render_wallet_card() behind zcl_cli_render_core_card.
  * Canonical JSON stays byte-identical: only a matching ok:true envelope
  * renders, and machines or short buffers return 0 so the caller prints
  * the canonical JSON. Untrusted strings are sanitized to 0x20..0x7e,
  * telemetry never reaches a human, and persistence damage outranks a
- * "ready" claim. This file allocates nothing.
+ * "ready" claim; the audit card never calls a wallet clean while
+ * summary facts are missing or disagree. This file allocates nothing.
  */
 
 #include "command/cli_render_priv.h"
@@ -382,6 +386,276 @@ static void wcard_status(struct wcard *c, const struct json_value *d)
     wcard_wrap(c, 6, false, "z23 core wallet balance");
 }
 
+/* "encrypted, locked" / "encrypted, unlocked" / "unencrypted" from the
+ * flat `locked` / `encrypted` booleans the summary schema carries
+ * (no nested lock object). */
+static void wcard_lock_top(char *out, size_t cap,
+                            const struct json_value *d)
+{
+    if (!json_get_bool(json_get(d, "encrypted")))
+        snprintf(out, cap, "unencrypted");
+    else if (json_get_bool(json_get(d, "locked")))
+        snprintf(out, cap, "encrypted, locked");
+    else
+        snprintf(out, cap, "encrypted, unlocked");
+}
+
+/* ", <amount> <label>" when the amount carries value, else "". */
+static void wcard_csv_tail(char *out, size_t cap, const struct json_value *d,
+                           const char *key, const char *label)
+{
+    char amount[24];
+    wcard_san(amount, sizeof(amount), json_get_str(json_get(d, key)));
+    if (!wcard_nonzero(amount)) {
+        out[0] = '\0';
+        return;
+    }
+    (void)snprintf(out, cap, ", %s %s", amount, label);
+}
+
+/* The zcl.wallet_summary.v1 headline: balance unavailable outranks
+ * everything, a send block outranks the lock state, and only a wallet
+ * that can actually be described gets its readiness and lock summary. */
+static void wcard_summary_head(struct wcard *c, const struct json_value *d,
+                               bool blocked)
+{
+    char readiness[24], locksum[24], head[72];
+    wcard_san(readiness, sizeof(readiness),
+              json_get_str(json_get(d, "wallet_readiness")));
+    if (readiness[0] == '\0')
+        snprintf(readiness, sizeof(readiness), "unknown");
+    if (!json_get_bool(json_get(d, "balance_available")))
+        snprintf(head, sizeof(head), "Wallet summary: balance unavailable");
+    else if (blocked)
+        snprintf(head, sizeof(head), "Wallet summary: %s (send blocked)",
+                 readiness);
+    else {
+        wcard_lock_top(locksum, sizeof(locksum), d);
+        snprintf(head, sizeof(head), "Wallet summary: %s (%s)", readiness,
+                 locksum);
+    }
+    wcard_wrap(c, 0, c->ansi, head);
+}
+
+/* The private row: spendable shielded funds with the pending, unready
+ * and sending tails, each only while it carries value. A missing or
+ * null amount (shielded keys unavailable) reads as "-". */
+static void wcard_summary_private_row(struct wcard *c,
+                                      const struct json_value *d)
+{
+    char spendable[24], t1[40], t2[40], t3[40], text[192];
+    wcard_san(spendable, sizeof(spendable),
+              json_get_str(json_get(d, "spendable")));
+    wcard_csv_tail(t1, sizeof(t1), d, "pending", "pending");
+    wcard_csv_tail(t2, sizeof(t2), d, "unready", "unready");
+    wcard_csv_tail(t3, sizeof(t3), d, "sending", "sending");
+    (void)snprintf(text, sizeof(text), "%s ZCL spendable%s%s%s",
+                   spendable[0] ? spendable : "-", t1, t2, t3);
+    wcard_row(c, "private", text);
+}
+
+/* The public row: mature transparent funds, plus the immature tail only
+ * while it carries value. */
+static void wcard_summary_public_row(struct wcard *c,
+                                     const struct json_value *d)
+{
+    char funds[24], t1[40];
+    wcard_san(funds, sizeof(funds), json_get_str(json_get(d, "public")));
+    wcard_csv_tail(t1, sizeof(t1), d, "immature", "immature");
+    wcard_rowf(c, "public", "%s ZCL%s", funds[0] ? funds : "-", t1);
+}
+
+/* The shielded row: the state name with the reconciling-note count and
+ * the loaded key count, each only while it is non-zero. */
+static void wcard_summary_shielded_row(struct wcard *c,
+                                       const struct json_value *d)
+{
+    char state[24], text[96];
+    size_t used;
+    int64_t reconciling = json_get_int(json_get(d, "reconciling_notes"));
+    int64_t keys = json_get_int(json_get(d, "shielded_keys"));
+    wcard_san(state, sizeof(state),
+              json_get_str(json_get(d, "shielded_state")));
+    if (state[0] == '\0')
+        snprintf(state, sizeof(state), "unknown");
+    (void)snprintf(text, sizeof(text), "%s", state);
+    used = strlen(text);
+    if (reconciling > 0 && used + 1 < sizeof(text))
+        (void)snprintf(text + used, sizeof(text) - used,
+                       " (%lld reconciling)", (long long)reconciling);
+    used = strlen(text);
+    if (keys > 0 && used + 1 < sizeof(text))
+        (void)snprintf(text + used, sizeof(text) - used, " (%lld key(s))",
+                       (long long)keys);
+    wcard_row(c, "shielded", text);
+}
+
+/* The sync row: the scan position, current only when the document's
+ * own current flag says the wallet caught up, the block distance
+ * otherwise. */
+static void wcard_summary_sync_row(struct wcard *c,
+                                   const struct json_value *d)
+{
+    int64_t scanned = json_get_int(json_get(d, "scanned_through_height"));
+    int64_t behind = json_get_int(json_get(d, "blocks_behind"));
+    if (json_get_bool(json_get(d, "current")))
+        wcard_rowf(c, "sync", "block %lld (current)", (long long)scanned);
+    else
+        wcard_rowf(c, "sync", "block %lld (%lld blocks behind)",
+                   (long long)scanned, (long long)behind);
+}
+
+/* The zcl.wallet_summary.v1 card: honest headline, the private/public/
+ * shielded/sync rows, the send-block reason while the wallet_spend
+ * guard refuses, then the one next command. Raw *_zat integers and the
+ * _page descriptor never appear. */
+static void wcard_summary(struct wcard *c, const struct json_value *d)
+{
+    char reason[64];
+    bool blocked;
+    wcard_san(reason, sizeof(reason),
+              json_get_str(json_get(d, "send_blocked_reason")));
+    blocked = !json_get_bool(json_get(d, "send_allowed")) &&
+              reason[0] != '\0';
+    wcard_summary_head(c, d, blocked);
+    wcard_summary_private_row(c, d);
+    wcard_summary_public_row(c, d);
+    wcard_summary_shielded_row(c, d);
+    wcard_summary_sync_row(c, d);
+    if (blocked)
+        wcard_row(c, "blocked", reason);
+    wcard_put(c, "next: ", 6);
+    wcard_wrap(c, 6, false, "z23 core wallet balance");
+}
+
+/* The zcl.wallet_audit.v1 facts this card prints, fail-closed: a
+ * missing or non-object summary is never clean, and zero-looking
+ * amounts must be exactly zero to count as agreeing. */
+struct waudit {
+    char verified_balance[24], phantom_balance[24], shielded_balance[24];
+    char true_total[24], discrepancy[24];
+    int64_t chain_height, phantom_utxos, verified_utxos, shielded_notes;
+    bool have_summary, clean, warn;
+};
+
+static void waudit_facts(struct waudit *f, const struct json_value *d)
+{
+    const struct json_value *s = json_get(d, "summary");
+    f->have_summary = s && s->type == JSON_OBJ;
+    wcard_san(f->verified_balance, sizeof(f->verified_balance),
+              json_get_str(json_get(s, "verified_balance")));
+    wcard_san(f->phantom_balance, sizeof(f->phantom_balance),
+              json_get_str(json_get(s, "phantom_balance")));
+    wcard_san(f->shielded_balance, sizeof(f->shielded_balance),
+              json_get_str(json_get(s, "shielded_balance")));
+    wcard_san(f->true_total, sizeof(f->true_total),
+              json_get_str(json_get(s, "true_total_balance")));
+    wcard_san(f->discrepancy, sizeof(f->discrepancy),
+              json_get_str(json_get(s, "discrepancy")));
+    f->chain_height = json_get_int(json_get(d, "chain_height"));
+    f->phantom_utxos = json_get_int(json_get(s, "phantom_utxos"));
+    f->verified_utxos = json_get_int(json_get(s, "verified_utxos"));
+    f->shielded_notes = json_get_int(json_get(s, "shielded_notes"));
+    f->clean = f->have_summary && f->phantom_utxos == 0 &&
+               !wcard_nonzero(f->phantom_balance) &&
+               !wcard_nonzero(f->discrepancy);
+    f->warn = f->phantom_utxos > 0 || wcard_nonzero(f->phantom_balance) ||
+              wcard_nonzero(f->discrepancy);
+}
+
+/* The audit headline: clean only under the fail-closed predicate,
+ * "discrepancy detected" for every other shape of evidence. */
+static void wcard_audit_head(struct wcard *c, const struct waudit *f)
+{
+    char head[72];
+    if (f->clean)
+        (void)snprintf(head, sizeof(head),
+                       "Wallet audit: clean (block %lld)",
+                       (long long)f->chain_height);
+    else
+        (void)snprintf(head, sizeof(head),
+                       "Wallet audit: discrepancy detected (block %lld)",
+                       (long long)f->chain_height);
+    wcard_wrap(c, 0, c->ansi, head);
+}
+
+/* The total row: the true total with its public and shielded parts;
+ * missing amounts read as "-". */
+static void wcard_audit_total_row(struct wcard *c, const struct waudit *f)
+{
+    wcard_rowf(c, "total", "%s ZCL (%s public, %s shielded)",
+               f->true_total[0] ? f->true_total : "-",
+               f->verified_balance[0] ? f->verified_balance : "-",
+               f->shielded_balance[0] ? f->shielded_balance : "-");
+}
+
+/* The counting row: verified transparent UTXOs and shielded notes. */
+static void wcard_audit_utxos_row(struct wcard *c, const struct waudit *f)
+{
+    wcard_rowf(c, "utxos", "%lld verified, %lld shielded note(s)",
+               (long long)f->verified_utxos, (long long)f->shielded_notes);
+}
+
+/* The warning row, only when the phantom facts disagree: exactly the
+ * phantom UTXO count, the phantom amount and the discrepancy. */
+static void wcard_audit_warning_row(struct wcard *c, const struct waudit *f)
+{
+    wcard_rowf(c, "warning", "%lld phantom UTXO(s) (%s ZCL), discrepancy "
+                             "%s ZCL",
+               (long long)f->phantom_utxos, f->phantom_balance,
+               f->discrepancy);
+}
+
+/* One address row: the address, its chain-verified balance and count. */
+static void wcard_audit_address_row(struct wcard *c,
+                                    const struct json_value *a)
+{
+    char addr[128], balance[24], text[192];
+    wcard_san(addr, sizeof(addr), json_get_str(json_get(a, "address")));
+    wcard_san(balance, sizeof(balance),
+              json_get_str(json_get(a, "verified_balance")));
+    if (addr[0] == '\0')
+        snprintf(addr, sizeof(addr), "-");
+    (void)snprintf(text, sizeof(text), "%s  %s ZCL (%lld UTXO(s))", addr,
+                   balance[0] ? balance : "-",
+                   (long long)json_get_int(json_get(a, "verified_utxos")));
+    wcard_row(c, "address", text);
+}
+
+/* Up to four address rows, then the "... more" pointer so a large
+ * wallet stays bounded and the JSON stays the full truth. */
+static void wcard_audit_addresses(struct wcard *c,
+                                  const struct json_value *d)
+{
+    const struct json_value *items = json_get(d, "addresses");
+    size_t total = items && items->type == JSON_ARR
+        ? items->num_children : 0;
+    size_t shown = total > 4 ? 4 : total;
+    for (size_t i = 0; i < shown; i++)
+        wcard_audit_address_row(c, json_at(items, i));
+    if (total > 4)
+        wcard_rowf(c, "...", "(%zu more addresses, use --json)",
+                   total - 4);
+}
+
+/* The zcl.wallet_audit.v1 card: the fail-closed verdict headline, the
+ * total and counting rows, the phantom warning only when the facts
+ * disagree, up to four address rows, then the one next command. The
+ * per-UTXO lists and the _page descriptor never appear. */
+static void wcard_audit(struct wcard *c, const struct json_value *d)
+{
+    struct waudit f;
+    waudit_facts(&f, d);
+    wcard_audit_head(c, &f);
+    wcard_audit_total_row(c, &f);
+    wcard_audit_utxos_row(c, &f);
+    if (f.warn)
+        wcard_audit_warning_row(c, &f);
+    wcard_audit_addresses(c, d);
+    wcard_put(c, "next: ", 6);
+    wcard_wrap(c, 6, false, "z23 core wallet status");
+}
+
 size_t zcl_cli_render_wallet_balance(const struct json_value *root,
                                      const struct zcl_cli_render_env *env,
                                      char *out, size_t cap)
@@ -396,4 +670,36 @@ size_t zcl_cli_render_wallet_status(const struct json_value *root,
 {
     return wcard_render(root, env, out, cap, "zcl.wallet_status.v1",
                         wcard_status);
+}
+
+size_t zcl_cli_render_wallet_summary(const struct json_value *root,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap)
+{
+    return wcard_render(root, env, out, cap, "zcl.wallet_summary.v1",
+                        wcard_summary);
+}
+
+size_t zcl_cli_render_wallet_audit(const struct json_value *root,
+                                   const struct zcl_cli_render_env *env,
+                                   char *out, size_t cap)
+{
+    return wcard_render(root, env, out, cap, "zcl.wallet_audit.v1",
+                        wcard_audit);
+}
+
+/* The wallet-card chain one core dispatch needs: balance, status,
+ * summary, audit -- first matching schema wins, 0 when none does. */
+size_t zcl_cli_render_wallet_card(const struct json_value *root,
+                                  const struct zcl_cli_render_env *env,
+                                  char *out, size_t cap)
+{
+    size_t n = zcl_cli_render_wallet_balance(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_wallet_status(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_wallet_summary(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_wallet_audit(root, env, out, cap);
+    return n;
 }
