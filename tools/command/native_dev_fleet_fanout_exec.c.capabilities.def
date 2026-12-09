@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_fleet_fanout_exec.c", CAP_FS_READ, "Reads tools/dev/test_group_weights.tsv for LPT task weighting; delegates HEAD resolution, timing, and remote/local job dispatch to existing spawn, clock, and dev.fleet.job authorities")

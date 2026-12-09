@@ -3472,6 +3472,33 @@ ZCL_COMMAND_DEV_COMMAND(
     "fleet jobs are a development-lane surface",
     "z23-dev dev fleet job")
 
+/* Deterministic LPT multi-host fanout across local and paired mesh hosts. */
+ZCL_COMMAND_DEV_COMMAND(
+    "dev.fleet.fanout", "dev.fleet", "",
+    "Plan or run multi-host build, test, or AI workload slices",
+    "Builds a deterministic LPT assignment over local and paired mesh_machines "
+    "(or an explicit machines_json snapshot), weighted by test_group_weights.tsv. "
+    "Protects public nodes by skipping machines below min_spare_pct (default 20), "
+    "paused, unhealthy, or missing arch/RAM/C23/AI requirements, and falls back "
+    "cleanly to local execution when offline or when remote adds no speedup. "
+    "dry_run=true returns the full zcl.fleet_fanout.v1 plan with zero side "
+    "effects; dry_run=false dispatches slices via dev.fleet.job and fails "
+    "closed with the exact failing slice, machine, and exit code if any fails.",
+    16384, "fleet,fanout,lpt,test,build,ai,distribute",
+    "zcl.dev_fleet_fanout.input.v1", "zcl.fleet_fanout.v1",
+    "kind,tasks,machines_json,dry_run,min_spare_pct,arch,min_ram_mb,require_ai,cwd,expected_head,peer_binary,transport",
+    "",
+    "z23-dev dev fleet fanout --kind=test --tasks=test_rpc,test_models --dry-run=true",
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_MODE_SYNC, ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE | ZCL_COMMAND_CAP_PROCESS_EXEC,
+    ZCL_COMMAND_TRAIT_DEV_ONLY | ZCL_COMMAND_TRAIT_DRY_RUN,
+    zcl_native_handle_dev_fleet_fanout,
+    "fleet fanout is a development-lane surface",
+    "z23-dev dev fleet fanout")
+
 /* Volunteer backlog hangs here: the top-level dev menu is at its budget. */
 ZCL_COMMAND_BRANCH("dev.fleet.contrib", "dev.fleet",
                    "Volunteer jobs",

@@ -65,6 +65,43 @@
     { "dev.fleet.job", \
       ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 230), \
                    "bounded wait for the job in seconds") }, \
+    /* dev.fleet.fanout: LPT fanout workload inputs and public-node floor. */ \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
+                   "workload kind: test, build, or ai (default test)") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(tasks, 1, 8191), \
+                   "comma-separated task or test-group names") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(machines_json, 1, 16384), \
+                   "optional explicit JSON array of machine snapshots") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "plan only with zero execution side effects") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_spare_pct, 0, 90), \
+                   "minimum spare CPU percentage floor (default 20)") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(arch, 1, 31), \
+                   "required CPU architecture token") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_ram_mb, 0, 1048576), \
+                   "minimum free RAM requirement in MiB") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(require_ai), \
+                   "require machines advertising AI capability") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(cwd, 1, 1023), \
+                   "checkout root path for non-dry-run job dispatch") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(expected_head, 40, 40), \
+                   "40-hex commit SHA pinned for non-dry-run dispatch") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(peer_binary, 1, 511), \
+                   "optional fallback remote z23-dev binary path") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(transport, 1, 15), \
+                   "optional dev.fleet.job transport: ssh or tunnel") }, \
     /* dev.loop.job.wait: handler clamps (1..230 s, 1..40 lines); the
      * transport admits the wider range it reports back. */ \
     { "dev.loop.job.wait", \

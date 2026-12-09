@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/dev/fleet_fanout_plan.c", CAP_NONE, "Pure in-memory deterministic LPT workload planner, TSV weight-buffer parser, and ASCII summary formatter; zero filesystem, process, clock, or network reach")

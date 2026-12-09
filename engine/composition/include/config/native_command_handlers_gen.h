@@ -467,6 +467,7 @@ void zcl_native_handle_dev_agent_mail_wait(const struct zcl_command_request *, s
 void zcl_native_handle_dev_agent_mail_probe(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_landing(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_dev_fleet_fanout(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_contrib_feed(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_contrib_harvest(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_contrib_digest(const struct zcl_command_request *, struct zcl_command_reply *);
