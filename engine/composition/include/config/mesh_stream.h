@@ -68,9 +68,12 @@ struct noise_transport_snapshot;
 /* Service names are short, printable, and fixed-bound so an OPEN frame
  * can never make the node read an unbounded name. */
 #define MESH_STREAM_SERVICE_NAME_MAX 16u
-/* Local registry only: not a wire field. privobj is the tenth service
- * when the guest channel is also registered. */
-#define MESH_STREAM_SERVICES_MAX 10u
+/* Local registry only: not a wire field. The ten stream services the
+ * composition wires today (terminal, tunnel, game, privobj, guest chan,
+ * ledger, board fleet/roster/wake, drop client) filled the old cap of
+ * 10; 24 leaves room for the planned overlay services ("ip", "ping",
+ * "c23cc", "compute") without another header change. */
+#define MESH_STREAM_SERVICES_MAX 24u
 
 /* One frame stays well under the 64 KiB ceiling so a single stream can
  * never monopolise the peer's send queue; the header is the difference. */

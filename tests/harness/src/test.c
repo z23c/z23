@@ -1462,6 +1462,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_zses(); }
     { extern int test_mesh_pairing(void);
       *failures += test_mesh_pairing(); }
+    { extern int test_mesh_overlay_addr(void);
+      *failures += test_mesh_overlay_addr(); }
     { extern int test_device_pairing(void);
       *failures += test_device_pairing(); }
     { extern int test_device_host_key(void);
