@@ -1442,3 +1442,11 @@ later lane flips it HARD.
 - 2026-12-09T13:27:34Z — REASON: Fix miner.c CYC/FLAG_DAYS line pin and switch snapshot block serving to block_serialize_wire for v6 symmetry
   old ROOT: af9cc6d5e102aae089524a075183201508da2b6fe4a07a63a2f19f3ca1a17ffa
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T13:58:57Z — REASON: Add check_transaction_in_block_for_params for research v6 blocks in check_block.c (zero change for mainnet/testnet3/regtest)
+  old ROOT: 9b0b83f2480d8f194413f2809318f92ebb3d7fc0d97ae7c07d2b88d71da5492a
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-09T14:01:28Z — REASON: Allow research v6 transactions with non-zero Ironwood actions to satisfy vin/vout presence in tx_structural.c (zero change for mainnet/testnet3/regtest)
+  old ROOT: bb949b613470384f39a3ec5d6912e4ee76272dbc3138f528f41a9cc3ceabb743
+  by: owner unseal ritual (make core-unseal)

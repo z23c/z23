@@ -228,11 +228,31 @@ static bool sv_ironwood_bundle(const struct transaction *tx, uint32_t branch_id,
     return false;
 }
 
+static uint32_t sv_effective_branch_id(const struct transaction *tx,
+                                       uint32_t branch_id)
+{
+    if (domain_consensus_signature_hash_version(tx) !=
+        DOMAIN_CONSENSUS_SIGVERSION_IRONWOOD)
+        return branch_id;
+    const struct chain_params *cp = chain_params_get();
+    const struct chain_research_descriptor *rel2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    if (rel2 && cp == rel2->chain && rel2->release &&
+        rel2->release->signing_branch_id != 0)
+        return rel2->release->signing_branch_id;
+    const struct chain_research_descriptor *reh =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (reh && cp == reh->chain)
+        return UINT32_C(0x37a5165b);
+    return branch_id;
+}
+
 static bool sv_serial_tx(const struct transaction *tx, int height,
                          uint32_t flags, uint32_t branch_id,
                          const struct sv_resolvers *r,
                          struct script_verify_summary *out)
 {
+    branch_id = sv_effective_branch_id(tx, branch_id);
     struct precomputed_tx_data txdata;
     int64_t precompute_started = platform_time_monotonic_us();
     uint64_t precompute_failures = zcl_alloc_failure_count();

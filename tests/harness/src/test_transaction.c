@@ -1683,6 +1683,14 @@ static bool tx_v6_wire_block_roundtrip(const struct transaction *tx,
     }
     block_free(&blk_dec);
     stream_free(&blk_wire);
+    struct validation_state vs_main, vs_rel2;
+    validation_state_init(&vs_main);
+    validation_state_init(&vs_rel2);
+    const struct chain_research_descriptor *rel2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    chain_params_select(CHAIN_MAIN);
+    ok = ok && !check_transaction_in_block_for_params(tx, chain_params_get(), &vs_main) &&
+        rel2 && check_transaction_in_block_for_params(tx, rel2->chain, &vs_rel2);
     return ok;
 }
 

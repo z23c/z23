@@ -18,21 +18,36 @@
  * semantics as before. */
 
 #include "validation/check_transaction.h"
+#include "chain/chainparams.h"
 #include "domain/consensus/tx_structural.h"
 #include "core/uint256.h"
 #include "metrics/metrics.h"
 #include "event/event.h"
 
+static bool check_tx_is_research_chain(const struct chain_params *params)
+{
+    if (!params)
+        return false;
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    return (rehearsal && params == rehearsal->chain) ||
+           (release2 && params == release2->chain);
+}
+
 static bool check_transaction_ctx(const struct transaction *tx,
                                   struct validation_state *state,
-                                  enum domain_tx_check_context ctx)
+                                  enum domain_tx_check_context ctx,
+                                  bool allow_research_v6)
 {
     if (!transaction_is_coinbase(tx))
         metrics_increment_tx_validated();
 
     struct domain_consensus_tx_structural_failure failure = {0};
-    struct zcl_result r =
-        domain_consensus_check_transaction_structural(tx, ctx, &failure);
+    struct zcl_result r = allow_research_v6
+        ? domain_consensus_check_transaction_structural_research(tx, ctx, &failure)
+        : domain_consensus_check_transaction_structural(tx, ctx, &failure);
 
     bool ok = r.ok;
     if (!ok) {
@@ -63,11 +78,19 @@ static bool check_transaction_ctx(const struct transaction *tx,
 bool check_transaction(const struct transaction *tx,
                        struct validation_state *state)
 {
-    return check_transaction_ctx(tx, state, DOMAIN_TX_CTX_STANDALONE);
+    return check_transaction_ctx(tx, state, DOMAIN_TX_CTX_STANDALONE, false);
 }
 
 bool check_transaction_in_block(const struct transaction *tx,
                                 struct validation_state *state)
 {
-    return check_transaction_ctx(tx, state, DOMAIN_TX_CTX_BLOCK);
+    return check_transaction_ctx(tx, state, DOMAIN_TX_CTX_BLOCK, false);
+}
+
+bool check_transaction_in_block_for_params(const struct transaction *tx,
+                                           const struct chain_params *params,
+                                           struct validation_state *state)
+{
+    return check_transaction_ctx(tx, state, DOMAIN_TX_CTX_BLOCK,
+                                 check_tx_is_research_chain(params));
 }

@@ -23,6 +23,7 @@
 #include "core/uint256.h"
 #include "consensus/consensus.h"
 #include "primitives/transaction.h"
+#include "primitives/transaction_v6_wire.h"
 
 /* Empirical oversize grandfather table: the 413 canonical post-Sapling txs
  * above MAX_TX_SIZE_AFTER_SAPLING (heights 478544..1968856). Generated +
@@ -346,21 +347,33 @@ static struct zcl_result tx_structural_check_serialized_size(
 }
 
 /* Non-empty transparent or shielded inputs and outputs, then later checks. */
+static bool tx_structural_has_ironwood_actions(const struct transaction *tx,
+                                               bool research_v6)
+{
+    if (!research_v6 || !tx->v6_wire.data || tx->v6_wire.size == 0)
+        return false;
+    struct v6_wire_view view;
+    return v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &view) == V6_WIRE_OK &&
+           view.ironwood.count > 0;
+}
+
 static struct zcl_result tx_structural_check_input_output_presence(
         const struct transaction *tx,
         enum domain_tx_check_context ctx,
-        struct domain_consensus_tx_structural_failure *out_failure)
+        struct domain_consensus_tx_structural_failure *out_failure,
+        bool research_v6)
 {
+    bool has_ironwood = tx_structural_has_ironwood_actions(tx, research_v6);
     /* ── Input/output existence ─────────────────────────────── */
     if (tx->num_vin == 0 && tx->num_joinsplit == 0 &&
-        tx->num_shielded_spend == 0)
+        tx->num_shielded_spend == 0 && !has_ironwood)
         DOMAIN_TX_FAIL(out_failure,
                        DOMAIN_CONSENSUS_TX_STRUCTURAL_ERR_VIN_EMPTY,
                        "bad-txns-vin-empty", 10,
                        "no transparent vin, joinsplit, or shielded spend");
 
     if (tx->num_vout == 0 && tx->num_joinsplit == 0 &&
-        tx->num_shielded_output == 0)
+        tx->num_shielded_output == 0 && !has_ironwood)
         DOMAIN_TX_FAIL(out_failure,
                        DOMAIN_CONSENSUS_TX_STRUCTURAL_ERR_VOUT_EMPTY,
                        "bad-txns-vout-empty", 10,
@@ -386,8 +399,9 @@ static struct zcl_result tx_structural_check_versions(
                        "version %d below SPROUT_MIN_TX_VERSION (%d)",
                        (int)tx->version, SPROUT_MIN_TX_VERSION);
 
+    bool research_v6 = false;
     if (tx->overwintered) {
-        bool research_v6 = allow_research_v6 &&
+        research_v6 = allow_research_v6 &&
             tx->version == IRONWOOD_TX_VERSION &&
             tx->version_group_id == IRONWOOD_VERSION_GROUP_ID;
         if (tx->version < OVERWINTER_MIN_TX_VERSION)
@@ -414,7 +428,7 @@ static struct zcl_result tx_structural_check_versions(
                 (unsigned)TX_EXPIRY_HEIGHT_THRESHOLD);
     }
 
-    return tx_structural_check_input_output_presence(tx, ctx, out_failure);
+    return tx_structural_check_input_output_presence(tx, ctx, out_failure, research_v6);
 }
 
 static struct zcl_result tx_structural_run(

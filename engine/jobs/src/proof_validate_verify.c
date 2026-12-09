@@ -217,6 +217,25 @@ static bool pv_verify_sprout_joinsplits(const struct transaction *tx,
     return true;
 }
 
+static uint32_t pv_effective_branch_id(const struct transaction *tx,
+                                       uint32_t branch_id)
+{
+    if (!tx->overwintered || tx->version != IRONWOOD_TX_VERSION ||
+        tx->version_group_id != IRONWOOD_VERSION_GROUP_ID)
+        return branch_id;
+    const struct chain_params *cp = chain_params_get();
+    const struct chain_research_descriptor *rel2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    if (rel2 && cp == rel2->chain && rel2->release &&
+        rel2->release->signing_branch_id != 0)
+        return rel2->release->signing_branch_id;
+    const struct chain_research_descriptor *reh =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (reh && cp == reh->chain)
+        return UINT32_C(0x37a5165b);
+    return branch_id;
+}
+
 static bool default_verify_tx_checks(const struct transaction *tx, int height,
                                      struct proof_validate_tx_report *out,
                                      void *user)
@@ -242,8 +261,9 @@ static bool default_verify_tx_checks(const struct transaction *tx, int height,
 
     struct uint256 sighash;
     uint256_set_null(&sighash);
-    uint32_t branch_id = consensus_current_epoch_branch_id(
-        height, &chain_params_get()->consensus);
+    uint32_t branch_id = pv_effective_branch_id(
+        tx, consensus_current_epoch_branch_id(
+            height, &chain_params_get()->consensus));
     struct script empty_script;
     empty_script.size = 0;
     struct sighash_type ht = { .raw = SIGHASH_ALL };

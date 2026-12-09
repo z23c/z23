@@ -38,7 +38,7 @@
 #       pair — the sealed core's identity, mirrored into
 #       hotswap/core_seal_root.h. FROZEN: SECTION/TREE are additive and
 #       do not enter this preimage.
-d45da8f6ba89c0a14a81b295ed912ecf6fb941c91cc929aa81ae17be16ed38f1  core/UNSEAL.md
+800ea0aff4d784643042b598a3894c41bbff8c285eaf23c4a509e0b055b21bcd  core/UNSEAL.md
 9c50543b26384a36ac3d5755a9c705b58b2fe65defda25173494719856d27906  core/chainparams/include/chain/chainparams.h
 f849d770312c24ab809040ea132bc4ea68276118aca67368042e82c9d2067c1f  core/chainparams/include/chain/chainparamsbase.h
 584409e892797a057fd32df1d30ab041852ac243254494b215c81504daeda944  core/chainparams/include/chain/checkpoints.h
@@ -84,7 +84,7 @@ aab4c192d588ebbedc5bbe35104b71d41e606f576e43cb124679b4cd47013597  core/consensus
 6906a99d0506e7eb4ec09d3212b05c4d74a126aa502d88094625bfed4cb17821  core/consensus/src/sighash.c
 7a88ab748db7219da99e8648e7a9a50100fd3c8603427204d168004c3f1fbbec  core/consensus/src/sigops.c
 417cbc905e30b7efacfc5c6d57b05b2eec2c23bcb78c60d3e0bb44a78722b559  core/consensus/src/subsidy.c
-14c3e1773fdbf5a7c374a363423a21b2ed20c156d667a5c264645f484e530cc5  core/consensus/src/tx_structural.c
+a545c22e7a46f65d5b2377a041371f754d817bdd0966a6437a127b7663b9f3ff  core/consensus/src/tx_structural.c
 d5d1f5604f46c287795e3d7d53f1739dc93aaa0fac4efe0a7c931e0717b1cbfb  core/consensus/src/upgrades.c
 9e8e2223f403799048c70f1b2347c4357ff0989fcd4d7624b69cd25494503043  core/consensus/src/verify.c
 5d7f97229b8811c216117220f74b79869540c262041639aaea29b74f98ea1806  core/math/include/core/arith_uint256.h
@@ -567,7 +567,7 @@ f881f8c69a024c1d0b6116747023ad27813843e780c2b58bb8fccbe1d3dd8334  core/modules/s
 42805d4c52c705200abc1d59cd583499ee0d89c3c9158d3ec50226dbe7ff395f  core/modules/validation/include/validation/chain_linkage_check.h
 7421b13d0aa733a8c9325a9bddb820dce87f1cc3654b64d06ef860c5fa2993d4  core/modules/validation/include/validation/chainstate.h
 f35113b38c9589cfe71abc453717304b53c8ca56895e602a432a4db0f341d139  core/modules/validation/include/validation/check_block.h
-8cb5cb3c48380ed75f53b2f53a426dcfd67d6b9c9ed882785a756231c67256b6  core/modules/validation/include/validation/check_transaction.h
+0397f70d822c99aba3cdde9ab183cc02b44c5de1cfd559e51c523f770aa104c9  core/modules/validation/include/validation/check_transaction.h
 44b31ba16e951ff315854f8b3d245386d4b6d0f887f514947e41c19d58d59d72  core/modules/validation/include/validation/checkpoint.h
 0d5691d51e65a7438a55ccec930b72dbb6699248a91d722503813dfe8e28f9d3  core/modules/validation/include/validation/connect_block.h
 2cb9008dfaa4a5895a7d2594330faf883d08338d0552e0277dcf744e9e12d884  core/modules/validation/include/validation/contextual_check_tx.h
@@ -592,8 +592,8 @@ e3d205a934c8643bab398b3ce6a705ee49115cbe1dc98fbd0750d6dbc610289d  core/modules/v
 294e8f7c3a6408c89cc1ce6483ed8eaae868c198e360155a90af3e5ea7cabf0c  core/modules/validation/src/block_successor.c
 20483e5683de5de284a1ec22f5046a7ffc42f4e27fe15a743862b0c826bdaec3  core/modules/validation/src/chain_linkage_check.c
 289e46c5130b55d45d3315e06f13595afec119267953e2e33a3d70b0a03b0f89  core/modules/validation/src/chainstate.c
-ac53867dc34520a8601e825809be70ea0820fb9ebc0662c1e6f08171643ac550  core/modules/validation/src/check_block.c
-464a6dca2fd329bddf6a6c8690c04a0201f8d24d126c3c348045b511e6a02c3c  core/modules/validation/src/check_transaction.c
+366cf87f2279080d442ec9a73a408b7b89f62676379542828b052e5e0b42b482  core/modules/validation/src/check_block.c
+467b26ec348087211d58cabee80fe6eceb27c11825f1e27b01ee489b1a6b1b3c  core/modules/validation/src/check_transaction.c
 6e6bb05aaa131ad2a973716f01d859f2b9816faf69a231dfef9ea4ca580b1f7a  core/modules/validation/src/checkpoint.c
 5527f5f0742f653c126fbe8eb51e415a5783d76c70cfba2ae8e334c840e77236  core/modules/validation/src/connect_block.c
 19d43f0e58bcd3275329696450e5ac819e4b3dbe2c3e1fd7097c614e1a9f01c8  core/modules/validation/src/contextual_check_tx.c
@@ -628,21 +628,21 @@ e84a4566fb4a01985ccbec9a4d3136a278422e1efe4f00cb8d0cf01480531064  core/params/in
 5ed0e4562789e7ea0bd9ff1238a27172669074b3d26201195aafffe1f863558e  core/params/module.cfg
 4d62b9a9b8824925e2f7efebca536ff924a96c7464067472cb07b9dd57e356dc  core/params/src/params.c
 9907071da9b95e13d236ac70fe8fa95612c7873ff9a88102d988c83ba8492b89  core/params/src/upgrades.c
-SECTION  590  4  97364d3b3c7b44174c0334a29eba899a50a3818fec55f18c0cda9dc1c03c9b16  core
+SECTION  590  4  acb58f37bb1145fe3cc5fcc7c837c16198c0927eb322e2b1b3eb6ab7ecb98f0e  core
 SECTION  12  16  d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9  core/chainparams
 SECTION  6  24  499af18db2d9e93d98d5226e893798ab87c5439800c009ffe7d4667c7c7ba44b  core/chainparams/include
 SECTION  6  30  411011054a43fd314f25c8e8ecc6959934a184a61cb067d60886594a76fc79b8  core/chainparams/include/chain
 SECTION  6  20  fd55123f6c69e7ee05fc271338a3663f3ec852eefe13a72e60cc3f04533b902f  core/chainparams/src
-SECTION  36  14  d5657df6f1f1c2a1c0617131201e157b24312262d014934f625d3780dfd1e476  core/consensus
+SECTION  36  14  8cc24b6b7905b9071eab291e149d9ffe5230a152abe99602488e4226e9273f71  core/consensus
 SECTION  17  22  0d534b1fa8a2940e87b4fe6755d26a1af4e3a93870117222a386d85f9a6f91d5  core/consensus/include
 SECTION  17  29  11e368de9f50eedff6a745887b261d59020ba7ac6a4533fe5249486bb2ef8e4f  core/consensus/include/domain
 SECTION  17  39  ba7b719ba154d7ec198f2f2c61a7f21181b3b479c5979461a2448403949687c6  core/consensus/include/domain/consensus
-SECTION  19  18  d5acfae48faf3b02689353a70a198fdcd699f12d70fbc660b01ac2df55df56ff  core/consensus/src
+SECTION  19  18  d179e01d66498c3912a672ea01d6c327dbd619df2a2ebcafdc2d94f1a4d5b1af  core/consensus/src
 SECTION  10  9  51fe41fc29fa6da1a712188063bc25322c21557200fad354209cd054d5cb2ce7  core/math
 SECTION  5  17  3d74828940990b6914192791641041d1ad63de1b84d7693d2533f1c9b29a7edd  core/math/include
 SECTION  5  22  13bc29100524578193cb79036f24fe9e1d8538c0f45dcc4dd87956a25f4f2b38  core/math/include/core
 SECTION  5  13  b6203b36cb3dd3128ce5645e3cdfd52fb03f5c3fc6e7f7cb117a0ab1446dacc5  core/math/src
-SECTION  524  12  ef80a8ae92c66de6426a9aba5c0c826dbac37043c5ec4d4c58121063a66411f6  core/modules
+SECTION  524  12  4eb938b5b2031c1aef69e786898a6324f938c10f8e9193dab4b44fdf819eb5e3  core/modules
 SECTION  6  18  20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515  core/modules/bloom
 SECTION  3  26  7a098567b94e3d3fd1052926ea2ffc0f31a7ce8af8272230303cb9265abfb5b4  core/modules/bloom/include
 SECTION  3  32  c04a8ab82826feec2741f1227988f50a8b73bf6744c2c02462ddcc003a3eadfd  core/modules/bloom/include/bloom
@@ -700,13 +700,13 @@ SECTION  14  17  bbd3159216d8d124946439132a715441f5fe55785059aeaf75de78902f98954
 SECTION  7  25  53f5e04d5183f34fe26c0731e7ffff4c21d27f0b4761aad94c0b4e771985ecb1  core/modules/sync/include
 SECTION  7  30  3a9481232df2c71affa7c860f7816875241e8ef79b52791add32724a1fbcdbc6  core/modules/sync/include/sync
 SECTION  7  21  8ed9847d2112c410cdcb5d83dc9eb68b344490493904928bb50ac72b636056b2  core/modules/sync/src
-SECTION  59  23  ed97466e41668d6855c1987f39411b76b7891b3df5f2bb23ed17f667ea707885  core/modules/validation
-SECTION  25  31  8fb7052a1abc9b6852e43391726b5afff186c2a9588c5e1f6623ee0e7bd2a58e  core/modules/validation/include
-SECTION  25  42  c22cb423f023949da16fc3509a4555471cb640315a8eefa2f77ff4fc870ccfd3  core/modules/validation/include/validation
-SECTION  34  27  9d0aa40724a5b62339a5f91844a710e624311905bdd4c02d48faaf9632d16234  core/modules/validation/src
+SECTION  59  23  ac31b81a34c176d10ecda3392d405407ad8450b536427d48c8edc8df8974f145  core/modules/validation
+SECTION  25  31  4292944b5f178280dab296016e1310213386008cd4a42fa0d8f90a424a2d54ef  core/modules/validation/include
+SECTION  25  42  3b58a8f5528db6ad60a5a793686aba3f30ef1fffff6e826bd671e8133f6ec5c4  core/modules/validation/include/validation
+SECTION  34  27  77049d5df1229d09cce0e58cd2946c57d0faba98facf13a7cfb98c12731cc426  core/modules/validation/src
 SECTION  7  11  9b023bcd18300a51052f45e69609bb741b2832e3ce6e6a02fd21a12ea94647c0  core/params
 SECTION  4  19  e07dc0f2326862830b48105e02648f8d76dfeee9a859b7c56679c461e2cca7f1  core/params/include
 SECTION  4  29  5680a2f2d804163e77f94854ee18838480d785b74b297265f2f8a77db9d02242  core/params/include/consensus
 SECTION  2  15  8fdd673c41b8758e48c6fb225c15d7bbdf79f6816066a1d0c793d4bee2c5f6b1  core/params/src
-TREE  8cc84ac9550250a279e7a0148968f9502ed98bb787583011a338df71afcf68ef
-ROOT  9b0b83f2480d8f194413f2809318f92ebb3d7fc0d97ae7c07d2b88d71da5492a
+TREE  7ef3fb39d2edd52c9fc084bd4226f04d9d69e08b90f378e100f52d118c2f1239
+ROOT  66c5710b8674dbac9ee3eb2cc985a5651b522726f07066bd0a198d31aeee5d1a

@@ -259,7 +259,7 @@ static bool check_block_impl(const struct block *block,
          * (413 canonical post-Sapling txs above 102000 — zclassicd
          * live-behavior parity; everything else stays strict). */
         for (size_t i = 0; i < block->num_vtx; i++) {
-            if (!check_transaction_in_block(&block->vtx[i], state))
+            if (!check_transaction_in_block_for_params(&block->vtx[i], params, state))
                 LOG_FAIL("check_block", "check_transaction failed for tx[%zu]", i);
         }
 

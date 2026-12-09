@@ -24,7 +24,16 @@ bool check_transaction(const struct transaction *tx,
  * accepted, matching zclassicd's LIVE behavior (it never re-checks blocks
  * it already validated, and its own text cannot resync them). Use ONLY for
  * transactions inside a block being validated. */
+struct chain_params;
+
 bool check_transaction_in_block(const struct transaction *tx,
                                 struct validation_state *state);
+
+/* Chain-aware in-block check: identical to check_transaction_in_block on
+ * mainnet, testnet3, and regtest; permits overwintered v6 Ironwood frames
+ * exclusively when params is the exact Ironwood research/release2 chain. */
+bool check_transaction_in_block_for_params(const struct transaction *tx,
+                                           const struct chain_params *params,
+                                           struct validation_state *state);
 
 #endif
