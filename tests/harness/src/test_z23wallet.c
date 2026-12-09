@@ -2806,7 +2806,7 @@ static bool autoboot_case(enum zw_profile profile, enum zw_conn first, bool seam
     a.model.conn = first;
     autoboot_spawns = 0;
     autoboot_probe(&a);
-    bool first_ok = a.model.auto_boot_warming == launch && a.auto_booted == launch &&
+    bool first_ok = a.model.auto_boot_warming == launch && (a.auto_booted != 0) == launch &&
                     autoboot_spawns == (unsigned)launch;
     a.model.conn = ZW_CONN_REFUSED;
     autoboot_probe(&a);
@@ -2875,6 +2875,15 @@ static void autoboot_warmed_up(struct app *a, struct node *n)
     settle(a);
     CHECK("returning to the launch connection never starts a second node",
           a->auto_booted && autoboot_spawns == 1);
+    CHECK("switching to Ironwood Testnet auto-boots its node once",
+          switch_connection(a, ZW_CONNECTION_ALTERNATE));
+    settle(a);
+    CHECK("Ironwood switch starts ironwood-release2 once",
+          autoboot_spawns == 2 && !strcmp(autoboot_argv[1], "-testnet-profile=ironwood-release2"));
+    CHECK("re-entering Ironwood Testnet never starts a second Ironwood node",
+          switch_connection(a, ZW_CONNECTION_LAUNCH) && switch_connection(a, ZW_CONNECTION_ALTERNATE));
+    settle(a);
+    CHECK("Ironwood launch guard persists across switches", autoboot_spawns == 2);
 }
 
 static void test_autoboot_headless(void)

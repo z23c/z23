@@ -53,7 +53,7 @@ struct app {
     struct zw_bench bench;
     zw_autoboot_spawn_fn auto_boot_spawn;
     uint64_t auto_boot_until;
-    bool auto_boot_probed, auto_booted;
+    uint8_t auto_boot_probed, auto_booted;
     bool bench_wallet_fresh, uri_requested, uri_bound;
     const char *launch_uri;
     size_t screen;
@@ -418,15 +418,23 @@ static void autoboot_warm(struct app *a)
     a->model_dirty = true;
 }
 
+static_assert(ZW_PROFILE_TESTNET < 8);
+static uint8_t autoboot_profile_bit(enum zw_profile p)
+{
+    unsigned slot = p == ZW_PROFILE_Z23 ? (unsigned)ZW_PROFILE_AUTO : (unsigned)p;
+    return (uint8_t)(1u << slot);
+}
+
 static void autoboot_probe(struct app *a)
 {
-    if (a->auto_boot_probed) return;
-    a->auto_boot_probed = true;
-    if (!a->o || a->auto_booted || !autoboot_offline(a) || zw_sse_connected(a->sse)) return;
-    if (a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_spawn) return;
     enum zw_profile profile = a->model.requested;
+    uint8_t bit = autoboot_profile_bit(profile);
+    if (a->auto_boot_probed & bit) return;
+    a->auto_boot_probed |= bit;
+    if (!a->o || (a->auto_booted & bit) || !autoboot_offline(a) || zw_sse_connected(a->sse)) return;
+    if (a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_spawn) return;
     if (profile == ZW_PROFILE_ZCLASSICD) return;
-    a->auto_booted = true;
+    a->auto_booted |= bit;
     if (!zw_autoboot_start(a->o, a->auto_boot_spawn)) return;
     a->auto_boot_until = gui_now_ns() + AUTOBOOT_WARM_NS;
     a->model.auto_boot_warming = true;
