@@ -627,8 +627,28 @@ static job_result_t ua_ironwood_wait(int height, const char *detail)
     return JOB_IDLE;
 }
 
+static bool ua_ironwood_parent_is_genesis(const struct ua_apply_work *w)
+{
+    return w->next_h == 1 && w->bi && w->bi->pprev &&
+        w->bi->pprev->nHeight == 0 && w->bi->pprev->phashBlock &&
+        memcmp(w->bi->pprev->phashBlock->data, w->ironwood_genesis, 32) == 0;
+}
+
+static bool ua_ironwood_nullifier_empty_from_genesis(sqlite3 *db, bool *empty_out)
+{
+    *empty_out = false;
+    int64_t count = -1, boundary = -1;
+    bool found = false;
+    if (!nullifier_kv_row_count(db, NULLIFIER_POOL_IRONWOOD, &count) ||
+        !nullifier_kv_activation_cursor(db, &boundary, &found))
+        LOG_FAIL("utxo_apply", "ironwood nullifier emptiness read failed");
+    *empty_out = found && boundary == 0 && count == 0;
+    return true;
+}
+
 /* A checkpoint merely being present cannot establish nullifier provenance.
- * Seed only before the first checkpoint is created on an empty coin store. */
+ * Seed only before the first checkpoint is created on an empty coin store,
+ * either at h=0 or at h=1 right after boot_seed_fresh_genesis anchors h=0. */
 static bool ua_ironwood_nullifier_virgin(struct ua_apply_work *w)
 {
     int32_t applied = -1;
@@ -641,8 +661,11 @@ static bool ua_ironwood_nullifier_virgin(struct ua_apply_work *w)
     int64_t durable_count = coins_kv_count_sqlite(w->db);
     if (probe == IRONWOOD_CHECKPOINT_PROBE_ERROR || count < 0 || durable_count < 0)
         return false;
+    bool applied_ok = w->next_h == 0 ? (!found || applied == 0)
+                                     : (ua_ironwood_parent_is_genesis(w) &&
+                                        (!found || applied <= 1));
     w->ironwood_nf_virgin = probe == IRONWOOD_CHECKPOINT_UNINITIALIZED &&
-        count == 0 && durable_count == 0 && (!found || applied == 0);
+        count == 0 && durable_count == 0 && applied_ok;
     return true;
 }
 
@@ -652,13 +675,11 @@ static bool ua_ironwood_nullifier_virgin(struct ua_apply_work *w)
 static bool ua_ironwood_nullifier_parent(struct ua_apply_work *w)
 {
     const uint8_t *genesis = w->ironwood_genesis;
-    if (w->next_h == 0) {
-        int64_t count = -1, boundary = -1;
-        bool found = false;
-        if (!nullifier_kv_row_count(w->db, NULLIFIER_POOL_IRONWOOD, &count) ||
-            !nullifier_kv_activation_cursor(w->db, &boundary, &found))
-            return false;
-        w->ironwood_nf_covered = w->ironwood_nf_virgin && found && boundary == 0 && count == 0;
+    if (w->next_h == 0 || (w->next_h == 1 && w->ironwood_nf_virgin)) {
+        bool empty_nf = false;
+        if (!ua_ironwood_nullifier_empty_from_genesis(w->db, &empty_nf))
+            return false; // raw-return-ok:logged-by-callee
+        w->ironwood_nf_covered = w->ironwood_nf_virgin && empty_nf;
         return w->ironwood_nf_covered ||
             nullifier_kv_ironwood_coverage_invalidate_in_tx(w->db);
     }
@@ -679,8 +700,12 @@ static bool ua_ironwood_parent_covered(struct ua_apply_work *w)
     if (w->next_h <= 0 || !w->bi || !w->bi->pprev || !w->bi->pprev->phashBlock ||
         w->bi->pprev->nHeight != w->next_h - 1)
         return false;
-    return nullifier_kv_ironwood_coverage_matches(w->db, w->ironwood_genesis,
-        w->next_h - 1, w->bi->pprev->phashBlock->data, &covered) && covered;
+    if (nullifier_kv_ironwood_coverage_matches(w->db, w->ironwood_genesis,
+            w->next_h - 1, w->bi->pprev->phashBlock->data, &covered) && covered)
+        return true;
+    bool empty_nf = false;
+    return w->next_h == 1 && w->ironwood_nf_virgin &&
+        ua_ironwood_nullifier_empty_from_genesis(w->db, &empty_nf) && empty_nf;
 }
 
 /* False when this block does not need v6 authorization, or every v6
@@ -724,14 +749,11 @@ static enum ua_apply_flow ua_prepare_ironwood(struct ua_apply_work *w, job_resul
         *result = JOB_FATAL;
     } else if (w->skip_crypto || replay_count_only_active()) {
         *result = ua_ironwood_wait(w->next_h, "full reducer validation mode");
+    } else if ((w->next_h == 0 || w->next_h == 1) && !ua_ironwood_nullifier_virgin(w)) {
+        *result = ua_ironwood_wait(w->next_h, "virgin nullifier state");
     } else if (ua_ironwood_auth_hold(w, &auth_detail)) {
         *result = ua_ironwood_wait(w->next_h, auth_detail);
     } else {
-        if (w->next_h == 0 && !ua_ironwood_nullifier_virgin(w)) {
-            *result = ua_ironwood_wait(w->next_h, "virgin nullifier state");
-            stage_release_block_view(&w->owned, &w->handle, w->borrowed);
-            return UA_APPLY_DONE;
-        }
         enum utxo_ironwood_result r = utxo_ironwood_session_prepare(w->db, w->bi,
             w->blk, g_reader, g_datadir, g_reader_user, &w->ironwood_pending);
         if (r == UTXO_IRONWOOD_OK) {
