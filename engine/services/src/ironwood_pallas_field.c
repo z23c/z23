@@ -68,20 +68,58 @@ void pallas_fp_sub(struct pallas_fp *out, const struct pallas_fp *a, const struc
         out->limb[i] = (uint64_t)t; carry = (uint64_t)(t >> 64);
     }
 }
+/* Montgomery constants for Fp (pasta_curves 0.6.0 fields/fp.rs):
+ * -p^{-1} mod 2^64 and R^2 = 2^512 mod p. */
+static const uint64_t mont_inv_neg = UINT64_C(0x992d30ecffffffff);
+static const uint64_t mont_r2[4] = {
+    UINT64_C(0x8c78ecb30000000f), UINT64_C(0xd7d30dbd8b0de0e7),
+    UINT64_C(0x7797a99bc3c95d18), UINT64_C(0x096d41af7b9cb714)
+};
+
+/* Constant-time CIOS Montgomery multiplication: out = a * b * 2^{-256} mod p.
+ * Because a, b < p < 2^254.01 < 2^255, the reduced sum stays < 2p < 2^255
+ * (top carry word t[4] == 0 after the 4 rounds) and one conditional
+ * subtraction via volatile-masked select_limbs canonicalizes the result. */
+static void mont_mul(uint64_t out[4], const uint64_t a[4], const uint64_t b[4])
+{
+    uint64_t t[5] = {0, 0, 0, 0, 0};
+    for (size_t i = 0; i < 4; ++i) {
+        wide c = 0;
+        for (size_t j = 0; j < 4; ++j) {
+            wide v = (wide)a[i] * b[j] + t[j] + c;
+            t[j] = (uint64_t)v;
+            c = v >> 64;
+        }
+        t[4] += (uint64_t)c;
+        uint64_t m = t[0] * mont_inv_neg;
+        wide r = (wide)m * modulus[0] + t[0];
+        c = r >> 64;
+        for (size_t j = 1; j < 4; ++j) {
+            wide v = (wide)m * modulus[j] + t[j] + c;
+            t[j - 1] = (uint64_t)v;
+            c = v >> 64;
+        }
+        wide top = (wide)t[4] + c;
+        t[3] = (uint64_t)top;
+        t[4] = (uint64_t)(top >> 64);
+    }
+    uint64_t reduced[4];
+    uint64_t borrow = subtract(reduced, t, modulus);
+    select_limbs(out, t, reduced, borrow ^ UINT64_C(1));
+    memory_cleanse(t, sizeof t);
+    memory_cleanse(reduced, sizeof reduced);
+}
+
 void pallas_fp_mul(struct pallas_fp *out, const struct pallas_fp *a, const struct pallas_fp *b)
 {
-    /* Binary modular multiplication: 256 fixed rounds; each maintains
-     * acc + 2^i * a * (b >> i) = a*b (mod p). */
-    struct { struct pallas_fp acc, base, rhs, sum; } scratch = {
-        .base = *a, .rhs = *b
-    };
-    for (size_t i = 0; i < 256; ++i) {
-        pallas_fp_add(&scratch.sum, &scratch.acc, &scratch.base);
-        select_limbs(scratch.acc.limb, scratch.acc.limb, scratch.sum.limb,
-            (scratch.rhs.limb[i / 64] >> (i % 64)) & 1);
-        pallas_fp_add(&scratch.base, &scratch.base, &scratch.base);
+    /* Canonical product: mont_mul(mont_mul(a, b), R^2) = (a*b*R^-1)*R^2*R^-1 = a*b mod p. */
+    struct { uint64_t lhs[4], rhs[4], tmp[4]; } scratch;
+    for (size_t i = 0; i < 4; ++i) {
+        scratch.lhs[i] = a->limb[i];
+        scratch.rhs[i] = b->limb[i];
     }
-    *out = scratch.acc;
+    mont_mul(scratch.tmp, scratch.lhs, scratch.rhs);
+    mont_mul(out->limb, scratch.tmp, mont_r2);
     memory_cleanse(&scratch, sizeof scratch);
 }
 struct zcl_result pallas_fp_invert(struct pallas_fp *out, const struct pallas_fp *a)
