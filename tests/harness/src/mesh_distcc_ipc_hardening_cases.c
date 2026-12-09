@@ -288,7 +288,7 @@ static pid_t h_spawn_zcc(const char *sock, const struct h_unit *u)
 static bool h_wait_pids(struct h_env *e, pid_t *pids, int *sts, size_t n,
                         int64_t timeout_ms)
 {
-    bool done[2] = { false, false };
+    bool done[3] = { false, false, false };
     size_t left = n;
     int64_t dl = platform_time_monotonic_ms() + timeout_ms;
     while (left > 0) {
@@ -368,18 +368,22 @@ static int h_run_failover_cases(struct h_env *e, const char *dir, const char *so
         ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0 && h_verify_parity(&u0, true));
         PASS();
     }
-    TEST("mesh_distcc ipc: two simultaneous clients fail over past silent peer under bounded deadline") {
+    TEST("mesh_distcc ipc: simultaneous clients fail over past silent peer under bounded deadline") {
         ASSERT(h_env_add_silent(e, 0x31, 0x42));
         mesh_distcc_quarantine_reset();
         mesh_distcc_test_set_ipc_timeouts(2500u, 300u);
+        struct h_unit u2b;
+        h_unit_init(&u2b, dir, "conc3");
         ASSERT(h_write_all(u1.src, "int z23_c1(int x) { return x + 11; }\n"));
         ASSERT(h_write_all(u2.src, "int z23_c2(int x) { return x - 29; }\n"));
-        pid_t pids[2] = { h_spawn_zcc(sock, &u1), h_spawn_zcc(sock, &u2) };
-        int sts[2] = { 0, 0 };
-        ASSERT(pids[0] > 0 && pids[1] > 0 && h_wait_pids(e, pids, sts, 2, 10000));
+        ASSERT(h_write_all(u2b.src, "int z23_c3(int x) { return x * 9; }\n"));
+        pid_t pids[3] = { h_spawn_zcc(sock, &u1), h_spawn_zcc(sock, &u2), h_spawn_zcc(sock, &u2b) };
+        int sts[3] = { 0, 0, 0 };
+        ASSERT(pids[0] > 0 && pids[1] > 0 && pids[2] > 0 && h_wait_pids(e, pids, sts, 3, 10000));
         ASSERT(e->silent[0].open_hits >= 1u);
         ASSERT(WIFEXITED(sts[0]) && WEXITSTATUS(sts[0]) == 0 && h_verify_parity(&u1, true));
         ASSERT(WIFEXITED(sts[1]) && WEXITSTATUS(sts[1]) == 0 && h_verify_parity(&u2, true));
+        ASSERT(WIFEXITED(sts[2]) && WEXITSTATUS(sts[2]) == 0 && h_verify_parity(&u2b, true));
         PASS();
     }
 _test_next:

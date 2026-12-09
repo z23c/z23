@@ -11,6 +11,7 @@
 #include "config/mesh_distcc.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "platform/time_compat.h"
 #include "sha3/sha3.h"
 #include "vcs/dist_compile_wire.h"
 
@@ -21,7 +22,10 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -339,6 +343,86 @@ _test_next:
     mesh_distcc_shutdown();
     return failures;
 }
+static bool distcc_ipc_big_resp_handler(const struct vcs_dist_wire_req *req,
+                                        uint8_t **resp_wire_out,
+                                        size_t *resp_wire_len_out, void *ctx)
+{
+    (void)req;
+    size_t sz = 2u * 1024u * 1024u;
+    uint8_t *buf = zcl_calloc(1, sz, "distcc_big_resp");
+    if (!buf) return false;
+    *resp_wire_out = buf; *resp_wire_len_out = sz;
+    atomic_fetch_add((atomic_int *)ctx, 1);
+    return true;
+}
+static int distcc_ipc_connect_local(const char *sock_path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { (void)close(fd); return -1; }
+    return fd;
+}
+static int distcc_test_local_io_budget_and_stop(void)
+{
+    int failures = 0;
+    char dir[96], sock[128];
+    test_make_tmpdir(dir, sizeof(dir), "distcc", "liob");
+    snprintf(sock, sizeof(sock), "%s/distcc.sock", dir);
+    TEST("mesh_distcc ipc: progressive partial local header aborts at accept deadline") {
+        mesh_distcc_test_set_ipc_timeouts(250u, 200u);
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_count_handler, NULL));
+        int fd = distcc_ipc_connect_local(sock);
+        ASSERT(fd >= 0);
+        uint8_t chunk[4] = { 'Z', '2', '3', 'C' };
+        bool closed = false;
+        for (int i = 0; i < 12; i++) {
+#if defined(MSG_NOSIGNAL)
+            ssize_t w = send(fd, chunk, sizeof(chunk), MSG_NOSIGNAL);
+#else
+            ssize_t w = write(fd, chunk, sizeof(chunk));
+#endif
+            if (w <= 0) { closed = true; break; }
+            struct pollfd p = { .fd = fd, .events = POLLIN, .revents = 0 };
+            if (poll(&p, 1, 70) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+                uint8_t tmp[8];
+                if (read(fd, tmp, sizeof(tmp)) <= 0) { closed = true; break; }
+            }
+        }
+        (void)close(fd); mesh_distcc_ipc_stop();
+        ASSERT(closed);
+        PASS();
+    }
+    TEST("mesh_distcc ipc: blocked partial local read and blocked output cancel promptly on stop") {
+        mesh_distcc_test_set_ipc_timeouts(10000u, 8000u);
+        atomic_int big_hits = 0;
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_big_resp_handler, &big_hits));
+        int fd_read = distcc_ipc_connect_local(sock), fd_write = distcc_ipc_connect_local(sock);
+        ASSERT(fd_read >= 0 && fd_write >= 0);
+        static const uint8_t partial[4] = { 'Z', '2', '3', 'C' };
+        ASSERT_EQ(write(fd_read, partial, sizeof(partial)), (ssize_t)sizeof(partial));
+        static const char kf[] = "-std=c23\n", ku[] = "int f(void){return 1;}\n";
+        struct vcs_dist_wire_req req = { .version = VCS_DIST_WIRE_VERSION,
+            .flags_len = (uint32_t)strlen(kf), .preproc_len = (uint32_t)strlen(ku),
+            .flags_bytes = (const uint8_t *)kf, .preproc_bytes = (const uint8_t *)ku };
+        uint8_t wire[256]; size_t wlen = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
+        ASSERT_EQ(write(fd_write, wire, wlen), (ssize_t)wlen);
+        for (int i = 0; i < 200 && atomic_load(&big_hits) == 0; i++) (void)poll(NULL, 0, 5);
+        ASSERT_EQ(atomic_load(&big_hits), 1);
+        int64_t t0 = platform_time_monotonic_ms();
+        mesh_distcc_ipc_stop();
+        int64_t dt = platform_time_monotonic_ms() - t0;
+        (void)close(fd_read); (void)close(fd_write);
+        struct stat st;
+        ASSERT(dt < 2000 && stat(sock, &st) != 0);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_set_ipc_timeouts(0, 0); mesh_distcc_ipc_stop();
+    return failures;
+}
 #endif
 
 int test_mesh_distcc(void)
@@ -350,6 +434,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_scheduler_and_quarantine();
 #if !defined(_WIN32)
     failures += distcc_test_zcc_verified_guard();
+    failures += distcc_test_local_io_budget_and_stop();
 #endif
     failures += mesh_distcc_test_service_cases();
     failures += mesh_distcc_test_ipc_cases();

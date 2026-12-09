@@ -24,7 +24,6 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -70,15 +69,51 @@ static void mdc_ipc_sync_init(void)
     zcl_cond_init(&g_ipc_q_cv);
 }
 
-static bool mdc_fd_io_exact(int fd, uint8_t *buf, size_t len, bool is_write)
+static ssize_t mdc_fd_io_step(int fd, uint8_t *buf, size_t len, bool is_write)
+{
+    if (!is_write)
+        return read(fd, buf, len);
+#if defined(MSG_NOSIGNAL)
+    return send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    return write(fd, buf, len);
+#endif
+}
+
+static bool mdc_fd_wait_ready(int fd, bool is_write, int64_t deadline_ms)
+{
+    int64_t rem = deadline_ms - platform_time_monotonic_ms();
+    if (rem <= 0 || mesh_distcc_ipc_is_stopping())
+        return false;
+    int wait_ms = (rem > MDC_IPC_IO_CAP_MS) ? MDC_IPC_IO_CAP_MS : (int)rem;
+    struct pollfd fds[2] = {
+        { .fd = fd, .events = is_write ? POLLOUT : POLLIN, .revents = 0 },
+        { .fd = g_ipc_wake_pipe[0], .events = POLLIN, .revents = 0 },
+    };
+    int rc = poll(fds, 2, wait_ms);
+    if (rc < 0)
+        return errno == EINTR;
+    if (rc == 0 || (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
+        mesh_distcc_ipc_is_stopping())
+        return false;
+    if (fds[0].revents & (POLLERR | POLLNVAL))
+        return false;
+    return (fds[0].revents & (is_write ? POLLOUT : (POLLIN | POLLHUP))) != 0;
+}
+
+static bool mdc_fd_io_exact(int fd, uint8_t *buf, size_t len, bool is_write,
+                            int64_t deadline_ms)
 {
     size_t off = 0;
     while (off < len) {
-        if (mesh_distcc_ipc_is_stopping())
+        if (mesh_distcc_ipc_is_stopping() ||
+            platform_time_monotonic_ms() >= deadline_ms)
             return false;
-        ssize_t n = is_write ? write(fd, buf + off, len - off)
-                             : read(fd, buf + off, len - off);
-        if (n < 0 && errno == EINTR)
+        if (!mdc_fd_wait_ready(fd, is_write, deadline_ms))
+            return false;
+        ssize_t n = mdc_fd_io_step(fd, buf + off, len - off, is_write);
+        if (n < 0 &&
+            (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         if (n <= 0)
             return false;
@@ -113,29 +148,21 @@ static bool mdc_fp_is_zero(const uint8_t fp[32])
     return true;
 }
 
-static void mdc_ipc_send_status(int fd, enum vcs_dist_wire_status status)
+static void mdc_ipc_send_status(int fd, enum vcs_dist_wire_status status,
+                                int64_t deadline_ms)
 {
     uint8_t *resp = NULL;
     size_t rlen = 0;
     if (mesh_distcc_encode_status_resp(status, -1, 0, NULL, 0, &resp, &rlen)) {
-        (void)mdc_fd_io_exact(fd, resp, rlen, true);
+        (void)mdc_fd_io_exact(fd, resp, rlen, true, deadline_ms);
         free(resp);
     }
 }
 
-static void mdc_ipc_set_sock_timeouts(int fd, int64_t rem_ms)
+static bool mdc_ipc_set_nonblock(int fd)
 {
-    int64_t io_ms = rem_ms;
-    if (io_ms > MDC_IPC_IO_CAP_MS)
-        io_ms = MDC_IPC_IO_CAP_MS;
-    if (io_ms < 100)
-        io_ms = 100;
-    struct timeval tv = {
-        .tv_sec = (time_t)(io_ms / 1000),
-        .tv_usec = (suseconds_t)((io_ms % 1000) * 1000),
-    };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 static bool mdc_ipc_dispatch_req(struct vcs_dist_wire_req *req,
@@ -156,20 +183,19 @@ static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
 {
     int64_t now_ms = platform_time_monotonic_ms();
     if (mesh_distcc_ipc_is_stopping() || now_ms >= deadline_ms) {
-        mdc_ipc_send_status(fd, VCS_DIST_STATUS_HOST_BUSY);
+        mdc_ipc_send_status(fd, VCS_DIST_STATUS_HOST_BUSY, deadline_ms);
         return;
     }
-    mdc_ipc_set_sock_timeouts(fd, deadline_ms - now_ms);
-    if (!mdc_peer_uid_matches(fd))
+    if (!mdc_ipc_set_nonblock(fd) || !mdc_peer_uid_matches(fd))
         return;
 
     uint8_t hdr[VCS_DIST_WIRE_REQ_HDR_LEN];
-    if (!mdc_fd_io_exact(fd, hdr, sizeof(hdr), false))
+    if (!mdc_fd_io_exact(fd, hdr, sizeof(hdr), false, deadline_ms))
         return;
     size_t total = 0;
     enum vcs_dist_wire_status err = VCS_DIST_STATUS_OK;
     if (!vcs_dist_wire_req_peek_total(hdr, sizeof(hdr), &total, &err)) {
-        mdc_ipc_send_status(fd, err);
+        mdc_ipc_send_status(fd, err, deadline_ms);
         return;
     }
     uint8_t *full = zcl_malloc(total, "mesh_distcc_ipc_req");
@@ -177,7 +203,8 @@ static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
         return;
     memcpy(full, hdr, sizeof(hdr));
     if (total > sizeof(hdr) &&
-        !mdc_fd_io_exact(fd, full + sizeof(hdr), total - sizeof(hdr), false)) {
+        !mdc_fd_io_exact(fd, full + sizeof(hdr), total - sizeof(hdr), false,
+                         deadline_ms)) {
         free(full);
         return;
     }
@@ -192,7 +219,7 @@ static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
             VCS_DIST_STATUS_HOST_BUSY, -1, 0, NULL, 0, &resp, &rlen);
     }
     if (resp && rlen > 0 && !mesh_distcc_ipc_is_stopping())
-        (void)mdc_fd_io_exact(fd, resp, rlen, true);
+        (void)mdc_fd_io_exact(fd, resp, rlen, true, deadline_ms);
     free(resp);
     free(full);
 }
@@ -327,9 +354,19 @@ static bool mdc_ipc_bind_socket(const char *sock_path)
     return true;
 }
 
+static void mdc_ipc_close_wake_writer(void)
+{
+    if (g_ipc_wake_pipe[1] >= 0) {
+        int wfd = g_ipc_wake_pipe[1];
+        g_ipc_wake_pipe[1] = -1;
+        (void)close(wfd);
+    }
+}
+
 static void mdc_ipc_stop_workers(void)
 {
     atomic_store_explicit(&g_ipc_stopping, true, memory_order_release);
+    mdc_ipc_close_wake_writer();
     zcl_mutex_lock(&g_ipc_q_mu);
     zcl_cond_broadcast(&g_ipc_q_cv);
     zcl_mutex_unlock(&g_ipc_q_mu);
@@ -389,9 +426,7 @@ void mesh_distcc_ipc_stop(void)
     if (!g_ipc_running)
         return;
     atomic_store_explicit(&g_ipc_stopping, true, memory_order_release);
-    uint8_t byte = 1;
-    ssize_t woke = write(g_ipc_wake_pipe[1], &byte, 1);
-    (void)woke;
+    mdc_ipc_close_wake_writer();
     (void)pthread_join(g_ipc_accept_thread, NULL);
     mdc_ipc_stop_workers();
     mdc_ipc_close_handles();
