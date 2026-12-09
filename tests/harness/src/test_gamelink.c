@@ -16,6 +16,7 @@
 
 #include "gamelink/gamelink.h"
 #include "platform/socket_compat.h"
+#include "net/netbase.h"
 
 #include <string.h>
 
@@ -573,6 +574,118 @@ static int gl_case_caps(void)
     return failures;
 }
 
+struct gl_egress_spy {
+    uint64_t sends;
+    uint8_t queued[GAMELINK_MAX_DATAGRAM];
+    size_t queued_len;
+    uint8_t from_ip[4];
+    uint16_t from_port;
+};
+
+static int gl_spy_send(void *ctx, const uint8_t addr[4], uint16_t port,
+                       const void *data, size_t len)
+{
+    struct gl_egress_spy *spy = (struct gl_egress_spy *)ctx;
+    (void)addr;
+    (void)port;
+    spy->sends++;
+    if (len <= sizeof spy->queued) {
+        memcpy(spy->queued, data, len);
+        spy->queued_len = len;
+    }
+    return (int)len;
+}
+
+static int gl_spy_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
+                       uint16_t *port)
+{
+    struct gl_egress_spy *spy = (struct gl_egress_spy *)ctx;
+    if (spy->queued_len == 0 || spy->queued_len > cap)
+        return 0;
+    size_t len = spy->queued_len;
+    memcpy(data, spy->queued, len);
+    memcpy(addr, spy->from_ip, 4);
+    *port = spy->from_port;
+    spy->queued_len = 0;
+    return (int)len;
+}
+
+static int gl_case_onion_only_no_egress(void)
+{
+    int failures = 0;
+    struct gamelink a = {.socket = -1}, b = {.socket = -1};
+    struct gamelink ops_a = {.socket = -1}, ops_b = {.socket = -1};
+    TEST_CASE("gamelink: onlynet=onion refuses bind/open and halts open sessions with 0 egress") {
+        struct gl_egress_spy spy = {.from_ip = {127, 0, 0, 1}, .from_port = 9999};
+        struct gamelink_ops ops = {.send = gl_spy_send, .recv = gl_spy_recv, .ctx = &spy};
+        uint8_t peer_ip[4] = {127, 0, 0, 1};
+        uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+        netbase_set_onlynet_onion(true);
+        ASSERT_EQ(gamelink_open(&a, g_material, sizeof g_material, true,
+                                "127.0.0.1:0", "127.0.0.1:9999", &g_clock),
+                  GAMELINK_POLICY_REFUSED);
+        ASSERT(!a.open);
+        ASSERT(a.socket < 0);
+        ASSERT_EQ(gamelink_open_ops(&ops_a, g_material, sizeof g_material, true,
+                                    peer_ip, 9999, &ops, &g_clock),
+                  GAMELINK_POLICY_REFUSED);
+        ASSERT_EQ(spy.sends, (uint64_t)0);
+        ASSERT_STR_EQ(gamelink_status_label(GAMELINK_POLICY_REFUSED),
+                      "policy_refused");
+
+        /* Open a live pair while direct is permitted, queue a PING, then flip
+         * -onlynet=onion mid-session: send, ping and poll all emit 0 egress. */
+        netbase_set_onlynet_onion(false);
+        ASSERT(gl_open_pair(&a, &b, 0));
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, NULL), GAMELINK_OK);
+        gl_sink_reset();
+        ASSERT(gl_receive(&b, 1));
+        ASSERT_EQ(g_sink.count, (size_t)1);
+
+        ASSERT_EQ(gamelink_open_ops(&ops_a, g_material, sizeof g_material, true,
+                                    peer_ip, 9999, &ops, &g_clock),
+                  GAMELINK_OK);
+        ASSERT_EQ(gamelink_open_ops(&ops_b, g_material, sizeof g_material, false,
+                                    peer_ip, 9998, &ops, &g_clock),
+                  GAMELINK_OK);
+        ASSERT_EQ(gamelink_ping(&ops_a), GAMELINK_OK);
+        ASSERT_EQ(spy.sends, (uint64_t)1);
+        ASSERT(spy.queued_len > 0);
+
+        netbase_set_onlynet_onion(true);
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, NULL),
+                  GAMELINK_POLICY_REFUSED);
+        ASSERT(!a.open);
+        ASSERT(a.socket < 0);
+        ASSERT_EQ(gamelink_ping(&b), GAMELINK_POLICY_REFUSED);
+        ASSERT(!b.open);
+        ASSERT(b.socket < 0);
+        /* ops_b has a queued authenticated PING waiting; poll must halt and
+         * emit 0 PONG egress datagrams. */
+        ASSERT_EQ(gamelink_poll(&ops_b, NULL, NULL), (size_t)0);
+        ASSERT(!ops_b.open);
+        ASSERT_EQ(gamelink_send(&ops_a, payload, sizeof payload, NULL),
+                  GAMELINK_POLICY_REFUSED);
+        ASSERT(!ops_a.open);
+        ASSERT_EQ(spy.sends, (uint64_t)1);
+
+        /* Restoring non-onion mode allows normal loopback operation again. */
+        netbase_set_onlynet_onion(false);
+        ASSERT(gl_open_pair(&a, &b, 0));
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, NULL), GAMELINK_OK);
+        gl_sink_reset();
+        ASSERT(gl_receive(&b, 1));
+        ASSERT_EQ(g_sink.count, (size_t)1);
+    } TEST_END;
+    netbase_set_onlynet_onion(false);
+    gamelink_close(&a);
+    gamelink_close(&b);
+    gamelink_close(&ops_a);
+    gamelink_close(&ops_b);
+    return failures;
+}
+
 int test_gamelink(void)
 {
     gl_fill_material(g_material, 0x11);
@@ -588,5 +701,6 @@ int test_gamelink(void)
     failures += gl_case_loss();
     failures += gl_case_wrong_key();
     failures += gl_case_caps();
+    failures += gl_case_onion_only_no_egress();
     return failures;
 }

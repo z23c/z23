@@ -9,6 +9,7 @@
 
 #include "crypto/hmac_sha3.h"
 #include "gamelink/directlink_punch.h"
+#include "net/netbase.h"
 #include "test/directlink_netsim.h"
 
 #include <string.h>
@@ -665,6 +666,66 @@ static int dlp_case_config_bounds(void)
     return failures;
 }
 
+static bool dlp_consent_flag(void *ctx)
+{
+    return *(const bool *)ctx;
+}
+
+static int dlp_case_onion_only_and_revoke(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: onlynet=onion and consent revocation stop probing with 0 egress") {
+        struct tctx t = {.now = 0};
+        struct directlink_punch_ops ops = {tctx_send, tctx_now, &t};
+        struct directlink_punch p;
+        struct directlink_punch_config c = base_config(false);
+        struct directlink_addr peer = ns_ip4(45, 20, 113, 99, 5500);
+        uint8_t valid_probe[DIRECTLINK_PROBE_BYTES];
+        valid_wire(1, 1, 0, valid_probe);
+
+        /* Under -onlynet=onion, start refuses and emits 0 probes. */
+        netbase_set_onlynet_onion(true);
+        ASSERT(!directlink_punch_start(&p, &ops, &c));
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_FALLBACK_TO_ONION);
+        ASSERT_EQ(t.sent, 0);
+
+        /* Mid-session -onlynet=onion flip halts probing and probe replies. */
+        netbase_set_onlynet_onion(false);
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        ASSERT_EQ(t.sent, 1);
+        netbase_set_onlynet_onion(true);
+        t.now += 200;
+        directlink_punch_tick(&p);
+        directlink_punch_on_datagram(&p, &peer, valid_probe, sizeof valid_probe);
+        ASSERT_EQ(t.sent, 1);
+        ASSERT_EQ(p.state, DIRECTLINK_PUNCH_FAILED);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_FALLBACK_TO_ONION);
+        ASSERT_EQ(p.stats.learned, (uint32_t)0);
+
+        /* Dynamic consent revocation stops start and mid-session probing. */
+        netbase_set_onlynet_onion(false);
+        bool consent = false;
+        c.direct_allowed = dlp_consent_flag;
+        c.direct_allowed_ctx = &consent;
+        ASSERT(!directlink_punch_start(&p, &ops, &c));
+        ASSERT_EQ(t.sent, 1);
+        consent = true;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        ASSERT_EQ(t.sent, 2);
+        consent = false;
+        t.now += 200;
+        directlink_punch_tick(&p);
+        directlink_punch_on_datagram(&p, &peer, valid_probe, sizeof valid_probe);
+        ASSERT_EQ(t.sent, 2);
+        ASSERT_EQ(p.state, DIRECTLINK_PUNCH_FAILED);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_FALLBACK_TO_ONION);
+    } TEST_END;
+    netbase_set_onlynet_onion(false);
+    return failures;
+}
+
 int test_directlink_punch(void)
 {
     int failures = 0;
@@ -681,5 +742,6 @@ int test_directlink_punch(void)
     failures += dlp_case_learned_cap_and_budget();
     failures += dlp_case_after_failure();
     failures += dlp_case_config_bounds();
+    failures += dlp_case_onion_only_and_revoke();
     return failures;
 }

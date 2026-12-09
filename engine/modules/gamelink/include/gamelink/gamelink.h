@@ -189,7 +189,8 @@ enum gamelink_status {
     GAMELINK_TOO_LARGE,     /* payload over GAMELINK_MAX_PAYLOAD */
     GAMELINK_RATE,          /* the byte cap says not yet */
     GAMELINK_NONCE_EXHAUSTED, /* sending would reuse a nonce; refuse instead */
-    GAMELINK_SEND_FAILED    /* the socket accepted nothing */
+    GAMELINK_SEND_FAILED,   /* the socket accepted nothing */
+    GAMELINK_POLICY_REFUSED /* blocked by active onion-only or direct policy */
 };
 
 const char *gamelink_status_label(enum gamelink_status status);

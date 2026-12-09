@@ -36,6 +36,7 @@
 #include "base/cleanse.h"
 #include "crypto/hkdf_sha3.h"
 #include "platform/socket_compat.h"
+#include "net/netbase.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -64,6 +65,7 @@ const char *gamelink_status_label(enum gamelink_status status)
     case GAMELINK_RATE: return "byte_cap";
     case GAMELINK_NONCE_EXHAUSTED: return "nonce_exhausted";
     case GAMELINK_SEND_FAILED: return "send_failed";
+    case GAMELINK_POLICY_REFUSED: return "policy_refused";
     }
     return "unknown";
 }
@@ -181,6 +183,8 @@ static void gamelink_fill_sockaddr(const uint8_t addr[4], uint16_t port,
 static int gamelink_xmit(const struct gamelink *link, const void *data,
                          size_t size)
 {
+    if (netbase_onlynet_onion())
+        return -1;
     if (link->ops.send)
         return link->ops.send(link->ops.ctx, link->peer_addr, link->peer_port,
                               data, size);
@@ -265,6 +269,8 @@ enum gamelink_status gamelink_open(struct gamelink *link,
         return GAMELINK_ARGUMENT;
     memset(link, 0, sizeof *link);
     link->socket = -1;
+    if (netbase_onlynet_onion())
+        return GAMELINK_POLICY_REFUSED;
     if (!gamelink_derive_keys(material, material_len, initiator, link->tx_key,
                               link->rx_key, &link->session_id))
         return GAMELINK_ARGUMENT;
@@ -292,6 +298,8 @@ enum gamelink_status gamelink_open_ops(struct gamelink *link,
         return GAMELINK_ARGUMENT;
     memset(link, 0, sizeof *link);
     link->socket = -1;
+    if (netbase_onlynet_onion())
+        return GAMELINK_POLICY_REFUSED;
     if (!gamelink_derive_keys(material, material_len, initiator, link->tx_key,
                               link->rx_key, &link->session_id))
         return GAMELINK_ARGUMENT;
@@ -362,6 +370,10 @@ static enum gamelink_status gamelink_send_impl(struct gamelink *link, uint8_t fl
 {
     if (!link)
         return GAMELINK_ARGUMENT;
+    if (netbase_onlynet_onion()) {
+        gamelink_close(link);
+        return GAMELINK_POLICY_REFUSED;
+    }
     if (!gamelink_is_live(link))
         return GAMELINK_CLOSED;
     if (len > GAMELINK_MAX_PAYLOAD)
@@ -572,10 +584,20 @@ static size_t gamelink_accept_one(struct gamelink *link, const uint8_t *buffer,
 
 size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user)
 {
-    if (!link || !gamelink_is_live(link))
+    if (!link)
+        return 0;
+    if (netbase_onlynet_onion()) {
+        gamelink_close(link);
+        return 0;
+    }
+    if (!gamelink_is_live(link))
         return 0;
     size_t delivered = 0;
     for (size_t i = 0; i < GAMELINK_POLL_BUDGET; i++) {
+        if (netbase_onlynet_onion()) {
+            gamelink_close(link);
+            break;
+        }
         uint8_t buffer[GAMELINK_MAX_DATAGRAM];
         struct sockaddr_in from;
         memset(&from, 0, sizeof from);
@@ -585,6 +607,8 @@ size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user)
             break;
         delivered +=
             gamelink_accept_one(link, buffer, (size_t)amount, &from, cb, user);
+        if (!gamelink_is_live(link))
+            break;
     }
     return delivered;
 }

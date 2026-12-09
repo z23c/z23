@@ -70,6 +70,7 @@ ZCL_SUB_INCLUDES := -Itests/harness/include -Ivendor/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,base platform util))
 ZCL_SUB_INCLUDES_gamelink := -Iengine/modules/gamelink/include \
 	-Iengine/modules/fleetledger/include -Icore/modules/crypto/include \
+	-Icore/modules/net/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,codec sha3 support))
 ZCL_SUB_INCLUDES_encoding := -Iplatform/modules/encoding/include -Icore/modules/core/include
 ZCL_SUB_INCLUDES_json_pointer := -Iplatform/modules/json/include
@@ -100,6 +101,7 @@ ZCL_SUB_LIBS_crc32c =
 # Software table only. The hardware path pulls pthread and CPU intrinsics.
 # ZCL_SUB_BUILD_CFLAGS_<sub> is what the compile line and the build-id digest
 # both expand, so a flag that changes code cannot stay out of the digest.
+ZCL_SUB_CFLAGS_gamelink := -DZCL_SUB_NETBASE_STUB
 ZCL_SUB_CFLAGS_crc32c := -DZCL_CRC32C_PORTABLE_ONLY
 ZCL_SUB_COMMA := ,
 ZCL_SUB_LDFLAGS = $(if $(filter Darwin,$(ZCL_HOST_OS)),-Wl$(ZCL_SUB_COMMA)-dead_strip,-Wl$(ZCL_SUB_COMMA)--gc-sections)

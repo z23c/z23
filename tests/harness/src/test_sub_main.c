@@ -34,6 +34,22 @@ int test_case_begin(const char *name)
     return 1;
 }
 
+#ifdef ZCL_SUB_NETBASE_STUB
+#include <stdatomic.h>
+
+static _Atomic bool g_sub_onlynet_onion = false;
+
+void netbase_set_onlynet_onion(bool on)
+{
+    atomic_store_explicit(&g_sub_onlynet_onion, on, memory_order_release);
+}
+
+bool netbase_onlynet_onion(void)
+{
+    return atomic_load_explicit(&g_sub_onlynet_onion, memory_order_acquire);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc > 2) {

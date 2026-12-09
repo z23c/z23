@@ -227,22 +227,37 @@ static bool link_wait(const struct gamelink *link, int64_t deadline_ns,
     return true;
 }
 
+static void link_refuse_open(struct zcl_command_reply *reply,
+                             enum gamelink_status status,
+                             const char *evidence)
+{
+    if (status == GAMELINK_POLICY_REFUSED) {
+        link_refuse(reply, "LINK_POLICY_REFUSED",
+                    "direct UDP link is disabled while -onlynet=onion is active",
+                    evidence);
+        return;
+    }
+    link_refuse(reply, "LINK_OPEN_FAILED", gamelink_status_label(status),
+                evidence);
+}
+
 /* Ping until the deadline, answering and measuring whatever comes back. */
 static void link_probe_loop(struct gamelink *link, struct gamelink *echo,
                             int64_t seconds)
 {
     int64_t deadline = clock_now_monotonic_ns() + seconds * 1000000000;
     int64_t next_ping = 0;
-    while (clock_now_monotonic_ns() < deadline) {
+    while (link->open && clock_now_monotonic_ns() < deadline) {
         int64_t now = clock_now_monotonic_ns();
         if (now >= next_ping) {
-            (void)gamelink_ping(link);
+            if (gamelink_ping(link) == GAMELINK_POLICY_REFUSED)
+                break;
             next_ping = now + (int64_t)LINK_PING_INTERVAL_MS * 1000000;
         }
         if (echo)
             (void)gamelink_probe_serve(echo);
         (void)gamelink_poll(link, NULL, NULL);
-        if (!link_wait(link, deadline, LINK_PING_INTERVAL_MS))
+        if (!link->open || !link_wait(link, deadline, LINK_PING_INTERVAL_MS))
             break;
     }
 }
@@ -251,9 +266,9 @@ static void link_probe_loop(struct gamelink *link, struct gamelink *echo,
 static void link_echo_loop(struct gamelink *echo, int64_t seconds)
 {
     int64_t deadline = clock_now_monotonic_ns() + seconds * 1000000000;
-    while (clock_now_monotonic_ns() < deadline) {
+    while (echo->open && clock_now_monotonic_ns() < deadline) {
         (void)gamelink_probe_serve(echo);
-        if (!link_wait(echo, deadline, LINK_PING_INTERVAL_MS))
+        if (!echo->open || !link_wait(echo, deadline, LINK_PING_INTERVAL_MS))
             break;
     }
 }
@@ -322,8 +337,8 @@ static void link_run_loopback(const struct link_plan *plan,
     enum gamelink_status status = gamelink_open(
         &echo, material, sizeof material, false, plan->bind, NULL, NULL);
     if (status != GAMELINK_OK) {
-        link_refuse(reply, "LINK_OPEN_FAILED", gamelink_status_label(status),
-                    "bind");
+        memset(material, 0, sizeof material);
+        link_refuse_open(reply, status, "bind");
         return;
     }
     char endpoint[64];
@@ -338,8 +353,7 @@ static void link_run_loopback(const struct link_plan *plan,
     memset(material, 0, sizeof material);
     if (status != GAMELINK_OK) {
         gamelink_close(&echo);
-        link_refuse(reply, "LINK_OPEN_FAILED", gamelink_status_label(status),
-                    "peer");
+        link_refuse_open(reply, status, "peer");
         return;
     }
     link_probe_loop(&probe, &echo, plan->seconds);
@@ -387,8 +401,7 @@ static void link_run_remote(const struct link_plan *plan,
                       probing ? plan->peer : NULL, probing ? &probe_clock : NULL);
     memset(material, 0, sizeof material);
     if (status != GAMELINK_OK) {
-        link_refuse(reply, "LINK_OPEN_FAILED", gamelink_status_label(status),
-                    probing ? "peer" : "bind");
+        link_refuse_open(reply, status, probing ? "peer" : "bind");
         return;
     }
     if (probing)

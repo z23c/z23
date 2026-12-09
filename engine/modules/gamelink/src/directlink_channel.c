@@ -8,6 +8,7 @@
 
 #include "base/cleanse.h"
 #include "crypto/hkdf_sha3.h"
+#include "net/netbase.h"
 
 #include <string.h>
 
@@ -36,6 +37,7 @@ const char *directlink_channel_status_label(enum directlink_channel_status statu
     case DIRECTLINK_CHANNEL_TOO_LARGE: return "payload_too_large";
     case DIRECTLINK_CHANNEL_REKEY: return "rekey_required";
     case DIRECTLINK_CHANNEL_SEND_FAILED: return "send_failed";
+    case DIRECTLINK_CHANNEL_POLICY_REFUSED: return "policy_refused";
     }
     return "unknown";
 }
@@ -132,10 +134,38 @@ static bool addr_v4(const struct directlink_addr *a, uint8_t ip[4])
     return true;
 }
 
+static bool channel_policy_allows(const struct directlink_channel *ch)
+{
+    if (netbase_onlynet_onion())
+        return false;
+    if (ch && ch->revoked)
+        return false;
+    if (ch && ch->direct_allowed &&
+        !ch->direct_allowed(ch->direct_allowed_ctx))
+        return false;
+    return true;
+}
+
+static bool config_policy_allows(const struct directlink_channel_config *cfg)
+{
+    if (netbase_onlynet_onion())
+        return false;
+    if (cfg->policy || cfg->peer) {
+        if (directlink_policy_decide(cfg->policy, cfg->peer) !=
+            DIRECTLINK_ALLOW)
+            return false;
+    }
+    if (cfg->direct_allowed && !cfg->direct_allowed(cfg->direct_allowed_ctx))
+        return false;
+    return true;
+}
+
 static bool punch_send(void *ctx, const struct directlink_addr *to,
                        const uint8_t *bytes, size_t len)
 {
     const struct directlink_channel *ch = ctx;
+    if (!channel_policy_allows(ch))
+        return false;
     uint8_t ip[4];
     return addr_v4(to, ip) &&
            ch->net.send(ch->net.ctx, ip, to->port, bytes, len) ==
@@ -153,6 +183,8 @@ static int link_send(void *ctx, const uint8_t addr[4], uint16_t port,
                      const void *data, size_t len)
 {
     const struct directlink_channel *ch = ctx;
+    if (!channel_policy_allows(ch))
+        return -1;
     return ch->net.send(ch->net.ctx, addr, port, data, len);
 }
 
@@ -230,11 +262,40 @@ static void on_frame(void *user, uint64_t seq, const uint8_t *payload,
 static void retire(struct directlink_channel *ch,
                    enum directlink_channel_state state)
 {
+    directlink_punch_revoke(&ch->punch);
     if (ch->link.open)
         gamelink_close(&ch->link);
     memory_cleanse(ch->material, sizeof ch->material);
     memory_cleanse(ch->punch.cfg.key, sizeof ch->punch.cfg.key);
     ch->state = state;
+}
+
+void directlink_channel_revoke(struct directlink_channel *ch)
+{
+    if (!ch)
+        return;
+    ch->revoked = true;
+    enum directlink_channel_state next =
+        (ch->state == DIRECTLINK_CHANNEL_PUNCHING ||
+         ch->state == DIRECTLINK_CHANNEL_CONFIRMING ||
+         ch->state == DIRECTLINK_CHANNEL_OPEN)
+            ? DIRECTLINK_CHANNEL_FALLBACK
+            : ch->state;
+    retire(ch, next);
+}
+
+bool directlink_channel_enforce_policy(
+    struct directlink_channel *ch, const struct directlink_policy *policy,
+    const struct directlink_peer *peer)
+{
+    if (!ch)
+        return false;
+    if (!channel_policy_allows(ch) ||
+        directlink_policy_decide(policy, peer) != DIRECTLINK_ALLOW) {
+        directlink_channel_revoke(ch);
+        return false;
+    }
+    return true;
 }
 
 /* ── open ────────────────────────────────────────────────────────────── */
@@ -257,6 +318,8 @@ static void init_common(struct directlink_channel *ch,
     ch->keepalive_ms = cfg->keepalive_ms > 0
                            ? cfg->keepalive_ms
                            : DIRECTLINK_PUNCH_DEFAULT_KEEPALIVE_MS;
+    ch->direct_allowed = cfg->direct_allowed;
+    ch->direct_allowed_ctx = cfg->direct_allowed_ctx;
 }
 
 /* Open the sealed session toward `working` and begin confirming it. The
@@ -310,6 +373,8 @@ static enum directlink_channel_status prepare(
     ch->state = DIRECTLINK_CHANNEL_CLOSED;
     if (!cfg || !cfg->net.send || !cfg->net.recv)
         return DIRECTLINK_CHANNEL_ARGUMENT;
+    if (!config_policy_allows(cfg))
+        return DIRECTLINK_CHANNEL_POLICY_REFUSED;
     enum directlink_channel_status status =
         directlink_channel_derive(&cfg->secrets, keys);
     if (status == DIRECTLINK_CHANNEL_OK)
@@ -374,6 +439,8 @@ static bool punch_arm(struct directlink_channel *ch,
     pc.max_rounds = cfg->punch_rounds;
     pc.keepalive_ms = cfg->keepalive_ms;
     pc.allow_internal = cfg->secrets.scope == DIRECTLINK_SCOPE_INTRA_FLEET;
+    pc.direct_allowed = cfg->direct_allowed;
+    pc.direct_allowed_ctx = cfg->direct_allowed_ctx;
     struct directlink_punch_ops ops = {
         .send = punch_send, .now_ms = punch_now, .ctx = ch};
     bool armed = directlink_punch_start(&ch->punch, &ops, &pc);
@@ -493,6 +560,10 @@ static void dispatch(struct directlink_channel *ch,
 static void drain(struct directlink_channel *ch)
 {
     for (unsigned i = 0; i < 256u; i++) {
+        if (!channel_policy_allows(ch)) {
+            directlink_channel_revoke(ch);
+            return;
+        }
         uint8_t buffer[GAMELINK_MAX_DATAGRAM];
         struct directlink_addr from;
         uint8_t ip[4];
@@ -520,6 +591,10 @@ size_t directlink_channel_poll(struct directlink_channel *ch,
                 ch->state != DIRECTLINK_CHANNEL_CONFIRMING &&
                 ch->state != DIRECTLINK_CHANNEL_OPEN))
         return 0;
+    if (!channel_policy_allows(ch)) {
+        directlink_channel_revoke(ch);
+        return 0;
+    }
     ch->deliver = fn;
     ch->deliver_user = user;
     uint32_t before = ch->stats.delivered;
@@ -527,9 +602,13 @@ size_t directlink_channel_poll(struct directlink_channel *ch,
         directlink_punch_tick(&ch->punch);
     settle_punch(ch);
     drain(ch);
-    int64_t now = now_ms(ch);
-    settle_confirm(ch, now);
-    keepalive(ch, now);
+    if (!channel_policy_allows(ch)) {
+        directlink_channel_revoke(ch);
+    } else {
+        int64_t now = now_ms(ch);
+        settle_confirm(ch, now);
+        keepalive(ch, now);
+    }
     ch->deliver = NULL;
     ch->deliver_user = NULL;
     return ch->stats.delivered - before;
@@ -542,6 +621,10 @@ enum directlink_channel_status directlink_channel_send(
 {
     if (!ch || (!payload && len > 0))
         return DIRECTLINK_CHANNEL_ARGUMENT;
+    if (!channel_policy_allows(ch)) {
+        directlink_channel_revoke(ch);
+        return DIRECTLINK_CHANNEL_POLICY_REFUSED;
+    }
     if (ch->state != DIRECTLINK_CHANNEL_OPEN)
         return DIRECTLINK_CHANNEL_NOT_OPEN;
     if (len > DIRECTLINK_CHANNEL_MAX_PAYLOAD)
@@ -552,9 +635,14 @@ enum directlink_channel_status directlink_channel_send(
     frame[0] = FRAME_DATA;
     if (len > 0)
         memcpy(frame + 1, payload, len);
-    return gamelink_send(&ch->link, frame, len + 1, NULL) == GAMELINK_OK
-               ? DIRECTLINK_CHANNEL_OK
-               : DIRECTLINK_CHANNEL_SEND_FAILED;
+    enum gamelink_status sent = gamelink_send(&ch->link, frame, len + 1, NULL);
+    if (sent == GAMELINK_OK)
+        return DIRECTLINK_CHANNEL_OK;
+    if (sent == GAMELINK_POLICY_REFUSED) {
+        directlink_channel_revoke(ch);
+        return DIRECTLINK_CHANNEL_POLICY_REFUSED;
+    }
+    return DIRECTLINK_CHANNEL_SEND_FAILED;
 }
 
 enum directlink_channel_state directlink_channel_state(

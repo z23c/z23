@@ -90,6 +90,11 @@ struct directlink_punch_config {
      * loopback source is neither answered nor learned. Loopback sources are
      * never learned. */
     bool allow_internal;
+    /* Optional dynamic consent predicate. When non-NULL, returning false
+     * refuses start and immediately halts any in-flight punch with zero
+     * further UDP datagrams emitted. */
+    bool (*direct_allowed)(void *ctx);
+    void *direct_allowed_ctx;
 };
 
 enum directlink_punch_state {
@@ -134,6 +139,7 @@ struct directlink_punch {
     int64_t finished_ms;
     uint32_t round;
     uint32_t next_seq;
+    bool revoked;
     struct directlink_punch_stats stats;
 };
 
@@ -161,5 +167,9 @@ bool directlink_punch_result(const struct directlink_punch *punch,
 
 /* Interval at which the caller should send keepalives on the working path. */
 int64_t directlink_punch_keepalive_ms(const struct directlink_punch *punch);
+
+/* Immediately revoke direct discovery on an in-flight or completed punch:
+ * wipes the probe key, halts probing/replies and selects onion fallback. */
+void directlink_punch_revoke(struct directlink_punch *punch);
 
 #endif /* ZCL_GAMELINK_DIRECTLINK_PUNCH_H */

@@ -5,9 +5,11 @@
 
 #include "gamelink/directlink_punch.h"
 
+#include "base/cleanse.h"
 #include "codec/cursor.h"
 #include "crypto/hmac_sha3.h"
 #include "gamelink_internal.h"
+#include "net/netbase.h"
 
 #include <string.h>
 
@@ -57,10 +59,42 @@ static bool probe_build(const struct directlink_punch *p, uint8_t type,
     return zcl_codec_write_bytes(&w, mac, sizeof mac);
 }
 
+static bool punch_policy_allows(const struct directlink_punch *p)
+{
+    if (netbase_onlynet_onion())
+        return false;
+    if (p && p->revoked)
+        return false;
+    if (p && p->cfg.direct_allowed &&
+        !p->cfg.direct_allowed(p->cfg.direct_allowed_ctx))
+        return false;
+    return true;
+}
+
+void directlink_punch_revoke(struct directlink_punch *p)
+{
+    if (!p)
+        return;
+    p->revoked = true;
+    memory_cleanse(p->cfg.key, sizeof p->cfg.key);
+    if (p->state == DIRECTLINK_PUNCH_WAITING ||
+        p->state == DIRECTLINK_PUNCH_PROBING ||
+        p->state == DIRECTLINK_PUNCH_SUCCEEDED) {
+        p->state = DIRECTLINK_PUNCH_FAILED;
+        p->outcome = DIRECTLINK_OUTCOME_FALLBACK_TO_ONION;
+        if (p->ops.now_ms)
+            p->finished_ms = p->ops.now_ms(p->ops.ctx);
+    }
+}
+
 static void send_datagram(struct directlink_punch *p,
                           const struct directlink_addr *to, uint8_t type,
                           uint32_t seq)
 {
+    if (!punch_policy_allows(p)) {
+        directlink_punch_revoke(p);
+        return;
+    }
     uint8_t wire[DIRECTLINK_PROBE_BYTES];
     if (!probe_build(p, type, seq, wire) ||
         !p->ops.send(p->ops.ctx, to, wire, sizeof wire)) {
@@ -130,6 +164,13 @@ bool directlink_punch_start(struct directlink_punch *punch,
     if (!punch || !config_valid(ops, cfg))
         return false;
     memset(punch, 0, sizeof *punch);
+    if (netbase_onlynet_onion() ||
+        (cfg->direct_allowed && !cfg->direct_allowed(cfg->direct_allowed_ctx))) {
+        punch->revoked = true;
+        punch->state = DIRECTLINK_PUNCH_FAILED;
+        punch->outcome = DIRECTLINK_OUTCOME_FALLBACK_TO_ONION;
+        return false;
+    }
     punch->ops = *ops;
     punch->cfg = *cfg;
     apply_defaults(&punch->cfg);
@@ -156,6 +197,10 @@ void directlink_punch_tick(struct directlink_punch *p)
     if (!p || (p->state != DIRECTLINK_PUNCH_WAITING &&
                p->state != DIRECTLINK_PUNCH_PROBING))
         return;
+    if (!punch_policy_allows(p)) {
+        directlink_punch_revoke(p);
+        return;
+    }
     int64_t now = p->ops.now_ms(p->ops.ctx);
     if (now >= p->deadline_ms) {
         p->state = DIRECTLINK_PUNCH_FAILED;
@@ -281,6 +326,10 @@ void directlink_punch_on_datagram(struct directlink_punch *p,
                         p->state != DIRECTLINK_PUNCH_WAITING &&
                         p->state != DIRECTLINK_PUNCH_SUCCEEDED))
         return;
+    if (!punch_policy_allows(p)) {
+        directlink_punch_revoke(p);
+        return;
+    }
     struct probe_view view;
     if (!probe_accept(p, bytes, len, &view))
         return;

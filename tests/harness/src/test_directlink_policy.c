@@ -129,6 +129,32 @@ static int dlp_case_invalid_fails_closed(void)
         ASSERT_STR_EQ(
             directlink_refusal_label(DIRECTLINK_REFUSE_JOIN_IN_PROGRESS),
             "join_in_progress");
+        ASSERT_STR_EQ(
+            directlink_refusal_label(DIRECTLINK_REFUSE_ONION_ONLY),
+            "onion_only");
+    } TEST_END;
+    return failures;
+}
+
+static int dlp_case_onion_only_overrides_consent(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink policy: onion_only overrides direct consent on every scope") {
+        struct directlink_policy policy;
+        directlink_policy_default(&policy);
+        policy.scope_setting[DIRECTLINK_SCOPE_INTRA_FLEET] =
+            DIRECTLINK_SETTING_DIRECT_ALLOWED;
+        policy.scope_setting[DIRECTLINK_SCOPE_INTER_FLEET] =
+            DIRECTLINK_SETTING_DIRECT_ALLOWED;
+        policy.onion_only = true;
+        for (unsigned scope = 0; scope < DIRECTLINK_SCOPE_COUNT; scope++) {
+            struct directlink_peer peer;
+            memset(&peer, 0, sizeof peer);
+            peer.scope = (enum directlink_scope)scope;
+            peer.paired = true;
+            ASSERT_EQ((int)directlink_policy_decide(&policy, &peer),
+                      (int)DIRECTLINK_REFUSE_ONION_ONLY);
+        }
     } TEST_END;
     return failures;
 }
@@ -140,5 +166,6 @@ int test_directlink_policy(void)
     failures += dlp_case_default_refuses();
     failures += dlp_case_scopes_independent();
     failures += dlp_case_invalid_fails_closed();
+    failures += dlp_case_onion_only_overrides_consent();
     return failures;
 }

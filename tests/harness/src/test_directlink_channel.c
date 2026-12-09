@@ -8,6 +8,7 @@
 #include "test/test_core.h"
 
 #include "gamelink/directlink_channel.h"
+#include "net/netbase.h"
 #include "test/directlink_simnet.h"
 
 #include <string.h>
@@ -722,6 +723,139 @@ static int dlc_case_overreporting_seam(void)
     return failures;
 }
 
+static bool dlc_consent_flag(void *ctx)
+{
+    return *(const bool *)ctx;
+}
+
+static int dlc_count_send(void *ctx, const uint8_t addr[4], uint16_t port,
+                          const void *data, size_t len)
+{
+    uint32_t *sent = (uint32_t *)ctx;
+    (void)addr;
+    (void)port;
+    (void)data;
+    (*sent)++;
+    return (int)len;
+}
+
+static int dlc_count_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
+                          uint16_t *port)
+{
+    (void)ctx;
+    (void)data;
+    (void)cap;
+    (void)addr;
+    (void)port;
+    return 0;
+}
+
+static int dlc_case_onion_only_and_consent(void)
+{
+    int failures = 0;
+    TEST_CASE("channel: onlynet=onion and missing/revoked consent refuse with 0 egress") {
+        static struct world w;
+        struct directlink_policy policy;
+        struct directlink_peer peer;
+        memset(&peer, 0, sizeof peer);
+        peer.scope = DIRECTLINK_SCOPE_INTRA_FLEET;
+        peer.paired = true;
+
+        /* 1. Missing consent (default off policy) and onion-only both refuse
+         *    open & open_at, wipe secrets, and emit 0 datagrams. */
+        world_init(&w, 27, NS_NAT_NONE, NS_NAT_NONE);
+        uint32_t sent = 0;
+        directlink_policy_default(&policy);
+        struct directlink_channel_config cfg =
+            make_cfg(&w, 0, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
+        cfg.net = (struct gamelink_ops){dlc_count_send, dlc_count_recv, &sent};
+        cfg.policy = &policy;
+        cfg.peer = &peer;
+        ASSERT_EQ(directlink_channel_open(&w.ch[0], &cfg),
+                  DIRECTLINK_CHANNEL_POLICY_REFUSED);
+        ASSERT_EQ(sent, (uint32_t)0);
+        ASSERT_EQ(directlink_channel_state(&w.ch[0]), DIRECTLINK_CHANNEL_CLOSED);
+        ASSERT_STR_EQ(
+            directlink_channel_status_label(DIRECTLINK_CHANNEL_POLICY_REFUSED),
+            "policy_refused");
+
+        policy.scope_setting[DIRECTLINK_SCOPE_INTRA_FLEET] =
+            DIRECTLINK_SETTING_DIRECT_ALLOWED;
+        netbase_set_onlynet_onion(true);
+        cfg = make_cfg(&w, 0, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
+        cfg.net = (struct gamelink_ops){dlc_count_send, dlc_count_recv, &sent};
+        cfg.policy = &policy;
+        cfg.peer = &peer;
+        ASSERT_EQ(directlink_channel_open_at(&w.ch[0], &cfg, &w.host[1]),
+                  DIRECTLINK_CHANNEL_POLICY_REFUSED);
+        ASSERT_EQ(sent, (uint32_t)0);
+        ASSERT_EQ(directlink_channel_state(&w.ch[0]), DIRECTLINK_CHANNEL_CLOSED);
+
+        /* 2. Mid-session -onlynet=onion flip halts an OPEN channel with 0 egress. */
+        netbase_set_onlynet_onion(false);
+        world_init(&w, 28, NS_NAT_NONE, NS_NAT_NONE);
+        for (int i = 0; i < 2; i++) {
+            cfg = make_cfg(&w, i, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
+            cfg.policy = &policy;
+            cfg.peer = &peer;
+            ASSERT_EQ(directlink_channel_open_at(&w.ch[i], &cfg, &w.host[1 - i]),
+                      DIRECTLINK_CHANNEL_OK);
+        }
+        run_until_settled(&w);
+        ASSERT(both_open(&w));
+        uint8_t msg[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg),
+                  DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 100);
+        ASSERT_EQ(w.sink[1].count, (size_t)1);
+
+        uint64_t egress_before = w.ch[0].link.stats.sent + w.ch[1].link.stats.sent;
+        netbase_set_onlynet_onion(true);
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg),
+                  DIRECTLINK_CHANNEL_POLICY_REFUSED);
+        ASSERT_EQ(directlink_channel_state(&w.ch[0]), DIRECTLINK_CHANNEL_FALLBACK);
+        ASSERT(!w.ch[0].link.open);
+        run_for(&w, w.ch[1].keepalive_ms * 2);
+        ASSERT_EQ(directlink_channel_state(&w.ch[1]), DIRECTLINK_CHANNEL_FALLBACK);
+        ASSERT(!w.ch[1].link.open);
+        ASSERT_EQ(w.ch[0].link.stats.sent + w.ch[1].link.stats.sent,
+                  egress_before);
+
+        /* 3. Mid-session consent revocation (enforce_policy + dynamic callback)
+         *    halts OPEN channels immediately with 0 further egress. */
+        netbase_set_onlynet_onion(false);
+        world_init(&w, 29, NS_NAT_NONE, NS_NAT_NONE);
+        bool consent = true;
+        for (int i = 0; i < 2; i++) {
+            cfg = make_cfg(&w, i, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
+            cfg.policy = &policy;
+            cfg.peer = &peer;
+            cfg.direct_allowed = dlc_consent_flag;
+            cfg.direct_allowed_ctx = &consent;
+            ASSERT_EQ(directlink_channel_open_at(&w.ch[i], &cfg, &w.host[1 - i]),
+                      DIRECTLINK_CHANNEL_OK);
+        }
+        run_until_settled(&w);
+        ASSERT(both_open(&w));
+        egress_before = w.ch[0].link.stats.sent + w.ch[1].link.stats.sent;
+        policy.scope_setting[DIRECTLINK_SCOPE_INTRA_FLEET] =
+            DIRECTLINK_SETTING_OFF;
+        ASSERT(!directlink_channel_enforce_policy(&w.ch[0], &policy, &peer));
+        ASSERT_EQ(directlink_channel_state(&w.ch[0]), DIRECTLINK_CHANNEL_FALLBACK);
+        ASSERT(!w.ch[0].link.open);
+        consent = false;
+        ASSERT_EQ(directlink_channel_send(&w.ch[1], msg, sizeof msg),
+                  DIRECTLINK_CHANNEL_POLICY_REFUSED);
+        ASSERT_EQ(directlink_channel_state(&w.ch[1]), DIRECTLINK_CHANNEL_FALLBACK);
+        ASSERT(!w.ch[1].link.open);
+        run_for(&w, w.ch[1].keepalive_ms * 2);
+        ASSERT_EQ(w.ch[0].link.stats.sent + w.ch[1].link.stats.sent,
+                  egress_before);
+    } TEST_END;
+    netbase_set_onlynet_onion(false);
+    return failures;
+}
+
 int test_directlink_channel(void)
 {
     int failures = 0;
@@ -744,5 +878,6 @@ int test_directlink_channel(void)
     failures += dlc_case_rebinding();
     failures += dlc_case_same_role();
     failures += dlc_case_overreporting_seam();
+    failures += dlc_case_onion_only_and_consent();
     return failures;
 }

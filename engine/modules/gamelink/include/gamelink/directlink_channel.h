@@ -76,7 +76,8 @@ enum directlink_channel_status {
     DIRECTLINK_CHANNEL_NOT_OPEN,    /* no confirmed path: punching, failed, closed */
     DIRECTLINK_CHANNEL_TOO_LARGE,   /* payload over DIRECTLINK_CHANNEL_MAX_PAYLOAD */
     DIRECTLINK_CHANNEL_REKEY,       /* the send limit is reached; replace the channel */
-    DIRECTLINK_CHANNEL_SEND_FAILED  /* the datagram session refused the send */
+    DIRECTLINK_CHANNEL_SEND_FAILED, /* the datagram session refused the send */
+    DIRECTLINK_CHANNEL_POLICY_REFUSED /* blocked by onion-only or direct consent */
 };
 
 const char *directlink_channel_status_label(enum directlink_channel_status status);
@@ -125,6 +126,13 @@ struct directlink_channel_config {
     int64_t keepalive_ms;        /* 0 selects the punch default */
     struct gamelink_ops net;     /* the caller's datagram seam */
     const clock_iface_t *clock;  /* NULL selects the process clock */
+    /* Optional policy and peer checked at open; if either is set, both must
+     * authorize direct use or open fails closed. */
+    const struct directlink_policy *policy;
+    const struct directlink_peer *peer;
+    /* Optional dynamic consent predicate enforced on open, poll and send. */
+    bool (*direct_allowed)(void *ctx);
+    void *direct_allowed_ctx;
 };
 
 struct directlink_channel_stats {
@@ -159,6 +167,9 @@ struct directlink_channel {
     struct directlink_addr pending_from;
     void (*deliver)(void *user, const uint8_t *payload, size_t len);
     void *deliver_user;
+    bool revoked;
+    bool (*direct_allowed)(void *ctx);
+    void *direct_allowed_ctx;
     struct directlink_channel_stats stats;
 };
 
@@ -197,6 +208,17 @@ enum directlink_channel_status directlink_channel_send(
 
 enum directlink_channel_state directlink_channel_state(
     const struct directlink_channel *ch);
+
+/* Immediately revoke direct-link consent on an existing channel: halts punch
+ * probing, closes the gamelink session, wipes keys and transitions any active
+ * channel to DIRECTLINK_CHANNEL_FALLBACK. */
+void directlink_channel_revoke(struct directlink_channel *ch);
+
+/* Re-evaluate policy/consent on an existing channel. If onion-only is active
+ * or policy refuses `peer`, revokes the channel immediately and returns false. */
+bool directlink_channel_enforce_policy(
+    struct directlink_channel *ch, const struct directlink_policy *policy,
+    const struct directlink_peer *peer);
 
 /* Zeroize the keys and refuse everything afterwards. Safe to repeat. */
 void directlink_channel_close(struct directlink_channel *ch);

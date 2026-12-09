@@ -36,6 +36,7 @@ enum directlink_setting {
 
 struct directlink_policy {
     enum directlink_setting scope_setting[DIRECTLINK_SCOPE_COUNT];
+    bool onion_only;
 };
 
 /* Facts about one peer, taken from the authenticated paired session by the
@@ -52,7 +53,8 @@ enum directlink_refusal {
     DIRECTLINK_REFUSE_JOIN_IN_PROGRESS,
     DIRECTLINK_REFUSE_NOT_PAIRED,
     DIRECTLINK_REFUSE_SCOPE_OFF,
-    DIRECTLINK_REFUSE_INVALID
+    DIRECTLINK_REFUSE_INVALID,
+    DIRECTLINK_REFUSE_ONION_ONLY
 };
 
 const char *directlink_refusal_label(enum directlink_refusal refusal);
