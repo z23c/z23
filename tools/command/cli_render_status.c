@@ -1027,7 +1027,8 @@ size_t zcl_cli_render_chain_tip(const struct json_value *root,
 
 /* The shape-keyed success-card chain behind render_card() in
  * cli_render.c: supply, chain tip, sync status, validation status,
- * blockers — first matching schema wins, 0 when none does. */
+ * blockers, wallet balance, wallet status - first matching schema
+ * wins, 0 when none does. */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap)
@@ -1041,6 +1042,10 @@ size_t zcl_cli_render_core_card(const struct json_value *root,
         n = zcl_cli_render_validation_status(root, env, out, cap);
     if (n == 0)
         n = zcl_cli_render_blockers(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_wallet_balance(root, env, out, cap);
+    if (n == 0)
+        n = zcl_cli_render_wallet_status(root, env, out, cap);
     return n;
 }
 

@@ -2109,6 +2109,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
       *failures += test_cli_render_work(); }
     { extern int test_cli_render_fleet(void);
       *failures += test_cli_render_fleet(); }
+    { extern int test_cli_render_wallet(void);
+      *failures += test_cli_render_wallet(); }
     *failures += test_service_state();
     *failures += test_service_state_driver();
     *failures += test_clock();

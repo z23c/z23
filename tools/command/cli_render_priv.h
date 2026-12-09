@@ -77,11 +77,39 @@ size_t zcl_cli_render_chain_tip(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);
 
+/* Render the zcl.wallet_balance.v1 wallet balance card (`z23 core
+ * wallet balance`) for a human terminal: bold headline with the total,
+ * the transparent / private / encumbered amount rows (encumbered only
+ * while it carries value), the wallet sync line and, only when the two
+ * transparent sources explicitly disagree, the warning row, then the
+ * one next command. Machine telemetry (transparent_source internals,
+ * _page descriptors) never appears. Returns bytes written
+ * (NUL-terminated, < cap), or 0 when the document is not a balance
+ * report, output is for a machine, or the buffer is short - the caller
+ * then prints the canonical JSON. */
+size_t zcl_cli_render_wallet_balance(const struct json_value *root,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap);
+
+/* Render the zcl.wallet_status.v1 wallet status card (`z23 core wallet
+ * status`) for a human terminal: one bold headline that never says
+ * ready while persistence reports corruption, damage or a mismatch,
+ * the balance row with its non-zero unconfirmed and immature tails, the
+ * honest shielded witness row, the storage health row naming exactly
+ * the reported damage, the scan and fee rows, then the one next
+ * command. Machine telemetry (raw unix timestamps, _page descriptors)
+ * never appears. Returns bytes written (NUL-terminated, < cap), or 0
+ * when the document is not a status report, output is for a machine,
+ * or the buffer is short - the caller then prints the canonical JSON. */
+size_t zcl_cli_render_wallet_status(const struct json_value *root,
+                                    const struct zcl_cli_render_env *env,
+                                    char *out, size_t cap);
+
 /* The shape-keyed success-card chain behind render_card() in
  * cli_render.c: supply, chain tip, sync status, validation status,
- * blockers — first matching schema wins. Returns the winner's bytes, or
- * 0 when no shape matches (machine output, wrong schema or a short
- * buffer). */
+ * blockers, wallet balance, wallet status - first matching schema
+ * wins. Returns the winner's bytes, or 0 when no shape matches
+ * (machine output, wrong schema or a short buffer). */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);
