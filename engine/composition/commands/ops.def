@@ -625,6 +625,77 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_status)
+ZCL_COMMAND_READY_READ(
+    "ops.mesh.ping", "ops.mesh", "mesh.ping",
+    "Ping a paired machine over the encrypted Noise mesh",
+    "Opens an authenticated ping stream over the established Noise session "
+    "to the peer identified by alias, overlay IPv4/IPv6, or pairing id, "
+    "measures round-trip latency with a random nonce, and returns the "
+    "responder's deterministic overlay addresses and clock timestamp.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,ping,rtt,latency,overlay,vpn,noise",
+    "zcl.ops_mesh_ping.input.v1", "zcl.mesh.ping.v1",
+    "peer,timeout_ms", "peer",
+    "z23 mesh ping --peer=alpha.z23",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_ping)
+ZCL_COMMAND_BRANCH("ops.mesh.vpn", "ops.mesh", "Mesh VPN overlay",
+                   ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.vpn.up", "ops.mesh.vpn", "mesh.up,mesh.vpn.up",
+    "Start the zero-privilege loopback SOCKS5 overlay proxy and optional TUN",
+    "Binds a loopback-only SOCKS5 proxy on 127.0.0.1 for paired overlay "
+    "peers (100.64.0.0/10, fd7a:23::/32, or <alias>.z23) with zero root "
+    "privileges. When --tun=true is requested on Linux, attempts /dev/net/tun "
+    "and degrades gracefully to socks5_only if unprivileged.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,vpn,up,socks5,tun,overlay,proxy",
+    "zcl.ops_mesh_vpn_up.input.v1", "zcl.mesh.vpn.status.v1",
+    "socks5_port,tun,ifname", "",
+    "z23 mesh up [--socks5_port=0] [--tun=false]",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_ops_mesh_vpn_up)
+ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.vpn.down", "ops.mesh.vpn", "mesh.down,mesh.vpn.down",
+    "Stop the Mesh VPN loopback SOCKS5 proxy and close TUN",
+    "Closes the loopback SOCKS5 overlay listener and any open Linux TUN "
+    "device cleanly without interrupting paired Noise sessions.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,vpn,down,socks5,tun,overlay",
+    "zcl.command.empty_input.v1", "zcl.mesh.vpn.status.v1",
+    "", "", "z23 mesh down",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_ops_mesh_vpn_down)
+ZCL_COMMAND_READY_READ(
+    "ops.mesh.vpn.status", "ops.mesh.vpn", "mesh.vpn,mesh.vpn.status,mesh.status",
+    "Inspect Mesh VPN overlay status, local IPs, and paired peers",
+    "Reports this node's deterministic overlay IPv4/IPv6 addresses, the "
+    "paired peer overlay table and aliases, the loopback SOCKS5 listener "
+    "address, TUN mode (active, socks5_only, or off), and packet counters.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,vpn,status,overlay,socks5,tun,peers",
+    "zcl.command.empty_input.v1", "zcl.mesh.vpn.status.v1",
+    "", "", "z23 mesh vpn",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_vpn_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.terminal", "ops.mesh", "shell",
     "Open a restricted terminal on a paired machine",

@@ -1,0 +1,346 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * purpose: Focused unit and loopback tests for PCN Wave 2B Mesh VPN:
+ *   1. Pure CAP_NONE IPv4/IPv6 overlay packet validation & outbound routing.
+ *   2. RFC 1928 SOCKS5 codec + loopback 127.0.0.1:0 proxy (mesh_vpn_socks5_cases).
+ *   3. Loopback authenticated "ping" mesh_stream round-trip.
+ *   4. Loopback authenticated "ip" mesh_stream L3 forwarding, spoofed-src
+ *      drop, and graceful unprivileged TUN fallback (socks5_only).
+ */
+
+#include "test/test_core.h"
+
+#include "config/boot_internal.h"
+#include "config/mesh_ping.h"
+#include "config/mesh_stream.h"
+#include "config/mesh_tun.h"
+#include "config/runtime.h"
+#include "test/mesh_stream_fixture.h"
+#include "test/mesh_stream_loopback.h"
+#include "test/mesh_term_fixture.h"
+
+#include "chain/chainparams.h"
+#include "models/mesh_pairing.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
+#include "services/mesh_overlay_addr.h"
+#include "services/mesh_overlay_packet.h"
+#include "util/sync.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VPN_TEST_PAIRED_AT INT64_C(1)
+#define VPN_TEST_EXPIRES INT64_C(4102444800)
+
+int mesh_vpn_socks5_cases(void);
+
+static size_t build_ipv4_pkt(uint8_t *out, const uint8_t src[4],
+                             const uint8_t dst[4], uint16_t payload_len)
+{
+    uint16_t total = (uint16_t)(20u + payload_len);
+    memset(out, 0, total);
+    out[0] = 0x45u;
+    out[2] = (uint8_t)(total >> 8);
+    out[3] = (uint8_t)(total & 0xffu);
+    out[8] = 64u;
+    out[9] = 17u;
+    memcpy(out + 12, src, 4);
+    memcpy(out + 16, dst, 4);
+    for (uint16_t i = 0; i < payload_len; i++)
+        out[20u + i] = (uint8_t)(0xa0u + (i & 0x1fu));
+    return total;
+}
+
+static size_t build_ipv6_pkt(uint8_t *out, const uint8_t src[16],
+                             const uint8_t dst[16], uint16_t payload_len)
+{
+    size_t total = 40u + (size_t)payload_len;
+    memset(out, 0, total);
+    out[0] = 0x60u;
+    out[4] = (uint8_t)(payload_len >> 8);
+    out[5] = (uint8_t)(payload_len & 0xffu);
+    out[6] = 17u;
+    out[7] = 64u;
+    memcpy(out + 8, src, 16);
+    memcpy(out + 24, dst, 16);
+    for (uint16_t i = 0; i < payload_len; i++)
+        out[40u + i] = (uint8_t)(0x50u + (i & 0x1fu));
+    return total;
+}
+
+static int run_packet_tests(void)
+{
+    int failures = 0;
+    uint8_t k_local[32], k_alpha[32], k_beta[32];
+    uint8_t id_alpha[32];
+    memset(k_local, 0x11, 32);
+    memset(k_alpha, 0x22, 32);
+    memset(k_beta, 0x33, 32);
+    memset(id_alpha, 0xa1, 32);
+
+    struct mesh_overlay_ip ip_local, ip_alpha, ip_beta;
+    struct mesh_overlay_table table;
+    mesh_overlay_table_init(&table);
+
+    TEST("mesh vpn packet: IPv4/IPv6 inbound validation and outbound routing") {
+        ASSERT(mesh_overlay_derive_ip(k_local, &ip_local));
+        ASSERT(mesh_overlay_derive_ip(k_alpha, &ip_alpha));
+        ASSERT(mesh_overlay_derive_ip(k_beta, &ip_beta));
+        ASSERT(mesh_overlay_table_add(&table, id_alpha, k_alpha, "alpha").ok);
+
+        uint8_t v4[64], v6[96];
+        size_t v4_len = build_ipv4_pkt(v4, ip_alpha.ipv4, ip_local.ipv4, 16);
+        size_t v6_len = build_ipv6_pkt(v6, ip_alpha.ipv6, ip_local.ipv6, 24);
+        struct mesh_overlay_packet_meta meta;
+
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(
+                      v4, v4_len, &ip_alpha, &ip_local, &meta),
+                  MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(meta.version, MESH_OVERLAY_IP_V4);
+        ASSERT_EQ(meta.total_len, (uint16_t)v4_len);
+
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(
+                      v6, v6_len, &ip_alpha, &ip_local, &meta),
+                  MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(meta.version, MESH_OVERLAY_IP_V6);
+        ASSERT_EQ(meta.total_len, (uint16_t)v6_len);
+
+        size_t spoof_len = build_ipv4_pkt(v4, ip_beta.ipv4, ip_local.ipv4, 8);
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(
+                      v4, spoof_len, &ip_alpha, &ip_local, &meta),
+                  MESH_OVERLAY_PKT_ERR_SRC_SPOOFED);
+        size_t spoof6 = build_ipv6_pkt(v6, ip_beta.ipv6, ip_local.ipv6, 8);
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(
+                      v6, spoof6, &ip_alpha, &ip_local, &meta),
+                  MESH_OVERLAY_PKT_ERR_SRC_SPOOFED);
+
+        const uint8_t pub_v4[4] = {8, 8, 8, 8};
+        const struct mesh_overlay_entry *peer = NULL;
+        size_t bad_dst = build_ipv4_pkt(v4, ip_local.ipv4, pub_v4, 8);
+        ASSERT_EQ(mesh_overlay_packet_route_outbound(
+                      v4, bad_dst, &ip_local, &table, &peer, &meta),
+                  MESH_OVERLAY_PKT_ERR_NON_OVERLAY_DST);
+        ASSERT(peer == NULL);
+
+        size_t unpair_dst = build_ipv4_pkt(v4, ip_local.ipv4, ip_beta.ipv4, 8);
+        ASSERT_EQ(mesh_overlay_packet_route_outbound(
+                      v4, unpair_dst, &ip_local, &table, &peer, &meta),
+                  MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED);
+        ASSERT(peer == NULL);
+
+        size_t ok_out = build_ipv4_pkt(v4, ip_local.ipv4, ip_alpha.ipv4, 12);
+        ASSERT_EQ(mesh_overlay_packet_route_outbound(
+                      v4, ok_out, &ip_local, &table, &peer, &meta),
+                  MESH_OVERLAY_PKT_OK);
+        ASSERT(peer != NULL);
+        ASSERT(memcmp(peer->noise_pubkey, k_alpha, 32) == 0);
+
+        ASSERT_EQ(mesh_overlay_packet_parse(v4, 12, &meta),
+                  MESH_OVERLAY_PKT_ERR_TRUNCATED);
+        uint8_t huge[MESH_OVERLAY_MTU + 1u];
+        memset(huge, 0x45, sizeof(huge));
+        ASSERT_EQ(mesh_overlay_packet_parse(huge, sizeof(huge), &meta),
+                  MESH_OVERLAY_PKT_ERR_TOO_LARGE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct tun_sink_capture {
+    size_t count;
+    size_t last_len;
+    uint8_t last_pkt[MESH_OVERLAY_MTU];
+};
+
+static void tun_test_sink(const uint8_t peer_static[32], const uint8_t *pkt,
+                          size_t len, void *ctx)
+{
+    (void)peer_static;
+    struct tun_sink_capture *cap = ctx;
+    cap->count++;
+    cap->last_len = len <= sizeof(cap->last_pkt) ? len : sizeof(cap->last_pkt);
+    memcpy(cap->last_pkt, pkt, cap->last_len);
+}
+
+static bool find_ip_stream_id(struct mesh_stream *st, void *ctx)
+{
+    if (!st->ended && !st->local_initiator) {
+        *(uint64_t *)ctx = st->id;
+        return false;
+    }
+    return true;
+}
+
+static int run_stream_vpn_tests(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "loopback");
+    struct mesh_term_fixture f;
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *a = NULL, *b = NULL, *nodes[2];
+    struct send_segment *a_queue = NULL, *b_queue = NULL;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    memset(&nm, 0, sizeof(nm));
+    memset(&mp, 0, sizeof(mp));
+    memset(&svc, 0, sizeof(svc));
+    memset(&dbsvc, 0, sizeof(dbsvc));
+    memset(&runtime, 0, sizeof(runtime));
+
+    TEST("mesh vpn stream: ping round-trip, ip forwarding, spoof drop, tun "
+         "fallback") {
+        ASSERT(mesh_term_fixture_open(&f, dir));
+        ASSERT(mesh_term_pair_row(
+            &f, &f.term_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+
+        zcl_mutex_init(&nm.cs_nodes);
+        zcl_mutex_init(&nm.cs_last_node_id);
+        memcpy(nm.identity_pub, f.resp_noise_pub, 32);
+        struct net_address addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.svc.port = 18033;
+        a = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "vpn-a", false);
+        b = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "vpn-b", true);
+        ASSERT(a && b);
+        a->transport = f.term_peer.ini;
+        b->transport = f.res_term;
+        a->state = PEER_HANDSHAKE_COMPLETE;
+        b->state = PEER_HANDSHAKE_COMPLETE;
+        nodes[0] = a;
+        nodes[1] = b;
+        nm.nodes = nodes;
+        nm.num_nodes = 2;
+        a_queue = mesh_loop_sentinel(a);
+        b_queue = mesh_loop_sentinel(b);
+        ASSERT(a_queue && b_queue);
+
+        mp.net_mgr = &nm;
+        mp.params = chain_params_get();
+        svc.msg_processor = &mp;
+        dbsvc.node_db = &f.ndb;
+        dbsvc.started = true;
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        mesh_stream_test_bind(&svc);
+        mesh_stream_test_reset();
+        mesh_ping_test_bind(&svc);
+        mesh_ping_test_reset();
+        mesh_tun_test_bind(&svc);
+        mesh_tun_test_reset();
+
+        /* 1. Loopback "ping" stream round-trip. */
+        uint32_t token = 0;
+        enum mesh_stream_refusal refusal = MESH_STREAM_OK;
+        ASSERT(mesh_ping_start(f.resp_noise_pub, &token, &refusal));
+        ASSERT_EQ(mesh_loop_pump(a, a_queue, f.res_term, &mp, b), (size_t)1);
+        ASSERT(mesh_loop_pump(b, b_queue, f.term_peer.ini, &mp, a) >= 1u);
+        struct mesh_ping_result ping;
+        ASSERT(mesh_ping_take_result(token, &ping));
+        ASSERT(ping.ok);
+        ASSERT(ping.rtt_us >= 0);
+        ASSERT(ping.responder_unix_ms > 0);
+        struct mesh_overlay_ip expected_resp;
+        ASSERT(mesh_overlay_derive_ip(f.resp_noise_pub, &expected_resp));
+        ASSERT(memcmp(ping.responder_ip.ipv4, expected_resp.ipv4, 4) == 0);
+        ASSERT(memcmp(ping.responder_ip.ipv6, expected_resp.ipv6, 16) == 0);
+        ASSERT_EQ(mesh_ping_handled_total(), UINT64_C(1));
+
+        /* 2. Loopback "ip" stream L3 forwarding + anti-spoof drop. */
+        struct tun_sink_capture cap;
+        memset(&cap, 0, sizeof(cap));
+        mesh_tun_set_inbound_sink(tun_test_sink, &cap);
+        struct mesh_overlay_ip ip_peer;
+        ASSERT(mesh_overlay_derive_ip(f.term_peer.noise_pub, &ip_peer));
+
+        struct mesh_overlay_table tbl;
+        mesh_overlay_table_init(&tbl);
+        uint8_t resp_pid[32];
+        memset(resp_pid, 0x55, 32);
+        ASSERT(mesh_overlay_table_add(&tbl, resp_pid, f.resp_noise_pub,
+                                      "resp").ok);
+
+        uint8_t pkt_v4[64];
+        size_t pkt_len =
+            build_ipv4_pkt(pkt_v4, ip_peer.ipv4, expected_resp.ipv4, 20);
+        mesh_tun_test_set_local_pubkey(f.term_peer.noise_pub);
+        ASSERT_EQ(mesh_tun_send_packet(pkt_v4, pkt_len, &tbl),
+                  MESH_OVERLAY_PKT_OK);
+        mesh_tun_test_set_local_pubkey(f.resp_noise_pub);
+        ASSERT(mesh_loop_pump(a, a_queue, f.res_term, &mp, b) >= 2u);
+        ASSERT_EQ(cap.count, (size_t)1);
+        ASSERT_EQ(cap.last_len, pkt_len);
+        ASSERT(memcmp(cap.last_pkt, pkt_v4, pkt_len) == 0);
+
+        uint8_t spoof_key[32];
+        memset(spoof_key, 0x77, 32);
+        struct mesh_overlay_ip ip_spoof;
+        ASSERT(mesh_overlay_derive_ip(spoof_key, &ip_spoof));
+        uint8_t spoof_pkt[64], framed[66], wire[MESH_LOOP_WIRE_MAX];
+        size_t sp_len =
+            build_ipv4_pkt(spoof_pkt, ip_spoof.ipv4, expected_resp.ipv4, 10);
+        framed[0] = (uint8_t)(sp_len >> 8);
+        framed[1] = (uint8_t)(sp_len & 0xffu);
+        memcpy(framed + 2, spoof_pkt, sp_len);
+        uint64_t ip_sid = UINT64_MAX;
+        mesh_stream_visit(MESH_TUN_SERVICE_NAME, find_ip_stream_id, &ip_sid);
+        ASSERT(ip_sid != UINT64_MAX);
+        size_t flen = mesh_stream_test_data_frame(ip_sid, framed, 2u + sp_len,
+                                                  wire, sizeof(wire));
+        ASSERT(flen > 0);
+        ASSERT(mesh_stream_frame(&mp, b, wire, flen, NULL));
+        ASSERT_EQ(cap.count, (size_t)1);
+
+        struct mesh_tun_stats tstats;
+        mesh_tun_get_stats(&tstats);
+        ASSERT_EQ(tstats.inbound_ok, UINT64_C(1));
+        ASSERT_EQ(tstats.inbound_refused, UINT64_C(1));
+        ASSERT_EQ(tstats.spoofed_refused, UINT64_C(1));
+
+        /* 3. Graceful unprivileged TUN fallback -> socks5_only. */
+        char actual[MESH_TUN_IFNAME_MAX], reason[MESH_TUN_REASON_MAX];
+        enum mesh_tun_mode mode = mesh_tun_test_open_path(
+            "/nonexistent/z23/net/tun", "z23tun0", actual, sizeof(actual),
+            reason, sizeof(reason));
+        ASSERT_EQ(mode, MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_STR_EQ(mesh_tun_mode_string(mode), "socks5_only");
+        ASSERT_STR_EQ(actual, "");
+        ASSERT(reason[0] != '\0');
+
+        mesh_tun_test_reset();
+        mesh_tun_test_bind(NULL);
+        mesh_ping_test_reset();
+        mesh_ping_test_bind(NULL);
+        mesh_stream_test_reset();
+        mesh_stream_test_bind(NULL);
+        app_runtime_set_current(NULL);
+        mesh_loop_free_queue(a, a_queue);
+        mesh_loop_free_queue(b, b_queue);
+        free(a_queue);
+        free(b_queue);
+        p2p_node_release(a);
+        p2p_node_release(b);
+        zcl_mutex_destroy(&nm.cs_nodes);
+        zcl_mutex_destroy(&nm.cs_last_node_id);
+        mesh_term_fixture_close(&f);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+int test_mesh_vpn(void)
+{
+    int failures = 0;
+    failures += run_packet_tests();
+    failures += mesh_vpn_socks5_cases();
+    failures += run_stream_vpn_tests();
+    printf("=== mesh_vpn: %d failures ===\n", failures);
+    return failures;
+}

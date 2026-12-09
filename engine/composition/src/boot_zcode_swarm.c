@@ -18,6 +18,7 @@
 #include "config/boot_fleet_ledger.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tunnel.h"
+#include "config/mesh_vpn.h"
 #include "config/runtime.h"
 #include "config/boot_zcode_async_proof.h"
 #include "config/boot_zcode_work_perf.h"
@@ -1425,7 +1426,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
     mesh_stream_wire(svc);
     boot_mesh_drop_wire(svc);
     boot_mesh_terminal_wire(svc);
-    mesh_tunnel_wire(svc);
+    mesh_tunnel_wire(svc); mesh_vpn_wire(svc);
     boot_mesh_game_wire(svc);
     boot_fleet_ledger_wire(svc);
     boot_fleet_board_fleet_wire(svc);
@@ -1468,7 +1469,7 @@ void boot_zcode_swarm_shutdown(void)
     boot_fleet_ledger_shutdown();
     boot_fleet_board_fleet_shutdown();
     boot_mesh_terminal_shutdown();
-    mesh_tunnel_shutdown();
+    mesh_vpn_shutdown(); mesh_tunnel_shutdown();
     boot_mesh_drop_shutdown();
     mesh_stream_shutdown();
     boot_zcode_swarm_lock();

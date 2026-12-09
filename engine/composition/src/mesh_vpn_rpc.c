@@ -1,0 +1,226 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * purpose: Node-side RPC adapters for Mesh VPN overlay: mesh_ping,
+ * mesh_vpn_up, mesh_vpn_down, and mesh_vpn_status.
+ */
+
+#include "config/mesh_vpn.h"
+#include "config/mesh_ping.h"
+#include "boot_rpc_json_helpers.h"
+
+#include "base/hex.h"
+#include "json/json.h"
+#include "rpc/server.h"
+#include "services/mesh_overlay_addr.h"
+#include "util/log_macros.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static void vpn_push_status_json(struct json_value *out,
+                                 const struct mesh_vpn_status *st,
+                                 const struct mesh_overlay_table *table)
+{
+    char v4[16] = "", v6[40] = "", listen_addr[32] = "";
+    if (st->has_local_ip) {
+        (void)mesh_overlay_format_ipv4(st->local_ip.ipv4, v4, sizeof(v4));
+        (void)mesh_overlay_format_ipv6(st->local_ip.ipv6, v6, sizeof(v6));
+    }
+    if (st->socks5.running) {
+        (void)snprintf(listen_addr, sizeof(listen_addr), "127.0.0.1:%u",
+                       (unsigned)st->socks5.bound_port);
+    }
+    json_push_kv_str(out, "local_ipv4", v4);
+    json_push_kv_str(out, "local_ipv6", v6);
+    json_push_kv_bool(out, "socks5_running", st->socks5.running);
+    json_push_kv_str(out, "socks5_listen", listen_addr);
+    json_push_kv_int(out, "socks5_port", (int64_t)st->socks5.bound_port);
+    json_push_kv_str(out, "tun_state", mesh_tun_mode_string(st->tun.mode));
+    json_push_kv_str(out, "tun_ifname", st->tun.ifname);
+    json_push_kv_str(out, "tun_reason", st->tun.reason);
+    json_push_kv_int(out, "socks5_accepted", (int64_t)st->socks5.accepted_total);
+    json_push_kv_int(out, "socks5_connected",
+                     (int64_t)st->socks5.connected_total);
+    json_push_kv_int(out, "socks5_refused", (int64_t)st->socks5.refused_total);
+    json_push_kv_int(out, "tun_in_ok", (int64_t)st->tun.inbound_ok);
+    json_push_kv_int(out, "tun_in_refused", (int64_t)st->tun.inbound_refused);
+    json_push_kv_int(out, "tun_spoofed_refused",
+                     (int64_t)st->tun.spoofed_refused);
+    json_push_kv_int(out, "tun_out_ok", (int64_t)st->tun.outbound_ok);
+    json_push_kv_int(out, "tun_out_refused", (int64_t)st->tun.outbound_refused);
+    json_push_kv_int(out, "ping_handled", (int64_t)st->ping_handled);
+
+    struct json_value peers;
+    json_init(&peers);
+    json_set_array(&peers);
+    if (table) {
+        for (size_t i = 0; i < table->count; i++) {
+            const struct mesh_overlay_entry *e = &table->entries[i];
+            char pid_hex[65], pv4[16], pv6[40];
+            zcl_hex_encode(e->pairing_id, 32, pid_hex);
+            (void)mesh_overlay_format_ipv4(e->ip.ipv4, pv4, sizeof(pv4));
+            (void)mesh_overlay_format_ipv6(e->ip.ipv6, pv6, sizeof(pv6));
+            struct json_value row;
+            json_init(&row);
+            json_set_object(&row);
+            json_push_kv_str(&row, "pairing_id", pid_hex);
+            json_push_kv_str(&row, "alias", e->alias);
+            json_push_kv_str(&row, "ipv4", pv4);
+            json_push_kv_str(&row, "ipv6", pv6);
+            json_push_back(&peers, &row);
+            json_free(&row);
+        }
+    }
+    json_push_kv(out, "peers", &peers);
+    json_free(&peers);
+}
+
+static bool rpc_mesh_ping(const struct json_value *params, bool help,
+                          struct json_value *result)
+{
+    if (help) {
+        json_set_str(result,
+                     "mesh_ping {\"peer\":\"<alias|ip|pairing_id>\","
+                     "\"timeout_ms\":5000}");
+        return true;
+    }
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *query = boot_rpc_input_str(in, "peer");
+    const struct json_value *tval = in ? json_get(in, "timeout_ms") : NULL;
+    uint32_t timeout_ms = MESH_PING_DEFAULT_TIMEOUT_MS;
+    if (tval && tval->type == JSON_INT) {
+        int64_t raw = json_get_int(tval);
+        if (raw > 0 && raw <= 60000)
+            timeout_ms = (uint32_t)raw;
+    }
+    if (!query || !query[0]) {
+        json_set_object(result);
+        json_push_kv_bool(result, "ok", false);
+        json_push_kv_str(result, "refusal", "missing_peer");
+        return true;
+    }
+    struct mesh_overlay_table table;
+    mesh_vpn_load_overlay_table(&table);
+    bool ambiguous = false;
+    const struct mesh_overlay_entry *peer =
+        mesh_overlay_resolve(&table, query, &ambiguous);
+    if (!peer) {
+        json_set_object(result);
+        json_push_kv_bool(result, "ok", false);
+        json_push_kv_str(result, "refusal",
+                         ambiguous ? "peer_ambiguous" : "peer_not_found");
+        return true;
+    }
+    struct mesh_ping_result ping;
+    bool ok = mesh_ping_peer(peer->noise_pubkey, &ping, timeout_ms);
+    json_set_object(result);
+    json_push_kv_bool(result, "ok", ok);
+    char pid_hex[65], v4[16], v6[40], nonce_hex[17];
+    zcl_hex_encode(peer->pairing_id, 32, pid_hex);
+    zcl_hex_encode(ping.nonce, 8, nonce_hex);
+    json_push_kv_str(result, "pairing_id", pid_hex);
+    json_push_kv_str(result, "alias", peer->alias);
+    if (!ok) {
+        json_push_kv_str(result, "refusal",
+                         ping.timed_out
+                             ? "ping_timeout"
+                             : mesh_stream_refusal_string(ping.refusal));
+        return true;
+    }
+    (void)mesh_overlay_format_ipv4(ping.responder_ip.ipv4, v4, sizeof(v4));
+    (void)mesh_overlay_format_ipv6(ping.responder_ip.ipv6, v6, sizeof(v6));
+    json_push_kv_str(result, "ipv4", v4);
+    json_push_kv_str(result, "ipv6", v6);
+    json_push_kv_int(result, "rtt_us", ping.rtt_us);
+    json_push_kv_int(result, "rtt_ms", ping.rtt_us / 1000);
+    json_push_kv_int(result, "responder_unix_ms", ping.responder_unix_ms);
+    json_push_kv_str(result, "nonce", nonce_hex);
+    return true;
+}
+
+static bool rpc_mesh_vpn_up(const struct json_value *params, bool help,
+                            struct json_value *result)
+{
+    if (help) {
+        json_set_str(result,
+                     "mesh_vpn_up {\"socks5_port\":0,\"tun\":false,"
+                     "\"ifname\":\"z23tun0\"}");
+        return true;
+    }
+    const struct json_value *in = boot_rpc_input_obj(params);
+    uint16_t port = 0;
+    const struct json_value *pval = in ? json_get(in, "socks5_port") : NULL;
+    if (pval && pval->type == JSON_INT) {
+        int64_t raw = json_get_int(pval);
+        if (raw < 0 || raw > 65535) {
+            json_set_object(result);
+            json_push_kv_bool(result, "ok", false);
+            json_push_kv_str(result, "refusal", "invalid_socks5_port");
+            return true;
+        }
+        port = (uint16_t)raw;
+    }
+    const struct json_value *tval = in ? json_get(in, "tun") : NULL;
+    bool want_tun = (tval && tval->type == JSON_BOOL && json_get_bool(tval));
+    const char *ifname = boot_rpc_input_str(in, "ifname");
+    struct mesh_vpn_status st;
+    bool ok = mesh_vpn_up(port, want_tun, ifname, &st);
+    struct mesh_overlay_table table;
+    mesh_vpn_load_overlay_table(&table);
+    json_set_object(result);
+    json_push_kv_bool(result, "ok", ok);
+    if (!ok)
+        json_push_kv_str(result, "refusal", "socks5_bind_failed");
+    vpn_push_status_json(result, &st, &table);
+    return true;
+}
+
+static bool rpc_mesh_vpn_state_op(bool help, const char *usage, bool stop_vpn,
+                                  struct json_value *result)
+{
+    if (help) {
+        json_set_str(result, usage);
+        return true;
+    }
+    struct mesh_vpn_status st;
+    if (stop_vpn)
+        mesh_vpn_down(&st);
+    else
+        mesh_vpn_status(&st);
+    struct mesh_overlay_table table;
+    mesh_vpn_load_overlay_table(&table);
+    json_set_object(result);
+    json_push_kv_bool(result, "ok", true);
+    vpn_push_status_json(result, &st, &table);
+    return true;
+}
+
+static bool rpc_mesh_vpn_down(const struct json_value *params, bool help,
+                              struct json_value *result)
+{
+    (void)params;
+    return rpc_mesh_vpn_state_op(help, "mesh_vpn_down {}", true, result);
+}
+
+static bool rpc_mesh_vpn_status(const struct json_value *params, bool help,
+                                struct json_value *result)
+{
+    (void)params;
+    return rpc_mesh_vpn_state_op(help, "mesh_vpn_status {}", false, result);
+}
+
+void mesh_vpn_register_rpc(struct rpc_table *table)
+{
+    if (!table) {
+        LOG_ERROR("net.mesh_vpn", "RPC registration requires rpc_table");
+        return;
+    }
+    const struct rpc_command commands[] = {
+        {"mesh", "mesh_ping", rpc_mesh_ping, true},
+        {"mesh", "mesh_vpn_up", rpc_mesh_vpn_up, true},
+        {"mesh", "mesh_vpn_down", rpc_mesh_vpn_down, true},
+        {"mesh", "mesh_vpn_status", rpc_mesh_vpn_status, true},
+    };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++)
+        rpc_table_must_append(table, &commands[i]);
+}

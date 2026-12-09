@@ -46,6 +46,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform/socket_compat.h"
+
 struct boot_svc_ctx;
 struct rpc_table;
 
@@ -199,6 +201,17 @@ enum mesh_tunnel_refusal mesh_tunnel_allow(const char *peer_pairing_id,
 bool mesh_tunnel_deny(const char *peer_pairing_id, uint16_t port);
 size_t mesh_tunnel_allow_list(struct mesh_tunnel_allow_row *out, size_t cap,
                               size_t *total);
+
+/* Attach an already-accepted loopback client socket (e.g. from the SOCKS5
+ * overlay proxy) to a new "tcp" mesh_stream toward peer_static:remote_port.
+ * Optional local prefix bytes (at most 32 B, e.g. SOCKS5 reply) are flushed
+ * to sock before any peer stream payload without touching stream credit.
+ * On MESH_TUNNEL_OK, the tunnel takes ownership of sock. On any refusal,
+ * sock remains open for the caller to send a protocol error and close. */
+enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
+    const uint8_t peer_static[32], uint16_t remote_port,
+    platform_socket_t sock, const uint8_t *prefix, size_t prefix_len,
+    uint64_t *stream_id_out);
 
 /* Records the composition context, loads the allow table, registers the
  * stream service, and starts the listener tick. Shutdown closes every

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tun.c", CAP_NONE, "Authenticated ip mesh_stream service with fail-closed anti-spoof validation and outbound overlay routing")

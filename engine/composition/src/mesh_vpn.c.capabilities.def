@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_vpn.c", CAP_FS_READ, "Mesh VPN overlay coordinator: reads <datadir>/mesh_names and delegates loopback SOCKS5 proxy, TUN device, and ping stream lifecycle")

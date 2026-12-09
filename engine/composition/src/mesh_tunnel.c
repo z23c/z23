@@ -95,8 +95,11 @@ struct mesh_tunnel_session {
     int64_t next_pairing_check_unix; /* acceptor: next pairing re-read */
     uint32_t pending_len;
     uint32_t pending_off;
+    uint32_t prefix_len;
+    uint32_t prefix_off;
     uint64_t bytes_to_peer;
     uint64_t bytes_from_peer;
+    uint8_t prefix[32];
     uint8_t pending[MESH_TUNNEL_CHUNK];
     int64_t last_byte_unix; /* wall time of the last byte either way */
 };
@@ -462,9 +465,33 @@ static bool tunnel_retry_later(void)
 /* Move what the peer sent into the socket, and grant credit back ONLY for
  * bytes that actually left. A socket nobody reads therefore stalls its own
  * tunnel at one chunk and never grows this node's memory. */
+static bool tunnel_flush_prefix(struct mesh_stream *st,
+                                struct mesh_tunnel_session *s)
+{
+    while (s->prefix_off < s->prefix_len) {
+        int n = platform_socket_send_nonblocking(
+            s->sock, s->prefix + s->prefix_off,
+            (size_t)(s->prefix_len - s->prefix_off));
+        if (n > 0) {
+            memory_cleanse(s->prefix + s->prefix_off, (size_t)n);
+            s->prefix_off += (uint32_t)n;
+            continue;
+        }
+        if (n < 0 && tunnel_retry_later())
+            return false;
+        tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        return false;
+    }
+    s->prefix_off = 0;
+    s->prefix_len = 0;
+    return true;
+}
+
 static void tunnel_flush(struct mesh_stream *st,
                          struct mesh_tunnel_session *s)
 {
+    if (!tunnel_flush_prefix(st, s))
+        return;
     while (s->pending_off < s->pending_len) {
         int n = platform_socket_send_nonblocking(
             s->sock, s->pending + s->pending_off,
@@ -1228,6 +1255,44 @@ size_t mesh_tunnel_allow_list(struct mesh_tunnel_allow_row *out, size_t cap,
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────── */
+
+enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
+    const uint8_t peer_static[32], uint16_t remote_port,
+    platform_socket_t sock, const uint8_t *prefix, size_t prefix_len,
+    uint64_t *stream_id_out)
+{
+    if (stream_id_out)
+        *stream_id_out = 0;
+    if (!peer_static || remote_port == 0 || sock == PLATFORM_SOCKET_INVALID ||
+        (prefix_len > 0 && !prefix) || prefix_len > 32u)
+        return MESH_TUNNEL_REFUSED_MALFORMED;
+    struct mesh_tunnel_session *s =
+        zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
+    if (!s)
+        return MESH_TUNNEL_REFUSED_UNAVAILABLE;
+    s->sock = sock;
+    if (prefix_len > 0) {
+        memcpy(s->prefix, prefix, prefix_len);
+        s->prefix_len = (uint32_t)prefix_len;
+    }
+    (void)platform_socket_set_nonblocking(s->sock, true);
+    (void)platform_socket_set_no_delay(s->sock, true);
+    uint8_t header[MESH_TUNNEL_OPEN_BYTES];
+    size_t header_len = tunnel_open_encode(remote_port, header);
+    uint64_t stream_id = 0;
+    enum mesh_stream_refusal r =
+        mesh_stream_open(MESH_TUNNEL_SERVICE_NAME, peer_static,
+                         MESH_TUNNEL_CHUNK, header, header_len, s, &stream_id);
+    if (r != MESH_STREAM_OK) {
+        memory_cleanse(s->prefix, sizeof(s->prefix));
+        free(s);
+        return MESH_TUNNEL_REFUSED_UNAVAILABLE;
+    }
+    atomic_fetch_add(&g_tun_streams_opened, 1);
+    if (stream_id_out)
+        *stream_id_out = stream_id;
+    return MESH_TUNNEL_OK;
+}
 
 void mesh_tunnel_wire(struct boot_svc_ctx *svc)
 {
