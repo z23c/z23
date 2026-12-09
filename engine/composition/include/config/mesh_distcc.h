@@ -35,7 +35,7 @@ struct mesh_distcc_remote_result {
 void mesh_distcc_remote_result_free(struct mesh_distcc_remote_result *res);
 
 /* Register/unregister the "c23cc" mesh stream service (gated by
- * MESH_PAIRING_CAP_TERMINAL_EXEC). */
+ * MESH_PAIRING_CAP_COMPILE). */
 void mesh_distcc_wire(struct boot_svc_ctx *svc);
 void mesh_distcc_shutdown(void);
 

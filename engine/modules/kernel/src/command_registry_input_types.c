@@ -91,7 +91,7 @@ static bool cr_bool_key(const char *key)
         "runner_ok_only",    "dedupe",            "route_only",
         "route-only",        "explain",
         "shielded_only", "observations_only", "vitals",
-        "birthday_at_local_tip", "prepare", "poll", "qr", "drop",
+        "birthday_at_local_tip", "prepare", "poll", "qr", "drop", "compile",
         "audit_blocks",
     };
     return command_registry_key_in_set(key, keys, sizeof(keys) / sizeof(keys[0])) ||

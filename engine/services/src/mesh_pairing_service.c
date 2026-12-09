@@ -180,7 +180,7 @@ static bool mesh_pairing_session_bound(
 static bool mesh_pairing_capability_mask_known(uint64_t capability_mask)
 {
     uint64_t optional = MESH_PAIRING_CAP_TERMINAL_EXEC |
-        MESH_PAIRING_CAP_PRIVATE_OBJECT;
+        MESH_PAIRING_CAP_PRIVATE_OBJECT | MESH_PAIRING_CAP_COMPILE;
     return (capability_mask & MESH_PAIRING_CAP_STATUS_READ) != 0 &&
         (capability_mask & ~(MESH_PAIRING_CAP_STATUS_READ | optional)) == 0;
 }
@@ -698,7 +698,8 @@ static enum mesh_pairing_reason mesh_pairing_authorize_owner(
     uint64_t required_capability, int64_t now)
 {
     if (required_capability != MESH_PAIRING_CAP_STATUS_READ &&
-        required_capability != MESH_PAIRING_CAP_PRIVATE_OBJECT)
+        required_capability != MESH_PAIRING_CAP_PRIVATE_OBJECT &&
+        required_capability != MESH_PAIRING_CAP_COMPILE)
         return MESH_PAIRING_CAPABILITY_UNAVAILABLE;
     if (now < before->paired_at)
         return MESH_PAIRING_WINDOW_INVALID;

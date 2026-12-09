@@ -198,7 +198,8 @@ static bool mesh_pairing_read_options(sqlite3_stmt *st, struct db_mesh_pairing *
         return options == 0;
     if (options < 0 ||
         (options & ~(int64_t)(MESH_PAIRING_CAP_TUNNEL |
-                              MESH_PAIRING_CAP_PRIVATE_OBJECT)) != 0 ||
+                              MESH_PAIRING_CAP_PRIVATE_OBJECT |
+                              MESH_PAIRING_CAP_COMPILE)) != 0 ||
         row->capability_mask != MESH_PAIRING_CAP_STATUS_READ)
         return false;
     row->capability_mask |= (uint64_t)options;
@@ -563,7 +564,8 @@ static bool mesh_pair_invite_read_grant(sqlite3_stmt *st, struct db_mesh_pairing
     int64_t options = AR_COL_INT(st, 2);
     if (options < 0 ||
         (options & ~(int64_t)(MESH_PAIRING_CAP_TUNNEL |
-                              MESH_PAIRING_CAP_PRIVATE_OBJECT)) != 0)
+                              MESH_PAIRING_CAP_PRIVATE_OBJECT |
+                              MESH_PAIRING_CAP_COMPILE)) != 0)
         return false;
     AR_READ_BLOB(st, 0, row->peer_master_pubkey, 32);
     row->capability_mask = MESH_PAIRING_CAP_STATUS_READ | (uint64_t)options;

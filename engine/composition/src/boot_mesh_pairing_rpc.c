@@ -52,12 +52,24 @@ static bool input_capability(const struct json_value *in, const char *key,
 
 static const char *pairing_capability_text(uint64_t mask)
 {
-    bool terminal = (mask & MESH_PAIRING_CAP_TERMINAL_EXEC) != 0;
-    bool drop = (mask & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0;
-    if (terminal && drop) return "status_read+terminal_exec+private_object";
-    if (terminal) return "status_read+terminal_exec";
-    if (drop) return "status_read+private_object";
-    return "status_read";
+    static const char *const names[8] = {
+        "status_read",
+        "status_read+terminal_exec",
+        "status_read+compile",
+        "status_read+terminal_exec+compile",
+        "status_read+private_object",
+        "status_read+terminal_exec+private_object",
+        "status_read+compile+private_object",
+        "status_read+terminal_exec+compile+private_object",
+    };
+    unsigned idx = 0;
+    if ((mask & MESH_PAIRING_CAP_TERMINAL_EXEC) != 0)
+        idx |= 1u;
+    if ((mask & MESH_PAIRING_CAP_COMPILE) != 0)
+        idx |= 2u;
+    if ((mask & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0)
+        idx |= 4u;
+    return names[idx];
 }
 
 /* Redacted owner view of a durable record, identical in shape to the
@@ -243,10 +255,10 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
         json_set_str(result,
                      "mesh_pairing_commit {\"peer\":\"<selector>\","
                      "\"fingerprint\":\"<64 lowercase hex>\",\"days\":7,"
-                     "\"terminal\":true,\"drop\":true} - "
+                     "\"terminal\":true,\"drop\":true,\"compile\":true} - "
                      "fingerprint is the mandatory out-of-band compared "
-                     "value; days defaults to 7 (max 30); terminal and drop "
-                     "are explicit capability opt-ins, never widened later");
+                     "value; days defaults to 7 (max 30); terminal, drop and "
+                     "compile are explicit capability opt-ins, never widened later");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
@@ -276,7 +288,7 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
                   "days must be in [1, 30]; nothing was written");
         return true;
     }
-    bool terminal = false, drop = false;
+    bool terminal = false, drop = false, compile = false;
     if (!input_capability(in, "terminal", &terminal)) {
         boot_rpc_error(result, "INVALID_TERMINAL",
                   "terminal must be a boolean; nothing was written");
@@ -287,10 +299,15 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
                   "drop must be a boolean; nothing was written");
         return true;
     }
+    if (!input_capability(in, "compile", &compile)) {
+        boot_rpc_error(result, "INVALID_COMPILE",
+                  "compile must be a boolean; nothing was written");
+        return true;
+    }
     struct db_mesh_pairing row;
     enum mesh_pairing_reason service_reason = MESH_PAIRING_OK;
     enum boot_mesh_pairing_commit_result committed = boot_mesh_pairing_commit(
-        selector, fingerprint, days, days_given, terminal, drop, &row,
+        selector, fingerprint, days, days_given, terminal, drop, compile, &row,
         &service_reason);
     if (committed != MESH_PAIR_COMMIT_OK) {
         if (committed == MESH_PAIR_COMMIT_SERVICE_REFUSED) {

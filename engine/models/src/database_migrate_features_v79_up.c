@@ -662,31 +662,32 @@ static int db_migrate_owner_pairing(struct node_db *ndb, int *current_ver,
     return db_migrate_additive_sql(ndb, current_ver, floor_ver, applied, 95,
         ddl, "INSERT OR IGNORE INTO schema_migrations(version) VALUES('095')");
 }
-static int db_migrate_owner_drop_capability(struct node_db *ndb,
-    int *current_ver, int *floor_ver, int *applied)
+static int db_migrate_owner_caps_rebuild(struct node_db *ndb,
+    int *current_ver, int *floor_ver, int *applied,
+    int target_ver, const char *cap_set, const char *opt_set)
 {
-    if (*current_ver >= 97) return 0;
+    if (*current_ver >= target_ver) return 0;
     if (!node_db_exec(ndb, "PRAGMA foreign_keys=OFF"))
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
-    /* Rebuild both owner tables around capability_mask IN (1,17,33,49)
-     * (v16 tunnel and v32 drop grants) while carrying the v96
-     * peer_endpoint and owner_capabilities columns through in schema
-     * order, then restore the v96 indexes the DROP TABLE removed with the
-     * old tables. */
-    int result = db_migrate_additive_sql(ndb, current_ver, floor_ver, applied, 97,
-        "CREATE TABLE mesh_pair_invites_v97("
+    /* Rebuild both owner tables around the expanded capability_mask and
+     * owner_capabilities CHECK sets while carrying peer_endpoint and
+     * owner_capabilities through in schema order, then restore the indexes. */
+    char ddl[4096];
+    char stamp[96];
+    int len = snprintf(ddl, sizeof(ddl),
+        "CREATE TABLE mesh_pair_invites_v%d("
         "invite_hash BLOB PRIMARY KEY NOT NULL CHECK(length(invite_hash)=32),"
         "owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),"
-        "capability_mask INTEGER NOT NULL CHECK(capability_mask IN (1,17,33,49)),"
+        "capability_mask INTEGER NOT NULL CHECK(capability_mask IN (%s)),"
         "created_at INTEGER NOT NULL CHECK(created_at>0),"
         "expires_at INTEGER NOT NULL CHECK(expires_at>created_at),"
         "consumed_at INTEGER NOT NULL DEFAULT 0 CHECK(consumed_at>=0),"
         "owner_capabilities INTEGER NOT NULL DEFAULT 0 "
-        "CHECK(owner_capabilities IN (0,16,32,48)));"
-        "INSERT INTO mesh_pair_invites_v97 SELECT * FROM mesh_pair_invites;"
+        "CHECK(owner_capabilities IN (%s)));"
+        "INSERT INTO mesh_pair_invites_v%d SELECT * FROM mesh_pair_invites;"
         "DROP TABLE mesh_pair_invites;"
-        "ALTER TABLE mesh_pair_invites_v97 RENAME TO mesh_pair_invites;"
-        "CREATE TABLE mesh_pairings_v97("
+        "ALTER TABLE mesh_pair_invites_v%d RENAME TO mesh_pair_invites;"
+        "CREATE TABLE mesh_pairings_v%d("
         "pairing_id TEXT PRIMARY KEY CHECK(length(pairing_id)=64),"
         "network_genesis BLOB NOT NULL CHECK(length(network_genesis)=32),"
         "peer_master_pubkey BLOB NOT NULL CHECK(length(peer_master_pubkey)=32),"
@@ -699,24 +700,45 @@ static int db_migrate_owner_drop_capability(struct node_db *ndb,
         "revocation_generation INTEGER NOT NULL DEFAULT 0 "
         "CHECK(revocation_generation>=0),"
         "auth_mode INTEGER NOT NULL DEFAULT 0 CHECK(auth_mode IN (0,1)) "
-        "CHECK(auth_mode=0 OR capability_mask IN (1,17,33,49)),"
+        "CHECK(auth_mode=0 OR capability_mask IN (%s)),"
         "peer_endpoint TEXT NOT NULL DEFAULT '' "
         "CHECK(length(CAST(peer_endpoint AS BLOB))<71),"
         "owner_capabilities INTEGER NOT NULL DEFAULT 0 "
-        "CHECK(owner_capabilities IN (0,16,32,48)),"
+        "CHECK(owner_capabilities IN (%s)),"
         "UNIQUE(network_genesis,peer_master_pubkey,peer_noise_pubkey));"
-        "INSERT INTO mesh_pairings_v97 SELECT * FROM mesh_pairings;"
+        "INSERT INTO mesh_pairings_v%d SELECT * FROM mesh_pairings;"
         "DROP TABLE mesh_pairings;"
-        "ALTER TABLE mesh_pairings_v97 RENAME TO mesh_pairings;"
+        "ALTER TABLE mesh_pairings_v%d RENAME TO mesh_pairings;"
         "CREATE INDEX idx_mesh_pairings_active "
         "ON mesh_pairings(revoked_at,expires_at);"
         "CREATE INDEX IF NOT EXISTS idx_mesh_pairings_noise "
         "ON mesh_pairings(peer_noise_pubkey,revoked_at,expires_at);"
         "CREATE INDEX IF NOT EXISTS idx_mesh_pairings_endpoint "
         "ON mesh_pairings(pairing_id) WHERE peer_endpoint<>'' AND revoked_at=0",
-        "INSERT OR IGNORE INTO schema_migrations(version) VALUES('097')");
+        target_ver, cap_set, opt_set, target_ver, target_ver,
+        target_ver, cap_set, opt_set, target_ver, target_ver);
+    int slen = snprintf(stamp, sizeof(stamp),
+        "INSERT OR IGNORE INTO schema_migrations(version) VALUES('%03d')",
+        target_ver);
+    int result = (len < 0 || (size_t)len >= sizeof(ddl) ||
+                  slen < 0 || (size_t)slen >= sizeof(stamp))
+        ? DB_MIGRATE_SCHEMA_FAILED_PROPAGATE
+        : db_migrate_additive_sql(ndb, current_ver, floor_ver, applied,
+                                  target_ver, ddl, stamp);
     bool restored = node_db_exec(ndb, "PRAGMA foreign_keys=ON");
     if (result < 0 || !restored)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    return 0;
+}
+
+static int db_migrate_owner_capability_upgrades(struct node_db *ndb,
+    int *current_ver, int *floor_ver, int *applied)
+{
+    if (db_migrate_owner_caps_rebuild(ndb, current_ver, floor_ver, applied, 97,
+            "1,17,33,49", "0,16,32,48") < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    if (db_migrate_owner_caps_rebuild(ndb, current_ver, floor_ver, applied, 98,
+            "1,17,33,49,65,81,97,113", "0,16,32,48,64,80,96,112") < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     return 0;
 }
@@ -819,7 +841,7 @@ static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     if (db_migrate_pcn_pairing(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
-    if (db_migrate_owner_drop_capability(ndb, current_ver, floor_ver, applied) < 0)
+    if (db_migrate_owner_capability_upgrades(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     *version_out = *current_ver;
     *floor_out = *floor_ver;

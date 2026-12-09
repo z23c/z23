@@ -841,11 +841,13 @@ ZCL_COMMAND_READY_COMMAND(
     "Invite another machine",
     "Creates a single-use, status-read invite for this node's Noise identity. "
     "Share the token privately. The endpoint defaults to the node's onion. "
-    "--allow=tunnel opts in to tunnel requests from the redeemer; ports still require an allow rule. "
+    "--allow accepts tunnel, compile, or tunnel,compile: tunnel opts in to "
+    "port forwarding (ports still require an allow rule) and compile opts in "
+    "to confined distributed C23 compilation without shell access. "
     "--drop also opts both machines into verified private-object receipt.",
-    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise,drop,file",
+    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise,drop,file,compile",
     "zcl.ops_mesh_pair_invite.input.v1", "zcl.mesh.pairing.invite.v1",
-    "endpoint,allow,drop", "", "z23 pair invite [--endpoint=127.0.0.1:8033] [--allow=tunnel] [--drop]",
+    "endpoint,allow,drop", "", "z23 pair invite [--endpoint=127.0.0.1:8033] [--allow=tunnel,compile] [--drop]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -900,7 +902,8 @@ ZCL_COMMAND_READY_COMMAND(
     "the other machine). Re-derives the live session and held delegation at "
     "commit time, then records a durable pairing with status-read capability "
     "expiring in --days days (default 7, maximum 30). --drop also opts into "
-    "verified private-object receipt. The pairing "
+    "verified private-object receipt and --compile opts into confined "
+    "distributed C23 compilation without shell access. The pairing "
     "authority rechecks genesis, active ZID projection, finality-delayed "
     "beacon, delegation signature, and fingerprint binding; every refusal is "
     "a named code and writes nothing. Re-running is safe: the existing "
@@ -908,9 +911,9 @@ ZCL_COMMAND_READY_COMMAND(
     "extended (never shortened); another scope or delegation sequence is "
     "IDENTITY_COLLISION and a revoked id stays revoked. Never dials.",
     ZCL_COMMAND_RESULT_BUDGET,
-    "mesh,pair,commit,noise,fingerprint,ceremony,status-read,drop,file",
+    "mesh,pair,commit,noise,fingerprint,ceremony,status-read,drop,file,compile",
     "zcl.ops_mesh_pair_commit.input.v1", "zcl.mesh.pairing.commit.v1",
-    "peer,fingerprint,days,terminal,drop", "peer",
+    "peer,fingerprint,days,terminal,drop,compile", "peer",
     "z23 ops mesh pair commit --peer=<selector> --fingerprint=<64hex> [--days=7]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,

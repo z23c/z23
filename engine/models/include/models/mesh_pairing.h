@@ -27,16 +27,20 @@
  * into the paired machine's private inbox. Its own bit, so a tunnel grant
  * never admits a drop and a drop grant never admits forwarding. */
 #define MESH_PAIRING_CAP_PRIVATE_OBJECT (UINT64_C(32))
-/* Owner-key rows store STATUS_READ plus any subset of the owner opt-ins,
- * so valid owner masks are 1, 17, 33 and 49; node.db CHECK constraints
- * agree numerically. */
+/* PCN Wave 3 (c23cc): owner opt-in for confined distributed C23 TU compilation
+ * over the paired Noise stream. Separate from TERMINAL_EXEC (interactive shell)
+ * and TUNNEL (port forwarding), so a compile grant never admits shell exec. */
+#define MESH_PAIRING_CAP_COMPILE (UINT64_C(64))
+/* Owner-key rows store STATUS_READ plus any subset of the owner opt-ins
+ * (TUNNEL=16, PRIVATE_OBJECT=32, COMPILE=64), so valid owner masks are
+ * 1, 17, 33, 49, 65, 81, 97 and 113; node.db CHECK constraints agree. */
 #define MESH_PAIRING_CAP_OWNER_KNOWN \
     (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL | \
-     MESH_PAIRING_CAP_PRIVATE_OBJECT)
+     MESH_PAIRING_CAP_PRIVATE_OBJECT | MESH_PAIRING_CAP_COMPILE)
 #define MESH_PAIRING_CAP_KNOWN \
     (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | \
      MESH_PAIRING_CAP_GUEST_CHAN | MESH_PAIRING_CAP_TUNNEL | \
-     MESH_PAIRING_CAP_PRIVATE_OBJECT)
+     MESH_PAIRING_CAP_PRIVATE_OBJECT | MESH_PAIRING_CAP_COMPILE)
 
 enum mesh_pairing_auth_mode {
     MESH_PAIR_AUTH_ZID_CHAIN = 0,

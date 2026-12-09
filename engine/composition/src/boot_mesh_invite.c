@@ -126,15 +126,27 @@ static bool invite_refuse(struct json_value *out, const char *code,
 }
 
 /* One honest text per owner grant: the base status-read plus exactly the
- * opt-ins the operator chose, tunnel and drop independently. */
+ * opt-ins the operator chose, tunnel, compile and drop independently. */
 static const char *invite_capability_text(uint64_t capability)
 {
-    bool tunnel = (capability & MESH_PAIRING_CAP_TUNNEL) != 0;
-    bool drop = (capability & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0;
-    if (tunnel && drop) return "status_read+tunnel+private_object";
-    if (tunnel) return "status_read+tunnel";
-    if (drop) return "status_read+private_object";
-    return "status_read";
+    static const char *const names[8] = {
+        "status_read",
+        "status_read+tunnel",
+        "status_read+compile",
+        "status_read+tunnel+compile",
+        "status_read+private_object",
+        "status_read+tunnel+private_object",
+        "status_read+compile+private_object",
+        "status_read+tunnel+compile+private_object",
+    };
+    unsigned idx = 0;
+    if ((capability & MESH_PAIRING_CAP_TUNNEL) != 0)
+        idx |= 1u;
+    if ((capability & MESH_PAIRING_CAP_COMPILE) != 0)
+        idx |= 2u;
+    if ((capability & MESH_PAIRING_CAP_PRIVATE_OBJECT) != 0)
+        idx |= 4u;
+    return names[idx];
 }
 
 static void invite_render(struct json_value *out, const char *endpoint,
@@ -191,16 +203,48 @@ static bool issuer_endpoint(const struct json_value *value,
     return endpoint_parse(text, &endpoint, canonical);
 }
 
-/* Parse the invite's optional capability opt-ins: "allow":"tunnel" (Slice 2A)
- * and "drop":true (Slice 2C). The base grant is always status-read; each
- * opt-in adds its bit. Returns false after writing the refusal. */
+/* Parse a comma-separated --allow list containing distinct tokens from
+ * {"tunnel", "compile"}. Rejects empty strings, empty tokens, unknown tokens,
+ * and duplicates. */
+static bool invite_parse_allow_list(const char *text, uint64_t *bits_out)
+{
+    if (!text || !*text)
+        return false;
+    uint64_t bits = 0;
+    const char *p = text;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        uint64_t bit = 0;
+        if (len == 6 && memcmp(p, "tunnel", 6) == 0)
+            bit = MESH_PAIRING_CAP_TUNNEL;
+        else if (len == 7 && memcmp(p, "compile", 7) == 0)
+            bit = MESH_PAIRING_CAP_COMPILE;
+        else
+            return false;
+        if ((bits & bit) != 0)
+            return false;
+        bits |= bit;
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    *bits_out = bits;
+    return true;
+}
+
+/* Parse the invite's optional capability opt-ins: "allow":"tunnel", "compile",
+ * or "tunnel,compile" and "drop":true. The base grant is always status-read;
+ * each opt-in adds its bit. Returns false after writing the refusal. */
 static bool invite_capability_mask(const struct json_value *in,
                                    struct json_value *out, uint64_t *mask_out)
 {
     const struct json_value *allow = in ? json_get(in, "allow") : NULL;
-    const char *name = allow ? json_get_str(allow) : NULL;
-    if (allow && (!name || strcmp(name, "tunnel") != 0)) {
-        (void)invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
+    uint64_t allow_bits = 0;
+    if (allow && !invite_parse_allow_list(json_get_str(allow), &allow_bits)) {
+        (void)invite_refuse(out, "CAPABILITY_UNAVAILABLE",
+                            "Available allow opt-ins are tunnel and compile "
+                            "(comma-separated, without duplicates).");
         return false;
     }
     const struct json_value *drop_value = in ? json_get(in, "drop") : NULL;
@@ -208,9 +252,7 @@ static bool invite_capability_mask(const struct json_value *in,
         (void)invite_refuse(out, "INVALID_DROP", "drop must be a boolean.");
         return false;
     }
-    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
-    if (allow)
-        mask |= MESH_PAIRING_CAP_TUNNEL;
+    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ | allow_bits;
     if (drop_value && json_get_bool(drop_value))
         mask |= MESH_PAIRING_CAP_PRIVATE_OBJECT;
     *mask_out = mask;

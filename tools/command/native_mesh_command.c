@@ -483,6 +483,15 @@ void zcl_native_handle_ops_mesh_pair_plan(
     json_free(&plan_input);
 }
 
+static void mesh_pair_copy_bool_opt(struct json_value *dst,
+                                    const struct json_value *src,
+                                    const char *key)
+{
+    const struct json_value *v = src ? json_get(src, key) : NULL;
+    if (v && v->type == JSON_BOOL && json_get_bool(v))
+        json_push_kv_bool(dst, key, true);
+}
+
 /* Fill the mesh_pairing_commit params from the validated request fields. */
 static void mesh_pair_fill_commit_input(struct json_value *commit_input,
                                         const struct json_value *input,
@@ -495,15 +504,11 @@ static void mesh_pair_fill_commit_input(struct json_value *commit_input,
     json_push_kv_str(commit_input, "fingerprint", fingerprint);
     if (days_given)
         json_push_kv_int(commit_input, "days", days);
-    /* "terminal":true is forwarded verbatim so the RPC layer owns the type
-     * check (a non-boolean there is INVALID_TERMINAL, nothing written). */
-    const struct json_value *terminal =
-        input ? json_get(input, "terminal") : NULL;
-    if (terminal && terminal->type == JSON_BOOL && json_get_bool(terminal))
-        json_push_kv_bool(commit_input, "terminal", true);
-    const struct json_value *drop = input ? json_get(input, "drop") : NULL;
-    if (drop && drop->type == JSON_BOOL && json_get_bool(drop))
-        json_push_kv_bool(commit_input, "drop", true);
+    /* Boolean opt-ins are forwarded verbatim so the RPC layer owns the type
+     * check (a non-boolean there refuses with nothing written). */
+    mesh_pair_copy_bool_opt(commit_input, input, "terminal");
+    mesh_pair_copy_bool_opt(commit_input, input, "drop");
+    mesh_pair_copy_bool_opt(commit_input, input, "compile");
 }
 
 void zcl_native_handle_ops_mesh_pair_commit(

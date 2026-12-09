@@ -3871,7 +3871,7 @@ int test_mesh_guest_chan(void)
     TEST("guest chan: pairing capability bit 8 validates, bit 4 stays "
          "reserved, and allows grades revoked and expired rows") {
         ASSERT_EQ(MESH_PAIRING_CAP_GUEST_CHAN, UINT64_C(8));
-        ASSERT_EQ(MESH_PAIRING_CAP_KNOWN, UINT64_C(59));
+        ASSERT_EQ(MESH_PAIRING_CAP_KNOWN, UINT64_C(123));
         struct db_mesh_pairing row;
         memset(&row, 0, sizeof(row));
         memset(row.network_genesis, 1, 32);

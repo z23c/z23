@@ -496,6 +496,27 @@ static bool mil_reply_hides_secret(const struct json_value *reply,
     return hidden;
 }
 
+static bool mil_issue_grant(struct invite_machine *m, const char *endpoint,
+                            const char *allow, bool drop,
+                            struct json_value *reply)
+{
+    struct json_value input, params;
+    json_init(&input);
+    json_init(&params);
+    json_set_object(&input);
+    json_push_kv_str(&input, "endpoint", endpoint);
+    if (allow)
+        json_push_kv_str(&input, "allow", allow);
+    if (drop)
+        json_push_kv_bool(&input, "drop", true);
+    json_set_array(&params);
+    json_push_back(&params, &input);
+    bool ok = boot_mesh_invite_test_rpc(&m->svc, false, &params, reply);
+    json_free(&input);
+    json_free(&params);
+    return ok;
+}
+
 /* Issue an invite carrying only string opt-ins; the refusal fixtures
  * never need a boolean grant. */
 static bool mil_issue_opts(struct invite_machine *m, const char *endpoint,
@@ -753,11 +774,65 @@ _test_next:
     return failures;
 }
 
+static int mesh_invite_allow_compile_check(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct json_value reply;
+    json_init(&reply);
+    TEST("machine invite: --allow accepts compile and tunnel,compile combos") {
+        ASSERT(issuer);
+        ASSERT(machine_open(issuer, "allow-issuer"));
+        const char *ep = "127.0.0.1:8033";
+        static const struct {
+            const char *allow;
+            bool drop;
+            int64_t mask;
+            const char *text;
+        } valid[] = {
+            {NULL, false, 1, "status_read"},
+            {"tunnel", false, 17, "status_read+tunnel"},
+            {"compile", false, 65, "status_read+compile"},
+            {"tunnel,compile", false, 81, "status_read+tunnel+compile"},
+            {"compile,tunnel", false, 81, "status_read+tunnel+compile"},
+            {NULL, true, 33, "status_read+private_object"},
+            {"tunnel", true, 49, "status_read+tunnel+private_object"},
+            {"compile", true, 97, "status_read+compile+private_object"},
+            {"tunnel,compile", true, 113, "status_read+tunnel+compile+private_object"},
+        };
+        for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+            ASSERT(mil_issue_grant(issuer, ep, valid[i].allow, valid[i].drop, &reply));
+            ASSERT(json_get_bool(json_get(&reply, "ok")));
+            ASSERT_EQ(json_get_int(json_get(&reply, "capability_mask")), valid[i].mask);
+            ASSERT_STR_EQ(json_get_str(json_get(&reply, "capability")), valid[i].text);
+        }
+        static const char *const bad_allow[] = {
+            "", "shell", "tunnel,shell", "tunnel,tunnel", "compile,compile",
+            "tunnel,", ",compile", "tunnel,,compile", "tunnel, compile",
+        };
+        for (size_t i = 0; i < sizeof(bad_allow) / sizeof(bad_allow[0]); i++) {
+            ASSERT(mil_issue_opts(issuer, ep, bad_allow[i], NULL, &reply));
+            ASSERT(!json_get_bool(json_get(&reply, "ok")));
+            ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")),
+                          "CAPABILITY_UNAVAILABLE");
+            const char *msg = json_get_str(json_get(&reply, "message"));
+            ASSERT(msg && strstr(msg, "tunnel") && strstr(msg, "compile"));
+        }
+    }
+_test_next:
+    if (issuer && issuer->conn_open)
+        machine_close(issuer);
+    free(issuer);
+    json_free(&reply);
+    return failures;
+}
+
 static int mesh_invite_refusal_check(void)
 {
     int failures = mesh_invite_refusal_tampered();
     failures += mesh_invite_refusal_expired();
     failures += mesh_invite_refusal_issue_gates();
+    failures += mesh_invite_allow_compile_check();
     failures += mesh_invite_refusal_onion();
     return failures;
 }

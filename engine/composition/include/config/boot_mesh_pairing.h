@@ -138,14 +138,15 @@ enum boot_mesh_pairing_plan_result boot_mesh_pairing_plan(
 /* expected_fingerprint is the MANDATORY out-of-band compared value. days of
  * zero with days_given=false selects the default. grant_terminal opts the
  * record into MESH_PAIRING_CAP_TERMINAL_EXEC alongside the always-present
- * status-read; grant_drop adds private-object receipt. The mask is fixed at
- * commit and never widened afterwards. On MESH_PAIR_COMMIT_OK the durable
- * record is in out: new, the existing one unchanged, or the existing one with
- * a later requested expiry (never shortened). A re-run is therefore safe. */
+ * status-read; grant_drop adds private-object receipt; grant_compile adds
+ * confined distributed C23 compilation. The mask is fixed at commit and never
+ * widened afterwards. On MESH_PAIR_COMMIT_OK the durable record is in out:
+ * new, the existing one unchanged, or the existing one with a later requested
+ * expiry (never shortened). A re-run is therefore safe. */
 enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
     const char *selector, const uint8_t expected_fingerprint[32],
     int64_t days, bool days_given, bool grant_terminal, bool grant_drop,
-    struct db_mesh_pairing *out,
+    bool grant_compile, struct db_mesh_pairing *out,
     enum mesh_pairing_reason *service_reason_out);
 
 #endif /* ZCL_CONFIG_BOOT_MESH_PAIRING_H */

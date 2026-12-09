@@ -455,10 +455,24 @@ static void mesh_pair_connected_endpoint(
         out[0] = '\0';
 }
 
+static uint64_t mesh_pair_commit_capabilities(bool grant_terminal,
+                                              bool grant_drop,
+                                              bool grant_compile)
+{
+    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
+    if (grant_terminal)
+        mask |= MESH_PAIRING_CAP_TERMINAL_EXEC;
+    if (grant_drop)
+        mask |= MESH_PAIRING_CAP_PRIVATE_OBJECT;
+    if (grant_compile)
+        mask |= MESH_PAIRING_CAP_COMPILE;
+    return mask;
+}
+
 enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
     const char *selector, const uint8_t expected_fingerprint[32],
     int64_t days, bool days_given, bool grant_terminal, bool grant_drop,
-    struct db_mesh_pairing *out,
+    bool grant_compile, struct db_mesh_pairing *out,
     enum mesh_pairing_reason *service_reason_out)
 {
     if (service_reason_out)
@@ -490,11 +504,8 @@ enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
         return MESH_PAIR_COMMIT_UNAVAILABLE;
     }
     /* Privileged capabilities join only on explicit operator opt-in. */
-    uint64_t capability_mask = MESH_PAIRING_CAP_STATUS_READ;
-    if (grant_terminal)
-        capability_mask |= MESH_PAIRING_CAP_TERMINAL_EXEC;
-    if (grant_drop)
-        capability_mask |= MESH_PAIRING_CAP_PRIVATE_OBJECT;
+    uint64_t capability_mask =
+        mesh_pair_commit_capabilities(grant_terminal, grant_drop, grant_compile);
     /* This node's own compiled genesis, via the same accessor the DHT
      * service authenticates delegations with — never a node.db row, which
      * locally-mining nodes do not persist for height 0. */

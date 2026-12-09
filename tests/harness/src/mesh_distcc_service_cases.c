@@ -44,6 +44,7 @@ struct distcc_loop_env {
     struct boot_svc_ctx svc;
     struct db_service dbsvc;
     struct app_runtime_context runtime;
+    uint8_t shell_only_pub[32];
     bool open;
 };
 
@@ -84,14 +85,46 @@ static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir)
     e->dbsvc.started = true;
     e->runtime.db_service = &e->dbsvc;
     e->svc.runtime = e->runtime;
-    if (!mesh_term_pair_row(&e->f, &e->f.term_peer,
-                            MESH_PAIRING_CAP_STATUS_READ |
-                            MESH_PAIRING_CAP_TERMINAL_EXEC,
-                            INT64_C(1), INT64_C(4102444800)))
+    /* Pair term_peer as an owner-key compile peer (STATUS_READ | COMPILE, NO
+     * TERMINAL_EXEC), matching `z23 pair invite --allow=compile`. */
+    struct db_mesh_pairing compile_owner = {0};
+    compile_owner.auth_mode = MESH_PAIR_AUTH_OWNER_KEY;
+    compile_owner.capability_mask =
+        MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_COMPILE;
+    compile_owner.delegation_sequence = 1;
+    compile_owner.paired_at = INT64_C(1);
+    compile_owner.expires_at = INT64_C(4102444800);
+    memcpy(compile_owner.network_genesis, e->f.genesis, 32);
+    memcpy(compile_owner.peer_master_pubkey, e->f.resp_noise_pub, 32);
+    memcpy(compile_owner.peer_noise_pubkey, e->f.term_peer.noise_pub, 32);
+    if (!mesh_pairing_id_derive(compile_owner.network_genesis,
+                                compile_owner.peer_master_pubkey,
+                                compile_owner.peer_noise_pubkey,
+                                compile_owner.pairing_id) ||
+        !db_mesh_pairing_insert(&e->f.ndb, &compile_owner))
         return false;
     if (!mesh_term_pair_row(&e->f, &e->f.status_peer,
                             MESH_PAIRING_CAP_STATUS_READ,
                             INT64_C(1), INT64_C(4102444800)))
+        return false;
+    /* Also pair a shell-only peer (TERMINAL_EXEC without COMPILE) to verify
+     * c23cc enforces least-privilege MESH_PAIRING_CAP_COMPILE strictly. */
+    memset(e->shell_only_pub, 0x5a, sizeof(e->shell_only_pub));
+    struct db_mesh_pairing shell_only = {0};
+    shell_only.auth_mode = MESH_PAIR_AUTH_ZID_CHAIN;
+    shell_only.capability_mask =
+        MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC;
+    shell_only.delegation_sequence = 1;
+    shell_only.paired_at = INT64_C(1);
+    shell_only.expires_at = INT64_C(4102444800);
+    memcpy(shell_only.network_genesis, e->f.genesis, 32);
+    memcpy(shell_only.peer_master_pubkey, e->f.resp_master_pub, 32);
+    memcpy(shell_only.peer_noise_pubkey, e->shell_only_pub, 32);
+    if (!mesh_pairing_id_derive(shell_only.network_genesis,
+                                shell_only.peer_master_pubkey,
+                                shell_only.peer_noise_pubkey,
+                                shell_only.pairing_id) ||
+        !db_mesh_pairing_insert(&e->f.ndb, &shell_only))
         return false;
     mesh_stream_test_reset();
     return mesh_distcc_test_bind(&e->svc);
@@ -256,25 +289,30 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
     memset(host_fp, 0x33, sizeof(host_fp));
     mesh_distcc_test_set_toolchain_fp(host_fp);
 
-    TEST("mesh_distcc: peer without TERMINAL_EXEC is refused on c23cc OPEN") {
-        uint8_t frame[MESH_LOOP_WIRE_MAX];
-        size_t flen = mesh_stream_test_open_frame(
-            2, MESH_STREAM_INITIAL_WINDOW, MESH_DISTCC_SERVICE_NAME,
-            NULL, 0, frame, sizeof(frame));
-        ASSERT(flen > 0);
-        ASSERT(mesh_stream_test_frame_as(&e->mp, e->b,
-                                         e->f.status_peer.noise_pub,
-                                         frame, flen));
-        uint8_t ans[MESH_LOOP_WIRE_MAX];
-        bool more = false;
-        size_t alen = mesh_loop_take(e->b, e->b_queue, e->f.term_peer.ini,
-                                     ans, sizeof(ans), &more);
-        ASSERT(more && alen > MESH_STREAM_FRAME_PREFIX_LEN + 9u);
-        uint8_t kind = 0;
-        ASSERT(mesh_stream_test_read_header(ans, alen, &kind, NULL));
-        ASSERT_EQ(kind, MESH_STREAM_KIND_CLOSE);
-        ASSERT_EQ(ans[MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u],
-                  MESH_STREAM_REFUSED_PEER_UNPAIRED);
+    TEST("mesh_distcc: STATUS_READ-only and TERMINAL_EXEC-only peers are refused on c23cc OPEN") {
+        const uint8_t *denied[2] = {
+            e->f.status_peer.noise_pub,
+            e->shell_only_pub,
+        };
+        for (size_t i = 0; i < 2; i++) {
+            uint8_t frame[MESH_LOOP_WIRE_MAX];
+            size_t flen = mesh_stream_test_open_frame(
+                2u + (uint64_t)(i * 2u), MESH_STREAM_INITIAL_WINDOW,
+                MESH_DISTCC_SERVICE_NAME, NULL, 0, frame, sizeof(frame));
+            ASSERT(flen > 0);
+            ASSERT(mesh_stream_test_frame_as(&e->mp, e->b, denied[i],
+                                             frame, flen));
+            uint8_t ans[MESH_LOOP_WIRE_MAX];
+            bool more = false;
+            size_t alen = mesh_loop_take(e->b, e->b_queue, e->f.term_peer.ini,
+                                         ans, sizeof(ans), &more);
+            ASSERT(more && alen > MESH_STREAM_FRAME_PREFIX_LEN + 9u);
+            uint8_t kind = 0;
+            ASSERT(mesh_stream_test_read_header(ans, alen, &kind, NULL));
+            ASSERT_EQ(kind, MESH_STREAM_KIND_CLOSE);
+            ASSERT_EQ(ans[MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u],
+                      MESH_STREAM_REFUSED_PEER_UNPAIRED);
+        }
         PASS();
     }
 
@@ -294,7 +332,7 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
         ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
         uint8_t *rbuf = NULL;
         size_t rlen = 0;
-        ASSERT(distcc_send_wire_and_collect(e, 4, wire, wlen, &rbuf, &rlen));
+        ASSERT(distcc_send_wire_and_collect(e, 10, wire, wlen, &rbuf, &rlen));
         struct vcs_dist_wire_resp resp;
         ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
         ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_TOOLCHAIN_MISMATCH);
@@ -318,7 +356,7 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
         ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
         uint8_t *rbuf = NULL;
         size_t rlen = 0;
-        ASSERT(distcc_send_wire_and_collect(e, 6, wire, wlen, &rbuf, &rlen));
+        ASSERT(distcc_send_wire_and_collect(e, 12, wire, wlen, &rbuf, &rlen));
         struct vcs_dist_wire_resp resp;
         ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
         ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_DISALLOWED_FLAGS);
@@ -335,7 +373,7 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
         zcl_write_u32_le(bad_hdr + 16, VCS_DIST_WIRE_MAX_PREPROC + 1u);
         uint8_t *rbuf = NULL;
         size_t rlen = 0;
-        ASSERT(distcc_send_wire_and_collect(e, 8, bad_hdr, sizeof(bad_hdr),
+        ASSERT(distcc_send_wire_and_collect(e, 14, bad_hdr, sizeof(bad_hdr),
                                             &rbuf, &rlen));
         struct vcs_dist_wire_resp resp;
         ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
@@ -379,7 +417,7 @@ static int distcc_test_confined_parity(struct distcc_loop_env *e,
 
         uint8_t *rbuf = NULL;
         size_t rlen = 0;
-        ASSERT(distcc_send_wire_and_collect(e, 10, wire, wlen, &rbuf, &rlen));
+        ASSERT(distcc_send_wire_and_collect(e, 16, wire, wlen, &rbuf, &rlen));
         struct vcs_dist_wire_resp resp;
         ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
         ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
