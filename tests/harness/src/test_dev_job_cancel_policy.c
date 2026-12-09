@@ -104,19 +104,30 @@ static void dc_git(const char *a, const char *b, const char *c,
  * the leader's pid in the job's pid pointer, then hold. */
 static bool dc_launch(const char *id)
 {
-    char dir[ZCL_DEV_JOB_PATH_MAX], path[ZCL_DEV_JOB_PATH_MAX + 8];
+    char dir[ZCL_DEV_JOB_PATH_MAX], path[ZCL_DEV_JOB_PATH_MAX + 8], ready = 0;
+    int sync_fd[2];
     FILE *f;
+    if (pipe(sync_fd) != 0)
+        return false;
     g_outer = fork();
     if (g_outer == 0) {
+        (void)close(sync_fd[0]);
         setsid();
         pid_t inner = fork();
         if (inner == 0) {
+            (void)close(sync_fd[1]);
             execl("/bin/sh", "sh", "-c", "sleep 60", (char *)NULL);
             _exit(127);
         }
+        if (write(sync_fd[1], "R", 1) != 1)
+            _exit(126);
+        (void)close(sync_fd[1]);
         for (;;) (void)pause();
     }
-    if (g_outer < 0 || !zcl_dev_job_dir(id, dir, sizeof(dir)))
+    (void)close(sync_fd[1]);
+    bool synced = g_outer > 0 && read(sync_fd[0], &ready, 1) == 1 && ready == 'R';
+    (void)close(sync_fd[0]);
+    if (!synced || !zcl_dev_job_dir(id, dir, sizeof(dir)))
         return false;
     (void)snprintf(path, sizeof(path), "%s/pid", dir);
     if (!(f = fopen(path, "w")))
@@ -323,6 +334,7 @@ static int dc_cancel_real_session(void)
         ASSERT(dc_ok(&w) && dc_bool(&w, "cancelled") &&
                !dc_bool(&w, "already_finished") && dc_int(&w, "rc") == -15);
         ASSERT_STR_EQ(dc_str(&w, "state"), "cancelled");
+        ASSERT_STR_EQ(dc_str(&w, "log"), log);
         dc_end(&w);
         ASSERT(waitpid(g_outer, &st, 0) == g_outer && WIFSIGNALED(st));
         /* the whole session (the inner sleep included) is gone: the
@@ -346,6 +358,7 @@ static int dc_cancel_real_session(void)
         zcl_native_handle_dev_loop_job_cancel(&w.request, &w.reply);
         ASSERT(dc_ok(&w) && !dc_bool(&w, "cancelled") &&
                dc_bool(&w, "already_finished") && dc_int(&w, "rc") == 0);
+        ASSERT_STR_EQ(dc_str(&w, "log"), log);
         dc_end(&w);
         dc_end(&c);
         PASS();

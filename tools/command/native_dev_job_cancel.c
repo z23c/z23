@@ -244,8 +244,8 @@ void zcl_native_handle_dev_loop_job_cancel(
         return;
     enum zcl_dev_job_state state = zcl_dev_job_eval(id, &handle, &rc, &pid);
     if (state == ZCL_DEV_JOB_PASSED || state == ZCL_DEV_JOB_FAILED) {
-        json_free(&handle);
         jc_reply(reply, id, log, false, true, rc, pid);
+        json_free(&handle);
         return;
     }
     if (!jc_stop_pid(pid, reply)) {
@@ -259,6 +259,6 @@ void zcl_native_handle_dev_loop_job_cancel(
                 "job.log");
         return;
     }
-    json_free(&handle);
     jc_reply(reply, id, log, true, false, JC_CANCEL_RC, pid);
+    json_free(&handle);
 }
