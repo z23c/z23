@@ -222,7 +222,7 @@ static void gbci_push_ironwood_application(struct json_value *result,
     const struct chain_research_descriptor *profile = chain_research_profile_current();
     if (!profile) return;
     enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
-        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), params);
+        profile, chain_research_profile_get(profile->id), params);
     json_push_kv_str(result, "ironwood_block_application",
                      route == UTXO_IRONWOOD_PROFILE_REHEARSAL ? "rehearsal" : "held");
 }

@@ -71,8 +71,8 @@ void utxo_ironwood_session_test_soft_slice_us(int64_t us)
 
 static bool genesis_matches(const struct block_index *bi)
 {
-    const struct chain_research_descriptor *research = chain_research_profile_current();
-    return research && research->id == CHAIN_RESEARCH_IRONWOOD && bi && !bi->pprev &&
+    const struct chain_research_descriptor *research = utxo_ironwood_active_profile(chain_params_get());
+    return research && bi && !bi->pprev &&
         bi->nHeight == 0 && bi->phashBlock &&
         uint256_eq(bi->phashBlock, &research->chain->consensus.hashGenesisBlock);
 }

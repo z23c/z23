@@ -2001,8 +2001,8 @@ static int cas_test_research_empty_mode(void)
 static bool cas_profile_route_help(const char *home, char *parent, const char *release_out)
 {
     char out[8192];
-    bool hold = strstr(release_out, "Ironwood profile ironwood-release2: projected reducer route=hold; "
-                       "this build will hold block application for this profile") != NULL;
+    bool release_route = strstr(release_out, "Ironwood profile ironwood-release2: projected reducer route=rehearsal; "
+                                "this profile uses rehearsal block application") != NULL;
     char *rehearsal[] = {(char *)CAS_BIN, (char *)"-testnet-profile=ironwood",
         parent, (char *)"-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af",
         (char *)"-help", NULL};
@@ -2011,7 +2011,7 @@ static bool cas_profile_route_help(const char *home, char *parent, const char *r
                                   "this profile uses rehearsal block application") != NULL;
     char *plain[] = {(char *)CAS_BIN, parent, (char *)"-help", NULL};
     int plain_rc = cas_run(plain, home, out, sizeof(out));
-    return hold && rehearsal_rc == 0 && rehearsal_route &&
+    return release_route && rehearsal_rc == 0 && rehearsal_route &&
            plain_rc == 0 && !strstr(out, "projected reducer route=");
 }
 

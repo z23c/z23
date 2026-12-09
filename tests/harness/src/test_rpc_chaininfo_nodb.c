@@ -362,8 +362,8 @@ static bool rcn_application_reply(const char *state, int height)
 static int rcn_phase_application(int height)
 {
     int failures = 0;
-    RCN_CHECK("Release2 reports held", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
-              rcn_application_reply("held", height));
+    RCN_CHECK("Release2 reports rehearsal", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+              rcn_application_reply("rehearsal", height));
     RCN_CHECK("rehearsal profile reports rehearsal", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
               rcn_application_reply("rehearsal", height));
     const enum chain_network networks[] = { CHAIN_TESTNET, CHAIN_REGTEST, CHAIN_MAIN };

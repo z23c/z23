@@ -6,6 +6,7 @@
 #include "chain/chainparams.h"
 #include "jobs/utxo_apply_stage.h"
 #include "jobs/utxo_apply_ironwood_session.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "jobs/tip_finalize_stage.h"
 #include "storage/progress_store.h"
 #include "util/stage.h"
@@ -226,9 +227,9 @@ struct bootstrap_open {
 static bool bootstrap_inputs_valid(sqlite3 *db, const struct block_index *parent,
     const struct ironwood_bootstrap_cursor *in, const struct ironwood_bootstrap_cursor *out)
 {
-    const struct chain_research_descriptor *d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    return db && !sqlite3_get_autocommit(db) && d && chain_research_profile_current() == d &&
-        chain_params_get() == d->chain && parent && parent->phashBlock && parent->nHeight >= 0 &&
+    const struct chain_research_descriptor *d = utxo_ironwood_active_profile(chain_params_get());
+    return db && !sqlite3_get_autocommit(db) && d &&
+        parent && parent->phashBlock && parent->nHeight >= 0 &&
         in && out && in != out;
 }
 static bool bootstrap_existing_complete(struct ironwood_checkpoint_session *store,
@@ -476,9 +477,8 @@ static bool bootstrap_transaction(struct bootstrap_run *r)
 }
 bool utxo_ironwood_bootstrap_post_commit(void)
 {
-    const struct chain_research_descriptor *d = chain_research_profile_current();
-    if (!d || d->id != CHAIN_RESEARCH_IRONWOOD || chain_params_get() != d->chain ||
-        !utxo_ironwood_session_bootstrap_requested()) return true;
+    const struct chain_research_descriptor *d = utxo_ironwood_active_profile(chain_params_get());
+    if (!d || !utxo_ironwood_session_bootstrap_requested()) return true;
     if (pthread_mutex_trylock(&bootstrap_lock) != 0) return false;
     struct bootstrap_run run = {0};
     bool ok = bootstrap_context(&run) && bootstrap_slice_prepare(&run) && bootstrap_transaction(&run);

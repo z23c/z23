@@ -145,11 +145,14 @@ static bool profile_route_cases(void)
     struct chain_research_descriptor unknown = *r;
     unknown.id = (enum chain_research_profile)99;
     struct chain_research_descriptor forged = *r;
+    struct chain_research_descriptor forged_r2 = *release2;
     return utxo_ironwood_profile_route(NULL, r, r->chain) == UTXO_IRONWOOD_PROFILE_PUBLIC &&
         utxo_ironwood_profile_route(r, r, r->chain) == UTXO_IRONWOOD_PROFILE_REHEARSAL &&
+        utxo_ironwood_profile_route(release2, release2, release2->chain) == UTXO_IRONWOOD_PROFILE_REHEARSAL &&
         utxo_ironwood_profile_route(release2, r, release2->chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
         utxo_ironwood_profile_route(&unknown, &unknown, unknown.chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
         utxo_ironwood_profile_route(&forged, r, forged.chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
+        utxo_ironwood_profile_route(&forged_r2, release2, forged_r2.chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
         utxo_ironwood_profile_route(r, r, NULL) == UTXO_IRONWOOD_PROFILE_HOLD &&
         utxo_ironwood_profile_route(r, NULL, r->chain) == UTXO_IRONWOOD_PROFILE_HOLD;
 }

@@ -1259,6 +1259,17 @@ static void main_start_sync(const struct app_context *ctx, bool start)
         flysync_island_set_auto(true);
 }
 
+static void main_apply_connect_only_mode(const struct app_context *ctx)
+{
+    if (ctx->connect_only) {
+        extern bool g_connect_only;
+        g_connect_only = true;
+        peer_floor_violated_set_connect_only(true);
+    } else if (ctx->testnet_profile) {
+        peer_floor_violated_set_connect_only(true);
+    }
+}
+
 static int main_run(int argc, char **argv, struct main_research_selection *research,
                     char **original_argv, bool start)
 {
@@ -1345,11 +1356,7 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
      * rotation) is inert by design in this mode, so measuring the pinned
      * set against the fleet floor only accrues false operator_needed
      * episodes (the replay canary hit 34 in 45 minutes). */
-    if (ctx.connect_only) {
-        extern bool g_connect_only;
-        g_connect_only = true;
-        peer_floor_violated_set_connect_only(true);
-    }
+    main_apply_connect_only_mode(&ctx);
 
     printf("z23 starting (datadir=%s)...\n", ctx.datadir);
     main_log_malloc_arena_cap(malloc_arena_cap);

@@ -1,6 +1,7 @@
 /* purpose: Reconstruct Ironwood anchors from the accepted private ancestry. */
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "jobs/utxo_apply_ironwood_history.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "jobs/stage_helpers.h"
 #include "chain/chain.h"
 #include "base/serialize_le.h"
@@ -12,9 +13,8 @@
 
 static const struct chain_research_descriptor *history_profile(void)
 {
-    const struct chain_research_descriptor *d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    return d && chain_research_profile_current() == d && chain_params_get() == d->chain &&
-           d->genesis_wire && d->genesis_wire_len ? d : NULL;
+    const struct chain_research_descriptor *d = utxo_ironwood_active_profile(chain_params_get());
+    return d && d->genesis_wire && d->genesis_wire_len ? d : NULL;
 }
 
 struct zcl_result utxo_ironwood_history_begin(const struct block_index *parent,

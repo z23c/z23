@@ -1,6 +1,7 @@
 /* purpose: Bind private v6 authorization checks to a stable coin view. */
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "jobs/ironwood_context_auth.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
 #include "controllers/ironwood_bundle_auth.h"
@@ -16,9 +17,7 @@
 
 static bool private_profile(void)
 {
-    const struct chain_research_descriptor *p = chain_research_profile_current();
-    return p && p == chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD) &&
-        chain_params_get() == p->chain;
+    return utxo_ironwood_active_profile(chain_params_get()) != NULL;
 }
 
 static bool supported_view(const struct v6_wire_view *view, uint32_t branch)
@@ -113,8 +112,8 @@ enum ironwood_context_auth_result ironwood_context_authenticate(
 
 uint32_t ironwood_context_signing_branch(const struct block_index *parent)
 {
-    const struct chain_research_descriptor *profile = chain_research_profile_current();
-    if (!profile || profile->id != CHAIN_RESEARCH_IRONWOOD || chain_params_get() != profile->chain)
+    const struct chain_research_descriptor *profile = utxo_ironwood_active_profile(chain_params_get());
+    if (!profile)
         return 0;
     struct research_rules_binding local = { .params = profile->chain, .pin = NULL };
     struct research_rules_state rules = {0};

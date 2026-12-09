@@ -1251,9 +1251,9 @@ static bool cec_private_witness_matches_tip(struct node_db *ndb, struct uint256 
 
 bool cec_private_coverage_required(void)
 {
-    const struct chain_research_descriptor *profile =
-        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    return profile && chain_params_get() == profile->chain;
+    const struct chain_research_descriptor *a = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *b = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    return (a && chain_params_get() == a->chain) || (b && chain_params_get() == b->chain);
 }
 
 static bool cec_nonzero_persisted_hash(struct node_db *ndb, const char *key)

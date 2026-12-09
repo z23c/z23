@@ -163,7 +163,7 @@ static void boot_rom_seed_stop(void *ctx)
 static bool boot_rpc_http_bind(const struct app_context *app,
                                const struct rpc_table *table, const char *datadir, bool early)
 {
-    rpc_http_forbid_tls(app->private_listeners);
+    rpc_http_forbid_tls(app->private_listeners || app->testnet_profile != NULL);
     rpc_http_forbid_cookie(app->rpc_no_cookie);
     if (!rpc_http_set_tls_bind(app->p2p_bind_address))
         LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",

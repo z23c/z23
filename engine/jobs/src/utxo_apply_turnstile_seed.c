@@ -18,6 +18,7 @@
 #include "jobs/stage_helpers.h"
 #include "jobs/utxo_apply_turnstile.h"
 #include "jobs/utxo_apply_ironwood_history.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "primitives/block.h"
 #include "platform/time_compat.h"
 #include "storage/disk_block_io.h"
@@ -503,8 +504,8 @@ static bool seed_replay_once(sqlite3 *db, struct main_state *ms, const char *dat
                              int64_t max_height, bool *handled)
 {
     *handled = false;
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    if (!profile || !profile->chain || chain_research_profile_current() != profile || chain_params_get() != profile->chain) {
+    const struct chain_research_descriptor *profile = utxo_ironwood_active_profile(chain_params_get());
+    if (!profile) {
         seed_replay_reset();
         return false;
     }

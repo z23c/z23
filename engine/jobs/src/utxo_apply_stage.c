@@ -699,11 +699,7 @@ static bool ua_ironwood_auth_hold(struct ua_apply_work *w, const char **detail)
 static const char *ua_unsupported_profile_detail(
     const struct chain_research_descriptor *profile)
 {
-    const struct chain_research_descriptor *release2 =
-        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
-    if (profile == release2 && release2 && chain_params_get() == release2->chain)
-        return "supported research profile (selected ironwood-release2; supported ironwood; "
-               "qualification: docs/work/IRONWOOD_TESTNET.md)";
+    (void)profile;
     return "supported research profile";
 }
 
@@ -714,7 +710,7 @@ static enum ua_apply_flow ua_prepare_ironwood(struct ua_apply_work *w, job_resul
     w->ironwood_active = false;
     if (!profile) return UA_APPLY_CONTINUE;
     enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
-        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), chain_params_get());
+        profile, chain_research_profile_get(profile->id), chain_params_get());
     if (route != UTXO_IRONWOOD_PROFILE_REHEARSAL) {
         *result = ua_ironwood_wait(w->next_h, ua_unsupported_profile_detail(profile));
         stage_release_block_view(&w->owned, &w->handle, w->borrowed);

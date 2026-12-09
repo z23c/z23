@@ -11,13 +11,27 @@ enum utxo_ironwood_profile_route {
     UTXO_IRONWOOD_PROFILE_REHEARSAL,
     UTXO_IRONWOOD_PROFILE_HOLD
 };
+static inline bool utxo_ironwood_profile_supported(enum chain_research_profile id)
+{
+    return id == CHAIN_RESEARCH_IRONWOOD ||
+           id == CHAIN_RESEARCH_IRONWOOD_RELEASE2;
+}
+static inline const struct chain_research_descriptor *utxo_ironwood_active_profile(
+    const struct chain_params *params)
+{
+    const struct chain_research_descriptor *p = chain_research_profile_current();
+    if (!p || !utxo_ironwood_profile_supported(p->id)) return NULL;
+    if (p != chain_research_profile_get(p->id) || !p->chain || p->chain != params)
+        return NULL;
+    return p;
+}
 static inline enum utxo_ironwood_profile_route utxo_ironwood_profile_route(
     const struct chain_research_descriptor *selected,
     const struct chain_research_descriptor *registered,
     const struct chain_params *params)
 {
     if (!selected) return UTXO_IRONWOOD_PROFILE_PUBLIC;
-    if (selected->id != CHAIN_RESEARCH_IRONWOOD || selected != registered ||
+    if (!utxo_ironwood_profile_supported(selected->id) || selected != registered ||
         !selected->chain || selected->chain != params)
         return UTXO_IRONWOOD_PROFILE_HOLD;
     return UTXO_IRONWOOD_PROFILE_REHEARSAL;

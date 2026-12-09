@@ -12,8 +12,11 @@
 static inline bool research_template_private_active(const struct chain_params *params)
 {
     const struct chain_research_descriptor *p = chain_research_profile_current();
-    return p && p->id == CHAIN_RESEARCH_IRONWOOD && params == p->chain &&
-           chain_params_get() == p->chain;
+    return p &&
+           (p->id == CHAIN_RESEARCH_IRONWOOD ||
+            p->id == CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+           p == chain_research_profile_get(p->id) &&
+           params == p->chain && chain_params_get() == p->chain;
 }
 
 static inline bool research_template_is_v6(const struct transaction *tx)

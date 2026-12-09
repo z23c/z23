@@ -153,7 +153,7 @@ bool boot_profile_has_explorer(const struct app_context *ctx)
 {
     if (!ctx)
         return true;
-    if (ctx->private_listeners)
+    if (ctx->private_listeners || ctx->testnet_profile)
         return false;
     /* -noexplorer / -explorer=0 is the off switch for EVERY explorer
      * surface, not just the catchup projections (the callers below are
@@ -199,7 +199,7 @@ bool boot_loader_owns_seed(const struct app_context *ctx)
 
 bool boot_profile_has_file_service(const struct app_context *ctx)
 {
-    return !ctx || (!ctx->private_listeners &&
+    return !ctx || (!ctx->private_listeners && !ctx->testnet_profile &&
                     app_runtime_profile_has_file_service(ctx->runtime_profile));
 }
 

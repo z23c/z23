@@ -430,20 +430,23 @@ int args_apply_research_defaults(struct app_context *ctx)
     }
     const struct chain_research_descriptor *profile = ctx->testnet_profile;
     enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
-        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), profile->chain);
+        profile, chain_research_profile_get(profile->id), profile->chain);
     bool rehearsal = route == UTXO_IRONWOOD_PROFILE_REHEARSAL;
     fprintf(stderr, "Ironwood profile %s: projected reducer route=%s; %s\n",
             profile->base->strDataDir, rehearsal ? "rehearsal" : "hold",
             rehearsal ? "this profile uses rehearsal block application" :
                         "this build will hold block application for this profile");
+    bool private_rehearsal = profile->id == CHAIN_RESEARCH_IRONWOOD;
     ctx->no_legacy_utxo_import = true;
     ctx->p2p_port = ctx->testnet_profile->chain->nDefaultPort;
     ctx->rpc_port = ctx->testnet_profile->base->nRPCPort;
     ctx->no_file_sync = true;
     ctx->no_legacy_auto_import = true;
-    ctx->connect_only = true;
+    ctx->connect_only = private_rehearsal;
     ctx->checkpoints_enabled = false;
-    ctx->private_listeners = true;
+    ctx->private_listeners = private_rehearsal;
     ctx->no_tor = true;
+    ctx->no_portmap = true;
+    ctx->observation_off = true;
     return 0;
 }
