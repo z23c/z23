@@ -165,7 +165,17 @@ static bool activate_fail(struct consensus_state_activate_result *result,
 }
 
 /* Bind one source column into the destination statement, preserving type.
- * Local copy of the candidate builder's helper (different translation unit). */
+ * Local copy of the candidate builder's helper (different translation unit).
+ *
+ * ZERO-COPY BINDING: TEXT and BLOB columns bind with SQLITE_STATIC, so the
+ * destination statement keeps RAW POINTERS into the source statement's
+ * current row instead of taking a per-row copy across millions of rows.
+ * POINTER-LIFETIME INVARIANT: sqlite3_column_blob()/sqlite3_column_text()
+ * memory is valid only until the next sqlite3_step() or sqlite3_finalize()
+ * of the SOURCE statement.  activate_copy_row() therefore releases every
+ * SQLITE_STATIC binding (sqlite3_clear_bindings) and resets the write
+ * statement before it returns, on both the success and error paths, so no
+ * dangling pointer survives into the caller's next sqlite3_step(read). */
 static bool activate_bind_column(sqlite3_stmt *dst, int dst_col,
                                  sqlite3_stmt *src, int src_col)
 {
@@ -178,7 +188,7 @@ static bool activate_bind_column(sqlite3_stmt *dst, int dst_col,
         return sqlite3_bind_text(dst, dst_col,
                                  (const char *)sqlite3_column_text(src, src_col),
                                  sqlite3_column_bytes(src, src_col),
-                                 SQLITE_TRANSIENT) == SQLITE_OK;
+                                 SQLITE_STATIC) == SQLITE_OK;
     case SQLITE_BLOB: {
         int bytes = sqlite3_column_bytes(src, src_col);
         /* sqlite3_column_blob() may return NULL for a zero-length BLOB.  Bind
@@ -188,7 +198,7 @@ static bool activate_bind_column(sqlite3_stmt *dst, int dst_col,
             return sqlite3_bind_zeroblob(dst, dst_col, 0) == SQLITE_OK;
         const void *blob = sqlite3_column_blob(src, src_col);
         return blob && sqlite3_bind_blob(dst, dst_col, blob, bytes,
-                                         SQLITE_TRANSIENT) == SQLITE_OK;
+                                         SQLITE_STATIC) == SQLITE_OK;
     }
     case SQLITE_NULL:
         return sqlite3_bind_null(dst, dst_col) == SQLITE_OK;
@@ -197,7 +207,16 @@ static bool activate_bind_column(sqlite3_stmt *dst, int dst_col,
     }
 }
 
-/* Reset the insert statement, bind one source row's columns and step it. */
+/* Reset the insert statement, bind one source row's columns and step it.
+ *
+ * The unconditional clear+reset below the step is the ZERO-COPY SAFETY
+ * INVARIANT's enforcement point (see activate_bind_column above): the row
+ * pointers SQLITE_STATIC binds hand out must be released BEFORE this
+ * function returns -- on the success AND the error path alike -- because the
+ * caller's loop steps the source statement as its very next action, and
+ * that step invalidates every sqlite3_column_blob/text pointer still bound
+ * to the write statement.  Leaving such a binding across the caller's step
+ * would alias freed source memory on the next row's bind. */
 static bool activate_copy_row(sqlite3_stmt *write, sqlite3_stmt *read,
                               int columns)
 {
@@ -207,6 +226,10 @@ static bool activate_copy_row(sqlite3_stmt *write, sqlite3_stmt *read,
         ok = activate_bind_column(write, i + 1, read, i);
     if (ok)
         ok = sqlite3_step(write) == SQLITE_DONE; // raw-sql-ok:progress-kv-kernel-store
+    /* Release the SQLITE_STATIC row pointers before the caller can step or
+     * finalize the source statement (both paths -- see the contract above). */
+    (void)sqlite3_clear_bindings(write);
+    (void)sqlite3_reset(write);
     return ok;
 }
 
@@ -408,6 +431,48 @@ struct activate_stream_counts {
     uint64_t nfs;
 };
 
+/* The three secondary height indexes' EXACT canonical DDL (copied from
+ * anchor_kv.c / nullifier_kv.c ensure_schema). The bulk stream drops them
+ * first and rebuilds them once after the rows land: inserting the ~2.16M
+ * anchors/nullifiers with the height indexes present updates a secondary
+ * B-tree in random-height order on every insert; dropping and rebuilding
+ * turns that into one merge-sorted pass per index. Both halves run inside
+ * the caller's open BEGIN IMMEDIATE, so any later failure rolls the state
+ * AND the indexes back to the prior generation atomically. */
+static const char *const k_activate_height_index_drop[] = {
+    "DROP INDEX IF EXISTS idx_sprout_anchors_height;",
+    "DROP INDEX IF EXISTS idx_sapling_anchors_height;",
+    "DROP INDEX IF EXISTS idx_nullifiers_height;",
+};
+static const char *const k_activate_height_index_create[] = {
+    "CREATE INDEX IF NOT EXISTS idx_sprout_anchors_height "
+    "ON sprout_anchors(height);",
+    "CREATE INDEX IF NOT EXISTS idx_sapling_anchors_height "
+    "ON sapling_anchors(height);",
+    "CREATE INDEX IF NOT EXISTS idx_nullifiers_height "
+    "ON nullifiers(height);",
+};
+
+/* Run one exact-DDL batch inside the caller's open BEGIN IMMEDIATE.  Any
+ * failure fails the activation (CONSENSUS_INSTALL_STORE_ERROR) so the
+ * cutover ROLLBACK restores the prior state AND the prior indexes. */
+static bool activate_exec_ddl(sqlite3 *progress_db,
+                              const char *const *ddl, size_t ddl_count,
+                              struct consensus_state_activate_result *result)
+{
+    for (size_t i = 0; i < ddl_count; i++) {
+        char *err = NULL;
+        if (sqlite3_exec(progress_db, ddl[i], NULL, NULL, &err) != SQLITE_OK) {
+            (void)activate_fail(result, CONSENSUS_INSTALL_STORE_ERROR,
+                                "cutover DDL failed: %s (%s)", ddl[i],
+                                err ? err : sqlite3_errmsg(progress_db));
+            if (err) { sqlite3_free(err); err = NULL; }
+            return false; // raw-return-ok:logged-by-activate_fail
+        }
+    }
+    return true;
+}
+
 static bool activate_stream_bundle_state(
     sqlite3 *progress_db, sqlite3 *bundle_db,
     const struct consensus_state_bundle_manifest *m,
@@ -426,6 +491,16 @@ static bool activate_stream_bundle_state(
                              "coin stream count mismatch (%llu want %llu)",
                              (unsigned long long)counts->coins,
                              (unsigned long long)m->utxo_count);
+    /* 4a. Drop the three secondary height indexes in this transaction before
+     * the anchor/nullifier streams (see k_activate_height_index_drop): the
+     * bulk inserts then rebuild each index once, merge-sorted, below. The
+     * tables were already cleared by the reset phase, so this only sheds
+     * secondary-index maintenance, never consensus content. */
+    if (!activate_exec_ddl(progress_db, k_activate_height_index_drop,
+                           sizeof(k_activate_height_index_drop) /
+                               sizeof(k_activate_height_index_drop[0]),
+                           result))
+        return false; // raw-return-ok:logged-by-activate_fail
     if (!activate_stream_copy(bundle_db, progress_db,
             "SELECT anchor,height,tree FROM anchors WHERE pool=0 ORDER BY anchor",
             "INSERT INTO sprout_anchors(anchor,height,tree) VALUES(?,?,?)",
@@ -450,6 +525,16 @@ static bool activate_stream_bundle_state(
                              "nullifier stream count mismatch (%llu want %llu)",
                              (unsigned long long)counts->nfs,
                              (unsigned long long)m->nullifier_count);
+    /* 4b. Rebuild the three height indexes with the exact canonical DDL now
+     * that every row is in place (counts verified above), still inside this
+     * BEGIN IMMEDIATE -- one sorted build per index instead of ~2.16M
+     * random-height secondary-index updates, and the rollback contract
+     * covers drop and rebuild symmetrically. */
+    if (!activate_exec_ddl(progress_db, k_activate_height_index_create,
+                           sizeof(k_activate_height_index_create) /
+                               sizeof(k_activate_height_index_create[0]),
+                           result))
+        return false; // raw-return-ok:logged-by-activate_fail
     return true;
 }
 
@@ -1192,6 +1277,26 @@ static bool activate_cutover_locked(
     return ok;
 }
 
+/* Best-effort PRAGMA temp_store switch around the cutover: the bulk CREATE
+ * INDEX merge-sorts in activate_stream_bundle_state() would otherwise spill
+ * their sorter runs to temp disk files on a multi-million-row install.
+ * Purely a performance hint -- an unsupported or refused pragma logs a
+ * warning and NEVER fails the activation. */
+static void activate_set_temp_store(sqlite3 *db, const char *mode)
+{
+    char sql[48];
+    int n = snprintf(sql, sizeof(sql), "PRAGMA temp_store=%s", mode);
+    if (n <= 0 || (size_t)n >= sizeof(sql)) {
+        LOG_WARN(ACTIVATE_SUBSYS, "temp_store=%s pragma SQL overflow", mode);
+        return;
+    }
+    char *err = NULL;
+    if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK)
+        LOG_WARN(ACTIVATE_SUBSYS, "PRAGMA temp_store=%s refused: %s", mode,
+                 err ? err : sqlite3_errmsg(db));
+    if (err) { sqlite3_free(err); err = NULL; }
+}
+
 bool consensus_state_snapshot_install_activate(
     sqlite3 *progress_db,
     const struct consensus_state_activate_request *request,
@@ -1258,9 +1363,16 @@ bool consensus_state_snapshot_install_activate(
         return false;
     }
     progress_store_tx_lock();
+    /* Pull SQLite's temp store into RAM for the cutover (best-effort): the
+     * bulk index rebuild inside the stream then merge-sorts in memory
+     * instead of temp disk files. Restored to the durable DEFAULT below
+     * whichever way the cutover ends, still under the tx lock, so no later
+     * session on this connection inherits a RAM temp store. */
+    activate_set_temp_store(progress_db, "MEMORY");
     bool ok = activate_cutover_locked(progress_db, bundle_db, &window, request,
                                       &leased_manifest, &admitted_decision,
                                       install_kind, evidence, result);
+    activate_set_temp_store(progress_db, "DEFAULT");
     progress_store_tx_unlock();
 
     consensus_state_artifact_evidence_candidate_lease_end(evidence);

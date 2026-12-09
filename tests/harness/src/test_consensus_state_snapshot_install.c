@@ -4981,6 +4981,34 @@ static int csi_activate_failed_seed_cases(struct csi_activate_scene *s)
     return failures;
 }
 
+/* The three secondary height indexes the activate stream drops inside the
+ * cutover transaction before the bulk anchor/nullifier copy and recreates
+ * (exact canonical DDL) after it. Both checks below pin the rollback half
+ * of that contract: the dropped indexes must never survive a rolled-back
+ * cutover as absent, nor a committed one. */
+static const char *const k_csi_height_indexes[] = {
+    "idx_sprout_anchors_height", "idx_sapling_anchors_height",
+    "idx_nullifiers_height",
+};
+
+static bool csi_height_indexes_present(sqlite3 *db)
+{
+    for (size_t i = 0;
+         i < sizeof(k_csi_height_indexes) /
+             sizeof(k_csi_height_indexes[0]); i++) {
+        char sql[160];
+        int n = snprintf(sql, sizeof(sql),
+                         "SELECT count(*) FROM sqlite_master "
+                         "WHERE type='index' AND name='%s'",
+                         k_csi_height_indexes[i]);
+        int64_t found = 0;
+        if (n <= 0 || (size_t)n >= sizeof(sql) ||
+            !candidate_query_i64(db, sql, &found) || found != 1)
+            return false;
+    }
+    return true;
+}
+
 static int csi_activate_post_seed_failure_cases(struct csi_activate_scene *s)
 {
     int failures=0;
@@ -5003,6 +5031,11 @@ static int csi_activate_post_seed_failure_cases(struct csi_activate_scene *s)
               hs_meta_present(s->pdb, NULLIFIER_BACKFILL_RESUME_KEY) &&
               hs_meta_present(s->pdb, REFOLD_IN_PROGRESS_KEY) &&
               stale_generation_metadata_present(s->pdb));
+    /* The bulk stream dropped and recreated the three height indexes inside
+     * the same BEGIN IMMEDIATE: the ROLLBACK must restore the prior indexes
+     * with the prior state, proving the drop was transactional. */
+    CSI_CHECK("activate: rolled-back cutover restores dropped height indexes",
+              csi_height_indexes_present(s->pdb));
     if (s->ares.prior_generation_path[0])
         (void)unlink(s->ares.prior_generation_path);
     return failures;
@@ -5043,6 +5076,11 @@ static int csi_activate_atomic_install_cases(
     CSI_CHECK("activate: installed coins/anchors/nullifiers match the bundle "
               "with COMPLETE (cursor 0) history",
               active_is(s->pdb, s->b));
+    /* The stream dropped the three height indexes before the bulk copy and
+     * rebuilt them inside the same transaction: after COMMIT the installed
+     * store must carry every canonical secondary index. */
+    CSI_CHECK("activate: committed store carries all three height indexes",
+              csi_height_indexes_present(s->pdb));
     return failures;
 }
 
