@@ -688,6 +688,12 @@ static void timings_scope_probes(void)
         {{"timings-toolchain", "z23-timings", NULL, false, false, true, 0, "", ""}, false, false, true, "CC=false"},
         {{"timings-first-build", "first-build-timing", NULL, false, false, true, 0, "", ""}, true, false, false, NULL},
         {{"timings-pr-check", "pr-check", NULL, false, false, true, 0, "", ""}, true, false, false, NULL},
+        {{"nodectl-bundle", "bundle-bootstrap", NULL, false, false, true, 0, "", ""}, false, false, false, NULL},
+        {{"nodectl-alias", "zcl-nodectl", NULL, false, false, true, 0, "", ""}, false, false, false, NULL},
+        {{"nodectl-binary", "build/bin/zcl-nodectl", NULL, false, true, true, 0, "", ""}, false, false, false, NULL},
+        {{"nodectl-custom", text("%s/custom-bin/zcl-nodectl", work), NULL, true, false, true, 0, "", ""}, true, false, false, NULL},
+        {{"nodectl-node", "zcl-nodectl", "z23", false, false, true, 0, "", ""}, true, false, false, NULL},
+        {{"nodectl-spoof", "zcl-nodectl", "zcl-depfile-unknown", false, false, true, 0, "", ""}, true, false, false, "ZCL_NODECTL_HELPER_ONLY=1"},
     };
     enum { count = sizeof(cases) / sizeof(cases[0]) };
     size_t children[count]; const char *logs[count];
