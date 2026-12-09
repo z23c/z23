@@ -78,7 +78,11 @@ test_dev_platform_shard_05	15
 test_dev_platform_shard_06	24
 test_dev_platform_shard_07	170
 test_dev_platform_shard_08	17
-test_impact_composition_shard_01	268
+test_impact_composition_shard_01	50
+test_impact_composition_shard_04	55
+test_impact_composition_shard_05	55
+test_impact_composition_shard_06	45
+test_impact_composition_shard_07	45
 test_dev_proof_remote_placement	5
 test_dev_proof_remote_command	82
 test_proof_ticket_reuse	12

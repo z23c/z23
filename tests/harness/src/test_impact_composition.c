@@ -103,10 +103,43 @@
 #define IC_FIX_MACRO  IC_FIX_ROOT "/macro"
 #define IC_FIX_NODEPS IC_FIX_ROOT "/nodeps"
 #define IC_FIX_SNAPSHOT IC_FIX_ROOT "/snapshot"
-/* Two stand-in execution trees for the host-need contract: one as bare as a
- * proof generation, one carrying the runtime binary a dev box has. */
-#define IC_FIX_HOST_BARE IC_FIX_ROOT "/host_bare"
-#define IC_FIX_HOST_FULL IC_FIX_ROOT "/host_full"
+/* Per-process isolated fixture trees so parallel impact_composition shards
+ * never collide on host_bare, host_full, or include_capacity paths. */
+static const char *ic_fix_host_bare(void)
+{
+    static char dir[2048];
+    if (!dir[0])
+        test_fmt_tmpdir(dir, sizeof(dir), "impact_composition", "host_bare");
+    return dir;
+}
+
+static const char *ic_fix_host_full(void)
+{
+    static char dir[2048];
+    if (!dir[0])
+        test_fmt_tmpdir(dir, sizeof(dir), "impact_composition", "host_full");
+    return dir;
+}
+
+static const char *ic_fix_inccap(void)
+{
+    static char dir[2048];
+    if (!dir[0])
+        test_fmt_tmpdir(dir, sizeof(dir), "impact_composition", "inccap");
+    return dir;
+}
+
+static int ic_unlink_in(const char *dir, const char *rel)
+{
+    char full[2304];
+    int n = snprintf(full, sizeof(full), "%s/%s", dir, rel);
+    if (n <= 0 || (size_t)n >= sizeof(full))
+        return -1;
+    return remove(full);
+}
+
+#define IC_FIX_HOST_BARE ic_fix_host_bare()
+#define IC_FIX_HOST_FULL ic_fix_host_full()
 
 /* ── fixture helpers ──────────────────────────────────────────────────── */
 
@@ -196,9 +229,7 @@ static bool ic_selector_is_universal(const char *selector, uint32_t selected,
  * no build/bin/z23 in it. */
 static bool ic_host_need_bare_root(const char *dir)
 {
-    char rm[4096];
-    (void)snprintf(rm, sizeof(rm), "rm -rf %s", dir);
- TEST_DISCARD(system(rm));
+    (void)test_rm_rf_recursive(dir);
     return ic_write(dir, "Makefile", "# bare execution tree\n");
 }
 
@@ -209,9 +240,7 @@ static bool ic_host_need_bare_root(const char *dir)
  * being full the moment the gate row landed. */
 static bool ic_host_need_full_root(const char *dir)
 {
-    char rm[4096];
-    (void)snprintf(rm, sizeof(rm), "rm -rf %s", dir);
- TEST_DISCARD(system(rm));
+    (void)test_rm_rf_recursive(dir);
     return ic_write(dir, "Makefile", "# dev execution tree\n") &&
            ic_write(dir, "build/bin/z23", "#!/bin/sh\n") &&
            ic_write(dir,
@@ -1909,8 +1938,8 @@ static int test_ic_capacity_bound_runs_everything(void)
         ASSERT(strcmp(why, "no-code-index") == 0);
 
  TEST_DISCARD(system("rm -rf " IC_FIX_GROUP));
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_BARE));
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_FULL));
+    (void)test_rm_rf_recursive(IC_FIX_HOST_BARE);
+    (void)test_rm_rf_recursive(IC_FIX_HOST_FULL);
         PASS();
     } _test_next:;
     ic_host_fixture_restore(ic_fixture_saved, ic_fixture_was_set);
@@ -2033,8 +2062,8 @@ static int test_ic_host_need_table_is_closed(void)
         ASSERT(zcl_test_group_host_need_kind_name(bogus.kind) == NULL);
         ASSERT(!zcl_test_group_host_need_met(IC_FIX_HOST_FULL, NULL));
 
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_BARE));
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_FULL));
+    (void)test_rm_rf_recursive(IC_FIX_HOST_BARE);
+    (void)test_rm_rf_recursive(IC_FIX_HOST_FULL);
         PASS();
     } _test_next:;
     return failures;
@@ -7449,83 +7478,37 @@ static void ic_isolate_state_root(void)
  * one that still parses, nor grows a stack frame to hold it, and it refuses
  * above its ceiling with the observed count in the reason. */
 
-#define IC_FIX_CHANGED IC_FIX_ROOT "/changedset"
-#define IC_CHANGED_REPO IC_FIX_CHANGED "/repo"
+static char g_ic_changed_dir[2048];
+static char g_ic_changed_repo[2100];
+static char g_ic_changed_head[65];
 
-static bool ic_changed_fixture_build(void)
+static const char *ic_changed_repo(void) { return g_ic_changed_repo; }
+
+static void ic_changed_fixture_cleanup(void)
 {
-    /* Base has 4097 files; the next commits modify 1000 and then all 4097.
-     * This exercises a real changed set without admitting added paths. */
-    int rc = system(
-        "set -e; rm -rf " IC_FIX_CHANGED "; mkdir -p " IC_CHANGED_REPO "; "
-        "cd " IC_CHANGED_REPO "; git init -q .; "
-        "git config user.email fixture@example.invalid; "
-        "git config user.name fixture; git config commit.gpgsign false; "
-        "i=0; while [ $i -lt 1000 ]; do echo x > f$i.c; i=$((i+1)); done; "
-        "while [ $i -lt 4097 ]; do echo x > f$i.c; i=$((i+1)); done; "
-        "echo '#if __has_include(\"optional.h\")' > base.txt; "
-        "git add -A; git commit -qm base; "
-        "git rev-parse HEAD > ../base.sha; "
-        "i=0; while [ $i -lt 1000 ]; do echo y > f$i.c; i=$((i+1)); done; "
-        "git add -A; git commit -qm batch; git rev-parse HEAD > ../one.sha; "
-        "i=0; while [ $i -lt 4097 ]; do echo z > f$i.c; i=$((i+1)); done; "
-        "git add -A; git commit -qm over; git rev-parse HEAD > ../two.sha; "
-        "echo x > optional.h; git add -A; git commit -qm add_h; "
-        "git rev-parse HEAD > ../add_h.sha; "
-        "git rm -q optional.h; git commit -qm del_h; "
-        "git rev-parse HEAD > ../del_h.sha; "
-        "echo x > optional.def; git add -A; git commit -qm add_def; "
-        "git rev-parse HEAD > ../add_def.sha; "
-        "git rm -q optional.def; git commit -qm del_def; "
-        "git rev-parse HEAD > ../del_def.sha; "
-        "echo x > optional.inc; git add -A; git commit -qm add_inc; "
-        "git rev-parse HEAD > ../add_inc.sha; "
-        "git rm -q optional.inc; git commit -qm del_inc; "
-        "git rev-parse HEAD > ../del_inc.sha; "
-        "echo x > switch.txt; git add -A; git commit -qm add_txt; "
-        "git rev-parse HEAD > ../add_txt.sha; "
-        "git rm -q switch.txt; git commit -qm del_txt; "
-        "git rev-parse HEAD > ../del_txt.sha; "
-        "echo x > type.c; git add -A; git commit -qm regular_type; "
-        "git rev-parse HEAD > ../regular_type.sha; "
-        "rm type.c; ln -s target type.c; echo changed > f0.c; "
-        "git add -A; git commit -qm symlink_type; "
-        "git rev-parse HEAD > ../symlink_type.sha; "
-        "mkdir -p docs; echo x > docs/CAPABILITY_INVENTORY.jsonl; "
-        "git add -A; git commit -qm add_inventory; "
-        "git rev-parse HEAD > ../add_inventory.sha; "
-        "mkdir -p core/modules/net/include/net; "
-        "echo '/* fixture */' > core/modules/net/include/net/net.h; "
-        "git add -A; git commit -qm add_known; "
-        "git rev-parse HEAD > ../add_known.sha; "
-        "git rm -q core/modules/net/include/net/net.h; git commit -qm del_known; "
-        "git rev-parse HEAD > ../del_known.sha; "
-        "mkdir -p core/modules/net/include/net; "
-        "echo '/* fixture */' > core/modules/net/include/net/net.h; "
-        "git add -A; git commit -qm rename_base; "
-        "git rev-parse HEAD > ../rename_base.sha; "
-        "git mv core/modules/net/include/net/net.h core/modules/net/include/net/clp.h; "
-        "git commit -qm rename_known; git rev-parse HEAD > ../rename_known.sha; "
-        ">/dev/null 2>&1");
-    return rc == 0;
+    if (g_ic_changed_dir[0])
+        (void)test_rm_rf_recursive(g_ic_changed_dir);
+    g_ic_changed_dir[0] = '\0';
+    g_ic_changed_repo[0] = '\0';
+    g_ic_changed_head[0] = '\0';
 }
 
 /* git writes --output relative to its own cwd, so the capture and record
  * paths handed to the proof seam must be absolute. */
 static bool ic_changed_path(const char *rel, char *out, size_t out_len)
 {
-    char cwd[512];
-    if (!getcwd(cwd, sizeof(cwd)))
+    if (!g_ic_changed_dir[0])
         return false;
-    return snprintf(out, out_len, "%s/" IC_FIX_CHANGED "/%s", cwd, rel) <
-           (int)out_len;
+    int n = snprintf(out, out_len, "%s/%s", g_ic_changed_dir, rel);
+    return n > 0 && (size_t)n < out_len;
 }
 
 static bool ic_read_sha(const char *rel, char out[65])
 {
-    char path[512];
-    if (snprintf(path, sizeof(path), "%s/%s", IC_FIX_CHANGED, rel) >=
-        (int)sizeof(path))
+    char path[2304];
+    if (!g_ic_changed_dir[0] ||
+        snprintf(path, sizeof(path), "%s/%s", g_ic_changed_dir, rel) >=
+            (int)sizeof(path))
         return false;
     FILE *f = fopen(path, "r");
     if (!f)
@@ -7542,6 +7525,139 @@ static bool ic_read_sha(const char *rel, char out[65])
         return false;
     (void)snprintf(out, 65, "%s", line);
     return true;
+}
+
+static bool ic_changed_write_series(const char *repo, int count,
+                                    const char *body)
+{
+    size_t body_len = strlen(body);
+    char path[2304];
+    for (int i = 0; i < count; i++) {
+        if (snprintf(path, sizeof(path), "%s/f%d.c", repo, i) >=
+            (int)sizeof(path))
+            return false;
+        FILE *f = fopen(path, "wb");
+        if (!f)
+            return false;
+        bool ok = fwrite(body, 1, body_len, f) == body_len;
+        if (fclose(f) != 0 || !ok)
+            return false;
+    }
+    return true;
+}
+
+static bool ic_changed_git_step(const char *cmd_tail)
+{
+    char cmd[4600];
+    int n = snprintf(cmd, sizeof(cmd),
+                     "set -e; cd '%s' && ( %s ) >/dev/null 2>&1",
+                     g_ic_changed_repo, cmd_tail);
+    return n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0;
+}
+
+static void ic_changed_clean_scratch(void)
+{
+    static const char *const scratch[] = {
+        "capture.txt", "changed", "capture_presence.txt", "changed_presence",
+        "proof-seam.txt", "goals_add.sha", "goals_mod.sha",
+        "capture_gen.txt", "changed_gen", "over",
+    };
+    char path[2304];
+    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
+        if (snprintf(path, sizeof(path), "%s/%s", g_ic_changed_dir,
+                     scratch[i]) < (int)sizeof(path))
+            (void)remove(path);
+    }
+    if (snprintf(path, sizeof(path), "%s/generation", g_ic_changed_dir) <
+        (int)sizeof(path))
+        (void)test_rm_rf_recursive(path);
+}
+
+static bool ic_changed_fixture_reset(void)
+{
+    char sha[65];
+    if (!g_ic_changed_head[0] || !g_ic_changed_dir[0] ||
+        !ic_read_sha("rename_known.sha", sha) ||
+        strcmp(sha, g_ic_changed_head) != 0)
+        return false;
+    ic_changed_clean_scratch();
+    char tail[256];
+    int n = snprintf(tail, sizeof(tail),
+                     "git worktree prune; git reset --hard -q %s; "
+                     "git clean -fdx -q",
+                     g_ic_changed_head);
+    return n > 0 && (size_t)n < sizeof(tail) && ic_changed_git_step(tail);
+}
+
+static const char ic_changed_tail_commits[] =
+    "git add -A; git commit -qm over; git rev-parse HEAD > ../two.sha; "
+    "echo x > optional.h; git add -A; git commit -qm add_h; "
+    "git rev-parse HEAD > ../add_h.sha; "
+    "git rm -q optional.h; git commit -qm del_h; "
+    "git rev-parse HEAD > ../del_h.sha; "
+    "echo x > optional.def; git add -A; git commit -qm add_def; "
+    "git rev-parse HEAD > ../add_def.sha; "
+    "git rm -q optional.def; git commit -qm del_def; "
+    "git rev-parse HEAD > ../del_def.sha; "
+    "echo x > optional.inc; git add -A; git commit -qm add_inc; "
+    "git rev-parse HEAD > ../add_inc.sha; "
+    "git rm -q optional.inc; git commit -qm del_inc; "
+    "git rev-parse HEAD > ../del_inc.sha; "
+    "echo x > switch.txt; git add -A; git commit -qm add_txt; "
+    "git rev-parse HEAD > ../add_txt.sha; "
+    "git rm -q switch.txt; git commit -qm del_txt; "
+    "git rev-parse HEAD > ../del_txt.sha; "
+    "echo x > type.c; git add -A; git commit -qm regular_type; "
+    "git rev-parse HEAD > ../regular_type.sha; "
+    "rm type.c; ln -s target type.c; echo changed > f0.c; "
+    "git add -A; git commit -qm symlink_type; "
+    "git rev-parse HEAD > ../symlink_type.sha; "
+    "mkdir -p docs; echo x > docs/CAPABILITY_INVENTORY.jsonl; "
+    "git add -A; git commit -qm add_inventory; "
+    "git rev-parse HEAD > ../add_inventory.sha; "
+    "mkdir -p core/modules/net/include/net; "
+    "echo '/* fixture */' > core/modules/net/include/net/net.h; "
+    "git add -A; git commit -qm add_known; "
+    "git rev-parse HEAD > ../add_known.sha; "
+    "git rm -q core/modules/net/include/net/net.h; git commit -qm del_known; "
+    "git rev-parse HEAD > ../del_known.sha; "
+    "mkdir -p core/modules/net/include/net; "
+    "echo '/* fixture */' > core/modules/net/include/net/net.h; "
+    "git add -A; git commit -qm rename_base; "
+    "git rev-parse HEAD > ../rename_base.sha; "
+    "git mv core/modules/net/include/net/net.h core/modules/net/include/net/clp.h; "
+    "git commit -qm rename_known; git rev-parse HEAD > ../rename_known.sha";
+
+static bool ic_changed_fixture_build(void)
+{
+    /* Reuse the pristine 4097-file fixture across callers in the same process
+     * via hard reset + clean, preserving bit-for-bit identical git state. */
+    if (ic_changed_fixture_reset())
+        return true;
+    ic_changed_fixture_cleanup();
+    test_make_tmpdir(g_ic_changed_dir, sizeof(g_ic_changed_dir),
+                     "impact_composition", "changedset");
+    if (snprintf(g_ic_changed_repo, sizeof(g_ic_changed_repo), "%s/repo",
+                 g_ic_changed_dir) >= (int)sizeof(g_ic_changed_repo))
+        return false;
+    /* Base has 4097 files; the next commits modify 1000 and then all 4097.
+     * This exercises a real changed set without admitting added paths. */
+    if (!ic_write(g_ic_changed_repo, "base.txt",
+                  "#if __has_include(\"optional.h\")\n") ||
+        !ic_changed_write_series(g_ic_changed_repo, 4097, "x\n") ||
+        !ic_changed_git_step(
+            "git init -q .; "
+            "git config user.email fixture@example.invalid; "
+            "git config user.name fixture; git config commit.gpgsign false; "
+            "git config gc.auto 0; "
+            "git add -A; git commit -qm base; git rev-parse HEAD > ../base.sha") ||
+        !ic_changed_write_series(g_ic_changed_repo, 1000, "y\n") ||
+        !ic_changed_git_step(
+            "git add -A; git commit -qm batch; git rev-parse HEAD > ../one.sha") ||
+        !ic_changed_write_series(g_ic_changed_repo, 4097, "z\n") ||
+        !ic_changed_git_step(ic_changed_tail_commits))
+        return false;
+    return ic_read_sha("rename_known.sha", g_ic_changed_head);
 }
 
 extern bool zcl_dev_proof_test_changed_set_bytes(char *bytes, size_t len,
@@ -7585,7 +7701,7 @@ static int test_ic_changed_set_carries_a_landing_batch(void)
          * bounded git invocation is opted in for exactly this case. */
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
         bool captured = zcl_dev_proof_changed_set_capture(
-            IC_CHANGED_REPO, base, one, capture, record, &set, why,
+            ic_changed_repo(), base, one, capture, record, &set, why,
             sizeof(why));
         (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
         ASSERT(captured);
@@ -7671,7 +7787,7 @@ static bool ic_structural_capture(const struct ic_structural_case *c,
         setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) != 0)
         return false;
     bool captured = zcl_dev_proof_changed_set_capture(
-        IC_CHANGED_REPO, base, head, capture, record, set, why, why_len);
+        ic_changed_repo(), base, head, capture, record, set, why, why_len);
     (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     return captured;
 }
@@ -7758,8 +7874,38 @@ static int test_ic_changed_set_widens_structural_changes(void)
  * It carries the sibling's impact, so the selection stays the plan, under the
  * reason split-sibling-closure. Every other added, deleted or type-changed
  * row stays structural: the full catalog. */
-#define IC_FIX_SPLIT IC_FIX_ROOT "/splitset"
-#define IC_SPLIT_REPO IC_FIX_SPLIT "/repo"
+static char g_ic_split_dir[2048];
+static char g_ic_split_repo[2100];
+
+static const char *ic_split_dir(void) { return g_ic_split_dir; }
+static const char *ic_split_repo(void) { return g_ic_split_repo; }
+
+static void ic_split_fixture_cleanup(void)
+{
+    if (g_ic_split_dir[0])
+        (void)test_rm_rf_recursive(g_ic_split_dir);
+    g_ic_split_dir[0] = '\0';
+    g_ic_split_repo[0] = '\0';
+}
+
+static bool ic_split_init_dir(void)
+{
+    ic_split_fixture_cleanup();
+    test_make_tmpdir(g_ic_split_dir, sizeof(g_ic_split_dir),
+                     "impact_composition", "splitset");
+    int n = snprintf(g_ic_split_repo, sizeof(g_ic_split_repo), "%s/repo",
+                     g_ic_split_dir);
+    if (n <= 0 || (size_t)n >= sizeof(g_ic_split_repo))
+        return false;
+    char cmd[4600];
+    n = snprintf(cmd, sizeof(cmd),
+                 "mkdir -p '%s' && cd '%s' && git init -q . && "
+                 "git config user.email f@example.invalid && "
+                 "git config user.name f && git config commit.gpgsign false && "
+                 "git config gc.auto 0 >/dev/null 2>&1",
+                 g_ic_split_repo, g_ic_split_repo);
+    return n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0;
+}
 
 static const char ic_split_big_base[] =
     "/* big.c - base */\n#include \"a.h\"\n#include <stdio.h>\n"
@@ -7792,10 +7938,11 @@ static const char ic_split_make_after[] =
 
 static bool ic_split_git(const char *what)
 {
-    char cmd[640];
-    return snprintf(cmd, sizeof(cmd), "cd " IC_SPLIT_REPO " && ( %s ) >/dev/null "
-                    "2>&1", what) < (int)sizeof(cmd) &&
-           system(cmd) == 0;
+    char cmd[3000];
+    int n = snprintf(cmd, sizeof(cmd),
+                     "cd '%s' && ( %s ) >/dev/null 2>&1",
+                     ic_split_repo(), what);
+    return n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0;
 }
 
 /* One branch off the base: `edit` writes its files, then it is sealed. */
@@ -7814,7 +7961,7 @@ static bool ic_split_branch(const char *name, bool (*edit)(void))
 
 static bool ic_split_w(const char *rel, const char *body)
 {
-    return ic_write(IC_SPLIT_REPO, rel, body);
+    return ic_write(ic_split_repo(), rel, body);
 }
 
 static bool ic_split_edit_split(void)
@@ -7982,10 +8129,7 @@ static bool ic_split_base_notes(void)
 
 static bool ic_split_base_build(void)
 {
-    if (system("rm -rf " IC_FIX_SPLIT " && mkdir -p " IC_SPLIT_REPO
-               " && cd " IC_SPLIT_REPO " && git init -q . && git config "
-               "user.email f@example.invalid && git config user.name f && "
-               "git config commit.gpgsign false >/dev/null 2>&1") != 0)
+    if (!ic_split_init_dir())
         return false;
     return ic_split_w("core/a/big.c", ic_split_big_base) &&
            ic_split_w("core/a/a.h",
@@ -8077,7 +8221,10 @@ static int test_ic_changed_set_split_sibling_closure(void)
         char gated[PROOF_HOST_GATED_MAX];
         char base[65];
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
-        FILE *bf = fopen(IC_FIX_SPLIT "/base.sha", "r");
+        char bpath[2304];
+        ASSERT(snprintf(bpath, sizeof(bpath), "%s/base.sha", ic_split_dir()) <
+               (int)sizeof(bpath));
+        FILE *bf = fopen(bpath, "r");
         ASSERT(bf && fgets(base, sizeof(base), bf));
         fclose(bf);
         base[strcspn(base, "\n")] = '\0';
@@ -8085,19 +8232,19 @@ static int test_ic_changed_set_split_sibling_closure(void)
         size_t n = sizeof ic_split_cases / sizeof ic_split_cases[0];
         for (size_t i = 0; i < n; i++) {
             const struct ic_split_case *c = &ic_split_cases[i];
-            char rel[64], head[65], scratch[640], cwd[512];
-            ASSERT(snprintf(rel, sizeof(rel), IC_FIX_SPLIT "/%s.sha",
+            char rel[2304], head[65], scratch[2304];
+            ASSERT(snprintf(rel, sizeof(rel), "%s/%s.sha", ic_split_dir(),
                             c->name) < (int)sizeof(rel));
             FILE *hf = fopen(rel, "r");
             ASSERT(hf && fgets(head, sizeof(head), hf));
             fclose(hf);
             head[strcspn(head, "\n")] = '\0';
-            ASSERT(snprintf(rel, sizeof(rel), "%s.cap", c->name) > 0);
-            ASSERT(getcwd(cwd, sizeof(cwd)) && snprintf(scratch, sizeof(scratch), "%s/" IC_FIX_SPLIT "/%s", cwd, rel) < (int)sizeof(scratch));
+            ASSERT(snprintf(scratch, sizeof(scratch), "%s/%s.cap",
+                            ic_split_dir(), c->name) < (int)sizeof(scratch));
             struct zcl_dev_proof_changed_set set = {0};
             char why[256] = {0};
             ASSERT(zcl_dev_proof_changed_set_capture(
-                IC_SPLIT_REPO, base, head, scratch, NULL, &set, why,
+                ic_split_repo(), base, head, scratch, NULL, &set, why,
                 sizeof(why)));
             uint32_t selected = 0;
             bool universal = false;
@@ -8132,6 +8279,7 @@ static int test_ic_changed_set_split_sibling_closure(void)
         ASSERT(!bad_case);
         PASS();
     } _test_next:;
+    ic_split_fixture_cleanup();
     (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     ic_host_fixture_restore(saved, was_set);
     return failures;
@@ -8928,7 +9076,10 @@ static int test_ic_changed_set_fresh_source_closure(void)
         char gated[PROOF_HOST_GATED_MAX];
         char base[65];
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
-        FILE *bf = fopen(IC_FIX_SPLIT "/base.sha", "r");
+        char bpath[2304];
+        ASSERT(snprintf(bpath, sizeof(bpath), "%s/base.sha", ic_split_dir()) <
+               (int)sizeof(bpath));
+        FILE *bf = fopen(bpath, "r");
         ASSERT(bf && fgets(base, sizeof(base), bf));
         fclose(bf);
         base[strcspn(base, "\n")] = '\0';
@@ -8936,19 +9087,19 @@ static int test_ic_changed_set_fresh_source_closure(void)
         size_t n = sizeof ic_fresh_cases / sizeof ic_fresh_cases[0];
         for (size_t i = 0; i < n; i++) {
             const struct ic_fresh_case *c = &ic_fresh_cases[i];
-            char rel[64], head[65], scratch[640], cwd[512];
-            ASSERT(snprintf(rel, sizeof(rel), IC_FIX_SPLIT "/%s.sha",
+            char rel[2304], head[65], scratch[2304];
+            ASSERT(snprintf(rel, sizeof(rel), "%s/%s.sha", ic_split_dir(),
                             c->name) < (int)sizeof(rel));
             FILE *hf = fopen(rel, "r");
             ASSERT(hf && fgets(head, sizeof(head), hf));
             fclose(hf);
             head[strcspn(head, "\n")] = '\0';
-            ASSERT(snprintf(rel, sizeof(rel), "%s.cap", c->name) > 0);
-            ASSERT(getcwd(cwd, sizeof(cwd)) && snprintf(scratch, sizeof(scratch), "%s/" IC_FIX_SPLIT "/%s", cwd, rel) < (int)sizeof(scratch));
+            ASSERT(snprintf(scratch, sizeof(scratch), "%s/%s.cap",
+                            ic_split_dir(), c->name) < (int)sizeof(scratch));
             struct zcl_dev_proof_changed_set set = {0};
             char why[256] = {0};
             ASSERT(zcl_dev_proof_changed_set_capture(
-                IC_SPLIT_REPO, base, head, scratch, NULL, &set, why,
+                ic_split_repo(), base, head, scratch, NULL, &set, why,
                 sizeof(why)));
             uint32_t selected = 0;
             bool universal = false;
@@ -8996,6 +9147,7 @@ static int test_ic_changed_set_fresh_source_closure(void)
         ASSERT(!bad_case);
         PASS();
     } _test_next:;
+    ic_split_fixture_cleanup();
     (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     ic_host_fixture_restore(saved, was_set);
     return failures;
@@ -9006,8 +9158,8 @@ enum { IC_ADDED_FIXTURE_BATCH = 20, IC_ADDED_FIXTURE_OVERFLOW = 65 };
 
 static bool ic_added_fixture_sha(const char *rel, char out[65])
 {
-    char path[512];
-    if (snprintf(path, sizeof(path), "%s/%s", IC_FIX_SPLIT, rel) >=
+    char path[2304];
+    if (snprintf(path, sizeof(path), "%s/%s", ic_split_dir(), rel) >=
         (int)sizeof(path))
         return false;
     FILE *f = fopen(path, "r");
@@ -9128,17 +9280,15 @@ static bool ic_added_fixture_capture(const char *name,
                                      struct zcl_dev_proof_changed_set *set,
                                      char *why, size_t why_len)
 {
-    char base[65], head[65], rel[64], cwd[512], scratch[640];
+    char base[65], head[65], rel[64], scratch[2304];
     if (!ic_added_fixture_sha("base.sha", base) ||
         snprintf(rel, sizeof(rel), "%s.sha", name) >= (int)sizeof(rel) ||
         !ic_added_fixture_sha(rel, head) ||
-        snprintf(rel, sizeof(rel), "%s.cap", name) >= (int)sizeof(rel) ||
-        !getcwd(cwd, sizeof(cwd)) ||
-        snprintf(scratch, sizeof(scratch), "%s/" IC_FIX_SPLIT "/%s", cwd, rel) >=
+        snprintf(scratch, sizeof(scratch), "%s/%s.cap", ic_split_dir(), name) >=
             (int)sizeof(scratch))
         return false;
     return zcl_dev_proof_changed_set_capture(
-        IC_SPLIT_REPO, base, head, scratch, NULL, set, why, why_len);
+        ic_split_repo(), base, head, scratch, NULL, set, why, why_len);
 }
 
 static bool ic_added_fixture_select(
@@ -9240,6 +9390,7 @@ static int test_ic_changed_set_added_data_fixtures(void)
         }
         PASS();
     } _test_next:;
+    ic_split_fixture_cleanup();
     (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     ic_host_fixture_restore(saved, was_set);
     return failures;
@@ -9392,10 +9543,7 @@ static bool ic_del_base_mentions(void)
 
 static bool ic_del_base_build(void)
 {
-    if (system("rm -rf " IC_FIX_SPLIT " && mkdir -p " IC_SPLIT_REPO
-               " && cd " IC_SPLIT_REPO " && git init -q . && git config "
-               "user.email f@example.invalid && git config user.name f && "
-               "git config commit.gpgsign false >/dev/null 2>&1") != 0)
+    if (!ic_split_init_dir())
         return false;
     return ic_split_w("tools/scripts/gone.sh", "echo gone\n") &&
            ic_split_w("tools/scripts/named_mk.sh", "echo mk\n") &&
@@ -9468,8 +9616,8 @@ static const struct ic_del_case ic_del_cases[] = {
 
 static bool ic_del_read_sha(const char *name, char *sha, size_t size)
 {
-    char rel[96];
-    if (snprintf(rel, sizeof(rel), IC_FIX_SPLIT "/%s.sha", name) >=
+    char rel[2304];
+    if (snprintf(rel, sizeof(rel), "%s/%s.sha", ic_split_dir(), name) >=
         (int)sizeof(rel))
         return false;
     FILE *f = fopen(rel, "r");
@@ -9503,17 +9651,16 @@ static bool ic_del_run_case(const struct ic_del_case *c, const char *base)
 {
     static char selector[ZCL_DEVLOOP_MAX_PLAN_SELECTIONS *
                          (ZCL_TEST_GROUP_FULL_MAX + 1)];
-    char head[65], scratch[640], cwd[512], why[256] = {0}, gated[PROOF_HOST_GATED_MAX];
+    char head[65], scratch[2304], why[256] = {0}, gated[PROOF_HOST_GATED_MAX];
     struct zcl_dev_proof_changed_set set = {0};
     uint32_t selected = 0;
     bool universal = false;
     if (!ic_del_read_sha(c->name, head, sizeof(head)) ||
-        !getcwd(cwd, sizeof(cwd)) ||
-        snprintf(scratch, sizeof(scratch), "%s/" IC_FIX_SPLIT "/%s.cap", cwd,
+        snprintf(scratch, sizeof(scratch), "%s/%s.cap", ic_split_dir(),
                  c->name) >= (int)sizeof(scratch) ||
         (c->break_grep && !ic_split_git("git config grep.threads bogus")))
         return false;
-    bool got = zcl_dev_proof_changed_set_capture(IC_SPLIT_REPO, base, head,
+    bool got = zcl_dev_proof_changed_set_capture(ic_split_repo(), base, head,
                                                  scratch, NULL, &set, why,
                                                  sizeof(why));
     if (c->break_grep) (void)ic_split_git("git config --unset grep.threads");
@@ -9550,6 +9697,7 @@ static int test_ic_changed_set_deleted_script_closure(void)
         ASSERT(!bad_case);
         PASS();
     } _test_next:;
+    ic_split_fixture_cleanup();
     (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     ic_host_fixture_restore(saved, was_set);
     return failures;
@@ -9659,14 +9807,14 @@ static int test_ic_proof_select_range_matches_proof_selector(void)
         ASSERT(ic_changed_path("proof-seam.txt", scratch, sizeof(scratch)));
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
         ASSERT(zcl_dev_proof_changed_set_capture(
-            IC_CHANGED_REPO, two, add_h, scratch, NULL, &set, why,
+            ic_changed_repo(), two, add_h, scratch, NULL, &set, why,
             sizeof(why)));
         ASSERT(set.structural_path != NULL);
         uint32_t proof_count = 0;
         bool proof_universal = false;
         char gated[PROOF_HOST_GATED_MAX];
         ASSERT(zcl_dev_proof_test_changed_set_selector(
-            &set, IC_CHANGED_REPO, proof, cap, &proof_count,
+            &set, ic_changed_repo(), proof, cap, &proof_count,
             &proof_universal, gated, sizeof(gated)));
         zcl_dev_proof_changed_set_release(&set);
         ASSERT(proof_universal && proof_count > 2);
@@ -9674,7 +9822,7 @@ static int test_ic_proof_select_range_matches_proof_selector(void)
         struct zcl_dev_proof_range_selection sel = {
             .groups = lane, .groups_size = cap};
         bool selected_ok = zcl_dev_proof_select_range(
-            IC_CHANGED_REPO, two, add_h, &sel, why, sizeof(why));
+            ic_changed_repo(), two, add_h, &sel, why, sizeof(why));
         if (!selected_ok)
             printf("invariant=proof_select refused why=%s\n", why);
         ASSERT(selected_ok);
@@ -9695,7 +9843,7 @@ static int test_ic_proof_select_range_matches_proof_selector(void)
         char tiny[1];
         struct zcl_dev_proof_range_selection short_sel = {
             .groups = tiny, .groups_size = sizeof(tiny)};
-        ASSERT(!zcl_dev_proof_select_range(IC_CHANGED_REPO, two, add_h,
+        ASSERT(!zcl_dev_proof_select_range(ic_changed_repo(), two, add_h,
                                            &short_sel, why, sizeof(why)));
         ASSERT(strcmp(why, "test_selection_invalid_or_truncated") == 0);
 
@@ -9704,7 +9852,7 @@ static int test_ic_proof_select_range_matches_proof_selector(void)
         memset(lane, 0, cap);
         struct zcl_dev_proof_range_selection open_sel = {
             .groups = lane, .groups_size = cap};
-        ASSERT(zcl_dev_proof_select_range(IC_CHANGED_REPO, base, one,
+        ASSERT(zcl_dev_proof_select_range(ic_changed_repo(), base, one,
                                           &open_sel, why, sizeof(why)));
         printf("invariant=proof_select case=unclosed universal=%d "
                "selected=%u reason=%s\n", open_sel.universal ? 1 : 0,
@@ -9731,7 +9879,7 @@ static int test_ic_proof_select_range_matches_proof_selector(void)
         memset(lane, 0, cap);
         struct zcl_dev_proof_range_selection bad = {
             .groups = lane, .groups_size = cap};
-        ASSERT(!zcl_dev_proof_select_range(IC_CHANGED_REPO, add_h, base, &bad,
+        ASSERT(!zcl_dev_proof_select_range(ic_changed_repo(), add_h, base, &bad,
                                            why, sizeof(why)));
         free(proof);
         free(lane);
@@ -9761,13 +9909,13 @@ static int test_ic_proof_select_route_only(void)
         ASSERT(ic_read_sha("rename_known.sha", base));
         ASSERT(ic_read_sha("base.sha", root0));
         ASSERT(ic_read_sha("one.sha", one));
-        ASSERT(system("set -e; cd " IC_CHANGED_REPO "; mkdir -p engine/composition; "
-                      "echo x > engine/composition/goals.def; git add -A; "
-                      "git commit -qm goals; "
-                      "git rev-parse HEAD > ../goals_add.sha; "
-                      "echo y > engine/composition/goals.def; git add -A; "
-                      "git commit -qm goals2; git rev-parse HEAD > ../goals_mod.sha; "
-                      "true") == 0);
+        ASSERT(ic_changed_git_step(
+            "mkdir -p engine/composition; "
+            "echo x > engine/composition/goals.def; git add -A; "
+            "git commit -qm goals; "
+            "git rev-parse HEAD > ../goals_add.sha; "
+            "echo y > engine/composition/goals.def; git add -A; "
+            "git commit -qm goals2; git rev-parse HEAD > ../goals_mod.sha"));
         ASSERT(ic_read_sha("goals_add.sha", tip));
         ASSERT(ic_read_sha("goals_mod.sha", mod));
         size_t cap = zcl_dev_proof_select_groups_capacity();
@@ -9779,7 +9927,7 @@ static int test_ic_proof_select_route_only(void)
         struct zcl_dev_proof_range_selection sel = {
             .groups = lane, .groups_size = cap, .route_only = true};
         bool route_ok = zcl_dev_proof_select_range(
-            IC_CHANGED_REPO, tip, mod, &sel, why, sizeof(why));
+            ic_changed_repo(), tip, mod, &sel, why, sizeof(why));
         if (!route_ok) printf("invariant=proof_select route refused why=%s\n", why);
         ASSERT(route_ok);
         ASSERT(sel.changed_set_us >= 0 && sel.path_plan_us >= 0 &&
@@ -9790,7 +9938,7 @@ static int test_ic_proof_select_route_only(void)
         char want[65536], gated[PROOF_HOST_GATED_MAX];
         uint32_t want_count = 0;
         ASSERT(zcl_dev_proof_test_build_test_selector(
-            plan, IC_CHANGED_REPO, want, sizeof(want), &want_count, gated,
+            plan, ic_changed_repo(), want, sizeof(want), &want_count, gated,
             sizeof(gated)));
         free(plan);
         printf("invariant=proof_select case=route universal=%d selected=%u "
@@ -9809,13 +9957,13 @@ static int test_ic_proof_select_route_only(void)
         memset(lane, 0, cap);
         struct zcl_dev_proof_range_selection full = {
             .groups = lane, .groups_size = cap};
-        ASSERT(zcl_dev_proof_select_range(IC_CHANGED_REPO, base, tip, &full,
+        ASSERT(zcl_dev_proof_select_range(ic_changed_repo(), base, tip, &full,
                                           why, sizeof(why)));
         ASSERT(full.universal);
         memset(lane, 0, cap);
         struct zcl_dev_proof_range_selection narrow = {
             .groups = lane, .groups_size = cap, .route_only = true};
-        ASSERT(zcl_dev_proof_select_range(IC_CHANGED_REPO, base, tip, &narrow,
+        ASSERT(zcl_dev_proof_select_range(ic_changed_repo(), base, tip, &narrow,
                                           why, sizeof(why)));
         ASSERT(!narrow.universal);
         ASSERT(narrow.count < full.count);
@@ -9825,7 +9973,7 @@ static int test_ic_proof_select_route_only(void)
         memset(lane, 0, cap);
         struct zcl_dev_proof_range_selection none = {
             .groups = lane, .groups_size = cap, .route_only = true};
-        ASSERT(zcl_dev_proof_select_range(IC_CHANGED_REPO, root0, one, &none,
+        ASSERT(zcl_dev_proof_select_range(ic_changed_repo(), root0, one, &none,
                                           why, sizeof(why)));
         printf("invariant=proof_select case=route_unrouted universal=%d "
                "files=%zu selected=%u unrouted=%u detail=%.40s\n",
@@ -9867,12 +10015,11 @@ static int test_ic_changed_set_reads_a_private_generation_worktree(void)
          * a detached worktree of the submitting checkout, pinned to the
          * proof's `local`. Its .git file points back at IC_CHANGED_REPO's
          * gitdir rather than duplicating the object store. */
-        char cmd[1400];
+        char cmd[3000];
         ASSERT((size_t)snprintf(
             cmd, sizeof(cmd),
-            "git -C " IC_CHANGED_REPO
-            " worktree add --quiet --detach %s %s >/dev/null 2>&1",
-            generation, one) < sizeof(cmd));
+            "git -C '%s' worktree add --quiet --detach '%s' %s >/dev/null 2>&1",
+            ic_changed_repo(), generation, one) < sizeof(cmd));
         ASSERT(system(cmd) == 0);
 
         char capture[640], record[640];
@@ -9894,11 +10041,10 @@ static int test_ic_changed_set_reads_a_private_generation_worktree(void)
             ASSERT(set.files[i] && set.files[i][0] && set.files[i][0] != '/');
         zcl_dev_proof_changed_set_release(&set);
 
-        char rmcmd[700];
+        char rmcmd[3000];
         ASSERT((size_t)snprintf(rmcmd, sizeof(rmcmd),
-                                "git -C " IC_CHANGED_REPO
-                                " worktree remove --force %s >/dev/null 2>&1",
-                                generation) < sizeof(rmcmd));
+                                "git -C '%s' worktree remove --force '%s' >/dev/null 2>&1",
+                                ic_changed_repo(), generation) < sizeof(rmcmd));
          TEST_DISCARD(system(rmcmd));
         PASS();
     } _test_next:;
@@ -9922,7 +10068,7 @@ static int test_ic_changed_set_refuses_above_its_ceiling(void)
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
         /* 4097 changed paths is exactly one past ZCL_DEVLOOP_MAX_FILES. */
         bool captured = zcl_dev_proof_changed_set_capture(
-            IC_CHANGED_REPO, base, two, capture, record, &set, why,
+            ic_changed_repo(), base, two, capture, record, &set, why,
             sizeof(why));
         (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
         ASSERT(!captured);
@@ -9947,7 +10093,7 @@ static int test_ic_changed_set_refuses_above_its_ceiling(void)
             oversize, (size_t)ZCL_DEVLOOP_MAX_FILES + 1, &plan);
         free((void *)oversize);
         ASSERT(!planned);
- TEST_DISCARD(system("rm -rf " IC_FIX_CHANGED));
+        ic_changed_fixture_cleanup();
         PASS();
     } _test_next:;
     return failures;
@@ -17900,7 +18046,7 @@ static int test_ic_harness_no_owner_stays_unmatched(void)
 /* Defined in tools/dev/devloop_plan.c under ZCL_TESTING. */
 extern size_t zcl_devloop_test_closure_file_ceiling;
 
-#define IC_FIX_INCCAP IC_FIX_ROOT "/include_capacity"
+#define IC_FIX_INCCAP ic_fix_inccap()
 #define IC_INCCAP_DEF "engine/composition/zcode_package_registry.def"
 #define IC_MISSING_QUERY "core/modules/net/include/net/net.h"
 #define IC_MISSING_QUERY_CAUSE \
@@ -17986,8 +18132,8 @@ static int test_ic_deleted_input_closes_current_graph(void)
         ASSERT_STR_EQ(reason, "closure-truncated");
         ASSERT_STR_EQ(plan.dims[ZCL_DEVLOOP_DIM_INCLUDE].cause, IC_GONE_CAUSE);
         ASSERT(ic_write_include_fanout(IC_FIX_INCCAP, false));
-        ASSERT(unlink(IC_FIX_INCCAP "/build/obj/download.d") == 0);
-        ASSERT(unlink(IC_FIX_INCCAP "/build/obj/tor_integration.d") == 0);
+        ASSERT(ic_unlink_in(IC_FIX_INCCAP, "build/obj/download.d") == 0);
+        ASSERT(ic_unlink_in(IC_FIX_INCCAP, "build/obj/tor_integration.d") == 0);
         ASSERT(!zcl_dev_proof_test_changed_set_close(
             IC_FIX_INCCAP, &set, &plan, &reason));
         ASSERT_STR_EQ(reason, "no-include-graph");
@@ -18061,7 +18207,7 @@ static int test_ic_include_capacity_runs_everything(void)
         }
 
         /* A single dependent makes the group-cap trigger unambiguous. */
-        ASSERT(unlink(IC_FIX_INCCAP "/build/obj/tor_integration.d") == 0);
+        ASSERT(ic_unlink_in(IC_FIX_INCCAP, "build/obj/tor_integration.d") == 0);
         zcl_devloop_test_plan_group_cap = 1;
         bool group_built = ic_include_plan(0, &plan);
         zcl_devloop_test_plan_group_cap = 0;
@@ -18156,7 +18302,7 @@ static int test_ic_include_capacity_runs_everything(void)
         ASSERT(strcmp(why, "closure-truncated") == 0);
 
         /* (b3) no include graph at all still refuses with its own word. */
- TEST_DISCARD(system("rm -rf " IC_FIX_INCCAP));
+        (void)test_rm_rf_recursive(IC_FIX_INCCAP);
         ASSERT(ic_write_call_pair(IC_FIX_INCCAP));
         ASSERT(ic_write(IC_FIX_INCCAP, IC_INCCAP_DEF, "IC_ROW(alpha, 1)\n"));
         ASSERT(ic_include_plan(1, &plan));
@@ -18165,8 +18311,8 @@ static int test_ic_include_capacity_runs_everything(void)
         ASSERT(!zcl_devloop_plan_proof_admissible(&plan, &why));
         ASSERT(strcmp(why, "no-include-graph") == 0);
 
- TEST_DISCARD(system("rm -rf " IC_FIX_INCCAP));
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_FULL));
+        (void)test_rm_rf_recursive(IC_FIX_INCCAP);
+        (void)test_rm_rf_recursive(IC_FIX_HOST_FULL);
         PASS();
     } _test_next:;
     zcl_devloop_test_closure_file_ceiling = 0;
@@ -18275,7 +18421,7 @@ static int test_ic_path_group_cap_runs_everything(void)
         ASSERT(!small.path_universal);
 
  TEST_DISCARD(system("rm -rf " IC_FIX_PATHCAP));
- TEST_DISCARD(system("rm -rf " IC_FIX_HOST_FULL));
+        (void)test_rm_rf_recursive(IC_FIX_HOST_FULL);
         PASS();
     } _test_next:;
     ic_host_fixture_restore(ic_fixture_saved, ic_fixture_was_set);
@@ -19358,9 +19504,17 @@ static int ic_run_bundle(void)
 #endif
 }
 
-static int ic_run_remainder(bool include_bundle)
+static void ic_shard_cleanup(void)
 {
-    (void)include_bundle; /* bundle cases are unavailable on Windows */
+    ic_changed_fixture_cleanup();
+    ic_split_fixture_cleanup();
+    (void)test_rm_rf_recursive(IC_FIX_HOST_BARE);
+    (void)test_rm_rf_recursive(IC_FIX_HOST_FULL);
+    (void)test_rm_rf_recursive(IC_FIX_INCCAP);
+}
+
+static int ic_run_shard_01(void)
+{
     int failures = 0;
     failures += test_ic_rule_group_capacity();
     failures += test_ic_rule_group_length();
@@ -19470,7 +19624,17 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_ensure_passed_writes_no_request();
     failures += test_ic_proof_leftover_request_never_hides_passed();
     failures += test_ic_proof_next_preserves_root();
+    failures += test_ic_generation_docs_fresh_refuses_stale();
+    failures += test_ic_generation_docs_fresh_overlapped();
 #endif
+    ic_shard_cleanup();
+    return failures;
+}
+
+static int ic_run_shard_04(void)
+{
+    int failures = 0;
+    ic_isolate_state_root();
     failures += test_ic_cycle_reuse_requires_exact_proof_inputs();
     failures += test_ic_native_compositor_selects_physical_proof();
     failures += test_pw_tag_names_pool_entries();
@@ -19530,9 +19694,56 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_generation_docs_tools_builds_the_checker_binaries();
     failures += test_ic_generation_vendor_precheck_order();
     failures += test_ic_generation_hooks_configure_points_at_its_own_copy();
+    ic_shard_cleanup();
+    return failures;
+}
+
+static int ic_run_shard_05(void)
+{
+    int failures = 0;
+    ic_isolate_state_root();
+    failures += test_ic_changed_set_fresh_source_closure();
+    failures += test_ic_watch_overlay_keeps_its_own_ceiling();
+    failures += test_ic_harness_test_group_naming();
+    failures += test_ic_harness_windows_acceptance_table();
+    failures += test_ic_harness_name_reference_secondary_candidate();
+    failures += test_ic_name_reference_single_word_stem_is_bounded();
+    failures += test_ic_data_file_routes_to_reading_test_group();
+    failures += test_ic_harness_no_owner_stays_unmatched();
+    failures += test_ic_fuzz_toolchain_decision_table();
+    failures += test_ic_fuzz_llvm_selection_table();
+    failures += test_ic_sensor_bound_clang_reader();
+    ic_shard_cleanup();
+    return failures;
+}
+
+static int ic_run_shard_06(void)
+{
+    int failures = 0;
+    ic_isolate_state_root();
+    failures += test_ic_changed_set_rejects_hidden_bytes();
+    failures += test_ic_changed_set_carries_a_landing_batch();
+    failures += test_ic_changed_set_widens_structural_changes();
+    failures += test_ic_changed_set_split_sibling_closure();
+    failures += test_ic_changed_set_added_data_fixtures();
+    failures += test_ic_changed_set_deleted_script_closure();
+    failures += test_ic_proof_select_timing_wire();
+    failures += test_ic_proof_select_timing_budget();
+    failures += test_ic_proof_select_range_matches_proof_selector();
+    failures += test_ic_proof_select_route_only();
+    failures += test_ic_deleted_input_closes_current_graph();
+    failures += test_ic_changed_set_reads_a_private_generation_worktree();
+    failures += test_ic_changed_set_refuses_above_its_ceiling();
+    ic_shard_cleanup();
+    return failures;
+}
+
+static int ic_run_shard_07(bool include_bundle)
+{
+    (void)include_bundle; /* bundle cases are unavailable on Windows */
+    int failures = 0;
+    ic_isolate_state_root();
 #if !defined(_WIN32)
-    failures += test_ic_generation_docs_fresh_refuses_stale();
-    failures += test_ic_generation_docs_fresh_overlapped();
     int64_t closure_fixture_started_us = platform_time_monotonic_us();
     failures += test_ic_worker_plan_generation();
     failures += test_ic_source_plan_roots();
@@ -19588,30 +19799,6 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_dependency_link_refusals();
     failures += test_ic_ram_scratch_reservations_hold_under_concurrency();
 #endif
-    failures += test_ic_changed_set_rejects_hidden_bytes();
-    failures += test_ic_changed_set_carries_a_landing_batch();
-    failures += test_ic_changed_set_widens_structural_changes();
-    failures += test_ic_changed_set_split_sibling_closure();
-    failures += test_ic_changed_set_fresh_source_closure();
-    failures += test_ic_changed_set_added_data_fixtures();
-    failures += test_ic_changed_set_deleted_script_closure();
-    failures += test_ic_proof_select_timing_wire();
-    failures += test_ic_proof_select_timing_budget();
-    failures += test_ic_proof_select_range_matches_proof_selector();
-    failures += test_ic_proof_select_route_only();
-    failures += test_ic_deleted_input_closes_current_graph();
-    failures += test_ic_changed_set_reads_a_private_generation_worktree();
-    failures += test_ic_changed_set_refuses_above_its_ceiling();
-    failures += test_ic_watch_overlay_keeps_its_own_ceiling();
-    failures += test_ic_harness_test_group_naming();
-    failures += test_ic_harness_windows_acceptance_table();
-    failures += test_ic_harness_name_reference_secondary_candidate();
-    failures += test_ic_name_reference_single_word_stem_is_bounded();
-    failures += test_ic_data_file_routes_to_reading_test_group();
-    failures += test_ic_harness_no_owner_stays_unmatched();
-    failures += test_ic_fuzz_toolchain_decision_table();
-    failures += test_ic_fuzz_llvm_selection_table();
-    failures += test_ic_sensor_bound_clang_reader();
 #if !defined(_WIN32)
     failures += test_pw_empty_pool_skips_identity();
     failures += test_pw_next_proof_seeds_from_the_finished_generation();
@@ -19623,6 +19810,7 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_text_readers_refuse_nul();
     failures += test_pw_plan_rejects_hidden_fields();
 #endif
+    ic_shard_cleanup();
     return failures;
 }
 
@@ -19642,15 +19830,23 @@ static int ic_run_status(void)
 
 int test_impact_composition(void)
 {
-    int failures = ic_run_remainder(true);
+    int failures = ic_run_shard_01();
+    failures += ic_run_shard_04();
+    failures += ic_run_shard_07(true);
+    failures += ic_run_shard_06();
+    failures += ic_run_shard_05();
     failures += ic_run_status();
     return failures;
 }
 
-int test_impact_composition_shard_01(void) { return ic_run_remainder(false); }
+int test_impact_composition_shard_01(void) { return ic_run_shard_01(); }
 int test_impact_composition_shard_02(void)
 {
     ic_isolate_state_root();
     return ic_run_bundle();
 }
 int test_impact_composition_shard_03(void) { return ic_run_status(); }
+int test_impact_composition_shard_04(void) { return ic_run_shard_04(); }
+int test_impact_composition_shard_05(void) { return ic_run_shard_05(); }
+int test_impact_composition_shard_06(void) { return ic_run_shard_06(); }
+int test_impact_composition_shard_07(void) { return ic_run_shard_07(false); }
