@@ -15,7 +15,10 @@
 #include "models/zid_identity.h"
 #include "net/msgprocessor.h"
 #include "net/noise_transport.h"
+#include "net/onion_stream.h"
+#include "net/onion_v3_address.h"
 #include "net/protocol.h"
+#include "net/tor_integration.h"
 #include "net/v2_identity.h"
 #include "net/version.h"
 #include "platform/socket_compat.h"
@@ -454,10 +457,315 @@ static bool redial_restarted_listener(struct invite_machine *issuer,
            nm->num_nodes == 1 && p2p_node_get_ref(nm->nodes[0]) == 1;
 }
 
+/* Frozen refusal fixtures for the private fleet joining gates. Each one
+ * runs on its own machine pair, so a zero pairing-row count is direct
+ * proof that the refusal created no authority on either side. */
+
+#define MIL_PREFIX_LEN 9u /* "z23pair1:" before the 64-hex secret */
+#define MIL_SECRET_HEX 64u
+#define MIL_SECRET_TEXT (MIL_SECRET_HEX + 1u)
+#define MIL_REPLY_TEXT 1024u
+#define MIL_ONION_PORT 8033u
+#define MIL_JOIN_BUDGET_MS 5000
+
+/* The invite token layout is frozen: "z23pair1:" + 64 hex secret + ':' +
+ * 64 hex host pin + ':' + canonical endpoint. Extract the secret hex. */
+static bool mil_token_secret(const char *token,
+                             char secret_hex[MIL_SECRET_TEXT])
+{
+    if (!token || strlen(token) <= MIL_PREFIX_LEN + MIL_SECRET_HEX ||
+        token[MIL_PREFIX_LEN + MIL_SECRET_HEX] != ':')
+        return false;
+    memcpy(secret_hex, token + MIL_PREFIX_LEN, MIL_SECRET_HEX);
+    secret_hex[MIL_SECRET_HEX] = '\0';
+    return true;
+}
+
+/* Serialize the whole reply and prove the 64-hex invite secret appears
+ * nowhere in a refusal diagnostic. Fails closed when the reply does not
+ * serialize whole into the buffer. */
+static bool mil_reply_hides_secret(const struct json_value *reply,
+                                   const char *secret_hex)
+{
+    char text[MIL_REPLY_TEXT];
+    size_t needed = json_write(reply, text, sizeof(text));
+    if (needed == 0 || needed >= sizeof(text))
+        return false;
+    bool hidden = strstr(text, secret_hex) == NULL;
+    memory_cleanse(text, sizeof(text));
+    return hidden;
+}
+
+/* Issue an invite carrying only string opt-ins; the refusal fixtures
+ * never need a boolean grant. */
+static bool mil_issue_opts(struct invite_machine *m, const char *endpoint,
+                           const char *allow, const char *drop,
+                           struct json_value *reply)
+{
+    struct json_value input, params;
+    json_init(&input);
+    json_init(&params);
+    json_set_object(&input);
+    json_push_kv_str(&input, "endpoint", endpoint);
+    if (allow)
+        json_push_kv_str(&input, "allow", allow);
+    if (drop)
+        json_push_kv_str(&input, "drop", drop);
+    json_set_array(&params);
+    json_push_back(&params, &input);
+    bool ok = boot_mesh_invite_test_rpc(&m->svc, false, &params, reply);
+    json_free(&input);
+    json_free(&params);
+    return ok;
+}
+
+static bool mil_no_pairing_rows(struct invite_machine *issuer,
+                                struct invite_machine *joiner)
+{
+    struct db_mesh_pairing row;
+    return db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0) == 0 &&
+           db_mesh_pairing_list_after_checked(&joiner->ndb, &row, 1, 0) == 0;
+}
+
+static size_t mil_node_count(struct invite_machine *m)
+{
+    struct net_manager *nm = &m->conn.manager;
+    zcl_mutex_lock(&nm->cs_nodes);
+    size_t count = nm->num_nodes;
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return count;
+}
+
+static void refusal_pair_close(struct invite_machine *issuer,
+                               struct invite_machine *joiner,
+                               zcl_socket_t *listener,
+                               struct json_value *issued,
+                               struct json_value *reply)
+{
+    if (issuer && issuer->conn_open)
+        machine_close(issuer);
+    if (joiner && joiner->conn_open)
+        machine_close(joiner);
+    free(issuer);
+    free(joiner);
+    if (listener)
+        close_socket(listener);
+    json_free(issued);
+    json_free(reply);
+}
+
+/* Tampered invite secret: the host Noise pin stays intact and one hex
+ * digit of the 64-hex secret flips, so the joiner still reaches the
+ * issuer over Noise. The issuer must refuse redemption, write no pairing
+ * row on either machine, and leave the invite live for the untouched
+ * secret to redeem afterwards. */
+static int mesh_invite_refusal_tampered(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct invite_machine *joiner = calloc(1, sizeof(*joiner));
+    zcl_socket_t listener = ZCL_INVALID_SOCKET;
+    struct p2p_node *inbound = NULL;
+    struct json_value issued, reply;
+    json_init(&issued);
+    json_init(&reply);
+    TEST("machine invite refusal: tampered secret redeems nothing") {
+        ASSERT(issuer && joiner);
+        ASSERT(machine_open(issuer, "tamper-issuer"));
+        ASSERT(machine_open(joiner, "tamper-joiner"));
+        char endpoint[64];
+        ASSERT(listen_loopback(&listener, endpoint, 0));
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &issued));
+        ASSERT(json_get_bool(json_get(&issued, "ok")));
+        const char *token = json_get_str(json_get(&issued, "invite_token"));
+        char secret_hex[MIL_SECRET_TEXT];
+        ASSERT(mil_token_secret(token, secret_hex));
+        char tampered[256];
+        ASSERT(strlen(token) < sizeof(tampered));
+        snprintf(tampered, sizeof(tampered), "%s", token);
+        tampered[MIL_PREFIX_LEN] =
+            tampered[MIL_PREFIX_LEN] == 'a' ? 'b' : 'a';
+        ASSERT(mil_run_join(issuer, joiner, listener, &inbound, tampered,
+                            &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")),
+                      "REDEMPTION_REFUSED");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        ASSERT(mil_no_pairing_rows(issuer, joiner));
+        /* The refused redemption leaves the Noise session live (only
+         * PIN_MISMATCH disconnects its node), and a fresh dial to the same
+         * endpoint would dedupe back to that node: keep pumping it, exactly
+         * like the replay join in the loopback fixture below. */
+        ASSERT(mil_run_join(issuer, joiner, listener, &inbound, token, &reply));
+        ASSERT(json_get_bool(json_get(&reply, "ok")));
+        ASSERT(owner_row(issuer, joiner, MESH_PAIRING_CAP_STATUS_READ));
+        ASSERT(owner_row(joiner, issuer, MESH_PAIRING_CAP_STATUS_READ));
+        memory_cleanse(tampered, sizeof(tampered));
+        memory_cleanse(secret_hex, sizeof(secret_hex));
+    }
+_test_next:
+    refusal_pair_close(issuer, joiner, &listener, &issued, &reply);
+    return failures;
+}
+
+/* Expired invite: a structurally valid, unconsumed invite whose stored
+ * window has passed. The schema CHECKs expires_at>created_at, so both
+ * move to the epoch: at redeem time only expires_at>now fails, and the
+ * refusal must leave zero pairing rows on either machine. */
+static int mesh_invite_refusal_expired(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct invite_machine *joiner = calloc(1, sizeof(*joiner));
+    zcl_socket_t listener = ZCL_INVALID_SOCKET;
+    struct p2p_node *inbound = NULL;
+    struct json_value issued, reply;
+    json_init(&issued);
+    json_init(&reply);
+    TEST("machine invite refusal: expired invite redeems nothing") {
+        ASSERT(issuer && joiner);
+        ASSERT(machine_open(issuer, "expire-issuer"));
+        ASSERT(machine_open(joiner, "expire-joiner"));
+        char endpoint[64];
+        ASSERT(listen_loopback(&listener, endpoint, 0));
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &issued));
+        ASSERT(json_get_bool(json_get(&issued, "ok")));
+        const char *token = json_get_str(json_get(&issued, "invite_token"));
+        const char *hash_hex = json_get_str(json_get(&issued, "invite_hash"));
+        char secret_hex[MIL_SECRET_TEXT];
+        ASSERT(token && hash_hex && mil_token_secret(token, secret_hex));
+        char sql[192];
+        snprintf(sql, sizeof(sql),
+                 "UPDATE mesh_pair_invites SET created_at=1,expires_at=2 "
+                 "WHERE invite_hash=x'%s'", hash_hex);
+        ASSERT(node_db_exec(&issuer->ndb, sql));
+        ASSERT(mil_run_join(issuer, joiner, listener, &inbound, token, &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")),
+                      "REDEMPTION_REFUSED");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        ASSERT(mil_no_pairing_rows(issuer, joiner));
+        memory_cleanse(secret_hex, sizeof(secret_hex));
+    }
+_test_next:
+    refusal_pair_close(issuer, joiner, &listener, &issued, &reply);
+    return failures;
+}
+
+/* Issue-side gates: an unknown capability opt-in, a non-boolean drop and
+ * a Noise-disabled node each refuse before any invite is created, no
+ * refusal echoes the secret of an already-issued invite, and the noise
+ * switch restores cleanly. */
+static int mesh_invite_refusal_issue_gates(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct json_value issued, reply;
+    json_init(&issued);
+    json_init(&reply);
+    TEST("machine invite refusal: capability, drop and noise gates") {
+        ASSERT(issuer);
+        ASSERT(machine_open(issuer, "gates-issuer"));
+        const char *endpoint = "127.0.0.1:8033";
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &issued));
+        ASSERT(json_get_bool(json_get(&issued, "ok")));
+        const char *token = json_get_str(json_get(&issued, "invite_token"));
+        char secret_hex[MIL_SECRET_TEXT];
+        ASSERT(mil_token_secret(token, secret_hex));
+        ASSERT(mil_issue_opts(issuer, endpoint, "shell", NULL, &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")),
+                      "CAPABILITY_UNAVAILABLE");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, "yes", &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "INVALID_DROP");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        struct db_mesh_pairing row;
+        ASSERT_EQ(db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0),
+                  0);
+        issuer->conn.manager.noise_enabled = false;
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "UNAVAILABLE");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        issuer->conn.manager.noise_enabled = true;
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &reply));
+        ASSERT(json_get_bool(json_get(&reply, "ok")));
+        memory_cleanse(secret_hex, sizeof(secret_hex));
+    }
+_test_next:
+    refusal_pair_close(issuer, NULL, NULL, &issued, &reply);
+    return failures;
+}
+
+/* Onion endpoint with no Tor runtime: the joiner must receive a bounded,
+ * actionable refusal, create no pairing row, attempt no clearnet TCP
+ * (zero nodes in its manager), and fail closed at the Tor availability
+ * gate instead of spending the onion dial budget. */
+static int mesh_invite_refusal_onion(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct invite_machine *joiner = calloc(1, sizeof(*joiner));
+    struct json_value issued, reply;
+    json_init(&issued);
+    json_init(&reply);
+    TEST("machine invite refusal: onion invite fails closed without Tor") {
+        ASSERT(issuer && joiner);
+        ASSERT(machine_open(issuer, "onion-issuer"));
+        ASSERT(machine_open(joiner, "onion-joiner"));
+        ASSERT(!tor_integration_is_enabled());
+        char host[ONION_V3_ADDRESS_LEN + 1];
+        char endpoint[MESH_PAIRING_ENDPOINT_SIZE];
+        ASSERT(onion_v3_address_from_pubkey(
+            issuer->conn.manager.identity_pub, host));
+        snprintf(endpoint, sizeof(endpoint), "%s:%u", host, MIL_ONION_PORT);
+        ASSERT(mil_issue_opts(issuer, endpoint, NULL, NULL, &issued));
+        ASSERT(json_get_bool(json_get(&issued, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&issued, "host_endpoint")),
+                      endpoint);
+        const char *token = json_get_str(json_get(&issued, "invite_token"));
+        char secret_hex[MIL_SECRET_TEXT];
+        ASSERT(mil_token_secret(token, secret_hex));
+        struct json_value params;
+        json_init(&params);
+        one_param(&params, "token", token);
+        int64_t started = platform_time_monotonic_ms();
+        bool called = boot_mesh_invite_test_rpc(&joiner->svc, true, &params,
+                                                &reply);
+        int64_t elapsed = platform_time_monotonic_ms() - started;
+        json_free(&params);
+        ASSERT(called);
+        ASSERT(!json_get_bool(json_get(&reply, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")),
+                      "HOST_UNREACHABLE");
+        const char *message = json_get_str(json_get(&reply, "message"));
+        ASSERT(message && message[0] != '\0');
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        ASSERT(elapsed < MIL_JOIN_BUDGET_MS);
+        struct onion_last_dial dial;
+        onion_stream_get_last_dial(&dial);
+        ASSERT_STR_EQ(dial.target, endpoint);
+        ASSERT(strcmp(dial.result, "tor_not_running") == 0 ||
+               strcmp(dial.result, "stub_build") == 0);
+        ASSERT_EQ(mil_node_count(joiner), (size_t)0);
+        ASSERT(mil_no_pairing_rows(issuer, joiner));
+        memory_cleanse(secret_hex, sizeof(secret_hex));
+    }
+_test_next:
+    refusal_pair_close(issuer, joiner, NULL, &issued, &reply);
+    return failures;
+}
+
+static int mesh_invite_refusal_check(void)
+{
+    int failures = mesh_invite_refusal_tampered();
+    failures += mesh_invite_refusal_expired();
+    failures += mesh_invite_refusal_issue_gates();
+    failures += mesh_invite_refusal_onion();
+    return failures;
+}
+
 int mesh_invite_loopback_check(void);
 int mesh_invite_loopback_check(void)
 {
-    int failures = 0;
+    int failures = mesh_invite_refusal_check();
     struct invite_machine *issuer = calloc(1, sizeof(*issuer));
     struct invite_machine *joiner = calloc(1, sizeof(*joiner));
     zcl_socket_t listener = ZCL_INVALID_SOCKET;
@@ -483,8 +791,11 @@ int mesh_invite_loopback_check(void)
         ASSERT(boot_mesh_invite_test_rpc(&issuer->svc, false, &params, &issued));
         ASSERT(json_get_bool(json_get(&issued, "ok")));
         const char *token = json_get_str(json_get(&issued, "invite_token"));
+        char secret_hex[MIL_SECRET_TEXT];
+        ASSERT(mil_token_secret(token, secret_hex));
         ASSERT(mil_run_join(issuer, joiner, listener, &inbound, "z23pair1:bad", &reply));
         ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "INVALID_TOKEN");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
 
         char bad_pin[256];
         ASSERT(strlen(token) > 74 && strlen(token) < sizeof(bad_pin));
@@ -492,6 +803,7 @@ int mesh_invite_loopback_check(void)
         bad_pin[74] = bad_pin[74] == 'a' ? 'b' : 'a';
         ASSERT(mil_run_join(issuer, joiner, listener, &inbound, bad_pin, &reply));
         ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "PIN_MISMATCH");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
         memory_cleanse(bad_pin, sizeof(bad_pin));
         struct db_mesh_pairing row;
         ASSERT_EQ(db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0), 0);
@@ -512,6 +824,8 @@ int mesh_invite_loopback_check(void)
         ASSERT(owner_row(joiner, issuer, MESH_PAIRING_CAP_STATUS_READ));
         ASSERT(mil_run_join(issuer, joiner, listener, &inbound, token, &reply));
         ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "REDEMPTION_REFUSED");
+        ASSERT(mil_reply_hides_secret(&reply, secret_hex));
+        memory_cleanse(secret_hex, sizeof(secret_hex));
         ASSERT(owner_row(issuer, joiner,
                          MESH_PAIRING_CAP_STATUS_READ |
                              MESH_PAIRING_CAP_PRIVATE_OBJECT));
