@@ -257,6 +257,18 @@ static bool aj_test_receiver_base(char **good, struct aj_role_args *r)
     return aj_role_parse(6, good, r) && r->receiver && !r->sender && !r->serve && r->seconds == 10;
 }
 
+static bool aj_test_replica_flags(const char *peerarg)
+{
+    struct aj_role_args r;
+    char *rx[] = {(char *)"fixture", (char *)"--receiver", (char *)"--work=/tmp/new",
+        (char *)"--seconds=10", (char *)peerarg, (char *)"--expected=/tmp/public.json",
+        (char *)"--serve", (char *)"--replica", NULL};
+    char *tx[] = {(char *)"fixture", (char *)"--sender", (char *)"--work=/tmp/new",
+        (char *)"--seconds=10", (char *)"--replica", NULL};
+    return aj_role_parse(8, rx, &r) && r.receiver && r.serve && r.replica &&
+        aj_role_parse(5, tx, &r) && r.sender && r.replica;
+}
+
 static int aj_role_parse_test(void)
 {
     char peer[100]; memset(peer, 'a', 56); memcpy(peer + 56, ".onion:20024", sizeof(".onion:20024"));
@@ -266,9 +278,9 @@ static int aj_role_parse_test(void)
     struct aj_role_args r;
     bool ok = aj_test_receiver_base(good, &r);
     good[6] = (char *)"--serve";
-    bool serve = aj_role_parse(7, good, &r) && r.serve;
+    bool serve = aj_role_parse(7, good, &r) && r.serve && !r.replica;
     if (!serve) fprintf(stderr, "receiver --serve was refused\n");
-    ok = serve && ok;
+    ok = serve && aj_test_replica_flags(peerarg) && ok;
     good[6] = (char *)"--gui"; ok = aj_role_parse(7, good, &r) && r.gui && ok;
     good[6] = NULL;
     char *bad_sender[] = {(char *)"fixture", (char *)"--sender", (char *)"--work=/tmp/new",
@@ -317,6 +329,26 @@ static bool aj_role_test_workspace(const char *tmp, const char *path)
     return prepared && empty && refused && removed && bad;
 }
 
+static bool aj_role_expected_replica_test(const char *path, const char *root,
+                                          const char *pub, const char *image)
+{
+    char ppub[65], pr1[65], pr2[65], pg1[129], pg2[129], pi1[129], rbody[1536];
+    memset(ppub, 'd', 64); ppub[64] = 0; memset(pr1, 'e', 64); pr1[64] = 0;
+    memset(pr2, 'f', 64); pr2[64] = 0; memset(pg1, '1', 128); pg1[128] = 0;
+    memset(pg2, '2', 128); pg2[128] = 0; memset(pi1, '3', 128); pi1[128] = 0;
+    snprintf(rbody, sizeof(rbody),
+        "{\"name\":\"example/app\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\","
+        "\"plugin_publisher\":\"%s\",\"plugin_root_1\":\"%s\",\"plugin_root_2\":\"%s\","
+        "\"plugin_gen_1\":\"%s\",\"plugin_gen_2\":\"%s\",\"plugin_image_1\":\"%s\"}",
+        root, pub, image, ppub, pr1, pr2, pg1, pg2, pi1);
+    bool full = aj_write_file(path, rbody) && aj_role_expected(path) && g_role_replica_expected &&
+        !strcmp(g_plugin_root[0], pr1) && !strcmp(g_plugin_gen[1], pg2);
+    snprintf(rbody, sizeof(rbody),
+        "{\"name\":\"example/app\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\","
+        "\"plugin_publisher\":\"%s\"}", root, pub, image, ppub);
+    return full && aj_write_file(path, rbody) && !aj_role_expected(path);
+}
+
 static int aj_role_expected_test(const char *tmp)
 {
     char path[PATH_MAX], root[65], pub[67], image[65], body[512];
@@ -324,7 +356,9 @@ static int aj_role_expected_test(const char *tmp)
     memset(image, 'c', 64); image[64] = 0;
     if (snprintf(path, sizeof(path), "%s/expected.json", tmp) >= (int)sizeof(path)) return 1;
     snprintf(body, sizeof(body), "{\"name\":\"example/app\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\"}", root, pub, image);
-    bool ok = aj_write_file(path, body) && aj_role_expected(path) && !strcmp(g_root, root) && !strcmp(g_image_a, image);
+    bool ok = aj_role_expected_replica_test(path, root, pub, image);
+    ok = aj_write_file(path, body) && aj_role_expected(path) && !strcmp(g_root, root) &&
+        !strcmp(g_image_a, image) && !g_role_replica_expected && ok;
     ok = aj_role_test_identity(root, pub, image) && ok;
     ok = aj_role_test_workspace(tmp, path) && ok;
     ok = !aj_role_name("a/b/c") && !aj_role_name("a_b/c") && aj_role_name("a-b/c-1") && ok;

@@ -114,7 +114,7 @@ static struct platform_supervised_process g_xvfb;
 struct aj_role_args {
     const char *work, *peer, *expected, *share, *share_sha256, *share_publisher, *share_root, *network;
     long seconds;
-    bool sender, receiver, worker, serve, gui;
+    bool sender, receiver, worker, serve, gui, replica;
 };
 
 static bool aj_role_peer(const char *s)
@@ -152,6 +152,7 @@ static bool aj_role_flag(struct aj_role_args *r, const char *a)
     if (!strcmp(a, "--role-worker") && !r->worker) { r->worker = true; return true; }
     if (!strcmp(a, "--gui") && !r->gui) { r->gui = true; return true; }
     if (!strcmp(a, "--serve") && !r->serve) { r->serve = true; return true; }
+    if (!strcmp(a, "--replica") && !r->replica) { r->replica = true; return true; }
     return false;
 }
 
@@ -177,7 +178,7 @@ static bool aj_role_value(struct aj_role_args *r, const char *a)
 static bool aj_role_share_args(const struct aj_role_args *r)
 {
     if (!r->share && !r->share_sha256 && !r->share_publisher && !r->share_root) return true;
-    return r->sender && r->share && r->share[0] == '/' && r->share[1] &&
+    return r->sender && !r->replica && r->share && r->share[0] == '/' && r->share[1] &&
         vcs_app_offer_hex_valid(r->share_sha256, 32) &&
         vcs_app_offer_hex_valid(r->share_publisher, 33) &&
         vcs_app_offer_hex_valid(r->share_root, 32);
@@ -2128,7 +2129,7 @@ static bool aj_prepare(const char *work_override)
  * after name-only discovery and never turns them into retrieval selectors. */
 static bool aj_role_hex(const char *s, size_t len)
 {
-    uint8_t bytes[33];
+    uint8_t bytes[64];
     return len <= 2 * sizeof(bytes) && !(len % 2) && zcl_hex_decode_lower(s, bytes, len / 2);
 }
 
@@ -2168,6 +2169,35 @@ static bool aj_role_read_public(const char *path, char *body, size_t cap)
     return ok && strlen(body) == used && !strstr(body, "\\u0000");
 }
 
+static bool g_role_replica_expected;
+
+static bool aj_role_expected_hex(const struct json_value *v, const char *key,
+                                 size_t hex_len, char *out, size_t cap)
+{
+    const struct json_value *f = json_get(v, key);
+    if (!f || f->type != JSON_STR || !aj_role_hex(json_get_str(f), hex_len)) return false;
+    return snprintf(out, cap, "%s", json_get_str(f)) == (int)hex_len;
+}
+
+static bool aj_role_expected_plugin(const struct json_value *v)
+{
+    static const char *const keys[] = {"plugin_publisher", "plugin_root_1",
+        "plugin_root_2", "plugin_gen_1", "plugin_gen_2", "plugin_image_1"};
+    size_t present = 0;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (json_get(v, keys[i])) present++;
+    if (present == 0) { g_role_replica_expected = false; return true; }
+    if (present != 6) return false;
+    bool ok = aj_role_expected_hex(v, "plugin_publisher", 64, g_plugin_publisher, sizeof(g_plugin_publisher)) &&
+        aj_role_expected_hex(v, "plugin_root_1", 64, g_plugin_root[0], sizeof(g_plugin_root[0])) &&
+        aj_role_expected_hex(v, "plugin_root_2", 64, g_plugin_root[1], sizeof(g_plugin_root[1])) &&
+        aj_role_expected_hex(v, "plugin_gen_1", 128, g_plugin_gen[0], sizeof(g_plugin_gen[0])) &&
+        aj_role_expected_hex(v, "plugin_gen_2", 128, g_plugin_gen[1], sizeof(g_plugin_gen[1])) &&
+        aj_role_expected_hex(v, "plugin_image_1", 128, g_plugin_image[0], sizeof(g_plugin_image[0]));
+    g_role_replica_expected = ok;
+    return ok;
+}
+
 static bool aj_role_expected_values(const struct json_value *v)
 {
     const struct json_value *name = json_get(v, "name"), *root = json_get(v, "root");
@@ -2175,7 +2205,8 @@ static bool aj_role_expected_values(const struct json_value *v)
     bool ok = name && name->type == JSON_STR && root && root->type == JSON_STR &&
         pub && pub->type == JSON_STR && image && image->type == JSON_STR &&
         aj_role_name(json_get_str(name)) && aj_role_hex(json_get_str(root), 64) &&
-        aj_role_hex(json_get_str(pub), 66) && aj_role_hex(json_get_str(image), 64);
+        aj_role_hex(json_get_str(pub), 66) && aj_role_hex(json_get_str(image), 64) &&
+        aj_role_expected_plugin(v);
     if (ok) {
         snprintf(g_name, sizeof(g_name), "%s", json_get_str(name));
         snprintf(g_root, sizeof(g_root), "%s", json_get_str(root));
@@ -2331,27 +2362,47 @@ static bool aj_role_status_file(struct aj_node_ctx *a)
     return ok && n > 0 && (size_t)n < sizeof(body) && aj_route_save("peer.json", body);
 }
 
-static bool aj_role_public_files(struct aj_node_ctx *a)
+static int aj_role_public_body_replica(char *body, size_t cap)
+{
+    if (!aj_role_hex(g_plugin_publisher, 64) || !aj_role_hex(g_plugin_root[0], 64) ||
+        !aj_role_hex(g_plugin_root[1], 64)) return -1;
+    if (!aj_role_hex(g_plugin_gen[0], 128) || !aj_role_hex(g_plugin_gen[1], 128) ||
+        !aj_role_hex(g_plugin_image[0], 128)) return -1;
+    return snprintf(body, cap,
+        "{\"name\":\"%s\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\","
+        "\"plugin_publisher\":\"%s\",\"plugin_root_1\":\"%s\",\"plugin_root_2\":\"%s\","
+        "\"plugin_gen_1\":\"%s\",\"plugin_gen_2\":\"%s\",\"plugin_image_1\":\"%s\"}\n",
+        g_name, g_root, g_publisher, g_image_a, g_plugin_publisher, g_plugin_root[0],
+        g_plugin_root[1], g_plugin_gen[0], g_plugin_gen[1], g_plugin_image[0]);
+}
+
+static bool aj_role_public_files_mode(struct aj_node_ctx *a, bool replica)
 {
     if (!aj_role_name(g_name) || !aj_role_hex(g_root, 64) ||
         !aj_role_hex(g_publisher, 66) || !aj_role_hex(g_image_a, 64)) return false;
-    char path[1024], body[1024];
-    int n = snprintf(body, sizeof(body),
-        "{\"name\":\"%s\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\"}\n",
-        g_name, g_root, g_publisher, g_image_a);
+    char path[1024], body[2048];
+    int n = replica ? aj_role_public_body_replica(body, sizeof(body))
+                    : snprintf(body, sizeof(body),
+                        "{\"name\":\"%s\",\"root\":\"%s\",\"publisher\":\"%s\",\"image\":\"%s\"}\n",
+                        g_name, g_root, g_publisher, g_image_a);
     if (n < 0 || (size_t)n >= sizeof(body) || !aj_path_join(path, sizeof(path), g_work, "expected.json") ||
         !aj_write_file(path, body)) return false;
     return aj_role_status_file(a);
+}
+
+static bool aj_role_public_files(struct aj_node_ctx *a)
+{
+    return aj_role_public_files_mode(a, false);
 }
 
 static bool aj_role_node_start(const char *home, const char *datadir, const char *log,
                                int p2p, int rpc, int fs, int https, const char *peer, bool hosting);
 static bool aj_role_node_stop(void);
 
-static bool aj_role_hold(long seconds)
+static bool aj_role_wait_marker(const char *marker, long seconds)
 {
     char path[1024];
-    if (!aj_path_join(path, sizeof(path), g_work, "finish")) return false;
+    if (!aj_path_join(path, sizeof(path), g_work, marker)) return false;
     long start = aj_now_s();
     if (start <= 0) return false;
     for (;;) {
@@ -2364,6 +2415,11 @@ static bool aj_role_hold(long seconds)
         if (now < start || now - start >= seconds) return false;
         aj_sleep_ms(200);
     }
+}
+
+static bool aj_role_hold(long seconds)
+{
+    return aj_role_wait_marker("finish", seconds);
 }
 
 static bool aj_role_host_status(struct aj_node_ctx *b, int64_t *generation);
@@ -2687,20 +2743,22 @@ static bool aj_role_sender_share(const struct aj_role_args *r)
     return ok;
 }
 
-static bool aj_role_sender(long seconds)
+static bool aj_role_sender(long seconds, bool replica)
 {
     struct aj_node_ctx a = {.rpc = APPJ_A_RPC};
     snprintf(a.home, sizeof(a.home), "%s", g_a_home);
     snprintf(a.datadir, sizeof(a.datadir), "%s", g_a_dd);
     if (!aj_fixture()) return false;
+    if (replica && !aj_plugin_publish(&a)) return false;
     if (!aj_role_node_start(a.home, a.datadir, g_a_log, APPJ_A_P2P, APPJ_A_RPC,
                             APPJ_A_FS, APPJ_A_HTTPS, APPJ_DEAD_SINK, false) ||
         !aj_wait_ready_pair(&a, NULL, "") || !aj_phase_a_local(&a)) return false;
     if (!aj_role_node_stop()) return false;
+    platform_supervised_init(&g_role_node);
     return aj_role_node_start(a.home, a.datadir, g_a_log, APPJ_A_P2P, APPJ_A_RPC,
                               APPJ_A_FS, APPJ_A_HTTPS, APPJ_DEAD_SINK, true) &&
         aj_wait_ready_pair(&a, NULL, " (hosting)") && aj_phase_publish(&a) &&
-        aj_role_public_files(&a) && aj_role_hold(seconds);
+        aj_role_public_files_mode(&a, replica) && aj_role_hold(seconds);
 }
 
 static bool aj_role_host_data(const struct json_value *d, int64_t *generation)
@@ -2743,21 +2801,106 @@ static bool aj_role_serve(struct aj_node_ctx *b, long seconds)
 static bool aj_gui_start(const char *binary);
 static bool aj_gui_stop(void);
 
-static bool aj_role_receiver(const char *peer, bool serve, long seconds)
+static bool aj_role_replica_retention(struct aj_node_ctx *b, int64_t before_pid,
+                                      int64_t after_pid)
+{
+    char *tail[] = {(char *)"dumpstate", (char *)"zcode_store", g_plugin_root[0], NULL};
+    char out[32768];
+    int rc = aj_plugin_run(b, "replica-retention", tail, out, sizeof(out), 60);
+    struct aj_retention_observation obs = {0};
+    bool ok = rc == 0 && aj_retention_observe(out, &obs);
+    char evidence[1500], path[1100];
+    int n = snprintf(evidence, sizeof(evidence),
+        "publisher_running=false\nreplica_before_supervisor_pid=%lld\n"
+        "replica_after_supervisor_pid=%lld\nold_process_reaped_clean=true\n"
+        "store_reopened=true\npackage_root=%s\ncaptured_at=%lld\n"
+        "complete=true\npinned=true\npool=pins\npresent_bytes=%lld\n"
+        "total_bytes=%lld\npresent_chunks=%lld\ntotal_chunks=%lld\n"
+        "retention_policy=owner-pin-no-expiry\n"
+        "rollback_verified=true\n",
+        (long long)before_pid, (long long)after_pid, g_plugin_root[0],
+        (long long)obs.captured, (long long)obs.bytes, (long long)obs.total_bytes,
+        (long long)obs.chunks, (long long)obs.total_chunks);
+    if (ok && (n < 0 || (size_t)n >= sizeof(evidence) ||
+        !aj_path_join(path, sizeof(path), g_work, "b/replica-restart.txt") ||
+        !aj_write_file(path, evidence))) ok = false;
+    if (!ok) aj_fail("restarted split replica did not recover its complete pin: %s", out);
+    return ok;
+}
+
+static bool aj_role_replica_received_file(void)
+{
+    char path[1024], body[512];
+    int n = snprintf(body, sizeof(body),
+        "{\"received\":true,\"pinned_root\":\"%s\",\"host\":\"%s\",\"carrier\":\"%s\"}\n",
+        g_plugin_root[0], g_host_hex, g_carrier);
+    return n > 0 && (size_t)n < sizeof(body) &&
+        aj_path_join(path, sizeof(path), g_work, "b-received.json") &&
+        aj_write_file(path, body);
+}
+
+static bool aj_role_replica_offline_checks(struct aj_node_ctx *b)
+{
+    if (!aj_plugin_owner_install(b, true)) return false;
+    if (!aj_plugin_reproduce_attested(b)) return false;
+    if (!aj_plugin_corruption(b)) return false;
+    return aj_plugin_activate_rollback(b);
+}
+
+static bool aj_role_replica_reopen(struct aj_node_ctx *b, int64_t prev_pid)
+{
+    if (!aj_role_node_start(b->home, b->datadir, g_b_log, APPJ_B_P2P, APPJ_B_RPC,
+                            APPJ_B_FS, APPJ_B_HTTPS, APPJ_DEAD_SINK, true)) return false;
+    if (g_role_node.supervisor_pid <= 0 || g_role_node.supervisor_pid == prev_pid) return false;
+    if (!aj_wait(aj_probe_rpc, b, g_wait_s, "restarted receiver RPC")) return false;
+    if (!aj_wait(aj_probe_onion, b, g_tor_wait_s, "restarted receiver onion")) return false;
+    return aj_role_replica_retention(b, prev_pid, g_role_node.supervisor_pid);
+}
+
+static bool aj_role_replica_restart_serve(struct aj_node_ctx *b, long seconds)
+{
+    if (!aj_plugin_receive(b) || !aj_package_operator_pin(b)) return false;
+    if (!aj_role_replica_received_file() || !aj_role_wait_marker("restart", seconds)) return false;
+    int64_t prev_pid = g_role_node.supervisor_pid;
+    if (prev_pid <= 0 || !aj_role_node_stop()) return false;
+    platform_supervised_init(&g_role_node);
+    if (!aj_role_replica_offline_checks(b) || !aj_role_replica_reopen(b, prev_pid)) return false;
+    return aj_role_serve(b, seconds);
+}
+
+static bool aj_role_replica_prepare(struct aj_node_ctx *b, bool serve, bool replica)
+{
+    if (!replica) return true;
+    if (serve) return aj_plugin_request(b, 0) && aj_plugin_request(b, 1);
+    return aj_joiner_request(b);
+}
+
+static bool aj_role_replica_joiner_finish(struct aj_node_ctx *b)
+{
+    if (!aj_plugin_wait_complete(b, 0) || !aj_role_node_stop()) return false;
+    platform_supervised_init(&g_role_node);
+    return aj_plugin_owner_install(b, false);
+}
+
+static bool aj_role_receiver(const char *peer, bool serve, bool replica, long seconds)
 {
     struct aj_node_ctx b = {.rpc = APPJ_B_RPC};
     snprintf(b.home, sizeof(b.home), "%s", g_b_home);
     snprintf(b.datadir, sizeof(b.datadir), "%s", g_b_dd);
-    return aj_role_node_start(b.home, b.datadir, g_b_log, APPJ_B_P2P, APPJ_B_RPC,
-                              APPJ_B_FS, APPJ_B_HTTPS, peer, true) &&
-        aj_wait(aj_probe_rpc, &b, g_wait_s, "receiver RPC") &&
-        aj_wait(aj_probe_onion, &b, g_tor_wait_s, "receiver onion") && aj_phase_b_get(&b) &&
-        (!serve || aj_role_serve(&b, seconds));
+    if (!aj_role_replica_prepare(&b, serve, replica)) return false;
+    if (!aj_role_node_start(b.home, b.datadir, g_b_log, APPJ_B_P2P, APPJ_B_RPC,
+                            APPJ_B_FS, APPJ_B_HTTPS, peer, true)) return false;
+    if (!aj_wait(aj_probe_rpc, &b, g_wait_s, "receiver RPC") ||
+        !aj_wait(aj_probe_onion, &b, g_tor_wait_s, "receiver onion") ||
+        !aj_phase_b_get(&b)) return false;
+    if (replica) return serve ? aj_role_replica_restart_serve(&b, seconds) : aj_role_replica_joiner_finish(&b);
+    return !serve || aj_role_serve(&b, seconds);
 }
 
 static bool aj_role_prepare(const struct aj_role_args *r)
 {
     if (!r->sender && !aj_role_expected(r->expected)) { aj_fail("invalid public expectation"); return false; }
+    if (!r->sender && r->replica && !g_role_replica_expected) { aj_fail("replica receiver requires plugin expectations"); return false; }
     if (mkdir(r->work, 0700) != 0) { aj_fail("split work directory must be fresh and creatable"); return false; }
     if (!aj_prepare(r->work)) { aj_fail("cannot prepare split work directory or runtime"); return false; }
     return r->sender || (aj_path_join(g_repo_app, sizeof(g_repo_app), g_work, "empty") && mkdir(g_repo_app, 0700) == 0);
@@ -2781,8 +2924,8 @@ static int aj_role_work(const struct aj_role_args *r)
     if (!aj_role_prepare(r)) return 2;
     g_gui = r->gui; platform_supervised_init(&g_xvfb);
     bool display_ok = !g_gui || aj_gui_start("/usr/bin/Xvfb");
-    bool ok = display_ok && (r->sender ? (r->share ? aj_role_sender_share(r) : aj_role_sender(r->seconds)) :
-                          aj_role_receiver(r->peer, r->serve, r->seconds));
+    bool ok = display_ok && (r->sender ? (r->share ? aj_role_sender_share(r) : aj_role_sender(r->seconds, r->replica)) :
+                          aj_role_receiver(r->peer, r->serve, r->replica, r->seconds));
     bool stopped = aj_role_node_stop();
     bool display_stopped = !g_gui || aj_gui_stop();
     if (!ok || !stopped || !display_stopped) { aj_fail("split worker failed or node cleanup was incomplete"); return 2; }
@@ -3127,7 +3270,7 @@ static int aj_role_entry(int argc, char **argv)
 {
     struct aj_role_args args;
     if (!aj_role_parse(argc, argv, &args) || !getcwd(g_repo, sizeof(g_repo))) {
-            fprintf(stderr, "usage: app_journey_live --sender|--receiver --work=/fresh/path --seconds=N [--peer=onion:port --expected=/file --serve] [--network=main|regtest --gui] [--share=/file --share-sha256=HEX --share-publisher=HEX --share-root=HEX]\n"); return 3;
+            fprintf(stderr, "usage: app_journey_live --sender|--receiver --work=/fresh/path --seconds=N [--peer=onion:port --expected=/file --serve] [--replica] [--network=main|regtest --gui] [--share=/file --share-sha256=HEX --share-publisher=HEX --share-root=HEX]\n"); return 3;
     }
     g_main_network = args.network && !strcmp(args.network, "main");
     if (args.worker) return aj_role_work(&args);
