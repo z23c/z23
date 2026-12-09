@@ -22,7 +22,10 @@ A bootstrap described as independently verified must start with an external
 anchor: for example, a release-signing public key or exact first-stage digest
 obtained outside `z23.sh`. The script must be downloaded, verified against that
 anchor, and only then executed. The piped form must never be described as
-providing that property.
+providing that property. The anchor this plan defines is the out-of-band
+pinned `zrs1` release-key set of the signed platform index; "External release
+key and recovery/rotation procedure" below defines how those keys are
+generated, quorum-signed, rotated and recovered.
 
 ## What exists
 
@@ -42,6 +45,20 @@ fails. Its remote source is not hardcoded. The lifecycle is fault-tested with
 isolated launchd fixtures; it has not yet passed the fresh-host physical-Mac
 publication acceptance below.
 
+`tools/scripts/install_z23.ps1` is the Windows second stage, mirroring the POSIX
+installer: it resolves the expected manifest digest from three pin-attestation
+sources (2-of-3 agreeing, any disagreement a loud refusal) or an explicit
+`--manifest-sha256=`, fetches the closed Windows member set under bounded
+size and time caps, verifies every payload before touching the install
+prefix, installs immutable generations under the user profile, promotes
+`current` atomically, updates the user PATH without elevation, registers the
+per-user `Z23Node` scheduled task, checks local health and rolls back to the
+prior generation when startup fails, and prints the local UI URL. Its
+`--selftest` proves the pin, quorum and tamper refusals offline. Like the POSIX
+installer it has not yet passed fresh-host physical-Windows publication
+acceptance below.
+<!-- claim: file-present tools/scripts/install_z23.ps1 # the Windows second-stage installer exists -->
+
 `platform/packaging/install/install.sh` and `install.ps1` are fail-closed front-door
 shims. Each is roughly thirty lines and makes exactly one decision: it names
 the machine, fetches the one C23 bootstrap binary published for it, checks its
@@ -58,9 +75,15 @@ lives in `tools/install/z23_bootstrap.c` over the pure `platform/modules/install
 written once for every platform and executed only after a digest check. This
 matters because a shim served at the domain is executing before anything has
 been verified, so logic inside it is logic a compromised origin replaces for
-free; the shim's remaining surface is one hash comparison. The judgement is
+free; the shim's remaining surface is one hash comparison. When a signed
+platform index is configured, the same program changes authority: the three
+pin channels are not consulted and a PQ-verified index names every digest the
+rest of the run consumes. The judgement is
 proved by the `z23_front_door` test group and driven end to end against the
-real binary by `tools/install/install_selftest.c`.
+real binary by `tools/install/install_selftest.c`, with its signed-index mode
+driven by `tools/install/install_selftest_pindex.c`.
+<!-- claim: file-present tools/install/install_selftest_pindex.c # the signed-index end-to-end selftest exists -->
+<!-- claim: symbol-present fd_pindex_mirror_fetch tools/install/z23_bootstrap.c # the bootstrap wires bounded mirror failover -->
 
 `platform/packaging/release/build_release.sh --front-door` is the release cutter's
 front-door stage: it packages `z23-bootstrap` per platform triple under
@@ -83,21 +106,69 @@ two answering channels, and reports unavailable channels. The pin binds the
 second-stage installer and one release manifest; it does not authenticate the
 already-running front door.
 
-## Release authority to add
+## Release authority: the signed platform index
 
-Before a public bootstrap is enabled, one externally anchored signature must
-bind an immutable platform index. The index must bind, for every supported
-platform:
+The externally anchored signature is implemented and tested. The canonical
+`z23-pindex-v1` format, its policy judge and its platform-triple lookup are
+`platform/modules/install/src/front_door_platform_index.c`; the signature
+authority is `platform/modules/install/src/front_door_pindex_auth.c`. For every
+platform triple the index binds:
 
-- the exact second-stage installer digest;
-- the exact release-manifest digest;
-- immutable release identity and expiry or rollback policy; and
-- a list of interchangeable transport mirrors.
+- the exact bootstrap, second-stage installer and release-manifest digests;
+- immutable release identity (`release_id`, monotonic `seq`) with a bounded
+  validity window (`issued` before `expires`); and
+- the list of interchangeable transport mirrors.
 
-The current `z23-pin-v1` contains only one manifest digest. It cannot describe
-different Linux, macOS, and Windows payload manifests. Do not enable another
-platform by changing only a platform table; land and test the platform-index
-format first.
+The signature authority on this path is pure post-quantum (`HASH_PQ_ONLY`): a
+real FIPS 205 SLH-DSA-SHAKE-128s signature over the canonical index bytes plus
+a SHA3-512 binding of the signer's 32-byte pair key id — no elliptic-curve
+primitive is verified here. A pin file names the pinned `zrs1` signers, and a
+`threshold k` line makes acceptance require k distinct pinned signers; expiry
+and the `min_seq` rollback floor are enforced after the crypto check.
+
+Three native operator commands drive the pipeline:
+
+- `z23 ops release index-build` assembles canonical index bytes from the
+  platform-triple digests and mirrors, round-trip parses them, and writes them
+  exactly once (`INDEX_EXISTS` refuses an existing output file);
+- `z23 ops release index-sign` signs canonical bytes with an owner-only
+  `0600`/`0400` 48-byte (96-hex) seed file, binding the pair key id via
+  SHA3-512 (`SIG_EXISTS` refuses overwrite, a world-readable seed is
+  refused), and wipes all secret material before returning; and
+- `z23 ops release index-verify` is the read-only receiver check: pinned
+  keys, threshold, expiry and `--min_seq=` anti-rollback, with optional
+  platform-triple digest lookup.
+
+`tools/install/z23_bootstrap.c` consumes the index on every platform — Linux
+`z23-bootstrap` and Windows `z23-bootstrap.exe` share
+`platform/modules/install/src/front_door_platform.c`. When
+`Z23_RELEASE_INDEX_URL`, `Z23_RELEASE_INDEX_SIG_URL` and
+`Z23_RELEASE_PINS_FILE` are configured together, the three pin channels are
+not consulted, the PQ-verified index is the release authority, and bounded
+mirror failover (`fd_pindex_mirror_fetch`) accepts only bytes the index names;
+any partial configuration is a refusal, never a silent fallback.
+
+The end-to-end proof drives the real bootstrap binary:
+`tools/install/install_selftest_pindex.c` signs real fixtures with the real
+FIPS 205 signer and covers the unavailable-primary fallback, the
+tampered-primary refusal, all-mirrors-tampered refusal, identical installed
+bytes from two unrelated mirrors, the tampered-index, bad-signature, expiry
+and rollback refusals, and the fail-closed partial configuration; it runs
+inside the `check-z23-release-install` lint gate.
+`tests/harness/src/front_door_pindex_crypto_cases.c` (in the `z23_front_door`
+group) proves the signature envelope round-trip, k-of-n quorum verification,
+single-bit tamper refusal on both the key binding and the SLH-DSA signature,
+expiry and rollback policy, and the three operator commands end to end.
+
+The older `z23-pin-v1` single-manifest judgement still runs when no index is
+configured, and still cannot describe per-platform manifests; the platform
+index is the format a multi-platform publication uses.
+<!-- claim: file-present platform/modules/install/src/front_door_platform_index.c # the canonical index format and policy judge -->
+<!-- claim: file-present platform/modules/install/src/front_door_pindex_auth.c # the PQ signature authority -->
+<!-- claim: file-present tools/command/native_ops_release_index_build.c # the index-build command -->
+<!-- claim: file-present tools/command/native_ops_release_index_sign.c # the index-sign command -->
+<!-- claim: file-present tools/command/native_ops_release_index_verify.c # the index-verify command -->
+<!-- claim: file-present tests/harness/src/front_door_pindex_crypto_cases.c # the real-crypto pindex cases in the z23_front_door group -->
 
 DNS, the repository, and the domain may distribute the same signed index.
 Their agreement improves availability and exposes partial publication, but the
@@ -105,19 +176,116 @@ external signing key is the authority. A mirror supplies bytes only. It cannot
 select the release, change the accepted digest, or become trusted because it is
 fast or operated by this project.
 
+## External release key and recovery/rotation procedure
+
+This is the procedure publication gate 1 requires. It uses the same `zrs1`
+public-pin contract as the release docs
+([PQ_HYBRID_RELEASE_SIGNATURE.md](PQ_HYBRID_RELEASE_SIGNATURE.md)): a pin is
+public, a seed is private, and a `threshold k` line turns the pin set into a
+k-of-n owner gate. Nothing here stores a secret on a mirror, a CI host, or in
+a git repository.
+
+### Key generation and offline custody
+
+1. Generate each signer's seed offline, on a separate operator machine, with
+   `z23 zcode release keygen_pq` and a new absolute `pq_seed_file`: it draws
+   48 host CSPRNG bytes, writes them as 96 lowercase hex at mode `0600`
+   (exclusive create, never overwritten), and prints only the derived
+   SLH-DSA-SHAKE-128s public key and a ready pin line. The seed is never
+   printed or logged.
+2. Give each signer a distinct 32-byte pair key id (64 non-zero lowercase
+   hex). `z23 ops release index-sign` reports the matching pin line
+   (`zrs1 <pair_key_id> 0 <pq_pk>`), so a signer publishes exactly that line.
+3. Keep seeds owner-only (`0600`/`0400`) on the machines that sign;
+   `z23 ops release index-sign` refuses a world-readable or wrong-shape seed
+   file. Publish only pin lines, across independent out-of-band channels: the
+   git repository pin set, a DNS TXT record, and operator-signed release
+   notes. A channel distributes pins; none of them is an authority.
+
+### Quorum signing (k-of-n)
+
+1. Assemble the immutable release artifacts and their `SHA256SUMS` per
+   platform.
+2. Build the canonical index once, with `z23 ops release index-build`
+   (`--release_id`, `--seq`, `--issued`, `--expires`, `--mirrors`,
+   `--platforms`, `--out_file`). Make `seq` strictly increase with every
+   published index and bound the release's life with `expires`; the canonical
+   authority refuses the opposite.
+3. On each of k signer machines, sign the same canonical bytes with
+   `z23 ops release index-sign` (`--index_file`, `--pair_key_id`,
+   `--pq_seed_file`, `--out_file`). Each signature is an independent detached
+   envelope; signers never meet or share secret material.
+4. Verify locally before publishing anything:
+   `z23 ops release index-verify --index_file=... --pin_file=...
+   --sig_files=<sig1>,<sig2> --min_seq=<last published seq>`. This is the
+   release-side quorum gate: k distinct pinned signers, validity window and
+   rollback floor, all offline.
+5. Publish byte-identical immutable files to at least two independent
+   mirrors, then the index and its signatures, and only then update
+   front-door pointers.
+
+One boundary is current and named: `z23-bootstrap` fetches one signature
+envelope, so the pin file it reads carries the signer set with no `threshold`
+line; the k-of-n quorum is enforced by `ops release index-verify` in the
+release pipeline before anything is published. Fetching and checking k
+envelopes in the bootstrap is future work.
+
+### Planned key rotation (dual-pin overlap)
+
+1. Generate the successor signer offline, exactly as above.
+2. Ship a release whose pin set includes both the current and the successor
+   keys, signed by the current quorum, and let receivers adopt the widened
+   pin set through the same out-of-band channels.
+3. Once the widened set is adopted, advance `seq` and sign with the new
+   quorum.
+4. Retire the predecessor key by shipping a subsequent pin set without it.
+   Rotation is a pin-set rollout over out-of-band channels; no verifier
+   changes.
+
+### Compromise and emergency recovery
+
+1. Halt publication immediately.
+2. Either revert the public front-door shims to the all-zero sentinel (no
+   bootstrap is published at all), or publish a higher-`seq` index signed by
+   the remaining uncompromised keys of the quorum, whose pin set excludes the
+   compromised key.
+3. `min_seq` anti-rollback is monotonic per receiver: an attacker holding
+   fewer than k seeds cannot produce an index the quorum gate accepts, and a
+   revoked key stops counting the moment receivers adopt a pin set without
+   it. Forging a single SLH-DSA-SHAKE-128s signature without a seed is the
+   hard problem the scheme is chosen for.
+4. A compromised mirror can only cause denial of service: wrong bytes are
+   refused by the digest check and an absent mirror is routed around by
+   bounded failover. A mirror never selects a release.
+5. Re-key the compromised signer through the dual-pin overlap procedure
+   above, and treat every seed that shared storage with it as compromised.
+
+### Convenience is not verification
+
+The piped commands at the top of this page stay TLS-origin convenience: they
+execute the bytes `z23.sh` delivers, and TLS with the domain says nothing
+about those bytes beyond transport. An externally verified bootstrap starts
+from the out-of-band pinned `zrs1` release keys and the verified
+`z23-bootstrap` digest: check the first-stage digest against an anchor
+obtained outside the domain, then let the PQ-verified platform index name
+every later digest. That distinction is publication gate 5.
+
 ## Mirror behavior
 
 The second-stage installer already accepts any explicitly selected node or
-HTTP(S) mirror. The current front door does not discover the swarm or fail over
-between mirrors: unless `Z23_RELEASE_SOURCE` is set, it downloads the runtime
-from `z23.sh/release/<platform>`.
+HTTP(S) mirror. The default front door, with no index configured, does not
+discover the swarm or fail over between mirrors: unless `Z23_RELEASE_SOURCE`
+is set, it downloads the runtime from `z23.sh/release/<platform>`.
 
-The public path must instead consume the signed platform index, try bounded
-mirrors in a deterministic or randomized order, and accept the first bytes
-that match the indexed manifest. Tests must cover an unavailable primary, a
+The signed-index mode does what the public path requires: it tries bounded
+mirrors in a deterministic or randomized order and accepts the first bytes
+that match the indexed digest, counting every mirror it refused.
+`tools/install/install_selftest_pindex.c` covers an unavailable primary, a
 tampered mirror, successful fallback, and identical installed bytes from two
-unrelated mirrors. Peer discovery and mirror selection must not change release
-authority.
+unrelated mirrors. What remains is operational, not code: no public mirror
+serves a release yet, and the default public path is not switched to the
+signed index until the publication gate below opens. Peer discovery and
+mirror selection must not change release authority.
 
 ## Private fleet joining
 
@@ -160,36 +328,45 @@ can disclose information. State the actual privacy boundary rather than
 promising untrackability. See the Tor Project's
 [operational security guidance](https://community.torproject.org/onion-services/advanced/opsec/).
 
-Acceptance must observe two consenting hosts completing the exact invitation
-exchange, including a native Windows receiver. Freeze refusal fixtures for
-expiry, replay, tampering, wrong operator, denied scope, and unavailable Tor.
-Exercise the join handler behind a controlled network/resolver boundary that
-records and refuses any path outside its onion transport; the Tor runtime's
-own relay connections remain separate. Scan captured diagnostics for invite
-secrets and observe refusal of attempted direct fallback, public DNS lookup
-of the onion name, and join analytics requests. Verify that cancellation and
-revocation stop authorized work and
+The loopback half of acceptance is frozen:
+`tests/harness/src/test_mesh_invite_loopback.c` drives the real join path over
+real TCP Noise and records refusal fixtures for an invalid token, a wrong
+operator/host Noise pin, a tampered invite secret, an expired invite, a
+replayed redemption, a denied or invalid scope, unavailable Noise, and an
+unavailable Tor runtime on an `.onion` endpoint — a bounded refusal with no
+clearnet TCP fallback — and proves the serialized refusal diagnostics leak no
+invite secret. What remains is the physical two-host observation: two
+consenting hosts, including a native Windows receiver, completing the exact
+invitation exchange. Exercise the join handler behind a controlled
+network/resolver boundary that records and refuses any path outside its onion
+transport; the Tor runtime's own relay connections remain separate. Scan
+captured diagnostics for invite secrets and observe refusal of attempted
+direct fallback, public DNS lookup of the onion name, and join analytics
+requests. Verify that cancellation and revocation stop authorized work and
 that blockchain responsiveness retains priority. A parsed invitation or a
 cross-linked executable alone does not satisfy these gates.
+<!-- claim: file-present tests/harness/src/test_mesh_invite_loopback.c # the loopback refusal fixtures are frozen -->
+<!-- claim: symbol-present mesh_invite_refusal_onion tests/harness/src/test_mesh_invite_loopback.c # the no-Tor onion refusal fixture -->
 
 ## Platform work
 
-- **Linux-x86_64:** packaging and the systemd installer exist. Public bootstrap
-  remains disabled until the external authority, immutable hosting, and mirror
-  acceptance are complete.
+- **Linux-x86_64:** packaging and the systemd installer exist. The external
+  authority is implemented and tested; publication still waits on immutable
+  hosting and mirror acceptance.
 - **macOS:** the native node build, audited `darwin-arm64` release package, and
   transactional launchd installer exist. No Linux host can produce a Mach-O,
   and Linux confinement claims are not made on macOS. Publication remains
   blocked on a fresh physical-Mac install, login/reboot persistence, real
-  running-image qualification, failed-upgrade rollback, and the signed
-  platform index. The exact sequence a Mac worker runs is below.
+  running-image qualification, and failed-upgrade rollback. The exact
+  sequence a Mac worker runs is below.
 - **Windows-x86_64:** a runtime is BUILT and PACKAGED, and still not
   published. `build_release.sh --platform windows-x86_64` produces a real
-  x86-64 PE with an exact closed SHA-256 manifest. It has never been executed
-  — the host that builds it has no Windows machine and no Wine — there is no
-  second-stage PowerShell installer, and no service or scheduled-task
-  lifecycle has been accepted. The front door stays a refusal scaffold until
-  all three change.
+  x86-64 PE with an exact closed SHA-256 manifest, and the second-stage
+  PowerShell installer now exists: `tools/scripts/install_z23.ps1`, with its
+  own offline `--selftest`. The runtime has still never been executed — the
+  host that builds it has no Windows machine and no Wine — and no service or
+  scheduled-task lifecycle has been accepted on a physical Windows host. The
+  front door stays a refusal scaffold until both change.
 
 Cross-platform acceptance requires a native package, native service lifecycle,
 fresh-host install, restart persistence, exact running-image qualification,
@@ -229,8 +406,13 @@ under a name that promises confinement.
 The Windows runtime is **built and packaged, not published**. It has never
 been executed: this host has no Windows machine and no Wine, so the evidence
 stops at "genuine x86-64 PE that links and imports only Windows system DLLs".
-`platform/packaging/install/install.ps1` therefore still publishes no platform, and
-its second stage (`install_z23.ps1`) does not exist.
+The second-stage installer exists (`tools/scripts/install_z23.ps1`, mirrored
+from `tools/scripts/install_z23.sh`) and self-tests offline, but no physical
+Windows host has observed a fresh install, reboot persistence, running-image
+qualification, or failed-upgrade rollback.
+`platform/packaging/install/install.ps1` therefore still publishes no platform.
+<!-- claim: file-present tools/scripts/install_z23.ps1 # the Windows second-stage installer exists -->
+<!-- claim: symbol-present isf_case_boot_pindex tools/install/install_selftest.c # the signed-index selftest runs in the front-door case list -->
 
 ## macOS: what a Mac worker has to run
 
@@ -320,14 +502,21 @@ reading it does not grant deployment, wallet, consensus, or shell authority.
 Keep `platform/packaging/install/RELEASE_PIN` at the all-zero sentinel until all of the
 following are true:
 
-1. an external release key and recovery/rotation procedure are documented;
-2. the signed platform index and rollback rule are implemented and tested;
-3. at least two independent mirrors serve byte-identical immutable artifacts;
+1. an external release key and recovery/rotation procedure are documented —
+   done: "External release key and recovery/rotation procedure" above;
+2. the signed platform index and rollback rule are implemented and tested —
+   done: "Release authority: the signed platform index" above;
+3. at least two independent mirrors serve byte-identical immutable artifacts —
+   open: the failover proof runs against local fixtures, and no public mirror
+   serves a release yet;
 4. the enabled platform passes fresh install, restart, qualification, fallback,
-   tamper refusal, and rollback acceptance; and
+   tamper refusal, and rollback acceptance — open: the physical acceptance
+   each "Platform work" bullet above still names; and
 5. the public documentation distinguishes TLS-origin convenience from an
-   externally verified bootstrap.
+   externally verified bootstrap — done: this page opens with that
+   distinction and "Convenience is not verification" restates it.
 
 A partial publish must refuse. Publication across DNS, repository, and mirrors
 is not atomic, so staged rollout and rollback must be tested rather than
 described as a single motion.
+<!-- claim: gate-passes check-published-platforms # the tree still publishes nothing: every checked-in digest is the all-zero sentinel -->
