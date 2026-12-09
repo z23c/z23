@@ -360,6 +360,29 @@ static int test_live_command_handler(void)
         ff_test_end(&c);
         PASS();
     }
+
+    TEST("dev.fleet.fanout pool: parses live mesh_machines pairing_state/observation_state rows") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(
+            &c,
+            "{\"kind\":\"test\",\"tasks\":\"a,b,c\",\"dry_run\":true,"
+            "\"machines_json\":["
+            "{\"pairing_id\":\"0cdbe124cd899955d6d96e0db34b3a2de997f04d78e814f3796e978e6fcbaac5\","
+            "\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"live_reachability\":\"online\","
+            "\"compute\":{\"arch\":\"linux-x86_64\",\"cpu_cores\":24,"
+            "\"spare_cores_centi\":2132,\"ram_avail_mib\":72507,\"c23_ready\":true}},"
+            "{\"pairing_id\":\"deae92c72158c81d34fc220c1dc118ef8f3da2c35ca4e02cb5eaf5fc3c35cf62\","
+            "\"pairing_state\":\"expired\",\"observation_state\":\"stale\","
+            "\"compute\":{\"arch\":\"linux-x86_64\",\"cpu_cores\":32,"
+            "\"spare_cores_centi\":2000,\"ram_avail_mib\":64000,\"c23_ready\":true}}]}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "eligible_machines")), 1);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "skipped_machines")), 1);
+        ff_test_end(&c);
+        PASS();
+    }
 _test_next:;
     return failures;
 }

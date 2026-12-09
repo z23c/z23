@@ -165,6 +165,21 @@ static void ff_parse_route_fields(const struct json_value *row,
         (void)snprintf(r->peer_binary, sizeof(r->peer_binary), "%s", slot);
 }
 
+static bool ff_rpc_machine_healthy(const struct json_value *row)
+{
+    const char *st = json_get_str(json_get(row, "pairing_state"));
+    if (!st)
+        st = json_get_str(json_get(row, "state"));
+    const char *fresh = json_get_str(json_get(row, "observation_state"));
+    if (!fresh)
+        fresh = json_get_str(json_get(row, "freshness"));
+    const char *live = json_get_str(json_get(row, "live_reachability"));
+    if (live && live[0] && strcmp(live, "online") != 0)
+        return false;
+    return (st && strcmp(st, "active") == 0) &&
+           (fresh && strcmp(fresh, "fresh") == 0);
+}
+
 static bool ff_parse_machine_row(const struct json_value *row,
                                  struct fleet_fanout_machine *m,
                                  struct fleet_fanout_route *r)
@@ -185,8 +200,13 @@ static bool ff_parse_machine_row(const struct json_value *row,
     if (h && h->type != JSON_BOOL) {
         ok = false;
         m->healthy = false;
+    } else if (h) {
+        m->healthy = json_get_bool(h);
+    } else if (json_get(row, "pairing_state") || json_get(row, "observation_state") ||
+               json_get(row, "live_reachability")) {
+        m->healthy = ff_rpc_machine_healthy(row);
     } else {
-        m->healthy = h ? json_get_bool(h) : true;
+        m->healthy = true;
     }
     const char *source = zcl_fleet_fanout_opt_str(row, "source", &ok);
     bool src_local = source && strcmp(source, "local") == 0;
@@ -271,11 +291,8 @@ static void ff_append_rpc_machines(const struct json_value *body,
         const struct json_value *row = json_at(arr, i);
         if (!ff_parse_machine_row(row, &machines[*count], &routes[*count]))
             continue;
-        const char *st = json_get_str(json_get(row, "state"));
-        const char *fresh = json_get_str(json_get(row, "freshness"));
         machines[*count].is_local = false;
-        machines[*count].healthy = (st && strcmp(st, "active") == 0) &&
-                                   (fresh && strcmp(fresh, "fresh") == 0);
+        machines[*count].healthy = ff_rpc_machine_healthy(row);
         (*count)++;
     }
 }
