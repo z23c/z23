@@ -2567,6 +2567,40 @@ _test_next:;
     return failures;
 }
 
+static int cib_mesh_vpn_up_inputs(void)
+{
+    int failures = 0;
+    TEST("ops.mesh.vpn.up validates tun boolean and socks5_port 0..65535") {
+        const struct zcl_command_spec *spec = zcl_command_registry_find(
+            zcl_command_catalog(), "ops.mesh.vpn.up", NULL);
+        ASSERT(spec != NULL);
+        ASSERT(zcl_command_registry_input_key_is_boolean(spec, "tun"));
+        struct json_value input;
+        json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_bool(&input, "tun", true));
+        ASSERT(json_push_kv_int(&input, "socks5_port", 0));
+        ASSERT(json_push_kv_str(&input, "ifname", "z23tun0"));
+        ASSERT(zcl_command_registry_input_validate(spec, &input, NULL, 0));
+        json_free(&input); json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_bool(&input, "tun", false));
+        ASSERT(json_push_kv_int(&input, "socks5_port", 65535));
+        ASSERT(zcl_command_registry_input_validate(spec, &input, NULL, 0));
+        json_free(&input); json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "tun", "true"));
+        ASSERT(!zcl_command_registry_input_validate(spec, &input, NULL, 0));
+        json_free(&input); json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_int(&input, "socks5_port", -1));
+        ASSERT(!zcl_command_registry_input_validate(spec, &input, NULL, 0));
+        json_free(&input); json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_int(&input, "socks5_port", 65536));
+        ASSERT(!zcl_command_registry_input_validate(spec, &input, NULL, 0));
+        json_free(&input);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_command_input_bounds(void)
 {
     printf("\n=== command_input_bounds: per-key input length rules ===\n");
@@ -2575,6 +2609,7 @@ int test_command_input_bounds(void)
     failures += cib_board_inbox_numbers("fleet.board.inbox");
     failures += cib_board_inbox_numbers("fleet.board.wait");
     failures += cib_factory_dispatch_bool();
+    failures += cib_mesh_vpn_up_inputs();
     failures += t_receive_continuation_wire();
     failures += t_ops_state_explain_boolean();
     failures += t_discovery_transport_shapes();

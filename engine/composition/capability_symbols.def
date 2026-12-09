@@ -112,6 +112,10 @@ ZCL_CAPABILITY_SYMBOL("freeaddrinfo", CAP_NETWORK,
     "it has no other caller, so its presence still proves a lookup "
     "happened in this object.")
 ZCL_CAPABILITY_SYMBOL("getaddrinfo", CAP_NETWORK, "")
+ZCL_CAPABILITY_SYMBOL("freeifaddrs", CAP_NETWORK,
+    "Releases what getifaddrs returned. Kept with the interface enumerator.")
+ZCL_CAPABILITY_SYMBOL("getifaddrs", CAP_NETWORK,
+    "Enumerates active local network interface addresses.")
 ZCL_CAPABILITY_SYMBOL("getpeername", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("getsockname", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("getsockopt", CAP_NETWORK, "")

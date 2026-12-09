@@ -92,7 +92,7 @@ static bool cr_bool_key(const char *key)
         "route-only",        "explain",
         "shielded_only", "observations_only", "vitals",
         "birthday_at_local_tip", "prepare", "poll", "qr", "drop", "compile",
-        "audit_blocks",
+        "audit_blocks", "tun",
     };
     return command_registry_key_in_set(key, keys, sizeof(keys) / sizeof(keys[0])) ||
            command_registry_devagent_input_extra_bool_key(key);
@@ -333,6 +333,7 @@ static const struct cr_int_bound *cr_find_int_bound(const char *key)
         { "concurrency", 1, 50 },
         { "tokens_per_purchase", 0, INT64_MAX },
         { "timeout_ms", 1, 300000 },
+        { "socks5_port", 0, 65535 },
         { "heartbeat_ms", 100, 60000 },
         { "max_cpu_seconds", 1, 600 },
         { "max_context_bytes", 1, VCS_ZCODE_TASK_MAX_CONTEXT_BYTES },

@@ -7,6 +7,8 @@
 #include "mesh_tun_internal.h"
 #include "config/mesh_tun.h"
 
+#include "base/hex.h"
+#include "base/serialize_le.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
 
@@ -16,6 +18,7 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <netinet/in.h>
@@ -34,6 +37,10 @@ struct zcl_in6_ifreq {
 #define TUN_DEV_TAG "net.mesh_tun_dev"
 #define MESH_TUN_READS_PER_PUMP 16u
 #define MESH_TUN_IPV6_PREFIX_LEN 32u
+#define MESH_TUN_PROC_ROUTE_MAX_LINES 4096u
+#define MESH_TUN_CGNAT_NET_HOST UINT32_C(0x64400000)
+#define MESH_TUN_CGNAT_MASK_HOST UINT32_C(0xFFC00000)
+#define MESH_TUN_RTF_UP UINT32_C(0x1)
 
 static const uint8_t k_overlay_v4_mask[4] = {255u, 192u, 0u, 0u};
 
@@ -86,7 +93,176 @@ static bool dev_overlay_ip_valid(const struct mesh_overlay_ip *ip)
            mesh_overlay_is_ula_z23(ip->ipv6);
 }
 
+#if defined(__linux__) || defined(ZCL_TESTING)
+static uint32_t tun_be32_from_raw(uint32_t raw)
+{
+    uint8_t b[4];
+    memcpy(b, &raw, 4);
+    return zcl_read_u32_be(b);
+}
+
+static bool tun_ipv4_prefixes_overlap(uint32_t net_a, uint32_t mask_a,
+                                      uint32_t net_b, uint32_t mask_b)
+{
+    if (mask_a == 0u || mask_b == 0u)
+        return false;
+    uint32_t common = mask_a & mask_b;
+    return (net_a & common) == (net_b & common);
+}
+
+static bool tun_next_tok(const char **pp, char *out, size_t cap)
+{
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '\0' || *p == '\r' || *p == '\n')
+        return false;
+    size_t n = 0;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        if (n + 1u < cap)
+            out[n++] = *p;
+        p++;
+    }
+    out[n] = '\0';
+    *pp = p;
+    return n > 0u;
+}
+
+static bool tun_parse_hex_u32(const char *s, uint32_t *out)
+{
+    if (!s || !s[0])
+        return false;
+    uint32_t v = 0;
+    for (size_t digits = 0; s[digits] != '\0'; digits++) {
+        int nib = zcl_hex_nibble(s[digits], true);
+        if (nib < 0 || digits >= 8u)
+            return false;
+        v = (v << 4) | (uint32_t)nib;
+    }
+    *out = v;
+    return true;
+}
+
+static bool tun_route_line_parse_fields(const char *line, char iface[64],
+                                        uint32_t *dest_raw, uint32_t *flags,
+                                        uint32_t *mask_raw)
+{
+    const char *p = line;
+    char cols[8][64];
+    for (size_t i = 0; i < 8u; i++) {
+        if (!tun_next_tok(&p, cols[i], sizeof(cols[i])))
+            return false;
+    }
+    (void)snprintf(iface, 64u, "%s", cols[0]);
+    return tun_parse_hex_u32(cols[1], dest_raw) &&
+           tun_parse_hex_u32(cols[3], flags) &&
+           tun_parse_hex_u32(cols[7], mask_raw);
+}
+
+/* Parse one non-header /proc/net/route line.
+ * Returns 1 on active non-default CGNAT overlap on another interface,
+ * 0 when cleanly parsed with no overlap, or -1 if malformed (fail-closed). */
+static int tun_route_line_check_cgnat(const char *line, const char *self_ifname,
+                                      char *conflict_out, size_t conflict_cap)
+{
+    if (!line)
+        return -1;
+    char iface[64];
+    uint32_t dest_raw = 0, flags = 0, mask_raw = 0;
+    if (!tun_route_line_parse_fields(line, iface, &dest_raw, &flags, &mask_raw))
+        return -1;
+    if ((flags & MESH_TUN_RTF_UP) == 0u)
+        return 0;
+    if (self_ifname && self_ifname[0] && strcmp(iface, self_ifname) == 0)
+        return 0;
+    if (!tun_ipv4_prefixes_overlap(tun_be32_from_raw(dest_raw),
+                                   tun_be32_from_raw(mask_raw),
+                                   MESH_TUN_CGNAT_NET_HOST,
+                                   MESH_TUN_CGNAT_MASK_HOST))
+        return 0;
+    dev_copy_out(conflict_out, conflict_cap, iface);
+    return 1;
+}
+#endif
+
 #ifdef __linux__
+static bool linux_line_complete(const char *line, FILE *f)
+{
+    return strchr(line, '\n') != NULL || feof(f);
+}
+
+static int linux_find_proc_route_conflict(const char *ifname,
+                                          char *conflict_out,
+                                          size_t conflict_cap)
+{
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f)
+        return -1;
+    char line[256];
+    if (!fgets(line, sizeof(line), f) || !linux_line_complete(line, f) ||
+        strncmp(line, "Iface", 5) != 0) {
+        (void)fclose(f);
+        return -1;
+    }
+    int status = 0;
+    size_t rows = 0;
+    while (rows < MESH_TUN_PROC_ROUTE_MAX_LINES &&
+           fgets(line, sizeof(line), f) != NULL) {
+        if (!linux_line_complete(line, f)) {
+            status = -1;
+            break;
+        }
+        status = tun_route_line_check_cgnat(line, ifname, conflict_out,
+                                            conflict_cap);
+        if (status != 0)
+            break;
+        rows++;
+    }
+    if (status == 0 && (ferror(f) || (rows == MESH_TUN_PROC_ROUTE_MAX_LINES &&
+                                      fgetc(f) != EOF)))
+        status = -1;
+    (void)fclose(f);
+    return status;
+}
+
+static int linux_find_ifaddr_cgnat_conflict(const char *ifname,
+                                            char *conflict_out,
+                                            size_t conflict_cap)
+{
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || !ifas)
+        return -1;
+    int found = 0;
+    for (const struct ifaddrs *it = ifas; it != NULL; it = it->ifa_next) {
+        if (!it->ifa_name || !it->ifa_addr ||
+            it->ifa_addr->sa_family != AF_INET || (it->ifa_flags & IFF_UP) == 0u)
+            continue;
+        if (ifname && ifname[0] && strcmp(it->ifa_name, ifname) == 0)
+            continue;
+        const struct sockaddr_in *sin =
+            (const struct sockaddr_in *)it->ifa_addr;
+        uint8_t addr[4];
+        memcpy(addr, &sin->sin_addr.s_addr, 4);
+        if (mesh_overlay_is_cgnat(addr)) {
+            dev_copy_out(conflict_out, conflict_cap, it->ifa_name);
+            found = 1;
+            break;
+        }
+    }
+    freeifaddrs(ifas);
+    return found;
+}
+
+static int linux_check_v4_conflict(void *ctx, const char *ifname,
+                                   char *conflict_out, size_t conflict_cap)
+{
+    (void)ctx;
+    dev_copy_out(conflict_out, conflict_cap, "");
+    int rc = linux_find_proc_route_conflict(ifname, conflict_out, conflict_cap);
+    if (rc != 0)
+        return rc;
+    return linux_find_ifaddr_cgnat_conflict(ifname, conflict_out, conflict_cap);
+}
 static int linux_ctrl_sock(int family)
 {
     return socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -255,15 +431,55 @@ static bool dev_is_perm_err(int err)
     return err == EPERM || err == EACCES;
 }
 
+struct dev_if_ops {
+    int (*check_v4_conflict)(void *ctx, const char *ifname, char *conflict_out,
+                             size_t conflict_cap);
+    int (*configure_v4)(void *ctx, const char *ifname, const uint8_t ipv4[4],
+                        const uint8_t netmask[4], uint16_t mtu);
+    int (*configure_v6)(void *ctx, const char *ifname, const uint8_t ipv6[16],
+                        uint32_t prefix_len);
+    int (*set_up)(void *ctx, const char *ifname);
+    int (*is_up)(void *ctx, const char *ifname, bool *up_out);
+    int (*set_down)(void *ctx, const char *ifname);
+    void *ctx;
+};
+
+static bool dev_check_v4_conflict_locked(const char *ifname,
+                                         const struct dev_if_ops *ops,
+                                         char *actual_out, size_t actual_cap,
+                                         char *reason_out, size_t reason_cap)
+{
+    if (!ops->check_v4_conflict)
+        return false;
+    char conflict_if[MESH_TUN_IFNAME_MAX];
+    conflict_if[0] = '\0';
+    int rc = ops->check_v4_conflict(ops->ctx, ifname, conflict_if,
+                                    sizeof(conflict_if));
+    if (rc == 0)
+        return false;
+    char msg[MESH_TUN_REASON_MAX];
+    if (rc > 0) {
+        (void)snprintf(
+            msg, sizeof(msg),
+            "overlapping IPv4 prefix conflict on %s (100.64.0.0/10); refused "
+            "TUN to avoid disrupting existing VPN; degraded to socks5_only "
+            "mode",
+            conflict_if[0] ? conflict_if : "existing interface");
+    } else {
+        (void)snprintf(
+            msg, sizeof(msg),
+            "IPv4 overlap check unavailable or uncertain; refused TUN to avoid "
+            "disrupting existing routes; degraded to socks5_only mode");
+    }
+    (void)dev_degrade_locked(msg, actual_out, actual_cap, reason_out,
+                             reason_cap);
+    return true;
+}
+
 static enum mesh_tun_mode dev_apply_l3_locked(
     const char *ifname, const struct mesh_overlay_ip *local_ip,
-    int (*cfg_v4)(void *, const char *, const uint8_t[4], const uint8_t[4],
-                  uint16_t),
-    int (*cfg_v6)(void *, const char *, const uint8_t[16], uint32_t),
-    int (*set_up)(void *, const char *),
-    int (*is_up)(void *, const char *, bool *),
-    int (*set_down)(void *, const char *), void *ops_ctx, char *actual_out,
-    size_t actual_cap, char *reason_out, size_t reason_cap)
+    const struct dev_if_ops *ops, char *actual_out, size_t actual_cap,
+    char *reason_out, size_t reason_cap)
 {
     if (!dev_overlay_ip_valid(local_ip)) {
         return dev_degrade_locked(
@@ -271,14 +487,18 @@ static enum mesh_tun_mode dev_apply_l3_locked(
             "socks5_only mode",
             actual_out, actual_cap, reason_out, reason_cap);
     }
-    int err = cfg_v4(ops_ctx, ifname, local_ip->ipv4, k_overlay_v4_mask,
-                     (uint16_t)MESH_OVERLAY_MTU);
+    if (dev_check_v4_conflict_locked(ifname, ops, actual_out, actual_cap,
+                                     reason_out, reason_cap))
+        return MESH_TUN_MODE_SOCKS5_ONLY;
+    int err = ops->configure_v4(ops->ctx, ifname, local_ip->ipv4,
+                                k_overlay_v4_mask, (uint16_t)MESH_OVERLAY_MTU);
     if (err == 0)
-        err = set_up(ops_ctx, ifname);
+        err = ops->set_up(ops->ctx, ifname);
     if (err == 0) {
-        int v6_err = cfg_v6 ? cfg_v6(ops_ctx, ifname, local_ip->ipv6,
-                                     MESH_TUN_IPV6_PREFIX_LEN)
-                            : 0;
+        int v6_err = ops->configure_v6
+                         ? ops->configure_v6(ops->ctx, ifname, local_ip->ipv6,
+                                             MESH_TUN_IPV6_PREFIX_LEN)
+                         : 0;
         g_dev_mode = MESH_TUN_MODE_ACTIVE;
         g_dev_configured = true;
         g_dev_mtu = (uint16_t)MESH_OVERLAY_MTU;
@@ -296,8 +516,8 @@ static enum mesh_tun_mode dev_apply_l3_locked(
         return MESH_TUN_MODE_ACTIVE;
     }
     bool pre_up = false;
-    if (dev_is_perm_err(err) && is_up && is_up(ops_ctx, ifname, &pre_up) == 0 &&
-        pre_up) {
+    if (dev_is_perm_err(err) && ops->is_up &&
+        ops->is_up(ops->ctx, ifname, &pre_up) == 0 && pre_up) {
         g_dev_mode = MESH_TUN_MODE_ACTIVE;
         g_dev_configured = false;
         g_dev_mtu = (uint16_t)MESH_OVERLAY_MTU;
@@ -308,8 +528,8 @@ static enum mesh_tun_mode dev_apply_l3_locked(
         dev_copy_out(reason_out, reason_cap, g_dev_reason);
         return MESH_TUN_MODE_ACTIVE;
     }
-    if (set_down && !dev_is_perm_err(err))
-        (void)set_down(ops_ctx, ifname);
+    if (ops->set_down && !dev_is_perm_err(err))
+        (void)ops->set_down(ops->ctx, ifname);
     char msg[MESH_TUN_REASON_MAX];
     if (dev_is_perm_err(err)) {
         (void)snprintf(msg, sizeof(msg),
@@ -370,11 +590,18 @@ static enum mesh_tun_mode dev_open_path(
         return m;
     }
     if (local_ip) {
+        const struct dev_if_ops linux_ops = {
+            .check_v4_conflict = linux_check_v4_conflict,
+            .configure_v4 = linux_if_configure_v4,
+            .configure_v6 = linux_if_configure_v6,
+            .set_up = linux_if_set_up,
+            .is_up = linux_if_is_up,
+            .set_down = linux_if_set_down,
+            .ctx = NULL,
+        };
         enum mesh_tun_mode m = dev_apply_l3_locked(
-            ifr.ifr_name, local_ip, linux_if_configure_v4,
-            linux_if_configure_v6, linux_if_set_up, linux_if_is_up,
-            linux_if_set_down, NULL, actual_out, actual_cap, reason_out,
-            reason_cap);
+            ifr.ifr_name, local_ip, &linux_ops, actual_out, actual_cap,
+            reason_out, reason_cap);
         if (m != MESH_TUN_MODE_ACTIVE) {
             (void)close(fd);
             dev_unlock();
@@ -501,6 +728,14 @@ void mesh_tun_pump_device(const struct mesh_overlay_table *table)
 }
 
 #ifdef ZCL_TESTING
+int mesh_tun_test_route_line_check(const char *line, const char *self_ifname,
+                                   char *conflict_out, size_t conflict_cap)
+{
+    dev_copy_out(conflict_out, conflict_cap, "");
+    return tun_route_line_check_cgnat(line, self_ifname, conflict_out,
+                                      conflict_cap);
+}
+
 enum mesh_tun_mode mesh_tun_test_open_path(const char *dev_path,
                                            const char *ifname_opt,
                                            char *actual_out, size_t actual_cap,
@@ -521,9 +756,17 @@ enum mesh_tun_mode mesh_tun_test_configure_active(
     dev_lock();
     g_test_if_ops = *ops;
     g_test_if_ops_set = true;
+    const struct dev_if_ops dev_ops = {
+        .check_v4_conflict = ops->check_v4_conflict,
+        .configure_v4 = ops->configure_v4,
+        .configure_v6 = ops->configure_v6,
+        .set_up = ops->set_up,
+        .is_up = ops->is_up,
+        .set_down = ops->set_down,
+        .ctx = ops->ctx,
+    };
     enum mesh_tun_mode m = dev_apply_l3_locked(
-        ifname, local_ip, ops->configure_v4, ops->configure_v6, ops->set_up,
-        ops->is_up, ops->set_down, ops->ctx, actual_out, actual_cap, reason_out,
+        ifname, local_ip, &dev_ops, actual_out, actual_cap, reason_out,
         reason_cap);
     if (m != MESH_TUN_MODE_ACTIVE) {
         g_test_if_ops_set = false;

@@ -341,6 +341,9 @@ struct tun_mock_if {
     int v6_err;
     int up_err;
     bool pre_up;
+    int conflict_rc;
+    const char *conflict_iface;
+    unsigned conflict_calls;
     unsigned v4_calls;
     unsigned v6_calls;
     unsigned up_calls;
@@ -351,6 +354,26 @@ struct tun_mock_if {
     uint32_t last_v6_prefix;
     uint16_t last_mtu;
 };
+
+static int mock_check_v4_conflict(void *ctx, const char *ifname,
+                                  char *conflict_out, size_t conflict_cap)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->conflict_calls++;
+    if (m->conflict_rc < 0) {
+        if (conflict_out && conflict_cap > 0)
+            conflict_out[0] = '\0';
+        return m->conflict_rc;
+    }
+    if (m->conflict_iface && m->conflict_iface[0]) {
+        (void)snprintf(conflict_out, conflict_cap, "%s", m->conflict_iface);
+        return 1;
+    }
+    if (conflict_out && conflict_cap > 0)
+        conflict_out[0] = '\0';
+    return 0;
+}
 
 static int mock_cfg_v4(void *ctx, const char *ifname, const uint8_t ipv4[4],
                        const uint8_t netmask[4], uint16_t mtu)
@@ -410,6 +433,7 @@ static int run_tun_config_tests(void)
     TEST("mesh vpn tun config: overlay-only IP/MTU/UP, teardown, and EPERM fallback") {
         struct tun_mock_if mock;
         struct mesh_tun_test_if_ops ops = {
+            .check_v4_conflict = mock_check_v4_conflict,
             .configure_v4 = mock_cfg_v4,
             .configure_v6 = mock_cfg_v6,
             .set_up = mock_set_up,
@@ -480,9 +504,97 @@ static int run_tun_config_tests(void)
         ASSERT(!st.configured);
         mesh_tun_close_device();
         ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 5. Overlapping CGNAT IPv4 prefix refuses TUN non-disruptively before ioctls. */
+        memset(&mock, 0, sizeof(mock));
+        mock.conflict_iface = "ts0";
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.conflict_calls, 1u);
+        ASSERT_EQ(mock.v4_calls, 0u);
+        ASSERT_EQ(mock.v6_calls, 0u);
+        ASSERT_EQ(mock.up_calls, 0u);
+        ASSERT_EQ(mock.down_calls, 0u);
+        ASSERT_STR_EQ(actual, "");
+        ASSERT(strstr(reason, "ts0") != NULL);
+        ASSERT(strstr(reason, "100.64.0.0/10") != NULL);
+        mesh_tun_get_stats(&st);
+        ASSERT_EQ(st.mode, MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT(!st.configured);
+
+        /* 6. Unavailable or uncertain overlap probe fails closed before ioctls. */
+        memset(&mock, 0, sizeof(mock));
+        mock.conflict_rc = -1;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.conflict_calls, 1u);
+        ASSERT_EQ(mock.v4_calls, 0u);
+        ASSERT_EQ(mock.v6_calls, 0u);
+        ASSERT_EQ(mock.up_calls, 0u);
+        ASSERT_EQ(mock.down_calls, 0u);
+        ASSERT_STR_EQ(actual, "");
+        ASSERT(strstr(reason, "unavailable or uncertain") != NULL);
+        mesh_tun_get_stats(&st);
+        ASSERT_EQ(st.mode, MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT(!st.configured);
         PASS();
     } _test_next:;
     mesh_tun_close_device();
+    return failures;
+}
+
+static int run_tun_route_conflict_tests(void)
+{
+    int failures = 0;
+    TEST("mesh vpn tun route conflict parser: ignores default/LAN/self/down, flags CGNAT overlap and malformed rows") {
+        char hit[MESH_TUN_IFNAME_MAX];
+        /* Default route, LAN route, down route, and self iface cleanly return 0. */
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "vethA\t00000000\tFE6433C6\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "vethA\t006433C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "ts0\t00004064\t00000000\t0000\t0\t0\t0\t0000C0FF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "z23tun0\t00004064\t00000000\t0001\t0\t0\t0\t0000C0FF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  0);
+        /* Exact /10, narrower /32 (100.100.100.100/32), and broader /8 (100.0.0.0/8) return 1. */
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "ts0\t00004064\t00000000\t0001\t0\t0\t0\t0000C0FF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "ts0");
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "tailscale0\t64646464\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "tailscale0");
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "wg0\t00000064\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  1);
+        ASSERT_STR_EQ(hit, "wg0");
+        /* Malformed or truncated rows return -1 (fail-closed uncertain). */
+        ASSERT_EQ(mesh_tun_test_route_line_check("corrupt line\n", "z23tun0",
+                                                 hit, sizeof(hit)),
+                  -1);
+        ASSERT_EQ(mesh_tun_test_route_line_check(
+                      "ts0\tZZZZZZZZ\t00000000\t0001\t0\t0\t0\t0000C0FF\t0\t0\t0\n",
+                      "z23tun0", hit, sizeof(hit)),
+                  -1);
+        PASS();
+    } _test_next:;
     return failures;
 }
 
@@ -493,6 +605,7 @@ int test_mesh_vpn(void)
     failures += mesh_vpn_socks5_cases();
     failures += run_stream_vpn_tests();
     failures += run_tun_config_tests();
+    failures += run_tun_route_conflict_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }
