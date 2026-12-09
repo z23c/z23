@@ -2,15 +2,20 @@
  *
  * purpose: Human terminal cards for `z23 core network status`
  * (zcl.network_status.v1), `z23 core network onion status`
- * (zcl.onion_status.v1) and `z23 core chain mempool status`
- * (zcl.mempool_status.v1). Canonical JSON stays byte-identical: only an
+ * (zcl.onion_status.v1), `z23 core chain mempool status`
+ * (zcl.mempool_status.v1) and `z23 core network peers latency`
+ * (zcl.peer_latency.v1). Canonical JSON stays byte-identical: only an
  * ok:true envelope carrying the matching schema renders, and a machine
  * caller or a short buffer returns 0 so the caller prints the canonical
  * JSON. Untrusted strings are sanitized to printable ASCII 0x20..0x7e;
  * a value wider than the terminal wraps at the value column instead of
- * truncating, so an onion address is never cut. Machine telemetry
+ * truncating, so an onion address is never cut, while a table cell
+ * wider than its column is clipped with "..." so a row never runs past
+ * the terminal width. Latency numbers print with one decimal, never
+ * float noise, and a null or negative one reads "-". Machine telemetry
  * (relayfee scientific notation, service bitmasks, stream semantics,
- * _page descriptors) never reaches a card. This file allocates nothing.
+ * peer_id and raw version numbers, _page descriptors) never reaches a
+ * card. This file allocates nothing.
  */
 
 #include "command/cli_render_priv.h"
@@ -19,6 +24,7 @@
 #include "json/json.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -342,6 +348,203 @@ static void mempool_card(struct buf *b, const struct zcl_cli_render_env *e,
     net_next(b, "z23 core chain tip");
 }
 
+/* -- zcl.peer_latency.v1 card ----------------------------------------- */
+
+/* A finite non-negative measurement: a whole ping count or a real, both
+ * printed in the table; null, absent, negative and non-finite values
+ * are not measurements and read "-". */
+static bool lat_value(const struct json_value *v, double *out)
+{
+    if (!v)
+        return false;
+    if (v->type == JSON_INT) {
+        if (v->val.i < 0)
+            return false;
+        *out = (double)v->val.i;
+        return true;
+    }
+    if (v->type != JSON_REAL || !isfinite(v->val.d) || v->val.d < 0.0)
+        return false;
+    *out = v->val.d;
+    return true;
+}
+
+/* Column plan for the peer table: the direction and numeric columns are
+ * fixed (5 + 9 + 9 + 9 after the 2-space indent), ADDR takes up to 28
+ * and the client column spends what the terminal has left. A terminal
+ * too narrow for a client column drops it; net_width() keeps the width
+ * at 40..240, so ADDR always keeps at least six columns. */
+struct lat_cols {
+    size_t addr;   /* ADDR column, >= 6 */
+    size_t client; /* CLIENT column, 0 when dropped */
+};
+
+static void lat_cols(struct lat_cols *c, int width)
+{
+    size_t avail = (size_t)width - 34u;
+
+    if (avail >= 34u) {
+        c->addr = 28u;
+        c->client = avail - 28u;
+    } else if (avail >= 12u) {
+        c->addr = avail - 6u;
+        c->client = 6u;
+    } else if (avail >= 6u) {
+        c->addr = avail;
+        c->client = 0;
+    } else {
+        c->addr = 6u;
+        c->client = 0;
+    }
+}
+
+/* A table cell from untrusted text: empty reads "-", bytes outside
+ * printable ASCII read '?', and text wider than its column keeps its
+ * head and ends "..." so the row never passes the terminal width. */
+static void lat_cell(char *dst, size_t cap, const char *src, size_t col)
+{
+    size_t room = col;
+
+    if (cap < 2u)
+        return;
+    if (cap - 1u < room)
+        room = cap - 1u;
+    if (!src || !src[0]) {
+        (void)snprintf(dst, cap, "-");
+        return;
+    }
+    if (strlen(src) > room && room > 3u) {
+        net_copy(dst, cap, src, room - 3u);
+        (void)snprintf(dst + strlen(dst), cap - strlen(dst), "...");
+        return;
+    }
+    net_copy(dst, cap, src, room);
+}
+
+/* One latency cell: "<x.x>ms" rounded to one decimal for a finite
+ * non-negative measurement -- never a second decimal or float noise --
+ * and "-" without one. A value too wide for the fixed nine-column field
+ * reads "-" rather than break the alignment. */
+static void lat_ms_cell(char *dst, size_t cap, const struct json_value *v)
+{
+    double ms;
+
+    (void)snprintf(dst, cap, "-");
+    if (!lat_value(v, &ms))
+        return;
+    (void)snprintf(dst, cap, "%.1fms", ms);
+    if (strlen(dst) > 9u)
+        (void)snprintf(dst, cap, "-");
+}
+
+/* The measured count: items carrying a ping or average measurement. */
+static size_t lat_measured(const struct json_value *items, size_t total)
+{
+    size_t measured = 0;
+    double ms;
+
+    for (size_t i = 0; i < total; i++) {
+        const struct json_value *it = json_at(items, i);
+
+        if (!it || it->type != JSON_OBJ)
+            continue;
+        if (lat_value(json_get(it, "ping_ms"), &ms) ||
+            lat_value(json_get(it, "avg_latency_ms"), &ms))
+            measured++;
+    }
+    return measured;
+}
+
+/* "Peer latency: <n> peers (<m> measured)", singular at one; zero
+ * peers is its own connected line. */
+static void lat_headline(struct buf *b, const struct zcl_cli_render_env *e,
+                         size_t total, size_t measured)
+{
+    char line[64];
+
+    if (total == 0)
+        (void)snprintf(line, sizeof(line),
+                       "Peer latency: 0 peers connected");
+    else
+        (void)snprintf(line, sizeof(line), "Peer latency: %zu peer%s "
+                       "(%zu measured)", total, total == 1 ? "" : "s",
+                       measured);
+    net_head(b, e, line);
+}
+
+/* One row: the sanitized address, the direction, the three latency
+ * cells and the sanitized client. */
+static void lat_row(struct buf *b, const struct lat_cols *c,
+                    const struct json_value *it)
+{
+    char addr[32], ping[24], min[24], avg[24], client[240];
+    const char *dir = json_get_bool(json_get(it, "inbound")) ? "in" : "out";
+
+    lat_cell(addr, sizeof(addr), json_get_str(json_get(it, "addr")),
+             c->addr);
+    lat_ms_cell(ping, sizeof(ping), json_get(it, "ping_ms"));
+    lat_ms_cell(min, sizeof(min), json_get(it, "min_ping_ms"));
+    lat_ms_cell(avg, sizeof(avg), json_get(it, "avg_latency_ms"));
+    if (c->client) {
+        lat_cell(client, sizeof(client),
+                 json_get_str(json_get(it, "subver")), c->client);
+        buf_printf(b, "  %-*s%-5s%-9s%-9s%-9s%s\n", (int)c->addr, addr,
+                   dir, ping, min, avg, client);
+    } else {
+        buf_printf(b, "  %-*s%-5s%-9s%-9s%s\n", (int)c->addr, addr, dir,
+                   ping, min, avg);
+    }
+}
+
+/* The aligned table: header, the rows the budget allows, then the more
+ * footer. Every line stays inside the terminal width by construction:
+ * the cells are clipped to their columns before printing. */
+static void lat_table(struct buf *b, const struct zcl_cli_render_env *e,
+                      const struct json_value *items, size_t total)
+{
+    struct lat_cols c;
+    char head[80];
+    size_t rows = e->max_rows > 0 && e->max_rows < 12 ? e->max_rows : 12;
+    size_t shown, i;
+
+    lat_cols(&c, net_width(e));
+    if (c.client)
+        (void)snprintf(head, sizeof(head), "  %-*s%-5s%-9s%-9s%-9s%s",
+                       (int)c.addr, "ADDR", "DIR", "PING", "MIN", "AVG",
+                       "CLIENT");
+    else
+        (void)snprintf(head, sizeof(head), "  %-*s%-5s%-9s%-9s%s",
+                       (int)c.addr, "ADDR", "DIR", "PING", "MIN", "AVG");
+    net_head(b, e, head);
+    shown = total < rows ? total : rows;
+    for (i = 0; i < shown; i++)
+        lat_row(b, &c, json_at(items, i));
+    if (shown < total)
+        buf_printf(b, "  ... (%zu more, use --json)\n", total - shown);
+}
+
+/* The whole card: headline, table, and the one next command; the empty
+ * list points at the network status card instead. Machine telemetry
+ * (peer_id, raw version numbers, _page descriptors) never appears. */
+static void peer_latency_card(struct buf *b,
+                              const struct zcl_cli_render_env *e,
+                              const struct json_value *d)
+{
+    const struct json_value *items = json_get(d, "items");
+    size_t total;
+
+    if (!items || items->type != JSON_ARR)
+        return;
+    total = items->num_children;
+    lat_headline(b, e, total, lat_measured(items, total));
+    if (total == 0) {
+        net_next(b, "z23 core network status");
+        return;
+    }
+    lat_table(b, e, items, total);
+    net_next(b, "z23 core network peers list");
+}
+
 /* -- shared entry ------------------------------------------------------ */
 
 /* Fail-closed card entry: machines, error envelopes, foreign schemas,
@@ -392,4 +595,41 @@ size_t zcl_cli_render_mempool_status(const struct json_value *root,
 {
     return net_card(root, env, out, cap, "zcl.mempool_status.v1",
                     mempool_card);
+}
+
+size_t zcl_cli_render_peer_latency(const struct json_value *root,
+                                   const struct zcl_cli_render_env *env,
+                                   char *out, size_t cap)
+{
+    const struct json_value *data = net_doc(root, "zcl.peer_latency.v1");
+    const struct json_value *items = data ? json_get(data, "items") : NULL;
+
+    if (!items || items->type != JSON_ARR)
+        return 0;
+    return net_card(root, env, out, cap, "zcl.peer_latency.v1",
+                    peer_latency_card);
+}
+
+/* The network-room card chain: network status, onion status, mempool
+ * status, peer latency -- first matching schema wins. */
+size_t zcl_cli_render_net_card(const struct json_value *root,
+                               const struct zcl_cli_render_env *env,
+                               char *out, size_t cap)
+{
+    typedef size_t (*net_card_fn)(const struct json_value *,
+                                  const struct zcl_cli_render_env *,
+                                  char *, size_t);
+    static const net_card_fn k_cards[] = {
+        zcl_cli_render_network_status,
+        zcl_cli_render_onion_status,
+        zcl_cli_render_mempool_status,
+        zcl_cli_render_peer_latency,
+    };
+
+    for (size_t i = 0; i < sizeof(k_cards) / sizeof(k_cards[0]); i++) {
+        size_t n = k_cards[i](root, env, out, cap);
+        if (n > 0)
+            return n;
+    }
+    return 0;
 }

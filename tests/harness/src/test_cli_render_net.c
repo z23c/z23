@@ -1,9 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * cli_render_net - the network, onion and mempool status human terminal
- * cards (tools/command/cli_render_net.c) and their chain wiring in
- * cli_render_status.c. Pipes stay canonical JSON.
- * make t-fast-exact ONLY=cli_render_net
+ * cli_render_net - the network, onion, mempool status and peer latency
+ * human terminal cards (tools/command/cli_render_net.c) and their chain
+ * wiring in cli_render_status.c. Pipes stay canonical JSON.
+ * make t-fast-exact ONLY=cli_render,cli_render_net
  */
 
 #include "test/test_core.h"
@@ -84,6 +84,81 @@ static const char MEMPOOL_EMPTY[] = MEMPOOL_DOC("\"size\":0,\"bytes\":0,\"added_
     "\"removed_for_block_total\":0,\"removed_for_branch_total\":0,\"cleared_total\":0");
 static const char MEMPOOL_ONE[] = MEMPOOL_DOC("\"size\":1,\"bytes\":300,\"added_total\":1,\"removed_direct_total\":0,"
     "\"removed_for_block_total\":0,\"removed_for_branch_total\":0,\"cleared_total\":0");
+
+#define PEERS_DOC(data) \
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"core.network.peers.latency\"," \
+    "\"ok\":true,\"data_schema\":\"zcl.peer_latency.v1\",\"data\":{" data "}}"
+
+/* The live reply: two measured peers, machine telemetry included (peer_id,
+ * raw version, _page) so the test proves none of it reaches the card.
+ * 103.47499999999999 is the classic double artifact: the card must print
+ * 103.5ms, never the noise. ping_ms 12 is a whole number. */
+static const char PEERS_LIVE[] = PEERS_DOC(
+    "\"items\":["
+    "{\"peer_id\":3,\"addr\":\"203.0.113.7:8233\",\"inbound\":true,"
+    "\"ping_ms\":101.2,\"min_ping_ms\":7.3,\"avg_latency_ms\":103.47499999999999,"
+    "\"version\":170100,\"subver\":\"/ZClassic23:0.1.0/\"},"
+    "{\"peer_id\":9,\"addr\":\"192.0.2.44:8233\",\"inbound\":false,"
+    "\"ping_ms\":12,\"min_ping_ms\":null,\"avg_latency_ms\":12.26,"
+    "\"version\":170100,\"subver\":\"/MagicBean:2.0.9/\"}],"
+    "\"_page\":{\"view\":\"normal\",\"truncated\":false}");
+
+/* One peer, nothing measured: nulls read "-" everywhere. */
+static const char PEERS_NULL[] = PEERS_DOC(
+    "\"items\":[{\"peer_id\":1,\"addr\":\"198.51.100.3:8233\",\"inbound\":true,"
+    "\"ping_ms\":null,\"min_ping_ms\":null,\"avg_latency_ms\":null,"
+    "\"version\":170100,\"subver\":\"/ZClassic23:0.1.0/\"}]");
+
+/* Unmeasured and unusable latencies: nulls, a negative ping, a minimum
+ * too wide for its column (123456.7ms), and an empty client string. */
+static const char PEERS_ODD[] = PEERS_DOC(
+    "\"items\":["
+    "{\"peer_id\":4,\"addr\":\"198.51.100.9:8233\",\"inbound\":true,"
+    "\"ping_ms\":null,\"min_ping_ms\":null,\"avg_latency_ms\":null,"
+    "\"version\":170100,\"subver\":\"\"},"
+    "{\"peer_id\":5,\"addr\":\"198.51.100.10:8233\",\"inbound\":false,"
+    "\"ping_ms\":-5,\"min_ping_ms\":123456.7,\"avg_latency_ms\":null,"
+    "\"version\":170100,\"subver\":\"/MagicBean:2.0.9/\"}]");
+
+static const char PEERS_EMPTY[] = PEERS_DOC(
+    "\"items\":[],\"_page\":{\"view\":\"normal\",\"truncated\":false}");
+
+/* A client string wider than the 80-column client column: clipped with
+ * an ellipsis, never overflowing the terminal. */
+static const char PEERS_CLIP[] = PEERS_DOC(
+    "\"items\":[{\"peer_id\":2,\"addr\":\"203.0.113.7:8233\",\"inbound\":true,"
+    "\"ping_ms\":101.2,\"min_ping_ms\":7.3,\"avg_latency_ms\":103.47499999999999,"
+    "\"version\":170100,\"subver\":\"/ZClassic23:0.1.0(src:2dfcad61108c)/\"}]");
+
+/* Control bytes in the client string: sanitized to '?', no ESC. */
+static const char PEERS_INJECT[] = PEERS_DOC(
+    "\"items\":[{\"peer_id\":1,\"addr\":\"203.0.113.9:8233\",\"inbound\":false,"
+    "\"ping_ms\":3.5,\"min_ping_ms\":null,\"avg_latency_ms\":null,"
+    "\"version\":170100,\"subver\":\"/Mag\\u001bic\\u0007:2/\"}]");
+
+/* A latency document with n one-line peers, ping exactly (i+100).5 so
+ * every row is measured and the row cap alone decides the footer. */
+static void peers_doc_n(char *doc, size_t cap, size_t n)
+{
+    size_t used = (size_t)snprintf(doc, cap,
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"core.network.peers.latency\","
+        "\"ok\":true,\"data_schema\":\"zcl.peer_latency.v1\",\"data\":{\"items\":[");
+
+    for (size_t i = 0; i < n && used + 2u < cap; i++) {
+        int w = snprintf(doc + used, cap - used,
+            "%s{\"peer_id\":%zu,\"addr\":\"10.0.0.%zu:8233\",\"inbound\":true,"
+            "\"ping_ms\":%zu.5,\"min_ping_ms\":null,\"avg_latency_ms\":null,"
+            "\"version\":170100,\"subver\":\"/S%zu/\"}",
+            i ? "," : "", i, i + 1, i + 100, i);
+        if (w < 0)
+            break;
+        used += (size_t)w;
+        if (used >= cap)
+            used = cap - 1u;
+    }
+    (void)snprintf(doc + used, cap - used, "]}}");
+}
+
 /* -- helpers ----------------------------------------------------------- */
 
 typedef size_t (*net_render_fn)(const struct json_value *,
@@ -162,6 +237,16 @@ static void net_unwrap14(char *s)
         *w++ = *r++;
     }
     *w = '\0';
+}
+
+/* How many times needle occurs in s: the row-count probe for tables. */
+static size_t net_count(const char *s, const char *needle)
+{
+    size_t n = 0;
+
+    for (const char *p = s; (p = strstr(p, needle)) != NULL; p++)
+        n++;
+    return n;
 }
 
 /* -- the three cards -------------------------------------------------- */
@@ -407,12 +492,291 @@ static int test_net_gates(void)
     return failures;
 }
 
+/* -- the peer latency card --------------------------------------------- */
+
+static int test_peer_latency(void)
+{
+    int failures = 0;
+    static const char peers_want[] =
+        "Peer latency: 2 peers (2 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  203.0.113.7:8233" "            " "in   " "101.2ms  " "7.3ms    "
+        "103.5ms  " "/ZClassic23:0.1.0/\n"
+        "  192.0.2.44:8233" "             " "out  " "12.0ms   " "-        "
+        "12.3ms   " "/MagicBean:2.0.9/\n"
+        "next: z23 core network peers list\n";
+    static const char peers_narrow[] =
+        "Peer latency: 2 peers (2 measured)\n"
+        "  ADDR" "  " "DIR  " "PING     " "MIN      " "AVG\n"
+        "  203..." "in   " "101.2ms  " "7.3ms    " "103.5ms\n"
+        "  192..." "out  " "12.0ms   " "-        " "12.3ms\n"
+        "next: z23 core network peers list\n";
+    static const char peers_null_want[] =
+        "Peer latency: 1 peer (0 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  198.51.100.3:8233" "           " "in   " "-        " "-        "
+        "-        " "/ZClassic23:0.1.0/\n"
+        "next: z23 core network peers list\n";
+    static const char peers_empty_want[] =
+        "Peer latency: 0 peers connected\n"
+        "next: z23 core network status\n";
+    static const char peers_odd_want[] =
+        "Peer latency: 2 peers (0 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  198.51.100.9:8233" "           " "in   " "-        " "-        "
+        "-        " "-\n"
+        "  198.51.100.10:8233" "          " "out  " "-        " "-        "
+        "-        " "/MagicBean:2.0.9/\n"
+        "next: z23 core network peers list\n";
+    static const char peers_clip_want[] =
+        "Peer latency: 1 peer (1 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  203.0.113.7:8233" "            " "in   " "101.2ms  " "7.3ms    "
+        "103.5ms  " "/ZClassic23:0.1...\n"
+        "next: z23 core network peers list\n";
+    static const char peers_inject_want[] =
+        "Peer latency: 1 peer (1 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  203.0.113.9:8233" "            " "out  " "3.5ms    " "-        "
+        "-        " "/Mag?ic?:2/\n"
+        "next: z23 core network peers list\n";
+    static const char peers_dashes_want[] =
+        "Peer latency: 2 peers (0 measured)\n"
+        "  ADDR" "                        " "DIR  " "PING     " "MIN      "
+        "AVG      " "CLIENT\n"
+        "  -" "                           " "out  " "-        " "-        "
+        "-        " "-\n"
+        "  -" "                           " "out  " "-        " "-        "
+        "-        " "-\n"
+        "next: z23 core network peers list\n";
+    static const char peers_item_doc[] = PEERS_DOC("\"items\":[7,\"x\"]");
+    char out[4096];
+    char doc[4096];
+    struct json_value root;
+    struct zcl_cli_render_env three = {
+        .human = true, .ansi = false, .width = 80, .max_rows = 3,
+    };
+    struct zcl_cli_render_env budget = three;
+    size_t n;
+
+    TEST("the peer latency table renders its facts and hides telemetry") {
+        n = net_card(PEERS_LIVE, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, peers_want);
+        ASSERT(net_plain_ascii(out));
+        ASSERT(net_lines_fit(out, 80));
+        ASSERT(strstr(out, "peer_id") == NULL);
+        ASSERT(strstr(out, "170100") == NULL);
+        ASSERT(strstr(out, "_page") == NULL);
+        ASSERT(strstr(out, "103.47") == NULL);
+
+        n = net_card(PEERS_NULL, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, peers_null_want);
+
+        n = net_card(PEERS_ODD, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT_STR_EQ(out, peers_odd_want);
+
+        n = net_card(PEERS_EMPTY, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, peers_empty_want);
+
+        n = net_card(PEERS_CLIP, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT_STR_EQ(out, peers_clip_want);
+        ASSERT(net_lines_fit(out, 80));
+
+        n = net_card(PEERS_INJECT, zcl_cli_render_peer_latency, true, false,
+                     80, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT_STR_EQ(out, peers_inject_want);
+        ASSERT(strchr(out, '\033') == NULL);
+        ASSERT(net_plain_ascii(out));
+
+        n = net_card(peers_item_doc, zcl_cli_render_peer_latency, true,
+                     false, 80, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT_STR_EQ(out, peers_dashes_want);
+
+        n = net_card(PEERS_LIVE, zcl_cli_render_peer_latency, true, false,
+                     40, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT_STR_EQ(out, peers_narrow);
+        ASSERT(net_plain_ascii(out));
+        ASSERT(net_lines_fit(out, 40));
+
+        n = net_card(PEERS_LIVE, zcl_cli_render_peer_latency, true, false,
+                     60, out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(net_lines_fit(out, 60));
+        ASSERT(strstr(out, "  ADDR                DIR  PING     MIN      "
+                           "AVG      CLIENT\n") != NULL);
+        ASSERT(strstr(out, "  203.0.113.7:8233    in   101.2ms  7.3ms    "
+                           "103.5ms  /ZC...\n") != NULL);
+
+        n = net_card(PEERS_CLIP, zcl_cli_render_peer_latency, true, false,
+                     240, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "/ZClassic23:0.1.0(src:2dfcad61108c)/\n")
+               != NULL);
+        ASSERT(net_lines_fit(out, 240));
+
+        n = net_card(PEERS_LIVE, zcl_cli_render_peer_latency, true, true,
+                     80, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "\033[1mPeer latency: 2 peers (2 measured)\033[0m")
+               != NULL);
+        ASSERT(strstr(out, "\033[1m  ADDR") != NULL);
+        net_strip_ansi(out);
+        ASSERT_STR_EQ(out, peers_want);
+
+        peers_doc_n(doc, sizeof(doc), 15);
+        n = net_card(doc, zcl_cli_render_peer_latency, true, false, 80,
+                     out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Peer latency: 15 peers (15 measured)\n") != NULL);
+        ASSERT(strstr(out, "  ... (3 more, use --json)\n") != NULL);
+        ASSERT_EQ(net_count(out, "10.0.0."), 12u);
+        ASSERT(strstr(out, "10.0.0.12:8233") != NULL);
+        ASSERT(strstr(out, "10.0.0.13:8233") == NULL);
+        ASSERT(net_plain_ascii(out));
+        ASSERT(net_lines_fit(out, 80));
+
+        ASSERT(json_read(&root, doc, strlen(doc)));
+        ASSERT(zcl_cli_render_peer_latency(&root, &three, out,
+                                           sizeof(out)) > 0);
+        ASSERT(strstr(out, "  ... (12 more, use --json)\n") != NULL);
+        ASSERT_EQ(net_count(out, "10.0.0."), 3u);
+        json_free(&root);
+
+        budget.max_rows = 0;
+        ASSERT(json_read(&root, doc, strlen(doc)));
+        ASSERT(zcl_cli_render_peer_latency(&root, &budget, out,
+                                           sizeof(out)) > 0);
+        ASSERT_EQ(net_count(out, "10.0.0."), 12u);
+        json_free(&root);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_peer_latency_gates(void)
+{
+    int failures = 0;
+    static const char error_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":false,\"data_schema\":"
+        "\"zcl.peer_latency.v1\",\"data\":{\"items\":[]}}";
+    static const char wrong_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":"
+        "\"zcl.peers.v1\",\"data\":{\"items\":[{\"addr\":\"x\"}]}}";
+    static const char array_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":"
+        "\"zcl.peer_latency.v1\",\"data\":[]}";
+    static const char noitems_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":"
+        "\"zcl.peer_latency.v1\",\"data\":{\"size\":1}}";
+    static const char items_obj_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":"
+        "\"zcl.peer_latency.v1\",\"data\":{\"items\":{\"a\":1}}}";
+    static const char noschema_doc[] =
+        "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{\"items\":[]}}";
+    char out[4096];
+    char direct[4096];
+    char big[64];
+    struct json_value root;
+    struct zcl_cli_render_env human = {
+        .human = true, .ansi = false, .width = 80, .max_rows = 24,
+    };
+    struct zcl_cli_render_env machine = human;
+
+    machine.human = false;
+    TEST("peer latency refusals and the doc wiring") {
+        memset(out, 'Q', sizeof(out));
+        ASSERT(json_read(&root, PEERS_LIVE, strlen(PEERS_LIVE)));
+        ASSERT(zcl_cli_render_peer_latency(&root, &machine, out,
+                                           sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(zcl_cli_render_peer_latency(NULL, &human, out,
+                                           sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_peer_latency(&root, NULL, out,
+                                           sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_peer_latency(&root, &human, NULL,
+                                           sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_peer_latency(&root, &human, out, 0) == 0);
+        ASSERT(out[0] == 'Q');
+        json_free(&root);
+        ASSERT(net_card(error_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        ASSERT(net_card(wrong_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(net_card(array_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(net_card(noitems_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(net_card(items_obj_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(net_card(noschema_doc, zcl_cli_render_peer_latency, true,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(net_card(PEERS_LIVE, zcl_cli_render_peer_latency, false,
+                        false, 80, out, sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        memset(big, 'X', sizeof(big));
+        ASSERT(net_card(PEERS_LIVE, zcl_cli_render_peer_latency, true,
+                        false, 80, big, 8) == 0);
+        ASSERT(big[0] == '\0');
+        for (size_t i = 8; i < sizeof(big); i++)
+            ASSERT_EQ(big[i], 'X');
+
+        ASSERT(json_read(&root, PEERS_LIVE, strlen(PEERS_LIVE)));
+        ASSERT(zcl_cli_render_net_card(&root, &human, out, sizeof(out))
+               == zcl_cli_render_peer_latency(&root, &human, direct,
+                                              sizeof(direct)));
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(zcl_cli_render_core_card(&root, &human, out, sizeof(out))
+               == zcl_cli_render_peer_latency(&root, &human, direct,
+                                              sizeof(direct)));
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(zcl_cli_render_doc(PEERS_LIVE, strlen(PEERS_LIVE),
+                                  "core.network.peers.latency", &human,
+                                  out, sizeof(out)) > 0);
+        ASSERT_STR_EQ(out, direct);
+        ASSERT(strstr(out, "\"data_schema\"") == NULL);
+        memset(out, 'Q', sizeof(out));
+        ASSERT(zcl_cli_render_doc(PEERS_LIVE, strlen(PEERS_LIVE),
+                                  "core.network.peers.latency", &machine,
+                                  out, sizeof(out)) == 0);
+        ASSERT(out[0] == 'Q');
+        json_free(&root);
+        ASSERT(zcl_cli_render_doc(PEERS_EMPTY, strlen(PEERS_EMPTY),
+                                  "core.network.peers.latency", &human,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "Peer latency: 0 peers connected\n") != NULL);
+        ASSERT(strstr(out, "next: z23 core network status\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_render_net(void)
 {
     int failures = 0;
 
     failures += test_net_cards();
     failures += test_net_gates();
+    failures += test_peer_latency();
+    failures += test_peer_latency_gates();
     printf("=== cli_render_net: %d failures ===\n", failures);
     return failures;
 }

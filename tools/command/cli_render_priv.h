@@ -191,12 +191,38 @@ size_t zcl_cli_render_mempool_status(const struct json_value *root,
                                      const struct zcl_cli_render_env *env,
                                      char *out, size_t cap);
 
+/* Render the zcl.peer_latency.v1 peer latency table (`z23 core network
+ * peers latency`) for a human terminal: one bold headline with the peer
+ * count and how many carry a measurement, then the aligned table --
+ * sanitized address, direction, ping / minimum / average as one-decimal
+ * milliseconds, sanitized client -- capped at the row budget with a
+ * "... (N more, use --json)" footer, then the one next command. Null,
+ * negative or non-finite latencies read "-"; untrusted address and
+ * client strings are clipped with an ellipsis so a row never passes the
+ * terminal width. Machine telemetry (peer_id, raw version numbers, _page
+ * descriptors) never appears. Returns bytes written (NUL-terminated,
+ * < cap), or 0 when the document is not a peer latency report, output
+ * is for a machine, or the buffer is short -- the caller prints the
+ * canonical JSON. */
+size_t zcl_cli_render_peer_latency(const struct json_value *root,
+                                   const struct zcl_cli_render_env *env,
+                                   char *out, size_t cap);
+
+/* The network-room success-card chain: network status, onion status,
+ * mempool status, peer latency -- first matching schema wins. Returns
+ * the winner's bytes, or 0 when no shape matches. */
+size_t zcl_cli_render_net_card(const struct json_value *root,
+                               const struct zcl_cli_render_env *env,
+                               char *out, size_t cap);
+
 /* The shape-keyed success-card chain behind render_card() in
  * cli_render.c: supply, chain tip, sync status, validation status,
- * blockers, the wallet cards (balance, status, summary, audit),
- * network status, onion status, mempool status -- first matching
- * schema wins. Returns the winner's bytes, or 0 when no shape matches
- * (machine output, wrong schema or a short buffer). */
+ * blockers, the wallet cards (balance, status, summary, audit) through
+ * zcl_cli_render_wallet_card, then the network room (network status,
+ * onion status, mempool status, peer latency) through
+ * zcl_cli_render_net_card -- first matching schema wins. Returns the
+ * winner's bytes, or 0 when no shape matches (machine output, wrong
+ * schema or a short buffer). */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);
