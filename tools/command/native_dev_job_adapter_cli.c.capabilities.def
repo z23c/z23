@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_job_adapter_cli.c", CAP_FS_READ|CAP_FS_WRITE|CAP_NETWORK|CAP_PROCESS, "Reads/creates 0600 job-service keys, binds only 127.0.0.1 for the typed loopback job adapter, or spawns the local z23 device-host tunnel client over a socket pair")

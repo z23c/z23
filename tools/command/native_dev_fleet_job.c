@@ -10,6 +10,7 @@
 #include "base/hex.h"
 #include "config/command_catalog.h"
 #include "native_dev_fleet_job.h"
+#include "native_dev_job_adapter.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "util/spawn.h"
@@ -456,11 +457,73 @@ static bool fj_start_valid(const char *cwd, const char *head, const char *task,
     return fj_token(group, 95) && zcl_test_group_resolve_exact(group, full);
 }
 
-/* The zero-SSH dispatch: the typed job request rides the paired PSK
- * device-host tunnel through the local product binary's mesh terminal
- * connect, which runs the far slot in the peer's confined terminal hub.
- * No ssh binary is invoked, and the active pairing route is verified
- * before anything is dispatched. */
+static bool fj_tunnel_job_start_fields(struct json_value *req, const char *cwd,
+                                       const char *head, const char *task,
+                                       const char *group, const char *bundle,
+                                       bool no_cache)
+{
+    if (!json_push_kv_str(req, "cwd", cwd) ||
+        !json_push_kv_str(req, "expected_head", head) ||
+        !json_push_kv_str(req, "task", task))
+        return false;
+    if (*group && !json_push_kv_str(req, "group", group)) return false;
+    if (*bundle && !json_push_kv_str(req, "bundle_sha256", bundle)) return false;
+    return !no_cache || json_push_kv_bool(req, "no_cache", true);
+}
+
+static bool fj_tunnel_job_req_json(char *out, size_t cap, const char *op,
+                                   const char *cwd, const char *head,
+                                   const char *task, const char *group,
+                                   const char *bundle, const char *id,
+                                   int64_t timeout, bool no_cache)
+{
+    struct json_value req;
+    json_init(&req);
+    json_set_object(&req);
+    bool ok = json_push_kv_str(&req, "operation", op);
+    if (ok && !strcmp(op, "start"))
+        ok = fj_tunnel_job_start_fields(&req, cwd, head, task, group, bundle, no_cache);
+    else if (ok && !strcmp(op, "wait"))
+        ok = json_push_kv_str(&req, "job_id", id) &&
+             json_push_kv_int(&req, "timeout_s", timeout);
+    else if (ok && !strcmp(op, "cancel"))
+        ok = json_push_kv_str(&req, "job_id", id);
+    size_t n = ok ? json_write(&req, out, cap) : 0;
+    json_free(&req);
+    return n > 0 && n < cap;
+}
+
+static bool fj_tunnel_try_job_svc(struct zcl_command_reply *reply,
+                                  const char *carrier, const char *route,
+                                  const char *peer, const char *slot,
+                                  const char *op, const char *cwd,
+                                  const char *head, const char *task,
+                                  const char *group, const char *bundle,
+                                  const char *id, int64_t timeout,
+                                  bool no_cache, const struct fj_receipt *meta,
+                                  const struct json_value *placement)
+{
+    char job_key[PAIR_PATH_MAX], req_json[4096], output[65536] = {0};
+    if (!zcl_fleet_job_tunnel_job_key(route, job_key, sizeof job_key) ||
+        !zcl_fleet_job_tunnel_key_available(job_key))
+        return false;
+    if (!fj_tunnel_job_req_json(req_json, sizeof req_json, op, cwd, head, task,
+                                group, bundle, id, timeout, no_cache)) {
+        fj_fail(reply, "INVALID_INPUT", "the tunnel job request could not be serialized");
+        return true;
+    }
+    bool timed_out = false;
+    int rc = zcl_fj_svc_tunnel_rpc(carrier, route, job_key, req_json, output,
+                                   sizeof output, 250000, &timed_out);
+    fj_dispatch_reply(reply, output, rc, timed_out, op, peer, slot, head,
+                      id, meta, placement);
+    return true;
+}
+
+/* The zero-SSH dispatch: prefers the dedicated typed job service (`job.key`)
+ * over the paired PSK device-host tunnel when provisioned; otherwise falls back
+ * to the legacy mesh terminal carrier (`terminal.key`). No ssh binary is ever
+ * invoked, and the active pairing route is verified before any dispatch. */
 static void fj_tunnel(struct zcl_command_reply *reply, const char *peer,
                       const char *slot, const char *op, const char *cwd,
                       const char *head, const char *task, const char *group,
@@ -486,13 +549,24 @@ static void fj_tunnel(struct zcl_command_reply *reply, const char *peer,
                 "no active pairing route names that peer; pair the machines first");
         return;
     }
+    if (!zcl_fleet_job_tunnel_carrier(carrier, sizeof carrier)) {
+        fj_fail(reply, "TUNNEL_CARRIER_UNAVAILABLE",
+                "the local tunnel carrier or the peer route could not be resolved");
+        return;
+    }
+#if defined(ZCL_TESTING)
+    if (!fj_transport)
+#endif
+    if (fj_tunnel_try_job_svc(reply, carrier, route, peer, slot, op, cwd, head,
+                              task, group, bundle, id, timeout, no_cache, &meta,
+                              placement))
+        return;
     if (!zcl_fleet_job_tunnel_exec(exec, sizeof exec, slot, op, cwd, head, task,
                                    group, bundle, id, timeout, no_cache)) {
         fj_fail(reply, "INVALID_INPUT", "the tunnel job request exceeds the carrier budget");
         return;
     }
-    if (!zcl_fleet_job_tunnel_carrier(carrier, sizeof carrier) ||
-        !zcl_fleet_job_tunnel_key(route, key, sizeof key)) {
+    if (!zcl_fleet_job_tunnel_key(route, key, sizeof key)) {
         fj_fail(reply, "TUNNEL_CARRIER_UNAVAILABLE",
                 "the local tunnel carrier or the peer route could not be resolved");
         return;

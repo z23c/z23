@@ -14,6 +14,8 @@ bool zcl_fleet_job_tunnel_route(const char *peer, char *route_file, size_t cap);
 bool zcl_fleet_job_tunnel_carrier(char *out, size_t cap);
 /* The terminal hub key path derived from a route file's directory. */
 bool zcl_fleet_job_tunnel_key(const char *route_file, char *key, size_t cap);
+/* The dedicated typed job-service key path (`job.key`) beside a route file. */
+bool zcl_fleet_job_tunnel_job_key(const char *route_file, char *key, size_t cap);
 /* The key path names a regular file the operator provisioned. */
 bool zcl_fleet_job_tunnel_key_available(const char *key);
 /* The far command as one bounded --exec JSON word. */

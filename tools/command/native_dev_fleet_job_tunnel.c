@@ -81,6 +81,19 @@ bool zcl_fleet_job_tunnel_key(const char *route_file, char *key, size_t cap)
     return n > 0 && (size_t)n < cap;
 }
 
+bool zcl_fleet_job_tunnel_job_key(const char *route_file, char *key, size_t cap)
+{
+    const char *slash;
+    size_t dir;
+    int n;
+    if (!route_file) return false;
+    slash = strrchr(route_file, '/');
+    if (!slash || slash == route_file) return false;
+    dir = (size_t)(slash - route_file);
+    n = snprintf(key, cap, "%.*s/job.key", (int)dir, route_file);
+    return n > 0 && (size_t)n < cap;
+}
+
 bool zcl_fleet_job_tunnel_key_available(const char *key)
 {
     struct stat st;

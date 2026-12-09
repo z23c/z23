@@ -17,6 +17,7 @@
  */
 
 #define _GNU_SOURCE
+#include "command/native_dev_job_adapter.h"
 #include "command/native_command.h"
 #include "command/native_command_handoff.h"
 #include "command/app_copy_build.h"
@@ -4414,6 +4415,9 @@ static bool nc_main_try_intercepts(const struct zcl_command_spec *spec,
     if (zcl_app_front_door_try(spec, words, count, consumed, datadir, rc))
         return true;
 #ifdef ZCL_DEV_BUILD
+    if (strcmp(spec->path, "dev.fleet.job") == 0 &&
+        zcl_native_dev_job_adapter_try_serve(words, count, consumed, rc))
+        return true;
     if (strcmp(spec->path, "dev.loop.events") == 0 &&
         nc_dev_events_try_stream(words, count, consumed, rc))
         return true;
