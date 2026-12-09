@@ -105,11 +105,56 @@ size_t zcl_cli_render_wallet_status(const struct json_value *root,
                                     const struct zcl_cli_render_env *env,
                                     char *out, size_t cap);
 
+/* Render the zcl.network_status.v1 peer card (`z23 core network status`)
+ * for a human terminal: one bold headline with the connection split
+ * (peer singular at one connection), the client-protocol row, the
+ * node's advertised user agent (subversion as fallback), and the listen
+ * row (advertised address, enabled, or off), then the one next command.
+ * Machine telemetry (relayfee scientific notation, service bitmasks,
+ * _page descriptors) never appears. Returns bytes written
+ * (NUL-terminated, < cap), or 0 when the document is not a network
+ * status report, output is for a machine, or the buffer is short -- the
+ * caller then prints the canonical JSON. */
+size_t zcl_cli_render_network_status(const struct json_value *root,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap);
+
+/* Render the zcl.onion_status.v1 Tor card (`z23 core network onion
+ * status`) for a human terminal: one bold headline that says "ready"
+ * only when Tor, the onion service and outbound dialing all agree,
+ * "disabled" only when nobody asked for Tor, and the bootstrap state
+ * otherwise ("degraded" when a readiness bit contradicts a "ready"
+ * state, "starting" when the state is empty), the onion address wrapped
+ * to the terminal width and never truncated, the routing row while Tor
+ * is part of the node's setup, the stream-counter row when present,
+ * then the one next command. Machine telemetry (stream semantics, _page
+ * descriptors) never appears. Returns bytes written (NUL-terminated,
+ * < cap), or 0 when the document is not an onion status report, output
+ * is for a machine, or the buffer is short -- the caller then prints the
+ * canonical JSON. */
+size_t zcl_cli_render_onion_status(const struct json_value *root,
+                                   const struct zcl_cli_render_env *env,
+                                   char *out, size_t cap);
+
+/* Render the zcl.mempool_status.v1 pending-transaction card (`z23 core
+ * chain mempool status`) for a human terminal: one bold headline with
+ * the pending count and byte total (empty called out at zero), the
+ * activity row folding direct, branch and cleared removals into one
+ * eviction count, then the one next command. Machine telemetry (_page
+ * descriptors) never appears. Returns bytes written (NUL-terminated,
+ * < cap), or 0 when the document is not a mempool status report, output
+ * is for a machine, or the buffer is short -- the caller then prints the
+ * canonical JSON. */
+size_t zcl_cli_render_mempool_status(const struct json_value *root,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap);
+
 /* The shape-keyed success-card chain behind render_card() in
  * cli_render.c: supply, chain tip, sync status, validation status,
- * blockers, wallet balance, wallet status - first matching schema
- * wins. Returns the winner's bytes, or 0 when no shape matches
- * (machine output, wrong schema or a short buffer). */
+ * blockers, wallet balance, wallet status, network status, onion
+ * status, mempool status -- first matching schema wins. Returns the
+ * winner's bytes, or 0 when no shape matches (machine output, wrong
+ * schema or a short buffer). */
 size_t zcl_cli_render_core_card(const struct json_value *root,
                                 const struct zcl_cli_render_env *env,
                                 char *out, size_t cap);
