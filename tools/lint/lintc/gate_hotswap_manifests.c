@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* check-hotswap-eligible-scope — port of tools/lint/lintc/gate_hotswap_manifests.c
  * (now a shim). Every TU in the Tier-1 hot-swap eligibility manifest must be
@@ -562,29 +563,6 @@ static const char k_hss_eligible_tok[] = "HOTSWAP_" "ELIGIBLE(";
 static const char k_hss_swappable_tok[] = "HOTSWAP_" "SWAPPABLE(";
 static const char k_hss_island_tok[] = "HOTSWAP_" "ISLAND(";
 
-/* awk '{ buf = buf $0 "\n" }': the whole file, with a newline appended after
- * every record — including a final line that lacks one. */
-static int hss_slurp(const char *path, char *buf, size_t cap, size_t *out_n)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return die("z23-lint: cannot open %s\n", path);
-    size_t n = fread(buf, 1, cap - 1, f);
-    int rc = 0;
-    if (ferror(f))
-        rc = die("z23-lint: cannot read %s\n", path);
-    else if (!feof(f))
-        rc = die("z23-lint: manifest too large: %s\n", path);
-    fclose(f);
-    if (rc)
-        return rc;
-    if (n > 0 && buf[n - 1] != '\n')
-        buf[n++] = '\n';
-    buf[n] = '\0';
-    *out_n = n;
-    return 0;
-}
-
 static int hss_skip_non_tok(const char *buf, size_t n, const char *tok,
                             size_t L, size_t i)
 {
@@ -780,13 +758,13 @@ static int hss_parse_manifests(const char *manifest, const char *swappable,
     static char isl_lists[HSS_MAX_PATHS][HSS_PATH];
     int nl = 0;
     size_t n = 0;
-    if (hss_slurp(manifest, buf, cap, &n)
+    if (lct_slurp_nl(manifest, buf, cap, &n)
         || hss_collect(buf, n, k_hss_eligible_tok, 0, eligible, ne))
         return 2;
-    if (hss_slurp(swappable, buf, cap, &n)
+    if (lct_slurp_nl(swappable, buf, cap, &n)
         || hss_collect(buf, n, k_hss_swappable_tok, 0, swap, ns))
         return 2;
-    if (hss_slurp(islands, buf, cap, &n)
+    if (lct_slurp_nl(islands, buf, cap, &n)
         || hss_collect(buf, n, k_hss_island_tok, 1, isl_lists, &nl))
         return 2;
     for (int i = 0; i < nl; i++) {

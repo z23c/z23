@@ -136,26 +136,6 @@ static int nup_hits_append(char *buf, size_t cap, size_t *used, int lineno,
     return 0;
 }
 
-/* Read one line into `line` (stripped of its trailing newline); sets *eof
- * when the file is exhausted. Split out of nup_scan_lines so the loop that
- * owns it stays under the complexity cap. */
-static int nup_read_line(FILE *f, const char *path, char *line, size_t cap,
-                         int *eof)
-{
-    size_t n;
-    if (!fgets(line, (int)cap, f)) {
-        *eof = 1;
-        return 0;
-    }
-    *eof = 0;
-    n = strlen(line);
-    if (n + 1 >= cap && (n == 0 || line[n - 1] != '\n'))
-        return die("z23-lint: source line too long: %s\n", path);
-    if (n && line[n - 1] == '\n')
-        line[--n] = '\0';
-    return 0;
-}
-
 /* Test one already-read line against `re`, recording a hit when it matches
  * and (unless skip_comments says otherwise) is not a comment line. */
 static int nup_test_line(const char *line, const regex_t *re,
@@ -189,7 +169,7 @@ static int nup_scan_lines(const char *path, const regex_t *re,
         return 2;
     }
     while (rc == 0) {
-        rc = nup_read_line(f, path, line, sizeof line, &eof);
+        rc = lct_read_line_checked(f, path, line, sizeof line, &eof);
         if (rc || eof)
             break;
         lineno++;

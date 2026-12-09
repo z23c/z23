@@ -134,6 +134,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* IFS-split helper shared with the supervisor-domain family. */
 int sd_split_words(const char *s, char *buf, size_t cap,
@@ -439,28 +440,6 @@ static int ts_missing(int nact, int nexp, int *out_m)
     return 0;
 }
 
-/* bash `[` integer operand: optional surrounding whitespace, an optional
- * sign, then decimal digits; empty, 0x.., trailing junk, and out-of-range
- * all read as "integer expression expected". Returns 1 when invalid. */
-static int ts_allowance_parse(const char *s, long *v)
-{
-    const char *p = s;
-    while (*p && isspace((unsigned char)*p))
-        p++;
-    if (*p == '+' || *p == '-')
-        p++;
-    if (!isdigit((unsigned char)*p))
-        return 1;
-    errno = 0;
-    char *end = NULL;
-    *v = strtol(p, &end, 10);
-    if (errno == ERANGE || !end)
-        return 1;
-    while (*end && isspace((unsigned char)*end))
-        end++;
-    return *end != '\0';
-}
-
 static int ts_cov_partial(int nact, int nexp, int nmiss, const char *allow)
 {
     fprintf(stderr, "%s: UNPROVEN — the scan reached %d of the %d\n"
@@ -551,7 +530,7 @@ static int ts_coverage(void)
         return rc;
     const char *allow = env_or("ZCL_THREADSUP_COVERAGE_ALLOWANCE", "0");
     long al = 0;
-    if (ts_allowance_parse(allow, &al)) {
+    if (lct_allowance_parse(allow, &al)) {
         fprintf(stderr, "tools/lint/gate_lib.sh: line 307: [: %s: integer "
                 "expression expected\ntools/lint/gate_lib.sh: line 327: "
                 "[: %s: integer expression expected\n", allow, allow);

@@ -24,7 +24,6 @@ int ptr_st_clear_env(int had_d, const char *oldd, int had_b, const char *oldb);
 
 /* check-asan-adx-exception: fixture Makefile + rewrite helpers. */
 const char *aae_makefile(void);
-int aae_copy(const char *src, const char *dst);
 int aae_rewrite_first(const char *src, const char *dst, const char *from,
     const char *to);
 int aae_fail(const char *msg);

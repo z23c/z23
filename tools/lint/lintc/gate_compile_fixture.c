@@ -31,32 +31,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 static const char k_avs_tu[] = "tools/arena_view.c";
 static const char k_avs_stub[] = "tools/arena_view_raylib_stub.h";
 static const char k_avs_var[] = "ARENA_VIEW_INCLUDES";
 enum { AVS_INC = 8192, AVS_CMD = 16384, AVS_LOG = 256 * 1024 };
 static char avs_log[AVS_LOG];
-
-static char *avs_trim(char *s)
-{
-    while (*s && isspace((unsigned char)*s))
-        s++;
-    size_t n = strlen(s);
-    while (n && isspace((unsigned char)s[n - 1]))
-        s[--n] = '\0';
-    return s;
-}
-
-static int avs_continued(const char *line)
-{
-    const char *p = line + strlen(line);
-    while (p > line && (p[-1] == '\n' || p[-1] == '\r'))
-        p--;
-    while (p > line && isspace((unsigned char)p[-1]))
-        p--;
-    return p > line && p[-1] == '\\';
-}
 
 static int avs_is_assign(const char *line, const char *name, const char **rest)
 {
@@ -90,15 +71,6 @@ static int avs_append(char *value, size_t cap, const char *tok)
     return 0;
 }
 
-static void avs_strip_eol(char *line, ssize_t n)
-{
-    if (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
-        line[n - 1] = '\0';
-        if (n > 1 && line[n - 2] == '\r')
-            line[n - 2] = '\0';
-    }
-}
-
 static void avs_strip_slash(char *body)
 {
     size_t L = strlen(body);
@@ -125,11 +97,11 @@ static int avs_read_includes(const char *path, char *value, size_t cap)
                 continue;
             active = 1;
         }
-        int cont = avs_continued(body);
-        avs_strip_eol(line, n);
+        int cont = lct_continued(body);
+        lct_strip_eol(line, n);
         if (cont)
             avs_strip_slash((char *)body);
-        if (avs_append(value, cap, avs_trim((char *)body))) {
+        if (avs_append(value, cap, lct_trim_span((char *)body))) {
             rc = 2;
             break;
         }
@@ -145,34 +117,6 @@ static int avs_includes_empty(const char *s)
     while (*s && isspace((unsigned char)*s))
         s++;
     return *s == '\0';
-}
-
-static int avs_copy(const char *src, const char *dst)
-{
-    FILE *in = fopen(src, "r");
-    if (!in)
-        return die("z23-lint: cannot open %s\n", src);
-    FILE *out = fopen(dst, "w");
-    if (!out) {
-        fclose(in);
-        return die("z23-lint: cannot open %s\n", dst);
-    }
-    char buf[8192];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
-        if (fwrite(buf, 1, n, out) != n) {
-            rc = die("z23-lint: write failed\n", "");
-            break;
-        }
-    }
-    if (rc == 0 && ferror(in))
-        rc = die("z23-lint: read failed: %s\n", src);
-    if (fclose(out) != 0 && rc == 0)
-        rc = die("z23-lint: fclose failed: %s\n", dst);
-    if (fclose(in) != 0 && rc == 0)
-        rc = die("z23-lint: fclose failed: %s\n", src);
-    return rc;
 }
 
 static int avs_prefix_log(const char *log)
@@ -364,10 +308,10 @@ static int avs_selftest_prepare(const char *work, char *tdir, char *tu,
             sizeof mdst)
         || ovf(snprintf(sdst, sizeof sdst, "%s/inter_semibold_ascii.inc", vdir),
                sizeof sdst)
-        || avs_copy(k_avs_tu, tu)
-        || avs_copy("vendor/typography/inter_medium_ascii.inc", mdst)
-        || avs_copy("vendor/typography/inter_semibold_ascii.inc", sdst)
-        || avs_copy(k_avs_stub, stub))
+        || lct_copy_file(k_avs_tu, tu)
+        || lct_copy_file("vendor/typography/inter_medium_ascii.inc", mdst)
+        || lct_copy_file("vendor/typography/inter_semibold_ascii.inc", sdst)
+        || lct_copy_file(k_avs_stub, stub))
         return 2;
     return 0;
 }

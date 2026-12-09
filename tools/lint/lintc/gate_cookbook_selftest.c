@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include "gate_cookbook_priv.h"
 #include "lintc.h"
+#include "lintc_text.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -229,16 +230,6 @@ static pid_t cks_fork(const struct cks_fx *fx, const struct ck_cfg *cfg, const c
     _exit(ck_gate(cfg));
 }
 
-static int cks_slurp(const char *path, char *buf, size_t cap)
-{
-    FILE *f = fopen(path, "r");
-    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
-    if (f)
-        fclose(f);
-    buf[n] = '\0';
-    return f ? 0 : -1;
-}
-
 static int cks_case(const struct cks_fx *fx, const struct cks_case *c)
 {
     char path[CK_PATH * 2], out[CKS_BUF], what[CKS_BUF + 256];
@@ -249,7 +240,7 @@ static int cks_case(const struct cks_fx *fx, const struct cks_case *c)
         return cks_fail("cannot write the registry fixture");
     struct ck_cfg cfg = cks_cfg(fx, c->fix, c->floor, CKS_GRACE_MS);
     pid_t pid = cks_fork(fx, &cfg, "ok", NULL);
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || cks_slurp(fx->out, out, sizeof out) != 0)
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || lct_slurp_quiet(fx->out, out, sizeof out) != 0)
         return cks_fail("the gate child did not finish");
     snprintf(what, sizeof what, "%s (exit %d, want %d)\n%s", c->name, WIFEXITED(st) ? WEXITSTATUS(st) : -1,
              c->want, out);
@@ -273,7 +264,7 @@ static int cks_cases(const struct cks_fx *fx)
     snprintf(path, sizeof path, "%s/docs/dev/COOKBOOK.md", fx->root);
     if (cks_case(fx, &fix) || cks_case(fx, &clean))
         return 1;
-    if (cks_slurp(path, doc, sizeof doc) != 0 || !strstr(doc, "### How?\n\n    z23 code have retrieval\n\n")
+    if (lct_slurp_quiet(path, doc, sizeof doc) != 0 || !strstr(doc, "### How?\n\n    z23 code have retrieval\n\n")
         || !strstr(doc, "(`ask-it`, ASK)") || !strstr(doc, "Worked example: `Makefile`, look for `all:`."))
         return cks_fail("the generated document lacks a recipe");
     snprintf(drifted, sizeof drifted, "%sdrift\n", doc);
@@ -299,7 +290,7 @@ static int cks_warm(const struct cks_fx *fx)
         || (unlink(marker) != 0 && errno != ENOENT))
         return cks_fail("cannot prepare the cold-index case");
     pid_t pid = cks_fork(fx, &cfg, "cold", NULL);
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || cks_slurp(fx->out, out, sizeof out) != 0)
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || lct_slurp_quiet(fx->out, out, sizeof out) != 0)
         return cks_fail("the gate child did not finish");
     snprintf(what, sizeof what, "a cold index is warmed before the timed recipes (exit %d, want 0)\n%s",
              WIFEXITED(st) ? WEXITSTATUS(st) : -1, out);
@@ -323,7 +314,7 @@ static int cks_timeout_status(const struct cks_fx *fx)
         return cks_fail("cannot write timeout fixture");
     pid_t pid = cks_fork(fx, &cfg, "timeout", NULL);
     if (pid < 0 || waitpid(pid, &st, 0) != pid ||
-        cks_slurp(fx->out, out, sizeof out) != 0)
+        lct_slurp_quiet(fx->out, out, sizeof out) != 0)
         return cks_fail("timeout fixture did not finish");
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 1 ||
         !strstr(out, "no longer prints 'answer'") ||

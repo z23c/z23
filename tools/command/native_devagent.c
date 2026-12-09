@@ -470,3 +470,18 @@ bool zcl_devagent_closed_pass(const char *verdict, long long rc)
         return false;
     return strcmp(verdict, "pass") == 0 || strcmp(verdict, "PASS") == 0;
 }
+
+void zcl_devagent_join_argv(const char *const argv[], char *line, size_t cap)
+{
+    size_t used = 0;
+    if (cap == 0)
+        return;
+    line[0] = '\0';
+    for (size_t i = 0; argv[i]; i++) {
+        int w = snprintf(line + used, cap - used, "%s%s",
+                         used == 0 ? "" : " ", argv[i]);
+        if (w < 0 || (size_t)w >= cap - used)
+            return;
+        used += (size_t)w;
+    }
+}

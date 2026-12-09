@@ -22,6 +22,7 @@
 
 #define _GNU_SOURCE
 #include "command/native_command.h"
+#include "command/native_code_priv.h"
 
 #include "codeindex/codeindex.h"
 #include "codeindex/codeindex_capability.h"
@@ -63,21 +64,6 @@ static void have_push_str(struct json_value *arr, const char *s)
     json_set_str(&item, s);
     (void)json_push_back(arr, &item);
     json_free(&item);
-}
-
-/* Bounded copy of at most `max` chars, with a visible "..." when cut. */
-static void have_trunc(char *dst, size_t cap, const char *src, size_t max)
-{
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t lim = max;
-    if (lim > cap - 1) lim = cap - 1;
-    size_t i = 0;
-    for (; i < lim && src[i]; i++) dst[i] = src[i];
-    if (src[i] != '\0' && i + 3 < cap) {
-        dst[i++] = '.'; dst[i++] = '.'; dst[i++] = '.';
-    }
-    dst[i] = '\0';
 }
 
 void zcl_native_handle_code_have(const struct zcl_command_request *request,
@@ -135,7 +121,7 @@ void zcl_native_handle_code_have(const struct zcl_command_request *request,
         if (show > CODE_HAVE_SYM_SHOW) show = CODE_HAVE_SYM_SHOW;
         for (int k = 0; k < show; k++) have_push_str(&syms, caps[i].symbols[k]);
         char purpose[200];
-        have_trunc(purpose, sizeof(purpose), caps[i].purpose, 180);
+        code_trunc(purpose, sizeof(purpose), caps[i].purpose, 180);
         (void)json_push_kv_str(&o, "what", caps[i].what);
         (void)json_push_kv_str(&o, "header", caps[i].header);
         (void)json_push_kv_str(&o, "group", caps[i].group);

@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum { NBS_MAX = 512, NBS_PATH = RS_PATH };
 
@@ -406,28 +407,6 @@ static int sbe_load(struct sbe_set *s, const char *path)
     return set_load_lines(path, (char *)s->n, &s->count, SBE_MAX, SBE_KEY);
 }
 
-static int sbe_split_ws(const char *s, char out[][RS_PATH], int max, int *n)
-{
-    *n = 0;
-    while (*s) {
-        while (*s && isspace((unsigned char)*s))
-            s++;
-        if (!*s)
-            break;
-        const char *e = s;
-        while (*e && !isspace((unsigned char)*e))
-            e++;
-        size_t len = (size_t)(e - s);
-        if (*n >= max || len >= RS_PATH)
-            return die("z23-lint: derived buffer overflow\n", "");
-        memcpy(out[*n], s, len);
-        out[*n][len] = '\0';
-        (*n)++;
-        s = e;
-    }
-    return 0;
-}
-
 static int sbe_hit_drop(const char *line)
 {
     static const char *const tok[] = {
@@ -642,7 +621,7 @@ int check_silent_errors_bool_run(int argc, char **argv)
     int nd = 0;
     const char *env = getenv("ZCL_SILENT_BOOL_SCAN_DIRS_FOR_TEST");
     if (env && env[0])
-        rc = sbe_split_ws(env, dirs, RS_MAX, &nd);
+        rc = lct_split_ws(env, dirs, RS_MAX, &nd);
     else
         rc = repo_shape_dirs("app", "src", dirs, RS_MAX, &nd);
     struct sbe_set cur = {0}, base = {0};
@@ -756,31 +735,11 @@ static const char k_sql_re[] =
 static const char k_sql_ok[] = "// raw-controller-sql-ok";
 static const char k_sql_name[] = "check_no_raw_sqlite_in_controllers";
 
-static int sql_glob(const char *s, const char *p)
-{
-    if (*p == '\0')
-        return *s == '\0';
-    if (*p == '*') {
-        while (*p == '*')
-            p++;
-        if (*p == '\0')
-            return 1;
-        for (; *s; s++) {
-            if (sql_glob(s, p))
-                return 1;
-        }
-        return sql_glob(s, p);
-    }
-    if (*s != '\0' && *s == *p)
-        return sql_glob(s + 1, p + 1);
-    return 0;
-}
-
 static int sql_is_sync(const char *file)
 {
-    return sql_glob(file, "*/controllers/src/sync_controller*.c")
-        || sql_glob(file, "*/controllers/src/sync_controller*.h")
-        || sql_glob(file, "*/controllers/include/controllers/sync_controller*.h");
+    return lct_glob_star(file, "*/controllers/src/sync_controller*.c")
+        || lct_glob_star(file, "*/controllers/src/sync_controller*.h")
+        || lct_glob_star(file, "*/controllers/include/controllers/sync_controller*.h");
 }
 
 static int sql_match_line(const regex_t *re, const char *line)

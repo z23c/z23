@@ -145,17 +145,6 @@ static int cat_add_fatal(struct cat_ctx *c, const char *msg)
     return 0;
 }
 
-static void cat_trim(char *s)
-{
-    size_t n = strlen(s), start = 0;
-    while (start < n && isspace((unsigned char)s[start])) start++;
-    size_t end = n;
-    while (end > start && isspace((unsigned char)s[end - 1])) end--;
-    size_t out = 0;
-    for (size_t i = start; i < end; i++) s[out++] = s[i];
-    s[out] = '\0';
-}
-
 /* All '\"' pairs, then any remaining '"', then all whitespace, stripped —
  * matches the shell's literal_body(): non-empty iff the quoted argument
  * says something. */
@@ -179,7 +168,7 @@ static void cat_pathof(struct cat_ctx *c, char *out, size_t cap)
     for (const char *p = tmp; *p && o + 1 < cap; p++)
         if (*p != '"') out[o++] = *p;
     out[o] = '\0';
-    cat_trim(out);
+    lct_trim_inplace(out);
 }
 
 static int cat_add_violation(struct cat_ctx *c, const char *msg)
@@ -201,7 +190,7 @@ static int cat_check_handler(struct cat_ctx *c, int idx)
     if (idx < 1 || idx > c->nargs) return 0;
     char h[CAT_ARG_CAP];
     cat_copy_trunc(h, sizeof h, c->args[idx - 1]);
-    cat_trim(h);
+    lct_trim_inplace(h);
     if (h[0] == '\0' || strcmp(h, "NULL") == 0 || strcmp(h, "0") == 0) {
         char msg[CAT_ARG_CAP + 256];
         snprintf(msg, sizeof msg,
@@ -497,19 +486,6 @@ int check_command_availability_truthful_run(int argc, char **argv)
 
 /* ── selftest ─────────────────────────────────────────────────────────── */
 
-static int cat_hush(int (*fn)(void))
-{
-    int n = open("/dev/null", O_WRONLY);
-    int o = dup(1), e = dup(2);
-    if (n < 0 || o < 0 || e < 0) return die("z23-lint: tmpfile failed\n", "");
-    int rc = 2;
-    if (dup2(n, 1) >= 0 && dup2(n, 2) >= 0) rc = fn();
-    fflush(stdout); fflush(stderr); /* buffered stdout else leaks post-restore */
-    (void)dup2(o, 1); (void)dup2(e, 2);
-    close(n); close(o); close(e);
-    return rc;
-}
-
 static const char k_cat_clean[] =
     "ZCL_COMMAND_READY_READ(\n"
     "    \"x.test\", \"t\", \"\", \"d\", \"e\", 0, \"f\", \"g\", \"h\", \"\", \"\",\n"
@@ -545,7 +521,7 @@ static int cat_st_run(void)
 static int cat_st_clean(void)
 {
     if (cat_st_prep(k_cat_clean)) return 1;
-    int rc = cat_hush(cat_st_run);
+    int rc = lct_hush(cat_st_run);
     (void)rap_rm_rf(g_cat_st_dir);
     return rc != 0;
 }
@@ -553,7 +529,7 @@ static int cat_st_clean(void)
 static int cat_st_bad(void)
 {
     if (cat_st_prep(k_cat_bad)) return 1;
-    int rc = cat_hush(cat_st_run);
+    int rc = lct_hush(cat_st_run);
     (void)rap_rm_rf(g_cat_st_dir);
     return rc != 1;
 }
@@ -636,7 +612,7 @@ static int cat_st_malformed_floor(void)
         return 1;
     setenv(k[0], g_cat_st_dir, 1);
     setenv(k[1], "1x", 1);
-    int rc = cat_hush(cat_st_env_run);
+    int rc = lct_hush(cat_st_env_run);
     (void)rap_rm_rf(g_cat_st_dir);
     for (int i = 0; i < 2; i++) {
         if (old[i])

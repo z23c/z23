@@ -9,6 +9,5 @@
 #include <stdio.h>
 
 int lgw_check_root(const char *root, FILE *out);
-int lgw_appendf_pub(char *out, size_t cap, size_t *used, const char *fmt, ...);
 
 #endif

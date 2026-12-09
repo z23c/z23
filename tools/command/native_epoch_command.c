@@ -34,6 +34,7 @@
  * next-step hint. */
 
 #include "command/native_command.h"
+#include "command/native_json_input.h"
 
 #include "controllers/rpc_client.h"
 #include "encoding/utilstrencodings.h"
@@ -235,37 +236,6 @@ static void ep_anchor_json(const struct zanc_anchor *a, int32_t cursor,
     json_push_kv_str(obj, "digest", hex);
 }
 
-/* A node_rpc_call body that is an error, not a result: the transport's
- * own {"error":{...}} envelope, the extracted JSON-RPC error value
- * ({"code":int,"message":str}), or a bare string (the RPC handler's
- * error message, e.g. anchor_publish's "Missing file or digest").
- * Returns the best human message (into msg, when non-NULL). */
-static bool ep_rpc_body_error(const struct json_value *v, char *msg,
-                              size_t msg_size)
-{
-    const char *m = NULL;
-    if (v->type == JSON_STR) {
-        m = json_get_str(v);
-    } else if (v->type == JSON_OBJ) {
-        const struct json_value *err = json_get(v, "error");
-        if (err && err->type != JSON_NULL) {
-            const struct json_value *em =
-                err->type == JSON_OBJ ? json_get(err, "message") : NULL;
-            m = (em && em->type == JSON_STR) ? json_get_str(em)
-                                             : "node RPC error";
-        } else {
-            const struct json_value *code = json_get(v, "code");
-            const struct json_value *msg_v = json_get(v, "message");
-            if (code && code->type == JSON_INT && msg_v &&
-                msg_v->type == JSON_STR)
-                m = json_get_str(msg_v);
-        }
-    }
-    if (m && msg)
-        snprintf(msg, msg_size, "%s", m);
-    return m != NULL;
-}
-
 /* ── core.epoch.status ─────────────────────────────────────────────── */
 
 void zcl_native_handle_core_epoch_status(
@@ -379,7 +349,7 @@ static bool ep_try_node_rpc_anchor(const char *digest_hex, const char *label,
     struct json_value body;
     bool parsed = json_read(&body, rpc_result, strlen(rpc_result));
     bool error_body = parsed &&
-                      ep_rpc_body_error(&body, rpc_err, rpc_err_size);
+                      zcl_native_rpc_body_error(&body, rpc_err, rpc_err_size);
     if (parsed && body.type == JSON_OBJ && !error_body) {
         json_push_kv_str(&body, "via", "node_rpc anchor_publish");
         json_push_kv_int(&body, "catalog_height", cursor);

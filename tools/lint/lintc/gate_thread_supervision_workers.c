@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 static const char k_tsw_name[] = "check_thread_supervision";
 static const char k_tsw_gate[] = "check-thread-supervision";
@@ -75,29 +76,13 @@ static int tsw_snap_restore(void)
     return 0;
 }
 
-static int tsw_apply(const char *const *assigns)
-{
-    for (; *assigns; assigns++) {
-        char buf[4096];
-        if (ovf(snprintf(buf, sizeof buf, "%s", *assigns), sizeof buf))
-            return 2;
-        char *eq = strchr(buf, '=');
-        if (!eq)
-            return die("z23-lint: setenv failed\n", "");
-        *eq = '\0';
-        if (setenv(buf, eq + 1, 1) != 0)
-            return die("z23-lint: setenv failed\n", "");
-    }
-    return 0;
-}
-
 /* cov_case: restore the entry snapshot, apply this case's assignments, run
  * the gate for real, grade only the exit code. */
 static int tsw_cov_case(int want, const char *msg, const char *const *assigns)
 {
     int rc = tsw_snap_restore();
     if (rc == 0)
-        rc = tsw_apply(assigns);
+        rc = lct_apply_env(assigns);
     if (rc)
         return rc;
     static char sink[TSW_SINK];
@@ -138,7 +123,7 @@ static int tsw_unreadable_case(void)
     const char *rel = "test-tmp/tsw_unreadable/probe.c";
     int rc = tsw_snap_restore();
     if (rc == 0)
-        rc = tsw_apply(assigns);
+        rc = lct_apply_env(assigns);
     if (rc == 0)
         rc = csr_write(rel,
             "void thread_supervision_probe(void) {\n"

@@ -8,6 +8,9 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <sys/types.h>
+#include "lintc.h"
 
 /* Append the formatted text to buf[0..cap) at *used, the length of the text
  * already there. Returns 0 and moves *used past the new text; 2 when it does
@@ -54,5 +57,71 @@ int lct_readable(const char *path);
  * two buffer sizes the ported gates used before this was shared); a longer
  * line is seen as consecutive chunks. An unreadable file is 0. */
 int lct_file_has(const char *path, const char *needle);
+
+/* Copy file src to dst via an 8 KiB stack buffer; returns 0 or 2 via die(). */
+int lct_copy_file(const char *src, const char *dst);
+
+/* Advance past leading whitespace and trim trailing whitespace in place,
+ * returning the trimmed slice inside s. */
+char *lct_trim_span(char *s);
+
+/* Trim leading and trailing ASCII whitespace in place, shifting text to s[0]. */
+void lct_trim_inplace(char *s);
+
+/* Strip trailing LF or CRLF from line of length n. */
+void lct_strip_eol(char *line, ssize_t n);
+
+/* Nonzero when line ends with a backslash continuation (ignoring trailing
+ * whitespace and EOL). */
+int lct_continued(const char *line);
+
+/* Run fn() with stdout and stderr redirected to a temporary file, writing its
+ * return value to *code. Returns 0 on success or 2 on redirection failure. */
+int lct_quiet_run(int (*fn)(void), int *code);
+
+/* Run fn() with stdout and stderr redirected to /dev/null and return its exit
+ * code (or 2 on redirection failure). */
+int lct_hush(int (*fn)(void));
+
+/* Strip C // and block comments from line into out[0..cap) while preserving
+ * "..." and '...' string/char literals verbatim. *in_block persists across
+ * lines of one file; reset to 0 per file. */
+void lct_strip_comments_keep_literals(int *in_block, const char *line,
+                                      char *out, size_t cap);
+
+/* Split whitespace-delimited tokens from s into out[0..*n) (each < RS_PATH).
+ * Returns 0 on success or 2 on overflow via die(). */
+int lct_split_ws(const char *s, char out[][RS_PATH], int max, int *n);
+
+/* Read path whole into buf[0..cap) with a trailing newline appended if missing.
+ * Returns 0 on success or 2 via die() on open/read/size error. */
+int lct_slurp_nl(const char *path, char *buf, size_t cap, size_t *out_n);
+
+/* Quietly read up to cap-1 bytes of path into buf, NUL-terminating; returns 0
+ * on open success or -1 if path could not be opened. */
+int lct_slurp_quiet(const char *path, char *buf, size_t cap);
+
+/* Replay lines from a temporary stream to `to`, indenting each line by two
+ * spaces. Returns 0 or 2 via die(). */
+int lct_copy_viol_indented(FILE *from, FILE *to);
+
+/* Parse a bash `[` integer operand: optional surrounding whitespace, optional
+ * sign, then decimal digits only. Returns 0 on success, 1 when invalid. */
+int lct_allowance_parse(const char *s, long *v);
+
+/* Simple '*' wildcard glob match over ASCII strings. */
+int lct_glob_star(const char *s, const char *p);
+
+/* Apply NULL-terminated "NAME=VALUE" environment assignments via setenv().
+ * Returns 0 or 2 via die(). */
+int lct_apply_env(const char *const *assigns);
+
+/* Read one line from f into line[0..cap), stripping trailing newline; sets
+ * *eof on EOF and returns 2 via die() if a line exceeds cap-1 bytes. */
+int lct_read_line_checked(FILE *f, const char *path, char *line, size_t cap,
+                          int *eof);
+
+/* Like lct_appendf, but reports overflow through ovf() (die() -> 2). */
+int lct_appendf_ovf(char *out, size_t cap, size_t *used, const char *fmt, ...);
 
 #endif

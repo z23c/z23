@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum {
     RV_ID_CAP = 256,
@@ -125,17 +126,6 @@ static void rv_slug(const char *s, char *out, size_t cap)
     }
     while (o > 0 && out[o - 1] == '-') o--;
     out[o] = '\0';
-}
-
-static void rv_trim(char *s)
-{
-    size_t n = strlen(s), start = 0;
-    while (start < n && isspace((unsigned char)s[start])) start++;
-    size_t end = n;
-    while (end > start && isspace((unsigned char)s[end - 1])) end--;
-    size_t out = 0;
-    for (size_t i = start; i < end; i++) s[out++] = s[i];
-    s[out] = '\0';
 }
 
 static int rv_path_missing(const char *path, int want_dir)
@@ -338,7 +328,7 @@ static int rv_split_fields(const char *tail, char *f1, char *f2, char *f3, char 
         if (len >= 64) return die("z23-lint: derived buffer overflow\n", "");
         memcpy(outs[i], cur, len);
         outs[i][len] = '\0';
-        rv_trim(outs[i]);
+        lct_trim_inplace(outs[i]);
         cur = comma + 1;
     }
     return 1;
@@ -549,19 +539,6 @@ int check_rule_vocabulary_run(int argc, char **argv)
 }
 
 /* ── selftest ─────────────────────────────────────────────────────────── */
-static int rv_hush(int (*fn)(void))
-{
-    int n = open("/dev/null", O_WRONLY);
-    int o = dup(1), e = dup(2);
-    if (n < 0 || o < 0 || e < 0) return die("z23-lint: tmpfile failed\n", "");
-    int rc = 2;
-    if (dup2(n, 1) >= 0 && dup2(n, 2) >= 0) rc = fn();
-    fflush(stdout); fflush(stderr); /* buffered stdout else leaks post-restore */
-    (void)dup2(o, 1); (void)dup2(e, 2);
-    close(n); close(o); close(e);
-    return rc;
-}
-
 static const char k_rv_good_grok[] =
     "ZCL_RULE(\"grok:only-rule\", ZCL_RULE_SRC_GROK, ZCL_RULE_OBEYED, 500, 30, "
     "\"New program code is C23 and there is no Python fallback.\")";
@@ -676,7 +653,7 @@ static int rv_st_empty_run(void)
     rv_concat_trunc(empty, sizeof empty, g_rv_dir, '/', "empty.def");
     if (csr_write(empty, "")) return 1;
     if (setenv("ZCL_RULE_VOCAB_DEF", empty, 1) != 0) return 1;
-    int rc = rv_hush(rv_st_run_noargs);
+    int rc = lct_hush(rv_st_run_noargs);
     (void)unsetenv("ZCL_RULE_VOCAB_DEF");
     return rc != 2;
 }

@@ -7,6 +7,7 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -172,4 +173,341 @@ int lct_file_has(const char *path, const char *needle)
         hit = strstr(line, needle) != NULL;
     fclose(f);
     return hit;
+}
+
+int lct_copy_file(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "r");
+    if (!in)
+        return die("z23-lint: cannot open %s\n", src);
+    FILE *out = fopen(dst, "w");
+    if (!out) {
+        fclose(in);
+        return die("z23-lint: cannot open %s\n", dst);
+    }
+    char buf[8192];
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            rc = die("z23-lint: write failed\n", "");
+            break;
+        }
+    }
+    if (rc == 0 && ferror(in))
+        rc = die("z23-lint: read failed: %s\n", src);
+    if (fclose(out) != 0 && rc == 0)
+        rc = die("z23-lint: fclose failed: %s\n", dst);
+    if (fclose(in) != 0 && rc == 0)
+        rc = die("z23-lint: fclose failed: %s\n", src);
+    return rc;
+}
+
+char *lct_trim_span(char *s)
+{
+    while (*s && isspace((unsigned char)*s))
+        s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1]))
+        s[--n] = '\0';
+    return s;
+}
+
+void lct_trim_inplace(char *s)
+{
+    size_t n = strlen(s), start = 0;
+    while (start < n && isspace((unsigned char)s[start]))
+        start++;
+    size_t end = n;
+    while (end > start && isspace((unsigned char)s[end - 1]))
+        end--;
+    size_t out = 0;
+    for (size_t i = start; i < end; i++)
+        s[out++] = s[i];
+    s[out] = '\0';
+}
+
+void lct_strip_eol(char *line, ssize_t n)
+{
+    if (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+        line[n - 1] = '\0';
+        if (n > 1 && line[n - 2] == '\r')
+            line[n - 2] = '\0';
+    }
+}
+
+int lct_continued(const char *line)
+{
+    const char *p = line + strlen(line);
+    while (p > line && (p[-1] == '\n' || p[-1] == '\r'))
+        p--;
+    while (p > line && isspace((unsigned char)p[-1]))
+        p--;
+    return p > line && p[-1] == '\\';
+}
+
+int lct_quiet_run(int (*fn)(void), int *code)
+{
+    FILE *t = lintc_tmpfile();
+    if (!t)
+        return die("z23-lint: tmpfile failed\n", "");
+    fflush(stdout);
+    fflush(stderr);
+    int fd = fileno(t);
+    int ou = dup(STDOUT_FILENO), eu = dup(STDERR_FILENO);
+    if (ou < 0 || eu < 0 || dup2(fd, STDOUT_FILENO) < 0
+        || dup2(fd, STDERR_FILENO) < 0)
+        return die("z23-lint: dup2 failed\n", "");
+    *code = fn();
+    fflush(stdout);
+    fflush(stderr);
+    if (dup2(ou, STDOUT_FILENO) < 0 || dup2(eu, STDERR_FILENO) < 0)
+        return die("z23-lint: dup2 failed\n", "");
+    close(ou);
+    close(eu);
+    fclose(t);
+    return 0;
+}
+
+int lct_hush(int (*fn)(void))
+{
+    int n = open("/dev/null", O_WRONLY);
+    int o = dup(1), e = dup(2);
+    if (n < 0 || o < 0 || e < 0)
+        return die("z23-lint: tmpfile failed\n", "");
+    int rc = 2;
+    if (dup2(n, 1) >= 0 && dup2(n, 2) >= 0)
+        rc = fn();
+    fflush(stdout);
+    fflush(stderr);
+    (void)dup2(o, 1);
+    (void)dup2(e, 2);
+    close(n);
+    close(o);
+    close(e);
+    return rc;
+}
+
+static void lct_copy_literal(const char *line, size_t n, char *out,
+                             size_t cap, size_t *i, size_t *o)
+{
+    char q = line[*i];
+    out[(*o)++] = line[(*i)++];
+    while (*i < n && *o + 1 < cap) {
+        if (line[*i] == '\\' && *i + 1 < n && *o + 2 < cap) {
+            out[(*o)++] = line[*i];
+            out[(*o)++] = line[*i + 1];
+            *i += 2;
+            continue;
+        }
+        out[(*o)++] = line[*i];
+        if (line[*i] == q) {
+            (*i)++;
+            break;
+        }
+        (*i)++;
+    }
+}
+
+static int lct_advance_block(const char *line, size_t n, char *out,
+                             size_t cap, size_t *i, size_t *o, int *in_block)
+{
+    if (!*in_block)
+        return 0;
+    if (line[*i] == '*' && *i + 1 < n && line[*i + 1] == '/') {
+        *in_block = 0;
+        *i += 2;
+        if (*o + 1 < cap)
+            out[(*o)++] = ' ';
+    } else {
+        (*i)++;
+    }
+    return 1;
+}
+
+void lct_strip_comments_keep_literals(int *in_block, const char *line,
+                                      char *out, size_t cap)
+{
+    if (cap == 0)
+        return;
+    size_t i = 0, o = 0, n = strlen(line);
+    while (i < n && o + 1 < cap) {
+        if (lct_advance_block(line, n, out, cap, &i, &o, in_block))
+            continue;
+        if (line[i] == '/' && i + 1 < n && line[i + 1] == '*') {
+            *in_block = 1;
+            i += 2;
+            out[o++] = ' ';
+            continue;
+        }
+        if (line[i] == '/' && i + 1 < n && line[i + 1] == '/') {
+            out[o++] = ' ';
+            break;
+        }
+        if (line[i] == '"' || line[i] == '\'') {
+            lct_copy_literal(line, n, out, cap, &i, &o);
+            continue;
+        }
+        out[o++] = line[i++];
+    }
+    out[o] = '\0';
+}
+
+int lct_split_ws(const char *s, char out[][RS_PATH], int max, int *n)
+{
+    *n = 0;
+    while (*s) {
+        while (*s && isspace((unsigned char)*s))
+            s++;
+        if (!*s)
+            break;
+        const char *e = s;
+        while (*e && !isspace((unsigned char)*e))
+            e++;
+        size_t len = (size_t)(e - s);
+        if (*n >= max || len >= RS_PATH)
+            return die("z23-lint: derived buffer overflow\n", "");
+        memcpy(out[*n], s, len);
+        out[*n][len] = '\0';
+        (*n)++;
+        s = e;
+    }
+    return 0;
+}
+
+int lct_slurp_nl(const char *path, char *buf, size_t cap, size_t *out_n)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return die("z23-lint: cannot open %s\n", path);
+    size_t n = fread(buf, 1, cap - 1, f);
+    int rc = 0;
+    if (ferror(f))
+        rc = die("z23-lint: cannot read %s\n", path);
+    else if (!feof(f))
+        rc = die("z23-lint: manifest too large: %s\n", path);
+    fclose(f);
+    if (rc)
+        return rc;
+    if (n > 0 && buf[n - 1] != '\n')
+        buf[n++] = '\n';
+    buf[n] = '\0';
+    *out_n = n;
+    return 0;
+}
+
+int lct_slurp_quiet(const char *path, char *buf, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
+    if (f)
+        fclose(f);
+    buf[n] = '\0';
+    return f ? 0 : -1;
+}
+
+int lct_copy_viol_indented(FILE *from, FILE *to)
+{
+    if (fseek(from, 0, SEEK_SET) != 0)
+        return die("z23-lint: fseek failed\n", "");
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, from)) >= 0) {
+        if (fputs("  ", to) < 0
+            || fwrite(line, 1, (size_t)n, to) != (size_t)n) {
+            free(line);
+            return die("z23-lint: write failed\n", "");
+        }
+    }
+    int err = ferror(from);
+    free(line);
+    return err ? die("z23-lint: read failed\n", "") : 0;
+}
+
+int lct_allowance_parse(const char *s, long *v)
+{
+    const char *p = s;
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    const char *start = p;
+    if (*p == '+' || *p == '-')
+        p++;
+    if (!isdigit((unsigned char)*p))
+        return 1;
+    errno = 0;
+    char *end = NULL;
+    *v = strtol(start, &end, 10);
+    if (errno == ERANGE || !end)
+        return 1;
+    while (*end && isspace((unsigned char)*end))
+        end++;
+    return *end != '\0';
+}
+
+int lct_glob_star(const char *s, const char *p)
+{
+    if (*p == '\0')
+        return *s == '\0';
+    if (*p == '*') {
+        while (*p == '*')
+            p++;
+        if (*p == '\0')
+            return 1;
+        for (; *s; s++) {
+            if (lct_glob_star(s, p))
+                return 1;
+        }
+        return lct_glob_star(s, p);
+    }
+    if (*s != '\0' && *s == *p)
+        return lct_glob_star(s + 1, p + 1);
+    return 0;
+}
+
+int lct_apply_env(const char *const *assigns)
+{
+    for (; *assigns; assigns++) {
+        char buf[4096];
+        if (ovf(snprintf(buf, sizeof buf, "%s", *assigns), sizeof buf))
+            return 2;
+        char *eq = strchr(buf, '=');
+        if (!eq)
+            return die("z23-lint: setenv failed\n", "");
+        *eq = '\0';
+        if (setenv(buf, eq + 1, 1) != 0)
+            return die("z23-lint: setenv failed\n", "");
+    }
+    return 0;
+}
+
+int lct_read_line_checked(FILE *f, const char *path, char *line, size_t cap,
+                          int *eof)
+{
+    size_t n;
+    if (!fgets(line, (int)cap, f)) {
+        *eof = 1;
+        return 0;
+    }
+    *eof = 0;
+    n = strlen(line);
+    if (n + 1 >= cap && (n == 0 || line[n - 1] != '\n'))
+        return die("z23-lint: source line too long: %s\n", path);
+    if (n && line[n - 1] == '\n')
+        line[--n] = '\0';
+    return 0;
+}
+
+int lct_appendf_ovf(char *out, size_t cap, size_t *used, const char *fmt, ...)
+{
+    if (*used >= cap)
+        return 2;
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(out + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (ovf(k, cap - *used))
+        return 2;
+    *used += (size_t)k;
+    return 0;
 }

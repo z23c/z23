@@ -49,6 +49,7 @@
  */
 
 #include "command/native_command.h"
+#include "command/native_devagent.h"
 
 #include "json/json.h"
 #include "util/spawn.h"
@@ -69,21 +70,6 @@ static void dvd_strip(char *s)
     size_t n = strlen(s);
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r'))
         s[--n] = '\0';
-}
-
-static void dvd_join_argv(const char *const argv[], char *line, size_t cap)
-{
-    size_t used = 0;
-    if (cap == 0)
-        return;
-    line[0] = '\0';
-    for (size_t i = 0; argv[i]; i++) {
-        int w = snprintf(line + used, cap - used, "%s%s",
-                         used == 0 ? "" : " ", argv[i]);
-        if (w < 0 || (size_t)w >= cap - used)
-            return;
-        used += (size_t)w;
-    }
 }
 
 /* Run one git command through the only allowed process rail. `line` always
@@ -109,7 +95,7 @@ static int dvd_git(const char *dir, const char *const args[], char *out,
     }
     argv[n] = NULL;
 
-    dvd_join_argv(argv, line, linecap);
+    zcl_devagent_join_argv(argv, line, linecap);
     out[0] = '\0';
     return zcl_spawn_capture(argv, out, cap, DVD_TIMEOUT_MS);
 }

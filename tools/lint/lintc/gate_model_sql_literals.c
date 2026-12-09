@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 static const char k_msl_baseline_default[] = "tools/lint/model_sql_literal_baseline.txt";
 static const char k_msl_gate[] = "check_model_sql_literals";
@@ -48,69 +49,6 @@ static int msl_is_the_rail(const char *path)
  * this gate looks for), same contract as tools/lint/strip_c_comments.awk
  * with strings=0. *in_block persists across calls for one file (a block
  * comment can span lines); reset to 0 per file. */
-/* Copies one "..." or '...' literal body VERBATIM (escapes included), from
- * line[*i] (the opening quote) through its close or end of line. */
-static void msl_copy_literal(const char *line, size_t n, char *out,
-                             size_t cap, size_t *i, size_t *o)
-{
-    char q = line[*i];
-    out[(*o)++] = line[(*i)++];
-    while (*i < n && *o + 1 < cap) {
-        if (line[*i] == '\\' && *i + 1 < n && *o + 2 < cap) {
-            out[(*o)++] = line[*i];
-            out[(*o)++] = line[*i + 1];
-            *i += 2;
-            continue;
-        }
-        out[(*o)++] = line[*i];
-        if (line[*i] == q) { (*i)++; break; }
-        (*i)++;
-    }
-}
-
-/* Advances one step of an already-open block comment, blanking it; clears
- * *in_block on its closing "*" "/" pair. Returns 1 (handled — caller must
- * `continue`) whenever a block comment was open on entry, 0 otherwise. */
-static int msl_advance_block(const char *line, size_t n, char *out,
-                             size_t cap, size_t *i, size_t *o, int *in_block)
-{
-    if (!*in_block)
-        return 0;
-    if (line[*i] == '*' && *i + 1 < n && line[*i + 1] == '/') {
-        *in_block = 0;
-        *i += 2;
-        if (*o + 1 < cap) out[(*o)++] = ' ';
-    } else {
-        (*i)++;
-    }
-    return 1;
-}
-
-static void msl_strip_line(int *in_block, const char *line, char *out, size_t cap)
-{
-    size_t i = 0, o = 0, n = strlen(line);
-    while (i < n && o + 1 < cap) {
-        if (msl_advance_block(line, n, out, cap, &i, &o, in_block))
-            continue;
-        if (line[i] == '/' && i + 1 < n && line[i + 1] == '*') {
-            *in_block = 1;
-            i += 2;
-            out[o++] = ' ';
-            continue;
-        }
-        if (line[i] == '/' && i + 1 < n && line[i + 1] == '/') {
-            out[o++] = ' ';
-            break;
-        }
-        if (line[i] == '"' || line[i] == '\'') {
-            msl_copy_literal(line, n, out, cap, &i, &o);
-            continue;
-        }
-        out[o++] = line[i++];
-    }
-    out[o] = '\0';
-}
-
 /* A string literal whose first non-space token opens a SQL statement:
  * '"' [:space:]* (SELECT|INSERT|UPDATE|DELETE|REPLACE|WITH|CREATE|ALTER|
  * DROP|PRAGMA) [:space:] — the exact RE_SQL_LITERAL from the shell gate. */
@@ -138,7 +76,8 @@ static int msl_scan_one(const char *path, const regex_t *re, int *hit)
     while (rc == 0 && !*hit && (n = getline(&raw, &cap, f)) >= 0) {
         if (n > 0 && raw[n - 1] == '\n') raw[--n] = '\0';
         char stripped[MSL_LINE];
-        msl_strip_line(&in_block, raw, stripped, sizeof stripped);
+        lct_strip_comments_keep_literals(&in_block, raw, stripped,
+                                         sizeof stripped);
         if (regexec(re, stripped, 0, NULL, 0) == 0)
             *hit = 1;
     }

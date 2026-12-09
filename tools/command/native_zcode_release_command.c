@@ -37,6 +37,7 @@
  * buffer is memory_cleanse'd after use and is NEVER logged or echoed. */
 
 #include "command/native_command.h"
+#include "command/native_json_input.h"
 #include "command/native_zcode_release_sign.h"
 #include "command/release_pin.h"
 
@@ -729,37 +730,6 @@ static int64_t zr_anchor_tip(const struct json_value *in)
     }
     free(raw);
     return tip;
-}
-
-/* A node_rpc_call body that is an error, not a result: the transport's
- * own {"error":{...}} envelope, the extracted JSON-RPC error value
- * ({"code":int,"message":str}), or a bare string (the RPC handler's
- * error message, e.g. anchor_publish's "Missing file or digest").
- * Returns the best human message (into msg, when non-NULL). */
-static bool zr_rpc_body_error(const struct json_value *v, char *msg,
-                              size_t msg_size)
-{
-    const char *m = NULL;
-    if (v->type == JSON_STR) {
-        m = json_get_str(v);
-    } else if (v->type == JSON_OBJ) {
-        const struct json_value *err = json_get(v, "error");
-        if (err && err->type != JSON_NULL) {
-            const struct json_value *em =
-                err->type == JSON_OBJ ? json_get(err, "message") : NULL;
-            m = (em && em->type == JSON_STR) ? json_get_str(em)
-                                             : "node RPC error";
-        } else {
-            const struct json_value *code = json_get(v, "code");
-            const struct json_value *msg_v = json_get(v, "message");
-            if (code && code->type == JSON_INT && msg_v &&
-                msg_v->type == JSON_STR)
-                m = json_get_str(msg_v);
-        }
-    }
-    if (m && msg)
-        snprintf(msg, msg_size, "%s", m);
-    return m != NULL;
 }
 
 /* Peel the contiguous digest array out of the sorted entries (the tree
@@ -1815,7 +1785,7 @@ static bool zr_anchor_publish_live(struct node_db *ndb, const char *domain,
     struct json_value body;
     bool parsed = json_read(&body, rpc_result, strlen(rpc_result));
     bool error_body = parsed &&
-                      zr_rpc_body_error(&body, rpc_err, rpc_err_size);
+                      zcl_native_rpc_body_error(&body, rpc_err, rpc_err_size);
     if (parsed && body.type == JSON_OBJ && !error_body) {
         bool anchor_recorded = zr_anchor_record_txid(ndb, domain, &body, tip);
         node_db_close(ndb);

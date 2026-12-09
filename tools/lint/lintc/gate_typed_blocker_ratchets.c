@@ -25,6 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* ── check-typed-blocker (Gate #16) ──────────────────────────────────────
  * Port of ./build/bin/z23-lint check-typed-blocker. On 2026-05-21 the live
@@ -253,25 +254,6 @@ static int tb_on_file(const char *path, void *ctx)
     return tb_scan_file(path, ctx);
 }
 
-static int tb_copy_viol(FILE *from, FILE *to)
-{
-    if (fseek(from, 0, SEEK_SET) != 0)
-        return die("z23-lint: fseek failed\n", "");
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, from)) >= 0) {
-        if (fputs("  ", to) < 0
-            || fwrite(line, 1, (size_t)n, to) != (size_t)n) {
-            free(line);
-            return die("z23-lint: write failed\n", "");
-        }
-    }
-    int err = ferror(from);
-    free(line);
-    return err ? die("z23-lint: read failed\n", "") : 0;
-}
-
 static int tb_report(struct tb_acc *a, int nbase, FILE *out)
 {
     if (a->nnew == 0) {
@@ -286,7 +268,7 @@ static int tb_report(struct tb_acc *a, int nbase, FILE *out)
                 "string surface but no typed blocker_set call\n\n",
                 a->nnew) < 0)
         return die("z23-lint: write failed\n", "");
-    int rc = tb_copy_viol(a->viol, out);
+    int rc = lct_copy_viol_indented(a->viol, out);
     if (rc)
         return rc;
     if (fputs("\n"

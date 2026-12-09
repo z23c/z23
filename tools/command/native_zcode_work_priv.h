@@ -4,7 +4,8 @@
  * native_zcode_work_reuse.c, native_zcode_work_reuse_plan.c,
  * native_zcode_work_start.c, native_zcode_work_evidence.c,
  * native_zcode_work_status.c, native_zcode_work_accept.c,
- * native_zcode_work_review.c and native_zcode_work_publish.c).
+ * native_zcode_work_review.c, native_zcode_work_publish.c,
+ * native_zcode_work_run_command.c and native_zcode_work_run_preflight.c).
  * Nothing here is a public API: every symbol is a static-linkage-turned-
  * internal-linkage helper reused across exactly these sibling translation
  * units, never included elsewhere. */

@@ -67,6 +67,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* IFS-split helper shared with gate_supervisor_domain.c. */
 int sd_split_words(const char *s, char *buf, size_t cap,
@@ -408,29 +409,13 @@ static int sdw_snap_restore(void)
     return 0;
 }
 
-static int sdw_apply(const char *const *assigns)
-{
-    for (; *assigns; assigns++) {
-        char buf[4096];
-        if (ovf(snprintf(buf, sizeof buf, "%s", *assigns), sizeof buf))
-            return 2;
-        char *eq = strchr(buf, '=');
-        if (!eq)
-            return die("z23-lint: setenv failed\n", "");
-        *eq = '\0';
-        if (setenv(buf, eq + 1, 1) != 0)
-            return die("z23-lint: setenv failed\n", "");
-    }
-    return 0;
-}
-
 /* cov_case: restore the entry snapshot, apply this case's assignments, run
  * the gate for real, grade only the exit code. */
 static int sdw_cov_case(int want, const char *msg, const char *const *assigns)
 {
     int rc = sdw_snap_restore();
     if (rc == 0)
-        rc = sdw_apply(assigns);
+        rc = lct_apply_env(assigns);
     if (rc)
         return rc;
     static char sink[SDW_SINK];

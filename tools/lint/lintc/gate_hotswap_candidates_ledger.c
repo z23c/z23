@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 #define HL_NUM 32
 #define HL_PATH 4096
@@ -28,30 +29,6 @@
 #define HL_MANIFEST_CAP (1u << 20)
 #define HL_CAPTURE_CAP (1u << 20)
 #define HL_RECIPE_CAP 65536
-
-/* awk '{ buf = buf $0 "\n" }': the whole file, with a newline appended after
- * every record — including a final line that lacks one. Same walk as
- * gate_hotswap_manifests.c's hss_slurp. */
-static int hl_slurp(const char *path, char *buf, size_t cap, size_t *out_n)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return die("z23-lint: cannot open %s\n", path);
-    size_t n = fread(buf, 1, cap - 1, f);
-    int rc = 0;
-    if (ferror(f))
-        rc = die("z23-lint: cannot read %s\n", path);
-    else if (!feof(f))
-        rc = die("z23-lint: manifest too large: %s\n", path);
-    fclose(f);
-    if (rc)
-        return rc;
-    if (n > 0 && buf[n - 1] != '\n')
-        buf[n++] = '\n';
-    buf[n] = '\0';
-    *out_n = n;
-    return 0;
-}
 
 /* Paren-depth scan of one invocation body starting just past tok's open
  * paren: copies the raw argument text into spec and reports the index one
@@ -390,7 +367,7 @@ static int hl_denied_advice(const char *tool, FILE *out, int *fail,
 {
     static char buf[HL_MANIFEST_CAP];
     size_t n = 0;
-    if (hl_slurp(k_hl_denied_def, buf, sizeof buf, &n))
+    if (lct_slurp_nl(k_hl_denied_def, buf, sizeof buf, &n))
         return 2;
     static char leaves[HL_MAX_LEAVES][HL_PATH];
     int nl = 0;

@@ -57,6 +57,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_lint_gate_wiring_priv.h"
 
 enum { LGW_BUF = 1 << 20, LGW_LINE = 8192 };
@@ -231,17 +232,6 @@ static int lgw_append(char *out, size_t cap, size_t *used, const char *s)
     *used += n;
     return 0;
 }
-int lgw_appendf_pub(char *out, size_t cap, size_t *used, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int k = vsnprintf(out + *used, cap - *used, fmt, ap);
-    va_end(ap);
-    if (ovf(k, cap - *used))
-        return 2;
-    *used += (size_t)k;
-    return 0;
-}
 
 /* A gate z23-lint owns (gates.def LINT_CMD_PLAIN/PAIR) has its command
  * natively; the driver falls back to z23-lint for it, so no table line is
@@ -268,7 +258,7 @@ static int lgw_check_a(const struct sr_set *listed, const struct sr_set *table,
     for (int i = 0; i < listed->count; i++) {
         if (lgw_has_command(table, listed->n[i]))
             continue;
-        if (lgw_appendf_pub(out, cap, used, "    %s\n", listed->n[i]))
+        if (lct_appendf_ovf(out, cap, used, "    %s\n", listed->n[i]))
             return 2;
     }
     return lgw_append(out, cap, used,
@@ -298,7 +288,7 @@ static int lgw_check_b(const struct sr_set *listed, const struct sr_set *table,
     for (int i = 0; i < table->count; i++) {
         if (sr_has(listed, table->n[i]))
             continue;
-        if (lgw_appendf_pub(out, cap, used, "    %s\n", table->n[i]))
+        if (lct_appendf_ovf(out, cap, used, "    %s\n", table->n[i]))
             return 2;
     }
     return lgw_append(out, cap, used,
@@ -317,17 +307,17 @@ static int lgw_check_f(const struct sr_set *listed, const struct sr_set *doc,
     if (!any)
         return 0;
     *fail = 1;
-    if (lgw_appendf_pub(out, cap, used,
+    if (lct_appendf_ovf(out, cap, used,
                     "FAIL: gate(s) in LINT_GATES/LINT_FAST_GATES missing from %s:\n",
                     doc_path))
         return 2;
     for (int i = 0; i < listed->count; i++) {
         if (sr_has(doc, listed->n[i]))
             continue;
-        if (lgw_appendf_pub(out, cap, used, "    %s\n", listed->n[i]))
+        if (lct_appendf_ovf(out, cap, used, "    %s\n", listed->n[i]))
             return 2;
     }
-    return lgw_appendf_pub(out, cap, used,
+    return lct_appendf_ovf(out, cap, used,
                       "\n  Adding a lint gate is a THREE-file operation. You wired the Makefile\n"
                       "  and gate_commands.def; add the gate name to the <!-- LINT-GATES-BEGIN/END -->\n"
                       "  block in %s too.\n", doc_path);
@@ -342,17 +332,17 @@ static int lgw_check_g(const struct sr_set *listed, const struct sr_set *doc,
     if (!any)
         return 0;
     *fail = 1;
-    if (lgw_appendf_pub(out, cap, used,
+    if (lct_appendf_ovf(out, cap, used,
                     "FAIL: gate(s) documented in %s but NOT in Makefile LINT_GATES/LINT_FAST_GATES:\n",
                     doc_path))
         return 2;
     for (int i = 0; i < doc->count; i++) {
         if (sr_has(listed, doc->n[i]))
             continue;
-        if (lgw_appendf_pub(out, cap, used, "    %s\n", doc->n[i]))
+        if (lct_appendf_ovf(out, cap, used, "    %s\n", doc->n[i]))
             return 2;
     }
-    return lgw_appendf_pub(out, cap, used,
+    return lct_appendf_ovf(out, cap, used,
                       "\n  %s documents a gate the Makefile does not list. Either add it to\n"
                       "  LINT_GATES (or LINT_FAST_GATES), or remove it from the doc block.\n",
                       doc_path);
@@ -392,14 +382,14 @@ static int lgw_check_c(const char *makefile, const struct sr_set *listed,
     if (!any)
         return 0;
     *fail = 1;
-    if (lgw_appendf_pub(out, cap, used,
+    if (lct_appendf_ovf(out, cap, used,
                     "FAIL: listed gate(s) with no 'check-...:' target in %s:\n", makefile))
         return 2;
     for (int i = 0; i < listed->count; i++) {
         int r = lgw_makefile_has_target(makefile, listed->n[i]);
         if (r < 0)
             return r;
-        if (!r && lgw_appendf_pub(out, cap, used, "    %s\n", listed->n[i]))
+        if (!r && lct_appendf_ovf(out, cap, used, "    %s\n", listed->n[i]))
             return 2;
     }
     return lgw_append(out, cap, used,
@@ -431,7 +421,7 @@ static int lgw_check_one_command(const char *root, const char *gate, const char 
         if (stat(path, &st) == 0)
             continue;
         *fail = 1;
-        if (lgw_appendf_pub(out, cap, used, "    %s -> %s\n", gate, rel))
+        if (lct_appendf_ovf(out, cap, used, "    %s -> %s\n", gate, rel))
             return 2;
     }
     return 0;
@@ -458,7 +448,7 @@ static int lgw_check_d(const char *root, const char *driver, const struct sr_set
     if (lgw_append(out, cap, used,
                    "FAIL: gate_command() entries naming a script that does not exist:\n"))
         return 2;
-    if (lgw_appendf_pub(out, cap, used, "%s", body))
+    if (lct_appendf_ovf(out, cap, used, "%s", body))
         return 2;
     return lgw_append(out, cap, used,
                       "\n  The case table is a string table — nothing type-checks these paths.\n"
@@ -541,7 +531,7 @@ static int lgw_scan_family_files(const char *lintc_dir, long ceiling, char *over
         if (rc)
             break;
         if (lines > ceiling)
-            rc = lgw_appendf_pub(over, cap, used, "    %s has %ld lines (ceiling %ld)\n",
+            rc = lct_appendf_ovf(over, cap, used, "    %s has %ld lines (ceiling %ld)\n",
                                  path, lines, ceiling);
     }
     closedir(d);
@@ -563,7 +553,7 @@ static int lgw_check_e(const char *root, char *out, size_t cap, size_t *used, in
     int rc = lgw_read_ceiling(lintc_h, &ceiling);
     if (rc == -2) {
         *fail = 1;
-        return lgw_appendf_pub(out, cap, used,
+        return lct_appendf_ovf(out, cap, used,
                            "FAIL: %s does not define LINT_FAMILY_CEILING.\n"
                            "      The family-file line budget exists exactly once, in that header;\n"
                            "      a tree where it cannot be read is a tree whose budget cannot be\n"
@@ -579,10 +569,10 @@ static int lgw_check_e(const char *root, char *out, size_t cap, size_t *used, in
     if (oused == 0)
         return 0;
     *fail = 1;
-    if (lgw_appendf_pub(out, cap, used,
+    if (lct_appendf_ovf(out, cap, used,
                     "FAIL: lint-runtime family file(s) over the %ld-line ceiling:\n", ceiling))
         return 2;
-    if (lgw_appendf_pub(out, cap, used, "%s", over))
+    if (lct_appendf_ovf(out, cap, used, "%s", over))
         return 2;
     return lgw_append(out, cap, used,
                       "\n  'z23-lint --families' prints every family's headroom. Split the\n"
@@ -628,7 +618,7 @@ static int lgw_check_dup(const char *driver, char *out, size_t cap,
     int n = l.n;
     if (n == 0) {
         *fail = 1;
-        return lgw_appendf_pub(out, cap, used,
+        return lct_appendf_ovf(out, cap, used,
                            "FAIL: '%s' holds no LINT_ROW lines.\n"
                            "      The duplicate-label check cannot prove the command table is\n"
                            "      shadow-free; restore the table.\n", driver);
@@ -638,7 +628,7 @@ static int lgw_check_dup(const char *driver, char *out, size_t cap,
         if (strcmp(labels[i - 1], labels[i]) != 0)
             continue;
         *fail = 1;
-        if (lgw_appendf_pub(out, cap, used,
+        if (lct_appendf_ovf(out, cap, used,
                         "FAIL: gate_commands.def row name '%s' appears twice — the first row\n"
                         "      wins, so the other is dead shadowing. Delete the stale row.\n",
                         labels[i]))
@@ -677,7 +667,7 @@ static int lgw_files_token(const struct lgw_files_ctx *c, const char *gate,
     if (stat(path, &st) == 0)
         return 0;
     *(c->fail) = 1;
-    return lgw_appendf_pub(c->out, c->cap, c->used,
+    return lct_appendf_ovf(c->out, c->cap, c->used,
                     "FAIL: LINT_ROW_FILES marker for '%s' names source '%s' that does not\n"
                     "      exist under the scanned root. The narrow pass diffs the gate's own\n"
                     "      sources; a path that is not there can never match. Fix the marker.\n",
@@ -689,7 +679,7 @@ static int lgw_files_row_visit(void *ctx, const char *name, const char *files)
     struct lgw_files_ctx *c = ctx;
     if (!sr_has(c->listed, name)) {
         *(c->fail) = 1;
-        return lgw_appendf_pub(c->out, c->cap, c->used,
+        return lct_appendf_ovf(c->out, c->cap, c->used,
                         "FAIL: LINT_ROW_FILES marker names gate '%s', which no\n"
                         "      LINT_GATES/LINT_FAST_GATES list runs. A per-file marker for a gate\n"
                         "      that never runs is dead wiring; remove the marker row.\n",
@@ -697,7 +687,7 @@ static int lgw_files_row_visit(void *ctx, const char *name, const char *files)
     }
     if (files[0] == '\0') {
         *(c->fail) = 1;
-        return lgw_appendf_pub(c->out, c->cap, c->used,
+        return lct_appendf_ovf(c->out, c->cap, c->used,
                         "FAIL: LINT_ROW_FILES marker for '%s' names no sources. The narrow\n"
                         "      pass cannot prove the gate's own code matches the base; remove\n"
                         "      the marker or name what it reads.\n",
@@ -736,7 +726,7 @@ static int lgw_check_files(const char *root, const char *driver,
             if (strcmp(labels[i - 1], labels[i]) != 0)
                 continue;
             *fail = 1;
-            rc = lgw_appendf_pub(out, cap, used,
+            rc = lct_appendf_ovf(out, cap, used,
                             "FAIL: LINT_ROW_FILES marker '%s' appears twice — the first row\n"
                             "      wins, so the other is dead shadowing. Delete the stale marker.\n",
                             labels[i]) ? 2 : 0;

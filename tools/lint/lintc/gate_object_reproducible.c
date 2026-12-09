@@ -653,7 +653,7 @@ static bool or_copy_payload(const struct or_ctx *x, const char *root)
     return true;
 }
 
-static bool or_absolute(const char *in, char *out, size_t cap)
+bool or_absolute(const char *in, char *out, size_t cap)
 {
     char cwd[OR_PATH];
     if (in[0] == '/')

@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_windows_acceptance_guard_priv.h"
 
 static const char k_wag_gate[] = "check-windows-acceptance-guard";
@@ -146,74 +147,6 @@ int wag_catalog_sources(const char *path, struct wag_paths *out)
  * outline out-params) whether the file defines main() outside the
  * required guard idiom. */
 
-/* Copies one "..." or '...' literal body VERBATIM (escapes included), from
- * line[*i] (the opening quote) through its close or end of line. */
-static void wag_copy_literal(const char *line, size_t n, char *out,
-                             size_t cap, size_t *i, size_t *o)
-{
-    char q = line[*i];
-    out[(*o)++] = line[(*i)++];
-    while (*i < n && *o + 1 < cap) {
-        if (line[*i] == '\\' && *i + 1 < n && *o + 2 < cap) {
-            out[(*o)++] = line[*i];
-            out[(*o)++] = line[*i + 1];
-            *i += 2;
-            continue;
-        }
-        out[(*o)++] = line[*i];
-        if (line[*i] == q) { (*i)++; break; }
-        (*i)++;
-    }
-}
-
-/* Advances one step of an already-open block comment, blanking it; clears
- * *in_block on its closing "*" "/" pair. Returns 1 (handled — caller must
- * `continue`) whenever a block comment was open on entry, 0 otherwise. */
-static int wag_advance_block(const char *line, size_t n, char *out,
-                             size_t cap, size_t *i, size_t *o, int *in_block)
-{
-    if (!*in_block)
-        return 0;
-    if (line[*i] == '*' && *i + 1 < n && line[*i + 1] == '/') {
-        *in_block = 0;
-        *i += 2;
-        if (*o + 1 < cap) out[(*o)++] = ' ';
-    } else {
-        (*i)++;
-    }
-    return 1;
-}
-
-static void wag_strip_line(int *in_block, const char *line, char *out, size_t cap)
-{
-    size_t i = 0, o = 0, n = strlen(line);
-    while (i < n && o + 1 < cap) {
-        if (wag_advance_block(line, n, out, cap, &i, &o, in_block))
-            continue;
-        if (line[i] == '/' && i + 1 < n && line[i + 1] == '*') {
-            *in_block = 1; i += 2; out[o++] = ' '; continue;
-        }
-        if (line[i] == '/' && i + 1 < n && line[i + 1] == '/') {
-            out[o++] = ' '; break;
-        }
-        if (line[i] == '"' || line[i] == '\'') {
-            wag_copy_literal(line, n, out, cap, &i, &o);
-            continue;
-        }
-        out[o++] = line[i++];
-    }
-    out[o] = '\0';
-}
-
-static void wag_trim(char *s)
-{
-    char *p = s;
-    while (isspace((unsigned char)*p)) p++;
-    if (p != s) memmove(s, p, strlen(p) + 1);
-    size_t n = strlen(s);
-    while (n && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
-}
-
 struct wag_marks {
     char first[512], last[512];
     long firstln, lastln, mainln, elsln, tbln, endifln;
@@ -226,10 +159,10 @@ static void wag_note_marks(struct wag_marks *m, const char *s, long nr,
                            const regex_t *main_re, const regex_t *td_re)
 {
     if (m->firstln == 0) {
-        snprintf(m->first, sizeof m->first, "%s", s);
+        snprintf(m->first, sizeof m->first, "%.*s", (int)(sizeof m->first - 1), s);
         m->firstln = nr;
     }
-    snprintf(m->last, sizeof m->last, "%s", s);
+    snprintf(m->last, sizeof m->last, "%.*s", (int)(sizeof m->last - 1), s);
     m->lastln = nr;
     if (m->mainln == 0 && wag_is_main(main_re, s)) m->mainln = nr;
     if (m->elsln == 0 && strncmp(s, "#else", 5) == 0) m->elsln = nr;
@@ -252,8 +185,9 @@ static int wag_scan_marks(const char *path, const regex_t *main_re,
         nr++;
         if (n > 0 && raw[n - 1] == '\n') raw[--n] = '\0';
         char stripped[WAG_LINE];
-        wag_strip_line(&in_block, raw, stripped, sizeof stripped);
-        wag_trim(stripped);
+        lct_strip_comments_keep_literals(&in_block, raw, stripped,
+                                         sizeof stripped);
+        lct_trim_inplace(stripped);
         if (stripped[0] == '\0') continue;
         wag_note_marks(m, stripped, nr, main_re, td_re);
     }

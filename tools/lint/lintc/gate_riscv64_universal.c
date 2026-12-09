@@ -477,14 +477,6 @@ static int ru_build(const struct ru_cfg *cfg, const char *out)
 
 /* ---- --twice: the reproducibility check ----------------------------------- */
 
-static bool ru_abs(const char *in, char *out, size_t cap)
-{
-    char cwd[OR_PATH];
-    if (in[0] == '/')
-        return snprintf(out, cap, "%s", in) < (int)cap;
-    return getcwd(cwd, sizeof cwd) && or_join(out, cap, cwd, in);
-}
-
 /* Name the first differing line of two MANIFEST texts. */
 static void ru_report_diff(const unsigned char *a, size_t la,
                            const unsigned char *b, size_t lb)
@@ -574,7 +566,7 @@ static int ru_twice(const struct ru_cfg *cfg)
         (void)ru_refuse("IO_ERROR", "cannot create the temp area");
         return RU_FAILED;
     }
-    if (ru_abs(tmpl, base, sizeof base)) {
+    if (or_absolute(tmpl, base, sizeof base)) {
         root = base;
         st = ru_twice_in(cfg, base);
     } else {
@@ -658,8 +650,8 @@ int riscv64_universal_run(int argc, char **argv)
                "this is a skip, not a PASS\n", cfg.unsupported);
         return OR_OK;
     }
-    if (!ru_abs(cfg.tree, tree, sizeof tree)
-        || (!cfg.twice && !ru_abs(cfg.out, out, sizeof out))) {
+    if (!or_absolute(cfg.tree, tree, sizeof tree)
+        || (!cfg.twice && !or_absolute(cfg.out, out, sizeof out))) {
         (void)ru_refuse("PATH_TOO_LONG", "a path does not fit");
         return OR_REFUSED;
     }

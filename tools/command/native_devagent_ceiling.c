@@ -66,6 +66,7 @@
  */
 
 #include "command/native_command.h"
+#include "command/native_devagent.h"
 
 #include "json/json.h"
 #include "util/spawn.h"
@@ -81,21 +82,6 @@
 #define DVL_LINE_CAP (DVL_OUT_CAP + 128)
 #define DVL_TIMEOUT_MS 30000
 #define DVL_MAX_FILES 4096
-
-static void dvl_join_argv(const char *const argv[], char *line, size_t cap)
-{
-    size_t used = 0;
-    if (cap == 0)
-        return;
-    line[0] = '\0';
-    for (size_t i = 0; argv[i]; i++) {
-        int w = snprintf(line + used, cap - used, "%s%s",
-                         used == 0 ? "" : " ", argv[i]);
-        if (w < 0 || (size_t)w >= cap - used)
-            return;
-        used += (size_t)w;
-    }
-}
 
 /* Run one git command through the only allowed process rail. `line` always
  * receives the joined argv, so a failure names exactly what to rerun.
@@ -122,7 +108,7 @@ static int dvl_git(const char *dir, const char *const args[], char *out,
     }
     argv[n] = NULL;
 
-    dvl_join_argv(argv, line, linecap);
+    zcl_devagent_join_argv(argv, line, linecap);
     out[0] = '\0';
     return zcl_spawn_capture(argv, out, cap, DVL_TIMEOUT_MS);
 }

@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include "gate_promotion_receipt_chain_priv.h"
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum { PRS_BUF = 16384, PRS_GRACE_MS = 300 };
 
@@ -189,16 +190,6 @@ static pid_t prs_fork(const struct prs_fx *fx, const struct prs_case *c, const c
     _exit(prc_gate(&cfg));
 }
 
-static int prs_slurp(const char *path, char *buf, size_t cap)
-{
-    FILE *f = fopen(path, "r");
-    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
-    if (f)
-        fclose(f);
-    buf[n] = '\0';
-    return f ? 0 : -1;
-}
-
 static int prs_judge(const struct prs_case *c, int st, const char *out)
 {
     char what[PRS_BUF + 256];
@@ -218,7 +209,7 @@ static int prs_case(const struct prs_fx *fx, const struct prs_case *c)
     if (prs_prepare(fx, c) != 0)
         return prs_fail("cannot prepare the fixture root");
     pid_t pid = prs_fork(fx, c, "", 0, NULL);
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || prs_slurp(fx->out, out, sizeof out) != 0)
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || lct_slurp_quiet(fx->out, out, sizeof out) != 0)
         return prs_fail("the gate child did not finish");
     return prs_judge(c, st, out);
 }
@@ -245,7 +236,7 @@ static int prs_good_cases(const struct prs_fx *fx)
         if (prs_case(fx, &cases[i]))
             return 1;
     }
-    if (prs_slurp(fx->calls, calls, sizeof calls) != 0 || !strstr(calls, "/nonexistent/no-private-key-here"))
+    if (lct_slurp_quiet(fx->calls, calls, sizeof calls) != 0 || !strstr(calls, "/nonexistent/no-private-key-here"))
         return prs_fail("verify must run with the private key pointed at a missing path");
     return 0;
 }

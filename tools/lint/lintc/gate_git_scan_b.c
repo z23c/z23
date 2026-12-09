@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 
 static int rap_git_cmd(const char *root, const char *rest, char *out, size_t cap,
@@ -758,28 +759,6 @@ static const char *const k_sus_dirs[] = {
     "core", "engine", "contexts", "cognition", "platform", "tools"
 };
 
-static int sus_split_ws(const char *s, char out[][RS_PATH], int max, int *n)
-{
-    *n = 0;
-    while (*s) {
-        while (*s && isspace((unsigned char)*s))
-            s++;
-        if (!*s)
-            break;
-        const char *e = s;
-        while (*e && !isspace((unsigned char)*e))
-            e++;
-        size_t len = (size_t)(e - s);
-        if (*n >= max || len >= RS_PATH)
-            return die("z23-lint: derived buffer overflow\n", "");
-        memcpy(out[*n], s, len);
-        out[*n][len] = '\0';
-        (*n)++;
-        s = e;
-    }
-    return 0;
-}
-
 static int sus_has_seg(const char *path, const char *seg)
 {
     /* Reproduce the original's find "-not -path" clause exactly: a literal
@@ -888,7 +867,7 @@ static int sus_collect_dirs(char exist[][RS_PATH], int *ne, const char **envp)
     int nd = 0, rc = 0;
     const char *env = getenv("ZCL_STRAY_SCAN_DIRS_FOR_TEST");
     if (env && env[0])
-        rc = sus_split_ws(env, scan, SUS_DIRS, &nd);
+        rc = lct_split_ws(env, scan, SUS_DIRS, &nd);
     else {
         for (size_t i = 0; i < sizeof k_sus_dirs / sizeof k_sus_dirs[0]; i++) {
             size_t n = strlen(k_sus_dirs[i]);

@@ -9,6 +9,7 @@
 #define GATE_PACKAGE_CAPABILITIES_PRIV_H
 #include <stdio.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum {
     PC_PATHLEN = 192, PC_NAMELEN = 128, PC_DIRLEN = 160,
@@ -55,7 +56,6 @@ struct pc_pathcaps *pc_modtable_find(struct pc_modtable *t, const char *path);
 
 /* ── gate_package_capabilities.c ─────────────────────────────────────────── */
 int pc_check_root(const char *root, FILE *out);
-int pc_append(char *out, size_t cap, size_t *used, const char *fmt, ...);
 void pc_render(const struct sr_set *s, char *out, size_t cap, int json_style);
 
 #endif

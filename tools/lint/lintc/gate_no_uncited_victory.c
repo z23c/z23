@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 enum { NI_PATH = 512, NUV_DOC = 65536, NUV_HIT = 16, NUV_HLEN = 64 };
 static const char k_nuv_cite[] =
     "uptime-ledger|slo-summary:|verdict=pass|wall_clock_seconds|"
@@ -43,22 +44,6 @@ static int ni_row_cmp(const void *a, const void *b)
 { return strcmp(a, b); }
 static const char *ni_base(const char *p)
 { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
-static int ni_quiet(int (*fn)(void), int *code)
-{
-    FILE *t = lintc_tmpfile();
-    if (!t) return die("z23-lint: tmpfile failed\n", "");
-    fflush(stdout); fflush(stderr);
-    int fd = fileno(t);
-    int ou = dup(STDOUT_FILENO), eu = dup(STDERR_FILENO);
-    if (ou < 0 || eu < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
-        return die("z23-lint: dup2 failed\n", "");
-    *code = fn();
-    fflush(stdout); fflush(stderr);
-    if (dup2(ou, STDOUT_FILENO) < 0 || dup2(eu, STDERR_FILENO) < 0)
-        return die("z23-lint: dup2 failed\n", "");
-    close(ou); close(eu); fclose(t);
-    return 0;
-}
 static int nuv_find(const char *fold, size_t from, size_t n, const char *pat,
                     size_t plen, size_t *at)
 {
@@ -261,7 +246,7 @@ static int nuv_st_case(const char *root, const char *name, const char *body, int
     if (ovf(snprintf(g_nuv_path, sizeof g_nuv_path, "%s/%s", root, name), sizeof g_nuv_path))
         return 2;
     if (body && (rc = csr_write(g_nuv_path, body)) != 0) return rc;
-    rc = ni_quiet(nuv_scan_g, &got);
+    rc = lct_quiet_run(nuv_scan_g, &got);
     if (rc) return rc;
     if (got != want) {
         fprintf(stderr, "  FAIL: %s expected rc=%d got rc=%d\n", name, want, got);

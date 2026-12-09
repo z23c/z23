@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_build_config_priv.h"
 
 
@@ -862,26 +863,6 @@ int aae_fail(const char *msg)
     return 1;
 }
 
-static char *aae_trim(char *s)
-{
-    while (*s && isspace((unsigned char)*s))
-        s++;
-    size_t n = strlen(s);
-    while (n && isspace((unsigned char)s[n - 1]))
-        s[--n] = '\0';
-    return s;
-}
-
-static int aae_continued(const char *line)
-{
-    const char *p = line + strlen(line);
-    while (p > line && (p[-1] == '\n' || p[-1] == '\r'))
-        p--;
-    while (p > line && isspace((unsigned char)p[-1]))
-        p--;
-    return p > line && p[-1] == '\\';
-}
-
 static int aae_is_override(const char *line, const char *name, const char **rest)
 {
     static const char ov[] = "override";
@@ -923,15 +904,6 @@ static int aae_append(char *value, size_t cap, const char *tok)
     return 0;
 }
 
-static void aae_strip_eol(char *line, ssize_t n)
-{
-    if (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
-        line[n - 1] = '\0';
-        if (n > 1 && line[n - 2] == '\r')
-            line[n - 2] = '\0';
-    }
-}
-
 static void aae_strip_continuation(const char *body)
 {
     size_t L = strlen((char *)body);
@@ -959,11 +931,11 @@ static int aae_read_var(const char *path, const char *name, char *value,
                 continue;
             active = 1;
         }
-        int cont = aae_continued(body);
-        aae_strip_eol(line, n);
+        int cont = lct_continued(body);
+        lct_strip_eol(line, n);
         if (cont)
             aae_strip_continuation(body);
-        char *tok = aae_trim((char *)body);
+        char *tok = lct_trim_span((char *)body);
         if (aae_append(value, cap, tok)) {
             rc = 2;
             break;
@@ -1043,34 +1015,6 @@ static int aae_require(const char *path, const char *needle)
                      needle), sizeof msg))
         return 2;
     return aae_fail(msg);
-}
-
-int aae_copy(const char *src, const char *dst)
-{
-    FILE *in = fopen(src, "r");
-    if (!in)
-        return die("z23-lint: cannot open %s\n", src);
-    FILE *out = fopen(dst, "w");
-    if (!out) {
-        fclose(in);
-        return die("z23-lint: cannot open %s\n", dst);
-    }
-    char buf[8192];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
-        if (fwrite(buf, 1, n, out) != n) {
-            rc = die("z23-lint: write failed\n", "");
-            break;
-        }
-    }
-    if (rc == 0 && ferror(in))
-        rc = die("z23-lint: read failed: %s\n", src);
-    if (fclose(out) != 0 && rc == 0)
-        rc = die("z23-lint: fclose failed: %s\n", dst);
-    if (fclose(in) != 0 && rc == 0)
-        rc = die("z23-lint: fclose failed: %s\n", src);
-    return rc;
 }
 
 static int aae_put_hit(FILE *out, const char *line, const char *hit,

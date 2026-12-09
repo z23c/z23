@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_build_config_priv.h"
 
 static const char k_trs_ok[] =
@@ -324,7 +325,7 @@ static int aae_prepare(char *tmp, size_t tmpsz, const char *mk, char *copy,
         return die("z23-lint: mkdir failed: %s\n", td);
     if (ovf(snprintf(copy, copysz, "%s/Makefile", tmp), copysz)
         || ovf(snprintf(nextp, nextpsz, "%s/Makefile.next", tmp), nextpsz)
-        || aae_copy(mk, copy)) {
+        || lct_copy_file(mk, copy)) {
         (void)rap_rm_rf(tmp);
         return 2;
     }

@@ -125,6 +125,7 @@ static const char *const k_fast_hcs[] = {
     "tools/lint/lintc/lint_narrow_hook.h",
     "tools/lint/lintc/gate_hex_codec_single.c",
     "tools/lint/lintc/gate_hex_codec_single_selftest.c",
+    "tools/lint/lintc/lintc_text.c",
     NULL
 };
 static const char *const k_fast_ssr[] = {

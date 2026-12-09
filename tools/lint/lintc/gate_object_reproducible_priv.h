@@ -141,6 +141,7 @@ const char *or_cross_unit(int i);
 bool or_add_incs(struct or_cmd *c);
 bool or_add_words(struct or_cmd *c, const struct or_cfg *cfg, const char *words,
                   const char *root, bool prefix_map);
+bool or_absolute(const char *in, char *out, size_t cap);
 bool or_run_compiler(const struct or_cmd *c, char *diag, int *timeout_ms);
 void or_append_cause(char *diag, size_t n,
                      const struct zcl_spawn_binary_observation *ob, int budget);

@@ -847,4 +847,8 @@ int zcl_devagent_run_group(const char *root, const char *selector,
 
 const char *zcl_devagent_state_lock_observe(const char *sub, const char *file);
 const char *zcl_devagent_receive_resident_observe(const char *path, char *receiver, size_t receiver_cap, char *workspace, size_t workspace_cap);
+
+/* Join a NULL-terminated argv into one space-separated diagnostic line,
+ * bounded by cap bytes. Truncation is acceptable: diagnostic only. */
+void zcl_devagent_join_argv(const char *const argv[], char *line, size_t cap);
 #endif /* ZCL_NATIVE_DEVAGENT_H */

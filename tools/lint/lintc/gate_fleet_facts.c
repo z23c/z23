@@ -235,32 +235,21 @@ static int ff_term_shape_ok(const char *name)
     return 1;
 }
 
-static int ff_append(char *out, size_t cap, size_t *used, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int k = vsnprintf(out + *used, cap - *used, fmt, ap);
-    va_end(ap);
-    if (ovf(k, cap - *used)) return 2;
-    *used += (size_t)k;
-    return 0;
-}
-
 static int ff_check_one_term(const char *name, const char *root, char *out,
                              size_t cap, size_t *used)
 {
     if (!ff_term_shape_ok(name))
-        return ff_append(out, cap, used,
+        return lct_appendf_ovf(out, cap, used,
                          "  term '%s' is not a lowercase-rooted token or path\n", name);
     if (strlen(name) > FF_TOKMAX
-        && ff_append(out, cap, used, "  term '%s' is longer than %d bytes\n",
+        && lct_appendf_ovf(out, cap, used, "  term '%s' is longer than %d bytes\n",
                      name, FF_TOKMAX))
         return 2;
     if (!strchr(name, '/')) return 0;
     int t = ff_tracked(root, name);
     if (t < 0) return die("z23-lint: cannot probe tracked state under %s\n", root);
     if (!t)
-        return ff_append(out, cap, used,
+        return lct_appendf_ovf(out, cap, used,
                          "  term '%s' looks like a path but is not tracked\n", name);
     return 0;
 }
@@ -287,7 +276,7 @@ static int ff_check_fact_tokens(const struct ff_row *r, const struct ff_strset *
     const char *tok[2] = { r->f[0], r->f[2] };
     for (int i = 0; i < 2; i++) {
         if (ff_set_has(terms, tok[i]) || ff_is_hex64(tok[i])) continue;
-        if (ff_append(out, cap, used,
+        if (lct_appendf_ovf(out, cap, used,
                      "  '%s' is neither a declared term nor a canonical root\n", tok[i]))
             return 2;
     }
@@ -298,11 +287,11 @@ static int ff_check_fact_vocab(const struct ff_row *r, const struct ff_strset *r
                                size_t *used)
 {
     if (!ff_set_has(rels, r->f[1])
-        && ff_append(out, cap, used, "  %s: relation '%s' is not declared\n",
+        && lct_appendf_ovf(out, cap, used, "  %s: relation '%s' is not declared\n",
                      r->f[0], r->f[1]))
         return 2;
     if (!ff_set_has(ctxs, r->f[3])
-        && ff_append(out, cap, used, "  %s: context '%s' is not declared\n",
+        && lct_appendf_ovf(out, cap, used, "  %s: context '%s' is not declared\n",
                      r->f[0], r->f[3]))
         return 2;
     return 0;
@@ -312,7 +301,7 @@ static int ff_check_fact_confidence_why(const struct ff_row *r, char *out,
 {
     const char *conf = r->f[4], *why = r->f[5];
     if (strcmp(conf, "DOCTRINE") != 0 && strcmp(conf, "OBSERVED") != 0
-        && ff_append(out, cap, used,
+        && lct_appendf_ovf(out, cap, used,
                      "  %s %s %s: confidence '%s' is not DOCTRINE or OBSERVED\n",
                      r->f[0], r->f[1], r->f[2], conf))
         return 2;
@@ -320,9 +309,9 @@ static int ff_check_fact_confidence_why(const struct ff_row *r, char *out,
     for (const char *p = why; *p; p++)
         if (!isspace((unsigned char)*p)) { blank = 0; break; }
     if (blank)
-        return ff_append(out, cap, used, "  %s %s %s: empty why\n", r->f[0], r->f[1], r->f[2]);
+        return lct_appendf_ovf(out, cap, used, "  %s %s %s: empty why\n", r->f[0], r->f[1], r->f[2]);
     if (strlen(why) > FF_WHYMAX)
-        return ff_append(out, cap, used, "  %s %s %s: why is longer than %d bytes\n",
+        return lct_appendf_ovf(out, cap, used, "  %s %s %s: why is longer than %d bytes\n",
                          r->f[0], r->f[1], r->f[2], FF_WHYMAX);
     return 0;
 }
@@ -335,7 +324,7 @@ static int ff_check_one_fact(const struct ff_row *r, const struct ff_strset *ter
         || ff_check_fact_confidence_why(r, out, cap, used))
         return 2;
     if (strcmp(r->f[1], "lives_at") == 0 && !strchr(r->f[2], '/')
-        && ff_append(out, cap, used, "  %s lives_at '%s', which is not a path\n",
+        && lct_appendf_ovf(out, cap, used, "  %s lives_at '%s', which is not a path\n",
                      r->f[0], r->f[2]))
         return 2;
     return 0;
@@ -382,7 +371,7 @@ static int ff_check_unused_terms(const struct ff_row *rows, int n,
     }
     for (int i = 0; i < terms->n; i++)
         if (!ff_set_has(&used_set, terms->v[i])
-            && ff_append(out, cap, used, "  term '%s' is declared but no row uses it\n",
+            && lct_appendf_ovf(out, cap, used, "  term '%s' is declared but no row uses it\n",
                          terms->v[i]))
             return 2;
     return 0;
@@ -424,14 +413,14 @@ static int ff_emit_doc(const struct ff_row *rows, int n, char *out, size_t cap)
     }
     qsort(dr, (size_t)dn, sizeof dr[0], ff_docrow_cmp);
     size_t used = 0;
-    if (ff_append(out, cap, &used, "%s\n\n| Executor | Relation | Object | Why |\n"
+    if (lct_appendf_ovf(out, cap, &used, "%s\n\n| Executor | Relation | Object | Why |\n"
                  "| --- | --- | --- | --- |\n", k_ff_begin))
         return 2;
     for (int i = 0; i < dn; i++)
-        if (ff_append(out, cap, &used, "| %s | %s | %s | %s |\n", dr[i].subj, dr[i].rel,
+        if (lct_appendf_ovf(out, cap, &used, "| %s | %s | %s | %s |\n", dr[i].subj, dr[i].rel,
                      dr[i].obj, dr[i].why))
             return 2;
-    return ff_append(out, cap, &used, "\n%s\n", k_ff_end);
+    return lct_appendf_ovf(out, cap, &used, "\n%s\n", k_ff_end);
 }
 
 static int ff_slurp_all(const char *path, char *out, size_t cap)
@@ -464,11 +453,11 @@ static int ff_merge_doc(const char *doctext, const char *block, char *out,
         line[n] = '\0';
         if (!skip && strstr(line, k_ff_begin)) {
             skip = 1; *matched = 1;
-            if (ff_append(out, cap, &used, "%s", block)) return 2;
+            if (lct_appendf_ovf(out, cap, &used, "%s", block)) return 2;
         } else if (skip && strstr(line, k_ff_end)) {
             skip = 0;
         } else if (!skip) {
-            if (ff_append(out, cap, &used, "%s\n", line)) return 2;
+            if (lct_appendf_ovf(out, cap, &used, "%s\n", line)) return 2;
         }
         if (!nl) break;
         p = nl + 1;
@@ -520,7 +509,7 @@ static int ff_scan_malformed(const struct ff_row *rows, int n, char *out,
 {
     for (int i = 0; i < n; i++)
         if (strcmp(rows[i].tag, "MALFORMED") == 0)
-            return ff_append(out, cap, used,
+            return lct_appendf_ovf(out, cap, used,
                              "  a row does not carry the right number of strings\n");
     return 0;
 }
@@ -561,7 +550,7 @@ static int ff_scan_doc_block(const struct ff_row *rows, int n, const char *doc_p
 {
     static char docbuf[FF_DOCBUF], block[FF_BLOCKBUF];
     if (ff_slurp_all(doc_path, docbuf, sizeof docbuf))
-        return ff_append(out, cap, used,
+        return lct_appendf_ovf(out, cap, used,
                          "  %s is missing, so the routing block cannot be checked\n",
                          k_ff_doc_rel);
     if (ff_emit_doc(rows, n, block, sizeof block)) return 2;
@@ -577,7 +566,7 @@ static int ff_scan_doc_block(const struct ff_row *rows, int n, const char *doc_p
             && elen == blen - 1 && strncmp(b, block, elen) == 0;
     }
     if (match) return 0;
-    return ff_append(out, cap, used,
+    return lct_appendf_ovf(out, cap, used,
                      "  %s's routing block is not this table's output\n"
                      "    fix with: make docs-executor-routing\n", k_ff_doc_rel);
 }

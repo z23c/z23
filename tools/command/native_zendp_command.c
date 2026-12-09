@@ -75,6 +75,7 @@
 
 #include "platform/socket_compat.h" /* Winsock must precede windows.h users. */
 #include "command/native_command.h"
+#include "command/native_json_input.h"
 
 #include "base/log_macros.h"
 #include "config/boot_endpoint_records.h"
@@ -124,31 +125,6 @@ static const char *zec_input_str(const struct json_value *input,
 {
     const struct json_value *v = json_get(input, key);
     return v ? json_get_str(v) : NULL;
-}
-
-/* Accept a number either typed (JSON_INT) or as a decimal string — the
- * registry admits JSON_INT only for keys it names explicitly, so
- * `"onion_port":"8033"` works today and typed values keep working if a rule
- * is added later. A string that is not a clean whole number falls back
- * to `dflt` rather than silently reading as 0. */
-static int64_t zec_input_int(const struct json_value *input, const char *key,
-                             int64_t dflt)
-{
-    const struct json_value *v = json_get(input, key);
-    if (!v)
-        return dflt;
-    if (v->type == JSON_INT)
-        return json_get_int(v);
-    if (v->type == JSON_STR) {
-        const char *s = json_get_str(v);
-        if (!s || !s[0])
-            return dflt;
-        char *end = NULL;
-        long long parsed = strtoll(s, &end, 10);
-        if (end && *end == '\0')
-            return (int64_t)parsed;
-    }
-    return dflt;
 }
 
 static const char *zec_datadir(const struct zcl_command_request *request)
@@ -655,7 +631,7 @@ static bool zec_input_port(const struct json_value *in,
                            uint16_t *port_out)
 {
     *port_out = 0;
-    int64_t port = zec_input_int(in, key, 8033);
+    int64_t port = zcl_native_input_int(in, key, 8033);
     if (port <= 0 || port > 65535) {
         zec_fail(reply, "BAD_PORT", "normalize", message, cmd);
         return false;
@@ -731,8 +707,8 @@ static bool zec_build_claims(const struct json_value *in,
                              struct zcl_command_reply *reply, const char *cmd,
                              int64_t now, struct zendp *ep)
 {
-    int64_t services = zec_input_int(in, "services", 0);
-    int64_t height = zec_input_int(in, "height", 0);
+    int64_t services = zcl_native_input_int(in, "services", 0);
+    int64_t height = zcl_native_input_int(in, "height", 0);
     if (services < 0 || height < 0 || height > (int64_t)UINT32_MAX) {
         zec_fail(reply, "BAD_CLAIM", "normalize",
                  "services and height must be non-negative, and height must "
@@ -742,7 +718,7 @@ static bool zec_build_claims(const struct json_value *in,
     ep->services = (uint64_t)services;
     ep->height = (uint32_t)height;
 
-    int64_t not_before = zec_input_int(in, "not_before", 0);
+    int64_t not_before = zcl_native_input_int(in, "not_before", 0);
     ep->not_before = (uint64_t)(not_before > 0 ? not_before : now);
 
     if (!zendp_valid(ep)) {
@@ -897,7 +873,7 @@ static bool zec_publish_window(const struct json_value *in,
                                uint64_t *expiry_out)
 {
     *expiry_out = 0;
-    int64_t expiry_in = zec_input_int(in, "expiry", 0);
+    int64_t expiry_in = zcl_native_input_int(in, "expiry", 0);
     /* The default is derived UNSIGNED. ep.not_before is operator input
      * and can be as large as INT64_MAX, so
      * `(int64_t)ep.not_before + ZEC_DEFAULT_VALIDITY_SECONDS` is a
@@ -1066,7 +1042,7 @@ void zcl_native_handle_zendp_publish(const struct zcl_command_request *request,
         return;
     }
 
-    int64_t now = zec_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 
@@ -1074,7 +1050,7 @@ void zcl_native_handle_zendp_publish(const struct zcl_command_request *request,
     if (!zec_build_endpoint(in, reply, cmd, now, &ep))
         return;
 
-    int64_t seq = zec_input_int(in, "seq", 1);
+    int64_t seq = zcl_native_input_int(in, "seq", 1);
     if (seq <= 0) {
         zec_fail(reply, "BAD_SEQ", "normalize",
                  "seq must be a positive whole number and must increase on "
@@ -1172,7 +1148,7 @@ void zcl_native_handle_zendp_verify(const struct zcl_command_request *request,
     if (wire_len == 0)
         return;
 
-    int64_t now = zec_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 
@@ -1248,7 +1224,7 @@ void zcl_native_handle_zendp_accept(const struct zcl_command_request *request,
         return;
     }
 
-    int64_t now = zec_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 
@@ -1389,7 +1365,7 @@ void zcl_native_handle_zendp_resolve(const struct zcl_command_request *request,
         return;
     }
 
-    int64_t now = zec_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 
@@ -1521,7 +1497,7 @@ void zcl_native_handle_zendp_list(const struct zcl_command_request *request,
         return;
     }
 
-    int64_t now = zec_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 

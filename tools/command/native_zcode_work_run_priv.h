@@ -102,9 +102,6 @@ struct run_selection {
 
 void run_selection_init(struct run_selection *selection);
 void run_selection_free(struct run_selection *selection);
-const struct vcs_zcode_task_index_entry *run_resolve(
-    const struct vcs_zcode_task_index *index, const char *work,
-    bool *ambiguous);
 bool run_load_task(const char *workspace, const char *root_hex,
                    struct vcs_zcode_task_v1 *task);
 char *run_load_goal(const char *workspace,

@@ -51,7 +51,7 @@ static int pcs_fixture_rows(const char *d, const char *const *rows)
         path[sp - rows[i]] = '\0';
         if (ovf(snprintf(cls, sizeof cls, "%s", sp + 1), sizeof cls))
             return 2;
-        if (pc_append(body, sizeof body, &used,
+        if (lct_appendf_ovf(body, sizeof body, &used,
                      "ZCL_MODULE_CAPABILITY(\"%s\", %s, \"\")\n", path, cls))
             return 2;
     }
@@ -76,7 +76,7 @@ static int pcs_fixture_windows_rows(const char *d, const char *const *rows)
         path[sp - rows[i]] = '\0';
         if (ovf(snprintf(cls, sizeof cls, "%s", sp + 1), sizeof cls))
             return 2;
-        if (pc_append(body, sizeof body, &used,
+        if (lct_appendf_ovf(body, sizeof body, &used,
                      "ZCL_MODULE_CAPABILITY(\"%s\", %s, \"Windows exact arm\")\n", path,
                      cls))
             return 2;
@@ -107,16 +107,16 @@ static int pcs_fixture_pkg(const char *d, const char *name, const char *pkgdir,
     char body[PCS_BUF];
     size_t used = 0;
     body[0] = '\0';
-    if (pc_append(body, sizeof body, &used, "{\n  \"schema\": 1,\n  \"name\": \"%s\",\n"
+    if (lct_appendf_ovf(body, sizeof body, &used, "{\n  \"schema\": 1,\n  \"name\": \"%s\",\n"
                  "  \"dependencies\": [],\n", name))
         return 2;
-    if (caps_json && pc_append(body, sizeof body, &used, "  \"capabilities\": [%s],\n",
+    if (caps_json && lct_appendf_ovf(body, sizeof body, &used, "  \"capabilities\": [%s],\n",
                                caps_json))
         return 2;
-    if (pc_append(body, sizeof body, &used, "  \"files\": [\n"))
+    if (lct_appendf_ovf(body, sizeof body, &used, "  \"files\": [\n"))
         return 2;
     for (int i = 0; srcs[i]; i++) {
-        if (pc_append(body, sizeof body, &used, "%s    \"%s\"", i ? ",\n" : "", srcs[i]))
+        if (lct_appendf_ovf(body, sizeof body, &used, "%s    \"%s\"", i ? ",\n" : "", srcs[i]))
             return 2;
         char fpath[4096];
         if (ovf(snprintf(fpath, sizeof fpath, "%s/%s/%s", d, pkgdir, srcs[i]),
@@ -125,7 +125,7 @@ static int pcs_fixture_pkg(const char *d, const char *name, const char *pkgdir,
         if (csr_write(fpath, ""))
             return 2;
     }
-    if (pc_append(body, sizeof body, &used, "\n  ]\n}\n"))
+    if (lct_appendf_ovf(body, sizeof body, &used, "\n  ]\n}\n"))
         return 2;
     if (ovf(snprintf(p, sizeof p, "%s/%s/zcode-package.json", d, pkgdir), sizeof p))
         return 2;

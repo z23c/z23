@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 enum { NI_MAX = 4096, NI_PATH = 512, NI_VMAX = 256, NI_VLINE = 1024 };
 static const char k_ndh[] = "check-no-dev-history-in-contracts";
 static const char k_ndh_hint[] =
@@ -326,22 +327,6 @@ static int ndh_scan_body(void)
            "no dev-history phrasing\n", k_ndh, g_ndh_n);
     return 0;
 }
-static int ni_quiet(int (*fn)(void), int *code)
-{
-    FILE *t = lintc_tmpfile();
-    if (!t) return die("z23-lint: tmpfile failed\n", "");
-    fflush(stdout); fflush(stderr);
-    int fd = fileno(t);
-    int ou = dup(STDOUT_FILENO), eu = dup(STDERR_FILENO);
-    if (ou < 0 || eu < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
-        return die("z23-lint: dup2 failed\n", "");
-    *code = fn();
-    fflush(stdout); fflush(stderr);
-    if (dup2(ou, STDOUT_FILENO) < 0 || dup2(eu, STDERR_FILENO) < 0)
-        return die("z23-lint: dup2 failed\n", "");
-    close(ou); close(eu); fclose(t);
-    return 0;
-}
 struct ni_snap { char val[4096]; int set; };
 static const char *const k_ndh_vars[] = {
     "ZCL_LINT_PRODUCTION_SCAN", "ZCL_NDH_COVERAGE_ONLY", "ZCL_NDH_SCAN_ROOT",
@@ -366,25 +351,13 @@ static int ni_snap_restore(struct ni_snap *s)
     }
     return 0;
 }
-static int ni_apply(const char *const *assigns)
-{
-    for (; *assigns; assigns++) {
-        char buf[4096];
-        if (ovf(snprintf(buf, sizeof buf, "%s", *assigns), sizeof buf)) return 2;
-        char *eq = strchr(buf, '=');
-        if (!eq) return die("z23-lint: setenv failed\n", "");
-        *eq = '\0';
-        if (setenv(buf, eq + 1, 1) != 0) return die("z23-lint: setenv failed\n", "");
-    }
-    return 0;
-}
 static int ndh_cov_case(int want, const char *msg, const char *const *assigns,
                         struct ni_snap *snap)
 {
     int rc = ni_snap_restore(snap);
-    if (rc == 0) rc = ni_apply(assigns);
+    if (rc == 0) rc = lct_apply_env(assigns);
     int code = 0;
-    if (rc == 0) rc = ni_quiet(ndh_scan_body, &code);
+    if (rc == 0) rc = lct_quiet_run(ndh_scan_body, &code);
     if (rc) return rc;
     if (code != want) {
         fprintf(stderr, "%s: SELFTEST FAILED — %s (wanted exit %d, got %d)\n",
@@ -436,9 +409,9 @@ static int ndh_st_one(const char *root, const char *body, int want)
     const char *as2[] = { "ZCL_NDH_COVERAGE=0", "ZCL_LINT_PRODUCTION_SCAN=0", scan, NULL };
     struct ni_snap snap[NDH_NVARS];
     rc = ni_snap_save(snap);
-    if (rc == 0) rc = ni_apply(as2);
+    if (rc == 0) rc = lct_apply_env(as2);
     int code = 0;
-    if (rc == 0) rc = ni_quiet(ndh_scan_body, &code);
+    if (rc == 0) rc = lct_quiet_run(ndh_scan_body, &code);
     int rest = ni_snap_restore(snap);
     if (rc == 0) rc = rest;
     return rc ? rc : (code == want ? 0 : 1);

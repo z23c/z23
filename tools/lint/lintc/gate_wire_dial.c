@@ -15,26 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
-
-static int sql_glob(const char *s, const char *p)
-{
-    if (*p == '\0')
-        return *s == '\0';
-    if (*p == '*') {
-        while (*p == '*')
-            p++;
-        if (*p == '\0')
-            return 1;
-        for (; *s; s++) {
-            if (sql_glob(s, p))
-                return 1;
-        }
-        return sql_glob(s, p);
-    }
-    if (*s != '\0' && *s == *p)
-        return sql_glob(s + 1, p + 1);
-    return 0;
-}
+#include "lintc_text.h"
 
 static int wh_slashes(const char *s)
 {
@@ -47,12 +28,12 @@ static int wh_slashes(const char *s)
 
 static int wh_is_wire(const char *path)
 {
-    if (sql_glob(path, "engine/modules/sim/src/simnet_wire*.c")
+    if (lct_glob_star(path, "engine/modules/sim/src/simnet_wire*.c")
         && wh_slashes(path) == 4)
         return 1;
-    if (sql_glob(path, "tools/sim/*wire*.c") && wh_slashes(path) == 2)
+    if (lct_glob_star(path, "tools/sim/*wire*.c") && wh_slashes(path) == 2)
         return 1;
-    if (sql_glob(path, "tools/sim/*wire*.h") && wh_slashes(path) == 2)
+    if (lct_glob_star(path, "tools/sim/*wire*.h") && wh_slashes(path) == 2)
         return 1;
     return 0;
 }

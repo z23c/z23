@@ -29,6 +29,7 @@
  * NEVER logged or echoed. */
 
 #include "command/native_command.h"
+#include "command/native_json_input.h"
 
 #include "base/log_macros.h"
 #include "crypto/ed25519.h"
@@ -66,36 +67,6 @@ static const char *zdc_input_str(const struct json_value *input,
 {
     const struct json_value *v = json_get(input, key);
     return v ? json_get_str(v) : NULL;
-}
-
-/* Accept a number either typed (JSON_INT) or as a decimal string.
- *
- * The registry's input-key type rule (engine/modules/kernel/src/command_registry.c)
- * only admits JSON_INT for keys it names explicitly and demands a
- * string for everything else, so `--seq=5` inside --input='{...}' is
- * refused INVALID_INPUT for any key without such a rule. Taking both
- * forms here means these leaves accept string-form keys and keep
- * working unchanged if typed rules are added later. A string that is
- * not a clean whole number falls back to `dflt` rather than silently
- * reading as 0. */
-static int64_t zdc_input_int(const struct json_value *input, const char *key,
-                             int64_t dflt)
-{
-    const struct json_value *v = json_get(input, key);
-    if (!v)
-        return dflt;
-    if (v->type == JSON_INT)
-        return json_get_int(v);
-    if (v->type == JSON_STR) {
-        const char *s = json_get_str(v);
-        if (!s || !s[0])
-            return dflt;
-        char *end = NULL;
-        long long parsed = strtoll(s, &end, 10);
-        if (end && *end == '\0')
-            return (int64_t)parsed;
-    }
-    return dflt;
 }
 
 static const char *zdc_datadir(const struct zcl_command_request *request)
@@ -604,10 +575,10 @@ static bool zdc_input_window(const struct json_value *in, int64_t *now,
                              int64_t *expiry, struct zcl_command_reply *reply,
                              const char *cmd)
 {
-    *now = zdc_input_int(in, "now", 0);
+    *now = zcl_native_input_int(in, "now", 0);
     if (*now <= 0)
         *now = platform_time_wall_unix();
-    int64_t not_before = zdc_input_int(in, "not_before", *now);
+    int64_t not_before = zcl_native_input_int(in, "not_before", *now);
     if (not_before < 0) {
         zdc_fail(reply, "BAD_NOT_BEFORE", "normalize",
                  "not_before must be a unix timestamp >= 0", cmd);
@@ -615,14 +586,14 @@ static bool zdc_input_window(const struct json_value *in, int64_t *now,
     }
     desc->not_before = (uint64_t)not_before;
 
-    *seq = zdc_input_int(in, "seq", 1);
+    *seq = zcl_native_input_int(in, "seq", 1);
     if (*seq < 0) {
         zdc_fail(reply, "BAD_SEQ", "normalize",
                  "seq must be >= 0 and monotonic per identity — rotation "
                  "means a strictly higher seq", cmd);
         return false;
     }
-    *expiry = zdc_input_int(in, "expiry", 0);
+    *expiry = zcl_native_input_int(in, "expiry", 0);
     if (*expiry == 0)
         *expiry = not_before + ZDC_DEFAULT_VALIDITY_SECONDS;
     if (*expiry <= not_before) {
@@ -980,7 +951,7 @@ void zcl_native_handle_zdesc_verify(const struct zcl_command_request *request,
     if (wire_len == 0)
         return;
 
-    int64_t now = zdc_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 
@@ -1038,7 +1009,7 @@ void zcl_native_handle_zdesc_resolve(const struct zcl_command_request *request,
         return;
     }
 
-    int64_t now = zdc_input_int(in, "now", 0);
+    int64_t now = zcl_native_input_int(in, "now", 0);
     if (now <= 0)
         now = platform_time_wall_unix();
 

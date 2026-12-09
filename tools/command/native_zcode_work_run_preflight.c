@@ -7,6 +7,7 @@
  * declarations live in native_zcode_work_run_priv.h. */
 
 #include "command/native_command.h"
+#include "native_zcode_work_priv.h"
 #include "native_zcode_work_run_priv.h"
 
 #include "json/json.h"
@@ -252,7 +253,7 @@ static bool run_preflight_selection(struct run_selection *selection,
     selection->index = vcs_zcode_task_index_build(
         workspace, platform_time_wall_unix());
     selection->entry = selection->index
-        ? run_resolve(selection->index, work, &selection->ambiguous) : NULL;
+        ? zwork_resolve(selection->index, work, &selection->ambiguous) : NULL;
     selection->context_entry = selection->entry
         ? vcs_zcode_task_index_context_for_task(
               selection->index, selection->entry->task_root_hex,

@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "lint_narrow_hook.h"
 
 enum { HCS_MAXF = 8192, HCS_PATH = RS_PATH, HCS_MAXR = RS_MAX, HCS_LINE = 8192,
@@ -323,26 +324,6 @@ static int hcs_missing(char act[][HCS_PATH], int nact, char exp[][HCS_PATH], int
     return 0;
 }
 
-/* bash `[` integer operand: optional whitespace/sign, then digits only. */
-static int hcs_allowance_parse(const char *s, long *v)
-{
-    const char *p = s;
-    while (*p && isspace((unsigned char)*p))
-        p++;
-    if (*p == '+' || *p == '-')
-        p++;
-    if (!isdigit((unsigned char)*p))
-        return 1;
-    errno = 0;
-    char *end = NULL;
-    *v = strtol(p, &end, 10);
-    if (errno == ERANGE || !end)
-        return 1;
-    while (*end && isspace((unsigned char)*end))
-        end++;
-    return *end != '\0';
-}
-
 static int hcs_cov_partial(int nact, int nexp, int nmiss, const char *allow,
                            char miss[][HCS_PATH])
 {
@@ -391,7 +372,7 @@ static int hcs_coverage(char droots[][RS_PATH], int ndroots, char files[][HCS_PA
         return rc;
     const char *allow_s = env_or("ZCL_HEX_CODEC_COVERAGE_ALLOWANCE", "0");
     long allow = 0;
-    if (hcs_allowance_parse(allow_s, &allow)) {
+    if (lct_allowance_parse(allow_s, &allow)) {
         fprintf(stderr, "%s: FATAL — invalid ZCL_HEX_CODEC_COVERAGE_ALLOWANCE "
                 "'%s'\n", k_hcs_gate, allow_s);
         return 2;
@@ -485,25 +466,6 @@ static void hcs_scan_line(const char *line, const struct hcs_regs *re,
         fl->has_nib = 1;
 }
 
-/* Read one line into `line` (stripped of its trailing newline); sets *eof
- * when the file is exhausted. */
-static int hcs_read_line(FILE *f, const char *path, char *line, size_t cap,
-                         int *eof)
-{
-    size_t n;
-    if (!fgets(line, (int)cap, f)) {
-        *eof = 1;
-        return 0;
-    }
-    *eof = 0;
-    n = strlen(line);
-    if (n + 1 >= cap && (n == 0 || line[n - 1] != '\n'))
-        return die("z23-lint: source line too long: %s\n", path);
-    if (n && line[n - 1] == '\n')
-        line[--n] = '\0';
-    return 0;
-}
-
 static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
                              const struct hcs_regs *re, int *found)
 {
@@ -521,7 +483,7 @@ static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
         return 2;
     }
     while (rc == 0) {
-        rc = hcs_read_line(f, path, line, sizeof line, &eof);
+        rc = lct_read_line_checked(f, path, line, sizeof line, &eof);
         if (rc || eof)
             break;
         hcs_scan_line(line, re, &fl);
@@ -871,7 +833,7 @@ static int hcs_scan_files(char droots[][RS_PATH], char sroots[][RS_PATH],
             char hint[4096];
             rc = hcs_floor_hint(sroots, nsroots, hint, sizeof hint);
             long floor_v = 800;
-            hcs_allowance_parse(env_or("ZCL_HEX_CODEC_FILE_FLOOR", "800"), &floor_v);
+            lct_allowance_parse(env_or("ZCL_HEX_CODEC_FILE_FLOOR", "800"), &floor_v);
             if (rc == 0)
                 rc = gate_require_scanned(*nfiles, (int)floor_v, k_hcs_gate, hint);
         }

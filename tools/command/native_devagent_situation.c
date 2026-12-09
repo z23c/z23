@@ -46,6 +46,7 @@
  */
 
 #include "command/native_command.h"
+#include "command/native_devagent.h"
 
 #include "json/json.h"
 #include "util/spawn.h"
@@ -84,23 +85,6 @@ static void dvs_strip(char *s)
         s[--n] = '\0';
 }
 
-/* Join an argv into one human-rerunnable line. Truncation is acceptable here:
- * the line is a diagnostic, never re-executed. */
-static void dvs_join_argv(const char *const argv[], char *line, size_t cap)
-{
-    size_t used = 0;
-    if (cap == 0)
-        return;
-    line[0] = '\0';
-    for (size_t i = 0; argv[i]; i++) {
-        int w = snprintf(line + used, cap - used, "%s%s",
-                         used == 0 ? "" : " ", argv[i]);
-        if (w < 0 || (size_t)w >= cap - used)
-            return;
-        used += (size_t)w;
-    }
-}
-
 /* Run one git command through the only allowed process rail. `out` receives
  * raw stdout, bounded by cap. `line` always receives the full space-joined
  * argv, so a failure can name exactly what to rerun. Returns the spawn
@@ -129,7 +113,7 @@ static int dvs_git(const char *dir, const char *const args[],
     }
     argv[n] = NULL;
 
-    dvs_join_argv(argv, line, linecap);
+    zcl_devagent_join_argv(argv, line, linecap);
     out[0] = '\0';
     return zcl_spawn_capture(argv, out, cap, 30000);
 }

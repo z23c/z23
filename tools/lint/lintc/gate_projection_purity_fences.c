@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* ── check-projections-pure (Gate E4) ────────────────────────────────────
  * Port of ./build/bin/z23-lint check-projections-pure. A projection rebuilds a
@@ -144,25 +145,6 @@ static int pp_on_file(const char *path, void *ctx)
     return pp_scan_file(path, a);
 }
 
-static int pp_copy_viol(FILE *from, FILE *to)
-{
-    if (fseek(from, 0, SEEK_SET) != 0)
-        return die("z23-lint: fseek failed\n", "");
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, from)) >= 0) {
-        if (fputs("  ", to) < 0
-            || fwrite(line, 1, (size_t)n, to) != (size_t)n) {
-            free(line);
-            return die("z23-lint: write failed\n", "");
-        }
-    }
-    int err = ferror(from);
-    free(line);
-    return err ? die("z23-lint: read failed\n", "") : 0;
-}
-
 static int pp_report(struct pp_acc *a, FILE *out)
 {
     if (a->nviol == 0) {
@@ -174,7 +156,7 @@ static int pp_report(struct pp_acc *a, FILE *out)
                 "\ncheck_projections_pure: %d projection-purity violation(s)\n\n",
                 a->nviol) < 0)
         return die("z23-lint: write failed\n", "");
-    int rc = pp_copy_viol(a->viol, out);
+    int rc = lct_copy_viol_indented(a->viol, out);
     if (rc)
         return rc;
     if (fputs("\n", out) < 0 || fputs(k_pp_guide, out) < 0)

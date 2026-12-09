@@ -6,6 +6,7 @@
 #include "util/safe_alloc.h"
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -133,4 +134,50 @@ size_t zcl_native_error_json(const char *command, const char *code,
     size_t length = ok ? json_write(&root, out, cap) : 0;
     json_free(&empty); json_free(&error); json_free(&root);
     return length < cap ? length : 0;
+}
+
+bool zcl_native_rpc_body_error(const struct json_value *v, char *msg,
+                               size_t msg_size)
+{
+    const char *m = NULL;
+    if (v->type == JSON_STR) {
+        m = json_get_str(v);
+    } else if (v->type == JSON_OBJ) {
+        const struct json_value *err = json_get(v, "error");
+        if (err && err->type != JSON_NULL) {
+            const struct json_value *em =
+                err->type == JSON_OBJ ? json_get(err, "message") : NULL;
+            m = (em && em->type == JSON_STR) ? json_get_str(em)
+                                             : "node RPC error";
+        } else {
+            const struct json_value *code = json_get(v, "code");
+            const struct json_value *msg_v = json_get(v, "message");
+            if (code && code->type == JSON_INT && msg_v &&
+                msg_v->type == JSON_STR)
+                m = json_get_str(msg_v);
+        }
+    }
+    if (m && msg)
+        snprintf(msg, msg_size, "%s", m);
+    return m != NULL;
+}
+
+int64_t zcl_native_input_int(const struct json_value *input, const char *key,
+                             int64_t dflt)
+{
+    const struct json_value *v = json_get(input, key);
+    if (!v)
+        return dflt;
+    if (v->type == JSON_INT)
+        return json_get_int(v);
+    if (v->type == JSON_STR) {
+        const char *s = json_get_str(v);
+        if (!s || !s[0])
+            return dflt;
+        char *end = NULL;
+        long long parsed = strtoll(s, &end, 10);
+        if (end && *end == '\0')
+            return (int64_t)parsed;
+    }
+    return dflt;
 }

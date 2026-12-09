@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include "gate_tor_provenance_priv.h"
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum { TPS_BUF = 8192 };
 
@@ -148,16 +149,6 @@ static void tps_env(const struct tps_fx *fx, const char *mode, int ready_fd)
     setenv("TPS_READY_FD", fd, 1);
 }
 
-static int tps_slurp(const char *path, char *buf, size_t cap)
-{
-    FILE *f = fopen(path, "r");
-    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
-    if (f)
-        fclose(f);
-    buf[n] = '\0';
-    return f ? 0 : -1;
-}
-
 static int tps_scratch_left(const char *base)
 {
     DIR *d = opendir(base);
@@ -198,7 +189,7 @@ static int tps_normal(const struct tps_fx *fx, int fail)
     close(rfd);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != (fail ? 1 : 0))
         return tps_fail("the gate exit status does not follow the helper");
-    if (tps_slurp(fx->calls, buf, sizeof buf))
+    if (lct_slurp_quiet(fx->calls, buf, sizeof buf))
         return tps_fail("the helper was never called");
     if (!strstr(buf, "check-compiler-results 0 1 ") || !strstr(buf, "error: base include is missing"))
         return tps_fail("the helper did not get both compiler statuses and the negative log");

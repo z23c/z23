@@ -43,18 +43,6 @@ static const char *const k_registry_defs[] = {
     "engine/composition/zcode_c23_commons_app.def",
 };
 
-int pc_append(char *out, size_t cap, size_t *used, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int k = vsnprintf(out + *used, cap - *used, fmt, ap);
-    va_end(ap);
-    if (ovf(k, cap - *used))
-        return 2;
-    *used += (size_t)k;
-    return 0;
-}
-
 static int pc_cmp_str(const void *a, const void *b)
 { return strcmp((const char *)a, (const char *)b); }
 void pc_render(const struct sr_set *s, char *out, size_t cap, int json_style)
@@ -68,8 +56,8 @@ void pc_render(const struct sr_set *s, char *out, size_t cap, int json_style)
     out[0] = '\0';
     for (int i = 0; i < n; i++) {
         if (i > 0)
-            pc_append(out, cap, &used, json_style ? ", " : " ");
-        pc_append(out, cap, &used, json_style ? "\"%s\"" : "%s", sorted[i]);
+            lct_appendf_ovf(out, cap, &used, json_style ? ", " : " ");
+        lct_appendf_ovf(out, cap, &used, json_style ? "\"%s\"" : "%s", sorted[i]);
     }
 }
 
@@ -166,7 +154,7 @@ static int pc_check_vocab_order(const char *name, char (*decl)[PC_ARRLEN], int d
     for (int i = 0; i < dn; i++) {
         if (!sr_has(classes, decl[i])) {
             bad = 1;
-            if (pc_append(rep, cap, used,
+            if (lct_appendf_ovf(rep, cap, used,
                          "check_package_capabilities: VIOLATION — %s declares '%s',\n"
                          "  which is not a class in engine/composition/capability_classes.def.\n"
                          "  CAP_NONE is not a class and has no row there; the empty set\n"
@@ -175,7 +163,7 @@ static int pc_check_vocab_order(const char *name, char (*decl)[PC_ARRLEN], int d
         }
         if (prev[0] && !(strcmp(prev, decl[i]) < 0)) {
             bad = 1;
-            if (pc_append(rep, cap, used,
+            if (lct_appendf_ovf(rep, cap, used,
                          "check_package_capabilities: VIOLATION — %s declares '%s'\n"
                          "  after '%s'. capabilities[] must be strictly ascending and\n"
                          "  duplicate-free: a manifest is content-addressed, so two\n"
@@ -215,9 +203,9 @@ static int pc_report_missing(const char *name, char missing_toks[][SR_NAME], int
     char names[PC_RENDERBUF] = "";
     size_t nused = 0;
     for (int i = 0; i < n_missing; i++)
-        if (pc_append(names, sizeof names, &nused, i ? " %s" : "%s", missing_toks[i]))
+        if (lct_appendf_ovf(names, sizeof names, &nused, i ? " %s" : "%s", missing_toks[i]))
             return 2;
-    if (pc_append(rep, cap, used,
+    if (lct_appendf_ovf(rep, cap, used,
                  "check_package_capabilities: VIOLATION — %s UNDERSTATES its reach.\n"
                  "  Shipped files declare %s, the manifest does not.\n", name, names))
         return 2;
@@ -225,7 +213,7 @@ static int pc_report_missing(const char *name, char missing_toks[][SR_NAME], int
         for (int j = 0; j < sn; j++) {
             struct pc_pathcaps *row = pc_modtable_find(mods, sources[j]);
             if (row && pc_capset_has(&row->caps, missing_toks[i])
-                && pc_append(rep, cap, used, "    %s <- %s\n", missing_toks[i], sources[j]))
+                && lct_appendf_ovf(rep, cap, used, "    %s <- %s\n", missing_toks[i], sources[j]))
                 return 2;
         }
     return 0;
@@ -240,11 +228,11 @@ static int pc_report_extra(const char *name, char (*decl)[PC_ARRLEN], int dn,
     for (int i = 0; i < dn; i++) {
         if (sr_has(derived, decl[i]))
             continue;
-        if (pc_append(names, sizeof names, &nused, seen ? " %s" : "%s", decl[i]))
+        if (lct_appendf_ovf(names, sizeof names, &nused, seen ? " %s" : "%s", decl[i]))
             return 2;
         seen = 1;
     }
-    return pc_append(rep, cap, used,
+    return lct_appendf_ovf(rep, cap, used,
                      "check_package_capabilities: VIOLATION — %s OVERSTATES its reach.\n"
                      "  Manifest declares %s, no shipped file reaches it.\n"
                      "  Shrink the declaration; a claim nobody re-derived is not a\n"
@@ -256,10 +244,10 @@ static int pc_report_summary(const char *name, const struct sr_set *derived, int
     char buf[PC_RENDERBUF];
     if (clean) {
         pc_render(derived, buf, sizeof buf, 0);
-        return pc_append(rep, cap, used, "  %-28s capabilities: [%s]\n", name, buf);
+        return lct_appendf_ovf(rep, cap, used, "  %-28s capabilities: [%s]\n", name, buf);
     }
     pc_render(derived, buf, sizeof buf, 1);
-    return pc_append(rep, cap, used, "  Derived value for %s:\n"
+    return lct_appendf_ovf(rep, cap, used, "  Derived value for %s:\n"
                      "      \"capabilities\": [%s]\n", name, buf);
 }
 static int pc_count_extra(char (*decl)[PC_ARRLEN], int dn, const struct sr_set *derived)
@@ -307,7 +295,7 @@ static int pc_grade_package(const char *root, const struct pc_pkg *pkg,
     struct stat st;
     if (stat(manifest, &st) != 0) {
         (*violations)++;
-        return pc_append(rep, cap, used,
+        return lct_appendf_ovf(rep, cap, used,
                          "check_package_capabilities: VIOLATION — %s has no manifest at\n"
                          "  %s/zcode-package.json, so it can declare nothing at all.\n",
                          pkg->name, pkg->dir);
@@ -352,7 +340,7 @@ static int pc_grade_package(const char *root, const struct pc_pkg *pkg,
         (*violations)++;
         char js[PC_RENDERBUF];
         pc_render(&derived, js, sizeof js, 1);
-        return pc_append(rep, cap, used,
+        return lct_appendf_ovf(rep, cap, used,
                          "check_package_capabilities: VIOLATION — %s (%s) has NO\n"
                          "  \"capabilities\" field in its manifest.\n"
                          "  Absent is not empty. A node reading this package cannot tell\n"

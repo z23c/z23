@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_lint_gate_wiring_priv.h"
 
 enum { LGWS_BUF = 1 << 20 };
@@ -81,13 +82,13 @@ static int lgws_write_doc(const char *d, const char *const *gates, int n)
 {
     static char body[LGWS_BUF];
     size_t used = 0;
-    if (lgw_appendf_pub(body, sizeof body, &used,
+    if (lct_appendf_ovf(body, sizeof body, &used,
                         "# Defensive Coding\n\n<!-- LINT-GATES-BEGIN -->\n"))
         return 2;
     for (int i = 0; i < n; i++)
-        if (lgw_appendf_pub(body, sizeof body, &used, "- `%s`\n", gates[i]))
+        if (lct_appendf_ovf(body, sizeof body, &used, "- `%s`\n", gates[i]))
             return 2;
-    if (lgw_appendf_pub(body, sizeof body, &used, "<!-- LINT-GATES-END -->\n"))
+    if (lct_appendf_ovf(body, sizeof body, &used, "<!-- LINT-GATES-END -->\n"))
         return 2;
     char dirpath[4096], path[4096];
     if (ovf(snprintf(dirpath, sizeof dirpath, "%s/docs", d), sizeof dirpath)
@@ -102,17 +103,17 @@ static int lgws_write_makefile(const char *d, const char *const *gates, int n)
 {
     static char body[LGWS_BUF];
     size_t used = 0;
-    if (lgw_appendf_pub(body, sizeof body, &used, "LINT_GATES := \\\n"))
+    if (lct_appendf_ovf(body, sizeof body, &used, "LINT_GATES := \\\n"))
         return 2;
     for (int i = 0; i < n; i++) {
         const char *sep = (i == n - 1) ? "\n" : " \\\n";
-        if (lgw_appendf_pub(body, sizeof body, &used, "    %s%s", gates[i], sep))
+        if (lct_appendf_ovf(body, sizeof body, &used, "    %s%s", gates[i], sep))
             return 2;
     }
-    if (lgw_appendf_pub(body, sizeof body, &used, "\n"))
+    if (lct_appendf_ovf(body, sizeof body, &used, "\n"))
         return 2;
     for (int i = 0; i < n; i++)
-        if (lgw_appendf_pub(body, sizeof body, &used, "%s:\n\t@true\n", gates[i]))
+        if (lct_appendf_ovf(body, sizeof body, &used, "%s:\n\t@true\n", gates[i]))
             return 2;
     char path[4096];
     if (ovf(snprintf(path, sizeof path, "%s/Makefile", d), sizeof path))
@@ -299,7 +300,7 @@ static int lgws_case_f(const char *base, int *fails)
     static char padbuf[1 << 16];
     size_t used = 0;
     for (int i = 0; i < 1501; i++)
-        if (lgw_appendf_pub(padbuf, sizeof padbuf, &used, "int pad;\n"))
+        if (lct_appendf_ovf(padbuf, sizeof padbuf, &used, "int pad;\n"))
             return 2;
     if (csr_write(big, padbuf)) return 2;
     return lgws_expect_reject("F: a family file over the ceiling is caught", "gate_big.c",

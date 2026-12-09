@@ -2,6 +2,7 @@
  * Purpose: contained model-neutral handoff for one verified ZCODE task. */
 
 #include "command/native_command.h"
+#include "native_zcode_work_priv.h"
 
 #include "base/hex.h"
 #include "base/cleanse.h"
@@ -78,39 +79,6 @@ bool run_add_work_next(struct zcl_command_reply *reply,
     json_free(&input);
     return n > 0 && n < sizeof(wire) &&
         zcl_command_reply_add_next(reply, command, wire, reason);
-}
-
-const struct vcs_zcode_task_index_entry *run_resolve(
-    const struct vcs_zcode_task_index *index, const char *work, bool *ambiguous)
-{
-    *ambiguous = false;
-    size_t count = vcs_zcode_task_index_task_count(index);
-    if (count == 0) return NULL;
-    if (!work || !work[0] || strcmp(work, "latest") == 0) {
-        const struct vcs_zcode_task_index_entry *best =
-            vcs_zcode_task_index_task_at(index, 0);
-        for (size_t i = 1; i < count; i++) {
-            const struct vcs_zcode_task_index_entry *at =
-                vcs_zcode_task_index_task_at(index, i);
-            if (at->expires_unix > best->expires_unix ||
-                (at->expires_unix == best->expires_unix &&
-                 strcmp(at->task_root_hex, best->task_root_hex) > 0))
-                best = at;
-        }
-        return best;
-    }
-    const char *prefix = strncmp(work, "work-", 5) == 0 ? work + 5 : work;
-    size_t prefix_len = strlen(prefix);
-    if (prefix_len < 8 || prefix_len > 64) return NULL;
-    const struct vcs_zcode_task_index_entry *match = NULL;
-    for (size_t i = 0; i < count; i++) {
-        const struct vcs_zcode_task_index_entry *at =
-            vcs_zcode_task_index_task_at(index, i);
-        if (strncmp(at->task_root_hex, prefix, prefix_len) != 0) continue;
-        if (match) { *ambiguous = true; return NULL; }
-        match = at;
-    }
-    return match;
 }
 
 bool run_load_task(const char *workspace, const char *root_hex,
@@ -387,7 +355,7 @@ static bool run_session_load(struct run_selection *selection,
     selection->index = vcs_zcode_task_index_build(
         workspace, platform_time_wall_unix());
     selection->entry = selection->index
-        ? run_resolve(selection->index, work, &selection->ambiguous) : NULL;
+        ? zwork_resolve(selection->index, work, &selection->ambiguous) : NULL;
     selection->context_entry = selection->entry
         ? vcs_zcode_task_index_context_for_task(
               selection->index, selection->entry->task_root_hex,
