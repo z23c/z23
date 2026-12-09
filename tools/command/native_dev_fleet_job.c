@@ -1214,7 +1214,7 @@ static void fj_handle_wait(const struct zcl_command_request *request,
 }
 
 /* A typed cancel rides the local dev.loop.job.cancel contract; a remote
- * one is dispatched over ssh (the tunnel carrier does not carry cancel). */
+ * one is dispatched over ssh or transport=tunnel. */
 static void fj_local_cancel(const struct zcl_command_request *request,
                             struct zcl_command_reply *reply, const char *id)
 {
@@ -1237,13 +1237,16 @@ static void fj_handle_cancel(const struct zcl_command_request *request,
 {
     const char *id = fj_str(request->input, "job_id");
     if (!fj_token(id, 64)) { fj_fail(reply, "INVALID_INPUT", "invalid job id"); return; }
-    if (tunnel) {
-        fj_fail(reply, "INVALID_INPUT",
-                "cancel is dispatched over ssh; the tunnel carrier does not carry it");
+    if (!*peer) {
+        if (tunnel) {
+            fj_fail(reply, "INVALID_INPUT", "transport=tunnel requires a peer");
+            return;
+        }
+        fj_local_cancel(request, reply, id);
         return;
     }
-    if (!*peer) { fj_local_cancel(request, reply, id); return; }
-    fj_remote(reply, peer, slot, "cancel", "", "", "", "", id, 60, false, NULL);
+    if (tunnel) fj_tunnel(reply, peer, slot, "cancel", "", "", "", "", "", id, 60, false, NULL);
+    else fj_remote(reply, peer, slot, "cancel", "", "", "", "", id, 60, false, NULL);
 }
 
 void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *request,

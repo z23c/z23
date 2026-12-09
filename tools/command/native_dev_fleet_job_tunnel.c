@@ -119,6 +119,15 @@ static bool fjt_exec_wait(char *out, size_t cap, size_t *len, bool *first,
     return fjt_arg(out, cap, len, first, flag);
 }
 
+/* The cancel flag: --job_id, as the ssh dispatch sends it. */
+static bool fjt_exec_cancel(char *out, size_t cap, size_t *len, bool *first,
+                            const char *id)
+{
+    char flag[160];
+    if (snprintf(flag, sizeof flag, "--job_id=%s", id) >= (int)sizeof flag) return false;
+    return fjt_arg(out, cap, len, first, flag);
+}
+
 /* Serialize the task arguments using the same flags as SSH dispatch. */
 static bool fjt_append_task_args(char *out, size_t cap, size_t *len, bool *first,
                                  const char *cwd, const char *head, const char *task,
@@ -163,6 +172,8 @@ bool zcl_fleet_job_tunnel_exec(char *out, size_t cap, const char *slot,
     ok = ok && fjt_arg(out, cap, &len, &first, flag);
     if (ok && !strcmp(op, "wait"))
         ok = fjt_exec_wait(out, cap, &len, &first, id, timeout);
+    else if (ok && !strcmp(op, "cancel"))
+        ok = fjt_exec_cancel(out, cap, &len, &first, id);
     else if (ok)
         ok = fjt_append_task_args(out, cap, &len, &first, cwd, head, task,
                                   group, bundle, no_cache);

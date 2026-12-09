@@ -708,6 +708,14 @@ static int fjt_tunnel_transport(const char *const argv[], char *out, size_t cap,
     if (!fjt_tunnel_argv_ok(argv)) return -1;
     exec = argv[8] + 7;
     if (!strstr(exec, "\"dev\",\"fleet\",\"job\"")) return -1;
+    if (strstr(exec, "\"--operation=cancel\"")) {
+        if (!strstr(exec, "\"--job_id=job1\"")) return -1;
+        snprintf(out, cap,
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,"
+            "\"data\":{\"state\":\"cancelled\",\"job_id\":\"job1\","
+            "\"cancelled\":true,\"already_finished\":false,\"rc\":-15}}");
+        return 0;
+    }
     at = strstr(exec, "--bundle_sha256=");
     if (at && strlen(at + 16) >= 64) {
         memcpy(sent, at + 16, 64);
@@ -799,6 +807,33 @@ static int fjt_tunnel_positive(void)
         ASSERT_STR_EQ(json_get_str(json_get(&next, "peer")), "gpu24");
         ASSERT_STR_EQ(json_get_str(json_get(&next, "transport")), "tunnel");
         json_free(&next);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job tunnel: cancel dispatches over the tunnel without ssh") {
+        struct fjt_call c;
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"cancel\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"transport\":\"tunnel\",\"job_id\":\"job1\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_tunnel_calls, 1);
+        ASSERT_EQ(fjt_route_calls, 1);
+        ASSERT(!fjt_tunnel_ssh_seen);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "transport")), "tunnel");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "state")), "cancelled");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "job_id")), "job1");
+        ASSERT(json_get_bool(json_get(&c.reply.data, "cancelled")));
+        fjt_end(&c);
+        fjt_tunnel_arm();
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"cancel\",\"transport\":\"tunnel\",\"job_id\":\"job1\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+        ASSERT_EQ(fjt_tunnel_calls, 0);
         fjt_end(&c);
         PASS();
     }
