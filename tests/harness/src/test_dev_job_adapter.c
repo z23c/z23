@@ -23,6 +23,8 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -55,6 +57,9 @@ struct fjs_exec_ctx {
     unsigned next_id;
     unsigned start_calls;
     bool force_attach_first;
+    bool sleep_on_wait;
+    int64_t last_wait_timeout_s;
+    unsigned wait_calls;
     char last_cwd[256];
     char log_dir[256];
 };
@@ -182,6 +187,11 @@ static void fjs_test_exec(const struct json_value *in,
         (void)json_push_kv_str(&reply->data, "state", "cancelled");
         (void)json_push_kv_int(&reply->data, "rc", -15);
     } else {
+        const struct json_value *tv = json_get(in, "timeout_s");
+        c->last_wait_timeout_s = tv && tv->type == JSON_INT ? json_get_int(tv) : -1;
+        c->wait_calls++;
+        if (c->sleep_on_wait && !j->cancelled && !j->quick_pass && c->last_wait_timeout_s > 0)
+            (void)poll(NULL, 0, (int)(c->last_wait_timeout_s * 1000));
         const char *st = j->cancelled ? "failed" : (j->quick_pass ? "passed" : "running");
         (void)json_push_kv_str(&reply->data, "state", st);
         (void)json_push_kv_int(&reply->data, "rc", j->cancelled ? -15 : 0);
@@ -376,6 +386,187 @@ static int fjs_t_cancel_and_cleanup(struct fj_svc_state *st,
     return 0;
 }
 
+struct fjs_loop_srv {
+    struct fj_svc_state *st;
+    int lfd;
+    unsigned conns;
+};
+
+static void *fjs_loop_srv_thread(void *arg)
+{
+    struct fjs_loop_srv *s = (struct fjs_loop_srv *)arg;
+    for (unsigned i = 0; i < s->conns; ++i) {
+        int cfd = accept(s->lfd, NULL, NULL);
+        if (cfd < 0) break;
+        (void)zcl_fj_svc_handle_conn(s->st, cfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static int fjs_tcp_connect_loopback(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int fjs_tcp_rpc(uint16_t port, const uint8_t key[FJ_SVC_KEY_BYTES],
+                       const char *req_json, int timeout_ms, char *resp, size_t cap)
+{
+    int fd = fjs_tcp_connect_loopback(port);
+    if (fd < 0) return -1;
+    bool to = false;
+    int rc = zcl_fj_svc_client_rpc_fd(fd, key, req_json, resp, cap, timeout_ms, &to);
+    close(fd);
+    return to ? -2 : rc;
+}
+
+struct fjs_bg_wait_arg {
+    uint16_t port;
+    const uint8_t *key;
+    char req[128];
+    int rc;
+    char resp[4096];
+};
+
+static void *fjs_bg_wait_thread(void *arg)
+{
+    struct fjs_bg_wait_arg *a = (struct fjs_bg_wait_arg *)arg;
+    a->rc = fjs_tcp_rpc(a->port, a->key, a->req, 10000, a->resp, sizeof a->resp);
+    return NULL;
+}
+
+static int fjs_bind_ephemeral(uint16_t *port_out)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, 8) != 0) {
+        close(lfd);
+        return -1;
+    }
+    socklen_t slen = sizeof addr;
+    if (getsockname(lfd, (struct sockaddr *)&addr, &slen) != 0) {
+        close(lfd);
+        return -1;
+    }
+    *port_out = ntohs(addr.sin_port);
+    return lfd;
+}
+
+static int fjs_t_wait_clamping(struct fj_svc_state *st, struct fjs_exec_ctx *ctx,
+                               const uint8_t key_a[FJ_SVC_KEY_BYTES],
+                               const uint8_t key_b[FJ_SVC_KEY_BYTES],
+                               const char *job_id)
+{
+    char resp[4096] = {0}, req[192];
+    (void)snprintf(req, sizeof req,
+                   "{\"operation\":\"wait\",\"job_id\":\"%s\",\"timeout_s\":60}", job_id);
+    int rc = fjs_rpc(st, key_a, req, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && ctx->last_wait_timeout_s == FJ_SVC_WAIT_SLICE_MAX_S,
+              "long wait timeout_s clamped to FJ_SVC_WAIT_SLICE_MAX_S");
+
+    (void)snprintf(req, sizeof req, "{\"operation\":\"wait\",\"job_id\":\"%s\"}", job_id);
+    rc = fjs_rpc(st, key_a, req, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && ctx->last_wait_timeout_s == FJ_SVC_WAIT_SLICE_MAX_S,
+              "omitted wait timeout_s bounded to FJ_SVC_WAIT_SLICE_MAX_S");
+
+    (void)snprintf(req, sizeof req,
+                   "{\"operation\":\"wait\",\"job_id\":\"%s\",\"timeout_s\":1}", job_id);
+    rc = fjs_rpc(st, key_a, req, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && ctx->last_wait_timeout_s == 1,
+              "short wait timeout_s preserved");
+
+    unsigned before = ctx->wait_calls;
+    (void)snprintf(req, sizeof req,
+                   "{\"operation\":\"wait\",\"job_id\":\"%s\",\"timeout_s\":60}", job_id);
+    rc = fjs_rpc(st, key_b, req, resp, sizeof resp);
+    FJS_CHECK(rc == 1 && strstr(resp, "JOB_OWNER_MISMATCH") != NULL &&
+              ctx->wait_calls == before,
+              "wrong-peer long wait refused before exec");
+    return 0;
+}
+
+static int fjs_t_overlap_client_checks(uint16_t port, pid_t pid4,
+                                       const uint8_t key_a[FJ_SVC_KEY_BYTES],
+                                       const uint8_t key_b[FJ_SVC_KEY_BYTES])
+{
+    char resp[4096] = {0};
+    int bound_ms = (FJ_SVC_WAIT_SLICE_MAX_S + 4) * 1000;
+    int rc = fjs_tcp_rpc(port, key_b, "{\"operation\":\"cancel\",\"job_id\":\"job-4\"}",
+                         bound_ms, resp, sizeof resp);
+    FJS_CHECK(rc == 1 && strstr(resp, "JOB_OWNER_MISMATCH") != NULL,
+              "wrong-peer cancel during wait refused within bound");
+    FJS_CHECK(kill(pid4, 0) == 0, "job-4 alive after cross-peer cancel");
+
+    rc = fjs_tcp_rpc(port, key_a, "{\"operation\":\"cancel\",\"job_id\":\"job-4\"}",
+                     bound_ms, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && strstr(resp, "\"state\":\"cancelled\"") != NULL,
+              "authorized cancel during 60s wait completes within service bound");
+    FJS_CHECK(strstr(resp, "\"rc\":-15") != NULL, "cancel rc -15");
+    FJS_CHECK(kill(-pid4, 0) != 0 && errno == ESRCH, "zero survivors after concurrent cancel");
+
+    rc = fjs_tcp_rpc(port, key_a, "{\"operation\":\"wait\",\"job_id\":\"job-4\",\"timeout_s\":5}",
+                     bound_ms, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && strstr(resp, "\"state\":\"failed\"") != NULL,
+              "post-cancel wait preserves state=failed contract");
+    FJS_CHECK(strstr(resp, "\"rc\":-15") != NULL, "post-cancel wait rc -15");
+    return 0;
+}
+
+static int fjs_t_overlapping_wait_cancel(struct fj_svc_state *st, struct fjs_exec_ctx *ctx,
+                                         const uint8_t key_a[FJ_SVC_KEY_BYTES],
+                                         const uint8_t key_b[FJ_SVC_KEY_BYTES],
+                                         const char *head)
+{
+    char resp[4096] = {0}, req[512];
+    (void)snprintf(req, sizeof req,
+                   "{\"operation\":\"start\",\"cwd\":\"%s\",\"expected_head\":\"%s\",\"task\":\"lint\"}",
+                   st->repo, head);
+    int rc = fjs_rpc(st, key_a, req, resp, sizeof resp);
+    FJS_CHECK(rc == 0 && strstr(resp, "\"job_id\":\"job-4\"") != NULL, "start job-4");
+    pid_t pid4 = ctx->jobs[3].pid;
+    FJS_CHECK(pid4 > 0 && kill(pid4, 0) == 0, "job-4 alive");
+    if (fjs_t_wait_clamping(st, ctx, key_a, key_b, "job-4") != 0) return 1;
+
+    uint16_t port = 0;
+    int lfd = fjs_bind_ephemeral(&port);
+    FJS_CHECK(lfd >= 0 && port > 0, "bind ephemeral loopback");
+    ctx->sleep_on_wait = true;
+    struct fjs_loop_srv srv = {.st = st, .lfd = lfd, .conns = 4};
+    pthread_t srv_th, wait_th;
+    FJS_CHECK(pthread_create(&srv_th, NULL, fjs_loop_srv_thread, &srv) == 0, "srv thread");
+
+    struct fjs_bg_wait_arg bg = {.port = port, .key = key_a, .rc = -9};
+    (void)snprintf(bg.req, sizeof bg.req,
+                   "{\"operation\":\"wait\",\"job_id\":\"job-4\",\"timeout_s\":60}");
+    FJS_CHECK(pthread_create(&wait_th, NULL, fjs_bg_wait_thread, &bg) == 0, "bg wait");
+    (void)poll(NULL, 0, 200);
+
+    int fail = fjs_t_overlap_client_checks(port, pid4, key_a, key_b);
+    (void)pthread_join(wait_th, NULL);
+    (void)pthread_join(srv_th, NULL);
+    close(lfd);
+    ctx->sleep_on_wait = false;
+    if (fail) return fail;
+    FJS_CHECK(bg.rc == 0 && strstr(bg.resp, "\"state\":\"running\"") != NULL,
+              "overlapping wait slice completed cleanly");
+    return 0;
+}
+
 static int fjs_t_lifecycle_ownership_capacity(struct fj_svc_state *st,
                                               struct fjs_exec_ctx *ctx,
                                               const uint8_t key_a[FJ_SVC_KEY_BYTES],
@@ -385,7 +576,9 @@ static int fjs_t_lifecycle_ownership_capacity(struct fj_svc_state *st,
     const char *head = "30b5bba046ed0017baabc7e61d2ea9d2ef76ed76";
     if (fjs_t_ownership_and_capacity(st, ctx, key_a, key_b, key_bad, head) != 0)
         return 1;
-    return fjs_t_cancel_and_cleanup(st, ctx, key_a, key_b, head);
+    if (fjs_t_cancel_and_cleanup(st, ctx, key_a, key_b, head) != 0)
+        return 1;
+    return fjs_t_overlapping_wait_cancel(st, ctx, key_a, key_b, head);
 }
 #endif
 

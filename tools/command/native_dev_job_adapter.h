@@ -18,6 +18,7 @@
 #define FJ_SVC_MAX_JOBS 64u
 #define FJ_SVC_FRAME_MAX 65536u
 #define FJ_SVC_HANDSHAKE_MS 5000
+#define FJ_SVC_WAIT_SLICE_MAX_S 2
 #define FJ_SVC_DEFAULT_ACTIVE 2u
 #define FJ_SVC_ACTIVE_CAP 8u
 
@@ -88,6 +89,12 @@ int zcl_fj_svc_tunnel_rpc(const char *carrier, const char *route_file,
                           const char *key_file, const char *req_json,
                           char *resp_buf, size_t resp_cap, int timeout_ms,
                           bool *timed_out);
+
+/* Bounded-slice wait loop over the PSK tunnel so long waits never starve cancel. */
+int zcl_fj_svc_tunnel_wait_rpc(const char *carrier, const char *route_file,
+                               const char *key_file, const char *job_id,
+                               int64_t total_timeout_s, char *resp_buf,
+                               size_t resp_cap, bool *timed_out);
 
 /* Raw CLI intercept for `z23-dev dev fleet job serve ...`. */
 bool zcl_native_dev_job_adapter_try_serve(const char *const *words,

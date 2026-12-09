@@ -406,6 +406,29 @@ static bool fj_svc_handle_start(struct fj_svc_state *st, int fd,
     return sent;
 }
 
+/* Clamp each server-side wait RPC to FJ_SVC_WAIT_SLICE_MAX_S so a single
+ * long wait can never head-of-line block a separate authorized cancel. */
+static bool fj_svc_prepare_wait_req(const struct json_value *req,
+                                    struct json_value *out)
+{
+    json_init(out);
+    json_set_object(out);
+    bool have_timeout = false;
+    for (size_t i = 0; i < req->num_children; ++i) {
+        if (strcmp(req->keys[i], "timeout_s") == 0) {
+            have_timeout = true;
+            const struct json_value *tv = &req->children[i];
+            if (tv->type == JSON_INT && json_get_int(tv) > FJ_SVC_WAIT_SLICE_MAX_S) {
+                if (!json_push_kv_int(out, "timeout_s", FJ_SVC_WAIT_SLICE_MAX_S))
+                    return false;
+                continue;
+            }
+        }
+        if (!json_push_kv(out, req->keys[i], &req->children[i])) return false;
+    }
+    return have_timeout || json_push_kv_int(out, "timeout_s", FJ_SVC_WAIT_SLICE_MAX_S);
+}
+
 static bool fj_svc_handle_owned(struct fj_svc_state *st, int fd,
                                 const struct fj_svc_peer *peer,
                                 const struct json_value *req, bool is_cancel)
@@ -422,9 +445,20 @@ static bool fj_svc_handle_owned(struct fj_svc_state *st, int fd,
         return fj_svc_write_err_json(fd, "JOB_OWNER_MISMATCH",
                                      "job belongs to a different authenticated peer");
     }
+    struct json_value wait_req;
+    json_init(&wait_req);
+    const struct json_value *exec_in = req;
+    if (!is_cancel) {
+        if (!fj_svc_prepare_wait_req(req, &wait_req)) {
+            json_free(&wait_req);
+            return fj_svc_write_err_json(fd, "INTERNAL_ERROR", "failed to prepare wait slice");
+        }
+        exec_in = &wait_req;
+    }
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, NULL);
-    fj_svc_exec(st, req, &reply);
+    fj_svc_exec(st, exec_in, &reply);
+    json_free(&wait_req);
     if (reply.status == ZCL_COMMAND_STATUS_PASSED) {
         const char *state = json_get_str(json_get(&reply.data, "state"));
         if (is_cancel || (state && strcmp(state, "running") != 0))

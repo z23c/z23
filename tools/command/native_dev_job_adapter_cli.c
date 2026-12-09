@@ -142,6 +142,66 @@ int zcl_fj_svc_tunnel_rpc(const char *carrier, const char *route_file,
 }
 
 #if !defined(_WIN32)
+static bool fj_svc_resp_is_running(const char *resp_buf)
+{
+    if (!resp_buf || !*resp_buf) return false;
+    struct json_value root;
+    json_init(&root);
+    bool parsed = json_read(&root, resp_buf, strlen(resp_buf));
+    const struct json_value *ok = parsed ? json_get(&root, "ok") : NULL;
+    const struct json_value *data = parsed ? json_get(&root, "data") : NULL;
+    const char *state = data ? json_get_str(json_get(data, "state")) : NULL;
+    bool running = ok && ok->type == JSON_BOOL && json_get_bool(ok) &&
+                   state && strcmp(state, "running") == 0;
+    json_free(&root);
+    return running;
+}
+static int fj_svc_wait_slice_rpc(const char *carrier, const char *route_file,
+                                 const char *key_file, const char *job_id,
+                                 int64_t rem_ms, char *resp_buf,
+                                 size_t resp_cap, bool *timed_out)
+{
+    int64_t rem_s = rem_ms > 0 ? (rem_ms + 999) / 1000 : 1;
+    int64_t slice_s = rem_s > FJ_SVC_WAIT_SLICE_MAX_S ? FJ_SVC_WAIT_SLICE_MAX_S : rem_s;
+    char slice_json[192];
+    int n = snprintf(slice_json, sizeof slice_json,
+                     "{\"operation\":\"wait\",\"job_id\":\"%s\",\"timeout_s\":%lld}",
+                     job_id, (long long)slice_s);
+    if (n <= 0 || (size_t)n >= sizeof slice_json) return -1;
+    return zcl_fj_svc_tunnel_rpc(carrier, route_file, key_file, slice_json,
+                                 resp_buf, resp_cap, 30000, timed_out);
+}
+#endif
+
+int zcl_fj_svc_tunnel_wait_rpc(const char *carrier, const char *route_file,
+                               const char *key_file, const char *job_id,
+                               int64_t total_timeout_s, char *resp_buf,
+                               size_t resp_cap, bool *timed_out)
+{
+    if (timed_out) *timed_out = false;
+    if (resp_buf && resp_cap) resp_buf[0] = '\0';
+#if defined(_WIN32)
+    (void)carrier; (void)route_file; (void)key_file; (void)job_id;
+    (void)total_timeout_s;
+    return -1;
+#else
+    if (!job_id || !*job_id) return -1;
+    int64_t budget_s = total_timeout_s > 0 ? total_timeout_s : 1;
+    int64_t deadline = fj_svc_cli_now_ms() + budget_s * 1000;
+    for (;;) {
+        int64_t now = fj_svc_cli_now_ms();
+        int rc = fj_svc_wait_slice_rpc(carrier, route_file, key_file, job_id,
+                                       deadline - now, resp_buf, resp_cap, timed_out);
+        if (rc != 0 || (timed_out && *timed_out) || !fj_svc_resp_is_running(resp_buf))
+            return rc;
+        int64_t after = fj_svc_cli_now_ms();
+        if (after >= deadline) return rc;
+        if (after - now < 200) (void)poll(NULL, 0, 200);
+    }
+#endif
+}
+
+#if !defined(_WIN32)
 struct fj_svc_cli_opts {
     bool init_key;
     char key_file[1024];
@@ -301,8 +361,10 @@ static int fj_svc_run_loop(struct fj_svc_state *st, const struct fj_svc_cli_opts
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)sigaction(SIGINT, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
-    fprintf(stderr, "event=JOB_SVC_LISTENING listen_port=%u peers=%zu max_active=%u repo=%s\n",
-            (unsigned)port, st->peer_count, st->max_active, st->repo);
+    fprintf(stderr,
+            "event=JOB_SVC_LISTENING listen_port=%u peers=%zu max_active=%u wait_slice_max_s=%u repo=%s\n",
+            (unsigned)port, st->peer_count, st->max_active,
+            (unsigned)FJ_SVC_WAIT_SLICE_MAX_S, st->repo);
     fflush(stderr);
     int64_t deadline = fj_svc_cli_now_ms() + (int64_t)o->lifetime_s * 1000;
     while (!g_fj_svc_stop) {

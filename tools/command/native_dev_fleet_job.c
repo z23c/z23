@@ -507,14 +507,20 @@ static bool fj_tunnel_try_job_svc(struct zcl_command_reply *reply,
     if (!zcl_fleet_job_tunnel_job_key(route, job_key, sizeof job_key) ||
         !zcl_fleet_job_tunnel_key_available(job_key))
         return false;
-    if (!fj_tunnel_job_req_json(req_json, sizeof req_json, op, cwd, head, task,
-                                group, bundle, id, timeout, no_cache)) {
-        fj_fail(reply, "INVALID_INPUT", "the tunnel job request could not be serialized");
-        return true;
-    }
     bool timed_out = false;
-    int rc = zcl_fj_svc_tunnel_rpc(carrier, route, job_key, req_json, output,
+    int rc;
+    if (!strcmp(op, "wait")) {
+        rc = zcl_fj_svc_tunnel_wait_rpc(carrier, route, job_key, id, timeout,
+                                        output, sizeof output, &timed_out);
+    } else {
+        if (!fj_tunnel_job_req_json(req_json, sizeof req_json, op, cwd, head, task,
+                                    group, bundle, id, timeout, no_cache)) {
+            fj_fail(reply, "INVALID_INPUT", "the tunnel job request could not be serialized");
+            return true;
+        }
+        rc = zcl_fj_svc_tunnel_rpc(carrier, route, job_key, req_json, output,
                                    sizeof output, 250000, &timed_out);
+    }
     fj_dispatch_reply(reply, output, rc, timed_out, op, peer, slot, head,
                       id, meta, placement);
     return true;
