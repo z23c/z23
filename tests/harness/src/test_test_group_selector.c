@@ -1258,7 +1258,7 @@ static int test_dev_land_runner_fold(void)
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
         ASSERT(strstr(out, "SELECTED test_dev_land\n") == NULL);
-        for (unsigned s = 1; s <= 4; s++) {
+        for (unsigned s = 1; s <= 8; s++) {
             char line[80];
             snprintf(line, sizeof(line),
                      "SELECTED test_dev_land_shard_%02u\n", s);
@@ -4656,7 +4656,11 @@ static int test_proof_resolver_umbrellas(void)
         const char *complete[] = {"test_dev_land", "test_dev_land_shard_01",
                                   "test_dev_land_shard_02",
                                   "test_dev_land_shard_03",
-                                  "test_dev_land_shard_04"};
+                                  "test_dev_land_shard_04",
+                                  "test_dev_land_shard_05",
+                                  "test_dev_land_shard_06",
+                                  "test_dev_land_shard_07",
+                                  "test_dev_land_shard_08"};
         ASSERT(tgs_proof_resolver_selection("dev_land", legacy, 1));
         ASSERT(tgs_proof_resolver_selection("zcode_package_dev", package, 1));
         ASSERT(tgs_proof_resolver_selection("zcode_swarm_net", swarm, 1));
@@ -4666,14 +4670,18 @@ static int test_proof_resolver_umbrellas(void)
             "test_dev_land_shard_03", partial, 4));
         ASSERT(tgs_proof_resolver_selection(
             "test_dev_land test_dev_land_shard_01 test_dev_land_shard_02 "
-            "test_dev_land_shard_03 test_dev_land_shard_04", complete, 5));
+            "test_dev_land_shard_03 test_dev_land_shard_04 "
+            "test_dev_land_shard_05 test_dev_land_shard_06 "
+            "test_dev_land_shard_07 test_dev_land_shard_08", complete, 9));
         char out[4096];
         ASSERT_EQ(capture_command(
             "" TGS_LIST " --resolve-proof test_api dev_land "
             "test_api 2>/dev/null", out, sizeof(out)), 0);
         ASSERT_STR_EQ(out, "test_api\ntest_dev_land_shard_01\n"
             "test_dev_land_shard_02\ntest_dev_land_shard_03\n"
-            "test_dev_land_shard_04\ntest_dev_land_selfupgrade\n"
+            "test_dev_land_shard_04\ntest_dev_land_shard_05\n"
+            "test_dev_land_shard_06\ntest_dev_land_shard_07\n"
+            "test_dev_land_shard_08\ntest_dev_land_selfupgrade\n"
             "test_dev_land_window\n"
             "test_dev_land_remote\n");
         ASSERT_EQ(capture_command(

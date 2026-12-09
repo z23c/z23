@@ -4765,14 +4765,14 @@ gen-stamps-selftest:
 	nruns() { if [ -e "$$d/runs.log" ]; then wc -l < "$$d/runs.log" | tr -d ' '; else echo 0; fi; }; \
 	mk() { (cd "$$d" && $(MAKE) --no-print-directory -s out.h >/dev/null 2>&1) || fail "mini make failed"; }; \
 	echo one > "$$d/in.txt"; mk; [ "$$(nruns)" = 1 ] || fail "first build did not generate once"; \
-	touch -d '2001-01-01' "$$d/out.h"; \
+	touch -d '2020-01-01' "$$d/in.txt" "$$d/gen.sh"; touch -d '2020-01-02' "$$d/out.stamp"; touch -d '2001-01-01' "$$d/out.h"; \
 	mk; mk; [ "$$(nruns)" = 1 ] || fail "settled tree regenerated (header older than input, stamp fresh)"; \
-	sleep 1; echo two > "$$d/in.txt"; mk; \
+	echo two > "$$d/in.txt"; mk; \
 	[ "$$(nruns)" = 2 ] && cmp -s "$$d/in.txt" "$$d/out.h" || fail "changed input did not regenerate the output"; \
 	mk; [ "$$(nruns)" = 2 ] || fail "regenerated tree not settled"; \
 	rm -f "$$d/out.h"; mk; \
 	[ "$$(nruns)" = 3 ] && [ -e "$$d/out.h" ] || fail "missing output was not regenerated"; \
-	sleep 1; touch "$$d/gen.sh"; mk; [ "$$(nruns)" = 4 ] || fail "changed generator did not rerun"; \
+	touch -d '2020-01-02' "$$d/out.stamp"; touch "$$d/gen.sh"; mk; [ "$$(nruns)" = 4 ] || fail "changed generator did not rerun"; \
 	root="$$(pwd)"; sc="$${GEN_STAMPS_SCRATCH:-$$HOME/.cache/development-scratch/z23}"; \
 	mkdir -p "$$sc"; w="$$(mktemp -d "$$sc/gen-stamps-selftest.XXXXXX")"; rmdir "$$w"; \
 	trap 'git -C "$$root" worktree remove --force "$$w" >/dev/null 2>&1 || :; rm -rf "$$d" "$$w"; git -C "$$root" worktree prune' EXIT HUP INT TERM; \
@@ -4798,36 +4798,48 @@ gen-stamps-selftest:
 	    [ "$$(tr '\n' ' ' < "$$d/gen.log" | sed 's/ $$//')" = "$$glog" ] || fail "$$what: generator runs were '$$(tr '\n' ' ' < "$$d/gen.log")', expected '$$glog'"; }; \
 	p "real build of the four headers"; rmk; for f in $$stamps $$hdrs; do [ -e "$$w/$$f" ] || fail "real build did not produce $$f"; done; \
 	cp "$$w/tools/dev/source-identity.sh" "$$w/tools/dev/source-identity-real.sh"; \
-	printf '%s\n' '#!/bin/sh' "[ \"\$$1\" != capture-record ] || echo capture >> '$$d/captures'" \
+	printf '%s\n' '#!/bin/sh' "[ \"\$$1\" != capture-record ] || echo capture >> \"\$${GEN_STAMPS_CAP:-$$d/captures}\"" \
 	  'exec "$$(dirname "$$0")/source-identity-real.sh" "$$@"' > "$$w/tools/dev/source-identity.sh"; \
 	chmod +x "$$w/tools/dev/source-identity.sh"; \
-	: > "$$d/captures"; \
-	(cd "$$w" && env -u MAKEFLAGS -u MAKELEVEL $(MAKE) --no-print-directory -qp $$hdrs >/dev/null 2>&1) || [ $$? = 1 ] || fail "header query failed"; \
-	[ ! -s "$$d/captures" ] || fail "header-only parse captured source identity"; \
-	(cd "$$w" && env -u MAKEFLAGS -u MAKELEVEL $(MAKE) --no-print-directory -qp $$stamps >/dev/null 2>&1) || [ $$? = 1 ] || fail "stamp query failed"; \
-	[ ! -s "$$d/captures" ] || fail "stamp-only parse captured source identity"; \
+	: > "$$d/captures.h"; : > "$$d/captures.s"; \
+	(cd "$$w" && rc=0; env -u MAKEFLAGS -u MAKELEVEL GEN_STAMPS_CAP="$$d/captures.h" $(MAKE) --no-print-directory -qp $$hdrs >/dev/null 2>&1 || rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 1 ]) & p_h=$$!; \
+	(cd "$$w" && rc=0; env -u MAKEFLAGS -u MAKELEVEL GEN_STAMPS_CAP="$$d/captures.s" $(MAKE) --no-print-directory -qp $$stamps >/dev/null 2>&1 || rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 1 ]) & p_s=$$!; \
+	idx=0; pids=""; \
 	for goals in "$$hdrs help" "help $$hdrs" "$$hdrs z23" "z23 $$hdrs" ""; do \
-	  : > "$$d/captures"; \
-	  (cd "$$w" && env -u MAKEFLAGS -u MAKELEVEL $(MAKE) --no-print-directory -qp $$goals >/dev/null 2>&1) || [ $$? = 1 ] || fail "mixed/default query failed"; \
-	  [ -s "$$d/captures" ] || fail "mixed/default parse skipped source identity"; \
+	  idx=$$((idx + 1)); : > "$$d/captures.$$idx"; \
+	  (cd "$$w" && rc=0; env -u MAKEFLAGS -u MAKELEVEL GEN_STAMPS_CAP="$$d/captures.$$idx" $(MAKE) --no-print-directory -qp $$goals >/dev/null 2>&1 || rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 1 ]) & pids="$$pids $$!"; \
+	done; \
+	wait "$$p_h" || fail "header query failed"; [ ! -s "$$d/captures.h" ] || fail "header-only parse captured source identity"; \
+	wait "$$p_s" || fail "stamp query failed"; [ ! -s "$$d/captures.s" ] || fail "stamp-only parse captured source identity"; \
+	idx=0; for pid in $$pids; do \
+	  idx=$$((idx + 1)); wait "$$pid" || fail "mixed/default query failed"; \
+	  [ -s "$$d/captures.$$idx" ] || fail "mixed/default parse skipped source identity"; \
 	done; \
 	mv "$$w/tools/dev/source-identity-real.sh" "$$w/tools/dev/source-identity.sh"; \
+	for f in $(TMPL_SRC) $(SITE_CSS_SRC) $(INSTALL_SH_SRC) Makefile tools/gen_templates.c tools/native_tunnel_sources.def; do \
+	  [ ! -e "$$w/$$f" ] || touch -d '2020-01-01' "$$w/$$f"; \
+	done; \
+	for s in $$stamps; do touch -d '2020-01-02' "$$w/$$s"; done; \
 	for h in $$hdrs; do touch -d '2001-01-01' "$$w/$$h"; done; \
 	p "settled-tree rerun"; before="$$(snap)"; lmk; lmk; after="$$(snap)"; \
 	expect "settled tree" 00000000 ""; \
-	p "touched .chtml rerun"; sleep 1; touch "$$chtml"; before="$$(snap)"; lmk; after="$$(snap)"; \
+	p "touched .chtml rerun"; touch "$$chtml"; before="$$(snap)"; lmk; after="$$(snap)"; \
 	expect "touched .chtml" 10000000 "$(TMPL_DIR)"; \
-	p "touched site.css rerun"; sleep 1; touch "$$w/$(SITE_CSS_SRC)"; before="$$(snap)"; lmk; after="$$(snap)"; \
+	p "touched site.css rerun"; touch "$$w/$(SITE_CSS_SRC)"; before="$$(snap)"; lmk; after="$$(snap)"; \
 	expect "touched site.css" 01000000 "--single-css"; \
-	p "touched install script rerun"; sleep 1; touch "$$w/$(INSTALL_SH_SRC)"; before="$$(snap)"; lmk; after="$$(snap)"; \
+	p "touched install script rerun"; touch "$$w/$(INSTALL_SH_SRC)"; before="$$(snap)"; lmk; after="$$(snap)"; \
 	expect "touched install script" 00100000 "--single-text"; \
-	p "touched Makefile rerun"; sleep 1; touch "$$w/Makefile"; before="$$(snap)"; lmk; after="$$(snap)"; \
+	p "touched Makefile rerun"; touch "$$w/Makefile"; before="$$(snap)"; lmk; after="$$(snap)"; \
 	expect "touched Makefile" 00010000 ""; \
+	for s in $$stamps; do touch -d '2020-01-03' "$$w/$$s"; done; \
+	for f in $(TMPL_SRC) $(SITE_CSS_SRC) $(INSTALL_SH_SRC) Makefile tools/gen_templates.c tools/native_tunnel_sources.def; do \
+	  [ ! -e "$$w/$$f" ] || touch -d '2020-01-01' "$$w/$$f"; \
+	done; \
 	for n in 1 2 3 4; do \
 	  h="$$(echo "$$hdrs" | cut -d' ' -f$$n)"; \
 	  case $$n in 1) g="$(TMPL_DIR)"; mask=10001000;; 2) g="--single-css"; mask=01000100;; \
 	    3) g="--single-text"; mask=00100010;; 4) g=""; mask=00010001;; esac; \
-	  p "deleted $$h rerun"; sleep 1; rm -f "$$w/$$h"; \
+	  p "deleted $$h rerun"; rm -f "$$w/$$h"; \
 	  before="$$(for f in $$stamps $$hdrs; do if [ -e "$$w/$$f" ]; then stat -c '%y' "$$w/$$f" | tr -d ' :.+-'; else echo gone; fi; done | tr '\n' ' ')"; \
 	  lmk; [ -e "$$w/$$h" ] || fail "deleted $$h was not regenerated"; after="$$(snap)"; \
 	  expect "deleted $$h" "$$mask" "$$g"; \

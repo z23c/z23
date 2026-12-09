@@ -19255,14 +19255,20 @@ static int test_ic_proof_umbrella_union(void)
             plan.path_groups_len = plan.closure_groups_len = 1;
             ASSERT(zcl_dev_proof_test_build_test_selector(
                 &plan, ".", selector, sizeof(selector), &count, gated, sizeof(gated)));
-            ASSERT(count == 4);
+            ASSERT(count == 8);
             ASSERT_STR_EQ(selector, "test_dev_land_shard_01,test_dev_land_shard_02,"
-                                    "test_dev_land_shard_03,test_dev_land_shard_04");
+                                    "test_dev_land_shard_03,test_dev_land_shard_04,"
+                                    "test_dev_land_shard_05,test_dev_land_shard_06,"
+                                    "test_dev_land_shard_07,test_dev_land_shard_08");
             ASSERT(!ic_selector_has(selector, "test_dev_land"));
             ASSERT(ic_selector_has(selector, "test_dev_land_shard_01"));
             ASSERT(ic_selector_has(selector, "test_dev_land_shard_02"));
             ASSERT(ic_selector_has(selector, "test_dev_land_shard_03"));
             ASSERT(ic_selector_has(selector, "test_dev_land_shard_04"));
+            ASSERT(ic_selector_has(selector, "test_dev_land_shard_05"));
+            ASSERT(ic_selector_has(selector, "test_dev_land_shard_06"));
+            ASSERT(ic_selector_has(selector, "test_dev_land_shard_07"));
+            ASSERT(ic_selector_has(selector, "test_dev_land_shard_08"));
             ASSERT(!gated[0]);
         }
         memset(&plan, 0, sizeof(plan));

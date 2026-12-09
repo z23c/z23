@@ -3645,7 +3645,7 @@ _test_next:;
     return failures;
 }
 
-int test_dev_land_train_cases(void)
+int test_dev_land_train_cases_01(void)
 {
     int failures = 0;
     failures += test_dev_land_train_observation_stop();
@@ -3663,6 +3663,12 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_red_falls_back_to_singles();
     failures += test_dev_land_train_red_bisects();
     failures += test_dev_land_train_failed_evidence();
+    return failures;
+}
+
+int test_dev_land_train_cases_02(void)
+{
+    int failures = 0;
     failures += test_dev_land_train_split_cancel();
     failures += test_dev_land_train_split_eight();
     failures += test_dev_land_train_split_twenty_four();
@@ -3678,6 +3684,12 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_split_uncertain_push();
     failures += test_dev_land_train_failed_held_head();
     failures += test_dev_land_train_failed_held_member();
+    return failures;
+}
+
+int test_dev_land_train_cases_03(void)
+{
+    int failures = 0;
     failures += test_dev_land_train_red_then_singles_land();
     failures += test_dev_land_train_held_row_skipped();
     failures += test_dev_land_train_cancelled_row_skipped();
@@ -3693,6 +3705,12 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_speculative_author_tip();
     failures += test_dev_land_forecast_order();
     failures += test_dev_land_forecast_cumulative(false);
+    return failures;
+}
+
+int test_dev_land_train_cases_04(void)
+{
+    int failures = 0;
     failures += test_dev_land_forecast_cumulative(true);
     failures += test_dev_land_forecast_page();
     failures += test_dev_land_forecast_work_cap();
@@ -3709,6 +3727,16 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_speculative_unsigned();
     failures += test_dev_land_speculative_stale_scratch();
     failures += test_dev_land_speculative_bundle_exclusive();
+    return failures;
+}
+
+int test_dev_land_train_cases(void)
+{
+    int failures = 0;
+    failures += test_dev_land_train_cases_01();
+    failures += test_dev_land_train_cases_02();
+    failures += test_dev_land_train_cases_03();
+    failures += test_dev_land_train_cases_04();
     return failures;
 }
 
