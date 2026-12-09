@@ -3163,6 +3163,197 @@ static int test_mail_post_ack_checks(void)
     return failures;
 }
 
+extern size_t zcl_devagent_mail_test_post_seq_scans(bool reset);
+
+static bool dvx_post_seq(const char *body, long long *seq_out,
+                         char *err_code, size_t err_cap)
+{
+    struct dvx_call c;
+    dvx_post(&c, "alice", "bob", "note", body);
+    bool ran = dvx_run(&c);
+    bool ok = ran && dvx_ok(&c);
+    if (ok && seq_out)
+        *seq_out = dvx_int(&c, "seq");
+    if (err_code && err_cap)
+        (void)snprintf(err_code, err_cap, "%s", c.reply.error.code);
+    dvx_end(&c);
+    return ok;
+}
+
+static bool dvx_write_file_exact(const char *path, const char *bytes, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool wrote = (n == 0) || fwrite(bytes, 1, n, f) == n;
+    return fclose(f) == 0 && wrote;
+}
+
+static int test_mail_post_seq_fast_path(void)
+{
+    int failures = 0;
+    TEST("mail: monotonic post seq uses O(1) cache across consecutive posts") {
+        long long seq = 0;
+        dvx_isolate("seq_fast");
+        (void)zcl_devagent_mail_test_post_seq_scans(true);
+        for (long long want = 1; want <= 20; want++) {
+            ASSERT(dvx_post_seq("fast-path row", &seq, NULL, 0));
+            ASSERT_EQ(seq, want);
+        }
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(false), (size_t)0);
+#endif
+        dvx_restore();
+        PASS();
+    } _test_next:;
+    dvx_restore();
+    return failures;
+}
+
+static int test_mail_post_seq_external_mutation(void)
+{
+    int failures = 0;
+    TEST("mail: external append, rewrite, truncation and corruption invalidate seq cache") {
+        char dir[1024], outbox[1200], err[64];
+        long long seq = 0;
+        static const char row7[] =
+            "{\"seq\":7,\"ts\":\"2026-01-01T00:00:00Z\",\"from\":\"a\","
+            "\"to\":\"b\",\"kind\":\"note\",\"body\":\"row\",\"ref\":\"\"}\n";
+        dvx_isolate("seq_ext");
+        ASSERT(dvx_post_seq("seed", &seq, NULL, 0));
+        ASSERT_EQ(seq, 1);
+        /* External append jumps seq to 500; cache must miss and rescan. */
+        dvx_import_append("outbox",
+            "{\"seq\":500,\"ts\":\"2026-01-01T00:00:00Z\",\"from\":\"ext\","
+            "\"to\":\"*\",\"kind\":\"note\",\"body\":\"ext\",\"ref\":\"\"}\n");
+        (void)zcl_devagent_mail_test_post_seq_scans(true);
+        ASSERT(dvx_post_seq("after-append", &seq, NULL, 0));
+        ASSERT_EQ(seq, 501);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        ASSERT(dvx_post_seq("after-reseed", &seq, NULL, 0));
+        ASSERT_EQ(seq, 502);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)0);
+#endif
+        /* External truncation/replacement to seq 7; cache must miss. */
+        dvx_maildir(dir, sizeof(dir));
+        ASSERT(snprintf(outbox, sizeof(outbox), "%s/outbox.jsonl", dir) > 0);
+        ASSERT(dvx_write_file_exact(outbox, row7, sizeof(row7) - 1));
+        ASSERT(dvx_post_seq("after-truncate", &seq, NULL, 0));
+        ASSERT_EQ(seq, 8);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        ASSERT(dvx_post_seq("after-truncate-fast", &seq, NULL, 0));
+        ASSERT_EQ(seq, 9);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)0);
+#endif
+        /* Malformed/unterminated external tail still fails with MAIL_READ_FAILED. */
+        dvx_import_append("outbox", "{\"seq\":11");
+        ASSERT(!dvx_post_seq("after-corrupt", &seq, err, sizeof(err)));
+        ASSERT_STR_EQ(err, "MAIL_READ_FAILED");
+        dvx_restore();
+        PASS();
+    } _test_next:;
+    dvx_restore();
+    return failures;
+}
+
+static int test_mail_post_seq_cache_recovery(void)
+{
+    int failures = 0;
+    TEST("mail: missing, empty, or corrupted post.lock cache falls back cleanly") {
+        char dir[1024], lock_path[1200];
+        long long seq = 0;
+        dvx_isolate("seq_cache_recover");
+        dvx_maildir(dir, sizeof(dir));
+        ASSERT(snprintf(lock_path, sizeof(lock_path), "%s/post.lock", dir) > 0);
+        ASSERT(dvx_post_seq("one", &seq, NULL, 0));
+        ASSERT_EQ(seq, 1);
+        ASSERT(dvx_post_seq("two", &seq, NULL, 0));
+        ASSERT_EQ(seq, 2);
+        /* Corrupt post.lock contents -> fallback scan -> seq 3 -> re-seeded. */
+        ASSERT(dvx_write_file_exact(lock_path, "corrupt-seq-cache\n", 18));
+        (void)zcl_devagent_mail_test_post_seq_scans(true);
+        ASSERT(dvx_post_seq("three", &seq, NULL, 0));
+        ASSERT_EQ(seq, 3);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        ASSERT(dvx_post_seq("four", &seq, NULL, 0));
+        ASSERT_EQ(seq, 4);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)0);
+#endif
+        /* Truncate post.lock to empty -> fallback scan -> seq 5. */
+        ASSERT(dvx_write_file_exact(lock_path, "", 0));
+        ASSERT(dvx_post_seq("five", &seq, NULL, 0));
+        ASSERT_EQ(seq, 5);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        /* Delete post.lock -> fallback scan -> seq 6 -> re-seeded -> seq 7 fast. */
+        ASSERT_EQ(remove(lock_path), 0);
+        ASSERT(dvx_post_seq("six", &seq, NULL, 0));
+        ASSERT_EQ(seq, 6);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        ASSERT(dvx_post_seq("seven", &seq, NULL, 0));
+        ASSERT_EQ(seq, 7);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(false), (size_t)0);
+#endif
+        dvx_restore();
+        PASS();
+    } _test_next:;
+    dvx_restore();
+    return failures;
+}
+
+static int test_mail_post_seq_same_size_inplace(void)
+{
+    int failures = 0;
+    TEST("mail: same-size in-place rewrite invalidates seq cache via tail hash") {
+        char dir[1024], outbox[1200], buf[512];
+        long long seq = 0;
+        dvx_isolate("seq_same_size");
+        dvx_maildir(dir, sizeof(dir));
+        ASSERT(snprintf(outbox, sizeof(outbox), "%s/outbox.jsonl", dir) > 0);
+        ASSERT(dvx_post_seq("same-size-body", &seq, NULL, 0));
+        ASSERT_EQ(seq, 1);
+        /* Read the exact row, mutate only `"seq":1` -> `"seq":9` (exact same
+         * byte length, same inode, same mtime jiffy), and overwrite in place. */
+        FILE *f = fopen(outbox, "rb");
+        ASSERT(f != NULL);
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        ASSERT_EQ(fclose(f), 0);
+        ASSERT(n > 0 && n < sizeof(buf) - 1);
+        buf[n] = '\0';
+        char *p = strstr(buf, "\"seq\":1,");
+        ASSERT(p != NULL);
+        p[6] = '9';
+        ASSERT(dvx_write_file_exact(outbox, buf, n));
+        (void)zcl_devagent_mail_test_post_seq_scans(true);
+        ASSERT(dvx_post_seq("after-inplace", &seq, NULL, 0));
+        ASSERT_EQ(seq, 10);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(true), (size_t)1);
+#endif
+        ASSERT(dvx_post_seq("after-inplace-fast", &seq, NULL, 0));
+        ASSERT_EQ(seq, 11);
+#if !defined(_WIN32)
+        ASSERT_EQ(zcl_devagent_mail_test_post_seq_scans(false), (size_t)0);
+#endif
+        dvx_restore();
+        PASS();
+    } _test_next:;
+    dvx_restore();
+    return failures;
+}
+
 int test_devagent_mail(void);
 int test_devagent_mail(void)
 {
@@ -3171,6 +3362,10 @@ int test_devagent_mail(void)
 
     failures += test_mail_read_side_checks();
     failures += test_mail_post_ack_checks();
+    failures += test_mail_post_seq_fast_path();
+    failures += test_mail_post_seq_external_mutation();
+    failures += test_mail_post_seq_same_size_inplace();
+    failures += test_mail_post_seq_cache_recovery();
 
     dvx_restore();
     if (failures == 0)

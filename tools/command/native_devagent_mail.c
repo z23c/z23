@@ -226,6 +226,16 @@ static size_t dvm_test_max_seq_scans;
 static unsigned long long dvm_test_prefix_bytes;
 static unsigned long long dvm_test_content_reads;
 static size_t dvm_test_ack_writes;
+static size_t dvm_test_post_seq_scans;
+
+size_t zcl_devagent_mail_test_post_seq_scans(bool reset);
+size_t zcl_devagent_mail_test_post_seq_scans(bool reset)
+{
+    size_t n = dvm_test_post_seq_scans;
+    if (reset)
+        dvm_test_post_seq_scans = 0;
+    return n;
+}
 
 void zcl_devagent_mail_test_set_after_brief_probe(
     zcl_devagent_mail_test_hook_fn hook)
@@ -1137,9 +1147,176 @@ static const struct dvm_fail_info *dvm_post_validate(
     return dvm_post_check_body_from_ref(in);
 }
 
+/* O(1) sequence cache stored inside post.lock (held exclusively across
+ * sequence allocation and append). Validated against outbox.jsonl's device,
+ * inode, size, timestamps, and tail hash; any mismatch, missing/malformed
+ * cache, or platform without POSIX stat identity falls back to the full scan. */
+#if defined(_WIN32)
+static bool dvm_post_seq_cached(struct platform_private_file *lock,
+                                const char *outbox, long long *next)
+{
+    (void)lock;
+    (void)outbox;
+    (void)next;
+    return false;
+}
+
+static void dvm_post_seq_cache_store(struct platform_private_file *lock,
+                                     const char *outbox, long long last_seq)
+{
+    (void)lock;
+    (void)outbox;
+    (void)last_seq;
+}
+#else
+#define DVM_POST_SEQ_TAIL_BYTES 512u
+#define DVM_POST_SEQ_RECORD_CAP 256u
+
+struct dvm_post_seq_state {
+    unsigned long long dev;
+    unsigned long long ino;
+    unsigned long long size;
+    long long mtime_sec;
+    long long mtime_nsec;
+    long long ctime_sec;
+    long long ctime_nsec;
+    unsigned long long tail_hash;
+    long long last_seq;
+};
+
+static unsigned long long dvm_post_tail_hash(const unsigned char *buf, size_t n)
+{
+    unsigned long long h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned long long)buf[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static bool dvm_pread_exact(int fd, unsigned char *buf, size_t want, off_t off)
+{
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = pread(fd, buf + got, want - got, off + (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static bool dvm_post_outbox_probe(const char *outbox,
+                                  struct dvm_post_seq_state *snap)
+{
+    struct stat st;
+    unsigned char tail[DVM_POST_SEQ_TAIL_BYTES];
+    int fd = open(outbox, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        (void)close(fd);
+        return false;
+    }
+    size_t want = (unsigned long long)st.st_size < sizeof(tail)
+                      ? (size_t)st.st_size
+                      : sizeof(tail);
+    bool read_ok = dvm_pread_exact(fd, tail, want, st.st_size - (off_t)want);
+    (void)close(fd);
+    if (!read_ok || tail[want - 1] != '\n')
+        return false;
+    snap->dev = (unsigned long long)st.st_dev;
+    snap->ino = (unsigned long long)st.st_ino;
+    snap->size = (unsigned long long)st.st_size;
+#if defined(__APPLE__)
+    snap->mtime_sec = (long long)st.st_mtimespec.tv_sec;
+    snap->mtime_nsec = (long long)st.st_mtimespec.tv_nsec;
+    snap->ctime_sec = (long long)st.st_ctimespec.tv_sec;
+    snap->ctime_nsec = (long long)st.st_ctimespec.tv_nsec;
+#else
+    snap->mtime_sec = (long long)st.st_mtim.tv_sec;
+    snap->mtime_nsec = (long long)st.st_mtim.tv_nsec;
+    snap->ctime_sec = (long long)st.st_ctim.tv_sec;
+    snap->ctime_nsec = (long long)st.st_ctim.tv_nsec;
+#endif
+    snap->tail_hash = dvm_post_tail_hash(tail, want);
+    snap->last_seq = 0;
+    return true;
+}
+
+static bool dvm_post_seq_cache_load(struct platform_private_file *lock,
+                                    struct dvm_post_seq_state *cached)
+{
+    uint64_t fsize = 0;
+    char buf[DVM_POST_SEQ_RECORD_CAP];
+    int consumed = 0;
+    if (!platform_private_file_size(lock, &fsize) ||
+        fsize == 0 || fsize >= sizeof(buf) ||
+        !platform_private_file_read_at(lock, buf, (size_t)fsize, 0))
+        return false;
+    buf[fsize] = '\0';
+    if (memchr(buf, '\0', (size_t)fsize) != NULL)
+        return false;
+    int matched = sscanf(buf, "v1 %llu %llu %llu %lld %lld %lld %lld %llu %lld%n",
+                         &cached->dev, &cached->ino, &cached->size,
+                         &cached->mtime_sec, &cached->mtime_nsec,
+                         &cached->ctime_sec, &cached->ctime_nsec,
+                         &cached->tail_hash, &cached->last_seq, &consumed);
+    return matched == 9 && consumed + 1 == (int)fsize &&
+           buf[consumed] == '\n' &&
+           cached->size > 0 && cached->last_seq >= 1 &&
+           cached->last_seq < LLONG_MAX;
+}
+
+static bool dvm_post_seq_state_match(const struct dvm_post_seq_state *a,
+                                     const struct dvm_post_seq_state *b)
+{
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
+           a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+           a->tail_hash == b->tail_hash;
+}
+
+static bool dvm_post_seq_cached(struct platform_private_file *lock,
+                                const char *outbox, long long *next)
+{
+    struct dvm_post_seq_state cached, current;
+    if (!dvm_post_seq_cache_load(lock, &cached) ||
+        !dvm_post_outbox_probe(outbox, &current) ||
+        !dvm_post_seq_state_match(&cached, &current))
+        return false;
+    *next = cached.last_seq + 1;
+    return true;
+}
+
+static void dvm_post_seq_cache_store(struct platform_private_file *lock,
+                                     const char *outbox, long long last_seq)
+{
+    struct dvm_post_seq_state snap;
+    char buf[DVM_POST_SEQ_RECORD_CAP];
+    if (last_seq < 1 || last_seq == LLONG_MAX ||
+        !dvm_post_outbox_probe(outbox, &snap)) {
+        (void)platform_private_file_truncate(lock, 0);
+        return;
+    }
+    int n = snprintf(buf, sizeof(buf),
+                     "v1 %llu %llu %llu %lld %lld %lld %lld %llu %lld\n",
+                     snap.dev, snap.ino, snap.size,
+                     snap.mtime_sec, snap.mtime_nsec,
+                     snap.ctime_sec, snap.ctime_nsec,
+                     snap.tail_hash, last_seq);
+    if (n <= 0 || (size_t)n >= sizeof(buf) ||
+        !platform_private_file_write_at(lock, buf, (size_t)n, 0) ||
+        !platform_private_file_truncate(lock, (uint64_t)n))
+        (void)platform_private_file_truncate(lock, 0);
+}
+#endif
+
 /* Next seq: one plus the largest seq already present. The caller holds the
  * mail post lock through the append, so concurrent posters cannot reuse it. */
-static bool dvm_post_next_seq(const char *outbox, long long *next)
+static bool dvm_post_next_seq_scan(const char *outbox, long long *next)
 {
     long long seq = 0;
     FILE *f = fopen(outbox, "r");
@@ -1148,6 +1325,9 @@ static bool dvm_post_next_seq(const char *outbox, long long *next)
         *next = 1;
         return true;
     }
+#ifdef ZCL_TESTING
+    dvm_test_post_seq_scans++;
+#endif
     char buf[DVM_LINE_CAP];
     while (fgets(buf, sizeof(buf), f)) {
         long long s;
@@ -1164,6 +1344,14 @@ static bool dvm_post_next_seq(const char *outbox, long long *next)
     if (!read_ok) return false;
     *next = seq < 1 ? 1 : seq;
     return true;
+}
+
+static bool dvm_post_next_seq(struct platform_private_file *lock,
+                              const char *outbox, long long *next)
+{
+    if (dvm_post_seq_cached(lock, outbox, next))
+        return true;
+    return dvm_post_next_seq_scan(outbox, next);
 }
 
 /* Append line (len bytes) to the private outbox, per platform. Returns
@@ -1420,6 +1608,15 @@ static bool dvm_probe_absent(bool probe, int existing,
     return true;
 }
 
+static bool dvm_post_finish(struct platform_private_file *lock,
+                            const char *outbox, long long seq, bool written)
+{
+    if (written)
+        dvm_post_seq_cache_store(lock, outbox, seq);
+    platform_private_file_close(lock);
+    return written;
+}
+
 static bool dvm_post_locked(const struct dvm_post_input *in,
                             struct zcl_command_reply *reply,
                             const char *maildir, const char *outbox,
@@ -1455,14 +1652,13 @@ static bool dvm_post_locked(const struct dvm_post_input *in,
         return synced;
     }
     if (key) *seq = next_seq;
-    else if (!dvm_post_next_seq(outbox, seq)) {
+    else if (!dvm_post_next_seq(&lock, outbox, seq)) {
         platform_private_file_close(&lock);
         dvm_fail(reply, "MAIL_READ_FAILED", "cannot read the private outbox", outbox);
         return false;
     }
     bool written = dvm_post_append(in, reply, maildir, outbox, ts, key, *seq);
-    platform_private_file_close(&lock);
-    return written;
+    return dvm_post_finish(&lock, outbox, *seq, written);
 }
 
 static void dvm_post(const struct zcl_command_request *req,
