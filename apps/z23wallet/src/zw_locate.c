@@ -512,12 +512,12 @@ static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpo
     ep->conf_path[0] = 0;
     if (!zw_cookie_load(ep)) { tried(rep, dir, "no .cookie"); return false; }
     ep->profile = ZW_PROFILE_Z23;
-    ep->testnet = zw_public_testnet(o);
+    ep->testnet = zw_public_testnet(o) || o->profile == ZW_PROFILE_RELEASE2;
     ep->regtest = false;
     ep->port = Z23_DEFAULT_PORT;
     if (o->rpcport) ep->port = o->rpcport;
-    else if (ep->testnet || o->profile == ZW_PROFILE_RELEASE2) {
-        if (!read_z23_port(ep->datadir, ep->testnet ? LEGACY_TESTNET_PORT : 28123, &ep->port))
+    else if (ep->testnet) {
+        if (!read_z23_port(ep->datadir, o->profile == ZW_PROFILE_RELEASE2 ? 28123 : LEGACY_TESTNET_PORT, &ep->port))
             goto bad_port;
     } else if (read_small(dir, ".rpcport", buf, sizeof(buf), &len)) {
         long p = parse_port(trim(buf));

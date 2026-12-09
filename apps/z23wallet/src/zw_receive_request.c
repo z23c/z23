@@ -25,9 +25,10 @@ static bool make_request(const struct zw_model *m, const char *address, const ch
     zw_decimal(zat, decimal, sizeof(decimal));
     if (!zw_memo_hex(&recipient, hex, sizeof(hex))) return false;
     int n = snprintf(uri, cap, "zclassic:%s?amt=%s%s%s", address, decimal, hex[0] ? "&memo=" : "", hex);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    if (network >= 3) return true;
     struct zapp_payment parsed;
-    return n > 0 && (size_t)n < cap &&
-           zapp_payment_parse_qt(uri, (size_t)n, (enum zapp_pay_network)network, &parsed) == ZAPP_PAY_OK;
+    return zapp_payment_parse_qt(uri, (size_t)n, (enum zapp_pay_network)network, &parsed) == ZAPP_PAY_OK;
 }
 
 bool zw_receive_request_publish(const struct zw_model *m, struct gui_ui *ui)

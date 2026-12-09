@@ -53,7 +53,7 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
     if (!m || m->conn != ZW_CONN_ONLINE)
         return "Connect to your node to see a receive address.";
     if (m->rcv.transparent) return transparent_note(m, addr);
-    if (zw_ironwood_network_name(m))
+    if (zw_ironwood_chain(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
     if (m->rcv.creating) return "Creating your private receive address.";

@@ -24,7 +24,7 @@ struct zw_worker {
     struct gui_window *win;
     struct zw_rpc *rpc;
     struct zw_receive_request receive_request;
-    char check_transparent[36];
+    char check_transparent[48];
     uint32_t pending; /* bitmask of queries */
     bool chain_has_sse;
     uint32_t gens[ZW_Q_FAUCET + 1], phrase_ticket;
@@ -231,13 +231,16 @@ bool zw_worker_faucet(struct zw_worker *w, const struct zw_model *m)
     zw_mutex_lock(&w->mu);
     bool ready = !w->fauceting && !(w->pending & (1u << ZW_Q_FAUCET));
     if (ready) {
-        w->faucet = (struct zw_faucet_job){.port = m->port, .profile = m->profile, .regtest = m->regtest};
+        w->faucet = (struct zw_faucet_job){
+            .port = m->port, .profile = m->profile, .regtest = m->regtest,
+            .ironwood = zw_ironwood_release2_chain(m)
+        };
         zw_copy(w->faucet.datadir, sizeof(w->faucet.datadir), m->datadir);
         if (m->bal) {
             for (size_t i = 0; i < m->bal->n; i++) {
                 const char *addr = m->bal->rows[i].addr;
                 if (zw_receive_transparent_valid(addr, true)) {
-                    memcpy(w->faucet.address, addr, sizeof(w->faucet.address));
+                    zw_copy(w->faucet.address, sizeof(w->faucet.address), addr);
                     break;
                 }
             }

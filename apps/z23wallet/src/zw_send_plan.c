@@ -188,26 +188,36 @@ static bool base58check_ok(const char *a, size_t n)
 
 bool zw_receive_transparent_valid(const char *address, bool testnet)
 {
-    if (!address || strlen(address) != 35) return false;
-    uint8_t raw[26];
-    if (b58_decode(address, 35, raw, sizeof(raw)) != sizeof(raw)) return false;
-    /* getnewaddress issues P2PKH addresses. Regtest shares the testnet prefix. */
-    return raw[0] == (testnet ? 0x1d : 0x1c) && raw[1] == (testnet ? 0x25 : 0xb8) &&
-           checksum_ok(raw, sizeof(raw));
+    if (!address) return false;
+    size_t n = strlen(address);
+    uint8_t raw[28];
+    if (n == 35) {
+        return b58_decode(address, 35, raw, 26) == 26 &&
+               raw[0] == (testnet ? 0x1d : 0x1c) && raw[1] == (testnet ? 0x25 : 0xb8) &&
+               checksum_ok(raw, 26);
+    }
+    if (testnet && n == 38) {
+        return b58_decode(address, 38, raw, 28) == 28 &&
+               raw[0] == 0x23 && raw[1] == 0x49 && raw[2] == 0x52 && raw[3] == 0x10 &&
+               checksum_ok(raw, 28);
+    }
+    return false;
 }
 
-/* ^z[a-z0-9]{77}$ or ^z(regtest|test)sapling[a-z0-9]{76}, case-insensitive. */
+/* ^z[a-z0-9]{77}$ or ^z(regtest|test|iron)sapling[a-z0-9]{76}, case-insensitive. */
 static bool sapling_shape(const char *a, size_t n)
 {
     if (n == 78 && alnum_from(a, 1, n)) return true;
-    if (starts_ci(a, "ztestsapling")) return n == 88 && alnum_from(a, 12, n);
+    if (starts_ci(a, "ztestsapling") || starts_ci(a, "zironsapling"))
+        return n == 88 && alnum_from(a, 12, n);
     return starts_ci(a, "zregtestsapling") && n == 91 && alnum_from(a, 15, n);
 }
 
-/* ^t[a-z0-9]{34}$ or ^z[a-z0-9]{94}$ (case-insensitive) plus base58check. */
+/* ^t[a-z0-9]{34}$, ^N3ty[a-zA-Z0-9]{34}$ or ^z[a-z0-9]{94}$ plus base58check. */
 static enum zw_addr_type base58_type(const char *a, size_t n)
 {
-    bool t = (a[0] == 't' || a[0] == 'T') && n == 35, z = (a[0] == 'z' || a[0] == 'Z') && n == 95;
+    bool t = ((a[0] == 't' || a[0] == 'T') && n == 35) || (!strncmp(a, "N3ty", 4) && n == 38);
+    bool z = (a[0] == 'z' || a[0] == 'Z') && n == 95;
     if (!(t || z) || !alnum_from(a, 1, n) || !base58check_ok(a, n)) return ZW_AT_INVALID;
     return t ? ZW_AT_TRANSPARENT : ZW_AT_SPROUT;
 }
@@ -217,14 +227,15 @@ enum zw_addr_type zw_addr_check(const char *a)
     if (!a) return ZW_AT_INVALID;
     size_t n = strnlen(a, ZW_ADDR_MAX);
     if (n >= ZW_ADDR_MAX) return ZW_AT_INVALID;
-    if (starts_ci(a, "zs") || starts_ci(a, "ztestsapling") || starts_ci(a, "zregtestsapling"))
+    if (starts_ci(a, "zs") || starts_ci(a, "ztestsapling") ||
+        starts_ci(a, "zironsapling") || starts_ci(a, "zregtestsapling"))
         return sapling_shape(a, n) && bech32_ok(a, n) ? ZW_AT_SAPLING : ZW_AT_INVALID;
     return base58_type(a, n);
 }
 
 /* Settings::isZAddress / isTAddress: valid, then a case-sensitive prefix. */
 bool zw_addr_is_z(const char *a) { return zw_addr_check(a) != ZW_AT_INVALID && a[0] == 'z'; }
-bool zw_addr_is_t(const char *a) { return zw_addr_check(a) != ZW_AT_INVALID && a[0] == 't'; }
+bool zw_addr_is_t(const char *a) { return zw_addr_check(a) == ZW_AT_TRANSPARENT && (a[0] == 't' || a[0] == 'N'); }
 
 bool zw_addr_lookalike(const char *a, const char *known)
 {

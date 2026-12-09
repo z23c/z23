@@ -946,11 +946,12 @@ static void test_release2_profile(void)
     write_file(n.dir, "getblockhash.json", "\"different genesis\"");
     CHECK("wrong genesis cannot reveal balances", zw_rpc_call(n.rpc, "walletsummary", "[]", &v, &e) == ZW_ERR_BAD_REPLY &&
           zw_mock_calls(n.mock, "walletsummary") == 1);
-    n.rpc->send_flow = n.rpc->may_send = true;
-    CHECK("the experimental connection refuses submissions and address creation locally",
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\"}");
+    write_file(n.dir, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
+    n.rpc->send_flow = n.rpc->may_send = false;
+    CHECK("Ironwood testnet still refuses sends outside the confirmed send flow",
           zw_rpc_call(n.rpc, "z_sendmany", "[]", &v, &e) == ZW_ERR_RPC &&
-          zw_rpc_call(n.rpc, "z_getreceiveaddress", "[]", &v, &e) == ZW_ERR_RPC &&
-          !zw_mock_calls(n.mock, "z_sendmany") && !zw_mock_calls(n.mock, "z_getreceiveaddress"));
+          !zw_mock_calls(n.mock, "z_sendmany"));
     json_free(&v);
     node_stop(&n);
 }
@@ -2083,13 +2084,13 @@ static void test_release2_home(void)
           strstr(gui_ui_get(s.ui, "home.banner"), "Node tip 107") &&
           !strcmp(gui_ui_get(s.ui, "home.private"), "5 ZCT"));
     struct zw_send_env env = {.m = &s.m};
-    CHECK("Ironwood testnet Home keeps its public notice and refuses the Sapling shortcut",
-          node_of(&s, "h_fixit_text") && !node_of(&s, "h_shield") &&
-          zw_send_home_shield(NULL, &env, NULL) == ZW_SHIELD_UNAVAILABLE);
+    CHECK("Ironwood testnet Home shows public notice and allows Shield my funds",
+          node_of(&s, "h_fixit_text") && node_of(&s, "h_shield") &&
+          zw_send_home_shield(NULL, &env, NULL) == ZW_SHIELD_WAIT);
     snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
     scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
-    CHECK("Ironwood testnet Receive withholds the cached Sapling address",
-          !strcmp(gui_ui_get(s.ui, "receive.address"), "") && strstr(gui_ui_get(s.ui, "receive.note"), "unavailable"));
+    CHECK("Ironwood testnet Receive withholds a foreign mainnet Sapling address",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), ""));
     test_pool_reports(&n, &s);
     check_genesis_wallet(&n, &s);
     scene_free(&s);
@@ -2182,8 +2183,8 @@ static void test_reported_coin_units(void)
     s.m.conn = ZW_CONN_ONLINE;
     s.m.requested = ZW_PROFILE_RELEASE2;
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
-    CHECK("the explicit Release2 chooser uses test units and hides earlier Receive request controls",
-          zw_test_coin_units(&s.m) && request_has_unit(&s, NULL));
+    CHECK("the explicit Release2 chooser uses test units and shows ZCT Receive request controls",
+          zw_test_coin_units(&s.m) && request_has_unit(&s, "Request amount (ZCT)"));
     scene_free(&s);
 }
 
@@ -2841,7 +2842,11 @@ static void test_autoboot_profiles(void)
     CHECK("z23 also launches once after NOT_FOUND", autoboot_case(ZW_PROFILE_Z23, ZW_CONN_NOT_FOUND, true, true));
     CHECK("testnet also launches once after REFUSED", autoboot_case(ZW_PROFILE_TESTNET, ZW_CONN_REFUSED, true, true));
     CHECK("zclassicd never launches Z23", autoboot_case(ZW_PROFILE_ZCLASSICD, ZW_CONN_REFUSED, true, false));
-    CHECK("Ironwood never launches Z23", autoboot_case(ZW_PROFILE_RELEASE2, ZW_CONN_NOT_FOUND, true, false));
+    CHECK("Ironwood testnet launches Z23 with pinned release2 profile and public seed peers",
+          autoboot_case(ZW_PROFILE_RELEASE2, ZW_CONN_NOT_FOUND, true, true) &&
+          !strcmp(autoboot_argv[1], "-testnet-profile=ironwood-release2") &&
+          !strncmp(autoboot_argv[2], "-testballotcatalog=", 19) &&
+          !strcmp(autoboot_argv[3], "-addnode=74.50.74.102:28133"));
     CHECK("a first AUTH result disarms launch for the session",
           autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_AUTH, true, false));
     CHECK("a first ONLINE result disarms launch for the session",
@@ -3319,7 +3324,7 @@ static void chooser_open(struct app *a)
     CHECK("Edit exposes the wallet connection chooser", gui_tree_find(a->tree, "me_settings") >= 0);
     dispatch(a, &(struct gui_action){ .name = "connection.open" });
     render(a);
-    CHECK("the connection chooser explains its scope", gui_tree_find(a->tree, "connection_info") >= 0);
+    CHECK("the connection chooser shows the active selection", gui_tree_find(a->tree, "connection_current") >= 0);
 }
 
 static void chooser_apply(struct app *a)
@@ -3368,12 +3373,11 @@ static void chooser_check_title(const char *expected)
 
 static bool ironwood_banner_visible(const struct gui_tree *tree)
 {
-    int i = gui_tree_find(tree, "ironwood_banner_text");
+    int i = gui_tree_find(tree, "testnet_banner_text");
     if (i < 0) return false;
     const struct gui_node *n = &tree->nodes[i];
-    return n->style == GS_BANNER_INFO && n->frame.w > 0 && n->frame.h > 0 &&
-           strstr(gui_tree_text(tree, n), "IRONWOOD TESTNET") &&
-           strstr(gui_tree_text(tree, n), "Read-only");
+    return n->style == GS_BANNER_SYNCING && n->frame.w > 0 && n->frame.h > 0 &&
+           strstr(gui_tree_text(tree, n), "IRONWOOD TESTNET");
 }
 
 static void test_ironwood_connection_banners(void)
@@ -3385,14 +3389,14 @@ static void test_ironwood_connection_banners(void)
     scene_render(&s, ZW_SCREEN_HOME, 640, 420, 1.0f);
     CHECK("offline Ironwood Home shows the banner, connection error and retry at minimum width",
           ironwood_banner_visible(s.t) && node_of(&s, "c_retry") &&
-          strstr(gui_ui_get(s.ui, "connect.text"), "28123") && !node_of(&s, "h_send"));
+          strstr(gui_ui_get(s.ui, "connect.text"), "28123"));
     s.m.conn = ZW_CONN_ONLINE;
     s.m.have_chain = true;
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
     scene_render(&s, ZW_SCREEN_HOME, 640, 420, 1.0f);
     CHECK("Ironwood at genesis shows the selection above the sync banner",
           ironwood_banner_visible(s.t) && node_of(&s, "h_banner") &&
-          node_of(&s, "ironwood_banner")->frame.y < node_of(&s, "h_banner")->frame.y &&
+          node_of(&s, "testnet_banner")->frame.y < node_of(&s, "h_banner")->frame.y &&
           strstr(gui_ui_get(s.ui, "home.banner"), "finding the latest blocks"));
     scene_free(&s);
 }
@@ -3409,55 +3413,49 @@ static void test_reported_network_banner(void)
         uint64_t ordinary_key = zw_structure_key(&s.m, page);
         snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
         scene_render(&s, page, 900, 600, 1.0f);
-        const struct gui_node *n = node_of(&s, "ironwood_banner_text");
+        const struct gui_node *n = node_of(&s, "testnet_banner_text");
         CHECK("node-reported Ironwood rebuilds each page and describes the connected network",
               ordinary_key != zw_structure_key(&s.m, page) && n &&
-              !strcmp(gui_tree_text(s.t, n), "Node reported: IRONWOOD TESTNET"));
+              strstr(gui_tree_text(s.t, n), "IRONWOOD TESTNET"));
         if (page == ZW_SCREEN_HOME)
             CHECK("a node report preserves the ordinary Home controls", node_of(&s, "h_send"));
         snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
         scene_render(&s, page, 900, 600, 1.0f);
-        CHECK("a different node report removes the Ironwood banner from each page",
-              ordinary_key == zw_structure_key(&s.m, page) && !node_of(&s, "ironwood_banner"));
+        CHECK("a different node report restores the public testnet banner on each page",
+              ordinary_key == zw_structure_key(&s.m, page) &&
+              strstr(gui_tree_text(s.t, node_of(&s, "testnet_banner_text")), "TESTNET WARNING"));
     }
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
     scene_render(&s, ZW_SCREEN_HOME, 900, 600, 1.0f);
-    CHECK("original Ironwood also identifies itself by its reported network", node_of(&s, "ironwood_banner_text"));
+    CHECK("original Ironwood also identifies itself by its reported network", ironwood_banner_visible(s.t));
     s.m.conn = ZW_CONN_REFUSED;
     scene_render(&s, ZW_SCREEN_HOME, 900, 600, 1.0f);
     CHECK("ordinary offline connection shows its error without a cached network claim",
-          node_of(&s, "c_retry") && !node_of(&s, "ironwood_banner"));
+          node_of(&s, "c_retry") && !node_of(&s, "testnet_banner"));
     scene_free(&s);
 }
 
 static void check_ironwood_pages(struct app *a)
 {
-    CHECK("synced Ironwood Home retains both its read-only banner and verified tip",
+    CHECK("synced Ironwood Home retains both its testnet banner and verified tip",
           ironwood_banner_visible(a->tree) && gui_tree_find(a->tree, "h_pill") >= 0);
-    CHECK("Ironwood Home offers no payment or shield action",
-          gui_tree_find(a->tree, "h_send") < 0 && gui_tree_find(a->tree, "h_shield") < 0);
+    CHECK("Ironwood Home enables Send and Receive actions",
+          gui_tree_find(a->tree, "h_send") >= 0 && gui_tree_find(a->tree, "h_receive") >= 0);
     set_menu(a, ZW_MENU_ROW);
     render(a);
     int row_send = gui_tree_find(a->tree, "mr_send");
-    CHECK("the balance row menu disables Send from", row_send >= 0 &&
-          (a->tree->nodes[row_send].flags & GUI_F_DISABLED));
-    dispatch(a, &(struct gui_action){ .name = "row.send" });
+    CHECK("the balance row menu enables Send from on Ironwood testnet", row_send >= 0 &&
+          !(a->tree->nodes[row_send].flags & GUI_F_DISABLED));
     set_menu(a, ZW_MENU_NONE);
-    dispatch(a, &(struct gui_action){ .name = "home.send" });
-    dispatch(a, &(struct gui_action){ .name = "home.balances.open" });
-    dispatch(a, &(struct gui_action){ .name = "home.shield" });
-    CHECK("stale Home spend actions leave the read-only session on Home", a->screen == ZW_SCREEN_HOME);
     for (size_t page = ZW_SCREEN_SEND; page <= ZW_SCREEN_ACTIVITY; page++) {
         set_screen(a, page);
         render(a);
         CHECK("network selection stays prominent on each wallet page", ironwood_banner_visible(a->tree));
     }
     set_screen(a, ZW_SCREEN_SEND);
-    dispatch(a, &(struct gui_action){ .name = "send.review" });
     render(a);
-    CHECK("Send review remains unavailable with the network banner visible",
-          ironwood_banner_visible(a->tree) && gui_tree_find(a->tree, "s_read_only") >= 0 &&
-          a->model.send->dlg != ZW_DLG_CONFIRM);
+    CHECK("Send controls are active on Ironwood testnet with the banner visible",
+          ironwood_banner_visible(a->tree) && gui_tree_find(a->tree, "s_review") >= 0);
     set_screen(a, ZW_SCREEN_HOME);
     render(a);
 }
@@ -4918,8 +4916,16 @@ static void test_receive_greenback(void)
 
 static void test_ironwood_addr_kind(void)
 {
+    static const char iw_t[] = "N3tyusCY88JysF13Q9W7xAtEo9Sgk5hhQT3zfB";
+    static const char iw_z[] =
+        "zironsapling1l8eg2eecn8nem2zns5t9k403arhjskg7kx0zy54ng64zx6sycwyanckv9w686zks5frgv2gfpcu";
     CHECK("zironsapling1 is classified as Sapling Private",
           zw_addr_kind_of("zironsapling1qqqqqqqqqqqqqqqqqqqq") == ZW_ADDR_SAPLING);
+    CHECK("Ironwood transparent and shielded addresses pass full checksum validation",
+          zw_addr_check(iw_t) == ZW_AT_TRANSPARENT && zw_addr_is_t(iw_t) &&
+          zw_receive_transparent_valid(iw_t, true) && !zw_receive_transparent_valid(iw_t, false) &&
+          zw_addr_check(iw_z) == ZW_AT_SAPLING && zw_addr_is_z(iw_z) &&
+          zw_receive_address_index(iw_z) == zw_receive_network_index("ironwood-rel2"));
     CHECK("zs, ztestsapling, zregtestsapling, zc, t1 kinds stay intact",
           zw_addr_kind_of("zs1abc") == ZW_ADDR_SAPLING &&
           zw_addr_kind_of("ztestsapling1abc") == ZW_ADDR_SAPLING &&
@@ -6566,7 +6572,11 @@ static void zw_faucet_test_visibility(struct app *a)
     snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "ironwood");
     bool hidden = !zw_faucet_visible(&a->model);
     snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "ironwood-rel2");
-    CHECK("neither Ironwood chain shows the faucet", hidden && !zw_faucet_visible(&a->model));
+    a->model.chain.application_held = true;
+    bool held_hidden = !zw_faucet_visible(&a->model);
+    a->model.chain.application_held = false;
+    CHECK("historical Ironwood and held release2 hide the faucet, active ironwood-rel2 shows it",
+          hidden && held_hidden && zw_faucet_visible(&a->model));
     a->model.regtest = true;
     snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "regtest");
     CHECK("a connected regtest wallet can use a configured faucet", zw_faucet_visible(&a->model));
@@ -6928,8 +6938,8 @@ static void test_ux15_book_readonly(void)
     s.m.bal = b;
     s.m.menu = ZW_MENU_BOOK;
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("Ironwood address book can copy but not send",
-          node_of(&s, "book_dialog") && node_of(&s, "book.copy.0") && !node_of(&s, "book.send.0"));
+    CHECK("Ironwood address book allows both copy and send",
+          node_of(&s, "book_dialog") && node_of(&s, "book.copy.0") && node_of(&s, "book.send.0"));
     scene_free(&s);
 }
 
@@ -6942,9 +6952,9 @@ static void test_ux15_connect(void)
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     sw = node_of(&s, "connection_switch");
     local = node_of(&s, "connection_local");
-    CHECK("Ironwood is not the primary action on a normal launch",
+    CHECK("Ironwood is offered as a secondary testnet action on a normal launch",
           sw && local && sw->style != GS_BUTTON_PRIMARY && local->style == GS_BUTTON_PRIMARY &&
-          strstr(gui_tree_text(s.t, sw), "28123"));
+          strstr(gui_tree_text(s.t, sw), "Ironwood Testnet"));
     s.m.connection_choice = ZW_CONNECTION_ALTERNATE;
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     sw = node_of(&s, "connection_switch");

@@ -54,15 +54,15 @@ bool zw_faucet_parse(const char *url, struct zw_options *o)
 
 bool zw_faucet_visible(const struct zw_model *m)
 {
-    return m->conn == ZW_CONN_ONLINE && m->have_chain && m->testnet &&
-           !zw_ironwood_chain(m) && !zw_ironwood_release2_chain(m) &&
-           !strcmp(m->chain.chain, m->regtest ? "regtest" : "test");
+    if (m->conn != ZW_CONN_ONLINE || !m->have_chain || !m->testnet) return false;
+    if (zw_ironwood_release2_chain(m)) return !m->chain.application_held;
+    return !zw_ironwood_chain(m) && !strcmp(m->chain.chain, m->regtest ? "regtest" : "test");
 }
 
 bool zw_faucet_solve(const char *challenge, const char *address, unsigned bits,
                      struct zw_cancel *cancel, uint64_t *nonce)
 {
-    char text[90], digits[20];
+    char text[160], digits[20];
     int prefix = snprintf(text, sizeof(text), "%s:%s:", challenge, address);
     if (bits > ZW_FAUCET_BITS || prefix < 0 || (size_t)prefix + sizeof(digits) > sizeof(text)) return false;
     uint64_t deadline = zw_monotonic_ms() + 30000;
@@ -187,7 +187,7 @@ static bool zw_faucet_hex(const char *s, size_t len)
 }
 
 static bool zw_faucet_payload(const struct json_value *v, const char *address, struct zw_cancel *cancel,
-                               char body[144], char *message)
+                               char body[200], char *message)
 {
     const struct json_value *difficulty = json_get(v, "pow_bits");
     int64_t bits = difficulty && difficulty->type == JSON_INT ? difficulty->val.i : -1;
@@ -198,10 +198,10 @@ static bool zw_faucet_payload(const struct json_value *v, const char *address, s
     else if (bits < 0 || !zw_faucet_hex(challenge, 32))
         memcpy(message, "Invalid faucet challenge.", sizeof("Invalid faucet challenge."));
     else if (!bits) {
-        snprintf(body, 144, "{\"address\":\"%s\"}", address);
+        snprintf(body, 200, "{\"address\":\"%s\"}", address);
         return true;
     } else if (zw_faucet_solve(challenge, address, (unsigned)bits, cancel, &nonce)) {
-        snprintf(body, 144, "{\"address\":\"%s\",\"challenge\":\"%s\",\"pow_nonce\":%" PRIu64 "}",
+        snprintf(body, 200, "{\"address\":\"%s\",\"challenge\":\"%s\",\"pow_nonce\":%" PRIu64 "}",
                  address, challenge, nonce);
         return true;
     } else memcpy(message, "Faucet proof did not finish. Try again.", sizeof("Faucet proof did not finish. Try again."));
@@ -216,14 +216,15 @@ void zw_faucet_run(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result
     memcpy(message, "No testnet receiving address available.", sizeof("No testnet receiving address available."));
     if (!zw_faucet_address(r, job, out)) return;
     const char *host = r->opt->faucet_port ? r->opt->faucet_host : "74.50.74.102";
+    uint16_t default_port = job->ironwood ? 28080 : 18080;
     struct sockaddr_in addr = {
-        .sin_family = AF_INET, .sin_port = htons(r->opt->faucet_port ? r->opt->faucet_port : 18080)
+        .sin_family = AF_INET, .sin_port = htons(r->opt->faucet_port ? r->opt->faucet_port : default_port)
     };
     uint64_t deadline = zw_monotonic_ms() + ZW_FAUCET_MS;
     memcpy(message, "Could not resolve faucet host.", sizeof("Could not resolve faucet host."));
     if (!zw_faucet_resolve(host, &addr.sin_addr, deadline, r->cancel)) return;
     struct json_value reply = {0};
-    char body[144];
+    char body[200];
     bool ready = zw_faucet_http(host, &addr, NULL, deadline, r->cancel, &reply, message) &&
                  zw_faucet_payload(&reply, job->address, r->cancel, body, message);
     json_free(&reply);

@@ -583,7 +583,7 @@ static bool has_recipients(const struct zw_send *s)
 
 bool zw_send_uri_ready(const struct zw_model *m)
 {
-    return m->requested != ZW_PROFILE_RELEASE2 && m->conn == ZW_CONN_ONLINE &&
+    return m->conn == ZW_CONN_ONLINE &&
            m->have_chain && m->have_wallet && m->wallet.known &&
            !m->wallet_cached && m->bal;
 }
@@ -621,7 +621,7 @@ static void apply_uri(struct zw_send *s, const struct zw_send_env *env, struct z
     if (!zw_send_uri_ready(env->m) || unresolved(s)) { say(out,"Wait for the wallet to reconnect.",5000); return; }
     if (!field || !field->len) { close_dlg(s); return; }
     static const enum zapp_pay_network networks[ZW_RECEIVE_NETWORKS] = {
-        ZAPP_PAY_MAINNET, ZAPP_PAY_TESTNET, ZAPP_PAY_REGTEST
+        ZAPP_PAY_MAINNET, ZAPP_PAY_TESTNET, ZAPP_PAY_REGTEST, ZAPP_PAY_TESTNET
     };
     int chain = zw_receive_chain_index(env->m);
     if (chain < 0) { say(out, "Payment links are unavailable on this network.", 5000); return; }
@@ -1196,13 +1196,11 @@ void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char
     memset(out, 0, sizeof(*out));
     if (!s) return;
     out->dirty = true;
-    bool read_only = env->m->requested == ZW_PROFILE_RELEASE2;
-    if (read_only) zw_send_cancel_review(s, env->ui);
     enum send_action_code code = send_action_code(name);
     if (s->dlg == ZW_DLG_URI && code == SEND_ACT_URI_APPLY) { apply_uri(s, env, out); return; }
     if (review_memo_page(s, name, code) || act_steps(s, env, code, out) || act_unknown(s, env, code, out) || act_memo(s, env, code, out) ||
         act_close(s, env, name, code) || act_card(s, env, code, out))
         return;
-    if (s->dlg != ZW_DLG_NONE || read_only) return;
+    if (s->dlg != ZW_DLG_NONE) return;
     act_page(s, env, name, code, out);
 }

@@ -112,7 +112,7 @@ static wchar_t *boot_quote(wchar_t *out, const wchar_t *arg)
 
 static bool boot_spawn(char *const argv[])
 {
-    wchar_t image[ZW_PATH], arg[ZW_PATH + 9], cmd[4 * ZW_PATH + 64], *out = cmd;
+    wchar_t image[ZW_PATH], arg[ZW_PATH + 9], cmd[4 * ZW_PATH + 320], *out = cmd;
     if (!boot_wide(argv[0], image, ZW_PATH)) return false;
     out = boot_quote(out, image);
     for (size_t i = 1; argv[i]; i++) {
@@ -226,6 +226,7 @@ bool zw_autoboot_start(const struct zw_options *o, zw_autoboot_spawn_fn spawn)
         zw_log("auto-boot: Z23 not found");
         return false;
     }
+    bool release2 = o->profile == ZW_PROFILE_RELEASE2;
     bool testnet = zw_public_testnet(o);
     memcpy(datadir, "-datadir=", 9);
     zw_copy(datadir + 9, ZW_PATH, o->datadir);
@@ -233,15 +234,24 @@ bool zw_autoboot_start(const struct zw_options *o, zw_autoboot_spawn_fn spawn)
         zw_log("auto-boot: no testnet directory");
         return false;
     }
-    char *argv[6] = { image };
+    char *argv[12] = { image };
     size_t argc = 1;
-    if (testnet) argv[argc++] = "-testnet";
+    if (release2) {
+        argv[argc++] = "-testnet-profile=ironwood-release2";
+        argv[argc++] = "-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af";
+        argv[argc++] = "-addnode=74.50.74.102:28133";
+        argv[argc++] = "-addnode=205.209.104.118:28133";
+        argv[argc++] = "-allow-plaintext-wallet";
+        argv[argc++] = "-wallet-no-phrase-backup";
+    } else if (testnet) {
+        argv[argc++] = "-testnet";
+    }
     if (datadir[9]) argv[argc++] = datadir;
     if (o->rpcport || testnet) {
         snprintf(port, sizeof(port), "-rpcport=%u", (unsigned)(o->rpcport ? o->rpcport : 18023));
         argv[argc++] = port;
     }
-    argv[argc++] = "-tor";
+    if (!release2) argv[argc++] = "-tor";
     bool ok = (spawn ? spawn : boot_spawn)(argv);
     if (!ok) zw_log("auto-boot: launch failed");
     return ok;

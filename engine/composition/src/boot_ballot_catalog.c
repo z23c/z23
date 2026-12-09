@@ -6,8 +6,10 @@
 #include "base/hex.h"
 #include "chain/chainparams.h"
 #include "consensus/params.h"
+#include "json/json.h"
 #include "services/research_rules.h"
 #include "util/util.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -115,6 +117,39 @@ static bool boot_ballot_profile_check(const struct app_context *ctx)
     return true;
 }
 
+static bool boot_release2_embedded_pin(const uint8_t expected[32],
+    const uint8_t genesis[32], struct miner_signal_catalog_pin *out)
+{
+    static const char manifest[] =
+        "[\"def636460fec42410bf914fcc19541b050787dacd3638d2920ad49d64742ed35\","
+        "121,20,[[\"6768eafc3e43a946ac945bdec839f5cdc751e6be73570b53b6101b65616fa286\",143],"
+        "[\"dd9a28179af68e0e8b65831cca98d73c398da03ae66cc0e50f0f810904a664e8\",144]]]";
+    struct json_value parsed = {0};
+    struct miner_signal_catalog_pin next = {0};
+    bool ok = json_read(&parsed, manifest, sizeof(manifest) - 1) &&
+              parsed.type == JSON_ARR && json_size(&parsed) == 4 &&
+              miner_signal_catalog_pin_parse(json_at(&parsed, 0), json_at(&parsed, 1),
+                                             json_at(&parsed, 2), json_at(&parsed, 3),
+                                             genesis, &next).ok &&
+              memcmp(expected, next.digest, 32) == 0;
+    json_free(&parsed);
+    if (ok) *out = next;
+    return ok;
+}
+
+static struct zcl_result boot_ballot_load_pin(struct app_context *ctx, const char *digest,
+    const uint8_t parsed[32], const uint8_t genesis[32])
+{
+    errno = 0;
+    struct zcl_result result = miner_signal_catalog_pin_load(
+        ctx->datadir, digest, genesis, &ctx->ballot_catalog_pin);
+    if (!result.ok && result.code == -10 && errno == ENOENT &&
+        boot_release2_profile(ctx->testnet_profile) && ctx->datadir && ctx->datadir[0] &&
+        boot_release2_embedded_pin(parsed, genesis, &ctx->ballot_catalog_pin))
+        return ZCL_OK;
+    return result;
+}
+
 /* GetArg uses argv-over-config precedence and distinguishes absent from empty. */
 bool boot_ballot_catalog_load(struct app_context *ctx)
 {
@@ -149,8 +184,8 @@ bool boot_ballot_catalog_load(struct app_context *ctx)
         return false;
     }
     /* Use the selected datadir root, not the network-specific block folder. */
-    struct zcl_result result = miner_signal_catalog_pin_load(
-        ctx->datadir, digest, cp->consensus.hashGenesisBlock.data, &ctx->ballot_catalog_pin);
+    struct zcl_result result = boot_ballot_load_pin(
+        ctx, digest, parsed, cp->consensus.hashGenesisBlock.data);
     if (!result.ok) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_BALLOT_CATALOG_LOAD_FAILED",
                           "ballot_catalog", result.message, NULL, 0,

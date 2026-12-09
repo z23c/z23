@@ -266,10 +266,10 @@ enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_
                 ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE, ZW_Q_PHRASE, ZW_Q_FAUCET };
 
 struct zw_faucet_job {
-    char address[36], datadir[ZW_PATH];
+    char address[48], datadir[ZW_PATH];
     enum zw_profile profile;
     uint16_t port;
-    bool regtest;
+    bool regtest, ironwood;
 };
 
 enum zw_phrase_op { ZW_PHRASE_IDLE, ZW_PHRASE_INFO, ZW_PHRASE_SHOW, ZW_PHRASE_RESTORE,
@@ -352,7 +352,7 @@ struct zw_balances {
 };
 enum zw_addr_kind zw_addr_kind_of(const char *addr);
 
-enum { ZW_RECEIVE_NETWORKS = 3, ZW_RECEIVE_PAGE = 5 };
+enum { ZW_RECEIVE_NETWORKS = 4, ZW_RECEIVE_PAGE = 5 };
 typedef char zw_receive_addr[100];
 
 struct zw_phrase_job {
@@ -408,11 +408,11 @@ struct zw_result {
     zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
-    char issued_transparent[36];
+    char issued_transparent[48];
     char faucet_status[128];
     bool transparent_request;
     bool additional_private;
-    char checked_transparent[36];
+    char checked_transparent[48];
     bool public_list_read, public_address_owned;
     struct zw_locate_report report;
     uint16_t port;
@@ -513,7 +513,7 @@ struct zw_receive {
     bool fresh;               /* model.bal was accepted for the current node generation */
     bool creating, create_failed, create_locked;
     bool transparent, transparent_confirmed;
-    char transparent_address[36];
+    char transparent_address[48];
     char fresh_z[100];
     char listed_z[100];
     bool lookup_done, lookup_failed, choosing, request_ready;

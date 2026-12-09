@@ -192,7 +192,7 @@ static const char *selected_connection(enum zw_profile profile)
         [ZW_PROFILE_AUTO] = "Selected: automatic node discovery",
         [ZW_PROFILE_Z23] = "Selected: Z23 node",
         [ZW_PROFILE_ZCLASSICD] = "Selected: zclassicd wallet",
-        [ZW_PROFILE_RELEASE2] = "Selected: IRONWOOD TESTNET (read-only)",
+        [ZW_PROFILE_RELEASE2] = "Selected: IRONWOOD TESTNET",
         [ZW_PROFILE_TESTNET] = "Selected: public ZClassic testnet",
     };
     return (unsigned)profile < sizeof(labels) / sizeof(*labels) ? labels[profile] : "Selected connection unknown";
@@ -202,7 +202,8 @@ static bool connection_away(const struct zw_model *m)
 {
     return m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD ||
            m->connection_choice == ZW_CONNECTION_ALTERNATE ||
-           m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET;
+           m->connection_choice == ZW_CONNECTION_PUBLIC_TESTNET ||
+           m->connection_choice == ZW_CONNECTION_MAINNET;
 }
 
 static inline void connection_status(struct gui_tree *t, const struct zw_model *m)
@@ -226,23 +227,21 @@ static void connection_network(struct gui_tree *t, const struct zw_model *m)
     if (!local)
         zw_button_height(t, "connection_local", away ? GS_BUTTON_SECONDARY : GS_BUTTON_PRIMARY,
                          "Use local zclassicd wallet", "connection.local", 40);
+    if (m->requested != ZW_PROFILE_RELEASE2 && m->launch_profile != ZW_PROFILE_RELEASE2)
+        zw_button_height(t, "connection_switch", GS_BUTTON_SECONDARY,
+                         "Use Ironwood Testnet (free ZCT)", "connection.switch", 40);
     if (m->requested != ZW_PROFILE_TESTNET)
         zw_button_height(t, "connection_testnet", GS_BUTTON_SECONDARY,
-                         "Use public testnet (free ZCT)", "connection.testnet", 40);
+                         "Use legacy Sapling testnet", "connection.testnet", 40);
     gui_end(t);
 }
 
 static void connection_lab(struct gui_tree *t, const struct zw_model *m)
 {
-    bool release2 = m->launch_profile == ZW_PROFILE_RELEASE2;
+    if (m->launch_profile != ZW_PROFILE_RELEASE2 || m->requested != ZW_PROFILE_RELEASE2) return;
     zw_box_inset(t, NULL, GUI_COL, GS_BACKUP_ROW, 12, 6);
-    gui_text(t, NULL, GS_BACKUP_CAPTION, "Developer lab (read-only)");
-    zw_text_wrap(t, "connection_info", GS_BACKUP_MUTED,
-                 "Requires a local Ironwood node on 127.0.0.1:28123 (read-only; sending unavailable).");
-    if (m->connection_choice != ZW_CONNECTION_ALTERNATE)
-        zw_button_height(t, "connection_switch", release2 ? GS_BUTTON_PRIMARY : GS_BUTTON_SECONDARY,
-                         release2 ? "Find a local node automatically" : "Try Ironwood testnet (local port 28123)",
-                         "connection.switch", 40);
+    zw_button_height(t, "connection_switch", GS_BUTTON_PRIMARY,
+                     "Find a local node automatically", "connection.switch", 40);
     gui_end(t);
 }
 
@@ -317,9 +316,9 @@ static void menu_open(struct gui_tree *t, const char *id)
 
 static void menu_file_items(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
+    gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", true);
     gui_menu_item(t, "mf_phrase", "Recovery phrase\xE2\x80\xA6", "menu.phrase",
-                  m->conn == ZW_CONN_ONLINE && m->requested != ZW_PROFILE_RELEASE2);
+                  m->conn == ZW_CONN_ONLINE);
     gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
                   "menu.export", zw_model_can_export(m));
     zw_lock_menu(t, m);
@@ -379,10 +378,8 @@ static void book_row(struct gui_tree *t, const struct zw_model *m, unsigned i)
     gui_flag(t, GUI_F_RIGHT);
     snprintf(id, sizeof(id), "book.copy.%u", i);
     zw_button_height(t, id, GS_BACKUP_BTN, "Copy", id, 30);
-    if (m->requested != ZW_PROFILE_RELEASE2) {
-        snprintf(id, sizeof(id), "book.send.%u", i);
-        zw_button_height(t, id, GS_BUTTON_SECONDARY, "Send to", id, 30);
-    }
+    snprintf(id, sizeof(id), "book.send.%u", i);
+    zw_button_height(t, id, GS_BUTTON_SECONDARY, "Send to", id, 30);
     gui_end(t);
 }
 
@@ -446,7 +443,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
         char addr[100] = "";
         zw_home_row_address(m, m->menu_row, addr, sizeof(addr));
         snprintf(label, sizeof(label), "Send from %.40s...", addr);
-        gui_menu_item(t, "mr_send", label, "row.send", m->requested != ZW_PROFILE_RELEASE2);
+        gui_menu_item(t, "mr_send", label, "row.send", true);
         gui_end(t);
         break;
     case ZW_MENU_TXROW: zw_activity_menu(t, m); break;
@@ -458,8 +455,8 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t scre
 
 static inline bool public_testnet_mode(const struct zw_model *m)
 {
-    if (m->requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(m)) return false;
-    return m->requested == ZW_PROFILE_TESTNET || zw_test_coin_units(m);
+    return zw_profile_testnet(m->requested) ||
+           (m->conn == ZW_CONN_ONLINE && (zw_ironwood_network_name(m) || zw_test_coin_units(m)));
 }
 
 static void about_dialog(struct gui_tree *t, const struct zw_model *m)
@@ -583,7 +580,7 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
         gui_spacer(t, 1);
     }
     if (m->requested == ZW_PROFILE_RELEASE2)
-        gui_text(t, "status_release2", GS_STATUS_LABEL, "Selected: Ironwood testnet (read-only)");
+        gui_text(t, "status_release2", GS_STATUS_LABEL, "Ironwood testnet");
     gui_text_bind(t, "status_label", GS_STATUS_LABEL, "status.label");
     gui_box(t, "status_icon", GUI_COL, status_icon(m));
     gui_attr(t, GUI_A_W, 16);
@@ -593,12 +590,14 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
-static inline void testnet_banner(struct gui_tree *t)
+static inline void testnet_banner(struct gui_tree *t, const struct zw_model *m)
 {
+    bool iw = m->requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(m);
     zw_box_inset(t, "testnet_banner", GUI_ROW, GS_BANNER_SYNCING, 10, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);
-    zw_text_wrap(t, "testnet_banner_text", GS_BANNER_SYNCING,
-                 "TESTNET WARNING \xE2\x80\x94 Public testnet (ZCT). Test coins have NO real value.");
+    zw_text_wrap(t, "testnet_banner_text", GS_BANNER_SYNCING, iw
+        ? "IRONWOOD TESTNET \xE2\x80\x94 Public test network (ZCT). Test coins have NO real value."
+        : "TESTNET WARNING \xE2\x80\x94 Public testnet (ZCT). Test coins have NO real value.");
     gui_attr(t, GUI_A_GROW, 1);
     zw_button_height(t, "testnet_switch", GS_BUTTON_SECONDARY,
                      "Back to Mainnet", "connection.toggle", 32);
@@ -607,19 +606,7 @@ static inline void testnet_banner(struct gui_tree *t)
 
 static void network_banner(struct gui_tree *t, const struct zw_model *m)
 {
-    if (public_testnet_mode(m)) {
-        testnet_banner(t);
-        return;
-    }
-    const char *label = "Selected: IRONWOOD TESTNET  |  Read-only";
-    if (m->requested != ZW_PROFILE_RELEASE2) {
-        if (m->conn != ZW_CONN_ONLINE || !zw_ironwood_network_name(m)) return;
-        label = "Node reported: IRONWOOD TESTNET";
-    }
-    gui_box(t, "ironwood_banner", GUI_ROW, GS_BANNER_INFO);
-    gui_attr(t, GUI_A_PAD, 10);
-    zw_text_wrap(t, "ironwood_banner_text", GS_BANNER_INFO, label);
-    gui_end(t);
+    if (public_testnet_mode(m)) testnet_banner(t, m);
 }
 
 bool zw_optional_screen_available(const struct zw_model *m, size_t screen)

@@ -306,8 +306,7 @@ static void zw_backup_restore_card(struct gui_tree *t, const struct zw_phrase_vi
 
 static bool zw_backup_file_ready(const struct zw_model *m)
 {
-    return m->phrase && m->requested != ZW_PROFILE_RELEASE2 &&
-           m->conn == ZW_CONN_ONLINE && m->have_chain && m->port && m->datadir[0];
+    return m->phrase && m->conn == ZW_CONN_ONLINE && m->have_chain && m->port && m->datadir[0];
 }
 
 bool zw_backup_file_available(const struct zw_model *m)

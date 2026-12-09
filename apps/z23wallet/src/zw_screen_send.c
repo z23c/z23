@@ -547,16 +547,12 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
     }
     if (v->card) sent_card(t, s);
     if (zw_lock_operation(m) == ZW_LOCK_UNLOCK) gui_button(t, "s_unlock", GS_BUTTON, zw_unlock_label, zw_unlock_action);
-    if (m->requested == ZW_PROFILE_RELEASE2) {
-        zw_text_wrap(t, "s_read_only", GS_BACKUP_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
-    } else {
-        gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
-        pay_from(t, v);
-        send_to(t, v);
-        fee_and_buttons(t, v);
-        gui_spacer(t, 1);
-        if (v->from_open && v->nfrom) from_popup(t, v);
-    }
+    gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
+    pay_from(t, v);
+    send_to(t, v);
+    fee_and_buttons(t, v);
+    gui_spacer(t, 1);
+    if (v->from_open && v->nfrom) from_popup(t, v);
     dialogs(t, s, m);
     gui_end(t);
 }

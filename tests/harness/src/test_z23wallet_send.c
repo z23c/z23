@@ -1933,21 +1933,17 @@ static void page_release2_read_only(void)
     act(&p, "send.review", NULL);
     CHECK("ordinary wallet can review the funded draft", p.s->dlg == ZW_DLG_CONFIRM);
     p.n.m.requested = ZW_PROFILE_RELEASE2;
-    act(&p, "send.confirm.go", "release2_read_only");
-    CHECK("read-only Release2 closes the old confirmation and removes new payment controls",
-          has_node(&p, "s_read_only") && !has_node(&p, "s_review") && !has_node(&p, "s_addr1") &&
-          !has_node(&p, "s_from") && !p.s->review_bound && !p.s->pending.n);
-    act(&p, "send.review", NULL);
-    CHECK("Release2 cannot start a new review or send", p.s->dlg == ZW_DLG_NONE && !p.s->runner && sends_of(&p) == 0);
     p.n.m.profile = ZW_PROFILE_Z23;
     snprintf(p.n.m.chain.chain, sizeof(p.n.m.chain.chain), "ironwood-rel2");
     page_frame(&p, NULL);
+    CHECK("Release2 Send keeps payment controls and allows review",
+          has_node(&p, "s_review") && has_node(&p, "s_addr1") && has_node(&p, "s_from"));
     bool saved = put_record(&p, p.s->store, p.s->bound, p.n.m.chain.chain, OPID);
     page_restart(&p);
     page_frame(&p, NULL);
-    CHECK("Release2 keeps the existing operation visible with its details and read-only check",
+    CHECK("Release2 keeps the existing operation visible with its details and check",
           saved && zw_send_unknown(p.s) && !strcmp(p.s->pend.opid, OPID) &&
-          has_node(&p, "s_unknown_show") && has_node(&p, "s_unknown_check") && !has_node(&p, "s_review"));
+          has_node(&p, "s_unknown_show") && has_node(&p, "s_unknown_check"));
     if (saved) CHECK("remove fixture operation record", zw_pending_erase(p.s->store));
     page_down(&p);
 }

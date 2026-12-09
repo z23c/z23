@@ -425,7 +425,7 @@ static void autoboot_probe(struct app *a)
     if (!a->o || a->auto_booted || !autoboot_offline(a) || zw_sse_connected(a->sse)) return;
     if (a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_spawn) return;
     enum zw_profile profile = a->model.requested;
-    if (profile != ZW_PROFILE_AUTO && profile != ZW_PROFILE_Z23 && profile != ZW_PROFILE_TESTNET) return;
+    if (profile == ZW_PROFILE_ZCLASSICD) return;
     a->auto_booted = true;
     if (!zw_autoboot_start(a->o, a->auto_boot_spawn)) return;
     a->auto_boot_until = gui_now_ns() + AUTOBOOT_WARM_NS;
@@ -712,7 +712,7 @@ static void zw_backup_poll(struct app *a)
 {
     struct zw_phrase_view *p = &a->phrase;
     if (!p->info_due || p->wait_balances || p->pending || !a->worker ||
-        a->model.conn != ZW_CONN_ONLINE || a->model.requested == ZW_PROFILE_RELEASE2) return;
+        a->model.conn != ZW_CONN_ONLINE) return;
     p->info_due = false;
     p->probed = true;
     zw_backup_queue(a, ZW_PHRASE_INFO, NULL);
@@ -1244,7 +1244,6 @@ static bool dispatch_row(struct app *a, const struct gui_action *act)
             copy_text(a, addr, "Copied to clipboard");
         a->model.menu = ZW_MENU_NONE;
     } else if (!strcmp(act->name, "row.send") || !strcmp(act->name, "home.balances.open")) {
-        if (a->model.requested == ZW_PROFILE_RELEASE2) return true;
         int64_t row = !strcmp(act->name, "row.send") ? a->model.menu_row : act->row;
         a->model.menu = ZW_MENU_NONE;
         a->model_dirty = true;
@@ -1287,7 +1286,6 @@ static bool dispatch_activity(struct app *a, const struct gui_action *act)
 static void open_uri(struct app *a)
 {
     set_menu(a, ZW_MENU_NONE);
-    if (a->model.requested == ZW_PROFILE_RELEASE2) return;
     a->uri_bound = a->model.have_chain;
     a->uri_requested = !zw_send_uri_ready(&a->model);
     if (a->uri_requested) {
@@ -1696,7 +1694,7 @@ static void book_copy(struct app *a, int slot)
 static void book_fill_send(struct app *a, const char *addr)
 {
     struct zw_send_env env;
-    if (!a->model.send || a->model.requested == ZW_PROFILE_RELEASE2) return;
+    if (!a->model.send) return;
     open_send_ready(a);
     env = send_env(a);
     zw_send_sync(a->model.send, &env);
@@ -1758,14 +1756,15 @@ static inline bool connection_from_card(const struct app *a, const char *action)
 
 static inline void toggle_testnet_connection(struct app *a)
 {
-    bool on_testnet = a->model.requested != ZW_PROFILE_RELEASE2 &&
-                      !zw_ironwood_network_name(&a->model) &&
-                      (a->model.requested == ZW_PROFILE_TESTNET || zw_test_coin_units(&a->model));
+    bool on_testnet = zw_profile_testnet(a->model.requested) ||
+                      zw_ironwood_network_name(&a->model) || zw_test_coin_units(&a->model);
+    const struct zw_options *launch = a->connections->launch;
     if (!on_testnet) {
-        (void)switch_connection(a, ZW_CONNECTION_PUBLIC_TESTNET);
+        enum zw_connection_choice iw = launch->profile == ZW_PROFILE_RELEASE2
+            ? ZW_CONNECTION_LAUNCH : ZW_CONNECTION_ALTERNATE;
+        (void)switch_connection(a, iw);
         return;
     }
-    const struct zw_options *launch = a->connections->launch;
     bool launch_mainnet = !zw_profile_testnet(launch->profile) && !launch->public_testnet &&
                           a->model.connection_choice != ZW_CONNECTION_LAUNCH;
     enum zw_connection_choice back = launch_mainnet ? ZW_CONNECTION_LAUNCH : ZW_CONNECTION_MAINNET;
@@ -1792,7 +1791,6 @@ static void choose_connection(struct app *a, const char *action)
 static void home_action(struct app *a, const char *name)
 {
     if (!strcmp(name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
-    else if (a->model.requested == ZW_PROFILE_RELEASE2) return;
     else if (!strcmp(name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
     else if (!strcmp(name, "home.faucet")) {
         if (a->model.faucet_pending || !zw_worker_faucet(a->worker, &a->model)) return;
@@ -2446,15 +2444,13 @@ int zw_app_run(const struct zw_options *o)
     a->o = o;
     a->connections = &connections;
     a->launch_uri = o->payment_uri;
-    a->uri_requested = o->payment_uri != NULL && o->profile != ZW_PROFILE_RELEASE2;
+    a->uri_requested = o->payment_uri != NULL;
     char err[160];
     int rc = 3;
     if (!open_window(a, err, sizeof(err))) {
         zw_log("cannot open a window: %s", err);
     } else if (prepare_session(a)) {
         start_session(a, NULL);
-        if (o->payment_uri && o->profile == ZW_PROFILE_RELEASE2)
-            show_msg(a, "Ironwood testnet is read-only. Open this payment link in an ordinary wallet.");
         rc = o->script[0] ? run_script(a) : loop(a);
         if (o->bench[0]) zw_bench_write(o->bench, &a->bench);
         log_exit(a);

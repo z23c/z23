@@ -8,7 +8,8 @@
 #include "zw_send.h"
 
 static const struct { const char *chain, *prefix; } networks[] = {
-    {"main", "zs1"}, {"test", "ztestsapling1"}, {"regtest", "zregtestsapling1"}
+    {"main", "zs1"}, {"test", "ztestsapling1"}, {"regtest", "zregtestsapling1"},
+    {"ironwood-rel2", "zironsapling1"}
 };
 static_assert(sizeof(networks) / sizeof(networks[0]) == ZW_RECEIVE_NETWORKS);
 
@@ -21,7 +22,7 @@ int zw_receive_network_index(const char *chain)
 
 int zw_receive_chain_index(const struct zw_model *m)
 {
-    return m->have_chain && m->requested != ZW_PROFILE_RELEASE2 ? zw_receive_network_index(m->chain.chain) : -1;
+    return m->have_chain ? zw_receive_network_index(m->chain.chain) : -1;
 }
 
 int zw_receive_address_index(const char *addr)
@@ -34,7 +35,7 @@ int zw_receive_address_index(const char *addr)
 
 bool zw_receive_owner_mode(const struct zw_options *o)
 {
-    return o && o->backend != GUI_BACKEND_HEADLESS && o->profile != ZW_PROFILE_RELEASE2 && !getenv("ZCL_AGENT_SESSION") &&
+    return o && o->backend != GUI_BACKEND_HEADLESS && !getenv("ZCL_AGENT_SESSION") &&
            !o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0;
 }
 
@@ -52,10 +53,13 @@ static bool receive_profile_issues(enum zw_profile profile)
 
 bool zw_receive_can_issue(const struct zw_model *m)
 {
+    const char *expected = m && m->regtest ? "regtest" :
+                           m && m->requested == ZW_PROFILE_RELEASE2 ? "ironwood-rel2" :
+                           m && m->testnet ? "test" : "main";
     return m && m->owner_interactive && receive_profile_issues(m->profile) &&
            m->conn == ZW_CONN_ONLINE && m->port && m->datadir[0] &&
            receive_wallet_ready(m) && zw_receive_chain_index(m) >= 0 &&
-           !strcmp(m->chain.chain, m->regtest ? "regtest" : m->testnet ? "test" : "main");
+           !strcmp(m->chain.chain, expected);
 }
 
 bool zw_receive_can_create(const struct zw_model *m)

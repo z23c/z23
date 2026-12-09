@@ -82,7 +82,7 @@ static enum zw_err post_with_auth_retry(struct zw_rpc *r, const char *body, size
     enum zw_err e = zw_http_post(&r->ep, body, len, reply, r->deadline_ms, status, &r->phase, r->cancel);
     zw_rpc_progress(r);
     if (e != ZW_OK || *status != 401) return e;
-    if (release2_requested(r) || r->ep.cred_src != ZW_CRED_COOKIE) return ZW_ERR_AUTH;
+    if (r->ep.cred_src != ZW_CRED_COOKIE) return ZW_ERR_AUTH;
     zw_log("rpc: 401, re-reading the cookie once");
     zw_buf_free(reply);
     if (zw_cookie_load(&r->ep))
@@ -179,20 +179,10 @@ static bool after_failure(struct zw_rpc *r, enum zw_err err, int fail_phase)
     return handover;
 }
 
-static bool release2_read_allowed(const char *method)
-{
-    static const char *const names[] = {"walletsummary", "wallethistory", "getblockhash", "zslp_wallet_inventory"};
-    return common_read(method) || method_in(method, names, sizeof(names) / sizeof(*names));
-}
-
 /* SEARCHING, a z_sendmany outside the send runner, or the client-side
  * refusal of a non-allowlisted zclassicd call. */
 static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_error *e)
 {
-    if (release2_requested(r) && !release2_read_allowed(method)) {
-        set_err(e, ZW_ERR_RPC, 0, "The Ironwood testnet wallet connection supports reads only");
-        return ZW_ERR_RPC;
-    }
     bool send_call = zw_rpc_send_flow_method(method);
     if (send_call && !zw_rpc_send_flow_allowed(method, r->may_send, r->send_flow)) { /* no bytes leave */
         char m[150];
@@ -337,11 +327,12 @@ static enum zw_err issue_after_chain_check(struct zw_rpc *r, const struct zw_rec
 bool zw_faucet_address(struct zw_rpc *r, struct zw_faucet_job *job, struct zw_result *out)
 {
     if (!r->ep.valid || !zw_endpoint_matches(&r->ep, job->profile, job->port, job->datadir)) return false;
-    if (confirm_receive_chain(r, job->regtest ? "regtest" : "test", &out->rpc) != ZW_OK) return false;
+    const char *chain = job->ironwood ? "ironwood-rel2" : job->regtest ? "regtest" : "test";
+    if (confirm_receive_chain(r, chain, &out->rpc) != ZW_OK) return false;
     if (job->address[0]) return true;
     out->transparent_request = out->testnet = true;
     if (issue_address(r, 0, out) != ZW_OK) return false;
-    memcpy(job->address, out->issued_transparent, sizeof(job->address));
+    zw_copy(job->address, sizeof(job->address), out->issued_transparent);
     return true;
 }
 
@@ -359,7 +350,8 @@ void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *re
     out->err = ZW_ERR_SEARCHING;
     if (!zw_receive_owner_mode(r->opt) || !receive_endpoint(r, req)) return;
     int network = zw_receive_network_index(req->chain);
-    const char *configured = req->regtest ? "regtest" : req->testnet ? "test" : "main";
+    const char *configured = req->regtest ? "regtest" :
+                             release2_requested(r) ? "ironwood-rel2" : req->testnet ? "test" : "main";
     if (network < 0 || strcmp(req->chain, configured)) return;
     out->err = confirm_receive_chain(r, req->chain, &out->rpc);
     if (out->err == ZW_OK) out->err = issue_after_chain_check(r, req, network, out);
@@ -537,12 +529,13 @@ void zw_phrase_rpc(struct zw_rpc *r, const struct zw_phrase_job *job, struct zw_
     out->phrase_op = job->op;
     out->err = ZW_ERR_SEARCHING;
     if (job->op >= ZW_LOCK_NOW && !zw_receive_owner_mode(r->opt)) return;
-    if (release2_requested(r) || !zw_rpc_ensure(r) ||
+    if (!zw_rpc_ensure(r) ||
         !zw_endpoint_matches(&r->ep, job->profile, job->port, job->datadir)) {
         atomic_store(&r->phase, ZW_PHASE_IDLE);
         return;
     }
-    out->err = zw_public_testnet(r->opt) ? zw_verify_testnet(r, false, NULL, &out->rpc) : ZW_OK;
+    bool release2 = release2_requested(r);
+    out->err = (release2 || zw_public_testnet(r->opt)) ? zw_verify_testnet(r, release2, NULL, &out->rpc) : ZW_OK;
     if (out->err == ZW_OK) zw_phrase_exchange(r, job, out);
     int phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     (void)after_failure(r, out->err, phase);
