@@ -196,7 +196,17 @@ bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
     if (old)
         mesh_socks5_stop(old);
     if (want_tun) {
-        (void)mesh_tun_open(ifname_opt, NULL, 0, NULL, 0);
+        struct mesh_overlay_ip local_ip;
+        bool has_local = false;
+        vpn_lock();
+        if (g_vpn_svc && g_vpn_svc->msg_processor &&
+            g_vpn_svc->msg_processor->net_mgr) {
+            has_local = mesh_overlay_derive_ip(
+                g_vpn_svc->msg_processor->net_mgr->identity_pub, &local_ip);
+        }
+        vpn_unlock();
+        (void)mesh_tun_open_configured(ifname_opt, has_local ? &local_ip : NULL,
+                                       NULL, 0, NULL, 0);
     } else {
         mesh_tun_set_socks5_only(
             "socks5_only mode (zero-privilege loopback proxy active)");

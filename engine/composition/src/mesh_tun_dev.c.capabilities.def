@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tun_dev.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Optional Linux /dev/net/tun device opener (open/ioctl TUNSETIFF/read/write) with graceful unprivileged fallback to socks5_only")
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tun_dev.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE|CAP_NETWORK, "Optional Linux /dev/net/tun device opener and AF_INET/AF_INET6 ioctl L3 interface configurator (open/ioctl TUNSETIFF/SIOCSIFADDR/SIOCSIFFLAGS/read/write) with graceful unprivileged fallback to socks5_only")

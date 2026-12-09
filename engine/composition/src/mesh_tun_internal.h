@@ -13,7 +13,8 @@
 #include <stdint.h>
 
 void mesh_tun_dev_write(const uint8_t *pkt, size_t len);
-void mesh_tun_dev_snapshot(enum mesh_tun_mode *mode_out,
+void mesh_tun_dev_snapshot(enum mesh_tun_mode *mode_out, bool *configured_out,
+                           uint16_t *mtu_out,
                            char ifname_out[MESH_TUN_IFNAME_MAX],
                            char reason_out[MESH_TUN_REASON_MAX]);
 

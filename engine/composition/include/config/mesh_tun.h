@@ -41,6 +41,8 @@ enum mesh_tun_mode {
 
 struct mesh_tun_stats {
     enum mesh_tun_mode mode;
+    bool configured;
+    uint16_t mtu;
     char ifname[MESH_TUN_IFNAME_MAX];
     char reason[MESH_TUN_REASON_MAX];
     uint64_t inbound_ok;
@@ -63,8 +65,17 @@ void mesh_tun_wire(struct boot_svc_ctx *svc);
 void mesh_tun_shutdown(void);
 
 /* Attempt to open /dev/net/tun (Linux only) with IFF_TUN | IFF_NO_PI.
- * On EPERM/EACCES/ENOENT or non-Linux platforms, degrades gracefully to
- * MESH_TUN_MODE_SOCKS5_ONLY and writes a clear explanation into reason_out. */
+ * When `local_ip` is non-NULL, validates that it lies inside 100.64.0.0/10
+ * and fd7a:23::/32 and configures MTU, overlay IPv4 (/10), overlay IPv6 (/32)
+ * and IFF_UP directly via Linux ioctl (never installing a default or LAN
+ * route). On EPERM/EACCES, keeps an operator-preconfigured IFF_UP interface
+ * active; otherwise closes the fd and degrades gracefully to
+ * MESH_TUN_MODE_SOCKS5_ONLY with a clear explanation in reason_out. */
+enum mesh_tun_mode mesh_tun_open_configured(
+    const char *ifname_opt, const struct mesh_overlay_ip *local_ip,
+    char *actual_ifname_out, size_t actual_cap, char *reason_out,
+    size_t reason_cap);
+
 enum mesh_tun_mode mesh_tun_open(const char *ifname_opt,
                                  char *actual_ifname_out, size_t actual_cap,
                                  char *reason_out, size_t reason_cap);
@@ -88,6 +99,17 @@ void mesh_tun_set_inbound_sink(mesh_tun_inbound_sink_fn fn, void *ctx);
 void mesh_tun_get_stats(struct mesh_tun_stats *out);
 
 #ifdef ZCL_TESTING
+struct mesh_tun_test_if_ops {
+    int (*configure_v4)(void *ctx, const char *ifname, const uint8_t ipv4[4],
+                        const uint8_t netmask[4], uint16_t mtu);
+    int (*configure_v6)(void *ctx, const char *ifname, const uint8_t ipv6[16],
+                        uint32_t prefix_len);
+    int (*set_up)(void *ctx, const char *ifname);
+    int (*is_up)(void *ctx, const char *ifname, bool *up_out);
+    int (*set_down)(void *ctx, const char *ifname);
+    void *ctx;
+};
+
 void mesh_tun_test_bind(struct boot_svc_ctx *svc);
 void mesh_tun_test_reset(void);
 void mesh_tun_test_set_local_pubkey(const uint8_t pubkey[32]);
@@ -95,6 +117,10 @@ enum mesh_tun_mode mesh_tun_test_open_path(const char *dev_path,
                                            const char *ifname_opt,
                                            char *actual_out, size_t actual_cap,
                                            char *reason_out, size_t reason_cap);
+enum mesh_tun_mode mesh_tun_test_configure_active(
+    const char *ifname, const struct mesh_overlay_ip *local_ip,
+    const struct mesh_tun_test_if_ops *ops, char *actual_out,
+    size_t actual_cap, char *reason_out, size_t reason_cap);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_TUN_H */

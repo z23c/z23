@@ -36,6 +36,8 @@ static void vpn_push_status_json(struct json_value *out,
     json_push_kv_str(out, "socks5_listen", listen_addr);
     json_push_kv_int(out, "socks5_port", (int64_t)st->socks5.bound_port);
     json_push_kv_str(out, "tun_state", mesh_tun_mode_string(st->tun.mode));
+    json_push_kv_bool(out, "tun_configured", st->tun.configured);
+    json_push_kv_int(out, "tun_mtu", (int64_t)st->tun.mtu);
     json_push_kv_str(out, "tun_ifname", st->tun.ifname);
     json_push_kv_str(out, "tun_reason", st->tun.reason);
     json_push_kv_int(out, "socks5_accepted", (int64_t)st->socks5.accepted_total);

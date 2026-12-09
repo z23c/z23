@@ -27,6 +27,7 @@
 #include "services/mesh_overlay_packet.h"
 #include "util/sync.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -335,12 +336,163 @@ static int run_stream_vpn_tests(void)
     return failures;
 }
 
+struct tun_mock_if {
+    int v4_err;
+    int v6_err;
+    int up_err;
+    bool pre_up;
+    unsigned v4_calls;
+    unsigned v6_calls;
+    unsigned up_calls;
+    unsigned down_calls;
+    uint8_t last_v4[4];
+    uint8_t last_mask[4];
+    uint8_t last_v6[16];
+    uint32_t last_v6_prefix;
+    uint16_t last_mtu;
+};
+
+static int mock_cfg_v4(void *ctx, const char *ifname, const uint8_t ipv4[4],
+                       const uint8_t netmask[4], uint16_t mtu)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->v4_calls++;
+    memcpy(m->last_v4, ipv4, 4);
+    memcpy(m->last_mask, netmask, 4);
+    m->last_mtu = mtu;
+    return m->v4_err;
+}
+
+static int mock_cfg_v6(void *ctx, const char *ifname, const uint8_t ipv6[16],
+                       uint32_t prefix_len)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->v6_calls++;
+    memcpy(m->last_v6, ipv6, 16);
+    m->last_v6_prefix = prefix_len;
+    return m->v6_err;
+}
+
+static int mock_set_up(void *ctx, const char *ifname)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->up_calls++;
+    return m->up_err;
+}
+
+static int mock_is_up(void *ctx, const char *ifname, bool *up_out)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    *up_out = m->pre_up;
+    return 0;
+}
+
+static int mock_set_down(void *ctx, const char *ifname)
+{
+    struct tun_mock_if *m = ctx;
+    (void)ifname;
+    m->down_calls++;
+    return 0;
+}
+
+static int run_tun_config_tests(void)
+{
+    int failures = 0;
+    uint8_t key[32];
+    memset(key, 0x42, sizeof(key));
+    struct mesh_overlay_ip good_ip;
+    ASSERT(mesh_overlay_derive_ip(key, &good_ip));
+
+    TEST("mesh vpn tun config: overlay-only IP/MTU/UP, teardown, and EPERM fallback") {
+        struct tun_mock_if mock;
+        struct mesh_tun_test_if_ops ops = {
+            .configure_v4 = mock_cfg_v4,
+            .configure_v6 = mock_cfg_v6,
+            .set_up = mock_set_up,
+            .is_up = mock_is_up,
+            .set_down = mock_set_down,
+            .ctx = &mock,
+        };
+        char actual[MESH_TUN_IFNAME_MAX], reason[MESH_TUN_REASON_MAX];
+        struct mesh_tun_stats st;
+
+        /* 1. Non-overlay IPv4/IPv6 refused fail-closed with 0 kernel calls. */
+        memset(&mock, 0, sizeof(mock));
+        struct mesh_overlay_ip bad_ip = good_ip;
+        bad_ip.ipv4[0] = 192u;
+        bad_ip.ipv4[1] = 168u;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &bad_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.v4_calls, 0u);
+        ASSERT_EQ(mock.up_calls, 0u);
+
+        /* 2. Valid overlay IP configures /10 + /32 + MTU 1400 + UP and tears down on close. */
+        memset(&mock, 0, sizeof(mock));
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_ACTIVE);
+        ASSERT_STR_EQ(actual, "z23tun0");
+        ASSERT_EQ(mock.v4_calls, 1u);
+        ASSERT_EQ(mock.v6_calls, 1u);
+        ASSERT_EQ(mock.up_calls, 1u);
+        ASSERT_EQ(mock.last_mtu, (uint16_t)MESH_OVERLAY_MTU);
+        ASSERT_EQ(mock.last_mask[0], (uint8_t)255u);
+        ASSERT_EQ(mock.last_mask[1], (uint8_t)192u);
+        ASSERT_EQ(mock.last_mask[2], (uint8_t)0u);
+        ASSERT_EQ(mock.last_mask[3], (uint8_t)0u);
+        ASSERT_EQ(mock.last_v6_prefix, 32u);
+        mesh_tun_get_stats(&st);
+        ASSERT(st.configured);
+        ASSERT_EQ(st.mtu, (uint16_t)MESH_OVERLAY_MTU);
+        mesh_tun_close_device();
+        ASSERT_EQ(mock.down_calls, 1u);
+        mesh_tun_get_stats(&st);
+        ASSERT_EQ(st.mode, MESH_TUN_MODE_OFF);
+        ASSERT(!st.configured);
+        ASSERT_EQ(st.mtu, (uint16_t)0);
+
+        /* 3. EPERM on non-UP TUN degrades cleanly to socks5_only. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.pre_up = false;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_SOCKS5_ONLY);
+        ASSERT_EQ(mock.down_calls, 0u);
+
+        /* 4. EPERM on operator-preconfigured IFF_UP TUN stays ACTIVE without teardown. */
+        memset(&mock, 0, sizeof(mock));
+        mock.v4_err = EPERM;
+        mock.pre_up = true;
+        ASSERT_EQ(mesh_tun_test_configure_active("z23tun0", &good_ip, &ops,
+                                                 actual, sizeof(actual), reason,
+                                                 sizeof(reason)),
+                  MESH_TUN_MODE_ACTIVE);
+        mesh_tun_get_stats(&st);
+        ASSERT(!st.configured);
+        mesh_tun_close_device();
+        ASSERT_EQ(mock.down_calls, 0u);
+        PASS();
+    } _test_next:;
+    mesh_tun_close_device();
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
     failures += run_packet_tests();
     failures += mesh_vpn_socks5_cases();
     failures += run_stream_vpn_tests();
+    failures += run_tun_config_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

@@ -18,19 +18,37 @@
 #include <fcntl.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+/* Matches Linux kernel struct in6_ifreq without colliding with <net/if.h>. */
+struct zcl_in6_ifreq {
+    struct in6_addr ifr6_addr;
+    uint32_t ifr6_prefixlen;
+    int ifr6_ifindex;
+};
 #endif
 
 #define TUN_DEV_TAG "net.mesh_tun_dev"
 #define MESH_TUN_READS_PER_PUMP 16u
+#define MESH_TUN_IPV6_PREFIX_LEN 32u
+
+static const uint8_t k_overlay_v4_mask[4] = {255u, 192u, 0u, 0u};
 
 static zcl_mutex_t g_dev_lock;
 static zcl_once_t g_dev_once = ZCL_ONCE_INIT;
 static enum mesh_tun_mode g_dev_mode = MESH_TUN_MODE_OFF;
+static bool g_dev_configured = false;
+static uint16_t g_dev_mtu = 0;
 static char g_dev_ifname[MESH_TUN_IFNAME_MAX];
 static char g_dev_reason[MESH_TUN_REASON_MAX];
 static int g_dev_fd = -1;
+#ifdef ZCL_TESTING
+static struct mesh_tun_test_if_ops g_test_if_ops;
+static bool g_test_if_ops_set = false;
+#endif
 
 static void dev_lock_init(void) { zcl_mutex_init(&g_dev_lock); }
 
@@ -53,6 +71,8 @@ static enum mesh_tun_mode dev_degrade_locked(
     char *reason_out, size_t reason_cap)
 {
     g_dev_mode = MESH_TUN_MODE_SOCKS5_ONLY;
+    g_dev_configured = false;
+    g_dev_mtu = 0;
     g_dev_ifname[0] = '\0';
     (void)snprintf(g_dev_reason, sizeof(g_dev_reason), "%s", reason);
     dev_copy_out(actual_out, actual_cap, "");
@@ -60,9 +80,156 @@ static enum mesh_tun_mode dev_degrade_locked(
     return MESH_TUN_MODE_SOCKS5_ONLY;
 }
 
+static bool dev_overlay_ip_valid(const struct mesh_overlay_ip *ip)
+{
+    return ip && mesh_overlay_is_cgnat(ip->ipv4) &&
+           mesh_overlay_is_ula_z23(ip->ipv6);
+}
+
+#ifdef __linux__
+static int linux_ctrl_sock(int family)
+{
+    return socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+}
+
+static int linux_if_configure_v4(void *ctx, const char *ifname,
+                                 const uint8_t ipv4[4],
+                                 const uint8_t netmask[4], uint16_t mtu)
+{
+    (void)ctx;
+    int s = linux_ctrl_sock(AF_INET);
+    if (s < 0)
+        return errno ? errno : EIO;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    (void)snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ifr.ifr_mtu = (int)mtu;
+    int err = 0;
+    if (ioctl(s, SIOCSIFMTU, &ifr) < 0)
+        err = errno ? errno : EIO;
+    if (err == 0) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        memcpy(&sin.sin_addr.s_addr, ipv4, 4);
+        memcpy(&ifr.ifr_addr, &sin, sizeof(sin));
+        if (ioctl(s, SIOCSIFADDR, &ifr) < 0)
+            err = errno ? errno : EIO;
+    }
+    if (err == 0) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        memcpy(&sin.sin_addr.s_addr, netmask, 4);
+        memcpy(&ifr.ifr_netmask, &sin, sizeof(sin));
+        if (ioctl(s, SIOCSIFNETMASK, &ifr) < 0)
+            err = errno ? errno : EIO;
+    }
+    (void)close(s);
+    return err;
+}
+
+static int linux_if_configure_v6(void *ctx, const char *ifname,
+                                 const uint8_t ipv6[16], uint32_t prefix_len)
+{
+    (void)ctx;
+    int s = linux_ctrl_sock(AF_INET6);
+    if (s < 0)
+        return errno ? errno : EAFNOSUPPORT;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    (void)snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    int err = 0;
+    if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
+        err = errno ? errno : EIO;
+    } else {
+        struct zcl_in6_ifreq ifr6;
+        memset(&ifr6, 0, sizeof(ifr6));
+        memcpy(&ifr6.ifr6_addr, ipv6, 16);
+        ifr6.ifr6_prefixlen = prefix_len;
+        ifr6.ifr6_ifindex = ifr.ifr_ifindex;
+        if (ioctl(s, SIOCSIFADDR, &ifr6) < 0 && errno != EEXIST)
+            err = errno ? errno : EIO;
+    }
+    (void)close(s);
+    return err;
+}
+
+static int linux_if_set_flag(const char *ifname, bool up)
+{
+    int s = linux_ctrl_sock(AF_INET);
+    if (s < 0)
+        return errno ? errno : EIO;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    (void)snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    int err = 0;
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0) {
+        err = errno ? errno : EIO;
+    } else {
+        if (up)
+            ifr.ifr_flags = (short)(ifr.ifr_flags | IFF_UP | IFF_RUNNING);
+        else
+            ifr.ifr_flags = (short)(ifr.ifr_flags & ~(IFF_UP | IFF_RUNNING));
+        if (ioctl(s, SIOCSIFFLAGS, &ifr) < 0)
+            err = errno ? errno : EIO;
+    }
+    (void)close(s);
+    return err;
+}
+
+static int linux_if_set_up(void *ctx, const char *ifname)
+{
+    (void)ctx;
+    return linux_if_set_flag(ifname, true);
+}
+
+static int linux_if_set_down(void *ctx, const char *ifname)
+{
+    (void)ctx;
+    return linux_if_set_flag(ifname, false);
+}
+
+static int linux_if_is_up(void *ctx, const char *ifname, bool *up_out)
+{
+    (void)ctx;
+    *up_out = false;
+    int s = linux_ctrl_sock(AF_INET);
+    if (s < 0)
+        return errno ? errno : EIO;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    (void)snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    int err = 0;
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0)
+        err = errno ? errno : EIO;
+    else
+        *up_out = (ifr.ifr_flags & IFF_UP) != 0;
+    (void)close(s);
+    return err;
+}
+#endif
+
+static void dev_teardown_if_locked(void)
+{
+    if (!g_dev_configured || !g_dev_ifname[0])
+        return;
+#ifdef ZCL_TESTING
+    if (g_test_if_ops_set) {
+        if (g_test_if_ops.set_down)
+            (void)g_test_if_ops.set_down(g_test_if_ops.ctx, g_dev_ifname);
+        return;
+    }
+#endif
+#ifdef __linux__
+    (void)linux_if_set_down(NULL, g_dev_ifname);
+#endif
+}
+
 void mesh_tun_close_device(void)
 {
     dev_lock();
+    dev_teardown_if_locked();
 #ifdef __linux__
     if (g_dev_fd >= 0) {
         (void)close(g_dev_fd);
@@ -72,13 +239,96 @@ void mesh_tun_close_device(void)
     g_dev_fd = -1;
 #endif
     g_dev_mode = MESH_TUN_MODE_OFF;
+    g_dev_configured = false;
+    g_dev_mtu = 0;
     g_dev_ifname[0] = '\0';
     g_dev_reason[0] = '\0';
+#ifdef ZCL_TESTING
+    g_test_if_ops_set = false;
+    memset(&g_test_if_ops, 0, sizeof(g_test_if_ops));
+#endif
     dev_unlock();
 }
 
+static bool dev_is_perm_err(int err)
+{
+    return err == EPERM || err == EACCES;
+}
+
+static enum mesh_tun_mode dev_apply_l3_locked(
+    const char *ifname, const struct mesh_overlay_ip *local_ip,
+    int (*cfg_v4)(void *, const char *, const uint8_t[4], const uint8_t[4],
+                  uint16_t),
+    int (*cfg_v6)(void *, const char *, const uint8_t[16], uint32_t),
+    int (*set_up)(void *, const char *),
+    int (*is_up)(void *, const char *, bool *),
+    int (*set_down)(void *, const char *), void *ops_ctx, char *actual_out,
+    size_t actual_cap, char *reason_out, size_t reason_cap)
+{
+    if (!dev_overlay_ip_valid(local_ip)) {
+        return dev_degrade_locked(
+            "invalid non-overlay local IP refused for TUN; degraded to "
+            "socks5_only mode",
+            actual_out, actual_cap, reason_out, reason_cap);
+    }
+    int err = cfg_v4(ops_ctx, ifname, local_ip->ipv4, k_overlay_v4_mask,
+                     (uint16_t)MESH_OVERLAY_MTU);
+    if (err == 0)
+        err = set_up(ops_ctx, ifname);
+    if (err == 0) {
+        int v6_err = cfg_v6 ? cfg_v6(ops_ctx, ifname, local_ip->ipv6,
+                                     MESH_TUN_IPV6_PREFIX_LEN)
+                            : 0;
+        g_dev_mode = MESH_TUN_MODE_ACTIVE;
+        g_dev_configured = true;
+        g_dev_mtu = (uint16_t)MESH_OVERLAY_MTU;
+        (void)snprintf(g_dev_ifname, sizeof(g_dev_ifname), "%s", ifname);
+        if (v6_err != 0) {
+            (void)snprintf(g_dev_reason, sizeof(g_dev_reason),
+                           "IPv4 overlay TUN active (IPv6 addr skipped: "
+                           "errno=%d)",
+                           v6_err);
+        } else {
+            g_dev_reason[0] = '\0';
+        }
+        dev_copy_out(actual_out, actual_cap, g_dev_ifname);
+        dev_copy_out(reason_out, reason_cap, g_dev_reason);
+        return MESH_TUN_MODE_ACTIVE;
+    }
+    bool pre_up = false;
+    if (dev_is_perm_err(err) && is_up && is_up(ops_ctx, ifname, &pre_up) == 0 &&
+        pre_up) {
+        g_dev_mode = MESH_TUN_MODE_ACTIVE;
+        g_dev_configured = false;
+        g_dev_mtu = (uint16_t)MESH_OVERLAY_MTU;
+        (void)snprintf(g_dev_ifname, sizeof(g_dev_ifname), "%s", ifname);
+        (void)snprintf(g_dev_reason, sizeof(g_dev_reason),
+                       "preconfigured TUN interface active");
+        dev_copy_out(actual_out, actual_cap, g_dev_ifname);
+        dev_copy_out(reason_out, reason_cap, g_dev_reason);
+        return MESH_TUN_MODE_ACTIVE;
+    }
+    if (set_down && !dev_is_perm_err(err))
+        (void)set_down(ops_ctx, ifname);
+    char msg[MESH_TUN_REASON_MAX];
+    if (dev_is_perm_err(err)) {
+        (void)snprintf(msg, sizeof(msg),
+                       "TUN interface configuration refused (errno=%d, "
+                       "CAP_NET_ADMIN required); degraded to socks5_only mode",
+                       err);
+    } else {
+        (void)snprintf(msg, sizeof(msg),
+                       "TUN interface configuration failed (errno=%d); "
+                       "degraded to socks5_only mode",
+                       err);
+    }
+    return dev_degrade_locked(msg, actual_out, actual_cap, reason_out,
+                              reason_cap);
+}
+
 static enum mesh_tun_mode dev_open_path(
-    const char *dev_path, const char *ifname_opt, char *actual_out,
+    const char *dev_path, const char *ifname_opt,
+    const struct mesh_overlay_ip *local_ip, char *actual_out,
     size_t actual_cap, char *reason_out, size_t reason_cap)
 {
     mesh_tun_close_device();
@@ -119,8 +369,28 @@ static enum mesh_tun_mode dev_open_path(
         LOG_INFO(TUN_DEV_TAG, "%s", msg);
         return m;
     }
+    if (local_ip) {
+        enum mesh_tun_mode m = dev_apply_l3_locked(
+            ifr.ifr_name, local_ip, linux_if_configure_v4,
+            linux_if_configure_v6, linux_if_set_up, linux_if_is_up,
+            linux_if_set_down, NULL, actual_out, actual_cap, reason_out,
+            reason_cap);
+        if (m != MESH_TUN_MODE_ACTIVE) {
+            (void)close(fd);
+            dev_unlock();
+            LOG_INFO(TUN_DEV_TAG, "%s", g_dev_reason);
+            return m;
+        }
+        g_dev_fd = fd;
+        dev_unlock();
+        LOG_INFO(TUN_DEV_TAG, "opened and configured TUN interface %s (mtu=%u)",
+                 g_dev_ifname, (unsigned)g_dev_mtu);
+        return MESH_TUN_MODE_ACTIVE;
+    }
     g_dev_fd = fd;
     g_dev_mode = MESH_TUN_MODE_ACTIVE;
+    g_dev_configured = false;
+    g_dev_mtu = (uint16_t)MESH_OVERLAY_MTU;
     (void)snprintf(g_dev_ifname, sizeof(g_dev_ifname), "%s", ifr.ifr_name);
     g_dev_reason[0] = '\0';
     dev_copy_out(actual_out, actual_cap, g_dev_ifname);
@@ -131,6 +401,8 @@ static enum mesh_tun_mode dev_open_path(
 #else
     (void)dev_path;
     (void)ifname_opt;
+    (void)local_ip;
+    (void)dev_apply_l3_locked;
     enum mesh_tun_mode m = dev_degrade_locked(
         "kernel /dev/net/tun unsupported on this platform; using "
         "zero-privilege socks5_only mode",
@@ -140,11 +412,20 @@ static enum mesh_tun_mode dev_open_path(
 #endif
 }
 
+enum mesh_tun_mode mesh_tun_open_configured(
+    const char *ifname_opt, const struct mesh_overlay_ip *local_ip,
+    char *actual_ifname_out, size_t actual_cap, char *reason_out,
+    size_t reason_cap)
+{
+    return dev_open_path("/dev/net/tun", ifname_opt, local_ip,
+                         actual_ifname_out, actual_cap, reason_out, reason_cap);
+}
+
 enum mesh_tun_mode mesh_tun_open(const char *ifname_opt,
                                  char *actual_ifname_out, size_t actual_cap,
                                  char *reason_out, size_t reason_cap)
 {
-    return dev_open_path("/dev/net/tun", ifname_opt, actual_ifname_out,
+    return dev_open_path("/dev/net/tun", ifname_opt, NULL, actual_ifname_out,
                          actual_cap, reason_out, reason_cap);
 }
 
@@ -179,13 +460,18 @@ void mesh_tun_dev_write(const uint8_t *pkt, size_t len)
 #endif
 }
 
-void mesh_tun_dev_snapshot(enum mesh_tun_mode *mode_out,
+void mesh_tun_dev_snapshot(enum mesh_tun_mode *mode_out, bool *configured_out,
+                           uint16_t *mtu_out,
                            char ifname_out[MESH_TUN_IFNAME_MAX],
                            char reason_out[MESH_TUN_REASON_MAX])
 {
     dev_lock();
     if (mode_out)
         *mode_out = g_dev_mode;
+    if (configured_out)
+        *configured_out = g_dev_configured;
+    if (mtu_out)
+        *mtu_out = g_dev_mtu;
     if (ifname_out)
         (void)snprintf(ifname_out, MESH_TUN_IFNAME_MAX, "%s", g_dev_ifname);
     if (reason_out)
@@ -220,7 +506,30 @@ enum mesh_tun_mode mesh_tun_test_open_path(const char *dev_path,
                                            char *actual_out, size_t actual_cap,
                                            char *reason_out, size_t reason_cap)
 {
-    return dev_open_path(dev_path, ifname_opt, actual_out, actual_cap,
+    return dev_open_path(dev_path, ifname_opt, NULL, actual_out, actual_cap,
                          reason_out, reason_cap);
+}
+
+enum mesh_tun_mode mesh_tun_test_configure_active(
+    const char *ifname, const struct mesh_overlay_ip *local_ip,
+    const struct mesh_tun_test_if_ops *ops, char *actual_out,
+    size_t actual_cap, char *reason_out, size_t reason_cap)
+{
+    mesh_tun_close_device();
+    if (!ifname || !ifname[0] || !ops || !ops->configure_v4 || !ops->set_up)
+        return MESH_TUN_MODE_SOCKS5_ONLY;
+    dev_lock();
+    g_test_if_ops = *ops;
+    g_test_if_ops_set = true;
+    enum mesh_tun_mode m = dev_apply_l3_locked(
+        ifname, local_ip, ops->configure_v4, ops->configure_v6, ops->set_up,
+        ops->is_up, ops->set_down, ops->ctx, actual_out, actual_cap, reason_out,
+        reason_cap);
+    if (m != MESH_TUN_MODE_ACTIVE) {
+        g_test_if_ops_set = false;
+        memset(&g_test_if_ops, 0, sizeof(g_test_if_ops));
+    }
+    dev_unlock();
+    return m;
 }
 #endif
