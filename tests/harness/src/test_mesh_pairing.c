@@ -1529,12 +1529,12 @@ static int test_mesh_owner_migration(void)
                                   "ALTER TABLE mesh_pairings DROP COLUMN owner_capabilities;"
                                   "ALTER TABLE mesh_pairings DROP COLUMN auth_mode;"
                                   "DROP TABLE mesh_pair_invites;"
-                                  "DELETE FROM schema_migrations WHERE version IN ('095','096','097','098')"));
+                                  "DELETE FROM schema_migrations WHERE CAST(version AS INTEGER) >= 95"));
         int32_t old_version = 94;
         ASSERT(node_db_state_set(&ndb, "schema_version", &old_version, sizeof(old_version)));
         node_db_close(&ndb);
         ASSERT(node_db_open(&ndb, path));
-        ASSERT_EQ(node_db_schema_version(&ndb), 98);
+        ASSERT_EQ(node_db_schema_version(&ndb), NODE_DB_SCHEMA_LATEST);
         ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
         ASSERT_EQ(restored.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
         ASSERT_STR_EQ(restored.peer_endpoint, "");

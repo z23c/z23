@@ -35,6 +35,7 @@
 #include "models/utxo.h"
 #include "models/wallet_key.h"
 #include "models/wallet_tx.h"
+#include "models/ironwood_note.h"
 #include "models/yardsale_plan.h"
 #include "models/zcode_science.h"
 #include "models/zmsg.h"
@@ -216,6 +217,8 @@ DEFINE_VAL_WRAPPER(val_wallet_script,      db_wallet_script_validate,      struc
 DEFINE_VAL_WRAPPER(val_wallet_tx,          db_wallet_tx_validate,          struct db_wallet_tx)
 DEFINE_VAL_WRAPPER(val_wallet_utxo,        db_wallet_utxo_validate,        struct db_wallet_utxo)
 DEFINE_VAL_WRAPPER(val_sapling_note,       db_sapling_note_validate,       struct db_sapling_note)
+DEFINE_VAL_WRAPPER(val_ironwood_key,       db_ironwood_key_validate,       struct db_ironwood_key)
+DEFINE_VAL_WRAPPER(val_ironwood_note,      db_ironwood_note_validate,      struct db_ironwood_note)
 DEFINE_VAL_WRAPPER(val_zmsg,               db_zmsg_validate,               struct zmsg_message)
 DEFINE_VAL_WRAPPER(val_znam_entry,         db_znam_entry_validate,         struct znam_entry)
 DEFINE_VAL_WRAPPER(val_znam_text,          db_znam_text_validate,          struct znam_text_record)
@@ -282,6 +285,8 @@ void db_register_all_validators(void)
     db_register_validator("wallet_transactions", val_wallet_tx);
     db_register_validator("wallet_utxos",       val_wallet_utxo);
     db_register_validator("wallet_sapling_notes", val_sapling_note);
+    db_register_validator("wallet_ironwood_keys", val_ironwood_key);
+    db_register_validator("wallet_ironwood_notes", val_ironwood_note);
     db_register_validator("zmsg_messages",      val_zmsg);
     db_register_validator("znam_names",         val_znam_entry);
     db_register_validator("znam_text_records",  val_znam_text);

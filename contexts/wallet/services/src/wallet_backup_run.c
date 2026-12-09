@@ -76,6 +76,8 @@ static const char *const WALLET_TABLES[] = {
     "wallet_transactions",
     "wallet_utxos",
     "wallet_sapling_notes",
+    "wallet_ironwood_keys",
+    "wallet_ironwood_notes",
     "wallet_watch_only",
     "wallet_metadata_key",
     "wallet_labels",

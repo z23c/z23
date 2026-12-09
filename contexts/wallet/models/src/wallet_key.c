@@ -71,6 +71,7 @@ bool db_wallet_keys_encrypted_at_rest(struct node_db *ndb, bool *encrypted)
         "SELECT 1 FROM wallet_sapling_keys WHERE "
         "substr(xsk,1,4)=x'574b5331' LIMIT 1",
         "SELECT 1 FROM wallet_seed WHERE substr(seed,1,4)=x'574b5331' LIMIT 1",
+        "SELECT 1 FROM wallet_ironwood_keys WHERE substr(sk,1,4)=x'574b5331' LIMIT 1",
     };
     if (!ndb || !ndb->open || !ndb->db || !encrypted)
         return false; // raw-return-ok:caller-returns-typed-policy-error

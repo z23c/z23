@@ -79,4 +79,10 @@ enum ironwood_checkpoint_result ironwood_checkpoint_find_root(
  * active sessions must be audited again after a reorg or rollback. */
 bool ironwood_checkpoint_delete_range(struct sqlite3 *db,
     int64_t first_height, int64_t last_height);
+/* Read-only audited lookup safe when caller holds progress_store_tx_lock()
+ * with or without an active SQLite transaction (opens a SAVEPOINT internally).
+ * Fails closed (IRONWOOD_CHECKPOINT_ERROR) if uninitialized, probe fails, or
+ * audit fails; output is unchanged unless IRONWOOD_CHECKPOINT_FOUND. */
+enum ironwood_checkpoint_result ironwood_checkpoint_read_latest_before_readonly(
+    struct sqlite3 *db, int64_t candidate_height, struct ironwood_checkpoint *out);
 #endif

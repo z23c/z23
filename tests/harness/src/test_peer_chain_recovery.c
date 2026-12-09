@@ -403,7 +403,7 @@ static bool recovery_wallet_equal(sqlite3 *source, const char *path)
     bool ok = sqlite3_open_v2(path, &dest, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
     size_t count = 0;
     const char *const *tables = wallet_backup_tables(&count);
-    if (count != 14) ok = false;
+    if (count != 16) ok = false;
     for (size_t i = 0; ok && i < count; i++)
         ok = recovery_wallet_table_equal(source, dest, tables[i]);
     if (dest && sqlite3_close(dest) != SQLITE_OK) ok = false;
@@ -457,7 +457,9 @@ static bool recovery_wallet_seed_fixture(sqlite3 *db)
         "INSERT INTO wallet_sapling_keys(ivk,xsk,xfvk,diversifier,pk_d,child_index,address) VALUES(x'0d000e',x'0f0010',x'110012',x'130014',x'150016',3,'synthetic');"
         "INSERT INTO wallet_transactions(txid,raw_tx,time_received,from_me) VALUES(x'170018',x'19001a',19,1);"
         "INSERT INTO wallet_utxos(txid,vout,value,address_hash,script,height) VALUES(x'170018',0,23,x'1b001c',x'1d001e',5);"
-        "INSERT INTO wallet_sapling_notes(txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,cm,nullifier,witness_data,witness_height) VALUES(x'1f0020',0,29,x'210022',x'230024',x'0d000e',x'130014',x'150016',x'250026',x'270028',x'29002a',5);");
+        "INSERT INTO wallet_sapling_notes(txid,output_index,value,rcm,memo,ivk,diversifier,pk_d,cm,nullifier,witness_data,witness_height) VALUES(x'1f0020',0,29,x'210022',x'230024',x'0d000e',x'130014',x'150016',x'250026',x'270028',x'29002a',5);"
+        "INSERT INTO wallet_ironwood_keys(ivk,sk,ak,nk,rivk,dk,ovk,child_index,next_diversifier,address) VALUES(x'370038',x'39003a',x'3b003c',x'3d003e',x'3f0040',x'410042',x'430044',0,1,'synthetic-iw');"
+        "INSERT INTO wallet_ironwood_notes(txid,action_index,value,rho,rseed,memo,ivk,diversifier,pk_d,cmx,nullifier,block_height,address,witness_data,witness_height) VALUES(x'450046',0,31,x'470048',x'49004a',x'4b004c',x'370038',x'4d004e',x'4f0050',x'510052',x'530054',5,'synthetic-iw',x'550056',5);");
 }
 
 static int test_peer_chain_recovery_wallet_wal(void)

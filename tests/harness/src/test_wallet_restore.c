@@ -1266,7 +1266,7 @@ static int wr_test_metadata_restore(struct wallet_restore_request req, const cha
     struct wallet_restore_report rep;
     struct zcl_result r = wallet_restore_run(&req, &rep);
     WR_CHECK("all fourteen tables restore with a clean manifest",
-             r.ok && rep.tables_in_backup == 14 && rep.manifest_mismatches == 0 &&
+             r.ok && rep.tables_in_backup == 16 && rep.manifest_mismatches == 0 &&
              rep.total_inserted == 5 && rep.total_rejected == 0);
     WR_CHECK("restored label, vault payload and existing seller identity open",
              r.ok && wr_metadata_restored(target_db, expected));
@@ -1276,7 +1276,7 @@ static int wr_test_metadata_restore(struct wallet_restore_request req, const cha
     if (!legacy) return failures;
     r = wallet_restore_run(&req, &rep);
     WR_CHECK("legacy backup restores without changing existing metadata",
-             r.ok && rep.tables_in_backup == 10 && rep.manifest_mismatches == 0 &&
+             r.ok && rep.tables_in_backup == 12 && rep.manifest_mismatches == 0 &&
              rep.total_collided == 1 && rep.total_inserted == 0 &&
              wr_metadata_restored(target_db, expected));
     return failures;

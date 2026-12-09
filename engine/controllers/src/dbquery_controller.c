@@ -131,6 +131,7 @@ static bool sql_has_word(const char *sql, const char *word)
 static const char *const SECRET_TABLES[] = {
     "wallet_keys",          /* privkey (transparent) */
     "wallet_sapling_keys",  /* xsk (Sapling extended spending key) */
+    "wallet_ironwood_keys", /* sk (Ironwood spending key) */
     "wallet_seed",          /* seed (HD wallet seed) */
     "agent_sessions",       /* session_id (bearer spend grant) */
     "zswp_contracts",       /* secret (HTLC redemption preimage) */

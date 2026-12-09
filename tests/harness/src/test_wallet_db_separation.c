@@ -473,7 +473,7 @@ static int t_extract_verified_and_schema_parity(void)
         struct zcl_result r = wallet_db_extract_from_node_db(
             f.dbpath, f.wallet_path, &rep);
         ASSERT_RESULT_OK(r);
-        ASSERT(rep.tables_copied == 19);
+        ASSERT(rep.tables_copied == 21);
         /* 3 keys + 1 enc + 1 sapling key + 2 notes + 2 wutxo + 2 wtx
          * + 1 canary + 2 labels + 2 wallet_ state keys. */
         ASSERT(rep.total_rows == 16);

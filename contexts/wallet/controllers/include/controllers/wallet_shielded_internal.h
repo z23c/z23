@@ -204,4 +204,32 @@ bool rpc_z_exportviewingkey(const struct json_value *params, bool help,
 bool rpc_z_getmemo(const struct json_value *params, bool help,
                    struct json_value *result);
 
+/* wallet_shielded_ironwood.c — native Ironwood shielded RPC helpers */
+struct wallet_summary;
+bool wallet_ironwood_pool_requested(const struct json_value *params,
+                                    bool *use_ironwood_out,
+                                    struct json_value *result);
+bool wallet_ironwood_rpc_getnewaddress(struct wallet_rpc_context *ctx,
+                                       struct json_value *result);
+bool wallet_ironwood_rpc_getreceiveaddress(struct wallet_rpc_context *ctx,
+                                           struct json_value *result);
+void wallet_ironwood_rpc_append_addresses(struct wallet_rpc_context *ctx,
+                                          struct json_value *result);
+bool wallet_ironwood_rpc_try_balance(struct wallet_rpc_context *ctx,
+                                     const char *addr_str, int minconf,
+                                     bool *handled_out,
+                                     struct json_value *result);
+void wallet_ironwood_rpc_append_unspent(struct wallet_rpc_context *ctx,
+                                        int minconf, int verified_height,
+                                        struct json_value *result);
+bool wallet_ironwood_rpc_add_total_balance(struct wallet_rpc_context *ctx,
+                                           int minconf, int64_t *z_balance);
+bool wallet_ironwood_rpc_try_received(struct wallet_rpc_context *ctx,
+                                      const char *addr_str, int minconf,
+                                      int tip, bool *handled_out,
+                                      struct json_value *result);
+bool wallet_ironwood_summary_fold(struct wallet_rpc_context *ctx,
+                                  int tip_height, struct wallet_summary *sum,
+                                  bool *observed_out);
+
 #endif /* ZCL_CONTROLLERS_WALLET_SHIELDED_INTERNAL_H */

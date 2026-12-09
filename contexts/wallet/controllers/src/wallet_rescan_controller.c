@@ -441,7 +441,7 @@ void wallet_rescan_report_to_json(struct json_value *out,
     bool complete = rep->blocks_scanned == rep->blocks_in_range &&
                     !rep->ironwood_observation_failed;
     json_push_kv_bool(out, "ironwood_observation_complete", complete);
-    json_push_kv_bool(out, "ironwood_ownership_examined", false);
+    json_push_kv_bool(out, "ironwood_ownership_examined", rep->ironwood_ownership_examined);
     json_push_kv_int(out, "shielded_txs_unscanned", rep->shielded_txs_unscanned);
     json_push_kv_int(out, "sapling_key_count", (int64_t)rep->sapling_key_count);
     json_push_kv_int(out, "sapling_notes_persisted",

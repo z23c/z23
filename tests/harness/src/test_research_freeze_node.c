@@ -119,7 +119,7 @@ static int rf_mature_reward(struct rf_fixture *f)
 static int rf_deposit_before(struct rf_fixture *f)
 {
     char raw[RNF_RAW], recipients[800];
-    const char *const address[] = {"z_getnewaddress", NULL};
+    const char *const address[] = {"z_getnewaddress", "sapling", NULL};
     RF_CHECK(rf_height(f, 102));
     RF_CHECK(rf_rpc(f, address, raw, sizeof(raw)) == 0);
     raw[strcspn(raw, "\r\n")] = 0;
@@ -286,7 +286,7 @@ static int rf_control(struct rf_fixture *f)
     RF_CHECK(rf_mine(f, 6, false));
     RF_CHECK(rf_height(f, 146));
     RF_CHECK(rf_status(f, 146, 18, "expired"));
-    const char *const address[] = {"z_getnewaddress", NULL};
+    const char *const address[] = {"z_getnewaddress", "sapling", NULL};
     RF_CHECK(rf_rpc(f, address, raw, sizeof(raw)) == 0);
     raw[strcspn(raw, "\r\n")] = 0;
     RF_CHECK(raw[0] && strlen(raw) < sizeof(shielded));

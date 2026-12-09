@@ -286,6 +286,38 @@ QB_COLUMN(resident_serving, current_nonce)
 QB_COLUMN(resident_serving, current_token)
 QB_COLUMN(resident_serving, consumed_ticket)
 
+/* wallet_ironwood_keys — Ironwood (Orchard/PostNu6_3) viewing & spending keys. */
+QB_TABLE(wallet_ironwood_keys)
+QB_COLUMN(wallet_ironwood_keys, ivk)
+QB_COLUMN(wallet_ironwood_keys, sk)
+QB_COLUMN(wallet_ironwood_keys, ak)
+QB_COLUMN(wallet_ironwood_keys, nk)
+QB_COLUMN(wallet_ironwood_keys, rivk)
+QB_COLUMN(wallet_ironwood_keys, dk)
+QB_COLUMN(wallet_ironwood_keys, ovk)
+QB_COLUMN(wallet_ironwood_keys, child_index)
+QB_COLUMN(wallet_ironwood_keys, next_diversifier)
+QB_COLUMN(wallet_ironwood_keys, address)
+
+/* wallet_ironwood_notes — received Ironwood shielded notes and witnesses. */
+QB_TABLE(wallet_ironwood_notes)
+QB_COLUMN(wallet_ironwood_notes, txid)
+QB_COLUMN(wallet_ironwood_notes, action_index)
+QB_COLUMN(wallet_ironwood_notes, value)
+QB_COLUMN(wallet_ironwood_notes, rho)
+QB_COLUMN(wallet_ironwood_notes, rseed)
+QB_COLUMN(wallet_ironwood_notes, memo)
+QB_COLUMN(wallet_ironwood_notes, ivk)
+QB_COLUMN(wallet_ironwood_notes, diversifier)
+QB_COLUMN(wallet_ironwood_notes, pk_d)
+QB_COLUMN(wallet_ironwood_notes, cmx)
+QB_COLUMN(wallet_ironwood_notes, nullifier)
+QB_COLUMN(wallet_ironwood_notes, block_height)
+QB_COLUMN(wallet_ironwood_notes, spent_txid)
+QB_COLUMN(wallet_ironwood_notes, address)
+QB_COLUMN(wallet_ironwood_notes, witness_data)
+QB_COLUMN(wallet_ironwood_notes, witness_height)
+
 /* Fixed schema/migration operations have no caller-supplied SQL. Keep them
  * alongside the closed identifiers; ordinary row access uses the builder. */
 #ifdef QB_SCHEMA_STATEMENT

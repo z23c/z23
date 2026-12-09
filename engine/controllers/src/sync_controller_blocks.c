@@ -11,6 +11,7 @@
 #include "services/block_source_policy.h"
 #include "services/node_db_catchup_service.h"
 #include "services/recovery_policy.h"
+#include "services/wallet_ironwood_service.h"
 #include "models/block.h"
 #include "models/db_txn.h"
 #include "models/explorer_index.h"
@@ -568,6 +569,18 @@ static void node_db_sync_abort_block_batch(struct node_db *ndb,
         mirror_consensus_record_blocker("db-writer-busy");
 }
 
+static void sync_scan_ironwood_block(struct node_db *ndb, const struct block *blk,
+                                     int height, struct wallet *wallet)
+{
+    if (!wallet || !wallet_ironwood_chain_active()) return;
+    struct ironwood_note_frontier iw_frontier;
+    bool have_frontier = node_db_ironwood_frontier_before(height, &iw_frontier);
+    struct zcl_result r = wallet_ironwood_scan_block(
+        ndb, blk, height, have_frontier ? &iw_frontier : NULL, NULL);
+    if (!r.ok)
+        LOG_WARN("sync", "ironwood block scan h=%d failed: %s", height, r.message);
+}
+
 static bool node_db_sync_connect_block_local(struct node_db *ndb,
                                              const struct block *blk,
                                              const struct block_index *pindex,
@@ -610,6 +623,7 @@ static bool node_db_sync_connect_block_local(struct node_db *ndb,
             fail_reason = "advance_wallet_witnesses";
             goto fail;
         }
+        sync_scan_ironwood_block(ndb, blk, pindex->nHeight, wallet);
 
         /* Verify tree root matches block header.
          * Smart mismatch policy:

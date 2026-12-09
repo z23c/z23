@@ -351,6 +351,14 @@ bool node_db_reconcile_canonical_sapling_notes(
  * a caller can tell "not spent" from "could not be checked". Writes nothing. */
 bool node_db_sapling_nullifier_is_spent(const uint8_t nullifier[32],
                                         bool *spent);
+bool node_db_ironwood_nullifier_is_spent(const uint8_t nullifier[32],
+                                         bool *spent);
+struct ironwood_note_frontier;
+/* Load the authoritative pre-block Ironwood frontier before height from
+ * progress_store. Returns true with *out populated (or zeroed if no prior
+ * Ironwood commitments exist); false if the checkpoint store is unavailable. */
+bool node_db_ironwood_frontier_before(int height,
+                                      struct ironwood_note_frontier *out);
 
 /* Delete an unrelayed wallet transaction through the node.db single-writer
  * lane. Used as the durable compensation step when a post-flush reservation

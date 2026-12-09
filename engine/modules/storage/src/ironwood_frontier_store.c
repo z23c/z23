@@ -345,3 +345,20 @@ bool ironwood_checkpoint_delete_range(struct sqlite3 *db, int64_t first, int64_t
     if (!last_row(db, tip, &tail) || !last_row(db, first - 1, &parent)) return false;
     return delete_suffix(db, first, last, tip) && update_tip(db, generation, first - 1);
 }
+
+enum ironwood_checkpoint_result ironwood_checkpoint_read_latest_before_readonly(
+    struct sqlite3 *db, int64_t candidate_height, struct ironwood_checkpoint *out)
+{
+    if (!db || !out || candidate_height < 0) return IRONWOOD_CHECKPOINT_ERROR;
+    if (sqlite3_exec(db, "SAVEPOINT iw_cp_ro", NULL, NULL, NULL) != SQLITE_OK)
+        return IRONWOOD_CHECKPOINT_ERROR;
+    enum ironwood_checkpoint_result res = IRONWOOD_CHECKPOINT_ERROR;
+    enum ironwood_checkpoint_probe_result pr = ironwood_checkpoint_probe(db);
+    if (pr == IRONWOOD_CHECKPOINT_PRESENT) {
+        struct ironwood_checkpoint_session sess = {0};
+        if (ironwood_checkpoint_audit(db, &sess))
+            res = ironwood_checkpoint_latest_before(&sess, candidate_height, out);
+    }
+    (void)sqlite3_exec(db, "RELEASE iw_cp_ro", NULL, NULL, NULL);
+    return res;
+}

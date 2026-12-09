@@ -1875,6 +1875,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_transaction_wire_evidence();
     { extern int test_ironwood_spend_auth(void); *failures += test_ironwood_spend_auth(); }
     { extern int test_ironwood_keys(void); *failures += test_ironwood_keys(); }
+    { extern int test_wallet_ironwood(void); *failures += test_wallet_ironwood(); }
     { extern int test_v6_transparent(void); *failures += test_v6_transparent(); }
     { extern int test_ironwood_merkle_crh(void); *failures += test_ironwood_merkle_crh(); }
     { extern int test_ironwood_note_commitment(void); *failures += test_ironwood_note_commitment(); }

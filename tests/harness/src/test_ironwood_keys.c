@@ -160,11 +160,92 @@ static bool test_redpallas_sign_and_binding(void)
     return ok;
 }
 
+#include "services/ironwood_nullifier.h"
+#include "services/ironwood_diversify_hash.h"
+#include "services/ironwood_note_commitment.h"
+#include "services/ironwood_resident_params.h"
+
+static bool test_orchard_nullifier_kat(void)
+{
+    uint8_t w1[12000], w2[12000], sk0[32] = {0}, nf[32] = {0};
+    size_t n1 = read_v6_fixture("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", w1, sizeof w1);
+    size_t n2 = read_v6_fixture("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6", w2, sizeof w2);
+    struct v6_wire_view v1, v2;
+    if (!n1 || !n2 || v6_core_parse(w1, n1, &v1) != V6_WIRE_OK ||
+        v6_core_parse(w2, n2, &v2) != V6_WIRE_OK || v1.ironwood.count != 2)
+        return false;
+    struct ironwood_keyset ks = {0};
+    struct ironwood_payment_address addr0 = {0};
+    const uint8_t *act1 = v1.ironwood.actions.data + 820;
+    struct ironwood_public_recipient_output out = {0};
+    struct ironwood_public_recipient_note note = {0};
+    memcpy(out.cmx, act1 + 96, 32);
+    memcpy(out.epk, act1 + 128, 32);
+    memcpy(out.enc_ciphertext, act1 + 160, 580);
+    bool ok = ironwood_keyset_derive(sk0, &ks).ok &&
+              ironwood_address_derive(ks.dk, ks.ivk, 0, &addr0).ok &&
+              ironwood_public_recipient_recover(&out, ks.ivk, act1 + 32, &note).ok;
+    struct ironwood_note_commitment_public ncp = { .value = note.value };
+    memcpy(ncp.pkd, addr0.pk_d, 32);
+    memcpy(ncp.rho, act1 + 32, 32);
+    if (ok) ok = ironwood_diversify_hash_public(note.diversifier, ncp.gd).ok &&
+                 ironwood_note_derive_public(&ncp, note.rseed, &ncp).ok &&
+                 ironwood_derive_nullifier(ks.fvk.nk, &ncp, nf).ok;
+    bool matched = false;
+    for (size_t i = 0; ok && i < v2.ironwood.count; ++i)
+        if (memcmp(nf, v2.ironwood.actions.data + i * 820 + 32, 32) == 0) matched = true;
+    ironwood_keyset_wipe(&ks);
+    return ok && matched;
+}
+
+static bool test_witness_multi_append(struct ironwood_note_witness *w0,
+                                      struct ironwood_note_witness *w1,
+                                      struct ironwood_note_frontier *fr,
+                                      const uint8_t *params, size_t psize)
+{
+    uint8_t r0[32], r1[32], fa[32];
+    for (uint8_t k = 1; k <= 6; ++k) {
+        uint8_t leaf[1][32] = {{0}};
+        leaf[0][0] = (uint8_t)(10u + k);
+        if (!ironwood_witness_append(w0, leaf[0]).ok ||
+            !ironwood_witness_append(w1, leaf[0]).ok ||
+            !ironwood_note_frontier_extend(fr, leaf, 1, params, psize, fa).ok ||
+            !ironwood_witness_root(w0, r0).ok || !ironwood_witness_root(w1, r1).ok ||
+            memcmp(r0, fa, 32) != 0 || memcmp(r1, fa, 32) != 0)
+            return false;
+    }
+    return true;
+}
+
+static bool test_sinsemilla_witness_kat(void)
+{
+    uint8_t w1[12000], cmx0[1][32], cmx1[1][32], r0[32], r1[32], want[32], fa[32];
+    size_t n1 = read_v6_fixture("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", w1, sizeof w1);
+    struct v6_wire_view v1;
+    if (!n1 || v6_core_parse(w1, n1, &v1) != V6_WIRE_OK || v1.ironwood.count != 2) return false;
+    memcpy(cmx0[0], v1.ironwood.actions.data + 96, 32);
+    memcpy(cmx1[0], v1.ironwood.actions.data + 820 + 96, 32);
+    struct ironwood_note_frontier fr = {0};
+    struct ironwood_note_witness wit0 = {0}, wit1 = {0};
+    size_t psize = 0;
+    const uint8_t *params = ironwood_resident_merkle_parameters(&psize);
+    if (!zcl_hex_decode("382ccad224a7e382b6e18d38beb6f518ef9a30ea0a0cc259aa9021737d41cf22", want, 32) ||
+        !ironwood_witness_init(&wit0, &fr, cmx0[0]).ok ||
+        !ironwood_note_frontier_extend(&fr, cmx0, 1, params, psize, fa).ok ||
+        !ironwood_witness_init(&wit1, &fr, cmx1[0]).ok ||
+        !ironwood_witness_append(&wit0, cmx1[0]).ok ||
+        !ironwood_note_frontier_extend(&fr, cmx1, 1, params, psize, fa).ok)
+        return false;
+    return ironwood_witness_root(&wit0, r0).ok && ironwood_witness_root(&wit1, r1).ok &&
+           memcmp(r0, want, 32) == 0 && memcmp(r1, want, 32) == 0 &&
+           test_witness_multi_append(&wit0, &wit1, &fr, params, psize);
+}
+
 int test_ironwood_keys(void)
 {
     if (!test_chainparams_hrp_and_seeds() || !test_orchard_kat_derivation() ||
         !test_fvk_and_key_rejections() || !test_bech32m_ziron_codec() ||
-        !test_redpallas_sign_and_binding()) {
+        !test_redpallas_sign_and_binding() || !test_orchard_nullifier_kat() || !test_sinsemilla_witness_kat()) {
         fprintf(stderr, "FAIL: test_ironwood_keys\n");
         return 1;
     }

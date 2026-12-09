@@ -257,7 +257,7 @@ static int t_prepare_first_use_extracts(void)
                                                           &rep, &extracted);
         ASSERT_RESULT_OK(r);
         ASSERT(wdb.open && extracted);
-        ASSERT_EQ(rep.tables_copied, 19);
+        ASSERT_EQ(rep.tables_copied, 21);
         ASSERT_EQ(rep.total_rows, 16);
         wallet_db_sqlite_close(&wdb);
         ASSERT(wds_count_rows(f.wallet_path, "wallet_keys") == 3);

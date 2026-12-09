@@ -975,7 +975,7 @@ static bool summary_coverage_matches(bool release2, bool available, int64_t spen
     bool ok;
     call_summary(&j, &ok);
     const struct json_value *observed = json_get(&j, "ironwood_ownership_observed");
-    bool coverage = release2 ? (observed && observed->type == JSON_BOOL && !observed->val.b) : !observed;
+    bool coverage = release2 ? (observed && observed->type == JSON_BOOL && observed->val.b == available) : !observed;
     const struct json_value *amount = json_get(&j, "spendable_zat");
     bool value = available ? (amount && amount->type == JSON_INT && amount->val.i == spendable) :
                              is_null(&j, "spendable_zat");

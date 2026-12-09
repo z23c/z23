@@ -316,3 +316,38 @@ void ironwood_keyset_wipe(struct ironwood_keyset *ks)
 {
     if (ks) memory_cleanse(ks, sizeof *ks);
 }
+
+struct zcl_result ironwood_derive_pkd(const uint8_t ivk[32],
+                                      const uint8_t d[11],
+                                      uint8_t gd_out[32],
+                                      uint8_t pk_d_out[32])
+{
+    if (!ivk || !d || !gd_out || !pk_d_out)
+        return ZCL_ERR(-1, "ironwood_derive_pkd: null argument");
+    struct pallas_fp ivk_f;
+    struct zcl_result r = pallas_fp_read(&ivk_f, ivk);
+    if (!r.ok) {
+        memory_cleanse(&ivk_f, sizeof ivk_f);
+        return r;
+    }
+    if ((ivk_f.limb[0] | ivk_f.limb[1] | ivk_f.limb[2] | ivk_f.limb[3]) == 0) {
+        memory_cleanse(&ivk_f, sizeof ivk_f);
+        return ZCL_ERR(-1, "ironwood_derive_pkd: zero IVK");
+    }
+    uint8_t gd[32], pkd[32];
+    r = ironwood_diversify_hash_public(d, gd);
+    struct pallas_point gd_pt, pkd_pt;
+    if (r.ok) r = ironwood_pallas_decode_jacobian(gd, &gd_pt);
+    if (r.ok) {
+        pallas_point_multiply(&pkd_pt, &gd_pt, ivk);
+        r = ironwood_pallas_encode_jacobian(&pkd_pt, false, pkd);
+    }
+    if (r.ok) {
+        memcpy(gd_out, gd, 32);
+        memcpy(pk_d_out, pkd, 32);
+    }
+    memory_cleanse(&ivk_f, sizeof ivk_f);
+    memory_cleanse(&pkd_pt, sizeof pkd_pt);
+    memory_cleanse(pkd, sizeof pkd);
+    return r;
+}

@@ -16,6 +16,7 @@
 #include "controllers/wallet_row_coins.h"
 #include "controllers/yardsale_wallet_controller.h"
 #include "services/wallet_create_service.h"
+#include "services/wallet_ironwood_service.h"
 #include "wallet/wallet_lock.h"
 #include "rpc/httpserver.h"
 void rpc_wallet_set_state(struct wallet *w, struct main_state *ms,
@@ -750,6 +751,25 @@ bool wallet_direct_sendtoaddress(const char *address, int64_t amount_sat,
     return true;
 }
 
+static void rescan_ironwood_ownership(struct wallet_rpc_context *ctx,
+                                      int start_height, int stop_height,
+                                      struct wallet_rescan_report *rep)
+{
+    if (!ctx || !ctx->node_db || !ctx->node_db->open || !wallet_ironwood_chain_active())
+        return;
+    if (rep->blocks_scanned != rep->blocks_in_range || rep->ironwood_observation_failed)
+        return;
+    size_t iw_found = 0;
+    struct zcl_result iwr = wallet_ironwood_scan_chain_range(ctx->node_db, &ctx->main_state->chain_active,
+            ctx->datadir, start_height, stop_height, &iw_found);
+    if (iwr.ok) {
+        rep->shielded_notes_found += (int64_t)iw_found;
+        rep->ironwood_ownership_examined = true;
+    } else {
+        LOG_WARN("wallet", "rescanblockchain: ironwood scan failed: %s", iwr.message);
+    }
+}
+
 static bool rpc_rescanblockchain(const struct json_value *params, bool help,
                                    struct json_value *result)
 {
@@ -825,6 +845,7 @@ static bool rpc_rescanblockchain(const struct json_value *params, bool help,
             LOG_WARN("wallet", "rescanblockchain: scan marker changed but the "
                      "flush failed (code=%d): %s", fr.code, fr.message);
     }
+    rescan_ironwood_ownership(ctx, start_height, stop_height, &rep);
     wallet_rescan_report_to_json(result, &rep);
     return true;
 }

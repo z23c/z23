@@ -754,6 +754,7 @@ struct wallet_rescan_report {
     int64_t  shielded_notes_found;   /* Sapling notes trial-decrypted */
     int64_t  ironwood_txs_observed;  /* read transactions with Ironwood actions */
     bool     ironwood_observation_failed; /* v6 frame could not be parsed */
+    bool     ironwood_ownership_examined; /* Ironwood ownership scan ran over range */
     int64_t  shielded_txs_unscanned; /* txs with shielded outputs we could
                                       * not even try (no Sapling keys) */
     size_t   sapling_key_count;      /* Sapling keys held at scan time */

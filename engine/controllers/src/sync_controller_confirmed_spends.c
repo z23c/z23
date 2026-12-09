@@ -11,6 +11,9 @@
 #include "primitives/transaction.h"
 #include "storage/disk_block_io.h"
 #include "storage/nullifier_kv.h"
+#include "storage/ironwood_frontier_store.h"
+#include "services/ironwood_note_frontier.h"
+#include "services/ironwood_resident_params.h"
 #include "storage/progress_store.h"
 #include "sync_controller_internal.h"
 #include "util/log_macros.h"
@@ -158,6 +161,45 @@ bool node_db_sapling_nullifier_is_spent(const uint8_t nullifier[32],
         return false; // raw-return-ok:ledger-unreadable-is-unknown
     *spent = found;
     return true;
+}
+
+bool node_db_ironwood_nullifier_is_spent(const uint8_t nullifier[32],
+                                         bool *spent)
+{
+    bool found = false;
+    int64_t height = -1;
+    sqlite3 *db = progress_store_db();
+    *spent = false;
+    if (!db) return false;
+    progress_store_tx_lock();
+    bool ok = nullifier_kv_get(db, nullifier, NULLIFIER_POOL_IRONWOOD,
+                               &found, &height);
+    progress_store_tx_unlock();
+    if (!ok) return false;
+    *spent = found;
+    return true;
+}
+
+bool node_db_ironwood_frontier_before(int height,
+                                      struct ironwood_note_frontier *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (height <= 0) return true;
+    sqlite3 *db = progress_store_db();
+    if (!db) return false;
+    struct ironwood_checkpoint row = {0};
+    progress_store_tx_lock();
+    enum ironwood_checkpoint_result lr =
+        ironwood_checkpoint_read_latest_before_readonly(db, (int64_t)height, &row);
+    progress_store_tx_unlock();
+    if (lr == IRONWOOD_CHECKPOINT_MISSING) return true;
+    if (lr != IRONWOOD_CHECKPOINT_FOUND) return false;
+    size_t psize = 0;
+    const uint8_t *params = ironwood_resident_merkle_parameters(&psize);
+    if (!params || psize == 0) return false;
+    return ironwood_frontier_restore(row.payload, row.payload_size,
+                                     row.count, row.root, params, psize, out).ok;
 }
 
 bool node_db_reconcile_canonical_sapling_notes(

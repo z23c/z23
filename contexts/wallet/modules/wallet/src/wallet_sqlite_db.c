@@ -55,6 +55,8 @@ static const char *const WALLET_DB_TABLES[] = {
     "wallet_transactions",
     "wallet_utxos",
     "wallet_sapling_notes",
+    "wallet_ironwood_keys",
+    "wallet_ironwood_notes",
     "wallet_canary",
     "wallet_send_once",
     "wallet_labels",
@@ -169,6 +171,40 @@ static const char *const WALLET_DB_SCHEMA[] = {
     "CREATE INDEX IF NOT EXISTS idx_snote_view_address"
     " ON wallet_sapling_notes(address) WHERE spent_txid IS NULL"
     " AND source='view'",
+
+    "CREATE TABLE IF NOT EXISTS wallet_ironwood_keys ("
+    "ivk BLOB PRIMARY KEY,"
+    "sk BLOB NOT NULL,"
+    "ak BLOB NOT NULL,"
+    "nk BLOB NOT NULL,"
+    "rivk BLOB NOT NULL,"
+    "dk BLOB NOT NULL,"
+    "ovk BLOB NOT NULL,"
+    "child_index INTEGER NOT NULL DEFAULT 0,"
+    "next_diversifier INTEGER NOT NULL DEFAULT 0,"
+    "address TEXT NOT NULL DEFAULT '')",
+
+    "CREATE TABLE IF NOT EXISTS wallet_ironwood_notes ("
+    "txid BLOB NOT NULL,action_index INTEGER NOT NULL,"
+    "value INTEGER NOT NULL,rho BLOB NOT NULL,"
+    "rseed BLOB NOT NULL,memo BLOB,"
+    "ivk BLOB NOT NULL,diversifier BLOB NOT NULL,"
+    "pk_d BLOB NOT NULL,cmx BLOB NOT NULL,"
+    "nullifier BLOB NOT NULL UNIQUE,"
+    "block_height INTEGER,spent_txid BLOB,"
+    "address TEXT,"
+    "witness_data BLOB,"
+    "witness_height INTEGER DEFAULT 0,"
+    "PRIMARY KEY (txid,action_index))",
+
+    "CREATE INDEX IF NOT EXISTS idx_inote_unspent"
+    " ON wallet_ironwood_notes(ivk) WHERE spent_txid IS NULL",
+
+    "CREATE INDEX IF NOT EXISTS idx_inote_nullifier"
+    " ON wallet_ironwood_notes(nullifier)",
+
+    "CREATE INDEX IF NOT EXISTS idx_inote_address"
+    " ON wallet_ironwood_notes(address) WHERE spent_txid IS NULL",
 
     "CREATE TABLE IF NOT EXISTS wallet_canary ("
     "id INTEGER PRIMARY KEY CHECK (id=1),"

@@ -51,5 +51,11 @@ struct zcl_result ironwood_address_derive(const uint8_t dk[32],
                                           struct ironwood_payment_address *out);
 
 /* Securely erase all secret material in a derived keyset. */
+/* Derive g_d = DiversifyHash(d) and pk_d = [ivk] * g_d for a known diversifier. */
+struct zcl_result ironwood_derive_pkd(const uint8_t ivk[32],
+                                      const uint8_t d[11],
+                                      uint8_t gd_out[32],
+                                      uint8_t pk_d_out[32]);
+
 void ironwood_keyset_wipe(struct ironwood_keyset *ks);
 #endif

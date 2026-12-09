@@ -836,6 +836,20 @@ static struct zcl_result wkey_scrub_precheck(struct wallet_sqlite *ws,
     return ZCL_OK;
 }
 
+static int wkey_has_table(sqlite3 *db, const char *table)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    int rc = -1;
+    if (sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC) == SQLITE_OK) {
+        enum zcl_step step = ar_step_checked(st, "wallet_ironwood_keys probe", NULL);
+        rc = step == ZCL_STEP_ROW ? 1 : (step == ZCL_STEP_DONE ? 0 : -1);
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
 static bool wkey_scrub_upgrade_rows(struct wallet_sqlite *ws,
                                     int *transparent, int *sapling, int *seed)
 {
@@ -847,7 +861,11 @@ static bool wkey_scrub_upgrade_rows(struct wallet_sqlite *ws,
         ws->db, "wallet_sapling_keys", "xsk");
     *seed = *transparent < 0 || *sapling < 0 ? -1 :
         wkey_scrub_legacy_column(ws->db, "wallet_seed", "seed");
-    if (*transparent < 0 || *sapling < 0 || *seed < 0)
+    int has_iw = (*transparent >= 0 && *sapling >= 0 && *seed >= 0) ?
+        wkey_has_table(ws->db, "wallet_ironwood_keys") : 0;
+    int ironwood = has_iw < 0 ? -1 : (has_iw > 0 ?
+        wkey_scrub_legacy_column(ws->db, "wallet_ironwood_keys", "sk") : 0);
+    if (*transparent < 0 || *sapling < 0 || *seed < 0 || ironwood < 0)
         return false;
     return true;
 }

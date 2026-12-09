@@ -33,7 +33,7 @@ typedef bool (*db_validator_fn)(const void *row, char *err_out, size_t err_cap);
 
 /* Maximum number of registered validators. Must exceed the 17 logical
  * tables (plus sub-types like sapling_note, wallet_utxo, etc.). */
-#define DB_VALIDATOR_MAX 32
+#define DB_VALIDATOR_MAX 64
 
 /* Register a validator for a table.  Later registrations replace earlier
  * ones for the same table.  Calling with fn=NULL unregisters the entry. */

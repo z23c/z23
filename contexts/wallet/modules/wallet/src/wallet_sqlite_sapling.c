@@ -97,6 +97,7 @@ enum wallet_passphrase_check wallet_sqlite_check_passphrase(
         "SELECT wrapped_dek FROM wallet_key_encryption WHERE id=1",
         "SELECT seed FROM wallet_seed WHERE id=1",
         "SELECT xsk FROM wallet_sapling_keys",
+        "SELECT sk FROM wallet_ironwood_keys",
         "SELECT privkey FROM wallet_keys",
     };
     int seen = 0;

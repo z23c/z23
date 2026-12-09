@@ -99,10 +99,10 @@ static int wdbcli_extract_and_verify(void)
         ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "schema")),
                       "zcl.wallet_db_extract.v1");
         ASSERT(json_get_bool(json_get(&reply.data, "verified")));
-        ASSERT_EQ(wdbcli_int(&reply, "tables_extracted"), (int64_t)19);
+        ASSERT_EQ(wdbcli_int(&reply, "tables_extracted"), (int64_t)21);
         ASSERT_EQ(wdbcli_int(&reply, "rows_copied"), (int64_t)16);
         ASSERT_EQ(wdbcli_int(&reply, "state_rows_copied"), (int64_t)2);
-        ASSERT_EQ(wdbcli_int(&reply, "verify_tables_checked"), (int64_t)19);
+        ASSERT_EQ(wdbcli_int(&reply, "verify_tables_checked"), (int64_t)21);
         ASSERT_EQ(wdbcli_int(&reply, "verify_rows_checked"), (int64_t)16);
         ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "node_db_path")),
                       f.dbpath);
@@ -137,7 +137,7 @@ static int wdbcli_extract_and_verify(void)
         ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "schema")),
                       "zcl.wallet_db_verify.v1");
         ASSERT(json_get_bool(json_get(&reply.data, "parity_ok")));
-        ASSERT_EQ(wdbcli_int(&reply, "tables_checked"), (int64_t)19);
+        ASSERT_EQ(wdbcli_int(&reply, "tables_checked"), (int64_t)21);
         ASSERT_EQ(wdbcli_int(&reply, "rows_checked"), (int64_t)16);
         ASSERT_EQ(wdbcli_int(&reply, "state_rows_checked"), (int64_t)2);
         ASSERT(wds_file_sha3(f.dbpath, after) == 0);

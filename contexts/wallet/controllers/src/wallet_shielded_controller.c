@@ -54,14 +54,17 @@ bool rpc_z_getnewaddress(const struct json_value *params, bool help,
                                   struct json_value *result)
 {
     struct wallet_rpc_context *ctx = wallet_ctx();
-    (void)params;
+    bool use_ironwood = false;
     RPC_HELP(help, result,
         "z_getnewaddress\n"
         "\nReturns a new Sapling shielded address.\n"
         "\nResult:\n"
         "\"address\"  (string) The new z-address\n");
 
+    if (!wallet_ironwood_pool_requested(params, &use_ironwood, result))
+        return false; // raw-return-ok:callee-logged
     ENSURE_WALLET(result);
+    if (use_ironwood) return wallet_ironwood_rpc_getnewaddress(ctx, result);
     if (!ctx->wallet_db || !ctx->wallet_db->open) {
         json_set_str(result,
             "Error: wallet durability backend unavailable; address not created");
@@ -140,7 +143,7 @@ bool rpc_z_getreceiveaddress(const struct json_value *params, bool help,
                              struct json_value *result)
 {
     struct wallet_rpc_context *ctx = wallet_ctx();
-    (void)params;
+    bool use_ironwood = false;
     RPC_HELP(help, result,
         "z_getreceiveaddress\n"
         "\nReturns the next unused diversified Sapling address of the wallet\n"
@@ -150,7 +153,10 @@ bool rpc_z_getreceiveaddress(const struct json_value *params, bool help,
         "\nResult:\n"
         "\"address\"  (string) The new z-address\n");
 
+    if (!wallet_ironwood_pool_requested(params, &use_ironwood, result))
+        return false; // raw-return-ok:callee-logged
     ENSURE_WALLET(result);
+    if (use_ironwood) return wallet_ironwood_rpc_getreceiveaddress(ctx, result);
     if (!ctx->wallet_db || !ctx->wallet_db->open) {
         json_set_str(result,
             "Error: wallet durability backend unavailable; address not issued");
@@ -232,6 +238,7 @@ bool rpc_z_listaddresses(const struct json_value *params, bool help,
         }
     }
 
+    wallet_ironwood_rpc_append_addresses(ctx, result);
     return true;
 }
 
@@ -353,6 +360,10 @@ bool rpc_z_getbalance(const struct json_value *params, bool help,
         return false;
     }
 
+    bool iw_handled = false;
+    if (!wallet_ironwood_rpc_try_balance(ctx, addr_str, minconf, &iw_handled, result))
+        return false; // raw-return-ok:callee-logged
+    if (iw_handled) return true;
     /* Check if Sapling address */
     uint8_t z_d[11], z_pkd[32];
     if (sapling_decode_payment_address(addr_str, z_d, z_pkd)) {
@@ -469,6 +480,7 @@ bool rpc_z_listunspent(const struct json_value *params, bool help,
             json_free(&entry);
         }
         free(db_notes);
+        wallet_ironwood_rpc_append_unspent(ctx, minconf, verified_height, result);
     }
     return true;
 }
@@ -512,7 +524,7 @@ bool rpc_z_gettotalbalance(const struct json_value *params, bool help,
     struct rpc_params p;
     rpc_params_init(&p, params);
     rpc_params_expect(&p, 0, 1);
-    (void)rpc_permit_int(&p, 0, "minconf", 1);
+    int64_t raw_mc = rpc_permit_int(&p, 0, "minconf", 1); int minconf = raw_mc < 0 ? 0 : (raw_mc > INT_MAX ? INT_MAX : (int)raw_mc);
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); LOG_FAIL("wallet_shielded", "z_gettotalbalance: invalid params"); }
 
     ENSURE_WALLET(result);
@@ -541,6 +553,8 @@ bool rpc_z_gettotalbalance(const struct json_value *params, bool help,
     int64_t encumbered = balances.encumbered;
     free(balances.notes);
     if (z_balance < 0)
+        return wallet_balance_unavailable(result);
+    if (!wallet_ironwood_rpc_add_total_balance(ctx, minconf, &z_balance))
         return wallet_balance_unavailable(result);
 
     /* A reorg can resurrect an outgoing transaction into the mempool. Its
@@ -663,6 +677,10 @@ bool rpc_z_listreceivedbyaddress(const struct json_value *params,
         return false;
     }
 
+    bool iw_handled = false;
+    if (!wallet_ironwood_rpc_try_received(ctx, addr_str, minconf, -1, &iw_handled, result))
+        return false; // raw-return-ok:callee-logged
+    if (iw_handled) return true;
     uint8_t z_d[11], z_pkd[32];
     if (!sapling_decode_payment_address(addr_str, z_d, z_pkd)) {
         json_set_str(result, "Not a valid Sapling address");

@@ -424,11 +424,11 @@ static bool wa_state_load(struct wallet_rpc_context *ctx, struct wa_state *st,
 
 /* The summary's owned note facts come from wallet_sapling_notes. Release2
  * has no Ironwood owned-note reader yet, even when Sapling keys are loaded. */
-static void wa_ironwood_coverage(struct json_value *out)
+static void wa_ironwood_coverage(struct json_value *out, bool observed)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
     if (profile && profile->id == CHAIN_RESEARCH_IRONWOOD_RELEASE2 && profile->chain == chain_params_get())
-        json_push_kv_bool(out, "ironwood_ownership_observed", false);
+        json_push_kv_bool(out, "ironwood_ownership_observed", observed);
 }
 
 static void wa_summary_unavailable(struct wallet_rpc_context *ctx,
@@ -476,7 +476,7 @@ bool rpc_walletsummary(const struct json_value *params, bool help,
     enum wallet_readiness_state readiness = wallet_readiness_get(ctx->wallet).state;
     if (readiness != WALLET_READINESS_READY) {
         wa_summary_unavailable(ctx, readiness, result);
-        wa_ironwood_coverage(result);
+        wa_ironwood_coverage(result, false);
         return true;
     }
 
@@ -496,8 +496,10 @@ bool rpc_walletsummary(const struct json_value *params, bool help,
     char reason[96] = {0};
     bool allowed = wallet_send_gate(reason, sizeof(reason));
     wa_holdings(ctx, &st.view);
+    bool iw_observed = false;
+    (void)wallet_ironwood_summary_fold(ctx, st.view.tip_height, &sum, &iw_observed);
     wallet_summary_to_json(&sum, &st.view, allowed, reason, result);
-    wa_ironwood_coverage(result);
+    wa_ironwood_coverage(result, iw_observed);
     json_push_kv_bool(result, "balance_available", true);
     json_push_kv_str(result, "wallet_readiness", "ready");
     wa_state_free(&st);
