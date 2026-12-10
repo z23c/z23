@@ -598,44 +598,6 @@ static int ba_run_admitted(const struct ba_config *cfg,
     return rc;
 }
 
-struct ba_host_admit_guard {
-    struct platform_host_admit_lease lease;
-    bool had_prev;
-    bool set_env;
-    char prev_token[PLATFORM_HOST_ADMIT_TOKEN_MAX];
-};
-
-static void ba_host_admit_enter(struct ba_host_admit_guard *g)
-{
-    memset(g, 0, sizeof(*g));
-    platform_host_admit_lease_init(&g->lease);
-    const char *prev = getenv("ZCL_ADMIT_PARENT_TOKEN");
-    if (prev && prev[0] != '\0') {
-        g->had_prev = true;
-        (void)snprintf(g->prev_token, sizeof(g->prev_token), "%s", prev);
-    }
-    char dir[4096];
-    if (!platform_host_admit_default_dir(dir, sizeof(dir)))
-        return;
-    if (!platform_host_admit_try_acquire(dir, PLATFORM_HOST_ADMIT_LOCAL_BUILD,
-                                         BA_MAX_LANES, 0, 0, true, &g->lease))
-        return;
-    if (g->lease.token[0] != '\0' &&
-        setenv("ZCL_ADMIT_PARENT_TOKEN", g->lease.token, 1) == 0)
-        g->set_env = true;
-}
-
-static void ba_host_admit_leave(struct ba_host_admit_guard *g)
-{
-    if (g->set_env) {
-        if (g->had_prev)
-            (void)setenv("ZCL_ADMIT_PARENT_TOKEN", g->prev_token, 1);
-        else
-            (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
-    }
-    platform_host_admit_release(&g->lease);
-}
-
 int ba_run(const struct ba_config *cfg, const char *const *argv, int argc)
 {
     struct sigaction saved[3];
@@ -652,12 +614,13 @@ int ba_run(const struct ba_config *cfg, const char *const *argv, int argc)
     ba_signals_install(saved);
     rc = ba_admit(cfg, &slot);
     if (rc == 0) {
-        struct ba_host_admit_guard ha;
-        ba_host_admit_enter(&ha);
+        struct platform_host_admit_scope ha;
+        platform_host_admit_scope_enter(&ha, PLATFORM_HOST_ADMIT_LOCAL_BUILD,
+                                        BA_MAX_LANES);
         t.started = (time_t)(clock_now_wall_ms() / 1000);
         rc = ba_run_admitted(cfg, argv, argc, command_umask, &slot, &usage);
         ba_account(cfg, argv, argc, &t, rc, slot.lane, &usage);
-        ba_host_admit_leave(&ha);
+        platform_host_admit_scope_leave(&ha);
         ba_slot_release(&slot);
     }
     ba_signals_restore(saved);

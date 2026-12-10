@@ -68,6 +68,23 @@ bool platform_host_admit_try_acquire(const char *admit_dir,
 
 void platform_host_admit_release(struct platform_host_admit_lease *lease);
 
+struct platform_host_admit_scope {
+    struct platform_host_admit_lease lease;
+    bool had_prev;
+    bool set_env;
+    char prev_token[PLATFORM_HOST_ADMIT_TOKEN_MAX];
+};
+
+/* Acquire a best-effort scoped admission lease in the default admit dir and
+ * publish its token in ZCL_ADMIT_PARENT_TOKEN (saving any prior value). Safe
+ * on all platforms; failure to acquire leaves the scope unacquired without
+ * modifying the environment. */
+void platform_host_admit_scope_enter(struct platform_host_admit_scope *scope,
+                                     enum platform_host_admit_lane lane,
+                                     uint32_t max_slots);
+
+void platform_host_admit_scope_leave(struct platform_host_admit_scope *scope);
+
 /* Non-destructive host capacity and active-slot observation across all lanes
  * up to `probe_slots` (clamped to PLATFORM_HOST_ADMIT_MAX_SLOTS). */
 bool platform_host_admit_snapshot(const char *admit_dir,

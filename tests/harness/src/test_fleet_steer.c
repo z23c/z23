@@ -8858,9 +8858,24 @@ static int fmx_t_receiver_down(void)
         ASSERT(fmx_ok(&b));
         ASSERT(!fmx_blocker_has(&b,
                                 "local receiver down: receive.lock free"));
+        fmx_end(&b);
+        /* When dev.agent.mail refuses while receive.lock is held, local
+         * worker state is blocked and reason surfaces the exact refusal. */
+        fmx_state_file("mail", "inbox.bad!name.jsonl", "{}\n", false);
+        fmx_brief(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief));
+        ASSERT(fmx_ok(&b));
+        w = fmx_worker(&b, "local");
+        ASSERT(w != NULL);
+        ASSERT_STR_EQ(fmx_wstr(w, "state"), "blocked");
+        ASSERT(strstr(fmx_wstr(w, "reason"), "MAIL_STREAM_NAME_INVALID") !=
+               NULL);
+        fmx_end(&b);
+        (void)snprintf(lockpath, sizeof(lockpath),
+                       "%s/z23/dev/mail/inbox.bad!name.jsonl", g_fmx_state);
+        (void)unlink(lockpath);
         (void)flock(rfd, LOCK_UN);
         (void)close(rfd);
-        fmx_end(&b);
 #else
         (void)w;
 #endif

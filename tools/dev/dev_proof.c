@@ -41,6 +41,7 @@
 #include "platform/directory_compat.h"
 #include "platform/disk_space.h"
 #include "platform/file_clone.h"
+#include "platform/host_admit.h"
 #include "platform/logical_cpu.h"
 #include "platform/os_proc.h"
 #include "platform/private_directory.h"
@@ -16663,6 +16664,8 @@ static bool proof_worker_run(struct proof_paths *paths,
     child_action.sa_handler = SIG_DFL;
     sigemptyset(&child_action.sa_mask);
     struct platform_ram_scratch_lease ram_lease = {0};
+    struct platform_host_admit_scope admit_scope;
+    platform_host_admit_scope_enter(&admit_scope, PLATFORM_HOST_ADMIT_PROOF, 1u);
     struct rusage self_before, children_before;
     bool cpu_timed = getrusage(RUSAGE_SELF, &self_before) == 0 &&
                      getrusage(RUSAGE_CHILDREN, &children_before) == 0;
@@ -16675,6 +16678,7 @@ static bool proof_worker_run(struct proof_paths *paths,
         proof_why(why, why_len, "proof_child_reaping_unavailable");
     if (!ok) dp_failure_settle(paths, why);
     proof_lease_release(paths);
+    platform_host_admit_scope_leave(&admit_scope);
     /* This attempt is the generation's life where RAM scratch is concerned:
      * its reserved room goes back to the pool the moment the worker is done,
      * every failure path included. */

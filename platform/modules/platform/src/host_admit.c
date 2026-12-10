@@ -214,3 +214,48 @@ bool platform_host_admit_snapshot(const char *admit_dir,
     }
     return true;
 }
+
+void platform_host_admit_scope_enter(struct platform_host_admit_scope *scope,
+                                     enum platform_host_admit_lane lane,
+                                     uint32_t max_slots)
+{
+    if (!scope)
+        return;
+    memset(scope, 0, sizeof(*scope));
+    platform_host_admit_lease_init(&scope->lease);
+#if !defined(_WIN32)
+    const char *prev = getenv("ZCL_ADMIT_PARENT_TOKEN");
+    if (prev && prev[0] != '\0') {
+        scope->had_prev = true;
+        (void)snprintf(scope->prev_token, sizeof(scope->prev_token), "%s",
+                       prev);
+    }
+#endif
+    char dir[HA_PATH_MAX];
+    if (!platform_host_admit_default_dir(dir, sizeof(dir)))
+        return;
+    if (!platform_host_admit_try_acquire(dir, lane, max_slots, 0, 0, true,
+                                         &scope->lease))
+        return;
+#if !defined(_WIN32)
+    if (scope->lease.token[0] != '\0' &&
+        setenv("ZCL_ADMIT_PARENT_TOKEN", scope->lease.token, 1) == 0)
+        scope->set_env = true;
+#endif
+}
+
+void platform_host_admit_scope_leave(struct platform_host_admit_scope *scope)
+{
+    if (!scope)
+        return;
+#if !defined(_WIN32)
+    if (scope->set_env) {
+        if (scope->had_prev)
+            (void)setenv("ZCL_ADMIT_PARENT_TOKEN", scope->prev_token, 1);
+        else
+            (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
+        scope->set_env = false;
+    }
+#endif
+    platform_host_admit_release(&scope->lease);
+}

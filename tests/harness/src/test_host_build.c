@@ -1121,6 +1121,9 @@ static int hbt_host_admit_lease_test(const struct ba_config *cfg,
         (void)snprintf(saved_xdg, sizeof(saved_xdg), "%s", old_xdg);
     if (had_tok)
         (void)snprintf(saved_tok, sizeof(saved_tok), "%s", old_tok);
+    struct platform_host_admit_scope proof_scope;
+    memset(&proof_scope, 0, sizeof(proof_scope));
+    platform_host_admit_lease_init(&proof_scope.lease);
     TEST("ops.host.build: ba_run publishes PLATFORM_HOST_ADMIT_LOCAL_BUILD and restores ZCL_ADMIT_PARENT_TOKEN") {
         char state_home[HBT_PATH], tok_file[HBT_PATH], cmd[HBT_PATH + 128];
         (void)snprintf(state_home, sizeof(state_home), "%s/xdg_state", tmp);
@@ -1138,13 +1141,40 @@ static int hbt_host_admit_lease_test(const struct ba_config *cfg,
         ASSERT(getenv("ZCL_ADMIT_PARENT_TOKEN") == NULL);
 
         char admit_dir[HBT_PATH + 64];
-        (void)snprintf(admit_dir, sizeof(admit_dir), "%s/z23/admit", state_home);
+        ASSERT(platform_host_admit_default_dir(admit_dir, sizeof(admit_dir)));
         struct platform_host_admit_snapshot snap;
         ASSERT(platform_host_admit_snapshot(admit_dir, 4u, &snap));
         ASSERT_EQ(snap.active_slots[PLATFORM_HOST_ADMIT_LOCAL_BUILD], 0u);
+
+        /* Verify PLATFORM_HOST_ADMIT_PROOF scope publishes slot + parent token
+         * while active (observed from another process, matching POSIX fcntl
+         * cross-process lock semantics) and restores prior token + releases
+         * slot on leave. */
+        ASSERT_EQ(setenv("ZCL_ADMIT_PARENT_TOKEN", "prior:00", 1), 0);
+        platform_host_admit_scope_enter(&proof_scope, PLATFORM_HOST_ADMIT_PROOF,
+                                        1u);
+        ASSERT(proof_scope.lease.acquired);
+        const char *live_tok = getenv("ZCL_ADMIT_PARENT_TOKEN");
+        ASSERT(live_tok != NULL && strncmp(live_tok, "proof:00", 8u) == 0);
+        pid_t obs = fork();
+        ASSERT(obs >= 0);
+        if (obs == 0) {
+            struct platform_host_admit_snapshot csnap;
+            bool ok = platform_host_admit_snapshot(admit_dir, 4u, &csnap) &&
+                      csnap.active_slots[PLATFORM_HOST_ADMIT_PROOF] == 1u;
+            _exit(ok ? 0 : 1);
+        }
+        ASSERT_EQ(hbt_reap(obs), 0);
+        platform_host_admit_scope_leave(&proof_scope);
+        const char *restored_tok = getenv("ZCL_ADMIT_PARENT_TOKEN");
+        ASSERT(restored_tok != NULL && strcmp(restored_tok, "prior:00") == 0);
+        ASSERT(platform_host_admit_snapshot(admit_dir, 4u, &snap));
+        ASSERT_EQ(snap.active_slots[PLATFORM_HOST_ADMIT_PROOF], 0u);
+        (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
         PASS();
     }
 _test_next:;
+    platform_host_admit_scope_leave(&proof_scope);
     if (had_tok)
         (void)setenv("ZCL_ADMIT_PARENT_TOKEN", saved_tok, 1);
     else

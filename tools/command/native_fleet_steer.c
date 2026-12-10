@@ -2012,6 +2012,7 @@ struct fmc_mail_view {
     long long cursor;
     long long count;
     bool ok;
+    char fail_reason[64];
     /* Composite per-stream watermark: the next_since token at the end of
      * the drain the caller passes back as `since` to resume exactly where
      * this brief stopped. "" when mail did not answer. */
@@ -3067,6 +3068,7 @@ struct fmc_local {
     const char *worker_lock;
     const char *receive_lock;
     bool mail_ok;
+    char mail_fail_reason[64];
     long long intake_failures;
     char intake_error[64];
 };
@@ -3167,9 +3169,15 @@ static const char *fmc_local_state(const struct fmc_queue_view *qv,
         return "working";
     }
     if (!lo->mail_ok && fmc_lock_held(lo->receive_lock)) {
-        (void)snprintf(why, cap, "%s",
-                       "local receiver intake failed: the dev.agent.mail "
-                       "pull it reads refused in this brief");
+        if (lo->mail_fail_reason[0])
+            (void)snprintf(why, cap,
+                           "local receiver intake failed: the dev.agent.mail "
+                           "pull it reads refused in this brief (%s)",
+                           lo->mail_fail_reason);
+        else
+            (void)snprintf(why, cap, "%s",
+                           "local receiver intake failed: the dev.agent.mail "
+                           "pull it reads refused in this brief");
         return "blocked";
     }
     if (qv->known && qv->queued > 0 && !fmc_lock_held(lo->worker_lock)) {
@@ -6211,6 +6219,7 @@ static int fmc_brief_compact_probe(const struct zcl_command_request *req,
         token, sizeof(token), why, sizeof(why), true, NULL, view);
     t1 = clock_now_wall_ms();
     if (fail) {
+        (void)snprintf(view->fail_reason, sizeof(view->fail_reason), "%s", fail);
         fmc_note_missing(missing, "dev.agent.mail", fail, t1 - t0);
         view->cursor_token[0] = 0;
         return -1;
@@ -6348,6 +6357,7 @@ static bool fmc_brief_compact_history(const struct zcl_command_request *req,
                                            fmc_compact_keep_ref, &refs, NULL);
     }
     if (fail) {
+        (void)snprintf(view->fail_reason, sizeof(view->fail_reason), "%s", fail);
         fmc_note_missing(missing, "dev.agent.mail", fail, 0);
         view->cursor_token[0] = 0;
         view->ok = false;
@@ -6451,6 +6461,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     view->cursor = -1;
     view->count = 0;
     view->ok = false;
+    view->fail_reason[0] = '\0';
     view->cursor_token[0] = '\0';
     view->truncated = false;
     view->dropped = 0;
@@ -6461,6 +6472,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     view->start_token[0] = '\0';
     fail = fmc_snapshot_source("mail", true);
     if (fail) {
+        (void)snprintf(view->fail_reason, sizeof(view->fail_reason), "%s", fail);
         fmc_note_missing(missing, "dev.agent.mail", fail, 0);
         return -1;
     }
@@ -6495,6 +6507,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     t1 = clock_now_wall_ms();
     json_free(&scan_view.skipped_spans);
     if (fail) {
+        (void)snprintf(view->fail_reason, sizeof(view->fail_reason), "%s", fail);
         fmc_note_missing(missing, "dev.agent.mail", fail, t1 - t0);
         json_free(&rows);
         view->cursor = -1;
@@ -8790,6 +8803,8 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     lo.worker_lock = zcl_devagent_state_lock_observe("queue", "worker.lock");
     lo.receive_lock = zcl_devagent_state_lock_observe("receive", "receive.lock");
     lo.mail_ok = mv.ok;
+    (void)snprintf(lo.mail_fail_reason, sizeof(lo.mail_fail_reason), "%s",
+                   mv.fail_reason);
     fmc_intake_read(&lo);
     fmc_roster_local(&ro, &qv, &lo);
     ec.ledger = &ledger;
