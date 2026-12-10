@@ -35,6 +35,8 @@
     (MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 4u + 1u +             \
      MESH_STREAM_SERVICE_NAME_MAX + 2u)
 
+static_assert(MESH_STREAM_TABLE_MAX >= 4u * MESH_STREAM_PAIRED_PER_PEER_MAX);
+
 static zcl_mutex_t g_stream_lock;
 static _Atomic int g_stream_lock_state;
 static struct boot_svc_ctx *g_stream_svc; /* borrowed; set by wire() */
@@ -230,15 +232,6 @@ static struct mesh_stream *stream_oldest_ended_locked(void)
     return best;
 }
 
-/* Whether a slot could be handed out right now, without handing it out. */
-static bool stream_slot_available_locked(void)
-{
-    for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
-        if (!g_streams[i].used || g_streams[i].ended)
-            return true;
-    return false;
-}
-
 /* The slot the next stream will take: a free one, else the lingering
  * verdict that is oldest, so one peer's ended streams can never keep every
  * other OPEN out of the table for the linger period. Live streams are never
@@ -270,15 +263,6 @@ static size_t stream_peer_count_locked(const uint8_t peer_static[32])
             memcmp(g_streams[i].peer_static, peer_static, 32) == 0)
             n++;
     return n;
-}
-
-/* A peer may open another stream only while it holds fewer than the
- * per-peer cap and the table has a free slot. */
-static bool stream_has_room_locked(const uint8_t peer_static[32])
-{
-    return stream_peer_count_locked(peer_static) <
-               MESH_STREAM_PER_PEER_MAX &&
-           stream_slot_available_locked();
 }
 
 /* Bounded per-peer OPEN cadence, evaluated before any service admission
@@ -506,7 +490,7 @@ static bool stream_open_body_decode(const uint8_t *body, size_t body_len,
 static enum mesh_stream_refusal stream_open_gate_locked(
     const struct p2p_node *node, uint64_t id,
     const struct noise_transport_snapshot *snap, int64_t now,
-    uint32_t initial_window, bool *overflow)
+    uint32_t initial_window, bool *overflow, struct mesh_stream **slot)
 {
     /* An inbound OPEN must carry the PEER's parity, never ours. */
     uint64_t peer_parity = 1u - stream_local_parity(node);
@@ -516,7 +500,8 @@ static enum mesh_stream_refusal stream_open_gate_locked(
         return MESH_STREAM_REFUSED_ID_IN_USE;
     if (!stream_open_admit_locked(snap->remote_static, now, overflow))
         return MESH_STREAM_REFUSED_RATE;
-    if (!stream_has_room_locked(snap->remote_static))
+    *slot = stream_pick_slot_locked();
+    if (!*slot)
         return MESH_STREAM_REFUSED_CAP;
     if (initial_window == 0 || initial_window > MESH_STREAM_INITIAL_WINDOW)
         return MESH_STREAM_REFUSED_CREDIT_EXCEEDED;
@@ -535,20 +520,23 @@ static enum mesh_stream_refusal stream_open_service_locked(
                                             open_body->name_len);
     if (index < 0)
         return MESH_STREAM_REFUSED_SERVICE_UNKNOWN;
+    const struct mesh_stream_service *service = &g_services[index];
+    const bool pairing_gated = service->required_pairing_capability != 0;
+    const size_t cap = pairing_gated ? MESH_STREAM_PAIRED_PER_PEER_MAX
+                                    : MESH_STREAM_PER_PEER_MAX;
+    if (stream_peer_count_locked(snap->remote_static) >= cap)
+        return MESH_STREAM_REFUSED_CAP;
     /* A peer with no cadence slot may only prove a pairing, and only while
      * the shared budget lasts; a service with no pairing gate has nothing
      * to prove, so such a peer waits for a slot as before. */
     if (overflow &&
-        (g_services[index].required_pairing_capability == 0 ||
-         !stream_open_overflow_charge_locked(now)))
+        (!pairing_gated || !stream_open_overflow_charge_locked(now)))
         return MESH_STREAM_REFUSED_RATE;
-    if (!stream_peer_pairing_allows(
-            &g_services[index], now,
-            snap->remote_static)) {
+    if (!stream_peer_pairing_allows(service, now, snap->remote_static)) {
         stream_open_demote_locked(snap->remote_static, now);
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     }
-    if (g_services[index].required_pairing_capability != 0)
+    if (pairing_gated)
         stream_open_promote_locked(snap->remote_static, now);
     *index_out = index;
     return MESH_STREAM_OK;
@@ -864,12 +852,30 @@ static struct p2p_node *stream_find_open_peer(
     return boot_mesh_find_session_peer(nm, peer, snap);
 }
 
+static bool stream_local_peer_has_room_locked(
+    const struct mesh_stream_service *service, int64_t now,
+    const uint8_t peer_static[32])
+{
+    size_t count = stream_peer_count_locked(peer_static);
+    if (count < MESH_STREAM_PER_PEER_MAX)
+        return true;
+    if (count >= MESH_STREAM_PAIRED_PER_PEER_MAX)
+        return false;
+    if (service->outbound_pairing_capability != 0)
+        return db_mesh_pairing_noise_allows(app_runtime_node_db(), peer_static,
+                                           now, service->outbound_pairing_capability);
+    return service->required_pairing_capability != 0 &&
+           stream_peer_pairing_allows(service, now, peer_static);
+}
+
 static enum mesh_stream_refusal stream_local_slot(
     struct p2p_node *peer, const struct noise_transport_snapshot *snap,
+    const struct mesh_stream_service *service, int64_t now,
     struct mesh_stream **slot, uint64_t *id)
 {
     if (!snap->established) return MESH_STREAM_REFUSED_LINK_NOT_NOISE;
-    if (!stream_has_room_locked(snap->remote_static)) return MESH_STREAM_REFUSED_CAP;
+    if (!stream_local_peer_has_room_locked(service, now, snap->remote_static))
+        return MESH_STREAM_REFUSED_CAP;
     *slot = stream_pick_slot_locked();
     if (!*slot) return MESH_STREAM_REFUSED_CAP;
     if (!stream_pick_local_id_locked(stream_local_parity(peer), snap, id))
@@ -920,7 +926,8 @@ static enum mesh_stream_refusal stream_open_impl(
     }
     struct mesh_stream *slot = NULL;
     uint64_t id = 0;
-    enum mesh_stream_refusal space = stream_local_slot(peer, &snap, &slot, &id);
+    enum mesh_stream_refusal space =
+        stream_local_slot(peer, &snap, &g_services[index], now, &slot, &id);
     if (space != MESH_STREAM_OK) {
         p2p_node_release(peer);
         zcl_mutex_unlock(&g_stream_lock);
@@ -1029,8 +1036,9 @@ static void stream_receive_open(struct msg_processor *mp,
     stream_lock();
     int index = -1;
     bool overflow = false;
+    struct mesh_stream *slot = NULL;
     enum mesh_stream_refusal refusal = stream_open_gate_locked(
-        node, id, snap, now, open_body.initial_window, &overflow);
+        node, id, snap, now, open_body.initial_window, &overflow, &slot);
     if (refusal == MESH_STREAM_OK)
         refusal = stream_open_service_locked(&open_body, snap, now,
                                              overflow, &index);
@@ -1043,14 +1051,6 @@ static void stream_receive_open(struct msg_processor *mp,
 
     /* Reserve the slot before the service decides, so the service may
      * send on its own stream from inside on_open. */
-    struct mesh_stream *slot = stream_pick_slot_locked();
-    if (!slot) {
-        zcl_mutex_unlock(&g_stream_lock);
-        atomic_fetch_add(&g_opens_refused, 1);
-        (void)stream_send_close(mp, node, id, MESH_STREAM_REFUSED_CAP, NULL,
-                                0);
-        return;
-    }
     stream_claim_slot_locked(slot);
     memset(slot, 0, sizeof(*slot));
     slot->used = true;

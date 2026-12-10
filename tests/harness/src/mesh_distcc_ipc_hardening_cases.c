@@ -3,6 +3,7 @@
  * client failover under a single monotonic deadline, bounded local fallback,
  * and instant stop cancellation. */
 #include "test/test_core.h"
+#include "../../../engine/composition/src/mesh_distcc_internal.h"
 #include "base/safe_alloc.h"
 #include "chain/chainparams.h"
 #include "config/boot_internal.h"
@@ -355,6 +356,114 @@ static int h_send_raw_req(const char *sock_path)
     return fd;
 }
 
+struct h_ipc_gate {
+    zcl_mutex_t mu;
+    zcl_cond_t cv;
+    size_t entered;
+    bool released;
+};
+
+static bool h_gated_handler(const struct vcs_dist_wire_req *req,
+                            uint8_t **wire, size_t *len, void *ctx)
+{
+    (void)req;
+    struct h_ipc_gate *gate = ctx;
+    zcl_mutex_lock(&gate->mu);
+    gate->entered++;
+    zcl_cond_broadcast(&gate->cv);
+    while (!gate->released)
+        zcl_cond_wait(&gate->cv, &gate->mu);
+    zcl_mutex_unlock(&gate->mu);
+    return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_OK, 0, 0,
+                                          NULL, 0, wire, len);
+}
+
+static bool h_wait_ipc_handlers(struct h_ipc_gate *gate, size_t count)
+{
+    int64_t deadline = platform_time_monotonic_ms() + 5000;
+    zcl_mutex_lock(&gate->mu);
+    while (gate->entered < count) {
+        int64_t remaining = deadline - platform_time_monotonic_ms();
+        if (remaining <= 0)
+            break;
+        (void)mesh_distcc_cond_wait_ms(&gate->cv, &gate->mu,
+                                       (uint32_t)remaining);
+    }
+    bool ready = gate->entered == count;
+    zcl_mutex_unlock(&gate->mu);
+    return ready;
+}
+
+static void h_release_ipc_handlers(struct h_ipc_gate *gate)
+{
+    zcl_mutex_lock(&gate->mu);
+    gate->released = true;
+    zcl_cond_broadcast(&gate->cv);
+    zcl_mutex_unlock(&gate->mu);
+}
+
+static bool h_ipc_reply_ok(int fd)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    uint8_t wire[VCS_DIST_WIRE_RESP_HDR_LEN];
+    struct vcs_dist_wire_resp resp;
+    return poll(&pfd, 1, 5000) == 1 &&
+           recv(fd, wire, sizeof(wire), MSG_WAITALL) == (ssize_t)sizeof(wire) &&
+           vcs_dist_wire_resp_decode(wire, sizeof(wire), &resp) &&
+           resp.status == VCS_DIST_STATUS_OK;
+}
+
+static int h_run_ipc_concurrency(const char *sock)
+{
+    int failures = 0;
+    struct h_ipc_gate gate = {0};
+    zcl_mutex_init(&gate.mu);
+    zcl_cond_init(&gate.cv);
+    int clients[33];
+    size_t opened = 0;
+    TEST("mesh_distcc ipc: 32 concurrent handlers and a queued 33rd request") {
+        ASSERT(mesh_distcc_ipc_start(sock, h_gated_handler, &gate));
+        while (opened < 33u) {
+            int fd = h_send_raw_req(sock);
+            ASSERT(fd >= 0);
+            clients[opened++] = fd;
+        }
+        ASSERT(h_wait_ipc_handlers(&gate, 32u));
+        h_release_ipc_handlers(&gate);
+        for (size_t i = 0; i < opened; i++)
+            ASSERT(h_ipc_reply_ok(clients[i]));
+        PASS();
+    }
+_test_next:
+    h_release_ipc_handlers(&gate);
+    mesh_distcc_ipc_stop();
+    for (size_t i = 0; i < opened; i++)
+        (void)close(clients[i]);
+    zcl_cond_destroy(&gate.cv);
+    zcl_mutex_destroy(&gate.mu);
+    return failures;
+}
+
+static int h_run_outbound_stream_limit(struct h_env *e)
+{
+    int failures = 0;
+    TEST("mesh_distcc: asymmetric STATUS_READ peer permits 32 outbound streams") {
+        mesh_stream_test_reset();
+        for (size_t i = 0; i < 32u; i++)
+            ASSERT_EQ(mesh_stream_open(MESH_DISTCC_SERVICE_NAME,
+                                       e->f.resp_noise_pub, 0, NULL, 0, NULL, NULL),
+                      MESH_STREAM_OK);
+        ASSERT_EQ(mesh_stream_open(MESH_DISTCC_SERVICE_NAME,
+                                   e->f.resp_noise_pub, 0, NULL, 0, NULL, NULL),
+                  MESH_STREAM_REFUSED_CAP);
+        PASS();
+    }
+_test_next:
+    mesh_loop_discard(e->a, e->a_queue, e->f.res_term);
+    mesh_stream_test_reset();
+    return failures;
+}
+
 static int h_run_failover_cases(struct h_env *e, const char *dir, const char *sock)
 {
     int failures = 0;
@@ -442,14 +551,16 @@ int mesh_distcc_test_ipc_hardening_cases(void)
     char dir[96], sock[128];
     test_make_tmpdir(dir, sizeof(dir), "distcc", "hard");
     snprintf(sock, sizeof(sock), "%s/distcc.sock", dir);
+    int failures = h_run_ipc_concurrency(sock);
     struct h_env env;
     if (!h_env_open(&env, dir)) {
         printf("  mesh_distcc ipc hardening: fixture setup... FAIL\n");
         h_env_close(&env);
-        return 1;
+        return failures + 1;
     }
-    int failures = h_run_failover_cases(&env, dir, sock) +
-                   h_run_stop_cases(&env, dir, sock);
+    failures += h_run_outbound_stream_limit(&env);
+    failures += h_run_failover_cases(&env, dir, sock) +
+                h_run_stop_cases(&env, dir, sock);
     h_env_close(&env);
     return failures;
 #endif

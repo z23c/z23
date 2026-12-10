@@ -550,6 +550,55 @@ _test_next:
     return failures;
 }
 
+static int stream_test_case_live_tiers(struct mesh_term_fixture *f,
+                                      const struct stream_test_link *lk)
+{
+    int failures = 0;
+    TEST("mesh stream: a saturated paired peer leaves room for other peers") {
+        mesh_stream_test_reset();
+        ASSERT(stream_test_register(STREAM_TEST_GUARD,
+                                    MESH_PAIRING_CAP_TERMINAL_EXEC));
+        uint8_t paired_a[32], paired_b[32], unpaired[32];
+        stream_test_peer_key(paired_a, 83);
+        stream_test_peer_key(unpaired, 84);
+        stream_test_peer_key(paired_b, 85);
+        ASSERT(stream_test_pair_stand_in(f, paired_a, 83));
+        ASSERT(stream_test_pair_stand_in(f, paired_b, 85));
+        g_stream_test_wall_s = INT64_C(3400000);
+        clock_set_default(&g_stream_test_clock);
+
+        for (uint64_t i = 0; i < MESH_STREAM_PAIRED_PER_PEER_MAX; i++)
+            ASSERT_EQ(stream_test_open_as(lk, paired_a, 2u * i,
+                                          STREAM_TEST_GUARD), -1);
+        ASSERT_EQ(mesh_stream_test_live_count(STREAM_TEST_GUARD),
+                  (size_t)MESH_STREAM_PAIRED_PER_PEER_MAX);
+        ASSERT_EQ(stream_test_open_as(lk, paired_b, 0, STREAM_TEST_GUARD), -1);
+        ASSERT_EQ(stream_test_open_as(lk, paired_b, 2, STREAM_TEST_GUARD), -1);
+        ASSERT_EQ(stream_test_open_as(lk, paired_a,
+                                      2u * MESH_STREAM_PAIRED_PER_PEER_MAX,
+                                      STREAM_TEST_GUARD),
+                  MESH_STREAM_REFUSED_CAP);
+        ASSERT_EQ(mesh_stream_test_live_count(STREAM_TEST_GUARD),
+                  (size_t)MESH_STREAM_PAIRED_PER_PEER_MAX + 2u);
+
+        for (uint64_t i = 0; i < MESH_STREAM_PER_PEER_MAX; i++)
+            ASSERT_EQ(stream_test_open_as(lk, unpaired, 2u * i,
+                                          STREAM_TEST_ECHO), -1);
+        g_stream_test_wall_s++;
+        ASSERT_EQ(stream_test_open_as(lk, unpaired, 2u * MESH_STREAM_PER_PEER_MAX,
+                                      STREAM_TEST_ECHO),
+                  MESH_STREAM_REFUSED_CAP);
+        ASSERT_EQ(mesh_stream_test_live_count(STREAM_TEST_ECHO),
+                  (size_t)MESH_STREAM_PER_PEER_MAX);
+        PASS();
+    }
+_test_next:
+    clock_reset_default();
+    mesh_stream_test_reset();
+    mesh_stream_service_unregister(STREAM_TEST_GUARD);
+    return failures;
+}
+
 static int stream_test_case_paired_cadence_tier(struct mesh_term_fixture *f,
                                                 struct p2p_node *a,
                                                 struct send_segment *a_queue,
@@ -559,7 +608,7 @@ static int stream_test_case_paired_cadence_tier(struct mesh_term_fixture *f,
 {
     int failures = 0;
     static const char k_compile_svc[] = "test_paired_cap";
-    TEST("mesh stream: paired peer sustains 64 OPENs/s while unpaired stays "
+    TEST("mesh stream: paired peer sustains 256 OPENs/s while unpaired stays "
          "at 8/s and denied pairing demotes immediately") {
         mesh_loop_discard(a, a_queue, f->res_term);
         mesh_loop_discard(b, b_queue, f->term_peer.ini);
@@ -1922,6 +1971,8 @@ int test_mesh_stream(void)
                                               b_queue);
     failures += stream_test_case_paired_cadence_tier(&f, a, a_queue, &mp, b,
                                                      b_queue);
+    const struct stream_test_link tier_link = {&mp, b, b_queue, f.term_peer.ini};
+    failures += stream_test_case_live_tiers(&f, &tier_link);
     failures += stream_test_case_failed_open_keeps_ended(&f, a, a_queue, b,
                                                          b_queue);
     failures += stream_test_case_ended_id_kept(&f, a, a_queue, &mp, b,

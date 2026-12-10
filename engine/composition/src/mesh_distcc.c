@@ -413,6 +413,7 @@ static bool distcc_register_service(void)
     memset(&svc, 0, sizeof(svc));
     svc.name = MESH_DISTCC_SERVICE_NAME;
     svc.required_pairing_capability = MESH_PAIRING_CAP_COMPILE;
+    svc.outbound_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     svc.on_open = distcc_on_open;
     svc.on_local_open = distcc_on_local_open;
     svc.on_data = distcc_on_data;

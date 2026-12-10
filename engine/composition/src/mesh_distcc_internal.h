@@ -95,6 +95,9 @@ void mesh_distcc_worker_init(void);
 void mesh_distcc_worker_shutdown(void);
 bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s);
 bool mesh_distcc_worker_wait_idle(uint32_t timeout_ms);
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+void mesh_distcc_test_pause_workers(bool paused);
+#endif
 void mesh_distcc_cache_set_dir(const char *dir);
 bool mesh_distcc_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
                               size_t *wire_len_out);

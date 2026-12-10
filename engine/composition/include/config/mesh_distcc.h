@@ -13,7 +13,7 @@
 struct boot_svc_ctx;
 
 #define MESH_DISTCC_SERVICE_NAME "c23cc"
-#define MESH_DISTCC_MAX_INFLIGHT 8u
+#define MESH_DISTCC_MAX_INFLIGHT 32u
 
 /* Owned result from mesh_distcc_compile_remote. Call
  * mesh_distcc_remote_result_free() to release heap buffers. */

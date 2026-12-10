@@ -4,6 +4,7 @@
 
 #include "test/test_core.h"
 
+#include "../../../engine/composition/src/mesh_distcc_internal.h"
 #include "config/boot_internal.h"
 #include "config/mesh_distcc.h"
 #include "config/mesh_stream.h"
@@ -687,6 +688,82 @@ _test_next:
 }
 
 #if !defined(_WIN32)
+static struct mesh_distcc_session *distcc_worker_session(const uint8_t *wire,
+                                                         size_t len)
+{
+    struct mesh_distcc_session *s =
+        mesh_distcc_session_new(MESH_DISTCC_ROLE_SERVER, 1u);
+    if (!s)
+        return NULL;
+    s->in_buf = zcl_malloc(len, "distcc_worker_test_request");
+    if (!s->in_buf) {
+        mesh_distcc_session_unref(s);
+        return NULL;
+    }
+    memcpy(s->in_buf, wire, len);
+    s->in_len = len;
+    return s;
+}
+
+static bool distcc_worker_status(struct mesh_distcc_session *s, uint32_t status)
+{
+    struct vcs_dist_wire_resp resp;
+    return s->response_ready &&
+           vcs_dist_wire_resp_decode(s->out_buf, s->out_len, &resp) &&
+           resp.status == status;
+}
+
+static int distcc_test_worker_concurrency(struct distcc_loop_env *e)
+{
+    int failures = 0;
+    struct mesh_distcc_session *jobs[33] = {0};
+    uint8_t *warm = NULL;
+    TEST("mesh_distcc worker: 32 concurrent cache hits and HOST_BUSY at 33") {
+        static const char flags[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+        static const char source[] = "int z23_worker_limit(void){return 32;}\n";
+        struct vcs_dist_wire_req req = {
+            .version = VCS_DIST_WIRE_VERSION,
+            .flags_len = sizeof(flags) - 1u,
+            .flags_bytes = (const uint8_t *)flags,
+            .preproc_len = sizeof(source) - 1u,
+            .preproc_bytes = (const uint8_t *)source,
+        };
+        uint8_t wire[512];
+        size_t wire_len = 0, warm_len = 0;
+        mesh_stream_test_reset();
+        ASSERT(mesh_distcc_local_toolchain_fp(req.toolchain_fp));
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wire_len));
+        ASSERT(distcc_send_wire_and_collect(e, 36, wire, wire_len, &warm, &warm_len));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(warm, warm_len, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        struct mesh_distcc_worker_stats before, after;
+        mesh_distcc_worker_get_stats(&before);
+        mesh_distcc_test_pause_workers(true);
+        for (size_t i = 0; i < 33u; i++) {
+            jobs[i] = distcc_worker_session(wire, wire_len);
+            ASSERT(jobs[i]);
+            ASSERT_EQ(mesh_distcc_worker_dispatch(jobs[i]), i < 32u);
+        }
+        ASSERT(distcc_worker_status(jobs[32], VCS_DIST_STATUS_HOST_BUSY));
+        mesh_distcc_test_pause_workers(false);
+        ASSERT(mesh_distcc_worker_wait_idle(5000u));
+        for (size_t i = 0; i < 32u; i++)
+            ASSERT(distcc_worker_status(jobs[i], VCS_DIST_STATUS_OK));
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.cache_hits, before.cache_hits + 32u);
+        ASSERT_EQ(after.admit_busy, before.admit_busy);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_pause_workers(false);
+    (void)mesh_distcc_worker_wait_idle(5000u);
+    for (size_t i = 0; i < 33u; i++)
+        mesh_distcc_session_unref(jobs[i]);
+    free(warm);
+    return failures;
+}
+
 static bool distcc_corrupt_first_resp(const char *cache_dir)
 {
     DIR *dp = opendir(cache_dir);
@@ -918,6 +995,9 @@ int mesh_distcc_test_service_cases(void)
     failures += distcc_test_refusals(&env);
     failures += distcc_test_confined_parity(&env, dir);
     failures += distcc_test_host_admit(&env, dir);
+#if !defined(_WIN32)
+    failures += distcc_test_worker_concurrency(&env);
+#endif
     failures += distcc_test_disk_cache_and_yield(&env, dir);
     distcc_loop_close(&env);
     return failures;

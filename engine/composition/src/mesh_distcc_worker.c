@@ -8,6 +8,7 @@
 #include "base/safe_alloc.h"
 #include "platform/clock.h"
 #include "platform/host_admit.h"
+#include "platform/logical_cpu.h"
 #include "platform/os_proc.h"
 #include "platform/temp_directory.h"
 #include "util/spawn.h"
@@ -39,6 +40,7 @@ static char g_verifier_override[4096];
 #if !defined(_WIN32)
 static char g_admit_dir_override[4096];
 static uint32_t g_admit_max_slots_override = 0;
+static bool g_workers_paused;
 #endif
 #endif
 
@@ -353,6 +355,7 @@ static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
 #define MDW_ADMIT_EST_MEM_BYTES     (INT64_C(256) << 20)
 #define MDW_ADMIT_RESERVE_MEM_BYTES (INT64_C(512) << 20)
 #define MDW_ADMIT_YIELD_PROBE_SLOTS 4u
+#define MDW_ADMIT_FALLBACK_SLOTS 8u
 
 /* Yield remote DISTCC_TU slots when local builds or proof lanes are active on
  * this host so local and remote work never oversubscribe CPU/RAM. */
@@ -363,6 +366,8 @@ static uint32_t mdw_effective_admit_slots(const char *admit_dir,
     if (!platform_host_admit_snapshot(admit_dir, MDW_ADMIT_YIELD_PROBE_SLOTS,
                                       &snap))
         return max_slots;
+    if (snap.effective_cpus < max_slots)
+        max_slots = snap.effective_cpus;
     uint32_t local_busy = snap.active_slots[PLATFORM_HOST_ADMIT_LOCAL_BUILD] +
                           snap.active_slots[PLATFORM_HOST_ADMIT_PROOF];
     if (local_busy == 0)
@@ -370,6 +375,17 @@ static uint32_t mdw_effective_admit_slots(const char *admit_dir,
     if (snap.effective_cpus <= 12u || local_busy >= 2u)
         return 0;
     return max_slots > 2u ? 2u : max_slots;
+}
+
+/* With no admission directory, retain the conservative legacy ceiling
+ * and use the in-process count as a bound on active compiles. */
+static bool mdw_fallback_has_slot(void)
+{
+    uint32_t cpus = platform_available_cpu_count();
+    zcl_mutex_lock(&g_worker_mu);
+    bool ok = g_inflight <= MDW_ADMIT_FALLBACK_SLOTS && g_inflight <= cpus;
+    zcl_mutex_unlock(&g_worker_mu);
+    return ok;
 }
 
 /* Acquire one non-blocking PLATFORM_HOST_ADMIT_DISTCC_TU slot before spawning
@@ -394,9 +410,7 @@ static bool mdw_try_acquire_host_slot(struct platform_host_admit_lease *lease)
 #endif
     if (!explicit_override &&
         !platform_host_admit_default_dir(admit_dir, sizeof(admit_dir))) {
-        /* Intentional fallback for HOME-less/read-only containers: rely on
-         * the in-process g_inflight < MESH_DISTCC_MAX_INFLIGHT cap. */
-        return true;
+        return mdw_fallback_has_slot();
     }
     uint32_t eff = mdw_effective_admit_slots(admit_dir, max_slots);
     if (eff == 0)
@@ -510,6 +524,12 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
 
 static void *mdw_thread_main(void *arg)
 {
+#ifdef ZCL_TESTING
+    zcl_mutex_lock(&g_worker_mu);
+    while (g_workers_paused)
+        zcl_cond_wait(&g_worker_cv, &g_worker_mu);
+    zcl_mutex_unlock(&g_worker_mu);
+#endif
     struct mesh_distcc_session *s = arg;
     struct vcs_dist_wire_req req;
     uint8_t *wire = NULL;
@@ -641,6 +661,17 @@ void mesh_distcc_worker_shutdown(void)
 }
 
 #ifdef ZCL_TESTING
+#if !defined(_WIN32)
+void mesh_distcc_test_pause_workers(bool paused)
+{
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    g_workers_paused = paused;
+    zcl_cond_broadcast(&g_worker_cv);
+    zcl_mutex_unlock(&g_worker_mu);
+}
+#endif
+
 void mesh_distcc_test_set_verifier_path(const char *path)
 {
     mesh_distcc_worker_init();

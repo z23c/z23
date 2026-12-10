@@ -2,7 +2,7 @@
  * purpose: POSIX-only owner-private (0600, same-UID) AF_UNIX distcc IPC
  * listener with a bounded concurrent worker pool and instant shutdown
  * cancellation. */
-// supervisor-ok:bounded-distcc-ipc - local AF_UNIX accept loop and fixed 8-worker pool stopped via wakeup pipe + condvar broadcast and joined in mesh_distcc_ipc_stop
+// supervisor-ok:bounded-distcc-ipc - local AF_UNIX accept loop and fixed worker pool stopped via wakeup pipe + condvar broadcast and joined in mesh_distcc_ipc_stop
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -29,8 +29,8 @@
 #include <unistd.h>
 #endif
 
-#define MDC_IPC_WORKERS 8u
-#define MDC_IPC_QUEUE_CAP 32u
+#define MDC_IPC_WORKERS 32u
+#define MDC_IPC_QUEUE_CAP 128u
 #define MDC_IPC_IO_CAP_MS 5000
 
 static _Atomic bool g_ipc_stopping = false;
@@ -432,7 +432,7 @@ bool mesh_distcc_ipc_start(const char *sock_path,
     g_ipc_handler_ctx = handler_ctx;
     g_ipc_workers_started = 0;
     for (size_t i = 0; i < MDC_IPC_WORKERS; i++) {
-        if (thread_registry_spawn("zcl_distcc_ipc_w", mdc_ipc_worker_loop, NULL, // thread-supervision-ok:bounded 8-worker distcc IPC pool stopped via condvar broadcast and joined in mesh_distcc_ipc_stop
+        if (thread_registry_spawn("zcl_distcc_ipc_w", mdc_ipc_worker_loop, NULL, // thread-supervision-ok:bounded distcc IPC pool stopped via condvar broadcast and joined in mesh_distcc_ipc_stop
                                   &g_ipc_workers[i]) != 0) {
             mdc_ipc_stop_workers();
             mdc_ipc_close_handles();
