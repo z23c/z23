@@ -2846,17 +2846,77 @@ struct preprocess_job {
     pid_t pid;
 };
 
-/* Preprocess ONE source with the same flags, minus everything that would
- * make the compiler do more than preprocess or write a second artifact. */
-static bool preprocess_start(const struct plan *pl, int src_idx,
-                             const char *tmpdir, struct preprocess_job *job)
+/* Level 2 can read larger inputs, but only retain payloads the RPC can send. */
+#define ZCC_DISTCC_MAX_PREPROC (16u * 1024u * 1024u)
+
+struct distcc_preprocessed {
+    struct buf text;
+    char dep[PATH_MAX];
+    bool captured;
+};
+
+static void distcc_preprocessed_clear(struct distcc_preprocessed *pp)
 {
-    job->argv = zcl_calloc((size_t)pl->argc + 3u, sizeof *job->argv,
-                           "zcc -E argv");
-    if (!job->argv)
-        return false;
+    if (!pp)
+        return;
+    buf_free(&pp->text);
+    if (pp->dep[0])
+        unlink(pp->dep);
+    pp->dep[0] = '\0';
+    pp->captured = false;
+}
+
+static void pp_append_dep_target(const struct plan *pl, char **argv, int *n)
+{
+    if (pl->mt_idx < 0 && pl->mt_inline_idx < 0 && pl->out_path) {
+        argv[(*n)++] = (char *)"-MQ";
+        argv[(*n)++] = (char *)pl->out_path;
+    }
+}
+
+/* The distcc driver writes dependencies alongside stdout. An explicit scratch
+ * -MF overrides any user -MF while preserving -MT/-MQ (or the usual target). */
+static void pp_distcc_dep_args(const struct plan *pl, const char *scratch,
+                                char **argv, int *n)
+{
+    if (!pl->want_dep || !pl->dep_path)
+        return;
+    if (scratch || (pl->dep_idx < 0 && pl->dep_inline_idx < 0)) {
+        argv[(*n)++] = (char *)"-MF";
+        argv[(*n)++] = (char *)(scratch ? scratch : pl->dep_path);
+    }
+    pp_append_dep_target(pl, argv, n);
+}
+
+static char **pp_distcc_argv(const struct plan *pl, const char *scratch)
+{
+    char **argv = zcl_calloc((size_t)pl->argc + 6u, sizeof(*argv),
+                             "zcc distcc -E argv");
+    if (!argv)
+        return NULL;
     int n = 0;
-    job->argv[n++] = pl->argv[0];
+    argv[n++] = pl->argv[0];
+    for (int i = 1; i < pl->argc; i++) {
+        if (i == pl->out_idx || strcmp(pl->argv[i], "-c") == 0 ||
+            strcmp(pl->argv[i], "-o") == 0)
+            continue;
+        argv[n++] = pl->argv[i];
+    }
+    pp_distcc_dep_args(pl, scratch, argv, &n);
+    argv[n++] = (char *)"-E";
+    argv[n] = NULL;
+    return argv;
+}
+
+/* Preprocess one source for the content key. Output and dependency options
+ * are removed, so this only writes preprocessed text to stdout. */
+static char **pp_content_argv(const struct plan *pl, int src_idx)
+{
+    char **argv = zcl_calloc((size_t)pl->argc + 3u, sizeof(*argv), "zcc -E argv");
+    if (!argv)
+        return NULL;
+    int n = 0;
+    argv[n++] = pl->argv[0];
     for (int i = 1; i < pl->argc; i++) {
         if (i == pl->out_idx)
             continue;
@@ -2873,11 +2933,20 @@ static bool preprocess_start(const struct plan *pl, int src_idx,
             continue;
         if (strncmp(a, "-l", 2) == 0 && a[2])
             continue;
-        job->argv[n++] = pl->argv[i];
+        argv[n++] = pl->argv[i];
     }
-    job->argv[n++] = (char *)"-E";
-    job->argv[n] = NULL;
+    argv[n++] = (char *)"-E";
+    argv[n] = NULL;
+    return argv;
+}
 
+static bool preprocess_start(const struct plan *pl, int src_idx,
+                             const char *tmpdir, const char *dep,
+                             struct preprocess_job *job)
+{
+    job->argv = dep ? pp_distcc_argv(pl, dep) : pp_content_argv(pl, src_idx);
+    if (!job->argv)
+        return false;
     snprintf(job->path, sizeof job->path, "%.3000s/pp.%d.%d", tmpdir,
              (int)getpid(), src_idx);
     job->pid = run_argv_start(job->argv, job->path, "/dev/null");
@@ -2994,10 +3063,18 @@ static void hash_pp(struct sha3_256_ctx *h, const unsigned char *p, size_t len,
 }
 
 static bool content_first_start(const struct plan *pl, const char *tmpdir,
-                                struct preprocess_job *first)
+                                struct preprocess_job *first,
+                                struct distcc_preprocessed *remote)
 {
+    distcc_preprocessed_clear(remote);
+    const char *dep = NULL;
+    if (remote && pl->want_dep) {
+        snprintf(remote->dep, sizeof(remote->dep), "%.3000s/ppdep.%d", tmpdir,
+                 (int)getpid());
+        dep = remote->dep;
+    }
     return pl->src_n == 0 ||
-           preprocess_start(pl, pl->src[0], tmpdir, first);
+           preprocess_start(pl, pl->src[0], tmpdir, dep, first);
 }
 
 static void content_first_abort(const struct plan *pl,
@@ -3013,11 +3090,12 @@ static void content_first_abort(const struct plan *pl,
 static bool content_hash_sources(struct sha3_256_ctx *h, const struct plan *pl,
                                  const char *tmpdir,
                                  struct preprocess_job *first, struct deps *d,
-                                 const char *raw, const struct rootmap *rm)
+                                 const char *raw, const struct rootmap *rm,
+                                 struct distcc_preprocessed *remote)
 {
     for (int i = 0; i < pl->src_n; i++) {
         struct preprocess_job job = *first;
-        if (i > 0 && !preprocess_start(pl, pl->src[i], tmpdir, &job))
+        if (i > 0 && !preprocess_start(pl, pl->src[i], tmpdir, NULL, &job))
             return false;
         struct buf pp = { 0 };
         if (!preprocess_finish(&job, &pp)) {
@@ -3027,6 +3105,13 @@ static bool content_hash_sources(struct sha3_256_ctx *h, const struct plan *pl,
         deps_scan(d, pp.p, pp.len);
         hash_mapped_path(h, rm, pl->argv[pl->src[i]], 0u);
         hash_pp(h, pp.p, pp.len, raw, rm);
+        if (remote) {
+            remote->captured = true;
+            if (pp.len <= ZCC_DISTCC_MAX_PREPROC) {
+                remote->text = pp;
+                pp = (struct buf){ 0 };
+            }
+        }
         buf_free(&pp);
         if (d->failed)
             return false;
@@ -3085,10 +3170,11 @@ static bool content_hash_extra(struct sha3_256_ctx *h, const struct plan *pl,
 static bool content_key(const struct plan *pl, const char *tmpdir,
                         const char *cache_root,
                         struct deps *d,
-                        char out[HEXLEN + 1u])
+                        char out[HEXLEN + 1u],
+                        struct distcc_preprocessed *remote)
 {
     struct preprocess_job first;
-    if (!content_first_start(pl, tmpdir, &first))
+    if (!content_first_start(pl, tmpdir, &first, remote))
         return false;
     struct sha3_256_ctx h;
     sha3_256_init(&h);
@@ -3103,7 +3189,7 @@ static bool content_key(const struct plan *pl, const char *tmpdir,
     struct rootmap rm_store;
     const struct rootmap *rm =
         real && root_map(pl, real, &rm_store) ? &rm_store : NULL;
-    if (!content_hash_sources(&h, pl, tmpdir, &first, d, raw, rm))
+    if (!content_hash_sources(&h, pl, tmpdir, &first, d, raw, rm, remote))
         return false;
     if (pl->want_dep && !hash_dep_inputs(&h, d, real, rm))
         return false;
@@ -5950,11 +6036,12 @@ static int exec_direct(char **argv)
 }
 
 static bool flight_revalidate(const struct cache *c, const struct plan *pl,
-                               const char *key, struct deps *deps)
+                               const char *key, struct deps *deps,
+                               struct distcc_preprocessed *remote)
 {
     char fresh_key[HEXLEN + 1u];
     deps_free(deps);
-    return content_key(pl, c->tmp, c->root, deps, fresh_key) &&
+    return content_key(pl, c->tmp, c->root, deps, fresh_key, remote) &&
            strcmp(key, fresh_key) == 0;
 }
 
@@ -5963,14 +6050,14 @@ static bool flight_revalidate(const struct cache *c, const struct plan *pl,
  * the caller's input key changed while it waited. */
 static int flight_prepare(const struct cache *c, const struct plan *pl,
                            const char *key, struct deps *deps,
-                           bool *have_deps)
+                           bool *have_deps, struct distcc_preprocessed *remote)
 {
     bool waited = false;
     int fd = flight_acquire(c, key, pl, &waited);
     if (fd < 0)
         return -1;
     if (waited) {
-        if (!flight_revalidate(c, pl, key, deps)) {
+        if (!flight_revalidate(c, pl, key, deps, remote)) {
             close(fd);
             return -1;
         }
@@ -6019,12 +6106,14 @@ static void record_compilation(const struct cache *c, const struct plan *pl,
                                bool had_cached, const struct buf *cached,
                                const char *ckey, struct deps *deps,
                                const char *pkey, bool have_pkey,
-                               int *flight_fd)
+                               int *flight_fd, bool used_snapshot)
 {
     audit_compare(audit, had_cached, ckey, pl, cached);
-    /* The preprocessor ran before the compiler. A changed input forbids
-     * publication under the earlier key even when compilation succeeded. */
-    bool stable = flight_revalidate(c, pl, ckey, deps);
+    /* The shared remote compile consumes the same frozen source as the
+     * content key. A local compile or a separate remote -E can read newer
+     * inputs and needs revalidation. Probe manifests also require live inputs. */
+    bool stable = (used_snapshot && !have_pkey) ||
+                  flight_revalidate(c, pl, ckey, deps, NULL);
     if (stable)
         store(c, ckey, pl, errfile);
     if (*flight_fd >= 0) {
@@ -6143,9 +6232,9 @@ static bool zcc_bypassed(struct cache *c, const struct plan *pl,
 static int zcc_content_lookup(struct cache *c, const struct plan *pl,
                               const char *pkey, char ckey[HEXLEN + 1u],
                               bool have_pkey, bool audit, struct deps *deps,
-                              bool *have_deps)
+                              bool *have_deps, struct distcc_preprocessed *remote)
 {
-    if (!content_key(pl, c->tmp, c->root, deps, ckey)) {
+    if (!content_key(pl, c->tmp, c->root, deps, ckey, remote)) {
         /* The -E probe did not work here. Run the real compiler, but say
          * so: an invocation that silently declines to be cached is a
          * performance bug nobody can see. A -MT value left unconsumed
@@ -6177,11 +6266,12 @@ static int zcc_content_lookup(struct cache *c, const struct plan *pl,
 static int zcc_flight_stage(const struct cache *c, const struct plan *pl,
                             const char *pkey, const char *ckey,
                             bool have_pkey, bool audit, struct deps *deps,
-                            bool *have_deps, int *flight_fd)
+                            bool *have_deps, int *flight_fd,
+                            struct distcc_preprocessed *remote)
 {
     if (audit)
         return 0;
-    *flight_fd = flight_prepare(c, pl, ckey, deps, have_deps);
+    *flight_fd = flight_prepare(c, pl, ckey, deps, have_deps, remote);
     if (*flight_fd >= 0)
         return 0;
     if (*flight_fd == -2) {
@@ -6227,7 +6317,6 @@ static bool audit_read_cached(const struct cache *c, const char *ckey,
 #define ZCC_DISTCC_REQ_HDR_LEN 116u
 #define ZCC_DISTCC_RESP_HDR_LEN 200u
 #define ZCC_DISTCC_MAX_FLAGS 8192u
-#define ZCC_DISTCC_MAX_PREPROC (16u * 1024u * 1024u)
 #define ZCC_DISTCC_MAX_OBJECT (16u * 1024u * 1024u)
 #define ZCC_DISTCC_MAX_STDERR (256u * 1024u)
 
@@ -6511,39 +6600,12 @@ static bool zcc_distcc_normalize_preproc(struct buf *pp,
     return true;
 }
 
-static void zcc_distcc_append_dep_args(const struct plan *pl, char **argv,
-                                       int *np)
-{
-    if (!pl->want_dep || !pl->dep_path)
-        return;
-    if (pl->dep_idx < 0 && pl->dep_inline_idx < 0) {
-        argv[(*np)++] = (char *)"-MF";
-        argv[(*np)++] = (char *)pl->dep_path;
-    }
-    if (pl->mt_idx < 0 && pl->mt_inline_idx < 0 && pl->out_path) {
-        argv[(*np)++] = (char *)"-MT";
-        argv[(*np)++] = (char *)pl->out_path;
-    }
-}
-
 static bool zcc_distcc_preprocess(const struct cache *c, const struct plan *pl,
                                   struct buf *out)
 {
-    char **argv = zcl_calloc((size_t)pl->argc + 7u, sizeof(*argv),
-                             "zcc distcc -E argv");
+    char **argv = pp_distcc_argv(pl, NULL);
     if (!argv)
         return false;
-    int n = 0;
-    argv[n++] = pl->argv[0];
-    for (int i = 1; i < pl->argc; i++) {
-        if (i == pl->out_idx || strcmp(pl->argv[i], "-c") == 0 ||
-            strcmp(pl->argv[i], "-o") == 0)
-            continue;
-        argv[n++] = pl->argv[i];
-    }
-    zcc_distcc_append_dep_args(pl, argv, &n);
-    argv[n++] = (char *)"-E";
-    argv[n] = NULL;
     char pp_path[PATH_MAX];
     snprintf(pp_path, sizeof(pp_path), "%.3000s/distpp.%d", c->tmp,
              (int)getpid());
@@ -6723,6 +6785,86 @@ static const char *zcc_distcc_resolve_sock(char *buf, size_t cap)
            ? buf : NULL;
 }
 
+static const char *zcc_distcc_sock(char *buf, size_t cap)
+{
+    /* Hard trust guard: verified builds never dispatch remotely. */
+    if (getenv("ZCC_VERIFIED") != NULL)
+        return NULL;
+    const char *en = getenv("ZCL_DISTCC");
+    return en && strcmp(en, "1") == 0 ? zcc_distcc_resolve_sock(buf, cap) : NULL;
+}
+
+static bool zcc_distcc_share_flags(const struct plan *pl)
+{
+    for (int i = 1; i < pl->argc; i++) {
+        const char *a = pl->argv[i];
+        /* The cache strips named libraries. Driver/plugin forwarding and
+         * missing-header dependency mode can also change the -E output. */
+        if ((strncmp(a, "-l", 2) == 0 && a[2]) ||
+            strcmp(a, "-Xpreprocessor") == 0 || strcmp(a, "-Xclang") == 0 ||
+            strcmp(a, "-MG") == 0)
+            return false;
+        if (!pl->want_dep &&
+            (pp_flag_takes_value(a) || pp_flag_inline_dep(a) ||
+             strcmp(a, "-MP") == 0))
+            return false;
+        /* Ensure flags removed by the cache probe are actual options, not
+         * operand spellings of an include path, macro, or similar option. */
+        if (zcc_distcc_flag_skip(a) == 2 && i + 1 < pl->argc) {
+            const char *value = pl->argv[++i];
+            if (value[0] == '-')
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool zcc_distcc_dep_path_ok(const char *path)
+{
+    if (!path || !path[0] || strcmp(path, "-") == 0)
+        return false;
+    struct stat st;
+    return lstat(path, &st) == 0 ? S_ISREG(st.st_mode) : errno == ENOENT;
+}
+
+static bool zcc_distcc_share_preproc(const struct plan *pl, bool audit)
+{
+    struct sockaddr_un un;
+    char sock[sizeof(un.sun_path)], flags[ZCC_DISTCC_MAX_FLAGS];
+    size_t len;
+    if (audit || !zcc_distcc_sock(sock, sizeof(sock)) ||
+        !zcc_distcc_collect_flags(pl, NULL, flags, sizeof(flags), &len) ||
+        !zcc_distcc_share_flags(pl))
+        return false;
+    /* GCC can take dependency output instructions from these variables.
+     * Leave such invocations to the separate preprocessing paths. */
+    if (getenv("DEPENDENCIES_OUTPUT") || getenv("SUNPRO_DEPENDENCIES"))
+        return false;
+    return !pl->want_dep || zcc_distcc_dep_path_ok(pl->dep_path);
+}
+
+static bool zcc_distcc_install_dep(const struct distcc_preprocessed *remote,
+                                  const struct plan *pl)
+{
+    if (!remote || !remote->dep[0])
+        return true;
+    struct buf dep = { 0 };
+    bool ok = false;
+    if (read_file(remote->dep, &dep) && dep.len > 0) {
+        int fd = open(pl->dep_path,
+                      O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+        if (fd >= 0) {
+            struct stat st;
+            ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                 ftruncate(fd, 0) == 0 && write_all(fd, dep.p, dep.len);
+            if (close(fd) != 0)
+                ok = false;
+        }
+    }
+    buf_free(&dep);
+    return ok;
+}
+
 struct zcc_distcc_pmap {
     const char *old;
     size_t old_len;
@@ -6736,7 +6878,8 @@ static bool zcc_distcc_prepare_inputs(const struct cache *c,
                                       const struct plan *pl,
                                       char *flags, size_t flags_cap,
                                       size_t *flags_len_out,
-                                      struct buf *preproc_out)
+                                      struct buf *preproc_out,
+                                      struct distcc_preprocessed *remote)
 {
     struct zcc_distcc_pmap pm = { 0 };
     if (zcc_distcc_extract_prefix_map(pl, &pm.old, &pm.old_len,
@@ -6751,7 +6894,14 @@ static bool zcc_distcc_prepare_inputs(const struct cache *c,
     if (!zcc_distcc_collect_flags(pl, pm.canon_arg, flags, flags_cap,
                                   flags_len_out))
         return false;
-    if (!zcc_distcc_preprocess(c, pl, preproc_out)) {
+    if (remote && remote->captured) {
+        *preproc_out = remote->text;
+        remote->text = (struct buf){ 0 };
+        if (!preproc_out->len) {
+            buf_free(preproc_out);
+            return false;
+        }
+    } else if (!zcc_distcc_preprocess(c, pl, preproc_out)) {
         buf_free(preproc_out);
         return false;
     }
@@ -6840,26 +6990,21 @@ static void zcc_distcc_log_result(bool ok, const char *out_path,
 
 static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                                    const char *errfile,
-                                   struct zcc_distcc_obs *obs_out)
+                                   struct zcc_distcc_obs *obs_out,
+                                   struct distcc_preprocessed *remote)
 {
     if (obs_out)
         memset(obs_out, 0, sizeof(*obs_out));
-    /* Hard trust guard: verified builds never dispatch remotely. */
-    if (getenv("ZCC_VERIFIED") != NULL)
-        return false;
-    const char *en = getenv("ZCL_DISTCC");
-    if (!en || strcmp(en, "1") != 0)
-        return false;
     struct sockaddr_un un_probe;
     char sock_buf[sizeof(un_probe.sun_path)];
-    const char *sock = zcc_distcc_resolve_sock(sock_buf, sizeof(sock_buf));
+    const char *sock = zcc_distcc_sock(sock_buf, sizeof(sock_buf));
     if (!sock || !sock[0])
         return false;
     char flags[ZCC_DISTCC_MAX_FLAGS];
     size_t flags_len = 0;
     struct buf preproc = { 0 };
     if (!zcc_distcc_prepare_inputs(c, pl, flags, sizeof(flags),
-                                   &flags_len, &preproc))
+                                   &flags_len, &preproc, remote))
         return false;
     size_t preproc_len = preproc.len;
     struct buf obj = { 0 }, err = { 0 };
@@ -6868,7 +7013,8 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                              &obj, &err, &elapsed_ms);
     buf_free(&preproc);
     if (ok) {
-        ok = write_buf_dest(&obj, pl->out_path, 0644) &&
+        ok = zcc_distcc_install_dep(remote, pl) &&
+             write_buf_dest(&obj, pl->out_path, 0644) &&
              write_buf_dest(&err, errfile, 0600);
     } else if (obs_out) {
         (void)snprintf(obs_out->sock, sizeof(obs_out->sock), "%s", sock);
@@ -6880,6 +7026,13 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
     return ok;
 }
 #else
+static bool zcc_distcc_share_preproc(const struct plan *pl, bool audit)
+{
+    (void)pl;
+    (void)audit;
+    return false;
+}
+
 struct zcc_distcc_obs {
     char sock[1];
     size_t preproc_len;
@@ -6896,13 +7049,15 @@ static void zcc_distcc_send_local_obs(const struct zcc_distcc_obs *obs,
 
 static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                                    const char *errfile,
-                                   struct zcc_distcc_obs *obs_out)
+                                   struct zcc_distcc_obs *obs_out,
+                                   struct distcc_preprocessed *remote)
 {
     if (obs_out)
         memset(obs_out, 0, sizeof(*obs_out));
     (void)c;
     (void)pl;
     (void)errfile;
+    (void)remote;
     return false;
 }
 #endif
@@ -6912,7 +7067,8 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
 static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
                             char **cc_argv, const char *ckey,
                             const char *pkey, bool have_pkey, bool audit,
-                            struct deps *deps, int flight_fd)
+                            struct deps *deps, int flight_fd,
+                            struct distcc_preprocessed *remote)
 {
     char errfile[PATH_MAX];
     snprintf(errfile, sizeof errfile, "%.3000s/err.%d", c->tmp,
@@ -6923,7 +7079,8 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
 
     struct zcc_distcc_obs obs = { 0 };
     int rc = 0;
-    if (audit || !zcc_distcc_try_compile(c, pl, errfile, &obs)) {
+    bool offloaded = !audit && zcc_distcc_try_compile(c, pl, errfile, &obs, remote);
+    if (!offloaded) {
         int64_t t0 = obs.sock[0] ? flight_clock_ms() : -1;
         rc = run_argv(cc_argv, NULL, errfile);
         if (rc == 0 && t0 >= 0 && obs.preproc_len > 0) {
@@ -6941,7 +7098,7 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
     if (rc == 0) {
         record_compilation(c, pl, errfile, audit, had_cached,
                            &cached_before, ckey, deps, pkey, have_pkey,
-                           &flight_fd);
+                           &flight_fd, offloaded && remote && remote->captured);
     }
     buf_free(&cached_before);
     flight_release(flight_fd);
@@ -7016,38 +7173,13 @@ static bool zcc_special_command(int argc, char **argv, int *rc)
     return false;
 }
 
-static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
-                             const char *diagnostic_output)
+#define ZCC_CACHE_BYPASS INT_MIN
+
+/* ZCC_CACHE_BYPASS leaves the caller to run the compiler directly. */
+static int zcc_cached_compile(struct cache *c, const struct plan *pl,
+                               bool audit, struct distcc_preprocessed *remote)
 {
-    int special_rc = 0;
-    if (zcc_special_command(argc, argv, &special_rc))
-        return special_rc;
-
-    struct cache c;
-
-    char **cc_argv = argv + 1;
-    int cc_argc = argc - 1;
-
-    struct plan pl = { 0 };
-    plan_build(&pl, cc_argc, cc_argv);
-    pl.diagnostic_out_path = diagnostic_output;
-    bool disabled = getenv("ZCC_DISABLE") != NULL;
-
-    /* A proof may not consume this account's cache, even through the stat
-     * manifest: candidate code can write both. Until a separately owned
-     * verifier supplies an admitted object, compile from the real inputs.
-     * This branch precedes cache_open and both cache-hit paths. The epoch
-     * publisher reaches it through its nested zcc_dispatch call. */
-    if (getenv("ZCC_VERIFIED") != NULL) {
-        logline("MISS", "verified:cache_bypassed", &pl);
-        return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
-    }
-
-    if (zcc_bypassed(&c, &pl, disabled))
-        return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
-
     const bool strict = getenv("ZCC_STRICT") != NULL;
-    const bool audit = getenv("ZCC_AUDIT") != NULL;
 
     /* Level 1 (probe): the argv inputs still carry the stat triples they had
      * last time AND every file that compile actually included still does.
@@ -7059,42 +7191,68 @@ static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
     bool have_deps = false;
     /* Source compiles recompute the content key. Parsed link-only inputs may
      * still use the probe shortcut. */
-    bool have_pkey = probe_for_plan(&pl, c.root, strict, pkey);
-    bool have_ckey = false;
+    bool have_pkey = probe_for_plan(pl, c->root, strict, pkey);
+    bool have_ckey = have_pkey && manifest_verify(c, pkey, ckey);
 
-    if (have_pkey && manifest_verify(&c, pkey, ckey))
-        have_ckey = true;
-
-    if (have_ckey && !audit && serve(&c, ckey, &pl)) {
-        bump(&c, "hit");
-        logline("HIT", "level 1 (probe manifest)", &pl);
-        plan_free(&pl);
+    if (have_ckey && !audit && serve(c, ckey, pl)) {
+        bump(c, "hit");
+        logline("HIT", "level 1 (probe manifest)", pl);
         return 0;
     }
 
     if (!have_ckey || audit) {
-        int found = zcc_content_lookup(&c, &pl, pkey, ckey, have_pkey, audit,
-                                       &deps, &have_deps);
+        int found = zcc_content_lookup(c, pl, pkey, ckey, have_pkey, audit,
+                                       &deps, &have_deps, remote);
         if (found < 0)
-            return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
-        if (found > 0) {
-            plan_free(&pl);
+            return ZCC_CACHE_BYPASS;
+        if (found > 0)
             return 0;
-        }
     }
 
     int flight_fd = -1;
-    int staged = zcc_flight_stage(&c, &pl, pkey, ckey, have_pkey, audit,
-                                  &deps, &have_deps, &flight_fd);
-    if (staged == 1) {
-        plan_free(&pl);
+    int staged = zcc_flight_stage(c, pl, pkey, ckey, have_pkey, audit,
+                                  &deps, &have_deps, &flight_fd, remote);
+    if (staged == 1)
         return 0;
-    }
     if (staged == 2)
+        return ZCC_CACHE_BYPASS;
+
+    return zcc_compile_miss(c, pl, pl->argv, ckey, pkey, have_pkey, audit,
+                            &deps, flight_fd, remote);
+}
+
+static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
+                             const char *diagnostic_output)
+{
+    int special_rc = 0;
+    if (zcc_special_command(argc, argv, &special_rc))
+        return special_rc;
+
+    struct cache c;
+    char **cc_argv = argv + 1;
+    struct plan pl = { 0 };
+    plan_build(&pl, argc - 1, cc_argv);
+    pl.diagnostic_out_path = diagnostic_output;
+    bool disabled = getenv("ZCC_DISABLE") != NULL;
+
+    /* Candidate proof code can write both cache levels. Compile from real
+     * inputs until a separately owned verifier supplies an admitted object.
+     * The epoch publisher also reaches this guard through nested dispatch. */
+    if (getenv("ZCC_VERIFIED") != NULL) {
+        logline("MISS", "verified:cache_bypassed", &pl);
+        return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
+    }
+    if (zcc_bypassed(&c, &pl, disabled))
         return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
 
-    int rc = zcc_compile_miss(&c, &pl, cc_argv, ckey, pkey, have_pkey, audit,
-                              &deps, flight_fd);
+    const bool audit = getenv("ZCC_AUDIT") != NULL;
+    struct distcc_preprocessed saved = { 0 };
+    struct distcc_preprocessed *remote =
+        zcc_distcc_share_preproc(&pl, audit) ? &saved : NULL;
+    int rc = zcc_cached_compile(&c, &pl, audit, remote);
+    distcc_preprocessed_clear(remote);
+    if (rc == ZCC_CACHE_BYPASS)
+        return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
     plan_free(&pl);
     return rc;
 }

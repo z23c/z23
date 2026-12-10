@@ -280,6 +280,7 @@ ZCL_PACKAGE_VERIFIER_NEED("test_zcode_swarm_net")
 ZCL_PACKAGE_VERIFIER_NEED("test_zcode_swarm_net_shard_01")
 ZCL_PACKAGE_VERIFIER_NEED("test_mesh_distcc")
 ZCL_TEST_GROUP_BUILD_NEED("test_mesh_distcc", "build/bin/zcc", "cc-cache")
+ZCL_TEST_GROUP_BUILD_NEED("test_dist_compile", "build/bin/zcc", "cc-cache")
 #undef ZCL_PACKAGE_VERIFIER_NEED
 #endif
 

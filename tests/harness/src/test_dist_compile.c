@@ -26,6 +26,16 @@
 
 #include <string.h>
 
+#if !defined(_WIN32)
+#include "config/mesh_distcc.h"
+#include "util/spawn.h"
+#include "vcs/dist_compile_wire.h"
+
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #define DC_CHECK(name, expr) do {                                        \
     if (expr) { printf("  dist_compile: %s... OK\n", (name)); }          \
     else { printf("  dist_compile: %s... FAIL\n", (name)); (*failures)++; } \
@@ -381,6 +391,288 @@ static void dc_test_key_and_receipt(int *failures)
     DC_CHECK("NULL out refused", !vcs_dist_compile_receipt_digest(&r, NULL));
 }
 
+#if !defined(_WIN32)
+struct dc_zcc_fixture {
+    char dir[96], sock[108], src[128], obj[128], dep[128], wrapper[128];
+    char count[128], pp[128], worker_obj[128], cache_log[128];
+    bool explicit_target, edit_on_rpc;
+};
+
+static const char dc_zcc_source[] =
+    "#include \"unit.h\"\n#line 17\n"
+    "int f(int v) { return v + fixture_value; }\n";
+static const char dc_zcc_edited_source[] =
+    "#include \"unit.h\"\n#line 17\n"
+    "int f(int v) { return v - fixture_value; }\n";
+
+static bool dc_zcc_write(const char *path, const void *bytes, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    bool ok = fwrite(bytes, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+static size_t dc_zcc_read(const char *path, void *buf, size_t cap)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    size_t len = fread(buf, 1, cap, f);
+    bool full = feof(f) && !ferror(f);
+    return fclose(f) == 0 && full ? len : 0;
+}
+
+static bool dc_zcc_fixture_init(struct dc_zcc_fixture *fx)
+{
+    static const char header[] = "enum { fixture_value = 4 };\n";
+    static const char wrapper[] =
+        "#!/bin/sh\n"
+        "for arg do\n"
+        "    if [ \"$arg\" = -E ]; then\n"
+        "        printf E >> \"$ZCC_TEST_PP_COUNT\" || exit 1\n"
+        "        break\n"
+        "    fi\n"
+        "done\n"
+        "exec cc \"$@\"\n";
+    char inc[128];
+    test_make_tmpdir(fx->dir, sizeof(fx->dir), "dist_compile", "zcc");
+    snprintf(fx->sock, sizeof(fx->sock), "%s/ipc", fx->dir);
+    snprintf(fx->src, sizeof(fx->src), "%s/unit.c", fx->dir);
+    const char *stem = fx->explicit_target ? "unit" : "a b";
+    snprintf(fx->obj, sizeof(fx->obj), "%s/%s.o", fx->dir, stem);
+    snprintf(fx->dep, sizeof(fx->dep), "%s/%s.d", fx->dir, stem);
+    snprintf(fx->wrapper, sizeof(fx->wrapper), "%s/count-cc", fx->dir);
+    snprintf(fx->count, sizeof(fx->count), "%s/pp-count", fx->dir);
+    snprintf(fx->pp, sizeof(fx->pp), "%s/unit.i", fx->dir);
+    snprintf(fx->worker_obj, sizeof(fx->worker_obj), "%s/worker.o", fx->dir);
+    snprintf(fx->cache_log, sizeof(fx->cache_log), "%s/zcc.log", fx->dir);
+    snprintf(inc, sizeof(inc), "%s/unit.h", fx->dir);
+    return dc_zcc_write(fx->src, dc_zcc_source, sizeof(dc_zcc_source) - 1u) &&
+           dc_zcc_write(inc, header, sizeof(header) - 1u) &&
+           dc_zcc_write(fx->wrapper, wrapper, sizeof(wrapper) - 1u) &&
+           chmod(fx->wrapper, 0700) == 0;
+}
+
+static bool dc_zcc_compile_payload(const struct vcs_dist_wire_req *req,
+                                    uint8_t **out, size_t *len, void *opaque)
+{
+    const struct dc_zcc_fixture *fx = opaque;
+    static const char flags[] = "-std=c23\n-O1\n-g\n";
+    if (req->flags_len != sizeof(flags) - 1u ||
+        memcmp(req->flags_bytes, flags, sizeof(flags) - 1u) != 0 ||
+        !dc_zcc_write(fx->pp, req->preproc_bytes, req->preproc_len))
+        return false;
+    const char *const argv[] = { "cc", "-std=c23", "-O1", "-g", "-x",
+        "cpp-output", "-c", fx->pp, "-o", fx->worker_obj, NULL };
+    char log[1024];
+    if (zcl_spawn_capture(argv, log, sizeof(log), 5000) != 0)
+        return false;
+    uint8_t obj[16384];
+    size_t obj_len = dc_zcc_read(fx->worker_obj, obj, sizeof(obj));
+    if (!obj_len)
+        return false;
+    struct vcs_dist_wire_resp resp = {
+        .version = VCS_DIST_WIRE_VERSION, .status = VCS_DIST_STATUS_OK,
+        .obj_bytes = obj, .obj_len = (uint32_t)obj_len,
+    };
+    size_t cap = vcs_dist_wire_resp_encoded_size(resp.obj_len, 0u);
+    uint8_t *wire = malloc(cap);
+    if (!wire)
+        return false;
+    if (!vcs_dist_wire_resp_encode(&resp, wire, cap, len)) {
+        free(wire);
+        return false;
+    }
+    *out = wire;
+    return true;
+}
+
+static bool dc_zcc_fail_payload(const struct vcs_dist_wire_req *req,
+                                 uint8_t **out, size_t *len, void *opaque)
+{
+    const struct dc_zcc_fixture *fx = opaque;
+    (void)out;
+    (void)len;
+    /* The client already captured its key when the server receives the RPC. */
+    if (fx->edit_on_rpc &&
+        !dc_zcc_write(fx->src, dc_zcc_edited_source, sizeof(dc_zcc_edited_source) - 1u))
+        return false;
+    (void)dc_zcc_write(fx->pp, req->preproc_bytes, req->preproc_len);
+    return false;
+}
+
+static bool dc_zcc_run(const struct dc_zcc_fixture *fx, const char *cache,
+                       bool distcc, const char *expected_route, size_t expected_count)
+{
+    char cache_env[160], count_env[160], sock_env[160], log_env[160];
+    char log[4096] = { 0 }, count[8];
+    snprintf(cache_env, sizeof(cache_env), "ZCC_DIR=%s/%s", fx->dir,
+             cache ? cache : "direct");
+    snprintf(count_env, sizeof(count_env), "ZCC_TEST_PP_COUNT=%s", fx->count);
+    snprintf(sock_env, sizeof(sock_env), "ZCL_DISTCC_SOCK=%s", fx->sock);
+    snprintf(log_env, sizeof(log_env), "ZCC_LOG=%s", fx->cache_log);
+    const char *const env[] = { "env", "-u", "ZCC_VERIFIED", "-u", "ZCC_DISABLE",
+        "-u", "ZCC_AUDIT", "-u", "DEPENDENCIES_OUTPUT", "-u", "SUNPRO_DEPENDENCIES",
+        cache_env, count_env, sock_env, log_env, "ZCL_DISTCC_VERBOSE=1",
+        distcc ? "ZCL_DISTCC=1" : "ZCL_DISTCC=0" };
+    const char *argv[40];
+    memcpy(argv, env, sizeof(env));
+    size_t argc = sizeof(env) / sizeof(env[0]);
+    if (cache) {
+        argv[argc++] = "build/bin/zcc";
+        argv[argc++] = fx->wrapper;
+    } else {
+        argv[argc++] = "cc";
+    }
+    const char *const flags[] = { "-std=c23", "-O1", "-g",
+        fx->explicit_target ? "-MMD" : "-MD", "-MP", "-c", fx->src, "-o", fx->obj };
+    memcpy(&argv[argc], flags, sizeof(flags));
+    argc += sizeof(flags) / sizeof(flags[0]);
+    if (fx->explicit_target) {
+        argv[argc++] = "-MQ";
+        argv[argc++] = "explicit-target.o";
+        argv[argc++] = "-MF";
+        argv[argc++] = fx->dep;
+    }
+    argv[argc] = NULL;
+    struct zcl_spawn_binary_observation obs;
+    if (!dc_zcc_write(fx->count, "", 0) ||
+        !zcl_result_is_ok(zcl_spawn_capture_binary_merged(
+            argv, log, sizeof(log) - 1u, 15000, &obs)))
+        return false;
+    size_t n = dc_zcc_read(fx->count, count, sizeof(count));
+    const char *route = strstr(log, "distcc remote ok") ? "remote" :
+                        strstr(log, "distcc fallback local") ? "fallback" : "local";
+    if (n != expected_count || strcmp(route, expected_route) != 0) {
+        printf("    zcc -E invocations=%zu, output=%s\n", n, log);
+        return false;
+    }
+    return true;
+}
+
+struct dc_zcc_artifacts {
+    uint8_t obj[16384];
+    char dep[2048];
+    size_t obj_len, dep_len;
+};
+
+static bool dc_zcc_read_artifacts(const struct dc_zcc_fixture *fx,
+                                  struct dc_zcc_artifacts *out)
+{
+    out->obj_len = dc_zcc_read(fx->obj, out->obj, sizeof(out->obj));
+    out->dep_len = dc_zcc_read(fx->dep, out->dep, sizeof(out->dep));
+    return out->obj_len > 0 && out->dep_len > 0;
+}
+
+static bool dc_zcc_matches(const struct dc_zcc_fixture *fx,
+                           const struct dc_zcc_artifacts *expected)
+{
+    struct dc_zcc_artifacts actual;
+    return dc_zcc_read_artifacts(fx, &actual) &&
+           actual.obj_len == expected->obj_len && actual.dep_len == expected->dep_len &&
+           memcmp(actual.obj, expected->obj, actual.obj_len) == 0 &&
+           memcmp(actual.dep, expected->dep, actual.dep_len) == 0;
+}
+
+static bool dc_zcc_reference(const struct dc_zcc_fixture *fx,
+                             struct dc_zcc_artifacts *out)
+{
+    return dc_zcc_run(fx, NULL, false, "local", 0u) &&
+           dc_zcc_read_artifacts(fx, out) && unlink(fx->obj) == 0 &&
+           unlink(fx->dep) == 0;
+}
+
+static bool dc_zcc_logged(const struct dc_zcc_fixture *fx, const char *message)
+{
+    char log[4096] = { 0 };
+    return dc_zcc_read(fx->cache_log, log, sizeof(log) - 1u) > 0 &&
+           strstr(log, message) != NULL;
+}
+
+static int dc_test_zcc_single_preprocess(bool explicit_target)
+{
+    int failures = 0;
+    struct dc_zcc_fixture fx = { .explicit_target = explicit_target };
+    bool ipc = false;
+    TEST(explicit_target ?
+         "zcc: cold distcc preserves an explicit -MQ target with one -E" :
+         "zcc: cold distcc quotes an implicit -MD target with a space and uses one -E") {
+        ASSERT(dc_zcc_fixture_init(&fx));
+        struct dc_zcc_artifacts direct;
+        ASSERT(dc_zcc_reference(&fx, &direct));
+        ASSERT(dc_zcc_run(&fx, "local", false, "local", 2u));
+        ASSERT(unlink(fx.obj) == 0 && unlink(fx.dep) == 0);
+        ipc = mesh_distcc_ipc_start(fx.sock, dc_zcc_compile_payload, &fx);
+        ASSERT(ipc);
+        ASSERT(dc_zcc_run(&fx, "remote", true, "remote", 1u));
+        ASSERT(dc_zcc_matches(&fx, &direct));
+        ASSERT(unlink(fx.obj) == 0 && unlink(fx.dep) == 0);
+        ASSERT(unlink(fx.cache_log) == 0);
+        ASSERT(dc_zcc_run(&fx, "local", true, "local", 1u));
+        ASSERT(dc_zcc_logged(&fx, "level 2 (content)"));
+        ASSERT(dc_zcc_matches(&fx, &direct));
+        PASS();
+    }
+_test_next:
+    if (ipc)
+        mesh_distcc_ipc_stop();
+    if (fx.dir[0])
+        test_rm_rf_recursive(fx.dir);
+    return failures;
+}
+
+static bool dc_zcc_fallback_replay(const struct dc_zcc_fixture *fx,
+                                   const struct dc_zcc_artifacts *original)
+{
+    if (fx->edit_on_rpc &&
+        !dc_zcc_write(fx->src, dc_zcc_source, sizeof(dc_zcc_source) - 1u))
+        return false;
+    size_t expected_count = fx->edit_on_rpc ? 2u : 1u;
+    const char *outcome = fx->edit_on_rpc ? "compiled and stored" : "level 2 (content)";
+    return unlink(fx->obj) == 0 && unlink(fx->dep) == 0 &&
+           unlink(fx->cache_log) == 0 &&
+           dc_zcc_run(fx, "fallback", false, "local", expected_count) &&
+           dc_zcc_logged(fx, outcome) && dc_zcc_matches(fx, original);
+}
+
+static int dc_test_zcc_fallback(bool edit_on_rpc)
+{
+    int failures = 0;
+    struct dc_zcc_fixture fx = { .edit_on_rpc = edit_on_rpc };
+    bool ipc = false;
+    TEST(edit_on_rpc ?
+         "zcc: RPC failure after a source edit refuses to cache under the old key" :
+         "zcc: RPC failure falls back locally, revalidates, and caches stable output") {
+        ASSERT(dc_zcc_fixture_init(&fx));
+        struct dc_zcc_artifacts original, fallback;
+        ASSERT(dc_zcc_reference(&fx, &original));
+        ipc = mesh_distcc_ipc_start(fx.sock, dc_zcc_fail_payload, &fx);
+        ASSERT(ipc);
+        ASSERT(dc_zcc_run(&fx, "fallback", true, "fallback", 2u));
+        char payload[4096];
+        ASSERT(dc_zcc_read(fx.pp, payload, sizeof(payload)) > 0);
+        char scratch[128];
+        snprintf(scratch, sizeof(scratch), "%s/fallback/tmp", fx.dir);
+        ASSERT(rmdir(scratch) == 0);
+        ASSERT(dc_zcc_logged(&fx, edit_on_rpc ? "compiled; inputs changed during compilation" :
+                             "compiled and stored"));
+        ASSERT(dc_zcc_read_artifacts(&fx, &fallback));
+        ASSERT(dc_zcc_run(&fx, NULL, false, "local", 0u));
+        ASSERT(dc_zcc_matches(&fx, &fallback));
+        ASSERT(dc_zcc_fallback_replay(&fx, &original));
+        PASS();
+    }
+_test_next:
+    if (ipc)
+        mesh_distcc_ipc_stop();
+    if (fx.dir[0])
+        test_rm_rf_recursive(fx.dir);
+    return failures;
+}
+#endif
+
 int test_dist_compile(void)
 {
     int failures = 0;
@@ -390,6 +682,12 @@ int test_dist_compile(void)
     dc_test_canonicalize(&failures);
     dc_test_parse(&failures);
     dc_test_key_and_receipt(&failures);
+#if !defined(_WIN32)
+    failures += dc_test_zcc_single_preprocess(true);
+    failures += dc_test_zcc_single_preprocess(false);
+    failures += dc_test_zcc_fallback(false);
+    failures += dc_test_zcc_fallback(true);
+#endif
     if (failures)
         printf("  dist_compile: %d FAILURES\n", failures);
     else
