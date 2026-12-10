@@ -1233,9 +1233,11 @@ APPLICATION_SRCS = $(call zcl_filter_ephemeral_sources,\
 # Outbound adapters implement the port interfaces. Inbound surfaces currently
 # live in app/controllers and tools/command until a real adapter shape
 # is introduced.
-ADAPTERS_INCLUDES = -Iplatform/adapters/outbound/persistence/include
+ADAPTERS_INCLUDES = -Iplatform/adapters/outbound/persistence/include \
+	-Iplatform/adapters/outbound/network/include
 ADAPTERS_SRCS = $(call zcl_filter_ephemeral_sources,\
-	$(sort $(wildcard platform/adapters/outbound/persistence/src/*.c)))
+	$(sort $(wildcard platform/adapters/outbound/persistence/src/*.c)) \
+	$(sort $(wildcard platform/adapters/outbound/network/src/*.c)))
 
 # tools/ header root (the "command/" prefix for the native command adapter,
 # plus any other tools headers).

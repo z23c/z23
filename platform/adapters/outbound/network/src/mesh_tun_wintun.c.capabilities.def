@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/network/src/mesh_tun_wintun.c", CAP_DYNLOAD | CAP_NETWORK | CAP_RANDOM | CAP_CLOCK,
+    "Loads Wintun from System32, configures L3 overlay interface and routes, transfers IP packets through Wintun, generates a fresh adapter name, and bounds address readiness waits.")

@@ -2441,6 +2441,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_bech32m();
     *failures += test_block_log_file();
     *failures += test_block_log_legacy();
+    { extern int test_mesh_tun_device_port(void); *failures += test_mesh_tun_device_port(); }
     *failures += test_https_deferred_start();
     *failures += test_listener_bind();
     *failures += test_replay_verify();

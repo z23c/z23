@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/network/src/mesh_tun_utun_routes.c", CAP_PRIVILEGE,
+    "Reads the Darwin kernel routing table through sysctl.")
