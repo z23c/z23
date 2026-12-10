@@ -871,7 +871,7 @@ Z23_FLAG("ZCL_DISCARD_GATE_SCAN_GLOB", "env_build", "-", "-",
 Z23_FLAG("ZCL_DISTCC", "env_build", "0", "-",
           "Opt-in distributed C23 compilation in tools/zcc.c (disabled under ZCC_VERIFIED); first use tools/zcc.c:auto")
 Z23_FLAG("ZCL_DISTCC_SOCK", "env_build", "-", "-",
-          "Owner-private AF_UNIX socket path for local zcc distributed compile bridge; first use tools/zcc.c:auto")
+          "Owner-private AF_UNIX socket path override for local zcc distributed compile bridge (when unset, zcc auto-probes $ZCL_DATADIR/distcc.sock or $HOME/.zclassic-c23/distcc.sock); first use tools/zcc.c:auto")
 Z23_FLAG("ZCL_DISTCC_VERBOSE", "env_build", "0", "-",
           "Emit concise remote compile and local fallback lines in tools/zcc.c; first use tools/zcc.c:auto")
 Z23_FLAG("ZCL_DOC_CLAIMS_GATE_CPU", "env_build", "180", "-",

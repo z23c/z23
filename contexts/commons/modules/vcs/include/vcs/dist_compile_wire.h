@@ -117,8 +117,8 @@ struct vcs_dist_sched_est {
     uint64_t local_queue_ms;
     uint64_t remote_queue_ms;
     uint64_t rtt_ms;
-    uint64_t up_bps;
-    uint64_t down_bps;
+    uint64_t up_bps;    /* bytes per second (B/s) */
+    uint64_t down_bps;  /* bytes per second (B/s) */
     uint64_t verify_ms;
     bool peer_quarantined;
 };

@@ -245,9 +245,10 @@ static bool distcc_ipc_count_handler(const struct vcs_dist_wire_req *req,
     return false;
 }
 
-static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
-                          const char *sock_path, bool verified,
-                          const char *src_path, const char *out_path)
+static int distcc_run_zcc_env(const char *zcc_bin, const char *cache_dir,
+                              const char *sock_path, const char *datadir,
+                              const char *home_dir, bool verified,
+                              const char *src_path, const char *out_path)
 {
     pid_t pid = fork();
     if (pid < 0)
@@ -255,7 +256,16 @@ static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
     if (pid == 0) {
         (void)setenv("ZCC_DIR", cache_dir, 1);
         (void)setenv("ZCL_DISTCC", "1", 1);
-        (void)setenv("ZCL_DISTCC_SOCK", sock_path, 1);
+        if (sock_path)
+            (void)setenv("ZCL_DISTCC_SOCK", sock_path, 1);
+        else
+            (void)unsetenv("ZCL_DISTCC_SOCK");
+        if (datadir)
+            (void)setenv("ZCL_DATADIR", datadir, 1);
+        else
+            (void)unsetenv("ZCL_DATADIR");
+        if (home_dir)
+            (void)setenv("HOME", home_dir, 1);
         if (verified)
             (void)setenv("ZCC_VERIFIED", "1", 1);
         else
@@ -272,6 +282,14 @@ static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
             return -1;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
+                          const char *sock_path, bool verified,
+                          const char *src_path, const char *out_path)
+{
+    return distcc_run_zcc_env(zcc_bin, cache_dir, sock_path, NULL, NULL,
+                              verified, src_path, out_path);
 }
 
 static bool distcc_write_small_src(const char *path)
@@ -341,6 +359,81 @@ static int distcc_test_zcc_verified_guard(void)
     }
 _test_next:
     mesh_distcc_shutdown();
+    return failures;
+}
+
+static int distcc_test_zcc_auto_sock(void)
+{
+    int failures = 0;
+    const char *zcc_bin = "build/bin/zcc";
+    TEST("mesh_distcc zcc: auto-discovers ZCL_DATADIR/distcc.sock and rejects insecure mode") {
+        ASSERT(access(zcc_bin, X_OK) == 0);
+        char dir[96], dd[120], sock[140], src[140], c1[140], c2[140], c3[140];
+        char o1[140], o2[140], o3[140];
+        test_make_tmpdir(dir, sizeof(dir), "distcc", "auto_dd");
+        snprintf(dd, sizeof(dd), "%s/dd", dir);
+        ASSERT(mkdir(dd, 0700) == 0);
+        snprintf(sock, sizeof(sock), "%s/distcc.sock", dd);
+        snprintf(src, sizeof(src), "%s/u.c", dir);
+        snprintf(c1, sizeof(c1), "%s/c1", dir);
+        snprintf(c2, sizeof(c2), "%s/c2", dir);
+        snprintf(c3, sizeof(c3), "%s/c3", dir);
+        snprintf(o1, sizeof(o1), "%s/u1.o", dir);
+        snprintf(o2, sizeof(o2), "%s/u2.o", dir);
+        snprintf(o3, sizeof(o3), "%s/u3.o", dir);
+        ASSERT(distcc_write_small_src(src));
+
+        atomic_int hits = 0;
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_count_handler, &hits));
+        ASSERT_EQ(distcc_run_zcc_env(zcc_bin, c1, NULL, dd, dir, false, src, o1), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+
+        /* ZCC_VERIFIED=1 must still block auto-discovered distcc.sock. */
+        ASSERT_EQ(distcc_run_zcc_env(zcc_bin, c2, NULL, dd, dir, true, src, o2), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+
+        /* Group/world-accessible socket must be refused by auto-discovery. */
+        ASSERT(chmod(sock, 0644) == 0);
+        ASSERT_EQ(distcc_run_zcc_env(zcc_bin, c3, NULL, dd, dir, false, src, o3), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+
+        mesh_distcc_ipc_stop();
+        PASS();
+    }
+
+    TEST("mesh_distcc zcc: auto-discovers HOME/.zclassic-c23/distcc.sock and rejects symlinks") {
+        ASSERT(access(zcc_bin, X_OK) == 0);
+        char dir[96], home_dd[128], sock[144], real_s[144], src[140];
+        char c1[140], c2[140], o1[140], o2[140];
+        test_make_tmpdir(dir, sizeof(dir), "distcc", "auto_hm");
+        snprintf(home_dd, sizeof(home_dd), "%s/%s", dir, ".zclassic-c23");
+        ASSERT(mkdir(home_dd, 0700) == 0);
+        snprintf(sock, sizeof(sock), "%s/distcc.sock", home_dd);
+        snprintf(real_s, sizeof(real_s), "%s/real.sock", dir);
+        snprintf(src, sizeof(src), "%s/u.c", dir);
+        snprintf(c1, sizeof(c1), "%s/c1", dir);
+        snprintf(c2, sizeof(c2), "%s/c2", dir);
+        snprintf(o1, sizeof(o1), "%s/u1.o", dir);
+        snprintf(o2, sizeof(o2), "%s/u2.o", dir);
+        ASSERT(distcc_write_small_src(src));
+
+        atomic_int hits = 0;
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_count_handler, &hits));
+        ASSERT_EQ(distcc_run_zcc_env(zcc_bin, c1, NULL, NULL, dir, false, src, o1), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+        mesh_distcc_ipc_stop();
+
+        /* Symlink at distcc.sock must be refused by lstat check. */
+        ASSERT(mesh_distcc_ipc_start(real_s, distcc_ipc_count_handler, &hits));
+        ASSERT(symlink(real_s, sock) == 0);
+        ASSERT_EQ(distcc_run_zcc_env(zcc_bin, c2, NULL, NULL, dir, false, src, o2), 0);
+        ASSERT_EQ(atomic_load(&hits), 1);
+        (void)unlink(sock);
+        mesh_distcc_ipc_stop();
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_stop();
     return failures;
 }
 static bool distcc_ipc_big_resp_handler(const struct vcs_dist_wire_req *req,
@@ -434,6 +527,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_scheduler_and_quarantine();
 #if !defined(_WIN32)
     failures += distcc_test_zcc_verified_guard();
+    failures += distcc_test_zcc_auto_sock();
     failures += distcc_test_local_io_budget_and_stop();
 #endif
     failures += mesh_distcc_test_service_cases();

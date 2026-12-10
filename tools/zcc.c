@@ -6533,6 +6533,37 @@ static bool zcc_distcc_rpc(const char *sock_path, const char *flags,
     return ok;
 }
 
+static bool zcc_distcc_sock_private_ok(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+           st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+}
+
+static bool zcc_distcc_probe_dir(const char *base, const char *suffix,
+                                 char *out, size_t cap)
+{
+    if (!base || !base[0])
+        return false;
+    int n = snprintf(out, cap, "%s%s", base, suffix);
+    return n > 0 && (size_t)n < cap && zcc_distcc_sock_private_ok(out);
+}
+
+static const char *zcc_distcc_resolve_sock(char *buf, size_t cap)
+{
+    const char *explicit_sock = getenv("ZCL_DISTCC_SOCK");
+    if (explicit_sock && explicit_sock[0])
+        return explicit_sock;
+    const char *datadir = getenv("ZCL_DATADIR");
+    if (datadir && datadir[0]) {
+        return zcc_distcc_probe_dir(datadir, "/distcc.sock", buf, cap)
+               ? buf : NULL;
+    }
+    return zcc_distcc_probe_dir(getenv("HOME"), "/.zclassic-c23/distcc.sock",
+                                buf, cap)
+           ? buf : NULL;
+}
+
 static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                                    const char *errfile)
 {
@@ -6540,8 +6571,12 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
     if (getenv("ZCC_VERIFIED") != NULL)
         return false;
     const char *en = getenv("ZCL_DISTCC");
-    const char *sock = getenv("ZCL_DISTCC_SOCK");
-    if (!en || strcmp(en, "1") != 0 || !sock || !sock[0])
+    if (!en || strcmp(en, "1") != 0)
+        return false;
+    struct sockaddr_un un_probe;
+    char sock_buf[sizeof(un_probe.sun_path)];
+    const char *sock = zcc_distcc_resolve_sock(sock_buf, sizeof(sock_buf));
+    if (!sock || !sock[0])
         return false;
     char flags[ZCC_DISTCC_MAX_FLAGS];
     size_t flags_len = 0;
