@@ -59,6 +59,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	mesh_terminal_hub_key \
 	mesh_terminal_hub_key_reparse \
 	mesh_terminal_worker \
+	mesh_tun_wintun \
 	mind_state \
 	mint_anchor_export_refusal \
 	mint_anchor_preflight_refusal \
@@ -474,6 +475,14 @@ ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_worker_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_worker_FLAGS := -DZCL_TESTING -DMESH_TERMINAL_WORKER_CLOSE_FAILURE_FIXTURE
 ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_worker_LIBS := -ladvapi32 -lbcrypt -lpsapi -lshell32
+
+ZCL_WINDOWS_ACCEPTANCE_mesh_tun_wintun_SOURCES := \
+	platform/modules/platform/tests/mesh_tun_wintun_windows_acceptance.c \
+	platform/adapters/outbound/network/src/mesh_tun_wintun.c \
+	platform/adapters/outbound/network/src/mesh_tun_device.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_mesh_tun_wintun_LIBS := -Wl,--wrap=__imp_LoadLibraryExW \
+	-Wl,--wrap=__imp_WaitForMultipleObjects -liphlpapi -lbcrypt
 
 ZCL_WINDOWS_ACCEPTANCE_mind_state_SOURCES := \
 	tests/harness/src/mind_state_windows_acceptance.c \

@@ -92,7 +92,7 @@ static void wintun_reset(void *self)
 
 static void wintun_close(void **self)
 {
-    if (*self) {
+    if (self && *self) {
         wintun_reset(*self);
         free(*self);
         *self = NULL;
@@ -136,6 +136,9 @@ static enum mesh_tun_status wintun_create(struct mesh_tun_wintun *device,
 
 static enum mesh_tun_status wintun_open(void **self, struct mesh_tun_error *error)
 {
+    if (!self)
+        return mesh_tun_fail(error, "open Wintun device (invalid output slot)",
+                             ERROR_INVALID_PARAMETER);
     if (*self)
         return mesh_tun_fail(error, "Wintun device already open", ERROR_ALREADY_EXISTS);
     struct mesh_tun_wintun *device = zcl_calloc(1, sizeof(*device), "Wintun device");
