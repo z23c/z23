@@ -18,6 +18,7 @@
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "net/noise_transport.h"
+#include "platform/host_admit.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "vcs/dist_compile_wire.h"
@@ -586,6 +587,91 @@ _test_next:
     return failures;
 }
 
+static int distcc_test_host_admit(struct distcc_loop_env *e, const char *dir)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    struct platform_host_admit_lease held;
+    platform_host_admit_lease_init(&held);
+    uint8_t *rbuf = NULL;
+    TEST("mesh_distcc worker: host_admit saturation returns HOST_BUSY on miss while still serving exact cache hits") {
+        uint8_t fp[32];
+        ASSERT(mesh_distcc_local_toolchain_fp(fp));
+        char admit_dir[320];
+        snprintf(admit_dir, sizeof(admit_dir), "%s/admit", dir);
+        mesh_distcc_test_set_admit_policy(admit_dir, 1u);
+
+        static const char k_fl[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+        static const char k_tu_cached[] = "int z23_admit_cached(void){return 11;}\n";
+        static const char k_tu_fresh[]  = "int z23_admit_fresh(void){return 22;}\n";
+
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memcpy(req.toolchain_fp, fp, 32);
+        req.flags_len = (uint32_t)strlen(k_fl);
+        req.flags_bytes = (const uint8_t *)k_fl;
+
+        /* Warm one entry in the worker cache while slot is free. */
+        req.preproc_len = (uint32_t)strlen(k_tu_cached);
+        req.preproc_bytes = (const uint8_t *)k_tu_cached;
+        uint8_t wire_c[512];
+        size_t wlen_c = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire_c, sizeof(wire_c), &wlen_c));
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 22, wire_c, wlen_c, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        free(rbuf); rbuf = NULL;
+
+        /* Hold the sole DISTCC_TU slot externally via platform_host_admit. */
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                               1u, 0, 0, false, &held));
+
+        /* Cached TU still succeeds at 0 ms despite slot saturation. */
+        ASSERT(distcc_send_wire_and_collect(e, 24, wire_c, wlen_c, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.elapsed_ms, (uint64_t)0);
+        free(rbuf); rbuf = NULL;
+
+        /* Uncached TU immediately returns HOST_BUSY without spawning. */
+        req.preproc_len = (uint32_t)strlen(k_tu_fresh);
+        req.preproc_bytes = (const uint8_t *)k_tu_fresh;
+        uint8_t wire_f[512];
+        size_t wlen_f = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire_f, sizeof(wire_f), &wlen_f));
+        ASSERT(distcc_send_wire_and_collect(e, 26, wire_f, wlen_f, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_HOST_BUSY);
+        free(rbuf); rbuf = NULL;
+
+        /* Releasing the slot lets the uncached TU compile and release cleanly. */
+        platform_host_admit_release(&held);
+        ASSERT(distcc_send_wire_and_collect(e, 28, wire_f, wlen_f, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        free(rbuf); rbuf = NULL;
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                               1u, 0, 0, false, &held));
+        platform_host_admit_release(&held);
+        mesh_distcc_test_set_admit_policy(NULL, 0u);
+        PASS();
+    }
+_test_next:
+    platform_host_admit_release(&held);
+    free(rbuf);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+#else
+    (void)e;
+    (void)dir;
+#endif
+    return failures;
+}
+
 static int distcc_test_cost_aware_ranking(void)
 {
     int failures = 0;
@@ -660,6 +746,7 @@ int mesh_distcc_test_service_cases(void)
     }
     failures += distcc_test_refusals(&env);
     failures += distcc_test_confined_parity(&env, dir);
+    failures += distcc_test_host_admit(&env, dir);
     distcc_loop_close(&env);
     return failures;
 }

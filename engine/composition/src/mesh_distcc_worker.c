@@ -7,6 +7,7 @@
 
 #include "base/safe_alloc.h"
 #include "platform/clock.h"
+#include "platform/host_admit.h"
 #include "platform/os_proc.h"
 #include "platform/temp_directory.h"
 #include "util/spawn.h"
@@ -51,6 +52,10 @@ static uint64_t g_cache_misses = 0;
 
 #ifdef ZCL_TESTING
 static char g_verifier_override[4096];
+#if !defined(_WIN32)
+static char g_admit_dir_override[4096];
+static uint32_t g_admit_max_slots_override = 0;
+#endif
 #endif
 
 static void mdw_once_init(void)
@@ -480,34 +485,50 @@ static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
     return ok;
 }
 
-static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
-                             uint8_t **wire_out, size_t *wire_len_out)
+#define MDW_ADMIT_EST_MEM_BYTES     (INT64_C(256) << 20)
+#define MDW_ADMIT_RESERVE_MEM_BYTES (INT64_C(512) << 20)
+
+/* Acquire one non-blocking PLATFORM_HOST_ADMIT_DISTCC_TU slot before spawning
+ * a confined compiler. Returns false when unified host compute admission is
+ * saturated or memory-constrained so the caller replies HOST_BUSY immediately. */
+static bool mdw_try_acquire_host_slot(struct platform_host_admit_lease *lease)
 {
-    if (req->preproc_len == 0)
-        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
-                                              (const uint8_t *)"empty input",
-                                              11u, wire_out, wire_len_out);
-    uint8_t cache_key[32];
-    bool have_key = mdw_compute_cache_key(req, cache_key);
-    if (have_key && mdw_cache_lookup(cache_key, wire_out, wire_len_out))
+    platform_host_admit_lease_init(lease);
+    char admit_dir[4096];
+    admit_dir[0] = '\0';
+    uint32_t max_slots = MESH_DISTCC_MAX_INFLIGHT;
+    bool explicit_override = false;
+#ifdef ZCL_TESTING
+    zcl_mutex_lock(&g_worker_mu);
+    if (g_admit_dir_override[0] != '\0') {
+        snprintf(admit_dir, sizeof(admit_dir), "%s", g_admit_dir_override);
+        explicit_override = true;
+    }
+    if (g_admit_max_slots_override > 0u)
+        max_slots = g_admit_max_slots_override;
+    zcl_mutex_unlock(&g_worker_mu);
+#endif
+    if (!explicit_override &&
+        !platform_host_admit_default_dir(admit_dir, sizeof(admit_dir))) {
+        /* Intentional fallback for HOME-less/read-only containers: rely on
+         * the in-process g_inflight < MESH_DISTCC_MAX_INFLIGHT cap. */
         return true;
-    char verifier[4096];
-    if (!mdw_find_verifier(verifier))
-        return mesh_distcc_encode_status_resp(
-            VCS_DIST_STATUS_CONFINEMENT_FAILED, -1, 0,
-            (const uint8_t *)"verifier unavailable", 20u,
-            wire_out, wire_len_out);
+    }
+    return platform_host_admit_try_acquire(admit_dir,
+                                           PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                           max_slots,
+                                           MDW_ADMIT_EST_MEM_BYTES,
+                                           MDW_ADMIT_RESERVE_MEM_BYTES,
+                                           false, lease);
+}
 
-    char work_dir[PLATFORM_TEMP_PATH_MAX];
-    char in_dir[640], out_dir[640], unit_i[768], flags_f[768], unit_o[768];
-    char err_f[768];
-    if (!mdw_prepare_work(req, work_dir, in_dir, out_dir,
-                          unit_i, flags_f, unit_o, err_f))
-        return mesh_distcc_encode_status_resp(
-            VCS_DIST_STATUS_INTERNAL_ERROR, -1, 0,
-            (const uint8_t *)"workdir prepare failed", 22u,
-            wire_out, wire_len_out);
-
+static bool mdw_run_spawn(const char *verifier, const char *unit_i,
+                          const char *flags_f, const char *unit_o,
+                          const char *err_f, bool have_key,
+                          const uint8_t cache_key[32],
+                          struct platform_host_admit_lease *lease,
+                          uint8_t **wire_out, size_t *wire_len_out)
+{
     char arg_in[800], arg_fl[800], arg_out[800], arg_err[800];
     snprintf(arg_in, sizeof(arg_in), "--zbuild-tu-input=%s", unit_i);
     snprintf(arg_fl, sizeof(arg_fl), "--zbuild-tu-flags=%s", flags_f);
@@ -520,8 +541,7 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
 
     char *diag = zcl_calloc(1, 32768u, "mesh_distcc_diag");
     if (!diag) {
-        mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o,
-                         err_f);
+        platform_host_admit_release(lease);
         return false;
     }
     struct zcl_spawn_binary_observation obs;
@@ -529,6 +549,7 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
     int64_t t0 = clock_now_monotonic_ns();
     struct zcl_result res = zcl_spawn_capture_binary_merged(
         argv, diag, 32767u, MESH_DISTCC_COMPILE_TIMEOUT_MS, &obs);
+    platform_host_admit_release(lease);
     int64_t dt_ns = clock_now_monotonic_ns() - t0;
     uint64_t elapsed_ms = dt_ns > 0 ? (uint64_t)(dt_ns / INT64_C(1000000)) : 0;
     diag[obs.output_len < 32767u ? obs.output_len : 32767u] = '\0';
@@ -547,6 +568,49 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
                                             wire_out, wire_len_out);
     }
     free(diag);
+    return ok;
+}
+
+static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
+                             uint8_t **wire_out, size_t *wire_len_out)
+{
+    if (req->preproc_len == 0)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
+                                              (const uint8_t *)"empty input",
+                                              11u, wire_out, wire_len_out);
+    uint8_t cache_key[32];
+    bool have_key = mdw_compute_cache_key(req, cache_key);
+    if (have_key && mdw_cache_lookup(cache_key, wire_out, wire_len_out))
+        return true;
+    char verifier[4096];
+    if (!mdw_find_verifier(verifier))
+        return mesh_distcc_encode_status_resp(
+            VCS_DIST_STATUS_CONFINEMENT_FAILED, -1, 0,
+            (const uint8_t *)"verifier unavailable", 20u,
+            wire_out, wire_len_out);
+
+    struct platform_host_admit_lease lease;
+    if (!mdw_try_acquire_host_slot(&lease))
+        return mesh_distcc_encode_status_resp(
+            VCS_DIST_STATUS_HOST_BUSY, -1, 0,
+            (const uint8_t *)"host_admit_busy", 15u,
+            wire_out, wire_len_out);
+
+    char work_dir[PLATFORM_TEMP_PATH_MAX];
+    char in_dir[640], out_dir[640], unit_i[768], flags_f[768], unit_o[768];
+    char err_f[768];
+    if (!mdw_prepare_work(req, work_dir, in_dir, out_dir,
+                          unit_i, flags_f, unit_o, err_f)) {
+        platform_host_admit_release(&lease);
+        return mesh_distcc_encode_status_resp(
+            VCS_DIST_STATUS_INTERNAL_ERROR, -1, 0,
+            (const uint8_t *)"workdir prepare failed", 22u,
+            wire_out, wire_len_out);
+    }
+
+    bool ok = mdw_run_spawn(verifier, unit_i, flags_f, unit_o, err_f,
+                            have_key, cache_key, &lease, wire_out,
+                            wire_len_out);
     mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o, err_f);
     return ok;
 }
@@ -668,6 +732,10 @@ void mesh_distcc_worker_shutdown(void)
     mesh_distcc_worker_init();
     zcl_mutex_lock(&g_worker_mu);
     mdw_cache_clear_locked();
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    g_admit_dir_override[0] = '\0';
+    g_admit_max_slots_override = 0;
+#endif
     zcl_mutex_unlock(&g_worker_mu);
 }
 
@@ -682,5 +750,24 @@ void mesh_distcc_test_set_verifier_path(const char *path)
         g_verifier_override[0] = '\0';
     mdw_cache_clear_locked();
     zcl_mutex_unlock(&g_worker_mu);
+}
+
+void mesh_distcc_test_set_admit_policy(const char *admit_dir,
+                                       uint32_t max_slots)
+{
+#if !defined(_WIN32)
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    if (admit_dir)
+        snprintf(g_admit_dir_override, sizeof(g_admit_dir_override), "%s",
+                 admit_dir);
+    else
+        g_admit_dir_override[0] = '\0';
+    g_admit_max_slots_override = max_slots;
+    zcl_mutex_unlock(&g_worker_mu);
+#else
+    (void)admit_dir;
+    (void)max_slots;
+#endif
 }
 #endif
