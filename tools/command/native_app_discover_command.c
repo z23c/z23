@@ -87,10 +87,61 @@ static bool adc_row_repeat(const struct zcl_app_offer_row *rows, size_t i)
     return false;
 }
 
+#define ADC_SEEDERS_CAP 32u
+
+static bool adc_same_carrier(const struct zcl_app_offer *a,
+                             const struct zcl_app_offer *b)
+{
+    return a->size == b->size && !strcmp(a->carrier, b->carrier) &&
+           !strcmp(a->sha256, b->sha256);
+}
+
+static size_t adc_count_seeders(const struct zcl_app_offer_row *rows,
+                                size_t count,
+                                const struct zcl_app_offer_row *target)
+{
+    char seen[ADC_SEEDERS_CAP][72];
+    size_t n = 0;
+    for (size_t i = 0; i < count && n < ADC_SEEDERS_CAP; i++) {
+        if (!adc_same_carrier(&target->offer, &rows[i].offer))
+            continue;
+        char cbuf[72];
+        const char *sel = zcl_app_offer_peer_selector(&rows[i], cbuf);
+        if (!sel || !sel[0])
+            continue;
+        bool dup = false;
+        for (size_t j = 0; j < n; j++) {
+            if (!strcmp(seen[j], sel)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            (void)snprintf(seen[n++], sizeof(seen[0]), "%s", sel);
+    }
+    return n;
+}
+
+static const char *adc_offer_transport(const struct zcl_app_offer_row *row)
+{
+    return (row->has_v2 && !strcmp(row->offer_v2.route.transport, "tcp"))
+        ? "tcp" : "tor";
+}
+
+static bool adc_offer_swarm_json(struct json_value *item,
+                                 const struct zcl_app_offer_row *row,
+                                 size_t seeder_count)
+{
+    return json_push_kv_str(item, "transport", adc_offer_transport(row)) &&
+        json_push_kv_int(item, "seeder_count", (int64_t)seeder_count) &&
+        json_push_kv_int(item, "carrier_bytes", (int64_t)row->offer.size);
+}
+
 /* One offer as a structured object, the machine-readable twin of its line
  * beside it, so cross-device clients never parse the display text. */
 static bool adc_offer_json(struct json_value *item,
                            const struct zcl_app_offer_row *row,
+                           size_t seeder_count,
                            int64_t now, const char *source)
 {
     char shortfp[20];
@@ -102,6 +153,7 @@ static bool adc_offer_json(struct json_value *item,
         json_push_kv_str(item, "publisher", row->offer.publisher) &&
         json_push_kv_str(item, "package_root", row->offer.root) &&
         json_push_kv_str(item, "offer_id", row->post_id) &&
+        adc_offer_swarm_json(item, row, seeder_count) &&
         json_push_kv_int(item, "created_at", row->created_at) &&
         json_push_kv_int(item, "age_s", age_s) &&
         json_push_kv_str(item, "source", source);
@@ -136,9 +188,10 @@ static bool adc_lines(struct zcl_command_reply *reply,
         struct json_value offer;
         json_init(&offer);
         json_set_object(&offer);
+        size_t seeders = adc_count_seeders(rows, count, &rows[i]);
         bool ok = n > 0 && (size_t)n < sizeof(line) &&
             json_push_back(&lines, &item) &&
-            adc_offer_json(&offer, &rows[i], now, source) &&
+            adc_offer_json(&offer, &rows[i], seeders, now, source) &&
             json_push_back(&offers, &offer);
         json_free(&item);
         json_free(&offer);

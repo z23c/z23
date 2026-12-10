@@ -5730,6 +5730,10 @@ static bool tag_discover_job(void *context, const struct app_network_job_args *a
         memset(row, 0, sizeof(*row));
         (void)snprintf(row->offer.name, sizeof(row->offer.name), "rem/game");
         (void)snprintf(row->offer.root, sizeof(row->offer.root), "%s", TAG_CARRIER);
+        (void)snprintf(row->offer.carrier, sizeof(row->offer.carrier), "%s", TAG_CARRIER);
+        (void)snprintf(row->offer.sha256, sizeof(row->offer.sha256), "%s", TAG_CARRIER);
+        (void)snprintf(row->offer.onion, sizeof(row->offer.onion), "%s", TAG_ONION);
+        row->offer.size = 4096;
         (void)snprintf(row->offer.publisher, sizeof(row->offer.publisher),
                        "%s", TAG_DISCOVER_PUB);
         (void)snprintf(row->post_id, sizeof(row->post_id),
@@ -5738,6 +5742,8 @@ static bool tag_discover_job(void *context, const struct app_network_job_args *a
         result->rows[1] = *row;
         (void)snprintf(result->rows[1].post_id, sizeof(result->rows[1].post_id),
                        "1111111111111111111111111111111111111111111111111111111111111111");
+        (void)snprintf(result->rows[1].offer.onion, sizeof(result->rows[1].offer.onion),
+                       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:8033");
         result->rows[2] = *row;
         result->count = 3;
         result->error = APP_NETWORK_OK;
@@ -5832,6 +5838,16 @@ static bool tag_discover_offer_fields(const struct json_value *offer,
 
 /* One structured offer: every field well formed, with a live age in
  * seconds (never a negative clock skew). */
+static bool tag_discover_offer_swarm_ok(const struct json_value *offer)
+{
+    const struct json_value *seeders = json_get(offer, "seeder_count");
+    const struct json_value *bytes = json_get(offer, "carrier_bytes");
+    const char *tr = json_get_str(json_get(offer, "transport"));
+    return tr && !strcmp(tr, "tor") &&
+        seeders && seeders->type == JSON_INT && json_get_int(seeders) == 2 &&
+        bytes && bytes->type == JSON_INT && json_get_int(bytes) == 4096;
+}
+
 static bool tag_discover_offer_ok(const struct json_value *offers,
                                   size_t index, const char *id)
 {
@@ -5842,6 +5858,7 @@ static bool tag_discover_offer_ok(const struct json_value *offers,
     return offer && offer->type == JSON_OBJ &&
         created && created->type == JSON_INT &&
         json_get_int(created) > 0 && age_s >= 90 && age_s <= 120 &&
+        tag_discover_offer_swarm_ok(offer) &&
         tag_discover_offer_fields(offer, id);
 }
 
