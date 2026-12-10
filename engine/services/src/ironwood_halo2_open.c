@@ -1,13 +1,16 @@
 /* purpose: Pure C23 Vesta basis cache, Halo2 transcript writer, and 5-set multiopen + IPA prover. */
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "ironwood_halo2_open.h"
+#include "ironwood_field_accel.h"
 #include "ironwood_ntt.h"
+#include "ironwood_parallel.h"
 #include "services/ironwood_resident_params.h"
 #include "base/serialize_le.h"
 #include "crypto/blake2b.h"
 #include "crypto/random_secret.h"
 #include "util/safe_alloc.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,14 +18,32 @@ static pthread_once_t g_basis_once = PTHREAD_ONCE_INIT;
 static struct ironwood_halo2_basis g_basis;
 static bool g_basis_ok = false;
 
+static void init_basis_worker(void *arg, size_t lo, size_t hi, unsigned tid)
+{
+    (void)tid;
+    atomic_bool *ok = arg;
+    for (size_t i = lo; i < hi; ++i) {
+        if (!vesta_point_decode(ironwood_resident_basis.generators[i], &g_basis.g[i]).ok) {
+            atomic_store_explicit(ok, false, memory_order_relaxed);
+            return;
+        }
+        vesta_affine_to_m(&g_basis.g_m[i], &g_basis.g[i]);
+    }
+}
+
 static void init_basis_once(void)
 {
-    bool ok = true;
-    for (size_t i = 0; ok && i < IRONWOOD_HALO2_DOMAIN_N; ++i)
-        ok = vesta_point_decode(ironwood_resident_basis.generators[i], &g_basis.g[i]).ok;
-    if (ok) ok = vesta_point_decode(ironwood_resident_basis.u, &g_basis.u).ok;
-    if (ok) ok = vesta_point_decode(ironwood_resident_basis.w, &g_basis.w).ok;
-    g_basis_ok = ok;
+    iw_accel_init();
+    atomic_bool ok = true;
+    ironwood_parallel_for(IRONWOOD_HALO2_DOMAIN_N, 64u, init_basis_worker, &ok);
+    bool all_ok = atomic_load_explicit(&ok, memory_order_relaxed);
+    if (all_ok) all_ok = vesta_point_decode(ironwood_resident_basis.u, &g_basis.u).ok;
+    if (all_ok) all_ok = vesta_point_decode(ironwood_resident_basis.w, &g_basis.w).ok;
+    if (all_ok) {
+        vesta_affine_to_m(&g_basis.u_m, &g_basis.u);
+        vesta_affine_to_m(&g_basis.w_m, &g_basis.w);
+    }
+    g_basis_ok = all_ok;
 }
 
 struct zcl_result ironwood_halo2_basis_get(const struct ironwood_halo2_basis **out)
@@ -66,22 +87,41 @@ struct zcl_result ironwood_halo2_rng_fp(struct ironwood_halo2_rng *rng, struct p
     return r.ok ? pallas_fp_read(out, scalar) : r;
 }
 
-static struct zcl_result encode_point_pair(const struct vesta_point *pt,
-                                           uint8_t out_wire[32],
-                                           uint8_t out_affine[64])
+struct zcl_result ironwood_halo2_msm_basis(const struct pallas_fp poly[IRONWOOD_HALO2_DOMAIN_N],
+                                           bool parallel,
+                                           struct vesta_point_m *base_out)
 {
-    struct vesta_affine aff;
-    struct zcl_result r = vesta_point_to_affine(pt, &aff);
+    if (!poly || !base_out) return ZCL_ERR(-1, "Missing Halo2 MSM argument");
+    const struct ironwood_halo2_basis *basis = NULL;
+    struct zcl_result r = ironwood_halo2_basis_get(&basis);
     if (!r.ok) return r;
-    r = vesta_point_encode(pt, out_wire);
+    return vesta_msm_pippenger_m(basis->g_m, poly, IRONWOOD_HALO2_DOMAIN_N, parallel, base_out);
+}
+
+struct zcl_result ironwood_halo2_blind_nonidentity(const struct vesta_point_m *base_pt,
+                                                   struct ironwood_halo2_rng *rng,
+                                                   struct pallas_fp *blind_out,
+                                                   uint8_t out_wire[32],
+                                                   uint8_t out_affine[64])
+{
+    if (!base_pt || !rng || !blind_out || !out_wire || !out_affine)
+        return ZCL_ERR(-1, "Missing nonidentity blind argument");
+    const struct ironwood_halo2_basis *basis = NULL;
+    struct zcl_result r = ironwood_halo2_basis_get(&basis);
     if (!r.ok) return r;
-    if (aff.infinity) {
-        memset(out_affine, 0, 64);
-    } else {
-        pallas_fq_write(out_affine, &aff.x);
-        pallas_fq_write(out_affine + 32, &aff.y);
+    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+        struct pallas_fp blind = {0};
+        r = ironwood_halo2_rng_fp(rng, &blind);
+        if (!r.ok) return r;
+        struct vesta_point_m b_pt, acc;
+        vesta_point_m_mul_wnaf(&b_pt, &basis->w_m, &blind);
+        vesta_point_m_add(&acc, base_pt, &b_pt);
+        if (!vesta_point_m_is_identity(&acc)) {
+            *blind_out = blind;
+            return vesta_point_m_encode_pair(&acc, out_wire, out_affine);
+        }
     }
-    return ZCL_OK;
+    return ZCL_ERR(-1, "Unable to blind Vesta commitment away from identity");
 }
 
 struct zcl_result ironwood_halo2_commit_coeff(const struct pallas_fp poly[IRONWOOD_HALO2_DOMAIN_N],
@@ -94,16 +134,15 @@ struct zcl_result ironwood_halo2_commit_coeff(const struct pallas_fp poly[IRONWO
     const struct ironwood_halo2_basis *basis = NULL;
     struct zcl_result r = ironwood_halo2_basis_get(&basis);
     if (!r.ok) return r;
-    struct vesta_point acc;
-    r = vesta_msm_pippenger(basis->g, poly, IRONWOOD_HALO2_DOMAIN_N, &acc);
+    struct vesta_point_m acc;
+    r = vesta_msm_pippenger_m(basis->g_m, poly, IRONWOOD_HALO2_DOMAIN_N, true, &acc);
     if (!r.ok) return r;
     if (blind && !pallas_fp_is_zero(blind)) {
-        struct vesta_point w_pt, b_pt;
-        vesta_point_from_affine(&w_pt, &basis->w);
-        vesta_point_mul(&b_pt, &w_pt, blind);
-        vesta_point_add(&acc, &acc, &b_pt);
+        struct vesta_point_m b_pt;
+        vesta_point_m_mul_wnaf(&b_pt, &basis->w_m, blind);
+        vesta_point_m_add(&acc, &acc, &b_pt);
     }
-    return encode_point_pair(&acc, out_wire, out_affine);
+    return vesta_point_m_encode_pair(&acc, out_wire, out_affine);
 }
 
 struct zcl_result ironwood_halo2_commit_nonidentity(
@@ -115,26 +154,10 @@ struct zcl_result ironwood_halo2_commit_nonidentity(
 {
     if (!poly || !rng || !blind_out || !out_wire || !out_affine)
         return ZCL_ERR(-1, "Missing nonidentity commitment argument");
-    const struct ironwood_halo2_basis *basis = NULL;
-    struct zcl_result r = ironwood_halo2_basis_get(&basis);
+    struct vesta_point_m base_pt;
+    struct zcl_result r = ironwood_halo2_msm_basis(poly, true, &base_pt);
     if (!r.ok) return r;
-    struct vesta_point base_pt, w_pt;
-    r = vesta_msm_pippenger(basis->g, poly, IRONWOOD_HALO2_DOMAIN_N, &base_pt);
-    if (!r.ok) return r;
-    vesta_point_from_affine(&w_pt, &basis->w);
-    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
-        struct pallas_fp blind = {0};
-        r = ironwood_halo2_rng_fp(rng, &blind);
-        if (!r.ok) return r;
-        struct vesta_point b_pt, acc;
-        vesta_point_mul(&b_pt, &w_pt, &blind);
-        vesta_point_add(&acc, &base_pt, &b_pt);
-        if (!vesta_point_is_identity(&acc)) {
-            *blind_out = blind;
-            return encode_point_pair(&acc, out_wire, out_affine);
-        }
-    }
-    return ZCL_ERR(-1, "Unable to blind Vesta commitment away from identity");
+    return ironwood_halo2_blind_nonidentity(&base_pt, rng, blind_out, out_wire, out_affine);
 }
 
 struct zcl_result ironwood_halo2_write_point(struct ironwood_halo2_transcript *t,
@@ -179,10 +202,15 @@ struct zcl_result ironwood_halo2_squeeze_scalar(struct ironwood_halo2_transcript
 static void poly_scale_add(struct pallas_fp *acc, const struct pallas_fp *add,
                            const struct pallas_fp *scale, size_t n)
 {
+    iw_accel_init();
+    struct pallas_fp scale_m;
+    iw_fp_to_mont(&scale_m, scale);
     for (size_t i = 0; i < n; ++i) {
-        struct pallas_fp t;
-        pallas_fp_mul(&t, &acc[i], scale);
-        pallas_fp_add(&acc[i], &t, &add[i]);
+        struct pallas_fp am, tm, dm;
+        iw_fp_to_mont(&am, &acc[i]);
+        iw_fp_m_mul(&tm, &am, &scale_m);
+        iw_fp_from_mont(&dm, &tm);
+        iw_fp_m_add(&acc[i], &dm, &add[i]);
     }
 }
 
@@ -225,50 +253,58 @@ static struct zcl_result build_q_prime(
 static struct pallas_fp inner_product_fp(const struct pallas_fp *a,
                                          const struct pallas_fp *b, size_t n)
 {
-    struct pallas_fp sum = {{0, 0, 0, 0}};
+    iw_accel_init();
+    struct pallas_fp sum_m = {{0, 0, 0, 0}}, out;
     for (size_t i = 0; i < n; ++i) {
-        struct pallas_fp prod;
-        pallas_fp_mul(&prod, &a[i], &b[i]);
-        pallas_fp_add(&sum, &sum, &prod);
+        struct pallas_fp am, bm, pm;
+        iw_fp_to_mont(&am, &a[i]);
+        iw_fp_to_mont(&bm, &b[i]);
+        iw_fp_m_mul(&pm, &am, &bm);
+        iw_fp_m_add(&sum_m, &sum_m, &pm);
     }
-    return sum;
+    iw_fp_from_mont(&out, &sum_m);
+    return out;
 }
 
-/* Batch-invert Jacobian Z coordinates over Fq to normalize `n` Vesta points cleanly. */
-static struct zcl_result batch_to_affine(const struct vesta_point *pts,
-                                         struct vesta_affine *out, size_t n)
+/* Batch-invert Jacobian Z coordinates over Fq in Montgomery form. */
+static struct zcl_result batch_to_affine_m(const struct vesta_point_m *pts,
+                                           struct vesta_affine_m *out, size_t n)
 {
+    static const struct pallas_fq fq_one_m = {{
+        UINT64_C(0x5b2b3e9cfffffffd), UINT64_C(0x992c350be3420567),
+        UINT64_C(0xffffffffffffffff), UINT64_C(0x3fffffffffffffff)
+    }};
     struct pallas_fq *prefix = zcl_calloc(n, sizeof *prefix, "vesta batch prefix");
     if (!prefix) return ZCL_ERR(-1, "Out of memory in Vesta batch normalize");
-    struct pallas_fq acc = {{1, 0, 0, 0}};
+    struct pallas_fq acc = fq_one_m;
     for (size_t i = 0; i < n; ++i) {
         prefix[i] = acc;
-        if (!pallas_fq_is_zero(&pts[i].z)) pallas_fq_mul(&acc, &acc, &pts[i].z);
+        if (!iw_fq_is_zero_fast(&pts[i].z)) iw_fq_m_mul(&acc, &acc, &pts[i].z);
     }
     struct pallas_fq inv_all;
-    struct zcl_result inv_r = pallas_fq_invert(&inv_all, &acc);
+    struct zcl_result inv_r = iw_fq_m_invert(&inv_all, &acc);
     if (!inv_r.ok) { free(prefix); return inv_r; }
     for (size_t i = n; i > 0; --i) {
         size_t idx = i - 1;
-        if (pallas_fq_is_zero(&pts[idx].z)) {
+        if (iw_fq_is_zero_fast(&pts[idx].z)) {
             memset(&out[idx], 0, sizeof out[idx]);
             out[idx].infinity = true;
             continue;
         }
         struct pallas_fq zi, zi2, zi3;
-        pallas_fq_mul(&zi, &inv_all, &prefix[idx]);
-        pallas_fq_mul(&inv_all, &inv_all, &pts[idx].z);
-        pallas_fq_mul(&zi2, &zi, &zi);
-        pallas_fq_mul(&zi3, &zi2, &zi);
-        pallas_fq_mul(&out[idx].x, &pts[idx].x, &zi2);
-        pallas_fq_mul(&out[idx].y, &pts[idx].y, &zi3);
+        iw_fq_m_mul(&zi, &inv_all, &prefix[idx]);
+        iw_fq_m_mul(&inv_all, &inv_all, &pts[idx].z);
+        iw_fq_m_mul(&zi2, &zi, &zi);
+        iw_fq_m_mul(&zi3, &zi2, &zi);
+        iw_fq_m_mul(&out[idx].x, &pts[idx].x, &zi2);
+        iw_fq_m_mul(&out[idx].y, &pts[idx].y, &zi3);
         out[idx].infinity = false;
     }
     free(prefix);
     return ZCL_OK;
 }
 
-static struct zcl_result commit_ipa_cross(const struct vesta_affine *g_half,
+static struct zcl_result commit_ipa_cross(const struct vesta_affine_m *g_half,
                                           const struct pallas_fp *p_half,
                                           const struct pallas_fp *b_half,
                                           size_t half,
@@ -278,51 +314,70 @@ static struct zcl_result commit_ipa_cross(const struct vesta_affine *g_half,
                                           struct pallas_fp *rand_out,
                                           uint8_t wire[32], uint8_t aff[64])
 {
-    struct vesta_point msm_pt, u_pt, w_pt, u_term, base;
-    struct zcl_result r = vesta_msm_pippenger(g_half, p_half, half, &msm_pt);
+    struct vesta_point_m msm_pt, u_term, base;
+    struct zcl_result r = vesta_msm_pippenger_m(g_half, p_half, half, true, &msm_pt);
     if (!r.ok) return r;
     struct pallas_fp ip = inner_product_fp(p_half, b_half, half);
     struct pallas_fp uz;
     pallas_fp_mul(&uz, &ip, z);
-    vesta_point_from_affine(&u_pt, &basis->u);
-    vesta_point_mul(&u_term, &u_pt, &uz);
-    vesta_point_add(&base, &msm_pt, &u_term);
-    vesta_point_from_affine(&w_pt, &basis->w);
-    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
-        struct pallas_fp rnd;
-        r = ironwood_halo2_rng_fp(rng, &rnd);
-        if (!r.ok) return r;
-        struct vesta_point w_term, pt;
-        vesta_point_mul(&w_term, &w_pt, &rnd);
-        vesta_point_add(&pt, &base, &w_term);
-        if (!vesta_point_is_identity(&pt)) {
-            *rand_out = rnd;
-            return encode_point_pair(&pt, wire, aff);
-        }
+    vesta_point_m_mul_wnaf(&u_term, &basis->u_m, &uz);
+    vesta_point_m_add(&base, &msm_pt, &u_term);
+    return ironwood_halo2_blind_nonidentity(&base, rng, rand_out, wire, aff);
+}
+
+struct ipa_collapse_ctx {
+    struct pallas_fp *p_prime;
+    struct pallas_fp *b;
+    const struct vesta_affine_m *g_prime;
+    struct vesta_point_m *g_tmp;
+    size_t half;
+    struct pallas_fp u_j;
+    struct pallas_fp u_j_m;
+    struct pallas_fp u_j_inv_m;
+};
+
+static void ipa_collapse_worker(void *arg, size_t lo, size_t hi, unsigned tid)
+{
+    (void)tid;
+    struct ipa_collapse_ctx *ctx = arg;
+    for (size_t i = lo; i < hi; ++i) {
+        struct pallas_fp pm, tm, dm;
+        iw_fp_to_mont(&pm, &ctx->p_prime[i + ctx->half]);
+        iw_fp_m_mul(&tm, &pm, &ctx->u_j_inv_m);
+        iw_fp_from_mont(&dm, &tm);
+        iw_fp_m_add(&ctx->p_prime[i], &ctx->p_prime[i], &dm);
+
+        iw_fp_to_mont(&pm, &ctx->b[i + ctx->half]);
+        iw_fp_m_mul(&tm, &pm, &ctx->u_j_m);
+        iw_fp_from_mont(&dm, &tm);
+        iw_fp_m_add(&ctx->b[i], &ctx->b[i], &dm);
+
+        struct vesta_point_m scaled;
+        vesta_point_m_mul_wnaf(&scaled, &ctx->g_prime[i + ctx->half], &ctx->u_j);
+        vesta_point_m_add_mixed(&ctx->g_tmp[i], &scaled, &ctx->g_prime[i]);
     }
-    return ZCL_ERR(-1, "Unable to blind IPA cross commitment");
 }
 
 static struct zcl_result ipa_collapse_round(struct pallas_fp *p_prime,
                                             struct pallas_fp *b,
-                                            struct vesta_affine *g_prime,
-                                            struct vesta_point *g_tmp,
+                                            struct vesta_affine_m *g_prime,
+                                            struct vesta_point_m *g_tmp,
                                             size_t half,
                                             const struct pallas_fp *u_j,
                                             const struct pallas_fp *u_j_inv)
 {
-    for (size_t i = 0; i < half; ++i) {
-        struct pallas_fp t;
-        pallas_fp_mul(&t, &p_prime[i + half], u_j_inv);
-        pallas_fp_add(&p_prime[i], &p_prime[i], &t);
-        pallas_fp_mul(&t, &b[i + half], u_j);
-        pallas_fp_add(&b[i], &b[i], &t);
-        struct vesta_point hi, scaled;
-        vesta_point_from_affine(&hi, &g_prime[i + half]);
-        vesta_point_mul(&scaled, &hi, u_j);
-        vesta_point_add_mixed(&g_tmp[i], &scaled, &g_prime[i]);
+    struct ipa_collapse_ctx ctx = {
+        .p_prime = p_prime, .b = b, .g_prime = g_prime, .g_tmp = g_tmp,
+        .half = half, .u_j = *u_j
+    };
+    iw_fp_to_mont(&ctx.u_j_m, u_j);
+    iw_fp_to_mont(&ctx.u_j_inv_m, u_j_inv);
+    if (half >= 16u) {
+        ironwood_parallel_for(half, 16u, ipa_collapse_worker, &ctx);
+    } else {
+        ipa_collapse_worker(&ctx, 0u, half, 0u);
     }
-    return batch_to_affine(g_tmp, g_prime, half);
+    return batch_to_affine_m(g_tmp, g_prime, half);
 }
 
 static struct zcl_result ipa_rounds_prove(struct ironwood_halo2_transcript *t,
@@ -331,8 +386,8 @@ static struct zcl_result ipa_rounds_prove(struct ironwood_halo2_transcript *t,
                                           const struct ironwood_halo2_basis *basis,
                                           struct pallas_fp *p_prime,
                                           struct pallas_fp *b,
-                                          struct vesta_affine *g_prime,
-                                          struct vesta_point *g_tmp,
+                                          struct vesta_affine_m *g_prime,
+                                          struct vesta_point_m *g_tmp,
                                           const struct pallas_fp *z,
                                           struct pallas_fp *f)
 {
@@ -383,16 +438,18 @@ static void ipa_prepare_vectors(const struct pallas_fp *s_poly, const struct pal
                                 struct pallas_fp *p_prime, struct pallas_fp *b,
                                 struct pallas_fp *f)
 {
-    struct pallas_fp v, cur = {{1, 0, 0, 0}};
+    struct pallas_fp v, x3_m, cur_m, one = {{1, 0, 0, 0}};
     memcpy(p_prime, s_poly, IRONWOOD_HALO2_DOMAIN_N * sizeof *p_prime);
     poly_scale_add(p_prime, p_poly, xi, IRONWOOD_HALO2_DOMAIN_N);
     pallas_poly_eval(p_prime, IRONWOOD_HALO2_DOMAIN_N, x3, &v);
     pallas_fp_sub(&p_prime[0], &p_prime[0], &v);
     pallas_fp_mul(f, s_blind, xi);
     pallas_fp_add(f, f, p_blind);
+    iw_fp_to_mont(&x3_m, x3);
+    iw_fp_to_mont(&cur_m, &one);
     for (size_t i = 0; i < IRONWOOD_HALO2_DOMAIN_N; ++i) {
-        b[i] = cur;
-        pallas_fp_mul(&cur, &cur, x3);
+        iw_fp_from_mont(&b[i], &cur_m);
+        iw_fp_m_mul(&cur_m, &cur_m, &x3_m);
     }
 }
 
@@ -410,8 +467,8 @@ static struct zcl_result ipa_prove(struct ironwood_halo2_transcript *t,
     struct pallas_fp *s_poly = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N, sizeof *s_poly, "ipa s_poly");
     struct pallas_fp *p_prime = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N, sizeof *p_prime, "ipa p_prime");
     struct pallas_fp *b = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N, sizeof *b, "ipa b");
-    struct vesta_affine *g_prime = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N, sizeof *g_prime, "ipa g");
-    struct vesta_point *g_tmp = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N / 2u, sizeof *g_tmp, "ipa g_tmp");
+    struct vesta_affine_m *g_prime = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N, sizeof *g_prime, "ipa g");
+    struct vesta_point_m *g_tmp = zcl_calloc(IRONWOOD_HALO2_DOMAIN_N / 2u, sizeof *g_tmp, "ipa g_tmp");
     if (!s_poly || !p_prime || !b || !g_prime || !g_tmp) {
         free(g_tmp); free(g_prime); free(b); free(p_prime); free(s_poly);
         return ZCL_ERR(-1, "Out of memory in IPA prover");
@@ -423,7 +480,7 @@ static struct zcl_result ipa_prove(struct ironwood_halo2_transcript *t,
     if (r.ok) r = ironwood_halo2_squeeze_scalar(t, &z);
     if (r.ok) {
         ipa_prepare_vectors(s_poly, p_poly, &s_blind, p_blind, &xi, x3, p_prime, b, &f);
-        memcpy(g_prime, basis->g, IRONWOOD_HALO2_DOMAIN_N * sizeof *g_prime);
+        memcpy(g_prime, basis->g_m, IRONWOOD_HALO2_DOMAIN_N * sizeof *g_prime);
         r = ipa_rounds_prove(t, w, rng, basis, p_prime, b, g_prime, g_tmp, &z, &f);
     }
     if (r.ok) r = ironwood_halo2_write_scalar(t, w, &p_prime[0]);
@@ -482,4 +539,3 @@ struct zcl_result ironwood_halo2_multiopen_ipa_prove(
     free(q_prime);
     return r;
 }
-

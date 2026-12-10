@@ -25,6 +25,10 @@ struct ironwood_halo2_basis {
     struct vesta_affine g[IRONWOOD_HALO2_DOMAIN_N];
     struct vesta_affine u;
     struct vesta_affine w;
+    /* Precomputed Montgomery-form resident basis for accelerated MSM / IPA. */
+    struct vesta_affine_m g_m[IRONWOOD_HALO2_DOMAIN_N];
+    struct vesta_affine_m u_m;
+    struct vesta_affine_m w_m;
 };
 
 struct ironwood_halo2_rng {
@@ -55,6 +59,18 @@ struct zcl_result ironwood_halo2_commit_nonidentity(
     uint8_t out_wire[32],
     uint8_t out_affine[64]);
 
+/* Split commitment helpers so prover batches can run MSMs across cores in parallel
+ * while keeping blinding RNG sampling and transcript writes strictly deterministic. */
+struct zcl_result ironwood_halo2_msm_basis(const struct pallas_fp poly[IRONWOOD_HALO2_DOMAIN_N],
+                                           bool parallel,
+                                           struct vesta_point_m *base_out);
+
+struct zcl_result ironwood_halo2_blind_nonidentity(const struct vesta_point_m *base_pt,
+                                                   struct ironwood_halo2_rng *rng,
+                                                   struct pallas_fp *blind_out,
+                                                   uint8_t out_wire[32],
+                                                   uint8_t out_affine[64]);
+
 struct zcl_result ironwood_halo2_write_point(struct ironwood_halo2_transcript *t,
                                              struct ironwood_proof_writer *w,
                                              const uint8_t wire[32],
@@ -78,4 +94,3 @@ struct zcl_result ironwood_halo2_multiopen_ipa_prove(
     const struct pallas_fp q_blinds[IRONWOOD_MULTIOPEN_SETS]);
 
 #endif
-

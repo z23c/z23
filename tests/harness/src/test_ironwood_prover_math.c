@@ -19,11 +19,14 @@
 #include "services/ironwood_resident_params.h"
 #include "services/ironwood_tx_builder.h"
 #include "services/ironwood_verification_setup.h"
+#include "../../engine/services/src/ironwood_field_accel.h"
 #include "../../engine/services/src/ironwood_halo2_open.h"
 #include "../../engine/services/src/ironwood_halo2_prover.h"
 #include "../../engine/services/src/ironwood_ntt.h"
+#include "../../engine/services/src/ironwood_parallel.h"
 #include "../../engine/services/src/ironwood_vesta_point.h"
 
+#include "platform/clock.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -389,9 +392,16 @@ static bool iw_run_tx2_shielded_spend(uint32_t branch, unsigned int flags,
     memcpy(req2.anchor, anchor2, 32);
     struct transaction tx2;
     transaction_init(&tx2);
-    bool ok = ironwood_tx_build(&req2, &tx2).ok &&
-              ironwood_context_authenticate(&tx2, branch, flags, NULL, NULL) ==
-                  IRONWOOD_CONTEXT_COMPONENTS_OK;
+    uint64_t t2_0 = clock_now_monotonic_ns();
+    bool ok = ironwood_tx_build(&req2, &tx2).ok;
+    uint64_t t2_1 = clock_now_monotonic_ns();
+    if (ok) {
+        ok = ironwood_context_authenticate(&tx2, branch, flags, NULL, NULL) ==
+                 IRONWOOD_CONTEXT_COMPONENTS_OK;
+    }
+    uint64_t t2_2 = clock_now_monotonic_ns();
+    printf("INFO: ironwood warm 2-action tx_build=%.1f ms, verify=%.1f ms\n",
+           (double)(t2_1 - t2_0) / 1e6, (double)(t2_2 - t2_1) / 1e6);
     transaction_free(&tx2);
     return ok;
 }
@@ -436,9 +446,14 @@ static bool test_v6_tx_builder_e2e(void)
     struct transaction tx1;
     transaction_init(&tx1);
     unsigned int flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
+    uint64_t t1_0 = clock_now_monotonic_ns();
     if (ok) ok = ironwood_tx_build(&req1, &tx1).ok;
+    uint64_t t1_1 = clock_now_monotonic_ns();
     if (ok) ok = ironwood_context_authenticate(&tx1, branch, flags, iw_test_utxo_lookup, &u) ==
                      IRONWOOD_CONTEXT_COMPONENTS_OK;
+    uint64_t t1_2 = clock_now_monotonic_ns();
+    printf("INFO: ironwood cold 2-action tx_build(incl PK)=%.1f ms, verify=%.1f ms\n",
+           (double)(t1_1 - t1_0) / 1e6, (double)(t1_2 - t1_1) / 1e6);
 
     struct ironwood_public_recipient_note rec = {0};
     struct ironwood_note_witness wit = {0};
@@ -453,9 +468,51 @@ static bool test_v6_tx_builder_e2e(void)
     return ok;
 }
 
+static bool test_accel_and_determinism(void)
+{
+    if (!iw_accel_self_test().ok) return false;
+    struct pallas_fp (*q_polys)[IRONWOOD_HALO2_DOMAIN_N] =
+        calloc(IRONWOOD_MULTIOPEN_SETS, sizeof *q_polys);
+    uint8_t *p1 = calloc(4992u, 1), *p2 = calloc(4992u, 1);
+    if (!q_polys || !p1 || !p2) { free(p2); free(p1); free(q_polys); return false; }
+
+    static const uint8_t seed[32] = {0x91, 0x23, 0x55, 0xaa};
+    struct pallas_fp q_blinds[5] = {0}, x = {{77, 0, 0, 0}};
+    for (unsigned s = 0; s < 5u; ++s) {
+        q_blinds[s].limb[0] = (uint64_t)(s + 11u);
+        for (size_t i = 0; i < IRONWOOD_HALO2_DOMAIN_N; ++i)
+            q_polys[s][i].limb[0] = (uint64_t)((s + 1u) * (i + 3u));
+    }
+
+    struct ironwood_halo2_rng r1, r2;
+    struct ironwood_halo2_transcript t1 = {0}, t2 = {0};
+    struct ironwood_proof_writer w1 = { .buf = p1, .cap = 4992u, .pos = 4000u };
+    struct ironwood_proof_writer w2 = { .buf = p2, .cap = 4992u, .pos = 4000u };
+
+    ironwood_prover_set_threads(1u);
+    bool ok = ironwood_halo2_rng_init(&r1, seed).ok &&
+              ironwood_halo2_transcript_init(&t1).ok &&
+              ironwood_halo2_multiopen_ipa_prove(&t1, &w1, &r1, &x, q_polys, q_blinds).ok;
+    ironwood_prover_set_threads(0u);
+    if (ok) {
+        ok = ironwood_halo2_rng_init(&r2, seed).ok &&
+             ironwood_halo2_transcript_init(&t2).ok &&
+             ironwood_halo2_multiopen_ipa_prove(&t2, &w2, &r2, &x, q_polys, q_blinds).ok &&
+             w1.pos == w2.pos && memcmp(p1, p2, 4992u) == 0;
+    }
+    free(p2); free(p1); free(q_polys);
+    return ok;
+}
+
 int test_ironwood_prover_math(void)
 {
     int failures = 0;
+    printf("INFO: ironwood prover accel: %s (%u threads)\n",
+           iw_accel_tier_name(), ironwood_prover_threads());
+    if (!test_accel_and_determinism()) {
+        fprintf(stderr, "FAIL: test_ironwood_prover_math: accel_and_determinism\n");
+        failures++;
+    }
     if (!test_vesta_generators_and_msm()) {
         fprintf(stderr, "FAIL: test_ironwood_prover_math: vesta_generators_and_msm\n");
         failures++;
@@ -477,6 +534,6 @@ int test_ironwood_prover_math(void)
         failures++;
     }
     if (failures == 0)
-        printf("PASS: test_ironwood_prover_math (5/5 suites)\n");
+        printf("PASS: test_ironwood_prover_math (6/6 suites)\n");
     return failures;
 }

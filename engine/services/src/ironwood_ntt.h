@@ -19,16 +19,25 @@ static inline bool pallas_fp_is_zero(const struct pallas_fp *a) { return (a->lim
 struct zcl_result pallas_ntt_forward(struct pallas_fp *a, unsigned k);
 struct zcl_result pallas_ntt_inverse(struct pallas_fp *a, unsigned k);
 
+/* Montgomery-form variants (inputs and outputs stay in Mont256 representation). */
+struct zcl_result pallas_ntt_forward_m(struct pallas_fp *a, unsigned k);
+struct zcl_result pallas_ntt_inverse_m(struct pallas_fp *a, unsigned k);
+
 /* Evaluate coeff polynomial of length n <= 2^k_ext on coset g * <omega_{k_ext}> (g = 5). */
 struct zcl_result pallas_ntt_coset_eval(const struct pallas_fp *coeffs, size_t n,
                                         unsigned k_ext, struct pallas_fp *evals_out);
+struct zcl_result pallas_ntt_coset_eval_m(const struct pallas_fp *coeffs_m, size_t n,
+                                          unsigned k_ext, struct pallas_fp *evals_m_out);
 
 /* Convert coset evaluations on g * <omega_{k_ext}> back to monomial coefficients in-place. */
 struct zcl_result pallas_ntt_coset_to_coeffs(struct pallas_fp *evals, unsigned k_ext);
+struct zcl_result pallas_ntt_coset_to_coeffs_m(struct pallas_fp *evals_m, unsigned k_ext);
 
 /* Evaluate monomial polynomial at x using Horner's rule. */
 void pallas_poly_eval(const struct pallas_fp *coeffs, size_t n,
                       const struct pallas_fp *x, struct pallas_fp *out);
+void pallas_poly_eval_m(const struct pallas_fp *coeffs_m, size_t n,
+                        const struct pallas_fp *x_m, struct pallas_fp *out_m);
 
 /* Compute q(X) = (f(X) - f(z)) / (X - z) of degree < n (q_out[n-1] = 0). */
 void pallas_poly_div_x_minus_z(const struct pallas_fp *coeffs, size_t n,
@@ -36,4 +45,5 @@ void pallas_poly_div_x_minus_z(const struct pallas_fp *coeffs, size_t n,
 
 /* Montgomery batch inversion: inverts all nonzero elements in place (zeros stay zero). */
 struct zcl_result pallas_fp_batch_invert(struct pallas_fp *vals, size_t n);
+struct zcl_result pallas_fp_batch_invert_m(struct pallas_fp *vals_m, size_t n);
 #endif
