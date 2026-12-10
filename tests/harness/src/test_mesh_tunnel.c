@@ -36,7 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TUNNEL_TEST_WIRE_MAX 32768u
+#define TUNNEL_TEST_WIRE_MAX 65536u
 /* A pairing window that brackets any clock this test could read. */
 #define TUNNEL_TEST_PAIRED_AT INT64_C(1)
 #define TUNNEL_TEST_EXPIRES INT64_C(4102444800)
