@@ -513,8 +513,14 @@ static int distcc_test_confined_parity(struct distcc_loop_env *e,
         struct vcs_dist_wire_resp resp2;
         ASSERT(vcs_dist_wire_resp_decode(rbuf2, rlen2, &resp2));
         mesh_distcc_worker_cache_stats(&h2, &m2, &b2);
+        struct mesh_distcc_worker_stats ws;
+        mesh_distcc_worker_get_stats(&ws);
         ASSERT_EQ(h2, h1 + 1u);
         ASSERT_EQ(m2, m1);
+        ASSERT_EQ(ws.cache_hits, h2);
+        ASSERT_EQ(ws.cache_misses, m2);
+        ASSERT_EQ(ws.cache_bytes, b2);
+        ASSERT(ws.cache_entries >= 1u);
         ASSERT_EQ(resp2.status, (uint32_t)VCS_DIST_STATUS_OK);
         ASSERT_EQ(resp2.exit_code, 0);
         ASSERT_EQ(resp2.elapsed_ms, (uint64_t)0);
@@ -595,6 +601,9 @@ static int distcc_test_host_admit(struct distcc_loop_env *e, const char *dir)
     platform_host_admit_lease_init(&held);
     uint8_t *rbuf = NULL;
     TEST("mesh_distcc worker: host_admit saturation returns HOST_BUSY on miss while still serving exact cache hits") {
+        /* Isolate from prior test cases' stream opens within the same 1s
+         * MESH_STREAM_OPEN_RATE_PER_SECOND window. */
+        mesh_stream_test_reset();
         uint8_t fp[32];
         ASSERT(mesh_distcc_local_toolchain_fp(fp));
         char admit_dir[320];
@@ -638,6 +647,8 @@ static int distcc_test_host_admit(struct distcc_loop_env *e, const char *dir)
         free(rbuf); rbuf = NULL;
 
         /* Uncached TU immediately returns HOST_BUSY without spawning. */
+        struct mesh_distcc_worker_stats ws_before, ws_after;
+        mesh_distcc_worker_get_stats(&ws_before);
         req.preproc_len = (uint32_t)strlen(k_tu_fresh);
         req.preproc_bytes = (const uint8_t *)k_tu_fresh;
         uint8_t wire_f[512];
@@ -646,6 +657,8 @@ static int distcc_test_host_admit(struct distcc_loop_env *e, const char *dir)
         ASSERT(distcc_send_wire_and_collect(e, 26, wire_f, wlen_f, &rbuf, &rlen));
         ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
         ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_HOST_BUSY);
+        mesh_distcc_worker_get_stats(&ws_after);
+        ASSERT_EQ(ws_after.admit_busy, ws_before.admit_busy + 1u);
         free(rbuf); rbuf = NULL;
 
         /* Releasing the slot lets the uncached TU compile and release cleanly. */

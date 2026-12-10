@@ -186,6 +186,7 @@ static void vpn_fill_status_locked(struct mesh_vpn_status *out)
     mesh_tun_get_stats(&out->tun);
     mesh_relay_get_stats(&out->relay);
     mesh_distcc_ipc_get_stats(&out->distcc);
+    mesh_distcc_worker_get_stats(&out->distcc_worker);
     out->ping_handled = mesh_ping_handled_total();
 }
 

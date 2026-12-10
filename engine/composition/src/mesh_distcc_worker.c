@@ -45,9 +45,11 @@ struct mdw_cache_slot {
 
 static struct mdw_cache_slot g_cache[MDW_CACHE_MAX_ENTRIES];
 static size_t g_cache_bytes = 0;
+static uint32_t g_cache_entries = 0;
 static uint64_t g_cache_clock = 0;
 static uint64_t g_cache_hits = 0;
 static uint64_t g_cache_misses = 0;
+static uint64_t g_admit_busy = 0;
 #endif
 
 #ifdef ZCL_TESTING
@@ -75,15 +77,34 @@ static void mdw_cache_clear_locked(void)
         g_cache[i].last_use = 0;
     }
     g_cache_bytes = 0;
+    g_cache_entries = 0;
     g_cache_clock = 0;
     g_cache_hits = 0;
     g_cache_misses = 0;
+    g_admit_busy = 0;
 #endif
 }
 
 void mesh_distcc_worker_init(void)
 {
     (void)zcl_once_call(&g_worker_once, mdw_once_init);
+}
+
+void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+#if !defined(_WIN32)
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    out->cache_hits = g_cache_hits;
+    out->cache_misses = g_cache_misses;
+    out->cache_bytes = (uint64_t)g_cache_bytes;
+    out->admit_busy = g_admit_busy;
+    out->cache_entries = g_cache_entries;
+    zcl_mutex_unlock(&g_worker_mu);
+#endif
 }
 
 void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
@@ -407,6 +428,8 @@ static size_t mdw_cache_evict_one_locked(void)
     g_cache[v].wire_len = 0;
     g_cache[v].used = false;
     g_cache[v].last_use = 0;
+    if (g_cache_entries > 0)
+        g_cache_entries--;
     return v;
 }
 
@@ -448,6 +471,7 @@ static void mdw_cache_store(const uint8_t key[32], uint8_t *wire,
     g_cache[empty].wire_len = wire_len;
     g_cache[empty].last_use = ++g_cache_clock;
     g_cache_bytes += wire_len;
+    g_cache_entries++;
     zcl_mutex_unlock(&g_worker_mu);
 }
 
@@ -590,11 +614,15 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
             wire_out, wire_len_out);
 
     struct platform_host_admit_lease lease;
-    if (!mdw_try_acquire_host_slot(&lease))
+    if (!mdw_try_acquire_host_slot(&lease)) {
+        zcl_mutex_lock(&g_worker_mu);
+        g_admit_busy++;
+        zcl_mutex_unlock(&g_worker_mu);
         return mesh_distcc_encode_status_resp(
             VCS_DIST_STATUS_HOST_BUSY, -1, 0,
             (const uint8_t *)"host_admit_busy", 15u,
             wire_out, wire_len_out);
+    }
 
     char work_dir[PLATFORM_TEMP_PATH_MAX];
     char in_dir[640], out_dir[640], unit_i[768], flags_f[768], unit_o[768];

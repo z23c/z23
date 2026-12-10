@@ -72,6 +72,7 @@ static _Atomic uint64_t g_ipc_stat_compile_ms = 0;
 static _Atomic uint64_t g_ipc_stat_net_ms = 0;
 static _Atomic uint64_t g_ipc_stat_shadow_offload = 0;
 static _Atomic uint64_t g_ipc_stat_shadow_local = 0;
+static _Atomic uint64_t g_ipc_stat_skipped_local = 0;
 static _Atomic uint32_t g_ipc_stat_inflight = 0;
 static zcl_once_t g_cd_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_cd_mu;
@@ -106,6 +107,7 @@ void mesh_distcc_ipc_cooldown_reset(void)
     atomic_store_explicit(&g_ipc_stat_net_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_shadow_offload, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_shadow_local, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_skipped_local, 0, memory_order_relaxed);
 }
 
 void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
@@ -128,6 +130,8 @@ void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
         atomic_load_explicit(&g_ipc_stat_shadow_offload, memory_order_relaxed);
     out->shadow_would_local =
         atomic_load_explicit(&g_ipc_stat_shadow_local, memory_order_relaxed);
+    out->skipped_local_faster =
+        atomic_load_explicit(&g_ipc_stat_skipped_local, memory_order_relaxed);
     out->active_inflight =
         atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
 }
@@ -508,6 +512,17 @@ static bool distcc_ipc_shadow_log_enabled(void)
     return v != NULL && strcmp(v, "1") == 0;
 }
 
+#define DISTCC_IPC_ADAPTIVE_MIN_SAMPLES 2u
+#define DISTCC_IPC_ADAPTIVE_PROBE_EVERY 16u
+
+static bool distcc_ipc_adaptive_enabled(void)
+{
+    if (getenv("ZCC_VERIFIED") != NULL)
+        return false;
+    const char *v = getenv("ZCL_DISTCC_ADAPTIVE");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
 static bool distcc_ipc_shadow_eval_locked(
     const struct distcc_ipc_peer_perf *slot,
     const struct distcc_ipc_bucket_perf *b, size_t preproc_bytes,
@@ -530,6 +545,29 @@ static bool distcc_ipc_shadow_eval_locked(
                           : VCS_DIST_WIRE_MAX_OBJECT;
     *would_offload_out = vcs_dist_should_offload(&est, preproc_bytes, pred_obj);
     return true;
+}
+
+static bool distcc_ipc_adaptive_should_try(const uint8_t peer_pk[32],
+                                           size_t preproc_bytes,
+                                           uint32_t local_qdepth,
+                                           uint32_t ticket)
+{
+    if ((ticket % DISTCC_IPC_ADAPTIVE_PROBE_EVERY) == 0u)
+        return true;
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    const struct distcc_ipc_peer_perf *slot =
+        distcc_ipc_perf_find_locked(peer_pk, false, 0);
+    bool should = true;
+    if (slot && slot->net_bps_ewma > 0) {
+        size_t bi = distcc_ipc_size_bucket(preproc_bytes);
+        const struct distcc_ipc_bucket_perf *b = &slot->buckets[bi];
+        if (b->samples >= DISTCC_IPC_ADAPTIVE_MIN_SAMPLES)
+            (void)distcc_ipc_shadow_eval_locked(
+                slot, b, preproc_bytes, local_qdepth, &should);
+    }
+    zcl_mutex_unlock(&g_cd_mu);
+    return should;
 }
 
 static uint64_t distcc_ipc_shadow_update_locked(
@@ -640,6 +678,15 @@ void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
 {
     distcc_ipc_order_peers(peers, count, ticket);
 }
+
+bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
+                                              size_t preproc_bytes,
+                                              uint32_t local_queue_depth,
+                                              uint32_t ticket)
+{
+    return distcc_ipc_adaptive_should_try(peer_pk, preproc_bytes,
+                                          local_queue_depth, ticket);
+}
 #endif
 
 static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
@@ -727,17 +774,32 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
 
     uint32_t ticket = atomic_fetch_add(&g_ipc_rr_cursor, 1u);
     distcc_ipc_order_peers(peers, count, ticket);
+    bool adaptive = distcc_ipc_adaptive_enabled();
+    uint32_t local_qdepth =
+        atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
+    bool skipped_any = false;
+    bool tried_any = false;
     for (size_t step = 0; step < count; step++) {
         if (mesh_distcc_ipc_is_stopping())
             return false;
+        if (adaptive && !distcc_ipc_adaptive_should_try(
+                            peers[step], req->preproc_len, local_qdepth,
+                            ticket)) {
+            skipped_any = true;
+            continue;
+        }
         uint32_t attempt_ms =
             distcc_ipc_attempt_budget_ms(deadline_ms, peer_cap);
         if (attempt_ms == 0)
             return false;
+        tried_any = true;
         if (distcc_ipc_try_peer(peers[step], req, attempt_ms,
                                 resp_wire_out, resp_wire_len_out))
             return true;
     }
+    if (skipped_any && !tried_any)
+        atomic_fetch_add_explicit(&g_ipc_stat_skipped_local, 1u,
+                                  memory_order_relaxed);
     return false;
 }
 

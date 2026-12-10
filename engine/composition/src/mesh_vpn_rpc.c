@@ -109,8 +109,20 @@ static void vpn_push_status_json(struct json_value *out,
                      (int64_t)st->distcc.remote_fail);
     json_push_kv_int(out, "distcc_remote_obj_bytes",
                      (int64_t)st->distcc.remote_obj_bytes);
+    json_push_kv_int(out, "distcc_skipped_local_faster",
+                     (int64_t)st->distcc.skipped_local_faster);
     json_push_kv_int(out, "distcc_active_inflight",
                      (int64_t)st->distcc.active_inflight);
+    json_push_kv_int(out, "distcc_worker_cache_hits",
+                     (int64_t)st->distcc_worker.cache_hits);
+    json_push_kv_int(out, "distcc_worker_cache_misses",
+                     (int64_t)st->distcc_worker.cache_misses);
+    json_push_kv_int(out, "distcc_worker_cache_entries",
+                     (int64_t)st->distcc_worker.cache_entries);
+    json_push_kv_int(out, "distcc_worker_cache_bytes",
+                     (int64_t)st->distcc_worker.cache_bytes);
+    json_push_kv_int(out, "distcc_worker_admit_busy",
+                     (int64_t)st->distcc_worker.admit_busy);
     json_push_kv_int(out, "ping_handled", (int64_t)st->ping_handled);
 
     struct json_value peers;

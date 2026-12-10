@@ -31,6 +31,7 @@ struct mesh_vpn_status {
     struct mesh_tun_stats tun;
     struct mesh_relay_stats relay;
     struct mesh_distcc_ipc_stats distcc;
+    struct mesh_distcc_worker_stats distcc_worker;
     uint64_t ping_handled;
 };
 

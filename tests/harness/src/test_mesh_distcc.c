@@ -283,6 +283,27 @@ static int distcc_test_scheduler_and_quarantine(void)
         mesh_distcc_shutdown();
         PASS();
     }
+    TEST("mesh_distcc adaptive: warmup allows offload, tiny WAN TU skips local-faster, probe tickets re-explore") {
+        mesh_distcc_shutdown();
+        uint8_t pk[32];
+        memset(pk, 0x55, 32);
+        bool would = false;
+        /* Warmup (< 2 samples) always permits offload even on non-probe ticket. */
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(pk, 16u * 1024u, 0u, 1u));
+        mesh_distcc_test_ipc_record_shadow(pk, 16u * 1024u, 4096u,
+                                           110u, 30u, 0u, &would);
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(pk, 16u * 1024u, 0u, 1u));
+        /* After 2nd observation (30ms compile + 80ms WAN RTT), idle local
+         * (qdepth=0) skips WAN on normal tickets, offloads under heavy queue
+         * pressure (qdepth=10 -> L=330ms > R+50ms), and probes on ticket 16. */
+        mesh_distcc_test_ipc_record_shadow(pk, 16u * 1024u, 4096u,
+                                           110u, 30u, 0u, &would);
+        ASSERT(!mesh_distcc_test_ipc_adaptive_should_try(pk, 16u * 1024u, 0u, 1u));
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(pk, 16u * 1024u, 10u, 1u));
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(pk, 16u * 1024u, 0u, 16u));
+        mesh_distcc_shutdown();
+        PASS();
+    }
 _test_next:
     return failures;
 }

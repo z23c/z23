@@ -1656,7 +1656,13 @@ static int run_vpn_relay_splice_tests(void)
                   (int64_t)(strlen(msg_ab) + strlen(msg_ba)));
         ASSERT(json_get(&res_j, "distcc_dispatched") != NULL);
         ASSERT(json_get(&res_j, "distcc_remote_ok") != NULL);
+        ASSERT(json_get(&res_j, "distcc_skipped_local_faster") != NULL);
         ASSERT(json_get(&res_j, "distcc_active_inflight") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_cache_hits") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_cache_misses") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_cache_entries") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_cache_bytes") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_admit_busy") != NULL);
         json_free(&res_j);
 
         /* 4. Graceful teardown closes both halves and reclaims active slot. */

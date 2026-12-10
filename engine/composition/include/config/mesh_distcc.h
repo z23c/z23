@@ -84,11 +84,23 @@ struct mesh_distcc_ipc_stats {
     uint64_t remote_net_ms_total;
     uint64_t shadow_would_offload;
     uint64_t shadow_would_local;
+    uint64_t skipped_local_faster;
     uint32_t active_inflight;
 };
 void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out);
 
-/* Snapshot of worker-side exact compilation reuse cache stats (thread-safe). */
+/* Snapshot of worker-side exact compilation reuse cache & host-admission
+ * telemetry (thread-safe). */
+struct mesh_distcc_worker_stats {
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t cache_bytes;
+    uint64_t admit_busy;
+    uint32_t cache_entries;
+};
+void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out);
+
+/* Legacy 3-outparam snapshot of worker-side exact compilation reuse cache. */
 void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
                                     uint64_t *bytes_out);
 
@@ -114,6 +126,10 @@ void mesh_distcc_test_ipc_record_shadow(const uint8_t peer_pk[32],
                                         bool *would_offload_out);
 void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
                                      uint32_t ticket);
+bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
+                                              size_t preproc_bytes,
+                                              uint32_t local_queue_depth,
+                                              uint32_t ticket);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_DISTCC_H */
