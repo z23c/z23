@@ -3546,15 +3546,47 @@ static int pv_zbuild_compile_prepare_sandbox(
     return 0;
 }
 
+static bool pv_write_stderr_capture(const char *path, const char *buf,
+                                    size_t len)
+{
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags, 0600);
+    if (fd < 0)
+        return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0)
+        ok = false;
+    if (!ok)
+        (void)unlink(path);
+    return ok;
+}
+
 /* Run the confined compile and classify a launch/timeout/sandbox/nonzero
  * failure. 0 on a clean exit; else the fixed-mode return code (the output
- * file, if any, is already unlinked). */
+ * file, if any, is already unlinked). When stderr_path is non-NULL, any
+ * compiler diagnostics emitted on exit 0 are persisted there so remote
+ * compiles preserve warnings identically to local compiles. */
 static int pv_zbuild_compile_run(const char *const cc_argv[],
                                  const char *build_dir,
                                  const struct os_sandbox_rlimits *limits,
                                  const struct os_sandbox_path_rule *rules,
                                  size_t n_rules, const char *const env[],
-                                 const char *output, const char *err_key)
+                                 const char *output, const char *err_key,
+                                 const char *stderr_path)
 {
     struct pv_run run = pv_run_child(PV_PROCESS_COMPILER, cc_argv, build_dir, limits, true,
                                      rules, n_rules, env,
@@ -3573,6 +3605,20 @@ static int pv_zbuild_compile_run(const char *const cc_argv[],
                 run.exit_code, run.term_signal, run.stderr_buf);
         (void)unlink(output);
         return 5;
+    }
+    if (stderr_path && stderr_path[0]) {
+        if (run.stderr_truncated) {
+            fprintf(stdout, "%s=stderr-truncated\n", err_key);
+            (void)unlink(output);
+            return 5;
+        }
+        if (run.stderr_len > 0 &&
+            !pv_write_stderr_capture(stderr_path, run.stderr_buf,
+                                     run.stderr_len)) {
+            fprintf(stdout, "%s=stderr-capture-failed\n", err_key);
+            (void)unlink(output);
+            return 5;
+        }
     }
     return 0;
 }
@@ -3690,7 +3736,7 @@ static int pv_zbuild_compile_mode(int argc, char **argv)
         return 5;
     }
     rc = pv_zbuild_compile_run(cc_argv, build_dir, &limits, rules, n_rules,
-                               env, output, "zbuild-error");
+                               env, output, "zbuild-error", NULL);
     if (rc)
         return rc;
     struct stat output_st;
@@ -3760,17 +3806,44 @@ static bool pv_zbuild_tu_args_shaped(const char *input_arg,
 
 /* Absolute .i input, absolute .o output, absolute flags file, and the
  * full-isolation opt-in are all mandatory. 0 on success. */
+static int pv_zbuild_tu_validate_args(bool require_full,
+                                      const char *input_arg,
+                                      const char *flags_arg,
+                                      const char *output_arg,
+                                      const char *compiler_arg,
+                                      const char *stderr_arg)
+{
+    if (!require_full || !pv_zbuild_tu_args_shaped(input_arg, flags_arg,
+                                                   output_arg)) {
+        fprintf(stdout,
+                "zbuild-tu-error=absolute-input-flags-output-and-full-isolation-required\n");
+        return 2;
+    }
+    if (compiler_arg && !pv_zbuild_tu_compiler_ok(compiler_arg)) {
+        fprintf(stdout, "zbuild-tu-error=compiler-not-allowed\n");
+        return 2;
+    }
+    if (stderr_arg &&
+        (stderr_arg[0] != '/' || !pv_zbuild_tu_suffix(stderr_arg, ".err"))) {
+        fprintf(stdout, "zbuild-tu-error=stderr-path-invalid\n");
+        return 2;
+    }
+    return 0;
+}
+
 static int pv_zbuild_tu_parse_args(int argc, char **argv,
                                    const char **input_arg,
                                    const char **flags_arg,
                                    const char **output_arg,
-                                   const char **compiler_arg)
+                                   const char **compiler_arg,
+                                   const char **stderr_arg)
 {
     bool require_full = false;
     *input_arg = NULL;
     *flags_arg = NULL;
     *output_arg = NULL;
     *compiler_arg = NULL;
+    *stderr_arg = NULL;
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--zbuild-tu-input=", 18) == 0)
             *input_arg = argv[i] + 18;
@@ -3780,6 +3853,8 @@ static int pv_zbuild_tu_parse_args(int argc, char **argv,
             *output_arg = argv[i] + 19;
         else if (strncmp(argv[i], "--zbuild-tu-compiler=", 21) == 0)
             *compiler_arg = argv[i] + 21;
+        else if (strncmp(argv[i], "--zbuild-tu-stderr=", 19) == 0)
+            *stderr_arg = argv[i] + 19;
         else if (strcmp(argv[i], "--require-full-isolation") == 0)
             require_full = true;
         else {
@@ -3787,17 +3862,8 @@ static int pv_zbuild_tu_parse_args(int argc, char **argv,
             return 2;
         }
     }
-    if (!require_full || !pv_zbuild_tu_args_shaped(*input_arg, *flags_arg,
-                                                   *output_arg)) {
-        fprintf(stdout,
-                "zbuild-tu-error=absolute-input-flags-output-and-full-isolation-required\n");
-        return 2;
-    }
-    if (*compiler_arg && !pv_zbuild_tu_compiler_ok(*compiler_arg)) {
-        fprintf(stdout, "zbuild-tu-error=compiler-not-allowed\n");
-        return 2;
-    }
-    return 0;
+    return pv_zbuild_tu_validate_args(require_full, *input_arg, *flags_arg,
+                                      *output_arg, *compiler_arg, *stderr_arg);
 }
 
 /* Copy the parent directory (no trailing slash) of path into dir. */
@@ -3851,6 +3917,34 @@ static int pv_zbuild_tu_resolve(const char *input_arg,
     struct stat out_existing;
     if (n <= 0 || (size_t)n >= 4200 || lstat(output, &out_existing) == 0) {
         fprintf(stdout, "zbuild-tu-error=output-must-not-exist\n");
+        return 3;
+    }
+    return 0;
+}
+
+/* Optional stderr capture path must live in the exact same resolved output_dir
+ * as the object file, must not collide with output, and must not exist yet. */
+static int pv_zbuild_tu_resolve_stderr(const char *stderr_arg,
+                                       const char *output_dir,
+                                       const char *output,
+                                       char stderr_path[4200])
+{
+    stderr_path[0] = '\0';
+    if (!stderr_arg)
+        return 0;
+    char err_parent[4096], err_dir[4096];
+    if (pv_zbuild_tu_dir_of(stderr_arg, err_parent) != 0 ||
+        !realpath(err_parent, err_dir) ||
+        strcmp(err_dir, output_dir) != 0) {
+        fprintf(stdout, "zbuild-tu-error=stderr-parent-mismatch\n");
+        return 3;
+    }
+    const char *base = strrchr(stderr_arg, '/');
+    int n = base ? snprintf(stderr_path, 4200, "%s/%s", output_dir, base + 1) : -1;
+    struct stat err_existing;
+    if (n <= 0 || (size_t)n >= 4200 || strcmp(stderr_path, output) == 0 ||
+        lstat(stderr_path, &err_existing) == 0 || errno != ENOENT) {
+        fprintf(stdout, "zbuild-tu-error=stderr-must-not-exist\n");
         return 3;
     }
     return 0;
@@ -3959,18 +4053,38 @@ static int pv_zbuild_tu_verify_output(const char *output,
     return 0;
 }
 
+static int pv_zbuild_tu_finalize_outputs(const char *output,
+                                         const char *stderr_path,
+                                         struct stat *output_st,
+                                         uint8_t object_sha3[32])
+{
+    int rc = pv_zbuild_tu_verify_output(output, output_st);
+    uint64_t object_bytes = 0;
+    if (rc == 0 && !pv_sha3_file(output, object_sha3, &object_bytes)) {
+        (void)unlink(output);
+        rc = 5;
+    }
+    if (rc != 0 && stderr_path[0])
+        (void)unlink(stderr_path);
+    return rc;
+}
+
 static int pv_zbuild_tu_mode(int argc, char **argv)
 {
     const char *input_arg = NULL, *flags_arg = NULL, *output_arg = NULL;
-    const char *compiler_arg = NULL;
+    const char *compiler_arg = NULL, *stderr_arg = NULL;
     int rc = pv_zbuild_tu_parse_args(argc, argv, &input_arg, &flags_arg,
-                                     &output_arg, &compiler_arg);
+                                     &output_arg, &compiler_arg, &stderr_arg);
     if (rc)
         return rc;
-    char input[4096], flags_path[4096], output[4200];
+    char input[4096], flags_path[4096], output[4200], stderr_path[4200];
     char input_dir[4096], output_dir[4096];
     rc = pv_zbuild_tu_resolve(input_arg, flags_arg, output_arg, input,
                               flags_path, output, input_dir, output_dir);
+    if (rc)
+        return rc;
+    rc = pv_zbuild_tu_resolve_stderr(stderr_arg, output_dir, output,
+                                     stderr_path);
     if (rc)
         return rc;
     char flag_rows[VCS_DIST_MAX_FLAGS][VCS_DIST_FLAG_MAX_LEN];
@@ -4024,19 +4138,16 @@ static int pv_zbuild_tu_mode(int argc, char **argv)
     cc_argv[n++] = output;
     cc_argv[n] = NULL;
     rc = pv_zbuild_compile_run(cc_argv, output_dir, &limits, rules, n_rules,
-                               env, output, "zbuild-tu-error");
+                               env, output, "zbuild-tu-error",
+                               stderr_path[0] ? stderr_path : NULL);
     if (rc)
         return rc;
     struct stat output_st;
-    rc = pv_zbuild_tu_verify_output(output, &output_st);
+    uint8_t object_sha3[32];
+    rc = pv_zbuild_tu_finalize_outputs(output, stderr_path, &output_st,
+                                       object_sha3);
     if (rc)
         return rc;
-    uint8_t object_sha3[32];
-    uint64_t object_bytes = 0;
-    if (!pv_sha3_file(output, object_sha3, &object_bytes)) {
-        (void)unlink(output);
-        return 5;
-    }
     char object_hex[65], flags_hex[65];
     zcl_hex_encode(object_sha3, 32, object_hex);
     zcl_hex_encode(flags_sha3, 32, flags_hex);

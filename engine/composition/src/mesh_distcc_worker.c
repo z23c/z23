@@ -17,6 +17,7 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -132,6 +133,22 @@ static bool mdw_read_bounded_file(const char *path, size_t max_bytes,
     return true;
 }
 
+static bool mdw_read_optional_file(const char *path, size_t max_bytes,
+                                   uint8_t **out_buf, size_t *out_len)
+{
+    *out_buf = NULL;
+    *out_len = 0;
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)max_bytes)
+        return false;
+    if (st.st_size == 0)
+        return true;
+    return mdw_read_bounded_file(path, max_bytes, out_buf, out_len);
+}
+
 static uint32_t mdw_parse_confinement(const char *diag)
 {
     uint32_t mask = 0;
@@ -156,6 +173,7 @@ static enum vcs_dist_wire_status mdw_classify_error(const char *diag,
 }
 
 static bool mdw_encode_ok_resp(const uint8_t *obj, size_t obj_len,
+                               const uint8_t *err, size_t err_len,
                                uint64_t elapsed_ms, uint32_t confinement_mask,
                                uint8_t **wire_out, size_t *wire_len_out)
 {
@@ -168,7 +186,10 @@ static bool mdw_encode_ok_resp(const uint8_t *obj, size_t obj_len,
     resp.confinement_mask = confinement_mask;
     resp.obj_len = (uint32_t)obj_len;
     resp.obj_bytes = obj;
-    size_t need = vcs_dist_wire_resp_encoded_size(resp.obj_len, 0);
+    resp.stderr_len = (uint32_t)err_len;
+    resp.stderr_bytes = err_len ? err : NULL;
+    size_t need = vcs_dist_wire_resp_encoded_size(resp.obj_len,
+                                                  resp.stderr_len);
     if (need == 0)
         return false;
     uint8_t *wire = zcl_malloc(need, "mesh_distcc_ok_resp");
@@ -186,8 +207,10 @@ static bool mdw_encode_ok_resp(const uint8_t *obj, size_t obj_len,
 
 static void mdw_cleanup_work(const char *work_dir, const char *in_dir,
                              const char *out_dir, const char *unit_i,
-                             const char *flags_f, const char *unit_o)
+                             const char *flags_f, const char *unit_o,
+                             const char *err_f)
 {
+    (void)unlink(err_f);
     (void)unlink(unit_o);
     (void)unlink(unit_i);
     (void)unlink(flags_f);
@@ -199,7 +222,7 @@ static void mdw_cleanup_work(const char *work_dir, const char *in_dir,
 static bool mdw_format_paths(const char *work_dir,
                              char in_dir[640], char out_dir[640],
                              char unit_i[768], char flags_f[768],
-                             char unit_o[768])
+                             char unit_o[768], char err_f[768])
 {
     int n1 = snprintf(in_dir, 640, "%s/in", work_dir);
     int n2 = snprintf(out_dir, 640, "%s/out", work_dir);
@@ -208,19 +231,22 @@ static bool mdw_format_paths(const char *work_dir,
     int n3 = snprintf(unit_i, 768, "%s/unit.i", in_dir);
     int n4 = snprintf(flags_f, 768, "%s/flags.txt", in_dir);
     int n5 = snprintf(unit_o, 768, "%s/unit.o", out_dir);
-    return n3 > 0 && n3 < 768 && n4 > 0 && n4 < 768 && n5 > 0 && n5 < 768;
+    int n6 = snprintf(err_f, 768, "%s/unit.err", out_dir);
+    return n3 > 0 && n3 < 768 && n4 > 0 && n4 < 768 && n5 > 0 && n5 < 768 &&
+           n6 > 0 && n6 < 768;
 }
 
 static bool mdw_prepare_work(const struct vcs_dist_wire_req *req,
                              char work_dir[PLATFORM_TEMP_PATH_MAX],
                              char in_dir[640], char out_dir[640],
                              char unit_i[768], char flags_f[768],
-                             char unit_o[768])
+                             char unit_o[768], char err_f[768])
 {
     if (!platform_temp_directory_create("z23cc-", work_dir,
                                         PLATFORM_TEMP_PATH_MAX))
         return false;
-    if (!mdw_format_paths(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o)) {
+    if (!mdw_format_paths(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o,
+                          err_f)) {
         (void)rmdir(work_dir);
         return false;
     }
@@ -230,7 +256,8 @@ static bool mdw_prepare_work(const struct vcs_dist_wire_req *req,
     if (mkdir(in_dir, 0700) != 0 || mkdir(out_dir, 0700) != 0 ||
         !mdw_write_private_file(unit_i, req->preproc_bytes, req->preproc_len) ||
         !mdw_write_private_file(flags_f, fbytes, flen)) {
-        mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o);
+        mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o,
+                         err_f);
         return false;
     }
     return true;
@@ -252,24 +279,28 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
 
     char work_dir[PLATFORM_TEMP_PATH_MAX];
     char in_dir[640], out_dir[640], unit_i[768], flags_f[768], unit_o[768];
+    char err_f[768];
     if (!mdw_prepare_work(req, work_dir, in_dir, out_dir,
-                          unit_i, flags_f, unit_o))
+                          unit_i, flags_f, unit_o, err_f))
         return mesh_distcc_encode_status_resp(
             VCS_DIST_STATUS_INTERNAL_ERROR, -1, 0,
             (const uint8_t *)"workdir prepare failed", 22u,
             wire_out, wire_len_out);
 
-    char arg_in[800], arg_fl[800], arg_out[800];
+    char arg_in[800], arg_fl[800], arg_out[800], arg_err[800];
     snprintf(arg_in, sizeof(arg_in), "--zbuild-tu-input=%s", unit_i);
     snprintf(arg_fl, sizeof(arg_fl), "--zbuild-tu-flags=%s", flags_f);
     snprintf(arg_out, sizeof(arg_out), "--zbuild-tu-output=%s", unit_o);
-    const char *argv[6] = {
-        verifier, arg_in, arg_fl, arg_out, "--require-full-isolation", NULL
+    snprintf(arg_err, sizeof(arg_err), "--zbuild-tu-stderr=%s", err_f);
+    const char *argv[7] = {
+        verifier, arg_in, arg_fl, arg_out, arg_err,
+        "--require-full-isolation", NULL
     };
 
     char *diag = zcl_calloc(1, 32768u, "mesh_distcc_diag");
     if (!diag) {
-        mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o);
+        mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o,
+                         err_f);
         return false;
     }
     struct zcl_spawn_binary_observation obs;
@@ -284,20 +315,23 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
     bool ok = false;
     if (res.code == 0 && obs.exit_observed && obs.exit_code == 0 &&
         strstr(diag, "zbuild-tu-ok=1") != NULL) {
-        uint8_t *obj = NULL;
-        size_t obj_len = 0;
+        uint8_t *obj = NULL, *err_bytes = NULL;
+        size_t obj_len = 0, err_len = 0;
         if (mdw_read_bounded_file(unit_o, VCS_DIST_WIRE_MAX_OBJECT,
-                                  &obj, &obj_len)) {
-            ok = mdw_encode_ok_resp(obj, obj_len, elapsed_ms,
-                                    mdw_parse_confinement(diag),
+                                  &obj, &obj_len) &&
+            mdw_read_optional_file(err_f, VCS_DIST_WIRE_MAX_STDERR,
+                                   &err_bytes, &err_len)) {
+            ok = mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
+                                    elapsed_ms, mdw_parse_confinement(diag),
                                     wire_out, wire_len_out);
-            free(obj);
         } else {
             ok = mesh_distcc_encode_status_resp(
                 VCS_DIST_STATUS_INTERNAL_ERROR, -1, elapsed_ms,
-                (const uint8_t *)"object read failed", 18u,
+                (const uint8_t *)"artifact read failed", 20u,
                 wire_out, wire_len_out);
         }
+        free(obj);
+        free(err_bytes);
     } else {
         int code = obs.exit_observed ? obs.exit_code : -1;
         enum vcs_dist_wire_status st = mdw_classify_error(diag, code);
@@ -307,7 +341,7 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
                                             wire_out, wire_len_out);
     }
     free(diag);
-    mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o);
+    mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o, err_f);
     return ok;
 }
 

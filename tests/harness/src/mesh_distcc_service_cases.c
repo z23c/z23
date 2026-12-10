@@ -447,8 +447,106 @@ static int distcc_test_confined_parity(struct distcc_loop_env *e,
         uint8_t local_sha3[32];
         zcl_sha3_256(local_bytes, local_len, local_sha3);
         ASSERT(memcmp(resp.object_sha3, local_sha3, 32) == 0);
+        ASSERT_EQ(resp.stderr_len, 0u);
         free(local_bytes);
         free(rbuf);
+        PASS();
+    }
+
+    TEST("mesh_distcc service: exit-0 compiler warnings survive confined TU compile") {
+        uint8_t fp[32];
+        ASSERT(mesh_distcc_local_toolchain_fp(fp));
+        static const char k_wflags[] =
+            "-std=c23\n-O2\n-Wall\n-g0\n-fno-ident\n";
+        static const char k_wtu[] =
+            "int z23_distcc_warn_fn(int x) {\n"
+            "    int z23_unused_probe = 7;\n"
+            "    return x + 1;\n"
+            "}\n";
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memcpy(req.toolchain_fp, fp, 32);
+        req.flags_len = (uint32_t)strlen(k_wflags);
+        req.flags_bytes = (const uint8_t *)k_wflags;
+        req.preproc_len = (uint32_t)strlen(k_wtu);
+        req.preproc_bytes = (const uint8_t *)k_wtu;
+        uint8_t wire[512];
+        size_t wlen = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen));
+
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 18, wire, wlen, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.exit_code, 0);
+        ASSERT(resp.obj_len > 20u);
+        ASSERT(resp.stderr_len > 0u);
+        char err_txt[1024];
+        size_t copy_n = resp.stderr_len < sizeof(err_txt) - 1u
+                            ? resp.stderr_len
+                            : sizeof(err_txt) - 1u;
+        memcpy(err_txt, resp.stderr_bytes, copy_n);
+        err_txt[copy_n] = '\0';
+        ASSERT(strstr(err_txt, "z23_unused_probe") != NULL);
+        free(rbuf);
+        PASS();
+    }
+
+    TEST("mesh_distcc verifier: --zbuild-tu-stderr rejects outside-dir, bad suffix, and existing path") {
+        char verifier[4096];
+        ASSERT(access("build/bin/z23-package-verify-dev", X_OK) == 0 ||
+               access("build/bin/z23-package-verify", X_OK) == 0);
+        snprintf(verifier, sizeof(verifier), "%s",
+                 access("build/bin/z23-package-verify-dev", X_OK) == 0
+                     ? "build/bin/z23-package-verify-dev"
+                     : "build/bin/z23-package-verify");
+        char in_dir[280], out_dir[280], ui[320], fl[320], uo[320], bad_e[320];
+        char exist_e[320], arg_i[350], arg_f[350], arg_o[350], arg_e[350];
+        snprintf(in_dir, sizeof(in_dir), "%s/st_in", dir);
+        snprintf(out_dir, sizeof(out_dir), "%s/st_out", dir);
+        ASSERT(mkdir(in_dir, 0700) == 0 && mkdir(out_dir, 0700) == 0);
+        snprintf(ui, sizeof(ui), "%s/u.i", in_dir);
+        snprintf(fl, sizeof(fl), "%s/f.txt", in_dir);
+        snprintf(uo, sizeof(uo), "%s/u.o", out_dir);
+        snprintf(bad_e, sizeof(bad_e), "%s/escape.err", in_dir);
+        snprintf(exist_e, sizeof(exist_e), "%s/exists.err", out_dir);
+        ASSERT(distcc_write_file_all(ui, (const uint8_t *)"int x(void){return 0;}\n", 23u));
+        ASSERT(distcc_write_file_all(fl, (const uint8_t *)"-std=c23\n", 9u));
+        ASSERT(distcc_write_file_all(exist_e, (const uint8_t *)"pre", 3u));
+        snprintf(arg_i, sizeof(arg_i), "--zbuild-tu-input=%s", ui);
+        snprintf(arg_f, sizeof(arg_f), "--zbuild-tu-flags=%s", fl);
+        snprintf(arg_o, sizeof(arg_o), "--zbuild-tu-output=%s", uo);
+
+        char cap[256];
+        /* 1. Different parent directory refused. */
+        snprintf(arg_e, sizeof(arg_e), "--zbuild-tu-stderr=%s", bad_e);
+        const char *av1[] = { verifier, arg_i, arg_f, arg_o, arg_e, "--require-full-isolation", NULL };
+        ASSERT_EQ(zcl_spawn_capture(av1, cap, sizeof(cap), 5000), 3);
+        ASSERT(strstr(cap, "stderr-parent-mismatch") != NULL);
+
+        /* 2. Existing file refused (no clobber). */
+        snprintf(arg_e, sizeof(arg_e), "--zbuild-tu-stderr=%s", exist_e);
+        const char *av2[] = { verifier, arg_i, arg_f, arg_o, arg_e, "--require-full-isolation", NULL };
+        ASSERT_EQ(zcl_spawn_capture(av2, cap, sizeof(cap), 5000), 3);
+        ASSERT(strstr(cap, "stderr-must-not-exist") != NULL);
+
+        /* 3. Non-.err suffix refused. */
+        snprintf(arg_e, sizeof(arg_e), "--zbuild-tu-stderr=%s/bad.txt", out_dir);
+        const char *av3[] = { verifier, arg_i, arg_f, arg_o, arg_e, "--require-full-isolation", NULL };
+        ASSERT_EQ(zcl_spawn_capture(av3, cap, sizeof(cap), 5000), 2);
+        ASSERT(strstr(cap, "stderr-path-invalid") != NULL);
+
+        /* 4. Dangling symlink at stderr path refused (lstat catches symlink). */
+        char link_e[320];
+        snprintf(link_e, sizeof(link_e), "%s/dangle.err", out_dir);
+        ASSERT(symlink("/nonexistent-z23-target", link_e) == 0);
+        snprintf(arg_e, sizeof(arg_e), "--zbuild-tu-stderr=%s", link_e);
+        const char *av4[] = { verifier, arg_i, arg_f, arg_o, arg_e, "--require-full-isolation", NULL };
+        ASSERT_EQ(zcl_spawn_capture(av4, cap, sizeof(cap), 5000), 3);
+        ASSERT(strstr(cap, "stderr-must-not-exist") != NULL);
         PASS();
     }
 _test_next:
