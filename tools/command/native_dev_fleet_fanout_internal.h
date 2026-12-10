@@ -48,6 +48,8 @@ struct fleet_fanout_exec_report {
 };
 
 bool zcl_fleet_fanout_clean_token(const char *s, size_t max_len);
+bool zcl_fleet_fanout_normalize_os(const char *s, char *out, size_t cap);
+bool zcl_fleet_fanout_normalize_toolchain(const char *s, char out[65]);
 const char *zcl_fleet_fanout_opt_str(const struct json_value *obj,
                                      const char *key, bool *ok);
 bool zcl_fleet_fanout_opt_bool(const struct json_value *obj, const char *key,

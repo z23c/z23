@@ -40,6 +40,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	file_ops_copy \
 	file_stream \
 	file_service_transport \
+	fleet_fanout_plan \
 	format_attribute \
 	glob_match \
 	gui_backend_contract \
@@ -124,6 +125,11 @@ ZCL_WINDOWS_ACCEPTANCE_boot_export_refusal_SOURCES := \
 	tests/harness/src/boot_export_windows_refusal_acceptance.c \
 	engine/composition/src/boot_export_consensus_bundle.c \
 	platform/modules/base/src/log_level.c
+
+ZCL_WINDOWS_ACCEPTANCE_fleet_fanout_plan_SOURCES := \
+	platform/modules/platform/tests/fleet_fanout_plan_windows_acceptance.c \
+	tools/dev/fleet_fanout_plan.c
+ZCL_WINDOWS_ACCEPTANCE_fleet_fanout_plan_FLAGS := -Itools/dev
 
 ZCL_WINDOWS_ACCEPTANCE_build_fabric_worker_refusal_SOURCES := \
 	tests/harness/src/build_fabric_worker_windows_refusal_acceptance.c \

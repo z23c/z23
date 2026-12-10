@@ -84,12 +84,6 @@
       ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
                    "workload kind: test, build, or ai (default test)") }, \
     { "dev.fleet.fanout", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(tasks, 1, 8191), \
-                   "comma-separated task or test-group names") }, \
-    { "dev.fleet.fanout", \
-      ZCL_DESC_ROW(ZCL_DESC_STR(machines_json, 1, 16384), \
-                   "optional explicit JSON array of machine snapshots") }, \
-    { "dev.fleet.fanout", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
                    "plan only with zero execution side effects") }, \
     { "dev.fleet.fanout", \
@@ -101,6 +95,15 @@
     { "dev.fleet.fanout", \
       ZCL_DESC_ROW(ZCL_DESC_INT(min_ram_mb, 0, 1048576), \
                    "minimum free RAM requirement in MiB") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(required_os, 0, 31), \
+                   "default OS requirement; empty allows portable jobs") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(required_toolchain_fp, 0, 64), \
+                   "default exact toolchain fingerprint; empty allows any toolchain") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_disk_free_mb, 0, INT64_MAX), \
+                   "default minimum free disk requirement in MiB") }, \
     { "dev.fleet.fanout", \
       ZCL_DESC_ROW(ZCL_DESC_BOOL(require_ai), \
                    "require machines advertising AI capability") }, \

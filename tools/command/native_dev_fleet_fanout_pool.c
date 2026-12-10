@@ -6,6 +6,7 @@
 
 #include "native_dev_fleet_fanout_internal.h"
 
+#include "base/hex.h"
 #include "command/native_command.h"
 #include "command/native_host_compute_policy.h"
 #include "config/boot_mesh_status_compute.h"
@@ -32,6 +33,38 @@ bool zcl_fleet_fanout_clean_token(const char *s, size_t max_len)
         if (!alpha && !other)
             return false;
     }
+    return true;
+}
+
+bool zcl_fleet_fanout_normalize_os(const char *s, char *out, size_t cap)
+{
+    if (cap == 0 || (s[0] && !zcl_fleet_fanout_clean_token(s, cap - 1u)))
+        return false;
+    size_t len = strlen(s);
+    for (size_t i = 0; i <= len; i++) {
+        char c = s[i];
+        out[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+    }
+    if (strcmp(out, "win32") == 0) {
+        if (cap < sizeof("windows"))
+            return false;
+        memcpy(out, "windows", sizeof("windows"));
+    }
+    if (strcmp(out, "darwin") == 0)
+        memcpy(out, "macos", sizeof("macos"));
+    return true;
+}
+
+bool zcl_fleet_fanout_normalize_toolchain(const char *s, char out[65])
+{
+    if (!s[0]) {
+        out[0] = '\0';
+        return true;
+    }
+    uint8_t fp[32];
+    if (!zcl_hex_decode(s, fp, sizeof(fp)))
+        return false;
+    zcl_hex_encode(fp, sizeof(fp), out);
     return true;
 }
 
@@ -100,12 +133,33 @@ static uint64_t ff_parse_ram_mb(const struct json_value *src,
     return ram > 0 ? (uint64_t)ram : 0u;
 }
 
-static void ff_parse_machine_caps(const struct json_value *src,
-                                  struct fleet_fanout_machine *m,
-                                  bool synthetic, bool *ok)
+static bool ff_machine_c23(const struct json_value *row,
+                           const struct json_value *compute,
+                           const struct json_value *caps, bool synthetic,
+                           bool *ok)
 {
-    const char *c23_key = json_get(src, "has_c23") ? "has_c23" : "c23_ready";
-    m->has_c23 = zcl_fleet_fanout_opt_bool(src, c23_key, synthetic, ok);
+    const struct json_value *sources[] = {row, compute, caps};
+    bool ready = false;
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        const struct json_value *v = json_get(sources[i], "c23_ready");
+        if (!v || v->type == JSON_NULL)
+            continue;
+        if (v->type != JSON_BOOL)
+            *ok = false;
+        if (!json_get_bool(v))
+            return false;
+        ready = true;
+    }
+    if (!synthetic || compute || caps || json_get(row, "compute") ||
+        json_get(row, "capabilities") || json_get(row, "toolchain_fp"))
+        return ready;
+    /* Minimal dry-run fixtures predate c23_ready. */
+    return zcl_fleet_fanout_opt_bool(row, "has_c23", true, ok);
+}
+
+static void ff_parse_machine_ai(const struct json_value *src,
+                                struct fleet_fanout_machine *m, bool *ok)
+{
     const struct json_value *ai = json_get(src, "has_ai");
     if (ai) {
         if (ai->type != JSON_BOOL) {
@@ -118,6 +172,51 @@ static void ff_parse_machine_caps(const struct json_value *src,
     }
     const struct json_value *drv = json_get(src, "ai_drivers");
     m->has_ai = drv && drv->type == JSON_ARR && json_size(drv) > 0;
+}
+
+static const char *ff_machine_fact(const struct json_value *row,
+                                   const struct json_value *compute,
+                                   const struct json_value *caps,
+                                   const char *key, bool *ok)
+{
+    const char *value = zcl_fleet_fanout_opt_str(row, key, ok);
+    if (!value)
+        value = zcl_fleet_fanout_opt_str(compute, key, ok);
+    if (!value)
+        value = zcl_fleet_fanout_opt_str(caps, key, ok);
+    return value;
+}
+
+static int64_t ff_disk_mb(const struct json_value *src, bool *ok)
+{
+    int64_t mb = zcl_fleet_fanout_opt_int(src, "disk_free_mb", -1, ok);
+    return mb >= 0 ? mb : zcl_fleet_fanout_opt_int(src, "disk_free_mib", -1, ok);
+}
+
+static void ff_parse_machine_caps(const struct json_value *row,
+                                  const struct json_value *compute,
+                                  struct fleet_fanout_machine *m,
+                                  bool synthetic, bool *ok)
+{
+    const struct json_value *caps = json_get(row, "capabilities");
+    if (caps && caps->type != JSON_OBJ)
+        caps = NULL;
+    const char *os = ff_machine_fact(row, compute, caps, "os", ok);
+    if (os && !zcl_fleet_fanout_normalize_os(os, m->os, sizeof(m->os)))
+        *ok = false;
+    if (strcmp(m->os, "unknown") == 0)
+        m->os[0] = '\0';
+    const char *fp = ff_machine_fact(row, compute, caps, "toolchain_fp", ok);
+    if (fp && !zcl_fleet_fanout_normalize_toolchain(fp, m->toolchain_fp))
+        *ok = false;
+    int64_t disk = ff_disk_mb(row, ok);
+    if (disk < 0)
+        disk = ff_disk_mb(compute, ok);
+    if (disk < 0)
+        disk = ff_disk_mb(caps, ok);
+    m->disk_free_mb = disk > 0 ? (uint64_t)disk : 0;
+    m->has_c23 = ff_machine_c23(row, compute, caps, synthetic, ok);
+    ff_parse_machine_ai(compute ? compute : row, m, ok);
 }
 
 static uint32_t ff_machine_job_limit(const struct json_value *row,
@@ -150,17 +249,22 @@ static void ff_parse_machine_compute(const struct json_value *row,
                                      bool synthetic, bool *ok)
 {
     const struct json_value *comp = json_get(row, "compute");
-    const struct json_value *src = (comp && comp->type == JSON_OBJ) ? comp : row;
+    if (comp && comp->type != JSON_OBJ)
+        comp = NULL;
+    const struct json_value *src = comp ? comp : row;
     const char *arch = zcl_fleet_fanout_opt_str(src, "arch", ok);
-    if (arch && arch[0])
-        (void)snprintf(m->arch, sizeof(m->arch), "%s", arch);
+    if (arch) {
+        int n = snprintf(m->arch, sizeof(m->arch), "%s", arch);
+        if (n < 0 || (size_t)n >= sizeof(m->arch))
+            *ok = false;
+    }
     int64_t cores = zcl_fleet_fanout_opt_int(src, "cpu_cores", 0, ok);
     m->cpu_cores = (cores > 0 && cores <= 10240) ? (uint32_t)cores : 0u;
     m->spare_pct = ff_derive_spare_pct(src, m->cpu_cores, ok);
     m->max_concurrent_jobs = ff_machine_job_limit(row, comp, m->cpu_cores,
                                                   synthetic, ok);
     m->ram_free_mb = ff_parse_ram_mb(src, row, ok);
-    ff_parse_machine_caps(src, m, synthetic, ok);
+    ff_parse_machine_caps(row, comp, m, synthetic, ok);
 }
 
 static const char *ff_first_id(const struct json_value *row, bool *ok)
@@ -181,10 +285,16 @@ static void ff_parse_route_fields(const struct json_value *row,
     const char *slot = zcl_fleet_fanout_opt_str(row, "peer_binary", ok);
     if (!slot || !slot[0])
         slot = zcl_fleet_fanout_opt_str(row, "slot", ok);
-    if (alias && alias[0])
-        (void)snprintf(r->host_alias, sizeof(r->host_alias), "%s", alias);
-    if (slot && slot[0])
-        (void)snprintf(r->peer_binary, sizeof(r->peer_binary), "%s", slot);
+    if (alias) {
+        int n = snprintf(r->host_alias, sizeof(r->host_alias), "%s", alias);
+        if (n < 0 || (size_t)n >= sizeof(r->host_alias))
+            *ok = false;
+    }
+    if (slot) {
+        int n = snprintf(r->peer_binary, sizeof(r->peer_binary), "%s", slot);
+        if (n < 0 || (size_t)n >= sizeof(r->peer_binary))
+            *ok = false;
+    }
 }
 
 static bool ff_rpc_machine_healthy(const struct json_value *row)
@@ -228,7 +338,7 @@ static bool ff_parse_machine_row(const struct json_value *row,
     const char *id = ff_first_id(row, &ok);
     if (!ok || !zcl_fleet_fanout_clean_token(id, sizeof(m->id) - 1u))
         return false;
-    (void)snprintf(m->id, sizeof(m->id), "%s", id);
+    memcpy(m->id, id, strlen(id) + 1u);
     m->paused = zcl_fleet_fanout_opt_bool(row, "paused", false, &ok);
     m->healthy = ff_machine_healthy(row, synthetic, &ok);
     const char *source = zcl_fleet_fanout_opt_str(row, "source", &ok);
@@ -279,8 +389,15 @@ static void ff_build_local_machine(struct fleet_fanout_machine *m,
     bool loaded = zcl_host_compute_policy_load(&policy, NULL);
 
     memset(m, 0, sizeof(*m));
-    (void)snprintf(m->id, sizeof(m->id), "%s", "local");
-    (void)snprintf(m->arch, sizeof(m->arch), "%s", c->arch);
+    memcpy(m->id, "local", sizeof("local"));
+    memcpy(m->arch, c->arch, sizeof(c->arch));
+#if defined(_WIN32)
+    memcpy(m->os, "windows", sizeof("windows"));
+#elif defined(__APPLE__)
+    memcpy(m->os, "macos", sizeof("macos"));
+#elif defined(__linux__)
+    memcpy(m->os, "linux", sizeof("linux"));
+#endif
     m->cpu_cores = c->cpu_cores > 0 ? (uint32_t)c->cpu_cores : 0u;
     if (c->spare_cores_centi >= 0 && c->cpu_cores > 0) {
         int32_t pct = c->spare_cores_centi / c->cpu_cores;

@@ -3479,14 +3479,17 @@ ZCL_COMMAND_DEV_COMMAND(
     "Builds a deterministic LPT assignment over local and paired mesh_machines "
     "(or an explicit machines_json snapshot), weighted by test_group_weights.tsv. "
     "Protects public nodes by skipping machines below min_spare_pct (default 20), "
-    "paused, unhealthy, or missing arch/RAM/C23/AI requirements, and falls back "
+    "paused, unhealthy, or incompatible with task requirements, and falls back "
     "cleanly to local execution when offline or when remote adds no speedup. "
+    "Supply tasks as comma-separated names or JSON objects with name and optional "
+    "required_os, required_toolchain_fp, and min_disk_free_mb overrides. "
     "dry_run=true returns the full zcl.fleet_fanout.v1 plan with zero side "
     "effects; dry_run=false dispatches slices via dev.fleet.job and fails "
     "closed with the exact failing slice, machine, and exit code if any fails.",
     16384, "fleet,fanout,lpt,test,build,ai,distribute",
     "zcl.dev_fleet_fanout.input.v1", "zcl.fleet_fanout.v1",
-    "kind,tasks,machines_json,dry_run,min_spare_pct,arch,min_ram_mb,require_ai,cwd,expected_head,peer_binary,transport",
+    "kind,tasks,machines_json,dry_run,min_spare_pct,arch,min_ram_mb,require_ai,"
+    "required_os,required_toolchain_fp,min_disk_free_mb,cwd,expected_head,peer_binary,transport",
     "",
     "z23-dev dev fleet fanout --kind=test --tasks=test_rpc,test_models --dry-run=true",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,

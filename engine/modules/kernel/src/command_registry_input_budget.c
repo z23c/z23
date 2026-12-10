@@ -102,6 +102,24 @@ static bool command_registry_fleet_descriptor(
     return false;
 }
 
+static bool command_registry_fanout_descriptor(
+    const struct zcl_command_spec *spec, const char *key,
+    struct zcl_command_input_descriptor *out)
+{
+    if (strcmp(spec->path, "dev.fleet.fanout"))
+        return false;
+    bool tasks = !strcmp(key, "tasks");
+    if (!tasks && strcmp(key, "machines_json"))
+        return false;
+    out->type = JSON_ARR;
+    out->object_items = true;
+    out->allows_string = true;
+    out->min_items = 1;
+    out->max_items = tasks ? 256 : 32;
+    out->max_bytes = tasks ? 8191 : 16384;
+    return true;
+}
+
 /* Leaf-scoped descriptor specials that predate the general type tables. */
 /* The string-or-object leaves: one descriptor admitting either shape of the
  * same document at one bound. dev.land.check_offer takes its offer JSON as
@@ -138,6 +156,7 @@ bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spe
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
     }
     return command_registry_preview_descriptor(spec, key, out) ||
+           command_registry_fanout_descriptor(spec, key, out) ||
            command_registry_mcp_telemetry_descriptor(spec, key, out);
 }
 

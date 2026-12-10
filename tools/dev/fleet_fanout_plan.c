@@ -5,7 +5,6 @@
 
 #include "fleet_fanout_plan.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #define FANOUT_MAX_CORES 10240u
@@ -43,6 +42,23 @@ static const char *fanout_machine_base_reason(
     return NULL;
 }
 
+static const char *fanout_placement_reason(
+    const struct fleet_fanout_machine *m, const struct fleet_fanout_task *t)
+{
+    if (t->required_os[0] != '\0') {
+        if (m->os[0] == '\0') return "os_unknown";
+        if (strcmp(m->os, t->required_os) != 0) return "os_mismatch";
+    }
+    if (t->required_toolchain_fp[0] != '\0') {
+        if (m->toolchain_fp[0] == '\0') return "toolchain_unknown";
+        if (strcmp(m->toolchain_fp, t->required_toolchain_fp) != 0)
+            return "toolchain_mismatch";
+    }
+    if (t->min_disk_free_mb > 0 && m->disk_free_mb < t->min_disk_free_mb)
+        return "insufficient_disk";
+    return NULL;
+}
+
 static const char *fanout_task_compat_reason(
     const struct fleet_fanout_machine *m, const struct fleet_fanout_task *t)
 {
@@ -52,7 +68,7 @@ static const char *fanout_task_compat_reason(
         return "insufficient_ram";
     if (t->requires_c23 && !m->has_c23) return "missing_c23";
     if (t->requires_ai && !m->has_ai) return "missing_ai";
-    return NULL;
+    return fanout_placement_reason(m, t);
 }
 
 static const char *fanout_machine_skip_reason(
@@ -73,8 +89,12 @@ static void fanout_record_skip(struct fleet_fanout_plan *plan, size_t idx,
     if (plan->skipped_machines >= FLEET_FANOUT_MAX_MACHINES) return;
     struct fleet_fanout_skipped *s = &plan->skipped[plan->skipped_machines++];
     s->machine_index = idx;
-    (void)snprintf(s->id, sizeof(s->id), "%s", id ? id : "");
-    (void)snprintf(s->reason, sizeof(s->reason), "%s", reason ? reason : "");
+    size_t id_len = strlen(id);
+    if (id_len < sizeof(s->id))
+        memcpy(s->id, id, id_len + 1u);
+    size_t len = strlen(reason);
+    if (len < sizeof(s->reason))
+        memcpy(s->reason, reason, len + 1u);
 }
 
 static size_t fanout_count_task_machines(const struct fleet_fanout_machine *machines,

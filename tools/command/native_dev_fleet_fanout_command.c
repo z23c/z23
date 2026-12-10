@@ -15,12 +15,10 @@
 
 struct ff_req_args {
     struct fleet_fanout_exec_opts exec;
-    char tasks_csv[8192];
-    char arch[32];
-    uint64_t min_ram_mb;
+    const struct json_value *tasks;
+    struct fleet_fanout_task task_defaults;
     uint32_t min_spare_pct;
     bool dry_run;
-    bool require_ai;
 };
 
 #ifdef ZCL_TESTING
@@ -51,9 +49,8 @@ static bool ff_copy_opt_str(const struct json_value *in, const char *key,
     const char *s = zcl_fleet_fanout_opt_str(in, key, &ok);
     if (!ok) return false;
     if (!s || !s[0]) return true;
-    if (strlen(s) >= cap) return false;
-    (void)snprintf(dst, cap, "%s", s);
-    return true;
+    int n = snprintf(dst, cap, "%s", s);
+    return n >= 0 && (size_t)n < cap;
 }
 
 static bool ff_parse_exec_opts(const struct json_value *in,
@@ -71,9 +68,8 @@ static bool ff_parse_exec_opts(const struct json_value *in,
     return ok;
 }
 
-static bool ff_validate_kind_and_tasks(const char *kind, const char *tasks,
-                                       struct ff_req_args *a,
-                                       struct zcl_command_reply *reply)
+static bool ff_parse_kind(const char *kind, struct ff_req_args *a,
+                          struct zcl_command_reply *reply)
 {
     const char *k = (kind && kind[0]) ? kind : "test";
     if (strcmp(k, "test") != 0 && strcmp(k, "build") != 0 &&
@@ -81,14 +77,31 @@ static bool ff_validate_kind_and_tasks(const char *kind, const char *tasks,
         ff_fail(reply, "INVALID_KIND", "kind must be test, build, or ai");
         return false;
     }
-    if (!tasks || !tasks[0] || strlen(tasks) >= sizeof(a->tasks_csv)) {
-        ff_fail(reply, "INVALID_TASKS",
-                "tasks must be a non-empty comma-separated list");
-        return false;
-    }
-    (void)snprintf(a->exec.kind, sizeof(a->exec.kind), "%s", k);
-    (void)snprintf(a->tasks_csv, sizeof(a->tasks_csv), "%s", tasks);
+    memcpy(a->exec.kind, k, strlen(k) + 1u);
+    a->task_defaults.requires_c23 = strcmp(k, "ai") != 0;
+    a->task_defaults.requires_ai |= strcmp(k, "ai") == 0;
     return true;
+}
+
+static const char *ff_task_requirements(const struct json_value *in,
+                                        struct fleet_fanout_task *task)
+{
+    const struct json_value *v = json_get(in, "required_os");
+    if (v && (v->type != JSON_STR ||
+              !zcl_fleet_fanout_normalize_os(json_get_str(v), task->required_os,
+                                             sizeof(task->required_os))))
+        return "required_os must be an OS token of at most 31 characters or an empty string";
+    v = json_get(in, "required_toolchain_fp");
+    if (v && (v->type != JSON_STR ||
+              !zcl_fleet_fanout_normalize_toolchain(json_get_str(v), task->required_toolchain_fp)))
+        return "required_toolchain_fp must be exactly 64 hexadecimal characters or an empty string";
+    v = json_get(in, "min_disk_free_mb");
+    if (v) {
+        if (v->type != JSON_INT || json_get_int(v) < 0)
+            return "min_disk_free_mb must be a non-negative integer";
+        task->min_disk_free_mb = (uint64_t)json_get_int(v);
+    }
+    return NULL;
 }
 
 static bool ff_parse_args(const struct json_value *in, struct ff_req_args *a,
@@ -101,33 +114,39 @@ static bool ff_parse_args(const struct json_value *in, struct ff_req_args *a,
     }
     bool ok = true;
     const char *kind = zcl_fleet_fanout_opt_str(in, "kind", &ok);
-    const char *tasks = zcl_fleet_fanout_opt_str(in, "tasks", &ok);
+    a->tasks = json_get(in, "tasks");
     const char *arch = zcl_fleet_fanout_opt_str(in, "arch", &ok);
     int64_t spare = zcl_fleet_fanout_opt_int(
         in, "min_spare_pct", FLEET_FANOUT_DEFAULT_MIN_SPARE_PCT, &ok);
     int64_t ram = zcl_fleet_fanout_opt_int(in, "min_ram_mb", 0, &ok);
     a->dry_run = zcl_fleet_fanout_opt_bool(in, "dry_run", false, &ok);
-    a->require_ai = zcl_fleet_fanout_opt_bool(in, "require_ai", false, &ok);
+    a->task_defaults.requires_ai = zcl_fleet_fanout_opt_bool(in, "require_ai", false, &ok);
     if (!ok) {
         ff_fail(reply, "INVALID_INPUT", "malformed input field type");
         return false;
     }
-    if (!ff_validate_kind_and_tasks(kind, tasks, a, reply)) return false;
+    if (!ff_parse_kind(kind, a, reply)) return false;
     if (spare < 0 || spare > (int64_t)FLEET_FANOUT_MAX_MIN_SPARE_PCT ||
         ram < 0 || ram > 1048576) {
         ff_fail(reply, "INVALID_INPUT",
                 "min_spare_pct (0..90) or min_ram_mb out of range");
         return false;
     }
+    char *required_arch = a->task_defaults.required_arch;
     if (arch && arch[0]) {
-        if (!zcl_fleet_fanout_clean_token(arch, sizeof(a->arch) - 1u)) {
+        if (!zcl_fleet_fanout_clean_token(arch, sizeof(a->task_defaults.required_arch) - 1u)) {
             ff_fail(reply, "INVALID_INPUT", "invalid arch token");
             return false;
         }
-        (void)snprintf(a->arch, sizeof(a->arch), "%s", arch);
+        memcpy(required_arch, arch, strlen(arch) + 1u);
     }
     a->min_spare_pct = (uint32_t)spare;
-    a->min_ram_mb = (uint64_t)ram;
+    a->task_defaults.min_ram_mb = (uint64_t)ram;
+    const char *why = ff_task_requirements(in, &a->task_defaults);
+    if (why) {
+        ff_fail(reply, "INVALID_INPUT", why);
+        return false;
+    }
     return ff_parse_exec_opts(in, &a->exec, reply);
 }
 
@@ -140,14 +159,13 @@ static size_t ff_trim_segment(const char **start, const char *end)
     return (size_t)(end - p);
 }
 
-static bool ff_parse_tasks(const struct ff_req_args *a,
-                           struct fleet_fanout_task *tasks, size_t *count_out)
+static bool ff_parse_tasks_csv(const char *csv, const struct fleet_fanout_task *defaults,
+                               struct fleet_fanout_task *tasks, size_t *count_out)
 {
-    bool req_c23 = strcmp(a->exec.kind, "test") == 0 ||
-                   strcmp(a->exec.kind, "build") == 0;
-    bool req_ai = a->require_ai || strcmp(a->exec.kind, "ai") == 0;
+    if (!csv || strlen(csv) > 8191u)
+        return false;
     size_t count = 0;
-    const char *p = a->tasks_csv;
+    const char *p = csv;
     for (;;) {
         const char *comma = strchr(p, ',');
         const char *seg_end = comma ? comma : p + strlen(p);
@@ -156,19 +174,57 @@ static bool ff_parse_tasks(const struct ff_req_args *a,
             count >= FLEET_FANOUT_MAX_TASKS)
             return false;
         struct fleet_fanout_task *t = &tasks[count++];
-        memset(t, 0, sizeof(*t));
+        *t = *defaults;
         memcpy(t->name, p, len);
         if (!zcl_fleet_fanout_clean_token(t->name, sizeof(t->name) - 1u))
             return false;
-        (void)snprintf(t->required_arch, sizeof(t->required_arch), "%s", a->arch);
-        t->min_ram_mb = a->min_ram_mb;
-        t->requires_c23 = req_c23;
-        t->requires_ai = req_ai;
         if (!comma) break;
         p = comma + 1;
     }
     *count_out = count;
     return count > 0;
+}
+
+static bool ff_task_keys_valid(const struct json_value *row)
+{
+    for (size_t i = 0; i < json_size(row); i++) {
+        const char *key = row->keys[i];
+        if (strcmp(key, "name") && strcmp(key, "required_os") &&
+            strcmp(key, "required_toolchain_fp") && strcmp(key, "min_disk_free_mb"))
+            return false;
+        if (json_get(row, key) != &row->children[i])
+            return false;
+    }
+    return true;
+}
+
+static const char *ff_parse_tasks(const struct ff_req_args *a,
+                                  struct fleet_fanout_task *tasks, size_t *count_out)
+{
+    const struct json_value *list = a->tasks;
+    if (!list || list->type != JSON_ARR) {
+        if (ff_parse_tasks_csv(json_get_str(list), &a->task_defaults, tasks, count_out))
+            return NULL;
+        return "tasks must be a non-empty comma-separated list or an array of task objects";
+    }
+    size_t count = json_size(list);
+    if (count == 0 || count > FLEET_FANOUT_MAX_TASKS)
+        return "tasks must contain 1 to 256 task objects";
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *row = json_at(list, i);
+        const char *name = json_get_str(json_get(row, "name"));
+        if (!zcl_fleet_fanout_clean_token(name, sizeof(tasks[i].name) - 1u))
+            return "each task object must have a valid name";
+        if (!ff_task_keys_valid(row))
+            return "task objects must use unique fields: name, required_os, required_toolchain_fp, min_disk_free_mb";
+        tasks[i] = a->task_defaults;
+        memcpy(tasks[i].name, name, strlen(name) + 1u);
+        const char *why = ff_task_requirements(row, &tasks[i]);
+        if (why)
+            return why;
+    }
+    *count_out = count;
+    return NULL;
 }
 
 static bool ff_push_assignments(struct json_value *data,
@@ -188,6 +244,7 @@ static bool ff_push_assignments(struct json_value *data,
         ok = json_push_kv_str(&row, "task", tasks[a->task_index].name) &&
              json_push_kv_int(&row, "weight_ms", (int64_t)tasks[a->task_index].weight_ms) &&
              json_push_kv_str(&row, "machine", machines[a->machine_index].id) &&
+             json_push_kv_str(&row, "os", machines[a->machine_index].os) &&
              json_push_kv_bool(&row, "is_local", machines[a->machine_index].is_local) &&
              json_push_kv_int(&row, "predicted_finish_ms", (int64_t)a->predicted_finish_ms) &&
              json_push_back(&arr, &row);
@@ -218,6 +275,7 @@ static bool ff_push_one_slice(struct json_value *arr,
         json_free(&s);
     }
     ok = ok && json_push_kv_str(&row, "machine", machines[m].id) &&
+         json_push_kv_str(&row, "os", machines[m].os) &&
          json_push_kv_bool(&row, "is_local", machines[m].is_local) &&
          json_push_kv_int(&row, "task_count", (int64_t)plan->machine_task_count[m]) &&
          json_push_kv_int(&row, "predicted_load_ms", (int64_t)plan->machine_load_ms[m]) &&
@@ -246,6 +304,7 @@ static bool ff_push_machine_slices(struct json_value *data,
 }
 
 static bool ff_push_skipped(struct json_value *data,
+                            const struct fleet_fanout_machine *machines,
                             const struct fleet_fanout_plan *plan)
 {
     struct json_value arr;
@@ -257,6 +316,7 @@ static bool ff_push_skipped(struct json_value *data,
         json_init(&row);
         json_set_object(&row);
         ok = json_push_kv_str(&row, "machine", plan->skipped[i].id) &&
+             json_push_kv_str(&row, "os", machines[plan->skipped[i].machine_index].os) &&
              json_push_kv_str(&row, "reason", plan->skipped[i].reason) &&
              json_push_back(&arr, &row);
         json_free(&row);
@@ -346,7 +406,7 @@ static bool ff_emit_reply(struct zcl_command_reply *reply,
     bool ok = ff_emit_metrics(d, args, plan, task_count, used, summary) &&
               ff_push_assignments(d, machines, tasks, plan) &&
               ff_push_machine_slices(d, machines, tasks, plan) &&
-              ff_push_skipped(d, plan);
+              ff_push_skipped(d, machines, plan);
     if (ok && rep) ok = ff_push_exec_results(d, machines, tasks, rep);
     return ok;
 }
@@ -363,16 +423,17 @@ static void ff_finalize_reply(struct zcl_command_reply *reply,
     }
     const struct fleet_fanout_slice_result *f = &rep->slices[rep->first_failed_idx];
     char why[256];
-    (void)snprintf(why, sizeof(why),
-                   "slice '%s' failed on machine '%s' (exit_code=%d)",
-                   tasks[f->task_index].name, machines[f->machine_index].id,
-                   f->exit_code);
+    int n = snprintf(why, sizeof(why),
+                     "slice '%s' failed on machine '%s' (exit_code=%d)",
+                     tasks[f->task_index].name, machines[f->machine_index].id,
+                     f->exit_code);
+    const char *message = n >= 0 && (size_t)n < sizeof(why) ? why : "fanout slice failed";
     (void)json_push_kv_str(&reply->data, "failed_slice", tasks[f->task_index].name);
     (void)json_push_kv_str(&reply->data, "failed_machine", machines[f->machine_index].id);
     (void)json_push_kv_int(&reply->data, "failed_exit_code", f->exit_code);
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                            ZCL_COMMAND_EXIT_FAILED, "FANOUT_SLICE_FAILED",
-                           "execute", false, true, why, "dev.fleet.fanout");
+                           "execute", false, true, message, "dev.fleet.fanout");
 }
 
 static bool ff_load_pool(const struct zcl_command_request *request,
@@ -457,8 +518,9 @@ void zcl_native_handle_dev_fleet_fanout(
         return;
     }
     size_t task_count = 0, machine_count = 0;
-    if (!ff_parse_tasks(&args, tasks, &task_count)) {
-        ff_fail(reply, "INVALID_TASKS", "tasks contains an empty or invalid token");
+    const char *why = ff_parse_tasks(&args, tasks, &task_count);
+    if (why) {
+        ff_fail(reply, "INVALID_TASKS", why);
         return;
     }
 #ifdef ZCL_TESTING

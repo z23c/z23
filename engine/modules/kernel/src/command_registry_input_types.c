@@ -1333,6 +1333,13 @@ static bool cr_owner_receipt_input(const struct zcl_command_spec *spec,
 static bool cr_special_text_input(const struct zcl_command_spec *spec, const char *key,
                                   const struct json_value *value, bool *type_ok)
 {
+    if (spec && !strcmp(spec->path, "dev.fleet.fanout") &&
+        (!strcmp(key, "required_os") || !strcmp(key, "required_toolchain_fp"))) {
+        const struct zcl_schema_field_desc *field = cr_leaf_schema_field(spec->path, key);
+        *type_ok = field && value->type == JSON_STR &&
+                   strlen(json_get_str(value)) <= (size_t)field->max_len_or_val;
+        return true;
+    }
     if (spec && !strcmp(spec->path, "ops.slot.install") && !strcmp(key, "require_pq")) {
         *type_ok = value->type == JSON_BOOL || cr_nonempty_str(value, zcl_command_registry_input_str_max(key));
         return true;

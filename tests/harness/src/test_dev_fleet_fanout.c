@@ -52,8 +52,11 @@ static struct fleet_fanout_machine ff_make_machine(
 {
     struct fleet_fanout_machine m;
     memset(&m, 0, sizeof(m));
-    (void)snprintf(m.id, sizeof(m.id), "%s", id);
-    (void)snprintf(m.arch, sizeof(m.arch), "%s", arch);
+    int id_len = snprintf(m.id, sizeof(m.id), "%s", id);
+    int arch_len = snprintf(m.arch, sizeof(m.arch), "%s", arch);
+    if (id_len < 0 || (size_t)id_len >= sizeof(m.id) ||
+        arch_len < 0 || (size_t)arch_len >= sizeof(m.arch))
+        return (struct fleet_fanout_machine){0};
     m.cpu_cores = cores;
     m.spare_pct = spare_pct;
     m.ram_free_mb = ram_mb;
@@ -72,9 +75,12 @@ static struct fleet_fanout_task ff_make_task(const char *name, uint64_t ms,
 {
     struct fleet_fanout_task t;
     memset(&t, 0, sizeof(t));
-    (void)snprintf(t.name, sizeof(t.name), "%s", name);
+    int name_len = snprintf(t.name, sizeof(t.name), "%s", name);
+    int arch_len = snprintf(t.required_arch, sizeof(t.required_arch), "%s", arch);
+    if (name_len < 0 || (size_t)name_len >= sizeof(t.name) ||
+        arch_len < 0 || (size_t)arch_len >= sizeof(t.required_arch))
+        return (struct fleet_fanout_task){0};
     t.weight_ms = ms;
-    (void)snprintf(t.required_arch, sizeof(t.required_arch), "%s", arch);
     t.min_ram_mb = ram;
     t.requires_c23 = c23;
     t.requires_ai = ai;
@@ -106,7 +112,8 @@ static int test_lpt_heterogeneous_pool(void)
         };
         for (size_t i = 0; i < 9; i++) {
             char name[32];
-            (void)snprintf(name, sizeof(name), "test_slice_%zu", i);
+            int n = snprintf(name, sizeof(name), "test_slice_%zu", i);
+            ASSERT(n > 0 && (size_t)n < sizeof(name));
             tasks[i] = ff_make_task(name, weights[i], "linux-x86_64", 4096, true, false);
         }
 
@@ -395,6 +402,70 @@ _test_next:;
     return failures;
 }
 
+#define FF_LINUX_FP "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define FF_WINDOWS_FP "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+static const struct fleet_fanout_machine ff_mixed_pool[] = {
+    {.id = "linux", .arch = "linux-x86_64", .os = "linux", .toolchain_fp = FF_LINUX_FP,
+     .cpu_cores = 8, .spare_pct = 80, .disk_free_mb = 4096,
+     .has_c23 = true, .healthy = true, .max_concurrent_jobs = 4},
+    {.id = "windows", .arch = "windows-x86_64", .os = "windows", .toolchain_fp = FF_WINDOWS_FP,
+     .cpu_cores = 8, .spare_pct = 80, .disk_free_mb = 1024,
+     .has_c23 = true, .healthy = true, .is_local = true, .max_concurrent_jobs = 4},
+    {.id = "unknown", .cpu_cores = 8, .spare_pct = 80,
+     .has_c23 = true, .healthy = true, .max_concurrent_jobs = 4},
+};
+
+static int test_portable_whole_jobs(void)
+{
+    int failures = 0;
+    TEST("fanout placement: portable whole jobs balance across Linux and Windows") {
+        const struct fleet_fanout_task tasks[] = {
+            {.name = "first", .weight_ms = 3000, .requires_c23 = true},
+            {.name = "second", .weight_ms = 2000, .requires_c23 = true},
+        };
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(ff_mixed_pool, 2, tasks, 2, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 2);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.machine_task_count[1], 1);
+        ASSERT(!plan.fell_back_to_local);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_placement_requirements(void)
+{
+    int failures = 0;
+    TEST("fanout placement: OS, exact toolchain and disk floors fail closed") {
+        const struct {
+            struct fleet_fanout_task task;
+            size_t host;
+            const char *other;
+            const char *unknown;
+        } cases[] = {
+            {{.required_os = "linux"}, 0, "os_mismatch", "os_unknown"},
+            {{.required_os = "windows"}, 1, "os_mismatch", "os_unknown"},
+            {{.required_toolchain_fp = FF_LINUX_FP}, 0, "toolchain_mismatch", "toolchain_unknown"},
+            {{.min_disk_free_mb = 4096}, 0, "insufficient_disk", "insufficient_disk"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct fleet_fanout_plan plan;
+            ASSERT(fleet_fanout_plan_build(ff_mixed_pool, 3, &cases[i].task, 1, 20, &plan));
+            ASSERT_EQ(plan.assignment_count, 1);
+            ASSERT_EQ(plan.assignments[0].machine_index, cases[i].host);
+            ASSERT_STR_EQ(ff_find_skip_reason(&plan, ff_mixed_pool[1u - cases[i].host].id),
+                          cases[i].other);
+            ASSERT_STR_EQ(ff_find_skip_reason(&plan, "unknown"), cases[i].unknown);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static unsigned ff_mock_calls;
 static const char *ff_rpc_body;
 
@@ -404,7 +475,8 @@ static const char *ff_rpc_body;
     "{\"pairing_id\":\"" pairing "\",\"pairing_state\":\"active\"," \
     "\"observation_state\":\"fresh\",\"live_reachability\":\"online\"," \
     "\"compute\":{\"arch\":\"fixture-arch\",\"cpu_cores\":32," \
-    "\"spare_cores_centi\":2560,\"ram_avail_mib\":32768,\"c23_ready\":true}}"
+    "\"spare_cores_centi\":2560,\"ram_avail_mib\":32768,\"c23_ready\":true," \
+    "\"os\":\"Win32\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\",\"disk_free_mib\":8192}}"
 
 static char *ff_mock_rpc(const char *method, const char *params)
 {
@@ -426,24 +498,24 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
             op = argv[i] + 12;
     }
     if (op && strcmp(op, "start") == 0) {
-        (void)snprintf(
+        int n = snprintf(
             out, cap,
             "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
             "\"ok\":true,\"data\":{\"state\":\"started\",\"job_id\":\"job%u\","
             "\"preflight_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
             ff_mock_calls);
-        return 0;
+        return n >= 0 && (size_t)n < cap ? 0 : -1;
     }
     bool fail = ff_mock_calls == 4;
     const char *state = fail ? "failed" : "passed";
     int rc = fail ? 2 : 0;
-    (void)snprintf(
+    int n = snprintf(
         out, cap,
         "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
         "\"ok\":true,\"data\":{\"state\":\"%s\",\"job_id\":\"job%u\","
         "\"exit_code\":%d}}",
         state, ff_mock_calls > 2 ? ff_mock_calls - 2 : 1, rc);
-    return 0;
+    return n >= 0 && (size_t)n < cap ? 0 : -1;
 }
 
 static int test_dry_run_command_handler(void)
@@ -466,12 +538,13 @@ static int test_dry_run_command_handler(void)
     TEST("dev.fleet.fanout handler: dry_run=true with machines_json returns zcl.fleet_fanout.v1") {
         struct ff_test_call c;
         char in[2048];
-        ASSERT(snprintf(
+        int n = snprintf(
             in, sizeof(in),
             "{\"kind\":\"test\",\"tasks\":\"test_models,test_rpc,test_sqlite,"
             "test_fleet_board,test_mining,test_api\","
             "\"dry_run\":true,\"min_spare_pct\":20,\"machines_json\":%s}",
-            pool_json) > 0);
+            pool_json);
+        ASSERT(n > 0 && (size_t)n < sizeof(in));
         ASSERT(ff_test_begin(&c, in));
         zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
         ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
@@ -567,6 +640,8 @@ static int test_live_command_handler(void)
         ASSERT(ff_test_begin(
             &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
                 "\"arch\":\"fixture-arch\",\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"required_os\":\"windows\",\"required_toolchain_fp\":\"" FF_WINDOWS_FP "\","
+                "\"min_disk_free_mb\":8192,"
                 "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"));
         ff_rpc_body = "{\"machines\":[" FF_ONLINE_COMPUTE_ROW(FF_PAIRING_ONE)
                       "," FF_ONLINE_COMPUTE_ROW(FF_PAIRING_TWO) "]}";
@@ -671,6 +746,159 @@ static const char *ff_reply_skip_reason(const struct zcl_command_reply *reply,
     return "";
 }
 
+static const struct json_value *ff_reply_assignment(const struct zcl_command_reply *reply,
+                                                     const char *name)
+{
+    const struct json_value *rows = json_get(&reply->data, "assignments");
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        if (strcmp(json_get_str(json_get(row, "task")), name) == 0)
+            return row;
+    }
+    return NULL;
+}
+
+static int test_json_placement_requirements(void)
+{
+    int failures = 0;
+    TEST("fanout JSON: placement fields support flat and nested machine snapshots") {
+        struct ff_test_call c;
+        char why[256];
+        ASSERT(ff_test_begin(&c,
+            "{\"kind\":\"build\",\"dry_run\":true,\"required_os\":\"\","
+            "\"required_toolchain_fp\":\"\",\"min_disk_free_mb\":0,\"tasks\":["
+            "{\"name\":\"compile\",\"required_os\":\"LINUX\",\"required_toolchain_fp\":\"" FF_LINUX_FP "\","
+            "\"min_disk_free_mb\":4096},{\"name\":\"lint\",\"required_os\":\"windows\",\"min_disk_free_mb\":1024},"
+            "{\"name\":\"dev-bin\",\"required_os\":\"macos\",\"min_disk_free_mb\":2048}],\"machines_json\":["
+            "{\"id\":\"linux\",\"os\":\"Linux\",\"toolchain_fp\":\"" FF_LINUX_FP "\",\"disk_free_mib\":4096,"
+            "\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true},"
+            "{\"id\":\"other-linux\",\"os\":\"linux\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\","
+            "\"disk_free_mb\":4096,\"cpu_cores\":16,\"spare_pct\":80,\"c23_ready\":true},"
+            "{\"id\":\"windows\",\"cpu_cores\":8,\"spare_pct\":80,"
+            "\"capabilities\":{\"os\":\"Win32\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\","
+            "\"disk_free_mb\":1024,\"c23_ready\":true}},"
+            "{\"id\":\"mac\",\"compute\":{\"os\":\"Darwin\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\","
+            "\"disk_free_mib\":2048,\"cpu_cores\":8,\"spare_cores_centi\":640,\"c23_ready\":true}}]}"));
+        ASSERT(zcl_command_registry_input_validate(c.request.spec, &c.input, why, sizeof(why)));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 0);
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "other-linux"), "toolchain_mismatch");
+        const struct json_value *linux_job = ff_reply_assignment(&c.reply, "compile");
+        const struct json_value *win_job = ff_reply_assignment(&c.reply, "lint");
+        const struct json_value *mac_job = ff_reply_assignment(&c.reply, "dev-bin");
+        ASSERT_STR_EQ(json_get_str(json_get(linux_job, "machine")), "linux");
+        ASSERT_STR_EQ(json_get_str(json_get(linux_job, "os")), "linux");
+        ASSERT_STR_EQ(json_get_str(json_get(win_job, "machine")), "windows");
+        ASSERT_STR_EQ(json_get_str(json_get(win_job, "os")), "windows");
+        ASSERT_STR_EQ(json_get_str(json_get(mac_job, "machine")), "mac");
+        ASSERT_STR_EQ(json_get_str(json_get(mac_job, "os")), "macos");
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_json_readiness_and_defaults(void)
+{
+    int failures = 0;
+    TEST("fanout JSON: snapshot readiness fails closed and CSV tasks inherit requirements") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(&c,
+            "{\"kind\":\"build\",\"dry_run\":true,\"tasks\":\"build\",\"required_os\":\"linux\","
+            "\"required_toolchain_fp\":\"" FF_LINUX_FP "\",\"min_disk_free_mb\":8192,\"machines_json\":["
+            "{\"id\":\"no-ready\",\"cpu_cores\":8,\"spare_pct\":80,\"has_c23\":true,"
+            "\"toolchain_fp\":\"" FF_LINUX_FP "\"},"
+            "{\"id\":\"caps-false\",\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true,"
+            "\"capabilities\":{\"c23_ready\":false}},"
+            "{\"id\":\"compute-false\",\"compute\":{\"cpu_cores\":8,\"spare_pct\":80,"
+            "\"has_c23\":true,\"c23_ready\":false}},"
+            "{\"id\":\"no-disk\",\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true,"
+            "\"os\":\"linux\",\"toolchain_fp\":\"" FF_LINUX_FP "\"},"
+            "{\"id\":\"low-disk\",\"compute\":{\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true,"
+            "\"os\":\"linux\",\"toolchain_fp\":\"" FF_LINUX_FP "\",\"disk_free_mb\":8191}}]}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 1);
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "no-ready"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "caps-false"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "compute-false"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "no-disk"), "insufficient_disk");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "low-disk"), "insufficient_disk");
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_json_compute_requires_c23_ready(void)
+{
+    int failures = 0;
+    TEST("fanout JSON: capability metadata requires affirmative C23 readiness") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(&c,
+            "{\"kind\":\"build\",\"dry_run\":true,\"tasks\":\"build\",\"machines_json\":["
+            "{\"id\":\"nested-has-c23\",\"compute\":{\"cpu_cores\":8,\"spare_pct\":80,\"has_c23\":true}},"
+            "{\"id\":\"disk-only\",\"compute\":{\"cpu_cores\":8,\"spare_pct\":80,\"disk_free_mib\":10000}},"
+            "{\"id\":\"empty-capabilities\",\"cpu_cores\":8,\"spare_pct\":80,\"capabilities\":{},\"has_c23\":true},"
+            "{\"id\":\"null-compute\",\"cpu_cores\":8,\"spare_pct\":80,\"compute\":null,\"has_c23\":true},"
+            "{\"id\":\"null-capabilities\",\"cpu_cores\":8,\"spare_pct\":80,\"capabilities\":null,\"has_c23\":true},"
+            "{\"id\":\"null-fingerprint\",\"cpu_cores\":8,\"spare_pct\":80,\"toolchain_fp\":null,\"has_c23\":true},"
+            "{\"id\":\"legacy\",\"cpu_cores\":8,\"spare_pct\":80}]}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "eligible_machines")), 1);
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "nested-has-c23"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "disk-only"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "empty-capabilities"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "null-compute"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "null-capabilities"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "null-fingerprint"), "missing_c23");
+        ASSERT_STR_EQ(json_get_str(json_get(ff_reply_assignment(&c.reply, "build"),
+                                          "machine")), "legacy");
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_invalid_json_requirements(void)
+{
+    int failures = 0;
+    TEST("fanout JSON: wrong types, oversized tokens and negative floors are rejected") {
+        const struct { const char *key; const char *value; } cases[] = {
+            {"required_os", "true"},
+            {"required_os", "\"abcdefghijklmnopqrstuvwxyzabcdef\""},
+            {"required_toolchain_fp", "null"},
+            {"required_toolchain_fp", "\"" FF_LINUX_FP "0\""},
+            {"required_toolchain_fp", "\"bad-fingerprint\""},
+            {"min_disk_free_mb", "\"123\""},
+            {"min_disk_free_mb", "-1"},
+            {"min_disk_free_mb", "1.5"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct ff_test_call c;
+            char input[256];
+            int n = snprintf(input, sizeof(input),
+                             "{\"tasks\":[{\"name\":\"build\",\"%s\":%s}],\"dry_run\":true}",
+                             cases[i].key, cases[i].value);
+            ASSERT(n >= 0 && (size_t)n < sizeof(input));
+            ASSERT(ff_test_begin(&c, input));
+            zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+            ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(c.reply.error.code, "INVALID_TASKS");
+            ASSERT(strstr(c.reply.error.message, cases[i].key) != NULL);
+            ff_test_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int test_unknown_live_remote_facts(void)
 {
     int failures = 0;
@@ -730,6 +958,28 @@ static void ff_local_machine_at_policy(struct fleet_fanout_machine *local,
     zcl_host_compute_policy_set_test_path(NULL);
 }
 
+static int test_local_placement_facts(void)
+{
+    int failures = 0;
+    TEST("fanout live pool: local OS and unknown fingerprint and disk") {
+        const struct mesh_status_compute compute = {0};
+        struct fleet_fanout_machine local;
+        zcl_fleet_fanout_test_local_machine(&local, &compute);
+#if defined(_WIN32)
+        ASSERT_STR_EQ(local.os, "windows");
+#elif defined(__APPLE__)
+        ASSERT_STR_EQ(local.os, "macos");
+#elif defined(__linux__)
+        ASSERT_STR_EQ(local.os, "linux");
+#endif
+        ASSERT_STR_EQ(local.toolchain_fp, "");
+        ASSERT_EQ(local.disk_free_mb, 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int test_unknown_live_local_facts(void)
 {
     int failures = 0;
@@ -771,6 +1021,7 @@ static int test_unknown_live_local_facts(void)
         ASSERT_EQ(local.cpu_cores, 0);
         ASSERT(fleet_fanout_plan_build(&local, 1, tasks, 1, 0, &plan));
         ASSERT_EQ(plan.unassigned_count, 1);
+        ASSERT_EQ(rmdir(dir), 0);
         PASS();
     }
 _test_next:;
@@ -789,11 +1040,18 @@ int test_dev_fleet_fanout(void)
     failures += test_constrained_task_first();
     failures += test_augmenting_path_assignment();
     failures += test_weights_tsv_parser();
+    failures += test_portable_whole_jobs();
+    failures += test_placement_requirements();
     failures += test_dry_run_command_handler();
     failures += test_live_command_handler();
     failures += test_partial_live_plan();
     failures += test_mesh_pool_shapes();
+    failures += test_json_placement_requirements();
+    failures += test_json_readiness_and_defaults();
+    failures += test_json_compute_requires_c23_ready();
+    failures += test_invalid_json_requirements();
     failures += test_unknown_live_remote_facts();
+    failures += test_local_placement_facts();
     failures += test_unknown_live_local_facts();
     if (!failures)
         printf("test_dev_fleet_fanout: all passed\n");

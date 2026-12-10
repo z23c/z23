@@ -36,6 +36,9 @@ struct fleet_fanout_machine {
     bool healthy;
     bool is_local;
     uint32_t max_concurrent_jobs;
+    char os[32];          /* Lowercase platform token, empty if unknown. */
+    char toolchain_fp[65]; /* Exact 64-hex fingerprint, empty if unknown. */
+    uint64_t disk_free_mb; /* MiB, zero if unknown. */
 };
 
 struct fleet_fanout_task {
@@ -45,6 +48,9 @@ struct fleet_fanout_task {
     uint64_t min_ram_mb;
     bool requires_c23;
     bool requires_ai;
+    char required_os[32];
+    char required_toolchain_fp[65]; /* Set for exact toolchain compatibility. */
+    uint64_t min_disk_free_mb;      /* MiB, zero for no floor. */
 };
 
 struct fleet_fanout_assignment {
