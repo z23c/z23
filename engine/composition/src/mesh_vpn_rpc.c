@@ -93,6 +93,12 @@ static void vpn_push_status_json(struct json_value *out,
                      (int64_t)st->tun.spoofed_refused);
     json_push_kv_int(out, "tun_out_ok", (int64_t)st->tun.outbound_ok);
     json_push_kv_int(out, "tun_out_refused", (int64_t)st->tun.outbound_refused);
+    json_push_kv_int(out, "tun_tx_packets", (int64_t)st->tun.tun_tx_packets);
+    json_push_kv_int(out, "tun_rx_packets", (int64_t)st->tun.tun_rx_packets);
+    json_push_kv_int(out, "tun_rx_drops_eagain", (int64_t)st->tun.tun_rx_drops_eagain);
+    json_push_kv_int(out, "tun_rx_drops_error", (int64_t)st->tun.tun_rx_drops_error);
+    json_push_kv_int(out, "tun_tx_drops", (int64_t)st->tun.tun_tx_drops);
+    json_push_kv_int(out, "tun_pump_batches", (int64_t)st->tun.tun_pump_batches);
     json_push_kv_int(out, "relay_sessions_opened",
                      (int64_t)st->relay.sessions_opened);
     json_push_kv_int(out, "relay_sessions_spliced",

@@ -14,6 +14,7 @@
 #include "config/mesh_ping.h"
 #include "config/mesh_relay.h"
 #include "mesh_tunnel_internal.h"
+#include "mesh_tun_internal.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
 #include "config/runtime.h"
@@ -106,6 +107,12 @@ static bool vpn_load_overlay_table_datadir(const char *datadir,
     }
     vpn_load_names_file(datadir, out);
     return true;
+}
+
+bool mesh_vpn_load_tun_table(struct mesh_overlay_table *out)
+{
+    /* TUN routes by address and has no need to load the peer aliases. */
+    return vpn_load_overlay_table_datadir(NULL, out);
 }
 
 bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
@@ -201,13 +208,6 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     vpn_unlock();
     mesh_relay_step();
     mesh_tunnel_relay_step();
-    struct mesh_tun_stats ts;
-    mesh_tun_get_stats(&ts);
-    if (ts.mode == MESH_TUN_MODE_ACTIVE) {
-        struct mesh_overlay_table table;
-        if (mesh_vpn_load_overlay_table(&table))
-            mesh_tun_pump_device(&table);
-    }
     supervisor_progress_idle(g_vpn_child);
 }
 

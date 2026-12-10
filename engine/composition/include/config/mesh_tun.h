@@ -27,6 +27,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(ZCL_TESTING) && defined(__linux__)
+#include <sys/types.h>
+#endif
+
 struct boot_svc_ctx;
 
 #define MESH_TUN_SERVICE_NAME "ip"
@@ -54,6 +58,12 @@ struct mesh_tun_stats {
     uint64_t outbound_refused;
     uint64_t bytes_in;
     uint64_t bytes_out;
+    uint64_t tun_tx_packets;      /* Packets sent from TUN to the mesh. */
+    uint64_t tun_rx_packets;      /* Complete packets written to TUN. */
+    uint64_t tun_rx_drops_eagain; /* TUN receive queue would block. */
+    uint64_t tun_rx_drops_error;  /* Short writes or other write failures. */
+    uint64_t tun_tx_drops;        /* TUN packets refused or not sent. */
+    uint64_t tun_pump_batches;    /* Nonempty TUN read batches. */
 };
 
 struct mesh_tun_observed_if {
@@ -108,14 +118,18 @@ void mesh_tun_close_device(void);
 enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     const uint8_t *pkt, size_t len, const struct mesh_overlay_table *table);
 
-/* Drain up to 16 non-blocking packets from an active /dev/net/tun device
- * and forward each via mesh_tun_send_packet. No-op when not ACTIVE. */
-void mesh_tun_pump_device(const struct mesh_overlay_table *table);
-
 void mesh_tun_set_inbound_sink(mesh_tun_inbound_sink_fn fn, void *ctx);
 void mesh_tun_get_stats(struct mesh_tun_stats *out);
 
 #ifdef ZCL_TESTING
+#ifdef __linux__
+typedef ssize_t (*mesh_tun_test_write_fn)(int fd, const void *pkt, size_t len);
+/* On success, the device owns the nonblocking packet fd. */
+bool mesh_tun_test_attach_fd(int fd, mesh_tun_test_write_fn write_fn);
+void mesh_tun_test_write_packet(const uint8_t *pkt, size_t len);
+bool mesh_tun_test_wait_for_batches(uint64_t batches);
+#endif
+
 struct mesh_tun_test_if_ops {
     int (*check_v4_conflict)(void *ctx, const char *ifname, char *conflict_out,
                              size_t conflict_cap);

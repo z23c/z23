@@ -13,10 +13,11 @@
 #include <stdint.h>
 
 void mesh_tun_dev_write(const uint8_t *pkt, size_t len);
-void mesh_tun_dev_snapshot(enum mesh_tun_mode *mode_out, bool *configured_out,
-                           bool *ipv4_ready_out, bool *ipv6_ready_out,
-                           uint16_t *mtu_out,
-                           char ifname_out[MESH_TUN_IFNAME_MAX],
-                           char reason_out[MESH_TUN_REASON_MAX]);
+void mesh_tun_dev_snapshot(struct mesh_tun_stats *out);
+bool mesh_vpn_load_tun_table(struct mesh_overlay_table *out);
+
+#ifdef ZCL_TESTING
+void mesh_tun_dev_reset_stats(void);
+#endif
 
 #endif /* ZCL_CONFIG_MESH_TUN_INTERNAL_H */

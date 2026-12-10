@@ -36,7 +36,7 @@ struct mesh_vpn_status {
 };
 
 /* Wire and tear down all Mesh VPN overlay services ("ping", "ip", and the
- * supervised SOCKS5/TUN pump). */
+ * supervised SOCKS5 and DNS services, and Linux TUN reader). */
 void mesh_vpn_wire(struct boot_svc_ctx *svc);
 void mesh_vpn_shutdown(void);
 

@@ -70,17 +70,28 @@ const char *mesh_tun_mode_string(enum mesh_tun_mode mode)
     return "off";
 }
 
+static struct net_manager *tun_net_manager_locked(void)
+{
+    struct boot_svc_ctx *svc = g_tun_ip_svc;
+    return svc && svc->msg_processor ? svc->msg_processor->net_mgr : NULL;
+}
+
 static bool tun_local_overlay_ip(struct mesh_overlay_ip *out)
 {
+    uint8_t pubkey[32];
+    tun_ip_lock();
 #ifdef ZCL_TESTING
-    if (g_tun_test_pub_set)
-        return mesh_overlay_derive_ip(g_tun_test_pub, out);
+    if (g_tun_test_pub_set) {
+        memcpy(pubkey, g_tun_test_pub, sizeof(pubkey));
+        tun_ip_unlock();
+        return mesh_overlay_derive_ip(pubkey, out);
+    }
 #endif
-    struct boot_svc_ctx *svc = g_tun_ip_svc;
-    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
-        return false;
-    return mesh_overlay_derive_ip(svc->msg_processor->net_mgr->identity_pub,
-                                  out);
+    struct net_manager *net = tun_net_manager_locked();
+    if (net)
+        memcpy(pubkey, net->identity_pub, sizeof(pubkey));
+    tun_ip_unlock();
+    return net && mesh_overlay_derive_ip(pubkey, out);
 }
 
 static enum mesh_stream_refusal tun_service_open(
@@ -244,11 +255,13 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
         atomic_fetch_add(&g_tun_out_refused, 1);
         return v;
     }
-    struct boot_svc_ctx *svc = g_tun_ip_svc;
+    tun_ip_lock();
+    struct net_manager *net = tun_net_manager_locked();
+    tun_ip_unlock();
     struct noise_transport_snapshot preferred;
     bool direct = false;
-    if (!svc || !svc->msg_processor ||
-        !boot_mesh_select_preferred_session(svc->msg_processor->net_mgr,
+    if (!net ||
+        !boot_mesh_select_preferred_session(net,
                                             peer->noise_pubkey, &preferred,
                                             &direct)) {
         atomic_fetch_add(&g_tun_out_refused, 1);
@@ -275,7 +288,7 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
         if (direct && !netbase_onlynet_onion() &&
             (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
              r == MESH_STREAM_REFUSED_UNAVAILABLE) &&
-            boot_mesh_select_tor_session(svc->msg_processor->net_mgr,
+            boot_mesh_select_tor_session(net,
                                          peer->noise_pubkey, &preferred))
             r = mesh_stream_open_bound(
                 MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &preferred,
@@ -306,9 +319,7 @@ void mesh_tun_get_stats(struct mesh_tun_stats *out)
     if (!out)
         return;
     memset(out, 0, sizeof(*out));
-    mesh_tun_dev_snapshot(&out->mode, &out->configured, &out->ipv4_ready,
-                          &out->ipv6_ready, &out->mtu, out->ifname,
-                          out->reason);
+    mesh_tun_dev_snapshot(out);
     out->inbound_ok = atomic_load_explicit(&g_tun_in_ok, memory_order_relaxed);
     out->inbound_refused =
         atomic_load_explicit(&g_tun_in_refused, memory_order_relaxed);
@@ -337,6 +348,7 @@ void mesh_tun_test_bind(struct boot_svc_ctx *svc)
 void mesh_tun_test_reset(void)
 {
     mesh_tun_close_device();
+    mesh_tun_dev_reset_stats();
     tun_ip_lock();
     g_tun_sink = NULL;
     g_tun_sink_ctx = NULL;

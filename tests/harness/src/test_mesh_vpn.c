@@ -49,6 +49,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #define VPN_TEST_PAIRED_AT INT64_C(1)
 #define VPN_TEST_EXPIRES INT64_C(4102444800)
 
@@ -1181,6 +1187,128 @@ static bool vpn_test_rpc(struct rpc_table *tbl, const char *method,
     json_free(&params);
     return ok;
 }
+
+#ifdef __linux__
+static unsigned tun_write_calls;
+
+static ssize_t tun_mock_write(int fd, const void *pkt, size_t len)
+{
+    (void)fd;
+    (void)pkt;
+    switch (tun_write_calls++) {
+    case 0: errno = EAGAIN; return -1;
+    case 1: return (ssize_t)len - 1;
+    case 2: errno = EIO; return -1;
+    case 3: errno = EINTR; return -1;
+    case 4: return (ssize_t)len;
+    default: errno = EINTR; return -1;
+    }
+}
+
+static bool tun_json_counter(const struct json_value *result, const char *key,
+                             int64_t expected)
+{
+    const struct json_value *field = json_get(result, key);
+    return field && field->type == JSON_INT && json_get_int(field) == expected;
+}
+
+static int run_tun_write_accounting_tests(void)
+{
+    int failures = 0;
+    int pair[2] = {-1, -1};
+    struct json_value result;
+    json_init(&result);
+    mesh_tun_test_reset();
+    tun_write_calls = 0;
+
+    TEST("TUN writes account for backpressure, short writes, errors and EINTR in status JSON") {
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                             0, pair), 0);
+        ASSERT(mesh_tun_test_attach_fd(pair[0], tun_mock_write));
+        pair[0] = -1; /* Device owns this descriptor. */
+        const uint8_t pkt[20] = {0x45};
+        for (size_t i = 0; i < 5u; i++)
+            mesh_tun_test_write_packet(pkt, sizeof(pkt));
+        ASSERT_EQ(tun_write_calls, 7u);
+
+        struct rpc_table rpc;
+        rpc_table_init(&rpc);
+        mesh_vpn_register_rpc(&rpc);
+        ASSERT(vpn_test_rpc(&rpc, "mesh_vpn_status", "{}", &result));
+        ASSERT(tun_json_counter(&result, "tun_rx_packets", 1));
+        ASSERT(tun_json_counter(&result, "tun_rx_drops_eagain", 1));
+        ASSERT(tun_json_counter(&result, "tun_rx_drops_error", 3));
+        ASSERT(tun_json_counter(&result, "tun_tx_packets", 0));
+        ASSERT(tun_json_counter(&result, "tun_tx_drops", 0));
+        ASSERT(tun_json_counter(&result, "tun_pump_batches", 0));
+        PASS();
+    } _test_next:;
+
+    mesh_tun_test_reset();
+    if (pair[0] >= 0)
+        (void)close(pair[0]);
+    if (pair[1] >= 0)
+        (void)close(pair[1]);
+    json_free(&result);
+    return failures;
+}
+
+static bool tun_queue_packets(int fd, size_t count)
+{
+    const uint8_t pkt[20] = {0x45};
+    for (size_t i = 0; i < count; i++) {
+        if (send(fd, pkt, sizeof(pkt), 0) != (ssize_t)sizeof(pkt))
+            return false;
+    }
+    return true;
+}
+
+static int run_tun_readiness_tests(void)
+{
+    int failures = 0;
+    int pair[2] = {-1, -1};
+    mesh_tun_test_reset();
+
+    TEST("TUN drains 128 queued packets in two batches, wakes again and joins on stop") {
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                             0, pair), 0);
+        /* Queue the complete burst before startup so batch boundaries are fixed. */
+        ASSERT(tun_queue_packets(pair[1], 128));
+        ASSERT(mesh_tun_test_attach_fd(pair[0], NULL));
+        int device_fd = pair[0];
+        pair[0] = -1;
+
+        /* No VPN supervisor is running. Both batches must come from fd readiness. */
+        ASSERT(mesh_tun_test_wait_for_batches(2));
+        struct mesh_vpn_status status;
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.tun.tun_pump_batches, UINT64_C(2));
+        ASSERT_EQ(status.tun.tun_tx_drops, UINT64_C(128));
+
+        ASSERT(tun_queue_packets(pair[1], 1));
+        ASSERT(mesh_tun_test_wait_for_batches(3));
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.tun.tun_pump_batches, UINT64_C(3));
+        ASSERT_EQ(status.tun.tun_tx_drops, UINT64_C(129));
+
+        mesh_tun_close_device();
+        ASSERT_EQ(fcntl(device_fd, F_GETFD), -1);
+        ASSERT_EQ(errno, EBADF);
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.tun.mode, MESH_TUN_MODE_OFF);
+        ASSERT_EQ(status.tun.tun_pump_batches, UINT64_C(3));
+        ASSERT_EQ(status.tun.tun_tx_drops, UINT64_C(129));
+        PASS();
+    } _test_next:;
+
+    mesh_tun_test_reset();
+    if (pair[0] >= 0)
+        (void)close(pair[0]);
+    if (pair[1] >= 0)
+        (void)close(pair[1]);
+    return failures;
+}
+#endif
 
 static int run_vpn_distcc_calibration_json_test(void)
 {
@@ -2318,6 +2446,10 @@ int test_mesh_vpn(void)
     failures += run_tun_preconfigured_tests();
     failures += run_tun_route_conflict_tests();
     failures += run_tun_v6_route_conflict_tests();
+#ifdef __linux__
+    failures += run_tun_write_accounting_tests();
+    failures += run_tun_readiness_tests();
+#endif
     failures += run_vpn_peer_transport_tests();
     failures += run_vpn_privacy_transport_tests();
     failures += run_vpn_direct_drop_tor_failover_tests();
