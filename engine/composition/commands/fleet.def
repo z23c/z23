@@ -1208,7 +1208,7 @@ ZCL_COMMAND_READY_COMMAND(
     0,
     "fleet,bundle,fetch,swarm,onion,land,git,sha256,verify",
     "zcl.fleet_bundle_fetch.input.v1", "zcl.fleet_bundle_fetch.v1",
-    "root,sha256,size,out,peer,peers,timeout_s,endpoint", "root,sha256,size,out",
+    "root,sha256,size,out,peer,peers,timeout_s,endpoint,endpoints", "root,sha256,size,out",
     "z23 fleet bundle fetch --root=<64hex> --sha256=<64hex> --size=1234 --out=/abs/new.bundle",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,

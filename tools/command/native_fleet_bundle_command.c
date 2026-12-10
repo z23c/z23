@@ -434,12 +434,18 @@ void zcl_native_fleet_bundle_offer_checked(const char *file, const char *sha256,
 
 /* Fetch */
 
+struct fbc_endpoint_list {
+    size_t count;
+    const char *raw[ZCL_FLEET_BUNDLE_PEERS_MAX];
+};
+
 struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;
     const char *peer, *endpoint;
     bool peer_is_noise;
     uint8_t peer_noise_fp[32];
     struct zcl_fleet_bundle_peer_list extra_peers;
+    struct fbc_endpoint_list extra_endpoints;
     int64_t timeout_s, provider_hint_count;
 };
 
@@ -464,6 +470,62 @@ static bool fbc_parse_timeout(const struct json_value *input,
     return true;
 }
 
+static bool fbc_endpoint_list_has(const struct fbc_endpoint_list *list,
+                                  const char *ep)
+{
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->raw[i], ep) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool fbc_has_any_noise_peer(const struct fbc_fetch_in *in)
+{
+    if (in->peer_is_noise)
+        return true;
+    for (size_t i = 0; i < in->extra_peers.count; i++) {
+        if (in->extra_peers.is_noise[i])
+            return true;
+    }
+    return false;
+}
+
+static bool fbc_parse_endpoints(const struct json_value *input,
+                                struct zcl_command_reply *reply,
+                                struct fbc_fetch_in *in)
+{
+    const struct json_value *arr = input ? json_get(input, "endpoints") : NULL;
+    if (!arr)
+        return true;
+    size_t n = (arr->type == JSON_ARR) ? json_size(arr) : 0;
+    if (arr->type != JSON_ARR || n == 0 || n > ZCL_FLEET_BUNDLE_PEERS_MAX) {
+        fbc_fail(reply, "BAD_ENDPOINT",
+                 "endpoints must be 1..8 numeric IP:port addresses",
+                 false, false, FBC_FETCH_CMD);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const struct json_value *it = json_at(arr, i);
+        const char *ep = (it && it->type == JSON_STR) ? json_get_str(it) : NULL;
+        if (!ep || !fbc_endpoint_ok(ep)) {
+            fbc_fail(reply, "BAD_ENDPOINT",
+                     "endpoints must be numeric IP:port addresses",
+                     false, false, FBC_FETCH_CMD);
+            return false;
+        }
+        if (!fbc_endpoint_list_has(&in->extra_endpoints, ep))
+            in->extra_endpoints.raw[in->extra_endpoints.count++] = ep;
+    }
+    if (!fbc_has_any_noise_peer(in)) {
+        fbc_fail(reply, "BAD_ENDPOINT",
+                 "endpoints requires at least one paired noise:<64 lowercase hex> peer",
+                 false, false, FBC_FETCH_CMD);
+        return false;
+    }
+    return true;
+}
+
 static bool fbc_parse_selector(const struct json_value *input, struct zcl_command_reply *reply,
                                struct fbc_fetch_in *in)
 {
@@ -485,7 +547,7 @@ static bool fbc_parse_selector(const struct json_value *input, struct zcl_comman
                  false, false, FBC_FETCH_CMD);
         return false;
     }
-    return true;
+    return fbc_parse_endpoints(input, reply, in);
 }
 
 /* Validate every field before anything is contacted. */
@@ -880,7 +942,7 @@ static bool fbc_poll_again(struct fbc_fetch_in *in, struct json_value *fwd,
     struct json_value data;
     bool waiting = false;
     if (!fbc_forward("fleet_bundle_fetch", fwd, reply, &data, FBC_FETCH_CMD,
-                     in->endpoint ? &waiting : NULL))
+                     (in->endpoint || in->extra_endpoints.count > 0) ? &waiting : NULL))
         return waiting;
     const char *state = fbc_str(&data, "state");
     bool complete = state && !strcmp(state, "complete");
@@ -990,6 +1052,31 @@ static bool fbc_board_inline(const struct fbc_fetch_in *in,
     return final;
 }
 
+static void fbc_try_add_extra_route(const char *route)
+{
+    if (!route || !route[0])
+        return;
+    struct zcl_command_reply ignore;
+    zcl_command_reply_init(&ignore, "zcl.fleet_bundle_fetch.v1");
+    (void)fbc_add_peer(route, &ignore);
+    zcl_command_reply_free(&ignore);
+}
+
+static void fbc_add_extra_routes(const struct fbc_fetch_in *in)
+{
+    for (size_t i = 0; i < in->extra_peers.count; i++) {
+        const char *p = in->extra_peers.raw[i];
+        if (!in->extra_peers.is_noise[i] &&
+            (!in->peer || strcmp(p, in->peer) != 0))
+            fbc_try_add_extra_route(p);
+    }
+    for (size_t i = 0; i < in->extra_endpoints.count; i++) {
+        const char *ep = in->extra_endpoints.raw[i];
+        if (!in->endpoint || strcmp(ep, in->endpoint) != 0)
+            fbc_try_add_extra_route(ep);
+    }
+}
+
 static void fbc_fetch_remote(struct fbc_fetch_in *in,
                              struct zcl_command_reply *reply,
                              bool continuation)
@@ -1008,14 +1095,7 @@ static void fbc_fetch_remote(struct fbc_fetch_in *in,
         const char *route = in->peer_is_noise ? in->endpoint : in->peer;
         if (route && !fbc_add_peer(route, reply)) return;
     }
-    for (size_t i = 0; i < in->extra_peers.count; i++) {
-        if (!in->extra_peers.is_noise[i]) {
-            struct zcl_command_reply ignore;
-            zcl_command_reply_init(&ignore, "zcl.fleet_bundle_fetch.v1");
-            (void)fbc_add_peer(in->extra_peers.raw[i], &ignore);
-            zcl_command_reply_free(&ignore);
-        }
-    }
+    fbc_add_extra_routes(in);
     fbc_fetch_poll(in, reply);
 }
 

@@ -7632,6 +7632,39 @@ static bool tag_tcp_publish(struct tag_world *w)
     return ok;
 }
 
+static bool tag_swarm_tcp_endpoints_ok(const struct tag_world *w)
+{
+    struct zcl_app_offer_row rows[4];
+    memset(rows, 0, sizeof(rows));
+    for (size_t i = 0; i < 4; i++) {
+        rows[i].offer = w->offer;
+        rows[i].has_v2 = (i < 3);
+        (void)snprintf(rows[i].offer_v2.route.transport,
+                       sizeof(rows[i].offer_v2.route.transport),
+                       "%s", i < 3 ? "tcp" : "tor");
+    }
+    (void)snprintf(rows[0].offer_v2.route.peer_identity, 65,
+                   "1111111111111111111111111111111111111111111111111111111111111111");
+    (void)snprintf(rows[0].offer_v2.route.endpoint, 64, "198.51.100.10:8033");
+    (void)snprintf(rows[1].offer_v2.route.peer_identity, 65,
+                   "2222222222222222222222222222222222222222222222222222222222222222");
+    (void)snprintf(rows[1].offer_v2.route.endpoint, 64, "198.51.100.20:8033");
+    (void)snprintf(rows[2].offer_v2.route.peer_identity, 65,
+                   "3333333333333333333333333333333333333333333333333333333333333333");
+    (void)snprintf(rows[2].offer_v2.route.endpoint, 64, "198.51.100.10:8033");
+    (void)snprintf(rows[3].offer.onion, sizeof(rows[3].offer.onion), "%s", TAG_ENDPOINT);
+    struct json_value in;
+    json_init(&in); json_set_object(&in);
+    bool ok = zcl_app_offer_push_swarm_peers(&rows[0], rows, 4u, &in);
+    const struct json_value *peers = json_get(&in, "peers");
+    const struct json_value *eps = json_get(&in, "endpoints");
+    ok = ok && peers && peers->type == JSON_ARR && json_size(peers) == 3u &&
+         eps && eps->type == JSON_ARR && json_size(eps) == 1u &&
+         !strcmp(json_get_str(json_at(eps, 0)), "198.51.100.20:8033");
+    json_free(&in);
+    return ok;
+}
+
 static bool tag_swarm_peers_filter_ok(const struct tag_world *w)
 {
     struct zcl_app_offer_row rows[3];
@@ -7646,9 +7679,10 @@ static bool tag_swarm_peers_filter_ok(const struct tag_world *w)
     struct json_value in;
     json_init(&in); json_set_object(&in);
     bool ok = zcl_app_offer_push_swarm_peers(&rows[0], rows, 3u, &in) &&
-              json_get(&in, "peers") == NULL;
+              json_get(&in, "peers") == NULL &&
+              json_get(&in, "endpoints") == NULL;
     json_free(&in);
-    return ok;
+    return ok && tag_swarm_tcp_endpoints_ok(w);
 }
 
 static bool tag_mixed_route_prefers_tcp(const struct tag_world *w)

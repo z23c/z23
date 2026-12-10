@@ -3070,9 +3070,118 @@ static bool mp_setup_seeders(struct sw_node *seed_a, struct sw_node *seed_b,
            memcmp(oa->root, ob.root, 32) == 0;
 }
 
+static bool mp_endpoints_code_is(const struct json_value *in, const char *code)
+{
+    struct zcl_command_request req;
+    memset(&req, 0, sizeof(req));
+    req.input = in;
+    struct zcl_command_reply rep;
+    zcl_command_reply_init(&rep, "zcl.fleet_bundle_fetch.v1");
+    zcl_native_handle_fleet_bundle_fetch(&req, &rep);
+    bool match = rep.status != ZCL_COMMAND_STATUS_PASSED &&
+                 strcmp(rep.error.code, code) == 0;
+    zcl_command_reply_free(&rep);
+    return match;
+}
+
+static void mp_ep_base(struct json_value *in, const char *out_path,
+                       const char *peer_or_null)
+{
+    const char *hex64 =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    json_init(in); json_set_object(in);
+    json_push_kv_str(in, "root", hex64);
+    json_push_kv_str(in, "sha256", hex64);
+    json_push_kv_int(in, "size", 64);
+    json_push_kv_str(in, "out", out_path);
+    if (peer_or_null)
+        json_push_kv_str(in, "peer", peer_or_null);
+}
+
+static int bundle_case_multi_peer_endpoints(void)
+{
+    int failures = 0;
+    const char *noise_a =
+        "noise:1111111111111111111111111111111111111111111111111111111111111111";
+    char dir[256], p_miss[320];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_swarm_ep", "ep");
+    (void)snprintf(p_miss, sizeof(p_miss), "%s/missing.bundle", dir);
+    struct json_value in, arr, s;
+
+    /* 1) endpoints without any noise peer must fail closed with BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, NULL);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, "198.51.100.20:8033"); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: endpoints without noise peer refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 2) non-numeric hostname in endpoints refused BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, noise_a);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, "evil.example.com:8033"); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: hostname in endpoints refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 3) empty endpoints array refused BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, noise_a);
+    json_init(&arr); json_set_array(&arr);
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: empty endpoints array refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 4) non-array endpoints refused BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, noise_a);
+    json_push_kv_str(&in, "endpoints", "198.51.100.20:8033");
+    SW_CHECK("multi-peer: non-array endpoints refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 5) non-string element in endpoints refused BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, noise_a);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_int(&s, 123); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: non-string element in endpoints refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 6) >8 endpoints refused BAD_ENDPOINT */
+    mp_ep_base(&in, p_miss, noise_a);
+    json_init(&arr); json_set_array(&arr);
+    for (size_t i = 0; i <= ZCL_FLEET_BUNDLE_PEERS_MAX; i++) {
+        json_init(&s); json_set_str(&s, "198.51.100.20:8033"); json_push_back(&arr, &s); json_free(&s);
+    }
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: >8 endpoints refused BAD_ENDPOINT",
+             mp_endpoints_code_is(&in, "BAD_ENDPOINT"));
+    json_free(&in);
+
+    /* 7) valid endpoints paired with peers:["noise:..."] passes parse validation
+     *    (reaches OUT_EXISTS on existing temp dir rather than BAD_ENDPOINT) */
+    mp_ep_base(&in, dir, NULL);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, noise_a); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "peers", &arr); json_free(&arr);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, "198.51.100.20:8033"); json_push_back(&arr, &s); json_free(&s);
+    json_init(&s); json_set_str(&s, "198.51.100.20:8033"); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "endpoints", &arr); json_free(&arr);
+    SW_CHECK("multi-peer: valid endpoints with peers:[noise] accepted past parse",
+             mp_endpoints_code_is(&in, "OUT_EXISTS"));
+    json_free(&in);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int bundle_case_multi_peer_swarm(void)
 {
-    int failures = bundle_case_multi_peer_parse();
+    int failures = bundle_case_multi_peer_parse() +
+                   bundle_case_multi_peer_endpoints();
     struct sw_node seed_a, seed_b, leech;
     memset(&seed_a, 0, sizeof(seed_a));
     memset(&seed_b, 0, sizeof(seed_b));

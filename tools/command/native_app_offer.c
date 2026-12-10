@@ -1165,31 +1165,58 @@ static bool aor_same_carrier(const struct zcl_app_offer *a,
            !strcmp(a->sha256, b->sha256);
 }
 
-static bool aor_peer_seen(const char seen[8][72], size_t count, const char *p)
+static bool aor_str_seen(const char seen[8][72], size_t count, const char *p)
 {
     for (size_t i = 0; i < count; i++)
         if (!strcmp(seen[i], p)) return true;
     return false;
 }
 
+static bool aor_append_str(char seen[8][72], size_t *n_seen,
+                           const char *val, struct json_value *arr)
+{
+    if (!val || !val[0] || *n_seen >= 8u || aor_str_seen(seen, *n_seen, val))
+        return true;
+    (void)snprintf(seen[(*n_seen)++], 72, "%s", val);
+    struct json_value item;
+    json_init(&item);
+    json_set_str(&item, val);
+    bool ok = json_push_back(arr, &item);
+    json_free(&item);
+    return ok;
+}
+
+static const char *aor_tcp_endpoint(const struct zcl_app_offer_row *row)
+{
+    if (!row || !row->has_v2 || strcmp(row->offer_v2.route.transport, "tcp") != 0)
+        return NULL;
+    return row->offer_v2.route.endpoint[0] ? row->offer_v2.route.endpoint : NULL;
+}
+
 static bool aor_append_swarm_peer(const struct zcl_app_offer_row *primary,
                                   const struct zcl_app_offer_row *row,
                                   char seen[8][72], size_t *n_seen,
-                                  struct json_value *arr)
+                                  char ep_seen[8][72], size_t *n_ep,
+                                  struct json_value *arr,
+                                  struct json_value *ep_arr)
 {
     if (!aor_same_carrier(&primary->offer, &row->offer))
         return true;
     char cbuf[72];
     const char *cand = zcl_app_offer_peer_selector(row, cbuf);
-    if (!cand || !cand[0] || aor_peer_seen(seen, *n_seen, cand))
+    size_t before = *n_seen;
+    if (!aor_append_str(seen, n_seen, cand, arr))
+        return false;
+    if (*n_seen == before)
         return true;
-    (void)snprintf(seen[(*n_seen)++], 72, "%s", cand);
-    struct json_value item;
-    json_init(&item);
-    json_set_str(&item, cand);
-    bool ok = json_push_back(arr, &item);
-    json_free(&item);
-    return ok;
+    const char *ep = aor_tcp_endpoint(row);
+    return !ep || aor_append_str(ep_seen, n_ep, ep, ep_arr);
+}
+
+static bool aor_push_if_nonempty(struct json_value *in, const char *key,
+                                 const struct json_value *arr)
+{
+    return json_size(arr) == 0 || json_push_kv(in, key, arr);
 }
 
 bool zcl_app_offer_push_swarm_peers(const struct zcl_app_offer_row *primary,
@@ -1198,20 +1225,26 @@ bool zcl_app_offer_push_swarm_peers(const struct zcl_app_offer_row *primary,
 {
     if (!primary || !rows || count < 2u || !in)
         return true;
-    char pbuf[72], seen[8][72];
+    char pbuf[72], seen[8][72], ep_seen[8][72];
     const char *p0 = zcl_app_offer_peer_selector(primary, pbuf);
     if (!p0 || !p0[0])
         return true;
     (void)snprintf(seen[0], sizeof(seen[0]), "%s", p0);
-    size_t n_seen = 1u;
-    struct json_value arr;
-    json_init(&arr);
-    json_set_array(&arr);
+    size_t n_seen = 1u, n_ep = 0u;
+    const char *ep0 = aor_tcp_endpoint(primary);
+    if (ep0)
+        (void)snprintf(ep_seen[n_ep++], sizeof(ep_seen[0]), "%s", ep0);
+    struct json_value arr, ep_arr;
+    json_init(&arr); json_set_array(&arr);
+    json_init(&ep_arr); json_set_array(&ep_arr);
     bool ok = true;
-    for (size_t i = 0; ok && i < count && n_seen < 8u; i++)
-        ok = aor_append_swarm_peer(primary, &rows[i], seen, &n_seen, &arr);
-    if (ok && n_seen > 1u)
-        ok = json_push_kv(in, "peers", &arr);
+    for (size_t i = 0; ok && i < count && n_seen < 8u; i++) {
+        ok = aor_append_swarm_peer(primary, &rows[i], seen, &n_seen,
+                                   ep_seen, &n_ep, &arr, &ep_arr);
+    }
+    ok = ok && aor_push_if_nonempty(in, "peers", &arr) &&
+         aor_push_if_nonempty(in, "endpoints", &ep_arr);
     json_free(&arr);
+    json_free(&ep_arr);
     return ok;
 }
