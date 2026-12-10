@@ -9,6 +9,7 @@
 #include "config/mesh_ping.h"
 #include "boot_mesh_status_internal.h"
 #include "config/boot_internal.h"
+#include "config/mesh_relay.h"
 #include "config/mesh_stream.h"
 
 #include "base/serialize_le.h"
@@ -28,14 +29,29 @@
 
 #define PING_TAG "net.mesh_ping"
 #define MESH_PING_PENDING_MAX 16u
+#define MESH_PING_RELAY_REQ_BYTES (MESH_RELAY_SERVICE_MAGIC_LEN + MESH_PING_REQ_BYTES)
+
+static const uint8_t k_ping_relay_magic[MESH_RELAY_SERVICE_MAGIC_LEN] = {
+    'Z', 'P', 'N', 'G'
+};
 
 struct mesh_ping_pending {
     bool used;
     bool done;
     uint32_t token;
+    uint32_t relay_handle;
+    uint8_t relay_resp[MESH_PING_RESP_BYTES];
+    size_t relay_resp_len;
     uint8_t nonce[8];
     int64_t sent_mono_us;
     struct mesh_ping_result result;
+};
+
+struct mesh_ping_relay_in {
+    bool used;
+    uint32_t handle;
+    uint8_t buf[MESH_PING_RELAY_REQ_BYTES];
+    size_t len;
 };
 
 static zcl_mutex_t g_ping_lock;
@@ -44,6 +60,7 @@ static zcl_once_t g_ping_once = ZCL_ONCE_INIT;
 static struct boot_svc_ctx *g_ping_svc;
 static bool g_ping_registered;
 static struct mesh_ping_pending g_pending[MESH_PING_PENDING_MAX];
+static struct mesh_ping_relay_in g_relay_in[MESH_PING_PENDING_MAX];
 static uint32_t g_next_token = 1u;
 static _Atomic uint64_t g_ping_handled;
 
@@ -118,6 +135,196 @@ static struct mesh_ping_pending *ping_alloc_locked(const uint8_t nonce[8],
     return NULL;
 }
 
+static bool ping_build_response(const uint8_t req[MESH_PING_REQ_BYTES],
+                                uint8_t resp[MESH_PING_RESP_BYTES])
+{
+    struct mesh_overlay_ip local_ip;
+    if (!ping_local_overlay_ip(&local_ip))
+        return false;
+    memcpy(resp, req, 16);
+    int64_t now_ms = clock_now_wall_ms();
+    zcl_write_u64_be(resp + 16, (uint64_t)now_ms);
+    memcpy(resp + 24, local_ip.ipv4, 4);
+    memcpy(resp + 28, local_ip.ipv6, 16);
+    return true;
+}
+
+static void ping_apply_reply_locked(struct mesh_ping_pending *slot,
+                                    const uint8_t *payload, size_t len,
+                                    int64_t now_mono_us)
+{
+    bool valid = payload && len == MESH_PING_RESP_BYTES &&
+                 memcmp(payload, slot->nonce, 8) == 0 &&
+                 (int64_t)zcl_read_u64_be(payload + 8) == slot->sent_mono_us;
+    if (valid) {
+        slot->result.ok = true;
+        slot->result.refusal = MESH_STREAM_OK;
+        slot->result.rtt_us = now_mono_us >= slot->sent_mono_us
+                                  ? (now_mono_us - slot->sent_mono_us)
+                                  : 0;
+        slot->result.responder_unix_ms = (int64_t)zcl_read_u64_be(payload + 16);
+        memcpy(slot->result.responder_ip.ipv4, payload + 24, 4);
+        memcpy(slot->result.responder_ip.ipv6, payload + 28, 16);
+    } else {
+        slot->result.ok = false;
+        slot->result.refusal = MESH_STREAM_REFUSED_MALFORMED;
+    }
+    slot->done = true;
+    zcl_cond_broadcast(&g_ping_cond);
+}
+
+static struct mesh_ping_pending *ping_find_by_relay_locked(uint32_t handle)
+{
+    if (handle == 0)
+        return NULL;
+    for (size_t i = 0; i < MESH_PING_PENDING_MAX; i++) {
+        if (g_pending[i].used && g_pending[i].relay_handle == handle)
+            return &g_pending[i];
+    }
+    return NULL;
+}
+
+static struct mesh_ping_relay_in *ping_relay_in_find_locked(uint32_t handle)
+{
+    if (handle == 0)
+        return NULL;
+    for (size_t i = 0; i < MESH_PING_PENDING_MAX; i++) {
+        if (g_relay_in[i].used && g_relay_in[i].handle == handle)
+            return &g_relay_in[i];
+    }
+    return NULL;
+}
+
+static bool ping_relay_on_deliver(const uint8_t origin_pubkey[32],
+                                  const uint8_t relay_pubkey[32],
+                                  uint32_t handle, void *ctx)
+{
+    (void)origin_pubkey;
+    (void)relay_pubkey;
+    (void)ctx;
+    bool ok = false;
+    ping_lock();
+    for (size_t i = 0; i < MESH_PING_PENDING_MAX; i++) {
+        if (!g_relay_in[i].used) {
+            memset(&g_relay_in[i], 0, sizeof(g_relay_in[i]));
+            g_relay_in[i].used = true;
+            g_relay_in[i].handle = handle;
+            ok = true;
+            break;
+        }
+    }
+    ping_unlock();
+    return ok;
+}
+
+static void ping_relay_client_data(uint32_t handle, const uint8_t *data,
+                                   size_t len)
+{
+    int64_t now_mono_us = platform_time_monotonic_us();
+    bool close_now = false;
+    ping_lock();
+    struct mesh_ping_pending *slot = ping_find_by_relay_locked(handle);
+    if (slot && !slot->done) {
+        size_t space = MESH_PING_RESP_BYTES - slot->relay_resp_len;
+        if (len > space) {
+            ping_apply_reply_locked(slot, NULL, 0, now_mono_us);
+            close_now = true;
+        } else {
+            if (len > 0) {
+                memcpy(slot->relay_resp + slot->relay_resp_len, data, len);
+                slot->relay_resp_len += len;
+            }
+            if (slot->relay_resp_len == MESH_PING_RESP_BYTES) {
+                ping_apply_reply_locked(slot, slot->relay_resp,
+                                        MESH_PING_RESP_BYTES, now_mono_us);
+                close_now = true;
+            }
+        }
+    }
+    ping_unlock();
+    if (close_now)
+        (void)mesh_relay_close(handle);
+}
+
+static void ping_relay_responder_data(uint32_t handle, const uint8_t *data,
+                                      size_t len)
+{
+    uint8_t req[MESH_PING_REQ_BYTES];
+    bool ready = false, invalid = false;
+    ping_lock();
+    struct mesh_ping_relay_in *in = ping_relay_in_find_locked(handle);
+    if (in) {
+        size_t space = MESH_PING_RELAY_REQ_BYTES - in->len;
+        if (len > space) {
+            memset(in, 0, sizeof(*in));
+            invalid = true;
+        } else {
+            if (len > 0) {
+                memcpy(in->buf + in->len, data, len);
+                in->len += len;
+            }
+            if (in->len == MESH_PING_RELAY_REQ_BYTES) {
+                if (memcmp(in->buf, k_ping_relay_magic,
+                           MESH_RELAY_SERVICE_MAGIC_LEN) == 0) {
+                    memcpy(req, in->buf + MESH_RELAY_SERVICE_MAGIC_LEN,
+                           sizeof(req));
+                    ready = true;
+                } else {
+                    invalid = true;
+                }
+                memset(in, 0, sizeof(*in));
+            }
+        }
+    }
+    ping_unlock();
+    if (invalid) {
+        (void)mesh_relay_close(handle);
+        return;
+    }
+    if (!ready)
+        return;
+    uint8_t resp[MESH_PING_RESP_BYTES];
+    if (ping_build_response(req, resp) &&
+        mesh_relay_send(handle, resp, sizeof(resp)))
+        atomic_fetch_add(&g_ping_handled, 1);
+    (void)mesh_relay_close(handle);
+}
+
+static void ping_relay_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
+                               const uint8_t *data, size_t len, bool is_client,
+                               void *ctx)
+{
+    (void)peer_pubkey;
+    (void)ctx;
+    if (is_client)
+        ping_relay_client_data(handle, data, len);
+    else
+        ping_relay_responder_data(handle, data, len);
+}
+
+static void ping_relay_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
+                                enum mesh_stream_refusal reason, bool is_client,
+                                void *ctx)
+{
+    (void)peer_pubkey;
+    (void)ctx;
+    ping_lock();
+    if (is_client) {
+        struct mesh_ping_pending *slot = ping_find_by_relay_locked(handle);
+        if (slot && !slot->done) {
+            slot->done = true;
+            slot->result.ok = false;
+            slot->result.refusal = reason;
+            zcl_cond_broadcast(&g_ping_cond);
+        }
+    } else {
+        struct mesh_ping_relay_in *in = ping_relay_in_find_locked(handle);
+        if (in)
+            memset(in, 0, sizeof(*in));
+    }
+    ping_unlock();
+}
+
 static enum mesh_stream_refusal ping_service_open(
     struct mesh_stream *st, const uint8_t *payload, size_t len,
     uint8_t *reply, size_t reply_cap, size_t *reply_len, void *ctx)
@@ -128,15 +335,9 @@ static enum mesh_stream_refusal ping_service_open(
     *reply_len = 0;
     if (!payload || len != MESH_PING_REQ_BYTES)
         return MESH_STREAM_REFUSED_MALFORMED;
-    struct mesh_overlay_ip local_ip;
-    if (!ping_local_overlay_ip(&local_ip))
-        return MESH_STREAM_REFUSED_UNAVAILABLE;
     uint8_t resp[MESH_PING_RESP_BYTES];
-    memcpy(resp, payload, 16);
-    int64_t now_ms = clock_now_wall_ms();
-    zcl_write_u64_be(resp + 16, (uint64_t)now_ms);
-    memcpy(resp + 24, local_ip.ipv4, 4);
-    memcpy(resp + 28, local_ip.ipv6, 16);
+    if (!ping_build_response(payload, resp))
+        return MESH_STREAM_REFUSED_UNAVAILABLE;
     if (!mesh_stream_send(st, resp, sizeof(resp)))
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     atomic_fetch_add(&g_ping_handled, 1);
@@ -154,28 +355,8 @@ static void ping_service_data(struct mesh_stream *st, const uint8_t *payload,
     int64_t now_mono_us = platform_time_monotonic_us();
     ping_lock();
     struct mesh_ping_pending *slot = ping_find_locked(token);
-    if (slot && !slot->done) {
-        bool valid = payload && len == MESH_PING_RESP_BYTES &&
-                     memcmp(payload, slot->nonce, 8) == 0 &&
-                     (int64_t)zcl_read_u64_be(payload + 8) ==
-                         slot->sent_mono_us;
-        if (valid) {
-            slot->result.ok = true;
-            slot->result.refusal = MESH_STREAM_OK;
-            slot->result.rtt_us = now_mono_us >= slot->sent_mono_us
-                                      ? (now_mono_us - slot->sent_mono_us)
-                                      : 0;
-            slot->result.responder_unix_ms =
-                (int64_t)zcl_read_u64_be(payload + 16);
-            memcpy(slot->result.responder_ip.ipv4, payload + 24, 4);
-            memcpy(slot->result.responder_ip.ipv6, payload + 28, 16);
-        } else {
-            slot->result.ok = false;
-            slot->result.refusal = MESH_STREAM_REFUSED_MALFORMED;
-        }
-        slot->done = true;
-        zcl_cond_broadcast(&g_ping_cond);
-    }
+    if (slot && !slot->done)
+        ping_apply_reply_locked(slot, payload, len, now_mono_us);
     ping_unlock();
     mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
 }
@@ -222,14 +403,23 @@ void mesh_ping_wire(struct boot_svc_ctx *svc)
             ping_unlock();
         }
     }
+    const struct mesh_relay_hooks relay_hooks = {
+        .on_deliver = ping_relay_on_deliver,
+        .on_data = ping_relay_on_data,
+        .on_close = ping_relay_on_close,
+        .ctx = NULL,
+    };
+    (void)mesh_relay_register_service(k_ping_relay_magic, &relay_hooks);
 }
 
 void mesh_ping_shutdown(void)
 {
+    mesh_relay_unregister_service(k_ping_relay_magic);
     ping_lock();
     bool was_reg = g_ping_registered;
     g_ping_registered = false;
     g_ping_svc = NULL;
+    memset(g_relay_in, 0, sizeof(g_relay_in));
     for (size_t i = 0; i < MESH_PING_PENDING_MAX; i++) {
         if (g_pending[i].used && !g_pending[i].done) {
             g_pending[i].done = true;
@@ -268,6 +458,45 @@ static enum mesh_stream_refusal ping_open_stream(
     return r;
 }
 
+static enum mesh_stream_refusal ping_open_via_relay(
+    const uint8_t peer_static[32], const uint8_t req[MESH_PING_REQ_BYTES],
+    uint32_t token)
+{
+    uint32_t handle = 0;
+    enum mesh_stream_refusal r =
+        mesh_relay_open_service(peer_static, k_ping_relay_magic, &handle);
+    if (r != MESH_STREAM_OK)
+        return r;
+    ping_lock();
+    struct mesh_ping_pending *slot = ping_find_locked(token);
+    if (slot)
+        slot->relay_handle = handle;
+    ping_unlock();
+    uint8_t pkt[MESH_PING_RELAY_REQ_BYTES];
+    memcpy(pkt, k_ping_relay_magic, MESH_RELAY_SERVICE_MAGIC_LEN);
+    memcpy(pkt + MESH_RELAY_SERVICE_MAGIC_LEN, req, MESH_PING_REQ_BYTES);
+    if (!mesh_relay_send(handle, pkt, sizeof(pkt))) {
+        (void)mesh_relay_close(handle);
+        return MESH_STREAM_REFUSED_UNAVAILABLE;
+    }
+    return MESH_STREAM_OK;
+}
+
+static enum mesh_stream_refusal ping_open_with_fallback(
+    const uint8_t peer_static[32], const uint8_t req[MESH_PING_REQ_BYTES],
+    uint32_t token)
+{
+    uint64_t stream_id = 0;
+    enum mesh_stream_refusal r =
+        ping_open_stream(peer_static, req, token, &stream_id);
+    if (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
+        r == MESH_STREAM_REFUSED_UNAVAILABLE) {
+        if (ping_open_via_relay(peer_static, req, token) == MESH_STREAM_OK)
+            return MESH_STREAM_OK;
+    }
+    return r;
+}
+
 bool mesh_ping_start(const uint8_t peer_static[32], uint32_t *token_out,
                      enum mesh_stream_refusal *refusal_out)
 {
@@ -299,9 +528,8 @@ bool mesh_ping_start(const uint8_t peer_static[32], uint32_t *token_out,
     uint8_t req[MESH_PING_REQ_BYTES];
     memcpy(req, nonce, 8);
     zcl_write_u64_be(req + 8, (uint64_t)sent_mono_us);
-    uint64_t stream_id = 0;
     enum mesh_stream_refusal r =
-        ping_open_stream(peer_static, req, token, &stream_id);
+        ping_open_with_fallback(peer_static, req, token);
     if (r != MESH_STREAM_OK) {
         mesh_ping_cancel(token);
         if (refusal_out)
@@ -334,11 +562,16 @@ void mesh_ping_cancel(uint32_t token)
 {
     if (token == 0)
         return;
+    uint32_t rh = 0;
     ping_lock();
     struct mesh_ping_pending *slot = ping_find_locked(token);
-    if (slot)
+    if (slot) {
+        rh = slot->relay_handle;
         memset(slot, 0, sizeof(*slot));
+    }
     ping_unlock();
+    if (rh != 0)
+        (void)mesh_relay_close(rh);
 }
 
 bool mesh_ping_peer(const uint8_t peer_static[32],
@@ -373,8 +606,11 @@ bool mesh_ping_peer(const uint8_t peer_static[32],
         }
         int64_t now_ms = platform_time_monotonic_ms();
         if (now_ms >= deadline_ms) {
+            uint32_t rh = slot->relay_handle;
             memset(slot, 0, sizeof(*slot));
             ping_unlock();
+            if (rh != 0)
+                (void)mesh_relay_close(rh);
             result_out->ok = false;
             result_out->timed_out = true;
             result_out->refusal = MESH_STREAM_ENDED_IDLE;
@@ -405,6 +641,7 @@ void mesh_ping_test_reset(void)
 {
     ping_lock();
     memset(g_pending, 0, sizeof(g_pending));
+    memset(g_relay_in, 0, sizeof(g_relay_in));
     atomic_store_explicit(&g_ping_handled, 0, memory_order_relaxed);
     ping_unlock();
 }

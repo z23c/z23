@@ -39,6 +39,7 @@ void *relay_make_tag(enum relay_role role, size_t idx, uint32_t gen);
 enum relay_role relay_parse_tag(void *ptr, size_t *idx_out, uint32_t *gen_out);
 bool relay_local_pubkey(uint8_t out[32]);
 bool relay_peer_has_tunnel_cap(const uint8_t peer_pub[32]);
+bool relay_pick_relay_peer(const uint8_t target_pub[32], uint8_t relay_out[32]);
 enum mesh_stream_refusal relay_open_stream(
     const uint8_t peer_static[32], const uint8_t open_wire[MESH_RELAY_OPEN_LEN],
     void *service_state, uint64_t *stream_id_out);

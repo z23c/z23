@@ -1931,6 +1931,8 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         mesh_tunnel_test_bind(&svc);
         mesh_tunnel_test_reset();
         mesh_tunnel_relay_test_bind(&svc);
+        mesh_ping_test_bind(&svc);
+        mesh_ping_test_reset();
 
         uint16_t echo_port = 0;
         echo_ls = rtun_test_listen(&echo_port);
@@ -1991,6 +1993,27 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         char junk[8];
         ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
 
+        /* Shared "rel" magic demux: mesh_ping falls back to 1-hop "ZPNG"
+         * alongside "ZTUN" when A has no direct/Tor session to B. */
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        uint32_t ping_tok = 0;
+        enum mesh_stream_refusal ping_ref = MESH_STREAM_REFUSED_UNAVAILABLE;
+        uint64_t handled_before = mesh_ping_handled_total();
+        ASSERT(mesh_ping_start(f.status_peer.noise_pub, &ping_tok, &ping_ref));
+        ASSERT(ping_tok != 0 && ping_ref == MESH_STREAM_OK);
+        nm.num_nodes = 4;
+        mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, PLATFORM_SOCKET_INVALID, &echo_conn);
+        struct mesh_ping_result ping_res;
+        memset(&ping_res, 0, sizeof(ping_res));
+        ASSERT(mesh_ping_take_result(ping_tok, &ping_res));
+        ASSERT(ping_res.ok);
+        ASSERT_EQ(ping_res.refusal, MESH_STREAM_OK);
+        ASSERT(mesh_ping_handled_total() == handled_before + 1u);
+
         PASS();
     } _test_next:;
 
@@ -2001,6 +2024,8 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     rtun_test_close_sock(&echo_conn);
     rtun_test_close_sock(&echo_ls);
     mesh_relay_test_clear_local_pubkey();
+    mesh_ping_test_reset();
+    mesh_ping_test_bind(NULL);
     mesh_tunnel_relay_test_reset();
     mesh_tunnel_test_reset();
     mesh_tunnel_test_bind(NULL);

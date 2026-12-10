@@ -19,6 +19,8 @@
 struct boot_svc_ctx;
 
 #define MESH_RELAY_BUF_CAP MESH_RELAY_WINDOW
+#define MESH_RELAY_SERVICE_MAGIC_LEN 4u
+#define MESH_RELAY_SERVICES_MAX      4u
 
 struct mesh_relay_stats {
     uint64_t sessions_opened;
@@ -66,8 +68,26 @@ void mesh_relay_step(void);
 /* Thread-safe snapshot of relay counters. */
 void mesh_relay_get_stats(struct mesh_relay_stats *out);
 
-/* Install or clear local endpoint callbacks (pass NULL to clear). */
+/* Install or clear legacy single-consumer endpoint callbacks (pass NULL to
+ * clear). When set, raw delivered streams bypass magic-based sub-service
+ * demux (preserving raw-byte splice tests). */
 void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks);
+
+/* Register or unregister a 4-byte in-band magic sub-service ("ZTUN", "ZPNG",
+ * "Z23C") on the shared 1-hop "rel" endpoint demux. */
+bool mesh_relay_register_service(
+    const uint8_t magic[MESH_RELAY_SERVICE_MAGIC_LEN],
+    const struct mesh_relay_hooks *hooks);
+void mesh_relay_unregister_service(
+    const uint8_t magic[MESH_RELAY_SERVICE_MAGIC_LEN]);
+
+/* Pick any live paired 1-hop relay peer R (R != target, R != local) and open
+ * a relayed stream bound to the registered sub-service `magic`. Must be called
+ * outside mesh_stream's lane lock. */
+enum mesh_stream_refusal mesh_relay_open_service(
+    const uint8_t target_pubkey[32],
+    const uint8_t magic[MESH_RELAY_SERVICE_MAGIC_LEN],
+    uint32_t *handle_out);
 
 /* Open a 1-hop relayed stream to `target_pubkey` through `relay_pubkey`.
  * Must be called outside mesh_stream's lane lock. */

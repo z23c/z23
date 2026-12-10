@@ -21,6 +21,7 @@
 #include "net/netbase.h"
 #include "net/noise_transport.h"
 #include "platform/time_compat.h"
+#include "services/mesh_overlay_addr.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
 
@@ -160,6 +161,59 @@ bool relay_peer_has_tunnel_cap(const uint8_t peer_pub[32])
                                         MESH_PAIRING_CAP_TUNNEL);
 }
 
+static bool relay_peer_is_paired(const uint8_t peer_pub[32])
+{
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open)
+        return false;
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    return db_mesh_pairing_noise_allows(ndb, peer_pub, now,
+                                        MESH_PAIRING_CAP_STATUS_READ);
+}
+
+bool relay_pick_relay_peer(const uint8_t target_pub[32], uint8_t relay_out[32])
+{
+    if (!target_pub || !relay_out)
+        return false;
+    memset(relay_out, 0, 32);
+    /* Under -onlynet=onion, never bridge an unreachable peer via a 3rd-party
+     * relay hop automatically. */
+    if (netbase_onlynet_onion())
+        return false;
+    relay_lock();
+    struct boot_svc_ctx *svc = g_relay_svc;
+    relay_unlock();
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
+        return false;
+    uint8_t local_pub[32];
+    if (!relay_local_pubkey(local_pub))
+        return false;
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open)
+        return false;
+    struct db_mesh_pairing rows[MESH_OVERLAY_TABLE_MAX];
+    int count = db_mesh_pairing_list(ndb, rows, MESH_OVERLAY_TABLE_MAX);
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    for (int i = 0; i < count; i++) {
+        /* Asymmetric pair join stores STATUS_READ locally for the inviter;
+         * the relay enforces MESH_PAIRING_CAP_TUNNEL inbound on "rel". */
+        if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_STATUS_READ, now))
+            continue;
+        if (memcmp(rows[i].peer_noise_pubkey, target_pub, 32) == 0 ||
+            memcmp(rows[i].peer_noise_pubkey, local_pub, 32) == 0)
+            continue;
+        struct noise_transport_snapshot snap;
+        bool direct = false;
+        if (!boot_mesh_select_preferred_session(
+                svc->msg_processor->net_mgr, rows[i].peer_noise_pubkey,
+                &snap, &direct))
+            continue;
+        memcpy(relay_out, rows[i].peer_noise_pubkey, 32);
+        return true;
+    }
+    return false;
+}
+
 static void relay_splice_try_reclaim_locked(struct relay_splice_slot *s)
 {
     if (s->state == SPLICE_FREE || s->dial_in_progress || s->a_live || s->b_live)
@@ -234,7 +288,10 @@ static enum mesh_stream_refusal relay_validate_splice_open(
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     if (memcmp(local_pub, target_pub, sizeof(local_pub)) == 0)
         return MESH_STREAM_REFUSED_MALFORMED;
-    if (!relay_peer_has_tunnel_cap(target_pub))
+    /* Outbound target B must be actively paired with this relay (STATUS_READ
+     * covers asymmetric pair-join rows); B enforces MESH_PAIRING_CAP_TUNNEL
+     * inbound on both this relay and origin A. */
+    if (!relay_peer_is_paired(target_pub))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     return MESH_STREAM_OK;
 }

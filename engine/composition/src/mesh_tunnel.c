@@ -876,11 +876,14 @@ static enum mesh_stream_refusal tunnel_open_or_relay(
         tunnel_open_stream(peer_static, header, header_len, s, stream_id_out);
     if (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
         r == MESH_STREAM_REFUSED_UNAVAILABLE) {
-        r = mesh_tunnel_relay_open(peer_static, header, header_len, s->sock,
+        enum mesh_stream_refusal r_rel =
+            mesh_tunnel_relay_open(peer_static, header, header_len, s->sock,
                                    s->prefix, s->prefix_len, s->listener_id,
                                    stream_id_out);
-        if (r == MESH_STREAM_OK)
+        if (r_rel == MESH_STREAM_OK) {
+            r = MESH_STREAM_OK;
             *relayed_out = true;
+        }
     }
     return r;
 }

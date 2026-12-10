@@ -66,7 +66,6 @@ struct rtun_slot {
 };
 
 static struct rtun_slot g_rtuns[MESH_TUNNEL_RELAY_MAX];
-static struct boot_svc_ctx *g_rtun_svc;
 static zcl_mutex_t g_rtun_lock;
 static _Atomic int g_rtun_lock_state;
 
@@ -306,39 +305,9 @@ static void rtun_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
     rtun_unlock();
 }
 
-/* ── Outbound fallback: select any live paired relay peer R ────────────── */
-
-static bool rtun_pick_relay_peer(const uint8_t target_static[32],
-                                 uint8_t relay_out[32])
-{
-    memset(relay_out, 0, 32);
-    struct boot_svc_ctx *svc = g_rtun_svc;
-    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
-        return false;
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open)
-        return false;
-    struct db_mesh_pairing rows[MESH_OVERLAY_TABLE_MAX];
-    int count = db_mesh_pairing_list(ndb, rows, MESH_OVERLAY_TABLE_MAX);
-    int64_t now = (int64_t)platform_time_wall_time_t();
-    const uint8_t *local_pub = svc->msg_processor->net_mgr->identity_pub;
-    for (int i = 0; i < count; i++) {
-        if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_TUNNEL, now))
-            continue;
-        if (memcmp(rows[i].peer_noise_pubkey, target_static, 32) == 0 ||
-            memcmp(rows[i].peer_noise_pubkey, local_pub, 32) == 0)
-            continue;
-        struct noise_transport_snapshot snap;
-        bool direct = false;
-        if (!boot_mesh_select_preferred_session(
-                svc->msg_processor->net_mgr, rows[i].peer_noise_pubkey,
-                &snap, &direct))
-            continue;
-        memcpy(relay_out, rows[i].peer_noise_pubkey, 32);
-        return true;
-    }
-    return false;
-}
+static const uint8_t k_rtun_magic[MESH_RELAY_SERVICE_MAGIC_LEN] = {
+    'Z', 'T', 'U', 'N'
+};
 
 enum mesh_stream_refusal mesh_tunnel_relay_open(
     const uint8_t target_static[32], const uint8_t *header, size_t header_len,
@@ -350,13 +319,10 @@ enum mesh_stream_refusal mesh_tunnel_relay_open(
     if (!target_static || !header || header_len != 8u ||
         sock == PLATFORM_SOCKET_INVALID || prefix_len > 32u)
         return MESH_STREAM_REFUSED_MALFORMED;
-    uint8_t relay_pub[32];
-    if (!rtun_pick_relay_peer(target_static, relay_pub))
-        return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
 
     uint32_t handle = 0;
     enum mesh_stream_refusal r =
-        mesh_relay_open_via(relay_pub, target_static, &handle);
+        mesh_relay_open_service(target_static, k_rtun_magic, &handle);
     if (r != MESH_STREAM_OK)
         return r;
 
@@ -586,8 +552,8 @@ void mesh_tunnel_relay_step(void)
 
 void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc)
 {
+    (void)svc;
     rtun_lock();
-    g_rtun_svc = svc;
     for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++)
         rtun_slot_clear_locked(&g_rtuns[i]);
     rtun_unlock();
@@ -597,16 +563,15 @@ void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc)
         .on_close = rtun_on_close,
         .ctx = NULL,
     };
-    mesh_relay_set_hooks(&hooks);
+    (void)mesh_relay_register_service(k_rtun_magic, &hooks);
 }
 
 void mesh_tunnel_relay_shutdown(void)
 {
-    mesh_relay_set_hooks(NULL);
+    mesh_relay_unregister_service(k_rtun_magic);
     platform_socket_t to_close[MESH_TUNNEL_RELAY_MAX];
     size_t n = 0;
     rtun_lock();
-    g_rtun_svc = NULL;
     for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
         if (g_rtuns[i].used && g_rtuns[i].sock != PLATFORM_SOCKET_INVALID)
             to_close[n++] = g_rtuns[i].sock;
