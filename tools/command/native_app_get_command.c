@@ -1313,8 +1313,34 @@ static bool ag_attempt(struct ag_request *r, const struct zcl_app_offer_row *row
     zcl_command_reply_free(&attempt); return ok;
 }
 
+static bool ag_row_is_tcp(const struct zcl_app_offer_row *row)
+{
+    return row && row->has_v2 && !strcmp(row->offer_v2.route.transport, "tcp");
+}
+
+/* Stable-partition direct Noise/TCP rows ahead of Tor rows so automatic
+ * selection prefers the fast direct route first and falls back to Tor. */
+static void ag_order_direct_first(struct ag_request *r)
+{
+    if (!r || !r->rows || r->count < 2u || r->offer ||
+        zcl_package_copy_confirmed(r->input))
+        return;
+    size_t write = 0;
+    for (size_t i = 0; i < r->count; i++) {
+        if (!ag_row_is_tcp(&r->rows[i])) continue;
+        if (i != write) {
+            struct zcl_app_offer_row tmp = r->rows[i];
+            memmove(&r->rows[write + 1], &r->rows[write],
+                    (i - write) * sizeof(*r->rows));
+            r->rows[write] = tmp;
+        }
+        write++;
+    }
+}
+
 static void ag_attempts(struct ag_request *r, const struct zcl_app_offer *identity)
 {
+    ag_order_direct_first(r);
     size_t attempted = 0;
     int64_t deadline = platform_time_monotonic_ms() + AG_BUDGET_MS;
     struct zcl_command_error last = {0};

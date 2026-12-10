@@ -7596,6 +7596,24 @@ static bool tag_tcp_publish(struct tag_world *w)
     return ok;
 }
 
+static bool tag_mixed_route_prefers_tcp(const struct tag_world *w)
+{
+    struct asf_leaf leaf;
+    asf_open(&leaf);
+    int fetches = g_tag.fetches;
+    bool ok = json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
+        json_push_kv_str(&leaf.in, "name", w->name) &&
+        json_push_kv_str(&leaf.in, "root", w->offer.root) &&
+        json_push_kv_str(&leaf.in, "publisher", w->offer.publisher) &&
+        asf_pass("app.get", &leaf) &&
+        !strcmp(asf_get(&leaf, "offer_schema"), ZCL_APP_OFFER_V2_SCHEMA) &&
+        g_tag.fetches == fetches + 1 &&
+        !strcmp(g_tag.fetch_peer, TAG_NOISE_PEER) &&
+        !strcmp(g_tag.fetch_endpoint, TAG_TCP_ENDPOINT);
+    asf_close(&leaf);
+    return ok && tag_remove_plan_stage();
+}
+
 static bool tag_mixed_route_fallback(struct tag_world *w)
 {
     struct zcl_app_offer legacy = w->offer;
@@ -7603,7 +7621,11 @@ static bool tag_mixed_route_fallback(struct tag_world *w)
     char text[TAG_TEXT];
     bool ok = zcl_app_offer_format(&legacy, text, sizeof(text));
     const struct tag_post_spec post = {text, "apps", FLEET_BOARD_KIND_OFFER, false};
-    if (ok) ok = tag_board_add_as(&post, 60, 0x5a);
+    /* Place the Tor v1 offer STRICTLY NEWER than the TCP v2 offer (index 0
+     * on the board) to prove automatic app.get still prefers direct TCP first
+     * and falls back to Tor only when direct fails. */
+    if (ok) ok = tag_board_add_at(&post, tag_board_clock() + 10, 0x5a);
+    if (ok) ok = tag_mixed_route_prefers_tcp(w);
     struct asf_leaf leaf;
     asf_open(&leaf);
     int fetches = g_tag.fetches;
