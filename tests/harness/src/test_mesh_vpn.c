@@ -14,8 +14,11 @@
 #include "config/mesh_ping.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tun.h"
+#include "config/mesh_tunnel.h"
 #include "config/mesh_vpn.h"
 #include "config/runtime.h"
+#include "json/json.h"
+#include "rpc/server.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
 #include "test/mesh_term_fixture.h"
@@ -1146,6 +1149,138 @@ static int run_vpn_direct_drop_tor_failover_tests(void)
     return failures;
 }
 
+static bool vpn_test_rpc(struct rpc_table *tbl, const char *method,
+                         const char *arg_json, struct json_value *out)
+{
+    struct json_value params;
+    json_init(&params);
+    json_set_array(&params);
+    struct json_value arg;
+    json_init(&arg);
+    if (!json_read(&arg, arg_json, strlen(arg_json))) {
+        json_free(&params);
+        return false;
+    }
+    json_push_back(&params, &arg);
+    json_free(&arg);
+    json_init(out);
+    const struct rpc_command *cmd = rpc_table_find(tbl, method);
+    bool ok = cmd && cmd->actor(&params, false, out);
+    json_free(&params);
+    return ok;
+}
+
+static int run_vpn_alias_and_tunnel_resolve_tests(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "magicdns_cli");
+    struct mesh_term_fixture f;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    struct rpc_table tbl;
+    memset(&svc, 0, sizeof(svc));
+    memset(&dbsvc, 0, sizeof(dbsvc));
+    memset(&runtime, 0, sizeof(runtime));
+    rpc_table_init(&tbl);
+    bool fixture_open = false;
+
+    TEST("mesh vpn magicdns cli: alias persistence, conflict refusal, and tunnel alias resolution") {
+        ASSERT(mesh_term_fixture_open(&f, dir));
+        fixture_open = true;
+        ASSERT(mesh_term_pair_row(
+            &f, &f.term_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        ASSERT(mesh_term_pair_row(
+            &f, &f.status_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+
+        svc.datadir = dir;
+        dbsvc.node_db = &f.ndb;
+        dbsvc.started = true;
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        mesh_stream_test_bind(&svc);
+        mesh_stream_test_reset();
+        mesh_vpn_wire(&svc);
+        mesh_tunnel_test_bind(&svc);
+        mesh_tunnel_test_reset();
+        mesh_vpn_register_rpc(&tbl);
+        mesh_tunnel_register_rpc(&tbl);
+
+        char pid_hex[65], alias[MESH_OVERLAY_ALIAS_MAX], refusal[32];
+        ASSERT(mesh_vpn_set_alias(f.term_peer.pairing.pairing_id, "ALPHA.Z23",
+                                  pid_hex, alias, refusal));
+        ASSERT_STR_EQ(pid_hex, f.term_peer.pairing.pairing_id);
+        ASSERT_STR_EQ(alias, "alpha");
+
+        struct mesh_overlay_table loaded;
+        ASSERT(mesh_vpn_load_overlay_table(&loaded));
+        bool ambiguous = false;
+        const struct mesh_overlay_entry *hit =
+            mesh_overlay_resolve(&loaded, "alpha.z23", &ambiguous);
+        ASSERT(hit != NULL && !ambiguous);
+        ASSERT_STR_EQ(hit->alias, "alpha");
+
+        /* Duplicate and invalid aliases are refused without mutating disk. */
+        ASSERT(!mesh_vpn_set_alias(f.status_peer.pairing.pairing_id, "alpha",
+                                   pid_hex, alias, refusal));
+        ASSERT_STR_EQ(refusal, "alias_taken");
+        ASSERT_STR_EQ(pid_hex, "");
+        ASSERT(!mesh_vpn_set_alias(f.status_peer.pairing.pairing_id,
+                                   "bad..label", pid_hex, alias, refusal));
+        ASSERT_STR_EQ(refusal, "alias_invalid");
+
+        /* Tunnel allow/deny resolve alpha.z23 to canonical 64-hex pairing id. */
+        struct json_value res;
+        ASSERT(vpn_test_rpc(
+            &tbl, "mesh_tunnel_allow",
+            "{\"peer\":\"alpha.z23\",\"port\":2222,\"why\":\"magicdns\"}",
+            &res));
+        ASSERT(json_get_bool(json_get(&res, "ok")));
+        json_free(&res);
+
+        struct mesh_tunnel_allow_row rows[4];
+        size_t total = 0;
+        ASSERT_EQ(mesh_tunnel_allow_list(rows, 4, &total), (size_t)1);
+        ASSERT_EQ(total, (size_t)1);
+        ASSERT_STR_EQ(rows[0].peer, f.term_peer.pairing.pairing_id);
+        ASSERT_EQ(rows[0].port, (uint16_t)2222);
+
+        ASSERT(vpn_test_rpc(&tbl, "mesh_tunnel_deny",
+                            "{\"peer\":\"alpha.z23\",\"port\":2222}", &res));
+        ASSERT(json_get_bool(json_get(&res, "ok")));
+        json_free(&res);
+        ASSERT_EQ(mesh_tunnel_allow_list(rows, 4, &total), (size_t)0);
+
+        /* RPC remove clears alias from <datadir>/mesh_names. */
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_name",
+                            "{\"peer\":\"alpha.z23\",\"remove\":true}", &res));
+        ASSERT(json_get_bool(json_get(&res, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "alias")), "");
+        json_free(&res);
+
+        ASSERT(mesh_vpn_load_overlay_table(&loaded));
+        ASSERT(mesh_overlay_resolve(&loaded, "alpha.z23", &ambiguous) == NULL);
+        PASS();
+    } _test_next:;
+
+    mesh_tunnel_test_reset();
+    mesh_tunnel_test_bind(NULL);
+    mesh_vpn_shutdown();
+    mesh_stream_test_reset();
+    mesh_stream_test_bind(NULL);
+    app_runtime_set_current(NULL);
+    if (fixture_open)
+        mesh_term_fixture_close(&f);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -1159,6 +1294,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_peer_transport_tests();
     failures += run_vpn_privacy_transport_tests();
     failures += run_vpn_direct_drop_tor_failover_tests();
+    failures += run_vpn_alias_and_tunnel_resolve_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

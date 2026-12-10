@@ -54,7 +54,17 @@ void mesh_vpn_status(struct mesh_vpn_status *out);
 const char *mesh_vpn_peer_transport(const uint8_t peer_noise[32],
                                     bool *connected_out);
 
-/* Register node RPCs: mesh_ping, mesh_vpn_up, mesh_vpn_down, mesh_vpn_status. */
+/* Assign or clear a friendly MagicDNS alias (e.g. "laptop" -> "laptop.z23")
+ * for one paired peer and persist <datadir>/mesh_names atomically. Passing
+ * NULL or "" as alias_opt clears the peer's alias. Refuses unknown/ambiguous
+ * peers, invalid DNS labels, and duplicate aliases without mutating disk. */
+bool mesh_vpn_set_alias(const char *peer_query, const char *alias_opt,
+                        char pairing_id_out[65],
+                        char alias_out[MESH_OVERLAY_ALIAS_MAX],
+                        char refusal_out[32]);
+
+/* Register node RPCs: mesh_ping, mesh_vpn_up, mesh_vpn_down, mesh_vpn_status,
+ * mesh_vpn_name. */
 void mesh_vpn_register_rpc(struct rpc_table *table);
 
 #endif /* ZCL_CONFIG_MESH_VPN_H */

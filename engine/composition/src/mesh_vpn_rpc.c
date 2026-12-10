@@ -222,6 +222,47 @@ static bool rpc_mesh_vpn_status(const struct json_value *params, bool help,
     return rpc_mesh_vpn_state_op(help, "mesh_vpn_status {}", false, result);
 }
 
+static bool rpc_mesh_vpn_name(const struct json_value *params, bool help,
+                              struct json_value *result)
+{
+    if (help) {
+        json_set_str(result,
+                     "mesh_vpn_name {\"peer\":\"<alias|ip|pairing_id>\","
+                     "\"name\":\"<alias>\",\"remove\":false}");
+        return true;
+    }
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *peer = boot_rpc_input_str(in, "peer");
+    const char *name = boot_rpc_input_str(in, "name");
+    const struct json_value *rval = in ? json_get(in, "remove") : NULL;
+    bool remove = (rval && rval->type == JSON_BOOL && json_get_bool(rval));
+    if (!peer || !peer[0])
+        return rpc_mesh_vpn_state_op(false, "", false, result);
+    if (!remove && (!name || !name[0])) {
+        json_set_object(result);
+        json_push_kv_bool(result, "ok", false);
+        json_push_kv_str(result, "refusal", "missing_name");
+        return true;
+    }
+    char pid_hex[65], alias[MESH_OVERLAY_ALIAS_MAX], refusal[32];
+    bool ok = mesh_vpn_set_alias(peer, remove ? "" : name, pid_hex, alias,
+                                 refusal);
+    json_set_object(result);
+    json_push_kv_bool(result, "ok", ok);
+    if (!ok) {
+        json_push_kv_str(result, "refusal", refusal[0] ? refusal : "refused");
+        return true;
+    }
+    json_push_kv_str(result, "pairing_id", pid_hex);
+    json_push_kv_str(result, "alias", alias);
+    struct mesh_vpn_status st;
+    mesh_vpn_status(&st);
+    struct mesh_overlay_table table;
+    mesh_vpn_load_overlay_table(&table);
+    vpn_push_status_json(result, &st, &table);
+    return true;
+}
+
 void mesh_vpn_register_rpc(struct rpc_table *table)
 {
     if (!table) {
@@ -233,6 +274,7 @@ void mesh_vpn_register_rpc(struct rpc_table *table)
         {"mesh", "mesh_vpn_up", rpc_mesh_vpn_up, true},
         {"mesh", "mesh_vpn_down", rpc_mesh_vpn_down, true},
         {"mesh", "mesh_vpn_status", rpc_mesh_vpn_status, true},
+        {"mesh", "mesh_vpn_name", rpc_mesh_vpn_name, true},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++)
         rpc_table_must_append(table, &commands[i]);

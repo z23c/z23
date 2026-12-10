@@ -5,9 +5,11 @@
  * them. Every refusal is the tunnel's own named token. */
 
 #include "config/mesh_tunnel.h"
+#include "config/mesh_vpn.h"
 #include "boot_mesh_invite_private.h"
 #include "boot_rpc_json_helpers.h"
 
+#include "base/hex.h"
 #include "json/json.h"
 #include "rpc/server.h"
 #include "util/log_macros.h"
@@ -47,12 +49,44 @@ static void tun_refuse(struct json_value *result,
              mesh_tunnel_refusal_string(reason));
 }
 
+/* Accept either a canonical 64-hex pairing id (verbatim) or an overlay alias,
+ * <alias>.z23, unique hex prefix, or overlay IPv4/IPv6 resolved via the live
+ * overlay table. Returns false with a named refusal when unresolved. */
+static bool tun_resolve_peer(const char *query, char out_hex[65],
+                             enum mesh_tunnel_refusal *refusal_out)
+{
+    out_hex[0] = '\0';
+    if (!query || !query[0]) {
+        *refusal_out = MESH_TUNNEL_REFUSED_MALFORMED;
+        return false;
+    }
+    uint8_t raw[32];
+    if (strlen(query) == 64 && zcl_hex_decode_lower(query, raw, sizeof(raw))) {
+        memcpy(out_hex, query, 65);
+        return true;
+    }
+    struct mesh_overlay_table table;
+    if (!mesh_vpn_load_overlay_table(&table)) {
+        *refusal_out = MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
+        return false;
+    }
+    bool ambiguous = false;
+    const struct mesh_overlay_entry *peer =
+        mesh_overlay_resolve(&table, query, &ambiguous);
+    if (!peer) {
+        *refusal_out = MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
+        return false;
+    }
+    zcl_hex_encode(peer->pairing_id, 32, out_hex);
+    return true;
+}
+
 static bool rpc_tunnel_open(const struct json_value *params, bool help,
                             struct json_value *result)
 {
     if (help) {
-        json_set_str(result, "mesh_tunnel_open {\"peer\":\"<64 lowercase "
-                             "hex>\",\"remote_port\":22,\"local_port\":0}");
+        json_set_str(result, "mesh_tunnel_open {\"peer\":\"<alias|ip|64 hex>\","
+                             "\"remote_port\":22,\"local_port\":0}");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
@@ -62,10 +96,15 @@ static bool rpc_tunnel_open(const struct json_value *params, bool help,
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
+    char peer_hex[65];
+    enum mesh_tunnel_refusal r = MESH_TUNNEL_OK;
+    if (!tun_resolve_peer(boot_rpc_input_str(in, "peer"), peer_hex, &r)) {
+        tun_refuse(result, r);
+        return true;
+    }
     uint64_t tunnel_id = 0;
     uint16_t bound = 0;
-    enum mesh_tunnel_refusal r = mesh_tunnel_listen(
-        boot_rpc_input_str(in, "peer"), remote, local, &tunnel_id, &bound);
+    r = mesh_tunnel_listen(peer_hex, remote, local, &tunnel_id, &bound);
     if (r != MESH_TUNNEL_OK) {
         tun_refuse(result, r);
         return true;
@@ -182,8 +221,8 @@ static bool rpc_tunnel_allow(const struct json_value *params, bool help,
                              struct json_value *result)
 {
     if (help) {
-        json_set_str(result, "mesh_tunnel_allow {\"peer\":\"<64 lowercase "
-                             "hex>\",\"port\":22,\"why\":\"ssh\"}");
+        json_set_str(result, "mesh_tunnel_allow {\"peer\":\"<alias|ip|64 hex>\","
+                             "\"port\":22,\"why\":\"ssh\"}");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
@@ -192,16 +231,20 @@ static bool rpc_tunnel_allow(const struct json_value *params, bool help,
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
-    enum mesh_tunnel_refusal r =
-        mesh_tunnel_allow(boot_rpc_input_str(in, "peer"), port,
-                          boot_rpc_input_str(in, "why"));
+    char peer_hex[65];
+    enum mesh_tunnel_refusal r = MESH_TUNNEL_OK;
+    if (!tun_resolve_peer(boot_rpc_input_str(in, "peer"), peer_hex, &r)) {
+        tun_refuse(result, r);
+        return true;
+    }
+    r = mesh_tunnel_allow(peer_hex, port, boot_rpc_input_str(in, "why"));
     if (r != MESH_TUNNEL_OK) {
         tun_refuse(result, r);
         return true;
     }
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
-    json_push_kv_str(result, "peer", boot_rpc_input_str(in, "peer"));
+    json_push_kv_str(result, "peer", peer_hex);
     json_push_kv_int(result, "port", (int64_t)port);
     return true;
 }
@@ -210,8 +253,8 @@ static bool rpc_tunnel_deny(const struct json_value *params, bool help,
                             struct json_value *result)
 {
     if (help) {
-        json_set_str(result, "mesh_tunnel_deny {\"peer\":\"<64 lowercase "
-                             "hex>\",\"port\":22}");
+        json_set_str(result, "mesh_tunnel_deny {\"peer\":\"<alias|ip|64 hex>\","
+                             "\"port\":22}");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
@@ -220,15 +263,21 @@ static bool rpc_tunnel_deny(const struct json_value *params, bool help,
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
+    char peer_hex[65];
+    enum mesh_tunnel_refusal r = MESH_TUNNEL_OK;
+    if (!tun_resolve_peer(boot_rpc_input_str(in, "peer"), peer_hex, &r)) {
+        tun_refuse(result, r);
+        return true;
+    }
     /* Nothing to take back is not a removal: the caller learns that this
      * node was already admitting nothing for that peer and that port. */
-    if (!mesh_tunnel_deny(boot_rpc_input_str(in, "peer"), port)) {
+    if (!mesh_tunnel_deny(peer_hex, port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED);
         return true;
     }
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
-    json_push_kv_str(result, "peer", boot_rpc_input_str(in, "peer"));
+    json_push_kv_str(result, "peer", peer_hex);
     json_push_kv_int(result, "port", (int64_t)port);
     return true;
 }

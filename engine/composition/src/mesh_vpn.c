@@ -15,10 +15,12 @@
 #include "config/runtime.h"
 
 #include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "net/noise_transport.h"
+#include "platform/path_replace.h"
 #include "platform/time_compat.h"
 #include "supervisors/domains.h"
 #include "util/file_io.h"
@@ -238,6 +240,142 @@ void mesh_vpn_status(struct mesh_vpn_status *out)
     vpn_lock();
     vpn_fill_status_locked(out);
     vpn_unlock();
+}
+
+static bool vpn_normalize_alias(const char *raw,
+                                char out[MESH_OVERLAY_ALIAS_MAX])
+{
+    out[0] = '\0';
+    if (!raw || !raw[0])
+        return true;
+    char lowered[MESH_OVERLAY_ALIAS_MAX + 6u];
+    size_t len = strlen(raw);
+    if (len >= sizeof(lowered))
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = raw[i];
+        lowered[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    lowered[len] = '\0';
+    if (len > 4u && strcmp(lowered + len - 4u, ".z23") == 0)
+        len -= 4u;
+    else if (len > 5u && strcmp(lowered + len - 5u, ".mesh") == 0)
+        len -= 5u;
+    if (len == 0 || len >= MESH_OVERLAY_ALIAS_MAX)
+        return false;
+    memcpy(out, lowered, len);
+    out[len] = '\0';
+    return mesh_overlay_alias_valid(out);
+}
+
+static bool vpn_write_names_file(const char *datadir, const char *text,
+                                 size_t len)
+{
+    if (!datadir || !datadir[0])
+        return false;
+    char path[1024], tmp[1088];
+    if (snprintf(path, sizeof(path), "%s/%s", datadir, MESH_VPN_NAMES_FILE) >=
+            (int)sizeof(path) ||
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return false;
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+        return false;
+    bool ok = (len == 0 || fwrite(text, 1, len, f) == len);
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok || platform_path_replace(tmp, path) != 0) {
+        (void)remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool vpn_apply_alias_table(struct mesh_overlay_table *table,
+                                  const char *peer_query,
+                                  const char *norm_alias,
+                                  char pairing_id_out[65],
+                                  char refusal_out[32])
+{
+    bool ambiguous = false;
+    const struct mesh_overlay_entry *found =
+        mesh_overlay_resolve(table, peer_query, &ambiguous);
+    if (!found) {
+        (void)snprintf(refusal_out, 32, "%s",
+                       ambiguous ? "peer_ambiguous" : "peer_not_found");
+        return false;
+    }
+    size_t idx = (size_t)(found - table->entries);
+    if (norm_alias[0]) {
+        for (size_t i = 0; i < table->count; i++) {
+            if (i != idx && strcmp(table->entries[i].alias, norm_alias) == 0) {
+                (void)snprintf(refusal_out, 32, "alias_taken");
+                return false;
+            }
+        }
+    }
+    (void)snprintf(table->entries[idx].alias,
+                   sizeof(table->entries[idx].alias), "%s", norm_alias);
+    if (pairing_id_out)
+        zcl_hex_encode(table->entries[idx].pairing_id, 32, pairing_id_out);
+    return true;
+}
+
+bool mesh_vpn_set_alias(const char *peer_query, const char *alias_opt,
+                        char pairing_id_out[65],
+                        char alias_out[MESH_OVERLAY_ALIAS_MAX],
+                        char refusal_out[32])
+{
+    if (pairing_id_out)
+        pairing_id_out[0] = '\0';
+    if (alias_out)
+        alias_out[0] = '\0';
+    char local_refusal[32] = {0};
+    char *ref = refusal_out ? refusal_out : local_refusal;
+    ref[0] = '\0';
+    if (!peer_query || !peer_query[0]) {
+        (void)snprintf(ref, 32, "missing_peer");
+        return false;
+    }
+    char norm[MESH_OVERLAY_ALIAS_MAX];
+    if (!vpn_normalize_alias(alias_opt, norm)) {
+        (void)snprintf(ref, 32, "alias_invalid");
+        return false;
+    }
+    struct mesh_overlay_table table;
+    if (!mesh_vpn_load_overlay_table(&table)) {
+        (void)snprintf(ref, 32, "unavailable");
+        return false;
+    }
+    char pid_hex[65];
+    if (!vpn_apply_alias_table(&table, peer_query, norm, pid_hex, ref))
+        return false;
+    char *buf = zcl_malloc(MESH_VPN_NAMES_FILE_MAX, "mesh_vpn_names");
+    if (!buf) {
+        (void)snprintf(ref, 32, "alloc_failed");
+        return false;
+    }
+    size_t out_len = 0;
+    struct zcl_result fmt =
+        mesh_overlay_aliases_format(&table, buf, MESH_VPN_NAMES_FILE_MAX,
+                                    &out_len);
+    bool written = false;
+    if (fmt.ok) {
+        vpn_lock();
+        const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
+        written = vpn_write_names_file(datadir, buf, out_len);
+        vpn_unlock();
+    }
+    free(buf);
+    if (!written) {
+        (void)snprintf(ref, 32, "write_failed");
+        return false;
+    }
+    if (pairing_id_out)
+        memcpy(pairing_id_out, pid_hex, sizeof(pid_hex));
+    if (alias_out)
+        (void)snprintf(alias_out, MESH_OVERLAY_ALIAS_MAX, "%s", norm);
+    return true;
 }
 
 const char *mesh_vpn_peer_transport(const uint8_t peer_noise[32],

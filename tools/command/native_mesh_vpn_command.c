@@ -160,3 +160,28 @@ void zcl_native_handle_ops_mesh_vpn_status(
     (void)request;
     vpn_empty_rpc(reply, "mesh_vpn_status");
 }
+
+void zcl_native_handle_ops_mesh_vpn_name(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply)
+{
+    const struct json_value *in =
+        (request && request->input && request->input->type == JSON_OBJ)
+            ? request->input
+            : NULL;
+    struct json_value args, body;
+    json_init(&args);
+    json_set_object(&args);
+    const char *peer = in ? json_get_str(json_get(in, "peer")) : NULL;
+    if (peer && peer[0])
+        json_push_kv_str(&args, "peer", peer);
+    const char *name = in ? json_get_str(json_get(in, "name")) : NULL;
+    if (name && name[0])
+        json_push_kv_str(&args, "name", name);
+    const struct json_value *rval = in ? json_get(in, "remove") : NULL;
+    if (rval && rval->type == JSON_BOOL)
+        json_push_kv_bool(&args, "remove", json_get_bool(rval));
+    if (vpn_rpc_call(&args, "mesh_vpn_name", &body, reply))
+        vpn_finish(&body, reply, "mesh_vpn_name");
+    json_free(&args);
+}

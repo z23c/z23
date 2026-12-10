@@ -276,6 +276,7 @@ void zcl_native_handle_ops_mesh_ping(const struct zcl_command_request *, struct 
 void zcl_native_handle_ops_mesh_vpn_up(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_vpn_down(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_vpn_status(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_mesh_vpn_name(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_terminal(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_drop_send(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_mesh_drop_inbox(const struct zcl_command_request *, struct zcl_command_reply *);

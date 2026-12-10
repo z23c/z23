@@ -697,6 +697,26 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_vpn_status)
 ZCL_COMMAND_READY_COMMAND(
+    "ops.mesh.vpn.name", "ops.mesh.vpn", "mesh.name,mesh.vpn.name",
+    "Assign, clear, or list friendly MagicDNS names for paired peers",
+    "Maps a paired machine to a lowercase DNS label (e.g. laptop -> laptop.z23) "
+    "persisted atomically in <datadir>/mesh_names for SOCKS5, mesh ping, and "
+    "tunnel commands. Omit --peer to list current peer names; pass --remove=true "
+    "to clear an alias.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "mesh,vpn,name,alias,dns,overlay,peers",
+    "zcl.ops_mesh_vpn_name.input.v1", "zcl.mesh.vpn.status.v1",
+    "peer,name,remove", "",
+    "z23 mesh name --peer=<id> --name=laptop",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_ops_mesh_vpn_name)
+ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.terminal", "ops.mesh", "shell",
     "Open a restricted terminal on a paired machine",
     "CLI-only bridge to the mesh terminal lane: opens a terminal session on "
