@@ -8,6 +8,7 @@
 
 #include "config/mesh_socks5.h"
 #include "platform/socket_compat.h"
+#include "services/mesh_dns_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "services/mesh_overlay_packet.h"
 
@@ -133,9 +134,151 @@ static bool socks5_roundtrip(struct mesh_socks5_proxy *proxy,
     return ok;
 }
 
+static size_t build_dns_query(uint8_t *buf, uint16_t id, const char *name,
+                              uint16_t qtype, uint16_t qclass)
+{
+    memset(buf, 0, MESH_DNS_HEADER_LEN);
+    buf[0] = (uint8_t)(id >> 8);
+    buf[1] = (uint8_t)(id & 0xffu);
+    buf[2] = 0x01u; /* RD=1 */
+    buf[5] = 1u;    /* QDCOUNT=1 */
+    size_t pos = MESH_DNS_HEADER_LEN;
+    const char *p = name;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t llen = dot ? (size_t)(dot - p) : strlen(p);
+        buf[pos++] = (uint8_t)llen;
+        memcpy(buf + pos, p, llen);
+        pos += llen;
+        p = dot ? dot + 1 : p + llen;
+    }
+    buf[pos++] = 0;
+    buf[pos++] = (uint8_t)(qtype >> 8);
+    buf[pos++] = (uint8_t)(qtype & 0xffu);
+    buf[pos++] = (uint8_t)(qclass >> 8);
+    buf[pos++] = (uint8_t)(qclass & 0xffu);
+    return pos;
+}
+
+static int run_dns_proto_cases(void)
+{
+    int failures = 0;
+    uint8_t k_local[32], k_alpha[32], id_alpha[32];
+    memset(k_local, 0x11, 32);
+    memset(k_alpha, 0x22, 32);
+    memset(id_alpha, 0xa1, 32);
+    struct mesh_overlay_ip ip_local, ip_alpha;
+    struct mesh_overlay_table tbl;
+    mesh_overlay_table_init(&tbl);
+
+    TEST("mesh vpn magicdns proto: A/AAAA/ANY/self answers, NODATA, NXDOMAIN, and guards") {
+        ASSERT(mesh_overlay_derive_ip(k_local, &ip_local));
+        ASSERT(mesh_overlay_derive_ip(k_alpha, &ip_alpha));
+        ASSERT(mesh_overlay_table_add(&tbl, id_alpha, k_alpha, "alpha").ok);
+
+        uint8_t req[MESH_DNS_UDP_MAX], resp[MESH_DNS_UDP_MAX];
+        enum mesh_dns_outcome out = MESH_DNS_OUTCOME_DROP;
+
+        /* 1. alpha.z23 A -> exact 100.64.x.y overlay IPv4 */
+        size_t qlen = build_dns_query(req, 0x1234, "alpha.z23",
+                                      MESH_DNS_TYPE_A, MESH_DNS_CLASS_IN);
+        size_t rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                            sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT_EQ(rlen, qlen + 16u);
+        ASSERT_EQ(resp[0], 0x12u);
+        ASSERT_EQ(resp[1], 0x34u);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NOERROR);
+        ASSERT_EQ(resp[7], 1u);
+        ASSERT(memcmp(resp + qlen + 12u, ip_alpha.ipv4, 4) == 0);
+
+        /* 2. ALPHA.MESH AAAA (case-insensitive) -> exact fd7a:0023:: IPv6 */
+        qlen = build_dns_query(req, 0x2345, "ALPHA.MESH", MESH_DNS_TYPE_AAAA,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT_EQ(rlen, qlen + 28u);
+        ASSERT_EQ(resp[7], 1u);
+        ASSERT(memcmp(resp + qlen + 12u, ip_alpha.ipv6, 16) == 0);
+
+        /* 3. alpha.z23 ANY -> both A and AAAA */
+        qlen = build_dns_query(req, 0x3456, "alpha.z23", MESH_DNS_TYPE_ANY,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT_EQ(rlen, qlen + 16u + 28u);
+        ASSERT_EQ(resp[7], 2u);
+
+        /* 4. self.z23 A -> local overlay IPv4 */
+        qlen = build_dns_query(req, 0x4567, "self.z23", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT(memcmp(resp + qlen + 12u, ip_local.ipv4, 4) == 0);
+
+        /* 5. TXT on known peer -> NODATA (NOERROR, 0 answers) */
+        qlen = build_dns_query(req, 0x5678, "alpha.z23", 16u,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NODATA);
+        ASSERT_EQ(rlen, qlen);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NOERROR);
+        ASSERT_EQ(resp[7], 0u);
+
+        /* 6. External domain and unknown peer -> NXDOMAIN */
+        qlen = build_dns_query(req, 0x6789, "example.com", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NXDOMAIN);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NXDOMAIN);
+
+        qlen = build_dns_query(req, 0x678a, "unknown.z23", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NXDOMAIN);
+
+        /* 7. Response packet (QR=1) dropped silently; non-QUERY -> NOTIMP */
+        req[2] = 0x80u;
+        ASSERT_EQ(mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                        sizeof(resp), &out),
+                  (size_t)0);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_DROP);
+
+        req[2] = 0x20u; /* OPCODE=4 (NOTIFY) */
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NOTIMP);
+        ASSERT_EQ(rlen, MESH_DNS_HEADER_LEN);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NOTIMP);
+
+        /* 8. Unsupported QCLASS -> REFUSED; compression pointer -> FORMERR */
+        qlen = build_dns_query(req, 0x789a, "alpha.z23", MESH_DNS_TYPE_A, 3u);
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_REFUSED);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_REFUSED);
+
+        req[2] = 0x01u;
+        req[12] = 0xc0u; /* illegal pointer in QNAME */
+        rlen = mesh_dns_handle_query(req, qlen, &tbl, &ip_local, resp,
+                                     sizeof(resp), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_FORMERR);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_FORMERR);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int mesh_vpn_socks5_cases(void)
 {
     int failures = 0;
+    failures += run_dns_proto_cases();
     uint8_t k_alpha[32], id_alpha[32];
     memset(k_alpha, 0x44, 32);
     memset(id_alpha, 0xc4, 32);
