@@ -491,6 +491,38 @@ static int distcc_test_confined_parity(struct distcc_loop_env *e,
         memcpy(err_txt, resp.stderr_bytes, copy_n);
         err_txt[copy_n] = '\0';
         ASSERT(strstr(err_txt, "z23_unused_probe") != NULL);
+
+        /* Second request with extra blank lines in flags must hit the exact same
+         * canonical vcs_dist_compile_cache_key without spawning, while preserving
+         * object bytes, exit-0 warnings, and confinement. */
+        static const char k_wflags_ws[] =
+            "-std=c23\n\n-O2\n-Wall\n-g0\n-fno-ident\n\n";
+        struct vcs_dist_wire_req req2 = req;
+        req2.flags_len = (uint32_t)strlen(k_wflags_ws);
+        req2.flags_bytes = (const uint8_t *)k_wflags_ws;
+        uint8_t wire2[512];
+        size_t wlen2 = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req2, wire2, sizeof(wire2), &wlen2));
+        uint64_t h1 = 0, m1 = 0, b1 = 0, h2 = 0, m2 = 0, b2 = 0;
+        mesh_distcc_worker_cache_stats(&h1, &m1, &b1);
+        ASSERT(b1 > 0u);
+        uint8_t *rbuf2 = NULL;
+        size_t rlen2 = 0;
+        ASSERT(distcc_send_wire_and_collect(e, 20, wire2, wlen2, &rbuf2, &rlen2));
+        struct vcs_dist_wire_resp resp2;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf2, rlen2, &resp2));
+        mesh_distcc_worker_cache_stats(&h2, &m2, &b2);
+        ASSERT_EQ(h2, h1 + 1u);
+        ASSERT_EQ(m2, m1);
+        ASSERT_EQ(resp2.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp2.exit_code, 0);
+        ASSERT_EQ(resp2.elapsed_ms, (uint64_t)0);
+        ASSERT_EQ(resp2.confinement_mask, resp.confinement_mask);
+        ASSERT_EQ(resp2.obj_len, resp.obj_len);
+        ASSERT(memcmp(resp2.obj_bytes, resp.obj_bytes, resp.obj_len) == 0);
+        ASSERT_EQ(resp2.stderr_len, resp.stderr_len);
+        ASSERT(memcmp(resp2.stderr_bytes, resp.stderr_bytes, resp.stderr_len) == 0);
+        free(rbuf2);
         free(rbuf);
         PASS();
     }

@@ -29,6 +29,26 @@ static zcl_mutex_t g_worker_mu;
 static zcl_cond_t g_worker_cv;
 static uint32_t g_inflight = 0;
 
+#if !defined(_WIN32)
+#define MDW_CACHE_MAX_ENTRIES    256u
+#define MDW_CACHE_MAX_BYTES      (64u * 1024u * 1024u)
+#define MDW_CACHE_MAX_ITEM_BYTES (4u * 1024u * 1024u)
+
+struct mdw_cache_slot {
+    bool used;
+    uint8_t key[32];
+    uint8_t *wire;
+    size_t wire_len;
+    uint64_t last_use;
+};
+
+static struct mdw_cache_slot g_cache[MDW_CACHE_MAX_ENTRIES];
+static size_t g_cache_bytes = 0;
+static uint64_t g_cache_clock = 0;
+static uint64_t g_cache_hits = 0;
+static uint64_t g_cache_misses = 0;
+#endif
+
 #ifdef ZCL_TESTING
 static char g_verifier_override[4096];
 #endif
@@ -39,9 +59,48 @@ static void mdw_once_init(void)
     zcl_cond_init(&g_worker_cv);
 }
 
+static void mdw_cache_clear_locked(void)
+{
+#if !defined(_WIN32)
+    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
+        free(g_cache[i].wire);
+        g_cache[i].wire = NULL;
+        g_cache[i].wire_len = 0;
+        g_cache[i].used = false;
+        g_cache[i].last_use = 0;
+    }
+    g_cache_bytes = 0;
+    g_cache_clock = 0;
+    g_cache_hits = 0;
+    g_cache_misses = 0;
+#endif
+}
+
 void mesh_distcc_worker_init(void)
 {
     (void)zcl_once_call(&g_worker_once, mdw_once_init);
+}
+
+void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
+                                    uint64_t *bytes_out)
+{
+    if (hits_out)
+        *hits_out = 0;
+    if (misses_out)
+        *misses_out = 0;
+    if (bytes_out)
+        *bytes_out = 0;
+#if !defined(_WIN32)
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    if (hits_out)
+        *hits_out = g_cache_hits;
+    if (misses_out)
+        *misses_out = g_cache_misses;
+    if (bytes_out)
+        *bytes_out = (uint64_t)g_cache_bytes;
+    zcl_mutex_unlock(&g_worker_mu);
+#endif
 }
 
 #if !defined(_WIN32)
@@ -263,6 +322,164 @@ static bool mdw_prepare_work(const struct vcs_dist_wire_req *req,
     return true;
 }
 
+static bool mdw_compute_cache_key(const struct vcs_dist_wire_req *req,
+                                  uint8_t out_key[32])
+{
+    memset(out_key, 0, 32u);
+    bool fp_nonzero = false;
+    for (size_t i = 0; i < 32u; i++) {
+        if (req->toolchain_fp[i] != 0)
+            fp_nonzero = true;
+    }
+    if (!fp_nonzero)
+        return false;
+    char rows[VCS_DIST_MAX_FLAGS][VCS_DIST_FLAG_MAX_LEN];
+    size_t flag_count = 0;
+    struct vcs_dist_compile_key ck;
+    if (!vcs_dist_flags_parse_file_buf((const char *)req->flags_bytes,
+                                       req->flags_len, rows, &flag_count,
+                                       ck.flags_sha3))
+        return false;
+    memcpy(ck.toolchain_fp, req->toolchain_fp, 32u);
+    memcpy(ck.preproc_sha3, req->preproc_sha3, 32u);
+    return vcs_dist_compile_cache_key(&ck, out_key);
+}
+
+static bool mdw_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
+                             size_t *wire_len_out)
+{
+    *wire_out = NULL;
+    *wire_len_out = 0;
+    zcl_mutex_lock(&g_worker_mu);
+    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
+        if (!g_cache[i].used || memcmp(g_cache[i].key, key, 32u) != 0)
+            continue;
+        uint8_t *copy = zcl_malloc(g_cache[i].wire_len,
+                                   "mesh_distcc_cache_hit");
+        if (!copy) {
+            zcl_mutex_unlock(&g_worker_mu);
+            return false;
+        }
+        memcpy(copy, g_cache[i].wire, g_cache[i].wire_len);
+        g_cache[i].last_use = ++g_cache_clock;
+        g_cache_hits++;
+        *wire_out = copy;
+        *wire_len_out = g_cache[i].wire_len;
+        zcl_mutex_unlock(&g_worker_mu);
+        return true;
+    }
+    g_cache_misses++;
+    zcl_mutex_unlock(&g_worker_mu);
+    return false;
+}
+
+static size_t mdw_cache_pick_victim_locked(void)
+{
+    size_t victim = 0;
+    bool have = false;
+    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
+        if (!g_cache[i].used)
+            continue;
+        if (!have || g_cache[i].last_use < g_cache[victim].last_use) {
+            victim = i;
+            have = true;
+        }
+    }
+    return victim;
+}
+
+static size_t mdw_cache_evict_one_locked(void)
+{
+    size_t v = mdw_cache_pick_victim_locked();
+    if (!g_cache[v].used)
+        return v;
+    if (g_cache_bytes >= g_cache[v].wire_len)
+        g_cache_bytes -= g_cache[v].wire_len;
+    else
+        g_cache_bytes = 0;
+    free(g_cache[v].wire);
+    g_cache[v].wire = NULL;
+    g_cache[v].wire_len = 0;
+    g_cache[v].used = false;
+    g_cache[v].last_use = 0;
+    return v;
+}
+
+/* Takes ownership of wire on store; frees wire if skipped or already cached. */
+static void mdw_cache_store(const uint8_t key[32], uint8_t *wire,
+                            size_t wire_len)
+{
+    if (!wire || wire_len == 0 || wire_len > MDW_CACHE_MAX_ITEM_BYTES) {
+        free(wire);
+        return;
+    }
+    zcl_mutex_lock(&g_worker_mu);
+    size_t empty = MDW_CACHE_MAX_ENTRIES;
+    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
+        if (g_cache[i].used && memcmp(g_cache[i].key, key, 32u) == 0) {
+            g_cache[i].last_use = ++g_cache_clock;
+            zcl_mutex_unlock(&g_worker_mu);
+            free(wire);
+            return;
+        }
+        if (!g_cache[i].used && empty == MDW_CACHE_MAX_ENTRIES)
+            empty = i;
+    }
+    while (g_cache_bytes + wire_len > MDW_CACHE_MAX_BYTES && g_cache_bytes > 0)
+        (void)mdw_cache_evict_one_locked();
+    if (empty == MDW_CACHE_MAX_ENTRIES) {
+        for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
+            if (!g_cache[i].used) {
+                empty = i;
+                break;
+            }
+        }
+    }
+    if (empty == MDW_CACHE_MAX_ENTRIES)
+        empty = mdw_cache_evict_one_locked();
+    g_cache[empty].used = true;
+    memcpy(g_cache[empty].key, key, 32u);
+    g_cache[empty].wire = wire;
+    g_cache[empty].wire_len = wire_len;
+    g_cache[empty].last_use = ++g_cache_clock;
+    g_cache_bytes += wire_len;
+    zcl_mutex_unlock(&g_worker_mu);
+}
+
+static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
+                                  const char *diag, uint64_t elapsed_ms,
+                                  bool have_key, const uint8_t cache_key[32],
+                                  uint8_t **wire_out, size_t *wire_len_out)
+{
+    uint8_t *obj = NULL, *err_bytes = NULL;
+    size_t obj_len = 0, err_len = 0;
+    bool ok = false;
+    if (mdw_read_bounded_file(unit_o, VCS_DIST_WIRE_MAX_OBJECT,
+                              &obj, &obj_len) &&
+        mdw_read_optional_file(err_f, VCS_DIST_WIRE_MAX_STDERR,
+                               &err_bytes, &err_len)) {
+        uint32_t mask = mdw_parse_confinement(diag);
+        ok = mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
+                                elapsed_ms, mask, wire_out, wire_len_out);
+        if (ok && have_key && mask != 0 &&
+            *wire_len_out <= MDW_CACHE_MAX_ITEM_BYTES) {
+            uint8_t *cw = NULL;
+            size_t clen = 0;
+            if (mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
+                                   0u, mask, &cw, &clen))
+                mdw_cache_store(cache_key, cw, clen);
+        }
+    } else {
+        ok = mesh_distcc_encode_status_resp(
+            VCS_DIST_STATUS_INTERNAL_ERROR, -1, elapsed_ms,
+            (const uint8_t *)"artifact read failed", 20u,
+            wire_out, wire_len_out);
+    }
+    free(obj);
+    free(err_bytes);
+    return ok;
+}
+
 static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
                              uint8_t **wire_out, size_t *wire_len_out)
 {
@@ -270,6 +487,10 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
         return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
                                               (const uint8_t *)"empty input",
                                               11u, wire_out, wire_len_out);
+    uint8_t cache_key[32];
+    bool have_key = mdw_compute_cache_key(req, cache_key);
+    if (have_key && mdw_cache_lookup(cache_key, wire_out, wire_len_out))
+        return true;
     char verifier[4096];
     if (!mdw_find_verifier(verifier))
         return mesh_distcc_encode_status_resp(
@@ -315,23 +536,8 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
     bool ok = false;
     if (res.code == 0 && obs.exit_observed && obs.exit_code == 0 &&
         strstr(diag, "zbuild-tu-ok=1") != NULL) {
-        uint8_t *obj = NULL, *err_bytes = NULL;
-        size_t obj_len = 0, err_len = 0;
-        if (mdw_read_bounded_file(unit_o, VCS_DIST_WIRE_MAX_OBJECT,
-                                  &obj, &obj_len) &&
-            mdw_read_optional_file(err_f, VCS_DIST_WIRE_MAX_STDERR,
-                                   &err_bytes, &err_len)) {
-            ok = mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
-                                    elapsed_ms, mdw_parse_confinement(diag),
-                                    wire_out, wire_len_out);
-        } else {
-            ok = mesh_distcc_encode_status_resp(
-                VCS_DIST_STATUS_INTERNAL_ERROR, -1, elapsed_ms,
-                (const uint8_t *)"artifact read failed", 20u,
-                wire_out, wire_len_out);
-        }
-        free(obj);
-        free(err_bytes);
+        ok = mdw_handle_compile_ok(unit_o, err_f, diag, elapsed_ms,
+                                   have_key, cache_key, wire_out, wire_len_out);
     } else {
         int code = obs.exit_observed ? obs.exit_code : -1;
         enum vcs_dist_wire_status st = mdw_classify_error(diag, code);
@@ -459,6 +665,10 @@ bool mesh_distcc_worker_wait_idle(uint32_t timeout_ms)
 void mesh_distcc_worker_shutdown(void)
 {
     (void)mesh_distcc_worker_wait_idle(5000u);
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    mdw_cache_clear_locked();
+    zcl_mutex_unlock(&g_worker_mu);
 }
 
 #ifdef ZCL_TESTING
@@ -470,6 +680,7 @@ void mesh_distcc_test_set_verifier_path(const char *path)
         snprintf(g_verifier_override, sizeof(g_verifier_override), "%s", path);
     else
         g_verifier_override[0] = '\0';
+    mdw_cache_clear_locked();
     zcl_mutex_unlock(&g_worker_mu);
 }
 #endif

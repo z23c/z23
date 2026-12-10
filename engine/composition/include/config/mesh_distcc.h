@@ -88,6 +88,10 @@ struct mesh_distcc_ipc_stats {
 };
 void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out);
 
+/* Snapshot of worker-side exact compilation reuse cache stats (thread-safe). */
+void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
+                                    uint64_t *bytes_out);
+
 #ifdef ZCL_TESTING
 bool mesh_distcc_test_bind(struct boot_svc_ctx *svc);
 void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32]);
