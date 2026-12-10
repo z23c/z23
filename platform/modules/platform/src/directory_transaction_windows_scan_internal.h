@@ -99,7 +99,8 @@ static bool directory_empty_except_platform(
 {
     wchar_t wide[260];
     UNICODE_STRING allowed;
-    if (allowed_regular_leaf && !wide_leaf(allowed_regular_leaf, wide, &allowed)) return false;
+    if (allowed_regular_leaf &&
+        !platform_directory_wide_leaf(allowed_regular_leaf, wide, &allowed)) return false;
     BY_HANDLE_FILE_INFORMATION before;
     if (!GetFileInformationByHandle(dh(d), &before) || !directory_plain_info(&before)) return false;
     /* A new cursor on the retained object is independent of other enumerations. */

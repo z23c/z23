@@ -87,8 +87,8 @@ void platform_directory_path_pin_close(struct platform_directory_path_pin *pin);
  * must report possible mutation. child must be empty on entry and is empty
  * on failure; only a validated private child is returned. No parent capability
  * escapes. Reject noncanonical aliases rather than silently resolving them.
- * Earlier ancestor replacement is not prevented by this pathname API.
- * Windows refuses until equivalent parent ACL policy is qualified. */
+ * On POSIX this pathname API does not prevent earlier ancestor replacement.
+ * Windows pins the drive path under the directory_path_pin parent ACL policy. */
 enum platform_directory_result platform_directory_transaction_bootstrap_child(
     const char *canonical_parent, const char *leaf, bool create,
     struct platform_directory_transaction *child);

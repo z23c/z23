@@ -1459,7 +1459,7 @@ static int test_zr_directory_bootstrap(void)
 #if defined(_WIN32)
     struct platform_directory_transaction child;
     platform_directory_transaction_init(&child);
-    enum platform_directory_result rc = platform_directory_transaction_bootstrap_child("C:\\unqualified", ".z23", true, &child);
+    enum platform_directory_result rc = platform_directory_transaction_bootstrap_child("C:\\.", ".z23", true, &child);
     return rc == PLATFORM_DIRECTORY_REFUSED && child.native == UINTPTR_MAX ? 0 : 1;
 #else
     struct zr_bootstrap_fixture f;

@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: pin a qualified Windows parent and its exact private child for
  * startup consumers which later reopen files by path. */
-#include "platform/directory_transaction.h"
+#include "directory_path_pin_internal.h"
 #if defined(_WIN32)
 #include "platform/windows_path.h"
 #include "private_acl_internal.h"
@@ -113,9 +113,10 @@ static bool path_pin_prepare(const char *canonical_parent, wchar_t path[32768])
 {
     if (!canonical_parent || strlen(canonical_parent) < 3u ||
         canonical_parent[1] != ':' || canonical_parent[2] != '\\' ||
-        !platform_windows_wide_path(canonical_parent, path) ||
-        wcsncmp(path, L"\\\\?\\", 4) || !path[4] || path[5] != L':' || path[6] != L'\\' ||
+        strchr(canonical_parent, '/') ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, canonical_parent, -1, path + 4, 32764) ||
         platform_windows_dot_component(path + 7)) return false;
+    wmemcpy(path, L"\\\\?\\", 4);
     return true;
 }
 
@@ -143,6 +144,14 @@ bool platform_directory_path_pin_parent(const char *canonical_parent,
     platform_private_acl_destroy(&acl);
     if (!ok) platform_directory_path_pin_close(pin);
     return ok;
+}
+
+struct platform_directory_transaction platform_directory_path_pin_borrow_parent(
+    const struct platform_directory_path_pin *pin)
+{
+    const struct path_pin_state *s = pin ? pin->state : NULL;
+    return (struct platform_directory_transaction){
+        .native = s && s->count ? (uintptr_t)s->components[s->count - 1] : UINTPTR_MAX};
 }
 
 static HANDLE path_pin_child_name(const wchar_t *parent, const char *leaf)
@@ -184,7 +193,7 @@ enum platform_directory_result platform_directory_path_pin_child(
 {
     struct path_pin_state *s = pin ? pin->state : NULL;
     if (!path_child_request_valid(s, leaf, child)) return PLATFORM_DIRECTORY_INVALID;
-    struct platform_directory_transaction parent = { .native = (uintptr_t)s->components[s->count - 1] };
+    struct platform_directory_transaction parent = platform_directory_path_pin_borrow_parent(pin);
     enum platform_directory_result rc = create
         ? platform_directory_transaction_create_child(&parent, leaf, child)
         : platform_directory_transaction_open_child(&parent, leaf, false, child);

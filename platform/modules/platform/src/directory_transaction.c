@@ -9,7 +9,7 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "platform/directory_transaction.h"
+#include "directory_transaction_internal.h"
 #include "platform/private_directory.h"
 #include "base/safe_alloc.h"
 #if defined(_WIN32)
@@ -21,49 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-/* True for the reserved device stems CON, PRN, AUX, NUL, COM1-9 and LPT1-9,
- * matched case-insensitively before the first dot. */
-static bool windows_reserved_stem(const char *leaf)
-{
-    char stem[16]; size_t stem_len = strcspn(leaf, ".");
-    if (stem_len >= sizeof(stem)) stem_len = sizeof(stem) - 1;
-    for (size_t i = 0; i < stem_len; ++i) {
-        unsigned char c = (unsigned char)leaf[i];
-        stem[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
-    }
-    stem[stem_len] = 0;
-    return !strcmp(stem,"CON") || !strcmp(stem,"PRN") || !strcmp(stem,"AUX") ||
-           !strcmp(stem,"NUL") ||
-           (stem_len == 4 && (!memcmp(stem,"COM",3) || !memcmp(stem,"LPT",3)) &&
-            stem[3] >= '1' && stem[3] <= '9');
-}
-#endif
-
-/* Rejects names that are empty, too long, or could escape or alias the
- * directory on any platform (separators, colons, `.` and `..`). */
-static bool leaf_name_escapes(const char *leaf)
-{
-    return !leaf || !leaf[0] ||
-           strlen(leaf) > PLATFORM_DIRECTORY_CHILD_LEAF_MAX ||
-           !strcmp(leaf, ".") || !strcmp(leaf, "..") || strchr(leaf, '/') ||
-           strchr(leaf, '\\') || strchr(leaf, ':');
-}
-
-static bool valid_leaf(const char *leaf)
-{
-    if (leaf_name_escapes(leaf))
-        return false;
-    size_t n = strlen(leaf);
-    if (leaf[n - 1] == '.' || leaf[n - 1] == ' ')
-        return false;
-#if defined(_WIN32)
-    if (windows_reserved_stem(leaf))
-        return false;
-#endif
-    return true;
-}
 
 static int name_compare(const void *a, const void *b)
 { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -218,30 +175,10 @@ static bool move_publication_durable(
 }
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <winternl.h>
-
-#ifndef FILE_OPEN
-#define FILE_OPEN 1u
-#define FILE_CREATE 2u
-#define FILE_OPEN_IF 3u
-#endif
-#ifndef FILE_NON_DIRECTORY_FILE
-#define FILE_NON_DIRECTORY_FILE 0x40u
-#define FILE_OPEN_REPARSE_POINT 0x00200000u
-#define FILE_SYNCHRONOUS_IO_NONALERT 0x20u
-#define FILE_DIRECTORY_FILE 0x1u
-#endif
 #ifndef FILE_REMOTE_DEVICE
 #define FILE_REMOTE_DEVICE 0x00000010u
 #endif
 
-typedef NTSTATUS (NTAPI *nt_create_file_fn)(
-    PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 typedef NTSTATUS (NTAPI *nt_set_information_file_fn)(HANDLE, PIO_STATUS_BLOCK,
     PVOID, ULONG, FILE_INFORMATION_CLASS);
 typedef NTSTATUS (NTAPI *nt_query_directory_file_fn)(
@@ -277,7 +214,7 @@ static BOOL CALLBACK resolve_nt_symbols(PINIT_ONCE once, PVOID parameter,
     return TRUE;
 }
 
-static nt_create_file_fn resolve_nt_create_file(void)
+nt_create_file_fn platform_directory_resolve_nt_create_file(void)
 {
     (void)InitOnceExecuteOnce(&create_once, resolve_nt_symbols,
                               (PVOID)"NtCreateFile", NULL);
@@ -306,41 +243,30 @@ static HANDLE fh(const struct platform_directory_child *f)
 static _Thread_local enum platform_directory_result child_last_result;
 static _Thread_local bool child_last_created;
 
-static enum platform_directory_result nt_result(NTSTATUS status)
+enum platform_directory_result platform_directory_nt_result(NTSTATUS status)
 {
     switch ((ULONG)status) {
     case 0xC0000034u: case 0xC000003Au: return PLATFORM_DIRECTORY_MISSING;
     case 0xC0000035u: return PLATFORM_DIRECTORY_EXISTS;
     case 0xC0000022u: case 0xC0000043u: case 0xC00000BAu:
+    case 0xC0000103u: /* STATUS_NOT_A_DIRECTORY */
     case 0xC00000D4u: /* STATUS_NOT_SAME_DEVICE */
         return PLATFORM_DIRECTORY_REFUSED;
     default: return PLATFORM_DIRECTORY_IO;
     }
 }
 
-static bool wide_leaf(const char *leaf, wchar_t out[260], UNICODE_STRING *name)
-{
-    if (!valid_leaf(leaf)) return false;
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, leaf, -1,
-                                out, 260);
-    if (n <= 1) return false;
-    name->Buffer = out;
-    name->Length = (USHORT)((n - 1) * sizeof(wchar_t));
-    name->MaximumLength = (USHORT)(n * sizeof(wchar_t));
-    return true;
-}
-
 static bool child_open(struct platform_directory_transaction *d,
                        const char *leaf, ULONG disposition,
                        struct platform_directory_child *f)
 {
-    nt_create_file_fn create_file = resolve_nt_create_file();
+    nt_create_file_fn create_file = platform_directory_resolve_nt_create_file();
     wchar_t wide[260];
     UNICODE_STRING name;
     child_last_result = PLATFORM_DIRECTORY_INVALID;
     child_last_created = false;
     if (!create_file || !d || !f || dh(d) == INVALID_HANDLE_VALUE ||
-        !wide_leaf(leaf, wide, &name)) return false;
+        !platform_directory_wide_leaf(leaf, wide, &name)) return false;
     OBJECT_ATTRIBUTES attributes;
     struct platform_private_acl acl;
     platform_private_acl_init_empty(&acl);
@@ -359,7 +285,7 @@ static bool child_open(struct platform_directory_transaction *d,
         NULL, 0);
     platform_private_acl_destroy(&acl);
     if (result < 0 || child == INVALID_HANDLE_VALUE) {
-        child_last_result = nt_result(result);
+        child_last_result = platform_directory_nt_result(result);
         return false;
     }
     BY_HANDLE_FILE_INFORMATION info;
@@ -470,53 +396,6 @@ bool platform_directory_transaction_flush(struct platform_directory_transaction 
                 (unsigned long)GetLastError());
     return ok;
 }
-static enum platform_directory_result directory_transaction_open_child_access(
-    struct platform_directory_transaction *parent, const char *leaf,
-    ULONG disposition, struct platform_directory_transaction *child, bool namespace_rights)
-{
-    nt_create_file_fn create_file = resolve_nt_create_file();
-    wchar_t wide[260]; UNICODE_STRING name;
-    if (!create_file || !parent || !child || !wide_leaf(leaf, wide, &name))
-        return PLATFORM_DIRECTORY_INVALID;
-    struct platform_private_acl acl; platform_private_acl_init_empty(&acl);
-    if (!platform_private_acl_create(&acl)) return PLATFORM_DIRECTORY_IO;
-    OBJECT_ATTRIBUTES attributes;
-    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE,
-        dh(parent), platform_private_acl_descriptor(&acl));
-    IO_STATUS_BLOCK status = {0}; HANDLE handle = INVALID_HANDLE_VALUE;
-    /* A cross-directory rename makes a second internal open for
-     * FILE_WRITE_DATA | SYNCHRONIZE.  Keep this retained RootDirectory
-     * handle at traverse/read-attribute authority so those opens cannot
-     * conflict while the capability remains retained. */
-    NTSTATUS result = create_file(&handle,
-        FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL |
-            (namespace_rights ? DELETE | FILE_LIST_DIRECTORY : 0),
-        &attributes, &status, NULL, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        disposition,
-        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
-            FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    platform_private_acl_destroy(&acl);
-    if (result < 0 || handle == INVALID_HANDLE_VALUE) return nt_result(result);
-    if (!platform_private_acl_validate_handle(handle, true)) {
-        CloseHandle(handle); return PLATFORM_DIRECTORY_REFUSED;
-    }
-    platform_directory_transaction_close(child);
-    child->native = (uintptr_t)handle;
-    return PLATFORM_DIRECTORY_OK;
-}
-enum platform_directory_result platform_directory_transaction_open_child(
-    struct platform_directory_transaction *parent, const char *leaf,
-    bool create, struct platform_directory_transaction *child)
-{ return directory_transaction_open_child_access(parent, leaf, create ? FILE_OPEN_IF : FILE_OPEN, child, false); }
-enum platform_directory_result platform_directory_transaction_create_child(
-    struct platform_directory_transaction *parent, const char *leaf,
-    struct platform_directory_transaction *child)
-{ return directory_transaction_open_child_access(parent, leaf, FILE_CREATE, child, false); }
-enum platform_directory_result platform_directory_transaction_open_child_namespace(
-    struct platform_directory_transaction *parent, const char *leaf,
-    bool create, struct platform_directory_transaction *child)
-{ return directory_transaction_open_child_access(parent, leaf, create ? FILE_OPEN_IF : FILE_OPEN, child, true); }
 bool platform_directory_child_open(struct platform_directory_transaction *d,
                                    const char *leaf, struct platform_directory_child *f)
 { return child_open(d, leaf, FILE_OPEN, f); }
@@ -633,7 +512,7 @@ static enum platform_directory_result directory_rename_retained(
                 "[directory_transaction] retained move %s -> %s failed: "
                 "NTSTATUS=0x%08lx\n", source->leaf, destination_leaf,
                 (unsigned long)moved);
-        return nt_result(moved);
+        return platform_directory_nt_result(moved);
     }
     return PLATFORM_DIRECTORY_OK;
 }
@@ -647,8 +526,8 @@ static enum platform_directory_result directory_child_move_between_platform(
     wchar_t wide[260]; UNICODE_STRING ignored;
     nt_set_information_file_fn set_info = resolve_nt_set_information_file();
     if (!set_info || !source_dir || !source || !destination_dir ||
-        source->native == UINTPTR_MAX || !valid_leaf(source->leaf) ||
-        !wide_leaf(destination_leaf, wide, &ignored))
+        source->native == UINTPTR_MAX || !platform_directory_valid_leaf(source->leaf) ||
+        !platform_directory_wide_leaf(destination_leaf, wide, &ignored))
         return PLATFORM_DIRECTORY_INVALID;
 
     struct platform_directory_child_info before;
@@ -734,17 +613,6 @@ bool platform_directory_child_try_lock(struct platform_directory_child *child)
     return child && child->native != UINTPTR_MAX &&
            LockFileEx(fh(child), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
                       0, UINT32_MAX, UINT32_MAX, &range);
-}
-
-bool platform_directory_child_exact_name(const struct platform_directory_child *child)
-{
-    wchar_t path[32768], leaf[260];
-    UNICODE_STRING name;
-    if (!child || child->native == UINTPTR_MAX || !wide_leaf(child->leaf, leaf, &name)) return false;
-    DWORD n = GetFinalPathNameByHandleW(fh(child), path, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (!n || n >= 32768) return false;
-    const wchar_t *separator = wcsrchr(path, L'\\');
-    return separator && !wcscmp(separator + 1, leaf);
 }
 
 enum platform_directory_result platform_directory_child_unlink_result(
@@ -884,7 +752,7 @@ static bool directory_fd_private(int fd)
            (s.st_mode & 077) == 0;
 }
 
-static enum platform_directory_result directory_open_child_at(int parent,const char*l,bool create,struct platform_directory_transaction*c){
+enum platform_directory_result platform_directory_open_child_at(int parent,const char*l,bool create,struct platform_directory_transaction*c){
     if(create&&mkdirat(parent,l,0700)!=0&&errno!=EEXIST){
         if(errno_open_refused(errno))return PLATFORM_DIRECTORY_REFUSED;
         return PLATFORM_DIRECTORY_IO;
@@ -901,29 +769,13 @@ static enum platform_directory_result directory_open_child_at(int parent,const c
     return PLATFORM_DIRECTORY_OK;
 }
 enum platform_directory_result platform_directory_transaction_open_child(struct platform_directory_transaction*p,const char*l,bool create,struct platform_directory_transaction*c){
-    if(!p||!c||!valid_leaf(l))return PLATFORM_DIRECTORY_INVALID;
-    return directory_open_child_at(dd(p),l,create,c);
+    if(!p||!c||!platform_directory_valid_leaf(l))return PLATFORM_DIRECTORY_INVALID;
+    return platform_directory_open_child_at(dd(p),l,create,c);
 }
 
-/* The broader parent permission is confined to this bootstrap, never exposed
- * as a normal owner-private directory transaction. */
-static int directory_bootstrap_parent(const char *path)
-{
-    char canonical[PATH_MAX];
-    if (!path || path[0] != '/' || !realpath(path, canonical) || strcmp(path, canonical))
-        return -1;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    struct stat info;
-    if (fstat(fd, &info) || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() ||
-        (info.st_mode & 022) != 0) {
-        close(fd); return -1;
-    }
-    return fd;
-}
 static bool child_at(struct platform_directory_transaction *d, const char *leaf,
                      int flags, struct platform_directory_child *f)
-{ if (!d || !f || !valid_leaf(leaf) || strlen(leaf) > PLATFORM_DIRECTORY_CHILD_LEAF_MAX) return false; int fd = openat(dd(d), leaf, flags|O_CLOEXEC|O_NOFOLLOW, 0600); if (fd < 0) return false; struct stat st; if (fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_nlink!=1||(st.st_mode&077)!=0){close(fd);errno=EACCES;return false;} f->native=(uintptr_t)fd; memcpy(f->leaf,leaf,strlen(leaf)+1u); return true; }
+{ if (!d || !f || !platform_directory_valid_leaf(leaf) || strlen(leaf) > PLATFORM_DIRECTORY_CHILD_LEAF_MAX) return false; int fd = openat(dd(d), leaf, flags|O_CLOEXEC|O_NOFOLLOW, 0600); if (fd < 0) return false; struct stat st; if (fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_nlink!=1||(st.st_mode&077)!=0){close(fd);errno=EACCES;return false;} f->native=(uintptr_t)fd; memcpy(f->leaf,leaf,strlen(leaf)+1u); return true; }
 bool platform_directory_child_open(struct platform_directory_transaction *d,const char *l,struct platform_directory_child *f){return child_at(d,l,O_RDWR,f);}
 bool platform_directory_child_create(struct platform_directory_transaction *d,const char *l,struct platform_directory_child *f){return child_at(d,l,O_RDWR|O_CREAT|O_EXCL,f);}
 static enum platform_directory_result child_open_errno_result(const char *l)
@@ -931,7 +783,7 @@ static enum platform_directory_result child_open_errno_result(const char *l)
     if(errno==ENOENT||errno==ENOTDIR)return PLATFORM_DIRECTORY_MISSING;
     if(errno==EEXIST)return PLATFORM_DIRECTORY_EXISTS;
     if(errno_open_refused(errno))return PLATFORM_DIRECTORY_REFUSED;
-    return valid_leaf(l)?PLATFORM_DIRECTORY_IO:PLATFORM_DIRECTORY_INVALID;
+    return platform_directory_valid_leaf(l)?PLATFORM_DIRECTORY_IO:PLATFORM_DIRECTORY_INVALID;
 }
 enum platform_directory_result platform_directory_child_open_result(
     struct platform_directory_transaction *d,const char*l,bool create,
@@ -1007,8 +859,8 @@ static enum platform_directory_result directory_child_move_between_platform(
     const char *destination_leaf, bool no_clobber)
 {
     if (!source_dir || !source || !destination_dir ||
-        source->native == UINTPTR_MAX || !valid_leaf(source->leaf) ||
-        !valid_leaf(destination_leaf))
+        source->native == UINTPTR_MAX || !platform_directory_valid_leaf(source->leaf) ||
+        !platform_directory_valid_leaf(destination_leaf))
         return PLATFORM_DIRECTORY_INVALID;
 
     struct platform_directory_child_info before;
@@ -1052,7 +904,7 @@ bool platform_directory_child_replace(struct platform_directory_transaction *d,
                d, source, d, destination, no_clobber) ==
            PLATFORM_DIRECTORY_OK;
 }
-enum platform_directory_result platform_directory_child_unlink_result(struct platform_directory_transaction*d,const char*l){if(!d||!valid_leaf(l))return PLATFORM_DIRECTORY_INVALID;if(unlinkat(dd(d),l,0)==0)return platform_directory_transaction_flush(d)?PLATFORM_DIRECTORY_OK:PLATFORM_DIRECTORY_IO;if(errno==ENOENT)return PLATFORM_DIRECTORY_MISSING;if(errno==EACCES||errno==EPERM||errno==EISDIR)return PLATFORM_DIRECTORY_REFUSED;return PLATFORM_DIRECTORY_IO;}
+enum platform_directory_result platform_directory_child_unlink_result(struct platform_directory_transaction*d,const char*l){if(!d||!platform_directory_valid_leaf(l))return PLATFORM_DIRECTORY_INVALID;if(unlinkat(dd(d),l,0)==0)return platform_directory_transaction_flush(d)?PLATFORM_DIRECTORY_OK:PLATFORM_DIRECTORY_IO;if(errno==ENOENT)return PLATFORM_DIRECTORY_MISSING;if(errno==EACCES||errno==EPERM||errno==EISDIR)return PLATFORM_DIRECTORY_REFUSED;return PLATFORM_DIRECTORY_IO;}
 bool platform_directory_child_unlink(struct platform_directory_transaction*d,const char*l,bool missing){enum platform_directory_result r=platform_directory_child_unlink_result(d,l);return r==PLATFORM_DIRECTORY_OK||(missing&&r==PLATFORM_DIRECTORY_MISSING);}
 enum platform_directory_result platform_directory_lock_acquire(struct platform_directory_transaction*d,const char*l,bool create,enum platform_directory_lock_mode mode,struct platform_directory_lock*lock){if(!lock||lock->native!=UINTPTR_MAX)return PLATFORM_DIRECTORY_INVALID;struct platform_directory_child f;platform_directory_child_init(&f);enum platform_directory_result r=platform_directory_child_open_result(d,l,create,create,&f,NULL);if(r!=PLATFORM_DIRECTORY_OK)return r;if(flock(ff(&f),(mode==PLATFORM_DIRECTORY_LOCK_EXCLUSIVE?LOCK_EX:LOCK_SH)|LOCK_NB)!=0){platform_directory_child_close(&f);return errno==EWOULDBLOCK||errno==EAGAIN?PLATFORM_DIRECTORY_REFUSED:PLATFORM_DIRECTORY_IO;}lock->native=f.native;f.native=UINTPTR_MAX;return PLATFORM_DIRECTORY_OK;}
 void platform_directory_lock_release(struct platform_directory_lock*l){if(!l||l->native==UINTPTR_MAX)return;(void)flock((int)l->native,LOCK_UN);close((int)l->native);platform_directory_lock_init(l);}
@@ -1089,7 +941,7 @@ bool platform_directory_transaction_list_regular(
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         struct stat info;
-        if (!valid_leaf(entry->d_name) ||
+        if (!platform_directory_valid_leaf(entry->d_name) ||
             fstatat(dd(d), entry->d_name, &info, AT_SYMLINK_NOFOLLOW) ||
             !S_ISREG(info.st_mode)) continue;
         if (!directory_names_append_posix(out, entry->d_name)) {
@@ -1347,7 +1199,7 @@ enum platform_directory_result platform_directory_transaction_move_directory(
         return PLATFORM_DIRECTORY_REFUSED;
     wchar_t wide[260];
     UNICODE_STRING destination_name;
-    if (!wide_leaf(destination_leaf, wide, &destination_name))
+    if (!platform_directory_wide_leaf(destination_leaf, wide, &destination_name))
         return PLATFORM_DIRECTORY_INVALID;
     if (!directory_namespace_same_volume(source_parent, destination_parent, &before))
         return PLATFORM_DIRECTORY_REFUSED;
@@ -1417,8 +1269,8 @@ static bool directory_move_args_valid(
 {
     return source_parent && source && destination_parent &&
            source_parent->native != UINTPTR_MAX && source->native != UINTPTR_MAX &&
-           destination_parent->native != UINTPTR_MAX && valid_leaf(source_leaf) &&
-           valid_leaf(destination_leaf);
+           destination_parent->native != UINTPTR_MAX && platform_directory_valid_leaf(source_leaf) &&
+           platform_directory_valid_leaf(destination_leaf);
 }
 
 static bool directory_move_source_valid(
@@ -1462,38 +1314,10 @@ enum platform_directory_result platform_directory_transaction_move_directory(
 }
 #endif
 
-/* Single exported facade; Windows deliberately has no looser ACL fallback. */
-enum platform_directory_result platform_directory_transaction_bootstrap_child(
-    const char *canonical_parent, const char *leaf, bool create,
-    struct platform_directory_transaction *child)
-{
-    if (child) platform_directory_transaction_init(child);
-    if (!child || !canonical_parent || !valid_leaf(leaf)) return PLATFORM_DIRECTORY_INVALID;
-#if defined(_WIN32)
-    (void)create;
-    return PLATFORM_DIRECTORY_REFUSED;
-#else
-    int parent = directory_bootstrap_parent(canonical_parent);
-    if (parent < 0) return PLATFORM_DIRECTORY_REFUSED;
-    enum platform_directory_result rc = directory_open_child_at(parent, leaf, create, child);
-    /* A failed create/open may still have created a directory. Caller reports
-     * that uncertainty. Successful mutation is not returned before durability. */
-    if (rc == PLATFORM_DIRECTORY_OK && create && fsync(parent) != 0) {
-        platform_directory_transaction_close(child);
-        rc = PLATFORM_DIRECTORY_IO;
-    }
-    if (close(parent) != 0 && rc == PLATFORM_DIRECTORY_OK) {
-        platform_directory_transaction_close(child);
-        rc = PLATFORM_DIRECTORY_IO;
-    }
-    return rc;
-#endif
-}
-
 bool platform_directory_transaction_empty_except(
     const struct platform_directory_transaction *d, const char *allowed_regular_leaf)
 {
     return d && d->native != UINTPTR_MAX &&
-           (!allowed_regular_leaf || valid_leaf(allowed_regular_leaf)) &&
+           (!allowed_regular_leaf || platform_directory_valid_leaf(allowed_regular_leaf)) &&
            directory_empty_except_platform(d, allowed_regular_leaf);
 }

@@ -14805,7 +14805,9 @@ LINK_INPUTS_SRCS = tools/dev/dev_link_inputs.c tools/dev/dev_link_inputs_capture
 	platform/modules/platform/src/positioned_file.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/directory_path_pin.c \
 	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/directory_transaction_bootstrap.c \
 	platform/modules/platform/src/private_acl_internal.c
 LINK_INPUTS_LIBS = $(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),-ladvapi32,)
 LINK_INPUTS_CFLAGS = $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
@@ -14840,7 +14842,8 @@ GIT_HOOK_CFLAGS = -std=$(ZCL_C_STD) -O2 -Wall -Wextra -Werror -pedantic \
 git-hook: $(GIT_HOOK_BIN)
 
 # Inert resolved-input recorder; invoked only inside the existing link recipes.
-$(LINK_INPUTS_BIN): $(LINK_INPUTS_SRCS) tools/dev/dev_link_inputs.h Makefile
+$(LINK_INPUTS_BIN): $(LINK_INPUTS_SRCS) tools/dev/dev_link_inputs.h \
+	platform/modules/platform/src/directory_path_pin_internal.h platform/modules/platform/src/directory_transaction_internal.h Makefile
 	@mkdir -p "$(dir $@)"
 	@set -eu; tmp="$$(mktemp "$@.link.XXXXXX")"; \
 	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
@@ -15766,11 +15769,11 @@ endif
 ifeq ($(ZCL_HOST_WINDOWS),)
 CONTRIB_INBOX_BIN = $(BIN_DIR)/z23-contrib-inbox
 CONTRIB_INBOX_SRCS = tools/contrib_inbox.c platform/modules/json/src/json.c platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c platform/modules/base/src/result.c platform/modules/base/src/safe_alloc.c platform/modules/platform/src/clock.c platform/modules/platform/src/os_proc.c
-CONTRIB_INBOX_SRCS += tools/contrib_inbox_pass.c tools/contrib_inbox_process.c tools/contrib_inbox_telegram.c platform/modules/platform/src/directory_transaction.c platform/modules/platform/src/private_directory.c
+CONTRIB_INBOX_SRCS += tools/contrib_inbox_pass.c tools/contrib_inbox_process.c tools/contrib_inbox_telegram.c platform/modules/platform/src/directory_transaction.c platform/modules/platform/src/directory_transaction_bootstrap.c platform/modules/platform/src/private_directory.c
 CONTRIB_INBOX_INCLUDES = -Iplatform/modules/base/include -Iplatform/modules/json/include -Iplatform/modules/platform/include -Iplatform/modules/util/include
 .PHONY: contrib-inbox
 contrib-inbox: $(CONTRIB_INBOX_BIN)
-$(CONTRIB_INBOX_BIN): $(CONTRIB_INBOX_SRCS) $(SPAWN_BINARY_HEADERS) tools/contrib_inbox_internal.h tools/contrib_inbox_process.h tools/contrib_inbox_telegram.h platform/modules/platform/include/platform/directory_transaction.h platform/modules/platform/include/platform/private_directory.h platform/modules/platform/include/platform/rename_compat.h platform/modules/base/include/base/hex.h
+$(CONTRIB_INBOX_BIN): $(CONTRIB_INBOX_SRCS) $(SPAWN_BINARY_HEADERS) tools/contrib_inbox_internal.h tools/contrib_inbox_process.h tools/contrib_inbox_telegram.h platform/modules/platform/src/directory_transaction_internal.h platform/modules/platform/include/platform/directory_transaction.h platform/modules/platform/include/platform/private_directory.h platform/modules/platform/include/platform/rename_compat.h platform/modules/base/include/base/hex.h
 	mkdir -p $(dir $@)
 	$(CC) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE $(ZCL_PLATFORM_CPPFLAGS) \
@@ -19595,6 +19598,7 @@ TUNNEL_EXPORT_HELPER_SRCS = tools/dev/native_tunnel_export.c \
  platform/modules/platform/src/private_file.c \
  platform/modules/platform/src/private_directory.c \
  platform/modules/platform/src/directory_transaction.c \
+ platform/modules/platform/src/directory_transaction_bootstrap.c \
  platform/modules/base/src/safe_alloc.c \
  contexts/commons/packages/zsha256/src/zsha256.c
 TUNNEL_EXPORT_HELPER_HEADERS = platform/modules/base/include/base/safe_alloc.h \
@@ -19604,6 +19608,7 @@ TUNNEL_EXPORT_HELPER_HEADERS = platform/modules/base/include/base/safe_alloc.h \
  platform/modules/platform/include/platform/private_file.h \
  platform/modules/platform/include/platform/private_directory.h \
  platform/modules/platform/include/platform/directory_transaction.h \
+ platform/modules/platform/src/directory_transaction_internal.h \
  contexts/commons/packages/zsha256/include/zsha256/zsha256.h
 $(BIN_DIR)/native-tunnel-export: $(TUNNEL_EXPORT_HELPER_SRCS) $(TUNNEL_EXPORT_HELPER_HEADERS) tools/native_tunnel_sources.def Makefile | $(BIN_DIR)
 	$(CC) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE \

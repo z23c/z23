@@ -115,6 +115,8 @@ ZCL_WINDOWS_ACCEPTANCE_app_launch_record_SOURCES := \
 	platform/modules/platform/src/clock.c \
 	platform/modules/platform/src/directory_compat.c \
 	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/directory_path_pin.c \
+	platform/modules/platform/src/directory_transaction_bootstrap.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_acl_internal.c \
@@ -262,6 +264,10 @@ ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS := \
 	core/math/src/uint256.c \
 	platform/modules/encoding/src/utilstrencodings.c \
 	platform/modules/base/src/result.c
+ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN := \
+	platform/modules/platform/src/directory_path_pin.c \
+	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/directory_transaction_bootstrap.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
 	engine/entry/main_cli_dispatch.c \
@@ -271,8 +277,7 @@ ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/src/os_proc_windows_relaunch.c \
 	platform/modules/util/src/util.c \
 	platform/modules/platform/src/directory_compat.c \
-	platform/modules/platform/src/directory_path_pin.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/file_stream.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
 	platform/modules/platform/src/private_directory.c \
@@ -345,7 +350,7 @@ ZCL_WINDOWS_ACCEPTANCE_codeindex_freshness_SOURCES := \
 	cognition/modules/codeindex/src/codeindex_merkle_snapshot.c \
 	cognition/modules/codeindex/src/codeindex_merkle_snapshot_windows.c \
 	platform/modules/platform/src/directory_compat.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/positioned_file.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
@@ -508,7 +513,7 @@ ZCL_WINDOWS_ACCEPTANCE_dev_agent_mail_SOURCES := \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/frame.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
@@ -597,8 +602,7 @@ ZCL_WINDOWS_ACCEPTANCE_directory_compat_SOURCES := \
 ZCL_WINDOWS_ACCEPTANCE_directory_transaction_SOURCES := \
 	platform/modules/platform/tests/directory_transaction_windows_acceptance.c \
 	platform/modules/platform/src/directory_compat.c \
-	platform/modules/platform/src/directory_path_pin.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/private_destination.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \
@@ -751,7 +755,7 @@ ZCL_WINDOWS_ACCEPTANCE_mint_anchor_export_refusal_LIBS := \
 ZCL_WINDOWS_ACCEPTANCE_mint_anchor_preflight_refusal_SOURCES := \
 	tests/harness/src/mint_anchor_preflight_windows_refusal_acceptance.c \
 	engine/composition/src/boot_mint_anchor_preflight.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/platform/src/rng.c \
@@ -1016,7 +1020,7 @@ ZCL_WINDOWS_ACCEPTANCE_progress_store_refusal_SOURCES := \
 	tests/harness/src/progress_store_windows_refusal_acceptance.c \
 	engine/modules/storage/src/progress_store.c \
 	engine/modules/storage/src/progress_store_directory.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/base/src/safe_alloc.c \
@@ -1178,7 +1182,7 @@ ZCL_WINDOWS_ACCEPTANCE_watcher_lease_LIBS := \
 ZCL_WINDOWS_ACCEPTANCE_watcher_store_SOURCES := \
 	platform/modules/platform/tests/watcher_store_windows_acceptance.c \
 	platform/modules/platform/src/watcher_store.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/platform/src/rng.c \
@@ -1205,7 +1209,7 @@ ZCL_WINDOWS_ACCEPTANCE_plugin_store_SOURCES := \
 	contexts/commons/modules/plugin/src/plugin_attest.c \
 	contexts/commons/modules/plugin/src/plugin_attest_verify.c \
 	contexts/commons/modules/plugin/src/plugin_manifest.c \
-	platform/modules/platform/src/directory_transaction.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
 	platform/modules/platform/src/directory_transaction_paths.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_destination.c \

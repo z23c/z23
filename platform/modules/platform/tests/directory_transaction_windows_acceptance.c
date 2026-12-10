@@ -757,15 +757,20 @@ static bool fixture_compose_root_paths(struct directory_fixture *f)
                                f->root, sizeof(f->root), NULL, NULL) > 0;
 }
 
-static bool fixture_public_parent_refused(const wchar_t *wide, const char *name)
+static bool fixture_directory_with_dacl(const wchar_t *wide, const wchar_t *sddl)
 {
     PSECURITY_DESCRIPTOR sd = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &sd, NULL)) return false;
+            sddl, SDDL_REVISION_1, &sd, NULL)) return false;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
     bool created = CreateDirectoryW(wide, &sa) != 0;
     LocalFree(sd);
-    if (!created) return false;
+    return created;
+}
+
+static bool fixture_public_parent_refused(const wchar_t *wide, const char *name)
+{
+    if (!fixture_directory_with_dacl(wide, L"D:P(A;;FA;;;WD)")) return false;
     struct platform_directory_path_pin pin = {0};
     bool refused = !platform_directory_path_pin_parent(name, &pin);
     platform_directory_path_pin_close(&pin);
@@ -863,7 +868,7 @@ static bool fixture_default_parent(const wchar_t *home, const wchar_t *root)
     platform_directory_path_pin_close(&pin);
     return ok;
 }
-static bool fixture_allow_delete_child(wchar_t *path)
+static bool fixture_grant_world(wchar_t *path, DWORD rights)
 {
     BYTE world[SECURITY_MAX_SID_SIZE];
     DWORD size = sizeof(world);
@@ -873,7 +878,7 @@ static bool fixture_allow_delete_child(wchar_t *path)
         GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
             NULL, NULL, &old, NULL, &sd) != ERROR_SUCCESS) return false;
     EXPLICIT_ACCESSW access = {0};
-    access.grfAccessPermissions = FILE_DELETE_CHILD;
+    access.grfAccessPermissions = rights;
     access.grfAccessMode = GRANT_ACCESS;
     BuildTrusteeWithSidW(&access.Trustee, world);
     bool ok = SetEntriesInAclW(1, &access, old, &updated) == ERROR_SUCCESS &&
@@ -895,7 +900,7 @@ static bool fixture_ancestor_delete_refused(wchar_t *root)
     struct platform_directory_path_pin pin = {0};
     bool ok = platform_directory_path_pin_parent(utf8, &pin);
     platform_directory_path_pin_close(&pin);
-    ok = ok && fixture_allow_delete_child(root) &&
+    ok = ok && fixture_grant_world(root, FILE_DELETE_CHILD) &&
          !platform_directory_path_pin_parent(utf8, &pin) &&
          GetFileAttributesW(missing) == INVALID_FILE_ATTRIBUTES &&
          GetLastError() == ERROR_FILE_NOT_FOUND;
@@ -918,6 +923,204 @@ static bool fixture_pin_refusals(const wchar_t *root, const wchar_t *home)
     return ok;
 }
 
+static bool bootstrap_utf8(const wchar_t *wide, char utf8[MAX_PATH * 3])
+{
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                               utf8, MAX_PATH * 3, NULL, NULL) > 0;
+}
+
+static bool bootstrap_result(const char *parent, const char *leaf, bool create,
+    enum platform_directory_result expected, struct platform_directory_identity *identity)
+{
+    struct platform_directory_transaction child;
+    platform_directory_transaction_init(&child);
+    enum platform_directory_result actual =
+        platform_directory_transaction_bootstrap_child(parent, leaf, create, &child);
+    bool ok = actual == expected && (expected == PLATFORM_DIRECTORY_OK
+        ? platform_directory_transaction_identity(&child, identity)
+        : child.native == UINTPTR_MAX);
+    platform_directory_transaction_close(&child);
+    if (!ok)
+        fprintf(stderr, "bootstrap %s (create=%d): expected %d, got %d\n",
+                leaf, create, expected, actual);
+    return ok;
+}
+
+static bool bootstrap_refused(const char *parent, const char *leaf)
+{
+    bool read = bootstrap_result(parent, leaf, false, PLATFORM_DIRECTORY_REFUSED, NULL);
+    return bootstrap_result(parent, leaf, true, PLATFORM_DIRECTORY_REFUSED, NULL) && read;
+}
+
+static PSECURITY_DESCRIPTOR bootstrap_dacl(wchar_t *path, PACL *dacl)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        NULL, NULL, dacl, NULL, &descriptor) != ERROR_SUCCESS) return NULL;
+    return descriptor;
+}
+
+static bool bootstrap_same_dacl(const ACL *before, const ACL *after)
+{
+    return before && after && before->AclSize == after->AclSize &&
+        !memcmp(before, after, before->AclSize);
+}
+
+static bool bootstrap_same_identity(const struct platform_directory_identity *a,
+                                    const struct platform_directory_identity *b)
+{
+    return a->volume == b->volume && a->file_low == b->file_low && a->file_high == b->file_high;
+}
+
+static bool bootstrap_positive_child(const char *parent, const wchar_t *path)
+{
+    struct platform_directory_identity first, again, reopened;
+    char utf8[MAX_PATH * 3];
+    uintptr_t private_handle;
+    bool planned = bootstrap_result(parent, "child", false, PLATFORM_DIRECTORY_MISSING, NULL) &&
+        GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool created = bootstrap_result(parent, "child", true, PLATFORM_DIRECTORY_OK, &first);
+    if (!created || !bootstrap_utf8(path, utf8) ||
+        !platform_private_directory_open_validated(utf8, &private_handle)) return false;
+    platform_private_directory_close(private_handle);
+    return planned && bootstrap_result(parent, "child", true, PLATFORM_DIRECTORY_OK, &again) &&
+        bootstrap_result(parent, "child", false, PLATFORM_DIRECTORY_OK, &reopened) &&
+        bootstrap_same_identity(&first, &again) && bootstrap_same_identity(&first, &reopened) &&
+        bootstrap_refused(parent, "CHILD");
+}
+
+static HANDLE bootstrap_block_parent_flush(const wchar_t *path)
+{
+    /* Deny the temporary write handle used to flush the parent. */
+    return CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+static bool bootstrap_flush_failure(const char *parent, const wchar_t *path)
+{
+    HANDLE blocker = bootstrap_block_parent_flush(path);
+    if (blocker == INVALID_HANDLE_VALUE) return false;
+    struct platform_directory_identity before, after;
+    bool ok = bootstrap_result(parent, "child", false, PLATFORM_DIRECTORY_OK, &before) &&
+        bootstrap_result(parent, "child", true, PLATFORM_DIRECTORY_IO, NULL);
+    CloseHandle(blocker);
+    return ok && bootstrap_result(parent, "child", false, PLATFORM_DIRECTORY_OK, &after) &&
+        bootstrap_same_identity(&before, &after);
+}
+
+static bool bootstrap_fresh_flush_failure(const char *parent, const wchar_t *parent_path)
+{
+    const char *leaf = "fresh";
+    wchar_t path[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    if (swprintf(path, MAX_PATH, L"%ls\\fresh", parent_path) <= 0 || !bootstrap_utf8(path, utf8))
+        return false;
+    HANDLE blocker = bootstrap_block_parent_flush(parent_path);
+    if (blocker == INVALID_HANDLE_VALUE) return false;
+    bool io = bootstrap_result(parent, leaf, false, PLATFORM_DIRECTORY_MISSING, NULL) &&
+        bootstrap_result(parent, leaf, true, PLATFORM_DIRECTORY_IO, NULL);
+    bool closed = CloseHandle(blocker);
+
+    uintptr_t private_handle;
+    bool retained = platform_private_directory_open_validated(utf8, &private_handle);
+    if (retained) platform_private_directory_close(private_handle);
+    bool removed = RemoveDirectoryW(path);
+    return io && closed && retained && removed;
+}
+
+static bool bootstrap_positive(const wchar_t *root)
+{
+    wchar_t parent[MAX_PATH], path[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    if (swprintf(parent, MAX_PATH, L"%ls\\bootstrap", root) <= 0 ||
+        swprintf(path, MAX_PATH, L"%ls\\child", parent) <= 0 || !bootstrap_utf8(parent, utf8) ||
+        !platform_private_directory_create(utf8)) return false;
+    PACL before = NULL, after = NULL;
+    PSECURITY_DESCRIPTOR initial = fixture_grant_world(parent, FILE_GENERIC_READ)
+        ? bootstrap_dacl(parent, &before) : NULL;
+    bool ok = initial && bootstrap_positive_child(utf8, path) && bootstrap_flush_failure(utf8, parent);
+    bool fresh = bootstrap_fresh_flush_failure(utf8, parent);
+    PSECURITY_DESCRIPTOR final = bootstrap_dacl(parent, &after);
+    ok = bootstrap_same_dacl(before, after) && ok && fresh;
+    if (initial) LocalFree(initial);
+    if (final) LocalFree(final);
+    if (!RemoveDirectoryW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) ok = false;
+    return RemoveDirectoryW(parent) && ok;
+}
+
+static bool bootstrap_unsafe_acl(const wchar_t *root, const char *parent)
+{
+    wchar_t path[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    if (swprintf(path, MAX_PATH, L"%ls\\broad", root) <= 0 || !bootstrap_utf8(path, utf8) ||
+        !fixture_directory_with_dacl(path, L"D:P(A;;FA;;;WD)")) return false;
+    bool child = bootstrap_refused(parent, "broad");
+    bool unsafe = bootstrap_refused(utf8, "unexpected");
+    return RemoveDirectoryW(path) && child && unsafe;
+}
+
+static bool bootstrap_regular_file(const wchar_t *root, const char *parent)
+{
+    wchar_t path[MAX_PATH];
+    if (swprintf(path, MAX_PATH, L"%ls\\regular", root) <= 0) return false;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    bool ok = bootstrap_refused(parent, "regular");
+    return DeleteFileW(path) && ok;
+}
+
+static bool bootstrap_junction(const wchar_t *root, const char *parent)
+{
+    wchar_t path[MAX_PATH], nested[MAX_PATH];
+    char utf8[MAX_PATH * 3], intermediate[MAX_PATH * 3];
+    if (swprintf(path, MAX_PATH, L"%ls\\junction", root) <= 0 ||
+        swprintf(nested, MAX_PATH, L"%ls\\real", path) <= 0 ||
+        !bootstrap_utf8(path, utf8) || !bootstrap_utf8(nested, intermediate) ||
+        !CreateDirectoryW(path, NULL)) return false;
+    bool ok = fixture_make_junction(path, root);
+    if (ok) ok = bootstrap_refused(parent, "junction") && bootstrap_refused(utf8, "real") &&
+        bootstrap_refused(intermediate, "unexpected");
+    return RemoveDirectoryW(path) && ok;
+}
+
+static bool bootstrap_bad_parent(const wchar_t *root, const wchar_t *leaf)
+{
+    wchar_t path[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    return swprintf(path, MAX_PATH, L"%ls\\%ls", root, leaf) > 0 &&
+        bootstrap_utf8(path, utf8) && bootstrap_refused(utf8, "unexpected");
+}
+
+static bool bootstrap_junction_control(const wchar_t *root, const char *parent)
+{
+    wchar_t real[MAX_PATH];
+    char real_utf8[MAX_PATH * 3];
+    if (swprintf(real, MAX_PATH, L"%ls\\real", root) <= 0 || !bootstrap_utf8(real, real_utf8) ||
+        !platform_private_directory_create(real_utf8)) return false;
+    struct platform_directory_identity identity;
+    bool direct = bootstrap_result(parent, "real", false, PLATFORM_DIRECTORY_OK, &identity) &&
+        bootstrap_result(real_utf8, "unexpected", false, PLATFORM_DIRECTORY_MISSING, NULL);
+    bool junction = bootstrap_junction(root, parent);
+    return RemoveDirectoryW(real) && direct && junction;
+}
+
+static bool fixture_bootstrap(const wchar_t *root, const char *parent)
+{
+    DWORD before, after;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &before)) return false;
+    bool positive = bootstrap_positive(root);
+    bool acl = bootstrap_unsafe_acl(root, parent);
+    bool file = bootstrap_regular_file(root, parent);
+    bool junction = bootstrap_junction_control(root, parent);
+    bool missing = bootstrap_bad_parent(root, L"missing");
+    bool alias = bootstrap_bad_parent(root, L".");
+    bool clean = GetProcessHandleCount(GetCurrentProcess(), &after) && before == after;
+    printf("directory bootstrap: create/reuse=%d unsafe-acl=%d regular-file=%d junction=%d "
+           "missing-parent=%d alias=%d cleanup/handles=%d\n", positive, acl, file, junction, missing, alias, clean);
+    return positive && acl && file && junction && missing && alias && clean;
+}
+
 static bool fixture_path_pins(struct directory_fixture *f)
 {
     f->phase = "qualified parent and retained path pins";
@@ -931,7 +1134,8 @@ static bool fixture_path_pins(struct directory_fixture *f)
         !platform_private_directory_create(name)) return false;
     bool ok = fixture_child_creation_race(name) &&
         fixture_default_parent(home, root) && fixture_pin_child_paths(root) &&
-        fixture_pin_refusals(root, home) && fixture_ancestor_delete_refused(root);
+        fixture_pin_refusals(root, home) && fixture_bootstrap(root, name) &&
+        fixture_ancestor_delete_refused(root);
     return RemoveDirectoryW(root) && ok;
 }
 
