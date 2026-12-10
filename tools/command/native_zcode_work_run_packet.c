@@ -353,6 +353,9 @@ static bool run_packet_scopes(struct json_value *scopes,
     return ok;
 }
 
+/* Emit stable workspace/policy fields before task-volatile fields so LLM
+ * prompt caches reuse the shared instruction, limits, write scopes, and
+ * locked dependency prefix across consecutive work packets. */
 static bool run_packet_compose(
     struct json_value *packet, const char *goal,
     const struct vcs_zcode_agent_context_v1 *context,
@@ -360,16 +363,16 @@ static bool run_packet_compose(
     const struct json_value *dependencies, const struct json_value *scopes,
     const char *lock_hex, const struct json_value *limits)
 {
-    return json_push_kv_str(packet, "goal", goal) &&
-        json_push_kv_str(packet, "context_query", context->query) &&
-        json_push_kv(packet, "selected_excerpts", excerpts) &&
+    return json_push_kv_str(packet, "instruction",
+                            "Write C23 only. Reuse the selected APIs before creating code. Edit only allowed paths. Do not accept, publish, or claim proof.") &&
+        json_push_kv(packet, "limits", limits) &&
+        json_push_kv(packet, "allowed_write_scopes", scopes) &&
         json_push_kv(packet, "locked_dependencies", locked) &&
         json_push_kv(packet, "selected_dependency_context", dependencies) &&
-        json_push_kv(packet, "allowed_write_scopes", scopes) &&
         json_push_kv_str(packet, "dependency_lock_root", lock_hex) &&
-        json_push_kv(packet, "limits", limits) &&
-        json_push_kv_str(packet, "instruction",
-                         "Write C23 only. Reuse the selected APIs before creating code. Edit only allowed paths. Do not accept, publish, or claim proof.");
+        json_push_kv(packet, "selected_excerpts", excerpts) &&
+        json_push_kv_str(packet, "context_query", context->query) &&
+        json_push_kv_str(packet, "goal", goal);
 }
 
 bool run_packet(struct json_value *packet, const char *goal,

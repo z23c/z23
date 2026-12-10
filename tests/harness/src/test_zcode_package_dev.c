@@ -4901,6 +4901,24 @@ _test_next:
     return false;
 }
 
+static bool zpd_packet_prefix_ordered(const char *packet_text)
+{
+    static const char *const keys[] = {
+        "\"instruction\":", "\"limits\":", "\"allowed_write_scopes\":",
+        "\"locked_dependencies\":", "\"selected_dependency_context\":",
+        "\"dependency_lock_root\":", "\"selected_excerpts\":",
+        "\"context_query\":", "\"goal\":"
+    };
+    const char *prev = NULL;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *cur = strstr(packet_text, keys[i]);
+        if (!cur || (prev && cur <= prev))
+            return false;
+        prev = cur;
+    }
+    return true;
+}
+
 static bool zpd_work_start_admission(struct zpd_work_start_state *ws, int *failures_out)
 {
     int failures = 0;
@@ -5124,6 +5142,7 @@ static bool zpd_work_start_admission(struct zpd_work_start_state *ws, int *failu
         char *packet_text = zpd_read_bounded(json_get_str(packet_path),
                                              2u * 1024u * 1024u);
         ASSERT(packet_text != NULL);
+        ASSERT(zpd_packet_prefix_ordered(packet_text));
         ASSERT(strstr(packet_text, "\"Write C23 only.") != NULL);
         ASSERT(strstr(packet_text,
                       "\"selected_dependency_context\"") != NULL);
