@@ -152,6 +152,8 @@ static void dc_test_flag_allowed(int *failures)
         "-MG", "-MP", "--sysroot=/", "--help", "@response.txt", "unit.c",
         "-std=c17", "-O4", "", "-W\xc3\xbc", "-Wall ",
         " -Wall", "-march=../etc", "-march=x86_64",
+        "-march=native", "-mtune=native", "-mcpu=native",
+        "-march=native-v3", "-mcpu=native.1",
         "-ffile-prefix-map=/tmp/../etc=/x",
         "-ffile-prefix-map=/a=/b;rm", "-ffile-prefix-map=/a=$x=/b",
         "-ffile-prefix-map=/a", "-frandom-seed=abc 123",

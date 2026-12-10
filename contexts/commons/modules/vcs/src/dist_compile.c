@@ -126,6 +126,16 @@ static const struct dc_prefix_rule g_prefixes[] = {
     { "-ffile-prefix-map=", 'p' },
 };
 
+/* Host-probing arch tokens depend on the remote worker's physical CPU rather
+ * than toolchain_fp, breaking both heterogeneous ISA safety and cache keys. */
+static bool dc_arch_token_ok(const char *value)
+{
+    if (strcmp(value, "native") == 0 || strncmp(value, "native-", 7) == 0 ||
+        strncmp(value, "native.", 7) == 0)
+        return false;
+    return dc_token_ok(value, ".");
+}
+
 static bool dc_prefix_match(const char *flag)
 {
     for (size_t i = 0; i < sizeof g_prefixes / sizeof g_prefixes[0]; i++) {
@@ -133,7 +143,7 @@ static bool dc_prefix_match(const char *flag)
         if (strncmp(flag, g_prefixes[i].prefix, plen) == 0) {
             const char *value = flag + plen;
             if (g_prefixes[i].kind == 'm')
-                return dc_token_ok(value, ".");
+                return dc_arch_token_ok(value);
             if (g_prefixes[i].kind == 's')
                 return dc_token_ok(value, "_");
             return dc_map_pair_ok(value);
