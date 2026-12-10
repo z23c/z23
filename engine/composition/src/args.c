@@ -206,6 +206,8 @@ static const char *const k_extra_getarg_flags[] = {
     "-noisetransport", "-nonoisetransport",
     "-v2transport", "-nov2transport",
     "-meshstatusplugins", "-nomeshstatusplugins",
+    "-meshvpn", "-nomeshvpn", "-meshvpn-port",
+    "-meshvpn-tun", "-nomeshvpn-tun", "-meshvpn-ifname",
     "-terminalshell",
     "-terminalacceptunconfined", "-noterminalacceptunconfined",
     "-terminalallowowner",

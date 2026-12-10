@@ -27,6 +27,7 @@
 #include "util/log_macros.h"
 #include "util/supervisor.h"
 #include "util/sync.h"
+#include "util/util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +143,37 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     supervisor_progress_idle(g_vpn_child);
 }
 
+static void vpn_autostart_from_args(void)
+{
+    if (!GetBoolArg("-meshvpn", false))
+        return;
+    int64_t raw_port = GetArgInt("-meshvpn-port", 0);
+    uint16_t port = 0;
+    if (raw_port >= 0 && raw_port <= 65535) {
+        port = (uint16_t)raw_port;
+    } else {
+        LOG_WARN(VPN_TAG,
+                 "ignoring out-of-range -meshvpn-port=%lld; using ephemeral 0",
+                 (long long)raw_port);
+    }
+    bool want_tun = GetBoolArg("-meshvpn-tun", false);
+    const char *ifname = GetArg("-meshvpn-ifname", "");
+    struct mesh_vpn_status st;
+    if (mesh_vpn_up(port, want_tun, (ifname && ifname[0]) ? ifname : NULL,
+                    &st)) {
+        LOG_INFO(VPN_TAG,
+                 "mesh VPN auto-started (-meshvpn=1): socks5=127.0.0.1:%u "
+                 "tun=%s",
+                 (unsigned)st.socks5.bound_port,
+                 mesh_tun_mode_string(st.tun.mode));
+    } else {
+        LOG_WARN(VPN_TAG,
+                 "mesh VPN auto-start (-meshvpn=1) failed to bind "
+                 "127.0.0.1:%u",
+                 (unsigned)port);
+    }
+}
+
 void mesh_vpn_wire(struct boot_svc_ctx *svc)
 {
     vpn_lock();
@@ -163,6 +195,7 @@ void mesh_vpn_wire(struct boot_svc_ctx *svc)
     supervisor_set_deadline(g_vpn_child, 30);
     supervisor_set_progress_exempt(g_vpn_child,
                                    "an operator may never bring mesh VPN up");
+    vpn_autostart_from_args();
 }
 
 void mesh_vpn_shutdown(void)

@@ -30,6 +30,13 @@ void args_print_usage_tail(const char *prog)
     printf("  -meshstatusplugins  Add installed plugin names and generation prefixes to the\n");
     printf("                      signed mesh-status capsule every paired machine can\n");
     printf("                      read (default off)\n");
+    printf("  -meshvpn=0|1        Auto-start the Mesh VPN loopback SOCKS5 proxy (and\n");
+    printf("                      optional TUN) on node boot (default off)\n");
+    printf("  -meshvpn-port=<n>   Loopback SOCKS5 listen port for -meshvpn=1 (default 0,\n");
+    printf("                      OS-assigned ephemeral port on 127.0.0.1)\n");
+    printf("  -meshvpn-tun=0|1    With -meshvpn=1, also attempt /dev/net/tun attachment\n");
+    printf("                      (degrades cleanly to socks5_only without privileges)\n");
+    printf("  -meshvpn-ifname=IF  Optional TUN interface name for -meshvpn-tun=1\n");
     printf("  -terminalallowowner=<64hex> Allow one local owner-key pairing to open a confined terminal.\n");
     printf("  -terminalacceptunconfined\n");
     printf("                      Windows only: let the terminal lane run the\n");

@@ -31,6 +31,7 @@
 #include "services/mesh_overlay_addr.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/sync.h"
+#include "util/util.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -1281,6 +1282,40 @@ static int run_vpn_alias_and_tunnel_resolve_tests(void)
     return failures;
 }
 
+static int run_vpn_autostart_arg_tests(void)
+{
+    int failures = 0;
+    struct boot_svc_ctx svc;
+    memset(&svc, 0, sizeof(svc));
+    const char *empty_argv[] = {"z23"};
+    const char *auto_argv[] = {"z23", "-meshvpn=1", "-meshvpn-port=0"};
+
+    TEST("mesh vpn autostart: -meshvpn=1 starts loopback SOCKS5 on wire, default off") {
+        ParseParameters(1, empty_argv);
+        mesh_vpn_wire(&svc);
+        struct mesh_vpn_status st;
+        mesh_vpn_status(&st);
+        ASSERT(!st.socks5.running);
+        ASSERT_EQ(st.socks5.bound_port, (uint16_t)0);
+        mesh_vpn_shutdown();
+
+        ParseParameters(3, auto_argv);
+        mesh_vpn_wire(&svc);
+        mesh_vpn_status(&st);
+        ASSERT(st.socks5.running);
+        ASSERT(st.socks5.bound_port > 0);
+        ASSERT_EQ(st.tun.mode, MESH_TUN_MODE_SOCKS5_ONLY);
+        mesh_vpn_shutdown();
+        mesh_vpn_status(&st);
+        ASSERT(!st.socks5.running);
+        PASS();
+    } _test_next:;
+
+    mesh_vpn_shutdown();
+    ParseParameters(1, empty_argv);
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -1295,6 +1330,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_privacy_transport_tests();
     failures += run_vpn_direct_drop_tor_failover_tests();
     failures += run_vpn_alias_and_tunnel_resolve_tests();
+    failures += run_vpn_autostart_arg_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }
