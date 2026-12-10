@@ -6,6 +6,7 @@
 
 #include "test/test_core.h"
 
+#include "config/mesh_dns.h"
 #include "config/mesh_socks5.h"
 #include "platform/socket_compat.h"
 #include "services/mesh_dns_proto.h"
@@ -275,10 +276,125 @@ static int run_dns_proto_cases(void)
     return failures;
 }
 
+static bool dns_udp_roundtrip(struct mesh_dns_server *srv, uint16_t port,
+                              const uint8_t *req, size_t req_len,
+                              uint8_t *resp, size_t resp_cap,
+                              size_t *resp_len_out)
+{
+    platform_socket_t cli =
+        platform_socket_open(AF_INET, SOCK_DGRAM, 0, true, true);
+    if (cli == PLATFORM_SOCKET_INVALID)
+        return false;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int sent = platform_socket_send_to(cli, req, req_len,
+                                       (const struct sockaddr *)&dst,
+                                       sizeof(dst));
+    if (sent != (int)req_len) {
+        (void)platform_socket_close(cli);
+        return false;
+    }
+    int got = -1;
+    for (int i = 0; i < 64 && got <= 0; i++) {
+        mesh_dns_step(srv);
+        got = platform_socket_receive_from(cli, resp, resp_cap, NULL, NULL);
+        if (got <= 0)
+            (void)platform_socket_wait_readable(cli, 5);
+    }
+    (void)platform_socket_close(cli);
+    if (got <= 0)
+        return false;
+    *resp_len_out = (size_t)got;
+    return true;
+}
+
+static int run_dns_server_loopback_cases(void)
+{
+    int failures = 0;
+    uint8_t k_local[32], k_alpha[32], id_alpha[32];
+    memset(k_local, 0x31, 32);
+    memset(k_alpha, 0x32, 32);
+    memset(id_alpha, 0xb1, 32);
+    struct mesh_overlay_ip ip_local, ip_alpha;
+    struct mesh_overlay_table tbl;
+    mesh_overlay_table_init(&tbl);
+
+    TEST("mesh vpn magicdns udp: loopback 127.0.0.1:0 responder answers A/AAAA/self and NXDOMAIN") {
+        ASSERT(mesh_overlay_derive_ip(k_local, &ip_local));
+        ASSERT(mesh_overlay_derive_ip(k_alpha, &ip_alpha));
+        ASSERT(mesh_overlay_table_add(&tbl, id_alpha, k_alpha, "alpha").ok);
+
+        struct mesh_dns_config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.listen_port = 0;
+        cfg.static_table = &tbl;
+        cfg.has_local_ip = true;
+        cfg.local_ip = ip_local;
+        struct mesh_dns_server *srv = mesh_dns_start(&cfg);
+        ASSERT(srv != NULL);
+        uint16_t port = mesh_dns_bound_port(srv);
+        ASSERT(port > 0);
+
+        uint8_t req[MESH_DNS_UDP_MAX], resp[MESH_DNS_UDP_MAX];
+        size_t rlen = 0;
+
+        /* 1. alpha.z23 A over real loopback UDP */
+        size_t qlen = build_dns_query(req, 0xaa01, "alpha.z23",
+                                      MESH_DNS_TYPE_A, MESH_DNS_CLASS_IN);
+        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+                                 &rlen));
+        ASSERT_EQ(rlen, qlen + 16u);
+        ASSERT_EQ(resp[0], 0xaau);
+        ASSERT_EQ(resp[1], 0x01u);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NOERROR);
+        ASSERT(memcmp(resp + qlen + 12u, ip_alpha.ipv4, 4) == 0);
+
+        /* 2. alpha.mesh AAAA over real loopback UDP */
+        qlen = build_dns_query(req, 0xaa02, "alpha.mesh", MESH_DNS_TYPE_AAAA,
+                               MESH_DNS_CLASS_IN);
+        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+                                 &rlen));
+        ASSERT_EQ(rlen, qlen + 28u);
+        ASSERT(memcmp(resp + qlen + 12u, ip_alpha.ipv6, 16) == 0);
+
+        /* 3. self.z23 A -> local overlay IPv4 */
+        qlen = build_dns_query(req, 0xaa03, "self.z23", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+                                 &rlen));
+        ASSERT_EQ(rlen, qlen + 16u);
+        ASSERT(memcmp(resp + qlen + 12u, ip_local.ipv4, 4) == 0);
+
+        /* 4. example.com A -> NXDOMAIN */
+        qlen = build_dns_query(req, 0xaa04, "example.com", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+                                 &rlen));
+        ASSERT_EQ(rlen, qlen);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NXDOMAIN);
+
+        struct mesh_dns_stats stats;
+        mesh_dns_get_stats(srv, &stats);
+        ASSERT(stats.running);
+        ASSERT_EQ(stats.bound_port, port);
+        ASSERT_EQ(stats.queries_total, UINT64_C(4));
+        ASSERT_EQ(stats.answered_total, UINT64_C(3));
+        ASSERT_EQ(stats.nxdomain_total, UINT64_C(1));
+
+        mesh_dns_stop(srv);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int mesh_vpn_socks5_cases(void)
 {
     int failures = 0;
     failures += run_dns_proto_cases();
+    failures += run_dns_server_loopback_cases();
     uint8_t k_alpha[32], id_alpha[32];
     memset(k_alpha, 0x44, 32);
     memset(id_alpha, 0xc4, 32);

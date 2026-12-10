@@ -845,6 +845,74 @@ static inline int platform_socket_receive(platform_socket_t sock, void *data,
 #endif
 }
 
+static inline int platform_socket_send_to(platform_socket_t sock,
+                                          const void *data, size_t size,
+                                          const struct sockaddr *address,
+                                          size_t address_size)
+{
+    if (!address || address_size > INT32_MAX)
+        return -1;
+    int part = size > INT32_MAX ? INT32_MAX : (int)size;
+#if defined(_WIN32)
+    return sendto(sock, (const char *)data, part, 0, address,
+                  (int)address_size);
+#else
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    return (int)sendto(sock, data, (size_t)part, flags, address,
+                       (socklen_t)address_size);
+#endif
+}
+
+#if defined(_WIN32)
+static inline int platform_socket_recvfrom_once(platform_socket_t sock,
+                                                void *data, int part,
+                                                struct sockaddr *address,
+                                                size_t *address_size)
+{
+    int addr_len = (address && address_size && *address_size <= INT32_MAX)
+                       ? (int)*address_size : 0;
+    int *len_ptr = (address && address_size) ? &addr_len : NULL;
+    int result = recvfrom(sock, (char *)data, part, 0, address, len_ptr);
+    if (result >= 0 && len_ptr)
+        *address_size = (size_t)addr_len;
+    return result;
+}
+#else
+static inline int platform_socket_recvfrom_once(platform_socket_t sock,
+                                                void *data, int part,
+                                                struct sockaddr *address,
+                                                size_t *address_size)
+{
+    socklen_t addr_len = (address && address_size) ? (socklen_t)*address_size : 0;
+    socklen_t *len_ptr = (address && address_size) ? &addr_len : NULL;
+    int result = (int)recvfrom(sock, data, (size_t)part, 0, address, len_ptr);
+    if (result >= 0 && len_ptr)
+        *address_size = (size_t)addr_len;
+    return result;
+}
+#endif
+
+static inline int platform_socket_receive_from(platform_socket_t sock,
+                                               void *data, size_t size,
+                                               struct sockaddr *address,
+                                               size_t *address_size)
+{
+    int part = size > INT32_MAX ? INT32_MAX : (int)size;
+    int result;
+    do {
+        size_t cap = address_size ? *address_size : 0;
+        result = platform_socket_recvfrom_once(sock, data, part, address,
+                                               address_size ? &cap : NULL);
+        if (result >= 0 && address_size)
+            *address_size = cap;
+    } while (result < 0 &&
+             platform_socket_error_interrupted(platform_socket_last_error()));
+    return result;
+}
+
 static inline int platform_socket_peek(platform_socket_t sock, void *data,
                                        size_t size)
 {

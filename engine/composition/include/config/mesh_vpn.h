@@ -7,6 +7,7 @@
 #ifndef ZCL_CONFIG_MESH_VPN_H
 #define ZCL_CONFIG_MESH_VPN_H
 
+#include "config/mesh_dns.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
 #include "services/mesh_overlay_addr.h"
@@ -24,6 +25,7 @@ struct mesh_vpn_status {
     bool has_local_ip;
     struct mesh_overlay_ip local_ip;
     struct mesh_socks5_stats socks5;
+    struct mesh_dns_stats dns;
     struct mesh_tun_stats tun;
     uint64_t ping_handled;
 };
@@ -37,9 +39,13 @@ void mesh_vpn_shutdown(void);
  * aliases into a deterministic overlay table. */
 bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out);
 
-/* Start loopback SOCKS5 overlay proxy on 127.0.0.1:<socks5_port> (0=auto)
- * and optionally open Linux /dev/net/tun if want_tun is true (degrading
+/* Start loopback SOCKS5 overlay proxy on 127.0.0.1:<socks5_port> (0=auto),
+ * loopback MagicDNS UDP responder on 127.0.0.1:<dns_port> (0=auto), and
+ * optionally open Linux /dev/net/tun if want_tun is true (degrading
  * gracefully to socks5_only when unprivileged). */
+bool mesh_vpn_up_ex(uint16_t socks5_port, uint16_t dns_port, bool want_tun,
+                    const char *ifname_opt, struct mesh_vpn_status *out);
+
 bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
                  struct mesh_vpn_status *out);
 

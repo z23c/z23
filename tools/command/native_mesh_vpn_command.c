@@ -110,6 +110,14 @@ void zcl_native_handle_ops_mesh_ping(const struct zcl_command_request *request,
     json_free(&args);
 }
 
+static void vpn_forward_opt_int(const struct json_value *in, const char *key,
+                                struct json_value *args)
+{
+    const struct json_value *v = in ? json_get(in, key) : NULL;
+    if (v && v->type == JSON_INT)
+        json_push_kv_int(args, key, json_get_int(v));
+}
+
 void zcl_native_handle_ops_mesh_vpn_up(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -121,9 +129,8 @@ void zcl_native_handle_ops_mesh_vpn_up(
     struct json_value args, body;
     json_init(&args);
     json_set_object(&args);
-    const struct json_value *pval = in ? json_get(in, "socks5_port") : NULL;
-    if (pval && pval->type == JSON_INT)
-        json_push_kv_int(&args, "socks5_port", json_get_int(pval));
+    vpn_forward_opt_int(in, "socks5_port", &args);
+    vpn_forward_opt_int(in, "dns_port", &args);
     const struct json_value *tval = in ? json_get(in, "tun") : NULL;
     if (tval && tval->type == JSON_BOOL)
         json_push_kv_bool(&args, "tun", json_get_bool(tval));

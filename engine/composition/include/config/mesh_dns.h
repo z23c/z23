@@ -1,0 +1,67 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * purpose: Zero-privilege loopback-only MagicDNS UDP responder for the Mesh VPN.
+ *
+ * SECURITY INVARIANTS
+ * -------------------
+ * - Binds STRICTLY to 127.0.0.1:<port> (port=0 picks an ephemeral port).
+ *   Never binds 0.0.0.0 or any external interface.
+ * - Requires ZERO root/admin privileges on Linux, macOS, and Windows.
+ * - Answers only local Mesh VPN overlay names (<alias>.z23, <alias>.mesh,
+ *   self.z23, local.z23, self.mesh, local.mesh) via the pure CAP_NONE codec
+ *   mesh_dns_handle_query(). Never performs recursive upstream resolution and
+ *   never amplifies DNS response packets (QR=1 dropped).
+ * - Driven non-blockingly from the existing mesh_vpn supervisor tick (bounded
+ *   packets per step; zero extra threads).
+ */
+
+#ifndef ZCL_CONFIG_MESH_DNS_H
+#define ZCL_CONFIG_MESH_DNS_H
+
+#include "services/mesh_overlay_addr.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef bool (*mesh_dns_table_fn)(struct mesh_overlay_table *out, void *ctx);
+
+struct mesh_dns_config {
+    uint16_t listen_port; /* 0 = OS-assigned ephemeral port on 127.0.0.1 */
+    const struct mesh_overlay_table *static_table; /* optional */
+    mesh_dns_table_fn table_fn;                    /* optional dynamic loader */
+    void *table_ctx;
+    bool has_local_ip;
+    struct mesh_overlay_ip local_ip;
+};
+
+struct mesh_dns_stats {
+    bool running;
+    uint16_t bound_port;
+    uint64_t queries_total;
+    uint64_t answered_total;
+    uint64_t nxdomain_total;
+    uint64_t nodata_total;
+    uint64_t refused_total;
+    uint64_t errors_total;
+};
+
+struct mesh_dns_server;
+
+/* Start a loopback MagicDNS UDP responder bound strictly to 127.0.0.1:<port>.
+ * Returns NULL on bind/allocation failure. */
+struct mesh_dns_server *mesh_dns_start(const struct mesh_dns_config *cfg);
+
+/* Stop the responder, close the UDP socket, and free the instance. Safe to
+ * pass NULL. */
+void mesh_dns_stop(struct mesh_dns_server *srv);
+
+/* Drain up to one bounded batch of pending UDP queries non-blockingly and
+ * reply on the same loopback socket. Safe to call repeatedly from a supervisor
+ * tick or deterministic test loop. */
+void mesh_dns_step(struct mesh_dns_server *srv);
+
+uint16_t mesh_dns_bound_port(const struct mesh_dns_server *srv);
+void mesh_dns_get_stats(const struct mesh_dns_server *srv,
+                        struct mesh_dns_stats *out);
+
+#endif /* ZCL_CONFIG_MESH_DNS_H */

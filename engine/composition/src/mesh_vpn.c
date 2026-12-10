@@ -9,6 +9,7 @@
 #include "config/mesh_vpn.h"
 #include "boot_mesh_status_internal.h"
 #include "config/boot_internal.h"
+#include "config/mesh_dns.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
@@ -40,6 +41,7 @@ static zcl_mutex_t g_vpn_lock;
 static zcl_once_t g_vpn_once = ZCL_ONCE_INIT;
 static struct boot_svc_ctx *g_vpn_svc;
 static struct mesh_socks5_proxy *g_vpn_socks5;
+static struct mesh_dns_server *g_vpn_dns;
 static supervisor_child_id g_vpn_child = SUPERVISOR_INVALID_ID;
 static struct liveness_contract g_vpn_contract;
 
@@ -78,7 +80,8 @@ static void vpn_load_names_file(const char *datadir,
                  r.message);
 }
 
-bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
+static bool vpn_load_overlay_table_datadir(const char *datadir,
+                                           struct mesh_overlay_table *out)
 {
     if (!out)
         return false;
@@ -98,11 +101,18 @@ bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
             continue;
         (void)mesh_overlay_table_add(out, pid, rows[i].peer_noise_pubkey, NULL);
     }
+    vpn_load_names_file(datadir, out);
+    return true;
+}
+
+bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
+{
+    if (!out)
+        return false;
     vpn_lock();
     const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
     vpn_unlock();
-    vpn_load_names_file(datadir, out);
-    return true;
+    return vpn_load_overlay_table_datadir(datadir, out);
 }
 
 bool mesh_vpn_resolve_peer_hex(const char *query, char out_hex[65],
@@ -148,10 +158,14 @@ const char *mesh_vpn_alias_for_hex(const struct mesh_overlay_table *table,
     return "";
 }
 
-static bool vpn_table_cb(struct mesh_overlay_table *out, void *ctx)
+static bool vpn_table_cb_locked(struct mesh_overlay_table *out, void *ctx)
 {
     (void)ctx;
-    return mesh_vpn_load_overlay_table(out);
+    /* Invoked from mesh_socks5_step / mesh_dns_step while vpn_lock() is
+     * already held by vpn_supervisor_tick(); read g_vpn_svc->datadir directly
+     * without re-entering vpn_lock(). */
+    const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
+    return vpn_load_overlay_table_datadir(datadir, out);
 }
 
 static void vpn_fill_status_locked(struct mesh_vpn_status *out)
@@ -165,6 +179,7 @@ static void vpn_fill_status_locked(struct mesh_vpn_status *out)
             g_vpn_svc->msg_processor->net_mgr->identity_pub, &out->local_ip);
     }
     mesh_socks5_get_stats(g_vpn_socks5, &out->socks5);
+    mesh_dns_get_stats(g_vpn_dns, &out->dns);
     mesh_tun_get_stats(&out->tun);
     out->ping_handled = mesh_ping_handled_total();
 }
@@ -175,6 +190,8 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     vpn_lock();
     if (g_vpn_socks5)
         mesh_socks5_step(g_vpn_socks5);
+    if (g_vpn_dns)
+        mesh_dns_step(g_vpn_dns);
     vpn_unlock();
     struct mesh_tun_stats ts;
     mesh_tun_get_stats(&ts);
@@ -186,34 +203,37 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     supervisor_progress_idle(g_vpn_child);
 }
 
+static uint16_t vpn_arg_port(const char *flag)
+{
+    int64_t raw = GetArgInt(flag, 0);
+    if (raw >= 0 && raw <= 65535)
+        return (uint16_t)raw;
+    LOG_WARN(VPN_TAG, "ignoring out-of-range %s=%lld; using ephemeral 0", flag,
+             (long long)raw);
+    return 0;
+}
+
 static void vpn_autostart_from_args(void)
 {
     if (!GetBoolArg("-meshvpn", false))
         return;
-    int64_t raw_port = GetArgInt("-meshvpn-port", 0);
-    uint16_t port = 0;
-    if (raw_port >= 0 && raw_port <= 65535) {
-        port = (uint16_t)raw_port;
-    } else {
-        LOG_WARN(VPN_TAG,
-                 "ignoring out-of-range -meshvpn-port=%lld; using ephemeral 0",
-                 (long long)raw_port);
-    }
+    uint16_t port = vpn_arg_port("-meshvpn-port");
+    uint16_t dns_port = vpn_arg_port("-meshvpn-dns-port");
     bool want_tun = GetBoolArg("-meshvpn-tun", false);
     const char *ifname = GetArg("-meshvpn-ifname", "");
     struct mesh_vpn_status st;
-    if (mesh_vpn_up(port, want_tun, (ifname && ifname[0]) ? ifname : NULL,
-                    &st)) {
+    if (mesh_vpn_up_ex(port, dns_port, want_tun,
+                       (ifname && ifname[0]) ? ifname : NULL, &st)) {
         LOG_INFO(VPN_TAG,
                  "mesh VPN auto-started (-meshvpn=1): socks5=127.0.0.1:%u "
-                 "tun=%s",
-                 (unsigned)st.socks5.bound_port,
+                 "dns=127.0.0.1:%u tun=%s",
+                 (unsigned)st.socks5.bound_port, (unsigned)st.dns.bound_port,
                  mesh_tun_mode_string(st.tun.mode));
     } else {
         LOG_WARN(VPN_TAG,
                  "mesh VPN auto-start (-meshvpn=1) failed to bind "
-                 "127.0.0.1:%u",
-                 (unsigned)port);
+                 "socks5=127.0.0.1:%u dns=127.0.0.1:%u",
+                 (unsigned)port, (unsigned)dns_port);
     }
 }
 
@@ -255,13 +275,26 @@ void mesh_vpn_shutdown(void)
     vpn_unlock();
 }
 
-bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
-                 struct mesh_vpn_status *out)
+static bool vpn_local_overlay_ip(struct mesh_overlay_ip *out)
+{
+    bool ok = false;
+    vpn_lock();
+    if (g_vpn_svc && g_vpn_svc->msg_processor &&
+        g_vpn_svc->msg_processor->net_mgr) {
+        ok = mesh_overlay_derive_ip(
+            g_vpn_svc->msg_processor->net_mgr->identity_pub, out);
+    }
+    vpn_unlock();
+    return ok;
+}
+
+bool mesh_vpn_up_ex(uint16_t socks5_port, uint16_t dns_port, bool want_tun,
+                    const char *ifname_opt, struct mesh_vpn_status *out)
 {
     struct mesh_socks5_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.listen_port = socks5_port;
-    cfg.table_fn = vpn_table_cb;
+    cfg.table_fn = vpn_table_cb_locked;
     struct mesh_socks5_proxy *proxy = mesh_socks5_start(&cfg);
     if (!proxy) {
         vpn_lock();
@@ -269,22 +302,34 @@ bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
         vpn_unlock();
         return false;
     }
-    vpn_lock();
-    struct mesh_socks5_proxy *old = g_vpn_socks5;
-    g_vpn_socks5 = proxy;
-    vpn_unlock();
-    if (old)
-        mesh_socks5_stop(old);
-    if (want_tun) {
-        struct mesh_overlay_ip local_ip;
-        bool has_local = false;
+    struct mesh_overlay_ip local_ip;
+    memset(&local_ip, 0, sizeof(local_ip));
+    bool has_local = vpn_local_overlay_ip(&local_ip);
+    struct mesh_dns_config dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.listen_port = dns_port;
+    dcfg.table_fn = vpn_table_cb_locked;
+    dcfg.has_local_ip = has_local;
+    dcfg.local_ip = local_ip;
+    struct mesh_dns_server *dns = mesh_dns_start(&dcfg);
+    if (!dns) {
+        mesh_socks5_stop(proxy);
         vpn_lock();
-        if (g_vpn_svc && g_vpn_svc->msg_processor &&
-            g_vpn_svc->msg_processor->net_mgr) {
-            has_local = mesh_overlay_derive_ip(
-                g_vpn_svc->msg_processor->net_mgr->identity_pub, &local_ip);
-        }
+        vpn_fill_status_locked(out);
         vpn_unlock();
+        return false;
+    }
+    vpn_lock();
+    struct mesh_socks5_proxy *old_socks5 = g_vpn_socks5;
+    struct mesh_dns_server *old_dns = g_vpn_dns;
+    g_vpn_socks5 = proxy;
+    g_vpn_dns = dns;
+    vpn_unlock();
+    if (old_socks5)
+        mesh_socks5_stop(old_socks5);
+    if (old_dns)
+        mesh_dns_stop(old_dns);
+    if (want_tun) {
         (void)mesh_tun_open_configured(ifname_opt, has_local ? &local_ip : NULL,
                                        NULL, 0, NULL, 0);
     } else {
@@ -297,14 +342,24 @@ bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
     return true;
 }
 
+bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
+                 struct mesh_vpn_status *out)
+{
+    return mesh_vpn_up_ex(socks5_port, 0, want_tun, ifname_opt, out);
+}
+
 void mesh_vpn_down(struct mesh_vpn_status *out)
 {
     vpn_lock();
-    struct mesh_socks5_proxy *old = g_vpn_socks5;
+    struct mesh_socks5_proxy *old_socks5 = g_vpn_socks5;
+    struct mesh_dns_server *old_dns = g_vpn_dns;
     g_vpn_socks5 = NULL;
+    g_vpn_dns = NULL;
     vpn_unlock();
-    if (old)
-        mesh_socks5_stop(old);
+    if (old_socks5)
+        mesh_socks5_stop(old_socks5);
+    if (old_dns)
+        mesh_dns_stop(old_dns);
     mesh_tun_close_device();
     vpn_lock();
     vpn_fill_status_locked(out);

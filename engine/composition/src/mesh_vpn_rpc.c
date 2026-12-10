@@ -22,7 +22,7 @@ static void vpn_push_status_json(struct json_value *out,
                                  const struct mesh_vpn_status *st,
                                  const struct mesh_overlay_table *table)
 {
-    char v4[16] = "", v6[40] = "", listen_addr[32] = "";
+    char v4[16] = "", v6[40] = "", listen_addr[32] = "", dns_addr[32] = "";
     if (st->has_local_ip) {
         (void)mesh_overlay_format_ipv4(st->local_ip.ipv4, v4, sizeof(v4));
         (void)mesh_overlay_format_ipv6(st->local_ip.ipv6, v6, sizeof(v6));
@@ -31,11 +31,24 @@ static void vpn_push_status_json(struct json_value *out,
         (void)snprintf(listen_addr, sizeof(listen_addr), "127.0.0.1:%u",
                        (unsigned)st->socks5.bound_port);
     }
+    if (st->dns.running) {
+        (void)snprintf(dns_addr, sizeof(dns_addr), "127.0.0.1:%u",
+                       (unsigned)st->dns.bound_port);
+    }
     json_push_kv_str(out, "local_ipv4", v4);
     json_push_kv_str(out, "local_ipv6", v6);
     json_push_kv_bool(out, "socks5_running", st->socks5.running);
     json_push_kv_str(out, "socks5_listen", listen_addr);
     json_push_kv_int(out, "socks5_port", (int64_t)st->socks5.bound_port);
+    json_push_kv_bool(out, "dns_running", st->dns.running);
+    json_push_kv_str(out, "dns_listen", dns_addr);
+    json_push_kv_int(out, "dns_port", (int64_t)st->dns.bound_port);
+    json_push_kv_int(out, "dns_queries", (int64_t)st->dns.queries_total);
+    json_push_kv_int(out, "dns_answered", (int64_t)st->dns.answered_total);
+    json_push_kv_int(out, "dns_nxdomain", (int64_t)st->dns.nxdomain_total);
+    json_push_kv_int(out, "dns_nodata", (int64_t)st->dns.nodata_total);
+    json_push_kv_int(out, "dns_refused", (int64_t)st->dns.refused_total);
+    json_push_kv_int(out, "dns_errors", (int64_t)st->dns.errors_total);
     json_push_kv_str(out, "tun_state", mesh_tun_mode_string(st->tun.mode));
     json_push_kv_bool(out, "tun_configured", st->tun.configured);
     json_push_kv_bool(out, "tun_ipv4_ready", st->tun.ipv4_ready);
@@ -151,39 +164,54 @@ static bool rpc_mesh_ping(const struct json_value *params, bool help,
     return true;
 }
 
+static bool vpn_parse_opt_port(const struct json_value *in, const char *key,
+                               uint16_t *port_out)
+{
+    *port_out = 0;
+    const struct json_value *pval = in ? json_get(in, key) : NULL;
+    if (!pval || pval->type != JSON_INT)
+        return true;
+    int64_t raw = json_get_int(pval);
+    if (raw < 0 || raw > 65535)
+        return false;
+    *port_out = (uint16_t)raw;
+    return true;
+}
+
 static bool rpc_mesh_vpn_up(const struct json_value *params, bool help,
                             struct json_value *result)
 {
     if (help) {
         json_set_str(result,
-                     "mesh_vpn_up {\"socks5_port\":0,\"tun\":false,"
-                     "\"ifname\":\"z23tun0\"}");
+                     "mesh_vpn_up {\"socks5_port\":0,\"dns_port\":0,"
+                     "\"tun\":false,\"ifname\":\"z23tun0\"}");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
-    uint16_t port = 0;
-    const struct json_value *pval = in ? json_get(in, "socks5_port") : NULL;
-    if (pval && pval->type == JSON_INT) {
-        int64_t raw = json_get_int(pval);
-        if (raw < 0 || raw > 65535) {
-            json_set_object(result);
-            json_push_kv_bool(result, "ok", false);
-            json_push_kv_str(result, "refusal", "invalid_socks5_port");
-            return true;
-        }
-        port = (uint16_t)raw;
+    uint16_t port = 0, dns_port = 0;
+    if (!vpn_parse_opt_port(in, "socks5_port", &port)) {
+        json_set_object(result);
+        json_push_kv_bool(result, "ok", false);
+        json_push_kv_str(result, "refusal", "invalid_socks5_port");
+        return true;
+    }
+    if (!vpn_parse_opt_port(in, "dns_port", &dns_port)) {
+        json_set_object(result);
+        json_push_kv_bool(result, "ok", false);
+        json_push_kv_str(result, "refusal", "invalid_dns_port");
+        return true;
     }
     const struct json_value *tval = in ? json_get(in, "tun") : NULL;
     bool want_tun = (tval && tval->type == JSON_BOOL && json_get_bool(tval));
     const char *ifname = boot_rpc_input_str(in, "ifname");
     struct mesh_vpn_status st;
-    bool ok = mesh_vpn_up(port, want_tun, ifname, &st);
+    bool ok = mesh_vpn_up_ex(port, dns_port, want_tun, ifname, &st);
     struct mesh_overlay_table table;
     mesh_vpn_load_overlay_table(&table);
     json_set_object(result);
     json_push_kv_bool(result, "ok", ok);
     if (!ok)
-        json_push_kv_str(result, "refusal", "socks5_bind_failed");
+        json_push_kv_str(result, "refusal", "vpn_bind_failed");
     vpn_push_status_json(result, &st, &table);
     return true;
 }

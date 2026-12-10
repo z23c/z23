@@ -1332,26 +1332,32 @@ static int run_vpn_autostart_arg_tests(void)
     struct boot_svc_ctx svc;
     memset(&svc, 0, sizeof(svc));
     const char *empty_argv[] = {"z23"};
-    const char *auto_argv[] = {"z23", "-meshvpn=1", "-meshvpn-port=0"};
+    const char *auto_argv[] = {"z23", "-meshvpn=1", "-meshvpn-port=0",
+                               "-meshvpn-dns-port=0"};
 
-    TEST("mesh vpn autostart: -meshvpn=1 starts loopback SOCKS5 on wire, default off") {
+    TEST("mesh vpn autostart: -meshvpn=1 starts loopback SOCKS5 and MagicDNS on wire, default off") {
         ParseParameters(1, empty_argv);
         mesh_vpn_wire(&svc);
         struct mesh_vpn_status st;
         mesh_vpn_status(&st);
         ASSERT(!st.socks5.running);
         ASSERT_EQ(st.socks5.bound_port, (uint16_t)0);
+        ASSERT(!st.dns.running);
+        ASSERT_EQ(st.dns.bound_port, (uint16_t)0);
         mesh_vpn_shutdown();
 
-        ParseParameters(3, auto_argv);
+        ParseParameters(4, auto_argv);
         mesh_vpn_wire(&svc);
         mesh_vpn_status(&st);
         ASSERT(st.socks5.running);
         ASSERT(st.socks5.bound_port > 0);
+        ASSERT(st.dns.running);
+        ASSERT(st.dns.bound_port > 0);
         ASSERT_EQ(st.tun.mode, MESH_TUN_MODE_SOCKS5_ONLY);
         mesh_vpn_shutdown();
         mesh_vpn_status(&st);
         ASSERT(!st.socks5.running);
+        ASSERT(!st.dns.running);
         PASS();
     } _test_next:;
 

@@ -34,6 +34,9 @@ void args_print_usage_tail(const char *prog)
     printf("                      optional TUN) on node boot (default off)\n");
     printf("  -meshvpn-port=<n>   Loopback SOCKS5 listen port for -meshvpn=1 (default 0,\n");
     printf("                      OS-assigned ephemeral port on 127.0.0.1)\n");
+    printf("  -meshvpn-dns-port=<n>\n");
+    printf("                      Loopback MagicDNS UDP listen port for -meshvpn=1 (default 0,\n");
+    printf("                      OS-assigned ephemeral port on 127.0.0.1)\n");
     printf("  -meshvpn-tun=0|1    With -meshvpn=1, also attempt /dev/net/tun attachment\n");
     printf("                      (degrades cleanly to socks5_only without privileges)\n");
     printf("  -meshvpn-ifname=IF  Optional TUN interface name for -meshvpn-tun=1\n");
