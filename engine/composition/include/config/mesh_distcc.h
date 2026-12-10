@@ -74,6 +74,16 @@ bool mesh_distcc_ipc_start(const char *sock_path,
                            void *handler_ctx);
 void mesh_distcc_ipc_stop(void);
 
+/* Snapshot of local distcc IPC bridge dispatch telemetry (thread-safe). */
+struct mesh_distcc_ipc_stats {
+    uint64_t dispatched;
+    uint64_t remote_ok;
+    uint64_t remote_fail;
+    uint64_t remote_obj_bytes;
+    uint32_t active_inflight;
+};
+void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out);
+
 #ifdef ZCL_TESTING
 bool mesh_distcc_test_bind(struct boot_svc_ctx *svc);
 void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32]);
@@ -82,6 +92,11 @@ void mesh_distcc_test_set_verifier_path(const char *path);
 void mesh_distcc_test_tick(void);
 bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
 void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
+void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32]);
+void mesh_distcc_test_ipc_peer_end(const uint8_t peer_pk[32], bool ok,
+                                   uint64_t elapsed_ms, size_t obj_bytes);
+void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
+                                     uint32_t ticket);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_DISTCC_H */

@@ -30,6 +30,7 @@
 #define DISTCC_IPC_COOLDOWN_MIN_MS 1000
 #define DISTCC_IPC_COOLDOWN_MAX_MS 30000
 #define DISTCC_IPC_SUN_PATH_LIMIT 104u
+#define DISTCC_IPC_MAX_EWMA_MS 60000u
 
 struct distcc_ipc_cooldown_slot {
     bool used;
@@ -37,17 +38,34 @@ struct distcc_ipc_cooldown_slot {
     int64_t until_ms;
 };
 
+struct distcc_ipc_peer_perf {
+    bool used;
+    uint8_t peer_pk[32];
+    uint32_t inflight;
+    uint64_t ewma_ms;
+    uint64_t ok_count;
+    uint64_t fail_count;
+    int64_t last_ms;
+};
+
 static _Atomic uint32_t g_ipc_rr_cursor = 0;
 static _Atomic uint32_t g_ipc_total_ms = DISTCC_IPC_DEFAULT_TOTAL_MS;
 static _Atomic uint32_t g_ipc_peer_ms = DISTCC_IPC_DEFAULT_PEER_MS;
+static _Atomic uint64_t g_ipc_stat_dispatched = 0;
+static _Atomic uint64_t g_ipc_stat_remote_ok = 0;
+static _Atomic uint64_t g_ipc_stat_remote_fail = 0;
+static _Atomic uint64_t g_ipc_stat_obj_bytes = 0;
+static _Atomic uint32_t g_ipc_stat_inflight = 0;
 static zcl_once_t g_cd_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_cd_mu;
 static struct distcc_ipc_cooldown_slot g_cd_slots[DISTCC_IPC_COOLDOWN_CAP];
+static struct distcc_ipc_peer_perf g_perf_slots[DISTCC_IPC_COOLDOWN_CAP];
 
 static void distcc_ipc_cd_init_once(void)
 {
     zcl_mutex_init(&g_cd_mu);
     memset(g_cd_slots, 0, sizeof(g_cd_slots));
+    memset(g_perf_slots, 0, sizeof(g_perf_slots));
 }
 
 static void distcc_ipc_cd_init(void)
@@ -60,7 +78,29 @@ void mesh_distcc_ipc_cooldown_reset(void)
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
     memset(g_cd_slots, 0, sizeof(g_cd_slots));
+    memset(g_perf_slots, 0, sizeof(g_perf_slots));
+    atomic_store_explicit(&g_ipc_stat_inflight, 0, memory_order_relaxed);
     zcl_mutex_unlock(&g_cd_mu);
+    atomic_store_explicit(&g_ipc_stat_dispatched, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_remote_ok, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_remote_fail, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_obj_bytes, 0, memory_order_relaxed);
+}
+
+void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
+{
+    if (!out)
+        return;
+    out->dispatched =
+        atomic_load_explicit(&g_ipc_stat_dispatched, memory_order_relaxed);
+    out->remote_ok =
+        atomic_load_explicit(&g_ipc_stat_remote_ok, memory_order_relaxed);
+    out->remote_fail =
+        atomic_load_explicit(&g_ipc_stat_remote_fail, memory_order_relaxed);
+    out->remote_obj_bytes =
+        atomic_load_explicit(&g_ipc_stat_obj_bytes, memory_order_relaxed);
+    out->active_inflight =
+        atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
 }
 
 uint32_t mesh_distcc_ipc_total_budget_ms(void)
@@ -267,6 +307,160 @@ static bool distcc_ipc_error_needs_cooldown(const char *err)
            strcmp(err, "unknown_service") == 0;
 }
 
+static struct distcc_ipc_peer_perf *distcc_ipc_perf_find_locked(
+    const uint8_t pk[32], bool create, int64_t now_ms)
+{
+    size_t lru = DISTCC_IPC_COOLDOWN_CAP;
+    bool have_free = false;
+    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
+        if (g_perf_slots[i].used &&
+            memcmp(g_perf_slots[i].peer_pk, pk, 32) == 0)
+            return &g_perf_slots[i];
+        if (!have_free && !g_perf_slots[i].used) {
+            lru = i;
+            have_free = true;
+        } else if (!have_free && g_perf_slots[i].inflight == 0 &&
+                   (lru == DISTCC_IPC_COOLDOWN_CAP ||
+                    g_perf_slots[i].last_ms < g_perf_slots[lru].last_ms)) {
+            lru = i;
+        }
+    }
+    if (!create || lru == DISTCC_IPC_COOLDOWN_CAP)
+        return NULL;
+    struct distcc_ipc_peer_perf *slot = &g_perf_slots[lru];
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    memcpy(slot->peer_pk, pk, 32);
+    slot->last_ms = now_ms;
+    return slot;
+}
+
+static void distcc_ipc_peer_begin(const uint8_t pk[32])
+{
+    int64_t now_ms = platform_time_monotonic_ms();
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    struct distcc_ipc_peer_perf *slot =
+        distcc_ipc_perf_find_locked(pk, true, now_ms);
+    if (slot) {
+        slot->inflight++;
+        slot->last_ms = now_ms;
+    }
+    uint32_t cur =
+        atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_inflight, cur + 1u, memory_order_relaxed);
+    zcl_mutex_unlock(&g_cd_mu);
+    atomic_fetch_add_explicit(&g_ipc_stat_dispatched, 1u, memory_order_relaxed);
+}
+
+static void distcc_ipc_peer_end(const uint8_t pk[32], bool ok,
+                                uint64_t elapsed_ms, size_t obj_bytes)
+{
+    uint64_t sample = elapsed_ms ? elapsed_ms : 1u;
+    if (sample > DISTCC_IPC_MAX_EWMA_MS)
+        sample = DISTCC_IPC_MAX_EWMA_MS;
+    int64_t now_ms = platform_time_monotonic_ms();
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    struct distcc_ipc_peer_perf *slot =
+        distcc_ipc_perf_find_locked(pk, true, now_ms);
+    if (slot) {
+        if (slot->inflight > 0)
+            slot->inflight--;
+        slot->last_ms = now_ms;
+        if (ok) {
+            slot->ok_count++;
+            slot->ewma_ms = slot->ewma_ms
+                ? ((slot->ewma_ms * 3u + sample) / 4u)
+                : sample;
+        } else {
+            slot->fail_count++;
+        }
+    }
+    uint32_t cur =
+        atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
+    if (cur > 0)
+        atomic_store_explicit(&g_ipc_stat_inflight, cur - 1u,
+                              memory_order_relaxed);
+    zcl_mutex_unlock(&g_cd_mu);
+    if (ok) {
+        atomic_fetch_add_explicit(&g_ipc_stat_remote_ok, 1u,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_ipc_stat_obj_bytes, (uint64_t)obj_bytes,
+                                  memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_ipc_stat_remote_fail, 1u,
+                                  memory_order_relaxed);
+    }
+}
+
+static uint64_t distcc_ipc_peer_score_locked(const uint8_t pk[32])
+{
+    struct distcc_ipc_peer_perf *slot =
+        distcc_ipc_perf_find_locked(pk, false, 0);
+    /* Optimistic single-probe: an idle unmeasured peer scores 0 so newly
+     * joined workers are probed once immediately, while a second concurrent TU
+     * avoids piling onto an unverified peer before probe #1 completes. */
+    if (!slot)
+        return 0;
+    if (slot->ewma_ms == 0)
+        return (uint64_t)slot->inflight * 100u;
+    uint64_t load = (uint64_t)slot->inflight + 1u;
+    return load * slot->ewma_ms;
+}
+
+static void distcc_ipc_order_peers(uint8_t peers[][32], size_t count,
+                                   uint32_t ticket)
+{
+    if (count < 2u || count > DISTCC_IPC_MAX_PEERS)
+        return;
+    uint8_t rot[DISTCC_IPC_MAX_PEERS][32];
+    size_t start = (size_t)(ticket % (uint32_t)count);
+    for (size_t i = 0; i < count; i++)
+        memcpy(rot[i], peers[(start + i) % count], 32);
+
+    uint64_t scores[DISTCC_IPC_MAX_PEERS];
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    for (size_t i = 0; i < count; i++)
+        scores[i] = distcc_ipc_peer_score_locked(rot[i]);
+    zcl_mutex_unlock(&g_cd_mu);
+
+    for (size_t i = 1; i < count; i++) {
+        uint64_t key_s = scores[i];
+        uint8_t key_p[32];
+        memcpy(key_p, rot[i], 32);
+        size_t j = i;
+        while (j > 0 && scores[j - 1] > key_s) {
+            scores[j] = scores[j - 1];
+            memcpy(rot[j], rot[j - 1], 32);
+            j--;
+        }
+        scores[j] = key_s;
+        memcpy(rot[j], key_p, 32);
+    }
+    memcpy(peers, rot, count * 32u);
+}
+
+#ifdef ZCL_TESTING
+void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32])
+{
+    distcc_ipc_peer_begin(peer_pk);
+}
+
+void mesh_distcc_test_ipc_peer_end(const uint8_t peer_pk[32], bool ok,
+                                   uint64_t elapsed_ms, size_t obj_bytes)
+{
+    distcc_ipc_peer_end(peer_pk, ok, elapsed_ms, obj_bytes);
+}
+
+void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
+                                     uint32_t ticket)
+{
+    distcc_ipc_order_peers(peers, count, ticket);
+}
+#endif
+
 static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
                                 const struct vcs_dist_wire_req *req,
                                 uint32_t attempt_timeout_ms,
@@ -275,19 +469,27 @@ static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
 {
     if (mesh_distcc_peer_is_quarantined(peer_pk, req->toolchain_fp))
         return false;
+    distcc_ipc_peer_begin(peer_pk);
+    int64_t t0 = platform_time_monotonic_ms();
     struct mesh_distcc_remote_result res;
     bool ok = mesh_distcc_compile_remote(peer_pk, req, attempt_timeout_ms,
                                          &res);
+    int64_t dt = platform_time_monotonic_ms() - t0;
+    uint64_t elapsed_ms = dt > 0 ? (uint64_t)dt : 1u;
     bool done = false;
+    size_t obj_len = 0;
     if (ok && res.status == VCS_DIST_STATUS_OK && res.exit_code == 0 &&
         res.obj_len > 0) {
         done = distcc_ipc_encode_ok(&res, resp_wire_out, resp_wire_len_out);
+        if (done)
+            obj_len = res.obj_len;
     } else if (res.status == VCS_DIST_STATUS_TOOLCHAIN_MISMATCH) {
         mesh_distcc_record_quarantine(peer_pk, req->toolchain_fp);
     } else if (!mesh_distcc_ipc_is_stopping() &&
                distcc_ipc_error_needs_cooldown(res.error)) {
         distcc_ipc_peer_record_cooldown(peer_pk);
     }
+    distcc_ipc_peer_end(peer_pk, done, elapsed_ms, obj_len);
     mesh_distcc_remote_result_free(&res);
     return done;
 }
@@ -334,7 +536,7 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
         peer_cap *= 2u;
 
     uint32_t ticket = atomic_fetch_add(&g_ipc_rr_cursor, 1u);
-    size_t start = (size_t)(ticket % (uint32_t)count);
+    distcc_ipc_order_peers(peers, count, ticket);
     for (size_t step = 0; step < count; step++) {
         if (mesh_distcc_ipc_is_stopping())
             return false;
@@ -342,8 +544,8 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
             distcc_ipc_attempt_budget_ms(deadline_ms, peer_cap);
         if (attempt_ms == 0)
             return false;
-        if (distcc_ipc_try_peer(peers[(start + step) % count], req,
-                                attempt_ms, resp_wire_out, resp_wire_len_out))
+        if (distcc_ipc_try_peer(peers[step], req, attempt_ms,
+                                resp_wire_out, resp_wire_len_out))
             return true;
     }
     return false;

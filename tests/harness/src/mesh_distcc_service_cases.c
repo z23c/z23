@@ -456,9 +456,70 @@ _test_next:
     return failures;
 }
 
+static int distcc_test_cost_aware_ranking(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc ipc: least-loaded EWMA scheduler ranks fast peer first and spills over under load") {
+        mesh_distcc_shutdown();
+        uint8_t fast_pk[32], slow_pk[32];
+        memset(fast_pk, 0x11, 32);
+        memset(slow_pk, 0x22, 32);
+
+        /* Unmeasured peers preserve round-robin ticket spread. */
+        uint8_t pair[2][32];
+        memcpy(pair[0], fast_pk, 32);
+        memcpy(pair[1], slow_pk, 32);
+        mesh_distcc_test_ipc_rank_peers(pair, 2, 1u);
+        ASSERT(memcmp(pair[0], slow_pk, 32) == 0);
+
+        /* Record fast (20 ms) vs slow (200 ms) observed completions. */
+        mesh_distcc_test_ipc_peer_begin(fast_pk);
+        mesh_distcc_test_ipc_peer_end(fast_pk, true, 20u, 4096u);
+        mesh_distcc_test_ipc_peer_begin(slow_pk);
+        mesh_distcc_test_ipc_peer_end(slow_pk, true, 200u, 2048u);
+
+        struct mesh_distcc_ipc_stats st;
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.dispatched, (uint64_t)2);
+        ASSERT_EQ(st.remote_ok, (uint64_t)2);
+        ASSERT_EQ(st.remote_fail, (uint64_t)0);
+        ASSERT_EQ(st.remote_obj_bytes, (uint64_t)6144);
+        ASSERT_EQ(st.active_inflight, 0u);
+
+        /* Fast idle peer (score 20) beats slow idle peer (score 200) even on ticket=1. */
+        memcpy(pair[0], fast_pk, 32);
+        memcpy(pair[1], slow_pk, 32);
+        mesh_distcc_test_ipc_rank_peers(pair, 2, 1u);
+        ASSERT(memcmp(pair[0], fast_pk, 32) == 0);
+
+        /* Saturating fast peer with 10 in-flight TUs (score 11*20 = 220 > 200)
+         * automatically spills next TU to idle slow peer. */
+        for (int i = 0; i < 10; i++)
+            mesh_distcc_test_ipc_peer_begin(fast_pk);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.active_inflight, 10u);
+
+        memcpy(pair[0], fast_pk, 32);
+        memcpy(pair[1], slow_pk, 32);
+        mesh_distcc_test_ipc_rank_peers(pair, 2, 0u);
+        ASSERT(memcmp(pair[0], slow_pk, 32) == 0);
+
+        for (int i = 0; i < 10; i++)
+            mesh_distcc_test_ipc_peer_end(fast_pk, false, 50u, 0u);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.active_inflight, 0u);
+        ASSERT_EQ(st.remote_fail, (uint64_t)10);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
 int mesh_distcc_test_service_cases(void)
 {
     int failures = 0;
+    failures += distcc_test_cost_aware_ranking();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "service");
     struct distcc_loop_env env;
