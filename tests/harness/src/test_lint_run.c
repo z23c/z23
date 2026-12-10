@@ -17,6 +17,8 @@
 #endif
 #include "test/test_core.h"
 
+#if !defined(_WIN32)
+
 #include "lint/lintc/run_priv.h"
 #include "lint/lintc/lintc.h"
 #include "lint/lintc/precheck_base.h"
@@ -30,8 +32,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#if !defined(_WIN32)
 
 struct lrun_fx {
     char root[PATH_MAX];
@@ -1066,6 +1066,7 @@ static int test_lrun_run_refuses_long_paths(void)
     return failures;
 }
 
+#if defined(__linux__)
 /* The inventory pregeneration path of the real driver, from an empty
  * directory: with no inventory tool named it would fall back to `make`,
  * which there has no makefile to read. CLOSED is the standard stream the
@@ -1078,6 +1079,7 @@ static int lrun_pregen_run(struct lrun_fx *fx, int closed, const char **out, con
     (void)snprintf(state, sizeof state, "ZCL_LINT_TIMING_DIR=%s/state", fx->root);
     return lrun_run_binary(fx->root, args, env, closed, out, err);
 }
+#endif
 
 static int test_lrun_run_park_failure(void)
 {

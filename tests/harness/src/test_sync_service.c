@@ -2066,7 +2066,10 @@ static int test_sync_service_locator_by_height_leaves_the_cold_chain_cold(void)
         printf("skipped: the pagemap probe is Linux-only\n");
 #endif
         PASS();
-    } _test_next:;
+    }
+#if defined(__linux__)
+_test_next:;
+#endif
 
     return failures;
 }

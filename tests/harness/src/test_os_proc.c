@@ -1296,7 +1296,7 @@ static bool os_proc_io_parse_str_for_test(const char *txt, struct os_proc_io *ou
 static int os_proc_peak_rss_fixture_checks(void)
 {
     int failures = 0;
-#if defined(ZCL_TESTING)
+#if defined(ZCL_TESTING) && defined(__linux__)
     static const char status_txt[] =
         "Name:\tz23\n"
         "VmHWM:\t   65536 kB\n"
