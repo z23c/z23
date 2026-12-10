@@ -18,6 +18,32 @@
 #include <stdio.h>
 #include <string.h>
 
+static void vpn_push_ux_hints(struct json_value *out,
+                              const struct mesh_vpn_status *st)
+{
+    char proxy_url[48] = "";
+    char dns_hint[160] = "";
+    if (st->socks5.running && st->socks5.bound_port > 0) {
+        (void)snprintf(proxy_url, sizeof(proxy_url), "socks5h://127.0.0.1:%u",
+                       (unsigned)st->socks5.bound_port);
+    }
+    if (st->dns.running && st->dns.bound_port > 0) {
+        if (st->tun.mode == MESH_TUN_MODE_ACTIVE && st->tun.ifname[0]) {
+            (void)snprintf(dns_hint, sizeof(dns_hint),
+                           "resolvectl dns %s 127.0.0.1:%u && "
+                           "resolvectl domain %s ~z23 ~mesh",
+                           st->tun.ifname, (unsigned)st->dns.bound_port,
+                           st->tun.ifname);
+        } else {
+            (void)snprintf(dns_hint, sizeof(dns_hint),
+                           "dig @127.0.0.1 -p %u self.z23",
+                           (unsigned)st->dns.bound_port);
+        }
+    }
+    json_push_kv_str(out, "socks5_proxy_url", proxy_url);
+    json_push_kv_str(out, "dns_split_hint", dns_hint);
+}
+
 static void vpn_push_status_json(struct json_value *out,
                                  const struct mesh_vpn_status *st,
                                  const struct mesh_overlay_table *table)
@@ -43,6 +69,7 @@ static void vpn_push_status_json(struct json_value *out,
     json_push_kv_bool(out, "dns_running", st->dns.running);
     json_push_kv_str(out, "dns_listen", dns_addr);
     json_push_kv_int(out, "dns_port", (int64_t)st->dns.bound_port);
+    vpn_push_ux_hints(out, st);
     json_push_kv_int(out, "dns_queries", (int64_t)st->dns.queries_total);
     json_push_kv_int(out, "dns_answered", (int64_t)st->dns.answered_total);
     json_push_kv_int(out, "dns_nxdomain", (int64_t)st->dns.nxdomain_total);
@@ -71,6 +98,8 @@ static void vpn_push_status_json(struct json_value *out,
     struct json_value peers;
     json_init(&peers);
     json_set_array(&peers);
+    size_t peers_total = table ? table->count : 0;
+    size_t peers_connected = 0;
     if (table) {
         uint16_t effective_mtu =
             st->tun.mtu ? st->tun.mtu : (uint16_t)MESH_OVERLAY_MTU;
@@ -83,6 +112,8 @@ static void vpn_push_status_json(struct json_value *out,
             bool connected = false;
             const char *transport =
                 mesh_vpn_peer_transport(e->noise_pubkey, &connected);
+            if (connected)
+                peers_connected++;
             struct json_value row;
             json_init(&row);
             json_set_object(&row);
@@ -97,6 +128,8 @@ static void vpn_push_status_json(struct json_value *out,
             json_free(&row);
         }
     }
+    json_push_kv_int(out, "peers_total", (int64_t)peers_total);
+    json_push_kv_int(out, "peers_connected", (int64_t)peers_connected);
     json_push_kv(out, "peers", &peers);
     json_free(&peers);
 }

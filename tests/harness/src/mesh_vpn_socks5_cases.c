@@ -10,6 +10,7 @@
 #include "config/mesh_socks5.h"
 #include "platform/socket_compat.h"
 #include "services/mesh_dns_proto.h"
+#include "services/mesh_relay_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "services/mesh_overlay_packet.h"
 
@@ -506,6 +507,44 @@ int mesh_vpn_socks5_cases(void)
 
         mesh_socks5_stop(proxy);
         (void)platform_socket_close(echo_srv);
+        PASS();
+    }
+
+    TEST("mesh relay proto: ZRL1 open codec and anti-self-loop invariants") {
+        uint8_t pk_a[32], pk_b[32], zero[32], wire[MESH_RELAY_OPEN_LEN], dec[32];
+        memset(pk_a, 0x3a, sizeof(pk_a));
+        memset(pk_b, 0x7b, sizeof(pk_b));
+        memset(zero, 0, sizeof(zero));
+
+        ASSERT_EQ(mesh_relay_encode_open(pk_b, wire), MESH_RELAY_OK);
+        ASSERT(memcmp(wire, MESH_RELAY_MAGIC, MESH_RELAY_MAGIC_LEN) == 0);
+        ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire), dec),
+                  MESH_RELAY_OK);
+        ASSERT(memcmp(dec, pk_b, 32) == 0);
+
+        ASSERT_EQ(mesh_relay_encode_open(zero, wire),
+                  MESH_RELAY_ERR_ZERO_PUBKEY);
+        ASSERT_EQ(mesh_relay_encode_open(NULL, wire), MESH_RELAY_ERR_MALFORMED);
+        ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire) - 1u, dec),
+                  MESH_RELAY_ERR_MALFORMED);
+        wire[0] = 'X';
+        ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire), dec),
+                  MESH_RELAY_ERR_MALFORMED);
+        memcpy(wire, MESH_RELAY_MAGIC, MESH_RELAY_MAGIC_LEN);
+        memset(wire + MESH_RELAY_MAGIC_LEN, 0, MESH_RELAY_PUBKEY_LEN);
+        ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire), dec),
+                  MESH_RELAY_ERR_ZERO_PUBKEY);
+
+        ASSERT_EQ(mesh_relay_check_pair(pk_a, pk_b), MESH_RELAY_OK);
+        ASSERT_EQ(mesh_relay_check_pair(pk_a, pk_a), MESH_RELAY_ERR_SELF_LOOP);
+        ASSERT_EQ(mesh_relay_check_pair(zero, pk_b),
+                  MESH_RELAY_ERR_ZERO_PUBKEY);
+        ASSERT_EQ(mesh_relay_check_pair(pk_a, zero),
+                  MESH_RELAY_ERR_ZERO_PUBKEY);
+        ASSERT_EQ(mesh_relay_check_pair(NULL, pk_b), MESH_RELAY_ERR_MALFORMED);
+        ASSERT(strcmp(mesh_relay_verdict_string(MESH_RELAY_OK), "ok") == 0);
+        ASSERT(strcmp(mesh_relay_verdict_string(MESH_RELAY_ERR_SELF_LOOP),
+                      "self_loop") == 0);
         PASS();
     } _test_next:;
     return failures;
