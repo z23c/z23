@@ -34,9 +34,11 @@
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "net/netbase.h"
+#include "services/mesh_dns_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "platform/time_compat.h"
 #include "services/mesh_overlay_packet.h"
+#include "util/file_io.h"
 #include "util/sync.h"
 #include "util/thread_registry.h"
 #include "util/util.h"
@@ -50,6 +52,9 @@
 #include <string.h>
 
 #ifdef __linux__
+#include "command/native_command.h"
+#include "controllers/rpc_client.h"
+
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1188,6 +1193,106 @@ static bool vpn_test_rpc(struct rpc_table *tbl, const char *method,
     return ok;
 }
 
+static bool vpn_test_write_names(const char *dir, const char *text)
+{
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, MESH_VPN_NAMES_FILE);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return false;
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return false;
+    bool written = fputs(text, file) >= 0;
+    return fclose(file) == 0 && written;
+}
+
+static bool vpn_test_names_match(const char *dir, const char *expected)
+{
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, MESH_VPN_NAMES_FILE);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return false;
+    size_t expected_len = strlen(expected);
+    char *readback = NULL;
+    size_t len = 0;
+    if (!zcl_read_whole_file_text(path, expected_len, &readback, &len,
+                                 "test_mesh_vpn"))
+        return false;
+    bool match = len == expected_len && memcmp(readback, expected, len) == 0;
+    free(readback);
+    return match;
+}
+
+static bool vpn_test_dns_a(const char *label, const uint8_t *expected_ip)
+{
+    uint8_t query[MESH_DNS_UDP_MAX] = {0x12, 0x34, 0x01, 0, 0, 1};
+    uint8_t reply[MESH_DNS_UDP_MAX];
+    static const uint8_t zone_and_question[] = {3, 'z', '2', '3', 0, 0, 1, 0, 1};
+    size_t len = strlen(label);
+    size_t pos = MESH_DNS_HEADER_LEN;
+    query[pos++] = (uint8_t)len;
+    memcpy(query + pos, label, len);
+    pos += len;
+    memcpy(query + pos, zone_and_question, sizeof(zone_and_question));
+    pos += sizeof(zone_and_question);
+
+    struct mesh_overlay_table table;
+    if (!mesh_vpn_load_overlay_table(&table))
+        return false;
+    enum mesh_dns_outcome outcome;
+    size_t n = mesh_dns_handle_query(query, pos, &table, NULL, reply,
+                                      sizeof(reply), &outcome);
+    if (!expected_ip)
+        return outcome == MESH_DNS_OUTCOME_NXDOMAIN && n == pos &&
+               (reply[3] & 0x0fu) == MESH_DNS_RCODE_NXDOMAIN && reply[7] == 0;
+    return outcome == MESH_DNS_OUTCOME_ANSWERED && n == pos + 16u &&
+           (reply[3] & 0x0fu) == MESH_DNS_RCODE_NOERROR && reply[7] == 1 &&
+           memcmp(reply + pos + 12u, expected_ip, 4) == 0;
+}
+
+#ifdef __linux__
+static char *vpn_test_cli_rpc(const char *method, const char *params, void *ctx)
+{
+    if (strcmp(method, "mesh_vpn_status") != 0 || strcmp(params, "[{}]") != 0)
+        return NULL;
+    struct json_value status;
+    bool ok = vpn_test_rpc(ctx, method, "{}", &status);
+    char wire[8192];
+    size_t n = ok ? json_write(&status, wire, sizeof(wire)) : sizeof(wire);
+    json_free(&status);
+    return n < sizeof(wire) ? strdup(wire) : NULL;
+}
+
+static bool vpn_test_cli_status(struct rpc_table *table, const char *dir,
+                                struct json_value *out)
+{
+    FILE *capture = tmpfile();
+    if (!capture)
+        return false;
+    int saved = dup(fileno(stdout));
+    bool ok = false;
+    if (saved >= 0 && fflush(stdout) == 0 &&
+        dup2(fileno(capture), fileno(stdout)) >= 0) {
+        const char *args[] = {"vpn", "status", "--json"};
+        node_rpc_client_set_thread_inprocess(vpn_test_cli_rpc, table);
+        int rc = zcl_native_command_main("mesh", args, 3, dir, 0, CHAIN_MAIN,
+                                         false);
+        node_rpc_client_set_thread_inprocess(NULL, NULL);
+        bool flushed = fflush(stdout) == 0;
+        bool restored = dup2(saved, fileno(stdout)) >= 0;
+        if (rc == 0 && flushed && restored && fseek(capture, 0, SEEK_SET) == 0) {
+            char wire[8192];
+            size_t n = fread(wire, 1, sizeof(wire), capture);
+            ok = !ferror(capture) && n < sizeof(wire) && json_read(out, wire, n);
+        }
+    }
+    if (saved >= 0)
+        close(saved);
+    fclose(capture);
+    return ok;
+}
+#endif
+
 #ifdef __linux__
 static unsigned tun_write_calls;
 
@@ -1344,6 +1449,18 @@ _test_next:
     return failures;
 }
 
+static int vpn_test_deny_pairing_reads(void *ctx, int action, const char *table,
+                                      const char *column, const char *db,
+                                      const char *trigger)
+{
+    (void)ctx;
+    (void)column;
+    (void)db;
+    (void)trigger;
+    return action == SQLITE_READ && table && strcmp(table, "mesh_pairings") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
 static int run_vpn_alias_and_tunnel_resolve_tests(void)
 {
     int failures = 0;
@@ -1481,6 +1598,90 @@ static int run_vpn_alias_and_tunnel_resolve_tests(void)
 
         ASSERT(mesh_vpn_load_overlay_table(&loaded));
         ASSERT(mesh_overlay_resolve(&loaded, "alpha.z23", &ambiguous) == NULL);
+
+        /* First read a valid file, then reject the entire malformed update. */
+        char names[256];
+        int n = snprintf(names, sizeof(names), "%s alpha\n",
+                         f.term_peer.pairing.pairing_id);
+        ASSERT(n > 0 && (size_t)n < sizeof(names));
+        ASSERT(vpn_test_write_names(dir, names));
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_status", "{}", &res));
+        ASSERT(json_get_bool(json_get(&res, "names_load_ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "names_load_error")), "");
+        ASSERT_EQ(json_get_int(json_get(&res, "peers_connected")), 0);
+        json_free(&res);
+
+        struct mesh_overlay_ip ip;
+        ASSERT(mesh_overlay_derive_ip(f.term_peer.noise_pub, &ip));
+        ASSERT(vpn_test_dns_a("unknown", NULL));
+        ASSERT(vpn_test_dns_a("alpha", ip.ipv4));
+
+        ASSERT_EQ(sqlite3_set_authorizer(f.ndb.db, vpn_test_deny_pairing_reads,
+                                        NULL), SQLITE_OK);
+        bool loaded_during_db_failure = mesh_vpn_load_overlay_table(&loaded);
+        bool saved_during_db_failure = mesh_vpn_set_alias(
+            "alpha.z23", "bravo", pid_hex, alias, refusal);
+        ASSERT_EQ(sqlite3_set_authorizer(f.ndb.db, NULL, NULL), SQLITE_OK);
+        ASSERT(!loaded_during_db_failure);
+        ASSERT(!saved_during_db_failure);
+        ASSERT_STR_EQ(refusal, "pairing_list_failed");
+        ASSERT(vpn_test_names_match(dir, names));
+
+        char malformed[256];
+        n = snprintf(malformed, sizeof(malformed), "%s partial\ninvalid row\n",
+                     f.status_peer.pairing.pairing_id);
+        ASSERT(n > 0 && (size_t)n < sizeof(malformed));
+        ASSERT(vpn_test_write_names(dir, malformed));
+        ASSERT(!mesh_vpn_set_alias("alpha.z23", "bravo", pid_hex, alias,
+                                   refusal));
+        ASSERT_STR_EQ(refusal, "names_load_failed");
+        ASSERT_STR_EQ(pid_hex, "");
+        ASSERT_STR_EQ(alias, "");
+        ASSERT(vpn_test_names_match(dir, malformed));
+        struct mesh_vpn_status status;
+        mesh_vpn_status(&status);
+        ASSERT(!status.names_load_ok);
+        ASSERT_STR_EQ(status.names_load_error, "ALIAS_LINE_MALFORMED");
+#ifdef __linux__
+        ASSERT(vpn_test_cli_status(&tbl, dir, &res));
+        const struct json_value *status_body = json_get(&res, "data");
+#else
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_status", "{}", &res));
+        const struct json_value *status_body = &res;
+#endif
+        const struct json_value *load_ok = json_get(status_body, "names_load_ok");
+        ASSERT(load_ok && load_ok->type == JSON_BOOL && !json_get_bool(load_ok));
+        ASSERT_STR_EQ(json_get_str(json_get(status_body, "names_load_error")),
+                      "ALIAS_LINE_MALFORMED");
+        json_free(&res);
+        ASSERT(vpn_test_dns_a("partial", NULL));
+        ASSERT(vpn_test_dns_a("alpha", ip.ipv4));
+
+        /* Repair the file before reloading and saving a new alias. */
+        ASSERT(vpn_test_write_names(dir, names));
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_status", "{}", &res));
+        ASSERT(json_get_bool(json_get(&res, "names_load_ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "names_load_error")), "");
+        json_free(&res);
+
+        /* A valid file also survives a failure to allocate its read buffer. */
+        zcl_alloc_fault_fail_next("zcl_read_whole_file_text");
+        ASSERT(!mesh_vpn_set_alias("alpha.z23", "bravo", pid_hex, alias,
+                                   refusal));
+        ASSERT_STR_EQ(refusal, "names_load_failed");
+        ASSERT(vpn_test_names_match(dir, names));
+        mesh_vpn_status(&status);
+        ASSERT(!status.names_load_ok);
+        ASSERT(status.names_load_error[0] != '\0');
+
+        ASSERT(mesh_vpn_set_alias("alpha.z23", "BRAVO.Mesh", pid_hex, alias,
+                                  refusal));
+        ASSERT_STR_EQ(alias, "bravo");
+        mesh_vpn_status(&status);
+        ASSERT(status.names_load_ok);
+        ASSERT_STR_EQ(status.names_load_error, "");
+        ASSERT(vpn_test_dns_a("alpha", NULL));
+        ASSERT(vpn_test_dns_a("bravo", ip.ipv4));
         PASS();
     } _test_next:;
 

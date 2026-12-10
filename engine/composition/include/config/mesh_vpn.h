@@ -28,6 +28,8 @@ struct mesh_vpn_status {
     struct mesh_overlay_ip local_ip;
     struct mesh_socks5_stats socks5;
     struct mesh_dns_stats dns;
+    bool names_load_ok;
+    char names_load_error[ZCL_RESULT_MSG_MAX];
     struct mesh_tun_stats tun;
     struct mesh_relay_stats relay;
     struct mesh_distcc_ipc_stats distcc;
@@ -41,7 +43,8 @@ void mesh_vpn_wire(struct boot_svc_ctx *svc);
 void mesh_vpn_shutdown(void);
 
 /* Load live paired peers from node_db plus optional <datadir>/mesh_names
- * aliases into a deterministic overlay table. */
+ * aliases into a deterministic overlay table. On a names-file error,
+ * keep the last successfully loaded or saved aliases for current peers. */
 bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out);
 
 /* Start loopback SOCKS5 overlay proxy on 127.0.0.1:<socks5_port> (0=auto),
@@ -59,6 +62,10 @@ void mesh_vpn_down(struct mesh_vpn_status *out);
 
 /* Snapshot current local overlay IP, SOCKS5 state, TUN state, and stats. */
 void mesh_vpn_status(struct mesh_vpn_status *out);
+
+/* Refresh the overlay table and snapshot its names-file status together. */
+void mesh_vpn_status_with_table(struct mesh_vpn_status *out,
+                                struct mesh_overlay_table *table);
 
 /* Read-only transport classification for one paired Noise static identity:
  * "direct", "tor", or "offline". Never dials or mutates session state. */

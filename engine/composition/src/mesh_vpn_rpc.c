@@ -69,6 +69,8 @@ static void vpn_push_status_json(struct json_value *out,
     json_push_kv_bool(out, "dns_running", st->dns.running);
     json_push_kv_str(out, "dns_listen", dns_addr);
     json_push_kv_int(out, "dns_port", (int64_t)st->dns.bound_port);
+    json_push_kv_bool(out, "names_load_ok", st->names_load_ok);
+    json_push_kv_str(out, "names_load_error", st->names_load_error);
     vpn_push_ux_hints(out, st);
     json_push_kv_int(out, "dns_queries", (int64_t)st->dns.queries_total);
     json_push_kv_int(out, "dns_answered", (int64_t)st->dns.answered_total);
@@ -283,10 +285,10 @@ static bool rpc_mesh_vpn_up(const struct json_value *params, bool help,
     const struct json_value *tval = in ? json_get(in, "tun") : NULL;
     bool want_tun = (tval && tval->type == JSON_BOOL && json_get_bool(tval));
     const char *ifname = boot_rpc_input_str(in, "ifname");
+    bool ok = mesh_vpn_up_ex(port, dns_port, want_tun, ifname, NULL);
     struct mesh_vpn_status st;
-    bool ok = mesh_vpn_up_ex(port, dns_port, want_tun, ifname, &st);
     struct mesh_overlay_table table;
-    mesh_vpn_load_overlay_table(&table);
+    mesh_vpn_status_with_table(&st, &table);
     json_set_object(result);
     json_push_kv_bool(result, "ok", ok);
     if (!ok)
@@ -302,13 +304,11 @@ static bool rpc_mesh_vpn_state_op(bool help, const char *usage, bool stop_vpn,
         json_set_str(result, usage);
         return true;
     }
-    struct mesh_vpn_status st;
     if (stop_vpn)
-        mesh_vpn_down(&st);
-    else
-        mesh_vpn_status(&st);
+        mesh_vpn_down(NULL);
+    struct mesh_vpn_status st;
     struct mesh_overlay_table table;
-    mesh_vpn_load_overlay_table(&table);
+    mesh_vpn_status_with_table(&st, &table);
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
     vpn_push_status_json(result, &st, &table);
@@ -363,9 +363,8 @@ static bool rpc_mesh_vpn_name(const struct json_value *params, bool help,
     json_push_kv_str(result, "pairing_id", pid_hex);
     json_push_kv_str(result, "alias", alias);
     struct mesh_vpn_status st;
-    mesh_vpn_status(&st);
     struct mesh_overlay_table table;
-    mesh_vpn_load_overlay_table(&table);
+    mesh_vpn_status_with_table(&st, &table);
     vpn_push_status_json(result, &st, &table);
     return true;
 }

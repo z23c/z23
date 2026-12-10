@@ -454,21 +454,24 @@ struct zcl_result mesh_overlay_aliases_parse(const char *text, size_t len,
         if (len != 0u) OVR_REFUSE(BAD_ARGUMENT);
         return ZCL_OK;
     }
+    struct mesh_overlay_table staged = *t;
     size_t pos = 0;
     while (pos < len) {
         const char *line = text + pos;
         const void *nl = memchr(line, '\n', len - pos);
         size_t line_len = nl ? (size_t)((const char *)nl - line) : len - pos;
         pos += line_len + 1u;
-        while (line_len > 0u && line[line_len - 1u] == '\r') line_len--;
+        if (line_len > 0u && line[line_len - 1u] == '\r') line_len--;
+        if (line_len > MESH_OVERLAY_ALIAS_LINE_MAX ||
+            memchr(line, '\0', line_len)) OVR_REFUSE(ALIAS_LINE_MALFORMED);
         if (line_len == 0u || line[0] == '#') continue;
-        if (line_len > MESH_OVERLAY_ALIAS_LINE_MAX) OVR_REFUSE(ALIAS_LINE_MALFORMED);
         char buf[MESH_OVERLAY_ALIAS_LINE_MAX + 1];
         memcpy(buf, line, line_len);
         buf[line_len] = '\0';
-        struct zcl_result r = overlay_alias_line_apply(t, buf);
+        struct zcl_result r = overlay_alias_line_apply(&staged, buf);
         if (!r.ok) return r;
     }
+    *t = staged;
     return ZCL_OK;
 }
 

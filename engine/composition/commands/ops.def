@@ -686,7 +686,8 @@ ZCL_COMMAND_READY_READ(
     "Inspect Mesh VPN overlay status, local IPs, and paired peers",
     "Reports this node's deterministic overlay IPv4/IPv6 addresses, the "
     "paired peer overlay table and aliases, the loopback SOCKS5 listener "
-    "address, TUN mode (active, socks5_only, or off), and packet counters.",
+    "address, TUN mode (active, socks5_only, or off), packet counters, and "
+    "mesh_names load health (names_load_ok and names_load_error).",
     ZCL_COMMAND_RESULT_BUDGET,
     "mesh,vpn,status,overlay,socks5,tun,peers",
     "zcl.command.empty_input.v1", "zcl.mesh.vpn.status.v1",

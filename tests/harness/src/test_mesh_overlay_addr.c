@@ -538,18 +538,62 @@ static int test_aliases_refuse(void)
         n = snprintf(line, sizeof line, "%s -bad\n", hex_f);
         REFUSES(mesh_overlay_aliases_parse(line, (size_t)n, &t),
                 MESH_OVERLAY_ERR_ALIAS_INVALID);
-        /* a second line renaming an entry is refused */
+        /* A second line renaming an entry is refused without applying the first. */
+        const struct mesh_overlay_table before = t;
         n = snprintf(text, sizeof text, "%s alpha\n%s beta\n", hex_a, hex_a);
         REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
                 MESH_OVERLAY_ERR_ALIAS_TAKEN);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
         /* an alias another entry already carries is refused */
         char hex_b[65];
         zcl_hex_encode(ids.pb, 32, hex_b);
         n = snprintf(text, sizeof text, "%s alpha\n%s alpha\n", hex_a, hex_b);
         REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
                 MESH_OVERLAY_ERR_ALIAS_TAKEN);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
         REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, NULL),
                 MESH_OVERLAY_ERR_BAD_ARGUMENT);
+        n = snprintf(text, sizeof text, "%s alpha\n%s", hex_a, short_id);
+        ASSERT(n > 0 && (size_t)n < sizeof(text));
+        REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
+                MESH_OVERLAY_ERR_ALIAS_LINE_MALFORMED);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
+        n = snprintf(text, sizeof text, "%s alpha\n%s beta%cgarbage\n",
+                     hex_a, hex_b, 0);
+        ASSERT(n > 0 && (size_t)n < sizeof(text));
+        REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
+                MESH_OVERLAY_ERR_ALIAS_LINE_MALFORMED);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_aliases_reject_invalid_comments(void)
+{
+    int failures = 0;
+    TEST("mesh_names rejects malformed comments without applying preceding aliases") {
+        struct test_ids ids;
+        test_ids_fill(&ids);
+        struct mesh_overlay_table t;
+        mesh_overlay_table_init(&t);
+        ASSERT(mesh_overlay_table_add(&t, ids.pa, ids.ka, "existing").ok);
+        ASSERT(mesh_overlay_table_add(&t, ids.pb, ids.kb, NULL).ok);
+        const struct mesh_overlay_table before = t;
+        char hex_b[65], text[256];
+        zcl_hex_encode(ids.pb, 32, hex_b);
+
+        int n = snprintf(text, sizeof(text), "%s bravo\n#%100s\n", hex_b, "x");
+        ASSERT(n > 0 && (size_t)n < sizeof(text));
+        REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
+                MESH_OVERLAY_ERR_ALIAS_LINE_MALFORMED);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
+
+        n = snprintf(text, sizeof(text), "%s bravo\n#before%cafter\n", hex_b, 0);
+        ASSERT(n > 0 && (size_t)n < sizeof(text));
+        REFUSES(mesh_overlay_aliases_parse(text, (size_t)n, &t),
+                MESH_OVERLAY_ERR_ALIAS_LINE_MALFORMED);
+        ASSERT(memcmp(&t, &before, sizeof(t)) == 0);
         PASS();
     } _test_next:;
     return failures;
@@ -581,6 +625,7 @@ int test_mesh_overlay_addr(void)
     failures += test_resolve_ambiguous();
     failures += test_aliases_roundtrip();
     failures += test_aliases_refuse();
+    failures += test_aliases_reject_invalid_comments();
     failures += test_stream_cap();
     printf("=== mesh_overlay_addr: %d failures ===\n", failures);
     return failures;

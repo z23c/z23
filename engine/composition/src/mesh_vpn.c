@@ -34,6 +34,7 @@
 #include "util/sync.h"
 #include "util/util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,9 @@ static zcl_once_t g_vpn_once = ZCL_ONCE_INIT;
 static struct boot_svc_ctx *g_vpn_svc;
 static struct mesh_socks5_proxy *g_vpn_socks5;
 static struct mesh_dns_server *g_vpn_dns;
+/* Protected by g_vpn_lock along with the service binding and name saves. */
+static struct mesh_overlay_table g_vpn_last_names;
+static char g_vpn_names_error[ZCL_RESULT_MSG_MAX];
 static supervisor_child_id g_vpn_child = SUPERVISOR_INVALID_ID;
 static struct liveness_contract g_vpn_contract;
 
@@ -59,33 +63,55 @@ static void vpn_lock(void)
 
 static void vpn_unlock(void) { zcl_mutex_unlock(&g_vpn_lock); }
 
-static void vpn_load_names_file(const char *datadir,
-                                struct mesh_overlay_table *table)
+static struct zcl_result vpn_load_names_file(const char *datadir,
+                                            struct mesh_overlay_table *table)
 {
-    if (!datadir || !datadir[0] || !table)
-        return;
     char path[1024];
     if (snprintf(path, sizeof(path), "%s/%s", datadir, MESH_VPN_NAMES_FILE) >=
         (int)sizeof(path))
-        return;
+        return ZCL_ERR(ENAMETOOLONG, "mesh_names path is too long");
     FILE *probe = fopen(path, "rb");
-    if (!probe)
-        return;
+    if (!probe) {
+        int open_error = errno;
+        if (open_error == ENOENT)
+            return ZCL_OK;
+        return ZCL_ERR(open_error, "cannot open mesh_names");
+    }
     (void)fclose(probe);
     char *text = NULL;
     size_t len = 0;
     if (!zcl_read_whole_file_text(path, MESH_VPN_NAMES_FILE_MAX, &text, &len,
                                   VPN_TAG))
-        return;
+        return ZCL_ERR(EIO, "cannot read mesh_names within the file size limit");
     struct zcl_result r = mesh_overlay_aliases_parse(text, len, table);
     free(text);
-    if (!r.ok)
-        LOG_WARN(VPN_TAG, "mesh_names ignored due to parse error: %s",
-                 r.message);
+    return r;
 }
 
-static bool vpn_load_overlay_table_datadir(const char *datadir,
-                                           struct mesh_overlay_table *out)
+static void vpn_accept_names_locked(const struct mesh_overlay_table *table)
+{
+    g_vpn_last_names = *table;
+    g_vpn_names_error[0] = '\0';
+}
+
+static void vpn_restore_names_locked(struct mesh_overlay_table *table)
+{
+    /* Pairing eligibility and addresses always come from the current DB. */
+    for (size_t i = 0; i < table->count; i++) {
+        struct mesh_overlay_entry *entry = &table->entries[i];
+        for (size_t j = 0; j < g_vpn_last_names.count; j++) {
+            const struct mesh_overlay_entry *prior = &g_vpn_last_names.entries[j];
+            if (memcmp(entry->pairing_id, prior->pairing_id,
+                       sizeof(entry->pairing_id)) == 0) {
+                memcpy(entry->alias, prior->alias, sizeof(entry->alias));
+                break;
+            }
+        }
+    }
+}
+
+static bool vpn_load_overlay_table_locked(const char *datadir,
+                                          struct mesh_overlay_table *out)
 {
     if (!out)
         return false;
@@ -94,7 +120,10 @@ static bool vpn_load_overlay_table_datadir(const char *datadir,
     if (!ndb || !ndb->open)
         return true;
     struct db_mesh_pairing rows[MESH_OVERLAY_TABLE_MAX];
-    int count = db_mesh_pairing_list(ndb, rows, MESH_OVERLAY_TABLE_MAX);
+    int count = db_mesh_pairing_list_after_checked(
+        ndb, rows, MESH_OVERLAY_TABLE_MAX, 0);
+    if (count < 0)
+        return false;
     int64_t now = (int64_t)platform_time_wall_time_t();
     for (int i = 0; i < count; i++) {
         if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_STATUS_READ, now))
@@ -105,14 +134,24 @@ static bool vpn_load_overlay_table_datadir(const char *datadir,
             continue;
         (void)mesh_overlay_table_add(out, pid, rows[i].peer_noise_pubkey, NULL);
     }
-    vpn_load_names_file(datadir, out);
+    if (datadir && datadir[0]) {
+        struct zcl_result r = vpn_load_names_file(datadir, out);
+        if (r.ok) {
+            vpn_accept_names_locked(out);
+        } else {
+            if (strcmp(g_vpn_names_error, r.message) != 0)
+                LOG_WARN(VPN_TAG, "mesh_names load failed: %s", r.message);
+            memcpy(g_vpn_names_error, r.message, sizeof(g_vpn_names_error));
+            vpn_restore_names_locked(out);
+        }
+    }
     return true;
 }
 
 bool mesh_vpn_load_tun_table(struct mesh_overlay_table *out)
 {
     /* TUN routes by address and has no need to load the peer aliases. */
-    return vpn_load_overlay_table_datadir(NULL, out);
+    return vpn_load_overlay_table_locked(NULL, out);
 }
 
 bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
@@ -121,8 +160,9 @@ bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
         return false;
     vpn_lock();
     const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
+    bool ok = vpn_load_overlay_table_locked(datadir, out);
     vpn_unlock();
-    return vpn_load_overlay_table_datadir(datadir, out);
+    return ok;
 }
 
 bool mesh_vpn_resolve_peer_hex(const char *query, char out_hex[65],
@@ -175,7 +215,7 @@ static bool vpn_table_cb_locked(struct mesh_overlay_table *out, void *ctx)
      * already held by vpn_supervisor_tick(); read g_vpn_svc->datadir directly
      * without re-entering vpn_lock(). */
     const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
-    return vpn_load_overlay_table_datadir(datadir, out);
+    return vpn_load_overlay_table_locked(datadir, out);
 }
 
 static void vpn_fill_status_locked(struct mesh_vpn_status *out)
@@ -190,6 +230,9 @@ static void vpn_fill_status_locked(struct mesh_vpn_status *out)
     }
     mesh_socks5_get_stats(g_vpn_socks5, &out->socks5);
     mesh_dns_get_stats(g_vpn_dns, &out->dns);
+    out->names_load_ok = g_vpn_names_error[0] == '\0';
+    (void)snprintf(out->names_load_error, sizeof(out->names_load_error), "%s",
+                   g_vpn_names_error);
     mesh_tun_get_stats(&out->tun);
     mesh_relay_get_stats(&out->relay);
     mesh_distcc_ipc_get_stats(&out->distcc);
@@ -249,6 +292,8 @@ void mesh_vpn_wire(struct boot_svc_ctx *svc)
 {
     vpn_lock();
     g_vpn_svc = svc;
+    mesh_overlay_table_init(&g_vpn_last_names);
+    g_vpn_names_error[0] = '\0';
     vpn_unlock();
     mesh_ping_wire(svc);
     mesh_tun_wire(svc);
@@ -282,6 +327,8 @@ void mesh_vpn_shutdown(void)
     mesh_ping_shutdown();
     vpn_lock();
     g_vpn_svc = NULL;
+    mesh_overlay_table_init(&g_vpn_last_names);
+    g_vpn_names_error[0] = '\0';
     vpn_unlock();
 }
 
@@ -383,6 +430,16 @@ void mesh_vpn_status(struct mesh_vpn_status *out)
     vpn_unlock();
 }
 
+void mesh_vpn_status_with_table(struct mesh_vpn_status *out,
+                                struct mesh_overlay_table *table)
+{
+    vpn_lock();
+    const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
+    (void)vpn_load_overlay_table_locked(datadir, table);
+    vpn_fill_status_locked(out);
+    vpn_unlock();
+}
+
 static bool vpn_normalize_alias(const char *raw,
                                 char out[MESH_OVERLAY_ALIAS_MAX])
 {
@@ -462,6 +519,21 @@ static bool vpn_apply_alias_table(struct mesh_overlay_table *table,
     return true;
 }
 
+static bool vpn_save_aliases_locked(const char *datadir,
+                                    const struct mesh_overlay_table *table,
+                                    char *buf, char refusal[32])
+{
+    size_t out_len = 0;
+    struct zcl_result fmt = mesh_overlay_aliases_format(
+        table, buf, MESH_VPN_NAMES_FILE_MAX, &out_len);
+    if (!fmt.ok || !vpn_write_names_file(datadir, buf, out_len)) {
+        (void)snprintf(refusal, 32, "write_failed");
+        return false;
+    }
+    vpn_accept_names_locked(table);
+    return true;
+}
+
 bool mesh_vpn_set_alias(const char *peer_query, const char *alias_opt,
                         char pairing_id_out[65],
                         char alias_out[MESH_OVERLAY_ALIAS_MAX],
@@ -483,35 +555,27 @@ bool mesh_vpn_set_alias(const char *peer_query, const char *alias_opt,
         (void)snprintf(ref, 32, "alias_invalid");
         return false;
     }
-    struct mesh_overlay_table table;
-    if (!mesh_vpn_load_overlay_table(&table)) {
-        (void)snprintf(ref, 32, "unavailable");
-        return false;
-    }
-    char pid_hex[65];
-    if (!vpn_apply_alias_table(&table, peer_query, norm, pid_hex, ref))
-        return false;
     char *buf = zcl_malloc(MESH_VPN_NAMES_FILE_MAX, "mesh_vpn_names");
     if (!buf) {
         (void)snprintf(ref, 32, "alloc_failed");
         return false;
     }
-    size_t out_len = 0;
-    struct zcl_result fmt =
-        mesh_overlay_aliases_format(&table, buf, MESH_VPN_NAMES_FILE_MAX,
-                                    &out_len);
+    struct mesh_overlay_table table;
+    char pid_hex[65];
     bool written = false;
-    if (fmt.ok) {
-        vpn_lock();
-        const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
-        written = vpn_write_names_file(datadir, buf, out_len);
-        vpn_unlock();
+    vpn_lock();
+    const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
+    if (!vpn_load_overlay_table_locked(datadir, &table)) {
+        (void)snprintf(ref, 32, "pairing_list_failed");
+    } else if (g_vpn_names_error[0]) {
+        (void)snprintf(ref, 32, "names_load_failed");
+    } else if (vpn_apply_alias_table(&table, peer_query, norm, pid_hex, ref)) {
+        written = vpn_save_aliases_locked(datadir, &table, buf, ref);
     }
+    vpn_unlock();
     free(buf);
-    if (!written) {
-        (void)snprintf(ref, 32, "write_failed");
+    if (!written)
         return false;
-    }
     if (pairing_id_out)
         memcpy(pairing_id_out, pid_hex, sizeof(pid_hex));
     if (alias_out)

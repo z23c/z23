@@ -187,8 +187,8 @@ const struct mesh_overlay_entry *mesh_overlay_resolve(
  * a line whose pairing id is not in the table is ignored (stale rows
  * from removed peers), while a malformed line, an invalid alias, an
  * alias another entry already carries, or a second line for an entry
- * that is already named is an error: the file is refused, not partly
- * applied. The first error is returned; lines before it were applied.
+ * that is already named is an error. Parsing returns the first error
+ * and leaves the table unchanged unless every row succeeds.
  * Pairing ids are canonical lowercase hex (the exact form format
  * writes), CRLF and LF line endings both accepted. */
 struct zcl_result mesh_overlay_aliases_parse(const char *text, size_t len,
