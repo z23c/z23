@@ -171,6 +171,8 @@ struct tag_stub {
     int fetch_failures;
     char fetch_root[65], fetch_peer[96], fetch_out[TAG_PATH], shown_id[65];
     char fetch_endpoint[ZCL_APP_OFFER_V2_ENDPOINT_MAX + 1u];
+    size_t fetch_peers_count;
+    char fetch_first_extra_peer[96];
 };
 
 static struct tag_stub g_tag;
@@ -805,6 +807,16 @@ static bool tag_fetch(const struct json_value *in, struct zcl_command_reply *out
                    tag_in(in, "out"));
     (void)snprintf(g_tag.fetch_endpoint, sizeof(g_tag.fetch_endpoint), "%s",
                    tag_in(in, "endpoint"));
+    const struct json_value *peers = json_get(in, "peers");
+    g_tag.fetch_peers_count = (peers && peers->type == JSON_ARR) ? json_size(peers) : 0u;
+    g_tag.fetch_first_extra_peer[0] = '\0';
+    if (g_tag.fetch_peers_count > 0) {
+        const struct json_value *p0 = json_at(peers, 0);
+        if (p0 && p0->type == JSON_STR)
+            (void)snprintf(g_tag.fetch_first_extra_peer,
+                           sizeof(g_tag.fetch_first_extra_peer), "%s",
+                           json_get_str(p0));
+    }
     if (g_tag.fetch_failures > 0) { g_tag.fetch_failures--; return false; }
     if (!g_tag.bytes || g_tag.len < 64)
         return false;
@@ -7603,12 +7615,32 @@ static bool tag_tcp_publish(struct tag_world *w)
     return ok;
 }
 
+static bool tag_swarm_peers_filter_ok(const struct tag_world *w)
+{
+    struct zcl_app_offer_row rows[3];
+    memset(rows, 0, sizeof(rows));
+    rows[0].offer = w->offer;
+    (void)snprintf(rows[0].offer.onion, sizeof(rows[0].offer.onion), "%s", TAG_ENDPOINT);
+    rows[1] = rows[0]; /* duplicate seeder must be deduplicated */
+    rows[2] = rows[0]; /* different carrier must be excluded */
+    rows[2].offer.carrier[0] = (rows[2].offer.carrier[0] == 'a') ? 'b' : 'a';
+    (void)snprintf(rows[2].offer.onion, sizeof(rows[2].offer.onion),
+                   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:8033");
+    struct json_value in;
+    json_init(&in); json_set_object(&in);
+    bool ok = zcl_app_offer_push_swarm_peers(&rows[0], rows, 3u, &in) &&
+              json_get(&in, "peers") == NULL;
+    json_free(&in);
+    return ok;
+}
+
 static bool tag_mixed_route_prefers_tcp(const struct tag_world *w)
 {
     struct asf_leaf leaf;
     asf_open(&leaf);
     int fetches = g_tag.fetches;
-    bool ok = json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
+    bool ok = tag_swarm_peers_filter_ok(w) &&
+        json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
         json_push_kv_str(&leaf.in, "name", w->name) &&
         json_push_kv_str(&leaf.in, "root", w->offer.root) &&
         json_push_kv_str(&leaf.in, "publisher", w->offer.publisher) &&
@@ -7616,7 +7648,9 @@ static bool tag_mixed_route_prefers_tcp(const struct tag_world *w)
         !strcmp(asf_get(&leaf, "offer_schema"), ZCL_APP_OFFER_V2_SCHEMA) &&
         g_tag.fetches == fetches + 1 &&
         !strcmp(g_tag.fetch_peer, TAG_NOISE_PEER) &&
-        !strcmp(g_tag.fetch_endpoint, TAG_TCP_ENDPOINT);
+        !strcmp(g_tag.fetch_endpoint, TAG_TCP_ENDPOINT) &&
+        g_tag.fetch_peers_count == 1u &&
+        !strcmp(g_tag.fetch_first_extra_peer, TAG_ENDPOINT);
     asf_close(&leaf);
     return ok && tag_remove_plan_stage();
 }

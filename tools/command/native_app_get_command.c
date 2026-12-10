@@ -86,34 +86,32 @@ static bool ag_hash(const char *path, const struct zcl_app_offer *offer)
            !strcmp(sha, offer->sha256);
 }
 
-static bool ag_fetch_input(const struct zcl_app_offer_row *row, const char *path,
+static bool ag_fetch_input(const struct zcl_app_offer_row *row,
+                           const struct zcl_app_offer_row *peers_rows,
+                           size_t peers_count, const char *path,
                            struct json_value *in)
 {
     const struct zcl_app_offer *o = &row->offer;
-    const char *peer = o->onion;
-    char noise[71];
-    if (row->has_v2) {
-        peer = row->offer_v2.route.endpoint;
-        if (!strcmp(row->offer_v2.route.transport, "tcp")) {
-            (void)snprintf(noise, sizeof(noise), "noise:%s",
-                           row->offer_v2.route.peer_identity);
-            peer = noise;
-        }
-    }
+    char noise[72];
+    const char *peer = zcl_app_offer_peer_selector(row, noise);
     const char *kv[] = {"root", o->carrier, "sha256", o->sha256,
                         "out", path, "peer", peer};
     bool built = zcl_app_input(in, kv, 8) &&
         json_push_kv_int(in, "size", o->size);
     if (built && row->has_v2 && !strcmp(row->offer_v2.route.transport, "tcp"))
         built = json_push_kv_str(in, "endpoint", row->offer_v2.route.endpoint);
+    if (built)
+        built = zcl_app_offer_push_swarm_peers(row, peers_rows, peers_count, in);
     return built;
 }
 
-static bool ag_fetch(const struct zcl_app_offer_row *row, const char *path,
+static bool ag_fetch(const struct zcl_app_offer_row *row,
+                     const struct zcl_app_offer_row *peers_rows,
+                     size_t peers_count, const char *path,
                      int64_t timeout_s, struct zcl_command_reply *out)
 {
     struct json_value in;
-    bool built = ag_fetch_input(row, path, &in) &&
+    bool built = ag_fetch_input(row, peers_rows, peers_count, path, &in) &&
                  json_push_kv_int(&in, "timeout_s", timeout_s);
     bool ok = built && zcl_app_offer_call(ZCL_APP_OFFER_BUNDLE_FETCH, &in, out);
     json_free(&in);
@@ -153,7 +151,8 @@ static bool ag_list(struct zcl_command_reply *reply,
 }
 
 struct ag_one {
-    const struct zcl_app_offer_row *row;
+    const struct zcl_app_offer_row *row, *peers_rows;
+    size_t peers_count;
     const char *datadir, *token;
     const struct json_value *input;
     struct zcl_command_reply *reply;
@@ -429,7 +428,7 @@ static enum ag_stage_result ag_stage(struct ag_one *s,
             "cannot create private get directory", AG_COMMAND);
         return AG_FAILED;
     }
-    if (!ag_fetch(s->row, s->path, timeout_s, &s->inner)) {
+    if (!ag_fetch(s->row, s->peers_rows, s->peers_count, s->path, timeout_s, &s->inner)) {
         zcl_app_inner_fail(s->reply, &s->inner, false);
         zcl_command_reply_free(&s->inner);
         return AG_FAILED;
@@ -877,11 +876,13 @@ static bool ag_plan_finish(struct ag_one *s, struct ag_private_stage *private, b
     return false;
 }
 
-static bool ag_plan_one(const struct zcl_app_offer_row *row, const char *datadir,
-                        const struct json_value *input, const char *token, int64_t timeout_s,
-                        struct zcl_command_reply *reply)
+static bool ag_plan_one(const struct zcl_app_offer_row *row,
+                        const struct zcl_app_offer_row *peers_rows, size_t peers_count,
+                        const char *datadir, const struct json_value *input,
+                        const char *token, int64_t timeout_s, struct zcl_command_reply *reply)
 {
-    struct ag_one s = {.row = row, .datadir = datadir, .input = input, .token = token,
+    struct ag_one s = {.row = row, .peers_rows = peers_rows, .peers_count = peers_count,
+        .datadir = datadir, .input = input, .token = token,
         .reply = reply, .fetch_timeout_s = timeout_s};
     struct ag_private_stage private;
     if (ag_stage_selected(&s, &private, timeout_s) == AG_FAILED) {
@@ -942,7 +943,7 @@ static bool ag_progress_fetch(void *work)
 {
     struct ag_one *s = work;
     s->fetch_ran = true;
-    return s->fetch_ok = ag_fetch(s->row, s->path,
+    return s->fetch_ok = ag_fetch(s->row, s->peers_rows, s->peers_count, s->path,
         s->fetch_timeout_s > 0 ? s->fetch_timeout_s : AG_BUDGET_MS / 1000, &s->inner);
 }
 static enum app_fetch_progress_result ag_run_fetch(struct ag_one *s, bool progress,
@@ -1294,11 +1295,13 @@ static bool ag_attempt(struct ag_request *r, const struct zcl_app_offer_row *row
 {
     struct zcl_command_reply attempt;
     zcl_command_reply_init(&attempt, "zcl.app_get.v1");
+    const struct zcl_app_offer_row *swarm_rows = r->offer ? NULL : r->rows;
+    size_t swarm_count = r->offer ? 0u : r->count;
 #ifdef ZCL_TESTING
     bool ok = ag_plan_hook ? ag_plan_hook(row, r->datadir, r->input, r->token, timeout_s, &attempt) :
-        ag_plan_one(row, r->datadir, r->input, r->token, timeout_s, &attempt);
+        ag_plan_one(row, swarm_rows, swarm_count, r->datadir, r->input, r->token, timeout_s, &attempt);
 #else
-    bool ok = ag_plan_one(row, r->datadir, r->input, r->token, timeout_s, &attempt);
+    bool ok = ag_plan_one(row, swarm_rows, swarm_count, r->datadir, r->input, r->token, timeout_s, &attempt);
 #endif
     if (ok) {
         if (!json_copy_checked(&r->reply->data, &attempt.data))

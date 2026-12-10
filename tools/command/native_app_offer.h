@@ -144,6 +144,19 @@ bool zcl_app_offer_catalog_page(struct zcl_app_offer_row *rows, size_t cap,
 bool zcl_app_offer_exact(const char *id, struct zcl_app_offer_row *row,
                          struct zcl_command_reply *why);
 
+/* Format one offer row's fleet.bundle.fetch peer selector ("noise:<64hex>" for
+ * v2 TCP, or the v3 .onion endpoint for v1 / v2 Tor). */
+const char *zcl_app_offer_peer_selector(const struct zcl_app_offer_row *row,
+                                        char buf[72]);
+
+/* Append up to 7 additional deduplicated peer selectors from `rows[0..count)`
+ * advertising the exact same carrier (carrier, sha256, size) as `primary` into
+ * `in["peers"]` so fleet.bundle.fetch swarms CAS chunks across all matching
+ * seeders in parallel. */
+bool zcl_app_offer_push_swarm_peers(const struct zcl_app_offer_row *primary,
+                                    const struct zcl_app_offer_row *rows,
+                                    size_t count, struct json_value *in);
+
 /* "12s", "5m", "3h" or "2d" since `created_at`. */
 void zcl_app_offer_age(int64_t created_at, int64_t now, char *out,
                        size_t cap);
