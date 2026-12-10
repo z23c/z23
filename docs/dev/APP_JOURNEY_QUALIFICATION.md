@@ -123,6 +123,12 @@ modified unless separately demonstrated.
 
 ## Qualify catalog transport separately
 
+The three-host TextStat/WordCount CLI pass on `aa369f488a` establishes
+replica fetch and native CLI reproduction after publisher loss. Sky Combat
+qualification requires desktop evidence for the exact offer, gameplay input,
+offline reopen and reshare from the replica. See the [CLI receipt summary in
+engineering backlog item 2](../work/FORWARD_PLAN.md#engineering-backlog).
+
 Keep the same network identity throughout copy, save, sign, publish and fetch.
 Do not import a default-network signed release into a regtest store or alter
 its chain metadata to make it fit. For a regtest transport fixture, create a

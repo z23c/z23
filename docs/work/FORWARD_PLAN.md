@@ -113,6 +113,22 @@ Use these acceptance targets when selecting work within the priorities above.
    Run `make app-journey-live` and count completed journeys. Verify that a fresh
    recipient can fetch the app after its publisher stops and that the rebuilt
    image matches. For Sky Combat, verify gameplay and input separately.
+
+   The three-physical-host TextStat/WordCount CLI run passed on 2026-12-10
+   (fleet report 53584, source `aa369f488a58123a7931bfb6b241fa7d9f6ad4fd`).
+   A Linux x86_64 publisher shared TextStat (root prefix `45de7efc1ec31a20`)
+   and WordCount (root prefix `3b2d923d55278d65`). A second Linux x86_64 host
+   fetched over Noise and DHT discovery and reproduced the byte-identical ELF
+   (SHA-256 `f87b8b2802c1f257b1c2d65d0cacad79e7ab62b2eb7ae7fb8f6049bcab328003`).
+   The publisher stopped and its datadir was wiped. An Apple Silicon
+   host (Darwin 25 arm64) fetched solely from the Linux replica and built and
+   reproduced WordCount under Seatbelt as a native Mach-O arm64 executable
+   (SHA-256 `a96450b1946046be0a205187302bc0c6408ffae92be23d6cabc4a91d399a9075`).
+   The run took 248.8 s and reported `central_services_contacted=0`, zero stray
+   processes, and matching stdout `lines 3 words 13 bytes 74 longest_line 32`.
+   This is CLI publisher-loss evidence. Graphical Sky Combat has its own
+   [installed app qualification](../dev/APP_JOURNEY_QUALIFICATION.md).
+
    Historical isolated-node, signed-file and two-host catalog journeys, their
    source identities, receipts and limits are in the [journey evidence record](https://github.com/z23c/z23/blob/65d58a09b94887f55e57f8a119f4946f31d68d1e/docs/work/FORWARD_PLAN.md#now).
    The isolated plugin journey does not establish independent physical hosts;
