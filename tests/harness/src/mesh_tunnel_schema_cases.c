@@ -69,11 +69,17 @@ int mesh_tunnel_schema_cases(void)
 
     int failures = 0;
     failures += tun_norm("dev.fleet.tunnel.allow", allow_ok, 1);
+    failures += tun_norm("dev.fleet.tunnel.allow",
+                         "{\"peer\":\"alpha.z23\",\"port\":22,\"why\":\"ssh\"}", 1);
     failures += tun_norm("dev.fleet.tunnel.allow", allow_zero, 0);
     failures += tun_norm("dev.fleet.tunnel.allow", allow_hi, 0);
     failures += tun_norm("dev.fleet.tunnel.allow", allow_str, 0);
     failures += tun_norm("dev.fleet.tunnel.deny", deny_ok, 1);
+    failures += tun_norm("dev.fleet.tunnel.deny",
+                         "{\"peer\":\"alpha.z23\",\"port\":19876}", 1);
     failures += tun_norm("dev.fleet.tunnel.open", open_ok, 1);
+    failures += tun_norm("dev.fleet.tunnel.open",
+                         "{\"peer\":\"alpha.z23\",\"remote_port\":22,\"local_port\":0}", 1);
     failures += tun_norm("dev.fleet.tunnel.open", open_bad, 0);
     failures += tun_norm("dev.fleet.tunnel.close", "{\"tunnel_id\":1}", 1);
     failures += tun_norm("dev.fleet.tunnel.close", "{\"tunnel_id\":0}", 0);

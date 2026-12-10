@@ -124,11 +124,12 @@ static const struct json_value *tunnel_leaf_input(
                : NULL;
 }
 
-/* A 64-hex peer id, or nothing. The node re-checks it; the leaf checks it
- * too so a typo never costs a round trip. */
-static const char *tunnel_hex64(const char *peer)
+/* A non-empty peer selector (MagicDNS alias, <alias>.z23, overlay IP, unique
+ * hex prefix, or 64-hex pairing id). The node RPC resolves and validates it;
+ * the leaf rejects empty or oversize selectors before a round trip. */
+static const char *tunnel_peer_selector(const char *peer)
 {
-    return peer && strlen(peer) == 64 ? peer : NULL;
+    return peer && peer[0] && strlen(peer) <= 128 ? peer : NULL;
 }
 
 static int64_t tunnel_int(const struct json_value *object, const char *key,
@@ -152,12 +153,13 @@ void zcl_native_handle_dev_fleet_tunnel_open(
     struct zcl_command_reply *reply)
 {
     const struct json_value *input = tunnel_leaf_input(request);
-    const char *peer = tunnel_hex64(json_get_str(json_get(input, "peer")));
+    const char *peer = tunnel_peer_selector(json_get_str(json_get(input, "peer")));
     int64_t remote = tunnel_int(input, "remote_port", -1);
     int64_t local = tunnel_int(input, "local_port", 0);
     if (!peer) {
         tunnel_invalid(reply, "MISSING_PEER",
-                       "peer (64 lowercase hex) is required", "peer");
+                       "peer (alias, overlay IP, or 64-hex pairing id) is required",
+                       "peer");
         return;
     }
     if (remote < 1 || remote > 65535 || local < 0 || local > 65535) {
@@ -216,12 +218,13 @@ void zcl_native_handle_dev_fleet_tunnel_allow(
     struct zcl_command_reply *reply)
 {
     const struct json_value *input = tunnel_leaf_input(request);
-    const char *peer = tunnel_hex64(json_get_str(json_get(input, "peer")));
+    const char *peer = tunnel_peer_selector(json_get_str(json_get(input, "peer")));
     const char *why = json_get_str(json_get(input, "why"));
     int64_t port = tunnel_int(input, "port", -1);
     if (!peer) {
         tunnel_invalid(reply, "MISSING_PEER",
-                       "peer (64 lowercase hex) is required", "peer");
+                       "peer (alias, overlay IP, or 64-hex pairing id) is required",
+                       "peer");
         return;
     }
     if (port < 1 || port > 65535) {
@@ -244,11 +247,12 @@ void zcl_native_handle_dev_fleet_tunnel_deny(
     struct zcl_command_reply *reply)
 {
     const struct json_value *input = tunnel_leaf_input(request);
-    const char *peer = tunnel_hex64(json_get_str(json_get(input, "peer")));
+    const char *peer = tunnel_peer_selector(json_get_str(json_get(input, "peer")));
     int64_t port = tunnel_int(input, "port", -1);
     if (!peer) {
         tunnel_invalid(reply, "MISSING_PEER",
-                       "peer (64 lowercase hex) is required", "peer");
+                       "peer (alias, overlay IP, or 64-hex pairing id) is required",
+                       "peer");
         return;
     }
     if (port < 1 || port > 65535) {

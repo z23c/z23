@@ -752,6 +752,17 @@ static int cas_test_mesh_aliases_and_tunnel_port(void)
         ASSERT(!cas_contains(out, "UNRECOGNIZED_FLAG"));
         ASSERT(cas_contains(out, "dev.fleet.tunnel.allow"));
 
+        /* MagicDNS alias passes client-side peer selector validation (only
+         * empty/oversize selectors refuse MISSING_PEER). */
+        char *argv_alias[] = {
+            (char *)CAS_BIN, (char *)"-datadir=/nonexistent/z23-alias-check",
+            (char *)"tunnel", (char *)"allow", (char *)"--peer=alpha.z23",
+            (char *)"--port=22", (char *)"--json", NULL,
+        };
+        memset(out, 0, sizeof(out));
+        (void)cas_run(argv_alias, home, out, sizeof(out));
+        ASSERT(!cas_contains(out, "MISSING_PEER"));
+
         char *argv_lead[] = {
             (char *)CAS_BIN, (char *)"--port=22", (char *)"tunnel",
             (char *)"allow", (char *)"--help", NULL,
