@@ -47,11 +47,14 @@ typedef void (*mesh_relay_on_close_fn)(const uint8_t peer_pubkey[32],
                                        uint32_t handle,
                                        enum mesh_stream_refusal reason,
                                        bool is_client, void *ctx);
+typedef void (*mesh_relay_on_tx_ready_fn)(uint32_t handle, bool is_client,
+                                          void *ctx);
 
 struct mesh_relay_hooks {
     mesh_relay_on_deliver_fn on_deliver;
     mesh_relay_on_data_fn on_data;
     mesh_relay_on_close_fn on_close;
+    mesh_relay_on_tx_ready_fn on_tx_ready;
     void *ctx;
 };
 
@@ -80,6 +83,10 @@ bool mesh_relay_register_service(
     const struct mesh_relay_hooks *hooks);
 void mesh_relay_unregister_service(
     const uint8_t magic[MESH_RELAY_SERVICE_MAGIC_LEN]);
+
+/* True when any live paired 1-hop relay peer R (R != target, R != local) is
+ * currently connected and eligible to bridge to `target_pubkey`. */
+bool mesh_relay_has_relay_peer(const uint8_t target_pubkey[32]);
 
 /* Pick any live paired 1-hop relay peer R (R != target, R != local) and open
  * a relayed stream bound to the registered sub-service `magic`. Must be called

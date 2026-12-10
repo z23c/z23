@@ -16,7 +16,9 @@
 #define MESH_RELAY_MAGIC_LEN 4u
 #define MESH_RELAY_PUBKEY_LEN 32u
 #define MESH_RELAY_OPEN_LEN (MESH_RELAY_MAGIC_LEN + MESH_RELAY_PUBKEY_LEN)
-#define MESH_RELAY_DATA_MAX (32u * 1024u)
+/* Keep each relayed DATA chunk below both MESH_STREAM_PAYLOAD_MAX (65280)
+ * and MESH_LOOP_WIRE_MAX (16384) while limiting Noise frame HOL jitter. */
+#define MESH_RELAY_DATA_MAX 12288u
 #define MESH_RELAY_WINDOW (128u * 1024u)
 #define MESH_RELAY_MAX_SESSIONS 16u
 

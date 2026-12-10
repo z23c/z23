@@ -51,6 +51,10 @@ struct mesh_distcc_session {
     bool cancelled;
     enum mesh_stream_refusal close_reason;
     uint64_t stream_id;
+    uint32_t relay_handle;
+    bool relay_flushing;
+    bool relay_flush_again;
+    bool relay_close_sent;
 };
 
 /* Portable timed wait on zcl_cond_t (returns false on timeout). */
@@ -101,10 +105,25 @@ void mesh_distcc_cache_clear_all(void);
 void mesh_distcc_cache_get_stats(uint64_t *hits_out, uint64_t *misses_out,
                                  uint64_t *bytes_out, uint32_t *entries_out);
 
-/* Stream-drain helper shared by service and client callbacks. */
+/* Stream-drain and framing helpers shared by direct and relayed sessions. */
 void mesh_distcc_flush_outbound(struct mesh_stream *st,
                                 struct mesh_distcc_session *s,
                                 bool close_when_done);
+void mesh_distcc_server_accept_bytes(struct mesh_stream *st,
+                                     struct mesh_distcc_session *s,
+                                     const uint8_t *payload, size_t len);
+void mesh_distcc_client_accept_bytes(struct mesh_stream *st,
+                                     struct mesh_distcc_session *s,
+                                     const uint8_t *payload, size_t len);
+
+/* 1-hop "Z23C" relay fallback bridge (mesh_distcc_relay.c). */
+bool mesh_distcc_relay_register(void);
+void mesh_distcc_relay_unregister(void);
+enum mesh_stream_refusal mesh_distcc_relay_open_client(
+    const uint8_t peer_noise_static[32], struct mesh_distcc_session *s);
+void mesh_distcc_relay_flush(struct mesh_distcc_session *s,
+                             bool close_when_done);
+void mesh_distcc_relay_close_client(struct mesh_distcc_session *s);
 
 /* Service context accessor, active-client cancel, and quarantine
  * (mesh_distcc.c / mesh_distcc_client.c). */

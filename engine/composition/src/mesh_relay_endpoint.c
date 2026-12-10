@@ -363,11 +363,36 @@ static size_t relay_ep_prepare_tick_locked(struct relay_endpoint_slot *ep,
     return send_n;
 }
 
+static void relay_ep_capture_tx_ready_locked(
+    const struct relay_endpoint_slot *ep, bool close_now,
+    mesh_relay_on_tx_ready_fn *fn_out, void **ctx_out,
+    uint32_t *handle_out, bool *is_client_out)
+{
+    *fn_out = NULL;
+    *ctx_out = NULL;
+    *handle_out = 0;
+    *is_client_out = false;
+    if (!ep || !ep->live || close_now)
+        return;
+    const struct mesh_relay_hooks *hk =
+        ep->hooks_bound ? &ep->hooks : (ep->is_client ? &g_hooks : NULL);
+    if (hk && hk->on_tx_ready) {
+        *fn_out = hk->on_tx_ready;
+        *ctx_out = hk->ctx;
+        *handle_out = ep->handle;
+        *is_client_out = ep->is_client;
+    }
+}
+
 void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
 {
     uint8_t chunk[MESH_RELAY_DATA_MAX];
     size_t send_n = 0;
     bool close_now = false;
+    mesh_relay_on_tx_ready_fn on_tx_ready = NULL;
+    void *tx_ctx = NULL;
+    uint32_t tx_handle = 0;
+    bool tx_is_client = false;
 
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
@@ -387,12 +412,17 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
                     relay_mark_need_tick_locked();
                 }
                 ep->tx_len = rem;
+                relay_ep_capture_tx_ready_locked(ep, close_now, &on_tx_ready,
+                                                 &tx_ctx, &tx_handle,
+                                                 &tx_is_client);
             }
             relay_unlock();
         } else {
             close_now = false;
         }
     }
+    if (on_tx_ready)
+        on_tx_ready(tx_handle, tx_is_client, tx_ctx);
     if (close_now)
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
 }

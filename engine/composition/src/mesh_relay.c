@@ -214,6 +214,12 @@ bool relay_pick_relay_peer(const uint8_t target_pub[32], uint8_t relay_out[32])
     return false;
 }
 
+bool mesh_relay_has_relay_peer(const uint8_t target_pubkey[32])
+{
+    uint8_t relay_pub[32];
+    return relay_pick_relay_peer(target_pubkey, relay_pub);
+}
+
 static void relay_splice_try_reclaim_locked(struct relay_splice_slot *s)
 {
     if (s->state == SPLICE_FREE || s->dial_in_progress || s->a_live || s->b_live)

@@ -7,6 +7,7 @@
 
 #include "base/safe_alloc.h"
 #include "config/boot_internal.h"
+#include "config/mesh_relay.h"
 #include "config/runtime.h"
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
@@ -255,7 +256,8 @@ static bool distcc_ipc_peer_eligible(struct net_manager *nm,
                                      const struct db_mesh_pairing *row,
                                      int64_t now_unix, int64_t now_mono_ms,
                                      const uint8_t toolchain_fp[32],
-                                     const uint8_t seen[][32], size_t seen_n)
+                                     const uint8_t seen[][32], size_t seen_n,
+                                     bool allow_relay)
 {
     const uint8_t *pk = row->peer_noise_pubkey;
     if (!mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now_unix))
@@ -266,7 +268,9 @@ static bool distcc_ipc_peer_eligible(struct net_manager *nm,
         return false;
     if (distcc_ipc_peer_cooling_down(pk, now_mono_ms))
         return false;
-    return boot_mesh_observe_session_peer(nm, pk) == BOOT_MESH_SESSION_LIVE;
+    if (boot_mesh_observe_session_peer(nm, pk) == BOOT_MESH_SESSION_LIVE)
+        return true;
+    return allow_relay && mesh_relay_has_relay_peer(pk);
 }
 
 static size_t distcc_ipc_collect_peers(struct boot_svc_ctx *svc,
@@ -287,12 +291,17 @@ static size_t distcc_ipc_collect_peers(struct boot_svc_ctx *svc,
     struct net_manager *nm = svc->msg_processor->net_mgr;
     int count = db_mesh_pairing_list(ndb, rows, DISTCC_IPC_MAX_PEERS);
     size_t found = 0;
-    for (int i = 0; i < count && found < cap; i++) {
-        if (!distcc_ipc_peer_eligible(nm, &rows[i], now_unix, now_mono_ms,
-                                      toolchain_fp, out_peers, found))
-            continue;
-        memcpy(out_peers[found], rows[i].peer_noise_pubkey, 32);
-        found++;
+    /* Pass 0: direct/Tor live peers; Pass 1: 1-hop relay-reachable peers. */
+    for (int pass = 0; pass < 2 && found < cap; pass++) {
+        bool allow_relay = (pass == 1);
+        for (int i = 0; i < count && found < cap; i++) {
+            if (!distcc_ipc_peer_eligible(nm, &rows[i], now_unix, now_mono_ms,
+                                          toolchain_fp, out_peers, found,
+                                          allow_relay))
+                continue;
+            memcpy(out_peers[found], rows[i].peer_noise_pubkey, 32);
+            found++;
+        }
     }
     free(rows);
     return found;

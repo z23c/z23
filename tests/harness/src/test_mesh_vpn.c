@@ -10,10 +10,12 @@
 
 #include "test/test_core.h"
 
+#include "base/safe_alloc.h"
 #include "config/boot_internal.h"
 #include "config/boot_mesh_drop.h"
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_terminal.h"
+#include "config/mesh_distcc.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_relay.h"
 #include "config/mesh_stream.h"
@@ -33,9 +35,14 @@
 #include "net/net.h"
 #include "net/netbase.h"
 #include "services/mesh_overlay_addr.h"
+#include "platform/time_compat.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/sync.h"
+#include "util/thread_registry.h"
 #include "util/util.h"
+#include "vcs/dist_compile_wire.h"
+
+#include <stdatomic.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -1831,6 +1838,65 @@ static void rtun_test_pump(struct p2p_node *a_ini, struct send_segment *qa,
     }
 }
 
+#if !defined(_WIN32)
+struct rtun_distcc_job {
+    const uint8_t *target_pub;
+    const struct vcs_dist_wire_req *req;
+    struct mesh_distcc_remote_result res;
+    bool ok;
+    _Atomic bool done;
+};
+
+static void *rtun_distcc_client_thread(void *arg)
+{
+    struct rtun_distcc_job *j = arg;
+    j->ok = mesh_distcc_compile_remote(j->target_pub, j->req, 15000u, &j->res);
+    atomic_store(&j->done, true);
+    return NULL;
+}
+
+static bool rtun_run_distcc_relay_round(
+    struct rtun_distcc_job *job, struct net_manager *nm,
+    const uint8_t relay_pub[32],
+    struct p2p_node *a_ini, struct send_segment *qa,
+    struct noise_transport *t_r_a,
+    struct p2p_node *r_from_a, struct send_segment *qra,
+    struct noise_transport *t_a_r,
+    struct p2p_node *r_to_b, struct send_segment *qrb,
+    struct noise_transport *t_b_r,
+    struct p2p_node *b_from_r, struct send_segment *qb,
+    struct noise_transport *t_r_b,
+    struct msg_processor *mp)
+{
+    nm->num_nodes = 2;
+    mesh_relay_test_clear_local_pubkey();
+    atomic_store(&job->done, false);
+    pthread_t tid;
+    if (thread_registry_spawn("zcl_t_distcc_rel", rtun_distcc_client_thread,
+                              job, &tid) != 0)
+        return false;
+    /* Wait until the client thread queues the outbound "rel" OPEN frame on A
+     * while A still has ZERO direct session to B, then expose R1<->B. */
+    while (!atomic_load(&job->done)) {
+        zcl_mutex_lock(&a_ini->cs_send);
+        bool queued = (a_ini->send_size > 0);
+        zcl_mutex_unlock(&a_ini->cs_send);
+        if (queued)
+            break;
+        platform_sleep_ms(1); /* real-clock: yield to client thread before flipping loopback topology */
+    }
+    nm->num_nodes = 4;
+    mesh_relay_test_set_local_pubkey(relay_pub);
+    while (!atomic_load(&job->done)) {
+        relay_pump_all(a_ini, qa, t_r_a, r_from_a, qra, t_a_r, r_to_b, qrb,
+                       t_b_r, b_from_r, qb, t_r_b, mp);
+        platform_sleep_ms(1); /* real-clock: yield to real confined compiler subprocess on worker thread */
+    }
+    (void)pthread_join(tid, NULL);
+    return true;
+}
+#endif
+
 static int run_vpn_tunnel_relay_fallback_tests(void)
 {
     int failures = 0;
@@ -1852,6 +1918,7 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     platform_socket_t att_ok = PLATFORM_SOCKET_INVALID;
     platform_socket_t cli_bad = PLATFORM_SOCKET_INVALID;
     platform_socket_t att_bad = PLATFORM_SOCKET_INVALID;
+    uint8_t *tu_buf = NULL;
     memset(&nm, 0, sizeof(nm));
     memset(&mp, 0, sizeof(mp));
     memset(&svc, 0, sizeof(svc));
@@ -1923,6 +1990,7 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         dbsvc.node_db = &f.ndb;
         dbsvc.started = true;
         runtime.db_service = &dbsvc;
+        svc.runtime = runtime;
         app_runtime_set_current(&runtime);
 
         mesh_stream_test_bind(&svc);
@@ -1934,6 +2002,7 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         mesh_tunnel_relay_test_bind(&svc);
         mesh_ping_test_bind(&svc);
         mesh_ping_test_reset();
+        ASSERT(mesh_distcc_test_bind(&svc));
 
         uint16_t echo_port = 0;
         echo_ls = rtun_test_listen(&echo_port);
@@ -2015,8 +2084,84 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         ASSERT_EQ(ping_res.refusal, MESH_STREAM_OK);
         ASSERT(mesh_ping_handled_total() == handled_before + 1u);
 
+        /* Shared "rel" magic demux: "Z23C" distcc coexists with "ZTUN"+"ZPNG",
+         * discovers relay-only target B via mesh_relay_has_relay_peer(),
+         * rejects TUNNEL-only origins lacking COMPILE, and streams >256 KiB
+         * TUs across the 256 KiB relay buffer via on_tx_ready. */
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        ASSERT(mesh_relay_has_relay_peer(f.status_peer.noise_pub));
+#if !defined(_WIN32)
+        {
+            uint8_t fp[32];
+            ASSERT(mesh_distcc_local_toolchain_fp(fp));
+            static const char k_fl[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+            size_t pad_len = 270000u;
+            size_t tu_len = pad_len + 48u;
+            tu_buf = zcl_malloc(tu_len, "rtun_distcc_big_tu");
+            ASSERT(tu_buf != NULL);
+            tu_buf[0] = '/';
+            tu_buf[1] = '*';
+            memset(tu_buf + 2, 'a', pad_len - 4);
+            tu_buf[pad_len - 2] = '*';
+            tu_buf[pad_len - 1] = '/';
+            int tail = snprintf((char *)(tu_buf + pad_len), 48u,
+                                "\nint z23_relayed_tu(void){return 42;}\n");
+            ASSERT(tail > 0);
+            struct vcs_dist_wire_req dreq;
+            memset(&dreq, 0, sizeof(dreq));
+            dreq.version = VCS_DIST_WIRE_VERSION;
+            memcpy(dreq.toolchain_fp, fp, 32);
+            dreq.flags_bytes = (const uint8_t *)k_fl;
+            dreq.flags_len = (uint32_t)(sizeof(k_fl) - 1u);
+            dreq.preproc_bytes = tu_buf;
+            dreq.preproc_len = (uint32_t)(pad_len + (size_t)tail);
+
+            /* 1. TUNNEL-only origin A (no COMPILE) is refused by B's on_deliver. */
+            struct rtun_distcc_job j_deny;
+            memset(&j_deny, 0, sizeof(j_deny));
+            j_deny.target_pub = f.status_peer.noise_pub;
+            j_deny.req = &dreq;
+            ASSERT(rtun_run_distcc_relay_round(
+                &j_deny, &nm, f.resp_noise_pub, a_ini, qa, f.res_term,
+                r_from_a, qra, f.term_peer.ini, r_to_b, qrb,
+                f.status_peer.ini, b_from_r, qb, f.res_status, &mp));
+            ASSERT(!j_deny.ok);
+            ASSERT(!j_deny.res.transport_ok);
+            mesh_distcc_remote_result_free(&j_deny.res);
+
+            /* 2. Grant COMPILE to origin A and compile the 270 KiB TU over R1. */
+            struct db_mesh_pairing comp_row = f.term_peer.pairing;
+            comp_row.peer_master_pubkey[0] ^= 0x01u;
+            ASSERT(mesh_pairing_id_derive(comp_row.network_genesis,
+                                          comp_row.peer_master_pubkey,
+                                          comp_row.peer_noise_pubkey,
+                                          comp_row.pairing_id));
+            comp_row.capability_mask = MESH_PAIRING_CAP_STATUS_READ |
+                                       MESH_PAIRING_CAP_TUNNEL |
+                                       MESH_PAIRING_CAP_COMPILE;
+            ASSERT(db_mesh_pairing_insert(&f.ndb, &comp_row));
+            struct rtun_distcc_job j_ok;
+            memset(&j_ok, 0, sizeof(j_ok));
+            j_ok.target_pub = f.status_peer.noise_pub;
+            j_ok.req = &dreq;
+            ASSERT(rtun_run_distcc_relay_round(
+                &j_ok, &nm, f.resp_noise_pub, a_ini, qa, f.res_term,
+                r_from_a, qra, f.term_peer.ini, r_to_b, qrb,
+                f.status_peer.ini, b_from_r, qb, f.res_status, &mp));
+            ASSERT(j_ok.ok);
+            ASSERT(j_ok.res.transport_ok);
+            ASSERT_EQ(j_ok.res.status, VCS_DIST_STATUS_OK);
+            ASSERT_EQ(j_ok.res.exit_code, 0);
+            ASSERT(j_ok.res.obj_len > 0);
+            mesh_distcc_remote_result_free(&j_ok.res);
+        }
+#endif
+
         PASS();
     } _test_next:;
+
+    free(tu_buf);
 
     rtun_test_close_sock(&cli_ok);
     rtun_test_close_sock(&att_ok);
@@ -2025,6 +2170,7 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     rtun_test_close_sock(&echo_conn);
     rtun_test_close_sock(&echo_ls);
     mesh_relay_test_clear_local_pubkey();
+    mesh_distcc_shutdown();
     mesh_ping_test_reset();
     mesh_ping_test_bind(NULL);
     mesh_tunnel_relay_test_reset();

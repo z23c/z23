@@ -194,6 +194,23 @@ static bool mdc_wait_session(struct mesh_distcc_session *s,
     return done;
 }
 
+static enum mesh_stream_refusal mdc_open_with_relay_fallback(
+    const uint8_t peer_noise_static[32], struct mesh_distcc_session *s,
+    uint64_t *stream_id_out)
+{
+    *stream_id_out = 0;
+    enum mesh_stream_refusal opened = mesh_stream_open(
+        MESH_DISTCC_SERVICE_NAME, peer_noise_static, 0, NULL, 0, s,
+        stream_id_out);
+    if (opened == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
+        opened == MESH_STREAM_REFUSED_UNAVAILABLE) {
+        if (mesh_distcc_relay_open_client(peer_noise_static, s) ==
+            MESH_STREAM_OK)
+            opened = MESH_STREAM_OK;
+    }
+    return opened;
+}
+
 bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
                                 const struct vcs_dist_wire_req *req,
                                 uint32_t timeout_ms,
@@ -240,8 +257,8 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
     s->out_len = wire_len;
 
     uint64_t stream_id = 0;
-    enum mesh_stream_refusal opened = mesh_stream_open(
-        MESH_DISTCC_SERVICE_NAME, peer_noise_static, 0, NULL, 0, s, &stream_id);
+    enum mesh_stream_refusal opened =
+        mdc_open_with_relay_fallback(peer_noise_static, s, &stream_id);
     if (opened != MESH_STREAM_OK) {
         mesh_distcc_session_unref(s);
         mesh_distcc_session_unref(s);
@@ -253,8 +270,11 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
     bool cancelled = false;
     bool done = mdc_wait_session(s, timeout_ms, &cancelled);
     if (!done) {
-        mesh_stream_visit(MESH_DISTCC_SERVICE_NAME, mdc_close_by_id_visit,
-                          &stream_id);
+        if (s->relay_handle != 0)
+            mesh_distcc_relay_close_client(s);
+        else
+            mesh_stream_visit(MESH_DISTCC_SERVICE_NAME, mdc_close_by_id_visit,
+                              &stream_id);
         snprintf(out->error, sizeof(out->error), "%s",
                  cancelled ? "distcc_cancelled" : "distcc_timeout");
         mesh_distcc_session_unref(s);

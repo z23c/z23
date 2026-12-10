@@ -519,6 +519,7 @@ static void *mdw_thread_main(void *arg)
                                              NULL, 0, &wire, &wire_len);
 
     bool wake_stream = false;
+    bool via_relay = false;
     zcl_mutex_lock(&s->mu);
     if (!s->stream_gone && wire) {
         free(s->out_buf);
@@ -527,12 +528,16 @@ static void *mdw_thread_main(void *arg)
         s->out_sent = 0;
         s->response_ready = true;
         wake_stream = true;
+        via_relay = (s->relay_handle != 0);
         wire = NULL;
     }
     zcl_mutex_unlock(&s->mu);
     free(wire);
-    if (wake_stream)
+    if (wake_stream) {
+        if (via_relay)
+            mesh_distcc_relay_flush(s, true);
         mesh_stream_request_tick();
+    }
 
     zcl_mutex_lock(&g_worker_mu);
     if (g_inflight > 0)

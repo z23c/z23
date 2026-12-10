@@ -6,6 +6,7 @@
 
 #include "base/safe_alloc.h"
 #include "config/boot_internal.h"
+#include "config/mesh_relay.h"
 #include "models/mesh_pairing.h"
 #include "util/log_macros.h"
 
@@ -186,8 +187,12 @@ static void distcc_server_send_refusal(struct mesh_stream *st,
     if (!mesh_distcc_encode_status_resp(status, -1, 0,
                                         (const uint8_t *)msg, strlen(msg),
                                         &wire, &wire_len)) {
-        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
-        mesh_stream_release(st);
+        if (s->relay_handle != 0) {
+            (void)mesh_relay_close(s->relay_handle);
+        } else if (st) {
+            mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+            mesh_stream_release(st);
+        }
         return;
     }
     zcl_mutex_lock(&s->mu);
@@ -197,7 +202,10 @@ static void distcc_server_send_refusal(struct mesh_stream *st,
     s->out_sent = 0;
     s->response_ready = true;
     zcl_mutex_unlock(&s->mu);
-    mesh_distcc_flush_outbound(st, s, true);
+    if (s->relay_handle != 0)
+        mesh_distcc_relay_flush(s, true);
+    else
+        mesh_distcc_flush_outbound(st, s, true);
 }
 
 static enum vcs_dist_wire_status distcc_server_validate_req(
@@ -221,9 +229,9 @@ static enum vcs_dist_wire_status distcc_server_validate_req(
     return VCS_DIST_STATUS_OK;
 }
 
-static void distcc_server_accept_bytes(struct mesh_stream *st,
-                                       struct mesh_distcc_session *s,
-                                       const uint8_t *payload, size_t len)
+void mesh_distcc_server_accept_bytes(struct mesh_stream *st,
+                                     struct mesh_distcc_session *s,
+                                     const uint8_t *payload, size_t len)
 {
     const size_t max_req = (size_t)VCS_DIST_WIRE_REQ_HDR_LEN +
                            (size_t)VCS_DIST_WIRE_MAX_FLAGS +
@@ -256,13 +264,17 @@ static void distcc_server_accept_bytes(struct mesh_stream *st,
         distcc_server_send_refusal(st, s, verdict);
         return;
     }
-    if (!mesh_distcc_worker_dispatch(s))
-        mesh_distcc_flush_outbound(st, s, true);
+    if (!mesh_distcc_worker_dispatch(s)) {
+        if (s->relay_handle != 0)
+            mesh_distcc_relay_flush(s, true);
+        else
+            mesh_distcc_flush_outbound(st, s, true);
+    }
 }
 
-static void distcc_client_accept_bytes(struct mesh_stream *st,
-                                       struct mesh_distcc_session *s,
-                                       const uint8_t *payload, size_t len)
+void mesh_distcc_client_accept_bytes(struct mesh_stream *st,
+                                     struct mesh_distcc_session *s,
+                                     const uint8_t *payload, size_t len)
 {
     const size_t max_resp = (size_t)VCS_DIST_WIRE_RESP_HDR_LEN +
                             (size_t)VCS_DIST_WIRE_MAX_OBJECT +
@@ -287,10 +299,15 @@ static void distcc_client_accept_bytes(struct mesh_stream *st,
         s->client_done = true;
         zcl_cond_broadcast(&s->cv);
     }
+    uint32_t relay_handle = s->relay_handle;
     zcl_mutex_unlock(&s->mu);
-    if (finished && !st->ended) {
-        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
-        mesh_stream_release(st);
+    if (finished) {
+        if (relay_handle != 0) {
+            (void)mesh_relay_close(relay_handle);
+        } else if (st && !st->ended) {
+            mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+            mesh_stream_release(st);
+        }
     }
 }
 
@@ -311,7 +328,7 @@ static enum mesh_stream_refusal distcc_on_open(struct mesh_stream *st,
     s->stream_id = st->id;
     st->service_state = s;
     if (len > 0)
-        distcc_server_accept_bytes(st, s, payload, len);
+        mesh_distcc_server_accept_bytes(st, s, payload, len);
     return MESH_STREAM_OK;
 }
 
@@ -335,9 +352,9 @@ static void distcc_on_data(struct mesh_stream *st, const uint8_t *payload,
         return;
     }
     if (s->role == MESH_DISTCC_ROLE_SERVER)
-        distcc_server_accept_bytes(st, s, payload, len);
+        mesh_distcc_server_accept_bytes(st, s, payload, len);
     else
-        distcc_client_accept_bytes(st, s, payload, len);
+        mesh_distcc_client_accept_bytes(st, s, payload, len);
 }
 
 static void distcc_on_tick(struct mesh_stream *st, int64_t now_unix, void *ctx)
@@ -404,6 +421,7 @@ static bool distcc_register_service(void)
     svc.on_release = distcc_on_release;
     if (!mesh_stream_service_register(&svc))
         return false;
+    (void)mesh_distcc_relay_register();
     g_distcc_registered = true;
     return true;
 }
@@ -444,6 +462,7 @@ void mesh_distcc_wire(struct boot_svc_ctx *svc)
 void mesh_distcc_shutdown(void)
 {
     mesh_distcc_ipc_stop();
+    mesh_distcc_relay_unregister();
     mesh_stream_service_unregister(MESH_DISTCC_SERVICE_NAME);
     mesh_distcc_worker_shutdown();
     g_distcc_registered = false;
