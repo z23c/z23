@@ -88,12 +88,15 @@ static bool ap_tcp_route(struct ap_state *s)
     const char *endpoint = zcl_package_copy_str(s->input, "endpoint");
     const char *identity = zcl_package_copy_str(s->input, "peer_identity");
     if (!endpoint && !identity) return true;
+    char auto_id[65] = {0};
+    if (endpoint && !identity && zcl_app_offer_local_noise_identity(auto_id))
+        identity = auto_id;
     bool valid = endpoint && identity && vcs_app_offer_hex_valid(identity, 32) &&
         vcs_app_tcp_endpoint_v2(endpoint, strlen(endpoint), s->tcp.endpoint,
                                 sizeof(s->tcp.endpoint));
     if (!valid) {
         zcl_package_copy_fail(s->reply, "BAD_ROUTE", false,
-            "endpoint and a 32-byte peer_identity are required together", AP_COMMAND);
+            "endpoint requires a 32-byte peer_identity or an active local Noise identity", AP_COMMAND);
         return false;
     }
     (void)snprintf(s->tcp.transport, sizeof(s->tcp.transport), "tcp");

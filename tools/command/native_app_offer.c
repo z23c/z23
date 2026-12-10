@@ -39,6 +39,23 @@ bool zcl_app_offer_local_endpoint(char host[static 63],
     zcl_command_reply_free(&inner); return ready;
 }
 
+bool zcl_app_offer_local_noise_identity(char peer_identity[static 65])
+{
+    struct json_value in; struct zcl_command_reply inner;
+    peer_identity[0] = '\0'; json_init(&in); json_set_object(&in);
+    bool ok = zcl_app_offer_call("ops.mesh.identity", &in, &inner);
+    json_free(&in);
+    const struct json_value *tr = ok ? json_get(&inner.data, "transport") : NULL;
+    const struct json_value *fpv =
+        tr && tr->type == JSON_OBJ ? json_get(tr, "local_noise_fingerprint_sha3") : NULL;
+    const char *fp = fpv && fpv->type == JSON_STR ? json_get_str(fpv) : NULL;
+    bool ready = fp && vcs_app_offer_hex_valid(fp, 32);
+    if (ready)
+        (void)snprintf(peer_identity, 65, "%s", fp);
+    zcl_command_reply_free(&inner);
+    return ready;
+}
+
 /* ── one post, re-verified here ──────────────────────────────────────── */
 
 static const char *zao_str(const struct json_value *post, const char *key)

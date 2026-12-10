@@ -700,9 +700,10 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "app.publish", "app", "", "Publish",
     "Plan and confirm publication of a signed copy to the public apps board. "
-    "endpoint and peer_identity together add a v2 Noise/TCP offer and permit "
-    "an unavailable onion route. --qr=true adds a scannable code of the "
-    "published v1 offer after confirm; the plan id ignores qr.",
+    "endpoint adds a v2 Noise/TCP offer (auto-filling peer_identity from local "
+    "Noise identity when omitted) and permits an unavailable onion route. "
+    "--qr=true adds a scannable code of the published v1 offer after confirm; "
+    "the plan id ignores qr.",
     ZCL_COMMAND_LARGE_LIST_BUDGET,
     "app,publish,share,catalog,board", "zcl.app_publish.input.v1",
     "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm,qr,endpoint,peer_identity", "copy",

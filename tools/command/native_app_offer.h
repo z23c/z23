@@ -43,6 +43,8 @@
 bool zcl_app_offer_local_endpoint(char host[static 63],
                                   char endpoint[static ZCL_APP_OFFER_ONION_MAX + 1u],
                                   bool *status_read);
+/* Read-only local Noise identity fingerprint (64 lowercase hex) via ops.mesh.identity. */
+bool zcl_app_offer_local_noise_identity(char peer_identity[static 65]);
 
 /* One catalog row: a verified entry and the post that carried it. */
 struct zcl_app_offer_row {

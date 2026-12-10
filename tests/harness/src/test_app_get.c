@@ -163,6 +163,7 @@ struct tag_stub {
     bool fetch_partial;
     bool onion_unavailable;
     bool onion_changed;
+    bool noise_id_unavailable;
     bool malformed_post_id;
     bool fail_result_post;
     bool change_after_offer, bad_host_offer, fail_host_post, change_staged_after_receive;
@@ -985,7 +986,13 @@ static bool tag_call(const char *path, const struct json_value *in,
         ok = json_push_kv_str(&out->data, "host", TAG_LOCAL_HOST);
     else if (strcmp(path, "core.network.onion.status") == 0)
         ok = tag_onion_status(out);
-    else if (strcmp(path, ZCL_APP_HOST_ENABLE) == 0)
+    else if (strcmp(path, "ops.mesh.identity") == 0) {
+        if (g_tag.noise_id_unavailable) return false;
+        struct json_value tr; json_init(&tr); json_set_object(&tr);
+        ok = json_push_kv_str(&tr, "local_noise_fingerprint_sha3", TAG_LOCAL_HOST) &&
+             json_push_kv(&out->data, "transport", &tr);
+        json_free(&tr);
+    } else if (strcmp(path, ZCL_APP_HOST_ENABLE) == 0)
         ok = tag_host_enable(in, out);
     else {
         zcl_command_reply_free(out);
@@ -7869,10 +7876,59 @@ static int tag_world_cases(struct tag_world *w)
     if (failures == 0) failures += tag_reseed_cases(w);
     return failures;
 }
+static int tag_tcp_auto_identity_publish(struct tag_world *w)
+{
+    int failures = 0;
+    struct asf_leaf leaf;
+    bool opened = false;
+    TEST("app publish: endpoint alone auto-fills local Noise peer_identity") {
+        ASSERT(asf_put(w->j.a_copy, "src/main.c", k_tag_main));
+        tag_board_reset();
+        asf_open(&leaf); opened = true;
+        g_tag.onion_unavailable = true;
+        g_tag.noise_id_unavailable = true;
+        ASSERT(json_push_kv_str(&leaf.in, "copy", w->j.copy));
+        ASSERT(json_push_kv_str(&leaf.in, "datadir", w->j.a_datadir));
+        ASSERT(json_push_kv_str(&leaf.in, "endpoint", TAG_TCP_ENDPOINT));
+        ASSERT(asf_exec("app.publish", &leaf) && asf_refusal(&leaf, "BAD_ROUTE"));
+        asf_close(&leaf); opened = false;
+
+        g_tag.noise_id_unavailable = false;
+        asf_open(&leaf); opened = true;
+        ASSERT(json_push_kv_str(&leaf.in, "copy", w->j.copy));
+        ASSERT(json_push_kv_str(&leaf.in, "datadir", w->j.a_datadir));
+        ASSERT(json_push_kv_str(&leaf.in, "endpoint", TAG_TCP_ENDPOINT));
+        ASSERT(asf_pass("app.publish", &leaf));
+        ASSERT_STR_EQ(asf_get(&leaf, "offer_schema"), ZCL_APP_OFFER_V2_SCHEMA);
+        ASSERT_STR_EQ(asf_get(&leaf, "peer_identity"), TAG_LOCAL_HOST);
+        char token[33], plan[65];
+        (void)snprintf(token, sizeof(token), "%s", asf_get(&leaf, "token"));
+        (void)snprintf(plan, sizeof(plan), "%s", asf_get(&leaf, "plan_id"));
+        asf_close(&leaf); opened = false;
+
+        asf_open(&leaf); opened = true;
+        ASSERT(json_push_kv_str(&leaf.in, "copy", w->j.copy));
+        ASSERT(json_push_kv_str(&leaf.in, "datadir", w->j.a_datadir));
+        ASSERT(json_push_kv_str(&leaf.in, "endpoint", TAG_TCP_ENDPOINT));
+        ASSERT(json_push_kv_str(&leaf.in, "token", token));
+        ASSERT(json_push_kv_str(&leaf.in, "plan_id", plan));
+        ASSERT(json_push_kv_bool(&leaf.in, "confirm", true));
+        ASSERT(asf_pass("app.publish", &leaf));
+        ASSERT(tag_tcp_offer_valid(w));
+        asf_close(&leaf); opened = false;
+        PASS();
+    } _test_next:;
+    g_tag.onion_unavailable = false;
+    g_tag.noise_id_unavailable = false;
+    if (opened) asf_close(&leaf);
+    return failures;
+}
+
 static int tag_late_world(struct tag_world *w)
 {
     int failures = tag_discover_command(w);
     failures += tag_discover_network_messages(w);
+    if (!failures) failures += tag_tcp_auto_identity_publish(w);
     if (!failures) failures += tag_tcp_quorum_single_fetch(w);
     return failures;
 }
