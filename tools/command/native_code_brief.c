@@ -24,6 +24,7 @@
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex_focus.h"
 #include "command/native_code_priv.h"
+#include "native_code_packet_priv.h"
 #include "native_fleet_objectives.h"
 #include "config/command_catalog.h"
 #include "controllers/agent_impact_rules.h"
@@ -96,6 +97,13 @@ struct cb_fact {
     const char *anchor;
 };
 
+struct cb_cap {
+    char path[CB_PATH_CAP];
+    char caps[96];
+    char source[256];
+    int line;
+};
+
 struct cb_brief {
     char paths[CB_MAX_PATHS][CB_PATH_CAP];
     size_t npaths;
@@ -106,6 +114,9 @@ struct cb_brief {
     char tests[CB_MAX_TESTS][ZCL_AGENT_IMPACT_GROUP_MAX];
     size_t ntests;
     bool unmapped, test_evidence_unavailable;
+    struct cb_cap caps[CB_MAX_PATHS];
+    size_t ncaps;
+    bool cut_caps;
     struct cb_fact facts[CB_MAX_FACTS];
     size_t nfacts;
     size_t facts_total; /* every fact the paths name; rows can fall short of it */
@@ -527,6 +538,27 @@ static bool cb_fact_applies(const struct cb_brief *b, const char *path)
             return true;
     }
     return false;
+}
+
+static void cb_collect_capabilities(struct cb_brief *b)
+{
+    if (!b->root || !b->root[0] || !b->fr || b->npaths == 0)
+        return;
+    struct pk_ctx pk;
+    memset(&pk, 0, sizeof(pk));
+    pk.root = b->root;
+    pk.fr = b->fr;
+    for (size_t i = 0; i < b->npaths && b->ncaps < CB_MAX_PATHS; i++) {
+        struct pk_row row;
+        pk_capability_row(&pk, b->paths[i], &row);
+        if (!row.found)
+            continue;
+        struct cb_cap *c = &b->caps[b->ncaps++];
+        (void)snprintf(c->path, sizeof(c->path), "%s", b->paths[i]);
+        (void)snprintf(c->caps, sizeof(c->caps), "%s", row.caps);
+        (void)snprintf(c->source, sizeof(c->source), "%s", row.source);
+        c->line = row.line;
+    }
 }
 
 static void cb_collect_facts(struct cb_brief *b)
@@ -1446,10 +1478,12 @@ static bool cb_push_failure(struct json_value *data, const struct cb_brief *b)
 
 static bool cb_push_cut(struct json_value *data, const struct cb_brief *b)
 {
-    static const char *const names[] = {"lessons", "failure", "facts", "tests",
-                                        "owner_rules", "owners", "revision", "next"};
-    const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_facts, b->cut_tests,
-                          b->cut_rules, b->cut_owners, b->cut_revision, b->cut_next};
+    static const char *const names[] = {"lessons", "failure", "capabilities",
+                                        "facts", "tests", "owner_rules",
+                                        "owners", "revision", "next"};
+    const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_caps,
+                          b->cut_facts, b->cut_tests, b->cut_rules,
+                          b->cut_owners, b->cut_revision, b->cut_next};
     struct json_value arr;
     bool any = false, ok = true;
     json_init(&arr);
@@ -1477,6 +1511,31 @@ static bool cb_push_tests(struct json_value *data, const struct cb_brief *b)
     json_free(&arr);
     return ok && (!b->unmapped || json_push_kv_bool(data, "tests_unmapped", true)) &&
            (!b->test_evidence_unavailable || json_push_kv_bool(data, "test_evidence_unavailable", true));
+}
+
+static bool cb_push_capabilities(struct json_value *data,
+                                 const struct cb_brief *b)
+{
+    if (b->ncaps == 0)
+        return true;
+    struct json_value arr;
+    bool ok = true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (size_t i = 0; ok && i < b->ncaps; i++) {
+        struct json_value o;
+        json_init(&o);
+        json_set_object(&o);
+        ok = json_push_kv_str(&o, "path", b->caps[i].path) &&
+             json_push_kv_str(&o, "caps", b->caps[i].caps) &&
+             json_push_kv_str(&o, "source", b->caps[i].source) &&
+             json_push_kv_int(&o, "line", b->caps[i].line) &&
+             json_push_back(&arr, &o);
+        json_free(&o);
+    }
+    if (ok) ok = json_push_kv(data, "capabilities", &arr);
+    json_free(&arr);
+    return ok;
 }
 
 /* Each fact with the literal a gate re-proves. Rows can fall short of the
@@ -1601,7 +1660,8 @@ static bool cb_build(const struct cb_brief *b, struct json_value *data)
     json_set_object(data);
     return json_push_kv_str(data, "schema", "zcl.code_guide_brief.v1") &&
            cb_push_provenance(data, b) && cb_push_routing(data, b) &&
-           cb_push_facts(data, b) && cb_push_lesson_evidence(data, b) &&
+           cb_push_capabilities(data, b) && cb_push_facts(data, b) &&
+           cb_push_lesson_evidence(data, b) &&
            ((b->cut_next && b->nnext == 0) || cb_push_next_cmds(data, b)) &&
            cb_push_cut(data, b);
 }
@@ -1617,6 +1677,9 @@ static bool cb_reduce(struct cb_brief *b)
         b->cut_failure = true;
     } else if (!b->cut_lessons) {
         b->cut_lessons = true;
+    } else if (b->ncaps) {
+        b->ncaps--;
+        b->cut_caps = true;
     } else if (b->nfacts) {
         b->nfacts--;
         b->cut_facts = true;
@@ -1698,6 +1761,7 @@ void zcl_code_brief_render(const struct zcl_command_request *request,
     cb_collect_revision(b);
     cb_collect_owners(b, zcl_native_source_root(request));
     cb_collect_tests(b);
+    cb_collect_capabilities(b);
     cb_collect_facts(b);
     cb_collect_failure(b);
     cb_collect_lessons(request, b);

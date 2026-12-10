@@ -111,7 +111,7 @@ void pk_excerpt_site(struct pk_ctx *ctx, const char *file, int line,
 struct pk_row {
     bool found;
     int line;
-    char source[96];          /* which def file the row came from */
+    char source[256];         /* which def file the row came from */
     char caps[96];            /* capability list or remote class token */
     char note[200];
 };

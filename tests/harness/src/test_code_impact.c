@@ -3011,10 +3011,54 @@ _test_next:;
     return failures;
 }
 
+static int test_code_guide_capabilities(void)
+{
+    int failures = 0;
+    char cwd[1024];
+    TEST("code.guide surfaces declared capabilities from both sidecar .capabilities.def and module_capabilities.def") {
+        ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
+        struct json_value input;
+        struct zcl_command_reply guide;
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "paths",
+            "platform/modules/platform/src/host_admit.c,"
+            "tools/command/native_code_packet_src.c"));
+        struct zcl_command_context ctx = {.source_root = cwd};
+        struct zcl_command_request request = {.input = &input, .context = &ctx};
+        zcl_command_reply_init(&guide, "zcl.test.code_guide.v1");
+        zcl_native_handle_code_guide(&request, &guide);
+        json_free(&input);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *caps = json_get(&guide.data, "capabilities");
+        ASSERT(caps && caps->type == JSON_ARR && json_size(caps) == 2);
+        const struct json_value *c0 = json_at(caps, 0);
+        const struct json_value *c1 = json_at(caps, 1);
+        ASSERT(strcmp(json_get_str(json_get(c0, "path")),
+                      "platform/modules/platform/src/host_admit.c") == 0);
+        ASSERT(strcmp(json_get_str(json_get(c0, "caps")),
+                      "CAP_CLOCK|CAP_PRIVILEGE") == 0);
+        ASSERT(strcmp(json_get_str(json_get(c0, "source")),
+                      "platform/modules/platform/src/host_admit.c.capabilities.def") == 0);
+        ASSERT(json_get_int(json_get(c0, "line")) > 0);
+        ASSERT(strcmp(json_get_str(json_get(c1, "path")),
+                      "tools/command/native_code_packet_src.c") == 0);
+        ASSERT(strcmp(json_get_str(json_get(c1, "caps")), "CAP_NONE") == 0);
+        ASSERT(strcmp(json_get_str(json_get(c1, "source")),
+                      "engine/composition/module_capabilities.def") == 0);
+        ASSERT(json_get_int(json_get(c1, "line")) > 0);
+        zcl_command_reply_free(&guide);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_code_impact(void)
 {
     int failures = 0;
     failures += test_code_group_merge_loss();
+    failures += test_code_guide_capabilities();
     failures += test_code_name_route_order();
     failures += test_code_navigation_selected_root();
     failures += test_code_territory_selected_root();

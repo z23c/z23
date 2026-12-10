@@ -439,6 +439,30 @@ static void pk_row_over(struct pk_ctx *ctx, const char *const *defs, size_t nd,
     }
 }
 
+/* Probe a per-file `<path>.capabilities.def` sidecar without consuming a
+ * shared ctx->cache[] slot (avoiding PK_CACHE_N exhaustion across multi-file
+ * packets when most files have no sidecar). */
+static void pk_scan_sidecar(struct pk_ctx *ctx, const char *path,
+                            struct pk_row *row)
+{
+    if (!path || !path[0] || path[0] == '/' || strstr(path, "..") != NULL)
+        return;
+    struct pk_src tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    int sn = snprintf(tmp.path, sizeof(tmp.path), "%s.capabilities.def", path);
+    if (sn <= 0 || (size_t)sn >= sizeof(tmp.path))
+        return;
+    pk_read_entry(ctx, &tmp);
+    if (!tmp.ok)
+        return;
+    int line = pk_scan_macro(&tmp, "ZCL_MODULE_CAPABILITY", path, row);
+    if (line > 0) {
+        row->found = true;
+        row->line = line;
+        (void)snprintf(row->source, sizeof(row->source), "%s", tmp.path);
+    }
+}
+
 void pk_capability_row(struct pk_ctx *ctx, const char *path, struct pk_row *row)
 {
     static const char *const defs[] = {
@@ -446,7 +470,10 @@ void pk_capability_row(struct pk_ctx *ctx, const char *path, struct pk_row *row)
         "engine/composition/module_capabilities_linux.def",
         "engine/composition/module_capabilities_windows.def",
     };
-    pk_row_over(ctx, defs, 3, "ZCL_MODULE_CAPABILITY", path, row);
+    memset(row, 0, sizeof(*row));
+    pk_scan_sidecar(ctx, path, row);
+    if (!row->found)
+        pk_row_over(ctx, defs, 3, "ZCL_MODULE_CAPABILITY", path, row);
 }
 
 void pk_remote_class_row(struct pk_ctx *ctx, const char *command,

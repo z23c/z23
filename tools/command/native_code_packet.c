@@ -1042,7 +1042,7 @@ static void pk_do_capability(struct pk_run *run, const char *path, bool indexed)
         pk_sb_add(&run->authority, "  module_capabilities %s\n", why);
     }
     pk_push(&run->caps, &o);
-    char at[160];
+    char at[280];
     (void)snprintf(at, sizeof(at), "%s:%d", row.found ? row.source : "no row",
                    row.line);
     pk_claim(run, row.found, row.found ? at : "no row in the capability defs",
