@@ -9,6 +9,7 @@
 
 #include "platform/toolchain.h"
 #include "platform/directory_compat.h"
+#include "platform/host_admit.h"
 #include "platform/path_replace.h"
 #include "platform/temp_directory.h"
 #include "platform/private_directory.h"
@@ -556,11 +557,183 @@ static int pt_path_replace_live(void)
     return failures;
 }
 
+#if !defined(_WIN32)
+static int pt_host_admit_edge_checks(const char *root,
+                                     struct platform_host_admit_lease *held_a)
+{
+    int failures = 0;
+    const char *prev_env = getenv("ZCL_ADMIT_PARENT_TOKEN");
+    char saved_env[128] = {0};
+    bool had_env = prev_env != NULL;
+    if (had_env)
+        (void)snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+
+    struct platform_host_admit_lease c;
+    platform_host_admit_lease_init(&c);
+
+    /* Non-canonical / malformed / out-of-range tokens must NOT inherit. */
+    static const char *const bad_tokens[] = {
+        "local_build:0", "local_build:000", "local_build:00x",
+        "local_build:64", "local_build:000000000000000000000000000000000000"
+    };
+    for (size_t i = 0; i < sizeof(bad_tokens) / sizeof(bad_tokens[0]); i++) {
+        PT_CHECK("set bad token", setenv("ZCL_ADMIT_PARENT_TOKEN", bad_tokens[i], 1) == 0);
+        PT_CHECK("malformed token refused when full",
+                 !platform_host_admit_try_acquire(
+                     root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, true, &c));
+    }
+
+    /* Unheld mode-0400 file and symlink must fail closed (never treated as held). */
+    char ro_path[600], sym_path[600];
+    if (snprintf(ro_path, sizeof(ro_path), "%s/proof.slot.00.lock", root) < (int)sizeof(ro_path)) {
+        FILE *f = fopen(ro_path, "wb");
+        PT_CHECK("create ro slot", f != NULL && fclose(f) == 0 && chmod(ro_path, 0400) == 0);
+        PT_CHECK("set ro proof token", setenv("ZCL_ADMIT_PARENT_TOKEN", "proof:00", 1) == 0);
+        PT_CHECK("ro unheld file never inherits",
+                 !platform_host_admit_try_acquire(
+                     root, PLATFORM_HOST_ADMIT_PROOF, 1u, 0, 0, true, &c));
+        (void)chmod(ro_path, 0600);
+        (void)remove(ro_path);
+    }
+    if (snprintf(sym_path, sizeof(sym_path), "%s/proof.slot.00.lock", root) < (int)sizeof(sym_path)) {
+        PT_CHECK("create sym slot", symlink("/nonexistent-z23-admit", sym_path) == 0);
+        PT_CHECK("set sym proof token", setenv("ZCL_ADMIT_PARENT_TOKEN", "proof:00", 1) == 0);
+        PT_CHECK("symlink never inherits",
+                 !platform_host_admit_try_acquire(
+                     root, PLATFORM_HOST_ADMIT_PROOF, 1u, 0, 0, true, &c));
+        (void)remove(sym_path);
+    }
+
+    /* Invalid args & already-acquired lease must fail closed. */
+    PT_CHECK("max_slots=0 refused",
+             !platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 0u, 0, 0, false, &c));
+    PT_CHECK("max_slots=65 refused",
+             !platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 65u, 0, 0, false, &c));
+    PT_CHECK("re-acquire held lease refused",
+             !platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, false, held_a));
+
+    if (had_env)
+        (void)setenv("ZCL_ADMIT_PARENT_TOKEN", saved_env, 1);
+    else
+        (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
+    return failures;
+}
+#endif
+
+static int pt_host_admit_checks(void)
+{
+    int failures = 0;
+    char root[512];
+    if (!platform_temp_directory_create("z23-admit-", root, sizeof(root)))
+        return 1;
+    struct platform_host_admit_lease a, b, c, d;
+    platform_host_admit_lease_init(&a);
+    platform_host_admit_lease_init(&b);
+    platform_host_admit_lease_init(&c);
+    platform_host_admit_lease_init(&d);
+
+    /* Bounded slot cap enforcement (max_slots=2). */
+    PT_CHECK("admit slot 0",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, false, &a));
+    PT_CHECK("admit slot 0 token",
+             strcmp(a.token, "local_build:00") == 0 && !a.parent_inherited);
+    PT_CHECK("admit slot 1",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, false, &b));
+    PT_CHECK("admit slot 1 token", strcmp(b.token, "local_build:01") == 0);
+    PT_CHECK("admit full refuses nonblocking",
+             !platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, false, &c));
+
+    /* Cross-lane isolation: DISTCC_TU has its own independent slots. */
+    PT_CHECK("admit distcc lane independent",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_DISTCC_TU, 1u, 0, 0, false, &d));
+    PT_CHECK("admit distcc token", strcmp(d.token, "distcc_tu:00") == 0);
+
+    struct platform_host_admit_snapshot snap;
+    PT_CHECK("admit snapshot ok", platform_host_admit_snapshot(root, 4u, &snap));
+    PT_CHECK("admit snapshot cpus",
+             snap.logical_cpus >= 1u && snap.effective_cpus >= 1u);
+    PT_CHECK("admit snapshot local_build=2",
+             snap.active_slots[PLATFORM_HOST_ADMIT_LOCAL_BUILD] == 2u);
+    PT_CHECK("admit snapshot distcc_tu=1",
+             snap.active_slots[PLATFORM_HOST_ADMIT_DISTCC_TU] == 1u);
+    PT_CHECK("admit snapshot proof=0",
+             snap.active_slots[PLATFORM_HOST_ADMIT_PROOF] == 0u);
+
+#if !defined(_WIN32)
+    const char *prev_env = getenv("ZCL_ADMIT_PARENT_TOKEN");
+    char saved_env[128] = {0};
+    bool had_env = prev_env != NULL;
+    if (had_env)
+        (void)snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+
+    failures += pt_host_admit_edge_checks(root, &a);
+
+    /* Verified parent-token inheritance prevents nested max_slots=1 deadlock
+     * while rejecting forged/wrong-lane/unheld tokens. */
+    PT_CHECK("set parent token", setenv("ZCL_ADMIT_PARENT_TOKEN", a.token, 1) == 0);
+    PT_CHECK("child inherits held parent slot even when full",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, true, &c));
+    PT_CHECK("child marked parent_inherited", c.parent_inherited && c.slot_index == 0u);
+    /* Wrong-lane token must not inherit into PROOF lane. */
+    struct platform_host_admit_lease p_lease;
+    platform_host_admit_lease_init(&p_lease);
+    PT_CHECK("wrong lane acquires real proof slot",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_PROOF, 1u, 0, 0, true, &p_lease));
+    PT_CHECK("proof lease not inherited", !p_lease.parent_inherited);
+    platform_host_admit_release(&p_lease);
+
+    /* Releasing inherited child must NOT release parent slot 0. */
+    platform_host_admit_release(&c);
+    PT_CHECK("parent slot 0 still held after child release",
+             !platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, false, &c));
+
+    /* Release parent slot 0: forged/stale token must NOT inherit anymore. */
+    platform_host_admit_release(&a);
+    PT_CHECK("stale parent token acquires real slot instead of inheriting",
+             platform_host_admit_try_acquire(
+                 root, PLATFORM_HOST_ADMIT_LOCAL_BUILD, 2u, 0, 0, true, &c));
+    PT_CHECK("stale token not marked parent_inherited", !c.parent_inherited);
+    platform_host_admit_release(&c);
+    if (had_env)
+        (void)setenv("ZCL_ADMIT_PARENT_TOKEN", saved_env, 1);
+    else
+        (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
+#else
+    platform_host_admit_release(&a);
+#endif
+    platform_host_admit_release(&b);
+    platform_host_admit_release(&d);
+
+    /* Remove created slot files and private directory cleanly. */
+    static const char *const cleanup_files[] = {
+        "local_build.slot.00.lock", "local_build.slot.01.lock",
+        "distcc_tu.slot.00.lock", "proof.slot.00.lock",
+    };
+    for (size_t i = 0; i < sizeof(cleanup_files) / sizeof(cleanup_files[0]); i++) {
+        char p[600];
+        if (snprintf(p, sizeof(p), "%s/%s", root, cleanup_files[i]) < (int)sizeof(p))
+            (void)remove(p);
+    }
+    PT_CHECK("admit fixture dir removed",
+             platform_private_directory_remove_empty(root));
+    return failures;
+}
+
 static int test_platform_path_bounds(void)
 {
     return pt_directory_invalid_paths() + pt_directory_buffer_bounds() +
            pt_directory_live_bounds() + pt_directory_list_arguments() +
-           pt_path_replace_live();
+           pt_path_replace_live() + pt_host_admit_checks();
 }
 
 int test_platform_toolchain(void)

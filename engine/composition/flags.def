@@ -89,6 +89,8 @@ Z23_FLAG("ZCL_ACTION_ROOT_PARENT_HARNESS", "env_test", "-", "-",
           "Original builder-image input root for the changed-image re-exec control; first use tests/harness/src/test_action_root.c:auto")
 Z23_FLAG("ZCL_ADDNODE_FLAGS", "env_build", "-", "-",
           "first use tools/repro_on_copy.sh:53; Goal:** restore full background re-verification on the live node. The flag is a TEMPORA...")
+Z23_FLAG("ZCL_ADMIT_PARENT_TOKEN", "env_build", "-", "-",
+          "Verified parent slot lease token (<lane>:<slot>) exported by top-level compute admission holders so nested build steps inherit without self-deadlock; first use platform/modules/platform/src/host_admit.c:auto")
 Z23_FLAG("ZCL_AGENT_CLEAR_STALE_REINDEX_AGENT_TIMEOUT", "env_build", "10", "-",
           "undocumented; first use tools/dev/agent_clear_stale_reindex.c:auto")
 Z23_FLAG("ZCL_AGENT_CLEAR_STALE_REINDEX_DRY_RUN", "env_build", "0", "-",

@@ -3410,6 +3410,7 @@ AGENT_IMPACT_RULE("platform/modules/platform/src/private_acl_internal.h", "make_
  * its store_lock() reaches this module only inside "#if defined(_WIN32)" and
  * its POSIX arm uses openat+flock directly. The header is named beside the
  * .c because it declares exactly these three functions and nothing else. */
+AGENT_IMPACT_RULE("platform/modules/platform/src/host_admit.c|platform/modules/platform/include/platform/host_admit.h", "platform_toolchain make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/platform/src/process_lock.c|platform/modules/platform/include/platform/process_lock.h", "dev_activation make_lint_gates")
 
 /* The Windows acceptance catalog itself. It is a makefile, not C, and is
