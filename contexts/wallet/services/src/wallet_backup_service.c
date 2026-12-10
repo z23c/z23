@@ -55,6 +55,7 @@ struct wallet_backup_service_state {
     uint64_t        stop_completion;
     struct wallet_backup_config cfg;
     struct node_db             *db;
+    char   owned_backup_dir[WALLET_BACKUP_RECEIPT_PATH_MAX];
     char   *owned_encrypt_password;
     size_t  owned_encrypt_password_cap;
     /* Snapshot counters */
@@ -721,53 +722,102 @@ static void *wbs_thread_fn(void *arg)
     return NULL;
 }
 
+static struct zcl_result wbs_check_not_source_dir(
+    struct node_db *db, const char *backup_dir)
+{
+    /* Refuse to back up into the same datadir as the source — the
+     * whole point is an *external* copy. */
+    char src_path[1024];
+    if (!wbs_source_path(db, src_path, sizeof(src_path)).ok)
+        return ZCL_OK;
+    char src_dir[1024];
+    snprintf(src_dir, sizeof(src_dir), "%s", src_path);
+    char *slash = strrchr(src_dir, '/');
+#if defined(_WIN32)
+    char *backslash = strrchr(src_dir, '\\');
+    if (!slash || (backslash && backslash > slash)) slash = backslash;
+#endif
+    if (slash) *slash = '\0';
+    char src_real[WALLET_BACKUP_RECEIPT_PATH_MAX];
+    char backup_real[WALLET_BACKUP_RECEIPT_PATH_MAX];
+    const char *src_compare = platform_directory_canonical_real(
+                                   src_dir, src_real, sizeof(src_real))
+        ? src_real : src_dir;
+    const char *backup_compare = platform_directory_canonical_real(
+                                     backup_dir, backup_real,
+                                     sizeof(backup_real))
+        ? backup_real : backup_dir;
+    if (strcmp(src_compare, backup_compare) == 0)
+        return ZCL_ERR(-21,
+            "start: refusing to back up into source dir %s", src_dir);
+    return ZCL_OK;
+}
+
+static struct zcl_result wbs_install_config_locked(
+    const struct wallet_backup_config *cfg)
+{
+    int n = snprintf(g_wbs.owned_backup_dir, sizeof(g_wbs.owned_backup_dir),
+                     "%s", cfg->backup_dir);
+    if (n <= 0 || (size_t)n >= sizeof(g_wbs.owned_backup_dir)) {
+        g_wbs.owned_backup_dir[0] = '\0';
+        return ZCL_ERR(-22, "start: backup_dir path too long");
+    }
+    struct zcl_result r = wbs_config_install(
+        cfg, &g_wbs.cfg, &g_wbs.owned_encrypt_password,
+        &g_wbs.owned_encrypt_password_cap);
+    if (!r.ok) {
+        g_wbs.owned_backup_dir[0] = '\0';
+        return r;
+    }
+    g_wbs.cfg.backup_dir = g_wbs.owned_backup_dir;
+    return ZCL_OK;
+}
+
+static void wbs_clear_installed_state_locked(void)
+{
+    g_wbs.db = NULL;
+    g_wbs.key_change_handled = g_wbs.key_change_gen;
+    wbs_config_retire_password(&g_wbs.cfg,
+                               &g_wbs.owned_encrypt_password,
+                               &g_wbs.owned_encrypt_password_cap);
+    memset(&g_wbs.cfg, 0, sizeof(g_wbs.cfg));
+    g_wbs.owned_backup_dir[0] = '\0';
+}
+
 /* Caller holds g_wbs.lock. Keep path policy and owned-config installation
  * outside wallet_backup_start() so the lifecycle entry point stays below the
  * repository complexity cap. */
 static struct zcl_result wbs_prepare_start_locked(
     const struct wallet_backup_config *cfg, struct node_db *db)
 {
+    struct zcl_result src_r = wbs_check_not_source_dir(db, cfg->backup_dir);
+    if (!src_r.ok)
+        return src_r;
     bool encrypt_file = cfg->encrypt && cfg->encrypt_password &&
                         *cfg->encrypt_password;
     struct zcl_result policy = wbs_backup_policy_admit(
         db, encrypt_file, cfg->allow_plaintext);
-    if (policy.code == -33)
+    if (policy.code == -33) {
+        /* Scheduled backups stay paused (no dir created, no worker thread),
+         * while binding db + owned backup_dir so invocation-scoped encrypted
+         * or explicitly confirmed on-demand backups still work per custody doc. */
+        struct zcl_result cfg_r = wbs_install_config_locked(cfg);
+        if (!cfg_r.ok)
+            return cfg_r;
+        g_wbs.db = db;
+        g_wbs.key_change_handled = g_wbs.key_change_gen;
+        g_wbs.last_attempt_s = 0;
+        wbs_restore_encrypted_authority_locked();
         return ZCL_ERR(policy.code,
             "Scheduled wallet backups paused: encrypted wallet requires "
             "WALLET_BACKUP_PASSWORD or explicit WALLET_BACKUP_ALLOW_PLAINTEXT=1");
+    }
     if (!policy.ok)
         return policy;
-    /* Refuse to back up into the same datadir as the source — the
-     * whole point is an *external* copy. */
-    char src_path[1024];
-    if (wbs_source_path(db, src_path, sizeof(src_path)).ok) {
-        char src_dir[1024];
-        snprintf(src_dir, sizeof(src_dir), "%s", src_path);
-        char *slash = strrchr(src_dir, '/');
-#if defined(_WIN32)
-        char *backslash = strrchr(src_dir, '\\');
-        if (!slash || (backslash && backslash > slash)) slash = backslash;
-#endif
-        if (slash) *slash = '\0';
-        char src_real[WALLET_BACKUP_RECEIPT_PATH_MAX];
-        char backup_real[WALLET_BACKUP_RECEIPT_PATH_MAX];
-        const char *src_compare = platform_directory_canonical_real(
-                                       src_dir, src_real, sizeof(src_real))
-            ? src_real : src_dir;
-        const char *backup_compare = platform_directory_canonical_real(
-                                         cfg->backup_dir, backup_real,
-                                         sizeof(backup_real))
-            ? backup_real : cfg->backup_dir;
-        if (strcmp(src_compare, backup_compare) == 0)
-            return ZCL_ERR(-21,
-                "start: refusing to back up into source dir %s", src_dir);
-    }
     struct zcl_result dir_r = wbs_ensure_backup_dir(cfg->backup_dir);
     if (!dir_r.ok)
         return ZCL_ERR(-22, "start: %s", dir_r.message);
-    return wbs_config_install(
-        cfg, &g_wbs.cfg, &g_wbs.owned_encrypt_password,
-        &g_wbs.owned_encrypt_password_cap);
+    return wbs_install_config_locked(cfg);
 }
 
 struct zcl_result wallet_backup_start(const struct wallet_backup_config *cfg,
@@ -821,11 +871,7 @@ struct zcl_result wallet_backup_start(const struct wallet_backup_config *cfg,
                                        &g_wbs.thread);
     if (rc != 0) {
         g_wbs.thread_running = false;
-        g_wbs.db = NULL;
-        wbs_config_retire_password(&g_wbs.cfg,
-                                   &g_wbs.owned_encrypt_password,
-                                   &g_wbs.owned_encrypt_password_cap);
-        memset(&g_wbs.cfg, 0, sizeof(g_wbs.cfg));
+        wbs_clear_installed_state_locked();
         struct zcl_result r = ZCL_ERR(-23,
                 "start: thread_registry_spawn failed (%d)", rc);
         pthread_mutex_unlock(&g_wbs.lock);
@@ -885,6 +931,8 @@ void wallet_backup_stop(void)
         g_wbs.stop_requested = true;
         th = g_wbs.thread;
         joinable = true;
+    } else {
+        wbs_clear_installed_state_locked();
     }
     pthread_mutex_unlock(&g_wbs.lock);
     if (joinable) {
@@ -896,12 +944,7 @@ void wallet_backup_stop(void)
         pthread_mutex_lock(&g_wbs.lock);
         g_wbs.thread_running = false;
         g_wbs.stop_requested = false;
-        g_wbs.db = NULL;
-        g_wbs.key_change_handled = g_wbs.key_change_gen;
-        wbs_config_retire_password(&g_wbs.cfg,
-                                   &g_wbs.owned_encrypt_password,
-                                   &g_wbs.owned_encrypt_password_cap);
-        memset(&g_wbs.cfg, 0, sizeof(g_wbs.cfg));
+        wbs_clear_installed_state_locked();
         g_wbs.stop_completion++;
         int notify_rc = pthread_cond_broadcast(&g_wbs_stopped);
         if (notify_rc != 0)

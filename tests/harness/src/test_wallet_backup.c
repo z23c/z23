@@ -1252,6 +1252,123 @@ static int t_encrypted_wallet_backup_refusals(void)
            !start_refused.ok && start_refused.code == -33 && !status.running &&
            wallet_backup_list(f.backup_dir, listing, 4) == 0);
 
+    wallet_backup_stop();
+    wallet_lock_reset_for_test();
+    wb_fixture_tear_down(&f);
+    supervisor_reset_for_testing();
+    return failures;
+}
+
+static void wb_paused_cfg_init(struct wallet_backup_config *cfg,
+                               const char *backup_dir)
+{
+    wallet_backup_config_defaults(cfg);
+    cfg->backup_dir = backup_dir;
+    cfg->interval_seconds = 999999;
+    cfg->encrypt = false;
+    cfg->encrypt_password = NULL;
+    cfg->allow_plaintext = false;
+}
+
+static bool wb_paused_enc_verified(const char *lazy_dir,
+                                   const struct zcl_result *enc_ok)
+{
+    struct stat st;
+    struct wallet_backup_status status;
+    wallet_backup_status_snapshot(&status);
+    if (!enc_ok->ok || status.running || stat(lazy_dir, &st) != 0)
+        return false;
+    return status.last_error[0] == '\0' && status.last_encrypted_run_unix > 0 &&
+           wb_count_dir_suffix(lazy_dir, WALLET_BACKUP_FILENAME_SUFFIX_ENC) == 1;
+}
+
+static int t_encrypted_wallet_paused_ondemand(void)
+{
+    int failures = 0;
+    wb_install_observer();
+    supervisor_reset_for_testing();
+    struct wb_fixture f;
+    if (!wb_fixture_init(&f, "encrypted_paused_ondemand"))
+        return 1;
+    wb_seed_keys(&f.ndb, 2);
+    bool marked = wb_mark_wallet_encrypted(&f.ndb);
+
+    char lazy_dir[320];
+    snprintf(lazy_dir, sizeof(lazy_dir), "%s/lazy", f.backup_dir);
+    struct stat st;
+    struct wallet_backup_config cfg;
+    wb_paused_cfg_init(&cfg, lazy_dir);
+
+    struct zcl_result start_r = wallet_backup_start(&cfg, &f.ndb);
+    struct wallet_backup_status status;
+    wallet_backup_status_snapshot(&status);
+    WB_RUN("wb: paused encrypted start returns -33 without creating lazy dir",
+           marked && !start_r.ok && start_r.code == -33 && !status.running &&
+           stat(lazy_dir, &st) != 0);
+
+    struct zcl_result plain_refused = wallet_backup_now();
+    WB_RUN("wb: paused wallet_backup_now still refuses cleartext without dir",
+           !plain_refused.ok && plain_refused.code == -33 &&
+           stat(lazy_dir, &st) != 0);
+
+    struct zcl_result enc_ok = wallet_backup_now_encrypted("pw-1234567890");
+    WB_RUN("wb: paused wallet_backup_now_encrypted creates dir and records receipt",
+           wb_paused_enc_verified(lazy_dir, &enc_ok));
+
+    struct zcl_result opt_ok = wallet_backup_now_allow_plaintext();
+    WB_RUN("wb: paused wallet_backup_now_allow_plaintext honors explicit opt-in",
+           opt_ok.ok &&
+           wb_count_dir_suffix(lazy_dir, WALLET_BACKUP_FILENAME_SUFFIX) == 1);
+
+    wallet_backup_stop();
+    struct zcl_result after_stop = wallet_backup_now_encrypted("pw-1234567890");
+    WB_RUN("wb: stop on paused service retires db binding",
+           !after_stop.ok && after_stop.code == -10);
+
+    test_cleanup_tmpdir(lazy_dir);
+    wallet_lock_reset_for_test();
+    wb_fixture_tear_down(&f);
+    supervisor_reset_for_testing();
+    return failures;
+}
+
+static int t_encrypted_wallet_paused_restart(void)
+{
+    int failures = 0;
+    wb_install_observer();
+    supervisor_reset_for_testing();
+    struct wb_fixture f;
+    if (!wb_fixture_init(&f, "encrypted_paused_restart"))
+        return 1;
+    wb_seed_keys(&f.ndb, 2);
+    bool marked = wb_mark_wallet_encrypted(&f.ndb);
+
+    char lazy_dir[320];
+    snprintf(lazy_dir, sizeof(lazy_dir), "%s/lazy", f.backup_dir);
+    struct wallet_backup_config cfg;
+    wb_paused_cfg_init(&cfg, lazy_dir);
+
+    struct zcl_result first = wallet_backup_start(&cfg, &f.ndb);
+    struct zcl_result enc_ok = wallet_backup_now_encrypted("pw-1234567890");
+    wallet_backup_stop();
+
+    struct zcl_result restart_r = wallet_backup_start(&cfg, &f.ndb);
+    struct wallet_backup_status status;
+    wallet_backup_status_snapshot(&status);
+    WB_RUN("wb: paused restart restores durable encrypted backup authority",
+           marked && first.code == -33 && enc_ok.ok && restart_r.code == -33 &&
+           !status.running && status.last_encrypted_run_unix > 0 &&
+           status.last_encrypted_path[0] != '\0');
+    wallet_backup_stop();
+
+    cfg.backup_dir = f.datadir;
+    struct zcl_result same_dir_r = wallet_backup_start(&cfg, &f.ndb);
+    struct zcl_result same_dir_now = wallet_backup_now_encrypted("pw-1234567890");
+    WB_RUN("wb: source dir refusal precedes paused binding",
+           !same_dir_r.ok && same_dir_r.code == -21 &&
+           !same_dir_now.ok && same_dir_now.code == -10);
+
+    test_cleanup_tmpdir(lazy_dir);
     wallet_lock_reset_for_test();
     wb_fixture_tear_down(&f);
     supervisor_reset_for_testing();
@@ -2509,6 +2626,8 @@ int test_wallet_backup(void)
     failures += t_rotation_timestamp_overflow_falls_back();
     failures += t_encrypted_service_run();
     failures += t_encrypted_wallet_backup_refusals();
+    failures += t_encrypted_wallet_paused_ondemand();
+    failures += t_encrypted_wallet_paused_restart();
     failures += t_encrypted_wallet_backup_opt_ins();
     failures += t_encrypt_requires_password();
     failures += t_env_password_is_borrowed();

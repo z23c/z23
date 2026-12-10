@@ -809,7 +809,7 @@ static bool boot_wallet_backup_service_start(void *ctx)
     }
     fprintf(stderr, "[boot] %s:%d wallet_backup_start failed: code=%d %s\n",
             br.source_file, br.source_line, br.code, br.message);
-    return false;
+    return br.code == -33;
 }
 static void boot_wallet_backup_service_stop(void *ctx)
 {
