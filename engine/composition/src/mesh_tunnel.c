@@ -829,13 +829,23 @@ static enum mesh_stream_refusal tunnel_open_stream(
 {
     struct boot_svc_ctx *svc = g_tun_svc;
     struct noise_transport_snapshot snap;
+    bool direct = false;
     if (!svc || !svc->msg_processor ||
         !boot_mesh_select_preferred_session(svc->msg_processor->net_mgr,
-                                            peer_static, &snap))
+                                            peer_static, &snap, &direct))
         return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
-    return mesh_stream_open_bound(MESH_TUNNEL_SERVICE_NAME, peer_static, &snap,
-                                  MESH_TUNNEL_WINDOW, header, header_len, s,
-                                  stream_id_out);
+    enum mesh_stream_refusal r = mesh_stream_open_bound(
+        MESH_TUNNEL_SERVICE_NAME, peer_static, &snap, MESH_TUNNEL_WINDOW,
+        header, header_len, s, stream_id_out);
+    if (direct && !netbase_onlynet_onion() &&
+        (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
+         r == MESH_STREAM_REFUSED_UNAVAILABLE) &&
+        boot_mesh_select_tor_session(svc->msg_processor->net_mgr, peer_static,
+                                     &snap))
+        r = mesh_stream_open_bound(MESH_TUNNEL_SERVICE_NAME, peer_static, &snap,
+                                   MESH_TUNNEL_WINDOW, header, header_len, s,
+                                   stream_id_out);
+    return r;
 }
 
 /* One accept, turned into one stream. Runs with NO lock held, because

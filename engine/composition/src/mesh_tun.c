@@ -246,9 +246,11 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     }
     struct boot_svc_ctx *svc = g_tun_ip_svc;
     struct noise_transport_snapshot preferred;
+    bool direct = false;
     if (!svc || !svc->msg_processor ||
         !boot_mesh_select_preferred_session(svc->msg_processor->net_mgr,
-                                            peer->noise_pubkey, &preferred)) {
+                                            peer->noise_pubkey, &preferred,
+                                            &direct)) {
         atomic_fetch_add(&g_tun_out_refused, 1);
         return MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED;
     }
@@ -266,10 +268,20 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     if (!visit.sent) {
         uint64_t sid = 0;
-        if (mesh_stream_open_bound(
+        enum mesh_stream_refusal r = mesh_stream_open_bound(
+            MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &preferred,
+            MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+            MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
+        if (direct && !netbase_onlynet_onion() &&
+            (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
+             r == MESH_STREAM_REFUSED_UNAVAILABLE) &&
+            boot_mesh_select_tor_session(svc->msg_processor->net_mgr,
+                                         peer->noise_pubkey, &preferred))
+            r = mesh_stream_open_bound(
                 MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &preferred,
                 MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-                MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid) == MESH_STREAM_OK)
+                MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
+        if (r == MESH_STREAM_OK)
             mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     }
     if (!visit.sent) {

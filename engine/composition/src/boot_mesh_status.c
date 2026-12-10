@@ -558,23 +558,45 @@ struct p2p_node *boot_mesh_find_transport_peer(
     return mesh_find_session(nm, &want, session_out);
 }
 
-bool boot_mesh_select_preferred_session(
+bool boot_mesh_select_tor_session(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out)
 {
     if (!nm || !peer_noise || !session_out)
         return false;
+    struct p2p_node *chosen =
+        boot_mesh_find_transport_peer(nm, peer_noise, false, session_out);
+    if (!chosen)
+        return false;
+    p2p_node_release(chosen);
+    return true;
+}
+
+bool boot_mesh_select_preferred_session(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out, bool *direct_out)
+{
+    if (direct_out)
+        *direct_out = false;
+    if (!nm || !peer_noise || !session_out)
+        return false;
     struct p2p_node *chosen = NULL;
+    bool direct = false;
     if (netbase_onlynet_onion()) {
         chosen = boot_mesh_find_transport_peer(nm, peer_noise, false, session_out);
     } else {
         chosen = boot_mesh_find_transport_peer(nm, peer_noise, true, session_out);
-        if (!chosen)
+        if (chosen) {
+            direct = true;
+        } else {
             chosen = boot_mesh_find_session_peer(nm, peer_noise, session_out);
+        }
     }
     if (!chosen)
         return false;
     p2p_node_release(chosen);
+    if (direct_out)
+        *direct_out = direct;
     return true;
 }
 

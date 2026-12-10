@@ -90,8 +90,14 @@ struct p2p_node *boot_mesh_find_transport_peer(
 /* Select the preferred established Noise session under active transport policy:
  * under -onlynet=onion, returns true only for a Tor session (including inbound
  * onion ingress); otherwise prefers direct Noise/TCP before Tor/any session.
- * Never dials and releases its temporary node ref before returning. */
+ * When direct_out is non-NULL, sets *direct_out to true iff a direct session
+ * was selected. Never dials and releases its temporary node ref before returning. */
 bool boot_mesh_select_preferred_session(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out, bool *direct_out);
+/* Select an established Tor Noise session (outbound .onion or inbound onion
+ * ingress) for peer_noise without dialing, releasing the temporary node ref. */
+bool boot_mesh_select_tor_session(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out);
 struct p2p_node *boot_mesh_find_session_peer(
