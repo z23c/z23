@@ -316,13 +316,13 @@ static struct mesh_stream_open_rate *stream_rate_reusable(
 }
 
 static bool stream_rate_charge(struct mesh_stream_open_rate *r,
-                               int64_t now_unix)
+                               int64_t now_unix, uint32_t limit)
 {
     if (now_unix != r->window_unix) {
         r->window_unix = now_unix;
         r->opens = 0;
     }
-    if (r->opens >= MESH_STREAM_OPEN_RATE_PER_SECOND)
+    if (r->opens >= limit)
         return false;
     r->opens++;
     return true;
@@ -359,10 +359,13 @@ static bool stream_open_admit_locked(const uint8_t peer_static[32],
     *overflow = false;
     struct mesh_stream_open_rate *r =
         stream_rate_find(g_open_rate_paired, peer_static);
-    if (!r)
-        r = stream_rate_find(g_open_rate, peer_static);
     if (r)
-        return stream_rate_charge(r, now_unix);
+        return stream_rate_charge(r, now_unix,
+                                  MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND);
+    r = stream_rate_find(g_open_rate, peer_static);
+    if (r)
+        return stream_rate_charge(r, now_unix,
+                                  MESH_STREAM_OPEN_RATE_PER_SECOND);
     r = stream_rate_reusable(g_open_rate, now_unix);
     if (!r) {
         *overflow = true;
@@ -402,6 +405,20 @@ static void stream_open_promote_locked(const uint8_t peer_static[32],
     memcpy(to->peer_static, peer_static, 32);
     to->window_unix = now_unix;
     to->opens = 1;
+}
+
+static void stream_open_demote_locked(const uint8_t peer_static[32],
+                                      int64_t now_unix)
+{
+    struct mesh_stream_open_rate *from =
+        stream_rate_find(g_open_rate_paired, peer_static);
+    if (!from)
+        return;
+    struct mesh_stream_open_rate *to =
+        stream_rate_reusable(g_open_rate, now_unix);
+    if (to)
+        *to = *from;
+    memset(from, 0, sizeof(*from));
 }
 
 static void stream_open_rate_clear_locked(void)
@@ -527,8 +544,10 @@ static enum mesh_stream_refusal stream_open_service_locked(
         return MESH_STREAM_REFUSED_RATE;
     if (!stream_peer_pairing_allows(
             &g_services[index], now,
-            snap->remote_static))
+            snap->remote_static)) {
+        stream_open_demote_locked(snap->remote_static, now);
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
+    }
     if (g_services[index].required_pairing_capability != 0)
         stream_open_promote_locked(snap->remote_static, now);
     *index_out = index;

@@ -98,6 +98,10 @@ struct noise_transport_snapshot;
 #define MESH_STREAM_PER_PEER_MAX 8u
 #define MESH_STREAM_TABLE_MAX 32u
 #define MESH_STREAM_OPEN_RATE_PER_SECOND 8u
+/* Already Noise-authenticated peers proven in g_open_rate_paired get a
+ * higher OPEN cadence so parallel c23cc/tunnel bursts sustain high
+ * throughput without widening unpaired admission past 8/s. */
+#define MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND 64u
 /* When both OPEN cadence tables are full, OPENs for a pairing-gated
  * service share this many pairing reads per second, so a paired peer with
  * no cadence slot is still served while the reads stay bounded. */

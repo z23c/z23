@@ -477,6 +477,14 @@ static bool stream_test_end_all_visit(struct mesh_stream *st, void *ctx)
     return true;
 }
 
+static bool stream_test_release_all_visit(struct mesh_stream *st, void *ctx)
+{
+    (void)ctx;
+    mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+    mesh_stream_release(st);
+    return true;
+}
+
 static bool stream_test_count_ended_visit(struct mesh_stream *st, void *ctx)
 {
     if (st->ended)
@@ -538,6 +546,88 @@ static int stream_test_case_ninth_paired(struct mesh_term_fixture *f,
     }
 _test_next:
     clock_reset_default();
+    mesh_stream_service_unregister(STREAM_TEST_GUARD);
+    return failures;
+}
+
+static int stream_test_case_paired_cadence_tier(struct mesh_term_fixture *f,
+                                                struct p2p_node *a,
+                                                struct send_segment *a_queue,
+                                                struct msg_processor *mp,
+                                                struct p2p_node *b,
+                                                struct send_segment *b_queue)
+{
+    int failures = 0;
+    static const char k_compile_svc[] = "test_paired_cap";
+    TEST("mesh stream: paired peer sustains 64 OPENs/s while unpaired stays "
+         "at 8/s and denied pairing demotes immediately") {
+        mesh_loop_discard(a, a_queue, f->res_term);
+        mesh_loop_discard(b, b_queue, f->term_peer.ini);
+        mesh_stream_test_reset();
+        stream_test_counters_reset();
+        ASSERT(stream_test_register(STREAM_TEST_GUARD,
+                                    MESH_PAIRING_CAP_TERMINAL_EXEC));
+        ASSERT(stream_test_register(k_compile_svc, MESH_PAIRING_CAP_COMPILE));
+        struct stream_test_link lk = {mp, b, b_queue, f->term_peer.ini};
+        uint8_t paired[32], unpaired[32];
+        stream_test_peer_key(paired, 80);
+        stream_test_peer_key(unpaired, 81);
+        ASSERT(stream_test_pair_stand_in(f, paired, 80));
+        g_stream_test_wall_s = INT64_C(3500000);
+        clock_set_default(&g_stream_test_clock);
+
+        /* Paired peer opens and completes MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND
+         * streams in a single second; the next OPEN is rate-refused. */
+        for (uint32_t i = 0; i < MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND; i++) {
+            ASSERT_EQ(stream_test_open_as(&lk, paired, (uint64_t)(2u * i),
+                                          STREAM_TEST_GUARD),
+                      -1);
+            mesh_stream_visit(STREAM_TEST_GUARD,
+                                 stream_test_release_all_visit, NULL);
+            mesh_loop_discard(b, b_queue, f->term_peer.ini);
+        }
+        ASSERT_EQ(stream_test_open_as(
+                      &lk, paired,
+                      (uint64_t)(2u * MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND),
+                      STREAM_TEST_GUARD),
+                  MESH_STREAM_REFUSED_RATE);
+
+        /* Unpaired peer remains strictly capped at 8 OPENs/s. */
+        for (uint32_t i = 0; i < MESH_STREAM_OPEN_RATE_PER_SECOND; i++) {
+            ASSERT_EQ(stream_test_open_as(&lk, unpaired, (uint64_t)(2u * i),
+                                          STREAM_TEST_ECHO),
+                      -1);
+            mesh_stream_visit(STREAM_TEST_ECHO,
+                                 stream_test_release_all_visit, NULL);
+            mesh_loop_discard(b, b_queue, f->term_peer.ini);
+        }
+        ASSERT_EQ(stream_test_open_as(
+                      &lk, unpaired,
+                      (uint64_t)(2u * MESH_STREAM_OPEN_RATE_PER_SECOND),
+                      STREAM_TEST_ECHO),
+                  MESH_STREAM_REFUSED_RATE);
+
+        /* Next second: paired peer uses 9 OPENs, then hits an unauthorized
+         * capability -> demoted with count preserved -> next OPEN refused by
+         * unpaired 8/s cap immediately without resetting the second's budget. */
+        g_stream_test_wall_s++;
+        for (uint32_t i = 0; i <= MESH_STREAM_OPEN_RATE_PER_SECOND; i++) {
+            ASSERT_EQ(stream_test_open_as(&lk, paired, (uint64_t)(2u * i),
+                                          STREAM_TEST_GUARD),
+                      -1);
+            mesh_stream_visit(STREAM_TEST_GUARD,
+                                 stream_test_release_all_visit, NULL);
+            mesh_loop_discard(b, b_queue, f->term_peer.ini);
+        }
+        ASSERT_EQ(stream_test_open_as(&lk, paired, 200u, k_compile_svc),
+                  MESH_STREAM_REFUSED_PEER_UNPAIRED);
+        ASSERT_EQ(stream_test_open_as(&lk, paired, 202u, STREAM_TEST_GUARD),
+                  MESH_STREAM_REFUSED_RATE);
+        PASS();
+    }
+_test_next:
+    clock_reset_default();
+    mesh_stream_service_unregister(k_compile_svc);
     mesh_stream_service_unregister(STREAM_TEST_GUARD);
     return failures;
 }
@@ -1830,6 +1920,8 @@ int test_mesh_stream(void)
 
     failures += stream_test_case_ninth_paired(&f, a, a_queue, &mp, b,
                                               b_queue);
+    failures += stream_test_case_paired_cadence_tier(&f, a, a_queue, &mp, b,
+                                                     b_queue);
     failures += stream_test_case_failed_open_keeps_ended(&f, a, a_queue, b,
                                                          b_queue);
     failures += stream_test_case_ended_id_kept(&f, a, a_queue, &mp, b,
