@@ -3,6 +3,7 @@
 #include "command/native_app_receive_command.h"
 #include "command/native_app_commit_progress.h"
 #include "command/native_app_receive_flow.h"
+#include "command/native_app_receive_path.h"
 #include "command/native_app_confirm.h"
 #include "command/native_zcode_package_copy.h"
 #include "command/native_zcode_package_bundle.h"
@@ -27,6 +28,9 @@ struct receive_work {
     char datadir[AR_PATH];
     char plan[65], release[65], package[65], publisher[67];
     char name[257], version[257], parent[65], destination[AR_PATH];
+#if defined(_WIN32)
+    struct platform_directory_path_pin datadir_pin, destination_pin;
+#endif
 };
 static bool ar_fail(struct zcl_command_reply *reply, const char *code, const char *why)
 {
@@ -86,7 +90,8 @@ static bool ar_inputs(struct receive_work *w, const struct json_value *input)
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         if (i && !json_get(input, paths[i])) continue;
         char path[AR_PATH];
-        if (!ar_text(path, sizeof(path), input, paths[i]) || path[0] != '/' ||
+        if (!ar_text(path, sizeof(path), input, paths[i]) ||
+            !app_receive_absolute_path(path, i == 1) ||
             !json_push_kv_str(&w->receiver_args, paths[i], path)) return false;
         if (i == 2) memcpy(w->destination, path, strlen(path) + 1);
     }
@@ -105,25 +110,56 @@ static bool ar_datadir(struct receive_work *w, struct zcl_command_reply *reply)
     }
     const char *dir = zcl_package_copy_datadir(&w->receiver_args, reply, "app.receive");
     if (!dir) return false;
-    if (dir[0] != '/' || strlen(dir) >= sizeof(w->datadir))
+    if (strlen(dir) >= sizeof(w->datadir) || !app_receive_absolute_path(dir, true))
         return ar_fail(reply, "BAD_INPUT", "The bound datadir must be a bounded absolute path.");
     memcpy(w->datadir, dir, strlen(dir) + 1);
     return json_get(&w->receiver_args, "datadir") ||
         json_push_kv_str(&w->receiver_args, "datadir", w->datadir) ||
         ar_fail(reply, "OUT_OF_MEMORY", "There is not enough memory to keep the selected app data folder. Close other apps and try again.");
 }
+static char *ar_next_separator(char *path)
+{
+#if defined(_WIN32)
+    return strpbrk(path, "/\\");
+#else
+    return strchr(path, '/');
+#endif
+}
+static bool ar_trim_parent(char *path)
+{
+#if defined(_WIN32)
+    char *slash = strrchr(path, '\\');
+    if (!slash || !slash[1]) return false;
+    if (slash == path + 2) ++slash;
+#else
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return false;
+#endif
+    *slash = 0;
+    return true;
+}
+static void ar_anchor_spelling(char *path)
+{
+#if defined(_WIN32)
+    if (path[0] >= 'a' && path[0] <= 'z') path[0] -= 'a' - 'A';
+    for (char *p = path; *p; ++p)
+        if (*p == '/') *p = '\\';
+#else
+    (void)path;
+#endif
+}
 /* Find an existing canonical ancestor without writes. Missing suffixes are
  * created relative to retained handles only after native confirmation. */
 static bool ar_parent_anchor(const char *path, char anchor[AR_PATH])
 {
+    anchor[0] = 0;
     memcpy(anchor, path, strlen(path) + 1);
+    ar_anchor_spelling(anchor);
     for (;;) {
         enum platform_directory_probe_result found = platform_directory_probe_real(anchor);
         if (found == PLATFORM_DIRECTORY_PROBE_OK) break;
         if (found != PLATFORM_DIRECTORY_PROBE_MISSING) return false;
-        char *slash = strrchr(anchor, '/');
-        if (!slash || slash == anchor) return false;
-        *slash = 0;
+        if (!ar_trim_parent(anchor)) return false;
     }
     char canonical[AR_PATH];
     return platform_directory_canonical_real(anchor, canonical, sizeof(canonical)) &&
@@ -132,9 +168,13 @@ static bool ar_parent_anchor(const char *path, char anchor[AR_PATH])
 static bool ar_parent_leaf(const char *leaf)
 {
     size_t n = strlen(leaf);
+#if defined(_WIN32)
+    return app_receive_windows_leaf(leaf, n);
+#else
     return n > 0 && n <= PLATFORM_DIRECTORY_CHILD_LEAF_MAX &&
         strcmp(leaf, ".") && strcmp(leaf, "..") && !strchr(leaf, '\\') &&
         !strchr(leaf, ':') && leaf[n - 1] != '.' && leaf[n - 1] != ' ';
+#endif
 }
 static enum platform_directory_result ar_parent_step(struct receive_work *w,
     struct platform_directory_transaction *root, const char *leaf, bool create)
@@ -157,7 +197,7 @@ static bool ar_parent_suffix_valid(char *suffix)
 {
     char *at = suffix;
     while (*at) {
-        char *slash = strchr(at, '/');
+        char *slash = ar_next_separator(at);
         if (slash) *slash = 0;
         if (!ar_parent_leaf(at)) return false;
         if (!slash) break;
@@ -173,7 +213,7 @@ static bool ar_parent_walk(struct receive_work *w,
     if (!ar_parent_suffix_valid(check)) return false;
     char *at = suffix;
     while (*at) {
-        char *slash = strchr(at, '/');
+        char *slash = ar_next_separator(at);
         if (slash) *slash = 0;
         enum platform_directory_result rc = ar_parent_step(w, root, at, create);
         if (rc == PLATFORM_DIRECTORY_MISSING && !create) return true;
@@ -190,7 +230,7 @@ static bool ar_parent_bootstrap(struct receive_work *w, const char *anchor,
 {
     char check[AR_PATH]; memcpy(check, suffix, strlen(suffix) + 1);
     if (!ar_parent_suffix_valid(check)) return false;
-    char *slash = strchr(suffix, '/');
+    char *slash = ar_next_separator(suffix);
     if (slash) *slash = 0;
     if (create) w->parents_may_have_changed = true;
     enum platform_directory_result rc = platform_directory_transaction_bootstrap_child(anchor, suffix, create, root);
@@ -202,15 +242,24 @@ static bool ar_default_parent(struct receive_work *w, bool create,
     struct zcl_command_reply *reply)
 {
     char path[AR_PATH], anchor[AR_PATH];
-    int n = snprintf(path, sizeof(path), "%s/copies", w->datadir);
+    const char *join = "/";
+#if defined(_WIN32)
+    if (strlen(w->datadir) == 3) join = "";
+#endif
+    int n = snprintf(path, sizeof(path), "%s%scopies", w->datadir, join);
     struct platform_directory_transaction root;
     platform_directory_transaction_init(&root);
     bool ok = n > 0 && (size_t)n < sizeof(path) && ar_parent_anchor(w->datadir, anchor);
-    if (ok && !strcmp(anchor, w->datadir))
+    size_t len = ok ? strlen(anchor) : 0;
+    size_t skip = len + 1;
+#if defined(_WIN32)
+    if (len == 3) skip = len;
+#endif
+    if (ok && len == strlen(w->datadir))
         ok = platform_directory_transaction_open(&root, anchor) &&
-            ar_parent_walk(w, &root, path + strlen(anchor) + 1, create);
+            ar_parent_walk(w, &root, path + skip, create);
     else if (ok)
-        ok = ar_parent_bootstrap(w, anchor, &root, path + strlen(anchor) + 1, create);
+        ok = ar_parent_bootstrap(w, anchor, &root, path + skip, create);
     platform_directory_transaction_close(&root);
     return ok || ar_fail(reply, "UNSAFE_RECEIVE_PARENT",
         "Default receive needs a canonical owner-controlled ancestor, private existing datadir and safe missing components.");
@@ -219,7 +268,9 @@ bool app_receive_profile_validate(const char *datadir, char *anchor, size_t anch
     struct zcl_command_reply *reply)
 {
     char parent[AR_PATH];
-    if (!reply || !datadir || datadir[0] != '/' || strlen(datadir) >= AR_PATH || !anchor)
+    if (anchor && anchor_cap) anchor[0] = 0;
+    if (!reply || !datadir || strlen(datadir) >= AR_PATH ||
+        !app_receive_absolute_path(datadir, true) || !anchor)
         return reply ? ar_fail(reply, "BAD_INPUT", "An absolute bounded app profile is required.") : false;
     struct receive_work *w = zcl_calloc(1, sizeof(*w), "receive-profile");
     if (!w) return ar_fail(reply, "OUT_OF_MEMORY", "Cannot validate the app profile.");
@@ -265,12 +316,50 @@ static bool ar_pick_destination(const struct zcl_command_request *request,
     if (ok) ok = ar_pick_verified(w, &verified.data, reply);
     json_free(&in); zcl_command_reply_free(&verified); return ok;
 }
+#if defined(_WIN32)
+static bool ar_windows_container(const char *path, char parent[AR_PATH])
+{
+    parent[0] = 0;
+    if (!path || strlen(path) >= AR_PATH) return false;
+    char spelling[AR_PATH];
+    memcpy(spelling, path, strlen(path) + 1);
+    ar_anchor_spelling(spelling);
+    return ar_trim_parent(spelling) && ar_parent_anchor(spelling, parent);
+}
+static bool ar_windows_share(const struct receive_work *w, struct zcl_command_reply *reply)
+{
+    char parent[AR_PATH];
+    const char *file = zcl_package_copy_str(&w->receiver_args, "file");
+    return (ar_windows_container(file, parent) &&
+        platform_file_shape_read(file) == PLATFORM_FILE_SHAPE_REGULAR) ||
+        ar_fail(reply, "BUNDLE_UNREADABLE", "Choose a regular share file under a real Windows directory.");
+}
+static bool ar_windows_pin_parents(struct receive_work *w, struct zcl_command_reply *reply)
+{
+    char data_parent[AR_PATH], copy_parent[AR_PATH];
+    bool ok = ar_parent_anchor(w->datadir, data_parent) &&
+        ar_windows_container(w->destination, copy_parent) &&
+        platform_directory_path_pin_parent(data_parent, &w->datadir_pin) &&
+        platform_directory_path_pin_parent(copy_parent, &w->destination_pin) &&
+        platform_file_shape_read(w->destination) == PLATFORM_FILE_SHAPE_MISSING;
+    return ok || ar_fail(reply, "UNSAFE_RECEIVE_PARENT",
+        "Windows receive needs real owner-controlled parents and an absent destination.");
+}
+#endif
 static bool ar_paths(const struct zcl_command_request *request,
     struct receive_work *w, struct zcl_command_reply *reply)
 {
     if (!ar_datadir(w, reply)) return false;
+#if defined(_WIN32)
+    if (!ar_windows_share(w, reply)) return false;
+    if (w->default_destination &&
+        (!ar_default_parent(w, false, reply) || !ar_pick_destination(request, w, reply)))
+        return false;
+    return ar_windows_pin_parents(w, reply);
+#else
     if (!w->default_destination) return true;
     return ar_default_parent(w, false, reply) && ar_pick_destination(request, w, reply);
+#endif
 }
 static bool ar_call(const struct zcl_command_request *request,
     struct receive_work *w, struct zcl_command_reply *out)
@@ -325,12 +414,15 @@ static bool ar_receipt_common(struct json_value *out, const struct json_value *p
  * the budget check separately mirrors the producer's bounded next instruction. */
 static bool ar_receipt_commit_fields(struct json_value *out, const struct receive_work *w, bool conservative_next)
 {
-    char version[65], trust[AR_PATH], next[512];
+    enum { NEXT_CAP = 512 };
+    char version[65], trust[AR_PATH];
+    char next[sizeof(w->destination) + sizeof(w->publisher) + sizeof(w->package) + 128u];
     memset(version, 'f', 64); version[64] = 0;
-    if (conservative_next) { memset(next, 1, sizeof(next) - 1); next[sizeof(next) - 1] = 0; }
+    if (conservative_next) memset(next, 1, NEXT_CAP - 1);
     else (void)snprintf(next, sizeof(next),
         "the copy in %s is yours to build and open; this confirmation covers only publisher %s and root %s",
         w->destination, w->publisher, w->package);
+    next[NEXT_CAP - 1] = 0;
     int n = snprintf(trust, sizeof(trust), "%s/%s/%s.%s.trust", w->datadir,
         ZCL_PACKAGE_RECEIVE_TRUST_DIR, version, w->release);
     if (n <= 0 || (size_t)n >= sizeof(trust)) return false;
@@ -421,6 +513,7 @@ static bool ar_model(struct receive_work *w, char *why, size_t cap)
         app_confirm_field(m, "Trust: ", "Check the publisher and package root with the sender before confirming.");
     return ok && app_confirm_prepare(&w->view, why, cap);
 }
+#if !defined(_WIN32)
 static bool ar_result_matches(const struct receive_work *w, const struct json_value *data)
 {
     const char *release = zcl_package_copy_str(data, "release_id");
@@ -433,9 +526,10 @@ static bool ar_result_matches(const struct receive_work *w, const struct json_va
         !strcmp(release, w->release) && !strcmp(package, w->package) &&
         !strcmp(publisher, w->publisher) && !strcmp(destination, w->destination) && ar_root(version, 32);
 }
+#endif
 /* Revalidate before creating default parents, but never change the approved
  * path or plan. The native commit independently rechecks its existing guards. */
-static bool ar_default_recheck(const struct zcl_command_request *request,
+static bool ar_recheck(const struct zcl_command_request *request,
     struct receive_work *w, struct zcl_command_reply *reply)
 {
     if (platform_file_shape_read(w->destination) != PLATFORM_FILE_SHAPE_MISSING)
@@ -450,12 +544,21 @@ static bool ar_default_recheck(const struct zcl_command_request *request,
     else if (!id || strcmp(id, w->plan))
         ok = ar_fail(reply, "PLAN_MISMATCH", "The approved receive plan changed; review again.");
     zcl_command_reply_free(&plan);
-    return ok && ar_default_parent(w, true, reply);
+    return ok;
 }
 static void ar_commit(const struct zcl_command_request *request,
     struct receive_work *w, struct zcl_command_reply *reply)
 {
-    if (w->default_destination && !ar_default_recheck(request, w, reply)) {
+#if defined(_WIN32)
+    /* Native package checkout and ZVCS fork recording both refuse on Windows.
+     * Stop before bootstrapping directories or publishing into the store. */
+    if (ar_windows_share(w, reply) && ar_recheck(request, w, reply))
+        (void)ar_fail(reply, "RECEIVE_COMMIT_UNSUPPORTED",
+            "Windows package checkout and fork recording are unavailable. Use a supported platform to keep this copy.");
+    return;
+#else
+    if (w->default_destination &&
+        (!ar_recheck(request, w, reply) || !ar_default_parent(w, true, reply))) {
         reply->error.mutated |= w->parents_may_have_changed;
         return;
     }
@@ -483,7 +586,36 @@ static void ar_commit(const struct zcl_command_request *request,
     }
     reply->error.mutated |= w->parents_may_have_changed;
     zcl_command_reply_free(&result);
+#endif
 }
+#if defined(ZCL_TESTING) && defined(_WIN32)
+void zcl_test_app_receive_default_commit(const char *file, const char *datadir,
+    const char *destination, const char *plan_id, struct zcl_command_reply *reply)
+{
+    struct receive_work *w = zcl_reply_alloc(reply, sizeof(*w), "app-receive-commit-test");
+    if (!w || strlen(datadir) >= sizeof(w->datadir) ||
+        strlen(destination) >= sizeof(w->destination) || strlen(plan_id) >= sizeof(w->plan)) {
+        (void)ar_fail(reply, "RECEIVE_TEST_SETUP_FAILED", "Cannot stage the approved receive fixture.");
+        return;
+    }
+    w->default_destination = true;
+    memcpy(w->datadir, datadir, strlen(datadir) + 1);
+    memcpy(w->destination, destination, strlen(destination) + 1);
+    memcpy(w->plan, plan_id, strlen(plan_id) + 1);
+    json_init(&w->receiver_args);
+    json_set_object(&w->receiver_args);
+    struct zcl_command_request request = {.input = &w->receiver_args};
+    if (!json_push_kv_str(&w->receiver_args, "file", file) ||
+        !json_push_kv_str(&w->receiver_args, "datadir", datadir) ||
+        !json_push_kv_str(&w->receiver_args, "destination", destination))
+        (void)ar_fail(reply, "RECEIVE_TEST_SETUP_FAILED", "Cannot retain the approved receive fixture.");
+    else if (ar_windows_pin_parents(w, reply))
+        ar_commit(&request, w, reply);
+    platform_directory_path_pin_close(&w->destination_pin);
+    platform_directory_path_pin_close(&w->datadir_pin);
+    json_free(&w->receiver_args);
+}
+#endif
 static const struct app_commit_progress_labels ar_progress_labels = {
     .name = "receive-copy", .request_id = "receive-copy", .title = "Receiving your copy",
     .summary = "Saving your approved received copy. Closing waits for completion; it does not undo saved changes.",
@@ -598,6 +730,10 @@ static void ar_run(const struct zcl_command_request *request, struct zcl_command
             ar_fail(reply, "OUT_OF_MEMORY", "Cannot describe cancellation; nothing was kept.");
     }
     app_confirm_free(&w->view);
+#if defined(_WIN32)
+    platform_directory_path_pin_close(&w->destination_pin);
+    platform_directory_path_pin_close(&w->datadir_pin);
+#endif
     json_free(&w->receiver_args);
     free(w);
 }

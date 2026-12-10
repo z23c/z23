@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: Keep received-app build, preview and Keep decisions in native windows. */
 #include "command/native_app_receive_flow.h"
+#include "command/native_app_receive_path.h"
 #include "command/native_app_commit_progress.h"
 #include "command/native_app_receive_job.h"
 #include "command/native_app_receive_preview.h"
@@ -601,6 +602,9 @@ static const char *arf_notice_location(struct receive_flow *f, struct app_confir
     const char *path = zcl_package_copy_str(&f->reply->data,
         f->adopted ? "copy" : "destination");
     if (!path) return NULL;
+#if defined(_WIN32)
+    if (!app_receive_absolute_path(path, false)) return NULL;
+#endif
     uint32_t start = view->model.item_count;
     if (!app_confirm_path(&view->model, "Copy location: ", path)) {
         view->model.item_count = start;
@@ -608,7 +612,7 @@ static const char *arf_notice_location(struct receive_flow *f, struct app_confir
     }
 #if defined(__APPLE__) || defined(__linux__)
     size_t n = strnlen(path, 4097u);
-    if (n > 1 && n < 4097u && path[0] == '/' && path[n - 1] != '/') return path;
+    if (n > 1 && n < 4097u && app_receive_absolute_path(path, false) && path[n - 1] != '/') return path;
 #endif
     return NULL;
 }

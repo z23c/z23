@@ -13,6 +13,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	app_launch_process \
 	app_launch_registry \
 	appb_bundle \
+	app_receive \
 	fleet_bundle \
 	fleet_job_rpc \
 	block_swarm_scale \
@@ -287,6 +288,29 @@ ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN := \
 	platform/modules/platform/src/directory_path_pin.c \
 	platform/modules/platform/src/directory_transaction.c \
 	platform/modules/platform/src/directory_transaction_bootstrap.c
+ZCL_WINDOWS_ACCEPTANCE_app_receive_SOURCES := \
+	platform/modules/platform/tests/app_receive_windows_acceptance.c \
+	tools/command/native_app_receive_command.c \
+	tools/command/native_app_confirm.c \
+	tools/command/native_zcode_package_fork_command.c \
+	engine/modules/kernel/src/command_registry.c \
+	engine/modules/kernel/src/command_registry_path.c \
+	platform/modules/json/src/json.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/file_metadata.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/base/src/frame.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_app_receive_FLAGS := \
+	-Itools -DZCL_TESTING -flto -fwhole-program -ffunction-sections -fdata-sections
+ZCL_WINDOWS_ACCEPTANCE_app_receive_LIBDEPS := \
+	tools/command/native_app_receive_command.h \
+	tools/command/native_app_receive_path.h
+ZCL_WINDOWS_ACCEPTANCE_app_receive_LIBS := -Wl,--gc-sections -ladvapi32
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
 	engine/entry/main_cli_dispatch.c \

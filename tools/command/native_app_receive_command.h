@@ -29,7 +29,11 @@ void zcl_test_app_receive_expected(const struct zcl_command_request *request,
 void zcl_test_app_receive_expected_worker(const struct zcl_command_request *request,
     struct zcl_command_reply *reply, const struct app_receive_identity *expected,
     app_confirm_presenter presenter, void *context, const char *worker_path);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+/* Exercise the native boundary with an already approved default destination. */
+void zcl_test_app_receive_default_commit(const char *file, const char *datadir,
+    const char *destination, const char *plan_id, struct zcl_command_reply *reply);
+#else
 /* Per-invocation lifecycle fixture; no public authorization bypass. */
 bool zcl_test_app_receive_progress(const struct zcl_command_request *,
     struct zcl_command_reply *, app_confirm_presenter, void *,
