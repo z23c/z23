@@ -287,13 +287,15 @@ struct app_launch_record {
     bool confined_proof;
 };
 
-/* Validated, written to a private sibling, fsynced, renamed over
- * <state_dir>/<id>.pid and the directory fsynced. */
+/* Validated, flushed to a private sibling, and published atomically over
+ * <state_dir>/<id>.pid. */
 bool app_launch_record_save(const char *state_dir,
                             const struct app_launch_record *rec);
 /* False when absent or malformed. */
 bool app_launch_record_load(const char *state_dir, const char *id,
                             struct app_launch_record *rec);
+/* Remove the record. An absent record is already removed. */
+bool app_launch_record_remove(const char *state_dir, const char *id);
 /* Create state_dir (and parents) owner-private; false with errno. */
 bool app_launch_state_dir_ready(const char *state_dir);
 

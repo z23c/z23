@@ -8,6 +8,7 @@ ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB := -l:libwinpthread.a
 
 ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
+	app_launch_record \
 	appb_bundle \
 	fleet_bundle \
 	block_swarm_scale \
@@ -100,6 +101,26 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	workpool \
 	z23wallet_headless \
 	zcode_benchmark_executor_refusal
+
+ZCL_WINDOWS_ACCEPTANCE_app_launch_record_SOURCES := \
+	platform/modules/platform/tests/app_launch_record_windows_acceptance.c \
+	tools/command/native_app_launch_record.c \
+	engine/models/src/ar_after_commit.c \
+	engine/modules/event/src/event.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_app_launch_record_FLAGS := \
+	-Itools -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_app_launch_record_LIBS := \
+	-Wl,--gc-sections -Wl,--exclude-all-symbols -ladvapi32 \
+	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 ZCL_WINDOWS_ACCEPTANCE_block_swarm_scale_SOURCES := \
 	tests/harness/src/block_swarm_scale_windows_acceptance.c \
