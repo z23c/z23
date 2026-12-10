@@ -1,10 +1,16 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: explicit agent tick clock and observational cosmetic samples. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "sky_combat/game_runtime.h"
 #include <raylib.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 static bool sky_runtime_agent;
 static bool sky_runtime_fixed_seed;
@@ -133,4 +139,16 @@ void sky_game_runtime_fix_step(void)
     sky_runtime_fixed_seed = true;
     sky_runtime_stepped = true;
     sky_game_runtime_reseed();
+}
+
+void sky_game_runtime_bound_sw_threads(void)
+{
+#if defined(__linux__)
+    struct rlimit as_lim;
+    if (getrlimit(RLIMIT_AS, &as_lim) == 0 &&
+        as_lim.rlim_cur != RLIM_INFINITY &&
+        as_lim.rlim_cur <= (rlim_t)(UINT64_C(8) << 30)) {
+        (void)setenv("LP_NUM_THREADS", "4", 0);
+    }
+#endif
 }

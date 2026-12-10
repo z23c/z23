@@ -757,8 +757,8 @@ static bool game_capture_save(const char *path, const struct sky_agent_capture *
 
 static bool open_game_window(bool agent, unsigned qa_frames, bool render_120)
 {
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT |
-                   (render_120 ? 0 : FLAG_VSYNC_HINT));
+    sky_game_runtime_bound_sw_threads();
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (render_120 ? 0 : FLAG_VSYNC_HINT));
     InitWindow((agent || qa_frames) ? 960 : SCREEN_WIDTH,
                (agent || qa_frames) ? 540 : SCREEN_HEIGHT,
                "Sky Combat - Multiplayer Ultimate");
