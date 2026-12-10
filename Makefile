@@ -13372,7 +13372,17 @@ $(TEST_REL_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: TE
 endif
 $(NODE_C23_OBJ_DIR)/platform/modules/util/src/clientversion.o: NODE_C23_OBJECT_CFLAGS += $(BUILD_IDENTITY_CPPFLAGS)
 $(NODE_C23_OBJ_DIR)/platform/modules/util/src/clientversion.o: $(BUILD_IDENTITY_STAMP)
-$(NODE_C23_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(BUILD_FAST_EPOCH_OBJECT_PREREQ) | $(OBJECT_GEN_HEADERS) $(NODE_C23_LEASE)
+# The proof's test-needs build can recreate cc-cache after proof-lint-prebuild.
+# If the freshly derived node compiler ID already hashes the native publisher,
+# a byte-identical rebuild must only ensure availability, not stale every TU.
+# Keep the mtime prerequisite for other publishers and caller-supplied IDs.
+NODE_C23_PUBLISHER_PREREQ = $(BUILD_FAST_EPOCH_OBJECT_PREREQ)
+ifeq ($(ZCL_OBJECT_BACKEND):$(origin BUILD_COMPILER_ID):$(firstword $(CC)),native:file:$(abspath $(ZCC_BIN)))
+ifneq ($(filter node-c23,$(ZCL_EPOCH_PROFILES)),)
+NODE_C23_PUBLISHER_PREREQ =
+endif
+endif
+$(NODE_C23_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(NODE_C23_PUBLISHER_PREREQ) | $(OBJECT_GEN_HEADERS) $(NODE_C23_LEASE) $(BUILD_FAST_EPOCH_OBJECT_PREREQ)
 	@$(BUILD_FAST_EPOCH_OBJECT_COMMAND) dep "$@" "$<" \
 	  "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" \
 	  "$(NODE_C23_COMPILE_EPOCH)" "$(BUILD_COMPILER_ID)" "$(NODE_C23_SESSION)" -- \
