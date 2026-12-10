@@ -180,7 +180,6 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
     hero(t, m);
     quick_actions(t, m);
     if (zw_faucet_visible(m)) zw_faucet_button(t, m);
-    if (zw_backup_reminder(m)) zw_backup_reminder_build(t, m);
     if (known(m) && m->wallet.publicf > 10) {
         zw_box_inset(t, "h_fixit", GUI_COL, GS_CARD_AMBER, 12, 8);
         zw_text_bind_wrap(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
@@ -191,6 +190,7 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
         }
         gui_end(t);
     }
+    if (zw_backup_reminder(m)) zw_backup_reminder_build(t, m);
     if (m->bal && m->bal->any_unconfirmed)
         gui_text(t, "h_unconfirmed", GS_WARN_TEXT, "Some transactions are not yet confirmed");
     gui_spacer(t, 1);

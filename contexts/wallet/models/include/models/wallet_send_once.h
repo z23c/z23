@@ -64,5 +64,9 @@ int db_wallet_send_once_count(struct node_db *ndb);
 bool db_wallet_send_once_prune(struct node_db *ndb, int64_t now);
 /* The connection's PRAGMA synchronous level (0 OFF, 1 NORMAL, 2 FULL), -1 on error. */
 int db_wallet_send_once_sync_level(struct node_db *ndb);
+/* True when node.db is in autocommit mode (no explicit transaction open). */
+bool db_wallet_send_once_autocommit(struct node_db *ndb);
+/* True when the last node.db SQLite rc was transient BUSY or LOCKED. */
+bool db_wallet_send_once_last_busy(struct node_db *ndb);
 
 #endif

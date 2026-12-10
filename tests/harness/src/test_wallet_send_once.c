@@ -44,6 +44,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include "platform/time_compat.h"
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <sys/wait.h>
@@ -1651,6 +1652,60 @@ static int case_built_row_has_own_transaction(void)
 
 /* The real z_sendmany behind the real dispatch, with a wallet that cannot
  * send: it refuses before building, so the key is released. */
+struct busy_lock_arg {
+    sqlite3 *db;
+    atomic_int locked;
+};
+
+static void *hold_external_writer(void *p)
+{
+    struct busy_lock_arg *a = p;
+    if (sqlite3_exec(a->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
+        atomic_store(&a->locked, 1);
+        platform_sleep_ms(180);
+        (void)sqlite3_exec(a->db, "COMMIT", NULL, NULL, NULL);
+    } else {
+        atomic_store(&a->locked, -1);
+    }
+    return NULL;
+}
+
+/* Another connection briefly holds a SQLite write lock (e.g. detached
+ * evidence write on Windows): wso_apply_durable retries on transient
+ * SQLITE_BUSY and commits durably without refusing the send. */
+static int case_durable_busy_retry(void)
+{
+    int failures = 0;
+    struct fixture fx;
+    reset_counters();
+    if (!fx_open(&fx, "busyretry", true))
+        return 1;
+    char dbpath[340];
+    (void)snprintf(dbpath, sizeof(dbpath), "%s/node.db", fx.dir);
+    sqlite3 *other = NULL;
+    bool opened = sqlite3_open(dbpath, &other) == SQLITE_OK && other != NULL;
+    if (opened) sqlite3_busy_timeout(fx.ndb.db, 0);
+    struct busy_lock_arg a = { .db = other };
+    atomic_init(&a.locked, 0);
+    pthread_t th;
+    bool spawned = opened && pthread_create(&th, NULL, hold_external_writer, &a) == 0;
+    while (spawned && atomic_load(&a.locked) == 0)
+        platform_sleep_ms(5);
+    struct zcl_command_reply r;
+    memset(&r, 0, sizeof(r));
+    if (spawned && atomic_load(&a.locked) == 1)
+        plan_then_commit("0.1", WSO_MEMO, WSO_KEY, &r);
+    if (spawned) pthread_join(th, NULL);
+    if (other) sqlite3_close(other);
+    WSO_CHECK("transient external SQLITE_BUSY lock retries and commits durably",
+              spawned && atomic_load(&a.locked) == 1 &&
+              replied_committed(&r, false, 0xA1) &&
+              db_wallet_send_once_sync_level(&fx.ndb) == 1);
+    zcl_command_reply_free(&r);
+    fx_close(&fx, true);
+    return failures;
+}
+
 static int case_real_zsendmany(void)
 {
     int failures = 0;
@@ -1749,6 +1804,7 @@ int test_wallet_send_once(void)
     failures += case_real_wallet_full();
     failures += case_built_row_is_synced();
     failures += case_built_row_has_own_transaction();
+    failures += case_durable_busy_retry();
     failures += case_hooks_outside_keyed_send();
     failures += case_real_zsendmany();
     failures += case_txid_not_logged();

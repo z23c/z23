@@ -716,7 +716,7 @@ static bool iw_admit_and_mark_spent(struct wallet_rpc_context *ctx,
     wtx->from_me = true;
     wtx->used = true;
     if (ctx->wallet_db) {
-        struct zcl_result fr = wallet_sqlite_flush_r(ctx->wallet_db, ctx->wallet);
+        struct zcl_result fr = wallet_flush_from_context(ctx);
         if (!fr.ok) {
             transaction_free(&wtx->tx);
             json_set_str(result, "Cannot persist wallet before broadcast — send aborted");
@@ -732,8 +732,7 @@ static bool iw_admit_and_mark_spent(struct wallet_rpc_context *ctx,
     memcpy(txid, wtx->tx.hash.data, 32u);
     bool ok = z_sendmany_admit_relay(ctx, wtx, result);
     if (ok) {
-        for (size_t i = 0u; i < n_spent_nfs; ++i)
-            (void)db_ironwood_note_mark_spent(ctx->node_db, spent_nfs[i], txid);
+        wallet_ironwood_mark_spent_from_context(ctx, spent_nfs, n_spent_nfs, txid);
     }
     return ok;
 }

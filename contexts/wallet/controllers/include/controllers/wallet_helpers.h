@@ -129,6 +129,11 @@ struct zcl_result wallet_reaccept_from_context(
  * open reducer batch is committed first, so wallet_sqlite never starts a
  * nested transaction on the shared SQLite handle. A missing wallet DB is a
  * deliberate in-memory configuration and returns ZCL_OK. */
+/* Mark spent Ironwood note nullifiers on the node.db write lane when running. */
+void wallet_ironwood_mark_spent_from_context(const struct wallet_rpc_context *ctx,
+                                             const uint8_t (*nfs)[32], size_t count,
+                                             const uint8_t txid[32]);
+
 struct zcl_result wallet_flush_from_context(
     const struct wallet_rpc_context *ctx);
 

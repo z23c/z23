@@ -178,7 +178,7 @@ ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_native_read_bodies
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_rescan_controller.c", CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_rescan_controller_witness.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_scan.c", CAP_FS_READ|CAP_FS_WRITE, "")
-ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_send_once.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_send_once.c", CAP_FS_WRITE|CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_activity.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_shielded_activity_rpc.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/controllers/src/wallet_shielded_controller.c", CAP_FS_WRITE, "zcl_calloc inlines an fprintf(stderr) allocation-failure report; z_listreceivedbyaddress reads SQLite only")

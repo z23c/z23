@@ -35,6 +35,7 @@
 #include "core/utiltime.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
+#include "platform/time_compat.h"
 #include "models/database.h"
 #include "models/wallet_send_once.h"
 #include "primitives/transaction.h"
@@ -50,6 +51,10 @@
 #define WSO_ACTIVE_MAX 64
 #define WSO_PRUNE_EVERY_SEC 3600
 #define WSO_SYNC_FULL 2
+#define WSO_DURABLE_PRAGMA_RETRIES 40
+#define WSO_DURABLE_PRAGMA_WAIT_MS 25
+#define WSO_DURABLE_BEGIN_RETRIES 40
+#define WSO_DURABLE_BEGIN_WAIT_MS 50
 
 struct wso_scope {
     struct node_db *ndb;
@@ -104,6 +109,39 @@ static bool wso_apply(struct node_db *ndb, const struct wso_op *op)
  * writer that opened a transaction on this connection in between makes BEGIN
  * fail, and the write is refused rather than joining a transaction it does not
  * own. The level is read back inside the transaction before the write. */
+/* Retry PRAGMA synchronous changes only while the connection is in autocommit
+ * mode (no explicit foreign transaction open), so brief concurrent read
+ * statements on the shared handle or external busy locks settle cleanly. */
+static bool wso_exec_autocommit(struct node_db *ndb, const char *sql)
+{
+    for (int i = 0; i < WSO_DURABLE_PRAGMA_RETRIES; i++) {
+        if (!db_wallet_send_once_autocommit(ndb))
+            return false; // raw-return-ok:caller_logs_durable_failure
+        if (node_db_exec(ndb, sql))
+            return true;
+        if (!db_wallet_send_once_autocommit(ndb))
+            return false; // raw-return-ok:caller_logs_durable_failure
+        platform_sleep_ms(WSO_DURABLE_PRAGMA_WAIT_MS);
+    }
+    return false; // raw-return-ok:caller_logs_durable_failure
+}
+
+/* Retry BEGIN IMMEDIATE only on transient SQLITE_BUSY/LOCKED while still in
+ * autocommit mode; an explicit foreign transaction on this handle fails at
+ * once rather than being joined. */
+static bool wso_begin_durable(struct node_db *ndb)
+{
+    for (int i = 0; i < WSO_DURABLE_BEGIN_RETRIES; i++) {
+        if (node_db_begin_immediate(ndb))
+            return true;
+        if (!db_wallet_send_once_autocommit(ndb) ||
+            !db_wallet_send_once_last_busy(ndb))
+            return false; // raw-return-ok:caller_logs_durable_failure
+        platform_sleep_ms(WSO_DURABLE_BEGIN_WAIT_MS);
+    }
+    return false; // raw-return-ok:caller_logs_durable_failure
+}
+
 static bool wso_apply_durable(struct node_db *ndb, const struct wso_op *op)
 {
     /* Restore the level found (turbo import runs with OFF), not a constant. */
@@ -112,12 +150,12 @@ static bool wso_apply_durable(struct node_db *ndb, const struct wso_op *op)
         LOG_ERROR(WSO_TAG, "cannot read node.db synchronous level");
         return false;
     }
-    if (!node_db_exec(ndb, "PRAGMA synchronous=FULL")) {
+    if (!wso_exec_autocommit(ndb, "PRAGMA synchronous=FULL")) {
         LOG_ERROR(WSO_TAG, "cannot raise node.db to synchronous=FULL");
         return false;
     }
     bool ok = false;
-    if (!node_db_begin_immediate(ndb)) {
+    if (!wso_begin_durable(ndb)) {
         LOG_ERROR(WSO_TAG, "cannot open a node.db transaction for the record");
     } else {
         ok = db_wallet_send_once_sync_level(ndb) >= WSO_SYNC_FULL &&
@@ -128,9 +166,22 @@ static bool wso_apply_durable(struct node_db *ndb, const struct wso_op *op)
     char restore[40];
     (void)snprintf(restore, sizeof(restore), "PRAGMA synchronous=%d",
                    prev_sync);
-    if (!node_db_exec(ndb, restore))
+    if (!wso_exec_autocommit(ndb, restore))
         LOG_ERROR(WSO_TAG, "cannot restore node.db synchronous level");
     return ok;
+}
+
+static bool wso_apply_retry(struct node_db *ndb, const struct wso_op *op)
+{
+    for (int i = 0; i < WSO_DURABLE_BEGIN_RETRIES; i++) {
+        if (wso_apply(ndb, op))
+            return true;
+        if (!db_wallet_send_once_autocommit(ndb) ||
+            !db_wallet_send_once_last_busy(ndb))
+            return false; // raw-return-ok:caller_logs_durable_failure
+        platform_sleep_ms(WSO_DURABLE_BEGIN_WAIT_MS);
+    }
+    return false; // raw-return-ok:caller_logs_durable_failure
 }
 
 static bool wso_op_run(struct node_db *ndb, void *opaque)
@@ -141,7 +192,7 @@ static bool wso_op_run(struct node_db *ndb, void *opaque)
         LOG_ERROR(WSO_TAG, "pending node.db batch could not be committed");
         return true;
     }
-    op->ok = op->durable ? wso_apply_durable(ndb, op) : wso_apply(ndb, op);
+    op->ok = op->durable ? wso_apply_durable(ndb, op) : wso_apply_retry(ndb, op);
     return true;
 }
 

@@ -155,3 +155,21 @@ int db_wallet_send_once_sync_level(struct node_db *ndb)
 {
     return node_db_synchronous_level(ndb);
 }
+
+bool db_wallet_send_once_autocommit(struct node_db *ndb)
+{
+    return ndb && ndb->open && ndb->db && sqlite3_get_autocommit(ndb->db) != 0;
+}
+
+bool db_wallet_send_once_last_busy(struct node_db *ndb)
+{
+    if (!ndb || !ndb->open || !ndb->db)
+        return false;
+    int rc = sqlite3_errcode(ndb->db) & 0xff;
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED)
+        return true;
+    struct node_db_status st;
+    node_db_get_status(ndb, &st);
+    int base = st.last_sqlite_rc & 0xff;
+    return base == SQLITE_BUSY || base == SQLITE_LOCKED;
+}

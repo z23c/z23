@@ -20,6 +20,7 @@
 #include "script/standard.h"
 #include "validation/main_state.h"
 #include "models/database.h"
+#include "models/ironwood_note.h"
 #include "models/wallet_tx.h"
 #include "jobs/reducer_frontier.h"
 #include "core/serialize.h"
@@ -257,6 +258,41 @@ static struct zcl_result wallet_flush_scope_from_context(
 
     (void)wallet_flush_lane_write(ctx->node_db, &flush);
     return flush.result;
+}
+
+struct iw_mark_spent_lane_ctx {
+    const uint8_t (*nfs)[32];
+    size_t count;
+    const uint8_t *txid;
+};
+
+static bool iw_mark_spent_lane_write(struct node_db *ndb, void *opaque)
+{
+    struct iw_mark_spent_lane_ctx *m = opaque;
+    if (!ndb || !ndb->open)
+        return true;
+    if (ndb->sync_in_batch && !node_db_sync_flush(ndb)) {
+        LOG_WARN("wallet", "ironwood mark_spent: pending node.db batch flush failed");
+        return true;
+    }
+    for (size_t i = 0u; i < m->count; ++i)
+        (void)db_ironwood_note_mark_spent(ndb, m->nfs[i], m->txid);
+    return true;
+}
+
+void wallet_ironwood_mark_spent_from_context(const struct wallet_rpc_context *ctx,
+                                             const uint8_t (*nfs)[32], size_t count,
+                                             const uint8_t txid[32])
+{
+    if (!ctx || !ctx->node_db || !ctx->node_db->open || !nfs || !txid || count == 0u)
+        return;
+    struct iw_mark_spent_lane_ctx m = { .nfs = nfs, .count = count, .txid = txid };
+    struct db_service *dbsvc = app_runtime_db_service();
+    if (dbsvc && db_service_is_started(dbsvc) && db_service_node_db(dbsvc) == ctx->node_db) {
+        (void)db_service_run_write(dbsvc, iw_mark_spent_lane_write, &m);
+        return;
+    }
+    (void)iw_mark_spent_lane_write(ctx->node_db, &m);
 }
 
 struct zcl_result wallet_flush_from_context(
