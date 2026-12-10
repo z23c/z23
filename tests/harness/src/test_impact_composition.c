@@ -2462,6 +2462,45 @@ static int test_ic_render_universal_tiers(void)
     return failures;
 }
 
+static int test_ic_land_path_floors(void)
+{
+    int failures = 0;
+    TEST("impact composition: Ironwood proving key and distcc paths name their owners") {
+        static const struct {
+            const char *path;
+            const char *group;
+        } cases[] = {
+            { "engine/services/src/ironwood_circuit_pk.c", "ironwood_prover_math" },
+            { "engine/composition/include/config/mesh_distcc.h", "mesh_distcc" },
+            { "engine/composition/src/mesh_distcc_ipc_server.c", "mesh_distcc" },
+            { "engine/composition/src/mesh_distcc_ipc_server.c.capabilities.def",
+              "mesh_distcc" },
+            { "engine/composition/src/mesh_distcc_ipc_dispatch.c", "mesh_distcc" },
+            { "tests/harness/src/mesh_distcc_service_cases.c", "mesh_distcc" },
+        };
+        struct zcl_devloop_plan plan;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const char *files[] = { cases[i].path };
+            ASSERT(zcl_devloop_plan_files(files, 1, &plan));
+            ASSERT(ic_group_in(plan.path_groups, plan.path_groups_len,
+                               cases[i].group));
+            ASSERT(ic_group_in(plan.path_groups, plan.path_groups_len,
+                               "make_lint_gates"));
+        }
+
+        const char *unmapped[] = {
+            "tests/harness/src/mesh_distcc_unmapped_fixture_cases.c",
+        };
+        const char *why = NULL;
+        ASSERT(zcl_devloop_plan_files(unmapped, 1, &plan));
+        ASSERT(plan.path_groups_len == 0);
+        ASSERT(!zcl_devloop_plan_proof_admissible(&plan, &why));
+        ASSERT_STR_EQ(why, "unmapped-code-change");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_ic_dimension_applicability_and_exact_execution(void)
 {
     int failures = 0;
@@ -19553,6 +19592,7 @@ static int ic_run_shard_01(void)
     failures += test_ic_every_selection_has_a_reason();
     failures += test_ic_selection_storage();
     failures += test_ic_union_never_loses_a_rule_group();
+    failures += test_ic_land_path_floors();
     failures += test_ic_dimension_applicability_and_exact_execution();
     failures += test_ic_render_exact_tiers();
     failures += test_ic_render_universal_tiers();
