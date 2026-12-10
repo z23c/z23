@@ -18,6 +18,7 @@
  * the loopback test harness ceiling MESH_LOOP_WIRE_MAX (16384). */
 #define MESH_DISTCC_CHUNK_MAX 12288u
 #define MESH_DISTCC_COMPILE_TIMEOUT_MS 60000
+#define MESH_DISTCC_CACHE_MAX_ITEM_BYTES (4u * 1024u * 1024u)
 
 enum mesh_distcc_role {
     MESH_DISTCC_ROLE_SERVER = 0,
@@ -84,11 +85,21 @@ bool mesh_distcc_encode_status_resp(enum vcs_dist_wire_status status,
                                     uint8_t **wire_out,
                                     size_t *wire_len_out);
 
-/* Worker subsystem (mesh_distcc_worker.c). */
+/* Worker subsystem (mesh_distcc_worker.c) and exact-compile cache
+ * (mesh_distcc_cache.c). */
 void mesh_distcc_worker_init(void);
 void mesh_distcc_worker_shutdown(void);
 bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s);
 bool mesh_distcc_worker_wait_idle(uint32_t timeout_ms);
+void mesh_distcc_cache_set_dir(const char *dir);
+bool mesh_distcc_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
+                              size_t *wire_len_out);
+void mesh_distcc_cache_store(const uint8_t key[32], uint8_t *wire,
+                             size_t wire_len);
+void mesh_distcc_cache_clear_ram(void);
+void mesh_distcc_cache_clear_all(void);
+void mesh_distcc_cache_get_stats(uint64_t *hits_out, uint64_t *misses_out,
+                                 uint64_t *bytes_out, uint32_t *entries_out);
 
 /* Stream-drain helper shared by service and client callbacks. */
 void mesh_distcc_flush_outbound(struct mesh_stream *st,

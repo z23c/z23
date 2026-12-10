@@ -31,24 +31,6 @@ static zcl_cond_t g_worker_cv;
 static uint32_t g_inflight = 0;
 
 #if !defined(_WIN32)
-#define MDW_CACHE_MAX_ENTRIES    256u
-#define MDW_CACHE_MAX_BYTES      (64u * 1024u * 1024u)
-#define MDW_CACHE_MAX_ITEM_BYTES (4u * 1024u * 1024u)
-
-struct mdw_cache_slot {
-    bool used;
-    uint8_t key[32];
-    uint8_t *wire;
-    size_t wire_len;
-    uint64_t last_use;
-};
-
-static struct mdw_cache_slot g_cache[MDW_CACHE_MAX_ENTRIES];
-static size_t g_cache_bytes = 0;
-static uint32_t g_cache_entries = 0;
-static uint64_t g_cache_clock = 0;
-static uint64_t g_cache_hits = 0;
-static uint64_t g_cache_misses = 0;
 static uint64_t g_admit_busy = 0;
 #endif
 
@@ -66,25 +48,6 @@ static void mdw_once_init(void)
     zcl_cond_init(&g_worker_cv);
 }
 
-static void mdw_cache_clear_locked(void)
-{
-#if !defined(_WIN32)
-    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
-        free(g_cache[i].wire);
-        g_cache[i].wire = NULL;
-        g_cache[i].wire_len = 0;
-        g_cache[i].used = false;
-        g_cache[i].last_use = 0;
-    }
-    g_cache_bytes = 0;
-    g_cache_entries = 0;
-    g_cache_clock = 0;
-    g_cache_hits = 0;
-    g_cache_misses = 0;
-    g_admit_busy = 0;
-#endif
-}
-
 void mesh_distcc_worker_init(void)
 {
     (void)zcl_once_call(&g_worker_once, mdw_once_init);
@@ -95,14 +58,12 @@ void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out)
     if (!out)
         return;
     memset(out, 0, sizeof(*out));
+    mesh_distcc_cache_get_stats(&out->cache_hits, &out->cache_misses,
+                                &out->cache_bytes, &out->cache_entries);
 #if !defined(_WIN32)
     mesh_distcc_worker_init();
     zcl_mutex_lock(&g_worker_mu);
-    out->cache_hits = g_cache_hits;
-    out->cache_misses = g_cache_misses;
-    out->cache_bytes = (uint64_t)g_cache_bytes;
     out->admit_busy = g_admit_busy;
-    out->cache_entries = g_cache_entries;
     zcl_mutex_unlock(&g_worker_mu);
 #endif
 }
@@ -110,23 +71,7 @@ void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out)
 void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
                                     uint64_t *bytes_out)
 {
-    if (hits_out)
-        *hits_out = 0;
-    if (misses_out)
-        *misses_out = 0;
-    if (bytes_out)
-        *bytes_out = 0;
-#if !defined(_WIN32)
-    mesh_distcc_worker_init();
-    zcl_mutex_lock(&g_worker_mu);
-    if (hits_out)
-        *hits_out = g_cache_hits;
-    if (misses_out)
-        *misses_out = g_cache_misses;
-    if (bytes_out)
-        *bytes_out = (uint64_t)g_cache_bytes;
-    zcl_mutex_unlock(&g_worker_mu);
-#endif
+    mesh_distcc_cache_get_stats(hits_out, misses_out, bytes_out, NULL);
 }
 
 #if !defined(_WIN32)
@@ -371,110 +316,6 @@ static bool mdw_compute_cache_key(const struct vcs_dist_wire_req *req,
     return vcs_dist_compile_cache_key(&ck, out_key);
 }
 
-static bool mdw_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
-                             size_t *wire_len_out)
-{
-    *wire_out = NULL;
-    *wire_len_out = 0;
-    zcl_mutex_lock(&g_worker_mu);
-    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
-        if (!g_cache[i].used || memcmp(g_cache[i].key, key, 32u) != 0)
-            continue;
-        uint8_t *copy = zcl_malloc(g_cache[i].wire_len,
-                                   "mesh_distcc_cache_hit");
-        if (!copy) {
-            zcl_mutex_unlock(&g_worker_mu);
-            return false;
-        }
-        memcpy(copy, g_cache[i].wire, g_cache[i].wire_len);
-        g_cache[i].last_use = ++g_cache_clock;
-        g_cache_hits++;
-        *wire_out = copy;
-        *wire_len_out = g_cache[i].wire_len;
-        zcl_mutex_unlock(&g_worker_mu);
-        return true;
-    }
-    g_cache_misses++;
-    zcl_mutex_unlock(&g_worker_mu);
-    return false;
-}
-
-static size_t mdw_cache_pick_victim_locked(void)
-{
-    size_t victim = 0;
-    bool have = false;
-    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
-        if (!g_cache[i].used)
-            continue;
-        if (!have || g_cache[i].last_use < g_cache[victim].last_use) {
-            victim = i;
-            have = true;
-        }
-    }
-    return victim;
-}
-
-static size_t mdw_cache_evict_one_locked(void)
-{
-    size_t v = mdw_cache_pick_victim_locked();
-    if (!g_cache[v].used)
-        return v;
-    if (g_cache_bytes >= g_cache[v].wire_len)
-        g_cache_bytes -= g_cache[v].wire_len;
-    else
-        g_cache_bytes = 0;
-    free(g_cache[v].wire);
-    g_cache[v].wire = NULL;
-    g_cache[v].wire_len = 0;
-    g_cache[v].used = false;
-    g_cache[v].last_use = 0;
-    if (g_cache_entries > 0)
-        g_cache_entries--;
-    return v;
-}
-
-/* Takes ownership of wire on store; frees wire if skipped or already cached. */
-static void mdw_cache_store(const uint8_t key[32], uint8_t *wire,
-                            size_t wire_len)
-{
-    if (!wire || wire_len == 0 || wire_len > MDW_CACHE_MAX_ITEM_BYTES) {
-        free(wire);
-        return;
-    }
-    zcl_mutex_lock(&g_worker_mu);
-    size_t empty = MDW_CACHE_MAX_ENTRIES;
-    for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
-        if (g_cache[i].used && memcmp(g_cache[i].key, key, 32u) == 0) {
-            g_cache[i].last_use = ++g_cache_clock;
-            zcl_mutex_unlock(&g_worker_mu);
-            free(wire);
-            return;
-        }
-        if (!g_cache[i].used && empty == MDW_CACHE_MAX_ENTRIES)
-            empty = i;
-    }
-    while (g_cache_bytes + wire_len > MDW_CACHE_MAX_BYTES && g_cache_bytes > 0)
-        (void)mdw_cache_evict_one_locked();
-    if (empty == MDW_CACHE_MAX_ENTRIES) {
-        for (size_t i = 0; i < MDW_CACHE_MAX_ENTRIES; i++) {
-            if (!g_cache[i].used) {
-                empty = i;
-                break;
-            }
-        }
-    }
-    if (empty == MDW_CACHE_MAX_ENTRIES)
-        empty = mdw_cache_evict_one_locked();
-    g_cache[empty].used = true;
-    memcpy(g_cache[empty].key, key, 32u);
-    g_cache[empty].wire = wire;
-    g_cache[empty].wire_len = wire_len;
-    g_cache[empty].last_use = ++g_cache_clock;
-    g_cache_bytes += wire_len;
-    g_cache_entries++;
-    zcl_mutex_unlock(&g_worker_mu);
-}
-
 static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
                                   const char *diag, uint64_t elapsed_ms,
                                   bool have_key, const uint8_t cache_key[32],
@@ -491,12 +332,12 @@ static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
         ok = mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
                                 elapsed_ms, mask, wire_out, wire_len_out);
         if (ok && have_key && mask != 0 &&
-            *wire_len_out <= MDW_CACHE_MAX_ITEM_BYTES) {
+            *wire_len_out <= MESH_DISTCC_CACHE_MAX_ITEM_BYTES) {
             uint8_t *cw = NULL;
             size_t clen = 0;
             if (mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
                                    0u, mask, &cw, &clen))
-                mdw_cache_store(cache_key, cw, clen);
+                mesh_distcc_cache_store(cache_key, cw, clen);
         }
     } else {
         ok = mesh_distcc_encode_status_resp(
@@ -511,10 +352,29 @@ static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
 
 #define MDW_ADMIT_EST_MEM_BYTES     (INT64_C(256) << 20)
 #define MDW_ADMIT_RESERVE_MEM_BYTES (INT64_C(512) << 20)
+#define MDW_ADMIT_YIELD_PROBE_SLOTS 4u
+
+/* Yield remote DISTCC_TU slots when local builds or proof lanes are active on
+ * this host so local and remote work never oversubscribe CPU/RAM. */
+static uint32_t mdw_effective_admit_slots(const char *admit_dir,
+                                          uint32_t max_slots)
+{
+    struct platform_host_admit_snapshot snap;
+    if (!platform_host_admit_snapshot(admit_dir, MDW_ADMIT_YIELD_PROBE_SLOTS,
+                                      &snap))
+        return max_slots;
+    uint32_t local_busy = snap.active_slots[PLATFORM_HOST_ADMIT_LOCAL_BUILD] +
+                          snap.active_slots[PLATFORM_HOST_ADMIT_PROOF];
+    if (local_busy == 0)
+        return max_slots;
+    if (snap.effective_cpus <= 12u || local_busy >= 2u)
+        return 0;
+    return max_slots > 2u ? 2u : max_slots;
+}
 
 /* Acquire one non-blocking PLATFORM_HOST_ADMIT_DISTCC_TU slot before spawning
  * a confined compiler. Returns false when unified host compute admission is
- * saturated or memory-constrained so the caller replies HOST_BUSY immediately. */
+ * saturated, yielding to local work, or memory-constrained. */
 static bool mdw_try_acquire_host_slot(struct platform_host_admit_lease *lease)
 {
     platform_host_admit_lease_init(lease);
@@ -538,9 +398,12 @@ static bool mdw_try_acquire_host_slot(struct platform_host_admit_lease *lease)
          * the in-process g_inflight < MESH_DISTCC_MAX_INFLIGHT cap. */
         return true;
     }
+    uint32_t eff = mdw_effective_admit_slots(admit_dir, max_slots);
+    if (eff == 0)
+        return false;
     return platform_host_admit_try_acquire(admit_dir,
                                            PLATFORM_HOST_ADMIT_DISTCC_TU,
-                                           max_slots,
+                                           eff,
                                            MDW_ADMIT_EST_MEM_BYTES,
                                            MDW_ADMIT_RESERVE_MEM_BYTES,
                                            false, lease);
@@ -604,7 +467,7 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
                                               11u, wire_out, wire_len_out);
     uint8_t cache_key[32];
     bool have_key = mdw_compute_cache_key(req, cache_key);
-    if (have_key && mdw_cache_lookup(cache_key, wire_out, wire_len_out))
+    if (have_key && mesh_distcc_cache_lookup(cache_key, wire_out, wire_len_out))
         return true;
     char verifier[4096];
     if (!mdw_find_verifier(verifier))
@@ -758,8 +621,11 @@ void mesh_distcc_worker_shutdown(void)
 {
     (void)mesh_distcc_worker_wait_idle(5000u);
     mesh_distcc_worker_init();
+    mesh_distcc_cache_clear_all();
     zcl_mutex_lock(&g_worker_mu);
-    mdw_cache_clear_locked();
+#if !defined(_WIN32)
+    g_admit_busy = 0;
+#endif
 #if defined(ZCL_TESTING) && !defined(_WIN32)
     g_admit_dir_override[0] = '\0';
     g_admit_max_slots_override = 0;
@@ -771,13 +637,26 @@ void mesh_distcc_worker_shutdown(void)
 void mesh_distcc_test_set_verifier_path(const char *path)
 {
     mesh_distcc_worker_init();
+    mesh_distcc_cache_clear_all();
     zcl_mutex_lock(&g_worker_mu);
     if (path)
         snprintf(g_verifier_override, sizeof(g_verifier_override), "%s", path);
     else
         g_verifier_override[0] = '\0';
-    mdw_cache_clear_locked();
+#if !defined(_WIN32)
+    g_admit_busy = 0;
+#endif
     zcl_mutex_unlock(&g_worker_mu);
+}
+
+void mesh_distcc_test_set_cache_dir(const char *dir)
+{
+    mesh_distcc_cache_set_dir(dir);
+}
+
+void mesh_distcc_test_clear_ram_cache(void)
+{
+    mesh_distcc_cache_clear_ram();
 }
 
 void mesh_distcc_test_set_admit_policy(const char *admit_dir,

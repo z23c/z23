@@ -28,6 +28,7 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -685,6 +686,163 @@ _test_next:
     return failures;
 }
 
+#if !defined(_WIN32)
+static bool distcc_corrupt_first_resp(const char *cache_dir)
+{
+    DIR *dp = opendir(cache_dir);
+    if (!dp)
+        return false;
+    bool flipped = false;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t n = strlen(de->d_name);
+        if (n == 69u && strcmp(de->d_name + 64u, ".resp") == 0) {
+            char path[512];
+            int pn = snprintf(path, sizeof(path), "%s/%s", cache_dir, de->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(path)) {
+                int fd = open(path, O_RDWR);
+                if (fd >= 0) {
+                    uint8_t b = 0;
+                    if (pread(fd, &b, 1u, 16) == 1) {
+                        b ^= 0xffu;
+                        flipped = (pwrite(fd, &b, 1u, 16) == 1);
+                    }
+                    (void)close(fd);
+                }
+            }
+            break;
+        }
+    }
+    (void)closedir(dp);
+    return flipped;
+}
+#endif
+
+static int distcc_test_disk_cache_and_yield(struct distcc_loop_env *e,
+                                            const char *dir)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    struct platform_host_admit_lease lb1, lb2;
+    platform_host_admit_lease_init(&lb1);
+    platform_host_admit_lease_init(&lb2);
+    uint8_t *rbuf = NULL, *orig_obj = NULL;
+    TEST("mesh_distcc worker: disk cache survives RAM clear, rejects tampered disk entry, and yields to local builds") {
+        mesh_stream_test_reset();
+        uint8_t fp[32];
+        ASSERT(mesh_distcc_local_toolchain_fp(fp));
+        char cache_dir[320], admit_dir[320];
+        snprintf(cache_dir, sizeof(cache_dir), "%s/disk_cache", dir);
+        snprintf(admit_dir, sizeof(admit_dir), "%s/admit_yield", dir);
+        mesh_distcc_test_set_cache_dir(cache_dir);
+        mesh_distcc_test_set_admit_policy(admit_dir, 4u);
+
+        static const char k_fl[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+        static const char k_tu_a[] = "int z23_disk_persist(void){return 77;}\n";
+        static const char k_tu_b[] = "int z23_yield_miss(void){return 88;}\n";
+        struct vcs_dist_wire_req req;
+        memset(&req, 0, sizeof(req));
+        req.version = VCS_DIST_WIRE_VERSION;
+        memcpy(req.toolchain_fp, fp, 32);
+        req.flags_len = (uint32_t)strlen(k_fl);
+        req.flags_bytes = (const uint8_t *)k_fl;
+        req.preproc_len = (uint32_t)strlen(k_tu_a);
+        req.preproc_bytes = (const uint8_t *)k_tu_a;
+
+        uint8_t wire_a[512];
+        size_t wlen_a = 0, rlen = 0, orig_len = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire_a, sizeof(wire_a), &wlen_a));
+
+        /* 1. Cold compile populates both RAM and owner-private disk cache. */
+        ASSERT(distcc_send_wire_and_collect(e, 30, wire_a, wlen_a, &rbuf, &rlen));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT(resp.obj_len > 0);
+        orig_len = resp.obj_len;
+        orig_obj = zcl_malloc(orig_len, "distcc_disk_orig");
+        ASSERT(orig_obj != NULL);
+        memcpy(orig_obj, resp.obj_bytes, orig_len);
+        free(rbuf); rbuf = NULL;
+
+        /* 2. Clearing RAM simulates a node restart: disk cache answers at 0 ms! */
+        mesh_distcc_test_clear_ram_cache();
+        struct mesh_distcc_worker_stats ws0, ws1;
+        mesh_distcc_worker_get_stats(&ws0);
+        ASSERT_EQ(ws0.cache_entries, 0u);
+        ASSERT(distcc_send_wire_and_collect(e, 32, wire_a, wlen_a, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.elapsed_ms, (uint64_t)0);
+        ASSERT_EQ(resp.obj_len, orig_len);
+        ASSERT(memcmp(resp.obj_bytes, orig_obj, orig_len) == 0);
+        mesh_distcc_worker_get_stats(&ws1);
+        ASSERT_EQ(ws1.cache_hits, ws0.cache_hits + 1u);
+        ASSERT_EQ(ws1.cache_entries, 1u);
+        free(rbuf); rbuf = NULL;
+
+        /* 3. Tampered disk entry is rejected fail-closed and recompiled cleanly. */
+        mesh_distcc_test_clear_ram_cache();
+        ASSERT(distcc_corrupt_first_resp(cache_dir));
+        mesh_distcc_worker_get_stats(&ws0);
+        ASSERT(distcc_send_wire_and_collect(e, 34, wire_a, wlen_a, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.obj_len, orig_len);
+        ASSERT(memcmp(resp.obj_bytes, orig_obj, orig_len) == 0);
+        mesh_distcc_worker_get_stats(&ws1);
+        ASSERT_EQ(ws1.cache_misses, ws0.cache_misses + 1u);
+        free(rbuf); rbuf = NULL;
+
+        /* 4. Cross-lane yield: active LOCAL_BUILD leases make remote misses
+         * return HOST_BUSY while cached TUs still serve at 0 ms. */
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_LOCAL_BUILD,
+                                               4u, 0, 0, false, &lb1));
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_LOCAL_BUILD,
+                                               4u, 0, 0, false, &lb2));
+        ASSERT(distcc_send_wire_and_collect(e, 36, wire_a, wlen_a, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        ASSERT_EQ(resp.elapsed_ms, (uint64_t)0);
+        free(rbuf); rbuf = NULL;
+        req.preproc_len = (uint32_t)strlen(k_tu_b);
+        req.preproc_bytes = (const uint8_t *)k_tu_b;
+        uint8_t wire_b[512];
+        size_t wlen_b = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire_b, sizeof(wire_b), &wlen_b));
+        mesh_distcc_worker_get_stats(&ws0);
+        ASSERT(distcc_send_wire_and_collect(e, 38, wire_b, wlen_b, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_HOST_BUSY);
+        mesh_distcc_worker_get_stats(&ws1);
+        ASSERT_EQ(ws1.admit_busy, ws0.admit_busy + 1u);
+        free(rbuf); rbuf = NULL;
+
+        /* Releasing LOCAL_BUILD leases allows k_tu_b to compile cleanly. */
+        platform_host_admit_release(&lb2);
+        platform_host_admit_release(&lb1);
+        ASSERT(distcc_send_wire_and_collect(e, 40, wire_b, wlen_b, &rbuf, &rlen));
+        ASSERT(vcs_dist_wire_resp_decode(rbuf, rlen, &resp));
+        ASSERT_EQ(resp.status, (uint32_t)VCS_DIST_STATUS_OK);
+        free(rbuf); rbuf = NULL;
+        PASS();
+    }
+_test_next:
+    platform_host_admit_release(&lb2);
+    platform_host_admit_release(&lb1);
+    free(rbuf);
+    free(orig_obj);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+    mesh_distcc_test_set_cache_dir(NULL);
+#else
+    (void)e;
+    (void)dir;
+#endif
+    return failures;
+}
+
 static int distcc_test_cost_aware_ranking(void)
 {
     int failures = 0;
@@ -760,6 +918,7 @@ int mesh_distcc_test_service_cases(void)
     failures += distcc_test_refusals(&env);
     failures += distcc_test_confined_parity(&env, dir);
     failures += distcc_test_host_admit(&env, dir);
+    failures += distcc_test_disk_cache_and_yield(&env, dir);
     distcc_loop_close(&env);
     return failures;
 }

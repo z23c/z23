@@ -1,0 +1,6 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: declared module capabilities for mesh_distcc_cache.c (owner-private
+ * bounded disk + RAM exact-compile cache for "c23cc" remote workers).
+ */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_distcc_cache.c", CAP_FS_READ|CAP_FS_WRITE, "Owner-private bounded disk exact-compile cache (<datadir>/distcc_cache) and safe_alloc diagnostic stream")

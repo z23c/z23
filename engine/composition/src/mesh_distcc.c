@@ -408,6 +408,23 @@ static bool distcc_register_service(void)
     return true;
 }
 
+static void distcc_configure_cache_dir(const struct boot_svc_ctx *svc)
+{
+    if (!svc)
+        return;
+    const char *dd = NULL;
+    if (svc->datadir && svc->datadir[0])
+        dd = svc->datadir;
+    else if (svc->app_ctx && svc->app_ctx->datadir && svc->app_ctx->datadir[0])
+        dd = svc->app_ctx->datadir;
+    if (!dd)
+        return;
+    char dir[3840];
+    int n = snprintf(dir, sizeof(dir), "%s/distcc_cache", dd);
+    if (n > 0 && (size_t)n < sizeof(dir))
+        mesh_distcc_cache_set_dir(dir);
+}
+
 void mesh_distcc_wire(struct boot_svc_ctx *svc)
 {
     if (g_distcc_svc) {
@@ -420,6 +437,7 @@ void mesh_distcc_wire(struct boot_svc_ctx *svc)
         LOG_ERROR(DISTCC_TAG, "c23cc service registration failed");
         return;
     }
+    distcc_configure_cache_dir(svc);
     mesh_distcc_ipc_daemon_start(svc);
 }
 
