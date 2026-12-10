@@ -21,8 +21,10 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -323,15 +325,31 @@ static bool distcc_ipc_count_handler(const struct vcs_dist_wire_req *req,
     return false;
 }
 
-static int distcc_run_zcc_env(const char *zcc_bin, const char *cache_dir,
+static int distcc_wait_child(pid_t pid)
+{
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static pid_t distcc_start_zcc(const char *zcc_bin, const char *cache_dir,
                               const char *sock_path, const char *datadir,
                               const char *home_dir, bool verified,
                               const char *src_path, const char *out_path)
 {
     pid_t pid = fork();
-    if (pid < 0)
-        return -1;
     if (pid == 0) {
+        if (setpgid(0, 0) != 0)
+            _exit(126);
+        sigset_t sigpipe;
+        sigemptyset(&sigpipe);
+        sigaddset(&sigpipe, SIGPIPE);
+        if (signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
+            sigprocmask(SIG_UNBLOCK, &sigpipe, NULL) != 0)
+            _exit(126);
         (void)setenv("ZCC_DIR", cache_dir, 1);
         (void)setenv("ZCL_DISTCC", "1", 1);
         if (sock_path)
@@ -354,12 +372,20 @@ static int distcc_run_zcc_env(const char *zcc_bin, const char *cache_dir,
               "-c", src_path, "-o", out_path, (char *)NULL);
         _exit(127);
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
-            return -1;
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    /* Establish the group even if the child has not been scheduled yet. */
+    if (pid > 0)
+        (void)setpgid(pid, pid);
+    return pid;
+}
+
+static int distcc_run_zcc_env(const char *zcc_bin, const char *cache_dir,
+                              const char *sock_path, const char *datadir,
+                              const char *home_dir, bool verified,
+                              const char *src_path, const char *out_path)
+{
+    pid_t pid = distcc_start_zcc(zcc_bin, cache_dir, sock_path, datadir,
+                                 home_dir, verified, src_path, out_path);
+    return pid > 0 ? distcc_wait_child(pid) : -1;
 }
 
 static int distcc_run_zcc(const char *zcc_bin, const char *cache_dir,
@@ -379,6 +405,108 @@ static bool distcc_write_small_src(const char *path)
         return false;
     ssize_t w = write(fd, k_src, sizeof(k_src) - 1u);
     return close(fd) == 0 && w == (ssize_t)(sizeof(k_src) - 1u);
+}
+
+static bool distcc_write_large_src(const char *path)
+{
+    FILE *src = fopen(path, "w");
+    if (!src)
+        return false;
+    bool ok = true;
+    /* The request body must exceed the socket send buffer even if zcc
+     * starts writing before the listener accepts and closes the peer. */
+    for (size_t i = 0; i < 32768u; i++) {
+        if (fputs("extern int distcc_padding;\n", src) == EOF) {
+            ok = false;
+            break;
+        }
+    }
+    return fclose(src) == 0 && ok;
+}
+
+static void distcc_close_first_peer(int listener)
+{
+    struct pollfd p = { .fd = listener, .events = POLLIN };
+    if (poll(&p, 1, 10000) <= 0)
+        _exit(1);
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0)
+        _exit(1);
+    /* Shut down first to reject further writes, then drain queued bytes so
+     * closing the accepted socket cannot reset a peer with unread data. */
+    if (shutdown(fd, SHUT_RDWR) != 0)
+        _exit(1);
+    char buf[4096];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf));
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    _exit(close(fd) == 0 && n == 0 ? 0 : 1);
+}
+
+static int distcc_wait_child_until(pid_t pid, int64_t deadline)
+{
+    if (pid <= 0)
+        return -1;
+    do {
+        int status = 0;
+        pid_t reaped = waitpid(pid, &status, WNOHANG);
+        if (reaped == pid)
+            return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+        if (reaped < 0 && errno != EINTR)
+            return -1;
+        platform_sleep_ms(10);
+    } while (platform_time_monotonic_ms() < deadline);
+    if (kill(-pid, SIGKILL) != 0)
+        (void)kill(pid, SIGKILL);
+    (void)distcc_wait_child(pid);
+    return -1;
+}
+
+static int distcc_test_zcc_peer_close(void)
+{
+    int failures = 0;
+    int listener = -1;
+    char dir[80], cache[96], src[96], obj[96];
+    test_make_tmpdir(dir, sizeof(dir), "distcc", "close");
+    TEST("mesh_distcc zcc: immediate peer close falls back with default SIGPIPE") {
+        struct sockaddr_un addr = { .sun_family = AF_UNIX };
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/distcc.sock", dir);
+        snprintf(cache, sizeof(cache), "%s/cache", dir);
+        snprintf(src, sizeof(src), "%s/unit.c", dir);
+        snprintf(obj, sizeof(obj), "%s/unit.o", dir);
+        ASSERT(distcc_write_large_src(src));
+        listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        ASSERT(listener >= 0);
+        ASSERT(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        ASSERT(chmod(addr.sun_path, 0600) == 0);
+        ASSERT(listen(listener, 1) == 0);
+        pid_t server = fork();
+        ASSERT(server >= 0);
+        if (server == 0) {
+            if (setpgid(0, 0) != 0)
+                _exit(1);
+            distcc_close_first_peer(listener);
+        }
+        (void)setpgid(server, server);
+        (void)close(listener);
+        listener = -1;
+        pid_t client = distcc_start_zcc("build/bin/zcc", cache, addr.sun_path,
+                                        NULL, NULL, false, src, obj);
+        int64_t deadline = platform_time_monotonic_ms() + (client > 0 ? 15000 : 0);
+        int rc = distcc_wait_child_until(client, deadline);
+        int server_rc = distcc_wait_child_until(server, deadline);
+        ASSERT_EQ(server_rc, 0);
+        ASSERT_EQ(rc, 0);
+        struct stat st;
+        ASSERT(stat(obj, &st) == 0 && st.st_size > 0);
+        PASS();
+    }
+_test_next:
+    if (listener >= 0)
+        (void)close(listener);
+    test_rm_rf_recursive(dir);
+    return failures;
 }
 
 static int distcc_test_zcc_verified_guard(void)
@@ -955,6 +1083,7 @@ int test_mesh_distcc(void)
 #if !defined(_WIN32)
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
+    failures += distcc_test_zcc_peer_close();
     failures += distcc_test_zcc_auto_sock();
     failures += distcc_test_zcc_cross_lane_normalize();
     failures += distcc_test_local_io_budget_and_stop();

@@ -77,7 +77,7 @@ static ssize_t mdc_fd_io_step(int fd, uint8_t *buf, size_t len, bool is_write)
 #if defined(MSG_NOSIGNAL)
     return send(fd, buf, len, MSG_NOSIGNAL);
 #else
-    return write(fd, buf, len);
+    return send(fd, buf, len, 0);
 #endif
 }
 
@@ -328,6 +328,13 @@ static void *mdc_ipc_accept_loop(void *arg)
             int cfd = accept(g_ipc_listen_fd, NULL, NULL);
             if (cfd < 0)
                 continue;
+#if defined(SO_NOSIGPIPE)
+            int one = 1;
+            if (setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+                (void)close(cfd);
+                continue;
+            }
+#endif
             (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
             int64_t dl = platform_time_monotonic_ms() +
                          (int64_t)mesh_distcc_ipc_total_budget_ms();
@@ -373,7 +380,7 @@ static bool mdc_ipc_bind_socket(const char *sock_path)
     g_ipc_listen_fd = fd;
     snprintf(g_ipc_sock_path, sizeof(g_ipc_sock_path), "%s", sock_path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        chmod(sock_path, 0600) != 0 || listen(fd, 16) != 0) {
+        chmod(sock_path, 0600) != 0 || listen(fd, 128) != 0) {
         mdc_ipc_close_handles();
         return false;
     }

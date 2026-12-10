@@ -6567,6 +6567,13 @@ static int zcc_distcc_connect(const char *sock_path)
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        close(fd);
+        return -1;
+    }
+#endif
     struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -6591,6 +6598,24 @@ static bool zcc_distcc_verify_resp(const unsigned char hdr[ZCC_DISTCC_RESP_HDR_L
            zcc_distcc_object_magic_ok(obj, obj_len);
 }
 
+static bool zcc_sock_write_all(int fd, const unsigned char *p, size_t len)
+{
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, flags);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
 static bool zcc_distcc_send_req(int fd, const char *flags, size_t flags_len,
                                 const struct buf *preproc)
 {
@@ -6604,11 +6629,11 @@ static bool zcc_distcc_send_req(int fd, const char *flags, size_t flags_len,
                            : (const unsigned char *)"",
                  flags_len, req_hdr + 52);
     zcl_sha3_256(preproc->p, preproc->len, req_hdr + 84);
-    if (!write_all(fd, req_hdr, sizeof(req_hdr)))
+    if (!zcc_sock_write_all(fd, req_hdr, sizeof(req_hdr)))
         return false;
-    if (flags_len > 0 && !write_all(fd, (const unsigned char *)flags, flags_len))
+    if (!zcc_sock_write_all(fd, (const unsigned char *)flags, flags_len))
         return false;
-    return write_all(fd, preproc->p, preproc->len);
+    return zcc_sock_write_all(fd, preproc->p, preproc->len);
 }
 
 static bool zcc_distcc_resp_hdr_ok(const unsigned char hdr[ZCC_DISTCC_RESP_HDR_LEN],
