@@ -1182,6 +1182,40 @@ static bool vpn_test_rpc(struct rpc_table *tbl, const char *method,
     return ok;
 }
 
+static int run_vpn_distcc_calibration_json_test(void)
+{
+    int failures = 0;
+    struct json_value result;
+    json_init(&result);
+    TEST("mesh VPN status JSON exposes live distcc calibration") {
+        mesh_distcc_shutdown();
+        mesh_distcc_test_ipc_record_local_obs(1u, 11u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(64u * 1024u, 22u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(256u * 1024u, 33u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(1024u * 1024u, 44u, 0u);
+        const uint8_t pk[32] = {1};
+        mesh_distcc_test_ipc_record_shadow(pk, 1u, 4096u, 100u, 80u, 0u, NULL);
+        mesh_distcc_test_ipc_record_shadow(pk, 1u, 4096u, 20u, 0u, 0u, NULL);
+
+        struct rpc_table tbl;
+        rpc_table_init(&tbl);
+        mesh_vpn_register_rpc(&tbl);
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_status", "{}", &result));
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_local_obs_count")), 4);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_local_ewma_b0_ms")), 11);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_local_ewma_b1_ms")), 22);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_local_ewma_b2_ms")), 33);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_local_ewma_b3_ms")), 44);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_peer_hit_ewma_pct")), 25);
+        ASSERT_EQ(json_get_int(json_get(&result, "distcc_peer_cold_ewma_ms")), 80);
+        PASS();
+    }
+_test_next:
+    json_free(&result);
+    mesh_distcc_shutdown();
+    return failures;
+}
+
 static int run_vpn_alias_and_tunnel_resolve_tests(void)
 {
     int failures = 0;
@@ -2287,6 +2321,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_peer_transport_tests();
     failures += run_vpn_privacy_transport_tests();
     failures += run_vpn_direct_drop_tor_failover_tests();
+    failures += run_vpn_distcc_calibration_json_test();
     failures += run_vpn_alias_and_tunnel_resolve_tests();
     failures += run_vpn_autostart_arg_tests();
     failures += run_vpn_relay_splice_tests();

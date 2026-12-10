@@ -111,6 +111,16 @@ static void vpn_push_status_json(struct json_value *out,
                      (int64_t)st->distcc.remote_obj_bytes);
     json_push_kv_int(out, "distcc_skipped_local_faster",
                      (int64_t)st->distcc.skipped_local_faster);
+    json_push_kv_int(out, "distcc_local_obs_count",
+                     (int64_t)st->distcc.local_obs_count);
+    json_push_kv_int(out, "distcc_local_ewma_b0_ms", st->distcc.local_ewma_ms[0]);
+    json_push_kv_int(out, "distcc_local_ewma_b1_ms", st->distcc.local_ewma_ms[1]);
+    json_push_kv_int(out, "distcc_local_ewma_b2_ms", st->distcc.local_ewma_ms[2]);
+    json_push_kv_int(out, "distcc_local_ewma_b3_ms", st->distcc.local_ewma_ms[3]);
+    json_push_kv_int(out, "distcc_peer_hit_ewma_pct",
+                     st->distcc.max_peer_hit_ewma_pct);
+    json_push_kv_int(out, "distcc_peer_cold_ewma_ms",
+                     st->distcc.min_peer_cold_ewma_ms);
     json_push_kv_int(out, "distcc_active_inflight",
                      (int64_t)st->distcc.active_inflight);
     json_push_kv_int(out, "distcc_worker_cache_hits",

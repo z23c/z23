@@ -75,7 +75,7 @@ bool mesh_distcc_ipc_start(const char *sock_path,
 void mesh_distcc_ipc_stop(void);
 
 /* Snapshot of local distcc IPC bridge dispatch telemetry (thread-safe). */
-struct mesh_distcc_ipc_stats {
+typedef struct mesh_distcc_ipc_stats {
     uint64_t dispatched;
     uint64_t remote_ok;
     uint64_t remote_fail;
@@ -86,8 +86,14 @@ struct mesh_distcc_ipc_stats {
     uint64_t shadow_would_local;
     uint64_t skipped_local_faster;
     uint32_t active_inflight;
-};
-void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out);
+    uint64_t local_obs_count;
+    uint32_t local_ewma_ms[4];
+    /* Extrema across the tracked peer size buckets. Cold EWMA is zero
+     * until a cold compile is observed. */
+    uint32_t max_peer_hit_ewma_pct;
+    uint32_t min_peer_cold_ewma_ms;
+} mesh_distcc_status_t;
+void mesh_distcc_ipc_get_stats(mesh_distcc_status_t *out);
 
 /* Snapshot of worker-side exact compilation reuse cache & host-admission
  * telemetry (thread-safe). */
@@ -130,6 +136,7 @@ bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
                                               size_t preproc_bytes,
                                               uint32_t local_queue_depth,
                                               uint32_t ticket);
+void mesh_distcc_test_ipc_reset_calibration(void);
 void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,
                                            uint32_t elapsed_ms,
                                            uint32_t active_local);

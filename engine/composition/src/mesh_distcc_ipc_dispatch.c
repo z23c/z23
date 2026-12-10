@@ -86,6 +86,9 @@ static zcl_mutex_t g_cd_mu;
 static struct distcc_ipc_cooldown_slot g_cd_slots[DISTCC_IPC_COOLDOWN_CAP];
 static struct distcc_ipc_peer_perf g_perf_slots[DISTCC_IPC_COOLDOWN_CAP];
 static struct distcc_ipc_local_bucket g_local_buckets[DISTCC_IPC_SIZE_BUCKETS];
+static_assert(sizeof(g_local_buckets) / sizeof(g_local_buckets[0]) ==
+              sizeof(((mesh_distcc_status_t *)0)->local_ewma_ms) / sizeof(uint32_t),
+              "distcc status must represent every local bucket");
 static uint32_t g_local_active_hint = 0;
 static int64_t g_local_active_ms = 0;
 
@@ -126,7 +129,35 @@ void mesh_distcc_ipc_cooldown_reset(void)
     atomic_store_explicit(&g_ipc_stat_skipped_local, 0, memory_order_relaxed);
 }
 
-void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
+static void distcc_ipc_get_calibration(mesh_distcc_status_t *out)
+{
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    out->local_obs_count = 0;
+    for (size_t i = 0; i < DISTCC_IPC_SIZE_BUCKETS; i++) {
+        out->local_obs_count += g_local_buckets[i].samples;
+        out->local_ewma_ms[i] = (uint32_t)g_local_buckets[i].compile_ewma_ms;
+    }
+    out->max_peer_hit_ewma_pct = 0;
+    out->min_peer_cold_ewma_ms = 0;
+    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
+        const struct distcc_ipc_peer_perf *slot = &g_perf_slots[i];
+        if (!slot->used)
+            continue;
+        for (size_t b = 0; b < DISTCC_IPC_SIZE_BUCKETS; b++) {
+            const struct distcc_ipc_bucket_perf *bucket = &slot->buckets[b];
+            if (bucket->hit_ewma_pct > out->max_peer_hit_ewma_pct)
+                out->max_peer_hit_ewma_pct = (uint32_t)bucket->hit_ewma_pct;
+            if (bucket->compile_ewma_ms > 0 &&
+                (out->min_peer_cold_ewma_ms == 0 ||
+                 bucket->compile_ewma_ms < out->min_peer_cold_ewma_ms))
+                out->min_peer_cold_ewma_ms = (uint32_t)bucket->compile_ewma_ms;
+        }
+    }
+    zcl_mutex_unlock(&g_cd_mu);
+}
+
+void mesh_distcc_ipc_get_stats(mesh_distcc_status_t *out)
 {
     if (!out)
         return;
@@ -150,6 +181,7 @@ void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
         atomic_load_explicit(&g_ipc_stat_skipped_local, memory_order_relaxed);
     out->active_inflight =
         atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
+    distcc_ipc_get_calibration(out);
 }
 
 uint32_t mesh_distcc_ipc_total_budget_ms(void)
@@ -752,6 +784,11 @@ bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
 {
     return distcc_ipc_adaptive_should_try(peer_pk, preproc_bytes,
                                           local_queue_depth, ticket);
+}
+
+void mesh_distcc_test_ipc_reset_calibration(void)
+{
+    mesh_distcc_ipc_cooldown_reset();
 }
 
 void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,

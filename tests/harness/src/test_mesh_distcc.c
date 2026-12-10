@@ -811,6 +811,80 @@ _test_next:
     return failures;
 }
 
+static int distcc_test_local_calibration_status(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc status: local observations, bucket EWMAs and resets") {
+        mesh_distcc_shutdown();
+        mesh_distcc_status_t st;
+        const uint32_t idle[] = {0, 0, 0, 0};
+        const uint32_t observed[] = {1, 125, 300, 60000};
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 0u);
+        ASSERT(memcmp(st.local_ewma_ms, idle, sizeof(idle)) == 0);
+
+        mesh_distcc_test_ipc_record_local_obs(1u, 0u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(64u * 1024u, 100u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(64u * 1024u, 200u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(256u * 1024u, 300u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(1024u * 1024u, 70000u, 0u);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 5u);
+        ASSERT(memcmp(st.local_ewma_ms, observed, sizeof(observed)) == 0);
+
+        mesh_distcc_test_ipc_reset_calibration();
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 0u);
+        ASSERT(memcmp(st.local_ewma_ms, idle, sizeof(idle)) == 0);
+        mesh_distcc_test_ipc_record_local_obs(64u * 1024u, 25u, 0u);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 1u);
+        ASSERT_EQ(st.local_ewma_ms[1], 25u);
+
+        mesh_distcc_shutdown();
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 0u);
+        ASSERT(memcmp(st.local_ewma_ms, idle, sizeof(idle)) == 0);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
+static int distcc_test_peer_calibration_status(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc status: peer cache-hit and cold-compile EWMA extrema") {
+        mesh_distcc_shutdown();
+        mesh_distcc_status_t st;
+        const uint8_t warm_pk[32] = {1}, cold_pk[32] = {2};
+        const size_t small = 16u * 1024u, medium = 120u * 1024u;
+        mesh_distcc_test_ipc_record_shadow(warm_pk, small, 4096u, 20u, 0u, 0u, NULL);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.max_peer_hit_ewma_pct, 100u);
+        ASSERT_EQ(st.min_peer_cold_ewma_ms, 0u);
+
+        mesh_distcc_test_ipc_record_shadow(warm_pk, small, 4096u, 120u, 100u, 0u, NULL);
+        mesh_distcc_test_ipc_record_shadow(warm_pk, medium, 4096u, 100u, 80u, 0u, NULL);
+        mesh_distcc_test_ipc_record_shadow(cold_pk, medium, 4096u, 60u, 40u, 0u, NULL);
+        mesh_distcc_test_ipc_record_shadow(cold_pk, medium, 4096u, 100u, 80u, 0u, NULL);
+        mesh_distcc_test_ipc_record_shadow(cold_pk, medium, 4096u, 20u, 0u, 0u, NULL);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.max_peer_hit_ewma_pct, 75u);
+        ASSERT_EQ(st.min_peer_cold_ewma_ms, 50u);
+
+        mesh_distcc_shutdown();
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.max_peer_hit_ewma_pct, 0u);
+        ASSERT_EQ(st.min_peer_cold_ewma_ms, 0u);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
 #if !defined(_WIN32)
 static int distcc_test_ipc_local_obs_wire(void)
 {
@@ -853,6 +927,10 @@ static int distcc_test_ipc_local_obs_wire(void)
             (void)poll(NULL, 0, 5);
         }
         ASSERT(flipped);
+        mesh_distcc_status_t st;
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.local_obs_count, 2u);
+        ASSERT_EQ(st.local_ewma_ms[1], 500u);
         mesh_distcc_ipc_stop();
         PASS();
     }
@@ -872,6 +950,8 @@ int test_mesh_distcc(void)
     failures += distcc_test_wire_resp();
     failures += distcc_test_scheduler_and_quarantine();
     failures += distcc_test_heterogeneous_and_cache_hit();
+    failures += distcc_test_local_calibration_status();
+    failures += distcc_test_peer_calibration_status();
 #if !defined(_WIN32)
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
