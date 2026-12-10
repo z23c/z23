@@ -13357,16 +13357,16 @@ endif
 # trees in their strict profiles (including test-fast by default).
 # The diagnostic stays on for every other translation unit.
 ifeq ($(ZCL_CC_IS_CLANG),1)
-$(NODE_C23_OBJ_DIR)/core/modules/net/src/msgprocessor.o: NODE_C23_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(NODE_C23_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: NODE_C23_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(OBJ_DIR)/core/modules/net/src/msgprocessor.o: BUILD_ONLY_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: BUILD_ONLY_OBJECT_CFLAGS += -Wno-unused-but-set-global
+$(NODE_C23_OBJ_DIR)/core/modules/net/src/msgprocessor.o: NODE_C23_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(NODE_C23_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: NODE_C23_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(OBJ_DIR)/core/modules/net/src/msgprocessor.o: BUILD_ONLY_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: BUILD_ONLY_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
 $(foreach stem,core/modules/net/src/msgprocessor core/modules/validation/src/process_block_flush_policy,\
-	$(DEV_OBJ_DIR)/$(stem).o $(CLANG_FACTS_OUT_DIR)/$(stem).zsm $(CLANG_FACTS_OUT_DIR)/$(stem).argv): private DEV_COMPILE_CFLAGS += -Wno-unused-but-set-global
-$(TEST_FAST_OBJ_DIR)/core/modules/net/src/msgprocessor.o: TEST_FAST_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(TEST_FAST_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: TEST_FAST_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(TEST_REL_OBJ_DIR)/core/modules/net/src/msgprocessor.o: TEST_REL_OBJECT_CFLAGS += -Wno-unused-but-set-global
-$(TEST_REL_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: TEST_REL_OBJECT_CFLAGS += -Wno-unused-but-set-global
+	$(DEV_OBJ_DIR)/$(stem).o $(CLANG_FACTS_OUT_DIR)/$(stem).zsm $(CLANG_FACTS_OUT_DIR)/$(stem).argv): private DEV_COMPILE_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(TEST_FAST_OBJ_DIR)/core/modules/net/src/msgprocessor.o: TEST_FAST_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(TEST_FAST_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: TEST_FAST_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(TEST_REL_OBJ_DIR)/core/modules/net/src/msgprocessor.o: TEST_REL_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
+$(TEST_REL_OBJ_DIR)/core/modules/validation/src/process_block_flush_policy.o: TEST_REL_OBJECT_CFLAGS += $(ZCL_CLANG_COMPAT_CFLAGS)
 endif
 $(NODE_C23_OBJ_DIR)/platform/modules/util/src/clientversion.o: NODE_C23_OBJECT_CFLAGS += $(BUILD_IDENTITY_CPPFLAGS)
 $(NODE_C23_OBJ_DIR)/platform/modules/util/src/clientversion.o: $(BUILD_IDENTITY_STAMP)
