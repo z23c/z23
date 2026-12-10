@@ -11710,15 +11710,23 @@ static bool fmc_mbox_since_push(struct json_value *input, const char *tok)
     return json_push_kv_str(input, "since", tok);
 }
 
-/* One mail-leaf page for (tok, to, from) into sub. NULL on success.
- * Uses brief_drain=true so intermediate pages skip redundant full-file
- * max-seq scans (mailbox reads only rows, next_since and truncated; the
- * final page still falls back to the public path inside dev.agent.mail). */
+static bool fmc_mbox_keep_ref(const char *ref, void *ctx)
+{
+    const char *prefix = ctx;
+    if (!prefix || !prefix[0])
+        return true;
+    return ref && strncmp(ref, prefix, strlen(prefix)) == 0;
+}
+
+/* One mail-leaf page for (tok, to, from, prefix) into sub. NULL on success.
+ * Uses brief_drain=true (and ref-prefix filtering inside dev.agent.mail when
+ * prefix is set) so intermediate pages skip redundant full-file max-seq scans
+ * and unrelated refs never exhaust FMC_MBOX_PAGES_MAX. */
 static const char *fmc_mbox_pull(struct fmc_sub *sub,
                                  const struct zcl_command_request *req,
                                  const char *tok, const char *to,
-                                 const char *from, char *why_buf,
-                                 size_t why_cap)
+                                 const char *from, const char *prefix,
+                                 char *why_buf, size_t why_cap)
 {
     const struct json_value *next, *arr, *tr;
     fmc_sub_begin(sub, "zcl.agent_mail.v1", req, "dev.agent.mail");
@@ -11729,7 +11737,11 @@ static const char *fmc_mbox_pull(struct fmc_sub *sub,
         !json_push_kv_str(&sub->input, "to", to) ||
         (from && from[0] && !json_push_kv_str(&sub->input, "from", from)))
         return "allocation_failed";
-    fmc_mail_invoke(sub, true);
+    if (prefix && prefix[0])
+        zcl_native_handle_dev_agent_mail_brief_filtered(
+            &sub->request, &sub->reply, fmc_mbox_keep_ref, (void *)prefix);
+    else
+        fmc_mail_invoke(sub, true);
     sub->ran = true;
     next = json_get(&sub->reply.data, "next_since");
     arr = json_get(&sub->reply.data, "rows");
@@ -11793,7 +11805,7 @@ static const char *fmc_mbox_scan(struct fmc_mbox *m,
     char next[FMC_MAIL_SINCE_CAP];
     size_t n, i, matched = 0, plen = r->prefix ? strlen(r->prefix) : 0;
     const char *why = fmc_mbox_pull(&sub, req, r->tok, r->to, r->from,
-                                    why_buf, why_cap);
+                                    r->prefix, why_buf, why_cap);
     if (why) {
         fmc_sub_end(&sub);
         return why;

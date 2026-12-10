@@ -116,6 +116,7 @@ struct bmx_node {
     bool down;      /* no node answers at all */
     bool refuse;    /* fleet_page returns a typed refusal */
     bool show_down; /* the node answers everything but show */
+    int refuse_post_count; /* next N post RPCs return BOARD_REFUSED */
     enum bmx_page_fault page_fault; /* malformed successful fleet_page response */
 };
 
@@ -371,6 +372,16 @@ static void bmx_refuse(struct json_value *out, const char *code)
     (void)json_push_kv_str(out, "code", code);
 }
 
+static void bmx_op_post_clock(const char *text)
+{
+    if (!g_bmx_clock.enabled)
+        return;
+    if (strstr(text, "\"ref\":\"warm-one\""))
+        g_bmx_clock.exported[0] = g_bmx_clock.now_ms;
+    if (strstr(text, "\"ref\":\"hot-two\""))
+        g_bmx_clock.exported[1] = g_bmx_clock.now_ms;
+}
+
 static void bmx_op_post(const struct json_value *in, struct json_value *out,
                         long long now)
 {
@@ -383,6 +394,11 @@ static void bmx_op_post(const struct json_value *in, struct json_value *out,
     p.ttl = json_get_int(json_get(in, "ttl"));
     if (!text || strlen(text) > FLEET_BOARD_TEXT_MAX) {
         bmx_refuse(out, "TEXT_TOO_LONG");
+        return;
+    }
+    if (g_bmx_node[g_bmx_active].refuse_post_count > 0) {
+        g_bmx_node[g_bmx_active].refuse_post_count--;
+        bmx_refuse(out, "BOARD_REFUSED");
         return;
     }
     if (!agent || !receipt || strlen(agent) > FLEET_BOARD_AGENT_MAX ||
@@ -414,10 +430,7 @@ static void bmx_op_post(const struct json_value *in, struct json_value *out,
     }
     (void)json_push_kv_bool(out, "ok", true);
     (void)json_push_kv_str(out, "id", stored->id);
-    if (g_bmx_clock.enabled && strstr(text, "\"ref\":\"warm-one\""))
-        g_bmx_clock.exported[0] = g_bmx_clock.now_ms;
-    if (g_bmx_clock.enabled && strstr(text, "\"ref\":\"hot-two\""))
-        g_bmx_clock.exported[1] = g_bmx_clock.now_ms;
+    bmx_op_post_clock(text);
 }
 
 static void bmx_bad_page(struct bmx_node *n, struct json_value *out, long long after)
@@ -3712,6 +3725,43 @@ static int bmx_t_presence_ttl_and_stale_skip(void)
         ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
         ASSERT_EQ(st.board_out, 0);
         ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 3);
+
+        /* BOARD_REFUSED on ephemeral presence must skip instead of
+         * head-of-line blocking a real directive behind it; BOARD_REFUSED on
+         * real mail must still defer and retry cleanly on the next beat. */
+        char ts_fresh[32], fresh_pres[1024];
+        bmx_ts(now, ts_fresh, sizeof(ts_fresh));
+        (void)snprintf(fresh_pres, sizeof(fresh_pres),
+                       "{\"seq\":9099,\"ts\":\"%s\",\"from\":\"node-a\","
+                       "\"to\":\"*\",\"kind\":\"note\",\"body\":"
+                       "\"presence.v1; host=a; session=s-hol; pid=2; "
+                       "started=%s; role=s-hol; observed=%s; "
+                       "task=dev.agent.receive; phase=active; "
+                       "source=native-receiver; head=UNKNOWN; "
+                       "progress=UNKNOWN; blockers=UNKNOWN\","
+                       "\"ref\":\"presence-hol-skip\"}\n",
+                       ts_fresh, ts_fresh, ts_fresh);
+        ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", fresh_pres, "ab"));
+        ASSERT(bmx_mail("chatgpt", "node-b", "directive", "job-after-presence",
+                        "Must not be HOL-blocked by refused presence."));
+        g_bmx_node[BMX_A].refuse_post_count = 1;
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(st.board_deferred, 0);
+        ASSERT_EQ(st.board_out, 1);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 4);
+        ASSERT(strstr(g_bmx_node[BMX_A].p[3].text, "job-after-presence") != NULL);
+
+        ASSERT(bmx_mail("chatgpt", "node-b", "directive", "job-real-refused",
+                        "Real directive must still defer on BOARD_REFUSED."));
+        g_bmx_node[BMX_A].refuse_post_count = 1;
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT(st.board_deferred >= 1);
+        ASSERT_EQ(st.board_out, 0);
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(st.board_deferred, 0);
+        ASSERT_EQ(st.board_out, 1);
+        ASSERT_EQ((long long)g_bmx_node[BMX_A].n, 5);
+        ASSERT(strstr(g_bmx_node[BMX_A].p[4].text, "job-real-refused") != NULL);
         bmx_teardown();
         PASS();
     }

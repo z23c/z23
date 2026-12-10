@@ -799,8 +799,13 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
     if (push_to)
         (void)json_push_kv_str(&in, "push_to", push_to);
     rc = bm_call(&in, &out);
+    /* Ephemeral presence heartbeats drop on board quota/policy refusal so they
+     * never head-of-line block real directives/results behind export_offset;
+     * BM_RPC_DOWN still retries, and non-presence mail still retries non-final
+     * refusals. */
     verdict = rc == BM_RPC_OK ? BM_POST_DONE
-              : rc == BM_RPC_REFUSED && bm_refusal_final(bm_str(&out, "code"))
+              : rc == BM_RPC_REFUSED &&
+                    (presence || bm_refusal_final(bm_str(&out, "code")))
                   ? BM_POST_SKIP
                   : BM_POST_RETRY;
     if (verdict != BM_POST_DONE)

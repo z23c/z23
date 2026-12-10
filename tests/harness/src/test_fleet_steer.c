@@ -8661,6 +8661,22 @@ static int fmx_t_mailbox_drain_and_stale(void)
         ASSERT(strchr(cursor, '|') != NULL);
         fmx_end(&c);
 
+        /* Deep ref-prefix match beyond 64*64=4096 unrelated rows must resolve
+         * in a single mailbox call instead of starving at FMC_MBOX_PAGES_MAX. */
+        for (int i = 151; i <= 4300; i++) {
+            (void)snprintf(ref, sizeof(ref), "%s-%04d",
+                           i == 4300 ? "hit-deep" : "miss", i);
+            fmx_seed_inbox("peer", "2026-09-19T00:00:00Z", i, "bob", "alice",
+                           "note", "mailbox payload", ref);
+        }
+        fmx_mbox_call(&c, NULL, "alice", NULL, 20);
+        (void)json_push_kv_str(&c.input, "ref", "hit-deep");
+        ASSERT(fmx_run(&c, zcl_native_handle_fleet_steer_mailbox));
+        ASSERT(fmx_ok(&c));
+        ASSERT_EQ((int)fmx_int(&c, "count"), 1);
+        ASSERT(!fmx_bool(&c, "more"));
+        fmx_end(&c);
+
         /* Truncating/replacing the stream after a valid cursor must return
          * MAIL_CURSOR_STALE rather than generic MAILBOX_UNAVAILABLE. */
         fmx_state_file("mail", "inbox.peer.jsonl", "\n", false);
