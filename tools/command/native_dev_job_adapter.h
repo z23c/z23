@@ -4,6 +4,7 @@
 #ifndef ZCL_NATIVE_DEV_FLEET_JOB_SVC_H
 #define ZCL_NATIVE_DEV_FLEET_JOB_SVC_H
 
+#include "base/serialize_le.h"
 #include "command/native_command.h"
 #include "json/json.h"
 #include <stdbool.h>
@@ -14,6 +15,8 @@
 #define FJ_SVC_KEY_BYTES 32u
 #define FJ_SVC_NONCE_BYTES 32u
 #define FJ_SVC_MAC_BYTES 32u
+#define FJ_SVC_HDR_BYTES 5u
+#define FJ_SVC_REQUEST_MAX 8192u
 #define FJ_SVC_MAX_PEERS 8u
 #define FJ_SVC_MAX_JOBS 64u
 #define FJ_SVC_FRAME_MAX 65536u
@@ -27,6 +30,18 @@ enum fj_svc_frame_type {
     FJ_SVC_FRAME_REQUEST = 0x02,
     FJ_SVC_FRAME_RESPONSE = 0x03
 };
+
+static inline void zcl_fj_svc_frame_header(uint8_t hdr[FJ_SVC_HDR_BYTES],
+                                           uint8_t type, uint32_t len)
+{
+    hdr[0] = type;
+    zcl_write_u32_be(hdr + 1, len);
+}
+
+static inline uint32_t zcl_fj_svc_frame_length(const uint8_t hdr[FJ_SVC_HDR_BYTES])
+{
+    return zcl_read_u32_be(hdr + 1);
+}
 
 struct fj_svc_peer {
     char id[33];
@@ -67,6 +82,11 @@ void zcl_fj_svc_mac(const uint8_t key[FJ_SVC_KEY_BYTES],
                     const uint8_t *payload, size_t payload_len,
                     uint8_t out[FJ_SVC_MAC_BYTES]);
 
+/* Caller supplies room for the MAC followed by the exact JSON bytes. */
+void zcl_fj_svc_sign_request(uint8_t *payload, const uint8_t key[FJ_SVC_KEY_BYTES],
+                             const uint8_t nonce[FJ_SVC_NONCE_BYTES],
+                             const char *json, size_t len);
+
 /* Framed I/O over any stream fd (loopback TCP, tunnel pipe, or socketpair). */
 bool zcl_fj_svc_write_frame(int fd, uint8_t type, const uint8_t *data,
                             size_t len, int timeout_ms);
@@ -89,6 +109,14 @@ int zcl_fj_svc_tunnel_rpc(const char *carrier, const char *route_file,
                           const char *key_file, const char *req_json,
                           char *resp_buf, size_t resp_cap, int timeout_ms,
                           bool *timed_out);
+
+bool zcl_fj_svc_resp_is_ok(const char *resp_buf, size_t resp_len);
+
+#if defined(_WIN32)
+int zcl_fj_svc_windows_rpc(const char *route_file, const char *key_file,
+                           const char *req_json, char *resp_buf, size_t resp_cap,
+                           int timeout_ms, bool *timed_out);
+#endif
 
 /* Bounded-slice wait loop over the PSK tunnel so long waits never starve cancel. */
 int zcl_fj_svc_tunnel_wait_rpc(const char *carrier, const char *route_file,

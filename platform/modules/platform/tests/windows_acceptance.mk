@@ -5,12 +5,14 @@
 # product-selected shared clock implementation from libwinpthread. This is
 # also the provider the full Windows node links through top-level LIBS.
 ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB := -l:libwinpthread.a
+ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC := core/modules/crypto/src/curve25519.c
 
 ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
 	app_launch_record \
 	appb_bundle \
 	fleet_bundle \
+	fleet_job_rpc \
 	block_swarm_scale \
 	boot_auto_install_bundle_refusal \
 	boot_export_refusal \
@@ -346,6 +348,47 @@ ZCL_WINDOWS_ACCEPTANCE_codeindex_freshness_FLAGS := \
 	-DCI_WINDOWS_FRESHNESS_ONLY -Icognition/modules/codeindex/src
 ZCL_WINDOWS_ACCEPTANCE_codeindex_freshness_LIBS := \
 	-ladvapi32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+
+# Typed job RPC over real WinSock and read-only paired PSK authority.
+ZCL_WINDOWS_ACCEPTANCE_fleet_job_rpc_SOURCES := \
+	platform/modules/platform/tests/fleet_job_rpc_windows_acceptance.c \
+	tools/command/native_dev_job_adapter.c \
+	tools/command/native_dev_job_adapter_cli.c \
+	tools/command/native_dev_job_adapter_win.c \
+	cognition/modules/session/src/mesh_terminal_hub.c \
+	engine/services/src/device_host_psk.c \
+	engine/services/src/device_host_runtime_entry.c \
+	engine/services/src/device_identity.c \
+	engine/models/src/device_pairing.c \
+	engine/models/src/device_profile.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC) \
+	core/modules/crypto/src/hkdf_sha3.c \
+	core/modules/crypto/src/hmac_sha3.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/sha3/src/shake_wrap.c \
+	platform/modules/json/src/json.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/private_file_state.c \
+	platform/modules/platform/src/rng.c \
+	platform/modules/platform/src/temp_directory.c \
+	platform/modules/util/src/signal_handler.c \
+	platform/modules/util/src/thread_registry.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/result.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_fleet_job_rpc_FLAGS := \
+	-DZCL_TESTING -Itools -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_fleet_job_rpc_LIBS := \
+	-Wl,--gc-sections -Wl,--exclude-all-symbols -ladvapi32 -lws2_32 -lbcrypt \
+	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 # Key lifecycle only: Windows serving/connecting still explicitly refuse.
 ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_hub_key_SOURCES := \
@@ -743,7 +786,7 @@ ZCL_WINDOWS_ACCEPTANCE_native_optimal_SOURCES := \
 	core/modules/crypto/src/hkdf_sha256.c \
 	core/modules/crypto/src/hmac_sha256.c \
 	core/modules/crypto/src/x25519_safe.c \
-	core/modules/crypto/src/curve25519.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC) \
 	core/modules/crypto/src/chacha20poly1305.c \
 	core/modules/crypto/src/simd_dispatch.c \
 	core/modules/crypto/src/random_secret.c \

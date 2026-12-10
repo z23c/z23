@@ -12,7 +12,6 @@
 #include "native_dev_job_adapter.h"
 #include "command/native_dev_job.h"
 #include "base/cleanse.h"
-#include "base/serialize_le.h"
 #include "config/command_catalog.h"
 #include "kernel/command_registry.h"
 #include "platform/clock.h"
@@ -33,8 +32,6 @@
 #include <unistd.h>
 #endif
 
-#define FJ_SVC_HDR_BYTES 5u
-
 void zcl_fj_svc_mac(const uint8_t key[FJ_SVC_KEY_BYTES],
                     const uint8_t nonce[FJ_SVC_NONCE_BYTES],
                     const uint8_t *payload, size_t payload_len,
@@ -48,6 +45,14 @@ void zcl_fj_svc_mac(const uint8_t key[FJ_SVC_KEY_BYTES],
     if (payload && payload_len)
         sha3_256_write(&ctx, payload, payload_len);
     sha3_256_finalize(&ctx, out);
+}
+
+void zcl_fj_svc_sign_request(uint8_t *payload, const uint8_t key[FJ_SVC_KEY_BYTES],
+                             const uint8_t nonce[FJ_SVC_NONCE_BYTES],
+                             const char *json, size_t len)
+{
+    zcl_fj_svc_mac(key, nonce, (const uint8_t *)json, len, payload);
+    memcpy(payload + FJ_SVC_MAC_BYTES, json, len);
 }
 
 static bool fj_svc_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
@@ -117,8 +122,7 @@ bool zcl_fj_svc_write_frame(int fd, uint8_t type, const uint8_t *data,
     if (fd < 0 || len > FJ_SVC_FRAME_MAX || (len && !data) || timeout_ms <= 0)
         return false;
     uint8_t hdr[FJ_SVC_HDR_BYTES];
-    hdr[0] = type;
-    zcl_write_u32_be(hdr + 1, (uint32_t)len);
+    zcl_fj_svc_frame_header(hdr, type, (uint32_t)len);
     int64_t deadline = fj_svc_now_ms() + timeout_ms;
     return fj_svc_write_exact(fd, hdr, sizeof hdr, deadline) &&
            (!len || fj_svc_write_exact(fd, data, len, deadline));
@@ -139,7 +143,7 @@ bool zcl_fj_svc_read_frame(int fd, uint8_t *type_out, uint8_t *buf, size_t cap,
     uint8_t hdr[FJ_SVC_HDR_BYTES];
     int64_t deadline = fj_svc_now_ms() + timeout_ms;
     if (!fj_svc_read_exact(fd, hdr, sizeof hdr, deadline)) return false;
-    uint32_t len = zcl_read_u32_be(hdr + 1);
+    uint32_t len = zcl_fj_svc_frame_length(hdr);
     if (len > FJ_SVC_FRAME_MAX || len > cap) return false;
     if (len && !fj_svc_read_exact(fd, buf, len, deadline)) return false;
     *type_out = hdr[0];
@@ -559,17 +563,16 @@ static bool fj_svc_send_signed_req(int fd, const uint8_t key[FJ_SVC_KEY_BYTES],
                                    const char *req_json)
 {
     size_t json_len = strlen(req_json);
-    if (!json_len || json_len + FJ_SVC_MAC_BYTES > 8192u) return false;
-    uint8_t frame[8192];
-    zcl_fj_svc_mac(key, nonce, (const uint8_t *)req_json, json_len, frame);
-    memcpy(frame + FJ_SVC_MAC_BYTES, req_json, json_len);
+    if (!json_len || json_len > FJ_SVC_REQUEST_MAX - FJ_SVC_MAC_BYTES) return false;
+    uint8_t frame[FJ_SVC_REQUEST_MAX];
+    zcl_fj_svc_sign_request(frame, key, nonce, req_json, json_len);
     bool wrote = zcl_fj_svc_write_frame(fd, FJ_SVC_FRAME_REQUEST, frame,
                                         FJ_SVC_MAC_BYTES + json_len, FJ_SVC_HANDSHAKE_MS);
     memory_cleanse(frame, FJ_SVC_MAC_BYTES);
     return wrote;
 }
 
-static bool fj_svc_resp_is_ok(const char *resp_buf, size_t resp_len)
+bool zcl_fj_svc_resp_is_ok(const char *resp_buf, size_t resp_len)
 {
     struct json_value parsed;
     json_init(&parsed);
@@ -617,5 +620,5 @@ int zcl_fj_svc_client_rpc_fd(int fd, const uint8_t key[FJ_SVC_KEY_BYTES],
     }
     if (type != FJ_SVC_FRAME_RESPONSE || !resp_len) return -1;
     resp_buf[resp_len] = '\0';
-    return fj_svc_resp_is_ok(resp_buf, resp_len) ? 0 : 1;
+    return zcl_fj_svc_resp_is_ok(resp_buf, resp_len) ? 0 : 1;
 }

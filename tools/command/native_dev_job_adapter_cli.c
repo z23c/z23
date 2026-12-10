@@ -19,7 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -33,6 +35,11 @@
 #include <unistd.h>
 #endif
 
+static int64_t fj_svc_cli_now_ms(void)
+{
+    return clock_now_monotonic_ns() / 1000000;
+}
+
 #if !defined(_WIN32)
 static volatile sig_atomic_t g_fj_svc_stop = 0;
 
@@ -40,11 +47,6 @@ static void fj_svc_on_signal(int sig)
 {
     (void)sig;
     g_fj_svc_stop = 1;
-}
-
-static int64_t fj_svc_cli_now_ms(void)
-{
-    return clock_now_monotonic_ns() / 1000000;
 }
 
 static bool fj_svc_reap_child(pid_t pid)
@@ -117,8 +119,9 @@ int zcl_fj_svc_tunnel_rpc(const char *carrier, const char *route_file,
     if (timed_out) *timed_out = false;
     if (resp_buf && resp_cap) resp_buf[0] = '\0';
 #if defined(_WIN32)
-    (void)carrier; (void)route_file; (void)key_file; (void)req_json; (void)timeout_ms;
-    return -1;
+    (void)carrier;
+    return zcl_fj_svc_windows_rpc(route_file, key_file, req_json, resp_buf,
+                                  resp_cap, timeout_ms, timed_out);
 #else
     uint8_t key[FJ_SVC_KEY_BYTES];
     char why[128] = {0};
@@ -141,7 +144,6 @@ int zcl_fj_svc_tunnel_rpc(const char *carrier, const char *route_file,
 #endif
 }
 
-#if !defined(_WIN32)
 static bool fj_svc_resp_is_running(const char *resp_buf)
 {
     if (!resp_buf || !*resp_buf) return false;
@@ -161,17 +163,48 @@ static int fj_svc_wait_slice_rpc(const char *carrier, const char *route_file,
                                  int64_t rem_ms, char *resp_buf,
                                  size_t resp_cap, bool *timed_out)
 {
-    int64_t rem_s = rem_ms > 0 ? (rem_ms + 999) / 1000 : 1;
+    int64_t rem_s = 1 + (rem_ms - 1) / 1000;
     int64_t slice_s = rem_s > FJ_SVC_WAIT_SLICE_MAX_S ? FJ_SVC_WAIT_SLICE_MAX_S : rem_s;
+    int64_t slice_timeout_ms = slice_s * 1000 + 2000;
+    if (slice_timeout_ms > 30000) slice_timeout_ms = 30000;
     char slice_json[192];
     int n = snprintf(slice_json, sizeof slice_json,
                      "{\"operation\":\"wait\",\"job_id\":\"%s\",\"timeout_s\":%lld}",
                      job_id, (long long)slice_s);
     if (n <= 0 || (size_t)n >= sizeof slice_json) return -1;
     return zcl_fj_svc_tunnel_rpc(carrier, route_file, key_file, slice_json,
-                                 resp_buf, resp_cap, 30000, timed_out);
+                                 resp_buf, resp_cap, (int)slice_timeout_ms, timed_out);
 }
+
+static void fj_svc_wait_pause(void)
+{
+#if defined(_WIN32)
+    Sleep(200);
+#else
+    (void)poll(NULL, 0, 200);
 #endif
+}
+
+static int64_t fj_svc_wait_deadline(int64_t total_timeout_s)
+{
+    int64_t budget_s = total_timeout_s > 0 ? total_timeout_s : 1;
+    int64_t start = fj_svc_cli_now_ms();
+    return budget_s > (INT64_MAX - start) / 1000 ? INT64_MAX : start + budget_s * 1000;
+}
+
+static bool fj_svc_wait_retry_ready(int rc, const bool *timed_out, const char *resp_buf,
+                                    int64_t slice_start, int64_t deadline)
+{
+    if (rc != 0 || (timed_out && *timed_out) || !fj_svc_resp_is_running(resp_buf))
+        return false;
+    int64_t after = fj_svc_cli_now_ms();
+    if (after >= deadline) return false;
+    if (after - slice_start < 200) {
+        fj_svc_wait_pause();
+        if (fj_svc_cli_now_ms() >= deadline) return false;
+    }
+    return true;
+}
 
 int zcl_fj_svc_tunnel_wait_rpc(const char *carrier, const char *route_file,
                                const char *key_file, const char *job_id,
@@ -180,25 +213,18 @@ int zcl_fj_svc_tunnel_wait_rpc(const char *carrier, const char *route_file,
 {
     if (timed_out) *timed_out = false;
     if (resp_buf && resp_cap) resp_buf[0] = '\0';
-#if defined(_WIN32)
-    (void)carrier; (void)route_file; (void)key_file; (void)job_id;
-    (void)total_timeout_s;
-    return -1;
-#else
     if (!job_id || !*job_id) return -1;
-    int64_t budget_s = total_timeout_s > 0 ? total_timeout_s : 1;
-    int64_t deadline = fj_svc_cli_now_ms() + budget_s * 1000;
+    int64_t deadline = fj_svc_wait_deadline(total_timeout_s);
+    int rc = -1;
     for (;;) {
         int64_t now = fj_svc_cli_now_ms();
-        int rc = fj_svc_wait_slice_rpc(carrier, route_file, key_file, job_id,
-                                       deadline - now, resp_buf, resp_cap, timed_out);
-        if (rc != 0 || (timed_out && *timed_out) || !fj_svc_resp_is_running(resp_buf))
+        int64_t rem_ms = deadline - now;
+        if (rem_ms <= 0) return rc;
+        rc = fj_svc_wait_slice_rpc(carrier, route_file, key_file, job_id,
+                                   rem_ms, resp_buf, resp_cap, timed_out);
+        if (!fj_svc_wait_retry_ready(rc, timed_out, resp_buf, now, deadline))
             return rc;
-        int64_t after = fj_svc_cli_now_ms();
-        if (after >= deadline) return rc;
-        if (after - now < 200) (void)poll(NULL, 0, 200);
     }
-#endif
 }
 
 #if !defined(_WIN32)
