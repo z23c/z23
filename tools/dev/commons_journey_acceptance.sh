@@ -592,6 +592,7 @@ cj_build_peer_helper() {
     cc -std=c23 -O1 -w -D_GNU_SOURCE -ffunction-sections -fdata-sections \
         "${DHT_GC_SECTIONS_LDFLAGS[@]}" \
         -I"$REPO_ROOT/platform/modules/base/include" -I"$REPO_ROOT/platform/modules/sha3/include" -I"$REPO_ROOT/platform/modules/mlkem/include" \
+        -I"$REPO_ROOT/platform/modules/slhdsa/include" \
         -I"$REPO_ROOT/core/modules/crypto/include" -I"$REPO_ROOT/platform/modules/support/include" \
         -I"$REPO_ROOT/platform/modules/util/include" -I"$REPO_ROOT/platform/modules/platform/include" \
         -I"$REPO_ROOT/platform/modules/json/include" -I"$REPO_ROOT/core/modules/core/include" \
@@ -613,6 +614,10 @@ cj_build_peer_helper() {
         "$REPO_ROOT/platform/modules/sha3/src/sha3.c" \
         "$REPO_ROOT/platform/modules/mlkem/src/kpke.c" "$REPO_ROOT/platform/modules/mlkem/src/mlkem.c" \
         "$REPO_ROOT/platform/modules/mlkem/src/poly.c" "$REPO_ROOT/platform/modules/mlkem/src/sample.c" \
+        "$REPO_ROOT/platform/modules/slhdsa/src/fors.c" "$REPO_ROOT/platform/modules/slhdsa/src/hash.c" \
+        "$REPO_ROOT/platform/modules/slhdsa/src/params.c" "$REPO_ROOT/platform/modules/slhdsa/src/slhdsa.c" \
+        "$REPO_ROOT/platform/modules/slhdsa/src/slhdsa_envelope.c" "$REPO_ROOT/platform/modules/slhdsa/src/tree.c" \
+        "$REPO_ROOT/platform/modules/slhdsa/src/wots.c" \
         "$REPO_ROOT/core/modules/crypto/src/hmac_sha256.c" \
         "$REPO_ROOT/core/modules/crypto/src/hkdf_sha256.c" \
         "$REPO_ROOT/core/modules/crypto/src/chacha20poly1305.c" "$REPO_ROOT/core/modules/crypto/src/simd_dispatch.c" \
