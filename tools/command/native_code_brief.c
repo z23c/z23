@@ -23,6 +23,7 @@
 #include "base/frame.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex_focus.h"
+#include "codeindex/cyclomatic.h"
 #include "command/native_code_priv.h"
 #include "native_code_packet_priv.h"
 #include "native_fleet_objectives.h"
@@ -43,6 +44,7 @@
 
 #define CB_TAG "native.code.brief"
 #define CB_MAX_PATHS 16
+#define CB_MAX_HOT_FNS 8
 #define CB_PATH_CAP 256
 #define CB_TOPIC_MAX 64
 #define CB_BUDGET_DEFAULT 4096 /* a complete brief of a fact-rich file is ~3.3 KiB */
@@ -112,6 +114,13 @@ struct cb_budget {
     bool legacy;
 };
 
+struct cb_hot_fn {
+    char path[CB_PATH_CAP];
+    char function[CI_CYC_NAME_MAX + 16];
+    int line;
+    int m;
+};
+
 struct cb_brief {
     char paths[CB_MAX_PATHS][CB_PATH_CAP];
     size_t npaths;
@@ -128,6 +137,9 @@ struct cb_brief {
     struct cb_budget budgets[CB_MAX_PATHS];
     size_t nbudgets;
     bool cut_budgets;
+    struct cb_hot_fn hot_fns[CB_MAX_HOT_FNS];
+    size_t nhot_fns;
+    bool cut_hot_fns;
     struct cb_fact facts[CB_MAX_FACTS];
     size_t nfacts;
     size_t facts_total; /* every fact the paths name; rows can fall short of it */
@@ -709,6 +721,85 @@ static void cb_collect_file_budgets(struct cb_brief *b)
         fb->limit = legacy ? rec : 1500;
         fb->headroom = fb->limit - lines;
         fb->legacy = legacy;
+    }
+}
+
+static bool cb_hot_fn_ext_ok(const char *path)
+{
+    size_t n = strlen(path);
+    bool ext = (n > 2 && strcmp(path + n - 2, ".c") == 0) ||
+               (n > 2 && strcmp(path + n - 2, ".h") == 0) ||
+               (n > 4 && strcmp(path + n - 4, ".inc") == 0) ||
+               (n > 4 && strcmp(path + n - 4, ".def") == 0);
+    if (!ext)
+        return false;
+    if (strcmp(path, "vendor/tor_stub.c") == 0)
+        return true;
+    return strncmp(path, "vendor/", 7) != 0 &&
+           strncmp(path, "build/", 6) != 0 &&
+           strncmp(path, "test-tmp/", 9) != 0 &&
+           strncmp(path, ".z23", 4) != 0 &&
+           strstr(path, "/.z23") == NULL;
+}
+
+static bool cb_hot_fn_better(const struct cb_hot_fn *a,
+                             const struct cb_hot_fn *b)
+{
+    if (a->m != b->m)
+        return a->m > b->m;
+    int cmp = strcmp(a->path, b->path);
+    if (cmp != 0)
+        return cmp < 0;
+    return a->line < b->line;
+}
+
+static int cb_hot_fn_visit(const char *path, const char *name, int line, int m,
+                           void *ctx)
+{
+    if (m < CI_CYC_WARN_MIN)
+        return 0;
+    struct cb_brief *b = ctx;
+    struct cb_hot_fn cand;
+    memset(&cand, 0, sizeof(cand));
+    (void)snprintf(cand.path, sizeof(cand.path), "%s", path);
+    (void)snprintf(cand.function, sizeof(cand.function), "%s", name);
+    cand.line = line;
+    cand.m = m;
+    size_t pos;
+    if (b->nhot_fns < CB_MAX_HOT_FNS) {
+        pos = b->nhot_fns++;
+    } else if (cb_hot_fn_better(&cand, &b->hot_fns[CB_MAX_HOT_FNS - 1])) {
+        pos = CB_MAX_HOT_FNS - 1;
+    } else {
+        return 0;
+    }
+    b->hot_fns[pos] = cand;
+    while (pos > 0 && cb_hot_fn_better(&b->hot_fns[pos], &b->hot_fns[pos - 1])) {
+        struct cb_hot_fn tmp = b->hot_fns[pos - 1];
+        b->hot_fns[pos - 1] = b->hot_fns[pos];
+        b->hot_fns[pos] = tmp;
+        pos--;
+    }
+    return 0;
+}
+
+static void cb_collect_hot_functions(struct cb_brief *b)
+{
+    if (!b->root || !b->root[0] || !b->fr || b->npaths == 0)
+        return;
+    for (size_t i = 0; i < b->npaths; i++) {
+        if (!cb_hot_fn_ext_ok(b->paths[i]))
+            continue;
+        char full[CB_PATH_CAP + 1024];
+        int fn = snprintf(full, sizeof(full), "%s/%s", b->root, b->paths[i]);
+        if (fn <= 0 || (size_t)fn >= sizeof(full))
+            continue;
+        size_t len = 0;
+        const char *text = code_read_source_file(b->fr, full, 524288u, &len);
+        if (!text || len == 0)
+            continue;
+        (void)ci_cyclomatic_scan_text(text, b->paths[i], cb_hot_fn_visit, b,
+                                      NULL, 0);
     }
 }
 
@@ -1630,13 +1721,13 @@ static bool cb_push_failure(struct json_value *data, const struct cb_brief *b)
 static bool cb_push_cut(struct json_value *data, const struct cb_brief *b)
 {
     static const char *const names[] = {"lessons", "failure", "capabilities",
-                                        "file_budgets", "facts", "tests",
-                                        "owner_rules", "owners", "revision",
-                                        "next"};
+                                        "file_budgets", "hot_functions", "facts",
+                                        "tests", "owner_rules", "owners",
+                                        "revision", "next"};
     const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_caps,
-                          b->cut_budgets, b->cut_facts, b->cut_tests,
-                          b->cut_rules, b->cut_owners, b->cut_revision,
-                          b->cut_next};
+                          b->cut_budgets, b->cut_hot_fns, b->cut_facts,
+                          b->cut_tests, b->cut_rules, b->cut_owners,
+                          b->cut_revision, b->cut_next};
     struct json_value arr;
     bool any = false, ok = true;
     json_init(&arr);
@@ -1713,6 +1804,33 @@ static bool cb_push_file_budgets(struct json_value *data,
         json_free(&o);
     }
     if (ok) ok = json_push_kv(data, "file_budgets", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+static bool cb_push_hot_functions(struct json_value *data,
+                                  const struct cb_brief *b)
+{
+    if (b->nhot_fns == 0)
+        return true;
+    struct json_value arr;
+    bool ok = true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (size_t i = 0; ok && i < b->nhot_fns; i++) {
+        struct json_value o;
+        json_init(&o);
+        json_set_object(&o);
+        ok = json_push_kv_str(&o, "path", b->hot_fns[i].path) &&
+             json_push_kv_str(&o, "function", b->hot_fns[i].function) &&
+             json_push_kv_int(&o, "line", b->hot_fns[i].line) &&
+             json_push_kv_int(&o, "m", b->hot_fns[i].m) &&
+             json_push_kv_int(&o, "cap", CI_CYC_MAX) &&
+             json_push_kv_int(&o, "headroom", CI_CYC_MAX - b->hot_fns[i].m) &&
+             json_push_back(&arr, &o);
+        json_free(&o);
+    }
+    if (ok) ok = json_push_kv(data, "hot_functions", &arr);
     json_free(&arr);
     return ok;
 }
@@ -1840,10 +1958,30 @@ static bool cb_build(const struct cb_brief *b, struct json_value *data)
     return json_push_kv_str(data, "schema", "zcl.code_guide_brief.v1") &&
            cb_push_provenance(data, b) && cb_push_routing(data, b) &&
            cb_push_capabilities(data, b) && cb_push_file_budgets(data, b) &&
-           cb_push_facts(data, b) &&
+           cb_push_hot_functions(data, b) && cb_push_facts(data, b) &&
            cb_push_lesson_evidence(data, b) &&
            ((b->cut_next && b->nnext == 0) || cb_push_next_cmds(data, b)) &&
            cb_push_cut(data, b);
+}
+
+static bool cb_reduce_advisories(struct cb_brief *b)
+{
+    if (b->nhot_fns) {
+        b->nhot_fns--;
+        b->cut_hot_fns = true;
+    } else if (b->ncaps) {
+        b->ncaps--;
+        b->cut_caps = true;
+    } else if (b->nbudgets) {
+        b->nbudgets--;
+        b->cut_budgets = true;
+    } else if (b->nfacts) {
+        b->nfacts--;
+        b->cut_facts = true;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 /* Remove the lowest-priority content that is left; false when none is. */
@@ -1857,15 +1995,8 @@ static bool cb_reduce(struct cb_brief *b)
         b->cut_failure = true;
     } else if (!b->cut_lessons) {
         b->cut_lessons = true;
-    } else if (b->ncaps) {
-        b->ncaps--;
-        b->cut_caps = true;
-    } else if (b->nbudgets) {
-        b->nbudgets--;
-        b->cut_budgets = true;
-    } else if (b->nfacts) {
-        b->nfacts--;
-        b->cut_facts = true;
+    } else if (cb_reduce_advisories(b)) {
+        return true;
     } else if (b->ntests) {
         b->ntests--;
         b->cut_tests = true;
@@ -1946,6 +2077,7 @@ void zcl_code_brief_render(const struct zcl_command_request *request,
     cb_collect_tests(b);
     cb_collect_capabilities(b);
     cb_collect_file_budgets(b);
+    cb_collect_hot_functions(b);
     cb_collect_facts(b);
     cb_collect_failure(b);
     cb_collect_lessons(request, b);

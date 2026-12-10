@@ -1,0 +1,6 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: declared module capabilities for cyclomatic.c (pure in-memory C23
+ * lexer/complexity scanner; CAP_FS_WRITE covers safe_alloc stderr diagnostics).
+ */
+ZCL_MODULE_CAPABILITY("cognition/modules/codeindex/src/cyclomatic.c", CAP_FS_WRITE, "In-memory C23 McCabe cyclomatic-complexity scanner; CAP_FS_WRITE via safe_alloc diagnostic stderr stream")

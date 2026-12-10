@@ -7857,7 +7857,8 @@ LINTC_CFLAGS = -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
     -Iplatform/modules/base/include \
     -Iplatform/modules/sha3/include -Iplatform/modules/platform/include \
     -Iplatform/modules/util/include -Icontexts/commons/packages/zsha256/include \
-    -Icognition/modules/kpi/include -Iengine/modules/chainlog/include \
+    -Icognition/modules/kpi/include -Icognition/modules/codeindex/include \
+    -Iengine/modules/chainlog/include \
     $(ZCL_PLATFORM_CPPFLAGS) $(REPRO_CFLAGS)
 # Base-relative premise selection (tools/lint/lintc/premise.h): the premise
 # core, its `select --dry` / `premise` subcommands, and `unit-exec`, the
@@ -7875,7 +7876,8 @@ LINTC_NODE_SRCS = platform/modules/sha3/src/sha3.c contexts/commons/packages/zsh
     platform/modules/base/src/log_level.c platform/modules/base/src/result.c \
     platform/modules/base/src/safe_alloc.c \
     cognition/modules/kpi/src/kpi_metrics.c cognition/modules/kpi/src/kpi_cmd.c \
-    cognition/modules/kpi/src/kpi_floor.c
+    cognition/modules/kpi/src/kpi_floor.c \
+    cognition/modules/codeindex/src/cyclomatic.c
 LINTC_NODE_OBJS = $(LINTC_NODE_SRCS:%.c=build/lintc-obj/node/%.o)
 # Every lintc source (gates, their selftests, the premise and unit-exec runtime,
 # and main.c), globbed so a new file under tools/lint/lintc/ is compiled without

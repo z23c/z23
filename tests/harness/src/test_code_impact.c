@@ -3100,12 +3100,78 @@ _test_next:;
     return failures;
 }
 
+static int test_code_guide_hot_functions(void)
+{
+    int failures = 0;
+    char root[256] = {0};
+    struct zcl_command_reply hot_reply, cool_reply;
+    zcl_command_reply_init(&hot_reply, "zcl.test.code_guide.v1");
+    zcl_command_reply_init(&cool_reply, "zcl.test.code_guide.v1");
+    TEST("code.guide surfaces near-cap hot_functions (M >= 12) sorted descending and omits cool files") {
+        ASSERT(test_mkdtemp(root, sizeof(root), "cg_hot"));
+        static const char k_hot_src[] =
+            "int simple_fn(int x) { return x > 0 ? 1 : 0; }\n"
+            "int warm_fn(int x) {\n"
+            "    if (x==1||x==2||x==3||x==4||x==5||x==6||x==7||x==8||x==9||x==10||x==11) return 1;\n"
+            "    return 0;\n"
+            "}\n"
+            "int hottest_fn(int x) {\n"
+            "    if (x==1||x==2||x==3||x==4||x==5||x==6||x==7||x==8||x==9||x==10||x==11||x==12||x==13) return 1;\n"
+            "    return 0;\n"
+            "}\n";
+        static const char k_cool_src[] =
+            "int cool_fn(int x) { return x > 0 ? 1 : 0; }\n";
+        ASSERT(ci_impact_mk_write(root, "engine/src/hot.c", k_hot_src));
+        ASSERT(ci_impact_mk_write(root, "engine/src/cool.c", k_cool_src));
+        ASSERT(ci_impact_mk_write(root, "docs/note.md", "# not C\n"));
+
+        struct json_value in1;
+        json_init(&in1);
+        json_set_object(&in1);
+        ASSERT(json_push_kv_str(&in1, "paths", "engine/src/hot.c,docs/note.md"));
+        struct zcl_command_context ctx = {.source_root = root};
+        struct zcl_command_request req1 = {.input = &in1, .context = &ctx};
+        zcl_native_handle_code_guide(&req1, &hot_reply);
+        json_free(&in1);
+        ASSERT_EQ(hot_reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *hf = json_get(&hot_reply.data, "hot_functions");
+        ASSERT(hf && hf->type == JSON_ARR && json_size(hf) == 2);
+        const struct json_value *h0 = json_at(hf, 0);
+        const struct json_value *h1 = json_at(hf, 1);
+        ASSERT(strcmp(json_get_str(json_get(h0, "function")), "hottest_fn") == 0);
+        ASSERT_EQ(json_get_int(json_get(h0, "m")), 14);
+        ASSERT_EQ(json_get_int(json_get(h0, "cap")), 15);
+        ASSERT_EQ(json_get_int(json_get(h0, "headroom")), 1);
+        ASSERT(strcmp(json_get_str(json_get(h1, "function")), "warm_fn") == 0);
+        ASSERT_EQ(json_get_int(json_get(h1, "m")), 12);
+        ASSERT_EQ(json_get_int(json_get(h1, "headroom")), 3);
+
+        struct json_value in2;
+        json_init(&in2);
+        json_set_object(&in2);
+        ASSERT(json_push_kv_str(&in2, "paths", "engine/src/cool.c"));
+        struct zcl_command_request req2 = {.input = &in2, .context = &ctx};
+        zcl_native_handle_code_guide(&req2, &cool_reply);
+        json_free(&in2);
+        ASSERT_EQ(cool_reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT(json_get(&cool_reply.data, "hot_functions") == NULL);
+        PASS();
+    }
+_test_next:;
+    zcl_command_reply_free(&hot_reply);
+    zcl_command_reply_free(&cool_reply);
+    if (root[0])
+        test_rm_rf_recursive(root);
+    return failures;
+}
+
 int test_code_impact(void)
 {
     int failures = 0;
     failures += test_code_group_merge_loss();
     failures += test_code_guide_capabilities();
     failures += test_code_guide_file_budgets();
+    failures += test_code_guide_hot_functions();
     failures += test_code_name_route_order();
     failures += test_code_navigation_selected_root();
     failures += test_code_territory_selected_root();
