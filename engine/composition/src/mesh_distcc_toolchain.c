@@ -17,6 +17,7 @@ static zcl_once_t g_fp_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_fp_mu;
 static bool g_fp_cached = false;
 static uint8_t g_fp_cached_val[32];
+static char g_fp_driver[ZCL_TOOLCHAIN_PATH_SIZE];
 
 #ifdef ZCL_TESTING
 static bool g_fp_override_set = false;
@@ -83,7 +84,8 @@ static bool mdt_toolchain_query(void *ctx, const char *const argv[],
 #endif
 }
 
-static bool mdt_compute_local_fp(uint8_t out_fp[32])
+static bool mdt_compute_local_fp(uint8_t out_fp[32],
+                                 char driver[ZCL_TOOLCHAIN_PATH_SIZE])
 {
     memset(out_fp, 0, 32);
     struct platform_toolchain_descriptor desc;
@@ -110,10 +112,14 @@ static bool mdt_compute_local_fp(uint8_t out_fp[32])
     sha3_256_write(&abi, (const uint8_t *)desc.platform_contract,
                    strlen(desc.platform_contract) + 1u);
     sha3_256_finalize(&abi, tid.abi_digest);
-    return vcs_dist_toolchain_fingerprint(&tid, out_fp);
+    if (!vcs_dist_toolchain_fingerprint(&tid, out_fp))
+        return false;
+    memcpy(driver, desc.compiler_driver, strlen(desc.compiler_driver) + 1u);
+    return true;
 }
 
-bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
+bool mesh_distcc_local_toolchain_fp_with_driver(
+    uint8_t out_fp[32], char driver[ZCL_TOOLCHAIN_PATH_SIZE])
 {
     if (!out_fp)
         return false;
@@ -123,26 +129,39 @@ bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
 #ifdef ZCL_TESTING
     if (g_fp_override_set) {
         memcpy(out_fp, g_fp_override, 32);
+        if (driver)
+            driver[0] = '\0';
         zcl_mutex_unlock(&g_fp_mu);
         return true;
     }
 #endif
     if (g_fp_cached) {
         memcpy(out_fp, g_fp_cached_val, 32);
+        if (driver)
+            memcpy(driver, g_fp_driver, strlen(g_fp_driver) + 1u);
         zcl_mutex_unlock(&g_fp_mu);
         return true;
     }
     zcl_mutex_unlock(&g_fp_mu);
 
     uint8_t computed[32];
-    if (!mdt_compute_local_fp(computed))
+    char resolved[ZCL_TOOLCHAIN_PATH_SIZE];
+    if (!mdt_compute_local_fp(computed, resolved))
         return false;
     zcl_mutex_lock(&g_fp_mu);
     memcpy(g_fp_cached_val, computed, 32);
+    memcpy(g_fp_driver, resolved, strlen(resolved) + 1u);
     g_fp_cached = true;
     memcpy(out_fp, computed, 32);
+    if (driver)
+        memcpy(driver, resolved, strlen(resolved) + 1u);
     zcl_mutex_unlock(&g_fp_mu);
     return true;
+}
+
+bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
+{
+    return mesh_distcc_local_toolchain_fp_with_driver(out_fp, NULL);
 }
 
 #ifdef ZCL_TESTING

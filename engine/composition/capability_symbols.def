@@ -1766,6 +1766,7 @@ ZCL_CAPABILITY_SYMBOL("CreateWaitableTimerW", CAP_CLOCK, "Creates a kernel timer
 ZCL_CAPABILITY_SYMBOL("GetProcessTimes", CAP_CLOCK, "Reports process CPU time.")
 ZCL_CAPABILITY_SYMBOL("GetTickCount64", CAP_CLOCK, "Reads the Windows monotonic uptime clock.")
 ZCL_CAPABILITY_SYMBOL("GetSystemTimeAsFileTime", CAP_CLOCK, "Reads wall time.")
+ZCL_CAPABILITY_SYMBOL("GetSystemTimes", CAP_CLOCK, "Reports host idle, kernel and user CPU time.")
 ZCL_CAPABILITY_SYMBOL("GetThreadTimes", CAP_CLOCK, "Reports thread CPU time.")
 ZCL_CAPABILITY_SYMBOL("MsgWaitForMultipleObjects", CAP_CLOCK,
     "Its timeout makes the result depend on elapsed time.")

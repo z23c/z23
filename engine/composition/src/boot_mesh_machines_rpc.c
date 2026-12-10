@@ -144,6 +144,15 @@ static bool mesh_machine_compute_int(const struct json_value *compute,
     return json_push_kv_int(clean, key, number);
 }
 
+static bool mesh_machine_compute_toolchain(const struct json_value *compute,
+                                           struct json_value *clean)
+{
+    const char *fp = json_get_str(json_get(compute, "toolchain_fp"));
+    uint8_t decoded[MESH_STATUS_COMPUTE_TOOLCHAIN_FP_BYTES];
+    return !zcl_hex_decode_lower(fp, decoded, sizeof(decoded)) ||
+           json_push_kv_str(clean, "toolchain_fp", fp);
+}
+
 static bool mesh_machine_compute_scalars(const struct json_value *compute,
                                          struct json_value *clean)
 {
@@ -164,7 +173,7 @@ static bool mesh_machine_compute_scalars(const struct json_value *compute,
     const struct json_value *c23 = json_get(compute, "c23_ready");
     if (ok && c23 && c23->type == JSON_BOOL)
         ok = json_push_kv_bool(clean, "c23_ready", json_get_bool(c23));
-    return ok;
+    return ok && mesh_machine_compute_toolchain(compute, clean);
 }
 
 /* Bounded, token-clean AI driver names; malformed entries are dropped and
@@ -212,11 +221,21 @@ static void mesh_machine_compute_json(struct json_value *item,
     json_init(&clean);
     json_set_object(&clean);
     bool ok = mesh_machine_compute_scalars(compute, &clean) &&
+              mesh_machine_compute_int(compute, "disk_free_mib",
+                                       MESH_STATUS_COMPUTE_DISK_MAX_MIB, &clean) &&
               mesh_machine_compute_ai(compute, &clean);
     if (ok && json_size(&clean) > 0)
         (void)json_push_kv(item, "compute", &clean);
     json_free(&clean);
 }
+
+#ifdef ZCL_TESTING
+void mesh_status_compute_test_project(struct json_value *item,
+                                      const struct json_value *capsule)
+{
+    mesh_machine_compute_json(item, capsule);
+}
+#endif
 
 /* Project allowlisted status facts and the peer's mind row from the stored
  * receipt. Tip height, peer count and Tor state are copied only when present

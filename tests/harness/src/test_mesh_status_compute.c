@@ -8,6 +8,7 @@
 #include "command/cli_render.h"
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_status_compute.h"
+#include "config/mesh_distcc.h"
 #include "base/hex.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
@@ -22,11 +23,13 @@
 #define MSC_NOW INT64_C(2500)
 #define MSC_ID_A "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define MSC_ID_B "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+#define MSC_FP "abababababababababababababababababababababababababababababababab"
 
 static const char msc_good_compute[] =
     "{\"arch\":\"linux-x86_64\",\"cpu_cores\":32,\"load1_centi\":150,"
     "\"spare_cores_centi\":2850,\"ram_total_mib\":64224,"
-    "\"ram_avail_mib\":80896,\"c23_ready\":true,"
+    "\"ram_avail_mib\":80896,\"disk_free_mib\":8192,\"c23_ready\":true,"
+    "\"toolchain_fp\":\"" MSC_FP "\","
     "\"ai_drivers\":[\"opencode\",\"agy\"]}";
 /* A fixed advertisement every assertion can pin exactly. */
 static void msc_fill(struct mesh_status_compute *c)
@@ -38,7 +41,11 @@ static void msc_fill(struct mesh_status_compute *c)
     c->spare_cores_centi = 2850;
     c->ram_total_mib = 64224;
     c->ram_avail_mib = 80896;
+    c->disk_free_mib = 8192;
     c->c23_ready = true;
+    memset(c->toolchain_fp, 0xab, sizeof(c->toolchain_fp));
+    c->toolchain_fp_valid = true;
+    c->toolchain_verified_c23 = true;
     c->ai_count = 2;
     snprintf(c->ai_drivers[0], sizeof(c->ai_drivers[0]), "opencode");
     snprintf(c->ai_drivers[1], sizeof(c->ai_drivers[1]), "agy");
@@ -202,6 +209,8 @@ static int msc_case_capsule(void)
         ASSERT_EQ(json_get_int(json_get(compute, "cpu_cores")), 32);
         ASSERT_EQ(json_get_int(json_get(compute, "spare_cores_centi")), 2850);
         ASSERT_EQ(json_get_int(json_get(compute, "ram_avail_mib")), 80896);
+        ASSERT_EQ(json_get_int(json_get(compute, "disk_free_mib")), 8192);
+        ASSERT_STR_EQ(json_get_str(json_get(compute, "toolchain_fp")), MSC_FP);
         ASSERT(json_get_bool(json_get(compute, "c23_ready")));
         const struct json_value *ai = json_get(compute, "ai_drivers");
         ASSERT_STR_EQ(json_get_str(json_at(ai, 1)), "agy");
@@ -218,6 +227,8 @@ static int msc_case_capsule(void)
             compute = json_get(&doc, "compute");
             ai = json_get(compute, "ai_drivers");
             if (compute) {
+                ASSERT_STR_EQ(json_get_str(json_get(compute, "toolchain_fp")),
+                              MSC_FP);
                 bool shed = json_get_bool(json_get(compute, "ai_truncated"));
                 if (shed)
                     saw_shed = true;
@@ -233,6 +244,54 @@ static int msc_case_capsule(void)
     } _test_next:;
     return failures;
 }
+static int msc_case_unknown(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: unknown workspace and compiler stay absent") {
+        struct mesh_status_compute c;
+        msc_fill(&c);
+        c.disk_free_mib = -1;
+        c.toolchain_fp_valid = false;
+        c.toolchain_verified_c23 = false;
+        char base[128];
+        uint8_t out[MESH_STATUS_CAPSULE_MAX + 1];
+        size_t len;
+        struct json_value doc;
+        ASSERT(msc_capsule(&c, base, sizeof(base), 0, out, &len));
+        ASSERT(json_read(&doc, (const char *)out, len));
+        const struct json_value *compute = json_get(&doc, "compute");
+        ASSERT(compute && !json_get(compute, "disk_free_mib") &&
+               !json_get(compute, "toolchain_fp") &&
+               !json_get_bool(json_get(compute, "c23_ready")));
+        json_free(&doc);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int msc_case_non_c23(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: fingerprinted non-C23 compiler is unready") {
+        struct mesh_status_compute c;
+        msc_fill(&c);
+        c.toolchain_verified_c23 = false;
+        char base[128];
+        uint8_t out[MESH_STATUS_CAPSULE_MAX + 1];
+        size_t len;
+        struct json_value doc;
+        ASSERT(msc_capsule(&c, base, sizeof(base), 0, out, &len));
+        ASSERT(json_read(&doc, (const char *)out, len));
+        const struct json_value *compute = json_get(&doc, "compute");
+        ASSERT_STR_EQ(json_get_str(json_get(compute, "toolchain_fp")), MSC_FP);
+        const struct json_value *ready = json_get(compute, "c23_ready");
+        ASSERT(ready && ready->type == JSON_BOOL && !json_get_bool(ready));
+        json_free(&doc);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int msc_case_cache(void)
 {
     int failures = 0;
@@ -253,6 +312,43 @@ static int msc_case_cache(void)
     } _test_next:;
     return failures;
 }
+
+static unsigned msc_c23_attempts;
+
+static bool msc_verify_c23_on_retry(const char *driver)
+{
+    (void)driver;
+    return ++msc_c23_attempts > 1;
+}
+
+static int msc_case_toolchain_retry(void)
+{
+    int failures = 0;
+    const uint8_t fingerprint[MESH_STATUS_COMPUTE_TOOLCHAIN_FP_BYTES] = {0xab};
+    struct mesh_status_compute snapshot;
+    msc_c23_attempts = 0;
+    mesh_status_compute_test_reset_toolchain();
+    mesh_distcc_test_set_toolchain_fp(fingerprint);
+    TEST("mesh status compute: C23 probe retries with a cached fingerprint") {
+        ASSERT(mesh_status_compute_test_refresh_toolchain(1000, msc_verify_c23_on_retry));
+        mesh_status_compute_snapshot(&snapshot);
+        ASSERT(snapshot.toolchain_fp_valid);
+        ASSERT(!snapshot.c23_ready);
+        ASSERT(mesh_status_compute_test_refresh_toolchain(60999, msc_verify_c23_on_retry));
+        ASSERT_EQ(msc_c23_attempts, 1);
+        ASSERT(mesh_status_compute_test_refresh_toolchain(61000, msc_verify_c23_on_retry));
+        mesh_status_compute_snapshot(&snapshot);
+        ASSERT(snapshot.c23_ready);
+        ASSERT(memcmp(snapshot.toolchain_fp, fingerprint, sizeof(fingerprint)) == 0);
+        ASSERT(mesh_status_compute_test_refresh_toolchain(361000, msc_verify_c23_on_retry));
+        ASSERT_EQ(msc_c23_attempts, 2);
+        PASS();
+    } _test_next:;
+    mesh_distcc_test_clear_toolchain_fp();
+    mesh_status_compute_test_reset_toolchain();
+    return failures;
+}
+
 static int msc_case_rpc(const char *good, const char *hostile,
                         const char *absent, const char *nonobject)
 {
@@ -263,13 +359,15 @@ static int msc_case_rpc(const char *good, const char *hostile,
             "\"compute\":{\"arch\":\"Bad Arch;;\",\"cpu_cores\":-5,"
             "\"load1_centi\":\"x\",\"spare_cores_centi\":99999999999,"
             "\"ram_total_mib\":99999999999,\"ram_avail_mib\":false,"
+            "\"disk_free_mib\":-1,\"toolchain_fp\":\"" MSC_ID_A "0\","
             "\"c23_ready\":\"yes\",\"ai_drivers\":[\"ok\","
             "\"Bad Driver\",\"curl\",\"wget\",\"ssh\",\"docker\","
             "\"podman\",\"jq\",\"git\",\"extra\"]}}";
-        char good_capsule[256];
-        ASSERT(snprintf(good_capsule, sizeof(good_capsule),
+        char good_capsule[512];
+        int written = snprintf(good_capsule, sizeof(good_capsule),
                         "{\"schema\":\"zcl.machine_mesh_identity.v1\","
-                        "\"compute\":%s}", msc_good_compute) > 0);
+                        "\"compute\":%s}", msc_good_compute);
+        ASSERT(written > 0 && (size_t)written < sizeof(good_capsule));
         struct json_value doc;
         json_init(&doc);
         ASSERT(msc_render(good, good_capsule, &doc));
@@ -280,6 +378,8 @@ static int msc_case_rpc(const char *good, const char *hostile,
         ASSERT_STR_EQ(json_get_str(json_get(compute, "arch")),
                       "linux-x86_64");
         ASSERT_EQ(json_get_int(json_get(compute, "cpu_cores")), 32);
+        ASSERT_EQ(json_get_int(json_get(compute, "disk_free_mib")), 8192);
+        ASSERT_STR_EQ(json_get_str(json_get(compute, "toolchain_fp")), MSC_FP);
         ASSERT(json_get_bool(json_get(compute, "c23_ready")));
         const struct json_value *ai = json_get(compute, "ai_drivers");
         ASSERT(ai && json_size(ai) == 2);
@@ -295,6 +395,8 @@ static int msc_case_rpc(const char *good, const char *hostile,
         ASSERT(!json_get(compute, "ram_total_mib") &&
                !json_get(compute, "ram_avail_mib") &&
                !json_get(compute, "c23_ready"));
+        ASSERT(!json_get(compute, "disk_free_mib") &&
+               !json_get(compute, "toolchain_fp"));
         ai = json_get(compute, "ai_drivers");
         ASSERT(ai && json_size(ai) == 8);
         ASSERT_STR_EQ(json_get_str(json_at(ai, 0)), "ok");
@@ -377,7 +479,10 @@ int test_mesh_status_compute(void)
 {
     int failures = 0;
     failures += msc_case_capsule();
+    failures += msc_case_unknown();
+    failures += msc_case_non_c23();
     failures += msc_case_cache();
+    failures += msc_case_toolchain_retry();
     failures += msc_rpc_run();
     failures += msc_case_cli();
     printf("=== mesh_status_compute: %d failures ===\n", failures);

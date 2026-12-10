@@ -2,6 +2,7 @@
  * purpose: Bounded, sync-subordinate refresh of paired-machine status. */
 
 #include "config/boot_mesh_status.h"
+#include "config/boot_mesh_status_compute.h"
 
 #include "config/boot_internal.h"
 #include "config/db_service.h"
@@ -19,6 +20,8 @@
 #include "util/mem_pressure.h"
 #include "util/supervisor.h"
 #include "util/sync.h"
+#include "util/thread_registry.h"
+#include "platform/clock.h"
 #include "platform/time_compat.h"
 
 #include <limits.h>
@@ -60,6 +63,14 @@ static struct mesh_refresh_cooldown
 static int64_t g_refresh_last_admit;
 static uint64_t g_refresh_completed;
 
+/* Protected by g_refresh_lock. Pending stays set while the probe runs.
+ * Join ownership stays with thread_registry (NULL out_tid) so a stalled
+ * compiler filesystem never blocks node shutdown indefinitely. */
+static zcl_cond_t g_toolchain_cond;
+static bool g_toolchain_active;
+static bool g_toolchain_pending;
+static bool g_toolchain_stopping;
+
 enum refresh_phase { REFRESH_IDLE, REFRESH_PLUGIN_CACHE, REFRESH_LOCK,
     REFRESH_POLL, REFRESH_RESOURCES, REFRESH_PAIRING_LIST, REFRESH_BEGIN };
 static _Atomic int g_refresh_phase;
@@ -97,6 +108,7 @@ static void refresh_lock(void)
                 &g_refresh_lock_state, &expected, 1, memory_order_acq_rel,
                 memory_order_acquire)) {
             zcl_mutex_init(&g_refresh_lock);
+            zcl_cond_init(&g_toolchain_cond);
             atomic_store_explicit(&g_refresh_lock_state, 2,
                                   memory_order_release);
         } else {
@@ -106,6 +118,50 @@ static void refresh_lock(void)
         }
     }
     zcl_mutex_lock(&g_refresh_lock);
+}
+
+static void *refresh_toolchain_worker(void *arg)
+{
+    (void)arg;
+    refresh_lock();
+    while (!g_toolchain_stopping && !thread_registry_shutdown_requested()) {
+        if (!g_toolchain_pending) {
+            zcl_cond_wait(&g_toolchain_cond, &g_refresh_lock);
+            continue;
+        }
+        zcl_mutex_unlock(&g_refresh_lock);
+        (void)mesh_status_compute_refresh_toolchain();
+        refresh_lock();
+        g_toolchain_pending = false;
+    }
+    g_toolchain_active = false;
+    zcl_cond_broadcast(&g_toolchain_cond);
+    zcl_mutex_unlock(&g_refresh_lock);
+    return NULL;
+}
+
+static void refresh_ensure_toolchain_worker_locked(void)
+{
+    if (g_toolchain_active || g_toolchain_stopping)
+        return;
+    g_toolchain_pending = false;
+    g_toolchain_active = true;
+    int rc = thread_registry_spawn("mesh-toolchain-probe", // thread-supervision-ok:one bounded probe at a time, registry-owned bounded join at shutdown
+                                   refresh_toolchain_worker, NULL,
+                                   NULL);
+    if (rc != 0) {
+        g_toolchain_active = false;
+        LOG_ERROR("net.mesh_status", "Could not start the compiler probe worker (error %d)", rc);
+    }
+}
+
+static void refresh_schedule_toolchain(void)
+{
+    refresh_ensure_toolchain_worker_locked();
+    if (g_toolchain_active && !g_toolchain_pending) {
+        g_toolchain_pending = true;
+        zcl_cond_signal(&g_toolchain_cond);
+    }
 }
 
 static bool refresh_row_from_receipt(
@@ -346,10 +402,13 @@ static void refresh_tick(struct liveness_contract *contract)
     if (now > 0)
         refresh_poll(svc, now);
     refresh_phase_set(REFRESH_RESOURCES);
-    if (now > 0 && refresh_resources_allow(svc))
+    bool admitted = now > 0 && refresh_resources_allow(svc);
+    if (admitted) {
         refresh_begin_one(svc, now);
-    else
+        refresh_schedule_toolchain();
+    } else {
         supervisor_progress_idle(g_refresh_child);
+    }
     zcl_mutex_unlock(&g_refresh_lock);
     refresh_phase_set(REFRESH_IDLE);
 }
@@ -383,6 +442,8 @@ void boot_mesh_status_refresh_start(struct boot_svc_ctx *svc)
         supervisor_set_deadline(g_refresh_child, 30);
         supervisor_set_progress_exempt(
             g_refresh_child, "paired peers may be absent indefinitely");
+        g_toolchain_stopping = false;
+        refresh_ensure_toolchain_worker_locked();
     } else {
         g_refresh_svc = NULL;
         LOG_ERROR("net.mesh_status", "Could not start automatic status updates for paired computers; check the startup log for related errors");
@@ -396,12 +457,25 @@ void boot_mesh_status_refresh_shutdown(void)
     supervisor_child_id child = g_refresh_child;
     g_refresh_child = SUPERVISOR_INVALID_ID;
     g_refresh_svc = NULL;
+    g_toolchain_stopping = true;
+    g_toolchain_pending = false;
+    zcl_cond_broadcast(&g_toolchain_cond);
     memset(g_refresh_slots, 0, sizeof(g_refresh_slots));
     memset(g_refresh_cooldowns, 0, sizeof(g_refresh_cooldowns));
     zcl_mutex_unlock(&g_refresh_lock);
     if (child != SUPERVISOR_INVALID_ID)
         supervisor_unregister(child);
-    /* Barrier with a callback already snapshotted by the supervisor. */
-    refresh_lock();
-    zcl_mutex_unlock(&g_refresh_lock);
+    /* Bounded wait for the probe worker to observe stop; if a compiler
+     * filesystem stalls, thread_registry_join_all enforces the final deadline. */
+    bool still_active = false;
+    for (int i = 0; i < 200; i++) {
+        refresh_lock();
+        still_active = g_toolchain_active;
+        zcl_mutex_unlock(&g_refresh_lock);
+        if (!still_active)
+            break;
+        platform_sleep_ms(10);
+    }
+    if (still_active)
+        LOG_WARN("net.mesh_status", "Compiler probe worker did not exit within 2s; deferring to thread_registry bounded shutdown");
 }

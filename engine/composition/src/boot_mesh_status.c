@@ -1222,6 +1222,9 @@ enum boot_mesh_status_poll_state boot_mesh_status_poll(
 
 void boot_mesh_status_wire(struct boot_svc_ctx *svc)
 {
+    const char *workspace = svc ? getenv("ZCL_DEV_SOURCE_ROOT") : NULL;
+    if (workspace && workspace[0])
+        mesh_status_compute_set_workspace_path(workspace);
     mesh_lock();
     g_mesh_svc = svc;
     g_mesh_generation++;
@@ -1239,6 +1242,7 @@ void boot_mesh_status_shutdown(void)
 {
     boot_mesh_redial_shutdown();
     boot_mesh_status_refresh_shutdown();
+    mesh_status_compute_set_workspace_path(NULL);
     boot_mesh_route_reset();
     mesh_lock();
     g_mesh_svc = NULL;

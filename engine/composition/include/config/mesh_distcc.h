@@ -4,6 +4,7 @@
 #ifndef ZCL_CONFIG_MESH_DISTCC_H
 #define ZCL_CONFIG_MESH_DISTCC_H
 
+#include "platform/toolchain.h"
 #include "vcs/dist_compile_wire.h"
 
 #include <stdbool.h>
@@ -42,6 +43,11 @@ void mesh_distcc_shutdown(void);
 /* Compute (and cache) this host's path-free vcs_dist_toolchain_fingerprint.
  * Returns false on probe failure. */
 bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32]);
+
+/* Return the fingerprint and the resolved driver it identifies together.
+ * A test fingerprint override has no driver. */
+bool mesh_distcc_local_toolchain_fp_with_driver(
+    uint8_t out_fp[32], char driver[ZCL_TOOLCHAIN_PATH_SIZE]);
 
 /* Open a "c23cc" stream to an established Noise peer, stream a raw v1
  * compile request, and wait up to timeout_ms for the decoded response.
