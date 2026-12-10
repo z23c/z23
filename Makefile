@@ -1051,7 +1051,7 @@ TOR_PROVENANCE_BIN = $(BIN_DIR)/z23-tor-provenance
 # other tool binary instead of provisioning their sources.
 REPRO_NETWORK_POLICY_SELFTEST_BIN ?= $(BIN_DIR)/repro-network-policy-selftest
 BUILD_EPOCH_INTEGRITY_LINT_BIN ?= $(BIN_DIR)/build-epoch-integrity
-CHECKOUT_LOCK_SELFTEST_LINT_BIN ?= $(BIN_DIR)/checkout-lock-selftest
+CHECKOUT_LOCK_SELFTEST_LINT_BIN ?= $(BIN_DIR)/checkout-lock-selftest$(ZCL_BUILD_EXEEXT)
 
 # POSIX-only operator tools: zcl-nodectl uses fork/signals/arpa/inet.h and
 # zclassic-cli uses poll.h. They are not in the native Windows node path, so
@@ -2287,15 +2287,21 @@ $(BUILD_EPOCH_LOCK_WAIT_BIN): tools/dev/build_epoch_lock_wait.c \
 	    -o "$$tmp" tools/dev/build_epoch_lock_wait.c \
 	    tools/dev/build_epoch_lock_wait_main.c \
 	    platform/modules/platform/src/clock.c && mv -f "$$tmp" "$@"
+CHECKOUT_LOCK_WIN_PROCESS = platform/modules/platform/src/process_lifecycle.c
+CHECKOUT_LOCK_WIN_HOST_SRCS = $(if $(ZCL_BUILD_WINDOWS),$(CHECKOUT_LOCK_WIN_PROCESS) \
+	platform/modules/base/src/safe_alloc.c)
 $(CHECKOUT_LOCK_BIN): tools/dev/checkout_lock.c tools/dev/checkout_lock_main.c \
-		tools/dev/checkout_lock.h
+		tools/dev/checkout_lock.h $(CHECKOUT_LOCK_WIN_HOST_SRCS) \
+		$(if $(ZCL_BUILD_WINDOWS),platform/modules/platform/include/platform/windows_path.h \
+		    platform/modules/platform/include/platform/process_lifecycle.h)
 	@mkdir -p "$(dir $@)"
 	@set -eu; tmp="$$(mktemp "$@.tmp.XXXXXX")"; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
+	    $(if $(ZCL_BUILD_WINDOWS),-municode -Iplatform/modules/platform/include -Iplatform/modules/base/include) \
 	    -Itools/dev -o "$$tmp" tools/dev/checkout_lock.c \
-	    tools/dev/checkout_lock_main.c; mv -f "$$tmp" "$@"; trap - EXIT HUP INT TERM
+	    tools/dev/checkout_lock_main.c $(CHECKOUT_LOCK_WIN_HOST_SRCS); mv -f "$$tmp" "$@"; trap - EXIT HUP INT TERM
 $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 		tools/dev/publish_build_alias_main.c tools/dev/publish_build_alias.h \
 		tools/dev/build_epoch_lock_wait.c tools/dev/build_epoch_lock_wait.h
@@ -15583,6 +15589,7 @@ $(DEP_AUDIT_BIN): $(DEP_AUDIT_SRCS) $(SPAWN_BINARY_HEADERS) platform/modules/pla
 #   build/bin/mutation-campaign --file=<any .c> --list   # builds nothing
 MUTATION_CAMPAIGN_BIN = $(BIN_DIR)/mutation-campaign
 MUTATION_CAMPAIGN_SRCS = tools/dev/mutation_campaign.c tools/dev/checkout_lock.c \
+	$(if $(ZCL_HOST_WINDOWS),$(CHECKOUT_LOCK_WIN_PROCESS)) \
 	$(MUTATION_LIB_SRCS) \
 	platform/modules/platform/src/supervised_process.c \
 	platform/modules/util/src/supervised_retirement.c \
@@ -17969,15 +17976,15 @@ check-build-epoch-integrity: $(LINTC_TOOL) $(BIN_DIR)/depfile-scope-launch
 	@echo "══ LINT: toolchain-keyed compile epochs + atomic publication ══"
 	@tools/dev/build-epoch-integrity-cached.sh
 
-check-checkout-lock: $(BIN_DIR)/checkout-lock-selftest
+check-checkout-lock: $(CHECKOUT_LOCK_SELFTEST_LINT_BIN) $(CHECKOUT_LOCK_BIN)
 	@echo "══ LINT: checkout-wide watcher/foreground mutual exclusion ══"
-	@$(BIN_DIR)/checkout-lock-selftest
-$(BIN_DIR)/checkout-lock-selftest: \
+	@$(CHECKOUT_LOCK_SELFTEST_LINT_BIN)
+$(BIN_DIR)/checkout-lock-selftest$(ZCL_BUILD_EXEEXT): \
 		tools/dev/checkout_lock_selftest.c \
 		tools/dev/checkout_lock_selftest_main.c \
 		tools/dev/checkout_lock_selftest.h \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
-		platform/modules/platform/src/os_proc.c
+		platform/modules/platform/src/os_proc.c $(CHECKOUT_LOCK_WIN_HOST_SRCS)
 	@mkdir -p "$(dir $@)"
 	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
@@ -17988,7 +17995,7 @@ $(BIN_DIR)/checkout-lock-selftest: \
 	    -o "$$tmp" tools/dev/checkout_lock_selftest.c \
 	    tools/dev/checkout_lock_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
+	    platform/modules/platform/src/os_proc.c $(CHECKOUT_LOCK_WIN_HOST_SRCS) && mv -f "$$tmp" "$@"
 
 .PHONY: test-guest-port test-guest-ssh-fixture test-rvmachine-public-fixtures \
         rvmachine-public-fixtures-testbin
@@ -18586,7 +18593,7 @@ LINT_BUILT_PREREQS = tools/core_seal tools/check_observability_pairing \
 	$(PROCESS_GROUP_EXEC_BIN) $(BIN_DIR)/arena_product_journey_c23 \
 	$(REPRO_NETWORK_POLICY_SELFTEST_BIN) \
 	$(BUILD_EPOCH_INTEGRITY_LINT_BIN) $(BIN_DIR)/depfile-scope-launch \
-	$(CHECKOUT_LOCK_SELFTEST_LINT_BIN) $(BIN_DIR)/checkout-lock
+	$(CHECKOUT_LOCK_SELFTEST_LINT_BIN) $(CHECKOUT_LOCK_BIN)
 # tor-provenance-ready runs BEFORE the lint driver ever forks a gate script:
 # z23-lint run (both the parallel dispatcher above and the serial LINT_GATES
 # chain below) executes gate SCRIPTS directly, not Make recipes, so a

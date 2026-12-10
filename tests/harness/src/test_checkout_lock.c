@@ -21,6 +21,8 @@
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include "platform/windows_path.h"
 #endif
 
 #if !defined(_WIN32)
@@ -192,25 +194,103 @@ static int test_checkout_lock_cases(const char *root)
     return failures;
 }
 #else
-static int test_checkout_lock_cases(const char *root)
+
+static const wchar_t k_held[] = L"ZCL_CHECKOUT_LOCK_HELD";
+static const char *const k_exit0[] = {"sh.exe", "-c", "exit 0", NULL};
+static const char *const k_exit3[] = {"sh.exe", "-c", "exit 3", NULL};
+
+static int cl_capture(const char *mode, const char *lock,
+                      const char *const *argv, char *err, size_t cap)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    int rc = zcl_checkout_lock_run(mode, lock, argv, fds[1]);
+    close(fds[1]);
+    int n = _read(fds[0], err, (unsigned)(cap - 1));
+    close(fds[0]);
+    if (n < 0)
+        return -1;
+    err[n] = '\0';
+    return rc;
+}
+
+static int cl_invalid(const char *lock)
 {
     int failures = 0;
-    char lock[512];
-    const char *probe[] = {"checkout-lock", NULL};
-    (void)snprintf(lock, sizeof lock, "%s/checkout.lock", root);
-    TEST("checkout lock: missing command and host refusal") {
-        int rc_a;
-        int rc_b;
-        rc_a = zcl_checkout_lock_run("foreground", lock, NULL, -1);
-        rc_b = zcl_checkout_lock_run("foreground", lock, NULL, -1);
-        ASSERT(rc_a == 2);
-        ASSERT(rc_b == rc_a);
-        rc_a = zcl_checkout_lock_run("foreground", lock, probe, -1);
-        rc_b = zcl_checkout_lock_run("foreground", lock, probe, -1);
-        ASSERT(rc_a == 2);
-        ASSERT(rc_b == rc_a);
+    char err[256];
+    TEST("checkout lock: missing command and invalid mode") {
+        ASSERT(cl_capture("foreground", lock, NULL, err, sizeof err) == 2);
+        ASSERT(strstr(err, "checkout-lock: usage:") == err);
+        ASSERT(cl_capture("sideways", lock, k_exit0, err, sizeof err) == 2);
+        ASSERT(strstr(err, "checkout-lock: unknown mode: sideways") == err);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+static int cl_run_and_restore(const char *lock)
+{
+    int failures = 0;
+    wchar_t value[32];
+    TEST("checkout lock: propagate child status and restore the lock marker") {
+        ASSERT(SetEnvironmentVariableW(k_held, L"previous value"));
+        ASSERT(zcl_checkout_lock_run("foreground", lock, k_exit3, -1) == 3);
+        ASSERT(GetEnvironmentVariableW(k_held, value, 32) == 14);
+        ASSERT(wcscmp(value, L"previous value") == 0);
+        ASSERT(zcl_checkout_lock_run("watcher", lock, k_exit0, -1) == 0);
+        ASSERT(SetEnvironmentVariableW(k_held, NULL));
+        ASSERT(zcl_checkout_lock_run("watcher", lock, k_exit0, -1) == 0);
+        ASSERT(GetEnvironmentVariableW(k_held, value, 32) == 0);
+        ASSERT(GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        ASSERT(SetEnvironmentVariableW(k_held, L""));
+        ASSERT(zcl_checkout_lock_run("watcher", lock, k_exit0, -1) == 0);
+        SetLastError(ERROR_SUCCESS);
+        ASSERT(GetEnvironmentVariableW(k_held, value, 32) == 0);
+        ASSERT(GetLastError() == ERROR_SUCCESS);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int cl_nested(const char *lock)
+{
+    int failures = 0;
+    char err[256];
+    struct zcl_checkout_lock_hold hold = {0};
+    TEST("checkout lock: watcher defers and the held marker allows nesting") {
+        ASSERT(zcl_checkout_lock_enter(&hold, "foreground", lock, -1) == 0);
+        ASSERT(hold.active);
+        ASSERT(SetEnvironmentVariableW(k_held, NULL));
+        ASSERT(cl_capture("watcher", lock, k_exit3, err, sizeof err) == 99);
+        ASSERT(strstr(err, "deferred: foreground build holds the lock") == err);
+        ASSERT(SetEnvironmentVariableW(k_held, L"1"));
+        ASSERT(zcl_checkout_lock_run("watcher", lock, k_exit3, -1) == 3);
+        PASS();
+    } _test_next:;
+    zcl_checkout_lock_leave(&hold);
+    return failures;
+}
+
+static int test_checkout_lock_cases(const char *root)
+{
+    char lock[512];
+    wchar_t saved[32768];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(k_held, saved, 32768);
+    bool had = n || GetLastError() == ERROR_SUCCESS;
+    int len = snprintf(lock, sizeof lock, "%s/checkout.lock", root);
+    if (len < 0 || (size_t)len >= sizeof lock || n >= 32768 ||
+        !SetEnvironmentVariableW(k_held, NULL))
+        return 1;
+    int failures = cl_invalid(lock);
+    failures += cl_run_and_restore(lock);
+    if (SetEnvironmentVariableW(k_held, NULL))
+        failures += cl_nested(lock);
+    else
+        failures++;
+    if (!SetEnvironmentVariableW(k_held, had ? saved : NULL))
+        failures++;
     return failures;
 }
 #endif

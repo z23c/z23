@@ -27,6 +27,11 @@ int zcl_dev_checkout_root(char *out, size_t cap)
         return -1;
     if (!os_proc_exe_path(exe, sizeof exe))
         return -1;
+#if defined(_WIN32)
+    for (char *p = exe; *p; p++)
+        if (*p == '\\')
+            *p = '/';
+#endif
     for (i = 0; i < 3; i++) {
         char *slash = strrchr(exe, '/');
         if (!slash)
