@@ -14,6 +14,7 @@
 #include "config/mesh_ping.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tun.h"
+#include "config/mesh_vpn.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
@@ -818,6 +819,21 @@ static int run_tun_v6_route_conflict_tests(void)
     return failures;
 }
 
+static int run_vpn_peer_transport_tests(void)
+{
+    int failures = 0;
+    TEST("mesh vpn peer transport reports offline when unwired") {
+        uint8_t k_peer[32];
+        memset(k_peer, 0x42, sizeof(k_peer));
+        bool connected = true;
+        const char *tr = mesh_vpn_peer_transport(k_peer, &connected);
+        ASSERT_STR_EQ(tr, "offline");
+        ASSERT(!connected);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -828,6 +844,7 @@ int test_mesh_vpn(void)
     failures += run_tun_preconfigured_tests();
     failures += run_tun_route_conflict_tests();
     failures += run_tun_v6_route_conflict_tests();
+    failures += run_vpn_peer_transport_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

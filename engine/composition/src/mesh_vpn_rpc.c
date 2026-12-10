@@ -12,6 +12,7 @@
 #include "json/json.h"
 #include "rpc/server.h"
 #include "services/mesh_overlay_addr.h"
+#include "services/mesh_overlay_packet.h"
 #include "util/log_macros.h"
 
 #include <stdio.h>
@@ -58,12 +59,17 @@ static void vpn_push_status_json(struct json_value *out,
     json_init(&peers);
     json_set_array(&peers);
     if (table) {
+        uint16_t effective_mtu =
+            st->tun.mtu ? st->tun.mtu : (uint16_t)MESH_OVERLAY_MTU;
         for (size_t i = 0; i < table->count; i++) {
             const struct mesh_overlay_entry *e = &table->entries[i];
             char pid_hex[65], pv4[16], pv6[40];
             zcl_hex_encode(e->pairing_id, 32, pid_hex);
             (void)mesh_overlay_format_ipv4(e->ip.ipv4, pv4, sizeof(pv4));
             (void)mesh_overlay_format_ipv6(e->ip.ipv6, pv6, sizeof(pv6));
+            bool connected = false;
+            const char *transport =
+                mesh_vpn_peer_transport(e->noise_pubkey, &connected);
             struct json_value row;
             json_init(&row);
             json_set_object(&row);
@@ -71,6 +77,9 @@ static void vpn_push_status_json(struct json_value *out,
             json_push_kv_str(&row, "alias", e->alias);
             json_push_kv_str(&row, "ipv4", pv4);
             json_push_kv_str(&row, "ipv6", pv6);
+            json_push_kv_bool(&row, "connected", connected);
+            json_push_kv_str(&row, "transport", transport);
+            json_push_kv_int(&row, "mtu", (int64_t)effective_mtu);
             json_push_back(&peers, &row);
             json_free(&row);
         }

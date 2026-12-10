@@ -49,6 +49,11 @@ void mesh_vpn_down(struct mesh_vpn_status *out);
 /* Snapshot current local overlay IP, SOCKS5 state, TUN state, and stats. */
 void mesh_vpn_status(struct mesh_vpn_status *out);
 
+/* Read-only transport classification for one paired Noise static identity:
+ * "direct", "tor", or "offline". Never dials or mutates session state. */
+const char *mesh_vpn_peer_transport(const uint8_t peer_noise[32],
+                                    bool *connected_out);
+
 /* Register node RPCs: mesh_ping, mesh_vpn_up, mesh_vpn_down, mesh_vpn_status. */
 void mesh_vpn_register_rpc(struct rpc_table *table);
 

@@ -49,7 +49,7 @@
 #define TUNNEL_TEST_IO_WAIT_MS 2000
 /* Far more than the beats that follow it may carry, so a sender that
  * ignored its credit would be caught pushing the rest. */
-#define TUNNEL_TEST_FLOOD_BYTES (size_t)(256u * 1024u)
+#define TUNNEL_TEST_FLOOD_BYTES (size_t)(512u * 1024u)
 #define TUNNEL_TEST_CLIENT_SNDBUF (1024 * 1024)
 #define TUNNEL_TEST_CREDIT_ROUNDS 3
 
@@ -1567,6 +1567,69 @@ _test_next:
     return failures;
 }
 
+static int tunnel_open_ephemeral_rpc_case(const char *peer_b)
+{
+    int failures = 0;
+    TEST("mesh tunnel rpc: local_port=0 allocates an ephemeral port; remote_port=0 refuses") {
+        struct rpc_table *tbl = zcl_calloc(1, sizeof(*tbl), "tun_rpc_zero");
+        ASSERT(tbl != NULL);
+        rpc_table_init(tbl);
+        mesh_tunnel_register_rpc(tbl);
+        const struct rpc_command *open_cmd =
+            rpc_table_find(tbl, "mesh_tunnel_open");
+        const struct rpc_command *close_cmd =
+            rpc_table_find(tbl, "mesh_tunnel_close");
+        ASSERT(open_cmd != NULL && close_cmd != NULL);
+
+        struct json_value params = {0}, obj = {0}, res = {0};
+        json_set_array(&params);
+        json_set_object(&obj);
+        json_push_kv_str(&obj, "peer", peer_b);
+        json_push_kv_int(&obj, "remote_port", 2222);
+        json_push_kv_int(&obj, "local_port", 0);
+        json_push_back(&params, &obj);
+        ASSERT(open_cmd->actor(&params, false, &res));
+        const struct json_value *ok_v = json_get(&res, "ok");
+        const struct json_value *lp_v = json_get(&res, "local_port");
+        const struct json_value *tid_v = json_get(&res, "tunnel_id");
+        ASSERT(ok_v && ok_v->type == JSON_BOOL && json_get_bool(ok_v));
+        ASSERT(lp_v && lp_v->type == JSON_INT && json_get_int(lp_v) > 0);
+        ASSERT(tid_v && tid_v->type == JSON_INT && json_get_int(tid_v) > 0);
+        int64_t tid = json_get_int(tid_v);
+        json_free(&params);
+        json_free(&obj);
+        json_free(&res);
+
+        json_set_array(&params);
+        json_set_object(&obj);
+        json_push_kv_int(&obj, "tunnel_id", tid);
+        json_push_back(&params, &obj);
+        ASSERT(close_cmd->actor(&params, false, &res));
+        json_free(&params);
+        json_free(&obj);
+        json_free(&res);
+
+        json_set_array(&params);
+        json_set_object(&obj);
+        json_push_kv_str(&obj, "peer", peer_b);
+        json_push_kv_int(&obj, "remote_port", 0);
+        json_push_kv_int(&obj, "local_port", 0);
+        json_push_back(&params, &obj);
+        ASSERT(open_cmd->actor(&params, false, &res));
+        const struct json_value *rok = json_get(&res, "ok");
+        const struct json_value *rref = json_get(&res, "refusal");
+        ASSERT(rok && rok->type == JSON_BOOL && !json_get_bool(rok));
+        ASSERT(rref && rref->type == JSON_STR &&
+               strcmp(json_get_str(rref), "tunnel_malformed") == 0);
+        json_free(&params);
+        json_free(&obj);
+        json_free(&res);
+        free(tbl);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_mesh_tunnel(void)
 {
     extern int mesh_tunnel_schema_cases(void);
@@ -1829,7 +1892,7 @@ int test_mesh_tunnel(void)
             wrote += (size_t)n;
         }
         free(flood);
-        ASSERT(wrote > (size_t)TUNNEL_TEST_CREDIT_ROUNDS * MESH_TUNNEL_CHUNK);
+        ASSERT(wrote > (size_t)TUNNEL_TEST_CREDIT_ROUNDS * MESH_TUNNEL_WINDOW);
 
         /* One beat is one credit window: the sender spends the credit it
          * holds and no more, so after a fixed number of beats the bytes moved
@@ -1843,7 +1906,7 @@ int test_mesh_tunnel(void)
         uint64_t paced = rows[0].bytes_to_peer;
         ASSERT(paced > 0);
         ASSERT(paced <= (uint64_t)TUNNEL_TEST_CREDIT_ROUNDS *
-                            MESH_TUNNEL_CHUNK);
+                            MESH_TUNNEL_WINDOW);
         ASSERT(paced < (uint64_t)wrote);
 
         /* The reader catches up, and every byte written arrives — the
@@ -1872,6 +1935,7 @@ int test_mesh_tunnel(void)
     failures += tunnel_health_peer_case(&wire, peer_b);
     failures += tunnel_health_scan_case(&wire, peer_b);
     failures += tunnel_health_rpc_case(&wire, peer_b);
+    failures += tunnel_open_ephemeral_rpc_case(peer_b);
     failures += tunnel_missing_db_live_case(&wire, peer_b, &dbsvc);
     failures += tunnel_peer_frame_case(&wire);
     failures += tunnel_changed_pairing_key_case(&wire, peer_b);

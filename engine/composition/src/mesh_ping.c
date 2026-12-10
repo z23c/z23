@@ -7,6 +7,7 @@
  */
 
 #include "config/mesh_ping.h"
+#include "boot_mesh_status_internal.h"
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
 
@@ -15,6 +16,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/noise_transport.h"
 #include "platform/clock.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
@@ -241,6 +243,29 @@ void mesh_ping_shutdown(void)
         mesh_stream_service_unregister(MESH_PING_SERVICE_NAME);
 }
 
+static enum mesh_stream_refusal ping_open_stream(
+    const uint8_t peer_static[32], const uint8_t req[MESH_PING_REQ_BYTES],
+    uint32_t token, uint64_t *stream_id_out)
+{
+    struct boot_svc_ctx *svc = g_ping_svc;
+    if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
+        struct noise_transport_snapshot snap;
+        struct p2p_node *direct = boot_mesh_find_transport_peer(
+            svc->msg_processor->net_mgr, peer_static, true, &snap);
+        if (direct) {
+            p2p_node_release(direct);
+            enum mesh_stream_refusal r = mesh_stream_open_bound(
+                MESH_PING_SERVICE_NAME, peer_static, &snap, 4096u, req,
+                MESH_PING_REQ_BYTES, (void *)(uintptr_t)token, stream_id_out);
+            if (r == MESH_STREAM_OK)
+                return r;
+        }
+    }
+    return mesh_stream_open(MESH_PING_SERVICE_NAME, peer_static, 4096u, req,
+                            MESH_PING_REQ_BYTES, (void *)(uintptr_t)token,
+                            stream_id_out);
+}
+
 bool mesh_ping_start(const uint8_t peer_static[32], uint32_t *token_out,
                      enum mesh_stream_refusal *refusal_out)
 {
@@ -273,9 +298,8 @@ bool mesh_ping_start(const uint8_t peer_static[32], uint32_t *token_out,
     memcpy(req, nonce, 8);
     zcl_write_u64_be(req + 8, (uint64_t)sent_mono_us);
     uint64_t stream_id = 0;
-    enum mesh_stream_refusal r = mesh_stream_open(
-        MESH_PING_SERVICE_NAME, peer_static, 4096u, req, sizeof(req),
-        (void *)(uintptr_t)token, &stream_id);
+    enum mesh_stream_refusal r =
+        ping_open_stream(peer_static, req, token, &stream_id);
     if (r != MESH_STREAM_OK) {
         mesh_ping_cancel(token);
         if (refusal_out)

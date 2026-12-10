@@ -7,6 +7,7 @@
  */
 
 #include "config/mesh_vpn.h"
+#include "boot_mesh_status_internal.h"
 #include "config/boot_internal.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_socks5.h"
@@ -17,6 +18,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/noise_transport.h"
 #include "platform/time_compat.h"
 #include "supervisors/domains.h"
 #include "util/file_io.h"
@@ -236,4 +238,36 @@ void mesh_vpn_status(struct mesh_vpn_status *out)
     vpn_lock();
     vpn_fill_status_locked(out);
     vpn_unlock();
+}
+
+const char *mesh_vpn_peer_transport(const uint8_t peer_noise[32],
+                                    bool *connected_out)
+{
+    if (connected_out)
+        *connected_out = false;
+    if (!peer_noise)
+        return "offline";
+    vpn_lock();
+    struct boot_svc_ctx *svc = g_vpn_svc;
+    vpn_unlock();
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
+        return "offline";
+    struct net_manager *nm = svc->msg_processor->net_mgr;
+    struct noise_transport_snapshot snap;
+    struct p2p_node *peer =
+        boot_mesh_find_transport_peer(nm, peer_noise, true, &snap);
+    if (peer) {
+        p2p_node_release(peer);
+        if (connected_out)
+            *connected_out = true;
+        return "direct";
+    }
+    peer = boot_mesh_find_transport_peer(nm, peer_noise, false, &snap);
+    if (peer) {
+        p2p_node_release(peer);
+        if (connected_out)
+            *connected_out = true;
+        return "tor";
+    }
+    return "offline";
 }

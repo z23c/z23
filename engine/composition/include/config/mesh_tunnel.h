@@ -57,10 +57,13 @@ struct rpc_table;
 /* The allow table's file name inside the datadir. */
 #define MESH_TUNNEL_ALLOW_FILE "mesh_tunnel_allow"
 
-/* One chunk is one frame and one whole credit window, so a side that has
- * not drained holds exactly one chunk and the peer's next DATA cannot
- * arrive until it has. Well under MESH_STREAM_PAYLOAD_MAX. */
+/* One chunk is one DATA frame (well under MESH_STREAM_PAYLOAD_MAX). The
+ * per-stream credit window is 4 chunks (64 KiB), allowing pipelined WAN
+ * streaming across RTT without stalling on every 16 KiB frame while keeping
+ * per-stream pending buffer RAM bounded and well inside
+ * MESH_STREAM_INITIAL_WINDOW. */
 #define MESH_TUNNEL_CHUNK (uint32_t)(16u * 1024u)
+#define MESH_TUNNEL_WINDOW (uint32_t)(64u * 1024u)
 
 /* Bounded tables: local listeners the operator may hold open at once, and
  * allow rows this node will read. Both fail closed when full. */

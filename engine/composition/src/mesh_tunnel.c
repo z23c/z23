@@ -100,7 +100,7 @@ struct mesh_tunnel_session {
     uint64_t bytes_to_peer;
     uint64_t bytes_from_peer;
     uint8_t prefix[32];
-    uint8_t pending[MESH_TUNNEL_CHUNK];
+    uint8_t pending[MESH_TUNNEL_WINDOW];
     int64_t last_byte_unix; /* wall time of the last byte either way */
 };
 
@@ -545,6 +545,8 @@ static void tunnel_drain_socket(struct mesh_stream *st,
         tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
         return;
     }
+    if (!s->local_eof && st->send_credit == 0)
+        mesh_stream_arm_credit_wake(st, 1u);
 }
 
 /* A service-level refusal, with its token written into the reply the CLOSE
@@ -654,7 +656,7 @@ static void tunnel_service_data(struct mesh_stream *st,
      * after that slide the chunk always fits. A payload that does not is
      * the primitive behaving unlike its contract: end the tunnel by name
      * rather than grow past the window. */
-    if (payload_len > MESH_TUNNEL_CHUNK - s->pending_len) {
+    if (payload_len > MESH_TUNNEL_WINDOW - s->pending_len) {
         tunnel_end(st, MESH_TUNNEL_REFUSED_CAP);
         return;
     }
@@ -821,6 +823,31 @@ static bool tunnel_register_service(void)
 
 /* ── The listener beat ───────────────────────────────────────────────── */
 
+/* Prefer a direct Noise/TCP session when one is live; fall back to any
+ * established Noise session (including Tor onion) when no direct link exists. */
+static enum mesh_stream_refusal tunnel_open_stream(
+    const uint8_t peer_static[32], const uint8_t *header, size_t header_len,
+    struct mesh_tunnel_session *s, uint64_t *stream_id_out)
+{
+    struct boot_svc_ctx *svc = g_tun_svc;
+    if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
+        struct noise_transport_snapshot snap;
+        struct p2p_node *direct = boot_mesh_find_transport_peer(
+            svc->msg_processor->net_mgr, peer_static, true, &snap);
+        if (direct) {
+            p2p_node_release(direct);
+            enum mesh_stream_refusal r = mesh_stream_open_bound(
+                MESH_TUNNEL_SERVICE_NAME, peer_static, &snap,
+                MESH_TUNNEL_WINDOW, header, header_len, s, stream_id_out);
+            if (r == MESH_STREAM_OK)
+                return r;
+        }
+    }
+    return mesh_stream_open(MESH_TUNNEL_SERVICE_NAME, peer_static,
+                            MESH_TUNNEL_WINDOW, header, header_len, s,
+                            stream_id_out);
+}
+
 /* One accept, turned into one stream. Runs with NO lock held, because
  * mesh_stream_open takes the lane lock (see the lock-order note). */
 static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
@@ -848,8 +875,7 @@ static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
     size_t header_len = tunnel_open_encode(remote_port, header);
     uint64_t stream_id = 0;
     enum mesh_stream_refusal r =
-        mesh_stream_open(MESH_TUNNEL_SERVICE_NAME, peer_static,
-                         MESH_TUNNEL_CHUNK, header, header_len, s, &stream_id);
+        tunnel_open_stream(peer_static, header, header_len, s, &stream_id);
     if (r != MESH_STREAM_OK) {
         LOG_WARN(TUN_TAG, "tunnel connection refused by the stream layer: %s",
                  mesh_stream_refusal_string(r));
@@ -1281,8 +1307,7 @@ enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
     size_t header_len = tunnel_open_encode(remote_port, header);
     uint64_t stream_id = 0;
     enum mesh_stream_refusal r =
-        mesh_stream_open(MESH_TUNNEL_SERVICE_NAME, peer_static,
-                         MESH_TUNNEL_CHUNK, header, header_len, s, &stream_id);
+        tunnel_open_stream(peer_static, header, header_len, s, &stream_id);
     if (r != MESH_STREAM_OK) {
         memory_cleanse(s->prefix, sizeof(s->prefix));
         free(s);

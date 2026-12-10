@@ -9,6 +9,7 @@
 // one-result-type-ok:closed-security-verdict
 
 #include "config/mesh_tun.h"
+#include "boot_mesh_status_internal.h"
 #include "mesh_tun_internal.h"
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
@@ -16,6 +17,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/noise_transport.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
 
@@ -25,7 +27,7 @@
 #define TUN_IP_TAG "net.mesh_tun"
 #define MESH_TUN_OPEN_MAGIC "ZIP1"
 #define MESH_TUN_OPEN_MAGIC_LEN 4u
-#define MESH_TUN_STREAM_WINDOW (uint32_t)(64u * 1024u)
+#define MESH_TUN_STREAM_WINDOW MESH_STREAM_INITIAL_WINDOW
 
 static zcl_mutex_t g_tun_ip_lock;
 static zcl_once_t g_tun_ip_once = ZCL_ONCE_INIT;
@@ -248,10 +250,27 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     if (!visit.sent) {
         uint64_t sid = 0;
-        enum mesh_stream_refusal r = mesh_stream_open(
-            MESH_TUN_SERVICE_NAME, peer->noise_pubkey, MESH_TUN_STREAM_WINDOW,
-            (const uint8_t *)MESH_TUN_OPEN_MAGIC, MESH_TUN_OPEN_MAGIC_LEN,
-            NULL, &sid);
+        enum mesh_stream_refusal r = MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
+        struct boot_svc_ctx *svc = g_tun_ip_svc;
+        if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
+            struct noise_transport_snapshot snap;
+            struct p2p_node *direct = boot_mesh_find_transport_peer(
+                svc->msg_processor->net_mgr, peer->noise_pubkey, true, &snap);
+            if (direct) {
+                p2p_node_release(direct);
+                r = mesh_stream_open_bound(
+                    MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &snap,
+                    MESH_TUN_STREAM_WINDOW,
+                    (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+                    MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
+            }
+        }
+        if (r != MESH_STREAM_OK) {
+            r = mesh_stream_open(
+                MESH_TUN_SERVICE_NAME, peer->noise_pubkey,
+                MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+                MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
+        }
         if (r == MESH_STREAM_OK)
             mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     }

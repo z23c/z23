@@ -28,7 +28,9 @@ static bool tun_port(const struct json_value *in, const char *key,
     int64_t raw = tun_int(in, key);
     if (raw < 0)
         return !required && (*out = 0, true);
-    if (raw == 0 || raw > 65535)
+    if (raw == 0)
+        return !required && (*out = 0, true);
+    if (raw > 65535)
         return false;
     *out = (uint16_t)raw;
     return true;
