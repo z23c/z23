@@ -6,9 +6,13 @@
 
 #include "test/test_core.h"
 
+#include "base/safe_alloc.h"
 #include "command/native_command.h"
 #include "command/native_dev_fleet_job.h"
+#include "command/native_host_compute_policy.h"
+#include "config/boot_mesh_status_compute.h"
 #include "config/command_catalog.h"
+#include "controllers/rpc_client.h"
 #include "dev/fleet_fanout_plan.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -113,6 +117,7 @@ static int test_lpt_heterogeneous_pool(void)
         ASSERT_EQ(plan1.eligible_machines, 3);
         ASSERT_EQ(plan1.skipped_machines, 0);
         ASSERT_EQ(plan1.assignment_count, 9);
+        ASSERT_EQ(plan1.unassigned_count, 0);
         ASSERT(!plan1.fell_back_to_local);
         ASSERT_EQ(plan1.local_only_ms, 156000);
         ASSERT(plan1.predicted_makespan_ms < 70000);
@@ -185,6 +190,173 @@ _test_next:;
     return failures;
 }
 
+static int test_fallback_compatibility(void)
+{
+    int failures = 0;
+    TEST("fanout fallback: each requirement is checked with or without an eligible remote") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("local", "linux-x86_64", 8, 80, 8192, false, false, true),
+            ff_make_machine("peer", "linux-x86_64", 8, 80, 8192, false, false, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("compatible", 1000, "linux-x86_64", 8192, false, false),
+            ff_make_task("arch", 5000, "linux-aarch64", 0, false, false),
+            ff_make_task("ram", 4000, "", 16384, false, false),
+            ff_make_task("c23", 3000, "", 0, true, false),
+            ff_make_task("ai", 2000, "", 0, false, true),
+        };
+        for (size_t count = 1; count <= 2; count++) {
+            struct fleet_fanout_plan plan;
+            ASSERT(fleet_fanout_plan_build(pool, count, tasks, 5, 20, &plan));
+            ASSERT_EQ(plan.eligible_machines, count);
+            ASSERT(plan.fell_back_to_local);
+            ASSERT_EQ(plan.assignment_count, 1);
+            ASSERT_EQ(plan.unassigned_count, 4);
+            ASSERT_EQ(plan.assignments[0].task_index, 0);
+            ASSERT_EQ(plan.assignments[0].machine_index, 0);
+            ASSERT_EQ(plan.predicted_makespan_ms, 1000);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_unassigned_tasks(void)
+{
+    int failures = 0;
+    TEST("fanout accounting: slow remote-only work survives and incompatible work is counted") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("local", "linux-x86_64", 32, 80, 8192, true, false, true),
+            ff_make_machine("peer", "linux-aarch64", 1, 80, 8192, true, false, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("local", 1000, "linux-x86_64", 0, true, false),
+            ff_make_task("remote", 1000, "linux-aarch64", 0, true, false),
+            ff_make_task("incompatible", 1000, "", 0, true, true),
+        };
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 3, 20, &plan));
+        ASSERT(!plan.fell_back_to_local);
+        ASSERT_EQ(plan.assignment_count, 2);
+        ASSERT_EQ(plan.unassigned_count, 1);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.machine_task_count[1], 1);
+
+        ASSERT(fleet_fanout_plan_build(pool, 2, &tasks[2], 1, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 0);
+        ASSERT_EQ(plan.unassigned_count, 1);
+        ASSERT(fleet_fanout_plan_build(NULL, 0, tasks, 3, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 0);
+        ASSERT_EQ(plan.unassigned_count, 3);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_machine_job_limits(void)
+{
+    int failures = 0;
+    TEST("fanout capacity: a one-job host spills the second task or leaves it unassigned") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("fast", "linux-x86_64", 32, 80, 8192, true, false, false),
+            ff_make_machine("slow", "linux-x86_64", 4, 80, 8192, true, false, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("first", 2000, "", 0, true, false),
+            ff_make_task("second", 1000, "", 0, true, false),
+        };
+        struct fleet_fanout_plan plan;
+        pool[0].max_concurrent_jobs = 1;
+
+        ASSERT(fleet_fanout_plan_build(pool, 1, tasks, 2, 20, &plan));
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.unassigned_count, 1);
+        ASSERT_EQ(plan.assignments[0].task_index, 0);
+
+        pool[0].is_local = true;
+        ASSERT(fleet_fanout_plan_build(pool, 1, tasks, 2, 20, &plan));
+        ASSERT(plan.fell_back_to_local);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.unassigned_count, 1);
+
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 2, 20, &plan));
+        ASSERT(!plan.fell_back_to_local);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.machine_task_count[1], 1);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        ASSERT_EQ(plan.assignments[1].machine_index, 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_constrained_task_first(void)
+{
+    int failures = 0;
+    TEST("fanout capacity: a short high-RAM task gets the only compatible slot") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("high-ram", "linux-x86_64", 32, 80, 32768, true, false, false),
+            ff_make_machine("low-ram", "linux-x86_64", 4, 80, 8192, true, false, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("long", 2000, "", 4096, true, false),
+            ff_make_task("short", 1000, "", 16384, true, false),
+        };
+        struct fleet_fanout_plan plan;
+        pool[0].max_concurrent_jobs = 1;
+
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 2, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 2);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        ASSERT_EQ(plan.assignments[0].task_index, 1);
+        ASSERT_EQ(plan.assignments[0].machine_index, 0);
+        ASSERT_EQ(plan.assignments[1].task_index, 0);
+        ASSERT_EQ(plan.assignments[1].machine_index, 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_augmenting_path_assignment(void)
+{
+    int failures = 0;
+    TEST("fanout capacity: moving one task opens a slot for another") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("M1", "linux-x86_64", 32, 80, 8192, true, true, false),
+            ff_make_machine("M2", "linux-x86_64", 8, 80, 8192, true, false, false),
+            ff_make_machine("M3", "linux-aarch64", 16, 80, 8192, true, true, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("A", 4000, "linux-x86_64", 0, true, false),
+            ff_make_task("B", 3000, "", 0, true, true),
+            ff_make_task("C", 1000, "", 0, true, true),
+        };
+        for (size_t m = 0; m < 3; m++)
+            pool[m].max_concurrent_jobs = 1;
+
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(pool, 3, tasks, 3, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 3);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        for (size_t m = 0; m < 3; m++)
+            ASSERT_EQ(plan.machine_task_count[m], 1);
+        ASSERT_EQ(plan.assignments[0].task_index, 0);
+        ASSERT_EQ(plan.assignments[0].machine_index, 1);
+        ASSERT_EQ(plan.assignments[0].predicted_finish_ms, 16000);
+        ASSERT_EQ(plan.machine_load_ms[0], 1000);
+        ASSERT_EQ(plan.machine_load_ms[1], 16000);
+        ASSERT_EQ(plan.machine_load_ms[2], 6000);
+        ASSERT_EQ(plan.predicted_makespan_ms, 16000);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int test_weights_tsv_parser(void)
 {
     int failures = 0;
@@ -224,7 +396,23 @@ _test_next:;
 }
 
 static unsigned ff_mock_calls;
-static bool ff_mock_fail_second;
+static const char *ff_rpc_body;
+
+#define FF_PAIRING_ONE "0cdbe124cd899955d6d96e0db34b3a2de997f04d78e814f3796e978e6fcbaac5"
+#define FF_PAIRING_TWO "deae92c72158c81d34fc220c1dc118ef8f3da2c35ca4e02cb5eaf5fc3c35cf62"
+#define FF_ONLINE_COMPUTE_ROW(pairing) \
+    "{\"pairing_id\":\"" pairing "\",\"pairing_state\":\"active\"," \
+    "\"observation_state\":\"fresh\",\"live_reachability\":\"online\"," \
+    "\"compute\":{\"arch\":\"fixture-arch\",\"cpu_cores\":32," \
+    "\"spare_cores_centi\":2560,\"ram_avail_mib\":32768,\"c23_ready\":true}}"
+
+static char *ff_mock_rpc(const char *method, const char *params)
+{
+    (void)params;
+    if (strcmp(method, "mesh_machines") != 0)
+        return NULL;
+    return zcl_strdup(ff_rpc_body, "fanout mesh_machines fixture");
+}
 
 static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
                              int timeout_ms, bool *timed_out)
@@ -246,7 +434,7 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
             ff_mock_calls);
         return 0;
     }
-    bool fail = ff_mock_fail_second && ff_mock_calls == 4;
+    bool fail = ff_mock_calls == 4;
     const char *state = fail ? "failed" : "passed";
     int rc = fail ? 2 : 0;
     (void)snprintf(
@@ -258,7 +446,7 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
     return 0;
 }
 
-static int test_live_command_handler(void)
+static int test_dry_run_command_handler(void)
 {
     int failures = 0;
     static const char pool_json[] =
@@ -293,6 +481,8 @@ static int test_live_command_handler(void)
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "eligible_machines")), 3);
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "skipped_machines")), 1);
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "task_count")), 6);
+        ASSERT(json_get(&c.reply.data, "unassigned_count"));
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 0);
         ASSERT(json_get_int(json_get(&c.reply.data, "predicted_speedup_pct")) >= 180);
         ASSERT(json_size(json_get(&c.reply.data, "assignments")) == 6);
         ASSERT(json_size(json_get(&c.reply.data, "skipped")) == 1);
@@ -320,6 +510,20 @@ static int test_live_command_handler(void)
         PASS();
     }
 
+    TEST("dev.fleet.fanout handler: dry run reports unassigned work") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(
+            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":true,"
+                "\"machines_json\":[{\"id\":\"r1\",\"cpu_cores\":32,\"spare_pct\":80,"
+                "\"has_c23\":false}]}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 2);
+        ASSERT_EQ(json_size(json_get(&c.reply.data, "assignments")), 0);
+        ff_test_end(&c);
+        PASS();
+    }
+
     TEST("dev.fleet.fanout handler: refuses empty tasks and invalid kind") {
         struct ff_test_call c1, c2;
         ASSERT(ff_test_begin(&c1, "{\"kind\":\"test\",\"tasks\":\"\",\"dry_run\":true}"));
@@ -335,24 +539,43 @@ static int test_live_command_handler(void)
         ff_test_end(&c2);
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
-    TEST("dev.fleet.fanout handler: dry_run=false fail-closes on failing remote slice") {
-        ff_mock_calls = 0;
-        ff_mock_fail_second = true;
-        zcl_fleet_job_set_test_transport(ff_mock_transport);
+static int test_live_command_handler(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.fanout handler: synthetic machines are refused before live dispatch") {
         struct ff_test_call c;
         ASSERT(ff_test_begin(
-            &c,
-            "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
-            "\"cwd\":\"/work/tree\","
-            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
-            "\"machines_json\":"
-            "[{\"id\":\"r1\",\"cpu_cores\":32,\"spare_pct\":80,\"healthy\":true,"
-            "\"has_c23\":true,\"is_local\":false,\"peer_binary\":\"/opt/z23-dev\"},"
-            "{\"id\":\"r5\",\"cpu_cores\":32,\"spare_pct\":80,\"healthy\":true,"
-            "\"has_c23\":true,\"is_local\":false,\"peer_binary\":\"/opt/z23-dev\"}]}"));
+            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
+                "\"machines_json\":[{\"id\":\"r1\",\"cpu_cores\":32,\"spare_pct\":80}]}"));
+        ff_mock_calls = 0;
+        zcl_fleet_job_set_test_transport(ff_mock_transport);
         zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
         zcl_fleet_job_set_test_transport(NULL);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "MACHINES_JSON_DRY_RUN_ONLY");
+        ASSERT_EQ(ff_mock_calls, 0);
+        ff_test_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.fanout handler: dry_run=false fail-closes on failing remote slice") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(
+            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
+                "\"arch\":\"fixture-arch\",\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"));
+        ff_rpc_body = "{\"machines\":[" FF_ONLINE_COMPUTE_ROW(FF_PAIRING_ONE)
+                      "," FF_ONLINE_COMPUTE_ROW(FF_PAIRING_TWO) "]}";
+        ff_mock_calls = 0;
+        node_rpc_client_set_test_hook(ff_mock_rpc);
+        zcl_fleet_job_set_test_transport(ff_mock_transport);
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        zcl_fleet_job_set_test_transport(NULL);
+        node_rpc_client_set_test_hook(NULL);
         ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
         ASSERT_STR_EQ(c.reply.error.code, "FANOUT_SLICE_FAILED");
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "failed_exit_code")), 2);
@@ -360,8 +583,56 @@ static int test_live_command_handler(void)
         ff_test_end(&c);
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
-    TEST("dev.fleet.fanout pool: parses live mesh_machines pairing_state/observation_state rows") {
+void zcl_fleet_fanout_set_test_task_hook(
+    void (*hook)(struct fleet_fanout_task *, size_t));
+
+static void ff_require_more_ram_for_second_task(struct fleet_fanout_task *tasks,
+                                                size_t count)
+{
+    if (count == 2)
+        tasks[1].min_ram_mb = 65536;
+}
+
+static int test_partial_live_plan(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.fanout handler: partially assigned live plan refuses before dispatch") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(
+            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
+                "\"arch\":\"fixture-arch\",\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"));
+        ff_rpc_body = "{\"machines\":[" FF_ONLINE_COMPUTE_ROW(FF_PAIRING_ONE) "]}";
+        ff_mock_calls = 0;
+        node_rpc_client_set_test_hook(ff_mock_rpc);
+        zcl_fleet_job_set_test_transport(ff_mock_transport);
+        zcl_fleet_fanout_set_test_task_hook(ff_require_more_ram_for_second_task);
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        zcl_fleet_fanout_set_test_task_hook(NULL);
+        zcl_fleet_job_set_test_transport(NULL);
+        node_rpc_client_set_test_hook(NULL);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "UNASSIGNED_TASKS");
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 1);
+        const struct json_value *assignments = json_get(&c.reply.data, "assignments");
+        ASSERT_EQ(json_size(assignments), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(assignments, 0), "task")), "build");
+        ASSERT_EQ(ff_mock_calls, 0);
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_mesh_pool_shapes(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.fanout pool: dry run parses mesh_machines pairing and observation rows") {
         struct ff_test_call c;
         ASSERT(ff_test_begin(
             &c,
@@ -387,14 +658,143 @@ _test_next:;
     return failures;
 }
 
+static const char *ff_reply_skip_reason(const struct zcl_command_reply *reply,
+                                       const char *id)
+{
+    const struct json_value *rows = json_get(&reply->data, "skipped");
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        const char *machine = json_get_str(json_get(row, "machine"));
+        if (machine && strcmp(machine, id) == 0)
+            return json_get_str(json_get(row, "reason"));
+    }
+    return "";
+}
+
+static int test_unknown_live_remote_facts(void)
+{
+    int failures = 0;
+    TEST("fanout live pool: C23, current reachability and observed capacity are required") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(
+            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
+                "\"arch\":\"fixture-arch\"}"));
+        ff_rpc_body =
+            "{\"machines\":["
+            "{\"id\":\"unknown-c23\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"live_reachability\":\"online\",\"compute\":{\"arch\":\"fixture-arch\","
+            "\"cpu_cores\":32,\"spare_cores_centi\":2560}},"
+            "{\"id\":\"unknown-health\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"compute\":{\"arch\":\"fixture-arch\",\"cpu_cores\":32,"
+            "\"spare_cores_centi\":2560,\"c23_ready\":true}},"
+            "{\"id\":\"unknown-capacity\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"live_reachability\":\"online\",\"compute\":{\"arch\":\"fixture-arch\","
+            "\"cpu_cores\":32,\"c23_ready\":true}},"
+            "{\"id\":\"fractional-capacity\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"live_reachability\":\"online\",\"compute\":{\"arch\":\"fixture-arch\","
+            "\"cpu_cores\":4,\"spare_cores_centi\":99,\"c23_ready\":true}},"
+            "{\"id\":\"missing-compute\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+            "\"live_reachability\":\"online\",\"arch\":\"fixture-arch\",\"cpu_cores\":32,"
+            "\"spare_pct\":80,\"c23_ready\":true,\"max_concurrent_jobs\":4}]}";
+        ff_mock_calls = 0;
+        node_rpc_client_set_test_hook(ff_mock_rpc);
+        zcl_fleet_job_set_test_transport(ff_mock_transport);
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        zcl_fleet_job_set_test_transport(NULL);
+        node_rpc_client_set_test_hook(NULL);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "NO_ELIGIBLE_MACHINE");
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 2);
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "unknown-c23"), "missing_c23");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "unknown-health"), "unhealthy");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "unknown-capacity"), "no_spare_capacity");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "fractional-capacity"), "no_spare_capacity");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "missing-compute"), "no_spare_capacity");
+        ASSERT_EQ(ff_mock_calls, 0);
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+void zcl_fleet_fanout_test_local_machine(
+    struct fleet_fanout_machine *m, const struct mesh_status_compute *c);
+
+static void ff_local_machine_at_policy(struct fleet_fanout_machine *local,
+                                       const struct mesh_status_compute *compute,
+                                       const char *path)
+{
+    zcl_host_compute_policy_set_test_path(path);
+    zcl_fleet_fanout_test_local_machine(local, compute);
+    zcl_host_compute_policy_set_test_path(NULL);
+}
+
+static int test_unknown_live_local_facts(void)
+{
+    int failures = 0;
+    TEST("fanout live pool: absent local policy uses two slots, invalid policy fails closed") {
+        char dir[512], path[ZCL_HOST_POLICY_PATH_MAX];
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "fanout_host_policy"));
+        int n = snprintf(path, sizeof(path), "%s/host-compute-policy.json", dir);
+        ASSERT(n > 0 && (size_t)n < sizeof(path));
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("build", 1000, "", 0, true, false),
+            ff_make_task("lint", 1000, "", 0, true, false),
+        };
+        struct mesh_status_compute compute = {
+            .cpu_cores = 8, .spare_cores_centi = 640, .c23_ready = true,
+        };
+        struct fleet_fanout_machine local;
+        struct fleet_fanout_plan plan;
+        ff_local_machine_at_policy(&local, &compute, path);
+        ASSERT_EQ(local.max_concurrent_jobs, 2);
+        ASSERT(fleet_fanout_plan_build(&local, 1, tasks, 2, 0, &plan));
+        ASSERT_EQ(plan.assignment_count, 2);
+
+        FILE *invalid = fopen(path, "wb");
+        ASSERT(invalid);
+        ASSERT_EQ(fclose(invalid), 0);
+        ff_local_machine_at_policy(&local, &compute, path);
+        ASSERT_EQ(remove(path), 0);
+        ASSERT_EQ(local.max_concurrent_jobs, 0);
+        ASSERT(fleet_fanout_plan_build(&local, 1, tasks, 1, 0, &plan));
+        ASSERT_EQ(plan.unassigned_count, 1);
+        compute.spare_cores_centi = -1;
+        ff_local_machine_at_policy(&local, &compute, path);
+        ASSERT_EQ(local.spare_pct, 0);
+        ASSERT(fleet_fanout_plan_build(&local, 1, tasks, 1, 0, &plan));
+        ASSERT_EQ(plan.unassigned_count, 1);
+        compute.cpu_cores = 0;
+        compute.spare_cores_centi = 640;
+        ff_local_machine_at_policy(&local, &compute, path);
+        ASSERT_EQ(local.cpu_cores, 0);
+        ASSERT(fleet_fanout_plan_build(&local, 1, tasks, 1, 0, &plan));
+        ASSERT_EQ(plan.unassigned_count, 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_dev_fleet_fanout(void);
 int test_dev_fleet_fanout(void)
 {
     int failures = 0;
     failures += test_lpt_heterogeneous_pool();
     failures += test_filtering_and_fallback();
+    failures += test_fallback_compatibility();
+    failures += test_unassigned_tasks();
+    failures += test_machine_job_limits();
+    failures += test_constrained_task_first();
+    failures += test_augmenting_path_assignment();
     failures += test_weights_tsv_parser();
+    failures += test_dry_run_command_handler();
     failures += test_live_command_handler();
+    failures += test_partial_live_plan();
+    failures += test_mesh_pool_shapes();
+    failures += test_unknown_live_remote_facts();
+    failures += test_unknown_live_local_facts();
     if (!failures)
         printf("test_dev_fleet_fanout: all passed\n");
     else

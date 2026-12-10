@@ -62,6 +62,7 @@ struct fleet_fanout_skipped {
 struct fleet_fanout_plan {
     struct fleet_fanout_assignment assignments[FLEET_FANOUT_MAX_TASKS];
     size_t assignment_count;
+    size_t unassigned_count;
     uint64_t machine_load_ms[FLEET_FANOUT_MAX_MACHINES];
     size_t machine_task_count[FLEET_FANOUT_MAX_MACHINES];
     bool machine_eligible[FLEET_FANOUT_MAX_MACHINES];
@@ -80,9 +81,11 @@ struct fleet_fanout_weight_entry {
     uint64_t weight_ms;
 };
 
-/* Build a deterministic LPT fanout plan across machines[0..machine_count-1]
- * for tasks[0..task_count-1]. Requires min_spare_pct in [0, 90]. Never
- * performs I/O or heap allocation. Returns false only on invalid arguments. */
+/* Build a deterministic fanout plan with the maximum number of tasks
+ * assigned within machine eligibility and slot limits. Prefer longest-first
+ * placement among tasks with the same number of eligible machines.
+ * Requires min_spare_pct in [0, 90]. Never performs I/O or heap allocation.
+ * Returns false only on invalid arguments. */
 bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,
                              size_t machine_count,
                              const struct fleet_fanout_task *tasks,

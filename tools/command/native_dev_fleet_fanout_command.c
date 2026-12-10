@@ -23,6 +23,19 @@ struct ff_req_args {
     bool require_ai;
 };
 
+#ifdef ZCL_TESTING
+/* The CLI applies common constraints to all tasks. Tests can exercise the
+ * command's handling of heterogeneous task requirements before planning. */
+typedef void (*ff_test_task_hook)(struct fleet_fanout_task *tasks, size_t count);
+static ff_test_task_hook ff_test_configure_tasks;
+
+void zcl_fleet_fanout_set_test_task_hook(ff_test_task_hook hook);
+void zcl_fleet_fanout_set_test_task_hook(ff_test_task_hook hook)
+{
+    ff_test_configure_tasks = hook;
+}
+#endif
+
 static void ff_fail(struct zcl_command_reply *reply, const char *code,
                     const char *why)
 {
@@ -307,6 +320,7 @@ static bool ff_emit_metrics(struct json_value *d, const struct ff_req_args *args
     if (!ok) return false;
     return json_push_kv_int(d, "machines_used", (int64_t)used) &&
            json_push_kv_int(d, "task_count", (int64_t)task_count) &&
+           json_push_kv_int(d, "unassigned_count", (int64_t)plan->unassigned_count) &&
            json_push_kv_int(d, "local_only_ms", (int64_t)plan->local_only_ms) &&
            json_push_kv_int(d, "predicted_makespan_ms", (int64_t)plan->predicted_makespan_ms) &&
            json_push_kv_int(d, "predicted_speedup_pct", plan->predicted_speedup_pct) &&
@@ -362,12 +376,18 @@ static void ff_finalize_reply(struct zcl_command_reply *reply,
 }
 
 static bool ff_load_pool(const struct zcl_command_request *request,
+                         bool dry_run,
                          struct fleet_fanout_machine *machines,
                          struct fleet_fanout_route *routes,
                          size_t *machine_count,
                          struct zcl_command_reply *reply)
 {
     const struct json_value *mj = json_get(request->input, "machines_json");
+    if (mj && !dry_run) {
+        ff_fail(reply, "MACHINES_JSON_DRY_RUN_ONLY",
+                "machines_json may only be supplied with dry_run=true");
+        return false;
+    }
     if (!mj || mj->type == JSON_NULL) {
         zcl_fleet_fanout_discover_live_pool(machines, routes, machine_count);
         return true;
@@ -390,12 +410,8 @@ static void ff_execute_and_emit(const struct zcl_command_request *request,
                                 const struct fleet_fanout_plan *plan)
 {
     struct fleet_fanout_exec_report *rep = NULL;
-    if (!args->dry_run) {
-        if (plan->assignment_count == 0) {
-            ff_fail(reply, "NO_ELIGIBLE_MACHINE",
-                    "no eligible machine available to run fanout slices");
-            return;
-        }
+    bool incomplete = !args->dry_run && plan->unassigned_count > 0;
+    if (!args->dry_run && !incomplete) {
         rep = zcl_reply_alloc(reply, sizeof(*rep), "fanout_exec_report");
         if (!rep) {
             ff_fail(reply, "OUT_OF_MEMORY", "could not allocate execution report");
@@ -406,6 +422,16 @@ static void ff_execute_and_emit(const struct zcl_command_request *request,
     }
     if (!ff_emit_reply(reply, args, machines, tasks, task_count, plan, rep)) {
         ff_fail(reply, "REPLY_BUILD_FAILED", "could not serialize fanout reply");
+        return;
+    }
+    if (incomplete) {
+        if (plan->assignment_count == 0) {
+            ff_fail(reply, "NO_ELIGIBLE_MACHINE",
+                    "no eligible machine available to run fanout slices");
+        } else {
+            ff_fail(reply, "UNASSIGNED_TASKS",
+                    "one or more fanout tasks have no eligible machine");
+        }
         return;
     }
     ff_finalize_reply(reply, machines, tasks, rep);
@@ -435,7 +461,12 @@ void zcl_native_handle_dev_fleet_fanout(
         ff_fail(reply, "INVALID_TASKS", "tasks contains an empty or invalid token");
         return;
     }
-    if (!ff_load_pool(request, machines, routes, &machine_count, reply)) return;
+#ifdef ZCL_TESTING
+    if (ff_test_configure_tasks)
+        ff_test_configure_tasks(tasks, task_count);
+#endif
+    if (!ff_load_pool(request, args.dry_run, machines, routes, &machine_count, reply))
+        return;
     if (strcmp(args.exec.kind, "test") == 0)
         zcl_fleet_fanout_load_weights(reply, zcl_native_source_root(request),
                                       tasks, task_count);
