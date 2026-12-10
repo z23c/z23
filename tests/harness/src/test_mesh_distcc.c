@@ -226,6 +226,63 @@ static int distcc_test_scheduler_and_quarantine(void)
         mesh_distcc_remote_result_free(&res);
         PASS();
     }
+
+    TEST("mesh_distcc shadow: size-bucketed observer splits remote compile vs net and evaluates vcs_dist_should_offload") {
+        mesh_distcc_shutdown();
+        uint8_t pk[32];
+        memset(pk, 0x33, 32);
+        bool would = true;
+
+        /* Cold-start probe in small bucket (<64K): records baseline without
+         * prematurely counting as shadow_would_local (preserves optimistic probe). */
+        mesh_distcc_test_ipc_record_shadow(pk, 16u * 1024u, 4096u,
+                                           250u, 200u, 1u, &would);
+        struct mesh_distcc_ipc_stats st;
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.remote_compile_ms_total, (uint64_t)200);
+        ASSERT_EQ(st.remote_net_ms_total, (uint64_t)50);
+        ASSERT_EQ(st.shadow_would_offload, (uint64_t)0);
+        ASSERT_EQ(st.shadow_would_local, (uint64_t)0);
+
+        /* Under local queue pressure (qdepth=2 -> L = 600ms, R ~= 251ms + 120ms < 600ms),
+         * shadow predictor agrees offload wins. */
+        mesh_distcc_test_ipc_record_shadow(pk, 16u * 1024u, 4096u,
+                                           250u, 200u, 2u, &would);
+        ASSERT(would);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.shadow_would_offload, (uint64_t)1);
+        ASSERT_EQ(st.shadow_would_local, (uint64_t)0);
+
+        /* With idle local machine (qdepth=0 -> L = 200ms, R ~= 251ms > L),
+         * shadow predictor prefers local. */
+        mesh_distcc_test_ipc_record_shadow(pk, 16u * 1024u, 4096u,
+                                           250u, 200u, 0u, &would);
+        ASSERT(!would);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.shadow_would_offload, (uint64_t)1);
+        ASSERT_EQ(st.shadow_would_local, (uint64_t)1);
+
+        /* Distinct size bucket (>=1M) starts with its own independent cold-start
+         * probe and never mixes small-TU compile times with huge TUs. */
+        mesh_distcc_test_ipc_record_shadow(pk, 1500u * 1024u, 256u * 1024u,
+                                           1800u, 1200u, 2u, &would);
+        mesh_distcc_ipc_get_stats(&st);
+        ASSERT_EQ(st.shadow_would_offload, (uint64_t)1);
+        ASSERT_EQ(st.shadow_would_local, (uint64_t)1);
+        ASSERT_EQ(st.remote_compile_ms_total, (uint64_t)1800);
+        ASSERT_EQ(st.remote_net_ms_total, (uint64_t)750);
+        /* Slow WAN link cold-start (~100 KB/s) must NOT fabricate inflated bps:
+         * second huge TU on slow link must keep preferring local even with queue=2. */
+        uint8_t slow_pk[32];
+        memset(slow_pk, 0x44, 32);
+        mesh_distcc_test_ipc_record_shadow(slow_pk, 1200u * 1024u, 200u * 1024u,
+                                           14500u, 500u, 2u, &would);
+        mesh_distcc_test_ipc_record_shadow(slow_pk, 1200u * 1024u, 200u * 1024u,
+                                           14500u, 500u, 2u, &would);
+        ASSERT(!would);
+        mesh_distcc_shutdown();
+        PASS();
+    }
 _test_next:
     return failures;
 }

@@ -80,6 +80,10 @@ struct mesh_distcc_ipc_stats {
     uint64_t remote_ok;
     uint64_t remote_fail;
     uint64_t remote_obj_bytes;
+    uint64_t remote_compile_ms_total;
+    uint64_t remote_net_ms_total;
+    uint64_t shadow_would_offload;
+    uint64_t shadow_would_local;
     uint32_t active_inflight;
 };
 void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out);
@@ -95,6 +99,13 @@ void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
 void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32]);
 void mesh_distcc_test_ipc_peer_end(const uint8_t peer_pk[32], bool ok,
                                    uint64_t elapsed_ms, size_t obj_bytes);
+void mesh_distcc_test_ipc_record_shadow(const uint8_t peer_pk[32],
+                                        size_t preproc_bytes,
+                                        size_t obj_bytes,
+                                        uint64_t wall_ms,
+                                        uint64_t remote_compile_ms,
+                                        uint32_t local_queue_depth,
+                                        bool *would_offload_out);
 void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
                                      uint32_t ticket);
 #endif

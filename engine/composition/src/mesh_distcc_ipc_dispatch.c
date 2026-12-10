@@ -31,6 +31,9 @@
 #define DISTCC_IPC_COOLDOWN_MAX_MS 30000
 #define DISTCC_IPC_SUN_PATH_LIMIT 104u
 #define DISTCC_IPC_MAX_EWMA_MS 60000u
+#define DISTCC_IPC_SIZE_BUCKETS 4u
+#define DISTCC_IPC_MIN_BPS UINT64_C(1024)
+#define DISTCC_IPC_MAX_BPS (UINT64_C(10) * 1000u * 1000u * 1000u)
 
 struct distcc_ipc_cooldown_slot {
     bool used;
@@ -38,14 +41,24 @@ struct distcc_ipc_cooldown_slot {
     int64_t until_ms;
 };
 
+struct distcc_ipc_bucket_perf {
+    uint64_t compile_ewma_ms;
+    uint64_t net_ewma_ms;
+    uint64_t obj_ewma_bytes;
+    uint64_t samples;
+};
+
 struct distcc_ipc_peer_perf {
     bool used;
     uint8_t peer_pk[32];
     uint32_t inflight;
     uint64_t ewma_ms;
+    uint64_t min_net_ms;
+    uint64_t net_bps_ewma;
     uint64_t ok_count;
     uint64_t fail_count;
     int64_t last_ms;
+    struct distcc_ipc_bucket_perf buckets[DISTCC_IPC_SIZE_BUCKETS];
 };
 
 static _Atomic uint32_t g_ipc_rr_cursor = 0;
@@ -55,6 +68,10 @@ static _Atomic uint64_t g_ipc_stat_dispatched = 0;
 static _Atomic uint64_t g_ipc_stat_remote_ok = 0;
 static _Atomic uint64_t g_ipc_stat_remote_fail = 0;
 static _Atomic uint64_t g_ipc_stat_obj_bytes = 0;
+static _Atomic uint64_t g_ipc_stat_compile_ms = 0;
+static _Atomic uint64_t g_ipc_stat_net_ms = 0;
+static _Atomic uint64_t g_ipc_stat_shadow_offload = 0;
+static _Atomic uint64_t g_ipc_stat_shadow_local = 0;
 static _Atomic uint32_t g_ipc_stat_inflight = 0;
 static zcl_once_t g_cd_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_cd_mu;
@@ -85,6 +102,10 @@ void mesh_distcc_ipc_cooldown_reset(void)
     atomic_store_explicit(&g_ipc_stat_remote_ok, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_remote_fail, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_obj_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_compile_ms, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_net_ms, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_shadow_offload, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_shadow_local, 0, memory_order_relaxed);
 }
 
 void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
@@ -99,6 +120,14 @@ void mesh_distcc_ipc_get_stats(struct mesh_distcc_ipc_stats *out)
         atomic_load_explicit(&g_ipc_stat_remote_fail, memory_order_relaxed);
     out->remote_obj_bytes =
         atomic_load_explicit(&g_ipc_stat_obj_bytes, memory_order_relaxed);
+    out->remote_compile_ms_total =
+        atomic_load_explicit(&g_ipc_stat_compile_ms, memory_order_relaxed);
+    out->remote_net_ms_total =
+        atomic_load_explicit(&g_ipc_stat_net_ms, memory_order_relaxed);
+    out->shadow_would_offload =
+        atomic_load_explicit(&g_ipc_stat_shadow_offload, memory_order_relaxed);
+    out->shadow_would_local =
+        atomic_load_explicit(&g_ipc_stat_shadow_local, memory_order_relaxed);
     out->active_inflight =
         atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
 }
@@ -442,6 +471,145 @@ static void distcc_ipc_order_peers(uint8_t peers[][32], size_t count,
     memcpy(peers, rot, count * 32u);
 }
 
+static size_t distcc_ipc_size_bucket(size_t preproc_bytes)
+{
+    if (preproc_bytes < 64u * 1024u)
+        return 0;
+    if (preproc_bytes < 256u * 1024u)
+        return 1;
+    if (preproc_bytes < 1024u * 1024u)
+        return 2;
+    return 3;
+}
+
+static uint64_t distcc_ipc_ewma_u64(uint64_t cur, uint64_t sample)
+{
+    return cur ? ((cur * 3u + sample) / 4u) : sample;
+}
+
+static uint64_t distcc_ipc_clamp_bps(uint64_t total_bytes, uint64_t xfer_ms)
+{
+    uint64_t denom = xfer_ms ? xfer_ms : 1u;
+    uint64_t bps = (total_bytes <= UINT64_MAX / UINT64_C(1000))
+                       ? (total_bytes * UINT64_C(1000)) / denom
+                       : DISTCC_IPC_MAX_BPS;
+    if (bps < DISTCC_IPC_MIN_BPS)
+        return DISTCC_IPC_MIN_BPS;
+    if (bps > DISTCC_IPC_MAX_BPS)
+        return DISTCC_IPC_MAX_BPS;
+    return bps;
+}
+
+static bool distcc_ipc_shadow_log_enabled(void)
+{
+    if (getenv("ZCC_VERIFIED") != NULL)
+        return false;
+    const char *v = getenv("ZCL_DISTCC_SHADOW");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+static bool distcc_ipc_shadow_eval_locked(
+    const struct distcc_ipc_peer_perf *slot,
+    const struct distcc_ipc_bucket_perf *b, size_t preproc_bytes,
+    uint32_t local_queue_depth, bool *would_offload_out)
+{
+    if (b->samples == 0 || slot->net_bps_ewma == 0)
+        return false;
+    struct vcs_dist_sched_est est;
+    memset(&est, 0, sizeof(est));
+    est.local_p50_ms = b->compile_ewma_ms;
+    est.local_queue_ms = (uint64_t)local_queue_depth * b->compile_ewma_ms;
+    est.remote_p50_ms = b->compile_ewma_ms;
+    est.remote_queue_ms = (uint64_t)slot->inflight * b->compile_ewma_ms;
+    est.rtt_ms = slot->min_net_ms;
+    est.up_bps = slot->net_bps_ewma;
+    est.down_bps = slot->net_bps_ewma;
+    est.verify_ms = 1u;
+    size_t pred_obj = b->obj_ewma_bytes <= VCS_DIST_WIRE_MAX_OBJECT
+                          ? (size_t)b->obj_ewma_bytes
+                          : VCS_DIST_WIRE_MAX_OBJECT;
+    *would_offload_out = vcs_dist_should_offload(&est, preproc_bytes, pred_obj);
+    return true;
+}
+
+static uint64_t distcc_ipc_shadow_update_locked(
+    struct distcc_ipc_peer_perf *slot, struct distcc_ipc_bucket_perf *b,
+    size_t preproc_bytes, size_t obj_bytes, uint64_t comp_ms, uint64_t net_ms)
+{
+    uint64_t xfer_ms = net_ms ? net_ms : 1u;
+    if (slot->min_net_ms > 0 && net_ms > slot->min_net_ms)
+        xfer_ms = net_ms - slot->min_net_ms;
+    if (net_ms > 0 && (slot->min_net_ms == 0 || net_ms < slot->min_net_ms))
+        slot->min_net_ms = net_ms;
+    uint64_t obs_bps = distcc_ipc_clamp_bps(
+        (uint64_t)preproc_bytes + (uint64_t)obj_bytes, xfer_ms);
+    slot->net_bps_ewma = distcc_ipc_ewma_u64(slot->net_bps_ewma, obs_bps);
+    b->compile_ewma_ms = distcc_ipc_ewma_u64(b->compile_ewma_ms, comp_ms);
+    b->net_ewma_ms = distcc_ipc_ewma_u64(b->net_ewma_ms, net_ms);
+    b->obj_ewma_bytes =
+        distcc_ipc_ewma_u64(b->obj_ewma_bytes, (uint64_t)obj_bytes);
+    b->samples++;
+    return obs_bps;
+}
+
+/* Size-bucketed shadow observer for vcs_dist_should_offload(). Decomposes
+ * observed wall time into worker compile time vs network/wire overhead and
+ * evaluates offload profitability without altering live dispatch policy. */
+static bool distcc_ipc_record_shadow(const uint8_t pk[32],
+                                     size_t preproc_bytes, size_t obj_bytes,
+                                     uint64_t wall_ms,
+                                     uint64_t remote_compile_ms,
+                                     uint32_t local_queue_depth,
+                                     bool *would_offload_out)
+{
+    uint64_t comp_ms = remote_compile_ms ? remote_compile_ms : 1u;
+    if (comp_ms > DISTCC_IPC_MAX_EWMA_MS)
+        comp_ms = DISTCC_IPC_MAX_EWMA_MS;
+    uint64_t net_ms = (wall_ms > comp_ms) ? (wall_ms - comp_ms) : 0u;
+    size_t bidx = distcc_ipc_size_bucket(preproc_bytes);
+
+    atomic_fetch_add_explicit(&g_ipc_stat_compile_ms, comp_ms,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ipc_stat_net_ms, net_ms,
+                              memory_order_relaxed);
+
+    int64_t now_ms = platform_time_monotonic_ms();
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    struct distcc_ipc_peer_perf *slot =
+        distcc_ipc_perf_find_locked(pk, true, now_ms);
+    bool evaluated = false, would_offload = false;
+    uint64_t obs_bps = DISTCC_IPC_MIN_BPS;
+    if (slot) {
+        struct distcc_ipc_bucket_perf *b = &slot->buckets[bidx];
+        evaluated = distcc_ipc_shadow_eval_locked(
+            slot, b, preproc_bytes, local_queue_depth, &would_offload);
+        obs_bps = distcc_ipc_shadow_update_locked(
+            slot, b, preproc_bytes, obj_bytes, comp_ms, net_ms);
+    }
+    zcl_mutex_unlock(&g_cd_mu);
+
+    if (evaluated) {
+        atomic_fetch_add_explicit(
+            would_offload ? &g_ipc_stat_shadow_offload
+                          : &g_ipc_stat_shadow_local,
+            1u, memory_order_relaxed);
+    }
+    if (would_offload_out)
+        *would_offload_out = would_offload;
+    if (distcc_ipc_shadow_log_enabled()) {
+        LOG_INFO(DISTCC_IPC_TAG,
+                 "distcc.shadow.v1 bucket=%zu preproc=%zu obj=%zu "
+                 "wall_ms=%llu remote_ms=%llu net_ms=%llu bps=%llu "
+                 "evaluated=%u would_offload=%u",
+                 bidx, preproc_bytes, obj_bytes, (unsigned long long)wall_ms,
+                 (unsigned long long)comp_ms, (unsigned long long)net_ms,
+                 (unsigned long long)obs_bps, (unsigned)evaluated,
+                 (unsigned)would_offload);
+    }
+    return evaluated;
+}
+
 #ifdef ZCL_TESTING
 void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32])
 {
@@ -452,6 +620,19 @@ void mesh_distcc_test_ipc_peer_end(const uint8_t peer_pk[32], bool ok,
                                    uint64_t elapsed_ms, size_t obj_bytes)
 {
     distcc_ipc_peer_end(peer_pk, ok, elapsed_ms, obj_bytes);
+}
+
+void mesh_distcc_test_ipc_record_shadow(const uint8_t peer_pk[32],
+                                        size_t preproc_bytes,
+                                        size_t obj_bytes,
+                                        uint64_t wall_ms,
+                                        uint64_t remote_compile_ms,
+                                        uint32_t local_queue_depth,
+                                        bool *would_offload_out)
+{
+    (void)distcc_ipc_record_shadow(peer_pk, preproc_bytes, obj_bytes, wall_ms,
+                                   remote_compile_ms, local_queue_depth,
+                                   would_offload_out);
 }
 
 void mesh_distcc_test_ipc_rank_peers(uint8_t peers[][32], size_t count,
@@ -478,11 +659,14 @@ static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
     uint64_t elapsed_ms = dt > 0 ? (uint64_t)dt : 1u;
     bool done = false;
     size_t obj_len = 0;
+    uint64_t remote_ms = 0;
     if (ok && res.status == VCS_DIST_STATUS_OK && res.exit_code == 0 &&
         res.obj_len > 0) {
         done = distcc_ipc_encode_ok(&res, resp_wire_out, resp_wire_len_out);
-        if (done)
+        if (done) {
             obj_len = res.obj_len;
+            remote_ms = res.elapsed_ms;
+        }
     } else if (res.status == VCS_DIST_STATUS_TOOLCHAIN_MISMATCH) {
         mesh_distcc_record_quarantine(peer_pk, req->toolchain_fp);
     } else if (!mesh_distcc_ipc_is_stopping() &&
@@ -490,6 +674,12 @@ static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
         distcc_ipc_peer_record_cooldown(peer_pk);
     }
     distcc_ipc_peer_end(peer_pk, done, elapsed_ms, obj_len);
+    if (done) {
+        uint32_t qdepth =
+            atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
+        (void)distcc_ipc_record_shadow(peer_pk, req->preproc_len, obj_len,
+                                       elapsed_ms, remote_ms, qdepth, NULL);
+    }
     mesh_distcc_remote_result_free(&res);
     return done;
 }
