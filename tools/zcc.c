@@ -6744,21 +6744,45 @@ struct zcc_distcc_obs {
     size_t preproc_len;
 };
 
+static int zcc_distcc_connect_nonblock(const char *sock_path)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (strlen(sock_path) >= sizeof(addr.sun_path))
+        return -1;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+        close(fd);
+        return -1;
+    }
+#endif
+    /* Drop observations when the connection cannot complete immediately. */
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static void zcc_distcc_send_local_obs(const struct zcc_distcc_obs *obs,
                                       uint64_t elapsed_ms,
                                       uint32_t active_local)
 {
     if (!obs || !obs->sock[0] || obs->preproc_len == 0)
         return;
-    int fd = zcc_distcc_connect(obs->sock);
+    int fd = zcc_distcc_connect_nonblock(obs->sock);
     if (fd < 0)
         return;
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
     unsigned char pkt[24];
     memcpy(pkt, "Z23COBS", 8);
     uint32_t pp = obs->preproc_len > UINT32_MAX ? UINT32_MAX
