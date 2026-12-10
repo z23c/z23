@@ -94,6 +94,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	tor_stub_stream \
 	ui_host_transport \
 	utxo_recovery_ldb_copy_refusal \
+	vcs_windows \
 	wallet_recovery_directory \
 	wallet_restore_refusal \
 	watcher_lease \
@@ -870,6 +871,49 @@ ZCL_WINDOWS_ACCEPTANCE_event_log_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_event_log_LIBS := \
 	-ladvapi32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_vcs_windows_SOURCES := \
+	platform/modules/platform/tests/vcs_windows_acceptance.c \
+	contexts/commons/modules/vcs/src/vcs.c \
+	contexts/commons/modules/vcs/src/vcs_windows.c \
+	contexts/commons/modules/vcs/src/vcs_commit.c \
+	contexts/commons/modules/vcs/src/vcs_index.c \
+	contexts/commons/modules/vcs/src/vcs_manifest.c \
+	contexts/commons/modules/vcs/src/vcs_object.c \
+	contexts/commons/modules/vcs/src/vcs_path_policy.c \
+	contexts/commons/modules/vcs/src/vcs_seal.c \
+	contexts/commons/modules/vcs/src/vcs_walk.c \
+	engine/modules/storage/src/event_log.c \
+	engine/modules/storage/src/event_log_fingerprint.c \
+	engine/modules/storage/src/event_log_pending.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/file_metadata.c \
+	platform/modules/platform/src/file_stream.c \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/slhdsa/src/fors.c \
+	platform/modules/slhdsa/src/hash.c \
+	platform/modules/slhdsa/src/params.c \
+	platform/modules/slhdsa/src/slhdsa.c \
+	platform/modules/slhdsa/src/slhdsa_envelope.c \
+	platform/modules/slhdsa/src/tree.c \
+	platform/modules/slhdsa/src/wots.c \
+	platform/modules/util/src/crc32c.c
+ZCL_WINDOWS_ACCEPTANCE_vcs_windows_LIBDEPS := \
+	$(wildcard contexts/commons/modules/vcs/include/vcs/vcs*.h) \
+	contexts/commons/modules/vcs/src/vcs_priv.h \
+	contexts/commons/modules/vcs/src/vcs_repo_priv.h \
+	contexts/commons/modules/vcs/src/vcs_walk.h \
+	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE)
+ZCL_WINDOWS_ACCEPTANCE_vcs_windows_LIBS := \
+	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE) -ladvapi32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_SOURCES := \
 	platform/modules/platform/tests/fleet_bundle_windows_acceptance.c \
 	platform/modules/platform/src/private_file.c \

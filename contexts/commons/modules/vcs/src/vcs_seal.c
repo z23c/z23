@@ -15,6 +15,11 @@
 #include "util/safe_alloc.h"
 #include "platform/glob_match.h"
 
+#if defined(_WIN32)
+#include "platform/file_metadata.h"
+#include "platform/file_stream.h"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +97,30 @@ static char **glob_array_reserve(char **g, size_t count, size_t *cap)
     return ng;
 }
 
+#if defined(_WIN32)
+static bool open_sealed_paths(const char *path, FILE **out)
+{
+    *out = NULL;
+    struct platform_file_metadata named, opened;
+    enum platform_file_metadata_result shape = platform_file_metadata_read(path, &named);
+    if (shape == PLATFORM_FILE_METADATA_MISSING)
+        return true;
+    if (shape != PLATFORM_FILE_METADATA_OK || named.links != 1)
+        LOG_FAIL("vcs", "Unsafe sealed_paths file: %s", path);
+    FILE *f = platform_file_stream_open_read(path);
+    if (!f)
+        LOG_FAIL("vcs", "Could not read sealed_paths: %s", path);
+    if (platform_file_metadata_read_fd(platform_file_stream_fd(f), &opened) !=
+            PLATFORM_FILE_METADATA_OK || named.device != opened.device ||
+        named.inode != opened.inode || opened.links != 1) {
+        fclose(f);
+        LOG_FAIL("vcs", "sealed_paths changed while opening it: %s", path);
+    }
+    *out = f;
+    return true;
+}
+#endif
+
 bool vcs_seal_load_globs(const char *repo_root, char ***out_globs, size_t *out_n)
 {
     if (!load_globs_args_present(repo_root, out_globs, out_n))
@@ -104,7 +133,13 @@ bool vcs_seal_load_globs(const char *repo_root, char ***out_globs, size_t *out_n
     if (n <= 0 || (size_t)n >= sizeof(path))
         LOG_FAIL("vcs", "sealed_paths path too long");
 
+#if defined(_WIN32)
+    FILE *f;
+    if (!open_sealed_paths(path, &f))
+        return false;
+#else
     FILE *f = fopen(path, "re");
+#endif
     if (!f)
         return globs_from_default(out_globs, out_n);
 
@@ -123,10 +158,17 @@ bool vcs_seal_load_globs(const char *repo_root, char ***out_globs, size_t *out_n
         if (!g[count]) { ok = false; break; }
         count++;
     }
+#if defined(_WIN32)
+    if (ferror(f)) ok = false;
+#endif
     fclose(f);
     if (!ok) {
         vcs_seal_free_globs(g, count);
+#if defined(_WIN32)
+        LOG_FAIL("vcs", "Could not load sealed_paths");
+#else
         LOG_FAIL("vcs", "load_globs alloc failed");
+#endif
     }
     if (count == 0) {
         /* An empty/all-comment file means "seal nothing", which is a valid

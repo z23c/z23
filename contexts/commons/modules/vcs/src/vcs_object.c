@@ -26,6 +26,7 @@
 #include "platform/positioned_file.h"
 #include "platform/private_directory.h"
 #include "platform/private_file.h"
+#include "platform/windows_path.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -47,9 +48,6 @@
 #endif
 
 #define VCS_OBJECT_PATH_MAX 4096
-/* Defensive cap on a single object read into RAM (256 MiB), mirroring the
- * event log's payload ceiling. A larger file is treated as corruption. */
-#define VCS_OBJECT_MAX_BYTES ((size_t)(256u * 1024u * 1024u))
 
 /* Build "<repo_root>/.zvcs/<suffix>" into out. suffix "" => the .zvcs dir. */
 static bool zvcs_path(const char *repo_root, const char *suffix,
@@ -79,6 +77,68 @@ static bool ensure_dir(const char *path)
     return false;
 #endif
 }
+
+#if defined(_WIN32)
+struct object_storage_guard {
+    HANDLE directories[4];
+    size_t count;
+};
+
+static void object_storage_release(struct object_storage_guard *guard)
+{
+    while (guard->count)
+        CloseHandle(guard->directories[--guard->count]);
+}
+
+/* Walk from the repository root, checking one component per open. Retain
+ * each directory without delete sharing to prevent replacement while the
+ * caller uses a full path below it. NTFS opens a rename destination parent
+ * for write internally, so the destination shard also needs write sharing. */
+static bool object_storage_pin(struct object_storage_guard *guard,
+                               const char *path, DWORD share)
+{
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide))
+        return false;
+    HANDLE dir = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+        share, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL);
+    if (dir == INVALID_HANDLE_VALUE)
+        return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(dir, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(dir);
+        return false;
+    }
+    guard->directories[guard->count++] = dir;
+    return true;
+}
+
+/* suffix is internal: "objects/tmp" or "objects/<hh>". */
+static bool object_storage_open(struct object_storage_guard *guard,
+                                const char *repo_root, const char *suffix,
+                                bool create_shard)
+{
+    char path[VCS_OBJECT_PATH_MAX];
+    static const char *const parents[] = {"", "objects"};
+    if (!object_storage_pin(guard, repo_root, FILE_SHARE_READ))
+        return false;
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); i++) {
+        if (!zvcs_path(repo_root, parents[i], path, sizeof(path)) ||
+            !object_storage_pin(guard, path, FILE_SHARE_READ))
+            return false;
+    }
+    if (!zvcs_path(repo_root, suffix, path, sizeof(path)))
+        return false;
+    DWORD share = FILE_SHARE_READ | (create_shard ? FILE_SHARE_WRITE : 0);
+    if (object_storage_pin(guard, path, share))
+        return true;
+    return create_shard && ensure_dir(path) && object_storage_pin(guard, path, share);
+}
+#endif
 
 /* Persist the directory entries created by store_init, deepest first.
  * Existing directories also need the barrier after a prior failed attempt. */
@@ -140,6 +200,27 @@ static bool object_path(const char *repo_root, const uint8_t addr[32],
     return zvcs_path(repo_root, suffix, out, cap);
 }
 
+/* Build the "objects/<hh>" shard suffix from addr's first hex pair. */
+static bool object_shard_suffix(const uint8_t addr[32], char *shard,
+                                size_t cap)
+{
+    char hex[65];
+    zcl_hex_encode(addr, 32, hex);
+    int sn = snprintf(shard, cap, "objects/%c%c", hex[0], hex[1]);
+    return sn > 0 && (size_t)sn < cap;
+}
+
+#if defined(_WIN32)
+static bool object_shard_open(struct object_storage_guard *guard,
+                              const char *repo_root, const uint8_t addr[32],
+                              bool create)
+{
+    char shard[80];
+    return object_shard_suffix(addr, shard, sizeof(shard)) &&
+        object_storage_open(guard, repo_root, shard, create);
+}
+#endif
+
 bool vcs_object_has(const char *repo_root, const uint8_t hash[32])
 {
     if (!repo_root || !hash)
@@ -148,8 +229,15 @@ bool vcs_object_has(const char *repo_root, const uint8_t hash[32])
     if (!object_path(repo_root, hash, path, sizeof(path)))
         return false;
     struct platform_file_metadata metadata;
-    return platform_file_metadata_read(path, &metadata) ==
-           PLATFORM_FILE_METADATA_OK;
+#if defined(_WIN32)
+    struct object_storage_guard guard = {0};
+    bool present = object_shard_open(&guard, repo_root, hash, false) &&
+        platform_file_metadata_read(path, &metadata) == PLATFORM_FILE_METADATA_OK;
+    object_storage_release(&guard);
+    return present;
+#else
+    return platform_file_metadata_read(path, &metadata) == PLATFORM_FILE_METADATA_OK;
+#endif
 }
 
 /* A completed file may survive a failed directory barrier. Repeat both
@@ -213,20 +301,8 @@ static bool object_legacy_alias_find(
     return matches == 1;
 }
 
-/* Older publishers linked the staged inode into its final CAS name before
- * removing the staging name. A crash in that interval leaves nlink==2 and a
- * writable alias. Retire only the one exact alias in our private tmp pool;
- * any other link shape remains a refusal. Higher layers still verify the
- * object's content root after this namespace repair. */
-static bool object_recover_legacy_alias(const char *repo_root,
-                                         const char *final)
+static bool object_retire_legacy_alias(const char *repo_root, const char *final)
 {
-    struct platform_file_metadata metadata;
-    if (platform_file_metadata_read(final, &metadata) !=
-        PLATFORM_FILE_METADATA_OK)
-        return false;
-    if (metadata.links == 1) return true;
-    if (metadata.links != 2) return false;
     struct platform_positioned_file_snapshot final_id;
     if (!object_final_identity(final, &final_id)) return false;
     char tmpdir[VCS_OBJECT_PATH_MAX], match[VCS_OBJECT_PATH_MAX] = {0};
@@ -240,9 +316,33 @@ static bool object_recover_legacy_alias(const char *repo_root,
     bool retired = platform_private_file_open_locked(match, &alias) &&
         platform_private_file_retire_if_identity(&alias, match, &identity);
     platform_private_file_close(&alias);
+    struct platform_file_metadata metadata;
     return retired && platform_private_parent_flush(tmpdir) &&
         platform_file_metadata_read(final, &metadata) ==
             PLATFORM_FILE_METADATA_OK && metadata.links == 1;
+}
+
+/* Older publishers linked the staged inode into its final CAS name before
+ * removing the staging name. A crash in that interval leaves nlink==2 and a
+ * writable alias. Retire only the one exact alias in our private tmp pool;
+ * any other link shape remains a refusal. Higher layers still verify the
+ * object's content root after this namespace repair. */
+static bool object_recover_legacy_alias(const char *repo_root, const char *final)
+{
+    struct platform_file_metadata metadata;
+    if (platform_file_metadata_read(final, &metadata) != PLATFORM_FILE_METADATA_OK)
+        return false;
+    if (metadata.links == 1) return true;
+    if (metadata.links != 2) return false;
+#if defined(_WIN32)
+    struct object_storage_guard guard = {0};
+    bool retired = object_storage_open(&guard, repo_root, "objects/tmp", false) &&
+        object_retire_legacy_alias(repo_root, final);
+    object_storage_release(&guard);
+    return retired;
+#else
+    return object_retire_legacy_alias(repo_root, final);
+#endif
 }
 
 static bool object_content_equal(const char *path, const uint8_t *content,
@@ -299,32 +399,12 @@ static bool object_stage_publish(
     return ok;
 }
 
-/* Dedup fast path applies only to a no-replace put whose object is already
- * present on disk. */
-static bool object_dedup_eligible(bool replace, const char *final)
-{
-    struct platform_file_metadata metadata;
-    return !replace && platform_file_metadata_read(final, &metadata) ==
-                           PLATFORM_FILE_METADATA_OK;
-}
-
-/* True when the already-present object's link shape is clean (or repaired)
- * and its bytes match content. */
+/* A deduplicated object's link shape must be clean and its bytes must match. */
 static bool object_existing_matches(const char *repo_root, const char *final,
                                     const uint8_t *content, size_t len)
 {
     return object_recover_legacy_alias(repo_root, final) &&
            object_content_equal(final, content, len);
-}
-
-/* Build the "objects/<hh>" shard suffix from addr's first hex pair. */
-static bool object_shard_suffix(const uint8_t addr[32], char *shard,
-                                size_t cap)
-{
-    char hex[65];
-    zcl_hex_encode(addr, 32, hex);
-    int sn = snprintf(shard, cap, "objects/%c%c", hex[0], hex[1]);
-    return sn > 0 && (size_t)sn < cap;
 }
 
 /* Resolve the shard suffix to its full path and make sure it exists. */
@@ -354,8 +434,25 @@ static bool object_staged_file_create(
     struct platform_private_file_identity *identity)
 {
     platform_private_file_init(staged);
-    return platform_private_file_create(tmp, staged) &&
-           platform_private_file_identity(staged, identity);
+    if (!platform_private_file_create(tmp, staged))
+        return false;
+    if (!zcl_alloc_fault_should_fail("vcs_object_staged_identity") &&
+        platform_private_file_identity(staged, identity))
+        return true;
+#if defined(_WIN32)
+    /* We still own the newly created handle. Windows retires that exact
+     * file by handle, even if its identity could not be queried. */
+    bool retired = platform_private_file_retire(staged, tmp);
+    platform_private_file_close(staged);
+    if (!retired)
+        LOG_FAIL("vcs", "could not retire staged object after identity failure: %s", tmp);
+#else
+    /* Without a verified file identity on POSIX, do not unlink by pathname
+     * because the path could be replaced concurrently; close fail-closed. */
+    platform_private_file_close(staged);
+    LOG_FAIL("vcs", "staged object identity failed; closed handle without pathname unlink: %s", tmp);
+#endif
+    return false;
 }
 
 /* After a successful publish, repeat the tmp directory barrier and the
@@ -373,22 +470,10 @@ static bool object_publish_barriers(const char *repo_root,
     return ok;
 }
 
-/* Write content[0..len) into the object addressed by addr, atomically and
- * idempotently. Shared by the content-addressed put and the manifest's
- * structural-address put. */
-static bool object_write_mode(const char *repo_root, const uint8_t addr[32],
-                              const uint8_t *content, size_t len,
-                              bool replace)
+static bool object_write_staged(const char *repo_root, const uint8_t addr[32],
+                                const char *final, const uint8_t *content,
+                                size_t len, bool replace)
 {
-    char final[VCS_OBJECT_PATH_MAX];
-    if (!object_path(repo_root, addr, final, sizeof(final)))
-        LOG_FAIL("vcs", "object path too long");
-    if (object_dedup_eligible(replace, final)) {
-        if (!object_existing_matches(repo_root, final, content, len))
-            LOG_FAIL("vcs", "existing object differs or has unexplained link");
-        return object_parents_flush(repo_root, addr);
-    }
-
     char shard[80];
     if (!object_shard_suffix(addr, shard, sizeof(shard)))
         LOG_FAIL("vcs", "shard path too long");
@@ -412,6 +497,54 @@ static bool object_write_mode(const char *repo_root, const uint8_t addr[32],
     ok = object_publish_barriers(repo_root, addr, ok);
     if (!ok) LOG_FAIL("vcs", "durable object publication failed");
     return ok;
+}
+
+static bool object_write_path(const char *repo_root, const uint8_t addr[32],
+                              const char *final, const uint8_t *content,
+                              size_t len, bool replace)
+{
+    struct platform_file_metadata metadata;
+    enum platform_file_metadata_result shape = platform_file_metadata_read(final, &metadata);
+    if (!replace && shape == PLATFORM_FILE_METADATA_OK) {
+        if (!object_existing_matches(repo_root, final, content, len))
+            LOG_FAIL("vcs", "existing object differs or has unexplained link");
+        return object_parents_flush(repo_root, addr);
+    }
+#if defined(_WIN32)
+    if (shape != PLATFORM_FILE_METADATA_OK && shape != PLATFORM_FILE_METADATA_MISSING)
+        LOG_FAIL("vcs", "object destination is not a regular file: %s", final);
+    struct object_storage_guard guard = {0};
+    bool pinned = object_storage_open(&guard, repo_root, "objects/tmp", false);
+    bool ok = pinned &&
+        object_write_staged(repo_root, addr, final, content, len, replace);
+    object_storage_release(&guard);
+    if (!pinned)
+        LOG_FAIL("vcs", "object staging directory refused under %s", repo_root);
+    return ok;
+#else
+    return object_write_staged(repo_root, addr, final, content, len, replace);
+#endif
+}
+
+/* Both content-addressed and structural-address puts share this path. */
+static bool object_write_mode(const char *repo_root, const uint8_t addr[32],
+                              const uint8_t *content, size_t len, bool replace)
+{
+    char final[VCS_OBJECT_PATH_MAX];
+    if (!object_path(repo_root, addr, final, sizeof(final)))
+        LOG_FAIL("vcs", "object path too long");
+#if defined(_WIN32)
+    struct object_storage_guard guard = {0};
+    bool pinned = object_shard_open(&guard, repo_root, addr, true);
+    bool ok = pinned &&
+        object_write_path(repo_root, addr, final, content, len, replace);
+    object_storage_release(&guard);
+    if (!pinned)
+        LOG_FAIL("vcs", "object shard directory refused for %s", final);
+    return ok;
+#else
+    return object_write_path(repo_root, addr, final, content, len, replace);
+#endif
 }
 
 static bool object_write(const char *repo_root, const uint8_t addr[32],
@@ -507,9 +640,19 @@ static bool object_open_read(struct platform_positioned_file *file,
 {
     char path[VCS_OBJECT_PATH_MAX];
     if (recover) {
-        return object_path(repo_root, addr, path, sizeof(path)) &&
+        if (!object_path(repo_root, addr, path, sizeof(path)))
+            return false;
+#if defined(_WIN32)
+        struct object_storage_guard guard = {0};
+        bool ok = object_shard_open(&guard, repo_root, addr, false) &&
             object_recover_legacy_alias(repo_root, path) &&
             platform_positioned_file_open(file, path);
+        object_storage_release(&guard);
+        return ok;
+#else
+        return object_recover_legacy_alias(repo_root, path) &&
+               platform_positioned_file_open(file, path);
+#endif
     }
     /* Empty root yields /.zvcs/objects/...; remove only that leading slash
      * and resolve all components beneath the caller's existing repo root. */

@@ -165,7 +165,6 @@ ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_prepare.c", CAP_
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_service.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_store_possession.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_swarm_record.c", CAP_FS_READ|CAP_FS_WRITE, "")
-ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/vcs.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/vcs_devloop_mirror.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/vcs_materialize.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/vcs_object.c", CAP_FS_WRITE, "")

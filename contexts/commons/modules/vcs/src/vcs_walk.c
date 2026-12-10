@@ -226,6 +226,9 @@ static bool walk_windows_file(struct walk_ctx *w, const char *childrel,
     bool ok = true;
     uint64_t size = ((uint64_t)info.nFileSizeHigh << 32) |
                     info.nFileSizeLow;
+    /* Stable manifest representation: regular file + owner read (0100400),
+     * with owner write added (0100600) unless NTFS marks it read-only.
+     * These bits encode the DOS attribute, not the NTFS ACL or POSIX mode. */
     uint32_t mode = (uint32_t)(_S_IFREG | _S_IREAD);
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY))
         mode |= (uint32_t)_S_IWRITE;

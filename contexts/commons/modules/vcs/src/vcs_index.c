@@ -22,6 +22,10 @@
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
+#if defined(_WIN32)
+#include "platform/file_metadata.h"
+#endif
+
 #include <sqlite3.h>
 
 #include <pthread.h>
@@ -99,10 +103,32 @@ static bool ensure_schema(sqlite3 *db)
     return true;
 }
 
+#if defined(_WIN32)
+static bool index_files_safe(const char *root)
+{
+    static const char *const suffixes[] = {"", "-wal", "-shm", "-journal"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char path[VCS_INDEX_PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/.zvcs/index.kv%s", root, suffixes[i]);
+        if (n < 0 || (size_t)n >= sizeof(path)) return false;
+        struct platform_file_metadata metadata;
+        enum platform_file_metadata_result result = platform_file_metadata_read(path, &metadata);
+        if (result == PLATFORM_FILE_METADATA_MISSING) continue;
+        if (result != PLATFORM_FILE_METADATA_OK || metadata.links != 1)
+            LOG_FAIL("vcs", "Unsafe SQLite index file: %s", path);
+    }
+    return true;
+}
+#endif
+
 struct vcs_index *vcs_index_open(const char *repo_root)
 {
     if (!repo_root || !repo_root[0])
         LOG_NULL("vcs", "null repo_root");
+#if defined(_WIN32)
+    if (!index_files_safe(repo_root))
+        return NULL;
+#endif
 
     struct vcs_index *idx = zcl_calloc(1, sizeof(*idx), "vcs_index");
     if (!idx)

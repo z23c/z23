@@ -20,6 +20,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Defensive ceiling for a single object read into memory. */
+#define VCS_OBJECT_MAX_BYTES ((size_t)(256u * 1024u * 1024u))
+
 /* Domain tags — the first byte hashed for every object kind. PERMANENT:
  * once assigned, a tag value is never reused for a different kind. */
 enum vcs_object_tag {

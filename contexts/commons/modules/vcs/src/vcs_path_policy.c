@@ -20,7 +20,12 @@ static bool has_dir_component(const char *relpath, const char *comp)
     const char *p = relpath;
     while (*p) {
         /* p points at the start of a component. */
-        if (strncmp(p, comp, clen) == 0 && (p[clen] == '/' || p[clen] == '\0'))
+#if defined(_WIN32)
+        int match = _strnicmp(p, comp, clen);
+#else
+        int match = strncmp(p, comp, clen);
+#endif
+        if (match == 0 && (p[clen] == '/' || p[clen] == '\0'))
             return true;
         const char *slash = strchr(p, '/');
         if (!slash)

@@ -4,10 +4,13 @@
 
 #if !defined(_WIN32)
 #define _GNU_SOURCE
+#endif
 #include "vcs/vcs.h"
 #include "vcs/vcs_object.h"
 #include "vcs/vcs_seal.h"
+#if !defined(_WIN32)
 #include "vcs/package_manifest.h"
+#endif
 
 #include "vcs_priv.h"
 #include "vcs_repo_priv.h"
@@ -18,17 +21,24 @@
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 /* ── small filesystem helpers ────────────────────────────────────── */
 
+#if defined(_WIN32)
+#define read_whole_file vcs_windows_read_worktree_file
+#define ensure_repo_store vcs_windows_ensure_store
+#else
+#define ensure_repo_store vcs_object_store_init
 static int read_whole_file(const char *repo, const char *relpath,
                            uint8_t **out, size_t *out_len)
 {
@@ -65,6 +75,7 @@ static int read_whole_file(const char *repo, const char *relpath,
     *out_len = len;
     return 0;
 }
+#endif
 
 /* ── manifest object store (addressed by structural tree_hash) ───── */
 
@@ -104,6 +115,7 @@ bool vcs_tree_load(const char *repo_root, const uint8_t tree_hash[32],
     return manifest_load(repo_root, tree_hash, out);
 }
 
+#if !defined(_WIN32)
 struct commit_recovery {
     const uint8_t *wanted;
     uint8_t preimage[VCS_COMMIT_PREIMAGE_BYTES];
@@ -173,6 +185,7 @@ bool load_commit_by_id(const char *repo, const uint8_t commit_id[32],
 {
     return load_commit_with_log(repo, NULL, commit_id, out);
 }
+#endif
 
 /* ── open / close ────────────────────────────────────────────────── */
 
@@ -180,7 +193,7 @@ struct vcs_repo *vcs_open(const char *repo_root)
 {
     if (!repo_root || !repo_root[0])
         LOG_NULL("vcs", "null repo_root");
-    if (!vcs_object_store_init(repo_root))
+    if (!ensure_repo_store(repo_root))
         LOG_NULL("vcs", "object store init failed");
 
     struct vcs_repo *r = zcl_calloc(1, sizeof(*r), "vcs_repo");
@@ -189,8 +202,10 @@ struct vcs_repo *vcs_open(const char *repo_root)
     int n = snprintf(r->root, sizeof(r->root), "%s", repo_root);
     if (n <= 0 || (size_t)n >= sizeof(r->root)) { free(r); LOG_NULL("vcs", "root too long"); }
 
+#if !defined(_WIN32)
     r->idx = vcs_index_open(repo_root);
     if (!r->idx) { free(r); LOG_NULL("vcs", "index open failed"); }
+#endif
 
     char logpath[VCS_FA_PATH_MAX];
     int ln = snprintf(logpath, sizeof(logpath), "%s/.zvcs/commits.log", repo_root);
@@ -203,6 +218,11 @@ struct vcs_repo *vcs_open(const char *repo_root)
         LOG_NULL("vcs", "commits.log open failed (a torn tail that could not "
                  "be quarantined is left uncut): %s", logpath);
     }
+#if defined(_WIN32)
+    /* Serialize SQLite setup and writes behind the retained log writer lock. */
+    r->idx = vcs_index_open(repo_root);
+    if (!r->idx) { vcs_close(r); LOG_NULL("vcs", "index open failed"); }
+#endif
     return r;
 }
 
@@ -223,6 +243,12 @@ struct vcs_repo *vcs_open_readonly_result(const char *repo_root, enum vcs_read_r
         free(r);
         LOG_NULL("vcs", "repo path too long");
     }
+#if defined(_WIN32)
+    if (!vcs_windows_history_present(repo_root, logpath, result)) {
+        free(r);
+        return NULL;
+    }
+#endif
     enum event_log_read_result status;
     r->log = event_log_open_readonly_result(logpath, &status);
     if (result && status == EVENT_LOG_READ_BUSY) *result = VCS_READ_BUSY;
@@ -243,8 +269,13 @@ struct vcs_repo *vcs_open_readonly(const char *repo_root)
 void vcs_close(struct vcs_repo *r)
 {
     if (!r) return;
+#if defined(_WIN32)
+    vcs_index_close(r->idx);
+    if (r->log) event_log_close(r->log);
+#else
     if (r->log) event_log_close(r->log);
     if (r->idx) vcs_index_close(r->idx);
+#endif
     free(r);
 }
 
@@ -345,8 +376,8 @@ int vcs_tree_capture_into(const char *scan_root, const char *object_store_root,
         !object_store_root[0] || !out_tree_hash)
         LOG_ERR("vcs", "Source capture needs source and storage directory paths "
                 "and a result buffer. Provide them, then retry.");
-    if (!vcs_object_store_init(scan_root) ||
-        !vcs_object_store_init(object_store_root))
+    if (!ensure_repo_store(scan_root) ||
+        !ensure_repo_store(object_store_root))
         LOG_ERR("vcs", "Source capture could not prepare object storage. "
                 "Check both directory paths, write permissions and free space.");
     struct vcs_index *idx = vcs_index_open(scan_root);
@@ -520,9 +551,11 @@ static bool snapshot_expected_parent(struct vcs_repo *r,
     struct snapshot_tip tip = {0};
     return event_log_stream(r->log, 0, snapshot_tip_visit, &tip) == 0 &&
         !tip.invalid && snapshot_load_parent(r, c) &&
-        !memcmp(tip.id, c->parent, 32) && !memcmp(expected, c->parent, 32);
+        !memcmp(tip.id, c->parent, 32) &&
+        (!expected || !memcmp(expected, c->parent, 32));
 }
 
+#if !defined(_WIN32)
 static bool snapshot_tree_blobs(struct vcs_repo *r, const struct vcs_manifest *m,
                                 const struct vcs_snapshot_tree_limits *limits)
 {
@@ -569,14 +602,32 @@ int vcs_snapshot_from_tree(struct vcs_repo *r, const uint8_t tree[32],
     if (sr != VCS_SEAL_OK) return VCS_ERR;
     return snapshot_publish(r, &c, sealset, out, true);
 }
+#endif
+
+#if defined(_WIN32)
+static bool snapshot_worktree(struct vcs_repo *r, struct vcs_manifest *m,
+                              uint8_t tree_hash[32])
+{
+    return vcs_tree_capture(r, tree_hash) == VCS_OK &&
+        vcs_tree_load_readonly_bounded(r->root, tree_hash, SIZE_MAX, SIZE_MAX, m);
+}
+#endif
 
 int vcs_snapshot(struct vcs_repo *r, const struct vcs_snapshot_meta *meta,
                  uint8_t out_commit_id[32])
 {
+#if defined(_WIN32)
+    if (out_commit_id) memset(out_commit_id, 0, 32);
+#endif
     if (!snapshot_args_ok(r, meta, out_commit_id))
         LOG_ERR("vcs", "null arg to snapshot");
 
     struct vcs_manifest m;
+    uint8_t tree_hash[32];
+#if defined(_WIN32)
+    if (!snapshot_worktree(r, &m, tree_hash))
+        return VCS_ERR;
+#else
     if (!vcs_manifest_build(r->root, r->idx, &m))
         LOG_ERR("vcs", "build manifest");
 
@@ -585,14 +636,20 @@ int vcs_snapshot(struct vcs_repo *r, const struct vcs_snapshot_meta *meta,
         LOG_ERR("vcs", "put blobs");
     }
 
-    uint8_t tree_hash[32];
     if (!manifest_store(r->root, &m, tree_hash)) { vcs_manifest_free(&m); LOG_ERR("vcs", "store manifest"); }
+#endif
 
     /* Seal check over the sealed-path set. */
     uint8_t sealset[32];
     if (snapshot_sealset(r, &m, sealset) != 0)
         return -1;
 
+    struct vcs_commit c;
+#if defined(_WIN32)
+    snapshot_fill_commit(&c, meta, tree_hash, sealset);
+    if (!snapshot_expected_parent(r, NULL, &c))
+        LOG_ERR("vcs", "commits.log and index HEAD must agree before snapshot");
+#endif
     enum vcs_seal_result sr = vcs_seal_check(r->idx, sealset);
     if (sr == VCS_SEAL_REFUSED)
         return VCS_REFUSED;
@@ -600,16 +657,18 @@ int vcs_snapshot(struct vcs_repo *r, const struct vcs_snapshot_meta *meta,
         LOG_ERR("vcs", "seal check error");
 
     /* Build the commit record. */
-    struct vcs_commit c;
+#if !defined(_WIN32)
     snapshot_fill_commit(&c, meta, tree_hash, sealset);
     if (!snapshot_load_parent(r, &c))
         LOG_ERR("vcs", "ref_get HEAD");
+#endif
 
     return snapshot_publish(r, &c, sealset, out_commit_id, false);
 }
 
 /* ── status ──────────────────────────────────────────────────────── */
 
+#if !defined(_WIN32)
 struct status_ctx {
     vcs_diff_cb cb;
     void       *user;
@@ -660,6 +719,7 @@ int vcs_status(struct vcs_repo *r, vcs_diff_cb cb, void *user,
     if (out_nchanges) *out_nchanges = s.n;
     return VCS_OK;
 }
+#endif
 
 /* ── log (newest-first) ──────────────────────────────────────────── */
 
@@ -717,7 +777,3 @@ int vcs_log(struct vcs_repo *r, size_t limit, vcs_log_cb cb, void *user)
     free(lc.ids);
     return VCS_OK;
 }
-
-#else
-typedef int vcs_posix_requires_a_translation_unit;
-#endif

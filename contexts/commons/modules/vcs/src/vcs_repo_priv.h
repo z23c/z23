@@ -1,8 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * vcs_repo_priv — private declarations shared between vcs.c and
- * vcs_revert.c. NOT a public header: only these two translation units
- * include it. Holds the concrete struct vcs_repo definition (opaque in the
+ * vcs_repo_priv — private declarations for the ZVCS façade and its
+ * platform seams. Holds the concrete struct vcs_repo definition (opaque in the
  * public vcs/vcs.h) and the two manifest/commit loaders vcs_revert() needs
  * that stay defined in vcs.c because vcs_tree_load(), tree_capture_from(),
  * and vcs_status() also call them from there. */
@@ -36,5 +35,14 @@ bool manifest_load(const char *repo, const uint8_t tree_hash[32],
  * commit_id. */
 bool load_commit_by_id(const char *repo, const uint8_t commit_id[32],
                        struct vcs_commit *out);
+
+#if defined(_WIN32)
+#include "vcs/vcs.h"
+bool vcs_windows_ensure_store(const char *root);
+bool vcs_windows_history_present(const char *root, const char *logpath,
+                                 enum vcs_read_result *result);
+int vcs_windows_read_worktree_file(const char *root, const char *relpath,
+                                  uint8_t **out, size_t *out_len);
+#endif
 
 #endif /* ZCL_VCS_REPO_PRIV_H */

@@ -1,64 +1,135 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Purpose: expose fail-closed Windows behavior for unavailable ZVCS verbs. */
+ * Native Windows filesystem seams for the shared ZVCS façade. */
+#if defined(_WIN32)
 #include "vcs/vcs.h"
 #include "vcs/vcs_object.h"
 
-#if defined(_WIN32)
-#include "util/log_macros.h"
+#include "vcs_repo_priv.h"
 
+#include "platform/directory_compat.h"
+#include "platform/file_metadata.h"
+#include "platform/positioned_file.h"
+#include "util/log_macros.h"
+#include "util/safe_alloc.h"
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-struct vcs_repo {
-    char root[4096];
-    struct vcs_index *idx;
-};
+bool vcs_windows_ensure_store(const char *root)
+{
+    char canonical[VCS_FA_PATH_MAX];
+    if (!platform_directory_canonical_real(root, canonical, sizeof(canonical)))
+        LOG_FAIL("vcs", "Expected a real Windows worktree directory: %s", root);
+    return vcs_object_store_init(root);
+}
 
-bool vcs_tree_load(const char *repo_root, const uint8_t tree_hash[32],
-                   struct vcs_manifest *out)
+bool vcs_windows_history_present(const char *root, const char *logpath,
+                                 enum vcs_read_result *result)
 {
-    return vcs_tree_load_bounded(repo_root, tree_hash, SIZE_MAX, SIZE_MAX, out);
+    char storage[VCS_FA_PATH_MAX];
+    int n = snprintf(storage, sizeof(storage), "%s/.zvcs", root);
+    if (n < 0 || (size_t)n >= sizeof(storage))
+        LOG_FAIL("vcs", "Repository storage path too long");
+
+    enum platform_directory_probe_result dir = platform_directory_probe_real(root);
+    if (dir == PLATFORM_DIRECTORY_PROBE_OK) {
+        char canonical[VCS_FA_PATH_MAX];
+        if (!platform_directory_canonical_real(root, canonical, sizeof(canonical)))
+            LOG_FAIL("vcs", "Repository path traverses an unreadable directory or reparse point: %s", root);
+        dir = platform_directory_probe_real(storage);
+    }
+    if (dir == PLATFORM_DIRECTORY_PROBE_REFUSED)
+        LOG_FAIL("vcs", "Repository root or storage is unreadable or a reparse point: %s", root);
+
+    struct platform_file_metadata metadata;
+    enum platform_file_metadata_result log = dir == PLATFORM_DIRECTORY_PROBE_MISSING
+        ? PLATFORM_FILE_METADATA_MISSING : platform_file_metadata_read(logpath, &metadata);
+    if (log == PLATFORM_FILE_METADATA_MISSING) {
+        if (result) *result = VCS_READ_ABSENT;
+        return false;
+    }
+    if (log == PLATFORM_FILE_METADATA_REPARSE || log == PLATFORM_FILE_METADATA_NOT_REGULAR)
+        LOG_FAIL("vcs", "Expected a regular commit log: %s", logpath);
+    /* The event log owns the lock and distinguishes a busy log from I/O failure. */
+    return true;
 }
-struct vcs_repo *vcs_open(const char *root)
+
+static bool read_worktree_bytes(struct platform_positioned_file *file,
+                                uint8_t **out, size_t *out_len)
 {
-    (void)root;
-    LOG_NULL("vcs", "Snapshots, status and revert are unavailable on native Windows: preserving file permissions has not been validated. Use a supported non-Windows build for these operations.");
+    struct platform_positioned_file_snapshot before, after;
+    if (!platform_positioned_file_snapshot(file, &before) ||
+        before.size > VCS_OBJECT_MAX_BYTES)
+        return false;
+    size_t len = (size_t)before.size;
+    uint8_t *bytes = len ? zcl_malloc(len, "vcs_read_worktree") : NULL;
+    if ((len && (!bytes || platform_positioned_file_read(file, bytes, len, 0) != (int64_t)len)) ||
+        !platform_positioned_file_snapshot(file, &after) ||
+        !platform_positioned_file_snapshot_equal(&before, &after)) {
+        free(bytes);
+        return false;
+    }
+    *out = bytes;
+    *out_len = len;
+    return true;
 }
-struct vcs_repo *vcs_open_readonly_result(const char *root, enum vcs_read_result *result)
-{ if (result) *result = VCS_READ_ERROR; return vcs_open(root); }
-struct vcs_repo *vcs_open_readonly(const char *root) { return vcs_open_readonly_result(root, NULL); }
-void vcs_close(struct vcs_repo *repo) { free(repo); }
-struct vcs_index *vcs_repo_index(struct vcs_repo *repo)
-{ return repo ? repo->idx : NULL; }
-const char *vcs_repo_root(struct vcs_repo *repo)
-{ return repo ? repo->root : NULL; }
-static int vcs_windows_refuse_hash(uint8_t out[32])
-{ if (out) memset(out, 0, 32); return VCS_REFUSED; }
-int vcs_tree_capture(struct vcs_repo *repo, uint8_t out[32])
-{ (void)repo; return vcs_windows_refuse_hash(out); }
-int vcs_tree_capture_path(const char *root, uint8_t out[32])
-{ (void)root; return vcs_windows_refuse_hash(out); }
-int vcs_tree_capture_into(const char *scan, const char *store, uint8_t out[32])
-{ (void)scan; (void)store; return vcs_windows_refuse_hash(out); }
-int vcs_snapshot(struct vcs_repo *repo, const struct vcs_snapshot_meta *meta,
-                 uint8_t out[32])
-{ (void)repo; (void)meta; return vcs_windows_refuse_hash(out); }
+
+int vcs_windows_read_worktree_file(const char *root, const char *relpath,
+                                  uint8_t **out, size_t *out_len)
+{
+    *out = NULL;
+    *out_len = 0;
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    bool ok = platform_positioned_file_open_beneath(&file, root, relpath) &&
+              read_worktree_bytes(&file, out, out_len);
+    platform_positioned_file_close(&file);
+    if (!ok)
+        LOG_ERR("vcs", "Could not read a stable, bounded worktree file: %s/%s", root, relpath);
+    return VCS_OK;
+}
+
 int vcs_snapshot_from_tree(struct vcs_repo *repo, const uint8_t tree[32],
     const uint8_t expected_head[32], const struct vcs_snapshot_meta *meta,
     const struct vcs_snapshot_tree_limits *limits, uint8_t out[32])
 {
-    (void)repo; (void)tree; (void)expected_head; (void)meta; (void)limits;
-    return vcs_windows_refuse_hash(out);
+    (void)repo;
+    (void)tree;
+    (void)expected_head;
+    (void)meta;
+    (void)limits;
+    if (out) memset(out, 0, 32);
+    return VCS_REFUSED;
 }
+
+static int refuse_permission_sensitive_verb(const char *verb)
+{
+    LOG_ERROR_IN(verb, "vcs", "%s is unavailable on Windows because full POSIX "
+                 "mode and permission preservation has not been validated.", verb);
+    return VCS_REFUSED;
+}
+
 int vcs_status(struct vcs_repo *repo, vcs_diff_cb cb, void *user,
                size_t *changes)
-{ (void)repo; (void)cb; (void)user; if (changes) *changes = 0; return VCS_REFUSED; }
-int vcs_log(struct vcs_repo *repo, size_t limit, vcs_log_cb cb, void *user)
-{ (void)repo; (void)limit; (void)cb; (void)user; return VCS_REFUSED; }
+{
+    (void)repo;
+    (void)cb;
+    (void)user;
+    if (changes) *changes = 0;
+    return refuse_permission_sensitive_verb("vcs_status");
+}
+
 int vcs_revert(struct vcs_repo *repo, const uint8_t target[32],
                const struct vcs_revert_relink_ops *relink, uint8_t out[32])
-{ (void)repo; (void)target; (void)relink; return vcs_windows_refuse_hash(out); }
+{
+    (void)repo;
+    (void)target;
+    (void)relink;
+    if (out) memset(out, 0, 32);
+    return refuse_permission_sensitive_verb("vcs_revert");
+}
 #else
 typedef int vcs_windows_requires_a_translation_unit;
 #endif
