@@ -9,27 +9,30 @@
 #include "config/mesh_dns.h"
 #include "config/mesh_socks5.h"
 #include "platform/socket_compat.h"
+#include "platform/time_compat.h"
 #include "services/mesh_dns_proto.h"
 #include "services/mesh_relay_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "services/mesh_overlay_packet.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
+
+#define MESH_SOCKET_TEST_TIMEOUT_MS 2000
 
 struct socks5_test_dial_ctx {
     uint16_t echo_port;
-    size_t dial_count;
-    uint16_t last_port;
-    uint8_t last_pubkey[32];
+    atomic_size_t dial_count;
 };
 
 static platform_socket_t socks5_test_dial(const struct mesh_overlay_entry *peer,
                                           uint16_t port, void *ctx)
 {
+    (void)peer;
+    (void)port;
     struct socks5_test_dial_ctx *d = ctx;
     d->dial_count++;
-    d->last_port = port;
-    memcpy(d->last_pubkey, peer->noise_pubkey, 32);
     platform_socket_t s =
         platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
     if (s == PLATFORM_SOCKET_INVALID)
@@ -277,7 +280,7 @@ static int run_dns_proto_cases(void)
     return failures;
 }
 
-static bool dns_udp_roundtrip(struct mesh_dns_server *srv, uint16_t port,
+static bool dns_udp_roundtrip(uint16_t port,
                               const uint8_t *req, size_t req_len,
                               uint8_t *resp, size_t resp_cap,
                               size_t *resp_len_out)
@@ -298,17 +301,28 @@ static bool dns_udp_roundtrip(struct mesh_dns_server *srv, uint16_t port,
         (void)platform_socket_close(cli);
         return false;
     }
-    int got = -1;
-    for (int i = 0; i < 64 && got <= 0; i++) {
-        mesh_dns_step(srv);
-        got = platform_socket_receive_from(cli, resp, resp_cap, NULL, NULL);
-        if (got <= 0)
-            (void)platform_socket_wait_readable(cli, 5);
-    }
+    int got = platform_socket_wait_readable(cli, MESH_SOCKET_TEST_TIMEOUT_MS) > 0
+        ? platform_socket_receive_from(cli, resp, resp_cap, NULL, NULL) : -1;
     (void)platform_socket_close(cli);
     if (got <= 0)
         return false;
     *resp_len_out = (size_t)got;
+    return true;
+}
+
+struct mesh_test_table_source {
+    pthread_t owner;
+    struct mesh_overlay_table *table;
+    unsigned refreshes;
+};
+
+static bool mesh_test_load_table(struct mesh_overlay_table *out, void *ctx)
+{
+    struct mesh_test_table_source *source = ctx;
+    if (!pthread_equal(pthread_self(), source->owner))
+        return false;
+    *out = *source->table;
+    source->refreshes++;
     return true;
 }
 
@@ -321,9 +335,11 @@ static int run_dns_server_loopback_cases(void)
     memset(id_alpha, 0xb1, 32);
     struct mesh_overlay_ip ip_local, ip_alpha;
     struct mesh_overlay_table tbl;
+    struct mesh_test_table_source source = {pthread_self(), &tbl, 0};
+    struct mesh_dns_server *srv = NULL;
     mesh_overlay_table_init(&tbl);
 
-    TEST("mesh vpn magicdns udp: loopback 127.0.0.1:0 responder answers A/AAAA/self and NXDOMAIN") {
+    TEST("mesh vpn magicdns readiness: UDP answers after caller-thread table refresh") {
         ASSERT(mesh_overlay_derive_ip(k_local, &ip_local));
         ASSERT(mesh_overlay_derive_ip(k_alpha, &ip_alpha));
         ASSERT(mesh_overlay_table_add(&tbl, id_alpha, k_alpha, "alpha").ok);
@@ -331,11 +347,15 @@ static int run_dns_server_loopback_cases(void)
         struct mesh_dns_config cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.listen_port = 0;
-        cfg.static_table = &tbl;
+        cfg.table_fn = mesh_test_load_table;
+        cfg.table_ctx = &source;
         cfg.has_local_ip = true;
         cfg.local_ip = ip_local;
-        struct mesh_dns_server *srv = mesh_dns_start(&cfg);
+        srv = mesh_dns_start(&cfg);
         ASSERT(srv != NULL);
+        ASSERT_EQ(source.refreshes, 0u);
+        mesh_dns_step(srv);
+        ASSERT_EQ(source.refreshes, 1u);
         uint16_t port = mesh_dns_bound_port(srv);
         ASSERT(port > 0);
 
@@ -345,7 +365,7 @@ static int run_dns_server_loopback_cases(void)
         /* 1. alpha.z23 A over real loopback UDP */
         size_t qlen = build_dns_query(req, 0xaa01, "alpha.z23",
                                       MESH_DNS_TYPE_A, MESH_DNS_CLASS_IN);
-        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+        ASSERT(dns_udp_roundtrip(port, req, qlen, resp, sizeof(resp),
                                  &rlen));
         ASSERT_EQ(rlen, qlen + 16u);
         ASSERT_EQ(resp[0], 0xaau);
@@ -356,7 +376,7 @@ static int run_dns_server_loopback_cases(void)
         /* 2. alpha.mesh AAAA over real loopback UDP */
         qlen = build_dns_query(req, 0xaa02, "alpha.mesh", MESH_DNS_TYPE_AAAA,
                                MESH_DNS_CLASS_IN);
-        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+        ASSERT(dns_udp_roundtrip(port, req, qlen, resp, sizeof(resp),
                                  &rlen));
         ASSERT_EQ(rlen, qlen + 28u);
         ASSERT(memcmp(resp + qlen + 12u, ip_alpha.ipv6, 16) == 0);
@@ -364,7 +384,7 @@ static int run_dns_server_loopback_cases(void)
         /* 3. self.z23 A -> local overlay IPv4 */
         qlen = build_dns_query(req, 0xaa03, "self.z23", MESH_DNS_TYPE_A,
                                MESH_DNS_CLASS_IN);
-        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+        ASSERT(dns_udp_roundtrip(port, req, qlen, resp, sizeof(resp),
                                  &rlen));
         ASSERT_EQ(rlen, qlen + 16u);
         ASSERT(memcmp(resp + qlen + 12u, ip_local.ipv4, 4) == 0);
@@ -372,7 +392,7 @@ static int run_dns_server_loopback_cases(void)
         /* 4. example.com A -> NXDOMAIN */
         qlen = build_dns_query(req, 0xaa04, "example.com", MESH_DNS_TYPE_A,
                                MESH_DNS_CLASS_IN);
-        ASSERT(dns_udp_roundtrip(srv, port, req, qlen, resp, sizeof(resp),
+        ASSERT(dns_udp_roundtrip(port, req, qlen, resp, sizeof(resp),
                                  &rlen));
         ASSERT_EQ(rlen, qlen);
         ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NXDOMAIN);
@@ -384,10 +404,185 @@ static int run_dns_server_loopback_cases(void)
         ASSERT_EQ(stats.queries_total, UINT64_C(4));
         ASSERT_EQ(stats.answered_total, UINT64_C(3));
         ASSERT_EQ(stats.nxdomain_total, UINT64_C(1));
+        ASSERT_EQ(source.refreshes, 1u);
 
-        mesh_dns_stop(srv);
+        mesh_overlay_table_init(&tbl);
+        mesh_dns_step(srv);
+        ASSERT_EQ(source.refreshes, 2u);
+        qlen = build_dns_query(req, 0xaa05, "alpha.z23", MESH_DNS_TYPE_A,
+                               MESH_DNS_CLASS_IN);
+        ASSERT(dns_udp_roundtrip(port, req, qlen, resp, sizeof(resp), &rlen));
+        ASSERT_EQ(rlen, qlen);
+        ASSERT_EQ(resp[3] & 0x0fu, MESH_DNS_RCODE_NXDOMAIN);
+
         PASS();
     } _test_next:;
+    mesh_dns_stop(srv);
+    return failures;
+}
+
+static bool socks5_receive_exact(platform_socket_t sock, uint8_t *out,
+                                  size_t remaining)
+{
+    while (remaining > 0) {
+        if (platform_socket_wait_readable(sock, MESH_SOCKET_TEST_TIMEOUT_MS) <= 0)
+            return false;
+        int n = platform_socket_receive(sock, out, remaining);
+        if (n <= 0)
+            return false;
+        out += n;
+        remaining -= (size_t)n;
+    }
+    return true;
+}
+
+static platform_socket_t socks5_take_fixture_socket(
+    const struct mesh_overlay_entry *peer, uint16_t port, void *ctx)
+{
+    (void)peer;
+    (void)port;
+    platform_socket_t *owned = ctx;
+    platform_socket_t remote = *owned;
+    *owned = PLATFORM_SOCKET_INVALID;
+    return remote;
+}
+
+/* Fill the proxy's outbound socket before handing it to the worker. The peer
+ * withholds reads until the proxy forwards a reverse-direction marker. */
+static size_t socks5_fill_send_buffer(platform_socket_t sender)
+{
+    if (platform_socket_set_send_buffer(sender, 1024) != 0 ||
+        !platform_socket_set_nonblocking(sender, true))
+        return 0;
+    const uint8_t fill[MESH_SOCKS5_IO_BUF] = {0};
+    size_t queued = 0;
+    while (queued < 256u * 1024u) {
+        int sent = platform_socket_send(sender, fill, sizeof(fill));
+        if (sent <= 0)
+            return sent < 0 && platform_socket_error_would_block(
+                                   platform_socket_last_error()) ? queued : 0;
+        queued += (size_t)sent;
+    }
+    return 0;
+}
+
+static bool socks5_drain_fill(platform_socket_t peer, size_t remaining)
+{
+    const uint8_t fill[MESH_SOCKS5_IO_BUF] = {0};
+    uint8_t buf[sizeof(fill)];
+    while (remaining > 0) {
+        size_t chunk = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        if (!socks5_receive_exact(peer, buf, chunk) ||
+            memcmp(buf, fill, chunk) != 0)
+            return false;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+static bool socks5_start_exchange(platform_socket_t client,
+                                  const uint8_t *wire, size_t wire_len)
+{
+    uint8_t replies[12];
+    return platform_socket_send_all(client, wire, wire_len) &&
+           socks5_receive_exact(client, replies, sizeof(replies)) &&
+           replies[0] == 5 && replies[1] == 0 &&
+           replies[2] == 5 && replies[3] == MESH_SOCKS5_REP_SUCCEEDED;
+}
+
+static bool socks5_wait_for_backpressure(const struct mesh_socks5_proxy *proxy)
+{
+    const int64_t deadline = platform_time_monotonic_ms() + MESH_SOCKET_TEST_TIMEOUT_MS;
+    do {
+        struct mesh_socks5_stats stats;
+        mesh_socks5_get_stats(proxy, &stats);
+        if (stats.outbound_backpressure_events > 0)
+            return true;
+        platform_sleep_ms(1); /* real-clock: bounded wait for the socket worker to hit would-block */
+    } while (platform_time_monotonic_ms() < deadline);
+    return false;
+}
+
+static bool socks5_exchange_chunks(struct mesh_socks5_proxy *proxy,
+                                   platform_socket_t client,
+                                   platform_socket_t peer, size_t queued)
+{
+    enum { handshake_len = 3 + 5 + 9 + 2 };
+    uint8_t wire[handshake_len + 3 * MESH_SOCKS5_IO_BUF + 17] = {
+        5, 1, 0, /* NO_AUTH greeting */
+        5, 1, 0, 3, 9, 'r', 'e', 'a', 'd', 'y', '.', 'z', '2', '3', 0, 22,
+    };
+    uint8_t received[sizeof(wire) - handshake_len];
+    for (size_t i = handshake_len; i < sizeof(wire); i++)
+        wire[i] = (uint8_t)(i % 251u);
+    const uint8_t marker = 0xa5;
+    uint8_t echoed = 0;
+    if (!socks5_start_exchange(client, wire, sizeof(wire)) ||
+        !socks5_wait_for_backpressure(proxy) ||
+        !platform_socket_send_all(peer, &marker, sizeof(marker)) ||
+        !socks5_receive_exact(client, &echoed, sizeof(echoed)) || echoed != marker)
+        return false;
+    struct mesh_socks5_stats stats;
+    mesh_socks5_get_stats(proxy, &stats);
+    return stats.bytes_to_peer < sizeof(received) &&
+           socks5_drain_fill(peer, queued) &&
+           socks5_receive_exact(peer, received, sizeof(received)) &&
+           memcmp(wire + handshake_len, received, sizeof(received)) == 0 &&
+           platform_socket_send_all(peer, received, sizeof(received)) &&
+           socks5_receive_exact(client, received, sizeof(received)) &&
+           memcmp(wire + handshake_len, received, sizeof(received)) == 0;
+}
+
+static int run_socks5_readiness_case(void)
+{
+    int failures = 0;
+    struct mesh_overlay_table table;
+    struct mesh_test_table_source source = {pthread_self(), &table, 0};
+    mesh_overlay_table_init(&table);
+    uint8_t key[32] = {0x42}, pairing_id[32] = {0x24};
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    platform_socket_t client = PLATFORM_SOCKET_INVALID;
+    struct mesh_socks5_proxy *proxy = NULL;
+
+    TEST("mesh vpn socks5 readiness: alias forwarding, backpressure recovery, and idle stop") {
+        ASSERT(mesh_overlay_table_add(&table, pairing_id, key, "ready").ok);
+        ASSERT(platform_socket_pair(pair));
+        ASSERT_EQ(platform_socket_set_receive_buffer(pair[1], 1024), 0);
+        size_t queued = socks5_fill_send_buffer(pair[0]);
+        ASSERT(queued > 0);
+        const struct mesh_socks5_config cfg = {
+            .table_fn = mesh_test_load_table,
+            .table_ctx = &source,
+            .dial_fn = socks5_take_fixture_socket,
+            .dial_ctx = &pair[0],
+        };
+        proxy = mesh_socks5_start(&cfg);
+        ASSERT(proxy != NULL);
+        ASSERT_EQ(source.refreshes, 0u);
+        mesh_socks5_step(proxy);
+        ASSERT_EQ(source.refreshes, 1u);
+        client = test_connect_loopback(mesh_socks5_bound_port(proxy));
+        ASSERT(client != PLATFORM_SOCKET_INVALID);
+        ASSERT(socks5_exchange_chunks(proxy, client, pair[1], queued));
+        ASSERT_EQ(source.refreshes, 1u);
+
+        /* Both ends are still connected but have no additional data to send. */
+        mesh_socks5_stop(proxy);
+        proxy = NULL;
+        uint8_t byte = 0;
+        ASSERT(platform_socket_wait_readable(client, MESH_SOCKET_TEST_TIMEOUT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive(client, &byte, sizeof(byte)), 0);
+        ASSERT(platform_socket_wait_readable(pair[1], MESH_SOCKET_TEST_TIMEOUT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive(pair[1], &byte, sizeof(byte)), 0);
+        PASS();
+    } _test_next:;
+    mesh_socks5_stop(proxy);
+    if (client != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(client);
+    for (size_t i = 0; i < 2; i++) {
+        if (pair[i] != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_close(pair[i]);
+    }
     return failures;
 }
 
@@ -396,12 +591,16 @@ int mesh_vpn_socks5_cases(void)
     int failures = 0;
     failures += run_dns_proto_cases();
     failures += run_dns_server_loopback_cases();
+    failures += run_socks5_readiness_case();
     uint8_t k_alpha[32], id_alpha[32];
     memset(k_alpha, 0x44, 32);
     memset(id_alpha, 0xc4, 32);
     struct mesh_overlay_ip ip_alpha;
     struct mesh_overlay_table table;
     mesh_overlay_table_init(&table);
+    struct socks5_test_dial_ctx dctx = {0};
+    struct mesh_socks5_proxy *proxy = NULL;
+    platform_socket_t echo_srv = PLATFORM_SOCKET_INVALID;
 
     TEST("mesh vpn socks5: RFC 1928 codec rejects bad auth/cmd/atyp") {
         size_t consumed = 0;
@@ -426,8 +625,7 @@ int mesh_vpn_socks5_cases(void)
         ASSERT(mesh_overlay_derive_ip(k_alpha, &ip_alpha));
         ASSERT(mesh_overlay_table_add(&table, id_alpha, k_alpha, "alpha").ok);
 
-        platform_socket_t echo_srv =
-            platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
+        echo_srv = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
         ASSERT(echo_srv != PLATFORM_SOCKET_INVALID);
         struct sockaddr_in saddr;
         memset(&saddr, 0, sizeof(saddr));
@@ -443,8 +641,6 @@ int mesh_vpn_socks5_cases(void)
                                                 &slen),
                   0);
 
-        struct socks5_test_dial_ctx dctx;
-        memset(&dctx, 0, sizeof(dctx));
         dctx.echo_port = ntohs(saddr.sin_port);
         struct mesh_socks5_config cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -452,7 +648,7 @@ int mesh_vpn_socks5_cases(void)
         cfg.static_table = &table;
         cfg.dial_fn = socks5_test_dial;
         cfg.dial_ctx = &dctx;
-        struct mesh_socks5_proxy *proxy = mesh_socks5_start(&cfg);
+        proxy = mesh_socks5_start(&cfg);
         ASSERT(proxy != NULL);
         uint16_t pport = mesh_socks5_bound_port(proxy);
         ASSERT(pport != 0);
@@ -479,7 +675,7 @@ int mesh_vpn_socks5_cases(void)
         ASSERT(socks5_roundtrip(proxy, echo_srv, pport, req_dom,
                                 sizeof(req_dom), "hello-z23", &rep));
         ASSERT_EQ(rep, MESH_SOCKS5_REP_SUCCEEDED);
-        ASSERT_EQ(dctx.dial_count, (size_t)3);
+        ASSERT_EQ(atomic_load(&dctx.dial_count), (size_t)3);
 
         const uint8_t req_pub[10] = {0x05, 0x01, 0x00, 0x01, 8, 8, 8, 8, 0, 80};
         ASSERT(socks5_roundtrip(proxy, echo_srv, pport, req_pub,
@@ -505,8 +701,6 @@ int mesh_vpn_socks5_cases(void)
         ASSERT_EQ(stats.connected_total, UINT64_C(3));
         ASSERT_EQ(stats.refused_total, UINT64_C(3));
 
-        mesh_socks5_stop(proxy);
-        (void)platform_socket_close(echo_srv);
         PASS();
     }
 
@@ -558,5 +752,8 @@ int mesh_vpn_socks5_cases(void)
                       "self_loop") == 0);
         PASS();
     } _test_next:;
+    mesh_socks5_stop(proxy);
+    if (echo_srv != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(echo_srv);
     return failures;
 }

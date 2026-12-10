@@ -10,23 +10,31 @@
 #include "platform/socket_compat.h"
 #include "services/mesh_dns_proto.h"
 #include "util/log_macros.h"
+#include "util/thread_registry.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define DNS_TAG "net.mesh_dns"
-#define DNS_PACKETS_PER_STEP 32u
+#define DNS_PACKETS_PER_BATCH 32u
 
+// supervisor-ok:the owner wakes and joins the readiness worker in mesh_dns_stop
 struct mesh_dns_server {
     platform_socket_t sock;
+    platform_socket_t wake[2];
+    pthread_t worker;
+    atomic_bool running;
     uint16_t bound_port;
     struct mesh_dns_config cfg;
-    uint64_t queries_total;
-    uint64_t answered_total;
-    uint64_t nxdomain_total;
-    uint64_t nodata_total;
-    uint64_t refused_total;
-    uint64_t errors_total;
+    pthread_mutex_t table_mu;
+    struct mesh_overlay_table table;
+    _Atomic uint64_t queries_total;
+    _Atomic uint64_t answered_total;
+    _Atomic uint64_t nxdomain_total;
+    _Atomic uint64_t nodata_total;
+    _Atomic uint64_t refused_total;
+    _Atomic uint64_t errors_total;
 };
 
 static platform_socket_t dns_bind_loopback(uint16_t port, uint16_t *bound)
@@ -84,21 +92,20 @@ static void dns_record_outcome(struct mesh_dns_server *srv,
     }
 }
 
-static const struct mesh_overlay_table *dns_resolve_table(
-    const struct mesh_dns_server *srv, struct mesh_overlay_table *scratch,
-    bool *loaded)
+static void dns_refresh_table(struct mesh_dns_server *srv)
 {
+    struct mesh_overlay_table table;
+    mesh_overlay_table_init(&table);
     if (srv->cfg.static_table)
-        return srv->cfg.static_table;
-    if (!srv->cfg.table_fn)
-        return NULL;
-    if (!*loaded) {
-        mesh_overlay_table_init(scratch);
-        (void)srv->cfg.table_fn(scratch, srv->cfg.table_ctx);
-        *loaded = true;
-    }
-    return scratch;
+        table = *srv->cfg.static_table;
+    else if (srv->cfg.table_fn)
+        (void)srv->cfg.table_fn(&table, srv->cfg.table_ctx);
+    pthread_mutex_lock(&srv->table_mu);
+    srv->table = table;
+    pthread_mutex_unlock(&srv->table_mu);
 }
+
+static void *dns_worker(void *arg);
 
 struct mesh_dns_server *mesh_dns_start(const struct mesh_dns_config *cfg)
 {
@@ -120,31 +127,69 @@ struct mesh_dns_server *mesh_dns_start(const struct mesh_dns_config *cfg)
     srv->sock = sock;
     srv->bound_port = bound;
     srv->cfg = *cfg;
+    atomic_init(&srv->running, true);
+    atomic_init(&srv->queries_total, 0);
+    atomic_init(&srv->answered_total, 0);
+    atomic_init(&srv->nxdomain_total, 0);
+    atomic_init(&srv->nodata_total, 0);
+    atomic_init(&srv->refused_total, 0);
+    atomic_init(&srv->errors_total, 0);
+    if (!platform_socket_pair(srv->wake)) {
+        LOG_ERROR(DNS_TAG, "could not create DNS wake socket pair");
+        (void)platform_socket_close(sock);
+        free(srv);
+        return NULL;
+    }
+    int rc = pthread_mutex_init(&srv->table_mu, NULL);
+    if (rc != 0) {
+        LOG_ERROR(DNS_TAG, "could not initialize DNS table mutex: %d", rc);
+        goto fail;
+    }
+    mesh_overlay_table_init(&srv->table);
+    if (cfg->static_table)
+        srv->table = *cfg->static_table;
+    // thread-supervision-ok:DNS worker blocks on socket readiness and is woken and joined by mesh_dns_stop
+    rc = thread_registry_spawn("zcl_mesh_dns", dns_worker, srv, &srv->worker);
+    if (rc != 0) {
+        LOG_ERROR(DNS_TAG, "could not start DNS worker: %d", rc);
+        pthread_mutex_destroy(&srv->table_mu);
+        goto fail;
+    }
     LOG_INFO(DNS_TAG, "loopback MagicDNS responder listening on 127.0.0.1:%u",
              (unsigned)bound);
     return srv;
+
+fail:
+    (void)platform_socket_close(srv->wake[0]);
+    (void)platform_socket_close(srv->wake[1]);
+    (void)platform_socket_close(sock);
+    free(srv);
+    return NULL;
 }
 
 void mesh_dns_stop(struct mesh_dns_server *srv)
 {
     if (!srv)
         return;
-    if (srv->sock != PLATFORM_SOCKET_INVALID) {
-        (void)platform_socket_close(srv->sock);
-        srv->sock = PLATFORM_SOCKET_INVALID;
+    /* The peer observes EOF or hangup while both descriptors remain owned. */
+    (void)platform_socket_shutdown_both(srv->wake[1]);
+    int rc = pthread_join(srv->worker, NULL);
+    if (rc != 0) {
+        LOG_ERROR(DNS_TAG, "could not join DNS worker: %d", rc);
+        abort();
     }
+    (void)platform_socket_close(srv->wake[0]);
+    (void)platform_socket_close(srv->wake[1]);
+    (void)platform_socket_close(srv->sock);
+    pthread_mutex_destroy(&srv->table_mu);
     free(srv);
 }
 
-void mesh_dns_step(struct mesh_dns_server *srv)
+static void dns_receive_batch(struct mesh_dns_server *srv)
 {
-    if (!srv || srv->sock == PLATFORM_SOCKET_INVALID)
-        return;
-    struct mesh_overlay_table dynamic_table;
-    bool table_loaded = false;
     const struct mesh_overlay_ip *local_ip =
         srv->cfg.has_local_ip ? &srv->cfg.local_ip : NULL;
-    for (unsigned i = 0; i < DNS_PACKETS_PER_STEP; i++) {
+    for (unsigned i = 0; i < DNS_PACKETS_PER_BATCH; i++) {
         uint8_t req[MESH_DNS_UDP_MAX];
         uint8_t resp[MESH_DNS_UDP_MAX];
         struct sockaddr_storage from;
@@ -153,14 +198,15 @@ void mesh_dns_step(struct mesh_dns_server *srv)
         int n = platform_socket_receive_from(srv->sock, req, sizeof(req),
                                              (struct sockaddr *)&from,
                                              &from_len);
-        if (n <= 0)
+        if (n < 0)
             break;
         srv->queries_total++;
-        const struct mesh_overlay_table *table =
-            dns_resolve_table(srv, &dynamic_table, &table_loaded);
         enum mesh_dns_outcome outcome = MESH_DNS_OUTCOME_DROP;
-        size_t resp_len = mesh_dns_handle_query(req, (size_t)n, table, local_ip,
-                                                resp, sizeof(resp), &outcome);
+        pthread_mutex_lock(&srv->table_mu);
+        size_t resp_len = mesh_dns_handle_query(req, (size_t)n, &srv->table,
+                                                local_ip, resp, sizeof(resp),
+                                                &outcome);
+        pthread_mutex_unlock(&srv->table_mu);
         dns_record_outcome(srv, outcome);
         if (resp_len > 0 && from_len > 0) {
             (void)platform_socket_send_to(srv->sock, resp, resp_len,
@@ -168,6 +214,37 @@ void mesh_dns_step(struct mesh_dns_server *srv)
                                           from_len);
         }
     }
+}
+
+static void *dns_worker(void *arg)
+{
+    struct mesh_dns_server *srv = arg;
+    platform_socket_pollfd fds[] = {
+        {.fd = srv->wake[0], .events = PLATFORM_SOCKET_POLL_READ},
+        {.fd = srv->sock, .events = PLATFORM_SOCKET_POLL_READ},
+    };
+    while (!thread_registry_shutdown_requested()) {
+        int ready = platform_socket_poll(fds, 2, -1);
+        if (ready < 0 &&
+            platform_socket_error_interrupted(platform_socket_last_error()))
+            continue;
+        if (ready > 0 && fds[0].revents)
+            break;
+        if (ready < 0 || (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            LOG_ERROR(DNS_TAG, "DNS socket readiness wait failed");
+            break;
+        }
+        if (fds[1].revents & PLATFORM_SOCKET_POLL_READ)
+            dns_receive_batch(srv);
+    }
+    atomic_store(&srv->running, false);
+    return NULL;
+}
+
+void mesh_dns_step(struct mesh_dns_server *srv)
+{
+    if (srv)
+        dns_refresh_table(srv);
 }
 
 uint16_t mesh_dns_bound_port(const struct mesh_dns_server *srv)
@@ -180,15 +257,14 @@ void mesh_dns_get_stats(const struct mesh_dns_server *srv,
 {
     if (!out)
         return;
-    memset(out, 0, sizeof(*out));
-    if (!srv)
-        return;
-    out->running = (srv->sock != PLATFORM_SOCKET_INVALID);
-    out->bound_port = srv->bound_port;
-    out->queries_total = srv->queries_total;
-    out->answered_total = srv->answered_total;
-    out->nxdomain_total = srv->nxdomain_total;
-    out->nodata_total = srv->nodata_total;
-    out->refused_total = srv->refused_total;
-    out->errors_total = srv->errors_total;
+    *out = srv ? (struct mesh_dns_stats){
+        .running = atomic_load(&srv->running),
+        .bound_port = srv->bound_port,
+        .queries_total = srv->queries_total,
+        .answered_total = srv->answered_total,
+        .nxdomain_total = srv->nxdomain_total,
+        .nodata_total = srv->nodata_total,
+        .refused_total = srv->refused_total,
+        .errors_total = srv->errors_total,
+    } : (struct mesh_dns_stats){0};
 }

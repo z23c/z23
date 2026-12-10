@@ -36,9 +36,14 @@ typedef platform_socket_t (*mesh_socks5_dial_fn)(
 
 struct mesh_socks5_config {
     uint16_t listen_port; /* 0 = OS-assigned ephemeral port on 127.0.0.1 */
-    const struct mesh_overlay_table *static_table; /* optional */
-    mesh_socks5_table_fn table_fn;                 /* optional dynamic loader */
+    /* A static table can seed startup when no callback is configured.
+     * Only step invokes table_fn. The caller serializes access to the
+     * configured table or context. */
+    const struct mesh_overlay_table *static_table;
+    mesh_socks5_table_fn table_fn; /* takes precedence */
     void *table_ctx;
+    /* Optional worker-thread test dialer returns a connected socket and
+     * transfers ownership. Keep its context valid until stop returns. */
     mesh_socks5_dial_fn dial_fn; /* NULL = bridge via mesh_tunnel_attach_socket */
     void *dial_ctx;
 };
@@ -52,21 +57,22 @@ struct mesh_socks5_stats {
     uint64_t active_conns;
     uint64_t bytes_to_peer;
     uint64_t bytes_from_peer;
+    uint64_t outbound_backpressure_events; /* peer sends that would block */
 };
 
 struct mesh_socks5_proxy;
 
 /* Start a loopback SOCKS5 proxy bound strictly to 127.0.0.1:<listen_port>.
- * Returns NULL on bind/listen/allocation failure. */
+ * Returns NULL if the proxy cannot start. */
 struct mesh_socks5_proxy *mesh_socks5_start(
     const struct mesh_socks5_config *cfg);
 
-/* Stop the proxy, close the listener and every active local bridge socket,
- * and free the proxy instance. Safe to pass NULL. */
+/* Wake and join the proxy, then close its sockets and free the instance.
+ * The caller must exclude concurrent use of the instance during stop.
+ * Safe to pass NULL. */
 void mesh_socks5_stop(struct mesh_socks5_proxy *proxy);
 
-/* Drive one non-blocking accept + handshake + bridge pump step.
- * Safe to call repeatedly from a supervisor tick or deterministic test loop. */
+/* Refresh the overlay snapshot on the calling thread. */
 void mesh_socks5_step(struct mesh_socks5_proxy *proxy);
 
 uint16_t mesh_socks5_bound_port(const struct mesh_socks5_proxy *proxy);
