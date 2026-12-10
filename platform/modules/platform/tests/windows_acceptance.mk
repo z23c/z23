@@ -10,6 +10,7 @@ ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC := core/modules/crypto/src/curve25519.c
 ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
 	app_launch_record \
+	app_launch_process \
 	appb_bundle \
 	fleet_bundle \
 	fleet_job_rpc \
@@ -125,6 +126,13 @@ ZCL_WINDOWS_ACCEPTANCE_app_launch_record_FLAGS := \
 ZCL_WINDOWS_ACCEPTANCE_app_launch_record_LIBS := \
 	-Wl,--gc-sections -Wl,--exclude-all-symbols -ladvapi32 \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_app_launch_process_SOURCES := \
+	platform/modules/platform/tests/app_launch_process_windows_acceptance.c \
+	tools/command/native_app_launch_process.c
+ZCL_WINDOWS_ACCEPTANCE_app_launch_process_FLAGS := \
+	-Itools -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_app_launch_process_LIBS := -Wl,--gc-sections -ladvapi32
 
 ZCL_WINDOWS_ACCEPTANCE_block_swarm_scale_SOURCES := \
 	tests/harness/src/block_swarm_scale_windows_acceptance.c \

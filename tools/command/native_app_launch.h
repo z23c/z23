@@ -193,7 +193,7 @@ bool app_launch_known_names(const struct app_launch_registry *reg, char *out,
                             size_t out_size);
 
 /* The verified running instance, or 0. Pid record first (alive, same
- * executable, same start time), then on Linux a /proc scan of this user's
+ * executable, same start time), then a platform scan of this user's
  * processes for the same executable. */
 long app_launch_running_pid(const struct app_launch_env *env,
                             const struct app_launch_entry *entry,
@@ -221,8 +221,8 @@ bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
 /* Kernel start time without requiring the executable magic link, which a
  * confined process deliberately makes unreadable to later same-uid opens. */
 bool app_proc_start_time(long pid, uint64_t *start_time);
-/* Lowest pid owned by this user whose executable is exe; 0 when none or
- * when the host has no process table to scan. */
+/* Lowest live pid owned by this user whose executable is exe; 0 when none or
+ * when the host has no process table to scan. Windows skips the caller. */
 long app_proc_scan(const char *exe);
 /* SIGUSR1 to an app whose entry declares raise support. On Linux the
  * process must also show a SIGUSR1 handler in /proc SigCgt, so a build

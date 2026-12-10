@@ -1816,6 +1816,8 @@ ZCL_CAPABILITY_SYMBOL("CloseHandle", CAP_HARMLESS,
     "Releases a handle; acquisition carries the capability.")
 ZCL_CAPABILITY_SYMBOL("CoTaskMemFree", CAP_HARMLESS, "Releases caller-owned memory.")
 ZCL_CAPABILITY_SYMBOL("CommandLineToArgvW", CAP_HARMLESS, "Parses caller-owned text.")
+ZCL_CAPABILITY_SYMBOL("CompareStringOrdinal", CAP_HARMLESS,
+    "Compares caller-supplied UTF-16 strings.")
 ZCL_CAPABILITY_SYMBOL("ConnectNamedPipe", CAP_HARMLESS,
     "Local IPC twin of pipe; it cannot move data off-box.")
 ZCL_CAPABILITY_SYMBOL("ConvertSidToStringSidW", CAP_HARMLESS, "Identity formatting.")

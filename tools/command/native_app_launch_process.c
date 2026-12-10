@@ -28,7 +28,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#include <tlhelp32.h>
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -708,12 +711,159 @@ size_t app_build_scrubbed_env(struct app_launch_env_child *env,
     return n;
 }
 
+#if defined(_WIN32)
+
+#define APP_WINDOWS_PATH_CAP 32768u
+
+static HANDLE app_windows_open_process(DWORD pid)
+{
+    return OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                       FALSE, pid);
+}
+
+static bool app_windows_process_live(HANDLE process)
+{
+    DWORD code;
+    /* The wait distinguishes a live process from one that exited with 259. */
+    return GetExitCodeProcess(process, &code) && code == STILL_ACTIVE &&
+           WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+}
+
+static uint64_t app_windows_creation_time(HANDLE process)
+{
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
+        return 0;
+    return ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
+}
+
+static bool app_windows_image_path(HANDLE process, wchar_t *path, DWORD capacity)
+{
+    DWORD length = capacity;
+    return QueryFullProcessImageNameW(process, 0, path, &length) &&
+           length > 0 && length < capacity;
+}
+
+static bool app_windows_absolute_path(const wchar_t *path)
+{
+    /* The platform path converter prefixes drive-absolute and UNC paths. */
+    if (wcsncmp(path, L"\\\\?\\", 4) != 0)
+        return false;
+    const wchar_t *dos = path + 4;
+    if (wcslen(dos) >= 4 &&
+        CompareStringOrdinal(dos, 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL)
+        return true;
+    bool drive = (dos[0] >= L'A' && dos[0] <= L'Z') ||
+                 (dos[0] >= L'a' && dos[0] <= L'z');
+    return drive && dos[1] == L':' && dos[2] == L'\\';
+}
+
+static bool app_windows_final_path(const wchar_t *path,
+                                   wchar_t final[APP_WINDOWS_PATH_CAP])
+{
+    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD length = GetFinalPathNameByHandleW(file, final, APP_WINDOWS_PATH_CAP,
+                                            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(file);
+    return length > 0 && length < APP_WINDOWS_PATH_CAP;
+}
+
+static const wchar_t *app_windows_unprefixed(const wchar_t *path)
+{
+    return wcsncmp(path, L"\\\\?\\", 4) == 0 ? path + 4 : path;
+}
+
+struct app_windows_token_user {
+    TOKEN_USER user;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+};
+
+static bool app_windows_process_user(HANDLE process, struct app_windows_token_user *info)
+{
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+        return false;
+    DWORD size;
+    bool queried = GetTokenInformation(token, TokenUser, info, sizeof(*info), &size) != 0;
+    CloseHandle(token);
+    return queried;
+}
+
+static bool app_windows_image_matches(HANDLE process, const wchar_t *target)
+{
+    wchar_t path[APP_WINDOWS_PATH_CAP], final[APP_WINDOWS_PATH_CAP];
+    if (!app_windows_image_path(process, path, APP_WINDOWS_PATH_CAP) ||
+        !platform_windows_prefix_extended(path, (DWORD)wcslen(path)) ||
+        !app_windows_absolute_path(path) || !app_windows_final_path(path, final))
+        return false;
+    return CompareStringOrdinal(app_windows_unprefixed(final), -1,
+                                app_windows_unprefixed(target), -1, TRUE) == CSTR_EQUAL;
+}
+
+static bool app_windows_scan_match(DWORD pid, PSID owner, const wchar_t *target)
+{
+    HANDLE process = app_windows_open_process(pid);
+    if (!process)
+        return false;
+    struct app_windows_token_user info;
+    bool matched = app_windows_process_user(process, &info) &&
+                   EqualSid(owner, info.user.User.Sid) &&
+                   app_windows_image_matches(process, target) &&
+                   app_windows_process_live(process);
+    CloseHandle(process);
+    return matched;
+}
+
+static long app_windows_scan(const wchar_t *target, PSID owner)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return 0;
+    DWORD self = GetCurrentProcessId(), best = 0;
+    PROCESSENTRY32W entry = { .dwSize = sizeof(entry) };
+    for (BOOL more = Process32FirstW(snapshot, &entry); more;
+         more = Process32NextW(snapshot, &entry)) {
+        DWORD pid = entry.th32ProcessID;
+        if (pid <= 1 || pid > INT32_MAX || pid == self || (best && pid >= best))
+            continue;
+        if (app_windows_scan_match(pid, owner, target))
+            best = pid;
+    }
+    DWORD error = GetLastError();
+    CloseHandle(snapshot);
+    return error == ERROR_NO_MORE_FILES ? (long)best : 0;
+}
+
+#endif /* _WIN32 */
+
 bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
                        uint64_t *start_time)
 {
 #if defined(_WIN32)
-    (void)pid; (void)exe; (void)start_time;
-    return false;
+    if (exe)
+        exe[0] = '\0';
+    if (start_time)
+        *start_time = 0;
+    if (pid <= 1 || pid > INT32_MAX || !exe || !start_time)
+        return false;
+    HANDLE process = app_windows_open_process((DWORD)pid);
+    if (!process)
+        return false;
+    wchar_t image[APP_LAUNCH_PATH_MAX];
+    uint64_t created = app_windows_creation_time(process);
+    bool identified = created && app_windows_image_path(process, image, APP_LAUNCH_PATH_MAX) &&
+                      app_windows_process_live(process);
+    CloseHandle(process);
+    if (!identified || !platform_windows_copy_utf8(image, exe, APP_LAUNCH_PATH_MAX)) {
+        exe[0] = '\0';
+        return false;
+    }
+    *start_time = created;
+    return true;
 #else
     return app_os_identity(pid, exe, start_time);
 #endif
@@ -722,8 +872,20 @@ bool app_proc_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
 bool app_proc_start_time(long pid, uint64_t *start_time)
 {
 #if defined(_WIN32)
-    (void)pid; (void)start_time;
-    return false;
+    if (start_time)
+        *start_time = 0;
+    if (pid <= 1 || pid > INT32_MAX || !start_time)
+        return false;
+    HANDLE process = app_windows_open_process((DWORD)pid);
+    if (!process)
+        return false;
+    uint64_t created = app_windows_creation_time(process);
+    bool live = app_windows_process_live(process);
+    CloseHandle(process);
+    if (!live || !created)
+        return false;
+    *start_time = created;
+    return true;
 #elif defined(__linux__)
     return app_os_start_time(pid, start_time);
 #else
@@ -735,8 +897,13 @@ bool app_proc_start_time(long pid, uint64_t *start_time)
 long app_proc_scan(const char *exe)
 {
 #if defined(_WIN32)
-    (void)exe;
-    return 0;
+    wchar_t path[APP_WINDOWS_PATH_CAP], target[APP_WINDOWS_PATH_CAP];
+    struct app_windows_token_user owner;
+    if (!platform_windows_wide_path(exe, path) || !app_windows_absolute_path(path) ||
+        !app_windows_final_path(path, target) ||
+        !app_windows_process_user(GetCurrentProcess(), &owner))
+        return 0;
+    return app_windows_scan(target, owner.user.User.Sid);
 #else
     return app_os_scan(exe);
 #endif
