@@ -3289,6 +3289,8 @@ presentation-portability: presentation-demo
 
 # Standalone acceptance uses its own compiler and private archive tool.
 ZCL_WINDOWS_ACCEPTANCE_CC ?= x86_64-w64-mingw32-gcc
+ZCL_WINDOWS_ACCEPTANCE_WARN_FORMAT_TRUNCATION = $(if \
+	$(findstring clang,$(ZCL_WINDOWS_ACCEPTANCE_CC)),,-Wno-format-truncation)
 ZCL_WINDOWS_CROSS_AR := $(shell \
 	command -v x86_64-w64-mingw32-ar 2>/dev/null)
 ZCL_WINDOWS_ACCEPTANCE_AR ?= $(if \

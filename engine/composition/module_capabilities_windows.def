@@ -162,7 +162,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/util/src/thread_profile.c", CAP_CLOCK|CA
 ZCL_MODULE_CAPABILITY("platform/modules/util/src/workpool.c", CAP_CLOCK|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/build_action.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/fastobj_carrier.c", CAP_NONE, "")
-ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_checkout.c", CAP_NONE, "")
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_checkout.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE|CAP_RANDOM, "Materializes verified package bytes under a pinned Windows parent using a private, randomly named staging directory.")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_prepare.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves optional Windows file APIs while preparing an immutable package tree.")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_service.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/package_store_possession.c", CAP_NONE, "")

@@ -23,7 +23,6 @@ cognition/modules/session/src/agent_broker_spawn.c	agent_broker_spawn_confined
 cognition/modules/session/src/agent_confined.c	agent_confined_allowed_syscalls
 cognition/modules/session/src/agent_confined.c	agent_confined_enter
 cognition/modules/session/src/agent_confined.c	agent_confined_mode_main
-contexts/commons/modules/vcs/src/package_checkout.c	vcs_package_checkout_result_string
 contexts/commons/modules/vcs/src/package_store_possession.c	vcs_package_possession_failure_string
 contexts/commons/modules/vcs/src/package_store_possession.c	vcs_package_store_mutation_epoch
 contexts/commons/modules/vcs/src/package_store_possession.c	vcs_package_store_possession_apply_if_current

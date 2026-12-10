@@ -8,7 +8,6 @@
 #include <string.h>
 
 #if defined(_WIN32)
-#include "directory_path_pin_internal.h"
 #include "private_acl_internal.h"
 #else
 #include <fcntl.h>
@@ -119,7 +118,14 @@ static enum platform_directory_result directory_transaction_open_child_access(
     platform_private_acl_destroy(&acl);
     if (result < 0 || handle == INVALID_HANDLE_VALUE) return platform_directory_nt_result(result);
     if (!platform_private_acl_validate_handle(handle, true)) {
-        CloseHandle(handle); return PLATFORM_DIRECTORY_REFUSED;
+        enum platform_directory_result refusal = PLATFORM_DIRECTORY_REFUSED;
+        if (status.Information == FILE_CREATED && namespace_rights) {
+            FILE_DISPOSITION_INFO remove = {.DeleteFile = TRUE};
+            if (!SetFileInformationByHandle(handle, FileDispositionInfo, &remove, sizeof(remove)))
+                refusal = PLATFORM_DIRECTORY_OUTCOME_UNKNOWN;
+        }
+        CloseHandle(handle);
+        return refusal;
     }
     platform_directory_transaction_close(child);
     child->native = (uintptr_t)handle;
@@ -137,6 +143,13 @@ enum platform_directory_result platform_directory_transaction_open_child_namespa
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child)
 { return directory_transaction_open_child_access(parent, leaf, create ? FILE_OPEN_IF : FILE_OPEN, child, true); }
+enum platform_directory_result platform_directory_transaction_create_child_namespace(
+    struct platform_directory_transaction *parent, const char *leaf,
+    struct platform_directory_transaction *child)
+{
+    platform_directory_transaction_init(child);
+    return directory_transaction_open_child_access(parent, leaf, FILE_CREATE, child, true);
+}
 
 static enum platform_directory_result directory_bootstrap_windows(
     const char *canonical_parent, const char *leaf, bool create,

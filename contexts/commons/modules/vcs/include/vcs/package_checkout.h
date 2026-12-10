@@ -16,6 +16,7 @@ enum vcs_package_checkout_result {
     VCS_PACKAGE_CHECKOUT_MANIFEST,
     VCS_PACKAGE_CHECKOUT_CHUNK,
     VCS_PACKAGE_CHECKOUT_DESTINATION,
+    VCS_PACKAGE_CHECKOUT_OUTCOME_UNKNOWN,
 };
 
 struct vcs_package_checkout_metrics {
@@ -30,10 +31,21 @@ const char *vcs_package_checkout_result_string(
 /* Reconstruct one complete ordinary content.v2 package beneath an absent
  * destination. The package root and every chunk are reverified before the
  * staged tree is renamed into place. Downloaded bytes remain inert: this
- * function never builds, loads, tests, or executes them. */
+ * function never builds, loads, tests, or executes them.
+ * Windows requires a pinned local drive parent and accepts regular 0644
+ * files only. Windows files and directories receive an owner/SYSTEM private
+ * DACL. The POSIX executable bit has no equivalent in that policy.
+ * OUTCOME_UNKNOWN means a move could not be verified or Windows staging
+ * cleanup could not be confirmed. Reconcile the destination and any
+ * remaining staging directory before retrying or removing either. */
 enum vcs_package_checkout_result vcs_package_checkout(
     struct vcs_package_store *store, const uint8_t package_root[32],
     const char *destination, struct vcs_package_checkout_metrics *metrics);
+
+#if defined(_WIN32) && defined(ZCL_TESTING)
+/* Run once before this thread's next staging move. */
+void vcs_package_checkout_test_before_move(void (*hook)(const char *, void *), void *context);
+#endif
 
 /* Canonical wire: roots, public key, LE64 time, LE32 files, LE64 bytes,
  * LE32 flags, padded name, signature. No C structure padding is serialized.

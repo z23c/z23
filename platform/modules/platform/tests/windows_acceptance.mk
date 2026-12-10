@@ -66,6 +66,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	mint_anchor_preflight_refusal \
 	nat_gateway \
 	native_optimal \
+	package_checkout \
 	package_lifecycle_store_refusal \
 	package_prepare \
 	path_replace \
@@ -875,6 +876,42 @@ ZCL_WINDOWS_ACCEPTANCE_native_optimal_LIBS := \
 	-ladvapi32 -lws2_32 -lbcrypt \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
+ZCL_WINDOWS_ACCEPTANCE_package_checkout_SOURCES := \
+	platform/modules/platform/tests/package_checkout_windows_acceptance.c \
+	contexts/commons/modules/vcs/src/package_checkout.c \
+	contexts/commons/modules/vcs/src/package_manifest.c \
+	contexts/commons/modules/vcs/src/package_store.c \
+	contexts/commons/modules/vcs/src/package_store_catalog.c \
+	contexts/commons/modules/vcs/src/package_store_fs.c \
+	contexts/commons/modules/vcs/src/package_store_io.c \
+	contexts/commons/modules/vcs/src/package_accept.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/file_metadata.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/platform/src/rng.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/sha3/src/sha3.c
+# The standalone test links the existing package store, whose path builders
+# use the product's format-truncation warning profile.
+ZCL_WINDOWS_ACCEPTANCE_package_checkout_FLAGS = \
+	-DZCL_TESTING -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables \
+	$(ZCL_WINDOWS_ACCEPTANCE_WARN_FORMAT_TRUNCATION)
+ZCL_WINDOWS_ACCEPTANCE_package_checkout_LIBDEPS := \
+	contexts/commons/modules/vcs/include/vcs/package_checkout.h \
+	platform/modules/platform/include/platform/directory_transaction.h \
+	platform/modules/platform/include/platform/windows_path.h
+ZCL_WINDOWS_ACCEPTANCE_package_checkout_LIBS := \
+	-Wl,--gc-sections -ladvapi32 -lbcrypt $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_package_lifecycle_store_refusal_SOURCES := \
 	tests/harness/src/package_lifecycle_store_windows_refusal_acceptance.c \
 	contexts/commons/services/src/package_lifecycle_store.c \

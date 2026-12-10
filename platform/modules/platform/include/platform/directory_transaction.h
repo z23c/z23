@@ -37,10 +37,9 @@ enum platform_directory_result {
     PLATFORM_DIRECTORY_REFUSED,
     PLATFORM_DIRECTORY_IO,
     PLATFORM_DIRECTORY_INVALID,
-    /* The namespace move completed, but the post-move identity or directory
-     * durability proof failed. The caller must treat both the source and
-     * destination names as observational only and must not clean either one
-     * up by name until it re-establishes retained identity authority. */
+    /* A move completed without identity or durability proof, or rollback
+     * could not remove a newly created directory that failed validation.
+     * Re-establish retained identity before removing any affected name. */
     PLATFORM_DIRECTORY_OUTCOME_UNKNOWN
 };
 enum platform_directory_lock_mode {
@@ -70,11 +69,20 @@ enum platform_directory_result platform_directory_transaction_open_child(
 struct platform_directory_path_pin { void *state; };
 bool platform_directory_path_pin_parent(const char *canonical_parent,
                                         struct platform_directory_path_pin *pin);
+/* Borrow the validated parent; only the pin owns and closes the handle. */
+struct platform_directory_transaction platform_directory_path_pin_borrow_parent(
+    const struct platform_directory_path_pin *pin);
 enum platform_directory_result platform_directory_path_pin_child(
     struct platform_directory_path_pin *pin, const char *leaf, bool create,
     struct platform_directory_transaction *child);
 /* Create one new private directory relative to the retained parent. */
 enum platform_directory_result platform_directory_transaction_create_child(
+    struct platform_directory_transaction *parent, const char *leaf,
+    struct platform_directory_transaction *child);
+/* Exclusive create with the namespace rights needed to move or remove it.
+ * The output must not contain a live handle and is empty on failure.
+ * OUTCOME_UNKNOWN means rollback could not remove the new directory. */
+enum platform_directory_result platform_directory_transaction_create_child_namespace(
     struct platform_directory_transaction *parent, const char *leaf,
     struct platform_directory_transaction *child);
 void platform_directory_path_pin_close(struct platform_directory_path_pin *pin);
@@ -93,6 +101,8 @@ enum platform_directory_result platform_directory_transaction_bootstrap_child(
     const char *canonical_parent, const char *leaf, bool create,
     struct platform_directory_transaction *child);
 
+/* Validate a single transaction leaf before any filesystem operation. */
+bool platform_directory_valid_leaf(const char *leaf);
 void platform_directory_child_init(struct platform_directory_child *f);
 bool platform_directory_child_open(struct platform_directory_transaction *d,
                                    const char *leaf,
