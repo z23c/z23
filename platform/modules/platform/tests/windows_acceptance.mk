@@ -11,6 +11,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
 	app_launch_record \
 	app_launch_process \
+	app_launch_registry \
 	appb_bundle \
 	fleet_bundle \
 	fleet_job_rpc \
@@ -137,6 +138,18 @@ ZCL_WINDOWS_ACCEPTANCE_app_launch_process_FLAGS := \
 	-Itools -ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_app_launch_process_LIBS := -Wl,--gc-sections -ladvapi32
+ZCL_WINDOWS_ACCEPTANCE_app_launch_registry_SOURCES := \
+	platform/modules/platform/tests/app_launch_registry_windows_acceptance.c \
+	tools/command/native_app_launch_registry.c \
+	tools/command/app_selection.c \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_app_launch_registry_FLAGS := \
+	-Itools -flto -ffunction-sections -fdata-sections
+ZCL_WINDOWS_ACCEPTANCE_app_launch_registry_LIBS := \
+	-Wl,--gc-sections -ladvapi32 -lpsapi -lshell32
 
 ZCL_WINDOWS_ACCEPTANCE_block_swarm_scale_SOURCES := \
 	tests/harness/src/block_swarm_scale_windows_acceptance.c \

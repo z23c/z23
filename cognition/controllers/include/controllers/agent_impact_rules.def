@@ -3833,6 +3833,7 @@ AGENT_IMPACT_RULE("tools/mcp/mcp_telemetry.c|tools/mcp/mcp_telemetry.h|tools/com
 AGENT_IMPACT_RULE("tools/command/native_app_launch*|tools/command/app_launch_catalog.def|tests/harness/src/test_app_launch.c|tests/fixtures/app_launch/*|tests/harness/src/test_mcp_serve_apps.c", "app_launch mcp_serve_apps command_registry_catalog native_api_contract make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/platform/tests/app_launch_record_windows_acceptance.c", "app_launch make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/platform/tests/app_launch_process_windows_acceptance.c", "app_launch make_lint_gates")
+AGENT_IMPACT_RULE("platform/modules/platform/tests/app_launch_registry_windows_acceptance.c", "app_launch make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/test_command_outcome.c", "command_outcome command_registry_catalog native_api_contract make_lint_gates")
 AGENT_IMPACT_RULE("engine/models/src/device_pairing.c|engine/models/include/models/device_pairing.h|tests/harness/src/test_device_pairing.c", "device_pairing models crypto make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/platform/src/private_file_state.c|platform/modules/platform/include/platform/private_file_state.h", "device_pairing device_host_bridge device_host_runtime native_tunnel_export make_lint_gates")

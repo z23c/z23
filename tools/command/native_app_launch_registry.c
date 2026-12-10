@@ -21,7 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#include <aclapi.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -95,6 +98,25 @@ static bool app_name_valid(const char *s, size_t len)
     return true;
 }
 
+#if defined(_WIN32)
+/* Reject traversal, alternate streams and components changed by DOS path
+ * normalization so the ordinary drive path can name the checked file. */
+static bool app_win_drive_path(const char *path)
+{
+    char drive = path[0];
+    if (!((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) ||
+        path[1] != ':' || !zcl_windows_path_separator(path[2]))
+        return false;
+    for (const char *part = path + 3;;) {
+        size_t n = strcspn(part, "\\/:");
+        if (!n || part[n] == ':' || part[n - 1] == '.' || part[n - 1] == ' ')
+            return false;
+        if (!part[n]) return true;
+        part += n + 1;
+    }
+}
+#endif
+
 /* ── process environment ──────────────────────────────────────────────── */
 
 /* The directory of the running binary (platform/os_proc.h resolves it; a
@@ -110,12 +132,31 @@ static bool app_self_dir(char *out, size_t cap)
     if (len > dl && strcmp(out + len - dl, deleted) == 0)
         out[len - dl] = '\0';
     char *slash = strrchr(out, '/');
+#if defined(_WIN32)
+    char *backslash = strrchr(out, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
     if (!slash || slash == out)
         return false;
     *slash = '\0';
     return true;
 }
 
+#if defined(_WIN32)
+static bool app_win_local_path(char *out, size_t cap, const char *leaf)
+{
+    wchar_t wide[APP_LAUNCH_PATH_MAX];
+    char base[APP_LAUNCH_PATH_MAX];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", wide,
+                                      APP_LAUNCH_PATH_MAX);
+    if (!n || n >= APP_LAUNCH_PATH_MAX ||
+        !platform_windows_copy_utf8(wide, base, sizeof(base)))
+        return false;
+    const char *sep = zcl_windows_path_separator(base[strlen(base) - 1]) ? "" : "\\";
+    int length = snprintf(out, cap, "%s%sz23\\%s", base, sep, leaf);
+    return length > 0 && (size_t)length < cap && app_win_drive_path(out);
+}
+#else
 static bool app_xdg_path(char *out, size_t cap, const char *xdg_var,
                          const char *home_suffix, const char *leaf)
 {
@@ -130,6 +171,7 @@ static bool app_xdg_path(char *out, size_t cap, const char *xdg_var,
         return false;
     return n > 0 && (size_t)n < cap;
 }
+#endif
 
 /* Test seam: while >= 0, the desktop probe below is overridden so handler
  * tests can pin both the headless and the desktop answer on any host (the
@@ -151,6 +193,16 @@ bool app_launch_env_from_process(struct app_launch_env *env, char *why,
                        app_launch_bin_dir_forced);
     else if (!app_self_dir(env->bin_dir, sizeof(env->bin_dir)))
         env->bin_dir[0] = '\0';
+#if defined(_WIN32)
+    if (!app_win_local_path(env->config_path, sizeof(env->config_path), "apps.tsv"))
+        env->config_path[0] = '\0';
+    if (!app_win_local_path(env->state_dir, sizeof(env->state_dir), "apps")) {
+        static const char message[] = "cannot name the app state directory under LOCALAPPDATA";
+        if (why_size && !app_copy(why, why_size, message, sizeof(message) - 1))
+            (void)app_copy(why, why_size, message, why_size - 1);
+        return false;
+    }
+#else
     if (!app_xdg_path(env->config_path, sizeof(env->config_path),
                       "XDG_CONFIG_HOME", ".config", "/apps.tsv"))
         env->config_path[0] = '\0';
@@ -160,6 +212,7 @@ bool app_launch_env_from_process(struct app_launch_env *env, char *why,
                  "HOME is unset or not absolute");
         return false;
     }
+#endif
 #if defined(__linux__)
     const char *x11 = getenv("DISPLAY");
     const char *wl = getenv("WAYLAND_DISPLAY");
@@ -176,6 +229,228 @@ bool app_launch_env_from_process(struct app_launch_env *env, char *why,
 
 enum app_exe_state { APP_EXE_MISSING, APP_EXE_OK, APP_EXE_UNSAFE };
 
+#if defined(_WIN32)
+struct app_win_file {
+    HANDLE handle;
+    HANDLE ancestors[APP_LAUNCH_PATH_MAX / 2];
+    size_t count;
+};
+
+static bool app_win_exe_suffix(const char *path)
+{
+    size_t n = strlen(path);
+    return n >= 4 && _stricmp(path + n - 4, ".exe") == 0;
+}
+
+static bool app_win_wide_path(const char *path, wchar_t wide[APP_LAUNCH_PATH_MAX + 4])
+{
+    if (!app_win_drive_path(path) ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                            wide + 4, APP_LAUNCH_PATH_MAX) <= 0)
+        return false;
+    memcpy(wide, L"\\\\?\\", 4 * sizeof(*wide));
+    for (wchar_t *p = wide + 4; *p; p++)
+        if (*p == L'/') *p = L'\\';
+    return true;
+}
+
+static bool app_win_missing(DWORD error)
+{
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+static DWORD app_win_check_kind(HANDLE file, bool directory, const char **why)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info)) {
+        *why = "cannot inspect file attributes";
+        return ERROR_ACCESS_DENIED;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        *why = "has a reparse point in its path";
+        return ERROR_CANT_ACCESS_FILE;
+    }
+    if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory ||
+        GetFileType(file) != FILE_TYPE_DISK) {
+        *why = directory ? "has a non-directory ancestor" : "is not a regular file";
+        return ERROR_INVALID_NAME;
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD app_win_open_part(wchar_t *path, DWORD access, bool directory,
+                               HANDLE *file, const char **why)
+{
+    *file = CreateFileW(path, access | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        NULL);
+    if (*file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        *why = app_win_missing(error) ? "does not exist" : "cannot open";
+        return error;
+    }
+    return app_win_check_kind(*file, directory, why);
+}
+
+/* Keep each checked ancestor open without write/delete sharing until the
+ * caller releases the file. This prevents replacement during the walk. */
+static DWORD app_win_open_strict(wchar_t *path, DWORD access,
+                                 struct app_win_file *file, const char **why)
+{
+    DWORD error;
+    wchar_t *next = path + 7; /* immediately after the drive root */
+    wchar_t *end = next;
+    do {
+        wchar_t saved = *end;
+        *end = L'\0';
+        HANDLE part;
+        error = app_win_open_part(path, FILE_TRAVERSE, true, &part, why);
+        *end = saved;
+        if (part != INVALID_HANDLE_VALUE) file->ancestors[file->count++] = part;
+        if (error != ERROR_SUCCESS) break;
+        end = wcschr(next, L'\\');
+        if (end) next = end + 1;
+    } while (end);
+    if (error != ERROR_SUCCESS) return error;
+    return app_win_open_part(path, access | READ_CONTROL, false, &file->handle, why);
+}
+
+static DWORD app_win_open(const char *path, DWORD access, bool strict,
+                          struct app_win_file *file, const char **why)
+{
+    wchar_t wide[APP_LAUNCH_PATH_MAX + 4];
+    file->handle = INVALID_HANDLE_VALUE;
+    file->count = 0;
+    if (!app_win_wide_path(path, wide)) {
+        *why = "requires a drive-absolute UTF-8 path without traversal";
+        return ERROR_INVALID_NAME;
+    }
+    if (strict) return app_win_open_strict(wide, access, file, why);
+    return app_win_open_part(wide, access, false, &file->handle, why);
+}
+
+static void app_win_close(struct app_win_file *file)
+{
+    if (file->handle != INVALID_HANDLE_VALUE) CloseHandle(file->handle);
+    while (file->count) CloseHandle(file->ancestors[--file->count]);
+}
+
+static bool app_win_trusted_sid(PSID sid, PSID owner)
+{
+    return EqualSid(sid, owner) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+           IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
+}
+
+static bool app_win_current_owner(PSID owner)
+{
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    struct {
+        TOKEN_USER user;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } info;
+    DWORD size;
+    bool ok = GetTokenInformation(token, TokenUser, &info, sizeof(info), &size) &&
+              app_win_trusted_sid(owner, info.user.User.Sid);
+    CloseHandle(token);
+    return ok;
+}
+
+static PSID app_win_object_ace_sid(const ACCESS_ALLOWED_OBJECT_ACE *ace)
+{
+    size_t offset = offsetof(ACCESS_ALLOWED_OBJECT_ACE, ObjectType);
+    if (ace->Flags & ACE_OBJECT_TYPE_PRESENT) offset += sizeof(GUID);
+    if (ace->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) offset += sizeof(GUID);
+    return (BYTE *)ace + offset;
+}
+
+static bool app_win_ace_controlled(void *raw, PSID owner)
+{
+    const DWORD write_mask = FILE_WRITE_DATA | FILE_APPEND_DATA |
+        FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
+        WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    const ACE_HEADER *header = raw;
+    const ACCESS_ALLOWED_ACE *ace = raw;
+    if (header->AceFlags & INHERIT_ONLY_ACE) return true;
+    switch (header->AceType) {
+    case ACCESS_DENIED_ACE_TYPE:
+    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+        return true;
+    case ACCESS_ALLOWED_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+        return !(ace->Mask & write_mask) ||
+               app_win_trusted_sid((PSID)&ace->SidStart, owner);
+    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+        return !(ace->Mask & write_mask) ||
+               app_win_trusted_sid(app_win_object_ace_sid(raw), owner);
+    default:
+        return false;
+    }
+}
+
+static bool app_win_dacl_controlled(PACL dacl, PSID owner)
+{
+    if (!dacl) return false;
+    for (DWORD i = 0; i < dacl->AceCount; i++) {
+        void *ace;
+        if (!GetAce(dacl, i, &ace) || !app_win_ace_controlled(ace, owner))
+            return false;
+    }
+    return true;
+}
+
+static bool app_win_owner_controlled(HANDLE file)
+{
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    bool ok = GetSecurityInfo(file, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &owner, NULL, &dacl, NULL, &descriptor) == ERROR_SUCCESS &&
+        owner && app_win_current_owner(owner) && app_win_dacl_controlled(dacl, owner);
+    if (descriptor) LocalFree(descriptor);
+    return ok;
+}
+
+static bool app_win_exe_resolve(HANDLE file, char resolved[APP_LAUNCH_PATH_MAX])
+{
+    wchar_t wide[APP_LAUNCH_PATH_MAX + 4];
+    DWORD n = GetFinalPathNameByHandleW(file, wide, APP_LAUNCH_PATH_MAX + 4,
+                                       FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    return n > 4 && n < APP_LAUNCH_PATH_MAX + 4 &&
+           wcsncmp(wide, L"\\\\?\\", 4) == 0 &&
+           platform_windows_copy_utf8(wide + 4, resolved, APP_LAUNCH_PATH_MAX) &&
+           app_win_drive_path(resolved);
+}
+
+static enum app_exe_state app_exe_check(const char *path, bool strict,
+                                        char resolved[APP_LAUNCH_PATH_MAX],
+                                        const char **why)
+{
+    /* Windows enforces ancestor junction refusal and owner/SYSTEM/Administrators
+     * ACL control for both built-in siblings and operator apps.tsv entries. */
+    (void)strict;
+    *why = "";
+    resolved[0] = '\0';
+    struct app_win_file file;
+    DWORD error = app_win_open(path, FILE_EXECUTE, true, &file, why);
+    if (error == ERROR_SUCCESS) {
+        if (!app_win_owner_controlled(file.handle))
+            *why = "is not owner-controlled";
+        else if (!app_win_exe_resolve(file.handle, resolved))
+            *why = "cannot resolve a canonical drive-absolute path within the size limit";
+        else if (!app_win_exe_suffix(resolved))
+            *why = "does not have an .exe extension";
+    }
+    app_win_close(&file);
+    if (!**why) return APP_EXE_OK;
+    resolved[0] = '\0';
+    return app_win_missing(error) ? APP_EXE_MISSING : APP_EXE_UNSAFE;
+}
+#else
 /* Resolve path to its canonical form and check it is a regular executable
  * file; strict additionally requires it to be owned by this user or root
  * and not group- or world-writable. */
@@ -183,11 +458,6 @@ static enum app_exe_state app_exe_check(const char *path, bool strict,
                                         char resolved[APP_LAUNCH_PATH_MAX],
                                         const char **why)
 {
-#if defined(_WIN32)
-    (void)path; (void)strict; (void)resolved;
-    *why = "desktop launch is not supported on Windows";
-    return APP_EXE_MISSING;
-#else
     struct stat st;
     char real[PATH_MAX];
     *why = "";
@@ -214,8 +484,8 @@ static enum app_exe_state app_exe_check(const char *path, bool strict,
     }
     memcpy(resolved, real, strlen(real) + 1);
     return APP_EXE_OK;
-#endif
 }
+#endif
 
 /* ── built-in rows ────────────────────────────────────────────────────── */
 
@@ -236,6 +506,17 @@ static bool app_split_aliases(struct app_launch_entry *e, const char *csv)
     }
     return true;
 }
+
+#if defined(_WIN32)
+static int app_win_builtin_path(char *path, size_t cap, const char *dir,
+                                const char *exe)
+{
+    size_t len = strlen(dir);
+    const char *sep = len && zcl_windows_path_separator(dir[len - 1]) ? "" : "\\";
+    return snprintf(path, cap, "%s%s%s%s", dir, sep, exe,
+                    app_win_exe_suffix(exe) ? "" : ".exe");
+}
+#endif
 
 static void app_builtin_load(const struct app_launch_env *env,
                              const struct app_builtin *b,
@@ -263,14 +544,24 @@ static void app_builtin_load(const struct app_launch_env *env,
     /* Seam for unit U9: an adopted, built personal copy will resolve here
      * and open through resident_launch, never posix_spawn by path. Today a
      * built-in resolves only beside the running binary. */
+#if defined(_WIN32)
+    int n = app_win_builtin_path(path, sizeof(path), env->bin_dir, b->executable);
+#else
     int n = snprintf(path, sizeof(path), "%s/%s", env->bin_dir, b->executable);
+#endif
     if (!env->bin_dir[0] || n <= 0 || (size_t)n >= sizeof(path)) {
         (void)app_copy(e->executable, sizeof(e->executable), b->executable,
                        strlen(b->executable));
         return;
     }
+#if !defined(_WIN32)
     (void)app_copy(e->executable, sizeof(e->executable), path, (size_t)n);
+#endif
     e->installed = app_exe_check(path, false, e->executable, &why) == APP_EXE_OK;
+#if defined(_WIN32)
+    if (!e->installed)
+        (void)app_copy(e->executable, sizeof(e->executable), path, (size_t)n);
+#endif
 }
 
 /* ── operator apps.tsv ────────────────────────────────────────────────── */
@@ -282,7 +573,6 @@ struct app_tsv {
     size_t error_size;
 };
 
-#if !defined(_WIN32)
 static bool app_tsv_fail(struct app_tsv *t, const char *what, const char *field)
 {
     snprintf(t->error, t->error_size, "apps.tsv line %u: %s%s%s", t->line,
@@ -318,16 +608,23 @@ static bool app_tsv_executable(struct app_tsv *t, struct app_launch_entry *e,
                                const char *exe)
 {
     const char *why;
+#if defined(_WIN32)
+    if (!app_win_drive_path(exe))
+        return app_tsv_fail(t, "Use a drive-absolute path without traversal", exe);
+#else
     if (exe[0] != '/')
         return app_tsv_fail(t, "Use an absolute path starting with / for the app executable", exe);
+#endif
     if (!app_copy(e->executable, sizeof(e->executable), exe, strlen(exe)))
         return app_tsv_fail(t, "executable path is too long", "");
     switch (app_exe_check(exe, true, e->executable, &why)) {
     case APP_EXE_OK:
         e->installed = true;
         return true;
+#if !defined(_WIN32)
     case APP_EXE_MISSING:
         return true;
+#endif
     default:
         snprintf(t->error, t->error_size, "apps.tsv line %u: executable %s %s",
                  t->line, exe, why);
@@ -344,10 +641,15 @@ static bool app_tsv_options(struct app_tsv *t, struct app_launch_entry *e,
         !app_copy(e->ready_marker, sizeof(e->ready_marker), marker,
                   strlen(marker)))
         return app_tsv_fail(t, "ready marker is too long", "");
+#if defined(_WIN32)
+    if (strcmp(raise, "-") != 0)
+        return app_tsv_fail(t, "raise must be - on Windows", raise);
+#else
     if (strcmp(raise, "sigusr1") == 0)
         e->raise_sigusr1 = true;
     else if (strcmp(raise, "-") != 0)
         return app_tsv_fail(t, "raise must be sigusr1 or -", raise);
+#endif
     return true;
 }
 
@@ -405,6 +707,39 @@ static bool app_tsv_parse(struct app_tsv *t, char *text)
 }
 
 /* Owner-controlled regular file, read whole into buf. */
+#if defined(_WIN32)
+static const char *app_win_tsv_contents(HANDLE file, char *buf, size_t cap)
+{
+    LARGE_INTEGER length;
+    DWORD got;
+    if (!GetFileSizeEx(file, &length)) return "cannot determine the file size";
+    if ((uint64_t)length.QuadPart >= cap) return "is larger than the file size limit";
+    if (!ReadFile(file, buf, (DWORD)cap, &got, NULL) || got != length.QuadPart)
+        return "cannot read the whole file";
+    if (memchr(buf, '\0', got)) return "contains an embedded NUL";
+    buf[got] = '\0';
+    return NULL;
+}
+
+static bool app_tsv_read(const char *path, char *buf, size_t cap,
+                         bool *present, char *why, size_t why_size)
+{
+    struct app_win_file file;
+    const char *problem = "";
+    DWORD error = app_win_open(path, FILE_READ_DATA, true, &file, &problem);
+    *present = !app_win_missing(error);
+    if (error == ERROR_SUCCESS)
+        problem = app_win_owner_controlled(file.handle)
+            ? app_win_tsv_contents(file.handle, buf, cap) : "is not owner-controlled";
+    app_win_close(&file);
+    if (problem && *present) {
+        int n = snprintf(why, why_size, "%s: %s", problem, path);
+        if (n < 0 || (size_t)n >= why_size)
+            (void)app_copy(why, why_size, problem, strlen(problem));
+    }
+    return !problem;
+}
+#else
 static bool app_tsv_read(const char *path, char *buf, size_t cap,
                          bool *present, char *why, size_t why_size)
 {
@@ -445,10 +780,10 @@ static void app_tsv_load(const struct app_launch_env *env,
                          struct app_launch_registry *reg)
 {
 #if defined(_WIN32)
-    (void)env;
-    (void)reg;
+    char text[APP_TSV_MAX_BYTES + 1];
 #else
     static char text[APP_TSV_MAX_BYTES];
+#endif
     unsigned builtin_count = reg->count;
     if (!env->config_path[0] ||
         !app_tsv_read(env->config_path, text, sizeof(text),
@@ -462,7 +797,6 @@ static void app_tsv_load(const struct app_launch_env *env,
         LOG_WARN("app-launch", "refusing operator app list: %s",
                  reg->config_error);
     }
-#endif
 }
 
 void app_launch_registry_load(const struct app_launch_env *env,

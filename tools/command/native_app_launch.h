@@ -3,7 +3,8 @@
  * purpose: `z23 app open` — the native desktop launcher. A launchable app is
  * a compiled-in row (app_launch_catalog.def, executable resolved only beside
  * the running z23 binary) or a row of the operator's own
- * $XDG_CONFIG_HOME/z23/apps.tsv (absolute path, fixed argv, no shell). The
+ * $XDG_CONFIG_HOME/z23/apps.tsv on POSIX or %LOCALAPPDATA%\z23\apps.tsv
+ * on Windows (absolute path, fixed argv, no shell). The
  * launcher spawns it detached, waits for its ready marker, and remembers the
  * pid in an owner-private record so a second open finds the same process
  * instead of starting another copy, and raises its window with SIGUSR1 only
@@ -151,7 +152,7 @@ struct app_open_result {
 };
 
 /* The process's own environment: the running binary's directory, the
- * operator apps.tsv, ~/.local/state/z23/apps and the desktop session.
+ * operator apps.tsv, app state directory and desktop session.
  * False (with why) when the state directory cannot be named. */
 bool app_launch_env_from_process(struct app_launch_env *env, char *why,
                                  size_t why_size);
