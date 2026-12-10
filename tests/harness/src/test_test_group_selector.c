@@ -1621,6 +1621,14 @@ static int test_process_sensitive_groups_are_catalog_exclusive(void)
             "test_dev_platform_shard_02"));
         ASSERT(zcl_test_group_requires_exclusive_run(
             "test_dev_platform_shard_03"));
+        /* Live codeindex witness reconciles build/ depfiles fail-closed, so it
+         * must finish before ZCL_TEST_EXCLUSIVE_PASS_DONE releases step=lint. */
+        ASSERT(zcl_test_group_requires_exclusive_run(
+            "test_impact_composition"));
+        ASSERT(zcl_test_group_requires_exclusive_run(
+            "test_impact_composition_shard_01"));
+        ASSERT(!zcl_test_group_requires_exclusive_run(
+            "test_impact_composition_shard_02"));
         /* Shard 05 validates compiler identity against its shared runner
          * test-tmp path; other pooled fixtures otherwise churn an ancestor. */
         ASSERT(zcl_test_group_requires_exclusive_run(
