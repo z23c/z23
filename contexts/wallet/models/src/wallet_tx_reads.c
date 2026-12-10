@@ -401,6 +401,41 @@ done:
     return result;
 }
 
+bool wallet_open_readonly_snapshot_db(const struct node_db *ndb, sqlite3 **out_db)
+{
+    if (out_db) *out_db = NULL;
+    if (!ndb || !ndb->open || ndb->wallet_db || !out_db ||
+        !ndb->path[0] || strcmp(ndb->path, ":memory:") == 0)
+        return false;
+    sqlite3 *ro = NULL;
+    if (sqlite3_open_v2(ndb->path, &ro,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+                        NULL) != SQLITE_OK || !ro) {
+        LOG_WARN("wallet_tx", "readonly snapshot open failed");
+        if (ro) sqlite3_close(ro);
+        return false;
+    }
+    sqlite3_busy_timeout(ro, 200);
+    *out_db = ro;
+    return true;
+}
+
+static enum db_wallet_utxo_iter_result wallet_utxo_snapshot_read_ro(
+    const struct node_db *ndb, struct wallet_utxo_snapshot *snapshot)
+{
+    sqlite3 *ro = NULL;
+    if (!wallet_open_readonly_snapshot_db(ndb, &ro)) {
+        LOG_WARN("wallet_tx", "unspent iterator: connection has an active transaction");
+        return DB_WALLET_UTXO_ITER_READ_ERROR;
+    }
+    enum db_wallet_utxo_iter_result result = wallet_utxo_snapshot_read(ro, snapshot);
+    if (sqlite3_close(ro) != SQLITE_OK) {
+        LOG_WARN("wallet_tx", "unspent iterator: readonly close failed");
+        result = DB_WALLET_UTXO_ITER_READ_ERROR;
+    }
+    return result;
+}
+
 enum db_wallet_utxo_iter_result db_wallet_utxo_each_unspent(
     struct node_db *ndb, size_t scratch_limit,
     bool (*visit)(struct db_wallet_utxo *, void *), void *ctx)
@@ -417,12 +452,13 @@ enum db_wallet_utxo_iter_result db_wallet_utxo_each_unspent(
     }
     struct wallet_utxo_snapshot snapshot = {.limit = scratch_limit};
     sqlite3_mutex_enter(mu);
-    enum db_wallet_utxo_iter_result result = DB_WALLET_UTXO_ITER_READ_ERROR;
-    if (sqlite3_get_autocommit(db))
-        result = wallet_utxo_snapshot_read(db, &snapshot);
-    else
-        LOG_WARN("wallet_tx", "unspent iterator: connection has an active transaction");
+    bool active_tx = !sqlite3_get_autocommit(db);
+    enum db_wallet_utxo_iter_result result = active_tx
+        ? DB_WALLET_UTXO_ITER_READ_ERROR
+        : wallet_utxo_snapshot_read(db, &snapshot);
     sqlite3_mutex_leave(mu);
+    if (active_tx)
+        result = wallet_utxo_snapshot_read_ro(ndb, &snapshot);
     for (struct wallet_utxo_snapshot_row *item = snapshot.head;
          result == DB_WALLET_UTXO_ITER_OK && item; item = item->next) {
         struct db_wallet_utxo row = item->row;

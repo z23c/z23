@@ -358,7 +358,7 @@ ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_label.c", CAP_FS_WRITE|
 ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_send_once.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_metadata_crypto.c", CAP_FS_WRITE|CAP_RANDOM|CAP_FS_READ, "draws RAND_bytes for wallet metadata encryption")
 ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_tx.c", CAP_FS_WRITE|CAP_FS_READ, "")
-ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_tx_reads.c", CAP_FS_WRITE|CAP_FS_READ, "")
+ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_tx_reads.c", CAP_FS_WRITE|CAP_FS_READ|CAP_CLOCK, "opens transient read-only WAL snapshot with bounded busy timeout during concurrent writes")
 ZCL_MODULE_CAPABILITY("contexts/wallet/models/src/wallet_tx_reorg.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/market/models/src/yardsale_plan.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/models/src/zanc.c", CAP_FS_WRITE|CAP_FS_READ, "")

@@ -611,6 +611,14 @@ struct ar_callbacks *db_sapling_note_callbacks(void);
 bool wallet_db_read_snapshot(struct node_db *ndb,
                              bool (*collect)(struct node_db *, void *), void *ctx);
 
+/* Like wallet_db_read_snapshot, but when another thread holds an active write
+ * transaction on the shared file-backed node.db, opens a transient read-only
+ * WAL connection to read the last committed snapshot without blocking or
+ * observing uncommitted writes. */
+bool wallet_db_read_committed_snapshot(struct node_db *ndb,
+                                       bool (*collect)(struct node_db *, void *),
+                                       void *ctx);
+
 /* Complete lists; return -1 on read failure or insufficient capacity.
  * With 0 < max <= INT_MAX and representable byte size, out is cleared before
  * reading, including on failure. Invalid capacities leave it untouched. Free successful rows with the

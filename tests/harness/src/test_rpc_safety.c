@@ -1041,8 +1041,34 @@ static void *rs_snapshot_writer_thread(void *arg)
     return NULL;
 }
 
+static bool rs_collect_utxo_sum(struct db_wallet_utxo *u, void *ctx)
+{
+    int64_t *sum = ctx;
+    *sum += u->value;
+    return true;
+}
+
+static bool rs_collect_committed_balance(struct node_db *ndb, void *ctx)
+{
+    int64_t *bal = ctx;
+    *bal = db_wallet_utxo_spendable_balance(ndb, NULL);
+    return *bal >= 0;
+}
+
+static bool rs_foreign_committed_reads_ok(struct node_db *ndb, int64_t expected)
+{
+    int64_t iter_sum = 0, snap_sum = -1;
+    bool iter_ok = db_wallet_utxo_each_unspent(ndb, 1024 * 1024, rs_collect_utxo_sum, &iter_sum) ==
+                   DB_WALLET_UTXO_ITER_OK && iter_sum == expected;
+    bool snap_ok = wallet_db_read_committed_snapshot(ndb, rs_collect_committed_balance, &snap_sum) &&
+                   snap_sum == expected;
+    return iter_ok && snap_ok;
+}
+
 static bool rs_snapshot_foreign_writer(struct rs_snapshot_fixture *fx)
 {
+    int64_t committed = db_wallet_utxo_spendable_balance(&fx->ndb, NULL);
+    if (committed < 0 || committed == 9) return false;
     struct rs_snapshot_thread w = {.ndb = &fx->ndb};
     if (pthread_mutex_init(&w.mutex, NULL) != 0) return false;
     if (pthread_cond_init(&w.cond, NULL) != 0) { pthread_mutex_destroy(&w.mutex); return false; }
@@ -1054,13 +1080,14 @@ static bool rs_snapshot_foreign_writer(struct rs_snapshot_fixture *fx)
     while (!w.ready) pthread_cond_wait(&w.cond, &w.mutex);
     pthread_mutex_unlock(&w.mutex);
     bool refused = w.changed && rs_ledger_call(&fx->tbl, false);
+    bool committed_ok = w.changed && rs_foreign_committed_reads_ok(&fx->ndb, committed);
     pthread_mutex_lock(&w.mutex);
     w.release = true;
     pthread_cond_signal(&w.cond);
     pthread_mutex_unlock(&w.mutex);
     bool joined = pthread_join(thread, NULL) == 0;
     pthread_cond_destroy(&w.cond); pthread_mutex_destroy(&w.mutex);
-    return refused && joined && w.rolled_back && sqlite3_get_autocommit(fx->ndb.db) &&
+    return refused && committed_ok && joined && w.rolled_back && sqlite3_get_autocommit(fx->ndb.db) &&
            rs_ledger_snapshot_call(&fx->tbl, 1);
 }
 

@@ -392,11 +392,17 @@ static inline void faucet_poll_step(struct app *a)
     a->need_wallet = true;
 }
 
+static bool wallet_startup_loading(const struct zw_model *m)
+{
+    return (m->conn == ZW_CONN_ONLINE || m->sse_serving) && (!m->bal || !m->have_wallet);
+}
+
 static uint32_t poll_delay_ms(const struct app *a)
 {
     const struct zw_model *m = &a->model;
     if (m->node_busy) return 500;
     if (faucet_poll_active(a)) return 2000;
+    if (wallet_startup_loading(m)) return 1000;
     if (m->sse_serving && zw_sse_connected(a->sse)) return 15000;
     if (m->auto_boot_warming) return AUTOBOOT_POLL_MS;
     if (m->conn == ZW_CONN_WARMING) return 1000;

@@ -6,6 +6,7 @@
 
 #include "models/wallet_activity.h"
 #include "models/wallet_tx.h"
+#include "models/wallet_tx_internal.h"
 #include "models/query_builder.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
@@ -25,16 +26,19 @@ bool wallet_snapshot_access_allowed(struct node_db *ndb, bool owned)
     return sqlite3_txn_state(ndb->db, NULL) != SQLITE_TXN_WRITE;
 }
 
-bool wallet_db_read_snapshot(struct node_db *ndb,
-                             bool (*collect)(struct node_db *, void *), void *ctx)
+static bool wallet_db_read_snapshot_try(struct node_db *ndb,
+                                        bool (*collect)(struct node_db *, void *),
+                                        void *ctx, bool *foreign_txn_out)
 {
+    if (foreign_txn_out) *foreign_txn_out = false;
     if (!ndb || !ndb->open || !ndb->db || !collect) return false;
     sqlite3 *db = ndb->db;
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);
     sqlite3_mutex_enter(mutex);
     bool owned = sqlite3_get_autocommit(db) != 0;
     if (!wallet_snapshot_access_allowed(ndb, owned)) {
-        LOG_WARN("wallet", "wallet read snapshot cannot join the active transaction");
+        if (foreign_txn_out) *foreign_txn_out = true;
+        else LOG_WARN("wallet", "wallet read snapshot cannot join the active transaction");
         sqlite3_mutex_leave(mutex);
         return false;
     }
@@ -53,6 +57,52 @@ bool wallet_db_read_snapshot(struct node_db *ndb,
     }
     sqlite3_mutex_leave(mutex);
     return ok;
+}
+
+bool wallet_db_read_snapshot(struct node_db *ndb,
+                             bool (*collect)(struct node_db *, void *), void *ctx)
+{
+    return wallet_db_read_snapshot_try(ndb, collect, ctx, NULL);
+}
+
+static bool wallet_db_read_snapshot_on_ro(const struct node_db *ndb,
+                                          bool (*collect)(struct node_db *, void *),
+                                          void *ctx)
+{
+    sqlite3 *ro = NULL;
+    if (!wallet_open_readonly_snapshot_db(ndb, &ro)) {
+        LOG_WARN("wallet", "wallet read snapshot: readonly fallback unavailable");
+        return false;
+    }
+    struct node_db ro_ndb = {0};
+    ro_ndb.db = ro;
+    ro_ndb.open = true;
+    snprintf(ro_ndb.path, sizeof(ro_ndb.path), "%s", ndb->path);
+    bool begun = sqlite3_exec(ro, "SAVEPOINT wallet_read_snapshot", NULL, NULL, NULL) == SQLITE_OK;
+    bool ok = begun && collect(&ro_ndb, ctx);
+    if (begun && sqlite3_exec(ro, "RELEASE wallet_read_snapshot", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(ro, "ROLLBACK TO wallet_read_snapshot", NULL, NULL, NULL);
+        if (sqlite3_exec(ro, "RELEASE wallet_read_snapshot", NULL, NULL, NULL) != SQLITE_OK)
+            (void)sqlite3_exec(ro, "ROLLBACK", NULL, NULL, NULL);
+        ok = false;
+    }
+    if (sqlite3_close(ro) != SQLITE_OK) {
+        LOG_WARN("wallet", "wallet read snapshot: readonly close failed");
+        ok = false;
+    }
+    return ok;
+}
+
+bool wallet_db_read_committed_snapshot(struct node_db *ndb,
+                                       bool (*collect)(struct node_db *, void *),
+                                       void *ctx)
+{
+    bool foreign_txn = false;
+    if (wallet_db_read_snapshot_try(ndb, collect, ctx, &foreign_txn))
+        return true;
+    if (foreign_txn)
+        return wallet_db_read_snapshot_on_ro(ndb, collect, ctx);
+    return false;
 }
 
 #define WA_NCOLS(a) (sizeof(a) / sizeof((a)[0]))

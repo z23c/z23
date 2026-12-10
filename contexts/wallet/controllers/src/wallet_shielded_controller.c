@@ -544,7 +544,7 @@ bool rpc_z_gettotalbalance(const struct json_value *params, bool help,
      * minus every note the chain's nullifier set has already spent. */
     if (t_balance < 0 || !wallet_ctx_db_ready(ctx)) return wallet_balance_unavailable(result);
     struct wallet_owned_balances balances = {0};
-    if (!wallet_db_read_snapshot(ctx->node_db, wallet_read_owned_balances, &balances)) {
+    if (!wallet_db_read_committed_snapshot(ctx->node_db, wallet_read_owned_balances, &balances)) {
         free(balances.notes);
         return wallet_balance_unavailable(result);
     }

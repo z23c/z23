@@ -58,4 +58,9 @@ void db_sapling_note_read_row(sqlite3_stmt *s, int col,
 void wallet_tx_read_spent_txid(sqlite3_stmt *s, int col,
                                struct db_sapling_note *n);
 
+/* Open a transient read-only SQLite connection to a file-backed shared node.db
+ * so wallet balance/UTXO reads can inspect the last committed WAL snapshot
+ * while another thread holds a write transaction on ndb->db. */
+bool wallet_open_readonly_snapshot_db(const struct node_db *ndb, sqlite3 **out_db);
+
 #endif
