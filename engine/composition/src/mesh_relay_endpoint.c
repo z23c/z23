@@ -368,6 +368,20 @@ bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len)
     return ok;
 }
 
+size_t mesh_relay_tx_room(uint32_t handle)
+{
+    if (handle == 0)
+        return 0;
+    size_t room = 0;
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
+    if (ep && ep->live && !ep->close_requested &&
+        ep->tx_len < MESH_RELAY_BUF_CAP)
+        room = MESH_RELAY_BUF_CAP - ep->tx_len;
+    relay_unlock();
+    return room;
+}
+
 bool mesh_relay_close(uint32_t handle)
 {
     if (handle == 0)

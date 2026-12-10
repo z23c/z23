@@ -13,6 +13,7 @@
 #include "config/mesh_dns.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_relay.h"
+#include "mesh_tunnel_internal.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
 #include "config/runtime.h"
@@ -198,6 +199,7 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
         mesh_dns_step(g_vpn_dns);
     vpn_unlock();
     mesh_relay_step();
+    mesh_tunnel_relay_step();
     struct mesh_tun_stats ts;
     mesh_tun_get_stats(&ts);
     if (ts.mode == MESH_TUN_MODE_ACTIVE) {

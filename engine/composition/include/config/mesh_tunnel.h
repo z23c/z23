@@ -240,6 +240,9 @@ void mesh_tunnel_test_set_now(int64_t now_unix);
 void mesh_tunnel_test_tick(int64_t now_unix);
 /* Tick live streams with a changed key returned by the pairing lookup. */
 void mesh_tunnel_test_tick_with_changed_pairing_key(int64_t now_unix);
+void mesh_tunnel_relay_test_bind(struct boot_svc_ctx *svc);
+void mesh_tunnel_relay_test_reset(void);
+void mesh_tunnel_relay_step(void);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_TUNNEL_H */

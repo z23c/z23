@@ -1731,6 +1731,291 @@ static int run_vpn_relay_splice_tests(void)
     return failures;
 }
 
+static platform_socket_t rtun_test_listen(uint16_t *port_out)
+{
+    *port_out = 0;
+    platform_socket_t ls =
+        platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
+    if (ls == PLATFORM_SOCKET_INVALID)
+        return PLATFORM_SOCKET_INVALID;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7f000001u);
+    a.sin_port = 0;
+    if (platform_socket_bind(ls, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+        platform_socket_listen(ls, 4) != 0) {
+        (void)platform_socket_close(ls);
+        return PLATFORM_SOCKET_INVALID;
+    }
+    struct sockaddr_in got;
+    size_t got_len = sizeof(got);
+    memset(&got, 0, sizeof(got));
+    if (platform_socket_local_address(ls, (struct sockaddr *)&got, &got_len) !=
+        0) {
+        (void)platform_socket_close(ls);
+        return PLATFORM_SOCKET_INVALID;
+    }
+    *port_out = ntohs(got.sin_port);
+    return ls;
+}
+
+static bool rtun_test_make_pair(platform_socket_t *client_out,
+                                platform_socket_t *attached_out)
+{
+    *client_out = PLATFORM_SOCKET_INVALID;
+    *attached_out = PLATFORM_SOCKET_INVALID;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    if (!platform_socket_pair(pair))
+        return false;
+    (void)platform_socket_set_nonblocking(pair[0], true);
+    (void)platform_socket_set_nonblocking(pair[1], true);
+    *client_out = pair[0];
+    *attached_out = pair[1];
+    return true;
+}
+
+static void rtun_test_close_sock(platform_socket_t *s)
+{
+    if (*s != PLATFORM_SOCKET_INVALID) {
+        (void)platform_socket_close(*s);
+        *s = PLATFORM_SOCKET_INVALID;
+    }
+}
+
+static void rtun_test_pump(struct p2p_node *a_ini, struct send_segment *qa,
+                           struct noise_transport *t_r_a,
+                           struct p2p_node *r_from_a, struct send_segment *qra,
+                           struct noise_transport *t_a_r,
+                           struct p2p_node *r_to_b, struct send_segment *qrb,
+                           struct noise_transport *t_b_r,
+                           struct p2p_node *b_from_r, struct send_segment *qb,
+                           struct noise_transport *t_r_b,
+                           struct msg_processor *mp,
+                           platform_socket_t echo_ls,
+                           platform_socket_t *echo_conn)
+{
+    for (int round = 0; round < 6; round++) {
+        mesh_tunnel_relay_step();
+        relay_pump_all(a_ini, qa, t_r_a, r_from_a, qra, t_a_r, r_to_b, qrb,
+                       t_b_r, b_from_r, qb, t_r_b, mp);
+        if (*echo_conn == PLATFORM_SOCKET_INVALID &&
+            echo_ls != PLATFORM_SOCKET_INVALID) {
+            struct sockaddr_in from;
+            size_t from_len = sizeof(from);
+            memset(&from, 0, sizeof(from));
+            platform_socket_t got = platform_socket_accept(
+                echo_ls, (struct sockaddr *)&from, &from_len);
+            if (got != PLATFORM_SOCKET_INVALID) {
+                (void)platform_socket_set_nonblocking(got, true);
+                *echo_conn = got;
+            }
+        }
+        if (*echo_conn != PLATFORM_SOCKET_INVALID) {
+            char buf[128];
+            int n = platform_socket_receive_nonblocking(*echo_conn, buf, sizeof(buf));
+            if (n > 0) {
+                char out[140];
+                int m = snprintf(out, sizeof(out), "ECHO:%.*s", n, buf);
+                if (m > 0)
+                    (void)platform_socket_send_nonblocking(*echo_conn, out, (size_t)m);
+            }
+        }
+        mesh_tunnel_relay_step();
+    }
+}
+
+static int run_vpn_tunnel_relay_fallback_tests(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "tunrel");
+    struct mesh_term_fixture f;
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *a_ini = NULL, *r_from_a = NULL;
+    struct p2p_node *r_to_b = NULL, *b_from_r = NULL;
+    struct p2p_node *nodes[4];
+    struct send_segment *qa = NULL, *qra = NULL, *qrb = NULL, *qb = NULL;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    platform_socket_t echo_ls = PLATFORM_SOCKET_INVALID;
+    platform_socket_t echo_conn = PLATFORM_SOCKET_INVALID;
+    platform_socket_t cli_ok = PLATFORM_SOCKET_INVALID;
+    platform_socket_t att_ok = PLATFORM_SOCKET_INVALID;
+    platform_socket_t cli_bad = PLATFORM_SOCKET_INVALID;
+    platform_socket_t att_bad = PLATFORM_SOCKET_INVALID;
+    memset(&nm, 0, sizeof(nm));
+    memset(&mp, 0, sizeof(mp));
+    memset(&svc, 0, sizeof(svc));
+    memset(&dbsvc, 0, sizeof(dbsvc));
+    memset(&runtime, 0, sizeof(runtime));
+    bool fixture_open = false;
+
+    TEST("mesh tunnel relay fallback: automatic Direct->Tor->1-hop Relay SOCKS5/TCP bridge and allow-table enforcement") {
+        ASSERT(mesh_term_fixture_open(&f, dir));
+        fixture_open = true;
+
+        ASSERT(mesh_term_pair_row(
+            &f, &f.term_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        ASSERT(mesh_term_pair_row(
+            &f, &f.status_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        struct db_mesh_pairing r1_row = f.term_peer.pairing;
+        memset(r1_row.pairing_id, 'e', 64);
+        r1_row.pairing_id[64] = '\0';
+        memcpy(r1_row.peer_noise_pubkey, f.resp_noise_pub, 32);
+        ASSERT(db_mesh_pairing_insert(&f.ndb, &r1_row));
+
+        zcl_mutex_init(&nm.cs_nodes);
+        zcl_mutex_init(&nm.cs_last_node_id);
+        memcpy(nm.identity_pub, f.term_peer.noise_pub, 32);
+
+        struct net_address addr;
+        memset(&addr, 0, sizeof(addr));
+        const unsigned char ip[4] = {127, 0, 0, 1};
+        net_addr_set_ipv4(&addr.svc.addr, ip);
+        addr.svc.port = 18034;
+
+        a_ini = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "tr-a", false);
+        r_from_a = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "tr-ra", true);
+        r_to_b = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "tr-rb", true);
+        b_from_r = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "tr-b", false);
+        ASSERT(a_ini && r_from_a && r_to_b && b_from_r);
+        a_ini->transport = f.term_peer.ini;
+        r_from_a->transport = f.res_term;
+        r_to_b->transport = f.res_status;
+        b_from_r->transport = f.status_peer.ini;
+        a_ini->state = PEER_HANDSHAKE_COMPLETE;
+        r_from_a->state = PEER_HANDSHAKE_COMPLETE;
+        r_to_b->state = PEER_HANDSHAKE_COMPLETE;
+        b_from_r->state = PEER_HANDSHAKE_COMPLETE;
+
+        /* Expose ONLY A<->R1 in nm.nodes (ZERO direct session A<->B). */
+        nodes[0] = a_ini;
+        nodes[1] = r_from_a;
+        nodes[2] = r_to_b;
+        nodes[3] = b_from_r;
+        nm.nodes = nodes;
+        nm.num_nodes = 2;
+
+        qa = mesh_loop_sentinel(a_ini);
+        qra = mesh_loop_sentinel(r_from_a);
+        qrb = mesh_loop_sentinel(r_to_b);
+        qb = mesh_loop_sentinel(b_from_r);
+        ASSERT(qa && qra && qrb && qb);
+
+        mp.net_mgr = &nm;
+        mp.params = chain_params_get();
+        svc.datadir = dir;
+        svc.msg_processor = &mp;
+        dbsvc.node_db = &f.ndb;
+        dbsvc.started = true;
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        mesh_stream_test_bind(&svc);
+        mesh_stream_test_reset();
+        mesh_relay_test_bind(&svc);
+        mesh_relay_test_reset();
+        mesh_tunnel_test_bind(&svc);
+        mesh_tunnel_test_reset();
+        mesh_tunnel_relay_test_bind(&svc);
+
+        uint16_t echo_port = 0;
+        echo_ls = rtun_test_listen(&echo_port);
+        ASSERT(echo_ls != PLATFORM_SOCKET_INVALID && echo_port > 0);
+        ASSERT_EQ(mesh_tunnel_allow(f.term_peer.pairing.pairing_id, echo_port,
+                                    "relayed-echo"),
+                  MESH_TUNNEL_OK);
+
+        ASSERT(rtun_test_make_pair(&cli_ok, &att_ok));
+        const uint8_t socks_pfx[10] = {5, 0, 0, 1, 100, 64, 0, 1, 0, 80};
+        uint64_t sid = 0;
+        ASSERT_EQ(mesh_tunnel_attach_socket(f.status_peer.noise_pub, echo_port,
+                                            att_ok, socks_pfx,
+                                            sizeof(socks_pfx), &sid),
+                  MESH_TUNNEL_OK);
+        att_ok = PLATFORM_SOCKET_INVALID;
+        ASSERT(sid != 0);
+
+        /* Bring R1<->B online in the shared fixture and pump end-to-end. */
+        nm.num_nodes = 4;
+        mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
+        const char *msg = "hello-nat";
+        ASSERT_EQ(platform_socket_send_nonblocking(cli_ok, msg, strlen(msg)),
+                  (int)strlen(msg));
+        uint8_t rx[64];
+        memset(rx, 0, sizeof(rx));
+        size_t rx_len = 0;
+        for (int tries = 0; tries < 10 && rx_len < sizeof(socks_pfx) + 14; tries++) {
+            rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra,
+                           f.term_peer.ini, r_to_b, qrb, f.status_peer.ini,
+                           b_from_r, qb, f.res_status, &mp, echo_ls,
+                           &echo_conn);
+            int n = platform_socket_receive_nonblocking(cli_ok, rx + rx_len,
+                                                        sizeof(rx) - 1 - rx_len);
+            if (n > 0)
+                rx_len += (size_t)n;
+        }
+        ASSERT_EQ(rx_len, sizeof(socks_pfx) + strlen("ECHO:hello-nat"));
+        ASSERT(memcmp(rx, socks_pfx, sizeof(socks_pfx)) == 0);
+        ASSERT(memcmp(rx + sizeof(socks_pfx), "ECHO:hello-nat",
+                      strlen("ECHO:hello-nat")) == 0);
+
+        /* Fail-closed check: disallowed port over relay is closed by B. */
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        ASSERT(rtun_test_make_pair(&cli_bad, &att_bad));
+        uint16_t bad_port = (uint16_t)(echo_port == 65535 ? 65534 : echo_port + 1);
+        uint64_t sid_bad = 0;
+        ASSERT_EQ(mesh_tunnel_attach_socket(f.status_peer.noise_pub, bad_port,
+                                            att_bad, NULL, 0, &sid_bad),
+                  MESH_TUNNEL_OK);
+        att_bad = PLATFORM_SOCKET_INVALID;
+        nm.num_nodes = 4;
+        mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, PLATFORM_SOCKET_INVALID, &echo_conn);
+        char junk[8];
+        ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
+
+        PASS();
+    } _test_next:;
+
+    rtun_test_close_sock(&cli_ok);
+    rtun_test_close_sock(&att_ok);
+    rtun_test_close_sock(&cli_bad);
+    rtun_test_close_sock(&att_bad);
+    rtun_test_close_sock(&echo_conn);
+    rtun_test_close_sock(&echo_ls);
+    mesh_relay_test_clear_local_pubkey();
+    mesh_tunnel_relay_test_reset();
+    mesh_tunnel_test_reset();
+    mesh_tunnel_test_bind(NULL);
+    mesh_relay_test_reset();
+    mesh_relay_test_bind(NULL);
+    mesh_stream_test_reset();
+    mesh_stream_test_bind(NULL);
+    app_runtime_set_current(NULL);
+    relay_loop_release_node(a_ini, qa);
+    relay_loop_release_node(r_from_a, qra);
+    relay_loop_release_node(r_to_b, qrb);
+    relay_loop_release_node(b_from_r, qb);
+    if (fixture_open) {
+        zcl_mutex_destroy(&nm.cs_nodes);
+        zcl_mutex_destroy(&nm.cs_last_node_id);
+        mesh_term_fixture_close(&f);
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -1747,6 +2032,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_alias_and_tunnel_resolve_tests();
     failures += run_vpn_autostart_arg_tests();
     failures += run_vpn_relay_splice_tests();
+    failures += run_vpn_tunnel_relay_fallback_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

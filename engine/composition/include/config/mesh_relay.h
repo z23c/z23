@@ -79,6 +79,10 @@ enum mesh_stream_refusal mesh_relay_open_via(const uint8_t relay_pubkey[32],
  * both endpoint callbacks and external threads; drained on the stream pump. */
 bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len);
 
+/* Available TX buffer space (bytes) on a live relayed endpoint stream, or 0
+ * when backpressured / closed. Safe outside g_relay_lock. */
+size_t mesh_relay_tx_room(uint32_t handle);
+
 /* Request graceful close of a local endpoint or client relayed stream. */
 bool mesh_relay_close(uint32_t handle);
 

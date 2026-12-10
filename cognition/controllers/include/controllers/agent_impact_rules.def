@@ -1573,7 +1573,7 @@ AGENT_IMPACT_RULE("engine/composition/src/boot_mesh_terminal_client.c|engine/com
 AGENT_IMPACT_RULE("engine/composition/src/mesh_stream.c|engine/composition/include/config/mesh_stream.h|tests/harness/src/test_mesh_stream.c|tests/harness/src/mesh_stream_fixture.c|tests/harness/include/test/mesh_stream_fixture.h", "mesh_stream boot_mesh_terminal mesh_terminal_client zcode_swarm make_lint_gates")
 /* The TCP tunnel service on those streams: the loopback-only acceptor, the
  * per-peer allow table that admits a target port, and the local listeners. */
-AGENT_IMPACT_RULE("engine/composition/src/mesh_tunnel.c|engine/composition/src/mesh_tunnel_rpc.c|engine/composition/include/config/mesh_tunnel.h|tests/harness/src/test_mesh_tunnel.c|tools/command/native_dev_fleet_tunnel.c", "mesh_tunnel mesh_stream zcode_swarm native_api_contract command_registry_catalog make_lint_gates")
+AGENT_IMPACT_RULE("engine/composition/src/mesh_tunnel.c|engine/composition/src/mesh_tunnel_internal.h|engine/composition/src/mesh_tunnel_relay.c|engine/composition/src/mesh_tunnel_relay.c.capabilities.def|engine/composition/src/mesh_tunnel_rpc.c|engine/composition/include/config/mesh_tunnel.h|tests/harness/src/test_mesh_tunnel.c|tools/command/native_dev_fleet_tunnel.c", "mesh_tunnel mesh_vpn mesh_stream zcode_swarm native_api_contract command_registry_catalog make_lint_gates")
 /* Mesh game service (the "game" stream service on zpkgswm): the fixed-shape
  * five-frame wire an imported game drives — HELLO, ROSTER, MATCH_OPEN,
  * MATCH_STATE, MATCH_CLOSE — and the session that admits them in order and

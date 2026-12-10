@@ -19,6 +19,7 @@
 
 #include "config/mesh_tunnel.h"
 #include "config/mesh_stream.h"
+#include "mesh_tunnel_internal.h"
 #include "boot_mesh_status_internal.h"
 
 #include "config/boot_internal.h"
@@ -187,7 +188,7 @@ static size_t tunnel_open_encode(uint16_t port, uint8_t out[8])
     return MESH_TUNNEL_OPEN_BYTES;
 }
 
-static bool tunnel_open_decode(const uint8_t *in, size_t len, uint16_t *port)
+bool mesh_tunnel_decode_open_hdr(const uint8_t *in, size_t len, uint16_t *port)
 {
     if (!in || len != MESH_TUNNEL_OPEN_BYTES || memcmp(in, "ZTUN", 4) != 0 ||
         in[4] != 1 || in[5] != 0)
@@ -565,6 +566,32 @@ static enum mesh_stream_refusal tunnel_refuse(enum mesh_tunnel_refusal why,
     return MESH_STREAM_CLOSED_BY_SERVICE;
 }
 
+enum mesh_tunnel_refusal mesh_tunnel_admit_inbound(
+    const uint8_t peer_static[32], uint16_t port, char peer_id_out[65])
+{
+    peer_id_out[0] = '\0';
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    struct db_mesh_pairing row;
+    enum mesh_tunnel_refusal pairing = tunnel_inbound_pairing(peer_static, now, &row);
+    if (pairing != MESH_TUNNEL_OK) return pairing;
+    tunnel_lock();
+    bool allowed = tunnel_allowed_locked(row.pairing_id, port);
+    tunnel_unlock();
+    if (!allowed) return MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED;
+    snprintf(peer_id_out, 65, "%s", row.pairing_id);
+    return MESH_TUNNEL_OK;
+}
+
+bool mesh_tunnel_recheck_inbound(const uint8_t peer_static[32],
+                                 const char *peer_id, uint16_t port)
+{
+    char check[65];
+    return tunnel_pairing_check(peer_id, peer_static) == MESH_TUNNEL_OK &&
+           mesh_tunnel_admit_inbound(peer_static, port, check) == MESH_TUNNEL_OK;
+}
+
+void mesh_tunnel_note_stream_opened(void) { atomic_fetch_add(&g_tun_streams_opened, 1); }
+
 /* The acceptor's answer to an inbound OPEN. Two gates, both fail-closed:
  * the peer must hold a live pairing row this node can name it by, and an
  * allow row must admit that exact name and that exact port. Only then is
@@ -576,26 +603,18 @@ static enum mesh_stream_refusal tunnel_service_open(
     (void)ctx;
     *reply_len = 0;
     uint16_t port = 0;
-    if (!tunnel_open_decode(payload, payload_len, &port)) {
+    if (!mesh_tunnel_decode_open_hdr(payload, payload_len, &port)) {
         atomic_fetch_add(&g_tun_opens_refused, 1);
         return MESH_STREAM_REFUSED_MALFORMED;
     }
-    int64_t now = (int64_t)platform_time_wall_time_t();
-    struct db_mesh_pairing row;
-    enum mesh_tunnel_refusal pairing = tunnel_inbound_pairing(st->peer_static, now, &row);
-    if (pairing != MESH_TUNNEL_OK)
-        return tunnel_refuse(pairing, reply, reply_cap, reply_len);
-    const char *peer = row.pairing_id;
-    tunnel_lock();
-    bool allowed = tunnel_allowed_locked(peer, port);
-    tunnel_unlock();
-    if (!allowed) {
-        LOG_WARN(TUN_TAG, "%s: no allow row admits port %u for this peer",
-                 mesh_tunnel_refusal_string(
-                     MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED),
-                 (unsigned)port);
-        return tunnel_refuse(MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED, reply,
-                             reply_cap, reply_len);
+    char peer[65];
+    enum mesh_tunnel_refusal admit =
+        mesh_tunnel_admit_inbound(st->peer_static, port, peer);
+    if (admit != MESH_TUNNEL_OK) {
+        if (admit == MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED)
+            LOG_WARN(TUN_TAG, "%s: no allow row admits port %u for this peer",
+                     mesh_tunnel_refusal_string(admit), (unsigned)port);
+        return tunnel_refuse(admit, reply, reply_cap, reply_len);
     }
     struct mesh_tunnel_session *s =
         zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
@@ -848,6 +867,24 @@ static enum mesh_stream_refusal tunnel_open_stream(
     return r;
 }
 
+static enum mesh_stream_refusal tunnel_open_or_relay(
+    const uint8_t peer_static[32], const uint8_t *header, size_t header_len,
+    struct mesh_tunnel_session *s, uint64_t *stream_id_out, bool *relayed_out)
+{
+    *relayed_out = false;
+    enum mesh_stream_refusal r =
+        tunnel_open_stream(peer_static, header, header_len, s, stream_id_out);
+    if (r == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
+        r == MESH_STREAM_REFUSED_UNAVAILABLE) {
+        r = mesh_tunnel_relay_open(peer_static, header, header_len, s->sock,
+                                   s->prefix, s->prefix_len, s->listener_id,
+                                   stream_id_out);
+        if (r == MESH_STREAM_OK)
+            *relayed_out = true;
+    }
+    return r;
+}
+
 /* One accept, turned into one stream. Runs with NO lock held, because
  * mesh_stream_open takes the lane lock (see the lock-order note). */
 static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
@@ -874,8 +911,9 @@ static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
     uint8_t header[MESH_TUNNEL_OPEN_BYTES];
     size_t header_len = tunnel_open_encode(remote_port, header);
     uint64_t stream_id = 0;
-    enum mesh_stream_refusal r =
-        tunnel_open_stream(peer_static, header, header_len, s, &stream_id);
+    bool relayed = false;
+    enum mesh_stream_refusal r = tunnel_open_or_relay(
+        peer_static, header, header_len, s, &stream_id, &relayed);
     if (r != MESH_STREAM_OK) {
         LOG_WARN(TUN_TAG, "tunnel connection refused by the stream layer: %s",
                  mesh_stream_refusal_string(r));
@@ -885,6 +923,8 @@ static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
         free(s);
         return;
     }
+    if (relayed)
+        free(s);
     atomic_fetch_add(&g_tun_streams_opened, 1);
     tunnel_lock();
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
@@ -945,6 +985,7 @@ static void tunnel_listener_tick(struct liveness_contract *contract)
     if (!g_tun_svc)
         return;
     tunnel_listener_beat();
+    mesh_tunnel_relay_step();
     supervisor_progress_idle(g_tun_child);
 }
 
@@ -1306,12 +1347,17 @@ enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
     uint8_t header[MESH_TUNNEL_OPEN_BYTES];
     size_t header_len = tunnel_open_encode(remote_port, header);
     uint64_t stream_id = 0;
-    enum mesh_stream_refusal r =
-        tunnel_open_stream(peer_static, header, header_len, s, &stream_id);
+    bool relayed = false;
+    enum mesh_stream_refusal r = tunnel_open_or_relay(
+        peer_static, header, header_len, s, &stream_id, &relayed);
     if (r != MESH_STREAM_OK) {
         memory_cleanse(s->prefix, sizeof(s->prefix));
         free(s);
         return MESH_TUNNEL_REFUSED_UNAVAILABLE;
+    }
+    if (relayed) {
+        memory_cleanse(s->prefix, sizeof(s->prefix));
+        free(s);
     }
     atomic_fetch_add(&g_tun_streams_opened, 1);
     if (stream_id_out)
@@ -1340,6 +1386,7 @@ void mesh_tunnel_wire(struct boot_svc_ctx *svc)
         LOG_ERROR(TUN_TAG, "tunnel stream service refused");
         return;
     }
+    mesh_tunnel_relay_wire(svc);
     liveness_contract_init(&g_tun_contract, "net.mesh_tunnel_listeners");
     g_tun_contract.on_tick = tunnel_listener_tick;
     supervisor_domains_init();
@@ -1367,6 +1414,7 @@ void mesh_tunnel_shutdown(void)
         supervisor_unregister(child);
     if (g_tun_registered)
         mesh_stream_service_unregister(MESH_TUNNEL_SERVICE_NAME);
+    mesh_tunnel_relay_shutdown();
     g_tun_registered = false;
     tunnel_lock();
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
