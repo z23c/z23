@@ -230,9 +230,15 @@ static bool rcmd_recovery_prepare(const char *current, const char *binary,
 static bool rcmd_recovery(const char *current, const char *binary)
 {
     struct rpp_fixture fixture;
-    char linked[1024], fixture_binary[1100], input[8192], out[16384];
+    char linked[1024], fixture_binary[1100], state_dir[1100], state_env[1200];
+    char input[8192], out[16384];
     if (!rcmd_recovery_prepare(current, binary, &fixture, linked, fixture_binary, input)) return false;
-    int rc = rcmd_run(fixture_binary, linked, input, out, sizeof(out));
+    int sd = snprintf(state_dir, sizeof(state_dir), "%s/state", fixture.root);
+    int se = sd > 0 && (size_t)sd < sizeof(state_dir)
+        ? snprintf(state_env, sizeof(state_env), "XDG_STATE_HOME=%s", state_dir) : -1;
+    if (se <= 0 || (size_t)se >= sizeof(state_env) ||
+        (mkdir(state_dir, 0700) != 0 && errno != EEXIST)) return false;
+    int rc = rcmd_run_extra(fixture_binary, linked, input, state_env, out, sizeof(out));
     bool ok = rc > 0 &&
         (strstr(out, "proof_producer_source_mismatch") != NULL ||
          strstr(out, "proof_producer_source_id_unavailable") != NULL) &&
@@ -345,14 +351,18 @@ static bool rcmd_expect_input(const struct rcmd_expect_fixture *f, const char *b
 static int rcmd_expect_run(const struct rcmd_expect_fixture *f, const char *input,
                           const char *extra, char *out, size_t cap)
 {
-    char root[1400], home[1400], path[8192];
+    char root[1400], home[1400], state_dir[1400], state_env[1450], path[8192];
     int n = snprintf(root, sizeof(root), "ZCL_DEV_SOURCE_ROOT=%s", f->linked);
     int m = snprintf(home, sizeof(home), "HOME=%s", f->linked);
+    int sd = snprintf(state_dir, sizeof(state_dir), "%s/state", f->root);
+    int se = sd > 0 && (size_t)sd < sizeof(state_dir)
+        ? snprintf(state_env, sizeof(state_env), "XDG_STATE_HOME=%s", state_dir) : -1;
     int p = snprintf(path, sizeof(path), "PATH=%s", getenv("PATH") ? getenv("PATH") : "");
     if (n <= 0 || (size_t)n >= sizeof(root) || m <= 0 || (size_t)m >= sizeof(home) ||
-        p <= 0 || (size_t)p >= sizeof(path)) return -1;
+        se <= 0 || (size_t)se >= sizeof(state_env) || p <= 0 || (size_t)p >= sizeof(path) ||
+        (mkdir(state_dir, 0700) != 0 && errno != EEXIST)) return -1;
     const char *argv[] = {"/usr/bin/env", "-i", path, "LC_ALL=C",
-        "DEVBUILD_ACTIVE=z23", home, root, extra ? extra : "LC_ALL=C",
+        "DEVBUILD_ACTIVE=z23", home, state_env, root, extra ? extra : "LC_ALL=C",
         f->binary, "dev", "proof", "remote", input, NULL};
     return test_host_tool_capture(argv, out, cap, 120000);
 }
