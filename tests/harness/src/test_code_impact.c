@@ -3015,6 +3015,7 @@ static int test_code_guide_capabilities(void)
 {
     int failures = 0;
     char cwd[1024];
+    char root[256] = {0};
     TEST("code.guide surfaces declared capabilities from both sidecar .capabilities.def and module_capabilities.def") {
         ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
         struct json_value input;
@@ -3047,10 +3048,46 @@ static int test_code_guide_capabilities(void)
         ASSERT(strcmp(json_get_str(json_get(c1, "source")),
                       "engine/composition/module_capabilities.def") == 0);
         ASSERT(json_get_int(json_get(c1, "line")) > 0);
+        ASSERT(json_get(c0, "missing") == NULL);
+        zcl_command_reply_free(&guide);
+
+        /* Governed .c file without a capability row surfaces missing:true and
+         * adds lint-fast-preflight to next commands. */
+        ASSERT(test_mkdtemp(root, sizeof(root), "cg_cap_miss"));
+        ASSERT(ci_impact_mk_write(root, "cognition/modules/x/src/undeclared.c",
+                                  "int zcl_undeclared_fn(void) { return 1; }\n"));
+        struct json_value in2;
+        json_init(&in2);
+        json_set_object(&in2);
+        ASSERT(json_push_kv_str(&in2, "paths",
+                                "cognition/modules/x/src/undeclared.c"));
+        struct zcl_command_context ctx2 = {.source_root = root};
+        struct zcl_command_request req2 = {.input = &in2, .context = &ctx2};
+        zcl_command_reply_init(&guide, "zcl.test.code_guide.v1");
+        zcl_native_handle_code_guide(&req2, &guide);
+        json_free(&in2);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *mcaps = json_get(&guide.data, "capabilities");
+        ASSERT(mcaps && mcaps->type == JSON_ARR && json_size(mcaps) == 1);
+        const struct json_value *m0 = json_at(mcaps, 0);
+        ASSERT(strcmp(json_get_str(json_get(m0, "path")),
+                      "cognition/modules/x/src/undeclared.c") == 0);
+        ASSERT(json_get_bool(json_get(m0, "missing")));
+        const struct json_value *mnext = json_get(&guide.data, "next");
+        ASSERT(mnext && mnext->type == JSON_ARR);
+        bool saw_preflight = false;
+        for (size_t j = 0; j < json_size(mnext); j++) {
+            const char *cmd = json_get_str(json_at(mnext, j));
+            if (cmd && strstr(cmd, "lint-fast-preflight") != NULL)
+                saw_preflight = true;
+        }
+        ASSERT(saw_preflight);
         zcl_command_reply_free(&guide);
         PASS();
     }
 _test_next:;
+    if (root[0])
+        test_rm_rf_recursive(root);
     return failures;
 }
 

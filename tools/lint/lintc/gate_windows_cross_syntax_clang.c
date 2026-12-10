@@ -2,7 +2,7 @@
  *
  * purpose: --screen-clang-changed for check-windows-cross-syntax.
  * Syntax-only clang screen of the changed NODE_C23_SRCS members for
- * -Werror=vla and -Werror=alloca. The changed-path set is the hardened
+ * -Werror=vla, -Werror=alloca, and -Werror=unused-but-set-global. The changed-path set is the hardened
  * collector in gate_windows_cross_syntax_changed.c (leading '-' base
  * refused with exit 2, git argv separated by "--"). Include flags are
  * the same walk the mingw gate uses. Win32 and mingw -D flags are
@@ -21,7 +21,8 @@
 
 static const char *const k_clang_fixed[] = {
     "-std=c23", "-fsyntax-only", "-Wvla", "-Werror=vla",
-    "-Walloca", "-Werror=alloca", NULL
+    "-Walloca", "-Werror=alloca", "-Wno-error=unknown-warning-option",
+    "-Werror=unused-but-set-global", NULL
 };
 
 static const char *const k_host_defs[] = {

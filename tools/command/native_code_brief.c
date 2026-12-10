@@ -104,6 +104,7 @@ struct cb_cap {
     char caps[96];
     char source[256];
     int line;
+    bool missing;
 };
 
 struct cb_budget {
@@ -563,6 +564,8 @@ static bool cb_fact_applies(const struct cb_brief *b, const char *path)
     return false;
 }
 
+static bool cb_size_governed(const char *p);
+
 static void cb_collect_capabilities(struct cb_brief *b)
 {
     if (!b->root || !b->root[0] || !b->fr || b->npaths == 0)
@@ -574,9 +577,23 @@ static void cb_collect_capabilities(struct cb_brief *b)
     for (size_t i = 0; i < b->npaths && b->ncaps < CB_MAX_PATHS; i++) {
         struct pk_row row;
         pk_capability_row(&pk, b->paths[i], &row);
-        if (!row.found)
+        if (!row.found) {
+            char full[CB_PATH_CAP + 1024];
+            struct stat st;
+            int fn = snprintf(full, sizeof(full), "%s/%s", b->root,
+                              b->paths[i]);
+            if (!cb_size_governed(b->paths[i]) || fn <= 0 ||
+                (size_t)fn >= sizeof(full) || stat(full, &st) != 0 ||
+                !S_ISREG(st.st_mode))
+                continue;
+            struct cb_cap *c = &b->caps[b->ncaps++];
+            memset(c, 0, sizeof(*c));
+            (void)snprintf(c->path, sizeof(c->path), "%s", b->paths[i]);
+            c->missing = true;
             continue;
+        }
         struct cb_cap *c = &b->caps[b->ncaps++];
+        memset(c, 0, sizeof(*c));
         (void)snprintf(c->path, sizeof(c->path), "%s", b->paths[i]);
         (void)snprintf(c->caps, sizeof(c->caps), "%s", row.caps);
         (void)snprintf(c->source, sizeof(c->source), "%s", row.source);
@@ -1366,6 +1383,9 @@ static void cb_collect_lessons(const struct zcl_command_request *request,
 
 static bool cb_needs_preflight(const struct cb_brief *b)
 {
+    for (size_t i = 0; i < b->ncaps; i++)
+        if (b->caps[i].missing)
+            return true;
     for (size_t i = 0; i < b->npaths; i++) {
         const char *p = b->paths[i];
         size_t n = strlen(p);
@@ -1770,11 +1790,15 @@ static bool cb_push_capabilities(struct json_value *data,
         struct json_value o;
         json_init(&o);
         json_set_object(&o);
-        ok = json_push_kv_str(&o, "path", b->caps[i].path) &&
-             json_push_kv_str(&o, "caps", b->caps[i].caps) &&
-             json_push_kv_str(&o, "source", b->caps[i].source) &&
-             json_push_kv_int(&o, "line", b->caps[i].line) &&
-             json_push_back(&arr, &o);
+        ok = json_push_kv_str(&o, "path", b->caps[i].path);
+        if (ok && b->caps[i].missing)
+            ok = json_push_kv_bool(&o, "missing", true);
+        else if (ok)
+            ok = json_push_kv_str(&o, "caps", b->caps[i].caps) &&
+                 json_push_kv_str(&o, "source", b->caps[i].source) &&
+                 json_push_kv_int(&o, "line", b->caps[i].line);
+        if (ok)
+            ok = json_push_back(&arr, &o);
         json_free(&o);
     }
     if (ok) ok = json_push_kv(data, "capabilities", &arr);

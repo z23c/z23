@@ -18,9 +18,116 @@
 #include "kpi/kpi.h"
 #include "lintc.h"
 
-enum { KFG_MISS_MAX = KPI_METRIC_MAX };
+enum { KFG_MISS_MAX = KPI_METRIC_MAX, KFG_DUP_CHANGED_MAX = 256,
+       KFG_DUP_PATH_CAP = 256, KFG_DUP_PRINT_MAX = 8 };
 
 static const char k_kfg_floor[] = "tools/lint/kpi_floor.txt";
+static const char k_kfg_inv[] = "build/gen/CAPABILITY_INVENTORY.jsonl";
+
+struct kfg_changed {
+    char paths[KFG_DUP_CHANGED_MAX][KFG_DUP_PATH_CAP];
+    size_t count;
+};
+
+struct kfg_dup_row {
+    char sa[128], fa[256], sb[128], fb[256], kind[64];
+    long lines;
+};
+
+static int kfg_collect_changed_cb(const char *path, void *ctx)
+{
+    struct kfg_changed *ch = ctx;
+    if (!path || !path[0] || ch->count >= KFG_DUP_CHANGED_MAX)
+        return 0;
+    for (size_t i = 0; i < ch->count; i++)
+        if (strcmp(ch->paths[i], path) == 0)
+            return 0;
+    int n = snprintf(ch->paths[ch->count], KFG_DUP_PATH_CAP, "%s", path);
+    if (n > 0 && n < KFG_DUP_PATH_CAP)
+        ch->count++;
+    return 0;
+}
+
+static bool kfg_json_str(const char *s, const char *key, char *out, size_t cap)
+{
+    if (out && cap > 0)
+        out[0] = '\0';
+    const char *p = strstr(s, key);
+    if (!p)
+        return false;
+    p += strlen(key);
+    const char *end = strchr(p, '"');
+    if (!end || (size_t)(end - p) >= cap)
+        return false;
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = '\0';
+    return true;
+}
+
+static bool kfg_parse_dup_line(const char *line, struct kfg_dup_row *row)
+{
+    memset(row, 0, sizeof(*row));
+    if (strncmp(line, "{\"record\":\"duplicate\",", 22) != 0)
+        return false;
+    const char *pa = strstr(line, "\"a\":{");
+    const char *pb = strstr(line, "\"b\":{");
+    if (!pa || !pb)
+        return false;
+    bool ok = kfg_json_str(line, "\"kind\":\"", row->kind, sizeof row->kind);
+    ok = ok && kfg_json_str(pa, "\"symbol\":\"", row->sa, sizeof row->sa);
+    ok = ok && kfg_json_str(pa, "\"path\":\"", row->fa, sizeof row->fa);
+    ok = ok && kfg_json_str(pb, "\"symbol\":\"", row->sb, sizeof row->sb);
+    ok = ok && kfg_json_str(pb, "\"path\":\"", row->fb, sizeof row->fb);
+    if (!ok)
+        return false;
+    const char *bl = strstr(line, "\"body_lines\":");
+    row->lines = bl ? strtol(bl + 13, NULL, 10) : 0;
+    return true;
+}
+
+static bool kfg_path_matches(const char *path, const struct kfg_changed *ch)
+{
+    if (!ch || ch->count == 0)
+        return true;
+    for (size_t i = 0; i < ch->count; i++)
+        if (strcmp(ch->paths[i], path) == 0)
+            return true;
+    return false;
+}
+
+static void kfg_report_dup_culprits(const char *inv_path,
+                                    const struct kfg_changed *ch, FILE *out)
+{
+    FILE *f = fopen(inv_path, "rb");
+    if (!f)
+        return;
+    char *line = NULL;
+    size_t cap = 0, shown = 0;
+    while (shown < KFG_DUP_PRINT_MAX && getline(&line, &cap, f) > 0) {
+        struct kfg_dup_row r;
+        if (!kfg_parse_dup_line(line, &r))
+            continue;
+        if (!kfg_path_matches(r.fa, ch) && !kfg_path_matches(r.fb, ch))
+            continue;
+        fprintf(out, "check-kpi-floor:   dup: %s (%s) == %s (%s) [%s, %ldL]\n",
+                r.sa, r.fa, r.sb, r.fb, r.kind, r.lines);
+        shown++;
+    }
+    free(line);
+    (void)fclose(f);
+}
+
+static void kfg_report_dup_for_repo(FILE *out)
+{
+    static struct kfg_changed ch;
+    ch.count = 0;
+    (void)each_zpath_st("git diff --name-only -z origin/main 2>/dev/null", 1,
+                        kfg_collect_changed_cb, &ch);
+    (void)each_zpath_st("git ls-files --others --exclude-standard -z 2>/dev/null",
+                        1, kfg_collect_changed_cb, &ch);
+    if (ch.count > 0)
+        kfg_report_dup_culprits(k_kfg_inv, &ch, out);
+}
 
 /* One line per miss, then the rule. Returns how many metrics missed. */
 static size_t kfg_report(const struct kpi_floor *fl,
@@ -36,7 +143,7 @@ static size_t kfg_report(const struct kpi_floor *fl,
             fputs("current UNAVAILABLE", out);
             /* The inventory-backed metrics read an untracked build output. */
             if (strstr(m->def->source, "CAPABILITY_INVENTORY") &&
-                access("build/gen/CAPABILITY_INVENTORY.jsonl", R_OK) != 0)
+                access(k_kfg_inv, R_OK) != 0)
                 fputs(" (the capability inventory is absent: run "
                       "`make docs-capability-inventory`)", out);
         }
@@ -44,6 +151,9 @@ static size_t kfg_report(const struct kpi_floor *fl,
             fprintf(out, "current %" PRIu64 " (%s)", m->current,
                     kpi_direction_label(m->def->direction));
         fprintf(out, "; rows: %s\n", m->def->drill);
+        if (m->kind != KPI_MISS_UNAVAILABLE &&
+            strcmp(m->def->id, "duplicate_candidates") == 0)
+            kfg_report_dup_for_repo(out);
     }
     if (n > 0)
         fprintf(out, "check-kpi-floor: scoreboard: z23 code kpi; inspect the "
@@ -504,6 +614,42 @@ static int kfg_exit_case(void)
     return rc;
 }
 
+static int kfg_dup_culprit_selftest(void)
+{
+    char dir[4096], path[4352];
+    const char *root = env_or("TMPDIR", "test-tmp");
+    if (ovf(snprintf(dir, sizeof dir, "%s/z23-kfg-dup-XXXXXX", root), sizeof dir)
+        || csr_mkdirs(root) || !mkdtemp(dir))
+        return 1;
+    int bad = 1;
+    if (!ovf(snprintf(path, sizeof path, "%s/inv.jsonl", dir), sizeof path)) {
+        static const char k_inv[] =
+            "{\"record\":\"inventory\",\"duplicates\":2}\n"
+            "{\"record\":\"duplicate\",\"kind\":\"alpha_shape_equal_UNPROVEN\","
+            "\"a\":{\"symbol\":\"new_cmp\",\"path\":\"engine/a.c\"},"
+            "\"b\":{\"symbol\":\"old_cmp\",\"path\":\"tools/b.c\"},"
+            "\"body_tokens\":40,\"body_lines\":9}\n"
+            "{\"record\":\"duplicate\",\"kind\":\"normalized_body_equal\","
+            "\"a\":{\"symbol\":\"unrelated_a\",\"path\":\"core/x.c\"},"
+            "\"b\":{\"symbol\":\"unrelated_b\",\"path\":\"core/y.c\"},"
+            "\"body_tokens\":20,\"body_lines\":5}\n";
+        FILE *out = lintc_tmpfile();
+        if (out && !csr_write(path, k_inv)) {
+            static struct kfg_changed ch;
+            ch.count = 1;
+            snprintf(ch.paths[0], KFG_DUP_PATH_CAP, "%s", "engine/a.c");
+            kfg_report_dup_culprits(path, &ch, out);
+            bad = kfg_check("dup culprit row for changed file must be printed",
+                            kfg_sink_has(out, "dup: new_cmp (engine/a.c) == old_cmp (tools/b.c) [alpha_shape_equal_UNPROVEN, 9L]"));
+            bad |= kfg_check("unrelated dup row must be omitted",
+                             !kfg_sink_has(out, "unrelated_a"));
+        }
+        kfg_close(out);
+    }
+    rap_rm_rf(dir);
+    return bad;
+}
+
 int check_kpi_floor_selftest(void)
 {
     int rc = 0;
@@ -517,6 +663,7 @@ int check_kpi_floor_selftest(void)
     rc |= kfg_case("cmd.tested", 700, KPI_STATE_UNAVAILABLE, 0, 1);
     rc |= kfg_case("code.size_debt", 0, KPI_STATE_UNAVAILABLE, 0, 1);
     rc |= kfg_tighten_selftest();
+    rc |= kfg_dup_culprit_selftest();
     if (rc == 0)
         fputs("check-kpi-floor selftest: PASS — a metric at its floor passes in "
               "both directions; one step worse, or unavailable, refuses and "
