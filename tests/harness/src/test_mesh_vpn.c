@@ -1897,6 +1897,79 @@ static bool rtun_run_distcc_relay_round(
 }
 #endif
 
+static void rtun_test_bulk_io_step(platform_socket_t echo_conn,
+                                   platform_socket_t cli_ok,
+                                   const uint8_t *bulk_tx, uint8_t *bulk_rx,
+                                   size_t bulk_len, size_t *sent, size_t *got)
+{
+    while (*sent < bulk_len) {
+        int w = platform_socket_send_nonblocking(echo_conn, bulk_tx + *sent,
+                                                 bulk_len - *sent);
+        if (w <= 0)
+            break;
+        *sent += (size_t)w;
+    }
+    while (*got < bulk_len) {
+        int r = platform_socket_receive_nonblocking(cli_ok, bulk_rx + *got,
+                                                    bulk_len - *got);
+        if (r <= 0)
+            break;
+        *got += (size_t)r;
+    }
+}
+
+static bool rtun_test_bulk_and_ping(
+    struct net_manager *nm, const uint8_t relay_pub[32],
+    const uint8_t target_pub[32], platform_socket_t echo_conn,
+    platform_socket_t cli_ok, struct p2p_node *a_ini, struct send_segment *qa,
+    struct noise_transport *t_r_a, struct p2p_node *r_from_a,
+    struct send_segment *qra, struct noise_transport *t_a_r,
+    struct p2p_node *r_to_b, struct send_segment *qrb,
+    struct noise_transport *t_b_r, struct p2p_node *b_from_r,
+    struct send_segment *qb, struct noise_transport *t_r_b,
+    struct msg_processor *mp)
+{
+    enum { BULK_LEN = 262144 };
+    uint8_t *bulk_tx = zcl_malloc(BULK_LEN, "rtun_bulk_tx");
+    uint8_t *bulk_rx = zcl_malloc(BULK_LEN, "rtun_bulk_rx");
+    if (!bulk_tx || !bulk_rx) {
+        free(bulk_tx);
+        free(bulk_rx);
+        return false;
+    }
+    for (size_t i = 0; i < BULK_LEN; i++)
+        bulk_tx[i] = (uint8_t)((i * 31u + 17u) & 0xffu);
+    nm->num_nodes = 2;
+    mesh_relay_test_clear_local_pubkey();
+    uint32_t bp_tok = 0;
+    enum mesh_stream_refusal bp_ref = MESH_STREAM_REFUSED_UNAVAILABLE;
+    bool ok = mesh_ping_start(target_pub, &bp_tok, &bp_ref) && bp_tok != 0 &&
+              bp_ref == MESH_STREAM_OK;
+    nm->num_nodes = 4;
+    mesh_relay_test_set_local_pubkey(relay_pub);
+    size_t sent = 0, got = 0;
+    int rounds = 0;
+    for (; ok && rounds < 30 && got < BULK_LEN; rounds++) {
+        rtun_test_bulk_io_step(echo_conn, cli_ok, bulk_tx, bulk_rx, BULK_LEN,
+                               &sent, &got);
+        mesh_tunnel_relay_step();
+        relay_pump_all(a_ini, qa, t_r_a, r_from_a, qra, t_a_r, r_to_b, qrb,
+                       t_b_r, b_from_r, qb, t_r_b, mp);
+        mesh_tunnel_relay_step();
+        rtun_test_bulk_io_step(echo_conn, cli_ok, bulk_tx, bulk_rx, BULK_LEN,
+                               &sent, &got);
+    }
+    struct mesh_ping_result bp_res;
+    memset(&bp_res, 0, sizeof(bp_res));
+    bool matched = sent == (size_t)BULK_LEN && got == (size_t)BULK_LEN &&
+                   memcmp(bulk_tx, bulk_rx, BULK_LEN) == 0;
+    ok = ok && matched && rounds < 30 &&
+         mesh_ping_take_result(bp_tok, &bp_res) && bp_res.ok;
+    free(bulk_tx);
+    free(bulk_rx);
+    return ok;
+}
+
 static int run_vpn_tunnel_relay_fallback_tests(void)
 {
     int failures = 0;
@@ -2044,6 +2117,13 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         ASSERT(memcmp(rx, socks_pfx, sizeof(socks_pfx)) == 0);
         ASSERT(memcmp(rx + sizeof(socks_pfx), "ECHO:hello-nat",
                       strlen("ECHO:hello-nat")) == 0);
+
+        /* Multi-chunk burst drain + concurrent ZPNG: stream 256 KiB across the
+         * live relayed ZTUN bridge while a relayed ZPNG runs in parallel. */
+        ASSERT(rtun_test_bulk_and_ping(
+            &nm, f.resp_noise_pub, f.status_peer.noise_pub, echo_conn, cli_ok,
+            a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini, r_to_b, qrb,
+            f.status_peer.ini, b_from_r, qb, f.res_status, &mp));
 
         /* Fail-closed check: disallowed port over relay is closed by B. */
         nm.num_nodes = 2;

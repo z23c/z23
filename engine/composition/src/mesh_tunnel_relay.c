@@ -38,13 +38,15 @@
 #define RTUN_TAG "net.mesh_tunnel_relay"
 #define MESH_TUNNEL_RELAY_MAX 16u
 #define RTUN_RECHECK_SEC 30
-#define RTUN_READ_CHUNK 4096u
+#define RTUN_READ_CHUNK 12288u
+#define RTUN_READ_BURST_MAX 8u
 
 struct rtun_slot {
     bool used;
     bool is_acceptor;
     bool opened;
     bool connecting;
+    bool reading;
     bool local_eof;
     bool remote_closed;
     bool close_wanted;
@@ -153,6 +155,28 @@ static bool rtun_append_pending_locked(struct rtun_slot *s, const uint8_t *data,
     return true;
 }
 
+static bool rtun_retry_later(void);
+static bool rtun_flush_buf(platform_socket_t sock, const uint8_t *buf,
+                           uint32_t len, uint32_t *off_inout);
+
+static void rtun_flush_slot_locked(struct rtun_slot *s)
+{
+    if (!s || !s->opened || s->connecting || s->close_wanted ||
+        s->sock == PLATFORM_SOCKET_INVALID)
+        return;
+    bool pfx_ok =
+        rtun_flush_buf(s->sock, s->prefix, s->prefix_len, &s->prefix_off);
+    bool pend_ok = !pfx_ok || s->prefix_off < s->prefix_len ||
+                   rtun_flush_buf(s->sock, s->pending, s->pending_len,
+                                  &s->pending_off);
+    if (!pfx_ok || !pend_ok) {
+        s->close_wanted = true;
+    } else if (s->pending_off == s->pending_len) {
+        s->pending_off = 0;
+        s->pending_len = 0;
+    }
+}
+
 /* ── Inbound relay hooks (invoked under g_stream_lock, g_relay_lock free) ─ */
 
 static bool rtun_on_deliver(const uint8_t origin_pubkey[32],
@@ -236,7 +260,8 @@ static void rtun_finish_acceptor_open(uint32_t handle,
         snprintf(s->peer_id, sizeof(s->peer_id), "%s", peer_id);
         s->target_port = port;
         s->next_recheck_unix = now + RTUN_RECHECK_SEC;
-        (void)rtun_append_pending_locked(s, tail, tail_len);
+        if (rtun_append_pending_locked(s, tail, tail_len))
+            rtun_flush_slot_locked(s);
     }
     rtun_unlock();
     if (drop) {
@@ -286,7 +311,8 @@ static void rtun_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
             rtun_finish_acceptor_open(handle, origin_pub, hdr, tail, tail_len);
         return;
     }
-    (void)rtun_append_pending_locked(s, data, len);
+    if (rtun_append_pending_locked(s, data, len))
+        rtun_flush_slot_locked(s);
     rtun_unlock();
 }
 
@@ -405,66 +431,89 @@ static bool rtun_step_connect(uint32_t handle, platform_socket_t sock,
     return dial_ok;
 }
 
-static platform_socket_t rtun_step_flush(uint32_t handle)
+static void rtun_step_flush(uint32_t handle)
 {
-    platform_socket_t rd_sock = PLATFORM_SOCKET_INVALID;
     rtun_lock();
     struct rtun_slot *s = rtun_find_locked(handle);
-    if (s && !s->close_wanted && s->sock != PLATFORM_SOCKET_INVALID) {
-        bool pfx_ok = rtun_flush_buf(s->sock, s->prefix, s->prefix_len,
-                                     &s->prefix_off);
-        bool pend_ok = !pfx_ok || s->prefix_off < s->prefix_len ||
-                       rtun_flush_buf(s->sock, s->pending, s->pending_len,
-                                      &s->pending_off);
-        if (!pfx_ok || !pend_ok) {
-            s->close_wanted = true;
-        } else if (s->pending_off == s->pending_len) {
-            s->pending_off = 0;
-            s->pending_len = 0;
-        }
-        if (!s->close_wanted && !s->local_eof && s->prefix_off == s->prefix_len)
-            rd_sock = s->sock;
-    }
+    if (s)
+        rtun_flush_slot_locked(s);
     rtun_unlock();
-    return rd_sock;
 }
 
-static void rtun_step_read(uint32_t handle, platform_socket_t rd_sock)
+static bool rtun_claim_reader(uint32_t handle, platform_socket_t *sock_out)
 {
-    if (rd_sock == PLATFORM_SOCKET_INVALID)
+    *sock_out = PLATFORM_SOCKET_INVALID;
+    bool claimed = false;
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s && s->opened && !s->connecting && !s->close_wanted &&
+        !s->local_eof && !s->reading && s->prefix_off == s->prefix_len &&
+        s->sock != PLATFORM_SOCKET_INVALID) {
+        s->reading = true;
+        *sock_out = s->sock;
+        claimed = true;
+    }
+    rtun_unlock();
+    return claimed;
+}
+
+static void rtun_release_reader(uint32_t handle, bool local_eof,
+                                bool close_wanted)
+{
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s) {
+        s->reading = false;
+        if (local_eof)
+            s->local_eof = true;
+        if (close_wanted)
+            s->close_wanted = true;
+    }
+    rtun_unlock();
+}
+
+static void rtun_step_read(uint32_t handle)
+{
+    platform_socket_t rd_sock = PLATFORM_SOCKET_INVALID;
+    if (!rtun_claim_reader(handle, &rd_sock))
         return;
-    size_t room = mesh_relay_tx_room(handle);
-    if (room == 0)
-        return;
+
+    bool local_eof = false;
+    bool close_wanted = false;
     uint8_t buf[RTUN_READ_CHUNK];
-    size_t want = room < sizeof(buf) ? room : sizeof(buf);
-    int n = platform_socket_receive_nonblocking(rd_sock, buf, want);
-    if (n > 0) {
-        if (!mesh_relay_send(handle, buf, (size_t)n)) {
-            rtun_lock();
-            struct rtun_slot *s = rtun_find_locked(handle);
-            if (s)
-                s->close_wanted = true;
-            rtun_unlock();
+    for (unsigned burst = 0; burst < RTUN_READ_BURST_MAX; burst++) {
+        size_t room = mesh_relay_tx_room(handle);
+        if (room == 0)
+            break;
+        size_t want = room < sizeof(buf) ? room : sizeof(buf);
+        int n = platform_socket_receive_nonblocking(rd_sock, buf, want);
+        if (n > 0) {
+            if (!mesh_relay_send(handle, buf, (size_t)n)) {
+                close_wanted = true;
+                break;
+            }
+            continue;
         }
-        return;
+        if (n == 0)
+            local_eof = true;
+        else if (!rtun_retry_later())
+            close_wanted = true;
+        break;
     }
-    if (n == 0 || !rtun_retry_later()) {
-        rtun_lock();
-        struct rtun_slot *s = rtun_find_locked(handle);
-        if (s) {
-            if (n == 0)
-                s->local_eof = true;
-            else
-                s->close_wanted = true;
-        }
-        rtun_unlock();
-    }
+    rtun_release_reader(handle, local_eof, close_wanted);
+}
+
+static void rtun_on_tx_ready(uint32_t handle, bool is_client, void *ctx)
+{
+    (void)is_client;
+    (void)ctx;
+    rtun_step_read(handle);
 }
 
 static void rtun_step_io(uint32_t handle)
 {
-    rtun_step_read(handle, rtun_step_flush(handle));
+    rtun_step_flush(handle);
+    rtun_step_read(handle);
 }
 
 static void rtun_try_reclaim(uint32_t handle)
@@ -473,7 +522,7 @@ static void rtun_try_reclaim(uint32_t handle)
     bool do_close = false;
     rtun_lock();
     struct rtun_slot *s = rtun_find_locked(handle);
-    if (s) {
+    if (s && !s->reading) {
         bool drained = s->prefix_off == s->prefix_len &&
                        s->pending_off == s->pending_len;
         bool eof_done = s->is_acceptor && s->local_eof && drained;
@@ -560,6 +609,7 @@ void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc)
     const struct mesh_relay_hooks hooks = {
         .on_deliver = rtun_on_deliver,
         .on_data = rtun_on_data,
+        .on_tx_ready = rtun_on_tx_ready,
         .on_close = rtun_on_close,
         .ctx = NULL,
     };
