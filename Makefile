@@ -330,7 +330,6 @@ ZCL_WINDOWS_STANDALONE_GOALS := print-node-c23-srcs windows-acceptance-fixtures 
 	windows-acceptance-compile $(addprefix \
 	$(ZCL_WINDOWS_ACCEPTANCE_DIR)/,$(addsuffix .exe,$(ZCL_WINDOWS_ACCEPTANCE_TESTS)))
 
-ZCL_WINDOWS_STANDALONE_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(ZCL_WINDOWS_STANDALONE_GOALS),$(MAKECMDGOALS))),,1),)
 ZCL_ANDROID_STANDALONE_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(ZCL_ANDROID_ACCEPTANCE_GOALS),$(MAKECMDGOALS))),,1),)
 
 # These wrappers only validate and recurse; child makes establish their own inputs.
@@ -353,7 +352,7 @@ ZCL_USE_CCACHE ?= 1
 # built here. This is a parse-time $(shell) because $(CC) is fixed before the
 # first recipe runs; see tools/dev/zcc_bootstrap.sh for why and what it costs.
 ifeq ($(ZCL_AGENT_VERIFY_WRAPPER_ONLY)$(ZCL_DOCTOR_ONLY),)
-ZCL_CCACHE_BIN := $(shell if [ "$(ZCL_USE_CCACHE)" != "0" ] && [ "$(ZCL_WINDOWS_STANDALONE_ONLY)" != "1" ] && [ "$(ZCL_ANDROID_STANDALONE_ONLY)" != "1" ]; then \
+ZCL_CCACHE_BIN := $(shell if [ "$(ZCL_USE_CCACHE)" != "0" ] && [ "$(MAKECMDGOALS)" != "print-node-c23-srcs" ] && [ "$(ZCL_ANDROID_STANDALONE_ONLY)" != "1" ]; then \
                               $(CURDIR)/tools/dev/zcc_bootstrap.sh 2>/dev/null \
                               || command -v sccache 2>/dev/null \
                               || command -v ccache 2>/dev/null; fi)
@@ -3300,29 +3299,58 @@ $(ZCL_WINDOWS_ACCEPTANCE_SQLITE): vendor/sqlite3.c
 		-DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_LOAD_EXTENSION \
 		-DSQLITE_THREADSAFE=1 -c vendor/sqlite3.c -o $(@D)/sqlite3.o
 	$(ZCL_WINDOWS_ACCEPTANCE_AR) rcs $@ $(@D)/sqlite3.o
-ZCL_WINDOWS_ACCEPTANCE_FLAGS := -std=c2x -O2 -Wall -Wextra -Werror \
-	-pedantic -static -D_POSIX_C_SOURCE=200809L $(ZCL_WINDOWS_API_FLOOR) \
+ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS := -std=c2x -O2 -Wall -Wextra -Werror \
+	-pedantic -D_POSIX_C_SOURCE=200809L $(ZCL_WINDOWS_API_FLOOR) \
 	-DWIN32_LEAN_AND_MEAN -D__USE_MINGW_ANSI_STDIO=1 \
 	$(APP_INCLUDES) $(REDUCER_INCLUDES) $(CONFIG_INCLUDES) $(LIB_INCLUDES) $(CORE_INCLUDES) \
 	$(PORTS_INCLUDES) $(DOMAIN_INCLUDES) $(APPLICATION_INCLUDES) \
 	$(ADAPTERS_INCLUDES) -Ivendor/include
+ZCL_WINDOWS_ACCEPTANCE_FLAGS := $(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS) -static
 ZCL_WINDOWS_ACCEPTANCE_BINS := $(addprefix \
 	$(ZCL_WINDOWS_ACCEPTANCE_DIR)/,$(addsuffix .exe,$(ZCL_WINDOWS_ACCEPTANCE_TESTS)))
 ZCL_WINDOWS_ACCEPTANCE_COUNT := $(words $(ZCL_WINDOWS_ACCEPTANCE_TESTS))
 
-define ZCL_WINDOWS_ACCEPTANCE_RULE
-$$(ZCL_WINDOWS_ACCEPTANCE_DIR)/$(1).exe: \
-	platform/modules/platform/tests/windows_acceptance.mk \
-	$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES) $$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS) \
-	$$(if $$(filter platform/modules/util/src/spawn_binary.c,$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES)),$$(SPAWN_BINARY_HEADERS))
+ZCL_WINDOWS_ACCEPTANCE_CATALOG := platform/modules/platform/tests/windows_acceptance.mk
+ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR = $(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/$(if \
+	$(strip $(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),$(1),default)
+ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS = $(addprefix $(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(1))/,\
+	$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES:.c=.o))
+ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(if $(strip $(ZCL_WINDOWS_ACCEPTANCE_$(test)_FLAGS)),,$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
+
+# Keep the depfile target in Make's path spelling for absolute MSYS2 paths.
+define ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE
+$(2): $(1)/%.o: %.c $(ZCL_WINDOWS_ACCEPTANCE_CATALOG) Makefile $(4)
 	@mkdir -p $$(@D)
-	$$(ZCL_WINDOWS_ACCEPTANCE_CC) $$(ZCL_WINDOWS_ACCEPTANCE_FLAGS) \
-		$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS) \
-		$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES) \
-		$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBS) -o $$@
+	$$(ZCL_CCACHE_BIN) $$(ZCL_WINDOWS_ACCEPTANCE_CC) $$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS) $(3) \
+		-MT$$@ -MMD -MP -MF $$(@:.o=.d) -c $$< -o $$@
+$(if $(filter $(1)/platform/modules/util/src/spawn_binary.o,$(2)),\
+	$(1)/platform/modules/util/src/spawn_binary.o: $$(SPAWN_BINARY_HEADERS))
+endef
+ifneq ($(ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS),)
+$(eval $(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,$(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/default,$(ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS)))
+endif
+
+# -municode also selects the MinGW startup code for the headless runner's wmain.
+define ZCL_WINDOWS_ACCEPTANCE_RULE
+$(if $(strip $(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),$(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,\
+	$(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(1)),$(sort $(2)),$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS),\
+	$(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS))),\
+	$(if $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)),\
+		$(sort $(2)): $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS))))
+$(ZCL_WINDOWS_ACCEPTANCE_DIR)/$(1).exe: $(2) \
+	$(ZCL_WINDOWS_ACCEPTANCE_CATALOG) $(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)
+	@mkdir -p $$(@D)
+	$$(ZCL_WINDOWS_ACCEPTANCE_CC) -static \
+		$(if $(filter -flto%,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),-O2 -Wall -Wextra -Werror) \
+		$(filter -flto% -municode,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)) \
+		$(2) $(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBS) -o $$@
 endef
 $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS), \
-	$(eval $(call ZCL_WINDOWS_ACCEPTANCE_RULE,$(test))))
+	$(eval $(call ZCL_WINDOWS_ACCEPTANCE_RULE,$(test),$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
+ZCL_WINDOWS_ACCEPTANCE_DEPS := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(patsubst %.o,%.d,$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
+-include $(wildcard $(ZCL_WINDOWS_ACCEPTANCE_DEPS))
 
 .PHONY: windows-acceptance-compile windows-acceptance-fixtures windows-acceptance windows-acceptance-wine
 windows-acceptance-compile: $(ZCL_WINDOWS_ACCEPTANCE_BINS)

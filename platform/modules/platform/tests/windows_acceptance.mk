@@ -455,10 +455,10 @@ ZCL_WINDOWS_ACCEPTANCE_devagent_worker_confine_SOURCES := \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/log_level.c
 ZCL_WINDOWS_ACCEPTANCE_devagent_worker_confine_FLAGS := \
-	-Itools -Icontexts/commons/packages/zutf8/include \
-	-Wl,--undefined=GetDefaultDataDir \
-	-Wl,--undefined=platform_state_root_existing
+	-Itools -Icontexts/commons/packages/zutf8/include
 ZCL_WINDOWS_ACCEPTANCE_devagent_worker_confine_LIBS := \
+	-Wl,--undefined=GetDefaultDataDir \
+	-Wl,--undefined=platform_state_root_existing \
 	-ladvapi32 -lpsapi -lshell32 -lole32 -luuid $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 ZCL_WINDOWS_ACCEPTANCE_dev_train_keep_SOURCES := \
