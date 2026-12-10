@@ -31,6 +31,8 @@
 #include "kernel/command_registry.h"
 #include "json/json.h"
 #include "dev_link_inputs.h"
+#include "platform/positioned_file.h"
+#include "platform/time_compat.h"
 
 #include <errno.h>
 #include <stddef.h>
@@ -1220,6 +1222,44 @@ static size_t cap_link_consumers(const char *source, struct zcl_command_reply *r
     return items && items->type == JSON_ARR ? items->num_children : 0;
 }
 
+#ifndef _WIN32
+static bool cap_link_snapshot(const char *rel,
+                              struct platform_positioned_file_snapshot *out)
+{
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    if (!platform_positioned_file_open_beneath(&file, LINK_FIX, rel))
+        return false;
+    bool ok = platform_positioned_file_snapshot(&file, out);
+    platform_positioned_file_close(&file);
+    return ok;
+}
+
+static bool cap_link_with_fresh_ctime(const char *rel, const char *alias_rel)
+{
+    struct platform_positioned_file_snapshot before, after;
+    if (!cap_link_snapshot(rel, &before))
+        return false;
+    char src[256], dst[256];
+    int n1 = snprintf(src, sizeof(src), "%s/%s", LINK_FIX, rel);
+    int n2 = snprintf(dst, sizeof(dst), "%s/%s", LINK_FIX, alias_rel);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(src) || n2 <= 0 ||
+        (size_t)n2 >= sizeof(dst))
+        return false;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        if (link(src, dst) != 0)
+            return false;
+        if (cap_link_snapshot(rel, &after) &&
+            (after.changed_seconds != before.changed_seconds ||
+             after.changed_nanoseconds != before.changed_nanoseconds))
+            return true;
+        (void)unlink(dst);
+        platform_sleep_ms(5); /* real-clock: wait for coarse kernel ctime tick */
+    }
+    return false;
+}
+#endif
+
 static int test_code_link_inputs(void)
 {
     int failures = 0;
@@ -1249,7 +1289,7 @@ static int test_code_link_inputs(void)
         zcl_command_reply_free(&reply);
         char why[256];
 #ifndef _WIN32
-        ASSERT(link(LINK_FIX "/build/dev", LINK_FIX "/build/dev-alias") == 0);
+        ASSERT(cap_link_with_fresh_ctime("build/dev", "build/dev-alias"));
         ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 0);
         zcl_command_reply_free(&reply);
         ASSERT(zcl_link_inputs_finalize(LINK_FIX, "build/dev.pending", why, sizeof(why)));
