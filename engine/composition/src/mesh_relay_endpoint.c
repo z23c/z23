@@ -452,20 +452,14 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
         return;
     }
 
-    size_t rem_tx = 0;
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
-    if (ep && ep->live)
-        rem_tx = ep->tx_len;
+    size_t rem_tx = ep && ep->live ? ep->tx_len : 0;
+    if (rem_tx > 0 && st->send_credit > 0)
+        relay_mark_need_tick_locked();
     relay_unlock();
 
-    if (rem_tx > 0 && st->send_credit == 0) {
-        mesh_stream_arm_credit_wake(st, 1u);
-    } else {
-        mesh_stream_arm_credit_wake(st, 0u);
-        if (rem_tx > 0)
-            mesh_stream_request_tick();
-    }
+    mesh_stream_arm_credit_wake(st, (rem_tx > 0 && st->send_credit == 0) ? 1u : 0u);
 }
 
 void relay_ep_on_close(struct mesh_stream *st, size_t idx, uint32_t gen,
@@ -609,8 +603,6 @@ bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len)
         ok = true;
     }
     relay_unlock();
-    if (ok)
-        mesh_stream_request_tick();
     return ok;
 }
 
@@ -641,8 +633,6 @@ bool mesh_relay_close(uint32_t handle)
         ok = true;
     }
     relay_unlock();
-    if (ok)
-        mesh_stream_request_tick();
     return ok;
 }
 

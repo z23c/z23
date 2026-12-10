@@ -46,6 +46,11 @@ enum mesh_stream_refusal relay_open_stream(
 void relay_mark_need_tick_locked(void);
 void relay_record_refused_locked(void);
 
+/* Handoff from stream callbacks to the readiness worker. Signaling takes
+ * the poll mutex. Dispatch runs outside both the relay and stream locks. */
+void mesh_tcp_poll_signal_relay_tick(void);
+bool mesh_relay_dispatch_tick(void);
+
 /* Endpoint lane callbacks and cleanup defined in mesh_relay_endpoint.c. */
 enum mesh_stream_refusal relay_ep_accept_deliver(struct mesh_stream *st,
                                                  const uint8_t *payload,

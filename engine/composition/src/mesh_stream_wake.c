@@ -60,6 +60,7 @@ bool mesh_stream_wake_on_credit_locked(struct mesh_stream *st)
     st->credit_wake_min = 0;
     st->credit_wake_armed_ns = clock_now_monotonic_ns();
     atomic_fetch_add(&g_credit_wakes, 1);
+    mesh_tunnel_credit_ready_locked(st);
     return true;
 }
 

@@ -11,6 +11,9 @@
  * Returns true iff the stream had an armed wake whose threshold is now met. */
 bool mesh_stream_wake_on_credit_locked(struct mesh_stream *st);
 
+/* Notify the tunnel socket worker on its stream service's credit edge. */
+void mesh_tunnel_credit_ready_locked(const struct mesh_stream *st);
+
 /* Record sender credit-arrival to next-send delay once a woken stream sends. */
 void mesh_stream_note_credit_send_locked(struct mesh_stream *st);
 

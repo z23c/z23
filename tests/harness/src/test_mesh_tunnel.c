@@ -14,6 +14,8 @@
 
 #include "config/boot_internal.h"
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
+#include "../../../engine/composition/src/mesh_relay_internal.h"
+#include "../../../engine/composition/src/mesh_tcp_poll.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tunnel.h"
 #include "config/runtime.h"
@@ -35,6 +37,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+bool mesh_tunnel_test_io_start(void);
+void mesh_tunnel_test_listener_event(short events);
 
 #define TUNNEL_TEST_WIRE_MAX 65536u
 /* A pairing window that brackets any clock this test could read. */
@@ -324,7 +329,9 @@ static bool tunnel_file_equals(const char *path, const char *expected,
 
 static bool tunnel_failed_open_refused(struct tunnel_test_wire *wire,
                                        uint16_t port, uint64_t stream_id,
-                                       platform_socket_t target, const char *token)
+                                       platform_socket_t target,
+                                       enum mesh_stream_refusal reason,
+                                       const char *token)
 {
     uint8_t payload[8], frame[TUNNEL_TEST_WIRE_MAX];
     size_t payload_len = tunnel_open_payload(port, payload);
@@ -345,7 +352,7 @@ static bool tunnel_failed_open_refused(struct tunnel_test_wire *wire,
         return false;
     return kind == MESH_STREAM_KIND_CLOSE &&
            answer[MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u] ==
-               MESH_STREAM_CLOSED_BY_SERVICE &&
+               reason &&
            memcmp(answer + TUNNEL_TEST_CLOSE_PAYLOAD, token,
                   strlen(token)) == 0 &&
            mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME) == 0 &&
@@ -427,7 +434,9 @@ static int tunnel_allow_transaction_case(struct tunnel_test_wire *wire,
         ASSERT_EQ(mesh_tunnel_allow(peer, port, "must not persist"),
                   MESH_TUNNEL_REFUSED_UNAVAILABLE);
         /* Production OPEN precedes every rollback list assertion. */
-        ASSERT(tunnel_failed_open_refused(wire, port, 4, target, "tunnel_target_not_allowed"));
+        ASSERT(tunnel_failed_open_refused(wire, port, 4, target,
+                                          MESH_STREAM_CLOSED_BY_SERVICE,
+                                          "tunnel_target_not_allowed"));
         ASSERT(tunnel_allow_snapshot_matches(&c, peer));
         ASSERT_EQ(mesh_tunnel_allow(peer, c.committed_port, "changed reason"),
                   MESH_TUNNEL_REFUSED_UNAVAILABLE);
@@ -672,6 +681,7 @@ static int tunnel_owner_capability_case(struct tunnel_test_wire *wire)
         ASSERT_EQ(mesh_tunnel_allow(row.pairing_id, c.port, "owner default"),
                   MESH_TUNNEL_OK);
         ASSERT(tunnel_failed_open_refused(wire, c.port, 20, c.target,
+                                          MESH_STREAM_CLOSED_BY_SERVICE,
                                           "tunnel_capability_not_granted"));
         ASSERT(mesh_tunnel_deny(row.pairing_id, c.port));
         ASSERT(db_mesh_pairing_revoke(&f->ndb, row.pairing_id, row.paired_at));
@@ -1425,6 +1435,7 @@ static int tunnel_peer_frame_case(struct tunnel_test_wire *wire)
         ASSERT_EQ(platform_socket_wait_readable(served, 0), 0);
 
         ASSERT(mesh_stream_frame(wire->mp, wire->b, frame, len, NULL));
+        mesh_tunnel_test_tick(TUNNEL_TEST_PAIRED_AT);
         char got = 0;
         ASSERT(tunnel_read_exact(served, &got, 1));
         ASSERT_EQ(got, 'p');
@@ -1627,6 +1638,263 @@ static int tunnel_open_ephemeral_rpc_case(const char *peer_b)
         free(tbl);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+static int tunnel_listener_fairness_case(struct tunnel_test_wire *wire,
+                                         const char *peer_b)
+{
+    int failures = 0;
+    uint64_t ids[2] = {0};
+    uint16_t ports[2] = {0};
+    platform_socket_t clients[MESH_TUNNEL_ACCEPTS_PER_TICK + 1];
+    for (size_t i = 0; i < sizeof(clients) / sizeof(clients[0]); i++)
+        clients[i] = PLATFORM_SOCKET_INVALID;
+    TEST("mesh tunnel: the first accept turn serves both ready listeners") {
+        mesh_stream_test_reset();
+        ASSERT_EQ(mesh_tunnel_listen(peer_b, 22, 0, &ids[0], &ports[0]),
+                  MESH_TUNNEL_OK);
+        ASSERT_EQ(mesh_tunnel_listen(peer_b, 22, 0, &ids[1], &ports[1]),
+                  MESH_TUNNEL_OK);
+        for (size_t i = 0; i < sizeof(clients) / sizeof(clients[0]); i++) {
+            clients[i] = tunnel_dial_local(ports[i == MESH_TUNNEL_ACCEPTS_PER_TICK]);
+            ASSERT(clients[i] != PLATFORM_SOCKET_INVALID);
+        }
+        mesh_tunnel_test_tick(TUNNEL_TEST_PAIRED_AT);
+        struct mesh_tunnel_row rows[2];
+        size_t total = 0;
+        ASSERT_EQ(mesh_tunnel_list(rows, 2, &total), (size_t)2);
+        ASSERT_EQ(rows[0].tunnel_id, ids[0]);
+        ASSERT_EQ(rows[1].tunnel_id, ids[1]);
+        ASSERT_EQ(rows[0].streams_total, (uint64_t)MESH_TUNNEL_ACCEPTS_PER_TICK - 1);
+        ASSERT_EQ(rows[1].streams_total, UINT64_C(1));
+        PASS();
+    }
+_test_next:
+    (void)mesh_tunnel_close(ids[0]);
+    (void)mesh_tunnel_close(ids[1]);
+    for (size_t i = 0; i < sizeof(clients) / sizeof(clients[0]); i++)
+        tunnel_drop(&clients[i]);
+    tunnel_beat(wire, 2);
+    mesh_stream_test_reset();
+    return failures;
+}
+
+static int tunnel_listener_terminal_case(const char *peer, short events)
+{
+    int failures = 0;
+    uint64_t id = 0;
+    uint16_t port = 0;
+    TEST("mesh tunnel: terminal poll event retires the listener") {
+        ASSERT_EQ(mesh_tunnel_listen(peer, 22, 0, &id, &port), MESH_TUNNEL_OK);
+        mesh_tunnel_test_listener_event(events);
+        size_t count = 0;
+        mesh_tunnel_list(NULL, 0, &count);
+        ASSERT_EQ(count, (size_t)0);
+        PASS();
+    }
+_test_next:
+    (void)mesh_tunnel_close(id);
+    return failures;
+}
+
+static int tunnel_relay_continuation_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    mesh_stream_test_reset();
+    mesh_relay_test_bind(mesh_stream_test_context());
+    mesh_relay_test_reset();
+    TEST("mesh relay: endpoint continuation is deferred until the stream visitor returns") {
+        uint32_t handle = 0;
+        ASSERT_EQ(mesh_relay_open_via(wire->f->resp_noise_pub,
+                                      wire->f->status_peer.noise_pub, &handle),
+                  MESH_STREAM_OK);
+        uint8_t payload[4u * MESH_RELAY_DATA_MAX + 1u] = {0};
+        ASSERT(mesh_relay_send(handle, payload, sizeof(payload)));
+        ASSERT(mesh_relay_dispatch_tick());
+        ASSERT(!mesh_relay_dispatch_tick());
+        mesh_stream_test_pump_tick();
+        ASSERT_EQ(mesh_relay_tx_room(handle), (size_t)MESH_RELAY_BUF_CAP - 1);
+        ASSERT(mesh_relay_dispatch_tick());
+        ASSERT(!mesh_relay_dispatch_tick());
+        mesh_stream_test_pump_tick();
+        ASSERT_EQ(mesh_relay_tx_room(handle), (size_t)MESH_RELAY_BUF_CAP);
+        ASSERT(!mesh_relay_dispatch_tick());
+        PASS();
+    }
+_test_next:
+    mesh_relay_test_bind(NULL);
+    uint8_t frame[TUNNEL_TEST_WIRE_MAX];
+    bool more;
+    do {
+        (void)tunnel_take(wire->a, wire->a_queue, wire->f->res_term, frame,
+                         sizeof(frame), &more);
+    } while (more);
+    return failures;
+}
+
+static bool tunnel_expect_record(struct noise_transport *transport,
+                                  platform_socket_t sock,
+                                  const uint8_t *expected, size_t expected_len)
+{
+    uint8_t record[SESSION_FRAME_MAX_WIRE];
+    const size_t head = SESSION_FRAME_LEN_BYTES;
+    if (!tunnel_read_exact(sock, (char *)record, head))
+        return false;
+    size_t len = (size_t)record[0] | ((size_t)record[1] << 8) |
+                 ((size_t)record[2] << 16);
+    if (len == 0 || len > sizeof(record) - head ||
+        !tunnel_read_exact(sock, (char *)record + head, len))
+        return false;
+    uint8_t *wire = NULL, *plain = NULL;
+    size_t wire_len = 0, plain_len = 0;
+    bool ok = noise_transport_feed(transport, record, head + len, &wire,
+                                    &wire_len, &plain, &plain_len) &&
+              wire_len == 0 && plain_len == MSG_HEADER_SIZE + expected_len &&
+              memcmp(plain + MSG_HEADER_SIZE, expected, expected_len) == 0;
+    free(wire);
+    free(plain);
+    return ok;
+}
+
+static bool tunnel_worker_exchange(struct tunnel_test_wire *wire,
+                                   platform_socket_t record_sock,
+                                   platform_socket_t served, uint64_t id)
+{
+    uint8_t frame[64], byte = 'a';
+    size_t len = mesh_stream_test_data_frame(id, &byte, 1, frame, sizeof(frame));
+    char got = 0;
+    if (!mesh_stream_frame(wire->mp, wire->b, frame, len, NULL) ||
+        !tunnel_read_exact(served, &got, 1) || got != 'a')
+        return false;
+    len = mesh_stream_test_window_frame(id, 1, frame, sizeof(frame));
+    struct noise_transport *transport = wire->f->term_peer.ini;
+    if (!tunnel_expect_record(transport, record_sock, frame, len) ||
+        platform_socket_send_nonblocking(served, "ab", 2) != 2)
+        return false;
+    len = mesh_stream_test_data_frame(id, &byte, 1, frame, sizeof(frame));
+    if (!tunnel_expect_record(transport, record_sock, frame, len))
+        return false;
+    uint64_t wakes = mesh_stream_test_credit_wakes();
+    len = mesh_stream_test_window_frame(id, 1, frame, sizeof(frame));
+    if (!mesh_stream_frame(wire->mp, wire->b, frame, len, NULL))
+        return false;
+    byte = 'b';
+    len = mesh_stream_test_data_frame(id, &byte, 1, frame, sizeof(frame));
+    return tunnel_expect_record(transport, record_sock, frame, len) &&
+           mesh_stream_test_credit_wakes() == wakes + 1;
+}
+
+static int tunnel_readiness_worker_case(struct tunnel_test_wire *wire,
+                                        const char *listen_peer)
+{
+    int failures = 0;
+    platform_socket_t target = PLATFORM_SOCKET_INVALID;
+    platform_socket_t served = PLATFORM_SOCKET_INVALID;
+    platform_socket_t records[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    uint16_t port = 0;
+    const char *peer = wire->f->term_peer.pairing.pairing_id;
+    struct boot_svc_ctx *svc = mesh_stream_test_context();
+    TEST("mesh tunnel: poll delivers TCP data and resumes reads on WINDOW credit") {
+        mesh_stream_test_reset();
+        target = tunnel_listen_local(&port, 0);
+        ASSERT(target != PLATFORM_SOCKET_INVALID);
+        ASSERT_EQ(mesh_tunnel_allow(peer, port, "readiness fixture"), MESH_TUNNEL_OK);
+        ASSERT(wire->b_queue->next == NULL);
+        ASSERT(platform_socket_pair(records));
+        ASSERT(platform_socket_set_nonblocking(records[0], true));
+        wire->b->socket = records[0];
+        wire->b->send_head = wire->b->send_tail = NULL;
+
+        ASSERT(mesh_tunnel_test_io_start());
+        uint64_t listener_id = 0;
+        uint16_t listener_port = 0;
+        ASSERT_EQ(mesh_tunnel_listen(listen_peer, 22, 0, &listener_id,
+                                     &listener_port), MESH_TUNNEL_OK);
+        uint8_t header[MESH_TUNNEL_OPEN_BYTES], frame[64];
+        const uint64_t id = 2;
+        size_t len = mesh_stream_test_open_frame(
+            id, 1, MESH_TUNNEL_SERVICE_NAME, header,
+            tunnel_open_payload(port, header), frame, sizeof(frame));
+        ASSERT(mesh_stream_frame(wire->mp, wire->b, frame, len, NULL));
+        served = tunnel_accept_local(target);
+        ASSERT(served != PLATFORM_SOCKET_INVALID);
+        ASSERT(tunnel_worker_exchange(wire, records[1], served, id));
+
+        mesh_tunnel_shutdown();
+        len = mesh_stream_test_close_frame(id, MESH_STREAM_ENDED_SHUTDOWN,
+                                           NULL, 0, frame, sizeof(frame));
+        ASSERT(tunnel_expect_record(wire->f->term_peer.ini, records[1], frame, len));
+        char tail;
+        ASSERT(platform_socket_wait_readable(served, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(served, &tail, 1), 0);
+        tunnel_drop(&served);
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        size_t listeners = 0;
+        mesh_tunnel_list(NULL, 0, &listeners);
+        ASSERT_EQ(listeners, (size_t)0);
+        ASSERT(mesh_tcp_poll_test_stopped());
+        ASSERT(mesh_tunnel_test_io_start());
+        mesh_tunnel_shutdown();
+        ASSERT(mesh_tcp_poll_test_stopped());
+        PASS();
+    }
+_test_next:
+    mesh_tunnel_shutdown();
+    wire->b->socket = ZCL_INVALID_SOCKET;
+    wire->b->send_head = wire->b->send_tail = wire->b_queue;
+    tunnel_drop(&records[0]);
+    tunnel_drop(&records[1]);
+    tunnel_drop(&served);
+    tunnel_drop(&target);
+    mesh_tunnel_test_bind(svc);
+    (void)mesh_tunnel_deny(peer, port);
+    return failures;
+}
+
+static int tunnel_stopped_case(struct tunnel_test_wire *wire,
+                               const char *listen_peer)
+{
+    int failures = 0;
+    struct boot_svc_ctx *svc = mesh_stream_test_context();
+    const char *peer = wire->f->term_peer.pairing.pairing_id;
+    uint16_t port = 0;
+    platform_socket_t target = PLATFORM_SOCKET_INVALID;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    TEST("mesh tunnel: listen, attach and inbound OPEN refuse after the readiness worker stops") {
+        mesh_stream_test_reset();
+        mesh_tunnel_test_bind(NULL);
+        mesh_tunnel_wire(svc);
+        ASSERT(mesh_tcp_poll_running());
+        ASSERT(mesh_tcp_poll_stop());
+        uint64_t listener_id = 0;
+        uint16_t listener_port = 0;
+        ASSERT_EQ(mesh_tunnel_listen(listen_peer, 22, 0, &listener_id,
+                                     &listener_port), MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        ASSERT(platform_socket_pair(pair));
+        uint64_t id = 1;
+        enum mesh_tunnel_refusal result = mesh_tunnel_attach_socket(
+            wire->f->resp_noise_pub, 22, pair[0], NULL, 0, &id);
+        if (result == MESH_TUNNEL_OK)
+            pair[0] = PLATFORM_SOCKET_INVALID;
+        ASSERT_EQ(result, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        ASSERT_EQ(id, 0u);
+        ASSERT_EQ(platform_socket_send_nonblocking(pair[0], "x", 1), 1);
+        target = tunnel_listen_local(&port, 0);
+        ASSERT(target != PLATFORM_SOCKET_INVALID);
+        ASSERT_EQ(mesh_tunnel_allow(peer, port, "stopped readiness fixture"),
+                  MESH_TUNNEL_OK);
+        ASSERT(tunnel_failed_open_refused(wire, port, 2, target,
+                                          MESH_STREAM_REFUSED_UNAVAILABLE, ""));
+        PASS();
+    }
+_test_next:
+    (void)mesh_tunnel_deny(peer, port);
+    mesh_tunnel_shutdown();
+    tunnel_drop(&target);
+    tunnel_drop(&pair[0]);
+    tunnel_drop(&pair[1]);
+    mesh_tunnel_test_bind(svc);
     return failures;
 }
 
@@ -1939,6 +2207,12 @@ int test_mesh_tunnel(void)
     failures += tunnel_missing_db_live_case(&wire, peer_b, &dbsvc);
     failures += tunnel_peer_frame_case(&wire);
     failures += tunnel_changed_pairing_key_case(&wire, peer_b);
+    failures += tunnel_listener_fairness_case(&wire, peer_b);
+    failures += tunnel_listener_terminal_case(peer_b, POLLERR);
+    failures += tunnel_listener_terminal_case(peer_b, POLLHUP | PLATFORM_SOCKET_POLL_READ);
+    failures += tunnel_relay_continuation_case(&wire);
+    failures += tunnel_readiness_worker_case(&wire, peer_b);
+    failures += tunnel_stopped_case(&wire, peer_b);
     failures += tunnel_record_boundary_case(&f);
     /* Both revocation cases permanently retire one fixture pairing. */
     failures += tunnel_revoke_live_case(&wire, peer_b);
