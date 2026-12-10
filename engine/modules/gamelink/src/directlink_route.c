@@ -85,9 +85,10 @@ static void clear_failure(struct directlink_route_candidate *candidate)
     candidate->cooldown_until_ms = 0;
 }
 
-void directlink_route_record_sample(struct directlink_route_tracker *tr,
-                                    enum directlink_transport t,
-                                    const struct directlink_route_sample *s)
+static void record_sample(struct directlink_route_tracker *tr,
+                          enum directlink_transport t,
+                          const struct directlink_route_sample *s,
+                          bool clear_backoff)
 {
     if (!tr || !tr->initialized || (unsigned)t >= DIRECTLINK_TRANSPORT_COUNT || !s)
         return;
@@ -97,9 +98,23 @@ void directlink_route_record_sample(struct directlink_route_tracker *tr,
     candidate->sample = *s;
     if (s->loss_pct_x100 > 10000)
         candidate->sample.reachable = false;
-    if (s->available && candidate->sample.reachable &&
+    if (clear_backoff && s->available && candidate->sample.reachable &&
         s->observed_at_ms >= candidate->cooldown_until_ms)
         clear_failure(candidate);
+}
+
+void directlink_route_record_sample(struct directlink_route_tracker *tr,
+                                    enum directlink_transport t,
+                                    const struct directlink_route_sample *s)
+{
+    record_sample(tr, t, s, true);
+}
+
+void directlink_route_refresh_sample(struct directlink_route_tracker *tr,
+                                     enum directlink_transport t,
+                                     const struct directlink_route_sample *s)
+{
+    record_sample(tr, t, s, false);
 }
 
 /* FNV-1a over explicit bytes keeps jitter stable across architectures.
@@ -204,6 +219,18 @@ static uint64_t score(const struct directlink_route_tracker *tr,
     return sat_add(s->rtt_us, UINT64_C(100) * s->loss_pct_x100);
 }
 
+static bool compare_scores(const struct directlink_route_tracker *tr,
+                           enum directlink_transport a,
+                           enum directlink_transport b)
+{
+    if (is_direct(a) && is_direct(b))
+        return true;
+    return tr->config.compare_transport_rtt &&
+           tr->candidates[a].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN &&
+           tr->candidates[b].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN &&
+           tr->candidates[a].sample.rtt_us != tr->candidates[b].sample.rtt_us;
+}
+
 static bool preferred(const struct directlink_route_tracker *tr,
                       enum directlink_transport candidate,
                       enum directlink_transport best)
@@ -213,8 +240,8 @@ static bool preferred(const struct directlink_route_tracker *tr,
     if (healthy(tr, candidate) != healthy(tr, best))
         return healthy(tr, candidate);
     /* Iteration order breaks ties and preserves the fallback ladder. */
-    return is_direct(candidate) && is_direct(best) &&
-        score(tr, candidate) < score(tr, best);
+    return compare_scores(tr, candidate, best) &&
+           score(tr, candidate) < score(tr, best);
 }
 
 static bool should_hold(const struct directlink_route_tracker *tr,
@@ -227,9 +254,7 @@ static bool should_hold(const struct directlink_route_tracker *tr,
     if (now - tr->selected_at_ms < tr->config.min_hold_ms)
         return true;
 
-    /* The latency margin applies within the direct tier. The hold window
-     * alone gates a return from fallback to a healthy higher-priority route. */
-    return is_direct(current) && is_direct(best) &&
+    return compare_scores(tr, current, best) &&
         (score(tr, best) >= score(tr, current) ||
          score(tr, current) - score(tr, best) < tr->config.switch_margin_us);
 }

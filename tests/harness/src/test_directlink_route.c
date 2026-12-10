@@ -119,6 +119,32 @@ static int route_hysteresis(void)
     return failures;
 }
 
+static int route_transport_rtt(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: compare measured transport RTT and ignore unknown RTT") {
+        struct directlink_route_config cfg;
+        directlink_route_config_default(&cfg);
+        cfg.compare_transport_rtt = true;
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, &cfg, paired.identity);
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        const enum directlink_transport onion = DIRECTLINK_TRANSPORT_ONION;
+        observe(&tr, tcp, 1, DIRECTLINK_ROUTE_RTT_UNKNOWN, 0, true);
+        observe(&tr, onion, 1, 30000, 0, true);
+        ASSERT_EQ(select_at(&tr, 1).selected, tcp);
+        observe(&tr, tcp, 2, 100000, 0, true);
+        ASSERT_EQ(select_at(&tr, 2).reason, DIRECTLINK_ROUTE_HYSTERESIS_HOLD);
+        ASSERT_EQ(select_at(&tr, 10001).selected, onion);
+        observe(&tr, onion, 20000, DIRECTLINK_ROUTE_RTT_UNKNOWN, 0, true);
+        observe(&tr, tcp, 20000, 100000, 0, true);
+        ASSERT_EQ(select_at(&tr, 20001).selected, tcp);
+        observe(&tr, onion, 30001, 0, 0, true);
+        ASSERT_EQ(select_at(&tr, 30001).selected, onion);
+    } TEST_END;
+    return failures;
+}
+
 static int route_backoff(void)
 {
     int failures = 0;
@@ -760,6 +786,7 @@ int test_directlink_route(void)
     failures += route_privacy();
     failures += route_ladder();
     failures += route_hysteresis();
+    failures += route_transport_rtt();
     failures += route_backoff();
     failures += route_channel();
     failures += route_network();

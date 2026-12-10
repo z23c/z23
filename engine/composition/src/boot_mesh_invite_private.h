@@ -25,6 +25,7 @@ struct boot_mesh_redial_status {
 struct boot_mesh_redial_status boot_mesh_redial_snapshot(void);
 void boot_mesh_redial_start(struct boot_svc_ctx *svc);
 void boot_mesh_redial_shutdown(void);
+bool boot_mesh_join_in_progress(void);
 
 void boot_mesh_invite_frame(struct msg_processor *mp, struct p2p_node *peer,
                             uint8_t kind, const uint8_t *wire, size_t size,

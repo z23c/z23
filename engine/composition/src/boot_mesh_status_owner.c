@@ -1,14 +1,16 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Fail-closed owner-key authorization and receipt identity for
- * mesh status, with no chain identity or held delegation requirement. */
+ * purpose: Fail-closed responder receipt identities and owner-key authorization
+ * for mesh status. */
 
 #include "config/boot_mesh_status.h"
+#include "config/runtime.h"
 #include "boot_mesh_status_internal.h"
 
 #include "base/bytes.h"
 #include "base/cleanse.h"
 #include "crypto/sha3.h"
 #include "models/mesh_pairing.h"
+#include "models/zid_identity.h"
 #include "net/noise_transport.h"
 #include "services/mesh_pairing_service.h"
 #include "util/log_macros.h"
@@ -204,4 +206,52 @@ bool boot_mesh_status_owner_receipt_accept(
     return boot_mesh_status_receipt_accept(
         receipt, request, session, expected_responder_master,
         receipt->responder_online_pubkey);
+}
+
+/* The responder's own receipt identity: the filed local delegation names the
+ * master (which must be ACTIVE in the local ZID projection) and the online
+ * key the receipt is signed with. Any inconsistency fails closed: the codec
+ * refuses to sign zeroed identity fields, so there is no honest receipt to
+ * emit and the request is dropped after logging. Shared with the mesh
+ * terminal lane (declared in the internal header) so fail-closed identity
+ * can never drift between the two lanes. */
+bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
+                                uint8_t master_out[32],
+                                uint8_t online_pub_out[32],
+                                uint8_t online_seed_out[32])
+{
+    char error[160];
+    struct vcs_zcode_dht_delegation local;
+    if (!vcs_zcode_dht_delegation_load(datadir, &local, error,
+                                       sizeof(error))) {
+        LOG_ERROR("net.mesh_status",
+                  "responder identity unavailable: no filed delegation (%s)",
+                  error);
+        return false;
+    }
+    struct zid_identity identity;
+    if (!ndb || !app_runtime_node_db_handle_open(ndb) ||
+        !db_zid_identity_find(ndb, local.doc.master_pubkey, &identity) ||
+        strcmp(identity.status, ZID_IDENTITY_STATUS_ACTIVE) != 0) {
+        LOG_ERROR("net.mesh_status",
+                  "responder identity unavailable: delegation master is not "
+                  "ACTIVE in the local ZID projection");
+        return false;
+    }
+    if (!vcs_zcode_dht_online_key_load(datadir, online_seed_out,
+                                      online_pub_out, error,
+                                      sizeof(error))) {
+        LOG_ERROR("net.mesh_status",
+                  "responder identity unavailable: online key (%s)", error);
+        return false;
+    }
+    if (memcmp(online_pub_out, local.online_pubkey, 32) != 0) {
+        LOG_ERROR("net.mesh_status",
+                  "responder identity inconsistent: online key differs from "
+                  "the filed delegation");
+        memory_cleanse(online_seed_out, 32);
+        return false;
+    }
+    memcpy(master_out, local.doc.master_pubkey, 32);
+    return true;
 }

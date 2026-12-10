@@ -21,6 +21,31 @@ struct boot_svc_ctx;
 #define MESH_PING_REQ_BYTES 16u
 #define MESH_PING_RESP_BYTES 44u
 #define MESH_PING_DEFAULT_TIMEOUT_MS 5000u
+#define MESH_PING_OBSERVATION_MAX_AGE_MS UINT64_C(60000)
+
+enum mesh_ping_transport {
+    MESH_PING_TRANSPORT_UNKNOWN,
+    MESH_PING_TRANSPORT_DIRECT_TCP,
+    MESH_PING_TRANSPORT_ONION,
+    MESH_PING_TRANSPORT_RELAY,
+    MESH_PING_TRANSPORT_COUNT
+};
+
+struct mesh_ping_observation {
+    uint64_t observed_mono_ms;
+    uint64_t rtt_us;
+    uint64_t rtt_ms;
+    enum mesh_ping_transport transport;
+    uint64_t connection_serial; /* zero for relay */
+    uint64_t connection_generation;
+};
+
+/* Returns a fresh observation for one transport, using the local monotonic
+ * clock in milliseconds. On false, out is unchanged. Zero RTT is valid. */
+bool mesh_ping_last_observation(const uint8_t peer_static[32],
+                               enum mesh_ping_transport transport,
+                               uint64_t now_mono_ms,
+                               struct mesh_ping_observation *out);
 
 struct mesh_ping_result {
     bool ok;
@@ -55,6 +80,10 @@ uint64_t mesh_ping_handled_total(void);
 #ifdef ZCL_TESTING
 void mesh_ping_test_bind(struct boot_svc_ctx *svc);
 void mesh_ping_test_reset(void);
+void mesh_ping_test_time_us(int64_t monotonic_us);
+void mesh_ping_test_observe(const struct noise_transport_snapshot *session,
+                            enum mesh_ping_transport transport,
+                            int64_t observed_us, int64_t rtt_us);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_PING_H */

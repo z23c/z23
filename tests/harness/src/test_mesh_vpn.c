@@ -9,6 +9,7 @@
  */
 
 #include "test/test_core.h"
+#include "../../../engine/composition/src/boot_mesh_status_internal.h"
 
 #include "base/safe_alloc.h"
 #include "config/boot_internal.h"
@@ -39,6 +40,7 @@
 #include "platform/time_compat.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/file_io.h"
+#include "services/p2p_node_noise.h"
 #include "util/sync.h"
 #include "util/thread_registry.h"
 #include "util/util.h"
@@ -62,6 +64,25 @@
 
 #define VPN_TEST_PAIRED_AT INT64_C(1)
 #define VPN_TEST_EXPIRES INT64_C(4102444800)
+
+static bool vpn_pair_responder(struct mesh_term_fixture *f, char pairing_id[65])
+{
+    struct db_mesh_pairing row = {
+        .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+        .delegation_sequence = 1,
+        .paired_at = VPN_TEST_PAIRED_AT,
+        .expires_at = VPN_TEST_EXPIRES,
+    };
+    memcpy(row.network_genesis, f->genesis, 32);
+    memcpy(row.peer_master_pubkey, f->resp_master_pub, 32);
+    memcpy(row.peer_noise_pubkey, f->resp_noise_pub, 32);
+    if (!mesh_pairing_id_derive(row.network_genesis, row.peer_master_pubkey,
+                                row.peer_noise_pubkey, row.pairing_id) ||
+        !db_mesh_pairing_insert(&f->ndb, &row))
+        return false;
+    memcpy(pairing_id, row.pairing_id, sizeof(row.pairing_id));
+    return true;
+}
 
 int mesh_vpn_socks5_cases(void);
 
@@ -224,6 +245,8 @@ static int run_stream_vpn_tests(void)
     TEST("mesh vpn stream: ping round-trip, ip forwarding, spoof drop, tun "
          "fallback") {
         ASSERT(mesh_term_fixture_open(&f, dir));
+        char responder_pairing_id[65];
+        ASSERT(vpn_pair_responder(&f, responder_pairing_id));
         ASSERT(mesh_term_pair_row(
             &f, &f.term_peer,
             MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
@@ -268,6 +291,10 @@ static int run_stream_vpn_tests(void)
         /* 1. Loopback "ping" stream round-trip. */
         uint32_t token = 0;
         enum mesh_stream_refusal refusal = MESH_STREAM_OK;
+        struct mesh_ping_observation observation;
+        mesh_ping_test_time_us(1000000);
+        ASSERT(!mesh_ping_last_observation(f.resp_noise_pub,
+            MESH_PING_TRANSPORT_DIRECT_TCP, 1000, &observation));
         ASSERT(mesh_ping_start(f.resp_noise_pub, &token, &refusal));
         ASSERT_EQ(mesh_loop_pump(a, a_queue, f.res_term, &mp, b), (size_t)1);
         ASSERT(mesh_loop_pump(b, b_queue, f.term_peer.ini, &mp, a) >= 1u);
@@ -275,6 +302,16 @@ static int run_stream_vpn_tests(void)
         ASSERT(mesh_ping_take_result(token, &ping));
         ASSERT(ping.ok);
         ASSERT(ping.rtt_us >= 0);
+        ASSERT(mesh_ping_last_observation(f.resp_noise_pub,
+            MESH_PING_TRANSPORT_DIRECT_TCP, 1000, &observation));
+        ASSERT_EQ(observation.rtt_ms, UINT64_C(0));
+        ASSERT_EQ(observation.observed_mono_ms, UINT64_C(1000));
+        ASSERT(!mesh_ping_last_observation(f.resp_noise_pub,
+            MESH_PING_TRANSPORT_ONION, 1000, &observation));
+        ASSERT(!mesh_ping_last_observation(f.resp_noise_pub,
+            MESH_PING_TRANSPORT_DIRECT_TCP,
+            1001 + MESH_PING_OBSERVATION_MAX_AGE_MS, &observation));
+        mesh_ping_test_time_us(0);
         ASSERT(ping.responder_unix_ms > 0);
         struct mesh_overlay_ip expected_resp;
         ASSERT(mesh_overlay_derive_ip(f.resp_noise_pub, &expected_resp));
@@ -361,6 +398,7 @@ static int run_stream_vpn_tests(void)
         mesh_term_fixture_close(&f);
         PASS();
     } _test_next:;
+    mesh_ping_test_time_us(0);
     return failures;
 }
 
@@ -884,6 +922,8 @@ static int run_vpn_privacy_transport_tests(void)
     TEST("mesh vpn privacy: loopback onion ingress is tor, onlynet=onion blocks stale clearnet") {
         ASSERT(mesh_term_fixture_open(&f, dir));
         fixture_open = true;
+        char responder_pairing_id[65];
+        ASSERT(vpn_pair_responder(&f, responder_pairing_id));
         ASSERT(mesh_term_pair_row(
             &f, &f.term_peer,
             MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
@@ -977,7 +1017,7 @@ static int run_vpn_privacy_transport_tests(void)
         uint32_t token = 0;
         enum mesh_stream_refusal refusal = MESH_STREAM_OK;
         ASSERT(!mesh_ping_start(f.resp_noise_pub, &token, &refusal));
-        ASSERT_EQ(refusal, MESH_STREAM_REFUSED_PEER_NOT_CONNECTED);
+        ASSERT_EQ(refusal, MESH_STREAM_REFUSED_UNAVAILABLE);
         ASSERT_EQ(mesh_tun_send_packet(pkt_v4, pkt_len, &tbl),
                   MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED);
         PASS();
@@ -1011,6 +1051,199 @@ static int run_vpn_privacy_transport_tests(void)
     if (fixture_open)
         mesh_term_fixture_close(&f);
     test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int run_scored_session_capability_test(struct net_manager *nm,
+                                               const uint8_t target[32])
+{
+    int failures = 0;
+    TEST_CASE("mesh session selection: stricter capability refusal leaves scoring untouched") {
+        struct noise_transport_snapshot selected;
+        uint64_t serial, generation;
+        uint64_t rtt_us;
+        ASSERT(boot_mesh_select_tor_session(nm, target, &selected));
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_TUNNEL,
+                                           &selected, NULL, false),
+                  BOOT_MESH_SESSION_ADMISSION_REFUSED);
+        boot_mesh_session_test_direct(target, &serial, &generation, &rtt_us);
+        ASSERT_EQ(serial, 0);
+    } TEST_END;
+    return failures;
+}
+
+static int run_scored_session_privacy_test(struct net_manager *nm,
+    struct p2p_node *tcp, struct p2p_node *onion, struct mesh_term_fixture *f,
+    char pairing_id[65])
+{
+    int failures = 0;
+    TEST_CASE("mesh session selection: onion-only and live pairing admission precede scoring") {
+        netbase_set_onlynet_onion(true);
+        struct noise_transport_snapshot selected, onion_session;
+        bool direct = true;
+        const uint8_t *target = f->resp_noise_pub;
+        ASSERT(p2p_node_noise_snapshot(onion, &onion_session));
+        ASSERT(!boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(!boot_mesh_select_tor_session(nm, target, &selected));
+        ASSERT(vpn_pair_responder(f, pairing_id));
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(!direct);
+        ASSERT_EQ(selected.connection_serial, onion_session.connection_serial);
+        ASSERT(memcmp(selected.transcript_hash, onion_session.transcript_hash, 32) == 0);
+        size_t tcp_before = tcp->send_size;
+        size_t onion_before = onion->send_size;
+        uint32_t token = 0;
+        enum mesh_stream_refusal refusal = MESH_STREAM_OK;
+        ASSERT(mesh_ping_start(target, &token, &refusal));
+        ASSERT_EQ(tcp->send_size, tcp_before);
+        ASSERT(onion->send_size > onion_before);
+        mesh_ping_cancel(token);
+        atomic_store(&onion->disconnect, true);
+        ASSERT(!boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &selected, &direct, false),
+                  BOOT_MESH_SESSION_UNAVAILABLE_ONION_ONLY);
+        ASSERT(!mesh_ping_start(target, &token, &refusal));
+        ASSERT_EQ(refusal, MESH_STREAM_REFUSED_UNAVAILABLE);
+        ASSERT_EQ(token, 0);
+        ASSERT_EQ(tcp->send_size, tcp_before);
+    } TEST_END;
+    atomic_store(&onion->disconnect, false);
+    netbase_set_onlynet_onion(false);
+    return failures;
+}
+
+static bool capture_ping_binding(struct mesh_stream *st, void *ctx)
+{
+    if (!st->local_initiator || st->ended)
+        return true;
+    struct noise_transport_snapshot *out = ctx;
+    out->established = true;
+    out->connection_generation = st->connection_generation;
+    memcpy(out->transcript_hash, st->transcript_hash, 32);
+    return false;
+}
+
+static int run_scored_session_recovery_test(struct net_manager *nm,
+    const uint8_t target[32], struct p2p_node *onion)
+{
+    int failures = 0;
+    TEST_CASE("mesh session selection: direct-open backoff, hold, and immutable ping binding") {
+        struct noise_transport_snapshot selected, binding = {0}, after = {0};
+        bool direct = true;
+        mesh_stream_visit(MESH_PING_SERVICE_NAME, capture_ping_binding, &binding);
+        ASSERT(binding.established);
+        boot_mesh_session_test_time(1005);
+        atomic_store(&onion->disconnect, true);
+        enum boot_mesh_session_result can_open =
+            boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                     &selected, &direct, false);
+        bool can_lookup = boot_mesh_select_preferred_session(nm, target, &selected, &direct);
+        atomic_store(&onion->disconnect, false);
+        ASSERT_EQ(can_open, BOOT_MESH_SESSION_UNAVAILABLE);
+        ASSERT(can_lookup && direct);
+        boot_mesh_session_test_time(1010);
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(!direct);
+        ASSERT(memcmp(binding.transcript_hash, selected.transcript_hash, 32) == 0);
+        boot_mesh_session_test_time(2000);
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(!direct);
+        boot_mesh_session_test_time(11009);
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(!direct);
+        boot_mesh_session_test_time(11010);
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT(direct);
+        ASSERT(memcmp(binding.transcript_hash, selected.transcript_hash, 32) != 0);
+        mesh_stream_visit(MESH_PING_SERVICE_NAME, capture_ping_binding, &after);
+        ASSERT(after.established);
+        ASSERT_EQ(after.connection_generation, binding.connection_generation);
+        ASSERT(memcmp(after.transcript_hash, binding.transcript_hash, 32) == 0);
+    } TEST_END;
+    return failures;
+}
+
+static int run_scored_session_rtt_test(struct net_manager *nm, const uint8_t target[32])
+{
+    int failures = 0;
+    TEST_CASE("mesh session selection: fresh bound RTT changes the next transport") {
+        struct noise_transport_snapshot tcp, onion, selected;
+        bool direct = false;
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &tcp, &direct, false), BOOT_MESH_SESSION_OK);
+        ASSERT(direct);
+        ASSERT(boot_mesh_select_tor_session(nm, target, &onion));
+        struct noise_transport_snapshot earlier_tcp = tcp;
+        earlier_tcp.connection_generation++;
+        mesh_ping_test_observe(&earlier_tcp, MESH_PING_TRANSPORT_DIRECT_TCP,
+                               21010000, 100000);
+        mesh_ping_test_observe(&onion, MESH_PING_TRANSPORT_ONION, 21010000, 20000);
+        boot_mesh_session_test_time(21010);
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
+        ASSERT(direct);
+        mesh_ping_test_observe(&tcp, MESH_PING_TRANSPORT_DIRECT_TCP, 21011000, 100000);
+        boot_mesh_session_test_time(21011);
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
+        ASSERT(!direct);
+        ASSERT_EQ(selected.connection_serial, onion.connection_serial);
+
+        /* Once the metrics expire, transport precedence chooses TCP again. */
+        boot_mesh_session_test_time(81012);
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
+        ASSERT(direct);
+    } TEST_END;
+    return failures;
+}
+
+static int run_scored_session_stale_snapshot_test(struct net_manager *nm,
+    struct p2p_node *tcp, struct p2p_node *onion, const uint8_t target[32])
+{
+    int failures = 0;
+    struct noise_transport *original_tcp = tcp->transport;
+    boot_mesh_session_test_time(0);
+    TEST_CASE("mesh session selection: a same-ms older capture routes and preserves the newer sample") {
+        struct noise_transport_snapshot tcp_session, onion_session, selected;
+        ASSERT(p2p_node_noise_snapshot(tcp, &tcp_session));
+        ASSERT(p2p_node_noise_snapshot(onion, &onion_session));
+        ASSERT(tcp_session.connection_serial != onion_session.connection_serial);
+        ASSERT(tcp_session.connection_generation != onion_session.connection_generation);
+        const bool tcp_is_older = tcp_session.connection_serial < onion_session.connection_serial;
+        const struct noise_transport_snapshot *older = tcp_is_older ? &tcp_session : &onion_session;
+        const struct noise_transport_snapshot *newer = tcp_is_older ? &onion_session : &tcp_session;
+        boot_mesh_session_test_time(82000);
+        uint64_t older_capture = boot_mesh_session_test_capture_order();
+        uint64_t newer_capture = boot_mesh_session_test_capture_order();
+        mesh_ping_test_observe(newer, MESH_PING_TRANSPORT_DIRECT_TCP, 82000000, 20000);
+        ASSERT_EQ(boot_mesh_session_test_select(newer, newer_capture, &selected),
+                  BOOT_MESH_SESSION_OK);
+        mesh_ping_test_observe(older, MESH_PING_TRANSPORT_DIRECT_TCP, 82000000, 10000);
+        ASSERT_EQ(boot_mesh_session_test_select(older, older_capture, &selected),
+                  BOOT_MESH_SESSION_OK);
+        ASSERT(selected.established);
+        ASSERT_EQ(selected.connection_serial, older->connection_serial);
+        ASSERT_EQ(selected.connection_generation, older->connection_generation);
+        uint64_t serial, generation;
+        uint64_t rtt_us;
+        boot_mesh_session_test_direct(target, &serial, &generation, &rtt_us);
+        ASSERT_EQ(serial, newer->connection_serial);
+        ASSERT_EQ(generation, newer->connection_generation);
+        ASSERT_EQ(rtt_us, 20000);
+
+        /* Make the older Noise connection the live direct candidate. */
+        if (!tcp_is_older)
+            tcp->transport = onion->transport;
+        bool direct;
+        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
+        ASSERT(direct);
+        ASSERT_EQ(selected.connection_serial, older->connection_serial);
+    } TEST_END;
+    tcp->transport = original_tcp;
+    boot_mesh_session_test_time(0);
     return failures;
 }
 
@@ -1090,17 +1323,28 @@ static int run_vpn_direct_drop_tor_failover_tests(void)
         mesh_vpn_wire(&svc);
         net_set_onion_ingress_port(18033);
 
+        char responder_pairing_id[65];
+        failures += run_scored_session_privacy_test(&nm, a, b, &f, responder_pairing_id);
+        failures += run_scored_session_capability_test(&nm, f.resp_noise_pub);
+        mesh_stream_test_reset();
+        boot_mesh_session_test_time(0);
+        boot_mesh_session_test_time(1000);
         /* 1. Direct link hits send ceiling -> ping retries once bound to Tor
          *    and succeeds over `b` without touching `a`. */
         size_t hard_cap = net_send_peer_bytes_hard_cap();
         a->send_size = hard_cap;
+        size_t b_open_before = b->send_size;
         uint32_t token = 0;
         enum mesh_stream_refusal refusal = MESH_STREAM_OK;
         ASSERT(mesh_ping_start(f.resp_noise_pub, &token, &refusal));
         ASSERT(token != 0);
         ASSERT_EQ(refusal, MESH_STREAM_OK);
-        ASSERT(b->send_size > 0);
+        ASSERT(b->send_size > b_open_before);
         mesh_ping_cancel(token);
+        atomic_store(&a->disconnect, false);
+        failures += run_scored_session_recovery_test(&nm, f.resp_noise_pub, b);
+        failures += run_scored_session_rtt_test(&nm, f.resp_noise_pub);
+        failures += run_scored_session_stale_snapshot_test(&nm, a, b, f.resp_noise_pub);
 
         /* 2. Same direct-drop recovery on the "ip" overlay stream opener. */
         mesh_stream_test_reset();
@@ -1139,9 +1383,25 @@ static int run_vpn_direct_drop_tor_failover_tests(void)
         ASSERT(!mesh_ping_start(f.resp_noise_pub, &token, &refusal));
         ASSERT_EQ(refusal, MESH_STREAM_REFUSED_UNAVAILABLE);
         ASSERT_EQ(b->send_size, b_before);
+        b->addr = loop_addr;
+        b->inbound = true;
+        b->accepted_local_port = 18033;
+        net_set_onion_ingress_port(18033);
+        netbase_set_onlynet_onion(true);
+        ASSERT(db_mesh_pairing_revoke(&f.ndb, responder_pairing_id, 2));
+        struct noise_transport_snapshot revoked_session;
+        ASSERT(!boot_mesh_select_preferred_session(&nm, f.resp_noise_pub,
+                                                    &revoked_session, NULL));
+        ASSERT(!boot_mesh_select_tor_session(&nm, f.resp_noise_pub, &revoked_session));
+        b_before = b->send_size;
+        ASSERT(!mesh_ping_start(f.resp_noise_pub, &token, &refusal));
+        ASSERT_EQ(refusal, MESH_STREAM_REFUSED_PEER_UNPAIRED);
+        ASSERT_EQ(b->send_size, b_before);
         PASS();
     } _test_next:;
 
+    boot_mesh_session_test_time(0);
+    netbase_set_onlynet_onion(false);
     net_set_onion_ingress_port(0);
     mesh_vpn_shutdown();
     mesh_tun_test_reset();

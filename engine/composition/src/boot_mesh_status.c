@@ -26,7 +26,6 @@
 #include "mind.h"
 #include "models/mesh_machine_observation.h"
 #include "models/mesh_pairing.h"
-#include "models/zid_identity.h"
 #include "net/net.h"
 #include "net/netbase.h"
 #include "net/noise_transport.h"
@@ -558,46 +557,12 @@ struct p2p_node *boot_mesh_find_transport_peer(
     return mesh_find_session(nm, &want, session_out);
 }
 
-bool boot_mesh_select_tor_session(
-    struct net_manager *nm, const uint8_t peer_noise[32],
-    struct noise_transport_snapshot *session_out)
+bool boot_mesh_new_session_admitted(const uint8_t peer_noise[32], uint64_t required_cap)
 {
-    if (!nm || !peer_noise || !session_out)
-        return false;
-    struct p2p_node *chosen =
-        boot_mesh_find_transport_peer(nm, peer_noise, false, session_out);
-    if (!chosen)
-        return false;
-    p2p_node_release(chosen);
-    return true;
-}
-
-bool boot_mesh_select_preferred_session(
-    struct net_manager *nm, const uint8_t peer_noise[32],
-    struct noise_transport_snapshot *session_out, bool *direct_out)
-{
-    if (direct_out)
-        *direct_out = false;
-    if (!nm || !peer_noise || !session_out)
-        return false;
-    struct p2p_node *chosen = NULL;
-    bool direct = false;
-    if (netbase_onlynet_onion()) {
-        chosen = boot_mesh_find_transport_peer(nm, peer_noise, false, session_out);
-    } else {
-        chosen = boot_mesh_find_transport_peer(nm, peer_noise, true, session_out);
-        if (chosen) {
-            direct = true;
-        } else {
-            chosen = boot_mesh_find_session_peer(nm, peer_noise, session_out);
-        }
-    }
-    if (!chosen)
-        return false;
-    p2p_node_release(chosen);
-    if (direct_out)
-        *direct_out = direct;
-    return true;
+    /* The model validates the live row with mesh_pairing_allows(). */
+    return !boot_mesh_join_in_progress() &&
+           db_mesh_pairing_noise_allows(app_runtime_node_db(), peer_noise,
+               (int64_t)platform_time_wall_time_t(), required_cap);
 }
 
 /* The one session a caller is bound to: the ready node whose established
@@ -783,54 +748,6 @@ static void mesh_collect_delegation(struct vcs_zcode_dht_service *service,
     collect->matched_count = vcs_zcode_dht_service_delegations_for_noise(
         service, collect->remote_static, collect->matched,
         sizeof(collect->matched) / sizeof(collect->matched[0]));
-}
-
-/* The responder's own receipt identity: the filed local delegation names the
- * master (which must be ACTIVE in the local ZID projection) and the online
- * key the receipt is signed with. Any inconsistency fails closed: the codec
- * refuses to sign zeroed identity fields, so there is no honest receipt to
- * emit and the request is dropped after logging. Shared with the mesh
- * terminal lane (declared in the internal header) so fail-closed identity
- * can never drift between the two lanes. */
-bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
-                                uint8_t master_out[32],
-                                uint8_t online_pub_out[32],
-                                uint8_t online_seed_out[32])
-{
-    char error[160];
-    struct vcs_zcode_dht_delegation local;
-    if (!vcs_zcode_dht_delegation_load(datadir, &local, error,
-                                       sizeof(error))) {
-        LOG_ERROR("net.mesh_status",
-                  "responder identity unavailable: no filed delegation (%s)",
-                  error);
-        return false;
-    }
-    struct zid_identity identity;
-    if (!ndb || !app_runtime_node_db_handle_open(ndb) ||
-        !db_zid_identity_find(ndb, local.doc.master_pubkey, &identity) ||
-        strcmp(identity.status, ZID_IDENTITY_STATUS_ACTIVE) != 0) {
-        LOG_ERROR("net.mesh_status",
-                  "responder identity unavailable: delegation master is not "
-                  "ACTIVE in the local ZID projection");
-        return false;
-    }
-    if (!vcs_zcode_dht_online_key_load(datadir, online_seed_out,
-                                      online_pub_out, error,
-                                      sizeof(error))) {
-        LOG_ERROR("net.mesh_status",
-                  "responder identity unavailable: online key (%s)", error);
-        return false;
-    }
-    if (memcmp(online_pub_out, local.online_pubkey, 32) != 0) {
-        LOG_ERROR("net.mesh_status",
-                  "responder identity inconsistent: online key differs from "
-                  "the filed delegation");
-        memory_cleanse(online_seed_out, 32);
-        return false;
-    }
-    memcpy(master_out, local.doc.master_pubkey, 32);
-    return true;
 }
 
 /* ── Shared peer-delegation lookup (both requester lanes) ────────────── */
@@ -1312,6 +1229,7 @@ void boot_mesh_status_wire(struct boot_svc_ctx *svc)
         g_mesh_generation++;
     memset(g_pending, 0, sizeof(g_pending));
     memset(g_seen_requests, 0, sizeof(g_seen_requests));
+    boot_mesh_session_routes_reset();
     zcl_mutex_unlock(&g_mesh_lock);
     boot_mesh_status_refresh_start(svc);
     boot_mesh_redial_start(svc);
@@ -1329,6 +1247,7 @@ void boot_mesh_status_shutdown(void)
         g_mesh_generation++;
     memset(g_pending, 0, sizeof(g_pending));
     memset(g_seen_requests, 0, sizeof(g_seen_requests));
+    boot_mesh_session_routes_reset();
     zcl_mutex_unlock(&g_mesh_lock);
 }
 

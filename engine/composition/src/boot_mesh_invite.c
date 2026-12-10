@@ -64,7 +64,12 @@ struct invite_exchange {
 
 /* One local owner operation at a time. The short lock covers memory copies
  * only. The network callback and RPC never wait with it held. */
-static atomic_flag join_busy = ATOMIC_FLAG_INIT;
+static _Atomic bool join_busy;
+
+bool boot_mesh_join_in_progress(void)
+{
+    return atomic_load_explicit(&join_busy, memory_order_acquire);
+}
 static atomic_flag exchange_lock = ATOMIC_FLAG_INIT;
 static struct invite_exchange exchange;
 
@@ -731,7 +736,7 @@ static bool invite_join(struct boot_svc_ctx *svc, const struct json_value *param
     const char *name = "";
     if (!join_opt_str(in, "name", &name))
         return invite_refuse(out, "INVALID_NAME", "name must be a string MagicDNS label.");
-    if (atomic_flag_test_and_set_explicit(&join_busy, memory_order_acquire))
+    if (atomic_exchange_explicit(&join_busy, true, memory_order_acquire))
         return invite_refuse(out, "JOIN_BUSY", "A pairing join is already in progress.");
     struct invite_token token = {0};
     if (token_decode(text, &token)) {
@@ -741,7 +746,7 @@ static bool invite_join(struct boot_svc_ctx *svc, const struct json_value *param
         invite_refuse(out, "INVALID_TOKEN", "Supply a complete z23pair1 invite token.");
     }
     memory_cleanse(token.secret, sizeof(token.secret));
-    atomic_flag_clear_explicit(&join_busy, memory_order_release);
+    atomic_store_explicit(&join_busy, false, memory_order_release);
     return true;
 }
 

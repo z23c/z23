@@ -14,6 +14,7 @@
 #define ZCL_CONFIG_BOOT_MESH_STATUS_INTERNAL_H
 
 #include "config/boot_mesh_status.h"
+#include "config/mesh_stream.h"
 #include "models/mesh_pairing.h"
 #include "plugin/plugin_store.h"
 #include "session/mesh_status_proto.h"
@@ -87,19 +88,61 @@ bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
 struct p2p_node *boot_mesh_find_transport_peer(
     struct net_manager *nm, const uint8_t peer_noise[32], bool direct,
     struct noise_transport_snapshot *session_out);
-/* Select the preferred established Noise session under active transport policy:
- * under -onlynet=onion, returns true only for a Tor session (including inbound
- * onion ingress); otherwise prefers direct Noise/TCP before Tor/any session.
+/* Shared outbound admission for paired mesh services. */
+bool boot_mesh_new_session_admitted(const uint8_t peer_noise[32], uint64_t required_cap);
+enum boot_mesh_session_result {
+    BOOT_MESH_SESSION_OK,
+    BOOT_MESH_SESSION_ADMISSION_REFUSED,
+    BOOT_MESH_SESSION_UNAVAILABLE_ONION_ONLY,
+    BOOT_MESH_SESSION_NOT_CONNECTED,
+    BOOT_MESH_SESSION_UNAVAILABLE,
+};
+/* Select an established Noise session for a new stream under active policy.
+ * Under -onlynet=onion, only Tor sessions (including ingress) are eligible.
  * When direct_out is non-NULL, sets *direct_out to true iff a direct session
  * was selected. Never dials and releases its temporary node ref before returning. */
-bool boot_mesh_select_preferred_session(
+enum boot_mesh_session_result boot_mesh_select_session(
+    struct net_manager *nm, const uint8_t peer_noise[32], uint64_t required_cap,
+    struct noise_transport_snapshot *session_out, bool *direct_out,
+    bool allow_degraded_tcp);
+/* Legacy STATUS_READ compatibility wrapper for mesh_tun.c and mesh_tunnel.c
+ * until they migrate to boot_mesh_select_session() with service-specific
+ * capabilities and distinct refusal handling. Allow TCP-only snapshots for
+ * callers looking up an already-open stream. */
+static inline bool boot_mesh_select_preferred_session(
     struct net_manager *nm, const uint8_t peer_noise[32],
-    struct noise_transport_snapshot *session_out, bool *direct_out);
+    struct noise_transport_snapshot *session_out, bool *direct_out)
+{
+    return boot_mesh_select_session(nm, peer_noise, MESH_PAIRING_CAP_STATUS_READ,
+                                    session_out, direct_out, true) == BOOT_MESH_SESSION_OK;
+}
+/* Record the synchronous result of a new, bound TCP OPEN. No stream or
+ * session fields are modified. Local service/admission refusals are ignored. */
+void boot_mesh_record_session_open(const struct noise_transport_snapshot *session,
+                                   bool direct, enum mesh_stream_refusal result);
+void boot_mesh_session_routes_reset(void);
+#ifdef ZCL_TESTING
+/* Zero restores production time and clears the session trackers. */
+void boot_mesh_session_test_time(uint64_t monotonic_ms);
+void boot_mesh_session_test_direct(const uint8_t peer_noise[32], uint64_t *serial,
+                                   uint64_t *generation, uint64_t *rtt_us);
+uint64_t boot_mesh_session_test_capture_order(void);
+enum boot_mesh_session_result boot_mesh_session_test_select(
+    const struct noise_transport_snapshot *tcp, uint64_t capture_order,
+    struct noise_transport_snapshot *session_out);
+#endif
 /* Select an established Tor Noise session (outbound .onion or inbound onion
  * ingress) for peer_noise without dialing, releasing the temporary node ref. */
-bool boot_mesh_select_tor_session(
-    struct net_manager *nm, const uint8_t peer_noise[32],
+enum boot_mesh_session_result boot_mesh_select_onion_session(
+    struct net_manager *nm, const uint8_t peer_noise[32], uint64_t required_cap,
     struct noise_transport_snapshot *session_out);
+static inline bool boot_mesh_select_tor_session(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out)
+{
+    return boot_mesh_select_onion_session(nm, peer_noise, MESH_PAIRING_CAP_STATUS_READ,
+                                          session_out) == BOOT_MESH_SESSION_OK;
+}
 struct p2p_node *boot_mesh_find_session_peer(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out);

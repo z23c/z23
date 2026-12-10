@@ -40,6 +40,8 @@ struct directlink_route_sample {
     uint64_t observed_at_ms;
 };
 
+#define DIRECTLINK_ROUTE_RTT_UNKNOWN UINT64_MAX
+
 struct directlink_route_config {
     uint64_t stale_after_ms;
     uint64_t min_hold_ms;
@@ -49,6 +51,7 @@ struct directlink_route_config {
     uint64_t max_backoff_ms;
     uint64_t sleep_jump_ms;
     uint64_t direct_upgrade_probe_ms;
+    bool compare_transport_rtt;
 };
 
 void directlink_route_config_default(struct directlink_route_config *cfg);
@@ -90,6 +93,10 @@ void directlink_route_tracker_init(struct directlink_route_tracker *tr,
 void directlink_route_record_sample(struct directlink_route_tracker *tr,
                                     enum directlink_transport t,
                                     const struct directlink_route_sample *s);
+/* Refresh availability and metrics without clearing open-failure history. */
+void directlink_route_refresh_sample(struct directlink_route_tracker *tr,
+                                     enum directlink_transport t,
+                                     const struct directlink_route_sample *s);
 void directlink_route_record_failure(struct directlink_route_tracker *tr,
                                      enum directlink_transport t, uint64_t now_ms);
 /* OPEN clears UDP backoff. Supply a sample to refresh reachability and metrics. */
