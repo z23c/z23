@@ -87,6 +87,9 @@ static bool test_vesta_generators_and_msm(void)
 
 static bool check_coset_vs_horner(const struct pallas_fp *orig, const struct pallas_fp *ext)
 {
+    struct pallas_fp bad, zero = {{0, 0, 0, 0}};
+    memset(&bad, 0xaa, sizeof bad);
+    if (pallas_fp_omega(33, &bad).ok || memcmp(&bad, &zero, sizeof bad) != 0) return false;
     struct pallas_fp w14, five = {{5, 0, 0, 0}};
     if (!pallas_fp_omega(14, &w14).ok) return false;
     for (size_t j = 0; j < 8; ++j) {

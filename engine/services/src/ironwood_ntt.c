@@ -128,7 +128,9 @@ void pallas_fp_neg(struct pallas_fp *out, const struct pallas_fp *a)
 
 struct zcl_result pallas_fp_omega(unsigned k, struct pallas_fp *out)
 {
-    if (!out || k > 32u) return ZCL_ERR(-1, "pallas_fp_omega: invalid k");
+    if (!out) return ZCL_ERR(-1, "pallas_fp_omega: invalid k");
+    *out = (struct pallas_fp){0};
+    if (k > 32u) return ZCL_ERR(-1, "pallas_fp_omega: invalid k");
     if (!ensure_ntt_tables()) return ZCL_ERR(-1, "pallas_fp_omega: table init failed");
     *out = g_ntt.omega_canon[k];
     return ZCL_OK;
