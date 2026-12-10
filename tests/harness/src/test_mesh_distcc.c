@@ -1070,6 +1070,62 @@ _test_next:
 }
 #endif
 
+static int distcc_test_busy_cooldown(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc: worker busy cooldown doubles to 4000 ms and resets") {
+        const uint8_t peer[32] = { 1 };
+        const uint8_t other[32] = { 0xff };
+        const uint32_t delays[] = { 500, 1000, 2000, 4000, 4000 };
+        /* An oversized request observes eligibility without opening a stream. */
+        const struct vcs_dist_wire_req req = {
+            .preproc_len = VCS_DIST_WIRE_MAX_PREPROC + 1u,
+        };
+        struct mesh_distcc_remote_result res;
+        mesh_distcc_quarantine_reset();
+        int64_t now = 10000;
+        mesh_distcc_test_set_busy_clock(now);
+        for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+            mesh_distcc_test_record_busy_result(peer, true);
+            mesh_distcc_test_set_busy_clock(now + delays[i] - 1);
+            ASSERT(!mesh_distcc_compile_remote(peer, &req, 100u, &res));
+            ASSERT_EQ(res.status, VCS_DIST_STATUS_HOST_BUSY);
+            ASSERT(!res.transport_ok);
+            ASSERT(strcmp(res.error, "peer_busy_cooldown") == 0);
+            ASSERT(!mesh_distcc_compile_remote(other, &req, 100u, &res));
+            ASSERT_EQ(res.status, VCS_DIST_STATUS_OVERSIZED);
+            now += delays[i];
+            mesh_distcc_test_set_busy_clock(now);
+            ASSERT(!mesh_distcc_compile_remote(peer, &req, 100u, &res));
+            ASSERT_EQ(res.status, VCS_DIST_STATUS_OVERSIZED);
+            if (i == 0) {
+                /* Fill the other 63 slots with peers whose streaks ended. */
+                for (uint8_t id = 2; id <= 64; id++) {
+                    const uint8_t idle[32] = { id };
+                    mesh_distcc_test_record_busy_result(idle, true);
+                    mesh_distcc_test_record_busy_result(idle, false);
+                }
+                mesh_distcc_test_record_busy_result(other, true);
+                ASSERT(!mesh_distcc_compile_remote(other, &req, 100u, &res));
+                ASSERT_EQ(res.status, VCS_DIST_STATUS_HOST_BUSY);
+            }
+        }
+        mesh_distcc_test_record_busy_result(peer, false);
+        mesh_distcc_test_record_busy_result(peer, true);
+        mesh_distcc_test_set_busy_clock(now + 499);
+        ASSERT(!mesh_distcc_compile_remote(peer, &req, 100u, &res));
+        ASSERT_EQ(res.status, VCS_DIST_STATUS_HOST_BUSY);
+        mesh_distcc_test_set_busy_clock(now + 500);
+        ASSERT(!mesh_distcc_compile_remote(peer, &req, 100u, &res));
+        ASSERT_EQ(res.status, VCS_DIST_STATUS_OVERSIZED);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_set_busy_clock(-1);
+    mesh_distcc_quarantine_reset();
+    return failures;
+}
+
 int test_mesh_distcc(void)
 {
     int failures = 0;
@@ -1080,6 +1136,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_heterogeneous_and_cache_hit();
     failures += distcc_test_local_calibration_status();
     failures += distcc_test_peer_calibration_status();
+    failures += distcc_test_busy_cooldown();
 #if !defined(_WIN32)
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();

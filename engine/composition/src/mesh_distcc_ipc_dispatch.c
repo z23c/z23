@@ -27,9 +27,11 @@
 #define DISTCC_IPC_MAX_PEERS 64u
 #define DISTCC_IPC_DEFAULT_TOTAL_MS 12000u
 #define DISTCC_IPC_DEFAULT_PEER_MS 4000u
-#define DISTCC_IPC_COOLDOWN_CAP 32u
+#define DISTCC_IPC_PERF_CAP 32u
 #define DISTCC_IPC_COOLDOWN_MIN_MS 1000
 #define DISTCC_IPC_COOLDOWN_MAX_MS 30000
+#define DISTCC_IPC_BUSY_INITIAL_MS 500u
+#define DISTCC_IPC_BUSY_MAX_MS 4000u
 #define DISTCC_IPC_SUN_PATH_LIMIT 104u
 #define DISTCC_IPC_MAX_EWMA_MS 60000u
 #define DISTCC_IPC_SIZE_BUCKETS 4u
@@ -39,7 +41,10 @@
 struct distcc_ipc_cooldown_slot {
     bool used;
     uint8_t peer_pk[32];
-    int64_t until_ms;
+    int64_t failure_until_ms;
+    int64_t busy_until_ms;
+    int64_t busy_expired_at_ms;
+    uint32_t busy_delay_ms;
 };
 
 struct distcc_ipc_bucket_perf {
@@ -80,11 +85,16 @@ static _Atomic uint64_t g_ipc_stat_net_ms = 0;
 static _Atomic uint64_t g_ipc_stat_shadow_offload = 0;
 static _Atomic uint64_t g_ipc_stat_shadow_local = 0;
 static _Atomic uint64_t g_ipc_stat_skipped_local = 0;
+static _Atomic uint64_t g_ipc_stat_skipped_busy = 0;
 static _Atomic uint32_t g_ipc_stat_inflight = 0;
 static zcl_once_t g_cd_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_cd_mu;
-static struct distcc_ipc_cooldown_slot g_cd_slots[DISTCC_IPC_COOLDOWN_CAP];
-static struct distcc_ipc_peer_perf g_perf_slots[DISTCC_IPC_COOLDOWN_CAP];
+static struct distcc_ipc_cooldown_slot g_cd_slots[DISTCC_IPC_MAX_PEERS];
+static struct distcc_ipc_peer_perf g_perf_slots[DISTCC_IPC_PERF_CAP];
+#ifdef ZCL_TESTING
+/* Protected by g_cd_mu. Negative values select the real monotonic clock. */
+static int64_t g_test_busy_now_ms = -1;
+#endif
 static struct distcc_ipc_local_bucket g_local_buckets[DISTCC_IPC_SIZE_BUCKETS];
 static_assert(sizeof(g_local_buckets) / sizeof(g_local_buckets[0]) ==
               sizeof(((mesh_distcc_status_t *)0)->local_ewma_ms) / sizeof(uint32_t),
@@ -127,6 +137,7 @@ void mesh_distcc_ipc_cooldown_reset(void)
     atomic_store_explicit(&g_ipc_stat_shadow_offload, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_shadow_local, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ipc_stat_skipped_local, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_stat_skipped_busy, 0, memory_order_relaxed);
 }
 
 static void distcc_ipc_get_calibration(mesh_distcc_status_t *out)
@@ -140,7 +151,7 @@ static void distcc_ipc_get_calibration(mesh_distcc_status_t *out)
     }
     out->max_peer_hit_ewma_pct = 0;
     out->min_peer_cold_ewma_ms = 0;
-    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
+    for (size_t i = 0; i < DISTCC_IPC_PERF_CAP; i++) {
         const struct distcc_ipc_peer_perf *slot = &g_perf_slots[i];
         if (!slot->used)
             continue;
@@ -179,6 +190,8 @@ void mesh_distcc_ipc_get_stats(mesh_distcc_status_t *out)
         atomic_load_explicit(&g_ipc_stat_shadow_local, memory_order_relaxed);
     out->skipped_local_faster =
         atomic_load_explicit(&g_ipc_stat_skipped_local, memory_order_relaxed);
+    out->skipped_busy_cooldown =
+        atomic_load_explicit(&g_ipc_stat_skipped_busy, memory_order_relaxed);
     out->active_inflight =
         atomic_load_explicit(&g_ipc_stat_inflight, memory_order_relaxed);
     distcc_ipc_get_calibration(out);
@@ -210,21 +223,61 @@ void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms)
 }
 #endif
 
+static int64_t distcc_ipc_busy_now(int64_t now_ms)
+{
+#ifdef ZCL_TESTING
+    if (g_test_busy_now_ms >= 0)
+        return g_test_busy_now_ms;
+#endif
+    return now_ms;
+}
+
+static struct distcc_ipc_cooldown_slot *distcc_ipc_cooldown_find_locked(
+    const uint8_t pk[32], bool create, int64_t now_ms)
+{
+    struct distcc_ipc_cooldown_slot *available = NULL;
+    struct distcc_ipc_cooldown_slot *oldest = NULL;
+    int64_t oldest_ms = 0;
+    int64_t busy_now = distcc_ipc_busy_now(now_ms);
+    for (size_t i = 0; i < DISTCC_IPC_MAX_PEERS; i++) {
+        struct distcc_ipc_cooldown_slot *slot = &g_cd_slots[i];
+        if (!slot->used) {
+            available = slot;
+            break;
+        }
+        if (memcmp(slot->peer_pk, pk, 32) == 0)
+            return slot;
+        if (!create || slot->failure_until_ms > now_ms)
+            continue;
+        if (slot->busy_until_ms == 0 && slot->busy_delay_ms == 0) {
+            available = slot;
+            continue;
+        }
+        int64_t deadline = slot->busy_until_ms != 0
+            ? slot->busy_until_ms : slot->busy_expired_at_ms;
+        if (deadline <= busy_now && (!oldest || deadline < oldest_ms)) {
+            oldest = slot;
+            oldest_ms = deadline;
+        }
+    }
+    if (!create)
+        return NULL;
+    if (!available)
+        available = oldest;
+    if (!available)
+        return NULL;
+    *available = (struct distcc_ipc_cooldown_slot){ .used = true };
+    memcpy(available->peer_pk, pk, 32);
+    return available;
+}
+
 static bool distcc_ipc_peer_cooling_down(const uint8_t pk[32], int64_t now_ms)
 {
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
-    bool hot = false;
-    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
-        if (!g_cd_slots[i].used)
-            continue;
-        if (g_cd_slots[i].until_ms <= now_ms) {
-            g_cd_slots[i].used = false;
-            continue;
-        }
-        if (memcmp(g_cd_slots[i].peer_pk, pk, 32) == 0)
-            hot = true;
-    }
+    const struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, false, now_ms);
+    bool hot = slot && slot->failure_until_ms > now_ms;
     zcl_mutex_unlock(&g_cd_mu);
     return hot;
 }
@@ -241,24 +294,57 @@ static void distcc_ipc_peer_record_cooldown(const uint8_t pk[32])
 
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
-    size_t target = 0;
-    bool found = false;
-    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
-        if (g_cd_slots[i].used &&
-            memcmp(g_cd_slots[i].peer_pk, pk, 32) == 0) {
-            target = i;
-            found = true;
-            break;
-        }
-        if (!found && (!g_cd_slots[i].used ||
-                       g_cd_slots[i].until_ms <= now_ms)) {
-            target = i;
-            found = true;
-        }
+    struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, true, now_ms);
+    if (slot)
+        slot->failure_until_ms = until_ms;
+    zcl_mutex_unlock(&g_cd_mu);
+}
+
+bool mesh_distcc_peer_skip_busy(const uint8_t pk[32])
+{
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    int64_t now_ms = platform_time_monotonic_ms();
+    struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, false, now_ms);
+    bool cooling = slot && slot->busy_until_ms > distcc_ipc_busy_now(now_ms);
+    if (slot && !cooling && slot->busy_until_ms != 0) {
+        slot->busy_expired_at_ms = slot->busy_until_ms;
+        slot->busy_until_ms = 0;
     }
-    g_cd_slots[target].used = true;
-    memcpy(g_cd_slots[target].peer_pk, pk, 32);
-    g_cd_slots[target].until_ms = until_ms;
+    zcl_mutex_unlock(&g_cd_mu);
+    if (cooling)
+        atomic_fetch_add_explicit(&g_ipc_stat_skipped_busy, 1u,
+                                  memory_order_relaxed);
+    return cooling;
+}
+
+void mesh_distcc_peer_record_busy_result(const uint8_t pk[32], bool busy)
+{
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    int64_t now_ms = platform_time_monotonic_ms();
+    struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, busy, now_ms);
+    if (!slot) {
+        zcl_mutex_unlock(&g_cd_mu);
+        return;
+    }
+    if (busy) {
+        /* Expiry allows another probe. A successful compile ends the streak. */
+        uint32_t delay = slot->busy_delay_ms
+            ? slot->busy_delay_ms * 2u : DISTCC_IPC_BUSY_INITIAL_MS;
+        slot->busy_delay_ms = delay > DISTCC_IPC_BUSY_MAX_MS
+            ? DISTCC_IPC_BUSY_MAX_MS : delay;
+        int64_t busy_now = distcc_ipc_busy_now(now_ms);
+        slot->busy_until_ms = busy_now > INT64_MAX - slot->busy_delay_ms
+            ? INT64_MAX : busy_now + slot->busy_delay_ms;
+    } else {
+        slot->busy_until_ms = 0;
+        slot->busy_expired_at_ms = 0;
+        slot->busy_delay_ms = 0;
+    }
     zcl_mutex_unlock(&g_cd_mu);
 }
 
@@ -351,7 +437,16 @@ static size_t distcc_ipc_collect_peers(struct boot_svc_ctx *svc,
         }
     }
     free(rows);
-    return found;
+
+    size_t ready = 0;
+    for (size_t i = 0; i < found; i++) {
+        if (mesh_distcc_peer_skip_busy(out_peers[i]))
+            continue;
+        if (ready != i)
+            memcpy(out_peers[ready], out_peers[i], 32);
+        ready++;
+    }
+    return ready;
 }
 
 static bool distcc_ipc_encode_ok(const struct mesh_distcc_remote_result *res,
@@ -399,9 +494,9 @@ static bool distcc_ipc_error_needs_cooldown(const char *err)
 static struct distcc_ipc_peer_perf *distcc_ipc_perf_find_locked(
     const uint8_t pk[32], bool create, int64_t now_ms)
 {
-    size_t lru = DISTCC_IPC_COOLDOWN_CAP;
+    size_t lru = DISTCC_IPC_PERF_CAP;
     bool have_free = false;
-    for (size_t i = 0; i < DISTCC_IPC_COOLDOWN_CAP; i++) {
+    for (size_t i = 0; i < DISTCC_IPC_PERF_CAP; i++) {
         if (g_perf_slots[i].used &&
             memcmp(g_perf_slots[i].peer_pk, pk, 32) == 0)
             return &g_perf_slots[i];
@@ -409,12 +504,12 @@ static struct distcc_ipc_peer_perf *distcc_ipc_perf_find_locked(
             lru = i;
             have_free = true;
         } else if (!have_free && g_perf_slots[i].inflight == 0 &&
-                   (lru == DISTCC_IPC_COOLDOWN_CAP ||
+                   (lru == DISTCC_IPC_PERF_CAP ||
                     g_perf_slots[i].last_ms < g_perf_slots[lru].last_ms)) {
             lru = i;
         }
     }
-    if (!create || lru == DISTCC_IPC_COOLDOWN_CAP)
+    if (!create || lru == DISTCC_IPC_PERF_CAP)
         return NULL;
     struct distcc_ipc_peer_perf *slot = &g_perf_slots[lru];
     memset(slot, 0, sizeof(*slot));
@@ -747,6 +842,19 @@ static bool distcc_ipc_record_shadow(const uint8_t pk[32],
 }
 
 #ifdef ZCL_TESTING
+void mesh_distcc_test_set_busy_clock(int64_t now_ms)
+{
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    g_test_busy_now_ms = now_ms;
+    zcl_mutex_unlock(&g_cd_mu);
+}
+
+void mesh_distcc_test_record_busy_result(const uint8_t pk[32], bool busy)
+{
+    mesh_distcc_peer_record_busy_result(pk, busy);
+}
+
 void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32])
 {
     distcc_ipc_peer_begin(peer_pk);
@@ -810,8 +918,8 @@ static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
     distcc_ipc_peer_begin(peer_pk);
     int64_t t0 = platform_time_monotonic_ms();
     struct mesh_distcc_remote_result res;
-    bool ok = mesh_distcc_compile_remote(peer_pk, req, attempt_timeout_ms,
-                                         &res);
+    bool ok = mesh_distcc_compile_remote_impl(peer_pk, req, attempt_timeout_ms,
+                                               false, &res);
     int64_t dt = platform_time_monotonic_ms() - t0;
     uint64_t elapsed_ms = dt > 0 ? (uint64_t)dt : 1u;
     bool done = false;
@@ -892,6 +1000,8 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
     for (size_t step = 0; step < count; step++) {
         if (mesh_distcc_ipc_is_stopping())
             return false;
+        if (mesh_distcc_peer_skip_busy(peers[step]))
+            continue;
         if (adaptive && !distcc_ipc_adaptive_should_try(
                             peers[step], req->preproc_len, local_qdepth,
                             ticket)) {

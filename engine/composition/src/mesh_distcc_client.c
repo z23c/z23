@@ -149,6 +149,8 @@ static bool mdc_unpack_response(struct mesh_distcc_session *s,
     }
     out->transport_ok = true;
     out->status = (enum vcs_dist_wire_status)resp.status;
+    if (out->status == VCS_DIST_STATUS_HOST_BUSY)
+        mesh_distcc_peer_record_busy_result(peer_static, true);
     out->exit_code = resp.exit_code;
     out->elapsed_ms = resp.elapsed_ms;
     out->confinement_mask = resp.confinement_mask;
@@ -169,6 +171,8 @@ static bool mdc_unpack_response(struct mesh_distcc_session *s,
                  vcs_dist_wire_status_string(out->status));
         return false;
     }
+    if (out->exit_code == 0 && out->obj_len > 0)
+        mesh_distcc_peer_record_busy_result(peer_static, false);
     return true;
 }
 
@@ -211,10 +215,20 @@ static enum mesh_stream_refusal mdc_open_with_relay_fallback(
     return opened;
 }
 
-bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
-                                const struct vcs_dist_wire_req *req,
-                                uint32_t timeout_ms,
-                                struct mesh_distcc_remote_result *out)
+static bool mdc_refuse_busy_peer(const uint8_t peer_pk[32], bool check_busy,
+                                 struct mesh_distcc_remote_result *out)
+{
+    if (!check_busy || !mesh_distcc_peer_skip_busy(peer_pk))
+        return false;
+    out->status = VCS_DIST_STATUS_HOST_BUSY;
+    snprintf(out->error, sizeof(out->error), "peer_busy_cooldown");
+    return true;
+}
+
+bool mesh_distcc_compile_remote_impl(
+    const uint8_t peer_noise_static[32], const struct vcs_dist_wire_req *req,
+    uint32_t timeout_ms, bool check_busy,
+    struct mesh_distcc_remote_result *out)
 {
     if (!out)
         return false;
@@ -232,6 +246,8 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
         snprintf(out->error, sizeof(out->error), "peer_toolchain_quarantined");
         return false;
     }
+    if (mdc_refuse_busy_peer(peer_noise_static, check_busy, out))
+        return false;
     size_t wire_cap = vcs_dist_wire_req_encoded_size(req->flags_len,
                                                      req->preproc_len);
     if (wire_cap == 0) {
@@ -283,4 +299,13 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
     bool ok = mdc_unpack_response(s, peer_noise_static, req->toolchain_fp, out);
     mesh_distcc_session_unref(s);
     return ok;
+}
+
+bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
+                                const struct vcs_dist_wire_req *req,
+                                uint32_t timeout_ms,
+                                struct mesh_distcc_remote_result *out)
+{
+    return mesh_distcc_compile_remote_impl(peer_noise_static, req, timeout_ms,
+                                           true, out);
 }

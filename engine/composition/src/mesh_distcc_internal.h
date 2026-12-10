@@ -134,6 +134,13 @@ struct boot_svc_ctx *mesh_distcc_service_ctx(void);
 void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
                                    const uint8_t toolchain_fp[32]);
 void mesh_distcc_client_cancel_inflight(void);
+bool mesh_distcc_peer_skip_busy(const uint8_t peer_pk[32]);
+void mesh_distcc_peer_record_busy_result(const uint8_t peer_pk[32], bool busy);
+/* Pass check_busy=false only after checking the peer in IPC dispatch. */
+bool mesh_distcc_compile_remote_impl(
+    const uint8_t peer_pk[32], const struct vcs_dist_wire_req *req,
+    uint32_t timeout_ms, bool check_busy,
+    struct mesh_distcc_remote_result *out);
 
 /* Local-only 24-byte observation frame accepted on distcc.sock so zcc local
  * fallback compilations feed real local compile timing into adaptive offload. */

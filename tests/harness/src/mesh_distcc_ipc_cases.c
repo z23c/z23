@@ -15,6 +15,7 @@
 #include "net/net.h"
 #include "net/noise_transport.h"
 #include "net/protocol.h"
+#include "platform/host_admit.h"
 #include "platform/time_compat.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
@@ -396,16 +397,107 @@ _test_next:
     return failures;
 }
 
+static int ipc_test_busy_cooldown(struct distcc_ipc_env *e,
+                                 const struct distcc_ipc_paths *p)
+{
+    int failures = 0;
+    struct platform_host_admit_lease held;
+    platform_host_admit_lease_init(&held);
+    TEST("mesh_distcc ipc: consecutive busy probes back off and remote success resets the streak") {
+        char admit_dir[160], cache[160];
+        snprintf(admit_dir, sizeof(admit_dir), "%s/admit", p->dir);
+        mesh_distcc_test_set_admit_policy(admit_dir, 1u);
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                               1u, 0, 0, false, &held));
+        ASSERT(ipc_write_file_all(p->src,
+                                  "int distcc_busy_fixture(void) { return 23; }\n"));
+        mesh_distcc_quarantine_reset();
+        const uint32_t delays[] = { 500, 1000, 2000, 4000, 4000 };
+        int64_t now = 10000;
+        for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+            mesh_distcc_test_set_busy_clock(now);
+            struct mesh_distcc_worker_stats worker_before, worker_after;
+            mesh_distcc_worker_get_stats(&worker_before);
+            mesh_distcc_status_t before, busy, skipped;
+            mesh_distcc_ipc_get_stats(&before);
+            size_t frames = e->noise_frames;
+            snprintf(cache, sizeof(cache), "%s/zcc_busy_%zu", p->dir, i);
+            ASSERT(ipc_run_zcc_checked(e, p, cache, false));
+            ASSERT(e->noise_frames > frames);
+            mesh_distcc_worker_get_stats(&worker_after);
+            ASSERT(worker_after.admit_busy > worker_before.admit_busy);
+            mesh_distcc_ipc_get_stats(&busy);
+            ASSERT(busy.dispatched > before.dispatched);
+
+            now += delays[i];
+            mesh_distcc_test_set_busy_clock(now - 1);
+            frames = e->noise_frames;
+            snprintf(cache, sizeof(cache), "%s/zcc_busy_skip_%zu", p->dir, i);
+            ASSERT(ipc_run_zcc_checked(e, p, cache, false));
+            ASSERT_EQ(e->noise_frames, frames);
+            mesh_distcc_ipc_get_stats(&skipped);
+            ASSERT_EQ(skipped.dispatched, busy.dispatched);
+            ASSERT_EQ(skipped.skipped_busy_cooldown - busy.skipped_busy_cooldown,
+                      busy.dispatched - before.dispatched);
+        }
+
+        platform_host_admit_release(&held);
+        mesh_distcc_test_set_busy_clock(now);
+        size_t frames = e->noise_frames;
+        snprintf(cache, sizeof(cache), "%s/zcc_busy_probe", p->dir);
+        ASSERT(ipc_run_zcc_checked(e, p, cache, true));
+        ASSERT(e->noise_frames > frames);
+
+        /* The worker can serve an exact cache hit even with admission held. */
+        ASSERT(ipc_write_file_all(p->src,
+                                  "int distcc_busy_fixture(void) { return 24; }\n"));
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                               1u, 0, 0, false, &held));
+        snprintf(cache, sizeof(cache), "%s/zcc_busy_after_success", p->dir);
+        ASSERT(ipc_run_zcc_checked(e, p, cache, false));
+        platform_host_admit_release(&held);
+
+        mesh_distcc_test_set_busy_clock(now + 499);
+        frames = e->noise_frames;
+        snprintf(cache, sizeof(cache), "%s/zcc_busy_reset_skip", p->dir);
+        ASSERT(ipc_run_zcc_checked(e, p, cache, false));
+        ASSERT_EQ(e->noise_frames, frames);
+        mesh_distcc_test_set_busy_clock(now + 500);
+        snprintf(cache, sizeof(cache), "%s/zcc_busy_reset_probe", p->dir);
+        ASSERT(ipc_run_zcc_checked(e, p, cache, true));
+        ASSERT(e->noise_frames > frames);
+        PASS();
+    }
+_test_next:
+    platform_host_admit_release(&held);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+    mesh_distcc_test_set_busy_clock(-1);
+    mesh_distcc_quarantine_reset();
+    return failures;
+}
+
 static int ipc_test_quarantine_failover(struct distcc_ipc_env *e,
                                         const struct distcc_ipc_paths *p)
 {
     int failures = 0;
     char cache[160];
-    TEST("mesh_distcc ipc: mismatched peer is quarantined, fails over, and bypassed on retry") {
+    TEST("mesh_distcc ipc: skips a busy peer and quarantines it on a later mismatch") {
         uint8_t local_fp[32];
         ASSERT(mesh_distcc_local_toolchain_fp(local_fp));
         ASSERT(ipc_env_add_bad_peer(e));
         mesh_distcc_quarantine_reset();
+        mesh_distcc_test_set_busy_clock(10000);
+        mesh_distcc_test_record_busy_result(e->bad_pub, true);
+        snprintf(cache, sizeof(cache), "%s/zcc_busy_failover", p->dir);
+        ASSERT(ipc_run_zcc_checked(e, p, cache, true));
+        ASSERT_EQ(e->bad_open_hits, (size_t)0);
+        mesh_distcc_status_t stats;
+        mesh_distcc_ipc_get_stats(&stats);
+        ASSERT_EQ(stats.skipped_busy_cooldown, 1u);
+
+        mesh_distcc_test_set_busy_clock(10500);
         for (int i = 0; i < 3 && e->bad_open_hits == 0; i++) {
             snprintf(cache, sizeof(cache), "%s/zcc_q%d", p->dir, i);
             ASSERT(ipc_run_zcc_checked(e, p, cache, true));
@@ -420,6 +512,7 @@ static int ipc_test_quarantine_failover(struct distcc_ipc_env *e,
         PASS();
     }
 _test_next:
+    mesh_distcc_test_set_busy_clock(-1);
     return failures;
 }
 #endif
@@ -442,8 +535,9 @@ int mesh_distcc_test_ipc_cases(void)
         ipc_env_close(&env);
         return 1;
     }
-    int failures = ipc_test_e2e_parity(&env, &p) +
-                   ipc_test_quarantine_failover(&env, &p);
+    int failures = ipc_test_e2e_parity(&env, &p);
+    failures += ipc_test_busy_cooldown(&env, &p);
+    failures += ipc_test_quarantine_failover(&env, &p);
     ipc_env_close(&env);
     return failures;
 #endif

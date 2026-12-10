@@ -47,7 +47,9 @@ bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32]);
  * compile request, and wait up to timeout_ms for the decoded response.
  * Fails immediately on disconnect, refusal, or malformed response so
  * callers can fall back to local compilation. Automatically records
- * VCS_DIST_STATUS_TOOLCHAIN_MISMATCH in the shared quarantine table. */
+ * VCS_DIST_STATUS_TOOLCHAIN_MISMATCH in the shared quarantine table.
+ * A worker's HOST_BUSY response is returned normally. During its cooldown,
+ * returns HOST_BUSY with transport_ok=false without opening a stream. */
 bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
                                 const struct vcs_dist_wire_req *req,
                                 uint32_t timeout_ms,
@@ -92,6 +94,7 @@ typedef struct mesh_distcc_ipc_stats {
      * until a cold compile is observed. */
     uint32_t max_peer_hit_ewma_pct;
     uint32_t min_peer_cold_ewma_ms;
+    uint64_t skipped_busy_cooldown;
 } mesh_distcc_status_t;
 void mesh_distcc_ipc_get_stats(mesh_distcc_status_t *out);
 
@@ -120,6 +123,9 @@ void mesh_distcc_test_set_admit_policy(const char *admit_dir,
 void mesh_distcc_test_tick(void);
 bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
 void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
+void mesh_distcc_test_set_busy_clock(int64_t now_ms);
+void mesh_distcc_test_record_busy_result(const uint8_t peer_pk[32],
+                                         bool busy);
 void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32]);
 void mesh_distcc_test_ipc_peer_end(const uint8_t peer_pk[32], bool ok,
                                    uint64_t elapsed_ms, size_t obj_bytes);
