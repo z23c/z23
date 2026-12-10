@@ -16,6 +16,51 @@
 #include <stdint.h>
 
 struct boot_svc_ctx;
+struct mesh_tcp_poll_set;
+
+/* A stream owns the session until a clean peer CLOSE leaves TCP output
+ * queued. The detached output queue then owns it under the tunnel mutex. */
+struct mesh_tunnel_session {
+    platform_socket_t sock;
+    size_t poll_index;
+    bool connecting;
+    bool read_hangup; /* drain queued TCP reads on credit before closing */
+    uint64_t listener_id;
+    char peer[65];
+    uint16_t target_port;
+    int64_t next_pairing_check_unix;
+    uint32_t pending_len;
+    uint32_t pending_off;
+    uint32_t prefix_len;
+    uint32_t prefix_off;
+    uint64_t bytes_to_peer;
+    uint64_t bytes_from_peer;
+    uint8_t prefix[32];
+    uint8_t pending[MESH_TUNNEL_WINDOW];
+    int64_t last_byte_unix;
+    int64_t drain_deadline_ms; /* detached after a clean peer CLOSE */
+    struct mesh_tunnel_session *next_drain;
+};
+
+int64_t mesh_tunnel_now_unix(void);
+void mesh_tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why);
+struct mesh_tunnel_session *mesh_tunnel_session_alloc(void);
+void mesh_tunnel_session_free(struct mesh_tunnel_session *s);
+void mesh_tunnel_session_retire(struct mesh_tunnel_session *s);
+void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s);
+void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
+                              size_t payload_len, void *ctx);
+
+/* The tunnel mutex protects all detached sessions and their poll indices. */
+bool mesh_tunnel_defer_close(struct mesh_tunnel_session *s);
+int64_t mesh_tunnel_snapshot_drains(struct mesh_tcp_poll_set *set);
+void mesh_tunnel_dispatch_drains(const struct mesh_tcp_poll_set *set);
+void mesh_tunnel_cancel_drains(uint64_t listener_id, const char *peer,
+                               uint16_t port);
+#ifdef ZCL_TESTING
+size_t mesh_tunnel_count_drains_locked(void);
+size_t mesh_tunnel_test_draining_count(void);
+#endif
 
 /* Shared admission and decode helpers in mesh_tunnel.c. */
 bool mesh_tunnel_decode_open_hdr(const uint8_t *buf, size_t len,

@@ -16,6 +16,7 @@
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
 #include "../../../engine/composition/src/mesh_relay_internal.h"
 #include "../../../engine/composition/src/mesh_tcp_poll.h"
+#include "../../../engine/composition/src/mesh_tunnel_internal.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tunnel.h"
 #include "config/runtime.h"
@@ -2122,6 +2123,235 @@ _test_next:
     return failures;
 }
 
+/* Fill a real TCP send buffer while the other end is deliberately idle.
+ * Wait briefly on EAGAIN so loopback ACKs cannot leave room for the test DATA. */
+static size_t tunnel_fill_socket(platform_socket_t sock)
+{
+    const char filler[4096] = {0};
+    size_t total = 0;
+    while (total < TUNNEL_TEST_FLOOD_BYTES) {
+        int n = platform_socket_send(sock, filler, sizeof(filler));
+        if (n > 0) {
+            total += (size_t)n;
+            continue;
+        }
+        if (n == 0 || !mesh_tcp_socket_retry_later())
+            return 0;
+        int writable = platform_socket_wait_writable(sock, 50);
+        if (writable <= 0)
+            return writable == 0 ? total : 0;
+    }
+    return 0;
+}
+
+static bool tunnel_receive_data(struct tunnel_test_wire *wire, uint64_t id,
+                                const char *data, size_t data_len)
+{
+    uint8_t frame[MESH_TUNNEL_CHUNK + 128u];
+    size_t len = mesh_stream_test_data_frame(id, (const uint8_t *)data,
+                                             data_len, frame, sizeof(frame));
+    return len && mesh_stream_frame(wire->mp, wire->a, frame, len, NULL);
+}
+
+static bool tunnel_receive_close(struct tunnel_test_wire *wire, uint64_t id)
+{
+    uint8_t frame[128];
+    const char *token = mesh_tunnel_refusal_string(MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+    size_t len = mesh_stream_test_close_frame(id, MESH_STREAM_CLOSED_BY_SERVICE,
+                                              (const uint8_t *)token, strlen(token),
+                                              frame, sizeof(frame));
+    return len && mesh_stream_frame(wire->mp, wire->a, frame, len, NULL);
+}
+
+static bool tunnel_receive_final_data(struct tunnel_test_wire *wire, uint64_t id,
+                                      const char *data, size_t data_len)
+{
+    return tunnel_receive_data(wire, id, data, data_len) &&
+           tunnel_receive_close(wire, id);
+}
+
+static bool tunnel_read_filler(platform_socket_t sock, size_t remaining)
+{
+    while (remaining > 0) {
+        char got[4096], zeros[4096] = {0};
+        size_t take = remaining < sizeof(got) ? remaining : sizeof(got);
+        if (!tunnel_read_exact(sock, got, take) || memcmp(got, zeros, take) != 0)
+            return false;
+        remaining -= take;
+    }
+    return true;
+}
+
+struct tunnel_final_conn {
+    platform_socket_t listener;
+    platform_socket_t sender;
+    platform_socket_t reader;
+    platform_socket_t attached;
+    size_t filler;
+    uint64_t id;
+};
+
+static bool tunnel_final_open(struct tunnel_test_wire *wire,
+                              struct tunnel_final_conn *c, bool backpressure,
+                              const char *prefix, size_t prefix_len)
+{
+    uint16_t port = 0;
+    c->listener = tunnel_listen_local(&port, backpressure ? 4096 : 0);
+    if (c->listener == PLATFORM_SOCKET_INVALID)
+        return false;
+    c->sender = tunnel_dial_local(port);
+    if (c->sender == PLATFORM_SOCKET_INVALID)
+        return false;
+    c->reader = tunnel_accept_local(c->listener);
+    if (c->reader == PLATFORM_SOCKET_INVALID)
+        return false;
+    if (backpressure) {
+        if (platform_socket_set_send_buffer(c->sender, 4096) != 0 ||
+            !platform_socket_set_nonblocking(c->sender, true))
+            return false;
+        c->filler = tunnel_fill_socket(c->sender);
+        if (c->filler == 0)
+            return false;
+    }
+    if (mesh_tunnel_attach_socket(wire->f->resp_noise_pub, port, c->sender,
+                                   (const uint8_t *)prefix, prefix_len,
+                                   &c->id) != MESH_TUNNEL_OK)
+        return false;
+    c->attached = c->sender;
+    c->sender = PLATFORM_SOCKET_INVALID;
+    return true;
+}
+
+static void tunnel_final_drop(struct tunnel_test_wire *wire,
+                              struct tunnel_final_conn *c)
+{
+    mesh_tunnel_shutdown();
+    mesh_tunnel_test_bind(mesh_stream_test_context());
+    tunnel_drop(&c->sender);
+    tunnel_drop(&c->reader);
+    tunnel_drop(&c->listener);
+
+    /* Discard synthetic OPEN/WINDOW records from the sender. This fixture
+     * injects the remote frames directly and has no remote stream slot. */
+    uint8_t frame[128];
+    bool more;
+    do {
+        (void)tunnel_take(wire->a, wire->a_queue, wire->f->res_term,
+                          frame, sizeof(frame), &more);
+    } while (more);
+}
+
+static int tunnel_inline_data_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    TEST("mesh tunnel: writable DATA arrives before CLOSE with readiness stopped") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_final_open(wire, &c, false, NULL, 0));
+        ASSERT(mesh_tcp_poll_test_stopped());
+
+        const char response[] = "abcdefghijklmnopqrstuvwxyzabcdef";
+        char got[sizeof(response) - 1u];
+        ASSERT(tunnel_receive_data(wire, c.id, response, sizeof(got)));
+        ASSERT(tunnel_read_exact(c.reader, got, sizeof(got)));
+        ASSERT(memcmp(got, response, sizeof(got)) == 0);
+        ASSERT(mesh_tcp_poll_test_stopped());
+
+        ASSERT(tunnel_receive_close(wire, c.id));
+        ASSERT(platform_socket_wait_readable(c.reader, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(c.reader, got, sizeof(got)), 0);
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static int tunnel_final_data_case(struct tunnel_test_wire *wire, bool backpressure,
+                                   size_t prefix_len, const char *description)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    const char prefix[] = "header";
+    TEST(description) {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_final_open(wire, &c, backpressure, prefix, prefix_len));
+        char response[MESH_TUNNEL_CHUNK], got[MESH_TUNNEL_CHUNK];
+        size_t response_len = backpressure ? sizeof(response) : 32u;
+        for (size_t i = 0; i < response_len; i++)
+            response[i] = (char)('a' + i % 26u);
+        ASSERT(tunnel_receive_final_data(wire, c.id, response, response_len));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)backpressure);
+        if (backpressure)
+            ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(tunnel_read_filler(c.reader, c.filler));
+        ASSERT(tunnel_read_exact(c.reader, got, prefix_len));
+        ASSERT(memcmp(got, prefix, prefix_len) == 0);
+        ASSERT(tunnel_read_exact(c.reader, got, response_len));
+        ASSERT(memcmp(got, response, response_len) == 0);
+        ASSERT(platform_socket_wait_readable(c.reader, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(c.reader, got, sizeof(got)), 0);
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static bool tunnel_wait_drain_expiry(void)
+{
+    int64_t limit = platform_time_monotonic_ms() + 7000;
+    while (platform_time_monotonic_ms() < limit) {
+        if (mesh_tunnel_test_draining_count() == 0)
+            return true;
+        platform_sleep_ms(10); /* real-clock: test the readiness worker's actual poll deadline. */
+    }
+    return false;
+}
+
+static int tunnel_stalled_drain_case(struct tunnel_test_wire *wire, bool shutdown)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    TEST(shutdown ? "mesh tunnel: shutdown closes a stalled drain immediately"
+                  : "mesh tunnel: a stalled drain expires even without readiness") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_final_open(wire, &c, true, NULL, 0));
+        char response[MESH_TUNNEL_CHUNK];
+        memset(response, 'x', sizeof(response));
+        ASSERT(tunnel_receive_final_data(wire, c.id, response, sizeof(response)));
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
+        int size = 0;
+        ASSERT_EQ(platform_socket_get_send_buffer(c.attached, &size), 0);
+        ASSERT(mesh_tunnel_test_io_start());
+        if (shutdown) {
+            int64_t started = platform_time_monotonic_ms();
+            mesh_tunnel_shutdown();
+            ASSERT(platform_time_monotonic_ms() - started < TUNNEL_TEST_IO_WAIT_MS); /* real-clock: bound the actual readiness worker join. */
+        } else {
+            ASSERT(tunnel_wait_drain_expiry());
+            ASSERT(mesh_tcp_poll_stop());
+        }
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+        ASSERT(platform_socket_get_send_buffer(c.attached, &size) != 0);
+        ASSERT(mesh_tcp_poll_test_stopped());
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
 int test_mesh_tunnel(void)
 {
     extern int mesh_tunnel_schema_cases(void);
@@ -2439,6 +2669,15 @@ int test_mesh_tunnel(void)
     failures += tunnel_relay_continuation_case(&wire);
     failures += tunnel_readiness_worker_case(&wire, peer_b);
     failures += tunnel_stopped_case(&wire, peer_b);
+    failures += tunnel_inline_data_case(&wire);
+    failures += tunnel_final_data_case(&wire, false, 0,
+        "mesh tunnel: writable socket receives final DATA before TCP EOF");
+    failures += tunnel_final_data_case(&wire, false, 6,
+        "mesh tunnel: peer CLOSE flushes a queued prefix and final DATA in order");
+    failures += tunnel_final_data_case(&wire, true, 0,
+        "mesh tunnel: queued final DATA drains before TCP EOF");
+    failures += tunnel_stalled_drain_case(&wire, false);
+    failures += tunnel_stalled_drain_case(&wire, true);
     failures += tunnel_record_boundary_case(&f);
     /* Both revocation cases permanently retire one fixture pairing. */
     failures += tunnel_revoke_live_case(&wire, peer_b);

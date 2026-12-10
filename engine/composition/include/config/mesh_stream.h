@@ -160,6 +160,7 @@ struct mesh_stream {
      * slot lingers only so the side that asked for the stream can still
      * read the verdict. */
     bool ended;
+    bool remote_closed;   /* the peer sent the CLOSE frame */
     enum mesh_stream_refusal end_reason;
     uint64_t id;           /* initiator parity in bit 0 */
     uint16_t service;      /* index into the service registry */

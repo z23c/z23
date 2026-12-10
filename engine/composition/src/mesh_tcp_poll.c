@@ -6,9 +6,12 @@
 #include "mesh_tcp_poll.h"
 #include "mesh_relay_internal.h"
 
+#include "platform/time_compat.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
 #include "util/thread_registry.h"
+
+#include <limits.h>
 
 #define POLL_TAG "net.mesh_tunnel"
 
@@ -225,7 +228,13 @@ static bool poll_turn(const struct mesh_tcp_poll_ops *ops, int timeout_ms)
     };
     g_snapshot = &set;
     poll_unlock();
-    ops->snapshot(&set);
+    int64_t deadline_ms = ops->snapshot(&set);
+    if (timeout_ms < 0 && deadline_ms >= 0) {
+        int64_t remaining = deadline_ms - platform_time_monotonic_ms();
+        if (remaining > INT_MAX)
+            remaining = INT_MAX;
+        timeout_ms = remaining > 0 ? (int)remaining : 0;
+    }
     bool manual = set.fds[0].fd == PLATFORM_SOCKET_INVALID;
     size_t first = manual ? 1u : 0u;
     int count = set.count == first ? 0 :

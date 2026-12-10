@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tunnel_output.c", CAP_NETWORK|CAP_FS_WRITE, "Copies queued stream bytes to nonblocking local TCP sockets and drains them after a clean peer close; reports allocation failures to stderr.")

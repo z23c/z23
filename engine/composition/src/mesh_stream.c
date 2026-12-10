@@ -1194,6 +1194,7 @@ static void stream_receive_close(const struct noise_transport_snapshot *snap,
     /* The peer already ended it: half-close and run on_close without
      * sending a CLOSE back. */
     st->ended = true;
+    st->remote_closed = true;
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;

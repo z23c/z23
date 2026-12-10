@@ -29,7 +29,6 @@
 #include "config/runtime.h"
 #include "base/cleanse.h"
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
@@ -83,29 +82,6 @@ static struct mesh_tunnel_allow_row g_allow[MESH_TUNNEL_ALLOW_MAX];
 static size_t g_allow_count;
 static bool g_allow_loaded;
 
-/* One tunnelled TCP connection's own state, hung off its stream. The
- * stream owns the identity, the peer binding, the credit and the
- * lifetime; this is only the socket and the one chunk in flight. */
-struct mesh_tunnel_session {
-    platform_socket_t sock;
-    size_t poll_index;
-    bool connecting; /* acceptor: the loopback dial has not completed */
-    bool read_hangup; /* drain queued TCP bytes on credit before closing */
-    uint64_t listener_id; /* initiator: the local listener that made it */
-    char peer[65];        /* acceptor: the admitted peer's pairing id */
-    uint16_t target_port; /* acceptor: the loopback port this stream dialled */
-    int64_t next_pairing_check_unix; /* acceptor: next pairing re-read */
-    uint32_t pending_len;
-    uint32_t pending_off;
-    uint32_t prefix_len;
-    uint32_t prefix_off;
-    uint64_t bytes_to_peer;
-    uint64_t bytes_from_peer;
-    uint8_t prefix[32];
-    uint8_t pending[MESH_TUNNEL_WINDOW];
-    int64_t last_byte_unix; /* wall time of the last byte either way */
-};
-
 static _Atomic uint64_t g_tun_opens_refused;
 static _Atomic uint64_t g_tun_streams_opened;
 static _Atomic uint64_t g_tun_dials_failed;
@@ -134,7 +110,7 @@ static void tunnel_unlock(void) { zcl_mutex_unlock(&g_tun_lock); }
  * the stamps are asserted exactly; zero means the real wall clock. */
 static _Atomic int64_t g_tun_test_now;
 
-static int64_t tunnel_now_unix(void)
+int64_t mesh_tunnel_now_unix(void)
 {
     int64_t pinned = atomic_load_explicit(&g_tun_test_now,
                                           memory_order_relaxed);
@@ -407,47 +383,11 @@ void mesh_tunnel_credit_ready_locked(const struct mesh_stream *st)
 
 /* ── The stream service ──────────────────────────────────────────────── */
 
-static void tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why)
+void mesh_tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why)
 {
     const char *token = mesh_tunnel_refusal_string(why);
     mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE,
                       (const uint8_t *)token, strlen(token));
-}
-
-/* At most one prefix write and one DATA chunk per readiness turn. Grant
- * credit only for bytes which the local TCP socket accepted. */
-static void tunnel_flush(struct mesh_stream *st, struct mesh_tunnel_session *s)
-{
-    if (s->prefix_off < s->prefix_len) {
-        int n = platform_socket_send(s->sock, s->prefix + s->prefix_off,
-                                     s->prefix_len - s->prefix_off);
-        if (n <= 0) {
-            if (n == 0 || !mesh_tcp_socket_retry_later())
-                tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-            return;
-        }
-        memory_cleanse(s->prefix + s->prefix_off, (size_t)n);
-        s->prefix_off += (uint32_t)n;
-        if (s->prefix_off < s->prefix_len)
-            return;
-    }
-    uint32_t remaining = s->pending_len - s->pending_off;
-    if (remaining == 0)
-        return;
-    uint32_t take = remaining < MESH_TUNNEL_CHUNK ? remaining : MESH_TUNNEL_CHUNK;
-    int n = platform_socket_send(s->sock, s->pending + s->pending_off, take);
-    if (n <= 0) {
-        if (n == 0 || !mesh_tcp_socket_retry_later())
-            tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-        return;
-    }
-    memory_cleanse(s->pending + s->pending_off, (size_t)n);
-    s->pending_off += (uint32_t)n;
-    s->bytes_from_peer += (uint64_t)n;
-    s->last_byte_unix = tunnel_now_unix();
-    if (s->pending_off == s->pending_len)
-        s->pending_off = s->pending_len = 0;
-    (void)mesh_stream_grant(st, (uint32_t)n);
 }
 
 /* Spend at most one chunk of the available credit per ready socket. */
@@ -460,17 +400,17 @@ static void tunnel_drain_socket(struct mesh_stream *st,
     int n = platform_socket_receive(s->sock, buf, take);
     if (n <= 0) {
         if (n == 0 || !mesh_tcp_socket_retry_later())
-            tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
         return;
     }
     bool sent = mesh_stream_send(st, buf, (size_t)n);
     memory_cleanse(buf, (size_t)n);
     if (!sent) {
-        tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
         return;
     }
     s->bytes_to_peer += (uint64_t)n;
-    s->last_byte_unix = tunnel_now_unix();
+    s->last_byte_unix = mesh_tunnel_now_unix();
     if (st->send_credit == 0)
         mesh_stream_arm_credit_wake(st, 1u);
 }
@@ -550,14 +490,13 @@ static enum mesh_stream_refusal tunnel_service_open(
     }
     if (!tunnel_io_available())
         return MESH_STREAM_REFUSED_UNAVAILABLE;
-    struct mesh_tunnel_session *s =
-        zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
+    struct mesh_tunnel_session *s = mesh_tunnel_session_alloc();
     if (!s)
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     enum mesh_tunnel_refusal dial = mesh_tcp_connect_loopback(port, &s->sock,
                                                              &s->connecting);
     if (dial != MESH_TUNNEL_OK) {
-        free(s);
+        mesh_tunnel_session_free(s);
         if (dial == MESH_TUNNEL_REFUSED_UNAVAILABLE)
             return MESH_STREAM_REFUSED_UNAVAILABLE;
         atomic_fetch_add(&g_tun_dials_failed, 1);
@@ -571,42 +510,6 @@ static enum mesh_stream_refusal tunnel_service_open(
     LOG_INFO(TUN_TAG, "tunnel accepted: stream %llu to loopback port %u",
              (unsigned long long)st->id, (unsigned)port);
     return MESH_STREAM_OK;
-}
-
-static void tunnel_service_data(struct mesh_stream *st,
-                                const uint8_t *payload, size_t payload_len,
-                                void *ctx)
-{
-    (void)ctx;
-    struct mesh_tunnel_session *s = st->service_state;
-    if (!s)
-        return;
-    if (!payload || payload_len == 0) {
-        tunnel_end(st, MESH_TUNNEL_REFUSED_MALFORMED);
-        return;
-    }
-    /* Slide what is still unwritten to the front first: the bytes already
-     * gone are the credit already granted back, and what is left is what
-     * the peer's remaining credit is measured against. */
-    if (s->pending_off) {
-        uint32_t unwritten = s->pending_len - s->pending_off;
-        memmove(s->pending, s->pending + s->pending_off, unwritten);
-        memory_cleanse(s->pending + unwritten, s->pending_off);
-        s->pending_len = unwritten;
-        s->pending_off = 0;
-    }
-    /* The stream layer never delivers more than the credit this side
-     * granted, and this side grants only what has left for the socket, so
-     * after that slide the chunk always fits. A payload that does not is
-     * the primitive behaving unlike its contract: end the tunnel by name
-     * rather than grow past the window. */
-    if (payload_len > MESH_TUNNEL_WINDOW - s->pending_len) {
-        tunnel_end(st, MESH_TUNNEL_REFUSED_CAP);
-        return;
-    }
-    memcpy(s->pending + s->pending_len, payload, payload_len);
-    s->pending_len += (uint32_t)payload_len;
-    mesh_tcp_poll_wake();
 }
 
 /* Pairing checks retain their existing stream-supervisor cadence. */
@@ -625,7 +528,7 @@ static void tunnel_service_tick(struct mesh_stream *st, int64_t now, void *ctx)
     if (pairing != MESH_TUNNEL_OK) {
         LOG_WARN(TUN_TAG, "%s: pairing no longer grants stream %llu",
                  mesh_tunnel_refusal_string(pairing), (unsigned long long)st->id);
-        tunnel_end(st, pairing);
+        mesh_tunnel_end(st, pairing);
     }
 }
 
@@ -634,7 +537,7 @@ static bool tunnel_finish_connect(struct mesh_stream *st,
 {
     if (!mesh_tcp_connect_ready(s->sock, ready)) {
         atomic_fetch_add(&g_tun_dials_failed, 1);
-        tunnel_end(st, MESH_TUNNEL_REFUSED_DIAL_FAILED);
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_DIAL_FAILED);
         return false;
     }
     s->connecting = false;
@@ -647,7 +550,7 @@ static void tunnel_dispatch_socket(struct mesh_stream *st,
     if (s->connecting && !tunnel_finish_connect(st, s, ready))
         return;
     if (ready & (POLLERR | POLLNVAL)) {
-        tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
         return;
     }
     if (ready & POLLHUP) {
@@ -657,7 +560,7 @@ static void tunnel_dispatch_socket(struct mesh_stream *st,
         return;
     }
     if (ready & PLATFORM_SOCKET_POLL_WRITE)
-        tunnel_flush(st, s);
+        mesh_tunnel_write_ready(st, s);
     if (st->used && !st->ended && st->send_credit && (ready & PLATFORM_SOCKET_POLL_READ))
         tunnel_drain_socket(st, s);
 }
@@ -705,6 +608,25 @@ static void tunnel_note_end(uint64_t listener_id, const char *name, bool clean,
     tunnel_unlock();
 }
 
+/* Transfer the counters out of the live stream as soon as it detaches.
+ * Later writes are added when the drain retires. The tunnel mutex is held. */
+static void tunnel_account_session_locked(struct mesh_tunnel_session *s)
+{
+    if (!s->listener_id)
+        return;
+    for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++) {
+        struct mesh_tunnel_listener *l = &g_listeners[i];
+        if (!l->used || l->id != s->listener_id)
+            continue;
+        l->bytes_to_peer += s->bytes_to_peer;
+        l->bytes_from_peer += s->bytes_from_peer;
+        if (s->last_byte_unix > l->last_activity_unix)
+            l->last_activity_unix = s->last_byte_unix;
+        s->bytes_to_peer = s->bytes_from_peer = 0;
+        return;
+    }
+}
+
 static void tunnel_service_close(struct mesh_stream *st,
                                  enum mesh_stream_refusal reason,
                                  const uint8_t *payload, size_t payload_len,
@@ -712,15 +634,28 @@ static void tunnel_service_close(struct mesh_stream *st,
 {
     (void)ctx;
     struct mesh_tunnel_session *s = st->service_state;
-    if (s && s->listener_id) {
+    if (s) {
         bool clean = false;
         const char *name = tunnel_end_name(reason, payload, payload_len, &clean);
-        tunnel_note_end(s->listener_id, name, clean,
-                        tunnel_now_unix());
+        if (s->listener_id)
+            tunnel_note_end(s->listener_id, name, clean, mesh_tunnel_now_unix());
+        if (st->remote_closed && clean) {
+            tunnel_lock();
+            if (mesh_tunnel_defer_close(s)) {
+                tunnel_account_session_locked(s);
+                st->service_state = NULL;
+            }
+            tunnel_unlock();
+        }
     }
-    /* The tunnel keeps no verdict a caller reads after the end: the slot
-     * goes back now instead of lingering. */
     mesh_stream_release(st);
+}
+
+void mesh_tunnel_session_retire(struct mesh_tunnel_session *s)
+{
+    mesh_tcp_poll_retire(&s->sock, s->poll_index);
+    tunnel_account_session_locked(s);
+    mesh_tunnel_session_free(s);
 }
 
 static void tunnel_service_release(struct mesh_stream *st, void *ctx)
@@ -728,22 +663,11 @@ static void tunnel_service_release(struct mesh_stream *st, void *ctx)
     (void)ctx;
     struct mesh_tunnel_session *s = st->service_state;
     st->service_state = NULL;
-    if (!s)
-        return;
-    tunnel_lock();
-    mesh_tcp_poll_retire(&s->sock, s->poll_index);
-    if (s->listener_id) {
-        for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
-            if (g_listeners[i].used && g_listeners[i].id == s->listener_id) {
-                g_listeners[i].bytes_to_peer += s->bytes_to_peer;
-                g_listeners[i].bytes_from_peer += s->bytes_from_peer;
-                if (s->last_byte_unix > g_listeners[i].last_activity_unix)
-                    g_listeners[i].last_activity_unix = s->last_byte_unix;
-            }
+    if (s) {
+        tunnel_lock();
+        mesh_tunnel_session_retire(s);
+        tunnel_unlock();
     }
-    tunnel_unlock();
-    memory_cleanse(s->pending, sizeof(s->pending));
-    free(s);
 }
 
 static bool tunnel_register_service(void)
@@ -754,7 +678,7 @@ static bool tunnel_register_service(void)
     /* The service checks the owner grant and the exact loopback port. */
     service.required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     service.on_open = tunnel_service_open;
-    service.on_data = tunnel_service_data;
+    service.on_data = mesh_tunnel_service_data;
     service.on_close = tunnel_service_close;
     service.on_tick = tunnel_service_tick;
     service.on_release = tunnel_service_release;
@@ -818,12 +742,11 @@ static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
     enum mesh_tunnel_refusal pairing = tunnel_pairing_check(peer, peer_static);
     if (pairing != MESH_TUNNEL_OK) {
         tunnel_note_end(listener_id, mesh_tunnel_refusal_string(pairing),
-                        false, tunnel_now_unix());
+                        false, mesh_tunnel_now_unix());
         mesh_tcp_socket_close(&accepted);
         return;
     }
-    struct mesh_tunnel_session *s =
-        zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
+    struct mesh_tunnel_session *s = mesh_tunnel_session_alloc();
     if (!s) {
         platform_socket_t drop = accepted;
         mesh_tcp_socket_close(&drop);
@@ -842,13 +765,13 @@ static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
         LOG_WARN(TUN_TAG, "tunnel connection refused by the stream layer: %s",
                  mesh_stream_refusal_string(r));
         tunnel_note_end(listener_id, mesh_stream_refusal_string(r), false,
-                        tunnel_now_unix());
+                        mesh_tunnel_now_unix());
         mesh_tcp_socket_close(&s->sock);
-        free(s);
+        mesh_tunnel_session_free(s);
         return;
     }
     if (relayed)
-        free(s);
+        mesh_tunnel_session_free(s);
     atomic_fetch_add(&g_tun_streams_opened, 1);
     tunnel_lock();
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
@@ -862,13 +785,16 @@ static bool tunnel_close_visit(struct mesh_stream *st, void *ctx)
     const uint64_t *listener_id = ctx;
     struct mesh_tunnel_session *s = st->service_state;
     if (s && s->listener_id == *listener_id && !st->ended)
-        tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
     return true;
 }
 
 static void tunnel_close_streams(uint64_t listener_id)
 {
     mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_close_visit, &listener_id);
+    tunnel_lock();
+    mesh_tunnel_cancel_drains(listener_id, NULL, 0);
+    tunnel_unlock();
 }
 
 static void tunnel_retire_broken_listeners(const struct mesh_tcp_poll_set *set)
@@ -972,7 +898,7 @@ static bool tunnel_poll_stream(struct mesh_stream *st, void *ctx)
     return true;
 }
 
-static void tunnel_poll_snapshot(struct mesh_tcp_poll_set *set)
+static int64_t tunnel_poll_snapshot(struct mesh_tcp_poll_set *set)
 {
     tunnel_lock();
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++) {
@@ -980,8 +906,12 @@ static void tunnel_poll_snapshot(struct mesh_tcp_poll_set *set)
         if (l->used)
             l->poll_index = mesh_tcp_poll_add(set, l->sock, PLATFORM_SOCKET_POLL_READ);
     }
+    /* Snapshot detached sockets first so a concurrent CLOSE cannot publish
+     * the same socket through both the live and detached paths. */
+    int64_t deadline_ms = mesh_tunnel_snapshot_drains(set);
     tunnel_unlock();
     mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_poll_stream, set);
+    return deadline_ms;
 }
 
 static bool tunnel_dispatch_stream(struct mesh_stream *st, void *ctx)
@@ -998,6 +928,9 @@ static bool tunnel_dispatch_stream(struct mesh_stream *st, void *ctx)
 
 static void tunnel_dispatch_ready(struct mesh_tcp_poll_set *set)
 {
+    tunnel_lock();
+    mesh_tunnel_dispatch_drains(set);
+    tunnel_unlock();
     tunnel_retire_broken_listeners(set);
     mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_dispatch_stream, set);
     tunnel_accept_ready(set);
@@ -1268,7 +1201,7 @@ static bool tunnel_deny_visit(struct mesh_stream *st, void *ctx)
     if (!s || s->listener_id != 0 || st->ended ||
         s->target_port != v->port || strncmp(s->peer, v->peer, 64) != 0)
         return true;
-    tunnel_end(st, MESH_TUNNEL_ENDED_TARGET_DENIED);
+    mesh_tunnel_end(st, MESH_TUNNEL_ENDED_TARGET_DENIED);
     v->closed++;
     return true;
 }
@@ -1301,6 +1234,9 @@ bool mesh_tunnel_deny(const char *peer_pairing_id, uint16_t port)
      * OPEN arriving later is refused by the allow check. */
     struct tunnel_deny_visit v = {peer_pairing_id, port, 0};
     mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_deny_visit, &v);
+    tunnel_lock();
+    mesh_tunnel_cancel_drains(0, peer_pairing_id, port);
+    tunnel_unlock();
     LOG_INFO(TUN_TAG, "deny: closed %zu live stream(s) for port %u",
              v.closed, (unsigned)port);
     if (!ok)
@@ -1341,8 +1277,7 @@ enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
         return MESH_TUNNEL_REFUSED_MALFORMED;
     if (!tunnel_io_available() || !platform_socket_set_nonblocking(sock, true))
         return MESH_TUNNEL_REFUSED_UNAVAILABLE;
-    struct mesh_tunnel_session *s =
-        zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
+    struct mesh_tunnel_session *s = mesh_tunnel_session_alloc();
     if (!s)
         return MESH_TUNNEL_REFUSED_UNAVAILABLE;
     s->sock = sock;
@@ -1358,13 +1293,11 @@ enum mesh_tunnel_refusal mesh_tunnel_attach_socket(
     enum mesh_stream_refusal r = tunnel_open_or_relay(
         peer_static, header, header_len, s, &stream_id, &relayed);
     if (r != MESH_STREAM_OK) {
-        memory_cleanse(s->prefix, sizeof(s->prefix));
-        free(s);
+        mesh_tunnel_session_free(s);
         return MESH_TUNNEL_REFUSED_UNAVAILABLE;
     }
     if (relayed) {
-        memory_cleanse(s->prefix, sizeof(s->prefix));
-        free(s);
+        mesh_tunnel_session_free(s);
     } else
         mesh_tcp_poll_wake();
     atomic_fetch_add(&g_tun_streams_opened, 1);
@@ -1410,6 +1343,7 @@ void mesh_tunnel_shutdown(void)
     mesh_tunnel_relay_shutdown();
     g_tun_registered = false;
     tunnel_lock();
+    mesh_tunnel_cancel_drains(0, NULL, 0);
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
         if (g_listeners[i].used)
             mesh_tcp_socket_close(&g_listeners[i].sock);
@@ -1426,6 +1360,14 @@ bool mesh_tunnel_test_io_start(void);
 void mesh_tunnel_test_listener_event(short events);
 
 bool mesh_tunnel_test_io_start(void) { return mesh_tcp_poll_start(&g_tun_poll_ops); }
+
+size_t mesh_tunnel_test_draining_count(void)
+{
+    tunnel_lock();
+    size_t count = mesh_tunnel_count_drains_locked();
+    tunnel_unlock();
+    return count;
+}
 
 void mesh_tunnel_test_listener_event(short events)
 {
@@ -1453,6 +1395,7 @@ void mesh_tunnel_test_bind(struct boot_svc_ctx *svc)
 void mesh_tunnel_test_reset(void)
 {
     tunnel_lock();
+    mesh_tunnel_cancel_drains(0, NULL, 0);
     for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
         if (g_listeners[i].used)
             mesh_tcp_socket_close(&g_listeners[i].sock);

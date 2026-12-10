@@ -7,7 +7,9 @@
 #include "config/mesh_tunnel.h"
 #include "platform/socket_compat.h"
 
-#define MESH_TCP_POLL_CAP (1u + MESH_TUNNEL_LISTENERS_MAX + MESH_STREAM_TABLE_MAX)
+/* A detached socket retired during snapshot construction stays pinned while
+ * its replacement can already be published by the live stream visitor. */
+#define MESH_TCP_POLL_CAP (1u + MESH_TUNNEL_LISTENERS_MAX + 2u * MESH_STREAM_TABLE_MAX)
 
 struct mesh_tcp_poll_set {
     platform_socket_pollfd fds[MESH_TCP_POLL_CAP];
@@ -16,7 +18,8 @@ struct mesh_tcp_poll_set {
 };
 
 struct mesh_tcp_poll_ops {
-    void (*snapshot)(struct mesh_tcp_poll_set *set);
+    /* Return the next monotonic deadline in milliseconds, or -1 if absent. */
+    int64_t (*snapshot)(struct mesh_tcp_poll_set *set);
     void (*dispatch)(struct mesh_tcp_poll_set *set);
 };
 
