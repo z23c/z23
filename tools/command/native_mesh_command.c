@@ -185,6 +185,26 @@ static void mesh_copy_fields(struct json_value *out,
 }
 
 /* Read the pairing_id this request addresses; true when it is well formed. */
+static bool mesh_peer_selector_char(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' ||
+           c == ':';
+}
+
+static bool mesh_peer_selector_valid(const char *s)
+{
+    if (!s || !s[0])
+        return false;
+    size_t len = strlen(s);
+    if (len > 128u)
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if (!mesh_peer_selector_char(s[i]))
+            return false;
+    return true;
+}
+
 static bool mesh_status_pairing_id(const struct zcl_command_request *request,
                                    const char **pairing_id)
 {
@@ -193,7 +213,7 @@ static bool mesh_status_pairing_id(const struct zcl_command_request *request,
                                                            : NULL;
     *pairing_id =
         input ? json_get_str(json_get(input, "pairing_id")) : NULL;
-    return mesh_id_is_valid(*pairing_id);
+    return mesh_peer_selector_valid(*pairing_id);
 }
 
 /* Outcome of the client-side wait for the node to admit a status request. */
@@ -252,7 +272,7 @@ void zcl_native_handle_ops_mesh_status(
         mesh_status_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                          ZCL_COMMAND_EXIT_INVALID, "MISSING_PAIRING_ID",
                          "normalize", false,
-                         "pairing_id (64 lowercase hex) is required",
+                         "pairing_id (MagicDNS alias, overlay IP, or 64-hex id) is required",
                          "pairing_id");
         return;
     }

@@ -48,6 +48,7 @@ struct fake_node {
     int opens, polls, reads, writes, resizes, closes, calls;
     unsigned open_cols, open_rows, resize_cols, resize_rows;
     bool open_has_geometry;
+    char open_params[256];
     char sent[CAP];
     size_t sent_len;
     bool ended;
@@ -223,6 +224,7 @@ static char *fake_rpc(void *ctx, const char *method, const char *params)
     n->calls++;
     if (strcmp(method, "mesh_terminal_open") == 0) {
         n->opens++;
+        (void)snprintf(n->open_params, sizeof(n->open_params), "%s", params);
         const struct json_value *cols = json_get(in, "cols");
         n->open_has_geometry = cols != NULL;
         n->open_cols = cols ? (unsigned)json_get_int(cols) : 0;
@@ -703,6 +705,23 @@ static int test_bad_pairing(void)
     return failures;
 }
 
+static int test_alias_pairing(void)
+{
+    int failures = 0;
+    TEST("mesh terminal attach: MagicDNS alias selector reaches node open RPC") {
+        struct fake_node n;
+        struct fake_term t;
+        fake_init(&n, &t);
+        n.end_at_read = 1;
+        n.evidence_reason = "worker-exited";
+        ASSERT_EQ(run(&n, &t, true, "r1.z23"), 0);
+        ASSERT_EQ(n.opens, 1);
+        ASSERT(strstr(n.open_params, "\"pairing_id\":\"r1.z23\"") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_active_hold(void)
 {
     int failures = 0;
@@ -1001,6 +1020,7 @@ int test_mesh_terminal_attach(void)
     failures += test_stop();
     failures += test_timeout();
     failures += test_bad_pairing();
+    failures += test_alias_pairing();
     failures += test_active_hold();
     failures += test_control_keys_reach_remote();
     failures += test_remote_end_messages();

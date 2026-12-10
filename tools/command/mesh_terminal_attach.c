@@ -244,7 +244,7 @@ static bool mta_call_id(struct mta *s, const char *method, const char *extra,
 
 static bool mta_open(struct mta *s, uint16_t cols, uint16_t rows)
 {
-    char fields[160];
+    char fields[208];
     int n = snprintf(fields, sizeof(fields), "\"pairing_id\":\"%s\"",
                      s->config->pairing_id);
     if (cols && rows)
@@ -698,12 +698,22 @@ static int mta_conclude(struct mta *s, enum mta_end end)
     return mta_conclude_local(s, end == MTA_END_STOP);
 }
 
+static bool mta_selector_char(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' ||
+           c == ':';
+}
+
 static bool mta_pairing_ok(const char *id)
 {
-    if (!id || strlen(id) != MTA_ID_HEX)
+    if (!id || !id[0])
         return false;
-    for (size_t i = 0; i < MTA_ID_HEX; i++)
-        if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f')))
+    size_t len = strlen(id);
+    if (len > 128u)
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if (!mta_selector_char(id[i]))
             return false;
     return true;
 }
@@ -717,7 +727,7 @@ int mesh_terminal_attach_run(const struct mesh_terminal_attach_config *config,
     if (!mta_pairing_ok(config->pairing_id)) {
         tty->diagnostic(tty->ctx,
                         "z23: refused: INVALID_PAIRING_ID: pairing_id must be "
-                        "64 lowercase hex chars");
+                        "a valid MagicDNS alias, overlay IP, or 64-hex id");
         return 2;
     }
     struct mta s;
