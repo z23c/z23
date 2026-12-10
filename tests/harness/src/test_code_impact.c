@@ -3054,11 +3054,58 @@ _test_next:;
     return failures;
 }
 
+static int test_code_guide_file_budgets(void)
+{
+    int failures = 0;
+    char cwd[1024];
+    struct zcl_command_reply guide;
+    zcl_command_reply_init(&guide, "zcl.test.code_guide.v1");
+    TEST("code.guide surfaces file_budgets for legacy and >=800-line governed files and omits small or non-governed paths") {
+        ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
+        struct json_value input;
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "paths",
+            "engine/composition/src/boot.c,"
+            "contexts/wallet/services/src/wallet_backup_service.c,"
+            "platform/modules/platform/src/host_admit.c,"
+            "tools/command/native_code_brief.c"));
+        struct zcl_command_context ctx = {.source_root = cwd};
+        struct zcl_command_request request = {.input = &input, .context = &ctx};
+        zcl_native_handle_code_guide(&request, &guide);
+        json_free(&input);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *fb = json_get(&guide.data, "file_budgets");
+        ASSERT(fb && fb->type == JSON_ARR && json_size(fb) == 2);
+        const struct json_value *b0 = json_at(fb, 0);
+        const struct json_value *b1 = json_at(fb, 1);
+        ASSERT(strcmp(json_get_str(json_get(b0, "path")),
+                      "engine/composition/src/boot.c") == 0);
+        ASSERT(json_get_bool(json_get(b0, "legacy")));
+        int64_t l0 = json_get_int(json_get(b0, "lines"));
+        int64_t m0 = json_get_int(json_get(b0, "limit"));
+        int64_t h0 = json_get_int(json_get(b0, "headroom"));
+        ASSERT(l0 > 1500 && m0 > 1500 && l0 <= m0 && h0 == m0 - l0);
+        ASSERT(strcmp(json_get_str(json_get(b1, "path")),
+                      "contexts/wallet/services/src/wallet_backup_service.c") == 0);
+        ASSERT(!json_get_bool(json_get(b1, "legacy")));
+        int64_t l1 = json_get_int(json_get(b1, "lines"));
+        int64_t m1 = json_get_int(json_get(b1, "limit"));
+        int64_t h1 = json_get_int(json_get(b1, "headroom"));
+        ASSERT(l1 >= 800 && m1 == 1500 && h1 == m1 - l1);
+        PASS();
+    }
+_test_next:;
+    zcl_command_reply_free(&guide);
+    return failures;
+}
+
 int test_code_impact(void)
 {
     int failures = 0;
     failures += test_code_group_merge_loss();
     failures += test_code_guide_capabilities();
+    failures += test_code_guide_file_budgets();
     failures += test_code_name_route_order();
     failures += test_code_navigation_selected_root();
     failures += test_code_territory_selected_root();

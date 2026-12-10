@@ -104,6 +104,14 @@ struct cb_cap {
     int line;
 };
 
+struct cb_budget {
+    char path[CB_PATH_CAP];
+    int64_t lines;
+    int64_t limit;
+    int64_t headroom;
+    bool legacy;
+};
+
 struct cb_brief {
     char paths[CB_MAX_PATHS][CB_PATH_CAP];
     size_t npaths;
@@ -117,6 +125,9 @@ struct cb_brief {
     struct cb_cap caps[CB_MAX_PATHS];
     size_t ncaps;
     bool cut_caps;
+    struct cb_budget budgets[CB_MAX_PATHS];
+    size_t nbudgets;
+    bool cut_budgets;
     struct cb_fact facts[CB_MAX_FACTS];
     size_t nfacts;
     size_t facts_total; /* every fact the paths name; rows can fall short of it */
@@ -558,6 +569,146 @@ static void cb_collect_capabilities(struct cb_brief *b)
         (void)snprintf(c->caps, sizeof(c->caps), "%s", row.caps);
         (void)snprintf(c->source, sizeof(c->source), "%s", row.source);
         c->line = row.line;
+    }
+}
+
+static bool cb_has_prefix_in(const char *p, const char *const *list, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (strncmp(p, list[i], strlen(list[i])) == 0)
+            return true;
+    return false;
+}
+
+static bool cb_size_governed(const char *p)
+{
+    static const char *const roots[] = {
+        "core/", "engine/", "contexts/", "cognition/", "platform/"
+    };
+    static const char *const skips[] = {
+        "/test/", "/build/", "/vendor/", "/.claude/", "/test-tmp/", "/planted/"
+    };
+    static const char *const allow[] = {
+        "core/modules/chain/src/sha3_windows.c",
+        "core/modules/sapling/src/bn254.c",
+        "core/modules/sapling/src/bls12_381.c",
+        "contexts/wallet/domain/src/mnemonic.c"
+    };
+    size_t len = strlen(p);
+    if (len < 2 || strcmp(p + len - 2, ".c") != 0)
+        return false;
+    if (!cb_has_prefix_in(p, roots, sizeof(roots) / sizeof(roots[0])))
+        return false;
+    for (size_t i = 0; i < sizeof(skips) / sizeof(skips[0]); i++)
+        if (strstr(p, skips[i]) != NULL)
+            return false;
+    for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++)
+        if (strcmp(p, allow[i]) == 0)
+            return false;
+    return true;
+}
+
+static const char *cb_skip_ws(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+    return p;
+}
+
+static int64_t cb_parse_baseline_line(const char *p, const char *le,
+                                      const char *path, size_t plen)
+{
+    p = cb_skip_ws(p, le);
+    if (p >= le || *p == '#' || (size_t)(le - p) <= plen)
+        return 0;
+    if (memcmp(p, path, plen) != 0 || (p[plen] != ' ' && p[plen] != '\t'))
+        return 0;
+    const char *q = cb_skip_ws(p + plen, le);
+    int64_t val = 0;
+    while (q < le && *q >= '0' && *q <= '9' && val < 10000000)
+        val = val * 10 + (*q++ - '0');
+    q = cb_skip_ws(q, le);
+    if (q < le && *q != '\r' && *q != '#')
+        return 0;
+    return val;
+}
+
+static int64_t cb_baseline_limit(const char *text, size_t len, const char *path)
+{
+    size_t plen = strlen(path);
+    const char *p = text;
+    const char *end = text + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        int64_t val = cb_parse_baseline_line(p, nl ? nl : end, path, plen);
+        if (val > 0)
+            return val;
+        p = nl ? nl + 1 : end;
+    }
+    return 0;
+}
+
+static int64_t cb_count_newlines(const char *root, const char *rel)
+{
+    char full[CB_PATH_CAP + 1024];
+    int n = snprintf(full, sizeof(full), "%s/%s", root, rel);
+    if (n <= 0 || (size_t)n >= sizeof(full))
+        return -1;
+    FILE *fp = fopen(full, "rb");
+    if (!fp)
+        return -1;
+    char buf[8192];
+    int64_t lines = 0;
+    size_t got = 0;
+    while ((got = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        for (size_t i = 0; i < got; i++)
+            if (buf[i] == '\n')
+                lines++;
+    }
+    bool err = ferror(fp) != 0;
+    if (fclose(fp) != 0 || err)
+        return -1;
+    return lines;
+}
+
+static const char *cb_load_size_baseline(struct cb_brief *b, size_t *len_out)
+{
+    *len_out = 0;
+    char bp[CB_PATH_CAP + 1024];
+    int bn = snprintf(bp, sizeof(bp),
+                      "%s/tools/lint/file_size_policy_baseline.txt", b->root);
+    if (bn <= 0 || (size_t)bn >= sizeof(bp))
+        return NULL;
+    return code_read_source_file(b->fr, bp, 65536u, len_out);
+}
+
+static void cb_collect_file_budgets(struct cb_brief *b)
+{
+    if (!b->root || !b->root[0] || !b->fr || b->npaths == 0)
+        return;
+    const char *base_text = NULL;
+    size_t base_len = 0;
+    bool loaded = false;
+    for (size_t i = 0; i < b->npaths && b->nbudgets < CB_MAX_PATHS; i++) {
+        if (!cb_size_governed(b->paths[i]))
+            continue;
+        if (!loaded) {
+            loaded = true;
+            base_text = cb_load_size_baseline(b, &base_len);
+        }
+        int64_t lines = cb_count_newlines(b->root, b->paths[i]);
+        if (lines < 0)
+            continue;
+        int64_t rec = base_text ? cb_baseline_limit(base_text, base_len, b->paths[i]) : 0;
+        bool legacy = rec > 0;
+        if (!legacy && lines < 800)
+            continue;
+        struct cb_budget *fb = &b->budgets[b->nbudgets++];
+        (void)snprintf(fb->path, sizeof(fb->path), "%s", b->paths[i]);
+        fb->lines = lines;
+        fb->limit = legacy ? rec : 1500;
+        fb->headroom = fb->limit - lines;
+        fb->legacy = legacy;
     }
 }
 
@@ -1479,11 +1630,13 @@ static bool cb_push_failure(struct json_value *data, const struct cb_brief *b)
 static bool cb_push_cut(struct json_value *data, const struct cb_brief *b)
 {
     static const char *const names[] = {"lessons", "failure", "capabilities",
-                                        "facts", "tests", "owner_rules",
-                                        "owners", "revision", "next"};
+                                        "file_budgets", "facts", "tests",
+                                        "owner_rules", "owners", "revision",
+                                        "next"};
     const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_caps,
-                          b->cut_facts, b->cut_tests, b->cut_rules,
-                          b->cut_owners, b->cut_revision, b->cut_next};
+                          b->cut_budgets, b->cut_facts, b->cut_tests,
+                          b->cut_rules, b->cut_owners, b->cut_revision,
+                          b->cut_next};
     struct json_value arr;
     bool any = false, ok = true;
     json_init(&arr);
@@ -1534,6 +1687,32 @@ static bool cb_push_capabilities(struct json_value *data,
         json_free(&o);
     }
     if (ok) ok = json_push_kv(data, "capabilities", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+static bool cb_push_file_budgets(struct json_value *data,
+                                 const struct cb_brief *b)
+{
+    if (b->nbudgets == 0)
+        return true;
+    struct json_value arr;
+    bool ok = true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (size_t i = 0; ok && i < b->nbudgets; i++) {
+        struct json_value o;
+        json_init(&o);
+        json_set_object(&o);
+        ok = json_push_kv_str(&o, "path", b->budgets[i].path) &&
+             json_push_kv_int(&o, "lines", b->budgets[i].lines) &&
+             json_push_kv_int(&o, "limit", b->budgets[i].limit) &&
+             json_push_kv_int(&o, "headroom", b->budgets[i].headroom) &&
+             json_push_kv_bool(&o, "legacy", b->budgets[i].legacy) &&
+             json_push_back(&arr, &o);
+        json_free(&o);
+    }
+    if (ok) ok = json_push_kv(data, "file_budgets", &arr);
     json_free(&arr);
     return ok;
 }
@@ -1660,7 +1839,8 @@ static bool cb_build(const struct cb_brief *b, struct json_value *data)
     json_set_object(data);
     return json_push_kv_str(data, "schema", "zcl.code_guide_brief.v1") &&
            cb_push_provenance(data, b) && cb_push_routing(data, b) &&
-           cb_push_capabilities(data, b) && cb_push_facts(data, b) &&
+           cb_push_capabilities(data, b) && cb_push_file_budgets(data, b) &&
+           cb_push_facts(data, b) &&
            cb_push_lesson_evidence(data, b) &&
            ((b->cut_next && b->nnext == 0) || cb_push_next_cmds(data, b)) &&
            cb_push_cut(data, b);
@@ -1680,6 +1860,9 @@ static bool cb_reduce(struct cb_brief *b)
     } else if (b->ncaps) {
         b->ncaps--;
         b->cut_caps = true;
+    } else if (b->nbudgets) {
+        b->nbudgets--;
+        b->cut_budgets = true;
     } else if (b->nfacts) {
         b->nfacts--;
         b->cut_facts = true;
@@ -1762,6 +1945,7 @@ void zcl_code_brief_render(const struct zcl_command_request *request,
     cb_collect_owners(b, zcl_native_source_root(request));
     cb_collect_tests(b);
     cb_collect_capabilities(b);
+    cb_collect_file_budgets(b);
     cb_collect_facts(b);
     cb_collect_failure(b);
     cb_collect_lessons(request, b);
