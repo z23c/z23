@@ -47,7 +47,7 @@
 #define FBC_TIMEOUT_DEFAULT_S 300
 #define FBC_TIMEOUT_MAX_S 1800
 #define FBC_POLL_MS 2000
-#define FBC_BOUND_PEERS_MAX 4u
+#define FBC_BOUND_PEERS_MAX 8u
 #define FBC_OFFER_CMD "fleet.bundle.offer"
 #define FBC_FETCH_CMD "fleet.bundle.fetch"
 
@@ -436,12 +436,11 @@ void zcl_native_fleet_bundle_offer_checked(const char *file, const char *sha256,
 
 struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;
-    const char *peer;
-    const char *endpoint;
+    const char *peer, *endpoint;
     bool peer_is_noise;
     uint8_t peer_noise_fp[32];
-    int64_t timeout_s;
-    int64_t provider_hint_count;
+    struct zcl_fleet_bundle_peer_list extra_peers;
+    int64_t timeout_s, provider_hint_count;
 };
 
 static bool fbc_parse_hex32(const struct json_value *input, const char *key,
@@ -478,6 +477,11 @@ static bool fbc_parse_selector(const struct json_value *input, struct zcl_comman
     }
     if (in->peer && !in->peer_is_noise && !zcl_fleet_bundle_peer_is_onion(in->peer)) {
         fbc_fail(reply, "BAD_PEER", "peer must be a v3 .onion name or noise:<64 lowercase hex>",
+                 false, false, FBC_FETCH_CMD);
+        return false;
+    }
+    if (!zcl_fleet_bundle_parse_peers(input, &in->extra_peers)) {
+        fbc_fail(reply, "BAD_PEER", "peers must be 1..8 v3 .onion or noise:<64 lowercase hex> selectors",
                  false, false, FBC_FETCH_CMD);
         return false;
     }
@@ -585,24 +589,40 @@ static bool fbc_add_peer(const char *peer, struct zcl_command_reply *reply)
     return !refused;
 }
 
+static size_t fbc_resolve_selector(const char *peer, bool is_noise, const uint8_t fp[32],
+                                   uint64_t *bound, size_t count)
+{
+    uint64_t tmp[FBC_BOUND_PEERS_MAX];
+    size_t got = is_noise
+        ? boot_zcode_swarm_peers_for_noise(fp, tmp, FBC_BOUND_PEERS_MAX)
+        : boot_zcode_swarm_peers_for_onion(peer, tmp, FBC_BOUND_PEERS_MAX);
+    return zcl_fleet_bundle_append_providers(bound, count, FBC_BOUND_PEERS_MAX, tmp, got);
+}
+
+static void fbc_bind_providers(struct fbc_fetch_in *in, uint64_t bound[FBC_BOUND_PEERS_MAX])
+{
+    if (in->args.local_only || (!in->peer && in->extra_peers.count == 0)) return;
+    size_t n = 0;
+    bool any_onion = (in->peer && !in->peer_is_noise);
+    if (in->peer) n = fbc_resolve_selector(in->peer, in->peer_is_noise, in->peer_noise_fp, bound, n);
+    for (size_t i = 0; i < in->extra_peers.count; i++) {
+        if (!in->extra_peers.is_noise[i]) any_onion = true;
+        n = fbc_resolve_selector(in->extra_peers.raw[i], in->extra_peers.is_noise[i],
+                                 in->extra_peers.noise_fp[i], bound, n);
+    }
+    in->args.providers = bound;
+    in->args.provider_count = n;
+    in->args.providers_required = !any_onion;
+}
+
 static void fbc_fetch_resident(struct vcs_package_store *store,
                                struct fbc_fetch_in *in,
                                struct zcl_command_reply *reply)
 {
     in->args.now = (uint64_t)platform_time_wall_unix();
     in->args.day = (int64_t)(in->args.now / 86400u);
-    /* Noise selection requires a matched session, even while the endpoint dial
-     * is pending. Legacy onion selection supplies a provider hint. */
     uint64_t bound[FBC_BOUND_PEERS_MAX];
-    if (in->peer && !in->args.local_only) {
-        in->args.provider_count = in->peer_is_noise
-            ? boot_zcode_swarm_peers_for_noise(
-                  in->peer_noise_fp, bound, FBC_BOUND_PEERS_MAX)
-            : boot_zcode_swarm_peers_for_onion(
-                  in->peer, bound, FBC_BOUND_PEERS_MAX);
-        in->args.providers = bound;
-        in->args.providers_required = in->peer_is_noise;
-    }
+    fbc_bind_providers(in, bound);
     struct zcl_fleet_bundle_outcome o;
     if (zcl_fleet_bundle_fetch_step(store, vcs_swarm_engine_global(),
                                     &in->args, &o) ==
@@ -882,7 +902,8 @@ static void fbc_fetch_poll(struct fbc_fetch_in *in,
 {
     struct json_value fwd;
     if (!fbc_fwd_object(in, &fwd) ||
-        (in->peer && !json_push_kv_str(&fwd, "peer", in->peer))) {
+        (in->peer && !json_push_kv_str(&fwd, "peer", in->peer)) ||
+        !zcl_fleet_bundle_push_peers_json(&fwd, &in->extra_peers)) {
         json_free(&fwd);
         fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode the request", false, false, FBC_FETCH_CMD);
         return;
@@ -979,13 +1000,21 @@ static void fbc_fetch_remote(struct fbc_fetch_in *in,
                  false, false, FBC_FETCH_CMD);
         return;
     }
-    if (in->peer && fbc_check_local(in, reply) != FBC_LOCAL_MISS)
+    if ((in->peer || in->extra_peers.count > 0) && fbc_check_local(in, reply) != FBC_LOCAL_MISS)
         return;
     if (!continuation && !in->endpoint && fbc_board_inline(in, reply))
         return;
     if (in->peer) {
         const char *route = in->peer_is_noise ? in->endpoint : in->peer;
         if (route && !fbc_add_peer(route, reply)) return;
+    }
+    for (size_t i = 0; i < in->extra_peers.count; i++) {
+        if (!in->extra_peers.is_noise[i]) {
+            struct zcl_command_reply ignore;
+            zcl_command_reply_init(&ignore, "zcl.fleet_bundle_fetch.v1");
+            (void)fbc_add_peer(in->extra_peers.raw[i], &ignore);
+            zcl_command_reply_free(&ignore);
+        }
     }
     fbc_fetch_poll(in, reply);
 }

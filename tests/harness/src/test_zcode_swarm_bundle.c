@@ -2071,6 +2071,7 @@ static int bundle_case_resident_selector(void)
 
 static int bundle_case_inbound_tor_peers(void);
 static int bundle_case_direct_noise_peers(void);
+static int bundle_case_multi_peer_swarm(void);
 
 static bool bundle_exact_frame(struct sw_node *n, uint64_t peer,
                                 const uint8_t root[32])
@@ -2571,6 +2572,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_local_rpc();
     failures += bundle_case_inbound_tor_peers();
     failures += bundle_case_direct_noise_peers();
+    failures += bundle_case_multi_peer_swarm();
     failures += bundle_case_served_receipt();
     failures += bundle_case_roundtrip("1 B", "b1", 1u);
     failures += bundle_case_roundtrip("1 MiB + 1 B", "b2",
@@ -2907,5 +2909,209 @@ static int bundle_case_direct_noise_peers(void)
     vcs_zcode_work_node_free(work);
     sw_node_close(&n);
     test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
+static int bundle_case_multi_peer_parse(void)
+{
+    int failures = 0;
+    const char *noise_a =
+        "noise:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *onion_b =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:8033";
+    struct zcl_fleet_bundle_peer_list list;
+    struct json_value in;
+
+    json_init(&in); json_set_object(&in);
+    SW_CHECK("multi-peer: absent peers parses empty",
+             zcl_fleet_bundle_parse_peers(&in, &list) && list.count == 0);
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    struct json_value arr;
+    json_init(&arr); json_set_array(&arr);
+    struct json_value s;
+    json_init(&s); json_set_str(&s, noise_a); json_push_back(&arr, &s); json_free(&s);
+    json_init(&s); json_set_str(&s, onion_b); json_push_back(&arr, &s); json_free(&s);
+    json_init(&s); json_set_str(&s, noise_a); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "peers", &arr);
+    json_free(&arr);
+    SW_CHECK("multi-peer: valid mixed peers deduplicates noise+onion",
+             zcl_fleet_bundle_parse_peers(&in, &list) && list.count == 2 &&
+             list.is_noise[0] && !list.is_noise[1]);
+    struct json_value fwd;
+    json_init(&fwd); json_set_object(&fwd);
+    SW_CHECK("multi-peer: push_peers_json serializes peers array",
+             zcl_fleet_bundle_push_peers_json(&fwd, &list) &&
+             json_size(json_get(&fwd, "peers")) == 2);
+    json_free(&fwd);
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    json_push_kv_str(&in, "peers", noise_a);
+    SW_CHECK("multi-peer: non-array peers refused fail-closed",
+             !zcl_fleet_bundle_parse_peers(&in, &list));
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, "1.2.3.4:8033"); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "peers", &arr);
+    json_free(&arr);
+    SW_CHECK("multi-peer: clearnet IP in peers refused fail-closed",
+             !zcl_fleet_bundle_parse_peers(&in, &list));
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    json_init(&arr); json_set_array(&arr);
+    json_push_kv(&in, "peers", &arr);
+    json_free(&arr);
+    SW_CHECK("multi-peer: empty peers array refused fail-closed",
+             !zcl_fleet_bundle_parse_peers(&in, &list));
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    json_init(&arr); json_set_array(&arr);
+    json_init(&s); json_set_str(&s, "noise:xyz"); json_push_back(&arr, &s); json_free(&s);
+    json_push_kv(&in, "peers", &arr);
+    json_free(&arr);
+    SW_CHECK("multi-peer: malformed noise selector refused fail-closed",
+             !zcl_fleet_bundle_parse_peers(&in, &list));
+    json_free(&in);
+
+    json_init(&in); json_set_object(&in);
+    json_init(&arr); json_set_array(&arr);
+    for (size_t i = 0; i <= ZCL_FLEET_BUNDLE_PEERS_MAX; i++) {
+        json_init(&s); json_set_str(&s, noise_a); json_push_back(&arr, &s); json_free(&s);
+    }
+    json_push_kv(&in, "peers", &arr);
+    json_free(&arr);
+    SW_CHECK("multi-peer: >8 peers refused fail-closed",
+             !zcl_fleet_bundle_parse_peers(&in, &list));
+    json_free(&in);
+
+    uint64_t bound[4] = {0};
+    const uint64_t a1[2] = {10, 20};
+    const uint64_t a2[3] = {20, 30, 40};
+    size_t n = zcl_fleet_bundle_append_providers(bound, 0, 4, a1, 2);
+    n = zcl_fleet_bundle_append_providers(bound, n, 4, a2, 3);
+    SW_CHECK("multi-peer: append_providers deduplicates handles",
+             n == 4 && bound[0] == 10 && bound[1] == 20 &&
+             bound[2] == 30 && bound[3] == 40);
+    return failures;
+}
+
+static size_t bundle_deliver_counted(struct sw_node *from, uint64_t from_h,
+                                     struct sw_node *to, uint64_t to_h,
+                                     uint64_t now)
+{
+    size_t replies = 0;
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t frame_len = 0;
+    uint64_t target = 0;
+    while (vcs_swarm_engine_next_outbound(from->engine, from_h, &target, frame,
+                                          &frame_len)) {
+        struct vcs_swarm_frame_result served = vcs_swarm_engine_handle_frame(
+            to->engine, to_h, frame, frame_len, SW_DAY, now);
+        if (served.reply && served.reply_len > 0) {
+            replies++;
+            struct vcs_swarm_frame_result got = vcs_swarm_engine_handle_frame(
+                from->engine, from_h, served.reply, served.reply_len, SW_DAY,
+                now);
+            free(got.reply);
+        }
+        free(served.reply);
+    }
+    return replies;
+}
+
+static enum zcl_fleet_bundle_status mp_pump_two_seeders(
+    struct sw_node *leech, struct sw_node *seed_a, struct sw_node *seed_b,
+    struct zcl_fleet_bundle_fetch_args *args,
+    struct zcl_fleet_bundle_outcome *got, size_t *from_a, size_t *from_b)
+{
+    enum zcl_fleet_bundle_status st = ZCL_FLEET_BUNDLE_PENDING;
+    *from_a = 0;
+    *from_b = 0;
+    for (int r = 0; r < BUNDLE_ROUNDS && st == ZCL_FLEET_BUNDLE_PENDING; r++) {
+        args->day = SW_DAY;
+        args->now = (uint64_t)(r + 2);
+        st = zcl_fleet_bundle_fetch_step(leech->store, leech->engine, args, got);
+        if (st != ZCL_FLEET_BUNDLE_PENDING)
+            break;
+        args->continuation = true;
+        vcs_swarm_engine_tick(leech->engine, SW_DAY, args->now);
+        *from_a += bundle_deliver_counted(leech, 301, seed_a, 401, args->now);
+        *from_b += bundle_deliver_counted(leech, 302, seed_b, 402, args->now);
+    }
+    return st;
+}
+
+static bool mp_setup_seeders(struct sw_node *seed_a, struct sw_node *seed_b,
+                             struct sw_node *leech, uint8_t *orig,
+                             struct zcl_fleet_bundle_outcome *oa)
+{
+    uint8_t ka[33], kb[33], kl[33];
+    sw_key(91, ka); sw_key(92, kb); sw_key(93, kl);
+    if (!vcs_swarm_engine_peer_add(seed_a->engine, 401, kl) ||
+        !vcs_swarm_engine_peer_add(seed_b->engine, 402, kl) ||
+        !vcs_swarm_engine_peer_add(leech->engine, 301, ka) ||
+        !vcs_swarm_engine_peer_add(leech->engine, 302, kb))
+        return false;
+    bundle_fill(orig, 4u * VCS_PACKAGE_CHUNK_BYTES);
+    char pa[1200], pb[1200];
+    bundle_make_path(pa, sizeof(pa), seed_a, "shared.bundle");
+    bundle_make_path(pb, sizeof(pb), seed_b, "shared.bundle");
+    struct zcl_fleet_bundle_outcome ob;
+    return bundle_write_file(pa, orig, 4u * VCS_PACKAGE_CHUNK_BYTES) &&
+           bundle_write_file(pb, orig, 4u * VCS_PACKAGE_CHUNK_BYTES) &&
+           zcl_fleet_bundle_offer(seed_a->store, seed_a->engine, pa, oa) == ZCL_FLEET_BUNDLE_DONE &&
+           zcl_fleet_bundle_offer(seed_b->store, seed_b->engine, pb, &ob) == ZCL_FLEET_BUNDLE_DONE &&
+           memcmp(oa->root, ob.root, 32) == 0;
+}
+
+static int bundle_case_multi_peer_swarm(void)
+{
+    int failures = bundle_case_multi_peer_parse();
+    struct sw_node seed_a, seed_b, leech;
+    memset(&seed_a, 0, sizeof(seed_a));
+    memset(&seed_b, 0, sizeof(seed_b));
+    memset(&leech, 0, sizeof(leech));
+    uint8_t *orig = malloc(4u * VCS_PACKAGE_CHUNK_BYTES);
+    bool open = orig &&
+        sw_node_open(&seed_a, "mpseeda", sw_score_contributor) &&
+        sw_node_open(&seed_b, "mpseedb", sw_score_contributor) &&
+        sw_node_open(&leech, "mpleech", sw_score_contributor);
+    SW_CHECK("multi-peer swarm: 3-node fixture opened", open);
+    struct zcl_fleet_bundle_outcome oa, got;
+    bool offered = open && mp_setup_seeders(&seed_a, &seed_b, &leech, orig, &oa);
+    SW_CHECK("multi-peer swarm: both seeders hold identical CAS root", offered);
+    if (offered) {
+        bundle_deliver(&seed_a, 401, &leech, 301, 1);
+        bundle_deliver(&seed_b, 402, &leech, 302, 1);
+        char out_path[1200];
+        bundle_make_path(out_path, sizeof(out_path), &leech, "swarmed.bundle");
+        const uint64_t providers[2] = {301, 302};
+        struct zcl_fleet_bundle_fetch_args args;
+        bundle_args(&args, &oa, out_path);
+        args.providers = providers;
+        args.provider_count = 2;
+        args.providers_required = true;
+        size_t from_a = 0, from_b = 0;
+        enum zcl_fleet_bundle_status st = mp_pump_two_seeders(
+            &leech, &seed_a, &seed_b, &args, &got, &from_a, &from_b);
+        bool m0600 = false;
+        SW_CHECK("multi-peer swarm: 256 KiB bundle completes from 2 simultaneous seeders",
+                 st == ZCL_FLEET_BUNDLE_DONE &&
+                 bundle_file_equals(out_path, orig, 4u * VCS_PACKAGE_CHUNK_BYTES, &m0600) &&
+                 m0600 && from_a > 0 && from_b > 0);
+    }
+    free(orig);
+    sw_node_close(&seed_a);
+    sw_node_close(&seed_b);
+    sw_node_close(&leech);
+    test_rm_rf_recursive(seed_a.datadir);
+    test_rm_rf_recursive(seed_b.datadir);
+    test_rm_rf_recursive(leech.datadir);
     return failures;
 }

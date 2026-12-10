@@ -13,10 +13,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct json_value;
 struct vcs_package_store;
 struct vcs_swarm_engine;
 struct zcl_command_request;
 struct zcl_command_reply;
+
+#define ZCL_FLEET_BUNDLE_PEERS_MAX 8u
+
+struct zcl_fleet_bundle_peer_list {
+    size_t count;
+    const char *raw[ZCL_FLEET_BUNDLE_PEERS_MAX];
+    bool is_noise[ZCL_FLEET_BUNDLE_PEERS_MAX];
+    uint8_t noise_fp[ZCL_FLEET_BUNDLE_PEERS_MAX][32];
+};
 
 /* Resident RPC continuation: the public command always starts a fetch. */
 void zcl_native_fleet_bundle_fetch_continue(const struct zcl_command_request *request,
@@ -113,6 +123,24 @@ enum zcl_fleet_bundle_peer_state {
 /* True when a getpeerinfo `addr` names the onion host of `peer` (a ":port"
  * on either side is ignored). False unless `peer` is a v3 onion name. */
 bool zcl_fleet_bundle_addr_is_peer(const char *peer, const char *addr);
+
+/* Parse optional "peers" JSON array (1..ZCL_FLEET_BUNDLE_PEERS_MAX valid
+ * v3 .onion or noise:<64hex> strings, deduplicated). Returns true with
+ * out->count == 0 when "peers" is absent; returns false on any malformed
+ * type, empty/oversized array, or invalid peer selector (fail closed). */
+bool zcl_fleet_bundle_parse_peers(const struct json_value *input,
+                                  struct zcl_fleet_bundle_peer_list *out);
+
+/* Append unique swarm handles from `add[0..add_count)` into `bound[0..cap)`.
+ * Returns the updated count. */
+size_t zcl_fleet_bundle_append_providers(uint64_t *bound, size_t count,
+                                         size_t cap, const uint64_t *add,
+                                         size_t add_count);
+
+/* Copy a non-empty peer list into `dst["peers"]` as a JSON array. Returns true
+ * when list is empty or successfully serialized. */
+bool zcl_fleet_bundle_push_peers_json(
+    struct json_value *dst, const struct zcl_fleet_bundle_peer_list *list);
 
 /* True when a getpeerinfo `noise_peer_fingerprint_sha3` matches a
  * `noise:<64hex>` peer identifier. False for non-Noise peers. */

@@ -10,6 +10,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha256.h"
+#include "json/json.h"
 #include "platform/file_metadata.h"
 #include "platform/path_compat.h"
 #include "platform/private_file.h"
@@ -494,4 +495,97 @@ bool zcl_fleet_bundle_timeout_summary(char *out, size_t cap, const char *peer,
                      "the named peer %s: peer state is unknown (the node's "
                      "peer list could not be read); retry", peer);
     return n > 0 && (size_t)n < cap;
+}
+
+static bool zfb_peer_list_has(const struct zcl_fleet_bundle_peer_list *list,
+                              const char *peer)
+{
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->raw[i], peer) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool zfb_parse_peer_item(const struct json_value *item,
+                                struct zcl_fleet_bundle_peer_list *out)
+{
+    const char *peer =
+        (item && item->type == JSON_STR) ? json_get_str(item) : NULL;
+    if (!peer || !peer[0])
+        return false;
+    uint8_t fp[32];
+    bool is_noise = zcl_fleet_bundle_peer_is_noise(peer, fp);
+    if (!is_noise && !zcl_fleet_bundle_peer_is_onion(peer))
+        return false;
+    if (zfb_peer_list_has(out, peer))
+        return true;
+    size_t idx = out->count++;
+    out->raw[idx] = peer;
+    out->is_noise[idx] = is_noise;
+    if (is_noise)
+        memcpy(out->noise_fp[idx], fp, sizeof(fp));
+    return true;
+}
+
+bool zcl_fleet_bundle_parse_peers(const struct json_value *input,
+                                  struct zcl_fleet_bundle_peer_list *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    const struct json_value *arr = input ? json_get(input, "peers") : NULL;
+    if (!arr)
+        return true;
+    if (arr->type != JSON_ARR)
+        return false;
+    size_t n = json_size(arr);
+    if (n == 0 || n > ZCL_FLEET_BUNDLE_PEERS_MAX)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!zfb_parse_peer_item(json_at(arr, i), out))
+            return false;
+    }
+    return out->count > 0;
+}
+
+size_t zcl_fleet_bundle_append_providers(uint64_t *bound, size_t count,
+                                         size_t cap, const uint64_t *add,
+                                         size_t add_count)
+{
+    if (!bound || !add)
+        return count;
+    for (size_t i = 0; i < add_count && count < cap; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < count; j++) {
+            if (bound[j] == add[i]) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            bound[count++] = add[i];
+    }
+    return count;
+}
+
+bool zcl_fleet_bundle_push_peers_json(
+    struct json_value *dst, const struct zcl_fleet_bundle_peer_list *list)
+{
+    if (!dst || !list || list->count == 0)
+        return true;
+    struct json_value arr;
+    json_init(&arr);
+    json_set_array(&arr);
+    bool ok = true;
+    for (size_t i = 0; ok && i < list->count; i++) {
+        struct json_value s;
+        json_init(&s);
+        json_set_str(&s, list->raw[i]);
+        ok = json_push_back(&arr, &s);
+        json_free(&s);
+    }
+    ok = ok && json_push_kv(dst, "peers", &arr);
+    json_free(&arr);
+    return ok;
 }
