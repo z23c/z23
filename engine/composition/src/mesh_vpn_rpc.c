@@ -93,6 +93,24 @@ static void vpn_push_status_json(struct json_value *out,
                      (int64_t)st->tun.spoofed_refused);
     json_push_kv_int(out, "tun_out_ok", (int64_t)st->tun.outbound_ok);
     json_push_kv_int(out, "tun_out_refused", (int64_t)st->tun.outbound_refused);
+    json_push_kv_int(out, "relay_sessions_opened",
+                     (int64_t)st->relay.sessions_opened);
+    json_push_kv_int(out, "relay_sessions_spliced",
+                     (int64_t)st->relay.sessions_spliced);
+    json_push_kv_int(out, "relay_sessions_refused",
+                     (int64_t)st->relay.sessions_refused);
+    json_push_kv_int(out, "relay_active_sessions",
+                     (int64_t)st->relay.active_sessions);
+    json_push_kv_int(out, "relay_bytes_relayed",
+                     (int64_t)st->relay.bytes_relayed);
+    json_push_kv_int(out, "distcc_dispatched", (int64_t)st->distcc.dispatched);
+    json_push_kv_int(out, "distcc_remote_ok", (int64_t)st->distcc.remote_ok);
+    json_push_kv_int(out, "distcc_remote_fail",
+                     (int64_t)st->distcc.remote_fail);
+    json_push_kv_int(out, "distcc_remote_obj_bytes",
+                     (int64_t)st->distcc.remote_obj_bytes);
+    json_push_kv_int(out, "distcc_active_inflight",
+                     (int64_t)st->distcc.active_inflight);
     json_push_kv_int(out, "ping_handled", (int64_t)st->ping_handled);
 
     struct json_value peers;

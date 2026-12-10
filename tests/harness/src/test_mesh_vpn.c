@@ -15,6 +15,7 @@
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_terminal.h"
 #include "config/mesh_ping.h"
+#include "config/mesh_relay.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tun.h"
 #include "config/mesh_tunnel.h"
@@ -1366,6 +1367,370 @@ static int run_vpn_autostart_arg_tests(void)
     return failures;
 }
 
+struct relay_loop_capture {
+    uint32_t delivered_handle;
+    uint8_t delivered_origin[32];
+    uint8_t delivered_relay[32];
+    unsigned delivered_count;
+    char client_rx[128];
+    size_t client_rx_len;
+    char dest_rx[128];
+    size_t dest_rx_len;
+    unsigned client_closed;
+    enum mesh_stream_refusal client_close_reason;
+    unsigned dest_closed;
+    enum mesh_stream_refusal dest_close_reason;
+};
+
+static bool relay_test_on_deliver(const uint8_t origin_pubkey[32],
+                                  const uint8_t relay_pubkey[32],
+                                  uint32_t handle, void *ctx)
+{
+    struct relay_loop_capture *c = ctx;
+    c->delivered_count++;
+    c->delivered_handle = handle;
+    memcpy(c->delivered_origin, origin_pubkey, 32);
+    memcpy(c->delivered_relay, relay_pubkey, 32);
+    return true;
+}
+
+static void relay_test_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
+                               const uint8_t *data, size_t len, bool is_client,
+                               void *ctx)
+{
+    (void)peer_pubkey;
+    (void)handle;
+    struct relay_loop_capture *c = ctx;
+    char *dst = is_client ? c->client_rx : c->dest_rx;
+    size_t *dlen = is_client ? &c->client_rx_len : &c->dest_rx_len;
+    if (*dlen + len < sizeof(c->client_rx)) {
+        memcpy(dst + *dlen, data, len);
+        *dlen += len;
+        dst[*dlen] = '\0';
+    }
+}
+
+static void relay_test_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
+                                enum mesh_stream_refusal reason, bool is_client,
+                                void *ctx)
+{
+    (void)peer_pubkey;
+    (void)handle;
+    struct relay_loop_capture *c = ctx;
+    if (is_client) {
+        c->client_closed++;
+        c->client_close_reason = reason;
+    } else {
+        c->dest_closed++;
+        c->dest_close_reason = reason;
+    }
+}
+
+static void relay_pump_all(struct p2p_node *a_ini, struct send_segment *qa,
+                           struct noise_transport *t_r_a,
+                           struct p2p_node *r_from_a, struct send_segment *qra,
+                           struct noise_transport *t_a_ini,
+                           struct p2p_node *r_to_b, struct send_segment *qrb,
+                           struct noise_transport *t_b_ini,
+                           struct p2p_node *b_from_r, struct send_segment *qb,
+                           struct noise_transport *t_r_b,
+                           struct msg_processor *mp)
+{
+    for (int round = 0; round < 6; round++) {
+        mesh_relay_step();
+        mesh_stream_test_pump_tick();
+        (void)mesh_loop_pump(a_ini, qa, t_r_a, mp, r_from_a);
+        (void)mesh_loop_pump(r_from_a, qra, t_a_ini, mp, a_ini);
+        (void)mesh_loop_pump(r_to_b, qrb, t_b_ini, mp, b_from_r);
+        (void)mesh_loop_pump(b_from_r, qb, t_r_b, mp, r_to_b);
+    }
+}
+
+static void relay_loop_release_node(struct p2p_node *n, struct send_segment *q)
+{
+    if (n && q) {
+        mesh_loop_free_queue(n, q);
+        free(q);
+    }
+    if (n)
+        p2p_node_release(n);
+}
+
+static int run_vpn_relay_splice_tests(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "relay");
+    struct mesh_term_fixture f;
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *a_ini = NULL, *r_from_a = NULL;
+    struct p2p_node *r_to_b = NULL, *b_from_r = NULL;
+    struct p2p_node *nodes[4];
+    struct send_segment *qa = NULL, *qra = NULL, *qrb = NULL, *qb = NULL;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    memset(&nm, 0, sizeof(nm));
+    memset(&mp, 0, sizeof(mp));
+    memset(&svc, 0, sizeof(svc));
+    memset(&dbsvc, 0, sizeof(dbsvc));
+    memset(&runtime, 0, sizeof(runtime));
+    bool fixture_open = false;
+
+    TEST("mesh relay splice: 3-node A->R1->B bidirectional relay, unpaired refusal, hairpin refusal, and status JSON") {
+        ASSERT(mesh_term_fixture_open(&f, dir));
+        fixture_open = true;
+
+        /* Pair A with TUNNEL; leave B unpaired at first so R1 must refuse
+         * splicing to B until B is authorized for TUNNEL. */
+        ASSERT(mesh_term_pair_row(
+            &f, &f.term_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        /* Also file R1's own pubkey with TUNNEL so B's stream gate accepts
+         * R1's inbound "ZRLD" delivery stream in this shared-DB fixture. */
+        struct db_mesh_pairing r1_row = f.term_peer.pairing;
+        memset(r1_row.pairing_id, 'e', 64);
+        r1_row.pairing_id[64] = '\0';
+        memcpy(r1_row.peer_noise_pubkey, f.resp_noise_pub, 32);
+        ASSERT(db_mesh_pairing_insert(&f.ndb, &r1_row));
+
+        zcl_mutex_init(&nm.cs_nodes);
+        zcl_mutex_init(&nm.cs_last_node_id);
+        memcpy(nm.identity_pub, f.resp_noise_pub, 32);
+
+        struct net_address addr;
+        memset(&addr, 0, sizeof(addr));
+        const unsigned char ip[4] = {127, 0, 0, 1};
+        net_addr_set_ipv4(&addr.svc.addr, ip);
+        addr.svc.port = 18033;
+
+        a_ini = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "rel-a", false);
+        r_from_a = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "rel-ra", true);
+        r_to_b = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "rel-rb", true);
+        b_from_r = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &addr, "rel-b", false);
+        ASSERT(a_ini && r_from_a && r_to_b && b_from_r);
+
+        a_ini->transport = f.term_peer.ini;
+        r_from_a->transport = f.res_term;
+        r_to_b->transport = f.res_status;
+        b_from_r->transport = f.status_peer.ini;
+        a_ini->state = PEER_HANDSHAKE_COMPLETE;
+        r_from_a->state = PEER_HANDSHAKE_COMPLETE;
+        r_to_b->state = PEER_HANDSHAKE_COMPLETE;
+        b_from_r->state = PEER_HANDSHAKE_COMPLETE;
+
+        nodes[0] = a_ini;
+        nodes[1] = r_from_a;
+        nodes[2] = r_to_b;
+        nodes[3] = b_from_r;
+        nm.nodes = nodes;
+        nm.num_nodes = 4;
+
+        qa = mesh_loop_sentinel(a_ini);
+        qra = mesh_loop_sentinel(r_from_a);
+        qrb = mesh_loop_sentinel(r_to_b);
+        qb = mesh_loop_sentinel(b_from_r);
+        ASSERT(qa && qra && qrb && qb);
+
+        mp.net_mgr = &nm;
+        mp.params = chain_params_get();
+        svc.msg_processor = &mp;
+        dbsvc.node_db = &f.ndb;
+        dbsvc.started = true;
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        mesh_stream_test_bind(&svc);
+        mesh_stream_test_reset();
+        mesh_relay_test_bind(&svc);
+        mesh_relay_test_reset();
+
+        struct relay_loop_capture cap;
+        memset(&cap, 0, sizeof(cap));
+        struct mesh_relay_hooks hooks = {
+            .on_deliver = relay_test_on_deliver,
+            .on_data = relay_test_on_data,
+            .on_close = relay_test_on_close,
+            .ctx = &cap,
+        };
+        mesh_relay_set_hooks(&hooks);
+
+        /* 1. Self-loop (relay == target) is rejected client-side, and
+         * server-side hairpin (target == origin A) is refused immediately. */
+        uint32_t bad_h = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.resp_noise_pub,
+                                      &bad_h),
+                  MESH_STREAM_REFUSED_MALFORMED);
+        ASSERT_EQ(bad_h, (uint32_t)0);
+
+        uint32_t h_hairpin = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.term_peer.noise_pub,
+                                      &h_hairpin),
+                  MESH_STREAM_OK);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 0u);
+        ASSERT_EQ(cap.client_closed, 1u);
+        ASSERT_EQ(cap.client_close_reason, MESH_STREAM_REFUSED_MALFORMED);
+        struct mesh_relay_stats st_hp;
+        mesh_relay_get_stats(&st_hp);
+        ASSERT_EQ(st_hp.sessions_opened, UINT64_C(0));
+        ASSERT_EQ(st_hp.sessions_refused, UINT64_C(1));
+        ASSERT_EQ(st_hp.active_sessions, (uint32_t)0);
+        memset(&cap, 0, sizeof(cap));
+
+        /* 2. Target B lacking TUNNEL capability -> R1 refuses immediately
+         * before allocating splice buffers and closes A. */
+        uint32_t h_unp = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.status_peer.noise_pub,
+                                      &h_unp),
+                  MESH_STREAM_OK);
+        ASSERT(h_unp != 0);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 0u);
+        ASSERT_EQ(cap.client_closed, 1u);
+        ASSERT_EQ(cap.client_close_reason, MESH_STREAM_REFUSED_PEER_UNPAIRED);
+        struct mesh_relay_stats st_unp;
+        mesh_relay_get_stats(&st_unp);
+        ASSERT_EQ(st_unp.sessions_opened, UINT64_C(0));
+        ASSERT_EQ(st_unp.sessions_spliced, UINT64_C(0));
+        ASSERT_EQ(st_unp.sessions_refused, UINT64_C(2));
+        ASSERT_EQ(st_unp.active_sessions, (uint32_t)0);
+
+        /* 3. Authorize B for TUNNEL and prove full bidirectional A <-> R1 <-> B! */
+        ASSERT(mesh_term_pair_row(
+            &f, &f.status_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        memset(&cap, 0, sizeof(cap));
+
+        uint32_t h_a = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.status_peer.noise_pub,
+                                      &h_a),
+                  MESH_STREAM_OK);
+        ASSERT(h_a != 0);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 1u);
+        ASSERT(cap.delivered_handle != 0);
+        ASSERT(cap.delivered_handle != h_a);
+        ASSERT(memcmp(cap.delivered_origin, f.term_peer.noise_pub, 32) == 0);
+        ASSERT(memcmp(cap.delivered_relay, f.resp_noise_pub, 32) == 0);
+
+        const char *msg_ab = "hello-via-z23-relay";
+        const char *msg_ba = "reply-from-target-b";
+        /* Integer-overflow length guard must fail closed without copying. */
+        ASSERT(!mesh_relay_send(h_a, (const uint8_t *)msg_ab, SIZE_MAX));
+        ASSERT(mesh_relay_send(h_a, (const uint8_t *)msg_ab, strlen(msg_ab)));
+        ASSERT(!mesh_relay_send(h_a, (const uint8_t *)msg_ab, SIZE_MAX));
+        ASSERT(mesh_relay_send(cap.delivered_handle, (const uint8_t *)msg_ba,
+                               strlen(msg_ba)));
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_STR_EQ(cap.dest_rx, msg_ab);
+        ASSERT_STR_EQ(cap.client_rx, msg_ba);
+
+        struct mesh_relay_stats st_live;
+        mesh_relay_get_stats(&st_live);
+        ASSERT_EQ(st_live.sessions_spliced, UINT64_C(1));
+        ASSERT_EQ(st_live.active_sessions, (uint32_t)1);
+        ASSERT_EQ(st_live.bytes_relayed,
+                  (uint64_t)(strlen(msg_ab) + strlen(msg_ba)));
+
+        /* Verify mesh_vpn_status RPC exposes relay_* and distcc_* telemetry. */
+        struct rpc_table tbl;
+        rpc_table_init(&tbl);
+        mesh_vpn_register_rpc(&tbl);
+        struct json_value res_j;
+        ASSERT(vpn_test_rpc(&tbl, "mesh_vpn_status", "{}", &res_j));
+        ASSERT_EQ(json_get_int(json_get(&res_j, "relay_sessions_spliced")), 1);
+        ASSERT_EQ(json_get_int(json_get(&res_j, "relay_active_sessions")), 1);
+        ASSERT_EQ(json_get_int(json_get(&res_j, "relay_bytes_relayed")),
+                  (int64_t)(strlen(msg_ab) + strlen(msg_ba)));
+        ASSERT(json_get(&res_j, "distcc_dispatched") != NULL);
+        ASSERT(json_get(&res_j, "distcc_remote_ok") != NULL);
+        ASSERT(json_get(&res_j, "distcc_active_inflight") != NULL);
+        json_free(&res_j);
+
+        /* 4. Graceful teardown closes both halves and reclaims active slot. */
+        ASSERT(mesh_relay_close(h_a));
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.dest_closed, 1u);
+        struct mesh_relay_stats st_end;
+        mesh_relay_get_stats(&st_end);
+        ASSERT_EQ(st_end.active_sessions, (uint32_t)0);
+
+        /* 5. ZRLD never re-relays: without on_deliver hook, B refuses
+         * delivery and never opens a second splice. */
+        memset(&cap, 0, sizeof(cap));
+        struct mesh_relay_hooks close_only = {
+            .on_deliver = NULL,
+            .on_data = NULL,
+            .on_close = relay_test_on_close,
+            .ctx = &cap,
+        };
+        mesh_relay_set_hooks(&close_only);
+        uint32_t h_nohook = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.status_peer.noise_pub,
+                                      &h_nohook),
+                  MESH_STREAM_OK);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 0u);
+        ASSERT_EQ(cap.client_closed, 1u);
+        ASSERT_EQ(cap.client_close_reason, MESH_STREAM_REFUSED_UNAVAILABLE);
+        mesh_relay_get_stats(&st_end);
+        ASSERT_EQ(st_end.active_sessions, (uint32_t)0);
+
+        /* 6. Zero transitive trust amplification: even when R1 is paired with
+         * B, a ZRLD naming an unpaired origin C is refused by B. */
+        memset(&cap, 0, sizeof(cap));
+        mesh_relay_set_hooks(&hooks);
+        uint8_t unpaired_c[32];
+        memset(unpaired_c, 0x77, sizeof(unpaired_c));
+        uint8_t zrld_c[MESH_RELAY_OPEN_LEN];
+        ASSERT_EQ(mesh_relay_encode_deliver(unpaired_c, zrld_c), MESH_RELAY_OK);
+        uint64_t sid_c = 0;
+        ASSERT_EQ(mesh_stream_open(MESH_RELAY_SERVICE_NAME,
+                                   f.status_peer.noise_pub, MESH_RELAY_WINDOW,
+                                   zrld_c, sizeof(zrld_c), NULL, &sid_c),
+                  MESH_STREAM_OK);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 0u);
+
+        PASS();
+    } _test_next:;
+
+    mesh_relay_test_reset();
+    mesh_relay_test_bind(NULL);
+    mesh_stream_test_reset();
+    mesh_stream_test_bind(NULL);
+    app_runtime_set_current(NULL);
+    relay_loop_release_node(a_ini, qa);
+    relay_loop_release_node(r_from_a, qra);
+    relay_loop_release_node(r_to_b, qrb);
+    relay_loop_release_node(b_from_r, qb);
+    if (fixture_open) {
+        zcl_mutex_destroy(&nm.cs_nodes);
+        zcl_mutex_destroy(&nm.cs_last_node_id);
+        mesh_term_fixture_close(&f);
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -1381,6 +1746,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_direct_drop_tor_failover_tests();
     failures += run_vpn_alias_and_tunnel_resolve_tests();
     failures += run_vpn_autostart_arg_tests();
+    failures += run_vpn_relay_splice_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

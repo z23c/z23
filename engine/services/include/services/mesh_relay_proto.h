@@ -12,6 +12,7 @@
 
 #define MESH_RELAY_SERVICE_NAME "rel"
 #define MESH_RELAY_MAGIC "ZRL1"
+#define MESH_RELAY_DELIVER_MAGIC "ZRLD"
 #define MESH_RELAY_MAGIC_LEN 4u
 #define MESH_RELAY_PUBKEY_LEN 32u
 #define MESH_RELAY_OPEN_LEN (MESH_RELAY_MAGIC_LEN + MESH_RELAY_PUBKEY_LEN)
@@ -42,6 +43,19 @@ enum mesh_relay_verdict mesh_relay_encode_open(
 enum mesh_relay_verdict mesh_relay_decode_open(
     const uint8_t *buf, size_t len,
     uint8_t out_pubkey[MESH_RELAY_PUBKEY_LEN]);
+
+/* Encode a 36-byte "ZRLD" + origin_pubkey relay-delivery OPEN payload.
+ * Sent by a relay node to the destination endpoint so the destination
+ * terminates the 1-hop stream instead of re-relaying it. */
+enum mesh_relay_verdict mesh_relay_encode_deliver(
+    const uint8_t origin_pubkey[MESH_RELAY_PUBKEY_LEN],
+    uint8_t out[MESH_RELAY_OPEN_LEN]);
+
+/* Decode a 36-byte "ZRLD" + origin_pubkey relay-delivery OPEN payload.
+ * Fails closed on wrong length, wrong magic, or an all-zero pubkey. */
+enum mesh_relay_verdict mesh_relay_decode_deliver(
+    const uint8_t *buf, size_t len,
+    uint8_t out_origin[MESH_RELAY_PUBKEY_LEN]);
 
 /* Validate a relay (source, destination) static pubkey pair.
  * Fails closed on NULL, all-zero pubkey, or self-loop (src == dst). */

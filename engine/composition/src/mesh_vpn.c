@@ -9,8 +9,10 @@
 #include "config/mesh_vpn.h"
 #include "boot_mesh_status_internal.h"
 #include "config/boot_internal.h"
+#include "config/mesh_distcc.h"
 #include "config/mesh_dns.h"
 #include "config/mesh_ping.h"
+#include "config/mesh_relay.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
 #include "config/runtime.h"
@@ -181,6 +183,8 @@ static void vpn_fill_status_locked(struct mesh_vpn_status *out)
     mesh_socks5_get_stats(g_vpn_socks5, &out->socks5);
     mesh_dns_get_stats(g_vpn_dns, &out->dns);
     mesh_tun_get_stats(&out->tun);
+    mesh_relay_get_stats(&out->relay);
+    mesh_distcc_ipc_get_stats(&out->distcc);
     out->ping_handled = mesh_ping_handled_total();
 }
 
@@ -193,6 +197,7 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     if (g_vpn_dns)
         mesh_dns_step(g_vpn_dns);
     vpn_unlock();
+    mesh_relay_step();
     struct mesh_tun_stats ts;
     mesh_tun_get_stats(&ts);
     if (ts.mode == MESH_TUN_MODE_ACTIVE) {
@@ -244,6 +249,7 @@ void mesh_vpn_wire(struct boot_svc_ctx *svc)
     vpn_unlock();
     mesh_ping_wire(svc);
     mesh_tun_wire(svc);
+    mesh_relay_wire(svc);
     liveness_contract_init(&g_vpn_contract, "net.mesh_vpn");
     g_vpn_contract.on_tick = vpn_supervisor_tick;
     supervisor_domains_init();
@@ -268,6 +274,7 @@ void mesh_vpn_shutdown(void)
     if (child != SUPERVISOR_INVALID_ID)
         supervisor_unregister(child);
     mesh_vpn_down(NULL);
+    mesh_relay_shutdown();
     mesh_tun_shutdown();
     mesh_ping_shutdown();
     vpn_lock();

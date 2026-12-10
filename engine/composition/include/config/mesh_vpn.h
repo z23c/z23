@@ -7,7 +7,9 @@
 #ifndef ZCL_CONFIG_MESH_VPN_H
 #define ZCL_CONFIG_MESH_VPN_H
 
+#include "config/mesh_distcc.h"
 #include "config/mesh_dns.h"
+#include "config/mesh_relay.h"
 #include "config/mesh_socks5.h"
 #include "config/mesh_tun.h"
 #include "services/mesh_overlay_addr.h"
@@ -27,6 +29,8 @@ struct mesh_vpn_status {
     struct mesh_socks5_stats socks5;
     struct mesh_dns_stats dns;
     struct mesh_tun_stats tun;
+    struct mesh_relay_stats relay;
+    struct mesh_distcc_ipc_stats distcc;
     uint64_t ping_handled;
 };
 

@@ -535,6 +535,17 @@ int mesh_vpn_socks5_cases(void)
         ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire), dec),
                   MESH_RELAY_ERR_ZERO_PUBKEY);
 
+        ASSERT_EQ(mesh_relay_encode_deliver(pk_a, wire), MESH_RELAY_OK);
+        ASSERT(memcmp(wire, MESH_RELAY_DELIVER_MAGIC, MESH_RELAY_MAGIC_LEN) ==
+               0);
+        ASSERT_EQ(mesh_relay_decode_deliver(wire, sizeof(wire), dec),
+                  MESH_RELAY_OK);
+        ASSERT(memcmp(dec, pk_a, 32) == 0);
+        ASSERT_EQ(mesh_relay_decode_open(wire, sizeof(wire), dec),
+                  MESH_RELAY_ERR_MALFORMED);
+        ASSERT_EQ(mesh_relay_encode_deliver(zero, wire),
+                  MESH_RELAY_ERR_ZERO_PUBKEY);
+
         ASSERT_EQ(mesh_relay_check_pair(pk_a, pk_b), MESH_RELAY_OK);
         ASSERT_EQ(mesh_relay_check_pair(pk_a, pk_a), MESH_RELAY_ERR_SELF_LOOP);
         ASSERT_EQ(mesh_relay_check_pair(zero, pk_b),

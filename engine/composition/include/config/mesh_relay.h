@@ -1,0 +1,92 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * purpose: Authenticated "rel" Mesh VPN NAT-traversal relay stream service.
+ * Splices 1-hop streams between paired peers (A -> R -> B) with zero
+ * transitive trust amplification, bounded per-session backpressure, and
+ * strict lock ordering (g_relay_lock strictly inner to mesh_stream lock).
+ */
+
+#ifndef ZCL_CONFIG_MESH_RELAY_H
+#define ZCL_CONFIG_MESH_RELAY_H
+
+#include "config/mesh_stream.h"
+#include "services/mesh_relay_proto.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct boot_svc_ctx;
+
+#define MESH_RELAY_BUF_CAP MESH_RELAY_WINDOW
+
+struct mesh_relay_stats {
+    uint64_t sessions_opened;
+    uint64_t sessions_spliced;
+    uint64_t sessions_refused;
+    uint64_t bytes_relayed;
+    uint32_t active_sessions;
+};
+
+/* Optional endpoint callbacks for local termination of relayed streams
+ * (inbound "ZRLD" deliveries and outbound "ZRL1" client streams opened via
+ * mesh_relay_open_via). Each endpoint stream receives a globally unique
+ * non-zero `handle` (unlike per-peer mesh_stream ids). Callbacks run under
+ * the mesh_stream lane lock; they may call mesh_relay_send() /
+ * mesh_relay_close() but must not call mesh_stream_open() or
+ * mesh_stream_visit(). */
+typedef bool (*mesh_relay_on_deliver_fn)(const uint8_t origin_pubkey[32],
+                                         const uint8_t relay_pubkey[32],
+                                         uint32_t handle, void *ctx);
+typedef void (*mesh_relay_on_data_fn)(const uint8_t peer_pubkey[32],
+                                      uint32_t handle, const uint8_t *data,
+                                      size_t len, bool is_client, void *ctx);
+typedef void (*mesh_relay_on_close_fn)(const uint8_t peer_pubkey[32],
+                                       uint32_t handle,
+                                       enum mesh_stream_refusal reason,
+                                       bool is_client, void *ctx);
+
+struct mesh_relay_hooks {
+    mesh_relay_on_deliver_fn on_deliver;
+    mesh_relay_on_data_fn on_data;
+    mesh_relay_on_close_fn on_close;
+    void *ctx;
+};
+
+/* Wire and tear down the "rel" mesh_stream service (gated by
+ * MESH_PAIRING_CAP_TUNNEL). */
+void mesh_relay_wire(struct boot_svc_ctx *svc);
+void mesh_relay_shutdown(void);
+
+/* Advance pending outbound relay dials and request a stream pump tick when
+ * buffered bytes or closures are ready. Must be called outside mesh_stream's
+ * lane lock (called from vpn_supervisor_tick). */
+void mesh_relay_step(void);
+
+/* Thread-safe snapshot of relay counters. */
+void mesh_relay_get_stats(struct mesh_relay_stats *out);
+
+/* Install or clear local endpoint callbacks (pass NULL to clear). */
+void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks);
+
+/* Open a 1-hop relayed stream to `target_pubkey` through `relay_pubkey`.
+ * Must be called outside mesh_stream's lane lock. */
+enum mesh_stream_refusal mesh_relay_open_via(const uint8_t relay_pubkey[32],
+                                             const uint8_t target_pubkey[32],
+                                             uint32_t *handle_out);
+
+/* Queue payload bytes on a local endpoint or client relayed stream. Safe from
+ * both endpoint callbacks and external threads; drained on the stream pump. */
+bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len);
+
+/* Request graceful close of a local endpoint or client relayed stream. */
+bool mesh_relay_close(uint32_t handle);
+
+#ifdef ZCL_TESTING
+void mesh_relay_test_bind(struct boot_svc_ctx *svc);
+void mesh_relay_test_reset(void);
+void mesh_relay_test_set_local_pubkey(const uint8_t pubkey[32]);
+void mesh_relay_test_clear_local_pubkey(void);
+#endif
+
+#endif /* ZCL_CONFIG_MESH_RELAY_H */
