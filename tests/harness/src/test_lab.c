@@ -7,6 +7,7 @@
 #include "test/test_core.h"
 
 #include "base/safe_alloc.h"
+#include "command/app_toolchain.h"
 #include "command/lab.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
@@ -1731,6 +1732,152 @@ static int test_lab_kit_slices(void)
     } _test_next:;
     return failures;
 }
+
+extern void lab_test_compile_release_with_kit(const struct lab_dirs *d,
+                                              const struct app_toolchain *kit,
+                                              const struct lab_source *src,
+                                              const char *name,
+                                              struct lab_compile *out);
+
+static const char g_lt_fake_cc_src[] =
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "static int has_arg(int argc, char **argv, const char *want) {\n"
+    "  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], want)) return 1;\n"
+    "  return 0;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  const char *sde = getenv(\"SOURCE_DATE_EPOCH\");\n"
+    "  const char *cc = getenv(\"CCACHE_DISABLE\");\n"
+    "  const char *zc = getenv(\"ZCC_DISABLE\");\n"
+    "  const char *td = getenv(\"TMPDIR\");\n"
+    "  if (!sde || strcmp(sde, \"0\") || !cc || strcmp(cc, \"1\") ||\n"
+    "      !zc || strcmp(zc, \"1\") || !td || strcmp(td, \"/work\")) return 2;\n"
+    "  if (!has_arg(argc, argv, \"-ffile-prefix-map=/source=.\") ||\n"
+    "      !has_arg(argc, argv, \"-ffile-prefix-map=/work=.\") ||\n"
+    "      !has_arg(argc, argv, \"-Wl,--build-id=none\") ||\n"
+    "      !has_arg(argc, argv, \"/source/probe.c\") ||\n"
+    "      !has_arg(argc, argv, \"/work/probe.c.bin\")) return 3;\n"
+    "  FILE *in = fopen(\"/source/probe.c\", \"rb\");\n"
+    "  FILE *out = fopen(\"/work/probe.c.bin\", \"wb\");\n"
+    "  if (!in || !out) return 4;\n"
+    "  fputs(\"KIT:\", out);\n"
+    "  char buf[128]; size_t n = fread(buf, 1, sizeof(buf), in);\n"
+    "  fwrite(buf, 1, n, out);\n"
+    "  return fclose(in) == 0 && fclose(out) == 0 ? 0 : 5;\n"
+    "}\n";
+
+static bool lt_read_all_file(const char *path, uint8_t **out, size_t *len_out)
+{
+    *out = NULL; *len_out = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (16 << 20)) {
+        close(fd); return false;
+    }
+    uint8_t *buf = zcl_malloc((size_t)st.st_size, "test_lab.kit");
+    if (!buf) { close(fd); return false; }
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != (size_t)st.st_size) { free(buf); return false; }
+    *out = buf; *len_out = got;
+    return true;
+}
+
+static bool lt_seal_single_cc_kit(const uint8_t *bin, size_t len,
+                                  struct app_toolchain *kit,
+                                  struct vcs_entry *ent,
+                                  struct os_sandbox_kit_file *kf)
+{
+    memset(kit, 0, sizeof(*kit));
+    memset(ent, 0, sizeof(*ent));
+    memset(kf, 0, sizeof(*kf));
+    kit->backing_fd = -1;
+    if (!os_sandbox_kit_backing_create(&kit->backing_fd).ok) return false;
+    kit->backing_owned = true;
+    if (!os_sandbox_kit_backing_append(kit->backing_fd, bin, len).ok ||
+        !os_sandbox_kit_backing_seal(kit->backing_fd).ok) return false;
+    ent->path = (char *)"rootfs/usr/bin/cc";
+    ent->mode = S_IFREG | 0755;
+    lt_kit_blob((const char *)bin, len, kf->blob);
+    memcpy(ent->blob, kf->blob, 32);
+    kf->path = "usr/bin/cc";
+    kf->fd = kit->backing_fd;
+    kf->slice = true; kf->offset = 0; kf->length = len; kf->mode = S_IFREG | 0755;
+    kit->selected = true;
+    kit->manifest.entries = ent; kit->manifest.count = 1;
+    kit->files = kf; kit->file_count = 1;
+    return true;
+}
+
+static bool lt_verify_kit_output(const char *path, const char *expected)
+{
+    uint8_t *bytes = NULL; size_t len = 0;
+    if (!lt_read_all_file(path, &bytes, &len)) return false;
+    bool ok = len == strlen(expected) && memcmp(bytes, expected, len) == 0;
+    free(bytes);
+    return ok;
+}
+
+static int test_lab_release_kit(void)
+{
+    int failures = 0;
+    uint8_t *cc_bin = NULL; size_t cc_len = 0;
+    struct app_toolchain kit = { .backing_fd = -1 };
+    struct vcs_entry ent;
+    struct os_sandbox_kit_file kf;
+    struct lab_dirs dirs;
+    bool has_dirs = lab_dirs_resolve(&dirs) == LAB_OK;
+    TEST("lab: release build enters sealed compiler kit with deterministic flags") {
+        struct lab_toolchain tc;
+        ASSERT(has_dirs && lab_toolchain_find(&tc) == LAB_OK);
+        struct lab_source probe = { .base = "probe.c",
+            .bytes = (uint8_t *)"int main(void){return 0;}\n", .len = 26 };
+        struct app_toolchain empty = { .selected = true };
+        struct lab_compile bad;
+        lab_test_compile_release_with_kit(&dirs, &empty, &probe, "kit-empty", &bad);
+        ASSERT(!bad.ok && strstr(bad.detail, "no sealed files") != NULL);
+        if (!lab_sandbox_available()) { PASS(); }
+        struct lab_source fake_cc = { .base = "fake_cc.c",
+            .bytes = (uint8_t *)g_lt_fake_cc_src, .len = strlen(g_lt_fake_cc_src) };
+        struct lab_compile cc_out;
+        lab_compile_release(&dirs, &tc, &fake_cc, "kit-fake-cc", &cc_out);
+        ASSERT(cc_out.ok && lt_read_all_file(cc_out.binary, &cc_bin, &cc_len));
+        ASSERT(lt_seal_single_cc_kit(cc_bin, cc_len, &kit, &ent, &kf));
+        struct lab_compile out_a, out_b;
+        lab_test_compile_release_with_kit(&dirs, &kit, &probe, "kit-rel-a", &out_a);
+        ASSERT(strstr(out_a.command, "-ffile-prefix-map=/source=.") != NULL);
+        ASSERT(strstr(out_a.command, "-ffile-prefix-map=/work=.") != NULL);
+        ASSERT(strstr(out_a.command, "-Wl,--build-id=none") != NULL);
+        if (lab_pidns_available()) {
+            lab_test_compile_release_with_kit(&dirs, &kit, &probe, "kit-rel-b", &out_b);
+            ASSERT(out_a.ok && out_b.ok);
+            ASSERT(lt_verify_kit_output(out_a.binary, "KIT:int main(void){return 0;}\n"));
+            ASSERT(lt_verify_kit_output(out_b.binary, "KIT:int main(void){return 0;}\n"));
+        } else {
+            /* Without user/mount namespace admission, sealed kit must fail closed. */
+            ASSERT(!out_a.ok && out_a.detail[0] != '\0');
+        }
+        PASS();
+    } _test_next:;
+    if (kit.backing_owned && kit.backing_fd >= 0) close(kit.backing_fd);
+    free(cc_bin);
+    if (has_dirs) {
+        lab_compile_cleanup(&dirs, "kit-empty");
+        lab_compile_cleanup(&dirs, "kit-fake-cc");
+        lab_compile_cleanup(&dirs, "kit-rel-a");
+        lab_compile_cleanup(&dirs, "kit-rel-b");
+    }
+    return failures;
+}
 [[noreturn]] static void lt_clean_reaper_child(const int sentinel[2],
     const int release[2], const int ready[2])
 {
@@ -2012,6 +2159,7 @@ int test_lab(void)
 #if defined(__linux__)
     failures += test_lab_kit_handles();
     failures += test_lab_kit_slices();
+    failures += test_lab_release_kit();
     failures += test_lab_clean_reapers();
     failures += test_lab_wrapper_failure();
 #endif

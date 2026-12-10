@@ -5,11 +5,13 @@
  * writable path outside a fresh private workdir. */
 #define _GNU_SOURCE
 
+#include "command/app_toolchain.h"
 #include "command/compiler_diag.h"
 #include "command/lab.h"
 
 #include "base/safe_alloc.h"
 #include "platform/os_proc.h"
+#include "platform/temp_directory.h"
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
 
@@ -536,10 +538,181 @@ void lab_compile_source(const struct lab_dirs *d, const struct lab_toolchain *tc
     }
 }
 
+static size_t lab_kit_rules(const struct app_toolchain *kit,
+                            struct os_sandbox_path_rule rules[10])
+{
+    static const char *const dirs[] = { "/usr", "/lib", "/lib64", "/bin" };
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        size_t len = strlen(dirs[i]);
+        for (size_t j = 0; j < kit->manifest.count; j++) {
+            const char *raw = kit->manifest.entries[j].path;
+            if (strncmp(raw, "rootfs/", 7) != 0)
+                continue;
+            const char *path = raw + 6;
+            if (strncmp(path, dirs[i], len) != 0 || path[len] != '/')
+                continue;
+            rules[n++] = (struct os_sandbox_path_rule){
+                .path = dirs[i], .allow_read = true, .allow_execute = true };
+            break;
+        }
+    }
+    if (app_toolchain_member(kit, "/etc/ld.so.cache"))
+        rules[n++] = (struct os_sandbox_path_rule){
+            .path = "/etc/ld.so.cache", .allow_read = true };
+    rules[n++] = (struct os_sandbox_path_rule){
+        .path = "/dev/null", .allow_read = true, .allow_write = true };
+    rules[n++] = (struct os_sandbox_path_rule){
+        .path = "/source", .allow_read = true };
+    rules[n++] = (struct os_sandbox_path_rule){
+        .path = "/work", .allow_read = true, .allow_write = true,
+        .allow_create = true };
+    return n;
+}
+
+static bool lab_kit_release_argv(const struct lab_source *src,
+                                 struct lab_cc_args *a, char src_path[LAB_PATH],
+                                 char out_path[LAB_PATH])
+{
+    int nb = snprintf(a->binary_rel, sizeof(a->binary_rel), "%s.bin", src->base);
+    int ns = snprintf(src_path, LAB_PATH, "/source/%s", src->base);
+    int no = snprintf(out_path, LAB_PATH, "/work/%s", a->binary_rel);
+    if (nb <= 0 || (size_t)nb >= sizeof(a->binary_rel) ||
+        ns <= 0 || (size_t)ns >= LAB_PATH || no <= 0 || (size_t)no >= LAB_PATH)
+        return false;
+    static const char *const flags[] = {
+        "/usr/bin/cc", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-pedantic", "-static-pie", "-ffile-prefix-map=/source=.",
+        "-ffile-prefix-map=/work=.", "-Wl,--build-id=none"
+    };
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++)
+        a->argv[n++] = flags[i];
+    a->argv[n++] = src_path;
+    a->argv[n++] = "-o";
+    a->argv[n++] = out_path;
+    a->argv[n++] = "-lm";
+    a->argv[n] = NULL;
+    return true;
+}
+
+static bool lab_kit_prepare_dirs(const struct lab_dirs *d,
+                                 const struct lab_source *src, const char *name,
+                                 char src_dir[LAB_PATH], char work_dir[LAB_PATH],
+                                 char mount_dir[PLATFORM_TEMP_PATH_MAX],
+                                 struct lab_compile *out)
+{
+    char dir[LAB_PATH];
+    if (!lab_sandbox_available()) {
+        out->unconfined = true;
+        snprintf(out->detail, sizeof(out->detail),
+                 "sealed compiler kit requires Linux confinement");
+        return false;
+    }
+    if (!zcl_path_join(dir, sizeof(dir), d->cc, name) ||
+        !zcl_path_join(src_dir, LAB_PATH, dir, "src") ||
+        !zcl_path_join(work_dir, LAB_PATH, dir, "work") ||
+        !zcl_result_is_ok(zcl_mkdir_p(src_dir, 0700)) ||
+        !zcl_result_is_ok(zcl_mkdir_p(work_dir, 0700)) ||
+        !lab_write_source(src_dir, src) ||
+        !platform_temp_directory_create("z23-lab-kit-", mount_dir,
+                                        PLATFORM_TEMP_PATH_MAX)) {
+        snprintf(out->detail, sizeof(out->detail),
+                 "sealed compiler kit workspace preparation failed");
+        return false;
+    }
+    return true;
+}
+
+static void lab_compile_release_kit(const struct lab_dirs *d,
+                                    const struct app_toolchain *kit,
+                                    const struct lab_source *src,
+                                    const char *name, struct lab_compile *out)
+{
+    char src_dir[LAB_PATH], work_dir[LAB_PATH];
+    char mount_dir[PLATFORM_TEMP_PATH_MAX] = "";
+    char src_path[LAB_PATH], out_path[LAB_PATH];
+    struct lab_cc_args args;
+    struct os_sandbox_path_rule rules[10];
+    struct lab_proc proc;
+    if (!kit->files || kit->file_count != kit->manifest.count) {
+        snprintf(out->detail, sizeof(out->detail),
+                 "selected compiler kit has no sealed files");
+        return;
+    }
+    if (!lab_kit_release_argv(src, &args, src_path, out_path)) {
+        snprintf(out->detail, sizeof(out->detail), "sealed compiler kit path exceeds bound");
+        return;
+    }
+    if (!lab_kit_prepare_dirs(d, src, name, src_dir, work_dir, mount_dir, out))
+        return;
+    struct os_sandbox_kit_root root = {
+        .files = kit->files, .count = kit->file_count,
+        .mount_dir = mount_dir, .source_dir = src_dir, .work_dir = work_dir,
+    };
+    static const char *const env[] = {
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "TMPDIR=/work",
+        "SOURCE_DATE_EPOCH=0", "CCACHE_DISABLE=1", "ZCC_DISABLE=1", NULL
+    };
+    struct lab_spawn spawn = {
+        .profile = LAB_PROFILE_COMPILE, .confine = true,
+        .argv = args.argv, .env = env, .cwd = "/work",
+        .rules = rules, .n_rules = lab_kit_rules(kit, rules),
+        .kit_root = &root, .timeout_ms = LAB_COMPILE_TIMEOUT_MS,
+        .as_bytes = OS_SANDBOX_RLIMIT_KEEP, .fsize_bytes = 256u << 20,
+        .nofile = 256,
+    };
+    lab_command_text(&args, out->command, sizeof(out->command));
+    if (!lab_proc_init(&proc)) {
+        (void)rmdir(mount_dir);
+        snprintf(out->detail, sizeof(out->detail),
+                 "Not enough memory to prepare the compiler.");
+        return;
+    }
+    g_compiles++;
+    lab_spawn_run(&spawn, &proc);
+    bool mount_cleaned = rmdir(mount_dir) == 0;
+    out->wall_us = proc.wall_us;
+    lab_compile_finish(&proc, out, work_dir, args.binary_rel);
+    if (!mount_cleaned) {
+        out->ok = false;
+        snprintf(out->detail, sizeof(out->detail),
+                 "private compiler mount directory cleanup failed");
+    }
+    lab_proc_free(&proc);
+}
+
+#ifdef ZCL_TESTING
+void lab_test_compile_release_with_kit(const struct lab_dirs *d,
+                                       const struct app_toolchain *kit,
+                                       const struct lab_source *src,
+                                       const char *name,
+                                       struct lab_compile *out)
+{
+    memset(out, 0, sizeof(*out));
+    lab_compile_release_kit(d, kit, src, name, out);
+}
+#endif
+
 void lab_compile_release(const struct lab_dirs *d, const struct lab_toolchain *tc,
                          const struct lab_source *src, const char *name,
                          struct lab_compile *out)
 {
+    struct app_toolchain kit = {0};
+    char why[256] = "";
+    memset(out, 0, sizeof(*out));
+    if (!app_toolchain_resolve_build(&kit, why, sizeof(why))) {
+        snprintf(out->detail, sizeof(out->detail), "%s",
+                 why[0] ? why : "selected compiler kit could not be verified");
+        app_toolchain_free(&kit);
+        return;
+    }
+    if (kit.selected) {
+        lab_compile_release_kit(d, &kit, src, name, out);
+        app_toolchain_free(&kit);
+        return;
+    }
+    app_toolchain_free(&kit);
     char dir[LAB_PATH];
     if (lab_compile_dir(d, src, name, dir, out))
         lab_compile_once(d, tc, src, dir, false, true, NULL, out);
