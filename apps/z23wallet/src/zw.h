@@ -75,7 +75,9 @@ const char *zw_args_help(void);
 /* NULL paths select the running wallet and OS install root. */
 bool zw_autoboot_find(const struct zw_options *o, const char *wallet, const char *root, char out[ZW_PATH]);
 typedef bool (*zw_autoboot_spawn_fn)(char *const argv[]);
+typedef bool (*zw_autoboot_stop_fn)(const struct zw_options *o);
 bool zw_autoboot_start(const struct zw_options *o, zw_autoboot_spawn_fn spawn);
+bool zw_autoboot_stop(const struct zw_options *o, zw_autoboot_stop_fn stop_fn);
 #define ZW_AUTOBOOT_STATUS "Starting Z23 node..."
 
 /* ---- amounts (integer zatoshi) ---- */

@@ -5,6 +5,7 @@
 #endif
 
 #include <string.h>
+#include "base/cleanse.h"
 #include "zw.h"
 
 #if defined(_WIN32)
@@ -121,9 +122,10 @@ static bool boot_spawn(char *const argv[])
         out = boot_quote(out, arg);
     }
     *out = 0;
-    STARTUPINFOW si = {.cb = sizeof(si)};
+    STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE };
     PROCESS_INFORMATION pi;
-    if (!CreateProcessW(image, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS,
+    /* CREATE_NO_WINDOW alone: Win32 ignores it when combined with DETACHED_PROCESS. */
+    if (!CreateProcessW(image, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, NULL, &si, &pi)) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -255,4 +257,36 @@ bool zw_autoboot_start(const struct zw_options *o, zw_autoboot_spawn_fn spawn)
     bool ok = (spawn ? spawn : boot_spawn)(argv);
     if (!ok) zw_log("auto-boot: launch failed");
     return ok;
+}
+
+static bool boot_stop(const struct zw_options *o)
+{
+    struct zw_options opt = *o;
+    opt.payment_uri = NULL;
+    if (opt.profile == ZW_PROFILE_AUTO) opt.profile = ZW_PROFILE_Z23;
+    else if (opt.profile == ZW_PROFILE_TESTNET) {
+        opt.profile = ZW_PROFILE_Z23;
+        opt.public_testnet = true;
+    }
+    struct zw_rpc rpc = { .opt = &opt, .deadline_ms = 1500 };
+    struct json_value res;
+    struct zw_rpc_error err;
+    enum zw_err rc = zw_rpc_call_init(&rpc, "stop", "[]", &res, &err);
+    json_free(&res);
+    memory_cleanse(&rpc.ep, sizeof(rpc.ep));
+    if (rc != ZW_OK) {
+        zw_log("auto-boot: stop skipped (%d)", (int)rc);
+        return false;
+    }
+    zw_log("auto-boot: stopped local node");
+    return true;
+}
+
+bool zw_autoboot_stop(const struct zw_options *o, zw_autoboot_stop_fn stop_fn)
+{
+    if (!o || o->profile == ZW_PROFILE_ZCLASSICD) {
+        zw_log("auto-boot: stop refused for profile");
+        return false;
+    }
+    return (stop_fn ? stop_fn : boot_stop)(o);
 }

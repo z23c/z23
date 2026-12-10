@@ -2788,6 +2788,8 @@ static void test_autoboot_find(void)
 
 static unsigned autoboot_spawns;
 static char autoboot_argv[5][ZW_PATH + 9];
+static unsigned autoboot_stops;
+static enum zw_profile autoboot_stopped_profiles[4];
 
 static bool record_autoboot(char *const argv[])
 {
@@ -2795,6 +2797,14 @@ static bool record_autoboot(char *const argv[])
     memset(autoboot_argv, 0, sizeof(autoboot_argv));
     for (size_t i = 0; argv[i] && i < sizeof(autoboot_argv) / sizeof(*autoboot_argv); i++)
         zw_copy(autoboot_argv[i], sizeof(autoboot_argv[i]), argv[i]);
+    return true;
+}
+
+static bool record_autoboot_stop(const struct zw_options *o)
+{
+    if (autoboot_stops < sizeof(autoboot_stopped_profiles) / sizeof(*autoboot_stopped_profiles))
+        autoboot_stopped_profiles[autoboot_stops] = o->profile;
+    autoboot_stops++;
     return true;
 }
 
@@ -2855,6 +2865,32 @@ static void test_autoboot_profiles(void)
           autoboot_case(ZW_PROFILE_AUTO, ZW_CONN_NOT_FOUND, false, false));
 }
 
+static void test_autoboot_stop_lifecycle(struct app *a)
+{
+    struct gui_action retry = {.name = "connect.retry"};
+    dispatch(a, &retry);
+    settle(a);
+    CHECK("explicit Try again while offline re-launches the silent node once",
+          autoboot_spawns == 3 && !strcmp(autoboot_argv[1], "-testnet-profile=ironwood-release2"));
+    autoboot_stops = 0;
+    size_t stopped = autoboot_stop_all(a);
+    CHECK("closing the wallet stops every node this session auto-booted",
+          stopped == 2 && autoboot_stops == 2 &&
+          autoboot_stopped_profiles[0] == ZW_PROFILE_Z23 &&
+          autoboot_stopped_profiles[1] == ZW_PROFILE_RELEASE2);
+    CHECK("closing twice does not send duplicate stops", autoboot_stop_all(a) == 0 && autoboot_stops == 2);
+    struct zw_options zcd = {.profile = ZW_PROFILE_ZCLASSICD};
+    CHECK("auto-boot stop refuses zclassicd", !zw_autoboot_stop(&zcd, record_autoboot_stop) && autoboot_stops == 2);
+    struct zw_options missing = {.profile = ZW_PROFILE_TESTNET, .datadir = BOOT_FIX "/no-such-node"};
+    CHECK("default boot_stop skips cleanly when no local node is reachable", !zw_autoboot_stop(&missing, NULL));
+    struct zw_options existing_opt = {.profile = ZW_PROFILE_Z23, .backend = GUI_BACKEND_HEADLESS, .z23 = BOOT_EXPLICIT};
+    struct app existing = {.o = &existing_opt, .auto_boot_spawn = record_autoboot, .auto_boot_stop = record_autoboot_stop};
+    existing.model.requested = ZW_PROFILE_Z23;
+    existing.model.conn = ZW_CONN_ONLINE;
+    autoboot_probe(&existing);
+    CHECK("closing does not stop a pre-existing node", autoboot_stop_all(&existing) == 0 && autoboot_stops == 2);
+}
+
 static void autoboot_warmed_up(struct app *a, struct node *n)
 {
     CHECK("mock cookie becomes available during the warm window", zw_mock_write_cookie(n->dir, COOKIE));
@@ -2884,6 +2920,7 @@ static void autoboot_warmed_up(struct app *a, struct node *n)
           switch_connection(a, ZW_CONNECTION_LAUNCH) && switch_connection(a, ZW_CONNECTION_ALTERNATE));
     settle(a);
     CHECK("Ironwood launch guard persists across switches", autoboot_spawns == 2);
+    test_autoboot_stop_lifecycle(a);
 }
 
 static void test_autoboot_headless(void)
@@ -2905,7 +2942,7 @@ static void test_autoboot_headless(void)
     struct connection_options connections;
     connection_options_init(&connections, &n.opt);
     struct app a = {.o = &n.opt, .connections = &connections, .running = true,
-                    .auto_boot_spawn = record_autoboot};
+                    .auto_boot_spawn = record_autoboot, .auto_boot_stop = record_autoboot_stop};
     char err[64];
     autoboot_spawns = 0;
     bool ready = open_window(&a, err, sizeof(err)) && prepare_session(&a);

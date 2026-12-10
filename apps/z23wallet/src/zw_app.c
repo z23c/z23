@@ -52,6 +52,9 @@ struct app {
     uint32_t export_generation;
     struct zw_bench bench;
     zw_autoboot_spawn_fn auto_boot_spawn;
+    zw_autoboot_stop_fn auto_boot_stop;
+    struct zw_options auto_boot_opts[4];
+    size_t auto_boot_count;
     uint64_t auto_boot_until;
     uint8_t auto_boot_probed, auto_booted;
     bool bench_wallet_fresh, uri_requested, uri_bound;
@@ -431,6 +434,42 @@ static uint8_t autoboot_profile_bit(enum zw_profile p)
     return (uint8_t)(1u << slot);
 }
 
+static void autoboot_record(struct app *a, uint8_t bit)
+{
+    struct zw_options opt = *a->o;
+    opt.payment_uri = NULL;
+    for (size_t i = 0; i < a->auto_boot_count; i++) {
+        if (autoboot_profile_bit(a->auto_boot_opts[i].profile) == bit) {
+            a->auto_boot_opts[i] = opt;
+            return;
+        }
+    }
+    if (a->auto_boot_count < sizeof(a->auto_boot_opts) / sizeof(*a->auto_boot_opts))
+        a->auto_boot_opts[a->auto_boot_count++] = opt;
+}
+
+static void autoboot_rearm(struct app *a)
+{
+    if (!autoboot_offline(a)) return;
+    uint8_t bit = autoboot_profile_bit(a->model.requested);
+    a->auto_boot_probed &= (uint8_t)~bit;
+    a->auto_booted &= (uint8_t)~bit;
+}
+
+static size_t autoboot_stop_all(struct app *a)
+{
+    size_t stopped = 0;
+    if (!a->auto_boot_count) return 0;
+    if (a->o && a->o->backend == GUI_BACKEND_HEADLESS && !a->auto_boot_stop) {
+        a->auto_boot_count = 0;
+        return 0;
+    }
+    for (size_t i = 0; i < a->auto_boot_count; i++)
+        if (zw_autoboot_stop(&a->auto_boot_opts[i], a->auto_boot_stop)) stopped++;
+    a->auto_boot_count = 0;
+    return stopped;
+}
+
 static void autoboot_probe(struct app *a)
 {
     enum zw_profile profile = a->model.requested;
@@ -442,6 +481,7 @@ static void autoboot_probe(struct app *a)
     if (profile == ZW_PROFILE_ZCLASSICD) return;
     a->auto_booted |= bit;
     if (!zw_autoboot_start(a->o, a->auto_boot_spawn)) return;
+    autoboot_record(a, bit);
     a->auto_boot_until = gui_now_ns() + AUTOBOOT_WARM_NS;
     a->model.auto_boot_warming = true;
     a->have_key = false;
@@ -1939,6 +1979,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (!strncmp(act->name, "receive.", 8)) receive_action(a, act);
     else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
     else if (!strcmp(act->name, "connect.retry")) {
+        autoboot_rearm(a);
         zw_worker_reset_auth(a->worker);
         a->model.fail_count = 0;
         refresh_now(a);
@@ -2407,6 +2448,9 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     next->frames = a->frames;
     next->bench = a->bench;
     next->auto_boot_spawn = a->auto_boot_spawn;
+    next->auto_boot_stop = a->auto_boot_stop;
+    next->auto_boot_count = a->auto_boot_count;
+    memcpy(next->auto_boot_opts, a->auto_boot_opts, sizeof(next->auto_boot_opts));
     next->auto_boot_probed = a->auto_boot_probed;
     next->auto_booted = a->auto_booted;
     if (!prepare_session(next)) {
@@ -2476,6 +2520,8 @@ int zw_app_run(const struct zw_options *o)
     }
     release_session(a);
     if (a->win) gui_window_close(a->win);
+    size_t stopped = autoboot_stop_all(a);
+    if (stopped) zw_log("exit: stopped %u auto-booted node(s)", (unsigned)stopped);
     free(a);
     return rc;
 }
