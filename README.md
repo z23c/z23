@@ -11,7 +11,7 @@
 
 ## Why Z23
 
-![Z23: Your Personal Compute Network — Vibe code anywhere faster. Pool and balance CPU across all your devices](docs/assets/z23-personal-compute-network.jpg)
+![Z23: You already own the hardware. Put it to work. Connect your computers, run jobs in parallel, and stay in control — your personal compute network with built-in capability comparison](docs/assets/z23-personal-compute-network.jpg)
 
 **Your personal compute network.** Vibe code from your laptop while your
 desktop builds and your Mac runs tests. That’s the idea behind pooling and
