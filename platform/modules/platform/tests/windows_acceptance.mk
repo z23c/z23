@@ -53,6 +53,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	hotswap_elf_probe_refusal \
 	logical_cpu \
 	log_level \
+	mesh_distcc_toolchain \
 	mesh_terminal_hub_key \
 	mesh_terminal_hub_key_reparse \
 	mesh_terminal_worker \
@@ -391,6 +392,19 @@ ZCL_WINDOWS_ACCEPTANCE_fleet_job_rpc_LIBS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 # Key lifecycle only: Windows serving/connecting still explicitly refuse.
+ZCL_WINDOWS_ACCEPTANCE_mesh_distcc_toolchain_SOURCES := \
+	platform/modules/platform/tests/mesh_distcc_toolchain_windows_acceptance.c \
+	engine/composition/src/mesh_distcc_toolchain.c \
+	contexts/commons/modules/vcs/src/dist_compile.c \
+	platform/modules/platform/src/toolchain.c \
+	platform/modules/platform/src/file_stream.c \
+	platform/modules/sha3/src/sha3.c \
+	$(SPAWN_SRCS) $(SPAWN_WINDOWS_SRCS) \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/base/src/result.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/log_level.c
+ZCL_WINDOWS_ACCEPTANCE_mesh_distcc_toolchain_FLAGS := -DZCL_TESTING
 ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_hub_key_SOURCES := \
 	tests/harness/src/mesh_terminal_hub_key_windows_acceptance.c \
 	cognition/modules/session/src/mesh_terminal_hub.c \

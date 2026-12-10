@@ -40,7 +40,7 @@ void mesh_distcc_wire(struct boot_svc_ctx *svc);
 void mesh_distcc_shutdown(void);
 
 /* Compute (and cache) this host's path-free vcs_dist_toolchain_fingerprint.
- * Returns false on unsupported platforms (e.g. Windows) or probe failure. */
+ * Returns false on probe failure. */
 bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32]);
 
 /* Open a "c23cc" stream to an established Noise peer, stream a raw v1
@@ -117,6 +117,7 @@ void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
 bool mesh_distcc_test_bind(struct boot_svc_ctx *svc);
 void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32]);
 void mesh_distcc_test_clear_toolchain_fp(void);
+void mesh_distcc_test_reset_toolchain_cache(void);
 void mesh_distcc_test_set_verifier_path(const char *path);
 void mesh_distcc_test_set_admit_policy(const char *admit_dir,
                                        uint32_t max_slots);

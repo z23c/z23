@@ -3,8 +3,8 @@
  * files whose bytes identify it for reproducible build receipts.
  *
  * The rest of the tree consumes the descriptor without knowing the host OS.
- * Platform specifics (GCC on Linux, Apple Clang on Darwin, MSVC/Clang-CL on
- * Windows) live inside this implementation. */
+ * Platform specifics (GCC on Linux and Windows, Apple Clang on Darwin)
+ * live inside this implementation. */
 #ifndef ZCL_PLATFORM_TOOLCHAIN_H
 #define ZCL_PLATFORM_TOOLCHAIN_H
 
@@ -144,8 +144,9 @@ typedef bool (*platform_toolchain_query_fn)(
 /* Capture the toolchain descriptor for the current platform.
  *
  * Returns false if a required component cannot be resolved.  On Linux this
- * describes a GCC-style driver; on macOS it describes Apple Clang; on Windows
- * the path is currently unimplemented and returns false. */
+ * describes a GCC-style driver; on macOS it describes Apple Clang. Windows
+ * resolves gcc.exe on PATH and describes its compile tools and probes.
+ * The runtime and link slots are empty on Windows. */
 bool platform_toolchain_capture_descriptor(
     platform_toolchain_query_fn query_fn,
     void *query_ctx,

@@ -119,7 +119,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/rng.c", CAP_FS_WRITE|CAP_RA
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/safe_root_read.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves optional kernel directory primitives for retained-root reads.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/state_root.c", CAP_FS_READ|CAP_PRIVILEGE, "Validates the Windows identity and ACL of the selected state root.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/temp_directory.c", CAP_FS_READ, "")
-ZCL_MODULE_CAPABILITY("platform/modules/platform/src/toolchain.c", CAP_NONE, "")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/toolchain.c", CAP_FS_READ, "Resolves GCC executables on Windows and checks their binary types.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/resident_launch.c", CAP_NONE, "refuses by name: no descriptor-bound execution primitive exists on Windows, and a pathname exec would be a TOCTOU hole rather than an exact launch")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/resident_launch_confined.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/resident_launch_mac.c", CAP_NONE, "")

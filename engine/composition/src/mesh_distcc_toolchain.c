@@ -3,6 +3,9 @@
 
 #include "mesh_distcc_internal.h"
 
+#if defined(_WIN32)
+#include "platform/file_stream.h"
+#endif
 #include "platform/toolchain.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
@@ -30,12 +33,16 @@ static void mdt_init(void)
     (void)zcl_once_call(&g_fp_once, mdt_once_init);
 }
 
-#if !defined(_WIN32)
 static bool mdt_sha3_file(const char *path, uint8_t out[32])
 {
+    memset(out, 0, 32);
     if (!path || !path[0])
         return false;
+#if defined(_WIN32)
+    FILE *f = platform_file_stream_open_read(path);
+#else
     FILE *f = fopen(path, "rb");
+#endif
     if (!f)
         return false;
     struct sha3_256_ctx sha;
@@ -57,16 +64,29 @@ static bool mdt_toolchain_query(void *ctx, const char *const argv[],
                                 char *out, size_t cap)
 {
     (void)ctx;
+    out[0] = '\0';
+#if defined(_WIN32)
+    /* Capture adds a final NUL. Leave a nonzero tail so embedded NUL bytes
+     * are distinguishable from that terminator. A full buffer is ambiguous. */
+    memset(out, 1, cap);
+    if (zcl_spawn_capture(argv, out, cap, 10000) != 0) {
+        out[0] = '\0';
+        return false;
+    }
+    size_t n = strlen(out);
+    return n > 0 && n < cap - 1 && !memchr(out + n + 1, 0, cap - n - 1);
+#else
     if (zcl_spawn_capture(argv, out, cap, 10000) != 0 || !out[0])
         return false;
     out[strcspn(out, "\r\n")] = '\0';
     return out[0] != '\0';
+#endif
 }
 
 static bool mdt_compute_local_fp(uint8_t out_fp[32])
 {
+    memset(out_fp, 0, 32);
     struct platform_toolchain_descriptor desc;
-    memset(&desc, 0, sizeof(desc));
     if (!platform_toolchain_capture_descriptor(mdt_toolchain_query, NULL, &desc))
         return false;
     struct vcs_dist_toolchain_id tid;
@@ -92,12 +112,12 @@ static bool mdt_compute_local_fp(uint8_t out_fp[32])
     sha3_256_finalize(&abi, tid.abi_digest);
     return vcs_dist_toolchain_fingerprint(&tid, out_fp);
 }
-#endif
 
 bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
 {
     if (!out_fp)
         return false;
+    memset(out_fp, 0, 32);
     mdt_init();
     zcl_mutex_lock(&g_fp_mu);
 #ifdef ZCL_TESTING
@@ -114,9 +134,6 @@ bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
     }
     zcl_mutex_unlock(&g_fp_mu);
 
-#if defined(_WIN32)
-    return false;
-#else
     uint8_t computed[32];
     if (!mdt_compute_local_fp(computed))
         return false;
@@ -126,10 +143,17 @@ bool mesh_distcc_local_toolchain_fp(uint8_t out_fp[32])
     memcpy(out_fp, computed, 32);
     zcl_mutex_unlock(&g_fp_mu);
     return true;
-#endif
 }
 
 #ifdef ZCL_TESTING
+void mesh_distcc_test_reset_toolchain_cache(void)
+{
+    mdt_init();
+    zcl_mutex_lock(&g_fp_mu);
+    g_fp_cached = false;
+    zcl_mutex_unlock(&g_fp_mu);
+}
+
 void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32])
 {
     mdt_init();

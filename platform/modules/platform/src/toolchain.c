@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: portable discovery of the canonical native C toolchain.
  *
- * Platform specifics (GCC on Linux, Apple Clang on Darwin) live here; the
+ * Platform specifics (GCC on Linux and Windows, Apple Clang on Darwin) live here; the
  * rest of the tree consumes a neutral descriptor. */
 /* realpath() is declared in <stdlib.h> only under a POSIX feature-test
  * macro. Without one, glibc still supplies it through the fortify inline,
@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -48,15 +50,30 @@ static bool tc_copy_string(char *dst, size_t dst_cap, const char *src)
     return true;
 }
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 static bool tc_query(platform_toolchain_query_fn query_fn, void *query_ctx,
                      const char *compiler, const char *arg,
                      char *out, size_t cap)
 {
+    out[0] = '\0';
     const char *const argv[] = { compiler, arg, NULL };
     if (!query_fn(query_ctx, argv, out, cap))
         return false;
+#if defined(_WIN32)
+    if (!memchr(out, 0, cap))
+        return false;
+    size_t len = strcspn(out, "\r\n");
+    const char *eol = out + len;
+    if (len == 0 || len == cap - 1 ||
+        (*eol && strcmp(eol, "\r\n") != 0 && strcmp(eol, "\n") != 0))
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)out[i] < 32 || out[i] == 127 || out[i] == '"')
+            return false;
+    out[len] = '\0';
+#else
     out[strcspn(out, "\r\n")] = '\0';
+#endif
     return out[0] != '\0';
 }
 
@@ -64,7 +81,9 @@ static bool tc_path_has_separator(const char *path)
 {
     return path && (strchr(path, '/') || strchr(path, '\\'));
 }
+#endif
 
+#if defined(__linux__) || defined(__APPLE__)
 static bool tc_resolve_tool(const char *candidate, char *out, size_t cap)
 {
     if (!candidate || !out || cap == 0)
@@ -698,16 +717,148 @@ static bool tc_capture_descriptor_apple(
 }
 #endif
 
+#if defined(_WIN32)
+static bool tc_windows_executable_name(const char *name,
+                                      wchar_t out[ZCL_TOOLCHAIN_PATH_SIZE])
+{
+    out[0] = L'\0';
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                                out, ZCL_TOOLCHAIN_PATH_SIZE);
+    if (n <= 1)
+        return false;
+    if (n >= 5 && _wcsicmp(out + n - 5, L".exe") == 0)
+        return true;
+    if (n + 4 > ZCL_TOOLCHAIN_PATH_SIZE)
+        return false;
+    wmemcpy(out + n - 1, L".exe", 5);
+    return true;
+}
+
+static DWORD tc_windows_search(const wchar_t *name, const wchar_t *driver_dir,
+                               wchar_t out[ZCL_TOOLCHAIN_PATH_SIZE])
+{
+    out[0] = L'\0';
+    DWORD n = 0;
+    if (driver_dir)
+        n = SearchPathW(driver_dir, name, NULL, ZCL_TOOLCHAIN_PATH_SIZE, out, NULL);
+    if (n)
+        return n;
+
+    /* Restrict bare names to PATH. A compiler in the current directory or
+     * beside the node takes precedence only if explicitly listed in PATH. */
+    wchar_t path[32768];
+    n = GetEnvironmentVariableW(L"PATH", path, (DWORD)(sizeof(path) / sizeof(*path)));
+    if (!n || n >= sizeof(path) / sizeof(*path))
+        return 0;
+    return SearchPathW(path, name, NULL, ZCL_TOOLCHAIN_PATH_SIZE, out, NULL);
+}
+
+static bool tc_windows_resolve(const char *candidate, const wchar_t *driver_dir,
+                               char *out, size_t cap, wchar_t **leaf,
+                               wchar_t full[ZCL_TOOLCHAIN_PATH_SIZE])
+{
+    out[0] = '\0';
+    *leaf = NULL;
+    full[0] = L'\0';
+    wchar_t name[ZCL_TOOLCHAIN_PATH_SIZE], found[ZCL_TOOLCHAIN_PATH_SIZE];
+    if (!tc_windows_executable_name(candidate, name))
+        return false;
+    const wchar_t *path = name;
+    if (!tc_path_has_separator(candidate) && !strchr(candidate, ':')) {
+        DWORD n = tc_windows_search(name, driver_dir, found);
+        if (!n || n >= ZCL_TOOLCHAIN_PATH_SIZE)
+            return false;
+        path = found;
+    }
+    DWORD binary_type = 0;
+    DWORD n = GetFullPathNameW(path, ZCL_TOOLCHAIN_PATH_SIZE, full, leaf);
+    return n > 0 && n < ZCL_TOOLCHAIN_PATH_SIZE && *leaf &&
+           GetBinaryTypeW(full, &binary_type) &&
+           (binary_type == SCS_32BIT_BINARY || binary_type == SCS_64BIT_BINARY) &&
+           platform_windows_copy_utf8(full, out, cap);
+}
+
+static bool tc_windows_component(platform_toolchain_query_fn query_fn,
+                                 void *ctx, const char *driver,
+                                 const wchar_t *driver_dir, const char *arg,
+                                 const wchar_t *required_leaf, char *out)
+{
+    out[0] = '\0';
+    char answer[ZCL_TOOLCHAIN_PATH_SIZE];
+    wchar_t full[ZCL_TOOLCHAIN_PATH_SIZE], *leaf;
+    return tc_query(query_fn, ctx, driver, arg, answer, sizeof(answer)) &&
+           tc_windows_resolve(answer, driver_dir, out, ZCL_TOOLCHAIN_PATH_SIZE,
+                              &leaf, full) &&
+           (!required_leaf || _wcsicmp(leaf, required_leaf) == 0);
+}
+
+static bool tc_windows_gcc_backend(platform_toolchain_query_fn query_fn,
+                                    void *ctx, const char *backend)
+{
+    /* An integrated frontend can print a bare cc1 or be renamed to cc1.exe.
+     * Ask the resolved frontend to emit assembly for empty stdin, with the
+     * GCC identity directive. No source or object needs to be written. */
+    const char *const argv[] = { backend, "-quiet", "-fident", "-o", "-", "-", NULL };
+    char assembly[1024] = {0};
+    return query_fn(ctx, argv, assembly, sizeof(assembly)) &&
+           memchr(assembly, 0, sizeof(assembly)) &&
+           strstr(assembly, "\t.ident\t\"GCC: ") != NULL;
+}
+
+static bool tc_windows_version(const char *version)
+{
+    const char *digits = "0123456789";
+    for (;;) {
+        size_t n = strspn(version, digits);
+        if (!n)
+            return false;
+        version += n;
+        if (*version != '.')
+            return *version == '\0';
+        version++;
+    }
+}
+
+static bool tc_capture_descriptor_windows(platform_toolchain_query_fn query_fn,
+                                           void *ctx,
+                                           struct platform_toolchain_descriptor *out)
+{
+    wchar_t driver_dir[ZCL_TOOLCHAIN_PATH_SIZE], *leaf;
+    if (!tc_windows_resolve("gcc", NULL, out->compiler_driver,
+                            sizeof(out->compiler_driver), &leaf, driver_dir))
+        return false;
+    *leaf = L'\0';
+    const char *driver = out->compiler_driver;
+    if (!tc_windows_component(query_fn, ctx, driver, driver_dir,
+                               "-print-prog-name=cc1", L"cc1.exe", out->compiler_backend) ||
+        !tc_windows_component(query_fn, ctx, driver, driver_dir,
+                               "-print-prog-name=as", NULL, out->assembler) ||
+        !tc_windows_gcc_backend(query_fn, ctx, out->compiler_backend))
+        return false;
+
+    return tc_query(query_fn, ctx, driver, "-dumpmachine",
+                    out->host_triple, sizeof(out->host_triple)) &&
+           strspn(out->host_triple, "abcdefghijklmnopqrstuvwxyz"
+                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == strlen(out->host_triple) &&
+           tc_query(query_fn, ctx, driver, "-dumpfullversion",
+                    out->full_version, sizeof(out->full_version)) &&
+           tc_windows_version(out->full_version) &&
+           tc_query(query_fn, ctx, driver, "-dumpversion",
+                    out->short_version, sizeof(out->short_version)) &&
+           tc_windows_version(out->short_version);
+}
+#endif
+
 bool platform_toolchain_capture_descriptor(
     platform_toolchain_query_fn query_fn,
     void *query_ctx,
     struct platform_toolchain_descriptor *out)
 {
-    if (!query_fn || !out)
+    if (!out)
         return false;
     memset(out, 0, sizeof(*out));
 
-    if (!platform_toolchain_canonical_target(
+    if (!query_fn || !platform_toolchain_canonical_target(
             out->target, sizeof(out->target)))
         return false;
 
@@ -715,6 +866,8 @@ bool platform_toolchain_capture_descriptor(
     return tc_capture_descriptor_linux(query_fn, query_ctx, out);
 #elif defined(__APPLE__)
     return tc_capture_descriptor_apple(query_fn, query_ctx, out);
+#elif defined(_WIN32)
+    return tc_capture_descriptor_windows(query_fn, query_ctx, out);
 #else
     (void)query_fn;
     (void)query_ctx;
