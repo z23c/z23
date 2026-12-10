@@ -107,6 +107,9 @@ bool zw_send_syncing(const struct zw_model *m, int64_t now_s)
 }
 static struct zw_funds funds_of(const struct zw_model *m, const char *addr)
 {
+    int64_t tot = 0, conf = 0;
+    if (!strcmp(addr, "account") && zw_ironwood_private_funds(m, &tot, &conf))
+        return (struct zw_funds){ .known = true, .displayed = tot, .confirmed = conf };
     const struct zw_bal_row *r = zw_send_bal_row(m, addr);
     if (!r) return (struct zw_funds){ .known = false };
     return (struct zw_funds){ .known = true, .displayed = r->zat, .confirmed = zw_row_spendable(m, r) };
@@ -466,7 +469,7 @@ static void commit(struct zw_send *s, const struct zw_send_env *env, struct zw_s
     if (beta15_lock_refused(s, env) || !commit_allowed(s)) { memset(&s->pending, 0, sizeof(s->pending)); return; }
     char key[ZW_SEND_KEY_MAX];
     char *keyed = zcl_malloc(PARAMS_CAP, "zw_send_params"), *plain = zcl_malloc(PARAMS_CAP, "zw_send_params");
-    bool z23 = env->m->profile == ZW_PROFILE_Z23;
+    bool z23 = env->m->profile != ZW_PROFILE_ZCLASSICD;
     bool built = keyed && plain && zw_flow_new_key(key) &&
                  zw_send_params_for(&s->pending, key, z23, keyed, PARAMS_CAP) &&
                  zw_send_params_for(&s->pending, NULL, z23, plain, PARAMS_CAP);
@@ -666,9 +669,11 @@ bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env)
 /* Only for FAILED: the node proved nothing was sent. */
 void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui)
 {
-    open_dlg(s, ZW_DLG_FAILED, "Couldn't send", zw_flow_humane(s->st.text));
+    const char *humane = zw_flow_humane(s->st.text);
+    open_dlg(s, ZW_DLG_FAILED, "Couldn't send", humane);
     if (s->st.opid[0]) snprintf(s->dlg_detail, sizeof(s->dlg_detail), "Operation id: %s\n\n%s", s->st.opid, s->st.raw);
     else zw_copy(s->dlg_detail, sizeof(s->dlg_detail), s->st.raw);
+    s->details_open = s->dlg_detail[0] && strstr(humane, "The details are below") != NULL;
     s->fail_pending = false;
     gui_ui_focus(ui, "sf_ok");
 }

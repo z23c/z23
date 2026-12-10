@@ -133,7 +133,7 @@ static const char *live_mark(const struct zw_model *m, bool alone)
 
 static void p2p_text(const struct zw_model *m, int64_t peers, struct gui_ui *ui)
 {
-    unsigned p2p = m->testnet ? 18033u : 8033u;
+    unsigned p2p = zw_ironwood_release2_chain(m) ? 28133u : m->testnet ? 18033u : 8033u;
     if (!m->have_net && !m->have_info) {
         gui_ui_set(ui, "adv.p2p", live_mark(m, true));
         return;

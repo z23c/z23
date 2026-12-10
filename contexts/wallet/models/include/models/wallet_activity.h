@@ -76,6 +76,8 @@ struct db_wallet_tx_fact {
  * The caller frees *out with free(). */
 int db_wallet_note_facts_alloc(struct node_db *ndb,
                                struct db_wallet_note_fact **out);
+int db_wallet_ironwood_note_facts_alloc(struct node_db *ndb,
+                                        struct db_wallet_note_fact **out);
 int db_wallet_coin_facts_alloc(struct node_db *ndb,
                                struct db_wallet_coin_fact **out);
 int db_wallet_tx_facts_alloc(struct node_db *ndb,
@@ -93,6 +95,8 @@ struct db_wallet_note_memo {
 };
 int db_wallet_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
                                 struct db_wallet_note_memo *out, size_t max);
+int db_wallet_ironwood_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
+                                         struct db_wallet_note_memo *out, size_t max);
 
 /* Whether any note row records `spent_txid` as the spender of a wallet
  * note. A closed database or a failed read answers false, the same miss

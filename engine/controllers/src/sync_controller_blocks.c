@@ -569,7 +569,7 @@ static void node_db_sync_abort_block_batch(struct node_db *ndb,
         mirror_consensus_record_blocker("db-writer-busy");
 }
 
-static void sync_scan_ironwood_block(struct node_db *ndb, const struct block *blk,
+void node_db_sync_scan_ironwood_block(struct node_db *ndb, const struct block *blk,
                                      int height, struct wallet *wallet)
 {
     if (!wallet || !wallet_ironwood_chain_active()) return;
@@ -623,7 +623,7 @@ static bool node_db_sync_connect_block_local(struct node_db *ndb,
             fail_reason = "advance_wallet_witnesses";
             goto fail;
         }
-        sync_scan_ironwood_block(ndb, blk, pindex->nHeight, wallet);
+        node_db_sync_scan_ironwood_block(ndb, blk, pindex->nHeight, wallet);
 
         /* Verify tree root matches block header.
          * Smart mismatch policy:

@@ -5,6 +5,8 @@
 #include "rpc/server.h"
 #include "controllers/wallet_controller.h"
 #include "controllers/wallet_shielded_internal.h"
+#include "controllers/wallet_activity.h"
+#include "models/wallet_activity.h"
 #include "json/json.h"
 #include "models/database.h"
 #include "models/ironwood_note.h"
@@ -358,6 +360,50 @@ static bool test_fixture_scan_witness_and_spend(void)
     return ok;
 }
 
+static bool check_iw_history_rows(struct node_db *ndb, const struct transaction *tx1,
+                                  const struct transaction *tx2)
+{
+    struct db_wallet_note_fact *notes = NULL;
+    struct db_wallet_note_memo memos[4];
+    struct wallet_history_entry *entries = NULL;
+    uint8_t ivks[8][32];
+    size_t n_ivks = 0;
+    int nn = 0;
+    bool ok = db_wallet_ironwood_note_memos_for_tx(ndb, tx1->hash.data, memos, 4) == 1 &&
+              strncmp(memos[0].address, "ziron1", 6) == 0 &&
+              wallet_ironwood_append_history_facts(ndb, &notes, &nn, ivks, &n_ivks, 8) &&
+              nn == 1 && n_ivks == 1 && notes[0].spent && notes[0].spent_txid_ok &&
+              memcmp(notes[0].spent_txid, tx2->hash.data, 32) == 0;
+    if (ok) ok = wallet_history_build(notes, (size_t)nn, NULL, 0, NULL, 0,
+                                      (const uint8_t (*)[32])ivks, n_ivks, 2, &entries) == 2;
+    free(entries);
+    free(notes);
+    return ok;
+}
+
+static bool test_ironwood_history_facts(void)
+{
+    struct iw_rig r;
+    if (!rig_setup(&r, "hist")) return false;
+    char addr0[96] = {0};
+    struct transaction tx1, tx2;
+    uint8_t *raw1 = NULL, *raw2 = NULL;
+    struct ironwood_note_frontier frontier;
+    memset(&frontier, 0, sizeof frontier);
+    size_t found1 = 0, found2 = 0;
+    bool ok = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+              insert_fixture_key(&r.ndb, 0u, addr0) &&
+              make_v6_tx_from_fixture("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", &tx1, &raw1) &&
+              make_v6_tx_from_fixture("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6", &tx2, &raw2) &&
+              wallet_ironwood_scan_tx(&r.ndb, &tx1, 1, &frontier, &found1).ok && found1 == 1 &&
+              wallet_ironwood_scan_tx(&r.ndb, &tx2, 2, &frontier, &found2).ok &&
+              check_iw_history_rows(&r.ndb, &tx1, &tx2);
+    free(raw1);
+    free(raw2);
+    rig_teardown(&r);
+    return ok;
+}
+
 int test_wallet_ironwood(void)
 {
     int failures = 0;
@@ -373,7 +419,11 @@ int test_wallet_ironwood(void)
         fprintf(stderr, "FAIL: test_wallet_ironwood: fixture_scan_witness_and_spend\n");
         failures++;
     }
+    if (!test_ironwood_history_facts()) {
+        fprintf(stderr, "FAIL: test_wallet_ironwood: ironwood_history_facts\n");
+        failures++;
+    }
     if (failures == 0)
-        printf("PASS: test_wallet_ironwood (3/3 suites)\n");
+        printf("PASS: test_wallet_ironwood (4/4 suites)\n");
     return failures;
 }

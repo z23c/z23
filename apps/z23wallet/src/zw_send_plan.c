@@ -306,7 +306,7 @@ enum zw_send_cat zw_send_category(const struct zw_send_plan *p)
         zw_trimmed_copy(p->to[i].addr, a, sizeof(a));
         any_public = !zw_addr_is_z(a);
     }
-    bool from_z = zw_addr_is_z(p->from);
+    bool from_z = zw_addr_is_z(p->from) || !strcmp(p->from, "account");
     if (any_public) return from_z ? ZW_CAT_DESHIELD : ZW_CAT_PUBLIC;
     return from_z ? ZW_CAT_PRIVATE : ZW_CAT_SHIELDING;
 }
@@ -404,6 +404,20 @@ static bool funds_error(int64_t sum, int64_t fee, const struct zw_funds *f, bool
     return true;
 }
 
+static bool from_address_error(const char *from, const char *chain, char *err, size_t cap)
+{
+    if (!strcmp(from, "account") && chain && zw_receive_network_index(chain) == 3) return false;
+    if (zw_addr_check(from) == ZW_AT_INVALID) {
+        zw_copy(err, cap, "From Address is Invalid");
+        return true;
+    }
+    if (chain && !on_payment_network(from, zw_receive_network_index(chain))) {
+        snprintf(err, cap, "The selected source address is not valid on the connected %s network.", chain);
+        return true;
+    }
+    return false;
+}
+
 bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bool syncing, bool testnet,
                       const char *chain, char *err, size_t cap)
 {
@@ -411,14 +425,7 @@ bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bo
         zw_copy(err, cap, "Enter a valid network fee with up to eight decimal places.");
         return false;
     }
-    if (zw_addr_check(p->from) == ZW_AT_INVALID) {
-        zw_copy(err, cap, "From Address is Invalid");
-        return false;
-    }
-    if (chain && !on_payment_network(p->from, zw_receive_network_index(chain))) {
-        snprintf(err, cap, "The selected source address is not valid on the connected %s network.", chain);
-        return false;
-    }
+    if (from_address_error(p->from, chain, err, cap)) return false;
     for (size_t i = 0; i < p->n; i++)
         if (recipient_error(&p->to[i], chain, err, cap)) return false;
     int64_t sum = 0;

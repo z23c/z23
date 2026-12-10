@@ -92,8 +92,8 @@ static bool wa_memo_present(const void *p, int len)
 /* Run q to completion into a heap array of `elem`-byte rows. Returns the row
  * count with *out set (NULL when empty), or -1 on a prepare, step or
  * allocation failure with *out NULL. */
-static int wa_read_all(struct node_db *ndb, struct qb *q, size_t elem,
-                       wa_fill_fn fill, void **out, const char *label)
+static int wa_read_all_db(sqlite3 *db, struct qb *q, size_t elem,
+                          wa_fill_fn fill, void **out, const char *label)
 {
     sqlite3_stmt *s = NULL;
     size_t cap = 0, n = 0;
@@ -101,7 +101,7 @@ static int wa_read_all(struct node_db *ndb, struct qb *q, size_t elem,
     int rc;
 
     *out = NULL;
-    if (!ndb || !ndb->open || !qb_prepare_db(ndb->db, q, &s))
+    if (!db || !qb_prepare_db(db, q, &s))
         return -1; // raw-return-ok:callee-logged
     while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW) {
         if (n == cap) {
@@ -121,7 +121,7 @@ static int wa_read_all(struct node_db *ndb, struct qb *q, size_t elem,
     }
     if (rc != SQLITE_DONE)
         LOG_ERROR("wallet_activity", "%s read failed: %s", label,
-                  sqlite3_errmsg(ndb->db));
+                  sqlite3_errmsg(db));
     sqlite3_finalize(s);
     if (rc != SQLITE_DONE || n > (size_t)INT_MAX) {
         free(rows);
@@ -129,6 +129,16 @@ static int wa_read_all(struct node_db *ndb, struct qb *q, size_t elem,
     }
     *out = rows;
     return (int)n;
+}
+
+static int wa_read_all(struct node_db *ndb, struct qb *q, size_t elem,
+                       wa_fill_fn fill, void **out, const char *label)
+{
+    if (!ndb || !ndb->open) {
+        *out = NULL;
+        return -1;
+    }
+    return wa_read_all_db(ndb->db, q, elem, fill, out, label);
 }
 
 /* ── notes ───────────────────────────────────────────────────────── */
@@ -168,6 +178,30 @@ int db_wallet_note_facts_alloc(struct node_db *ndb,
     qb_order_by(&q, QB_C_wallet_sapling_notes_output_index, QB_ASC);
     return wa_read_all(ndb, &q, sizeof(**out), wa_fill_note, (void **)out,
                        "wallet note facts");
+}
+
+static const enum qb_column k_iw_note_cols[] = {
+    QB_C_wallet_ironwood_notes_txid, QB_C_wallet_ironwood_notes_action_index,
+    QB_C_wallet_ironwood_notes_value, QB_C_wallet_ironwood_notes_ivk,
+    QB_C_wallet_ironwood_notes_block_height,
+    QB_C_wallet_ironwood_notes_spent_txid, QB_C_wallet_ironwood_notes_memo,
+    QB_C_wallet_ironwood_notes_nullifier,
+};
+
+int db_wallet_ironwood_note_facts_alloc(struct node_db *ndb,
+                                        struct db_wallet_note_fact **out)
+{
+    if (!ndb || !ndb->open) {
+        if (out) *out = NULL;
+        return -1;
+    }
+    struct qb q;
+    qb_select(&q, QB_T_wallet_ironwood_notes);
+    qb_select_columns(&q, k_iw_note_cols, WA_NCOLS(k_iw_note_cols));
+    qb_order_by(&q, QB_C_wallet_ironwood_notes_txid, QB_ASC);
+    qb_order_by(&q, QB_C_wallet_ironwood_notes_action_index, QB_ASC);
+    return wa_read_all_db(node_db_wallet_sqlite(ndb), &q, sizeof(**out),
+                          wa_fill_note, (void **)out, "ironwood note facts");
 }
 
 /* ── coins ───────────────────────────────────────────────────────── */
@@ -267,6 +301,36 @@ int db_wallet_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
     qb_order_by(&q, QB_C_wallet_sapling_notes_output_index, QB_ASC);
     qb_limit(&q, (int64_t)max);
     if (!qb_prepare_db(ndb->db, &q, &s))
+        return -1; // raw-return-ok:callee-logged
+    while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW && n < max) {
+        memset(&out[n], 0, sizeof(out[n]));
+        wa_fill_memo(s, &out[n]);
+        n++;
+    }
+    sqlite3_finalize(s);
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? (int)n : -1;
+}
+
+static const enum qb_column k_iw_memo_cols[] = {
+    QB_C_wallet_ironwood_notes_action_index, QB_C_wallet_ironwood_notes_ivk,
+    QB_C_wallet_ironwood_notes_memo, QB_C_wallet_ironwood_notes_address,
+};
+
+int db_wallet_ironwood_note_memos_for_tx(struct node_db *ndb, const uint8_t txid[32],
+                                         struct db_wallet_note_memo *out, size_t max)
+{
+    struct qb q;
+    sqlite3_stmt *s = NULL;
+    size_t n = 0;
+    int rc;
+    if (!ndb || !ndb->open || !txid || !out || max == 0)
+        return -1;
+    qb_select(&q, QB_T_wallet_ironwood_notes);
+    qb_select_columns(&q, k_iw_memo_cols, WA_NCOLS(k_iw_memo_cols));
+    qb_where_blob(&q, QB_C_wallet_ironwood_notes_txid, QB_EQ, txid, 32);
+    qb_order_by(&q, QB_C_wallet_ironwood_notes_action_index, QB_ASC);
+    qb_limit(&q, (int64_t)max);
+    if (!qb_prepare_db(node_db_wallet_sqlite(ndb), &q, &s))
         return -1; // raw-return-ok:callee-logged
     while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW && n < max) {
         memset(&out[n], 0, sizeof(out[n]));

@@ -155,19 +155,50 @@ int64_t zw_row_spendable(const struct zw_model *m, const struct zw_bal_row *r)
 
 /* spendableOrFallback: the confirmed spendable part once the unspent lists
  * are loaded, capped by Z23 walletsummary.spendable for shielded rows. */
+static int64_t sat_add_cap(int64_t acc, int64_t v)
+{
+    return v > 0 && acc <= ZW_MAX_MONEY - v ? acc + v : acc;
+}
+
+bool zw_ironwood_private_funds(const struct zw_model *m, int64_t *total_out, int64_t *conf_out)
+{
+    if (!m || !zw_ironwood_release2_chain(m) || !m->bal) return false;
+    int64_t total = 0, conf = 0;
+    bool any = false;
+    for (size_t i = 0; i < m->bal->n; i++) {
+        const struct zw_bal_row *r = &m->bal->rows[i];
+        if (r->kind != ZW_ADDR_SAPLING || r->zat <= 0) continue;
+        total = sat_add_cap(total, r->zat);
+        conf = sat_add_cap(conf, r->confirmed_zat);
+        any = true;
+    }
+    if (!any) return false;
+    int64_t cap = (!m->wallet.legacy && m->have_wallet && m->wallet.known) ? m->wallet.spendable : conf;
+    if (conf > cap) conf = cap;
+    if (total_out) *total_out = total;
+    if (conf_out) *conf_out = conf;
+    return true;
+}
+
 static int64_t spendable_of(const struct zw_model *m, const char *addr)
 {
+    int64_t conf = 0;
+    if (!strcmp(addr, "account") && zw_ironwood_private_funds(m, NULL, &conf)) return conf;
     return zw_row_spendable(m, zw_send_bal_row(m, addr));
 }
 
-/* setDefaultPayFrom: the z-address with the most, else the t-address with the most. */
+/* setDefaultPayFrom: on Ironwood prefer All private funds; else largest z then largest transparent. */
 static void default_from(struct zw_send *s, const struct zw_model *m)
 {
+    if (zw_ironwood_private_funds(m, NULL, NULL)) {
+        zw_copy(s->form.from, sizeof(s->form.from), "account");
+        return;
+    }
     const struct zw_bal_row *best = NULL;
     for (int pass = 0; pass < 2 && !best; pass++)
         for (size_t i = 0; m->bal && i < m->bal->n; i++) {
             const struct zw_bal_row *r = &m->bal->rows[i];
-            if (r->addr[0] != (pass ? 't' : 'z')) continue;
+            if (pass ? !zw_addr_is_t(r->addr) : (r->addr[0] != 'z')) continue;
             if (!best || r->zat > best->zat) best = r;
         }
     if (!best && m->bal && m->bal->n) best = &m->bal->rows[0];
@@ -219,6 +250,14 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
     char d[40], el[64];
     char unit[sizeof v->unit];
     memcpy(unit, v->unit, sizeof unit);
+    int64_t iw_total = 0;
+    if (zw_ironwood_private_funds(m, &iw_total, NULL)) {
+        zw_decimal(iw_total, d, sizeof(d));
+        snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "All private funds (%s %s)", d, unit);
+        zw_copy(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), "account");
+        if (!strcmp(s->form.from, "account")) zw_copy(v->from_label, sizeof(v->from_label), v->from_items[v->nfrom]);
+        v->nfrom++;
+    }
     for (size_t i = 0; m->bal && i < m->bal->n; i++) {
         const struct zw_bal_row *r = &m->bal->rows[i];
         if (v->nfrom == ZW_FROM_ITEMS) { v->from_more++; continue; }
@@ -235,12 +274,15 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
 static void view_avail(const struct zw_send *s, const struct zw_model *m, struct zw_send_view *v)
 {
     const struct zw_bal_row *r = zw_send_bal_row(m, s->form.from);
-    int64_t spend = zw_row_spendable(m, r), pending = r ? r->zat - spend : 0;
+    int64_t tot = 0, spend = 0, pending = 0;
+    bool is_acct = !strcmp(s->form.from, "account") && zw_ironwood_private_funds(m, &tot, &spend);
+    if (is_acct) pending = tot > spend ? tot - spend : 0;
+    else { spend = zw_row_spendable(m, r); pending = r ? r->zat - spend : 0; }
     char a[48], p[48];
     zw_amount_format_net(spend, a, sizeof(a), zw_test_coin_units(m));
     if (pending > 0) {
         zw_amount_format_net(pending, p, sizeof(p), zw_test_coin_units(m));
-        int b = r && r->kind != ZW_ADDR_PUBLIC ? m->wallet.pending_blocks : 0;
+        int b = (is_acct || (r && r->kind != ZW_ADDR_PUBLIC)) ? m->wallet.pending_blocks : 0;
         if (b > 0)
             snprintf(v->avail, sizeof(v->avail), "%s (+%s confirming, %d %s)", a, p, b, b == 1 ? "block" : "blocks");
         else
@@ -366,7 +408,8 @@ void zw_send_seed(struct gui_ui *ui, const char *id, const char *text, size_t ca
 
 int64_t zw_send_default_fee(const struct zw_model *m)
 {
-    return m && m->info.has_paytxfee && m->info.paytxfee > 0 ? m->info.paytxfee : ZW_DEFAULT_FEE;
+    if (m && m->info.has_paytxfee && m->info.paytxfee > 0) return m->info.paytxfee;
+    return m && zw_ironwood_release2_chain(m) ? 100 : ZW_DEFAULT_FEE;
 }
 
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui)
@@ -407,7 +450,9 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     }
     zw_send_bind(s, env);
     read_fields(s, env->ui);
-    if (s->from_user && env->m->bal && !zw_send_bal_row(env->m, s->form.from)) s->from_user = false;
+    bool from_ok = !strcmp(s->form.from, "account") ? zw_ironwood_private_funds(env->m, NULL, NULL)
+                                                    : zw_send_bal_row(env->m, s->form.from) != NULL;
+    if (s->from_user && env->m->bal && !from_ok) s->from_user = false;
     if (!s->from_user) default_from(s, env->m);
     zw_send_sync_fee(s, env);
     if (s->fail_pending && s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);

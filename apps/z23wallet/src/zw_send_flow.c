@@ -343,7 +343,7 @@ static const struct humane_rule k_humane[] = {
       "You don't have enough confirmed funds to cover this amount plus the network fee. Wait for recent deposits to "
       "confirm, or send a smaller amount." },
     { "try again\0still syncing\0downloading blocks\0is downloading\0loading block index\0rescanning\0"
-      "witness\0reconcil\0chain tip\0",
+      "witness\0reconcil\0chain tip\0anchor\0frontier\0",
       "Your wallet is still catching up with the network. Let it finish syncing, then try sending again." },
     { "proving\0params_not_initialized\0sapling params\0",
       "Sapling proving params are not loaded yet. Restart the node with Sapling params." },

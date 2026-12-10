@@ -7,6 +7,11 @@
 #include "services/ironwood_address.h"
 #include "services/wallet_ironwood_service.h"
 #include "models/ironwood_note.h"
+#include "models/wallet_activity.h"
+#include "config/db_service.h"
+#include "config/runtime.h"
+#include "base/cleanse.h"
+#include "base/safe_alloc.h"
 #include "chain/chainparams.h"
 #include "jobs/reducer_frontier.h"
 #include "util/log_macros.h"
@@ -300,5 +305,164 @@ bool wallet_ironwood_summary_fold(struct wallet_rpc_context *ctx,
     sum->pending_count += iw.pending_count;
     sum->reconciling_notes += iw.reconciling_count;
     *observed_out = true;
+    return true;
+}
+
+struct iw_rescan_lane_ctx {
+    struct active_chain snap;
+    const char *datadir;
+    int tip;
+    bool ok;
+};
+
+static bool iw_rescan_lane_write(struct node_db *ndb, void *opaque)
+{
+    struct iw_rescan_lane_ctx *lane = opaque;
+    if (!ndb || !ndb->open || !lane || !lane->datadir)
+        return false;
+    if (ndb->sync_in_batch && !node_db_sync_flush(ndb))
+        return false;
+    if (!node_db_wallet_begin(ndb))
+        LOG_FAIL("wallet_shielded", "ironwood auto-rescan: wallet BEGIN failed");
+    struct zcl_result r = wallet_ironwood_scan_chain_range(
+        ndb, &lane->snap, lane->datadir, 0, lane->tip, NULL);
+    bool committed = r.ok && node_db_wallet_commit(ndb);
+    if (!committed)
+        node_db_wallet_rollback(ndb);
+    if (!r.ok)
+        LOG_WARN("wallet_shielded", "ironwood auto-rescan h=0..%d failed: %s",
+                 lane->tip, r.message);
+    lane->ok = committed;
+    return committed;
+}
+
+static bool iw_snapshot_chain(struct main_state *ms, int tip,
+                              struct block_index **nodes_out,
+                              struct block_index ***ptrs_out)
+{
+    size_t count = (size_t)tip + 1u;
+    struct block_index *nodes = zcl_calloc(count, sizeof(*nodes), "iw_rescan_nodes");
+    struct block_index **ptrs = zcl_calloc(count, sizeof(*ptrs), "iw_rescan_ptrs");
+    if (!nodes || !ptrs) {
+        free(nodes);
+        free(ptrs);
+        return false;
+    }
+    zcl_mutex_lock(&ms->cs_main);
+    for (int h = 0; h <= tip; h++) {
+        const struct block_index *bi = active_chain_at(&ms->chain_active, h);
+        if (bi) {
+            nodes[h] = *bi;
+            ptrs[h] = &nodes[h];
+        }
+    }
+    zcl_mutex_unlock(&ms->cs_main);
+    *nodes_out = nodes;
+    *ptrs_out = ptrs;
+    return true;
+}
+
+bool wallet_ironwood_rescan_from_context(struct wallet_rpc_context *ctx, int tip)
+{
+    if (!ctx || !ctx->node_db || !ctx->node_db->open || !ctx->main_state ||
+        !ctx->datadir || !ctx->datadir[0] || tip < 0 || !wallet_ironwood_chain_active())
+        return false;
+    struct block_index *nodes = NULL;
+    struct block_index **ptrs = NULL;
+    if (!iw_snapshot_chain(ctx->main_state, tip, &nodes, &ptrs))
+        LOG_FAIL("wallet_shielded", "ironwood auto-rescan: chain snapshot allocation failed");
+    struct iw_rescan_lane_ctx lane = {
+        .datadir = ctx->datadir,
+        .tip = tip,
+        .ok = false,
+    };
+    atomic_init(&lane.snap.chain, ptrs);
+    atomic_init(&lane.snap.height, tip);
+    atomic_init(&lane.snap.capacity, tip + 1);
+    struct db_service *dbsvc = app_runtime_db_service();
+    if (dbsvc && db_service_is_started(dbsvc) && db_service_node_db(dbsvc) == ctx->node_db)
+        (void)db_service_run_write(dbsvc, iw_rescan_lane_write, &lane);
+    else
+        (void)iw_rescan_lane_write(ctx->node_db, &lane);
+    free(ptrs);
+    free(nodes);
+    return lane.ok;
+}
+
+static void iw_register_ivk(uint8_t (*ivks)[32], size_t *n_ivks,
+                            size_t max_ivks, const uint8_t ivk[32])
+{
+    if (!ivks || !n_ivks) return;
+    for (size_t i = 0; i < *n_ivks; i++) {
+        if (memcmp(ivks[i], ivk, 32) == 0) return;
+    }
+    if (*n_ivks < max_ivks)
+        memcpy(ivks[(*n_ivks)++], ivk, 32);
+}
+
+bool wallet_ironwood_append_history_facts(struct node_db *ndb,
+                                          struct db_wallet_note_fact **notes,
+                                          int *nn, uint8_t (*ivks)[32],
+                                          size_t *n_ivks, size_t max_ivks)
+{
+    if (!ndb || !ndb->open || !notes || !nn || !wallet_ironwood_chain_active())
+        return true;
+    struct db_wallet_note_fact *iw = NULL;
+    int niw = db_wallet_ironwood_note_facts_alloc(ndb, &iw);
+    if (niw <= 0 || !iw) {
+        free(iw);
+        return niw == 0;
+    }
+    if (*nn > INT_MAX - niw) {
+        memory_cleanse(iw, (size_t)niw * sizeof(*iw));
+        free(iw);
+        return false;
+    }
+    size_t total = (size_t)(*nn + niw);
+    struct db_wallet_note_fact *merged = zcl_realloc(
+        *notes, total * sizeof(*merged), "ironwood history notes");
+    if (!merged) {
+        memory_cleanse(iw, (size_t)niw * sizeof(*iw));
+        free(iw);
+        return false;
+    }
+    for (int i = 0; i < niw; i++) {
+        iw[i].output_index |= UINT32_C(0x80000000);
+        iw_register_ivk(ivks, n_ivks, max_ivks, iw[i].ivk);
+    }
+    memcpy(merged + *nn, iw, (size_t)niw * sizeof(*merged));
+    memory_cleanse(iw, (size_t)niw * sizeof(*iw));
+    free(iw);
+    *notes = merged;
+    *nn += niw;
+    return true;
+}
+
+bool wallet_ironwood_append_detail_memo(struct node_db *ndb,
+                                        const uint8_t txid[32],
+                                        bool *have_addr, bool *have_memo,
+                                        struct json_value *entry)
+{
+    if (!ndb || !ndb->open || !txid || !have_addr || !have_memo || !entry ||
+        !wallet_ironwood_chain_active())
+        return true;
+    struct db_wallet_note_memo memos[32];
+    int n = db_wallet_ironwood_note_memos_for_tx(ndb, txid, memos, 32);
+    if (n < 0) {
+        memory_cleanse(memos, sizeof(memos));
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!*have_addr && memos[i].address[0]) {
+            json_push_kv_str(entry, "address", memos[i].address);
+            *have_addr = true;
+        }
+        if (!*have_memo) {
+            size_t before = entry->num_children;
+            wallet_memo_to_json(entry, memos[i].memo, memos[i].memo_len);
+            *have_memo = entry->num_children > before;
+        }
+    }
+    memory_cleanse(memos, sizeof(memos));
     return true;
 }

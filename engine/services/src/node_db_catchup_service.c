@@ -90,6 +90,9 @@ bool sync_advance_witnesses_core(struct node_db *ndb, const struct block *blk,
                                  int height, struct wallet *wallet,
                                  bool persist_tree);
 
+void node_db_sync_scan_ironwood_block(struct node_db *ndb, const struct block *blk,
+                                      int height, struct wallet *wallet);
+
 /* ── "A catchup walk is running" ──────────────────────────────────────
  *
  * db_maintenance asks this before taking the node.db write lock for its
@@ -456,6 +459,7 @@ enum catchup_wallet_scan catchup_scan_wallet_block_with_pool(
             }
         }
     }
+    node_db_sync_scan_ironwood_block(ndb, blk, h, w);
     return CATCHUP_WALLET_OK;
 }
 

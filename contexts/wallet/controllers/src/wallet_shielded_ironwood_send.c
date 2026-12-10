@@ -338,8 +338,7 @@ static bool iw_spend_from_transparent(struct wallet_rpc_context *ctx,
 static bool iw_note_meta_ok(const struct db_ironwood_note *n, const char *from_filter,
                             int tip, int min_conf, int32_t spend_floor)
 {
-    if (n->spent || n->value <= 0 || !MoneyRange(n->value) ||
-        n->witness_len == 0u || n->block_height <= 0)
+    if (n->spent || n->value <= 0 || !MoneyRange(n->value) || n->block_height <= 0)
         return false;
     if (from_filter && strcmp(n->address, from_filter) != 0) return false;
     if (min_conf > 0 && (tip - n->block_height + 1) < min_conf) return false;
@@ -349,32 +348,33 @@ static bool iw_note_meta_ok(const struct db_ironwood_note *n, const char *from_f
 
 static bool iw_note_is_spendable(const struct db_ironwood_note *n, const char *from_filter,
                                  int tip, int min_conf, int32_t spend_floor,
-                                 const uint8_t anchor[32],
-                                 struct ironwood_note_witness *w_out)
+                                 const uint8_t anchor[32], struct ironwood_note_witness *w_out,
+                                 bool *stale_out)
 {
     if (!iw_note_meta_ok(n, from_filter, tip, min_conf, spend_floor)) return false;
     bool spent = false;
     if (node_db_ironwood_nullifier_is_spent(n->nullifier, &spent) && spent) return false;
     uint8_t root[32];
-    if (!ironwood_witness_deserialize(n->witness_data, n->witness_len, w_out).ok)
-        return false; // raw-return-ok: predicate skips unspendable note without aborting selection
-    if (!ironwood_witness_root(w_out, root).ok)
-        return false; // raw-return-ok: predicate skips unspendable note without aborting selection
-    return memcmp(root, anchor, 32u) == 0;
+    bool ok = n->witness_len > 0u &&
+              ironwood_witness_deserialize(n->witness_data, n->witness_len, w_out).ok &&
+              ironwood_witness_root(w_out, root).ok && memcmp(root, anchor, 32u) == 0;
+    if (!ok && stale_out) *stale_out = true;
+    return ok;
 }
 
 static bool iw_select_iw_spends(struct wallet_rpc_context *ctx, const char *from_filter,
-                                const struct db_ironwood_note *notes, int n_all,
-                                int tip, int min_conf, int32_t spend_floor,
-                                const uint8_t anchor[32], int64_t target,
-                                struct ironwood_tx_spend *spends, size_t *n_sp_out,
-                                int64_t *sel_out, struct json_value *result)
+                                const struct db_ironwood_note *notes, int n_all, int tip,
+                                int min_conf, int32_t spend_floor, const uint8_t anchor[32],
+                                int64_t target, struct ironwood_tx_spend *spends, size_t *n_sp_out,
+                                int64_t *sel_out, bool *saw_stale_out, struct json_value *result)
 {
     size_t n_sp = 0u;
     int64_t selected = 0;
+    bool saw_stale = false;
     for (int i = 0; i < n_all && selected < target && n_sp < IW_SEND_MAX_INPUTS; ++i) {
         struct ironwood_note_witness w;
-        if (!iw_note_is_spendable(&notes[i], from_filter, tip, min_conf, spend_floor, anchor, &w))
+        if (!iw_note_is_spendable(&notes[i], from_filter, tip, min_conf, spend_floor,
+                                  anchor, &w, &saw_stale))
             continue;
         if (selected > MAX_MONEY - notes[i].value) {
             json_set_str(result, "Selected Ironwood notes exceed money range");
@@ -396,8 +396,10 @@ static bool iw_select_iw_spends(struct wallet_rpc_context *ctx, const char *from
         selected += notes[i].value;
         n_sp++;
     }
+    if (saw_stale_out) *saw_stale_out = saw_stale;
     if (n_sp == 0u || selected < target) {
-        json_set_str(result, "Insufficient spendable Ironwood funds");
+        json_set_str(result, saw_stale ? "Ironwood note witness out of sync with chain tip (rescan needed)"
+                                       : "Insufficient spendable Ironwood funds");
         return false;
     }
     *n_sp_out = n_sp;
@@ -405,42 +407,43 @@ static bool iw_select_iw_spends(struct wallet_rpc_context *ctx, const char *from
     return true;
 }
 
+static bool iw_select_with_rescan(struct wallet_rpc_context *ctx, const char *from_filter, int tip,
+                                  int min_conf, int32_t spend_floor, const uint8_t anchor[32],
+                                  int64_t target, struct ironwood_tx_spend *spends, size_t *n_sp_out,
+                                  int64_t *sel_out, struct json_value *result)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        struct db_ironwood_note *notes = NULL;
+        int n_all = db_ironwood_note_list_unspent_alloc(ctx->node_db, &notes);
+        if (n_all <= 0 || !notes) { free(notes); json_set_str(result, "No unspent Ironwood notes available"); return false; }
+        bool saw_stale = false;
+        bool ok = iw_select_iw_spends(ctx, from_filter, notes, n_all, tip, min_conf, spend_floor,
+                                      anchor, target, spends, n_sp_out, sel_out, &saw_stale, result);
+        memory_cleanse(notes, (size_t)n_all * sizeof *notes);
+        free(notes);
+        if (ok || pass > 0 || !saw_stale) return ok;
+        LOG_WARN("wallet_shielded", "ironwood send: stale witness at tip %d; rescanning", tip);
+        if (!wallet_ironwood_rescan_from_context(ctx, tip)) return false;
+    }
+    return false;
+}
+
 static bool iw_spend_from_ironwood(struct wallet_rpc_context *ctx, const char *from_addr,
                                    struct iw_send_targets *t, int64_t fee,
                                    int tip, int min_conf, int32_t spend_floor,
                                    struct wallet_tx *wtx, struct json_value *result)
 {
-    if (fee < 0 || !MoneyRange(fee) || t->total_out > MAX_MONEY - fee) {
-        json_set_str(result, "Send total plus fee exceeds money range");
-        return false;
-    }
+    if (fee < 0 || !MoneyRange(fee) || t->total_out > MAX_MONEY - fee) { json_set_str(result, "Send total plus fee exceeds money range"); return false; }
     uint8_t anchor[32];
-    if (!iw_tip_anchor(tip, anchor).ok) {
-        json_set_str(result, "Ironwood note commitment anchor unavailable");
-        return false;
-    }
-    struct db_ironwood_note *notes = NULL;
-    int n_all = db_ironwood_note_list_unspent_alloc(ctx->node_db, &notes);
-    if (n_all <= 0 || !notes) {
-        free(notes);
-        json_set_str(result, "No unspent Ironwood notes available");
-        return false;
-    }
+    if (!iw_tip_anchor(tip, anchor).ok) { json_set_str(result, "Ironwood note commitment anchor unavailable"); return false; }
     struct ironwood_tx_spend *spends = zcl_calloc(IW_SEND_MAX_INPUTS, sizeof *spends, "iw_spends");
-    if (!spends) {
-        memory_cleanse(notes, (size_t)n_all * sizeof *notes);
-        free(notes);
-        json_set_str(result, "Out of memory");
-        return false;
-    }
+    if (!spends) { json_set_str(result, "Out of memory"); return false; }
 
     const char *from_filter = strcmp(from_addr, "account") == 0 ? NULL : from_addr;
     size_t n_sp = 0u;
     int64_t selected = 0, target = t->total_out + fee;
-    bool ok = iw_select_iw_spends(ctx, from_filter, notes, n_all, tip, min_conf, spend_floor,
-                                  anchor, target, spends, &n_sp, &selected, result);
-    memory_cleanse(notes, (size_t)n_all * sizeof *notes);
-    free(notes);
+    bool ok = iw_select_with_rescan(ctx, from_filter, tip, min_conf, spend_floor,
+                                    anchor, target, spends, &n_sp, &selected, result);
     if (ok) ok = iw_append_change_output(ctx, selected - target, t, result);
     if (ok) {
         struct ironwood_tx_build_request req = {
@@ -731,9 +734,7 @@ static bool iw_admit_and_mark_spent(struct wallet_rpc_context *ctx,
     uint8_t txid[32];
     memcpy(txid, wtx->tx.hash.data, 32u);
     bool ok = z_sendmany_admit_relay(ctx, wtx, result);
-    if (ok) {
-        wallet_ironwood_mark_spent_from_context(ctx, spent_nfs, n_spent_nfs, txid);
-    }
+    if (ok) wallet_ironwood_mark_spent_from_context(ctx, spent_nfs, n_spent_nfs, txid);
     return ok;
 }
 

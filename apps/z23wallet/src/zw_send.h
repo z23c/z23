@@ -283,6 +283,7 @@ bool zw_send_set_custom_fees(struct zw_send *s, bool enabled);
 int64_t zw_send_default_fee(const struct zw_model *m);
 const struct zw_bal_row *zw_send_bal_row(const struct zw_model *m, const char *addr);
 int64_t zw_row_spendable(const struct zw_model *m, const struct zw_bal_row *r);
+bool zw_ironwood_private_funds(const struct zw_model *m, int64_t *total_out, int64_t *conf_out);
 void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui);
 void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env);
 /* The node a payment goes through: profile, chain and data folder (or port). */

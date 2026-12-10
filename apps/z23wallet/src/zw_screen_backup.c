@@ -65,7 +65,9 @@ static bool zw_backup_has_funds(const struct zw_model *m)
 
 bool zw_backup_reminder(const struct zw_model *m)
 {
-    return m->phrase_supported && (!m->phrase->verified || zw_backup_has_funds(m));
+    if (!m->phrase_supported) return false;
+    if (!m->phrase->available && !m->wallet.locked) return false;
+    return !m->phrase->verified || zw_backup_has_funds(m);
 }
 
 void zw_backup_reminder_build(struct gui_tree *t, const struct zw_model *m)

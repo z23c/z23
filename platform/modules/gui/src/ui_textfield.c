@@ -218,12 +218,23 @@ static size_t normalize_crlf(char *clip, size_t cl)
     return w;
 }
 
+static size_t prepare_paste(enum gui_input_kind kind, char *clip, size_t cl)
+{
+    if (kind == GUI_IN_MEMO) return normalize_crlf(clip, cl);
+    if (kind != GUI_IN_ADDRESS && kind != GUI_IN_AMOUNT) return cl;
+    cl = trim_clip(clip, cl);
+    if (kind != GUI_IN_ADDRESS) return cl;
+    size_t w = 0;
+    for (size_t r = 0; r < cl; r++)
+        if (clip[r] != '\r' && clip[r] != '\n') clip[w++] = clip[r];
+    return w;
+}
+
 static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
     char clip[4104], saved[4104]; /* include lookahead past a 4096-byte payment link */
     size_t cl = ui->win ? gui_clipboard_get_text(ui->win, clip, sizeof(clip)) : 0;
-    if (n->ikind == GUI_IN_ADDRESS || n->ikind == GUI_IN_AMOUNT) cl = trim_clip(clip, cl);
-    else if (n->ikind == GUI_IN_MEMO) cl = normalize_crlf(clip, cl);
+    cl = prepare_paste(n->ikind, clip, cl);
     size_t a, b;
     sel_range(s, &a, &b);
     if (s->len - (b - a) + cl > s->cap || s->len >= sizeof(saved)) {

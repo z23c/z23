@@ -341,7 +341,7 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
 
 static bool has_t_change(const struct zw_model *m, const struct zw_send_plan *p, int64_t sum)
 {
-    if (p->from[0] != 't') return false;
+    if (!zw_addr_is_t(p->from)) return false;
     const struct zw_bal_row *r = zw_send_bal_row(m, p->from);
     return !r || r->confirmed_zat > sum + p->fee;
 }
@@ -391,7 +391,8 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
     gui_dialog_open(t, "s_conf", zw_send_confirm_title(s->pending_cat), "send.close", 620);
     gui_text(t, "sc_badge", tones[s->pending_cat], badges[s->pending_cat]);
     zw_group_begin(t, "sc_from", "From", 12, 12, false);
-    split_addr(s->pending.from, from, sizeof(from));
+    if (!strcmp(s->pending.from, "account")) zw_copy(from, sizeof(from), "All private funds (Ironwood)");
+    else split_addr(s->pending.from, from, sizeof(from));
     gui_text(t, "sc_from_addr", GS_BODY, from);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     zw_group_end(t, 12, 8);

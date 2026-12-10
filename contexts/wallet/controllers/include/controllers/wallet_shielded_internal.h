@@ -228,9 +228,19 @@ bool wallet_ironwood_rpc_try_received(struct wallet_rpc_context *ctx,
                                       const char *addr_str, int minconf,
                                       int tip, bool *handled_out,
                                       struct json_value *result);
+struct db_wallet_note_fact;
 bool wallet_ironwood_summary_fold(struct wallet_rpc_context *ctx,
                                   int tip_height, struct wallet_summary *sum,
                                   bool *observed_out);
+bool wallet_ironwood_rescan_from_context(struct wallet_rpc_context *ctx, int tip);
+bool wallet_ironwood_append_history_facts(struct node_db *ndb,
+                                          struct db_wallet_note_fact **notes,
+                                          int *nn, uint8_t (*ivks)[32],
+                                          size_t *n_ivks, size_t max_ivks);
+bool wallet_ironwood_append_detail_memo(struct node_db *ndb,
+                                        const uint8_t txid[32],
+                                        bool *have_addr, bool *have_memo,
+                                        struct json_value *entry);
 
 bool wallet_ironwood_should_handle_send(struct wallet_rpc_context *ctx, const char *from_addr, const struct json_value *recipients);
 bool wallet_ironwood_z_sendmany(struct wallet_rpc_context *ctx, const struct chain_params *cp, const char *from_addr, const struct json_value *recipients, const struct json_value *params, struct wallet_tx *prepared, struct json_value *result, int32_t spend_floor);

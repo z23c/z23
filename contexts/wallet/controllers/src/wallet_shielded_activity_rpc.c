@@ -8,6 +8,7 @@
 
 #include "controllers/wallet_shielded_internal.h"
 #include "controllers/wallet_activity.h"
+#include "wallet/wallet_public_frame.h"
 #include "controllers/wallet_spend_gate.h"
 #include "controllers/sovereignty_controller.h"
 #include "jobs/reducer_frontier.h"
@@ -358,7 +359,7 @@ static void wa_txs_enrich(struct node_db *ndb, struct db_wallet_tx_fact *txs,
             continue;
         transaction_init(&tx);
         stream_init_from_data(&bs, row.raw_tx, row.raw_tx_len);
-        if (row.raw_tx && transaction_deserialize(&tx, &bs)) {
+        if (row.raw_tx && wallet_tx_read_wire(&tx, &bs)) {
             int64_t total = 0;
             for (size_t j = 0; j < tx.num_vout; j++)
                 total += tx.vout[j].value;
@@ -366,7 +367,7 @@ static void wa_txs_enrich(struct node_db *ndb, struct db_wallet_tx_fact *txs,
             txs[i].vin_count = (uint32_t)tx.num_vin;
             txs[i].vout_count = (uint32_t)tx.num_vout;
             txs[i].vout_total = total;
-            txs[i].value_balance = tx.value_balance;
+            txs[i].value_balance = tx.value_balance + tx.ironwood_value_balance;
         }
         transaction_free(&tx);
         db_wallet_tx_free(&row);
@@ -415,15 +416,17 @@ static bool wa_state_load(struct wallet_rpc_context *ctx, struct wa_state *st,
         json_set_str(result, "Chain tip unknown");
         return false; // raw-return-ok:callee-logged
     }
-    if (for_history)
+    if (for_history) {
         wa_txs_enrich(ctx->node_db, st->facts.txs, st->facts.nt);
-    else
+        if (!wallet_ironwood_append_history_facts(ctx->node_db, &st->facts.notes, &st->facts.nn, st->keys.ivk, &st->keys.n, MAX_SAPLING_KEYS)) {
+            wa_state_free(st);
+            json_set_str(result, "Wallet database unreadable");
+            LOG_FAIL("wallet_activity", "ironwood history load failed");
+        }
+    } else
         wa_notes_annotate(ctx, &st->keys, st->facts.notes, st->facts.nn);
     return true;
 }
-
-/* The summary's owned note facts come from wallet_sapling_notes. Release2
- * has no Ironwood owned-note reader yet, even when Sapling keys are loaded. */
 static void wa_ironwood_coverage(struct json_value *out, bool observed)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
@@ -613,6 +616,7 @@ static bool wa_detail_memo(struct wallet_rpc_context *ctx,
             have_memo = entry->num_children > before;
         }
     }
+    if (!wallet_ironwood_append_detail_memo(ctx->node_db, txid, &have_address, &have_memo, entry)) LOG_FAIL("wallet_activity", "wallethistory: ironwood note read failed");
     wa_kv_null(entry, "counterparty");
     json_push_kv_bool(entry, "counterparty_known", false);
     return true;

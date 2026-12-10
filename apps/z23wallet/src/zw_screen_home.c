@@ -155,7 +155,9 @@ static void quick_actions(struct gui_tree *t, const struct zw_model *m)
 static void zw_faucet_button(struct gui_tree *t, const struct zw_model *m)
 {
     zw_box_inset(t, "h_faucet_card", GUI_COL, GS_CARD_AMBER, 12, 8);
-    zw_text_wrap(t, "h_faucet_title", GS_AMBER_TEXT, "Public testnet faucet (free ZCT)");
+    zw_text_wrap(t, "h_faucet_title", GS_AMBER_TEXT,
+                 zw_ironwood_release2_chain(m) ? "Ironwood testnet faucet (free ZCT)"
+                                               : "Public testnet faucet (free ZCT)");
     gui_box(t, "h_faucet_row", GUI_ROW, GS_AMBER_TEXT);
     gui_attr(t, GUI_A_GAP, 10);
     gui_attr(t, GUI_A_ALIGN, GUI_ALIGN_CENTER);

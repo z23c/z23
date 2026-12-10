@@ -2588,6 +2588,62 @@ static void sv_ux23_spendable_and_fee(void)
     CHECK("entering exact full balance hints to click Send all to subtract the fee", exact_hint);
 }
 
+static void sv_ironwood_account_and_details(void)
+{
+    static const char IW_Z1[] = "ziron1atsuvqeuagmcdj89sflj82pgtqp3pl5n0fl2mxjz7cqrkx0ahlamk7x2709szvj6ggsncm7dn73";
+    static const char IW_Z2[] = "ziron1e6mwuqzwl5prrt3tl60waghh5clauaqcah24qnkll0vaptmhccpm4z66x7ugav2kpxj65wwsqy2";
+    static const char IW_T1[] = "N3tyv2tgdejfC5K5NNYPhfYofVY7p4mAW8eD9P";
+    struct zw_model m = { .have_chain = true, .have_wallet = true, .wallet.known = true, .wallet.spendable = 99999900 };
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "ironwood-rel2");
+    CHECK("ironwood-rel2 defaults fee to 100 zat before getwalletinfo arrives", zw_send_default_fee(&m) == 100);
+    struct zw_balances bal = { .n = 2 };
+    snprintf(bal.rows[0].addr, sizeof(bal.rows[0].addr), "%s", IW_Z1);
+    bal.rows[0].zat = bal.rows[0].confirmed_zat = 50000000;
+    bal.rows[0].kind = ZW_ADDR_SAPLING;
+    snprintf(bal.rows[1].addr, sizeof(bal.rows[1].addr), "%s", IW_Z2);
+    bal.rows[1].zat = bal.rows[1].confirmed_zat = 49999900;
+    bal.rows[1].kind = ZW_ADDR_SAPLING;
+    m.bal = &bal;
+    int64_t tot = 0, conf = 0;
+    CHECK("zw_ironwood_private_funds sums fragmented ziron1 balances",
+          zw_ironwood_private_funds(&m, &tot, &conf) && tot == 99999900 && conf == 99999900);
+    struct zw_send_plan p;
+    plan1(&p, "account", IW_Z1, "0.8", NULL);
+    p.fee = 100;
+    struct zw_funds f = { .known = true, .displayed = tot, .confirmed = conf };
+    char err[400], out[512];
+    CHECK("account->ziron1 is private, validates on ironwood-rel2, rejected on main",
+          zw_send_category(&p) == ZW_CAT_PRIVATE &&
+          zw_send_validate(&p, &f, false, true, "ironwood-rel2", err, sizeof(err)) &&
+          !zw_send_validate(&p, &f, false, false, "main", err, sizeof(err)) &&
+          zw_send_params_for(&p, "zq-IW", true, out, sizeof(out)) &&
+          strstr(out, "[\"account\",[{\"address\":\"ziron1") != NULL);
+    plan1(&p, "account", IW_T1, "0.8", NULL);
+    p.fee = 100;
+    CHECK("account->N3ty is deshield and validates on ironwood-rel2",
+          zw_send_category(&p) == ZW_CAT_DESHIELD &&
+          zw_send_validate(&p, &f, false, true, "ironwood-rel2", err, sizeof(err)));
+    struct zw_send *s = zw_send_new();
+    struct gui_tree *tree = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(tree);
+    snprintf(s->st.text, sizeof(s->st.text), "Unexpected node rejection 42");
+    snprintf(s->st.raw, sizeof(s->st.raw), "Unexpected node rejection 42");
+    zw_send_show_failure(s, ui);
+    bool auto_open = s->details_open && strstr(s->dlg_detail, "Unexpected node rejection 42") != NULL;
+    snprintf(s->st.text, sizeof(s->st.text), "wallet is locked");
+    snprintf(s->st.raw, sizeof(s->st.raw), "wallet is locked");
+    zw_send_show_failure(s, ui);
+    bool stays_closed = !s->details_open;
+    CHECK("Couldn't send auto-opens details on generic fallback and keeps matched humane errors concise",
+          auto_open && stays_closed);
+    CHECK("ironwood anchor/frontier errors map to catching-up humane message",
+          strstr(zw_flow_humane("Ironwood note commitment anchor unavailable"), "catching up") != NULL &&
+          strstr(zw_flow_humane("Ironwood note witness out of sync with chain tip"), "catching up") != NULL);
+    zw_send_free(s);
+    gui_ui_free(ui);
+    gui_tree_free(tree);
+}
+
 int test_z23wallet_send(void)
 {
     printf("\n=== z23wallet_send ===\n");
@@ -2603,6 +2659,7 @@ int test_z23wallet_send(void)
     sv_flow_unknown();
     sv_flow_humane();
     sv_ux23_spendable_and_fee();
+    sv_ironwood_account_and_details();
     sv_flow_check();
     sv_store();
     sv_allowlist();
