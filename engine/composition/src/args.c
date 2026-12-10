@@ -1424,6 +1424,16 @@ static int args_admit_options(const struct args_arm_state *st)
     return 0;
 }
 
+/* Mesh VPN (-meshvpn=1) runs over authenticated Noise sessions. Enable
+ * -noisetransport=1 by default when -meshvpn=1 is active unless the operator
+ * explicitly configured -noisetransport (including -nonoisetransport) or the
+ * deprecated -v2transport alias. */
+static void args_apply_meshvpn_defaults(void)
+{
+    if (GetBoolArg("-meshvpn", false) && GetArg("-v2transport", NULL) == NULL)
+        (void)SetArgDefault("-noisetransport", "1");
+}
+
 int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
                             bool *show_metrics)
 {
@@ -1431,6 +1441,7 @@ int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
     if (args_network_begin(ctx)) return 1;
     if (args_apply_research_defaults(ctx)) return 1;
     args_apply_buildworker_config(argc, argv, ctx);
+    args_apply_meshvpn_defaults();
     bool positional_seen = false;
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] != '-') positional_seen = true;

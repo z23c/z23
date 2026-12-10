@@ -2037,11 +2037,69 @@ static int test_configured_onion_seeds(void)
     return failures;
 }
 
+static int test_meshvpn_auto_noise_default(void)
+{
+    int failures = 0;
+    struct app_context ctx;
+    bool show_metrics = false;
+
+    /* Plain boot without -meshvpn leaves -noisetransport unset. */
+    const char *plain_c[] = { "z23" };
+    char *plain[] = { (char *)"z23" };
+    ParseParameters(1, plain_c);
+    app_context_defaults(&ctx);
+    APPCTX_CHECK("meshvpn auto-noise: plain boot leaves -noisetransport unset",
+                 args_parse_node_options(1, plain, &ctx, &show_metrics) == -1 &&
+                 GetArg("-noisetransport", NULL) == NULL);
+
+    /* -meshvpn=1 implies -noisetransport=1 when neither Noise flag was set. */
+    const char *vpn_c[] = { "z23", "-meshvpn=1" };
+    char *vpn[] = { (char *)"z23", (char *)"-meshvpn=1" };
+    ParseParameters(2, vpn_c);
+    app_context_defaults(&ctx);
+    APPCTX_CHECK("meshvpn auto-noise: -meshvpn=1 implies -noisetransport=1",
+                 args_parse_node_options(2, vpn, &ctx, &show_metrics) == -1 &&
+                 GetBoolArg("-noisetransport", false));
+
+    /* Explicit -noisetransport=0 / -nonoisetransport is preserved. */
+    const char *off_c[] = { "z23", "-meshvpn=1", "-noisetransport=0" };
+    char *off[] = { (char *)"z23", (char *)"-meshvpn=1",
+                    (char *)"-noisetransport=0" };
+    ParseParameters(3, off_c);
+    app_context_defaults(&ctx);
+    APPCTX_CHECK("meshvpn auto-noise: explicit -noisetransport=0 honored",
+                 args_parse_node_options(3, off, &ctx, &show_metrics) == -1 &&
+                 !GetBoolArg("-noisetransport", true));
+
+    const char *no_c[] = { "z23", "-meshvpn=1", "-nonoisetransport" };
+    char *no[] = { (char *)"z23", (char *)"-meshvpn=1",
+                   (char *)"-nonoisetransport" };
+    ParseParameters(3, no_c);
+    app_context_defaults(&ctx);
+    APPCTX_CHECK("meshvpn auto-noise: explicit -nonoisetransport honored",
+                 args_parse_node_options(3, no, &ctx, &show_metrics) == -1 &&
+                 !GetBoolArg("-noisetransport", true));
+
+    /* Explicit deprecated -v2transport=0 is not overridden by -meshvpn=1. */
+    const char *v2_c[] = { "z23", "-meshvpn=1", "-v2transport=0" };
+    char *v2[] = { (char *)"z23", (char *)"-meshvpn=1",
+                   (char *)"-v2transport=0" };
+    ParseParameters(3, v2_c);
+    app_context_defaults(&ctx);
+    APPCTX_CHECK("meshvpn auto-noise: explicit -v2transport=0 not overridden",
+                 args_parse_node_options(3, v2, &ctx, &show_metrics) == -1 &&
+                 GetArg("-noisetransport", NULL) == NULL);
+
+    ParseParameters(1, plain_c);
+    return failures;
+}
+
 int test_app_context(void)
 {
     int failures = 0;
 
     failures += app_context_check_defaults();
+    failures += test_meshvpn_auto_noise_default();
     failures += app_context_check_profile_parse();
     failures += app_context_check_profile_names();
     failures += app_context_check_lane_parse();

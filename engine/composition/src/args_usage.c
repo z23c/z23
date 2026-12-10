@@ -31,7 +31,8 @@ void args_print_usage_tail(const char *prog)
     printf("                      signed mesh-status capsule every paired machine can\n");
     printf("                      read (default off)\n");
     printf("  -meshvpn=0|1        Auto-start the Mesh VPN loopback SOCKS5 proxy (and\n");
-    printf("                      optional TUN) on node boot (default off)\n");
+    printf("                      optional TUN) on node boot; implies -noisetransport=1\n");
+    printf("                      unless explicitly overridden (default off)\n");
     printf("  -meshvpn-port=<n>   Loopback SOCKS5 listen port for -meshvpn=1 (default 0,\n");
     printf("                      OS-assigned ephemeral port on 127.0.0.1)\n");
     printf("  -meshvpn-dns-port=<n>\n");

@@ -266,7 +266,8 @@ static bool invite_issue(struct boot_svc_ctx *svc, const struct json_value *para
     struct net_manager *nm = invite_manager(svc);
     struct node_db *ndb = boot_node_db(svc);
     if (!nm || !ndb || !ndb->open)
-        return invite_refuse(out, "UNAVAILABLE", "Start a node with Noise enabled.");
+        return invite_refuse(out, "UNAVAILABLE",
+                             "Start a node with -noisetransport=1 (or -meshvpn=1).");
     const struct json_value *in = invite_input(params);
     char endpoint[ENDPOINT_SIZE];
     if (!issuer_endpoint(in ? json_get(in, "endpoint") : NULL, endpoint))
@@ -665,7 +666,8 @@ static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
     struct net_manager *nm = invite_manager(svc);
     struct node_db *ndb = boot_node_db(svc);
     if (!nm || !ndb || !ndb->open)
-        return invite_refuse(out, "UNAVAILABLE", "Start a node with Noise enabled.");
+        return invite_refuse(out, "UNAVAILABLE",
+                             "Start a node with -noisetransport=1 (or -meshvpn=1).");
     if (memcmp(nm->identity_pub, token->host, 32) == 0)
         return invite_refuse(out, "SELF_PAIRING", "Redeem the invite on the other machine.");
     bool created = false;
