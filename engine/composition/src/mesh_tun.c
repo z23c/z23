@@ -228,53 +228,6 @@ static bool tun_send_visitor(struct mesh_stream *st, void *ctx)
     return true;
 }
 
-static enum mesh_stream_refusal tun_open_stream(
-    const uint8_t peer_static[32], bool onion_only,
-    const struct noise_transport_snapshot *tor_session, uint64_t *sid_out)
-{
-    if (onion_only) {
-        if (!tor_session)
-            return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
-        return mesh_stream_open_bound(
-            MESH_TUN_SERVICE_NAME, peer_static, tor_session,
-            MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-            MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
-    }
-    struct boot_svc_ctx *svc = g_tun_ip_svc;
-    if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
-        struct noise_transport_snapshot snap;
-        struct p2p_node *direct = boot_mesh_find_transport_peer(
-            svc->msg_processor->net_mgr, peer_static, true, &snap);
-        if (direct) {
-            p2p_node_release(direct);
-            enum mesh_stream_refusal r = mesh_stream_open_bound(
-                MESH_TUN_SERVICE_NAME, peer_static, &snap,
-                MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-                MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
-            if (r == MESH_STREAM_OK)
-                return r;
-        }
-    }
-    return mesh_stream_open(MESH_TUN_SERVICE_NAME, peer_static,
-                            MESH_TUN_STREAM_WINDOW,
-                            (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-                            MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
-}
-
-static bool tun_find_tor_session(const uint8_t peer_static[32],
-                                 struct noise_transport_snapshot *out)
-{
-    struct boot_svc_ctx *svc = g_tun_ip_svc;
-    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
-        return false;
-    struct p2p_node *tor_peer = boot_mesh_find_transport_peer(
-        svc->msg_processor->net_mgr, peer_static, false, out);
-    if (!tor_peer)
-        return false;
-    p2p_node_release(tor_peer);
-    return true;
-}
-
 enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     const uint8_t *pkt, size_t len, const struct mesh_overlay_table *table)
 {
@@ -291,9 +244,11 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
         atomic_fetch_add(&g_tun_out_refused, 1);
         return v;
     }
-    bool onion_only = netbase_onlynet_onion();
-    struct noise_transport_snapshot tor_snap;
-    if (onion_only && !tun_find_tor_session(peer->noise_pubkey, &tor_snap)) {
+    struct boot_svc_ctx *svc = g_tun_ip_svc;
+    struct noise_transport_snapshot preferred;
+    if (!svc || !svc->msg_processor ||
+        !boot_mesh_select_preferred_session(svc->msg_processor->net_mgr,
+                                            peer->noise_pubkey, &preferred)) {
         atomic_fetch_add(&g_tun_out_refused, 1);
         return MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED;
     }
@@ -303,7 +258,7 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     memcpy(frame + 2, pkt, len);
     struct tun_send_visit visit = {
         .peer_static = peer->noise_pubkey,
-        .require_session = onion_only ? &tor_snap : NULL,
+        .require_session = netbase_onlynet_onion() ? &preferred : NULL,
         .frame = frame,
         .frame_len = 2u + len,
         .sent = false,
@@ -311,9 +266,10 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     if (!visit.sent) {
         uint64_t sid = 0;
-        if (tun_open_stream(peer->noise_pubkey, onion_only,
-                            onion_only ? &tor_snap : NULL, &sid) ==
-            MESH_STREAM_OK)
+        if (mesh_stream_open_bound(
+                MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &preferred,
+                MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+                MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid) == MESH_STREAM_OK)
             mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     }
     if (!visit.sent) {

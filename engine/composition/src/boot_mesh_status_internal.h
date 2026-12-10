@@ -87,6 +87,13 @@ bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
 struct p2p_node *boot_mesh_find_transport_peer(
     struct net_manager *nm, const uint8_t peer_noise[32], bool direct,
     struct noise_transport_snapshot *session_out);
+/* Select the preferred established Noise session under active transport policy:
+ * under -onlynet=onion, returns true only for a Tor session (including inbound
+ * onion ingress); otherwise prefers direct Noise/TCP before Tor/any session.
+ * Never dials and releases its temporary node ref before returning. */
+bool boot_mesh_select_preferred_session(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out);
 struct p2p_node *boot_mesh_find_session_peer(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out);

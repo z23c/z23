@@ -29,7 +29,6 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
-#include "net/netbase.h"
 #include "net/noise_transport.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
@@ -824,34 +823,19 @@ static bool tunnel_register_service(void)
 
 /* ── The listener beat ───────────────────────────────────────────────── */
 
-/* Under -onlynet=onion, bind strictly to a Tor Noise session (never falling
- * back to any pre-existing clearnet session). Otherwise prefer a direct
- * Noise/TCP session when one is live, falling back to any established Noise
- * session (including Tor onion). */
 static enum mesh_stream_refusal tunnel_open_stream(
     const uint8_t peer_static[32], const uint8_t *header, size_t header_len,
     struct mesh_tunnel_session *s, uint64_t *stream_id_out)
 {
     struct boot_svc_ctx *svc = g_tun_svc;
-    bool onion_only = netbase_onlynet_onion();
-    if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
-        struct noise_transport_snapshot snap;
-        struct p2p_node *chosen = boot_mesh_find_transport_peer(
-            svc->msg_processor->net_mgr, peer_static, !onion_only, &snap);
-        if (chosen) {
-            p2p_node_release(chosen);
-            enum mesh_stream_refusal r = mesh_stream_open_bound(
-                MESH_TUNNEL_SERVICE_NAME, peer_static, &snap,
-                MESH_TUNNEL_WINDOW, header, header_len, s, stream_id_out);
-            if (r == MESH_STREAM_OK || onion_only)
-                return r;
-        }
-    }
-    if (onion_only)
+    struct noise_transport_snapshot snap;
+    if (!svc || !svc->msg_processor ||
+        !boot_mesh_select_preferred_session(svc->msg_processor->net_mgr,
+                                            peer_static, &snap))
         return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
-    return mesh_stream_open(MESH_TUNNEL_SERVICE_NAME, peer_static,
-                            MESH_TUNNEL_WINDOW, header, header_len, s,
-                            stream_id_out);
+    return mesh_stream_open_bound(MESH_TUNNEL_SERVICE_NAME, peer_static, &snap,
+                                  MESH_TUNNEL_WINDOW, header, header_len, s,
+                                  stream_id_out);
 }
 
 /* One accept, turned into one stream. Runs with NO lock held, because

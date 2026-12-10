@@ -558,6 +558,26 @@ struct p2p_node *boot_mesh_find_transport_peer(
     return mesh_find_session(nm, &want, session_out);
 }
 
+bool boot_mesh_select_preferred_session(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out)
+{
+    if (!nm || !peer_noise || !session_out)
+        return false;
+    struct p2p_node *chosen = NULL;
+    if (netbase_onlynet_onion()) {
+        chosen = boot_mesh_find_transport_peer(nm, peer_noise, false, session_out);
+    } else {
+        chosen = boot_mesh_find_transport_peer(nm, peer_noise, true, session_out);
+        if (!chosen)
+            chosen = boot_mesh_find_session_peer(nm, peer_noise, session_out);
+    }
+    if (!chosen)
+        return false;
+    p2p_node_release(chosen);
+    return true;
+}
+
 /* The one session a caller is bound to: the ready node whose established
  * session names `peer_noise` AND carries exactly this transcript hash and
  * connection generation. Other sessions to the same static never match,
