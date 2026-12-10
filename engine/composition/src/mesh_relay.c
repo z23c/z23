@@ -593,7 +593,10 @@ static size_t relay_collect_dial_jobs(struct relay_dial_job *jobs)
 static enum mesh_stream_refusal relay_run_dial_job(
     const struct relay_dial_job *job)
 {
-    if (!relay_peer_has_tunnel_cap(job->b_pub))
+    /* Match relay_validate_splice_open: outbound target B needs an active
+     * pairing (STATUS_READ covers asymmetric pair-join rows); B enforces
+     * MESH_PAIRING_CAP_TUNNEL inbound on both this relay and origin A. */
+    if (!relay_peer_is_paired(job->b_pub))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     uint8_t wire[MESH_RELAY_OPEN_LEN];
     if (mesh_relay_encode_deliver(job->a_pub, wire) != MESH_RELAY_OK)

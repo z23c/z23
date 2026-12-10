@@ -1867,9 +1867,10 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
             &f, &f.term_peer,
             MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
             VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+        /* Target B is paired asymmetrically (STATUS_READ only, matching
+         * pair join of B's invite); B still enforces TUNNEL on A and R1. */
         ASSERT(mesh_term_pair_row(
-            &f, &f.status_peer,
-            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            &f, &f.status_peer, MESH_PAIRING_CAP_STATUS_READ,
             VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
         struct db_mesh_pairing r1_row = f.term_peer.pairing;
         memset(r1_row.pairing_id, 'e', 64);
