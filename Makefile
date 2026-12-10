@@ -322,6 +322,11 @@ endif
 # paths qualify; an unknown path, mixed node goal, or default build does not.
 ZCL_WINDOWS_ACCEPTANCE_DIR := build/tests/windows
 ZCL_WINDOWS_ACCEPTANCE_SQLITE := $(ZCL_WINDOWS_ACCEPTANCE_DIR)/lib/libsqlite3.a
+SPAWN_SRCS = platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c
+SPAWN_WINDOWS_SRCS = platform/modules/util/src/spawn_windows.c \
+    platform/modules/platform/src/process_lifecycle.c
+SPAWN_HOST_SRCS = $(SPAWN_SRCS) $(if $(ZCL_BUILD_WINDOWS),$(SPAWN_WINDOWS_SRCS))
+SPAWN_TARGET_SRCS = $(SPAWN_SRCS) $(if $(ZCL_HOST_WINDOWS),$(SPAWN_WINDOWS_SRCS))
 BUILD_DIR = build
 BIN_DIR = $(BUILD_DIR)/bin
 include platform/modules/platform/tests/windows_acceptance.mk
@@ -1023,12 +1028,14 @@ TEST_GROUP_LIST_BIN = $(BIN_DIR)/test-group-list$(ZCL_HOST_EXEEXT)
 TEST_GROUP_LIST_SRCS = tools/dev/test_group_list_main.c \
     tools/dev/test_group_list.c tools/dev/test_group_list_umbrella.c \
     tools/dev/test_group_list_rules.c tools/dev/test_group_list_report.c \
-    platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c platform/modules/base/src/cleanse.c \
+    $(SPAWN_HOST_SRCS) platform/modules/base/src/cleanse.c \
     platform/modules/base/src/log_level.c platform/modules/base/src/result.c \
     platform/modules/base/src/safe_alloc.c platform/modules/platform/src/clock.c \
     platform/modules/platform/src/os_proc.c
 SPAWN_BINARY_HEADERS = platform/modules/util/include/util/spawn.h \
-    platform/modules/util/src/spawn_binary_internal.h
+    platform/modules/util/src/spawn_binary_internal.h \
+    platform/modules/platform/include/platform/process_lifecycle.h \
+    platform/modules/platform/include/platform/windows_path.h
 TEST_GROUP_LIST_HDRS = tools/dev/test_group_list.h tools/dev/test_group_list_int.h $(SPAWN_BINARY_HEADERS)
 TEST_GROUP_LIST_BUILD = mkdir -p $(dir $(TEST_GROUP_LIST_BIN)) && \
     $(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
@@ -1151,6 +1158,7 @@ LIB_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(foreach d,$(LIB_MODULE_DIRS),$(sort $(wildcard $(d)/src/*.c))))
 ifneq ($(filter Linux,$(ZCL_HOST_OS)),)
 LIB_SRCS := $(filter-out platform/modules/platform/src/os_sandbox_stub.c \
+	platform/modules/util/src/spawn_windows.c \
 	platform/modules/util/src/self_backtrace_stub.c \
 	contexts/commons/modules/vcs/src/vcs_devloop_windows.c,$(LIB_SRCS))
 else ifeq ($(ZCL_HOST_WINDOWS),1)
@@ -1169,6 +1177,7 @@ LIB_SRCS := $(filter-out core/modules/net/src/file_service_client.c \
 	contexts/commons/modules/vcs/src/vcs_devloop_publication_acks.c,$(LIB_SRCS))
 else
 LIB_SRCS := $(filter-out platform/modules/platform/src/os_sandbox_linux.c \
+	platform/modules/util/src/spawn_windows.c \
 	platform/modules/platform/src/os_sandbox_landlock_linux.c \
 	platform/modules/platform/src/os_sandbox_package_linux.c \
 	platform/modules/platform/src/os_sandbox_seccomp_linux.c \
@@ -2560,7 +2569,7 @@ WIKI_RUNTIME_ARCHIVE_SRCS = tools/dev/wiki_runtime.c \
     platform/modules/encoding/src/utilstrencodings.c platform/modules/json/src/json.c \
     $(addprefix platform/modules/platform/src/,clock.c file_stream.c private_directory.c private_file.c rng.c) \
     platform/modules/sha3/src/sha3.c \
-    $(addprefix platform/modules/util/src/,log_json.c spawn.c spawn_binary.c trace.c util.c)
+    $(SPAWN_TARGET_SRCS) $(addprefix platform/modules/util/src/,log_json.c trace.c util.c)
 NODE_C23_WIKI_RUNTIME_OBJS = $(if $(and $(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED),$(filter -march=x86-64-v3,$(ZCL_ARCH_CFLAGS))),\
     $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(filter $(WIKI_RUNTIME_ARCHIVE_SRCS),$(ALL_SRCS))),\
     $(NODE_C23_PACKAGE_VERIFY_NODE_OBJS))
@@ -7903,7 +7912,7 @@ LINTC_PREMISE_SRCS = $(LINTC_PREMISE_CORE_SRCS) tools/lint/lintc/selection.c
 # confinement builders (Landlock + seccomp on Linux; the refusing stub
 # elsewhere) that unit-exec enters.
 LINTC_NODE_SRCS = platform/modules/sha3/src/sha3.c contexts/commons/packages/zsha256/src/zsha256.c $(ZCL_TOOL_SANDBOX_SRC) \
-    platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c platform/modules/platform/src/clock.c \
+    $(SPAWN_HOST_SRCS) platform/modules/platform/src/clock.c \
     platform/modules/platform/src/toolchain.c \
     platform/modules/platform/src/logical_cpu.c platform/modules/platform/src/os_proc_mem.c \
     platform/modules/platform/src/os_proc.c \
@@ -15578,7 +15587,7 @@ $(FILE_SIZE_POLICY_BIN): $(FILE_SIZE_POLICY_SRCS)
 # The former tools/dep_audit.sh as a host tool, compiled straight from source.
 # It spawns build_vendor.sh --check-provenance through zcl_spawn_capture_binary
 # (no shell) and links the same spawn source set as z23-contrib-inbox.
-DEP_AUDIT_SRCS = tools/dep_audit.c platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c \
+DEP_AUDIT_SRCS = tools/dep_audit.c $(SPAWN_HOST_SRCS) \
     platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
     platform/modules/base/src/result.c platform/modules/base/src/safe_alloc.c \
     platform/modules/platform/src/clock.c platform/modules/platform/src/os_proc.c
@@ -15677,7 +15686,7 @@ ENGINE_UNIT_SRCS = tools/engine_unit.c \
 	engine/modules/engine/src/engine_wire_response.c \
 	platform/modules/json/src/json.c \
 	platform/modules/sha3/src/sha3.c \
-	platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c \
+	$(SPAWN_TARGET_SRCS) \
 	platform/modules/util/src/clientversion.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/log_level.c \
@@ -17727,6 +17736,7 @@ build/lintc-obj/gate_split_preserved_move.o \
 build/lintc-obj/gate_split_preserved_selftest.o: tools/lint/lintc/gate_split_preserved_priv.h
 
 build/lintc-obj/node/platform/modules/util/src/spawn.o \
+build/lintc-obj/node/platform/modules/util/src/spawn_windows.o \
 build/lintc-obj/node/platform/modules/util/src/spawn_binary.o: $(SPAWN_BINARY_HEADERS)
 
 build/lintc-obj/node/%.o: %.c
@@ -19036,10 +19046,10 @@ doctor-env:
 TIMINGS_SRCS = tools/dev/timings.c tools/dev/timings_selftest.c \
     platform/modules/json/src/json.c platform/modules/base/src/safe_alloc.c \
     platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
-    platform/modules/base/src/result.c platform/modules/util/src/spawn.c \
-    platform/modules/util/src/spawn_binary.c platform/modules/platform/src/clock.c \
+    platform/modules/base/src/result.c $(SPAWN_TARGET_SRCS) \
+    platform/modules/platform/src/clock.c \
     platform/modules/platform/src/os_proc.c
-$(BIN_DIR)/z23-timings: $(TIMINGS_SRCS) tools/dev/timings.h Makefile
+$(BIN_DIR)/z23-timings: $(TIMINGS_SRCS) $(SPAWN_BINARY_HEADERS) tools/dev/timings.h Makefile
 	@mkdir -p $(dir $@)
 	@tmp=$$(mktemp "$@.tmp.XXXXXXXX") || exit 1; \
 	  trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \

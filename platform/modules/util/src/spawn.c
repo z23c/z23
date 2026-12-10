@@ -56,6 +56,7 @@ uint64_t zcl_spawn_thread_launch_count(void)
 }
 
 #ifdef _WIN32
+void zcl_spawn_windows_count_launch(void) { spawn_count_launch(); }
 
 /* Native package/agent execution stays unavailable until the controller owns
  * a restricted token, kill-on-close Job Object, resource limits, low-integrity
@@ -80,10 +81,8 @@ int zcl_spawn_capture_cancelable(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled)
 {
-    (void)argv; (void)timeout_ms; (void)should_cancel; (void)cancel_ctx;
-    if (buf && cap > 0) buf[0] = '\0';
-    if (cancelled) *cancelled = false;
-    return -1;
+    return zcl_spawn_capture_cancelable_measured(argv, buf, cap, timeout_ms,
+        should_cancel, cancel_ctx, cancelled, NULL);
 }
 
 int zcl_spawn_capture(const char *const argv[], char *buf, size_t cap,
@@ -96,19 +95,16 @@ static int spawn_capture_observed_platform(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     bool *timed_out)
 {
-    if (timed_out) *timed_out = false;
-    return zcl_spawn_capture_cancelable(argv, buf, cap, timeout_ms,
-                                        NULL, NULL, NULL);
+    return zcl_spawn_windows_capture(argv, buf, cap, timeout_ms,
+        &(struct zcl_spawn_windows_options){.timed_out = timed_out});
 }
 
 static int spawn_capture_merged_observed_platform(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     bool *timed_out)
 {
-    (void)argv; (void)timeout_ms;
-    if (buf && cap > 0) buf[0] = '\0';
-    if (timed_out) *timed_out = false;
-    return -1;
+    return zcl_spawn_windows_capture(argv, buf, cap, timeout_ms,
+        &(struct zcl_spawn_windows_options){.merge = true, .timed_out = timed_out});
 }
 
 static int spawn_pty_capture_observed_platform(
@@ -1328,10 +1324,10 @@ int zcl_spawn_capture_evidence(const char *const argv[], char *buf, size_t cap,
     bool ok = spawn_evidence_drain(pid, &c, timeout_ms, deadline, anchor.enabled);
     return spawn_evidence_finish(pid, &c, &anchor, deadline, ok);
 #else
-    (void)argv; (void)timeout_ms;
-    if (buf && cap) buf[0] = '\0';
-    if (e) { memset(e, 0, sizeof(*e)); e->exit_code = -1; }
-    return -1;
+    if (!e) { if (buf && cap) buf[0] = '\0'; return -1; }
+    *e = (struct zcl_spawn_evidence){.exit_code = -1};
+    return zcl_spawn_windows_capture(argv, buf, cap, timeout_ms,
+        &(struct zcl_spawn_windows_options){.evidence = e});
 #endif
 }
 
@@ -1353,8 +1349,6 @@ int zcl_spawn_capture_cancelable_fd(
 #endif
 }
 
-/* One definition for both platforms; Windows refuses like every capture
- * primitive here, with `launched` false. */
 int zcl_spawn_capture_cancelable_measured(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled,
@@ -1362,8 +1356,9 @@ int zcl_spawn_capture_cancelable_measured(
 {
     if (measure) memset(measure, 0, sizeof(*measure));
 #ifdef _WIN32
-    return zcl_spawn_capture_cancelable(argv, buf, cap, timeout_ms,
-                                        should_cancel, cancel_ctx, cancelled);
+    return zcl_spawn_windows_capture(argv, buf, cap, timeout_ms,
+        &(struct zcl_spawn_windows_options){.cancel = should_cancel, .cancel_ctx = cancel_ctx,
+            .cancelled = cancelled, .measure = measure});
 #else
     return spawn_capture_impl(argv, buf, cap, timeout_ms, should_cancel,
                               cancel_ctx, cancelled, NULL, false, NULL,
@@ -1381,10 +1376,9 @@ int zcl_spawn_capture_merged_cancelable_measured(
 {
     if (measure) memset(measure, 0, sizeof(*measure));
 #ifdef _WIN32
-    (void)argv; (void)timeout_ms; (void)should_cancel; (void)cancel_ctx;
-    if (buf && cap > 0) buf[0] = '\0';
-    if (cancelled) *cancelled = false;
-    return -1;
+    return zcl_spawn_windows_capture(argv, buf, cap, timeout_ms,
+        &(struct zcl_spawn_windows_options){.merge = true, .cancel = should_cancel,
+            .cancel_ctx = cancel_ctx, .cancelled = cancelled, .measure = measure});
 #else
     return spawn_capture_impl(argv, buf, cap, timeout_ms, should_cancel,
                               cancel_ctx, cancelled, NULL, true, NULL,

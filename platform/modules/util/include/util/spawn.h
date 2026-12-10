@@ -97,7 +97,11 @@ struct zcl_result zcl_spawn_detached_input(const char *const argv[],
  * active after stdout EOF until the child exits. No shell is invoked — same argv[0]/execvp()
  * contract as zcl_spawn_detached(). Stdin is /dev/null; stderr is NOT
  * captured (redirected to /dev/null) so buf holds stdout only, matching
- * popen(cmd, "r")'s contract at every site this replaces.
+ * popen(cmd, "r")'s contract at every site this replaces. Windows searches
+ * PATH for bare executable names, launches with NUL stdin and stderr, and
+ * contains the process and its descendants in a kill-on-close Job Object.
+ * Windows reports -1 on launch or transport failure and otherwise returns
+ * the observed Win32 exit code converted to int.
  *
  * argv       — NULL-terminated argument vector; argv[0] is the program.
  * buf/cap    — output buffer; always NUL-terminated on return (truncated
@@ -205,8 +209,7 @@ int zcl_spawn_capture_merged_in_dir_observed(const char *const argv[],
  * stderr too, so a stdout-only capture of a failing build silently returns
  * a log that stops at the last successful line with no indication anything
  * went wrong. `timed_out` has the same contract as
- * zcl_spawn_capture_observed(). Windows returns -1 (unimplemented, matching
- * every other capture primitive in this header on that platform). */
+ * zcl_spawn_capture_observed(). */
 int zcl_spawn_capture_merged_observed(const char *const argv[], char *buf,
                                       size_t cap, int timeout_ms,
                                       bool *timed_out);
@@ -270,8 +273,8 @@ struct zcl_spawn_measure {
 };
 
 /* zcl_spawn_capture_cancelable() with host accounting. `measure` may be
- * NULL; when present it is always initialized. Windows returns -1 with
- * `launched` false, like every capture primitive here on that platform. */
+ * NULL; when present it is always initialized. Windows records launch,
+ * observed exit, PID, elapsed time and CPU time of the direct child. */
 int zcl_spawn_capture_cancelable_measured(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled,
@@ -281,8 +284,7 @@ int zcl_spawn_capture_cancelable_measured(
  * Bytes are borrowed for this call only; do not retain them or block indefinitely.
  * Returning false refuses the stream, kills/reaps the owned child group and
  * sets refused. Overflow ends observed capture promptly and is independently
- * reported. No byte callback follows end notification or function return.
- * Windows refuses without launching. */
+ * reported. No byte callback follows end notification or function return. */
 typedef bool (*zcl_spawn_bytes_fn)(const void *bytes, size_t len, void *ctx);
 /* Called once after observing child exit, pipe EOF, or transport failure. */
 typedef void (*zcl_spawn_end_fn)(void *ctx);
@@ -302,7 +304,7 @@ struct zcl_result zcl_spawn_capture_binary_cancelable_measured(
  * into the captured stream, as zcl_spawn_capture_merged_observed() does.
  * `measure->pid` is set at launch, before `should_cancel` first runs, so the
  * callback can observe the child's process group. Cancellation kills the
- * whole group. Windows returns -1. */
+ * whole group (Job Object on Windows). */
 int zcl_spawn_capture_merged_cancelable_measured(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled,

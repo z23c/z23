@@ -322,7 +322,7 @@ static bool process_start_hidden_with_stdout(
     if (null_handle == INVALID_HANDLE_VALUE) goto done;
     bool capture_stdout = process_real_handle(stdout_handle);
     bool file_stdin = process_real_handle(stdin_handle);
-    bool capture_stderr = process_real_handle(stderr_handle);
+    bool capture_stderr = process_real_handle(stderr_handle) && stderr_handle != stdout_handle;
     size_t handle_count = options->inherited_count + 1u + (size_t)file_stdin +
                           (size_t)capture_stdout + (size_t)capture_stderr;
     HANDLE *handles = zcl_calloc(handle_count, sizeof(*handles),
@@ -341,7 +341,7 @@ static bool process_start_hidden_with_stdout(
     startup.StartupInfo.wShowWindow = SW_HIDE;
     startup.StartupInfo.hStdInput = file_stdin ? stdin_handle : null_handle;
     startup.StartupInfo.hStdOutput = capture_stdout ? stdout_handle : null_handle;
-    startup.StartupInfo.hStdError = capture_stderr ? stderr_handle : null_handle;
+    startup.StartupInfo.hStdError = process_real_handle(stderr_handle) ? stderr_handle : null_handle;
     if (!process_startup_attributes(&startup, handles, handle_count,
                                     handles_ok)) {
         free(startup.lpAttributeList); free(handles); CloseHandle(null_handle);
@@ -602,7 +602,35 @@ static bool process_capture_pipe(HANDLE *read_handle, HANDLE *write_handle)
         SetHandleInformation(*read_handle, HANDLE_FLAG_INHERIT, 0)) return true;
     if (*read_handle) CloseHandle(*read_handle);
     if (*write_handle) CloseHandle(*write_handle);
+    *read_handle = NULL;
+    *write_handle = NULL;
     return false;
+}
+
+bool platform_process_start_windows_capture(
+    struct platform_process *process, const struct platform_process_options *options,
+    uintptr_t *output, uintptr_t *error, bool merge)
+{
+    platform_process_init(process);
+    if (output) *output = 0;
+    if (error) *error = 0;
+
+    HANDLE read = NULL, write = NULL, error_read = NULL, error_write = NULL;
+    if (!output || output == error || (merge && error) || !process_capture_pipe(&read, &write))
+        return false;
+    bool started = (!error || process_capture_pipe(&error_read, &error_write)) &&
+        process_start_hidden_with_stdout(process, options, write, NULL,
+                                         merge ? write : error_write);
+    CloseHandle(write);
+    if (!started) {
+        CloseHandle(read);
+        if (error_read) CloseHandle(error_read);
+    } else {
+        *output = (uintptr_t)read;
+        if (error) *error = (uintptr_t)error_read;
+    }
+    if (error_write) CloseHandle(error_write);
+    return started;
 }
 
 /* Reads at most `available` bytes: into the free tail of out while room

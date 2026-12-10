@@ -1657,6 +1657,7 @@ ZCL_CAPABILITY_SYMBOL("ResumeThread", CAP_PROCESS,
     "Changes execution of a thread handle.")
 ZCL_CAPABILITY_SYMBOL("SetHandleInformation", CAP_PROCESS,
     "Controls whether a handle crosses a later CreateProcess boundary.")
+ZCL_CAPABILITY_SYMBOL("TerminateJobObject", CAP_PROCESS, "Terminates all processes belonging to a job.")
 ZCL_CAPABILITY_SYMBOL("TerminateProcess", CAP_PROCESS,
     "Reaches a process just as kill does on POSIX.")
 ZCL_CAPABILITY_SYMBOL("Thread32First", CAP_PROCESS, "Thread enumeration family.")
@@ -1736,6 +1737,7 @@ ZCL_CAPABILITY_SYMBOL("MapViewOfFile", CAP_FS_READ, "Windows mmap family.")
 ZCL_CAPABILITY_SYMBOL("ReadDirectoryChangesW", CAP_FS_READ,
     "Observes changes below a directory handle.")
 ZCL_CAPABILITY_SYMBOL("ReadFile", CAP_FS_READ, "Reads an arbitrary handle.")
+ZCL_CAPABILITY_SYMBOL("SearchPathW", CAP_FS_READ, "Resolves a file by searching directories.")
 ZCL_CAPABILITY_SYMBOL("SetFilePointerEx", CAP_FS_READ,
     "Windows lseek family; writing remains carried by WriteFile.")
 ZCL_CAPABILITY_SYMBOL("SHGetFolderPathA", CAP_FS_READ,
@@ -1762,6 +1764,7 @@ ZCL_CAPABILITY_SYMBOL("CreateTimerQueueTimer", CAP_CLOCK,
     "Schedules a callback against an elapsed interval.")
 ZCL_CAPABILITY_SYMBOL("CreateWaitableTimerW", CAP_CLOCK, "Creates a kernel timer.")
 ZCL_CAPABILITY_SYMBOL("GetProcessTimes", CAP_CLOCK, "Reports process CPU time.")
+ZCL_CAPABILITY_SYMBOL("GetTickCount64", CAP_CLOCK, "Reads the Windows monotonic uptime clock.")
 ZCL_CAPABILITY_SYMBOL("GetSystemTimeAsFileTime", CAP_CLOCK, "Reads wall time.")
 ZCL_CAPABILITY_SYMBOL("GetThreadTimes", CAP_CLOCK, "Reports thread CPU time.")
 ZCL_CAPABILITY_SYMBOL("MsgWaitForMultipleObjects", CAP_CLOCK,
@@ -1882,6 +1885,8 @@ ZCL_CAPABILITY_SYMBOL("GetDC", CAP_HARMLESS, "Local presentation handle.")
 ZCL_CAPABILITY_SYMBOL("GetDeviceCaps", CAP_HARMLESS, "Local display inventory.")
 ZCL_CAPABILITY_SYMBOL("GetEnvironmentVariableW", CAP_HARMLESS,
     "Reads this process environment memory.")
+ZCL_CAPABILITY_SYMBOL("GetEnvironmentStringsW", CAP_HARMLESS, "Snapshots this process environment.")
+ZCL_CAPABILITY_SYMBOL("FreeEnvironmentStringsW", CAP_HARMLESS, "Releases an environment snapshot.")
 ZCL_CAPABILITY_SYMBOL("GetErrorMode", CAP_HARMLESS, "Reads this process state.")
 ZCL_CAPABILITY_SYMBOL("GetHandleInformation", CAP_HARMLESS, "Inspects an acquired handle.")
 ZCL_CAPABILITY_SYMBOL("GetKeyboardLayout", CAP_HARMLESS, "Local input state.")

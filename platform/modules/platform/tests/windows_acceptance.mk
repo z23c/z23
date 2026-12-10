@@ -85,6 +85,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	snapshot_install_activate_refusal \
 	socket_compat \
 	sqlite_vfs_dir \
+	spawn_capture \
 	stale_lock_capability \
 	state_root \
 	thread_join \
@@ -383,9 +384,8 @@ ZCL_WINDOWS_ACCEPTANCE_dev_agent_claim_SOURCES := \
 	platform/modules/json/src/json.c \
 	platform/modules/util/src/file_io.c \
 	platform/modules/util/src/path_util.c \
-	platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c \
+	$(SPAWN_SRCS) $(SPAWN_WINDOWS_SRCS) \
 	platform/modules/platform/src/file_stream.c \
-	platform/modules/platform/src/process_lifecycle.c \
 	platform/modules/platform/src/os_proc.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \
@@ -465,7 +465,8 @@ ZCL_WINDOWS_ACCEPTANCE_dev_train_keep_SOURCES := \
 	tests/harness/src/dev_train_keep_windows_acceptance.c \
 	tools/command/native_dev_train_keep.c \
 	tools/command/native_dev_train_shared.c \
-	platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c \
+	$(SPAWN_SRCS) $(SPAWN_WINDOWS_SRCS) \
+	platform/modules/platform/src/os_proc.c \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/platform/src/directory_compat.c \
@@ -970,6 +971,13 @@ ZCL_WINDOWS_ACCEPTANCE_sqlite_vfs_dir_LIBDEPS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE)
 ZCL_WINDOWS_ACCEPTANCE_sqlite_vfs_dir_LIBS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE) -ladvapi32
+ZCL_WINDOWS_ACCEPTANCE_spawn_capture_SOURCES := \
+	platform/modules/platform/tests/spawn_capture_windows_acceptance.c \
+	$(SPAWN_SRCS) $(SPAWN_WINDOWS_SRCS) \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/base/src/result.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/log_level.c
 ZCL_WINDOWS_ACCEPTANCE_stale_lock_capability_SOURCES := \
 	tests/harness/src/stale_lock_capability_acceptance.c \
 	platform/modules/platform/src/os_proc.c \

@@ -57,6 +57,16 @@ void platform_process_init(struct platform_process *process);
 void platform_process_child_prepare_headless(void);
 bool platform_process_start_hidden(struct platform_process *process,
                                    const struct platform_process_options *options);
+#if defined(_WIN32)
+/* Start a hidden, Job-contained child with NUL stdin and captured stdout.
+ * Pass an error reader for a separate stderr pipe, or merge stderr into
+ * stdout, or leave stderr on NUL. The caller owns the non-inheritable
+ * readers on success and must close them with CloseHandle. On failure, the
+ * process is empty and all supplied reader outputs are zero. */
+bool platform_process_start_windows_capture(
+    struct platform_process *process, const struct platform_process_options *options,
+    uintptr_t *output, uintptr_t *error, bool merge);
+#endif
 /* Run one operator-approved host tool and capture stdout only. The executable
  * must be an absolute, trusted host path supplied in options->image; this is
  * not a package-execution sandbox and must never run fetched source or an

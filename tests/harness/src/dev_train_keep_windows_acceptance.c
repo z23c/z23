@@ -174,16 +174,19 @@ static bool keep_missing_state(const struct keep_fixture *f)
 
 static bool keep_setup(struct keep_fixture *f)
 {
-    char relative[128];
+    char relative[128], ceiling[640];
     int n = snprintf(relative, sizeof(relative), "test-tmp/keep-win-%lu-%llu",
                      (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     if (n < 0 || (size_t)n >= sizeof(relative) ||
         !platform_directory_ensure("test-tmp", 0700) ||
         !platform_directory_ensure(relative, 0700) ||
-        !platform_directory_canonical_real(relative, f->root, sizeof(f->root))) return false;
+        !platform_directory_canonical_real(relative, f->root, sizeof(f->root)) ||
+        !platform_directory_canonical_real("test-tmp", ceiling, sizeof(ceiling))) return false;
     if (_putenv_s("ZCL_TRAIN_SCRATCH_ROOT", f->root) ||
         _putenv_s("ZCL_TRAIN_WORKTREE_ROOT", f->root) ||
         _putenv_s("ZCL_TRAIN_HELPER_DIR", f->root) ||
+        /* Native Git must not discover the enclosing source worktree. */
+        _putenv_s("GIT_CEILING_DIRECTORIES", ceiling) ||
         _putenv_s("ZCL_STATE_ROOT", f->root)) return false;
     return keep_path(f->root, "train7", f->train, sizeof(f->train)) &&
         platform_directory_ensure(f->train, 0700) &&
