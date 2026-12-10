@@ -1,25 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: the whole app journey on the real game, with ONE owner key in
- * ONE ISO week, every step a `z23 app` front-door verb as typed:
- *
- *   A (in this checkout)  copy skycombat   app.seed publishes the game with
- *                                          A's key, then the copy adopts it
- *                         edit             DEFAULT_FOV 60 -> 65 in
- *                                          src/views/camera_controller.c
- *                         save, build      the copy's own image
- *                         open             the game on a private Xvfb
- *                         <image> --qa-frames=120 exits 0
- *                         share            skycombat-1.z23share, the second
- *                                          publish with A's key this week
- *   B (own HOME)          open skycombat-1.z23share   receive, build, open
- *                         <image> --qa-frames=120 exits 0
- *                         open retained copy, confirm execution, same image
- *                         fresh CLI --yes reopens the same saved image
- *
- * B's image_sha3 equals A's for the shared version. The build needs no
- * system -dev package (the X11/GL headers are vendored); the runs need
- * Xvfb. Without it the group prints SKIP, and the host-need row keeps it
- * out of universal selection unless the operator sets ZCL_TEST_DISPLAY_APPS.
+ * A seeds, edits, builds, opens and signs a share. B receives, plays,
+ * previews and keeps the same version. With A and its share removed, B
+ * reopens the kept app and exports it to C. C refuses a damaged export,
+ * then consents to the intact one, builds, previews, keeps and reopens it.
+ * All three images must have identical hashes. The journey permits only
+ * local Unix sockets, including the connection to its private Xvfb.
  *
  * make t-fast-exact ONLY=app_journey_skycombat ZCL_TEST_DISPLAY_APPS=1 */
 
@@ -42,14 +27,19 @@
 #include "base/hex.h"
 
 #if defined(__linux__)
+#include "command/native_app_host_browser.h"
+#include "crypto/sha256.h"
+#include "platform/os_sandbox.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -75,38 +65,34 @@ static int ajs_unsetenv(const char *k)
 struct ajs_world {
     char root[512];
     char source[1200];
-    char saved_home[1024], saved_cwd[1200], saved_display[256];
-    bool had_display;
     pid_t xvfb;
     struct asf_journey j;
+    char sha256_a[65], sha256_b[65], sha256_c[65];
+    int commands_c;
 };
 
-static bool ajs_world_init(struct ajs_world *w)
+static bool ajs_world_init(struct ajs_world *w, const char *root)
 {
-    memset(w, 0, sizeof(*w));
-    const char *home = getenv("HOME"), *display = getenv("DISPLAY");
-    (void)snprintf(w->saved_home, sizeof(w->saved_home), "%s",
-                   home ? home : "");
-    w->had_display = display != NULL;
-    (void)snprintf(w->saved_display, sizeof(w->saved_display), "%s",
-                   display ? display : "");
-    if (!getcwd(w->source, sizeof(w->source)) ||
-        !test_mkdtemp(w->root, sizeof(w->root), "app_journey_skycombat"))
-        return false;
-    (void)snprintf(w->saved_cwd, sizeof(w->saved_cwd), "%s", w->source);
-    return asf_journey_init(&w->j, "skycombat", w->source, w->root);
+    (void)snprintf(w->root, sizeof(w->root), "%s", root);
+    return getcwd(w->source, sizeof(w->source)) &&
+        asf_journey_init(&w->j, "skycombat", w->source, w->root);
 }
 
-static void ajs_world_restore(const struct ajs_world *w)
+static bool ajs_sha256(const char *path, char hex[65])
 {
-    if (w->saved_cwd[0] && chdir(w->saved_cwd) != 0)
-        printf("  [could not return to %s]\n", w->saved_cwd);
-    if (w->saved_home[0])
-        (void)ajs_setenv("HOME", w->saved_home);
-    if (w->had_display)
-        (void)ajs_setenv("DISPLAY", w->saved_display);
-    else
-        (void)ajs_unsetenv("DISPLAY");
+    FILE *in = fopen(path, "rb");
+    if (!in) return false;
+    struct sha256_ctx hash;
+    unsigned char block[65536], digest[32];
+    size_t n;
+    sha256_init(&hash);
+    while ((n = fread(block, 1, sizeof(block), in)) != 0)
+        sha256_write(&hash, block, n);
+    bool complete = feof(in) && !ferror(in);
+    if (fclose(in) != 0 || !complete) return false;
+    sha256_finalize(&hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), hex);
+    return true;
 }
 
 static int ajs_a(struct ajs_world *w)
@@ -121,9 +107,58 @@ static int ajs_a(struct ajs_world *w)
         ASSERT(asf_journey_save_build_open(&w->j));
         ASSERT(asf_journey_share(&w->j));
         ASSERT_EQ(asf_qa_frames(w->j.path_shared), 0);
+        ASSERT(ajs_sha256(w->j.path_shared, w->sha256_a));
         PASS();
     } _test_next:;
     return failures;
+}
+
+static bool ajs_step_yaw(FILE *out, double *yaw)
+{
+    char line[2048];
+    rewind(out);
+    if (!fgets(line, sizeof(line), out)) return false;
+    struct json_value reply;
+    json_init(&reply);
+    bool parsed = json_read(&reply, line, strlen(line));
+    const struct json_value *player = json_get(&reply, "player");
+    const struct json_value *angle = json_get(player, "yaw");
+    bool ok = parsed && json_get_bool(json_get(&reply, "ok")) &&
+        json_get_int(json_get(&reply, "id")) == 1 &&
+        json_get_int(json_get(&reply, "frame")) == 12 &&
+        angle && (angle->type == JSON_INT || angle->type == JSON_REAL);
+    if (ok) *yaw = json_get_real(angle);
+    json_free(&reply);
+    return ok;
+}
+
+static bool ajs_gameplay_step(const char *image, const char *controls, double *yaw)
+{
+    FILE *in = tmpfile(), *out = tmpfile();
+    struct app_ui_child child = {.pid = -1};
+    const char *argv[] = {image, "--agent-stdio", "--seed=1", NULL};
+    uint32_t code = UINT32_MAX;
+    bool ok = in && out &&
+        fprintf(in, "{\"v\":1,\"id\":1,\"op\":\"step\",\"frames\":12,\"input\":%s}\n"
+                    "{\"v\":1,\"id\":2,\"op\":\"close\"}\n", controls) > 0 &&
+        fflush(in) == 0 && fseek(in, 0, SEEK_SET) == 0 &&
+        app_ui_spawn(&child, argv, fileno(in), fileno(out), STDERR_FILENO) &&
+        app_ui_wait(&child, 30000, &code) == PLATFORM_PROCESS_WAIT_EXITED &&
+        code == 0 && ajs_step_yaw(out, yaw);
+    bool stopped = app_ui_stop(&child);
+    if (in) (void)fclose(in);
+    if (out) (void)fclose(out);
+    return ok && stopped;
+}
+
+static bool ajs_gameplay(const char *image)
+{
+    double neutral = 0, steered = 0;
+    bool ok = ajs_gameplay_step(image, "{}", &neutral) &&
+        ajs_gameplay_step(image, "{\"move_x\":1}", &steered);
+    printf("  [B gameplay: frame=12 neutral_yaw=%.6f steered_yaw=%.6f replies_ok=%d]\n",
+           neutral, steered, ok);
+    return ok && isfinite(neutral) && isfinite(steered) && fabs(steered - neutral) > 1.0;
 }
 
 /* The front-door handler runs in process; this does not claim a fresh CLI
@@ -163,14 +198,20 @@ static bool ajs_cli_prepare(const struct ajs_world *w, char *binary, size_t bcap
     return true;
 }
 
+static FILE *ajs_open_children(void)
+{
+    char path[96];
+    (void)snprintf(path, sizeof(path), "/proc/self/task/%ld/children", (long)getpid());
+    return fopen(path, "r");
+}
+
 /* The CLI's adopted descendants remain in this harness's custody even if
  * its output is lost. Enumerate only direct children, bounded and complete. */
 static bool ajs_children(pid_t pids[32], size_t *count)
 {
-    char path[96], text[4096];
+    char text[4096];
     *count = 0;
-    (void)snprintf(path, sizeof(path), "/proc/self/task/%ld/children", (long)getpid());
-    FILE *f = fopen(path, "r");
+    FILE *f = ajs_open_children();
     if (!f) return false;
     size_t n = fread(text, 1, sizeof(text) - 1, f);
     bool read_ok = !ferror(f) && feof(f);
@@ -275,6 +316,13 @@ static bool ajs_env_restore(struct ajs_env env[3], size_t n)
     return ok;
 }
 
+static bool ajs_env_select_recipient(const struct ajs_env env[3], const char *home)
+{
+    for (size_t i = 0; i < 3; i++)
+        if (ajs_setenv(env[i].name, home) != 0) return false;
+    return true;
+}
+
 static bool ajs_env_enter(struct ajs_env env[3], const char *home)
 {
     for (size_t i = 0; i < 3; i++) {
@@ -285,13 +333,9 @@ static bool ajs_env_enter(struct ajs_env env[3], const char *home)
             return false;
         }
     }
-    for (size_t i = 0; i < 3; i++) {
-        if (ajs_setenv(env[i].name, home) != 0) {
-            (void)ajs_env_restore(env, 3);
-            return false;
-        }
-    }
-    return true;
+    if (ajs_env_select_recipient(env, home)) return true;
+    (void)ajs_env_restore(env, 3);
+    return false;
 }
 
 struct ajs_cli_result { bool clean, saw_game, saw_reported, accepted; int rc; };
@@ -592,6 +636,31 @@ static bool ajs_cli_receipt(const struct asf_door *run, size_t cap, const char *
         ajs_kept_receipt(run->text, route, version, j, selected, pid, token);
 }
 
+static bool ajs_kept_window(const struct ajs_world *w)
+{
+    struct ajs_ui ui;
+    int d = snprintf(ui.driver, sizeof(ui.driver), "%s/build/bin/native_ui_driver", w->source);
+    int l = snprintf(ui.log, sizeof(ui.log), "%s/reopen-driver.log", w->root);
+    return d > 0 && (size_t)d < sizeof(ui.driver) && l > 0 && (size_t)l < sizeof(ui.log) &&
+        ajs_ui_key(&ui, "Sky Combat - Multiplayer Ultimate", "--expect-count=1", false, false, 10000);
+}
+
+static bool ajs_kept_render(const struct ajs_world *w)
+{
+    char capture[sizeof(w->root) + 32], output[8192];
+    int n = snprintf(capture, sizeof(capture), "--capture=%s/kept.png", w->root);
+    if (n <= 0 || (size_t)n >= sizeof(capture)) return false;
+    const char *argv[] = {w->j.path_b, "--qa-frames=8", capture, NULL};
+    if (test_host_tool_capture(argv, output, sizeof(output), 30000) != 0) return false;
+    FILE *png = fopen(capture + sizeof("--capture=") - 1, "rb");
+    if (!png) return false;
+    const unsigned char signature[] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    unsigned char header[sizeof(signature)];
+    bool saved = fread(header, 1, sizeof(header), png) == sizeof(header) &&
+        memcmp(header, signature, sizeof(header)) == 0;
+    return fclose(png) == 0 && saved && strstr(output, "QA_FRAME_TIMES frames=8 ") != NULL;
+}
+
 static struct ajs_cli_result ajs_b_cli_attempt(struct ajs_world *w, size_t cap, const char *route, const char *version,
                                                const struct app_selection *selected)
 {
@@ -614,6 +683,7 @@ static struct ajs_cli_result ajs_b_cli_attempt(struct ajs_world *w, size_t cap, 
     result.rc = test_host_tool_capture(argv, run.text, cap, 60000);
     long pid = 0; uint64_t token = 0;
     bool receipt = ajs_cli_receipt(&run, cap, route, version, j, selected, &pid, &token);
+    receipt = receipt && ajs_kept_window(w);
     struct ajs_custody c = {.display = w->xvfb, .cli = cli_real, .game = game_real,
                             .reported = pid, .reported_token = token};
     bool clean = ajs_children_clean(&c) && ajs_child_baseline(w->xvfb);
@@ -637,10 +707,24 @@ static bool ajs_kept_reopen(struct ajs_world *w, const struct ajs_recovery *r)
         return false;
     struct ajs_cli_result opened = ajs_b_cli_attempt(w, ASF_DOOR_OUT, routes.names[0],
         json_get_str(json_get(&r->original, "version")), &selected);
-    bool ok = opened.accepted && ajs_recovery_selection(w, r) &&
+    bool ok = opened.accepted && ajs_kept_render(w) && ajs_recovery_selection(w, r) &&
         app_selection_load(env.state_dir, routes.names[0], &after) == APP_SELECTION_OK &&
         !memcmp(selected.record, after.record, sizeof(selected.record));
-    if (ok) printf("  [kept CLI reopen: receipt=passed selection=unchanged game=identified cleanup=1 image=%s]\n", w->j.image_b);
+    if (ok) printf("  [kept CLI reopen: receipt=passed selection=unchanged game=identified rendered=1 cleanup=1 image=%s]\n", w->j.image_b);
+    return ok;
+}
+
+static bool ajs_absent(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+static bool ajs_remove_origin(const struct asf_journey *j)
+{
+    bool ok = !ajs_absent(j->share) && test_rm_rf_recursive(j->a_home) == 0 &&
+        ajs_absent(j->a_home) && ajs_absent(j->share);
+    printf("  [A HOME and original share removed=%d]\n", ok);
     return ok;
 }
 
@@ -652,12 +736,13 @@ static int ajs_b(struct ajs_world *w)
     bool env_set = false;
     struct ajs_recovery recovery = {0};
     json_init(&recovery.original);
-    TEST("app journey skycombat B: open the share file receives, builds A's "
-         "image, opens it; 120 QA frames") {
+    TEST("app journey skycombat B: receive, rebuild, play, preview, keep and reopen offline") {
         ASSERT(ajs_env_enter(env, w->j.b_home));
         env_set = true;
         ASSERT(asf_journey_receive(&w->j));
         ASSERT_EQ(asf_qa_frames(w->j.path_b), 0);
+        ASSERT(ajs_gameplay(w->j.path_b));
+        ASSERT(ajs_sha256(w->j.path_b, w->sha256_b) && !strcmp(w->sha256_a, w->sha256_b));
         ASSERT(ajs_b_reopen(&w->j));
         struct ajs_cli_result cli = ajs_b_cli_attempt(w, ASF_DOOR_OUT, w->j.b_copy, NULL, NULL);
         ASSERT(cli.accepted);
@@ -665,6 +750,8 @@ static int ajs_b(struct ajs_world *w)
         ASSERT(lost.rc == 0 && !lost.accepted && lost.clean && lost.saw_game && !lost.saw_reported);
         ASSERT(ajs_recovery_snapshot(w, &recovery));
         ASSERT(ajs_recovery_gui(w, &recovery));
+        ++w->j.commands_b;
+        ASSERT(ajs_remove_origin(&w->j));
         ASSERT(ajs_kept_reopen(w, &recovery));
         PASS();
     } _test_next:;
@@ -673,35 +760,373 @@ static int ajs_b(struct ajs_world *w)
     return failures;
 }
 
-int test_app_journey_skycombat(void);
-int test_app_journey_skycombat(void)
+/* Reuse the same recipient checks for C, with a fresh HOME and datadir. */
+static bool ajs_replica_init(const struct ajs_world *w, struct ajs_world *c)
+{
+    c->xvfb = w->xvfb;
+    (void)snprintf(c->source, sizeof(c->source), "%s", w->source);
+    int n = snprintf(c->root, sizeof(c->root), "%s/c", w->root);
+    if (n <= 0 || (size_t)n >= sizeof(c->root)) return false;
+    struct asf_journey *j = &c->j;
+    (void)snprintf(j->b_home, sizeof(j->b_home), "%s", c->root);
+    (void)snprintf(j->b_datadir, sizeof(j->b_datadir), "%s/datadir", c->root);
+    (void)snprintf(j->share, sizeof(j->share), "%s/replica.z23share", w->j.b_home);
+    (void)snprintf(j->image_shared, sizeof(j->image_shared), "%s", w->j.image_shared);
+    (void)snprintf(j->share_fp, sizeof(j->share_fp), "%s", w->j.share_fp);
+    (void)snprintf(j->share_root, sizeof(j->share_root), "%s", w->j.share_root);
+    return mkdir(j->b_home, 0700) == 0 && mkdir(j->b_datadir, 0700) == 0;
+}
+
+/* The CLI share verbs sign a new export. My Apps' Save original file action
+ * forwards A's signed bytes, and currently has no CLI verb. Drive its
+ * confirmation events directly through a presenter callback. */
+static bool ajs_reshare_confirm(void *ctx, const struct zcl_present_model_v1 *model,
+    const struct zcl_present_window_pages_v1 *pages,
+    const struct zcl_present_window_live_view_v1 *live, char *why, size_t cap)
+{
+    (void)ctx;
+    (void)pages;
+    uint32_t count = 0;
+    if (strcmp(model->request_id, "library-original-file") || model->action_count != 4 ||
+        strcmp(model->actions[2].id, "next") || strcmp(model->actions[3].id, "save") ||
+        !zcl_present_model_page_count_v1(model, &count, why, cap)) return false;
+    bool redraw = false, close = false;
+    struct zcl_present_window_event_v1 event = {.outcome = ZCL_PRESENT_WINDOW_ACTION, .action_index = 2};
+    for (uint32_t i = 1; i < count; ++i) {
+        live->owner.update(live->owner.context, &event, false, &redraw, &close);
+        if (close) return false;
+    }
+    event.action_index = 3;
+    live->owner.update(live->owner.context, &event, false, &redraw, &close);
+    return close;
+}
+
+struct ajs_reshare_choice {
+    struct app_launch_env env;
+    struct app_selection kept;
+};
+
+static bool ajs_reshare_current(void *ctx, struct zcl_command_reply *reply)
+{
+    (void)reply;
+    const struct ajs_reshare_choice *choice = ctx;
+    struct app_selection current;
+    return app_selection_load(choice->env.state_dir, choice->kept.app, &current) == APP_SELECTION_OK &&
+        current.revision == choice->kept.revision &&
+        !memcmp(current.record, choice->kept.record, sizeof(current.record));
+}
+
+static bool ajs_reshare(const struct asf_journey *c, char release[65])
+{
+    struct ajs_reshare_choice choice;
+    struct app_selection_routes routes;
+    char why[256];
+    if (!app_launch_env_from_process(&choice.env, why, sizeof(why)) ||
+        app_selection_routes_load(choice.env.state_dir, &routes) != APP_SELECTION_OK || routes.count != 1 ||
+        app_selection_load(choice.env.state_dir, routes.names[0], &choice.kept) != APP_SELECTION_OK) return false;
+    zcl_hex_encode(choice.kept.parent, sizeof(choice.kept.parent), release);
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.original-file.v1");
+    bool canceled = false;
+    bool ok = app_original_file_run(&choice.kept, c->share, ajs_reshare_current,
+        &choice, ajs_reshare_confirm, NULL, &canceled, &reply) &&
+        !canceled && reply.status == ZCL_COMMAND_STATUS_PASSED && reply.error.mutated &&
+        !strcmp(json_get_str(json_get(&reply.data, "share_file")), c->share);
+    if (ok) printf("  [B exported the original signed release %s from its kept copy]\n", release);
+    else printf("  [B reshare refused: %s %s]\n", reply.error.code, reply.error.message);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static bool ajs_receive_input(struct asf_leaf *l, const struct asf_journey *j, const char *file)
+{
+    return json_push_kv_str(&l->in, "file", file) &&
+        json_push_kv_str(&l->in, "datadir", j->b_datadir);
+}
+
+static bool ajs_truncate_share(const char *source, const char *damaged)
+{
+    FILE *in = fopen(source, "rb");
+    if (!in) return false;
+    char prefix[64];
+    bool read = fread(prefix, 1, sizeof(prefix), in) == sizeof(prefix) && fgetc(in) != EOF;
+    if (fclose(in) != 0 || !read) return false;
+    FILE *out = fopen(damaged, "wb");
+    if (!out) return false;
+    bool written = fwrite(prefix, 1, sizeof(prefix), out) == sizeof(prefix);
+    return fclose(out) == 0 && written;
+}
+
+static bool ajs_damaged_share(struct asf_journey *j)
+{
+    char damaged[800], copies[800];
+    (void)snprintf(damaged, sizeof(damaged), "%s/truncated.z23share", j->b_home);
+    (void)snprintf(copies, sizeof(copies), "%s/copies", j->b_datadir);
+    if (!ajs_absent(copies) || !ajs_truncate_share(j->share, damaged)) return false;
+    struct asf_leaf l;
+    asf_open(&l);
+    ++j->commands_b;
+    bool ok = ajs_receive_input(&l, j, damaged) && asf_exec("app.receive-copy", &l) &&
+        asf_refusal(&l, "BUNDLE_REFUSED") && !l.out.error.mutated && ajs_absent(copies);
+    if (ok) printf("  [C refusal: truncated share BUNDLE_REFUSED; no copy created]\n");
+    asf_close(&l);
+    return ok;
+}
+
+static bool ajs_replica_build(struct asf_journey *j, const struct asf_leaf *l)
+{
+    const struct json_value *build = json_get(&l->out.data, "build");
+    const struct json_value *cache = json_get(build, "cache_hit");
+    const char *path = json_get_str(json_get(build, "image_path"));
+    const char *copy = asf_get(l, "copy"), *image = asf_get(l, "image_sha3");
+    char prefix[800];
+    (void)snprintf(prefix, sizeof(prefix), "%s/", j->b_datadir);
+    bool fresh = json_get_bool(json_get(build, "make_ran")) &&
+        cache && cache->type == JSON_BOOL && !json_get_bool(cache);
+    bool same = !strcmp(image, j->image_shared) &&
+        !strcmp(image, json_get_str(json_get(build, "image_sha3")));
+    if (!fresh || !same || strncmp(path, prefix, strlen(prefix)) || !copy[0] ||
+        strchr(copy, '/') || strlen(path) >= sizeof(j->path_b)) {
+        printf("  [C build: fresh=%d same=%d path=%s copy=%s]\n", fresh, same, path, copy);
+        return false;
+    }
+    (void)snprintf(j->b_copy, sizeof(j->b_copy), "%s", copy);
+    (void)snprintf(j->path_b, sizeof(j->path_b), "%s", path);
+    (void)snprintf(j->image_b, sizeof(j->image_b), "%s", image);
+    printf("  [C rebuild: make_ran=true cache_hit=false image_sha3=%s]\n", image);
+    return true;
+}
+
+static bool ajs_replica_consent(struct asf_journey *j, struct asf_leaf *l, const char *release)
+{
+    char plan[65];
+    if (strlen(asf_get(l, "plan_id")) != 64 || l->out.error.mutated ||
+        strcmp(asf_get(l, "publisher_fingerprint"), j->share_fp) ||
+        strcmp(asf_get(l, "package_root"), j->share_root) ||
+        strcmp(asf_get(l, "release_id"), release)) return false;
+    (void)snprintf(plan, sizeof(plan), "%s", asf_get(l, "plan_id"));
+    zcl_command_reply_free(&l->out);
+    zcl_command_reply_init(&l->out, "zcl.test.replica_receive.v1");
+    ++j->commands_b;
+    return json_push_kv_str(&l->in, "plan_id", plan) &&
+        json_push_kv_bool(&l->in, "confirm", true) && asf_pass("app.receive-copy", l);
+}
+
+static bool ajs_replica_receive(struct asf_journey *j, const char *release)
+{
+    struct asf_leaf l;
+    asf_open(&l);
+    ++j->commands_b;
+    bool ok = ajs_receive_input(&l, j, j->share) && asf_pass("app.receive-copy", &l) &&
+        ajs_replica_consent(j, &l, release);
+    bool stopped = asf_alive_then_stop((long)json_get_int(json_get(&l.out.data, "pid")));
+    ok = ok && stopped && ajs_replica_build(j, &l);
+    asf_close(&l);
+    return ok;
+}
+
+static int ajs_c(struct ajs_world *w)
 {
     int failures = 0;
+    struct ajs_world c = {0};
+    struct ajs_env env[3] = {{.name = "XDG_STATE_HOME"}, {.name = "XDG_DATA_HOME"},
+                             {.name = "XDG_CONFIG_HOME"}};
+    struct ajs_recovery recovery = {0};
+    char release[65];
+    bool env_set = false;
+    json_init(&recovery.original);
+    TEST("app journey skycombat C: B reshares offline; C refuses damage, rebuilds, keeps and opens") {
+        ASSERT(ajs_replica_init(w, &c));
+        ASSERT(ajs_env_enter(env, w->j.b_home));
+        env_set = true;
+        ++w->j.commands_b;
+        ASSERT(ajs_reshare(&c.j, release));
+        ASSERT(ajs_setenv("HOME", c.j.b_home) == 0 && chdir(c.j.b_home) == 0);
+        ASSERT(ajs_env_select_recipient(env, c.j.b_home));
+        ASSERT(ajs_damaged_share(&c.j));
+        ASSERT(ajs_replica_receive(&c.j, release));
+        ASSERT(ajs_sha256(c.j.path_b, w->sha256_c) && !strcmp(w->sha256_a, w->sha256_c));
+        ASSERT(ajs_recovery_snapshot(&c, &recovery));
+        ASSERT(ajs_recovery_gui(&c, &recovery));
+        ++c.j.commands_b;
+        ASSERT(ajs_kept_reopen(&c, &recovery));
+        ASSERT(ajs_absent(w->j.a_home) && ajs_absent(w->j.share));
+        PASS();
+    } _test_next:;
+    w->commands_c = c.j.commands_b;
+    json_free(&recovery.original);
+    if (env_set && !ajs_env_restore(env, 3)) failures++;
+    return failures;
+}
+
+enum {
+    /* Leave time for cleanup before the runner's 300-second group limit. */
+    AJS_JOURNEY_TIMEOUT_MS = 240000,
+    AJS_CLEANUP_TIMEOUT_MS = 5000,
+};
+
+/* Return 1 on exit, 0 on deadline, and -1 on wait error. WNOWAIT lets
+ * the parent keep the group leader's PID reserved until after signaling. */
+static int ajs_wait_until(pid_t pid, siginfo_t *exit, int flags, int64_t deadline)
+{
+    do {
+        if (waitid(P_PID, (id_t)pid, exit, WEXITED | WNOHANG | flags) == 0) {
+            if (exit->si_pid == pid) return 1;
+        } else if (errno != EINTR) {
+            return -1;
+        }
+        platform_sleep_ms(10); /* real-clock: poll the owned process until exit */
+    } while (platform_time_monotonic_ms() < deadline); /* real-clock: cap the process wait */
+    return 0;
+}
+
+static bool ajs_stop_display(pid_t pid)
+{
+    if (pid <= 0) return true;
+    if (kill(pid, SIGTERM) != 0 && errno != ESRCH) return false;
+    siginfo_t exit = {0};
+    int64_t deadline = platform_time_monotonic_ms() + AJS_CLEANUP_TIMEOUT_MS; /* real-clock: bound Xvfb shutdown */
+    return ajs_wait_until(pid, &exit, 0, deadline) == 1 &&
+        exit.si_code == CLD_EXITED && exit.si_status == 0;
+}
+
+static int ajs_run_journey(const char *root)
+{
+    int failures = 0;
+    int64_t started = platform_time_monotonic_ms();
     const char *xvfb = asf_xvfb_path();
-    struct ajs_world w;
+    struct ajs_world w = {0};
     chain_params_select(CHAIN_MAIN);
-    if (!xvfb) {
-        printf("app journey skycombat... SKIP (no Xvfb: the game cannot run "
-               "here)\n");
-        return 0;
-    }
-    TEST("app journey skycombat: two HOMEs and datadirs, a private Xvfb") {
-        ASSERT(ajs_world_init(&w));
-        ASSERT(asf_xvfb_start(xvfb, w.root, &w.xvfb));
+    TEST("app journey skycombat: isolated profiles, private Xvfb, Unix sockets only") {
+        ASSERT(xvfb);
+        ASSERT(ajs_world_init(&w, root));
+        /* Preserve /proc image inspection for the fixture's child custody. */
+        ASSERT(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        struct zcl_result socket_filter = os_sandbox_seccomp_local_sockets_only();
+        ASSERT_RESULT_OK(socket_filter);
+        ASSERT(asf_xvfb_start(xvfb, root, &w.xvfb));
         PASS();
     } _test_next:;
     if (!failures)
         failures += ajs_a(&w);
     if (!failures)
         failures += ajs_b(&w);
-    asf_xvfb_stop(&w.xvfb);
-    printf("app journey skycombat: %s image_sha3 A=%s B=%s; A typed %d "
-           "commands, B typed %d\n", failures ? "FAIL" : "PASS",
-           w.j.image_shared, w.j.image_b, w.j.commands_a, w.j.commands_b);
-    ajs_world_restore(&w);
     if (!failures)
-        (void)test_rm_rf_recursive(w.root);
+        failures += ajs_c(&w);
+    if (!ajs_stop_display(w.xvfb)) {
+        fputs("Sky Combat journey: Xvfb did not shut down cleanly\n", stderr);
+        ++failures;
+    }
+    printf("app journey skycombat: %s wall_ms=%lld app_commands A=%d B=%d C=%d\n",
+           failures ? "FAIL" : "PASS", (long long)(platform_time_monotonic_ms() - started),
+           w.j.commands_a, w.j.commands_b, w.commands_c);
+    printf("  image_sha256 A=%s B=%s C=%s\n", w.sha256_a, w.sha256_b, w.sha256_c);
+    if (!failures)
+        puts("  socket_filter=af_unix_only_all xvfb_nolisten_tcp=1"
+             " reshare_mode=saved_path_callback refusal=BUNDLE_REFUSED");
     return failures;
+}
+
+static bool ajs_kill_children(void)
+{
+    FILE *f = ajs_open_children();
+    if (!f) return false;
+    /* Signal each PID as it is read so cleanup has no child count cap. */
+    long pid;
+    int fields;
+    while ((fields = fscanf(f, "%ld", &pid)) == 1) {
+        if (pid <= 1 || pid > INT_MAX) break;
+        if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH)
+            perror("Sky Combat journey kill descendant");
+    }
+    bool read_ok = fields == EOF && !ferror(f);
+    bool close_ok = fclose(f) == 0;
+    return read_ok && close_ok;
+}
+
+/* Capture and app launch helpers can create new groups or sessions. As
+ * their ancestors exit, the subreaper adopts them and can reap them too. */
+static bool ajs_reap_journey(void)
+{
+    int64_t deadline = platform_time_monotonic_ms() + AJS_CLEANUP_TIMEOUT_MS; /* real-clock: bound descendant reaping */
+    do {
+        siginfo_t exit = {0};
+        if (waitid(P_ALL, 0, &exit, WEXITED | WNOHANG) != 0) {
+            if (errno == EINTR) continue;
+            return errno == ECHILD;
+        }
+        if (exit.si_pid != 0) continue;
+        if (!ajs_kill_children()) return false;
+        platform_sleep_ms(10); /* real-clock: allow killed descendants to exit */
+    } while (platform_time_monotonic_ms() < deadline); /* real-clock: share one reap budget */
+    return false;
+}
+
+static bool ajs_finish_group(pid_t pid)
+{
+    siginfo_t exit = {0};
+    int64_t deadline = platform_time_monotonic_ms() + AJS_JOURNEY_TIMEOUT_MS; /* real-clock: cap the display journey */
+    int done = ajs_wait_until(pid, &exit, WNOWAIT, deadline);
+    if (done == 0)
+        fputs("Sky Combat journey: timed out waiting for the child\n", stderr);
+    else if (done < 0)
+        perror("Sky Combat journey waitid");
+
+    bool passed = done == 1 && exit.si_code == CLD_EXITED && exit.si_status == 0;
+    bool stopped = kill(-pid, SIGTERM) == 0 || errno == ESRCH;
+    if (!passed) {
+        /* Allow Xvfb to unlink its display socket and lock on early exit. */
+        platform_sleep_ms(250); /* real-clock: give Xvfb time to handle SIGTERM */
+        if (kill(-pid, SIGKILL) != 0 && errno != ESRCH) stopped = false;
+    }
+    bool drained = ajs_reap_journey();
+    if (!stopped || !drained)
+        fputs("Sky Combat journey: descendant cleanup failed\n", stderr);
+    return stopped && drained && passed;
+}
+
+static bool ajs_fork_journey(const char *root)
+{
+    (void)fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setpgid(0, 0) != 0) {
+            perror("Sky Combat journey child setpgid");
+            _exit(1);
+        }
+        int rc = ajs_run_journey(root);
+        (void)fflush(NULL);
+        _exit(rc != 0);
+    }
+    if (pid < 0) {
+        perror("Sky Combat journey fork");
+        return false;
+    }
+    /* Both sides establish the group so the parent can signal it even if
+     * the child has yet to run. The child exits if it cannot join. */
+    if (setpgid(pid, pid) != 0 && errno != ESRCH)
+        perror("Sky Combat journey parent setpgid");
+    return ajs_finish_group(pid);
+}
+
+int test_app_journey_skycombat(void);
+int test_app_journey_skycombat(void)
+{
+    char root[512];
+    if (!test_mkdtemp(root, sizeof(root), "app_journey_skycombat")) {
+        perror("Sky Combat journey temp root");
+        return 1;
+    }
+    int prior = 0;
+    bool custody = ajs_child_baseline(0) &&
+        prctl(PR_GET_CHILD_SUBREAPER, &prior) == 0 &&
+        prctl(PR_SET_CHILD_SUBREAPER, 1) == 0;
+    if (!custody) fputs("Sky Combat journey: could not establish exclusive descendant custody\n", stderr);
+    bool passed = custody && ajs_fork_journey(root);
+    bool restored = !custody || prctl(PR_SET_CHILD_SUBREAPER, prior) == 0;
+    if (!restored) perror("Sky Combat journey restore subreaper");
+    bool removed = test_rm_rf_recursive(root) == 0;
+    return passed && restored && removed ? 0 : 1;
 }
 
 #else
