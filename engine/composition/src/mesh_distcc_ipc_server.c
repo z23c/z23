@@ -11,6 +11,7 @@
 #include "mesh_distcc_internal.h"
 
 #include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "util/thread_registry.h"
 
 #include <stdatomic.h>
@@ -179,6 +180,31 @@ static bool mdc_ipc_dispatch_req(struct vcs_dist_wire_req *req,
         req, deadline_ms, resp_out, rlen_out, ctx);
 }
 
+static void mdc_ipc_handle_local_obs(int fd, int64_t deadline_ms)
+{
+    uint8_t body[MESH_DISTCC_IPC_OBS_LEN - 8u];
+    if (!mdc_fd_io_exact(fd, body, sizeof(body), false, deadline_ms))
+        return;
+    uint32_t preproc_bytes = zcl_read_u32_le(body);
+    uint32_t elapsed_ms = zcl_read_u32_le(body + 4u);
+    uint32_t active_local = zcl_read_u32_le(body + 8u);
+    mesh_distcc_ipc_record_local_obs((size_t)preproc_bytes, elapsed_ms,
+                                     active_local);
+}
+
+static bool mdc_ipc_read_req_hdr(int fd, uint8_t hdr[VCS_DIST_WIRE_REQ_HDR_LEN],
+                                 int64_t deadline_ms)
+{
+    if (!mdc_fd_io_exact(fd, hdr, 8u, false, deadline_ms))
+        return false;
+    if (memcmp(hdr, MESH_DISTCC_IPC_OBS_MAGIC, 8u) == 0) {
+        mdc_ipc_handle_local_obs(fd, deadline_ms);
+        return false;
+    }
+    return mdc_fd_io_exact(fd, hdr + 8u, VCS_DIST_WIRE_REQ_HDR_LEN - 8u, false,
+                           deadline_ms);
+}
+
 static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
 {
     int64_t now_ms = platform_time_monotonic_ms();
@@ -190,7 +216,7 @@ static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
         return;
 
     uint8_t hdr[VCS_DIST_WIRE_REQ_HDR_LEN];
-    if (!mdc_fd_io_exact(fd, hdr, sizeof(hdr), false, deadline_ms))
+    if (!mdc_ipc_read_req_hdr(fd, hdr, deadline_ms))
         return;
     size_t total = 0;
     enum vcs_dist_wire_status err = VCS_DIST_STATUS_OK;

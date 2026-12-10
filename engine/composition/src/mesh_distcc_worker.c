@@ -439,6 +439,8 @@ static bool mdw_run_spawn(const char *verifier, const char *unit_i,
     platform_host_admit_release(lease);
     int64_t dt_ns = clock_now_monotonic_ns() - t0;
     uint64_t elapsed_ms = dt_ns > 0 ? (uint64_t)(dt_ns / INT64_C(1000000)) : 0;
+    if (elapsed_ms == 0)
+        elapsed_ms = 1u;
     diag[obs.output_len < 32767u ? obs.output_len : 32767u] = '\0';
 
     bool ok = false;

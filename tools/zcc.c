@@ -6739,9 +6739,62 @@ static bool zcc_distcc_prepare_inputs(const struct cache *c,
     return true;
 }
 
-static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
-                                   const char *errfile)
+struct zcc_distcc_obs {
+    char sock[256];
+    size_t preproc_len;
+};
+
+static void zcc_distcc_send_local_obs(const struct zcc_distcc_obs *obs,
+                                      uint64_t elapsed_ms,
+                                      uint32_t active_local)
 {
+    if (!obs || !obs->sock[0] || obs->preproc_len == 0)
+        return;
+    int fd = zcc_distcc_connect(obs->sock);
+    if (fd < 0)
+        return;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    unsigned char pkt[24];
+    memcpy(pkt, "Z23COBS", 8);
+    uint32_t pp = obs->preproc_len > UINT32_MAX ? UINT32_MAX
+                                                : (uint32_t)obs->preproc_len;
+    uint32_t ms = elapsed_ms == 0 ? 1u
+                  : (elapsed_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed_ms);
+    zcl_write_u32_le(pkt + 8, pp);
+    zcl_write_u32_le(pkt + 12, ms);
+    zcl_write_u32_le(pkt + 16, active_local);
+    zcl_write_u32_le(pkt + 20, 0u);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    (void)send(fd, pkt, sizeof(pkt), flags);
+    close(fd);
+}
+
+static void zcc_distcc_log_result(bool ok, const char *out_path,
+                                  size_t obj_len, uint64_t elapsed_ms)
+{
+    if (!zcc_distcc_verbose())
+        return;
+    if (ok)
+        fprintf(stderr, "zcc: distcc remote ok %s (%zu bytes, %llu ms)\n",
+                out_path, obj_len, (unsigned long long)elapsed_ms);
+    else
+        fprintf(stderr, "zcc: distcc fallback local %s\n", out_path);
+}
+
+static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
+                                   const char *errfile,
+                                   struct zcc_distcc_obs *obs_out)
+{
+    if (obs_out)
+        memset(obs_out, 0, sizeof(*obs_out));
     /* Hard trust guard: verified builds never dispatch remotely. */
     if (getenv("ZCC_VERIFIED") != NULL)
         return false;
@@ -6759,6 +6812,7 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
     if (!zcc_distcc_prepare_inputs(c, pl, flags, sizeof(flags),
                                    &flags_len, &preproc))
         return false;
+    size_t preproc_len = preproc.len;
     struct buf obj = { 0 }, err = { 0 };
     uint64_t elapsed_ms = 0;
     bool ok = zcc_distcc_rpc(sock, flags, flags_len, &preproc,
@@ -6767,22 +6821,36 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
     if (ok) {
         ok = write_buf_dest(&obj, pl->out_path, 0644) &&
              write_buf_dest(&err, errfile, 0600);
+    } else if (obs_out) {
+        (void)snprintf(obs_out->sock, sizeof(obs_out->sock), "%s", sock);
+        obs_out->preproc_len = preproc_len;
     }
-    if (zcc_distcc_verbose()) {
-        if (ok)
-            fprintf(stderr, "zcc: distcc remote ok %s (%zu bytes, %llu ms)\n",
-                    pl->out_path, obj.len, (unsigned long long)elapsed_ms);
-        else
-            fprintf(stderr, "zcc: distcc fallback local %s\n", pl->out_path);
-    }
+    zcc_distcc_log_result(ok, pl->out_path, obj.len, elapsed_ms);
     buf_free(&obj);
     buf_free(&err);
     return ok;
 }
 #else
-static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
-                                   const char *errfile)
+struct zcc_distcc_obs {
+    char sock[1];
+    size_t preproc_len;
+};
+
+static void zcc_distcc_send_local_obs(const struct zcc_distcc_obs *obs,
+                                      uint64_t elapsed_ms,
+                                      uint32_t active_local)
 {
+    (void)obs;
+    (void)elapsed_ms;
+    (void)active_local;
+}
+
+static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
+                                   const char *errfile,
+                                   struct zcc_distcc_obs *obs_out)
+{
+    if (obs_out)
+        memset(obs_out, 0, sizeof(*obs_out));
     (void)c;
     (void)pl;
     (void)errfile;
@@ -6804,9 +6872,17 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
     struct buf cached_before = { 0 };
     bool had_cached = audit && audit_read_cached(c, ckey, &cached_before);
 
-    int rc = (!audit && zcc_distcc_try_compile(c, pl, errfile))
-             ? 0
-             : run_argv(cc_argv, NULL, errfile);
+    struct zcc_distcc_obs obs = { 0 };
+    int rc = 0;
+    if (audit || !zcc_distcc_try_compile(c, pl, errfile, &obs)) {
+        int64_t t0 = obs.sock[0] ? flight_clock_ms() : -1;
+        rc = run_argv(cc_argv, NULL, errfile);
+        if (rc == 0 && t0 >= 0 && obs.preproc_len > 0) {
+            int64_t t1 = flight_clock_ms();
+            if (t1 >= t0)
+                zcc_distcc_send_local_obs(&obs, (uint64_t)(t1 - t0), 0u);
+        }
+    }
 
     struct buf errbytes = { 0 };
     if (read_file(errfile, &errbytes) && errbytes.len > 0)

@@ -46,6 +46,12 @@ struct distcc_ipc_bucket_perf {
     uint64_t compile_ewma_ms;
     uint64_t net_ewma_ms;
     uint64_t obj_ewma_bytes;
+    uint64_t hit_ewma_pct;
+    uint64_t samples;
+};
+
+struct distcc_ipc_local_bucket {
+    uint64_t compile_ewma_ms;
     uint64_t samples;
 };
 
@@ -79,12 +85,18 @@ static zcl_once_t g_cd_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_cd_mu;
 static struct distcc_ipc_cooldown_slot g_cd_slots[DISTCC_IPC_COOLDOWN_CAP];
 static struct distcc_ipc_peer_perf g_perf_slots[DISTCC_IPC_COOLDOWN_CAP];
+static struct distcc_ipc_local_bucket g_local_buckets[DISTCC_IPC_SIZE_BUCKETS];
+static uint32_t g_local_active_hint = 0;
+static int64_t g_local_active_ms = 0;
 
 static void distcc_ipc_cd_init_once(void)
 {
     zcl_mutex_init(&g_cd_mu);
     memset(g_cd_slots, 0, sizeof(g_cd_slots));
     memset(g_perf_slots, 0, sizeof(g_perf_slots));
+    memset(g_local_buckets, 0, sizeof(g_local_buckets));
+    g_local_active_hint = 0;
+    g_local_active_ms = 0;
 }
 
 static void distcc_ipc_cd_init(void)
@@ -98,6 +110,9 @@ void mesh_distcc_ipc_cooldown_reset(void)
     zcl_mutex_lock(&g_cd_mu);
     memset(g_cd_slots, 0, sizeof(g_cd_slots));
     memset(g_perf_slots, 0, sizeof(g_perf_slots));
+    memset(g_local_buckets, 0, sizeof(g_local_buckets));
+    g_local_active_hint = 0;
+    g_local_active_ms = 0;
     atomic_store_explicit(&g_ipc_stat_inflight, 0, memory_order_relaxed);
     zcl_mutex_unlock(&g_cd_mu);
     atomic_store_explicit(&g_ipc_stat_dispatched, 0, memory_order_relaxed);
@@ -523,6 +538,7 @@ static bool distcc_ipc_shadow_log_enabled(void)
 
 #define DISTCC_IPC_ADAPTIVE_MIN_SAMPLES 2u
 #define DISTCC_IPC_ADAPTIVE_PROBE_EVERY 16u
+#define DISTCC_IPC_LOCAL_ACTIVE_TTL_MS INT64_C(5000)
 
 static bool distcc_ipc_adaptive_enabled(void)
 {
@@ -532,19 +548,49 @@ static bool distcc_ipc_adaptive_enabled(void)
     return v != NULL && strcmp(v, "1") == 0;
 }
 
+void mesh_distcc_ipc_record_local_obs(size_t preproc_bytes,
+                                      uint32_t elapsed_ms,
+                                      uint32_t active_local)
+{
+    uint64_t comp_ms = elapsed_ms ? (uint64_t)elapsed_ms : 1u;
+    if (comp_ms > DISTCC_IPC_MAX_EWMA_MS)
+        comp_ms = DISTCC_IPC_MAX_EWMA_MS;
+    size_t bi = distcc_ipc_size_bucket(preproc_bytes);
+    int64_t now_ms = platform_time_monotonic_ms();
+    distcc_ipc_cd_init();
+    zcl_mutex_lock(&g_cd_mu);
+    g_local_buckets[bi].compile_ewma_ms =
+        distcc_ipc_ewma_u64(g_local_buckets[bi].compile_ewma_ms, comp_ms);
+    g_local_buckets[bi].samples++;
+    g_local_active_hint = active_local;
+    g_local_active_ms = now_ms;
+    zcl_mutex_unlock(&g_cd_mu);
+}
+
 static bool distcc_ipc_shadow_eval_locked(
     const struct distcc_ipc_peer_perf *slot,
-    const struct distcc_ipc_bucket_perf *b, size_t preproc_bytes,
+    const struct distcc_ipc_bucket_perf *b, size_t bidx, size_t preproc_bytes,
     uint32_t local_queue_depth, bool *would_offload_out)
 {
     if (b->samples == 0 || slot->net_bps_ewma == 0)
         return false;
+    uint64_t cold_remote = b->compile_ewma_ms ? b->compile_ewma_ms : 1u;
+    uint64_t hit_pct = b->hit_ewma_pct > 100u ? 100u : b->hit_ewma_pct;
+    uint64_t exp_remote = (cold_remote * (100u - hit_pct)) / 100u;
+    if (exp_remote == 0u)
+        exp_remote = 1u;
+    uint64_t local_ms = cold_remote;
+    if (bidx < DISTCC_IPC_SIZE_BUCKETS &&
+        g_local_buckets[bidx].samples >= DISTCC_IPC_ADAPTIVE_MIN_SAMPLES &&
+        g_local_buckets[bidx].compile_ewma_ms > 0)
+        local_ms = g_local_buckets[bidx].compile_ewma_ms;
+
     struct vcs_dist_sched_est est;
     memset(&est, 0, sizeof(est));
-    est.local_p50_ms = b->compile_ewma_ms;
-    est.local_queue_ms = (uint64_t)local_queue_depth * b->compile_ewma_ms;
-    est.remote_p50_ms = b->compile_ewma_ms;
-    est.remote_queue_ms = (uint64_t)slot->inflight * b->compile_ewma_ms;
+    est.local_p50_ms = local_ms;
+    est.local_queue_ms = (uint64_t)local_queue_depth * local_ms;
+    est.remote_p50_ms = exp_remote;
+    est.remote_queue_ms = (uint64_t)slot->inflight * exp_remote;
     est.rtt_ms = slot->min_net_ms;
     est.up_bps = slot->net_bps_ewma;
     est.down_bps = slot->net_bps_ewma;
@@ -563,8 +609,12 @@ static bool distcc_ipc_adaptive_should_try(const uint8_t peer_pk[32],
 {
     if ((ticket % DISTCC_IPC_ADAPTIVE_PROBE_EVERY) == 0u)
         return true;
+    int64_t now_ms = platform_time_monotonic_ms();
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
+    if (g_local_active_hint > local_qdepth && g_local_active_ms > 0 &&
+        now_ms - g_local_active_ms <= DISTCC_IPC_LOCAL_ACTIVE_TTL_MS)
+        local_qdepth = g_local_active_hint;
     const struct distcc_ipc_peer_perf *slot =
         distcc_ipc_perf_find_locked(peer_pk, false, 0);
     bool should = true;
@@ -573,7 +623,7 @@ static bool distcc_ipc_adaptive_should_try(const uint8_t peer_pk[32],
         const struct distcc_ipc_bucket_perf *b = &slot->buckets[bi];
         if (b->samples >= DISTCC_IPC_ADAPTIVE_MIN_SAMPLES)
             (void)distcc_ipc_shadow_eval_locked(
-                slot, b, preproc_bytes, local_qdepth, &should);
+                slot, b, bi, preproc_bytes, local_qdepth, &should);
     }
     zcl_mutex_unlock(&g_cd_mu);
     return should;
@@ -581,7 +631,8 @@ static bool distcc_ipc_adaptive_should_try(const uint8_t peer_pk[32],
 
 static uint64_t distcc_ipc_shadow_update_locked(
     struct distcc_ipc_peer_perf *slot, struct distcc_ipc_bucket_perf *b,
-    size_t preproc_bytes, size_t obj_bytes, uint64_t comp_ms, uint64_t net_ms)
+    size_t preproc_bytes, size_t obj_bytes, uint64_t comp_ms, uint64_t net_ms,
+    bool is_hit)
 {
     uint64_t xfer_ms = net_ms ? net_ms : 1u;
     if (slot->min_net_ms > 0 && net_ms > slot->min_net_ms)
@@ -591,7 +642,12 @@ static uint64_t distcc_ipc_shadow_update_locked(
     uint64_t obs_bps = distcc_ipc_clamp_bps(
         (uint64_t)preproc_bytes + (uint64_t)obj_bytes, xfer_ms);
     slot->net_bps_ewma = distcc_ipc_ewma_u64(slot->net_bps_ewma, obs_bps);
-    b->compile_ewma_ms = distcc_ipc_ewma_u64(b->compile_ewma_ms, comp_ms);
+    uint64_t hit_sample = is_hit ? 100u : 0u;
+    b->hit_ewma_pct = b->samples
+                          ? ((b->hit_ewma_pct * 3u + hit_sample) / 4u)
+                          : hit_sample;
+    if (!is_hit)
+        b->compile_ewma_ms = distcc_ipc_ewma_u64(b->compile_ewma_ms, comp_ms);
     b->net_ewma_ms = distcc_ipc_ewma_u64(b->net_ewma_ms, net_ms);
     b->obj_ewma_bytes =
         distcc_ipc_ewma_u64(b->obj_ewma_bytes, (uint64_t)obj_bytes);
@@ -601,7 +657,7 @@ static uint64_t distcc_ipc_shadow_update_locked(
 
 /* Size-bucketed shadow observer for vcs_dist_should_offload(). Decomposes
  * observed wall time into worker compile time vs network/wire overhead and
- * evaluates offload profitability without altering live dispatch policy. */
+ * separates remote cache hits (remote_compile_ms == 0) from cold compiles. */
 static bool distcc_ipc_record_shadow(const uint8_t pk[32],
                                      size_t preproc_bytes, size_t obj_bytes,
                                      uint64_t wall_ms,
@@ -609,7 +665,8 @@ static bool distcc_ipc_record_shadow(const uint8_t pk[32],
                                      uint32_t local_queue_depth,
                                      bool *would_offload_out)
 {
-    uint64_t comp_ms = remote_compile_ms ? remote_compile_ms : 1u;
+    bool is_hit = (remote_compile_ms == 0u);
+    uint64_t comp_ms = is_hit ? 0u : remote_compile_ms;
     if (comp_ms > DISTCC_IPC_MAX_EWMA_MS)
         comp_ms = DISTCC_IPC_MAX_EWMA_MS;
     uint64_t net_ms = (wall_ms > comp_ms) ? (wall_ms - comp_ms) : 0u;
@@ -630,9 +687,9 @@ static bool distcc_ipc_record_shadow(const uint8_t pk[32],
     if (slot) {
         struct distcc_ipc_bucket_perf *b = &slot->buckets[bidx];
         evaluated = distcc_ipc_shadow_eval_locked(
-            slot, b, preproc_bytes, local_queue_depth, &would_offload);
+            slot, b, bidx, preproc_bytes, local_queue_depth, &would_offload);
         obs_bps = distcc_ipc_shadow_update_locked(
-            slot, b, preproc_bytes, obj_bytes, comp_ms, net_ms);
+            slot, b, preproc_bytes, obj_bytes, comp_ms, net_ms, is_hit);
     }
     zcl_mutex_unlock(&g_cd_mu);
 
@@ -695,6 +752,13 @@ bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
 {
     return distcc_ipc_adaptive_should_try(peer_pk, preproc_bytes,
                                           local_queue_depth, ticket);
+}
+
+void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,
+                                           uint32_t elapsed_ms,
+                                           uint32_t active_local)
+{
+    mesh_distcc_ipc_record_local_obs(preproc_bytes, elapsed_ms, active_local);
 }
 #endif
 

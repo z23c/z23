@@ -132,6 +132,11 @@ void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
                                    const uint8_t toolchain_fp[32]);
 void mesh_distcc_client_cancel_inflight(void);
 
+/* Local-only 24-byte observation frame accepted on distcc.sock so zcc local
+ * fallback compilations feed real local compile timing into adaptive offload. */
+#define MESH_DISTCC_IPC_OBS_MAGIC "Z23COBS\0"
+#define MESH_DISTCC_IPC_OBS_LEN 24u
+
 /* IPC server stop flag (mesh_distcc_ipc_server.c). */
 bool mesh_distcc_ipc_is_stopping(void);
 
@@ -139,6 +144,9 @@ bool mesh_distcc_ipc_is_stopping(void);
  * (mesh_distcc_ipc_dispatch.c). */
 void mesh_distcc_ipc_daemon_start(struct boot_svc_ctx *svc);
 void mesh_distcc_ipc_cooldown_reset(void);
+void mesh_distcc_ipc_record_local_obs(size_t preproc_bytes,
+                                      uint32_t elapsed_ms,
+                                      uint32_t active_local);
 uint32_t mesh_distcc_ipc_total_budget_ms(void);
 uint32_t mesh_distcc_ipc_peer_timeout_ms(void);
 bool mesh_distcc_daemon_ipc_dispatch_until(

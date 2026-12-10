@@ -462,6 +462,7 @@ void mesh_distcc_wire(struct boot_svc_ctx *svc)
 void mesh_distcc_shutdown(void)
 {
     mesh_distcc_ipc_stop();
+    mesh_distcc_ipc_cooldown_reset();
     mesh_distcc_relay_unregister();
     mesh_stream_service_unregister(MESH_DISTCC_SERVICE_NAME);
     mesh_distcc_worker_shutdown();

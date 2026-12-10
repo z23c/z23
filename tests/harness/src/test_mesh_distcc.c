@@ -759,6 +759,111 @@ _test_next:
 }
 #endif
 
+static int distcc_test_heterogeneous_and_cache_hit(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc adaptive: heterogeneous local obs + cache-hit EWMA separation") {
+        mesh_distcc_shutdown();
+        uint8_t fast_pk[32], slow_pk[32], warm_pk[32];
+        memset(fast_pk, 0x61, 32);
+        memset(slow_pk, 0x62, 32);
+        memset(warm_pk, 0x63, 32);
+        bool would = false;
+
+        /* Slow local (400 ms) + fast remote (60 ms + 40 ms WAN): offload at qdepth=0. */
+        mesh_distcc_test_ipc_record_local_obs(120u * 1024u, 400u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(120u * 1024u, 400u, 0u);
+        mesh_distcc_test_ipc_record_shadow(fast_pk, 120u * 1024u, 16u * 1024u,
+                                           100u, 60u, 0u, &would);
+        mesh_distcc_test_ipc_record_shadow(fast_pk, 120u * 1024u, 16u * 1024u,
+                                           100u, 60u, 0u, &would);
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(fast_pk, 120u * 1024u,
+                                                        0u, 1u));
+
+        /* Warm remote cache hits (remote_compile_ms == 0, 60 ms WAN): offload beats 400 ms local. */
+        mesh_distcc_test_ipc_record_shadow(warm_pk, 120u * 1024u, 16u * 1024u,
+                                           60u, 0u, 0u, &would);
+        mesh_distcc_test_ipc_record_shadow(warm_pk, 120u * 1024u, 16u * 1024u,
+                                           60u, 0u, 0u, &would);
+        ASSERT(mesh_distcc_test_ipc_adaptive_should_try(warm_pk, 120u * 1024u,
+                                                        0u, 1u));
+
+        /* Fast local (40 ms) + slow remote (250 ms + 40 ms WAN): keep local at qdepth=0. */
+        mesh_distcc_shutdown();
+        mesh_distcc_test_ipc_record_local_obs(120u * 1024u, 40u, 0u);
+        mesh_distcc_test_ipc_record_local_obs(120u * 1024u, 40u, 0u);
+        mesh_distcc_test_ipc_record_shadow(slow_pk, 120u * 1024u, 16u * 1024u,
+                                           290u, 250u, 0u, &would);
+        mesh_distcc_test_ipc_record_shadow(slow_pk, 120u * 1024u, 16u * 1024u,
+                                           290u, 250u, 0u, &would);
+        ASSERT(!mesh_distcc_test_ipc_adaptive_should_try(slow_pk, 120u * 1024u,
+                                                         0u, 1u));
+        /* One remote cache hit must not poison cold_remote enough to flip fast local. */
+        mesh_distcc_test_ipc_record_shadow(slow_pk, 120u * 1024u, 16u * 1024u,
+                                           40u, 0u, 0u, &would);
+        ASSERT(!mesh_distcc_test_ipc_adaptive_should_try(slow_pk, 120u * 1024u,
+                                                         0u, 1u));
+        mesh_distcc_shutdown();
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int distcc_test_ipc_local_obs_wire(void)
+{
+    int failures = 0;
+    char dir[256], sock[300];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "obs");
+    snprintf(sock, sizeof(sock), "%s/distcc.sock", dir);
+    TEST("mesh_distcc ipc: Z23COBS local observation frame updates adaptive offload over AF_UNIX") {
+        mesh_distcc_shutdown();
+        uint8_t pk[32];
+        memset(pk, 0x77, 32);
+        bool would = false;
+        /* Baseline without local obs: homogeneous 80 ms + 60 ms WAN skips at qdepth=0. */
+        mesh_distcc_test_ipc_record_shadow(pk, 120u * 1024u, 16u * 1024u,
+                                           140u, 80u, 0u, &would);
+        mesh_distcc_test_ipc_record_shadow(pk, 120u * 1024u, 16u * 1024u,
+                                           140u, 80u, 0u, &would);
+        ASSERT(!mesh_distcc_test_ipc_adaptive_should_try(pk, 120u * 1024u,
+                                                         0u, 1u));
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_count_handler, NULL));
+        uint8_t pkt[24];
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, "Z23COBS", 8u);
+        zcl_write_u32_le(pkt + 8u, 120u * 1024u);
+        zcl_write_u32_le(pkt + 12u, 500u);
+        zcl_write_u32_le(pkt + 16u, 0u);
+        for (int k = 0; k < 2; k++) {
+            int fd = distcc_ipc_connect_local(sock);
+            ASSERT(fd >= 0);
+            ASSERT_EQ(write(fd, pkt, sizeof(pkt)), (ssize_t)sizeof(pkt));
+            (void)close(fd);
+        }
+        bool flipped = false;
+        for (int i = 0; i < 200; i++) {
+            if (mesh_distcc_test_ipc_adaptive_should_try(pk, 120u * 1024u,
+                                                         0u, 1u)) {
+                flipped = true;
+                break;
+            }
+            (void)poll(NULL, 0, 5);
+        }
+        ASSERT(flipped);
+        mesh_distcc_ipc_stop();
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_stop();
+    mesh_distcc_shutdown();
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+#endif
+
 int test_mesh_distcc(void)
 {
     int failures = 0;
@@ -766,7 +871,9 @@ int test_mesh_distcc(void)
     failures += distcc_test_wire_req();
     failures += distcc_test_wire_resp();
     failures += distcc_test_scheduler_and_quarantine();
+    failures += distcc_test_heterogeneous_and_cache_hit();
 #if !defined(_WIN32)
+    failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
     failures += distcc_test_zcc_auto_sock();
     failures += distcc_test_zcc_cross_lane_normalize();
