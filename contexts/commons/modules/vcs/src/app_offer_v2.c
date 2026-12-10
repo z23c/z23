@@ -336,10 +336,11 @@ bool vcs_app_publish_plan_v2(const char *copy, const char *datadir,
     return true;
 }
 
-bool vcs_app_get_plan_v3(const struct zcl_app_offer_v2 *offer,
-                         const char *post_id, const char *post_host,
-                         const char *receive_plan, const char *datadir,
-                         const char *token, uint8_t out[32])
+static bool aoff2_get_plan_impl(const char *domain, const char *purpose,
+                                const struct zcl_app_offer_v2 *offer,
+                                const char *post_id, const char *post_host,
+                                const char *receive_plan, const char *datadir,
+                                const char *token, uint8_t out[32])
 {
     if (!out)
         return false;
@@ -352,8 +353,29 @@ bool vcs_app_get_plan_v3(const struct zcl_app_offer_v2 *offer,
         return false;
     const char *parts[] = {
         post_id, post_host, wire, receive_plan, datadir, token,
-        "public-rebuild-report-v1", "receive-and-pin-locally-v1"
+        "public-rebuild-report-v1", purpose
     };
-    vcs_app_plan_hash("zcl.app_get.plan.v3", parts, AOFF2_COUNT(parts), out);
+    vcs_app_plan_hash(domain, parts, AOFF2_COUNT(parts), out);
     return true;
+}
+
+bool vcs_app_get_plan_v3(const struct zcl_app_offer_v2 *offer,
+                         const char *post_id, const char *post_host,
+                         const char *receive_plan, const char *datadir,
+                         const char *token, uint8_t out[32])
+{
+    return aoff2_get_plan_impl("zcl.app_get.plan.v3",
+                               "receive-and-pin-locally-v1", offer, post_id,
+                               post_host, receive_plan, datadir, token, out);
+}
+
+bool vcs_app_get_recurring_plan_v2(const struct zcl_app_offer_v2 *offer,
+                                   const char *post_id, const char *post_host,
+                                   const char *receive_plan, const char *datadir,
+                                   const char *token, uint8_t out[32])
+{
+    return aoff2_get_plan_impl("zcl.app_get.plan.v4",
+                               "pin-and-recurring-public-host-v2", offer,
+                               post_id, post_host, receive_plan, datadir,
+                               token, out);
 }

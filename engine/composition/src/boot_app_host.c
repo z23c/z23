@@ -158,14 +158,29 @@ static bool host_offer_fields(const struct boot_app_host_plan *p)
         memchr(p->offer.onion, 0, sizeof(p->offer.onion));
 }
 
+static bool host_v2_matches_offer(const struct zcl_app_offer *o,
+                                  const struct zcl_app_offer_v2 *v2)
+{
+    return zcl_app_offer_valid_v2(v2) &&
+        !strcmp(o->name, v2->name) && !strcmp(o->root, v2->root) &&
+        !strcmp(o->publisher, v2->publisher) &&
+        !strcmp(o->carrier, v2->carrier) &&
+        !strcmp(o->sha256, v2->sha256) && o->size == v2->size;
+}
+
 static bool host_plan_ok(const struct boot_app_host_plan *p)
 {
     uint8_t actual[32], expected[32];
     if (!host_plan_fields(p) || !host_offer_fields(p)) return false;
-    return zcl_hex_decode_lower(p->expected_plan, expected, sizeof(expected)) &&
-        vcs_app_get_recurring_plan(&p->offer, p->post_id, p->post_host,
-                                   p->receive_plan, p->datadir, p->token, actual) &&
-        memcmp(actual, expected, sizeof(actual)) == 0;
+    if (!zcl_hex_decode_lower(p->expected_plan, expected, sizeof(expected)))
+        return false;
+    bool planned = p->has_v2
+        ? (host_v2_matches_offer(&p->offer, &p->offer_v2) &&
+           vcs_app_get_recurring_plan_v2(&p->offer_v2, p->post_id, p->post_host,
+                                         p->receive_plan, p->datadir, p->token, actual))
+        : vcs_app_get_recurring_plan(&p->offer, p->post_id, p->post_host,
+                                     p->receive_plan, p->datadir, p->token, actual);
+    return planned && memcmp(actual, expected, sizeof(actual)) == 0;
 }
 
 static bool host_same_binding(const struct app_host_binding *a,
@@ -183,23 +198,36 @@ static struct node_db *host_board_db(struct node_db *db)
     return mesh && db == app_runtime_node_db() ? mesh : db;
 }
 
+static bool host_source_offer_text_matches(const struct boot_app_host_plan *plan,
+                                           const char *text, size_t text_len)
+{
+    char expected[ZCL_APP_OFFER_TEXT_MAX + 1u], actual[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    if (plan->has_v2) {
+        struct zcl_app_offer_v2 parsed;
+        return zcl_app_offer_parse_v2(text, text_len, &parsed) &&
+            zcl_app_offer_format_v2(&parsed, actual, sizeof(actual)) &&
+            zcl_app_offer_format_v2(&plan->offer_v2, expected, sizeof(expected)) &&
+            !strcmp(actual, expected);
+    }
+    struct zcl_app_offer parsed;
+    return zcl_app_offer_parse(text, text_len, &parsed) &&
+        zcl_app_offer_format(&parsed, actual, sizeof(actual)) &&
+        zcl_app_offer_format(&plan->offer, expected, sizeof(expected)) &&
+        !strcmp(actual, expected);
+}
+
 static bool host_source_offer(struct node_db *db,
                               const struct boot_app_host_plan *plan, int64_t now)
 {
     uint8_t id[32], host[32];
     struct db_fleet_board_post row;
-    struct zcl_app_offer parsed;
-    char expected[ZCL_APP_OFFER_TEXT_MAX + 1u], actual[ZCL_APP_OFFER_TEXT_MAX + 1u];
     return zcl_hex_decode_lower(plan->post_id, id, sizeof(id)) &&
         zcl_hex_decode_lower(plan->post_host, host, sizeof(host)) &&
         db_fleet_board_post_lookup_checked(host_board_db(db), id, &row) == FLEET_BOARD_LOOKUP_FOUND &&
         row.post.kind == FLEET_BOARD_KIND_OFFER && row.post.scope == FLEET_BOARD_SCOPE_PUBLIC &&
         !strcmp(row.post.room, "apps") && !memcmp(row.post.host_pubkey, host, sizeof(host)) &&
         fleet_board_post_check_time(&row.post, now) == FLEET_BOARD_OK &&
-        zcl_app_offer_parse(row.post.text, row.post.text_len, &parsed) &&
-        zcl_app_offer_format(&parsed, actual, sizeof(actual)) &&
-        zcl_app_offer_format(&plan->offer, expected, sizeof(expected)) &&
-        !strcmp(actual, expected);
+        host_source_offer_text_matches(plan, row.post.text, row.post.text_len);
 }
 
 static enum boot_app_host_result host_result(enum app_host_result r)

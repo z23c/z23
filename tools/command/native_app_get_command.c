@@ -471,8 +471,9 @@ static bool ag_receive_identity(struct ag_one *s, bool ok)
 static bool ag_outer_plan(struct ag_one *s)
 {
     bool planned = s->row->has_v2 ?
-        vcs_app_get_plan_v3(&s->row->offer_v2, s->row->post_id, s->row->host,
-                            s->receive_plan, s->datadir, s->token, s->plan) :
+        vcs_app_get_recurring_plan_v2(&s->row->offer_v2, s->row->post_id,
+                                      s->row->host, s->receive_plan,
+                                      s->datadir, s->token, s->plan) :
         vcs_app_get_recurring_plan(&s->row->offer, s->row->post_id, s->row->host,
                                    s->receive_plan, s->datadir, s->token, s->plan);
     int64_t minimum;
@@ -492,13 +493,12 @@ static bool ag_receive_plan(struct ag_one *s)
 
 static bool ag_plan_route(struct ag_one *s)
 {
-    bool recurring = !s->row->has_v2;
     return json_push_kv_str(&s->reply->data, "offer_schema",
-        recurring ? ZCL_APP_OFFER_SCHEMA : ZCL_APP_OFFER_V2_SCHEMA) &&
+        s->row->has_v2 ? ZCL_APP_OFFER_V2_SCHEMA : ZCL_APP_OFFER_SCHEMA) &&
         json_push_kv_bool(&s->reply->data, "carrier_staged", true) &&
-        json_push_kv_bool(&s->reply->data, "pin_received_carrier", recurring) &&
-        json_push_kv_bool(&s->reply->data, "public_hosting_if_ready", recurring) &&
-        json_push_kv_bool(&s->reply->data, "recurring_hosting", recurring);
+        json_push_kv_bool(&s->reply->data, "pin_received_carrier", true) &&
+        json_push_kv_bool(&s->reply->data, "public_hosting_if_ready", true) &&
+        json_push_kv_bool(&s->reply->data, "recurring_hosting", true);
 }
 
 static bool ag_plan_reply(struct ag_one *s)
@@ -659,7 +659,9 @@ static void ag_host_enable(struct ag_one *s)
 {
     char text[ZCL_APP_OFFER_TEXT_MAX + 1u], plan[65];
     zcl_hex_encode(s->plan, 32, plan);
-    bool formatted = zcl_app_offer_format(&s->row->offer, text, sizeof(text));
+    bool formatted = s->row->has_v2
+        ? zcl_app_offer_format_v2(&s->row->offer_v2, text, sizeof(text))
+        : zcl_app_offer_format(&s->row->offer, text, sizeof(text));
     const char *kv[] = {"offer", text, "post_id", s->row->post_id, "post_host", s->row->host,
         "receive_plan", s->receive_plan, "datadir", s->datadir, "token", s->token, "plan_id", plan};
     struct json_value in; struct zcl_command_reply inner;
@@ -799,12 +801,7 @@ static void ag_rehost_received(struct ag_one *s, const struct json_value *inner)
 {
     const struct json_value *received = json_get(inner, "received");
     if (!received || received->type != JSON_BOOL || !json_get_bool(received)) return;
-    if (!s->row->has_v2) {
-        ag_rehost(s);
-        return;
-    }
-    if (!json_push_kv_str(&s->reply->data, "hosting_status",
-        "not advertised: recurring hosting accepts v1 offers")) ag_host_report_failure(s);
+    ag_rehost(s);
 }
 
 static bool ag_commit(struct ag_one *s, struct ag_private_stage *private)

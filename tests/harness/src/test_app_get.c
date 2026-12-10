@@ -839,18 +839,31 @@ static bool tag_onion_status(struct zcl_command_reply *out)
     return ok;
 }
 
+static bool tag_host_enable_carrier(const char *text, char carrier[65])
+{
+    struct zcl_app_offer offer; struct zcl_app_offer_v2 v2;
+    if (!text) return false;
+    size_t len = strlen(text);
+    if (zcl_app_offer_parse(text, len, &offer)) {
+        memcpy(carrier, offer.carrier, 65); return true;
+    }
+    if (zcl_app_offer_parse_v2(text, len, &v2)) {
+        memcpy(carrier, v2.carrier, 65); return true;
+    }
+    return false;
+}
+
 static bool tag_host_enable(const struct json_value *in, struct zcl_command_reply *out)
 {
-    struct zcl_app_offer offer;
+    char carrier[65];
     const char *text = tag_in(in, "offer");
     g_tag.enables++;
-    bool ok = !g_tag.fail_host_post && text &&
-         zcl_app_offer_parse(text, strlen(text), &offer) &&
+    bool ok = !g_tag.fail_host_post && tag_host_enable_carrier(text, carrier) &&
          json_get_bool(json_get(in, "confirm")) &&
          strlen(tag_in(in, "plan_id")) == 64 && strlen(tag_in(in, "token")) == 32 &&
          json_push_kv_bool(&out->data, "ok", true) &&
          json_push_kv_str(&out->data, "host", TAG_LOCAL_HOST) &&
-         json_push_kv_str(&out->data, "carrier", offer.carrier) &&
+         json_push_kv_str(&out->data, "carrier", carrier) &&
          json_push_kv_int(&out->data, "generation", 1) &&
          json_push_kv_bool(&out->data, "enabled", true);
     if (ok) (void)snprintf(g_tag.enable_text, sizeof(g_tag.enable_text), "%s", text);
@@ -7607,6 +7620,24 @@ static bool tag_mixed_route_fallback(struct tag_world *w)
     return ok && tag_remove_plan_stage();
 }
 
+static bool tag_tcp_plan_discloses_hosting(const struct asf_leaf *leaf)
+{
+    return asf_flag(leaf, "carrier_staged") &&
+        asf_flag(leaf, "pin_received_carrier") &&
+        asf_flag(leaf, "public_hosting_if_ready") &&
+        asf_flag(leaf, "recurring_hosting");
+}
+
+static bool tag_tcp_confirm_enabled_hosting(const struct asf_leaf *leaf,
+    const struct tag_world *w, int enables_before)
+{
+    return g_tag.enables == enables_before + 1 &&
+        json_get_int(json_get(&leaf->out.data, "hosting_generation")) == 1 &&
+        !strcmp(asf_get(leaf, "hosting_carrier"), w->offer.carrier) &&
+        !strcmp(asf_get(leaf, "hosting_status"),
+                "recurring hosting enabled; advertisement waits for node readiness");
+}
+
 static bool tag_tcp_get_plan(struct asf_leaf *leaf, const struct tag_world *w,
     int64_t minimum, char token[33], char plan[65], char offer[65])
 {
@@ -7618,7 +7649,7 @@ static bool tag_tcp_get_plan(struct asf_leaf *leaf, const struct tag_world *w,
         (!minimum || json_push_kv_int(&leaf->in, "min_rebuilders", minimum));
     if (ok) ok = asf_pass("app.get", leaf);
     return ok && tag_get_plan_ids(leaf, token, plan, offer) &&
-        asf_flag(leaf, "carrier_staged") &&
+        tag_tcp_plan_discloses_hosting(leaf) &&
         !strcmp(g_tag.fetch_peer, TAG_NOISE_PEER) &&
         !strcmp(g_tag.fetch_endpoint, TAG_TCP_ENDPOINT) &&
         tag_glob(w->j.b_datadir, ".app-get-*") == 1u;
@@ -7727,6 +7758,7 @@ static int tag_tcp_quorum_single_fetch(struct tag_world *w)
         asf_close(&leaf); opened = false;
 
         fetches = g_tag.fetches;
+        int enables = g_tag.enables;
         opened = true;
         ASSERT(tag_tcp_get_plan(&leaf, w, 2, token, plan, offer));
         child = tag_tcp_confirm(&leaf, token, plan, offer, 2);
@@ -7739,6 +7771,7 @@ static int tag_tcp_quorum_single_fetch(struct tag_world *w)
                 json_get_str(json_get(&leaf.out.data, "rebuild_count_status")));
         ASSERT(child > 1 && leaf.out.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT(tag_tcp_confirm_enabled_hosting(&leaf, w, enables));
         ASSERT_EQ(json_get_int(json_get(&leaf.out.data, "independent_rebuilders")), 2);
         ASSERT_STR_EQ(json_get_str(json_get(&leaf.out.data, "rebuild_quorum")), "satisfied");
         ASSERT(asf_alive_then_stop(child)); child = 0;

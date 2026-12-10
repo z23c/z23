@@ -1003,6 +1003,119 @@ static bool host_flow_stop_case(void)
 #endif
 static int host_ready_frame_tests(void);
 
+static bool app_host_v2_rpc_call(struct app_host_test_world *w,
+    const char *offer_text, const char *post_id, const char *post_host,
+    const char *receive, const char *token, const char *plan_hex,
+    struct json_value *result)
+{
+    struct json_value in; json_init(&in); json_set_object(&in);
+    bool built = json_push_kv_str(&in, "offer", offer_text) &&
+        json_push_kv_str(&in, "post_id", post_id) &&
+        json_push_kv_str(&in, "post_host", post_host) &&
+        json_push_kv_str(&in, "receive_plan", receive) &&
+        json_push_kv_str(&in, "datadir", w->store_path) &&
+        json_push_kv_str(&in, "token", token) &&
+        json_push_kv_str(&in, "plan_id", plan_hex) &&
+        json_push_kv_bool(&in, "confirm", true);
+    bool ok = built && boot_app_host_rpc_dispatch_test(
+        &w->db, "app_host_enable", &in, result, 432100, w->store);
+    json_free(&in);
+    return ok;
+}
+
+static bool app_host_v2_seed_offer(struct app_host_test_world *w,
+    const uint8_t source_seed[32], const uint8_t source_pub[32],
+    struct zcl_app_offer_v2 *v2, char text[ZCL_APP_OFFER_TEXT_MAX + 1u],
+    char id[65], char source_host[65])
+{
+    memset(v2, 0, sizeof(*v2));
+    (void)snprintf(v2->name, sizeof(v2->name), "%s", w->offer.name);
+    (void)snprintf(v2->root, sizeof(v2->root), "%s", w->offer.root);
+    (void)snprintf(v2->publisher, sizeof(v2->publisher), "%s", w->offer.publisher);
+    (void)snprintf(v2->carrier, sizeof(v2->carrier), "%s", w->offer.carrier);
+    (void)snprintf(v2->sha256, sizeof(v2->sha256), "%s", w->offer.sha256);
+    v2->size = w->offer.size;
+    (void)snprintf(v2->route.transport, sizeof(v2->route.transport), "tcp");
+    (void)snprintf(v2->route.endpoint, sizeof(v2->route.endpoint), "198.51.100.10:18033");
+    memset(v2->route.peer_identity, 'a', 64);
+    v2->route.peer_identity[64] = '\0';
+    if (!zcl_app_offer_format_v2(v2, text, ZCL_APP_OFFER_TEXT_MAX + 1u)) return false;
+    struct fleet_board_post post = {0}; bool stored = false;
+    post.kind = FLEET_BOARD_KIND_OFFER; post.scope = FLEET_BOARD_SCOPE_PUBLIC;
+    post.created_at = 432100; post.ttl = 86400;
+    (void)snprintf(post.room, sizeof(post.room), "apps");
+    (void)snprintf(post.agent, sizeof(post.agent), "fixture-v2");
+    (void)snprintf(post.text, sizeof(post.text), "%s", text);
+    post.text_len = (uint32_t)strlen(post.text);
+    if (fleet_board_post_sign(&post, source_seed, source_pub) != FLEET_BOARD_OK ||
+        db_fleet_board_post_ingest(&w->db, &post, 432100, &stored) != FLEET_BOARD_OK || !stored)
+        return false;
+    zcl_hex_encode(post.id, 32, id);
+    zcl_hex_encode(source_pub, 32, source_host);
+    return true;
+}
+
+static int app_host_v2_recurring_cases(const struct app_host_test_world *source,
+    const uint8_t key_seed[32], const uint8_t key_pub[32])
+{
+    int failures = 0; struct app_host_test_world w = {0};
+    struct app_host_test_hooks_state s = {0};
+    struct boot_app_host_test_hooks hooks = {
+        .context = &s, .identity = app_host_test_identity, .datadir = app_host_test_datadir,
+        .endpoint = app_host_test_endpoint, .sign = app_host_test_sign,
+        .announce = app_host_test_announce, .lookup = app_host_test_lookup
+    };
+    TEST("app host coordinator: v2 TCP offer enables recurring Tor hosting only with v4 consent plan") {
+        static const char receive[] = "1111111111111111111111111111111111111111111111111111111111111111";
+        static const char token[] = "33333333333333333333333333333333";
+        ASSERT(source && key_seed && key_pub && app_host_test_open(&w, source));
+        memcpy(s.seed, key_seed, 32); memcpy(s.host, key_pub, 32);
+        s.datadir = w.store_path; s.store = w.store;
+        (void)snprintf(s.endpoint, sizeof(s.endpoint),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:29135");
+        zcl_fleet_role_checker_install_permissive_for_testing();
+        boot_app_host_set_test_hooks(&hooks);
+
+        struct zcl_app_offer_v2 v2;
+        char offer_text[ZCL_APP_OFFER_TEXT_MAX + 1u], id[65], source_host[65];
+        ASSERT(app_host_v2_seed_offer(&w, key_seed, key_pub, &v2, offer_text, id, source_host));
+
+        uint8_t plan_v3[32], plan_v4[32]; char hex_v3[65], hex_v4[65];
+        ASSERT(vcs_app_get_plan_v3(&v2, id, source_host, receive, w.store_path, token, plan_v3));
+        ASSERT(vcs_app_get_recurring_plan_v2(&v2, id, source_host, receive, w.store_path, token, plan_v4));
+        ASSERT(memcmp(plan_v3, plan_v4, 32) != 0);
+        zcl_hex_encode(plan_v3, 32, hex_v3); zcl_hex_encode(plan_v4, 32, hex_v4);
+
+        /* Non-recurring v3 plan MUST be refused. */
+        struct json_value res; json_init(&res);
+        ASSERT(app_host_v2_rpc_call(&w, offer_text, id, source_host, receive, token, hex_v3, &res));
+        ASSERT(!json_get_bool(json_get(&res, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "code")), "HOST_ENABLE_REFUSED");
+        json_free(&res);
+
+        /* Explicit v4 recurring consent plan MUST succeed and publish a valid Tor v1 offer. */
+        json_init(&res);
+        ASSERT(app_host_v2_rpc_call(&w, offer_text, id, source_host, receive, token, hex_v4, &res));
+        ASSERT(json_get_bool(json_get(&res, "ok")));
+        ASSERT(json_get_bool(json_get(&res, "enabled")));
+        ASSERT_EQ(json_get_int(json_get(&res, "generation")), 1);
+        json_free(&res);
+
+        ASSERT_EQ(boot_app_host_tick(&w.db, w.store, 432100), BOOT_APP_HOST_OK);
+        ASSERT_EQ(s.announcements, 1u);
+        struct db_fleet_board_post advertised;
+        ASSERT_EQ(db_fleet_board_post_lookup_checked(&w.db, s.last_id, &advertised), FLEET_BOARD_LOOKUP_FOUND);
+        struct zcl_app_offer parsed_v1;
+        ASSERT(zcl_app_offer_parse(advertised.post.text, advertised.post.text_len, &parsed_v1));
+        ASSERT_STR_EQ(parsed_v1.carrier, v2.carrier);
+        ASSERT_STR_EQ(parsed_v1.onion, s.endpoint);
+        PASS();
+    } _test_next:;
+    boot_app_host_set_test_hooks(NULL); zcl_fleet_role_checker_install(NULL);
+    if (w.root[0] && !app_host_test_close(&w)) ++failures;
+    return failures;
+}
+
 int model_app_host_coordinator_tests(void)
 {
     int failures = 0; struct app_host_test_world w = {0};
@@ -1149,6 +1262,7 @@ _test_next:
     const struct app_host_test_world *source = failures ? NULL : &w;
     failures += app_host_local_cases(source);
     failures += app_host_local_rpc_cases(source);
+    failures += app_host_v2_recurring_cases(source, s.seed, s.host);
     if (!app_host_test_close(&w)) { printf("FAIL: app host fixture cleanup\n"); ++failures; }
     return failures + host_cli_response_tests() + host_local_cli_cases() + host_ready_frame_tests();
 }

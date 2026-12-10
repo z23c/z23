@@ -150,13 +150,34 @@ static void fb_host_stop(struct node_db *db, const struct json_value *in,
     fb_host_status(db, in, result);
 }
 
+static bool fb_host_parse_offer(const char *text, struct boot_app_host_plan *plan)
+{
+    if (!text || strnlen(text, ZCL_APP_OFFER_TEXT_MAX + 1u) > ZCL_APP_OFFER_TEXT_MAX)
+        return false;
+    size_t len = strlen(text);
+    if (zcl_app_offer_parse(text, len, &plan->offer))
+        return true;
+    if (!zcl_app_offer_parse_v2(text, len, &plan->offer_v2))
+        return false;
+    plan->has_v2 = true;
+    (void)snprintf(plan->offer.name, sizeof(plan->offer.name), "%s", plan->offer_v2.name);
+    (void)snprintf(plan->offer.root, sizeof(plan->offer.root), "%s", plan->offer_v2.root);
+    (void)snprintf(plan->offer.publisher, sizeof(plan->offer.publisher), "%s", plan->offer_v2.publisher);
+    (void)snprintf(plan->offer.carrier, sizeof(plan->offer.carrier), "%s", plan->offer_v2.carrier);
+    (void)snprintf(plan->offer.sha256, sizeof(plan->offer.sha256), "%s", plan->offer_v2.sha256);
+    /* Internal offer shape placeholder; local renewal always uses this node's own onion. */
+    (void)snprintf(plan->offer.onion, sizeof(plan->offer.onion),
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:29135");
+    plan->offer.size = plan->offer_v2.size;
+    return true;
+}
+
 static void fb_host_enable(struct node_db *db, const struct json_value *in,
                            struct json_value *result, int64_t now, struct vcs_package_store *store)
 {
     const char *text = fb_str(in, "offer", NULL);
     struct boot_app_host_plan plan = {0};
-    if (!text || strnlen(text, ZCL_APP_OFFER_TEXT_MAX + 1u) > ZCL_APP_OFFER_TEXT_MAX ||
-        !zcl_app_offer_parse(text, strlen(text), &plan.offer) || !fb_bool(in, "confirm")) {
+    if (!fb_host_parse_offer(text, &plan) || !fb_bool(in, "confirm")) {
         fb_error(result, "BAD_INPUT", "a confirmed canonical offer is required"); return;
     }
     plan.post_id = fb_str(in, "post_id", NULL); plan.post_host = fb_str(in, "post_host", NULL);

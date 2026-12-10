@@ -198,6 +198,15 @@ static int aoff2_mutation_tests(void)
     ++o.size;
     AOFF2_CHECK(aoff2_test_plans(&o, p, g));
     AOFF2_CHECK(memcmp(g, get, 32) != 0);
+    uint8_t rec[32], rec2[32];
+    AOFF2_CHECK(vcs_app_get_recurring_plan_v2(&o, AOFF2_HASH, AOFF2_HASH,
+        AOFF2_HASH, "/d", AOFF2_TOKEN, rec));
+    AOFF2_CHECK(memcmp(rec, g, 32) != 0);
+    --o.size;
+    AOFF2_CHECK(vcs_app_get_recurring_plan_v2(&o, AOFF2_HASH, AOFF2_HASH,
+        AOFF2_HASH, "/d", AOFF2_TOKEN, rec2));
+    AOFF2_CHECK(memcmp(rec2, rec, 32) != 0);
+    AOFF2_CHECK(memcmp(rec2, get, 32) != 0);
     return 0;
 }
 

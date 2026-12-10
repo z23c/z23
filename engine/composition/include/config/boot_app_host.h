@@ -11,6 +11,8 @@ struct node_db;
 struct vcs_package_store;
 struct boot_app_host_plan {
     struct zcl_app_offer offer;
+    bool has_v2;
+    struct zcl_app_offer_v2 offer_v2;
     const char *post_id, *post_host, *receive_plan, *datadir, *token;
     const char *expected_plan;
 };

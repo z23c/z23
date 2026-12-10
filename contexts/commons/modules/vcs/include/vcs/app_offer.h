@@ -80,4 +80,11 @@ bool vcs_app_get_plan_v3(const struct zcl_app_offer_v2 *offer,
                          const char *receive_plan, const char *datadir,
                          const char *token, uint8_t out[32]);
 
+/* Explicit v2 get consent that also authorizes pinning the verified carrier
+ * and recurring public Tor hosting once the local node's onion is ready. */
+bool vcs_app_get_recurring_plan_v2(const struct zcl_app_offer_v2 *offer,
+                                   const char *post_id, const char *post_host,
+                                   const char *receive_plan, const char *datadir,
+                                   const char *token, uint8_t out[32]);
+
 #endif
