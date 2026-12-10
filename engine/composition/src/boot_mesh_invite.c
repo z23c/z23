@@ -9,6 +9,7 @@
 #include "config/boot_internal.h"
 #include "config/boot_background_workers.h"
 #include "config/db_service.h"
+#include "config/mesh_vpn.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
 #include "net/net.h"
@@ -687,23 +688,56 @@ static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
     return join_save(boot_db_service(svc), nm->identity_pub, token, reply, out);
 }
 
+static void join_apply_alias(struct json_value *out, const char *name)
+{
+    if (!name || !name[0] || !out || !json_get_bool(json_get(out, "ok")))
+        return;
+    const char *pid = json_get_str(json_get(out, "pairing_id"));
+    if (!pid || !pid[0])
+        return;
+    char pid_hex[65], alias[MESH_OVERLAY_ALIAS_MAX], refusal[32];
+    if (mesh_vpn_set_alias(pid, name, pid_hex, alias, refusal))
+        json_push_kv_str(out, "alias", alias);
+    else
+        json_push_kv_str(out, "alias_warning",
+                         refusal[0] ? refusal : "refused");
+}
+
+static bool join_opt_str(const struct json_value *in, const char *key,
+                         const char **out)
+{
+    const struct json_value *v = in ? json_get(in, key) : NULL;
+    if (!v) {
+        *out = "";
+        return true;
+    }
+    const char *s = v->type == JSON_STR ? json_get_str(v) : NULL;
+    if (!s)
+        return false;
+    *out = s;
+    return true;
+}
+
 static bool invite_join(struct boot_svc_ctx *svc, const struct json_value *params,
                         struct json_value *out)
 {
     const struct json_value *in = invite_input(params);
     const char *text = in ? json_get_str(json_get(in, "token")) : NULL;
-    const struct json_value *label_value = in ? json_get(in, "label") : NULL;
-    const char *label = label_value ? json_get_str(label_value) : "";
-    if ((label_value && label_value->type != JSON_STR) ||
-        !label || !label_valid(label, strlen(label)))
+    const char *label = "";
+    if (!join_opt_str(in, "label", &label) || !label_valid(label, strlen(label)))
         return invite_refuse(out, "INVALID_LABEL", "Use up to 64 printable ASCII characters for the label.");
+    const char *name = "";
+    if (!join_opt_str(in, "name", &name))
+        return invite_refuse(out, "INVALID_NAME", "name must be a string MagicDNS label.");
     if (atomic_flag_test_and_set_explicit(&join_busy, memory_order_acquire))
         return invite_refuse(out, "JOIN_BUSY", "A pairing join is already in progress.");
     struct invite_token token = {0};
-    if (token_decode(text, &token))
-        join_run(svc, &token, label, out);
-    else
+    if (token_decode(text, &token)) {
+        if (join_run(svc, &token, label, out))
+            join_apply_alias(out, name);
+    } else {
         invite_refuse(out, "INVALID_TOKEN", "Supply a complete z23pair1 invite token.");
+    }
     memory_cleanse(token.secret, sizeof(token.secret));
     atomic_flag_clear_explicit(&join_busy, memory_order_release);
     return true;
@@ -723,7 +757,7 @@ bool rpc_mesh_pairing_join(const struct json_value *params, bool help,
                            struct json_value *out)
 {
     if (help) {
-        json_set_str(out, "mesh_pairing_join {token: invite, label: optional device label}");
+        json_set_str(out, "mesh_pairing_join {token: invite, label: optional device label, name: optional MagicDNS alias}");
         return true;
     }
     return invite_join(boot_active_svc(), params, out);

@@ -878,11 +878,12 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.pair.join", "ops.mesh.pair", "pair.join",
     "Join a machine using its invite",
-    "Redeems a single-use invite over a pinned Noise connection and saves "
-    "a status-read pairing on both machines.",
-    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,join,noise",
+    "Redeems a single-use invite over a pinned Noise connection, saves "
+    "a status-read pairing on both machines, and optionally assigns a local "
+    "MagicDNS alias (--name).",
+    ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,join,noise,name,alias",
     "zcl.ops_mesh_pair_join.input.v1", "zcl.mesh.pairing.join.v1",
-    "token,label", "", "z23 pair join --token <token>",
+    "token,label,name", "", "z23 pair join --token <token> --name laptop",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,

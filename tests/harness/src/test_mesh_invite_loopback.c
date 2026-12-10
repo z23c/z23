@@ -9,6 +9,8 @@
 #include "config/boot_mesh_drop.h"
 #include "config/boot_mesh_status.h"
 #include "config/mesh_stream.h"
+#include "config/mesh_vpn.h"
+#include "config/runtime.h"
 #include "crypto/sha256.h"
 #include "json/json.h"
 #include "models/mesh_pairing.h"
@@ -224,13 +226,23 @@ static void *call_join(void *opaque)
     return NULL;
 }
 
-static bool mil_run_join(struct invite_machine *issuer, struct invite_machine *joiner,
-                     zcl_socket_t listener, struct p2p_node **inbound,
-                     const char *token, struct json_value *reply)
+static bool mil_run_join_named(struct invite_machine *issuer,
+                               struct invite_machine *joiner,
+                               zcl_socket_t listener,
+                               struct p2p_node **inbound, const char *token,
+                               const char *name, struct json_value *reply)
 {
     struct invite_call call = {.joiner = joiner, .reply = reply};
     json_init(&call.params);
-    one_param(&call.params, "token", token);
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    json_push_kv_str(&input, "token", token);
+    if (name)
+        json_push_kv_str(&input, "name", name);
+    json_set_array(&call.params);
+    json_push_back(&call.params, &input);
+    json_free(&input);
     pthread_t thread;
     bool started = pthread_create(&thread, NULL, call_join, &call) == 0;
     bool ok = started;
@@ -244,6 +256,14 @@ static bool mil_run_join(struct invite_machine *issuer, struct invite_machine *j
         pthread_join(thread, NULL);
     json_free(&call.params);
     return ok && call.ok;
+}
+
+static bool mil_run_join(struct invite_machine *issuer, struct invite_machine *joiner,
+                     zcl_socket_t listener, struct p2p_node **inbound,
+                     const char *token, struct json_value *reply)
+{
+    return mil_run_join_named(issuer, joiner, listener, inbound, token, NULL,
+                              reply);
 }
 
 #define DROP_TEST_BYTES (2u * 65520u + 17u)
@@ -827,6 +847,72 @@ _test_next:
     return failures;
 }
 
+static int mesh_invite_join_auto_name_check(void)
+{
+    int failures = 0;
+    struct invite_machine *issuer = calloc(1, sizeof(*issuer));
+    struct invite_machine *joiner = calloc(1, sizeof(*joiner));
+    zcl_socket_t listener = ZCL_INVALID_SOCKET;
+    struct p2p_node *inbound = NULL;
+    struct json_value params, issued, reply;
+    json_init(&params);
+    json_init(&issued);
+    json_init(&reply);
+
+    TEST("machine invite: join --name assigns MagicDNS alias atomically") {
+        ASSERT(issuer && joiner);
+        ASSERT(machine_open(issuer, "name-issuer"));
+        ASSERT(machine_open(joiner, "name-joiner"));
+        app_runtime_set_current(&joiner->svc.runtime);
+        mesh_vpn_wire(&joiner->svc);
+
+        struct json_value bad_in;
+        json_init(&bad_in);
+        json_set_object(&bad_in);
+        json_push_kv_str(&bad_in, "token", "z23pair1:bad");
+        json_push_kv_int(&bad_in, "name", 42);
+        json_set_array(&params);
+        json_push_back(&params, &bad_in);
+        json_free(&bad_in);
+        ASSERT(boot_mesh_invite_test_rpc(&joiner->svc, true, &params, &reply));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "INVALID_NAME");
+
+        char endpoint[64];
+        ASSERT(listen_loopback(&listener, endpoint, 0));
+        ASSERT(mil_issue_grant(issuer, endpoint, NULL, false, &issued));
+        const char *token = json_get_str(json_get(&issued, "invite_token"));
+        ASSERT(token && token[0]);
+
+        ASSERT(mil_run_join_named(issuer, joiner, listener, &inbound, token,
+                                  "alpha.z23", &reply));
+        ASSERT(json_get_bool(json_get(&reply, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&reply, "alias")), "alpha");
+        struct mesh_overlay_table loaded;
+        ASSERT(mesh_vpn_load_overlay_table(&loaded));
+        bool ambiguous = false;
+        const struct mesh_overlay_entry *hit =
+            mesh_overlay_resolve(&loaded, "alpha.z23", &ambiguous);
+        ASSERT(hit != NULL && !ambiguous);
+        ASSERT_STR_EQ(hit->alias, "alpha");
+        PASS();
+    } _test_next:;
+
+    mesh_vpn_shutdown();
+    app_runtime_set_current(NULL);
+    inbound = NULL;
+    close_socket(&listener);
+    if (issuer && issuer->conn_open)
+        machine_close(issuer);
+    if (joiner && joiner->conn_open)
+        machine_close(joiner);
+    free(issuer);
+    free(joiner);
+    json_free(&params);
+    json_free(&issued);
+    json_free(&reply);
+    return failures;
+}
+
 static int mesh_invite_refusal_check(void)
 {
     int failures = mesh_invite_refusal_tampered();
@@ -834,6 +920,7 @@ static int mesh_invite_refusal_check(void)
     failures += mesh_invite_refusal_issue_gates();
     failures += mesh_invite_allow_compile_check();
     failures += mesh_invite_refusal_onion();
+    failures += mesh_invite_join_auto_name_check();
     return failures;
 }
 
