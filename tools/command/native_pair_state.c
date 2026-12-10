@@ -8,12 +8,23 @@
 #include "platform/clock.h"
 #include "base/hex.h"
 #include "util/log_macros.h"
-#include <dirent.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include "platform/directory_compat.h"
+#include "platform/directory_transaction.h"
+#include "platform/path_compat.h"
+#include "platform/positioned_file.h"
+#include "platform/windows_path.h"
+#define PAIR_SEPARATOR "\\"
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
+#define PAIR_SEPARATOR "/"
+#endif
 
 #define PAIR_TAG "native.pair_state"
 #define PAIR_ROUTE_TEXT_MAX 4096
@@ -26,12 +37,97 @@ bool pair_name_ok(const char *text)
     return true;
 }
 
+#if defined(_WIN32)
+static bool pair_windows_path_byte(const unsigned char *p)
+{
+    return *p >= 0x20 && *p != 0x7f &&
+           !(*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) &&
+           !strchr(":*?\"<>|", *p);
+}
+
+bool pair_windows_path_ok(const char *text, size_t limit)
+{
+    if (!text || !platform_path_drive_absolute(text) || strlen(text) >= limit ||
+        !zcl_windows_path_utf8_valid(text)) return false;
+    for (const char *p = text + 3; *p; ++p) {
+        if (!pair_windows_path_byte((const unsigned char *)p)) return false;
+        if (!platform_path_separator(p[1]) && p[1]) continue;
+        /* Win32 can normalize trailing dots and spaces, including dot components. */
+        if (*p == '.' || *p == ' ') return false;
+    }
+    return true;
+}
+
+static bool pair_path_ok_platform(const char *text)
+{
+    return pair_windows_path_ok(text, PAIR_PATH_MAX - 64);
+}
+
+static const char *pair_windows_separator(const char *path)
+{
+    return platform_path_separator(path[strlen(path) - 1]) ? "" : PAIR_SEPARATOR;
+}
+
+static bool pair_default_state_dir_platform(char out[PAIR_PATH_MAX])
+{
+    wchar_t wide[PAIR_PATH_MAX];
+    DWORD length = GetEnvironmentVariableW(L"ZCL_STATE_ROOT", wide, PAIR_PATH_MAX);
+    if (!length) length = GetEnvironmentVariableW(L"LOCALAPPDATA", wide, PAIR_PATH_MAX);
+    char base[PAIR_PATH_MAX];
+    if (!length || length >= PAIR_PATH_MAX ||
+        !platform_windows_copy_utf8(wide, base, sizeof(base)) || !pair_path_ok(base)) return false;
+    int n = snprintf(out, PAIR_PATH_MAX, "%s%sz23-tunnel", base, pair_windows_separator(base));
+    if (n > 0 && n < PAIR_PATH_MAX && pair_path_ok(out)) return true;
+    out[0] = '\0';
+    return false;
+}
+
+bool pair_windows_open_regular(struct platform_positioned_file *file, const char *path)
+{
+    if (!pair_windows_path_ok(path, PAIR_PATH_MAX)) return false;
+    char root[] = {path[0], ':', '\\', '\0'}, relative[PAIR_PATH_MAX];
+    size_t n = 0;
+    for (const char *p = path + 3; *p; ++p) {
+        if (!platform_path_separator(*p)) relative[n++] = *p;
+        else if (n && relative[n - 1] != '/') relative[n++] = '/';
+    }
+    relative[n] = '\0';
+    /* The drive root is the only absolute open; each remaining component is
+     * opened without following reparse points, relative to its parent handle. */
+    return platform_positioned_file_open_beneath(file, root, relative);
+}
+
+static bool pair_windows_list(const char *dir, struct platform_directory_list *list)
+{
+    char canonical[PAIR_PATH_MAX];
+    return pair_path_ok(dir) && platform_directory_canonical_real(dir, canonical, sizeof(canonical)) &&
+           platform_directory_list_real_sorted(canonical, list);
+}
+
+static bool pair_windows_input_read(const char *path, char text[PAIR_ROUTE_TEXT_MAX], size_t *length)
+{
+    struct platform_positioned_file file;
+    struct platform_positioned_file_snapshot before, after;
+    platform_positioned_file_init(&file);
+    bool ok = pair_windows_open_regular(&file, path) && platform_positioned_file_is_current_user_only(&file) &&
+              platform_positioned_file_snapshot(&file, &before) && before.size > 0 && before.size < PAIR_ROUTE_TEXT_MAX &&
+              platform_positioned_file_read(&file, text, (size_t)before.size, 0) == (int64_t)before.size &&
+              platform_positioned_file_snapshot(&file, &after) && platform_positioned_file_snapshot_equal(&before, &after) &&
+              !memchr(text, '\0', (size_t)before.size);
+    platform_positioned_file_close(&file);
+    if (ok) {
+        *length = (size_t)before.size;
+        text[*length] = '\0';
+    }
+    return ok;
+}
+#else
 static bool pair_path_byte(char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("/._-", c) != NULL;
 }
 
-bool pair_path_ok(const char *text)
+static bool pair_path_ok_platform(const char *text)
 {
     if (!text || text[0] != '/' || strlen(text) >= PAIR_PATH_MAX - 64) return false;
     for (const char *p = text; *p; ++p)
@@ -39,14 +135,26 @@ bool pair_path_ok(const char *text)
     return true;
 }
 
-bool pair_default_state_dir(char out[PAIR_PATH_MAX])
+static bool pair_default_state_dir_platform(char out[PAIR_PATH_MAX])
 {
-    if (!out) return false;
     const char *home = getenv("HOME");
     int n = home ? snprintf(out, PAIR_PATH_MAX, "%s/.local/state/z23-tunnel", home) : -1;
     if (n >= 0 && (size_t)n < PAIR_PATH_MAX && pair_path_ok(out)) return true;
     out[0] = '\0';
     return false;
+}
+#endif
+
+bool pair_path_ok(const char *text)
+{
+    return pair_path_ok_platform(text);
+}
+
+bool pair_default_state_dir(char out[PAIR_PATH_MAX])
+{
+    if (!out) return false;
+    out[0] = '\0';
+    return pair_default_state_dir_platform(out);
 }
 
 uint64_t pair_now(void)
@@ -69,6 +177,16 @@ static bool pair_epoch_name(const char *name, const char *prefix, uint32_t *epoc
 
 uint32_t pair_dir_max(const char *dir, const char *prefix)
 {
+#if defined(_WIN32)
+    struct platform_directory_list list;
+    if (!pair_windows_list(dir, &list)) return 0;
+    uint32_t best = 0;
+    for (size_t i = 0; i < list.count; ++i) {
+        uint32_t epoch;
+        if (pair_epoch_name(list.entries[i].name, prefix, &epoch) && epoch > best) best = epoch;
+    }
+    platform_directory_list_free(&list);
+#else
     DIR *handle = opendir(dir);
     if (!handle) return 0;
     uint32_t best = 0;
@@ -77,6 +195,7 @@ uint32_t pair_dir_max(const char *dir, const char *prefix)
         if (pair_epoch_name(entry->d_name, prefix, &epoch) && epoch > best) best = epoch;
     }
     closedir(handle);
+#endif
     return best;
 }
 
@@ -86,8 +205,47 @@ static int pair_epoch_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+#if defined(_WIN32)
+static bool pair_windows_have_route(const char *state, const char *name)
+{
+    char path[PAIR_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s%s%s\\client.json", state, pair_windows_separator(state), name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    bool ok = pair_windows_open_regular(&file, path);
+    platform_positioned_file_close(&file);
+    return ok;
+}
+
+/* Keep the highest epochs when the caller's bounded list fills up. */
+static void pair_windows_add_epoch(uint32_t *epochs, size_t *count, size_t cap, uint32_t epoch)
+{
+    if (*count < cap) {
+        epochs[(*count)++] = epoch;
+        return;
+    }
+    size_t oldest = 0;
+    for (size_t i = 1; i < cap; ++i)
+        if (epochs[i] < epochs[oldest]) oldest = i;
+    if (epoch > epochs[oldest]) epochs[oldest] = epoch;
+}
+#endif
+
 size_t pair_epoch_list(const char *state, const char *peer, uint32_t *epochs, size_t cap)
 {
+#if defined(_WIN32)
+    struct platform_directory_list list;
+    if (!epochs || !cap || !pair_name_ok(peer) || !pair_windows_list(state, &list)) return 0;
+    size_t count = 0;
+    for (size_t i = 0; i < list.count; ++i) {
+        const char *name = list.entries[i].name;
+        uint32_t epoch;
+        if (pair_epoch_name(name, peer, &epoch) && pair_windows_have_route(state, name))
+            pair_windows_add_epoch(epochs, &count, cap, epoch);
+    }
+    platform_directory_list_free(&list);
+#else
     DIR *handle = opendir(state);
     if (!handle) return 0;
     size_t count = 0;
@@ -99,6 +257,7 @@ size_t pair_epoch_list(const char *state, const char *peer, uint32_t *epochs, si
         if (access(path, F_OK) == 0) epochs[count++] = epoch;
     }
     closedir(handle);
+#endif
     qsort(epochs, count, sizeof(epochs[0]), pair_epoch_cmp);
     return count;
 }
@@ -130,6 +289,15 @@ static bool pair_route_client(const char *route, const char *peer, uint32_t epoc
     return pair_name_ok(client);
 }
 
+#if defined(_WIN32)
+static bool pair_windows_same_path(const char *a, const char *b)
+{
+    for (; *a && *b; ++a, ++b)
+        if (*a != *b && !(platform_path_separator(*a) && platform_path_separator(*b))) return false;
+    return *a == *b;
+}
+#endif
+
 static bool pair_route_fields(const struct json_value *route, const char *peer, struct pair_epoch *out)
 {
     int64_t target, port;
@@ -141,8 +309,13 @@ static bool pair_route_fields(const struct json_value *route, const char *peer, 
         !pair_hex_field(route, "peer_key", out->peer_key) || !pair_hex_field(route, "expected_root", out->cfg_root) ||
         !pair_int_field(route, "target_port", UINT16_MAX, &target) || !pair_int_field(route, "route_port", UINT16_MAX, &port) ||
         !pair_route_client(id, peer, out->epoch, out->client)) return false;
+#if defined(_WIN32)
+    int n = snprintf(want, sizeof(want), "%s\\profile", out->dir);
+    if (n < 0 || (size_t)n >= sizeof(out->profile) || !pair_windows_same_path(directory, want)) return false;
+#else
     snprintf(want, sizeof(want), "%s/profile", out->dir);
     if (strcmp(directory, want)) return false;
+#endif
     memcpy(out->route_id, id, strlen(id) + 1);
     memcpy(out->route_address, address, strlen(address) + 1);
     memcpy(out->profile, directory, strlen(directory) + 1);
@@ -189,27 +362,61 @@ static bool pair_grant_read(struct pair_epoch *out, uint64_t now, bool fingerpri
     return true;
 }
 
-static bool pair_epoch_load_with(const char *state, const char *peer, uint32_t epoch, struct pair_epoch *out,
-                                bool fingerprint)
+static bool pair_epoch_read(const char *path, const char *peer, struct pair_epoch *out, bool fingerprint)
 {
-    char path[PAIR_PATH_MAX + 32], text[PAIR_ROUTE_TEXT_MAX];
+    char text[PAIR_ROUTE_TEXT_MAX];
     size_t length = 0;
     struct json_value route = {0};
-    memset(out, 0, sizeof(*out));
-    out->epoch = epoch;
-    if (snprintf(out->dir, sizeof(out->dir), "%s/%s-e%u", state, peer, (unsigned)epoch) >= (int)sizeof(out->dir) ||
-        snprintf(path, sizeof(path), "%s/client.json", out->dir) >= (int)sizeof(path)) return false;
-    if (!zcl_native_device_host_input_file_read(path, text, sizeof(text), &length)) {
-        LOG_WARN(PAIR_TAG, "epoch %u: route file unreadable or not an owner-only regular file", (unsigned)epoch);
+#if defined(_WIN32)
+    bool read_ok = pair_windows_input_read(path, text, &length);
+#else
+    bool read_ok = zcl_native_device_host_input_file_read(path, text, sizeof(text), &length);
+#endif
+    if (!read_ok) {
+        LOG_WARN(PAIR_TAG, "epoch %u: route file unreadable or not an owner-only regular file", (unsigned)out->epoch);
         return false;
     }
     bool ok = json_read(&route, text, length) && route.type == JSON_OBJ && pair_route_fields(&route, peer, out);
     json_free(&route);
     if (!ok) {
-        LOG_WARN(PAIR_TAG, "epoch %u: route file is not a valid client route for this peer", (unsigned)epoch);
+        LOG_WARN(PAIR_TAG, "epoch %u: route file is not a valid client route for this peer", (unsigned)out->epoch);
         return false;
     }
     return pair_grant_read(out, pair_now(), fingerprint);
+}
+
+static bool pair_epoch_load_with(const char *state, const char *peer, uint32_t epoch, struct pair_epoch *out,
+                                bool fingerprint)
+{
+    char path[PAIR_PATH_MAX + 32];
+    memset(out, 0, sizeof(*out));
+    out->epoch = epoch;
+#if defined(_WIN32)
+    if (!pair_path_ok(state) || !pair_name_ok(peer)) return false;
+    int dir_n = snprintf(out->dir, sizeof(out->dir), "%s%s%s-e%u", state,
+                         pair_windows_separator(state), peer, (unsigned)epoch);
+    if (dir_n < 0 || (size_t)dir_n >= sizeof(out->dir)) return false;
+    char lock[PAIR_PATH_MAX + 32];
+    int n = snprintf(lock, sizeof(lock), "%s\\profile\\authority.lock", out->dir);
+    if (n < 0 || (size_t)n >= sizeof(lock)) return false;
+    int path_n = snprintf(path, sizeof(path), "%s\\client.json", out->dir);
+    if (path_n < 0 || (size_t)path_n >= sizeof(path)) return false;
+    struct platform_directory_path_pin pin = {0};
+    /* The route must name this exact profile. Pin its authority lock too,
+     * so the directory cannot become empty while we read the route and grant.
+     * The grant reader checks the handle it opens for the grant itself. */
+    if (!platform_directory_path_pin_observe_file(lock, &pin)) {
+        LOG_WARN(PAIR_TAG, "epoch %u: unable to pin the profile directory chain", (unsigned)epoch);
+        return false;
+    }
+    bool ok = pair_epoch_read(path, peer, out, fingerprint);
+    platform_directory_path_pin_close(&pin);
+    return ok;
+#else
+    if (snprintf(out->dir, sizeof(out->dir), "%s/%s-e%u", state, peer, (unsigned)epoch) >= (int)sizeof(out->dir) ||
+        snprintf(path, sizeof(path), "%s/client.json", out->dir) >= (int)sizeof(path)) return false;
+    return pair_epoch_read(path, peer, out, fingerprint);
+#endif
 }
 
 bool pair_epoch_load(const char *state, const char *peer, uint32_t epoch, struct pair_epoch *out)
@@ -243,7 +450,7 @@ bool pair_active_route_find(const char *state_dir, const char *peer,
         if (!pair_epoch_load_meta(state_dir, peer, epochs[--count], &ep) ||
             pair_epoch_state(&ep, now) != PAIR_ACTIVE) continue;
         char path[PAIR_PATH_MAX];
-        int n = snprintf(path, sizeof(path), "%s/client.json", ep.dir);
+        int n = snprintf(path, sizeof(path), "%s" PAIR_SEPARATOR "client.json", ep.dir);
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
 
         out->epoch = ep.epoch;

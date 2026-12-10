@@ -49,6 +49,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	file_stream \
 	file_service_transport \
 	fleet_fanout_plan \
+	pair_state_epoch \
 	format_attribute \
 	glob_match \
 	gui_backend_contract \
@@ -1243,6 +1244,40 @@ ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_FLAGS := \
 # Included production source must invalidate the standalone fixture too.
 ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_LIBDEPS := tools/command/native_fleet_bundle.c
 ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_LIBS := -Wl,--gc-sections -ladvapi32
+ZCL_WINDOWS_ACCEPTANCE_pair_state_epoch_SOURCES := \
+	platform/modules/platform/tests/pair_state_epoch_windows_acceptance.c \
+	tools/command/native_pair_state.c \
+	tools/command/native_dev_fleet_job_tunnel.c \
+	tools/command/native_device_psk_command.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC) \
+	engine/services/src/device_identity.c \
+	engine/models/src/device_pairing.c \
+	engine/models/src/device_profile.c \
+	contexts/commons/packages/zutf8/src/zutf8.c \
+	platform/modules/json/src/json.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/result.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/directory_path_pin.c \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/rng.c \
+	platform/modules/platform/src/temp_directory.c
+# Discard unrelated command entry points from the standalone requester link.
+ZCL_WINDOWS_ACCEPTANCE_pair_state_epoch_FLAGS := \
+	-Itools -Icontexts/commons/packages/zutf8/include -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_pair_state_epoch_LIBS := \
+	-Wl,--gc-sections -ladvapi32 -lpsapi -lshell32 -lbcrypt \
+	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_private_file_SOURCES := \
 	platform/modules/platform/tests/private_file_windows_acceptance.c \
 	platform/modules/platform/src/private_file.c \

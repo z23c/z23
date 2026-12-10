@@ -44,6 +44,12 @@ struct pair_active_route {
 bool pair_name_ok(const char *text);
 bool pair_path_ok(const char *text);
 bool pair_default_state_dir(char out[PAIR_PATH_MAX]);
+#if defined(_WIN32)
+struct platform_positioned_file;
+bool pair_windows_path_ok(const char *path, size_t limit);
+/* Open a regular file beneath a DOS drive root, rejecting every reparse component. */
+bool pair_windows_open_regular(struct platform_positioned_file *file, const char *path);
+#endif
 /* Reads public route and grant facts for the newest active listed epoch. */
 bool pair_active_route_find(const char *state_dir, const char *peer,
                             uint64_t now, struct pair_active_route *out);

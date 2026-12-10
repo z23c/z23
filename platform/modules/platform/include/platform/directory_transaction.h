@@ -77,6 +77,11 @@ bool platform_directory_path_pin_parent(const char *canonical_parent,
 /* Borrow the validated parent; only the pin owns and closes the handle. */
 struct platform_directory_transaction platform_directory_path_pin_borrow_parent(
     const struct platform_directory_path_pin *pin);
+/* Hold each real directory from the drive root through an existing regular
+ * file, without delete sharing. This also keeps every directory nonempty.
+ * Initialize pin to zero and close it after the last observation. */
+bool platform_directory_path_pin_observe_file(const char *path,
+                                              struct platform_directory_path_pin *pin);
 enum platform_directory_result platform_directory_path_pin_child(
     struct platform_directory_path_pin *pin, const char *leaf, bool create,
     struct platform_directory_transaction *child);

@@ -3,6 +3,7 @@
  * startup consumers which later reopen files by path. */
 #include "directory_path_pin_internal.h"
 #if defined(_WIN32)
+#include "platform/path_compat.h"
 #include "platform/windows_path.h"
 #include "private_acl_internal.h"
 #include "base/safe_alloc.h"
@@ -66,9 +67,24 @@ static bool path_component_add(struct path_pin_state *s, const wchar_t *path,
     BY_HANDLE_FILE_INFORMATION info;
     bool ok = GetFileInformationByHandle(h, &info) &&
               (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-              !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-              path_acl_safe(h, user, parent) &&
-              (!parent || path_name_matches(h, path));
+              !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    if (ok && user)
+        ok = path_acl_safe(h, user, parent) &&
+             (!parent || path_name_matches(h, path));
+    if (ok) s->components[s->count++] = h;
+    else CloseHandle(h);
+    return ok;
+}
+
+static bool path_pin_file_add(struct path_pin_state *s, const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(h, &info) &&
+              !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
     if (ok) s->components[s->count++] = h;
     else CloseHandle(h);
     return ok;
@@ -92,7 +108,9 @@ static bool path_pin_walk(struct path_pin_state *s, wchar_t *path, PSID user)
     for (wchar_t *end = path + 7; ; ) {
         wchar_t saved = *end;
         *end = 0;
-        bool ok = path_component_add(s, path, user, !saved);
+        bool ok = !saved && !user
+            ? path_pin_file_add(s, path)
+            : path_component_add(s, path, user, !saved);
         *end = saved;
         if (!ok || !saved) return ok;
         wchar_t *start = end + (saved == L'\\');
@@ -113,14 +131,42 @@ static bool path_pin_prepare(const char *canonical_parent, wchar_t path[32768])
     return true;
 }
 
+static struct path_pin_state *path_pin_alloc(const wchar_t *path)
+{
+    size_t n = 2;
+    for (const wchar_t *p = path + 7; *p; ++p) if (*p == L'\\') ++n;
+    return zcl_calloc(1, sizeof(struct path_pin_state) + n * sizeof(HANDLE), "directory_path_pin");
+}
+
+static bool path_pin_observe_prepare(const char *input, wchar_t path[32768])
+{
+    if (!input || !platform_path_drive_absolute(input)) return false;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input, -1, path, 32768);
+    if (n <= 0) return false;
+    for (wchar_t *p = path; *p; ++p)
+        if (*p == L'/') *p = L'\\';
+    return !platform_windows_dot_component(path + 3) &&
+           platform_windows_prefix_extended(path, (DWORD)(n - 1));
+}
+
+bool platform_directory_path_pin_observe_file(const char *input, struct platform_directory_path_pin *pin)
+{
+    wchar_t path[32768];
+    if (!pin || pin->state || !path_pin_observe_prepare(input, path)) return false;
+    struct path_pin_state *s = path_pin_alloc(path);
+    if (!s) return false;
+    pin->state = s;
+    bool ok = path_pin_walk(s, path, NULL);
+    if (!ok) platform_directory_path_pin_close(pin);
+    return ok;
+}
+
 bool platform_directory_path_pin_parent(const char *canonical_parent,
                                         struct platform_directory_path_pin *pin)
 {
     wchar_t path[32768];
     if (!pin || pin->state || !path_pin_prepare(canonical_parent, path)) return false;
-    size_t n = 2;
-    for (const wchar_t *p = path + 7; *p; ++p) if (*p == L'\\') ++n;
-    struct path_pin_state *s = zcl_calloc(1, sizeof(*s) + n * sizeof(HANDLE), "directory_path_pin");
+    struct path_pin_state *s = path_pin_alloc(path);
     if (!s) return false;
     pin->state = s;
     size_t bytes = (wcslen(path) + 1u) * sizeof(*path);

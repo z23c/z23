@@ -15,7 +15,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "platform/path_compat.h"
+#include "platform/positioned_file.h"
+#else
 #include <sys/stat.h>
+#endif
 
 #if defined(ZCL_TESTING)
 static zcl_fleet_job_test_tunnel_route fj_route_hook;
@@ -34,27 +39,61 @@ enum { FJ_TUNNEL_EXEC_BYTES = 2000 };
  * fleet.vitals.table consults when it marks a machine no_route. */
 bool zcl_fleet_job_tunnel_route(const char *peer, char *route_file, size_t cap)
 {
+#if defined(_WIN32)
+    /* The follow-on Windows transport slice must enable both the job
+     * adapter CLI and mesh terminal hub connect before routing jobs here. */
+    (void)peer;
+    (void)route_file;
+    (void)cap;
+    return false;
+#else
 #if defined(ZCL_TESTING)
     if (fj_route_hook) return fj_route_hook(peer, route_file, cap);
 #endif
-#if !defined(_WIN32)
     char state[PAIR_PATH_MAX];
     struct pair_active_route active;
     if (!pair_default_state_dir(state) || !pair_active_route_find(state, peer, pair_now(), &active))
         return false;
     return strlen(active.route_file) < cap &&
            snprintf(route_file, cap, "%s", active.route_file) >= 0;
-#else
-    /* The device-host tunnel stack is POSIX-only; refuse rather than guess. */
-    (void)peer; (void)route_file; (void)cap;
-    return false;
 #endif
 }
+
+#if defined(_WIN32)
+static const char *fjt_windows_last_separator(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    return !slash || (backslash && backslash > slash) ? backslash : slash;
+}
+
+static bool fjt_windows_sibling(const char *path, const char *leaf, char *out, size_t cap)
+{
+    /* The shared validator refuses dot components before we derive a sibling. */
+    if (!out || !cap || !pair_windows_path_ok(path, PAIR_PATH_MAX))
+        return false;
+    const char *separator = fjt_windows_last_separator(path);
+    if (!separator[1]) return false;
+    /* Also refuse a drive root spelled with redundant separators. */
+    const char *parent = separator;
+    while (parent > path + 2 && platform_path_separator(parent[-1])) --parent;
+    if (parent == path + 2) return false;
+    int n = snprintf(out, cap, "%.*s\\%s", (int)(separator - path), path, leaf);
+    if (n < 0 || (size_t)n >= cap) return false;
+    for (char *p = out; *p; ++p)
+        if (*p == '/') *p = '\\';
+    return true;
+}
+#endif
 
 /* The product binary beside this one carries `ops mesh terminal connect`. */
 bool zcl_fleet_job_tunnel_carrier(char *out, size_t cap)
 {
     char self[1024];
+#if defined(_WIN32)
+    if (!os_proc_exe_path(self, sizeof self) || !pair_path_ok(self)) return false;
+    return fjt_windows_sibling(self, "z23.exe", out, cap) && pair_path_ok(out);
+#else
     const char *slash;
     size_t dir;
     int n;
@@ -64,12 +103,16 @@ bool zcl_fleet_job_tunnel_carrier(char *out, size_t cap)
     dir = (size_t)(slash - self);
     n = snprintf(out, cap, "%.*s/z23", (int)dir, self);
     return n > 0 && (size_t)n < cap && out[0] == '/';
+#endif
 }
 
 /* The operator copies the peer's terminal hub key beside its route file;
  * the far `mesh terminal serve` holds the other copy of the same key. */
 bool zcl_fleet_job_tunnel_key(const char *route_file, char *key, size_t cap)
 {
+#if defined(_WIN32)
+    return fjt_windows_sibling(route_file, "terminal.key", key, cap);
+#else
     const char *slash;
     size_t dir;
     int n;
@@ -79,10 +122,14 @@ bool zcl_fleet_job_tunnel_key(const char *route_file, char *key, size_t cap)
     dir = (size_t)(slash - route_file);
     n = snprintf(key, cap, "%.*s/terminal.key", (int)dir, route_file);
     return n > 0 && (size_t)n < cap;
+#endif
 }
 
 bool zcl_fleet_job_tunnel_job_key(const char *route_file, char *key, size_t cap)
 {
+#if defined(_WIN32)
+    return fjt_windows_sibling(route_file, "job.key", key, cap);
+#else
     const char *slash;
     size_t dir;
     int n;
@@ -92,12 +139,21 @@ bool zcl_fleet_job_tunnel_job_key(const char *route_file, char *key, size_t cap)
     dir = (size_t)(slash - route_file);
     n = snprintf(key, cap, "%.*s/job.key", (int)dir, route_file);
     return n > 0 && (size_t)n < cap;
+#endif
 }
 
 bool zcl_fleet_job_tunnel_key_available(const char *key)
 {
+#if defined(_WIN32)
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    bool ok = pair_windows_open_regular(&file, key);
+    platform_positioned_file_close(&file);
+    return ok;
+#else
     struct stat st;
     return key && *key && stat(key, &st) == 0 && S_ISREG(st.st_mode);
+#endif
 }
 
 /* Append raw text to a bounded buffer; a cut write is a refusal. */
@@ -109,15 +165,26 @@ static bool fjt_append(char *out, size_t cap, size_t *len, const char *text)
     return true;
 }
 
-/* Append one JSON word. Every argument the caller passes is already
- * validated (fj_path/fj_token/fj_head shapes), so no escaping is needed. */
+/* Append one validated JSON word. Windows paths may contain backslashes. */
 static bool fjt_arg(char *out, size_t cap, size_t *len, bool *first, const char *arg)
 {
+#if defined(_WIN32)
+    if (!*first && !fjt_append(out, cap, len, ",")) return false;
+    struct json_value word = {0};
+    json_set_str(&word, arg);
+    size_t n = json_get_str(&word) ? json_write(&word, out + *len, cap - *len) : 0;
+    json_free(&word);
+    if (!n || n >= cap - *len) return false;
+    *len += n;
+    *first = false;
+    return true;
+#else
     char word[1128];
     int n = snprintf(word, sizeof word, "%s\"%s\"", *first ? "" : ",", arg);
     if (n < 0 || (size_t)n >= sizeof word) return false;
     *first = false;
     return fjt_append(out, cap, len, word);
+#endif
 }
 
 /* The wait flags: --job_id and --timeout_s, as the ssh dispatch sends them. */
