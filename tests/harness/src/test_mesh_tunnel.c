@@ -34,6 +34,8 @@
 #include "platform/time_compat.h"
 #include "rpc/server.h"
 #include "json/json.h"
+#include "config/mesh_relay.h"
+#include "../../../engine/composition/src/mesh_tunnel_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -709,6 +711,228 @@ _test_next:
     tunnel_drop(&tunnel_noise_tcp[0]);
     tunnel_drop(&tunnel_noise_tcp[1]);
     mesh_stream_test_reset();
+    return failures;
+}
+
+enum {
+    TUNNEL_RELAY_TEST_CHUNK = 4096,
+    TUNNEL_RELAY_TEST_BYTES = 12 * TUNNEL_RELAY_TEST_CHUNK,
+};
+
+struct tunnel_relay_test {
+    struct mesh_term_fixture fixture;
+    struct net_manager net;
+    struct msg_processor processor;
+    struct boot_svc_ctx service;
+    struct db_service database;
+    struct app_runtime_context runtime;
+    struct p2p_node *peer;
+    struct send_segment *queue;
+    bool bound;
+};
+
+static bool tunnel_relay_test_init(struct tunnel_relay_test *t, const char *dir)
+{
+    struct mesh_term_fixture *f = &t->fixture;
+    if (!mesh_term_fixture_open(f, dir))
+        return false;
+    uint64_t caps = MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL;
+    if (!mesh_term_pair_row(f, &f->term_peer, caps, TUNNEL_TEST_PAIRED_AT,
+                           TUNNEL_TEST_EXPIRES) ||
+        !mesh_term_pair_row(f, &f->status_peer, caps, TUNNEL_TEST_PAIRED_AT,
+                           TUNNEL_TEST_EXPIRES))
+        return false;
+    const struct net_address addr = {0};
+    t->peer = p2p_node_create(&t->net, ZCL_INVALID_SOCKET, &addr, "tunnel-relay", true);
+    if (!t->peer)
+        return false;
+    t->peer->transport = f->res_term;
+    t->peer->state = PEER_HANDSHAKE_COMPLETE;
+    t->queue = tunnel_sentinel(t->peer);
+    if (!t->queue)
+        return false;
+    t->net.nodes = &t->peer;
+    t->net.num_nodes = 1;
+    t->processor.net_mgr = &t->net;
+    t->processor.params = chain_params_get();
+    t->service.msg_processor = &t->processor;
+    t->service.datadir = dir;
+    t->database.node_db = &f->ndb;
+    t->database.started = true;
+    t->runtime.db_service = &t->database;
+    app_runtime_set_current(&t->runtime);
+    mesh_stream_test_bind(&t->service);
+    mesh_stream_test_reset();
+    mesh_tunnel_test_bind(&t->service);
+    mesh_relay_test_bind(&t->service);
+    mesh_relay_test_reset();
+    mesh_relay_test_set_local_pubkey(f->resp_noise_pub);
+    t->bound = true;
+    return t->processor.params != NULL;
+}
+
+static void tunnel_relay_test_cleanup(struct tunnel_relay_test *t)
+{
+    if (t->bound) {
+        mesh_tunnel_relay_shutdown();
+        mesh_relay_test_bind(NULL);
+        mesh_stream_test_reset();
+        mesh_stream_test_bind(NULL);
+        mesh_tunnel_test_reset();
+        mesh_tunnel_test_bind(NULL);
+        app_runtime_set_current(NULL);
+    }
+    tunnel_test_node_drop(t->peer, t->queue);
+    free(t->queue);
+    mesh_term_fixture_close(&t->fixture);
+}
+
+static bool tunnel_relay_test_frame(struct tunnel_relay_test *t, uint64_t id,
+                                   bool open, const uint8_t *data, size_t len)
+{
+    uint8_t frame[TUNNEL_TEST_WIRE_MAX];
+    size_t n = open ? mesh_stream_test_open_frame(
+        id, MESH_RELAY_WINDOW, MESH_RELAY_SERVICE_NAME, data, len, frame, sizeof(frame))
+        : mesh_stream_test_data_frame(id, data, len, frame, sizeof(frame));
+    return n != 0 && mesh_stream_frame(&t->processor, t->peer, frame, n, NULL);
+}
+
+static bool tunnel_relay_test_echo(platform_socket_t sock, uint8_t *echo,
+                                  const uint8_t *expected, size_t len)
+{
+    if (!tunnel_read_exact(sock, (char *)echo, len) || memcmp(echo, expected, len))
+        return false;
+    size_t sent = 0;
+    while (sent < len) {
+        if (platform_socket_wait_writable(sock, TUNNEL_TEST_IO_WAIT_MS) <= 0)
+            return false;
+        int n = platform_socket_send_nonblocking(sock, echo + sent, len - sent);
+        if (n <= 0)
+            return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool tunnel_relay_test_returned(struct tunnel_relay_test *t,
+                                      const uint8_t *expected)
+{
+    const size_t data_offset = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
+    size_t total = 0;
+    for (unsigned tick = 0; tick < 12; ++tick) {
+        mesh_stream_test_pump_tick();
+        for (;;) {
+            uint8_t frame[TUNNEL_TEST_WIRE_MAX];
+            uint8_t kind = 0;
+            bool more;
+            size_t n = tunnel_take(t->peer, t->queue, t->fixture.term_peer.ini,
+                                   frame, sizeof(frame), &more);
+            if (!more)
+                break;
+            if (!mesh_stream_test_read_header(frame, n, &kind, NULL))
+                return false;
+            if (kind != MESH_STREAM_KIND_DATA)
+                continue;
+            if (n < data_offset || n - data_offset > TUNNEL_RELAY_TEST_BYTES - total ||
+                memcmp(frame + data_offset, expected + total, n - data_offset))
+                return false;
+            total += n - data_offset;
+        }
+    }
+    return total == TUNNEL_RELAY_TEST_BYTES;
+}
+
+static int tunnel_relay_readiness_case(void)
+{
+    int failures = 0;
+    struct tunnel_relay_test t = {0};
+    zcl_mutex_init(&t.net.cs_nodes);
+    zcl_mutex_init(&t.net.cs_last_node_id);
+    platform_socket_t listener = PLATFORM_SOCKET_INVALID;
+    platform_socket_t served = PLATFORM_SOCKET_INVALID;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_tunnel", "relay_readiness");
+    TEST("mesh tunnel relay worker echoes multiple chunks without supervisor steps") {
+        ASSERT(tunnel_relay_test_init(&t, dir));
+        uint16_t port = 0;
+        listener = tunnel_listen_local(&port, 0);
+        ASSERT(listener != PLATFORM_SOCKET_INVALID);
+        struct mesh_term_peer *origin = &t.fixture.status_peer;
+        ASSERT_EQ(mesh_tunnel_allow(origin->pairing.pairing_id, port, "relay echo"),
+                  MESH_TUNNEL_OK);
+        mesh_tunnel_relay_wire(&t.service);
+        uint8_t deliver[MESH_RELAY_OPEN_LEN];
+        ASSERT_EQ(mesh_relay_encode_deliver(origin->noise_pub, deliver), MESH_RELAY_OK);
+        ASSERT(tunnel_relay_test_frame(&t, 0, true, deliver, sizeof(deliver)));
+        uint8_t header[8];
+        tunnel_open_payload(port, header);
+        ASSERT(tunnel_relay_test_frame(&t, 0, false, header, sizeof(header)));
+        served = tunnel_accept_local(listener);
+        ASSERT(served != PLATFORM_SOCKET_INVALID);
+
+        uint8_t expected[TUNNEL_RELAY_TEST_BYTES];
+        uint8_t echo[TUNNEL_RELAY_TEST_CHUNK];
+        for (size_t i = 0; i < sizeof(expected); i++)
+            expected[i] = (uint8_t)(i ^ (i >> 8));
+        for (size_t off = 0; off < sizeof(expected); off += sizeof(echo)) {
+            ASSERT(tunnel_relay_test_frame(&t, 0, false, expected + off, sizeof(echo)));
+            ASSERT(tunnel_relay_test_echo(served, echo, expected + off, sizeof(echo)));
+        }
+
+        /* The worker queues all echoed bytes before retiring the acceptor.
+         * Observe its socket EOF before advancing the encrypted stream. */
+#if defined(_WIN32)
+        ASSERT_EQ(shutdown(served, SD_SEND), 0);
+#else
+        ASSERT_EQ(shutdown(served, SHUT_WR), 0);
+#endif
+        ASSERT(platform_socket_wait_readable(served, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(served, echo, sizeof(echo)), 0);
+        ASSERT(tunnel_relay_test_returned(&t, expected));
+        PASS();
+    }
+_test_next:
+    tunnel_drop(&served);
+    tunnel_drop(&listener);
+    tunnel_relay_test_cleanup(&t);
+    zcl_mutex_destroy(&t.net.cs_last_node_id);
+    zcl_mutex_destroy(&t.net.cs_nodes);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int tunnel_relay_idle_shutdown_case(void)
+{
+    extern bool mesh_tunnel_relay_test_stopped(void);
+    extern bool mesh_tunnel_relay_test_wait_for_poll(void);
+    int failures = 0;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    TEST("mesh tunnel relay idle shutdown releases the worker and refuses both opens") {
+        ASSERT(platform_socket_pair(pair));
+        mesh_tunnel_relay_wire(NULL);
+        ASSERT(mesh_tunnel_relay_test_wait_for_poll());
+        mesh_tunnel_relay_shutdown();
+        ASSERT(mesh_tunnel_relay_test_stopped());
+
+        const uint8_t peer[32] = {1};
+        uint8_t header[8];
+        uint64_t stream_id = 1;
+        tunnel_open_payload(12345, header);
+        ASSERT_EQ(mesh_tunnel_relay_open(peer, header, sizeof(header), pair[1],
+                                         NULL, 0, 0, &stream_id),
+                  MESH_STREAM_REFUSED_UNAVAILABLE);
+        ASSERT_EQ(stream_id, (uint64_t)0);
+        const uint8_t byte = 23;
+        ASSERT_EQ(platform_socket_send(pair[0], &byte, 1), 1);
+        uint8_t received = 0;
+        ASSERT(tunnel_read_exact(pair[1], (char *)&received, 1));
+        ASSERT_EQ(received, byte);
+        PASS();
+    }
+_test_next:
+    mesh_tunnel_relay_shutdown();
+    tunnel_drop(&pair[0]);
+    tunnel_drop(&pair[1]);
     return failures;
 }
 
@@ -1902,6 +2126,8 @@ int test_mesh_tunnel(void)
 {
     extern int mesh_tunnel_schema_cases(void);
     int failures = tunnel_allow_text_cases() + mesh_tunnel_schema_cases();
+    failures += tunnel_relay_readiness_case();
+    failures += tunnel_relay_idle_shutdown_case();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_tunnel", "loopback");
     struct mesh_term_fixture f;
