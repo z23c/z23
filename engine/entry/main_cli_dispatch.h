@@ -48,6 +48,7 @@ struct cli_rpc_params {
 };
 
 int cli_profile_config_check(const char *datadir);
+int cli_validate_client_argv(int argc, char **argv);
 /* True when argv carries the research selector's name in another letter case
  * than the one spelling; such an argument is refused on every route. */
 bool cli_selector_misspelled(int argc, char **argv);

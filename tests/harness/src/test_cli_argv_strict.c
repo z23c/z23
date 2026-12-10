@@ -711,6 +711,60 @@ static int cas_test_typo_after_command_word_refuses(void)
     return failures;
 }
 
+static int cas_test_mesh_aliases_and_tunnel_port(void)
+{
+    int failures = 0;
+    TEST("CLI-client argv: `mesh vpn/up/ping --help` resolve via short alias, "
+         "`tunnel allow --port=22` is accepted, leading `--port=22 tunnel allow` "
+         "remains hard-refused") {
+        char home[PATH_MAX];
+        test_fmt_tmpdir(home, sizeof(home), "zcl_cas_mesh_cli", "home");
+        (void)test_ensure_tmproot();
+        cas_mkdir_p(home);
+
+        char *argv_vpn[] = {
+            (char *)CAS_BIN, (char *)"mesh", (char *)"vpn", (char *)"--help",
+            NULL,
+        };
+        char out[8192] = {0};
+        int rc = cas_run(argv_vpn, home, out, sizeof(out));
+        ASSERT_EQ(rc, 0);
+        ASSERT(!cas_contains(out, "UNKNOWN_COMMAND"));
+        ASSERT(cas_contains(out, "ops.mesh.vpn.status"));
+
+        char *argv_ping[] = {
+            (char *)CAS_BIN, (char *)"mesh", (char *)"ping", (char *)"--help",
+            NULL,
+        };
+        memset(out, 0, sizeof(out));
+        rc = cas_run(argv_ping, home, out, sizeof(out));
+        ASSERT_EQ(rc, 0);
+        ASSERT(!cas_contains(out, "UNKNOWN_COMMAND"));
+        ASSERT(cas_contains(out, "ops.mesh.ping"));
+
+        char *argv_allow[] = {
+            (char *)CAS_BIN, (char *)"tunnel", (char *)"allow",
+            (char *)"--port=22", (char *)"--help", NULL,
+        };
+        memset(out, 0, sizeof(out));
+        rc = cas_run(argv_allow, home, out, sizeof(out));
+        ASSERT_EQ(rc, 0);
+        ASSERT(!cas_contains(out, "UNRECOGNIZED_FLAG"));
+        ASSERT(cas_contains(out, "dev.fleet.tunnel.allow"));
+
+        char *argv_lead[] = {
+            (char *)CAS_BIN, (char *)"--port=22", (char *)"tunnel",
+            (char *)"allow", (char *)"--help", NULL,
+        };
+        memset(out, 0, sizeof(out));
+        rc = cas_run(argv_lead, home, out, sizeof(out));
+        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(cas_contains(out, "error=UNRECOGNIZED_FLAG"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int cas_test_bare_status_still_works(void)
 {
     int failures = 0;
@@ -2563,6 +2617,7 @@ int test_cli_argv_strict(void)
     failures += cas_test_double_dash_targets_accepted();
     failures += cas_test_missing_value_refuses();
     failures += cas_test_typo_after_command_word_refuses();
+    failures += cas_test_mesh_aliases_and_tunnel_port();
     failures += cas_test_bare_status_still_works();
     failures += cas_test_native_param_conventions_unaffected();
     failures += cas_test_extended_transaction_catalog_fits();

@@ -99,8 +99,8 @@ bool zcl_native_command_is_root(const char *word)
     static const char *const roots[] = {
         "status", "core", "app", "dev", "ops", "discover", "code", "vault",
         "zcode", "metaverse", "yardsale", "zses", "story", "work", "lab", "plugin", "help",
-        /* Short pairing, shell, private-drop, and paired-fleet aliases in ops.def. */
-        "pair", "machines", "shell", "drop",
+        /* Short pairing, mesh VPN, shell, private-drop, and paired-fleet aliases in ops.def. */
+        "pair", "mesh", "machines", "shell", "drop",
         /* The fleet AI message board and wiki. A root rather than an
          * `ops.*` child for the same reason `general` is: it is what an
          * agent reads BEFORE it starts work and writes when it finishes,

@@ -9,6 +9,7 @@
 #include "util/parse_num.h"
 #include "command/native_command.h"
 #include "config/args.h"
+#include "config/command_catalog.h"
 #include "util/util.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -69,6 +70,82 @@ int cli_profile_config_check(const char *datadir)
         return ZCL_COMMAND_EXIT_INVALID;
     }
     return -1;
+}
+
+static int cli_refuse_malformed_target_flag(const char *arg,
+                                            enum cli_flag_kind kind,
+                                            const char *suggest)
+{
+    const char *why = (kind == CLI_FLAG_DOUBLE_DASH_TYPO)
+        ? "z23 flags use a single dash, not a double dash"
+        : "this flag needs its value joined with '=' (e.g. -rpcport=PORT), "
+          "not a bare flag or a space-separated value";
+    fprintf(stderr,
+           "error=UNRECOGNIZED_FLAG detail=flag '%s' is not recognized in "
+           "CLI-client mode (%s); did you mean %s? try=fix the flag — "
+           "CLI-RPC mode also requires -datadir=DIR (or the ZCL_DATADIR / "
+           "ZCL_RPCPORT env) to target a specific "
+           "node (bare `status` with no flags at all still targets the "
+           "default local node) valid_flags=%s\n",
+           arg, why, suggest, cli_flag_client_whitelist_csv());
+    return ZCL_COMMAND_EXIT_INVALID;
+}
+
+static size_t cli_collect_leading_words(char **argv, int limit,
+                                        const char *words[8])
+{
+    size_t n = 0;
+    for (int i = 1; i < limit; i++) {
+        if (!argv[i] || argv[i][0] == '-') {
+            if (n > 0)
+                break;
+            continue;
+        }
+        if (n < 8)
+            words[n++] = argv[i];
+    }
+    return n;
+}
+
+/* A `--port=<val>` token AFTER a resolved native command whose declared
+ * input_keys explicitly admit "port" (e.g. `z23 tunnel allow --peer=...
+ * --port=22 --why=ssh`) is a command parameter, not a double-dash typo of
+ * the operator-target flag `-port=`. Any `--port=` before the command word
+ * or on a command without a declared `port` input key stays hard-refused. */
+static bool cli_arg_is_declared_command_port(char **argv, int idx)
+{
+    if (idx <= 1 || !argv[idx] || strncmp(argv[idx], "--port=", 7) != 0)
+        return false;
+    const char *words[8];
+    size_t nwords = cli_collect_leading_words(argv, idx, words);
+    if (nwords == 0 || !zcl_native_command_is_root(words[0]))
+        return false;
+    size_t consumed = 0;
+    const struct zcl_command_spec *spec = zcl_command_registry_resolve_words(
+        zcl_command_catalog(), words, nwords, &consumed, NULL, NULL, 0);
+    char canonical[32];
+    return spec && consumed > 0 &&
+           zcl_command_registry_input_key_canonical(spec, "port", canonical,
+                                                    sizeof(canonical));
+}
+
+int cli_validate_client_argv(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        argv[i] = cli_flag_normalize_target(argv[i]);
+        char suggest[24] = {0};
+        enum cli_flag_kind kind = cli_flag_classify(argv[i], suggest,
+                                                     sizeof(suggest));
+        if (kind != CLI_FLAG_OK) {
+            if (kind == CLI_FLAG_DOUBLE_DASH_TYPO &&
+                cli_arg_is_declared_command_port(argv, i))
+                continue;
+            return cli_refuse_malformed_target_flag(argv[i], kind, suggest);
+        }
+        if (cli_flag_value_overflows_path_buffer(argv[i]))
+            return cli_refuse_overlong_datadir(argv[i]);
+    }
+    return -1; /* every token OK; caller continues */
 }
 
 struct cli_port_slot {

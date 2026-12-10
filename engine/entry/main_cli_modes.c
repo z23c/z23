@@ -2421,9 +2421,7 @@ static int cli_run_static_agent_method(const char *method,
     json_free(&params);
     return exit_code;
 }
-/* Forward decl: defined below alongside is_cli_mode (the pair is easiest to
- * read together); cli_main is defined above that point in the file. */
-static int cli_validate_client_argv(int argc, char **argv);
+/* cli_validate_client_argv is declared in main_cli_dispatch.h. */
 
 /* Keep serialization's would-have-written length, so partial parameters
  * never reach the outer body composer or the loopback socket. */
@@ -2774,59 +2772,6 @@ bool is_cli_mode(int argc, char **argv)
          * word instead of guessing "node boot" from one token. */
     }
     return false;
-}
-
-/* Refuse the whole CLI-client invocation for one malformed operator-target
- * flag: print the offending token, the exact single-dash correction, the
- * -datadir= reminder, and the full valid-flag list, then return the
- * standard invalid-invocation exit code. Never returns to let cli_main
- * continue — see cli_validate_client_argv's only call site. */
-static int cli_refuse_malformed_target_flag(const char *arg,
-                                            enum cli_flag_kind kind,
-                                            const char *suggest)
-{
-    const char *why = (kind == CLI_FLAG_DOUBLE_DASH_TYPO)
-        ? "z23 flags use a single dash, not a double dash"
-        : "this flag needs its value joined with '=' (e.g. -rpcport=PORT), "
-          "not a bare flag or a space-separated value";
-    fprintf(stderr,
-           "error=UNRECOGNIZED_FLAG detail=flag '%s' is not recognized in "
-           "CLI-client mode (%s); did you mean %s? try=fix the flag — "
-           "CLI-RPC mode also requires -datadir=DIR (or the ZCL_DATADIR / "
-           "ZCL_RPCPORT env) to target a specific "
-           "node (bare `status` with no flags at all still targets the "
-           "default local node) valid_flags=%s\n",
-           arg, why, suggest, cli_flag_client_whitelist_csv());
-    return ZCL_COMMAND_EXIT_INVALID;
-}
-
-/* SAFETY FOOTGUN: once is_cli_mode() has decided this
- * invocation carries a typed command word, every one of the seven
- * operator-target flags (see config/args.h) must be either correctly
- * formed or absent — never silently mis-routed. Deliberately narrow: only
- * a double-dash typo (`--datadir=`/`--rpcport=` are normalized first) or a
- * bare "-flag" missing its "=value" is refused; every other dash-prefixed
- * token (arbitrary RPC method params, native command conventions like
- * `--input=`, `--next`, `--format=json`, `field=...`) is untouched, since
- * those are legitimate opaque data this client forwards, not operator-target
- * flags. Runs BEFORE any datadir/rpcport resolution (the caller's very first
- * statement) so a malformed flag can never influence which node this call
- * would have targeted — closing the "explicit-looking flags were supplied and
- * silently ignored, so resolution fell back to the default datadir" hazard
- * structurally, not by special-casing the fallback path itself. */
-static int cli_validate_client_argv(int argc, char **argv)
-{
-    for (int i = 1; i < argc; i++) {
-        argv[i] = cli_flag_normalize_target(argv[i]);
-        char suggest[24] = {0};
-        enum cli_flag_kind kind = cli_flag_classify(argv[i], suggest,
-                                                     sizeof(suggest));
-        if (kind != CLI_FLAG_OK)
-            return cli_refuse_malformed_target_flag(argv[i], kind, suggest);
-        if (cli_flag_value_overflows_path_buffer(argv[i]))
-            return cli_refuse_overlong_datadir(argv[i]);
-    }
-    return -1; /* every token OK; caller continues */
 }
 
 /* ── --gen-utxo-snapshot mode ──────────────────────────────────
