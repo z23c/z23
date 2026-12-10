@@ -493,6 +493,169 @@ _test_next:
     mesh_distcc_ipc_stop();
     return failures;
 }
+struct distcc_capture_req {
+    uint8_t flags_sha3[32];
+    uint8_t preproc_sha3[32];
+    uint32_t flags_len;
+    uint32_t preproc_len;
+    bool leaked_path;
+    bool saw_required_substr;
+    const char *forbidden_substr;
+    const char *required_substr;
+    atomic_int hits;
+};
+
+static bool distcc_bytes_contain(const uint8_t *buf, size_t len,
+                                 const char *needle)
+{
+    size_t nlen = needle ? strlen(needle) : 0;
+    if (nlen == 0 || nlen > len)
+        return false;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool distcc_ipc_capture_handler(const struct vcs_dist_wire_req *req,
+                                       uint8_t **resp_wire_out,
+                                       size_t *resp_wire_len_out,
+                                       void *ctx)
+{
+    (void)resp_wire_out;
+    (void)resp_wire_len_out;
+    struct distcc_capture_req *cap = ctx;
+    memcpy(cap->flags_sha3, req->flags_sha3, 32);
+    memcpy(cap->preproc_sha3, req->preproc_sha3, 32);
+    cap->flags_len = req->flags_len;
+    cap->preproc_len = req->preproc_len;
+    if (distcc_bytes_contain(req->flags_bytes, req->flags_len,
+                             cap->forbidden_substr) ||
+        distcc_bytes_contain(req->preproc_bytes, req->preproc_len,
+                             cap->forbidden_substr))
+        cap->leaked_path = true;
+    if (distcc_bytes_contain(req->preproc_bytes, req->preproc_len,
+                             cap->required_substr))
+        cap->saw_required_substr = true;
+    atomic_fetch_add(&cap->hits, 1);
+    return false;
+}
+
+static int distcc_run_zcc_pmap(const char *zcc_bin, const char *cache_dir,
+                               const char *sock_path, const char *wt_dir,
+                               const char *repl, const char *inc_dir,
+                               const char *src_path, const char *out_path)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        char pmap[320];
+        snprintf(pmap, sizeof(pmap), "-ffile-prefix-map=%s=%s", wt_dir, repl);
+        (void)setenv("ZCC_DIR", cache_dir, 1);
+        (void)setenv("ZCL_DISTCC", "1", 1);
+        (void)setenv("ZCL_DISTCC_SOCK", sock_path, 1);
+        (void)unsetenv("ZCC_VERIFIED");
+        (void)unsetenv("ZCC_DISABLE");
+        (void)unsetenv("ZCC_AUDIT");
+        execl(zcc_bin, zcc_bin, "cc", "-std=c23", "-O2", "-g1",
+              "-I", inc_dir, pmap, "-c", src_path, "-o", out_path, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool distcc_write_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    size_t len = strlen(text);
+    bool ok = fwrite(text, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+static int distcc_test_zcc_cross_lane_normalize(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc zcc: -ffile-prefix-map normalizes wire flags/preproc across worktrees, preserves sibling dirs and supports growing replacements") {
+        const char *zcc_bin = "build/bin/zcc";
+        ASSERT(access(zcc_bin, X_OK) == 0);
+        char dir[96], wt_a[128], wt_b[128], wt_sib[140], sock[128];
+        char src_a[150], src_b[150], sib_h[160], c1[150], c2[150], c3[150];
+        char o1[150], o2[150], o3[150];
+        test_make_tmpdir(dir, sizeof(dir), "distcc", "norm");
+        snprintf(wt_a, sizeof(wt_a), "%s/lane_alpha", dir);
+        snprintf(wt_b, sizeof(wt_b), "%s/lane_bravo_longer", dir);
+        snprintf(wt_sib, sizeof(wt_sib), "%s/lane_alpha_sibling", dir);
+        ASSERT(mkdir(wt_a, 0700) == 0 && mkdir(wt_b, 0700) == 0 &&
+               mkdir(wt_sib, 0700) == 0);
+        snprintf(sock, sizeof(sock), "%s/distcc.sock", dir);
+        snprintf(src_a, sizeof(src_a), "%s/u.c", wt_a);
+        snprintf(src_b, sizeof(src_b), "%s/u.c", wt_b);
+        snprintf(sib_h, sizeof(sib_h), "%s/sib.h", wt_sib);
+        snprintf(c1, sizeof(c1), "%s/c1", dir);
+        snprintf(c2, sizeof(c2), "%s/c2", dir);
+        snprintf(c3, sizeof(c3), "%s/c3", dir);
+        snprintf(o1, sizeof(o1), "%s/u1.o", dir);
+        snprintf(o2, sizeof(o2), "%s/u2.o", dir);
+        snprintf(o3, sizeof(o3), "%s/u3.o", dir);
+        ASSERT(distcc_write_text(sib_h, "#define DISTCC_SIB_VAL 42\n"));
+        const char *tu = "#include \"sib.h\"\nint distcc_norm_fn(void) { return DISTCC_SIB_VAL; }\n";
+        ASSERT(distcc_write_text(src_a, tu) && distcc_write_text(src_b, tu));
+
+        char forbid_a[140], forbid_b[140];
+        snprintf(forbid_a, sizeof(forbid_a), "%s/", wt_a);
+        snprintf(forbid_b, sizeof(forbid_b), "%s/", wt_b);
+        struct distcc_capture_req cap_a = {
+            .forbidden_substr = forbid_a, .required_substr = sib_h
+        };
+        struct distcc_capture_req cap_b = {
+            .forbidden_substr = forbid_b, .required_substr = sib_h
+        };
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_capture_handler, &cap_a));
+        ASSERT_EQ(distcc_run_zcc_pmap(zcc_bin, c1, sock, wt_a, "/zclassic23",
+                                      wt_sib, src_a, o1), 0);
+        mesh_distcc_ipc_stop();
+        ASSERT_EQ(atomic_load(&cap_a.hits), 1);
+
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_capture_handler, &cap_b));
+        ASSERT_EQ(distcc_run_zcc_pmap(zcc_bin, c2, sock, wt_b, "/zclassic23",
+                                      wt_sib, src_b, o2), 0);
+        mesh_distcc_ipc_stop();
+        ASSERT_EQ(atomic_load(&cap_b.hits), 1);
+
+        ASSERT(!cap_a.leaked_path && !cap_b.leaked_path);
+        ASSERT(cap_a.saw_required_substr && cap_b.saw_required_substr);
+        ASSERT_EQ(cap_a.flags_len, cap_b.flags_len);
+        ASSERT_EQ(cap_a.preproc_len, cap_b.preproc_len);
+        ASSERT(memcmp(cap_a.flags_sha3, cap_b.flags_sha3, 32) == 0);
+        ASSERT(memcmp(cap_a.preproc_sha3, cap_b.preproc_sha3, 32) == 0);
+
+        /* Growing replacement (<repl> longer than <old>) must also normalize cleanly. */
+        const char *long_repl = "/zclassic23_canonical_long_prefix_exceeding_tmp_worktree_path";
+        struct distcc_capture_req cap_g = {
+            .forbidden_substr = forbid_a, .required_substr = long_repl
+        };
+        ASSERT(mesh_distcc_ipc_start(sock, distcc_ipc_capture_handler, &cap_g));
+        ASSERT_EQ(distcc_run_zcc_pmap(zcc_bin, c3, sock, wt_a, long_repl,
+                                      wt_sib, src_a, o3), 0);
+        mesh_distcc_ipc_stop();
+        ASSERT_EQ(atomic_load(&cap_g.hits), 1);
+        ASSERT(!cap_g.leaked_path && cap_g.saw_required_substr);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_stop();
+    return failures;
+}
+
 static bool distcc_ipc_big_resp_handler(const struct vcs_dist_wire_req *req,
                                         uint8_t **resp_wire_out,
                                         size_t *resp_wire_len_out, void *ctx)
@@ -585,6 +748,7 @@ int test_mesh_distcc(void)
 #if !defined(_WIN32)
     failures += distcc_test_zcc_verified_guard();
     failures += distcc_test_zcc_auto_sock();
+    failures += distcc_test_zcc_cross_lane_normalize();
     failures += distcc_test_local_io_budget_and_stop();
 #endif
     failures += mesh_distcc_test_service_cases();

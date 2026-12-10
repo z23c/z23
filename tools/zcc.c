@@ -6346,8 +6346,80 @@ static bool zcc_distcc_append_flag(const char *a, char *out, size_t cap,
     return true;
 }
 
-static bool zcc_distcc_collect_flags(const struct plan *pl, char *out,
-                                     size_t cap, size_t *len_out)
+static bool zcc_distcc_pmap_segment_ok(const char *s, size_t len)
+{
+    if (len == 0)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '"' || s[i] == '\\' || s[i] == '\n' || s[i] == '\r')
+            return false;
+    }
+    return true;
+}
+
+static bool zcc_distcc_parse_prefix_map_arg(const char *val,
+                                            const char **old_out,
+                                            size_t *old_len_out,
+                                            const char **repl_out,
+                                            size_t *repl_len_out)
+{
+    const char *eq = strchr(val, '=');
+    if (!eq || strchr(eq + 1, '=') != NULL)
+        return false;
+    size_t olen = (size_t)(eq - val);
+    const char *repl = eq + 1;
+    size_t rlen = strlen(repl);
+    if (olen <= 1u || val[0] != '/' || val[olen - 1u] == '/' ||
+        rlen == 0u || repl[rlen - 1u] == '/' ||
+        !zcc_distcc_pmap_segment_ok(val, olen) ||
+        !zcc_distcc_pmap_segment_ok(repl, rlen))
+        return false;
+    if (olen == rlen && memcmp(val, repl, olen) == 0)
+        return false;
+    *old_out = val;
+    *old_len_out = olen;
+    *repl_out = repl;
+    *repl_len_out = rlen;
+    return true;
+}
+
+/* Extract a single unambiguous -ffile-prefix-map=<old>=<repl> rule so distcc
+ * can normalize preprocessor linemarkers and canonicalize the wire flag across
+ * distinct worktrees/machines without leaking host directory paths. */
+static bool zcc_distcc_extract_prefix_map(const struct plan *pl,
+                                          const char **old_out,
+                                          size_t *old_len_out,
+                                          const char **repl_out,
+                                          size_t *repl_len_out)
+{
+    const char *found = NULL;
+    for (int i = 1; i < pl->argc; i++) {
+        if (i == pl->out_idx || i == pl->src[0])
+            continue;
+        const char *a = pl->argv[i];
+        int skip = zcc_distcc_flag_skip(a);
+        if (skip > 0) {
+            i += (skip == 2) ? 1 : 0;
+            continue;
+        }
+        if (strncmp(a, "-fdebug-prefix-map=", 19) == 0 ||
+            strncmp(a, "-fmacro-prefix-map=", 19) == 0)
+            return false;
+        if (strncmp(a, "-ffile-prefix-map=", 18) != 0)
+            continue;
+        if (found != NULL)
+            return false;
+        found = a + 18;
+    }
+    if (!found)
+        return false;
+    return zcc_distcc_parse_prefix_map_arg(found, old_out, old_len_out,
+                                           repl_out, repl_len_out);
+}
+
+static bool zcc_distcc_collect_flags(const struct plan *pl,
+                                     const char *canon_pmap,
+                                     char *out, size_t cap, size_t *len_out)
 {
     if (!zcc_distcc_plan_ok(pl))
         return false;
@@ -6367,13 +6439,75 @@ static bool zcc_distcc_collect_flags(const struct plan *pl, char *out,
             i += (skip == 2) ? 1 : 0;
             continue;
         }
-        if (!zcc_distcc_append_flag(a, out, cap, &len, &count))
+        const char *emit = (canon_pmap && strncmp(a, "-ffile-prefix-map=", 18) == 0)
+                               ? canon_pmap
+                               : a;
+        if (!zcc_distcc_append_flag(emit, out, cap, &len, &count))
             return false;
     }
     if (!have_c)
         return false;
     out[len] = '\0';
     *len_out = len;
+    return true;
+}
+
+static bool zcc_distcc_linemarker_match(const unsigned char *line,
+                                        size_t line_len,
+                                        const char *old, size_t old_len,
+                                        size_t *path_off_out)
+{
+    if (line_len < 4u || line[0] != '#' || line[1] != ' ')
+        return false;
+    size_t pos = 2u;
+    while (pos < line_len && line[pos] >= '0' && line[pos] <= '9')
+        pos++;
+    if (pos == 2u || pos + 2u >= line_len ||
+        old_len >= line_len - pos - 2u ||
+        line[pos] != ' ' || line[pos + 1u] != '"')
+        return false;
+    size_t poff = pos + 2u;
+    if (memcmp(line + poff, old, old_len) != 0)
+        return false;
+    unsigned char boundary = line[poff + old_len];
+    if (boundary != '/' && boundary != '"')
+        return false;
+    *path_off_out = poff;
+    return true;
+}
+
+static bool zcc_distcc_normalize_preproc(struct buf *pp,
+                                         const char *old, size_t old_len,
+                                         const char *repl, size_t repl_len)
+{
+    struct buf norm = { 0 };
+    if (!buf_reserve(&norm, pp->len)) {
+        buf_free(&norm);
+        return false;
+    }
+    size_t off = 0;
+    while (off < pp->len) {
+        const unsigned char *line = pp->p + off;
+        const unsigned char *nl = memchr(line, '\n', pp->len - off);
+        size_t line_len = nl ? (size_t)(nl - line) + 1u : (pp->len - off);
+        size_t poff = 0;
+        bool ok;
+        if (zcc_distcc_linemarker_match(line, line_len, old, old_len, &poff)) {
+            ok = buf_add(&norm, line, poff) &&
+                 buf_add(&norm, repl, repl_len) &&
+                 buf_add(&norm, line + poff + old_len,
+                         line_len - poff - old_len);
+        } else {
+            ok = buf_add(&norm, line, line_len);
+        }
+        if (!ok || norm.len > ZCC_DISTCC_MAX_PREPROC) {
+            buf_free(&norm);
+            return false;
+        }
+        off += line_len;
+    }
+    buf_free(pp);
+    *pp = norm;
     return true;
 }
 
@@ -6564,6 +6698,47 @@ static const char *zcc_distcc_resolve_sock(char *buf, size_t cap)
            ? buf : NULL;
 }
 
+struct zcc_distcc_pmap {
+    const char *old;
+    size_t old_len;
+    const char *repl;
+    size_t repl_len;
+    char canon[256];
+    const char *canon_arg;
+};
+
+static bool zcc_distcc_prepare_inputs(const struct cache *c,
+                                      const struct plan *pl,
+                                      char *flags, size_t flags_cap,
+                                      size_t *flags_len_out,
+                                      struct buf *preproc_out)
+{
+    struct zcc_distcc_pmap pm = { 0 };
+    if (zcc_distcc_extract_prefix_map(pl, &pm.old, &pm.old_len,
+                                      &pm.repl, &pm.repl_len)) {
+        int cn = snprintf(pm.canon, sizeof(pm.canon),
+                          "-ffile-prefix-map=%.*s=%.*s",
+                          (int)pm.repl_len, pm.repl,
+                          (int)pm.repl_len, pm.repl);
+        if (cn > 0 && (size_t)cn < sizeof(pm.canon))
+            pm.canon_arg = pm.canon;
+    }
+    if (!zcc_distcc_collect_flags(pl, pm.canon_arg, flags, flags_cap,
+                                  flags_len_out))
+        return false;
+    if (!zcc_distcc_preprocess(c, pl, preproc_out)) {
+        buf_free(preproc_out);
+        return false;
+    }
+    if (pm.canon_arg &&
+        !zcc_distcc_normalize_preproc(preproc_out, pm.old, pm.old_len,
+                                      pm.repl, pm.repl_len)) {
+        buf_free(preproc_out);
+        return false;
+    }
+    return true;
+}
+
 static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
                                    const char *errfile)
 {
@@ -6580,13 +6755,10 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
         return false;
     char flags[ZCC_DISTCC_MAX_FLAGS];
     size_t flags_len = 0;
-    if (!zcc_distcc_collect_flags(pl, flags, sizeof(flags), &flags_len))
-        return false;
     struct buf preproc = { 0 };
-    if (!zcc_distcc_preprocess(c, pl, &preproc)) {
-        buf_free(&preproc);
+    if (!zcc_distcc_prepare_inputs(c, pl, flags, sizeof(flags),
+                                   &flags_len, &preproc))
         return false;
-    }
     struct buf obj = { 0 }, err = { 0 };
     uint64_t elapsed_ms = 0;
     bool ok = zcc_distcc_rpc(sock, flags, flags_len, &preproc,
