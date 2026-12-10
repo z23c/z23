@@ -199,8 +199,9 @@ static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_
         set_err(e, ZW_ERR_SEARCHING, 0, "no node found");
         return ZW_ERR_SEARCHING;
     }
+    enum zw_profile want_profile = r->opt->profile == ZW_PROFILE_ZCLASSICD ? ZW_PROFILE_ZCLASSICD : ZW_PROFILE_Z23;
     if (r->send_flow && (!r->opt->rpcport || !r->opt->datadir[0] ||
-                         !zw_endpoint_matches(&r->ep, r->opt->profile, r->opt->rpcport, r->opt->datadir))) {
+                         !zw_endpoint_matches(&r->ep, want_profile, r->opt->rpcport, r->opt->datadir))) {
         zw_endpoint_wipe(&r->ep);
         r->ep.valid = false;
         atomic_store(&r->phase, ZW_PHASE_IDLE);

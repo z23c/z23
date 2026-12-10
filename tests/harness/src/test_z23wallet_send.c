@@ -1924,6 +1924,49 @@ static void page_failed_keeps_form(void)
     page_down(&p);
 }
 
+static void sv_release2_send(void)
+{
+    struct gui_window *w = headless();
+    struct node n;
+    memset(&n, 0, sizeof(n));
+    snprintf(n.dir, sizeof(n.dir), TMP "/dd_release2_send");
+    const char *sc = TMP "/sc_release2_send";
+    mkdirs(n.dir);
+    mkdirs(sc);
+    zw_mock_write_cookie(n.dir, COOKIE);
+    write_file(sc, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":1299,\"headers\":1299}");
+    write_file(sc, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
+    write_file(sc, "z_sendmany.json", "{\"state\":\"committed\",\"txid\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\",\"replayed\":false}");
+    n.mock = zw_mock_start(sc, n.dir, &n.port);
+    if (!w || !n.mock) {
+        CHECK("release2 send mock up", false);
+        if (n.mock) zw_mock_stop(n.mock);
+        if (w) gui_window_close(w);
+        return;
+    }
+    snprintf(n.opt.datadir, sizeof(n.opt.datadir), "%s", n.dir);
+    n.opt.rpcport = n.port;
+    n.opt.profile = ZW_PROFILE_RELEASE2;
+    zw_model_init(&n.m, ZW_PROFILE_RELEASE2);
+    n.m.profile = ZW_PROFILE_Z23;
+    n.m.port = n.port;
+    struct zw_send_plan plan;
+    char keyed[2048], plain[2048];
+    plan1(&plan, T1, Z0, "0.999999", NULL);
+    plan.fee = 100;
+    zw_send_params_for(&plan, TESTKEY, true, keyed, sizeof(keyed));
+    zw_send_params_for(&plan, NULL, true, plain, sizeof(plain));
+    struct zw_sender *s = zw_sender_start(w, &n.opt, &n.m, keyed, plain);
+    struct zw_send_status st = { .phase = ZW_SP_SUBMITTING };
+    bool done = run_to_end(s, &st, 5000);
+    zw_sender_free(s);
+    CHECK("release2 send runner commits keyed z_sendmany on ironwood-rel2",
+          done && st.phase == ZW_SP_SENT && zw_txid_ok(st.txid) &&
+          zw_mock_calls(n.mock, "z_sendmany") == 1 && zw_mock_calls(n.mock, "getblockhash") >= 1);
+    node_down(&n);
+    gui_window_close(w);
+}
+
 static void page_release2_read_only(void)
 {
     struct page p;
@@ -2575,6 +2618,7 @@ int test_z23wallet_send(void)
     page_activity_reply();
     page_review_handover();
     page_release2_read_only();
+    sv_release2_send();
     page_payment_uri();
     sv_page_states();
     home_shield_draft();
