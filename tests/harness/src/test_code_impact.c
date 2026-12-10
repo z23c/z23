@@ -3038,7 +3038,7 @@ static int test_code_guide_capabilities(void)
         ASSERT(strcmp(json_get_str(json_get(c0, "path")),
                       "platform/modules/platform/src/host_admit.c") == 0);
         ASSERT(strcmp(json_get_str(json_get(c0, "caps")),
-                      "CAP_CLOCK|CAP_PRIVILEGE") == 0);
+                      "CAP_CLOCK|CAP_PRIVILEGE|CAP_PROCESS") == 0);
         ASSERT(strcmp(json_get_str(json_get(c0, "source")),
                       "platform/modules/platform/src/host_admit.c.capabilities.def") == 0);
         ASSERT(json_get_int(json_get(c0, "line")) > 0);
