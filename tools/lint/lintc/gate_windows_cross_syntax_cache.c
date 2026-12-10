@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utime.h>
 #include "lintc.h"
@@ -665,10 +667,45 @@ int wcs_cache_store(const char *src, int rc, const char *log)
     return 0;
 }
 
+static int cache_wait_compiler(pid_t pid)
+{
+    int status;
+    pid_t got;
+    do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+    if (got != pid) return 127;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 127;
+}
+
+/* The compiler's stdout and stderr share one file offset, as they do with
+ * wcs_run_capture. Spawn directly from the sweep worker for each TU. */
+static int cache_spawn_compiler(const char *log, char *const argv[])
+{
+    extern char **environ;
+    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return 126;
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err) {
+        close(fd);
+        return 127;
+    }
+    err = posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO);
+    pid_t pid;
+    if (!err) err = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fd);
+    /* Retain execvp's fallback for executable scripts without shebangs. */
+    if (err == ENOEXEC) return wcs_run_capture(log, log, argv);
+    return err ? 127 : cache_wait_compiler(pid);
+}
+
 int wcs_cache_compile(const char *log, const char *rcf, const char *cc,
                       char *const cargv[], const char *src)
 {
-    int rc = wcs_run_capture(log, log, cargv);
+    int rc = cache_spawn_compiler(log, cargv);
     (void)cc;
     FILE *f = fopen(rcf, "w");
     if (f) { fprintf(f, "%d\n", rc); fclose(f); }

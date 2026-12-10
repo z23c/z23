@@ -6,6 +6,9 @@
  * pass that replays hits into the gate's own artifact paths, and the worker
  * compile that stores each miss. Fail-safe, never fail-open.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -15,9 +18,10 @@
 #include <stdarg.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -557,76 +561,101 @@ static int cp_compile_core(struct cp_ctx *c, const char *src)
     return 0;
 }
 
-/* A worker process: never returns, never flushes the parent's buffers. */
-static void cp_child_compile(struct cp_ctx *c, const char *src)
+/* Keep one worker per slot. Claiming a TU at a time balances the cost of
+ * different sources without forking or polling in the parent for each TU. */
+static void cp_child_compile(struct cp_ctx *c, _Atomic int *next)
 {
-    _exit(cp_compile_core(c, src));
-}
-
-static void cp_pool_abort(pid_t *pids, int count)
-{
-    for (int i = 0; i < count; i++) if (pids[i] > 0) {
-        int st; pid_t got;
-        do { got = waitpid(pids[i], &st, 0); } while (got < 0 && errno == EINTR);
+    for (;;) {
+        int i = atomic_fetch_add_explicit(next, 1, memory_order_relaxed);
+        if (i >= c->nmiss)
+            _exit(0);
+        int rc = cp_compile_core(c, c->miss[i]);
+        if (rc)
+            _exit(rc);
     }
 }
 
-static int cp_pool_collect(pid_t *pids, int count, int *running,
+static pid_t cp_pool_wait(pid_t pid, int *status,
+                          pid_t (*wait_child)(pid_t, int *, int))
+{
+    pid_t got;
+    do { got = wait_child(pid, status, 0); } while (got < 0 && errno == EINTR);
+    return got;
+}
+
+static int cp_pool_collect(const pid_t *pids, int count,
                            pid_t (*wait_child)(pid_t, int *, int))
 {
-    int finished = 0;
-    for (int i = 0; i < count; i++) if (pids[i] > 0) {
-        int st = 0; pid_t got;
-        do { got = wait_child(pids[i], &st, WNOHANG); } while (got < 0 && errno == EINTR);
-        if (got < 0) {
-            int error = errno;
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        int st = 0;
+        pid_t got = cp_pool_wait(pids[i], &st, wait_child);
+        if (got != pids[i]) {
+            int error = got < 0 ? errno : EIO;
             fprintf(stderr, "%s: worker wait failed: %s\n", k_cpc_gate, strerror(error));
-            if (error == ECHILD) pids[i] = 0;
-            return -1;
-        }
-        if (got > 0 && got != pids[i]) { fprintf(stderr, "%s: unexpected worker identity\n", k_cpc_gate); return -1; }
-        if (got == pids[i]) {
-            pids[i] = 0; (*running)--; finished++;
-            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-                fprintf(stderr, "%s: compiler worker failed\n", k_cpc_gate); return -1;
-            }
+            if (error != ECHILD)
+                (void)cp_pool_wait(pids[i], &st, waitpid);
+            rc = 2;
+        } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "%s: compiler worker failed\n", k_cpc_gate);
+            rc = 2;
         }
     }
-    return finished;
+    return rc;
 }
 
-static bool cp_pool_fill(struct cp_ctx *c, pid_t *pids, int slots,
-                         int *next, int *running, pid_t (*spawn)(void))
+static int cp_pool_start(struct cp_ctx *c, pid_t *pids, int slots,
+                         _Atomic int *next, pid_t (*spawn)(void))
 {
-    while (*next < c->nmiss && *running < c->jobs) {
+    for (int i = 0; i < slots; i++) {
         pid_t pid = spawn();
-        if (pid == 0) cp_child_compile(c, c->miss[*next]);
+        if (pid == 0) cp_child_compile(c, next);
         if (pid < 0) {
             fprintf(stderr, "%s: compiler worker fork failed: %s\n", k_cpc_gate, strerror(errno));
-            return false;
+            atomic_store_explicit(next, c->nmiss, memory_order_relaxed);
+            return i;
         }
-        int slot = 0;
-        while (slot < slots && pids[slot]) slot++;
-        pids[slot] = pid; (*next)++; (*running)++;
+        pids[i] = pid;
     }
-    return true;
+    return slots;
+}
+
+static _Atomic int *cp_pool_index(void)
+{
+    _Atomic int *next = mmap(NULL, sizeof *next, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (next == MAP_FAILED) {
+        fprintf(stderr, "%s: cannot map shared work index: %s\n", k_cpc_gate, strerror(errno));
+        return NULL;
+    }
+    atomic_init(next, 0);
+    if (atomic_is_lock_free(next))
+        return next;
+    fprintf(stderr, "%s: shared work index is not lock-free\n", k_cpc_gate);
+    (void)munmap(next, sizeof *next);
+    return NULL;
 }
 
 int cp_compile_misses_with(struct cp_ctx *c, pid_t (*spawn)(void), pid_t (*wait_child)(pid_t, int *, int))
 {
     if (!c || c->jobs <= 0 || c->nmiss < 0 || c->nmiss > CP_MAXSRC) return 2;
+    if (!c->nmiss) return 0;
     int slots = c->jobs < c->nmiss ? c->jobs : c->nmiss;
-    pid_t *pids = zcl_calloc((size_t)slots + 1, sizeof(*pids), "clang_portability_pool");
+    pid_t *pids = zcl_calloc((size_t)slots, sizeof(*pids), "clang_portability_pool");
     if (!pids) { fprintf(stderr, "%s: cannot allocate compiler worker slots\n", k_cpc_gate); return 2; }
-    int next = 0, running = 0, rc = 0;
-    while (next < c->nmiss || running) {
-        if (!cp_pool_fill(c, pids, slots, &next, &running, spawn)) { rc = 2; break; }
-        int done = cp_pool_collect(pids, slots, &running, wait_child);
-        if (done < 0) { rc = 2; break; }
-        if (!done && running) (void)poll(NULL, 0, 5);
+    _Atomic int *next = cp_pool_index();
+    if (!next) {
+        free(pids);
+        return 2;
     }
-    if (rc) cp_pool_abort(pids, slots);
-    free(pids); return rc;
+    int started = cp_pool_start(c, pids, slots, next, spawn);
+    int rc = cp_pool_collect(pids, started, wait_child);
+    if (munmap(next, sizeof *next) != 0) {
+        fprintf(stderr, "%s: cannot unmap shared work index: %s\n", k_cpc_gate, strerror(errno));
+        rc = 2;
+    }
+    free(pids);
+    return started == slots ? rc : 2;
 }
 int cp_compile_misses(struct cp_ctx *c) { return cp_compile_misses_with(c, fork, waitpid); }
 
