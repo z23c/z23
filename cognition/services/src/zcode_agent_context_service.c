@@ -165,14 +165,112 @@ static uint8_t *zac_read_inspect_prefix(
     return inspect;
 }
 
+enum zac_lex_mode {
+    ZAC_LEX_CODE = 0,
+    ZAC_LEX_LINE_COMMENT,
+    ZAC_LEX_BLOCK_COMMENT,
+    ZAC_LEX_STR,
+    ZAC_LEX_CHAR,
+};
+
+static size_t zac_lex_in_lit(const uint8_t *buf, size_t len, size_t i,
+                             enum zac_lex_mode *mode)
+{
+    uint8_t c = buf[i];
+    if (c == '\\' && i + 1u < len) return 2u;
+    uint8_t quote = (*mode == ZAC_LEX_STR) ? '"' : '\'';
+    if (c == quote) *mode = ZAC_LEX_CODE;
+    return 1u;
+}
+
+static size_t zac_lex_from_code(uint8_t c, uint8_t next,
+                                enum zac_lex_mode *mode)
+{
+    if (c == '/' && next == '/') { *mode = ZAC_LEX_LINE_COMMENT; return 2u; }
+    if (c == '/' && next == '*') { *mode = ZAC_LEX_BLOCK_COMMENT; return 2u; }
+    if (c == '"') { *mode = ZAC_LEX_STR; return 1u; }
+    if (c == '\'') { *mode = ZAC_LEX_CHAR; return 1u; }
+    return 0u;
+}
+
+static size_t zac_lex_advance(const uint8_t *buf, size_t len, size_t i,
+                              enum zac_lex_mode *mode)
+{
+    uint8_t c = buf[i];
+    uint8_t next = (i + 1u < len) ? buf[i + 1u] : 0;
+    if (*mode == ZAC_LEX_LINE_COMMENT) {
+        if (c == '\n') *mode = ZAC_LEX_CODE;
+        return 1u;
+    }
+    if (*mode == ZAC_LEX_BLOCK_COMMENT) {
+        if (c == '*' && next == '/') { *mode = ZAC_LEX_CODE; return 2u; }
+        return 1u;
+    }
+    if (*mode == ZAC_LEX_STR || *mode == ZAC_LEX_CHAR)
+        return zac_lex_in_lit(buf, len, i, mode);
+    return zac_lex_from_code(c, next, mode);
+}
+
+/* Locate the exclusive byte offset right past the closing line of a C23
+ * definition starting at `start` (ignoring braces inside comments/literals).
+ * Returns false for declarations/prototypes or unclosed definitions. */
+static bool zac_find_def_end(const uint8_t *buf, size_t len, size_t start,
+                             size_t *end_out)
+{
+    *end_out = start;
+    enum zac_lex_mode mode = ZAC_LEX_CODE;
+    uint32_t depth = 0;
+    bool saw_brace = false;
+    for (size_t i = start; i < len;) {
+        size_t skip = zac_lex_advance(buf, len, i, &mode);
+        if (skip > 0u) { i += skip; continue; }
+        uint8_t c = buf[i++];
+        if (c == ';' && !saw_brace) return false;
+        if (c == '{') { depth++; saw_brace = true; continue; }
+        if (c == '}') {
+            if (depth == 0u) return false;
+            if (--depth == 0u && saw_brace) {
+                while (i < len && buf[i] != '\n') i++;
+                if (i < len && buf[i] == '\n') i++;
+                *end_out = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static size_t zac_snap_line_start(const uint8_t *inspect, size_t inspect_len,
+                                  size_t start)
+{
+    if (start == 0u) return 0u;
+    while (start < inspect_len && inspect[start - 1u] != '\n') start++;
+    return start < inspect_len ? start : 0u;
+}
+
 static size_t zac_excerpt_start(const uint8_t *inspect, size_t inspect_len,
-                                uint32_t line, uint64_t file_size, size_t take)
+                                uint32_t line, uint8_t role,
+                                uint64_t file_size, size_t take)
 {
     size_t target = zac_line_offset(inspect, inspect_len, line);
-    size_t start = target > take / 4u ? target - take / 4u : 0;
-    if (start > 0) {
-        while (start < inspect_len && inspect[start - 1u] != '\n') start++;
-        if (start >= inspect_len) start = 0;
+    size_t start = 0;
+    size_t def_end = 0;
+    if (role == ZAC_ROLE_DEF &&
+        zac_find_def_end(inspect, inspect_len, target, &def_end) &&
+        def_end > target) {
+        size_t def_len = def_end - target;
+        if (def_len <= take) {
+            size_t lead = (take - def_len) / 2u;
+            if (lead > take / 4u) lead = take / 4u;
+            start = target > lead ? target - lead : 0u;
+            start = zac_snap_line_start(inspect, inspect_len, start);
+            if (start > target) start = target;
+        } else {
+            start = target;
+        }
+    } else {
+        start = target > take / 4u ? target - take / 4u : 0u;
+        start = zac_snap_line_start(inspect, inspect_len, start);
     }
     if ((uint64_t)start + take > file_size)
         start = (size_t)file_size - take;
@@ -217,7 +315,7 @@ static bool zac_capture_file(
     if (!inspect) { platform_positioned_file_close(&file); return false; }
     size_t take = before.size < cap ? (size_t)before.size : cap;
     size_t start = zac_excerpt_start(inspect, inspect_len, selected->line,
-                                     before.size, take);
+                                     selected->role, before.size, take);
     bool excerpt_stable = zac_read_stable_excerpt(
         &file, &before, entry, take, start);
     if (!excerpt_stable) {

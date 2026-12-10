@@ -1212,6 +1212,102 @@ static bool zpd_context_waterfill_verify(const char *workspace,
     return ok;
 }
 
+static bool zpd_write_whole_def_fixture(const char *workspace,
+                                        uint32_t *def_line_out)
+{
+    *def_line_out = 0;
+    char path[2048];
+    int n = snprintf(path, sizeof(path), "%s/src/whole_def.c", workspace);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    uint32_t line = 1;
+    /* ~2500 bytes of unrelated preceding code so blind target - take/4 wastes
+     * 600 bytes before def_line and chops off the closing body lines. */
+    for (int i = 0; i < 45; i++) {
+        fprintf(f, "static int zpd_before_%02d(int x) { return x + %d; } /* pad */\n",
+                i, i);
+        line++;
+    }
+    *def_line_out = line;
+    fputs("int fixture_whole_def_fn(int x)\n{\n", f);
+    fputs("    const char *brace_str = \"} not end\"; /* } comment */\n", f);
+    fputs("    int acc = (brace_str[0] == '}') ? x : 0;\n", f);
+    for (int i = 0; i < 34; i++)
+        fprintf(f, "    acc += (x + %02d) * 3; /* body line padding %02d */\n", i, i);
+    fputs("    return acc; /* ZAC_BODY_END_SENTINEL */\n}\n", f);
+    for (int i = 0; i < 40; i++)
+        fprintf(f, "static int zpd_after_%02d(int x) { return x - %d; } /* tail */\n",
+                i, i);
+    return fclose(f) == 0;
+}
+
+static bool zpd_whole_def_check_fit(const char *workspace,
+                                    struct vcs_zcode_task_v1 task,
+                                    const char *sym, uint32_t def_line)
+{
+    uint8_t root[32];
+    struct zcode_agent_context_status st;
+    if (vcs_zcode_task_root(&task, root) != VCS_ZCODE_DEV_OK) return false;
+    struct zcl_result res = zcode_agent_context_capture(
+        workspace, &task, root, sym, &st);
+    if (!res.ok || !st.truncated || st.file_count != 1u) return false;
+    struct vcs_zcode_agent_context_v1 ctx;
+    vcs_zcode_agent_context_init(&ctx);
+    bool ok = zpd_load_context_wire(workspace, st.context_root_sha3,
+                                    (size_t)task.max_context_bytes, &ctx);
+    char *text = ok ? zcl_malloc(ctx.files[0].content_len + 1u, "zpd.wd") : NULL;
+    if (text) {
+        memcpy(text, ctx.files[0].content, ctx.files[0].content_len);
+        text[ctx.files[0].content_len] = '\0';
+        ok = ctx.files[0].start_line <= def_line &&
+            strstr(text, "int fixture_whole_def_fn(int x)") != NULL &&
+            strstr(text, "/* ZAC_BODY_END_SENTINEL */\n}") != NULL;
+        free(text);
+    } else {
+        ok = false;
+    }
+    vcs_zcode_agent_context_free(&ctx);
+    return ok;
+}
+
+static bool zpd_whole_def_check_oversized(const char *workspace,
+                                          struct vcs_zcode_task_v1 task,
+                                          const char *sym, uint32_t def_line)
+{
+    uint8_t root[32];
+    struct zcode_agent_context_status st;
+    if (vcs_zcode_task_root(&task, root) != VCS_ZCODE_DEV_OK) return false;
+    struct zcl_result res = zcode_agent_context_capture(
+        workspace, &task, root, sym, &st);
+    if (!res.ok || !st.truncated || st.file_count != 1u) return false;
+    struct vcs_zcode_agent_context_v1 ctx;
+    vcs_zcode_agent_context_init(&ctx);
+    bool ok = zpd_load_context_wire(workspace, st.context_root_sha3,
+                                    (size_t)task.max_context_bytes, &ctx) &&
+        ctx.files[0].start_line == def_line;
+    vcs_zcode_agent_context_free(&ctx);
+    return ok;
+}
+
+static bool zpd_context_whole_def_anchor(const char *workspace,
+                                         struct vcs_zcode_task_v1 task)
+{
+    const char *sym = "fixture_whole_def_fn";
+    uint32_t def_line = 0;
+    if (!zpd_write_whole_def_fixture(workspace, &def_line) ||
+        vcs_tree_capture_path(workspace, task.source_root) != VCS_OK)
+        return false;
+    const size_t overhead = VCS_ZCODE_AGENT_CONTEXT_FIXED_BYTES + strlen(sym) +
+        (VCS_ZCODE_AGENT_CONTEXT_ENTRY_FIXED_BYTES +
+         VCS_ZCODE_AGENT_CONTEXT_PATH_MAX);
+    task.max_context_bytes = overhead + 2400u;
+    if (!zpd_whole_def_check_fit(workspace, task, sym, def_line))
+        return false;
+    task.max_context_bytes = overhead + 1200u;
+    return zpd_whole_def_check_oversized(workspace, task, sym, def_line);
+}
+
 static bool zpd_context_waterfill_priority(const char *workspace,
     struct vcs_zcode_task_v1 task)
 {
@@ -1256,6 +1352,13 @@ static bool zpd_context_waterfill_priority(const char *workspace,
     return ok;
 }
 
+static bool zpd_context_priority_and_anchor(const char *workspace,
+                                            struct vcs_zcode_task_v1 task)
+{
+    return zpd_context_waterfill_priority(workspace, task) &&
+        zpd_context_whole_def_anchor(workspace, task);
+}
+
 static bool zpd_capture_truncation_refuses(const char *workspace,
     const char *task_workspace, const char *task_hex)
 {
@@ -1291,7 +1394,7 @@ static bool zpd_capture_truncation_refuses(const char *workspace,
         if (!ok) printf("legacy context truncation: ok=%d truncated=%d detail=%s\n",
                          legacy.ok, captured.truncated, legacy.message);
     }
-    ok = ok && zpd_context_waterfill_priority(workspace, task);
+    ok = ok && zpd_context_priority_and_anchor(workspace, task);
     return ok;
 }
 
