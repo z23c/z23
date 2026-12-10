@@ -1329,6 +1329,7 @@ bool boot_mesh_terminal_register_service(void)
     struct mesh_stream_service service;
     memset(&service, 0, sizeof(service));
     service.name = MESH_TERMINAL_SERVICE_NAME;
+    service.priority = MESH_STREAM_PRIO_INTERACTIVE;
     service.required_pairing_capability = MESH_PAIRING_CAP_TERMINAL_EXEC;
     service.owner_key_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     service.on_open = terminal_service_open;

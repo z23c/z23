@@ -1,11 +1,21 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: internal shared helpers between mesh_stream.c and mesh_stream_wake.c. */
+ * Purpose: Internal helpers for the mesh stream implementation. */
 #ifndef ZCL_MESH_STREAM_INTERNAL_H
 #define ZCL_MESH_STREAM_INTERNAL_H
 
 #include "config/mesh_stream.h"
 
 #include <stdbool.h>
+
+/* Inbound OPEN cadence, all under the stream lane lock. */
+bool mesh_stream_open_admit_locked(const uint8_t peer_static[32],
+                                   int64_t now_unix, bool *overflow);
+bool mesh_stream_open_overflow_charge_locked(int64_t now_unix);
+void mesh_stream_open_promote_locked(const uint8_t peer_static[32],
+                                     int64_t now_unix);
+void mesh_stream_open_demote_locked(const uint8_t peer_static[32],
+                                    int64_t now_unix);
+void mesh_stream_open_rate_clear_locked(void);
 
 /* Check and consume a one-shot credit wake under the stream lane lock.
  * Returns true iff the stream had an armed wake whose threshold is now met. */

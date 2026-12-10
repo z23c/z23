@@ -1346,6 +1346,190 @@ _test_next:
     return failures;
 }
 
+#define STREAM_TEST_BULK "test_bulk"
+#define STREAM_TEST_INTERACTIVE "test_interactive"
+
+struct stream_test_schedule {
+    uint64_t order[MESH_STREAM_TABLE_MAX];
+    size_t count;
+    struct mesh_stream *neighbor;
+    struct mesh_stream *last;
+    size_t released;
+};
+
+static void stream_test_schedule_tick(struct mesh_stream *st, int64_t now,
+                                      void *ctx)
+{
+    (void)now;
+    struct stream_test_schedule *s = ctx;
+    if (s->count < MESH_STREAM_TABLE_MAX)
+        s->order[s->count++] = st->id;
+    if (st->id == 0 && s->neighbor) {
+        mesh_stream_close(s->neighbor, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+    }
+    if (st->id == 8 && s->last)
+        mesh_stream_close(s->last, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+}
+
+static void stream_test_schedule_release_on_close(
+    struct mesh_stream *st, enum mesh_stream_refusal reason,
+    const uint8_t *payload, size_t len, void *ctx)
+{
+    (void)reason;
+    (void)payload;
+    (void)len;
+    struct stream_test_schedule *s = ctx;
+    s->released++;
+    mesh_stream_release(st);
+}
+
+static bool stream_test_schedule_find_neighbors(struct mesh_stream *st,
+                                                void *ctx)
+{
+    struct stream_test_schedule *s = ctx;
+    if (st->id == 1)
+        s->neighbor = st;
+    if (st->id == 9)
+        s->last = st;
+    return true;
+}
+
+static bool stream_test_schedule_inject(
+    const char *service, const struct noise_transport_snapshot *session,
+    uint64_t id)
+{
+    return mesh_stream_test_inject(service, session->remote_static,
+                                   session->transcript_hash,
+                                   session->connection_generation, true, id,
+                                   STREAM_TEST_WINDOW, NULL);
+}
+
+static int stream_test_case_tick_fairness(struct p2p_node *a)
+{
+    int failures = 0;
+    struct stream_test_schedule s = {0};
+    TEST("mesh stream: interactive runs first and bulk rotates through "
+         "late slots before requesting any new traversal") {
+        mesh_stream_test_reset();
+        struct noise_transport_snapshot session;
+        ASSERT(p2p_node_noise_snapshot(a, &session));
+        struct mesh_stream_service bulk = {
+            .name = STREAM_TEST_BULK,
+            .on_tick = stream_test_schedule_tick,
+            .ctx = &s,
+        };
+        struct mesh_stream_service interactive = bulk;
+        interactive.name = STREAM_TEST_INTERACTIVE;
+        interactive.priority = MESH_STREAM_PRIO_INTERACTIVE;
+        ASSERT(mesh_stream_service_register(&bulk));
+        ASSERT(mesh_stream_service_register(&interactive));
+        const size_t bulk_count = 26u;
+        const size_t budget = 8u;
+        for (size_t i = 0; i < bulk_count; i++)
+            ASSERT(stream_test_schedule_inject(bulk.name, &session, i));
+        ASSERT(stream_test_schedule_inject(interactive.name, &session,
+                                           bulk_count));
+
+        for (size_t pass = 0; pass < 8u; pass++) {
+            size_t start = (pass % 4u) * budget;
+            size_t turns = start + budget <= bulk_count ? budget : 2u;
+            s.count = 0;
+            ASSERT_EQ(mesh_stream_test_pump_tick(), turns == budget);
+            ASSERT_EQ(s.count, turns + 1u);
+            ASSERT_EQ(s.order[0], bulk_count);
+            for (size_t i = 0; i < turns; i++)
+                ASSERT_EQ(s.order[i + 1u], start + i);
+        }
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_stream_service_unregister(STREAM_TEST_INTERACTIVE);
+    mesh_stream_service_unregister(STREAM_TEST_BULK);
+    return failures;
+}
+
+static int stream_test_case_tick_close(struct mesh_term_fixture *f,
+                                      struct p2p_node *a,
+                                      struct send_segment *a_queue)
+{
+    int failures = 0;
+    struct stream_test_schedule s = {0};
+    TEST("mesh stream: a tick can close and release itself and neighbors "
+         "without revisiting their slots or requesting a stale tick") {
+        mesh_stream_test_reset();
+        struct noise_transport_snapshot session;
+        ASSERT(p2p_node_noise_snapshot(a, &session));
+        struct mesh_stream_service bulk = {
+            .name = STREAM_TEST_BULK,
+            .on_tick = stream_test_schedule_tick,
+            .on_close = stream_test_schedule_release_on_close,
+            .ctx = &s,
+        };
+        ASSERT(mesh_stream_service_register(&bulk));
+        for (size_t i = 0; i < 10u; i++)
+            ASSERT(stream_test_schedule_inject(bulk.name, &session, i));
+        mesh_stream_visit(bulk.name, stream_test_schedule_find_neighbors, &s);
+
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT_EQ(s.released, (size_t)3);
+        ASSERT_EQ(mesh_stream_test_live_count(bulk.name), (size_t)7);
+        ASSERT_EQ(s.count, (size_t)8);
+        ASSERT_EQ(s.order[0], UINT64_C(0));
+        for (size_t i = 1; i < s.count; i++)
+            ASSERT_EQ(s.order[i], i + 1u);
+        s.count = 0;
+        s.last = NULL;
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT_EQ(s.count, (size_t)7);
+        ASSERT_EQ(s.order[0], UINT64_C(2));
+        ASSERT_EQ(s.order[6], UINT64_C(8));
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_stream_service_unregister(STREAM_TEST_BULK);
+    mesh_loop_discard(a, a_queue, f->res_term);
+    return failures;
+}
+
+static int stream_test_case_tick_idle(struct p2p_node *a)
+{
+    int failures = 0;
+    struct stream_test_schedule s = {0};
+    TEST("mesh stream: empty and exact-budget steps request no follow-up "
+         "with disconnected streams or streams that have no tick callback") {
+        mesh_stream_test_reset();
+        ASSERT(!mesh_stream_test_pump_tick());
+        struct noise_transport_snapshot session;
+        ASSERT(p2p_node_noise_snapshot(a, &session));
+        struct mesh_stream_service bulk = {
+            .name = STREAM_TEST_BULK,
+            .on_tick = stream_test_schedule_tick,
+            .ctx = &s,
+        };
+        ASSERT(mesh_stream_service_register(&bulk));
+        struct noise_transport_snapshot disconnected = session;
+        disconnected.connection_generation++;
+        ASSERT(stream_test_schedule_inject(bulk.name, &disconnected, 9u));
+        for (size_t i = 0; i < 8u; i++)
+            ASSERT(stream_test_schedule_inject(bulk.name, &session, i));
+        ASSERT(stream_test_schedule_inject(STREAM_TEST_ECHO, &session, 8u));
+        ASSERT(stream_test_schedule_inject(bulk.name, &disconnected, 10u));
+        for (size_t pass = 0; pass < 3u; pass++) {
+            s.count = 0;
+            ASSERT(!mesh_stream_test_pump_tick());
+            ASSERT_EQ(s.count, (size_t)8);
+        }
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_stream_service_unregister(STREAM_TEST_BULK);
+    return failures;
+}
+
 int test_mesh_stream(void)
 {
     int failures = 0;
@@ -1982,6 +2166,9 @@ int test_mesh_stream(void)
     failures += stream_test_case_multi_session(dir, &nm, &mp);
     failures += stream_test_case_credit_wake_bounded(&f, a, a_queue, &mp, b,
                                                      b_queue);
+    failures += stream_test_case_tick_fairness(a);
+    failures += stream_test_case_tick_close(&f, a, a_queue);
+    failures += stream_test_case_tick_idle(a);
 
 _test_next:
     clock_reset_default();

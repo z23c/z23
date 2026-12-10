@@ -50,17 +50,17 @@ static bool g_service_used[MESH_STREAM_SERVICES_MAX];
 
 static struct mesh_stream g_streams[MESH_STREAM_TABLE_MAX];
 
-/* Per-peer OPEN cadence. An authenticated peer may not make this node run
- * a service's admission work — pairing reads, spawns — faster than this. */
-struct mesh_stream_open_rate {
-    bool used;
-    uint8_t peer_static[32];
-    int64_t window_unix;
-    uint32_t opens;
+#define MESH_STREAM_STEP_INTERACTIVE_BUDGET 16u
+#define MESH_STREAM_STEP_BULK_BUDGET 8u
+
+struct stream_tick_schedule {
+    size_t next;
+    size_t remaining; /* slots left in the current traversal */
 };
-static struct mesh_stream_open_rate g_open_rate[MESH_STREAM_PER_PEER_MAX];
-static struct mesh_stream_open_rate
-    g_open_rate_paired[MESH_STREAM_PER_PEER_MAX];
+
+static struct stream_tick_schedule g_interactive_cursor;
+static struct stream_tick_schedule g_bulk_cursor;
+static uint64_t g_stream_schedule_generation;
 
 /* Quiet-drop counters: in-namespace garbage and unauthenticated probes are
  * local policy events, never offences against the peer. */
@@ -265,153 +265,6 @@ static size_t stream_peer_count_locked(const uint8_t peer_static[32])
     return n;
 }
 
-/* Bounded per-peer OPEN cadence, evaluated before any service admission
- * work. Two tables, each one slot per peer: a peer whose OPEN has passed a
- * pairing-gated service's admission holds a slot in the paired table, every
- * other peer in the unpaired table. An unpaired peer can only ever fill the
- * unpaired table, so a flood of strangers can neither take a paired peer's
- * slot nor evict it, and the pairing reads the cadence protects stay
- * bounded by both tables' slots times the per-second allowance. */
-static struct mesh_stream_open_rate *stream_rate_find(
-    struct mesh_stream_open_rate *table, const uint8_t peer_static[32])
-{
-    for (size_t i = 0; i < MESH_STREAM_PER_PEER_MAX; i++)
-        if (table[i].used &&
-            memcmp(table[i].peer_static, peer_static, 32) == 0)
-            return &table[i];
-    return NULL;
-}
-
-/* A slot no live window needs: unused, else the one whose window ended
- * longest ago. NULL when every slot belongs to this second. */
-static struct mesh_stream_open_rate *stream_rate_reusable(
-    struct mesh_stream_open_rate *table, int64_t now_unix)
-{
-    struct mesh_stream_open_rate *best = NULL;
-    for (size_t i = 0; i < MESH_STREAM_PER_PEER_MAX; i++) {
-        struct mesh_stream_open_rate *r = &table[i];
-        if (!r->used)
-            return r;
-        if (r->window_unix != now_unix &&
-            (!best || r->window_unix < best->window_unix))
-            best = r;
-    }
-    return best;
-}
-
-static bool stream_rate_charge(struct mesh_stream_open_rate *r,
-                               int64_t now_unix, uint32_t limit)
-{
-    if (now_unix != r->window_unix) {
-        r->window_unix = now_unix;
-        r->opens = 0;
-    }
-    if (r->opens >= limit)
-        return false;
-    r->opens++;
-    return true;
-}
-
-/* Pairing reads shared by every peer that holds no cadence slot, per
- * second. Only OPENs that reach a pairing read spend it. */
-static struct {
-    int64_t window_unix;
-    uint32_t reads;
-} g_open_overflow;
-
-static bool stream_open_overflow_charge_locked(int64_t now_unix)
-{
-    if (now_unix != g_open_overflow.window_unix) {
-        g_open_overflow.window_unix = now_unix;
-        g_open_overflow.reads = 0;
-    }
-    if (g_open_overflow.reads >= MESH_STREAM_OPEN_OVERFLOW_PER_SECOND)
-        return false;
-    g_open_overflow.reads++;
-    return true;
-}
-
-/* Cadence for one inbound OPEN. A peer with a slot is charged there. A
- * peer with none takes a free or expired unpaired slot. When the unpaired
- * table has none either, the OPEN is not refused here: `*overflow` is set,
- * and the service stage lets it through a pairing read charged to the
- * shared overflow budget, so strangers filling the table cannot lock out
- * a paired peer. No state is kept for an overflow peer. */
-static bool stream_open_admit_locked(const uint8_t peer_static[32],
-                                     int64_t now_unix, bool *overflow)
-{
-    *overflow = false;
-    struct mesh_stream_open_rate *r =
-        stream_rate_find(g_open_rate_paired, peer_static);
-    if (r)
-        return stream_rate_charge(r, now_unix,
-                                  MESH_STREAM_PAIRED_OPEN_RATE_PER_SECOND);
-    r = stream_rate_find(g_open_rate, peer_static);
-    if (r)
-        return stream_rate_charge(r, now_unix,
-                                  MESH_STREAM_OPEN_RATE_PER_SECOND);
-    r = stream_rate_reusable(g_open_rate, now_unix);
-    if (!r) {
-        *overflow = true;
-        return true;
-    }
-    memset(r, 0, sizeof(*r));
-    r->used = true;
-    memcpy(r->peer_static, peer_static, 32);
-    r->window_unix = now_unix;
-    r->opens = 1;
-    return true;
-}
-
-/* The peer's OPEN passed a pairing-gated service's admission: move its
- * cadence slot, count and all, to the paired table. When every paired slot
- * belongs to this second the peer simply stays where it is. */
-static void stream_open_promote_locked(const uint8_t peer_static[32],
-                                       int64_t now_unix)
-{
-    if (stream_rate_find(g_open_rate_paired, peer_static))
-        return;
-    struct mesh_stream_open_rate *from =
-        stream_rate_find(g_open_rate, peer_static);
-    struct mesh_stream_open_rate *to =
-        stream_rate_reusable(g_open_rate_paired, now_unix);
-    if (!to)
-        return;
-    if (from) {
-        *to = *from;
-        memset(from, 0, sizeof(*from));
-        return;
-    }
-    /* An overflow OPEN proved the pairing: it takes a paired slot, its
-     * cadence count starting at this OPEN. */
-    memset(to, 0, sizeof(*to));
-    to->used = true;
-    memcpy(to->peer_static, peer_static, 32);
-    to->window_unix = now_unix;
-    to->opens = 1;
-}
-
-static void stream_open_demote_locked(const uint8_t peer_static[32],
-                                      int64_t now_unix)
-{
-    struct mesh_stream_open_rate *from =
-        stream_rate_find(g_open_rate_paired, peer_static);
-    if (!from)
-        return;
-    struct mesh_stream_open_rate *to =
-        stream_rate_reusable(g_open_rate, now_unix);
-    if (to)
-        *to = *from;
-    memset(from, 0, sizeof(*from));
-}
-
-static void stream_open_rate_clear_locked(void)
-{
-    memset(&g_open_overflow, 0, sizeof(g_open_overflow));
-    memset(g_open_rate, 0, sizeof(g_open_rate));
-    memset(g_open_rate_paired, 0, sizeof(g_open_rate_paired));
-}
-
 /* Initiator parity. The peer that dialed the connection mints even ids,
  * the peer that accepted it mints odd ids, so two sides opening a stream
  * at the same instant can never mint the same id. `node->inbound` is true
@@ -498,7 +351,7 @@ static enum mesh_stream_refusal stream_open_gate_locked(
         return MESH_STREAM_REFUSED_ID_PARITY;
     if (stream_find_locked(id, snap) != NULL)
         return MESH_STREAM_REFUSED_ID_IN_USE;
-    if (!stream_open_admit_locked(snap->remote_static, now, overflow))
+    if (!mesh_stream_open_admit_locked(snap->remote_static, now, overflow))
         return MESH_STREAM_REFUSED_RATE;
     *slot = stream_pick_slot_locked();
     if (!*slot)
@@ -530,14 +383,14 @@ static enum mesh_stream_refusal stream_open_service_locked(
      * the shared budget lasts; a service with no pairing gate has nothing
      * to prove, so such a peer waits for a slot as before. */
     if (overflow &&
-        (!pairing_gated || !stream_open_overflow_charge_locked(now)))
+        (!pairing_gated || !mesh_stream_open_overflow_charge_locked(now)))
         return MESH_STREAM_REFUSED_RATE;
     if (!stream_peer_pairing_allows(service, now, snap->remote_static)) {
-        stream_open_demote_locked(snap->remote_static, now);
+        mesh_stream_open_demote_locked(snap->remote_static, now);
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     }
     if (pairing_gated)
-        stream_open_promote_locked(snap->remote_static, now);
+        mesh_stream_open_promote_locked(snap->remote_static, now);
     *index_out = index;
     return MESH_STREAM_OK;
 }
@@ -1268,10 +1121,6 @@ bool mesh_stream_frame(struct msg_processor *mp, struct p2p_node *node,
 
 /* ── The one supervised drain ────────────────────────────────────────── */
 
-/* Every live stream, once per tick: the session it was opened on must
- * still be there, the idle mark must not have passed, and then the
- * service moves whatever it has into DATA within the credit it holds. No
- * service keeps a pump of its own. */
 /* Whether a slot has been quiet for at least `seconds`. A clock that did
  * not move forward is never quiet. */
 static bool stream_quiet_for(const struct mesh_stream *st, int64_t now,
@@ -1281,61 +1130,153 @@ static bool stream_quiet_for(const struct mesh_stream *st, int64_t now,
            now - st->last_activity_unix >= seconds;
 }
 
-/* One slot on the pump tick, lane lock held. */
-static void stream_tick_slot_locked(struct mesh_stream *st, int64_t now)
+static enum mesh_stream_refusal stream_check_liveness_locked(
+    const struct mesh_stream *st, int64_t now)
+{
+    struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
+    if (!peer)
+        return MESH_STREAM_ENDED_SESSION_LOST;
+    p2p_node_release(peer);
+    if (stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS))
+        return MESH_STREAM_ENDED_IDLE;
+    return MESH_STREAM_OK;
+}
+
+/* One slot on the pump tick, lane lock held. Count only an invoked tick
+ * callback against the budget. */
+static bool stream_tick_slot_locked(struct mesh_stream *st, int64_t now,
+                                    const struct mesh_stream_service *service)
 {
     /* A half-closed slot is a verdict waiting to be read: reap it at the
      * linger mark, never tick it. */
     if (st->ended) {
         if (stream_quiet_for(st, now, MESH_STREAM_LINGER_SECONDS))
             mesh_stream_release(st);
-        return;
+        return false;
     }
-    struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
-    if (!peer) {
-        stream_close_locked(st, MESH_STREAM_ENDED_SESSION_LOST, NULL, 0);
-        return;
+    enum mesh_stream_refusal reason = stream_check_liveness_locked(st, now);
+    if (reason != MESH_STREAM_OK) {
+        stream_close_locked(st, reason, NULL, 0);
+        return false;
     }
-    p2p_node_release(peer);
-    if (stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS)) {
-        stream_close_locked(st, MESH_STREAM_ENDED_IDLE, NULL, 0);
-        return;
+    if (!service->on_tick)
+        return false;
+    service->on_tick(st, now, service->ctx);
+    return true;
+}
+
+static const struct mesh_stream_service *stream_tick_service_locked(
+    const struct mesh_stream *st, enum mesh_stream_priority priority)
+{
+    if (!st->used || !g_service_used[st->service])
+        return NULL;
+    const struct mesh_stream_service *service = &g_services[st->service];
+    bool interactive = service->priority == MESH_STREAM_PRIO_INTERACTIVE;
+    return interactive == (priority == MESH_STREAM_PRIO_INTERACTIVE)
+               ? service : NULL;
+}
+
+/* Return with the lane lock held, including when shutdown interrupted the
+ * pass. No slot or service state survives an unlock. A slot is checked only
+ * when its turn comes, since callbacks can also end other streams. */
+static bool stream_tick_pass_locked(struct stream_tick_schedule *cursor,
+                                    enum mesh_stream_priority priority,
+                                    size_t budget, int64_t now)
+{
+    uint64_t generation = g_stream_schedule_generation;
+    size_t limit = cursor->remaining ? cursor->remaining : MESH_STREAM_TABLE_MAX;
+    size_t visited = 0;
+    size_t turns = 0;
+    for (; visited < limit && turns < budget; visited++) {
+        struct mesh_stream *st = &g_streams[cursor->next];
+        cursor->next = (cursor->next + 1u) % MESH_STREAM_TABLE_MAX;
+        const struct mesh_stream_service *service =
+            stream_tick_service_locked(st, priority);
+        if (!service)
+            continue;
+        turns += stream_tick_slot_locked(st, now, service);
+        zcl_mutex_unlock(&g_stream_lock);
+        stream_lock();
+        if (generation != g_stream_schedule_generation)
+            return false;
     }
-    const struct mesh_stream_service *service =
-        g_service_used[st->service] ? &g_services[st->service] : NULL;
-    if (service && service->on_tick)
-        service->on_tick(st, now, service->ctx);
+    if (cursor->remaining)
+        cursor->remaining = limit - visited;
+    return true;
+}
+
+static bool stream_tick_remaining_locked(struct stream_tick_schedule *cursor,
+                                         enum mesh_stream_priority priority,
+                                         int64_t now)
+{
+    for (size_t i = 0; i < cursor->remaining; i++) {
+        const struct mesh_stream *st =
+            &g_streams[(cursor->next + i) % MESH_STREAM_TABLE_MAX];
+        const struct mesh_stream_service *service =
+            stream_tick_service_locked(st, priority);
+        if (service && !st->ended && service->on_tick &&
+            stream_check_liveness_locked(st, now) == MESH_STREAM_OK)
+            return true;
+    }
+    cursor->remaining = 0;
+    return false;
+}
+
+static bool stream_any_live_locked(void)
+{
+    for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
+        if (g_streams[i].used && !g_streams[i].ended)
+            return true;
+    return false;
+}
+
+static bool mesh_stream_step(void)
+{
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    stream_lock();
+    if (now <= 0 || !stream_network_ready(g_stream_svc)) {
+        zcl_mutex_unlock(&g_stream_lock);
+        return false;
+    }
+    /* A follow-up drains only the rest of this traversal. A class that
+     * finishes first can still take turns, but cannot extend the chain. */
+    if (!g_interactive_cursor.remaining && !g_bulk_cursor.remaining) {
+        g_interactive_cursor.remaining = MESH_STREAM_TABLE_MAX;
+        g_bulk_cursor.remaining = MESH_STREAM_TABLE_MAX;
+    }
+    if (!stream_tick_pass_locked(&g_interactive_cursor,
+                                 MESH_STREAM_PRIO_INTERACTIVE,
+                                 MESH_STREAM_STEP_INTERACTIVE_BUDGET, now) ||
+        !stream_tick_pass_locked(&g_bulk_cursor, MESH_STREAM_PRIO_BULK,
+                                 MESH_STREAM_STEP_BULK_BUDGET, now)) {
+        zcl_mutex_unlock(&g_stream_lock);
+        return false;
+    }
+    bool interactive_pending = stream_tick_remaining_locked(
+        &g_interactive_cursor, MESH_STREAM_PRIO_INTERACTIVE, now);
+    bool bulk_pending = stream_tick_remaining_locked(
+        &g_bulk_cursor, MESH_STREAM_PRIO_BULK, now);
+    bool pending = interactive_pending || bulk_pending;
+    supervisor_child_id child = atomic_load(&g_stream_child);
+    if (pending)
+        mesh_stream_request_tick();
+    else if (child != SUPERVISOR_INVALID_ID && !stream_any_live_locked())
+        supervisor_progress_idle(child);
+    zcl_mutex_unlock(&g_stream_lock);
+    return pending;
 }
 
 static void stream_pump_tick(struct liveness_contract *contract)
 {
     (void)contract;
-    stream_lock();
-    struct boot_svc_ctx *svc = g_stream_svc;
-    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr) {
-        zcl_mutex_unlock(&g_stream_lock);
-        return;
-    }
-    int64_t now = (int64_t)platform_time_wall_time_t();
-    if (now <= 0) {
-        zcl_mutex_unlock(&g_stream_lock);
-        return;
-    }
-    bool any_live = false;
-    for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++) {
-        struct mesh_stream *st = &g_streams[i];
-        if (!st->used)
-            continue;
-        if (!st->ended)
-            any_live = true;
-        stream_tick_slot_locked(st, now);
-    }
-    if (!any_live) {
-        supervisor_child_id child = atomic_load(&g_stream_child);
-        if (child != SUPERVISOR_INVALID_ID)
-            supervisor_progress_idle(child);
-    }
-    zcl_mutex_unlock(&g_stream_lock);
+    (void)mesh_stream_step();
+}
+
+static void stream_schedule_reset_locked(void)
+{
+    g_interactive_cursor = (struct stream_tick_schedule){0};
+    g_bulk_cursor = (struct stream_tick_schedule){0};
+    g_stream_schedule_generation++;
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────── */
@@ -1349,9 +1290,10 @@ void mesh_stream_wire(struct boot_svc_ctx *svc)
         return;
     }
     g_stream_svc = svc;
+    stream_schedule_reset_locked();
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         mesh_stream_release(&g_streams[i]);
-    stream_open_rate_clear_locked();
+    mesh_stream_open_rate_clear_locked();
     zcl_mutex_unlock(&g_stream_lock);
 
     liveness_contract_init(&g_stream_contract, "net.mesh_stream_pump");
@@ -1379,6 +1321,7 @@ void mesh_stream_shutdown(void)
     stream_lock();
     supervisor_child_id child =
         atomic_exchange(&g_stream_child, SUPERVISOR_INVALID_ID);
+    stream_schedule_reset_locked();
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         if (g_streams[i].used)
             stream_close_locked(&g_streams[i], MESH_STREAM_ENDED_SHUTDOWN,
@@ -1386,7 +1329,7 @@ void mesh_stream_shutdown(void)
     g_stream_svc = NULL;
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         mesh_stream_release(&g_streams[i]);
-    stream_open_rate_clear_locked();
+    mesh_stream_open_rate_clear_locked();
     zcl_mutex_unlock(&g_stream_lock);
     if (child != SUPERVISOR_INVALID_ID)
         supervisor_unregister(child);
@@ -1399,9 +1342,10 @@ void mesh_stream_shutdown(void)
 void mesh_stream_test_reset(void)
 {
     stream_lock();
+    stream_schedule_reset_locked();
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
         mesh_stream_release(&g_streams[i]);
-    stream_open_rate_clear_locked();
+    mesh_stream_open_rate_clear_locked();
     mesh_stream_wake_test_reset();
     zcl_mutex_unlock(&g_stream_lock);
 }
@@ -1415,12 +1359,13 @@ void mesh_stream_test_bind(struct boot_svc_ctx *svc)
 {
     stream_lock();
     g_stream_svc = svc;
+    stream_schedule_reset_locked();
     zcl_mutex_unlock(&g_stream_lock);
 }
 
-void mesh_stream_test_pump_tick(void)
+bool mesh_stream_test_pump_tick(void)
 {
-    stream_pump_tick(NULL);
+    return mesh_stream_step();
 }
 
 bool mesh_stream_test_frame_as(struct msg_processor *mp, struct p2p_node *node,

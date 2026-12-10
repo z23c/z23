@@ -392,6 +392,7 @@ void mesh_ping_wire(struct boot_svc_ctx *svc)
     if (!already) {
         struct mesh_stream_service reg = {
             .name = MESH_PING_SERVICE_NAME,
+            .priority = MESH_STREAM_PRIO_INTERACTIVE,
             .required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ,
             .on_open = ping_service_open,
             .on_data = ping_service_data,

@@ -185,6 +185,11 @@ struct mesh_stream {
     void *service_state;
 };
 
+enum mesh_stream_priority {
+    MESH_STREAM_PRIO_BULK = 0,
+    MESH_STREAM_PRIO_INTERACTIVE = 1,
+};
+
 /* One service. `name` is the wire tag inside OPEN;
  * `required_pairing_capability` is the MESH_PAIRING_CAP_* bit the peer's
  * local pairing row must carry before an inbound OPEN reaches on_open —
@@ -197,7 +202,8 @@ struct mesh_stream {
  * acceptor sends back as its first DATA); anything else refuses it, and
  * the reply payload rides the CLOSE so a refusal can carry the service's
  * own signed evidence. on_data delivers one peer DATA payload. on_tick
- * runs on every live stream from the single stream pump: it is where a
+ * takes bounded round-robin turns on live streams from the stream pump.
+ * Interactive services get the first pass each step. This is where a
  * service moves its output into DATA frames within the credit it holds,
  * so no service ever needs a pump of its own. on_close says the stream
  * ended and names why — the verdict is readable from here on, and the
@@ -228,6 +234,7 @@ struct mesh_stream_service {
     void (*on_local_open)(struct mesh_stream *st);
     /* Optional different local grant for the paired quota on outbound OPENs. */
     uint64_t outbound_pairing_capability;
+    enum mesh_stream_priority priority;
 };
 
 /* Register one service. Names are unique; a second registration of the
@@ -337,7 +344,8 @@ bool mesh_stream_test_frame_as(struct msg_processor *mp, struct p2p_node *node,
  * to unbind. */
 struct boot_svc_ctx *mesh_stream_test_context(void);
 void mesh_stream_test_bind(struct boot_svc_ctx *svc);
-void mesh_stream_test_pump_tick(void);
+/* True if the step requested a follow-up tick for unserviced streams. */
+bool mesh_stream_test_pump_tick(void);
 uint64_t mesh_stream_test_credit_wakes(void);
 #endif
 
