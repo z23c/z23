@@ -99,11 +99,28 @@ static void sp_fini(struct sp_io *io)
     io->attr_live = 0;
 }
 
+static int sp_pipe_cloexec(int p[2])
+{
+#if defined(__linux__)
+    return pipe2(p, O_CLOEXEC);
+#else
+    if (pipe(p) != 0) return -1;
+    if (fcntl(p[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(p[1], F_SETFD, FD_CLOEXEC) == 0)
+        return 0;
+    int saved_errno = errno;
+    close_fd(p[0]);
+    close_fd(p[1]);
+    errno = saved_errno;
+    return -1;
+#endif
+}
+
 static int sp_pipes(struct sp_io *io)
 {
     int outp[2], errp[2];
-    if (pipe2(outp, O_CLOEXEC) != 0) return -1;
-    if (pipe2(errp, O_CLOEXEC) != 0) {
+    if (sp_pipe_cloexec(outp) != 0) return -1;
+    if (sp_pipe_cloexec(errp) != 0) {
         close_fd(outp[0]);
         close_fd(outp[1]);
         return -1;

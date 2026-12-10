@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/command/native_contrib_spawn.c", CAP_FS_READ|CAP_CLOCK|CAP_PROCESS, "Bounded posix_spawn capture: own process group, monotonic poll deadline, group kill, and a capped pipe read. No secret store")
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_spawn.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK|CAP_PROCESS, "Bounded posix_spawn capture: own process group, monotonic poll deadline, group kill, capped pipe read, and Darwin fcntl FD_CLOEXEC pipe fallback. No secret store")

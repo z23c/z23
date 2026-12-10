@@ -56,7 +56,9 @@ static bool g_dev_ipv6_ready = false;
 static uint16_t g_dev_mtu = 0;
 static char g_dev_ifname[MESH_TUN_IFNAME_MAX];
 static char g_dev_reason[MESH_TUN_REASON_MAX];
+#ifdef __linux__
 static int g_dev_fd = -1;
+#endif
 #ifdef ZCL_TESTING
 static struct mesh_tun_test_if_ops g_test_if_ops;
 static bool g_test_if_ops_set = false;
@@ -576,8 +578,6 @@ void mesh_tun_close_device(void)
         (void)close(g_dev_fd);
         g_dev_fd = -1;
     }
-#else
-    g_dev_fd = -1;
 #endif
     g_dev_mode = MESH_TUN_MODE_OFF;
     g_dev_configured = false;
