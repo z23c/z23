@@ -14,6 +14,7 @@
 #include "test/test_core.h"
 
 #include "command/build_admit.h"
+#include "platform/host_admit.h"
 #include "base/safe_alloc.h"
 #include "command/native_command.h"
 #include "json/json.h"
@@ -1105,6 +1106,55 @@ static int hbt_ticket_numeric_tests(const char *tmp)
 _test_next:;
     return failures;
 }
+
+static int hbt_host_admit_lease_test(const struct ba_config *cfg,
+                                     const char *tmp)
+{
+    int failures = 0;
+    const char *old_xdg = getenv("XDG_STATE_HOME");
+    const char *old_tok = getenv("ZCL_ADMIT_PARENT_TOKEN");
+    char saved_xdg[512] = "";
+    char saved_tok[PLATFORM_HOST_ADMIT_TOKEN_MAX] = "";
+    bool had_xdg = old_xdg != NULL;
+    bool had_tok = old_tok != NULL;
+    if (had_xdg)
+        (void)snprintf(saved_xdg, sizeof(saved_xdg), "%s", old_xdg);
+    if (had_tok)
+        (void)snprintf(saved_tok, sizeof(saved_tok), "%s", old_tok);
+    TEST("ops.host.build: ba_run publishes PLATFORM_HOST_ADMIT_LOCAL_BUILD and restores ZCL_ADMIT_PARENT_TOKEN") {
+        char state_home[HBT_PATH], tok_file[HBT_PATH], cmd[HBT_PATH + 128];
+        (void)snprintf(state_home, sizeof(state_home), "%s/xdg_state", tmp);
+        (void)snprintf(tok_file, sizeof(tok_file), "%s/tok.txt", tmp);
+        ASSERT_EQ(setenv("XDG_STATE_HOME", state_home, 1), 0);
+        (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
+        (void)snprintf(cmd, sizeof(cmd),
+                       "printf '%%s' \"$ZCL_ADMIT_PARENT_TOKEN\" > '%s'",
+                       tok_file);
+        const char *const argv[] = { "/bin/sh", "-c", cmd, NULL };
+        ASSERT_EQ(hbt_run(cfg, argv), 0);
+        char tok[128] = "";
+        ASSERT(hbt_slurp(tok_file, tok, sizeof(tok)));
+        ASSERT(strncmp(tok, "local_build:", 12u) == 0);
+        ASSERT(getenv("ZCL_ADMIT_PARENT_TOKEN") == NULL);
+
+        char admit_dir[HBT_PATH + 64];
+        (void)snprintf(admit_dir, sizeof(admit_dir), "%s/z23/admit", state_home);
+        struct platform_host_admit_snapshot snap;
+        ASSERT(platform_host_admit_snapshot(admit_dir, 4u, &snap));
+        ASSERT_EQ(snap.active_slots[PLATFORM_HOST_ADMIT_LOCAL_BUILD], 0u);
+        PASS();
+    }
+_test_next:;
+    if (had_tok)
+        (void)setenv("ZCL_ADMIT_PARENT_TOKEN", saved_tok, 1);
+    else
+        (void)unsetenv("ZCL_ADMIT_PARENT_TOKEN");
+    if (had_xdg)
+        (void)setenv("XDG_STATE_HOME", saved_xdg, 1);
+    else
+        (void)unsetenv("XDG_STATE_HOME");
+    return failures;
+}
 #endif
 
 int test_host_build(void)
@@ -1120,6 +1170,7 @@ int test_host_build(void)
         return failures + 1;
     }
     failures += hbt_scope_tests(&cfg, tmp);
+    failures += hbt_host_admit_lease_test(&cfg, tmp);
     failures += hbt_ticket_numeric_tests(tmp);
     failures += hbt_reserve_tests(&cfg, tmp);
     failures += hbt_limit_tests(tmp);
