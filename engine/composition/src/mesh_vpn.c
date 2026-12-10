@@ -105,6 +105,49 @@ bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out)
     return true;
 }
 
+bool mesh_vpn_resolve_peer_hex(const char *query, char out_hex[65],
+                               bool *ambiguous_out)
+{
+    if (out_hex)
+        out_hex[0] = '\0';
+    if (ambiguous_out)
+        *ambiguous_out = false;
+    if (!query || !query[0] || !out_hex)
+        return false;
+    uint8_t raw[32];
+    if (strlen(query) == 64 && zcl_hex_decode_lower(query, raw, sizeof(raw))) {
+        memcpy(out_hex, query, 65);
+        return true;
+    }
+    struct mesh_overlay_table table;
+    if (!mesh_vpn_load_overlay_table(&table))
+        return false;
+    bool ambiguous = false;
+    const struct mesh_overlay_entry *peer =
+        mesh_overlay_resolve(&table, query, &ambiguous);
+    if (ambiguous_out)
+        *ambiguous_out = ambiguous;
+    if (!peer)
+        return false;
+    zcl_hex_encode(peer->pairing_id, 32, out_hex);
+    return true;
+}
+
+const char *mesh_vpn_alias_for_hex(const struct mesh_overlay_table *table,
+                                   const char *pairing_id_hex)
+{
+    if (!table || !pairing_id_hex || strlen(pairing_id_hex) != 64)
+        return "";
+    uint8_t raw[32];
+    if (!zcl_hex_decode_lower(pairing_id_hex, raw, sizeof(raw)))
+        return "";
+    for (size_t i = 0; i < table->count; i++) {
+        if (memcmp(table->entries[i].pairing_id, raw, sizeof(raw)) == 0)
+            return table->entries[i].alias;
+    }
+    return "";
+}
+
 static bool vpn_table_cb(struct mesh_overlay_table *out, void *ctx)
 {
     (void)ctx;

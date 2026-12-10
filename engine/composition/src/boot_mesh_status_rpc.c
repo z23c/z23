@@ -6,6 +6,7 @@
 
 #include "config/boot_mesh_machines.h"
 #include "config/boot_mesh_status.h"
+#include "config/mesh_vpn.h"
 #include "config/db_service.h"
 #include "boot_rpc_json_helpers.h"
 
@@ -65,14 +66,20 @@ static bool rpc_mesh_status_request(const struct json_value *params, bool help,
 {
     if (help) {
         json_set_str(result,
-                     "mesh_status_request {\"pairing_id\":\"<64 lowercase hex>\"}");
+                     "mesh_status_request {\"pairing_id\":\"<alias|ip|64 hex>\"}");
         return true;
     }
     const struct json_value *in = boot_rpc_input_obj(params);
-    const char *pairing_id = boot_rpc_input_str(in, "pairing_id");
-    if (!pairing_id || strlen(pairing_id) != 64) {
-        boot_rpc_error(result, "INVALID_PAIRING_ID",
-                  "pairing_id must be 64 canonical lowercase hex chars");
+    const char *raw_id = boot_rpc_input_str(in, "pairing_id");
+    char pairing_id[65];
+    bool ambiguous = false;
+    if (!mesh_vpn_resolve_peer_hex(raw_id, pairing_id, &ambiguous)) {
+        boot_rpc_error(result,
+                       ambiguous ? "PEER_AMBIGUOUS" : "INVALID_PAIRING_ID",
+                       ambiguous
+                           ? "peer selector matches more than one paired machine"
+                           : "pairing_id must be 64 canonical lowercase hex "
+                             "chars or a known MagicDNS alias");
         return true;
     }
     uint8_t request_id[32];

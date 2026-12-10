@@ -49,9 +49,6 @@ static void tun_refuse(struct json_value *result,
              mesh_tunnel_refusal_string(reason));
 }
 
-/* Accept either a canonical 64-hex pairing id (verbatim) or an overlay alias,
- * <alias>.z23, unique hex prefix, or overlay IPv4/IPv6 resolved via the live
- * overlay table. Returns false with a named refusal when unresolved. */
 static bool tun_resolve_peer(const char *query, char out_hex[65],
                              enum mesh_tunnel_refusal *refusal_out)
 {
@@ -60,24 +57,10 @@ static bool tun_resolve_peer(const char *query, char out_hex[65],
         *refusal_out = MESH_TUNNEL_REFUSED_MALFORMED;
         return false;
     }
-    uint8_t raw[32];
-    if (strlen(query) == 64 && zcl_hex_decode_lower(query, raw, sizeof(raw))) {
-        memcpy(out_hex, query, 65);
-        return true;
-    }
-    struct mesh_overlay_table table;
-    if (!mesh_vpn_load_overlay_table(&table)) {
+    if (!mesh_vpn_resolve_peer_hex(query, out_hex, NULL)) {
         *refusal_out = MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
         return false;
     }
-    bool ambiguous = false;
-    const struct mesh_overlay_entry *peer =
-        mesh_overlay_resolve(&table, query, &ambiguous);
-    if (!peer) {
-        *refusal_out = MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
-        return false;
-    }
-    zcl_hex_encode(peer->pairing_id, 32, out_hex);
     return true;
 }
 
@@ -155,6 +138,9 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
     size_t allow_total = 0;
     size_t allow_count =
         mesh_tunnel_allow_list(allow, MESH_TUNNEL_ALLOW_MAX, &allow_total);
+    struct mesh_overlay_table overlay;
+    const struct mesh_overlay_table *otbl =
+        mesh_vpn_load_overlay_table(&overlay) ? &overlay : NULL;
 
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
@@ -167,6 +153,8 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
         json_set_object(&row);
         json_push_kv_int(&row, "tunnel_id", (int64_t)rows[i].tunnel_id);
         json_push_kv_str(&row, "peer", rows[i].peer);
+        json_push_kv_str(&row, "alias",
+                         mesh_vpn_alias_for_hex(otbl, rows[i].peer));
         json_push_kv_int(&row, "local_port", (int64_t)rows[i].local_port);
         json_push_kv_int(&row, "remote_port", (int64_t)rows[i].remote_port);
         json_push_kv_int(&row, "streams_open", (int64_t)rows[i].streams_open);
@@ -201,6 +189,8 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
         json_init(&row);
         json_set_object(&row);
         json_push_kv_str(&row, "peer", allow[i].peer);
+        json_push_kv_str(&row, "alias",
+                         mesh_vpn_alias_for_hex(otbl, allow[i].peer));
         json_push_kv_int(&row, "port", (int64_t)allow[i].port);
         json_push_kv_str(&row, "why", allow[i].why);
         json_push_back(&rules, &row);

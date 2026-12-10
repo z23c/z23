@@ -63,6 +63,17 @@ bool mesh_vpn_set_alias(const char *peer_query, const char *alias_opt,
                         char alias_out[MESH_OVERLAY_ALIAS_MAX],
                         char refusal_out[32]);
 
+/* Resolve a peer selector (canonical 64-hex pairing id, MagicDNS alias,
+ * <alias>.z23/.mesh, unique hex prefix, or overlay IPv4/IPv6) into a
+ * canonical 64 lowercase hex pairing id. Returns false when unresolved. */
+bool mesh_vpn_resolve_peer_hex(const char *query, char out_hex[65],
+                               bool *ambiguous_out);
+
+/* Return the assigned MagicDNS alias for a 64-hex pairing id in `table`,
+ * or "" when absent or unnamed. */
+const char *mesh_vpn_alias_for_hex(const struct mesh_overlay_table *table,
+                                   const char *pairing_id_hex);
+
 /* Register node RPCs: mesh_ping, mesh_vpn_up, mesh_vpn_down, mesh_vpn_status,
  * mesh_vpn_name. */
 void mesh_vpn_register_rpc(struct rpc_table *table);

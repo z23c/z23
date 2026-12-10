@@ -11,6 +11,9 @@
 #include "test/test_core.h"
 
 #include "config/boot_internal.h"
+#include "config/boot_mesh_drop.h"
+#include "config/boot_mesh_status.h"
+#include "config/boot_mesh_terminal.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_stream.h"
 #include "config/mesh_tun.h"
@@ -1212,6 +1215,9 @@ static int run_vpn_alias_and_tunnel_resolve_tests(void)
         mesh_tunnel_test_reset();
         mesh_vpn_register_rpc(&tbl);
         mesh_tunnel_register_rpc(&tbl);
+        boot_mesh_drop_register_rpc(&tbl);
+        boot_mesh_status_register_rpc(&tbl, &f.ndb, &dbsvc);
+        boot_mesh_terminal_register_rpc(&tbl);
 
         char pid_hex[65], alias[MESH_OVERLAY_ALIAS_MAX], refusal[32];
         ASSERT(mesh_vpn_set_alias(f.term_peer.pairing.pairing_id, "ALPHA.Z23",
@@ -1251,6 +1257,44 @@ static int run_vpn_alias_and_tunnel_resolve_tests(void)
         ASSERT_EQ(total, (size_t)1);
         ASSERT_STR_EQ(rows[0].peer, f.term_peer.pairing.pairing_id);
         ASSERT_EQ(rows[0].port, (uint16_t)2222);
+
+        /* Shared resolver and tunnel list expose the peer's MagicDNS alias. */
+        char resolved_hex[65];
+        ASSERT(mesh_vpn_resolve_peer_hex("alpha.z23", resolved_hex, &ambiguous));
+        ASSERT(!ambiguous);
+        ASSERT_STR_EQ(resolved_hex, f.term_peer.pairing.pairing_id);
+        ASSERT_STR_EQ(mesh_vpn_alias_for_hex(&loaded, resolved_hex), "alpha");
+
+        ASSERT(vpn_test_rpc(&tbl, "mesh_tunnel_list", "{}", &res));
+        const struct json_value *allow_arr = json_get(&res, "allow");
+        ASSERT(allow_arr && allow_arr->type == JSON_ARR &&
+               json_size(allow_arr) == 1);
+        ASSERT_STR_EQ(
+            json_get_str(json_get(json_at(allow_arr, 0), "alias")), "alpha");
+        json_free(&res);
+
+        /* Status and terminal RPCs resolve alpha.z23 past INVALID_PAIRING_ID,
+         * while unknown aliases remain INVALID_PAIRING_ID. */
+        ASSERT(vpn_test_rpc(&tbl, "mesh_status_request",
+                            "{\"pairing_id\":\"alpha.z23\"}", &res));
+        ASSERT(strcmp(json_get_str(json_get(&res, "code")),
+                      "INVALID_PAIRING_ID") != 0);
+        json_free(&res);
+        ASSERT(vpn_test_rpc(&tbl, "mesh_status_request",
+                            "{\"pairing_id\":\"unknown.z23\"}", &res));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "code")),
+                      "INVALID_PAIRING_ID");
+        json_free(&res);
+        ASSERT(vpn_test_rpc(&tbl, "mesh_terminal_open",
+                            "{\"pairing_id\":\"alpha.z23\"}", &res));
+        ASSERT(strcmp(json_get_str(json_get(&res, "code")),
+                      "INVALID_PAIRING_ID") != 0);
+        json_free(&res);
+        ASSERT(vpn_test_rpc(&tbl, "mesh_terminal_open",
+                            "{\"pairing_id\":\"unknown.z23\"}", &res));
+        ASSERT_STR_EQ(json_get_str(json_get(&res, "code")),
+                      "INVALID_PAIRING_ID");
+        json_free(&res);
 
         ASSERT(vpn_test_rpc(&tbl, "mesh_tunnel_deny",
                             "{\"peer\":\"alpha.z23\",\"port\":2222}", &res));
