@@ -28,6 +28,7 @@
 #include "models/mesh_pairing.h"
 #include "models/zid_identity.h"
 #include "net/net.h"
+#include "net/netbase.h"
 #include "net/noise_transport.h"
 #include "services/p2p_node_noise.h"
 #include "platform/time_compat.h"
@@ -521,7 +522,9 @@ static size_t mesh_capture_ready(struct net_manager *nm, struct p2p_node **candi
         struct p2p_node *node = nm->nodes[i];
         if (!boot_zcode_dht_peer_ready(node))
             continue;
-        if (transport && net_addr_is_tor(&node->addr.svc.addr) != (transport == 1))
+        bool is_tor = net_addr_is_tor(&node->addr.svc.addr) ||
+                      net_peer_is_onion_ingress(node);
+        if (transport && is_tor != (transport == 1))
             continue;
         candidates[count++] = node;
         p2p_node_add_ref(node);
@@ -549,6 +552,8 @@ struct p2p_node *boot_mesh_find_transport_peer(
     struct net_manager *nm, const uint8_t peer_noise[32], bool direct,
     struct noise_transport_snapshot *session_out)
 {
+    if (direct && netbase_onlynet_onion())
+        return NULL;
     struct mesh_session_want want = {.peer_noise = peer_noise, .transport = direct ? 2 : 1};
     return mesh_find_session(nm, &want, session_out);
 }

@@ -16,6 +16,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/netbase.h"
 #include "net/noise_transport.h"
 #include "platform/clock.h"
 #include "platform/time_compat.h"
@@ -248,19 +249,22 @@ static enum mesh_stream_refusal ping_open_stream(
     uint32_t token, uint64_t *stream_id_out)
 {
     struct boot_svc_ctx *svc = g_ping_svc;
+    bool onion_only = netbase_onlynet_onion();
     if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
         struct noise_transport_snapshot snap;
-        struct p2p_node *direct = boot_mesh_find_transport_peer(
-            svc->msg_processor->net_mgr, peer_static, true, &snap);
-        if (direct) {
-            p2p_node_release(direct);
+        struct p2p_node *chosen = boot_mesh_find_transport_peer(
+            svc->msg_processor->net_mgr, peer_static, !onion_only, &snap);
+        if (chosen) {
+            p2p_node_release(chosen);
             enum mesh_stream_refusal r = mesh_stream_open_bound(
                 MESH_PING_SERVICE_NAME, peer_static, &snap, 4096u, req,
                 MESH_PING_REQ_BYTES, (void *)(uintptr_t)token, stream_id_out);
-            if (r == MESH_STREAM_OK)
+            if (r == MESH_STREAM_OK || onion_only)
                 return r;
         }
     }
+    if (onion_only)
+        return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
     return mesh_stream_open(MESH_PING_SERVICE_NAME, peer_static, 4096u, req,
                             MESH_PING_REQ_BYTES, (void *)(uintptr_t)token,
                             stream_id_out);

@@ -24,6 +24,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/netbase.h"
 #include "services/mesh_overlay_addr.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/sync.h"
@@ -834,6 +835,159 @@ static int run_vpn_peer_transport_tests(void)
     return failures;
 }
 
+static int run_vpn_privacy_transport_tests(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "privacy");
+    struct mesh_term_fixture f;
+    struct net_manager nm;
+    struct msg_processor mp;
+    struct p2p_node *a = NULL, *b = NULL, *nodes[2];
+    struct send_segment *a_queue = NULL, *b_queue = NULL;
+    struct boot_svc_ctx svc;
+    struct db_service dbsvc;
+    struct app_runtime_context runtime;
+    memset(&nm, 0, sizeof(nm));
+    memset(&mp, 0, sizeof(mp));
+    memset(&svc, 0, sizeof(svc));
+    memset(&dbsvc, 0, sizeof(dbsvc));
+    memset(&runtime, 0, sizeof(runtime));
+    bool fixture_open = false;
+
+    TEST("mesh vpn privacy: loopback onion ingress is tor, onlynet=onion blocks stale clearnet") {
+        ASSERT(mesh_term_fixture_open(&f, dir));
+        fixture_open = true;
+        ASSERT(mesh_term_pair_row(
+            &f, &f.term_peer,
+            MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+            VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
+
+        zcl_mutex_init(&nm.cs_nodes);
+        zcl_mutex_init(&nm.cs_last_node_id);
+        memcpy(nm.identity_pub, f.resp_noise_pub, 32);
+
+        struct net_address clear_addr, loop_addr;
+        memset(&clear_addr, 0, sizeof(clear_addr));
+        memset(&loop_addr, 0, sizeof(loop_addr));
+        const unsigned char clear_ip[4] = {198, 51, 100, 10};
+        const unsigned char loop_ip[4] = {127, 0, 0, 1};
+        net_addr_set_ipv4(&clear_addr.svc.addr, clear_ip);
+        clear_addr.svc.port = 18033;
+        net_addr_set_ipv4(&loop_addr.svc.addr, loop_ip);
+        loop_addr.svc.port = 41234;
+
+        a = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &clear_addr, "vpn-clear",
+                            false);
+        b = p2p_node_create(&nm, ZCL_INVALID_SOCKET, &loop_addr, "vpn-onion-in",
+                            true);
+        ASSERT(a && b);
+        b->accepted_local_port = 18033;
+        a->transport = f.term_peer.ini;
+        b->transport = f.res_term;
+        a->state = PEER_HANDSHAKE_COMPLETE;
+        b->state = PEER_HANDSHAKE_COMPLETE;
+        nodes[0] = a;
+        nodes[1] = b;
+        nm.nodes = nodes;
+        nm.num_nodes = 2;
+        a_queue = mesh_loop_sentinel(a);
+        b_queue = mesh_loop_sentinel(b);
+        ASSERT(a_queue && b_queue);
+
+        mp.net_mgr = &nm;
+        mp.params = chain_params_get();
+        svc.msg_processor = &mp;
+        dbsvc.node_db = &f.ndb;
+        dbsvc.started = true;
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        mesh_stream_test_bind(&svc);
+        mesh_stream_test_reset();
+        mesh_vpn_wire(&svc);
+
+        /* 1. Armed onion-ingress loopback peer MUST report "tor", never "direct". */
+        net_set_onion_ingress_port(18033);
+        bool connected = false;
+        ASSERT_STR_EQ(
+            mesh_vpn_peer_transport(f.term_peer.noise_pub, &connected), "tor");
+        ASSERT(connected);
+
+        /* Clearnet peer reports "direct" while onlynet=onion is off. */
+        ASSERT_STR_EQ(mesh_vpn_peer_transport(f.resp_noise_pub, &connected),
+                      "direct");
+        ASSERT(connected);
+
+        /* Open a clearnet "ip" stream BEFORE flipping onlynet=onion. */
+        struct mesh_overlay_ip ip_peer, ip_resp;
+        ASSERT(mesh_overlay_derive_ip(f.term_peer.noise_pub, &ip_peer));
+        ASSERT(mesh_overlay_derive_ip(f.resp_noise_pub, &ip_resp));
+        struct mesh_overlay_table tbl;
+        mesh_overlay_table_init(&tbl);
+        uint8_t resp_pid[32];
+        memset(resp_pid, 0x66, 32);
+        ASSERT(mesh_overlay_table_add(&tbl, resp_pid, f.resp_noise_pub,
+                                      "resp").ok);
+        uint8_t pkt_v4[64];
+        size_t pkt_len =
+            build_ipv4_pkt(pkt_v4, ip_peer.ipv4, ip_resp.ipv4, 16);
+        mesh_tun_test_set_local_pubkey(f.term_peer.noise_pub);
+        ASSERT_EQ(mesh_tun_send_packet(pkt_v4, pkt_len, &tbl),
+                  MESH_OVERLAY_PKT_OK);
+
+        /* 2. Enable -onlynet=onion: stale clearnet peer must report offline
+         *    and be refused by both mesh_ping_start and mesh_tun_send_packet
+         *    (even though a clearnet "ip" stream was already open). */
+        netbase_set_onlynet_onion(true);
+        ASSERT_STR_EQ(mesh_vpn_peer_transport(f.resp_noise_pub, &connected),
+                      "offline");
+        ASSERT(!connected);
+        /* Inbound Tor onion-ingress peer remains reachable as "tor". */
+        ASSERT_STR_EQ(
+            mesh_vpn_peer_transport(f.term_peer.noise_pub, &connected), "tor");
+        ASSERT(connected);
+
+        uint32_t token = 0;
+        enum mesh_stream_refusal refusal = MESH_STREAM_OK;
+        ASSERT(!mesh_ping_start(f.resp_noise_pub, &token, &refusal));
+        ASSERT_EQ(refusal, MESH_STREAM_REFUSED_PEER_NOT_CONNECTED);
+        ASSERT_EQ(mesh_tun_send_packet(pkt_v4, pkt_len, &tbl),
+                  MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED);
+        PASS();
+    } _test_next:;
+
+    netbase_set_onlynet_onion(false);
+    net_set_onion_ingress_port(0);
+    mesh_vpn_shutdown();
+    mesh_tun_test_reset();
+    mesh_stream_test_reset();
+    mesh_stream_test_bind(NULL);
+    app_runtime_set_current(NULL);
+    if (a) {
+        a->transport = NULL;
+        if (a_queue)
+            mesh_loop_free_queue(a, a_queue);
+        p2p_node_release(a);
+    }
+    if (b) {
+        b->transport = NULL;
+        if (b_queue)
+            mesh_loop_free_queue(b, b_queue);
+        p2p_node_release(b);
+    }
+    free(a_queue);
+    free(b_queue);
+    if (nm.nodes) {
+        zcl_mutex_destroy(&nm.cs_nodes);
+        zcl_mutex_destroy(&nm.cs_last_node_id);
+    }
+    if (fixture_open)
+        mesh_term_fixture_close(&f);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_vpn(void)
 {
     int failures = 0;
@@ -845,6 +999,7 @@ int test_mesh_vpn(void)
     failures += run_tun_route_conflict_tests();
     failures += run_tun_v6_route_conflict_tests();
     failures += run_vpn_peer_transport_tests();
+    failures += run_vpn_privacy_transport_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);
     return failures;
 }

@@ -17,6 +17,7 @@
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
+#include "net/netbase.h"
 #include "net/noise_transport.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
@@ -204,6 +205,7 @@ void mesh_tun_shutdown(void)
 
 struct tun_send_visit {
     const uint8_t *peer_static;
+    const struct noise_transport_snapshot *require_session;
     const uint8_t *frame;
     size_t frame_len;
     bool sent;
@@ -214,10 +216,62 @@ static bool tun_send_visitor(struct mesh_stream *st, void *ctx)
     struct tun_send_visit *v = ctx;
     if (st->ended || memcmp(st->peer_static, v->peer_static, 32) != 0)
         return true;
+    if (v->require_session &&
+        (memcmp(st->transcript_hash, v->require_session->transcript_hash, 32) !=
+             0 ||
+         st->connection_generation != v->require_session->connection_generation))
+        return true;
     if (mesh_stream_send(st, v->frame, v->frame_len)) {
         v->sent = true;
         return false;
     }
+    return true;
+}
+
+static enum mesh_stream_refusal tun_open_stream(
+    const uint8_t peer_static[32], bool onion_only,
+    const struct noise_transport_snapshot *tor_session, uint64_t *sid_out)
+{
+    if (onion_only) {
+        if (!tor_session)
+            return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
+        return mesh_stream_open_bound(
+            MESH_TUN_SERVICE_NAME, peer_static, tor_session,
+            MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+            MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
+    }
+    struct boot_svc_ctx *svc = g_tun_ip_svc;
+    if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
+        struct noise_transport_snapshot snap;
+        struct p2p_node *direct = boot_mesh_find_transport_peer(
+            svc->msg_processor->net_mgr, peer_static, true, &snap);
+        if (direct) {
+            p2p_node_release(direct);
+            enum mesh_stream_refusal r = mesh_stream_open_bound(
+                MESH_TUN_SERVICE_NAME, peer_static, &snap,
+                MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+                MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
+            if (r == MESH_STREAM_OK)
+                return r;
+        }
+    }
+    return mesh_stream_open(MESH_TUN_SERVICE_NAME, peer_static,
+                            MESH_TUN_STREAM_WINDOW,
+                            (const uint8_t *)MESH_TUN_OPEN_MAGIC,
+                            MESH_TUN_OPEN_MAGIC_LEN, NULL, sid_out);
+}
+
+static bool tun_find_tor_session(const uint8_t peer_static[32],
+                                 struct noise_transport_snapshot *out)
+{
+    struct boot_svc_ctx *svc = g_tun_ip_svc;
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
+        return false;
+    struct p2p_node *tor_peer = boot_mesh_find_transport_peer(
+        svc->msg_processor->net_mgr, peer_static, false, out);
+    if (!tor_peer)
+        return false;
+    p2p_node_release(tor_peer);
     return true;
 }
 
@@ -237,12 +291,19 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
         atomic_fetch_add(&g_tun_out_refused, 1);
         return v;
     }
+    bool onion_only = netbase_onlynet_onion();
+    struct noise_transport_snapshot tor_snap;
+    if (onion_only && !tun_find_tor_session(peer->noise_pubkey, &tor_snap)) {
+        atomic_fetch_add(&g_tun_out_refused, 1);
+        return MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED;
+    }
     uint8_t frame[2u + MESH_OVERLAY_MTU];
     frame[0] = (uint8_t)((len >> 8) & 0xffu);
     frame[1] = (uint8_t)(len & 0xffu);
     memcpy(frame + 2, pkt, len);
     struct tun_send_visit visit = {
         .peer_static = peer->noise_pubkey,
+        .require_session = onion_only ? &tor_snap : NULL,
         .frame = frame,
         .frame_len = 2u + len,
         .sent = false,
@@ -250,28 +311,9 @@ enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     if (!visit.sent) {
         uint64_t sid = 0;
-        enum mesh_stream_refusal r = MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
-        struct boot_svc_ctx *svc = g_tun_ip_svc;
-        if (svc && svc->msg_processor && svc->msg_processor->net_mgr) {
-            struct noise_transport_snapshot snap;
-            struct p2p_node *direct = boot_mesh_find_transport_peer(
-                svc->msg_processor->net_mgr, peer->noise_pubkey, true, &snap);
-            if (direct) {
-                p2p_node_release(direct);
-                r = mesh_stream_open_bound(
-                    MESH_TUN_SERVICE_NAME, peer->noise_pubkey, &snap,
-                    MESH_TUN_STREAM_WINDOW,
-                    (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-                    MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
-            }
-        }
-        if (r != MESH_STREAM_OK) {
-            r = mesh_stream_open(
-                MESH_TUN_SERVICE_NAME, peer->noise_pubkey,
-                MESH_TUN_STREAM_WINDOW, (const uint8_t *)MESH_TUN_OPEN_MAGIC,
-                MESH_TUN_OPEN_MAGIC_LEN, NULL, &sid);
-        }
-        if (r == MESH_STREAM_OK)
+        if (tun_open_stream(peer->noise_pubkey, onion_only,
+                            onion_only ? &tor_snap : NULL, &sid) ==
+            MESH_STREAM_OK)
             mesh_stream_visit(MESH_TUN_SERVICE_NAME, tun_send_visitor, &visit);
     }
     if (!visit.sent) {
