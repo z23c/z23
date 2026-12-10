@@ -1142,6 +1142,120 @@ static bool zpd_context_budget_prepare(const char *workspace,
         zpd_context_budget_refuses(workspace, *task, root);
 }
 
+static bool zpd_write_padded_source(const char *workspace, const char *rel,
+                                    const char *prefix, size_t total_len)
+{
+    char path[600];
+    int n = snprintf(path, sizeof(path), "%s/%s", workspace, rel);
+    if (n <= 0 || (size_t)n >= sizeof(path) || total_len < strlen(prefix) + 8u)
+        return false;
+    char *buf = zcl_malloc(total_len + 1u, "zpd.pad");
+    if (!buf)
+        return false;
+    size_t plen = strlen(prefix);
+    memset(buf, ' ', total_len);
+    memcpy(buf, prefix, plen);
+    memcpy(buf + plen, "/*", 2u);
+    memcpy(buf + total_len - 3u, "*/\n", 3u);
+    buf[total_len] = '\0';
+    bool ok = zpd_write(path, buf);
+    free(buf);
+    return ok;
+}
+
+static bool zpd_load_context_wire(const char *workspace,
+                                  const char *context_root_hex,
+                                  size_t max_bytes,
+                                  struct vcs_zcode_agent_context_v1 *out)
+{
+    uint8_t root[32], *wire = NULL;
+    size_t len = 0;
+    bool ok = zcl_hex_decode_lower(context_root_hex, root, 32) &&
+        vcs_object_load_raw_bounded(workspace, root, max_bytes, &wire, &len) == 0 &&
+        vcs_zcode_agent_context_parse(wire, len, max_bytes, out) ==
+            VCS_ZCODE_AGENT_CONTEXT_OK;
+    free(wire);
+    return ok;
+}
+
+static bool zpd_context_waterfill_verify(const char *workspace,
+    const struct vcs_zcode_task_v1 *task, const uint8_t root[32],
+    size_t target_budget)
+{
+    struct zcode_agent_context_status st;
+    struct zcl_result res = zcode_agent_context_capture(
+        workspace, task, root, "fixture_waterfill_fn", &st);
+    if (!res.ok || !st.truncated || st.file_count != 3u)
+        return false;
+    struct vcs_zcode_agent_context_v1 ctx;
+    vcs_zcode_agent_context_init(&ctx);
+    bool ok = zpd_load_context_wire(workspace, st.context_root_sha3,
+                                    (size_t)task->max_context_bytes, &ctx);
+    if (ok) {
+        size_t def_n = ctx.files[0].content_len;
+        size_t small_n = ctx.files[1].content_len;
+        size_t call_n = ctx.files[2].content_len;
+        ok = ctx.file_count == 3u &&
+            strcmp(ctx.files[0].path, "app/a_def.c") == 0 &&
+            strcmp(ctx.files[1].path, "src/m_caller.c") == 0 &&
+            strcmp(ctx.files[2].path, "src/z_caller.c") == 0 &&
+            def_n == (target_budget * 60u) / 100u &&
+            def_n > call_n &&
+            small_n == ctx.files[1].full_file_bytes &&
+            call_n >= (target_budget / 4u) / 3u &&
+            def_n + small_n + call_n == target_budget;
+        if (!ok) printf("waterfill verify: files=%zu %s=%zu %s=%zu %s=%zu\n",
+                        ctx.file_count, ctx.files[0].path, def_n,
+                        ctx.files[1].path, small_n, ctx.files[2].path, call_n);
+    }
+    vcs_zcode_agent_context_free(&ctx);
+    return ok;
+}
+
+static bool zpd_context_waterfill_priority(const char *workspace,
+    struct vcs_zcode_task_v1 task)
+{
+    const char *sym = "fixture_waterfill_fn";
+    const size_t overhead = VCS_ZCODE_AGENT_CONTEXT_FIXED_BYTES + strlen(sym) +
+        3u * (VCS_ZCODE_AGENT_CONTEXT_ENTRY_FIXED_BYTES +
+              VCS_ZCODE_AGENT_CONTEXT_PATH_MAX);
+    bool ok = zpd_write_padded_source(workspace, "app/a_def.c",
+        "int fixture_waterfill_fn(void)\n{\n    return 7;\n}\n", 5000u) &&
+        zpd_write_padded_source(workspace, "src/m_caller.c",
+            "int fixture_waterfill_fn(void);\nint m_use(void)\n{\n    return fixture_waterfill_fn();\n}\n",
+            400u) &&
+        zpd_write_padded_source(workspace, "src/z_caller.c",
+            "int fixture_waterfill_fn(void);\nint z_use(void)\n{\n    return fixture_waterfill_fn();\n}\n",
+            400u) &&
+        vcs_tree_capture_path(workspace, task.source_root) == VCS_OK;
+    if (!ok) return false;
+    /* 1. Alphabetically-first def_path (5000 B) + two 400 B callers fit in
+     * 6400 B: must succeed completely with zero spurious refusal. */
+    task.max_context_bytes = overhead + 6400u;
+    uint8_t root[32];
+    struct zcode_agent_context_status st;
+    ok = vcs_zcode_task_root(&task, root) == VCS_ZCODE_DEV_OK;
+    struct zcl_result complete = ok
+        ? zcode_agent_context_capture_complete(workspace, &task, root, sym, &st)
+        : ZCL_ERR(-1, "root");
+    ok = ok && complete.ok && !st.truncated && st.file_count == 3u &&
+        st.excerpt_bytes == 5800u;
+    if (!ok) printf("waterfill step1: ok=%d trunc=%d files=%zu bytes=%zu msg=%s\n",
+                    complete.ok, st.truncated, st.file_count, st.excerpt_bytes,
+                    complete.message);
+    /* 2. Tight 5000 B budget with 5000 B def + 400 B caller + 5000 B caller:
+     * DEF gets 60% capped priority (3000 B > 1600 B caller), small caller
+     * stays full (400 B), and zero bytes are stranded. */
+    ok = ok && zpd_write_padded_source(workspace, "src/z_caller.c",
+        "int fixture_waterfill_fn(void);\nint z_use(void)\n{\n    return fixture_waterfill_fn();\n}\n",
+        5000u) &&
+        vcs_tree_capture_path(workspace, task.source_root) == VCS_OK;
+    task.max_context_bytes = overhead + 5000u;
+    ok = ok && vcs_zcode_task_root(&task, root) == VCS_ZCODE_DEV_OK &&
+        zpd_context_waterfill_verify(workspace, &task, root, 5000u);
+    return ok;
+}
+
 static bool zpd_capture_truncation_refuses(const char *workspace,
     const char *task_workspace, const char *task_hex)
 {
@@ -1177,6 +1291,7 @@ static bool zpd_capture_truncation_refuses(const char *workspace,
         if (!ok) printf("legacy context truncation: ok=%d truncated=%d detail=%s\n",
                          legacy.ok, captured.truncated, legacy.message);
     }
+    ok = ok && zpd_context_waterfill_priority(workspace, task);
     return ok;
 }
 

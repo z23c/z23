@@ -21,9 +21,19 @@
 
 #define ZAC_CAPTURE_READ_MAX (4u * 1024u * 1024u)
 
+enum zac_role {
+    ZAC_ROLE_DEF = 0,
+    ZAC_ROLE_DECL = 1,
+    ZAC_ROLE_CALLER = 2,
+    ZAC_ROLE_INCLUDE = 3,
+};
+
 struct zac_path {
     char path[VCS_ZCODE_AGENT_CONTEXT_PATH_MAX + 1u];
     uint32_t line;
+    uint8_t role;
+    size_t wanted_bytes;
+    size_t alloc_bytes;
     uint64_t byte_offset;
     struct platform_positioned_file_snapshot snapshot;
 };
@@ -40,7 +50,7 @@ static int zac_path_cmp(const void *a, const void *b)
 }
 
 static bool zac_add_path(struct zac_path *paths, size_t *count,
-                         const char *path, int line)
+                         const char *path, int line, uint8_t role)
 {
     if (!path || !path[0] || !vcs_package_path_valid(path) ||
         strlen(path) > VCS_ZCODE_AGENT_CONTEXT_PATH_MAX)
@@ -48,12 +58,14 @@ static bool zac_add_path(struct zac_path *paths, size_t *count,
     for (size_t i = 0; i < *count; i++) {
         if (strcmp(paths[i].path, path) == 0) {
             if (paths[i].line <= 1 && line > 1) paths[i].line = (uint32_t)line;
+            if (role < paths[i].role) paths[i].role = role;
             return true;
         }
     }
     if (*count >= VCS_ZCODE_AGENT_CONTEXT_MAX_FILES) return false;
     (void)snprintf(paths[*count].path, sizeof(paths[*count].path), "%s", path);
     paths[*count].line = line > 0 ? (uint32_t)line : 1u;
+    paths[*count].role = role;
     (*count)++;
     return true;
 }
@@ -63,21 +75,25 @@ static bool zac_select_paths(struct codeindex *ci, const struct ci_symbol *sym,
                              bool *truncated)
 {
     *count = 0; *truncated = false;
-    if (!zac_add_path(paths, count, sym->def_path, sym->def_line) ||
-        !zac_add_path(paths, count, sym->decl_path, sym->decl_line))
+    if (!zac_add_path(paths, count, sym->def_path, sym->def_line,
+                      ZAC_ROLE_DEF) ||
+        !zac_add_path(paths, count, sym->decl_path, sym->decl_line,
+                      ZAC_ROLE_DECL))
         *truncated = true;
     struct ci_ref refs[7];
     int n = codeindex_callers_for_symbol(ci, sym, refs, 7);
     if (n < 0) return false;
     for (int i = 0; i < n; i++)
-        if (!zac_add_path(paths, count, refs[i].ref_file, refs[i].ref_line))
+        if (!zac_add_path(paths, count, refs[i].ref_file, refs[i].ref_line,
+                          ZAC_ROLE_CALLER))
             *truncated = true;
     char includes[7][256];
     const char *primary = sym->def_path[0] ? sym->def_path : sym->decl_path;
     n = primary[0] ? codeindex_includes_of_file(ci, primary, includes, 7) : 0;
     if (n < 0) return false;
     for (int i = 0; i < n; i++)
-        if (!zac_add_path(paths, count, includes[i], 1)) *truncated = true;
+        if (!zac_add_path(paths, count, includes[i], 1, ZAC_ROLE_INCLUDE))
+            *truncated = true;
     qsort(paths, *count, sizeof(paths[0]), zac_path_cmp);
     return *count > 0;
 }
@@ -261,6 +277,116 @@ static struct zcl_result zac_capture_inputs(
     return ZCL_OK;
 }
 
+static bool zac_stat_wanted(const char *workspace, struct zac_path *paths,
+                            size_t path_count)
+{
+    for (size_t i = 0; i < path_count; i++) {
+        struct platform_positioned_file file;
+        struct platform_positioned_file_snapshot before;
+        if (!zac_open_nonempty_source(&file, workspace, paths[i].path, &before))
+            return false; // raw-return-ok:caller-returns-zcl-err
+        platform_positioned_file_close(&file);
+        paths[i].wanted_bytes = before.size < VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX
+            ? (size_t)before.size : VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX;
+        paths[i].alloc_bytes = 0;
+    }
+    return true;
+}
+
+static size_t zac_tier_cap(const struct zac_path *p, size_t cap_each)
+{
+    return p->wanted_bytes < cap_each ? p->wanted_bytes : cap_each;
+}
+
+static bool zac_in_tier(const struct zac_path *p, uint8_t role_min,
+                        uint8_t role_max)
+{
+    return p->role >= role_min && p->role <= role_max;
+}
+
+static size_t zac_count_needing(const struct zac_path *paths, size_t path_count,
+                                uint8_t role_min, uint8_t role_max,
+                                size_t cap_each)
+{
+    size_t need = 0;
+    for (size_t i = 0; i < path_count; i++) {
+        if (zac_in_tier(&paths[i], role_min, role_max) &&
+            paths[i].alloc_bytes < zac_tier_cap(&paths[i], cap_each))
+            need++;
+    }
+    return need;
+}
+
+static size_t zac_waterfill_pass(struct zac_path *paths, size_t path_count,
+                                 uint8_t role_min, uint8_t role_max,
+                                 size_t cap_each, size_t rem, size_t need)
+{
+    size_t share = rem / need;
+    size_t extra = rem % need;
+    size_t spent = 0;
+    for (size_t i = 0; i < path_count; i++) {
+        if (!zac_in_tier(&paths[i], role_min, role_max))
+            continue;
+        size_t cap = zac_tier_cap(&paths[i], cap_each);
+        if (paths[i].alloc_bytes >= cap)
+            continue;
+        size_t give = share;
+        if (extra > 0) {
+            give++;
+            extra--;
+        }
+        size_t room = cap - paths[i].alloc_bytes;
+        if (give > room) give = room;
+        paths[i].alloc_bytes += give;
+        spent += give;
+    }
+    return spent;
+}
+
+static void zac_waterfill_tier(struct zac_path *paths, size_t path_count,
+                               uint8_t role_min, uint8_t role_max,
+                               size_t cap_each, size_t *rem)
+{
+    while (*rem > 0) {
+        size_t need = zac_count_needing(paths, path_count, role_min, role_max,
+                                        cap_each);
+        if (need == 0)
+            return;
+        size_t spent = zac_waterfill_pass(paths, path_count, role_min, role_max,
+                                          cap_each, *rem, need);
+        if (spent == 0)
+            return;
+        *rem -= spent;
+    }
+}
+
+static void zac_allocate_budgets(struct zac_path *paths, size_t path_count,
+                                 size_t budget)
+{
+    size_t rem = budget;
+    size_t floor = (budget / 4u) / path_count;
+    if (floor == 0)
+        floor = 1u;
+    for (size_t i = 0; i < path_count; i++) {
+        size_t base = paths[i].wanted_bytes < floor ? paths[i].wanted_bytes : floor;
+        paths[i].alloc_bytes = base;
+        rem -= base;
+    }
+    size_t def_cap = (budget / 100u) * 60u + ((budget % 100u) * 60u) / 100u;
+    if (def_cap < floor)
+        def_cap = floor;
+    zac_waterfill_tier(paths, path_count, ZAC_ROLE_DEF, ZAC_ROLE_DEF, def_cap, &rem);
+    zac_waterfill_tier(paths, path_count, ZAC_ROLE_DECL, ZAC_ROLE_DECL,
+                       VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX, &rem);
+    zac_waterfill_tier(paths, path_count, ZAC_ROLE_CALLER, ZAC_ROLE_CALLER,
+                       VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX, &rem);
+    zac_waterfill_tier(paths, path_count, ZAC_ROLE_INCLUDE, ZAC_ROLE_INCLUDE,
+                       VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX, &rem);
+    /* Reclaim any unused surplus across all roles so no budget is stranded. */
+    zac_waterfill_tier(paths, path_count, ZAC_ROLE_DEF, ZAC_ROLE_INCLUDE,
+                       VCS_ZCODE_AGENT_CONTEXT_EXCERPT_MAX, &rem);
+}
+
 static struct zcl_result zac_capture_files(const char *workspace,
     const struct vcs_zcode_task_v1 *task, const char *query,
     struct zac_path *paths, size_t path_count,
@@ -276,13 +402,13 @@ static struct zcl_result zac_capture_files(const char *workspace,
             "max_context_bytes=%llu leaves no source excerpt after overhead=%zu; "
             "replan with a larger context budget; no context stored",
             (unsigned long long)task->max_context_bytes, overhead);
+    if (!zac_stat_wanted(workspace, paths, path_count))
+        return ZCL_ERR(-1, "selected source file changed or could not be read");
+    zac_allocate_budgets(paths, path_count, budget);
     for (size_t i = 0; i < path_count; i++) {
-        size_t left = path_count - i;
-        size_t share = left > 0 ? budget / left : 0;
-        if (!zac_capture_file(workspace, &paths[i], &context->files[i], share,
-                              truncated))
+        if (!zac_capture_file(workspace, &paths[i], &context->files[i],
+                              paths[i].alloc_bytes, truncated))
             return ZCL_ERR(-1, "selected source file changed or could not be read");
-        budget -= context->files[i].content_len;
         context->file_count++;
     }
     return ZCL_OK;
