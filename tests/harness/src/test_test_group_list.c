@@ -10,6 +10,7 @@
 #include "test/windows_compat.h"
 #include "test/test_core.h"
 #include "test/test_home_isolation.h"
+#include "base/safe_alloc.h"
 #include "command/native_command.h"
 #include "controllers/agent_impact_rules.h"
 #include "json/json.h"
@@ -160,6 +161,52 @@ static int test_exact_set_and_suggest(void)
         ASSERT_STR_EQ(out, "spec_gamma\n");
         PASS();
     } _test_next:;
+    return failures;
+}
+
+static int test_proof_exact_and_legacy(void)
+{
+    int failures = 0;
+    struct tglt t = {0};
+    TEST("proof IDs preserve first selection order and fold only complete umbrellas") {
+        const char *exact[] = {"--resolve-proof", "spec_gamma", "test_alpha",
+                               "spec_gamma", "test_alpha_shard_02"};
+        const char *mixed[] = {"--resolve-proof", "spec_gamma", "test_alpha",
+                               "test_alpha_shard_02", "test_focus", "alpha"};
+        const char *bad[] = {"--resolve-proof", "spec_gamma", "missing"};
+        char out[TGL_T_OUT], err[TGL_T_OUT];
+        ASSERT(tglt_setup(&t, "proof", TGLT_RUNNER));
+        ASSERT(tglt_put(t.registry,
+            "ZCL_TEST_GROUP(alpha)\nZCL_TEST_GROUP(alpha_shard_01)\n"
+            "ZCL_TEST_GROUP(alpha_shard_02)\nZCL_SPEC_GROUP(gamma)\n"
+            "ZCL_SPEC_GROUP(gamma_more)\nZCL_TEST_GROUP(test_focus)\n"
+            "ZCL_TEST_GROUP(test_focus_more)\n"));
+        ASSERT(tglt_put(t.umbrellas,
+            "ZCL_TEST_GROUP_UMBRELLA(\"test_alpha\", \"test_alpha_shard_*\")\n"));
+        ASSERT_EQ(tglt_run(&t, exact, 5, out, err), 0);
+        ASSERT_STR_EQ(out, "spec_gamma\ntest_alpha\ntest_alpha_shard_02\n");
+        ASSERT_EQ(tglt_run(&t, mixed, 6, out, err), 0);
+        ASSERT_STR_EQ(out, "spec_gamma\ntest_alpha_shard_02\ntest_test_focus\n"
+                           "test_test_focus_more\ntest_alpha_shard_01\n");
+        ASSERT_EQ(tglt_run(&t, bad, 3, out, err), 1);
+        ASSERT(out[0] == '\0');
+        /* The third vector is the selection, after registry and operands. */
+        zcl_alloc_fault_fail_nth("tgl_strs", 3);
+        int rc = tglt_run(&t, exact, 5, out, err);
+        bool fired = zcl_alloc_fault_armed_label() == NULL;
+        zcl_alloc_fault_clear();
+        ASSERT(fired && rc == 1 && out[0] == '\0');
+        ASSERT(tglt_put(t.umbrellas, "malformed\n"));
+        ASSERT_EQ(tglt_run(&t, exact, 5, out, err), 1);
+        ASSERT(out[0] == '\0');
+        ASSERT(tglt_put(t.umbrellas, "/* none */\n"));
+        ASSERT(tglt_put(t.registry, "ZCL_SPEC_GROUP(gamma)\nZCL_TEST_GROUP(alpha)\n"
+                                    "ZCL_TEST_GROUP(test_alpha)\n"));
+        ASSERT_EQ(tglt_run(&t, exact, 3, out, err), 1);
+        ASSERT(out[0] == '\0');
+        PASS();
+    } _test_next:;
+    if (t.root[0]) test_rm_rf_recursive(t.root);
     return failures;
 }
 
@@ -418,6 +465,7 @@ int test_test_group_list(void)
     failures += test_report_verdicts();
     failures += test_params_gated_refusal();
     failures += test_exact_set_and_suggest();
+    failures += test_proof_exact_and_legacy();
     failures += test_summary_and_find();
     failures += test_leaf_end_to_end();
     failures += test_registry_read_error();

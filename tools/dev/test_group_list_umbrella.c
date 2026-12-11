@@ -264,21 +264,30 @@ static int um_fold(struct tgl_ctx *c, const struct tgl_strs *sel)
     return ok ? 0 : 1;
 }
 
+static bool proof_add(struct tgl_strs *sel, const char *name)
+{
+    return tgl_strs_has(sel, name) || tgl_strs_push(sel, name, strlen(name));
+}
+
 /* One plan token: the exact primary must exist and the union must be
  * non-empty. Adds the union to `sel` in first-selection order. */
 static bool proof_token(struct tgl_ctx *c, const char *needle,
                         struct tgl_strs *sel)
 {
     size_t family = 0;
-    if (!tgl_resolve_exact(c, needle, NULL))
+    const char *primary;
+    if (!tgl_resolve_exact(c, needle, &primary))
         return false;
+    /* Only a canonical ID selects itself alone. A legacy token can itself
+     * start with test_ or spec_, so compare the resolved name. */
+    if (strcmp(needle, primary) == 0)
+        return proof_add(sel, primary);
     for (size_t i = 0; i < c->reg.n; i++) {
         const char *cand = c->reg.v[i];
         if (!tgl_token_selects(c, needle, cand))
             continue;
         family++;
-        if (!tgl_strs_has(sel, cand) &&
-            !tgl_strs_push(sel, cand, strlen(cand)))
+        if (!proof_add(sel, cand))
             return false;
     }
     return family > 0;
