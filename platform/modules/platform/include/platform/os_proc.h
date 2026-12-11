@@ -129,6 +129,7 @@ struct os_proc_mem {
     int64_t cgroup_max;        /* cgroup v2 memory.max, -1 if unset/unavailable */
     int64_t sys_total_bytes;   /* platform host-memory total */
     int64_t sys_avail_bytes;   /* platform reclaimable/available memory */
+    int64_t sys_commit_avail_bytes; /* Windows commit headroom, -1 elsewhere */
     /* memory.stat rows for the same cgroup the three fields above came
      * from, all -1 off a cgroup v2 host. */
     struct os_proc_cgroup_mem_stat cgroup_stat;
@@ -208,8 +209,27 @@ int os_proc_page_mapped(const void *page, size_t page_size);
  * -1 on any read/parse failure. */
 int64_t os_proc_uptime_seconds(void);
 
-/* 1-minute load average in hundredths, or -1 if unreadable (never 0). */
+/* 1-minute load average in hundredths, or -1 if unavailable (Windows). */
 int64_t os_proc_load1_centi(void);
+
+#if defined(_WIN32)
+#define OS_PROC_WINDOWS_CPU_SAMPLE_MS 100
+/* Host CPU busy fraction in [0, 1], or -1 without a usable interval.
+ * Nonblocking. An absent or stale baseline is primed on the current call.
+ * Calls before the minimum interval and multi-group hosts return unknown. */
+double os_proc_windows_cpu_utilization(void);
+void os_proc_windows_cpu_reset(void);
+#endif
+
+#if defined(_WIN32) || defined(ZCL_TESTING)
+struct os_proc_cpu_times {
+    uint64_t idle, kernel, user;
+};
+#endif
+#ifdef ZCL_TESTING
+double os_proc_windows_cpu_delta_for_test(struct os_proc_cpu_times before,
+                                          struct os_proc_cpu_times after);
+#endif
 
 /* Whole-machine uptime in seconds (boot-relative), or -1 where the platform
  * cannot say. Unlike os_proc_uptime_seconds() this is not the process age. */

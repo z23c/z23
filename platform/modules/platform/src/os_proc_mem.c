@@ -428,6 +428,7 @@ bool os_proc_mem_read(struct os_proc_mem *out)
     out->rss_file_bytes = -1;
     out->rss_shmem_bytes = -1;
     out->rss_components_available = false;
+    out->sys_commit_avail_bytes = -1;
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS counters;
     memset(&counters, 0, sizeof(counters));
@@ -449,6 +450,8 @@ bool os_proc_mem_read(struct os_proc_mem *out)
     if (GlobalMemoryStatusEx(&memory)) {
         out->sys_total_bytes = (int64_t)memory.ullTotalPhys;
         out->sys_avail_bytes = (int64_t)memory.ullAvailPhys;
+        if (memory.ullAvailPageFile <= INT64_MAX)
+            out->sys_commit_avail_bytes = (int64_t)memory.ullAvailPageFile;
     } else {
         out->sys_total_bytes = -1;
         out->sys_avail_bytes = -1;
@@ -850,3 +853,88 @@ bool os_proc_io_read(struct os_proc_io *out)
     return false;
 #endif
 }
+
+#if defined(_WIN32) || defined(ZCL_TESTING)
+static double os_proc_windows_cpu_delta(struct os_proc_cpu_times before,
+                                        struct os_proc_cpu_times after)
+{
+    if (after.idle < before.idle || after.kernel < before.kernel ||
+        after.user < before.user)
+        return -1.0;
+    uint64_t idle = after.idle - before.idle;
+    uint64_t kernel = after.kernel - before.kernel;
+    uint64_t user = after.user - before.user;
+    if (idle > kernel || kernel > UINT64_MAX - user || kernel + user == 0)
+        return -1.0;
+    /* GetSystemTimes includes idle time in kernel time. */
+    return (double)((kernel - idle) + user) / (double)(kernel + user);
+}
+#endif
+
+#ifdef ZCL_TESTING
+double os_proc_windows_cpu_delta_for_test(struct os_proc_cpu_times before,
+                                          struct os_proc_cpu_times after)
+{
+    return os_proc_windows_cpu_delta(before, after);
+}
+#endif
+
+#if defined(_WIN32)
+/* Long gaps would average recent load changes with old CPU activity. */
+#define OS_PROC_WINDOWS_CPU_MAX_SAMPLE_MS 2000
+static SRWLOCK g_cpu_sample_lock = SRWLOCK_INIT;
+static struct {
+    struct os_proc_cpu_times times;
+    ULONGLONG ms;
+    bool valid;
+} g_cpu_sample;
+
+static uint64_t os_proc_filetime_ticks(FILETIME time)
+{
+    return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+}
+
+static double os_proc_windows_cpu_sample(void)
+{
+    ULONGLONG now = GetTickCount64();
+    bool have_interval = g_cpu_sample.valid && now >= g_cpu_sample.ms;
+    ULONGLONG elapsed = have_interval ? now - g_cpu_sample.ms : 0;
+    if (have_interval && elapsed < OS_PROC_WINDOWS_CPU_SAMPLE_MS)
+        return -1.0;
+
+    FILETIME idle, kernel, user;
+    if (!GetSystemTimes(&idle, &kernel, &user)) {
+        g_cpu_sample.valid = false;
+        return -1.0;
+    }
+    struct os_proc_cpu_times sample = {
+        os_proc_filetime_ticks(idle), os_proc_filetime_ticks(kernel),
+        os_proc_filetime_ticks(user),
+    };
+    double busy = -1.0;
+    if (have_interval && elapsed <= OS_PROC_WINDOWS_CPU_MAX_SAMPLE_MS)
+        busy = os_proc_windows_cpu_delta(g_cpu_sample.times, sample);
+    g_cpu_sample.times = sample;
+    g_cpu_sample.ms = now;
+    g_cpu_sample.valid = true;
+    return busy;
+}
+
+double os_proc_windows_cpu_utilization(void)
+{
+    /* GetSystemTimes can be group-local on hosts with multiple groups. */
+    if (GetActiveProcessorGroupCount() != 1)
+        return -1.0;
+    AcquireSRWLockExclusive(&g_cpu_sample_lock);
+    double busy = os_proc_windows_cpu_sample();
+    ReleaseSRWLockExclusive(&g_cpu_sample_lock);
+    return busy;
+}
+
+void os_proc_windows_cpu_reset(void)
+{
+    AcquireSRWLockExclusive(&g_cpu_sample_lock);
+    g_cpu_sample.valid = false;
+    ReleaseSRWLockExclusive(&g_cpu_sample_lock);
+}
+#endif

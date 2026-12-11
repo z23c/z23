@@ -1380,6 +1380,36 @@ static int os_proc_io_and_peak_rss_checks(void)
     return failures;
 }
 
+#ifdef ZCL_TESTING
+static int os_proc_windows_cpu_delta_checks(void)
+{
+    const struct os_proc_cpu_times before = {100, 200, 300};
+    const struct {
+        struct os_proc_cpu_times after;
+        double busy;
+    } cases[] = {
+        {{140, 240, 300}, 0.0},            /* all idle */
+        {{130, 240, 320}, 0.5},            /* kernel, idle and user */
+        {{100, 240, 320}, 1.0},            /* saturated */
+        {{100, 200, 300}, -1.0},           /* zero delta */
+        {{99, 240, 320}, -1.0},            /* wrapped idle */
+        {{100, 199, 320}, -1.0},           /* wrapped kernel */
+        {{100, 240, 299}, -1.0},           /* wrapped user */
+        {{141, 240, 320}, -1.0},           /* idle exceeds kernel */
+        {{100, UINT64_MAX, 501}, -1.0},    /* sum overflow */
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        double busy = os_proc_windows_cpu_delta_for_test(before, cases[i].after);
+        if (busy != cases[i].busy) {
+            printf("  FAIL: Windows CPU delta case %zu (busy fraction %g)\n", i, busy);
+            failures++;
+        }
+    }
+    return failures;
+}
+#endif
+
 int test_os_proc(void);
 int test_os_proc(void)
 {
@@ -1417,6 +1447,9 @@ int test_os_proc(void)
     failures += os_proc_numeric_parser_checks();
     failures += os_proc_arena_cap_default_checks();
     failures += os_proc_io_and_peak_rss_checks();
+#ifdef ZCL_TESTING
+    failures += os_proc_windows_cpu_delta_checks();
+#endif
 
     /* Final defensive reset so later tests in the same process never see a
      * stuck override. */

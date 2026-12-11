@@ -87,9 +87,9 @@ struct fleet_fanout_weight_entry {
     uint64_t weight_ms;
 };
 
-/* Build a deterministic fanout plan with the maximum number of tasks
- * assigned within machine eligibility and slot limits. Prefer longest-first
- * placement among tasks with the same number of eligible machines.
+/* Build a deterministic fanout plan within machine eligibility, slot and RAM
+ * limits. Prefer longest-first placement among tasks with the same number of
+ * eligible machines.
  * Requires min_spare_pct in [0, 90]. Never performs I/O or heap allocation.
  * Returns false only on invalid arguments. */
 bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,

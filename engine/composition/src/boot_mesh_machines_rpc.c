@@ -223,6 +223,9 @@ static void mesh_machine_compute_json(struct json_value *item,
     bool ok = mesh_machine_compute_scalars(compute, &clean) &&
               mesh_machine_compute_int(compute, "disk_free_mib",
                                        MESH_STATUS_COMPUTE_DISK_MAX_MIB, &clean) &&
+              mesh_machine_compute_int(compute, "cpu_busy_pct", 100, &clean) &&
+              mesh_machine_compute_int(compute, "ram_commit_avail_mib",
+                                       16 * 1024 * 1024, &clean) &&
               mesh_machine_compute_ai(compute, &clean);
     if (ok && json_size(&clean) > 0)
         (void)json_push_kv(item, "compute", &clean);

@@ -8,6 +8,7 @@
 
 #include "base/safe_alloc.h"
 #include "command/native_command.h"
+#include "command/native_dev_fleet_fanout_internal.h"
 #include "command/native_dev_fleet_job.h"
 #include "command/native_host_compute_policy.h"
 #include "config/boot_mesh_status_compute.h"
@@ -97,7 +98,7 @@ static const char *ff_find_skip_reason(const struct fleet_fanout_plan *plan,
     return NULL;
 }
 
-static int test_lpt_heterogeneous_pool(void)
+static int case_lpt_heterogeneous_pool(void)
 {
     int failures = 0;
     TEST("fanout LPT: 3-host heterogeneous pool (r2 32c, r1 32c, r5 24c) >2x speedup") {
@@ -140,7 +141,7 @@ _test_next:;
     return failures;
 }
 
-static int test_filtering_and_fallback(void)
+static int case_filtering_and_fallback(void)
 {
     int failures = 0;
     TEST("fanout filter: all 7 fail-closed skip reasons and local fallback") {
@@ -197,7 +198,7 @@ _test_next:;
     return failures;
 }
 
-static int test_fallback_compatibility(void)
+static int case_fallback_compatibility(void)
 {
     int failures = 0;
     TEST("fanout fallback: each requirement is checked with or without an eligible remote") {
@@ -229,7 +230,7 @@ _test_next:;
     return failures;
 }
 
-static int test_unassigned_tasks(void)
+static int case_unassigned_tasks(void)
 {
     int failures = 0;
     TEST("fanout accounting: slow remote-only work survives and incompatible work is counted") {
@@ -262,7 +263,7 @@ _test_next:;
     return failures;
 }
 
-static int test_machine_job_limits(void)
+static int case_machine_job_limits(void)
 {
     int failures = 0;
     TEST("fanout capacity: a one-job host spills the second task or leaves it unassigned") {
@@ -300,7 +301,44 @@ _test_next:;
     return failures;
 }
 
-static int test_constrained_task_first(void)
+static int case_aggregate_ram(void)
+{
+    int failures = 0;
+    TEST("fanout capacity: concurrent tasks share each host's RAM budget") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("fast", "windows-x86_64", 32, 80, 1024, true, false, false),
+            ff_make_machine("slow", "windows-x86_64", 4, 80, 1024, true, false, false),
+        };
+        const struct fleet_fanout_task tasks[] = {
+            ff_make_task("first", 2000, "", 1024, true, false),
+            ff_make_task("second", 1000, "", 1024, true, false),
+        };
+        struct fleet_fanout_plan plan;
+
+        ASSERT(pool[0].max_concurrent_jobs >= 2);
+        ASSERT(fleet_fanout_plan_build(pool, 1, tasks, 2, 20, &plan));
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.unassigned_count, 1);
+        ASSERT_EQ(plan.assignments[0].task_index, 0);
+
+        pool[0].is_local = true;
+        ASSERT(fleet_fanout_plan_build(pool, 1, tasks, 2, 20, &plan));
+        ASSERT(plan.fell_back_to_local);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.unassigned_count, 1);
+
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 2, 20, &plan));
+        ASSERT(!plan.fell_back_to_local);
+        ASSERT_EQ(plan.machine_task_count[0], 1);
+        ASSERT_EQ(plan.machine_task_count[1], 1);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_constrained_task_first(void)
 {
     int failures = 0;
     TEST("fanout capacity: a short high-RAM task gets the only compatible slot") {
@@ -328,7 +366,7 @@ _test_next:;
     return failures;
 }
 
-static int test_augmenting_path_assignment(void)
+static int case_augmenting_path_assignment(void)
 {
     int failures = 0;
     TEST("fanout capacity: moving one task opens a slot for another") {
@@ -337,7 +375,7 @@ static int test_augmenting_path_assignment(void)
             ff_make_machine("M2", "linux-x86_64", 8, 80, 8192, true, false, false),
             ff_make_machine("M3", "linux-aarch64", 16, 80, 8192, true, true, false),
         };
-        const struct fleet_fanout_task tasks[] = {
+        struct fleet_fanout_task tasks[] = {
             ff_make_task("A", 4000, "linux-x86_64", 0, true, false),
             ff_make_task("B", 3000, "", 0, true, true),
             ff_make_task("C", 1000, "", 0, true, true),
@@ -358,13 +396,25 @@ static int test_augmenting_path_assignment(void)
         ASSERT_EQ(plan.machine_load_ms[1], 16000);
         ASSERT_EQ(plan.machine_load_ms[2], 6000);
         ASSERT_EQ(plan.predicted_makespan_ms, 16000);
+
+        for (size_t m = 0; m < 3; m++) {
+            pool[m].max_concurrent_jobs = 2;
+            pool[m].ram_free_mb = 1024;
+            tasks[m].min_ram_mb = 1024;
+        }
+        ASSERT(fleet_fanout_plan_build(pool, 3, tasks, 3, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 3);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        for (size_t m = 0; m < 3; m++)
+            ASSERT_EQ(plan.machine_task_count[m], 1);
+        ASSERT_EQ(plan.assignments[0].machine_index, 1);
         PASS();
     }
 _test_next:;
     return failures;
 }
 
-static int test_weights_tsv_parser(void)
+static int case_weights_tsv_parser(void)
 {
     int failures = 0;
     TEST("fanout weights: parse comments, malformed, over-range, duplicates, CRLF") {
@@ -416,7 +466,7 @@ static const struct fleet_fanout_machine ff_mixed_pool[] = {
      .has_c23 = true, .healthy = true, .max_concurrent_jobs = 4},
 };
 
-static int test_portable_whole_jobs(void)
+static int case_portable_whole_jobs(void)
 {
     int failures = 0;
     TEST("fanout placement: portable whole jobs balance across Linux and Windows") {
@@ -436,7 +486,7 @@ _test_next:;
     return failures;
 }
 
-static int test_placement_requirements(void)
+static int case_placement_requirements(void)
 {
     int failures = 0;
     TEST("fanout placement: OS, exact toolchain and disk floors fail closed") {
@@ -475,7 +525,8 @@ static const char *ff_rpc_body;
     "{\"pairing_id\":\"" pairing "\",\"pairing_state\":\"active\"," \
     "\"observation_state\":\"fresh\",\"live_reachability\":\"online\"," \
     "\"compute\":{\"arch\":\"fixture-arch\",\"cpu_cores\":32," \
-    "\"spare_cores_centi\":2560,\"ram_avail_mib\":32768,\"c23_ready\":true," \
+    "\"spare_cores_centi\":2560,\"cpu_busy_pct\":20," \
+    "\"ram_avail_mib\":32768,\"ram_commit_avail_mib\":32768,\"c23_ready\":true," \
     "\"os\":\"Win32\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\",\"disk_free_mib\":8192}}"
 
 static char *ff_mock_rpc(const char *method, const char *params)
@@ -518,7 +569,7 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
     return n >= 0 && (size_t)n < cap ? 0 : -1;
 }
 
-static int test_dry_run_command_handler(void)
+static int case_dry_run_command_handler(void)
 {
     int failures = 0;
     static const char pool_json[] =
@@ -616,7 +667,7 @@ _test_next:;
     return failures;
 }
 
-static int test_live_command_handler(void)
+static int case_live_command_handler(void)
 {
     int failures = 0;
     TEST("dev.fleet.fanout handler: synthetic machines are refused before live dispatch") {
@@ -672,7 +723,7 @@ static void ff_require_more_ram_for_second_task(struct fleet_fanout_task *tasks,
         tasks[1].min_ram_mb = 65536;
 }
 
-static int test_partial_live_plan(void)
+static int case_partial_live_plan(void)
 {
     int failures = 0;
     TEST("dev.fleet.fanout handler: partially assigned live plan refuses before dispatch") {
@@ -704,7 +755,7 @@ _test_next:;
     return failures;
 }
 
-static int test_mesh_pool_shapes(void)
+static int case_mesh_pool_shapes(void)
 {
     int failures = 0;
     TEST("dev.fleet.fanout pool: dry run parses mesh_machines pairing and observation rows") {
@@ -758,7 +809,7 @@ static const struct json_value *ff_reply_assignment(const struct zcl_command_rep
     return NULL;
 }
 
-static int test_json_placement_requirements(void)
+static int case_json_placement_requirements(void)
 {
     int failures = 0;
     TEST("fanout JSON: placement fields support flat and nested machine snapshots") {
@@ -800,7 +851,7 @@ _test_next:;
     return failures;
 }
 
-static int test_json_readiness_and_defaults(void)
+static int case_json_readiness_and_defaults(void)
 {
     int failures = 0;
     TEST("fanout JSON: snapshot readiness fails closed and CSV tasks inherit requirements") {
@@ -833,7 +884,7 @@ _test_next:;
     return failures;
 }
 
-static int test_json_compute_requires_c23_ready(void)
+static int case_json_compute_requires_c23_ready(void)
 {
     int failures = 0;
     TEST("fanout JSON: capability metadata requires affirmative C23 readiness") {
@@ -865,7 +916,7 @@ _test_next:;
     return failures;
 }
 
-static int test_invalid_json_requirements(void)
+static int case_invalid_json_requirements(void)
 {
     int failures = 0;
     TEST("fanout JSON: wrong types, oversized tokens and negative floors are rejected") {
@@ -899,7 +950,7 @@ _test_next:;
     return failures;
 }
 
-static int test_unknown_live_remote_facts(void)
+static int case_unknown_live_remote_facts(void)
 {
     int failures = 0;
     TEST("fanout live pool: C23, current reachability and observed capacity are required") {
@@ -958,7 +1009,7 @@ static void ff_local_machine_at_policy(struct fleet_fanout_machine *local,
     zcl_host_compute_policy_set_test_path(NULL);
 }
 
-static int test_local_placement_facts(void)
+static int case_local_placement_facts(void)
 {
     int failures = 0;
     TEST("fanout live pool: local OS and unknown fingerprint and disk") {
@@ -980,7 +1031,67 @@ _test_next:;
     return failures;
 }
 
-static int test_unknown_live_local_facts(void)
+static int case_windows_live_capacity(void)
+{
+    int failures = 0;
+    TEST("fanout live Windows pool: measured spare CPU and both memory limits") {
+        const struct {
+            const char *capacity;
+            uint32_t spare_pct;
+            uint64_t ram;
+            size_t assigned;
+        } cases[] = {
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":20,\"ram_commit_avail_mib\":2048",
+             80, 2048, 1},
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":20,\"ram_commit_avail_mib\":8192",
+             80, 4096, 1},
+            {",\"spare_cores_centi\":0,\"cpu_busy_pct\":100,\"ram_commit_avail_mib\":2048",
+             0, 2048, 0},
+            {",\"spare_cores_centi\":640,\"ram_commit_avail_mib\":2048", 0, 2048, 0},
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":101,\"ram_commit_avail_mib\":2048",
+             0, 2048, 0},
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":100,\"ram_commit_avail_mib\":2048",
+             0, 2048, 0},
+            {",\"cpu_busy_pct\":20,\"ram_commit_avail_mib\":2048", 0, 2048, 0},
+            {",\"spare_cores_centi\":801,\"cpu_busy_pct\":20,\"ram_commit_avail_mib\":2048",
+             0, 2048, 0},
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":20,\"ram_commit_avail_mib\":0",
+             80, 0, 0},
+            {",\"spare_cores_centi\":640,\"cpu_busy_pct\":20", 80, 0, 0},
+        };
+        const struct fleet_fanout_task task = {
+            .name = "build", .required_os = "windows",
+            .required_toolchain_fp = FF_WINDOWS_FP, .requires_c23 = true,
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char row[512];
+            int n = snprintf(row, sizeof(row),
+                "{\"id\":\"win\",\"pairing_state\":\"active\",\"observation_state\":\"fresh\","
+                "\"live_reachability\":\"online\",\"compute\":{\"arch\":\"windows-x86_64\","
+                "\"toolchain_fp\":\"" FF_WINDOWS_FP "\",\"c23_ready\":true,"
+                "\"cpu_cores\":8,\"ram_avail_mib\":4096%s}}", cases[i].capacity);
+            ASSERT(n > 0 && (size_t)n < sizeof(row));
+            struct json_value value = {0};
+            ASSERT(json_read(&value, row, (size_t)n));
+            struct fleet_fanout_machine machine;
+            bool parsed = zcl_fleet_fanout_test_live_machine(&value, &machine);
+            json_free(&value);
+            ASSERT(parsed);
+            ASSERT_STR_EQ(machine.os, "windows");
+            ASSERT_EQ(machine.ram_free_mb, cases[i].ram);
+            ASSERT_EQ(machine.spare_pct, cases[i].spare_pct);
+            struct fleet_fanout_plan plan;
+            ASSERT(fleet_fanout_plan_build(&machine, 1, &task, 1, 20, &plan));
+            ASSERT_EQ(plan.assignment_count, cases[i].assigned);
+            ASSERT_EQ(plan.unassigned_count, 1 - cases[i].assigned);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_unknown_live_local_facts(void)
 {
     int failures = 0;
     TEST("fanout live pool: absent local policy uses two slots, invalid policy fails closed") {
@@ -994,6 +1105,8 @@ static int test_unknown_live_local_facts(void)
         };
         struct mesh_status_compute compute = {
             .cpu_cores = 8, .spare_cores_centi = 640, .c23_ready = true,
+            .ram_avail_mib = 4096, .ram_commit_avail_mib = 2048,
+            .ram_commit_measured = true,
         };
         struct fleet_fanout_machine local;
         struct fleet_fanout_plan plan;
@@ -1032,27 +1145,29 @@ int test_dev_fleet_fanout(void);
 int test_dev_fleet_fanout(void)
 {
     int failures = 0;
-    failures += test_lpt_heterogeneous_pool();
-    failures += test_filtering_and_fallback();
-    failures += test_fallback_compatibility();
-    failures += test_unassigned_tasks();
-    failures += test_machine_job_limits();
-    failures += test_constrained_task_first();
-    failures += test_augmenting_path_assignment();
-    failures += test_weights_tsv_parser();
-    failures += test_portable_whole_jobs();
-    failures += test_placement_requirements();
-    failures += test_dry_run_command_handler();
-    failures += test_live_command_handler();
-    failures += test_partial_live_plan();
-    failures += test_mesh_pool_shapes();
-    failures += test_json_placement_requirements();
-    failures += test_json_readiness_and_defaults();
-    failures += test_json_compute_requires_c23_ready();
-    failures += test_invalid_json_requirements();
-    failures += test_unknown_live_remote_facts();
-    failures += test_local_placement_facts();
-    failures += test_unknown_live_local_facts();
+    failures += case_lpt_heterogeneous_pool();
+    failures += case_filtering_and_fallback();
+    failures += case_fallback_compatibility();
+    failures += case_unassigned_tasks();
+    failures += case_machine_job_limits();
+    failures += case_aggregate_ram();
+    failures += case_constrained_task_first();
+    failures += case_augmenting_path_assignment();
+    failures += case_weights_tsv_parser();
+    failures += case_portable_whole_jobs();
+    failures += case_placement_requirements();
+    failures += case_dry_run_command_handler();
+    failures += case_live_command_handler();
+    failures += case_partial_live_plan();
+    failures += case_mesh_pool_shapes();
+    failures += case_json_placement_requirements();
+    failures += case_json_readiness_and_defaults();
+    failures += case_json_compute_requires_c23_ready();
+    failures += case_invalid_json_requirements();
+    failures += case_unknown_live_remote_facts();
+    failures += case_local_placement_facts();
+    failures += case_windows_live_capacity();
+    failures += case_unknown_live_local_facts();
     if (!failures)
         printf("test_dev_fleet_fanout: all passed\n");
     else

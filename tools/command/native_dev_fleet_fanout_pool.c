@@ -206,6 +206,8 @@ static void ff_parse_machine_caps(const struct json_value *row,
         *ok = false;
     if (strcmp(m->os, "unknown") == 0)
         m->os[0] = '\0';
+    if (!os && strncmp(m->arch, "windows-", sizeof("windows-") - 1u) == 0)
+        memcpy(m->os, "windows", sizeof("windows"));
     const char *fp = ff_machine_fact(row, compute, caps, "toolchain_fp", ok);
     if (fp && !zcl_fleet_fanout_normalize_toolchain(fp, m->toolchain_fp))
         *ok = false;
@@ -244,6 +246,34 @@ static uint32_t ff_machine_job_limit(const struct json_value *row,
     return spare_cores > 64 ? 64u : (uint32_t)spare_cores;
 }
 
+static void ff_windows_live_capacity(struct fleet_fanout_machine *m,
+                                     int64_t physical, int64_t commit)
+{
+    if (physical <= 0 || commit <= 0) {
+        m->ram_free_mb = 0;
+        m->max_concurrent_jobs = 0;
+        return;
+    }
+    m->ram_free_mb = (uint64_t)(physical < commit ? physical : commit);
+}
+
+static void ff_windows_live_remote_capacity(
+    const struct json_value *compute, struct fleet_fanout_machine *m, bool *ok)
+{
+    int64_t physical = zcl_fleet_fanout_opt_int(compute, "ram_avail_mib", -1, ok);
+    int64_t commit = zcl_fleet_fanout_opt_int(compute, "ram_commit_avail_mib", -1, ok);
+    int64_t busy = zcl_fleet_fanout_opt_int(compute, "cpu_busy_pct", -1, ok);
+    int64_t spare = zcl_fleet_fanout_opt_int(compute, "spare_cores_centi", -1, ok);
+    m->spare_pct = 0;
+    if (busy >= 0 && busy <= 100 && m->cpu_cores > 0 &&
+        spare >= 0 && spare <= (int64_t)m->cpu_cores * 100) {
+        uint32_t spare_pct = (uint32_t)(spare / m->cpu_cores);
+        uint32_t measured_pct = (uint32_t)(100 - busy);
+        m->spare_pct = spare_pct < measured_pct ? spare_pct : measured_pct;
+    }
+    ff_windows_live_capacity(m, physical, commit);
+}
+
 static void ff_parse_machine_compute(const struct json_value *row,
                                      struct fleet_fanout_machine *m,
                                      bool synthetic, bool *ok)
@@ -265,6 +295,8 @@ static void ff_parse_machine_compute(const struct json_value *row,
                                                   synthetic, ok);
     m->ram_free_mb = ff_parse_ram_mb(src, row, ok);
     ff_parse_machine_caps(row, comp, m, synthetic, ok);
+    if (!synthetic && strcmp(m->os, "windows") == 0)
+        ff_windows_live_remote_capacity(comp, m, ok);
 }
 
 static const char *ff_first_id(const struct json_value *row, bool *ok)
@@ -349,6 +381,15 @@ static bool ff_parse_machine_row(const struct json_value *row,
     return ok;
 }
 
+#ifdef ZCL_TESTING
+bool zcl_fleet_fanout_test_live_machine(const struct json_value *row,
+                                        struct fleet_fanout_machine *m)
+{
+    struct fleet_fanout_route route;
+    return ff_parse_machine_row(row, m, &route, false);
+}
+#endif
+
 bool zcl_fleet_fanout_parse_machines_json(const struct json_value *val,
                                           struct fleet_fanout_machine *machines,
                                           struct fleet_fanout_route *routes,
@@ -410,6 +451,10 @@ static void ff_build_local_machine(struct fleet_fanout_machine *m,
     m->healthy = true;
     m->is_local = true;
     m->max_concurrent_jobs = loaded ? (uint32_t)policy.max_concurrent_jobs : 0u;
+#if defined(_WIN32)
+    ff_windows_live_capacity(m, c->ram_avail_mib,
+                             c->ram_commit_measured ? c->ram_commit_avail_mib : -1);
+#endif
 }
 
 #ifdef ZCL_TESTING
@@ -445,7 +490,11 @@ void zcl_fleet_fanout_discover_live_pool(struct fleet_fanout_machine *machines,
                                          size_t *count_out)
 {
     struct mesh_status_compute local_compute;
+#if defined(_WIN32)
+    mesh_status_compute_placement_snapshot(&local_compute);
+#else
     mesh_status_compute_snapshot(&local_compute);
+#endif
     memset(&routes[0], 0, sizeof(routes[0]));
     ff_build_local_machine(&machines[0], &local_compute);
     size_t count = 1;

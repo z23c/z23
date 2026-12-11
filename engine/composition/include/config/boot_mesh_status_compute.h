@@ -47,8 +47,12 @@ struct mesh_status_compute {
     int32_t cpu_cores;         /* 0 = unknown */
     int32_t load1_centi;       /* load1 * 100, -1 = unknown */
     int32_t spare_cores_centi; /* estimated unused online capacity, -1 unknown */
+    int32_t cpu_busy_pct;      /* Windows interval utilization */
+    bool cpu_busy_measured;
     int32_t ram_total_mib;     /* -1 = unknown */
     int32_t ram_avail_mib;     /* -1 = unknown */
+    int32_t ram_commit_avail_mib; /* Windows available commit */
+    bool ram_commit_measured;
     int64_t disk_free_mib;     /* configured workspace volume, -1 unknown */
     bool c23_ready;            /* local compiler passed the C23 probe */
     uint8_t toolchain_fp[MESH_STATUS_COMPUTE_TOOLCHAIN_FP_BYTES];
@@ -58,10 +62,16 @@ struct mesh_status_compute {
     char ai_drivers[MESH_STATUS_COMPUTE_AI_MAX][MESH_STATUS_COMPUTE_AI_LEN + 1];
 };
 
-/* Copy the current snapshot, re-probing only when the TTL (measured on the
- * monotonic clock) has expired. Never fails: unreadable facts stay at their
- * unknown sentinels. */
+/* Copy the current snapshot, refreshing cached facts when their TTL expires.
+ * Windows CPU usage comes from a live nonblocking interval. Unreadable facts
+ * stay at their unknown sentinels. */
 void mesh_status_compute_snapshot(struct mesh_status_compute *out);
+
+#if defined(_WIN32)
+/* An explicit placement probe may wait one short interval for a usable CPU
+ * delta. The responder and ordinary snapshots remain nonblocking. */
+void mesh_status_compute_placement_snapshot(struct mesh_status_compute *out);
+#endif
 
 /* Copy an explicit UTF-8 workspace path for the capacity probe. Boot uses
  * ZCL_DEV_SOURCE_ROOT because the datadir may be on a different volume.

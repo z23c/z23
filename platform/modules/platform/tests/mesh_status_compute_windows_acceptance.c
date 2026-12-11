@@ -2,17 +2,22 @@
  * purpose: Exercise the native Windows mesh observation and RPC projection. */
 
 #include "base/hex.h"
+#include "command/native_dev_fleet_fanout_internal.h"
 #include "config/boot_mesh_status_compute.h"
 #include "config/mesh_distcc.h"
 #include "json/json.h"
+#include "platform/os_proc.h"
 #include "util/hw_profile.h"
 #include "util/spawn.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+
+#define CAPACITY_MIN_SPARE_PCT 20
 
 static bool workspace_path(char *out, int cap)
 {
@@ -56,6 +61,22 @@ static bool check_unknown(const char *path)
     return ok;
 }
 
+static bool check_host_cpu(const struct mesh_status_compute *first,
+                            const struct mesh_status_compute *second, int online)
+{
+    bool whole_host = GetActiveProcessorGroupCount() == 1;
+    bool spare_ok = whole_host ?
+        second->spare_cores_centi >= 0 && second->spare_cores_centi <= online * 100 :
+        second->spare_cores_centi == -1;
+    if (first->cpu_cores != online || first->load1_centi != -1 ||
+        second->load1_centi != -1 || first->spare_cores_centi != -1 || !spare_ok)
+        return false;
+    struct mesh_status_compute placement;
+    mesh_status_compute_cache_reset();
+    mesh_status_compute_placement_snapshot(&placement);
+    return placement.cpu_busy_measured == whole_host;
+}
+
 static bool check_host(const char *workspace)
 {
     if (!check_unknown(NULL) || !check_unknown("\xff"))
@@ -68,12 +89,9 @@ static bool check_host(const char *workspace)
     mesh_status_compute_snapshot(&second);
     int physical = hw_profile_physical_cores();
     int online = hw_profile_online_cores();
-    bool spare_ok = online > 64 ? second.spare_cores_centi == -1 :
-        second.spare_cores_centi >= 0 && second.spare_cores_centi <= online * 100;
-    if (physical <= 0 || online < physical || first.cpu_cores != online ||
+    if (physical <= 0 || online < physical ||
         first.ram_total_mib <= 0 || first.disk_free_mib <= 0 ||
-        first.load1_centi != -1 || second.load1_centi != -1 ||
-        first.spare_cores_centi != -1 || !spare_ok ||
+        !check_host_cpu(&first, &second, online) ||
         zcl_spawn_launch_count() != 0)
         return false;
     printf("PASS: physical=%d online=%d RAM=%" PRId32 " MiB\n",
@@ -138,6 +156,181 @@ static bool check_verified_capsule(const struct mesh_status_compute *compute,
               check_projection(&capsule, compute->disk_free_mib, fp);
     json_free(&capsule);
     return ok;
+}
+
+static DWORD WINAPI capacity_worker(LPVOID arg)
+{
+    atomic_bool *stop = arg;
+    while (!atomic_load_explicit(stop, memory_order_relaxed))
+        YieldProcessor();
+    return 0;
+}
+
+static void sample_capacity(struct mesh_status_compute *compute, bool placement)
+{
+    mesh_status_compute_snapshot(compute);
+    Sleep(500);
+    if (placement)
+        mesh_status_compute_placement_snapshot(compute);
+    else
+        mesh_status_compute_snapshot(compute);
+}
+
+static void sample_idle_capacity(struct mesh_status_compute *compute)
+{
+    /* Background activity may briefly consume the spare budget. */
+    for (int attempt = 0; attempt < 60; attempt++) {
+        sample_capacity(compute, false);
+        if (compute->cpu_busy_measured &&
+            compute->spare_cores_centi >= compute->cpu_cores * CAPACITY_MIN_SPARE_PCT)
+            return;
+    }
+}
+
+static bool sample_busy_capacity(int cores, struct mesh_status_compute *compute)
+{
+    HANDLE threads[64];
+    atomic_bool stop = false;
+    int started = 0;
+    for (; started < cores; started++) {
+        threads[started] = CreateThread(NULL, 0, capacity_worker, &stop, 0, NULL);
+        if (!threads[started])
+            break;
+    }
+    if (started == cores)
+        sample_capacity(compute, true);
+    atomic_store_explicit(&stop, true, memory_order_relaxed);
+    bool ok = started == cores;
+    for (int i = 0; i < started; i++) {
+        if (WaitForSingleObject(threads[i], INFINITE) != WAIT_OBJECT_0)
+            ok = false;
+        if (!CloseHandle(threads[i]))
+            ok = false;
+    }
+    return ok;
+}
+
+static bool capacity_machine(const struct mesh_status_compute *compute,
+                             struct fleet_fanout_machine *machine)
+{
+    struct json_value capsule = {0};
+    struct json_value row = {0};
+    if (!capsule_doc(compute, &capsule))
+        return false;
+    json_set_object(&row);
+    mesh_status_compute_test_project(&row, &capsule);
+    bool ok = json_push_kv_str(&row, "pairing_id", "windows-peer") &&
+              json_push_kv_str(&row, "pairing_state", "active") &&
+              json_push_kv_str(&row, "observation_state", "fresh") &&
+              json_push_kv_str(&row, "live_reachability", "online") &&
+              zcl_fleet_fanout_test_live_machine(&row, machine);
+    json_free(&row);
+    json_free(&capsule);
+    return ok;
+}
+
+static bool check_capacity_placement(const struct mesh_status_compute *compute,
+                                     const char *fp, bool eligible)
+{
+    struct fleet_fanout_machine machine;
+    struct fleet_fanout_task task = {
+        .name = "compile", .required_os = "windows", .requires_c23 = true,
+        .min_ram_mb = 1,
+    };
+    memcpy(task.required_toolchain_fp, fp, sizeof(task.required_toolchain_fp));
+    struct fleet_fanout_plan plan;
+    if (!capacity_machine(compute, &machine) ||
+        !fleet_fanout_plan_build(&machine, 1, &task, 1, CAPACITY_MIN_SPARE_PCT, &plan))
+        return false;
+    if (!eligible)
+        return plan.unassigned_count == 1 && plan.skipped_machines == 1 &&
+               strcmp(plan.skipped[0].reason, "no_spare_capacity") == 0;
+    return plan.assignment_count == 1 && plan.unassigned_count == 0 &&
+           machine.ram_free_mb <= (uint64_t)compute->ram_avail_mib &&
+           machine.ram_free_mb <= (uint64_t)compute->ram_commit_avail_mib;
+}
+
+static bool check_capacity_refusals(struct mesh_status_compute compute, const char *fp)
+{
+    int32_t spare = compute.spare_cores_centi;
+    compute.spare_cores_centi = 0;
+    if (!check_capacity_placement(&compute, fp, false))
+        return false;
+    compute.spare_cores_centi = spare;
+    compute.cpu_busy_measured = false;
+    if (!check_capacity_placement(&compute, fp, false))
+        return false;
+    compute.cpu_busy_measured = true;
+    compute.ram_commit_avail_mib = 0;
+    if (!check_capacity_placement(&compute, fp, false))
+        return false;
+    compute.ram_commit_measured = false;
+    return check_capacity_placement(&compute, fp, false);
+}
+
+static bool check_aggregate_ram(struct mesh_status_compute compute, const char *fp)
+{
+    /* Keep CPU and slot capacity ahead of the two jobs so only RAM limits them. */
+    compute.cpu_cores = 8;
+    compute.cpu_busy_pct = 0;
+    compute.cpu_busy_measured = true;
+    compute.spare_cores_centi = 800;
+    compute.ram_avail_mib = 4096;
+    compute.ram_commit_avail_mib = 1024;
+    compute.ram_commit_measured = true;
+    struct fleet_fanout_machine machine;
+    struct fleet_fanout_task tasks[] = {
+        {.name = "compile", .required_os = "windows", .requires_c23 = true, .min_ram_mb = 1024},
+        {.name = "lint", .required_os = "windows", .requires_c23 = true, .min_ram_mb = 1024},
+    };
+    for (size_t i = 0; i < sizeof(tasks) / sizeof(*tasks); i++)
+        memcpy(tasks[i].required_toolchain_fp, fp, sizeof(tasks[i].required_toolchain_fp));
+    struct fleet_fanout_plan plan;
+    return capacity_machine(&compute, &machine) && machine.max_concurrent_jobs >= 2 &&
+           machine.ram_free_mb == 1024 &&
+           fleet_fanout_plan_build(&machine, 1, tasks, 2, CAPACITY_MIN_SPARE_PCT, &plan) &&
+           plan.assignment_count == 1 && plan.unassigned_count == 1;
+}
+
+static bool check_capacity_transition(int cores, const char *fp)
+{
+    struct mesh_status_compute idle, busy, recovered;
+    sample_idle_capacity(&idle);
+    if (!sample_busy_capacity(cores, &busy))
+        return false;
+    sample_idle_capacity(&recovered);
+    printf("CPU busy %% idle/busy/recovered=%" PRId32 "/%" PRId32 "/%" PRId32
+           "; spare centicores=%" PRId32 "/%" PRId32 "/%" PRId32 "\n",
+           idle.cpu_busy_pct, busy.cpu_busy_pct, recovered.cpu_busy_pct,
+           idle.spare_cores_centi, busy.spare_cores_centi, recovered.spare_cores_centi);
+    bool tracks_load = idle.cpu_busy_measured && busy.cpu_busy_measured &&
+        recovered.cpu_busy_measured && idle.cpu_busy_pct < busy.cpu_busy_pct &&
+        recovered.cpu_busy_pct < busy.cpu_busy_pct &&
+        idle.spare_cores_centi > busy.spare_cores_centi &&
+        recovered.spare_cores_centi > busy.spare_cores_centi;
+    return tracks_load && check_capacity_placement(&idle, fp, true) &&
+           check_capacity_placement(&busy, fp, false) &&
+           check_capacity_placement(&recovered, fp, true) &&
+           check_capacity_refusals(idle, fp);
+}
+
+static bool check_live_capacity(const char *fp)
+{
+    struct os_proc_mem mem;
+    if (!os_proc_mem_read(&mem) || mem.sys_avail_bytes <= 0 ||
+        mem.sys_total_bytes < mem.sys_avail_bytes || mem.sys_commit_avail_bytes <= 0)
+        return false;
+    printf("PASS: physical available/total=%" PRId64 "/%" PRId64
+           " MiB; commit headroom=%" PRId64 " MiB\n",
+           mem.sys_avail_bytes >> 20, mem.sys_total_bytes >> 20,
+           mem.sys_commit_avail_bytes >> 20);
+    int cores = hw_profile_online_cores();
+    if (GetActiveProcessorGroupCount() != 1)
+        return true; /* check_host verifies that group-local CPU time is omitted. */
+    if (cores <= 0 || cores > 64 || !check_capacity_transition(cores, fp))
+        return false;
+    puts("PASS: matching live Windows placement and CPU/commit refusals");
+    return true;
 }
 
 static bool check_budget(struct mesh_status_compute compute, const char *fp)
@@ -206,16 +399,18 @@ static bool check_verified(void)
         !check_verified_observation(&compute, launches_after) ||
         memcmp(warmup, compute.toolchain_fp, sizeof(warmup)) != 0)
         return false;
+    char fp[2 * MESH_STATUS_COMPUTE_TOOLCHAIN_FP_BYTES + 1];
+    zcl_hex_encode(compute.toolchain_fp, sizeof(compute.toolchain_fp), fp);
+    if (!check_verified_capsule(&compute, fp) || !check_malformed_projection() ||
+        !check_budget(compute, fp) || !check_live_capacity(fp) ||
+        !check_aggregate_ram(compute, fp))
+        return false;
+    puts("PASS: 1 GiB of Windows commit headroom permits one of two 1 GiB tasks");
     if (!GetProcessHandleCount(self, &after) || after != before) {
         fprintf(stderr, "FAIL: handles %lu -> %lu\n", (unsigned long)before,
                 (unsigned long)after);
         return false;
     }
-    char fp[2 * MESH_STATUS_COMPUTE_TOOLCHAIN_FP_BYTES + 1];
-    zcl_hex_encode(compute.toolchain_fp, sizeof(compute.toolchain_fp), fp);
-    if (!check_verified_capsule(&compute, fp) || !check_malformed_projection() ||
-        !check_budget(compute, fp))
-        return false;
     printf("PASS: verified GCC toolchain_fp=%s c23_ready=true\n", fp);
     printf("PASS: supervised compiler spawns=%" PRIu64
            "; snapshot/cache-miss spawns=0; handle delta=0 after warm-up\n",

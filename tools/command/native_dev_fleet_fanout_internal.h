@@ -66,6 +66,11 @@ void zcl_fleet_fanout_discover_live_pool(struct fleet_fanout_machine *machines,
                                          struct fleet_fanout_route *routes,
                                          size_t *count_out);
 
+#ifdef ZCL_TESTING
+bool zcl_fleet_fanout_test_live_machine(const struct json_value *row,
+                                        struct fleet_fanout_machine *m);
+#endif
+
 size_t zcl_fleet_fanout_format_summary(const struct fleet_fanout_machine *machines,
                                        const struct fleet_fanout_plan *plan,
                                        const char *kind, bool dry_run,

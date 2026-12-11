@@ -27,7 +27,6 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <io.h>
-#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -132,64 +131,19 @@ static void compute_probe_cpu(struct mesh_status_compute *out)
 }
 
 #if defined(_WIN32)
-struct compute_cpu_sample {
-    uint64_t idle;
-    uint64_t kernel;
-    uint64_t user;
-    int64_t ms;
-    bool valid;
-};
-
-/* Accessed under the compute cache lock. Kernel time includes idle time. */
-static struct compute_cpu_sample g_compute_cpu;
-
-static uint64_t compute_filetime(FILETIME stamp)
+static void compute_probe_windows_spare(struct mesh_status_compute *out)
 {
-    return ((uint64_t)stamp.dwHighDateTime << 32) | stamp.dwLowDateTime;
-}
-
-static int32_t compute_cpu_spare(const struct compute_cpu_sample *before,
-                                 const struct compute_cpu_sample *after,
-                                 int32_t cores)
-{
-    if (cores <= 0 ||
-        after->idle < before->idle || after->kernel < before->kernel ||
-        after->user < before->user)
-        return -1;
-    uint64_t idle = after->idle - before->idle;
-    uint64_t kernel = after->kernel - before->kernel;
-    uint64_t user = after->user - before->user;
-    if (idle > kernel || kernel > UINT64_MAX - user || kernel + user == 0)
-        return -1;
-    const double idle_fraction = (double)idle / (double)(kernel + user);
-    /* The checked counters bound the rounded result to [0, cores * 100]. */
-    return (int32_t)(cores * 100 * idle_fraction + 0.5);
-}
-
-static void compute_probe_windows_spare(struct mesh_status_compute *out,
-                                        int64_t now)
-{
-    /* On larger hosts GetSystemTimes only covers the caller's processor
-     * group, so it cannot support a host-wide capacity estimate. */
-    if (out->cpu_cores > 64)
-        return;
-    if (g_compute_cpu.valid && now >= g_compute_cpu.ms &&
-        now - g_compute_cpu.ms < 100)
-        return;
+    out->cpu_busy_measured = false;
     out->spare_cores_centi = -1;
-    FILETIME idle, kernel, user;
-    if (!GetSystemTimes(&idle, &kernel, &user)) {
-        g_compute_cpu.valid = false;
+    if (out->cpu_cores <= 0 || out->cpu_cores > 64)
         return;
-    }
-    const struct compute_cpu_sample sample = {
-        .idle = compute_filetime(idle), .kernel = compute_filetime(kernel),
-        .user = compute_filetime(user), .ms = now, .valid = true,
-    };
-    if (g_compute_cpu.valid && now >= g_compute_cpu.ms)
-        out->spare_cores_centi = compute_cpu_spare(&g_compute_cpu, &sample,
-                                                  out->cpu_cores);
-    g_compute_cpu = sample;
+    double busy = os_proc_windows_cpu_utilization();
+    if (busy < 0.0)
+        return;
+    out->cpu_busy_pct = (int32_t)(busy * 100 + 0.5);
+    out->cpu_busy_measured = true;
+    out->spare_cores_centi =
+        (int32_t)(out->cpu_cores * 100 * (1.0 - busy) + 0.5);
 }
 #endif
 
@@ -209,6 +163,15 @@ static void compute_probe_ram(struct mesh_status_compute *out)
     if (os_proc_mem_read(&mem)) {
         out->ram_total_mib = compute_mib(mem.sys_total_bytes);
         out->ram_avail_mib = compute_mib(mem.sys_avail_bytes);
+#if defined(_WIN32)
+        if (mem.sys_avail_bytes == 0)
+            out->ram_avail_mib = 0;
+        if (mem.sys_commit_avail_bytes >= 0) {
+            out->ram_commit_avail_mib = mem.sys_commit_avail_bytes == 0
+                ? 0 : compute_mib(mem.sys_commit_avail_bytes);
+            out->ram_commit_measured = out->ram_commit_avail_mib >= 0;
+        }
+#endif
     }
 }
 
@@ -397,7 +360,7 @@ void mesh_status_compute_cache_reset(void)
     g_compute_forced = false;
     g_compute_generation++;
 #if defined(_WIN32)
-    g_compute_cpu.valid = false;
+    os_proc_windows_cpu_reset();
 #endif
     zcl_mutex_unlock(&g_compute_lock);
 }
@@ -430,18 +393,15 @@ static void compute_refresh_sample(struct mesh_status_compute *out, int64_t now)
         out->disk_free_mib = -1;
         return;
     }
-#if defined(_WIN32)
-    compute_probe_windows_spare(out, platform_time_monotonic_ms());
-#endif
     g_compute_cache = *out;
     g_compute_last_ms = now;
     g_compute_forced = false;
 }
 
-void mesh_status_compute_snapshot(struct mesh_status_compute *out)
+static bool compute_snapshot(struct mesh_status_compute *out)
 {
     if (!out)
-        return;
+        return false;
     int64_t now = platform_time_monotonic_ms();
     compute_lock();
     if (!compute_cache_fresh(now))
@@ -450,11 +410,7 @@ void mesh_status_compute_snapshot(struct mesh_status_compute *out)
         *out = g_compute_cache;
     if (!g_compute_forced) {
 #if defined(_WIN32)
-        if (out->spare_cores_centi < 0 && g_compute_cpu.valid &&
-            compute_cache_fresh(platform_time_monotonic_ms())) {
-            compute_probe_windows_spare(out, platform_time_monotonic_ms());
-            g_compute_cache.spare_cores_centi = out->spare_cores_centi;
-        }
+        compute_probe_windows_spare(out);
 #endif
         memcpy(out->toolchain_fp, g_compute_toolchain.toolchain_fp,
                sizeof(out->toolchain_fp));
@@ -462,8 +418,27 @@ void mesh_status_compute_snapshot(struct mesh_status_compute *out)
         out->toolchain_verified_c23 = g_compute_toolchain.toolchain_verified_c23;
         out->c23_ready = out->toolchain_verified_c23;
     }
+    bool sampled = !g_compute_forced;
     zcl_mutex_unlock(&g_compute_lock);
+    return sampled;
 }
+
+void mesh_status_compute_snapshot(struct mesh_status_compute *out)
+{
+    (void)compute_snapshot(out);
+}
+
+#if defined(_WIN32)
+void mesh_status_compute_placement_snapshot(struct mesh_status_compute *out)
+{
+    if (compute_snapshot(out) && !out->cpu_busy_measured &&
+        out->cpu_cores > 0 && out->cpu_cores <= 64) {
+        /* Allow for the granularity of GetTickCount64 on Windows. */
+        platform_sleep_ms(OS_PROC_WINDOWS_CPU_SAMPLE_MS + 16);
+        mesh_status_compute_snapshot(out);
+    }
+}
+#endif
 
 /* Render the block with at most `drivers` AI rows into a json_value. */
 static bool compute_json_ai(const struct mesh_status_compute *c,
@@ -495,6 +470,16 @@ static bool compute_json_toolchain(const struct mesh_status_compute *c,
             return false;
     }
     return json_push_kv_bool(out, "c23_ready", c->toolchain_verified_c23);
+}
+
+static bool compute_json_windows_capacity(const struct mesh_status_compute *c,
+                                          struct json_value *out)
+{
+    return (!c->cpu_busy_measured ||
+            json_push_kv_int(out, "cpu_busy_pct", c->cpu_busy_pct)) &&
+           (!c->ram_commit_measured ||
+            json_push_kv_int(out, "ram_commit_avail_mib",
+                             c->ram_commit_avail_mib));
 }
 
 static bool compute_json_scalars(const struct mesh_status_compute *c,
@@ -529,7 +514,7 @@ static bool compute_json(const struct mesh_status_compute *c, size_t drivers,
         ? MESH_STATUS_COMPUTE_AI_MAX : c->ai_count;
     size_t emit = drivers > avail ? avail : drivers;
     json_set_object(out);
-    if (!compute_json_scalars(c, out))
+    if (!compute_json_scalars(c, out) || !compute_json_windows_capacity(c, out))
         return false;
     if (!compute_json_ai(c, emit, out))
         return false;

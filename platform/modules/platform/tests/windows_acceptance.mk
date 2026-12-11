@@ -441,6 +441,8 @@ ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_SOURCES := \
 	engine/composition/src/boot_mesh_status_compute.c \
 	engine/composition/src/boot_mesh_machines_rpc.c \
 	engine/services/src/mesh_observation_json.c \
+	tools/command/native_dev_fleet_fanout_pool.c \
+	tools/dev/fleet_fanout_plan.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/platform/src/clock.c \
 	platform/modules/platform/src/disk_space.c \
@@ -450,7 +452,7 @@ ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_SOURCES := \
 	platform/modules/util/src/hw_profile.c \
 	platform/modules/json/src/json.c
 ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_FLAGS := \
-	-DZCL_TESTING -Itools/mind -Icontexts/commons/packages/zutf8/include \
+	-DZCL_TESTING -Itools -Itools/mind -Icontexts/commons/packages/zutf8/include \
 	-ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_LIBS := \
