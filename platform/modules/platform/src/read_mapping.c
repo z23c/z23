@@ -138,20 +138,76 @@ bool platform_read_mapping_open_positioned(
 }
 
 #if defined(_WIN32)
+static _Atomic size_t g_win_page_size;
+
+static size_t read_mapping_win_page_size(void)
+{
+    size_t page = atomic_load_explicit(&g_win_page_size, memory_order_relaxed);
+    if (page == 0) {
+        /* Concurrent first callers can publish the same system page size. */
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        atomic_store_explicit(&g_win_page_size, page, memory_order_relaxed);
+    }
+    return page;
+}
+
+struct platform_win_memory_range_entry {
+    PVOID virtual_address;
+    SIZE_T number_of_bytes;
+};
+
+typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR,
+                                  const struct platform_win_memory_range_entry *, ULONG);
+
+enum { PREFETCH_UNPROBED, PREFETCH_PROBING, PREFETCH_PROBED };
+static _Atomic int g_win_prefetch_state;
+static prefetch_fn g_win_prefetch;
+
+static prefetch_fn read_mapping_win_prefetch(void)
+{
+    int state = atomic_load_explicit(&g_win_prefetch_state, memory_order_acquire);
+    if (state == PREFETCH_PROBED) return g_win_prefetch;
+    if (state == PREFETCH_UNPROBED && atomic_compare_exchange_strong_explicit(
+            &g_win_prefetch_state, &state, PREFETCH_PROBING,
+            memory_order_acquire, memory_order_acquire)) {
+        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        FARPROC symbol = kernel ? GetProcAddress(kernel, "PrefetchVirtualMemory") : NULL;
+        static_assert(sizeof(g_win_prefetch) == sizeof(symbol),
+                      "Windows function pointer representations must match");
+        memcpy(&g_win_prefetch, &symbol, sizeof(g_win_prefetch));
+        atomic_store_explicit(&g_win_prefetch_state, PREFETCH_PROBED,
+                              memory_order_release);
+        return g_win_prefetch;
+    }
+    /* Advice can be skipped while another caller resolves the symbol. */
+    return state == PREFETCH_PROBED ? g_win_prefetch : NULL;
+}
+
 static void read_mapping_prefetch(const uint8_t *data, size_t size)
 {
-    struct platform_win_memory_range_entry { PVOID virtual_address; SIZE_T number_of_bytes; };
-    typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR,
-                                      const struct platform_win_memory_range_entry *, ULONG);
-    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-    FARPROC symbol = kernel ? GetProcAddress(kernel, "PrefetchVirtualMemory") : NULL;
-    prefetch_fn prefetch = NULL;
-    static_assert(sizeof(prefetch) == sizeof(symbol), "Windows function pointer representations must match");
-    memcpy(&prefetch, &symbol, sizeof(prefetch));
+    prefetch_fn prefetch = read_mapping_win_prefetch();
     if (prefetch) {
         struct platform_win_memory_range_entry range = {(PVOID)data, size};
         (void)prefetch(GetCurrentProcess(), 1, &range, 0);
     }
+}
+
+static bool read_mapping_win_unlock(const uint8_t *data, size_t size)
+{
+    if (VirtualUnlock((LPVOID)(uintptr_t)data, size)) return true;
+    DWORD err = GetLastError();
+    /* VirtualUnlock evicts unlocked pages and reports ERROR_NOT_LOCKED. */
+    if (err == ERROR_NOT_LOCKED) return true;
+
+    /* The standalone Windows target links only this file and its test. */
+    static _Atomic bool g_win_release_warned;
+    if (!atomic_exchange_explicit(&g_win_release_warned, true,
+                                  memory_order_relaxed))
+        ZCL_LOG_RAW("WARN [read_mapping] VirtualUnlock failed error=%lu\n",
+                    (unsigned long)err);
+    return false;
 }
 #endif
 
@@ -176,9 +232,7 @@ bool platform_read_mapping_advise_reverse(
     if (!mapping || !mapping->data || offset >= mapping->size || !window ||
         !start || !end) return read_mapping_invalid();
 #if defined(_WIN32)
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    size_t page = (size_t)info.dwPageSize;
+    size_t page = read_mapping_win_page_size();
 #else
     long page_value = sysconf(_SC_PAGESIZE);
     if (page_value <= 0) return false;
@@ -228,6 +282,16 @@ size_t platform_read_mapping_release_below(
         return released;
     }
     return end;
+#elif defined(_WIN32)
+    if (!mapping || !mapping->data) return released;
+    size_t page = read_mapping_win_page_size();
+    if (!page) return released;
+    if (released % page != 0) return released;
+    if (consumed > mapping->size) consumed = mapping->size;
+    size_t end = consumed - consumed % page;
+    if (end <= released) return released;
+    return read_mapping_win_unlock(mapping->data + released, end - released)
+        ? end : released;
 #else
     (void)mapping; (void)consumed;
     return released;

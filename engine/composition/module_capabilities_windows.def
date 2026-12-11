@@ -120,7 +120,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/positioned_file.c", CAP_CLO
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_acl_internal.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Reads and writes Windows ownership and DACL state.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_directory.c", CAP_CLOCK|CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_file.c", CAP_CLOCK|CAP_FS_READ|CAP_FS_WRITE, "Creates, locks, and publishes private files on Windows.")
-ZCL_MODULE_CAPABILITY("platform/modules/platform/src/read_mapping.c", CAP_DYNLOAD|CAP_FS_READ, "Resolves optional Windows mapping APIs before mapping a retained handle.")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/read_mapping.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves optional Windows prefetch and reports unexpected working-set trim failures to stderr.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/rng.c", CAP_FS_WRITE|CAP_RANDOM, "Uses the Windows system cryptographic random generator.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/safe_root_read.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves optional kernel directory primitives for retained-root reads.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/socket_io.c", CAP_NETWORK|CAP_CLOCK, "Operates overlapped TCP sockets and dequeues completions with a caller-selected timeout.")

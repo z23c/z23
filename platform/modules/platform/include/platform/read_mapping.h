@@ -43,7 +43,7 @@ bool platform_read_mapping_advise_reverse(
  * `consumed` and at or above `released` are returned to the kernel and the
  * new page-aligned boundary is returned.  The mapping stays valid: a later
  * read of a dropped page faults it back in from the file.  The release runs
- * on Linux, including Android, and is a no-op elsewhere. */
+ * on Linux, including Android, and Windows, and is a no-op elsewhere. */
 size_t platform_read_mapping_release_below(
     const struct platform_read_mapping *mapping, size_t released,
     size_t consumed);
