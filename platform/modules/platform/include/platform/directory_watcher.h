@@ -21,12 +21,14 @@ void platform_directory_watcher_init(struct platform_directory_watcher *watcher)
 /* Retains the exact canonical, non-reparse directory until close. */
 bool platform_directory_watcher_open(struct platform_directory_watcher *watcher,
                                      const char *root_utf8);
-#if defined(__APPLE__)
-/* kqueue reports directory-level vnode changes rather than child names. The
- * filtered form lets recursive consumers exclude generated subtrees before
- * descriptors are retained, preventing their own build/cache writes from
- * feeding back as source edits. `descend` receives one directory basename;
- * `include_file` receives one absolute canonical-root child path. */
+#if defined(_WIN32) || defined(__APPLE__)
+/* `descend` receives a directory basename. `include_file` receives an
+ * absolute canonical-root child path with '/' separators. Windows applies
+ * the predicates during event dispatch, using notification attributes when
+ * available and querying the path otherwise. If the leaf type is still
+ * unknown, either predicate can admit it after its ancestors pass `descend`.
+ * macOS applies the predicates when retaining descriptors. Callback data
+ * must remain valid until close. */
 typedef bool (*platform_directory_watcher_descend)(const char *name,
                                                     void *opaque);
 typedef bool (*platform_directory_watcher_include_file)(const char *path_utf8,
@@ -40,6 +42,7 @@ bool platform_directory_watcher_open_filtered(
 enum platform_directory_watch_result platform_directory_watcher_wait(
     struct platform_directory_watcher *watcher, uint32_t timeout_ms,
     platform_directory_watcher_stop stop, void *stop_opaque);
+/* Serialize open, wait and close on each watcher. */
 void platform_directory_watcher_close(struct platform_directory_watcher *watcher);
 
 #endif

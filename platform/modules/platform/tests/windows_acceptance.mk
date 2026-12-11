@@ -41,6 +41,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	devagent_worker_confine \
 	directory_compat \
 	directory_transaction \
+	directory_watcher \
 	disk_space \
 	event_log \
 	export_snapshot \
@@ -715,6 +716,11 @@ ZCL_WINDOWS_ACCEPTANCE_directory_transaction_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_directory_transaction_FLAGS := -DZCL_TESTING
 ZCL_WINDOWS_ACCEPTANCE_directory_transaction_LIBS := -ladvapi32
+ZCL_WINDOWS_ACCEPTANCE_directory_watcher_SOURCES := \
+	platform/modules/platform/tests/directory_watcher_windows_acceptance.c \
+	platform/modules/platform/src/directory_watcher.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_disk_space_SOURCES := \
 	platform/modules/platform/tests/disk_space_windows_acceptance.c \
 	platform/modules/platform/src/disk_space.c

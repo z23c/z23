@@ -129,9 +129,6 @@ platform/modules/platform/src/directory_transaction.c	platform_directory_transac
 platform/modules/platform/src/directory_transaction.c	platform_directory_transaction_flush
 platform/modules/platform/src/directory_transaction.c	platform_directory_transaction_list_regular
 platform/modules/platform/src/directory_transaction.c	platform_directory_transaction_open
-platform/modules/platform/src/directory_watcher.c	platform_directory_watcher_close
-platform/modules/platform/src/directory_watcher.c	platform_directory_watcher_init
-platform/modules/platform/src/directory_watcher.c	platform_directory_watcher_open
 platform/modules/platform/src/disk_space.c	platform_disk_space
 platform/modules/platform/src/logical_cpu.c	platform_logical_cpu_count
 platform/modules/platform/src/os_binary_slots.c	os_binary_slots_close_launch
