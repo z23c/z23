@@ -15,6 +15,8 @@
  *            working directory.
  *   story    string, non-empty. What the claim is FOR. May be omitted only
  *            when release is true.
+ *            A story string may encode {"title":"...", "lifecycle":{...}}.
+ *            Renew with the same task_id to add worker or review observations.
  *   files    array of path strings, non-empty unless release is true. Each
  *            path is relative to the worktree root and is normalized
  *            lexically (empty and "." segments collapse, ".." resolves)
@@ -46,7 +48,7 @@
  *   branch    `git rev-parse --abbrev-ref HEAD`, "" when detached
  *
  * SEMANTICS. New claims are 15-minute leases. Repeating the same claim from
- * the same worktree renews it. Expired rows are ignored for overlap and
+ * the same worktree renews it. Expired leases are ignored for overlap and
  * removed by the next successful claim. Rows without a valid expires_unix
  * are legacy claims and remain live until their owner releases them or an
  * explicit orphan retirement independently verifies their missing owner.
@@ -60,7 +62,8 @@
  *     re-claiming is idempotent and never overlaps itself.
  *   - Unguarded release=true removes unguarded lines whose worktree is this one and reports
  *     released (count). `files` may be empty and `story` is not required to
- *     match anything.
+ *     match anything. A compact expired record with no files preserves
+ *     task identity and initial claim time until that task is reacquired.
  *   - The rewrite must be whole-file: read every line, drop the ones being
  *     replaced or released, append the new line, write the file back. A
  *     ledger that cannot be read whole is ok=false "CLAIM_LEDGER_UNREADABLE"
@@ -91,6 +94,7 @@
 
 #include "command/native_command.h"
 #include "command/native_submit_claim_guard.h"
+#include "native_dev_land_internal.h"
 #include "base/safe_alloc.h"
 #include "base/utc_tm.h"
 #include "crypto/sha256.h"
@@ -481,6 +485,7 @@ static bool dvc_normalize_files(const struct json_value *filesv,
 /* ── git facts ──────────────────────────────────────────────────────────── */
 
 struct dvc_facts {
+    const struct json_value *observations;
     char toplevel[PATH_MAX];
     char branch[256];
     char ledger[PATH_MAX + 64];
@@ -775,6 +780,95 @@ static bool dvc_stage_line(struct platform_private_file *file,
     return true;
 }
 
+/* Released records carry no paths or owner guard. Keep them expired even
+ * for readers that do not understand the historical identity. */
+static bool dvc_released(const char *line)
+{
+    static const char prefix[] = "{\"expires_unix\":1,\"files\":[],\"retired_claim\":";
+    return !strncmp(line, prefix, sizeof(prefix)-1) && dvc_line_expired(line, 1);
+}
+
+static bool dvc_stage_identity(struct platform_private_file *file, uint64_t *offset,
+                               const char *wt, const struct json_value *life)
+{
+    struct json_value row = {0}, paths = {0}, identity = {0};
+    char line[DVC_LINE_CAP];
+    json_set_object(&row);
+    json_set_object(&identity);
+    json_set_array(&paths);
+    bool ok = json_push_kv(&identity, "task_id", json_get(life, "task_id")) &&
+        json_push_kv_str(&identity, "claim_source_id", json_get_str(json_get(life, "claim_source_id"))) &&
+        json_push_kv(&identity, "claim_started_unix_us", json_get(life, "claim_started_unix_us")) &&
+        json_push_kv_int(&row, "expires_unix", 1) && json_push_kv(&row, "files", &paths) &&
+        json_push_kv(&row, "retired_claim", &identity) && json_push_kv_str(&row, "worktree", wt) &&
+        json_write(&row, line, sizeof(line)) < sizeof(line) && dvc_stage_line(file, line, offset);
+    json_free(&identity);
+    json_free(&paths);
+    json_free(&row);
+    return ok;
+}
+
+static bool dvc_restored(const char *line, const char *toplevel, const struct json_value *life)
+{
+    if (!dvc_line_is_ours(line, toplevel)) return false;
+    struct json_value row = {0};
+    bool parsed = json_read(&row, line, strlen(line));
+    const struct json_value *old = json_get(&row, "retired_claim");
+    bool match = parsed && !strcmp(json_get_str(json_get(old, "task_id")),
+                                   json_get_str(json_get(life, "task_id")));
+    json_free(&row);
+    return match;
+}
+
+/* Releases append identities in retirement order. Only a net insertion needs space. */
+static size_t dvc_eviction(const struct dvc_ledger *lg, const char *wt,
+                           const struct json_value *life, long long now)
+{
+    size_t oldest = lg->n;
+    if (lg->n < DVC_LEDGER_MAX_ROWS) return oldest;
+    for (size_t i = 0; i < lg->n; i++) {
+        const char *line = lg->lines[i];
+        if (dvc_released(line)) {
+            if (dvc_restored(line, wt, life)) return lg->n;
+            if (oldest == lg->n) oldest = i;
+        } else if (dvc_line_is_ours(line, wt) || dvc_line_expired(line, now)) {
+            return lg->n;
+        }
+    }
+    return oldest;
+}
+
+static bool dvc_stage_existing(struct platform_private_file *file, uint64_t *offset,
+                               const struct dvc_ledger *lg, const char *toplevel,
+                               const char *newline, const struct json_value *life,
+                               long long now, size_t *kept, size_t *released, size_t *expired)
+{
+    bool ok = true;
+    size_t retired = 0;
+    size_t evict = newline ? dvc_eviction(lg, toplevel, life, now) : lg->n;
+    for (size_t i = 0; ok && i < lg->n; i++) {
+        if (dvc_released(lg->lines[i])) {
+            if (i == evict) continue;
+            if (!newline || !dvc_restored(lg->lines[i], toplevel, life)) {
+                ok = dvc_stage_line(file, lg->lines[i], offset);
+                retired++;
+            }
+            continue;
+        }
+        if (dvc_line_is_ours(lg->lines[i], toplevel)) {
+            (*released)++;
+            continue;
+        }
+        if (newline && dvc_line_expired(lg->lines[i], now)) {
+            (*expired)++;
+            continue;
+        }
+        ok = dvc_stage_line(file, lg->lines[i], offset);
+        (*kept)++;
+    }
+    return ok && (!newline || *kept + retired < DVC_LEDGER_MAX_ROWS);
+}
+
 /* Stage the whole replacement beside the ledger. Failed writes never
  * truncate the previous claims; only the complete staged file replaces it. */
 static bool dvc_ledger_write(const char *path, const struct dvc_ledger *lg,
@@ -792,20 +886,13 @@ static bool dvc_ledger_write(const char *path, const struct dvc_ledger *lg,
     bool created = dvc_stage_open(path, tmp, sizeof(tmp), &file);
     bool ok = created;
     uint64_t offset = 0;
-    for (size_t i = 0; ok && i < lg->n; i++) {
-        if (dvc_line_is_ours(lg->lines[i], toplevel)) {
-            (*released)++;
-            continue;
-        }
-        if (newline && dvc_line_expired(lg->lines[i], now)) {
-            (*expired)++;
-            continue;
-        }
-        ok = dvc_stage_line(&file, lg->lines[i], &offset);
-        (*kept)++;
-    }
+    const struct json_value *life = json_get(&reply->data, "lifecycle");
+    if (ok) ok = dvc_stage_existing(&file, &offset, lg, toplevel, newline, life,
+                                    now, kept, released, expired);
     if (ok && newline)
         ok = dvc_stage_line(&file, newline, &offset);
+    else if (ok && *released && json_get(life, "claim_started_unix_us"))
+        ok = dvc_stage_identity(&file, &offset, toplevel, life);
     if (ok)
         ok = platform_private_file_replace(&file, tmp, path);
     if (!ok && created)
@@ -822,11 +909,117 @@ static bool dvc_ledger_write(const char *path, const struct dvc_ledger *lg,
 
 /* ── release ────────────────────────────────────────────────────────────── */
 
+/* Optional operator/worker observations only. Never consult these fields for
+ * lease ownership, expiry or admission. An omitted counter is not a zero. */
+static const char *const dvc_observations[] = {
+    "task_id", "claim_source_id", "candidate_id", "previous_attempt_id",
+    "reviewed_candidate_id", "context_elapsed_us", "context_bytes",
+    "inference_elapsed_us", "input_tokens", "cached_input_tokens",
+    "output_tokens", "review_started_unix_us", "review_elapsed_us"
+};
+
+static void dvc_observe(struct json_value *out, const struct json_value *input)
+{
+    for (size_t i = 0; i < sizeof(dvc_observations)/sizeof(*dvc_observations); i++) {
+        const char *key = dvc_observations[i];
+        const struct json_value *v = json_get(input, key);
+        if (!v || json_get(out, key)) continue;
+        if (i < 5) {
+            const char *s = json_get_str(v);
+            if (!*s || strlen(s) > 1024) continue;
+        } else if (v->type != JSON_INT || json_get_int(v) < 0) continue;
+        (void)json_push_kv(out, key, v);
+    }
+}
+
+static bool dvc_restore_identity(const char *line, const struct json_value *old,
+                                 const char *wanted, long long now_ms, struct json_value *out)
+{
+    const char *task = json_get_str(json_get(old, "task_id"));
+    if (!*task) return true;
+    if (*wanted && strcmp(wanted, task))
+        return !now_ms || dvc_line_expired(line, now_ms / 1000);
+    const struct json_value *start = json_get(old, "claim_started_unix_us");
+    if (!start || start->type != JSON_INT || json_get_int(start) <= 0) return true;
+    dvc_observe(out, old);
+    struct json_value *source = json_get_mut(out, "claim_source_id");
+    if (source && json_get(old, "claim_source_id"))
+        json_set_str(source, json_get_str(json_get(old, "claim_source_id")));
+    return json_push_kv(out, "claim_started_unix_us", start);
+}
+
+static bool dvc_find_identity(const struct dvc_ledger *lg, const char *wt,
+                              const char *wanted, bool released, long long now_ms,
+                              struct json_value *out)
+{
+    for (size_t i = 0; i < lg->n; i++) {
+        const char *line = lg->lines[i];
+        if (dvc_released(line) != released || !dvc_line_is_ours(line, wt)) continue;
+        struct json_value row = {0};
+        bool parsed = json_read(&row, line, strlen(line));
+        const struct json_value *old = json_get(&row, released ? "retired_claim" : "lifecycle");
+        bool ok = parsed && dvc_restore_identity(line, old, wanted, now_ms, out);
+        json_free(&row);
+        if (!ok || json_get(out, "claim_started_unix_us")) return ok;
+    }
+    return true;
+}
+
+static bool dvc_snapshot(const struct dvc_ledger *lg, const struct dvc_facts *facts,
+                         const char *story, long long now_ms, struct json_value *out)
+{
+    json_set_object(out);
+    dvc_observe(out, facts->observations);
+    const char *id = json_get_str(json_get(out, "task_id"));
+    if (json_get(facts->observations, "task_id") && !*id) return false;
+    /* Resolve active ownership before consulting released task history. */
+    if (!dvc_find_identity(lg, facts->toplevel, id, false, now_ms, out)) return false;
+    if (!story || json_get(out, "claim_started_unix_us")) return true;
+    if (!dvc_find_identity(lg, facts->toplevel, *id ? id : story, true, 0, out)) return false;
+    if (json_get(out, "claim_started_unix_us")) return true;
+    if (!*id) (void)json_push_kv_str(out, "task_id", story);
+    if (!json_get(out, "claim_source_id"))
+        (void)json_push_kv_str(out, "claim_source_id", facts->branch);
+    return json_push_kv_int(out, "claim_started_unix_us", now_ms * 1000);
+}
+
+static bool dvc_receipt(const struct dvc_ledger *lg, const struct dvc_facts *facts,
+                        const char *story, long long now_ms, char *line,
+                        struct zcl_command_reply *reply)
+{
+    struct json_value life = {0};
+    if (!dvc_snapshot(lg, facts, story, now_ms, &life)) {
+        json_free(&life);
+        dvc_fail(reply, "CLAIM_TASK_CONFLICT", "claim",
+                 "invalid or conflicting task_id", "use a valid task_id and release before changing tasks");
+        return false;
+    }
+    bool ok = true;
+    if (life.num_children) {
+        if (line) {
+            size_t used = strlen(line) - 1;
+            const char member[] = ",\"lifecycle\":";
+            size_t n = json_write(&life, NULL, 0);
+            ok = n <= 1800 && used + sizeof(member) + n + 1 <= DVC_LINE_CAP;
+            if (ok) {
+                memcpy(line + used, member, sizeof(member)-1);
+                used += sizeof(member)-1;
+                (void)json_write(&life, line + used, n + 1);
+                memcpy(line + used + n, "}", 2);
+            }
+        }
+        if (ok) (void)json_push_kv(&reply->data, "lifecycle", &life);
+    }
+    json_free(&life);
+    return ok;
+}
+
 static void dvc_release(const struct dvc_facts *facts,
                         const struct dvc_ledger *lg,
                         struct zcl_command_reply *reply)
 {
     size_t kept = 0, released = 0, expired = 0;
+    (void)dvc_receipt(lg, facts, NULL, 0, NULL, reply);
     if (!dvc_ledger_write(facts->ledger, lg, facts->toplevel, NULL, 0, &kept,
                           &released, &expired, reply))
         return;
@@ -1513,7 +1706,7 @@ static bool dvc_exclusive_row(const char *line, struct dvc_exclusive_scan *s,
         dvc_fail(reply, "CLAIM_LEDGER_UNREADABLE", "claim",
                  "claim owner metadata is malformed or ambiguous", s->facts->ledger);
         ok = false;
-    } else if (owner) {
+    } else if (owner && (held || !dvc_released(line))) {
         ok = dvc_exclusive_owner_row(line, wt, held, &row, s, reply);
     }
     json_free(&row);
@@ -1606,7 +1799,9 @@ static void dvc_claim(const struct dvc_facts *facts,
     }
     char newline[DVC_LINE_CAP];
     if (!dvc_build_line(ts, expires_unix, story, facts, norm, exclusive_owner, newline,
-                        sizeof(newline))) {
+                        sizeof(newline)) ||
+        !dvc_receipt(lg, facts, story, (long long)now_ms, newline, reply)) {
+        if (reply->error.code[0]) return;
         dvc_fail(reply, "BAD_INPUT", "escape",
                  "claim text is invalid UTF-8 or exceeds the ledger budget",
                  "use valid UTF-8 within the ledger line budget");
@@ -1646,6 +1841,7 @@ static bool dvc_lock(const char *ledger, struct platform_private_file *lock,
 }
 
 static void dvc_run(const char *cwd, const char *story, bool release,
+                    const struct json_value *observations,
                     const char *retire, const char *exclusive_owner,
                     const struct json_value *norm,
                     struct zcl_command_reply *reply)
@@ -1654,6 +1850,7 @@ static void dvc_run(const char *cwd, const char *story, bool release,
     struct dvc_ledger lg;
     if (!dvc_git_facts(cwd, &facts, reply))
         return;
+    facts.observations = release ? NULL : observations;
     struct platform_private_file lock;
     platform_private_file_init(&lock);
     if (dvc_lock(facts.ledger, &lock, reply) &&
@@ -1675,6 +1872,20 @@ static void dvc_run(const char *cwd, const char *story, bool release,
     /* Persistent sidecar: unlinking it would split the lock identity. */
     platform_private_file_close(&lock);
 }
+
+/* The registry accepts a string for story. A worker can encode its title
+ * and observations together in that string. Ordinary text stays verbatim. */
+static const struct json_value *dvc_story_observations(const char **story, struct json_value *doc)
+{
+    const char *text = *story;
+    if (!text || *text != '{' || !json_read(doc, text, strlen(text))) return NULL;
+    const struct json_value *life = json_get(doc, "lifecycle");
+    const char *title = json_get_str(json_get(doc, "title"));
+    if (!life || life->type != JSON_OBJ || !*title) return NULL;
+    *story = title;
+    return life;
+}
+
 
 /* Acquisition/retirement require story and files. Release may omit them,
  * but supplied fields retain their validation before any ledger write. */
@@ -1773,8 +1984,12 @@ void zcl_native_handle_dev_agent_claim(
     struct json_value norm;
     json_init(&norm);
     json_set_array(&norm);
-    if (release || retire || dvc_normalize_files(filesv, &norm, reply))
-        dvc_run(dvc_cwd(request), story, release, retire, exclusive_owner, &norm, reply);
+    if (release || retire || dvc_normalize_files(filesv, &norm, reply)) {
+        struct json_value doc = {0};
+        const struct json_value *life = dvc_story_observations(&story, &doc);
+        dvc_run(dvc_cwd(request), story, release, life, retire, exclusive_owner, &norm, reply);
+        json_free(&doc);
+    }
     json_free(&norm);
 }
 
@@ -1782,6 +1997,7 @@ void zcl_native_handle_dev_agent_claim(
  * Git and path capture happen before the lock; the caller keeps the lock
  * through the queue append. */
 struct zcl_submit_claim_guard {
+    struct json_value lifecycle;
     struct dvc_facts facts;
     struct json_value paths;
     struct platform_private_file lock;
@@ -1939,6 +2155,7 @@ struct zcl_submit_claim_guard *zcl_submit_claim_prepare(
     return g;
 fail:
     json_free(&g->paths);
+    json_free(&g->lifecycle);
     platform_private_file_close(&g->lock);
     free(g);
     return NULL;
@@ -2011,7 +2228,7 @@ static bool dvc_submit_row_valid(const char *line)
         if (strcmp(row.keys[i], "files") == 0) { files = &row.children[i]; count++; }
     }
     ok = ok && dvc_exclusive_field(&row, &exclusive_owner) && count == 1 && files &&
-        files->type == JSON_ARR && (files->num_children > 0 || exclusive_owner);
+        files->type == JSON_ARR && (files->num_children > 0 || exclusive_owner || dvc_released(line));
     if (ok) ok = dvc_submit_paths_valid(files);
     json_free(&row);
     return ok;
@@ -2029,6 +2246,8 @@ bool zcl_submit_claim_check(struct zcl_submit_claim_guard *g,
         }
     }
     long long now = (long long)(clock_now_wall_ms() / 1000);
+    json_free(&g->lifecycle);
+    dvc_snapshot(&lg, &g->facts, NULL, 0, &g->lifecycle);
     bool ok = dvc_exclusive_check(&g->facts, &lg, NULL, false, NULL, now, reply) &&
         dvc_check_overlap(&g->facts, &lg, &g->paths, now, reply);
     dvc_ledger_free(&lg);
@@ -2045,5 +2264,11 @@ void zcl_submit_claim_free(struct zcl_submit_claim_guard *g)
     if (!g) return;
     platform_private_file_close(&g->lock);
     json_free(&g->paths);
+    json_free(&g->lifecycle);
     free(g);
+}
+
+const struct json_value *dl_claim_snapshot(const struct zcl_submit_claim_guard *guard)
+{
+    return &guard->lifecycle;
 }

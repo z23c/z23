@@ -50,7 +50,14 @@ struct dl_dirs {
 struct dl_failure_identity {
     char root[4096], attempt[144], request[65], archive[65];
 };
+struct zcl_submit_claim_guard;
+const struct json_value *dl_claim_snapshot(const struct zcl_submit_claim_guard *guard);
+
+#define DL_LIFECYCLE_CAP 4096u
 struct dl_row {
+    /* Optional, bounded JSON evidence. Never used for queue authority. */
+    char lifecycle[DL_LIFECYCLE_CAP];
+    bool lifecycle_overflow;
     long long seq;
     long long priority_seq;
     char ts[64];
@@ -343,6 +350,7 @@ int dl_train_prepare_first(const struct dl_dirs *d, struct dl_row *row,
                            size_t *members);
 #if defined(ZCL_TESTING)
 bool dl_lint_helper_enabled_for_test(void);
+bool dl_lifecycle_codec_for_test(void);
 #endif
 /* Which stacked members a red lint-land names (native_dev_land_train_culprit.c).
  * Member 0 is the head; hit[i] is set for each member whose own commits

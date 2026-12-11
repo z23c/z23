@@ -159,8 +159,27 @@ static int dlx_failure_identity_roundtrip(void)
         ASSERT_STR_EQ(original, again);
         test_make_tmpdir(history, sizeof(history), "dev_land", "failure_identity_history");
         ASSERT(zcl_native_dev_land_test_failure_replay(history, original, again, sizeof(again)));
+        char path[4200], durable[32768];
+        size_t bytes = 0;
+        ASSERT(snprintf(path, sizeof(path), "%s/outcomes.jsonl", history) < (int)sizeof(path));
+        ASSERT(dlx_slurp(path, durable, sizeof(durable), &bytes));
+        ASSERT(bytes == strlen(again) && memcmp(durable, again, bytes) == 0);
         struct json_value timed = {0}; ASSERT(json_read(&timed, again, strlen(again)));
-        ASSERT(json_get_int(json_get(&timed, "terminal_recorded_at")) > 0); json_free(&timed);
+        ASSERT(json_get_int(json_get(&timed, "terminal_recorded_at")) > 0);
+        const struct json_value *life = json_get(&timed, "lifecycle");
+        long long finished = json_get_int(json_get(life, "attempt_finished_unix_us"));
+        ASSERT(finished > 0);
+        json_free(&timed);
+        /* First write completes the captured proof's lifecycle. Check the
+         * exact new members before comparing every preexisting byte. */
+        char completion[192];
+        int n = snprintf(completion, sizeof(completion),
+            ",\"attempt_id\":\"1.1\",\"candidate_id\":\"%s\",\"attempt_finished_unix_us\":%lld}",
+            rig.tip, finished);
+        ASSERT(n > 0 && (size_t)n < sizeof(completion));
+        char *added = strstr(again, completion);
+        ASSERT(added != NULL);
+        memmove(added, added + n - 1, strlen(added + n - 1) + 1);
         char *time_member = strstr(again, ",\"terminal_recorded_at\":"); ASSERT(time_member != NULL);
         memcpy(time_member, "}\n", 3); /* compare every preexisting field exactly */
         ASSERT_STR_EQ(original, again);

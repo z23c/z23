@@ -3328,6 +3328,8 @@ _test_next:;
 }
 #endif
 
+static int64_t dlx_lifecycle_claim(const char *cwd, bool release);
+
 int dlx_case_cancel_request(void)
 {
     int failures = 0;
@@ -3335,12 +3337,19 @@ int dlx_case_cancel_request(void)
         struct dlx_rig rig;
         struct dlx_call c;
         dlx_isolate("cancel");
+        ASSERT(dl_lifecycle_codec_for_test());
         ASSERT(dlx_rig_make(&rig, "cancel_rig"));
         setenv("ZCL_LAND_PROOF_STUB", "running", 1);
         setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        int64_t claimed = dlx_lifecycle_claim(rig.clone, false);
+        ASSERT(claimed > 0);
         dlx_submit(&c, &rig, rig.tip);
         ASSERT(dlx_run(&c));
         ASSERT(dlx_ok(&c));
+        const struct json_value *life = json_get(&c.reply.data, "lifecycle");
+        int64_t submitted = json_get_int(json_get(life, "first_submitted_unix_us"));
+        ASSERT(submitted >= claimed);
+        ASSERT_EQ(dlx_lifecycle_claim(rig.clone, true), claimed);
         dlx_end(&c);
         /* A sequence number nobody submitted is refused, not invented. */
         dlx_begin(&c, "cancel");
@@ -3364,6 +3373,23 @@ int dlx_case_cancel_request(void)
         ASSERT(dlx_run(&c));
         ASSERT(dlx_ok(&c));
         ASSERT(strcmp(dlx_str(&c, "state"), "empty") == 0);
+        dlx_end(&c);
+        /* A replacement after release must link by task, even with a new tip. */
+        char replacement[64];
+        ASSERT(dlx_commit(rig.clone, "replacement.txt", "replacement\n", replacement));
+        ASSERT_EQ(dlx_lifecycle_claim(rig.clone, false), claimed);
+        dlx_submit(&c, &rig, replacement);
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        life = json_get(&c.reply.data, "lifecycle");
+        ASSERT_EQ(json_get_int(json_get(life, "claim_started_unix_us")), claimed);
+        ASSERT_EQ(json_get_int(json_get(life, "first_submitted_unix_us")), submitted);
+        ASSERT_STR_EQ(json_get_str(json_get(life, "previous_attempt_id")), "1.1");
+        ASSERT_EQ(json_get_int(json_get(life, "retry_count")), 1);
+        const struct json_value *prior = json_at(json_get(life, "attempts"), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(prior, "attempt_id")), "1.1");
+        ASSERT(json_get_int(json_get(prior, "attempt_finished_unix_us")) >= submitted);
+        ASSERT_STR_EQ(json_get_str(json_get(prior, "retry_reason")), "resubmitted");
+        ASSERT_STR_EQ(json_get_str(json_get(life, "candidate_id")), replacement);
         dlx_end(&c);
         dlx_restore();
         PASS();
@@ -3685,6 +3711,29 @@ _test_next:;
     return failures;
 }
 
+static int64_t dlx_lifecycle_claim(const char *cwd, bool release)
+{
+    struct json_value input = {0};
+    struct zcl_command_reply reply;
+    const char body[] = "{\"files\":[\"following.txt\"]}";
+    const char story[] = "{\"title\":\"aged-task\",\"lifecycle\":{\"context_bytes\":123,"
+                         "\"input_tokens\":0,\"output_tokens\":-1}}";
+    if (!json_read(&input, body, sizeof(body)-1)) return 0;
+    (void)json_push_kv_str(&input, "story", story);
+    (void)json_push_kv_str(&input, "cwd", cwd);
+    (void)json_push_kv_bool(&input, "release", release);
+    struct zcl_command_request request = {.input = &input};
+    request.spec = zcl_command_registry_find(zcl_command_catalog(), "dev.agent.claim", NULL);
+    zcl_command_reply_init(&reply, "zcl.agent_claim.v1");
+    zcl_native_handle_dev_agent_claim(&request, &reply);
+    const struct json_value *life = json_get(&reply.data, "lifecycle");
+    int64_t start = reply.status == ZCL_COMMAND_STATUS_PASSED
+        ? json_get_int(json_get(life, "claim_started_unix_us")) : 0;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return start;
+}
+
 int dlx_case_aged_successor(void)
 {
     int failures = 0;
@@ -3704,9 +3753,15 @@ int dlx_case_aged_successor(void)
         ASSERT(dlx_rig_make(&rig, "moveforever_rig"));
         setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
         setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        int64_t claimed = dlx_lifecycle_claim(rig.clone, false);
+        ASSERT(claimed > 0);
         dlx_submit(&c, &rig, rig.tip);
         ASSERT(dlx_run(&c));
         ASSERT(dlx_ok(&c));
+        const struct json_value *life = json_get(&c.reply.data, "lifecycle");
+        int64_t submitted = json_get_int(json_get(life, "first_submitted_unix_us"));
+        ASSERT(submitted >= claimed);
+        ASSERT_EQ(dlx_lifecycle_claim(rig.clone, true), claimed);
         dlx_end(&c);
         ASSERT(dlx_commit(rig.clone, "following.txt", "following\n",
                           following));
@@ -3757,6 +3812,31 @@ int dlx_case_aged_successor(void)
         ASSERT(dlx_ok(&c));
         ASSERT_EQ(dlx_int(&c, "seq"), 3);
         ASSERT(strcmp(dlx_str(&c, "state"), "started") == 0);
+        dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "landed");
+        dlx_end(&c);
+        dlx_begin_status(&c);
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        const struct json_value *outcome = json_at(dlx_arr(&c, "outcomes"), 0);
+        life = json_get(outcome, "lifecycle");
+        ASSERT_STR_EQ(json_get_str(json_get(life, "task_id")), "aged-task");
+        ASSERT_EQ(json_get_int(json_get(life, "context_bytes")), 123);
+        ASSERT(json_get(life, "input_tokens") && !json_get(life, "output_tokens"));
+        ASSERT_EQ(json_get_int(json_get(life, "claim_started_unix_us")), claimed);
+        ASSERT_EQ(json_get_int(json_get(life, "first_submitted_unix_us")), submitted);
+        ASSERT_STR_EQ(json_get_str(json_get(life, "attempt_id")), "3.1");
+        const struct json_value *past = json_get(life, "attempts");
+        ASSERT(past && past->num_children > 0);
+        ASSERT_EQ(json_get_int(json_get(life, "first_started_unix_us")),
+                  json_get_int(json_get(json_at(past, 0), "attempt_started_unix_us")));
+        const struct json_value *prior = json_at(past, past->num_children-1);
+        ASSERT_STR_EQ(json_get_str(json_get(life, "previous_attempt_id")),
+                      json_get_str(json_get(prior, "attempt_id")));
+        ASSERT_STR_EQ(json_get_str(json_get(prior, "retry_reason")), "base_moved");
+        ASSERT(!json_get(prior, "failure_dimension"));
+        ASSERT(json_get_int(json_get(life, "attempt_finished_unix_us")) >= submitted);
         dlx_end(&c);
         dlx_restore();
         PASS();

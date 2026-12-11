@@ -39,6 +39,7 @@
 #include "command/native_fleet_objectives.h"
 #include "dev/dev_proof.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -1408,7 +1409,224 @@ struct fac_detail {
     int64_t n;
 };
 
+struct fac_att {
+    char id[65];
+    bool test_known;
+    char pair[FAC_PAIR];
+    char key[64];
+    bool real;
+    bool early_failure;
+    bool cpu_known;
+    int64_t test_ms, lock_ms;
+    double cpu_ms;
+};
+struct fac_atts {
+    struct fac_att *v;
+    size_t n;
+    bool refused;
+};
+/* One sample per terminal row for task stages and per retained attempt for
+ * execution stages. The claim snapshot survives lease retirement. Never
+ * infer a proof match from the tree or a shared commit pair. */
+enum fac_stage {
+    FAC_CLAIM_SUBMIT, FAC_QUEUE, FAC_PUBLICATION, FAC_CONTEXT, FAC_INFERENCE,
+    FAC_REVIEW, FAC_BYTES, FAC_INPUT, FAC_CACHED, FAC_OUTPUT,
+    FAC_ATTEMPT, FAC_TEST, FAC_CPU, FAC_STAGES
+};
+static const char *const fac_stage_names[FAC_STAGES] = {
+    "claim_to_submit", "queue", "claim_to_publication", "context", "inference",
+    "review", "context_bytes", "input_tokens", "cached_input_tokens", "output_tokens",
+    "attempt", "proof_test", "proof_cpu"
+};
+
+struct fac_samples {
+    double values[FAC_MAX_ATTEMPTS];
+    size_t n;
+    double sum;
+};
+
+struct fac_reference {
+    char id[65];
+    size_t matches;
+    double test_us, cpu_us;
+};
+
+#define FAC_ID_SLOTS (4u * FAC_MAX_ATTEMPTS)
+struct fac_chain {
+    struct fac_chain *parent;
+    int64_t known, total, retries;
+};
+
+struct fac_lifecycle {
+    struct fac_chain chains[FAC_MAX_ATTEMPTS];
+    struct { char id[128]; bool submission; struct fac_chain *chain; } seen[FAC_ID_SLOTS];
+    size_t nseen;
+    struct fac_reference refs[FAC_MAX_ATTEMPTS];
+    size_t nrefs;
+    struct fac_samples stage[FAC_STAGES];
+    int64_t outcomes, attempts, retries, omitted;
+    bool overflow;
+};
+
+static void fac_sample(struct fac_lifecycle *l, enum fac_stage stage, double value)
+{
+    struct fac_samples *s = &l->stage[stage];
+    if (s->n >= FAC_MAX_ATTEMPTS) {
+        l->overflow = true;
+        return;
+    }
+    s->values[s->n++] = value;
+    s->sum += value;
+}
+
+static void fac_span(struct fac_lifecycle *l, enum fac_stage stage,
+                     const struct json_value *v, const char *begin, const char *end)
+{
+    const struct json_value *a = json_get(v, begin), *b = json_get(v, end);
+    if (a && b && a->type == JSON_INT && b->type == JSON_INT &&
+        json_get_int(a) > 0 && json_get_int(b) >= json_get_int(a))
+        fac_sample(l, stage, (double)(json_get_int(b) - json_get_int(a)));
+}
+
+static int fac_cmp_proof(const void *a, const void *b)
+{
+    return strcmp(((const struct fac_reference *)a)->id, ((const struct fac_reference *)b)->id);
+}
+
+/* Terminal rows are cumulative snapshots. Link overlapping histories by ID
+ * and use the inherited submission time for disjoint, trimmed snapshots. */
+static struct fac_chain *fac_chain_root(struct fac_chain *c)
+{
+    while (c->parent) {
+        if (c->parent->parent) c->parent = c->parent->parent;
+        c = c->parent;
+    }
+    return c;
+}
+
+static bool fac_link(struct fac_lifecycle *l, struct fac_chain *c, const char *id, bool submission)
+{
+    size_t slot = (fac_hash(id) ^ (unsigned)submission) % FAC_ID_SLOTS;
+    while (l->seen[slot].chain) {
+        if (l->seen[slot].submission == submission && !strcmp(l->seen[slot].id, id)) {
+            struct fac_chain *prior = fac_chain_root(l->seen[slot].chain);
+            if (prior != c) {
+                prior->parent = c;
+                c->known += prior->known;
+                if (prior->total > c->total) c->total = prior->total;
+                if (prior->retries > c->retries) c->retries = prior->retries;
+            }
+            return false;
+        }
+        slot = (slot + 1) % FAC_ID_SLOTS;
+    }
+    if (l->nseen >= 2 * FAC_MAX_ATTEMPTS || strlen(id) >= sizeof(l->seen[slot].id)) {
+        l->overflow = true;
+        return false;
+    }
+    l->nseen++;
+    l->seen[slot].chain = c;
+    l->seen[slot].submission = submission;
+    memcpy(l->seen[slot].id, id, strlen(id) + 1);
+    return true;
+}
+
+static void fac_execution(struct fac_lifecycle *l, struct fac_chain *c, const struct json_value *v)
+{
+    const char *attempt = fac_text(v, "attempt_id");
+    if (*attempt && !fac_link(l, c, attempt, false)) return;
+    c->known++;
+    if (!*attempt) return;
+    fac_span(l, FAC_ATTEMPT, v, "attempt_started_unix_us", "attempt_finished_unix_us");
+    const char *id = fac_text(v, "proof_attempt_id");
+    if (strlen(id) != 64) return;
+    if (l->nrefs == FAC_MAX_ATTEMPTS) l->overflow = true;
+    else memcpy(l->refs[l->nrefs++].id, id, 65);
+}
+
+static void fac_link_submission(struct fac_lifecycle *l, struct fac_chain *c,
+                                const struct json_value *v)
+{
+    long long submitted = json_get_int(json_get(v, "first_submitted_unix_us"));
+    if (submitted > 0) {
+        const char *task = fac_text(v, "task_id");
+        if (!*task) return;
+        unsigned char digest[32];
+        char hex[65], key[128];
+        zcl_sha3_256((const unsigned char *)task, strlen(task), digest);
+        zcl_hex_encode(digest, sizeof(digest), hex);
+        int n = snprintf(key, sizeof(key), "@%lld:%s", submitted, hex);
+        if (n > 0 && (size_t)n < sizeof(key)) (void)fac_link(l, c, key, true);
+        else l->overflow = true;
+    }
+}
+
+static void fac_executions(struct fac_lifecycle *l, const struct json_value *v)
+{
+    if (l->outcomes > FAC_MAX_ATTEMPTS) {
+        l->overflow = true;
+        return;
+    }
+    struct fac_chain *c = &l->chains[l->outcomes - 1];
+    const struct json_value *past = json_get(v, "attempts");
+    int64_t retries = json_get_int(json_get(v, "retry_count"));
+    if (retries < 0 || retries > INT32_MAX) retries = 0;
+    int64_t retained = past && past->type == JSON_ARR ? (int64_t)past->num_children : 0;
+    int64_t omitted = json_get_int(json_get(v, "attempts_omitted"));
+    if (omitted < 0 || omitted > retries) omitted = 0;
+    if (retries - retained > omitted) omitted = retries - retained;
+    c->total = omitted + retained + 1;
+    c->retries = retries;
+    const struct json_value *first = retained ? &past->children[0] : v;
+    if (retries == retained && *fac_text(first, "previous_attempt_id")) c->retries++;
+
+    fac_link_submission(l, c, v);
+    for (int64_t i = 0; i < retained; i++) fac_execution(l, c, &past->children[i]);
+    fac_execution(l, c, v);
+}
+
+static void fac_lifecycle_row(struct fac_lifecycle *l, const struct json_value *row, bool landed)
+{
+    const struct json_value *v = json_get(row, "lifecycle");
+    l->outcomes++;
+    fac_executions(l, v);
+    fac_span(l, FAC_QUEUE, v, "first_submitted_unix_us", "first_started_unix_us");
+    if (!*fac_text(v, "task_id") || !*fac_text(v, "attempt_id")) return;
+    fac_span(l, FAC_CLAIM_SUBMIT, v, "claim_started_unix_us", "first_submitted_unix_us");
+    if (landed) fac_span(l, FAC_PUBLICATION, v, "claim_started_unix_us", "attempt_finished_unix_us");
+    const char *fields[] = {"context_elapsed_us", "inference_elapsed_us", "review_elapsed_us",
+                            "context_bytes", "input_tokens", "cached_input_tokens", "output_tokens"};
+    for (int i = FAC_CONTEXT; i <= FAC_OUTPUT; i++) {
+        const struct json_value *n = json_get(v, fields[i - FAC_CONTEXT]);
+        const char *reviewed = fac_text(v, "reviewed_candidate_id");
+        if (i == FAC_REVIEW && *reviewed && strcmp(reviewed, fac_text(v, "candidate_id"))) continue;
+        if (n && n->type == JSON_INT && json_get_int(n) >= 0)
+            fac_sample(l, i, (double)json_get_int(n));
+    }
+}
+
+static void fac_stage_report(struct fac_samples *s, int64_t total, int i, struct json_value *out)
+{
+    struct json_value row;
+    fac_new_obj(&row);
+    bool count = i >= FAC_BYTES && i <= FAC_OUTPUT;
+    (void)json_push_kv_int(&row, "observed_count", (int64_t)s->n);
+    (void)json_push_kv_int(&row, "missing_count", total - (int64_t)s->n);
+    const char *keys[] = {count ? "p50" : "p50_us", count ? "p95" : "p95_us",
+                          count ? "mean" : "mean_us"};
+    if (s->n) {
+        qsort(s->values, s->n, sizeof(double), fac_cmp_double);
+        (void)json_push_kv_real(&row, keys[0], (s->values[(s->n-1)/2] + s->values[s->n/2]) / 2);
+        (void)json_push_kv_real(&row, keys[1], fac_pct(s->values, s->n, .95));
+        (void)json_push_kv_real(&row, keys[2], s->sum / (double)s->n);
+    } else for (int k = 0; k < 3; k++) fac_push_null(&row, keys[k]);
+    if (i == FAC_CPU && s->n) (void)json_push_kv_real(&row, "total_cpu_us", s->sum);
+    else if (!count) fac_push_null(&row, "total_cpu_us");
+    fac_attach(out, fac_stage_names[i], &row);
+}
+
 struct fac_outcomes {
+    struct fac_lifecycle life;
     double window_start;
     int64_t counts[5]; /* landed failed conflict cancelled other */
     struct fac_detail details[FAC_MAX_DETAILS];
@@ -1476,6 +1694,7 @@ static bool fac_outcome_line(const char *line, size_t len, void *ctx,
     if ((double)ts >= o->window_start) {
         idx = fac_state_index(fac_text(&row, "state"));
         o->counts[idx]++;
+        fac_lifecycle_row(&o->life, &row, idx == 0);
         if (idx != 0) {
             char capability[256];
             fac_note_detail(o, zcl_objectives_capability_failure_key(
@@ -1518,15 +1737,37 @@ static void fac_outcomes_report(struct fac_outcomes *o, struct json_value *out)
     }
     fac_attach(out, "top_non_landed", &top);
     (void)json_push_kv_int(out, "detail_overflow", o->detail_overflow);
+    struct json_value life;
+    for (int64_t i = 0; i < o->life.outcomes && i < FAC_MAX_ATTEMPTS; i++) {
+        const struct fac_chain *c = &o->life.chains[i];
+        if (c->parent) continue;
+        int64_t missing = c->total > c->known ? c->total - c->known : 0;
+        o->life.retries += c->retries;
+        o->life.omitted += missing;
+        o->life.attempts += c->known + missing;
+    }
+    fac_new_obj(&life);
+    (void)json_push_kv_int(&life, "failure_count", o->counts[1] + o->counts[2]);
+    (void)json_push_kv_int(&life, "retry_count", o->life.retries);
+    (void)json_push_kv_int(&life, "attempts_omitted", o->life.omitted);
+    (void)json_push_kv_int(&life, "publication_count", o->counts[0]);
+    (void)json_push_kv_bool(&life, "overflow", o->life.overflow);
+    if (!o->life.overflow)
+        for (int i = 0; i < FAC_STAGES; i++)
+            fac_stage_report(&o->life.stage[i], i < FAC_ATTEMPT ? o->life.outcomes : o->life.attempts, i, &life);
+    fac_attach(out, "lifecycle", &life);
 }
 
+static void fac_attempts_window(double ws, struct fac_lifecycle *life, struct json_value *out);
+
 static void fac_outcomes_section(double now, double window_s,
-                                 struct json_value *out)
+                                 struct json_value *attempts, struct json_value *out)
 {
     struct fac_outcomes *o = zcl_calloc(1, sizeof(*o), "dev_factory_outcomes");
     struct fac_src src = {0};
     char dir[FAC_PATH], path[FAC_PATH + 32];
     if (!o) {
+        fac_attempts_window(now - window_s, NULL, attempts);
         src.absent = true;
         fac_push_src(out, &src);
         return;
@@ -1540,6 +1781,7 @@ static void fac_outcomes_section(double now, double window_s,
     else
         (void)fac_each_line(path, fac_outcome_line, o, &src);
     fac_push_src(out, &src);
+    fac_attempts_window(o->window_start, &o->life, attempts);
     if (!src.absent)
         fac_outcomes_report(o, out);
     free(o);
@@ -1547,15 +1789,6 @@ static void fac_outcomes_section(double now, double window_s,
 
 /* ── proof attempts ──────────────────────────────────────────────────────── */
 
-struct fac_att {
-    char pair[FAC_PAIR];
-    char key[64];
-    bool real;
-    bool early_failure;
-    bool cpu_known;
-    int64_t test_ms, lock_ms;
-    double cpu_ms;
-};
 
 struct fac_group {
     char key[64];
@@ -1564,6 +1797,8 @@ struct fac_group {
 };
 
 struct fac_phase_ctx {
+    char id[65], leaf[256];
+    bool test_known, saw_binding;
     bool saw_test, saw_lint;
     bool self_known, children_known, self_bad, children_bad;
     int64_t test_ms, self_ms, children_ms, lock_ms;
@@ -1590,7 +1825,7 @@ static void fac_phase_token(const char *tok, bool is_test,
                             struct fac_phase_ctx *p)
 {
     if (is_test && strncmp(tok, "elapsed_ms=", 11) == 0)
-        p->test_ms = fac_token_int(tok + 11);
+        p->test_known = fac_cpu_token(tok + 11, &p->test_ms);
     else if (strncmp(tok, "lint_wall_ms=", 13) == 0)
         p->saw_lint = true;
     else if (strncmp(tok, "proof_cpu_self_ms=", 18) == 0) {
@@ -1627,6 +1862,16 @@ static bool fac_phase_line(const char *line, size_t len, void *ctx,
         return false;
     memcpy(copy, line, len + 1);
     is_test = fac_phase_is_test(line);
+    if (!strncmp(line, "step=attempt ", 13)) {
+        char local[65], base[65], pair[132];
+        int end = 0;
+        if (p->saw_binding || sscanf(line, "step=attempt proof_attempt_id=%64[0-9a-f] attempt=%255s local=%64[0-9a-f] base=%64[0-9a-f]%n",
+                                    p->id, p->leaf, local, base, &end) != 4 || line[end] || strlen(p->id) != 64 ||
+            (strlen(local) != 40 && strlen(local) != 64) || strlen(base) != strlen(local) ||
+            snprintf(pair, sizeof(pair), "%s-%s.", local, base) <= 0 ||
+            strncmp(pair, p->leaf, strlen(pair))) p->id[0] = 0;
+        p->saw_binding = true;
+    }
     p->saw_test = p->saw_test || is_test;
     for (char *t = strtok_r(copy, " \t\r", &save); t;
          t = strtok_r(NULL, " \t\r", &save))
@@ -1691,7 +1936,7 @@ static void fac_pair_of(const char *name, char *pair)
 }
 
 static void fac_read_attempt(const char *dir, const char *name,
-                             struct fac_att *a)
+                             struct fac_att *a, bool recent)
 {
     char adir[FAC_PATH + 300], path[FAC_PATH + 340];
     struct fac_phase_ctx p = {0};
@@ -1702,53 +1947,71 @@ static void fac_read_attempt(const char *dir, const char *name,
     (void)snprintf(path, sizeof(path), "%s/phases.txt", adir);
     (void)fac_each_line(path, fac_phase_line, &p, &ignore);
     a->real = p.saw_test || p.saw_lint;
-    if (!a->real) {
+    if (recent && !a->real) {
         struct zcl_dev_proof_history_failure failure;
         a->early_failure = zcl_dev_proof_history_failure_read_from(dir, name,
             &failure) && failure.attempt_binding_valid &&
             failure.classification == ZCL_PROOF_HISTORY_FAILURE;
     }
     a->test_ms = p.test_ms;
+    a->test_known = p.test_known;
+    if (!strcmp(name, p.leaf)) memcpy(a->id, p.id, sizeof(a->id));
     a->cpu_known = p.self_known && p.children_known &&
                    !p.self_bad && !p.children_bad;
     a->cpu_ms = (double)p.self_ms + (double)p.children_ms;
     a->lock_ms = p.lock_ms;
-    if (a->real)
+    if (recent && a->real)
         fac_selection(adir, a->key);
 }
 
-struct fac_atts {
-    struct fac_att *v;
-    size_t n;
-    bool refused;
-};
 
-/* Is `name` an attempt dir modified inside the window? */
-static bool fac_attempt_in_window(const char *dir, const char *name, double ws)
+/* Directory age scopes the standalone report. A referenced proof is
+ * scoped by its outcome, and ambiguous bindings remain unobserved. */
+static void fac_match_proof(struct fac_lifecycle *life, const struct fac_att *a)
+{
+    if (!life || !life->nrefs || !a->id[0]) return;
+    struct fac_reference key = {0};
+    memcpy(key.id, a->id, sizeof(key.id));
+    struct fac_reference *ref = bsearch(&key, life->refs, life->nrefs, sizeof(key), fac_cmp_proof);
+    if (!ref) return;
+    /* Any member of a sorted duplicate run has an equal neighbor. */
+    if (ref > life->refs && !fac_cmp_proof(ref - 1, &key)) return;
+    if (ref + 1 < life->refs + life->nrefs && !fac_cmp_proof(ref + 1, &key)) return;
+    ref->matches++;
+    ref->test_us = a->test_known ? (double)a->test_ms * 1000 : -1;
+    ref->cpu_us = a->cpu_known ? a->cpu_ms * 1000 : -1;
+}
+
+static bool fac_attempt_dir(const char *dir, const char *name, struct stat *st)
 {
     char path[FAC_PATH + 300];
-    struct stat st;
     if (name[0] == '.' ||
         snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path))
         return false;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
-           (double)st.st_mtime >= ws;
+    return stat(path, st) == 0 && S_ISDIR(st->st_mode);
 }
 
-static bool fac_scan_attempts(const char *dir, double ws, struct fac_atts *as)
+static bool fac_scan_attempts(const char *dir, double ws, struct fac_atts *as,
+                              struct fac_lifecycle *life)
 {
     DIR *d = opendir(dir);
     struct dirent *e;
     if (!d)
         return false;
+    if (life) qsort(life->refs, life->nrefs, sizeof(*life->refs), fac_cmp_proof);
     while ((e = readdir(d))) {
-        if (!fac_attempt_in_window(dir, e->d_name, ws))
-            continue;
-        if (as->n >= FAC_MAX_ATTEMPTS) {
+        struct stat st;
+        struct fac_att old;
+        if (!fac_attempt_dir(dir, e->d_name, &st)) continue;
+        bool recent = (double)st.st_mtime >= ws;
+        if (!recent && (!life || !life->nrefs)) continue;
+        if (recent && as->n >= FAC_MAX_ATTEMPTS) {
             as->refused = true;
             break;
         }
-        fac_read_attempt(dir, e->d_name, &as->v[as->n++]);
+        struct fac_att *a = recent ? &as->v[as->n++] : &old;
+        fac_read_attempt(dir, e->d_name, a, recent);
+        fac_match_proof(life, a);
     }
     (void)closedir(d);
     return true;
@@ -1855,8 +2118,7 @@ static void fac_attempts_report(struct fac_atts *as, struct json_value *out)
     fac_attach(out, "by_selection", &by);
 }
 
-static void fac_attempts_section(double now, double window_s,
-                                 struct json_value *out)
+static void fac_attempts_window(double ws, struct fac_lifecycle *life, struct json_value *out)
 {
     struct fac_atts as = {0};
     struct fac_src src = {0};
@@ -1866,12 +2128,19 @@ static void fac_attempts_section(double now, double window_s,
                            ".local/state/z23/dev/land/wt/.cache/"
                            "zcl-dev-proof/attempts",
                            dir, sizeof(dir)) ||
-        !fac_scan_attempts(dir, now - window_s, &as))
+        !fac_scan_attempts(dir, ws, &as, life))
         src.absent = true;
     src.refused_rows = as.refused;
     fac_push_src(out, &src);
     if (!src.absent && !src.refused_rows)
         fac_attempts_report(&as, out);
+    if (life && !src.absent && !src.refused_rows)
+        for (size_t i = 0; i < life->nrefs; i++) {
+            const struct fac_reference *ref = &life->refs[i];
+            if (ref->matches != 1) continue;
+            if (ref->test_us >= 0) fac_sample(life, FAC_TEST, ref->test_us);
+            if (ref->cpu_us >= 0) fac_sample(life, FAC_CPU, ref->cpu_us);
+        }
     free(as.v);
 }
 
@@ -1987,8 +2256,7 @@ void zcl_native_handle_dev_factory(const struct zcl_command_request *request,
     fac_new_obj(&att);
     fac_new_obj(&host);
     fac_jobs_section(now, window_s, &jobs);
-    fac_outcomes_section(now, window_s, &land);
-    fac_attempts_section(now, window_s, &att);
+    fac_outcomes_section(now, window_s, &att, &land);
     fac_host_section(&host);
     (void)json_push_kv_int(&reply->data, "hours", hours);
     (void)json_push_kv_int(&reply->data, "window_s", (int64_t)window_s);

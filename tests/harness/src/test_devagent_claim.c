@@ -244,6 +244,30 @@ static int dvx_lease_tests(void)
 {
     int failures = 0;
     static const char *const files[] = {"engine/a.c", NULL};
+    TEST("claim: a full ledger evicts only the oldest released identity") {
+        char repo[512], ledger[1024];
+        test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "full-retired");
+        ASSERT(dvx_fixture(repo));
+        (void)snprintf(ledger, sizeof(ledger), "%s/.git/z23-agent-claims.jsonl", repo);
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl",
+            "{\"expires_unix\":1,\"files\":[],\"retired_claim\":{\"task_id\":\"oldest\"},\"worktree\":\"/old\"}\n"
+            "{\"expires_unix\":1,\"files\":[],\"retired_claim\":{\"task_id\":\"newer\"},\"worktree\":\"/new\"}\n"));
+        ASSERT(dvx_ledger_append_rows(ledger, 0, 4094));
+        struct dvx_call c;
+        dvx_claim(&c, repo, "capacity", files, false);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "live"), 4095);
+        dvx_end(&c);
+        ASSERT_EQ(dvx_ledger_foreign_rows(ledger), 4094);
+        char *text = NULL;
+        size_t len = 0;
+        ASSERT(zcl_read_whole_file_text(ledger, 1048576, &text, &len, "claim_capacity"));
+        ASSERT(!strstr(text, "oldest") && strstr(text, "newer") && strstr(text, "capacity"));
+        free(text);
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
+
     TEST("claim: expired lease is reclaimed and renewal stays one row") {
         char repo[512], other[600], row[2048], ledger[1024];
         test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "lease-expired");
@@ -263,10 +287,33 @@ static int dvx_lease_tests(void)
         ASSERT_EQ(dvx_int(&c, "expired_reclaimed"), 1);
         ASSERT(dvx_int(&c, "expires_unix") > 1);
         ASSERT_EQ(dvx_int(&c, "live"), 1);
+        const struct json_value *life = json_get(&c.reply.data, "lifecycle");
+        int64_t first = json_get_int(json_get(life, "claim_started_unix_us"));
+        ASSERT(first > 0);
         dvx_end(&c);
         dvx_claim(&c, repo, "renew", files, false);
         ASSERT(dvx_run(&c) && dvx_ok(&c));
         ASSERT_EQ(dvx_int(&c, "live"), 1);
+        life = json_get(&c.reply.data, "lifecycle");
+        ASSERT_EQ(json_get_int(json_get(life, "claim_started_unix_us")), first);
+        ASSERT_STR_EQ(json_get_str(json_get(life, "task_id")), "takeover");
+        ASSERT(!json_get(life, "input_tokens"));
+        dvx_end(&c);
+        dvx_claim(&c, repo, "{\"title\":\"renew\",\"lifecycle\":{\"task_id\":\"other\"}}", files, false);
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "CLAIM_TASK_CONFLICT");
+        dvx_end(&c);
+        dvx_claim(&c, repo, NULL, NULL, true);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "live"), 0);
+        life = json_get(&c.reply.data, "lifecycle");
+        ASSERT_EQ(json_get_int(json_get(life, "claim_started_unix_us")), first);
+        dvx_end(&c);
+        dvx_claim(&c, repo, "{\"title\":\"resume\",\"lifecycle\":{\"task_id\":\"takeover\"}}", files, false);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        life = json_get(&c.reply.data, "lifecycle");
+        ASSERT_EQ(json_get_int(json_get(life, "claim_started_unix_us")), first);
+        ASSERT_STR_EQ(json_get_str(json_get(life, "task_id")), "takeover");
         dvx_end(&c);
         (void)snprintf(ledger, sizeof(ledger),
                        "%s/.git/z23-agent-claims.jsonl", repo);
@@ -1007,10 +1054,15 @@ static int dvx_escaped_path_tests(const char *one, const char *two)
     }
 
     TEST("claim: Unicode and escaped controls round-trip in the ledger") {
+        /* Keep the single-record JSON check independent of released tasks
+         * retained by the preceding two-worktree fixture. */
+        char repo[512];
+        test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "unicode-roundtrip");
+        ASSERT(dvx_fixture(repo));
         const char *text = "a\xc3\xa9\"\\\n\001b";
         const char *files[] = {text, NULL};
         struct dvx_call c;
-        dvx_claim(&c, one, text, files, false);
+        dvx_claim(&c, repo, text, files, false);
         ASSERT(dvx_run(&c) && dvx_ok(&c));
         char line[8192];
         FILE *f = fopen(dvx_str(&c, "ledger"), "rb");
@@ -1026,6 +1078,7 @@ static int dvx_escaped_path_tests(const char *one, const char *two)
         ASSERT(stored && stored->type == JSON_ARR && stored->num_children == 1);
         ASSERT_STR_EQ(json_get_str(&stored->children[0]), text);
         json_free(&row); dvx_end(&c);
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
         PASS();
     }
 

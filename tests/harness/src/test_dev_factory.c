@@ -36,6 +36,7 @@ int test_dev_factory(void)
 #define DFX_NAME_40A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define DFX_NAME_40B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 #define DFX_NAME_40C "cccccccccccccccccccccccccccccccccccccccc"
+#define DFX_PROOF_ID DFX_NAME_40A "aaaaaaaaaaaaaaaaaaaaaaaa"
 
 struct dfx_call {
     struct json_value input;
@@ -229,9 +230,20 @@ static void dfx_outcomes_fixture(const char *path, long now)
     dfx_iso(now - 49 * DFX_HOUR, tsold, sizeof(tsold));
     (void)snprintf(
         all, sizeof(all),
-        "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":1,\"detail\":\"ok\"}\n"
-        "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":2,\"detail\":\"ok\"}\n"
-        "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":3,\"detail\":\"boom\"}\n"
+        "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":1,\"detail\":\"ok\",\"lifecycle\":{"
+        "\"task_id\":\"one\",\"attempt_id\":\"1.2\",\"previous_attempt_id\":\"1.1\","
+        "\"retry_count\":3,\"attempts_omitted\":2,\"attempts\":[{\"attempt_id\":\"1.1\",\"attempt_started_unix_us\":140,"
+        "\"attempt_finished_unix_us\":150}],\"claim_started_unix_us\":100,"
+        "\"first_submitted_unix_us\":120,\"first_started_unix_us\":140,"
+        "\"attempt_started_unix_us\":160,\"attempt_finished_unix_us\":200,"
+        "\"input_tokens\":0,\"context_elapsed_us\":40,\"review_elapsed_us\":50,"
+        "\"proof_attempt_id\":\"" DFX_PROOF_ID "\"}}\n"
+        "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":2,\"detail\":\"ok\",\"lifecycle\":{"
+        "\"task_id\":\"two\",\"attempt_id\":\"2.1\",\"input_tokens\":20,"
+        "\"context_elapsed_us\":20,\"review_elapsed_us\":80,\"output_tokens\":-1}}\n"
+        "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":3,\"detail\":\"boom\",\"lifecycle\":{"
+        "\"task_id\":\"three\",\"attempt_id\":\"3.1\",\"reviewed_candidate_id\":\"old\","
+        "\"candidate_id\":\"new\",\"review_elapsed_us\":400}}\n"
         "{\"ts\":\"%s\",\"state\":\"conflict\",\"seq\":4,\"detail\":\"boom\"}\n"
         "{\"ts\":\"%s\",\"state\":\"cancelled\",\"seq\":5,"
         "\"detail\":\"operator cancelled\"}\n"
@@ -273,7 +285,11 @@ static bool dfx_attempts_fixture(const char *root, const char *dir)
         "proof_cpu_children_ms=3000000\n"
         "queue_lock_wait_ms=7000\n";
     dfx_mkdirs(dir);
-    dfx_attempt(dir, DFX_NAME_40A "-" DFX_NAME_40B ".s1", real,
+    char bound[2048];
+    (void)snprintf(bound, sizeof(bound), "step=attempt proof_attempt_id=" DFX_PROOF_ID
+                   " attempt=" DFX_NAME_40A "-" DFX_NAME_40B ".s1 local=" DFX_NAME_40A
+                   " base=" DFX_NAME_40B "\n%s", real);
+    dfx_attempt(dir, DFX_NAME_40A "-" DFX_NAME_40B ".s1", bound,
                 "test_selection=exact reason=none groups_selected=3\n", 60);
     dfx_attempt(dir, DFX_NAME_40A "-" DFX_NAME_40B ".s2", real,
                 "test_selection=universal reason=header_change "
@@ -845,6 +861,26 @@ int test_dev_factory(void)
     TEST("factory: land outcomes counts and top non-landed details") {
         dfx_run(&c, 48);
         ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.failure_count", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.retry_count", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempts_omitted", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.claim_to_publication.mean_us", 100));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.observed_count", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.missing_count", 6));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.context.p50_us", 30));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.context.p95_us", 40));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.context.mean_us", 30));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.review.mean_us", 65));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.review.missing_count", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.input_tokens.observed_count", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.input_tokens.p50", 10));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.input_tokens.p95", 20));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.input_tokens.mean", 10));
+        ASSERT(dfx_is_null(&c, "land_outcomes.lifecycle.output_tokens.mean"));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.inference.missing_count", 5));
+        ASSERT(dfx_is_null(&c, "land_outcomes.lifecycle.inference.p50_us"));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.mean_us", 120000000));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_cpu.total_cpu_us", 3600000000.0));
         ASSERT_EQ((int)dfx_num(&c, "land_outcomes.counts.landed"), 2);
         ASSERT_EQ((int)dfx_num(&c, "land_outcomes.counts.failed"), 1);
         ASSERT_EQ((int)dfx_num(&c, "land_outcomes.counts.conflict"), 1);
@@ -859,6 +895,126 @@ int test_dev_factory(void)
                           "boom");
             ASSERT_EQ((int)json_get_int(json_get(json_at(top, 0), "n")), 2);
         }
+        dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: long task links disjoint retained histories in one window") {
+        char ts[64], rows[4096], task[1025];
+        memset(task, 'x', sizeof(task) - 1);
+        task[sizeof(task) - 1] = '\0';
+        dfx_iso(now - DFX_HOUR, ts, sizeof(ts));
+        (void)snprintf(rows, sizeof(rows),
+            "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":7,\"lifecycle\":{"
+            "\"task_id\":\"%s\",\"first_submitted_unix_us\":10,\"attempt_id\":\"7.4\","
+            "\"retry_count\":3,\"attempts_omitted\":3}}\n"
+            "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":8,\"lifecycle\":{"
+            "\"task_id\":\"%s\",\"first_submitted_unix_us\":10,\"attempt_id\":\"8.2\","
+            "\"retry_count\":5,\"attempts_omitted\":4,\"attempts\":[{\"attempt_id\":\"8.1\"}]}}\n",
+            ts, task, ts, task);
+        (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", land);
+        dfx_write(path, rows);
+        dfx_run(&c, 48);
+        dfx_outcomes_fixture(path, now);
+        ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.failure_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.publication_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.retry_count", 5));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempts_omitted", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.missing_count", 6));
+        dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: missing tasks and submission-shaped attempt IDs stay independent") {
+        char ts[64], rows[1024];
+        dfx_iso(now - DFX_HOUR, ts, sizeof(ts));
+        /* The second attempt spells the submission key for task "one". */
+        (void)snprintf(rows, sizeof(rows),
+            "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":1,\"lifecycle\":{"
+            "\"task_id\":\"one\",\"attempt_id\":\"1.2\",\"first_submitted_unix_us\":10,\"retry_count\":1}}\n"
+            "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":2,\"lifecycle\":{"
+            "\"attempt_id\":\"@10:6f70f27e13fc073a2541cd1e8b38ba9dbd5ec6de7bfeb24328534c417697381f\","
+            "\"first_submitted_unix_us\":10,\"retry_count\":1}}\n"
+            "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":3,\"lifecycle\":{"
+            "\"task_id\":\"\",\"attempt_id\":\"3.2\",\"first_submitted_unix_us\":10,\"retry_count\":1}}\n",
+            ts, ts, ts);
+        (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", land);
+        dfx_write(path, rows);
+        dfx_run(&c, 48);
+        dfx_outcomes_fixture(path, now);
+        ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.retry_count", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.missing_count", 6));
+        dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: one proof directory cannot supply multiple distinct attempts") {
+        char ts[64], rows[1024];
+        dfx_iso(now - DFX_HOUR, ts, sizeof(ts));
+        (void)snprintf(rows, sizeof(rows),
+            "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":9,\"lifecycle\":{"
+            "\"attempt_id\":\"9.3\",\"proof_attempt_id\":\"" DFX_PROOF_ID "\","
+            "\"retry_count\":2,\"attempts\":["
+            "{\"attempt_id\":\"9.1\",\"proof_attempt_id\":\"" DFX_PROOF_ID "\"},"
+            "{\"attempt_id\":\"9.2\",\"proof_attempt_id\":\"" DFX_PROOF_ID "\"}]}}\n", ts);
+        (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", land);
+        dfx_write(path, rows);
+        dfx_run(&c, 48);
+        dfx_outcomes_fixture(path, now);
+        ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.observed_count", 0));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.missing_count", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_cpu.observed_count", 0));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_cpu.missing_count", 3));
+        dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: resubmission counts carried attempts and proofs once") {
+        char ts[64], rows[2048];
+        dfx_iso(now - DFX_HOUR, ts, sizeof(ts));
+        (void)snprintf(rows, sizeof(rows),
+            "{\"ts\":\"%s\",\"state\":\"failed\",\"seq\":7,\"lifecycle\":{"
+            "\"task_id\":\"retry\",\"attempt_id\":\"7.4\",\"retry_count\":3,\"attempts_omitted\":2,"
+            "\"attempts\":[{\"attempt_id\":\"7.3\",\"attempt_started_unix_us\":10,\"attempt_finished_unix_us\":20}],"
+            "\"attempt_started_unix_us\":30,\"attempt_finished_unix_us\":40,"
+            "\"proof_attempt_id\":\"" DFX_PROOF_ID "\"}}\n"
+            "{\"ts\":\"%s\",\"state\":\"landed\",\"seq\":8,\"lifecycle\":{"
+            "\"task_id\":\"retry\",\"attempt_id\":\"8.1\",\"previous_attempt_id\":\"7.4\","
+            "\"retry_count\":4,\"attempts_omitted\":3,\"attempts\":[{\"attempt_id\":\"7.4\","
+            "\"attempt_started_unix_us\":30,\"attempt_finished_unix_us\":40,"
+            "\"proof_attempt_id\":\"" DFX_PROOF_ID "\"}],"
+            "\"attempt_started_unix_us\":50,\"attempt_finished_unix_us\":60}}\n", ts, ts);
+        (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", land);
+        dfx_write(path, rows);
+        dfx_run(&c, 48);
+        dfx_outcomes_fixture(path, now);
+        ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.failure_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.publication_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.retry_count", 4));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempts_omitted", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.observed_count", 3));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.attempt.missing_count", 2));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.observed_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.missing_count", 4));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_cpu.observed_count", 1));
+        dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: outcome joins an older proof without counting it in the window") {
+        (void)snprintf(path, sizeof(path), "%s/" DFX_NAME_40A "-" DFX_NAME_40B ".s1", att);
+        dfx_age(path, 49 * DFX_HOUR);
+        dfx_run(&c, 48);
+        dfx_age(path, 60);
+        ASSERT(dfx_ok(&c));
+        ASSERT(dfx_near(&c, "proof_attempts.attempts", 6));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.observed_count", 1));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_test.mean_us", 120000000));
+        ASSERT(dfx_near(&c, "land_outcomes.lifecycle.proof_cpu.total_cpu_us", 3600000000.0));
         dfx_end(&c);
         PASS();
     }

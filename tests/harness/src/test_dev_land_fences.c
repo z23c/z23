@@ -1344,10 +1344,12 @@ bool dlx_hold_field_replace(const char *replacement)
     char body[16384], changed[16384], land[1200], path[1400];
     size_t len = 0;
     if (!dlx_queue_bytes(body, sizeof(body), &len)) return false;
-    char *field = strstr(body, ",\"publication_hold\":");
-    char *end = field ? strchr(field, '}') : strchr(body, '}');
-    if (!field) field = end;
+    /* The first closing brace can belong to the nested lifecycle object.
+     * Restore a missing hold at the end of the first JSONL row. */
+    char *end = strstr(body, "}\n");
     if (!end) return false;
+    char *field = strstr(body, ",\"publication_hold\":");
+    if (!field || field > end) field = end;
     int n = snprintf(changed, sizeof(changed), "%.*s%s%s",
                      (int)(field - body), body, replacement, end);
     dlx_landdir(land, sizeof(land));

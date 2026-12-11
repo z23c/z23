@@ -236,7 +236,7 @@
 /* Keep the full historical row budget available to its original fields. */
 #define DL_LEGACY_LINE_CAP 32768u
 #define DL_ENGINE_MEMBER_CAP (2u * DL_ENGINE_REFS_CAP + 40u)
-#define DL_LINE_CAP (DL_LEGACY_LINE_CAP + DL_ENGINE_MEMBER_CAP)
+#define DL_LINE_CAP (DL_LEGACY_LINE_CAP + DL_ENGINE_MEMBER_CAP + DL_LIFECYCLE_CAP + 16u)
 #define DL_FILE_CAP  (1024u * 1024u)
 #define DL_GIT_CAP   (256u * 1024u)
 
@@ -550,7 +550,7 @@ static bool dl_row_members_ok(const struct json_value *doc)
         return false;
     for (size_t i = 0; i < doc->num_children; i++) {
         if ((doc->children[i].type == JSON_OBJ || doc->children[i].type == JSON_ARR) &&
-            !dl_optional_evidence_key(doc->keys[i]))
+            !dl_optional_evidence_key(doc->keys[i]) && strcmp(doc->keys[i], "lifecycle"))
             return false;
         for (size_t j = 0; j < i; j++)
             if (strcmp(doc->keys[i], doc->keys[j]) == 0 && !dl_optional_evidence_key(doc->keys[i])) return false;
@@ -1163,12 +1163,182 @@ static bool dl_parse_row_fields(const char *line, struct dl_row *r,
            dl_row_semantics_ok(r);
 }
 
-/* Interpret admission references separately from the authoritative queue
- * fields. A nested malformed value must not shadow the legacy scalar scanner. */
+/* Queue copies own the bytes. Strip the nested object before the legacy
+ * scalar scanner runs, so evidence can never shadow an authoritative key. */
+static void dl_life_store(struct dl_row *r, struct json_value *life)
+{
+    /* Trim oldest attempts first. The count still accounts for omitted spans. */
+    int64_t retries = json_get_int(json_get(life, "retry_count"));
+    if (retries > 0 && !json_get(life, "attempts_omitted"))
+        (void)json_push_kv_int(life, "attempts_omitted", 0);
+    struct json_value *omitted = json_get_mut(life, "attempts_omitted");
+    struct json_value *past = json_get_mut(life, "attempts");
+    if (omitted && past && retries >= (int64_t)past->num_children)
+        json_set_int(omitted, retries - (int64_t)past->num_children);
+    while (past && past->type == JSON_ARR && past->num_children > 1 &&
+           json_write(life, NULL, 0) >= sizeof(r->lifecycle)) {
+        json_free(&past->children[0]);
+        past->num_children--;
+        if (omitted && retries >= (int64_t)past->num_children)
+            json_set_int(omitted, retries - (int64_t)past->num_children);
+        memmove(past->children, past->children + 1, past->num_children * sizeof(*past->children));
+        json_init(&past->children[past->num_children]);
+    }
+    if (json_write(life, r->lifecycle, sizeof(r->lifecycle)) >= sizeof(r->lifecycle))
+        r->lifecycle_overflow = true;
+}
+
+static void dl_life_read(const struct dl_row *r, struct json_value *life)
+{
+    if (!r->lifecycle[0] || !json_read(life, r->lifecycle, strlen(r->lifecycle)))
+        json_set_object(life);
+}
+
+static void dl_life_text(struct json_value *life, const char *key, const char *text)
+{
+    struct json_value *v = json_get_mut(life, key);
+    if (v) json_set_str(v, text);
+    else (void)json_push_kv_str(life, key, text);
+}
+
+static void dl_life_time(struct json_value *life, const char *key, int64_t now)
+{
+    if (now > 0 && !json_get(life, key)) (void)json_push_kv_int(life, key, now);
+}
+
+static void dl_life_id(struct json_value *life, const struct dl_row *r)
+{
+    char id[64];
+    (void)snprintf(id, sizeof(id), "%lld.%lld", r->seq, r->attempt);
+    dl_life_text(life, "attempt_id", id);
+}
+
+static void dl_life_start(struct dl_row *r)
+{
+    struct json_value life = {0};
+    int64_t now = platform_time_realtime_us();
+    dl_life_read(r, &life);
+    dl_life_id(&life, r);
+    dl_life_time(&life, "first_started_unix_us", now);
+    dl_life_time(&life, "attempt_started_unix_us", now);
+    dl_life_store(r, &life);
+    json_free(&life);
+}
+
+static void dl_life_finish(struct dl_row *r, const char *retry)
+{
+    struct json_value life = {0};
+    dl_life_read(r, &life);
+    if (!json_get(&life, "attempt_id")) dl_life_id(&life, r);
+    if (!retry && !json_get(&life, "candidate_id")) dl_life_text(&life, "candidate_id", r->tip);
+    dl_life_time(&life, "attempt_finished_unix_us", platform_time_realtime_us());
+    if (r->dimension[0])
+        dl_life_text(&life, "failure_dimension", r->dimension);
+    if (retry) dl_life_text(&life, "retry_reason", retry);
+    if (retry) {
+        char record[4224];
+        size_t n = json_write(&life, record, sizeof(record));
+        if (n + 1 < sizeof(record)) {
+            memcpy(record + n, "\n", 2);
+            dl_log(r, record);
+        }
+    }
+    dl_life_store(r, &life);
+    json_free(&life);
+}
+
+static bool dl_attempt_field(const char *key)
+{
+    return !strncmp(key, "attempt_", 8) || !strcmp(key, "previous_attempt_id") ||
+        !strcmp(key, "failure_dimension") || !strcmp(key, "retry_reason") ||
+        !strcmp(key, "proof_attempt_id");
+}
+
+static int64_t dl_next_retry_count(const struct json_value *old)
+{
+    int64_t count = json_get_int(json_get(old, "retry_count"));
+    if (count < 0 || count > INT32_MAX) count = 0;
+    return count < INT32_MAX ? count + 1 : count;
+}
+
+/* A completed attempt is immutable. Keep bounded history in the same row
+ * through in-place retries and sequence rollover, without recursive copies. */
+static void dl_life_advance(const struct json_value *old, struct json_value *life, bool resubmit)
+{
+    struct json_value past = {0}, attempt = {0};
+    json_set_object(&attempt);
+    json_set_array(&past);
+    const struct json_value *history = json_get(old, "attempts");
+    if (history && history->type == JSON_ARR)
+        for (size_t i = history->num_children > 5 ? history->num_children - 5 : 0;
+             i < history->num_children; i++)
+            (void)json_push_back(&past, &history->children[i]);
+    for (size_t i = 0; i < old->num_children; i++) {
+        const char *key = old->keys[i];
+        if (!strcmp(key, "attempts") || !strcmp(key, "retry_count") || !strcmp(key, "attempts_omitted")) continue;
+        bool per_attempt = dl_attempt_field(key);
+        if (per_attempt || !resubmit)
+            (void)json_push_kv(per_attempt ? &attempt : life, key, &old->children[i]);
+    }
+    if (resubmit && !json_get(&attempt, "retry_reason"))
+        dl_life_text(&attempt, "retry_reason", "resubmitted");
+    (void)json_push_back(&past, &attempt);
+    (void)json_push_kv(life, "attempts", &past);
+    (void)json_push_kv_int(life, "retry_count", dl_next_retry_count(old));
+    dl_life_text(life, "previous_attempt_id", json_get_str(json_get(old, "attempt_id")));
+    json_free(&attempt);
+    json_free(&past);
+}
+
+static void dl_life_next(struct dl_row *r)
+{
+    struct json_value old = {0}, life = {0};
+    dl_life_read(r, &old);
+    json_set_object(&life);
+    dl_life_advance(&old, &life, false);
+    dl_life_id(&life, r);
+    dl_life_store(r, &life);
+    json_free(&life);
+    json_free(&old);
+}
+
+static void dl_retry(struct dl_row *row, const char *reason, bool immediate)
+{
+    if (!strcmp(reason, "host_load"))
+        (void)snprintf(row->dimension, sizeof(row->dimension), "host_load");
+    dl_life_finish(row, reason);
+    row->dimension[0] = 0;
+    row->attempt++;
+    dl_life_next(row);
+    if (immediate) dl_life_start(row);
+}
+
+static void dl_push_retry(struct dl_row *row)
+{
+    if (row->attempt < DL_ATTEMPT_MAX) dl_retry(row, "push", false);
+    else row->attempt++; /* Preserve the existing exhaustion sentinel. */
+}
+
+static void dl_life_reply(const struct dl_row *r, struct json_value *out)
+{
+    struct json_value life = {0};
+    if (!r->lifecycle[0]) return;
+    dl_life_read(r, &life);
+    if (!json_get(&life, "candidate_id")) dl_life_text(&life, "candidate_id", r->tip);
+    (void)json_push_kv(out, "lifecycle", &life);
+    json_free(&life);
+}
+
 static bool dl_parse_engine_row(struct json_value *doc, struct dl_row *r,
                                 const struct dl_row_prefix *prefix)
 {
     char refs[DL_ENGINE_REFS_CAP] = "", clean[DL_LINE_CAP];
+    char saved[DL_LIFECYCLE_CAP] = "";
+    struct json_value *life = json_get_mut(doc, "lifecycle");
+    if (life) {
+        if (life->type == JSON_OBJ && json_write(life, saved, sizeof(saved)) >= sizeof(saved)) return false;
+        json_set_null(life);
+    }
     size_t seen = 0;
     for (size_t i = 0; i < doc->num_children; i++) {
         if (strcmp(doc->keys[i], "engine_attempts_json")) continue;
@@ -1179,6 +1349,7 @@ static bool dl_parse_engine_row(struct json_value *doc, struct dl_row *r,
     }
     if (json_write(doc, clean, sizeof(clean)) >= sizeof(clean) ||
         !dl_parse_row_fields(clean, r, prefix)) return false;
+    (void)snprintf(r->lifecycle, sizeof(r->lifecycle), "%s", saved);
     if (seen == 1)
         memcpy(r->engine_refs, refs, sizeof(refs));
     return true;
@@ -1191,7 +1362,7 @@ static bool dl_parse_row(const char *line, struct dl_row *r)
     struct dl_row_prefix prefix = {0};
     size_t length = strlen(line);
     bool ok = json_read(&doc, line, length) && dl_row_json_ok(&doc, &prefix);
-    if (ok && json_get(&doc, "engine_attempts_json")) {
+    if (ok && (json_get(&doc, "engine_attempts_json") || json_get(&doc, "lifecycle"))) {
         ok = dl_parse_engine_row(&doc, r, &prefix);
         json_free(&doc);
         return ok;
@@ -1260,7 +1431,7 @@ static const char *dl_hold_literal(bool hold)
 static bool dl_row_encoding_start(const struct dl_row *r, char *row, size_t *cap,
                                    char out[40], char *engine_member, size_t engine_cap)
 {
-    if (!r || !row || *cap == 0) return false;
+    if (!r || !row || *cap == 0 || r->lifecycle_overflow) return false;
     if (!dl_engine_refs_member(r->engine_refs, engine_member, engine_cap)) return false;
     size_t row_cap = DL_LEGACY_LINE_CAP + strlen(engine_member);
     if (*cap > row_cap) *cap = row_cap;
@@ -1301,6 +1472,23 @@ static size_t dl_terminal_time_append(const struct dl_row *r, char *out, size_t 
     return size - 2 + (size_t)n;
 }
 
+static size_t dl_life_insert(const struct dl_row *r, char *out, size_t cap, size_t size)
+{
+    /* Keep publication_hold at the legacy tail. Only add evidence after
+     * reserving space for every existing receipt and admission field. */
+    if (r->lifecycle[0]) {
+        const char prefix[] = ",\"lifecycle\":";
+        size_t bytes = strlen(r->lifecycle), extra = sizeof(prefix) - 1 + bytes;
+        char *hold = strstr(out, ",\"publication_hold\":");
+        if (!hold || size + extra >= cap) return 0;
+        memmove(hold + extra, hold, size - (size_t)(hold - out) + 1);
+        memcpy(hold, prefix, sizeof(prefix) - 1);
+        memcpy(hold + sizeof(prefix) - 1, r->lifecycle, bytes);
+        size += extra;
+    }
+    return size;
+}
+
 static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
                           size_t *len_out)
 {
@@ -1322,6 +1510,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     int w;
     char landed_at[40];
     char priority[40];
+    size_t wire_cap = cap;
     if (!dl_row_encoding_start(r, out, &cap, priority, engine_member, sizeof(engine_member)) ||
         !dl_landed_at_member(r, landed_at, sizeof(landed_at)))
         return false;
@@ -1373,9 +1562,10 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     size = dl_seal_append(r, out, cap, size);
     size = dl_stack_append(r->stack_base, r->stack_cuts, out, cap, size);
     size = dlrb_append(r, out, cap, size);
+    size = dl_life_insert(r, out, wire_cap, size);
     if (len_out)
         *len_out = size;
-    return true;
+    return size != 0;
 }
 
 #if defined(ZCL_TESTING)
@@ -2372,7 +2562,109 @@ bool dl_history_read(const char *path,
     return dl_history_read_result(path, visit, context, why, why_cap) == DL_HISTORY_OK;
 }
 
+struct dl_resume {
+    struct json_value life;
+    char prior[DL_LIFECYCLE_CAP];
+    const char *worktree;
+    long long seq;
+};
+
+static void dl_resume_observe(struct dl_resume *resume, const struct dl_row *row)
+{
+    if (!resume || !row->lifecycle[0] || row->seq <= resume->seq ||
+        strcmp(row->worktree, resume->worktree)) return;
+    struct json_value old = {0};
+    struct json_value *life = &resume->life;
+    const char *task = json_get_str(json_get(life, "task_id"));
+    const char *previous = json_get_str(json_get(life, "previous_attempt_id"));
+    dl_life_read(row, &old);
+    if ((*task && !strcmp(task, json_get_str(json_get(&old, "task_id")))) ||
+        (!*task && *previous && !strcmp(previous, json_get_str(json_get(&old, "attempt_id"))))) {
+        const char *keys[] = {"claim_started_unix_us", "first_submitted_unix_us",
+                              "first_started_unix_us", "claim_source_id", "task_id"};
+        for (size_t i = 0; i < sizeof(keys)/sizeof(*keys); i++) {
+            const struct json_value *v = json_get(&old, keys[i]);
+            if (!v) continue;
+            struct json_value *dest = json_get_mut(life, keys[i]);
+            if (!dest) (void)json_push_kv(life, keys[i], v);
+            else if (v->type == JSON_INT) json_set_int(dest, json_get_int(v));
+            else json_set_str(dest, json_get_str(v));
+        }
+        memcpy(resume->prior, row->lifecycle, sizeof(resume->prior));
+        resume->seq = row->seq;
+    }
+    json_free(&old);
+}
+
+static void dl_life_submit(struct dl_row *row, struct dl_resume *resume)
+{
+    struct json_value *life = &resume->life;
+    struct json_value prior = {0};
+    if (resume->prior[0] && json_read(&prior, resume->prior, strlen(resume->prior)))
+        dl_life_advance(&prior, life, true);
+    json_free(&prior);
+    dl_life_time(life, "first_submitted_unix_us", platform_time_realtime_us());
+    dl_life_id(life, row);
+    dl_life_store(row, life);
+    json_free(life);
+}
+
+#if defined(ZCL_TESTING)
+static bool dl_retry_history_ok(const struct json_value *life)
+{
+    const struct json_value *past = json_get(life, "attempts");
+    const struct json_value *prior = json_at(past, 1);
+    return json_get_int(json_get(life, "retry_count")) == 3 &&
+        !strcmp(json_get_str(json_get(json_at(past, 0), "retry_reason")), "push") &&
+        !strcmp(json_get_str(json_get(prior, "attempt_id")), "1.2") &&
+        json_get_int(json_get(prior, "attempt_started_unix_us")) > 0 &&
+        json_get_int(json_get(prior, "attempt_finished_unix_us")) > 0 &&
+        !strcmp(json_get_str(json_get(prior, "failure_dimension")), "host_load") &&
+        !json_get(json_at(past, 2), "failure_dimension") &&
+        !strcmp(json_get_str(json_get(json_at(past, 0), "failure_dimension")), "proof") &&
+        !strcmp(json_get_str(json_get(prior, "retry_reason")), "host_load");
+}
+
+bool dl_lifecycle_codec_for_test(void)
+{
+    struct dl_row row = {.seq = 1, .attempt = 1, .dimension = "proof"};
+    struct dl_resume resume = {.worktree = row.worktree};
+    char wire[DL_LINE_CAP];
+    size_t len = 0;
+    if (!dl_encode_row(&row, wire, sizeof(wire), &len)) return false;
+    dl_life_start(&row);
+    dl_retry(&row, "push", true);
+    dl_retry(&row, "host_load", false);
+    if (row.dimension[0]) return false;
+    dl_life_start(&row);
+    dl_life_finish(&row, NULL);
+    if (dl_encode_row(&row, wire, len + 1, NULL) ||
+        !dl_encode_row(&row, wire, sizeof(wire), NULL) || !strstr(wire, "\"lifecycle\":")) return false;
+    json_set_object(&resume.life);
+    dl_life_text(&resume.life, "previous_attempt_id", "1.3");
+    dl_resume_observe(&resume, &row);
+    row.seq++;
+    row.attempt = 1;
+    dl_life_submit(&row, &resume);
+    struct json_value life = {0};
+    dl_life_read(&row, &life);
+    bool ok = dl_retry_history_ok(&life);
+    int64_t first = json_get_int(json_get(&life, "first_submitted_unix_us"));
+    json_free(&life);
+    for (int i = 0; i < 5; i++) dl_retry(&row, "host_load", true);
+    dl_life_read(&row, &life);
+    const struct json_value *past = json_get(&life, "attempts");
+    ok = ok && past && past->num_children == 6 && first > 0 &&
+        json_get_int(json_get(&life, "first_submitted_unix_us")) == first &&
+        json_get_int(json_get(&life, "retry_count")) == 8 &&
+        json_get_int(json_get(&life, "attempts_omitted")) == 2;
+    json_free(&life);
+    return ok;
+}
+#endif
+
 struct dl_outcome_scan {
+    struct dl_resume *resume;
     const struct dl_row *want;
     struct dl_row *found;
     bool *present;
@@ -2382,6 +2674,7 @@ struct dl_outcome_scan {
 static bool dl_scan_outcome_row(const struct dl_row *row, void *context)
 {
     struct dl_outcome_scan *s = context;
+    dl_resume_observe(s->resume, row);
     if (row->seq > *s->high_water) *s->high_water = row->seq;
     if (!s->want || !dl_outcome_request_matches(row, s->want)) return true;
     if (!dl_outcome_inputs_match(row, s->want) || *s->present) return false;
@@ -2402,7 +2695,7 @@ static bool dl_scan_outcomes(const struct dl_dirs *d, const struct dl_row *want,
     *high_water = 0;
     if (snprintf(path, sizeof(path), "%s/outcomes.jsonl", d->land) >=
         (int)sizeof(path)) return false;
-    struct dl_outcome_scan scan = {want, found, present, high_water};
+    struct dl_outcome_scan scan = {NULL, want, found, present, high_water};
     return dl_history_read(path, dl_scan_outcome_row, &scan, NULL, 0);
 }
 
@@ -2433,6 +2726,7 @@ static bool dl_record_outcome(const struct dl_dirs *d, struct dl_row *r)
         *r = prior;
     else {
         dl_terminal_observe(r);
+        if (!r->fence_peer) dl_life_finish(r, NULL);
         if (
 #if defined(ZCL_TESTING)
         (getenv("ZCL_LAND_TEST_REFUSE_OUTCOME_APPEND") &&
@@ -3497,6 +3791,14 @@ static enum dl_proof dl_proof_stub_read(const char *stub, const char *wt,
 #if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
 static void dl_failure_capture(struct dl_row *row, const struct zcl_dev_proof_status *status)
 {
+    if (status->proof_attempt_id[0] && !strcmp(row->local, status->local_commit) &&
+        !strcmp(row->base, status->remote_base)) {
+        struct json_value life = {0};
+        dl_life_read(row, &life);
+        dl_life_text(&life, "proof_attempt_id", status->proof_attempt_id);
+        dl_life_store(row, &life);
+        json_free(&life);
+    }
     memset(&row->failed_proof, 0, sizeof(row->failed_proof));
     if (status->state != ZCL_DEV_PROOF_STATE_FAILED || !status->failure_identity.valid ||
         strcmp(row->local, status->local_commit) || strcmp(row->base, status->remote_base)) return;
@@ -3635,11 +3937,14 @@ static bool dl_cancel_fence_guard(const struct dl_dirs *d, long long seq,
 
 static bool dl_submit_next_seq(const struct dl_dirs *d,
                                const struct dl_row *rows, size_t nrows,
-                               long long *seq, const char **why)
+                               long long *seq, const char **why, struct dl_resume *resume)
 {
     bool unused_present = false;
     long long high_water = 0;
-    if (!dl_scan_outcomes(d, NULL, NULL, &unused_present, &high_water) ||
+    struct dl_outcome_scan scan = {resume, NULL, NULL, &unused_present, &high_water};
+    char path[4096 + 32];
+    if (snprintf(path, sizeof(path), "%s/outcomes.jsonl", d->land) >= (int)sizeof(path) ||
+        !dl_history_read(path, dl_scan_outcome_row, &scan, NULL, 0) ||
         high_water == LLONG_MAX) {
         *why = "outcomes.jsonl unreadable, malformed, or exhausted";
         return false;
@@ -3843,7 +4148,10 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
         zcl_submit_claim_free(claim);
         return;
     }
-    if (!dl_submit_next_seq(d, rows, nrows, &seq, &seq_why)) {
+    struct dl_resume resume = {.worktree = r->worktree};
+    json_copy(&resume.life, dl_claim_snapshot(claim));
+    if (!dl_submit_next_seq(d, rows, nrows, &seq, &seq_why, &resume)) {
+        json_free(&resume.life);
         free(rows);
         dl_unlock(lock);
         zcl_submit_claim_free(claim);
@@ -3855,6 +4163,7 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
     free(rows);
     r->seq = seq;
     r->priority_seq = seq;
+    dl_life_submit(r, &resume);
     if (!dl_encode_row(r, line, sizeof(line), &len) ||
         !dl_submit_append_fits(qpath, len) ||
         !dl_append_row(qpath, line, len)) {
@@ -3867,6 +4176,7 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
     dl_unlock(lock);
     zcl_submit_claim_free(claim);
     dl_outbox(d, r, "queued");
+    dl_life_reply(r, &reply->data);
     (void)json_push_kv_str(&reply->data, "leaf", DL_LEAF);
     (void)json_push_kv_int(&reply->data, "seq", r->seq);
     (void)json_push_kv_str(&reply->data, "tip", r->tip);
@@ -5475,6 +5785,7 @@ static bool dl_push_inflight(struct json_value *obj, const struct dl_row *r,
     long long elapsed = now - r->started;
     if (elapsed < 0)
         elapsed = 0;
+    dl_life_reply(r, obj);
     return json_push_kv_int(obj, "seq", r->seq) &&
            json_push_kv_str(obj, "tip", r->tip) &&
            json_push_kv_str(obj, "phase", r->phase) &&
@@ -5502,6 +5813,7 @@ static bool dl_push_fence_disposition(struct json_value *item, const struct dl_r
 
 static bool dl_push_outcome_times(struct json_value *item, const struct dl_row *r)
 {
+    dl_life_reply(r, item);
     /* ts is submission time; legacy outcomes may have no recorded completion. */
     return json_push_kv_str(item, "ts", r->ts) &&
         (strcmp(r->state, "landed") != 0 || r->landed_at <= 0 ||
@@ -6579,7 +6891,7 @@ static bool dl_requeue_successor(const struct dl_dirs *d, struct dl_row *row,
         goto done;
     at = dl_successor_index(rows, nrows, row);
     if (at == SIZE_MAX) goto done; /* cancel won the row lock */
-    if (!dl_submit_next_seq(d, rows, nrows, &next_seq, &why)) {
+    if (!dl_submit_next_seq(d, rows, nrows, &next_seq, &why, NULL)) {
         dl_log(row, why);
         dl_log(row, "\n");
         goto done;
@@ -6590,6 +6902,7 @@ static bool dl_requeue_successor(const struct dl_dirs *d, struct dl_row *row,
     (void)snprintf(successor.state, sizeof(successor.state), "queued");
     (void)snprintf(successor.phase, sizeof(successor.phase), "rebase");
     successor.attempt = 1;
+    dl_life_next(&successor);
     successor.started = 0;
     successor.local[0] = '\0';
     successor.base[0] = '\0';
@@ -6643,6 +6956,16 @@ void dl_step_reply(struct zcl_command_reply *reply,
         if (row->dimension[0])
             (void)json_push_kv_str(&reply->data, "dimension",
                                    row->dimension);
+        else if (row->attempt > 1) {
+            /* Step clients also display the preceding host-load retry. */
+            struct json_value life = {0};
+            dl_life_read(row, &life);
+            const struct json_value *past = json_get(&life, "attempts");
+            if (past && past->num_children &&
+                !strcmp(json_get_str(json_get(json_at(past, past->num_children - 1), "retry_reason")), "host_load"))
+                (void)json_push_kv_str(&reply->data, "dimension", "host_load");
+            json_free(&life);
+        }
         if (row->log_path[0])
             (void)json_push_kv_str(&reply->data, "log_path", row->log_path);
         if (row->detail[0])
@@ -9891,12 +10214,11 @@ static bool dl_step_start_seal_retry(const struct dl_dirs *d,
     if (!strstr(why, "core seal tool failed") ||
         row->attempt >= DL_ATTEMPT_MAX)
         return false;
-    row->attempt++;
+    dl_retry(row, "host_load", false);
     dl_log(row, why);
     dl_log(row, "\n");
     (void)snprintf(row->phase, sizeof(row->phase), "rebase");
     (void)snprintf(row->state, sizeof(row->state), "queued");
-    (void)snprintf(row->dimension, sizeof(row->dimension), "host_load");
     (void)snprintf(row->detail, sizeof(row->detail), "%s", why);
     if (dl_commit_or_report(d, row, false, reply, "rebased"))
         dl_step_reply(reply, row, "rebased");
@@ -9923,7 +10245,7 @@ static bool dl_step_start_lint_stopped(const struct dl_dirs *d,
         bool retry = strcmp(row->dimension, "host_load") == 0 &&
                      row->attempt < DL_ATTEMPT_MAX;
         if (retry) {
-            row->attempt++;
+            dl_retry(row, "host_load", false);
             (void)snprintf(row->phase, sizeof(row->phase), "rebase");
             (void)snprintf(row->state, sizeof(row->state), "queued");
             if (dl_commit_or_report(d, row, false, reply, "rebased"))
@@ -9985,7 +10307,7 @@ static void dl_step_prepare_candidate(const struct dl_dirs *d, struct dl_row *ro
         if (!strcmp(row->dimension, "host_load")) {
             bool retry = row->attempt < DL_ATTEMPT_MAX;
             if (retry) {
-                row->attempt++;
+                dl_retry(row, "host_load", false);
                 (void)snprintf(row->phase, sizeof(row->phase), "rebase");
             }
             (void)snprintf(row->state, sizeof(row->state), "%s", retry ? "queued" : "failed");
@@ -10023,6 +10345,7 @@ static void dl_step_start(const struct dl_dirs *d, struct dl_row *row,
     (void)snprintf(row->state, sizeof(row->state), "inflight");
     (void)snprintf(row->phase, sizeof(row->phase), "rebase");
     row->started = (long long)platform_time_wall_unix();
+    dl_life_start(row);
     dl_log_path(d, row);
     if (!dl_commit_row(d, row, false)) {
         dl_fail(reply, "QUEUE_WRITE_FAILED", "start",
@@ -10835,6 +11158,7 @@ static void dl_step_successor(const struct dl_dirs *d, struct dl_row *row,
             row->publication_signature);
         dl_log(row, signed_prior);
     }
+    dl_life_finish(row, "base_moved");
     row->attempt++;
     if (row->publication_signature[0] || row->attempt > DL_ATTEMPT_MAX) {
         long long predecessor = row->seq;
@@ -10852,6 +11176,7 @@ static void dl_step_successor(const struct dl_dirs *d, struct dl_row *row,
         }
         return;
     }
+    dl_life_next(row);
     (void)snprintf(row->state, sizeof(row->state), "queued");
     (void)snprintf(row->phase, sizeof(row->phase), "rebase");
     row->dimension[0] = '\0';
@@ -11475,7 +11800,7 @@ static void dl_step_push(const struct dl_dirs *d, struct dl_row *row,
                 dl_step_successor(d, row, observed_main, reply);
                 return;
             }
-            row->attempt++;
+            dl_push_retry(row);
             (void)snprintf(row->phase, sizeof(row->phase), "rebase");
             (void)snprintf(row->detail, sizeof(row->detail), "%s",
                            "the fast-forward push was refused; rebasing");
@@ -11641,7 +11966,7 @@ static bool dl_resume_interrupted_proof(const struct dl_dirs *d,
         }
     }
 #endif
-    row->attempt++;
+    dl_retry(row, "proof_interrupted", true);
     (void)snprintf(row->detail, sizeof(row->detail),
                    "interrupted proof re-queued: %.400s", detail);
     memset(&row->failed_proof, 0, sizeof(row->failed_proof));
@@ -11734,9 +12059,8 @@ static void dl_resume_failed_proof(const struct dl_dirs *d,
     dl_log(row, detail);
     dl_log(row, "\n");
     if (host_load && row->attempt < DL_ATTEMPT_MAX) {
-        row->attempt++;
+        dl_retry(row, "host_load", false);
         (void)snprintf(row->phase, sizeof(row->phase), "rebase");
-        (void)snprintf(row->dimension, sizeof(row->dimension), "host_load");
         dl_log_path(d, row);
         if (dl_commit_or_report(d, row, false, reply, "rebased"))
             dl_step_reply(reply, row, "rebased");
@@ -11833,7 +12157,7 @@ static void dl_step_proof_unclaimed(const char *detail, struct zcl_command_reply
         if (dl_push_declined_settle(d, row, observed_main, reply))
             return;
         if (dl_push_redispatch_allowed(row, observed_main)) {
-            row->attempt++;
+            dl_retry(row, "push", true);
             dl_log(row, "signed push did not apply and main is unmoved; "
                         "sending the same compare-and-swap again\n");
             dl_step_push(d, row, reply);
@@ -13347,6 +13671,9 @@ static void dl_fence_settle(const struct dl_dirs *d, const struct dl_dirs *next_
         /* Retain phase, attempts, pair and intent on the losing checkpoint. */
         loser->fence_peer = winner->seq;
         winner->fence_peer = loser->seq;
+        /* Project exactly the sealed observations, including after a crash. */
+        dl_life_finish(winner, NULL);
+        dl_life_finish(loser, NULL);
         f->stage = 1;
         if (!dl_fence_write(d, f)) {
             dl_fence_blocked(reply, "FENCE_PROJECT_PENDING", f); return;
@@ -13384,7 +13711,7 @@ static void dl_fence_send(const struct dl_dirs *d, const struct dl_dirs *next_di
         (f->dispatched && f->next.attempt >= DL_ATTEMPT_MAX)) {
         dl_fence_blocked(reply, "FENCE_PUSH_OUTCOME_UNKNOWN", f); return;
     }
-    if (f->dispatched) ++f->next.attempt;
+    if (f->dispatched) dl_retry(&f->next, "push", true);
     f->dispatched = true;
     f->next.push_diagnostic_pending = true;
     if (!dl_fence_write(d, f)) {
@@ -17214,7 +17541,7 @@ static bool dl_fence_initialize(const struct dl_dirs *d, const struct dl_dirs *n
     struct dl_row *next = &f->next;
     next->seq = 1;
     const char *why = NULL;
-    if (!dl_submit_next_seq(d, rows, count, &next->seq, &why)) return false;
+    if (!dl_submit_next_seq(d, rows, count, &next->seq, &why, NULL)) return false;
     next->priority_seq = next->seq; next->attempt = 1;
     next->fence_peer = old->seq;
     dl_now_iso(next->ts);
