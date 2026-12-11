@@ -13189,10 +13189,11 @@ SIMD_BENCH_SRCS = tools/simd_bench.c \
 	core/modules/sapling/src/bn254_accel.c core/modules/sapling/src/fr_avx512.c \
 	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c platform/modules/base/src/safe_alloc.c \
 	platform/modules/platform/src/clock.c platform/modules/support/src/log_throttle.c
+SIMD_BENCH_BIN = $(BIN_DIR)/simd_bench$(ZCL_HOST_EXEEXT)
 
 .PHONY: simd_bench
-simd_bench: $(BIN_DIR)/simd_bench
-$(BIN_DIR)/simd_bench: $(SIMD_BENCH_SRCS)
+simd_bench: $(SIMD_BENCH_BIN)
+$(SIMD_BENCH_BIN): $(SIMD_BENCH_SRCS)
 	@mkdir -p $(dir $@)
 	$(CC) $(REPRO_CFLAGS) -std=c23 -O3 $(ZCL_ARCH_CFLAGS) \
 	    -Wall -Wextra -Werror -pedantic -pthread \
@@ -13200,12 +13201,13 @@ $(BIN_DIR)/simd_bench: $(SIMD_BENCH_SRCS)
 	    -Iplatform/modules/util/include -Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) -o $@ $^
 
-# Run it. REPS= and CPU= override the defaults. Linux CPU= selects and reports
-# an L3/CCD domain; Darwin reports affinity unavailable and relies on paired
-# within-process tier ordering.
+# Run it. CPU= requests a logical CPU on Windows/Linux. Linux also reports
+# the L3/CCD domain. SWEEP=1 enables the size sweep, COLD_CACHE=1 includes
+# cold rows, and CSV=1 emits machine-readable output.
 .PHONY: bench-simd
-bench-simd: $(BIN_DIR)/simd_bench
-	@$(BIN_DIR)/simd_bench $(if $(CPU),--cpu=$(CPU)) $(if $(REPS),--reps=$(REPS)) \
+bench-simd: $(SIMD_BENCH_BIN)
+	@$(SIMD_BENCH_BIN) $(if $(CPU),--cpu=$(CPU)) $(if $(REPS),--reps=$(REPS)) \
+	    $(if $(COLD_CACHE),--cold-cache,$(if $(SWEEP),--sweep)) $(if $(CSV),--csv) \
 	    $(if $(CHACHA_ONLY),--chacha-only) \
 	    $(if $(ALLOW_PROMOTED_AUTO),--allow-promoted-auto) \
 	    $(if $(REQUIRE_CHACHA_WINS),--require-chacha-wins)

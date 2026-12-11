@@ -26,15 +26,9 @@
  *
  * METHODOLOGY NOTES (read before trusting a number)
  * -------------------------------------------------
- *  - On Linux/x86 CPU PINNING is mandatory, not advisory. That host class
- *    (7950X3D) is an
- *    asymmetric dual-CCD part: one CCD carries 3D V-Cache (large L3, lower
- *    clock), the other clocks higher with a third of the L3. A benchmark that
- *    migrates between them silently is worthless. We pin with
- *    sched_setaffinity and REPORT the CCD (derived from sysfs L3
- *    shared_cpu_list, not hardcoded) plus its L3 size in every header line.
- *    Darwin has no equivalent userspace affinity API; Mac rows say unpinned
- *    and are comparable only inside their alternating paired process run.
+ *  - Use --pin-cpu to require affinity on Windows/Linux. Linux also reports
+ *    the sysfs L3 domain to distinguish CCDs on asymmetric hosts. Darwin
+ *    has no logical-CPU pin, so compare tiers in the same paired process run.
  *  - Each measurement is a full independent repetition of `inner` operations.
  *    We report p50, p90, p95, and max OF THE REPETITIONS. The tail above p50
  *    is the honest signal for interference; the tool prints p95/p50 so a reader
@@ -56,24 +50,38 @@
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
 #include "crypto/sha3.h"
+#include "crypto/simd_dispatch.h"
+#include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "sapling/bn254_accel.h"
 #include "sapling/fr_accel.h"
+#include "platform/clock.h"
 
-#include <sched.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 /* ── Configuration ───────────────────────────────────────────────── */
 
 #define BENCH_REPS_DEFAULT   31    /* odd → median is a real sample */
 #define BENCH_MAX_REPS       501
 #define MAX_TIERS            4
+#define MIB                  (1024u * 1024u)
 
 static int      g_reps = BENCH_REPS_DEFAULT;
 static int      g_pin_cpu = -1;
@@ -81,8 +89,17 @@ static bool     g_csv = false;
 static bool     g_chacha_only = false;
 static bool     g_require_chacha_wins = false;
 static bool     g_allow_promoted_auto = false;
+static bool     g_require_pin = false;
+static bool     g_sweep = false;
+static bool     g_cold_cache = false;
 static unsigned g_failures = 0;
 static unsigned g_promotion_refusals = 0;
+static struct {
+    bool pinned;
+    size_t llc_bytes;
+    char running_cpu[32];
+    char features[160];
+} g_host;
 
 /* Anti-optimization sink: every timed body folds its result in here so the
  * compiler cannot prove the work is dead and delete it. */
@@ -90,18 +107,50 @@ static volatile uint64_t g_sink = 0;
 
 /* ── Timing ──────────────────────────────────────────────────────── */
 
+#if defined(_WIN32)
+static double g_qpc_ns_per_tick;
+static LARGE_INTEGER g_qpc_origin;
+
 static uint64_t now_ns(void)
 {
-    struct timespec ts;
-    /* Same exemption, and for the same reason, as
-     * tests/harness/differential/groth16_comb_bench.c: this is a standalone
-     * benchmark that deliberately links only the crypto sources under test, so
-     * it cannot call platform.clock. It also needs NANOSECOND resolution —
-     * platform_time_monotonic_us() truncates to microseconds, which is coarser
-     * than several of the primitives timed here. */
-    clock_gettime(CLOCK_MONOTONIC, &ts);  // platform-ok:standalone-bench-links-no-platform-clock
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    LARGE_INTEGER ticks;
+    if (!QueryPerformanceCounter(&ticks)) {
+        fprintf(stderr, "QueryPerformanceCounter failed (Windows error %lu).\n",
+                (unsigned long)GetLastError());
+        exit(1);
+    }
+    return (uint64_t)((double)(ticks.QuadPart - g_qpc_origin.QuadPart) *
+                      g_qpc_ns_per_tick);
 }
+
+static bool bench_clock_init(void)
+{
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&g_qpc_origin)) {
+        fprintf(stderr, "Cannot initialize the Windows performance counter.\n");
+        return false;
+    }
+    g_qpc_ns_per_tick = 1e9 / (double)freq.QuadPart;
+    return true;
+}
+#else
+static uint64_t now_ns(void)
+{
+    int64_t ns = clock_now_monotonic_ns();
+    if (ns <= 0) {
+        fprintf(stderr, "Cannot read the monotonic benchmark clock.\n");
+        exit(1);
+    }
+    return (uint64_t)ns;
+}
+
+static bool bench_clock_init(void)
+{
+    (void)now_ns();
+    return true;
+}
+#endif
 
 static int cmp_u64(const void *a, const void *b)
 {
@@ -122,13 +171,13 @@ static uint64_t pct_sorted(const uint64_t *v, int n, double p)
 /* ── CPU pinning + CCD identification ────────────────────────────── */
 
 struct cpu_topo {
-    int  cpu;
     char l3_shared[128];   /* e.g. "0-7,16-23" */
     long l3_kb;
     int  ccd_index;        /* ordinal among distinct L3 domains */
     bool known;
 };
 
+#if defined(__linux__)
 static bool read_str_file(const char *path, char *out, size_t outsz)
 {
     FILE *f = fopen(path, "r");
@@ -141,11 +190,9 @@ static bool read_str_file(const char *path, char *out, size_t outsz)
 
 /* Derive the CCD/L3 domain of `cpu` from sysfs. Nothing here is hardcoded to a
  * particular part — on a host with one uniform L3 this simply reports ccd 0. */
-static void topo_probe(int cpu, struct cpu_topo *t)
+static void linux_topo_probe(int cpu, struct cpu_topo *t)
 {
     char path[256];
-    memset(t, 0, sizeof(*t));
-    t->cpu = cpu;
     t->ccd_index = -1;
 
     snprintf(path, sizeof(path),
@@ -181,12 +228,90 @@ static void topo_probe(int cpu, struct cpu_topo *t)
     }
     t->known = (t->ccd_index >= 0);
 }
+#endif
+
+#if defined(_WIN32)
+/* CPU IDs enumerate active processors in group order. Windows x64 masks can
+ * represent all 64 logical processors of an individual group. */
+static bool windows_cpu_number(int cpu, PROCESSOR_NUMBER *number)
+{
+    for (WORD group = 0; group < GetActiveProcessorGroupCount(); group++) {
+        DWORD count = GetActiveProcessorCount(group);
+        if ((DWORD)cpu < count) {
+            *number = (PROCESSOR_NUMBER){.Group = group, .Number = (BYTE)cpu};
+            return true;
+        }
+        cpu -= (int)count;
+    }
+    return false;
+}
+
+static size_t windows_llc_bytes(void)
+{
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformationEx(RelationCache, NULL, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0)
+        return 0;
+    BYTE *records = zcl_malloc(bytes, "simd_bench.windows_cache_topology");
+    if (!records) exit(1);
+
+    size_t largest = 0;
+    if (GetLogicalProcessorInformationEx(RelationCache, (void *)records, &bytes)) {
+        for (DWORD offset = 0; offset < bytes;) {
+            const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *r =
+                (const void *)(records + offset);
+            if (r->Size == 0 || r->Size > bytes - offset)
+                break;
+            if (r->Cache.Type != CacheInstruction && r->Cache.CacheSize > largest)
+                largest = r->Cache.CacheSize;
+            offset += r->Size;
+        }
+    }
+    free(records);
+    return largest;
+}
+#endif
+
+static size_t bench_llc_bytes(const struct cpu_topo *topo)
+{
+#if defined(_WIN32)
+    (void)topo;
+    return windows_llc_bytes();
+#elif defined(__linux__)
+    return topo->l3_kb > 0 ? (size_t)topo->l3_kb * 1024u : 0;
+#elif defined(__APPLE__)
+    (void)topo;
+    uint64_t bytes = 0;
+    size_t len = sizeof bytes;
+    return sysctlbyname("hw.l3cachesize", &bytes, &len, NULL, 0) == 0
+        ? (size_t)bytes : 0;
+#else
+    (void)topo;
+    return 0;
+#endif
+}
 
 /* Pin to `cpu`. Returns false (and the caller must say so in the report) if the
  * pin did not take — an unpinned run on this host is not comparable. */
 static bool pin_to_cpu(int cpu)
 {
-#if defined(__linux__)
+#if defined(_WIN32)
+    PROCESSOR_NUMBER target, running;
+    if (!windows_cpu_number(cpu, &target) || target.Number >= sizeof(KAFFINITY) * CHAR_BIT)
+        return false;
+    GROUP_AFFINITY affinity = {
+        .Group = target.Group, .Mask = (KAFFINITY)1 << target.Number,
+    };
+    GROUP_AFFINITY previous;
+    if (!SetThreadGroupAffinity(GetCurrentThread(), &affinity, &previous)) {
+        fprintf(stderr, "SetThreadGroupAffinity failed (Windows error %lu).\n",
+                (unsigned long)GetLastError());
+        return false;
+    }
+    GetCurrentProcessorNumberEx(&running);
+    return running.Group == target.Group && running.Number == target.Number;
+#elif defined(__linux__)
+    if (cpu >= CPU_SETSIZE) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
@@ -200,6 +325,43 @@ static bool pin_to_cpu(int cpu)
      * pin). Refusing honestly keeps an unpinned run visibly unpinned. */
     (void)cpu;
     return false;
+#endif
+}
+
+static void running_cpu_name(char *buf, size_t len)
+{
+#if defined(_WIN32)
+    PROCESSOR_NUMBER cpu;
+    GetCurrentProcessorNumberEx(&cpu);
+    snprintf(buf, len, "%u:%u", (unsigned)cpu.Group, (unsigned)cpu.Number);
+#elif defined(__linux__)
+    snprintf(buf, len, "%d", sched_getcpu());
+#else
+    snprintf(buf, len, "unknown");
+#endif
+}
+
+static void cpu_features(char *buf, size_t len)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    struct simd_cpu_words w;
+    simd_cpu_words_probe(&w);
+    unsigned a, b, c = 0, d;
+    (void)__get_cpuid_count(7, 0, &a, &b, &c, &d);
+    bool ymm = (w.xcr0 & SIMD_XCR0_AVX_MASK) == SIMD_XCR0_AVX_MASK;
+    snprintf(buf, len, "AVX2=%d AVX512F=%d AVX512DQ+VL=%d AVX512IFMA=%d "
+             "SHA-NI=%d VAES=%d AES-NI=%d BMI2=%d ADX=%d",
+             simd_avx2_usable(&w), simd_avx512f_usable(&w),
+             simd_avx512_dq_vl_usable(&w), simd_avx512_ifma_usable(&w),
+             sha256_cpuid_allows_shani(w.leaf1_ecx, w.leaf7_ebx),
+             ymm && ((c >> 9) & 1u), (int)((w.leaf1_ecx >> 25) & 1u),
+             (int)((w.leaf7_ebx >> 8) & 1u), (int)((w.leaf7_ebx >> 19) & 1u));
+#elif defined(__aarch64__)
+    snprintf(buf, len, "NEON=%d SHA256=%s SHA512=%s",
+             chacha20_vector4_available(), sha256_implementation(),
+             sha512_implementation());
+#else
+    snprintf(buf, len, "unknown");
 #endif
 }
 
@@ -223,6 +385,8 @@ struct bench {
     const char        *unit;        /* what one "op" is */
     long               inner;       /* ops per repetition */
     double             bytes_per_op;/* 0 → do not report throughput in B/s */
+    size_t             working_set; /* input payload, excluding padding and tags */
+    bool               cold;
     int                ntiers;
     struct tier_result tier[MAX_TIERS];
 };
@@ -265,77 +429,91 @@ static void time_tier(struct tier_result *tr, const struct bench *b,
 
 static void human_bytes(double bps, char *out, size_t n)
 {
-    if (bps <= 0.0)              { snprintf(out, n, "%9s", "-"); return; }
-    if (bps >= 1e9)              { snprintf(out, n, "%6.2f GB/s", bps / 1e9); return; }
-    if (bps >= 1e6)              { snprintf(out, n, "%6.2f MB/s", bps / 1e6); return; }
-    snprintf(out, n, "%6.2f KB/s", bps / 1e3);
+    if (bps > 0.0) snprintf(out, n, "%9.2f MiB/s", bps / MIB);
+    else           snprintf(out, n, "%15s", "-");
+}
+
+static void report_csv_key(const struct bench *b, const struct tier_result *t)
+{
+    if (strchr(b->primitive, ','))
+        printf("\"%s\",%s,", b->primitive, t->name);
+    else
+        printf("%s,%s,", b->primitive, t->name);
+}
+
+static void report_csv_end(const struct bench *b, const struct tier_result *t)
+{
+    if (g_sweep) {
+        printf(",%s,%.0f,%zu,%zu,%d,%d,%s,%d,%ld,%s,",
+               b->cold ? "cold" : "hot", b->bytes_per_op, b->working_set,
+               g_host.llc_bytes, g_host.pinned, g_pin_cpu, g_host.running_cpu,
+               g_reps, b->inner, g_host.features);
+        if (t->available && t->verified)
+            printf("%.4f", t->bytes_per_sec / MIB);
+    }
+    putchar('\n');
+}
+
+static void report_samples(const struct bench *b, int i)
+{
+    const struct tier_result *t = &b->tier[i];
+    const struct tier_result *ref = &b->tier[0];
+    double med_op = (double)t->median_ns / (double)b->inner;
+    double p90_op = (double)t->p90_ns / (double)b->inner;
+    double p95_op = (double)t->p95_ns / (double)b->inner;
+    double max_op = (double)t->max_ns / (double)b->inner;
+    double rel = t->median_ns > 0 ? (double)ref->median_ns / (double)t->median_ns : 0.0;
+
+    if (g_csv) {
+        report_csv_key(b, t);
+        printf("OK,%.4f,%.4f,%.4f,%.4f,%.0f,%.0f,%.4f",
+               med_op, p90_op, p95_op, max_op, t->ops_per_sec,
+               t->bytes_per_sec, rel);
+        report_csv_end(b, t);
+        return;
+    }
+
+    char thr[32], relbuf[32];
+    human_bytes(t->bytes_per_sec, thr, sizeof thr);
+    if (i == 0)      snprintf(relbuf, sizeof relbuf, "reference");
+    else             snprintf(relbuf, sizeof relbuf, "%.2fx %s", rel,
+                              rel >= 1.0 ? "FASTER" : "SLOWER");
+    double spread = med_op > 0.0 ? p95_op / med_op : 0.0;
+    printf("  %-23s %11.2f %11.2f %11.2f %11.2f %8.2fx %s  %s\n",
+           t->name, med_op, p90_op, p95_op, max_op, spread, thr, relbuf);
+}
+
+static void report_missing(const struct bench *b, const struct tier_result *t)
+{
+    if (g_csv) {
+        report_csv_key(b, t);
+        printf("%s,,,,,,,", t->available ? "DIVERGED" : "UNAVAILABLE");
+        report_csv_end(b, t);
+    } else {
+        printf("  %-23s %12s   %s\n", t->name, "-",
+               t->available ? "*** DIVERGED from generic — NOT TIMED ***"
+                            : "(not available on this host)");
+    }
 }
 
 static void report(const struct bench *b)
 {
-    /* Reference tier = tier 0, by construction the generic/portable one. */
-    const struct tier_result *ref = &b->tier[0];
-
     if (!g_csv) {
-        printf("\n%s  (%ld %s per repetition, %d repetitions)\n",
-               b->primitive, b->inner, b->unit, g_reps);
-        printf("  %-22s %11s %11s %11s %11s %9s %9s  %s\n",
+        printf("\n%s", b->primitive);
+        if (g_sweep)
+            printf(" [%s, %.0f B payload, %zu B input working set]",
+                   b->cold ? "cold" : "hot", b->bytes_per_op, b->working_set);
+        printf("  (%ld %s per repetition, %d repetitions)\n",
+               b->inner, b->unit, g_reps);
+        printf("  %-23s %11s %11s %11s %11s %9s %15s  %s\n",
                "tier", "p50 ns/op", "p90 ns/op", "p95 ns/op", "max ns/op",
                "p95/p50", "throughput", "vs generic");
-        printf("  %.100s\n",
-               "--------------------------------------------------------"
-               "--------------------------------------------------");
     }
-
     for (int i = 0; i < b->ntiers; i++) {
-        const struct tier_result *t = &b->tier[i];
-
-        if (!t->available) {
-            if (g_csv)
-                printf("%s,%s,UNAVAILABLE,,,,,,,\n", b->primitive, t->name);
-            else
-                printf("  %-22s %12s   (not available on this host)\n",
-                       t->name, "-");
-            continue;
-        }
-
-        /* A diverged tier was never timed, so it has no numbers to print.
-         * Saying "0.00x SLOWER" would read as a measurement; it is not one. */
-        if (!t->verified) {
-            if (g_csv)
-                printf("%s,%s,DIVERGED,,,,,,,\n", b->primitive, t->name);
-            else
-                printf("  %-22s %12s   *** DIVERGED from generic — NOT TIMED ***\n",
-                       t->name, "-");
-            continue;
-        }
-
-        double med_op = (double)t->median_ns / (double)b->inner;
-        double p90_op = (double)t->p90_ns / (double)b->inner;
-        double p95_op = (double)t->p95_ns / (double)b->inner;
-        double max_op = (double)t->max_ns / (double)b->inner;
-        double spread = med_op > 0.0 ? p95_op / med_op : 0.0;
-        double rel    = (ref->available && t->median_ns > 0)
-                      ? (double)ref->median_ns / (double)t->median_ns : 0.0;
-
-        if (g_csv) {
-            printf("%s,%s,OK,%.4f,%.4f,%.4f,%.4f,%.0f,%.0f,%.4f\n",
-                   b->primitive, t->name, med_op, p90_op, p95_op, max_op,
-                   t->ops_per_sec, t->bytes_per_sec, rel);
-            continue;
-        }
-
-        char thr[32];
-        human_bytes(t->bytes_per_sec, thr, sizeof(thr));
-
-        char relbuf[32];
-        if (i == 0)                 snprintf(relbuf, sizeof(relbuf), "reference");
-        else if (rel >= 1.0)        snprintf(relbuf, sizeof(relbuf), "%.2fx FASTER", rel);
-        else                        snprintf(relbuf, sizeof(relbuf), "%.2fx  SLOWER", rel);
-
-        printf("  %-22s %11.2f %11.2f %11.2f %11.2f %8.2fx %s  %s%s\n",
-               t->name, med_op, p90_op, p95_op, max_op, spread, thr, relbuf,
-               t->verified ? "" : "  [UNVERIFIED]");
+        if (b->tier[i].available && b->tier[i].verified)
+            report_samples(b, i);
+        else
+            report_missing(b, &b->tier[i]);
     }
 }
 
@@ -1034,8 +1212,7 @@ static void bench_chacha_aead_row(const char *label, size_t plen,
     }
     if (!g_csv && b.tier[0].verified)
         for (int t = 1; t < b.ntiers; t++) {
-            if (!b.tier[t].verified || !b.tier[0].verified ||
-                !b.tier[t].available)
+            if (!b.tier[t].verified)
                 continue;
             printf("  paired sample    : %-22s p95=%s worst=%s every-pair=%s "
                    "AUTO-selected=%s (measurement only; 3 physical runs required)\n",
@@ -1072,6 +1249,277 @@ static void bench_chacha_aead(void)
     bench_chacha_aead_row(
         "ChaCha20-Poly1305 private-object open (65520 B; AAD 85)",
         65520u, 85u, 256, true);
+}
+
+/* Each cold repetition reads the entire ring in an odd-stride permutation,
+ * with no input slot reused before the next repetition. Its hot partner
+ * performs the same number of operations using slot zero. AEAD outputs reuse
+ * scratch and the portable implementation prepares open inputs before timing. */
+#define SWEEP_MIN_RING (64u * MIB)
+#define SWEEP_MAX_MSG (64u * 1024u)
+#define SWEEP_PAD 64u
+#define SWEEP_OUTPUT (SWEEP_MAX_MSG + POLY1305_TAG_SIZE)
+
+typedef bool (*sweep_fn)(const uint8_t *, size_t, size_t, uint8_t *);
+
+struct sweep_input {
+    uint8_t *data;
+    size_t bytes, slots;
+};
+
+static uint8_t *sweep_slot(const struct sweep_input *input, size_t slot)
+{
+    return input->data + slot * (input->bytes + SWEEP_PAD);
+}
+
+static bool sweep_sha256(const uint8_t *in, size_t bytes, size_t slot, uint8_t *out)
+{
+    (void)slot;
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_write(&ctx, in, bytes);
+    sha256_finalize(&ctx, out);
+    return true;
+}
+
+static bool sweep_blake2b(const uint8_t *in, size_t bytes, size_t slot, uint8_t *out)
+{
+    (void)slot;
+    return blake2b(out, BLAKE2B_OUTBYTES, in, bytes, NULL, 0) == 0;
+}
+
+static const uint8_t sweep_key[CHACHA20_KEY_SIZE] = {0};
+
+static bool sweep_seal(const uint8_t *in, size_t bytes, size_t slot, uint8_t *out)
+{
+    uint8_t nonce[CHACHA20_NONCE_SIZE] = {0};
+    zcl_write_u64_le(nonce + 4, (uint64_t)slot);
+    return chacha20poly1305_encrypt(in, bytes, NULL, 0, nonce, sweep_key, out);
+}
+
+static bool sweep_open(const uint8_t *in, size_t bytes, size_t slot, uint8_t *out)
+{
+    uint8_t nonce[CHACHA20_NONCE_SIZE] = {0};
+    zcl_write_u64_le(nonce + 4, (uint64_t)slot);
+    return chacha20poly1305_decrypt(in, bytes + POLY1305_TAG_SIZE,
+                                    NULL, 0, nonce, sweep_key, out);
+}
+
+static bool sweep_select_sha256(int tier)
+{
+    const enum sha256_impl tiers[] = {SHA256_IMPL_PORTABLE, SHA256_IMPL_SHANI};
+    enum sha256_impl impl = tier < 0 ? SHA256_IMPL_AUTO : tiers[tier];
+    return sha256_select_impl(impl) == (int)impl;
+}
+
+static bool sweep_select_chacha(int tier)
+{
+    enum chacha20_impl impl = tier < 0 ? CHACHA20_IMPL_AUTO : g_chacha_tiers[tier].impl;
+    return chacha20_select_impl(impl) == (int)impl;
+}
+
+struct sweep_test {
+    sweep_fn run;
+    bool (*select)(int tier); /* -1 resets AUTO, NULL means a single portable tier */
+    size_t out_bytes;
+};
+
+static bool sweep_verify(const struct bench *b, const struct sweep_input *in,
+                         const struct sweep_test *test, int tier)
+{
+    uint8_t want[SWEEP_OUTPUT], got[SWEEP_OUTPUT];
+    const size_t slots[] = {0, in->slots / 2, in->slots - 1};
+    size_t checks = in->slots == 1 ? 1 : sizeof slots / sizeof slots[0];
+    for (size_t i = 0; i < checks; i++) {
+        size_t slot = slots[i];
+        const uint8_t *msg = sweep_slot(in, slot);
+        if (test->select) (void)test->select(0);
+        bool portable_ok = test->run(msg, in->bytes, slot, want);
+        if (test->select) (void)test->select(tier);
+        bool tested_ok = test->run(msg, in->bytes, slot, got);
+        if (!portable_ok || !tested_ok) {
+            fprintf(stderr, "%s tier '%s' failed on sweep input %zu.\n",
+                    b->primitive, b->tier[tier].name, slot);
+            g_failures++;
+            return false;
+        }
+        if (memcmp(want, got, test->out_bytes) != 0) {
+            parity_fail(b->primitive, b->tier[tier].name, got, want, test->out_bytes);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sweep_sample(const struct sweep_input *in, long inner, sweep_fn run,
+                         uint64_t *elapsed)
+{
+    uint8_t out[SWEEP_OUTPUT];
+    uint64_t start = now_ns();
+    for (long i = 0; i < inner; i++) {
+        size_t slot = ((size_t)i * 8191u) & (in->slots - 1);
+        if (!run(sweep_slot(in, slot), in->bytes, slot, out))
+            return false;
+        g_sink += out[0];
+    }
+    *elapsed = now_ns() - start;
+    return true;
+}
+
+static bool sweep_time(const struct sweep_input *in, const struct bench *b,
+                       const struct sweep_test *test, int tier, uint64_t *elapsed)
+{
+    if ((!test->select || test->select(tier)) &&
+        sweep_sample(in, b->inner, test->run, elapsed))
+        return true;
+    fprintf(stderr, "%s tier '%s' failed during sweep timing.\n",
+            b->primitive, b->tier[tier].name);
+    g_failures++;
+    return false;
+}
+
+static void sweep_run(struct bench *b, const struct sweep_input *in,
+                      const struct sweep_test *test)
+{
+    int active[MAX_TIERS], n = 0;
+    uint64_t samples[MAX_TIERS][BENCH_MAX_REPS];
+    for (int i = 0; i < b->ntiers; i++) {
+        struct tier_result *t = &b->tier[i];
+        t->available = !test->select || test->select(i);
+        t->verified = t->available && sweep_verify(b, in, test, i);
+        if (t->verified) active[n++] = i;
+    }
+    /* Rotate the order per repetition, as for the caller-shaped AEAD rows. */
+    for (int r = -1; r < g_reps; r++) {
+        for (int i = 0; i < n; i++) {
+            int tier = active[(r + 1 + i) % n];
+            uint64_t elapsed;
+            if (!sweep_time(in, b, test, tier, &elapsed)) {
+                b->tier[tier].verified = false;
+                continue;
+            }
+            if (r >= 0) samples[tier][r] = elapsed;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int tier = active[i];
+        if (b->tier[tier].verified)
+            record_tier_samples(&b->tier[tier], b, samples[tier]);
+    }
+    if (test->select) (void)test->select(-1);
+    report(b);
+}
+
+static struct bench sweep_row(const char *name, const struct sweep_input *in, long inner)
+{
+    return (struct bench){
+        .primitive = name, .unit = "operations", .inner = inner,
+        .bytes_per_op = (double)in->bytes, .working_set = in->bytes * in->slots,
+        .cold = in->slots > 1,
+    };
+}
+
+static void sweep_hash_rows(const struct sweep_input *in, long inner)
+{
+    struct bench sha = sweep_row("SHA-256", in, inner);
+    sha.ntiers = 2;
+    sha.tier[0].name = "generic (portable C)";
+#if defined(__aarch64__)
+    sha.tier[1].name = "ARMv8 SHA-256";
+#else
+    sha.tier[1].name = "SHA-NI";
+#endif
+    const struct sweep_test sha_test = {sweep_sha256, sweep_select_sha256, 32};
+    sweep_run(&sha, in, &sha_test);
+
+    /* The SIMD selector for Equihash covers independent finalizations of one
+     * common base state. The streaming BLAKE2b API has one implementation. */
+    struct bench blake = sweep_row("BLAKE2b", in, inner);
+    blake.ntiers = 1;
+    blake.tier[0].name = "generic (streaming C)";
+    const struct sweep_test blake_test = {sweep_blake2b, NULL, BLAKE2B_OUTBYTES};
+    sweep_run(&blake, in, &blake_test);
+}
+
+static void sweep_chacha_row(const struct sweep_input *in, long inner, bool open)
+{
+    struct bench b = sweep_row(open ? "ChaCha20-Poly1305 open"
+                                   : "ChaCha20-Poly1305 seal", in, inner);
+    b.ntiers = CHACHA_BENCH_NTIERS;
+    chacha_name_tiers(&b);
+    const struct sweep_test test = {
+        open ? sweep_open : sweep_seal, sweep_select_chacha,
+        open ? in->bytes : in->bytes + POLY1305_TAG_SIZE,
+    };
+    sweep_run(&b, in, &test);
+}
+
+static bool sweep_prepare_open(const struct sweep_input *in)
+{
+    (void)sweep_select_chacha(0);
+    for (size_t slot = 0; slot < in->slots; slot++) {
+        uint8_t *msg = sweep_slot(in, slot);
+        if (!sweep_seal(msg, in->bytes, slot, msg)) {
+            fprintf(stderr, "Cannot seal %zu-byte sweep input %zu.\n", in->bytes, slot);
+            (void)sweep_select_chacha(-1);
+            return false;
+        }
+    }
+    (void)sweep_select_chacha(-1);
+    return true;
+}
+
+static bool sweep_size(uint8_t *data, size_t bytes, size_t payload)
+{
+    long inner = (long)(payload / bytes);
+    struct sweep_input in = {data, bytes, g_cold_cache ? (size_t)inner : 1};
+    struct sweep_input hot = {data, bytes, 1};
+    for (size_t slot = 0; slot < in.slots; slot++) {
+        uint8_t *msg = sweep_slot(&in, slot);
+        for (size_t i = 0; i < bytes; i++)
+            msg[i] = (uint8_t)(i * 131u + 17u);
+        zcl_write_u64_le(msg, (uint64_t)slot);
+    }
+    if (!g_chacha_only) {
+        sweep_hash_rows(&hot, inner);
+        if (g_cold_cache) sweep_hash_rows(&in, inner);
+    }
+    sweep_chacha_row(&hot, inner, false);
+    if (g_cold_cache) sweep_chacha_row(&in, inner, false);
+    if (!sweep_prepare_open(&in))
+        return false;
+    sweep_chacha_row(&hot, inner, true);
+    if (g_cold_cache) sweep_chacha_row(&in, inner, true);
+    return true;
+}
+
+static bool bench_run_sweep(void)
+{
+    const size_t sizes[] = {256, 1024, 4096, 16384, SWEEP_MAX_MSG};
+    size_t payload = g_cold_cache ? SWEEP_MIN_RING : 8u * MIB;
+    /* Doubling retains a power-of-two slot count and avoids overflow both
+     * when adding padding and when casting the operation count to long. */
+    while (g_cold_cache && payload / 2 <= g_host.llc_bytes) {
+        if (payload > SIZE_MAX / 4 || payload / sizes[0] > (size_t)LONG_MAX / 2) {
+            fprintf(stderr, "LLC is too large for the cold sweep ring.\n");
+            return false;
+        }
+        payload *= 2;
+    }
+    size_t alloc = g_cold_cache ? payload + payload / sizes[0] * SWEEP_PAD
+                                : SWEEP_MAX_MSG + SWEEP_PAD;
+    if (alloc > SIZE_MAX - 63u) {
+        fprintf(stderr, "Sweep ring allocation overflows with cache-line alignment.\n");
+        return false;
+    }
+    uint8_t *raw = zcl_malloc(alloc + 63u, "simd_bench.sweep_ring");
+    if (!raw) return false;
+    uint8_t *data = (uint8_t *)(((uintptr_t)raw + 63u) & ~(uintptr_t)63u);
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof sizes / sizeof sizes[0]; i++)
+        ok = sweep_size(data, sizes[i], payload);
+    free(raw);
+    return ok;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -1288,13 +1736,19 @@ static void bench_fp(int chains)
 
 static void usage(const char *argv0)
 {
-    printf("usage: %s [--cpu=N] [--reps=N] [--csv] [--chacha-only] "
+    printf("usage: %s [--pin-cpu=N] [--reps=N] [--csv] [--sweep|--cold-cache] [--chacha-only] "
            "[--require-chacha-wins] [--allow-promoted-auto] [--self-test]\n\n", argv0);
-    printf("  --cpu=N      pin to logical CPU N (default 0)\n");
+    printf("  --pin-cpu=N  require a pin to logical CPU N (Windows/Linux)\n");
+    printf("  --cpu=N      request a pin to logical CPU N (default 0)\n");
+    printf("               use only one of --cpu and --pin-cpu\n");
     printf("  --reps=N     repetitions per tier (default %d, max %d)\n",
            BENCH_REPS_DEFAULT, BENCH_MAX_REPS);
     printf("  --csv        machine-readable output\n");
-    printf("  --chacha-only  run only caller-shaped ChaCha20-Poly1305 rows\n");
+    printf("  --sweep      hot-cache SHA-256, BLAKE2b and ChaCha20-Poly1305 "
+           "at 256 B, 1/4/16/64 KiB\n");
+    printf("  --cold-cache requires a successful CPU pin and runs both hot rows "
+           "and a >=64 MiB ring larger than twice the reported LLC\n");
+    printf("  --chacha-only  run only ChaCha20-Poly1305 rows\n");
     printf("  --allow-promoted-auto  post-promotion receipt: tiers are forced, so\n");
     printf("                         AUTO already being vector-selected is not refused\n");
     printf("  --require-chacha-wins  exit 2 unless every ChaCha row meets the\n");
@@ -1375,6 +1829,10 @@ static int self_test(void)
 /* Refuse flag combinations that would make a receipt meaningless. */
 static int bench_preflight(void)
 {
+    if (g_require_chacha_wins && g_sweep) {
+        fprintf(stderr, "--require-chacha-wins applies to the caller-shaped rows.\n");
+        return 1;
+    }
     if (g_require_chacha_wins && !g_chacha_only) {
         fprintf(stderr,
                 "--require-chacha-wins requires --chacha-only so unrelated "
@@ -1391,11 +1849,37 @@ static int bench_preflight(void)
     return 0;
 }
 
+static bool bench_parse_cpu(const char *arg, bool required)
+{
+    if (*arg < '0' || *arg > '9')
+        return false;
+    char *end;
+    errno = 0;
+    long cpu = strtol(arg, &end, 10);
+    if (errno || *end || cpu > INT_MAX)
+        return false;
+    if (g_pin_cpu >= 0 && g_require_pin != required) {
+        fprintf(stderr, "Cannot combine --cpu and --pin-cpu.\n");
+        return false;
+    }
+    g_pin_cpu = (int)cpu;
+    g_require_pin = required;
+    return true;
+}
+
 static bool bench_parse_option(const char *arg)
 {
-    if (strncmp(arg, "--cpu=", 6) == 0)       g_pin_cpu = atoi(arg + 6);
-    else if (strncmp(arg, "--reps=", 7) == 0) g_reps = atoi(arg + 7);
+    if (strncmp(arg, "--cpu=", 6) == 0)
+        return bench_parse_cpu(arg + 6, false);
+    if (strncmp(arg, "--pin-cpu=", 10) == 0)
+        return bench_parse_cpu(arg + 10, true);
+    if (strncmp(arg, "--reps=", 7) == 0)      g_reps = atoi(arg + 7);
     else if (strcmp(arg, "--csv") == 0)       g_csv = true;
+    else if (strcmp(arg, "--sweep") == 0)     g_sweep = true;
+    else if (strcmp(arg, "--cold-cache") == 0) {
+        g_sweep = true;
+        g_cold_cache = true;
+    }
     else if (strcmp(arg, "--chacha-only") == 0) g_chacha_only = true;
     else if (strcmp(arg, "--allow-promoted-auto") == 0)
         g_allow_promoted_auto = true;
@@ -1412,12 +1896,28 @@ static void bench_clamp_reps(void)
     if (g_reps > BENCH_MAX_REPS) g_reps = BENCH_MAX_REPS;
 }
 
-static void bench_default_pin(void)
+static bool bench_host_init(struct cpu_topo *topo)
 {
     /* Default pin: CPU 0. Deliberately a fixed, documented choice rather than
      * "wherever we happen to be" — comparability across runs matters more than
      * picking the fastest core, and the header states which CCD that is. */
     if (g_pin_cpu < 0) g_pin_cpu = 0;
+    g_host.pinned = pin_to_cpu(g_pin_cpu);
+    running_cpu_name(g_host.running_cpu, sizeof g_host.running_cpu);
+    if (!g_host.pinned && (g_require_pin || g_cold_cache)) {
+        fprintf(stderr, "Cannot pin to logical CPU %d (running on %s).%s\n",
+                g_pin_cpu, g_host.running_cpu,
+                g_cold_cache ? " --cold-cache requires a successful CPU pin." : "");
+        return false;
+    }
+#if defined(__linux__)
+    if (g_host.pinned) linux_topo_probe(g_pin_cpu, topo);
+#endif
+    g_host.llc_bytes = bench_llc_bytes(topo);
+    cpu_features(g_host.features, sizeof g_host.features);
+    if (g_cold_cache && !g_host.llc_bytes)
+        fprintf(stderr, "LLC size unavailable. Cold sweep uses a 64 MiB payload ring.\n");
+    return bench_clock_init();
 }
 
 static void bench_fill_input(unsigned char *buf, size_t len)
@@ -1449,61 +1949,55 @@ static void bench_run_field_suite(void)
     }
 }
 
-int main(int argc, char **argv)
+static void bench_load_average(bool at_end)
 {
-    for (int i = 1; i < argc; i++) {
-        if (bench_parse_option(argv[i])) continue;
-        if (strcmp(argv[i], "--self-test") == 0) return self_test();
-        usage(argv[0]);
-        return 1;
-    }
-    bench_clamp_reps();
-    int refused = bench_preflight();
-    if (refused) return refused;
-
-    bench_default_pin();
-
-    bool pinned = pin_to_cpu(g_pin_cpu);
-    struct cpu_topo topo;
-    topo_probe(g_pin_cpu, &topo);
-
-    if (!g_csv) {
-        char running_cpu[32];
-#if defined(__linux__)
-        (void)snprintf(running_cpu, sizeof(running_cpu), "%d", sched_getcpu());
+#if defined(__linux__) || defined(__APPLE__)
+    double la[3];
+    if (getloadavg(la, 3) == 3)
+        printf("  load average    : %.2f %.2f %.2f  (1m/5m/15m at %s)\n",
+               la[0], la[1], la[2], at_end ? "end" : "start");
 #else
-        (void)snprintf(running_cpu, sizeof(running_cpu), "%s", "unknown");
+    (void)at_end;
 #endif
-        printf("z23 simd_bench — per-ISA-tier crypto microbenchmark\n");
-        printf("=========================================================\n");
-        printf("  pinned          : %s (requested cpu %d, running on cpu %s)\n",
-               pinned ? "YES" : "NO -- NUMBERS ARE NOT COMPARABLE",
-               g_pin_cpu, running_cpu);
-        if (topo.known)
-            printf("  L3 domain (CCD) : ccd%d  [cpus %s]  L3 %ld KiB\n",
-                   topo.ccd_index, topo.l3_shared, topo.l3_kb);
-        else
-            printf("  L3 domain (CCD) : unknown (sysfs cache info unavailable)\n");
-        printf("  repetitions     : %d per tier (p50/p90/p95/max reported)\n",
-               g_reps);
+}
 
-        double la[3];
-        if (getloadavg(la, 3) == 3)
-            printf("  load average    : %.2f %.2f %.2f  (1m/5m/15m at start)\n",
-                   la[0], la[1], la[2]);
-
-        printf("\n  detected: sha256=%s  blake2b-batch=%s\n",
-               sha256_implementation(), equihash_blake2b_batch_implementation());
-        printf("            keccak-x4 (avx512f+vl+dq, XCR0) available=%s\n",
-               keccak_x4_available() ? "yes" : "no");
-        printf("            bn254=%s\n            bls12-381=%s\n",
-               bn254_accel_implementation(), fr_accel_implementation());
-    } else {
+static void bench_header(const struct cpu_topo *topo)
+{
+    if (g_csv) {
         printf("primitive,tier,status,p50_ns_per_op,p90_ns_per_op,"
                "p95_ns_per_op,max_ns_per_op,ops_per_sec,bytes_per_sec,"
-               "speedup_vs_generic\n");
+               "speedup_vs_generic");
+        if (g_sweep)
+            printf(",cache_mode,message_bytes,working_set_bytes,llc_bytes,"
+                   "pinned,requested_cpu,running_cpu,repetitions,ops_per_rep,"
+                   "cpu_features,mib_per_sec");
+        putchar('\n');
+        return;
     }
+    printf("z23 simd_bench — per-ISA-tier crypto microbenchmark\n");
+    printf("  pinned          : %s (requested cpu %d, running on cpu %s)\n",
+           g_host.pinned ? "YES" : "NO -- NUMBERS ARE NOT COMPARABLE",
+           g_pin_cpu, g_host.running_cpu);
+    if (topo->known)
+        printf("  L3 domain (CCD) : ccd%d  [cpus %s]  L3 %ld KiB\n",
+               topo->ccd_index, topo->l3_shared, topo->l3_kb);
+    else if (g_host.llc_bytes)
+        printf("  reported LLC    : %zu KiB\n", g_host.llc_bytes / 1024u);
+    else
+        printf("  reported LLC    : unknown\n");
+    printf("  repetitions     : %d per tier (p50/p90/p95/max reported)\n", g_reps);
+    printf("  CPU features    : %s\n", g_host.features);
+    bench_load_average(false);
+    printf("\n  detected: sha256=%s  blake2b-batch=%s\n",
+           sha256_implementation(), equihash_blake2b_batch_implementation());
+    printf("            keccak-x4 (avx512f+vl+dq, XCR0) available=%s\n",
+           keccak_x4_available() ? "yes" : "no");
+    printf("            bn254=%s\n            bls12-381=%s\n",
+           bn254_accel_implementation(), fr_accel_implementation());
+}
 
+static void bench_run_legacy(void)
+{
     /* Shared random-ish input buffer, identical across every tier. */
     static unsigned char buf[8192];
     bench_fill_input(buf, sizeof(buf));
@@ -1511,13 +2005,10 @@ int main(int argc, char **argv)
     bench_run_hash_suite(buf);
     bench_chacha_aead();
     bench_run_field_suite();
+}
 
-    if (!g_csv) {
-        double la[3];
-        if (getloadavg(la, 3) == 3)
-            printf("\n  load average at end: %.2f %.2f %.2f\n", la[0], la[1], la[2]);
-    }
-
+static int bench_verdict(void)
+{
     if (g_failures) {
         fprintf(stderr,
                 "\n%u tier(s) produced output that differs from the generic path.\n"
@@ -1533,4 +2024,29 @@ int main(int argc, char **argv)
     }
     if (!g_csv) printf("\nAll timed tiers verified bit-identical to generic.\n");
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (bench_parse_option(argv[i])) continue;
+        if (strcmp(argv[i], "--self-test") == 0) return self_test();
+        usage(argv[0]);
+        return 1;
+    }
+    bench_clamp_reps();
+    int refused = bench_preflight();
+    if (refused) return refused;
+
+    struct cpu_topo topo = {0};
+    if (!bench_host_init(&topo))
+        return 1;
+    bench_header(&topo);
+    if (g_sweep) {
+        if (!bench_run_sweep()) return 1;
+    } else {
+        bench_run_legacy();
+    }
+    if (!g_csv) bench_load_average(true);
+    return bench_verdict();
 }
