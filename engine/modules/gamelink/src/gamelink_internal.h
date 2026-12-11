@@ -95,6 +95,13 @@ enum gamelink_open_result gamelink_wire_v2_open(
     size_t header_len, uint8_t *payload_out, size_t payload_cap,
     size_t *payload_len);
 
+/* Authenticate a reconstructed v2 source, validate its plaintext, then
+ * commit replay state alone. The validator must not reenter the session. */
+bool gamelink_accept_reconstructed(struct gamelink *link,
+    const uint8_t *wire, size_t len, uint8_t payload[GAMELINK_MAX_PAYLOAD],
+    size_t *payload_len, bool (*validate)(const void *, const uint8_t *, size_t),
+    const void *context);
+
 /* Monotonic nanoseconds from the session's injected clock. */
 int64_t gamelink_now_ns(const struct gamelink *link);
 

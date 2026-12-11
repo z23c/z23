@@ -43,11 +43,14 @@
 #include "gamelink/directlink_policy.h"
 #include "gamelink/directlink_punch.h"
 #include "gamelink/gamelink.h"
+#include "gamelink/gamelink_recovery.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
+/* Recovery seams can report a datagram rejected as too large explicitly. */
+#define DIRECTLINK_CHANNEL_NET_EMSGSIZE (-2)
 #define DIRECTLINK_CHANNEL_SECRET_BYTES 32u
 #define DIRECTLINK_CHANNEL_HANDSHAKE_MIN 32u
 #define DIRECTLINK_CHANNEL_HANDSHAKE_MAX 128u
@@ -77,7 +80,9 @@ enum directlink_channel_status {
     DIRECTLINK_CHANNEL_TOO_LARGE,   /* payload over DIRECTLINK_CHANNEL_MAX_PAYLOAD */
     DIRECTLINK_CHANNEL_REKEY,       /* the send limit is reached; replace the channel */
     DIRECTLINK_CHANNEL_SEND_FAILED, /* the datagram session refused the send */
-    DIRECTLINK_CHANNEL_POLICY_REFUSED /* blocked by onion-only or direct consent */
+    DIRECTLINK_CHANNEL_POLICY_REFUSED, /* blocked by onion-only or direct consent */
+    DIRECTLINK_CHANNEL_QUEUE_FULL,
+    DIRECTLINK_CHANNEL_EXPIRED
 };
 
 const char *directlink_channel_status_label(enum directlink_channel_status status);
@@ -113,7 +118,19 @@ enum directlink_channel_state {
     DIRECTLINK_CHANNEL_CLOSED
 };
 
+
+/* Both peers opt in and share the v2 key epoch. Zero-initialize to use v1. */
+struct directlink_recovery_config {
+    bool enabled;
+    uint64_t key_epoch;
+    enum gamelink_fec_mode max_fec;
+    uint64_t pacing_cap_bytes_per_s; /* zero uses the gamelink default */
+};
+
+struct directlink_recovery;
+
 struct directlink_channel_config {
+    struct directlink_recovery_config recovery;
     struct directlink_channel_secrets secrets;
     bool initiator;
     bool allow_loopback; /* only for a transport below the NAT layer */
@@ -142,9 +159,13 @@ struct directlink_channel_stats {
     uint32_t confirms_sent;
     uint32_t path_lost;       /* declared dead by the liveness check */
     uint32_t delivered;
+    uint64_t expired, original_losses, fec_recovered, fec_wire_bytes;
+    uint64_t dropped_mtu; /* queued frames evicted after a path MTU reduction */
+    uint64_t smoothed_rtt_us, congestion_window_bytes;
 };
 
 struct directlink_channel {
+    struct directlink_recovery *recovery;
     enum directlink_channel_state state;
     bool initiator;
     int64_t last_rx_ms;
@@ -202,9 +223,18 @@ typedef void (*directlink_channel_recv_fn)(void *user, const uint8_t *payload,
 size_t directlink_channel_poll(struct directlink_channel *ch,
                                directlink_channel_recv_fn fn, void *user);
 
-/* Send one application payload; only on an OPEN channel. */
+/* Send one v1 payload or enqueue one v2 one-shot payload on an OPEN channel. */
 enum directlink_channel_status directlink_channel_send(
     struct directlink_channel *ch, const uint8_t *payload, size_t len);
+
+/* Queue a v2 application frame. Poll owns transmission and retries. Deadlines
+ * use the sender clock in microseconds. Zero means no deadline and is forbidden
+ * for DIRECTLINK_UNTIL_DEADLINE. High priority allows selective FEC. The
+ * receiver maps timed frames conservatively using an authenticated packet
+ * reference, so the peers can have different monotonic clock origins. */
+enum directlink_channel_status directlink_channel_enqueue(
+    struct directlink_channel *ch, const uint8_t *payload, size_t len,
+    enum directlink_delivery delivery, int64_t deadline_us, bool high_priority);
 
 enum directlink_channel_state directlink_channel_state(
     const struct directlink_channel *ch);

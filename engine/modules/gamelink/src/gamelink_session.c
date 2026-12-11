@@ -500,6 +500,12 @@ static bool gamelink_v2_seen(const struct gamelink *link, uint64_t behind)
             (UINT64_C(1) << (behind % 64))) != 0;
 }
 
+static bool gamelink_v2_arrived(const struct gamelink *link, uint64_t behind)
+{
+    return gamelink_v2_seen(link, behind) &&
+           !(link->recovered_window_v2[behind / 64] & (UINT64_C(1) << (behind % 64)));
+}
+
 static uint8_t gamelink_v2_ack_ranges(
     const struct gamelink *link,
     struct gamelink_ack_range ranges[GAMELINK_V2_MAX_ACK_RANGES])
@@ -510,7 +516,7 @@ static uint8_t gamelink_v2_ack_ranges(
     uint64_t behind = 0;
     uint64_t window = link->config.replay_window;
     while (behind < window && count < GAMELINK_V2_MAX_ACK_RANGES) {
-        if (!gamelink_v2_seen(link, behind)) {
+        if (!gamelink_v2_arrived(link, behind)) {
             behind++;
             continue;
         }
@@ -518,7 +524,7 @@ static uint8_t gamelink_v2_ack_ranges(
         range->last = link->recv_highest - behind;
         do {
             behind++;
-        } while (behind < window && gamelink_v2_seen(link, behind));
+        } while (behind < window && gamelink_v2_arrived(link, behind));
         range->first = link->recv_highest - (behind - 1);
     }
     return count;
@@ -719,32 +725,37 @@ static bool gamelink_window_admits(const struct gamelink *link, uint64_t seq)
     return (link->recv_window & ((uint64_t)1 << behind)) == 0;
 }
 
+static void gamelink_shift_window(uint64_t *window, uint64_t advance, uint16_t width)
+{
+    if (advance >= width) {
+        memset(window, 0, GAMELINK_V2_REPLAY_WINDOW / 64u * sizeof *window);
+        return;
+    }
+    size_t words = (size_t)(advance / 64);
+    unsigned bits = (unsigned)(advance % 64);
+    for (size_t i = GAMELINK_V2_REPLAY_WINDOW / 64u; i-- > words;) {
+        size_t source = i - words;
+        window[i] = window[source] << bits;
+        if (bits && source > 0)
+            window[i] |= window[source - 1] >> (64 - bits);
+    }
+    memset(window, 0, words * sizeof *window);
+}
+
 static void gamelink_v2_window_accept(struct gamelink *link, uint64_t seq)
 {
-    uint64_t *window = link->recv_window_v2;
     if (!link->recv_any) {
         link->recv_any = true;
         link->recv_first = seq;
         link->recv_highest = seq;
     } else if (seq > link->recv_highest) {
         uint64_t advance = seq - link->recv_highest;
-        if (advance >= link->config.replay_window) {
-            memset(window, 0, sizeof link->recv_window_v2);
-        } else {
-            size_t words = (size_t)(advance / 64);
-            unsigned bits = (unsigned)(advance % 64);
-            for (size_t i = GAMELINK_V2_REPLAY_WINDOW / 64u; i-- > words;) {
-                size_t source = i - words;
-                window[i] = window[source] << bits;
-                if (bits && source > 0)
-                    window[i] |= window[source - 1] >> (64 - bits);
-            }
-            memset(window, 0, words * sizeof *window);
-        }
+        gamelink_shift_window(link->recv_window_v2, advance, link->config.replay_window);
+        gamelink_shift_window(link->recovered_window_v2, advance, link->config.replay_window);
         link->recv_highest = seq;
     }
     uint64_t behind = link->recv_highest - seq;
-    window[behind / 64] |= UINT64_C(1) << (behind % 64);
+    link->recv_window_v2[behind / 64] |= UINT64_C(1) << (behind % 64);
     if (seq < link->recv_first)
         link->recv_first = seq;
 }
@@ -823,6 +834,31 @@ static size_t gamelink_read_header(const struct gamelink *link,
     packet->seq = header.seq;
     packet->flags = header.flags;
     return GAMELINK_HEADER_BYTES;
+}
+
+bool gamelink_accept_reconstructed(struct gamelink *link,
+    const uint8_t *wire, size_t len, uint8_t payload[GAMELINK_MAX_PAYLOAD],
+    size_t *payload_len, bool (*validate)(const void *, const uint8_t *, size_t),
+    const void *context)
+{
+    if (!gamelink_is_v2(link))
+        return false;
+    struct gamelink_v2_header packet;
+    size_t header_len = gamelink_read_header(link, wire, len, &packet);
+    /* Parity follows its source packets, so reconstruction cannot move
+     * the native arrival frontier or set its timing anchor. */
+    if (!header_len || packet.flags || !link->recv_any ||
+        packet.seq >= link->recv_highest || !gamelink_window_admits(link, packet.seq))
+        return false;
+    if (gamelink_wire_v2_open(link->rx_key, !link->initiator, wire, len, header_len,
+            payload, GAMELINK_MAX_PAYLOAD, payload_len) != GAMELINK_WIRE_OK ||
+        !validate(context, payload, *payload_len))
+        return false;
+    uint64_t behind = link->recv_highest - packet.seq;
+    uint64_t bit = UINT64_C(1) << (behind % 64);
+    link->recv_window_v2[behind / 64] |= bit;
+    link->recovered_window_v2[behind / 64] |= bit;
+    return true;
 }
 
 static void gamelink_commit_receive(struct gamelink *link,

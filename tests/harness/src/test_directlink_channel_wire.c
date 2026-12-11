@@ -15,6 +15,7 @@
 #include "test/test_core.h"
 
 #include "gamelink/directlink_channel.h"
+#include "gamelink/gamelink_recovery.h"
 #include "test/directlink_udp.h"
 
 #include <stdio.h>
@@ -240,10 +241,176 @@ static int dcw_case_throughput(void)
     return failures;
 }
 
+static int dcw_case_fec(void);
+static int dcw_case_fec_comparison(void);
+static int dcw_case_delivery(void);
+
 int test_directlink_channel_wire(void)
 {
     int failures = 0;
     failures += dcw_case_hello();
     failures += dcw_case_throughput();
+    failures += dcw_case_fec();
+    failures += dcw_case_fec_comparison();
+    failures += dcw_case_delivery();
+    return failures;
+}
+
+/* The codec operates on opaque, equally sized sealed-packet representations. */
+static uint32_t dcw_random(uint32_t *state)
+{
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    return *state;
+}
+
+static int dcw_case_fec(void)
+{
+    int failures = 0;
+    TEST_CASE("channel recovery: GF vectors and every supported erasure") {
+        ASSERT_EQ(gamelink_gf256_mul(0x80, 2), 0x1d);
+        ASSERT_EQ(gamelink_gf256_mul(0x53, 0xca), 0x8f);
+        for (unsigned mode = 0; mode <= 2; mode++) {
+            unsigned n = gamelink_fec_sources((enum gamelink_fec_mode)mode);
+            unsigned total = gamelink_fec_total((enum gamelink_fec_mode)mode);
+            uint8_t original[10][37], work[10][37], *shards[10];
+            for (unsigned i = 0; i < total; i++) {
+                shards[i] = original[i];
+                for (unsigned b = 0; b < 37; b++)
+                    original[i][b] = (uint8_t)(i * 37u + b * 13u);
+            }
+            ASSERT(gamelink_fec_encode((enum gamelink_fec_mode)mode, shards, 37));
+            for (unsigned mask = 0; mask < (1u << total); mask++) {
+                unsigned received = 0;
+                memcpy(work, original, sizeof work);
+                for (unsigned i = 0; i < total; i++) {
+                    shards[i] = work[i];
+                    if (mask & (1u << i))
+                        received++;
+                    else
+                        memset(work[i], 0, 37);
+                }
+                bool ok = gamelink_fec_recover((enum gamelink_fec_mode)mode,
+                                                shards, (uint16_t)mask, 37);
+                ASSERT_EQ(ok, received >= n);
+                if (ok)
+                    for (unsigned i = 0; i < n; i++)
+                        ASSERT(memcmp(work[i], original[i], 37) == 0);
+            }
+        }
+    } TEST_END;
+    return failures;
+}
+
+static bool compare_codeword(enum gamelink_fec_mode mode, const uint8_t expected[][32],
+    const bool *lost, bool burst, uint32_t *parity_rng, unsigned *delivered)
+{
+    unsigned n = gamelink_fec_sources(mode);
+    unsigned total = gamelink_fec_total(mode);
+    uint8_t data[10][32], *shards[10];
+    for (unsigned i = 0; i < total; i++)
+        shards[i] = data[i];
+    for (unsigned i = 0; i < n; i++)
+        memcpy(data[i], expected[i], sizeof data[i]);
+    if (!gamelink_fec_encode(mode, shards, sizeof data[0]))
+        return false;
+    uint16_t present = 0;
+    for (unsigned i = 0; i < total; i++) {
+        bool erased = i < n ? lost[i] : (!burst && dcw_random(parity_rng) % 100u < 8u);
+        if (!erased)
+            present |= (uint16_t)(1u << i);
+        else
+            memset(data[i], 0, sizeof data[i]);
+    }
+    bool recovered = gamelink_fec_recover(mode, shards, present, sizeof data[0]);
+    for (unsigned i = 0; i < n; i++) {
+        if (recovered || (present & (1u << i))) {
+            if (memcmp(data[i], expected[i], sizeof data[i]) != 0)
+                return false;
+            (*delivered)++;
+        }
+    }
+    return true;
+}
+
+static bool compare_fec(enum gamelink_fec_mode mode, bool burst,
+                        unsigned *sources, unsigned *transmitted, unsigned *delivered)
+{
+    uint32_t random = 0x23feca11u, parity_rng = 0x23feca12u;
+    unsigned n = gamelink_fec_sources(mode);
+    unsigned total = gamelink_fec_total(mode);
+    for (unsigned group = 0; group < 2048; group++) {
+        bool lost[8];
+        uint8_t expected[8][32];
+        unsigned start = dcw_random(&random) % 7u;
+        for (unsigned i = 0; i < 8; i++) {
+            lost[i] = burst ? (i == start || i == start + 1u) :
+                              (dcw_random(&random) % 100u < 8u);
+            for (unsigned b = 0; b < 32; b++)
+                expected[i][b] = (uint8_t)dcw_random(&random);
+        }
+        for (unsigned i = 0; i < 8; i += n) {
+            if (!compare_codeword(mode, expected + i, lost + i, burst, &parity_rng, delivered))
+                return false;
+            *sources += n;
+            *transmitted += total;
+        }
+    }
+    return true;
+}
+
+static int dcw_case_fec_comparison(void)
+{
+    int failures = 0;
+    TEST_CASE("channel recovery: seeded IID and two-packet bursts") {
+        for (unsigned burst = 0; burst < 2; burst++) {
+            for (enum gamelink_fec_mode mode = GAMELINK_FEC_NONE;
+                 mode <= GAMELINK_FEC_RS_8_2; mode++) {
+                unsigned delivered = 0, sources = 0, transmitted = 0;
+                ASSERT(compare_fec(mode, burst != 0, &sources, &transmitted, &delivered));
+                if (burst && mode == GAMELINK_FEC_RS_8_2)
+                    ASSERT_EQ(delivered, sources);
+                if (burst && mode == GAMELINK_FEC_NONE)
+                    ASSERT_EQ(delivered, 2048u * 6u);
+                ASSERT_EQ(transmitted - sources, mode == GAMELINK_FEC_NONE ? 0u : sources / 4u);
+                printf("directlink_recovery: loss=%s mode=%u source=%u delivered=%u "
+                       "shard_bytes=32 transmitted_bytes=%u parity_bytes=%u\n",
+                       burst ? "burst2" : "iid8pct", (unsigned)mode, sources, delivered,
+                       transmitted * 32u, (transmitted - sources) * 32u);
+            }
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int dcw_case_delivery(void)
+{
+    int failures = 0;
+    TEST_CASE("channel recovery: loss hysteresis deadlines and logical dedup") {
+        struct gamelink_fec_policy policy = {0};
+        ASSERT_EQ(gamelink_fec_select(&policy, true, 0, 1000, 100), GAMELINK_FEC_NONE);
+        gamelink_fec_observe(&policy, true);
+        ASSERT_EQ(policy.mode, GAMELINK_FEC_XOR_4_1);
+        gamelink_fec_observe(&policy, true);
+        ASSERT_EQ(policy.mode, GAMELINK_FEC_RS_8_2);
+        ASSERT_EQ(gamelink_fec_select(&policy, false, 0, 1000, 100), GAMELINK_FEC_NONE);
+        ASSERT_EQ(gamelink_fec_select(&policy, true, 999, 1000, 100), GAMELINK_FEC_NONE);
+        ASSERT_EQ(gamelink_fec_select(&policy, true, 0, 0, 100), GAMELINK_FEC_NONE);
+        ASSERT_EQ(gamelink_fec_select(&policy, true, 0, 1000, 100), GAMELINK_FEC_RS_8_2);
+        for (unsigned i = 0; i < 200; i++)
+            gamelink_fec_observe(&policy, false);
+        ASSERT_EQ(policy.mode, GAMELINK_FEC_NONE);
+        struct gamelink_delivery_window window = {0};
+        ASSERT(gamelink_delivery_accept(&window, 100, 1, 0));
+        ASSERT(!gamelink_delivery_accept(&window, 100, 1, 0));
+        ASSERT(!gamelink_delivery_accept(&window, 101, 10, 10));
+        ASSERT(gamelink_delivery_accept(&window, 101, 10, 11));
+        ASSERT(gamelink_delivery_accept(&window, 200, 1, 0));
+        ASSERT(!gamelink_delivery_accept(&window, 100, 1, 0));
+        ASSERT(gamelink_delivery_accept(&window, 199, 1, 0));
+        ASSERT(gamelink_delivery_accept(&window, 500, 1, 0));
+        ASSERT(!gamelink_delivery_accept(&window, 200, 1, 0));
+    } TEST_END;
     return failures;
 }

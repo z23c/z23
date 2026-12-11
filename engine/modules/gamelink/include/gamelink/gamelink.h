@@ -203,6 +203,7 @@ struct gamelink {
     bool recv_any;            /* false until the first accepted datagram */
     uint64_t recv_first;      /* the first sequence accepted, for loss */
     uint64_t recv_window_v2[GAMELINK_V2_REPLAY_WINDOW / 64u];
+    uint64_t recovered_window_v2[GAMELINK_V2_REPLAY_WINDOW / 64u];
     struct gamelink_config config;
 
     /* Pacing. */

@@ -5,11 +5,16 @@
  * directlink_channel.h for the composition and its guarantees. */
 
 #include "gamelink/directlink_channel.h"
+#include "gamelink_internal.h"
 
 #include "base/cleanse.h"
+#include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "crypto/hkdf_sha3.h"
 #include "net/netbase.h"
 
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LABEL_PSK "z23/directlink/v1/psk"
@@ -22,24 +27,86 @@
 #define FRAME_ACK_INITIATOR 0x05u
 #define FRAME_ACK_RESPONDER 0x07u
 
+#define FRAME_TRACKED 0x08u
+#define FRAME_FEC 0x0au
+#define FRAME_PROBE 0x0cu
+#define FRAME_PROBE_ACK 0x0eu
+#define FRAME_RECOVERY_ACK 0x10u
+#define FRAME_RECOVERY_PING 0x12u
+
+#define CHANNEL_FEC_GROUPS 8u
+#define CHANNEL_FEC_HEADER 11u /* type, mode, index, group ID */
+#define CHANNEL_DATA_HEADER 35u /* FEC header, frame ID, deadline anchor, slack */
+#define CHANNEL_PROBE_HEADER 15u /* type, probe ID, generation, wire size */
+#define CHANNEL_MAX_ACK_DELAY_US 1000u
+
+
+struct channel_fec_group {
+    uint64_t id;
+    int64_t deadline_us;
+    enum gamelink_fec_mode mode;
+    uint16_t present, width;
+    uint8_t next;
+    uint8_t shard[10][GAMELINK_V2_UDP_CEILING + 2u];
+};
+
+struct directlink_recovery {
+    struct gamelink_recovery packet;
+    struct gamelink_pmtu pmtu;
+    struct gamelink_delivery_window delivered;
+    struct gamelink_fec_policy fec_policy;
+    struct directlink_recovery_config config;
+    struct gamelink_delivery_queue queue;
+    struct channel_fec_group tx, rx[CHANNEL_FEC_GROUPS];
+    uint64_t next_group, newest_group;
+    struct gamelink_packet_event incoming;
+    uint64_t anchor_pn, anchor_us, ack_since_us;
+    uint64_t sending_id, ack_delay_us;
+    uint8_t probe_ack[CHANNEL_PROBE_HEADER];
+    uint8_t sealed[GAMELINK_V2_UDP_CEILING];
+    size_t sealed_len;
+    unsigned large_losses;
+    bool received, have_anchor, ack_pending, probe_reply;
+    bool sending_eliciting, sending_probe, sending_pto, planned_send;
+};
+
+static uint16_t read_u16_be(const uint8_t *bytes)
+{
+    return zcl_bswap16(zcl_read_u16_le(bytes));
+}
+
+static void write_u16_be(uint8_t *bytes, uint16_t value)
+{
+    zcl_write_u16_le(bytes, zcl_bswap16(value));
+}
+
+static uint64_t channel_now_us(const struct directlink_channel *ch)
+{
+    int64_t ns = gamelink_now_ns(&ch->link);
+    return ns > 0 ? (uint64_t)ns / 1000u : 0;
+}
+
 const char *directlink_channel_status_label(enum directlink_channel_status status)
 {
-    switch (status) {
-    case DIRECTLINK_CHANNEL_OK: return "ok";
-    case DIRECTLINK_CHANNEL_ARGUMENT: return "argument";
-    case DIRECTLINK_CHANNEL_NO_PSK: return "pairing_secret_required";
-    case DIRECTLINK_CHANNEL_DERIVE: return "derive_failed";
-    case DIRECTLINK_CHANNEL_SECRET_USED: return "secret_consumed";
-    case DIRECTLINK_CHANNEL_ADDRESS: return "address_refused";
-    case DIRECTLINK_CHANNEL_PUNCH: return "punch_refused";
-    case DIRECTLINK_CHANNEL_LINK: return "link_refused";
-    case DIRECTLINK_CHANNEL_NOT_OPEN: return "not_open";
-    case DIRECTLINK_CHANNEL_TOO_LARGE: return "payload_too_large";
-    case DIRECTLINK_CHANNEL_REKEY: return "rekey_required";
-    case DIRECTLINK_CHANNEL_SEND_FAILED: return "send_failed";
-    case DIRECTLINK_CHANNEL_POLICY_REFUSED: return "policy_refused";
-    }
-    return "unknown";
+    static const char *const labels[] = {
+        [DIRECTLINK_CHANNEL_OK] = "ok",
+        [DIRECTLINK_CHANNEL_ARGUMENT] = "argument",
+        [DIRECTLINK_CHANNEL_NO_PSK] = "pairing_secret_required",
+        [DIRECTLINK_CHANNEL_DERIVE] = "derive_failed",
+        [DIRECTLINK_CHANNEL_SECRET_USED] = "secret_consumed",
+        [DIRECTLINK_CHANNEL_ADDRESS] = "address_refused",
+        [DIRECTLINK_CHANNEL_PUNCH] = "punch_refused",
+        [DIRECTLINK_CHANNEL_LINK] = "link_refused",
+        [DIRECTLINK_CHANNEL_NOT_OPEN] = "not_open",
+        [DIRECTLINK_CHANNEL_TOO_LARGE] = "payload_too_large",
+        [DIRECTLINK_CHANNEL_REKEY] = "rekey_required",
+        [DIRECTLINK_CHANNEL_SEND_FAILED] = "send_failed",
+        [DIRECTLINK_CHANNEL_POLICY_REFUSED] = "policy_refused",
+        [DIRECTLINK_CHANNEL_QUEUE_FULL] = "queue_full",
+        [DIRECTLINK_CHANNEL_EXPIRED] = "expired",
+    };
+    size_t index = (size_t)status;
+    return index < sizeof labels / sizeof labels[0] && labels[index] ? labels[index] : "unknown";
 }
 
 /* ── key derivation ──────────────────────────────────────────────────── */
@@ -177,15 +244,57 @@ static int64_t punch_now(void *ctx)
     return now_ms(ctx);
 }
 
+static size_t delivery_payload_limit(const struct directlink_recovery *r,
+                                     enum directlink_delivery delivery)
+{
+    size_t overhead = gamelink_wire_v2_overhead(GAMELINK_V2_MAX_ACK_RANGES)
+        + CHANNEL_DATA_HEADER;
+    size_t limit = r->pmtu.limit;
+    if (delivery == DIRECTLINK_RELIABLE_CONTROL && limit > r->pmtu.base)
+        limit = r->pmtu.base;
+    return limit > overhead ? limit - overhead : 0;
+}
+
+static void sync_pmtu(struct directlink_channel *ch)
+{
+    struct directlink_recovery *r = ch->recovery;
+    uint16_t previous = r->packet.mtu;
+    r->packet.mtu = r->pmtu.limit;
+    if (r->packet.mtu >= previous)
+        return;
+    for (size_t i = 0; i < GAMELINK_DELIVERY_SLOTS; i++) {
+        struct gamelink_delivery_frame *f = &r->queue.frames[i];
+        if (f->id && f->len > delivery_payload_limit(r, f->kind)) {
+            gamelink_delivery_clear(f);
+            ch->stats.dropped_mtu++;
+        }
+    }
+}
+
 /* The seam the session sees: sends go to the caller's network, receives
  * return the one datagram the channel has already vetted. */
 static int link_send(void *ctx, const uint8_t addr[4], uint16_t port,
                      const void *data, size_t len)
 {
-    const struct directlink_channel *ch = ctx;
+    struct directlink_channel *ch = ctx;
     if (!channel_policy_allows(ch))
         return -1;
-    return ch->net.send(ch->net.ctx, addr, port, data, len);
+    struct directlink_recovery *r = ch->recovery;
+    if (!r)
+        return ch->net.send(ch->net.ctx, addr, port, data, len);
+    if (!r->planned_send)
+        return -1;
+    errno = 0;
+    int result = ch->net.send(ch->net.ctx, addr, port, data, len);
+    if (result > 0 && (size_t)result == len && len <= sizeof r->sealed) {
+        memcpy(r->sealed, data, len);
+        r->sealed_len = len;
+    }
+    if (result == DIRECTLINK_CHANNEL_NET_EMSGSIZE || (result < 0 && errno == EMSGSIZE)) {
+        gamelink_pmtu_emsgsize(&r->pmtu, (uint16_t)len, channel_now_us(ch));
+        sync_pmtu(ch);
+    }
+    return result;
 }
 
 static int link_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
@@ -204,9 +313,272 @@ static int link_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
 
 /* ── frames ──────────────────────────────────────────────────────────── */
 
+static void recovery_sent(void *user, const struct gamelink_packet_event *event)
+{
+    struct directlink_recovery *r = ((struct directlink_channel *)user)->recovery;
+    uint64_t now = event->monotonic_ns > 0 ? (uint64_t)event->monotonic_ns / 1000u : 0;
+    gamelink_recovery_sent(&r->packet, event->packet_number, now,
+        (uint16_t)event->wire_bytes, r->sending_eliciting, r->sending_probe, r->sending_id);
+    if (event->ack_count)
+        r->ack_pending = false;
+    if (r->sending_pto)
+        gamelink_recovery_pto_sent(&r->packet);
+}
+
+static void recovery_received(void *user, const struct gamelink_packet_event *event)
+{
+    struct directlink_recovery *r = ((struct directlink_channel *)user)->recovery;
+    r->incoming = *event;
+    r->received = true;
+}
+
+static size_t recovery_overhead(const struct directlink_channel *ch)
+{
+    return GAMELINK_V2_UDP_CEILING - gamelink_max_payload(&ch->link);
+}
+
+static bool recovery_send(struct directlink_channel *ch, const uint8_t *frame,
+    size_t len, bool eliciting, bool pmtu, bool pto, uint64_t id, uint64_t *pn)
+{
+    struct directlink_recovery *r = ch->recovery;
+    size_t wire = len + recovery_overhead(ch);
+    if (wire > (pmtu ? r->pmtu.ceiling : r->pmtu.limit) ||
+        !gamelink_recovery_can_send(&r->packet, ch->link.send_seq, channel_now_us(ch),
+                                   (uint16_t)wire, eliciting, pto))
+        return false;
+    r->sending_eliciting = eliciting;
+    r->sending_probe = pmtu;
+    r->sending_pto = pto;
+    r->sending_id = id;
+    r->planned_send = true;
+    enum gamelink_status status = gamelink_send(&ch->link, frame, len, pn);
+    r->planned_send = false;
+    return status == GAMELINK_OK;
+}
+
+static void recovery_schedule_ack(struct directlink_channel *ch)
+{
+    struct directlink_recovery *r = ch->recovery;
+    if (!r->ack_pending)
+        r->ack_since_us = channel_now_us(ch);
+    r->ack_pending = true;
+}
+
+
+
+static void recovery_acked(void *user, const struct gamelink_sent_packet *packet)
+{
+    struct directlink_channel *ch = user;
+    struct directlink_recovery *r = ch->recovery;
+    if (packet->pmtu_probe)
+        return;
+    if (packet->wire_bytes <= r->pmtu.base && r->large_losses >= 3u) {
+        gamelink_pmtu_blackhole(&r->pmtu, channel_now_us(ch));
+        sync_pmtu(ch);
+        r->large_losses = 0;
+    } else if (packet->wire_bytes > r->pmtu.base) {
+        r->large_losses = 0;
+    }
+    if (packet->frame_id > 0) {
+        if (packet->state == GAMELINK_SENT_PENDING)
+            gamelink_fec_observe(&r->fec_policy, false);
+        struct gamelink_delivery_frame *frame = gamelink_delivery_find(&r->queue, packet->frame_id);
+        if (frame)
+            gamelink_delivery_clear(frame);
+    }
+}
+
+static void recovery_lost(void *user, const struct gamelink_sent_packet *packet)
+{
+    struct directlink_channel *ch = user;
+    struct directlink_recovery *r = ch->recovery;
+    if (packet->pmtu_probe)
+        return;
+    if (packet->wire_bytes > r->pmtu.base && r->large_losses < 3u)
+        r->large_losses++;
+    if (packet->frame_id > 0) {
+        ch->stats.original_losses++;
+        gamelink_fec_observe(&r->fec_policy, true);
+        struct gamelink_delivery_frame *frame = gamelink_delivery_find(&r->queue, packet->frame_id);
+        if (frame && frame->last_packet == packet->number)
+            frame->waiting = false;
+    }
+}
+
+static void put_fec_header(uint8_t *frame, uint8_t type, uint64_t group,
+    enum gamelink_fec_mode mode, unsigned index)
+{
+    frame[0] = type;
+    frame[1] = (uint8_t)mode;
+    frame[2] = (uint8_t)index;
+    zcl_write_u64_be(frame + 3, group);
+}
+
+static uint8_t **fec_shards(struct channel_fec_group *g, uint8_t *shards[10])
+{
+    for (size_t i = 0; i < 10; i++)
+        shards[i] = g->shard[i];
+    return shards;
+}
+
+static struct channel_fec_group *receive_group(struct directlink_recovery *r,
+    uint64_t id, enum gamelink_fec_mode mode)
+{
+    if (id == 0 || mode == GAMELINK_FEC_NONE || gamelink_fec_sources(mode) == 0 ||
+        (id <= r->newest_group && r->newest_group - id >= CHANNEL_FEC_GROUPS))
+        return NULL;
+    struct channel_fec_group *g = &r->rx[id % CHANNEL_FEC_GROUPS];
+    if (g->id != id) {
+        *g = (struct channel_fec_group){.id = id, .mode = mode};
+        if (id > r->newest_group)
+            r->newest_group = id;
+    }
+    return g->mode == mode ? g : NULL;
+}
+
+static void deliver_tracked(struct directlink_channel *ch, const uint8_t *frame,
+                             size_t len, bool recovered)
+{
+    struct directlink_recovery *r = ch->recovery;
+    uint64_t now = channel_now_us(ch);
+    uint64_t id = zcl_read_u64_be(frame + 11);
+    uint64_t anchor = zcl_read_u64_be(frame + 19);
+    uint64_t slack = zcl_read_u64_be(frame + 27);
+    uint64_t deadline = 0;
+    if (slack) {
+        const struct gamelink_sent_packet *p = gamelink_recovery_find(&r->packet, anchor);
+        if (!p || slack > (uint64_t)INT64_MAX - p->sent_us || p->sent_us + slack <= now) {
+            ch->stats.expired++;
+            return;
+        }
+        deadline = p->sent_us + slack;
+    }
+    if (id == 0 || !gamelink_delivery_accept(&r->delivered, id, (int64_t)now, (int64_t)deadline))
+        return;
+    ch->stats.delivered++;
+    if (recovered)
+        ch->stats.fec_recovered++;
+    if (ch->deliver)
+        ch->deliver(ch->deliver_user, frame + CHANNEL_DATA_HEADER, len - CHANNEL_DATA_HEADER);
+}
+
+struct reconstructed_frame {
+    uint64_t group;
+    enum gamelink_fec_mode mode;
+    unsigned index;
+};
+
+static bool matches_source(const void *context, const uint8_t *frame, size_t len)
+{
+    const struct reconstructed_frame *ctx = context;
+    return len >= CHANNEL_DATA_HEADER && frame[0] == FRAME_TRACKED &&
+           frame[1] == (uint8_t)ctx->mode && frame[2] == ctx->index &&
+           zcl_read_u64_be(frame + 3) == ctx->group;
+}
+
+static void recover_group(struct directlink_channel *ch, struct channel_fec_group *g)
+{
+    unsigned count = gamelink_fec_sources(g->mode);
+    unsigned mask = (1u << count) - 1u;
+    if ((g->present & mask) == mask || (g->present & ~mask) == 0)
+        return;
+    uint8_t *shards[10];
+    if (!gamelink_fec_recover(g->mode, fec_shards(g, shards), g->present, g->width))
+        return;
+    for (unsigned i = 0; i < count; i++) {
+        if (g->present & (1u << i))
+            continue;
+        size_t len = read_u16_be(shards[i]);
+        if (len < gamelink_wire_v2_overhead(0) || len + 2u > g->width)
+            continue;
+        struct reconstructed_frame ctx = {
+            .group = g->id, .mode = g->mode, .index = i,
+        };
+        uint8_t payload[GAMELINK_MAX_PAYLOAD];
+        size_t payload_len;
+        if (gamelink_accept_reconstructed(&ch->link, shards[i] + 2, len,
+                payload, &payload_len, matches_source, &ctx)) {
+            g->present |= (uint16_t)(1u << i);
+            deliver_tracked(ch, payload, payload_len, true);
+            if (!ch->recovery)
+                return;
+        }
+    }
+}
+
+static bool receive_shard(struct channel_fec_group *g, unsigned index, bool parity,
+                          const uint8_t *bytes, size_t len)
+{
+    size_t width = len + (parity ? 0u : 2u);
+    unsigned count = gamelink_fec_sources(g->mode);
+    bool have_parity = (g->present >> count) != 0;
+    if (width < 2u || width > sizeof g->shard[0] || (g->present & (1u << index)) ||
+        (parity && g->width > width) || (have_parity && width > g->width))
+        return false;
+    if (width > g->width)
+        g->width = (uint16_t)width;
+    uint8_t *shard = g->shard[index];
+    memset(shard, 0, sizeof g->shard[index]);
+    if (!parity) {
+        write_u16_be(shard, (uint16_t)len);
+        shard += 2;
+    }
+    memcpy(shard, bytes, len);
+    g->present |= (uint16_t)(1u << index);
+    return true;
+}
+
+static void receive_fec(struct directlink_channel *ch, const uint8_t *frame, size_t len)
+{
+    if (len < CHANNEL_FEC_HEADER)
+        return;
+    struct directlink_recovery *r = ch->recovery;
+    enum gamelink_fec_mode mode = (enum gamelink_fec_mode)frame[1];
+    unsigned index = frame[2];
+    unsigned count = gamelink_fec_sources(mode);
+    bool parity = frame[0] == FRAME_FEC;
+    if (parity ? index < count || index >= gamelink_fec_total(mode) : index >= count)
+        return;
+    struct channel_fec_group *g = receive_group(r, zcl_read_u64_be(frame + 3), mode);
+    const uint8_t *bytes = parity ? frame + CHANNEL_FEC_HEADER : ch->pending;
+    size_t shard_len = parity ? len - CHANNEL_FEC_HEADER : r->incoming.wire_bytes;
+    if (g && receive_shard(g, index, parity, bytes, shard_len))
+        recover_group(ch, g);
+}
+
+static void on_recovery_frame(struct directlink_channel *ch, const uint8_t *frame, size_t len)
+{
+    struct directlink_recovery *r = ch->recovery;
+    if (frame[0] == FRAME_RECOVERY_ACK && len == 3u) {
+        r->ack_delay_us = read_u16_be(frame + 1);
+        return;
+    }
+    recovery_schedule_ack(ch);
+    if (frame[0] == FRAME_TRACKED && len >= CHANNEL_DATA_HEADER) {
+        if (frame[1] != GAMELINK_FEC_NONE)
+            receive_fec(ch, frame, len);
+        if (ch->recovery)
+            deliver_tracked(ch, frame, len, false);
+    } else if (frame[0] == FRAME_FEC) {
+        receive_fec(ch, frame, len);
+    } else if (frame[0] == FRAME_PROBE && len >= CHANNEL_PROBE_HEADER &&
+               read_u16_be(frame + 13) == r->incoming.wire_bytes) {
+        memcpy(r->probe_ack, frame, sizeof r->probe_ack);
+        r->probe_ack[0] = FRAME_PROBE_ACK;
+        r->probe_reply = true;
+    } else if (frame[0] == FRAME_PROBE_ACK && len == CHANNEL_PROBE_HEADER) {
+        if (gamelink_pmtu_confirm(&r->pmtu, zcl_read_u32_be(frame + 9),
+                zcl_read_u64_be(frame + 1), read_u16_be(frame + 13), channel_now_us(ch)))
+            sync_pmtu(ch);
+    }
+}
+
 static void send_frame(struct directlink_channel *ch, uint8_t frame)
 {
-    if (gamelink_send(&ch->link, &frame, 1, NULL) == GAMELINK_OK)
+    bool sent = ch->recovery
+        ? recovery_send(ch, &frame, 1, frame <= FRAME_CONFIRM_RESPONDER, false, false, 0, NULL)
+        : gamelink_send(&ch->link, &frame, 1, NULL) == GAMELINK_OK;
+    if (sent)
         ch->stats.confirms_sent++;
 }
 
@@ -247,6 +619,8 @@ static void on_frame(void *user, uint64_t seq, const uint8_t *payload,
         return;
     if (len == 1 && (payload[0] & 1u)) {
         on_confirm(ch, payload[0]);
+    } else if (ch->recovery && ch->state == DIRECTLINK_CHANNEL_OPEN) {
+        on_recovery_frame(ch, payload, len);
     } else if (payload[0] == FRAME_DATA && ch->state == DIRECTLINK_CHANNEL_OPEN) {
         ch->stats.delivered++;
         if (ch->deliver)
@@ -267,6 +641,11 @@ static void retire(struct directlink_channel *ch,
         gamelink_close(&ch->link);
     memory_cleanse(ch->material, sizeof ch->material);
     memory_cleanse(ch->punch.cfg.key, sizeof ch->punch.cfg.key);
+    if (ch->recovery) {
+        memory_cleanse(ch->recovery, sizeof *ch->recovery);
+        free(ch->recovery);
+        ch->recovery = NULL;
+    }
     ch->state = state;
 }
 
@@ -331,9 +710,17 @@ static enum directlink_channel_status begin_confirm(
     if (!addr_v4(working, ip) || working->port == 0)
         return DIRECTLINK_CHANNEL_ARGUMENT;
     struct gamelink_ops seam = {.send = link_send, .recv = link_recv, .ctx = ch};
-    enum gamelink_status opened = gamelink_open_ops(
+    struct gamelink_config config = {0};
+    if (ch->recovery) {
+        config.profile = GAMELINK_PROFILE_SHAKE256_V2;
+        config.key_epoch = ch->recovery->config.key_epoch;
+        config.on_sent = recovery_sent;
+        config.on_received = recovery_received;
+        config.user = ch;
+    }
+    enum gamelink_status opened = gamelink_open_ops_config(
         &ch->link, ch->material, sizeof ch->material, ch->initiator, ip,
-        working->port, &seam, ch->clock);
+        working->port, &seam, ch->clock, ch->recovery ? &config : NULL);
     memory_cleanse(ch->material, sizeof ch->material);
     if (opened != GAMELINK_OK)
         return DIRECTLINK_CHANNEL_LINK;
@@ -377,8 +764,22 @@ static enum directlink_channel_status prepare(
         return DIRECTLINK_CHANNEL_POLICY_REFUSED;
     enum directlink_channel_status status =
         directlink_channel_derive(&cfg->secrets, keys);
-    if (status == DIRECTLINK_CHANNEL_OK)
-        init_common(ch, cfg, keys);
+    if (status != DIRECTLINK_CHANNEL_OK)
+        return status;
+    if (cfg->recovery.enabled) {
+        if (!cfg->recovery.key_epoch || cfg->recovery.max_fec < GAMELINK_FEC_NONE ||
+            cfg->recovery.max_fec > GAMELINK_FEC_RS_8_2)
+            return DIRECTLINK_CHANNEL_ARGUMENT;
+        ch->recovery = zcl_calloc(1, sizeof *ch->recovery, "directlink recovery state");
+        if (!ch->recovery) {
+            return DIRECTLINK_CHANNEL_LINK;
+        }
+        ch->recovery->config = cfg->recovery;
+        gamelink_pmtu_init(&ch->recovery->pmtu, 1, GAMELINK_V2_UDP_CEILING);
+        gamelink_recovery_init(&ch->recovery->packet, 1, ch->recovery->pmtu.base,
+            CHANNEL_MAX_ACK_DELAY_US, cfg->recovery.pacing_cap_bytes_per_s);
+    }
+    init_common(ch, cfg, keys);
     return status;
 }
 
@@ -475,6 +876,158 @@ enum directlink_channel_status directlink_channel_open(
 
 /* ── poll ────────────────────────────────────────────────────────────── */
 
+
+
+static void parity_tick(struct directlink_channel *ch, uint64_t now)
+{
+    struct directlink_recovery *r = ch->recovery;
+    struct channel_fec_group *g = &r->tx;
+    if (!g->id)
+        return;
+    unsigned count = gamelink_fec_sources(g->mode);
+    int64_t rtt = (int64_t)r->packet.rtt.smoothed_rtt;
+    if (!gamelink_delivery_eligible((int64_t)now, g->deadline_us, rtt)) {
+        g->id = 0;
+        return;
+    }
+    if (g->next < count)
+        return;
+    size_t len = CHANNEL_FEC_HEADER + g->width;
+    if (len + recovery_overhead(ch) > r->pmtu.limit) {
+        g->id = 0;
+        return;
+    }
+    uint8_t frame[GAMELINK_MAX_PAYLOAD];
+    put_fec_header(frame, FRAME_FEC, g->id, g->mode, g->next);
+    memcpy(frame + CHANNEL_FEC_HEADER, g->shard[g->next], g->width);
+    if (recovery_send(ch, frame, len, true, false, false, 0, NULL)) {
+        ch->stats.fec_wire_bytes += r->sealed_len;
+        if (++g->next == gamelink_fec_total(g->mode))
+            g->id = 0;
+    }
+}
+
+static enum gamelink_fec_mode source_fec_mode(const struct directlink_channel *ch,
+    const struct gamelink_delivery_frame *f, uint64_t now, size_t wire, bool pto)
+{
+    const struct directlink_recovery *r = ch->recovery;
+    /* Parity contains a length prefix and a complete source UDP payload.
+     * Reserve the largest possible v2 ACK block on the parity packet. */
+    size_t parity_overhead = CHANNEL_FEC_HEADER + 2u +
+        gamelink_wire_v2_overhead(GAMELINK_V2_MAX_ACK_RANGES);
+    if (pto || f->waiting || f->last_packet != UINT64_MAX ||
+        wire + parity_overhead > r->pmtu.limit)
+        return GAMELINK_FEC_NONE;
+    enum gamelink_fec_mode mode = gamelink_fec_select(&r->fec_policy,
+        f->high_priority, (int64_t)now, f->deadline_us, (int64_t)r->packet.rtt.smoothed_rtt);
+    return mode > r->config.max_fec ? r->config.max_fec : mode;
+}
+
+static void fec_source_sent(struct channel_fec_group *g, int64_t deadline_us,
+                            const uint8_t *wire, size_t len)
+{
+    uint8_t *shard = g->shard[g->next++];
+    memset(shard, 0, sizeof g->shard[0]);
+    write_u16_be(shard, (uint16_t)len);
+    memcpy(shard + 2, wire, len);
+    if (len + 2u > g->width)
+        g->width = (uint16_t)(len + 2u);
+    if (deadline_us < g->deadline_us)
+        g->deadline_us = deadline_us;
+    if (g->next == gamelink_fec_sources(g->mode)) {
+        uint8_t *shards[10];
+        if (!gamelink_fec_encode(g->mode, fec_shards(g, shards), g->width))
+            g->id = 0;
+    }
+}
+
+static bool send_delivery(struct directlink_channel *ch, struct gamelink_delivery_frame *f,
+                           uint64_t now, bool pto)
+{
+    struct directlink_recovery *r = ch->recovery;
+    struct channel_fec_group *g = &r->tx;
+    if (gamelink_delivery_expired(f, channel_now_us(ch))) {
+        gamelink_delivery_clear(f);
+        ch->stats.expired++;
+        return false;
+    }
+    size_t len = f->len + CHANNEL_DATA_HEADER;
+    enum gamelink_fec_mode mode = source_fec_mode(ch, f, now, len + recovery_overhead(ch), pto);
+    if (g->id && (g->next >= gamelink_fec_sources(g->mode) || mode != g->mode))
+        mode = GAMELINK_FEC_NONE;
+    if (mode != GAMELINK_FEC_NONE && !g->id) {
+        g->id = ++r->next_group;
+        g->mode = mode;
+        g->width = 0;
+        g->next = 0;
+        g->deadline_us = f->deadline_us;
+    }
+    uint8_t frame[GAMELINK_MAX_PAYLOAD];
+    put_fec_header(frame, FRAME_TRACKED, mode ? g->id : 0, mode, mode ? g->next : 0);
+    zcl_write_u64_be(frame + 11, f->id);
+    zcl_write_u64_be(frame + 19, f->deadline_us ? r->anchor_pn : 0);
+    zcl_write_u64_be(frame + 27, f->deadline_us ? (uint64_t)f->deadline_us - r->anchor_us : 0);
+    memcpy(frame + CHANNEL_DATA_HEADER, f->payload, f->len);
+    uint64_t pn;
+    if (!recovery_send(ch, frame, len, true, false, pto, f->id, &pn))
+        return false;
+    if (mode)
+        fec_source_sent(g, f->deadline_us, r->sealed, r->sealed_len);
+    if (f->kind == DIRECTLINK_ONE_SHOT)
+        gamelink_delivery_clear(f);
+    else {
+        f->waiting = true;
+        f->last_packet = pn;
+    }
+    return true;
+}
+
+static void recovery_tick(struct directlink_channel *ch)
+{
+    struct directlink_recovery *r = ch->recovery;
+    uint64_t now = channel_now_us(ch);
+    gamelink_recovery_detect(&r->packet, now, recovery_lost, ch);
+    bool pto = gamelink_recovery_pto_due(&r->packet, now);
+    if (r->probe_reply && recovery_send(ch, r->probe_ack, sizeof r->probe_ack,
+                                      false, false, false, 0, NULL))
+        r->probe_reply = false;
+    if (r->ack_pending && now - r->ack_since_us >= CHANNEL_MAX_ACK_DELAY_US) {
+        uint8_t ack[3] = {FRAME_RECOVERY_ACK};
+        /* Delay refers to the largest packet in the encoded ACK ranges. */
+        uint64_t delay = now - r->anchor_us;
+        write_u16_be(ack + 1, (uint16_t)(delay < UINT16_MAX ? delay : UINT16_MAX));
+        (void)recovery_send(ch, ack, sizeof ack, false, false, false, 0, NULL);
+    }
+    if (!pto) {
+        uint16_t size = gamelink_pmtu_next(&r->pmtu, now);
+        sync_pmtu(ch);
+        size_t overhead = recovery_overhead(ch);
+        if (size >= overhead + CHANNEL_PROBE_HEADER) {
+            uint8_t probe[GAMELINK_MAX_PAYLOAD] = {FRAME_PROBE};
+            zcl_write_u64_be(probe + 1, r->pmtu.probe_id);
+            zcl_write_u32_be(probe + 9, r->pmtu.generation);
+            write_u16_be(probe + 13, size);
+            if (recovery_send(ch, probe, size - overhead, true, true, false, 0, NULL))
+                gamelink_pmtu_sent(&r->pmtu, now);
+        }
+        parity_tick(ch, now);
+    }
+    for (unsigned i = 0; i < GAMELINK_PACING_BURST; i++) {
+        size_t overhead = CHANNEL_DATA_HEADER + recovery_overhead(ch);
+        size_t capacity = overhead < r->pmtu.limit ? r->pmtu.limit - overhead : 0;
+        struct gamelink_delivery_frame *f = gamelink_delivery_next(
+            &r->queue, now, capacity, pto, r->have_anchor, &ch->stats.expired);
+        if (!f || ch->link.send_seq >= DIRECTLINK_CHANNEL_REKEY_DATAGRAMS ||
+            !send_delivery(ch, f, now, pto))
+            break;
+        pto = false;
+    }
+    if (pto) {
+        const uint8_t ping = FRAME_RECOVERY_PING;
+        (void)recovery_send(ch, &ping, 1, true, false, true, 0, NULL);
+    }
+}
+
 static void settle_punch(struct directlink_channel *ch)
 {
     if (ch->state != DIRECTLINK_CHANNEL_PUNCHING)
@@ -518,7 +1071,13 @@ static void keepalive(struct directlink_channel *ch, int64_t now)
         return;
     }
     if (now >= ch->next_keepalive_ms) {
-        (void)gamelink_ping(&ch->link);
+        if (!ch->recovery) {
+            (void)gamelink_ping(&ch->link);
+        } else {
+            const uint8_t ping = FRAME_RECOVERY_PING;
+            if (!recovery_send(ch, &ping, 1, true, false, false, 0, NULL))
+                return;
+        }
         ch->next_keepalive_ms = now + ch->keepalive_ms;
     }
 }
@@ -553,7 +1112,23 @@ static void dispatch(struct directlink_channel *ch,
     memcpy(ch->pending, bytes, len);
     ch->pending_len = len;
     ch->pending_from = *from;
+    if (ch->recovery) {
+        ch->recovery->received = false;
+        /* Only the recovery ACK frame reports its receive-to-send delay. */
+        ch->recovery->ack_delay_us = GAMELINK_ACK_DELAY_UNKNOWN;
+    }
     (void)gamelink_poll(&ch->link, on_frame, ch);
+    struct directlink_recovery *r = ch->recovery;
+    if (r && r->received) {
+        uint64_t now = (uint64_t)(r->incoming.monotonic_ns > 0 ? r->incoming.monotonic_ns : 0) / 1000u;
+        if (!r->have_anchor || r->incoming.packet_number > r->anchor_pn) {
+            r->have_anchor = true;
+            r->anchor_pn = r->incoming.packet_number;
+            r->anchor_us = now;
+        }
+        gamelink_recovery_ack(&r->packet, r->incoming.ack_ranges, r->incoming.ack_count,
+            now, r->ack_delay_us, recovery_acked, recovery_lost, ch);
+    }
     ch->pending_len = 0;
 }
 
@@ -608,6 +1183,11 @@ size_t directlink_channel_poll(struct directlink_channel *ch,
         int64_t now = now_ms(ch);
         settle_confirm(ch, now);
         keepalive(ch, now);
+        if (ch->recovery && ch->state == DIRECTLINK_CHANNEL_OPEN) {
+            recovery_tick(ch);
+            ch->stats.smoothed_rtt_us = ch->recovery->packet.rtt.smoothed_rtt;
+            ch->stats.congestion_window_bytes = ch->recovery->packet.cwnd;
+        }
     }
     ch->deliver = NULL;
     ch->deliver_user = NULL;
@@ -615,6 +1195,37 @@ size_t directlink_channel_poll(struct directlink_channel *ch,
 }
 
 /* ── send, state, close ──────────────────────────────────────────────── */
+
+static bool delivery_options_valid(enum directlink_delivery delivery, int64_t deadline_us)
+{
+    return delivery >= DIRECTLINK_ONE_SHOT && delivery <= DIRECTLINK_RELIABLE_CONTROL &&
+           deadline_us >= 0 && (delivery != DIRECTLINK_UNTIL_DEADLINE || deadline_us > 0);
+}
+
+enum directlink_channel_status directlink_channel_enqueue(
+    struct directlink_channel *ch, const uint8_t *payload, size_t len,
+    enum directlink_delivery delivery, int64_t deadline_us, bool high_priority)
+{
+    if (!ch || (!payload && len) || !delivery_options_valid(delivery, deadline_us))
+        return DIRECTLINK_CHANNEL_ARGUMENT;
+    if (!channel_policy_allows(ch)) {
+        directlink_channel_revoke(ch);
+        return DIRECTLINK_CHANNEL_POLICY_REFUSED;
+    }
+    if (!ch->recovery || ch->state != DIRECTLINK_CHANNEL_OPEN)
+        return DIRECTLINK_CHANNEL_NOT_OPEN;
+    struct directlink_recovery *r = ch->recovery;
+    if (ch->link.send_seq >= DIRECTLINK_CHANNEL_REKEY_DATAGRAMS || r->queue.next_id == UINT64_MAX)
+        return DIRECTLINK_CHANNEL_REKEY;
+    if (len > delivery_payload_limit(r, delivery))
+        return DIRECTLINK_CHANNEL_TOO_LARGE;
+    if (deadline_us && (uint64_t)deadline_us <= channel_now_us(ch)) {
+        ch->stats.expired++;
+        return DIRECTLINK_CHANNEL_EXPIRED;
+    }
+    return gamelink_delivery_push(&r->queue, payload, len, delivery, deadline_us, high_priority)
+        ? DIRECTLINK_CHANNEL_OK : DIRECTLINK_CHANNEL_QUEUE_FULL;
+}
 
 enum directlink_channel_status directlink_channel_send(
     struct directlink_channel *ch, const uint8_t *payload, size_t len)
@@ -627,6 +1238,8 @@ enum directlink_channel_status directlink_channel_send(
     }
     if (ch->state != DIRECTLINK_CHANNEL_OPEN)
         return DIRECTLINK_CHANNEL_NOT_OPEN;
+    if (ch->recovery)
+        return directlink_channel_enqueue(ch, payload, len, DIRECTLINK_ONE_SHOT, 0, false);
     if (len > DIRECTLINK_CHANNEL_MAX_PAYLOAD)
         return DIRECTLINK_CHANNEL_TOO_LARGE;
     if (ch->link.send_seq >= DIRECTLINK_CHANNEL_REKEY_DATAGRAMS)

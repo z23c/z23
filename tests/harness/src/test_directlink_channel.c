@@ -8,6 +8,7 @@
 #include "test/test_core.h"
 
 #include "gamelink/directlink_channel.h"
+#include "../../../engine/modules/gamelink/src/gamelink_internal.h"
 #include "net/netbase.h"
 #include "test/directlink_simnet.h"
 
@@ -30,6 +31,21 @@ enum tap_mode { TAP_PASS = 0, TAP_FORGE_FROM_THIRD, TAP_REPLAY, TAP_HOLD };
 
 #define HELD_MAX 8u
 
+#define RECOVERY_PIPE_SLOTS 32u
+
+struct recovery_datagram {
+    int64_t arrival_ms;
+    size_t len;
+    uint8_t bytes[GAMELINK_V2_UDP_CEILING];
+};
+
+struct recovery_pipe {
+    struct recovery_datagram queue[RECOVERY_PIPE_SLOTS];
+    unsigned head, count;
+    struct recovery_pipe *peer;
+    struct directlink_addr remote;
+};
+
 struct tap {
     struct simnet_end end;
     enum tap_mode mode;
@@ -39,12 +55,53 @@ struct tap {
     uint8_t held_ip[HELD_MAX][4];
     uint16_t held_port[HELD_MAX];
     size_t held_n;
+    unsigned drop_application;
+    uint16_t min_wire, max_wire;
+    struct recovery_pipe *pipe;
 };
+
+static bool pipe_send(struct recovery_pipe *peer, int64_t arrival_ms,
+                      const void *data, size_t len)
+{
+    if (peer->count == RECOVERY_PIPE_SLOTS || len > GAMELINK_V2_UDP_CEILING)
+        return false;
+    struct recovery_datagram *d = &peer->queue[(peer->head + peer->count++) % RECOVERY_PIPE_SLOTS];
+    d->arrival_ms = arrival_ms;
+    d->len = len;
+    memcpy(d->bytes, data, len);
+    return true;
+}
+
+static bool pipe_acks_packet(const struct recovery_pipe *pipe, uint64_t pn)
+{
+    for (unsigned i = 0; i < pipe->count; i++) {
+        const struct recovery_datagram *d = &pipe->queue[(pipe->head + i) % RECOVERY_PIPE_SLOTS];
+        struct gamelink_v2_header header;
+        if (!gamelink_wire_v2_parse_header(d->bytes, d->len, &header))
+            continue;
+        for (unsigned j = 0; j < header.ack_count; j++)
+            if (header.ack_ranges[j].first <= pn && pn <= header.ack_ranges[j].last)
+                return true;
+    }
+    return false;
+}
 
 static int tap_send(void *ctx, const uint8_t addr[4], uint16_t port,
                     const void *data, size_t len)
 {
     struct tap *t = ctx;
+    if (t->max_wire && len > t->max_wire)
+        return DIRECTLINK_CHANNEL_NET_EMSGSIZE;
+    if (len < t->min_wire)
+        return -1;
+    if (t->drop_application && len > 150u && len < 400u) {
+        t->drop_application--;
+        memcpy(t->held[0], data, len);
+        t->held_len[0] = len;
+        return (int)len;
+    }
+    if (t->pipe)
+        return pipe_send(t->pipe->peer, t->end.net->now_ms + 20, data, len) ? (int)len : -1;
     if (t->mode == TAP_HOLD && t->held_n < HELD_MAX && len <= NS_PKT) {
         memcpy(t->held[t->held_n], data, len);
         memcpy(t->held_ip[t->held_n], addr, 4);
@@ -66,6 +123,18 @@ static int tap_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
                     uint16_t *port)
 {
     struct tap *t = ctx;
+    if (t->pipe) {
+        struct recovery_pipe *pipe = t->pipe;
+        struct recovery_datagram *d = &pipe->queue[pipe->head];
+        if (!pipe->count || t->end.net->now_ms < d->arrival_ms || d->len > cap)
+            return 0;
+        memcpy(data, d->bytes, d->len);
+        memcpy(addr, pipe->remote.ip, 4);
+        *port = pipe->remote.port;
+        pipe->head = (pipe->head + 1u) % RECOVERY_PIPE_SLOTS;
+        pipe->count--;
+        return (int)d->len;
+    }
     return simnet_recv(&t->end, data, cap, addr, port);
 }
 
@@ -856,6 +925,367 @@ static int dlc_case_onion_only_and_consent(void)
     return failures;
 }
 
+/* Slice 3 deterministic tests. */
+
+static bool open_recovery_world(struct world *w, struct recovery_pipe pipe[2],
+                                uint8_t psk, enum gamelink_fec_mode fec)
+{
+    world_init(w, 50, NS_NAT_NONE, NS_NAT_NONE);
+    memset(pipe, 0, 2 * sizeof *pipe);
+    for (int i = 0; i < 2; i++) {
+        pipe[i].peer = &pipe[1 - i];
+        pipe[i].remote = w->host[1 - i];
+        w->tap[i].pipe = &pipe[i];
+        struct directlink_channel_config cfg = make_cfg(w, i, DIRECTLINK_SCOPE_INTRA_FLEET, psk);
+        cfg.recovery = (struct directlink_recovery_config){
+            .enabled = true, .key_epoch = 1, .max_fec = fec,
+        };
+        if (directlink_channel_open_at(&w->ch[i], &cfg, &w->host[1 - i]) != DIRECTLINK_CHANNEL_OK)
+            return false;
+    }
+    run_until_settled(w);
+    run_for(w, 200);
+    return both_open(w);
+}
+
+static int dlc_case_recovery_rtt(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: RFC 9002 erratum 7539 and ACK delay bounds") {
+        struct gamelink_rtt rtt = {.max_ack_delay = 50};
+        gamelink_rtt_sample(&rtt, 200, 100);
+        ASSERT_EQ(rtt.min_rtt, 200u);
+        ASSERT_EQ(rtt.smoothed_rtt, 200u);
+        ASSERT_EQ(rtt.rttvar, 100u);
+        gamelink_rtt_sample(&rtt, 280, 0);
+        ASSERT_EQ(rtt.latest_rtt, 280u);
+        ASSERT_EQ(rtt.rttvar, 95u);
+        ASSERT_EQ(rtt.smoothed_rtt, 210u);
+        gamelink_rtt_sample(&rtt, 300, 100);
+        ASSERT_EQ(rtt.smoothed_rtt, 215u);
+        ASSERT_EQ(rtt.rttvar, 81u);
+        gamelink_rtt_sample(&rtt, 210, 50);
+        ASSERT_EQ(rtt.smoothed_rtt, 214u);
+        gamelink_rtt_sample(&rtt, 150, 50);
+        ASSERT_EQ(rtt.min_rtt, 150u);
+        ASSERT_EQ(rtt.smoothed_rtt, 206u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_loss(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: ACK thresholds, PTO backoff and NewReno epochs") {
+        struct gamelink_recovery r;
+        gamelink_recovery_init(&r, 3, 1200, 100, 0);
+        gamelink_recovery_sent(&r, 0, 0, 1000, true, false, 1);
+        ASSERT(!gamelink_recovery_pto_due(&r, 999099));
+        ASSERT(gamelink_recovery_pto_due(&r, 999100));
+        gamelink_recovery_detect(&r, 999100, NULL, NULL);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_PENDING);
+        gamelink_recovery_pto_sent(&r);
+        ASSERT_EQ(gamelink_recovery_pto(&r), 1998200u);
+
+        for (uint64_t pn = 1; pn <= 3; pn++)
+            gamelink_recovery_sent(&r, pn, pn * 100, 1000, true, false, pn + 1);
+        struct gamelink_ack_range a = {3, 3};
+        gamelink_recovery_ack(&r, &a, 1, 500, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.pto_count, 0u);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.sent[1].state, GAMELINK_SENT_PENDING);
+        ASSERT_EQ(r.loss_time_us, 1100u);
+        ASSERT_EQ(r.cwnd, 6500u);
+        gamelink_recovery_detect(&r, 1099, NULL, NULL);
+        ASSERT_EQ(r.sent[1].state, GAMELINK_SENT_PENDING);
+        gamelink_recovery_detect(&r, 1100, NULL, NULL);
+        ASSERT_EQ(r.sent[1].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.cwnd, 6500u);
+        gamelink_recovery_sent(&r, 4, 1101, 1000, true, false, 5);
+        a = (struct gamelink_ack_range){4, 4};
+        gamelink_recovery_ack(&r, &a, 1, 1301, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.cwnd, 6684u);
+        ASSERT_EQ(r.in_flight, 0u);
+
+        gamelink_recovery_init(&r, 3, 1200, 0, 0);
+        gamelink_recovery_sent(&r, 0, 0, 1000, true, false, 1);
+        gamelink_recovery_sent(&r, GAMELINK_SENT_HISTORY, 100, 100, false, false, 0);
+        const struct gamelink_ack_range wrap[] = {{GAMELINK_SENT_HISTORY, GAMELINK_SENT_HISTORY}, {0, 0}};
+        gamelink_recovery_ack(&r, wrap, 2, 200, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.in_flight, 0u);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_ACKED);
+        gamelink_recovery_init(&r, 3, 1200, 0, 0);
+        gamelink_recovery_sent(&r, 0, 0, 1000, true, false, 1);
+        gamelink_recovery_sent(&r, GAMELINK_SENT_HISTORY, 100, 100, false, false, 0);
+        gamelink_recovery_ack(&r, wrap, 1, 200, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.in_flight, 0u);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_LOST);
+        ASSERT(!r.rtt.sampled);
+
+        gamelink_recovery_init(&r, 3, 1200, 0, 0);
+        gamelink_recovery_sent(&r, 0, 0, 100, true, false, 0);
+        a = (struct gamelink_ack_range){0, 0};
+        gamelink_recovery_ack(&r, &a, 1, 1000, 0, NULL, NULL, NULL);
+        gamelink_recovery_sent(&r, 1, 2000, 1000, true, false, 1);
+        gamelink_recovery_sent(&r, 2, 6000, 1000, true, false, 2);
+        gamelink_recovery_sent(&r, 3, 12000, 1000, true, false, 3);
+        gamelink_recovery_sent(&r, 4, 13000, 100, true, false, 4);
+        a = (struct gamelink_ack_range){4, 4};
+        gamelink_recovery_ack(&r, &a, 1, 14000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.cwnd, 2400u);
+        ASSERT_EQ(r.ssthresh, 2400u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_history_gap(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: persistent congestion cannot bridge untracked packet numbers") {
+        for (unsigned missing = 0; missing < 2; missing++) {
+            struct gamelink_recovery r;
+            gamelink_recovery_init(&r, 1, 1200, 0, 0);
+            gamelink_recovery_sent(&r, 0, 0, 100, true, false, 0);
+            struct gamelink_ack_range a = {0, 0};
+            gamelink_recovery_ack(&r, &a, 1, 1000, 0, NULL, NULL, NULL);
+            gamelink_recovery_sent(&r, 1, 2000, 1000, true, false, 1);
+            gamelink_recovery_sent(&r, 2, 3000, 100, true, false, 2);
+            a = (struct gamelink_ack_range){2, 2};
+            gamelink_recovery_ack(&r, &a, 1, 4000, 0, NULL, NULL, NULL);
+            ASSERT_EQ(r.sent[1].state, GAMELINK_SENT_LOST);
+            ASSERT_EQ(r.sent[2].state, GAMELINK_SENT_ACKED);
+            if (missing)
+                r.sent[2].state = GAMELINK_SENT_EMPTY;
+            gamelink_recovery_sent(&r, 3, 14000, 1000, true, false, 3);
+            gamelink_recovery_sent(&r, 4, 15000, 100, true, false, 4);
+            a = (struct gamelink_ack_range){4, 4};
+            gamelink_recovery_ack(&r, &a, 1, 16000, 0, NULL, NULL, NULL);
+            ASSERT_EQ(r.sent[3].state, GAMELINK_SENT_LOST);
+            ASSERT(r.cwnd > 2u * r.mtu);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_pacing(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: adaptive departure clock accounts for control, data and probes") {
+        struct gamelink_recovery r;
+        gamelink_recovery_init(&r, 1, 1200, 0, 1000000);
+        gamelink_rtt_sample(&r.rtt, 10000, 0);
+        ASSERT_EQ(gamelink_recovery_rate(&r), 1000000u);
+        const uint16_t sizes[] = {100, 1200, 800};
+        for (unsigned i = 0; i < 3; i++) {
+            ASSERT(gamelink_recovery_can_send(&r, i, 0, sizes[i], i != 0, false));
+            gamelink_recovery_sent(&r, i, 0, sizes[i], i != 0, i == 1, 0);
+        }
+        ASSERT_EQ(r.departure_us, 2100u);
+        ASSERT(!gamelink_recovery_can_send(&r, 3, 2099, 50, false, true));
+        ASSERT(gamelink_recovery_can_send(&r, 3, 2100, 50, false, false));
+        r.cwnd = 2400;
+        ASSERT_EQ(gamelink_recovery_rate(&r), 300000u);
+        gamelink_recovery_sent(&r, 3, 2100, 600, false, false, 0);
+        ASSERT_EQ(r.departure_us, 4100u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_pmtu(void)
+{
+    int failures = 0;
+    TEST_CASE("PMTU: generation-bound base, search, blackhole and error recovery") {
+        struct gamelink_pmtu p;
+        gamelink_pmtu_init(&p, 5, 1232);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_BASE);
+        ASSERT_EQ(gamelink_pmtu_next(&p, 0), 1200u);
+        gamelink_pmtu_sent(&p, 0);
+        ASSERT(!gamelink_pmtu_confirm(&p, 4, p.probe_id, 1200, 1));
+        ASSERT(!gamelink_pmtu_confirm(&p, 5, p.probe_id, 1232, 1));
+        ASSERT(gamelink_pmtu_confirm(&p, 5, p.probe_id, 1200, 1));
+        ASSERT_EQ(p.state, GAMELINK_PMTU_SEARCHING);
+        ASSERT_EQ(gamelink_pmtu_next(&p, 1), 1232u);
+        gamelink_pmtu_sent(&p, 1);
+        ASSERT(gamelink_pmtu_confirm(&p, 5, p.probe_id, 1232, 2));
+        ASSERT_EQ(p.limit, 1232u);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_SEARCH_COMPLETE);
+        gamelink_pmtu_blackhole(&p, 10);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_BLACKHOLE);
+        ASSERT_EQ(p.limit, 1200u);
+        ASSERT_EQ(gamelink_pmtu_next(&p, 10), 1200u);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_BASE);
+        gamelink_pmtu_emsgsize(&p, 1200, 10);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_ERROR);
+        ASSERT_EQ(gamelink_pmtu_next(&p, 10000009), 0u);
+        uint64_t now = 10000010;
+        ASSERT_EQ(gamelink_pmtu_next(&p, now), 548u);
+        gamelink_pmtu_sent(&p, now);
+        ASSERT(gamelink_pmtu_confirm(&p, 5, p.probe_id, 548, ++now));
+        for (unsigned i = 0; i < 20 && p.state == GAMELINK_PMTU_SEARCHING; i++) {
+            uint16_t candidate = gamelink_pmtu_next(&p, now);
+            if (!candidate)
+                break;
+            if (candidate > 900) {
+                gamelink_pmtu_emsgsize(&p, candidate, now);
+            } else {
+                gamelink_pmtu_sent(&p, now);
+                ASSERT(gamelink_pmtu_confirm(&p, 5, p.probe_id, candidate, ++now));
+            }
+        }
+        ASSERT_EQ(p.limit, 900u);
+        ASSERT_EQ(p.state, GAMELINK_PMTU_SEARCH_COMPLETE);
+
+        struct gamelink_recovery r;
+        gamelink_recovery_init(&r, 5, 1200, 0, 0);
+        gamelink_recovery_sent(&r, 0, 0, 1232, true, true, 0);
+        gamelink_recovery_sent(&r, 3, 0, 100, false, false, 0);
+        struct gamelink_ack_range a = {3, 3};
+        gamelink_recovery_ack(&r, &a, 1, 1, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.cwnd, 12000u);
+        ASSERT_EQ(r.in_flight, 0u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_channel_pmtu_shrink(void)
+{
+    int failures = 0;
+    static struct world w;
+    static struct recovery_pipe pipe[2];
+    TEST_CASE("channel v2: PMTU shrink evicts oversize frames and frees the queue") {
+        ASSERT(open_recovery_world(&w, pipe, 0x23, GAMELINK_FEC_NONE));
+        const uint8_t large[1000] = {0};
+        for (unsigned i = 0; i < GAMELINK_DELIVERY_SLOTS; i++) {
+            ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], large, sizeof large,
+                DIRECTLINK_RELIABLE_CONTROL, 0, false), DIRECTLINK_CHANNEL_OK);
+        }
+        w.tap[0].max_wire = 900;
+        w.tap[1].max_wire = 900;
+        step(&w);
+        ASSERT_EQ(w.ch[0].stats.dropped_mtu, GAMELINK_DELIVERY_SLOTS);
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], large, sizeof large,
+            DIRECTLINK_RELIABLE_CONTROL, 0, false), DIRECTLINK_CHANNEL_TOO_LARGE);
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], large, 100), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 200);
+        ASSERT_EQ(w.sink[1].count, 1u);
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], large, 700), DIRECTLINK_CHANNEL_TOO_LARGE);
+        run_for(&w, 12000);
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], large, 700), DIRECTLINK_CHANNEL_OK);
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], large, 850), DIRECTLINK_CHANNEL_TOO_LARGE);
+        run_for(&w, 200);
+        ASSERT_EQ(w.sink[1].count, 2u);
+        ASSERT_EQ(w.ch[0].stats.dropped_mtu, GAMELINK_DELIVERY_SLOTS);
+    } TEST_END;
+    for (size_t i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    return failures;
+}
+
+static int dlc_case_channel_piggyback_rtt(void)
+{
+    int failures = 0;
+    static struct world w;
+    static struct recovery_pipe pipe[2];
+    TEST_CASE("channel v2: delayed piggyback ACK retires flight without inflating RTT") {
+        ASSERT(open_recovery_world(&w, pipe, 0x24, GAMELINK_FEC_NONE));
+        const uint8_t msg[100] = {0};
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 200);
+        uint64_t srtt = w.ch[0].stats.smoothed_rtt_us;
+        uint64_t cwnd = w.ch[0].stats.congestion_window_bytes;
+        ASSERT(srtt >= 40000u && srtt <= 50000u);
+
+        /* Refuse standalone ACKs, then allow the reply data to carry the
+         * pending ACK after the peer has held it for several polls. */
+        w.tap[1].min_wire = 150;
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 60);
+        ASSERT_EQ(w.sink[1].count, 2u);
+        ASSERT_EQ(w.ch[0].stats.congestion_window_bytes, cwnd);
+        ASSERT_EQ(directlink_channel_send(&w.ch[1], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 30);
+        ASSERT_EQ(w.sink[0].count, 1u);
+        ASSERT(w.ch[0].stats.congestion_window_bytes > cwnd);
+        ASSERT_EQ(w.ch[0].stats.smoothed_rtt_us, srtt);
+    } TEST_END;
+    for (size_t i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    return failures;
+}
+
+static int dlc_case_recovery_channel(void)
+{
+    int failures = 0;
+    static struct world w;
+    TEST_CASE("channel v2: expiry, committed loss, reliable retry and authenticated FEC") {
+        static struct recovery_pipe pipe[2];
+        ASSERT(open_recovery_world(&w, pipe, 0x22, GAMELINK_FEC_XOR_4_1));
+        uint8_t msg[100] = {0x42};
+        int64_t now_us = w.net.now_ms * 1000;
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+            DIRECTLINK_UNTIL_DEADLINE, now_us, false), DIRECTLINK_CHANNEL_EXPIRED);
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+            DIRECTLINK_ONE_SHOT, now_us + 5000, false), DIRECTLINK_CHANNEL_OK);
+        ns_advance(&w.net, w.net.now_ms + 10);
+        step(&w);
+        ASSERT_EQ(w.ch[0].stats.expired, 2u);
+
+        /* A valid frame reaches the peer after its deadline. */
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+            DIRECTLINK_ONE_SHOT, w.net.now_ms * 1000 + 10000, false), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 150);
+        ASSERT_EQ(w.sink[1].count, 0u);
+        ASSERT_EQ(w.ch[1].stats.expired, 1u);
+
+        /* Seed packet loss and require reliable control to be retried. */
+        w.tap[0].drop_application = 2;
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+            DIRECTLINK_UNTIL_DEADLINE, w.net.now_ms * 1000 + 5000, false), DIRECTLINK_CHANNEL_OK);
+        ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+            DIRECTLINK_RELIABLE_CONTROL, 0, false), DIRECTLINK_CHANNEL_OK);
+        for (unsigned i = 0; i < 5; i++)
+            ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 700);
+        ASSERT_EQ(w.ch[0].stats.expired, 3u);
+        ASSERT_EQ(w.sink[1].count, 6u);
+        ASSERT(w.ch[0].stats.original_losses >= 2u);
+
+        uint64_t original_losses = w.ch[0].stats.original_losses;
+        w.tap[0].drop_application = 1;
+        for (unsigned i = 0; i < 4; i++)
+            ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+                DIRECTLINK_ONE_SHOT, w.net.now_ms * 1000 + 1000000, true), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 400);
+        ASSERT_EQ(w.sink[1].count, 10u);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 1u);
+        ASSERT(w.ch[0].stats.fec_wire_bytes > 0u);
+        ASSERT_EQ(w.ch[0].stats.original_losses, original_losses + 1u);
+
+        uint64_t cwnd = w.ch[0].stats.congestion_window_bytes;
+        uint64_t native_received = w.ch[1].link.stats.recv;
+        uint64_t rejected = w.ch[1].link.stats.dropped_old;
+        ASSERT(w.tap[0].held_len[0] > 0);
+        ASSERT(pipe_send(&pipe[1], w.net.now_ms, w.tap[0].held[0], w.tap[0].held_len[0]));
+        run_for(&w, 50);
+        ASSERT_EQ(w.ch[1].link.stats.dropped_old, rejected + 1u);
+        ASSERT_EQ(w.ch[1].link.stats.recv, native_received);
+        ASSERT_EQ(w.sink[1].count, 10u);
+        ASSERT_EQ(w.ch[0].stats.original_losses, original_losses + 1u);
+        ASSERT_EQ(w.ch[0].stats.congestion_window_bytes, cwnd);
+
+        struct gamelink_v2_header original;
+        ASSERT(gamelink_wire_v2_parse_header(w.tap[0].held[0], w.tap[0].held_len[0], &original));
+        ASSERT_EQ(directlink_channel_send(&w.ch[1], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        step(&w);
+        ASSERT(pipe_acks_packet(&pipe[0], w.ch[1].link.recv_highest));
+        ASSERT(!pipe_acks_packet(&pipe[0], original.seq));
+    } TEST_END;
+    for (size_t i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    return failures;
+}
+
 int test_directlink_channel(void)
 {
     int failures = 0;
@@ -879,5 +1309,13 @@ int test_directlink_channel(void)
     failures += dlc_case_same_role();
     failures += dlc_case_overreporting_seam();
     failures += dlc_case_onion_only_and_consent();
+    failures += dlc_case_recovery_rtt();
+    failures += dlc_case_recovery_loss();
+    failures += dlc_case_recovery_history_gap();
+    failures += dlc_case_recovery_pacing();
+    failures += dlc_case_recovery_pmtu();
+    failures += dlc_case_channel_pmtu_shrink();
+    failures += dlc_case_channel_piggyback_rtt();
+    failures += dlc_case_recovery_channel();
     return failures;
 }
