@@ -169,5 +169,11 @@ bool mesh_distcc_daemon_ipc_handler(const struct vcs_dist_wire_req *req,
                                     uint8_t **resp_wire_out,
                                     size_t *resp_wire_len_out,
                                     void *ctx);
+#ifdef ZCL_TESTING
+size_t mesh_distcc_test_ipc_rank_request(uint8_t peers[][32], size_t count,
+                                         uint32_t ticket,
+                                         const struct vcs_dist_wire_req *req,
+                                         bool reserve);
+#endif
 
 #endif /* ZCL_MESH_DISTCC_INTERNAL_H */

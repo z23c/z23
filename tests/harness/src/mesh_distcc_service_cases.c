@@ -980,10 +980,192 @@ _test_next:
     return failures;
 }
 
+static void distcc_test_measure_peer(const uint8_t pk[32], uint64_t elapsed_ms)
+{
+    mesh_distcc_test_ipc_peer_begin(pk);
+    mesh_distcc_test_ipc_peer_end(pk, true, elapsed_ms, 4096u);
+}
+
+static struct vcs_dist_wire_req distcc_test_affinity_request(uint32_t tu,
+                                                             char preproc[64])
+{
+    static const uint8_t flags[] = "-std=c23\n-O2\n";
+    size_t len = (size_t)snprintf(preproc, 64,
+                                  "int affinity_tu(void) { return %u; }\n", tu);
+    struct vcs_dist_wire_req req = {
+        .version = VCS_DIST_WIRE_VERSION,
+        .flags_len = sizeof(flags) - 1u,
+        .flags_bytes = flags,
+        .preproc_len = (uint32_t)len,
+        .preproc_bytes = (const uint8_t *)preproc,
+    };
+    memset(req.toolchain_fp, 0x42, 32);
+    sha3_256(flags, req.flags_len, req.flags_sha3);
+    sha3_256((const uint8_t *)preproc, len, req.preproc_sha3);
+    return req;
+}
+
+static int distcc_test_affinity_stability(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc ipc: rendezvous affinity survives reorder, addition and removal") {
+        enum { TUS = 100 };
+        const uint8_t peers[4][32] = {{1}, {2}, {3}, {4}};
+        uint8_t order[TUS][3][32];
+        size_t add_stable = 0;
+        size_t remove_stable = 0;
+        for (size_t i = 0; i < 4; i++)
+            distcc_test_measure_peer(peers[i], 100u);
+
+        for (uint32_t i = 0; i < TUS; i++) {
+            char preproc[64];
+            const struct vcs_dist_wire_req req = distcc_test_affinity_request(i, preproc);
+            memcpy(order[i], peers, sizeof(order[i]));
+            ASSERT_EQ(mesh_distcc_test_ipc_rank_request(order[i], 3, i, &req, false), 3u);
+
+            uint8_t expanded[4][32];
+            memcpy(expanded, peers, sizeof(expanded));
+            ASSERT_EQ(mesh_distcc_test_ipc_rank_request(expanded, 4, i, &req, false), 4u);
+            if (memcmp(expanded[0], order[i][0], 32) == 0)
+                add_stable++;
+            else
+                ASSERT(memcmp(expanded[0], peers[3], 32) == 0);
+
+            /* Remove a different member than the one just added. The next
+             * surviving HRW rank must take over exactly when the home leaves. */
+            uint8_t reduced[3][32];
+            memcpy(reduced, peers + 1, sizeof(reduced));
+            ASSERT_EQ(mesh_distcc_test_ipc_rank_request(reduced, 3, i, &req, false), 3u);
+            bool home_removed = memcmp(expanded[0], peers[0], 32) == 0;
+            ASSERT(memcmp(reduced[0], expanded[home_removed ? 1 : 0], 32) == 0);
+            if (!home_removed)
+                remove_stable++;
+        }
+
+        for (uint32_t i = 0; i < TUS; i++) {
+            uint32_t tu = (i * 37u + 11u) % TUS;
+            char preproc[64];
+            struct vcs_dist_wire_req req = distcc_test_affinity_request(tu, preproc);
+            static const uint8_t equivalent_flags[] = "\n-std=c23\n\n-O2";
+            req.flags_bytes = equivalent_flags;
+            req.flags_len = sizeof(equivalent_flags) - 1u;
+            sha3_256(equivalent_flags, req.flags_len, req.flags_sha3);
+            uint8_t permuted[3][32];
+            for (size_t j = 0; j < 3; j++)
+                memcpy(permuted[j], peers[2u - j], 32);
+            ASSERT_EQ(mesh_distcc_test_ipc_rank_request(permuted, 3, TUS + i, &req, false), 3u);
+            ASSERT(memcmp(permuted, order[tu], sizeof(permuted)) == 0);
+        }
+        ASSERT(add_stable >= 60u && add_stable <= 90u);
+        ASSERT(remove_stable >= 60u && remove_stable <= 90u);
+        printf("reordered %u/%u, addition %zu/%u, removal %zu/%u... ",
+               (unsigned)TUS, (unsigned)TUS, add_stable, (unsigned)TUS,
+               remove_stable, (unsigned)TUS);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_cooldown_reset();
+    return failures;
+}
+
+static int distcc_test_affinity_overflow(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc ipc: rendezvous home yields on either load bound") {
+        uint8_t peers[3][32] = {{1}, {2}, {3}};
+        char preproc[64];
+        const struct vcs_dist_wire_req req = distcc_test_affinity_request(0, preproc);
+        for (size_t i = 0; i < 3; i++)
+            distcc_test_measure_peer(peers[i], 100u);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 0, &req, false), 3u);
+        uint8_t home[32], next[32];
+        memcpy(home, peers[0], 32);
+        memcpy(next, peers[1], 32);
+
+        mesh_distcc_test_ipc_peer_begin(home);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 1, &req, false), 3u);
+        ASSERT(memcmp(peers[0], home, 32) == 0); /* Exactly twice the best score. */
+        mesh_distcc_test_ipc_peer_begin(home);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 2, &req, false), 3u);
+        ASSERT(memcmp(peers[0], next, 32) == 0); /* Score bound alone exceeded. */
+
+        /* Increase both alternatives' EWMA to 200 ms. With 3 in flight,
+         * the home meets the score bound and exceeds the inflight bound. */
+        mesh_distcc_test_ipc_peer_begin(home);
+        distcc_test_measure_peer(peers[0], 500u);
+        distcc_test_measure_peer(peers[1], 500u);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 3, &req, false), 3u);
+        ASSERT(memcmp(peers[0], next, 32) == 0);
+
+        mesh_distcc_test_ipc_peer_end(home, false, 0, 0);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 4, &req, false), 3u);
+        ASSERT(memcmp(peers[0], home, 32) == 0);
+        mesh_distcc_test_ipc_peer_end(home, false, 0, 0);
+        /* This completion leaves the home idle with a 500 ms EWMA. */
+        mesh_distcc_test_ipc_peer_end(home, true, 1700u, 4096u);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 5, &req, false), 3u);
+        ASSERT(memcmp(peers[0], next, 32) == 0);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_ipc_cooldown_reset();
+    return failures;
+}
+
+static int distcc_test_affinity_probe_and_health(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc ipc: rendezvous skips quarantined and cooling peers and probes new peers") {
+        uint8_t peers[3][32] = {{1}, {2}, {3}};
+        char preproc[64];
+        const struct vcs_dist_wire_req req = distcc_test_affinity_request(0, preproc);
+        distcc_test_measure_peer(peers[0], 300u);
+        distcc_test_measure_peer(peers[1], 300u);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 2, 0, &req, false), 2u);
+        uint8_t home[32], next[32], fresh[32] = {3};
+        memcpy(home, peers[0], 32);
+        memcpy(next, peers[1], 32);
+
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 1, &req, true), 3u);
+        ASSERT(memcmp(peers[0], fresh, 32) == 0);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 1, 2, &req, true), 0u);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 3, 2, &req, false), 3u);
+        ASSERT(memcmp(peers[0], home, 32) == 0);
+        ASSERT(memcmp(peers[2], fresh, 32) == 0);
+        mesh_distcc_test_ipc_peer_end(fresh, true, 300u, 4096u);
+
+        mesh_distcc_record_quarantine(home, req.toolchain_fp);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 2, 3, &req, false), 1u);
+        ASSERT(memcmp(peers[0], next, 32) == 0);
+        mesh_distcc_quarantine_reset();
+        memcpy(peers[1], home, 32);
+        distcc_test_measure_peer(home, 300u);
+        distcc_test_measure_peer(next, 300u);
+
+        mesh_distcc_test_set_busy_clock(10000);
+        mesh_distcc_test_record_busy_result(home, true);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 2, 4, &req, false), 1u);
+        ASSERT(memcmp(peers[0], next, 32) == 0);
+        memcpy(peers[1], home, 32);
+        mesh_distcc_test_set_busy_clock(10500);
+        ASSERT_EQ(mesh_distcc_test_ipc_rank_request(peers, 2, 5, &req, false), 2u);
+        ASSERT(memcmp(peers[0], home, 32) == 0);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_quarantine_reset();
+    mesh_distcc_test_set_busy_clock(-1);
+    mesh_distcc_ipc_cooldown_reset();
+    return failures;
+}
+
 int mesh_distcc_test_service_cases(void)
 {
     int failures = 0;
     failures += distcc_test_cost_aware_ranking();
+    failures += distcc_test_affinity_stability();
+    failures += distcc_test_affinity_overflow();
+    failures += distcc_test_affinity_probe_and_health();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "service");
     struct distcc_loop_env env;
