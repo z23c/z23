@@ -184,6 +184,10 @@ int db_mesh_pairing_list_after(struct node_db *ndb, struct db_mesh_pairing *out,
  * consumed. The legacy list functions retain their row-count behavior. */
 int db_mesh_pairing_list_after_checked(
     struct node_db *ndb, struct db_mesh_pairing *out, size_t max, size_t skip);
+/* Same checked read and ordering. Only live pairings with all requested
+ * capabilities consume a slot in the bounded result. */
+int db_mesh_pairing_list_live_checked(struct node_db *ndb, struct db_mesh_pairing *out,
+                                      size_t max, uint64_t capability, int64_t now);
 bool db_mesh_pairing_count_states(struct node_db *ndb, int64_t now,
                                   struct db_mesh_pairing_counts *out);
 

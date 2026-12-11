@@ -679,21 +679,9 @@ int db_mesh_pairing_list_after(struct node_db *ndb, struct db_mesh_pairing *out,
         if (!db_mesh_pairing_read_row(&out[count], st)) continue);
 }
 
-int db_mesh_pairing_list_after_checked(
-    struct node_db *ndb, struct db_mesh_pairing *out, size_t max, size_t skip)
+static int mesh_pairing_read_page(sqlite3_stmt *st, int status,
+                                  struct db_mesh_pairing *out, size_t max)
 {
-    if (!ndb || !ndb->open || !out || max == 0 || max > INT_MAX ||
-        (uint64_t)skip > (uint64_t)INT64_MAX) {
-        LOG_ERROR("mesh_pairing", "checked list: bad arguments");
-        return -1;
-    }
-    sqlite3_stmt *st = NULL;
-    AR_PREPARE_RET(ndb, st,
-        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
-        "ORDER BY paired_at,pairing_id LIMIT ? OFFSET ?", -1);
-    int status = sqlite3_bind_int64(st, 1, (int64_t)max);
-    if (status == SQLITE_OK)
-        status = sqlite3_bind_int64(st, 2, (int64_t)skip);
     if (status != SQLITE_OK) {
         LOG_ERROR("mesh_pairing", "checked list: bind failed: %d", status);
         AR_FINALIZE(st);
@@ -711,6 +699,46 @@ int db_mesh_pairing_list_after_checked(
         return -1;
     }
     return count;
+}
+
+int db_mesh_pairing_list_after_checked(
+    struct node_db *ndb, struct db_mesh_pairing *out, size_t max, size_t skip)
+{
+    if (!ndb || !ndb->open || !out || max == 0 || max > INT_MAX ||
+        (uint64_t)skip > (uint64_t)INT64_MAX) {
+        LOG_ERROR("mesh_pairing", "checked list: bad arguments");
+        return -1;
+    }
+    sqlite3_stmt *st = NULL;
+    AR_PREPARE_RET(ndb, st,
+        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
+        "ORDER BY paired_at,pairing_id LIMIT ? OFFSET ?", -1);
+    int status = sqlite3_bind_int64(st, 1, (int64_t)max);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(st, 2, (int64_t)skip);
+    return mesh_pairing_read_page(st, status, out, max);
+}
+
+int db_mesh_pairing_list_live_checked(struct node_db *ndb, struct db_mesh_pairing *out,
+                                      size_t max, uint64_t capability, int64_t now)
+{
+    if (!ndb || !ndb->open || !out || max == 0 || max > INT_MAX || now <= 0 ||
+        !capability || (capability & ~MESH_PAIRING_CAP_KNOWN)) {
+        LOG_ERROR("mesh_pairing", "live list: bad arguments");
+        return -1;
+    }
+    sqlite3_stmt *st = NULL;
+    AR_PREPARE_RET(ndb, st,
+        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
+        "WHERE revoked_at=0 AND expires_at>?1 "
+        "AND (capability_mask & ?2)=?2 "
+        "ORDER BY paired_at,pairing_id LIMIT ?3", -1);
+    int status = sqlite3_bind_int64(st, 1, now);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(st, 2, (int64_t)capability);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(st, 3, (int64_t)max);
+    return mesh_pairing_read_page(st, status, out, max);
 }
 
 bool db_mesh_pairing_count_states(struct node_db *ndb, int64_t now,

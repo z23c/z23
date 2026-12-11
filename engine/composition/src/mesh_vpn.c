@@ -179,18 +179,58 @@ static void vpn_restore_names_locked(struct mesh_overlay_table *table)
     }
 }
 
-static bool vpn_load_overlay_table_locked(const char *datadir,
-                                          struct mesh_overlay_table *out)
+/* The TUN reader routes by address only. Reuse the derived addresses for
+ * the same wall second (pairing expiry has second resolution) and only
+ * while both the local and committed database views are unchanged. */
+struct vpn_tun_revision {
+    sqlite3 *db;
+    sqlite3 *reader;
+    uint64_t epoch;
+    int64_t changes;
+    int64_t version;
+};
+
+static struct {
+    struct vpn_tun_revision revision;
+    int64_t checked_at;
+    struct mesh_overlay_table table;
+} g_tun_routes; /* protected by g_vpn_lock */
+
+static bool vpn_tun_revision_read(struct node_db *ndb, struct vpn_tun_revision *out)
+{
+    if (!ndb || !ndb->open || !ndb->db)
+        return false;
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    out->db = ndb->db;
+    out->reader = ndb->pairing_ro_db;
+    out->epoch = mesh_pairing_mutation_epoch();
+    out->changes = sqlite3_total_changes64(ndb->db);
+    bool ok = out->epoch && node_db_read_data_version(ndb, &out->version) &&
+              out->epoch == mesh_pairing_mutation_epoch();
+    sqlite3_mutex_leave(lock);
+    return ok;
+}
+
+static bool vpn_tun_revision_equal(const struct vpn_tun_revision *a,
+                                   const struct vpn_tun_revision *b)
+{
+    return a->epoch == b->epoch && a->db == b->db && a->reader == b->reader &&
+           a->changes == b->changes && a->version == b->version;
+}
+
+static bool vpn_load_routes(struct node_db *ndb, struct mesh_overlay_table *out,
+                            int64_t *checked_at)
 {
     if (!out)
         return false;
     mesh_overlay_table_init(out);
-    struct node_db *ndb = app_runtime_node_db();
     if (!ndb || !ndb->open)
         return true;
     struct db_mesh_pairing rows[MESH_OVERLAY_TABLE_MAX];
-    int count = db_mesh_pairing_list_after_checked(
-        ndb, rows, MESH_OVERLAY_TABLE_MAX, 0);
+    int64_t cutoff = (int64_t)platform_time_wall_time_t();
+    int count = db_mesh_pairing_list_live_checked(
+        ndb, rows, MESH_OVERLAY_TABLE_MAX, MESH_PAIRING_CAP_STATUS_READ, cutoff);
     if (count < 0)
         return false;
     int64_t now = (int64_t)platform_time_wall_time_t();
@@ -203,6 +243,48 @@ static bool vpn_load_overlay_table_locked(const char *datadir,
             continue;
         (void)mesh_overlay_table_add(out, pid, rows[i].peer_noise_pubkey, NULL);
     }
+    /* A query crossing a clock boundary can omit newly eligible rows. */
+    if (checked_at && cutoff == now)
+        *checked_at = now;
+    return true;
+}
+
+static bool vpn_load_tun_routes_locked(struct mesh_overlay_table *out)
+{
+    if (!out)
+        return false;
+    struct node_db *ndb = app_runtime_node_db();
+    struct vpn_tun_revision before, after;
+    bool stable = vpn_tun_revision_read(ndb, &before);
+    if (stable && vpn_tun_revision_equal(&before, &g_tun_routes.revision) &&
+        g_tun_routes.checked_at == (int64_t)platform_time_wall_time_t()) {
+        *out = g_tun_routes.table;
+        return true;
+    }
+
+    /* Never publish a pinned transaction, a failed read or a table built
+     * across a revision change. Keep the original per-batch read on a miss. */
+    g_tun_routes.revision.epoch = 0;
+    int64_t now = 0;
+    if (!vpn_load_routes(ndb, out, &now))
+        return false;
+    if (stable && now > 0 && vpn_tun_revision_read(ndb, &after) &&
+        vpn_tun_revision_equal(&before, &after)) {
+        g_tun_routes.revision = after;
+        g_tun_routes.checked_at = now;
+        g_tun_routes.table = *out;
+    }
+    return true;
+}
+
+static bool vpn_load_overlay_table_locked(const char *datadir,
+                                          struct mesh_overlay_table *out)
+{
+    struct node_db *ndb = app_runtime_node_db();
+    if (!vpn_load_routes(ndb, out, NULL))
+        return false;
+    if (!ndb || !ndb->open)
+        return true;
     if (datadir && datadir[0]) {
         struct zcl_result r = vpn_load_names_file(datadir, out);
         if (r.ok) {
@@ -225,7 +307,7 @@ bool mesh_vpn_load_tun_table(struct mesh_overlay_table *out)
 #endif
     /* TUN routes by address and has no need to load the peer aliases. */
     vpn_lock();
-    bool ok = vpn_load_overlay_table_locked(NULL, out);
+    bool ok = vpn_load_tun_routes_locked(out);
     vpn_unlock();
     return ok;
 }
@@ -557,6 +639,7 @@ void mesh_vpn_shutdown(void)
     mesh_ping_shutdown();
     vpn_lock();
     g_vpn_svc = NULL;
+    memset(&g_tun_routes, 0, sizeof(g_tun_routes));
     mesh_overlay_table_init(&g_vpn_last_names);
     g_vpn_names_error[0] = '\0';
     vpn_unlock();

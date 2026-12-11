@@ -43,6 +43,7 @@
 #include "net/v2_identity.h"
 #include "services/mesh_dns_proto.h"
 #include "services/mesh_overlay_addr.h"
+#include "platform/clock.h"
 #include "platform/time_compat.h"
 #include "platform/rng.h"
 #include "services/mesh_overlay_packet.h"
@@ -2170,6 +2171,143 @@ static int vpn_test_deny_pairing_reads(void *ctx, int action, const char *table,
         ? SQLITE_DENY : SQLITE_OK;
 }
 
+static int64_t vpn_route_wall_ms;
+
+static int64_t vpn_route_clock(void *ctx)
+{
+    (void)ctx;
+    return vpn_route_wall_ms;
+}
+
+static int vpn_route_trace(unsigned event, void *ctx, void *stmt, void *text)
+{
+    (void)stmt;
+    if (event == SQLITE_TRACE_STMT && text && strstr(text, "FROM mesh_pairings"))
+        (*(unsigned *)ctx)++;
+    return 0;
+}
+
+static int run_vpn_tun_route_tests(void)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "routes");
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    struct node_db db = {0};
+    struct db_service service = {.node_db = &db, .started = true};
+    struct app_runtime_context runtime = {.db_service = &service};
+    struct db_mesh_pairing row = {
+        .network_genesis = {1}, .peer_master_pubkey = {2}, .peer_noise_pubkey = {3},
+        .capability_mask = MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL,
+        .delegation_sequence = 1, .paired_at = 1, .expires_at = VPN_TEST_EXPIRES,
+    };
+    struct mesh_overlay_table table;
+    sqlite3 *writer = NULL;
+    unsigned reads = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t clock = *saved;
+    clock.now_wall_ms = vpn_route_clock;
+    TEST("TUN routes reuse only an unchanged pairing view in the same wall second") {
+        ASSERT(node_db_open(&db, path));
+        ASSERT(db.pairing_ro_db != NULL);
+        ASSERT(db_mesh_pairing_insert(&db, &row));
+        ASSERT_EQ(sqlite3_open_v2(path, &writer, SQLITE_OPEN_READWRITE, NULL), SQLITE_OK);
+        app_runtime_set_current(&runtime);
+        vpn_route_wall_ms = (row.expires_at - 1) * 1000;
+        clock_set_default(&clock);
+        ASSERT_EQ(sqlite3_trace_v2(db.db, SQLITE_TRACE_STMT, vpn_route_trace, &reads), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(reads, 1u);
+        mesh_overlay_table_init(&table);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(reads, 1u);
+
+        vpn_route_wall_ms += 1000;
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 0u);
+        vpn_route_wall_ms -= 1000;
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(reads, 3u);
+        ASSERT_EQ(sqlite3_exec(db.db, "BEGIN", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(sqlite3_exec(db.db, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(reads, 5u);
+
+        /* Simulate a different process committing without our in-process epoch. */
+        ASSERT_EQ(sqlite3_exec(writer, "BEGIN IMMEDIATE; UPDATE mesh_pairings SET revoked_at=100,"
+                               "revocation_generation=1", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(sqlite3_exec(writer, "COMMIT", NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 0u);
+        row.peer_noise_pubkey[0]++;
+        row.paired_at = 200;
+        ASSERT(db_mesh_pairing_insert(&db, &row));
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT_EQ(sqlite3_set_authorizer(db.db, vpn_test_deny_pairing_reads, NULL), SQLITE_OK);
+        vpn_route_wall_ms -= 1000;
+        ASSERT(!mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 0u);
+        ASSERT_EQ(sqlite3_set_authorizer(db.db, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT(memcmp(table.entries[0].noise_pubkey, row.peer_noise_pubkey, 32) == 0);
+
+        /* Preserve history without letting it displace a newly paired machine. */
+        for (unsigned i = 0; i < MESH_OVERLAY_TABLE_MAX; i++) {
+            struct db_mesh_pairing old = {
+                .network_genesis = {1}, .peer_master_pubkey = {2},
+                .peer_noise_pubkey = {5, (uint8_t)i}, .delegation_sequence = 1,
+                .capability_mask = i % 3 == 0 ? MESH_PAIRING_CAP_TUNNEL
+                                               : MESH_PAIRING_CAP_STATUS_READ,
+                .paired_at = 10, .expires_at = i % 3 == 1 ? 100 : VPN_TEST_EXPIRES,
+                .revoked_at = i % 3 == 2 ? 50 : 0,
+                .revocation_generation = i % 3 == 2 ? 1 : 0,
+            };
+            ASSERT(db_mesh_pairing_insert(&db, &old));
+        }
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT(memcmp(table.entries[0].noise_pubkey, row.peer_noise_pubkey, 32) == 0);
+        ASSERT(mesh_vpn_load_overlay_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT(memcmp(table.entries[0].noise_pubkey, row.peer_noise_pubkey, 32) == 0);
+
+        /* Simulate a full page of malformed rows with STATUS_READ only in owner options. */
+        ASSERT_EQ(sqlite3_exec(writer, "PRAGMA ignore_check_constraints=ON;"
+                               "UPDATE mesh_pairings SET capability_mask=16,owner_capabilities=1,"
+                               "expires_at=4102444800,revoked_at=0,revocation_generation=0 "
+                               "WHERE paired_at=10; PRAGMA ignore_check_constraints=OFF",
+                               NULL, NULL, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_changes(writer), MESH_OVERLAY_TABLE_MAX);
+        ASSERT(mesh_vpn_load_tun_table(&table));
+        ASSERT_EQ(table.count, 1u);
+        ASSERT(memcmp(table.entries[0].noise_pubkey, row.peer_noise_pubkey, 32) == 0);
+        PASS();
+    } _test_next:;
+    clock_set_default(saved);
+    app_runtime_set_current(NULL);
+    if (writer)
+        sqlite3_close(writer);
+    if (db.open) {
+        (void)sqlite3_set_authorizer(db.db, NULL, NULL);
+        (void)sqlite3_trace_v2(db.db, 0, NULL, NULL);
+        if (!sqlite3_get_autocommit(db.db))
+            (void)sqlite3_exec(db.db, "ROLLBACK", NULL, NULL, NULL);
+        node_db_close(&db);
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int run_vpn_alias_and_tunnel_resolve_tests(void)
 {
     int failures = 0;
@@ -3930,6 +4068,7 @@ int test_mesh_vpn(void)
     failures += run_vpn_privacy_transport_tests();
     failures += run_vpn_direct_drop_tor_failover_tests();
     failures += run_vpn_distcc_calibration_json_test();
+    failures += run_vpn_tun_route_tests();
     failures += run_vpn_alias_and_tunnel_resolve_tests();
     failures += run_vpn_autostart_arg_tests();
     failures += run_vpn_autostart_retry_test();
