@@ -22,7 +22,9 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <dirent.h>
 #include <errno.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -489,6 +491,536 @@ static int distcc_wait_child_until(pid_t pid, int64_t deadline)
         (void)kill(pid, SIGKILL);
     (void)distcc_wait_child(pid);
     return -1;
+}
+
+/* A space forces the conservative output-specific cache key. This gives
+ * the same compiler workload with 32 independent misses in one cache. */
+enum { ZCC_CALLERS = 32, ZCC_EDIT_FIRST = 72, ZCC_FIXED_FIRST = 128 };
+
+static void flight_environment(const char *mode)
+{
+    unsetenv("ZCC_VERIFIED");
+    unsetenv("ZCC_DISABLE");
+    unsetenv("ZCC_AUDIT");
+    unsetenv("ZCC_STRICT");
+    unsetenv("ZCL_DISTCC");
+    unsetenv("ZCL_DISTCC_SOCK");
+    if (mode && (strstr(mode, ".sock") || !strcmp(mode, "ZCC_AUDIT"))) {
+        setenv("ZCL_DISTCC", "1", 1);
+        setenv("ZCL_DISTCC_SOCK", !strcmp(mode, "ZCC_AUDIT") ? "a.sock" : mode, 1);
+        if (!strcmp(mode, "ZCC_AUDIT"))
+            setenv("ZCC_AUDIT", "1", 1);
+    } else if (mode)
+        setenv(mode, "1", 1);
+    setenv("ZCC_LOG", "events", 1);
+}
+
+static pid_t flight_start_in(const char *dir, int id, int barrier[2],
+                             const char *mode, const char *flag, const char *cache)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        char cwd[4096], bin[4120], obj[32], dep[32];
+        if (setpgid(0, 0) != 0 || !getcwd(cwd, sizeof cwd) || chdir(dir) != 0)
+            _exit(126);
+        snprintf(bin, sizeof bin, "%s/build/bin/zcc", cwd);
+        snprintf(obj, sizeof obj, "%s%d.o", id >= ZCC_FIXED_FIRST ? "fixed " : "", id);
+        snprintf(dep, sizeof dep, "%d.d", id);
+        flight_environment(mode);
+        if (setenv("ZCC_DIR", cache, 1) != 0)
+            _exit(126);
+        if (barrier) {
+            char byte;
+            close(barrier[1]);
+            if (read(barrier[0], &byte, 1) != 0)
+                _exit(126);
+            close(barrier[0]);
+        }
+        if (!strncmp(flag, "-f", 2) || !strncmp(flag, "-save-temps", 11))
+            execl(bin, bin, "./counter", flag, "-DADD=1", "-c", "unit.c",
+                  "-o", obj, (char *)NULL);
+        execl(bin, bin, "./counter", "-std=c23", "-O2", flag, "-MMD", "-MF",
+              dep, "-c", "unit.c", "-o", obj, (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0)
+        (void)setpgid(pid, pid);
+    return pid;
+}
+
+static pid_t flight_start(const char *dir, int id, int barrier[2],
+                          const char *mode, const char *flag)
+{
+    return flight_start_in(dir, id, barrier, mode, flag, "cache");
+}
+
+static int flight_calls(const char *dir)
+{
+    char path[320];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/calls", dir);
+    return stat(path, &st) == 0 ? (int)st.st_size : -1;
+}
+
+static bool flight_depfile(const char *dir, int id)
+{
+    char path[320], target[32], line[512];
+    snprintf(path, sizeof path, "%s/%d.d", dir, id);
+    snprintf(target, sizeof target, "%s%d.o:", id >= ZCC_FIXED_FIRST ? "fixed\\ " : "", id);
+    FILE *dep = fopen(path, "r");
+    if (!dep)
+        return false;
+    bool ok = fgets(line, sizeof line, dep) && !strncmp(line, target, strlen(target)) &&
+              !strcmp(line + strlen(target), " unit.c value.h\n") && fgetc(dep) == EOF && feof(dep);
+    fclose(dep);
+    return ok;
+}
+
+static bool flight_object(const char *dir, int id, int reference)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/%s%d.o", dir, id >= ZCC_FIXED_FIRST ? "fixed " : "", id);
+    FILE *a = fopen(path, "rb");
+    snprintf(path, sizeof path, "%s/%d.o", dir, reference);
+    FILE *b = fopen(path, "rb");
+    bool ok = a && b;
+    size_t total = 0;
+    while (ok) {
+        unsigned char x[4096], y[4096];
+        size_t n = fread(x, 1, sizeof x, a);
+        ok = fread(y, 1, sizeof y, b) == n && !memcmp(x, y, n);
+        total += n;
+        if (n < sizeof x) {
+            ok = ok && feof(a) && feof(b);
+            break;
+        }
+    }
+    if (a) fclose(a);
+    if (b) fclose(b);
+    return ok && total > 0;
+}
+
+static bool flight_output(const char *dir, int id, int reference)
+{
+    return flight_depfile(dir, id) && flight_object(dir, id, reference);
+}
+
+static bool flight_batch(const char *dir, int first, const char *mode, int64_t *ms)
+{
+    int barrier[2];
+    if (pipe(barrier) != 0)
+        return false;
+    pid_t children[ZCC_CALLERS];
+    for (int i = 0; i < ZCC_CALLERS; ++i)
+        children[i] = flight_start(dir, first + i, barrier, mode, "-DADD=1");
+    close(barrier[0]);
+    int64_t start = platform_time_monotonic_ms();
+    close(barrier[1]);
+    bool ok = true;
+    for (int i = 0; i < ZCC_CALLERS; ++i)
+        if (distcc_wait_child_until(children[i], start + 30000) != 0)
+            ok = false;
+    *ms = platform_time_monotonic_ms() - start;
+    int reference = first == ZCC_EDIT_FIRST ? first : 0;
+    for (int i = 0; i < ZCC_CALLERS; ++i)
+        if (!flight_output(dir, first + i, reference))
+            ok = false;
+    return ok;
+}
+
+static bool flight_logged(const char *path, const char *event, const char *output)
+{
+    FILE *log = fopen(path, "r");
+    if (!log)
+        return false;
+    bool found = false;
+    char line[256];
+    while (fgets(line, sizeof line, log))
+        if (!strncmp(line, event, strlen(event)) && strstr(line, output))
+            found = true;
+    fclose(log);
+    return found;
+}
+
+static bool flight_mark(const char *dir, const char *name)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    return fd >= 0 && close(fd) == 0;
+}
+
+static bool flight_one(const char *dir, int id, const char *mode, const char *flag)
+{
+    pid_t pid = flight_start(dir, id, NULL, mode, flag);
+    return distcc_wait_child_until(pid, platform_time_monotonic_ms() + 15000) == 0;
+}
+
+static bool flight_policies(const char *dir)
+{
+    const char *modes[] = { NULL, "a.sock", "b.sock", "ZCC_AUDIT", "ZCC_STRICT", "ZCC_VERIFIED" };
+    enum { count = sizeof modes / sizeof modes[0] };
+    int before = flight_calls(dir);
+    if (!flight_mark(dir, "parallel"))
+        return false;
+    pid_t children[count];
+    for (int i = 0; i < count; ++i)
+        children[i] = flight_start(dir, 104 + i, NULL, modes[i], "-DADD=4");
+    /* Both endpoints fall back locally. All policies must reach the
+     * backend independently before any can publish. */
+    int64_t deadline = platform_time_monotonic_ms() + 10000;
+    while (flight_calls(dir) < before + count && platform_time_monotonic_ms() < deadline)
+        platform_sleep_ms(10);
+    bool ok = flight_calls(dir) == before + count;
+    if (!flight_mark(dir, "release"))
+        ok = false;
+    for (int i = 0; i < count; ++i)
+        if (distcc_wait_child_until(children[i], deadline + 5000) != 0 ||
+            !flight_output(dir, 104 + i, 104))
+            ok = false;
+    char path[320];
+    snprintf(path, sizeof path, "%s/parallel", dir);
+    if (unlink(path) != 0)
+        ok = false;
+    snprintf(path, sizeof path, "%s/release", dir);
+    return unlink(path) == 0 && ok;
+}
+
+static bool flight_replay(const char *dir)
+{
+    int before = flight_calls(dir);
+
+    /* A local hit satisfies distcc. An audit publishes nothing, then
+     * the absent socket forces a genuine local compile reusable by both. */
+    return flight_one(dir, 114, NULL, "-DADD=5") &&
+           flight_one(dir, 115, "a.sock", "-DADD=5") &&
+           flight_calls(dir) == before + 1 && flight_output(dir, 115, 114) &&
+           flight_one(dir, 116, "ZCC_AUDIT", "-DADD=6") &&
+           flight_calls(dir) == before + 2 &&
+           flight_one(dir, 110, "a.sock", "-DADD=6") &&
+           flight_calls(dir) == before + 3 &&
+           flight_one(dir, 111, NULL, "-DADD=6") &&
+           flight_calls(dir) == before + 3 && flight_output(dir, 110, 116) &&
+           flight_output(dir, 111, 116) &&
+           flight_one(dir, 112, "a.sock", "-DADD=6") &&
+           flight_calls(dir) == before + 3 && flight_output(dir, 112, 116);
+}
+
+static bool flight_reply(const struct vcs_dist_wire_req *req, uint8_t **out,
+                         size_t *len, void *ctx)
+{
+    (void)req;
+    uint8_t obj[32768];
+    FILE *file = fopen(ctx, "rb");
+    if (!file)
+        return false;
+    size_t n = fread(obj, 1, sizeof obj, file);
+    bool complete = n && feof(file) && !ferror(file);
+    if (fclose(file) != 0 || !complete)
+        return false;
+    struct vcs_dist_wire_resp resp = {
+        .version = VCS_DIST_WIRE_VERSION, .status = VCS_DIST_STATUS_OK,
+        .obj_bytes = obj, .obj_len = (uint32_t)n,
+    };
+    size_t cap = vcs_dist_wire_resp_encoded_size(resp.obj_len, 0u);
+    uint8_t *wire = malloc(cap);
+    if (!wire)
+        return false;
+    if (!vcs_dist_wire_resp_encode(&resp, wire, cap, len)) {
+        free(wire);
+        return false;
+    }
+    *out = wire;
+    return true;
+}
+
+static bool flight_remote(const char *dir)
+{
+    int before = flight_calls(dir);
+    char path[320], object[320];
+    const char *sockets[] = { "a.sock", "b.sock" };
+    /* Use distinct native objects from earlier compiler runs. Stop both
+     * peers before replay so endpoint hits must beat the warm local cache. */
+    const int refs[] = { 0, 65 };
+    if (flight_output(dir, refs[0], refs[1]))
+        return false;
+    for (int i = 0; i < 2; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, sockets[i]);
+        snprintf(object, sizeof object, "%s/%d.o", dir, refs[i]);
+        if (!mesh_distcc_ipc_start(path, flight_reply, object))
+            return false;
+        bool ok = flight_one(dir, 117 + i, sockets[i], "-DADD=9");
+        mesh_distcc_ipc_stop();
+        if (!ok || flight_calls(dir) != before || !flight_output(dir, 117 + i, refs[i]))
+            return false;
+    }
+    return flight_one(dir, 119, NULL, "-DADD=9") && flight_calls(dir) == before + 1 &&
+           flight_one(dir, 120, "ZCC_DISABLE", "-DADD=9") && flight_output(dir, 119, 120) &&
+           flight_one(dir, 121, "a.sock", "-DADD=9") && flight_output(dir, 121, 117) &&
+           flight_one(dir, 122, "b.sock", "-DADD=9") && flight_output(dir, 122, 118) &&
+           flight_calls(dir) == before + 2;
+}
+
+static bool flight_takeover(const char *dir, const char *flag, bool crash)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/hold", dir);
+    int64_t deadline = platform_time_monotonic_ms() + 15000;
+    pid_t owner = flight_start(dir, 71, NULL, NULL, flag);
+    if (owner <= 0)
+        return false;
+    while (access(path, F_OK) == 0 && platform_time_monotonic_ms() < deadline)
+        platform_sleep_ms(10);
+    pid_t follower = flight_start(dir, 71, NULL, NULL, flag);
+    snprintf(path, sizeof path, "%s/events", dir);
+    bool waiting = false;
+    while (!waiting && platform_time_monotonic_ms() < deadline) {
+        waiting = flight_logged(path, "WAIT ", " 71.o\n");
+        if (!waiting)
+            platform_sleep_ms(10);
+    }
+    bool ok = crash ? kill(owner, SIGKILL) == 0 : flight_mark(dir, "release");
+    int rc = distcc_wait_child_until(owner, deadline);
+    int retry = distcc_wait_child_until(follower, deadline);
+    return ok && waiting && rc == (crash ? -SIGKILL : 75) && retry == 0;
+}
+
+static bool flight_clean(const char *dir)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/cache/tmp", dir);
+    DIR *tmp = opendir(path);
+    if (!tmp)
+        return false;
+    struct dirent *entry;
+    bool ok = true;
+    while ((entry = readdir(tmp)))
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
+            ok = false;
+    closedir(tmp);
+    return ok;
+}
+
+static bool flight_finish_writer(const char *dir, bool crash)
+{
+    char path[320];
+    if (crash && !flight_mark(dir, "release"))
+        return false;
+    /* Wait for exit, not just the last write, before triggering a sweep. */
+    snprintf(path, sizeof path, "%s/writer", dir);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return false;
+    int64_t deadline = platform_time_monotonic_ms() + 5000;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (platform_time_monotonic_ms() >= deadline) {
+            close(fd);
+            return false;
+        }
+        platform_sleep_ms(10);
+    }
+    close(fd);
+    snprintf(path, sizeof path, "%s/finished", dir);
+    if (unlink(path) != 0)
+        return false;
+    snprintf(path, sizeof path, "%s/release", dir);
+    return unlink(path) == 0;
+}
+
+static bool flight_recovery(const char *dir, bool crash)
+{
+    const char *flag = crash ? "-DADD=3" : "-DADD=7";
+    int before = flight_calls(dir);
+    if (!flight_one(dir, 70, "ZCC_DISABLE", flag) || !flight_mark(dir, "hold"))
+        return false;
+    if (!flight_takeover(dir, flag, crash) || !flight_output(dir, 71, 70) ||
+        !flight_finish_writer(dir, crash))
+        return false;
+    char path[320];
+    snprintf(path, sizeof path, "%s/events", dir);
+    if (!flight_output(dir, 71, 70) || !flight_one(dir, 113, NULL, flag) ||
+        !flight_output(dir, 113, 70) || flight_calls(dir) != before + 3)
+        return false;
+    /* A fresh miss sweeps the orphan only after both late writes succeeded. */
+    return (!crash || flight_one(dir, 109, NULL, "-DADD=12")) && flight_clean(dir) &&
+           unlink(path) == 0;
+}
+
+static bool flight_side_output(const char *dir, int id, const char *flag, const char *ext)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/%d.%s", dir, id, ext);
+    int before = flight_calls(dir);
+    for (int i = 0; i < 2; ++i) {
+        struct stat st;
+        if (!flight_one(dir, id, i ? "ZCC_VERIFIED" : NULL, flag) || stat(path, &st) != 0 ||
+            st.st_size == 0 || unlink(path) != 0)
+            return false;
+    }
+    return flight_one(dir, id, NULL, flag) && flight_calls(dir) == before + 2 &&
+           flight_clean(dir);
+}
+
+static bool flight_pair_matches(const char *dir)
+{
+    char path[320], line[512];
+    snprintf(path, sizeof path, "%s/125.d", dir);
+    FILE *dep = fopen(path, "r");
+    if (!dep)
+        return false;
+    bool ok = fgets(line, sizeof line, dep) && fgetc(dep) == EOF &&
+         ((!strcmp(line, "125.o: unit.c value.h\n") && flight_object(dir, 125, 123)) ||
+          (!strcmp(line, "125.o: unit.c value.h extra.h\n") && flight_object(dir, 125, 124)));
+    fclose(dep);
+    return ok;
+}
+
+static bool flight_no_install_locks(const char *dir, const char *root)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%s/%s", dir, root);
+    DIR *cache = opendir(path);
+    if (!cache)
+        return false;
+    struct dirent *entry;
+    bool ok = true;
+    while ((entry = readdir(cache)))
+        if (!strncmp(entry->d_name, "install.", 8))
+            ok = false;
+    closedir(cache);
+    return ok;
+}
+
+static bool flight_pair(const char *dir)
+{
+    if (!flight_mark(dir, "extra.h") ||
+        !flight_one(dir, 123, "ZCC_DISABLE", "-DADD=10") ||
+        !flight_one(dir, 124, "ZCC_DISABLE", "-DADD=11") ||
+        flight_object(dir, 123, 124) || !flight_mark(dir, "parallel"))
+        return false;
+    int before = flight_calls(dir);
+    pid_t a = flight_start(dir, 125, NULL, NULL, "-DADD=10");
+    pid_t b = flight_start_in(dir, 125, NULL, "a.sock", "-DADD=11", "cache2");
+    int64_t deadline = platform_time_monotonic_ms() + 10000;
+    while (flight_calls(dir) < before + 2 && platform_time_monotonic_ms() < deadline)
+        platform_sleep_ms(10);
+    bool ok = flight_calls(dir) == before + 2;
+    if (!flight_mark(dir, "release"))
+        ok = false;
+    int first = distcc_wait_child_until(a, deadline + 5000);
+    int second = distcc_wait_child_until(b, deadline + 5000);
+    char path[320];
+    snprintf(path, sizeof path, "%s/parallel", dir);
+    if (unlink(path) != 0)
+        ok = false;
+    snprintf(path, sizeof path, "%s/release", dir);
+    if (unlink(path) != 0 || !ok || first || second)
+        return false;
+    return flight_pair_matches(dir);
+}
+
+static bool flight_symlink(const char *dir, const char *name, const char *target)
+{
+    char path[320];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    return unlink(path) == 0 && flight_mark(dir, target) && symlink(target, path) == 0 &&
+           flight_one(dir, 1, NULL, "-DADD=13") &&
+           lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && flight_output(dir, 1, 0) &&
+           unlink(path) == 0;
+}
+
+static bool flight_blocked_stage(const char *dir)
+{
+    char path[320];
+    if (!flight_one(dir, 0, "ZCC_DISABLE", "-DADD=13"))
+        return false;
+    /* Allow named probe files but deny opendir during stage creation. */
+    snprintf(path, sizeof path, "%s/cache/tmp", dir);
+    if (chmod(path, 0300) != 0)
+        return false;
+    bool blocked = access(path, R_OK) != 0;
+    bool ok = flight_one(dir, 1, NULL, "-DADD=13");
+    if (chmod(path, 0700) != 0 || !ok)
+        return false;
+    snprintf(path, sizeof path, "%s/events", dir);
+    return flight_output(dir, 1, 0) &&
+           (!blocked || flight_logged(path, "BYPASS ", "staging unavailable"));
+}
+
+static int distcc_test_zcc_flight(void)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    test_make_tmpdir(dir, sizeof dir, "distcc", "flight");
+    TEST("mesh_distcc zcc: 32 implicit dep targets, policy isolation and killed publisher") {
+        snprintf(path, sizeof path, "%s/counter", dir);
+        pid_t build = fork();
+        if (build == 0) {
+            execlp("cc", "cc", "-std=c23", "-x", "c",
+                   "tests/harness/src/test_zcc_counter.c.fixture", "-o", path, (char *)NULL);
+            _exit(127);
+        }
+        ASSERT(build > 0 && distcc_wait_child(build) == 0);
+        snprintf(path, sizeof path, "%s/unit.c", dir);
+        FILE *src = fopen(path, "w");
+        ASSERT(src);
+        fprintf(src, "#include \"value.h\"\n#if ADD == 11\n#include \"extra.h\"\n#endif\n");
+        for (int i = 0; i < 64; ++i)
+            fprintf(src, "int f%d(int x) { return x * %d + VALUE + ADD; }\n", i, i);
+        ASSERT_EQ(fclose(src), 0);
+        snprintf(path, sizeof path, "%s/value.h", dir);
+        FILE *header = fopen(path, "w");
+        ASSERT(header);
+        fprintf(header, "#define VALUE 9\n");
+        ASSERT_EQ(fclose(header), 0);
+        int64_t baseline, shared, fixed, edited;
+        ASSERT(flight_batch(dir, 0, "ZCC_DISABLE", &baseline));
+        ASSERT_EQ(flight_calls(dir), 32);
+        ASSERT(flight_batch(dir, 32, NULL, &shared));
+        ASSERT_EQ(flight_calls(dir), 33);
+        ASSERT(flight_batch(dir, ZCC_FIXED_FIRST, NULL, &fixed));
+        ASSERT_EQ(flight_calls(dir), 65);
+        header = fopen(path, "w");
+        ASSERT(header);
+        fprintf(header, "#define VALUE 6\n");
+        ASSERT_EQ(fclose(header), 0);
+        ASSERT(flight_batch(dir, ZCC_EDIT_FIRST, NULL, &edited));
+        ASSERT_EQ(flight_calls(dir), 66);
+        printf("  zcc 32 callers: disabled 32 compiles %lld ms, fixed 32 compiles %lld ms, "
+               "cold shared 1 compile %lld ms, header edit 1 compile %lld ms\n",
+               (long long)baseline, (long long)fixed, (long long)shared, (long long)edited);
+        const char *modes[] = { "ZCC_VERIFIED", NULL, "ZCC_STRICT", "ZCC_VERIFIED" };
+        for (int i = 0; i < 4; ++i) {
+            pid_t pid = flight_start(dir, 64 + i, NULL, modes[i], i ? "-DADD=2" : "-DADD=1");
+            ASSERT_EQ(distcc_wait_child_until(pid, platform_time_monotonic_ms() + 15000), 0);
+            ASSERT_EQ(flight_calls(dir), 67 + i);
+            ASSERT(flight_output(dir, 64 + i, i ? 65 : ZCC_EDIT_FIRST));
+        }
+        ASSERT(flight_one(dir, 68, "ZCC_VERIFIED", "-DADD=8"));
+        ASSERT_EQ(flight_calls(dir), 71);
+        ASSERT(flight_one(dir, 69, NULL, "-DADD=8"));
+        ASSERT_EQ(flight_calls(dir), 72);
+        ASSERT(flight_output(dir, 69, 68));
+        ASSERT(flight_policies(dir));
+        ASSERT(flight_replay(dir));
+        ASSERT(flight_remote(dir));
+        ASSERT(flight_recovery(dir, true));
+        ASSERT(flight_recovery(dir, false));
+        ASSERT(flight_pair(dir));
+        ASSERT(flight_no_install_locks(dir, "cache"));
+        ASSERT(flight_no_install_locks(dir, "cache2"));
+        ASSERT(flight_no_install_locks(dir, "."));
+        ASSERT(flight_blocked_stage(dir));
+        ASSERT(flight_symlink(dir, "1.o", "target.o"));
+        ASSERT(flight_symlink(dir, "1.d", "target.d"));
+        ASSERT(flight_side_output(dir, 126, "-fstack-usage", "su"));
+        ASSERT(flight_side_output(dir, 127, "-save-temps=obj", "i"));
+        PASS();
+    }
+_test_next:
+    test_rm_rf_recursive(dir);
+    return failures;
 }
 
 static int distcc_test_zcc_peer_close(void)
@@ -1499,6 +2031,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_v2_loopback();
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
+    failures += distcc_test_zcc_flight();
     failures += distcc_test_zcc_peer_close();
     failures += distcc_test_zcc_auto_sock();
     failures += distcc_test_zcc_cross_lane_normalize();

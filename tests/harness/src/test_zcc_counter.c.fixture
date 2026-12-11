@@ -1,0 +1,62 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Count backend executions, excluding zcc's driver queries and -E probes. */
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/file.h>
+#include <time.h>
+#include <unistd.h>
+
+static bool wait_release(void)
+{
+    for (int i = 0; i < 1200; ++i) {
+        if (access("release", F_OK) == 0)
+            return true;
+        nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
+    }
+    return false;
+}
+
+static bool poison(const char *path)
+{
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    return fd >= 0 && write(fd, "bad", 3) == 3 && close(fd) == 0;
+}
+
+int main(int argc, char **argv)
+{
+    bool compile = false;
+    const char *obj = NULL, *dep = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-E") == 0 || strncmp(argv[i], "-print-", 7) == 0) {
+            compile = false;
+            break;
+        }
+        if (strcmp(argv[i], "-c") == 0)
+            compile = true;
+        if (i + 1 < argc && strcmp(argv[i], "-o") == 0)
+            obj = argv[i + 1];
+        if (i + 1 < argc && strcmp(argv[i], "-MF") == 0)
+            dep = argv[i + 1];
+    }
+    if (compile) {
+        int fd = open("calls", O_WRONLY | O_APPEND | O_CREAT, 0600);
+        if (fd < 0 || write(fd, "x", 1) != 1 || close(fd) != 0)
+            return 125;
+        if (access("parallel", F_OK) == 0 && !wait_release())
+            return 124;
+        if (access("hold", F_OK) == 0) {
+            int live = open("writer", O_CREAT | O_WRONLY, 0600);
+            if (live < 0 || flock(live, LOCK_EX) != 0 || unlink("hold") != 0 ||
+                !wait_release() || !obj || !dep)
+                return 124;
+            if (!poison(obj) || !poison(dep))
+                return 124;
+            return poison("finished") ? 75 : 125;
+        }
+    }
+    argv[0] = "cc";
+    execvp(argv[0], argv);
+    return 127;
+}

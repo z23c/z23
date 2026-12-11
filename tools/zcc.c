@@ -136,6 +136,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #endif
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
@@ -329,7 +330,8 @@ static bool store_atomic(const char *dir, const char *final_path,
                          const unsigned char *data, size_t len, mode_t mode)
 {
     char tmp[PATH_MAX];
-    if (snprintf(tmp, sizeof tmp, "%.3000s/.zcc.XXXXXX", dir) >= (int)sizeof tmp)
+    if (snprintf(tmp, sizeof tmp, "%s%s.zcc.XXXXXX", dir,
+                 strcmp(dir, "/") == 0 ? "" : "/") >= (int)sizeof tmp)
         return false;
     int fd = mkstemp(tmp);
     if (fd < 0)
@@ -369,6 +371,9 @@ static bool buf_replace_prefix(struct buf *b, const char *from, const char *to)
     return true;
 }
 
+static bool epoch_split_output(const char *output, char dir[PATH_MAX],
+                               const char **base);
+
 static bool write_buf_dest(struct buf *b, const char *dest, mode_t mode)
 {
 #if defined(__APPLE__)
@@ -383,12 +388,9 @@ static bool write_buf_dest(struct buf *b, const char *dest, mode_t mode)
     }
 #endif
     char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s", dest);
-    char *slash = strrchr(dir, '/');
-    if (slash)
-        *slash = '\0';
-    else
-        snprintf(dir, sizeof dir, ".");
+    const char *base;
+    if (!epoch_split_output(dest, dir, &base))
+        return false;
     return store_atomic(dir, dest, b->p, b->len, mode);
 }
 
@@ -521,11 +523,13 @@ struct plan {
      * complete cache entry owes one back. dep_path alone is not the same
      * question: a bare -MF names a file the compiler then never writes. */
     bool want_dep;
+    bool side_outputs;
     int dep_idx;          /* index of the -MF VALUE, or -1 */
     int dep_inline_idx;   /* index of a joined -MFvalue, or -1 */
     int mt_idx;           /* index of the -MT/-MQ VALUE, or -1 */
     int mt_inline_idx;    /* index of a joined -MTvalue/-MQvalue, or -1 */
     const char *mt_path;
+    const char *distcc_sock; /* resolved once for both keying and dispatch */
     char dep_buf[PATH_MAX];
     int *src;         /* indexes of .c inputs */
     int src_n;
@@ -769,6 +773,10 @@ static bool plan_flag_bypasses(struct plan *pl, const char *a)
         pl->bypass = "preprocessor-only invocation";
         return true;
     }
+    if (!strcmp(a, "-fstack-usage") || !strncmp(a, "-save-temps", 11) ||
+        !strncmp(a, "-fdump-", 7) || !strncmp(a, "-gsplit-dwarf", 13) ||
+        !strncmp(a, "-fsave-optimization-record", 26) || !strncmp(a, "-fcallgraph-info", 16))
+        pl->side_outputs = true;
     if (strcmp(a, "--coverage") == 0 || strncmp(a, "-fprofile", 9) == 0 ||
         strcmp(a, "-ftest-coverage") == 0) {
         pl->bypass = "coverage writes artifacts beside the object";
@@ -887,6 +895,16 @@ static void plan_resolve_dep_path(struct plan *pl, bool want_dep,
     }
 }
 
+static void plan_check_destinations(struct plan *pl)
+{
+    if (pl->want_dep && (!pl->dep_path || !strcmp(pl->dep_path, "-")))
+        pl->bypass = "no regular dependency destination";
+    struct stat st;
+    if ((lstat(pl->out_path, &st) == 0 && !S_ISREG(st.st_mode)) ||
+        (pl->dep_path && lstat(pl->dep_path, &st) == 0 && !S_ISREG(st.st_mode)))
+        pl->bypass = "non-regular output";
+}
+
 static void plan_build(struct plan *pl, int argc, char **argv)
 {
     pl->argv = argv;
@@ -922,6 +940,7 @@ static void plan_build(struct plan *pl, int argc, char **argv)
     }
     pl->want_dep = want_dep;
     plan_resolve_dep_path(pl, want_dep, dep_explicit);
+    plan_check_destinations(pl);
     plan_named_library_bypass(pl);
 }
 
@@ -2197,6 +2216,33 @@ static const struct rootmap *env_root_map(const struct plan *pl,
     return rm;
 }
 
+static bool dep_path_word(const unsigned char *s, size_t len);
+
+/* Only substitute a single unescaped Make word. Other implicit targets
+ * retain their output-specific key and the compiler's original escaping. */
+static bool implicit_dep_target(const struct plan *pl)
+{
+    return pl->want_dep && !pl->mt_path && pl->src_n == 1 && !link_may_run(pl) &&
+           dep_path_word((const unsigned char *)pl->out_path, strlen(pl->out_path));
+}
+
+static bool hash_execution_policy(struct sha3_256_ctx *h)
+{
+    /* Strict mode is stripped from the compiler environment. Architecture
+     * flags are hashed with argv in addition to the native machine type. */
+    /* The endpoint is bound after hashing all local inputs. */
+    hstr(h, "zcc:policy-v2");
+    hstr(h, "local");
+    hstr(h, getenv("ZCC_STRICT") ? "strict" : "normal");
+#if !defined(_WIN32)
+    struct utsname host;
+    if (uname(&host) != 0)
+        return false;
+    hstr(h, host.machine);
+#endif
+    return true;
+}
+
 static bool hash_compile_context(struct sha3_256_ctx *h, const struct plan *pl,
                                  const char *ccpath)
 {
@@ -2220,8 +2266,12 @@ static bool hash_compile_context(struct sha3_256_ctx *h, const struct plan *pl,
     }
     if (pl->want_dep) {
         hstr(h, rm ? "zcc:portable-dep-v1" : "zcc:local-dep-v1");
-        if (!rm && !pl->mt_path)
+        if (!rm && implicit_dep_target(pl))
+            hstr(h, "zcc:implicit-target-v1");
+        else if (!rm && !pl->mt_path) {
+            hstr(h, "zcc:fixed-target-v1");
             hstr(h, pl->out_path);
+        }
     }
     /* Compiler drivers read CPATH, SDKROOT, LANG, and custom selectors; the
      * allowlist in key_env_allowed() names the ones that can change output.
@@ -2262,7 +2312,7 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
 #else
     (void)cache_root;
 #endif
-    return hash_compile_context(h, pl, ccpath);
+    return hash_execution_policy(h) && hash_compile_context(h, pl, ccpath);
 }
 
 #if defined(__linux__)
@@ -3174,6 +3224,7 @@ static bool content_key(const struct plan *pl, const char *tmpdir,
                         const char *cache_root,
                         struct deps *d,
                         char out[HEXLEN + 1u],
+                        char *local_key,
                         struct distcc_preprocessed *remote)
 {
     struct preprocess_job first;
@@ -3200,6 +3251,17 @@ static bool content_key(const struct plan *pl, const char *tmpdir,
         return false;
     unsigned char dg[SHA3_256_OUTPUT_SIZE];
     sha3_256_finalize(&h, dg);
+    /* Derive both identities from one preprocessing pass. Only the
+     * endpoint-specific key may coordinate a distcc flight. */
+    if (pl->distcc_sock) {
+        if (local_key)
+            hex_of(dg, local_key);
+        sha3_256_init(&h);
+        hstr(&h, "zcc:distcc-v1");
+        hstr(&h, pl->distcc_sock);
+        hfield(&h, dg, sizeof dg);
+        sha3_256_finalize(&h, dg);
+    }
     hex_of(dg, out);
     return true;
 }
@@ -3383,7 +3445,7 @@ static off_t flight_offset(const char *key)
 }
 
 static bool flight_wait(int fd, const char *path, struct flock *lock,
-                        const struct plan *pl, bool *waited)
+                        const struct plan *pl, bool *waited, bool allow_read)
 {
     int64_t start = flight_clock_ms();
     while (start >= 0 && flight_current(fd, path)) {
@@ -3394,6 +3456,10 @@ static bool flight_wait(int fd, const char *path, struct flock *lock,
         if (!*waited)
             logline("WAIT", "concurrent content", pl);
         *waited = true;
+        /* Once the publisher exits, subscribers can rehash inputs and
+         * materialize verified bytes in parallel. Only a writer compiles. */
+        if (allow_read)
+            lock->l_type = F_RDLCK;
         int64_t now = flight_clock_ms();
         if (now < start || now - start >= 120000)
             break;
@@ -3404,10 +3470,9 @@ static bool flight_wait(int fd, const char *path, struct flock *lock,
 }
 
 static int flight_acquire(const struct cache *c, const char *key,
-                           const struct plan *pl, bool *waited)
+                           const struct plan *pl, bool *waited, bool allow_read)
 {
     char path[PATH_MAX];
-    *waited = false;
     off_t offset = flight_offset(key);
     if (offset < 0)
         return -1;
@@ -3417,7 +3482,7 @@ static int flight_acquire(const struct cache *c, const char *key,
         return -1;
     struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
                           .l_start = offset, .l_len = 1 };
-    if (flight_wait(fd, path, &lock, pl, waited))
+    if (flight_wait(fd, path, &lock, pl, waited, allow_read))
         return fd;
     close(fd);
     return -1;
@@ -4272,6 +4337,12 @@ static bool dep_sidecar(struct buf *data, const struct plan *pl, bool replay)
     char cwd[PATH_MAX];
     struct rootmap rm;
     if (!pl->want_dep || !getcwd(cwd, sizeof cwd) || !root_map(pl, cwd, &rm)) {
+        if (implicit_dep_target(pl)) {
+            const char *from = replay ? ZCC_MT_PLACEHOLDER : pl->out_path;
+            size_t n = strlen(from);
+            return data->len > n && data->p[n] == ':' &&
+                   buf_replace_prefix(data, from, replay ? pl->out_path : ZCC_MT_PLACEHOLDER);
+        }
         if (!pl->mt_path || !*pl->mt_path)
             return true;
         return replay ? buf_replace_prefix(data, ZCC_MT_PLACEHOLDER, pl->mt_path)
@@ -4291,12 +4362,41 @@ static bool dep_sidecar(struct buf *data, const struct plan *pl, bool replay)
     return ok;
 }
 
+/* Serialize paired installs across cache roots without creating lock files.
+ * Some filesystems or directory permissions preclude flock. In that case
+ * retain the usual per-file atomic renames. */
+static int destination_lock(const char *output)
+{
+    char dir[PATH_MAX];
+    const char *base;
+    if (!epoch_split_output(output, dir, &base))
+        return -1;
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0 && flock(fd, LOCK_EX) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool install_outputs(const struct plan *pl,
+                            struct buf *bin, mode_t bin_mode,
+                            struct buf *dep, mode_t dep_mode)
+{
+    int lock = destination_lock(pl->out_path);
+    bool ok = (!dep || write_buf_dest(dep, pl->dep_path, dep_mode)) &&
+              write_buf_dest(bin, pl->out_path, bin_mode);
+    if (lock >= 0)
+        close(lock);
+    return ok;
+}
+
 static bool serve(const struct cache *c, const char *ckey,
                   const struct plan *pl)
 {
     struct buf bin = { 0 }, dep = { 0 }, err = { 0 };
     struct zcc_result_meta meta;
-    struct stat bin_st, dep_st, err_st;
+    struct stat bin_st, dep_st = { 0 }, err_st;
     const char *reason = NULL;
     bool ok = false;
     if (!result_read_meta(c, ckey, pl, &meta, &reason))
@@ -4315,11 +4415,11 @@ static bool serve(const struct cache *c, const char *ckey,
         reason = "dep-restore";
         if (!dep_sidecar(&dep, pl, true))
             goto done;
-        if (!write_buf_dest(&dep, pl->dep_path, dep_st.st_mode & 07777u))
-            goto done;
     }
     reason = "bin-restore";
-    if (!write_buf_dest(&bin, pl->out_path, bin_st.st_mode & 07777u))
+    if (!install_outputs(pl, &bin, bin_st.st_mode & 07777u,
+                         pl->dep_path && (meta.flags & ZCC_RESULT_DEP) ? &dep : NULL,
+                         dep_st.st_mode & 07777u))
         goto done;
     if (err.len > 0)
         (void)!write(STDERR_FILENO, err.p, err.len);
@@ -4374,7 +4474,7 @@ static bool diagnostics_name_root(const struct plan *pl, const char *errfile)
 }
 
 static void store(const struct cache *c, const char *ckey,
-                  const struct plan *pl, const char *errfile)
+                  const struct plan *pl, const struct plan *job, const char *errfile)
 {
     char dir[PATH_MAX], dst[PATH_MAX];
     struct buf b = { 0 }, d = { 0 }, e = { 0 };
@@ -4382,7 +4482,9 @@ static void store(const struct cache *c, const char *ckey,
     struct stat st;
     if (!entry_dir(c, "obj", ckey, dir) || diagnostics_name_root(pl, errfile))
         return;
-    if (stat(pl->out_path, &st) != 0 || !read_file(pl->out_path, &b)) {
+    /* Another policy can independently install to the same destination.
+     * Read private bytes or hold the destination lock through publication. */
+    if (stat(job->out_path, &st) != 0 || !read_file(job->out_path, &b)) {
         buf_free(&b);
         return;
     }
@@ -4405,8 +4507,8 @@ static void store(const struct cache *c, const char *ckey,
      * error path is one more way to interfere with a concurrent store of the
      * same key. */
     long long added = 0;
-    if (pl->dep_path && is_regular(pl->dep_path)) {
-        if (!store_sidecar(c, ckey, dir, ".dep", pl->dep_path, pl,
+    if (job->dep_path && is_regular(job->dep_path)) {
+        if (!store_sidecar(c, ckey, dir, ".dep", job->dep_path, pl,
                            &meta, 1u, &d, &added))
             goto done;
     } else if (pl->want_dep) {
@@ -6040,11 +6142,11 @@ static int exec_direct(char **argv)
 
 static bool flight_revalidate(const struct cache *c, const struct plan *pl,
                                const char *key, struct deps *deps,
-                               struct distcc_preprocessed *remote)
+                               struct distcc_preprocessed *remote, char *local_key)
 {
     char fresh_key[HEXLEN + 1u];
     deps_free(deps);
-    return content_key(pl, c->tmp, c->root, deps, fresh_key, remote) &&
+    return content_key(pl, c->tmp, c->root, deps, fresh_key, local_key, remote) &&
            strcmp(key, fresh_key) == 0;
 }
 
@@ -6056,22 +6158,31 @@ static int flight_prepare(const struct cache *c, const struct plan *pl,
                            bool *have_deps, struct distcc_preprocessed *remote)
 {
     bool waited = false;
-    int fd = flight_acquire(c, key, pl, &waited);
-    if (fd < 0)
-        return -1;
-    if (waited) {
-        if (!flight_revalidate(c, pl, key, deps, remote)) {
-            close(fd);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool allow_read = attempt == 0;
+        int fd = flight_acquire(c, key, pl, &waited, allow_read);
+        if (fd < 0)
             return -1;
+        if (waited) {
+            if (!flight_revalidate(c, pl, key, deps, remote, NULL)) {
+                close(fd);
+                return -1;
+            }
+            *have_deps = true;
         }
-        *have_deps = true;
+        if (serve(c, key, pl)) {
+            close(fd);
+            bump(c, "hit");
+            logline("HIT", "concurrent content", pl);
+            return -2;
+        }
+        if (!allow_read || !waited)
+            return fd;
+        /* No valid publication (e.g. SIGKILL). Drop the read lock before
+         * competing for exclusive ownership, then recheck under it. */
+        close(fd);
     }
-    if (!serve(c, key, pl))
-        return fd;
-    close(fd);
-    bump(c, "hit");
-    logline("HIT", "concurrent content", pl);
-    return -2;
+    return -1;
 }
 
 static void audit_compare(bool audit, bool had_cached, const char *key,
@@ -6105,20 +6216,31 @@ static bool manifest_store(const struct cache *c, const char *pkey,
 }
 
 static void record_compilation(const struct cache *c, const struct plan *pl,
-                               const char *errfile, bool audit,
+                               const struct plan *job, const char *errfile, bool audit,
                                bool had_cached, const struct buf *cached,
                                const char *ckey, struct deps *deps,
                                const char *pkey, bool have_pkey,
-                               int *flight_fd, bool used_snapshot)
+                               int *flight_fd, bool offloaded, bool used_snapshot)
 {
     audit_compare(audit, had_cached, ckey, pl, cached);
+    if (audit) {
+        bump(c, "miss");
+        logline("MISS", "audit: comparison only", pl);
+        return;
+    }
     /* The shared remote compile consumes the same frozen source as the
      * content key. A local compile or a separate remote -E can read newer
      * inputs and needs revalidation. Probe manifests also require live inputs. */
-    bool stable = (used_snapshot && !have_pkey) ||
-                  flight_revalidate(c, pl, ckey, deps, NULL);
-    if (stable)
-        store(c, ckey, pl, errfile);
+    char local_key[HEXLEN + 1u];
+    bool stable = (offloaded && used_snapshot && !have_pkey) ||
+                  flight_revalidate(c, pl, ckey, deps, NULL, local_key);
+    if (stable) {
+        store(c, ckey, pl, job, errfile);
+        /* A separate remote -E also needs revalidation, but its object
+         * must never become a local compiler result. */
+        if (pl->distcc_sock && !offloaded)
+            store(c, local_key, pl, job, errfile);
+    }
     if (*flight_fd >= 0) {
         close(*flight_fd);
         *flight_fd = -1;
@@ -6237,7 +6359,8 @@ static int zcc_content_lookup(struct cache *c, const struct plan *pl,
                               bool have_pkey, bool audit, struct deps *deps,
                               bool *have_deps, struct distcc_preprocessed *remote)
 {
-    if (!content_key(pl, c->tmp, c->root, deps, ckey, remote)) {
+    char local_key[HEXLEN + 1u];
+    if (!content_key(pl, c->tmp, c->root, deps, ckey, local_key, remote)) {
         /* The -E probe did not work here. Run the real compiler, but say
          * so: an invocation that silently declines to be cached is a
          * performance bug nobody can see. A -MT value left unconsumed
@@ -6248,7 +6371,8 @@ static int zcc_content_lookup(struct cache *c, const struct plan *pl,
         return -1;
     }
     *have_deps = true;
-    if (!audit && serve(c, ckey, pl)) {
+    if (!audit && (serve(c, ckey, pl) ||
+                   (pl->distcc_sock && serve(c, local_key, pl)))) {
         bool wrote = have_pkey && *have_deps &&
                      manifest_write(c, pkey, ckey, deps);
         deps_free(deps);
@@ -6420,7 +6544,7 @@ static int zcc_distcc_flag_skip(const char *a)
 
 static bool zcc_distcc_plan_ok(const struct plan *pl)
 {
-    return pl->src_n == 1 && pl->blob_n == 0 && pl->rsp_n == 0 &&
+    return !pl->side_outputs && pl->src_n == 1 && pl->blob_n == 0 && pl->rsp_n == 0 &&
            pl->out_path && strcmp(pl->out_path, "-") != 0;
 }
 
@@ -6832,10 +6956,9 @@ static bool zcc_distcc_dep_path_ok(const char *path)
 
 static bool zcc_distcc_share_preproc(const struct plan *pl, bool audit)
 {
-    struct sockaddr_un un;
-    char sock[sizeof(un.sun_path)], flags[ZCC_DISTCC_MAX_FLAGS];
+    char flags[ZCC_DISTCC_MAX_FLAGS];
     size_t len;
-    if (audit || !zcc_distcc_sock(sock, sizeof(sock)) ||
+    if (audit || !pl->distcc_sock ||
         !zcc_distcc_collect_flags(pl, NULL, flags, sizeof(flags), &len) ||
         !zcc_distcc_share_flags(pl))
         return false;
@@ -6998,9 +7121,7 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
 {
     if (obs_out)
         memset(obs_out, 0, sizeof(*obs_out));
-    struct sockaddr_un un_probe;
-    char sock_buf[sizeof(un_probe.sun_path)];
-    const char *sock = zcc_distcc_sock(sock_buf, sizeof(sock_buf));
+    const char *sock = pl->distcc_sock;
     if (!sock || !sock[0])
         return false;
     char flags[ZCC_DISTCC_MAX_FLAGS];
@@ -7065,27 +7186,127 @@ static bool zcc_distcc_try_compile(const struct cache *c, const struct plan *pl,
 }
 #endif
 
-/* Miss (or audit): run the real compiler, capturing stderr so a later
- * hit can reproduce the warnings the developer would have seen. */
-static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
-                            char **cc_argv, const char *ckey,
-                            const char *pkey, bool have_pkey, bool audit,
-                            struct deps *deps, int flight_fd,
-                            struct distcc_preprocessed *remote)
+static bool read_staged(const char *path, struct buf *bytes, mode_t *mode)
 {
-    char errfile[PATH_MAX];
-    snprintf(errfile, sizeof errfile, "%.3000s/err.%d", c->tmp,
-             (int)getpid());
+    struct stat st;
+    int fd = result_open(path, &st);
+    if (fd < 0)
+        return false;
+    *mode = st.st_mode & 0777u;
+    bool ok = st.st_size > 0 && result_read_buf(fd, bytes, (uint64_t)st.st_size);
+    return close(fd) == 0 && ok;
+}
 
-    struct buf cached_before = { 0 };
-    bool had_cached = audit && audit_read_cached(c, ckey, &cached_before);
+static bool install_staged(const struct plan *pl,
+                           const struct plan *job)
+{
+    struct buf bin = { 0 }, dep = { 0 };
+    mode_t bin_mode, dep_mode = 0;
+    bool ok = read_staged(job->out_path, &bin, &bin_mode) &&
+              (!pl->want_dep || read_staged(job->dep_path, &dep, &dep_mode)) &&
+              install_outputs(pl, &bin, bin_mode, pl->want_dep ? &dep : NULL, dep_mode);
+    buf_free(&bin);
+    buf_free(&dep);
+    return ok;
+}
 
+/* A killed lock owner may leave a compiler running. Give even the separate
+ * distcc -E child private destinations. Only the parent installs results. */
+static bool stage_outputs(struct plan *job, const struct plan *pl,
+                          char *object, char *mf)
+{
+    job->argv = zcl_calloc((size_t)pl->argc + 5u, sizeof(char *), "zcc staged argv");
+    if (!job->argv)
+        return false;
+    memcpy(job->argv, pl->argv, (size_t)pl->argc * sizeof(char *));
+    job->argv[pl->out_idx] = object;
+    job->out_path = object;
+    if (pl->want_dep) {
+        char *dep = mf + 3; /* skip the joined -MF prefix */
+        job->dep_path = dep;
+        if (pl->dep_idx > pl->dep_inline_idx)
+            job->argv[pl->dep_idx] = dep;
+        else if (pl->dep_inline_idx >= 0)
+            job->argv[pl->dep_inline_idx] = mf;
+        else {
+            job->argv[job->argc++] = (char *)"-MF";
+            job->dep_idx = job->argc;
+            job->argv[job->argc++] = dep;
+        }
+        pp_append_dep_target(pl, job->argv, &job->argc);
+        if (!pl->mt_path)
+            job->mt_idx = job->argc - 1;
+    }
+    return true;
+}
+
+/* Lock the directory itself as the ownership marker. Serialize creation
+ * with scans so a new job is never visible to a sweeper before flock.
+ * The compiler inherits the lock across exec so a killed parent cannot
+ * expose an active writer to the next sweep. */
+static int lock_stage(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void remove_stage(int fd, const char *path)
+{
+    DIR *files = fdopendir(fd);
+    if (!files) {
+        close(fd);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(files))) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
+            (void)unlinkat(fd, entry->d_name, 0);
+    }
+    (void)rmdir(path);
+    closedir(files);
+}
+
+static int create_stage(const struct cache *c, char dir[PATH_MAX])
+{
+    DIR *tmp = opendir(c->tmp);
+    if (!tmp)
+        return -1;
+    int owner = -1;
+    if (flock(dirfd(tmp), LOCK_EX) == 0) {
+        struct dirent *entry;
+        while ((entry = readdir(tmp))) {
+            if (strncmp(entry->d_name, "job.", 4) || strlen(entry->d_name) != 10)
+                continue;
+            snprintf(dir, PATH_MAX, "%.3000s/%.10s", c->tmp, entry->d_name);
+            int stale = lock_stage(dir);
+            if (stale >= 0)
+                remove_stage(stale, dir);
+        }
+        snprintf(dir, PATH_MAX, "%.3000s/job.XXXXXX", c->tmp);
+        if (mkdtemp(dir)) {
+            owner = lock_stage(dir);
+            if (owner < 0)
+                rmdir(dir);
+        }
+    }
+    closedir(tmp);
+    return owner;
+}
+
+static int run_staged(const struct cache *c, const struct plan *job,
+                      const char *errfile, bool audit, bool *offloaded,
+                      struct distcc_preprocessed *remote)
+{
     struct zcc_distcc_obs obs = { 0 };
     int rc = 0;
-    bool offloaded = !audit && zcc_distcc_try_compile(c, pl, errfile, &obs, remote);
-    if (!offloaded) {
+    *offloaded = !audit && zcc_distcc_try_compile(c, job, errfile, &obs, remote);
+    if (!*offloaded) {
         int64_t t0 = obs.sock[0] ? flight_clock_ms() : -1;
-        rc = run_argv(cc_argv, NULL, errfile);
+        rc = run_argv(job->argv, NULL, errfile);
         if (rc == 0 && t0 >= 0 && obs.preproc_len > 0) {
             int64_t t1 = flight_clock_ms();
             if (t1 >= t0)
@@ -7098,15 +7319,67 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
         (void)!write(STDERR_FILENO, errbytes.p, errbytes.len);
     buf_free(&errbytes);
 
+    return rc;
+}
+
+#define ZCC_CACHE_BYPASS INT_MIN
+
+/* Miss (or audit): run the real compiler, capturing stderr so a later
+ * hit can reproduce the warnings the developer would have seen. */
+static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
+                            const char *ckey,
+                            const char *pkey, bool have_pkey, bool audit,
+                            struct deps *deps, int flight_fd,
+                            struct distcc_preprocessed *remote)
+{
+    char dir[PATH_MAX], object[PATH_MAX], mf[PATH_MAX], errfile[PATH_MAX];
+    struct plan job = *pl;
+    int owner = create_stage(c, dir);
+    if (owner < 0) {
+        logline("BYPASS", "staging unavailable", pl);
+        flight_release(flight_fd);
+        deps_free(deps);
+        return ZCC_CACHE_BYPASS;
+    }
+    snprintf(object, sizeof object, "%.3020s/result.o", dir);
+    snprintf(mf, sizeof mf, "-MF%.3020s/result.d", dir);
+    snprintf(errfile, sizeof errfile, "%.3020s/err", dir);
+    /* Auxiliary files follow -o. Keep the original argv and serialize direct
+     * writes with installs, even if the compiler outlives this process. */
+    int direct = -1;
+    if (pl->side_outputs) {
+        direct = destination_lock(pl->out_path);
+        if (direct >= 0)
+            (void)fcntl(direct, F_SETFD, 0);
+    } else if (!stage_outputs(&job, pl, object, mf)) {
+        remove_stage(owner, dir);
+        flight_release(flight_fd);
+        deps_free(deps);
+        return ZCC_CACHE_BYPASS;
+    }
+
+    struct buf cached_before = { 0 };
+    bool had_cached = audit && !pl->distcc_sock && audit_read_cached(c, ckey, &cached_before);
+
+    bool offloaded;
+    int rc = run_staged(c, &job, errfile, audit, &offloaded, remote);
+    if (rc == 0 && !pl->side_outputs && !install_staged(pl, &job)) {
+        fprintf(stderr, "zcc: cannot install compile outputs for %s\n", pl->out_path);
+        rc = 1;
+    }
     if (rc == 0) {
-        record_compilation(c, pl, errfile, audit, had_cached,
+        record_compilation(c, pl, &job, errfile, audit, had_cached,
                            &cached_before, ckey, deps, pkey, have_pkey,
-                           &flight_fd, offloaded && remote && remote->captured);
+                           &flight_fd, offloaded, remote && remote->captured);
     }
     buf_free(&cached_before);
     flight_release(flight_fd);
     deps_free(deps);
-    unlink(errfile);
+    if (direct >= 0)
+        close(direct);
+    if (!pl->side_outputs)
+        free(job.argv);
+    remove_stage(owner, dir);
     return rc;
 }
 
@@ -7176,8 +7449,6 @@ static bool zcc_special_command(int argc, char **argv, int *rc)
     return false;
 }
 
-#define ZCC_CACHE_BYPASS INT_MIN
-
 /* ZCC_CACHE_BYPASS leaves the caller to run the compiler directly. */
 static int zcc_cached_compile(struct cache *c, const struct plan *pl,
                                bool audit, struct distcc_preprocessed *remote)
@@ -7220,7 +7491,7 @@ static int zcc_cached_compile(struct cache *c, const struct plan *pl,
     if (staged == 2)
         return ZCC_CACHE_BYPASS;
 
-    return zcc_compile_miss(c, pl, pl->argv, ckey, pkey, have_pkey, audit,
+    return zcc_compile_miss(c, pl, ckey, pkey, have_pkey, audit,
                             &deps, flight_fd, remote);
 }
 
@@ -7249,6 +7520,11 @@ static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
         return zcc_run_uncached(&pl, cc_argv, replace_on_bypass);
 
     const bool audit = getenv("ZCC_AUDIT") != NULL;
+#if !defined(_WIN32)
+    char sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (zcc_distcc_plan_ok(&pl))
+        pl.distcc_sock = zcc_distcc_sock(sock, sizeof sock);
+#endif
     struct distcc_preprocessed saved = { 0 };
     struct distcc_preprocessed *remote =
         zcc_distcc_share_preproc(&pl, audit) ? &saved : NULL;
