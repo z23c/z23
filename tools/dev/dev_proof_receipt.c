@@ -14,8 +14,12 @@
 
 #include "base/hex.h"
 #include "base/serialize_le.h"
+#include "platform/private_file.h"
 #include "sha3/sha3.h"
 
+#if !defined(_WIN32)
+#include <errno.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -89,7 +93,7 @@ static bool dimension_complete(const struct zcl_dev_proof_dimension *dim)
 {
     if (!dim || dim->failed != 0 || dim->skipped != 0 ||
         dim->ran > dim->selected || dim->reused > dim->selected ||
-        dim->ran + dim->reused != dim->selected)
+        dim->ran != dim->selected - dim->reused)
         return false;
     return dim->selected == 0 || root_nonzero(dim->receipt_root);
 }
@@ -181,7 +185,7 @@ static bool serialize_body(const struct zcl_dev_acceptance_receipt_v1 *receipt,
     *p++ = receipt->local_commit_len;
     *p++ = receipt->remote_base_len;
     *p++ = 0;
-    *p++ = 0;
+    *p++ = receipt->coverage_required ? 1u : 0u;
     put_bytes(&p, receipt->local_commit, ZCL_DEV_PROOF_OID_MAX);
     put_bytes(&p, receipt->remote_base, ZCL_DEV_PROOF_OID_MAX);
     const uint8_t *roots[PROOF_FIXED_ROOTS] = {
@@ -225,10 +229,12 @@ bool zcl_dev_proof_receipt_serialize(
     return (size_t)(p - out) == ZCL_DEV_PROOF_WIRE_BYTES;
 }
 
-/* The two reserved bytes between the commit lengths and the commits. */
-static bool parse_reserved(const uint8_t **p)
+static bool parse_flags(const uint8_t **p, bool signed_record,
+                        struct zcl_dev_acceptance_receipt_v1 *out)
 {
-    return *(*p)++ == 0 && *(*p)++ == 0;
+    if (*(*p)++ != 0 || **p > (signed_record ? 1u : 0u)) return false;
+    out->coverage_required = *(*p)++ != 0;
+    return true;
 }
 
 static void parse_dimensions(const uint8_t **p,
@@ -272,7 +278,7 @@ bool zcl_dev_proof_receipt_parse(
         return false;
     parsed.local_commit_len = *p++;
     parsed.remote_base_len = *p++;
-    if (!parse_reserved(&p))
+    if (!parse_flags(&p, signed_record, &parsed))
         return false;
     get_bytes(&p, parsed.local_commit, ZCL_DEV_PROOF_OID_MAX);
     get_bytes(&p, parsed.remote_base, ZCL_DEV_PROOF_OID_MAX);
@@ -481,7 +487,7 @@ bool zcl_dev_proof_receipt_signer_is_local(
            present && zcl_dev_proof_ct_equal(own, receipt->signer_pubkey, sizeof(own));
 }
 
-bool zcl_dev_proof_receipt_toolchain_check(
+static bool receipt_toolchain_match(
     const struct zcl_dev_acceptance_receipt_v1 *receipt,
     const uint8_t host_compiler[ZCL_DEV_PROOF_ROOT_BYTES],
     const uint8_t host_flags[ZCL_DEV_PROOF_ROOT_BYTES],
@@ -492,10 +498,6 @@ bool zcl_dev_proof_receipt_toolchain_check(
     if (!receipt || !host_compiler || !host_flags || !host_environment ||
         !host_build_graph)
         return fail(why, why_len, "receipt_identity_invalid");
-    if (zcl_dev_proof_receipt_signer_is_local(receipt)) {
-        if (why && why_len) why[0] = 0;
-        return true; /* this box's own proof: today's behaviour, unchanged */
-    }
     struct { const char *name; const uint8_t *theirs, *ours; } rows[] = {
         {"compiler_root", receipt->compiler_root, host_compiler},
         {"flags_root", receipt->flags_root, host_flags},
@@ -515,6 +517,32 @@ bool zcl_dev_proof_receipt_toolchain_check(
     return true;
 }
 
+bool zcl_dev_proof_receipt_toolchain_check(
+    const struct zcl_dev_acceptance_receipt_v1 *receipt,
+    const uint8_t host_compiler[32], const uint8_t host_flags[32],
+    const uint8_t host_environment[32], const uint8_t host_build_graph[32],
+    char *why, size_t why_len)
+{
+    if (host_compiler && host_flags && host_environment && host_build_graph &&
+        zcl_dev_proof_receipt_signer_is_local(receipt)) {
+        if (why && why_len) why[0] = 0;
+        return true;
+    }
+    return receipt_toolchain_match(receipt, host_compiler, host_flags,
+                                   host_environment, host_build_graph, why, why_len);
+}
+
+static bool receipt_current_signer(const struct zcl_dev_acceptance_receipt_v1 *receipt,
+                                   char *why, size_t why_len)
+{
+    struct zcl_dev_proof_signer_check check = {0};
+    memcpy(check.pubkey, receipt->signer_pubkey, sizeof(check.pubkey));
+    const char *reason = NULL;
+    if (!zcl_dev_proof_signer_recheck(&check, 1, &reason) || !check.trusted)
+        return fail(why, why_len, reason ? reason : ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN);
+    return true;
+}
+
 bool zcl_dev_proof_receipt_admit(
     const struct zcl_dev_acceptance_receipt_v1 *receipt,
     const char *local_commit, const char *remote_base,
@@ -524,9 +552,11 @@ bool zcl_dev_proof_receipt_admit(
     if (!zcl_dev_proof_receipt_validate(receipt, local_commit, remote_base,
                                         why, why_len))
         return false;
+    if (receipt->coverage_required && !capture)
+        return fail(why, why_len, "coverage_receiver_policy_required");
     if (zcl_dev_proof_receipt_signer_is_local(receipt))
         return true;
-    uint8_t h[4][ZCL_DEV_PROOF_ROOT_BYTES];
+    uint8_t h[4][ZCL_DEV_PROOF_ROOT_BYTES] = {0};
     char cause[96] = "no_capture_in_this_binary";
     if (!capture || !capture(ctx, h, cause, sizeof(cause))) {
         if (why && why_len)
@@ -535,8 +565,52 @@ bool zcl_dev_proof_receipt_admit(
                            cause[0] ? cause : "capture_failed");
         return false;
     }
-    return zcl_dev_proof_receipt_toolchain_check(receipt, h[0], h[1], h[2],
-                                                 h[3], why, why_len);
+    /* Capture may outlast a grant. A key becoming local during capture
+     * must not waive the comparison either. */
+    if (!receipt_toolchain_match(receipt, h[0], h[1], h[2], h[3], why, why_len))
+        return false;
+    return receipt_current_signer(receipt, why, why_len);
+}
+
+static bool proof_path_absent(const char *path)
+{
+#if defined(_WIN32)
+    return platform_private_path_absent(path);
+#else
+    /* A non-directory where a parent should be is a malformed cache. */
+    return platform_private_path_absent(path) && errno == ENOENT;
+#endif
+}
+
+bool zcl_dev_proof_plain_paths(const char *root, const char *local, const char *base,
+                               char *why, size_t why_len)
+{
+    if (!root || !local || !base)
+        return fail(why, why_len, "receipt_identity_invalid");
+    /* Sidecars can veto plain admission, never waive a signed requirement. */
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/.cache/zcl-dev-proof/coverage/%s-%s.coverage",
+                     root, local, base);
+    if (n < 0 || (size_t)n >= sizeof(path) || !proof_path_absent(path))
+        return fail(why, why_len, "coverage_receiver_policy_required");
+    n = snprintf(path, sizeof(path), "%s/.cache/zcl-dev-proof/observations.%s-%s",
+                 root, local, base);
+    if (n < 0 || (size_t)n >= sizeof(path) || !proof_path_absent(path))
+        return fail(why, why_len, "coverage_missing");
+    return true;
+}
+
+bool zcl_dev_proof_receipt_settle_local(
+    const struct zcl_dev_acceptance_receipt_v1 *receipt, const char *root,
+    const char *local, const char *base, char *why, size_t why_len)
+{
+    if (!zcl_dev_proof_plain_paths(root, local, base, why, why_len)) return false;
+    if (!receipt || receipt->coverage_required)
+        return fail(why, why_len, "coverage_missing");
+    if (!receipt_current_signer(receipt, why, why_len)) return false;
+    if (!zcl_dev_proof_receipt_signer_is_local(receipt))
+        return fail(why, why_len, "coverage_missing");
+    return true;
 }
 
 bool zcl_dev_proof_child_receipt_create(

@@ -29,8 +29,9 @@ bool zcl_dev_observation_record(const char *store_root,
     uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len);
 
 /* Admit an explicit required root set. Invalid signatures and wrong-key/group
- * leaves are ineligible, not vetoes. An absent addressed object or an
- * eligible PASS/FAIL contradiction refuses. This does not claim that the
+ * leaves are ineligible, not vetoes. Missing or corrupt addressed objects,
+ * loss of signer trust at settlement and eligible contradictions refuse.
+ * This does not claim that the
  * supplied root set is complete; proof-set coverage must establish that. */
 enum zcl_dev_observation_verdict zcl_dev_observation_admit(
     const char *store_root,

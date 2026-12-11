@@ -87,7 +87,7 @@ static bool obs_load_eligible(const char *store_root,
     const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES],
     const uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES], const char *group,
     enum zcl_dev_verdict_leaf_verdict *verdict, bool *unavailable,
-    bool *missing)
+    bool *missing, bool *corrupt, uint8_t producer[32])
 {
     uint8_t *wire = NULL;
     size_t len = 0;
@@ -102,19 +102,23 @@ static bool obs_load_eligible(const char *store_root,
     }
     struct zcl_dev_verdict_leaf_v1 leaf;
     char why[80];
-    bool eligible = zcl_dev_verdict_leaf_parse(wire, len, &leaf, why,
-                                               sizeof(why)) &&
-                    obs_root_matches(&leaf, root) &&
+    *corrupt = !zcl_dev_verdict_leaf_parse(wire, len, &leaf, why, sizeof(why)) ||
+               !obs_root_matches(&leaf, root);
+    bool eligible = !*corrupt &&
                     zcl_dev_verdict_leaf_verify(&leaf, key, group, why,
                                                 sizeof(why));
     free(wire);
-    if (eligible) *verdict = leaf.verdict;
+    if (eligible) {
+        *verdict = leaf.verdict;
+        memcpy(producer, leaf.producer_pubkey, 32);
+    }
     return eligible;
 }
 
 struct obs_tally {
-    bool pass, fail, absent, unreadable;
-    size_t ineligible;
+    bool pass, fail, absent, unreadable, corrupt, overflow;
+    size_t ineligible, signer_count;
+    struct zcl_dev_proof_signer_check signers[ZCL_DEV_PROOF_SIGNER_MAX_CHECKS];
 };
 
 static void obs_tally_roots(struct obs_tally *t, const char *store_root,
@@ -123,21 +127,41 @@ static void obs_tally_roots(struct obs_tally *t, const char *store_root,
 {
     for (size_t i = 0; i < n_roots; i++) {
         enum zcl_dev_verdict_leaf_verdict verdict = 0;
-        bool missing = false, unavailable = false;
+        bool missing = false, unavailable = false, corrupt = false;
+        uint8_t producer[32];
         if (!obs_load_eligible(store_root, roots[i], key, group,
-                               &verdict, &unavailable, &missing)) {
+                               &verdict, &unavailable, &missing, &corrupt, producer)) {
             if (!unavailable) t->ineligible++;
+            t->corrupt |= corrupt;
             t->absent |= missing;
             t->unreadable |= unavailable && !missing;
             continue;
         }
         t->pass |= verdict == ZCL_DEV_VERDICT_LEAF_PASS;
         t->fail |= verdict == ZCL_DEV_VERDICT_LEAF_FAIL;
+        size_t j = 0;
+        while (j < t->signer_count &&
+               !zcl_dev_proof_ct_equal(t->signers[j].pubkey, producer, 32)) j++;
+        if (j < t->signer_count) continue;
+        if (j == ZCL_DEV_PROOF_SIGNER_MAX_CHECKS) t->overflow = true;
+        else memcpy(t->signers[t->signer_count++].pubkey, producer, 32);
     }
 }
 
+static const char *obs_settlement_error(struct obs_tally *t)
+{
+    if (t->corrupt) return "observation_object_corrupt";
+    if (t->overflow) return "observation_signer_limit";
+    const char *reason = NULL;
+    if (!zcl_dev_proof_signer_recheck(t->signers, t->signer_count, &reason))
+        return reason ? reason : ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE;
+    for (size_t i = 0; i < t->signer_count; i++)
+        if (!t->signers[i].trusted) return ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN;
+    return NULL;
+}
+
 static enum zcl_dev_observation_verdict obs_tally_verdict(
-    const struct obs_tally *t, char *why, size_t why_len)
+    struct obs_tally *t, char *why, size_t why_len)
 {
     if (t->pass && t->fail) {
         (void)obs_fail(why, why_len, "proof_observation_conflict");
@@ -149,6 +173,11 @@ static enum zcl_dev_observation_verdict obs_tally_verdict(
         return ZCL_DEV_OBSERVATION_MISSING;
     }
     if (t->pass || t->fail) {
+        const char *reason = obs_settlement_error(t);
+        if (reason) {
+            (void)obs_fail(why, why_len, reason);
+            return ZCL_DEV_OBSERVATION_MISSING;
+        }
         if (why && why_len) why[0] = 0;
         return t->pass ? ZCL_DEV_OBSERVATION_PASS : ZCL_DEV_OBSERVATION_FAIL;
     }

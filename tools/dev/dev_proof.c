@@ -25,6 +25,11 @@
 #include "dev_proof_rootless_vmmr_skip.h"
 #include "dev_proof_retry_evidence.h"
 #include "dev_proof_observation.h"
+#include "dev_proof_coverage.h"
+#include "dev_proof_observation_lookup.h"
+#include "dev_proof_observation_walk.h"
+#include "dev_proof_remote.h"
+#include "dev_proof_signer.h"
 #include "proof_dependencies.h"
 #include "devloop.h"
 #include "test_group_catalog.h"
@@ -930,8 +935,136 @@ static bool read_exact_file(const char *path, uint8_t *out, size_t size)
     return tail == 0;
 }
 
+static bool replay_refuse(char *why, size_t cap, const char *reason)
+{
+    proof_why(why, cap, reason);
+    return false;
+}
+
+static bool replay_group(const char *store, const struct zcl_dev_proof_replay_policy *p,
+    const struct zcl_dev_coverage_log_row *row, uint64_t now,
+    const struct zcl_dev_observation_leaf *leaves, size_t count, char *why, size_t cap)
+{
+    uint8_t roots[ZCL_DEV_OBSERVATION_MAX_ROOTS][32];
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        const struct zcl_dev_verdict_leaf_v1 *leaf = &leaves[i].leaf;
+        if (!zcl_dev_observation_group_matches(leaf, row->group_len, row->group) ||
+            !zcl_dev_proof_ct_equal(leaf->key, row->key, 32)) continue;
+        if (n == ZCL_DEV_OBSERVATION_MAX_ROOTS)
+            return replay_refuse(why, cap, ZCL_DEV_COVERAGE_WHY_STORE_TOO_MANY);
+        memcpy(roots[n++], leaves[i].root, 32);
+    }
+    struct zcl_dev_observation_query query = {
+        .group = row->group, .now_unix = now,
+        .max_age_seconds = p->max_age_seconds, .max_future_seconds = p->max_future_seconds,
+        .required_independent_domains = p->required_independent_domains
+    };
+    memcpy(query.key, row->key, 32);
+    struct zcl_dev_observation_result_detail result;
+    zcl_dev_observation_lookup_local(store, &query, roots, n, true,
+                                     p->domains, p->domain_count, &result);
+    if (result.result == ZCL_DEV_OBSERVATION_CONFLICT_EVIDENCE || result.fail_count)
+        return replay_refuse(why, cap, ZCL_DEV_COVERAGE_WHY_CONFLICT);
+    if (result.result != ZCL_DEV_OBSERVATION_PASS_EVIDENCE || result.invalid_count)
+        return replay_refuse(why, cap, result.stale_count ? "coverage_observation_stale"
+                                                        : ZCL_DEV_COVERAGE_WHY_OBSERVATION_REFUSED);
+    return true;
+}
+
+/* One final trust read covers the receipt, manifest and every receiver
+ * domain. Per-group reads alone could accept grants that never coexisted. */
+static bool replay_trust(const struct zcl_dev_proof_replay_policy *p,
+    const uint8_t receipt_key[32], const uint8_t manifest_key[32], char *why, size_t cap)
+{
+    struct zcl_dev_proof_signer_check checks[ZCL_DEV_PROOF_SIGNER_MAX_CHECKS] = {0};
+    size_t n = 0;
+    for (size_t i = 0; i < p->domain_count + 2; i++) {
+        const uint8_t *key = i == 0 ? receipt_key : i == 1 ? manifest_key :
+                             p->domains[i - 2].producer_pubkey;
+        size_t j = 0;
+        while (j < n && !zcl_dev_proof_ct_equal(checks[j].pubkey, key, 32)) j++;
+        if (j < n) continue;
+        if (n == ZCL_DEV_PROOF_SIGNER_MAX_CHECKS)
+            return replay_refuse(why, cap, "coverage_signer_limit");
+        memcpy(checks[n++].pubkey, key, 32);
+    }
+    const char *reason = NULL;
+    if (!zcl_dev_proof_signer_recheck(checks, n, &reason) || reason)
+        return replay_refuse(why, cap, reason ? reason : ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
+    for (size_t i = 0; i < n; i++)
+        if (!checks[i].trusted)
+            return replay_refuse(why, cap, ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN);
+    return true;
+}
+
+static bool replay_coverage(const char *store, const uint8_t *wire, size_t size,
+    const struct zcl_dev_acceptance_receipt_v1 *r,
+    const struct zcl_dev_proof_replay_policy *p, char *why, size_t cap)
+{
+    struct zcl_dev_coverage_binding binding = {
+        .local_commit_len = r->local_commit_len, .remote_base_len = r->remote_base_len,
+        .policy_version = r->policy_version
+    };
+    memcpy(binding.local_commit, r->local_commit, sizeof(binding.local_commit));
+    memcpy(binding.remote_base, r->remote_base, sizeof(binding.remote_base));
+    memcpy(binding.child_set_root, r->child_set_root, 32);
+    memcpy(binding.impact_policy_root, r->impact_policy_root, 32);
+    const struct zcl_dev_proof_dimension *test = &r->dimensions[ZCL_DEV_PROOF_TEST];
+    if (test->selected != test->ran || test->reused)
+        return replay_refuse(why, cap, ZCL_DEV_COVERAGE_WHY_COUNT_MISMATCH);
+    const size_t header = ZCL_DEV_COVERAGE_WIRE_BYTES;
+    if (!zcl_dev_coverage_manifest_verify_required(store, wire, header, wire + header,
+            size - header, &binding, test->ran, p->required, p->required_count, why, cap))
+        return false;
+
+    struct zcl_dev_observation_leaf *leaves = NULL;
+    size_t count = 0;
+    bool present = false;
+    if (!zcl_dev_observation_enumerate(store, &leaves, &count, &present, why, cap))
+        return false;
+    int64_t now = platform_time_wall_unix();
+    bool ok = present && now > 0;
+    if (!ok) proof_why(why, cap, "coverage_store_or_clock_unavailable");
+    for (size_t i = 0; ok && i < p->required_count; i++)
+        ok = replay_group(store, p, &p->required[i], (uint64_t)now, leaves, count, why, cap);
+    zcl_dev_observation_release(leaves);
+    return ok && replay_trust(p, r->signer_pubkey,
+                              wire + ZCL_DEV_COVERAGE_UNSIGNED_WIRE_BYTES, why, cap);
+}
+
+static bool replay_manifest(const struct proof_paths *paths,
+    const struct zcl_dev_acceptance_receipt_v1 *r,
+    const struct zcl_dev_proof_replay_policy *p, char *why, size_t cap)
+{
+    char path[PATH_MAX], store[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/coverage/%s.coverage", paths->state,
+                 paths->key) >= PATH_MAX ||
+        snprintf(store, sizeof(store), "%s/observations.%s", paths->state, paths->key) >= PATH_MAX)
+        return replay_refuse(why, cap, "coverage_path_invalid");
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno != ENOENT)
+            return replay_refuse(why, cap, "coverage_manifest_unreadable");
+        return replay_refuse(why, cap, ZCL_DEV_COVERAGE_WHY_MISSING);
+    }
+    if (!r->coverage_required) return replay_refuse(why, cap, "coverage_binding_missing");
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)ZCL_DEV_COVERAGE_WIRE_BYTES ||
+        st.st_size > (off_t)(ZCL_DEV_COVERAGE_WIRE_BYTES + ZCL_DEV_COVERAGE_BLOB_MAX_BYTES))
+        return replay_refuse(why, cap, ZCL_DEV_COVERAGE_WHY_MANIFEST_INVALID);
+    size_t size = (size_t)st.st_size;
+    uint8_t *wire = zcl_malloc(size, "proof coverage");
+    bool ok = wire && read_exact_file(path, wire, size);
+    if (ok) ok = replay_coverage(store, wire, size, r, p, why, cap);
+    else proof_why(why, cap, "coverage_manifest_unreadable");
+    free(wire);
+    return ok;
+}
+
 static bool receipt_load(const struct proof_paths *paths, const char *local,
                          const char *base,
+                         const struct zcl_dev_proof_replay_policy *policy,
+                         zcl_dev_proof_host_toolchain_fn capture, void *ctx,
                          struct zcl_dev_acceptance_receipt_v1 *out,
                          char *why, size_t why_len)
 {
@@ -940,13 +1073,23 @@ static bool receipt_load(const struct proof_paths *paths, const char *local,
         proof_why(why, why_len, "receipt_missing_or_unsafe");
         return false;
     }
-    if (!zcl_dev_proof_receipt_parse(wire, sizeof(wire), out)) {
-        proof_why(why, why_len, "receipt_parse_failed");
-        return false;
+    struct zcl_dev_acceptance_receipt_v1 receipt;
+    if (policy) {
+        if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), policy->expected,
+                capture, ctx, &receipt, why, why_len)) return false;
+    } else {
+        if (!zcl_dev_proof_receipt_parse(wire, sizeof(wire), &receipt))
+            return replay_refuse(why, why_len, "receipt_parse_failed");
+        if (!zcl_dev_proof_receipt_admit(&receipt, local, base,
+                zcl_dev_proof_host_toolchain_capture, (void *)paths->root, why, why_len))
+            return false;
     }
-    return zcl_dev_proof_receipt_admit(
-        out, local, base, zcl_dev_proof_host_toolchain_capture,
-        (void *)paths->root, why, why_len);
+    if (policy) {
+        if (!replay_manifest(paths, &receipt, policy, why, why_len)) return false;
+    } else if (!zcl_dev_proof_receipt_settle_local(&receipt, paths->root, local, base,
+                                                   why, why_len)) return false;
+    *out = receipt;
+    return true;
 }
 
 static bool proof_read_text(const char *path, char *out, size_t out_size)
@@ -1595,8 +1738,8 @@ static bool dp_failure_status_read(const struct proof_paths *paths,
 
 static const char *proof_missing_detail(const char *why)
 {
-    return strncmp(why, "remote_toolchain_", 17) == 0
-               ? why : "exact_receipt_missing";
+    return !why[0] || !strcmp(why, "receipt_missing_or_unsafe")
+               ? "exact_receipt_missing" : why;
 }
 
 static bool proof_status_read_platform(const char *repo_root,
@@ -1626,7 +1769,7 @@ static bool proof_status_read_platform(const char *repo_root,
                    paths.receipt);
     (void)snprintf(out->root, sizeof(out->root), "%s", paths.root);
     struct zcl_dev_acceptance_receipt_v1 receipt;
-    if (receipt_load(&paths, local, base, &receipt, why, sizeof(why))) {
+    if (receipt_load(&paths, local, base, NULL, NULL, NULL, &receipt, why, sizeof(why))) {
         out->state = ZCL_DEV_PROOF_STATE_PASSED;
         proof_passed_attempt_id(&paths, &receipt, out->proof_attempt_id);
         /* The compile step's own sidecar says what it reused in one line;
@@ -10961,7 +11104,7 @@ static bool dp_reused_receipt_digest(const char *repo_root, const char *local,
     struct proof_paths paths;
     struct zcl_dev_acceptance_receipt_v1 receipt;
     if (!proof_paths_fill(repo_root, local, base, &paths) ||
-        !receipt_load(&paths, local, base, &receipt, why, why_len)) return false;
+        !receipt_load(&paths, local, base, NULL, NULL, NULL, &receipt, why, why_len)) return false;
     if (!zcl_dev_proof_receipt_signer_is_local(&receipt)) {
         proof_why(why, why_len, "proof_artifact_signer_not_local");
         return false;
@@ -15147,6 +15290,9 @@ static bool dp_worker_publish(struct dp_worker *w, int64_t started_us,
         (uint64_t)((platform_time_monotonic_us() - started_us) / 1000);
     w->receipt.policy_version = ZCL_DEV_PROOF_POLICY_VERSION;
     w->receipt.complete = 1;
+    /* The ordinary worker has no receiver key set for a retained manifest. */
+    if (!zcl_dev_proof_plain_paths(w->paths->root, w->local, w->base, why, why_len))
+        return false;
     if (!receipt_store(w->paths, &w->receipt)) {
         proof_why(why, why_len, "receipt_publication_failed");
         return false;
@@ -17899,6 +18045,27 @@ bool zcl_dev_proof_resolve_pair(const char *repo_root,
     return proof_resolve_pair_platform(repo_root, requested_local,
                                        requested_base, local_commit,
                                        remote_base, why, why_len);
+}
+
+bool zcl_dev_proof_replay_required(const char *repo_root,
+    const struct zcl_dev_proof_replay_policy *policy,
+    zcl_dev_proof_host_toolchain_fn capture, void *ctx,
+    struct zcl_dev_acceptance_receipt_v1 *out, char *why, size_t why_len)
+{
+#if defined(_WIN32)
+    (void)repo_root; (void)policy; (void)capture; (void)ctx; (void)out;
+    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+#else
+    struct proof_paths paths;
+    if (!policy || !policy->expected || !out || !policy->domains || !policy->domain_count ||
+        policy->domain_count > ZCL_DEV_OBSERVATION_MAX_DOMAINS ||
+        !proof_paths_fill(repo_root, policy->expected->local_commit,
+                          policy->expected->remote_base, &paths))
+        return replay_refuse(why, why_len, "coverage_receiver_policy_invalid");
+    return receipt_load(&paths, policy->expected->local_commit, policy->expected->remote_base,
+                        policy, capture, ctx, out, why, why_len);
+#endif
 }
 
 bool zcl_dev_proof_status_read(const char *repo_root,

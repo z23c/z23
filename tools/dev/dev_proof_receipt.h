@@ -141,6 +141,7 @@ struct zcl_dev_acceptance_receipt_v1 {
     uint64_t elapsed_ms;
     uint32_t policy_version;
     uint32_t complete;
+    bool coverage_required; /* Signed body byte 15. Zero retains legacy framing. */
     uint8_t seal[ZCL_DEV_PROOF_ROOT_BYTES];
 
     /* Signer trailer. `has_signature` is false for a v1 record read off
@@ -196,15 +197,24 @@ bool zcl_dev_proof_receipt_toolchain_check(
 typedef bool (*zcl_dev_proof_host_toolchain_fn)(
     void *ctx, uint8_t roots[4][ZCL_DEV_PROOF_ROOT_BYTES], char *why,
     size_t why_len);
-/* THE admission decision every caller uses: validate(), then, when the key is
- * not this box's own, the toolchain check against `capture`. A NULL `capture`
+/* Receipt-only admission. Manifest-backed reuse must also establish the
+ * receiver's exact required set through zcl_dev_proof_replay_required().
+ * Foreign receipts require a toolchain match and a current signer grant
+ * after capture. A NULL `capture`
  * (a binary that cannot capture, such as the pre-push hook) fails closed: any
- * foreign-signed receipt is refused as "remote_toolchain_unverifiable:...". */
+ * coverage requirement or foreign signer prevents local-only admission. */
 bool zcl_dev_proof_receipt_admit(
     const struct zcl_dev_acceptance_receipt_v1 *receipt,
     const char *local_commit, const char *remote_base,
     zcl_dev_proof_host_toolchain_fn capture, void *ctx,
     char *why, size_t why_len);
+/* Final settlement after identity and child checks when the consumer has
+ * no independent receiver plan. Only plain, currently local proofs qualify. */
+bool zcl_dev_proof_plain_paths(const char *root, const char *local, const char *base,
+                               char *why, size_t why_len);
+bool zcl_dev_proof_receipt_settle_local(
+    const struct zcl_dev_acceptance_receipt_v1 *receipt, const char *root,
+    const char *local, const char *base, char *why, size_t why_len);
 /* Always writes the v2 record (ZCL_DEV_PROOF_WIRE_BYTES). A receipt that was
  * never signed cannot be serialized — refusing here is what keeps an unsigned
  * record from reaching the cache in the first place. */

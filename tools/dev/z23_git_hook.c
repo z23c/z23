@@ -712,6 +712,8 @@ static int admit_pair(const char *root, const char *local, const char *base)
         if (!admit_child_receipt(root, i, dimension))
             return refusal("child-receipt-missing-or-invalid", local, base, 0);
     }
+    if (!zcl_dev_proof_receipt_settle_local(&receipt, root, local, base, why, sizeof(why)))
+        return refusal(why, local, base, 0);
     return 0;
 }
 

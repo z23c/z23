@@ -543,7 +543,9 @@ static void remote_verify_command(const struct zcl_command_request *request,
     }
     why[0] = '\0';
     if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), &expected,
-            zcl_dev_proof_host_toolchain_capture, (void *)root, &receipt, why, sizeof(why))) {
+            zcl_dev_proof_host_toolchain_capture, (void *)root, &receipt, why, sizeof(why)) ||
+        !zcl_dev_proof_receipt_settle_local(&receipt, root, expected.local_commit,
+            expected.remote_base, why, sizeof(why))) {
         remote_verify_fail(reply, why[0] ? why : "remote_receipt_verification_failed", false);
         return;
     }
@@ -656,7 +658,9 @@ static void remote_verify_result(struct zcl_command_reply *reply,
         return;
     }
     if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), &a->expected,
-            zcl_dev_proof_host_toolchain_capture, root, &receipt, why, why_cap)) {
+            zcl_dev_proof_host_toolchain_capture, root, &receipt, why, why_cap) ||
+        !zcl_dev_proof_receipt_settle_local(&receipt, root, a->expected.local_commit,
+            a->expected.remote_base, why, why_cap)) {
         remote_fail(reply, "verify", why, true, false);
         (void)remote_failure_details(reply, a, placement, status, root);
         return;

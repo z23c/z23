@@ -16,6 +16,9 @@
 #include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "dev_proof.h"
+#include "dev_proof_coverage.h"
+#include "dev_proof_observation.h"
+#include "dev_proof_remote.h"
 #include "dev_proof_observation_lookup.h"
 #include "dev_proof_receipt.h"
 #include "dev_proof_signer.h"
@@ -379,6 +382,13 @@ static void dps_host_roots(uint8_t r[4][ZCL_DEV_PROOF_ROOT_BYTES])
     for (int i = 0; i < 4; i++) memset(r[i], 6 + i, ZCL_DEV_PROOF_ROOT_BYTES);
 }
 
+static bool dps_revoke_capture(void *ctx, uint8_t roots[4][32], char *why, size_t cap)
+{
+    (void)why; (void)cap;
+    dps_host_roots(roots);
+    return dps_write(ctx, "", 0, 0600);
+}
+
 static bool dps_toolchain(const struct zcl_dev_acceptance_receipt_v1 *r,
                           uint8_t h[4][ZCL_DEV_PROOF_ROOT_BYTES], char *why,
                           size_t cap)
@@ -452,6 +462,10 @@ static int test_dps_remote_toolchain(void)
         ASSERT(!zcl_dev_proof_receipt_signer_is_local(&foreign));
         ASSERT(zcl_dev_proof_receipt_signer_is_local(&local));
         ASSERT(dps_capture_bounds(&foreign));
+        ASSERT(!zcl_dev_proof_receipt_admit(&foreign, DPS_LOCAL, DPS_BASE,
+            dps_revoke_capture, allow, why, sizeof(why)));
+        ASSERT(strcmp(why, "signer_unknown") == 0);
+        ASSERT(dps_write(allow, hex, 65, 0600));
         ASSERT(dps_path_alias_bounds());
         /* (a) matching roots */
         ASSERT(dps_toolchain(&foreign, host, why, sizeof(why)));
@@ -498,6 +512,209 @@ static bool dps_receipt_drop(const char *root,
     if (!zcl_dev_proof_receipt_serialize(r, wire)) return false;
     if (foreign_seed) dps_resign(wire, foreign_seed);
     return dps_write(path, wire, sizeof(wire), 0600);
+}
+
+static bool dps_capture_replay(void *ctx, uint8_t roots[4][32], char *why, size_t cap)
+{
+    (void)why; (void)cap;
+    dps_host_roots(roots);
+    if (ctx) roots[0][0] ^= 1;
+    return true;
+}
+
+static bool dps_manifest(const char *store, const char *log, const char *path,
+    const struct zcl_dev_acceptance_receipt_v1 *r, const uint8_t key[32])
+{
+    struct zcl_dev_coverage_binding binding = {.policy_version = ZCL_DEV_PROOF_POLICY_VERSION};
+    uint8_t root[32], envelope[ZCL_DEV_COVERAGE_WIRE_BYTES], *blob = NULL;
+    char kh[65], rh[65], line[320], why[128];
+    size_t size = 0;
+    if (!zcl_dev_proof_oid_decode(DPS_LOCAL, binding.local_commit, &binding.local_commit_len) ||
+        !zcl_dev_proof_oid_decode(DPS_BASE, binding.remote_base, &binding.remote_base_len) ||
+        !zcl_dev_observation_record(store, key, "test_alpha", ZCL_DEV_VERDICT_LEAF_PASS,
+                                    1, root, why, sizeof(why))) return false;
+    memcpy(binding.child_set_root, r->child_set_root, 32);
+    memset(binding.impact_policy_root, 5, 32);
+    zcl_hex_encode(key, 32, kh);
+    zcl_hex_encode(root, 32, rh);
+    int n = snprintf(line, sizeof(line), "OBSERVATION group=test_alpha verdict=PASS "
+                     "key=%s root=%s source=independent_execution\n", kh, rh);
+    if (n <= 0 || n >= (int)sizeof(line) || !dps_write(log, line, (size_t)n, 0600) ||
+        !zcl_dev_coverage_manifest_derive(store, log, &binding, 1, envelope,
+                                          &blob, &size, why, sizeof(why))) return false;
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(envelope, 1, sizeof(envelope), f) == sizeof(envelope) &&
+              fwrite(blob, 1, size, f) == size;
+    if (f) ok = fclose(f) == 0 && ok;
+    free(blob);
+    return ok && chmod(path, 0600) == 0;
+}
+
+static bool dps_flip_file(const char *path, long offset)
+{
+    FILE *f = fopen(path, "r+b");
+    if (!f) return false;
+    int c = fseek(f, offset, SEEK_SET) == 0 ? fgetc(f) : EOF;
+    bool ok = c != EOF && fseek(f, offset, SEEK_SET) == 0 && fputc(c ^ 1, f) != EOF;
+    return fclose(f) == 0 && ok;
+}
+
+static int test_dps_replay(void)
+{
+    int failures = 0;
+    TEST("proof replay requires receiver groups, exact inputs, trusted signatures and no conflict") {
+        dps_isolate("replay");
+        char root[PATH_MAX], dir[PATH_MAX], store[PATH_MAX], log[PATH_MAX], path[PATH_MAX], why[160];
+        test_make_tmpdir(root, sizeof(root), "dev_proof_signer", "replay");
+        struct zcl_dev_acceptance_receipt_v1 r = dps_receipt(), out = {0};
+        struct zcl_dev_proof_dimension *test = &r.dimensions[ZCL_DEV_PROOF_TEST];
+        test->ran = test->selected = 1;
+        memset(test->receipt_root, 0x37, 32);
+        ASSERT(zcl_dev_proof_receipt_child_set_root(&r, r.child_set_root));
+        ASSERT(zcl_dev_proof_receipt_seal(&r));
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        struct zcl_dev_proof_remote_expectation expected = {
+            .local_commit = DPS_LOCAL, .remote_base = DPS_BASE
+        };
+        memset(expected.source_root, 1, 32);
+        memset(expected.source_cas_root, 2, 32);
+        memset(expected.changed_set_root, 4, 32);
+        memset(expected.impact_policy_root, 5, 32);
+        memcpy(expected.signer_pubkey, r.signer_pubkey, 32);
+        struct zcl_dev_observation_domain domain = {.domain_root = {1}};
+        memcpy(domain.producer_pubkey, r.signer_pubkey, 32);
+        struct zcl_dev_coverage_log_row rows[2] = {
+            {.group = "test_alpha", .group_len = 10, .key = {42}},
+            {.group = "test_gamma", .group_len = 10, .key = {43}}
+        };
+        struct zcl_dev_proof_replay_policy policy = {
+            .expected = &expected, .required = rows, .required_count = 1,
+            .domains = &domain, .domain_count = 1, .required_independent_domains = 1,
+            .max_age_seconds = 3600
+        };
+        ASSERT(snprintf(dir, sizeof(dir), "%s/.cache/zcl-dev-proof/coverage", root) < PATH_MAX);
+        ASSERT(mkdir(dir, 0700) == 0);
+        ASSERT(snprintf(path, sizeof(path), "%s/%s-%s.coverage", dir, DPS_LOCAL, DPS_BASE) < PATH_MAX);
+        ASSERT(snprintf(log, sizeof(log), "%s/test.log", root) < PATH_MAX);
+        ASSERT(snprintf(store, sizeof(store), "%s/.cache/zcl-dev-proof/observations.%s-%s",
+                        root, DPS_LOCAL, DPS_BASE) < PATH_MAX);
+#define DPS_REPLAY(context) zcl_dev_proof_replay_required(root, &policy, dps_capture_replay, \
+                                                          context, &out, why, sizeof(why))
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "coverage_missing"));
+        ASSERT(mkdir(store, 0700) == 0);
+        ASSERT(dps_manifest(store, log, path, &r, rows[0].key));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT_STR_EQ(why, "coverage_binding_missing");
+        r.coverage_required = true;
+        ASSERT(zcl_dev_proof_receipt_seal(&r));
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        ASSERT(DPS_REPLAY(NULL));
+        ASSERT(out.has_signature && out.coverage_required);
+        /* A foreign receipt can use independently recorded local evidence
+         * only while its assigned producer remains trusted. */
+        uint8_t seed[32] = {17}, wire[ZCL_DEV_PROOF_WIRE_BYTES];
+        char allow[PATH_MAX], producer[65];
+        ASSERT(zcl_dev_proof_receipt_serialize(&r, wire));
+        dps_resign(wire, seed);
+        memcpy(expected.signer_pubkey, wire + DPS_PUBKEY_OFFSET, 32);
+        ASSERT(dps_receipt_drop(root, &r, seed));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT(dps_allow_path(allow, sizeof(allow)));
+        zcl_hex_encode(expected.signer_pubkey, 32, producer);
+        ASSERT(dps_write(allow, producer, 64, 0600));
+        ASSERT(DPS_REPLAY(NULL));
+        ASSERT(!zcl_dev_proof_replay_required(root, &policy, dps_revoke_capture,
+                                              allow, &out, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        memcpy(expected.signer_pubkey, r.signer_pubkey, 32);
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        out = (struct zcl_dev_acceptance_receipt_v1){0};
+        struct zcl_dev_proof_status st;
+        ASSERT(zcl_dev_proof_status_read(root, DPS_LOCAL, DPS_BASE, &st));
+        ASSERT(st.state != ZCL_DEV_PROOF_STATE_PASSED &&
+               !strcmp(st.detail, "coverage_receiver_policy_required"));
+        policy.required = rows + 1;
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(strstr(why, "coverage_group_unexpected"));
+        policy.required = rows;
+        policy.required_count = 2;
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(strstr(why, "coverage_group_missing"));
+        rows[1] = rows[0];
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "coverage_group_duplicate"));
+        policy.required_count = 1;
+        rows[0].key[0] ^= 1;
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(strstr(why, "coverage_key_mismatch"));
+        rows[0].key[0] ^= 1;
+        domain.producer_pubkey[0] ^= 1;
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "coverage_observation_refused"));
+        domain.producer_pubkey[0] ^= 1;
+        expected.impact_policy_root[0] ^= 1;
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "remote_impact_policy_root_mismatch"));
+        expected.impact_policy_root[0] ^= 1;
+        ASSERT(!DPS_REPLAY(&policy));
+        ASSERT(!strcmp(why, "remote_toolchain_mismatch:compiler_root"));
+        ASSERT(dps_flip_file(path, ZCL_DEV_COVERAGE_WIRE_BYTES - 1));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "signature_invalid"));
+        ASSERT(dps_flip_file(path, ZCL_DEV_COVERAGE_WIRE_BYTES - 1));
+        ASSERT(dps_flip_file(path, ZCL_DEV_COVERAGE_WIRE_BYTES));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "coverage_blob_invalid"));
+        ASSERT(dps_flip_file(path, ZCL_DEV_COVERAGE_WIRE_BYTES));
+        r.compiler_root[0] ^= 1;
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "signature_invalid"));
+        r.compiler_root[0] ^= 1;
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        ASSERT(!out.has_signature && DPS_REPLAY(NULL));
+        uint8_t fail[32];
+        ASSERT(zcl_dev_observation_record(store, rows[0].key, rows[0].group,
+            ZCL_DEV_VERDICT_LEAF_FAIL, 2, fail, why, sizeof(why)));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(strstr(why, "proof_observation_conflict"));
+        char hex[65], object[PATH_MAX];
+        zcl_hex_encode(fail, 32, hex);
+        ASSERT(snprintf(object, sizeof(object), "%s/.zvcs/objects/%.2s/%s",
+                        store, hex, hex + 2) < PATH_MAX);
+        ASSERT(chmod(object, 0600) == 0 && dps_flip_file(object, 0));
+        ASSERT(!DPS_REPLAY(NULL));
+        ASSERT(!strcmp(why, "coverage_store_incomplete"));
+        ASSERT(unlink(path) == 0);
+        ASSERT(zcl_dev_proof_status_read(root, DPS_LOCAL, DPS_BASE, &st));
+        ASSERT(st.state != ZCL_DEV_PROOF_STATE_PASSED && !strcmp(st.detail, "coverage_missing"));
+        ASSERT(test_rm_rf_recursive(store) == 0);
+        struct stat absent;
+        ASSERT(lstat(store, &absent) != 0 && errno == ENOENT);
+        ASSERT(lstat(path, &absent) != 0 && errno == ENOENT);
+        out = (struct zcl_dev_acceptance_receipt_v1){0};
+        ASSERT(!zcl_dev_proof_receipt_admit(&r, DPS_LOCAL, DPS_BASE, NULL, NULL, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "coverage_receiver_policy_required");
+        ASSERT(!DPS_REPLAY(NULL) && !out.has_signature);
+        ASSERT_STR_EQ(why, "coverage_missing");
+        ASSERT(zcl_dev_proof_status_read(root, DPS_LOCAL, DPS_BASE, &st));
+        ASSERT(st.state != ZCL_DEV_PROOF_STATE_PASSED && !strcmp(st.detail, "coverage_missing"));
+        int fd = -1;
+        uint8_t digest[32];
+        ASSERT(!zcl_dev_proof_open_reused_executable(root, DPS_LOCAL, DPS_BASE, log,
+                                                     &fd, digest, why, sizeof(why)));
+        ASSERT(fd == -1 && !strcmp(why, "coverage_missing"));
+        r.coverage_required = false;
+        ASSERT(dps_receipt_drop(root, &r, NULL));
+        ASSERT(zcl_dev_proof_status_read(root, DPS_LOCAL, DPS_BASE, &st));
+        ASSERT(st.state != ZCL_DEV_PROOF_STATE_PASSED && !strcmp(st.detail, "signature_invalid"));
+#undef DPS_REPLAY
+        PASS();
+    } _test_next:;
+    dps_restore();
+    return failures;
 }
 
 /* The wiring, not the pure compare: status_read -> receipt_load -> admit. */
@@ -1425,6 +1642,16 @@ static int test_dps_hook_admission(void)
         ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
         ASSERT(strstr(out, "status=signer_unknown") != NULL);
 
+        char allow[PATH_MAX], foreign[65];
+        ASSERT(dps_allow_path(allow, sizeof(allow)));
+        zcl_hex_encode(wire + DPS_PUBKEY_OFFSET, 32, foreign);
+        ASSERT(dps_write(allow, foreign, 64, 0600));
+        ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
+        ASSERT(strstr(out, "status=remote_toolchain_unverifiable"));
+        ASSERT(unlink(allow) == 0);
+        ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
+        ASSERT(strstr(out, "status=signer_unknown"));
+
         /* The same record with the version stamped back to 1 and the trailer
          * cut off: exactly a cache file written before this change. */
         ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
@@ -1465,6 +1692,28 @@ static int test_dps_hook_admission(void)
         ASSERT(dps_put_receipt(dir, local, base, wire, sizeof(wire)));
         ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) == 0);
         ASSERT(strstr(out, "PASS exact local receipt admitted") != NULL);
+
+        struct zcl_dev_acceptance_receipt_v1 bound = receipt;
+        bound.coverage_required = true;
+        ASSERT(zcl_dev_proof_receipt_seal(&bound));
+        char coverage[PATH_MAX], manifest[PATH_MAX], store[PATH_MAX];
+        ASSERT(snprintf(coverage, sizeof(coverage), "%s/.cache/zcl-dev-proof/coverage", dir) < PATH_MAX);
+        ASSERT(snprintf(manifest, sizeof(manifest), "%s/%s-%s.coverage", coverage, local, base) < PATH_MAX);
+        ASSERT(snprintf(store, sizeof(store), "%s/.cache/zcl-dev-proof/observations.%s-%s",
+                        dir, local, base) < PATH_MAX);
+        ASSERT(mkdir(coverage, 0700) == 0 && mkdir(store, 0700) == 0);
+        ASSERT(dps_write(manifest, "substituted", 11, 0600));
+        ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+        ASSERT(dps_put_receipt(dir, local, base, wire, sizeof(wire)));
+        ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
+        ASSERT(strstr(out, "status=coverage_receiver_policy_required"));
+        ASSERT(zcl_dev_proof_receipt_serialize(&bound, wire));
+        ASSERT(dps_put_receipt(dir, local, base, wire, sizeof(wire)));
+        ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
+        ASSERT(strstr(out, "status=coverage_receiver_policy_required"));
+        ASSERT(unlink(manifest) == 0 && rmdir(store) == 0);
+        ASSERT(dps_run(dir, argv, tuple, out, sizeof(out)) != 0);
+        ASSERT(strstr(out, "status=coverage_receiver_policy_required"));
 
         /* One road to main: the same genuine, signed, exact receipt held by a
          * lane worktree outside <state root>/land is still refused, and the
@@ -2195,6 +2444,7 @@ int test_dev_proof_signer(void)
     failures += test_dps_remote_toolchain();
 #if !defined(_WIN32)
     failures += test_dps_remote_toolchain_wiring();
+    failures += test_dps_replay();
 #endif
     failures += test_dps_key_unreadable();
 #if !defined(_WIN32)

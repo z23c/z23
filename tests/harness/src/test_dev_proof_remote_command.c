@@ -884,7 +884,7 @@ static bool rcv_identity_controls(struct rcv_fixture *f, unsigned signer)
     }
     struct zcl_dev_acceptance_receipt_v1 r = rcv_claim(f);
     return rcv_wire(f, &r, signer) &&
-        rcv_case(f, "native cold identity positive", f->receipt, NULL, NULL, true) &&
+        rcv_case(f, "native cold identity", f->receipt, signer ? "coverage_missing" : NULL, NULL, true) &&
         rcv_plan_refusals(f, signer);
 }
 
@@ -935,18 +935,28 @@ static bool rcv_path_sentinel(struct rcv_fixture *f)
         !rpp_path(marker, sizeof(marker), f->root, "unexpected-git")) return false;
     int n = snprintf(env, sizeof(env), "PATH=%s:/usr/bin:/bin", dir);
     if (n <= 0 || (size_t)n >= sizeof(env) || !rcmd_expect_sentinel_file(git, marker)) return false;
-    return rcv_case(f, "qualified PATH excludes sentinel", f->receipt, NULL, env, true) &&
+    return rcv_case(f, "qualified PATH excludes sentinel", f->receipt, "coverage_missing", env, true) &&
         access(marker, F_OK) != 0 && errno == ENOENT;
 }
 
 static bool rcv_controls(struct rcv_fixture *f)
 {
     struct zcl_dev_acceptance_receipt_v1 r = rcv_claim(f);
-    if (!rcv_wire(f, &r, 1) || !rcv_case(f, "trusted distinct signer", f->receipt, NULL, NULL, true) ||
+    if (!rcv_wire(f, &r, 1) || !rcv_case(f, "trusted foreign without receiver policy", f->receipt, "coverage_missing", NULL, true) ||
         !rcv_bindings(f) || !rcv_case(f, "admission required", f->receipt, "remote_host_admission_required", NULL, false) ||
         !rcv_case(f, "redirect environment", f->receipt, "remote_git_environment_redirected", "GIT_PAGER=cat", true) ||
         !rcv_path_sentinel(f)) return false;
-    return rcv_transport_controls(f) && rcv_identity_controls(f, 1) && rcv_identity_controls(f, 0);
+    if (!rcv_transport_controls(f) || !rcv_identity_controls(f, 1) || !rcv_identity_controls(f, 0))
+        return false;
+    r.coverage_required = true;
+    if (!rcv_wire(f, &r, 0) ||
+        !rcv_case(f, "local bound receipt without artifacts", f->receipt, "coverage_missing", NULL, true))
+        return false;
+    memcpy(f->expected.signer_pubkey, f->keys[1], 32);
+    return rcv_wire(f, &r, 1) &&
+        rcv_case(f, "foreign bound receipt without artifacts", f->receipt, "coverage_missing", NULL, true) &&
+        rpp_write(f->root, f->allow + strlen(f->root) + 1, "\n", 1, 0600) &&
+        rcv_case(f, "revoked producer", f->receipt, "signer_unknown", NULL, true);
 }
 
 static bool rcv_fixture_run(void)

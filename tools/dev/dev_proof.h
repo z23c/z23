@@ -585,6 +585,30 @@ bool zcl_dev_proof_open_reused_executable(
     const char *artifact, int *out_fd, uint8_t digest[32],
     char *why, size_t why_len);
 
+struct zcl_dev_proof_remote_expectation;
+struct zcl_dev_coverage_log_row;
+struct zcl_dev_observation_domain;
+
+/* Supply the receiver's current plan, trusted producers and freshness
+ * limits independently of the stored receipt, log and manifest. All
+ * inputs must remain stable through the call. */
+struct zcl_dev_proof_replay_policy {
+    const struct zcl_dev_proof_remote_expectation *expected;
+    const struct zcl_dev_coverage_log_row *required;
+    size_t required_count;
+    const struct zcl_dev_observation_domain *domains;
+    size_t domain_count;
+    uint32_t required_independent_domains;
+    uint64_t max_age_seconds, max_future_seconds;
+};
+
+/* Read the retained pair and its mandatory coverage from local storage.
+ * capture must measure the receiver's toolchain. Only success writes out. */
+bool zcl_dev_proof_replay_required(const char *repo_root,
+    const struct zcl_dev_proof_replay_policy *policy,
+    zcl_dev_proof_host_toolchain_fn capture, void *ctx,
+    struct zcl_dev_acceptance_receipt_v1 *out, char *why, size_t why_len);
+
 bool zcl_dev_proof_status_read(const char *repo_root,
                                const char *local_commit,
                                const char *remote_base,
