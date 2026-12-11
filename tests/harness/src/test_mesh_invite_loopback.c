@@ -41,7 +41,17 @@ struct invite_machine {
     bool conn_open;
 };
 
-static bool machine_open(struct invite_machine *m, const char *name)
+static bool machine_open_db(struct invite_machine *m, bool persistent)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/node.db", m->datadir);
+    return node_db_open(&m->ndb, persistent ? path : ":memory:") &&
+           db_service_attach(&m->db, &m->ndb) &&
+           db_service_start_test_worker(&m->db);
+}
+
+static bool machine_open_store(struct invite_machine *m, const char *name,
+                               bool persistent)
 {
     char error[160];
     test_make_tmpdir(m->datadir, sizeof(m->datadir), "mesh_invite_loopback", name);
@@ -49,9 +59,7 @@ static bool machine_open(struct invite_machine *m, const char *name)
     struct node_signals signals = {0};
     const struct chain_params *params = chain_params_get();
     m->conn_open = connman_init(&m->conn, params, &signals);
-    if (!m->conn_open || !node_db_open(&m->ndb, ":memory:") ||
-        !db_service_attach(&m->db, &m->ndb) ||
-        !db_service_start_test_worker(&m->db))
+    if (!m->conn_open || !machine_open_db(m, persistent))
         return false;
     struct net_manager *nm = &m->conn.manager;
     if (!v2_identity_load_or_create(m->datadir, nm->identity_priv,
@@ -65,6 +73,11 @@ static bool machine_open(struct invite_machine *m, const char *name)
     m->svc.runtime.db_service = &m->db;
     m->svc.datadir = m->datadir;
     return true;
+}
+
+static bool machine_open(struct invite_machine *m, const char *name)
+{
+    return machine_open_store(m, name, false);
 }
 
 static void machine_close(struct invite_machine *m)
@@ -938,7 +951,7 @@ int mesh_invite_loopback_check(void)
     json_init(&reply);
     TEST("machine invite: real TCP Noise, reciprocal owner rows, pin and replay") {
         ASSERT(issuer && joiner);
-        ASSERT(machine_open(issuer, "issuer"));
+        ASSERT(machine_open_store(issuer, "issuer", true));
         ASSERT(machine_open(joiner, "joiner"));
         char endpoint[64];
         ASSERT(listen_loopback(&listener, endpoint, 0));
@@ -1022,13 +1035,37 @@ int mesh_invite_loopback_check(void)
         ASSERT_EQ(boot_mesh_drop_send("@00", delivered.path, &unknown),
                   MESH_DROP_RESULT_NOT_PAIRED);
         ASSERT_EQ(db_mesh_pairing_list_after_checked(&issuer->ndb, &row, 1, 0), 1);
-        ASSERT(db_mesh_pairing_revoke(&issuer->ndb, row.pairing_id,
-            (int64_t)platform_time_wall_time_t()));
+        int64_t revoked_at = (int64_t)platform_time_wall_time_t();
+        ASSERT(db_mesh_pairing_revoke(&issuer->ndb, row.pairing_id, revoked_at));
         struct drop_call refused = {0};
         snprintf(refused.to, sizeof(refused.to), "%s", delivered.to);
         snprintf(refused.path, sizeof(refused.path), "%s", delivered.path);
         ASSERT(!drop_run(issuer, joiner, inbound, &refused));
+        ASSERT_EQ(refused.result.code, MESH_DROP_RESULT_REFUSED);
+        ASSERT_STR_EQ(refused.result.refusal,
+                      mesh_stream_refusal_string(MESH_STREAM_REFUSED_PEER_UNPAIRED));
         ASSERT(boot_mesh_drop_test_bind(&issuer->svc));
+        ASSERT(drop_inbox_matches(issuer));
+
+        /* The sender still knows the endpoint. A fresh transport must not
+         * restore receiver authority after the receiver reopens its store. */
+        boot_mesh_drop_test_bind(NULL);
+        mesh_stream_test_reset();
+        db_service_stop(&issuer->db);
+        node_db_close(&issuer->ndb);
+        ASSERT(machine_open_db(issuer, true));
+        struct db_mesh_pairing saved;
+        ASSERT(db_mesh_pairing_find(&issuer->ndb, row.pairing_id, &saved));
+        ASSERT_EQ(saved.revoked_at, revoked_at);
+        ASSERT_EQ(saved.revocation_generation, row.revocation_generation + 1);
+        ASSERT(owner_row(joiner, issuer, MESH_PAIRING_CAP_STATUS_READ));
+        ASSERT(redial_restarted_listener(issuer, joiner, &listener, &inbound));
+        struct drop_call retried = {0};
+        snprintf(retried.to, sizeof(retried.to), "%s", delivered.to);
+        snprintf(retried.path, sizeof(retried.path), "%s", delivered.path);
+        ASSERT(!drop_run(issuer, joiner, inbound, &retried));
+        ASSERT_EQ(retried.result.code, MESH_DROP_RESULT_REFUSED);
+        ASSERT_STR_EQ(retried.result.refusal, refused.result.refusal);
         ASSERT(drop_inbox_matches(issuer));
     }
     _test_next:
