@@ -809,7 +809,7 @@ static void handle_data_manifest(struct vcs_swarm_engine *engine,
                        data->bytes_len, day);
         dl->manifest_failed_mask |=
             UINT64_C(1) << (size_t)vcs_swarm_peer_slot(engine, peer->id);
-        if (dl->scheduled) dl->manifest_attempts++;
+        dl->manifest_attempts++;
         vcs_swarm_req_finish(engine, dl, req, false, false);
         res->penalty = VCS_SWARM_PENALTY_INVALID_DATA;
         res->rule = "invalid-chunk";
@@ -988,7 +988,7 @@ static void handle_wrong_data_kind(struct vcs_swarm_engine *engine,
         vcs_swarm_invalid_chunk(dl, g);
         if (!pending && dl->chunk_attempts[g] >= VCS_SWARM_MAX_CHUNK_ATTEMPTS)
             vcs_swarm_dl_fail(engine, dl, "chunk-attempts-exhausted");
-    } else if (active && dl->scheduled) dl->manifest_attempts++;
+    } else if (active) dl->manifest_attempts++;
     res->penalty = VCS_SWARM_PENALTY_INVALID_DATA;
     res->rule = "invalid-chunk";
 }
@@ -1240,8 +1240,8 @@ void vcs_swarm_engine_peer_drop(struct vcs_swarm_engine *engine,
      * the freed wants as cancelled, exactly like vcs_swarm_dl_fail: frames already
      * past the wire when we dropped the peer are an honest race when the
      * node reconnects, not unrequested bytes. No CANCEL frame is queued
-     * — the route to this peer is going away. No attempts are consumed —
-     * a disconnect is not a failure. */
+     * — the route to this peer is going away. Bound manifest churn
+     * independently of the timeout and invalid DATA budget. */
     for (size_t i = 0; i < VCS_SWARM_MAX_DOWNLOADS; i++) {
         struct swarm_download *dl = &engine->dls[i];
         if (!dl->used)
@@ -1249,10 +1249,21 @@ void vcs_swarm_engine_peer_drop(struct vcs_swarm_engine *engine,
         vcs_swarm_timeout_grace_clear(dl, peer);
         for (size_t r = 0; r < SWARM_DL_INFLIGHT_MAX; r++) {
             struct swarm_req *req = &dl->reqs[r];
-            if (req->used && req->peer == peer)
-                vcs_swarm_req_finish(engine, dl, req, true, false);
+            if (!req->used || req->peer != peer) continue;
+            if (req->global_chunk == SWARM_MANIFEST_CHUNK) dl->manifest_disconnects++;
+            vcs_swarm_req_finish(engine, dl, req, true, false);
         }
     }
+    /* Finishing requests removed WANTs. Discard queued ANNOUNCEs and
+     * CANCELs too, preserving other peers' order and freeing queue space
+     * even when the transport never drains this handle again. */
+    size_t kept = 0;
+    for (size_t i = 0; i < engine->outq_count; i++) {
+        if (engine->outq[i].peer == peer) continue;
+        if (kept != i) engine->outq[kept] = engine->outq[i];
+        kept++;
+    }
+    engine->outq_count = kept;
     engine->peers[slot].used = false;
     pthread_mutex_unlock(&engine->lock);
 }

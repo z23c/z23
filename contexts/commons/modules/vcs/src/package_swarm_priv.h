@@ -22,6 +22,7 @@
 
 #define SWARM_DL_INFLIGHT_MAX 32u
 #define SWARM_MANIFEST_CHUNK UINT32_MAX
+#define SWARM_MANIFEST_DISCONNECT_RETRIES 8u
 #define SWARM_US_PER_SECOND UINT64_C(1000000)
 #define SWARM_TIMEOUT_US (VCS_SWARM_REQUEST_TIMEOUT_TICKS * SWARM_US_PER_SECOND)
 #define SWARM_HEDGE_WINDOWS (2u * VCS_SWARM_MAX_PEERS)
@@ -81,6 +82,7 @@ struct swarm_download {
     uint32_t inflight;
     uint64_t manifest_failed_mask; /* peer slots that served a bad manifest */
     uint32_t manifest_attempts;
+    uint32_t manifest_disconnects; /* across all providers and reconnects */
     struct swarm_req reqs[SWARM_DL_INFLIGHT_MAX];
     struct swarm_tombstone tombs[VCS_SWARM_TOMBSTONES_PER_DL];
     size_t tomb_pos;

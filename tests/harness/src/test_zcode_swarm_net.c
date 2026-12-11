@@ -6659,6 +6659,25 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
                                                   node_frame, &node_frame_len));
         ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
             node_frame, node_frame_len, 2100), VCS_ZCODE_WORK_NODE_OK);
+        /* A genuine signature on an older lease cannot replace the admitted
+         * generation, even for the same worker, slot, request and action. */
+        struct vcs_zcode_work_swarm_message stale;
+        ASSERT(vcs_zcode_work_swarm_parse(node_frame, node_frame_len, &stale));
+        ASSERT_EQ(stale.type, VCS_ZCODE_WORK_SWARM_ADMISSION);
+        ASSERT(stale.body.admission.lease_generation > 1);
+        stale.body.admission.lease_generation--;
+        ASSERT(vcs_zcode_work_admission_seal(&stale.body.admission,
+                                             worker_a_secret, worker_a_key));
+        ASSERT(vcs_zcode_work_admission_verify_for_request(&plain_build,
+            &stale.body.admission, worker_a_key));
+        uint8_t stale_wire[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+        size_t stale_len = 0;
+        ASSERT(vcs_zcode_work_swarm_serialize(&stale, stale_wire, sizeof(stale_wire),
+                                               &stale_len));
+        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
+            stale_wire, stale_len, 2100), VCS_ZCODE_WORK_NODE_BINDING);
+        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
+            node_frame, node_frame_len, 2100), VCS_ZCODE_WORK_NODE_OK);
         struct vcs_zcode_work_result_v1 plain_build_result = {0};
         plain_build_result.request_id = plain_build.request_id;
         memcpy(plain_build_result.task_root, plain_build.task_root, 32);

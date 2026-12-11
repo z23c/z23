@@ -296,7 +296,8 @@ static bool assign(struct swarm_schedule_run *run, struct swarm_download *dl,
             run->deferred_bytes[deadline != 0][best] = object.bytes;
             continue;
         }
-        if (manifest && !dl->scheduled) dl->manifest_attempts++;
+        /* Timeout and invalid DATA charge the manifest budget once.
+         * A queued request can still be cancelled by a disconnect. */
         if (primary) {
             /* best_peer already found this entry under the engine lock. */
             hedge_window(engine, peer, false)->hedge_bytes += object.bytes;
@@ -340,6 +341,8 @@ static const char *manifest_failure(const struct vcs_swarm_engine *engine,
                                     const struct swarm_download *dl, uint32_t ads)
 {
     if (vcs_swarm_dl_inflight(dl)) return NULL;
+    if (dl->manifest_disconnects > SWARM_MANIFEST_DISCONNECT_RETRIES)
+        return "manifest-disconnects-exhausted";
     if (dl->manifest_attempts >= VCS_SWARM_MAX_CHUNK_ATTEMPTS)
         return "manifest-attempts-exhausted";
     return ads && !has_provider(engine, dl, SWARM_MANIFEST_CHUNK) ? "no-serving-peer" : NULL;
