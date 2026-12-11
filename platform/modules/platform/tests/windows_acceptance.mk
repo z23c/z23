@@ -79,6 +79,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	os_proc_self_image \
 	pagelocker \
 	positioned_file \
+	positioned_file_overlapped \
 	positioned_io \
 	private_directory \
 	private_file \
@@ -1056,6 +1057,12 @@ ZCL_WINDOWS_ACCEPTANCE_positioned_file_SOURCES := \
 	platform/modules/platform/tests/positioned_file_windows_acceptance.c \
 	platform/modules/platform/src/positioned_file.c \
 	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_positioned_file_overlapped_SOURCES := \
+	platform/modules/platform/tests/positioned_file_overlapped_windows_acceptance.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_positioned_file_overlapped_LIBS := -ladvapi32 -lbcrypt
+ZCL_WINDOWS_ACCEPTANCE_positioned_file_overlapped_FLAGS := -DZCL_TESTING
 ZCL_WINDOWS_ACCEPTANCE_positioned_io_SOURCES := \
 	platform/modules/platform/tests/positioned_io_windows_acceptance.c \
 	platform/modules/platform/src/positioned_io.c

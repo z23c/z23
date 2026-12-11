@@ -30,6 +30,44 @@ bool platform_positioned_file_snapshot_equal(
            a->file_high == b->file_high;
 }
 
+static bool positioned_batch_valid(
+    const struct platform_positioned_file *file,
+    struct platform_positioned_read_request *reqs, size_t count)
+{
+    if (!reqs && count) return false;
+    bool valid = platform_positioned_file_native_fd(file) != -1;
+    for (size_t i = 0; i < count; ++i) {
+        struct platform_positioned_read_request *req = &reqs[i];
+        req->bytes_read = 0;
+        req->ok = false;
+        if ((!req->buf && req->len) || req->offset > INT64_MAX ||
+            req->len > (uint64_t)INT64_MAX - req->offset)
+            valid = false;
+    }
+    return valid;
+}
+
+#ifdef ZCL_TESTING
+static thread_local size_t positioned_batch_chunk_cap;
+
+void platform_positioned_file_set_batch_chunk_cap_for_testing(size_t bytes)
+{
+    positioned_batch_chunk_cap = bytes;
+}
+#endif
+
+static size_t positioned_read_chunk(
+    const struct platform_positioned_read_request *req)
+{
+    size_t remaining = req->len - req->bytes_read;
+    size_t limit = INT32_MAX;
+#ifdef ZCL_TESTING
+    if (positioned_batch_chunk_cap && positioned_batch_chunk_cap < limit)
+        limit = positioned_batch_chunk_cap;
+#endif
+    return remaining < limit ? remaining : limit;
+}
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,7 +92,7 @@ void platform_positioned_file_init(struct platform_positioned_file *file)
  * trusted-tool contract. See positioned_file.h for which callers may ask
  * for which. */
 static bool positioned_open_path(struct platform_positioned_file *file,
-                                 const char *path, bool follow)
+                                 const char *path, bool follow, DWORD hint)
 {
     wchar_t wide[32768];
     if (!file || !platform_windows_wide_path(path, wide)) return false;
@@ -62,7 +100,7 @@ static bool positioned_open_path(struct platform_positioned_file *file,
     HANDLE handle = CreateFileW(
         wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | hint |
             (follow ? 0u : (DWORD)FILE_FLAG_OPEN_REPARSE_POINT),
         NULL);
     if (handle == INVALID_HANDLE_VALUE) return false;
@@ -84,13 +122,19 @@ static bool positioned_open_path(struct platform_positioned_file *file,
 bool platform_positioned_file_open(struct platform_positioned_file *file,
                                    const char *path)
 {
-    return positioned_open_path(file, path, false);
+    return positioned_open_path(file, path, false, 0);
+}
+
+static bool pf_open_readonly_async_arm(
+    struct platform_positioned_file *file, const char *path)
+{
+    return positioned_open_path(file, path, false, FILE_FLAG_SEQUENTIAL_SCAN);
 }
 
 bool platform_positioned_file_open_resolved(
     struct platform_positioned_file *file, const char *path)
 {
-    return positioned_open_path(file, path, true);
+    return positioned_open_path(file, path, true, 0);
 }
 
 typedef NTSTATUS (NTAPI *nt_create_file_fn)(
@@ -132,8 +176,7 @@ static bool positioned_open_component(
     return true;
 }
 
-static bool positioned_walk_windows_beneath(
-    struct platform_positioned_file *file, HANDLE directory, wchar_t *relative_wide)
+static nt_create_file_fn positioned_resolve_nt_create_file(void)
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     FARPROC symbol = ntdll ? GetProcAddress(ntdll, "NtCreateFile") : NULL;
@@ -141,6 +184,13 @@ static bool positioned_walk_windows_beneath(
     static_assert(sizeof(create_file) == sizeof(symbol),
                   "Windows function pointer representations must match");
     memcpy(&create_file, &symbol, sizeof(create_file));
+    return create_file;
+}
+
+static bool positioned_walk_windows_beneath(
+    struct platform_positioned_file *file, HANDLE directory, wchar_t *relative_wide)
+{
+    nt_create_file_fn create_file = positioned_resolve_nt_create_file();
     HANDLE handle = INVALID_HANDLE_VALUE;
     HANDLE current = directory;
     wchar_t *part = relative_wide;
@@ -179,7 +229,7 @@ bool platform_positioned_file_open_beneath(
     const char *relative)
 {
     if (!file || !root || !relative || !relative[0] || relative[0] == '/' ||
-        relative[0] == '\\' || strchr(relative, '\\'))
+        strchr(relative, '\\'))
         return false;
     wchar_t root_wide[32768], relative_wide[32768];
     if (!platform_windows_wide_path(root, root_wide) ||
@@ -358,7 +408,6 @@ bool platform_positioned_file_is_private(
     PSECURITY_DESCRIPTOR descriptor = NULL;
     HANDLE token = NULL;
     DWORD bytes = 0;
-    TOKEN_USER *user = NULL;
     BYTE system_buffer[SECURITY_MAX_SID_SIZE];
     DWORD system_size = sizeof(system_buffer);
     SID_IDENTIFIER_AUTHORITY creator_authority = SECURITY_CREATOR_SID_AUTHORITY;
@@ -370,9 +419,8 @@ bool platform_positioned_file_is_private(
         dacl && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
         !GetTokenInformation(token, TokenUser, NULL, 0, &bytes) &&
         GetLastError() == ERROR_INSUFFICIENT_BUFFER;
-    if (ok) user = zcl_malloc(bytes, "positioned_file_token_user");
-    ok = ok && user && GetTokenInformation(token, TokenUser, user, bytes,
-                                            &bytes) &&
+    TOKEN_USER *user = ok ? zcl_malloc(bytes, "positioned_file_token_user") : NULL;
+    ok = user && GetTokenInformation(token, TokenUser, user, bytes, &bytes) &&
          CreateWellKnownSid(WinLocalSystemSid, NULL, system_buffer,
                             &system_size) &&
          EqualSid(owner, user->User.Sid) &&
@@ -411,10 +459,138 @@ int64_t platform_positioned_file_read(
     BOOL ok = ReadFile(handle, data, (DWORD)size, &read, &operation);
     if (!ok && GetLastError() == ERROR_IO_PENDING)
         ok = GetOverlappedResult(handle, &operation, &read, TRUE);
-    else if (!ok && GetLastError() == ERROR_HANDLE_EOF)
+    if (!ok && GetLastError() == ERROR_HANDLE_EOF) {
+        read = 0;
         ok = TRUE;
+    }
     CloseHandle(operation.hEvent);
     return ok ? (int64_t)read : -1;
+}
+
+enum { POSITIONED_BATCH_SLOTS = 16 };
+static_assert(POSITIONED_BATCH_SLOTS <= MAXIMUM_WAIT_OBJECTS);
+
+struct positioned_read_slot {
+    OVERLAPPED operation;
+    struct platform_positioned_read_request *pending;
+};
+
+static bool positioned_collect_read(struct platform_positioned_read_request *req,
+                                    DWORD error, DWORD read)
+{
+    if (error == ERROR_HANDLE_EOF) read = 0;
+    else if (error != ERROR_SUCCESS) return false;
+    req->bytes_read += read;
+    req->ok = read == 0 || req->bytes_read == req->len;
+    return true;
+}
+
+static bool positioned_complete_read(HANDLE handle, OVERLAPPED *operation,
+                                     struct platform_positioned_read_request *req)
+{
+    DWORD read = 0;
+    BOOL ok = GetOverlappedResult(handle, operation, &read, FALSE);
+    return positioned_collect_read(req, ok ? ERROR_SUCCESS : GetLastError(), read);
+}
+
+static bool positioned_submit_read(HANDLE handle,
+                                   struct positioned_read_slot *slot,
+                                   struct platform_positioned_read_request *req)
+{
+    HANDLE event = slot->operation.hEvent;
+    if (event) {
+        if (!ResetEvent(event)) return false;
+    } else {
+        event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!event) return false;
+    }
+    uint64_t offset = req->offset + req->bytes_read;
+    slot->operation = (OVERLAPPED){
+        .Offset = (DWORD)offset,
+        .OffsetHigh = (DWORD)(offset >> 32),
+        .hEvent = event,
+    };
+    if (ReadFile(handle, (uint8_t *)req->buf + req->bytes_read,
+                 (DWORD)positioned_read_chunk(req), NULL, &slot->operation))
+        return positioned_complete_read(handle, &slot->operation, req);
+    DWORD error = GetLastError();
+    if (error != ERROR_IO_PENDING)
+        return positioned_collect_read(req, error, 0);
+    slot->pending = req;
+    return true;
+}
+
+static bool positioned_dispatch_read(HANDLE handle,
+                                     struct positioned_read_slot *slot,
+                                     struct platform_positioned_read_request *req)
+{
+    if (req->len == 0) req->ok = true;
+    while (!req->ok) {
+        if (!positioned_submit_read(handle, slot, req)) return false;
+        if (slot->pending) break;
+    }
+    return true;
+}
+
+static bool positioned_run_batch(HANDLE handle,
+                                 struct positioned_read_slot *slots,
+                                 size_t depth,
+                                 struct platform_positioned_read_request *reqs,
+                                 size_t count)
+{
+    size_t next = 0;
+    for (;;) {
+        HANDLE events[POSITIONED_BATCH_SLOTS];
+        struct positioned_read_slot *waiting[POSITIONED_BATCH_SLOTS];
+        DWORD active = 0;
+        for (size_t i = 0; i < depth; ++i) {
+            struct positioned_read_slot *slot = &slots[i];
+            while (!slot->pending && next < count) {
+                if (!positioned_dispatch_read(handle, slot, &reqs[next++]))
+                    return false;
+            }
+            if (!slot->pending) continue;
+            events[active] = slot->operation.hEvent;
+            waiting[active++] = slot;
+        }
+        if (!active) return true;
+        DWORD selected = WaitForMultipleObjects(active, events, FALSE, INFINITE);
+        if (selected >= WAIT_OBJECT_0 + active) return false;
+        struct positioned_read_slot *slot = waiting[selected - WAIT_OBJECT_0];
+        struct platform_positioned_read_request *req = slot->pending;
+        if (!positioned_complete_read(handle, &slot->operation, req))
+            return false;
+        slot->pending = NULL;
+        if (!positioned_dispatch_read(handle, slot, req)) return false;
+    }
+}
+
+static bool pf_read_batch_arm(
+    const struct platform_positioned_file *file,
+    struct platform_positioned_read_request *reqs,
+    size_t count, size_t max_inflight)
+{
+    if (!positioned_batch_valid(file, reqs, count)) return false;
+    HANDLE handle = positioned_handle(file);
+    if (!handle) return false;
+    size_t depth = max_inflight ? max_inflight : 1;
+    if (depth > POSITIONED_BATCH_SLOTS) depth = POSITIONED_BATCH_SLOTS;
+    struct positioned_read_slot slots[POSITIONED_BATCH_SLOTS] = {0};
+    bool ok = positioned_run_batch(handle, slots, depth, reqs, count);
+    /* Cancellation only requests completion. Every pending operation owns
+     * its slot and the caller's buffer until the blocking result returns. */
+    if (!ok) {
+        (void)CancelIoEx(handle, NULL);
+        for (size_t i = 0; i < depth; ++i) {
+            if (!slots[i].pending) continue;
+            DWORD ignored;
+            (void)GetOverlappedResult(handle, &slots[i].operation, &ignored, TRUE);
+        }
+    }
+    for (size_t i = 0; i < depth; ++i) {
+        if (slots[i].operation.hEvent) CloseHandle(slots[i].operation.hEvent);
+    }
+    return ok;
 }
 
 #else
@@ -460,6 +636,12 @@ bool platform_positioned_file_open(struct platform_positioned_file *file,
                                    const char *path)
 {
     return positioned_open_path(file, path, false);
+}
+
+static bool pf_open_readonly_async_arm(
+    struct platform_positioned_file *file, const char *path)
+{
+    return platform_positioned_file_open(file, path);
 }
 
 bool platform_positioned_file_open_resolved(
@@ -646,7 +828,43 @@ int64_t platform_positioned_file_read(
     return (int64_t)result;
 }
 
+static bool pf_read_batch_arm(
+    const struct platform_positioned_file *file,
+    struct platform_positioned_read_request *reqs,
+    size_t count, size_t max_inflight)
+{
+    (void)max_inflight;
+    if (!positioned_batch_valid(file, reqs, count)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        struct platform_positioned_read_request *req = &reqs[i];
+        while (req->bytes_read < req->len) {
+            int64_t read = platform_positioned_file_read(
+                file, (uint8_t *)req->buf + req->bytes_read,
+                positioned_read_chunk(req), req->offset + req->bytes_read);
+            if (read < 0) return false;
+            if (read == 0) break;
+            req->bytes_read += (size_t)read;
+        }
+        req->ok = true;
+    }
+    return true;
+}
+
 #endif
+
+bool platform_positioned_file_open_readonly_async(
+    struct platform_positioned_file *file, const char *path)
+{
+    return pf_open_readonly_async_arm(file, path);
+}
+
+bool platform_positioned_file_read_batch(
+    const struct platform_positioned_file *file,
+    struct platform_positioned_read_request *reqs,
+    size_t count, size_t max_inflight)
+{
+    return pf_read_batch_arm(file, reqs, count, max_inflight);
+}
 
 intptr_t platform_positioned_file_native_fd(
     const struct platform_positioned_file *file)

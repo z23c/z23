@@ -36,6 +36,10 @@ void platform_positioned_file_init(struct platform_positioned_file *file);
  * This is the right call for every datadir, market, snapshot and CAS path. */
 bool platform_positioned_file_open(struct platform_positioned_file *file,
                                    const char *utf8_path);
+/* Same no-follow open, with a sequential access hint on Windows. Use a
+ * dedicated open when batching alongside other readers of the same path. */
+bool platform_positioned_file_open_readonly_async(
+    struct platform_positioned_file *file, const char *utf8_path);
 /* Open the regular file a path RESOLVES to, following symlinks/reparse
  * points. This exists for identifying an external tool the host installs
  * behind an indirection the operator chose: on a Debian-family box
@@ -99,6 +103,35 @@ bool platform_positioned_file_is_current_user_only(
 int64_t platform_positioned_file_read(
     const struct platform_positioned_file *file, void *data, size_t size,
     uint64_t offset);
+
+struct platform_positioned_read_request {
+    uint64_t offset;
+    void *buf;
+    size_t len;
+    size_t bytes_read;
+    bool ok;
+};
+
+/* Read independent byte ranges with max_inflight clamped to 1..16 on
+ * Windows. POSIX reads serially. Use an open file even for an empty batch
+ * (where reqs may be NULL). Each request's end offset must fit INT64_MAX.
+ * A zero length accepts a NULL buffer.
+ *
+ * All outputs start at zero/false. Validation failure issues no reads.
+ * A successful request sets ok and has bytes_read < len only at EOF.
+ * On I/O failure, an unfinished request may report progress with ok false.
+ * Buffers must remain live, disjoint from each other and from reqs, until
+ * return. A batch needs exclusive use of the handle for that time because
+ * failure on Windows cancels all pending I/O on it before returning. */
+bool platform_positioned_file_read_batch(
+    const struct platform_positioned_file *file,
+    struct platform_positioned_read_request *reqs,
+    size_t count, size_t max_inflight);
+
+#ifdef ZCL_TESTING
+/* Limit each batch read syscall on the calling thread. Zero restores default. */
+void platform_positioned_file_set_batch_chunk_cap_for_testing(size_t bytes);
+#endif
 
 /* A BORROWED view of the pinned descriptor (POSIX: the open fd; Windows:
  * the file HANDLE cast to intptr_t), for callers that must fcntl/fexecve

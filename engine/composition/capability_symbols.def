@@ -1800,6 +1800,8 @@ ZCL_CAPABILITY_SYMBOL("SetWaitableTimer", CAP_CLOCK, "Arms a kernel timer.")
 ZCL_CAPABILITY_SYMBOL("Sleep", CAP_CLOCK, "Blocks for an elapsed interval.")
 ZCL_CAPABILITY_SYMBOL("SleepConditionVariableCS", CAP_CLOCK,
     "The timeout makes the result depend on elapsed time.")
+ZCL_CAPABILITY_SYMBOL("WaitForMultipleObjects", CAP_CLOCK,
+    "The timeout makes the result depend on elapsed time.")
 ZCL_CAPABILITY_SYMBOL("WaitForSingleObject", CAP_CLOCK,
     "The timeout makes the result depend on elapsed time.")
 ZCL_CAPABILITY_SYMBOL("_time64", CAP_CLOCK, "Reads wall time.")
