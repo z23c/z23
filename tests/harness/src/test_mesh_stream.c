@@ -160,6 +160,8 @@ struct stream_test_visit {
     bool ended;
     enum mesh_stream_refusal end_reason;
     uint32_t send_credit;
+    uint32_t recv_credit;
+    bool retryable_grant;
     uint32_t credit_wake_min;
     uint32_t credit_wake_samples;
     size_t live;
@@ -189,7 +191,9 @@ static bool stream_test_grant_visit(struct mesh_stream *st, void *ctx)
     if (!stream_test_match(st, v))
         return true;
     v->found = true;
-    v->ok = mesh_stream_grant(st, v->credit);
+    v->ok = v->retryable_grant ? mesh_stream_grant_retryable(st, v->credit)
+                                : mesh_stream_grant(st, v->credit);
+    v->recv_credit = st->recv_credit;
     return false;
 }
 
@@ -288,6 +292,46 @@ static size_t stream_test_window_frame(uint64_t id, uint32_t credit,
     for (int i = 0; i < 4; i++)
         out[pos++] = (uint8_t)((credit >> (i * 8)) & 0xffu);
     return pos;
+}
+
+static int stream_test_grant_retry(struct mesh_term_fixture *f,
+                                  struct p2p_node *a,
+                                  struct send_segment *a_queue)
+{
+    int failures = 0;
+    TEST("mesh stream: an enqueue failure leaves receive credit available for retry") {
+        mesh_stream_test_reset();
+        mesh_loop_discard(a, a_queue, f->res_term);
+        struct stream_test_visit v = {
+            .local_initiator = true, .credit = 2048, .retryable_grant = true,
+        };
+        ASSERT_EQ(mesh_stream_open(STREAM_TEST_ECHO, f->resp_noise_pub,
+                                   STREAM_TEST_WINDOW, NULL, 0, NULL, &v.id),
+                  MESH_STREAM_OK);
+        mesh_loop_discard(a, a_queue, f->res_term);
+        zcl_alloc_fault_fail_next("stream_data");
+        mesh_stream_visit(STREAM_TEST_ECHO, stream_test_grant_visit, &v);
+        ASSERT(v.found && !v.ok);
+        ASSERT_EQ(v.recv_credit, STREAM_TEST_WINDOW);
+        ASSERT(a_queue->next == NULL);
+
+        mesh_stream_visit(STREAM_TEST_ECHO, stream_test_grant_visit, &v);
+        ASSERT(v.ok);
+        ASSERT_EQ(v.recv_credit, STREAM_TEST_WINDOW + v.credit);
+        uint8_t frame[64], expected[64];
+        bool more = false;
+        size_t len = mesh_loop_take(a, a_queue, f->res_term, frame,
+                                    sizeof(frame), &more);
+        ASSERT(more);
+        ASSERT_EQ(len, stream_test_window_frame(v.id, v.credit, expected,
+                                                sizeof(expected)));
+        ASSERT(memcmp(frame, expected, len) == 0);
+        ASSERT(a_queue->next == NULL);
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    return failures;
 }
 
 static int stream_test_case_credit_wake_bounded(
@@ -2199,6 +2243,7 @@ int test_mesh_stream(void)
     failures += stream_test_case_tick_fairness(a);
     failures += stream_test_case_tick_close(&f, a, a_queue);
     failures += stream_test_case_tick_idle(a);
+    failures += stream_test_grant_retry(&f, a, a_queue);
 
 _test_next:
     clock_reset_default();

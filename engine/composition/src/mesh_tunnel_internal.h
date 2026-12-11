@@ -10,6 +10,7 @@
 #include "config/mesh_stream.h"
 #include "config/mesh_tunnel.h"
 #include "platform/socket_compat.h"
+#include "services/mesh_buffer_budget.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -36,7 +37,13 @@ struct mesh_tunnel_session {
     uint64_t bytes_to_peer;
     uint64_t bytes_from_peer;
     uint8_t prefix[32];
-    uint8_t pending[MESH_TUNNEL_WINDOW];
+    uint8_t *pending;
+    uint32_t receive_capacity;
+    uint32_t target_window; /* initial capacity plus successfully granted growth */
+    uint32_t consumed_pending;
+    uint64_t growth_at_written;
+    struct mesh_buffer_lease receive_lease;
+    struct mesh_buffer_lease drain_lease;
     int64_t last_byte_unix;
     int64_t drain_deadline_ms; /* detached after a clean peer CLOSE */
     struct mesh_tunnel_session *next_drain;
@@ -45,7 +52,18 @@ struct mesh_tunnel_session {
 int64_t mesh_tunnel_now_unix(void);
 void mesh_tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why);
 struct mesh_tunnel_session *mesh_tunnel_session_alloc(void);
+void mesh_tunnel_lock(void);
+void mesh_tunnel_unlock(void);
+/* Budget lifecycle and lease changes run under the tunnel mutex. */
+bool mesh_tunnel_budget_start_locked(const struct mesh_buffer_budget_config *config);
+void mesh_tunnel_budget_stop_locked(void);
+bool mesh_tunnel_reserve_initial(struct mesh_tunnel_session *s,
+                                 const uint8_t peer_static[32],
+                                 enum mesh_buffer_tier tier);
+/* Caller holds the tunnel mutex while reclaiming a session. */
 void mesh_tunnel_session_free(struct mesh_tunnel_session *s);
+void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                              bool flush_remainder);
 void mesh_tunnel_session_retire(struct mesh_tunnel_session *s);
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s);
 void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,

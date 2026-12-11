@@ -63,6 +63,7 @@ struct rpc_table;
  * per-stream pending RAM bounded and well inside MESH_STREAM_INITIAL_WINDOW. */
 #define MESH_TUNNEL_CHUNK (uint32_t)(32u * 1024u)
 #define MESH_TUNNEL_WINDOW (uint32_t)(128u * 1024u)
+#define MESH_TUNNEL_WINDOW_BATCH_MIN (32u * 1024u)
 
 /* Bounded tables: local listeners the operator may hold open at once, and
  * allow rows this node will read. Both fail closed when full. */
@@ -238,6 +239,9 @@ void mesh_tunnel_test_bind(struct boot_svc_ctx *svc);
 void mesh_tunnel_test_reset(void);
 void mesh_tunnel_test_set_now(int64_t now_unix);
 void mesh_tunnel_test_tick(int64_t now_unix);
+struct mesh_buffer_budget_stats;
+bool mesh_tunnel_test_budget_limit(size_t bulk_limit);
+bool mesh_tunnel_test_budget_stats(struct mesh_buffer_budget_stats *out);
 /* Tick live streams with a changed key returned by the pairing lookup. */
 void mesh_tunnel_test_tick_with_changed_pairing_key(int64_t now_unix);
 void mesh_tunnel_relay_test_bind(struct boot_svc_ctx *svc);

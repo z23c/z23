@@ -4,8 +4,54 @@
 #define ZCL_MESH_STREAM_INTERNAL_H
 
 #include "config/mesh_stream.h"
+#include "net/noise_transport.h"
 
 #include <stdbool.h>
+#include <string.h>
+
+struct db_mesh_pairing;
+
+bool mesh_stream_feature_pairing(const struct mesh_stream *st,
+                                 const struct mesh_stream_service *service,
+                                 int64_t now, struct db_mesh_pairing *row);
+void mesh_stream_record_feature(struct mesh_stream *st,
+                                const struct db_mesh_pairing *row,
+                                bool awaiting_ack);
+void mesh_stream_clear_features(struct mesh_stream *st);
+
+static inline bool mesh_stream_same_session(
+    const struct noise_transport_snapshot *now,
+    const struct noise_transport_snapshot *expected)
+{
+    return now->established &&
+           now->connection_generation == expected->connection_generation &&
+           now->connection_serial == expected->connection_serial &&
+           memcmp(now->remote_static, expected->remote_static, 32) == 0 &&
+           memcmp(now->transcript_hash, expected->transcript_hash, 32) == 0;
+}
+
+/* The stream mutex protects negotiated features and credit. */
+static inline uint32_t mesh_stream_window_limit(const struct mesh_stream *st)
+{
+    return (st->negotiated_features & MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M)
+               ? MESH_STREAM_EXTENDED_WINDOW : MESH_STREAM_INITIAL_WINDOW;
+}
+
+/* Encode and write outbound ZSTRM frames. */
+bool mesh_stream_send_open(
+    struct msg_processor *mp, struct p2p_node *node, uint64_t id,
+    const char *name, uint32_t initial_window, const uint8_t *payload,
+    size_t payload_len, const struct noise_transport_snapshot *expected);
+bool mesh_stream_send_data(
+    struct msg_processor *mp, struct p2p_node *node, uint64_t id,
+    const uint8_t *payload, size_t payload_len);
+bool mesh_stream_send_u32(
+    struct msg_processor *mp, struct p2p_node *node,
+    const struct noise_transport_snapshot *snap, uint8_t kind, uint64_t id,
+    uint32_t value);
+bool mesh_stream_send_close(
+    struct msg_processor *mp, struct p2p_node *node, uint64_t id,
+    enum mesh_stream_refusal reason, const uint8_t *payload, size_t payload_len);
 
 /* Inbound OPEN cadence, all under the stream lane lock. */
 bool mesh_stream_open_admit_locked(const uint8_t peer_static[32],

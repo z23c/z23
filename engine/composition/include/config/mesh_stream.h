@@ -12,12 +12,13 @@
  * Noise session, and never from a peer whose local pairing row does not
  * grant the capability the service asked for.
  *
- * Four typed frames, and nothing else:
+ * Stream frames:
  *
  *   OPEN   stream_id, service name, initial credit, service payload
  *   DATA   stream_id, service payload (never larger than the credit left)
  *   WINDOW stream_id, credit the peer may now spend toward us
  *   CLOSE  stream_id, named reason, service payload
+ *   FEATURE_OFFER / FEATURE_ACK  stream_id, u32le feature mask
  *
  * A service registers a name once and receives open/data/close/tick
  * callbacks for every stream of that name, whichever side opened it.
@@ -64,6 +65,9 @@ struct noise_transport_snapshot;
 #define MESH_STREAM_KIND_DATA 0x02u
 #define MESH_STREAM_KIND_WINDOW 0x03u
 #define MESH_STREAM_KIND_CLOSE 0x04u
+#define MESH_STREAM_KIND_FEATURE_OFFER 0x05u
+#define MESH_STREAM_KIND_FEATURE_ACK 0x06u
+#define MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M (UINT32_C(1) << 0)
 
 /* Service names are short, printable, and fixed-bound so an OPEN frame
  * can never make the node read an unbounded name. */
@@ -86,11 +90,9 @@ struct noise_transport_snapshot;
  * truncated. */
 #define MESH_STREAM_SERVICE_REPLY_MAX (size_t)(8u * 1024u)
 
-/* The ceiling on credit either side may hold: 256 KiB in flight is far
- * above an interactive session and far under any queue the node keeps.
- * An OPEN naming more than this is refused; a WINDOW that would push a
- * sender above it is refused. */
+/* OPEN and streams without negotiated extended credit are capped at 256 KiB. */
 #define MESH_STREAM_INITIAL_WINDOW (uint32_t)(256u * 1024u)
+#define MESH_STREAM_EXTENDED_WINDOW (uint32_t)(4u * 1024u * 1024u)
 
 /* Bounded tables: streams per peer, streams in total, and the per-peer
  * OPEN cadence that keeps a paired peer from making the node do a
@@ -171,6 +173,10 @@ struct mesh_stream {
     uint64_t connection_generation;
     uint32_t send_credit; /* bytes this node may still send */
     uint32_t recv_credit; /* bytes the peer may still send */
+    bool feature_offer_pending;
+    uint32_t negotiated_features;
+    char feature_pairing_id[65];
+    uint64_t feature_pairing_generation;
     /* 0 = disarmed; >0 = one-shot supervisor wake once send_credit reaches
      * this threshold. Cleared on trigger, close, or release. */
     uint32_t credit_wake_min;
@@ -235,6 +241,8 @@ struct mesh_stream_service {
     /* Optional different local grant for the paired quota on outbound OPENs. */
     uint64_t outbound_pairing_capability;
     enum mesh_stream_priority priority;
+    /* Bulk services may opt in once their receive capacity backs all credit. */
+    bool allow_extended_window;
 };
 
 /* Register one service. Names are unique; a second registration of the
@@ -283,8 +291,13 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
                       size_t payload_len);
 
 /* Grant the peer `credit` more bytes toward this node, up to the ceiling.
- * Callable only under the lane lock. */
+ * Local receive credit is restored even if WINDOW cannot be queued. The
+ * return value reports whether WINDOW was queued. Call under the lane lock. */
 bool mesh_stream_grant(struct mesh_stream *st, uint32_t credit);
+
+/* Commit credit only once WINDOW is queued. Use under the lane lock when
+ * the caller retains the pending credit and retries on failure. */
+bool mesh_stream_grant_retryable(struct mesh_stream *st, uint32_t credit);
 
 /* Arm or disarm a one-shot supervisor pump wake when `send_credit` reaches
  * `min_credit` (pass 0 to disarm). Only arms while `send_credit < min_credit`,

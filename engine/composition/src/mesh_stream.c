@@ -29,12 +29,6 @@
 #include <stdatomic.h>
 #include <string.h>
 
-/* Frame header bounds. OPEN is the widest: id, credit, name length, the
- * name itself, and the payload length. */
-#define STREAM_HDR_MAX                                              \
-    (MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 4u + 1u +             \
-     MESH_STREAM_SERVICE_NAME_MAX + 2u)
-
 static_assert(MESH_STREAM_TABLE_MAX >= 4u * MESH_STREAM_PAIRED_PER_PEER_MAX);
 
 static zcl_mutex_t g_stream_lock;
@@ -304,7 +298,14 @@ static bool stream_peer_pairing_allows(const struct mesh_stream_service *service
     return false;
 }
 
-/* A decoded inbound OPEN body. The name and payload borrow the frame. */
+static bool stream_feature_pairing_current(const struct mesh_stream *st,
+                                           int64_t now)
+{
+    struct db_mesh_pairing row;
+    return !st->negotiated_features ||
+           mesh_stream_feature_pairing(st, &g_services[st->service], now, &row);
+}
+
 struct stream_open_body {
     uint32_t initial_window;
     const char *name;
@@ -395,107 +396,6 @@ static enum mesh_stream_refusal stream_open_service_locked(
     return MESH_STREAM_OK;
 }
 
-/* ── Frame send ──────────────────────────────────────────────────────── */
-
-/* Write one ZSTRM frame: a small header from the stack and the service
- * payload straight from the caller's buffer, so no frame-sized copy ever
- * exists and one DATA payload may run to the frame ceiling. */
-static bool stream_write_frame(struct msg_processor *mp, struct p2p_node *node,
-                               const uint8_t *header, size_t header_len,
-                               const uint8_t *payload, size_t payload_len)
-{
-    if (!mp || !mp->params || !node)
-        LOG_FAIL("net.mesh_stream", "send: composition incomplete");
-    if (header_len > MESH_STREAM_FRAME_MAX ||
-        payload_len > MESH_STREAM_FRAME_MAX - header_len)
-        LOG_FAIL("net.mesh_stream", "send: header %zu and payload %zu exceed the frame bound",
-                 header_len, payload_len);
-    size_t frame_len = header_len + payload_len;
-    if (!p2p_node_begin_message_sized(node, "zpkgswm", mp->params->pchMessageStart,
-                                      frame_len))
-        LOG_FAIL("net.mesh_stream", "begin_message failed for peer %lld",
-                 (long long)node->id);
-    p2p_node_write_message_data(node, header, header_len);
-    if (payload_len)
-        p2p_node_write_message_data(node, payload, payload_len);
-    if (!p2p_node_end_message(node))
-        LOG_FAIL("net.mesh_stream", "end_message failed for peer %lld",
-                 (long long)node->id);
-    return true;
-}
-
-static size_t stream_put_prefix(uint8_t *out, uint8_t kind, uint64_t id)
-{
-    memcpy(out, MESH_STREAM_FRAME_PREFIX, MESH_STREAM_FRAME_PREFIX_LEN);
-    out[MESH_STREAM_FRAME_PREFIX_LEN] = kind;
-    zcl_write_u64_le(out + MESH_STREAM_FRAME_PREFIX_LEN + 1u, id);
-    return MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u;
-}
-
-static bool stream_send_open(struct msg_processor *mp, struct p2p_node *node,
-                             uint64_t id, const char *name,
-                             uint32_t initial_window, const uint8_t *payload,
-                             size_t payload_len, const struct noise_transport_snapshot *expected)
-{
-    uint8_t header[STREAM_HDR_MAX];
-    size_t n = stream_put_prefix(header, MESH_STREAM_KIND_OPEN, id);
-    zcl_write_u32_le(header + n, initial_window);
-    n += 4u;
-    size_t name_len = strlen(name);
-    header[n++] = (uint8_t)name_len;
-    memcpy(header + n, name, name_len);
-    n += name_len;
-    zcl_write_u16_le(header + n, (uint16_t)payload_len);
-    n += 2u;
-    if (!expected)
-        return stream_write_frame(mp, node, header, n, payload, payload_len);
-    struct noise_transport_snapshot now;
-    zcl_mutex_lock(&node->cs_recv);
-    bool same = node->transport && noise_transport_snapshot(node->transport, &now) &&
-                now.established && !atomic_load(&node->disconnect) &&
-                now.connection_generation == expected->connection_generation &&
-                now.connection_serial == expected->connection_serial &&
-                memcmp(now.remote_static, expected->remote_static, 32) == 0 &&
-                memcmp(now.transcript_hash, expected->transcript_hash, 32) == 0;
-    bool sent = same && stream_write_frame(mp, node, header, n, payload, payload_len);
-    zcl_mutex_unlock(&node->cs_recv);
-    return sent;
-}
-
-
-static bool stream_send_data(struct msg_processor *mp, struct p2p_node *node,
-                             uint64_t id, const uint8_t *payload,
-                             size_t payload_len)
-{
-    uint8_t header[STREAM_HDR_MAX];
-    size_t n = stream_put_prefix(header, MESH_STREAM_KIND_DATA, id);
-    zcl_write_u16_le(header + n, (uint16_t)payload_len);
-    n += 2u;
-    return stream_write_frame(mp, node, header, n, payload, payload_len);
-}
-
-static bool stream_send_window(struct msg_processor *mp, struct p2p_node *node,
-                               uint64_t id, uint32_t credit)
-{
-    uint8_t header[STREAM_HDR_MAX];
-    size_t n = stream_put_prefix(header, MESH_STREAM_KIND_WINDOW, id);
-    zcl_write_u32_le(header + n, credit);
-    n += 4u;
-    return stream_write_frame(mp, node, header, n, NULL, 0);
-}
-
-static bool stream_send_close(struct msg_processor *mp, struct p2p_node *node,
-                              uint64_t id, enum mesh_stream_refusal reason,
-                              const uint8_t *payload, size_t payload_len)
-{
-    uint8_t header[STREAM_HDR_MAX];
-    size_t n = stream_put_prefix(header, MESH_STREAM_KIND_CLOSE, id);
-    header[n++] = (uint8_t)reason;
-    zcl_write_u16_le(header + n, (uint16_t)payload_len);
-    n += 2u;
-    return stream_write_frame(mp, node, header, n, payload, payload_len);
-}
-
 /* The live bound peer for a stream, under the lane lock. Returns a
  * referenced node or NULL; the caller releases. */
 static struct p2p_node *stream_bound_peer_locked(
@@ -534,6 +434,11 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
     if (payload_len == 0 || payload_len > MESH_STREAM_PAYLOAD_MAX)
         LOG_FAIL("net.mesh_stream", "send: payload %zu out of bounds",
                  payload_len);
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (!stream_feature_pairing_current(st, now)) {
+        mesh_stream_close(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
+        return false;
+    }
     if (payload_len > (size_t)st->send_credit) {
         atomic_fetch_add(&g_credit_violations, 1);
         LOG_FAIL("net.mesh_stream", "send: %s (%zu bytes, %u credit)",
@@ -547,46 +452,51 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
                   (unsigned long long)st->id);
         return false;
     }
-    bool ok = stream_send_data(svc->msg_processor, peer, st->id, payload,
+    bool ok = mesh_stream_send_data(svc->msg_processor, peer, st->id, payload,
                                payload_len);
     p2p_node_release(peer);
     if (!ok)
         return false;
     st->send_credit -= (uint32_t)payload_len;
     st->bytes_sent += payload_len;
-    st->last_activity_unix = (int64_t)platform_time_wall_time_t();
+    st->last_activity_unix = now;
     mesh_stream_note_credit_send_locked(st);
     return true;
 }
 
-bool mesh_stream_grant(struct mesh_stream *st, uint32_t credit)
+static bool stream_grant(struct mesh_stream *st, uint32_t credit, bool retryable)
 {
     if (!st || !st->used || st->ended || credit == 0)
         return false;
-    if (credit > MESH_STREAM_INITIAL_WINDOW ||
-        st->recv_credit > MESH_STREAM_INITIAL_WINDOW - credit)
+    uint32_t ceiling = mesh_stream_window_limit(st);
+    if (credit > ceiling || st->recv_credit > ceiling - credit)
         LOG_FAIL("net.mesh_stream", "grant: %s (%u + %u over the ceiling)",
                  mesh_stream_refusal_string(MESH_STREAM_REFUSED_CREDIT_EXCEEDED),
                  st->recv_credit, credit);
-    /* Room made is room made: the receiver records what it will accept
-     * before it tries to say so. A WINDOW frame that never reaches the
-     * peer only means the peer sends less than it could — never that this
-     * node accepts more than it has room for. */
-    st->recv_credit += credit;
-    struct boot_svc_ctx *svc = g_stream_svc;
-    struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
-    if (!peer)
+    if (!stream_feature_pairing_current(st, (int64_t)platform_time_wall_time_t()))
         return false;
-    bool ok = stream_send_window(svc->msg_processor, peer, st->id, credit);
-    p2p_node_release(peer);
+    struct boot_svc_ctx *svc = g_stream_svc;
+    struct noise_transport_snapshot snap;
+    struct p2p_node *peer = stream_bound_peer_locked(st, &snap);
+    bool ok = peer && mesh_stream_send_u32(svc->msg_processor, peer, &snap,
+                                      MESH_STREAM_KIND_WINDOW, st->id, credit);
+    if (peer)
+        p2p_node_release(peer);
+    if (ok || !retryable)
+        st->recv_credit += credit;
     return ok;
 }
 
-/* End one stream: the service's on_close first (so it can release or keep
- * its own state), then the CLOSE frame when the peer is still there. The
- * slot becomes half-closed, not free — the verdict outlives the channel
- * until mesh_stream_release or the linger mark. Never re-entrant:
- * `ended` is set before on_close runs. */
+bool mesh_stream_grant(struct mesh_stream *st, uint32_t credit)
+{
+    return stream_grant(st, credit, false);
+}
+
+bool mesh_stream_grant_retryable(struct mesh_stream *st, uint32_t credit)
+{
+    return stream_grant(st, credit, true);
+}
+
 static void stream_close_locked(struct mesh_stream *st,
                                 enum mesh_stream_refusal reason,
                                 const uint8_t *payload, size_t payload_len)
@@ -597,14 +507,15 @@ static void stream_close_locked(struct mesh_stream *st,
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;
+    mesh_stream_clear_features(st);
     mesh_stream_clear_credit_wake_locked(st);
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
     atomic_fetch_add(&g_streams_ended, 1);
     struct boot_svc_ctx *svc = g_stream_svc;
-    if (svc && svc->msg_processor) {
+    if (!st->remote_closed && svc && svc->msg_processor) {
         struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
         if (peer) {
-            (void)stream_send_close(svc->msg_processor, peer, st->id, reason,
+            (void)mesh_stream_send_close(svc->msg_processor, peer, st->id, reason,
                                     payload, payload_len);
             p2p_node_release(peer);
         }
@@ -790,15 +701,12 @@ static enum mesh_stream_refusal stream_open_impl(
         return space;
     }
 
-    /* The lane lock is held across the send, so no answer can be handled
-     * before the slot below exists. The slot is claimed only once the OPEN
-     * is on the wire: a refusal above, or a failed send, never costs an
-     * ended stream its verdict. */
-    bool sent = stream_send_open(svc->msg_processor, peer, id,
+    /* Keep the old slot until OPEN is queued. The lock serializes replies. */
+    bool sent = mesh_stream_send_open(svc->msg_processor, peer, id,
                                  g_service_names[index], initial_window,
-                                 payload, payload_len, expected);
-    p2p_node_release(peer);
+                                 payload, payload_len, expected ? expected : &snap);
     if (!sent) {
+        p2p_node_release(peer);
         zcl_mutex_unlock(&g_stream_lock);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
@@ -816,6 +724,13 @@ static enum mesh_stream_refusal stream_open_impl(
     slot->opened_unix = now;
     slot->last_activity_unix = now;
     slot->service_state = service_state;
+    struct db_mesh_pairing pairing;
+    if (mesh_stream_feature_pairing(slot, &g_services[index], now, &pairing) &&
+        mesh_stream_send_u32(svc->msg_processor, peer, &snap,
+                         MESH_STREAM_KIND_FEATURE_OFFER, id,
+                         MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M))
+        mesh_stream_record_feature(slot, &pairing, true);
+    p2p_node_release(peer);
     if (g_services[index].on_local_open) g_services[index].on_local_open(slot);
     atomic_fetch_add(&g_streams_opened, 1);
     if (stream_id_out)
@@ -901,7 +816,7 @@ static void stream_receive_open(struct msg_processor *mp,
     if (refusal != MESH_STREAM_OK || index < 0) {
         zcl_mutex_unlock(&g_stream_lock);
         atomic_fetch_add(&g_opens_refused, 1);
-        (void)stream_send_close(mp, node, id, refusal, NULL, 0);
+        (void)mesh_stream_send_close(mp, node, id, refusal, NULL, 0);
         return;
     }
 
@@ -939,7 +854,7 @@ static void stream_receive_open(struct msg_processor *mp,
         memset(slot, 0, sizeof(*slot));
         zcl_mutex_unlock(&g_stream_lock);
         atomic_fetch_add(&g_opens_refused, 1);
-        (void)stream_send_close(mp, node, id, verdict,
+        (void)mesh_stream_send_close(mp, node, id, verdict,
                                 reply_len ? reply : NULL, reply_len);
         return;
     }
@@ -970,6 +885,12 @@ static void stream_receive_data(const struct noise_transport_snapshot *snap,
         atomic_fetch_add(&g_dropped_malformed, 1);
         return;
     }
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (!stream_feature_pairing_current(st, now)) {
+        stream_close_locked(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
+        zcl_mutex_unlock(&g_stream_lock);
+        return;
+    }
     if (payload_len > (size_t)st->recv_credit) {
         /* The peer spent credit it was never granted: end the stream by
          * name rather than absorb the overrun. */
@@ -981,7 +902,7 @@ static void stream_receive_data(const struct noise_transport_snapshot *snap,
     st->recv_credit -= (uint32_t)payload_len;
     st->bytes_received += payload_len;
     st->peer_answered = true;
-    st->last_activity_unix = (int64_t)platform_time_wall_time_t();
+    st->last_activity_unix = now;
     const struct mesh_stream_service *service =
         g_service_used[st->service] ? &g_services[st->service] : NULL;
     if (service && service->on_data)
@@ -1005,8 +926,15 @@ static void stream_receive_window(const struct noise_transport_snapshot *snap,
         atomic_fetch_add(&g_dropped_malformed, 1);
         return;
     }
-    if (credit == 0 || credit > MESH_STREAM_INITIAL_WINDOW ||
-        st->send_credit > MESH_STREAM_INITIAL_WINDOW - credit) {
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (!stream_feature_pairing_current(st, now)) {
+        stream_close_locked(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
+        zcl_mutex_unlock(&g_stream_lock);
+        return;
+    }
+    uint32_t ceiling = mesh_stream_window_limit(st);
+    if (credit == 0 || credit > ceiling ||
+        st->send_credit > ceiling - credit) {
         /* A grant above the ceiling is a protocol violation, not a
          * generous peer: end the stream by name. */
         atomic_fetch_add(&g_credit_violations, 1);
@@ -1016,11 +944,39 @@ static void stream_receive_window(const struct noise_transport_snapshot *snap,
     }
     st->send_credit += credit;
     st->peer_answered = true;
-    st->last_activity_unix = (int64_t)platform_time_wall_time_t();
+    st->last_activity_unix = now;
     bool wake_pump = mesh_stream_wake_on_credit_locked(st);
     zcl_mutex_unlock(&g_stream_lock);
     if (wake_pump)
         mesh_stream_request_tick();
+}
+
+static void stream_receive_feature(
+    struct msg_processor *mp, struct p2p_node *node,
+    const struct noise_transport_snapshot *snap, uint8_t kind, uint64_t id,
+    const uint8_t *body, size_t body_len)
+{
+    if (body_len != 4u ||
+        zcl_read_u32_le(body) != MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M)
+        return;
+    stream_lock();
+    struct mesh_stream *st = stream_find_locked(id, snap);
+    bool is_ack = kind == MESH_STREAM_KIND_FEATURE_ACK;
+    struct db_mesh_pairing pairing;
+    if (st && !st->negotiated_features && st->local_initiator == is_ack &&
+        (!is_ack || st->feature_offer_pending) &&
+        mesh_stream_feature_pairing(st, &g_services[st->service],
+                                    (int64_t)platform_time_wall_time_t(), &pairing)) {
+        struct noise_transport_snapshot current;
+        bool accepted = is_ack
+            ? p2p_node_noise_snapshot(node, &current) &&
+                  mesh_stream_same_session(&current, snap) && !atomic_load(&node->disconnect)
+            : mesh_stream_send_u32(mp, node, snap, MESH_STREAM_KIND_FEATURE_ACK, id,
+                              MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M);
+        if (accepted)
+            mesh_stream_record_feature(st, &pairing, false);
+    }
+    zcl_mutex_unlock(&g_stream_lock);
 }
 
 static void stream_receive_close(const struct noise_transport_snapshot *snap,
@@ -1047,20 +1003,8 @@ static void stream_receive_close(const struct noise_transport_snapshot *snap,
         atomic_fetch_add(&g_dropped_malformed, 1);
         return;
     }
-    /* The peer already ended it: half-close and run on_close without
-     * sending a CLOSE back. */
-    st->ended = true;
     st->remote_closed = true;
-    st->end_reason = reason;
-    st->send_credit = 0;
-    st->recv_credit = 0;
-    mesh_stream_clear_credit_wake_locked(st);
-    st->last_activity_unix = (int64_t)platform_time_wall_time_t();
-    atomic_fetch_add(&g_streams_ended, 1);
-    const struct mesh_stream_service *service =
-        g_service_used[st->service] ? &g_services[st->service] : NULL;
-    if (service && service->on_close)
-        service->on_close(st, reason, body + 3, payload_len, service->ctx);
+    stream_close_locked(st, reason, body + 3, payload_len);
     zcl_mutex_unlock(&g_stream_lock);
 }
 
@@ -1088,6 +1032,10 @@ static bool stream_frame_dispatch(struct msg_processor *mp,
         return true;
     case MESH_STREAM_KIND_CLOSE:
         stream_receive_close(snap, id, body, body_len);
+        return true;
+    case MESH_STREAM_KIND_FEATURE_OFFER:
+    case MESH_STREAM_KIND_FEATURE_ACK:
+        stream_receive_feature(mp, node, snap, kind, id, body, body_len);
         return true;
     default:
         atomic_fetch_add(&g_dropped_unknown_kind, 1);
@@ -1140,6 +1088,8 @@ static enum mesh_stream_refusal stream_check_liveness_locked(
     if (!peer)
         return MESH_STREAM_ENDED_SESSION_LOST;
     p2p_node_release(peer);
+    if (!stream_feature_pairing_current(st, now))
+        return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     if (stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS))
         return MESH_STREAM_ENDED_IDLE;
     return MESH_STREAM_OK;
@@ -1342,13 +1292,6 @@ void mesh_stream_shutdown(void)
 }
 
 #if defined(ZCL_TESTING) || defined(ZCL_FUZZ_SEAMS)
-bool mesh_stream_test_write_frame(struct msg_processor *mp, struct p2p_node *node,
-                                   const uint8_t *header, size_t header_len,
-                                   const uint8_t *payload, size_t payload_len)
-{
-    return stream_write_frame(mp, node, header, header_len, payload, payload_len);
-}
-
 void mesh_stream_test_reset(void)
 {
     stream_lock();
