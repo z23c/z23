@@ -7,6 +7,14 @@
 #include "base/cleanse.h"
 #include "base/serialize_le.h"
 #include "sha3/sha3.h"
+#include "command/native_pair_renew.h"
+#include "services/device_identity.h"
+#include "util/authority_receipt.h"
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #if !defined(_WIN32)
@@ -1578,6 +1586,398 @@ static bool pairing_cache_prime(struct pairing_cache_fixture *f)
     device_pairing_guard_counts(&full1, &hit1);
     return ok && full1 == full0 + 1 && hit1 == hit0 + 1;
 }
+
+static bool pairing_renewal_snapshot(struct pairing_cache_fixture *f, const uint8_t root[32],
+    uint64_t now, const uint8_t secret[32])
+{
+    struct device_pairing_psk_snapshot snapshot = {0};
+    struct device_pairing_guard guard = {0};
+    bool ok = device_pairing_psk_snapshot_acquire(&f->store, f->row.peer_key, root, now,
+        DEVICE_PAIRING_HOST_INBOUND, 2222, &guard, &snapshot);
+    if (ok) ok = secret && !memcmp(snapshot.secret, secret, 32);
+    else ok = secret == NULL;
+    device_pairing_guard_release(&guard);
+    device_pairing_psk_snapshot_destroy(&snapshot);
+    return ok;
+}
+
+struct dp_roll_fx {
+    char root[1024], cs[1100], hs[1100];
+    char c_profile[1200], h_profile[1200], c_dir[1200], h_dir[1200];
+    uint16_t target_port;
+};
+static bool dp_roll_routes(struct dp_roll_fx *fx, unsigned epoch, const uint8_t ckey[32], const uint8_t hkey[32],
+    const uint8_t croot[32], const uint8_t hroot[32])
+{
+    char ck[65], hk[65], cr[65], hr[65], route[48], text[2048];
+    zcl_hex_encode(ckey, 32, ck); zcl_hex_encode(hkey, 32, hk);
+    zcl_hex_encode(croot, 32, cr); zcl_hex_encode(hroot, 32, hr);
+    snprintf(route, sizeof(route), "r1-r2-e%u", epoch);
+    snprintf(text, sizeof(text),
+        "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\",\"target_port\":%u,\"route_id\":\"%s\","
+        "\"route_address\":\"127.0.0.1\",\"route_port\":28022,\"connect_ms\":5000,\"handshake_ms\":10000,"
+        "\"session_ms\":28800000,\"idle_ms\":1800000,\"confirm\":true}",
+        fx->c_profile, hk, cr, (unsigned)fx->target_port, route);
+    if (!authority_receipt_write_atomic(fx->c_dir, "client.json", (const uint8_t *)text, strlen(text), NULL, 0)) return false;
+    snprintf(text, sizeof(text),
+        "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\",\"target_port\":%u,\"route_id\":\"%s\","
+        "\"listen_address\":\"127.0.0.1\",\"listen_port\":28022,\"allow_external\":false,\"lifetime_ms\":86400000,"
+        "\"handshake_ms\":10000,\"session_ms\":28800000,\"idle_ms\":1800000,\"max_active\":4,\"max_sessions\":64,"
+        "\"confirm\":true}",
+        fx->h_profile, ck, hr, (unsigned)fx->target_port, route);
+    return authority_receipt_write_atomic(fx->h_dir, "receiver.json", (const uint8_t *)text, strlen(text), NULL, 0);
+}
+
+static bool dp_roll_grant(struct device_identity *own, struct device_identity *peer, uint16_t inbound, uint16_t outbound,
+    uint64_t now, uint64_t expires, struct device_pairing_store *store, uint8_t root[32])
+{
+    struct db_device_pairing row = {.capabilities = DEVICE_PAIRING_CAP_HOST_FORWARD, .paired_at = now - 1, .expires_at = expires};
+    if (!device_identity_pair_store(own, peer->public_key, store).ok) return false;
+    memcpy(row.local_key, own->public_key, 32); memcpy(row.peer_key, peer->public_key, 32);
+    memcpy(row.profile, store->profile, 32);
+    row.host_scope.inbound_port = inbound; row.host_scope.outbound_port = outbound;
+    row.host_scope.binding.backend_profile = DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK;
+    struct device_pairing_psk_binding *binding = &row.host_scope.binding.psk;
+    binding->credential_id[0] = 91; binding->key_epoch = 1;
+    bool first = memcmp(row.local_key, row.peer_key, 32) < 0;
+    memcpy(binding->endpoint_a, first ? row.local_key : row.peer_key, 32);
+    memcpy(binding->endpoint_b, first ? row.peer_key : row.local_key, 32);
+    uint8_t secret[32] = {17}, proposal[32];
+    struct device_pairing_psk_publication report;
+    struct db_device_pairing found;
+    return device_pairing_host_proposal_root(&row, proposal) &&
+        db_device_pairing_insert_host_psk(store, &row, secret, proposal, &report) &&
+        db_device_pairing_inspect(store, row.peer_key, &found, root);
+}
+
+static bool dp_roll_open(struct dp_roll_fx *fx, uint64_t now)
+{
+    if (!test_mkdtemp(fx->root, sizeof(fx->root), "pair-native-recovery")) return false;
+    snprintf(fx->cs, sizeof(fx->cs), "%s/cs", fx->root);
+    snprintf(fx->hs, sizeof(fx->hs), "%s/hs", fx->root);
+    snprintf(fx->c_dir, sizeof(fx->c_dir), "%s/r2-e1", fx->cs);
+    snprintf(fx->h_dir, sizeof(fx->h_dir), "%s/r1-e1", fx->hs);
+    snprintf(fx->c_profile, sizeof(fx->c_profile), "%s/profile", fx->c_dir);
+    snprintf(fx->h_profile, sizeof(fx->h_profile), "%s/profile", fx->h_dir);
+    fx->target_port = 2222;
+    if (mkdir(fx->cs, 0700) || mkdir(fx->hs, 0700) ||
+        mkdir(fx->c_dir, 0700) || mkdir(fx->h_dir, 0700)) return false;
+    struct device_identity client = {0}, receiver = {0};
+    struct device_identity_publication_report report;
+    struct device_pairing_store cs, hs;
+    uint8_t cr[32], hr[32];
+    bool ok = device_identity_open(&client, fx->c_profile, true, &report).ok &&
+        device_identity_open(&receiver, fx->h_profile, true, &report).ok &&
+        dp_roll_grant(&client, &receiver, 0, 2222, now, now + 3600, &cs, cr) &&
+        dp_roll_grant(&receiver, &client, 2222, 0, now, now + 3600, &hs, hr) &&
+        dp_roll_routes(fx, 1, client.public_key, receiver.public_key, cr, hr);
+    device_identity_close(&client); device_identity_close(&receiver);
+    return ok;
+}
+
+static int pairing_native_rollover_recovery(void)
+{
+    int failures = 0, observed = -1;
+    struct dp_roll_fx fx = {0};
+    TEST_CASE("device_pairing: native issue recovers commits, retries promotion barriers and wipes discarded clones") {
+        for (unsigned scenario = 0; scenario < 3; ++scenario) {
+            uint64_t now = pair_now();
+            ASSERT(dp_roll_open(&fx, now));
+            struct pair_epoch_rollover_side client = {.state_dir = fx.cs, .peer = "r2", .role = PAIR_EPOCH_ROLLOVER_CLIENT};
+            struct pair_epoch_rollover_side receiver = {.state_dir = fx.hs, .peer = "r1", .role = PAIR_EPOCH_ROLLOVER_RECEIVER};
+            uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], issued[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+            uint8_t zero[32] = {0};
+            size_t length = 0, issued_length = 0;
+            ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, false, envelope, sizeof(envelope), &length), PAIR_ROLLOVER_OK);
+            struct pair_epoch_rollover_result result = {0};
+            if (scenario == 1) {
+                char receipt[1400];
+                snprintf(receipt, sizeof(receipt), "%s/rollover-r1-r2-e2.receipt", fx.cs);
+                pair_epoch_rollover_test_fail_promotion_sync(true);
+                for (unsigned retry = 0; retry < 2; ++retry) {
+                    ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &result), PAIR_ROLLOVER_ACTIVATE);
+                    ASSERT(!result.applied && !result.receipt_written);
+                    ASSERT(!memcmp(result.acknowledgement, zero, sizeof(zero)));
+                    ASSERT(!memcmp(result.receipt_digest, zero, sizeof(zero)));
+                    ASSERT(platform_private_path_absent(receipt));
+                }
+                pair_epoch_rollover_test_fail_promotion_sync(false);
+                ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &result), PAIR_ROLLOVER_REPLAY);
+                ASSERT(!result.applied && result.receipt_written);
+                ASSERT(memcmp(result.acknowledgement, zero, sizeof(zero)));
+                ASSERT(memcmp(result.receipt_digest, zero, sizeof(zero)));
+                ASSERT(!platform_private_path_absent(receipt));
+                ASSERT_EQ(pair_epoch_rollover_ack_verify(&receiver, now, envelope, length, result.acknowledgement), PAIR_ROLLOVER_OK);
+            } else {
+                device_pairing_test_interrupt(scenario == 0 ? 11 : 7);
+                ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &result), PAIR_ROLLOVER_PUBLICATION);
+                device_pairing_test_interrupt(0);
+                ASSERT(!result.applied && result.staging_dir[0]);
+                if (scenario == 2) {
+                    struct pair_epoch old;
+                    ASSERT(pair_epoch_load(fx.cs, "r2", 1, &old));
+                    struct device_identity identity = {0};
+                    struct device_identity_publication_report report;
+                    struct device_pairing_store staged;
+                    char profile[1400], path[1200];
+                    snprintf(profile, sizeof(profile), "%s/profile", result.staging_dir);
+                    bool opened = device_identity_open(&identity, profile, false, &report).ok &&
+                        device_identity_pair_store(&identity, old.peer_key, &staged).ok &&
+                        pairing_psk_path(staged.directory, old.row.host_scope.binding.psk.credential_id, path);
+                    device_identity_close(&identity);
+                    ASSERT(opened);
+                    /* No advisory lock: retain the inode through the normal cleanup. */
+                    observed = open(path, O_RDONLY | O_CLOEXEC);
+                    ASSERT(observed >= 0);
+                    uint8_t bytes[216];
+                    ASSERT_EQ(pread(observed, bytes, sizeof(bytes), 0), (ssize_t)sizeof(bytes));
+                    ASSERT(memcmp(bytes, (uint8_t[216]){0}, sizeof(bytes)));
+                    ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, false, issued, sizeof(issued), &issued_length), PAIR_ROLLOVER_OK);
+                    ASSERT(platform_private_path_absent(result.staging_dir));
+                    ASSERT_EQ(pread(observed, bytes, sizeof(bytes), 0), (ssize_t)sizeof(bytes));
+                    ASSERT(!memcmp(bytes, (uint8_t[216]){0}, sizeof(bytes)));
+                    memory_cleanse(bytes, sizeof(bytes));
+                    close(observed); observed = -1;
+                } else {
+                    ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, false, issued, sizeof(issued), &issued_length), PAIR_ROLLOVER_NOT_DUE);
+                    struct pair_epoch installed;
+                    ASSERT(pair_epoch_load(fx.cs, "r2", 2, &installed));
+                    ASSERT_EQ(installed.row.host_scope.binding.psk.key_epoch, 2u);
+                    ASSERT(platform_private_path_absent(result.staging_dir));
+                    ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &result), PAIR_ROLLOVER_REPLAY);
+                    ASSERT(!result.applied);
+                    ASSERT_EQ(pair_epoch_rollover_ack_verify(&receiver, now, envelope, length, result.acknowledgement), PAIR_ROLLOVER_OK);
+                }
+            }
+            test_rm_rf(fx.root); memset(&fx, 0, sizeof(fx));
+        }
+    } TEST_END
+    pair_epoch_rollover_test_fail_promotion_sync(false);
+    device_pairing_test_interrupt(0);
+    if (observed >= 0) close(observed);
+    if (fx.root[0]) test_rm_rf(fx.root);
+    return failures;
+}
+
+static int pairing_native_entry_recovery(bool receive)
+{
+    int failures = 0;
+    struct dp_roll_fx fx = {0};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, NULL);
+    TEST_CASE(receive ? "device_pairing: receiver apply recovers a commit before authenticating a different envelope" :
+        "device_pairing: live renewal recovers a commit before using the confirmed plan") {
+        uint64_t now = pair_now();
+        ASSERT(dp_roll_open(&fx, now));
+        struct pair_epoch_rollover_side client = {.state_dir = fx.cs, .peer = "r2", .role = PAIR_EPOCH_ROLLOVER_CLIENT};
+        struct pair_epoch_rollover_side receiver = {.state_dir = fx.hs, .peer = "r1", .role = PAIR_EPOCH_ROLLOVER_RECEIVER};
+        const struct pair_epoch_rollover_side *side = receive ? &receiver : &client;
+        struct pr_state plan = {.now = now, .next = 2};
+        ASSERT(pair_epoch_load(fx.cs, "r2", 1, &plan.cur));
+
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 0;
+        struct pair_epoch_rollover_result result;
+        ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, false, envelope, sizeof(envelope), &length), PAIR_ROLLOVER_OK);
+        if (receive)
+            ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &result), PAIR_ROLLOVER_OK);
+        device_pairing_test_interrupt(11);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(side, now, envelope, length, &result), PAIR_ROLLOVER_PUBLICATION);
+        device_pairing_test_interrupt(0);
+        ASSERT(!result.applied && result.staging_dir[0]);
+        char stage[PAIR_PATH_MAX];
+        memcpy(stage, result.staging_dir, sizeof(stage));
+        ASSERT_EQ(pair_dir_max(side->state_dir, side->peer), 1u);
+
+        if (receive) {
+            ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, true, envelope, sizeof(envelope), &length), PAIR_ROLLOVER_OK);
+            envelope[length - 1] ^= 1;
+            ASSERT_EQ(pair_epoch_rollover_verify_apply(&receiver, now, envelope, length, &result), PAIR_ROLLOVER_AUTH);
+        } else {
+            struct pr_cfg cfg = {.peer = "r2"};
+            ASSERT(snprintf(cfg.state, sizeof(cfg.state), "%s", fx.cs) < (int)sizeof(cfg.state));
+            ASSERT(snprintf(cfg.hub_state, sizeof(cfg.hub_state), "%s", fx.hs) < (int)sizeof(cfg.hub_state));
+            pair_renew_execute(&cfg, &plan, &reply);
+            ASSERT_STR_EQ(reply.error.code, "RENEW_PLAN_MISMATCH");
+            ASSERT(reply.error.mutated);
+            ASSERT_EQ(pair_dir_max(fx.hs, "r1"), 1u);
+        }
+        ASSERT_EQ(pair_dir_max(side->state_dir, side->peer), 2u);
+        ASSERT(platform_private_path_absent(stage));
+        char receipt[PAIR_PATH_MAX + 64];
+        snprintf(receipt, sizeof(receipt), "%s/rollover-r1-%s-e2.receipt", side->state_dir, side->peer);
+        ASSERT(!platform_private_path_absent(receipt));
+    } TEST_END
+    device_pairing_test_interrupt(0);
+    zcl_command_reply_free(&reply);
+    if (fx.root[0]) test_rm_rf(fx.root);
+    return failures;
+}
+
+static int pairing_native_restored_epoch(void)
+{
+    int failures = 0;
+    struct dp_roll_fx fx = {0};
+    TEST_CASE("device_pairing: peer floor survives restoring the whole predecessor epoch without its journal") {
+        uint64_t now = pair_now();
+        ASSERT(dp_roll_open(&fx, now));
+        struct pair_epoch_rollover_side client = {.state_dir = fx.cs, .peer = "r2", .role = PAIR_EPOCH_ROLLOVER_CLIENT};
+        struct pair_epoch_rollover_side receiver = {.state_dir = fx.hs, .peer = "r1", .role = PAIR_EPOCH_ROLLOVER_RECEIVER};
+        char backup[1100], retired[1100], fingerprint[17];
+        snprintf(backup, sizeof(backup), "%s/backup", fx.root);
+        snprintf(retired, sizeof(retired), "%s/retired", fx.root);
+        struct pair_epoch old;
+        ASSERT(pair_epoch_load(fx.cs, "r2", 1, &old));
+        ASSERT(pair_psk_fingerprint(old.profile, old.peer_key, old.cfg_root, fx.target_port,
+            DEVICE_PAIRING_HOST_OUTBOUND, now, fingerprint));
+        ASSERT(pair_epoch_stage_clone(fx.c_dir, backup));
+        uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 0;
+        struct pair_epoch_rollover_result a, b;
+        ASSERT_EQ(pair_epoch_rollover_issue(&client, now, 0, false, envelope, sizeof(envelope), &length), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&receiver, now, envelope, length, &b), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&client, now, envelope, length, &a), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_ack_commit(&client, now, envelope, length, b.acknowledgement), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(rename(fx.c_dir, retired), 0);
+        ASSERT_EQ(rename(backup, fx.c_dir), 0);
+        ASSERT(!pair_psk_fingerprint(old.profile, old.peer_key, old.cfg_root, fx.target_port,
+            DEVICE_PAIRING_HOST_OUTBOUND, now, fingerprint));
+        struct pair_epoch current;
+        ASSERT(pair_epoch_load(fx.cs, "r2", 2, &current));
+        ASSERT(pair_psk_fingerprint(current.profile, current.peer_key, current.cfg_root, fx.target_port,
+            DEVICE_PAIRING_HOST_OUTBOUND, now, fingerprint));
+    } TEST_END
+    if (fx.root[0]) test_rm_rf(fx.root);
+    return failures;
+}
+
+static int pairing_renewal_crashes(void)
+{
+    int failures = 0;
+    struct pairing_cache_fixture f = {0};
+    TEST_CASE("device_pairing: interrupted renewal aborts before commit and rolls forward after commit") {
+        const unsigned points[] = {10, 4, 6, 11};
+        const uint8_t old_secret[32] = {17}, secret[32] = {19}, id[32] = {21};
+        for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); ++i) {
+            ASSERT(pairing_cache_open(&f, "device-renewal-crash"));
+            ASSERT(pairing_cache_prime(&f));
+            struct db_device_pairing next = f.row, found;
+            next.expires_at = 1500;
+            ++next.host_scope.binding.psk.key_epoch;
+            ++next.host_scope.binding.psk.credential_id[0];
+            uint8_t proposal[32], root[32];
+            ASSERT(device_pairing_host_proposal_root(&next, proposal));
+            struct device_pairing_renewal tx = {0};
+            device_pairing_test_interrupt(points[i]);
+            bool prepared = db_device_pairing_renewal_prepare(&f.store, &next, secret, proposal,
+                f.root, id, 150, 180, &tx);
+            if (points[i] == 11) {
+                ASSERT(prepared);
+                ASSERT(!db_device_pairing_renewal_commit(&f.store, f.row.peer_key, id, 151, &tx));
+            } else ASSERT(!prepared);
+            device_pairing_guard_cache_destroy(&f.cache);
+            ASSERT(device_pairing_store_open(&f.store, f.directory, f.row.profile, f.row.local_key));
+            ASSERT(db_device_pairing_renewal_recover(&f.store, f.row.peer_key, 152, &tx));
+            ASSERT(db_device_pairing_inspect(&f.store, f.row.peer_key, &found, root));
+            ASSERT(pairing_renewal_snapshot(&f, f.root, 152, old_secret));
+            if (points[i] == 11) {
+                ASSERT_EQ(tx.phase, DEVICE_PAIRING_RENEWAL_COMMITTED);
+                ASSERT_EQ(found.host_scope.binding.psk.key_epoch, 2u);
+                ASSERT(!memcmp(root, tx.next_root, 32));
+                ASSERT(pairing_renewal_snapshot(&f, root, 152, secret));
+                struct device_pairing_renewal replay = {0};
+                ASSERT(db_device_pairing_renewal_commit(&f.store, f.row.peer_key, id, 153, &replay));
+                ASSERT(!memcmp(replay.next_root, root, 32));
+                uint8_t wrong_id[32] = {22};
+                ASSERT(!db_device_pairing_renewal_commit(&f.store, f.row.peer_key, wrong_id, 153, &replay));
+            } else {
+                ASSERT_EQ(tx.phase, DEVICE_PAIRING_RENEWAL_ACTIVE);
+                ASSERT_EQ(found.host_scope.binding.psk.key_epoch, 1u);
+                ASSERT(!memcmp(root, f.root, 32));
+                ASSERT(pairing_renewal_snapshot(&f, tx.next_root, 152, NULL));
+                char path[1200], staging[1240];
+                ASSERT(pairing_psk_path(f.directory, next.host_scope.binding.psk.credential_id, path));
+                ASSERT(platform_private_path_absent(path));
+                ASSERT(snprintf(staging, sizeof(staging), "%s.staging", path) > 0);
+                ASSERT(platform_private_path_absent(staging));
+            }
+            test_rm_rf(f.directory);
+            f.directory[0] = 0;
+        }
+    } TEST_END
+    device_pairing_test_interrupt(0);
+    device_pairing_guard_cache_destroy(&f.cache);
+    if (f.directory[0]) test_rm_rf(f.directory);
+    return failures;
+}
+
+static int pairing_renewal_retirement(void)
+{
+    int failures = 0;
+    struct pairing_cache_fixture f = {0};
+    TEST_CASE("device_pairing: ACK and expiry retire a generation, including stale restored files") {
+        const uint8_t secret[32] = {19}, id[32] = {21}, old_secret[32] = {17};
+        for (unsigned acknowledged = 0; acknowledged <= 1; ++acknowledged) {
+            ASSERT(pairing_cache_open(&f, "device-renewal-floor"));
+            struct db_device_pairing next = f.row, found;
+            next.expires_at = 1500;
+            ++next.host_scope.binding.psk.key_epoch;
+            ++next.host_scope.binding.psk.credential_id[0];
+            uint8_t proposal[32], old_grant[304], old_file[217], root[32];
+            char old_path[1200];
+            uint64_t length = 0;
+            ASSERT(pairing_psk_path(f.directory, f.row.host_scope.binding.psk.credential_id, old_path));
+            ASSERT(pairing_psk_private_observe(f.directory, f.row.host_scope.binding.psk.credential_id,
+                old_file, &length));
+            ASSERT_EQ(length, 216u);
+            struct platform_private_file grant;
+            platform_private_file_init(&grant);
+            ASSERT(platform_private_file_open_observation(f.grant, &grant));
+            bool read = platform_private_file_read_at(&grant, old_grant, sizeof(old_grant), 0);
+            platform_private_file_close(&grant);
+            ASSERT(read);
+            struct device_pairing_renewal tx;
+            ASSERT(device_pairing_host_proposal_root(&next, proposal));
+            ASSERT(!db_device_pairing_renewal_prepare(&f.store, &next, secret, proposal,
+                f.root, id, 150, 751, &tx));
+            ASSERT(db_device_pairing_renewal_prepare(&f.store, &next, secret, proposal,
+                f.root, id, 150, 180, &tx));
+            ASSERT(db_device_pairing_renewal_commit(&f.store, f.row.peer_key, id, 151, &tx));
+            memcpy(root, tx.next_root, sizeof(root));
+            ASSERT(pairing_renewal_snapshot(&f, f.root, 179, old_secret));
+            uint64_t ended = acknowledged ? 179 : 180;
+            if (acknowledged) {
+                device_pairing_test_interrupt(12);
+                ASSERT(!db_device_pairing_renewal_ack(&f.store, f.row.peer_key, id, ended, &tx));
+                ASSERT(pairing_renewal_snapshot(&f, f.root, ended, NULL));
+                ASSERT(db_device_pairing_renewal_ack(&f.store, f.row.peer_key, id, ended, &tx));
+            }
+            ASSERT(pairing_renewal_snapshot(&f, f.root, ended, NULL));
+            ASSERT(pairing_renewal_snapshot(&f, root, ended, secret));
+            ASSERT(db_device_pairing_renewal_inspect(&f.store, f.row.peer_key, &tx));
+            ASSERT_EQ(tx.phase, DEVICE_PAIRING_RENEWAL_RETIRED);
+            ASSERT_EQ(tx.retired_floor, 1u);
+            ASSERT(platform_private_path_absent(old_path));
+            struct platform_private_file restored;
+            platform_private_file_init(&restored);
+            ASSERT(platform_private_file_create(old_path, &restored));
+            bool wrote = platform_private_file_write_at(&restored, old_file, (size_t)length, 0);
+            platform_private_file_close(&restored);
+            memory_cleanse(old_file, sizeof(old_file));
+            ASSERT(wrote);
+            ASSERT(platform_private_file_unlink_missing_ok(f.grant));
+            ASSERT(pairing_fixture_write(f.directory, f.row.peer_key, old_grant, sizeof(old_grant)));
+            ASSERT(device_pairing_store_open(&f.store, f.directory, f.row.profile, f.row.local_key));
+            ASSERT(!db_device_pairing_inspect(&f.store, f.row.peer_key, &found, root));
+            ASSERT(pairing_renewal_snapshot(&f, f.root, 151, NULL));
+            test_rm_rf(f.directory);
+            f.directory[0] = 0;
+        }
+    } TEST_END
+    device_pairing_test_interrupt(0);
+    if (f.directory[0]) test_rm_rf(f.directory);
+    return failures;
+}
 /* Copies path's bytes to a fresh file and renames it over path: new inode, same bytes. */
 static bool pairing_cache_replace(const char *path)
 {
@@ -1814,6 +2214,9 @@ int test_device_pairing(void)
         pairing_psk_binding_refusals() + pairing_psk_secret_refusals() +
         pairing_psk_interruptions() + pairing_psk_rotation() + pairing_psk_wire() +
         pairing_psk_one_direction() + pairing_psk_orphan_and_missing() +
-        pairing_psk_private_wire_refusals() + pairing_cache_revalidation();
+        pairing_psk_private_wire_refusals() + pairing_cache_revalidation() +
+        pairing_native_rollover_recovery() + pairing_native_entry_recovery(false) +
+        pairing_native_entry_recovery(true) + pairing_native_restored_epoch() +
+        pairing_renewal_crashes() + pairing_renewal_retirement();
 #endif
 }

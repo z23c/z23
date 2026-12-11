@@ -22,13 +22,17 @@
  * is one record, DEVICE_HOST_PSK_RECORD_MAX (16384) plaintext bytes released on receive or
  * DEVICE_HOST_PSK_WIRE_MAX (16664) wire bytes sent (legacy sessions: 4096 and 4184).
  * Negotiation: each side tags its hello nonce (see device_host_psk.c); the profile is on
- * only when both advertised, so a peer that does not know it sees ordinary 4 KiB records. */
+ * only when both advertised the same profile. Ratchets are offered by default; a server
+ * answers a legacy large-record offer in that profile. A ratchet offer to an old server
+ * falls back to ordinary 4 KiB records, as does either direction with an untagged peer. */
 #define DEVICE_HOST_PSK_CHUNK 4096u
 #define DEVICE_HOST_PSK_RECORD_MAX 16384u
 #define DEVICE_HOST_PSK_WIRE_MAX (DEVICE_HOST_PSK_HEADER + DEVICE_HOST_PSK_RECORD_MAX + \
     (DEVICE_HOST_PSK_RECORD_MAX / DEVICE_HOST_PSK_CHUNK) * 64u)
 #define DEVICE_HOST_PSK_TRANSCRIPT 526u
 #define DEVICE_HOST_PSK_FRAME_LIMIT UINT64_C(1048576)
+#define DEVICE_HOST_PSK_RATCHET_RECORDS UINT64_C(4096)
+#define DEVICE_HOST_PSK_RATCHET_BYTES UINT64_C(16777216)
 enum device_host_psk_phase {
     DEVICE_HOST_PSK_FRESH, DEVICE_HOST_PSK_CLIENT_SEND_HELLO, DEVICE_HOST_PSK_CLIENT_WAIT_HELLO,
     DEVICE_HOST_PSK_CLIENT_SEND_CONFIRM, DEVICE_HOST_PSK_CLIENT_WAIT_READY,
@@ -49,6 +53,7 @@ struct device_host_psk_spec {
     uint16_t port;
     int64_t deadline_ns;
     const atomic_bool *cancelled;
+    bool disable_ratchet; /* Legacy opt-out; zero-initialized specs negotiate ratchets by default. */
 };
 struct device_host_psk_session {
     struct device_host_psk_spec spec;
@@ -60,11 +65,14 @@ struct device_host_psk_session {
     uint8_t pending[DEVICE_HOST_PSK_WIRE_MAX], incoming[DEVICE_HOST_PSK_WIRE_MAX], plaintext[DEVICE_HOST_PSK_RECORD_MAX];
     size_t pending_used, pending_sent, incoming_used, incoming_expected, plaintext_used, plaintext_sent;
     uint64_t send_sequence, receive_sequence, send_total, receive_total;
+    uint8_t send_chain[32], receive_chain[32];
+    uint64_t send_generation, receive_generation, send_epoch_bytes, receive_epoch_bytes;
     enum device_host_psk_phase phase;
     enum device_host_psk_result terminal;
     struct device_pairing_guard *borrowed_guard;
     bool client_role, send_fin, receive_fin, borrowing_plaintext;
     bool advertised_large, large_records; /* large_records: both hello nonces carried the capability tag */
+    bool ratchet;
 };
 /* Fixed reviewed application profile, not an independently proved protocol.
  * Owner-private backend2 snapshot is acquired internally; no raw-secret entry.
@@ -87,6 +95,10 @@ struct zcl_result device_host_psk_receive_bytes(struct device_host_psk_session *
 struct zcl_result device_host_psk_queue_data(struct device_host_psk_session *session,
     const uint8_t *plaintext, size_t length, enum device_host_psk_result *status);
 struct zcl_result device_host_psk_queue_fin(struct device_host_psk_session *session, enum device_host_psk_result *status);
+/* Authenticated directional update. Caller drains pending bytes before retrying DATA.
+ * Symmetric past-key erasure only: no public-key exchange or post-compromise security. */
+struct zcl_result device_host_psk_request_key_update(struct device_host_psk_session *session,
+    enum device_host_psk_result *status);
 /* Largest plaintext one record may carry in this session: DEVICE_HOST_PSK_CHUNK (the legacy
  * maximum) unless both peers advertised the large-record capability, then DEVICE_HOST_PSK_RECORD_MAX.
  * The same value bounds what the receiver accepts, so a record one byte over it is refused. */

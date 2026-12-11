@@ -683,6 +683,7 @@ static bool psk_live_start(struct psk_fixture *f, struct device_host_psk_session
 {
     device_host_psk_init(client); device_host_psk_init(server);
     struct device_host_psk_spec c = psk_fixture_spec(f, 0, true), s = psk_fixture_spec(f, 1, false);
+    c.disable_ratchet = (legacy & 4u) != 0; s.disable_ratchet = (legacy & 8u) != 0;
     uint8_t nonce[32];
     for (size_t i = 0; i < 32; ++i) nonce[i] = (uint8_t)(0xc0 + i);
     if (legacy & 1u) device_host_psk_test_nonce(nonce, false);
@@ -803,6 +804,10 @@ static int psk_large_case_5(void)
             ASSERT(psk_take_big(&c, wire, &length)); ASSERT_EQ(length, DEVICE_HOST_PSK_WIRE);
             ASSERT_EQ(psk_feed(&s, wire, length, 777), DEVICE_HOST_PSK_PROGRESS);
             ASSERT(psk_release_plaintext(&s, plaintext, DEVICE_HOST_PSK_CHUNK));
+            ASSERT_EQ(typed_test_device_host_psk_queue_data(&s, plaintext, DEVICE_HOST_PSK_CHUNK), DEVICE_HOST_PSK_PROGRESS);
+            ASSERT(psk_take_big(&s, wire, &length));
+            ASSERT_EQ(psk_feed(&c, wire, length, 777), DEVICE_HOST_PSK_PROGRESS);
+            ASSERT(psk_release_plaintext(&c, plaintext, DEVICE_HOST_PSK_CHUNK));
             ASSERT_EQ(typed_test_device_host_psk_queue_data(&s, plaintext, DEVICE_HOST_PSK_CHUNK + 1), DEVICE_HOST_PSK_REFUSED);
             ASSERT(psk_failed_erased(&s));
             device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
@@ -824,6 +829,140 @@ static int psk_large_records(void)
 {
     return psk_large_case_1() + psk_large_case_2() + psk_large_case_3() + psk_large_case_4() + psk_large_case_5();
 }
+static bool psk_open_with_archived_wrap(struct shake_wrap_state *wrap, const uint8_t transcript[64],
+    const uint8_t *wire, size_t length)
+{
+    uint8_t ad[64 + DEVICE_HOST_PSK_HEADER], plaintext[1];
+    memcpy(ad, transcript, 64);
+    memcpy(ad + 64, wire, DEVICE_HOST_PSK_HEADER);
+    bool ok = shake_wrap_open(wrap, ad, sizeof(ad), wire + DEVICE_HOST_PSK_HEADER,
+        length - DEVICE_HOST_PSK_HEADER, plaintext, sizeof(plaintext));
+    memory_cleanse(plaintext, sizeof(plaintext));
+    return ok;
+}
+
+static int psk_ratchet_records(void)
+{
+    int failures = 0; struct psk_fixture f = {0};
+    struct device_host_psk_session c = {0}, s = {0};
+    struct shake_wrap_state archived = {0};
+    uint8_t old_chain[32], wire[DEVICE_HOST_PSK_WIRE], byte = 42; size_t length = 0;
+    enum device_host_psk_result status;
+    TEST_CASE("psk directional symmetric epochs erase old keys and reject replay") {
+        ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_handshake(&f, &c, &s, 0));
+        ASSERT(c.ratchet && s.ratchet); ASSERT_EQ(c.send_generation, 1);
+        for (unsigned epoch = 0; epoch < 4; ++epoch) {
+            memcpy(old_chain, c.send_chain, 32);
+            ASSERT_EQ(typed_test_device_host_psk_queue_data(&c, &byte, 1), DEVICE_HOST_PSK_PROGRESS);
+            ASSERT(psk_take_wire(&c, wire, &length));
+            if (epoch) ASSERT(!psk_open_with_archived_wrap(&archived, s.t1, wire, length));
+            ASSERT_EQ(psk_feed(&s, wire, length, 3), DEVICE_HOST_PSK_PROGRESS);
+            ASSERT(psk_release_plaintext(&s, &byte, 1));
+            archived = s.receive;
+            struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+            ASSERT(result.ok); ASSERT_EQ(status, DEVICE_HOST_PSK_PROGRESS);
+            ASSERT(memcmp(old_chain, c.send_chain, 32)); ASSERT_EQ(c.send_sequence, 0);
+            uint8_t update[DEVICE_HOST_PSK_WIRE]; size_t update_length = 0;
+            ASSERT(psk_take_wire(&c, update, &update_length));
+            ASSERT(psk_open_with_archived_wrap(&archived, s.t1, update, update_length));
+            ASSERT_EQ(psk_feed(&s, update, update_length, 2), DEVICE_HOST_PSK_PROGRESS);
+            ASSERT_EQ(s.receive_generation, c.send_generation);
+            ASSERT(!memcmp(s.receive_chain, c.send_chain, 32));
+            ASSERT_EQ(s.send_generation, 1); ASSERT_EQ(c.receive_generation, 1);
+        }
+        /* Captured pre-update record cannot be opened by the retained current state. */
+        ASSERT_EQ(psk_feed(&s, wire, length, length), DEVICE_HOST_PSK_REFUSED);
+        ASSERT(psk_failed_erased(&s));
+        device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+        ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_handshake(&f, &c, &s, 12));
+        struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+        ASSERT(!result.ok); ASSERT_EQ(status, DEVICE_HOST_PSK_REFUSED); ASSERT(psk_failed_erased(&c));
+        wire[10] = 7; zcl_write_u32_be(wire + 12, 64); zcl_write_u64_be(wire + 16, 0);
+        ASSERT_EQ(psk_feed(&s, wire, DEVICE_HOST_PSK_HEADER, DEVICE_HOST_PSK_HEADER), DEVICE_HOST_PSK_REFUSED);
+        ASSERT(psk_failed_erased(&s));
+        device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+        for (unsigned opt = 4; opt <= 12; opt += 4) {
+            ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_handshake(&f, &c, &s, opt));
+            ASSERT(!c.ratchet && !s.ratchet);
+            /* Legacy large client -> adaptive server preserves large records;
+             * ratchet client -> legacy large server agrees on small records. */
+            ASSERT_EQ(c.large_records, opt != 8); ASSERT_EQ(s.large_records, opt != 8);
+            size_t limit = opt == 8 ? DEVICE_HOST_PSK_CHUNK : DEVICE_HOST_PSK_RECORD_MAX;
+            ASSERT_EQ(device_host_psk_record_limit(&c), limit);
+            ASSERT_EQ(device_host_psk_record_limit(&s), limit);
+            static uint8_t plaintext[DEVICE_HOST_PSK_RECORD_MAX], frame[DEVICE_HOST_PSK_WIRE_MAX];
+            psk_fill(plaintext, sizeof(plaintext));
+            for (unsigned direction = 0; direction < 2; ++direction) {
+                struct device_host_psk_session *from = direction ? &s : &c, *to = direction ? &c : &s;
+                ASSERT_EQ(typed_test_device_host_psk_queue_data(from, plaintext, limit), DEVICE_HOST_PSK_PROGRESS);
+                ASSERT(psk_take_big(from, frame, &length));
+                ASSERT_EQ(psk_feed(to, frame, length, 103), DEVICE_HOST_PSK_PROGRESS);
+                ASSERT(psk_release_plaintext(to, plaintext, limit));
+            }
+            device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+        }
+    } TEST_END
+    shake_wrap_destroy(&archived);
+    memory_cleanse(old_chain, sizeof(old_chain));
+    device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+    return failures;
+}
+static int psk_ratchet_limits(void)
+{
+    int failures = 0; struct psk_fixture f = {0};
+    struct device_host_psk_session c = {0}, s = {0};
+    uint8_t wire[DEVICE_HOST_PSK_WIRE], byte = 19; size_t length = 0;
+    enum device_host_psk_result status;
+    TEST_CASE("psk ratchet bounded records and bytes, corruption and overflow fail closed") {
+        for (unsigned mode = 0; mode < 7; ++mode) {
+            ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_handshake(&f, &c, &s, 0));
+            if (mode < 2) {
+                if (!mode) c.send_sequence = s.receive_sequence = DEVICE_HOST_PSK_RATCHET_RECORDS;
+                else c.send_epoch_bytes = s.receive_epoch_bytes = DEVICE_HOST_PSK_RATCHET_BYTES;
+                ASSERT_EQ(typed_test_device_host_psk_queue_data(&c, &byte, 1), DEVICE_HOST_PSK_WAIT);
+                ASSERT(c.pending_used); ASSERT_EQ(c.send_sequence, 0);
+                ASSERT(psk_flight(&c, &s, 0, NULL, 1)); ASSERT_EQ(s.receive_sequence, 0);
+                ASSERT_EQ(typed_test_device_host_psk_queue_data(&c, &byte, 1), DEVICE_HOST_PSK_PROGRESS);
+                ASSERT(psk_flight(&c, &s, 0, NULL, 1)); ASSERT(psk_release_plaintext(&s, &byte, 1));
+                struct zcl_result result = device_host_psk_request_key_update(&s, &status);
+                ASSERT(result.ok); ASSERT(psk_flight(&s, &c, 0, NULL, 1));
+                ASSERT_EQ(s.send_generation, c.receive_generation);
+            } else if (mode == 2) {
+                struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+                ASSERT(result.ok); ASSERT(psk_take_wire(&c, wire, &length)); wire[length - 1] ^= 1;
+                ASSERT_EQ(psk_feed(&s, wire, length, 1), DEVICE_HOST_PSK_REFUSED); ASSERT(psk_failed_erased(&s));
+            } else if (mode == 3) {
+                c.send_generation = UINT64_MAX;
+                struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+                ASSERT(!result.ok); ASSERT(psk_failed_erased(&c));
+            } else if (mode == 4) {
+                struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+                ASSERT(result.ok); ASSERT(psk_take_wire(&c, wire, &length));
+                s.receive_generation = UINT64_MAX;
+                ASSERT_EQ(psk_feed(&s, wire, length, 1), DEVICE_HOST_PSK_REFUSED); ASSERT(psk_failed_erased(&s));
+            } else {
+                if (mode == 5) {
+                    struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+                    ASSERT(result.ok); ASSERT(psk_take_wire(&c, wire, &length));
+                }
+                enum device_pairing_publication publication;
+                unsigned node = mode == 5 ? 1 : 0;
+                ASSERT(db_device_pairing_revoke_expected(&f.store[node], f.row[node].peer_key,
+                    150, f.root[node], &publication));
+                if (mode == 5) {
+                    ASSERT_EQ(psk_feed(&s, wire, length, 1), DEVICE_HOST_PSK_REFUSED);
+                    ASSERT(psk_failed_erased(&s));
+                } else {
+                    struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+                    ASSERT(!result.ok); ASSERT(psk_failed_erased(&c));
+                }
+            }
+            device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+        }
+    } TEST_END
+    device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+    return failures;
+}
 int test_device_host_psk(void);
 int test_device_host_psk(void)
 {
@@ -836,5 +975,6 @@ int test_device_host_psk(void)
     failures += psk_late_confirmations(); failures += psk_accepted_replay();
     failures += psk_partial_record_suffixes(); failures += psk_entropy_and_cancel();
     failures += psk_typed_custody(); failures += psk_large_records();
+    failures += psk_ratchet_records(); failures += psk_ratchet_limits();
     return failures + (int)typed_state_failures;
 }

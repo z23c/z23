@@ -3,7 +3,9 @@
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* flock */
 #endif
+#define ZCL_DEVICE_PAIRING_CODEC
 #include "models/device_pairing.h"
+#undef ZCL_DEVICE_PAIRING_CODEC
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "base/cleanse.h"
@@ -22,11 +24,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
-
-enum { DEVICE_PAIRING_V1_WIRE = 168, DEVICE_PAIRING_V2_WIRE = 176,
-       DEVICE_PAIRING_HOST_WIRE = 256,
-       DEVICE_PAIRING_GUEST_WIRE = 288, DEVICE_PAIRING_WIRE = 304 };
-static const uint8_t pairing_magic[8] = {'Z','2','3','D','E','V',2,0};
 
 #include <stdatomic.h>
 static atomic_ullong guard_full_acquisitions, guard_cached_acquisitions;
@@ -57,52 +54,6 @@ static bool publication_checkpoint(unsigned stage)
     return true;
 }
 
-static bool nonzero_key(const uint8_t value[32])
-{
-    uint8_t bits = 0;
-    for (size_t i = 0; i < 32; ++i) bits |= value[i];
-    return bits != 0;
-}
-
-static bool guest_scope_complete(const struct device_pairing_guest_scope *scope)
-{
-    return nonzero_key(scope->guest_id) && nonzero_key(scope->requester_ssh_key) &&
-        nonzero_key(scope->owner_grant_root) && scope->enrollment_generation &&
-        scope->port_mask && !(scope->port_mask & ~UINT64_C(15));
-}
-
-static bool guest_scope_empty(const struct device_pairing_guest_scope *scope)
-{
-    return !nonzero_key(scope->guest_id) && !nonzero_key(scope->requester_ssh_key) &&
-        !nonzero_key(scope->owner_grant_root) && !scope->enrollment_generation &&
-        !scope->port_mask;
-}
-
-static bool guest_authority_valid(const struct db_device_pairing *row)
-{
-    if (!(row->capabilities & DEVICE_PAIRING_CAP_GUEST_BIND))
-        return guest_scope_empty(&row->guest_scope);
-    return (row->capabilities & DEVICE_PAIRING_CAP_GUEST_STREAM) &&
-        guest_scope_complete(&row->guest_scope);
-}
-
-static bool pairing_revocation_valid(const struct db_device_pairing *row)
-{
-    return (!row->revoked_at && !row->generation) ||
-        (row->revoked_at >= row->paired_at && row->generation == 1);
-}
-
-static bool psk_binding_empty(const struct device_pairing_psk_binding *binding)
-{
-    return !nonzero_key(binding->credential_id) && !binding->key_epoch &&
-        !nonzero_key(binding->endpoint_a) && !nonzero_key(binding->endpoint_b);
-}
-static bool psk_binding_valid(const struct device_pairing_psk_binding *binding)
-{
-    return nonzero_key(binding->credential_id) && binding->key_epoch &&
-        nonzero_key(binding->endpoint_a) && nonzero_key(binding->endpoint_b) &&
-        memcmp(binding->endpoint_a, binding->endpoint_b, 32) < 0;
-}
 static bool host_binding_valid(const struct device_pairing_host_binding *binding)
 {
     if (binding->backend_profile == DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK)
@@ -111,29 +62,6 @@ static bool host_binding_valid(const struct device_pairing_host_binding *binding
     return binding->backend_profile == DEVICE_PAIRING_HOST_OPENSSH_MLKEM768X25519_MLDSA44ED25519 &&
         nonzero_key(binding->local_pq_key_root) && nonzero_key(binding->peer_pq_key_root) &&
         psk_binding_empty(&binding->psk);
-}
-
-static bool host_binding_empty(const struct device_pairing_host_binding *binding)
-{
-    return !binding->backend_profile && !nonzero_key(binding->local_pq_key_root) &&
-        !nonzero_key(binding->peer_pq_key_root) && psk_binding_empty(&binding->psk);
-}
-static bool psk_endpoints_match(const struct db_device_pairing *row)
-{
-    if (row->host_scope.binding.backend_profile != DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK) return true;
-    const uint8_t *a = row->local_key, *b = row->peer_key;
-    if (memcmp(a, b, 32) > 0) { a = row->peer_key; b = row->local_key; }
-    return !memcmp(a, row->host_scope.binding.psk.endpoint_a, 32) &&
-        !memcmp(b, row->host_scope.binding.psk.endpoint_b, 32);
-}
-
-static bool host_authority_valid(const struct db_device_pairing *row)
-{
-    bool scoped = row->host_scope.inbound_port || row->host_scope.outbound_port;
-    if (!(row->capabilities & DEVICE_PAIRING_CAP_HOST_FORWARD))
-        return !scoped && host_binding_empty(&row->host_scope.binding);
-    return scoped && host_binding_valid(&row->host_scope.binding) && psk_endpoints_match(row) && !(row->capabilities &
-        (DEVICE_PAIRING_CAP_GUEST_STREAM | DEVICE_PAIRING_CAP_GUEST_BIND));
 }
 
 bool db_device_pairing_validate(const struct db_device_pairing *row,
@@ -184,13 +112,6 @@ bool device_pairing_store_open(struct device_pairing_store *store,
     memcpy(store->profile, profile, 32);
     memcpy(store->local_key, local_key, 32);
     return true;
-}
-
-static bool bound(const struct device_pairing_store *store,
-                   const struct db_device_pairing *row)
-{
-    return !memcmp(store->profile, row->profile, 32) &&
-           !memcmp(store->local_key, row->local_key, 32);
 }
 
 static bool record_path(const struct device_pairing_store *store,
@@ -285,62 +206,6 @@ void device_pairing_guard_release(struct device_pairing_guard *guard)
     memset(guard, 0, sizeof(*guard));
 }
 
-
-static size_t encode_host(const struct db_device_pairing *row, uint8_t wire[DEVICE_PAIRING_WIRE])
-{
-    memset(wire + 144, 0, 128);
-    zcl_write_u16_le(wire + 144, row->host_scope.inbound_port);
-    zcl_write_u16_le(wire + 146, row->host_scope.outbound_port);
-    zcl_write_u64_le(wire + 152, row->host_scope.binding.backend_profile);
-    if (row->host_scope.binding.backend_profile == DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK) {
-        wire[6] = 5;
-        const struct device_pairing_psk_binding *binding = &row->host_scope.binding.psk;
-        memcpy(wire + 160, binding->credential_id, 32); zcl_write_u64_le(wire + 192, binding->key_epoch);
-        memcpy(wire + 200, binding->endpoint_a, 32); memcpy(wire + 232, binding->endpoint_b, 32);
-        return 272;
-    }
-    wire[6] = 4;
-    memcpy(wire + 160, row->host_scope.binding.local_pq_key_root, 32);
-    memcpy(wire + 192, row->host_scope.binding.peer_pq_key_root, 32);
-    return 224;
-}
-static size_t encode(const struct db_device_pairing *row, uint8_t wire[DEVICE_PAIRING_WIRE])
-{
-    memcpy(wire, pairing_magic, 8);
-    memcpy(wire + 8, row->profile, 32);
-    memcpy(wire + 40, row->local_key, 32);
-    memcpy(wire + 72, row->peer_key, 32);
-    zcl_write_u64_le(wire + 104, row->paired_at);
-    zcl_write_u64_le(wire + 112, row->expires_at);
-    zcl_write_u64_le(wire + 120, row->revoked_at);
-    zcl_write_u64_le(wire + 128, row->generation);
-    zcl_write_u64_le(wire + 136, row->capabilities);
-    size_t body = 144;
-    if (row->capabilities & DEVICE_PAIRING_CAP_GUEST_BIND) {
-        wire[6] = 3;
-        memcpy(wire + 144, row->guest_scope.guest_id, 32);
-        memcpy(wire + 176, row->guest_scope.requester_ssh_key, 32);
-        memcpy(wire + 208, row->guest_scope.owner_grant_root, 32);
-        zcl_write_u64_le(wire + 240, row->guest_scope.enrollment_generation);
-        zcl_write_u64_le(wire + 248, row->guest_scope.port_mask);
-        body = 256;
-    }
-    if (row->capabilities & DEVICE_PAIRING_CAP_HOST_FORWARD) body = encode_host(row, wire);
-    zcl_sha3_256(wire, body, wire + body);
-    return body + 32;
-}
-
-static bool pairing_version_valid(const uint8_t *wire, size_t length)
-{
-    bool legacy = length == DEVICE_PAIRING_V1_WIRE && wire[6] == 1;
-    bool current = length == DEVICE_PAIRING_V2_WIRE && wire[6] == 2;
-    bool scoped = length == DEVICE_PAIRING_GUEST_WIRE && wire[6] == 3;
-    bool host = length == DEVICE_PAIRING_HOST_WIRE && wire[6] == 4;
-    bool psk = length == DEVICE_PAIRING_WIRE && wire[6] == 5;
-    return (legacy || current || scoped || host || psk) && !memcmp(wire, pairing_magic, 6) &&
-        wire[7] == 0;
-}
-
 static bool decode_host_binding(const uint8_t *wire, struct device_pairing_host_binding *binding)
 {
     if (wire[6] == 4) {
@@ -360,57 +225,6 @@ static bool decode_host_binding(const uint8_t *wire, struct device_pairing_host_
     memcpy(binding->psk.endpoint_b, wire + 232, 32);
     return true;
 }
-static bool decode_host_scope(const uint8_t *wire, struct db_device_pairing *row)
-{
-    bool host = wire[6] == 4 || wire[6] == 5;
-    if (host != ((row->capabilities & DEVICE_PAIRING_CAP_HOST_FORWARD) != 0))
-        LOG_FAIL("device_pairing", "host requires scoped v4/v5 encoding");
-    if (!host) return true;
-    if (wire[148] || wire[149] || wire[150] || wire[151])
-        LOG_FAIL("device_pairing", "nonzero host reserved bytes");
-    row->host_scope.inbound_port = zcl_read_u16_le(wire + 144);
-    row->host_scope.outbound_port = zcl_read_u16_le(wire + 146);
-    uint64_t profile = zcl_read_u64_le(wire + 152);
-    if (profile > UINT32_MAX) LOG_FAIL("device_pairing", "host backend profile overflows");
-    row->host_scope.binding.backend_profile = (uint32_t)profile;
-    return decode_host_binding(wire, &row->host_scope.binding);
-}
-
-static bool decode(const uint8_t *wire, size_t length, struct db_device_pairing *row)
-{
-    if (!pairing_version_valid(wire, length))
-        LOG_FAIL("device_pairing", "unsupported grant version or length");
-    bool legacy = wire[6] == 1, scoped = wire[6] == 3;
-    uint8_t digest[32];
-    size_t body = length - sizeof(digest);
-    zcl_sha3_256(wire, body, digest);
-    if (memcmp(digest, wire + body, sizeof(digest)))
-        LOG_FAIL("device_pairing", "corrupt grant");
-    memset(row, 0, sizeof(*row));
-    row->capabilities = legacy ? DEVICE_PAIRING_CAP_STATUS_READ : zcl_read_u64_le(wire + 136);
-    memcpy(row->profile, wire + 8, 32);
-    memcpy(row->local_key, wire + 40, 32);
-    memcpy(row->peer_key, wire + 72, 32);
-    row->paired_at = zcl_read_u64_le(wire + 104);
-    row->expires_at = zcl_read_u64_le(wire + 112);
-    row->revoked_at = zcl_read_u64_le(wire + 120);
-    row->generation = zcl_read_u64_le(wire + 128);
-    if (scoped) {
-        memcpy(row->guest_scope.guest_id, wire + 144, 32);
-        memcpy(row->guest_scope.requester_ssh_key, wire + 176, 32);
-        memcpy(row->guest_scope.owner_grant_root, wire + 208, 32);
-        row->guest_scope.enrollment_generation = zcl_read_u64_le(wire + 240);
-        row->guest_scope.port_mask = zcl_read_u64_le(wire + 248);
-    }
-    if (scoped != ((row->capabilities & DEVICE_PAIRING_CAP_GUEST_BIND) != 0))
-        LOG_FAIL("device_pairing", "bind requires scoped v3 encoding");
-    if (!decode_host_scope(wire, row)) return false;
-    struct ar_errors errors;
-    if (!db_device_pairing_validate(row, &errors))
-        LOG_FAIL("device_pairing", "invalid grant: %s", ar_errors_full(&errors));
-    return true;
-}
-
 static bool publication_absent(const char *path)
 {
     char pending[1240];
@@ -421,6 +235,42 @@ static bool publication_absent(const char *path)
     return true;
 }
 
+static bool renewal_path(const struct device_pairing_store *store, const uint8_t peer[32],
+    char path[1240])
+{
+    char grant[1200];
+    if (!record_path(store, peer, grant)) return false;
+    int n = snprintf(path, 1240, "%s.renewal", grant);
+    return n > 0 && n < 1240;
+}
+
+static bool renewal_read(const struct device_pairing_store *store, const uint8_t peer[32],
+    struct pairing_renewal_record *record)
+{
+    memset(record, 0, sizeof(*record));
+    char path[1240];
+    if (!renewal_path(store, peer, path)) return false;
+    if (platform_private_path_absent(path)) return true;
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    uint64_t size = 0;
+    uint8_t wire[RENEWAL_WIRE];
+    bool ok = platform_private_file_open_observation(path, &file) &&
+        platform_private_file_validate_owner_private(&file) &&
+        platform_private_file_size(&file, &size) && size == sizeof(wire) &&
+        platform_private_file_read_at(&file, wire, sizeof(wire), 0) &&
+        renewal_decode(store, peer, wire, record);
+    platform_private_file_close(&file);
+    if (!ok) LOG_ERROR("device_pairing", "invalid or unreadable renewal transaction");
+    return ok;
+}
+
+static bool renewal_absent(const struct device_pairing_store *store, const uint8_t peer[32])
+{
+    char path[1240];
+    return renewal_path(store, peer, path) && platform_private_path_absent(path);
+}
+
 static bool wire_length_supported(uint64_t size)
 {
     return size == DEVICE_PAIRING_V1_WIRE || size == DEVICE_PAIRING_V2_WIRE ||
@@ -428,7 +278,7 @@ static bool wire_length_supported(uint64_t size)
 }
 
 /* A non-NULL retain receives the descriptor that was actually read. */
-static bool read_exact_retain(struct device_pairing_store *store, const uint8_t peer[32],
+static bool read_grant_retain(struct device_pairing_store *store, const uint8_t peer[32],
     struct db_device_pairing *row, uint8_t root[32], struct platform_private_file *retain)
 {
     char path[1200];
@@ -448,6 +298,61 @@ static bool read_exact_retain(struct device_pairing_store *store, const uint8_t 
     if (!ok)
         LOG_FAIL("device_pairing", "grant read or identity binding failed");
     if (root) zcl_sha3_256(wire, (size_t)size, root);
+    return true;
+}
+
+/* Recognize a revoked copy of the same grant without restoring it on replay. */
+static bool renewal_raw_matches(const struct db_device_pairing *row,
+    const uint8_t root[32], const uint8_t expected[32])
+{
+    if (!memcmp(root, expected, 32)) return true;
+    if (!row->revoked_at) return false; // raw-return-ok:exact row identity comparison
+    struct db_device_pairing copy = *row;
+    copy.revoked_at = 0;
+    copy.generation = 0;
+    uint8_t wire[DEVICE_PAIRING_WIRE], digest[32];
+    size_t length = encode(&copy, wire);
+    zcl_sha3_256(wire, length, digest);
+    return !memcmp(digest, expected, 32);
+}
+
+static bool renewal_project(const struct device_pairing_store *store, const struct pairing_renewal_record *record,
+    struct db_device_pairing *row, uint8_t root[32])
+{
+    const struct device_pairing_renewal *tx = &record->state;
+    if (!nonzero_key(tx->transaction_id)) return true;
+    if (record->cutoff)
+        return renewal_raw_matches(row, root, tx->predecessor_root);
+    if (row->host_scope.binding.backend_profile != DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK ||
+        pairing_epoch(row) <= tx->retired_floor)
+        return false;
+    if (tx->phase < DEVICE_PAIRING_RENEWAL_COMMITTED)
+        return renewal_raw_matches(row, root, tx->predecessor_root);
+    if (renewal_raw_matches(row, root, tx->next_root)) return true;
+    if (tx->phase != DEVICE_PAIRING_RENEWAL_COMMITTED || row->revoked_at ||
+        memcmp(root, tx->predecessor_root, 32))
+        LOG_FAIL("device_pairing", "grant cannot be projected to the committed successor");
+    /* The prior phase publication may have renamed before its directory
+     * barrier failed. Never expose a projected successor before that barrier. */
+    if (!platform_private_parent_flush(store->directory)) return false;
+    *row = record->next;
+    memcpy(root, tx->next_root, 32);
+    return true;
+}
+
+static bool read_exact_retain(struct device_pairing_store *store, const uint8_t peer[32],
+    struct db_device_pairing *row, uint8_t root[32], struct platform_private_file *retain)
+{
+    struct pairing_renewal_record record;
+    uint8_t digest[32];
+    if (!renewal_read(store, peer, &record) ||
+        !read_grant_retain(store, peer, row, digest, retain))
+        return false;
+    if (!renewal_project(store, &record, row, digest) || (!record.cutoff && !renewal_floor_allows(store, row))) {
+        if (retain) platform_private_file_close(retain);
+        LOG_FAIL("device_pairing", "grant conflicts with renewal state or retired generation floor");
+    }
+    if (root) memcpy(root, digest, 32);
     return true;
 }
 static bool read_exact_locked(struct device_pairing_store *store,
@@ -535,33 +440,11 @@ static bool publish_record(struct device_pairing_store *store,
     return true;
 }
 
-enum { PSK_SECRET_WIRE = 216 };
-static const uint8_t psk_magic[8] = {'Z','2','3','P','S','K','C','1'};
 static bool psk_path(const struct device_pairing_store *store, const uint8_t id[32], char path[1200])
 {
     char hex[65]; zcl_hex_encode(id, 32, hex);
     int n = snprintf(path, 1200, "%s/%s.psk", store->directory, hex);
     return n > 0 && n < 1200;
-}
-static void psk_checksum(const uint8_t wire[PSK_SECRET_WIRE], uint8_t output[32])
-{
-    static const uint8_t domain[] = "Z23PSKCREDENTIAL1";
-    struct sha3_256_ctx hash;
-    sha3_256_init(&hash); sha3_256_write(&hash, domain, sizeof(domain) - 1);
-    sha3_256_write(&hash, wire, 184); sha3_256_finalize(&hash, output);
-    memory_cleanse(&hash, sizeof(hash));
-}
-static void psk_encode(const struct db_device_pairing *row, const uint8_t secret[32],
-    uint8_t wire[PSK_SECRET_WIRE])
-{
-    memset(wire, 0, PSK_SECRET_WIRE); memcpy(wire, psk_magic, 8);
-    wire[9] = 1; wire[15] = PSK_SECRET_WIRE;
-    memcpy(wire + 16, row->profile, 32);
-    const struct device_pairing_psk_binding *binding = &row->host_scope.binding.psk;
-    memcpy(wire + 48, binding->credential_id, 32);
-    zcl_write_u64_be(wire + 80, binding->key_epoch);
-    memcpy(wire + 88, binding->endpoint_a, 32); memcpy(wire + 120, binding->endpoint_b, 32);
-    memcpy(wire + 152, secret, 32); psk_checksum(wire, wire + 184);
 }
 static bool psk_paths_absent(const struct device_pairing_store *store,
     const struct db_device_pairing *row)
@@ -950,6 +833,115 @@ static bool psk_owner_approved(const struct device_pairing_store *store,
     return confirmed && row->host_scope.binding.backend_profile == DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK &&
         bound(store, row) && device_pairing_host_proposal_root(row, proposal) && !memcmp(proposal, confirmed, 32);
 }
+
+static bool read_psk_secret_locked(const struct device_pairing_store *store,
+    const struct db_device_pairing *row, uint8_t secret[32]);
+
+/* The owner-private profile is the authority boundary. An overwrite removes
+ * the live file contents before unlink; storage snapshots and remapped blocks
+ * are outside that guarantee. A crash during overwrite retries from the
+ * durable journal without treating a partially wiped credential as usable. */
+bool device_pairing_renewal_wipe_file(const char *path)
+{
+    if (platform_private_path_absent(path)) return true;
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    const uint8_t zeros[PSK_SECRET_WIRE] = {0};
+    uint64_t size = 0;
+    bool ok = platform_private_file_open_locked(path, &file) &&
+        platform_private_file_validate_owner_private(&file) &&
+        platform_private_file_size(&file, &size) && size <= sizeof(zeros) &&
+        (!size || platform_private_file_write_at(&file, zeros, (size_t)size, 0)) &&
+        platform_private_file_authority_flush(&file) &&
+        platform_private_file_retire(&file, path);
+    platform_private_file_close(&file);
+    return ok;
+}
+
+static bool renewal_wipe(const struct device_pairing_store *store,
+    const struct db_device_pairing *row)
+{
+    char path[1200], staging[1240];
+    if (!psk_path(store, row->host_scope.binding.psk.credential_id, path)) return false;
+    int n = snprintf(staging, sizeof(staging), "%s.staging", path);
+    bool ok = n > 0 && (size_t)n < sizeof(staging) &&
+        device_pairing_renewal_wipe_file(path) && device_pairing_renewal_wipe_file(staging) &&
+        platform_private_parent_flush(store->directory);
+    if (!ok) LOG_ERROR("device_pairing", "renewal credential cleanup incomplete");
+    return ok;
+}
+
+static bool renewal_wipe_pending(const struct device_pairing_store *store,
+    const struct db_device_pairing *row)
+{
+    char path[1200], staging[1240];
+    if (!psk_path(store, row->host_scope.binding.psk.credential_id, path)) return true;
+    int n = snprintf(staging, sizeof(staging), "%s.staging", path);
+    return n < 0 || (size_t)n >= sizeof(staging) ||
+        !platform_private_path_absent(path) || !platform_private_path_absent(staging);
+}
+
+/* Only non-secret journal/grant data use this replace helper. Remove a
+ * stranded staging file under the same exclusive authority lock on retry. */
+static bool renewal_replace(const char *directory, const char *path,
+    const uint8_t *wire, size_t length, bool replace)
+{
+    char staging[1280];
+    int n = snprintf(staging, sizeof(staging), "%s.renewal-stage", path);
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool exists = false;
+    bool ok = n > 0 && (size_t)n < sizeof(staging) &&
+        platform_private_file_unlink_missing_ok(staging) &&
+        platform_private_file_create(staging, &file) &&
+        platform_private_file_write_at(&file, wire, length, 0) &&
+        platform_private_file_authority_flush(&file);
+    if (ok) ok = replace ? platform_private_file_replace(&file, staging, path) :
+        platform_private_file_publish_no_clobber(&file, staging, path, &exists);
+    platform_private_file_close(&file);
+    return ok && !exists && platform_private_parent_flush(directory);
+}
+
+static bool renewal_save(const struct device_pairing_store *store,
+    const struct pairing_renewal_record *record)
+{
+    char path[1240];
+    if (!renewal_path(store, record->predecessor.peer_key, path)) return false;
+    uint8_t wire[RENEWAL_WIRE] = "Z23DPRE1";
+    wire[8] = (uint8_t)record->state.phase;
+    wire[9] = (uint8_t)record->cutoff;
+    zcl_write_u64_le(wire + 16, record->state.overlap_deadline_utc);
+    zcl_write_u64_le(wire + 24, record->state.retired_floor);
+    memcpy(wire + 32, record->state.transaction_id, 32);
+    encode(&record->predecessor, wire + RENEWAL_OLD);
+    encode(&record->next, wire + RENEWAL_NEXT);
+    zcl_sha3_256(wire, RENEWAL_CHECKSUM, wire + RENEWAL_CHECKSUM);
+    if (!renewal_replace(store->directory, path, wire, sizeof(wire), !platform_private_path_absent(path)))
+        LOG_FAIL("device_pairing", "renewal phase publication incomplete");
+    return true;
+}
+
+static bool renewal_install(struct device_pairing_store *store, const struct pairing_renewal_record *record)
+{
+    if (record->cutoff) return true;
+    const uint8_t *peer = record->next.peer_key;
+    struct db_device_pairing current;
+    uint8_t root[32];
+    if (!read_grant_retain(store, peer, &current, root, NULL)) return false;
+    if (renewal_raw_matches(&current, root, record->state.next_root))
+        return platform_private_parent_flush(store->directory);
+    if (record->state.phase != DEVICE_PAIRING_RENEWAL_COMMITTED ||
+        memcmp(root, record->state.predecessor_root, 32))
+        LOG_FAIL("device_pairing", "refusing successor publication over unrelated authority");
+    struct db_device_pairing next = record->next;
+    struct ar_callbacks callbacks = {0};
+    AR_BEGIN_SAVE(&callbacks, "device_pairing", &next, db_device_pairing_validate);
+    char path[1200];
+    uint8_t wire[DEVICE_PAIRING_WIRE];
+    size_t length = encode(&next, wire);
+    bool ok = record_path(store, peer, path) && renewal_replace(store->directory, path, wire, length, true);
+    AR_FINISH_SAVE(&callbacks, &next, ok);
+}
 static bool psk_mutation_preflight(struct device_pairing_store *store,
     const struct db_device_pairing *row, const uint8_t secret[32], const uint8_t confirmed[32],
     struct device_pairing_psk_publication *report)
@@ -970,7 +962,8 @@ bool db_device_pairing_insert_host_psk(struct device_pairing_store *store,
     struct device_pairing_guard guard;
     if (!lock_store(store, &guard, false)) return false;
     char path[1200];
-    bool ok = record_path(store, row->peer_key, path) && publication_absent(path) &&
+    bool ok = renewal_absent(store, row->peer_key) && renewal_floor_allows(store, row) &&
+        record_path(store, row->peer_key, path) && publication_absent(path) &&
         platform_private_path_absent(path) && psk_paths_absent(store, row);
     if (ok) ok = publish_locked(store, row, false, &report->grant, secret, report);
     else LOG_ERROR("device_pairing", "PSK insert requires absent grant, intent and unused credential ID");
@@ -998,7 +991,8 @@ bool db_device_pairing_rotate_host_psk(struct device_pairing_store *store,
     if (!lock_store(store, &guard, false)) return false;
     struct db_device_pairing current, copy = *replacement;
     uint8_t root[32];
-    bool ok = read_exact_locked(store, replacement->peer_key, &current, root) &&
+    bool ok = renewal_absent(store, replacement->peer_key) &&
+        read_exact_locked(store, replacement->peer_key, &current, root) &&
         !memcmp(root, expected_root, 32) && psk_rotation_matches(&current, replacement, now) &&
         psk_paths_absent(store, replacement);
     if (ok) ok = publish_locked(store, &copy, true, &report->grant, secret, report);
@@ -1006,6 +1000,223 @@ bool db_device_pairing_rotate_host_psk(struct device_pairing_store *store,
     device_pairing_guard_release(&guard);
     return ok;
 }
+static bool renewal_same(const struct pairing_renewal_record *record,
+    const struct pairing_renewal_record *request)
+{
+    return record->cutoff == request->cutoff &&
+        record->state.overlap_deadline_utc == request->state.overlap_deadline_utc &&
+        !memcmp(record->state.transaction_id, request->state.transaction_id, 32) &&
+        !memcmp(record->state.predecessor_root, request->state.predecessor_root, 32) &&
+        !memcmp(record->state.next_root, request->state.next_root, 32);
+}
+
+static bool renewal_candidate_matches(const struct device_pairing_store *store,
+    const struct db_device_pairing *row, const uint8_t *secret)
+{
+    uint8_t credential[32];
+    bool ok = read_psk_secret_locked(store, row, credential) &&
+        (!secret || !memcmp(credential, secret, sizeof(credential)));
+    memory_cleanse(credential, sizeof(credential));
+    return ok;
+}
+
+static bool renewal_stage(struct device_pairing_store *store, struct pairing_renewal_record *request,
+    const struct pairing_renewal_record *current, const uint8_t *secret, uint64_t now)
+{
+    uint8_t root[32];
+    if (!read_exact_locked(store, request->next.peer_key, &request->predecessor, root) ||
+        memcmp(root, request->state.predecessor_root, 32) ||
+        !psk_rotation_matches(&request->predecessor, &request->next, now) ||
+        pairing_epoch(&request->next) != pairing_epoch(&request->predecessor) + 1 ||
+        pairing_epoch(&request->predecessor) <= current->state.retired_floor)
+        LOG_FAIL("device_pairing", "renewal requires exact live predecessor and consecutive epoch");
+    request->state.retired_floor = current->state.retired_floor;
+    if (secret && !psk_paths_absent(store, &request->next))
+        LOG_FAIL("device_pairing", "renewal credential ID must be unused");
+    return renewal_save(store, request);
+}
+
+static bool renewal_stage_secret(struct device_pairing_store *store,
+    const struct db_device_pairing *next, const uint8_t *secret)
+{
+    struct device_pairing_psk_publication report = {0};
+    /* Existing interruption points remain before the commit boundary. */
+    return publication_checkpoint(10) && publication_checkpoint(1) &&
+        publish_psk_secret(store, next, secret, &report) &&
+        publication_checkpoint(2) && publication_checkpoint(3) && publication_checkpoint(7);
+}
+
+static bool renewal_begin_locked(struct device_pairing_store *store,
+    struct pairing_renewal_record *request, const uint8_t *secret, uint64_t now,
+    struct device_pairing_renewal *output)
+{
+    struct pairing_renewal_record current;
+    const uint8_t *peer = request->next.peer_key;
+    if (!renewal_read(store, peer, &current)) return false;
+    if (current.state.phase != DEVICE_PAIRING_RENEWAL_ACTIVE && renewal_same(&current, request)) {
+        if (!request->cutoff && !renewal_candidate_matches(store, &current.next, secret)) return false;
+        if (!platform_private_parent_flush(store->directory)) return false;
+        *output = current.state;
+        return true;
+    }
+    if (current.state.phase == DEVICE_PAIRING_RENEWAL_PREPARED ||
+        current.state.phase == DEVICE_PAIRING_RENEWAL_COMMITTED ||
+        !memcmp(current.state.transaction_id, request->state.transaction_id, 32))
+        LOG_FAIL("device_pairing", "another renewal transaction requires reconciliation");
+    if (!renewal_stage(store, request, &current, secret, now) ||
+        (secret && !renewal_stage_secret(store, &request->next, secret)))
+        LOG_FAIL("device_pairing", "renewal preparation incomplete");
+    *output = request->state;
+    return true;
+}
+
+static bool renewal_begin(struct device_pairing_store *store,
+    const struct db_device_pairing *replacement, const uint8_t *secret,
+    const uint8_t expected_root[32], const uint8_t transaction_id[32],
+    uint64_t now, uint64_t deadline, struct device_pairing_renewal *output)
+{
+    if (!mutation_supported() || !store || !replacement || !expected_root || !transaction_id ||
+        !nonzero_key(transaction_id) || !output || !now || deadline <= now ||
+        deadline - now > DEVICE_PAIRING_RENEWAL_OVERLAP_MAX)
+        LOG_FAIL("device_pairing", "invalid renewal arguments or overlap interval");
+    struct pairing_renewal_record request = {.next = *replacement, .cutoff = !secret};
+    struct ar_callbacks callbacks = {0};
+    AR_BEGIN_SAVE(&callbacks, "device_pairing", &request.next, db_device_pairing_validate);
+    request.state.phase = secret ? DEVICE_PAIRING_RENEWAL_PREPARED : DEVICE_PAIRING_RENEWAL_COMMITTED;
+    request.state.overlap_deadline_utc = deadline;
+    memcpy(request.state.transaction_id, transaction_id, 32);
+    memcpy(request.state.predecessor_root, expected_root, 32);
+    uint8_t wire[DEVICE_PAIRING_WIRE];
+    size_t length = encode(&request.next, wire);
+    zcl_sha3_256(wire, length, request.state.next_root);
+    struct device_pairing_guard guard;
+    if (!lock_store(store, &guard, false)) return false;
+    bool ok = renewal_begin_locked(store, &request, secret, now, output);
+    device_pairing_guard_release(&guard);
+    AR_FINISH_SAVE(&callbacks, &request.next, ok);
+}
+
+bool db_device_pairing_renewal_prepare(struct device_pairing_store *store,
+    const struct db_device_pairing *replacement, const uint8_t secret[32],
+    const uint8_t confirmed[32], const uint8_t expected_root[32],
+    const uint8_t transaction_id[32], uint64_t now, uint64_t deadline,
+    struct device_pairing_renewal *output)
+{
+    if (!store || !replacement || !secret || !psk_owner_approved(store, replacement, confirmed))
+        LOG_FAIL("device_pairing", "renewal requires explicit approved PSK proposal");
+    return renewal_begin(store, replacement, secret, expected_root, transaction_id, now, deadline, output);
+}
+
+bool db_device_pairing_renewal_cutoff(struct device_pairing_store *store,
+    const struct db_device_pairing *replacement, const uint8_t expected_root[32],
+    const uint8_t transaction_id[32], uint64_t now, uint64_t deadline,
+    struct device_pairing_renewal *output)
+{
+    return renewal_begin(store, replacement, NULL, expected_root, transaction_id, now, deadline, output);
+}
+
+static bool renewal_retire(struct device_pairing_store *store, struct pairing_renewal_record *record)
+{
+    uint64_t generation = pairing_epoch(&record->predecessor);
+    if (!renewal_floor_raise(store, record->predecessor.peer_key, generation)) return false;
+    if (record->state.phase != DEVICE_PAIRING_RENEWAL_RETIRED) {
+        record->state.phase = DEVICE_PAIRING_RENEWAL_RETIRED;
+        record->state.retired_floor = generation;
+        if (!renewal_save(store, record) || !publication_checkpoint(12)) return false;
+    }
+    /* Reestablish a durability barrier even when a prior save renamed the
+     * tombstone but failed before its directory sync. */
+    return platform_private_parent_flush(store->directory) &&
+        renewal_wipe(store, &record->predecessor);
+}
+
+enum renewal_operation { RENEWAL_COMMIT, RENEWAL_RECOVER, RENEWAL_ACK };
+static bool renewal_commit_prepared(struct device_pairing_store *store, struct pairing_renewal_record *record,
+    uint64_t now)
+{
+    struct db_device_pairing predecessor;
+    uint8_t root[32];
+    if (now >= record->state.overlap_deadline_utc ||
+        !read_grant_retain(store, record->predecessor.peer_key, &predecessor, root, NULL) ||
+        memcmp(root, record->state.predecessor_root, 32) ||
+        now < predecessor.paired_at || now >= predecessor.expires_at ||
+        !renewal_candidate_matches(store, &record->next, NULL))
+        LOG_FAIL("device_pairing", "renewal commit requires the exact active predecessor and a durable candidate");
+    record->state.phase = DEVICE_PAIRING_RENEWAL_COMMITTED;
+    return renewal_save(store, record) && publication_checkpoint(11);
+}
+
+static bool renewal_advance(struct device_pairing_store *store, struct pairing_renewal_record *record,
+    const uint8_t *id, uint64_t now, enum renewal_operation operation)
+{
+    struct device_pairing_renewal *tx = &record->state;
+    if (id && memcmp(id, tx->transaction_id, 32))
+        LOG_FAIL("device_pairing", "renewal transaction ID mismatch");
+    if (tx->phase == DEVICE_PAIRING_RENEWAL_ACTIVE)
+        return operation == RENEWAL_RECOVER;
+    if (tx->phase == DEVICE_PAIRING_RENEWAL_RETIRED)
+        return renewal_retire(store, record);
+    if (tx->phase == DEVICE_PAIRING_RENEWAL_PREPARED) {
+        if (operation == RENEWAL_RECOVER) {
+            if (!renewal_wipe(store, &record->next)) return false;
+            tx->phase = DEVICE_PAIRING_RENEWAL_ACTIVE;
+            return renewal_save(store, record);
+        }
+        if (operation != RENEWAL_COMMIT || !renewal_commit_prepared(store, record, now)) return false;
+    }
+    if (!platform_private_parent_flush(store->directory) || !renewal_install(store, record)) return false;
+    if (operation == RENEWAL_ACK || now >= tx->overlap_deadline_utc)
+        return renewal_retire(store, record);
+    return true;
+}
+
+static bool renewal_finish(struct device_pairing_store *store, const uint8_t peer[32],
+    const uint8_t *id, uint64_t now, enum renewal_operation operation, struct device_pairing_renewal *output)
+{
+    if (!mutation_supported() || !store || !peer || !now || !output ||
+        (operation != RENEWAL_RECOVER && (!id || !nonzero_key(id))))
+        LOG_FAIL("device_pairing", "invalid renewal transition arguments");
+    struct device_pairing_guard guard;
+    if (!lock_store(store, &guard, false)) return false;
+    struct pairing_renewal_record record;
+    bool ok = renewal_read(store, peer, &record) && renewal_advance(store, &record, id, now, operation);
+    if (ok) *output = record.state;
+    device_pairing_guard_release(&guard);
+    if (!ok) LOG_ERROR("device_pairing", "renewal transition incomplete");
+    return ok;
+}
+
+bool db_device_pairing_renewal_commit(struct device_pairing_store *store, const uint8_t peer[32],
+    const uint8_t id[32], uint64_t now, struct device_pairing_renewal *output)
+{
+    return renewal_finish(store, peer, id, now, RENEWAL_COMMIT, output);
+}
+
+bool db_device_pairing_renewal_recover(struct device_pairing_store *store, const uint8_t peer[32],
+    uint64_t now, struct device_pairing_renewal *output)
+{
+    return renewal_finish(store, peer, NULL, now, RENEWAL_RECOVER, output);
+}
+
+bool db_device_pairing_renewal_ack(struct device_pairing_store *store, const uint8_t peer[32],
+    const uint8_t id[32], uint64_t now, struct device_pairing_renewal *output)
+{
+    return renewal_finish(store, peer, id, now, RENEWAL_ACK, output);
+}
+
+bool db_device_pairing_renewal_inspect(struct device_pairing_store *store, const uint8_t peer[32],
+    struct device_pairing_renewal *output)
+{
+    if (!store || !peer || !output) LOG_FAIL("device_pairing", "invalid renewal inspection arguments");
+    struct device_pairing_guard guard;
+    if (!lock_store(store, &guard, true)) return false;
+    struct pairing_renewal_record record;
+    bool ok = renewal_read(store, peer, &record);
+    if (ok) *output = record.state;
+    device_pairing_guard_release(&guard);
+    return ok;
+}
+
 static bool psk_binding_equal(const struct device_pairing_psk_binding *a,
     const struct device_pairing_psk_binding *b)
 {
@@ -1020,16 +1231,69 @@ static bool psk_scope_matches(const struct device_pairing_guard *guard,
     return guard->row.host_scope.binding.backend_profile == DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK &&
         !memcmp(guard->root, expected_root, 32) && port == permitted;
 }
+static bool renewal_psk_read_state(struct device_pairing_store *store, const uint8_t peer[32],
+    uint64_t now, struct device_pairing_guard *guard, struct pairing_renewal_record *record)
+{
+    if (!lock_store(store, guard, true)) return false;
+    DEVICE_PAIRING_GUARD_COUNT(guard_full_acquisitions);
+    if (!renewal_read(store, peer, record)) return false;
+    const struct device_pairing_renewal *tx = &record->state;
+    if ((tx->phase == DEVICE_PAIRING_RENEWAL_COMMITTED && now >= tx->overlap_deadline_utc) ||
+        (tx->phase == DEVICE_PAIRING_RENEWAL_RETIRED && renewal_wipe_pending(store, &record->predecessor))) {
+        struct device_pairing_renewal recovered;
+        device_pairing_guard_release(guard);
+        return db_device_pairing_renewal_commit(store, peer, tx->transaction_id, now, &recovered) &&
+            lock_store(store, guard, true) && renewal_read(store, peer, record);
+    }
+    return true;
+}
+
+static bool renewal_psk_select(const struct pairing_renewal_record *record, const uint8_t expected_root[32],
+    uint64_t now, struct device_pairing_guard *guard)
+{
+    const struct device_pairing_renewal *tx = &record->state;
+    bool old_root = !memcmp(expected_root, tx->predecessor_root, 32);
+    if (tx->phase >= DEVICE_PAIRING_RENEWAL_COMMITTED && old_root) {
+        if (tx->phase != DEVICE_PAIRING_RENEWAL_COMMITTED ||
+            now >= tx->overlap_deadline_utc ||
+            pairing_epoch(&record->predecessor) <= tx->retired_floor)
+            return false;
+        guard->row = record->predecessor;
+        memcpy(guard->root, tx->predecessor_root, 32);
+        if (guard->row.expires_at > tx->overlap_deadline_utc)
+            guard->row.expires_at = tx->overlap_deadline_utc;
+    }
+    if (record->cutoff && !old_root) return false;
+    return now >= guard->row.paired_at && now < guard->row.expires_at &&
+        !guard->row.generation && (guard->row.capabilities & DEVICE_PAIRING_CAP_HOST_FORWARD);
+}
+
+static bool renewal_psk_read(struct device_pairing_store *store, const uint8_t peer[32],
+    const uint8_t expected_root[32], uint64_t now, struct device_pairing_guard *guard,
+    struct platform_private_file *retain)
+{
+    struct pairing_renewal_record record;
+    if (!renewal_psk_read_state(store, peer, now, guard, &record)) return false;
+    /* A renewal guard never lends a cache descriptor. Its deadline and floor
+     * are checked at each acquisition, including guards for the new root. */
+    return read_grant_retain(store, peer, &guard->row, guard->root,
+            nonzero_key(record.state.transaction_id) ? NULL : retain) &&
+        renewal_project(store, &record, &guard->row, guard->root) && !guard->row.revoked_at &&
+        renewal_psk_select(&record, expected_root, now, guard) && renewal_floor_allows(store, &guard->row);
+}
+
 static bool psk_scope_retain(struct device_pairing_store *store, const uint8_t peer[32],
     const uint8_t expected_root[32], uint64_t now, enum device_pairing_host_direction direction,
     uint16_t port, struct device_pairing_guard *guard, struct platform_private_file *retain)
 {
     if (!guard) LOG_FAIL("device_pairing", "missing PSK guard");
     memset(guard, 0, sizeof(*guard));
-    if (!expected_root || !port || (direction != DEVICE_PAIRING_HOST_INBOUND && direction != DEVICE_PAIRING_HOST_OUTBOUND))
+    if (!store || !peer || !now || !expected_root || !port ||
+        (direction != DEVICE_PAIRING_HOST_INBOUND && direction != DEVICE_PAIRING_HOST_OUTBOUND))
         LOG_FAIL("device_pairing", "PSK guard requires root, exact direction and nonzero port");
-    if (!guard_acquire_retain(store, peer, now, DEVICE_PAIRING_CAP_HOST_FORWARD, guard, retain)) {
+    if (!renewal_psk_read(store, peer, expected_root, now, guard, retain)) {
         int error = errno;
+        device_pairing_guard_release(guard);
         LOG_RETURN((errno = error, false), "device_pairing", "current PSK host-forward capability guard unavailable");
     }
     if (!psk_scope_matches(guard, expected_root, direction, port)) {
@@ -1148,7 +1412,9 @@ static bool cache_revalidate(struct device_pairing_guard_cache *cache, struct de
     if (n < 0 || (size_t)n >= sizeof(pending) || !cache->lease || !directory_equal(store->directory, &cache->directory)) return false; // raw-return-ok:cache miss; the full acquisition logs
     platform_private_file_init(&guard->lock);
     if (!lease_borrow(cache->lease, lock, guard)) return false; // raw-return-ok:cache miss; the full acquisition logs
-    if (!platform_private_path_absent(pending) || !state_equal(grant, &cache->grant_state)) {
+    if (!platform_private_path_absent(pending) || !renewal_absent(store, peer) ||
+        !renewal_floor_allows(store, &cache->row) ||
+        !state_equal(grant, &cache->grant_state)) {
         device_pairing_guard_release(guard); return false; // raw-return-ok:cache miss; the full acquisition logs
     }
     guard->row = cache->row; memcpy(guard->root, cache->root, 32);
@@ -1194,24 +1460,6 @@ bool device_pairing_guard_acquire_host_psk_cached(struct device_pairing_store *s
     cache_remember(cache, store, peer, expected_root, binding, direction, port, guard, &retained);
     return true;
 }
-static bool psk_wire_metadata_matches(const uint8_t wire[PSK_SECRET_WIRE],
-    const struct db_device_pairing *row)
-{
-    const struct device_pairing_psk_binding *binding = &row->host_scope.binding.psk;
-    uint64_t epoch = zcl_read_u64_be(wire + 80);
-    return !memcmp(wire + 16, row->profile, 32) && !memcmp(wire + 48, binding->credential_id, 32) &&
-        epoch == binding->key_epoch && !memcmp(wire + 88, binding->endpoint_a, 32) &&
-        !memcmp(wire + 120, binding->endpoint_b, 32);
-}
-static bool psk_wire_valid(const uint8_t wire[PSK_SECRET_WIRE], const struct db_device_pairing *row)
-{
-    static const uint8_t header[16] = {'Z','2','3','P','S','K','C','1',0,1,0,0,0,0,0,216};
-    uint8_t checksum[32]; psk_checksum(wire, checksum);
-    bool ok = !memcmp(wire, header, sizeof(header)) && !memcmp(wire + 184, checksum, 32) &&
-        psk_wire_metadata_matches(wire, row);
-    memory_cleanse(checksum, sizeof(checksum));
-    return ok;
-}
 static bool read_psk_secret_locked(const struct device_pairing_store *store,
     const struct db_device_pairing *row, uint8_t secret[32])
 {
@@ -1220,6 +1468,7 @@ static bool read_psk_secret_locked(const struct device_pairing_store *store,
     struct platform_private_file file; platform_private_file_init(&file);
     uint8_t wire[PSK_SECRET_WIRE]; uint64_t length = 0;
     bool ok = platform_private_file_open_observation(path, &file) &&
+        platform_private_file_validate_owner_private(&file) &&
         platform_private_file_size(&file, &length) && length == sizeof(wire) &&
         platform_private_file_read_at(&file, wire, sizeof(wire), 0) && psk_wire_valid(wire, row);
     if (ok) memcpy(secret, wire + 152, 32);
