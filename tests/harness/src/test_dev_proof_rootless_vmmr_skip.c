@@ -9,6 +9,7 @@
 #include <stdlib.h>
 
 #if !defined(_WIN32)
+#include "platform/time_compat.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -24,14 +25,14 @@ static bool flip_byte(const char *path, off_t offset)
     return close(fd) == 0 && ok;
 }
 
-static bool tamper_first_leaf(const char *dir)
+static bool tamper_leaf(const char *dir, size_t index)
 {
     struct zcl_dev_vmmr_chain chain;
     if (!zcl_dev_vmmr_load(dir, &chain, NULL, 0)) return false;
     char hex[65], object[PATH_MAX];
-    bool ok = chain.leaf_count != 0;
+    bool ok = index < chain.leaf_count;
     if (ok) {
-        zcl_hex_encode(chain.roots, 32, hex);
+        zcl_hex_encode(chain.roots + index * 32u, 32, hex);
         int n = snprintf(object, sizeof(object), "%s/objects/.zvcs/objects/%.2s/%s", dir, hex, hex + 2);
         ok = n > 0 && (size_t)n < sizeof(object) && chmod(object, 0600) == 0 && flip_byte(object, 10);
     }
@@ -66,9 +67,86 @@ static int parent_vmmr_tamper(const char *root)
         ASSERT(!groups[0].skipped && !groups[1].skipped && !head.leaf_count);
         ASSERT(flip_byte(path, 0));
         snprintf(path, sizeof(path), "%s/%s", root, ZCL_DEV_VMMR_PARENT_DIR);
-        ASSERT(tamper_first_leaf(path));
+        ASSERT(tamper_leaf(path, 0));
         ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, 2, &head, why, sizeof(why)) == 0);
         ASSERT(!strcmp(why, "verdict_parent_leaf_invalid"));
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
+static bool append_pinned_leaf(const char *dir, const uint8_t leaf[32])
+{
+    struct zcl_dev_vmmr_chain chain = {0};
+    if (!zcl_dev_vmmr_append(dir, (const uint8_t (*)[32])leaf, 1,
+                             platform_time_wall_unix(), &chain, NULL, 0))
+        return false;
+    struct zcl_dev_rootless_vmmr_pin pin = {.leaf_count = chain.leaf_count};
+    memcpy(pin.root, chain.head_root, 32);
+    zcl_dev_vmmr_release(&chain);
+    return zcl_dev_rootless_vmmr_pin_write(dir, &pin, NULL, 0);
+}
+
+static int parent_vmmr_conflict(const char *root)
+{
+    char store[PATH_MAX], dir[PATH_MAX], objects[PATH_MAX], log[PATH_MAX], foreign[PATH_MAX];
+    snprintf(store, sizeof(store), "%s/conflict", root);
+    snprintf(dir, sizeof(dir), "%s/conflict/%s", root, ZCL_DEV_VMMR_PARENT_DIR);
+    snprintf(objects, sizeof(objects), "%s/conflict/%s/objects", root, ZCL_DEV_VMMR_PARENT_DIR);
+    snprintf(log, sizeof(log), "%s/conflict/%s/chain.log", root, ZCL_DEV_VMMR_PARENT_DIR);
+    snprintf(foreign, sizeof(foreign), "%s/foreign", root);
+    struct zcl_dev_rootless_vmmr_group groups[] = {
+        {.name = "subsystem_runner_v1", .key = {1}},
+        {.name = "subsystem_runner_v1", .key = {1, [31] = 1}},
+        {.name = "other_group", .key = {1}},
+    };
+    struct zcl_dev_rootless_vmmr_pin head;
+    uint8_t leaf[32];
+    char why[128];
+    unsigned failures = 0;
+    TEST("signed FAIL then PASS excludes only the exact group and full key before sampling") {
+        ASSERT(setenv(ZCL_DEV_VMMR_ENV, store, 1) == 0);
+        ASSERT(zcl_dev_rootless_vmmr_issue_parent_leaves(groups + 1, 1, true, true,
+                                                        &head, why, sizeof(why)));
+        ASSERT(zcl_dev_observation_record(objects, groups[0].key, groups[0].name,
+                                          ZCL_DEV_VERDICT_LEAF_FAIL, 1, leaf, NULL, 0));
+        ASSERT(append_pinned_leaf(dir, leaf));
+        /* Issuance replays the pinned history without requesting any skips. */
+        ASSERT(zcl_dev_rootless_vmmr_issue_parent_leaves(groups, 3, true, true,
+                                                        &head, why, sizeof(why)));
+        ASSERT(head.leaf_count == 5);
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, 3, &head, why, sizeof(why)) == 1);
+        ASSERT(head.leaf_count == 5 && !groups[0].skipped);
+        ASSERT(groups[1].skipped != groups[2].skipped);
+        PASS();
+    }
+    TEST("a damaged trailing PASS after conflict refuses both selection and issuance") {
+        ASSERT(tamper_leaf(dir, 4));
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, 3, &head, why, sizeof(why)) == 0);
+        ASSERT_STR_EQ(why, "verdict_parent_leaf_invalid");
+        ASSERT(!head.leaf_count && !groups[0].skipped && !groups[1].skipped && !groups[2].skipped);
+        ASSERT(!zcl_dev_rootless_vmmr_issue_parent_leaves(groups, 3, true, true,
+                                                         &head, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_parent_leaf_invalid");
+        ASSERT(tamper_leaf(dir, 4));
+        PASS();
+    }
+    TEST("a locally pinned foreign PASS and rollback to an older valid chain both refuse reuse") {
+        struct stat prior;
+        ASSERT(stat(log, &prior) == 0);
+        ASSERT(mkdir(foreign, 0700) == 0 && setenv("XDG_STATE_HOME", foreign, 1) == 0);
+        ASSERT(zcl_dev_observation_record(objects, groups[2].key, groups[2].name,
+                                          ZCL_DEV_VERDICT_LEAF_PASS, 2, leaf, NULL, 0));
+        ASSERT(setenv("XDG_STATE_HOME", root, 1) == 0);
+        ASSERT(append_pinned_leaf(dir, leaf));
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, 3, &head, why, sizeof(why)) == 0);
+        ASSERT_STR_EQ(why, "verdict_parent_leaf_invalid");
+        ASSERT(!head.leaf_count && !groups[0].skipped && !groups[1].skipped && !groups[2].skipped);
+        ASSERT(truncate(log, prior.st_size) == 0);
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, 3, &head, why, sizeof(why)) == 0);
+        ASSERT_STR_EQ(why, "verdict_pin_chain_mismatch");
+        ASSERT(!head.leaf_count && !groups[0].skipped && !groups[1].skipped && !groups[2].skipped);
         PASS();
     }
 _test_next:;
@@ -687,7 +765,7 @@ static bool subsystem_compile(const char *root, char *const argv[])
 #define RUN(nonce, force) zcl_dev_vmmr_run_subsystem(store, root, "fixture", "test_sub_fixture", \
     "test_sub_fixture.inputs.txt", build, policy, nonce, force, &result)
 static int subsystem_runner_invalid(const char *store, const char *root, const char *chain_dir,
-    const char *control, const char *dep, const char *manifest,
+    const char *control, const char *dep, const char *manifest, const char *marker,
     uint8_t build[32], uint8_t policy[32], uint64_t warm, uint64_t audit)
 {
     unsigned failures = 0;
@@ -704,6 +782,28 @@ static int subsystem_runner_invalid(const char *store, const char *root, const c
         size_t after = chain.leaf_count;
         zcl_dev_vmmr_release(&chain);
         ASSERT(after == leaves);
+        /* PASS then audit FAIL must survive repeated successful cold executions. */
+        ASSERT(unlink(control) == 0);
+        uint8_t conflicted[32];
+        memcpy(conflicted, result.key, 32);
+        struct stat before, after_runs;
+        ASSERT(stat(marker, &before) == 0);
+        for (size_t i = 0; i < 3; ++i) {
+            ASSERT_EQ(RUN(warm, false), SUB_RAN_PASSED_RECORDED);
+            ASSERT(result.child_exit_code == 0 && !memcmp(result.key, conflicted, 32));
+            ASSERT(stat(marker, &after_runs) == 0 && after_runs.st_size == before.st_size + (off_t)i + 1);
+        }
+        ASSERT(zcl_dev_vmmr_load(chain_dir, &chain, NULL, 0));
+        after = chain.leaf_count;
+        zcl_dev_vmmr_release(&chain);
+        ASSERT(after == leaves + 3);
+        policy[31] ^= 1u;
+        ASSERT(RUN(warm, false) == SUB_RAN_PASSED_RECORDED);
+        ASSERT(result.child_exit_code == 0 && memcmp(result.key, conflicted, 32));
+        uint64_t other_warm = (result.key[0] + 1u) % 32u;
+        ASSERT(RUN(other_warm, false) == SUB_SKIPPED_VERIFIED);
+        policy[31] ^= 1u;
+
         ASSERT(subsystem_write(control, "m") && subsystem_write(dep, "fresh"));
         ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID);
         ASSERT(result.child_exit_code == 0);
@@ -729,12 +829,13 @@ _test_next:;
 static int subsystem_runner(void)
 {
     char temp[] = P_tmpdir "/z23_sub_runner_XXXXXX";
-    char root[PATH_MAX - 128];
+    char canonical[PATH_MAX], root[PATH_MAX - 128];
     if (!mkdtemp(temp)) return 1;
-    if (!realpath(temp, root)) {
+    if (!realpath(temp, canonical) || strlen(canonical) >= sizeof(root)) {
         (void)rmdir(temp);
         return 1;
     }
+    memcpy(root, canonical, strlen(canonical) + 1);
     char store[PATH_MAX], src[PATH_MAX], binary[PATH_MAX], manifest[PATH_MAX],
         obj[PATH_MAX], dep[PATH_MAX], marker[PATH_MAX], control[PATH_MAX], chain_dir[PATH_MAX];
     snprintf(store, sizeof(store), "%s/store", root);
@@ -807,7 +908,7 @@ static int subsystem_runner(void)
         policy[0] ^= 1u;
         PASS();
     }
-    failures += (unsigned)subsystem_runner_invalid(store, root, chain_dir, control, dep, manifest,
+    failures += (unsigned)subsystem_runner_invalid(store, root, chain_dir, control, dep, manifest, marker,
                                                     build, policy, warm, audit);
 _test_next:;
 #undef RUN
@@ -831,6 +932,7 @@ int test_dev_proof_rootless_vmmr_skip(void)
     if (!result) result = parent_vmmr_invalidation(canonical);
     if (!result) result = parent_vmmr_audit_stride(canonical);
     if (!result) result = subsystem_vmmr(canonical);
+    if (!result) result = parent_vmmr_conflict(canonical);
 #if !defined(__APPLE__)
     if (!result) result = subsystem_runner();
 #endif

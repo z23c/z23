@@ -352,12 +352,21 @@ static bool parent_leaf(const char *objects, const uint8_t root[32],
     return ok;
 }
 
-static void mark_matches(struct zcl_dev_rootless_vmmr_group *groups, size_t count,
+static void mark_matches(struct zcl_dev_rootless_vmmr_group *groups, size_t count, bool *failed,
     const struct zcl_dev_verdict_leaf_v1 *leaf)
 {
-    for (size_t i = 0; i < count; ++i)
-        if (!groups[i].cold_only && !memcmp(groups[i].key, leaf->key, 32) && !strcmp(groups[i].name, leaf->group))
-            groups[i].skipped = leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS;
+    for (size_t i = 0; i < count; ++i) {
+        struct zcl_dev_rootless_vmmr_group *group = &groups[i];
+        if (group->cold_only || memcmp(group->key, leaf->key, 32) ||
+            strcmp(group->name, leaf->group)) continue;
+        /* A successful rerun cannot erase an authenticated disagreement. */
+        if (leaf->verdict == ZCL_DEV_VERDICT_LEAF_FAIL) {
+            failed[i] = true;
+            group->skipped = false;
+        } else if (leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS && !failed[i]) {
+            group->skipped = true;
+        }
+    }
 }
 
 static bool verify_history(const struct parent_store *store,
@@ -369,13 +378,21 @@ static bool verify_history(const struct parent_store *store,
     if (!chain->leaf_count) return true;
     if (!zcl_dev_proof_signer_public(issuer, &present, NULL) || !present)
         return refuse(why, cap, "verdict_parent_signer");
+    if (count > ZCL_DEV_VMMR_MAX_LEAVES || (count && !groups))
+        return refuse(why, cap, "verdict_parent_arguments");
+    bool *failed = count ? zcl_calloc(count, sizeof(*failed), "parent verdict failures") : NULL;
+    if (count && !failed) return refuse(why, cap, "verdict_parent_alloc");
+    bool ok = true;
     for (size_t i = 0; i < chain->leaf_count; ++i) {
         struct zcl_dev_verdict_leaf_v1 leaf;
-        if (!parent_leaf(store->objects, chain->roots + i * 32u, issuer, &leaf))
-            return refuse(why, cap, "verdict_parent_leaf_invalid");
-        mark_matches(groups, count, &leaf);
+        if (!parent_leaf(store->objects, chain->roots + i * 32u, issuer, &leaf)) {
+            ok = refuse(why, cap, "verdict_parent_leaf_invalid");
+            break;
+        }
+        mark_matches(groups, count, failed, &leaf);
     }
-    return true;
+    free(failed);
+    return ok;
 }
 
 static size_t keep_cold_sample(const char *source_id,
