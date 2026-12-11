@@ -3,6 +3,12 @@
 
 #include "gamelink/gamelink_recovery.h"
 
+/* A late ACK can justify one extra pacing burst of packet tolerance.
+ * Keep the time threshold independent so real losses still have a timer. */
+#define PACKET_THRESHOLD 3u
+#define REORDER_THRESHOLD (PACKET_THRESHOLD + GAMELINK_PACING_BURST)
+#define REORDER_ACKS 64u
+
 static uint64_t maximum(uint64_t a, uint64_t b)
 {
     return a > b ? a : b;
@@ -195,6 +201,22 @@ static void recovery_congestion(struct gamelink_recovery *r, uint64_t now_us,
     }
 }
 
+static bool wait_for_gap(struct gamelink_recovery *r, struct gamelink_sent_packet *p,
+                         uint64_t now_us, uint64_t due)
+{
+    if (now_us >= due)
+        return false;
+    uint64_t gap = r->largest_acked - p->number;
+    if (gap >= PACKET_THRESHOLD && !p->pmtu_probe)
+        p->early_gap = true;
+    unsigned threshold = r->reorder_acks_left ? REORDER_THRESHOLD : PACKET_THRESHOLD;
+    if (gap >= threshold)
+        return false;
+    if (due < r->loss_time_us)
+        r->loss_time_us = due;
+    return true;
+}
+
 void gamelink_recovery_detect(struct gamelink_recovery *r, uint64_t now_us,
                               gamelink_recovery_event_fn lost, void *user)
 {
@@ -213,12 +235,8 @@ void gamelink_recovery_detect(struct gamelink_recovery *r, uint64_t now_us,
         if (p->state != GAMELINK_SENT_PENDING || p->generation != r->generation ||
             p->number >= r->largest_acked)
             continue;
-        uint64_t due = add(p->sent_us, delay);
-        if (now_us < due && r->largest_acked - p->number < 3u) {
-            if (due < r->loss_time_us)
-                r->loss_time_us = due;
+        if (wait_for_gap(r, p, now_us, add(p->sent_us, delay)))
             continue;
-        }
         p->state = GAMELINK_SENT_LOST;
         r->in_flight -= p->wire_bytes;
         if (!p->pmtu_probe) {
@@ -286,14 +304,23 @@ static bool ack_history(struct gamelink_recovery *r,
     gamelink_recovery_event_fn acked, void *user)
 {
     bool newly_eliciting = false;
+    bool reordered = false;
     /* ACK-only transmissions may share an index with old outstanding flight.
      * Retire each retained packet independently of the highest ACK endpoint. */
     for (size_t i = 0; i < GAMELINK_SENT_HISTORY; i++) {
         struct gamelink_sent_packet *p = &r->sent[i];
         if (p->state != GAMELINK_SENT_EMPTY && p->generation == r->generation &&
-            ack_covers(ranges, count, p->number))
+            ack_covers(ranges, count, p->number)) {
+            reordered |= p->early_gap && p->state != GAMELINK_SENT_ACKED;
             newly_eliciting |= ack_packet(r, p, acked, user);
+        }
     }
+    /* Refresh only on evidence from an earlier detection pass. A single
+     * cumulative ACK or repeated ACK ranges cannot manufacture reordering. */
+    if (reordered)
+        r->reorder_acks_left = REORDER_ACKS;
+    else if (newly_eliciting && r->reorder_acks_left)
+        r->reorder_acks_left--;
     return newly_eliciting;
 }
 

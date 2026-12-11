@@ -1072,6 +1072,14 @@ static int dlc_case_recovery_rtt(void)
         gamelink_rtt_sample(&rtt, 150, 50);
         ASSERT_EQ(rtt.min_rtt, 150u);
         ASSERT_EQ(rtt.smoothed_rtt, 206u);
+
+        struct gamelink_rtt spike = {.max_ack_delay = 25000};
+        gamelink_rtt_sample(&spike, 40000, 30000);
+        ASSERT_EQ(spike.smoothed_rtt, 40000u);
+        gamelink_rtt_sample(&spike, 200000, UINT64_MAX - 1);
+        ASSERT_EQ(spike.min_rtt, 40000u);
+        ASSERT_EQ(spike.smoothed_rtt, 56875u);
+        ASSERT_EQ(spike.rttvar, 48750u);
     } TEST_END;
     return failures;
 }
@@ -1137,6 +1145,363 @@ static int dlc_case_recovery_loss(void)
         gamelink_recovery_ack(&r, &a, 1, 14000, 0, NULL, NULL, NULL);
         ASSERT_EQ(r.cwnd, 2400u);
         ASSERT_EQ(r.ssthresh, 2400u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_reordering(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: late ACKs temporarily tolerate one extra burst, never extra time") {
+        struct gamelink_recovery r;
+        gamelink_recovery_init(&r, 1, 1200, 0, 0);
+        for (unsigned i = 0; i < 4; i++)
+            gamelink_recovery_sent(&r, i, 0, 100, true, false, i + 1);
+        struct gamelink_ack_range a = {1, 3};
+        gamelink_recovery_ack(&r, &a, 1, 40000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.sent[0].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.reorder_acks_left, 0u);
+        uint64_t window = r.cwnd;
+        a = (struct gamelink_ack_range){0, 0};
+        gamelink_recovery_ack(&r, &a, 1, 41000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.reorder_acks_left, 64u);
+        ASSERT_EQ(r.cwnd, window);
+        ASSERT_EQ(r.in_flight, 0u);
+
+        for (unsigned i = 4; i < 8; i++)
+            gamelink_recovery_sent(&r, i, 50000, 100, true, false, i + 1);
+        a = (struct gamelink_ack_range){5, 7};
+        gamelink_recovery_ack(&r, &a, 1, 90000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.sent[4].state, GAMELINK_SENT_PENDING);
+        ASSERT_EQ(r.reorder_acks_left, 63u);
+        a = (struct gamelink_ack_range){0, 0};
+        for (unsigned i = 0; i < 128; i++)
+            gamelink_recovery_ack(&r, &a, 1, 90000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.reorder_acks_left, 63u);
+        uint64_t due = r.loss_time_us;
+        ASSERT(due > 90000 && due < 96000);
+        gamelink_recovery_detect(&r, due - 1, NULL, NULL);
+        ASSERT_EQ(r.sent[4].state, GAMELINK_SENT_PENDING);
+        gamelink_recovery_detect(&r, due, NULL, NULL);
+        ASSERT_EQ(r.sent[4].state, GAMELINK_SENT_LOST);
+
+        for (unsigned i = 8; i <= 14; i++)
+            gamelink_recovery_sent(&r, i, 100000, 100, true, false, i + 1);
+        a = (struct gamelink_ack_range){9, 14};
+        gamelink_recovery_ack(&r, &a, 1, 140000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.sent[8].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.reorder_acks_left, 62u);
+        /* Fresh late evidence refreshes the window. Replaying either gap cannot. */
+        a = (struct gamelink_ack_range){4, 4};
+        gamelink_recovery_ack(&r, &a, 1, 141000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.reorder_acks_left, 64u);
+        for (unsigned i = 15; i < 79; i++) {
+            gamelink_recovery_sent(&r, i, 150000 + i * 50000u, 100, true, false, i + 1);
+            a = (struct gamelink_ack_range){i, i};
+            gamelink_recovery_ack(&r, &a, 1, 190000 + i * 50000u, 0, NULL, NULL, NULL);
+            a = (struct gamelink_ack_range){0, 4};
+            gamelink_recovery_ack(&r, &a, 1, 191000 + i * 50000u, 0, NULL, NULL, NULL);
+            ASSERT_EQ(r.reorder_acks_left, 78u - i);
+        }
+        ASSERT_EQ(r.reorder_acks_left, 0u);
+        ASSERT_EQ(r.in_flight, 0u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_recovery_edges(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: ordered ACKs and the last usable packet numbers") {
+        struct gamelink_recovery r;
+        gamelink_recovery_init(&r, 1, 1200, 0, 0);
+        for (unsigned i = 0; i < 80; i++) {
+            uint64_t now = i * 50000u;
+            gamelink_recovery_sent(&r, i, now, 100, true, false, i + 1);
+            struct gamelink_ack_range ordered = {i, i};
+            gamelink_recovery_ack(&r, &ordered, 1, now + 40000, 0, NULL, NULL, NULL);
+            ASSERT_EQ(r.reorder_acks_left, 0u);
+            ASSERT_EQ(r.in_flight, 0u);
+        }
+
+        const uint64_t first = UINT64_MAX - 4;
+        for (unsigned i = 0; i < 4; i++)
+            gamelink_recovery_sent(&r, first + i, 4000000, 100, true, false, i + 1);
+        ASSERT(!gamelink_recovery_can_send(&r, UINT64_MAX, 4040000, 100, true, false));
+        ASSERT(!gamelink_recovery_can_send(&r, 0, 4040000, 100, true, false));
+        struct gamelink_ack_range a = {first + 1, first + 2};
+        gamelink_recovery_ack(&r, &a, 1, 4040000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.sent[first % GAMELINK_SENT_HISTORY].state, GAMELINK_SENT_PENDING);
+        ASSERT_EQ(r.in_flight, 200u);
+        a = (struct gamelink_ack_range){UINT64_MAX, UINT64_MAX};
+        gamelink_recovery_ack(&r, &a, 1, 4040000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.largest_acked, first + 2);
+        a = (struct gamelink_ack_range){first + 3, first + 3};
+        gamelink_recovery_ack(&r, &a, 1, 4040000, 0, NULL, NULL, NULL);
+        ASSERT_EQ(r.largest_acked, UINT64_MAX - 1);
+        ASSERT_EQ(r.sent[first % GAMELINK_SENT_HISTORY].state, GAMELINK_SENT_LOST);
+        ASSERT_EQ(r.in_flight, 0u);
+        ASSERT_EQ(r.reorder_acks_left, 0u);
+    } TEST_END;
+    return failures;
+}
+
+static void dlc_step_ms(struct world *w)
+{
+    for (unsigned i = 0; i < 2; i++)
+        (void)directlink_channel_poll(&w->ch[i], sink_collect, &w->sink[i]);
+    ns_advance(&w->net, w->net.now_ms + 1);
+}
+
+static int dlc_case_channel_reordered_loss(void)
+{
+    int failures = 0;
+    static struct world w;
+    static struct recovery_pipe pipe[2];
+    TEST_CASE("channel v2: late authenticated delivery then genuine reliable loss") {
+        ASSERT(open_recovery_world(&w, pipe, 0x2a, GAMELINK_FEC_NONE));
+        /* Establish a path RTT before pacing the four-packet bursts. */
+        const uint8_t warmup = 0;
+        ASSERT_EQ(directlink_channel_send(&w.ch[0], &warmup, 1), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 150);
+        ASSERT_EQ(w.sink[1].count, 1u);
+        ASSERT(w.ch[0].stats.smoothed_rtt_us <= 50000u);
+        w.sink[1] = (struct sink){0};
+        for (unsigned round = 0; round < 2; round++) {
+            /* Hold the first sealed datagram. Only the first round releases it. */
+            w.tap[0].drop_application = 1;
+            for (unsigned i = 0; i < 4; i++) {
+                uint8_t msg[100] = {0};
+                msg[sizeof msg - 1] = (uint8_t)(4 * round + i + 1);
+                enum directlink_delivery kind = round && !i ?
+                    DIRECTLINK_RELIABLE_CONTROL : DIRECTLINK_ONE_SHOT;
+                ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
+                    kind, 0, false), DIRECTLINK_CHANNEL_OK);
+            }
+            dlc_step_ms(&w);
+            struct gamelink_v2_header held;
+            ASSERT_EQ(w.tap[0].drop_application, 0u);
+            ASSERT(gamelink_wire_v2_parse_header(w.tap[0].held[0], w.tap[0].held_len[0], &held));
+            for (unsigned i = 0; i < 35 && !pipe_acks_packet(&pipe[0], held.seq + 3); i++)
+                dlc_step_ms(&w);
+            ASSERT(pipe_acks_packet(&pipe[0], held.seq + 3));
+            ASSERT(!pipe_acks_packet(&pipe[0], held.seq));
+            ASSERT_EQ(w.sink[1].count, 4u * round + 3u);
+            /* Process the gap ACK before the independent time threshold. */
+            for (unsigned i = 0; i < 21 && pipe_acks_packet(&pipe[0], held.seq + 3); i++)
+                dlc_step_ms(&w);
+            ASSERT(!pipe_acks_packet(&pipe[0], held.seq + 3));
+            ASSERT_EQ(w.ch[0].stats.original_losses, 1u);
+            if (!round) {
+                ASSERT(pipe_send(&pipe[1], w.net.now_ms, w.tap[0].held[0], w.tap[0].held_len[0]));
+                run_for(&w, 20);
+                ASSERT(pipe_acks_packet(&pipe[0], held.seq));
+            }
+            run_for(&w, 300);
+            ASSERT_EQ(w.ch[0].stats.original_losses, round + 1u);
+            ASSERT_EQ(w.sink[1].count, 4u * (round + 1u));
+        }
+        const uint8_t expected[] = {2, 3, 4, 1, 6, 7, 8, 5};
+        ASSERT(memcmp(w.sink[1].order, expected, sizeof expected) == 0);
+        ASSERT_EQ(w.ch[1].stats.delivered, 9u);
+        ASSERT_EQ(w.ch[0].stats.expired, 0u);
+        ASSERT(both_open(&w));
+    } TEST_END;
+    for (unsigned i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    return failures;
+}
+
+static int dlc_case_probe_timeouts(void)
+{
+    int failures = 0;
+    TEST_CASE("PMTU: repeated revalidation loss returns to base and rejects stale replies") {
+        struct gamelink_pmtu p;
+        gamelink_pmtu_init(&p, 9, 1232);
+        ASSERT_EQ(gamelink_pmtu_next(&p, 0), 1200u);
+        gamelink_pmtu_sent(&p, 0);
+        ASSERT(gamelink_pmtu_confirm(&p, 9, p.probe_id, 1200, 1));
+        ASSERT_EQ(gamelink_pmtu_next(&p, 1), 1232u);
+        gamelink_pmtu_sent(&p, 1);
+        ASSERT(gamelink_pmtu_confirm(&p, 9, p.probe_id, 1232, 2));
+        uint64_t now = p.due_us;
+        for (unsigned attempt = 0; attempt < 3; attempt++) {
+            ASSERT_EQ(gamelink_pmtu_next(&p, now), 1232u);
+            gamelink_pmtu_sent(&p, now);
+            now = p.due_us;
+            ASSERT_EQ(gamelink_pmtu_next(&p, now - 1), 0u);
+        }
+        uint64_t stale = p.probe_id;
+        ASSERT_EQ(gamelink_pmtu_next(&p, now), 1200u);
+        ASSERT_EQ(p.limit, 1200u);
+        gamelink_pmtu_sent(&p, now);
+        ASSERT(!gamelink_pmtu_confirm(&p, 9, stale, 1232, now + 1));
+        ASSERT(gamelink_pmtu_confirm(&p, 9, p.probe_id, 1200, now + 1));
+        ASSERT_EQ(gamelink_pmtu_next(&p, now + 1), 1232u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_retry_expiry(void)
+{
+    int failures = 0;
+    TEST_CASE("delivery: PTO cannot revive a waiting frame at its deadline") {
+        struct gamelink_delivery_queue q = {0};
+        uint64_t expired = 0;
+        ASSERT(gamelink_delivery_push(&q, NULL, 0, DIRECTLINK_UNTIL_DEADLINE, 200, true));
+        q.frames[0].waiting = true;
+        ASSERT(!gamelink_delivery_next(&q, 199, 128, false, true, 0, &expired));
+        ASSERT(gamelink_delivery_next(&q, 199, 128, true, true, 0, &expired));
+        ASSERT(!gamelink_delivery_next(&q, 200, 128, true, true, 0, &expired));
+        ASSERT(!gamelink_delivery_next(&q, 201, 128, true, true, 0, &expired));
+        ASSERT_EQ(expired, 1u);
+    } TEST_END;
+    return failures;
+}
+
+/* Recovery-only simulation. Each 200 ms period offers a simultaneous burst
+ * of 32 frames with a 100 ms lifetime. ACKs return immediately from the
+ * receiver. Count only the first on-time arrival of each 64-byte payload. */
+struct dlc_trace {
+    unsigned latency[100], delivered, retries, blackholes;
+};
+
+struct dlc_flight {
+    uint64_t pn;
+    bool attempted;
+    bool sent, done, counted;
+};
+
+static void dlc_trace_loss(void *user, const struct gamelink_sent_packet *p)
+{
+    if (p->pmtu_probe)
+        return;
+    struct dlc_flight *flight = user;
+    struct dlc_flight *f = &flight[(p->frame_id - 1) % 32];
+    if (f->sent && f->pn == p->number)
+        f->sent = false;
+}
+
+struct dlc_round {
+    struct dlc_flight flight[32];
+    struct { uint64_t number; unsigned due, index; } events[96];
+    unsigned n, leg, round;
+    bool drop, reorder;
+};
+
+static bool dlc_send_burst(struct gamelink_recovery *r, struct dlc_trace *trace,
+                           struct dlc_round *b, unsigned ms, uint64_t *pn)
+{
+    uint64_t now = (b->round * 200u + ms) * 1000u;
+    for (unsigned i = 0; i < 32; i++) {
+        struct dlc_flight *f = &b->flight[i];
+        if (f->sent || f->done)
+            continue;
+        if (!gamelink_recovery_can_send(r, *pn, now, 128, true, false))
+            break;
+        if (b->n == 96)
+            return false;
+        bool drop = !f->attempted && i == 7 && b->drop;
+        trace->retries += f->attempted;
+        gamelink_recovery_sent(r, *pn, now, 128, true, false, b->round * 32u + i + 1);
+        f->pn = (*pn)++;
+        f->sent = true;
+        f->attempted = true;
+        if (drop)
+            continue;
+        unsigned jitter = b->reorder && i % 6 == 0 ? 4 : 0;
+        unsigned arrival = ms + b->leg + jitter;
+        b->events[b->n].number = f->pn;
+        b->events[b->n].due = arrival + b->leg;
+        b->events[b->n++].index = i;
+        if (!f->counted && arrival < 100) {
+            trace->latency[arrival]++;
+            trace->delivered++;
+            f->counted = true;
+        }
+    }
+    return true;
+}
+
+static struct dlc_trace dlc_simulate(bool reorder, unsigned loss_period)
+{
+    struct gamelink_recovery r;
+    gamelink_recovery_init(&r, 1, 1200, 0, 0);
+    struct dlc_trace trace = {0};
+    struct gamelink_pmtu path;
+    gamelink_pmtu_init(&path, 1, 1232);
+    uint64_t probe_due = 0, probe_pn = 0;
+    uint64_t pn = 0;
+    for (unsigned round = 0; round < 32; round++) {
+        struct dlc_round b = {.round = round, .leg = 20 + 2 * (round % 5),
+                              .drop = round % loss_period == 0, .reorder = reorder};
+        for (unsigned ms = 0; ms < 200; ms++) {
+            uint64_t now = (round * 200u + ms) * 1000u;
+            if (probe_due && now == probe_due) {
+                struct gamelink_ack_range a = {probe_pn, probe_pn};
+                gamelink_recovery_ack(&r, &a, 1, now, 0, NULL, dlc_trace_loss, b.flight);
+                if (!gamelink_pmtu_confirm(&path, 1, path.probe_id, path.target, now))
+                    return (struct dlc_trace){0};
+                probe_due = 0;
+            }
+            for (unsigned i = 0; i < b.n; i++) {
+                if (b.events[i].due != ms)
+                    continue;
+                struct gamelink_ack_range a = {b.events[i].number, b.events[i].number};
+                b.flight[b.events[i].index].done = true;
+                gamelink_recovery_ack(&r, &a, 1, now, 0, NULL, dlc_trace_loss, b.flight);
+            }
+            gamelink_recovery_detect(&r, now, dlc_trace_loss, b.flight);
+            uint16_t size = gamelink_pmtu_next(&path, now);
+            if (size && gamelink_recovery_can_send(&r, pn, now, size, true, false)) {
+                gamelink_pmtu_sent(&path, now);
+                probe_pn = pn++;
+                gamelink_recovery_sent(&r, probe_pn, now, size, true, true, 0);
+                if (size > 1200)
+                    trace.blackholes++;
+                else
+                    probe_due = now + b.leg * 2000u;
+            }
+            if (ms < 100 && !dlc_send_burst(&r, &trace, &b, ms, &pn))
+                return (struct dlc_trace){0};
+        }
+    }
+    return trace;
+}
+
+static unsigned dlc_percentile(const struct dlc_trace *trace, unsigned pct)
+{
+    unsigned count = 0;
+    for (unsigned ms = 0; ms < 100; ms++) {
+        count += trace->latency[ms];
+        if (100 * count >= pct * trace->delivered)
+            return ms;
+    }
+    return 100;
+}
+
+static int dlc_case_recovery_trace(void)
+{
+    int failures = 0;
+    TEST_CASE("recovery: paced bursts with variable RTT, loss, reordering and a 1200-byte path") {
+        static const struct {
+            bool reorder;
+            unsigned loss_period, p50, p95, p99, delivered, retries;
+        } cases[] = {
+            {false, 2, 48, 90, 96, 1000, 16},
+            {true,  2, 50, 91, 97,  998, 17},
+            {false, 8, 36, 55, 76, 1023,  4},
+            {true,  8, 36, 56, 76, 1023,  5},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            struct dlc_trace t = dlc_simulate(cases[i].reorder, cases[i].loss_period);
+            ASSERT_EQ(t.blackholes, 7u);
+            ASSERT_EQ(t.delivered, cases[i].delivered);
+            ASSERT_EQ(t.retries, cases[i].retries);
+            ASSERT_EQ(dlc_percentile(&t, 50), cases[i].p50);
+            ASSERT_EQ(dlc_percentile(&t, 95), cases[i].p95);
+            ASSERT_EQ(dlc_percentile(&t, 99), cases[i].p99);
+        }
     } TEST_END;
     return failures;
 }
@@ -1753,6 +2118,12 @@ int test_directlink_channel(void)
     failures += dlc_case_recovery_rtt();
     failures += dlc_case_recovery_loss();
     failures += dlc_case_recovery_history_gap();
+    failures += dlc_case_recovery_reordering();
+    failures += dlc_case_recovery_edges();
+    failures += dlc_case_channel_reordered_loss();
+    failures += dlc_case_probe_timeouts();
+    failures += dlc_case_retry_expiry();
+    failures += dlc_case_recovery_trace();
     failures += dlc_case_recovery_pacing();
     failures += dlc_case_recovery_pmtu();
     failures += dlc_case_channel_pmtu_shrink();

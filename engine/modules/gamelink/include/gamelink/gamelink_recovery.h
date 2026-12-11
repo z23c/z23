@@ -55,7 +55,7 @@ struct gamelink_sent_packet {
     uint32_t generation;
     uint16_t wire_bytes;
     enum gamelink_sent_state state;
-    bool eliciting, pmtu_probe, interactive;
+    bool eliciting, pmtu_probe, interactive, early_gap;
 };
 
 struct gamelink_recovery {
@@ -68,7 +68,7 @@ struct gamelink_recovery {
     uint64_t departure_us, pacing_cap;
     uint32_t generation;
     uint16_t mtu;
-    uint8_t pto_count, burst;
+    uint8_t pto_count, burst, reorder_acks_left;
     bool sent_any, acked_any, recovering;
 };
 
